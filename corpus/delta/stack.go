@@ -1,6 +1,7 @@
 package delta
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -174,6 +176,14 @@ func (v SegmentView) ForEachTerm(fn func(term []byte, df uint32) bool) { v.seg.F
 // fn (deadlock hazard). Zero allocations.
 func (v SegmentView) ForEachPosting(term string, fn func(localOrd uint32, tf uint32) bool) {
 	v.seg.ForEachPosting(term, fn)
+}
+
+// ForEachTermPosting iterates every (term, localOrd, tf) posting in ascending
+// (term, localOrd) order with zero binary searches. Callers must not retain
+// term or invoke Close on the owning DeltaStack synchronously inside fn.
+// Zero allocations.
+func (v SegmentView) ForEachTermPosting(fn func(term []byte, localOrd uint32, tf uint32) bool) {
+	v.seg.ForEachTermPosting(fn)
 }
 
 // VectorOwnerLocalOrd returns the localOrd owning vector vecIdx. Zero allocations.
@@ -633,7 +643,7 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 	// 5. If any earlier-delta documents were shadowed, precompute exact per-term
 	// shadowed-delta-doc DF adjustments so TermDFDelta stays O(N log V) and 0 allocs/op.
 	if shadowedEarlierCount > 0 {
-		overwritten := make(map[string]uint64)
+		var overwritten bytemap.Table[uint64]
 		for deltaIdx, seg := range segs {
 			mask := st.deltaShadowMasks[deltaIdx]
 			if len(mask) == 0 {
@@ -651,11 +661,21 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 					pos := 0
 					var prev uint32
 					for p := uint32(0); p < df; p++ {
-						deltaOrd, n := binary.Uvarint(raw[pos:])
-						if n <= 0 {
+						var deltaOrd uint64
+						if pos >= len(raw) {
 							break
 						}
-						pos += n
+						if b0 := raw[pos]; b0 < 0x80 {
+							deltaOrd = uint64(b0)
+							pos++
+						} else {
+							var n int
+							deltaOrd, n = binary.Uvarint(raw[pos:])
+							if n <= 0 {
+								break
+							}
+							pos += n
+						}
 						var localOrd uint32
 						if p == 0 {
 							localOrd = uint32(deltaOrd)
@@ -663,21 +683,35 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 							localOrd = prev + 1 + uint32(deltaOrd)
 						}
 						prev = localOrd
-						_, n = binary.Uvarint(raw[pos:])
-						if n <= 0 {
+						if pos >= len(raw) {
 							break
 						}
-						pos += n
+						if raw[pos] < 0x80 {
+							pos++
+						} else {
+							_, n := binary.Uvarint(raw[pos:])
+							if n <= 0 {
+								break
+							}
+							pos += n
+						}
 						if mask[localOrd>>6]&(uint64(1)<<(localOrd&63)) != 0 {
 							shadowedInTerm++
 						}
 					}
 					if shadowedInTerm > 0 {
-						nextCount := overwritten[string(termBytes)] + shadowedInTerm
-						if nextCount > math.MaxUint32 {
-							return fmt.Errorf("%w: overwritten term DF overflow for %q", ErrTooLarge, string(termBytes))
+						if pCount, ok := overwritten.GetPtr(termBytes); ok {
+							nextCount := *pCount + shadowedInTerm
+							if nextCount > math.MaxUint32 {
+								return fmt.Errorf("%w: overwritten term DF overflow for %q", ErrTooLarge, termBytes)
+							}
+							*pCount = nextCount
+						} else {
+							if shadowedInTerm > math.MaxUint32 {
+								return fmt.Errorf("%w: overwritten term DF overflow for %q", ErrTooLarge, termBytes)
+							}
+							overwritten.Put(termBytes, shadowedInTerm)
 						}
-						overwritten[string(termBytes)] = nextCount
 					}
 				}
 				return nil
@@ -685,26 +719,33 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 				return nil, err
 			}
 		}
-		if len(overwritten) > 0 {
-			terms := make([]string, 0, len(overwritten))
-			var totalBytes uint64
-			for t := range overwritten {
-				terms = append(terms, t)
-				totalBytes += uint64(len(t))
+		if nOver := overwritten.Len(); nOver > 0 {
+			type overItem struct {
+				term  []byte
+				count uint32
 			}
+			terms := make([]overItem, 0, nOver)
+			var totalBytes uint64
+			overwritten.Iterate(func(term []byte, count uint64) bool {
+				terms = append(terms, overItem{term: term, count: uint32(count)})
+				totalBytes += uint64(len(term))
+				return true
+			})
 			if totalBytes > math.MaxUint32 || totalBytes > uint64(math.MaxInt) {
 				return nil, fmt.Errorf("%w: overwritten term table exceeds platform limit", ErrTooLarge)
 			}
-			slices.Sort(terms)
+			slices.SortFunc(terms, func(a, b overItem) int {
+				return bytes.Compare(a.term, b.term)
+			})
 			entries := make([]overwrittenTermEntry, len(terms))
 			blob := make([]byte, 0, int(totalBytes))
-			for i, t := range terms {
+			for i, it := range terms {
 				entries[i] = overwrittenTermEntry{
 					off:    uint32(len(blob)),
-					length: uint32(len(t)),
-					count:  uint32(overwritten[t]),
+					length: uint32(len(it.term)),
+					count:  it.count,
 				}
-				blob = append(blob, t...)
+				blob = append(blob, it.term...)
 			}
 			st.overwrittenEntries = entries
 			st.overwrittenBlob = blob
@@ -1209,6 +1250,215 @@ func (st *DeltaStack) TermDFDelta(term string) (added uint32, shadowed uint32) {
 		rawAdded = 0
 	}
 	return uint32(rawAdded), uint32(sumShadowed)
+}
+
+// PinnedStack exposes lock-free, zero-pin-overhead read access to a DeltaStack
+// whose stack pin and all segment region pins are already held by
+// WithFaultGuardPinned. Callers must NOT retain a PinnedStack or any
+// PinnedSegment beyond the enclosing WithFaultGuardPinned callback.
+type PinnedStack struct {
+	st *DeltaStack
+}
+
+// PinnedSegment exposes lock-free, zero-pin-overhead read access to a single
+// Segment inside a WithFaultGuardPinned callback.
+type PinnedSegment struct {
+	seg        *Segment
+	shadowMask []uint64
+}
+
+// WithFaultGuardPinned behaves identically to WithFaultGuard while passing a
+// PinnedStack handle that skips redundant per-call atomic pin/unpin operations
+// inside tight scan and merge loops.
+func (st *DeltaStack) WithFaultGuardPinned(fn func(ps PinnedStack) error) error {
+	if fn == nil {
+		return st.WithFaultGuard(nil)
+	}
+	return st.WithFaultGuard(func() error {
+		return fn(PinnedStack{st: st})
+	})
+}
+
+// Len returns the number of stacked delta segments.
+func (p PinnedStack) Len() int { return len(p.st.segments) }
+
+// Segment returns a PinnedSegment for deltaIdx without atomic pinning.
+func (p PinnedStack) Segment(deltaIdx int) (PinnedSegment, bool) {
+	if deltaIdx < 0 || deltaIdx >= len(p.st.segments) {
+		return PinnedSegment{}, false
+	}
+	return PinnedSegment{
+		seg:        p.st.segments[deltaIdx],
+		shadowMask: p.st.deltaShadowMasks[deltaIdx],
+	}, true
+}
+
+// IsBaseShadowed reports whether baseOrd is shadowed without atomic pinning.
+func (p PinnedStack) IsBaseShadowed(baseOrd uint32) bool {
+	return p.st.isBaseShadowedUnpinned(baseOrd)
+}
+
+// IsDeltaDocShadowed reports whether (deltaIdx, localOrd) is shadowed without atomic pinning.
+func (p PinnedStack) IsDeltaDocShadowed(deltaIdx int, localOrd uint32) bool {
+	return p.st.isDeltaDocShadowedPinned(deltaIdx, localOrd)
+}
+
+// LookupExternalID resolves extHash without atomic pinning.
+func (p PinnedStack) LookupExternalID(extHash uint64) (int, uint32, bool) {
+	return p.st.lookupExternalIDPinned(extHash)
+}
+
+// IsExternalIDTombstoned reports whether extHash is tombstoned without atomic pinning.
+func (p PinnedStack) IsExternalIDTombstoned(extHash uint64) bool {
+	return p.st.isExternalIDTombstonedPinned(extHash)
+}
+
+// IsBaseExternalIDShadowed reports whether base extHash is shadowed without atomic pinning.
+func (p PinnedStack) IsBaseExternalIDShadowed(extHash uint64) bool {
+	if _, _, ok := p.st.lookupExternalIDPinned(extHash); ok {
+		return true
+	}
+	return p.st.isExternalIDTombstonedPinned(extHash)
+}
+
+// DocCount returns the number of documents in Section 2.
+func (p PinnedSegment) DocCount() uint32 { return p.seg.header.DocCount }
+
+// VectorCount returns the number of vectors in Section 4.
+func (p PinnedSegment) VectorCount() uint32 { return p.seg.header.VectorCount }
+
+// DeltaSeq returns the segment's delta sequence number.
+func (p PinnedSegment) DeltaSeq() uint64 { return p.seg.header.DeltaSeq }
+
+// IsDocShadowed reports whether localOrd is shadowed without atomic pinning.
+func (p PinnedSegment) IsDocShadowed(localOrd uint32) bool {
+	if len(p.shadowMask) == 0 {
+		return false
+	}
+	return (p.shadowMask[localOrd>>6] & (uint64(1) << (localOrd & 63))) != 0
+}
+
+// Doc returns the DeltaDoc record at localOrd without atomic pinning.
+func (p PinnedSegment) Doc(localOrd uint32) (DeltaDoc, bool) {
+	if localOrd >= p.seg.header.DocCount {
+		return DeltaDoc{}, false
+	}
+	return p.seg.docPinned(localOrd), true
+}
+
+// VectorOwnerLocalOrd returns the localOrd owning vecIdx without atomic pinning.
+func (p PinnedSegment) VectorOwnerLocalOrd(vecIdx uint32) (uint32, bool) {
+	if vecIdx >= p.seg.vecInfo.VectorCount {
+		return 0, false
+	}
+	off := int(vecIdx) * 4
+	return binary.LittleEndian.Uint32(p.seg.vecToLocalRaw[off : off+4]), true
+}
+
+// VectorSQ8 returns zero-copy SQ8 codes and affine params for vecIdx without atomic pinning.
+func (p PinnedSegment) VectorSQ8(vecIdx uint32) (codes []uint8, minVal, scale float32, ok bool) {
+	s := p.seg
+	if s.vecInfo.QuantKind != QuantSQ8 || vecIdx >= s.vecInfo.VectorCount {
+		return nil, 0, 0, false
+	}
+	mOff := int(vecIdx) * int(sq8MetaEntrySize)
+	minVal = math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff : mOff+4]))
+	scale = math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff+4 : mOff+8]))
+	stride := int(s.vecInfo.StrideBytes)
+	dOff := int(vecIdx) * stride
+	dEnd := dOff + stride
+	return s.vecDataRaw[dOff:dEnd:dEnd], minVal, scale, true
+}
+
+// VectorFloat32Into decodes or dequantizes vecIdx into dst without atomic pinning.
+func (p PinnedSegment) VectorFloat32Into(vecIdx uint32, dst []float32) ([]float32, bool) {
+	s := p.seg
+	if vecIdx >= s.vecInfo.VectorCount {
+		return nil, false
+	}
+	dim := int(s.vecInfo.VectorDim)
+	var out []float32
+	if cap(dst) >= dim {
+		out = dst[:dim]
+	} else {
+		out = make([]float32, dim)
+	}
+	switch s.vecInfo.QuantKind {
+	case QuantFloat32:
+		off := int(vecIdx) * int(s.vecInfo.StrideBytes)
+		raw := s.vecDataRaw[off : off+dim*4]
+		for i := 0; i < dim; i++ {
+			out[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4 : i*4+4]))
+		}
+		return out, true
+	case QuantSQ8:
+		mOff := int(vecIdx) * int(sq8MetaEntrySize)
+		min64 := float64(math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff : mOff+4])))
+		scale64 := float64(math.Float32frombits(binary.LittleEndian.Uint32(s.vecSQ8MetaRaw[mOff+4 : mOff+8])))
+		dOff := int(vecIdx) * dim
+		codes := s.vecDataRaw[dOff : dOff+dim]
+		for i := 0; i < dim; i++ {
+			out[i] = float32(min64 + scale64*float64(codes[i]))
+		}
+		return out, true
+	default:
+		return nil, false
+	}
+}
+
+// TermDFDeltaBytes is identical to TermDFDelta but accepts a []byte term slice
+// so callers holding byte-slab terms incur zero string allocations.
+func (st *DeltaStack) TermDFDeltaBytes(term []byte) (added uint32, shadowed uint32) {
+	if len(term) == 0 || !st.pin() {
+		return 0, 0
+	}
+	defer st.unpin()
+
+	var rawAdded, sumShadowed uint64
+	for _, seg := range st.segments {
+		if seg == nil || seg.region == nil {
+			continue
+		}
+		if !seg.region.Pin() {
+			continue
+		}
+		rawAdded += uint64(seg.termDFPinnedBytes(term))
+		sumShadowed += uint64(seg.shadowedTermDFPinnedBytes(term))
+		seg.region.Unpin()
+	}
+	overwritten := uint64(st.lookupOverwrittenTermDFBytes(term))
+	if rawAdded > overwritten {
+		rawAdded -= overwritten
+	} else {
+		rawAdded = 0
+	}
+	return uint32(rawAdded), uint32(sumShadowed)
+}
+
+func (st *DeltaStack) lookupOverwrittenTermDFBytes(term []byte) uint32 {
+	entries := st.overwrittenEntries
+	if len(entries) == 0 {
+		return 0
+	}
+	blob := st.overwrittenBlob
+	lo, hi := 0, len(entries)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		e := entries[mid]
+		if bytes.Compare(blob[e.off:e.off+e.length], term) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= len(entries) {
+		return 0
+	}
+	e := entries[lo]
+	if !bytes.Equal(blob[e.off:e.off+e.length], term) {
+		return 0
+	}
+	return e.count
 }
 
 func (st *DeltaStack) lookupOverwrittenTermDF(term string) uint32 {

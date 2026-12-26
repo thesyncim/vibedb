@@ -318,32 +318,44 @@ func (m *GenerationManifest) validateBody() error {
 	// Enforce internal path consistency and reject case-folding collisions within the manifest.
 	// A single table stores exact paths (tagged with pathExactBit) and folded
 	// aliases (without pathExactBit) so lowercase ASCII paths do one lookup and
-	// one insert.
+	// one insert without allocating role strings.
 	const pathExactBit uint32 = 1 << 31
-	refs := m.allFileRefs()
+	type pathMeta struct {
+		path      string
+		sha256    string
+		sizeBytes int64
+	}
+	nRefs := 1 + len(m.Deltas) + len(m.Sidecars)
+	if m.ShadowBitmap != nil {
+		nRefs++
+	}
+	var metas []pathMeta
 	var pathTable bytemap.Table[uint32]
-	if len(refs) > 0 {
-		pathTable.Reserve(len(refs))
+	if nRefs > 0 {
+		metas = make([]pathMeta, 0, nRefs)
+		pathTable.Reserve(nRefs)
 	}
 	var foldBuf [128]byte
-	for i, r := range refs {
-		if prevVal, ok := pathTable.GetString(r.path); ok {
-			prev := refs[prevVal&^pathExactBit]
+	checkPath := func(path, sha string, size int64) error {
+		idx := uint32(len(metas))
+		metas = append(metas, pathMeta{path: path, sha256: sha, sizeBytes: size})
+		if prevVal, ok := pathTable.GetString(path); ok {
+			prev := metas[prevVal&^pathExactBit]
 			if prevVal&pathExactBit != 0 {
-				if prev.sizeBytes != r.sizeBytes || prev.sha256 != r.sha256 {
+				if prev.sizeBytes != size || prev.sha256 != sha {
 					return fmt.Errorf("%w: conflicting refs for path %q within generation %d",
-						ErrImmutableArtifactConflict, r.path, m.Gen)
+						ErrImmutableArtifactConflict, path, m.Gen)
 				}
-			} else if prev.path != r.path {
+			} else if prev.path != path {
 				return fmt.Errorf("%w: case-folding path collision between %q and %q",
-					ErrInvalidManifest, prev.path, r.path)
+					ErrInvalidManifest, prev.path, path)
 			}
 		} else {
-			pathTable.PutString(r.path, uint32(i)|pathExactBit)
+			pathTable.PutString(path, idx|pathExactBit)
 		}
-		foldedBytes, foldedStr := foldPathKey(foldBuf[:], r.path)
-		if foldedStr == r.path {
-			continue
+		foldedBytes, foldedStr := foldPathKey(foldBuf[:], path)
+		if foldedStr == path {
+			return nil
 		}
 		var prevVal uint32
 		var ok bool
@@ -353,17 +365,38 @@ func (m *GenerationManifest) validateBody() error {
 			prevVal, ok = pathTable.Get(foldedBytes)
 		}
 		if ok {
-			prev := refs[prevVal&^pathExactBit]
-			if prev.path != r.path {
+			prev := metas[prevVal&^pathExactBit]
+			if prev.path != path {
 				return fmt.Errorf("%w: case-folding path collision between %q and %q",
-					ErrInvalidManifest, prev.path, r.path)
+					ErrInvalidManifest, prev.path, path)
 			}
-			continue
+			return nil
 		}
 		if foldedStr != "" {
-			pathTable.PutString(foldedStr, uint32(i))
+			pathTable.PutString(foldedStr, idx)
 		} else {
-			pathTable.Put(foldedBytes, uint32(i))
+			pathTable.Put(foldedBytes, idx)
+		}
+		return nil
+	}
+	if err := checkPath(m.Base.Path, m.Base.SHA256, m.Base.SizeBytes); err != nil {
+		return err
+	}
+	for i := range m.Deltas {
+		d := &m.Deltas[i]
+		if err := checkPath(d.Path, d.SHA256, d.SizeBytes); err != nil {
+			return err
+		}
+	}
+	for i := range m.Sidecars {
+		sc := &m.Sidecars[i]
+		if err := checkPath(sc.Path, sc.SHA256, sc.SizeBytes); err != nil {
+			return err
+		}
+	}
+	if m.ShadowBitmap != nil {
+		if err := checkPath(m.ShadowBitmap.Path, m.ShadowBitmap.SHA256, m.ShadowBitmap.SizeBytes); err != nil {
+			return err
 		}
 	}
 
@@ -570,39 +603,142 @@ const (
 	strictFieldRollbackOpt
 )
 
-func topManifestFieldSpec(key string) (kind uint8, bit uint16, allowed bool) {
-	switch key {
-	case "schema_version":
-		return strictFieldScalar, 1 << 0, true
-	case "gen":
-		return strictFieldScalar, 1 << 1, true
-	case "published_at_unix":
-		return strictFieldScalar, 1 << 2, true
-	case "base":
-		return strictFieldArtifact, 1 << 3, true
-	case "deltas":
-		return strictFieldDeltas, 1 << 4, true
-	case "sidecars":
-		return strictFieldSidecars, 1 << 5, true
-	case "shadow_bitmap":
-		return strictFieldArtifactOpt, 1 << 6, true
-	case "lexstats":
-		return strictFieldLexStats, 1 << 7, true
-	case "freshness":
-		return strictFieldFreshness, 1 << 8, true
-	case "rollback":
-		return strictFieldRollbackOpt, 1 << 9, true
-	case "manifest_sha256":
-		return strictFieldScalar, 1 << 10, true
-	default:
-		return 0, 0, false
+func validateStrictManifestJSON(data []byte) error {
+	sc := jsonScanner{data: data}
+	sc.skipWS()
+	if !sc.consume('{') {
+		return fmt.Errorf("%w: manifest json must be an object", ErrCorruptManifest)
 	}
+	var seen uint16
+	var keyBuf [128]byte
+	sc.skipWS()
+	if sc.consume('}') {
+		sc.skipWS()
+		if sc.pos != len(sc.data) {
+			return fmt.Errorf("%w: unexpected trailing data after manifest json", ErrCorruptManifest)
+		}
+		return nil
+	}
+	for {
+		sc.skipWS()
+		keyBytes, err := sc.scanString(keyBuf[:], "manifest field key")
+		if err != nil {
+			return err
+		}
+		kind, bit, allowed := topManifestFieldSpecBytes(keyBytes)
+		if !allowed {
+			return fmt.Errorf("%w: unknown or non-canonical manifest field %q", ErrCorruptManifest, keyBytes)
+		}
+		if seen&bit != 0 {
+			return fmt.Errorf("%w: duplicate manifest field %q", ErrCorruptManifest, keyBytes)
+		}
+		seen |= bit
+		sc.skipWS()
+		if !sc.consume(':') {
+			return fmt.Errorf("%w: expected ':' after manifest field %q", ErrCorruptManifest, keyBytes)
+		}
+		sc.skipWS()
+		switch kind {
+		case strictFieldScalar:
+			if err := sc.scanScalar(string(keyBytes)); err != nil {
+				return err
+			}
+		case strictFieldArtifact:
+			if err := sc.scanStrictObject(strictObjArtifact, false, keyBuf[:]); err != nil {
+				return err
+			}
+		case strictFieldArtifactOpt:
+			if err := sc.scanStrictObject(strictObjArtifact, true, keyBuf[:]); err != nil {
+				return err
+			}
+		case strictFieldLexStats:
+			if err := sc.scanStrictObject(strictObjLexStats, false, keyBuf[:]); err != nil {
+				return err
+			}
+		case strictFieldDeltas:
+			if err := sc.scanStrictObjectArray(strictObjDelta, keyBuf[:]); err != nil {
+				return err
+			}
+		case strictFieldSidecars:
+			if err := sc.scanStrictObjectArray(strictObjSidecar, keyBuf[:]); err != nil {
+				return err
+			}
+		case strictFieldFreshness:
+			if err := sc.scanStrictMapObject(keyBuf[:]); err != nil {
+				return err
+			}
+		case strictFieldRollbackOpt:
+			if err := sc.scanStrictObject(strictObjRollback, true, keyBuf[:]); err != nil {
+				return err
+			}
+		}
+		sc.skipWS()
+		if sc.consume(',') {
+			continue
+		}
+		if sc.consume('}') {
+			break
+		}
+		return fmt.Errorf("%w: expected ',' or '}' in manifest object", ErrCorruptManifest)
+	}
+	sc.skipWS()
+	if sc.pos != len(sc.data) {
+		return fmt.Errorf("%w: unexpected trailing data after manifest json", ErrCorruptManifest)
+	}
+	return nil
 }
 
-func strictObjectFieldBit(kind strictObjectKind, key string) (uint8, bool) {
+func topManifestFieldSpecBytes(key []byte) (kind uint8, bit uint16, allowed bool) {
+	switch len(key) {
+	case 3:
+		if key[0] == 'g' && key[1] == 'e' && key[2] == 'n' {
+			return strictFieldScalar, 1 << 1, true
+		}
+	case 4:
+		if key[0] == 'b' && key[1] == 'a' && key[2] == 's' && key[3] == 'e' {
+			return strictFieldArtifact, 1 << 3, true
+		}
+	case 6:
+		if string(key) == "deltas" {
+			return strictFieldDeltas, 1 << 4, true
+		}
+	case 8:
+		switch string(key) {
+		case "sidecars":
+			return strictFieldSidecars, 1 << 5, true
+		case "lexstats":
+			return strictFieldLexStats, 1 << 7, true
+		case "rollback":
+			return strictFieldRollbackOpt, 1 << 9, true
+		}
+	case 9:
+		if string(key) == "freshness" {
+			return strictFieldFreshness, 1 << 8, true
+		}
+	case 13:
+		if string(key) == "shadow_bitmap" {
+			return strictFieldArtifactOpt, 1 << 6, true
+		}
+	case 14:
+		if string(key) == "schema_version" {
+			return strictFieldScalar, 1 << 0, true
+		}
+	case 15:
+		if string(key) == "manifest_sha256" {
+			return strictFieldScalar, 1 << 10, true
+		}
+	case 17:
+		if string(key) == "published_at_unix" {
+			return strictFieldScalar, 1 << 2, true
+		}
+	}
+	return 0, 0, false
+}
+
+func strictObjectFieldBitBytes(kind strictObjectKind, key []byte) (uint8, bool) {
 	switch kind {
 	case strictObjArtifact:
-		switch key {
+		switch string(key) {
 		case "id":
 			return 1 << 0, true
 		case "path":
@@ -613,7 +749,7 @@ func strictObjectFieldBit(kind strictObjectKind, key string) (uint8, bool) {
 			return 1 << 3, true
 		}
 	case strictObjDelta:
-		switch key {
+		switch string(key) {
 		case "id":
 			return 1 << 0, true
 		case "path":
@@ -630,7 +766,7 @@ func strictObjectFieldBit(kind strictObjectKind, key string) (uint8, bool) {
 			return 1 << 6, true
 		}
 	case strictObjSidecar:
-		switch key {
+		switch string(key) {
 		case "name":
 			return 1 << 0, true
 		case "path":
@@ -643,7 +779,7 @@ func strictObjectFieldBit(kind strictObjectKind, key string) (uint8, bool) {
 			return 1 << 4, true
 		}
 	case strictObjLexStats:
-		switch key {
+		switch string(key) {
 		case "doc_count":
 			return 1 << 0, true
 		case "total_tokens":
@@ -654,7 +790,7 @@ func strictObjectFieldBit(kind strictObjectKind, key string) (uint8, bool) {
 			return 1 << 3, true
 		}
 	case strictObjRollback:
-		switch key {
+		switch string(key) {
 		case "rollback_of":
 			return 1 << 0, true
 		case "target_manifest_sha256":
@@ -664,185 +800,351 @@ func strictObjectFieldBit(kind strictObjectKind, key string) (uint8, bool) {
 	return 0, false
 }
 
-func validateStrictManifestJSON(data []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	tok, err := dec.Token()
-	if err != nil {
-		return fmt.Errorf("%w: tokenize manifest json: %w", ErrCorruptManifest, err)
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return fmt.Errorf("%w: manifest json must be an object", ErrCorruptManifest)
-	}
-	var seen uint16
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return fmt.Errorf("%w: read manifest field key: %w", ErrCorruptManifest, err)
+type jsonScanner struct {
+	data []byte
+	pos  int
+}
+
+func (s *jsonScanner) skipWS() {
+	d := s.data
+	i := s.pos
+	for i < len(d) {
+		c := d[i]
+		if c != ' ' && c != '\n' && c != '\r' && c != '\t' {
+			break
 		}
-		key, ok := keyTok.(string)
+		i++
+	}
+	s.pos = i
+}
+
+func (s *jsonScanner) consume(b byte) bool {
+	if s.pos < len(s.data) && s.data[s.pos] == b {
+		s.pos++
+		return true
+	}
+	return false
+}
+
+func (s *jsonScanner) consumeLiteral(lit string) bool {
+	if s.pos+len(lit) > len(s.data) {
+		return false
+	}
+	for i := 0; i < len(lit); i++ {
+		if s.data[s.pos+i] != lit[i] {
+			return false
+		}
+	}
+	s.pos += len(lit)
+	return true
+}
+
+func (s *jsonScanner) scanString(scratch []byte, field string) ([]byte, error) {
+	if !s.consume('"') {
+		return nil, fmt.Errorf("%w: expected string for %s", ErrCorruptManifest, field)
+	}
+	start := s.pos
+	d := s.data
+	hasEscape := false
+	for s.pos < len(d) {
+		c := d[s.pos]
+		if c == '"' {
+			raw := d[start:s.pos]
+			s.pos++
+			if !hasEscape {
+				return raw, nil
+			}
+			// Unescape into scratch (falling back to heap only for unusually long escaped strings).
+			return unescapeJSONString(raw, scratch)
+		}
+		if c < 0x20 {
+			return nil, fmt.Errorf("%w: unescaped control character in %s", ErrCorruptManifest, field)
+		}
+		if c == '\\' {
+			hasEscape = true
+			s.pos++
+			if s.pos >= len(d) {
+				return nil, fmt.Errorf("%w: truncated escape in %s", ErrCorruptManifest, field)
+			}
+			esc := d[s.pos]
+			switch esc {
+			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+				s.pos++
+			case 'u':
+				if s.pos+5 > len(d) {
+					return nil, fmt.Errorf("%w: truncated unicode escape in %s", ErrCorruptManifest, field)
+				}
+				for k := 1; k <= 4; k++ {
+					if _, ok := hexNibble(d[s.pos+k]); !ok {
+						return nil, fmt.Errorf("%w: invalid unicode escape in %s", ErrCorruptManifest, field)
+					}
+				}
+				s.pos += 5
+			default:
+				return nil, fmt.Errorf("%w: invalid escape character in %s", ErrCorruptManifest, field)
+			}
+			continue
+		}
+		s.pos++
+	}
+	return nil, fmt.Errorf("%w: unterminated string in %s", ErrCorruptManifest, field)
+}
+
+func hexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func parseHex4(b []byte) (rune, bool) {
+	var r rune
+	for i := 0; i < 4; i++ {
+		v, ok := hexNibble(b[i])
 		if !ok {
-			return fmt.Errorf("%w: non-string json key", ErrCorruptManifest)
+			return 0, false
 		}
-		kind, bit, allowed := topManifestFieldSpec(key)
-		if !allowed {
-			return fmt.Errorf("%w: unknown or non-canonical manifest field %q", ErrCorruptManifest, key)
-		}
-		if seen&bit != 0 {
-			return fmt.Errorf("%w: duplicate manifest field %q", ErrCorruptManifest, key)
-		}
-		seen |= bit
+		r = (r << 4) | rune(v)
+	}
+	return r, true
+}
 
-		switch kind {
-		case strictFieldScalar:
-			if err := skipScalarToken(dec, key); err != nil {
-				return err
+func unescapeJSONString(raw, scratch []byte) ([]byte, error) {
+	out := scratch[:0]
+	var utfBuf [utf8.UTFMax]byte
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c != '\\' {
+			out = append(out, c)
+			continue
+		}
+		i++
+		switch raw[i] {
+		case '"', '\\', '/':
+			out = append(out, raw[i])
+		case 'b':
+			out = append(out, '\b')
+		case 'f':
+			out = append(out, '\f')
+		case 'n':
+			out = append(out, '\n')
+		case 'r':
+			out = append(out, '\r')
+		case 't':
+			out = append(out, '\t')
+		case 'u':
+			r, ok := parseHex4(raw[i+1 : i+5])
+			if !ok {
+				return nil, fmt.Errorf("%w: invalid unicode escape", ErrCorruptManifest)
 			}
-		case strictFieldArtifact:
-			if err := validateStrictObject(dec, key, strictObjArtifact, false); err != nil {
-				return err
+			i += 4
+			if r >= 0xD800 && r <= 0xDBFF && i+6 < len(raw) && raw[i+1] == '\\' && raw[i+2] == 'u' {
+				r2, ok2 := parseHex4(raw[i+3 : i+7])
+				if ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
+					r = 0x10000 + ((r-0xD800)<<10 | (r2 - 0xDC00))
+					i += 6
+				} else {
+					r = utf8.RuneError
+				}
+			} else if r >= 0xD800 && r <= 0xDFFF {
+				r = utf8.RuneError
 			}
-		case strictFieldArtifactOpt:
-			if err := validateStrictObject(dec, key, strictObjArtifact, true); err != nil {
-				return err
-			}
-		case strictFieldLexStats:
-			if err := validateStrictObject(dec, key, strictObjLexStats, false); err != nil {
-				return err
-			}
-		case strictFieldDeltas:
-			if err := validateStrictObjectArray(dec, key, strictObjDelta); err != nil {
-				return err
-			}
-		case strictFieldSidecars:
-			if err := validateStrictObjectArray(dec, key, strictObjSidecar); err != nil {
-				return err
-			}
-		case strictFieldFreshness:
-			if err := validateStrictMapObject(dec, key); err != nil {
-				return err
-			}
-		case strictFieldRollbackOpt:
-			if err := validateStrictObject(dec, key, strictObjRollback, true); err != nil {
-				return err
-			}
+			n := utf8.EncodeRune(utfBuf[:], r)
+			out = append(out, utfBuf[:n]...)
 		}
 	}
-	if endTok, err := dec.Token(); err != nil {
-		return fmt.Errorf("%w: close manifest object: %w", ErrCorruptManifest, err)
-	} else if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return fmt.Errorf("%w: expected closing brace", ErrCorruptManifest)
+	return out, nil
+}
+
+func (s *jsonScanner) scanNumber(field string) error {
+	d := s.data
+	if s.pos < len(d) && d[s.pos] == '-' {
+		s.pos++
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return fmt.Errorf("%w: unexpected trailing data after manifest json", ErrCorruptManifest)
+	if s.pos >= len(d) {
+		return fmt.Errorf("%w: invalid number in %s", ErrCorruptManifest, field)
+	}
+	if d[s.pos] == '0' {
+		s.pos++
+	} else if d[s.pos] >= '1' && d[s.pos] <= '9' {
+		for s.pos < len(d) && d[s.pos] >= '0' && d[s.pos] <= '9' {
+			s.pos++
+		}
+	} else {
+		return fmt.Errorf("%w: invalid number in %s", ErrCorruptManifest, field)
+	}
+	if s.pos < len(d) && d[s.pos] == '.' {
+		s.pos++
+		if s.pos >= len(d) || d[s.pos] < '0' || d[s.pos] > '9' {
+			return fmt.Errorf("%w: invalid fraction in %s", ErrCorruptManifest, field)
+		}
+		for s.pos < len(d) && d[s.pos] >= '0' && d[s.pos] <= '9' {
+			s.pos++
+		}
+	}
+	if s.pos < len(d) && (d[s.pos] == 'e' || d[s.pos] == 'E') {
+		s.pos++
+		if s.pos < len(d) && (d[s.pos] == '+' || d[s.pos] == '-') {
+			s.pos++
+		}
+		if s.pos >= len(d) || d[s.pos] < '0' || d[s.pos] > '9' {
+			return fmt.Errorf("%w: invalid exponent in %s", ErrCorruptManifest, field)
+		}
+		for s.pos < len(d) && d[s.pos] >= '0' && d[s.pos] <= '9' {
+			s.pos++
+		}
 	}
 	return nil
 }
 
-func skipScalarToken(dec *json.Decoder, field string) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
+func (s *jsonScanner) scanScalar(field string) error {
+	if s.pos >= len(s.data) {
+		return fmt.Errorf("%w: unexpected EOF reading %s", ErrCorruptManifest, field)
 	}
-	if _, isDelim := tok.(json.Delim); isDelim {
+	switch s.data[s.pos] {
+	case '"':
+		var buf [64]byte
+		_, err := s.scanString(buf[:], field)
+		return err
+	case 't':
+		if !s.consumeLiteral("true") {
+			return fmt.Errorf("%w: invalid literal in %s", ErrCorruptManifest, field)
+		}
+		return nil
+	case 'f':
+		if !s.consumeLiteral("false") {
+			return fmt.Errorf("%w: invalid literal in %s", ErrCorruptManifest, field)
+		}
+		return nil
+	case 'n':
+		if !s.consumeLiteral("null") {
+			return fmt.Errorf("%w: invalid literal in %s", ErrCorruptManifest, field)
+		}
+		return nil
+	case '{', '[':
 		return fmt.Errorf("%w: unexpected container for scalar field %q", ErrCorruptManifest, field)
+	default:
+		return s.scanNumber(field)
 	}
-	return nil
 }
 
-func validateStrictObject(dec *json.Decoder, field string, kind strictObjectKind, allowNull bool) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
-	}
-	if tok == nil && allowNull {
+func (s *jsonScanner) scanStrictObject(kind strictObjectKind, allowNull bool, keyBuf []byte) error {
+	if allowNull && s.consumeLiteral("null") {
 		return nil
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return fmt.Errorf("%w: field %q must be an object", ErrCorruptManifest, field)
+	if !s.consume('{') {
+		return fmt.Errorf("%w: expected object", ErrCorruptManifest)
 	}
 	var seen uint8
-	for dec.More() {
-		keyTok, err := dec.Token()
+	s.skipWS()
+	if s.consume('}') {
+		return nil
+	}
+	for {
+		s.skipWS()
+		keyBytes, err := s.scanString(keyBuf, "object key")
 		if err != nil {
-			return fmt.Errorf("%w: read %s key: %w", ErrCorruptManifest, field, err)
+			return err
 		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return fmt.Errorf("%w: non-string key in %s", ErrCorruptManifest, field)
-		}
-		bit, allowed := strictObjectFieldBit(kind, key)
+		bit, allowed := strictObjectFieldBitBytes(kind, keyBytes)
 		if !allowed {
-			return fmt.Errorf("%w: unknown or non-canonical field %s.%s", ErrCorruptManifest, field, key)
+			return fmt.Errorf("%w: unknown or non-canonical field %q", ErrCorruptManifest, keyBytes)
 		}
 		if seen&bit != 0 {
-			return fmt.Errorf("%w: duplicate field %s.%s", ErrCorruptManifest, field, key)
+			return fmt.Errorf("%w: duplicate field %q", ErrCorruptManifest, keyBytes)
 		}
 		seen |= bit
-		if err := skipScalarToken(dec, field+"."+key); err != nil {
+		s.skipWS()
+		if !s.consume(':') {
+			return fmt.Errorf("%w: expected ':' after field %q", ErrCorruptManifest, keyBytes)
+		}
+		s.skipWS()
+		if err := s.scanScalar(string(keyBytes)); err != nil {
 			return err
 		}
+		sc := s
+		sc.skipWS()
+		if sc.consume(',') {
+			continue
+		}
+		if sc.consume('}') {
+			return nil
+		}
+		return fmt.Errorf("%w: expected ',' or '}' in object", ErrCorruptManifest)
 	}
-	if _, err := dec.Token(); err != nil {
-		return fmt.Errorf("%w: close %s: %w", ErrCorruptManifest, field, err)
-	}
-	return nil
 }
 
-func validateStrictObjectArray(dec *json.Decoder, field string, kind strictObjectKind) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
-	}
-	if tok == nil {
+func (s *jsonScanner) scanStrictObjectArray(kind strictObjectKind, keyBuf []byte) error {
+	if s.consumeLiteral("null") {
 		return nil
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '[' {
-		return fmt.Errorf("%w: field %q must be an array", ErrCorruptManifest, field)
+	if !s.consume('[') {
+		return fmt.Errorf("%w: expected array", ErrCorruptManifest)
 	}
-	for dec.More() {
-		if err := validateStrictObject(dec, field+"[]", kind, false); err != nil {
+	s.skipWS()
+	if s.consume(']') {
+		return nil
+	}
+	for {
+		s.skipWS()
+		if err := s.scanStrictObject(kind, false, keyBuf); err != nil {
 			return err
 		}
+		s.skipWS()
+		if s.consume(',') {
+			continue
+		}
+		if s.consume(']') {
+			return nil
+		}
+		return fmt.Errorf("%w: expected ',' or ']' in array", ErrCorruptManifest)
 	}
-	if _, err := dec.Token(); err != nil {
-		return fmt.Errorf("%w: close %s array: %w", ErrCorruptManifest, field, err)
-	}
-	return nil
 }
 
-func validateStrictMapObject(dec *json.Decoder, field string) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return fmt.Errorf("%w: read %s: %w", ErrCorruptManifest, field, err)
-	}
-	if tok == nil {
+func (s *jsonScanner) scanStrictMapObject(keyBuf []byte) error {
+	if s.consumeLiteral("null") {
 		return nil
 	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return fmt.Errorf("%w: field %q must be an object", ErrCorruptManifest, field)
+	if !s.consume('{') {
+		return fmt.Errorf("%w: expected map object", ErrCorruptManifest)
+	}
+	s.skipWS()
+	if s.consume('}') {
+		return nil
 	}
 	var seen bytemap.Set
-	for dec.More() {
-		keyTok, err := dec.Token()
+	for {
+		s.skipWS()
+		keyBytes, err := s.scanString(keyBuf, "map key")
 		if err != nil {
-			return fmt.Errorf("%w: read %s key: %w", ErrCorruptManifest, field, err)
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return fmt.Errorf("%w: non-string key in %s", ErrCorruptManifest, field)
-		}
-		if !seen.AddString(key) {
-			return fmt.Errorf("%w: duplicate key %q in %s", ErrCorruptManifest, key, field)
-		}
-		if err := skipScalarToken(dec, field+"."+key); err != nil {
 			return err
 		}
+		if !seen.Add(keyBytes) {
+			return fmt.Errorf("%w: duplicate key %q in map object", ErrCorruptManifest, keyBytes)
+		}
+		s.skipWS()
+		if !s.consume(':') {
+			return fmt.Errorf("%w: expected ':' after map key %q", ErrCorruptManifest, keyBytes)
+		}
+		s.skipWS()
+		if err := s.scanScalar(string(keyBytes)); err != nil {
+			return err
+		}
+		s.skipWS()
+		if s.consume(',') {
+			continue
+		}
+		if s.consume('}') {
+			return nil
+		}
+		return fmt.Errorf("%w: expected ',' or '}' in map object", ErrCorruptManifest)
 	}
-	if _, err := dec.Token(); err != nil {
-		return fmt.Errorf("%w: close %s: %w", ErrCorruptManifest, field, err)
-	}
-	return nil
 }
 
 func (m *GenerationManifest) normalizeTables() {

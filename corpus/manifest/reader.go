@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -345,11 +347,14 @@ func (r *Reader) pinLocked(gen uint64, latest bool) (*ReaderPin, error) {
 		return nil, err
 	}
 	refs := m.allFileRefs()
-	byPath := make(map[string]fileRef, len(refs))
-	for _, ref := range refs {
-		byPath[ref.path] = ref
+	var refIdx bytemap.Table[uint32]
+	if len(refs) > 0 {
+		refIdx.Reserve(len(refs))
 	}
-	return &ReaderPin{reader: r, manifest: m, refs: byPath, file: pinFile, name: pinName}, nil
+	for i, ref := range refs {
+		refIdx.PutString(ref.path, uint32(i))
+	}
+	return &ReaderPin{reader: r, manifest: m, refs: refs, refIdx: refIdx, file: pinFile, name: pinName}, nil
 }
 
 // Close closes r. It returns ErrPinsActive (leaving r open) while any
@@ -375,7 +380,8 @@ func (r *Reader) Close() error {
 type ReaderPin struct {
 	reader   *Reader
 	manifest *GenerationManifest
-	refs     map[string]fileRef
+	refs     []fileRef
+	refIdx   bytemap.Table[uint32]
 	file     *os.File
 	name     string
 	released atomic.Bool
@@ -413,11 +419,12 @@ func (p *ReaderPin) OpenArtifact(relPath string) (*os.File, error) {
 	if p.released.Load() {
 		return nil, ErrPinReleased
 	}
-	ref, pinned := p.refs[relPath]
+	idx, pinned := p.refIdx.GetString(relPath)
 	if !pinned {
 		return nil, fmt.Errorf("%w: %q is not referenced by generation %d",
 			ErrMissingArtifact, relPath, p.manifest.Gen)
 	}
+	ref := p.refs[idx]
 	f, info, err := openRegularReadOnly(p.reader.root, p.reader.dirFile, relPath)
 	if err != nil {
 		return nil, err

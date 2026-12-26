@@ -1378,8 +1378,48 @@ func (s *Segment) findTermIdxPinned(term string) (uint32, bool) {
 	return lo, true
 }
 
+func (s *Segment) findTermIdxPinnedBytes(term []byte) (uint32, bool) {
+	n := s.termCount
+	if n == 0 || len(term) == 0 {
+		return 0, false
+	}
+	dict := s.termDictBytes
+	blob := s.termBlobBytes
+	lo, hi := uint32(0), n
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		off := int(mid) * int(termDictEntrySize)
+		tOff := int(binary.LittleEndian.Uint32(dict[off : off+4]))
+		tLen := int(binary.LittleEndian.Uint32(dict[off+4 : off+8]))
+		if bytes.Compare(blob[tOff:tOff+tLen], term) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= n {
+		return 0, false
+	}
+	off := int(lo) * int(termDictEntrySize)
+	tOff := int(binary.LittleEndian.Uint32(dict[off : off+4]))
+	tLen := int(binary.LittleEndian.Uint32(dict[off+4 : off+8]))
+	if !bytes.Equal(blob[tOff:tOff+tLen], term) {
+		return 0, false
+	}
+	return lo, true
+}
+
 func (s *Segment) termDFPinned(term string) uint32 {
 	idx, ok := s.findTermIdxPinned(term)
+	if !ok {
+		return 0
+	}
+	off := int(idx) * int(termDictEntrySize)
+	return binary.LittleEndian.Uint32(s.termDictBytes[off+8 : off+12])
+}
+
+func (s *Segment) termDFPinnedBytes(term []byte) uint32 {
+	idx, ok := s.findTermIdxPinnedBytes(term)
 	if !ok {
 		return 0
 	}
@@ -1466,11 +1506,21 @@ func (s *Segment) ForEachPosting(term string, fn func(localOrd uint32, tf uint32
 	pos := 0
 	var prev uint32
 	for i := uint32(0); i < df; i++ {
-		deltaOrd, n := binary.Uvarint(raw[pos:])
-		if n <= 0 {
+		if pos >= len(raw) {
 			return
 		}
-		pos += n
+		var deltaOrd uint64
+		if b0 := raw[pos]; b0 < 0x80 {
+			deltaOrd = uint64(b0)
+			pos++
+		} else {
+			var n int
+			deltaOrd, n = binary.Uvarint(raw[pos:])
+			if n <= 0 {
+				return
+			}
+			pos += n
+		}
 		var localOrd uint32
 		if i == 0 {
 			localOrd = uint32(deltaOrd)
@@ -1479,13 +1529,86 @@ func (s *Segment) ForEachPosting(term string, fn func(localOrd uint32, tf uint32
 		}
 		prev = localOrd
 
-		tfMinus1, n := binary.Uvarint(raw[pos:])
-		if n <= 0 {
+		if pos >= len(raw) {
 			return
 		}
-		pos += n
+		var tfMinus1 uint64
+		if b0 := raw[pos]; b0 < 0x80 {
+			tfMinus1 = uint64(b0)
+			pos++
+		} else {
+			var n int
+			tfMinus1, n = binary.Uvarint(raw[pos:])
+			if n <= 0 {
+				return
+			}
+			pos += n
+		}
 		if !fn(localOrd, uint32(tfMinus1)+1) {
 			return
+		}
+	}
+}
+
+// ForEachTermPosting iterates every (term, localOrd, tf) posting in Section 3
+// in ascending (term, localOrd) order with O(terms + postings) time and zero
+// binary searches. Callers must not retain term or invoke Close synchronously
+// inside fn (deadlock hazard). Zero allocations.
+func (s *Segment) ForEachTermPosting(fn func(term []byte, localOrd uint32, tf uint32) bool) {
+	if fn == nil || s == nil || s.region == nil || s.termCount == 0 {
+		return
+	}
+	if !s.region.Pin() {
+		return
+	}
+	defer s.region.Unpin()
+	for idx := uint32(0); idx < s.termCount; idx++ {
+		term, df := s.termEntryPinned(idx)
+		raw, _, _ := s.postingSliceByIdxPinned(idx)
+		pos := 0
+		var prev uint32
+		for i := uint32(0); i < df; i++ {
+			if pos >= len(raw) {
+				break
+			}
+			var deltaOrd uint64
+			if b0 := raw[pos]; b0 < 0x80 {
+				deltaOrd = uint64(b0)
+				pos++
+			} else {
+				var n int
+				deltaOrd, n = binary.Uvarint(raw[pos:])
+				if n <= 0 {
+					break
+				}
+				pos += n
+			}
+			var localOrd uint32
+			if i == 0 {
+				localOrd = uint32(deltaOrd)
+			} else {
+				localOrd = prev + 1 + uint32(deltaOrd)
+			}
+			prev = localOrd
+
+			if pos >= len(raw) {
+				break
+			}
+			var tfMinus1 uint64
+			if b0 := raw[pos]; b0 < 0x80 {
+				tfMinus1 = uint64(b0)
+				pos++
+			} else {
+				var n int
+				tfMinus1, n = binary.Uvarint(raw[pos:])
+				if n <= 0 {
+					break
+				}
+				pos += n
+			}
+			if !fn(term, localOrd, uint32(tfMinus1)+1) {
+				return
+			}
 		}
 	}
 }
@@ -1598,6 +1721,37 @@ func (s *Segment) ShadowedTermDF(term string) uint32 {
 	}
 	defer s.region.Unpin()
 	return s.shadowedTermDFPinned(term)
+}
+
+func (s *Segment) shadowedTermDFPinnedBytes(term []byte) uint32 {
+	n := s.shadowedDFCount
+	if n == 0 || len(term) == 0 {
+		return 0
+	}
+	tbl := s.shadowedDFTable
+	blob := s.shadowedDFTerms
+	lo, hi := uint32(0), n
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		off := int(mid) * int(shadowedDFEntrySize)
+		tOff := int(binary.LittleEndian.Uint32(tbl[off : off+4]))
+		tLen := int(binary.LittleEndian.Uint32(tbl[off+4 : off+8]))
+		if bytes.Compare(blob[tOff:tOff+tLen], term) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= n {
+		return 0
+	}
+	off := int(lo) * int(shadowedDFEntrySize)
+	tOff := int(binary.LittleEndian.Uint32(tbl[off : off+4]))
+	tLen := int(binary.LittleEndian.Uint32(tbl[off+4 : off+8]))
+	if !bytes.Equal(blob[tOff:tOff+tLen], term) {
+		return 0
+	}
+	return binary.LittleEndian.Uint32(tbl[off+8 : off+12])
 }
 
 func (s *Segment) shadowedTermDFPinned(term string) uint32 {

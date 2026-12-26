@@ -1,6 +1,7 @@
 package compact
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/corpus/delta"
 	"github.com/thesyncim/vibedb/corpus/deltavec"
 	"github.com/thesyncim/vibedb/corpus/lexstats"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 const (
@@ -175,7 +177,7 @@ func VerifyCompactionEquivalence(before, after View, opts VerifyOptions) (*Equiv
 type statsValues struct {
 	docs, totalTokens, vocab uint64
 	avgBits                  uint64
-	df                       map[string]uint64
+	df                       bytemap.Table[uint64]
 }
 
 func statsOf(sf *lexstats.StatsFile) statsValues {
@@ -184,10 +186,12 @@ func statsOf(sf *lexstats.StatsFile) statsValues {
 		totalTokens: sf.LiveTotalDocLen(),
 		vocab:       sf.VocabSize(),
 		avgBits:     math.Float64bits(sf.AvgDocLen()),
-		df:          make(map[string]uint64),
+	}
+	if sf.VocabSize() > 0 {
+		sv.df.Reserve(int(sf.VocabSize()))
 	}
 	sf.ForEachTerm(func(term []byte, _ uint32, df uint64) bool {
-		sv.df[string(term)] = df
+		sv.df.Put(term, df)
 		return true
 	})
 	return sv
@@ -197,7 +201,7 @@ func statsFromCounts(c lexCounts) statsValues {
 	return statsValues{
 		docs:        c.docs,
 		totalTokens: c.totalTokens,
-		vocab:       uint64(len(c.df)),
+		vocab:       uint64(c.df.Len()),
 		avgBits:     math.Float64bits(lexstats.AvgDocLenFrom(c.totalTokens, c.docs)),
 		df:          c.df,
 	}
@@ -212,20 +216,25 @@ func (a statsValues) diff(b statsValues) string {
 		return fmt.Sprintf("total length %d vs %d", a.totalTokens, b.totalTokens)
 	case a.avgBits != b.avgBits:
 		return fmt.Sprintf("average length bits %#x vs %#x", a.avgBits, b.avgBits)
-	case a.vocab != b.vocab || len(a.df) != len(b.df):
-		return fmt.Sprintf("vocabulary size %d vs %d", len(a.df), len(b.df))
+	case a.vocab != b.vocab || a.df.Len() != b.df.Len():
+		return fmt.Sprintf("vocabulary size %d vs %d", a.df.Len(), b.df.Len())
 	}
-	terms := make([]string, 0, len(a.df))
-	for term := range a.df {
-		terms = append(terms, term)
-	}
-	slices.Sort(terms)
-	for _, term := range terms {
-		if other, ok := b.df[term]; !ok || other != a.df[term] {
-			return fmt.Sprintf("document frequency of %q: %d vs %d", term, a.df[term], other)
+	var firstDiff string
+	var terms [][]byte
+	a.df.Iterate(func(term []byte, dfA uint64) bool {
+		if dfB, ok := b.df.Get(term); !ok || dfB != dfA {
+			terms = append(terms, term)
 		}
+		return true
+	})
+	if len(terms) > 0 {
+		slices.SortFunc(terms, bytes.Compare)
+		t := terms[0]
+		dfA, _ := a.df.Get(t)
+		dfB, _ := b.df.Get(t)
+		firstDiff = fmt.Sprintf("document frequency of %q: %d vs %d", t, dfA, dfB)
 	}
-	return ""
+	return firstDiff
 }
 
 func reconciledValues(v View) (statsValues, error) {
@@ -377,35 +386,108 @@ func verifyGraveyard(rep *EquivalenceReport, beforeLive, afterLive *liveSet, opt
 			return
 		}
 	}
-	live := make([]uint64, len(afterLive.docs))
-	for i := range afterLive.docs {
-		live[i] = afterLive.docs[i].ExternalID
+
+	// afterLive.docs is ordered ascending by ExternalID from collectLive; fall
+	// back to a sorted copy only if a caller constructs an unsorted liveSet.
+	liveSorted := true
+	for i := 1; i < len(afterLive.docs); i++ {
+		if afterLive.docs[i-1].ExternalID > afterLive.docs[i].ExternalID {
+			liveSorted = false
+			break
+		}
 	}
-	slices.Sort(live)
+	var liveFallback []uint64
+	if !liveSorted {
+		liveFallback = make([]uint64, len(afterLive.docs))
+		for i := range afterLive.docs {
+			liveFallback[i] = afterLive.docs[i].ExternalID
+		}
+		slices.Sort(liveFallback)
+	}
+	liveLen := len(afterLive.docs)
+	liveAt := func(idx int) uint64 {
+		if liveSorted {
+			return afterLive.docs[idx].ExternalID
+		}
+		return liveFallback[idx]
+	}
+
 	// Linear two-pointer check: graveyard must be disjoint from live.
 	li := 0
 	for _, extID := range grave {
-		for li < len(live) && live[li] < extID {
+		for li < liveLen && liveAt(li) < extID {
 			li++
 		}
-		if li < len(live) && live[li] == extID {
+		if li < liveLen && liveAt(li) == extID {
 			fail("graveyard lists live external ID 0x%016x", extID)
 		}
 	}
-	expected := make([]uint64, 0, len(opts.PreviousGraveyard)+len(beforeLive.removed))
-	expected = append(expected, opts.PreviousGraveyard...)
-	expected = append(expected, beforeLive.removed...)
+
+	prevG := opts.PreviousGraveyard
+	rem := beforeLive.removed
+	if slices.IsSorted(prevG) && slices.IsSorted(rem) {
+		// Zero-allocation linear merge-stream check over both sorted inputs.
+		pi, ri, gi := 0, 0, 0
+		li = 0
+		var prevExp uint64
+		hasPrevExp := false
+		for pi < len(prevG) || ri < len(rem) {
+			var extID uint64
+			if pi < len(prevG) && (ri >= len(rem) || prevG[pi] <= rem[ri]) {
+				extID = prevG[pi]
+				pi++
+			} else {
+				extID = rem[ri]
+				ri++
+			}
+			if hasPrevExp && prevExp == extID {
+				continue
+			}
+			hasPrevExp = true
+			prevExp = extID
+			for li < liveLen && liveAt(li) < extID {
+				li++
+			}
+			if li < liveLen && liveAt(li) == extID {
+				continue
+			}
+			for gi < len(grave) && grave[gi] < extID {
+				gi++
+			}
+			if gi >= len(grave) || grave[gi] != extID {
+				fail("graveyard forgot removed external ID 0x%016x", extID)
+			}
+		}
+		pi, ri = 0, 0
+		for _, extID := range grave {
+			for pi < len(prevG) && prevG[pi] < extID {
+				pi++
+			}
+			for ri < len(rem) && rem[ri] < extID {
+				ri++
+			}
+			inPrev := pi < len(prevG) && prevG[pi] == extID
+			inRem := ri < len(rem) && rem[ri] == extID
+			if !inPrev && !inRem {
+				fail("graveyard lists external ID 0x%016x that was never removed", extID)
+			}
+		}
+		return
+	}
+
+	expected := make([]uint64, 0, len(prevG)+len(rem))
+	expected = append(expected, prevG...)
+	expected = append(expected, rem...)
 	slices.Sort(expected)
-	// Linear two-pointer check: every non-live expected ID must appear in grave.
 	li, gi := 0, 0
 	for i, extID := range expected {
 		if i > 0 && expected[i-1] == extID {
 			continue
 		}
-		for li < len(live) && live[li] < extID {
+		for li < liveLen && liveAt(li) < extID {
 			li++
 		}
-		if li < len(live) && live[li] == extID {
+		if li < liveLen && liveAt(li) == extID {
 			continue
 		}
 		for gi < len(grave) && grave[gi] < extID {
@@ -415,7 +497,6 @@ func verifyGraveyard(rep *EquivalenceReport, beforeLive, afterLive *liveSet, opt
 			fail("graveyard forgot removed external ID 0x%016x", extID)
 		}
 	}
-	// Linear two-pointer check: every graveyard ID must be in expected.
 	ei := 0
 	for _, extID := range grave {
 		for ei < len(expected) && expected[ei] < extID {

@@ -1,6 +1,7 @@
 package lexstats
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -134,18 +135,26 @@ type deltaReconcileResult struct {
 	liveTotalDocLen      uint64
 	termTable            bytemap.Table[uint32]
 	termStats            []reconcileTermStat
-	touchedTerms         []string
+	touchedTerms         [][]byte
 }
 
-func (r *deltaReconcileResult) shadowedDF(term string) uint64 {
+func (r *deltaReconcileResult) termStatsFor(term string) (shadowedDF, deltaDF uint64) {
 	if idx, ok := r.termTable.GetString(term); ok {
+		st := r.termStats[idx]
+		return st.shadowedBaseDF, st.deltaLiveDF
+	}
+	return 0, 0
+}
+
+func (r *deltaReconcileResult) shadowedDFBytes(term []byte) uint64 {
+	if idx, ok := r.termTable.Get(term); ok {
 		return r.termStats[idx].shadowedBaseDF
 	}
 	return 0
 }
 
-func (r *deltaReconcileResult) deltaDF(term string) uint64 {
-	if idx, ok := r.termTable.GetString(term); ok {
+func (r *deltaReconcileResult) deltaDFBytes(term []byte) uint64 {
+	if idx, ok := r.termTable.Get(term); ok {
 		return r.termStats[idx].deltaLiveDF
 	}
 	return 0
@@ -298,12 +307,12 @@ func computeDeltaReconciliation(
 			extracts[di] = ex
 		}
 
-		// Query DeltaStack.TermDFDelta for exact live delta DF (subtracting
+		// Query DeltaStack.TermDFDeltaBytes for exact live delta DF (subtracting
 		// shadowed earlier-delta docs) and Section 5 shadowed DF across all
-		// touched terms.
+		// touched terms without string allocations.
 		termTable.Iterate(func(term []byte, idx uint32) bool {
 			st := &termStats[idx]
-			added, shadowed := stack.TermDFDelta(string(term))
+			added, shadowed := stack.TermDFDeltaBytes(term)
 			if st.flags&reconcileTermDelta != 0 && added > 0 {
 				st.deltaLiveDF = uint64(added)
 			}
@@ -454,16 +463,16 @@ func computeDeltaReconciliation(
 	}
 
 	var dfErr error
-	var touched []string
+	touched := make([][]byte, 0, len(termStats))
 	termTable.Iterate(func(term []byte, idx uint32) bool {
 		st := termStats[idx]
 		if st.shadowedBaseDF > shadowedBaseCount {
 			dfErr = fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds shadowed base doc count %d",
-				ErrInvalidStats, ErrCorruptStats, st.shadowedBaseDF, string(term), shadowedBaseCount)
+				ErrInvalidStats, ErrCorruptStats, st.shadowedBaseDF, term, shadowedBaseCount)
 			return false
 		}
 		if st.shadowedBaseDF > 0 || st.deltaLiveDF > 0 {
-			touched = append(touched, string(term))
+			touched = append(touched, term)
 		}
 		return true
 	})
@@ -487,7 +496,7 @@ func computeDeltaReconciliation(
 			ErrInvalidStats, ErrCorruptStats, liveTotalDocLen)
 	}
 
-	slices.Sort(touched)
+	slices.SortFunc(touched, bytes.Compare)
 
 	return deltaReconcileResult{
 		deltaSeq:             maxDeltaSeq,
@@ -662,13 +671,14 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 			sortedTerms = append(sortedTerms, base.Terms[i].Term)
 		}
 	}
-	for _, t := range rec.touchedTerms {
-		if idx, ok := baseTerms.GetString(t); ok && baseEntries[idx].df > 0 {
+	for _, tb := range rec.touchedTerms {
+		if idx, ok := baseTerms.Get(tb); ok && baseEntries[idx].df > 0 {
 			continue
 		}
-		sortedTerms = append(sortedTerms, t)
+		sortedTerms = append(sortedTerms, string(tb))
 	}
 	slices.Sort(sortedTerms)
+	b.Reserve(len(sortedTerms))
 
 	var nextNewID uint64
 	if base.PreserveBaseTermIDs && hasBaseID {
@@ -681,12 +691,11 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 		if existed {
 			bDF = baseEntries[baseIdx].df
 		}
-		sDF := rec.shadowedDF(t)
+		sDF, dDF := rec.termStatsFor(t)
 		if sDF > bDF {
 			return nil, fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds base df %d",
 				ErrInvalidStats, ErrCorruptStats, sDF, t, bDF)
 		}
-		dDF := rec.deltaDF(t)
 		liveDF, carry := bits.Add64(bDF-sDF, dDF, 0)
 		if carry != 0 {
 			return nil, fmt.Errorf("%w: live df for term %q overflows uint64", ErrTooLarge, t)
@@ -849,17 +858,17 @@ func NewOverlay(base *StatsFile, stack *delta.DeltaStack, opts OverlayOptions) (
 		// deterministic TermID assignment for brand-new delta-only terms.
 		var totalTermBytes uint64
 		for _, term := range rec.touchedTerms {
-			baseID, _, inBase := base.lookupTermPinned(term)
+			baseID, _, inBase := base.lookupTermPinnedBytes(term)
 			var baseDF uint64
 			if inBase {
 				baseDF = base.dfPinned(baseID)
 			}
-			sDF := rec.shadowedDF(term)
+			sDF := rec.shadowedDFBytes(term)
 			if sDF > baseDF {
 				return fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds base df %d",
 					ErrInvalidStats, ErrCorruptStats, sDF, term, baseDF)
 			}
-			dDF := rec.deltaDF(term)
+			dDF := rec.deltaDFBytes(term)
 			liveDF, carry := bits.Add64(baseDF-sDF, dDF, 0)
 			if carry != 0 {
 				return fmt.Errorf("%w: live df for term %q overflows uint64", ErrTooLarge, term)
@@ -1484,11 +1493,11 @@ func (o *StatsOverlay) toBuilder() (*Builder, error) {
 		if e.df == 0 {
 			continue
 		}
-		termStr := string(o.overrideTermBlob[e.off : e.off+e.length])
-		if _, dup := b.seenTerms[termStr]; dup {
+		termBytes := o.overrideTermBlob[e.off : e.off+e.length]
+		if b.seenTerms.Has(termBytes) {
 			continue
 		}
-		if err := b.AddTerm(termStr, e.df); err != nil {
+		if err := b.AddTerm(string(termBytes), e.df); err != nil {
 			return nil, err
 		}
 	}

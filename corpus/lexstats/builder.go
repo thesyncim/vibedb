@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // TempPrefix marks temporary staging files created by Builder.WriteFile prior
@@ -103,7 +105,7 @@ type Builder struct {
 	cfg            BuilderConfig
 	mode           uint8
 	entries        []builderEntry
-	seenTerms      map[string]struct{}
+	seenTerms      bytemap.Set
 	seenIDs        map[uint32]struct{}
 	totalTermBytes uint64
 	maxDF          uint64
@@ -115,10 +117,23 @@ func NewBuilder(cfg BuilderConfig) (*Builder, error) {
 		return nil, err
 	}
 	return &Builder{
-		cfg:       cfg,
-		seenTerms: make(map[string]struct{}),
-		seenIDs:   make(map[uint32]struct{}),
+		cfg:     cfg,
+		seenIDs: make(map[uint32]struct{}),
 	}, nil
+}
+
+// Reserve pre-sizes internal builder tables for n expected terms to avoid
+// incremental slice and hash-table growth during bulk inserts.
+func (b *Builder) Reserve(n int) {
+	if b == nil || n <= 0 {
+		return
+	}
+	if cap(b.entries) < n {
+		grown := make([]builderEntry, len(b.entries), n)
+		copy(grown, b.entries)
+		b.entries = grown
+	}
+	b.seenTerms.Reserve(n)
 }
 
 // AddTerm records a live UTF-8 term and its exact document frequency (1 <= df <= LiveDocCount).
@@ -137,14 +152,14 @@ func (b *Builder) AddTerm(term string, df uint64) error {
 	if err := b.validateDF(df, term); err != nil {
 		return err
 	}
-	if _, dup := b.seenTerms[term]; dup {
+	if b.seenTerms.HasString(term) {
 		return fmt.Errorf("%w: duplicate term %q", ErrInvalidStats, term)
 	}
 	if err := b.checkAddCapacity(uint64(len(term))); err != nil {
 		return err
 	}
 	b.mode = termModeStringAutoID
-	b.seenTerms[term] = struct{}{}
+	b.seenTerms.AddString(term)
 	b.entries = append(b.entries, builderEntry{term: term, df: df})
 	b.totalTermBytes += uint64(len(term))
 	if df > b.maxDF {
@@ -198,7 +213,7 @@ func (b *Builder) AddTermWithID(termID uint32, term string, df uint64) error {
 	if _, dup := b.seenIDs[termID]; dup {
 		return fmt.Errorf("%w: duplicate term_id %d", ErrInvalidStats, termID)
 	}
-	if _, dup := b.seenTerms[term]; dup {
+	if b.seenTerms.HasString(term) {
 		return fmt.Errorf("%w: duplicate term %q", ErrInvalidStats, term)
 	}
 	if err := b.checkAddCapacity(uint64(len(term))); err != nil {
@@ -206,7 +221,7 @@ func (b *Builder) AddTermWithID(termID uint32, term string, df uint64) error {
 	}
 	b.mode = termModeExplicitIDAndString
 	b.seenIDs[termID] = struct{}{}
-	b.seenTerms[term] = struct{}{}
+	b.seenTerms.AddString(term)
 	b.entries = append(b.entries, builderEntry{termID: termID, term: term, df: df})
 	b.totalTermBytes += uint64(len(term))
 	if df > b.maxDF {
@@ -394,11 +409,12 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, Summary, error) {
 
 	nTerms := len(b.entries)
 	var (
-		sec0       []byte
-		sec1       []byte
-		denseIDs   bool
-		hasDict    bool
-		sortedByID []builderEntry
+		sec0Len      uint64
+		sec1TableEnd uint64
+		sec1Len      uint64
+		denseIDs     bool
+		hasDict      bool
+		sortedByID   []builderEntry
 	)
 
 	if nTerms > 0 {
@@ -459,74 +475,20 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, Summary, error) {
 			hasDict = true
 		}
 
-		// Build Section 0: sorted (TermID, Reserved=0, DF).
-		sec0Len, ok := checkedMulAdd64(termStatsSubHeaderSize, uint64(nTerms), uint64(TermStatRecordSize))
+		var ok bool
+		sec0Len, ok = checkedMulAdd64(termStatsSubHeaderSize, uint64(nTerms), uint64(TermStatRecordSize))
 		if !ok || sec0Len > maxBytes {
 			return nil, Summary{}, fmt.Errorf("%w: section 0 size exceeds platform limit", ErrTooLarge)
 		}
-		sec0 = make([]byte, int(sec0Len))
-		binary.LittleEndian.PutUint32(sec0[0:4], uint32(nTerms))
-		binary.LittleEndian.PutUint32(sec0[4:8], TermStatRecordSize)
-		pos := int(termStatsSubHeaderSize)
-		for _, e := range sortedByID {
-			binary.LittleEndian.PutUint32(sec0[pos:pos+4], e.termID)
-			binary.LittleEndian.PutUint32(sec0[pos+4:pos+8], 0)
-			binary.LittleEndian.PutUint64(sec0[pos+8:pos+16], e.df)
-			pos += int(TermStatRecordSize)
-		}
-
-		// Build Section 1: sorted UTF-8 term -> (TermID, EntryIdx).
 		if hasDict {
-			type dictItem struct {
-				term     string
-				termID   uint32
-				entryIdx uint32
-			}
-			items := make([]dictItem, nTerms)
-			for i, e := range sortedByID {
-				items[i] = dictItem{
-					term:     e.term,
-					termID:   e.termID,
-					entryIdx: uint32(i),
-				}
-			}
-			if b.mode != termModeStringAutoID {
-				slices.SortFunc(items, func(a, c dictItem) int {
-					if a.term < c.term {
-						return -1
-					}
-					if a.term > c.term {
-						return 1
-					}
-					return 0
-				})
-			}
-
-			sec1TableEnd, ok := checkedMulAdd64(termDictSubHeaderSize, uint64(nTerms), uint64(termDictEntrySize))
+			sec1TableEnd, ok = checkedMulAdd64(termDictSubHeaderSize, uint64(nTerms), uint64(termDictEntrySize))
 			if !ok {
 				return nil, Summary{}, fmt.Errorf("%w: section 1 table size overflow", ErrTooLarge)
 			}
-			sec1Len, carry := bits.Add64(sec1TableEnd, b.totalTermBytes, 0)
+			var carry uint64
+			sec1Len, carry = bits.Add64(sec1TableEnd, b.totalTermBytes, 0)
 			if carry != 0 || sec1Len > maxBytes {
 				return nil, Summary{}, fmt.Errorf("%w: section 1 size exceeds platform limit", ErrTooLarge)
-			}
-
-			sec1 = make([]byte, int(sec1Len))
-			binary.LittleEndian.PutUint32(sec1[0:4], uint32(nTerms))
-			binary.LittleEndian.PutUint32(sec1[4:8], termDictEntrySize)
-			binary.LittleEndian.PutUint64(sec1[8:16], b.totalTermBytes)
-			ePos := int(termDictSubHeaderSize)
-			blobBase := int(sec1TableEnd)
-			var termOff uint32
-			for _, it := range items {
-				tLen := uint32(len(it.term))
-				binary.LittleEndian.PutUint32(sec1[ePos:ePos+4], termOff)
-				binary.LittleEndian.PutUint32(sec1[ePos+4:ePos+8], tLen)
-				binary.LittleEndian.PutUint32(sec1[ePos+8:ePos+12], it.termID)
-				binary.LittleEndian.PutUint32(sec1[ePos+12:ePos+16], it.entryIdx)
-				ePos += int(termDictEntrySize)
-				copy(sec1[blobBase+int(termOff):blobBase+int(termOff)+int(tLen)], it.term)
-				termOff += tLen
 			}
 		}
 	}
@@ -551,23 +513,23 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, Summary, error) {
 		hdr.Flags |= FlagDenseTermIDs
 	}
 
-	sections := [SectionCount][]byte{sec0, sec1}
+	secLens := [SectionCount]uint64{sec0Len, sec1Len}
 	cursor := SectionAlign
 	for i := 0; i < SectionCount; i++ {
-		if len(sections[i]) == 0 {
+		if secLens[i] == 0 {
 			continue
 		}
 		aligned, ok := align64KiB(cursor)
 		if !ok {
 			return nil, Summary{}, fmt.Errorf("%w: section %d alignment overflow", ErrTooLarge, i)
 		}
-		end, carry := bits.Add64(aligned, uint64(len(sections[i])), 0)
+		end, carry := bits.Add64(aligned, secLens[i], 0)
 		if carry != 0 || end > maxBytes {
 			return nil, Summary{}, fmt.Errorf("%w: section %d exceeds platform size limit", ErrTooLarge, i)
 		}
 		hdr.Sections[i] = SectionDesc{
 			Offset: aligned,
-			Length: uint64(len(sections[i])),
+			Length: secLens[i],
 		}
 		hdr.Flags |= uint32(1) << i
 		cursor = end
@@ -579,13 +541,66 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, Summary, error) {
 	}
 	hdr.FileSize = totalSize
 
+	// Single allocation; write Section 0 and Section 1 directly into out.
 	out := make([]byte, int(totalSize))
-	for i := 0; i < SectionCount; i++ {
-		if len(sections[i]) == 0 {
-			continue
+	if sec0Len > 0 {
+		sec0 := out[int(hdr.Sections[SectionTermStats].Offset) : int(hdr.Sections[SectionTermStats].Offset)+int(sec0Len)]
+		binary.LittleEndian.PutUint32(sec0[0:4], uint32(nTerms))
+		binary.LittleEndian.PutUint32(sec0[4:8], TermStatRecordSize)
+		pos := int(termStatsSubHeaderSize)
+		for _, e := range sortedByID {
+			binary.LittleEndian.PutUint32(sec0[pos:pos+4], e.termID)
+			binary.LittleEndian.PutUint32(sec0[pos+4:pos+8], 0)
+			binary.LittleEndian.PutUint64(sec0[pos+8:pos+16], e.df)
+			pos += int(TermStatRecordSize)
 		}
-		off := int(hdr.Sections[i].Offset)
-		copy(out[off:off+len(sections[i])], sections[i])
+	}
+	if sec1Len > 0 {
+		sec1 := out[int(hdr.Sections[SectionTermDict].Offset) : int(hdr.Sections[SectionTermDict].Offset)+int(sec1Len)]
+		binary.LittleEndian.PutUint32(sec1[0:4], uint32(nTerms))
+		binary.LittleEndian.PutUint32(sec1[4:8], termDictEntrySize)
+		binary.LittleEndian.PutUint64(sec1[8:16], b.totalTermBytes)
+		ePos := int(termDictSubHeaderSize)
+		blobBase := int(sec1TableEnd)
+		var termOff uint32
+		if b.mode == termModeStringAutoID {
+			for i, e := range sortedByID {
+				tLen := uint32(len(e.term))
+				binary.LittleEndian.PutUint32(sec1[ePos:ePos+4], termOff)
+				binary.LittleEndian.PutUint32(sec1[ePos+4:ePos+8], tLen)
+				binary.LittleEndian.PutUint32(sec1[ePos+8:ePos+12], e.termID)
+				binary.LittleEndian.PutUint32(sec1[ePos+12:ePos+16], uint32(i))
+				ePos += int(termDictEntrySize)
+				copy(sec1[blobBase+int(termOff):blobBase+int(termOff)+int(tLen)], e.term)
+				termOff += tLen
+			}
+		} else {
+			order := make([]uint32, nTerms)
+			for i := range order {
+				order[i] = uint32(i)
+			}
+			slices.SortFunc(order, func(a, c uint32) int {
+				ta, tc := sortedByID[a].term, sortedByID[c].term
+				if ta < tc {
+					return -1
+				}
+				if ta > tc {
+					return 1
+				}
+				return 0
+			})
+			for _, idx := range order {
+				e := sortedByID[idx]
+				tLen := uint32(len(e.term))
+				binary.LittleEndian.PutUint32(sec1[ePos:ePos+4], termOff)
+				binary.LittleEndian.PutUint32(sec1[ePos+4:ePos+8], tLen)
+				binary.LittleEndian.PutUint32(sec1[ePos+8:ePos+12], e.termID)
+				binary.LittleEndian.PutUint32(sec1[ePos+12:ePos+16], idx)
+				ePos += int(termDictEntrySize)
+				copy(sec1[blobBase+int(termOff):blobBase+int(termOff)+int(tLen)], e.term)
+				termOff += tLen
+			}
+		}
 	}
 
 	hdr.BodyXXH64 = computeBodyXXH64(out[HeaderSize:])
@@ -594,6 +609,8 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, Summary, error) {
 	binary.LittleEndian.PutUint64(out[headerHashOff:headerHashEnd], hdr.HeaderXXH64)
 
 	sum := sha256.Sum256(out)
+	var hexBuf [64]byte
+	hex.Encode(hexBuf[:], sum[:])
 	summary := Summary{
 		BaseGen:              hdr.BaseGen,
 		DeltaSeq:             hdr.DeltaSeq,
@@ -608,7 +625,7 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, Summary, error) {
 		HasTermDict:          hasDict,
 		DenseTermIDs:         denseIDs,
 		SizeBytes:            int64(totalSize),
-		SHA256:               hex.EncodeToString(sum[:]),
+		SHA256:               string(hexBuf[:]),
 		HeaderXXH64:          hdr.HeaderXXH64,
 		BodyXXH64:            hdr.BodyXXH64,
 	}

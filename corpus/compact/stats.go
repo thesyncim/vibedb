@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/corpus/delta"
 	"github.com/thesyncim/vibedb/corpus/lexstats"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // baseStats adapts a BaseReader to the exact base statistics and hooks that
@@ -59,11 +60,11 @@ func reconciledStats(v View) (*lexstats.Builder, error) {
 type lexCounts struct {
 	docs        uint64
 	totalTokens uint64
-	df          map[string]uint64
+	df          bytemap.Table[uint64]
 }
 
 func countLexical(docs []Doc) (lexCounts, error) {
-	c := lexCounts{docs: uint64(len(docs)), df: make(map[string]uint64)}
+	c := lexCounts{docs: uint64(len(docs))}
 	for i := range docs {
 		total, carry := bits.Add64(c.totalTokens, uint64(docs[i].TokenCount), 0)
 		if carry != 0 {
@@ -71,19 +72,14 @@ func countLexical(docs []Doc) (lexCounts, error) {
 		}
 		c.totalTokens = total
 		for _, tf := range docs[i].Terms {
-			c.df[tf.Term]++
+			if p, ok := c.df.GetPtrString(tf.Term); ok {
+				*p++
+			} else {
+				c.df.PutString(tf.Term, 1)
+			}
 		}
 	}
 	return c, nil
-}
-
-func (c lexCounts) sortedTerms() []string {
-	terms := make([]string, 0, len(c.df))
-	for t := range c.df {
-		terms = append(terms, t)
-	}
-	slices.Sort(terms)
-	return terms
 }
 
 // pureBaseStats builds the VLXS0001 image of a freshly compacted base.
@@ -96,8 +92,31 @@ func pureBaseStats(baseGen uint64, c lexCounts) ([]byte, lexstats.Summary, error
 	if err != nil {
 		return nil, lexstats.Summary{}, err
 	}
-	for _, term := range c.sortedTerms() {
-		if err := b.AddTerm(term, c.df[term]); err != nil {
+	nTerms := c.df.Len()
+	if nTerms == 0 {
+		return b.BuildBytes()
+	}
+	type termDF struct {
+		term string
+		df   uint64
+	}
+	items := make([]termDF, 0, nTerms)
+	c.df.Iterate(func(term []byte, df uint64) bool {
+		items = append(items, termDF{term: string(term), df: df})
+		return true
+	})
+	slices.SortFunc(items, func(a, b termDF) int {
+		if a.term < b.term {
+			return -1
+		}
+		if a.term > b.term {
+			return 1
+		}
+		return 0
+	})
+	b.Reserve(len(items))
+	for _, it := range items {
+		if err := b.AddTerm(it.term, it.df); err != nil {
 			return nil, lexstats.Summary{}, err
 		}
 	}
