@@ -537,15 +537,6 @@ func storeIndexBuildBulk(pending map[uint64][]storeIndexChunkMask) *storeIndexPo
 	return storeIndexPostingBuild(leaves, 0)
 }
 
-func storeIndexApplyBulk(root *storeIndexPostingNode, pending map[uint64][]storeIndexChunkMask) *storeIndexPostingNode {
-	for hash, entries := range pending {
-		masks, _ := storeIndexPostingLookup(root, hash)
-		masks = storeIndexMergeBulkMasks(masks, entries)
-		root = storeIndexPostingInsert(root, 0, &storeIndexPostingLeaf{hash: hash, masks: masks})
-	}
-	return root
-}
-
 // storeIndexMergeBulkMasks merges an ordered backfill suffix into one current
 // posting directly in the persistent radix tree without allocating an
 // intermediate merged slice. Untouched subtrees of current are shared directly

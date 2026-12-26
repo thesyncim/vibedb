@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"hash/maphash"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/storemem"
 )
 
 func TestStoreMappedKeysGroupProbeCollisionDifferential(t *testing.T) {
@@ -47,4 +49,28 @@ func TestStoreMappedKeysGroupProbeCollisionDifferential(t *testing.T) {
 	if mapped.insert(maphash.String(seed, "collision-key-100")&7, 100) {
 		t.Fatal("duplicate insertion succeeded")
 	}
+}
+
+func TestStoreMappedKeysReleaseClosesSourceBlockWithoutMainBlock(t *testing.T) {
+	sourceBlock, err := storemem.Allocate(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &storeMappedKeys{
+		source:      sourceBlock.Bytes(),
+		sourceBlock: sourceBlock,
+	}
+	m.release()
+	if m.sourceBlock != nil {
+		t.Fatal("expected sourceBlock to be cleared on release")
+	}
+	if m.source != nil {
+		t.Fatal("expected source to be cleared on release")
+	}
+	if got := m.externalBytes(); got != 0 {
+		t.Fatalf("externalBytes = %d, want 0", got)
+	}
+	// Double release and nil release must be safe.
+	m.release()
+	(*storeMappedKeys)(nil).release()
 }

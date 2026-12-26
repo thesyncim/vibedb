@@ -205,11 +205,7 @@ func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 		shared.refs++
 		c.exactAliases++
 		c.putIndexLocked(name, shared)
-		next := *state
-		next.Generation++
-		next.Indexes = c.indexInfosLocked()
-		next.secondary = c.indexSnapshotsLocked()
-		c.state.Store(&next)
+		c.publishIndexStateLocked(state)
 		return storeLogicalIndexInfo(name, shared), nil
 	}
 	exact.seed = state.seed
@@ -223,11 +219,7 @@ func (c *Table) CreateIndex(def IndexDefinition) (IndexInfo, error) {
 	copy(b.info.Columns[:], exact.Specs[:exact.N])
 	b.updateState()
 	c.putIndexLocked(name, b)
-	next := *state
-	next.Generation++
-	next.Indexes = c.indexInfosLocked()
-	next.secondary = c.indexSnapshotsLocked()
-	c.state.Store(&next)
+	c.publishIndexStateLocked(state)
 	return storeLogicalIndexInfo(name, b), nil
 }
 
@@ -247,15 +239,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			if err != nil {
 				return IndexInfo{}, err
 			}
-			if c.tinCache == nil {
-				c.tinCache = make(map[*State]*tinStateCache)
-			}
-			entry := c.tinCache[state]
-			if entry == nil {
-				entry = newTinStateCache()
-				c.tinCache[state] = entry
-			}
-			entry.put(name, tinCacheEntry{path: tdef.path, index: ix})
+			c.cacheTinIndexLocked(state, name, tdef.path, ix)
 			c.tinFullBuilds++
 		}
 		return tinIndexInfo(tdef), nil
@@ -323,11 +307,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 			}
 		} else {
 			if len(bulk.groups) != 0 {
-				if bulkRoot == nil {
-					b.root = storeIndexBuildBulkMap(&bulk)
-				} else {
-					b.root = storeIndexApplyBulkMap(bulkRoot, &bulk)
-				}
+				b.root = storeIndexApplyBulkMap(bulkRoot, &bulk)
 			}
 			base, err = newStorePackedIndexFromRoot(b.root)
 			if err != nil {
@@ -349,11 +329,7 @@ func (c *Table) BackfillIndex(name string, maxChunks int) (IndexInfo, error) {
 	}
 	b.updateState()
 	if changed {
-		next := *state
-		next.Generation++
-		next.Indexes = c.indexInfosLocked()
-		next.secondary = c.indexSnapshotsLocked()
-		c.state.Store(&next)
+		c.publishIndexStateLocked(state)
 	}
 	return storeLogicalIndexInfo(name, b), nil
 }
@@ -370,35 +346,28 @@ func (c *Table) DropIndex(name string) error {
 	defer c.mu.Unlock()
 	if c.tinDefByName.HasString(name) {
 		c.dropTinIndexLocked(name)
-		state := c.state.Load()
-		if state == nil {
-			return nil
+	} else {
+		b, ok := c.deleteIndexLocked(name)
+		if !ok {
+			return ErrIndexNotFound
 		}
-		next := *state
-		next.Generation++
-		next.Indexes = c.indexInfosLocked()
-		next.secondary = c.indexSnapshotsLocked()
-		c.state.Store(&next)
-		return nil
+		if b.refs > 1 {
+			b.refs--
+			c.exactAliases--
+		}
 	}
-	b, ok := c.deleteIndexLocked(name)
-	if !ok {
-		return ErrIndexNotFound
+	if state := c.state.Load(); state != nil {
+		c.publishIndexStateLocked(state)
 	}
-	if b.refs > 1 {
-		b.refs--
-		c.exactAliases--
-	}
-	state := c.state.Load()
-	if state == nil {
-		return nil
-	}
+	return nil
+}
+
+func (c *Table) publishIndexStateLocked(state *State) {
 	next := *state
 	next.Generation++
 	next.Indexes = c.indexInfosLocked()
 	next.secondary = c.indexSnapshotsLocked()
 	c.state.Store(&next)
-	return nil
 }
 
 func (b *storeIndexBuild) has(id uint32) bool {
@@ -522,13 +491,7 @@ func (c *Table) indexSnapshotsLocked() []storeIndexSnapshot {
 		})
 	}
 	slices.SortFunc(out, func(a, b storeIndexSnapshot) int {
-		if a.name < b.name {
-			return -1
-		}
-		if a.name > b.name {
-			return 1
-		}
-		return 0
+		return strings.Compare(a.name, b.name)
 	})
 	return out
 }
@@ -545,13 +508,7 @@ func (c *Table) indexInfosLocked() []IndexInfo {
 		out = append(out, tinIndexInfo(tdef))
 	}
 	slices.SortFunc(out, func(a, b IndexInfo) int {
-		if a.Name < b.Name {
-			return -1
-		}
-		if a.Name > b.Name {
-			return 1
-		}
-		return 0
+		return strings.Compare(a.Name, b.Name)
 	})
 	return out
 }

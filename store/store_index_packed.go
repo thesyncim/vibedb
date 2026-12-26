@@ -551,10 +551,12 @@ func (p *storePackedIndex) lookup(hash uint64) (storeio.PostingSegmentView, bool
 	}
 	ref := refs[low]
 	if int(ref.page) >= len(p.views) {
+		runtime.KeepAlive(p)
 		return storeio.PostingSegmentView{}, false
 	}
 	segment, ok := p.views[ref.page].SegmentAt(int(ref.segment))
 	if !ok || segment.Header().StreamID != uint32(low+1) || segment.Header().TupleHash != hash {
+		runtime.KeepAlive(p)
 		return storeio.PostingSegmentView{}, false
 	}
 	runtime.KeepAlive(p)
@@ -625,6 +627,7 @@ func (it *storePackedIndexIterator) next() (uint32, uint64, bool) {
 		}
 		segment, ok := it.index.views[page].SegmentAt(int(link.Segment))
 		if !ok || segment.Header().StreamID != it.streamID || segment.Header().TupleHash != it.hash {
+			runtime.KeepAlive(it.index)
 			it.index = nil
 			return 0, 0, false
 		}

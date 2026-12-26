@@ -182,7 +182,7 @@ func buildStoreDocumentTemplates(chunks storeChunkVector, count int) ([]*Documen
 					total -= candidate.saving
 					candidate.template = uint32(len(templates))
 					templates = append(templates, newStoreDocumentTemplate(candidate.index))
-					kind, _ := storeDocumentTemplateStorage(candidate.index)
+					kind, _, _ := storeDocumentTemplateMetrics(candidate.index)
 					layouts[candidate.firstRow] = storeMakeOwnedRowLayout(kind, candidate.template, true)
 				}
 				rowTplKind, rowTplWidth, rowTplSpans = storeDocumentTemplateMetrics(index)
@@ -308,8 +308,7 @@ func storeOwnedDocumentEnd(start uint64, index vibejson.Index, ref ShapeTapeRef,
 	count, width := len(index.Entries), uint64(unsafe.Sizeof(vibejson.IndexEntry{}))
 	switch {
 	case template:
-		kind, width = storeDocumentTemplateStorage(index)
-		count = storeDocumentTemplateSpanCount(index)
+		kind, width, count = storeDocumentTemplateMetrics(index)
 	case ref.Narrow:
 		kind, count, width = narrowKind, len(ref.Rec.Fields), narrowWidth
 	case ref.Rec != nil:
@@ -367,12 +366,11 @@ func storeOwnedNarrowStorageWidth(kind uint8) uint64 {
 	}
 }
 
-// storeDocumentTemplateStorage selects the narrowest span encoding for one
-// row. The root span lives in the row descriptor, so only non-key descendants
+// storeDocumentTemplateMetrics selects the narrowest span encoding for one
+// row and counts non-key descendant spans in a single pass over index.Entries.
+// The root span lives in the row descriptor, so only non-key descendants
 // participate. The choice is per row; one template may serve mixed document
 // sizes without widening its small rows.
-// storeDocumentTemplateMetrics selects the narrowest span encoding and counts
-// non-key descendant spans in a single pass over index.Entries.
 func storeDocumentTemplateMetrics(index vibejson.Index) (uint8, uint64, int) {
 	shortSrc := len(index.Src) <= int(^uint8(0))
 	wideSpan := false
@@ -393,27 +391,4 @@ func storeDocumentTemplateMetrics(index vibejson.Index) (uint8, uint64, int) {
 		return storeOwnedDocTemplate, storeOwnedTemplateSpanLen, count
 	}
 	return storeOwnedDocTemplateLength8, storeOwnedTemplateLength8SpanLen, count
-}
-
-func storeDocumentTemplateStorage(index vibejson.Index) (uint8, uint64) {
-	if len(index.Src) <= int(^uint8(0)) {
-		return storeOwnedDocTemplate8, storeOwnedTemplate8SpanLen
-	}
-	for i := 1; i < len(index.Entries); i++ {
-		entry := &index.Entries[i]
-		if entry.Flags()&document.TapeFlagKey == 0 && entry.End-entry.Start > uint32(^uint8(0)) {
-			return storeOwnedDocTemplate, storeOwnedTemplateSpanLen
-		}
-	}
-	return storeOwnedDocTemplateLength8, storeOwnedTemplateLength8SpanLen
-}
-
-func storeDocumentTemplateSpanCount(index vibejson.Index) int {
-	count := 0
-	for i := 1; i < len(index.Entries); i++ {
-		if index.Entries[i].Flags()&document.TapeFlagKey == 0 {
-			count++
-		}
-	}
-	return count
 }

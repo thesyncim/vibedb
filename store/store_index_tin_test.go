@@ -360,4 +360,80 @@ func TestTinSegmentsUnion(t *testing.T) {
 	if len(clamped) != len(segs) {
 		t.Fatalf("clamped segments = %d, want %d", len(clamped), len(segs))
 	}
+	for i := range segs {
+		if clamped[i] != segs[i] {
+			t.Fatalf("clamped segment %d did not reuse cached segment", i)
+		}
+	}
+	clampedAgain, err := c.TinSegmentsForPath(snap, "/title", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range clamped {
+		if clampedAgain[i] != clamped[i] {
+			t.Fatalf("clamped segment %d not shared across calls", i)
+		}
+	}
+}
+
+func TestTinCacheEvictionAndEmptySegments(t *testing.T) {
+	c := &Table{}
+	if _, err := c.CreateIndex(IndexDefinition{Name: "t1", Paths: []string{"/a"}, Kind: IndexTin}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateIndex(IndexDefinition{Name: "t2", Paths: []string{"/b"}, Kind: IndexTin}); err != nil {
+		t.Fatal(err)
+	}
+	emptySnap, err := c.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	segs, err := c.TinSegments(emptySnap, "t1", 4)
+	if err != nil {
+		t.Fatalf("empty TinSegments: %v", err)
+	}
+	if len(segs) != 0 {
+		t.Fatalf("empty TinSegments len = %d, want 0", len(segs))
+	}
+
+	// Capture maxTinCacheStates distinct states and populate t1 for each.
+	snaps := make([]Snapshot, 0, maxTinCacheStates+2)
+	for i := range maxTinCacheStates + 2 {
+		if _, err := c.Put(fmt.Sprintf("k%d", i), []byte(`{"a":"alpha","b":"beta"}`)); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := c.Snapshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		snaps = append(snaps, snap)
+		if _, err := c.BackfillIndex("t1", 0); err != nil {
+			t.Fatalf("BackfillIndex step %d: %v", i, err)
+		}
+		c.mu.Lock()
+		cached := len(c.tinCache)
+		c.mu.Unlock()
+		if cached > maxTinCacheStates {
+			t.Fatalf("tinCache grew to %d after BackfillIndex, want <= %d", cached, maxTinCacheStates)
+		}
+	}
+
+	// Caching t2 on an already-cached state must not evict any other state.
+	c.mu.Lock()
+	var existing *State
+	for st := range c.tinCache {
+		existing = st
+		break
+	}
+	beforeCount := len(c.tinCache)
+	c.mu.Unlock()
+	if _, err := c.TinIndex(Snapshot{state: existing, coll: c}, "t2"); err != nil {
+		t.Fatalf("TinIndex t2: %v", err)
+	}
+	c.mu.Lock()
+	afterCount := len(c.tinCache)
+	c.mu.Unlock()
+	if afterCount != beforeCount {
+		t.Fatalf("tinCache count changed from %d to %d when adding second index to cached state", beforeCount, afterCount)
+	}
 }
