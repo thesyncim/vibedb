@@ -437,7 +437,7 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 				if shadowed := state.writes.has(key); shadowed {
 					return nil
 				}
-				keyBytes := []byte(key)
+				keyBytes := byteview.Bytes(key)
 				if !state.Keep(keyBytes) {
 					return nil
 				}
@@ -480,7 +480,7 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 		if mutation.remove {
 			continue
 		}
-		if err := visit([]byte(key), mutation.document()); err != nil {
+		if err := visit(byteview.Bytes(key), mutation.document()); err != nil {
 			return err
 		}
 	}

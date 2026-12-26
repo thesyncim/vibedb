@@ -3,11 +3,11 @@ package driver
 import (
 	"bytes"
 	"encoding/binary"
-	"maps"
 	"math/bits"
 	"slices"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -48,7 +48,7 @@ type integerPage struct {
 // Text values are keyed by decoded text. Both the text and its exact JSON
 // belong to the dictionary, never to the caller's argument buffer.
 type memoryDictionary struct {
-	codes  map[string]byte
+	codes  bytemap.Table[uint32]
 	values []query.Cell
 	raw    []byte
 }
@@ -95,7 +95,7 @@ func (d *memoryColumns) resetForReuse() bool {
 	}
 	for i := range d.fields {
 		if t := d.fields[i].text; t != nil {
-			clear(t.codes)
+			t.codes.Reset()
 			clear(t.values)
 			t.values = t.values[:0]
 			t.raw = t.raw[:0]
@@ -105,7 +105,7 @@ func (d *memoryColumns) resetForReuse() bool {
 }
 
 func (d *memoryDictionary) code(s string) (uint64, bool) {
-	if id, ok := d.codes[s]; ok {
+	if id, ok := d.codes.GetString(s); ok {
 		return uint64(id), true
 	}
 	if len(d.values) == 256 || len(s) > maxColumnTextBytes {
@@ -119,7 +119,7 @@ func (d *memoryDictionary) code(s string) (uint64, bool) {
 	}
 	owned, _ := cell.Text()
 	id := len(d.values)
-	d.codes[owned] = byte(id)
+	d.codes.PutString(owned, uint32(id))
 	d.values = append(d.values, cell)
 	return uint64(id), true
 }
@@ -138,7 +138,15 @@ func (d *memoryColumns) clone() *memoryColumns {
 		if t := f.text; t != nil {
 			// A saved dictionary can still borrow bytes after a later TRUNCATE.
 			t.raw = nil
-			f.text = &memoryDictionary{codes: maps.Clone(t.codes), values: slices.Clone(t.values)}
+			dict := &memoryDictionary{values: slices.Clone(t.values)}
+			if n := t.codes.Len(); n > 0 {
+				dict.codes.Reserve(n)
+				t.codes.Iterate(func(key []byte, val uint32) bool {
+					dict.codes.Put(key, val)
+					return true
+				})
+			}
+			f.text = dict
 		}
 	}
 	return cp

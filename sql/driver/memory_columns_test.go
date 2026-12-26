@@ -274,7 +274,7 @@ func TestMemoryColumnReuseLimits(t *testing.T) {
 	if tc.recycled != d || d == nil {
 		t.Fatal("small private pages were discarded")
 	}
-	if dict := d.fields[d.index("label")].text; len(dict.codes) != 0 || len(dict.values) != 0 {
+	if dict := d.fields[d.index("label")].text; dict.codes.Len() != 0 || len(dict.values) != 0 {
 		t.Fatal("truncated labels survived")
 	}
 	columnExec(t, s, insertFact, -17, 9, "fresh")
@@ -316,7 +316,7 @@ func TestMemoryColumnBatchRewind(t *testing.T) {
 		if ok, err := p.statement.insertColumns(t.Context(), s.conn.temps.tables["facts"], args); err != nil || ok {
 			t.Fatalf("expected fallback, got %v, %v", ok, err)
 		}
-		if len(dict.codes) != 1 || len(dict.raw) != before || d.gap != 0 {
+		if dict.codes.Len() != 1 || len(dict.raw) != before || d.gap != 0 {
 			t.Fatal("failed column append retained uncommitted key or text")
 		}
 	}

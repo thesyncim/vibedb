@@ -75,7 +75,7 @@ func newMemoryColumns(t *tempTable, insert *sqlast.InsertStmt, order []uint32) *
 				d.primary = i
 				d.keys = &memoryTextKeys{maxBytes: tempMutationLimits().MaxKeyBytes}
 			} else {
-				f.text = &memoryDictionary{codes: make(map[string]byte)}
+				f.text = &memoryDictionary{}
 			}
 		default:
 			return nil
@@ -288,7 +288,7 @@ func (d *memoryColumns) rewind(count int, marks []dictionaryMark) {
 			tail := dict.values[marks[i].values:]
 			for _, cell := range tail {
 				s, _ := cell.Text()
-				delete(dict.codes, s)
+				dict.codes.DeleteString(s)
 			}
 			clear(tail)
 			dict.values = dict.values[:marks[i].values]
