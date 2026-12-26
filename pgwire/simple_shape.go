@@ -359,7 +359,10 @@ func (s *session) prepareShape(strings int32) *prepared {
 	parser := acquireRowDescParser()
 	defer releaseRowDescParser(parser, len(p.text))
 	var tree sqlast.Statement
-	if parser.ParseStatement(&tree, p.placeholders()) != nil || !p.covers(&tree) {
+	// Preparing changes the tree, so the check has its own. A row that names no
+	// columns parses only beside its table: there the prepared tree serves.
+	parsed := parser.ParseStatement(&tree, p.placeholders()) == nil
+	if parsed && !p.covers(&tree) {
 		return nil
 	}
 	oids := make([]int32, len(p.values))
@@ -378,7 +381,8 @@ func (s *session) prepareShape(strings int32) *prepared {
 		return nil
 	}
 	reuser, ok := stmt.runtime.(BackendStatementParseReuser)
-	if !ok || !reuser.ReusableForParse() || stmt.wireParams != len(p.values) {
+	if !ok || !reuser.ReusableForParse() || stmt.wireParams != len(p.values) ||
+		!parsed && !p.coversPrepared(stmt) {
 		stmt.release()
 		return nil
 	}
@@ -390,6 +394,11 @@ func (s *session) prepareShape(strings int32) *prepared {
 		}
 	}
 	return stmt
+}
+
+func (p *simpleShape) coversPrepared(stmt *prepared) bool {
+	runtime, ok := stmt.runtime.(interface{ Tree() *sqlast.Statement })
+	return ok && runtime.Tree() != nil && p.covers(runtime.Tree())
 }
 
 // covers reports whether every value of the shape, whose tree has parameters

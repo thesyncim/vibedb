@@ -242,7 +242,7 @@ func TestCoalescedPipelineFlushAndDeadlines(t *testing.T) {
 	conn := &countingPipeConn{r: bytes.NewReader(wire)}
 
 	s := newSession(srv, conn)
-	s.statements["s1"] = &prepared{
+	s.setStmt("s1", &prepared{
 		name: "s1",
 		kind: kindSelect,
 		fixed: &fixedResult{
@@ -251,7 +251,7 @@ func TestCoalescedPipelineFlushAndDeadlines(t *testing.T) {
 			tag:  "SELECT 1",
 		},
 		cols: []column{{name: "n", typ: typeInt8}},
-	}
+	})
 	if err := s.loop(); err != nil {
 		t.Fatalf("session loop: %v", err)
 	}
@@ -378,7 +378,7 @@ func TestProtocolPipelineZeroAllocs(t *testing.T) {
 			paramOIDs:  []int32{oidInt8},
 			cols:       []column{{name: "n", typ: typeInt8}},
 		}
-		s.statements["s1"] = stmt
+		s.setStmt("s1", stmt)
 		bindBody := buildBindBody("", "s1", nil, [][]byte{[]byte("42")}, []int16{formatBinary})
 		closeBody := buildDescribeBody(targetPortal, "")
 		run := func() {
@@ -537,7 +537,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 		s := newSession(srv, &countingPipeConn{r: bytes.NewReader(nil)})
 		s.w = newWriter(io.Discard, 16<<10)
 		st := &prepared{name: "s1", wireParams: 1, paramOIDs: []int32{oidInt8}, cols: []column{{name: "n", typ: typeInt8}}}
-		s.statements["s1"] = st
+		s.setStmt("s1", st)
 		bindBody := buildBindBody("", "s1", nil, [][]byte{[]byte("42")}, []int16{formatBinary})
 		closeBody := buildDescribeBody(targetPortal, "")
 		b.ReportAllocs()
@@ -567,7 +567,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 		s := newSession(srv, &countingPipeConn{r: bytes.NewReader(nil)})
 		s.w = newWriter(io.Discard, 16<<10)
 		st := &prepared{name: "s1", wireParams: 1, paramOIDs: []int32{oidInt8}, cols: []column{{name: "n", typ: typeInt8}}}
-		s.statements["s1"] = st
+		s.setStmt("s1", st)
 		bindBody := buildBindBody("", "s1", nil, [][]byte{[]byte("42")}, []int16{formatBinary})
 		closeBody := buildDescribeBody(targetPortal, "")
 		b.ReportAllocs()
@@ -606,7 +606,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 			},
 			cols: []column{{name: "n", typ: typeInt8}},
 		}
-		s.statements["s1"] = st
+		s.setStmt("s1", st)
 		// Warm once.
 		if err := s.loop(); err != nil {
 			b.Fatal(err)
