@@ -877,6 +877,32 @@ func (sr *SealedReader) streamWandEnsureLoaded(
 	return nil
 }
 
+// upperBoundBlockHeader returns the first index in [lo, hi) whose firstDocID > target.
+func upperBoundBlockHeader(hdrs []streamBlockHeader, lo, hi int, target DocID) int {
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if DocID(hdrs[m].firstDocID) <= target {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
+}
+
+// lowerBoundDocID returns the first index in [lo, hi) whose value >= target.
+func lowerBoundDocID(ids []DocID, lo, hi int, target DocID) int {
+	for lo < hi {
+		m := int(uint(lo+hi) >> 1)
+		if ids[m] < target {
+			lo = m + 1
+		} else {
+			hi = m
+		}
+	}
+	return lo
+}
+
 func (sr *SealedReader) streamWandAdvance(
 	c *streamWandCursor,
 	allHdrs []streamBlockHeader,
@@ -903,16 +929,7 @@ func (sr *SealedReader) streamWandAdvance(
 				if step < c.hdrLen-lo {
 					hi = lo + step
 				}
-				lo++
-				for lo < hi {
-					m := int(uint(lo+hi) >> 1)
-					if DocID(hdrs[m].firstDocID) <= target {
-						lo = m + 1
-					} else {
-						hi = m
-					}
-				}
-				c.blk = lo - 1
+				c.blk = upperBoundBlockHeader(hdrs, lo+1, hi, target) - 1
 			}
 			sr.streamWandSetBlock(c, allHdrs, negBoost)
 			if c.doc >= target {
@@ -940,15 +957,7 @@ func (sr *SealedReader) streamWandAdvance(
 	if step < nRows-lo {
 		hi = lo + step
 	}
-	lo++
-	for lo < hi {
-		m := int(uint(lo+hi) >> 1)
-		if c.ids[m] < target {
-			lo = m + 1
-		} else {
-			hi = m
-		}
-	}
+	lo = lowerBoundDocID(c.ids[:nRows], lo+1, hi, target)
 	if lo < nRows {
 		c.wrow = lo
 		c.doc = c.ids[lo]

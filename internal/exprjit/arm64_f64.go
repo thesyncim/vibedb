@@ -23,12 +23,6 @@ func (a *a64Asm) fmulD(vd, vn, vm uint32) {
 func (a *a64Asm) fdivD(vd, vn, vm uint32) {
 	a.emit(0x1E601800 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
 }
-func (a *a64Asm) fnegD(vd, vn uint32) {
-	a.emit(0x1E614000 | ((vn & 31) << 5) | (vd & 31))
-}
-func (a *a64Asm) fabsD(vd, vn uint32) {
-	a.emit(0x1E60C000 | ((vn & 31) << 5) | (vd & 31))
-}
 func (a *a64Asm) fsqrtD(vd, vn uint32) {
 	a.emit(0x1E61C000 | ((vn & 31) << 5) | (vd & 31))
 }

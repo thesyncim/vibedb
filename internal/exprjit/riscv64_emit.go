@@ -231,19 +231,6 @@ func (a *rvAsm) loadImm64(rd uint32, v int64) {
 	a.addi(rd, rd, int32(lo32&0x3FF))
 }
 
-func (a *rvAsm) loadImm32(rd uint32, v int32) {
-	if v >= -2048 && v <= 2047 {
-		a.addi(rd, rvZero, v)
-		return
-	}
-	lo := v << 20 >> 20
-	hi := (v - lo) >> 12
-	a.lui(rd, uint32(hi))
-	if lo != 0 {
-		a.addiw(rd, rd, lo)
-	}
-}
-
 // EmitRISCV64 compiles a statically verified Program into verified RV64IM
 // machine code words (and their little-endian byte representation).
 func EmitRISCV64(vp *VerifiedProgram) ([]uint32, []byte, error) {

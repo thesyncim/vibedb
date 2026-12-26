@@ -25,14 +25,6 @@ func (a *a64Asm) lslImm(rd, rn, s uint32) {
 	a.emit(0xD3400000 | (immr << 16) | (imms << 10) | ((rn & 31) << 5) | (rd & 31))
 }
 
-func (a *a64Asm) ccmpReg(rn, rm, nzcv, cond uint32) {
-	a.emit(0xFA400000 | ((rm & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (nzcv & 15))
-}
-
-func (a *a64Asm) ccmpImm(rn, imm5, nzcv, cond uint32) {
-	a.emit(0xFA400800 | ((imm5 & 31) << 16) | ((cond & 15) << 12) | ((rn & 31) << 5) | (nzcv & 15))
-}
-
 func (a *a64Asm) ldpOff(rt1, rt2, rn uint32, byteOff int32) {
 	if (byteOff&7) != 0 || byteOff < -512 || byteOff > 504 {
 		a.setErr(fmt.Errorf("%w: ldpOff byte offset %d out of range", ErrVerifyRejected, byteOff))

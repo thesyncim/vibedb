@@ -124,15 +124,7 @@ func (sr *SealedReader) appendTermDocPositions(
 		(tc.blk+1 >= len(tc.hdrs) || doc < DocID(tc.hdrs[tc.blk+1].firstDocID)) {
 		b = tc.blk
 	} else {
-		lo, hi := 0, len(tc.hdrs)
-		for lo < hi {
-			m := int(uint(lo+hi) >> 1)
-			if DocID(tc.hdrs[m].firstDocID) <= doc {
-				lo = m + 1
-			} else {
-				hi = m
-			}
-		}
+		lo := upperBoundBlockHeader(tc.hdrs, 0, len(tc.hdrs), doc)
 		if lo == 0 {
 			return dst, nil
 		}
@@ -150,15 +142,7 @@ func (sr *SealedReader) appendTermDocPositions(
 		stats.BytesRead += nRead
 	}
 	// Binary search inside block ids.
-	rlo, rhi := 0, tc.nRows
-	for rlo < rhi {
-		m := rlo + (rhi-rlo)/2
-		if tc.ids[m] < doc {
-			rlo = m + 1
-		} else {
-			rhi = m
-		}
-	}
+	rlo := lowerBoundDocID(tc.ids[:tc.nRows], 0, tc.nRows, doc)
 	if rlo >= tc.nRows || tc.ids[rlo] != doc {
 		return dst, nil
 	}
@@ -213,29 +197,11 @@ func (sr *SealedReader) collectTermDocIDsRange(
 	bStart, bEnd := 0, len(hdrs)
 	if hasRange {
 		// First block that may contain minDoc is the last block with firstDocID <= minDoc.
-		lo, hi := 0, len(hdrs)
-		for lo < hi {
-			m := int(uint(lo+hi) >> 1)
-			if DocID(hdrs[m].firstDocID) <= minDoc {
-				lo = m + 1
-			} else {
-				hi = m
-			}
-		}
-		if lo > 0 {
+		if lo := upperBoundBlockHeader(hdrs, 0, len(hdrs), minDoc); lo > 0 {
 			bStart = lo - 1
 		}
 		// Last block that may contain maxDoc is the last block with firstDocID <= maxDoc.
-		lo, hi = bStart, len(hdrs)
-		for lo < hi {
-			m := int(uint(lo+hi) >> 1)
-			if DocID(hdrs[m].firstDocID) <= maxDoc {
-				lo = m + 1
-			} else {
-				hi = m
-			}
-		}
-		bEnd = lo
+		bEnd = upperBoundBlockHeader(hdrs, bStart, len(hdrs), maxDoc)
 		if bStart >= bEnd {
 			return dst, nil
 		}
@@ -354,21 +320,18 @@ func (sr *SealedReader) phraseCollect(
 			slotOrder = append(slotOrder, t)
 		}
 	}
+	slotDF := func(slotIdx int) uint64 {
+		var sum uint64
+		for _, ci := range sc.slotCaches(slotIdx) {
+			sum += uint64(sc.posCaches[ci].entry.docFreq)
+		}
+		return sum
+	}
 	for i := 1; i < len(slotOrder); i++ {
 		key := slotOrder[i]
-		keyDF := uint64(0)
-		for _, ci := range sc.slotCaches(key) {
-			keyDF += uint64(sc.posCaches[ci].entry.docFreq)
-		}
+		keyDF := slotDF(key)
 		j := i - 1
-		for j >= 0 {
-			jDF := uint64(0)
-			for _, ci := range sc.slotCaches(slotOrder[j]) {
-				jDF += uint64(sc.posCaches[ci].entry.docFreq)
-			}
-			if jDF <= keyDF {
-				break
-			}
+		for j >= 0 && slotDF(slotOrder[j]) > keyDF {
 			slotOrder[j+1] = slotOrder[j]
 			j--
 		}
