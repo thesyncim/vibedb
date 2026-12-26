@@ -22,19 +22,19 @@ var ErrPostgresNotFound = errors.New("pgcompare: initdb/postgres not found in PA
 
 // ServerProcess tracks an isolated child database server process.
 type ServerProcess struct {
-	Name       string
-	Addr       string
-	UnixSocket string
-	DataDir    string
-	Database   string
-	User       string
-	sockDir    string
-	cleanupDir bool
-	cmd        *exec.Cmd
-	peakRSSKB  atomic.Int64
-	stopPoll   chan struct{}
-	pollDone   chan struct{}
-	stopped    bool
+	Name         string
+	Addr         string
+	UnixSocket   string
+	DataDir      string
+	Database     string
+	User         string
+	sockDir      string
+	cleanupDir   bool
+	cmd          *exec.Cmd
+	peakMemoryKB atomic.Int64
+	stopPoll     chan struct{}
+	pollDone     chan struct{}
+	stopped      bool
 }
 
 // FindPostgresBinaries resolves initdb and postgres from PATH (falling back
@@ -189,7 +189,7 @@ func StartNativePostgresWithSync(baseDir, walSyncMethod string) (*ServerProcess,
 		stopPoll:   make(chan struct{}),
 		pollDone:   make(chan struct{}),
 	}
-	sp.startRSSPoller()
+	sp.startMemoryPoller()
 	if err := waitPGReady(addr, "postgres", "postgres", 15*time.Second); err != nil {
 		_ = sp.Stop()
 		return nil, fmt.Errorf("postgres failed readiness check: %w\n%s", err, pgLog.String())
@@ -279,7 +279,7 @@ func StartVibeDBServerWithSync(binPath, baseDir, walSyncMethod string) (*ServerP
 		stopPoll:   make(chan struct{}),
 		pollDone:   make(chan struct{}),
 	}
-	sp.startRSSPoller()
+	sp.startMemoryPoller()
 	if err := waitPGReady(addr, "postgres", "bench", 15*time.Second); err != nil {
 		_ = sp.Stop()
 		return nil, fmt.Errorf("vibesrv failed readiness check: %w\n%s", err, srvLog.String())
@@ -305,43 +305,43 @@ func waitPGReady(addr, user, db string, timeout time.Duration) error {
 	return lastErr
 }
 
-func (sp *ServerProcess) startRSSPoller() {
+func (sp *ServerProcess) startMemoryPoller() {
 	go func() {
 		defer close(sp.pollDone)
-		sp.sampleRSS()
-		t := time.NewTicker(100 * time.Millisecond)
+		sp.sampleMemory()
+		t := time.NewTicker(250 * time.Millisecond)
 		defer t.Stop()
 		for {
 			select {
 			case <-sp.stopPoll:
-				sp.sampleRSS()
+				sp.sampleMemory()
 				return
 			case <-t.C:
-				sp.sampleRSS()
+				sp.sampleMemory()
 			}
 		}
 	}()
 }
 
-func (sp *ServerProcess) sampleRSS() {
+func (sp *ServerProcess) sampleMemory() {
 	if sp.cmd == nil || sp.cmd.Process == nil {
 		return
 	}
-	kb := readProcessRSSKB(sp.cmd.Process.Pid)
+	kb := readServerMemoryKB(sp.cmd.Process.Pid)
 	for {
-		cur := sp.peakRSSKB.Load()
-		if kb <= cur || sp.peakRSSKB.CompareAndSwap(cur, kb) {
+		cur := sp.peakMemoryKB.Load()
+		if kb <= cur || sp.peakMemoryKB.CompareAndSwap(cur, kb) {
 			return
 		}
 	}
 }
 
-// PeakRSSKB returns the highest observed resident set size in KiB.
-func (sp *ServerProcess) PeakRSSKB() int64 {
-	return sp.peakRSSKB.Load()
+// PeakMemoryKB returns the most memory the server was seen to use, in KiB.
+func (sp *ServerProcess) PeakMemoryKB() int64 {
+	return sp.peakMemoryKB.Load()
 }
 
-// Stop sends SIGTERM, waits cleanly (fallback SIGKILL), and merges OS MaxRSS.
+// Stop sends SIGTERM and waits cleanly (fallback SIGKILL).
 func (sp *ServerProcess) Stop() error {
 	if sp == nil || sp.stopped {
 		return nil
@@ -362,25 +362,10 @@ func (sp *ServerProcess) Stop() error {
 		_ = sp.cmd.Process.Kill()
 		waitErr = <-done
 	}
-	if maxKB := rusageMaxRSSKB(sp.cmd.ProcessState); maxKB > sp.peakRSSKB.Load() {
-		sp.peakRSSKB.Store(maxKB)
-	}
 	if sp.cleanupDir && sp.sockDir != "" {
 		_ = os.RemoveAll(sp.sockDir)
 	}
 	return waitErr
-}
-
-func readProcessRSSKB(pid int) int64 {
-	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return 0
-	}
-	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-	if err != nil || n < 0 {
-		return 0
-	}
-	return n
 }
 
 // DirSizeKB returns the disk usage of dir reported by `du -sk`.

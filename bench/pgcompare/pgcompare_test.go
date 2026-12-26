@@ -17,8 +17,8 @@ func TestFormatComparisonTable(t *testing.T) {
 			{Name: "Point SELECT", Unit: "us/op", Value: 50, Rows: 1},
 			{Name: "INSERT", Unit: "ops/s", Value: 2000, Rows: 100, Higher: true},
 		},
-		DataDirKB: 2048,
-		PeakRSSKB: 32768,
+		DataDirKB:    2048,
+		PeakMemoryKB: 32768,
 	}
 	pg := EngineReport{
 		Engine: "postgres",
@@ -26,8 +26,8 @@ func TestFormatComparisonTable(t *testing.T) {
 			{Name: "Point SELECT", Unit: "us/op", Value: 100, Rows: 1},
 			{Name: "INSERT", Unit: "ops/s", Value: 1000, Rows: 100, Higher: true},
 		},
-		DataDirKB: 8192,
-		PeakRSSKB: 65536,
+		DataDirKB:    8192,
+		PeakMemoryKB: 65536,
 	}
 	tbl := FormatComparisonTable(vibe, pg)
 	for _, want := range []string{"| Point SELECT |", "2.00x", "| INSERT |", "4.00x smaller", "2.00x smaller"} {
@@ -39,16 +39,16 @@ func TestFormatComparisonTable(t *testing.T) {
 
 func TestFormatComparisonTablePostVacuum(t *testing.T) {
 	vibe := EngineReport{
-		Engine:    "vibedb",
-		DataDirKB: 2048,
-		PeakRSSKB: 32768,
+		Engine:       "vibedb",
+		DataDirKB:    2048,
+		PeakMemoryKB: 32768,
 	}
 	pg := EngineReport{
 		Engine:              "PG (fsync)",
 		DataDirKB:           10240,
 		DataDirPostVacuumKB: 8192,
 		PGVacuumDur:         120 * time.Millisecond,
-		PeakRSSKB:           65536,
+		PeakMemoryKB:        65536,
 	}
 	tbl := FormatComparisonTable(vibe, pg)
 	for _, want := range []string{
@@ -81,8 +81,8 @@ func TestFormatMatchedComparisonTable(t *testing.T) {
 			{Name: "Point SELECT", Unit: "us/op", Value: 50, Rows: 1},
 			{Name: "INSERT", Unit: "ops/s", Value: 400, Rows: 100, Higher: true},
 		},
-		DataDirKB: 2048,
-		PeakRSSKB: 32768,
+		DataDirKB:    2048,
+		PeakMemoryKB: 32768,
 	}
 	pgDef := EngineReport{
 		Engine: "PG (fsync)",
@@ -90,8 +90,8 @@ func TestFormatMatchedComparisonTable(t *testing.T) {
 			{Name: "Point SELECT", Unit: "us/op", Value: 100, Rows: 1},
 			{Name: "INSERT", Unit: "ops/s", Value: 800, Rows: 100, Higher: true},
 		},
-		DataDirKB: 8192,
-		PeakRSSKB: 65536,
+		DataDirKB:    8192,
+		PeakMemoryKB: 65536,
 	}
 	pgFull := EngineReport{
 		Engine: "PG (fsync_writethrough)",
@@ -99,8 +99,8 @@ func TestFormatMatchedComparisonTable(t *testing.T) {
 			{Name: "Point SELECT", Unit: "us/op", Value: 150, Rows: 1},
 			{Name: "INSERT", Unit: "ops/s", Value: 200, Rows: 100, Higher: true},
 		},
-		DataDirKB: 10240,
-		PeakRSSKB: 98304,
+		DataDirKB:    10240,
+		PeakMemoryKB: 98304,
 	}
 	tbl := FormatMatchedComparisonTable(vibe, pgDef, pgFull)
 	for _, want := range []string{
@@ -195,10 +195,10 @@ func TestPGCompareLive(t *testing.T) {
 		}
 		sizeKB, _ := DirSizeKB(srv.DataDir)
 		return EngineReport{
-			Engine:    name,
-			Metrics:   metrics,
-			DataDirKB: sizeKB,
-			PeakRSSKB: srv.PeakRSSKB(),
+			Engine:       name,
+			Metrics:      metrics,
+			DataDirKB:    sizeKB,
+			PeakMemoryKB: srv.PeakMemoryKB(),
 		}
 	}
 
