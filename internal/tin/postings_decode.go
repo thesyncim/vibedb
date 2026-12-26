@@ -154,10 +154,34 @@ func unpackBlock(words []uint32, off uint32, w uint8, n int, dst []uint32) {
 			return
 		}
 		i, wi := 0, 0
+		for ; i+16 <= n; i += 16 {
+			s := src[wi : wi+4]
+			wi += 4
+			v0, v1, v2, v3 := s[0], s[1], s[2], s[3]
+			d := dst[i : i+16]
+			_ = d[15]
+			d[0] = v0 & 0xFF
+			d[1] = (v0 >> 8) & 0xFF
+			d[2] = (v0 >> 16) & 0xFF
+			d[3] = v0 >> 24
+			d[4] = v1 & 0xFF
+			d[5] = (v1 >> 8) & 0xFF
+			d[6] = (v1 >> 16) & 0xFF
+			d[7] = v1 >> 24
+			d[8] = v2 & 0xFF
+			d[9] = (v2 >> 8) & 0xFF
+			d[10] = (v2 >> 16) & 0xFF
+			d[11] = v2 >> 24
+			d[12] = v3 & 0xFF
+			d[13] = (v3 >> 8) & 0xFF
+			d[14] = (v3 >> 16) & 0xFF
+			d[15] = v3 >> 24
+		}
 		for ; i+4 <= n; i += 4 {
 			v := src[wi]
 			wi++
 			d := dst[i : i+4]
+			_ = d[3]
 			d[0] = v & 0xFF
 			d[1] = (v >> 8) & 0xFF
 			d[2] = (v >> 16) & 0xFF
@@ -198,6 +222,21 @@ func unpackBlock(words []uint32, off uint32, w uint8, n int, dst []uint32) {
 			return
 		}
 		i, wi := 0, 0
+		for ; i+8 <= n; i += 8 {
+			s := src[wi : wi+4]
+			wi += 4
+			v0, v1, v2, v3 := s[0], s[1], s[2], s[3]
+			d := dst[i : i+8]
+			_ = d[7]
+			d[0] = v0 & 0xFFFF
+			d[1] = v0 >> 16
+			d[2] = v1 & 0xFFFF
+			d[3] = v1 >> 16
+			d[4] = v2 & 0xFFFF
+			d[5] = v2 >> 16
+			d[6] = v3 & 0xFFFF
+			d[7] = v3 >> 16
+		}
 		for ; i+2 <= n; i += 2 {
 			v := src[wi]
 			wi++
@@ -207,6 +246,9 @@ func unpackBlock(words []uint32, off uint32, w uint8, n int, dst []uint32) {
 		if i < n {
 			dst[i] = src[wi] & 0xFFFF
 		}
+		return
+	case 20:
+		unpackBlock20(src, n, dst)
 		return
 	case 24:
 		unpackBlock24(src, n, dst)
@@ -218,6 +260,29 @@ func unpackBlock(words []uint32, off uint32, w uint8, n int, dst []uint32) {
 
 	// Widths 17..31 (except 24): branchless 4x-unrolled 64-bit word-pair extraction.
 	unpackBlockWide17to31(src, w, n, dst)
+}
+
+// unpackBlock20 unpacks 8 20-bit values per 5 uint32 words with constant shifts.
+func unpackBlock20(src []uint32, n int, dst []uint32) {
+	i, wi := 0, 0
+	for ; i+8 <= n; i += 8 {
+		s := src[wi : wi+5]
+		wi += 5
+		w0, w1, w2, w3, w4 := s[0], s[1], s[2], s[3], s[4]
+		d := dst[i : i+8]
+		_ = d[7]
+		d[0] = w0 & 0xFFFFF
+		d[1] = (w0 >> 20) | ((w1 & 0xFF) << 12)
+		d[2] = (w1 >> 8) & 0xFFFFF
+		d[3] = (w1 >> 28) | ((w2 & 0xFFFF) << 4)
+		d[4] = (w2 >> 16) | ((w3 & 0xF) << 16)
+		d[5] = (w3 >> 4) & 0xFFFFF
+		d[6] = (w3 >> 24) | ((w4 & 0xFFF) << 8)
+		d[7] = w4 >> 12
+	}
+	if i < n {
+		unpackBlockTail(src, wi, 20, i, n, dst)
+	}
 }
 
 // unpackBlock24 unpacks 4 24-bit values per 3 uint32 words with constant shifts.
@@ -912,7 +977,9 @@ func prefixSumDocIDsScalar(first DocID, deltas []uint32, dst []DocID) {
 }
 
 // prefixSumDocIDsPlus1 computes dst[0] = first and
-// dst[k] = dst[k-1] + DocID(deltas[k-1]) + 1 for k = 1..len(deltas).
+// dst[k] = dst[k-1] + DocID(deltas[k-1]) + 1 for k = 1..len(deltas) using a
+// balanced 2-level reduction tree per 4-doc group to halve loop-carried
+// dependency latency on id.
 func prefixSumDocIDsPlus1(first DocID, deltas []uint32, dst []DocID) {
 	n := len(deltas)
 	dst[0] = first
@@ -923,18 +990,21 @@ func prefixSumDocIDsPlus1(first DocID, deltas []uint32, dst []DocID) {
 	id := first
 	i := 0
 	for ; i+4 <= n; i += 4 {
-		d0 := DocID(deltas[i]) + 1
-		d1 := DocID(deltas[i+1]) + 1
-		d2 := DocID(deltas[i+2]) + 1
-		d3 := DocID(deltas[i+3]) + 1
-		id += d0
-		dst[i+1] = id
-		id += d1
-		dst[i+2] = id
-		id += d2
-		dst[i+3] = id
-		id += d3
-		dst[i+4] = id
+		t0 := DocID(deltas[i]) + 1
+		t1 := DocID(deltas[i+1]) + 1
+		t2 := DocID(deltas[i+2]) + 1
+		t3 := DocID(deltas[i+3]) + 1
+		s01 := t0 + t1
+		s23 := t2 + t3
+		d0 := id + t0
+		d1 := id + s01
+		d2 := d1 + t2
+		d3 := d1 + s23
+		dst[i+1] = d0
+		dst[i+2] = d1
+		dst[i+3] = d2
+		dst[i+4] = d3
+		id = d3
 	}
 	for ; i < n; i++ {
 		id += DocID(deltas[i]) + 1
