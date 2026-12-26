@@ -155,7 +155,8 @@ func (c *conn) materializeUpdateFromJoinLocked(
 // the statement's JoinKey.
 func joinedTargetKey(t *table, cursor *query.Cursor, width, maxKeyBytes int) (string, error) {
 	if width != 0 {
-		key, err := appendJoinedKey(nil, t, cursor, width, maxKeyBytes)
+		var scratch []byte
+		key, err := appendJoinedKey(nil, &scratch, t, cursor, width, maxKeyBytes)
 		return byteview.String(key), err
 	}
 	if !isSyntheticRowID(t.meta.PrimaryKey) {
@@ -169,13 +170,13 @@ func joinedTargetKey(t *table, cursor *query.Cursor, width, maxKeyBytes int) (st
 }
 
 // appendJoinedKey appends the key whose width columns cursor selects.
-func appendJoinedKey(dst []byte, t *table, cursor *query.Cursor, width, maxKeyBytes int) ([]byte, error) {
+func appendJoinedKey(dst []byte, scratch *[]byte, t *table, cursor *query.Cursor, width, maxKeyBytes int) ([]byte, error) {
 	pointers := t.meta.PrimaryKeys
 	if len(pointers) <= 1 {
 		if width != 1 {
 			return dst, errJoinedKeyWidth
 		}
-		return appendJoinedKeyColumn(dst, cursor.Cell(0), t.meta.PrimaryKey, maxKeyBytes)
+		return appendJoinedKeyColumn(dst, scratch, cursor.Cell(0), t.meta.PrimaryKey, maxKeyBytes)
 	}
 	if len(pointers) != width {
 		return dst, errJoinedKeyWidth
@@ -187,7 +188,7 @@ func appendJoinedKey(dst []byte, t *table, cursor *query.Cursor, width, maxKeyBy
 			cell = cursor.Cell(last + i)
 		}
 		var err error
-		if dst, err = appendJoinedKeyColumn(dst, cell, pointer, maxKeyBytes-(len(dst)-start)); err != nil {
+		if dst, err = appendJoinedKeyColumn(dst, scratch, cell, pointer, maxKeyBytes-(len(dst)-start)); err != nil {
 			return dst[:start], err
 		}
 	}
@@ -196,9 +197,9 @@ func appendJoinedKey(dst []byte, t *table, cursor *query.Cursor, width, maxKeyBy
 
 var errJoinedKeyWidth = errors.New("vibedb: internal mutation key width does not match its table")
 
-func appendJoinedKeyColumn(dst []byte, cell query.Cell, pointer string, maxKeyBytes int) ([]byte, error) {
-	var scratch [128]byte
-	return rowkey.AppendJSON(dst, cell.AppendJSON(scratch[:0]), pointer, maxKeyBytes)
+func appendJoinedKeyColumn(dst []byte, scratch *[]byte, cell query.Cell, pointer string, maxKeyBytes int) ([]byte, error) {
+	*scratch = cell.AppendJSON((*scratch)[:0])
+	return rowkey.AppendJSON(dst, *scratch, pointer, maxKeyBytes)
 }
 
 // joinKeyColumns returns the primary key of a mutation's target as typed

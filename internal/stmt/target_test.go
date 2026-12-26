@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -120,6 +121,71 @@ func TestUpdateHandsOnTheRowsBeforeARefusedOne(t *testing.T) {
 				return nil
 			})
 			if !errors.Is(err, errGone) || written != refused {
+				t.Fatalf("wrote %d rows before row %d, %v", written, refused, err)
+			}
+		}
+	}
+}
+
+// splitRow appends to every row and refuses one. Its rows are shared.
+type splitRow struct {
+	refused int
+	docs    []byte
+	lanes   []*splitRow
+}
+
+func (r *splitRow) UpdateRow(_ context.Context, row int, key, old []byte) ([]byte, []byte, error) {
+	if row == r.refused {
+		return nil, nil, errGone
+	}
+	start := len(r.docs)
+	r.docs = fmt.Appendf(append(r.docs, old...), "+%d", row)
+	return key, r.docs[start:len(r.docs):len(r.docs)], nil
+}
+func (r *splitRow) Reset() { r.docs = r.docs[:0] }
+func (r *splitRow) Split(i int) RowUpdater {
+	for len(r.lanes) <= i {
+		r.lanes = append(r.lanes, &splitRow{refused: r.refused})
+	}
+	return r.lanes[i]
+}
+
+// Rows that goroutines share come out in order, up to a refused one.
+func TestUpdateSharesRowsInOrder(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	for _, width := range []int{0, 2 << 10} {
+		table, keys := targetTable(9000, width)
+		for _, refused := range []int{-1, 0, 700, 4999, 8999} {
+			u := Update{Rows: Rows{Reader: table, Keys: keys, Gone: errGone}, Table: &splitRow{refused: refused}}
+			var c, out tableaccess.Changes
+			written := 0
+			err := u.Each(t.Context(), &c, func() error {
+				for from := 0; from < c.Len(); {
+					out.Reset()
+					n, err := u.Apply(t.Context(), &c, from, &out)
+					if out.Len() != n {
+						t.Fatalf("took %d rows and handed on %d", n, out.Len())
+					}
+					for i := range n {
+						key, doc := out.New(i)
+						if want := fmt.Sprintf("%s+%d", table[keys[written]], written); string(key) != keys[written] || string(doc) != want {
+							t.Fatalf("row %d came as %s", written, key)
+						}
+						written++
+					}
+					if err != nil {
+						return err
+					}
+					from += n
+				}
+				c.Reset()
+				return nil
+			})
+			if refused < 0 {
+				if err != nil || written != len(keys) {
+					t.Fatalf("wrote %d rows, %v", written, err)
+				}
+			} else if !errors.Is(err, errGone) || written != refused {
 				t.Fatalf("wrote %d rows before row %d, %v", written, refused, err)
 			}
 		}
