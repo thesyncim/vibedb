@@ -308,12 +308,11 @@ func (p *Parser) parseDropPropertyGraph() error {
 		return p.errHere("expected GRAPH after PROPERTY")
 	}
 	p.advance()
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.dropGraph.IfExists = true
+	exists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
+	p.dropGraph.IfExists = exists
 	name, pos, err := p.parsePropertyGraphName()
 	if err != nil {
 		return err
@@ -329,34 +328,13 @@ func (p *Parser) parseDropPropertyGraph() error {
 }
 
 func (p *Parser) parsePropertyGraphName() (string, int, error) {
-	name, pos, err := p.parseGraphIdent("a property graph name")
+	name, pos, err := p.parseExtensionName("a property graph name")
 	if err != nil {
 		return "", pos, err
 	}
 	if p.tok.kind == tokDot {
 		return "", pos, p.errHere("qualified property graph names (schema.graph) are not supported")
 	}
-	return name, pos, nil
-}
-
-// parseGraphIdent reads one unqualified name: a quoted identifier, or an
-// unquoted word that is not reserved.
-func (p *Parser) parseGraphIdent(what string) (string, int, error) {
-	pos := p.tok.pos
-	switch p.tok.kind {
-	case tokIdent:
-		if err := p.checkNameable(what); err != nil {
-			return "", pos, err
-		}
-	case tokQuotedIdent:
-	default:
-		return "", pos, p.errfHere("expected %s", what)
-	}
-	if p.tok.text == "" {
-		return "", pos, p.errfHere("%s may not be empty", what)
-	}
-	name := p.internToken(p.tok)
-	p.advance()
 	return name, pos, nil
 }
 
@@ -449,7 +427,7 @@ func (p *Parser) parseGraphEdgeTable() (PropertyGraphEdgeTable, error) {
 			return edge, p.errHere("expected FROM after VALID")
 		}
 		p.advance()
-		if edge.ValidFrom, edge.ValidFromPos, err = p.parseGraphIdent("a column name after VALID FROM"); err != nil {
+		if edge.ValidFrom, edge.ValidFromPos, err = p.parseExtensionName("a column name after VALID FROM"); err != nil {
 			return edge, err
 		}
 	}
@@ -621,7 +599,7 @@ func (p *Parser) parseGraphColumnList(list string) ([]string, []int, error) {
 	var names []string
 	var positions []int
 	for {
-		name, pos, err := p.parseGraphIdent("a column name")
+		name, pos, err := p.parseExtensionName("a column name")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -675,7 +653,7 @@ func (p *Parser) parseGraphLabels(alias string) ([]PropertyGraphLabel, error) {
 					return nil, p.errAt(start, "LABEL COLUMN must be the element table's only label clause")
 				}
 				p.advance() // COLUMN
-				name, pos, err := p.parseGraphIdent("a column name after LABEL COLUMN")
+				name, pos, err := p.parseExtensionName("a column name after LABEL COLUMN")
 				if err != nil {
 					return nil, err
 				}
@@ -801,7 +779,7 @@ func (p *Parser) parseGraphPropertyList() ([]PropertyGraphProperty, error) {
 	}
 	var list []PropertyGraphProperty
 	for {
-		column, pos, err := p.parseGraphIdent("a column name")
+		column, pos, err := p.parseExtensionName("a column name")
 		if err != nil {
 			return nil, err
 		}

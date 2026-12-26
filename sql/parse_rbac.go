@@ -62,6 +62,123 @@ func (p *Parser) parseRoleConnLimit() (int32, error) {
 	return int32(v), nil
 }
 
+type roleOptions struct {
+	hasSuperuser, superuser     bool
+	hasLogin, login             bool
+	hasCreateDB, createDB       bool
+	hasCreateRole, createRole   bool
+	hasInherit, inherit         bool
+	hasBypassRLS, bypassRLS     bool
+	hasReplication, replication bool
+	hasConnLimit                bool
+	connLimit                   int32
+	hasPassword, passwordNull   bool
+	password                    string
+	hasValidUntil, validNull    bool
+	validUntil                  string
+	inRoles                     []string
+}
+
+func (p *Parser) parseRoleBoolOpt(has, dst *bool, val bool, name string) error {
+	if *has {
+		return p.errfHere("conflicting or redundant %s option", name)
+	}
+	*has = true
+	*dst = val
+	p.advance()
+	return nil
+}
+
+func (p *Parser) parseRoleOptions(opts *roleOptions, allowInRole bool, errMsg string) error {
+	if p.atKeyword(kwWith) {
+		p.advance()
+		if p.tok.kind == tokEOF || p.tok.kind == tokSemicolon {
+			return p.errHere("expected role option after WITH")
+		}
+	}
+	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon {
+		var err error
+		switch {
+		case tokenTextEqual(p.tok, "SUPERUSER"):
+			err = p.parseRoleBoolOpt(&opts.hasSuperuser, &opts.superuser, true, "SUPERUSER")
+		case tokenTextEqual(p.tok, "NOSUPERUSER"):
+			err = p.parseRoleBoolOpt(&opts.hasSuperuser, &opts.superuser, false, "NOSUPERUSER")
+		case tokenTextEqual(p.tok, "LOGIN"):
+			err = p.parseRoleBoolOpt(&opts.hasLogin, &opts.login, true, "LOGIN")
+		case tokenTextEqual(p.tok, "NOLOGIN"):
+			err = p.parseRoleBoolOpt(&opts.hasLogin, &opts.login, false, "NOLOGIN")
+		case tokenTextEqual(p.tok, "CREATEDB"):
+			err = p.parseRoleBoolOpt(&opts.hasCreateDB, &opts.createDB, true, "CREATEDB")
+		case tokenTextEqual(p.tok, "NOCREATEDB"):
+			err = p.parseRoleBoolOpt(&opts.hasCreateDB, &opts.createDB, false, "NOCREATEDB")
+		case tokenTextEqual(p.tok, "CREATEROLE"):
+			err = p.parseRoleBoolOpt(&opts.hasCreateRole, &opts.createRole, true, "CREATEROLE")
+		case tokenTextEqual(p.tok, "NOCREATEROLE"):
+			err = p.parseRoleBoolOpt(&opts.hasCreateRole, &opts.createRole, false, "NOCREATEROLE")
+		case tokenTextEqual(p.tok, "INHERIT"):
+			err = p.parseRoleBoolOpt(&opts.hasInherit, &opts.inherit, true, "INHERIT")
+		case tokenTextEqual(p.tok, "NOINHERIT"):
+			err = p.parseRoleBoolOpt(&opts.hasInherit, &opts.inherit, false, "NOINHERIT")
+		case tokenTextEqual(p.tok, "BYPASSRLS"):
+			err = p.parseRoleBoolOpt(&opts.hasBypassRLS, &opts.bypassRLS, true, "BYPASSRLS")
+		case tokenTextEqual(p.tok, "NOBYPASSRLS"):
+			err = p.parseRoleBoolOpt(&opts.hasBypassRLS, &opts.bypassRLS, false, "NOBYPASSRLS")
+		case tokenTextEqual(p.tok, "REPLICATION"):
+			err = p.parseRoleBoolOpt(&opts.hasReplication, &opts.replication, true, "REPLICATION")
+		case tokenTextEqual(p.tok, "NOREPLICATION"):
+			err = p.parseRoleBoolOpt(&opts.hasReplication, &opts.replication, false, "NOREPLICATION")
+		case tokenTextEqual(p.tok, "CONNECTION"):
+			if opts.hasConnLimit {
+				return p.errHere("conflicting or redundant CONNECTION LIMIT option")
+			}
+			opts.connLimit, err = p.parseRoleConnLimit()
+			opts.hasConnLimit = true
+		case tokenTextEqual(p.tok, "PASSWORD"),
+			tokenTextEqual(p.tok, "ENCRYPTED"),
+			tokenTextEqual(p.tok, "UNENCRYPTED"):
+			if opts.hasPassword {
+				return p.errHere("conflicting or redundant PASSWORD option")
+			}
+			opts.password, opts.passwordNull, err = p.parseRolePassword()
+			opts.hasPassword = true
+		case tokenTextEqual(p.tok, "VALID"):
+			if opts.hasValidUntil {
+				return p.errHere("conflicting or redundant VALID UNTIL option")
+			}
+			opts.validUntil, opts.validNull, err = p.parseRoleValidUntil()
+			opts.hasValidUntil = true
+		case allowInRole && p.atKeyword(kwIn):
+			p.advance() // IN
+			if !tokenTextEqual(p.tok, "ROLE") && !tokenTextEqual(p.tok, "GROUP") {
+				return p.errHere("expected ROLE after IN")
+			}
+			p.advance() // ROLE / GROUP
+			var parents []string
+			parents, err = p.parseRoleList(false)
+			opts.inRoles = append(opts.inRoles, parents...)
+		default:
+			return p.errHere(errMsg)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *Parser) parseStringOrNull(what string) (val string, isNull bool, err error) {
+	if tokenTextEqual(p.tok, "NULL") {
+		p.advance()
+		return "", true, nil
+	}
+	if p.tok.kind != tokString {
+		return "", false, p.errfHere("expected %s or NULL", what)
+	}
+	val = p.internToken(p.tok)
+	p.advance()
+	return val, false, nil
+}
+
 func (p *Parser) parseRolePassword() (password string, isNull bool, err error) {
 	if tokenTextEqual(p.tok, "ENCRYPTED") || tokenTextEqual(p.tok, "UNENCRYPTED") {
 		p.advance()
@@ -70,16 +187,7 @@ func (p *Parser) parseRolePassword() (password string, isNull bool, err error) {
 		}
 	}
 	p.advance() // PASSWORD
-	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "NULL") {
-		p.advance()
-		return "", true, nil
-	}
-	if p.tok.kind != tokString {
-		return "", false, p.errHere("expected string literal or NULL after PASSWORD")
-	}
-	pw := p.internToken(p.tok)
-	p.advance()
-	return pw, false, nil
+	return p.parseStringOrNull("string literal")
 }
 
 func (p *Parser) parseRoleValidUntil() (until string, isNull bool, err error) {
@@ -88,16 +196,7 @@ func (p *Parser) parseRoleValidUntil() (until string, isNull bool, err error) {
 		return "", false, p.errHere("expected UNTIL after VALID")
 	}
 	p.advance() // UNTIL
-	if p.tok.kind == tokIdent && tokenTextEqual(p.tok, "NULL") {
-		p.advance()
-		return "", true, nil
-	}
-	if p.tok.kind != tokString {
-		return "", false, p.errHere("expected timestamp string literal or NULL after VALID UNTIL")
-	}
-	val := p.internToken(p.tok)
-	p.advance()
-	return val, false, nil
+	return p.parseStringOrNull("timestamp string literal")
 }
 
 func (p *Parser) parseCreateRole(defaultLogin bool) error {
@@ -118,182 +217,27 @@ func (p *Parser) parseCreateRole(defaultLogin bool) error {
 	}
 	p.createRole.Name, p.createRole.Pos = name, pos
 
-	if p.atKeyword(kwWith) {
-		p.advance()
-		if p.tok.kind == tokEOF || p.tok.kind == tokSemicolon {
-			return p.errHere("expected role option after WITH")
-		}
+	opts := roleOptions{login: defaultLogin, inherit: true, connLimit: -1}
+	if err := p.parseRoleOptions(&opts, true, "unexpected option in CREATE ROLE"); err != nil {
+		return err
 	}
-
-	var (
-		hasSuperuser, hasLogin, hasCreateDB, hasCreateRole bool
-		hasInherit, hasBypassRLS, hasReplication           bool
-		hasConnLimit, hasPassword, hasValidUntil           bool
-	)
-	var inRoles []string
-	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon {
-		switch {
-		case tokenTextEqual(p.tok, "SUPERUSER"):
-			if hasSuperuser {
-				return p.errHere("conflicting or redundant SUPERUSER option")
-			}
-			hasSuperuser = true
-			p.createRole.Superuser = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOSUPERUSER"):
-			if hasSuperuser {
-				return p.errHere("conflicting or redundant NOSUPERUSER option")
-			}
-			hasSuperuser = true
-			p.createRole.Superuser = false
-			p.advance()
-		case tokenTextEqual(p.tok, "LOGIN"):
-			if hasLogin {
-				return p.errHere("conflicting or redundant LOGIN option")
-			}
-			hasLogin = true
-			p.createRole.Login = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOLOGIN"):
-			if hasLogin {
-				return p.errHere("conflicting or redundant NOLOGIN option")
-			}
-			hasLogin = true
-			p.createRole.Login = false
-			p.advance()
-		case tokenTextEqual(p.tok, "CREATEDB"):
-			if hasCreateDB {
-				return p.errHere("conflicting or redundant CREATEDB option")
-			}
-			hasCreateDB = true
-			p.createRole.CreateDB = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOCREATEDB"):
-			if hasCreateDB {
-				return p.errHere("conflicting or redundant NOCREATEDB option")
-			}
-			hasCreateDB = true
-			p.createRole.CreateDB = false
-			p.advance()
-		case tokenTextEqual(p.tok, "CREATEROLE"):
-			if hasCreateRole {
-				return p.errHere("conflicting or redundant CREATEROLE option")
-			}
-			hasCreateRole = true
-			p.createRole.CreateRole = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOCREATEROLE"):
-			if hasCreateRole {
-				return p.errHere("conflicting or redundant NOCREATEROLE option")
-			}
-			hasCreateRole = true
-			p.createRole.CreateRole = false
-			p.advance()
-		case tokenTextEqual(p.tok, "INHERIT"):
-			if hasInherit {
-				return p.errHere("conflicting or redundant INHERIT option")
-			}
-			hasInherit = true
-			p.createRole.HasInherit = true
-			p.createRole.Inherit = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOINHERIT"):
-			if hasInherit {
-				return p.errHere("conflicting or redundant NOINHERIT option")
-			}
-			hasInherit = true
-			p.createRole.HasInherit = true
-			p.createRole.Inherit = false
-			p.advance()
-		case tokenTextEqual(p.tok, "BYPASSRLS"):
-			if hasBypassRLS {
-				return p.errHere("conflicting or redundant BYPASSRLS option")
-			}
-			hasBypassRLS = true
-			p.createRole.BypassRLS = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOBYPASSRLS"):
-			if hasBypassRLS {
-				return p.errHere("conflicting or redundant NOBYPASSRLS option")
-			}
-			hasBypassRLS = true
-			p.createRole.BypassRLS = false
-			p.advance()
-		case tokenTextEqual(p.tok, "REPLICATION"):
-			if hasReplication {
-				return p.errHere("conflicting or redundant REPLICATION option")
-			}
-			hasReplication = true
-			p.createRole.Replication = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOREPLICATION"):
-			if hasReplication {
-				return p.errHere("conflicting or redundant NOREPLICATION option")
-			}
-			hasReplication = true
-			p.createRole.Replication = false
-			p.advance()
-		case tokenTextEqual(p.tok, "CONNECTION"):
-			if hasConnLimit {
-				return p.errHere("conflicting or redundant CONNECTION LIMIT option")
-			}
-			limit, err := p.parseRoleConnLimit()
-			if err != nil {
-				return err
-			}
-			hasConnLimit = true
-			p.createRole.HasConnLimit = true
-			p.createRole.ConnLimit = limit
-		case tokenTextEqual(p.tok, "PASSWORD"),
-			tokenTextEqual(p.tok, "ENCRYPTED"),
-			tokenTextEqual(p.tok, "UNENCRYPTED"):
-			if hasPassword {
-				return p.errHere("conflicting or redundant PASSWORD option")
-			}
-			pw, isNull, err := p.parseRolePassword()
-			if err != nil {
-				return err
-			}
-			hasPassword = true
-			p.createRole.HasPassword = true
-			p.createRole.Password = pw
-			p.createRole.PasswordNull = isNull
-		case tokenTextEqual(p.tok, "VALID"):
-			if hasValidUntil {
-				return p.errHere("conflicting or redundant VALID UNTIL option")
-			}
-			until, isNull, err := p.parseRoleValidUntil()
-			if err != nil {
-				return err
-			}
-			hasValidUntil = true
-			p.createRole.HasValidUntil = !isNull
-			p.createRole.ValidUntil = until
-		case p.atKeyword(kwIn):
-			p.advance() // IN
-			if !tokenTextEqual(p.tok, "ROLE") && !tokenTextEqual(p.tok, "GROUP") {
-				return p.errHere("expected ROLE after IN")
-			}
-			p.advance() // ROLE / GROUP
-			for {
-				parent, _, err := p.parseRoleName("a parent role name", false)
-				if err != nil {
-					return err
-				}
-				inRoles = append(inRoles, parent)
-				if p.tok.kind != tokComma {
-					break
-				}
-				p.advance()
-			}
-		default:
-			return p.errHere("unexpected option in CREATE ROLE")
-		}
-	}
-	if len(inRoles) > 0 {
-		dst := p.names.allocDirty(len(inRoles))
-		copy(dst, inRoles)
-		p.createRole.InRoles = dst
+	p.createRole.Superuser = opts.superuser
+	p.createRole.Login = opts.login
+	p.createRole.CreateDB = opts.createDB
+	p.createRole.CreateRole = opts.createRole
+	p.createRole.HasInherit = opts.hasInherit
+	p.createRole.Inherit = opts.inherit
+	p.createRole.BypassRLS = opts.bypassRLS
+	p.createRole.Replication = opts.replication
+	p.createRole.HasConnLimit = opts.hasConnLimit
+	p.createRole.ConnLimit = opts.connLimit
+	p.createRole.HasPassword = opts.hasPassword
+	p.createRole.Password = opts.password
+	p.createRole.PasswordNull = opts.passwordNull
+	p.createRole.HasValidUntil = opts.hasValidUntil && !opts.validNull
+	p.createRole.ValidUntil = opts.validUntil
+	if len(opts.inRoles) > 0 {
+		p.createRole.InRoles = p.copyNames(opts.inRoles)
 	}
 	return p.expectEnd()
 }
@@ -307,163 +251,43 @@ func (p *Parser) parseAlterRole() error {
 	}
 	p.alterRole.Name, p.alterRole.Pos = name, pos
 
-	if p.atKeyword(kwWith) {
-		p.advance()
-		if p.tok.kind == tokEOF || p.tok.kind == tokSemicolon {
-			return p.errHere("expected role option after WITH")
-		}
+	var opts roleOptions
+	if err := p.parseRoleOptions(&opts, false, "unexpected option in ALTER ROLE"); err != nil {
+		return err
 	}
-
-	for p.tok.kind != tokEOF && p.tok.kind != tokSemicolon {
-		switch {
-		case tokenTextEqual(p.tok, "SUPERUSER"):
-			if p.alterRole.HasSuperuser {
-				return p.errHere("conflicting or redundant SUPERUSER option")
-			}
-			p.alterRole.HasSuperuser = true
-			p.alterRole.Superuser = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOSUPERUSER"):
-			if p.alterRole.HasSuperuser {
-				return p.errHere("conflicting or redundant NOSUPERUSER option")
-			}
-			p.alterRole.HasSuperuser = true
-			p.alterRole.Superuser = false
-			p.advance()
-		case tokenTextEqual(p.tok, "LOGIN"):
-			if p.alterRole.HasLogin {
-				return p.errHere("conflicting or redundant LOGIN option")
-			}
-			p.alterRole.HasLogin = true
-			p.alterRole.Login = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOLOGIN"):
-			if p.alterRole.HasLogin {
-				return p.errHere("conflicting or redundant NOLOGIN option")
-			}
-			p.alterRole.HasLogin = true
-			p.alterRole.Login = false
-			p.advance()
-		case tokenTextEqual(p.tok, "CREATEDB"):
-			if p.alterRole.HasCreateDB {
-				return p.errHere("conflicting or redundant CREATEDB option")
-			}
-			p.alterRole.HasCreateDB = true
-			p.alterRole.CreateDB = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOCREATEDB"):
-			if p.alterRole.HasCreateDB {
-				return p.errHere("conflicting or redundant NOCREATEDB option")
-			}
-			p.alterRole.HasCreateDB = true
-			p.alterRole.CreateDB = false
-			p.advance()
-		case tokenTextEqual(p.tok, "CREATEROLE"):
-			if p.alterRole.HasCreateRole {
-				return p.errHere("conflicting or redundant CREATEROLE option")
-			}
-			p.alterRole.HasCreateRole = true
-			p.alterRole.CreateRole = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOCREATEROLE"):
-			if p.alterRole.HasCreateRole {
-				return p.errHere("conflicting or redundant NOCREATEROLE option")
-			}
-			p.alterRole.HasCreateRole = true
-			p.alterRole.CreateRole = false
-			p.advance()
-		case tokenTextEqual(p.tok, "INHERIT"):
-			if p.alterRole.HasInherit {
-				return p.errHere("conflicting or redundant INHERIT option")
-			}
-			p.alterRole.HasInherit = true
-			p.alterRole.Inherit = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOINHERIT"):
-			if p.alterRole.HasInherit {
-				return p.errHere("conflicting or redundant NOINHERIT option")
-			}
-			p.alterRole.HasInherit = true
-			p.alterRole.Inherit = false
-			p.advance()
-		case tokenTextEqual(p.tok, "BYPASSRLS"):
-			if p.alterRole.HasBypassRLS {
-				return p.errHere("conflicting or redundant BYPASSRLS option")
-			}
-			p.alterRole.HasBypassRLS = true
-			p.alterRole.BypassRLS = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOBYPASSRLS"):
-			if p.alterRole.HasBypassRLS {
-				return p.errHere("conflicting or redundant NOBYPASSRLS option")
-			}
-			p.alterRole.HasBypassRLS = true
-			p.alterRole.BypassRLS = false
-			p.advance()
-		case tokenTextEqual(p.tok, "REPLICATION"):
-			if p.alterRole.HasReplication {
-				return p.errHere("conflicting or redundant REPLICATION option")
-			}
-			p.alterRole.HasReplication = true
-			p.alterRole.Replication = true
-			p.advance()
-		case tokenTextEqual(p.tok, "NOREPLICATION"):
-			if p.alterRole.HasReplication {
-				return p.errHere("conflicting or redundant NOREPLICATION option")
-			}
-			p.alterRole.HasReplication = true
-			p.alterRole.Replication = false
-			p.advance()
-		case tokenTextEqual(p.tok, "CONNECTION"):
-			if p.alterRole.HasConnLimit {
-				return p.errHere("conflicting or redundant CONNECTION LIMIT option")
-			}
-			limit, err := p.parseRoleConnLimit()
-			if err != nil {
-				return err
-			}
-			p.alterRole.HasConnLimit = true
-			p.alterRole.ConnLimit = limit
-		case tokenTextEqual(p.tok, "PASSWORD"),
-			tokenTextEqual(p.tok, "ENCRYPTED"),
-			tokenTextEqual(p.tok, "UNENCRYPTED"):
-			if p.alterRole.HasPassword {
-				return p.errHere("conflicting or redundant PASSWORD option")
-			}
-			pw, isNull, err := p.parseRolePassword()
-			if err != nil {
-				return err
-			}
-			p.alterRole.HasPassword = true
-			p.alterRole.Password = pw
-			p.alterRole.PasswordNull = isNull
-		case tokenTextEqual(p.tok, "VALID"):
-			if p.alterRole.HasValidUntil {
-				return p.errHere("conflicting or redundant VALID UNTIL option")
-			}
-			until, isNull, err := p.parseRoleValidUntil()
-			if err != nil {
-				return err
-			}
-			p.alterRole.HasValidUntil = true
-			p.alterRole.ValidUntil = until
-			p.alterRole.ValidUntilNull = isNull
-		default:
-			return p.errHere("unexpected option in ALTER ROLE")
-		}
-	}
+	p.alterRole.HasSuperuser = opts.hasSuperuser
+	p.alterRole.Superuser = opts.superuser
+	p.alterRole.HasLogin = opts.hasLogin
+	p.alterRole.Login = opts.login
+	p.alterRole.HasCreateDB = opts.hasCreateDB
+	p.alterRole.CreateDB = opts.createDB
+	p.alterRole.HasCreateRole = opts.hasCreateRole
+	p.alterRole.CreateRole = opts.createRole
+	p.alterRole.HasInherit = opts.hasInherit
+	p.alterRole.Inherit = opts.inherit
+	p.alterRole.HasBypassRLS = opts.hasBypassRLS
+	p.alterRole.BypassRLS = opts.bypassRLS
+	p.alterRole.HasReplication = opts.hasReplication
+	p.alterRole.Replication = opts.replication
+	p.alterRole.HasConnLimit = opts.hasConnLimit
+	p.alterRole.ConnLimit = opts.connLimit
+	p.alterRole.HasPassword = opts.hasPassword
+	p.alterRole.Password = opts.password
+	p.alterRole.PasswordNull = opts.passwordNull
+	p.alterRole.HasValidUntil = opts.hasValidUntil
+	p.alterRole.ValidUntil = opts.validUntil
+	p.alterRole.ValidUntilNull = opts.validNull
 	return p.expectEnd()
 }
 
 func (p *Parser) parseDropRole() error {
 	p.dropRole = DropRoleStmt{}
 	p.advance() // ROLE or USER
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.dropRole.IfExists = true
+	exists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
+	p.dropRole.IfExists = exists
 	name, pos, err := p.parseRoleName("a role name", false)
 	if err != nil {
 		return err
@@ -550,23 +374,26 @@ func (p *Parser) parsePrivilegeList() (TablePrivilege, bool, error) {
 	return mask, sawAll, nil
 }
 
-func (p *Parser) parseGrantObjectName(what string) (string, int, error) {
-	pos := p.tok.pos
-	switch p.tok.kind {
-	case tokIdent:
-		if err := p.checkNameable(what); err != nil {
-			return "", pos, err
+func (p *Parser) copyNames(src []string) []string {
+	dst := p.names.allocDirty(len(src))
+	copy(dst, src)
+	return dst
+}
+
+func (p *Parser) parseRoleList(allowPublic bool) ([]string, error) {
+	var roles []string
+	for {
+		role, _, err := p.parseRoleName("a role name", allowPublic)
+		if err != nil {
+			return nil, err
 		}
-	case tokQuotedIdent:
-	default:
-		return "", pos, p.errfHere("expected %s", what)
+		roles = append(roles, role)
+		if p.tok.kind != tokComma {
+			break
+		}
+		p.advance()
 	}
-	if p.tok.text == "" {
-		return "", pos, p.errfHere("%s may not be empty", what)
-	}
-	name := p.internToken(p.tok)
-	p.advance()
-	return name, pos, nil
+	return roles, nil
 }
 
 func (p *Parser) parseGrantTarget() (GrantObjectType, []string, error) {
@@ -591,7 +418,7 @@ func (p *Parser) parseGrantTarget() (GrantObjectType, []string, error) {
 		if objType == GrantObjectTable || objType == GrantObjectSequence {
 			obj, _, err = p.parseTableName()
 		} else {
-			obj, _, err = p.parseGrantObjectName("an object name")
+			obj, _, err = p.parseExtensionName("an object name")
 		}
 		if err != nil {
 			return objType, nil, err
@@ -621,175 +448,89 @@ func resolveAllPrivilegeMask(objType GrantObjectType, mask TablePrivilege, sawAl
 	}
 }
 
-func (p *Parser) parseGrant() error {
-	p.grant = GrantStmt{Pos: p.tok.pos}
-	p.advance() // GRANT
+func (p *Parser) parseACLStmt(isGrant bool) (GrantStmt, error) {
+	stmt := GrantStmt{Pos: p.tok.pos}
+	p.advance() // GRANT or REVOKE
+	verb := "REVOKE"
+	if isGrant {
+		verb = "GRANT"
+	}
+	expectDir := func() error {
+		if isGrant {
+			if !tokenTextEqual(p.tok, "TO") {
+				return p.errHere("expected TO in GRANT")
+			}
+			p.advance()
+			return nil
+		}
+		return p.expectKeyword(kwFrom, "FROM in REVOKE")
+	}
 
 	if p.isPrivilegeStatementStart() {
 		privs, sawAll, err := p.parsePrivilegeList()
 		if err != nil {
-			return err
+			return stmt, err
 		}
-		if err := p.expectKeyword(kwOn, "ON after privileges in GRANT"); err != nil {
-			return err
+		if err := p.expectKeyword(kwOn, "ON after privileges in "+verb); err != nil {
+			return stmt, err
 		}
 		objType, objs, err := p.parseGrantTarget()
 		if err != nil {
-			return err
+			return stmt, err
 		}
-		p.grant.ObjectType = objType
-		p.grant.Privileges = resolveAllPrivilegeMask(objType, privs, sawAll)
-		if !tokenTextEqual(p.tok, "TO") {
-			return p.errHere("expected TO in GRANT")
+		if err := expectDir(); err != nil {
+			return stmt, err
 		}
-		p.advance() // TO
-		var grantees []string
-		for {
-			grantee, _, err := p.parseRoleName("a role name", true)
-			if err != nil {
-				return err
-			}
-			grantees = append(grantees, grantee)
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
+		grantees, err := p.parseRoleList(true)
+		if err != nil {
+			return stmt, err
 		}
-		objRun := p.names.allocDirty(len(objs))
-		copy(objRun, objs)
-		p.grant.Objects = objRun
-		granteeRun := p.names.allocDirty(len(grantees))
-		copy(granteeRun, grantees)
-		p.grant.Grantees = granteeRun
-		return p.expectEnd()
+		stmt.ObjectType = objType
+		stmt.Privileges = resolveAllPrivilegeMask(objType, privs, sawAll)
+		stmt.Objects = p.copyNames(objs)
+		stmt.Grantees = p.copyNames(grantees)
+		return stmt, p.expectEnd()
 	}
 
-	// Role membership grant: GRANT role1 [, ...] TO role2 [, ...]
-	p.grant.IsRoleGrant = true
-	var roles []string
-	for {
-		role, _, err := p.parseRoleName("a role name", false)
-		if err != nil {
-			return err
-		}
-		roles = append(roles, role)
-		if p.tok.kind != tokComma {
-			break
-		}
-		p.advance()
+	// Role membership grant/revoke: GRANT|REVOKE role1 [, ...] TO|FROM role2 [, ...]
+	stmt.IsRoleGrant = true
+	roles, err := p.parseRoleList(false)
+	if err != nil {
+		return stmt, err
 	}
-	if !tokenTextEqual(p.tok, "TO") {
-		return p.errHere("expected TO in GRANT")
+	if err := expectDir(); err != nil {
+		return stmt, err
 	}
-	p.advance() // TO
-	var grantees []string
-	for {
-		grantee, _, err := p.parseRoleName("a role name", false)
-		if err != nil {
-			return err
-		}
-		grantees = append(grantees, grantee)
-		if p.tok.kind != tokComma {
-			break
-		}
-		p.advance()
+	grantees, err := p.parseRoleList(false)
+	if err != nil {
+		return stmt, err
 	}
-	roleRun := p.names.allocDirty(len(roles))
-	copy(roleRun, roles)
-	p.grant.Roles = roleRun
-	granteeRun := p.names.allocDirty(len(grantees))
-	copy(granteeRun, grantees)
-	p.grant.Grantees = granteeRun
-	return p.expectEnd()
+	stmt.Roles = p.copyNames(roles)
+	stmt.Grantees = p.copyNames(grantees)
+	return stmt, p.expectEnd()
+}
+
+func (p *Parser) parseGrant() error {
+	var err error
+	p.grant, err = p.parseACLStmt(true)
+	return err
 }
 
 func (p *Parser) parseRevoke() error {
-	p.revoke = RevokeStmt{Pos: p.tok.pos}
-	p.advance() // REVOKE
-
-	if p.isPrivilegeStatementStart() {
-		privs, sawAll, err := p.parsePrivilegeList()
-		if err != nil {
-			return err
-		}
-		if err := p.expectKeyword(kwOn, "ON after privileges in REVOKE"); err != nil {
-			return err
-		}
-		objType, objs, err := p.parseGrantTarget()
-		if err != nil {
-			return err
-		}
-		p.revoke.ObjectType = objType
-		p.revoke.Privileges = resolveAllPrivilegeMask(objType, privs, sawAll)
-		if err := p.expectKeyword(kwFrom, "FROM in REVOKE"); err != nil {
-			return err
-		}
-		var grantees []string
-		for {
-			grantee, _, err := p.parseRoleName("a role name", true)
-			if err != nil {
-				return err
-			}
-			grantees = append(grantees, grantee)
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
-		}
-		objRun := p.names.allocDirty(len(objs))
-		copy(objRun, objs)
-		p.revoke.Objects = objRun
-		granteeRun := p.names.allocDirty(len(grantees))
-		copy(granteeRun, grantees)
-		p.revoke.Grantees = granteeRun
-		return p.expectEnd()
-	}
-
-	// Role membership revoke: REVOKE role1 [, ...] FROM role2 [, ...]
-	p.revoke.IsRoleRevoke = true
-	var roles []string
-	for {
-		role, _, err := p.parseRoleName("a role name", false)
-		if err != nil {
-			return err
-		}
-		roles = append(roles, role)
-		if p.tok.kind != tokComma {
-			break
-		}
-		p.advance()
-	}
-	if err := p.expectKeyword(kwFrom, "FROM in REVOKE"); err != nil {
+	g, err := p.parseACLStmt(false)
+	if err != nil {
 		return err
 	}
-	var grantees []string
-	for {
-		grantee, _, err := p.parseRoleName("a role name", false)
-		if err != nil {
-			return err
-		}
-		grantees = append(grantees, grantee)
-		if p.tok.kind != tokComma {
-			break
-		}
-		p.advance()
+	p.revoke = RevokeStmt{
+		IsRoleRevoke: g.IsRoleGrant,
+		ObjectType:   g.ObjectType,
+		Privileges:   g.Privileges,
+		Objects:      g.Objects,
+		Roles:        g.Roles,
+		Grantees:     g.Grantees,
+		Pos:          g.Pos,
 	}
-	roleRun := p.names.allocDirty(len(roles))
-	copy(roleRun, roles)
-	p.revoke.Roles = roleRun
-	granteeRun := p.names.allocDirty(len(grantees))
-	copy(granteeRun, grantees)
-	p.revoke.Grantees = granteeRun
-	return p.expectEnd()
-}
-
-func (p *Parser) parseSetRole() error {
-	setPos := p.tok.pos
-	p.advance() // SET
-	if !tokenTextEqual(p.tok, "ROLE") {
-		return p.featureNotSupportedHere("SET is only supported for ROLE")
-	}
-	return p.parseSetRoleAfterKeyword(setPos)
+	return nil
 }
 
 func (p *Parser) parseSetRoleAfterKeyword(setPos int) error {
@@ -817,15 +558,5 @@ func (p *Parser) parseSetRoleAfterKeyword(setPos int) error {
 		return err
 	}
 	p.setRole.Role = name
-	return p.expectEnd()
-}
-
-func (p *Parser) parseResetRole() error {
-	p.resetRole = ResetRoleStmt{Pos: p.tok.pos}
-	p.advance() // RESET
-	if !tokenTextEqual(p.tok, "ROLE") {
-		return p.featureNotSupportedHere("RESET is only supported for ROLE")
-	}
-	p.advance() // ROLE
 	return p.expectEnd()
 }

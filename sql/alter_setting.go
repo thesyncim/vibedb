@@ -90,12 +90,6 @@ func (p *Parser) parseAlterRoleSetting(dst *Statement, role string, pos int) err
 	return p.parseAlterSettingAction()
 }
 
-// atAlterRoleSetting reports whether the token after an ALTER ROLE name starts
-// a setting clause rather than role options.
-func (p *Parser) atAlterRoleSetting() bool {
-	return p.atKeyword(kwIn) || tokenTextEqual(p.tok, "SET") || tokenTextEqual(p.tok, "RESET")
-}
-
 func (p *Parser) parseSettingIdent(what string) (string, error) {
 	switch p.tok.kind {
 	case tokIdent:

@@ -256,10 +256,9 @@ func (p *Parser) parseAlterTableBody() error {
 	p.alter = AlterTableStmt{}
 	p.ddlPaths.rewind()
 	p.ddlAlterOps = p.ddlAlterOps[:0]
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
+	if exists, err := p.parseIfExists(); err != nil {
+		return err
+	} else if exists {
 		p.alter.TableIfExists = true
 		p.alter.IfExists = true
 	}
@@ -438,12 +437,11 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		p.advance()
 		if tokenTextEqual(p.tok, "CONSTRAINT") {
 			p.advance()
-			if p.acceptKeyword(kwIf) {
-				if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-					return op, err
-				}
-				op.IfExists = true
+			exists, err := p.parseIfExists()
+			if err != nil {
+				return op, err
 			}
+			op.IfExists = exists
 			cname, err := p.parseAliasName("a constraint name")
 			if err != nil {
 				return op, err
@@ -456,12 +454,11 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 		if tokenTextEqual(p.tok, "COLUMN") {
 			p.advance()
 		}
-		if p.acceptKeyword(kwIf) {
-			if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-				return op, err
-			}
-			op.IfExists = true
+		exists, err := p.parseIfExists()
+		if err != nil {
+			return op, err
 		}
+		op.IfExists = exists
 		colPos := p.tok.pos
 		path, err := p.parsePath(false)
 		if err != nil {
@@ -505,25 +502,13 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 				op.Action = AlterSetDefault
 				op.Column.HasDefault = true
 				op.Column.DefaultExpr = defExpr
-				if defStart >= 0 && defEnd >= defStart && defEnd <= len(p.lx.src) {
-					op.Column.DefaultSQL = strings.TrimSpace(p.lx.src[defStart:defEnd])
-				}
+				op.Column.DefaultSQL = p.trimmedSlice(defStart, defEnd)
 			} else if tokenTextEqual(p.tok, "DATA") {
 				p.advance()
 				if !tokenTextEqual(p.tok, "TYPE") {
 					return op, p.errHere("expected TYPE after SET DATA")
 				}
-				p.advance()
-				kind, _, exactNumeric, sqlType, vectorDim, err := p.parseColumnTypeWithSerial()
-				if err != nil {
-					return op, err
-				}
-				op.Action = AlterSetType
-				op.Column.Type = kind
-				op.Column.ExactNumeric = exactNumeric
-				op.Column.SQLType = sqlType
-				op.Column.VectorDim = vectorDim
-				if err := p.parseAlterTypeUsingClause(&op); err != nil {
+				if err := p.parseAlterSetType(&op); err != nil {
 					return op, err
 				}
 			} else {
@@ -544,17 +529,7 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 				return op, p.errHere("expected NOT NULL or DEFAULT after DROP")
 			}
 		case tokenTextEqual(p.tok, "TYPE"):
-			p.advance()
-			kind, _, exactNumeric, sqlType, vectorDim, err := p.parseColumnTypeWithSerial()
-			if err != nil {
-				return op, err
-			}
-			op.Action = AlterSetType
-			op.Column.Type = kind
-			op.Column.ExactNumeric = exactNumeric
-			op.Column.SQLType = sqlType
-			op.Column.VectorDim = vectorDim
-			if err := p.parseAlterTypeUsingClause(&op); err != nil {
+			if err := p.parseAlterSetType(&op); err != nil {
 				return op, err
 			}
 		default:
@@ -658,7 +633,17 @@ func (p *Parser) parseAlterTableOp() (AlterTableOp, error) {
 	}
 }
 
-func (p *Parser) parseAlterTypeUsingClause(op *AlterTableOp) error {
+func (p *Parser) parseAlterSetType(op *AlterTableOp) error {
+	p.advance() // TYPE
+	kind, _, exactNumeric, sqlType, vectorDim, err := p.parseColumnTypeWithSerial()
+	if err != nil {
+		return err
+	}
+	op.Action = AlterSetType
+	op.Column.Type = kind
+	op.Column.ExactNumeric = exactNumeric
+	op.Column.SQLType = sqlType
+	op.Column.VectorDim = vectorDim
 	if !p.atKeyword(kwUsing) {
 		return nil
 	}
@@ -668,11 +653,8 @@ func (p *Parser) parseAlterTypeUsingClause(op *AlterTableOp) error {
 	if err != nil {
 		return err
 	}
-	usingEnd := p.tok.pos
 	op.UsingExpr = usingExpr
-	if usingStart >= 0 && usingEnd >= usingStart && usingEnd <= len(p.lx.src) {
-		op.UsingSQL = strings.TrimSpace(p.lx.src[usingStart:usingEnd])
-	}
+	op.UsingSQL = p.trimmedSlice(usingStart, p.tok.pos)
 	return nil
 }
 
@@ -1284,9 +1266,7 @@ func (p *Parser) parseExcludeConstraint(constraintName string) (ExcludeConstrain
 			return ExcludeConstraintDef{}, err
 		}
 		ex.Where = whereExpr
-		if start >= 0 && end >= start && end <= len(p.lx.src) {
-			ex.WhereSQL = strings.TrimSpace(p.lx.src[start:end])
-		}
+		ex.WhereSQL = p.trimmedSlice(start, end)
 	}
 	return ex, nil
 }
@@ -1296,12 +1276,19 @@ func (p *Parser) parseColumnPathList(clause string) ([]*PathExpr, error) {
 	if err := p.expect(tokLParen, "'(' after "+clause); err != nil {
 		return nil, err
 	}
+	return p.parseBoundedPathList(clause, false)
+}
+
+func (p *Parser) parseBoundedPathList(clause string, rejectWholeDoc bool) ([]*PathExpr, error) {
 	var buf [8]*PathExpr
 	paths := buf[:0]
 	for {
 		path, err := p.parsePath(false)
 		if err != nil {
 			return nil, err
+		}
+		if rejectWholeDoc && len(path.Segments) == 0 {
+			return nil, p.errAt(path.Pos, "a primary key names a path inside the document, not the whole document")
 		}
 		paths = append(paths, path)
 		if len(paths) > maxIndexColumns {
@@ -1334,11 +1321,7 @@ func (p *Parser) parseCheckConstraint() (*Expr, string, error) {
 	if err := p.expect(tokRParen, "')' after CHECK expression"); err != nil {
 		return nil, "", err
 	}
-	var sqlText string
-	if start >= 0 && end >= start && end <= len(p.lx.src) {
-		sqlText = strings.TrimSpace(p.lx.src[start:end])
-	}
-	return expr, sqlText, nil
+	return expr, p.trimmedSlice(start, end), nil
 }
 
 func (p *Parser) parseForeignKeyConstraint(constraintName string) (ForeignKeyDef, error) {
@@ -1353,27 +1336,10 @@ func (p *Parser) parseForeignKeyConstraint(constraintName string) (ForeignKeyDef
 	if err := p.expect(tokLParen, "'(' after FOREIGN KEY"); err != nil {
 		return ForeignKeyDef{}, err
 	}
-	var colBuf [8]*PathExpr
-	cols := colBuf[:0]
-	for {
-		colPath, err := p.parsePath(false)
-		if err != nil {
-			return ForeignKeyDef{}, err
-		}
-		cols = append(cols, colPath)
-		if len(cols) > maxIndexColumns {
-			return ForeignKeyDef{}, p.errfAt(colPath.Pos, "FOREIGN KEY may name at most %d columns", maxIndexColumns)
-		}
-		if p.tok.kind != tokComma {
-			break
-		}
-		p.advance()
-	}
-	if err := p.expect(tokRParen, "')'"); err != nil {
+	fkCols, err := p.parseBoundedPathList("FOREIGN KEY", false)
+	if err != nil {
 		return ForeignKeyDef{}, err
 	}
-	fkCols := p.ddlPaths.allocDirty(len(cols))
-	copy(fkCols, cols)
 	fk.Columns = fkCols
 	if !tokenTextEqual(p.tok, "REFERENCES") {
 		return ForeignKeyDef{}, p.errHere("expected REFERENCES after FOREIGN KEY (...)")
@@ -1398,27 +1364,10 @@ func (p *Parser) parseReferencesClause() (string, []*PathExpr, ReferentialAction
 	var refCols []*PathExpr
 	if p.tok.kind == tokLParen {
 		p.advance()
-		var buf [8]*PathExpr
-		cols := buf[:0]
-		for {
-			colPath, err := p.parsePath(false)
-			if err != nil {
-				return "", nil, ReferentialNoAction, ReferentialNoAction, err
-			}
-			cols = append(cols, colPath)
-			if len(cols) > maxIndexColumns {
-				return "", nil, ReferentialNoAction, ReferentialNoAction, p.errfAt(colPath.Pos, "REFERENCES may name at most %d columns", maxIndexColumns)
-			}
-			if p.tok.kind != tokComma {
-				break
-			}
-			p.advance()
-		}
-		if err := p.expect(tokRParen, "')'"); err != nil {
+		refCols, err = p.parseBoundedPathList("REFERENCES", false)
+		if err != nil {
 			return "", nil, ReferentialNoAction, ReferentialNoAction, err
 		}
-		refCols = p.ddlPaths.allocDirty(len(cols))
-		copy(refCols, cols)
 	}
 	var onDelete, onUpdate ReferentialAction
 	seenDelete, seenUpdate := false, false
@@ -1488,10 +1437,8 @@ func (p *Parser) parsePrimaryKeyList(dst []*PathExpr) ([]*PathExpr, error) {
 		return dst, p.errHere("expected '(' after PRIMARY KEY: a table-level primary key names the paths it is derived from")
 	}
 	p.advance()
-	intoArena := dst == nil
-	var buf [8]*PathExpr
-	if intoArena {
-		dst = buf[:0]
+	if dst == nil {
+		return p.parseBoundedPathList("a primary key", true)
 	}
 	for {
 		path, err := p.parsePath(false)
@@ -1512,11 +1459,6 @@ func (p *Parser) parsePrimaryKeyList(dst []*PathExpr) ([]*PathExpr, error) {
 	}
 	if err := p.expect(tokRParen, "')'"); err != nil {
 		return nil, err
-	}
-	if intoArena {
-		out := p.ddlPaths.allocDirty(len(dst))
-		copy(out, dst)
-		return out, nil
 	}
 	return dst, nil
 }
@@ -1624,9 +1566,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 			defEnd := p.tok.pos
 			column.HasDefault = true
 			column.DefaultExpr = defExpr
-			if defStart >= 0 && defEnd >= defStart && defEnd <= len(p.lx.src) {
-				column.DefaultSQL = strings.TrimSpace(p.lx.src[defStart:defEnd])
-			}
+			column.DefaultSQL = p.trimmedSlice(defStart, defEnd)
 			colConstraintName = ""
 		case tokenTextEqual(p.tok, "GENERATED"):
 			if column.Identity != IdentityNone || column.HasGenerated {
@@ -1673,9 +1613,7 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 				p.advance() // STORED
 				column.HasGenerated = true
 				column.GeneratedExpr = genExpr
-				if genStart >= 0 && genEnd >= genStart && genEnd <= len(p.lx.src) {
-					column.GeneratedSQL = strings.TrimSpace(p.lx.src[genStart:genEnd])
-				}
+				column.GeneratedSQL = p.trimmedSlice(genStart, genEnd)
 				colConstraintName = ""
 				continue
 			}
@@ -1753,12 +1691,6 @@ func (p *Parser) parseColumnDef() (ColumnDef, error) {
 	}
 }
 
-// parseColumnType reads one type name and answers the JSON types it admits.
-func (p *Parser) parseColumnType() (JSONType, error) {
-	kind, _, _, _, _, err := p.parseColumnTypeWithSerial()
-	return kind, err
-}
-
 func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string, int, error) {
 	if p.tok.kind != tokIdent && p.tok.kind != tokQuotedIdent {
 		return 0, SerialNone, false, "", 0, p.errHere("expected a column type: one of NULL, BOOL, NUMBER, INTEGER, STRING, ARRAY, OBJECT, or ANY")
@@ -1793,27 +1725,52 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		}
 		return 0, SerialNone, false, "", 0, p.undefinedTypeError(pos, spelled, reason)
 	}
-	var serial SerialKind
+	var (
+		serial       SerialKind
+		exactNumeric bool
+		sqlType      string
+		modified     string
+		isDouble     bool
+		isCharacter  bool
+		isTimestamp  bool
+		isTime       bool
+		isVector     bool
+		isSparseVec  bool
+	)
+	// modified is the type whose length or precision the column keeps:
+	// VARCHAR(n), BPCHAR(n) or NUMERIC(p,s), as they are recorded.
 	switch string(name) {
 	case "SMALLSERIAL", "SERIAL2":
-		serial = SerialSmall
+		serial, sqlType = SerialSmall, "SMALLINT"
 	case "SERIAL", "SERIAL4":
-		serial = SerialInt
+		serial, sqlType = SerialInt, "INTEGER"
 	case "BIGSERIAL", "SERIAL8":
-		serial = SerialBig
-	}
-	exactNumeric := string(name) == "NUMERIC" || string(name) == "DECIMAL" || string(name) == "MONEY"
-	var sqlType string
-	switch string(name) {
+		serial, sqlType = SerialBig, "BIGINT"
+	case "SMALLINT", "INT2", "TINYINT":
+		sqlType = "SMALLINT"
+	case "INTEGER", "INT", "INT4":
+		sqlType = "INTEGER"
+	case "BIGINT", "INT8", "OID":
+		sqlType = "BIGINT"
+	case "NUMERIC", "DECIMAL":
+		exactNumeric, sqlType, modified = true, "NUMERIC", "NUMERIC"
+	case "MONEY":
+		exactNumeric, sqlType = true, "NUMERIC"
+	case "DOUBLE":
+		sqlType, isDouble = "DOUBLE PRECISION", true
+	case "FLOAT", "FLOAT8", "REAL", "FLOAT4":
+		sqlType = "DOUBLE PRECISION"
 	case "DATE":
 		sqlType = "DATE"
 	case "TIME":
-		sqlType = "TIME"
+		sqlType, isTime = "TIME", true
 	case "TIMETZ":
 		sqlType = "TIMETZ"
 	case "INTERVAL":
 		sqlType = "INTERVAL"
-	case "TIMESTAMP", "DATETIME":
+	case "TIMESTAMP":
+		sqlType, isTimestamp = "TIMESTAMP", true
+	case "DATETIME":
 		sqlType = "TIMESTAMP"
 	case "TIMESTAMPTZ":
 		sqlType = "TIMESTAMPTZ"
@@ -1821,16 +1778,6 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		sqlType = "UUID"
 	case "BYTEA":
 		sqlType = "BYTEA"
-	case "NUMERIC", "DECIMAL", "MONEY":
-		sqlType = "NUMERIC"
-	case "DOUBLE", "FLOAT", "FLOAT8", "REAL", "FLOAT4":
-		sqlType = "DOUBLE PRECISION"
-	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2", "TINYINT":
-		sqlType = "SMALLINT"
-	case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":
-		sqlType = "INTEGER"
-	case "BIGINT", "INT8", "BIGSERIAL", "SERIAL8", "OID":
-		sqlType = "BIGINT"
 	case "JSON":
 		sqlType = "JSON"
 	case "JSONB":
@@ -1842,30 +1789,19 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 	case "TSQUERY":
 		sqlType = "TSQUERY"
 	case "VECTOR":
-		sqlType = "VECTOR"
+		sqlType, isVector = "VECTOR", true
 	case "SPARSEVEC":
-		sqlType = "SPARSEVEC"
-	}
-	isDouble := string(name) == "DOUBLE"
-	isCharacter := string(name) == "CHARACTER"
-	isTimestampOrTime := string(name) == "TIMESTAMP" || string(name) == "TIME"
-	isTimestamp := string(name) == "TIMESTAMP"
-	isVector := string(name) == "VECTOR"
-	isSparseVec := string(name) == "SPARSEVEC"
-	// modified is the type whose length or precision the column keeps:
-	// VARCHAR(n), BPCHAR(n) or NUMERIC(p,s), as they are recorded.
-	var modified string
-	switch string(name) {
+		sqlType, isSparseVec = "SPARSEVEC", true
 	case "VARCHAR":
 		modified = "VARCHAR"
-	case "CHAR", "CHARACTER", "NCHAR":
-		modified = "BPCHAR"
-		sqlType = "BPCHAR(1)" // the length PostgreSQL gives a bare CHAR
+	case "CHAR", "NCHAR":
+		modified, sqlType = "BPCHAR", "BPCHAR(1)" // the length PostgreSQL gives a bare CHAR
+	case "CHARACTER":
+		modified, sqlType, isCharacter = "BPCHAR", "BPCHAR(1)", true
 	case "BPCHAR":
 		modified = "BPCHAR"
-	case "NUMERIC", "DECIMAL":
-		modified = "NUMERIC"
 	}
+	isTimestampOrTime := isTimestamp || isTime
 	var vectorDim int
 	p.advance()
 	// Handle standard PostgreSQL multi-word type spellings:
@@ -2391,15 +2327,7 @@ func (p *Parser) parseWithParams() ([]IndexStorageParam, error) {
 		if err != nil {
 			return nil, err
 		}
-		p.tmp = p.tmp[:0]
-		for i := 0; i < len(rawName); i++ {
-			c := rawName[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			p.tmp = append(p.tmp, c)
-		}
-		paramName := p.internString(string(p.tmp))
+		paramName := p.internLowerASCII(rawName)
 		paramValue := "on"
 		if p.tok.kind == tokEq {
 			p.advance()
@@ -2568,6 +2496,23 @@ func firstScalarPath(expr *ScalarExpr) *PathExpr {
 // so the rejection carries a position; store.CompileExactIndex enforces the
 // same bound without one.
 const maxIndexColumns = 8
+
+func (p *Parser) parseIfExists() (bool, error) {
+	if !p.acceptKeyword(kwIf) {
+		return false, nil
+	}
+	if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (p *Parser) trimmedSlice(start, end int) string {
+	if start >= 0 && end >= start && end <= len(p.lx.src) {
+		return strings.TrimSpace(p.lx.src[start:end])
+	}
+	return ""
+}
 
 func (p *Parser) parseIfNotExists() (bool, error) {
 	if !p.acceptKeyword(kwIf) {

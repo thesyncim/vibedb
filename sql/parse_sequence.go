@@ -29,12 +29,11 @@ func (p *Parser) parseCreateSequence() error {
 func (p *Parser) parseAlterSequence() error {
 	p.alterSeq = AlterSequenceStmt{}
 	p.advance() // SEQUENCE
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.alterSeq.IfExists = true
+	exists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
+	p.alterSeq.IfExists = exists
 	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
@@ -64,12 +63,11 @@ func (p *Parser) parseAlterSequence() error {
 func (p *Parser) parseDropSequence() error {
 	p.dropSeq = DropSequenceStmt{}
 	p.advance() // SEQUENCE
-	if p.acceptKeyword(kwIf) {
-		if err := p.expectKeyword(kwExists, "EXISTS after IF"); err != nil {
-			return err
-		}
-		p.dropSeq.IfExists = true
+	exists, err := p.parseIfExists()
+	if err != nil {
+		return err
 	}
+	p.dropSeq.IfExists = exists
 	name, pos, err := p.parseTableName()
 	if err != nil {
 		return err
@@ -119,58 +117,24 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 			opts.DataType = dt
 
 		case tokenTextEqual(p.tok, "INCREMENT"):
-			if opts.HasIncrement {
-				return opts, p.errHere("conflicting or redundant INCREMENT option in sequence")
-			}
-			p.advance()
-			if p.atKeyword(kwBy) {
-				p.advance()
-			}
-			val, err := p.parseSignedInt64("INCREMENT value")
-			if err != nil {
+			if err := p.parseSequenceIntOption(&opts.HasIncrement, &opts.Increment, false, "INCREMENT", "INCREMENT value", kwBy); err != nil {
 				return opts, err
 			}
-			opts.HasIncrement = true
-			opts.Increment = val
 
 		case tokenTextEqual(p.tok, "MINVALUE"):
-			if opts.HasMinValue || opts.NoMinValue {
-				return opts, p.errHere("conflicting or redundant MINVALUE option in sequence")
-			}
-			p.advance()
-			val, err := p.parseSignedInt64("MINVALUE")
-			if err != nil {
+			if err := p.parseSequenceIntOption(&opts.HasMinValue, &opts.MinValue, opts.NoMinValue, "MINVALUE", "MINVALUE", kwNone); err != nil {
 				return opts, err
 			}
-			opts.HasMinValue = true
-			opts.MinValue = val
 
 		case tokenTextEqual(p.tok, "MAXVALUE"):
-			if opts.HasMaxValue || opts.NoMaxValue {
-				return opts, p.errHere("conflicting or redundant MAXVALUE option in sequence")
-			}
-			p.advance()
-			val, err := p.parseSignedInt64("MAXVALUE")
-			if err != nil {
+			if err := p.parseSequenceIntOption(&opts.HasMaxValue, &opts.MaxValue, opts.NoMaxValue, "MAXVALUE", "MAXVALUE", kwNone); err != nil {
 				return opts, err
 			}
-			opts.HasMaxValue = true
-			opts.MaxValue = val
 
 		case tokenTextEqual(p.tok, "START"):
-			if opts.HasStart {
-				return opts, p.errHere("conflicting or redundant START option in sequence")
-			}
-			p.advance()
-			if p.atKeyword(kwWith) {
-				p.advance()
-			}
-			val, err := p.parseSignedInt64("START value")
-			if err != nil {
+			if err := p.parseSequenceIntOption(&opts.HasStart, &opts.Start, false, "START", "START value", kwWith); err != nil {
 				return opts, err
 			}
-			opts.HasStart = true
-			opts.Start = val
 
 		case tokenTextEqual(p.tok, "RESTART"):
 			if !allowRestart {
@@ -199,16 +163,9 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 			}
 
 		case tokenTextEqual(p.tok, "CACHE"):
-			if opts.HasCache {
-				return opts, p.errHere("conflicting or redundant CACHE option in sequence")
-			}
-			p.advance()
-			val, err := p.parseSignedInt64("CACHE value")
-			if err != nil {
+			if err := p.parseSequenceIntOption(&opts.HasCache, &opts.Cache, false, "CACHE", "CACHE value", kwNone); err != nil {
 				return opts, err
 			}
-			opts.HasCache = true
-			opts.Cache = val
 
 		case tokenTextEqual(p.tok, "CYCLE"):
 			if opts.HasCycle {
@@ -279,6 +236,23 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 		}
 	}
 	return opts, nil
+}
+
+func (p *Parser) parseSequenceIntOption(has *bool, dst *int64, blocked bool, name, valCtx string, optionalKw keyword) error {
+	if *has || blocked {
+		return p.errfHere("conflicting or redundant %s option in sequence", name)
+	}
+	p.advance()
+	if optionalKw != kwNone && p.atKeyword(optionalKw) {
+		p.advance()
+	}
+	val, err := p.parseSignedInt64(valCtx)
+	if err != nil {
+		return err
+	}
+	*has = true
+	*dst = val
+	return nil
 }
 
 func (p *Parser) parseSequenceDataType() (string, error) {
