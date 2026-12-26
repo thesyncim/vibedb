@@ -62,6 +62,17 @@ const joinBuildEmpty = int32(-1)
 // join allocation-free in the steady state, which matters more here than
 // anywhere else in this package: a fan-out produces more rows than the driving
 // table has, so anything allocated per pair would scale with the output.
+// joinBuildInt64Entry packs an all-int64 join entry into 16 pointer-free bytes
+// (noscan: 4 entries per 64-byte line, 8 per 128-byte Apple Silicon line) so a
+// bucket probe reads key, chain link, and packed store.Location from one cache
+// line instead of striding through []scalar and []store.Location separately.
+// When packedLocs is true, buildLoc holds (Chunk<<8)|uint32(Slot).
+type joinBuildInt64Entry struct {
+	key      int64
+	next     int32
+	buildLoc uint32
+}
+
 type joinBuild struct {
 	// values, rows, and next are parallel per-entry arrays. Keeping them
 	// separate rather than as one slice of structs is what lets the probe walk
@@ -70,6 +81,10 @@ type joinBuild struct {
 	values []scalar
 	rows   []store.Location
 	next   []int32
+	// int64Keys and int64Entries hold pointer-free flat representations when
+	// allInt64 is true, avoiding GC-scanned []scalar striding during probe.
+	int64Keys    []int64
+	int64Entries []joinBuildInt64Entry
 	// buckets is the open hash directory: a power-of-two table of chain heads.
 	buckets []int32
 	mask    uint32
@@ -90,6 +105,9 @@ type joinBuild struct {
 	// (kindNumber && isInt), letting index/probe bypass compareScalar and
 	// hashJoinValue kind switches. Uses existing tail padding (0 bytes added).
 	allInt64 bool
+	// packedLocs reports that every row's Chunk fits in 24 bits so
+	// int64Entries[i].buildLoc encodes the complete store.Location inline.
+	packedLocs bool
 	// bloomDisabled suppresses automatic Bloom construction in index (used by
 	// tests and benchmarks comparing Bloom-pushed vs direct probes).
 	bloomDisabled bool
@@ -114,9 +132,12 @@ func (b *joinBuild) reset() {
 	b.values = b.values[:0]
 	b.rows = b.rows[:0]
 	b.next = b.next[:0]
+	b.int64Keys = b.int64Keys[:0]
+	b.int64Entries = b.int64Entries[:0]
 	b.text = b.text[:0]
 	b.active = false
 	b.allInt64 = true
+	b.packedLocs = true
 	b.bloom.disable()
 	b.bloomHashes = b.bloomHashes[:0]
 }
@@ -177,16 +198,39 @@ func (b *joinBuild) index() error {
 		b.bloomHashes = b.bloomHashes[:0]
 	}
 	if b.allInt64 {
-		for i := len(b.values) - 1; i >= 0; i-- {
-			h := hashExactJoinInt64(b.seed, b.values[i].ival)
+		n := len(b.values)
+		b.int64Keys = resize(b.int64Keys, n)
+		b.int64Entries = resize(b.int64Entries, n)
+		packed := true
+		for i := n - 1; i >= 0; i-- {
+			k := b.values[i].ival
+			b.int64Keys[i] = k
+			h := hashExactJoinInt64(b.seed, k)
 			if useBloom {
 				b.bloomHashes[i] = h
 			}
 			slot := uint32(h) & b.mask
-			b.next[i] = b.buckets[slot]
+			prev := b.buckets[slot]
+			b.next[i] = prev
+			row := b.rows[i]
+			var loc uint32
+			if row.Chunk < 1<<24 {
+				loc = (row.Chunk << 8) | uint32(row.Slot)
+			} else {
+				packed = false
+			}
+			b.int64Entries[i] = joinBuildInt64Entry{
+				key:      k,
+				next:     prev,
+				buildLoc: loc,
+			}
 			b.buckets[slot] = int32(i)
 		}
+		b.packedLocs = packed
 	} else {
+		b.int64Keys = b.int64Keys[:0]
+		b.int64Entries = b.int64Entries[:0]
+		b.packedLocs = false
 		for i := len(b.values) - 1; i >= 0; i-- {
 			h := hashJoinValue(b.seed, b.values[i])
 			if useBloom {
@@ -256,14 +300,17 @@ func (b *joinBuild) appendMatches(dst []store.Location, cell scalar, limit int) 
 	found := 0
 	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
 		want := cell.ival
-		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-			if b.values[i].ival == want {
+		entries := b.int64Entries
+		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; {
+			ent := entries[i]
+			if ent.key == want {
 				if limit >= 0 && len(dst) >= limit {
 					return dst, found, true
 				}
 				dst = append(dst, b.rows[i])
 				found++
 			}
+			i = ent.next
 		}
 		return dst, found, false
 	}
@@ -308,10 +355,13 @@ func (b *joinBuild) has(cell scalar) bool {
 	}
 	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
 		want := cell.ival
-		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-			if b.values[i].ival == want {
+		entries := b.int64Entries
+		for i := b.buckets[uint32(hashExactJoinInt64(b.seed, want))&b.mask]; i != joinBuildEmpty; {
+			ent := entries[i]
+			if ent.key == want {
 				return true
 			}
+			i = ent.next
 		}
 		return false
 	}

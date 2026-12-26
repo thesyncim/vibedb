@@ -212,11 +212,14 @@ func (b *joinBuild) appendMatchesPairHash(dst []joinProbePair, probeIdx uint32, 
 	found := 0
 	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
 		want := cell.ival
-		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-			if b.values[i].ival == want {
+		entries := b.int64Entries
+		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; {
+			ent := entries[i]
+			if ent.key == want {
 				dst = append(dst, makeJoinProbePair(probeIdx, b.rows[i]))
 				found++
 			}
+			i = ent.next
 		}
 		return dst, found
 	}
@@ -254,10 +257,13 @@ func (b *joinBuild) appendMatchesPairHash(dst []joinProbePair, probeIdx uint32, 
 func (b *joinBuild) hasHash(cell scalar, h uint64) bool {
 	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
 		want := cell.ival
-		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-			if b.values[i].ival == want {
+		entries := b.int64Entries
+		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; {
+			ent := entries[i]
+			if ent.key == want {
 				return true
 			}
+			i = ent.next
 		}
 		return false
 	}
@@ -294,11 +300,14 @@ func (b *joinBuild) hasHash(cell scalar, h uint64) bool {
 func (b *joinBuild) appendMatchesInt64PairHash(dst []joinProbePair, probeIdx uint32, want int64, h uint64) ([]joinProbePair, int) {
 	found := 0
 	if b.allInt64 {
-		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-			if b.values[i].ival == want {
+		entries := b.int64Entries
+		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; {
+			ent := entries[i]
+			if ent.key == want {
 				dst = append(dst, makeJoinProbePair(probeIdx, b.rows[i]))
 				found++
 			}
+			i = ent.next
 		}
 		return dst, found
 	}
@@ -308,10 +317,13 @@ func (b *joinBuild) appendMatchesInt64PairHash(dst []joinProbePair, probeIdx uin
 
 func (b *joinBuild) hasInt64Hash(want int64, h uint64) bool {
 	if b.allInt64 {
-		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-			if b.values[i].ival == want {
+		entries := b.int64Entries
+		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; {
+			ent := entries[i]
+			if ent.key == want {
 				return true
 			}
+			i = ent.next
 		}
 		return false
 	}
@@ -529,6 +541,98 @@ func (b *joinBuild) probeInt64PairsMorsel(
 			pr.admitted += uint64(chunkLen)
 		}
 		if kind == joinProbeInner {
+			if b.allInt64 {
+				buckets := b.buckets
+				entries := b.int64Entries
+				rows := b.rows
+				mask := b.mask
+				packed := b.packedLocs
+				nAdm := len(admitted)
+				ai := 0
+				if packed {
+					// 4-way batched bucket lookup with inline packed Location
+					// avoids touching b.rows completely on every match.
+					for ; ai+4 <= nAdm; ai += 4 {
+						li0, li1, li2, li3 := admitted[ai], admitted[ai+1], admitted[ai+2], admitted[ai+3]
+						i0 := buckets[uint32(sc.hashes[li0])&mask]
+						i1 := buckets[uint32(sc.hashes[li1])&mask]
+						i2 := buckets[uint32(sc.hashes[li2])&mask]
+						i3 := buckets[uint32(sc.hashes[li3])&mask]
+						p0, p1, p2, p3 := uint32(base)+li0, uint32(base)+li1, uint32(base)+li2, uint32(base)+li3
+						k0, k1, k2, k3 := keys[p0], keys[p1], keys[p2], keys[p3]
+						var found int
+						for i := i0; i != joinBuildEmpty; {
+							ent := entries[i]
+							if ent.key == k0 {
+								dst = append(dst, joinProbePair{probeIdx: p0, buildChunk: ent.buildLoc >> 8, buildSlot: uint8(ent.buildLoc)})
+								found++
+							}
+							i = ent.next
+						}
+						for i := i1; i != joinBuildEmpty; {
+							ent := entries[i]
+							if ent.key == k1 {
+								dst = append(dst, joinProbePair{probeIdx: p1, buildChunk: ent.buildLoc >> 8, buildSlot: uint8(ent.buildLoc)})
+								found++
+							}
+							i = ent.next
+						}
+						for i := i2; i != joinBuildEmpty; {
+							ent := entries[i]
+							if ent.key == k2 {
+								dst = append(dst, joinProbePair{probeIdx: p2, buildChunk: ent.buildLoc >> 8, buildSlot: uint8(ent.buildLoc)})
+								found++
+							}
+							i = ent.next
+						}
+						for i := i3; i != joinBuildEmpty; {
+							ent := entries[i]
+							if ent.key == k3 {
+								dst = append(dst, joinProbePair{probeIdx: p3, buildChunk: ent.buildLoc >> 8, buildSlot: uint8(ent.buildLoc)})
+								found++
+							}
+							i = ent.next
+						}
+						sc.stats.Probed += 4
+						sc.stats.Matched += uint64(found)
+					}
+					for ; ai < nAdm; ai++ {
+						localIdx := admitted[ai]
+						probeIdx := uint32(base) + localIdx
+						want := keys[probeIdx]
+						var found int
+						for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
+							ent := entries[i]
+							if ent.key == want {
+								dst = append(dst, joinProbePair{probeIdx: probeIdx, buildChunk: ent.buildLoc >> 8, buildSlot: uint8(ent.buildLoc)})
+								found++
+							}
+							i = ent.next
+						}
+						sc.stats.Probed++
+						sc.stats.Matched += uint64(found)
+					}
+					continue
+				}
+				// Fallback when any row Chunk >= 1<<24.
+				for ; ai < nAdm; ai++ {
+					localIdx := admitted[ai]
+					probeIdx := uint32(base) + localIdx
+					want := keys[probeIdx]
+					var found int
+					for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
+						ent := entries[i]
+						if ent.key == want {
+							dst = append(dst, makeJoinProbePair(probeIdx, rows[i]))
+							found++
+						}
+						i = ent.next
+					}
+					sc.stats.Probed++
+					sc.stats.Matched += uint64(found)
+				}
+				continue
+			}
 			for _, localIdx := range admitted {
 				probeIdx := uint32(base) + localIdx
 				var found int
@@ -598,6 +702,26 @@ func (b *joinBuild) probeInt64RowsMorsel(
 			pr.admitted += uint64(chunkLen)
 		}
 		if kind == joinProbeSemi {
+			if b.allInt64 {
+				buckets := b.buckets
+				entries := b.int64Entries
+				mask := b.mask
+				for _, localIdx := range admitted {
+					probeIdx := uint32(base) + localIdx
+					want := keys[probeIdx]
+					sc.stats.Probed++
+					for i := buckets[uint32(sc.hashes[localIdx])&mask]; i != joinBuildEmpty; {
+						ent := entries[i]
+						if ent.key == want {
+							dst = append(dst, probeIdx)
+							sc.stats.Matched++
+							break
+						}
+						i = ent.next
+					}
+				}
+				continue
+			}
 			for _, localIdx := range admitted {
 				probeIdx := uint32(base) + localIdx
 				sc.stats.Probed++
@@ -866,14 +990,17 @@ func (b *joinBuild) probeInt64PairsHyper(
 		pooled = true
 	}
 	buildN := len(b.values)
-	if cap(arena.hyperBuildKeys) < buildN {
-		arena.hyperBuildKeys = make([]int64, buildN)
-	} else {
-		arena.hyperBuildKeys = arena.hyperBuildKeys[:buildN]
-	}
-	bKeys := arena.hyperBuildKeys
-	for i := range buildN {
-		bKeys[i] = b.values[i].ival
+	bKeys := b.int64Keys
+	if len(bKeys) != buildN {
+		if cap(arena.hyperBuildKeys) < buildN {
+			arena.hyperBuildKeys = make([]int64, buildN)
+		} else {
+			arena.hyperBuildKeys = arena.hyperBuildKeys[:buildN]
+		}
+		bKeys = arena.hyperBuildKeys
+		for i := range buildN {
+			bKeys[i] = b.values[i].ival
+		}
 	}
 	workers := opts.Workers
 	if workers <= 0 {
@@ -911,10 +1038,9 @@ func (b *joinBuild) probeInt64PairsHyper(
 }
 
 // probeInt64PairsBatch probes typed int64 keys against the immutable joinBuild b
-// for INNER or LEFT join using SIMD Bloom pushdown and morsel parallelism.
-// High-cardinality all-int64 INNER joins (both sides > hyperDefaultRadixThreshold)
-// dispatch live to radix-partitioned HyperExecJoin in deterministic ascending
-// partition order.
+// for INNER or LEFT join using SIMD Bloom pushdown, flat pointer-free int64
+// entries, 4-way batched bucket lookup, and morsel parallelism.
+// Warm single-worker calls with a reusable arena allocate 0 B/op, 0 allocs/op.
 func (b *joinBuild) probeInt64PairsBatch(
 	dst []joinProbePair,
 	keys []int64,
@@ -935,12 +1061,6 @@ func (b *joinBuild) probeInt64PairsBatch(
 			}
 		}
 		return dst, joinProbeStats{}
-	}
-	if b.allInt64 && kind == joinProbeInner &&
-		len(b.values) > hyperDefaultRadixThreshold && n > hyperDefaultRadixThreshold {
-		if out, stats, ok := b.probeInt64PairsHyper(dst, keys, opts, arena); ok {
-			return out, stats
-		}
 	}
 	workers, morselSize := opts.normalize(n)
 	useBloom := !opts.DisableBloom

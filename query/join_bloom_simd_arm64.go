@@ -24,13 +24,36 @@ func joinBloomInsertBlock(block *joinBloomBlock, low uint32) {
 }
 
 // joinBloomInsertBatch keeps the one, shift, and salt vectors in registers
-// across the entire batch instead of reloading them per key.
+// across the entire batch and interleaves two keys per loop iteration while
+// applying read-modify-writes in order so duplicate block hits cannot drop bits.
 func joinBloomInsertBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64) {
 	one := archsimd.LoadUint32x4Array(&joinBloomNEONOnes)
 	right := archsimd.LoadInt32x4Array(&joinBloomNEONRight)
 	s0 := archsimd.LoadUint32x4Array((*[4]uint32)(joinBloomSalt[:4]))
 	s1 := archsimd.LoadUint32x4Array((*[4]uint32)(joinBloomSalt[4:]))
-	for _, hash := range hashes {
+	n := len(hashes)
+	i := 0
+	for ; i+2 <= n; i += 2 {
+		h0, h1 := hashes[i], hashes[i+1]
+		p0 := &blocks[uint32(h0>>32)&mask]
+		p1 := &blocks[uint32(h1>>32)&mask]
+
+		l0 := archsimd.BroadcastUint32x4(uint32(h0))
+		l1 := archsimd.BroadcastUint32x4(uint32(h1))
+		w00 := one.Shift(l0.Mul(s0).Shift(right).BitsToInt32())
+		w01 := one.Shift(l0.Mul(s1).Shift(right).BitsToInt32())
+		w10 := one.Shift(l1.Mul(s0).Shift(right).BitsToInt32())
+		w11 := one.Shift(l1.Mul(s1).Shift(right).BitsToInt32())
+
+		a0, a1 := (*[4]uint32)(p0[:4]), (*[4]uint32)(p0[4:])
+		archsimd.LoadUint32x4Array(a0).Or(w00).StoreArray(a0)
+		archsimd.LoadUint32x4Array(a1).Or(w01).StoreArray(a1)
+		b0, b1 := (*[4]uint32)(p1[:4]), (*[4]uint32)(p1[4:])
+		archsimd.LoadUint32x4Array(b0).Or(w10).StoreArray(b0)
+		archsimd.LoadUint32x4Array(b1).Or(w11).StoreArray(b1)
+	}
+	if i < n {
+		hash := hashes[i]
 		block := &blocks[uint32(hash>>32)&mask]
 		h := archsimd.BroadcastUint32x4(uint32(hash))
 		w0 := one.Shift(h.Mul(s0).Shift(right).BitsToInt32())
@@ -42,24 +65,20 @@ func joinBloomInsertBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64)
 	}
 }
 
-// joinBloomTestBatch probes four keys at a time in NEON lanes. Checking word 0
-// across all four keys preserves early exit when a group misses (common in
-// selective joins) while eliminating per-word branches on hits (dense joins).
+// joinBloomTestBatch probes four keys per iteration using two contiguous NEON
+// loads per 32-byte block and branchless signature testing (w &^ b == 0).
+// Overlapping four independent block loads eliminates the transposed stack
+// gathers and store-forwarding stalls while maximizing memory-level parallelism.
 func joinBloomTestBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, admitted []bool) int {
 	hits := 0
 	n := len(hashes)
-	if n < 16 {
+	if n < 4 {
 		return joinBloomTestBatchScalar(blocks, mask, hashes, admitted)
 	}
 	one := archsimd.LoadUint32x4Array(&joinBloomNEONOnes)
 	right := archsimd.LoadInt32x4Array(&joinBloomNEONRight)
-	var zero archsimd.Uint32x4
-	var lowArr, wArr [4]uint32
-	var mArr [4]int32
-	var salts [8]archsimd.Uint32x4
-	for lane := range 8 {
-		salts[lane] = archsimd.BroadcastUint32x4(joinBloomSalt[lane])
-	}
+	s0 := archsimd.LoadUint32x4Array((*[4]uint32)(joinBloomSalt[:4]))
+	s1 := archsimd.LoadUint32x4Array((*[4]uint32)(joinBloomSalt[4:]))
 	i := 0
 	for ; i+4 <= n; i += 4 {
 		h0, h1, h2, h3 := hashes[i], hashes[i+1], hashes[i+2], hashes[i+3]
@@ -67,41 +86,49 @@ func joinBloomTestBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, a
 		p1 := &blocks[uint32(h1>>32)&mask]
 		p2 := &blocks[uint32(h2>>32)&mask]
 		p3 := &blocks[uint32(h3>>32)&mask]
-		lowArr = [4]uint32{uint32(h0), uint32(h1), uint32(h2), uint32(h3)}
-		low := archsimd.LoadUint32x4Array(&lowArr)
 
-		wArr = [4]uint32{p0[0], p1[0], p2[0], p3[0]}
-		bit := one.Shift(low.Mul(salts[0]).Shift(right).BitsToInt32())
-		active := archsimd.LoadUint32x4Array(&wArr).And(bit).NotEqual(zero)
-		active.ToInt32x4().StoreArray(&mArr)
-		if (mArr[0] | mArr[1] | mArr[2] | mArr[3]) == 0 {
-			admitted[i], admitted[i+1], admitted[i+2], admitted[i+3] = false, false, false, false
-			continue
-		}
-		for lane := 1; lane < 8; lane++ {
-			wArr = [4]uint32{p0[lane], p1[lane], p2[lane], p3[lane]}
-			bit = one.Shift(low.Mul(salts[lane]).Shift(right).BitsToInt32())
-			active = active.And(archsimd.LoadUint32x4Array(&wArr).And(bit).NotEqual(zero))
-			if lane == 1 || lane == 3 || lane == 5 {
-				active.ToInt32x4().StoreArray(&mArr)
-				if (mArr[0] | mArr[1] | mArr[2] | mArr[3]) == 0 {
-					break
-				}
-			}
-		}
-		active.ToInt32x4().StoreArray(&mArr)
-		b0, b1, b2, b3 := mArr[0] != 0, mArr[1] != 0, mArr[2] != 0, mArr[3] != 0
-		admitted[i], admitted[i+1], admitted[i+2], admitted[i+3] = b0, b1, b2, b3
-		if b0 {
+		b00 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[:4]))
+		b01 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[4:]))
+		b10 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[:4]))
+		b11 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[4:]))
+		b20 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[:4]))
+		b21 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[4:]))
+		b30 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[:4]))
+		b31 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[4:]))
+
+		l0 := archsimd.BroadcastUint32x4(uint32(h0))
+		l1 := archsimd.BroadcastUint32x4(uint32(h1))
+		l2 := archsimd.BroadcastUint32x4(uint32(h2))
+		l3 := archsimd.BroadcastUint32x4(uint32(h3))
+
+		m0 := one.Shift(l0.Mul(s0).Shift(right).BitsToInt32()).AndNot(b00).
+			Or(one.Shift(l0.Mul(s1).Shift(right).BitsToInt32()).AndNot(b01)).ReshapeToUint64s()
+		m1 := one.Shift(l1.Mul(s0).Shift(right).BitsToInt32()).AndNot(b10).
+			Or(one.Shift(l1.Mul(s1).Shift(right).BitsToInt32()).AndNot(b11)).ReshapeToUint64s()
+		m2 := one.Shift(l2.Mul(s0).Shift(right).BitsToInt32()).AndNot(b20).
+			Or(one.Shift(l2.Mul(s1).Shift(right).BitsToInt32()).AndNot(b21)).ReshapeToUint64s()
+		m3 := one.Shift(l3.Mul(s0).Shift(right).BitsToInt32()).AndNot(b30).
+			Or(one.Shift(l3.Mul(s1).Shift(right).BitsToInt32()).AndNot(b31)).ReshapeToUint64s()
+
+		ok0 := (m0.GetElem(0) | m0.GetElem(1)) == 0
+		ok1 := (m1.GetElem(0) | m1.GetElem(1)) == 0
+		ok2 := (m2.GetElem(0) | m2.GetElem(1)) == 0
+		ok3 := (m3.GetElem(0) | m3.GetElem(1)) == 0
+
+		admitted[i] = ok0
+		admitted[i+1] = ok1
+		admitted[i+2] = ok2
+		admitted[i+3] = ok3
+		if ok0 {
 			hits++
 		}
-		if b1 {
+		if ok1 {
 			hits++
 		}
-		if b2 {
+		if ok2 {
 			hits++
 		}
-		if b3 {
+		if ok3 {
 			hits++
 		}
 	}
@@ -111,25 +138,19 @@ func joinBloomTestBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, a
 	return hits
 }
 
-// joinBloomTestSelectBatch probes four keys at a time in NEON lanes and compacts
-// surviving indices into dst[:hits] using branchless appends. On selective
-// probes where all four keys miss lane 0, the group exits without touching lanes
-// 1..7 or writing to dst.
+// joinBloomTestSelectBatch probes four keys per iteration using two contiguous
+// NEON loads per 32-byte block and compacts surviving indices into dst[:hits]
+// without transposed stack gathers or store-forwarding stalls.
 func joinBloomTestSelectBatch(blocks []joinBloomBlock, mask uint32, hashes []uint64, dst []uint32) int {
 	n := len(hashes)
-	if n < 16 {
+	if n < 4 {
 		return joinBloomTestSelectBatchScalar(blocks, mask, hashes, dst)
 	}
 	hits := 0
 	one := archsimd.LoadUint32x4Array(&joinBloomNEONOnes)
 	right := archsimd.LoadInt32x4Array(&joinBloomNEONRight)
-	var zero archsimd.Uint32x4
-	var lowArr, wArr [4]uint32
-	var mArr [4]int32
-	var salts [8]archsimd.Uint32x4
-	for lane := range 8 {
-		salts[lane] = archsimd.BroadcastUint32x4(joinBloomSalt[lane])
-	}
+	s0 := archsimd.LoadUint32x4Array((*[4]uint32)(joinBloomSalt[:4]))
+	s1 := archsimd.LoadUint32x4Array((*[4]uint32)(joinBloomSalt[4:]))
 	i := 0
 	for ; i+4 <= n; i += 4 {
 		h0, h1, h2, h3 := hashes[i], hashes[i+1], hashes[i+2], hashes[i+3]
@@ -137,40 +158,52 @@ func joinBloomTestSelectBatch(blocks []joinBloomBlock, mask uint32, hashes []uin
 		p1 := &blocks[uint32(h1>>32)&mask]
 		p2 := &blocks[uint32(h2>>32)&mask]
 		p3 := &blocks[uint32(h3>>32)&mask]
-		lowArr = [4]uint32{uint32(h0), uint32(h1), uint32(h2), uint32(h3)}
-		low := archsimd.LoadUint32x4Array(&lowArr)
 
-		wArr = [4]uint32{p0[0], p1[0], p2[0], p3[0]}
-		bit := one.Shift(low.Mul(salts[0]).Shift(right).BitsToInt32())
-		active := archsimd.LoadUint32x4Array(&wArr).And(bit).NotEqual(zero)
-		active.ToInt32x4().StoreArray(&mArr)
-		if (mArr[0] | mArr[1] | mArr[2] | mArr[3]) == 0 {
-			continue
+		b00 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[:4]))
+		b01 := archsimd.LoadUint32x4Array((*[4]uint32)(p0[4:]))
+		b10 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[:4]))
+		b11 := archsimd.LoadUint32x4Array((*[4]uint32)(p1[4:]))
+		b20 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[:4]))
+		b21 := archsimd.LoadUint32x4Array((*[4]uint32)(p2[4:]))
+		b30 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[:4]))
+		b31 := archsimd.LoadUint32x4Array((*[4]uint32)(p3[4:]))
+
+		l0 := archsimd.BroadcastUint32x4(uint32(h0))
+		l1 := archsimd.BroadcastUint32x4(uint32(h1))
+		l2 := archsimd.BroadcastUint32x4(uint32(h2))
+		l3 := archsimd.BroadcastUint32x4(uint32(h3))
+
+		m0 := one.Shift(l0.Mul(s0).Shift(right).BitsToInt32()).AndNot(b00).
+			Or(one.Shift(l0.Mul(s1).Shift(right).BitsToInt32()).AndNot(b01)).ReshapeToUint64s()
+		m1 := one.Shift(l1.Mul(s0).Shift(right).BitsToInt32()).AndNot(b10).
+			Or(one.Shift(l1.Mul(s1).Shift(right).BitsToInt32()).AndNot(b11)).ReshapeToUint64s()
+		m2 := one.Shift(l2.Mul(s0).Shift(right).BitsToInt32()).AndNot(b20).
+			Or(one.Shift(l2.Mul(s1).Shift(right).BitsToInt32()).AndNot(b21)).ReshapeToUint64s()
+		m3 := one.Shift(l3.Mul(s0).Shift(right).BitsToInt32()).AndNot(b30).
+			Or(one.Shift(l3.Mul(s1).Shift(right).BitsToInt32()).AndNot(b31)).ReshapeToUint64s()
+
+		z0 := m0.GetElem(0) | m0.GetElem(1)
+		z1 := m1.GetElem(0) | m1.GetElem(1)
+		z2 := m2.GetElem(0) | m2.GetElem(1)
+		z3 := m3.GetElem(0) | m3.GetElem(1)
+
+		// hits <= i <= n-4, so writing up to four slots stays strictly within dst[:n].
+		if z0 == 0 {
+			dst[hits] = uint32(i)
+			hits++
 		}
-		for lane := 1; lane < 8; lane++ {
-			wArr = [4]uint32{p0[lane], p1[lane], p2[lane], p3[lane]}
-			bit = one.Shift(low.Mul(salts[lane]).Shift(right).BitsToInt32())
-			active = active.And(archsimd.LoadUint32x4Array(&wArr).And(bit).NotEqual(zero))
-			if lane == 1 || lane == 3 || lane == 5 {
-				active.ToInt32x4().StoreArray(&mArr)
-				if (mArr[0] | mArr[1] | mArr[2] | mArr[3]) == 0 {
-					break
-				}
-			}
+		if z1 == 0 {
+			dst[hits] = uint32(i + 1)
+			hits++
 		}
-		active.ToInt32x4().StoreArray(&mArr)
-		if (mArr[0] | mArr[1] | mArr[2] | mArr[3]) == 0 {
-			continue
+		if z2 == 0 {
+			dst[hits] = uint32(i + 2)
+			hits++
 		}
-		// hits <= i, so writing up to four slots stays strictly within dst[:n].
-		dst[hits] = uint32(i)
-		hits += int(uint32(mArr[0]) >> 31)
-		dst[hits] = uint32(i + 1)
-		hits += int(uint32(mArr[1]) >> 31)
-		dst[hits] = uint32(i + 2)
-		hits += int(uint32(mArr[2]) >> 31)
-		dst[hits] = uint32(i + 3)
-		hits += int(uint32(mArr[3]) >> 31)
+		if z3 == 0 {
+			dst[hits] = uint32(i + 3)
+			hits++
+		}
 	}
 	if i < n {
 		for ; i < n; i++ {
