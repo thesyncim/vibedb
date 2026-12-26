@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hnsw"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -106,7 +107,7 @@ type hnswIndexEntry struct {
 	vvr1Pool       sync.Pool
 	nextDocID      uint64
 	docIDToKey     []string // dense 1-based docID -> storage key (slot 0 unused)
-	keyToDocID     map[string]uint64
+	keyToDocID     *bytemap.Table[uint64]
 	parseBuf       []float32
 	strBuf         []byte
 	dirty          bool
@@ -644,31 +645,46 @@ func (d *database) persistHNSWCatalogLocked() error {
 	return atomicWriteFile(d.hnswCatalogPath(), payload, d.directorySync)
 }
 
+func (e *hnswIndexEntry) resetKeyToDocID(hint int) {
+	if e.keyToDocID == nil {
+		e.keyToDocID = bytemap.NewTable[uint64](hint)
+		return
+	}
+	e.keyToDocID.Reset()
+	if hint > 0 {
+		e.keyToDocID.Reserve(hint)
+	}
+}
+
 // saveMapFileLocked atomically persists the dense docID <-> storageKey mapping
 // and the authoritative table generation alongside the .vhnsw file.
 func (e *hnswIndexEntry) saveMapFileLocked(tableGen uint64, syncDirFn func(string) error) error {
 	totalKeyBytes := 0
-	for k := range e.keyToDocID {
-		totalKeyBytes += len(k)
+	for docID := uint64(1); docID < uint64(len(e.docIDToKey)); docID++ {
+		totalKeyBytes += len(e.docIDToKey[docID])
+	}
+	keyCount := 0
+	if e.keyToDocID != nil {
+		keyCount = e.keyToDocID.Len()
 	}
 	headerSize := 8 + 4 + 8 + 8 + 4
-	bodySize := headerSize + len(e.keyToDocID)*(8+4) + totalKeyBytes
+	bodySize := headerSize + keyCount*(8+4) + totalKeyBytes
 	buf := make([]byte, bodySize+sha256.Size)
 	copy(buf[0:8], hnswMapMagic[:])
 	binary.LittleEndian.PutUint32(buf[8:12], hnswMapVersion)
 	binary.LittleEndian.PutUint64(buf[12:20], tableGen)
 	binary.LittleEndian.PutUint64(buf[20:28], e.nextDocID)
-	binary.LittleEndian.PutUint32(buf[28:32], uint32(len(e.keyToDocID)))
+	binary.LittleEndian.PutUint32(buf[28:32], uint32(keyCount))
 
 	off := headerSize
 	written := uint32(0)
 	// Write entries in dense docID order for deterministic binary files.
 	for docID := uint64(1); docID < uint64(len(e.docIDToKey)); docID++ {
 		k := e.docIDToKey[docID]
-		if k == "" {
+		if k == "" || e.keyToDocID == nil {
 			continue
 		}
-		if cur, ok := e.keyToDocID[k]; !ok || cur != docID {
+		if cur, ok := e.keyToDocID.Get(byteview.Bytes(k)); !ok || cur != docID {
 			continue
 		}
 		binary.LittleEndian.PutUint64(buf[off:off+8], docID)
@@ -686,7 +702,7 @@ func (e *hnswIndexEntry) saveMapFileLocked(tableGen uint64, syncDirFn func(strin
 	return atomicWriteFile(e.mapPath, buf, syncDirFn)
 }
 
-func loadHNSWMapFile(path string) (tableGen uint64, nextDocID uint64, docIDToKey []string, keyToDocID map[string]uint64, err error) {
+func loadHNSWMapFile(path string) (tableGen uint64, nextDocID uint64, docIDToKey []string, keyToDocID *bytemap.Table[uint64], err error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return 0, 0, nil, nil, err
@@ -714,7 +730,7 @@ func loadHNSWMapFile(path string) (tableGen uint64, nextDocID uint64, docIDToKey
 		return 0, 0, nil, nil, errors.New("vibedb: HNSW map nextDocID exceeds bounds")
 	}
 	docIDToKey = make([]string, nextDocID+1)
-	keyToDocID = make(map[string]uint64, int(count))
+	keyToDocID = bytemap.NewTable[uint64](int(count))
 
 	off := 32
 	for i := uint32(0); i < count; i++ {
@@ -728,13 +744,13 @@ func loadHNSWMapFile(path string) (tableGen uint64, nextDocID uint64, docIDToKey
 		if klen < 0 || off+klen > payloadEnd {
 			return 0, 0, nil, nil, errors.New("vibedb: truncated HNSW map key")
 		}
-		key := string(raw[off : off+klen])
+		rawKey := raw[off : off+klen]
 		off += klen
 		if docID == 0 || docID > nextDocID {
 			return 0, 0, nil, nil, errors.New("vibedb: HNSW map docID out of range")
 		}
-		docIDToKey[docID] = key
-		keyToDocID[key] = docID
+		docIDToKey[docID] = string(rawKey)
+		keyToDocID.Put(rawKey, docID)
 	}
 	if off != payloadEnd {
 		return 0, 0, nil, nil, errors.New("vibedb: trailing bytes in HNSW map file")
@@ -816,7 +832,7 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 		}
 		loaded := false
 		if mapGen, nextID, idToKey, keyToID, mapErr := loadHNSWMapFile(entry.mapPath); mapErr == nil && mapGen == tableGen {
-			if meta.Dim == 0 && len(keyToID) == 0 {
+			if meta.Dim == 0 && keyToID.Len() == 0 {
 				entry.nextDocID = nextID
 				entry.docIDToKey = idToKey
 				entry.keyToDocID = keyToID
@@ -933,7 +949,7 @@ func (d *database) newHNSWEntryFromMeta(meta hnswIndexMeta) (*hnswIndexEntry, er
 		vvr1MapPath: filepath.Join(d.dataDir, meta.FileBase+".vvr1map"),
 		colPtr:      colPtr,
 		docIDToKey:  make([]string, 1),
-		keyToDocID:  make(map[string]uint64),
+		keyToDocID:  bytemap.NewTable[uint64](0),
 	}, nil
 }
 
@@ -1047,7 +1063,7 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 
 	e.nextDocID = 0
 	e.docIDToKey = make([]string, 1)
-	e.keyToDocID = make(map[string]uint64)
+	e.resetKeyToDocID(0)
 	e.idx = nil
 	e.rbqEx = nil
 	e.rbqDirty = false
@@ -1080,7 +1096,7 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 		estRows = 0
 	}
 	e.docIDToKey = make([]string, 1, estRows+1)
-	e.keyToDocID = make(map[string]uint64, estRows)
+	e.resetKeyToDocID(estRows)
 
 	workers := cores.Count()
 	b := &hnswRebuild{
@@ -1265,9 +1281,8 @@ func (b *hnswRebuild) processChunk(c *hnswBuildChunk) error {
 		key, _ := c.row(r)
 		e.nextDocID++
 		docID := e.nextDocID
-		keyStr := string(key)
-		e.docIDToKey = append(e.docIDToKey, keyStr)
-		e.keyToDocID[keyStr] = docID
+		e.docIDToKey = append(e.docIDToKey, string(key))
+		e.keyToDocID.Put(key, docID)
 		b.ids = append(b.ids, docID)
 		b.vecs = append(b.vecs, vec)
 		if e.meta.RaBitQBits > 0 {
@@ -1546,7 +1561,10 @@ func (e *hnswIndexEntry) upsertKeyDocLocked(key string, doc []byte) {
 		e.deleteKeyLocked(key)
 		return
 	}
-	docID, exists := e.keyToDocID[key]
+	if e.keyToDocID == nil {
+		e.keyToDocID = bytemap.NewTable[uint64](0)
+	}
+	docID, exists := e.keyToDocID.Get(byteview.Bytes(key))
 	if !exists {
 		e.nextDocID++
 		docID = e.nextDocID
@@ -1555,7 +1573,7 @@ func (e *hnswIndexEntry) upsertKeyDocLocked(key string, doc []byte) {
 			e.docIDToKey = append(e.docIDToKey, "")
 		}
 		e.docIDToKey[docID] = keyCopy
-		e.keyToDocID[keyCopy] = docID
+		e.keyToDocID.Put(byteview.Bytes(keyCopy), docID)
 	}
 	if err := e.idx.Insert(docID, vec); err == nil {
 		if exists && e.rbqEx != nil {
@@ -1573,7 +1591,10 @@ func (e *hnswIndexEntry) upsertKeyDocLocked(key string, doc []byte) {
 }
 
 func (e *hnswIndexEntry) deleteKeyLocked(key string) {
-	docID, exists := e.keyToDocID[key]
+	if e.keyToDocID == nil {
+		return
+	}
+	docID, exists := e.keyToDocID.Get(byteview.Bytes(key))
 	if !exists {
 		return
 	}
@@ -1589,7 +1610,7 @@ func (e *hnswIndexEntry) deleteKeyLocked(key string) {
 	if e.meta.UseVVR1 {
 		e.vvr1Dirty = true
 	}
-	delete(e.keyToDocID, key)
+	e.keyToDocID.Delete(byteview.Bytes(key))
 	if docID < uint64(len(e.docIDToKey)) {
 		e.docIDToKey[docID] = ""
 	}
@@ -1702,7 +1723,7 @@ func (d *database) hnswOnTruncateTableLocked(tableName string, t *table) {
 		e.mu.Lock()
 		e.nextDocID = 0
 		e.docIDToKey = make([]string, 1)
-		e.keyToDocID = make(map[string]uint64)
+		e.resetKeyToDocID(0)
 		e.rbqEx = nil
 		e.rbqDirty = false
 		if e.meta.Dim > 0 {

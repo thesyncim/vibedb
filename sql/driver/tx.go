@@ -51,7 +51,6 @@ type primaryMutationGuard struct {
 type txDMLWork struct {
 	insert      insertWork
 	change      changeWork
-	seen        map[string]struct{}
 	staged      []stagedTxMutation
 	batch, keys []byte
 }

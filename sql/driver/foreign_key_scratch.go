@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -45,6 +46,7 @@ type fkPlanScratch struct {
 	next     uint8
 	schema   *database
 	wrappers []*table
+	seen     sota6SeenTuples
 }
 
 func newFKMutationPlan(db *database, transaction *tx, env ExprEnv) *fkMutationPlan {
@@ -249,7 +251,15 @@ type sota6SeenTuples struct {
 	used     int
 	spans    [16]struct{ off, n uint16 }
 	count    int
-	overflow map[string]struct{}
+	overflow *bytemap.Set
+}
+
+func (s *sota6SeenTuples) reset() {
+	s.used = 0
+	s.count = 0
+	if s.overflow != nil {
+		s.overflow.Reset()
+	}
 }
 
 func (s *sota6SeenTuples) has(key []byte) bool {
@@ -260,8 +270,7 @@ func (s *sota6SeenTuples) has(key []byte) bool {
 		}
 	}
 	if s.overflow != nil {
-		_, dup := s.overflow[byteview.String(key)]
-		return dup
+		return s.overflow.Has(key)
 	}
 	return false
 }
@@ -279,9 +288,9 @@ func (s *sota6SeenTuples) add(key []byte) bool {
 		return true
 	}
 	if s.overflow == nil {
-		s.overflow = make(map[string]struct{}, 16)
+		s.overflow = bytemap.NewSet(16)
 	}
-	s.overflow[string(key)] = struct{}{}
+	s.overflow.Add(key)
 	return true
 }
 
@@ -289,6 +298,13 @@ func (s *sota6SeenTuples) add(key []byte) bool {
 // other and the untouched rows, skipping all old keys to allow swaps.
 func (p *fkMutationPlan) validateUniqueOverlay(t *tempTable) error {
 	edits := p.edits[t.name]
+	seen := &p.scratch.seen
+	defer func() {
+		if seen.overflow != nil && seen.overflow.Len() > 4096 {
+			seen.overflow = nil
+		}
+		seen.reset()
+	}()
 	for _, idx := range t.meta.Indexes {
 		if !idx.Unique {
 			continue
@@ -298,7 +314,10 @@ func (p *fkMutationPlan) validateUniqueOverlay(t *tempTable) error {
 			return err
 		}
 		index := compiledUniqueIndex{name: idx.Name, paths: ptrs}
-		var seen sota6SeenTuples
+		if seen.overflow != nil && seen.overflow.Len() > 4096 {
+			seen.overflow = nil
+		}
+		seen.reset()
 		var single []byte
 		var first [128]byte
 		var buf [128]byte

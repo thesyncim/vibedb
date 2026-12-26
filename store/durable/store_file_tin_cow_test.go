@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -883,7 +884,13 @@ func TestTinCOWOrdinalTableOverlayEdges(t *testing.T) {
 			{Bucket: 1, Ref: ref1v2},
 			{Bucket: 3, Ref: ref3},
 		},
-		newKeySet: map[string]struct{}{"k0": {}, "k2": {}, "k3": {}},
+		newKeySet: func() *bytemap.Set {
+			s := bytemap.NewSet(3)
+			s.Add([]byte("k0"))
+			s.Add([]byte("k2"))
+			s.Add([]byte("k3"))
+			return s
+		}(),
 		newBucketKeys: map[storeio.BucketID][][]byte{
 			1: {k0, k2},
 			3: {k3},
@@ -934,7 +941,12 @@ func TestTinCOWOrdinalTableOverlayEdges(t *testing.T) {
 			{Bucket: 1, Ref: ref1}, // reverted ref1
 			{Bucket: 2, Ref: ref2v2},
 		},
-		newKeySet: map[string]struct{}{"k0": {}, "k2": {}},
+		newKeySet: func() *bytemap.Set {
+			s := bytemap.NewSet(2)
+			s.Add([]byte("k0"))
+			s.Add([]byte("k2"))
+			return s
+		}(),
 		newBucketKeys: map[storeio.BucketID][][]byte{
 			1: {k0},
 			2: {k2},

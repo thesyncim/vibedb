@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
@@ -899,6 +900,7 @@ func buildTinSnapshotIncremental(
 	if !ok {
 		return nil, false, nil
 	}
+	defer releaseTinNewKeySet(diff.newKeySet)
 	generation := snap.Generation()
 	if len(diff.changedRoutes) == 0 && len(diff.removedBuckets) == 0 {
 		// No leaf changed across this generation boundary: share the immutable
@@ -960,8 +962,34 @@ type tinLeafDiff struct {
 	changedRoutes  []storeio.ResidentPrimaryRoute
 	removedBuckets []storeio.BucketID
 	updatedRows    []tinUpdatedRow
-	newKeySet      map[string]struct{}
+	newKeySet      *bytemap.Set
 	newBucketKeys  map[storeio.BucketID][][]byte
+}
+
+var tinNewKeySetPool = sync.Pool{
+	New: func() any {
+		return bytemap.NewSet(0)
+	},
+}
+
+func acquireTinNewKeySet(expectedRows int) *bytemap.Set {
+	s := tinNewKeySetPool.Get().(*bytemap.Set)
+	s.Reset()
+	if expectedRows > 0 {
+		s.Reserve(expectedRows)
+	}
+	return s
+}
+
+func releaseTinNewKeySet(s *bytemap.Set) {
+	if s == nil {
+		return
+	}
+	if s.Len() > 8192 {
+		return
+	}
+	s.Reset()
+	tinNewKeySetPool.Put(s)
 }
 
 // diffTinLeaves collects snap's leaf diff against base, reading only the
@@ -1024,7 +1052,7 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 		expectedRows += len(base.bucketKeysAt(route.Bucket)) + 1
 	}
 	expectedRows = max(expectedRows, len(diff.changedRoutes)*32)
-	diff.newKeySet = make(map[string]struct{}, expectedRows)
+	diff.newKeySet = acquireTinNewKeySet(expectedRows)
 	diff.updatedRows = make([]tinUpdatedRow, 0, expectedRows)
 	diff.newBucketKeys = make(map[storeio.BucketID][][]byte, len(diff.changedRoutes))
 	var (
@@ -1076,7 +1104,7 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 					keyCopy = keyArena[start:len(keyArena):len(keyArena)]
 				}
 				bKeys = append(bKeys, keyCopy)
-				diff.newKeySet[byteview.String(keyCopy)] = struct{}{}
+				diff.newKeySet.Add(keyCopy)
 				diff.updatedRows = append(diff.updatedRows, tinUpdatedRow{
 					key:   keyCopy,
 					value: valCopy,
@@ -1087,11 +1115,15 @@ func diffTinLeaves(snap *Snapshot, base *tinSnapshotBuild) (*tinLeafDiff, bool) 
 		)
 		lease.Release()
 		if err != nil || declined {
+			releaseTinNewKeySet(diff.newKeySet)
+			diff.newKeySet = nil
 			return nil, false
 		}
 		diff.newBucketKeys[route.Bucket] = bKeys
 	}
 	if router.Generation() != generation {
+		releaseTinNewKeySet(diff.newKeySet)
+		diff.newKeySet = nil
 		return nil, false
 	}
 	return diff, true
@@ -1379,10 +1411,10 @@ func (t *tinOrdinalTable) applyKeys(
 ) error {
 	baseLen := uint64(len(t.baseKeys))
 	removeKey := func(k []byte) {
-		ks := byteview.String(k)
-		if _, stillPresent := diff.newKeySet[ks]; stillPresent {
+		if diff.newKeySet != nil && diff.newKeySet.Has(k) {
 			return
 		}
+		ks := byteview.String(k)
 		ord, ok := t.ordinalOf(ks)
 		if !ok {
 			return
