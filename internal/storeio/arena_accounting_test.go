@@ -58,6 +58,12 @@ func TestArenaMappedBytesUnchangedOnErrors(t *testing.T) {
 		t.Skip("heap arenas are never counted")
 	}
 	base := ArenaMappedBytes()
+	for _, bad := range []int{0, -1, -4096} {
+		if arena, err := allocateArena(bad); err == nil {
+			_ = releaseArena(arena)
+			t.Fatalf("allocateArena(%d) succeeded", bad)
+		}
+	}
 	if arena, err := allocateArena(unmappableBytes); err == nil {
 		_ = releaseArena(arena)
 		t.Fatal("allocateArena(unmappableBytes) succeeded")

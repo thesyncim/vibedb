@@ -314,7 +314,7 @@ func validateCommit(bufferCount, bufferSize int, seen []uint64, pages []Write, r
 }
 
 func validateWrite(bufferCount, bufferSize int, write Write) (int64, error) {
-	if write.Length == 0 ||
+	if bufferSize <= 0 || write.Length == 0 ||
 		write.Offset < 0 || int64(write.Length) > int64(^uint64(0)>>1)-write.Offset {
 		return 0, ErrInvalidWrite
 	}
@@ -322,7 +322,7 @@ func validateWrite(bufferCount, bufferSize int, write Write) (int64, error) {
 		if uint64(write.Length) > uint64(bufferSize) {
 			return 0, ErrInvalidWrite
 		}
-	} else if int(write.Buffer) >= bufferCount ||
+	} else if bufferCount <= 0 || int(write.Buffer) >= bufferCount ||
 		uint64(write.Length) > uint64(bufferSize) {
 		return 0, ErrInvalidWrite
 	}

@@ -369,3 +369,40 @@ func assertFileBytes(t *testing.T, file *os.File, offset int64, want []byte) {
 		t.Fatalf("bytes at %d = %q, want %q", offset, got, want)
 	}
 }
+
+func TestPortablePrewriteAndWriteBytesBounds(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "portable-bounds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	pageSize := os.Getpagesize()
+	device, err := OpenDevice(file, DeviceOptions{
+		Backend: BackendPortable, BufferCount: 2, BufferSize: pageSize,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer device.Close()
+	pd := device.(*portableDevice)
+
+	// Out-of-bounds buffer index and duplicate buffer must fail without writing.
+	if err := pd.Prewrite([]Write{{Offset: int64(pageSize), Length: 8, Buffer: 99}}); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("Prewrite bad buffer = %v, want ErrInvalidWrite", err)
+	}
+	if err := pd.Prewrite([]Write{
+		{Offset: int64(pageSize), Length: 8, Buffer: 0},
+		{Offset: int64(2 * pageSize), Length: 8, Buffer: 0},
+	}); !errors.Is(err, ErrDuplicateBuffer) {
+		t.Fatalf("Prewrite dup buffer = %v, want ErrDuplicateBuffer", err)
+	}
+	if _, err := writeBytes(pd.arena, 0, nil, 0, Write{Buffer: 0, Length: 8}); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("writeBytes zero bufferSize = %v, want ErrInvalidWrite", err)
+	}
+	if _, err := writeBytes(pd.arena, pageSize, nil, 0, Write{Buffer: 2, Length: 8}); !errors.Is(err, ErrInvalidWrite) {
+		t.Fatalf("writeBytes oob buffer = %v, want ErrInvalidWrite", err)
+	}
+	if err := completionResult(Completion{Result: -1}, 8); err == nil {
+		t.Fatal("completionResult(-1) succeeded")
+	}
+}
