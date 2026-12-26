@@ -1,6 +1,9 @@
 package trgm
 
-import "errors"
+import (
+	"errors"
+	"slices"
+)
 
 // Errors returned by persistence and codec operations.
 var (
@@ -154,108 +157,9 @@ func NewSearchScratch() *SearchScratch {
 
 // --- Zero-allocation in-place sorting helpers --------------------------------
 
-// sortUint32s sorts s in ascending order with zero allocations (introsort).
+// sortUint32s sorts s in ascending order with zero allocations.
 func sortUint32s(s []uint32) {
-	if len(s) <= 1 {
-		return
-	}
-	introsortUint32(s, maxDepth(len(s)))
-}
-
-func maxDepth(n int) int {
-	depth := 0
-	for i := n; i > 0; i >>= 1 {
-		depth++
-	}
-	return depth * 2
-}
-
-func insertionSortUint32(s []uint32) {
-	for i := 1; i < len(s); i++ {
-		v := s[i]
-		j := i - 1
-		for j >= 0 && s[j] > v {
-			s[j+1] = s[j]
-			j--
-		}
-		s[j+1] = v
-	}
-}
-
-func heapsortUint32(s []uint32) {
-	n := len(s)
-	for i := n/2 - 1; i >= 0; i-- {
-		siftDownUint32(s, i, n)
-	}
-	for i := n - 1; i > 0; i-- {
-		s[0], s[i] = s[i], s[0]
-		siftDownUint32(s, 0, i)
-	}
-}
-
-func siftDownUint32(s []uint32, lo, hi int) {
-	root := lo
-	for {
-		child := 2*root + 1
-		if child >= hi {
-			return
-		}
-		if child+1 < hi && s[child] < s[child+1] {
-			child++
-		}
-		if s[root] >= s[child] {
-			return
-		}
-		s[root], s[child] = s[child], s[root]
-		root = child
-	}
-}
-
-func introsortUint32(s []uint32, depth int) {
-	for len(s) > 16 {
-		if depth == 0 {
-			heapsortUint32(s)
-			return
-		}
-		depth--
-		// Median-of-three pivot.
-		mid := len(s) >> 1
-		last := len(s) - 1
-		if s[mid] < s[0] {
-			s[0], s[mid] = s[mid], s[0]
-		}
-		if s[last] < s[0] {
-			s[0], s[last] = s[last], s[0]
-		}
-		if s[last] < s[mid] {
-			s[mid], s[last] = s[last], s[mid]
-		}
-		pivot := s[mid]
-		i, j := 0, last
-		for {
-			for s[i] < pivot {
-				i++
-			}
-			for s[j] > pivot {
-				j--
-			}
-			if i >= j {
-				break
-			}
-			s[i], s[j] = s[j], s[i]
-			i++
-			j--
-		}
-		// Recurse on smaller half, loop on larger half to bound stack depth.
-		if j+1 < len(s)-(j+1) {
-			introsortUint32(s[:j+1], depth)
-			s = s[j+1:]
-		} else {
-			introsortUint32(s[j+1:], depth)
-			s = s[:j+1]
-		}
-	}
-	insertionSortUint32(s)
+	slices.Sort(s)
 }
 
 // dedupSortedUint32s removes consecutive duplicates in-place from a sorted slice.
@@ -277,96 +181,7 @@ func dedupSortedUint32s(s []uint32) []uint32 {
 
 // sortUint64s sorts s in ascending order with zero allocations.
 func sortUint64s(s []uint64) {
-	if len(s) <= 1 {
-		return
-	}
-	introsortUint64(s, maxDepth(len(s)))
-}
-
-func insertionSortUint64(s []uint64) {
-	for i := 1; i < len(s); i++ {
-		v := s[i]
-		j := i - 1
-		for j >= 0 && s[j] > v {
-			s[j+1] = s[j]
-			j--
-		}
-		s[j+1] = v
-	}
-}
-
-func heapsortUint64(s []uint64) {
-	n := len(s)
-	for i := n/2 - 1; i >= 0; i-- {
-		siftDownUint64(s, i, n)
-	}
-	for i := n - 1; i > 0; i-- {
-		s[0], s[i] = s[i], s[0]
-		siftDownUint64(s, 0, i)
-	}
-}
-
-func siftDownUint64(s []uint64, lo, hi int) {
-	root := lo
-	for {
-		child := 2*root + 1
-		if child >= hi {
-			return
-		}
-		if child+1 < hi && s[child] < s[child+1] {
-			child++
-		}
-		if s[root] >= s[child] {
-			return
-		}
-		s[root], s[child] = s[child], s[root]
-		root = child
-	}
-}
-
-func introsortUint64(s []uint64, depth int) {
-	for len(s) > 16 {
-		if depth == 0 {
-			heapsortUint64(s)
-			return
-		}
-		depth--
-		mid := len(s) >> 1
-		last := len(s) - 1
-		if s[mid] < s[0] {
-			s[0], s[mid] = s[mid], s[0]
-		}
-		if s[last] < s[0] {
-			s[0], s[last] = s[last], s[0]
-		}
-		if s[last] < s[mid] {
-			s[mid], s[last] = s[last], s[mid]
-		}
-		pivot := s[mid]
-		i, j := 0, last
-		for {
-			for s[i] < pivot {
-				i++
-			}
-			for s[j] > pivot {
-				j--
-			}
-			if i >= j {
-				break
-			}
-			s[i], s[j] = s[j], s[i]
-			i++
-			j--
-		}
-		if j+1 < len(s)-(j+1) {
-			introsortUint64(s[:j+1], depth)
-			s = s[j+1:]
-		} else {
-			introsortUint64(s[j+1:], depth)
-			s = s[:j+1]
-		}
-	}
-	insertionSortUint64(s)
+	slices.Sort(s)
 }
 
 // hitBetter reports whether a ranks ahead of b: higher Similarity first, then lower DocID.
@@ -379,96 +194,15 @@ func hitBetter(a, b Hit) bool {
 
 // sortHits sorts hits in descending Similarity order, tie-broken by ascending DocID, with zero allocs.
 func sortHits(s []Hit) {
-	if len(s) <= 1 {
-		return
-	}
-	introsortHits(s, maxDepth(len(s)))
-}
-
-func insertionSortHits(s []Hit) {
-	for i := 1; i < len(s); i++ {
-		v := s[i]
-		j := i - 1
-		for j >= 0 && hitBetter(v, s[j]) {
-			s[j+1] = s[j]
-			j--
+	slices.SortFunc(s, func(a, b Hit) int {
+		if hitBetter(a, b) {
+			return -1
 		}
-		s[j+1] = v
-	}
-}
-
-func heapsortHits(s []Hit) {
-	n := len(s)
-	for i := n/2 - 1; i >= 0; i-- {
-		siftDownHits(s, i, n)
-	}
-	for i := n - 1; i > 0; i-- {
-		s[0], s[i] = s[i], s[0]
-		siftDownHits(s, 0, i)
-	}
-}
-
-func siftDownHits(s []Hit, lo, hi int) {
-	root := lo
-	for {
-		child := 2*root + 1
-		if child >= hi {
-			return
+		if hitBetter(b, a) {
+			return 1
 		}
-		if child+1 < hi && hitBetter(s[child], s[child+1]) {
-			child++
-		}
-		if !hitBetter(s[root], s[child]) {
-			return
-		}
-		s[root], s[child] = s[child], s[root]
-		root = child
-	}
-}
-
-func introsortHits(s []Hit, depth int) {
-	for len(s) > 16 {
-		if depth == 0 {
-			heapsortHits(s)
-			return
-		}
-		depth--
-		mid := len(s) >> 1
-		last := len(s) - 1
-		if hitBetter(s[mid], s[0]) {
-			s[0], s[mid] = s[mid], s[0]
-		}
-		if hitBetter(s[last], s[0]) {
-			s[0], s[last] = s[last], s[0]
-		}
-		if hitBetter(s[last], s[mid]) {
-			s[mid], s[last] = s[last], s[mid]
-		}
-		pivot := s[mid]
-		i, j := 0, last
-		for {
-			for hitBetter(s[i], pivot) {
-				i++
-			}
-			for hitBetter(pivot, s[j]) {
-				j--
-			}
-			if i >= j {
-				break
-			}
-			s[i], s[j] = s[j], s[i]
-			i++
-			j--
-		}
-		if j+1 < len(s)-(j+1) {
-			introsortHits(s[:j+1], depth)
-			s = s[j+1:]
-		} else {
-			introsortHits(s[j+1:], depth)
-			s = s[:j+1]
-		}
-	}
-	insertionSortHits(s)
+		return 0
+	})
 }
 
 // sortTermsByFreq sorts term postings by ascending docFreq (tie-break listIdx) with zero allocs.

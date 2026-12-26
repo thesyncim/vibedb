@@ -278,7 +278,7 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		if len(args) != 3 {
 			return NullValue(), fmt.Errorf("%w: replace expects 3 arguments", ErrArityMismatch)
 		}
-		if args[0].Kind == KindNull || args[1].Kind == KindNull || args[2].Kind == KindNull {
+		if hasNullArg(args) {
 			return NullValue(), nil
 		}
 		src, err := requireTextBytes(args[0], s)
@@ -307,7 +307,7 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		if len(args) != 3 {
 			return NullValue(), fmt.Errorf("%w: split_part expects 3 arguments", ErrArityMismatch)
 		}
-		if args[0].Kind == KindNull || args[1].Kind == KindNull || args[2].Kind == KindNull {
+		if hasNullArg(args) {
 			return NullValue(), nil
 		}
 		src, err := requireTextBytes(args[0], s)
@@ -332,10 +332,7 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		if len(args) < 2 || len(args) > 3 {
 			return NullValue(), fmt.Errorf("%w: substring expects 2 or 3 arguments", ErrArityMismatch)
 		}
-		if args[0].Kind == KindNull || args[1].Kind == KindNull {
-			return NullValue(), nil
-		}
-		if len(args) == 3 && args[2].Kind == KindNull {
+		if hasNullArg(args) {
 			return NullValue(), nil
 		}
 		src, err := requireTextBytes(args[0], s)
@@ -415,10 +412,7 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		if len(args) < 2 || len(args) > 3 {
 			return NullValue(), fmt.Errorf("%w: lpad/rpad expects 2 or 3 arguments", ErrArityMismatch)
 		}
-		if args[0].Kind == KindNull || args[1].Kind == KindNull {
-			return NullValue(), nil
-		}
-		if len(args) == 3 && args[2].Kind == KindNull {
+		if hasNullArg(args) {
 			return NullValue(), nil
 		}
 		src, err := requireTextBytes(args[0], s)
@@ -731,37 +725,25 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		}
 		return Float64Value(math.Round(f*scale) / scale), nil
 
-	case builtinFloor:
+	case builtinFloor, builtinCeil:
 		if len(args) != 1 {
-			return NullValue(), fmt.Errorf("%w: floor expects 1 argument", ErrArityMismatch)
+			name := "floor"
+			if id == builtinCeil {
+				name = "ceil"
+			}
+			return NullValue(), fmt.Errorf("%w: %s expects 1 argument", ErrArityMismatch, name)
 		}
-		if args[0].Kind == KindNull {
-			return NullValue(), nil
-		}
-		if args[0].Kind == KindInt64 {
+		if args[0].Kind == KindNull || args[0].Kind == KindInt64 {
 			return args[0], nil
 		}
 		f, err := valueAsFloat64(args[0])
 		if err != nil {
 			return NullValue(), err
+		}
+		if id == builtinCeil {
+			return Float64Value(math.Ceil(f)), nil
 		}
 		return Float64Value(math.Floor(f)), nil
-
-	case builtinCeil:
-		if len(args) != 1 {
-			return NullValue(), fmt.Errorf("%w: ceil expects 1 argument", ErrArityMismatch)
-		}
-		if args[0].Kind == KindNull {
-			return NullValue(), nil
-		}
-		if args[0].Kind == KindInt64 {
-			return args[0], nil
-		}
-		f, err := valueAsFloat64(args[0])
-		if err != nil {
-			return NullValue(), err
-		}
-		return Float64Value(math.Ceil(f)), nil
 
 	case builtinLeast, builtinGreatest:
 		if len(args) == 0 {
@@ -798,6 +780,15 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 }
 
 var defaultSpaceByte = [1]byte{' '}
+
+func hasNullArg(args []Value) bool {
+	for i := range args {
+		if args[i].Kind == KindNull {
+			return true
+		}
+	}
+	return false
+}
 
 func requireTextOrArrayBytes(v Value) ([]byte, error) {
 	switch v.Kind {

@@ -339,6 +339,7 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 	locals := s.locals[localBase:needed]
 	stackBase := len(s.stack)
 	code := fn.code
+	var retErr error
 
 	for pc < len(code) {
 		in := code[pc]
@@ -369,14 +370,13 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			locals[in.aux] = BoolValue(true)
 		case opRecordLoad:
-			if locals[in.aux].Kind == KindNull || locals[in.arg].Kind == missingRecordField {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				if locals[in.aux].Kind == KindNull {
-					return NullValue(), &blockError{"55000", fmt.Errorf("%w: record is not assigned yet", ErrRuntime)}
-				}
-				return NullValue(), &blockError{"42703", fmt.Errorf("%w: record has no such field", ErrRuntime)}
+			if locals[in.aux].Kind == KindNull {
+				retErr = &blockError{"55000", fmt.Errorf("%w: record is not assigned yet", ErrRuntime)}
+				goto fail
+			}
+			if locals[in.arg].Kind == missingRecordField {
+				retErr = &blockError{"42703", fmt.Errorf("%w: record has no such field", ErrRuntime)}
+				goto fail
 			}
 			s.stack = append(s.stack, locals[in.arg])
 		case opLoadLocal:
@@ -387,10 +387,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			val := s.stack[top]
 			s.stack = s.stack[:top]
 			if in.aux != 0 && val.Kind == KindNull {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), &blockError{"22004", fmt.Errorf("%w: null value violates NOT NULL constraint", ErrRuntime)}
+				retErr = &blockError{"22004", fmt.Errorf("%w: null value violates NOT NULL constraint", ErrRuntime)}
+				goto fail
 			}
 			locals[in.arg] = val
 
@@ -404,29 +402,23 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			case KindNull:
 			case KindInt64:
 				if v.Int64 == math.MinInt64 {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), fmt.Errorf("%w: int64 negation overflow", ErrRuntime)
+					retErr = fmt.Errorf("%w: int64 negation overflow", ErrRuntime)
+					goto fail
 				}
 				s.stack[top] = Int64Value(-v.Int64)
 			case KindFloat64:
 				s.stack[top] = Float64Value(-v.Float)
 			default:
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), fmt.Errorf("%w: cannot negate %s", ErrTypeMismatch, v.Kind)
+				retErr = fmt.Errorf("%w: cannot negate %s", ErrTypeMismatch, v.Kind)
+				goto fail
 			}
 
 		case opPos:
 			top := len(s.stack) - 1
 			v := s.stack[top]
 			if v.Kind != KindNull && v.Kind != KindInt64 && v.Kind != KindFloat64 {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), fmt.Errorf("%w: unary + requires numeric operand, got %s", ErrTypeMismatch, v.Kind)
+				retErr = fmt.Errorf("%w: unary + requires numeric operand, got %s", ErrTypeMismatch, v.Kind)
+				goto fail
 			}
 
 		case opNot:
@@ -437,10 +429,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			} else {
 				b, err := valueAsBool(v)
 				if err != nil {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), err
+					retErr = err
+					goto fail
 				}
 				s.stack[top] = BoolValue(!b)
 			}
@@ -452,10 +442,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			s.stack = s.stack[:top]
 			res, err := evalArith(in.op, lhs, rhs)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack[top-1] = res
 
@@ -472,17 +460,13 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			var err error
 			s.arena, err = appendValueAsTextBounded(s.arena, lhs, start)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.arena, err = appendValueAsTextBounded(s.arena, rhs, start)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack[top-1] = TextValue(s.arena[start:])
 
@@ -497,10 +481,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			cmp, err := compareValues(lhs, rhs)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			var ok bool
 			switch in.op {
@@ -532,10 +514,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			} else {
 				cmp, err := compareValues(lhs, rhs)
 				if err != nil {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), err
+					retErr = err
+					goto fail
 				}
 				distinct = cmp != 0
 			}
@@ -561,10 +541,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			} else {
 				b, err := valueAsBool(v)
 				if err != nil {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), err
+					retErr = err
+					goto fail
 				}
 				switch in.op {
 				case opIsTrue:
@@ -590,17 +568,13 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			tb, err := requireTextBytes(txt, s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			pb, err := requireTextBytes(pat, s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack[top-1] = BoolValue(matchLike(tb, pb, byte(in.arg), in.op == opILike))
 
@@ -609,12 +583,10 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			rhs := s.stack[top]
 			lhs := s.stack[top-1]
 			s.stack = s.stack[:top]
-			res, err := evalAnd3VL(lhs, rhs)
+			res, err := evalLogic3VL(lhs, rhs, false)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack[top-1] = res
 
@@ -623,12 +595,10 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			rhs := s.stack[top]
 			lhs := s.stack[top-1]
 			s.stack = s.stack[:top]
-			res, err := evalOr3VL(lhs, rhs)
+			res, err := evalLogic3VL(lhs, rhs, true)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack[top-1] = res
 
@@ -636,10 +606,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			top := len(s.stack) - 1
 			v, err := evalCast(s.stack[top], castTarget(in.arg), s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack[top] = v
 
@@ -656,10 +624,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			b, err := valueAsBool(v)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			if !b {
 				pc = int(in.arg)
@@ -672,10 +638,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			if v.Kind != KindNull {
 				b, err := valueAsBool(v)
 				if err != nil {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), err
+					retErr = err
+					goto fail
 				}
 				if !b {
 					s.stack[top] = BoolValue(false)
@@ -690,10 +654,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			if v.Kind != KindNull {
 				b, err := valueAsBool(v)
 				if err != nil {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), err
+					retErr = err
+					goto fail
 				}
 				if b {
 					s.stack[top] = BoolValue(true)
@@ -715,46 +677,33 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 					err = ErrOutputLimit
 				}
 				if err != nil {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), err
+					retErr = err
+					goto fail
 				}
 			}
 			if s.loopIters > MaxLoopIterations {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), ErrMaxLoopIterations
+				retErr = ErrMaxLoopIterations
+				goto fail
 			}
 
 		case opCheckPositiveStep:
 			v := locals[in.arg]
 			if v.Kind != KindInt64 || v.Int64 <= 0 {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), fmt.Errorf("%w: FOR loop BY step must be greater than zero", ErrRuntime)
+				retErr = fmt.Errorf("%w: FOR loop BY step must be greater than zero", ErrRuntime)
+				goto fail
 			}
 
 		case opRethrow:
-			s.stack = s.stack[:stackBase]
-			s.locals = s.locals[:localBase]
-			s.depth--
-			return NullValue(), x.rethrow(in.arg)
+			retErr = x.rethrow(in.arg)
+			goto fail
 		case opRaise, opRaiseCode, opAssertFailed, opCaseNotFound:
-			err := fn.raiseError(in, s.stack[len(s.stack)-int(in.aux):])
-			s.stack = s.stack[:stackBase]
-			s.locals = s.locals[:localBase]
-			s.depth--
-			return NullValue(), err
+			retErr = fn.raiseError(in, s.stack[len(s.stack)-int(in.aux):])
+			goto fail
 
 		case opEnterBlock, opLeaveBlock:
 			if err := x.mark(s, fn, in); err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			if in.op == opLeaveBlock {
 				pc = int(in.arg)
@@ -766,20 +715,16 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			found, err := s.execCursor(int(in.arg), target, locals)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			if in.aux != 0 {
 				s.stack = append(s.stack, BoolValue(found))
 			}
 		case opMutation:
 			if err := s.execMutation(in.arg, locals); err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 
 		case opReturn:
@@ -794,10 +739,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			argStart := len(s.stack) - nArgs
 			res, err := evalBuiltin(builtinID(in.arg), s.stack[argStart:], s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack = append(s.stack[:argStart], res)
 
@@ -836,16 +779,12 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 
 			if !called {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), fmt.Errorf("%w: %s(%d args)", ErrUnknownFunction, ref.qualified, nArgs)
+				retErr = fmt.Errorf("%w: %s(%d args)", ErrUnknownFunction, ref.qualified, nArgs)
+				goto fail
 			}
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack = append(s.stack[:argStart], res)
 
@@ -857,10 +796,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			src, err := requireTextBytes(v, s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			m := fn.regexes[in.arg].match(src, &s.regex)
 			if in.aux != 0 {
@@ -879,24 +816,18 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			src, err := requireTextBytes(txt, s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			pb, err := requireTextBytes(pat, s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			re, err := compilePGRegex(string(pb), "", in.arg&1 != 0)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			m := re.match(src, &s.regex)
 			if in.arg&2 != 0 {
@@ -915,25 +846,19 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			src, err := requireTextBytes(srcVal, s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			repl, err := requireTextBytes(replVal, s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			start := len(s.arena)
 			s.arena, err = fn.regexes[in.arg].appendReplacePG(s.arena, src, repl, &s.regex)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack[top-1] = TextValue(s.arena[start:])
 
@@ -941,63 +866,44 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			nArgs := int(in.arg)
 			argStart := len(s.stack) - nArgs
 			rargs := s.stack[argStart:]
-			hasNull := false
-			for i := range rargs {
-				if rargs[i].Kind == KindNull {
-					hasNull = true
-					break
-				}
-			}
-			if hasNull {
+			if hasNullArg(rargs) {
 				s.stack = append(s.stack[:argStart], NullValue())
 				continue
 			}
 			src, err := requireTextBytes(rargs[0], s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			pat, err := requireTextBytes(rargs[1], s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			repl, err := requireTextBytes(rargs[2], s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			flags := ""
 			if nArgs == 4 {
 				fb, err := requireTextBytes(rargs[3], s)
 				if err != nil {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), err
+					retErr = err
+					goto fail
 				}
 				flags = string(fb)
 			}
 			re, err := compilePGRegex(string(pat), flags, false)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			start := len(s.arena)
 			s.arena, err = re.appendReplacePG(s.arena, src, repl, &s.regex)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			s.stack = append(s.stack[:argStart], TextValue(s.arena[start:]))
 
@@ -1009,19 +915,15 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			src, err := requireTextBytes(v, s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			start := len(s.arena)
 			var matched bool
 			s.arena, matched, err = fn.regexes[in.arg].appendMatchJSON(s.arena, src, &s.regex)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			if !matched {
 				s.stack[top] = NullValue()
@@ -1033,57 +935,40 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			nArgs := int(in.arg)
 			argStart := len(s.stack) - nArgs
 			rargs := s.stack[argStart:]
-			hasNull := false
-			for i := range rargs {
-				if rargs[i].Kind == KindNull {
-					hasNull = true
-					break
-				}
-			}
-			if hasNull {
+			if hasNullArg(rargs) {
 				s.stack = append(s.stack[:argStart], NullValue())
 				continue
 			}
 			src, err := requireTextBytes(rargs[0], s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			pat, err := requireTextBytes(rargs[1], s)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			flags := ""
 			if nArgs == 3 {
 				fb, err := requireTextBytes(rargs[2], s)
 				if err != nil {
-					s.stack = s.stack[:stackBase]
-					s.locals = s.locals[:localBase]
-					s.depth--
-					return NullValue(), err
+					retErr = err
+					goto fail
 				}
 				flags = string(fb)
 			}
 			re, err := compilePGRegex(string(pat), flags, false)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			start := len(s.arena)
 			var matched bool
 			s.arena, matched, err = re.appendMatchJSON(s.arena, src, &s.regex)
 			if err != nil {
-				s.stack = s.stack[:stackBase]
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
+				retErr = err
+				goto fail
 			}
 			if !matched {
 				s.stack = append(s.stack[:argStart], NullValue())
@@ -1093,10 +978,11 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 		}
 	}
 
+fail:
 	s.stack = s.stack[:stackBase]
 	s.locals = s.locals[:localBase]
 	s.depth--
-	return NullValue(), nil
+	return NullValue(), retErr
 }
 
 func evalArith(op opcode, lhs, rhs Value) (Value, error) {
@@ -1161,14 +1047,16 @@ func evalArith(op opcode, lhs, rhs Value) (Value, error) {
 	return NullValue(), fmt.Errorf("%w: arithmetic operator requires numeric operands, got %s and %s", ErrTypeMismatch, lhs.Kind, rhs.Kind)
 }
 
-func evalAnd3VL(lhs, rhs Value) (Value, error) {
+// evalLogic3VL evaluates SQL 3-valued AND (shortCircuit=false) or OR
+// (shortCircuit=true).
+func evalLogic3VL(lhs, rhs Value, shortCircuit bool) (Value, error) {
 	if lhs.Kind != KindNull {
 		lb, err := valueAsBool(lhs)
 		if err != nil {
 			return NullValue(), err
 		}
-		if !lb {
-			return BoolValue(false), nil
+		if lb == shortCircuit {
+			return BoolValue(shortCircuit), nil
 		}
 		if rhs.Kind == KindNull {
 			return NullValue(), nil
@@ -1179,7 +1067,6 @@ func evalAnd3VL(lhs, rhs Value) (Value, error) {
 		}
 		return BoolValue(rb), nil
 	}
-	// lhs is NULL.
 	if rhs.Kind == KindNull {
 		return NullValue(), nil
 	}
@@ -1187,40 +1074,8 @@ func evalAnd3VL(lhs, rhs Value) (Value, error) {
 	if err != nil {
 		return NullValue(), err
 	}
-	if !rb {
-		return BoolValue(false), nil
-	}
-	return NullValue(), nil
-}
-
-func evalOr3VL(lhs, rhs Value) (Value, error) {
-	if lhs.Kind != KindNull {
-		lb, err := valueAsBool(lhs)
-		if err != nil {
-			return NullValue(), err
-		}
-		if lb {
-			return BoolValue(true), nil
-		}
-		if rhs.Kind == KindNull {
-			return NullValue(), nil
-		}
-		rb, err := valueAsBool(rhs)
-		if err != nil {
-			return NullValue(), err
-		}
-		return BoolValue(rb), nil
-	}
-	// lhs is NULL.
-	if rhs.Kind == KindNull {
-		return NullValue(), nil
-	}
-	rb, err := valueAsBool(rhs)
-	if err != nil {
-		return NullValue(), err
-	}
-	if rb {
-		return BoolValue(true), nil
+	if rb == shortCircuit {
+		return BoolValue(shortCircuit), nil
 	}
 	return NullValue(), nil
 }

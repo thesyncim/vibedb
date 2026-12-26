@@ -158,6 +158,17 @@ func (idx *RangeIndex) writeBodyLocked(w io.Writer) error {
 	return bw.flush()
 }
 
+func statVRNGFile(f *os.File) (int64, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if st.Size() < vrngHeaderSize+vrngFooterSize {
+		return 0, fmt.Errorf("%w: file too short (%d bytes)", ErrCorruptFile, st.Size())
+	}
+	return st.Size(), nil
+}
+
 // OpenRangeIndex loads and strictly verifies a global RangeIndex from a .vrng file.
 // Fails closed on any truncation, bitflip, checksum mismatch, or structural corruption.
 func OpenRangeIndex(path string) (*RangeIndex, error) {
@@ -167,15 +178,12 @@ func OpenRangeIndex(path string) (*RangeIndex, error) {
 	}
 	defer f.Close()
 
-	st, err := f.Stat()
+	size, err := statVRNGFile(f)
 	if err != nil {
 		return nil, err
 	}
-	if st.Size() < vrngHeaderSize+vrngFooterSize {
-		return nil, fmt.Errorf("%w: file too short (%d bytes)", ErrCorruptFile, st.Size())
-	}
 
-	return readRangeIndex(bufio.NewReaderSize(f, vrngIOBufSize), st.Size())
+	return readRangeIndex(bufio.NewReaderSize(f, vrngIOBufSize), size)
 }
 
 // ReadRangeIndex loads and strictly verifies a global RangeIndex from r.
@@ -489,15 +497,12 @@ func OpenPartitionedRangeIndex(path string) (*PartitionedRangeIndex, error) {
 	}
 	defer f.Close()
 
-	st, err := f.Stat()
+	size, err := statVRNGFile(f)
 	if err != nil {
 		return nil, err
 	}
-	if st.Size() < vrngHeaderSize+vrngFooterSize {
-		return nil, fmt.Errorf("%w: file too short (%d bytes)", ErrCorruptFile, st.Size())
-	}
 
-	return readPartitionedRangeIndex(bufio.NewReaderSize(f, vrngIOBufSize), st.Size())
+	return readPartitionedRangeIndex(bufio.NewReaderSize(f, vrngIOBufSize), size)
 }
 
 // ReadPartitionedRangeIndex loads and strictly verifies a PartitionedRangeIndex from r.

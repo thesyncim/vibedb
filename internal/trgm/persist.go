@@ -2,6 +2,7 @@ package trgm
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/indexio"
 )
@@ -163,59 +165,9 @@ func (idx *TrigramIndex) WriteTo(w io.Writer) (int64, error) {
 			entries = append(entries, entry{key: idx.postings[i].trigram, listIdx: uint32(i)})
 		}
 	}
-	// Sort entries by ascending trigram key.
-	sortPersistEntries := func(s []entry) {
-		var qs func([]entry)
-		qs = func(a []entry) {
-			for len(a) > 16 {
-				mid := len(a) >> 1
-				last := len(a) - 1
-				if a[mid].key < a[0].key {
-					a[0], a[mid] = a[mid], a[0]
-				}
-				if a[last].key < a[0].key {
-					a[0], a[last] = a[last], a[0]
-				}
-				if a[last].key < a[mid].key {
-					a[mid], a[last] = a[last], a[mid]
-				}
-				pivot := a[mid].key
-				i, j := 0, last
-				for {
-					for a[i].key < pivot {
-						i++
-					}
-					for a[j].key > pivot {
-						j--
-					}
-					if i >= j {
-						break
-					}
-					a[i], a[j] = a[j], a[i]
-					i++
-					j--
-				}
-				if j+1 < len(a)-(j+1) {
-					qs(a[:j+1])
-					a = a[j+1:]
-				} else {
-					qs(a[j+1:])
-					a = a[:j+1]
-				}
-			}
-			for i := 1; i < len(a); i++ {
-				v := a[i]
-				j := i - 1
-				for j >= 0 && a[j].key > v.key {
-					a[j+1] = a[j]
-					j--
-				}
-				a[j+1] = v
-			}
-		}
-		qs(s)
-	}
-	sortPersistEntries(entries)
+	slices.SortFunc(entries, func(a, b entry) int {
+		return cmp.Compare(a.key, b.key)
+	})
 
 	// Precompute exact block count, packedBytes, and encoded tails into a contiguous staging slice.
 	var (

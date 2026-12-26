@@ -1,7 +1,9 @@
 package trgm
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sync"
 )
 
@@ -304,60 +306,9 @@ func (idx *TrigramIndex) Compact() {
 		pairs = append(pairs, livePair{docID: idx.slotToDoc[s], oldSlot: s})
 	}
 	if needSort {
-		// Introsort live pairs by ascending docID.
-		sortLivePairs := func(a []livePair) {
-			// Simple in-place heapsort/quicksort (only called on Compact).
-			var qs func([]livePair)
-			qs = func(s []livePair) {
-				for len(s) > 16 {
-					mid := len(s) >> 1
-					last := len(s) - 1
-					if s[mid].docID < s[0].docID {
-						s[0], s[mid] = s[mid], s[0]
-					}
-					if s[last].docID < s[0].docID {
-						s[0], s[last] = s[last], s[0]
-					}
-					if s[last].docID < s[mid].docID {
-						s[mid], s[last] = s[last], s[mid]
-					}
-					pivot := s[mid].docID
-					i, j := 0, last
-					for {
-						for s[i].docID < pivot {
-							i++
-						}
-						for s[j].docID > pivot {
-							j--
-						}
-						if i >= j {
-							break
-						}
-						s[i], s[j] = s[j], s[i]
-						i++
-						j--
-					}
-					if j+1 < len(s)-(j+1) {
-						qs(s[:j+1])
-						s = s[j+1:]
-					} else {
-						qs(s[j+1:])
-						s = s[:j+1]
-					}
-				}
-				for i := 1; i < len(s); i++ {
-					v := s[i]
-					j := i - 1
-					for j >= 0 && s[j].docID > v.docID {
-						s[j+1] = s[j]
-						j--
-					}
-					s[j+1] = v
-				}
-			}
-			qs(a)
-		}
-		sortLivePairs(pairs)
+		slices.SortFunc(pairs, func(a, b livePair) int {
+			return cmp.Compare(a.docID, b.docID)
+		})
 	}
 
 	oldToNew := make([]uint32, totalSlots)

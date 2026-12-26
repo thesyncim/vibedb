@@ -1225,11 +1225,8 @@ func (p *parser) parseWhileStmt() (*whileStmt, error) {
 	if err != nil || !loopTok.isKeyword("LOOP") {
 		return nil, fmt.Errorf("%w: expected LOOP after WHILE condition, got %q", ErrCompile, loopTok.raw)
 	}
-	body, err := p.parseStmtList("END")
+	body, err := p.parseLoopBody()
 	if err != nil {
-		return nil, err
-	}
-	if err := p.expectEndLoop(); err != nil {
 		return nil, err
 	}
 	return &whileStmt{cond: cond, stmts: body}, nil
@@ -1237,11 +1234,8 @@ func (p *parser) parseWhileStmt() (*whileStmt, error) {
 
 func (p *parser) parseLoopStmt() (*loopStmt, error) {
 	_, _ = p.l.next() // LOOP
-	body, err := p.parseStmtList("END")
+	body, err := p.parseLoopBody()
 	if err != nil {
-		return nil, err
-	}
-	if err := p.expectEndLoop(); err != nil {
 		return nil, err
 	}
 	return &loopStmt{stmts: body}, nil
@@ -1294,11 +1288,8 @@ func (p *parser) parseForStmt() (*forRangeStmt, error) {
 	if err != nil || !loopTok.isKeyword("LOOP") {
 		return nil, fmt.Errorf("%w: expected LOOP in FOR statement, got %q", ErrCompile, loopTok.raw)
 	}
-	body, err := p.parseStmtList("END")
+	body, err := p.parseLoopBody()
 	if err != nil {
-		return nil, err
-	}
-	if err := p.expectEndLoop(); err != nil {
 		return nil, err
 	}
 	return &forRangeStmt{
@@ -1309,6 +1300,17 @@ func (p *parser) parseForStmt() (*forRangeStmt, error) {
 		stepExpr:  stepExpr,
 		stmts:     body,
 	}, nil
+}
+
+func (p *parser) parseLoopBody() ([]stmtNode, error) {
+	body, err := p.parseStmtList("END")
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectEndLoop(); err != nil {
+		return nil, err
+	}
+	return body, nil
 }
 
 func (p *parser) expectEndLoop() error {

@@ -267,26 +267,13 @@ func (idx *PartitionedRangeIndex) LookupPointInto(
 		return dst
 	}
 
-	var lowers, uppers []int32
-	var docIDs []uint64
-	if s.flags&partFlagOverflow == 0 {
-		cnt := s.count
-		if s.flags&partFlagDisjoint != 0 && cnt == 1 {
-			// s.minLower <= day < s.maxUpper already proves lowers[0] <= day < uppers[0]!
-			dst = append(dst, idx.arenaDocIDs[s.docOff])
-			idx.mu.RUnlock()
-			return dst
-		}
-		bOff := s.boundsOff
-		lowers = idx.arenaBounds[bOff : bOff+cnt]
-		uppers = idx.arenaBounds[bOff+cnt : bOff+2*cnt]
-		docIDs = idx.arenaDocIDs[s.docOff : s.docOff+cnt]
-	} else {
-		ov := &idx.overflow[idx.parts[s.pid].overflowIdx]
-		lowers = ov.lowers
-		uppers = ov.uppers
-		docIDs = ov.docIDs
+	if s.flags&partFlagOverflow == 0 && s.flags&partFlagDisjoint != 0 && s.count == 1 {
+		// s.minLower <= day < s.maxUpper already proves lowers[0] <= day < uppers[0]!
+		dst = append(dst, idx.arenaDocIDs[s.docOff])
+		idx.mu.RUnlock()
+		return dst
 	}
+	lowers, uppers, docIDs := idx.slotSlicesLocked(s)
 
 	if s.flags&partFlagDisjoint != 0 {
 		n := len(lowers)
@@ -350,20 +337,7 @@ func (idx *PartitionedRangeIndex) LookupOverlapInto(
 		return dst
 	}
 
-	var lowers, uppers []int32
-	var docIDs []uint64
-	if s.flags&partFlagOverflow == 0 {
-		cnt := s.count
-		bOff := s.boundsOff
-		lowers = idx.arenaBounds[bOff : bOff+cnt]
-		uppers = idx.arenaBounds[bOff+cnt : bOff+2*cnt]
-		docIDs = idx.arenaDocIDs[s.docOff : s.docOff+cnt]
-	} else {
-		ov := &idx.overflow[idx.parts[s.pid].overflowIdx]
-		lowers = ov.lowers
-		uppers = ov.uppers
-		docIDs = ov.docIDs
-	}
+	lowers, uppers, docIDs := idx.slotSlicesLocked(s)
 
 	if s.flags&partFlagDisjoint != 0 {
 		n := len(lowers)
@@ -512,6 +486,25 @@ func (idx *PartitionedRangeIndex) LookupAdjacentInto(
 	return dst
 }
 
+func (idx *PartitionedRangeIndex) slotSlicesLocked(s *partSlot) (lowers, uppers []int32, docIDs []uint64) {
+	if s.flags&partFlagOverflow == 0 {
+		cnt := s.count
+		bOff := s.boundsOff
+		return idx.arenaBounds[bOff : bOff+cnt], idx.arenaBounds[bOff+cnt : bOff+2*cnt], idx.arenaDocIDs[s.docOff : s.docOff+cnt]
+	}
+	ov := &idx.overflow[idx.parts[s.pid].overflowIdx]
+	return ov.lowers, ov.uppers, ov.docIDs
+}
+
+func (idx *PartitionedRangeIndex) newExclusionErrorLocked(p *partMeta, conflictID uint64, slot int, incoming DateRange) *ExclusionViolationError {
+	lowers, uppers, _, _ := idx.partSlicesLocked(p)
+	return &ExclusionViolationError{
+		ConflictDocID: conflictID,
+		Existing:      DateRange{Lower: lowers[slot], Upper: uppers[slot]},
+		Incoming:      incoming,
+	}
+}
+
 // --- Mutations (Exclusion-Checked & General) --------------------------------
 
 // InsertChecked atomically checks the exclusion constraint (partitionKey WITH =, valid_range WITH &&)
@@ -530,12 +523,7 @@ func (idx *PartitionedRangeIndex) InsertChecked(partitionKey []byte, docID uint6
 		p := &idx.parts[pid]
 		if !r.IsEmpty() && p.count > 0 && r.Upper > p.minLower && r.Lower < p.maxUpper {
 			if conflictID, slot, conflict := idx.checkExcludePartLocked(p, r, 0, false); conflict {
-				lowers, uppers, _, _ := idx.partSlicesLocked(p)
-				return &ExclusionViolationError{
-					ConflictDocID: conflictID,
-					Existing:      DateRange{Lower: lowers[slot], Upper: uppers[slot]},
-					Incoming:      r,
-				}
+				return idx.newExclusionErrorLocked(p, conflictID, slot, r)
 			}
 		}
 		if idx.partContainsDocLocked(p, docID) {
@@ -589,12 +577,7 @@ func (idx *PartitionedRangeIndex) Update(partitionKey []byte, docID uint64, r Da
 	}
 	if !r.IsEmpty() && p.count > 0 && r.Upper > p.minLower && r.Lower < p.maxUpper {
 		if conflictID, slot, conflict := idx.checkExcludePartLocked(p, r, docID, true); conflict {
-			lowers, uppers, _, _ := idx.partSlicesLocked(p)
-			return &ExclusionViolationError{
-				ConflictDocID: conflictID,
-				Existing:      DateRange{Lower: lowers[slot], Upper: uppers[slot]},
-				Incoming:      r,
-			}
+			return idx.newExclusionErrorLocked(p, conflictID, slot, r)
 		}
 	}
 	idx.deleteFromPartitionLocked(pid, docID)
@@ -616,12 +599,7 @@ func (idx *PartitionedRangeIndex) UpsertChecked(partitionKey []byte, docID uint6
 		p := &idx.parts[pid]
 		if !r.IsEmpty() && p.count > 0 && r.Upper > p.minLower && r.Lower < p.maxUpper {
 			if conflictID, slot, conflict := idx.checkExcludePartLocked(p, r, docID, true); conflict {
-				lowers, uppers, _, _ := idx.partSlicesLocked(p)
-				return &ExclusionViolationError{
-					ConflictDocID: conflictID,
-					Existing:      DateRange{Lower: lowers[slot], Upper: uppers[slot]},
-					Incoming:      r,
-				}
+				return idx.newExclusionErrorLocked(p, conflictID, slot, r)
 			}
 		}
 		if idx.partContainsDocLocked(p, docID) {
