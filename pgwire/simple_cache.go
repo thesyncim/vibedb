@@ -9,13 +9,13 @@ import "strings"
 const simpleCacheMaxEntries = 16
 
 // cachedSimple returns the reusable simple preparation for text, or nil.
-// Only runtime statements with no wire parameters are ever stored, so a hit
-// skips protocol classification, parameter rewriting, semantic compilation,
+// A stored statement has wire parameters only when text is a shape, see
+// simpleShape. A hit skips protocol classification, parameter rewriting, semantic compilation,
 // and RowDescription construction exactly like the unnamed-Parse fast path.
 // The text may alias the reused message buffer; it is only compared here.
-func (s *session) cachedSimple(text string) *prepared {
+func (s *session) cachedSimple(text string, shape bool) *prepared {
 	stmt, ok := s.simpleCache[text]
-	if !ok || stmt == nil || stmt.runtime == nil || stmt.wireParams != 0 {
+	if !ok || stmt == nil || stmt.runtime == nil || (stmt.wireParams != 0) != shape {
 		return nil
 	}
 	if s.cancelCheck != nil && s.cancelCheck() != nil {
@@ -33,7 +33,7 @@ func (s *session) cachedSimple(text string) *prepared {
 // statement finishes: it is a no-op for a cache hit and releases a freshly
 // prepared statement otherwise. A borrowed hit must never be released.
 func (s *session) prepareSimple(text string) (stmt *prepared, release func(), err error) {
-	if hit := s.cachedSimple(text); hit != nil {
+	if hit := s.cachedSimple(text, false); hit != nil {
 		return hit, func() {}, nil
 	}
 	ownedText, ownsText := simpleCacheInput(text)

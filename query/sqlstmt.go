@@ -115,7 +115,8 @@ type Statement struct {
 	tablePlan      *tableBatchPlan
 	sotaPlan       *SOTAStatementPlan
 	complexRouter  *ComplexFastPathRouter
-	columns        *colPlan // nil when the statement needs the row executor
+	columns        *colPlan           // nil when the statement needs the row executor
+	columnTree     *sqlast.SelectStmt // what columns compile from, or nil
 	directPoint    directPointProgram
 	hasDirectPoint bool
 
@@ -378,14 +379,9 @@ func PrepareParsedStatementWithParameterTypes(
 	return s, nil
 }
 
-// planColumns lets s run over stored columns if tree allows it.
-func (s *Statement) planColumns(tree *sqlast.SelectStmt) {
-	if block := compileColumnPlan(tree); block != nil {
-		s.columns = &colPlan{tree: tree, block: block}
-		block.attach(&s.columns.run)
-		block.plan = s.columns
-	}
-}
+// planColumns lets s run over stored columns if tree allows it, which the first
+// execution over them finds out.
+func (s *Statement) planColumns(tree *sqlast.SelectStmt) { s.columnTree = tree }
 
 func checkParameterTypes(tree *sqlast.SelectStmt, parameterTypes []ParameterType) error {
 	if tree == nil {
@@ -1575,7 +1571,7 @@ func (s *Statement) RunInto(e *Exec, src Source, args []any) (Cursor, error) {
 	clearExecBorrowedViews(e)
 	e.Result.borrow(src)
 	e.Stats = ExecStats{}
-	if s.columns != nil {
+	if s.columnTree != nil {
 		if cursor, handled, err := s.runColumnPlan(e, src, args); handled || err != nil {
 			return cursor, err
 		}

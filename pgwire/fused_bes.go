@@ -405,10 +405,6 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		!stmt.runtime.ReturnsRows() || stmt.runtime.Kind() != sqlast.KindSelect {
 		return dst, false
 	}
-	dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer)
-	if !ok {
-		return dst, false
-	}
 	nParams := int(view.paramCount)
 	if nParams != stmt.wireParams || nParams > 2 {
 		return dst, false
@@ -451,41 +447,9 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		return dst, false
 	}
 
-	s.beginCancelable()
-	if s.takeCancel() {
-		s.endCancelable()
+	out, ok := s.appendDirectRows(append(dst, fusedBindCompleteBytes[:]...), stmt, params, nParams, resultFormats, describe)
+	if !ok {
 		return dst, false
-	}
-	var execStart time.Time
-	hasStats := s.server != nil && s.server.stmtStats != nil
-	if hasStats {
-		execStart = time.Now()
-	}
-
-	baseLen := len(dst)
-	start := append(dst, fusedBindCompleteBytes[:]...)
-	if describe {
-		description, err := stmt.rowDescription(resultFormats)
-		if err != nil {
-			_ = s.takeCancel()
-			s.endCancelable()
-			return dst[:baseLen], false
-		}
-		start = append(start, description...)
-	}
-	written, rows, handled, werr := dw.WriteDirectPGv3Int64(
-		s.operationContext(),
-		start,
-		stmt.directColOIDs,
-		resultFormats,
-		params,
-		nParams,
-		inlineRejectFlush,
-	)
-	if !handled || werr != nil {
-		_ = s.takeCancel()
-		s.endCancelable()
-		return dst[:baseLen], false
 	}
 	// Match PostgreSQL Bind: replace any lingering unnamed portal.
 	if old := s.unnamedPortal; old != nil {
@@ -493,15 +457,47 @@ func (s *session) tryFusedBindExecuteSyncInline(bindBody, dst []byte, describe b
 		s.portalBytes -= old.retainedBytes
 		s.recyclePortal(old)
 	}
+	return out, true
+}
+
+// appendDirectRows runs stmt if the backend can answer it at once, and appends
+// its rows, with their description if describe is set, CommandComplete and
+// ReadyForQuery to dst.
+func (s *session) appendDirectRows(dst []byte, stmt *prepared, params [2]int64, nParams int, formats []int16, describe bool) ([]byte, bool) {
+	dw, ok := stmt.runtime.(BackendDirectPGv3Int64Writer)
+	if !ok || len(stmt.directColOIDs) == 0 {
+		return dst, false
+	}
+	s.beginCancelable()
+	defer s.endCancelable()
+	if s.takeCancel() {
+		return dst, false
+	}
+	var execStart time.Time
+	hasStats := s.server != nil && s.server.stmtStats != nil
+	if hasStats {
+		execStart = time.Now()
+	}
+	out := dst
+	if describe {
+		description, err := stmt.rowDescription(formats)
+		if err != nil {
+			return dst, false
+		}
+		out = append(out, description...)
+	}
+	out, rows, handled, err := dw.WriteDirectPGv3Int64(
+		s.operationContext(), out, stmt.directColOIDs, formats, params, nParams, inlineRejectFlush,
+	)
 	_ = s.takeCancel()
+	if !handled || err != nil {
+		return dst, false
+	}
 	if hasStats {
 		s.server.recordStatementStatForPrepared(stmt, s.database, s.user, time.Since(execStart), rows)
 	}
-	s.endCancelable()
-	status := s.transactionStatus()
-	out := appendFusedCommandCompleteSelect(written, rows)
-	out = append(out, msgReadyForQuery, 0, 0, 0, 5, status)
-	return out, true
+	out = appendFusedCommandCompleteSelect(out, rows)
+	return append(out, msgReadyForQuery, 0, 0, 0, 5, s.transactionStatus()), true
 }
 
 func appendFusedCommandCompleteDML(dst []byte, kind sqlast.Kind, affected int64) []byte {

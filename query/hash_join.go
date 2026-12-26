@@ -615,12 +615,12 @@ func (h *hashJoin) compileKeys() error {
 func jsonPointer(segments []sqlast.Segment) string {
 	var b strings.Builder
 	for _, seg := range segments {
-		b.WriteByte('/')
 		if seg.IsIndex {
+			b.WriteByte('/')
 			b.WriteString(strconv.Itoa(seg.Index))
 			continue
 		}
-		b.WriteString(strings.NewReplacer("~", "~0", "/", "~1").Replace(seg.Key))
+		b.WriteString(colPointer(seg.Key))
 	}
 	return b.String()
 }
