@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 
@@ -386,21 +387,33 @@ func (e *CompactPrimaryTypedIngestEncoder) encodePureInt64Stream(values []int64)
 	if len(values) == 0 {
 		return compactStreamEncoding{kind: compactStreamDictionary}
 	}
-	first := values[0]
-	constant := true
+	lo, hi := values[0], values[0]
 	for _, v := range values[1:] {
-		if v != first {
-			constant = false
-			break
+		if v < lo {
+			lo = v
+		} else if v > hi {
+			hi = v
 		}
 	}
-	if constant {
-		e.colArena = strconv.AppendInt(e.colArena[:0], first, 10)
+	if lo == hi {
+		e.colArena = strconv.AppendInt(e.colArena[:0], lo, 10)
 		e.colVals = slices.Grow(e.colVals[:0], 1)[:1]
 		e.colVals[0] = e.colArena
 		return compactStreamEncoding{kind: compactStreamDictionary, count: len(values), dict: e.colVals[:1:1]}
 	}
-	best := e.stream.encodeFOR(0, values)
+	width := bits.Len64(uint64(hi - lo))
+	dataBytes := 8 + (len(values)*width+7)/8
+	data := slices.Grow(e.stream.data[0][:0], dataBytes)[:dataBytes]
+	clear(data)
+	binary.LittleEndian.PutUint64(data, uint64(lo))
+	for row, value := range values {
+		compactPutBits(data[8:], row*width, width, uint64(value-lo))
+	}
+	e.stream.data[0] = data
+	e.stream.dict[0] = e.stream.dict[0][:0]
+	best := compactStreamEncoding{
+		kind: compactStreamFOR, width: uint8(width), count: len(values), data: data,
+	}
 	bestBytes := best.encodedBytes()
 	cand := e.stream.encodeDelta(1, values)
 	if cb := cand.encodedBytes(); cb < bestBytes {
@@ -417,17 +430,33 @@ func (e *CompactPrimaryTypedIngestEncoder) encodePureInt64Stream(values []int64)
 // into a sorted 1..3 entry VCS1 dictionary with 0/1/2-bit packed codes in a
 // single pass without hashing or codec competition.
 func (e *CompactPrimaryTypedIngestEncoder) encodePureBoolStream(col *TypedIngestColumn, rowStart, rowCount int) compactStreamEncoding {
-	bools := col.Bools
+	bools := col.Bools[rowStart : rowStart+rowCount]
 	hasNulls := col.hasNullInRange(rowStart, rowCount)
 	var seen [3]bool // 0=false, 1=null, 2=true (exact ASCII sort order!)
-	for i := range rowCount {
-		r := rowStart + i
-		if hasNulls && col.IsNull(r) {
-			seen[1] = true
-		} else if bools[r] {
-			seen[2] = true
-		} else {
-			seen[0] = true
+	if !hasNulls {
+		for _, v := range bools {
+			if v {
+				seen[2] = true
+			} else {
+				seen[0] = true
+			}
+			if seen[0] && seen[2] {
+				break
+			}
+		}
+	} else {
+		for i := range rowCount {
+			r := rowStart + i
+			if col.IsNull(r) {
+				seen[1] = true
+			} else if bools[i] {
+				seen[2] = true
+			} else {
+				seen[0] = true
+			}
+			if seen[0] && seen[1] && seen[2] {
+				break
+			}
 		}
 	}
 	var dictMap [3]uint8
@@ -461,27 +490,65 @@ func (e *CompactPrimaryTypedIngestEncoder) encodePureBoolStream(col *TypedIngest
 	data := slices.Grow(e.stream.data[0][:0], dataBytes)[:dataBytes]
 	clear(data)
 	if width == 1 {
-		for i := range rowCount {
-			r := rowStart + i
-			var code uint8
-			if hasNulls && col.IsNull(r) {
-				code = dictMap[1]
-			} else if bools[r] {
-				code = dictMap[2]
-			} else {
-				code = dictMap[0]
+		if !hasNulls {
+			// Standard false=0, true=1 case: pack 8 bools per byte.
+			i := 0
+			for ; i+8 <= rowCount; i += 8 {
+				var b byte
+				if bools[i] {
+					b |= 1 << 0
+				}
+				if bools[i+1] {
+					b |= 1 << 1
+				}
+				if bools[i+2] {
+					b |= 1 << 2
+				}
+				if bools[i+3] {
+					b |= 1 << 3
+				}
+				if bools[i+4] {
+					b |= 1 << 4
+				}
+				if bools[i+5] {
+					b |= 1 << 5
+				}
+				if bools[i+6] {
+					b |= 1 << 6
+				}
+				if bools[i+7] {
+					b |= 1 << 7
+				}
+				data[i>>3] = b
 			}
-			if code != 0 {
-				data[i>>3] |= byte(1) << (uint(i) & 7)
+			for ; i < rowCount; i++ {
+				if bools[i] {
+					data[i>>3] |= byte(1) << (uint(i) & 7)
+				}
+			}
+		} else {
+			for i := range rowCount {
+				r := rowStart + i
+				var code uint8
+				if col.IsNull(r) {
+					code = dictMap[1]
+				} else if bools[i] {
+					code = dictMap[2]
+				} else {
+					code = dictMap[0]
+				}
+				if code != 0 {
+					data[i>>3] |= byte(1) << (uint(i) & 7)
+				}
 			}
 		}
 	} else {
 		for i := range rowCount {
 			r := rowStart + i
 			var code byte
-			if hasNulls && col.IsNull(r) {
+			if col.IsNull(r) {
 				code = dictMap[1]
-			} else if bools[r] {
+			} else if bools[i] {
 				code = dictMap[2]
 			} else {
 				code = dictMap[0]
@@ -538,9 +605,10 @@ func (e *CompactPrimaryTypedIngestEncoder) formatColumnWindow(
 	}
 
 	arena := e.colArena[:0]
-	// Pass 1: append tokens into contiguous arena, recording end offsets in
-	// e.intBuf so slice growth never invalidates earlier byte slices.
-	e.intBuf = slices.Grow(e.intBuf[:0], rowCount*2)[:rowCount*2]
+	// Pass 1: append tokens into contiguous arena, packing (start<<32)|end into
+	// a single int64 slot per row (-1 for null) to halve scratch cache footprint
+	// and keep slice growth from invalidating earlier byte slices.
+	e.intBuf = slices.Grow(e.intBuf[:0], rowCount)[:rowCount]
 	spans := e.intBuf
 	switch col.Kind {
 	case TypedIngestInt64:
@@ -548,20 +616,19 @@ func (e *CompactPrimaryTypedIngestEncoder) formatColumnWindow(
 		for i := range rowCount {
 			r := rowStart + i
 			if hasNulls && col.IsNull(r) {
-				spans[i*2] = -1
+				spans[i] = -1
 				continue
 			}
 			s := len(arena)
 			arena = strconv.AppendInt(arena, ints[r], 10)
-			spans[i*2] = int64(s)
-			spans[i*2+1] = int64(len(arena))
+			spans[i] = int64(uint64(uint32(s))<<32 | uint64(uint32(len(arena))))
 		}
 	case TypedIngestFloat64:
 		floats := col.Floats
 		for i := range rowCount {
 			r := rowStart + i
 			if hasNulls && col.IsNull(r) {
-				spans[i*2] = -1
+				spans[i] = -1
 				continue
 			}
 			v := floats[r]
@@ -577,8 +644,7 @@ func (e *CompactPrimaryTypedIngestEncoder) formatColumnWindow(
 				encoded = pginput.AppendFloat8(arena, v)
 			}
 			arena = encoded
-			spans[i*2] = int64(s)
-			spans[i*2+1] = int64(len(arena))
+			spans[i] = int64(uint64(uint32(s))<<32 | uint64(uint32(len(arena))))
 		}
 	case TypedIngestBytes:
 		data := col.Data
@@ -586,25 +652,24 @@ func (e *CompactPrimaryTypedIngestEncoder) formatColumnWindow(
 		for i := range rowCount {
 			r := rowStart + i
 			if hasNulls && col.IsNull(r) {
-				spans[i*2] = -1
+				spans[i] = -1
 				continue
 			}
 			s := len(arena)
 			arena = vibejson.AppendStringHTML(arena, byteview.String(data[offs[r]:offs[r+1]]))
-			spans[i*2] = int64(s)
-			spans[i*2+1] = int64(len(arena))
+			spans[i] = int64(uint64(uint32(s))<<32 | uint64(uint32(len(arena))))
 		}
 	default:
 		return nil, fmt.Errorf("%w: unknown typed ingest column kind", ErrInvalidWrite)
 	}
 	e.colArena = arena
 	for i := range rowCount {
-		s := spans[i*2]
-		if s < 0 {
+		packed := spans[i]
+		if packed < 0 {
 			vals[i] = typedNullBytes
 			continue
 		}
-		vals[i] = arena[s:spans[i*2+1]]
+		vals[i] = arena[uint32(uint64(packed)>>32):uint32(packed)]
 	}
 	return vals, nil
 }

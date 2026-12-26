@@ -51,10 +51,18 @@ func inplaceKeyHash(key []byte) uint64 {
 		prime64  = uint64(1099511628211)
 	)
 	h := offset64
-	for _, b := range key {
-		h ^= uint64(b)
+	i := 0
+	for ; i+8 <= len(key); i += 8 {
+		h ^= binary.LittleEndian.Uint64(key[i:])
 		h *= prime64
 	}
+	for ; i < len(key); i++ {
+		h ^= uint64(key[i])
+		h *= prime64
+	}
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
 	return h
 }
 
@@ -109,23 +117,63 @@ func TryPatchCompactLeafInPlace(
 	var writeStack [64]inplaceColumnWrite
 	writes := writeStack[:0]
 	var valueBuf [256]byte
+	var shapeCache [inplaceCacheMaxShapes]inplaceShapeCache
+	var dup *inplaceDupScratch
+	var poolWrites []inplaceColumnWrite
+	// Changes are strictly ascending by key; keep a monotonic rank cursor so
+	// subsequent FindKey lookups avoid rescanning [0, minRank).
+	minRank := 0
 	for i := range changes {
 		change := &changes[i]
 		if change.Remove || change.Value.IsOverflow() ||
 			len(change.Key) == 0 || len(change.Value.Inline) == 0 {
+			if dup != nil {
+				dup.writes = poolWrites[:0]
+				inplaceDupPool.Put(dup)
+			}
 			return nil, 0, false, nil
 		}
 		if i != 0 && bytes.Compare(changes[i-1].Key, change.Key) >= 0 {
+			if dup != nil {
+				dup.writes = poolWrites[:0]
+				inplaceDupPool.Put(dup)
+			}
 			return nil, 0, false, nil
+		}
+		if dup == nil && len(writes)+inplaceCacheMaxHoles > cap(writes) && len(changes) > 8 {
+			dup = inplaceDupPool.Get().(*inplaceDupScratch)
+			need := max(cap(dup.writes), len(writes)+max(len(changes)-i, 1)*4)
+			if cap(dup.writes) < need {
+				dup.writes = make([]inplaceColumnWrite, 0, need)
+			}
+			poolWrites = append(dup.writes[:0], writes...)
 		}
 		var ok bool
 		var err error
-		writes, ok, err = collectInplaceColumnWrites(
-			stripe, change.Key, change.Value.Inline, builder, writes, valueBuf[:0],
-		)
+		var nextMinRank int
+		if dup != nil {
+			poolWrites, nextMinRank, ok, err = collectInplaceColumnWritesCached(
+				stripe, change.Key, change.Value.Inline, builder, &shapeCache, minRank, poolWrites, valueBuf[:0],
+			)
+		} else {
+			writes, nextMinRank, ok, err = collectInplaceColumnWritesCached(
+				stripe, change.Key, change.Value.Inline, builder, &shapeCache, minRank, writes, valueBuf[:0],
+			)
+		}
 		if err != nil || !ok {
+			if dup != nil {
+				dup.writes = poolWrites[:0]
+				inplaceDupPool.Put(dup)
+			}
 			return nil, 0, false, err
 		}
+		minRank = nextMinRank
+	}
+	if dup != nil {
+		page, rows, ok, err = applyInplaceColumnWrites(dst, header.Generation, stripe, poolWrites)
+		dup.writes = poolWrites[:0]
+		inplaceDupPool.Put(dup)
+		return page, rows, ok, err
 	}
 	return applyInplaceColumnWrites(dst, header.Generation, stripe, writes)
 }
@@ -141,17 +189,21 @@ const (
 )
 
 type inplaceHoleMeta struct {
-	stream  compactStreamView
-	dataOff int
-	isRef   bool
-	ok      bool
+	stream   compactStreamView
+	dataOff  int
+	refHole  int16
+	isRef    bool
+	isVCCDep bool
+	ok       bool
 }
 
 type inplaceShapeCache struct {
 	loaded   bool
 	valid    bool
+	hasVCC1  bool
 	rows     int
 	numHoles int
+	template compactPrimaryTemplateView
 	holes    [inplaceCacheMaxHoles]inplaceHoleMeta
 }
 
@@ -175,6 +227,8 @@ func loadInplaceShapeCache(stripe *CompactPrimaryStripeView, shape int, out *inp
 	streamBaseOff := stripe.shapeStart + shapeOff + compactPrimaryShapeHeader + templateBytes
 	payloadLen := len(stripe.payload)
 	hasVCC1Flag := stripe.payload[11]&compactPrimaryHasVCC1 != 0
+	out.hasVCC1 = hasVCC1Flag
+	out.template = entry.template
 	var refUsedMask uint16
 	streamRaw := entry.streamRaw
 	holeStreamOff := 0
@@ -183,7 +237,9 @@ func loadInplaceShapeCache(stripe *CompactPrimaryStripeView, shape int, out *inp
 		if !adm || !st.matchesShapeRows(entry.rows, stripe.rows) {
 			return false
 		}
-		if hasVCC1Flag && (st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD) {
+		refHole := int16(-1)
+		isDep := st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD
+		if hasVCC1Flag && isDep {
 			minHdr := vccCrossDeltaHdrBytes
 			if st.kind == compactStreamCrossFD {
 				minHdr = vccCrossFDHdrBytes
@@ -191,20 +247,22 @@ func loadInplaceShapeCache(stripe *CompactPrimaryStripeView, shape int, out *inp
 			if len(st.data) < minHdr {
 				return false
 			}
-			refHole := int(binary.LittleEndian.Uint16(st.data[0:]))
-			if refHole >= h || refHole >= vccMaxRefHoles {
+			rh := int(binary.LittleEndian.Uint16(st.data[0:]))
+			if rh >= h || rh >= vccMaxRefHoles {
 				return false
 			}
-			refUsedMask |= 1 << uint(refHole)
+			refHole = int16(rh)
+			refUsedMask |= 1 << uint(rh)
 		}
 		dataOff := streamBaseOff + holeStreamOff +
 			compactStreamHeader + 2*st.dictCount + len(st.dictData)
-		ok := dataOff >= 0 && dataOff+len(st.data) <= payloadLen &&
-			st.kind != compactStreamCrossDelta && st.kind != compactStreamCrossFD
+		ok := dataOff >= 0 && dataOff+len(st.data) <= payloadLen && !isDep
 		out.holes[h] = inplaceHoleMeta{
-			stream:  st,
-			dataOff: dataOff,
-			ok:      ok,
+			stream:   st,
+			dataOff:  dataOff,
+			refHole:  refHole,
+			isVCCDep: isDep,
+			ok:       ok,
 		}
 		streamRaw = streamRaw[st.encoded:]
 		holeStreamOff += st.encoded
@@ -220,6 +278,34 @@ func loadInplaceShapeCache(stripe *CompactPrimaryStripeView, shape int, out *inp
 	out.numHoles = entry.template.holes
 	out.valid = true
 	return true
+}
+
+// findCompactKeyFrom locates key in [minRank, stripe.rows) when minRank > 0
+// and falls back cleanly to stripe.FindKey when keys are unsorted.
+func findCompactKeyFrom(stripe *CompactPrimaryStripeView, key []byte, minRank int) (int, bool) {
+	if minRank <= 0 || stripe.key.kind == compactStreamFront || stripe.key.kind == compactStreamPrefixInt ||
+		stripe.key.kind == compactStreamAlphabet || stripe.key.kind == compactStreamDelta || stripe.key.kind == compactStreamDeltaPack {
+		return stripe.FindKey(key)
+	}
+	var scratch [CommonPrimaryLeafMaxKeyBytes]byte
+	lo, hi := minRank, stripe.rows
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		candidate, ok := stripe.key.appendValue(scratch[:0], mid)
+		if !ok {
+			return 0, false
+		}
+		if bytes.Compare(candidate, key) < 0 {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo >= stripe.rows {
+		return 0, false
+	}
+	candidate, ok := stripe.key.appendValue(scratch[:0], lo)
+	return lo, ok && bytes.Equal(candidate, key)
 }
 
 func collectInplaceScalarPatchWrite(
@@ -298,18 +384,22 @@ func TryPatchCompactLeafInPlaceReplacements(
 	var valueBuf [256]byte
 	var shapeCache [inplaceCacheMaxShapes]inplaceShapeCache
 	var dup *inplaceDupScratch
+	var poolWrites []inplaceColumnWrite
 	if len(replacements) > 32 {
 		dup = inplaceDupPool.Get().(*inplaceDupScratch)
 		dup.reset(len(replacements) * 2)
 		if cap(dup.writes) < len(replacements) {
 			dup.writes = make([]inplaceColumnWrite, 0, len(replacements))
 		}
-		writes = dup.writes[:0]
+		poolWrites = dup.writes[:0]
 		defer inplaceDupPool.Put(dup)
 	}
 	for i := range replacements {
 		rep := &replacements[i]
 		if len(rep.Key) == 0 || len(rep.Value) == 0 || !rep.Stamp.IsZero() {
+			if dup != nil {
+				dup.writes = poolWrites[:0]
+			}
 			return nil, 0, false, nil
 		}
 		if dup == nil {
@@ -324,6 +414,7 @@ func TryPatchCompactLeafInPlaceReplacements(
 			for dup.epochs[slot] == dup.epoch {
 				prev := dup.slots[slot] - 1
 				if bytes.Equal(replacements[prev].Key, rep.Key) {
+					dup.writes = poolWrites[:0]
 					return nil, 0, false, nil
 				}
 				slot = (slot + 1) & mask
@@ -335,24 +426,188 @@ func TryPatchCompactLeafInPlaceReplacements(
 		var err error
 		if rep.ScalarPatch.valid() {
 			var handled bool
-			writes, handled, ok = collectInplaceScalarPatchWrite(
-				stripe, rep.Key, rep.Value, rep.ScalarPatch, &shapeCache, writes, valueBuf[:0],
-			)
+			if dup != nil {
+				poolWrites, handled, ok = collectInplaceScalarPatchWrite(
+					stripe, rep.Key, rep.Value, rep.ScalarPatch, &shapeCache, poolWrites, valueBuf[:0],
+				)
+			} else {
+				writes, handled, ok = collectInplaceScalarPatchWrite(
+					stripe, rep.Key, rep.Value, rep.ScalarPatch, &shapeCache, writes, valueBuf[:0],
+				)
+			}
 			if handled {
 				if !ok {
+					if dup != nil {
+						dup.writes = poolWrites[:0]
+					}
 					return nil, 0, false, nil
 				}
 				continue
 			}
 		}
-		writes, ok, err = collectInplaceColumnWrites(
-			stripe, rep.Key, rep.Value, builder, writes, valueBuf[:0],
-		)
+		if dup != nil {
+			poolWrites, _, ok, err = collectInplaceColumnWritesCached(
+				stripe, rep.Key, rep.Value, builder, &shapeCache, 0, poolWrites, valueBuf[:0],
+			)
+		} else {
+			writes, _, ok, err = collectInplaceColumnWritesCached(
+				stripe, rep.Key, rep.Value, builder, &shapeCache, 0, writes, valueBuf[:0],
+			)
+		}
 		if err != nil || !ok {
+			if dup != nil {
+				dup.writes = poolWrites[:0]
+			}
 			return nil, 0, false, err
 		}
 	}
+	if dup != nil {
+		page, rows, ok, err = applyInplaceColumnWrites(dst, header.Generation, stripe, poolWrites)
+		dup.writes = poolWrites[:0]
+		return page, rows, ok, err
+	}
 	return applyInplaceColumnWrites(dst, header.Generation, stripe, writes)
+}
+
+func collectInplaceColumnWritesCached(
+	stripe *CompactPrimaryStripeView,
+	key, value []byte,
+	builder *UnifiedPrimaryLeafBuilder,
+	cache *[inplaceCacheMaxShapes]inplaceShapeCache,
+	minRank int,
+	writes []inplaceColumnWrite,
+	valueBuf []byte,
+) ([]inplaceColumnWrite, int, bool, error) {
+	rank, found := findCompactKeyFrom(stripe, key, minRank)
+	if !found || stripe.IsOverflow(rank) {
+		return writes, minRank, false, nil
+	}
+	shape := stripe.rowShape(rank)
+	ordinal := stripe.shapeOrdinal(rank, shape)
+	if shape < 0 || shape >= inplaceCacheMaxShapes {
+		out, ok, err := collectInplaceColumnWritesAt(stripe, rank, shape, ordinal, value, builder, writes, valueBuf)
+		return out, rank + 1, ok, err
+	}
+	sc := &cache[shape]
+	if !loadInplaceShapeCache(stripe, shape, sc) || ordinal < 0 || ordinal >= sc.rows {
+		return writes, rank + 1, false, nil
+	}
+	canonical, canonOK, canonErr := builder.canonicalSpanIndex(value)
+	if canonErr != nil {
+		return writes, rank + 1, false, canonErr
+	}
+	if !canonOK {
+		return writes, rank + 1, false, nil
+	}
+	spans := canonical.spans
+	if len(spans) != sc.numHoles {
+		return writes, rank + 1, false, nil
+	}
+	var refInt [vccMaxRefHoles]int64
+	var refDict [vccMaxRefHoles]uint32
+	var refIntMask, refDictMask uint16
+	previousCanonical, previousStatic := uint32(0), uint32(0)
+	tpl := &sc.template
+	hasVCC1Flag := sc.hasVCC1
+	for hole := 0; hole < sc.numHoles; hole++ {
+		staticEnd := binary.LittleEndian.Uint32(tpl.ends[hole*4:])
+		span := spans[hole]
+		if staticEnd < previousStatic || span.Start < previousCanonical ||
+			span.End < span.Start || int(staticEnd) > len(tpl.static) ||
+			int(span.End) > len(canonical.canonical) ||
+			!bytes.Equal(
+				tpl.static[previousStatic:staticEnd],
+				canonical.canonical[previousCanonical:span.Start],
+			) {
+			return writes, rank + 1, false, nil
+		}
+		hm := &sc.holes[hole]
+		stream := &hm.stream
+		coord := stream.shapeCoordinate(rank, ordinal)
+		newValue := canonical.canonical[span.Start:span.End]
+		if hm.isRef {
+			switch stream.kind {
+			case compactStreamFOR, compactStreamDelta, compactStreamDeltaPack, compactStreamDate:
+				rv, ok := stream.vccIntAt(coord)
+				if !ok {
+					return writes, rank + 1, false, nil
+				}
+				refInt[hole] = rv
+				refIntMask |= 1 << uint(hole)
+			case compactStreamDictionary:
+				rid, ok := stream.vccDictIDAt(coord)
+				if !ok {
+					return writes, rank + 1, false, nil
+				}
+				refDict[hole] = rid
+				refDictMask |= 1 << uint(hole)
+			default:
+				return writes, rank + 1, false, nil
+			}
+		}
+		var w inplaceColumnWrite
+		var needsWrite, canPatch bool
+		if hm.isVCCDep {
+			if !hasVCC1Flag || hm.refHole < 0 {
+				return writes, rank + 1, false, nil
+			}
+			rh := int(hm.refHole)
+			switch stream.kind {
+			case compactStreamCrossDelta:
+				if refIntMask&(1<<uint(rh)) == 0 {
+					return writes, rank + 1, false, nil
+				}
+				oldVal, ok := stream.appendCrossDeltaAt(valueBuf[:0], coord, refInt[rh])
+				if !ok || !bytes.Equal(oldVal, newValue) {
+					return writes, rank + 1, false, nil
+				}
+				canPatch = true
+			case compactStreamCrossFD:
+				if refDictMask&(1<<uint(rh)) == 0 {
+					return writes, rank + 1, false, nil
+				}
+				bID, ok := stream.crossFDIDAt(coord, refDict[rh])
+				if !ok {
+					return writes, rank + 1, false, nil
+				}
+				oldEntry, ok := stream.dictionaryEntry(bID)
+				if !ok || !bytes.Equal(oldEntry, newValue) {
+					return writes, rank + 1, false, nil
+				}
+				canPatch = true
+			default:
+				return writes, rank + 1, false, nil
+			}
+		} else {
+			if !hm.ok {
+				return writes, rank + 1, false, nil
+			}
+			w, needsWrite, canPatch = computeInplaceColumnWrite(
+				stream, hm.dataOff, coord, newValue, valueBuf[:0],
+			)
+		}
+		if !canPatch {
+			return writes, rank + 1, false, nil
+		}
+		if needsWrite {
+			if hm.isRef {
+				return writes, rank + 1, false, nil
+			}
+			writes = append(writes, w)
+		}
+		previousCanonical = span.End
+		previousStatic = staticEnd
+	}
+	lastStatic := binary.LittleEndian.Uint32(tpl.ends[sc.numHoles*4:])
+	if lastStatic < previousStatic || int(lastStatic) != len(tpl.static) ||
+		int(previousCanonical) > len(canonical.canonical) ||
+		!bytes.Equal(
+			tpl.static[previousStatic:lastStatic],
+			canonical.canonical[previousCanonical:],
+		) {
+		return writes, rank + 1, false, nil
+	}
+	return writes, rank + 1, true, nil
 }
 
 func collectInplaceColumnWrites(
@@ -362,13 +617,24 @@ func collectInplaceColumnWrites(
 	writes []inplaceColumnWrite,
 	valueBuf []byte,
 ) ([]inplaceColumnWrite, bool, error) {
-	payloadLen := len(stripe.payload)
 	rank, found := stripe.FindKey(key)
 	if !found || stripe.IsOverflow(rank) {
 		return writes, false, nil
 	}
 	shape := stripe.rowShape(rank)
 	ordinal := stripe.shapeOrdinal(rank, shape)
+	return collectInplaceColumnWritesAt(stripe, rank, shape, ordinal, value, builder, writes, valueBuf)
+}
+
+func collectInplaceColumnWritesAt(
+	stripe *CompactPrimaryStripeView,
+	rank, shape, ordinal int,
+	value []byte,
+	builder *UnifiedPrimaryLeafBuilder,
+	writes []inplaceColumnWrite,
+	valueBuf []byte,
+) ([]inplaceColumnWrite, bool, error) {
+	payloadLen := len(stripe.payload)
 	entry, entryOK := stripe.shapeEntry(shape)
 	if !entryOK || ordinal < 0 || ordinal >= entry.rows {
 		return writes, false, nil
@@ -652,6 +918,40 @@ func compactOverwriteBits(dst []byte, bit, width int, value uint64) {
 	}
 	byteAt := bit >> 3
 	shift := uint(bit & 7)
+	n := len(dst)
+	if byteAt+8 <= n && int(shift)+width <= 64 {
+		var mask uint64
+		if width == 64 {
+			mask = ^uint64(0)
+		} else {
+			mask = ((uint64(1) << uint(width)) - 1) << shift
+		}
+		v := (binary.LittleEndian.Uint64(dst[byteAt:]) &^ mask) | ((value << shift) & mask)
+		binary.LittleEndian.PutUint64(dst[byteAt:], v)
+		return
+	}
+	if byteAt+4 <= n && int(shift)+width <= 32 {
+		var mask uint32
+		if width == 32 {
+			mask = ^uint32(0)
+		} else {
+			mask = ((uint32(1) << uint(width)) - 1) << shift
+		}
+		v := (binary.LittleEndian.Uint32(dst[byteAt:]) &^ mask) | ((uint32(value) << shift) & mask)
+		binary.LittleEndian.PutUint32(dst[byteAt:], v)
+		return
+	}
+	if byteAt+2 <= n && int(shift)+width <= 16 {
+		mask := uint16(((uint32(1) << uint(width)) - 1) << shift)
+		v := (binary.LittleEndian.Uint16(dst[byteAt:]) &^ mask) | ((uint16(value) << shift) & mask)
+		binary.LittleEndian.PutUint16(dst[byteAt:], v)
+		return
+	}
+	if byteAt < n && int(shift)+width <= 8 {
+		mask := byte(((uint16(1) << uint(width)) - 1) << shift)
+		dst[byteAt] = (dst[byteAt] &^ mask) | ((byte(value) << shift) & mask)
+		return
+	}
 	val := value
 	rem := width
 	for rem > 0 {
