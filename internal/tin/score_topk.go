@@ -233,28 +233,67 @@ func (ix *Index) scoreSealedTopK(qsc *queryScratch, s *sealedPostings, idfV, avg
 			rows = w
 		}
 		dl = extendN(dl[:0], rows)
-		for k, id := range ids {
-			key := uint32(uint64(id) >> 32)
-			slot := uint64(id) & 0xffffffff
-			if lok && key == lkey {
-				if d := slot - lbase; d < uint64(len(larr)) {
-					dl[k] = float64(larr[d])
-					continue
+		if lok && rows > 0 &&
+			uint32(uint64(ids[0])>>32) == lkey &&
+			uint32(uint64(ids[rows-1])>>32) == lkey {
+			s0 := (uint64(ids[0]) & 0xffffffff) - lbase
+			s1 := (uint64(ids[rows-1]) & 0xffffffff) - lbase
+			if s0 < uint64(len(larr)) && s1 < uint64(len(larr)) {
+				for k := 0; k < rows; k++ {
+					dl[k] = float64(larr[(uint64(ids[k])&0xffffffff)-lbase])
+				}
+			} else {
+				for k, id := range ids {
+					key := uint32(uint64(id) >> 32)
+					slot := uint64(id) & 0xffffffff
+					if key == lkey {
+						if d := slot - lbase; d < uint64(len(larr)) {
+							dl[k] = float64(larr[d])
+							continue
+						}
+					}
+					dl[k] = float64(qsc.docLength(ix, id))
+					lok = qsc.lenCacheOK
+					lkey = qsc.lenCacheKey
+					larr = qsc.lenCacheArr
+					lbase = qsc.lenCacheBase
 				}
 			}
-			dl[k] = float64(qsc.docLength(ix, id))
-			lok = qsc.lenCacheOK
-			lkey = qsc.lenCacheKey
-			larr = qsc.lenCacheArr
-			lbase = qsc.lenCacheBase
+		} else {
+			for k, id := range ids {
+				key := uint32(uint64(id) >> 32)
+				slot := uint64(id) & 0xffffffff
+				if lok && key == lkey {
+					if d := slot - lbase; d < uint64(len(larr)) {
+						dl[k] = float64(larr[d])
+						continue
+					}
+				}
+				dl[k] = float64(qsc.docLength(ix, id))
+				lok = qsc.lenCacheOK
+				lkey = qsc.lenCacheKey
+				larr = qsc.lenCacheArr
+				lbase = qsc.lenCacheBase
+			}
 		}
 		sc = bm25Scores(idfV, avg, boost, tf, dl, sc[:0])
-		for i, id := range ids {
-			// heapPush re-checks this first; skipping the call for
-			// rejected rows keeps the hot loop call-free.
-			c := Scored{Doc: id, Score: sc[i]}
-			if len(h) < topK || worseScored(h[0], c) {
-				h = heapPush(h, topK, c)
+		if len(h) < topK {
+			for i, id := range ids {
+				c := Scored{Doc: id, Score: sc[i]}
+				if len(h) < topK || c.Score > h[0].Score || (c.Score == h[0].Score && c.Doc < h[0].Doc) {
+					h = heapPush(h, topK, c)
+				}
+			}
+		} else {
+			thresh := h[0].Score
+			threshDoc := h[0].Doc
+			for i, id := range ids {
+				sv := sc[i]
+				if sv > thresh || (sv == thresh && id < threshDoc) {
+					h = heapPush(h, topK, Scored{Doc: id, Score: sv})
+					thresh = h[0].Score
+					threshDoc = h[0].Doc
+				}
 			}
 		}
 	}

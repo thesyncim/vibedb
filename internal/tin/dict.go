@@ -80,7 +80,8 @@ func (ix *Index) orderVocabulary() {
 // spellOf folds raw (unescaped) term text to its first token's spelling,
 // reporting the token count exactly like FoldTerm.
 func spellOf(raw string) (spell []byte, n int) {
-	var buf []byte
+	var stack [64]byte
+	buf := stack[:0]
 	var first []byte
 	scanStringRec(raw, &buf, func(_ uint64, _ uint32, spelling []byte) {
 		if n == 0 {
@@ -93,25 +94,32 @@ func spellOf(raw string) (spell []byte, n int) {
 
 // foldPattern folds an (already unescaped) wildcard, fuzzy, or regex pattern
 // the way index spellings are folded, without tokenizing: every rune passes
-// through, so `*`, `?`, and regex metacharacters survive.
+// through, so `*`, `?`, and regex metacharacters survive. Pure ASCII inputs
+// with no uppercase letters return pat directly with zero allocations.
 func foldPattern(pat string) string {
-	var out []byte
-	for _, r := range pat {
-		switch {
-		case r < utf8.RuneSelf:
-			b := byte(r)
-			out = append(out, foldByte(b))
-		case r < 256:
-			if f := latinFold[byte(r)]; f != 0 {
-				out = append(out, f)
-			} else {
-				out = append(out, string(r)...)
+	for i := 0; i < len(pat); i++ {
+		c := pat[i]
+		if c >= utf8.RuneSelf || (c >= 'A' && c <= 'Z') {
+			out := make([]byte, 0, len(pat))
+			out = append(out, pat[:i]...)
+			for _, r := range pat[i:] {
+				switch {
+				case r < utf8.RuneSelf:
+					out = append(out, foldByte(byte(r)))
+				case r < 256:
+					if f := latinFold[byte(r)]; f != 0 {
+						out = append(out, f)
+					} else {
+						out = utf8.AppendRune(out, r)
+					}
+				default:
+					out = utf8.AppendRune(out, unicode.ToLower(r))
+				}
 			}
-		default:
-			out = append(out, string(unicode.ToLower(r))...)
+			return string(out)
 		}
 	}
-	return string(out)
+	return pat
 }
 
 // MaxPatternExpansionTerms caps the number of distinct vocabulary terms a

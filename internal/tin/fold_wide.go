@@ -11,15 +11,15 @@ import (
 // each; they are never rebuilt per iteration.
 var (
 	foldWideA     = archsimd.BroadcastUint8x16('A')
-	foldWideZ     = archsimd.BroadcastUint8x16('Z')
+	foldWide25    = archsimd.BroadcastUint8x16('Z' - 'A')
 	foldWideDelta = archsimd.BroadcastUint8x16('a' - 'A')
 )
 
 // foldASCIIWide folds 32 bytes per iteration (2x unrolled 128-bit Uint8x16
-// chains) with byte-compare, mask, and add — all fixed 128-bit ops, so the one
-// spelling serves NEON and AVX2 with double ILP. Unsigned comparison keeps
-// bytes >= 0x80 out of the [A,Z] range by value, which is exactly the
-// passthrough the rune path requires. The tail stays 16-byte then scalar.
+// chains) using the unsigned wraparound range test (v - 'A') <= 25, saving
+// one vector compare/and per 16 bytes while serving NEON and AVX2 alike.
+// Unsigned arithmetic keeps bytes >= 0x80 out of [0, 25], preserving the
+// rune path passthrough. The tail stays 16-byte then scalar.
 func foldASCIIWide(dst []byte, src string) {
 	n := len(src)
 	if n == 0 {
@@ -36,15 +36,15 @@ func foldASCIIWide(dst []byte, src string) {
 	for ; i+32 <= n; i += 32 {
 		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(base, uintptr(i))))
 		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(base, uintptr(i+16))))
-		u0 := v0.GreaterEqual(foldWideA).And(v0.LessEqual(foldWideZ))
-		u1 := v1.GreaterEqual(foldWideA).And(v1.LessEqual(foldWideZ))
+		u0 := v0.Sub(foldWideA).LessEqual(foldWide25)
+		u1 := v1.Sub(foldWideA).LessEqual(foldWide25)
 		d := (*[32]uint8)(dst[i : i+32])
 		v0.Add(foldWideDelta.Masked(u0)).StoreArray((*[16]uint8)(d[0:16]))
 		v1.Add(foldWideDelta.Masked(u1)).StoreArray((*[16]uint8)(d[16:32]))
 	}
 	for ; i+16 <= n; i += 16 {
 		v := archsimd.LoadUint8x16Array((*[16]uint8)(unsafe.Add(base, uintptr(i))))
-		upper := v.GreaterEqual(foldWideA).And(v.LessEqual(foldWideZ))
+		upper := v.Sub(foldWideA).LessEqual(foldWide25)
 		folded := v.Add(foldWideDelta.Masked(upper))
 		folded.StoreArray((*[16]uint8)(dst[i : i+16]))
 	}
@@ -69,15 +69,15 @@ func foldASCIIWideBytes(dst, src []byte) {
 		s := (*[32]uint8)(src[i : i+32])
 		v0 := archsimd.LoadUint8x16Array((*[16]uint8)(s[0:16]))
 		v1 := archsimd.LoadUint8x16Array((*[16]uint8)(s[16:32]))
-		u0 := v0.GreaterEqual(foldWideA).And(v0.LessEqual(foldWideZ))
-		u1 := v1.GreaterEqual(foldWideA).And(v1.LessEqual(foldWideZ))
+		u0 := v0.Sub(foldWideA).LessEqual(foldWide25)
+		u1 := v1.Sub(foldWideA).LessEqual(foldWide25)
 		d := (*[32]uint8)(dst[i : i+32])
 		v0.Add(foldWideDelta.Masked(u0)).StoreArray((*[16]uint8)(d[0:16]))
 		v1.Add(foldWideDelta.Masked(u1)).StoreArray((*[16]uint8)(d[16:32]))
 	}
 	for ; i+16 <= n; i += 16 {
 		v := archsimd.LoadUint8x16Array((*[16]uint8)(src[i : i+16]))
-		upper := v.GreaterEqual(foldWideA).And(v.LessEqual(foldWideZ))
+		upper := v.Sub(foldWideA).LessEqual(foldWide25)
 		folded := v.Add(foldWideDelta.Masked(upper))
 		folded.StoreArray((*[16]uint8)(dst[i : i+16]))
 	}

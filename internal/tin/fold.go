@@ -35,11 +35,59 @@ func foldASCIIBytes(dst, src []byte) {
 	foldASCIIBytesImpl(dst, src)
 }
 
+const (
+	swarHiBits = uint64(0x8080808080808080)
+	swarSubA   = uint64(0x4141414141414141) // 'A'
+	swarSubZ1  = uint64(0x5B5B5B5B5B5B5B5B) // 'Z' + 1
+)
+
+// foldSWAR8 lowercases ASCII 'A'..'Z' across 8 bytes in parallel without
+// branches or unsafe. Setting bit 7 in every lane guarantees neither
+// subtraction borrows across byte boundaries; masking with &^ w keeps
+// bytes >= 0x80 untouched.
+func foldSWAR8(w uint64) uint64 {
+	a := w | swarHiBits
+	geA := (a - swarSubA) & swarHiBits
+	geZ1 := (a - swarSubZ1) & swarHiBits
+	return w | (((geA &^ geZ1) &^ w) >> 2)
+}
+
 // foldASCIIScalarBytes folds src into dst (which must have at least
-// len(src) bytes). Scalar tail of the wide kernel and the whole fold on
-// builds without one.
+// len(src) bytes). Uses pure-Go 8-byte SWAR (2x unrolled) on non-SIMD
+// builds and serves as the scalar fallback elsewhere.
 func foldASCIIScalarBytes(dst, src []byte) {
-	for i := 0; i < len(src); i++ {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	dst = dst[:n]
+	src = src[:n]
+	i := 0
+	for ; i+16 <= n; i += 16 {
+		s := src[i : i+16]
+		d := dst[i : i+16]
+		w0 := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+		w1 := uint64(s[8]) | uint64(s[9])<<8 | uint64(s[10])<<16 | uint64(s[11])<<24 |
+			uint64(s[12])<<32 | uint64(s[13])<<40 | uint64(s[14])<<48 | uint64(s[15])<<56
+		w0 = foldSWAR8(w0)
+		w1 = foldSWAR8(w1)
+		d[0], d[1], d[2], d[3] = byte(w0), byte(w0>>8), byte(w0>>16), byte(w0>>24)
+		d[4], d[5], d[6], d[7] = byte(w0>>32), byte(w0>>40), byte(w0>>48), byte(w0>>56)
+		d[8], d[9], d[10], d[11] = byte(w1), byte(w1>>8), byte(w1>>16), byte(w1>>24)
+		d[12], d[13], d[14], d[15] = byte(w1>>32), byte(w1>>40), byte(w1>>48), byte(w1>>56)
+	}
+	for ; i+8 <= n; i += 8 {
+		s := src[i : i+8]
+		d := dst[i : i+8]
+		w := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+		w = foldSWAR8(w)
+		d[0], d[1], d[2], d[3] = byte(w), byte(w>>8), byte(w>>16), byte(w>>24)
+		d[4], d[5], d[6], d[7] = byte(w>>32), byte(w>>40), byte(w>>48), byte(w>>56)
+	}
+	for ; i < n; i++ {
 		b := src[i]
 		if b >= 'A' && b <= 'Z' {
 			b += 'a' - 'A'
@@ -58,10 +106,40 @@ func foldByte(b byte) byte {
 }
 
 // foldASCIIScalar folds src into dst (which must have at least len(src)
-// bytes). It is the scalar tail of the vector kernel and the whole fold on
-// builds without one.
+// bytes). Uses pure-Go 8-byte SWAR (2x unrolled) on non-SIMD builds and
+// serves as the scalar fallback elsewhere.
 func foldASCIIScalar(dst []byte, src string) {
-	for i := 0; i < len(src); i++ {
+	n := len(src)
+	if n == 0 {
+		return
+	}
+	_ = dst[n-1]
+	dst = dst[:n]
+	i := 0
+	for ; i+16 <= n; i += 16 {
+		s := src[i : i+16]
+		d := dst[i : i+16]
+		w0 := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+		w1 := uint64(s[8]) | uint64(s[9])<<8 | uint64(s[10])<<16 | uint64(s[11])<<24 |
+			uint64(s[12])<<32 | uint64(s[13])<<40 | uint64(s[14])<<48 | uint64(s[15])<<56
+		w0 = foldSWAR8(w0)
+		w1 = foldSWAR8(w1)
+		d[0], d[1], d[2], d[3] = byte(w0), byte(w0>>8), byte(w0>>16), byte(w0>>24)
+		d[4], d[5], d[6], d[7] = byte(w0>>32), byte(w0>>40), byte(w0>>48), byte(w0>>56)
+		d[8], d[9], d[10], d[11] = byte(w1), byte(w1>>8), byte(w1>>16), byte(w1>>24)
+		d[12], d[13], d[14], d[15] = byte(w1>>32), byte(w1>>40), byte(w1>>48), byte(w1>>56)
+	}
+	for ; i+8 <= n; i += 8 {
+		s := src[i : i+8]
+		d := dst[i : i+8]
+		w := uint64(s[0]) | uint64(s[1])<<8 | uint64(s[2])<<16 | uint64(s[3])<<24 |
+			uint64(s[4])<<32 | uint64(s[5])<<40 | uint64(s[6])<<48 | uint64(s[7])<<56
+		w = foldSWAR8(w)
+		d[0], d[1], d[2], d[3] = byte(w), byte(w>>8), byte(w>>16), byte(w>>24)
+		d[4], d[5], d[6], d[7] = byte(w>>32), byte(w>>40), byte(w>>48), byte(w>>56)
+	}
+	for ; i < n; i++ {
 		b := src[i]
 		if b >= 'A' && b <= 'Z' {
 			b += 'a' - 'A'

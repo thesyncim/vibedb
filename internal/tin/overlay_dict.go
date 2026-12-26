@@ -33,7 +33,7 @@ func mergeTermSets(a, b []uint64) []uint64 {
 		return b
 	}
 	total := len(a) + len(b)
-	if total <= 64 {
+	if total <= 16 {
 		out := make([]uint64, 0, total)
 		for _, h := range a {
 			dup := false
@@ -58,6 +58,37 @@ func mergeTermSets(a, b []uint64) []uint64 {
 			if !dup {
 				out = append(out, h)
 			}
+		}
+		return out
+	}
+	if total <= 256 {
+		// Stack-allocated open-addressed set with bitset occupancy (zero map
+		// heap allocations, O(n) time, handles hash 0 cleanly).
+		var keys [512]uint64
+		var used [8]uint64
+		out := make([]uint64, 0, total)
+		insert := func(h uint64) {
+			idx := (h ^ (h >> 17) ^ (h >> 34)) & 511
+			for {
+				word := idx >> 6
+				bit := uint64(1) << (idx & 63)
+				if used[word]&bit == 0 {
+					used[word] |= bit
+					keys[idx] = h
+					out = append(out, h)
+					return
+				}
+				if keys[idx] == h {
+					return
+				}
+				idx = (idx + 1) & 511
+			}
+		}
+		for _, h := range a {
+			insert(h)
+		}
+		for _, h := range b {
+			insert(h)
 		}
 		return out
 	}

@@ -239,7 +239,7 @@ func unescapeWord(raw string) (unescaped string, sawWild bool, err error) {
 	if !strings.Contains(raw, "\\") {
 		return raw, strings.ContainsAny(raw, "*?"), nil
 	}
-	var sb []byte
+	sb := make([]byte, 0, len(raw))
 	for i := 0; i < len(raw); {
 		c := raw[i]
 		if c != '\\' {

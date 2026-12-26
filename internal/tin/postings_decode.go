@@ -20,7 +20,16 @@ func unpackBlock(words []uint32, off uint32, w uint8, n int, dst []uint32) {
 		return
 	}
 	if w == 0 {
-		clear(dst[:n])
+		_ = dst[n-1]
+		i := 0
+		for ; i+8 <= n; i += 8 {
+			d := dst[i : i+8]
+			d[0], d[1], d[2], d[3] = 0, 0, 0, 0
+			d[4], d[5], d[6], d[7] = 0, 0, 0, 0
+		}
+		for ; i < n; i++ {
+			dst[i] = 0
+		}
 		return
 	}
 	src := words[off:]
@@ -199,13 +208,34 @@ func unpackBlock(words []uint32, off uint32, w uint8, n int, dst []uint32) {
 			dst[i] = src[wi] & 0xFFFF
 		}
 		return
+	case 24:
+		unpackBlock24(src, n, dst)
+		return
 	case 32:
 		copy(dst[:n], src[:n])
 		return
 	}
 
-	// Widths 17..31: branchless 4x-unrolled 64-bit word-pair extraction.
+	// Widths 17..31 (except 24): branchless 4x-unrolled 64-bit word-pair extraction.
 	unpackBlockWide17to31(src, w, n, dst)
+}
+
+// unpackBlock24 unpacks 4 24-bit values per 3 uint32 words with constant shifts.
+func unpackBlock24(src []uint32, n int, dst []uint32) {
+	i, wi := 0, 0
+	for ; i+4 <= n; i += 4 {
+		s := src[wi : wi+3]
+		wi += 3
+		w0, w1, w2 := s[0], s[1], s[2]
+		d := dst[i : i+4]
+		d[0] = w0 & 0xFFFFFF
+		d[1] = (w0 >> 24) | ((w1 & 0xFFFF) << 8)
+		d[2] = (w1 >> 16) | ((w2 & 0xFF) << 16)
+		d[3] = w2 >> 8
+	}
+	if i < n {
+		unpackBlockTail(src, wi, 24, i, n, dst)
+	}
 }
 
 // unpackBlockTail finishes any remaining n-i values starting at word offset wi

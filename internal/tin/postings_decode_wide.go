@@ -48,6 +48,12 @@ func addOneU32(dst []uint32) {
 	addOneU32Scalar(dst)
 }
 
+var (
+	u32F64MagicHi   = archsimd.BroadcastUint32x4(0x43300000)
+	u32F64Bias      = archsimd.BroadcastFloat64x2(1 << 52)
+	u32F64BiasPlus1 = archsimd.BroadcastFloat64x2((1 << 52) - 1)
+)
+
 // u32ToF64Plus1Wide converts uint32 counts (stored as tf-1) to float64(x)+1
 // four per iteration using the exact IEEE-754 2^52 magic-constant interleave:
 //
@@ -59,8 +65,8 @@ func u32ToF64Plus1Wide(src []uint32, dst []float64) {
 	}
 	_ = dst[n-1]
 	dst = dst[:n]
-	magicHi := archsimd.BroadcastUint32x4(0x43300000)
-	bias := archsimd.BroadcastFloat64x2((1 << 52) - 1)
+	magicHi := u32F64MagicHi
+	bias := u32F64BiasPlus1
 	i := 0
 	for ; i+4 <= n; i += 4 {
 		v := archsimd.LoadUint32x4Array((*[4]uint32)(src[i : i+4]))
@@ -90,8 +96,8 @@ func u32ToF64Wide(src []uint32, dst []float64) {
 	}
 	_ = dst[n-1]
 	dst = dst[:n]
-	magicHi := archsimd.BroadcastUint32x4(0x43300000)
-	bias := archsimd.BroadcastFloat64x2(1 << 52)
+	magicHi := u32F64MagicHi
+	bias := u32F64Bias
 	i := 0
 	for ; i+4 <= n; i += 4 {
 		v := archsimd.LoadUint32x4Array((*[4]uint32)(src[i : i+4]))

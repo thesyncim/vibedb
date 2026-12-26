@@ -142,16 +142,61 @@ func scanStringSpans(text string, emit func(span tokenByteSpan)) {
 	flush()
 }
 
+// highlightTermSet avoids allocating a map for typical queries (<= 8 positive
+// terms stay inline on the stack).
+type highlightTermSet struct {
+	inline [8]uint64
+	n      int
+	m      map[uint64]struct{}
+}
+
+func (s *highlightTermSet) add(h uint64) {
+	if s.m != nil {
+		s.m[h] = struct{}{}
+		return
+	}
+	for i := 0; i < s.n; i++ {
+		if s.inline[i] == h {
+			return
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = h
+		s.n++
+		return
+	}
+	m := make(map[uint64]struct{}, len(s.inline)+4)
+	for i := 0; i < s.n; i++ {
+		m[s.inline[i]] = struct{}{}
+	}
+	m[h] = struct{}{}
+	s.m = m
+	s.n++
+}
+
+func (s *highlightTermSet) has(h uint64) bool {
+	if s.m != nil {
+		_, ok := s.m[h]
+		return ok
+	}
+	for i := 0; i < s.n; i++ {
+		if s.inline[i] == h {
+			return true
+		}
+	}
+	return false
+}
+
 // collectPositiveQueryTerms extracts positive matched term hashes (ignoring
 // negated right-hand branches of OpAndNot) and phrase sequences from q.
-func collectPositiveQueryTerms(q Query, terms map[uint64]struct{}) {
+func collectPositiveQueryTerms(q Query, terms *highlightTermSet) {
 	switch q.Op {
 	case OpTerm:
-		terms[q.Term] = struct{}{}
+		terms.add(q.Term)
 	case OpPhrase:
 		for _, slot := range q.Phrase {
 			for _, h := range slot.Alts {
-				terms[h] = struct{}{}
+				terms.add(h)
 			}
 		}
 	case OpAndNot:
@@ -165,15 +210,15 @@ func collectPositiveQueryTerms(q Query, terms map[uint64]struct{}) {
 	}
 }
 
-func matchedByteRanges(text string, q Query) []tokenByteSpan {
-	terms := make(map[uint64]struct{}, 8)
-	collectPositiveQueryTerms(q, terms)
-	if len(terms) == 0 {
-		return nil
+func matchedByteRanges(text string, q Query, dst []tokenByteSpan) []tokenByteSpan {
+	var terms highlightTermSet
+	collectPositiveQueryTerms(q, &terms)
+	if terms.n == 0 {
+		return dst
 	}
-	var hits []tokenByteSpan
+	hits := dst
 	scanStringSpans(text, func(sp tokenByteSpan) {
-		if _, ok := terms[sp.hash]; ok {
+		if terms.has(sp.hash) {
 			hits = append(hits, sp)
 		}
 	})
@@ -184,7 +229,8 @@ func matchedByteRanges(text string, q Query) []tokenByteSpan {
 // opts.OpenTag and opts.CloseTag, preserving original UTF-8 text and casing.
 func Highlight(text string, q Query, opts HighlightOptions) string {
 	opts = opts.withDefaults()
-	hits := matchedByteRanges(text, q)
+	var stackHits [64]tokenByteSpan
+	hits := matchedByteRanges(text, q, stackHits[:0])
 	if len(hits) == 0 {
 		return text
 	}
@@ -210,22 +256,25 @@ func Highlight(text string, q Query, opts HighlightOptions) string {
 // boundaries.
 func ExtractSnippets(text string, q Query, opts HighlightOptions) []Snippet {
 	opts = opts.withDefaults()
-	hits := matchedByteRanges(text, q)
+	var stackHits [64]tokenByteSpan
+	hits := matchedByteRanges(text, q, stackHits[:0])
 	if len(hits) == 0 {
 		return nil
 	}
 	type window struct {
-		start int
-		end   int
-		hits  []tokenByteSpan
+		start    int
+		end      int
+		hitStart int
+		hitEnd   int
 	}
-	var windows []window
-	for _, h := range hits {
+	var stackWins [16]window
+	windows := stackWins[:0]
+	for hi, h := range hits {
 		if len(windows) > 0 {
 			last := &windows[len(windows)-1]
 			if h.end-last.start <= opts.MaxBytes {
 				last.end = max(last.end, min(len(text), h.end+opts.ContextBytes))
-				last.hits = append(last.hits, h)
+				last.hitEnd = hi + 1
 				continue
 			}
 		}
@@ -238,15 +287,18 @@ func ExtractSnippets(text string, q Query, opts HighlightOptions) []Snippet {
 			}
 		}
 		windows = append(windows, window{
-			start: winStart,
-			end:   winEnd,
-			hits:  []tokenByteSpan{h},
+			start:    winStart,
+			end:      winEnd,
+			hitStart: hi,
+			hitEnd:   hi + 1,
 		})
 	}
 	// Rank windows by hit count descending, tie-breaking by earliest byte offset.
 	slices.SortStableFunc(windows, func(a, b window) int {
-		if len(a.hits) != len(b.hits) {
-			if len(a.hits) > len(b.hits) {
+		na := a.hitEnd - a.hitStart
+		nb := b.hitEnd - b.hitStart
+		if na != nb {
+			if na > nb {
 				return -1
 			}
 			return 1
@@ -272,14 +324,17 @@ func ExtractSnippets(text string, q Query, opts HighlightOptions) []Snippet {
 		}
 		return 0
 	})
+	tagBytes := len(opts.OpenTag) + len(opts.CloseTag)
 	out := make([]Snippet, 0, len(windows))
 	for _, w := range windows {
+		nHits := w.hitEnd - w.hitStart
 		var b strings.Builder
+		b.Grow((w.end - w.start) + nHits*tagBytes + 2*len(opts.Ellipsis))
 		if w.start > 0 {
 			b.WriteString(opts.Ellipsis)
 		}
 		cursor := w.start
-		for _, h := range w.hits {
+		for _, h := range hits[w.hitStart:w.hitEnd] {
 			if h.start < cursor || h.end > w.end {
 				continue
 			}
@@ -297,7 +352,7 @@ func ExtractSnippets(text string, q Query, opts HighlightOptions) []Snippet {
 			Text:      b.String(),
 			StartByte: w.start,
 			EndByte:   w.end,
-			MatchHits: len(w.hits),
+			MatchHits: nHits,
 		})
 	}
 	return out
