@@ -2,6 +2,7 @@
 package seglog
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/binary"
 	"errors"
@@ -153,7 +154,7 @@ func unmarshalSegmentHeader(b []byte) (segmentHeader, error) {
 		return segmentHeader{}, fmt.Errorf("%w: segment header", ErrCorrupt)
 	}
 	b = b[:segmentIdentityBytes]
-	if !validCRC(b) || string(b[:8]) != string(headerMagic[:]) || binary.LittleEndian.Uint16(b[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(b[10:12]) != segmentIdentityBytes {
+	if !validCRC(b) || !bytes.Equal(b[:8], headerMagic[:]) || binary.LittleEndian.Uint16(b[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(b[10:12]) != segmentIdentityBytes {
 		return segmentHeader{}, fmt.Errorf("%w: segment header", ErrCorrupt)
 	}
 	h := segmentHeader{ID: binary.LittleEndian.Uint64(b[16:24]), Generation: binary.LittleEndian.Uint64(b[24:32]), PreviousID: binary.LittleEndian.Uint64(b[32:40])}
@@ -196,7 +197,7 @@ func marshalSegmentFooter(f segmentFooter) []byte {
 }
 
 func unmarshalSegmentFooter(b []byte) (segmentFooter, error) {
-	if len(b) != segmentFooterBytes || !validCRC(b) || string(b[:8]) != string(footerMagic[:]) || binary.LittleEndian.Uint16(b[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(b[10:12]) != segmentFooterBytes {
+	if len(b) != segmentFooterBytes || !validCRC(b) || !bytes.Equal(b[:8], footerMagic[:]) || binary.LittleEndian.Uint16(b[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(b[10:12]) != segmentFooterBytes {
 		return segmentFooter{}, fmt.Errorf("%w: segment footer", ErrCorrupt)
 	}
 	f := segmentFooter{ID: binary.LittleEndian.Uint64(b[16:24]), Generation: binary.LittleEndian.Uint64(b[24:32]), Records: binary.LittleEndian.Uint64(b[32:40]), DataBytes: binary.LittleEndian.Uint64(b[40:48])}
@@ -266,6 +267,14 @@ func (c *canonicalCursor) empty() bool { return c.off == len(c.data) }
 
 func allZero(b []byte) bool {
 	i := 0
+	for ; i+32 <= len(b); i += 32 {
+		if (binary.LittleEndian.Uint64(b[i:]) |
+			binary.LittleEndian.Uint64(b[i+8:]) |
+			binary.LittleEndian.Uint64(b[i+16:]) |
+			binary.LittleEndian.Uint64(b[i+24:])) != 0 {
+			return false
+		}
+	}
 	for ; i+8 <= len(b); i += 8 {
 		if binary.LittleEndian.Uint64(b[i:]) != 0 {
 			return false

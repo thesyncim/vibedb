@@ -81,12 +81,7 @@ func (v *GroupView) ReadEntryInto(index uint64, ciphertext, plaintext []byte) (B
 	}
 	ws := s.getReadWorkspace()
 	defer s.putReadWorkspace(ws)
-	logID := s.engine.LogID()
-	copy(ws.aad[:16], logID[:])
-	copy(ws.aad[16:32], loc.BatchID[:])
-	binary.LittleEndian.PutUint64(ws.aad[32:40], loc.ExtentID)
-	nonceDigest := sha256.Sum256(ws.aad[:])
-	ws.nonce = ws.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
+	s.deriveExtentNonce(ws, loc)
 	plain, err := s.crypto.aead.Open(plaintext[:0], ws.nonce[:], readCipher, ws.aad[:])
 	if err != nil || loc.DataOffset > uint64(len(plain)) || loc.DataBytes > uint64(len(plain))-loc.DataOffset {
 		return BorrowedEntry{}, ErrCorrupt
@@ -444,10 +439,23 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 	return result, nil
 }
 
+func hasExtentMagic(b []byte) bool {
+	return len(b) >= len(nodeExtentMagic) &&
+		b[0] == nodeExtentMagic[0] && b[1] == nodeExtentMagic[1] &&
+		b[2] == nodeExtentMagic[2] && b[3] == nodeExtentMagic[3]
+}
+
+func (s *NodeStore) deriveExtentNonce(ws *nodeReadWorkspace, loc seglog.EntryLocation) {
+	logID := s.engine.LogID()
+	copy(ws.aad[:16], logID[:])
+	copy(ws.aad[16:32], loc.BatchID[:])
+	binary.LittleEndian.PutUint64(ws.aad[32:40], loc.ExtentID)
+	nonceDigest := sha256.Sum256(ws.aad[:])
+	ws.nonce = ws.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
+}
+
 func (s *NodeStore) inspectExtentEntry(entryBytes []byte) (codec byte, origLen int, payload []byte, err error) {
-	if len(entryBytes) < len(nodeExtentMagic) ||
-		entryBytes[0] != nodeExtentMagic[0] || entryBytes[1] != nodeExtentMagic[1] ||
-		entryBytes[2] != nodeExtentMagic[2] || entryBytes[3] != nodeExtentMagic[3] {
+	if !hasExtentMagic(entryBytes) {
 		return nodeExtentCodecRaw, len(entryBytes), entryBytes, nil
 	}
 	if len(entryBytes) < nodeExtentHeaderRawBytes {
@@ -483,12 +491,7 @@ func (s *NodeStore) decryptExtentIntoWorkspace(ws *nodeReadWorkspace, loc seglog
 	if uint64(cap(ws.plainBuf)) < plainBytes {
 		ws.plainBuf = make([]byte, 0, int(plainBytes))
 	}
-	logID := s.engine.LogID()
-	copy(ws.aad[:16], logID[:])
-	copy(ws.aad[16:32], loc.BatchID[:])
-	binary.LittleEndian.PutUint64(ws.aad[32:40], loc.ExtentID)
-	nonceDigest := sha256.Sum256(ws.aad[:])
-	ws.nonce = ws.cryptoWork.deriveObjectNonce("node-page", loc.ExtentID, nonceDigest)
+	s.deriveExtentNonce(ws, loc)
 	var err error
 	ws.plainBuf, err = s.crypto.aead.Open(ws.plainBuf[:0], ws.nonce[:], ciphertext, ws.aad[:])
 	if err != nil {

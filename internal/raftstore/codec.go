@@ -1,7 +1,6 @@
 package raftstore
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -12,7 +11,6 @@ import (
 	"io"
 	"math"
 	"slices"
-	"unicode/utf8"
 
 	"go.etcd.io/raft/v3"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -280,7 +278,7 @@ func deriveNonce(key [32]byte, domain string, sequence uint64) [12]byte {
 }
 
 func validateKey(key Key, creating bool) error {
-	if len(key.ID) == 0 || len(key.ID) > MaxKeyIDBytes || !utf8.ValidString(key.ID) || bytes.IndexByte([]byte(key.ID), 0) >= 0 {
+	if !validNonEmptyUTF8NoNUL(key.ID, MaxKeyIDBytes) {
 		return fmt.Errorf("%w: invalid key ID", ErrInvalid)
 	}
 	var nonzero byte
@@ -297,10 +295,8 @@ func validateKey(key Key, creating bool) error {
 }
 
 func validateIdentity(identity Identity) error {
-	if len(identity.Distribution) == 0 || len(identity.Distribution) > MaxIdentityComponentBytes ||
-		len(identity.Shard) == 0 || len(identity.Shard) > MaxIdentityComponentBytes ||
-		!utf8.ValidString(identity.Distribution) || !utf8.ValidString(identity.Shard) ||
-		bytes.IndexByte([]byte(identity.Distribution), 0) >= 0 || bytes.IndexByte([]byte(identity.Shard), 0) >= 0 ||
+	if !validNonEmptyUTF8NoNUL(identity.Distribution, MaxIdentityComponentBytes) ||
+		!validNonEmptyUTF8NoNUL(identity.Shard, MaxIdentityComponentBytes) ||
 		identity.AllocationGeneration == 0 ||
 		identity.MemberID == raft.None || raft.IsLocalMsgTarget(identity.MemberID) {
 		return fmt.Errorf("%w: invalid immutable identity", ErrInvalid)

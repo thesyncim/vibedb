@@ -1,6 +1,7 @@
 package seglog
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -99,6 +100,10 @@ func appendSealedDirectory(dst []byte, runs []sealedGroupRun) ([]byte, uint32, u
 }
 
 func decodeSealedDirectory(src []byte, header sealedIndexHeader) ([]sealedGroupRun, error) {
+	return decodeSealedDirectoryInto(src, header, nil)
+}
+
+func decodeSealedDirectoryInto(src []byte, header sealedIndexHeader, dst []sealedGroupRun) ([]sealedGroupRun, error) {
 	if uint64(header.RetryBytes) > uint64(len(src)) || header.DirectoryBytes != uint32(len(src)) {
 		return nil, ErrCorrupt
 	}
@@ -139,7 +144,7 @@ func decodeSealedDirectory(src []byte, header sealedIndexHeader) ([]sealedGroupR
 	if !cursor.empty() {
 		return nil, ErrCorrupt
 	}
-	runs, err := decodeRunDirectory(src[header.RetryBytes:], uint64(header.Runs))
+	runs, err := decodeRunDirectoryInto(src[header.RetryBytes:], uint64(header.Runs), dst)
 	if err != nil {
 		return nil, err
 	}
@@ -190,11 +195,24 @@ type sealedIndexHeader struct {
 	RetryBytes, RetryCount                uint32
 }
 
-func marshalSealedIndexHeader(h sealedIndexHeader) ([sealedIndexHeaderBytes]byte, error) {
-	var b [sealedIndexHeaderBytes]byte
+func validSealedIndexHeader(h sealedIndexHeader) bool {
 	total, directory, descriptorOffset, descriptorBytes := uint64(h.TotalBytes), uint64(h.DirectoryBytes), uint64(h.DescriptorOffset), uint64(h.DescriptorBytes)
 	routeOffset, routeBytes := uint64(h.RoutePayloadOffset), uint64(h.RoutePayloadBytes)
-	if total < sealedIndexHeaderBytes || directory > total-sealedIndexHeaderBytes || uint64(h.RetryBytes) > directory || (h.RetryCount == 0) != (h.RetryBytes == 0) || descriptorOffset != sealedIndexHeaderBytes+directory || descriptorBytes%sealedRouteDescriptorBytes != 0 || routeOffset != descriptorOffset+descriptorBytes || routeOffset > total || routeBytes != total-routeOffset || uint64(h.DataBytes) > sealedMaxSegmentBytes {
+	return total >= sealedIndexHeaderBytes &&
+		directory <= total-sealedIndexHeaderBytes &&
+		uint64(h.RetryBytes) <= directory &&
+		(h.RetryCount == 0) == (h.RetryBytes == 0) &&
+		descriptorOffset == sealedIndexHeaderBytes+directory &&
+		descriptorBytes%sealedRouteDescriptorBytes == 0 &&
+		routeOffset == descriptorOffset+descriptorBytes &&
+		routeOffset <= total &&
+		routeBytes == total-routeOffset &&
+		uint64(h.DataBytes) <= sealedMaxSegmentBytes
+}
+
+func marshalSealedIndexHeader(h sealedIndexHeader) ([sealedIndexHeaderBytes]byte, error) {
+	var b [sealedIndexHeaderBytes]byte
+	if !validSealedIndexHeader(h) {
 		return b, ErrCorrupt
 	}
 	copy(b[:8], sealedIndexMagic[:])
@@ -216,15 +234,12 @@ func marshalSealedIndexHeader(h sealedIndexHeader) ([sealedIndexHeaderBytes]byte
 }
 
 func unmarshalSealedIndexHeader(b []byte) (sealedIndexHeader, error) {
-	if len(b) != sealedIndexHeaderBytes || string(b[:8]) != string(sealedIndexMagic[:]) || binary.LittleEndian.Uint16(b[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(b[10:12]) != sealedIndexHeaderBytes || !validCRC(b) {
+	if len(b) != sealedIndexHeaderBytes || !bytes.Equal(b[:8], sealedIndexMagic[:]) || binary.LittleEndian.Uint16(b[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(b[10:12]) != sealedIndexHeaderBytes || !validCRC(b) {
 		return sealedIndexHeader{}, ErrCorrupt
 	}
 	h := sealedIndexHeader{TotalBytes: binary.LittleEndian.Uint32(b[12:16]), Runs: binary.LittleEndian.Uint32(b[16:20]), DirectoryBytes: binary.LittleEndian.Uint32(b[20:24]), DescriptorOffset: binary.LittleEndian.Uint32(b[24:28]), DescriptorBytes: binary.LittleEndian.Uint32(b[28:32]), RoutePayloadOffset: binary.LittleEndian.Uint32(b[32:36]), RoutePayloadBytes: binary.LittleEndian.Uint32(b[36:40]), DataBytes: binary.LittleEndian.Uint32(b[40:44]), LastSequence: binary.LittleEndian.Uint64(b[44:52]), RetryBytes: binary.LittleEndian.Uint32(b[52:56]), RetryCount: binary.LittleEndian.Uint32(b[56:60])}
-	if h.RetryBytes > h.DirectoryBytes || (h.RetryCount == 0) != (h.RetryBytes == 0) {
+	if !validSealedIndexHeader(h) {
 		return sealedIndexHeader{}, ErrCorrupt
-	}
-	if _, err := marshalSealedIndexHeader(h); err != nil {
-		return sealedIndexHeader{}, err
 	}
 	return h, nil
 }
@@ -400,10 +415,19 @@ func appendRunDirectory(dst []byte, runs []sealedGroupRun) ([]byte, error) {
 }
 
 func decodeRunDirectory(src []byte, count uint64) ([]sealedGroupRun, error) {
+	return decodeRunDirectoryInto(src, count, nil)
+}
+
+func decodeRunDirectoryInto(src []byte, count uint64, dst []sealedGroupRun) ([]sealedGroupRun, error) {
 	if count > uint64(len(src))/9+1 {
 		return nil, ErrCorrupt
 	}
-	runs := make([]sealedGroupRun, 0, count)
+	var runs []sealedGroupRun
+	if uint64(cap(dst)) >= count {
+		runs = dst[:0]
+	} else {
+		runs = make([]sealedGroupRun, 0, count)
+	}
 	cursor := canonicalCursor{data: src}
 	previousGroup := uint64(0)
 	for range count {

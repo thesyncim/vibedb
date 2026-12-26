@@ -1,6 +1,7 @@
 package seglog
 
 import (
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -174,7 +175,7 @@ func marshalSegmentPrefix(header segmentHeader, key [32]byte) (out [segmentHeade
 }
 
 func validReserveCertificate(raw []byte, descriptor reserveDescriptor, logID [16]byte, key [32]byte) bool {
-	if len(raw) != reserveHeaderBytes || string(raw[:8]) != string(reserveMagic[:]) || binary.LittleEndian.Uint16(raw[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(raw[10:12]) != reserveHeaderBytes || binary.LittleEndian.Uint32(raw[12:16]) != reserveCertificateKind || binary.LittleEndian.Uint32(raw[reserveCRCOffset:]) != crc32.Checksum(raw[:reserveCRCOffset], crcTable) || !allZero(raw[56:reserveMACOffset]) {
+	if len(raw) != reserveHeaderBytes || !bytes.Equal(raw[:8], reserveMagic[:]) || binary.LittleEndian.Uint16(raw[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(raw[10:12]) != reserveHeaderBytes || binary.LittleEndian.Uint32(raw[12:16]) != reserveCertificateKind || binary.LittleEndian.Uint32(raw[reserveCRCOffset:]) != crc32.Checksum(raw[:reserveCRCOffset], crcTable) || !allZero(raw[56:reserveMACOffset]) {
 		return false
 	}
 	var gotLogID [16]byte

@@ -2,6 +2,7 @@ package seglog
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
@@ -372,7 +373,7 @@ func authenticateCheckpointPath(path string, wantID fileID, wantLogID [16]byte, 
 	count, summaryBytes := binary.LittleEndian.Uint64(header[144:152]), binary.LittleEndian.Uint64(header[168:176])
 	contentBytes := uint64(stat.Size() - catalogCheckpointTrailerBytes)
 	segmentBytes := count * catalogCheckpointEntryBytes
-	if key == ([32]byte{}) || string(header[:8]) != string(catalogCheckpointMagic[:]) || binary.LittleEndian.Uint16(header[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(header[10:12]) != catalogCheckpointHeaderBytes || !allZero(header[12:16]) || id != [16]byte(wantID) || logID != wantLogID || digest != wantHash || count > catalogCheckpointMaxEntries || segmentBytes/catalogCheckpointEntryBytes != count || summaryBytes > uint64(catalogCheckpointMaxBytes) || uint64(catalogCheckpointHeaderBytes)+segmentBytes > contentBytes || uint64(catalogCheckpointHeaderBytes)+segmentBytes+summaryBytes != contentBytes {
+	if key == ([32]byte{}) || !bytes.Equal(header[:8], catalogCheckpointMagic[:]) || binary.LittleEndian.Uint16(header[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(header[10:12]) != catalogCheckpointHeaderBytes || !allZero(header[12:16]) || id != [16]byte(wantID) || logID != wantLogID || digest != wantHash || count > catalogCheckpointMaxEntries || segmentBytes/catalogCheckpointEntryBytes != count || summaryBytes > uint64(catalogCheckpointMaxBytes) || uint64(catalogCheckpointHeaderBytes)+segmentBytes > contentBytes || uint64(catalogCheckpointHeaderBytes)+segmentBytes+summaryBytes != contentBytes {
 		_ = file.Close()
 		return nil, ErrCorrupt
 	}
@@ -416,7 +417,7 @@ func readCatalogCheckpointFile(file *os.File, slot metadataSlot, key [32]byte) (
 	if err = readFullAt(file, header[:], 0); err != nil {
 		return nil, checkpointBase{}, 0, zero, 0, err
 	}
-	if string(header[:8]) != string(catalogCheckpointMagic[:]) || binary.LittleEndian.Uint16(header[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(header[10:12]) != catalogCheckpointHeaderBytes || !allZero(header[12:16]) {
+	if !bytes.Equal(header[:8], catalogCheckpointMagic[:]) || binary.LittleEndian.Uint16(header[8:10]) != canonicalFormatMarker || binary.LittleEndian.Uint16(header[10:12]) != catalogCheckpointHeaderBytes || !allZero(header[12:16]) {
 		return nil, checkpointBase{}, 0, zero, 0, ErrCorrupt
 	}
 	generation, tail := binary.LittleEndian.Uint64(header[16:24]), binary.LittleEndian.Uint64(header[56:64])

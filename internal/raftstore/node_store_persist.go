@@ -343,9 +343,11 @@ func (s *NodeStore) preflightReadyItem(item *NodeReady, entryPtrs []*pb.Entry) (
 	}
 	metadata = s.liveNodeMetadata(item.GroupID, metadata)
 	if canonicalEmptySnapshot(batch.Snapshot) {
+		var single [1]raftmodel.PersistBatch
 		series := item.series[:item.seriesCount]
 		if item.seriesCount == 0 {
-			series = []raftmodel.PersistBatch{item.Batch}
+			single[0] = item.Batch
+			series = single[:]
 		}
 		if err := validateReadySeriesTransitions(state, metadata, series); err != nil {
 			return raftmodel.PersistBatch{}, seglog.GroupSummary{}, [16]byte{}, false, err
@@ -657,9 +659,7 @@ func (s *NodeStore) appendPackedEntry(raw []byte) {
 			return
 		}
 	}
-	if len(raw) >= len(nodeExtentMagic) &&
-		raw[0] == nodeExtentMagic[0] && raw[1] == nodeExtentMagic[1] &&
-		raw[2] == nodeExtentMagic[2] && raw[3] == nodeExtentMagic[3] {
+	if hasExtentMagic(raw) {
 		s.packedArena = append(s.packedArena, nodeExtentMagic[0], nodeExtentMagic[1], nodeExtentMagic[2], nodeExtentMagic[3], nodeExtentCodecRaw)
 	}
 	s.packedArena = append(s.packedArena, raw...)

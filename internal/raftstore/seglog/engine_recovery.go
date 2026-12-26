@@ -343,7 +343,10 @@ func (e *Engine) rebuild() error {
 	off := uint64(segmentHeaderBytes)
 	recoveryHash := sha256.New()
 	_, _ = recoveryHash.Write(headerBytes)
-	frameHeader := make([]byte, recordHeaderBytes)
+	var frameHeaderBuf [recordHeaderBytes]byte
+	frameHeader := frameHeaderBuf[:]
+	var frameBuf []byte
+	var eventsBuf []segmentEvent
 	for off < scanEnd {
 		remaining := scanEnd - off
 		if remaining < recordHeaderBytes {
@@ -365,7 +368,10 @@ func (e *Engine) rebuild() error {
 		if total > remaining {
 			break
 		}
-		frame := make([]byte, total)
+		if uint64(cap(frameBuf)) < total {
+			frameBuf = make([]byte, total)
+		}
+		frame := frameBuf[:total]
 		copy(frame, frameHeader)
 		if _, err = e.log.active.ReadAt(frame[recordHeaderBytes:], int64(off+recordHeaderBytes)); err != nil {
 			return err
@@ -380,10 +386,11 @@ func (e *Engine) rebuild() error {
 			}
 			return fmt.Errorf("rebuild decode active segment %d sequence %d: %w", header.ID, e.sequence+1, parseErr)
 		}
-		events, applyErr := e.eventsForDecoded(batches, off, e.sequence+1, id, digest)
+		events, applyErr := e.eventsForDecodedInto(eventsBuf[:0], batches, off, e.sequence+1, id, digest)
 		if applyErr != nil {
 			return fmt.Errorf("rebuild prepare active segment %d sequence %d: %w", header.ID, e.sequence+1, applyErr)
 		}
+		eventsBuf = events
 		for _, event := range events {
 			e.applySequence = e.sequence + 1
 			if applyErr = e.applyEvent(event, header.ID, false); applyErr != nil {
@@ -600,9 +607,11 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 	}
 	var stored [32]byte
 	copy(stored[:], frame[40:72])
-	digest := sha256.Sum256(frame[72:])
+	var digest [32]byte
 	if engine != nil {
 		digest = engine.waveDigest(frame[72:], expectedSequence, id)
+	} else {
+		digest = sha256.Sum256(frame[72:])
 	}
 	if stored != digest {
 		return id, digest, nil, ErrCorrupt
@@ -812,7 +821,20 @@ func decodeWaveFrameForEngine(frame []byte, expectedSequence uint64, engine *Eng
 }
 
 func (e *Engine) eventsForDecoded(batches []ReadyBatch, frameOffset, sequence uint64, id WaveID, digest [32]byte) ([]segmentEvent, error) {
-	events := make([]segmentEvent, 0)
+	return e.eventsForDecodedInto(nil, batches, frameOffset, sequence, id, digest)
+}
+
+func (e *Engine) eventsForDecodedInto(dst []segmentEvent, batches []ReadyBatch, frameOffset, sequence uint64, id WaveID, digest [32]byte) ([]segmentEvent, error) {
+	needed := 1 + len(batches)
+	for i := range batches {
+		needed += len(batches[i].Entries)
+	}
+	var events []segmentEvent
+	if cap(dst) >= needed {
+		events = dst[:0]
+	} else {
+		events = make([]segmentEvent, 0, needed)
+	}
 	for i := range batches {
 		batch := &batches[i]
 		g := e.groups[batch.GroupID]
