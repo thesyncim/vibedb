@@ -148,10 +148,9 @@ func (c *compiler) emitProtectedBlock(b *blockStmt) error {
 	c.handlerDepth++
 	c.pushScope()
 	defer c.popScope()
-	scope := c.scopes[len(c.scopes)-1]
 	state, msg := c.allocLocal(), c.allocLocal()
-	scope["sqlstate"] = localBinding{slot: state, isConst: true}
-	scope["sqlerrm"] = localBinding{slot: msg, isConst: true}
+	c.bindLocal("sqlstate", localBinding{slot: state, isConst: true})
+	c.bindLocal("sqlerrm", localBinding{slot: msg, isConst: true})
 	c.fn.regions[i].stateSlot, c.fn.regions[i].messageSlot = state, msg
 	for _, cl := range b.handlers {
 		c.fn.regions[i].targets = append(c.fn.regions[i].targets, exceptionTarget{cl.states, len(c.fn.code)})

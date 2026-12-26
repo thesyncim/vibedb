@@ -237,7 +237,7 @@ func validObject(b []byte, depth int) bool {
 			return false
 		}
 		key := b[keys+kprev : keys+kend]
-		if !validString(key) || (i > 0 && keyCompare(prevKey, key) >= 0) {
+		if !validString(key) || (i > 0 && keyCompareBytes(prevKey, key) >= 0) {
 			return false
 		}
 		if !validValue(b[vals+vprev:vals+vend], depth-1) {

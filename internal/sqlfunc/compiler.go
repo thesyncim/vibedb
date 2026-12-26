@@ -2296,6 +2296,11 @@ type loopCtx struct {
 	exitJumps     []int
 }
 
+type namedBinding struct {
+	name    string
+	binding localBinding
+}
+
 type compiler struct {
 	foundSlot    uint32
 	handler      int
@@ -2304,7 +2309,8 @@ type compiler struct {
 	fn           *CompiledFunc
 	addMutation  func(string, []int) error
 	mutations    uint32
-	scopes       []map[string]localBinding
+	bindings     []namedBinding
+	scopeMarks   []int
 	loops        []loopCtx
 	numParam     int
 }
@@ -2343,7 +2349,8 @@ func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*Comp
 		fn:          fn,
 		addMutation: addMutation,
 		numParam:    len(norm.Params),
-		scopes:      []map[string]localBinding{make(map[string]localBinding, len(norm.Params))},
+		bindings:    make([]namedBinding, 0, max(8, len(norm.Params)+4)),
+		scopeMarks:  []int{0},
 	}
 
 	p := newParser(norm.Body)
@@ -2358,7 +2365,7 @@ func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*Comp
 				b.cursor = &declVar{name: param.Name, typeName: "refcursor"}
 				b.typed, b.target = true, castText
 			}
-			c.scopes[0][param.Name] = b
+			c.bindLocal(param.Name, b)
 		}
 	}
 
@@ -2407,7 +2414,7 @@ func compileProgram(norm FuncSpec, addMutation func(string, []int) error) (*Comp
 		}
 		if p.hasCursor {
 			c.foundSlot = c.allocLocal()
-			c.scopes[0]["found"] = localBinding{slot: c.foundSlot}
+			c.bindLocal("found", localBinding{slot: c.foundSlot})
 			c.emit(opPushBool, 0, 0)
 			c.emit(opStoreLocal, c.foundSlot, 0)
 		}
@@ -2480,17 +2487,35 @@ func (c *compiler) allocLocal() uint32 {
 }
 
 func (c *compiler) pushScope() {
-	c.scopes = append(c.scopes, make(map[string]localBinding))
+	c.scopeMarks = append(c.scopeMarks, len(c.bindings))
 }
 
 func (c *compiler) popScope() {
-	c.scopes = c.scopes[:len(c.scopes)-1]
+	last := len(c.scopeMarks) - 1
+	mark := c.scopeMarks[last]
+	c.scopeMarks = c.scopeMarks[:last]
+	clear(c.bindings[mark:])
+	c.bindings = c.bindings[:mark]
+}
+
+func (c *compiler) bindLocal(name string, b localBinding) {
+	c.bindings = append(c.bindings, namedBinding{name: name, binding: b})
+}
+
+func (c *compiler) hasLocalInCurrentScope(name string) bool {
+	mark := c.scopeMarks[len(c.scopeMarks)-1]
+	for i := len(c.bindings) - 1; i >= mark; i-- {
+		if c.bindings[i].name == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *compiler) lookupLocal(name string) (localBinding, bool) {
-	for i := len(c.scopes) - 1; i >= 0; i-- {
-		if b, ok := c.scopes[i][name]; ok {
-			return b, true
+	for i := len(c.bindings) - 1; i >= 0; i-- {
+		if c.bindings[i].name == name {
+			return c.bindings[i].binding, true
 		}
 	}
 	return localBinding{}, false
@@ -2500,17 +2525,16 @@ func (c *compiler) emitBlock(blk *blockStmt) error {
 	c.pushScope()
 	defer c.popScope()
 
-	curScope := c.scopes[len(c.scopes)-1]
 	for i := range blk.decls {
 		d := &blk.decls[i]
-		if _, exists := curScope[d.name]; exists {
+		if c.hasLocalInCurrentScope(d.name) {
 			return fmt.Errorf("%w: duplicate variable %q in DECLARE block", ErrCompile, d.name)
 		}
 		b := localBinding{slot: c.allocLocal(), isConst: d.isConst, notNull: d.notNull}
 		if d.typeName == "refcursor" && c.addMutation != nil {
 			b.cursor = d
 			b.isConst = true
-			curScope[d.name] = b
+			c.bindLocal(d.name, b)
 			continue
 		}
 		if strings.EqualFold(c.fn.spec.ReturnType, "void") {
@@ -2521,7 +2545,7 @@ func (c *compiler) emitBlock(blk *blockStmt) error {
 				b.record = &recordLayout{}
 				c.emit(opPushNull, 0, 0)
 				c.storeBinding(b)
-				curScope[d.name] = b
+				c.bindLocal(d.name, b)
 				continue
 			}
 			if d.notNull && d.initExpr == nil {
@@ -2541,7 +2565,7 @@ func (c *compiler) emitBlock(blk *blockStmt) error {
 			c.emit(opPushNull, 0, 0)
 		}
 		c.storeBinding(b)
-		curScope[d.name] = b
+		c.bindLocal(d.name, b)
 	}
 
 	if len(blk.handlers) > 0 {
@@ -2729,7 +2753,7 @@ func (c *compiler) emitStmt(st stmtNode) error {
 		// Implicit loop variable scoped to FOR body (shadows outer var).
 		c.pushScope()
 		loopVarSlot := c.allocLocal()
-		c.scopes[len(c.scopes)-1][s.varName] = localBinding{slot: loopVarSlot}
+		c.bindLocal(s.varName, localBinding{slot: loopVarSlot})
 		c.loops = append(c.loops, loopCtx{protected: c.protected})
 
 		// Initialize loopVar = startSlot (in PostgreSQL, FOR REVERSE 10..1 starts at 10 and counts down to 1).

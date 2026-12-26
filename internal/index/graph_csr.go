@@ -581,18 +581,13 @@ func OpenGCR1(raw []byte) (*GraphCSR, error) {
 	}
 
 	p := gcrHdrLen
-	offsets, p, err := decodeValidatedCSR(raw, p, uint32(nV), uint32(nE), undir)
+	offsets, p, err := decodeValidatedCSR(raw, p, uint32(nV), uint32(nE))
 	if err != nil {
 		return nil, err
 	}
-	edges := make([]uint32, nE)
-	for i := range int(nE) {
-		e := binary.LittleEndian.Uint32(raw[p : p+4])
-		p += 4
-		if uint64(e) >= nV {
-			return nil, ErrGraphCorrupt
-		}
-		edges[i] = e
+	edges, p, err := decodeValidatedEdges(raw, p, nV, nE)
+	if err != nil {
+		return nil, err
 	}
 	if err := validateAdjacencyOrder(offsets, edges, undir); err != nil {
 		return nil, err
@@ -600,18 +595,13 @@ func OpenGCR1(raw []byte) (*GraphCSR, error) {
 
 	revOff, revEdges := offsets, edges
 	if !undir {
-		revOff, p, err = decodeValidatedCSR(raw, p, uint32(nV), uint32(nRev), false)
+		revOff, p, err = decodeValidatedCSR(raw, p, uint32(nV), uint32(nRev))
 		if err != nil {
 			return nil, err
 		}
-		revEdges = make([]uint32, nRev)
-		for i := range int(nRev) {
-			e := binary.LittleEndian.Uint32(raw[p : p+4])
-			p += 4
-			if uint64(e) >= nV {
-				return nil, ErrGraphCorrupt
-			}
-			revEdges[i] = e
+		revEdges, p, err = decodeValidatedEdges(raw, p, nV, nRev)
+		if err != nil {
+			return nil, err
 		}
 		if err := validateAdjacencyOrder(revOff, revEdges, false); err != nil {
 			return nil, err
@@ -628,7 +618,7 @@ func OpenGCR1(raw []byte) (*GraphCSR, error) {
 	}, nil
 }
 
-func decodeValidatedCSR(raw []byte, p int, nV, nE uint32, _ bool) ([]uint32, int, error) {
+func decodeValidatedCSR(raw []byte, p int, nV, nE uint32) ([]uint32, int, error) {
 	offsets := make([]uint32, int(nV)+1)
 	for i := range offsets {
 		x := binary.LittleEndian.Uint32(raw[p : p+4])
@@ -642,6 +632,19 @@ func decodeValidatedCSR(raw []byte, p int, nV, nE uint32, _ bool) ([]uint32, int
 		return nil, 0, ErrGraphCorrupt
 	}
 	return offsets, p, nil
+}
+
+func decodeValidatedEdges(raw []byte, p int, nV, nE uint64) ([]uint32, int, error) {
+	edges := make([]uint32, nE)
+	for i := range int(nE) {
+		e := binary.LittleEndian.Uint32(raw[p : p+4])
+		p += 4
+		if uint64(e) >= nV {
+			return nil, 0, ErrGraphCorrupt
+		}
+		edges[i] = e
+	}
+	return edges, p, nil
 }
 
 func validateAdjacencyOrder(offsets, edges []uint32, noSelfLoops bool) error {

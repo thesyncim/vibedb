@@ -193,11 +193,7 @@ func intSize(v int64) int {
 
 // intBytes is the number of little-endian two's-complement bytes v needs.
 func intBytes(v int64) int {
-	n := 1
-	for n < 8 && (v < -(1<<(8*n-1)) || v >= 1<<(8*n-1)) {
-		n++
-	}
-	return n
+	return (bits.Len64(uint64(v^(v>>63))) + 8) >> 3
 }
 
 func appendNumber(dst []byte, d decimal) []byte {

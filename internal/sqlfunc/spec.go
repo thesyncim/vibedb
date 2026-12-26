@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // Execution safety limits enforced at runtime to prevent DoS.
@@ -265,7 +267,7 @@ func (s FuncSpec) Normalized() (FuncSpec, error) {
 
 	if len(s.Params) > 0 {
 		out.Params = make([]ParamSpec, len(s.Params))
-		seenNames := make(map[string]struct{}, len(s.Params))
+		var seenLarge *bytemap.Set
 		seenDefault := false
 		for i, p := range s.Params {
 			np := ParamSpec{
@@ -286,10 +288,26 @@ func (s FuncSpec) Normalized() (FuncSpec, error) {
 				np.Type = "text"
 			}
 			if np.Name != "" {
-				if _, dup := seenNames[np.Name]; dup {
-					return FuncSpec{}, fmt.Errorf("%w: duplicate parameter name %q", ErrInvalidSpec, np.Name)
+				if i < 16 {
+					for j := 0; j < i; j++ {
+						if out.Params[j].Name == np.Name {
+							return FuncSpec{}, fmt.Errorf("%w: duplicate parameter name %q", ErrInvalidSpec, np.Name)
+						}
+					}
+				} else {
+					if seenLarge == nil {
+						seenLarge = bytemap.NewSet(len(s.Params))
+						for j := 0; j < i; j++ {
+							if out.Params[j].Name != "" {
+								seenLarge.AddString(out.Params[j].Name)
+							}
+						}
+					}
+					if seenLarge.HasString(np.Name) {
+						return FuncSpec{}, fmt.Errorf("%w: duplicate parameter name %q", ErrInvalidSpec, np.Name)
+					}
+					seenLarge.AddString(np.Name)
 				}
-				seenNames[np.Name] = struct{}{}
 			}
 			if np.HasDefault {
 				seenDefault = true

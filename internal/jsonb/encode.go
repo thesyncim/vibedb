@@ -2,6 +2,7 @@ package jsonb
 
 import (
 	"encoding/binary"
+	"math"
 	"sync"
 	"unicode/utf8"
 )
@@ -58,6 +59,9 @@ type Encoder struct {
 // the last, numbers as numeric (exact, with display scale), strings
 // unescaped. Errors match PostgreSQL's input errors by class.
 func (e *Encoder) Encode(dst, src []byte) ([]byte, error) {
+	if len(src) > math.MaxInt32 {
+		return dst, errSyntax
+	}
 	e.src = src
 	e.nodes = e.nodes[:0]
 	e.digits = e.digits[:0]
@@ -501,12 +505,18 @@ func (e *Encoder) parseObject(i int) (int, error) {
 // sortMembers orders key node indices by PostgreSQL key order, stable, and
 // drops all but the last of each duplicate key. It reuses m's storage.
 func (e *Encoder) sortMembers(m []int32) []int32 {
+	if len(m) <= 1 {
+		return m
+	}
 	sorted := true
+	prev := e.key(m[0])
 	for j := 1; j < len(m); j++ {
-		if keyCompare(e.key(m[j-1]), e.key(m[j])) >= 0 {
+		cur := e.key(m[j])
+		if keyCompareBytes(prev, cur) >= 0 {
 			sorted = false
 			break
 		}
+		prev = cur
 	}
 	if sorted {
 		return m
@@ -516,7 +526,7 @@ func (e *Encoder) sortMembers(m []int32) []int32 {
 			v := m[j]
 			kv := e.key(v)
 			h := j
-			for h > 0 && keyCompare(e.key(m[h-1]), kv) > 0 {
+			for h > 0 && keyCompareBytes(e.key(m[h-1]), kv) > 0 {
 				m[h] = m[h-1]
 				h--
 			}
@@ -527,7 +537,7 @@ func (e *Encoder) sortMembers(m []int32) []int32 {
 	}
 	out := m[:0]
 	for j := 0; j < len(m); j++ {
-		if j+1 < len(m) && keyCompare(e.key(m[j]), e.key(m[j+1])) == 0 {
+		if j+1 < len(m) && keyCompareBytes(e.key(m[j]), e.key(m[j+1])) == 0 {
 			continue
 		}
 		out = append(out, m[j])
@@ -548,7 +558,7 @@ func (e *Encoder) mergeSort(m []int32) {
 			hi := min(lo+2*width, n)
 			a, b, k := lo, mid, lo
 			for a < mid && b < hi {
-				if keyCompare(e.key(src[b]), e.key(src[a])) < 0 {
+				if keyCompareBytes(e.key(src[b]), e.key(src[a])) < 0 {
 					dst[k] = src[b]
 					b++
 				} else {
