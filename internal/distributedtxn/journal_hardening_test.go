@@ -233,3 +233,27 @@ func TestJournalControlReserveCompletesCleanupAtAdmissionEdge(t *testing.T) {
 		t.Fatalf("retired edge accounting = %+v usage=%+v", retired, j.Usage())
 	}
 }
+
+func TestJournalWriteEntryLockedTracksFileOffsetAfterBufferRelease(t *testing.T) {
+	j, err := OpenJournal(filepath.Join(t.TempDir(), "transactions.vtj"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	payload := make([]byte, maxRetainedJournalBufBytes+128)
+	want := int64(journalEncodedEntryBytes(len(payload)))
+	j.mu.Lock()
+	writeErr := j.writeEntryLocked(journalCoordinatorTransition, 0, 1, journalID(231), payload)
+	gotOffset := j.fileOffset
+	bufNil := j.directBuf == nil
+	j.mu.Unlock()
+	if writeErr != nil {
+		t.Fatalf("writeEntryLocked = %v", writeErr)
+	}
+	if !bufNil {
+		t.Fatal("expected oversized directBuf to be released")
+	}
+	if gotOffset != want {
+		t.Fatalf("fileOffset = %d, want %d", gotOffset, want)
+	}
+}
