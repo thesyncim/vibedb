@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
@@ -38,8 +39,26 @@ type Procedure struct {
 }
 
 type procedureSnap struct {
-	entries    map[string]*Procedure
+	index      *bytemap.Table[uint32]
+	procs      []*Procedure
 	generation uint64
+}
+
+func buildProcedureSnap(entries map[string]*Procedure, generation uint64) *procedureSnap {
+	if len(entries) == 0 {
+		return &procedureSnap{generation: generation}
+	}
+	idx := bytemap.NewTable[uint32](len(entries))
+	procs := make([]*Procedure, 0, len(entries))
+	for name, proc := range entries {
+		idx.PutString(name, uint32(len(procs)))
+		procs = append(procs, proc)
+	}
+	return &procedureSnap{
+		index:      idx,
+		procs:      procs,
+		generation: generation,
+	}
 }
 
 type procedureCatalog struct {
@@ -51,7 +70,13 @@ type procedureCatalog struct {
 
 func (r *procedureCatalog) lookup(name string) (*Procedure, uint64, bool) {
 	if snap := r.snap.Load(); snap != nil {
-		return snap.entries[name], snap.generation, true
+		if snap.index == nil {
+			return nil, snap.generation, true
+		}
+		if idx, ok := snap.index.GetString(name); ok {
+			return snap.procs[idx], snap.generation, true
+		}
+		return nil, snap.generation, true
 	}
 	return nil, 0, false
 }
@@ -207,7 +232,7 @@ func (r *procedureCatalog) load(path string) error {
 		}
 	}
 	r.entries = entries
-	r.snap.Store(&procedureSnap{entries: entries, generation: r.generation.Load()})
+	r.snap.Store(buildProcedureSnap(entries, r.generation.Load()))
 	return nil
 }
 
@@ -276,7 +301,7 @@ func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver
 	}
 	r.entries = next
 	nextGen := r.generation.Load() + 1
-	r.snap.Store(&procedureSnap{entries: next, generation: nextGen})
+	r.snap.Store(buildProcedureSnap(next, nextGen))
 	r.generation.Store(nextGen)
 	return driver.RowsAffected(0), nil
 }

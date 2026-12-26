@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	sqldriver "database/sql/driver"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -825,12 +827,12 @@ func prunePartitions(p *tablePartitionMeta, rng partitionRange) (matched []strin
 		return nil, total, total
 	}
 	if rng.hasPoints {
-		seen := make(map[string]struct{}, len(rng.points))
+		var seen bytemap.Set
+		seen.Reserve(len(rng.points))
 		needDefault := false
 		for _, pt := range rng.points {
 			if name, ok := findRangePartitionForKey(p.Children, pt.num, pt.str, pt.isNum); ok {
-				if _, dup := seen[name]; !dup {
-					seen[name] = struct{}{}
+				if seen.AddString(name) {
 					matched = append(matched, name)
 				}
 			} else if p.DefaultChild != "" {
@@ -1305,26 +1307,31 @@ func (d *database) dropPartitionBatchLocked(
 	if err := contextCheckpoint(ctx); err != nil {
 		return 0, err
 	}
-	batchSet := make(map[string]struct{}, len(batch))
+	type savedPartitionEntry struct {
+		name string
+		meta *tableMeta
+		tbl  *table
+	}
+	var batchSet bytemap.Set
+	batchSet.Reserve(len(batch))
 	for _, name := range batch {
-		batchSet[name] = struct{}{}
+		batchSet.AddString(name)
 	}
 	oldChildren := pm.Children
 	oldDefault := pm.DefaultChild
 	newChildren := make([]childPartitionMeta, 0, len(pm.Children))
 	for _, ch := range pm.Children {
-		if _, drop := batchSet[ch.Name]; drop {
+		if batchSet.HasString(ch.Name) {
 			continue
 		}
 		newChildren = append(newChildren, ch)
 	}
-	if _, dropDef := batchSet[pm.DefaultChild]; dropDef {
+	if batchSet.HasString(pm.DefaultChild) {
 		pm.DefaultChild = ""
 	}
 	pm.Children = newChildren
 
-	savedMetas := make(map[string]*tableMeta, len(batch))
-	savedTables := make(map[string]*table, len(batch))
+	saved := make([]savedPartitionEntry, 0, len(batch))
 	var detached []*durable.Table
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
@@ -1359,8 +1366,7 @@ func (d *database) dropPartitionBatchLocked(
 			}
 			detached = append(detached, t.collection)
 		}
-		savedMetas[name] = meta
-		savedTables[name] = t
+		saved = append(saved, savedPartitionEntry{name: name, meta: meta, tbl: t})
 		delete(d.catalog.Tables, name)
 		delete(d.tables, name)
 		if t.collection != nil || t.file != nil {
@@ -1377,11 +1383,9 @@ func (d *database) dropPartitionBatchLocked(
 		if !published {
 			pm.Children = oldChildren
 			pm.DefaultChild = oldDefault
-			for name, meta := range savedMetas {
-				d.catalog.Tables[name] = meta
-			}
-			for name, t := range savedTables {
-				d.tables[name] = t
+			for _, sv := range saved {
+				d.catalog.Tables[sv.name] = sv.meta
+				d.tables[sv.name] = sv.tbl
 			}
 			d.retired = d.retired[:retiredBefore]
 			d.catalogWritePending = previousPending
@@ -1396,16 +1400,16 @@ func (d *database) dropPartitionBatchLocked(
 		}
 		return 0, err
 	}
-	for name := range savedTables {
-		d.hnswOnDropTableLocked(name)
-		d.sidecarsOnDropTableLocked(name)
+	for _, sv := range saved {
+		d.hnswOnDropTableLocked(sv.name)
+		d.sidecarsOnDropTableLocked(sv.name)
 	}
 	d.advanceLayoutEpochLocked()
 	if err := d.settleDroppedTablesLocked(); err != nil {
-		return int64(len(savedTables)), err
+		return int64(len(saved)), err
 	}
 	_ = parentName
-	return int64(len(savedTables)), nil
+	return int64(len(saved)), nil
 }
 
 // sealTableStorage is the synchronous ALTER TABLE ... SEAL hook.
@@ -1622,10 +1626,15 @@ func (c *conn) insertPartitionedLocked(
 		return result{affected: 0}, nil
 	}
 
-	groups := make(map[string][]sqlast.InsertRow)
-	var groupOrder []string
+	type insertPartitionGroup struct {
+		name string
+		rows []sqlast.InsertRow
+	}
+	var groupIdx bytemap.Table[uint32]
+	var groups []insertPartitionGroup
 	var missingBuckets []int64
-	missingSeen := make(map[int64]struct{})
+	var missingSeen bytemap.Set
+	var bucketKey [8]byte
 
 	for r := range tree.Rows {
 		kNum, kStr, kIsNum, err := resolveInsertRowPartitionKey(tree, tree.Rows[r].Values, parent.meta, args)
@@ -1642,15 +1651,18 @@ func (c *conn) insertPartitionedLocked(
 				return nil, fmt.Errorf("vibedb: partition bucket overflow for key %d", kNum)
 			}
 			childName = autoChildTableName(parentName, bStart)
-			if _, seen := missingSeen[bStart]; !seen {
-				missingSeen[bStart] = struct{}{}
+			binary.LittleEndian.PutUint64(bucketKey[:], uint64(bStart))
+			if missingSeen.Add(bucketKey[:]) {
 				missingBuckets = append(missingBuckets, bStart)
 			}
 		}
-		if _, exists := groups[childName]; !exists {
-			groupOrder = append(groupOrder, childName)
+		idx, exists := groupIdx.GetString(childName)
+		if !exists {
+			idx = uint32(len(groups))
+			groupIdx.PutString(childName, idx)
+			groups = append(groups, insertPartitionGroup{name: childName})
 		}
-		groups[childName] = append(groups[childName], tree.Rows[r])
+		groups[idx].rows = append(groups[idx].rows, tree.Rows[r])
 	}
 
 	if len(missingBuckets) > 0 {
@@ -1660,12 +1672,13 @@ func (c *conn) insertPartitionedLocked(
 	}
 
 	var totalAffected int64
-	for _, childName := range groupOrder {
+	for i := range groups {
+		childName := groups[i].name
 		child := c.db.tables[childName]
 		if child == nil {
 			return nil, fmt.Errorf("%w: partition %q", ErrTableNotFound, childName)
 		}
-		childDML, err := prepareChildInsertDML(statement, childName, groups[childName])
+		childDML, err := prepareChildInsertDML(statement, childName, groups[i].rows)
 		if err != nil {
 			return nil, err
 		}
@@ -2822,35 +2835,45 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 	defer releaseAll()
 
 	// Build one logical heap snapshot per dependency name (merging pruned child partitions).
-	byName := make(map[string]*store.Builder, len(s.dependencies))
-	seqByName := make(map[string]uint64, len(s.dependencies))
+	type partJoinDep struct {
+		name    string
+		builder *store.Builder
+		seq     uint64
+	}
+	var depIdx bytemap.Table[uint32]
+	depIdx.Reserve(len(s.dependencies))
+	deps := make([]partJoinDep, 0, len(s.dependencies))
 	for _, dep := range s.dependencies {
-		if _, exists := byName[dep.name]; !exists {
+		if !depIdx.HasString(dep.name) {
 			b, berr := store.NewBuilder(store.Options{})
 			if berr != nil {
 				return nil, berr
 			}
-			byName[dep.name] = b
+			depIdx.PutString(dep.name, uint32(len(deps)))
+			deps = append(deps, partJoinDep{name: dep.name, builder: b})
 		}
 	}
 	var keyBuf [20]byte
 	for i := range pinned {
 		p := &pinned[i]
-		b := byName[p.logicalName]
+		slot, ok := depIdx.GetString(p.logicalName)
+		if !ok {
+			continue
+		}
+		d := &deps[slot]
 		err := rangeTableSnapshotRaw(p.tbl, p.snap, p.maxKey, func(_, doc []byte) error {
-			seq := seqByName[p.logicalName] + 1
-			seqByName[p.logicalName] = seq
-			key := strconv.AppendUint(keyBuf[:0], seq, 10)
-			return b.Append(byteview.String(key), doc)
+			d.seq++
+			key := strconv.AppendUint(keyBuf[:0], d.seq, 10)
+			return d.builder.Append(byteview.String(key), doc)
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	named := make([]query.NamedSnapshot, 0, len(byName))
-	for name, b := range byName {
-		tbl, err := b.Build()
+	named := make([]query.NamedSnapshot, 0, len(deps))
+	for i := range deps {
+		tbl, err := deps[i].builder.Build()
 		if err != nil {
 			return nil, err
 		}
@@ -2858,7 +2881,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 		if err != nil {
 			return nil, err
 		}
-		named = append(named, query.NamedSnapshot{Name: name, Snapshot: sn})
+		named = append(named, query.NamedSnapshot{Name: deps[i].name, Snapshot: sn})
 	}
 	source := query.FromNamedSnapshots(named, s.query.Table())
 	cursor, err := s.query.RunInto(&s.conn.exec, source, args)

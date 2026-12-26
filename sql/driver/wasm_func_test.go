@@ -289,12 +289,7 @@ func TestWASMFuncZeroAlloc(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compile scalar WASM: %v", err)
 	}
-	reg.snap.Store(&wasmFuncSnapshot{
-		byName: map[string]*compiledWASMFunc{
-			"my_scale":   batchFn,
-			"double_i64": scalarFn,
-		},
-	})
+	reg.snap.Store(buildWASMFuncSnapshot([]*compiledWASMFunc{batchFn, scalarFn}, nil))
 
 	var seg store.Segment
 	for i := 0; i < 256; i++ {
@@ -484,7 +479,7 @@ func BenchmarkSQLWASMTinyGoBatchI64(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	reg.snap.Store(&wasmFuncSnapshot{byName: map[string]*compiledWASMFunc{"my_scale": fn}})
+	reg.snap.Store(buildWASMFuncSnapshot([]*compiledWASMFunc{fn}, nil))
 
 	const nRows = 1024
 	var seg store.Segment
@@ -540,7 +535,7 @@ func BenchmarkSQLWASMScalarI64(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	reg.snap.Store(&wasmFuncSnapshot{byName: map[string]*compiledWASMFunc{"double_i64": fn}})
+	reg.snap.Store(buildWASMFuncSnapshot([]*compiledWASMFunc{fn}, nil))
 
 	const nRows = 1024
 	var seg store.Segment

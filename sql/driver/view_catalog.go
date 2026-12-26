@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -19,6 +20,49 @@ func (r viewCatalogResolver) ResolveSQLView(
 	name string,
 ) (query.SQLViewDefinition, bool, error) {
 	meta, ok := r.views[name]
+	return resolveViewDef(meta, ok, name)
+}
+
+type viewOverlayResolver struct {
+	base    map[string]*viewMeta
+	idx     *bytemap.Table[uint32]
+	overlay []namedViewMeta
+}
+
+func (r *viewOverlayResolver) lookup(name string) *viewMeta {
+	if r.idx != nil {
+		if slot, ok := r.idx.GetString(name); ok {
+			return r.overlay[slot].meta
+		}
+	}
+	return r.base[name]
+}
+
+func (r *viewOverlayResolver) set(name string, meta *viewMeta) {
+	if r.idx == nil {
+		r.idx = bytemap.NewTable[uint32](4)
+	}
+	if slot, ok := r.idx.GetString(name); ok {
+		r.overlay[slot].meta = meta
+		return
+	}
+	r.idx.PutString(name, uint32(len(r.overlay)))
+	r.overlay = append(r.overlay, namedViewMeta{name: name, meta: meta})
+}
+
+func (r *viewOverlayResolver) ResolveSQLView(
+	name string,
+) (query.SQLViewDefinition, bool, error) {
+	if r.idx != nil {
+		if slot, ok := r.idx.GetString(name); ok {
+			return resolveViewDef(r.overlay[slot].meta, true, name)
+		}
+	}
+	meta, ok := r.base[name]
+	return resolveViewDef(meta, ok, name)
+}
+
+func resolveViewDef(meta *viewMeta, ok bool, name string) (query.SQLViewDefinition, bool, error) {
 	if !ok {
 		return query.SQLViewDefinition{}, false, nil
 	}
@@ -88,6 +132,26 @@ func buildViewMeta[T *table | *tempTable](
 	tables map[string]T,
 	positionBase int,
 ) (*viewMeta, error) {
+	return buildViewMetaWithResolver(
+		ctx, cancel, name, querySQL, columns,
+		viewCatalogResolver{views: views},
+		func(dep string) *viewMeta { return views[dep] },
+		tables,
+		positionBase,
+	)
+}
+
+func buildViewMetaWithResolver[T *table | *tempTable](
+	ctx context.Context,
+	cancel *query.CancelFlag,
+	name string,
+	querySQL string,
+	columns []string,
+	resolver query.SQLViewResolver,
+	lookupView func(string) *viewMeta,
+	tables map[string]T,
+	positionBase int,
+) (*viewMeta, error) {
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
@@ -105,7 +169,7 @@ func buildViewMeta[T *table | *tempTable](
 	}
 	tree, expansion, err := query.ExpandSQLViewDefinition(
 		definition,
-		viewCatalogResolver{views: views},
+		resolver,
 		query.SQLViewExpansionOptions{Check: check},
 	)
 	if err != nil {
@@ -172,7 +236,7 @@ func buildViewMeta[T *table | *tempTable](
 	viewDependencies := make([]string, len(expansion.Dependencies))
 	for i := range expansion.Dependencies {
 		dependency := expansion.Dependencies[i].Name
-		if views[dependency] == nil {
+		if lookupView(dependency) == nil {
 			return nil, rebaseViewDefinitionError(&viewDependencyError{
 				name: dependency, pos: expansion.Dependencies[i].Pos,
 			}, positionBase)
