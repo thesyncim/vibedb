@@ -62,7 +62,7 @@ func (s vli2Segment) predict(k uint64) int64 {
 	}
 	dx := float64(k - s.key)
 	delta := dx * s.slope
-	if math.IsNaN(delta) || math.IsInf(delta, 0) || delta > float64(math.MaxInt64/2) {
+	if !(delta < float64(math.MaxInt64/2)) {
 		return math.MaxInt64 / 2
 	}
 	d := int64(delta + 0.5)
@@ -115,17 +115,17 @@ func (v *VLI2View) Bytes() []byte { return v.raw }
 
 func (v *VLI2View) levelBounds(level int) (start, end uint32) {
 	off := v.levelOffsOff + level*4
-	start = binary.LittleEndian.Uint32(v.raw[off : off+4])
-	end = binary.LittleEndian.Uint32(v.raw[off+4 : off+8])
-	return start, end
+	b := v.raw[off : off+8]
+	return binary.LittleEndian.Uint32(b[0:4]), binary.LittleEndian.Uint32(b[4:8])
 }
 
 func (v *VLI2View) segAt(idx uint32) vli2Segment {
 	off := v.segOff + int(idx)*vli2SegmentLen
+	b := v.raw[off : off+24]
 	return vli2Segment{
-		key:       binary.LittleEndian.Uint64(v.raw[off : off+8]),
-		slope:     math.Float64frombits(binary.LittleEndian.Uint64(v.raw[off+8 : off+16])),
-		intercept: int64(binary.LittleEndian.Uint64(v.raw[off+16 : off+24])),
+		key:       binary.LittleEndian.Uint64(b[0:8]),
+		slope:     math.Float64frombits(binary.LittleEndian.Uint64(b[8:16])),
+		intercept: int64(binary.LittleEndian.Uint64(b[16:24])),
 	}
 }
 
@@ -290,24 +290,28 @@ func (v *VLI2View) findSegInRange(start, end uint32, lo, hi int, key uint64) uin
 	if hi < lo {
 		hi = lo
 	}
-	// Find first index i in [lo, hi) with segKeyAt(start+i) > key; answer is i-1.
-	l, r := lo, hi
-	for l < r {
-		mid := int(uint(l+r) >> 1)
-		if v.segKeyAt(start+uint32(mid)) <= key {
-			l = mid + 1
-		} else {
-			r = mid
+	// Branchless binary search (compiles to CSEL on arm64 / CMOV on amd64):
+	// finds the largest index i in [lo, hi) with segKeyAt(start+i) <= key.
+	base := lo
+	size := hi - lo
+	if size <= 0 {
+		idx := lo - 1
+		if idx < 0 {
+			idx = 0
 		}
+		return start + uint32(idx)
 	}
-	idx := l - 1
-	if idx < 0 {
-		idx = 0
+	for size > 1 {
+		half := size >> 1
+		if v.segKeyAt(start+uint32(base+half)) <= key {
+			base += half
+		}
+		size -= half
 	}
-	if idx >= n {
-		idx = n - 1
+	if base > 0 && v.segKeyAt(start+uint32(base)) > key {
+		base--
 	}
-	return start + uint32(idx)
+	return start + uint32(base)
 }
 
 // PredictUint64 returns guaranteed inclusive-lo, exclusive-hi bounds [lo, hi)
@@ -376,18 +380,22 @@ func (v *VLI2View) LowerBoundUint64(keys []uint64, key uint64) int {
 	if hi > len(keys) {
 		hi = len(keys)
 	}
-	if lo > hi {
-		lo = hi
+	if lo >= hi {
+		return hi
 	}
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if keys[mid] < key {
-			lo = mid + 1
-		} else {
-			hi = mid
+	sub := keys[lo:hi]
+	base := 0
+	for size := len(sub); size > 1; {
+		half := size >> 1
+		if sub[base+half] < key {
+			base += half
 		}
+		size -= half
 	}
-	return lo
+	if sub[base] < key {
+		base++
+	}
+	return lo + base
 }
 
 // SearchUint64 searches for key in keys using the VLI2 index, returning the
@@ -407,18 +415,22 @@ func (v *VLI2View) LowerBoundInt64(keys []int64, key int64) int {
 	if hi > len(keys) {
 		hi = len(keys)
 	}
-	if lo > hi {
-		lo = hi
+	if lo >= hi {
+		return hi
 	}
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if keys[mid] < key {
-			lo = mid + 1
-		} else {
-			hi = mid
+	sub := keys[lo:hi]
+	base := 0
+	for size := len(sub); size > 1; {
+		half := size >> 1
+		if sub[base+half] < key {
+			base += half
 		}
+		size -= half
 	}
-	return lo
+	if sub[base] < key {
+		base++
+	}
+	return lo + base
 }
 
 // SearchInt64 searches for key in keys using the VLI2 index, returning the

@@ -1,6 +1,7 @@
 package storeio
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -692,27 +693,24 @@ func (b GlobalTabletCatalogBounds) extends(previous GlobalTabletCatalogBounds) b
 func globalTabletCatalogPut14(dst []byte, localID uint16, code uint16) {
 	bit := int(localID) * globalTabletCatalogPackedBits
 	at, shift := bit>>3, uint(bit&7)
-	word := uint32(dst[at]) | uint32(dst[at+1])<<8
-	if at+2 < len(dst) {
-		word |= uint32(dst[at+2]) << 16
+	val := uint32(code & 0x3fff)
+	mask := ^(uint32(0x3fff) << shift)
+	if at+4 <= len(dst) {
+		word := binary.LittleEndian.Uint32(dst[at:])
+		binary.LittleEndian.PutUint32(dst[at:], word&mask|val<<shift)
+		return
 	}
-	mask := uint32(0x3fff) << shift
-	word = word&^mask | uint32(code&0x3fff)<<shift
-	dst[at] = byte(word)
-	dst[at+1] = byte(word >> 8)
-	if at+2 < len(dst) {
-		dst[at+2] = byte(word >> 16)
-	}
+	word := uint32(binary.LittleEndian.Uint16(dst[at:]))
+	binary.LittleEndian.PutUint16(dst[at:], uint16(word&mask|val<<shift))
 }
 
 func globalTabletCatalogGet14(src []byte, localID uint16) uint16 {
 	bit := int(localID) * globalTabletCatalogPackedBits
 	at, shift := bit>>3, uint(bit&7)
-	word := uint32(src[at]) | uint32(src[at+1])<<8
-	if at+2 < len(src) {
-		word |= uint32(src[at+2]) << 16
+	if at+4 <= len(src) {
+		return uint16(binary.LittleEndian.Uint32(src[at:])>>shift) & 0x3fff
 	}
-	return uint16(word>>shift) & 0x3fff
+	return (binary.LittleEndian.Uint16(src[at:]) >> shift) & 0x3fff
 }
 
 func globalTabletCatalogCorrupt(detail string) error {

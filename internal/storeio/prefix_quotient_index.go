@@ -132,18 +132,18 @@ func (v *PrefixQuotientView) IsDeleted(entryIdx uint32) bool {
 
 func vpkqTag16(key []byte) uint16 {
 	// Chunked 8-byte mix for fast quotient tags on long composite/URL keys.
-	var h uint64 = 0x9e3779b97f4a7c15 ^ uint64(len(key))*0xbf58476d1ce4e5b9
+	n := len(key)
+	var h uint64 = 0x9e3779b97f4a7c15 ^ uint64(n)*0xbf58476d1ce4e5b9
 	i := 0
-	for i+8 <= len(key) {
-		h ^= binary.LittleEndian.Uint64(key[i : i+8])
+	for i+8 <= n {
+		h ^= binary.LittleEndian.Uint64(key[i:])
 		h *= 0x94d049bb133111eb
 		h ^= h >> 29
 		i += 8
 	}
-	for i < len(key) {
+	for ; i < n; i++ {
 		h ^= uint64(key[i])
 		h *= 0x100000001b3
-		i++
 	}
 	h ^= h >> 30
 	h *= 0xbf58476d1ce4e5b9

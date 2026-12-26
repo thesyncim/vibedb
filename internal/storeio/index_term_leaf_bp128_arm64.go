@@ -16,10 +16,22 @@ func bp128Unpack8Impl(src []byte, dst []uint32) {
 		d16 := dst[i : i+16]
 		_ = d16[15]
 		v := archsimd.LoadUint8x16Array((*[16]uint8)(s16))
-		v.ExtendLo8ToUint16().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d16[0:4]))
-		v.ConcatShiftBytesRight(v, 4).ExtendLo8ToUint16().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d16[4:8]))
-		v.ConcatShiftBytesRight(v, 8).ExtendLo8ToUint16().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d16[8:12]))
-		v.ConcatShiftBytesRight(v, 12).ExtendLo8ToUint16().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d16[12:16]))
+		lo16 := v.ExtendLo8ToUint16()
+		hi16 := v.HiToLo().ExtendLo8ToUint16()
+		lo16.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d16[0:4]))
+		lo16.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d16[4:8]))
+		hi16.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d16[8:12]))
+		hi16.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d16[12:16]))
+	}
+	if i+8 <= n {
+		var tail [16]uint8
+		copy(tail[:8], s[i:i+8])
+		lo16 := archsimd.LoadUint8x16Array(&tail).ExtendLo8ToUint16()
+		d8 := dst[i : i+8]
+		_ = d8[7]
+		lo16.ExtendLo4ToUint32().StoreArray((*[4]uint32)(d8[0:4]))
+		lo16.HiToLo().ExtendLo4ToUint32().StoreArray((*[4]uint32)(d8[4:8]))
+		i += 8
 	}
 	if i < n {
 		bp128Unpack8Scalar(s[i:n], dst[i:n])
