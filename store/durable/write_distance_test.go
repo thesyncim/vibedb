@@ -80,7 +80,9 @@ func TestFieldDeltaOverlayHitZeroLeaseVRT1AndZeroAllocs(t *testing.T) {
 	}
 
 	// Warm zero-alloc gates on the overlay-hit zero-lease VRT1 fast path.
+	var singleRuns, batchRuns int64
 	singleAllocs := alloctest.PerRun(50, func() {
+		singleRuns++
 		h, upd, err := tbl.UpdateJSONIntFieldDirect(keys[4], fieldVal, FieldDeltaAddInt64, 1)
 		if !h || !upd || err != nil {
 			t.Fatalf("alloc gate single: h=%v upd=%v err=%v", h, upd, err)
@@ -94,6 +96,7 @@ func TestFieldDeltaOverlayHitZeroLeaseVRT1AndZeroAllocs(t *testing.T) {
 		{Key: keys[6], FieldKey: fieldVal, Op: FieldDeltaAddInt64, Operand: 2},
 	}
 	batchAllocs := alloctest.PerRun(50, func() {
+		batchRuns++
 		if err := tbl.UpdateJSONIntFieldDirectBatch(batchOps); err != nil {
 			t.Fatalf("alloc gate batch: %v", err)
 		}
@@ -112,9 +115,9 @@ func TestFieldDeltaOverlayHitZeroLeaseVRT1AndZeroAllocs(t *testing.T) {
 			1: 999,
 			2: 3*10 + 5 + 100 + 23,
 			3: 777,
-			4: 5*10 + 5 + 51, // 1 warmup + 50 measured runs
-			5: 6*10 + 5 + 51,
-			6: 7*10 + 5 + 102,
+			4: 5*10 + 5 + singleRuns,
+			5: 6*10 + 5 + batchRuns,
+			6: 7*10 + 5 + 2*batchRuns,
 		}
 		var buf []byte
 		for idx, wantVal := range want {

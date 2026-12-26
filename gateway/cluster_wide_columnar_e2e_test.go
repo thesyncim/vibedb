@@ -722,7 +722,7 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 	var (
 		partFiles  []*os.File
 		partTables []*durable.Table
-		partSnaps  []durable.Snapshot
+		partSnaps  []*durable.Snapshot
 	)
 	defer func() {
 		for i := range partSnaps {
@@ -813,8 +813,8 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 			_ = f.Close()
 			t.Fatal(err)
 		}
-		var snap durable.Snapshot
-		if err := tbl.SnapshotInto(&snap); err != nil {
+		snap := new(durable.Snapshot)
+		if err := tbl.SnapshotInto(snap); err != nil {
 			_ = tbl.Close()
 			_ = f.Close()
 			t.Fatal(err)
@@ -880,7 +880,7 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 	var totalNeedle uint64
 	var totalSkippedVTT1, totalOverflowRead int
 	for _, snap := range partSnaps {
-		st, err := query.ScanCompressedFiltered(&snap, needlePreds, nil, &sc, nil)
+		st, err := query.ScanCompressedFiltered(snap, needlePreds, nil, &sc, nil)
 		if err != nil {
 			t.Fatalf("ScanCompressedFiltered: %v", err)
 		}
@@ -902,7 +902,7 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 		{Kind: query.PredBytesLike, Col: 5, Pattern: "%definitely_absent_needle_xyz_00%", PatternBytes: []byte("%definitely_absent_needle_xyz_00%")},
 	}
 	for bi, snap := range partSnaps {
-		st, err := query.ScanCompressedFiltered(&snap, absentPreds, nil, &sc, nil)
+		st, err := query.ScanCompressedFiltered(snap, absentPreds, nil, &sc, nil)
 		if err != nil {
 			t.Fatalf("absent scan block %d: %v", bi, err)
 		}
@@ -914,7 +914,7 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 	// Zero-decompression Equi-JOIN across all 3 wide blocks!
 	var gotJoin uint64
 	for bi, snap := range partSnaps {
-		cnt, _, err := query.CompressedDictHashJoin(&dimSnap, 0, &snap, 3, columnbatch.JoinInner, nil, &sc)
+		cnt, _, err := query.CompressedDictHashJoin(&dimSnap, 0, snap, 3, columnbatch.JoinInner, nil, &sc)
 		if err != nil {
 			t.Fatalf("CompressedDictHashJoin block %d: %v", bi, err)
 		}
@@ -928,7 +928,7 @@ func TestWideColumnarMultiBlockVTT1SealExpireAndCompressedQueries(t *testing.T) 
 	// Zero-decompression TimeBucket aggregation across all 3 wide blocks!
 	gotBuckets := make(map[int64]uint64)
 	for bi, snap := range partSnaps {
-		bks, _, err := query.CompressedTimeBucketAgg(&snap, 1, bucketWidth, nil, &sc, nil)
+		bks, _, err := query.CompressedTimeBucketAgg(snap, 1, bucketWidth, nil, &sc, nil)
 		if err != nil {
 			t.Fatalf("CompressedTimeBucketAgg block %d: %v", bi, err)
 		}
