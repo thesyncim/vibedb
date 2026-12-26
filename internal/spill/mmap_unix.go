@@ -4,6 +4,7 @@ package spill
 
 import (
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -19,7 +20,14 @@ const supported = true
 // mapping, not its lifetime total.
 var addressPool struct {
 	sync.Mutex
-	free map[int][]unsafe.Pointer
+	free     map[int][]unsafe.Pointer
+	retained atomic.Uint64
+}
+
+// RetainedAddressBytes returns the total virtual address bytes currently
+// parked in the retired-mapping address pool (read-only anonymous zero pages).
+func RetainedAddressBytes() uint64 {
+	return addressPool.retained.Load()
 }
 
 // mapRegion maps length bytes of file at offset read-only and shared. Pages
@@ -33,6 +41,7 @@ func mapRegion(file *fileHandle, offset uint64, length int) ([]byte, error) {
 	if list := addressPool.free[length]; len(list) > 0 {
 		addr = list[len(list)-1]
 		addressPool.free[length] = list[:len(list)-1]
+		addressPool.retained.Add(uint64(-length))
 		flags |= unix.MAP_FIXED
 	}
 	addressPool.Unlock()
@@ -47,16 +56,18 @@ func mapRegion(file *fileHandle, offset uint64, length int) ([]byte, error) {
 }
 
 // retireRegion drops region's file pages and parks its address range.
-func retireRegion(region []byte) {
+// Returns true if the file mapping was successfully replaced.
+func retireRegion(region []byte) bool {
 	if len(region) == 0 {
-		return
+		return true
 	}
 	addr := unsafe.Pointer(unsafe.SliceData(region))
 	if _, err := unix.MmapPtr(-1, 0, addr, uintptr(len(region)), unix.PROT_READ,
 		unix.MAP_PRIVATE|unix.MAP_ANON|unix.MAP_FIXED); err != nil {
-		return
+		return false
 	}
 	releaseAddress(addr, len(region))
+	return true
 }
 
 func releaseAddress(addr unsafe.Pointer, length int) {
@@ -65,5 +76,6 @@ func releaseAddress(addr unsafe.Pointer, length int) {
 		addressPool.free = make(map[int][]unsafe.Pointer)
 	}
 	addressPool.free[length] = append(addressPool.free[length], addr)
+	addressPool.retained.Add(uint64(length))
 	addressPool.Unlock()
 }

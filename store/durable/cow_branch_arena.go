@@ -1,6 +1,9 @@
 package durable
 
-import "hash/crc32"
+import (
+	"hash/crc32"
+	"slices"
+)
 
 // Pointer-free open-addressed hash tables, free-list node/leaf/branch pools,
 // coalescing payload arena, and synchronous inline refcount reclamation.
@@ -287,7 +290,12 @@ func (s *CowBranchStore) allocPayload(n uint64) uint64 {
 		}
 	}
 	off := uint64(len(s.payload))
-	s.payload = append(s.payload, make([]byte, n)...)
+	need := int(off + n)
+	if cap(s.payload) < need {
+		s.payload = slices.Grow(s.payload, int(n))
+	}
+	s.payload = s.payload[:need]
+	clear(s.payload[off:need])
 	return off
 }
 
@@ -298,34 +306,54 @@ func (s *CowBranchStore) freePayload(off, n uint64) {
 	end := off + n
 	if end == uint64(len(s.payload)) {
 		s.payload = s.payload[:off]
-		for changed := true; changed; {
-			changed = false
-			for i := 0; i < len(s.freeSpans); i++ {
-				if s.freeSpans[i].off+s.freeSpans[i].len == uint64(len(s.payload)) {
-					s.payload = s.payload[:s.freeSpans[i].off]
-					last := len(s.freeSpans) - 1
-					s.freeSpans[i] = s.freeSpans[last]
-					s.freeSpans = s.freeSpans[:last]
-					changed = true
-					break
-				}
-			}
-		}
+		s.trimTrailingFreeSpans()
 		return
 	}
+	clear(s.payload[off:end])
+	// Two-sided coalescing: merge with both a left neighbor ending at off and
+	// a right neighbor starting at end so bridging frees never fragment the arena.
+	leftIdx, rightIdx := -1, -1
 	for i := range s.freeSpans {
-		sp := &s.freeSpans[i]
+		sp := s.freeSpans[i]
 		if sp.off+sp.len == off {
-			sp.len += n
-			return
-		}
-		if end == sp.off {
-			sp.off = off
-			sp.len += n
-			return
+			leftIdx = i
+		} else if end == sp.off {
+			rightIdx = i
 		}
 	}
-	s.freeSpans = append(s.freeSpans, cowFreeSpan{off: off, len: n})
+	switch {
+	case leftIdx >= 0 && rightIdx >= 0:
+		s.freeSpans[leftIdx].len += n + s.freeSpans[rightIdx].len
+		last := len(s.freeSpans) - 1
+		s.freeSpans[rightIdx] = s.freeSpans[last]
+		s.freeSpans = s.freeSpans[:last]
+		s.trimTrailingFreeSpans()
+	case leftIdx >= 0:
+		s.freeSpans[leftIdx].len += n
+		s.trimTrailingFreeSpans()
+	case rightIdx >= 0:
+		s.freeSpans[rightIdx].off = off
+		s.freeSpans[rightIdx].len += n
+		s.trimTrailingFreeSpans()
+	default:
+		s.freeSpans = append(s.freeSpans, cowFreeSpan{off: off, len: n})
+	}
+}
+
+func (s *CowBranchStore) trimTrailingFreeSpans() {
+	for changed := true; changed; {
+		changed = false
+		for i := 0; i < len(s.freeSpans); i++ {
+			if s.freeSpans[i].off+s.freeSpans[i].len == uint64(len(s.payload)) {
+				s.payload = s.payload[:s.freeSpans[i].off]
+				last := len(s.freeSpans) - 1
+				s.freeSpans[i] = s.freeSpans[last]
+				s.freeSpans = s.freeSpans[:last]
+				changed = true
+				break
+			}
+		}
+	}
 }
 
 func (s *CowBranchStore) allocLeaf(d ContentHash, payload []byte) uint32 {

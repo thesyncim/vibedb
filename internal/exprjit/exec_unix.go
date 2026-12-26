@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // This is the ONLY file in internal/exprjit permitted to import unsafe.
@@ -30,6 +32,7 @@ type execEntry struct {
 	fp            uint64
 	vp            *VerifiedProgram
 	mem           []byte
+	trackID       uint64
 	codePtr       uintptr
 	codeNoNullPtr uintptr
 	native        bool
@@ -39,8 +42,15 @@ type execEntry struct {
 
 func (e *execEntry) release() {
 	if e.mem != nil {
-		_ = unix.Munmap(e.mem)
+		mem := e.mem
+		id := e.trackID
+		if err := unix.Munmap(mem); err != nil {
+			// Leave e.mem and e.trackID intact so live charge stays exact.
+			return
+		}
+		memlife.RecordFree(memlife.TagExprJIT, id, uint64(cap(mem)))
 		e.mem = nil
+		e.trackID = 0
 		e.codePtr = 0
 		e.codeNoNullPtr = 0
 	}
@@ -64,6 +74,7 @@ type CompiledProgram struct {
 // Safe to call multiple times; a finalizer also guards against omitted calls.
 func (cp *CompiledProgram) Release() {
 	if cp != nil && cp.released.CompareAndSwap(false, true) {
+		runtime.SetFinalizer(cp, nil)
 		cp.entry.dropRef()
 	}
 }
@@ -85,6 +96,10 @@ func (cp *CompiledProgram) IsNative() bool {
 func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if cp == nil || cp.vp == nil || res == nil {
 		return ErrBounds
+	}
+	if cp.released.Load() {
+		memlife.RecordUseAfterClose(memlife.TagExprJIT)
+		return ErrCacheClosed
 	}
 	if !cp.IsNative() {
 		if cp.vp.Program.Sink == SinkTopKF64 {
@@ -337,7 +352,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		return nil, err
 	}
 
-	mem, codePtr, noNullPtr, err := mapWXExecutablePair(raw, noNullRaw, c.pageSize)
+	mem, trackID, codePtr, noNullPtr, err := mapWXExecutablePair(raw, noNullRaw, c.pageSize)
 	if err != nil {
 		// OS runtime denied executable mmap/mprotect: safe interpreter fallback.
 		e := &execEntry{fp: vp.FP, vp: vp, native: false}
@@ -348,6 +363,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		fp:            vp.FP,
 		vp:            optVP,
 		mem:           mem,
+		trackID:       trackID,
 		codePtr:       codePtr,
 		codeNoNullPtr: noNullPtr,
 		native:        true,
@@ -480,7 +496,7 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 	}
 }
 
-func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uintptr, uintptr, error) {
+func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uint64, uintptr, uintptr, error) {
 	if pageSize <= 0 {
 		pageSize = 4096
 	}
@@ -491,19 +507,22 @@ func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uintptr
 	}
 	allocLen := (total + pageSize - 1) &^ (pageSize - 1)
 	if allocLen == 0 {
-		return nil, 0, 0, ErrVerifyRejected
+		return nil, 0, 0, 0, ErrVerifyRejected
 	}
 	mem, err := unix.Mmap(-1, 0, allocLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
+	trackID := memlife.RecordAlloc(memlife.TagExprJIT, uint64(cap(mem)))
 	copy(mem, code)
 	if len(noNullCode) > 0 {
 		copy(mem[noNullOff:], noNullCode)
 	}
 	if err := unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC); err != nil {
-		_ = unix.Munmap(mem)
-		return nil, 0, 0, err
+		if uerr := unix.Munmap(mem); uerr == nil {
+			memlife.RecordFree(memlife.TagExprJIT, trackID, uint64(cap(mem)))
+		}
+		return nil, 0, 0, 0, err
 	}
 	ptr := uintptr(unsafe.Pointer(&mem[0]))
 	var noNullPtr uintptr
@@ -511,7 +530,7 @@ func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uintptr
 		noNullPtr = ptr + uintptr(noNullOff)
 	}
 	flushICacheHost(ptr, uintptr(total))
-	return mem, ptr, noNullPtr, nil
+	return mem, trackID, ptr, noNullPtr, nil
 }
 
 // CompiledPacked holds a verified native zero-decompression packed-column
@@ -520,6 +539,7 @@ type CompiledPacked struct {
 	q        PackedQuery
 	pl       packedPlan
 	mem      []byte
+	trackID  uint64
 	codePtr  uintptr
 	native   bool
 	released atomic.Bool
@@ -530,11 +550,21 @@ func (cp *CompiledPacked) IsNative() bool { return cp != nil && cp.native }
 
 // Release unmaps the executable page backing cp.
 func (cp *CompiledPacked) Release() {
-	if cp != nil && cp.released.CompareAndSwap(false, true) && cp.mem != nil {
-		_ = unix.Munmap(cp.mem)
-		cp.mem = nil
-		cp.codePtr = 0
-		cp.native = false
+	if cp != nil && cp.released.CompareAndSwap(false, true) {
+		runtime.SetFinalizer(cp, nil)
+		if cp.mem != nil {
+			mem := cp.mem
+			id := cp.trackID
+			if err := unix.Munmap(mem); err != nil {
+				cp.released.Store(false)
+				return
+			}
+			memlife.RecordFree(memlife.TagExprJIT, id, uint64(cap(mem)))
+			cp.mem = nil
+			cp.trackID = 0
+			cp.codePtr = 0
+			cp.native = false
+		}
 	}
 }
 
@@ -566,11 +596,11 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 	if err != nil {
 		return nil, err
 	}
-	mem, ptr, _, merr := mapWXExecutablePair(raw, nil, unix.Getpagesize())
+	mem, trackID, ptr, _, merr := mapWXExecutablePair(raw, nil, unix.Getpagesize())
 	if merr != nil {
 		return &CompiledPacked{q: q, pl: pl, native: false}, nil
 	}
-	cp := &CompiledPacked{q: q, pl: pl, mem: mem, codePtr: ptr, native: true}
+	cp := &CompiledPacked{q: q, pl: pl, mem: mem, trackID: trackID, codePtr: ptr, native: true}
 	if err := verifyPackedSelfCheck(q, cp.Eval); err != nil {
 		cp.Release()
 		return &CompiledPacked{q: q, pl: pl, native: false}, nil
@@ -583,6 +613,10 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices []uint32, res *EvalResult) error {
 	if cp == nil || res == nil || rowCount < 0 {
 		return ErrBounds
+	}
+	if cp.released.Load() {
+		memlife.RecordUseAfterClose(memlife.TagExprJIT)
+		return ErrCacheClosed
 	}
 	if !cp.native {
 		return EvalPackedFallback(cp.q, col, rowCount, rowBase, outIndices, res)

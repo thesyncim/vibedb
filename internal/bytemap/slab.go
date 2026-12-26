@@ -1,14 +1,20 @@
 package bytemap
 
-import "math"
+import (
+	"math"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
+)
 
 // OrderedSlab stores an ordered sequence of byte slices in a single contiguous
 // arena indexed by parallel uint32 offset and length arrays, eliminating []string
 // headers and GC pointer scanning. Not safe for concurrent use.
 type OrderedSlab struct {
-	arena []byte
-	offs  []uint32
-	lens  []uint32
+	arena    []byte
+	arenaReg *memlife.Region
+	backend  memlife.Backend
+	offs     []uint32
+	lens     []uint32
 }
 
 // NewOrderedSlab returns an OrderedSlab pre-allocated for countHint items and
@@ -25,11 +31,28 @@ func NewOrderedSlab(countHint, byteHint int) *OrderedSlab {
 	return s
 }
 
+// NewOrderedSlabWithBackend returns an OrderedSlab whose byte arena is allocated
+// through backend (charged to memlife.TagByteMap) and released by Close.
+func NewOrderedSlabWithBackend(countHint, byteHint int, b memlife.Backend) *OrderedSlab {
+	s := &OrderedSlab{backend: b}
+	if countHint > 0 {
+		s.offs = make([]uint32, 0, countHint)
+		s.lens = make([]uint32, 0, countHint)
+	}
+	if byteHint > 0 {
+		s.arena, s.arenaReg = allocArenaSlice(b, byteHint)
+	}
+	return s
+}
+
 // Append copies b into the slab and records its offset and length.
 // Panics with ErrArenaOverflow if total bytes would exceed uint32 range.
 func (s *OrderedSlab) Append(b []byte) {
 	if uint64(len(s.arena))+uint64(len(b)) > math.MaxUint32 {
 		panic(ErrArenaOverflow)
+	}
+	if s.backend != nil && len(s.arena)+len(b) > cap(s.arena) {
+		s.arena, s.arenaReg = growArenaSlice(s.backend, s.arena, s.arenaReg, len(b))
 	}
 	off := uint32(len(s.arena))
 	s.arena = append(s.arena, b...)
@@ -74,4 +97,18 @@ func (s *OrderedSlab) Reset() {
 	s.arena = s.arena[:0]
 	s.offs = s.offs[:0]
 	s.lens = s.lens[:0]
+}
+
+// Close releases any backend-managed arena region and detaches all backing
+// arrays immediately. Safe to call multiple times.
+func (s *OrderedSlab) Close() error {
+	var err error
+	if s.arenaReg != nil {
+		err = s.arenaReg.Close()
+		s.arenaReg = nil
+	}
+	s.arena = nil
+	s.offs = nil
+	s.lens = nil
+	return err
 }

@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // Windows strict W^X runtime:
@@ -29,6 +31,7 @@ type execEntry struct {
 	vp            *VerifiedProgram
 	base          uintptr
 	allocLen      uintptr
+	trackID       uint64
 	codePtr       uintptr
 	codeNoNullPtr uintptr
 	native        bool
@@ -38,9 +41,13 @@ type execEntry struct {
 
 func (e *execEntry) release() {
 	if e.base != 0 {
-		_ = windows.VirtualFree(e.base, 0, windows.MEM_RELEASE)
+		if err := windows.VirtualFree(e.base, 0, windows.MEM_RELEASE); err != nil {
+			return
+		}
+		memlife.RecordFree(memlife.TagExprJIT, e.trackID, uint64(e.allocLen))
 		e.base = 0
 		e.allocLen = 0
+		e.trackID = 0
 		e.codePtr = 0
 		e.codeNoNullPtr = 0
 	}
@@ -63,6 +70,7 @@ type CompiledProgram struct {
 // Release drops this handle's reference to the backing executable mapping.
 func (cp *CompiledProgram) Release() {
 	if cp != nil && cp.released.CompareAndSwap(false, true) {
+		runtime.SetFinalizer(cp, nil)
 		cp.entry.dropRef()
 	}
 }
@@ -83,6 +91,10 @@ func (cp *CompiledProgram) IsNative() bool {
 func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if cp == nil || cp.vp == nil || res == nil {
 		return ErrBounds
+	}
+	if cp.released.Load() {
+		memlife.RecordUseAfterClose(memlife.TagExprJIT)
+		return ErrCacheClosed
 	}
 	if !cp.IsNative() {
 		if cp.vp.Program.Sink == SinkTopKF64 {
@@ -327,7 +339,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, allocLen, codePtr, noNullPtr, err := mapWXWindowsPair(raw, noNullRaw, c.pageSize)
+	base, allocLen, trackID, codePtr, noNullPtr, err := mapWXWindowsPair(raw, noNullRaw, c.pageSize)
 	if err != nil {
 		e := &execEntry{fp: vp.FP, vp: vp, native: false}
 		return &CompiledProgram{entry: e, vp: vp}, nil
@@ -338,6 +350,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		vp:            optVP,
 		base:          base,
 		allocLen:      allocLen,
+		trackID:       trackID,
 		codePtr:       codePtr,
 		codeNoNullPtr: noNullPtr,
 		native:        true,
@@ -453,7 +466,7 @@ func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
 
 var procRtlMoveMemory = windows.NewLazySystemDLL("kernel32.dll").NewProc("RtlMoveMemory")
 
-func mapWXWindowsPair(code, noNullCode []byte, pageSize int) (uintptr, uintptr, uintptr, uintptr, error) {
+func mapWXWindowsPair(code, noNullCode []byte, pageSize int) (uintptr, uintptr, uint64, uintptr, uintptr, error) {
 	if pageSize <= 0 {
 		pageSize = 4096
 	}
@@ -464,12 +477,13 @@ func mapWXWindowsPair(code, noNullCode []byte, pageSize int) (uintptr, uintptr, 
 	}
 	allocLen := uintptr((total + pageSize - 1) &^ (pageSize - 1))
 	if allocLen == 0 {
-		return 0, 0, 0, 0, ErrVerifyRejected
+		return 0, 0, 0, 0, 0, ErrVerifyRejected
 	}
 	base, err := windows.VirtualAlloc(0, allocLen, windows.MEM_COMMIT|windows.MEM_RESERVE, windows.PAGE_READWRITE)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, 0, 0, err
 	}
+	trackID := memlife.RecordAlloc(memlife.TagExprJIT, uint64(allocLen))
 	if len(code) > 0 {
 		_, _, _ = procRtlMoveMemory.Call(base, uintptr(unsafe.Pointer(&code[0])), uintptr(len(code)))
 		runtime.KeepAlive(code)
@@ -480,15 +494,17 @@ func mapWXWindowsPair(code, noNullCode []byte, pageSize int) (uintptr, uintptr, 
 	}
 	var oldProt uint32
 	if err := windows.VirtualProtect(base, allocLen, windows.PAGE_EXECUTE_READ, &oldProt); err != nil {
-		_ = windows.VirtualFree(base, 0, windows.MEM_RELEASE)
-		return 0, 0, 0, 0, err
+		if ferr := windows.VirtualFree(base, 0, windows.MEM_RELEASE); ferr == nil {
+			memlife.RecordFree(memlife.TagExprJIT, trackID, uint64(allocLen))
+		}
+		return 0, 0, 0, 0, 0, err
 	}
 	flushICacheHost(base, uintptr(total))
 	var noNullPtr uintptr
 	if len(noNullCode) > 0 {
 		noNullPtr = base + uintptr(noNullOff)
 	}
-	return base, allocLen, base, noNullPtr, nil
+	return base, allocLen, trackID, base, noNullPtr, nil
 }
 
 // CompiledPacked holds a verified Windows W^X packed-column SIMD kernel (or fallback).
@@ -496,6 +512,8 @@ type CompiledPacked struct {
 	q        PackedQuery
 	pl       packedPlan
 	base     uintptr
+	allocLen uintptr
+	trackID  uint64
 	native   bool
 	released atomic.Bool
 }
@@ -505,10 +523,19 @@ func (cp *CompiledPacked) IsNative() bool { return cp != nil && cp.native }
 
 // Release frees the VirtualAlloc page backing cp.
 func (cp *CompiledPacked) Release() {
-	if cp != nil && cp.released.CompareAndSwap(false, true) && cp.base != 0 {
-		_ = windows.VirtualFree(cp.base, 0, windows.MEM_RELEASE)
-		cp.base = 0
-		cp.native = false
+	if cp != nil && cp.released.CompareAndSwap(false, true) {
+		runtime.SetFinalizer(cp, nil)
+		if cp.base != 0 {
+			if err := windows.VirtualFree(cp.base, 0, windows.MEM_RELEASE); err != nil {
+				cp.released.Store(false)
+				return
+			}
+			memlife.RecordFree(memlife.TagExprJIT, cp.trackID, uint64(cp.allocLen))
+			cp.base = 0
+			cp.allocLen = 0
+			cp.trackID = 0
+			cp.native = false
+		}
 	}
 }
 
@@ -537,11 +564,11 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 	if err != nil {
 		return nil, err
 	}
-	base, _, _, _, merr := mapWXWindowsPair(raw, nil, 4096)
+	base, allocLen, trackID, _, _, merr := mapWXWindowsPair(raw, nil, 4096)
 	if merr != nil {
 		return &CompiledPacked{q: q, pl: pl, native: false}, nil
 	}
-	cp := &CompiledPacked{q: q, pl: pl, base: base, native: true}
+	cp := &CompiledPacked{q: q, pl: pl, base: base, allocLen: allocLen, trackID: trackID, native: true}
 	if err := verifyPackedSelfCheck(q, cp.Eval); err != nil {
 		cp.Release()
 		return &CompiledPacked{q: q, pl: pl, native: false}, nil
@@ -554,6 +581,10 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices []uint32, res *EvalResult) error {
 	if cp == nil || res == nil || rowCount < 0 {
 		return ErrBounds
+	}
+	if cp.released.Load() {
+		memlife.RecordUseAfterClose(memlife.TagExprJIT)
+		return ErrCacheClosed
 	}
 	if !cp.native {
 		return EvalPackedFallback(cp.q, col, rowCount, rowBase, outIndices, res)

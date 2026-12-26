@@ -28,6 +28,8 @@ import (
 	"os"
 	"strconv"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -80,8 +82,9 @@ const filePrefix = "vibedb-spill-"
 
 // mapping is one live region and the file offset it maps.
 type mapping struct {
-	off uint64
-	mem []byte
+	off     uint64
+	mem     []byte
+	trackID uint64
 }
 
 // Create makes a scratch file in dir (os.TempDir when empty). The file is
@@ -137,7 +140,9 @@ func (f *File) Close() error {
 		return nil
 	}
 	for _, region := range f.regions {
-		retireRegion(region.mem)
+		if retireRegion(region.mem) {
+			memlife.RecordFree(memlife.TagSpill, region.trackID, uint64(len(region.mem)))
+		}
 	}
 	// Keep only small descriptor lists, never file mappings or handles.
 	f.regions = resetRegions(f.regions)
@@ -213,22 +218,33 @@ func (f *File) region(size uint64) (uint64, []byte, error) {
 	if err != nil {
 		return 0, nil, f.fail(err)
 	}
-	f.regions = append(f.regions, mapping{off: off, mem: mem})
+	id := memlife.RecordAlloc(memlife.TagSpill, uint64(len(mem)))
+	f.regions = append(f.regions, mapping{off: off, mem: mem, trackID: id})
 	return off, mem, nil
 }
 
 // unmap retires a region nobody else references. Its file range stays
 // allocated: an Index's old tables sum to less than its current one.
 func (f *File) unmap(mem []byte) {
+	var trackID uint64
+	var found bool
 	for i, region := range f.regions {
 		if len(region.mem) != 0 && &region.mem[0] == &mem[0] {
+			trackID = region.trackID
+			found = true
 			f.regions[i] = f.regions[len(f.regions)-1]
 			f.regions[len(f.regions)-1] = mapping{}
 			f.regions = f.regions[:len(f.regions)-1]
 			break
 		}
 	}
-	retireRegion(mem)
+	if !found {
+		memlife.RecordDoubleFree(memlife.TagSpill)
+		return
+	}
+	if retireRegion(mem) {
+		memlife.RecordFree(memlife.TagSpill, trackID, uint64(len(mem)))
+	}
 }
 
 // touch accounts mapped bytes read and trims the resident set once enough
