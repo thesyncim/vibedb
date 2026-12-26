@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb/internal/pageio"
 )
 
 func openSyncGroupCommitTable(t testing.TB, opts Options) (*Table, string) {
@@ -562,4 +564,95 @@ func TestValidatePrimaryMutationPayloadTypedRowAllocs(t *testing.T) {
 	}); n != 0 {
 		t.Fatalf("validation allocated %v times, want 0", n)
 	}
+}
+
+func TestGroupCommitEWMAFullSyncAdaptationAndCacheLineIsolation(t *testing.T) {
+	// Verify sharp upward step reacts faster (alpha = 1/4) than steady state (1/8)
+	// and F_FULLFSYNC windows adapt to observed barrier duration.
+	prev := pageio.EffectiveWALSyncMethod()
+	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsyncWritethrough); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pageio.SetDefaultWALSyncMethod(prev) })
+
+	var ewma syncDurationEWMA
+	if got := adaptiveFullSyncWait(ewma.load()); got != groupCommitBurstWait {
+		t.Fatalf("cold full-sync wait = %v, want %v", got, groupCommitBurstWait)
+	}
+	if got := adaptiveSyncHold(pageio.WALSyncFsyncWritethrough, ewma.load(), false); got != groupCommitBurstHold {
+		t.Fatalf("cold full-sync hold = %v, want %v", got, groupCommitBurstHold)
+	}
+	ewma.record(200 * time.Microsecond)
+	ewma.record(1000 * time.Microsecond) // 5x jump -> alpha=1/4 -> 400us
+	if got := time.Duration(ewma.load()); got != 400*time.Microsecond {
+		t.Fatalf("sharp upward step ewma = %v, want 400us", got)
+	}
+	fastFullWait := adaptiveFullSyncWait(int64(480 * time.Microsecond))
+	slowFullWait := adaptiveFullSyncWait(int64(4 * time.Millisecond))
+	if fastFullWait != 80*time.Microsecond || slowFullWait != groupCommitBurstWait {
+		t.Fatalf("adaptiveFullSyncWait: fast=%v slow=%v", fastFullWait, slowFullWait)
+	}
+	fastFullHold := adaptiveSyncHold(pageio.WALSyncFsyncWritethrough, int64(500*time.Microsecond), false)
+	slowFullHold := adaptiveSyncHold(pageio.WALSyncFsyncWritethrough, int64(4*time.Millisecond), false)
+	if fastFullHold != 100*time.Microsecond || slowFullHold != groupCommitBurstHold {
+		t.Fatalf("adaptiveSyncHold full: fast=%v slow=%v", fastFullHold, slowFullHold)
+	}
+
+	// Verify linearizable concurrent mode switches produce zero torn reads.
+	var modeEWMA syncDurationEWMA
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 2000 {
+			modeEWMA.recordForMode(pageio.WALSyncFsync, 25*time.Microsecond)
+			modeEWMA.recordForMode(pageio.WALSyncFsyncWritethrough, 3*time.Millisecond)
+		}
+		close(done)
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				if v := modeEWMA.loadForMode(pageio.WALSyncFsync); v != 0 && v != int64(25*time.Microsecond) {
+					t.Errorf("torn fsync ewma sample: %d", v)
+					return
+				}
+				if v := modeEWMA.loadForMode(pageio.WALSyncFsyncWritethrough); v != 0 && v != int64(3*time.Millisecond) {
+					t.Errorf("torn full-sync ewma sample: %d", v)
+					return
+				}
+			}
+		}
+	}()
+	wg.Wait()
+
+	// Verify cache-line isolation across hot fields in combiner and walRing.
+	assertSeparated := func(name string, typ reflect.Type, a, b string) {
+		fa, ok := typ.FieldByName(a)
+		if !ok {
+			t.Fatalf("%s missing field %s", name, a)
+		}
+		fb, ok := typ.FieldByName(b)
+		if !ok {
+			t.Fatalf("%s missing field %s", name, b)
+		}
+		if fb.Offset-fa.Offset < combinerCacheLineBytes {
+			t.Fatalf("%s.%s (%d) and %s (%d) share cache line (<%d)", name, a, fa.Offset, b, fb.Offset, combinerCacheLineBytes)
+		}
+	}
+	combType := reflect.TypeOf(primaryMutationCombiner{})
+	assertSeparated("primaryMutationCombiner", combType, "cond", "closedFlag")
+	assertSeparated("primaryMutationCombiner", combType, "lastBatchSize", "queueLen")
+	assertSeparated("primaryMutationCombiner", combType, "syncEWMA", "mu")
+	assertSeparated("primaryMutationCombiner", combType, "closed", "group")
+
+	ringType := reflect.TypeOf(walRing{})
+	assertSeparated("walRing", ringType, "freeMask", "leaderState")
+	assertSeparated("walRing", ringType, "lastBatchSize", "queueLen")
+	assertSeparated("walRing", ringType, "syncEWMA", "mu")
 }

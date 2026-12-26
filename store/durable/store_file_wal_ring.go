@@ -10,15 +10,11 @@ import (
 )
 
 const (
-	walRingSize      = 64
-	walRingKeyCap    = 64
-	walRingDocCap    = 512
-	walRingTypedCap  = 16
-	walRingMaxBatch  = 256
-	walRingHoldFsync = 60 * time.Microsecond
-	walRingWaitFsync = 40 * time.Microsecond
-	walRingHoldFull  = 500 * time.Microsecond
-	walRingWaitFull  = 450 * time.Microsecond
+	walRingSize     = 64
+	walRingKeyCap   = 64
+	walRingDocCap   = 512
+	walRingTypedCap = 16
+	walRingMaxBatch = 256
 )
 
 // walRingSlot holds one caller-encoded typed insert payload. Encoding runs
@@ -81,21 +77,33 @@ var walRingSlotPool = sync.Pool{
 }
 
 type walRing struct {
-	slots         [walRingSize]walRingSlot
-	freeMask      atomic.Uint64 // bit i = 1 means slots[i] is free
-	leaderState   atomic.Int64  // 0=idle, -1=running, >0=hold deadline ns
-	queueLen      atomic.Int32
+	slots [walRingSize]walRingSlot
+
+	_ [combinerCacheLineBytes]byte
+
+	freeMask atomic.Uint64 // bit i = 1 means slots[i] is free
+
+	_ [combinerCacheLineBytes]byte
+
+	leaderState   atomic.Int64 // 0=idle, -1=running, >0=hold deadline ns
 	lastBatchSize atomic.Int32
-	syncEWMA      syncDurationEWMA
-	mu            sync.Mutex
-	running       bool
-	ringBuf       []*walRingSlot
-	ringMask      uint32
-	ringHead      uint32
-	ringTail      uint32
-	ringLen       int
-	group         [walRingMaxBatch]*walRingSlot
-	sortOrder     [walRingMaxBatch]int
+
+	_ [combinerCacheLineBytes]byte
+
+	queueLen atomic.Int32
+	syncEWMA syncDurationEWMA
+
+	_ [combinerCacheLineBytes]byte
+
+	mu        sync.Mutex
+	running   bool
+	ringBuf   []*walRingSlot
+	ringMask  uint32
+	ringHead  uint32
+	ringTail  uint32
+	ringLen   int
+	group     [walRingMaxBatch]*walRingSlot
+	sortOrder [walRingMaxBatch]int
 }
 
 var (
@@ -186,6 +194,9 @@ func (r *walRing) acquireSlot() *walRingSlot {
 
 func (r *walRing) releaseSlot(s *walRingSlot) {
 	poolIdx := s.poolIdx
+	if len(s.typedCols) > 0 {
+		clear(s.typedBuf[:len(s.typedCols)])
+	}
 	s.key = nil
 	s.doc = nil
 	s.typedCols = nil
@@ -238,6 +249,9 @@ func (r *walRing) releaseSlots(slots []*walRingSlot) {
 	var mask uint64
 	for _, s := range slots {
 		poolIdx := s.poolIdx
+		if len(s.typedCols) > 0 {
+			clear(s.typedBuf[:len(s.typedCols)])
+		}
 		s.key = nil
 		s.doc = nil
 		s.typedCols = nil
@@ -254,10 +268,6 @@ func (r *walRing) releaseSlots(slots []*walRingSlot) {
 	if mask != 0 {
 		r.freeMask.Or(mask)
 	}
-}
-
-func walRingTimings() (hold, wait time.Duration) {
-	return groupCommitBurstHoldForSync(), groupCommitBurstWaitForSync()
 }
 
 // SubmitTypedInsert encodes key, canonical JSON doc, and optional pre-derived
@@ -282,16 +292,23 @@ func (c *Table) SubmitTypedInsert(
 		return putErr == nil || c.Generation() != before, putErr
 	}
 	ring := getWALRing(c)
-	// Fast uncontended single-writer check: avoid waiting when idle.
-	if st := ring.leaderState.Load(); st == 0 && ring.queueLen.Load() == 0 {
-		if c.writer.TryLock() {
+	// Fast uncontended single-writer check: avoid waiting when idle or once the
+	// post-wave burst hold has expired.
+	if st := ring.leaderState.Load(); st == 0 {
+		if ring.queueLen.Load() == 0 && c.writer.TryLock() {
 			c.writer.Unlock()
 			_, putErr := c.PutWithTypedColumns(key, doc, typedCols)
 			return putErr == nil || c.Generation() != before, putErr
 		}
 	} else if st > 0 && time.Now().UnixNano() >= st {
-		ring.leaderState.CompareAndSwap(st, 0)
-		ring.lastBatchSize.Store(0)
+		if ring.leaderState.CompareAndSwap(st, 0) {
+			ring.lastBatchSize.Store(0)
+			if ring.queueLen.Load() == 0 && c.writer.TryLock() {
+				c.writer.Unlock()
+				_, putErr := c.PutWithTypedColumns(key, doc, typedCols)
+				return putErr == nil || c.Generation() != before, putErr
+			}
+		}
 	}
 
 	// Acquire a free slot (~10ns), then encode key/doc/typedCols completely
@@ -379,28 +396,39 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 	}
 
 	ring := getWALRing(c)
-	// Fast uncontended 1-client path: avoid sync.Pool and channel round-trip.
-	if st := ring.leaderState.Load(); st == 0 && ring.queueLen.Load() == 0 {
-		if c.writer.TryLock() {
-			fallback := c.applyTypedInsertBatchDirectLocked(entries, outPublished, outErr)
-			c.writer.Unlock()
-			if fallback {
-				// Pre-publish failure without poison: isolate per-row outside writer.Lock.
-				for i := range n {
-					if outErr[i] != nil || outPublished[i] {
-						continue
-					}
-					e := &entries[i]
-					_, rErr := c.PutWithTypedColumns(e.Key, e.Doc, e.TypedCols)
-					outPublished[i] = rErr == nil || c.Generation() != e.Before
-					outErr[i] = rErr
+	// Fast uncontended 1-client path: avoid sync.Pool and channel round-trip
+	// when idle or once the post-wave burst hold has expired.
+	tryDirectBatch := func() bool {
+		if ring.queueLen.Load() != 0 || !c.writer.TryLock() {
+			return false
+		}
+		fallback := c.applyTypedInsertBatchDirectLocked(entries, outPublished, outErr)
+		c.writer.Unlock()
+		if fallback {
+			// Pre-publish failure without poison: isolate per-row outside writer.Lock.
+			for i := range n {
+				if outErr[i] != nil || outPublished[i] {
+					continue
 				}
+				e := &entries[i]
+				_, rErr := c.PutWithTypedColumns(e.Key, e.Doc, e.TypedCols)
+				outPublished[i] = rErr == nil || c.Generation() != e.Before
+				outErr[i] = rErr
 			}
+		}
+		return true
+	}
+	if st := ring.leaderState.Load(); st == 0 {
+		if tryDirectBatch() {
 			return
 		}
 	} else if st > 0 && time.Now().UnixNano() >= st {
-		ring.leaderState.CompareAndSwap(st, 0)
-		ring.lastBatchSize.Store(0)
+		if ring.leaderState.CompareAndSwap(st, 0) {
+			ring.lastBatchSize.Store(0)
+			if tryDirectBatch() {
+				return
+			}
+		}
 	}
 
 	bw := walRingBatchWaiterPool.Get().(*walRingBatchWaiter)

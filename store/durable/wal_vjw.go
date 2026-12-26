@@ -179,7 +179,12 @@ type SOTAEngine struct {
 	walBytes  int64
 	groupWAL  *storeio.VJWGroupWAL
 
-	nextLSN       atomic.Uint64
+	_ [combinerCacheLineBytes]byte
+
+	nextLSN atomic.Uint64
+
+	_ [combinerCacheLineBytes]byte
+
 	maxAppliedLSN uint64
 	checkpointLSN uint64
 	nextLeafSeq   uint64

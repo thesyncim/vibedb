@@ -17,6 +17,10 @@ const primaryMutationCombinerMaxGroup = groupCommitMaxBatch
 // pin giant buffers across pooled requests.
 const primaryMutationPoolMaxBufBytes = 64 << 10
 
+// combinerCacheLineBytes separates contended atomics, mutexes, and leader
+// scratch across cache lines on both 64-byte (x86) and 128-byte (ARM64 M-series).
+const combinerCacheLineBytes = 128
+
 type primaryMutationKind uint8
 
 const (
@@ -33,10 +37,11 @@ type primaryMutationRequest struct {
 	key         []byte
 	value       []byte
 
-	created bool
-	deleted bool
-	err     error
-	done    chan struct{}
+	created  bool
+	deleted  bool
+	err      error
+	done     chan struct{}
+	nextWake *primaryMutationRequest
 }
 
 func (r *primaryMutationRequest) signal() {
@@ -67,6 +72,7 @@ func acquirePrimaryMutationRequest(
 	req.promoted = false
 	req.needsDirect = false
 	req.err = nil
+	req.nextWake = nil
 	return req
 }
 
@@ -83,6 +89,7 @@ func acquirePrimaryMutationRequestBorrowed(
 	req.created = false
 	req.deleted = false
 	req.err = nil
+	req.nextWake = nil
 	return req
 }
 
@@ -93,6 +100,7 @@ func releasePrimaryMutationRequest(req *primaryMutationRequest) {
 	req.promoted = false
 	req.needsDirect = false
 	req.err = nil
+	req.nextWake = nil
 	if req.borrowed {
 		req.borrowed = false
 		req.key = nil
@@ -122,34 +130,50 @@ func releasePrimaryMutationRequest(req *primaryMutationRequest) {
 // them in one coalesced journal batch and one F_FULLFSYNC, signals followers,
 // and hands leadership directly to the next queued waiter if any.
 type primaryMutationCombiner struct {
+	// Immutable configuration (read-only after init).
+	ringMask uint32
+	capacity int
+	groupMax int
+	byteMax  int
+	cond     *sync.Cond
+
+	_ [combinerCacheLineBytes]byte
+
+	// Hot writer probe atomics.
 	// leaderState encodes: 0 = idle, -1 = leader active, >0 = unix nanos
 	// deadline for post-wave burst affinity (prevents newly woken writers from
 	// stealing a solo F_FULLFSYNC right after a contended batch).
-	leaderState   atomic.Int64
-	queueLen      atomic.Int32
-	lastBatchSize atomic.Int32
 	closedFlag    atomic.Bool
-	syncEWMA      syncDurationEWMA
-	mu            sync.Mutex
-	cond          *sync.Cond
-	ring          []*primaryMutationRequest
-	ringMask      uint32
-	ringHead      uint32
-	ringTail      uint32
-	ringLen       int
-	queue         []*primaryMutationRequest // nil-element length mirror for len(combiner.queue)
-	group         []*primaryMutationRequest
-	seen          []primaryMutationPresence
-	seenTable     [groupCommitSeenBuckets]int16
-	seenKeys      [groupCommitMaxBatch]uint16
-	seenUsed      int
-	seenReady     bool
-	capacity      int
-	groupMax      int
-	byteMax       int
-	waiters       int
-	running       bool
-	closed        bool
+	leaderState   atomic.Int64
+	lastBatchSize atomic.Int32
+
+	_ [combinerCacheLineBytes]byte
+
+	// Leader spin target and adaptive barrier duration EWMA.
+	queueLen atomic.Int32
+	syncEWMA syncDurationEWMA
+
+	_ [combinerCacheLineBytes]byte
+
+	// Contended arrival mutex and FIFO ring buffer.
+	mu       sync.Mutex
+	ring     []*primaryMutationRequest
+	ringHead uint32
+	ringTail uint32
+	ringLen  int
+	queue    []*primaryMutationRequest // nil-element length mirror for len(combiner.queue)
+	waiters  int
+	running  bool
+	closed   bool
+
+	_ [combinerCacheLineBytes]byte
+
+	// Leader-exclusive batch staging scratch.
+	group     []*primaryMutationRequest
+	seen      []primaryMutationPresence
+	seenTable [groupCommitSeenBuckets]int16
+	seenKeys  [groupCommitMaxBatch]uint16
+	seenUsed  int
 }
 
 func combinerNextPow2(n int) int {
@@ -216,6 +240,9 @@ func newPrimaryMutationCombiner(
 		groupMax: groupMax,
 		byteMax:  byteMax,
 	}
+	for i := range combiner.seenTable {
+		combiner.seenTable[i] = -1
+	}
 	combiner.cond = sync.NewCond(&combiner.mu)
 	return combiner
 }
@@ -259,8 +286,9 @@ func (c *Table) shouldQueuePrimaryMutation(key, value []byte) bool {
 		if st < 0 || time.Now().UnixNano() < st {
 			return true
 		}
-		c.mutationCombiner.leaderState.CompareAndSwap(st, 0)
-		c.mutationCombiner.lastBatchSize.Store(0)
+		if c.mutationCombiner.leaderState.CompareAndSwap(st, 0) {
+			c.mutationCombiner.lastBatchSize.Store(0)
+		}
 	}
 	if c.writer.TryLock() {
 		c.writer.Unlock()
@@ -279,22 +307,7 @@ func (c *Table) submitPrimaryMutation(
 
 	combiner := c.mutationCombiner
 	combiner.mu.Lock()
-	if combiner.closed {
-		combiner.mu.Unlock()
-		releasePrimaryMutationRequest(request)
-		return false, false, ErrClosed
-	}
-	if !combiner.running {
-		combiner.running = true
-		combiner.leaderState.Store(-1)
-		c.mutationWait.Add(1)
-		combiner.mu.Unlock()
-		c.runGroupCommitLeader(request)
-		created, deleted, err = request.created, request.deleted, request.err
-		releasePrimaryMutationRequest(request)
-		return created, deleted, err
-	}
-	for combiner.ringLen >= combiner.capacity && !combiner.closed {
+	for combiner.running && combiner.ringLen >= combiner.capacity && !combiner.closed {
 		combiner.waiters++
 		combiner.cond.Wait()
 		combiner.waiters--

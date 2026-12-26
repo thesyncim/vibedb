@@ -153,11 +153,16 @@ func encodeSOTARowPayloadInto(dst []byte, schema storeio.VPK1Schema, row *SOTARo
 				dst = append(dst, 0)
 			}
 		case storeio.VPK1String:
-			var varBuf [binary.MaxVarintLen64]byte
-			n := binary.PutUvarint(varBuf[:], uint64(row.StrLen[c]))
-			dst = append(dst, varBuf[:n]...)
+			sLen := row.StrLen[c]
+			if sLen < 128 {
+				dst = append(dst, byte(sLen))
+			} else {
+				var varBuf [binary.MaxVarintLen64]byte
+				n := binary.PutUvarint(varBuf[:], uint64(sLen))
+				dst = append(dst, varBuf[:n]...)
+			}
 			s := row.StrOff[c]
-			dst = append(dst, row.StrBuf[s:s+row.StrLen[c]]...)
+			dst = append(dst, row.StrBuf[s:s+sLen]...)
 		}
 	}
 	return dst
@@ -207,8 +212,21 @@ func decodeSOTARowPayloadInto(dst *SOTARow, schema storeio.VPK1Schema, key, val 
 			dst.Valid[c] = true
 			pos++
 		case storeio.VPK1String:
-			sLen, n := binary.Uvarint(val[pos:])
-			if n <= 0 || sLen > uint64(len(val)-pos-n) {
+			if pos >= len(val) {
+				return storeio.ErrVJWCorrupt
+			}
+			var sLen uint64
+			var n int
+			if b := val[pos]; b < 128 {
+				sLen = uint64(b)
+				n = 1
+			} else {
+				sLen, n = binary.Uvarint(val[pos:])
+				if n <= 0 {
+					return storeio.ErrVJWCorrupt
+				}
+			}
+			if sLen > uint64(len(val)-pos-n) {
 				return storeio.ErrVJWCorrupt
 			}
 			pos += n

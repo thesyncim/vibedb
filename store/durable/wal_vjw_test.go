@@ -1,6 +1,8 @@
 package durable
 
 import (
+	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -620,5 +622,26 @@ func BenchmarkSOTAEngine_ColumnarFilterSum(b *testing.B) {
 	sec := b.Elapsed().Seconds()
 	if sec > 0 {
 		b.ReportMetric(float64(b.N)*float64(rows)/sec/1e9, "Grows/s")
+	}
+}
+
+func TestWALVJWSOTARowStringLenFastPathBoundaries(t *testing.T) {
+	schema := testSOTASchema()
+	var key [8]byte
+	binary.LittleEndian.PutUint64(key[:], 42)
+	var src, dst SOTARow
+	var buf []byte
+	for _, n := range []int{0, 1, 127, 128, 300} {
+		src.Reset()
+		src.SetInt64(0, 42)
+		src.SetInt64(1, int64(n))
+		src.SetString(5, bytes.Repeat([]byte{'a' + byte(n%26)}, n))
+		buf = encodeSOTARowPayloadInto(buf[:0], schema, &src)
+		if err := decodeSOTARowPayloadInto(&dst, schema, key[:], buf); err != nil {
+			t.Fatalf("len=%d decode: %v", n, err)
+		}
+		if dst.Ints[0] != 42 || dst.Ints[1] != int64(n) || !bytes.Equal(dst.StringBytes(5), src.StringBytes(5)) {
+			t.Fatalf("len=%d roundtrip mismatch", n)
+		}
 	}
 }
