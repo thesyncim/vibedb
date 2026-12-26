@@ -912,6 +912,14 @@ func appendLower(
 	b := byteview.Bytes(s)
 	var orAll, upperMask uint64
 	i := 0
+	for ; i+16 <= len(b); i += 16 {
+		w0 := binary.LittleEndian.Uint64(b[i:])
+		w1 := binary.LittleEndian.Uint64(b[i+8:])
+		orAll |= w0 | w1
+		// Carry-free for ASCII bytes (<= 0x7f): bit 7 is set iff 'A' <= byte <= 'Z'.
+		upperMask |= ((w0 + 0x3f3f3f3f3f3f3f3f) ^ (w0 + 0x2525252525252525)) |
+			((w1 + 0x3f3f3f3f3f3f3f3f) ^ (w1 + 0x2525252525252525))
+	}
 	for ; i+8 <= len(b); i += 8 {
 		w := binary.LittleEndian.Uint64(b[i:])
 		orAll |= w
@@ -942,6 +950,14 @@ func appendLower(
 			start := len(*arena)
 			dst := (*arena)[start : start+len(b)]
 			j := 0
+			for ; j+16 <= len(b); j += 16 {
+				w0 := binary.LittleEndian.Uint64(b[j:])
+				w1 := binary.LittleEndian.Uint64(b[j+8:])
+				m0 := ((w0 + 0x3f3f3f3f3f3f3f3f) ^ (w0 + 0x2525252525252525)) & swarHighBits
+				m1 := ((w1 + 0x3f3f3f3f3f3f3f3f) ^ (w1 + 0x2525252525252525)) & swarHighBits
+				binary.LittleEndian.PutUint64(dst[j:], w0|(m0>>2))
+				binary.LittleEndian.PutUint64(dst[j+8:], w1|(m1>>2))
+			}
 			for ; j+8 <= len(b); j += 8 {
 				w := binary.LittleEndian.Uint64(b[j:])
 				mask := ((w + 0x3f3f3f3f3f3f3f3f) ^ (w + 0x2525252525252525)) & swarHighBits
@@ -1044,6 +1060,14 @@ func appendUpper(
 	b := byteview.Bytes(s)
 	var orAll, lowerMask uint64
 	i := 0
+	for ; i+16 <= len(b); i += 16 {
+		w0 := binary.LittleEndian.Uint64(b[i:])
+		w1 := binary.LittleEndian.Uint64(b[i+8:])
+		orAll |= w0 | w1
+		// Carry-free for ASCII bytes (<= 0x7f): bit 7 is set iff 'a' <= byte <= 'z'.
+		lowerMask |= ((w0 + 0x1f1f1f1f1f1f1f1f) ^ (w0 + 0x0505050505050505)) |
+			((w1 + 0x1f1f1f1f1f1f1f1f) ^ (w1 + 0x0505050505050505))
+	}
 	for ; i+8 <= len(b); i += 8 {
 		w := binary.LittleEndian.Uint64(b[i:])
 		orAll |= w
@@ -1074,6 +1098,14 @@ func appendUpper(
 			start := len(*arena)
 			dst := (*arena)[start : start+len(b)]
 			j := 0
+			for ; j+16 <= len(b); j += 16 {
+				w0 := binary.LittleEndian.Uint64(b[j:])
+				w1 := binary.LittleEndian.Uint64(b[j+8:])
+				m0 := ((w0 + 0x1f1f1f1f1f1f1f1f) ^ (w0 + 0x0505050505050505)) & swarHighBits
+				m1 := ((w1 + 0x1f1f1f1f1f1f1f1f) ^ (w1 + 0x0505050505050505)) & swarHighBits
+				binary.LittleEndian.PutUint64(dst[j:], w0&^(m0>>2))
+				binary.LittleEndian.PutUint64(dst[j+8:], w1&^(m1>>2))
+			}
 			for ; j+8 <= len(b); j += 8 {
 				w := binary.LittleEndian.Uint64(b[j:])
 				mask := ((w + 0x1f1f1f1f1f1f1f1f) ^ (w + 0x0505050505050505)) & swarHighBits
@@ -1310,16 +1342,20 @@ func substrSlice(s string, startF float64, hasLen bool, nF float64) string {
 		if nF < float64(maxLen) {
 			limit = int(nF)
 		}
-	}
-	if isASCII(s) {
+		if start < len(s) {
+			end := len(s)
+			if start+limit < end {
+				end = start + limit
+			}
+			if isASCII(s[:end]) {
+				return s[start:end]
+			}
+		}
+	} else if isASCII(s) {
 		if start >= len(s) {
 			return ""
 		}
-		end := len(s)
-		if hasLen && start+limit < end {
-			end = start + limit
-		}
-		return s[start:end]
+		return s[start:]
 	}
 	runeIdx := 0
 	byteStart := -1

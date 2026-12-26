@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"strings"
 
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -177,7 +176,7 @@ func (r *statementScalar) evalFunc(
 			if err != nil {
 				return statementScalarValue{}, err
 			}
-			return statementScalarValue{value: scalar{kind: kindString, sval: strings.TrimSpace(s)}}, nil
+			return statementScalarValue{value: scalar{kind: kindString, sval: trimRightSpaceFast(trimLeftSpaceFast(s))}}, nil
 		}
 		return r.evalStringFunc(node, name, argIdx, argc, arena, intermediate, intermediateCharge, cancel)
 	case "ltrim", "rtrim", "replace", "substring", "substr", "left", "right",

@@ -1,6 +1,7 @@
 package query
 
 import (
+	"bytes"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
@@ -186,28 +187,9 @@ func compareScalar(a, b scalar) int {
 	}
 }
 
-// bytesCompare is bytes.Compare, inlined to avoid importing bytes for one use.
+// bytesCompare delegates to bytes.Compare so Go's SIMD assembly path runs.
 func bytesCompare(a, b []byte) int {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	for i := 0; i < n; i++ {
-		if a[i] != b[i] {
-			if a[i] < b[i] {
-				return -1
-			}
-			return 1
-		}
-	}
-	switch {
-	case len(a) < len(b):
-		return -1
-	case len(a) > len(b):
-		return 1
-	default:
-		return 0
-	}
+	return bytes.Compare(a, b)
 }
 
 // float64OfNumber returns a number cell's float64 value for aggregation, and
