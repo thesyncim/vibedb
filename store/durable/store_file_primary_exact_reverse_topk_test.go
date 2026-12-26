@@ -363,3 +363,88 @@ func TestVisitIndexPrefixOrderedTopKWithOptionsCoveredAndChunkStop(t *testing.T)
 		t.Fatalf("expected non-ASCII covered order key to decline cleanly, got %+v", resNonASCII)
 	}
 }
+
+func TestOrderedTopKSubfieldsAndMultiLeafDesc(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "revtopk-sub-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	tbl, err := Create(f, Options{
+		Durability: DurabilityBufferedVisible,
+		Indexes: []store.IndexDefinition{
+			{Name: "idx_tece", Paths: []string{"/tenant_id", "/entity_id", "/created_at", "/event_id"}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tbl.Close()
+
+	const n = 220
+	for start := 0; start < n; start += 55 {
+		end := min(start+55, n)
+		if err := tbl.Update(func(b *WriteBatch) error {
+			for i := start; i < end; i++ {
+				prio := "normal"
+				if i%5 == 0 {
+					prio = "high"
+				}
+				pinned := i%7 == 0
+				doc := fmt.Sprintf(
+					`{"tenant_id":1,"entity_id":"ent-hot","created_at":%d,"event_id":"evt-%06d","pinned":%t,"deleted_at":null,"attrs":{"priority":%q,"seq":%d,"padding":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}}`,
+					1700000000000+int64(i)*1000, i, pinned, prio, i,
+				)
+				if err := b.Put([]byte(fmt.Sprintf("k-%06d", i)), []byte(doc)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	snap, err := tbl.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close()
+
+	prefix := []vibejson.Index{mustIndexVal(t, "1"), mustIndexVal(t, `"ent-hot"`)}
+	projKeys := []string{"event_id", "pinned", "created_at", "deleted_at", "attrs"}
+	opts := OrderedTopKOptions{
+		SkipPrimaryKeys: true,
+		Subfields:       []storeio.MaskSubfieldSpec{{ColIdx: 4, SubKey: "priority"}},
+	}
+	var sc OrderedTopKScratch
+	var got []string
+	res, err := snap.VisitIndexPrefixOrderedTopKWithOptions(
+		"idx_tece", prefix, store.IndexRange{}, 2, true, true, projKeys, 20,
+		nil, nil, false, opts, &sc,
+		func(_ []byte, vals []storeio.CompactPointValue) (bool, error) {
+			if vals[3].Kind != storeio.CompactPointNull {
+				return false, nil
+			}
+			isHigh := vals[4].Kind == storeio.CompactPointString && string(vals[4].Text) == "high"
+			if !vals[1].BoolVal && !isHigh {
+				return false, nil
+			}
+			got = append(got, string(vals[0].Text))
+			return true, nil
+		},
+	)
+	if err != nil || !res.Supported {
+		t.Fatalf("subfields topk failed: res=%+v err=%v", res, err)
+	}
+	var want []string
+	for i := n - 1; i >= 0 && len(want) < 20; i-- {
+		if i%7 == 0 || i%5 == 0 {
+			want = append(want, fmt.Sprintf("evt-%06d", i))
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("subfields DESC mismatch:\n got: %v\nwant: %v", got, want)
+	}
+}

@@ -215,3 +215,86 @@ func BenchmarkMaskProjectVsVisitSelectedPostingRows(b *testing.B) {
 		_ = sink
 	})
 }
+
+func TestMaskProjectSubfieldsAndCacheInvalidation(t *testing.T) {
+	const rows = 40
+	keys := make([]string, rows)
+	docs := make([]string, rows)
+	for i := range rows {
+		keys[i] = fmt.Sprintf("ev-%06d", i)
+		switch i % 4 {
+		case 0:
+			// Static literal priority="normal" inside nested attrs.
+			docs[i] = fmt.Sprintf(`{"id":%q,"kind":"a","flag":true,"attrs":{"priority":"normal","seq":%d}}`, keys[i], i)
+		case 1:
+			// Static literal priority="high" inside nested attrs with nested decoy key.
+			docs[i] = fmt.Sprintf(`{"id":%q,"kind":"b","flag":false,"attrs":{"meta":{"priority":"normal"},"priority":"high","seq":%d}}`, keys[i], i)
+		case 2:
+			// Missing priority key inside attrs.
+			docs[i] = fmt.Sprintf(`{"id":%q,"kind":"a","flag":true,"attrs":{"other":"x","seq":%d}}`, keys[i], i)
+		default:
+			// Duplicate priority key must fall back cleanly to raw JSON.
+			docs[i] = fmt.Sprintf(`{"id":%q,"kind":"c","flag":false,"attrs":{"priority":"normal","priority":"high","seq":%d}}`, keys[i], i)
+		}
+	}
+	view := buildTestCompactStripe(t, keys, docs)
+	var selected [4]uint64
+	selected[0] = (uint64(1) << rows) - 1
+	projKeys := []string{"id", "kind", "flag", "attrs"}
+	var sc MaskProjectScratch
+
+	// First run with Subfields extracting attrs.priority.
+	sc.SetSubfields([]MaskSubfieldSpec{{ColIdx: 3, SubKey: "priority"}})
+	n, ok, err := view.ExtractMaskColumnsInto(selected, projKeys, nil, nil, false, &sc)
+	if err != nil || !ok || n != rows {
+		t.Fatalf("subfield extract failed: n=%d ok=%t err=%v", n, ok, err)
+	}
+	for ri := range n {
+		got := sc.Col(3, ri)
+		switch ri % 4 {
+		case 0:
+			if got.Kind != CompactPointString && got.Kind != CompactPointRaw {
+				t.Fatalf("row %d: unexpected kind %v", ri, got.Kind)
+			}
+			if got.Kind == CompactPointString && string(got.Text) != "normal" {
+				t.Fatalf("row %d: got %q, want normal", ri, got.Text)
+			}
+		case 1:
+			if got.Kind != CompactPointString && got.Kind != CompactPointRaw {
+				t.Fatalf("row %d: unexpected kind %v", ri, got.Kind)
+			}
+			if got.Kind == CompactPointString && string(got.Text) != "high" {
+				t.Fatalf("row %d: got %q, want high", ri, got.Text)
+			}
+		case 2:
+			if got.Kind != CompactPointMissing {
+				t.Fatalf("row %d: got kind %v, want Missing", ri, got.Kind)
+			}
+		case 3:
+			if got.Kind != CompactPointRaw {
+				t.Fatalf("row %d: duplicate key must fall back to Raw, got kind %v", ri, got.Kind)
+			}
+		}
+	}
+
+	// Clearing subfields must invalidate the cached template plan and return full attrs JSON.
+	sc.SetSubfields(nil)
+	n, ok, err = view.ExtractMaskColumnsInto(selected, projKeys, nil, nil, false, &sc)
+	if err != nil || !ok || n != rows {
+		t.Fatalf("full extract failed: n=%d ok=%t err=%v", n, ok, err)
+	}
+	for ri := range n {
+		got := sc.Col(3, ri)
+		if got.Kind != CompactPointRaw || len(got.Raw) == 0 || got.Raw[0] != '{' {
+			t.Fatalf("row %d after SetSubfields(nil): expected raw object, got kind=%v raw=%q", ri, got.Kind, got.Raw)
+		}
+	}
+	// Verify dictionary cache also decodes kind/flag accurately without copying bools.
+	for ri := range n {
+		wantFlag := ri%4 == 0 || ri%4 == 2
+		gotFlag := sc.Col(2, ri)
+		if gotFlag.Kind != CompactPointBool || gotFlag.BoolVal != wantFlag {
+			t.Fatalf("row %d flag: got %+v, want %t", ri, gotFlag, wantFlag)
+		}
+	}
+}

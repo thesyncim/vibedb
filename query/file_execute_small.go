@@ -117,6 +117,7 @@ type fileSmallScan struct {
 	topKOutCols     int
 	topKRowFn       func(key []byte, vals []storeio.CompactPointValue) (bool, error)
 	topKDirectRowFn func(key []byte, vals []storeio.CompactPointValue) (bool, error)
+	topKSubfields   []storeio.MaskSubfieldSpec
 	topKConst       []scalar
 	topKIsConst     []bool
 	topKConstBuf    []byte
@@ -149,6 +150,307 @@ type topKPredNode struct {
 	bval     bool
 	sval     string
 	needle   vibejson.Index
+	flatKey  string // fast single-pair flat object containment (when hasFlat)
+	flatVal  string
+	hasFlat  bool
+	flatStr  bool // true when flatVal is an unescaped string body (without quotes)
+}
+
+func isTopKJSONWS(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+// extractTopKFlatSinglePair detects a flat JSON object needle with exactly one
+// member whose key is an unescaped string and whose value is either an
+// unescaped string, bool, or null. Returns hasFlat=false for everything else.
+func extractTopKFlatSinglePair(needle vibejson.Index) (key, val string, isStr, ok bool) {
+	raw := needle.Root().Raw().Bytes()
+	n := len(raw)
+	i := 0
+	for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+		i++
+	}
+	if i >= n || raw[i] != '{' {
+		return "", "", false, false
+	}
+	i++
+	for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+		i++
+	}
+	if i >= n || raw[i] != '"' {
+		return "", "", false, false
+	}
+	i++
+	kStart := i
+	for i < n && raw[i] != '"' {
+		if raw[i] == '\\' || raw[i] < 0x20 {
+			return "", "", false, false
+		}
+		i++
+	}
+	if i >= n {
+		return "", "", false, false
+	}
+	key = byteview.String(raw[kStart:i])
+	i++
+	for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+		i++
+	}
+	if i >= n || raw[i] != ':' {
+		return "", "", false, false
+	}
+	i++
+	for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+		i++
+	}
+	if i >= n {
+		return "", "", false, false
+	}
+	switch raw[i] {
+	case '"':
+		i++
+		vStart := i
+		for i < n && raw[i] != '"' {
+			if raw[i] == '\\' || raw[i] < 0x20 {
+				return "", "", false, false
+			}
+			i++
+		}
+		if i >= n {
+			return "", "", false, false
+		}
+		val = byteview.String(raw[vStart:i])
+		isStr = true
+		i++
+	case 't':
+		if i+4 <= n && string(raw[i:i+4]) == "true" {
+			val = "true"
+			i += 4
+		} else {
+			return "", "", false, false
+		}
+	case 'f':
+		if i+5 <= n && string(raw[i:i+5]) == "false" {
+			val = "false"
+			i += 5
+		} else {
+			return "", "", false, false
+		}
+	case 'n':
+		if i+4 <= n && string(raw[i:i+4]) == "null" {
+			val = "null"
+			i += 4
+		} else {
+			return "", "", false, false
+		}
+	default:
+		return "", "", false, false
+	}
+	for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+		i++
+	}
+	if i >= n || raw[i] != '}' {
+		return "", "", false, false
+	}
+	i++
+	for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\r' || raw[i] == '\n') {
+		i++
+	}
+	if i != n {
+		return "", "", false, false
+	}
+	return key, val, isStr, true
+}
+
+// matchTopKFlatSinglePair checks whether raw (a JSON object) contains key:val
+// at top level without building a tape. Returns ok=false on any escape
+// sequence, duplicate target key, or unexpected syntax so the caller falls
+// back to the full vibejson containment path.
+func matchTopKFlatSinglePair(raw []byte, key, val string, isStr bool) (matched, ok bool) {
+	n := len(raw)
+	i := 0
+	for i < n && isTopKJSONWS(raw[i]) {
+		i++
+	}
+	if i >= n || raw[i] != '{' {
+		return false, false
+	}
+	i++
+	seen := false
+	for {
+		for i < n && isTopKJSONWS(raw[i]) {
+			i++
+		}
+		if i >= n {
+			return false, false
+		}
+		if raw[i] == '}' {
+			return matched, true
+		}
+		if raw[i] != '"' {
+			return false, false
+		}
+		i++
+		kStart := i
+		for i < n && raw[i] != '"' {
+			if raw[i] == '\\' || raw[i] < 0x20 {
+				return false, false
+			}
+			i++
+		}
+		if i >= n {
+			return false, false
+		}
+		keyMatch := byteview.String(raw[kStart:i]) == key
+		i++
+		for i < n && isTopKJSONWS(raw[i]) {
+			i++
+		}
+		if i >= n || raw[i] != ':' {
+			return false, false
+		}
+		i++
+		for i < n && isTopKJSONWS(raw[i]) {
+			i++
+		}
+		if i >= n {
+			return false, false
+		}
+		if keyMatch {
+			if seen {
+				return false, false
+			}
+			seen = true
+			if isStr {
+				if raw[i] != '"' {
+					return false, true
+				}
+				i++
+				vStart := i
+				for i < n && raw[i] != '"' {
+					if raw[i] == '\\' || raw[i] < 0x20 {
+						return false, false
+					}
+					i++
+				}
+				if i >= n {
+					return false, false
+				}
+				matched = byteview.String(raw[vStart:i]) == val
+				i++
+			} else {
+				vStart := i
+				switch raw[i] {
+				case 't', 'f', 'n':
+					for i < n && raw[i] >= 'a' && raw[i] <= 'z' {
+						i++
+					}
+					matched = byteview.String(raw[vStart:i]) == val
+				case '"':
+					i++
+					for i < n && raw[i] != '"' {
+						if raw[i] == '\\' || raw[i] < 0x20 {
+							return false, false
+						}
+						i++
+					}
+					if i >= n {
+						return false, false
+					}
+					i++
+					matched = false
+				case '{', '[':
+					depth := 1
+					i++
+					for i < n && depth > 0 {
+						switch raw[i] {
+						case '"':
+							i++
+							for i < n && raw[i] != '"' {
+								if raw[i] == '\\' {
+									i += 2
+									continue
+								}
+								i++
+							}
+						case '{', '[':
+							depth++
+						case '}', ']':
+							depth--
+						}
+						i++
+					}
+					if depth != 0 {
+						return false, false
+					}
+					matched = false
+				default:
+					for i < n && raw[i] != ',' && raw[i] != '}' && raw[i] > ' ' {
+						i++
+					}
+					matched = false
+				}
+			}
+		} else {
+			switch raw[i] {
+			case '"':
+				i++
+				for i < n && raw[i] != '"' {
+					if raw[i] == '\\' {
+						i += 2
+						continue
+					}
+					i++
+				}
+				if i >= n {
+					return false, false
+				}
+				i++
+			case '{', '[':
+				depth := 1
+				i++
+				for i < n && depth > 0 {
+					switch raw[i] {
+					case '"':
+						i++
+						for i < n && raw[i] != '"' {
+							if raw[i] == '\\' {
+								i += 2
+								continue
+							}
+							i++
+						}
+					case '{', '[':
+						depth++
+					case '}', ']':
+						depth--
+					}
+					i++
+				}
+				if depth != 0 {
+					return false, false
+				}
+			default:
+				for i < n && raw[i] != ',' && raw[i] != '}' && raw[i] > ' ' {
+					i++
+				}
+			}
+		}
+		for i < n && isTopKJSONWS(raw[i]) {
+			i++
+		}
+		if i >= n {
+			return false, false
+		}
+		if raw[i] == ',' {
+			i++
+			continue
+		}
+		if raw[i] == '}' {
+			return matched, true
+		}
+		return false, false
+	}
 }
 
 func (s *fileSmallScan) maskProject() *storeio.MaskProjectScratch {
@@ -2203,6 +2505,74 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 	if directResult {
 		rowFn = s.topKDirectRowFn
 	}
+	hasOrderCovered := false
+	for _, oc := range s.topKOrderCols {
+		if oc >= 0 && oc < len(p.order) {
+			hasOrderCovered = true
+			break
+		}
+	}
+	s.topKSubfields = s.topKSubfields[:0]
+	if s.topKPredRoot >= 0 && !hasOrderCovered {
+		var outMask uint64
+		for col := range s.topKOutCols {
+			vc := p.columns[col].value
+			if vc >= 0 && vc < len(s.maskValColMap) {
+				if mi := s.maskValColMap[vc]; mi >= 0 && mi < 64 {
+					outMask |= uint64(1) << uint(mi)
+				}
+			}
+		}
+		var colUses [64]uint8
+		var stack [32]int
+		sp := 1
+		stack[0] = s.topKPredRoot
+		var liveLeaves [32]int
+		nLeaves := 0
+		walkOK := true
+		for sp > 0 && walkOK {
+			sp--
+			ni := stack[sp]
+			nd := &s.topKPredNodes[ni]
+			if nd.op == topKPredAnd || nd.op == topKPredOr {
+				for k := range nd.kidCount {
+					if sp >= len(stack) {
+						walkOK = false
+						break
+					}
+					stack[sp] = nd.firstKid + k
+					sp++
+				}
+				continue
+			}
+			if nd.colIdx >= 0 && nd.colIdx < 64 {
+				colUses[nd.colIdx]++
+			}
+			if nLeaves >= len(liveLeaves) {
+				walkOK = false
+				break
+			}
+			liveLeaves[nLeaves] = ni
+			nLeaves++
+		}
+		if walkOK {
+			for _, ni := range liveLeaves[:nLeaves] {
+				nd := &s.topKPredNodes[ni]
+				if nd.op != topKPredContains || !nd.hasFlat || nd.colIdx < 0 || nd.colIdx >= 64 {
+					continue
+				}
+				if outMask&(uint64(1)<<uint(nd.colIdx)) != 0 || colUses[nd.colIdx] != 1 {
+					continue
+				}
+				if len(s.topKSubfields) < 4 {
+					s.topKSubfields = append(s.topKSubfields, storeio.MaskSubfieldSpec{
+						ColIdx: nd.colIdx,
+						SubKey: nd.flatKey,
+					})
+				}
+			}
+		}
+	}
 	res, err := snapshot.VisitIndexPrefixOrderedTopKWithOptions(
 		indexes[bestIdxPos].Name,
 		bestPrefix[:bestPrefixLen],
@@ -2216,6 +2586,7 @@ func (p *plan) tryRunFileOrderedIndexTopK(
 		durable.OrderedTopKOptions{
 			SkipPrimaryKeys: span == nil || span.keep.filter == nil,
 			OrderKeyCols:    s.topKOrderCols,
+			Subfields:       s.topKSubfields,
 		},
 		s.orderedScratch(),
 		rowFn,
@@ -2622,8 +2993,10 @@ func (s *fileSmallScan) compileTopKPred(pred *compiledPredicate) int {
 			return -1
 		}
 		idx := len(s.topKPredNodes)
+		fk, fv, fStr, fOK := extractTopKFlatSinglePair(pred.needle)
 		s.topKPredNodes = append(s.topKPredNodes, topKPredNode{
 			op: topKPredContains, colIdx: s.maskValColMap[pred.col], needle: pred.needle,
+			flatKey: fk, flatVal: fv, hasFlat: fOK, flatStr: fStr,
 		})
 		return idx
 	default:
@@ -2749,7 +3122,27 @@ func (s *fileSmallScan) evalTopKNode(idx int, vals []storeio.CompactPointValue) 
 		return cv.BoolVal != nd.bval
 	case topKPredContains:
 		cv := vals[nd.colIdx]
-		if cv.Kind != storeio.CompactPointRaw || len(cv.Raw) == 0 {
+		if nd.hasFlat {
+			switch cv.Kind {
+			case storeio.CompactPointString:
+				return nd.flatStr && byteview.String(cv.Text) == nd.flatVal
+			case storeio.CompactPointBool:
+				return !nd.flatStr && ((nd.flatVal == "true" && cv.BoolVal) || (nd.flatVal == "false" && !cv.BoolVal))
+			case storeio.CompactPointNull:
+				return !nd.flatStr && nd.flatVal == "null"
+			case storeio.CompactPointMissing, storeio.CompactPointInt64:
+				return false
+			case storeio.CompactPointRaw:
+				if len(cv.Raw) == 0 {
+					return false
+				}
+				if m, ok := matchTopKFlatSinglePair(cv.Raw, nd.flatKey, nd.flatVal, nd.flatStr); ok {
+					return m
+				}
+			default:
+				return false
+			}
+		} else if cv.Kind != storeio.CompactPointRaw || len(cv.Raw) == 0 {
 			return false
 		}
 		haystack, err := s.work.eval.containsTape(cv.Raw)

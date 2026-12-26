@@ -2,6 +2,7 @@ package durable
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/bits"
 	"slices"
 
@@ -112,6 +113,9 @@ type OrderedTopKOptions struct {
 	// the index term key instead of the primary leaf; other encodings decline
 	// cleanly to Supported=false so the caller runs the general executor.
 	OrderKeyCols []int
+	// Subfields optionally requests extracting a single top-level JSON object
+	// member for specified projKeys indices via MaskProjectScratch.SetSubfields.
+	Subfields []storeio.MaskSubfieldSpec
 }
 
 func (s *Snapshot) VisitIndexPrefixOrderedTopK(
@@ -312,6 +316,9 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 
 	var termSeq uint32
 	var termSeqBase uint32
+	allKeysChecked := false
+	uniformPrefix := false
+	uniformPrefixLen := 0
 	// collect reads the postings of the terms in one index leaf's part of the
 	// range, in key order, into sc.termRefs. It reports false when a term
 	// cannot be ordered by its key.
@@ -364,7 +371,24 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 					break
 				}
 				var prefixEnd int
-				if prefixLen > 0 && len(validPrefix) > 0 &&
+				if allKeysChecked {
+					if useCovered {
+						if uniformPrefix {
+							prefixEnd = uniformPrefixLen
+						} else if len(validPrefix) > 0 && bytes.HasPrefix(key, validPrefix) {
+							prefixEnd = len(validPrefix) - 1
+						} else {
+							var ok bool
+							ok, prefixEnd = checkOrderedTermKeyPrefix(key, prefixLen, minArity, &orderKinds, &orderKindsSet)
+							if !ok || prefixEnd == 0 {
+								return false, nil
+							}
+							if prefixLen > 0 && 1+prefixEnd <= len(validPrefixBuf) {
+								validPrefix = append(validPrefixBuf[:0], key[:1+prefixEnd]...)
+							}
+						}
+					}
+				} else if prefixLen > 0 && len(validPrefix) > 0 &&
 					len(key) > len(validPrefix)+1 &&
 					len(key) <= storeio.IndexTermMaxKeyBytes &&
 					key[len(key)-1] == 0 &&
@@ -416,7 +440,12 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 					}
 					// No row with this term changed, so its leaf is the answer.
 				}
-				if len(sc.lastKey) != len(key) || (len(key) >= 2 && sc.lastKey[len(key)-2] != key[len(key)-2]) || !bytes.Equal(sc.lastKey, key) {
+				lastLen := len(sc.lastKey)
+				keyLen := len(key)
+				if lastLen != keyLen ||
+					(keyLen >= 9 && binary.LittleEndian.Uint64(sc.lastKey[keyLen-9:]) != binary.LittleEndian.Uint64(key[keyLen-9:])) ||
+					(keyLen >= 2 && sc.lastKey[keyLen-2] != key[keyLen-2]) ||
+					!bytes.Equal(sc.lastKey, key) {
 					termSeq++
 					sc.lastKey = append(sc.lastKey[:0], key...)
 					recordTermKey(key, prefixEnd)
@@ -474,6 +503,10 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 				return OrderedTopKResult{Supported: true}, nil
 			}
 		} else {
+			var validPrefixBuf [128]byte
+			var validPrefix []byte
+			uniform := true
+			prefixSeen := false
 			for at := startLeaf; at <= endLeaf; at++ {
 				it := resident.leaves[at].view.Range(idxLower, idxUpper)
 				for {
@@ -481,11 +514,41 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 					if !next {
 						break
 					}
-					if !checkOrderedTermKey(key, prefixLen, minArity, &orderKinds, &orderKindsSet) {
-						return OrderedTopKResult{}, nil
+					if prefixLen > 0 && len(validPrefix) > 0 &&
+						len(key) > len(validPrefix)+1 &&
+						len(key) <= storeio.IndexTermMaxKeyBytes &&
+						key[len(key)-1] == 0 &&
+						bytes.HasPrefix(key, validPrefix) {
+						ok, fallback := checkOrderedAscSuffix(key[len(validPrefix):len(key)-1], prefixLen, orderCols, &orderKinds, &orderKindsSet)
+						if fallback {
+							if !checkOrderedTermKeyFallback(key, prefixLen, minArity, &orderKinds, &orderKindsSet) {
+								return OrderedTopKResult{}, nil
+							}
+						} else if !ok {
+							return OrderedTopKResult{}, nil
+						}
+					} else {
+						ok, prefixEnd := checkOrderedTermKeyPrefix(key, prefixLen, minArity, &orderKinds, &orderKindsSet)
+						if !ok {
+							return OrderedTopKResult{}, nil
+						}
+						if prefixSeen {
+							uniform = false
+						}
+						if prefixLen > 0 && prefixEnd > 0 && 1+prefixEnd <= len(validPrefixBuf) {
+							validPrefix = append(validPrefixBuf[:0], key[:1+prefixEnd]...)
+							if !prefixSeen {
+								prefixSeen = true
+								uniformPrefixLen = prefixEnd
+							}
+						} else {
+							uniform = false
+						}
 					}
 				}
 			}
+			allKeysChecked = true
+			uniformPrefix = prefixSeen && uniform
 		}
 	}
 
@@ -591,6 +654,11 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 		sc.pointVals = make([]storeio.CompactPointValue, numLeafCols)
 	} else {
 		sc.pointVals = sc.pointVals[:numLeafCols]
+	}
+
+	if len(opts.Subfields) > 0 {
+		sc.maskProj.SetSubfields(opts.Subfields)
+		defer sc.maskProj.SetSubfields(nil)
 	}
 
 	var prevTermSeq uint32
@@ -700,7 +768,7 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 			if !ok {
 				return false, false, nil
 			}
-			if !hasKeyBounds && !needKeys && !s.waitingLeaf(b.bucket) && b.count <= 4 && numLeafCols > 0 {
+			if len(opts.Subfields) == 0 && !hasKeyBounds && !needKeys && !s.waitingLeaf(b.bucket) && b.count <= 4 && numLeafCols > 0 {
 				if !usedPointProj && !deferredText {
 					deferredText = true
 					sc.batchSpans = sc.batchSpans[:0]
