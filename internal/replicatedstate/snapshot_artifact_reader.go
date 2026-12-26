@@ -287,6 +287,10 @@ func ContinueSnapshotArtifact(
 			if err := readSnapshotArtifactBytes(r, record[8:], "relation certificate"); err != nil {
 				return SnapshotArtifactManifest{}, &current, err
 			}
+			if !current.stateRowSeen || current.currentTable > SnapshotArtifactUser {
+				return SnapshotArtifactManifest{}, &current,
+					fmt.Errorf("%w: relation certificate order", ErrSnapshotArtifact)
+			}
 			relation, digest, err := validateSnapshotArtifactRelation(
 				record[:], current.manifest, current.nextRelation, current.previousDigest,
 			)
@@ -496,7 +500,10 @@ func validateSnapshotArtifactCursorWithLimit(cursor *SnapshotArtifactCursor, has
 	}
 	// Past the system table every system row is behind the cursor: the
 	// rows are exactly the state's counted total plus the uncounted tally.
-	wantSystemRows, _ := stateSystemRowCount(cursor.manifest.State)
+	wantSystemRows, systemRowsOK := stateSystemRowCount(cursor.manifest.State)
+	if !systemRowsOK || wantSystemRows > math.MaxUint64-cursor.uncountedSystemRows {
+		return 0, fmt.Errorf("%w: resume system rows", ErrSnapshotArtifact)
+	}
 	wantSystemRows += cursor.uncountedSystemRows
 	if cursor.encodedBytes <= headerLen || cursor.previousKeyBytes == 0 ||
 		!cursor.stateRowSeen || cursor.manifest.SystemRows == 0 ||

@@ -102,8 +102,16 @@ func (s *SnapshotCursorStore) Persist(raw []byte) error {
 			return err
 		}
 		currentPrefix, nextPrefix := current.PrefixManifest(), next.PrefixManifest()
+		relationBoundaryAdvance := currentPrefix.Bundle && nextPrefix.Bundle &&
+			currentPrefix.RelationManifestDigest == nextPrefix.RelationManifestDigest &&
+			next.NextSequence() == current.NextSequence() &&
+			next.nextRelation > current.nextRelation
 		if next.Offset() <= current.Offset() ||
-			next.NextSequence() <= current.NextSequence() ||
+			next.NextSequence() < current.NextSequence() ||
+			(next.NextSequence() == current.NextSequence() && !relationBoundaryAdvance) ||
+			next.nextRelation < current.nextRelation ||
+			currentPrefix.Bundle != nextPrefix.Bundle ||
+			currentPrefix.RelationManifestDigest != nextPrefix.RelationManifestDigest ||
 			!equalState(currentPrefix.State, nextPrefix.State) ||
 			!bytes.Equal(currentPrefix.UserTable, nextPrefix.UserTable) ||
 			currentPrefix.TargetChunkBytes != nextPrefix.TargetChunkBytes ||

@@ -277,3 +277,34 @@ func TestBundleSnapshotArtifactMaximumRelationHeaderAndCursorAreBounded(t *testi
 			len(opened.PrefixManifest().Relations), err)
 	}
 }
+
+func TestBundleSnapshotArtifactRejectsRelationCertificateBeforeState(t *testing.T) {
+	artifact, _, snapshot := bundleSnapshotArtifactFixture(t)
+	defer snapshot.Close()
+	headerManifest, _, headerBytes, err := readSnapshotArtifactHeader(bytes.NewReader(artifact))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var writer snapshotArtifactWriter
+	writer.w = io.Discard
+	writer.bundle = true
+	writer.relation = 1
+	writer.relationKind = headerManifest.Relations[0].Kind
+	writer.previousDigest = headerManifest.HeaderDigest
+	writer.encodedBytes = headerBytes
+	var record bytes.Buffer
+	writer.w = &record
+	rel := headerManifest.Relations[0]
+	rel.Rows = 0
+	rel.ImageDigest = [32]byte{1}
+	if err := writer.writeRelationCertificate(rel); err != nil {
+		t.Fatal(err)
+	}
+	stream := make([]byte, 0, int(headerBytes)+record.Len())
+	stream = append(stream, artifact[:headerBytes]...)
+	stream = append(stream, record.Bytes()...)
+	_, next, err := ContinueSnapshotArtifact(bytes.NewReader(stream), nil, SnapshotArtifactCallbacks{})
+	if !errors.Is(err, ErrSnapshotArtifact) || next == nil || next.Offset() != headerBytes {
+		t.Fatalf("relation before state: offset=%d want=%d err=%v", next.Offset(), headerBytes, err)
+	}
+}

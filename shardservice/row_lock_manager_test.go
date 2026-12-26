@@ -540,3 +540,95 @@ func TestReplicatedRowLockWireCodecRoundTrip(t *testing.T) {
 		t.Fatalf("decoded result mismatch: %+v", gotRes)
 	}
 }
+
+func TestRowLockManagerWaitDieIgnoresNonConflictingOlderHolder(t *testing.T) {
+	mgr := NewRowLockManager()
+	group := testRowLockGroup(9)
+	term := uint64(2)
+	ctx := context.Background()
+
+	older := testRowLockOwner(1)
+	middle := testRowLockOwner(2)
+	younger := testRowLockOwner(3)
+	key := []ReplicatedRowLockKey{{Relation: 1, Key: []byte("r1")}}
+
+	// Older holds FOR KEY SHARE (compatible with FOR NO KEY UPDATE).
+	if _, err := mgr.Acquire(ctx, group, term, ReplicatedRowLockRequest{
+		Action: RowLockActionAcquire, OwnerID: older, OwnerTS: 100,
+		Strength: RowLockStrengthKeyShare, WaitMode: RowLockWaitNoWait, Keys: key,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Younger holds FOR NO KEY UPDATE (conflicts with FOR NO KEY UPDATE).
+	if _, err := mgr.Acquire(ctx, group, term, ReplicatedRowLockRequest{
+		Action: RowLockActionAcquire, OwnerID: younger, OwnerTS: 300,
+		Strength: RowLockStrengthNoKeyUpdate, WaitMode: RowLockWaitNoWait, Keys: key,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Middle (older than younger, younger than older) with HasPriorLocks=true
+	// requests FOR NO KEY UPDATE. It conflicts ONLY with younger, NOT older,
+	// so Wait-Die must NOT abort it.
+	done := make(chan error, 1)
+	go func() {
+		_, err := mgr.Acquire(ctx, group, term, ReplicatedRowLockRequest{
+			Action: RowLockActionAcquire, OwnerID: middle, OwnerTS: 200,
+			Strength: RowLockStrengthNoKeyUpdate, WaitMode: RowLockWaitBlock,
+			HasPriorLocks: true, WaitTimeoutMs: 2000, Keys: key,
+		})
+		done <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	if _, err := mgr.Release(group, term, younger, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("middle acquire = %v, want nil (older KeyShare does not conflict)", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("middle acquire did not succeed after younger released")
+	}
+}
+
+func TestRowLockManagerAcquireDoesNotResurrectExpiredLease(t *testing.T) {
+	mgr := NewRowLockManager()
+	now := time.Unix(1000, 0)
+	mgr.SetClock(func() time.Time { return now })
+	group := testRowLockGroup(10)
+	term := uint64(5)
+	ctx := context.Background()
+
+	owner := testRowLockOwner(1)
+	k1 := ReplicatedRowLockKey{Relation: 1, Key: []byte("k1")}
+	k2 := ReplicatedRowLockKey{Relation: 1, Key: []byte("k2")}
+
+	if _, err := mgr.Acquire(ctx, group, term, ReplicatedRowLockRequest{
+		Action: RowLockActionAcquire, OwnerID: owner, OwnerTS: 10,
+		Strength: RowLockStrengthUpdate, WaitMode: RowLockWaitNoWait,
+		LeaseTTLMs: 1000, Keys: []ReplicatedRowLockKey{k1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Advance past owner's lease expiration and acquire a disjoint key.
+	now = now.Add(2 * time.Second)
+	if _, err := mgr.Acquire(ctx, group, term, ReplicatedRowLockRequest{
+		Action: RowLockActionAcquire, OwnerID: owner, OwnerTS: 10,
+		Strength: RowLockStrengthUpdate, WaitMode: RowLockWaitNoWait,
+		LeaseTTLMs: 1000, Keys: []ReplicatedRowLockKey{k2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ver, err := mgr.Verify(group, term, owner, []ReplicatedRowLockKey{k1, k2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ver.OwnerActive || ver.Acquired(0) || !ver.Acquired(1) {
+		t.Fatalf("expired k1 must not be resurrected: active=%t k1=%t k2=%t",
+			ver.OwnerActive, ver.Acquired(0), ver.Acquired(1))
+	}
+}
