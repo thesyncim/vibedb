@@ -26,10 +26,11 @@ type paxExecCache struct {
 	tmpRows []uint16
 
 	// Reusable rebuild scratch (retained across invalidations).
-	rowBuf  []store.PAXCell
-	colBufs [][]int64
-	dictBuf [][][]byte
-	codeBuf [][]uint32
+	colSpecs []store.PAXColSpec
+	rowBuf   []store.PAXCell
+	colBufs  [][]int64
+	dictBuf  [][][]byte
+	codeBuf  [][]uint32
 }
 
 func (c *paxExecCache) matchesTemp(tbl *tempTable, d *memoryColumns, gen uint64) bool {
@@ -60,6 +61,7 @@ func (c *paxExecCache) invalidate() {
 func (c *paxExecCache) reset() {
 	c.invalidate()
 	c.tmpRows = nil
+	c.colSpecs = nil
 	c.rowBuf = nil
 	c.colBufs = nil
 	c.dictBuf = nil
@@ -85,7 +87,12 @@ func (c *paxExecCache) buildFromMemoryColumns(tbl *tempTable, d *memoryColumns) 
 	count := tbl.rows.count
 	first := tbl.rows.first
 
-	cols := make([]store.PAXColSpec, nCols)
+	if cap(c.colSpecs) < nCols {
+		c.colSpecs = make([]store.PAXColSpec, nCols)
+	} else {
+		c.colSpecs = c.colSpecs[:nCols]
+	}
+	cols := c.colSpecs
 	for i := range nCols {
 		f := &d.fields[i]
 		kind := paxblock.ColInt64

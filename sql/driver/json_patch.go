@@ -299,7 +299,17 @@ func patchJSONObjectInto(
 
 	// Deduplicate patches so the last patch for any column wins.
 	const linearPatchLimit = 16
-	var byColumn map[string]int
+	var hashSlotsBuf [64]int32
+	var hashSlots []int32
+	var hashMask uint32
+	fnv64 := func(b []byte) uint64 {
+		var h uint64 = 14695981039346656037
+		for _, c := range b {
+			h ^= uint64(c)
+			h *= 1099511628211
+		}
+		return h
+	}
 	if len(patches) <= linearPatchLimit {
 		for i := range patches {
 			patches[i].lastMember = -1
@@ -311,14 +321,37 @@ func patchJSONObjectInto(
 			}
 		}
 	} else {
-		byColumn = make(map[string]int, len(patches))
+		need := 1
+		for need < len(patches)*2 {
+			need <<= 1
+		}
+		if need <= len(hashSlotsBuf) {
+			hashSlots = hashSlotsBuf[:need]
+		} else {
+			hashSlots = make([]int32, need)
+		}
+		for i := range hashSlots {
+			hashSlots[i] = -1
+		}
+		hashMask = uint32(need - 1)
 		for i := range patches {
-			if prev, exists := byColumn[patches[i].column]; exists {
-				patches[prev].lastMember = -2
-			}
 			patches[i].lastMember = -1
 			patches[i].lastOldValLen = 0
-			byColumn[patches[i].column] = i
+			col := patches[i].column
+			slot := uint32(fnv64(byteview.Bytes(col))) & hashMask
+			for {
+				cur := hashSlots[slot]
+				if cur < 0 {
+					hashSlots[slot] = int32(i)
+					break
+				}
+				if patches[cur].column == col {
+					patches[cur].lastMember = -2
+					hashSlots[slot] = int32(i)
+					break
+				}
+				slot = (slot + 1) & hashMask
+			}
 		}
 	}
 
@@ -346,7 +379,7 @@ func patchJSONObjectInto(
 			}
 			keyBytes = keyText
 		}
-		if byColumn == nil {
+		if hashSlots == nil {
 			for i := range patches {
 				if patches[i].lastMember != -2 && string(keyBytes) == patches[i].column {
 					patches[i].lastMember = member
@@ -354,17 +387,53 @@ func patchJSONObjectInto(
 					break
 				}
 			}
-		} else if idx, exists := byColumn[string(keyBytes)]; exists {
-			patches[idx].lastMember = member
-			patches[idx].lastOldValLen = valLen
+		} else {
+			slot := uint32(fnv64(keyBytes)) & hashMask
+			for {
+				cur := hashSlots[slot]
+				if cur < 0 {
+					break
+				}
+				if string(keyBytes) == patches[cur].column {
+					patches[cur].lastMember = member
+					patches[cur].lastOldValLen = valLen
+					break
+				}
+				slot = (slot + 1) & hashMask
+			}
 		}
 	}
 
-	var replacementAt map[int]int
-	missing := 0
-	if len(patches) > linearPatchLimit {
-		replacementAt = make(map[int]int, len(patches))
+	var replDenseBuf [64]int32
+	var replDense []int32
+	var replHashKeys []int32
+	var replHashVals []int32
+	var replHashMask uint32
+	useReplMap := len(patches) > linearPatchLimit
+	if useReplMap {
+		if memberCount <= 4096 {
+			if memberCount <= len(replDenseBuf) {
+				replDense = replDenseBuf[:memberCount]
+			} else {
+				replDense = make([]int32, memberCount)
+			}
+			for i := range replDense {
+				replDense[i] = -1
+			}
+		} else {
+			need := 1
+			for need < len(patches)*2 {
+				need <<= 1
+			}
+			replHashKeys = make([]int32, need)
+			replHashVals = make([]int32, need)
+			for i := range replHashKeys {
+				replHashKeys[i] = -1
+			}
+			replHashMask = uint32(need - 1)
+		}
 	}
+	missing := 0
 	netBytes := int64(2) + baseBytes // '{' and '}'
 	for i := range patches {
 		switch patches[i].lastMember {
@@ -375,8 +444,16 @@ func patchJSONObjectInto(
 			netBytes += int64(jsonStringEncodedLen(byteview.Bytes(patches[i].column)) + 1 + len(patches[i].value))
 		default:
 			netBytes += int64(len(patches[i].value) - patches[i].lastOldValLen)
-			if replacementAt != nil {
-				replacementAt[patches[i].lastMember] = i
+			if replDense != nil {
+				replDense[patches[i].lastMember] = int32(i)
+			} else if replHashKeys != nil {
+				m := uint32(patches[i].lastMember)
+				slot := (m * 2654435761) & replHashMask
+				for replHashKeys[slot] >= 0 {
+					slot = (slot + 1) & replHashMask
+				}
+				replHashKeys[slot] = int32(m)
+				replHashVals[slot] = int32(i)
 			}
 		}
 	}
@@ -407,10 +484,24 @@ func patchJSONObjectInto(
 		out = key.AppendJSON(out)
 		out = append(out, ':')
 		replaced := false
-		if replacementAt != nil {
-			if idx, ok := replacementAt[member]; ok {
+		if replDense != nil {
+			if idx := replDense[member]; idx >= 0 {
 				out = append(out, patches[idx].value...)
 				replaced = true
+			}
+		} else if replHashKeys != nil {
+			slot := (uint32(member) * 2654435761) & replHashMask
+			for {
+				mk := replHashKeys[slot]
+				if mk < 0 {
+					break
+				}
+				if int(mk) == member {
+					out = append(out, patches[replHashVals[slot]].value...)
+					replaced = true
+					break
+				}
+				slot = (slot + 1) & replHashMask
 			}
 		} else {
 			for i := range patches {
