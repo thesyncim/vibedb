@@ -596,7 +596,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 			key, existing, existed = ck, cdoc, true
 			if previous, present := state.writes.get(key); present {
 				// The arbiter only returns live rows.
-				if s.writtenByStatementLive(key) {
+				if s.writtenByStatement(key) {
 					return fmt.Errorf(
 						"%w: conflict tuple of key %q appears twice in one SELECT source",
 						ErrUpsertCardinality, key,
@@ -628,7 +628,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 			if !s.upsert {
 				return s.duplicate(key)
 			}
-			if s.writtenByStatementLive(key) {
+			if s.writtenByStatement(key) {
 				return fmt.Errorf(
 					"%w: candidate key %q appears twice in one SELECT source",
 					ErrUpsertCardinality, key,
@@ -708,21 +708,6 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 	}
 	s.affected++
 	return nil
-}
-
-// writtenByStatementLive reports whether a key that is live in the write set
-// was written after the statement mark: an upsert may touch each key once.
-func (s *insertSelectStream) writtenByStatementLive(key string) bool {
-	if s.mark.undo != nil && s.mark.undo.HasString(key) {
-		return true
-	}
-	w := &s.state.writes
-	if w.spill != nil {
-		ordinal, _, ok := w.spill.find(key, w.spill.hash(key))
-		return ok && ordinal >= uint64(s.mark.orderLen)
-	}
-	pos, ok := w.position(key)
-	return ok && pos >= s.mark.orderLen
 }
 
 // duplicate classifies a key that is already live: skipped under ON CONFLICT

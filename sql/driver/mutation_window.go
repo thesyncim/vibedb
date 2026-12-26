@@ -1,12 +1,13 @@
 package driver
 
 import (
-	"bytes"
+	"cmp"
 	"fmt"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // mutationWindow is the deliberately small part of SQL's mutation window
@@ -52,7 +53,8 @@ func newMutationWindow(
 				"ORDER BY requires LIMIT")
 		}
 		path := order[0].Path
-		if path == nil || string(path.AppendPointer(nil)) != primaryKey {
+		var ptrBuf [128]byte
+		if path == nil || byteview.String(path.AppendPointer(ptrBuf[:0])) != primaryKey {
 			return mutationWindow{}, errorsMutationWindow(
 				"ORDER BY is supported only on the declared primary-key path")
 		}
@@ -146,11 +148,11 @@ func (s *mutationKeySelector) add(key string) {
 }
 
 func (s mutationKeySelector) better(a, b string) bool {
-	cmp := bytes.Compare([]byte(a), []byte(b))
+	c := cmp.Compare(a, b)
 	if s.window.desc {
-		return cmp > 0
+		return c > 0
 	}
-	return cmp < 0
+	return c < 0
 }
 
 func mutationRowCount(operand sqlast.Operand, args []any) (int, error) {

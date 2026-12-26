@@ -38,22 +38,31 @@ func (c *conn) materializeUpdateFromJoinLocked(
 	var keys []string
 	var patchBuf [8]jsonObjectPatch
 	patches := patchBuf[:0]
+	var singleBuf [8]singlePassJSONPatch
+	singlePatches := singleBuf[:0]
 	if len(assignments) > len(patchBuf) {
 		patches = make([]jsonObjectPatch, len(assignments))
+		singlePatches = make([]singlePassJSONPatch, len(assignments))
 	} else {
 		patches = patchBuf[:len(assignments)]
+		singlePatches = singleBuf[:len(assignments)]
 	}
 	stagedBytes := 0
-	var routeScratch, oldScratch []byte
+	var routeScratch, oldScratch, keyBuf, keyScratch, patchedBuf []byte
 	for cursor.Next() {
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, nil, err
 		}
-		key, err := joinedTargetKey(t, &cursor, statement.JoinKey(), limits.MaxKeyBytes)
+		keyBuf, key, err := joinedTargetKeyInto(t, &cursor, statement.JoinKey(), limits.MaxKeyBytes, keyBuf[:0], &keyScratch)
 		if err != nil {
 			return nil, nil, err
 		}
-		if !seen.AddString(key) {
+		if key == "" {
+			if !seen.Add(keyBuf) {
+				continue
+			}
+			key = string(keyBuf)
+		} else if !seen.AddString(key) {
 			continue
 		}
 		oldDoc := cursor.Cell(0).Payload()
@@ -81,10 +90,23 @@ func (c *conn) materializeUpdateFromJoinLocked(
 				column: a.Column,
 				value:  val,
 			}
+			singlePatches[i] = singlePassJSONPatch{
+				column: a.Column,
+				value:  val,
+			}
 		}
-		patched, err := patchJSONObject(oldDoc, patches, limits.MaxDocumentBytes)
-		if err != nil {
-			return nil, nil, err
+		var patched []byte
+		if out, ok := patchJSONObjectSinglePass(patchedBuf[:0], oldDoc, singlePatches, limits.MaxDocumentBytes); ok {
+			patchedBuf = out
+			patched = out
+		} else {
+			patched, err = patchJSONObjectInto(patchedBuf[:0], oldDoc, patches, limits.MaxDocumentBytes)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(patched) > 0 && cap(patched) <= maxRetainedAccessBytes {
+				patchedBuf = patched
+			}
 		}
 		patched, err = applyUpdateAssignmentDefaults(
 			patched, assignments, t.meta, limits.MaxDocumentBytes, c.exprEnv(),
@@ -101,6 +123,11 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			if err != nil {
 				return nil, nil, err
 			}
+		}
+		if len(patched) > 0 && len(patchedBuf) > 0 && &patched[0] == &patchedBuf[0] {
+			owned := make([]byte, len(patched))
+			copy(owned, patched)
+			patched = owned
 		}
 		if err := validateDocument(t.schema, patched, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return nil, nil, err
@@ -167,6 +194,23 @@ func joinedTargetKey(t *table, cursor *query.Cursor, width, maxKeyBytes int) (st
 		return "", fmt.Errorf("vibedb: missing physical key for joined mutation")
 	}
 	return strings.Clone(key), nil
+}
+
+// joinedTargetKeyInto extracts the key into keyBuf when width != 0 (returning
+// ownedKey == ""), or returns an owned key string otherwise.
+func joinedTargetKeyInto(
+	t *table,
+	cursor *query.Cursor,
+	width, maxKeyBytes int,
+	keyBuf []byte,
+	scratch *[]byte,
+) (outBuf []byte, ownedKey string, err error) {
+	if width != 0 {
+		outBuf, err = appendJoinedKey(keyBuf, scratch, t, cursor, width, maxKeyBytes)
+		return outBuf, "", err
+	}
+	ownedKey, err = joinedTargetKey(t, cursor, 0, maxKeyBytes)
+	return keyBuf, ownedKey, err
 }
 
 // appendJoinedKey appends the key whose width columns cursor selects.

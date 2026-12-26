@@ -42,6 +42,8 @@ type updateRows struct {
 	// Reused from row to row and between statements.
 	set       columnUpdateScratch
 	patches   []jsonObjectPatch
+	sp        []singlePassJSONPatch
+	patchBuf  []byte
 	evaluated query.Cursor
 	image     []byte
 	docs      []byte // the rows returned since Reset
@@ -119,9 +121,10 @@ func (u *updateRows) Split(i int) dml.RowUpdater {
 func (u *updateRows) updateAlone(row int, key, old []byte) ([]byte, []byte, error) {
 	maxBytes := u.limits.MaxDocumentBytes
 	assignments := u.statement.Tree().Update.Assignments
-	u.patches, u.values = u.patches[:0], append(u.values[:0], '{')
+	u.patches, u.sp, u.values = u.patches[:0], u.sp[:0], append(u.values[:0], '{')
 	for i, value := range u.joined.row(row) {
 		u.patches = append(u.patches, jsonObjectPatch{column: assignments[i].Column, value: value})
+		u.sp = append(u.sp, singlePassJSONPatch{column: assignments[i].Column, value: value})
 		if i != 0 {
 			u.values = append(u.values, ',')
 		}
@@ -135,9 +138,18 @@ func (u *updateRows) updateAlone(row int, key, old []byte) ([]byte, []byte, erro
 		return nil, nil, err
 	}
 	start := len(u.docs)
-	document, err := patchJSONObjectInto(u.docs[start:], old, u.patches, maxBytes)
-	if err != nil {
-		return nil, nil, err
+	var document []byte
+	if out, ok := patchJSONObjectSinglePass(u.patchBuf[:0], old, u.sp, maxBytes); ok {
+		u.patchBuf = out
+		document = out
+	} else {
+		document, err = patchJSONObjectInto(u.patchBuf[:0], old, u.patches, maxBytes)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(document) > 0 && cap(document) <= maxRetainedAccessBytes {
+			u.patchBuf = document
+		}
 	}
 	if !bytes.Equal(coerced, u.values) {
 		if document, err = coerceDeclaredColumns(document, u.meta, maxBytes); err != nil {
@@ -151,9 +163,8 @@ func (u *updateRows) updateAlone(row int, key, old []byte) ([]byte, []byte, erro
 		// The rows before keep the buffer that they are in.
 		u.docs, start = make([]byte, 0, max(min(2*cap(u.docs), 1<<20), 4<<10, len(document))), 0
 	}
-	if u.docs = u.docs[:start+len(document)]; &u.docs[start] != &document[0] {
-		copy(u.docs[start:], document)
-	}
+	u.docs = u.docs[:start+len(document)]
+	copy(u.docs[start:], document)
 	document = u.docs[start:len(u.docs):len(u.docs)]
 	if u.synthetic || u.plan == updateKeepsKey {
 		return key, document, nil
@@ -171,13 +182,18 @@ func (u *updateRows) Reset() { u.docs, u.keys = u.docs[:0], u.keys[:0] }
 // end drops what the statement lent and keeps small buffers.
 func (u *updateRows) end() {
 	clear(u.patches)
+	clear(u.sp)
 	kept := updateRows{
 		set:     columnUpdateScratch{doc: u.set.doc, tape: u.set.tape},
-		patches: u.patches[:0], image: u.image, docs: u.docs[:0], keys: u.keys[:0], values: u.values[:0],
+		patches: u.patches[:0], sp: u.sp[:0], patchBuf: u.patchBuf[:0],
+		image: u.image, docs: u.docs[:0], keys: u.keys[:0], values: u.values[:0],
 		lanes: u.lanes,
 	}
 	if cap(kept.set.tape) > 16<<10 {
 		kept.set.tape = nil
+	}
+	if cap(kept.patchBuf) > maxRetainedAccessBytes {
+		kept.patchBuf = nil
 	}
 	if cap(kept.docs) > maxRetainedAccessBytes {
 		kept.docs = nil
@@ -210,12 +226,21 @@ func (u *updateRows) UpdateRow(_ context.Context, row int, key, old []byte) ([]b
 	var err error
 	switch {
 	case u.joined != nil:
-		u.patches = u.patches[:0]
+		u.patches, u.sp = u.patches[:0], u.sp[:0]
 		for i, value := range u.joined.row(row) {
 			u.patches = append(u.patches, jsonObjectPatch{column: assignments[i].Column, value: value})
+			u.sp = append(u.sp, singlePassJSONPatch{column: assignments[i].Column, value: value})
 		}
-		if document, err = patchJSONObject(old, u.patches, maxBytes); err != nil {
-			return nil, nil, err
+		if out, ok := patchJSONObjectSinglePass(u.patchBuf[:0], old, u.sp, maxBytes); ok {
+			u.patchBuf = out
+			document = out
+		} else {
+			if document, err = patchJSONObjectInto(u.patchBuf[:0], old, u.patches, maxBytes); err != nil {
+				return nil, nil, err
+			}
+			if len(document) > 0 && cap(document) <= maxRetainedAccessBytes {
+				u.patchBuf = document
+			}
 		}
 		if document, err = applyUpdateAssignmentDefaults(document, assignments, u.meta, maxBytes, u.env); err != nil {
 			return nil, nil, err
@@ -273,32 +298,21 @@ func (u *updateRows) UpdateRow(_ context.Context, row int, key, old []byte) ([]b
 }
 
 func (u *updateRows) appendKey(dst, document []byte) ([]byte, error) {
-	if len(u.primaries) <= 1 {
-		dst, _, err := appendDocumentKey(dst, document, u.meta.PrimaryKey, u.primary, u.limits.MaxKeyBytes)
-		return dst, err
-	}
-	start := len(dst)
-	for i, primary := range u.primaries {
-		var err error
-		dst, _, err = appendDocumentKey(dst, document, u.meta.PrimaryKeys[i], primary, u.limits.MaxKeyBytes-(len(dst)-start))
-		if err != nil {
-			return dst, err
-		}
-	}
-	return dst, nil
+	return appendPrimaryKey(dst, document, u.meta.PrimaryKey, u.primary, u.meta.PrimaryKeys, u.primaries, u.limits.MaxKeyBytes)
 }
 
 // rowRemovals runs the BEFORE ROW triggers of a DELETE.
 type rowRemovals struct {
 	meta     *tableMeta
 	maxBytes int
+	image    []byte
 }
 
 // Apply implements dml.Rules.
 func (r *rowRemovals) Apply(_ context.Context, in *tableaccess.Changes, from int, out *tableaccess.Changes) (int, error) {
 	for i := from; i < in.Len(); i++ {
 		key, old := in.Old(i)
-		if _, err := rewriteTriggerImagesInto(nil, r.meta, nil, old, sqlast.TriggerDelete, r.maxBytes); err != nil {
+		if _, err := rewriteTriggerImageReusing(&r.image, r.meta, nil, old, sqlast.TriggerDelete, r.maxBytes); err != nil {
 			return i - from, err
 		}
 		out.Delete(key, old)
