@@ -265,20 +265,20 @@ func (d *database) buildForeignKeyMetaLocked(
 		return foreignKeyMeta{}, fmt.Errorf("%w: foreign key must specify at least one column", ErrInvalidForeignKey)
 	}
 	cols := make([]string, len(def.Columns))
-	var seenCols map[string]struct{}
-	if len(def.Columns) > 4 {
-		seenCols = make(map[string]struct{}, len(def.Columns))
+	var seenCols bytemap.Set
+	useSeenCols := len(def.Columns) > 4
+	if useSeenCols {
+		seenCols.Reserve(len(def.Columns))
 	}
 	for i, p := range def.Columns {
 		if p == nil {
 			return foreignKeyMeta{}, fmt.Errorf("%w: invalid foreign key column", ErrInvalidForeignKey)
 		}
 		ptr := string(p.AppendPointer(nil))
-		if seenCols != nil {
-			if _, dup := seenCols[ptr]; dup {
+		if useSeenCols {
+			if !seenCols.AddString(ptr) {
 				return foreignKeyMeta{}, fmt.Errorf("%w: duplicate column %q in foreign key", ErrInvalidForeignKey, ptr)
 			}
-			seenCols[ptr] = struct{}{}
 		} else {
 			for j := range i {
 				if cols[j] == ptr {
@@ -308,20 +308,20 @@ func (d *database) buildForeignKeyMetaLocked(
 		refCols = append([]string(nil), tablePrimaryKeyPointers(parentMeta)...)
 	} else {
 		refCols = make([]string, len(def.RefColumns))
-		var seenRef map[string]struct{}
-		if len(def.RefColumns) > 4 {
-			seenRef = make(map[string]struct{}, len(def.RefColumns))
+		var seenRef bytemap.Set
+		useSeenRef := len(def.RefColumns) > 4
+		if useSeenRef {
+			seenRef.Reserve(len(def.RefColumns))
 		}
 		for i, p := range def.RefColumns {
 			if p == nil {
 				return foreignKeyMeta{}, fmt.Errorf("%w: invalid referenced column", ErrInvalidForeignKey)
 			}
 			ptr := string(p.AppendPointer(nil))
-			if seenRef != nil {
-				if _, dup := seenRef[ptr]; dup {
+			if useSeenRef {
+				if !seenRef.AddString(ptr) {
 					return foreignKeyMeta{}, fmt.Errorf("%w: duplicate referenced column %q", ErrInvalidForeignKey, ptr)
 				}
-				seenRef[ptr] = struct{}{}
 			} else {
 				for j := range i {
 					if refCols[j] == ptr {
@@ -589,9 +589,10 @@ func buildIndexProbesFromRaw(
 // autocommit INSERT batch (VALUES or INSERT ... SELECT). Uses direct O(log N)
 // PK ContainsKey / unique index probes with zero full-table scans on parent.
 type sota6SnapCache struct {
-	inline   [8]sota6SnapEntry
-	n        int
-	overflow map[string]*durable.Snapshot
+	inline        [8]sota6SnapEntry
+	n             int
+	overflowIdx   *bytemap.Table[uint32]
+	overflowSnaps []*durable.Snapshot
 }
 
 type sota6SnapEntry struct {
@@ -605,9 +606,10 @@ func (c *sota6SnapCache) lookup(name string) (*durable.Snapshot, bool) {
 			return c.inline[i].snap, true
 		}
 	}
-	if c.overflow != nil {
-		s, ok := c.overflow[name]
-		return s, ok
+	if c.overflowIdx != nil {
+		if idx, ok := c.overflowIdx.GetString(name); ok {
+			return c.overflowSnaps[idx], true
+		}
 	}
 	return nil, false
 }
@@ -618,10 +620,16 @@ func (c *sota6SnapCache) set(name string, snap *durable.Snapshot) {
 		c.n++
 		return
 	}
-	if c.overflow == nil {
-		c.overflow = make(map[string]*durable.Snapshot, 8)
+	if c.overflowIdx == nil {
+		c.overflowIdx = bytemap.NewTable[uint32](8)
 	}
-	c.overflow[name] = snap
+	if idx, ok := c.overflowIdx.GetString(name); ok {
+		c.overflowSnaps[idx] = snap
+		return
+	}
+	idx := uint32(len(c.overflowSnaps))
+	c.overflowSnaps = append(c.overflowSnaps, snap)
+	c.overflowIdx.PutString(name, idx)
 }
 
 func (c *sota6SnapCache) close() {
@@ -629,18 +637,25 @@ func (c *sota6SnapCache) close() {
 		if s := c.inline[i].snap; s != nil {
 			_ = s.Close()
 		}
+		c.inline[i] = sota6SnapEntry{}
 	}
-	for _, s := range c.overflow {
+	c.n = 0
+	for i, s := range c.overflowSnaps {
 		if s != nil {
 			_ = s.Close()
 		}
+		c.overflowSnaps[i] = nil
+	}
+	c.overflowSnaps = c.overflowSnaps[:0]
+	if c.overflowIdx != nil {
+		c.overflowIdx.Reset()
 	}
 }
 
 type sota6SeenStrings struct {
 	inline   [16]string
 	n        int
-	overflow map[string]struct{}
+	overflow *bytemap.Set
 }
 
 func (s *sota6SeenStrings) has(key string) bool {
@@ -650,8 +665,7 @@ func (s *sota6SeenStrings) has(key string) bool {
 		}
 	}
 	if s.overflow != nil {
-		_, dup := s.overflow[key]
-		return dup
+		return s.overflow.HasString(key)
 	}
 	return false
 }
@@ -666,9 +680,9 @@ func (s *sota6SeenStrings) add(key string) bool {
 		return true
 	}
 	if s.overflow == nil {
-		s.overflow = make(map[string]struct{}, 16)
+		s.overflow = bytemap.NewSet(16)
 	}
-	s.overflow[key] = struct{}{}
+	s.overflow.AddString(key)
 	return true
 }
 

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -142,12 +141,51 @@ func extractTempRowID(doc []byte) (string, bool) {
 	return s, true
 }
 
+type tempNamedEntry[V any] struct {
+	name string
+	val  V
+}
+
 type tempCatalogSnapshot struct {
+	valid          bool
 	extensions     *ext.Manager
-	views          map[string]*viewMeta
-	propertyGraphs map[string]*propertyGraph
-	tables         map[string]*tempTable
-	sequences      map[string]*localSequence
+	views          []tempNamedEntry[*viewMeta]
+	propertyGraphs []tempNamedEntry[*propertyGraph]
+	tables         []tempNamedEntry[*tempTable]
+	sequences      []tempNamedEntry[*localSequence]
+}
+
+func snapshotMapEntries[V any](src map[string]V) []tempNamedEntry[V] {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]tempNamedEntry[V], 0, len(src))
+	for k, v := range src {
+		out = append(out, tempNamedEntry[V]{name: k, val: v})
+	}
+	return out
+}
+
+func restoreMapEntries[V any](dst map[string]V, src []tempNamedEntry[V], makeIfEmpty bool) map[string]V {
+	if len(src) == 0 {
+		if dst != nil {
+			clear(dst)
+			return dst
+		}
+		if makeIfEmpty {
+			return make(map[string]V)
+		}
+		return nil
+	}
+	if dst == nil {
+		dst = make(map[string]V, len(src))
+	} else {
+		clear(dst)
+	}
+	for i := range src {
+		dst[src[i].name] = src[i].val
+	}
+	return dst
 }
 
 type tempSavepointFrame struct {
@@ -188,29 +226,37 @@ func newTempCatalog() *tempCatalog {
 }
 
 func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
-	tables := make(map[string]*tempTable, len(tc.tables))
-	for k, v := range tc.tables {
-		tables[k] = v.clone()
+	var tables []tempNamedEntry[*tempTable]
+	if len(tc.tables) > 0 {
+		tables = make([]tempNamedEntry[*tempTable], 0, len(tc.tables))
+		for k, v := range tc.tables {
+			tables = append(tables, tempNamedEntry[*tempTable]{name: k, val: v.clone()})
+		}
 	}
 	return tempCatalogSnapshot{
+		valid:          true,
 		extensions:     tc.extensions,
-		views:          maps.Clone(tc.views),
-		propertyGraphs: maps.Clone(tc.propertyGraphs),
+		views:          snapshotMapEntries(tc.views),
+		propertyGraphs: snapshotMapEntries(tc.propertyGraphs),
 		tables:         tables,
-		sequences:      maps.Clone(tc.sequences),
+		sequences:      snapshotMapEntries(tc.sequences),
 	}
 }
 
 func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	tc.readSet = nil
 	tc.extensions = snap.extensions
-	tc.views = maps.Clone(snap.views)
-	tc.propertyGraphs = maps.Clone(snap.propertyGraphs)
-	tc.tables = make(map[string]*tempTable, len(snap.tables))
-	for k, v := range snap.tables {
-		tc.tables[k] = v.clone()
+	tc.views = restoreMapEntries(tc.views, snap.views, false)
+	tc.propertyGraphs = restoreMapEntries(tc.propertyGraphs, snap.propertyGraphs, false)
+	if tc.tables == nil {
+		tc.tables = make(map[string]*tempTable, len(snap.tables))
+	} else {
+		clear(tc.tables)
 	}
-	tc.sequences = maps.Clone(snap.sequences)
+	for i := range snap.tables {
+		tc.tables[snap.tables[i].name] = snap.tables[i].val.clone()
+	}
+	tc.sequences = restoreMapEntries(tc.sequences, snap.sequences, true)
 	tc.epoch++
 }
 
@@ -227,8 +273,8 @@ func (tc *tempCatalog) beginTx(readOnly bool) {
 
 // Memory transactions own the connection until commit or rollback. Reads,
 // DELETE misses and nextval cannot mutate the catalog. Leave the
-// rollback image absent until the first write. Even an empty
-// snapshot owns a non-nil tables map, so no additional flag is needed.
+// rollback image absent until the first write. An explicit valid flag
+// distinguishes an empty captured snapshot from an uncaptured one.
 func (tc *tempCatalog) beginMemoryTx(readOnly bool) {
 	tc.inTx = true
 	tc.txReadOnly = readOnly
@@ -237,7 +283,7 @@ func (tc *tempCatalog) beginMemoryTx(readOnly bool) {
 }
 
 func (tc *tempCatalog) beforeWrite() {
-	if tc.inTx && tc.txBase.tables == nil {
+	if tc.inTx && !tc.txBase.valid {
 		tc.txBase = tc.snapshot()
 		// Marks taken before the first write share the immutable base.
 		// restore clones it, so rollback to one mark preserves all others.
@@ -258,7 +304,7 @@ func (tc *tempCatalog) savepoint(name string) error {
 		return fmt.Errorf("%w: at most %d SAVEPOINT marks per transaction", ErrTooManySavepoints, maxSavepointFrames)
 	}
 	var snap tempCatalogSnapshot
-	if tc.txBase.tables != nil {
+	if tc.txBase.valid {
 		snap = tc.snapshot()
 	}
 	var mark uint64
@@ -303,7 +349,7 @@ func (tc *tempCatalog) rollbackToSavepoint(name string) error {
 			if tc.portals != nil {
 				tc.portals.RollbackTo(tc.savepoints[i].portalMark)
 			}
-			if snap := tc.savepoints[i].snap; snap.tables != nil {
+			if snap := tc.savepoints[i].snap; snap.valid {
 				tc.restore(snap)
 			}
 			clear(tc.savepoints[i+1:])
@@ -321,7 +367,7 @@ func (tc *tempCatalog) commitTx() {
 	// A memory transaction without a rollback image performed
 	// no writes. Its bounded read cache remains valid unless an ON
 	// COMMIT action changes a table below.
-	if tc.txBase.tables != nil {
+	if tc.txBase.valid {
 		tc.readSet = nil
 	}
 	tc.endTx()
@@ -332,7 +378,7 @@ func (tc *tempCatalog) rollbackTx() {
 	if tc == nil {
 		return
 	}
-	if tc.inTx && tc.txBase.tables != nil {
+	if tc.inTx && tc.txBase.valid {
 		tc.restore(tc.txBase)
 	}
 	tc.endTx()
@@ -458,9 +504,9 @@ func (tc *tempCatalog) discardAll() {
 	tc.epoch++
 }
 
-func (tc *tempCatalog) allocateOwnedSequenceName(table, column string, pending map[string]*localSequence) string {
+func (tc *tempCatalog) allocateOwnedSequenceName(table, column string, pending *bytemap.Set) string {
 	return columnSequenceName(table, column, func(name string) bool {
-		return pending[name] != nil || tc.sequences[name] != nil || tc.tables[name] != nil || tc.views[name] != nil
+		return (pending != nil && pending.HasString(name)) || tc.sequences[name] != nil || tc.tables[name] != nil || tc.views[name] != nil
 	})
 }
 
@@ -1164,7 +1210,8 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		checkNames = append(checkNames, cname)
 	}
 
-	var createdSeqs map[string]*localSequence
+	var createdSeqIdx bytemap.Set
+	var createdSeqs []tempNamedEntry[*localSequence]
 	if schemaMetaVal != nil {
 		type tempColAttr struct {
 			path         string
@@ -1197,15 +1244,16 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 					attr.generatedSQL = col.GeneratedSQL
 				}
 				if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
-					if createdSeqs == nil {
-						createdSeqs = make(map[string]*localSequence)
-					}
-					seqName := tc.allocateOwnedSequenceName(name, colName, createdSeqs)
+					seqName := tc.allocateOwnedSequenceName(name, colName, &createdSeqIdx)
 					state, err := columnSequence(col.Serial, col.IdentityOptions, name, colName)
 					if err != nil {
 						return nil, err
 					}
-					createdSeqs[seqName] = newLocalSequence(seqName, state)
+					createdSeqIdx.AddString(seqName)
+					createdSeqs = append(createdSeqs, tempNamedEntry[*localSequence]{
+						name: seqName,
+						val:  newLocalSequence(seqName, state),
+					})
 					attr.identitySeq = seqName
 					if col.Serial != sqlast.SerialNone {
 						attr.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
@@ -1307,8 +1355,8 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 	} else if len(collectCreateTableForeignKeys(ct)) != 0 {
 		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "temporary tables cannot have foreign keys")
 	}
-	for seqName, seqState := range createdSeqs {
-		tc.sequences[seqName] = seqState
+	for i := range createdSeqs {
+		tc.sequences[createdSeqs[i].name] = createdSeqs[i].val
 	}
 	tc.tables[name] = &tempTable{
 		fks:         fks,
