@@ -98,11 +98,7 @@ func (c *Table) createTinIndexLocked(def IndexDefinition) (IndexInfo, error) {
 		return IndexInfo{}, ErrIndexExists
 	}
 	c.putTinDefLocked(tdef)
-	next := *state
-	next.Generation++
-	next.Indexes = c.indexInfosLocked()
-	next.secondary = c.indexSnapshotsLocked()
-	c.state.Store(&next)
+	c.publishIndexStateLocked(state)
 	return tinIndexInfo(tdef), nil
 }
 
@@ -240,19 +236,33 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 	} else {
 		c.tinIncrementalBuilds++
 	}
-	if len(c.tinCache) >= maxTinCacheStates {
-		// Bound retained builds: executing snapshots hold their own
-		// references, so eviction never invalidates a live reader.
-		for st := range c.tinCache {
-			if st != c.state.Load() && st != state {
-				delete(c.tinCache, st)
-				break
-			}
-		}
-		if len(c.tinCache) >= maxTinCacheStates {
-			clear(c.tinCache)
+	c.cacheTinIndexLocked(state, name, tdef.path, ix)
+	return ix, nil
+}
+
+// evictTinCacheLocked keeps retained tin builds bounded to maxTinCacheStates.
+// If keep is already cached, inserting another index for it does not increase
+// the map size and must not evict an unrelated cached state.
+func (c *Table) evictTinCacheLocked(keep *State) {
+	if len(c.tinCache) < maxTinCacheStates {
+		return
+	}
+	if _, exists := c.tinCache[keep]; exists {
+		return
+	}
+	for st := range c.tinCache {
+		if st != c.state.Load() {
+			delete(c.tinCache, st)
+			break
 		}
 	}
+	if len(c.tinCache) >= maxTinCacheStates {
+		clear(c.tinCache)
+	}
+}
+
+func (c *Table) cacheTinIndexLocked(state *State, name, path string, ix *tin.Index) {
+	c.evictTinCacheLocked(state)
 	if c.tinCache == nil {
 		c.tinCache = make(map[*State]*tinStateCache)
 	}
@@ -261,8 +271,7 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 		entry = newTinStateCache()
 		c.tinCache[state] = entry
 	}
-	entry.put(name, tinCacheEntry{path: tdef.path, index: ix})
-	return ix, nil
+	entry.put(name, tinCacheEntry{path: path, index: ix})
 }
 
 // maxTinCacheStates bounds state-pinned tin builds retained by a table.
@@ -299,6 +308,12 @@ func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index,
 	state := s.state
 	if state == nil {
 		return nil, fmt.Errorf("%w: snapshot has no state", ErrIndexNotFound)
+	}
+	if state.ChunkCount == 0 {
+		return nil, nil
+	}
+	if uint64(n) > uint64(state.ChunkCount) {
+		n = int(state.ChunkCount)
 	}
 	if byState, ok := c.tinSegCache[state]; ok {
 		if segs, ok := byState[tinSegKey{name, n}]; ok {
@@ -387,6 +402,20 @@ func (c *Table) evictTinSegCacheLocked() {
 	}
 }
 
+func (c *Table) tinIndexNameForPathLocked(path string) (string, bool) {
+	name := ""
+	for _, tdef := range c.tinDefs {
+		// Definitions over one path hold identical content, but the
+		// winner must still be deterministic: resolve to the smallest
+		// catalog name, matching the name-sorted catalog
+		// indexInfosLocked publishes.
+		if tdef.path == path && (name == "" || tdef.name < name) {
+			name = tdef.name
+		}
+	}
+	return name, name != ""
+}
+
 // TinSegmentsForPath resolves the definition covering path and returns the
 // n-way segmented build TinSegments makes for s.
 func (c *Table) TinSegmentsForPath(s Snapshot, path string, n int) ([]*tin.Index, error) {
@@ -395,13 +424,8 @@ func (c *Table) TinSegmentsForPath(s Snapshot, path string, n int) ([]*tin.Index
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	name := ""
-	for _, tdef := range c.tinDefs {
-		if tdef.path == path && (name == "" || tdef.name < name) {
-			name = tdef.name
-		}
-	}
-	if name == "" {
+	name, ok := c.tinIndexNameForPathLocked(path)
+	if !ok {
 		return nil, ErrIndexNotFound
 	}
 	return c.tinSegmentsLocked(s, name, n)
@@ -624,17 +648,8 @@ func (s Snapshot) TinIndexForPath(path string) (*tin.Index, error) {
 func (c *Table) TinIndexForPath(s Snapshot, path string) (*tin.Index, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	name := ""
-	for _, tdef := range c.tinDefs {
-		// Definitions over one path hold identical content, but the
-		// winner must still be deterministic: resolve to the smallest
-		// catalog name, matching the name-sorted catalog
-		// indexInfosLocked publishes.
-		if tdef.path == path && (name == "" || tdef.name < name) {
-			name = tdef.name
-		}
-	}
-	if name == "" {
+	name, ok := c.tinIndexNameForPathLocked(path)
+	if !ok {
 		return nil, ErrIndexNotFound
 	}
 	return c.tinIndexLocked(s, name)

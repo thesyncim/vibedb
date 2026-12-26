@@ -206,15 +206,17 @@ func newStoreOwnedKeys(count, sourceBytes int, wideLocations bool, chunkDocument
 }
 
 func (m *storeMappedKeys) release() {
-	if m == nil || m.block == nil {
+	if m == nil {
 		return
 	}
-	_ = m.block.Close()
+	if m.block != nil {
+		_ = m.block.Close()
+		m.block = nil
+	}
 	if m.sourceBlock != nil {
 		_ = m.sourceBlock.Close()
 		m.sourceBlock = nil
 	}
-	m.block = nil
 	m.source = nil
 	m.refs = nil
 	m.compact = nil

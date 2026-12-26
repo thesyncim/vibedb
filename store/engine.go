@@ -1017,6 +1017,26 @@ func (c *Table) initLocked() (*State, error) {
 // snapshots that never see a partial edit, and deletes that leave no tombstone.
 // Loading a corpus through a loop of Put pays that factor on every row; use
 // [Builder], which does not rebuild at all.
+func rebuildStoreChunkForPut(
+	state *State,
+	schema *Schema,
+	postings bool,
+	old *Chunk,
+	slot int,
+	key string,
+	src []byte,
+	scratch *[]vibejson.IndexEntry,
+) (*Chunk, error) {
+	if schema != nil {
+		return rebuildStoreChunkSchema(
+			state.StateOptions, schema, postings, old, slot, key, src, scratch,
+		)
+	}
+	return rebuildStoreChunk(
+		state.StateOptions, postings, old, slot, key, src, true, scratch,
+	)
+}
+
 func (c *Table) Put(key string, src []byte) (created bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1028,19 +1048,9 @@ func (c *Table) Put(key string, src []byte) (created bool, err error) {
 	old, loc, found := storeStateKeyLookupChunk(state, hash, key)
 	if found {
 		storedKey := old.Key(int(loc.Slot))
-		var chunk *Chunk
-		if schema := c.options.Schema; schema != nil {
-			chunk, err = rebuildStoreChunkSchema(
-				state.StateOptions, schema,
-				c.options.Postings, old, int(loc.Slot),
-				storedKey, src, &c.putScratch,
-			)
-		} else {
-			chunk, err = rebuildStoreChunk(
-				state.StateOptions, c.options.Postings, old,
-				int(loc.Slot), storedKey, src, true, &c.putScratch,
-			)
-		}
+		chunk, err := rebuildStoreChunkForPut(
+			state, c.options.Schema, c.options.Postings, old, int(loc.Slot), storedKey, src, &c.putScratch,
+		)
 		if err != nil {
 			return false, err
 		}
@@ -1063,18 +1073,9 @@ func (c *Table) Put(key string, src []byte) (created bool, err error) {
 		return false, ErrTooLarge
 	}
 	chunkID, slot, old := c.allocateSlotLocked(state)
-	var chunk *Chunk
-	if schema := c.options.Schema; schema != nil {
-		chunk, err = rebuildStoreChunkSchema(
-			state.StateOptions, schema, c.options.Postings,
-			old, slot, key, src, &c.putScratch,
-		)
-	} else {
-		chunk, err = rebuildStoreChunk(
-			state.StateOptions, c.options.Postings, old,
-			slot, key, src, true, &c.putScratch,
-		)
-	}
+	chunk, err := rebuildStoreChunkForPut(
+		state, c.options.Schema, c.options.Postings, old, slot, key, src, &c.putScratch,
+	)
 	if err != nil {
 		return false, err
 	}
