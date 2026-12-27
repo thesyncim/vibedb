@@ -153,15 +153,7 @@ func transactionCatalogCalls(snapshot *Snapshot, profile Profile) ([]shardCall, 
 			if err != nil {
 				return nil, err
 			}
-			request := &shardservice.ShardRequest{
-				Distribution: manifest.Distribution(), Shard: shard.ID,
-				AllocationGeneration: shard.AllocationGeneration,
-				RoutingVersion:       manifest.Version(), OwnershipEpoch: shard.Epoch,
-				ReadPolicy: profile.mutationReadPolicy(), ExecutionMode: shardservice.ExecutionReadWrite,
-				Deadline: profile.PerShardDeadline, MaxRows: profile.PerShardRows,
-				MaxResultBytes: profile.PerShardBytes,
-			}
-			calls = append(calls, shardCall{address: address, req: request})
+			calls = append(calls, newRecoveryShardCall(address, manifest, shard, profile))
 		}
 	}
 	return calls, nil
@@ -260,8 +252,6 @@ func (e *Executor) recoverInlineCoordinator(
 			return result, transactionAbortFailure(record.ID, nil, err)
 		}
 		return e.retireRecoveredCoordinator(ctx, coordinator, record.ID, reply.Revision, result, profile)
-	case distributedtxn.CoordinatorRetired:
-		return result, nil
 	default:
 		return result, ErrTransactionConflict
 	}
@@ -460,8 +450,6 @@ func (e *Executor) recoverManifestCoordinator(
 		return e.retireRecoveredCoordinator(
 			ctx, coordinator, record.ID, reply.Revision, result, profile,
 		)
-	case distributedtxn.CoordinatorRetired:
-		return result, nil
 	default:
 		return result, ErrTransactionConflict
 	}
@@ -512,6 +500,20 @@ func (e *Executor) recoveryLeaseExpired(
 	return response.Transaction.RecoveryExpired, nil
 }
 
+func newRecoveryShardCall(address string, manifest *distribution.Manifest, shard distribution.ShardMetadata, profile Profile) shardCall {
+	return shardCall{
+		address: address,
+		req: &shardservice.ShardRequest{
+			Distribution: manifest.Distribution(), Shard: shard.ID,
+			AllocationGeneration: shard.AllocationGeneration,
+			RoutingVersion:       manifest.Version(), OwnershipEpoch: shard.Epoch,
+			ReadPolicy: profile.mutationReadPolicy(), ExecutionMode: shardservice.ExecutionReadWrite,
+			Deadline: profile.PerShardDeadline, MaxRows: profile.PerShardRows,
+			MaxResultBytes: profile.PerShardBytes,
+		},
+	}
+}
+
 func manifestTargetCount(descriptor distributedtxn.ManifestDescriptor) int {
 	if descriptor.TargetCount > uint64(math.MaxInt) {
 		return math.MaxInt
@@ -552,17 +554,7 @@ func buildRecoveryRouteIndex(
 			if _, duplicate := routes[key]; duplicate {
 				return nil, ErrTransactionConflict
 			}
-			routes[key] = shardCall{
-				address: address,
-				req: &shardservice.ShardRequest{
-					Distribution: manifest.Distribution(), Shard: shard.ID,
-					AllocationGeneration: shard.AllocationGeneration,
-					RoutingVersion:       manifest.Version(), OwnershipEpoch: shard.Epoch,
-					ReadPolicy: profile.mutationReadPolicy(), ExecutionMode: shardservice.ExecutionReadWrite,
-					Deadline: profile.PerShardDeadline, MaxRows: profile.PerShardRows,
-					MaxResultBytes: profile.PerShardBytes,
-				},
-			}
+			routes[key] = newRecoveryShardCall(address, manifest, shard, profile)
 		}
 	}
 	return routes, nil
@@ -937,15 +929,7 @@ func resolveRecoveryTargets(
 			if err != nil {
 				return nil, err
 			}
-			request := &shardservice.ShardRequest{
-				Distribution: matched.Distribution(), Shard: shard.ID,
-				AllocationGeneration: shard.AllocationGeneration,
-				RoutingVersion:       matched.Version(), OwnershipEpoch: shard.Epoch,
-				ReadPolicy: profile.mutationReadPolicy(), ExecutionMode: shardservice.ExecutionReadWrite,
-				Deadline: profile.PerShardDeadline, MaxRows: profile.PerShardRows,
-				MaxResultBytes: profile.PerShardBytes,
-			}
-			targets[i].call = shardCall{address: address, req: request}
+			targets[i].call = newRecoveryShardCall(address, matched, shard, profile)
 			found = true
 			break
 		}

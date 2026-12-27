@@ -320,7 +320,7 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 		}
 	} else if isAuthClient {
 		request = replicatedRequestPool.Get().(*shardservice.ReplicatedRequest)
-		if err := semanticCallToWireInto(call, request); err != nil {
+		if err := semanticCallToWireIntoBuf(call, request, nil); err != nil {
 			*request = shardservice.ReplicatedRequest{}
 			replicatedRequestPool.Put(request)
 			return nil, err
@@ -367,19 +367,15 @@ func doRemoteReplicatedCallMeasured(ctx context.Context, client ReplicatedRoundT
 		var ws shardservice.ResponseDecodeWorkspace
 		return semanticReplyFromWireTarget(response, maxRows, nil, &ws, call.DirectSQL)
 	}
-	return semanticReplyFromWireInto(response, maxRows, nil, nil)
+	return semanticReplyFromWireTarget(response, maxRows, nil, nil, nil)
 }
 
 func semanticCallToWire(call *shardservice.ReplicatedCall) (*shardservice.ReplicatedRequest, error) {
 	request := &shardservice.ReplicatedRequest{}
-	if err := semanticCallToWireInto(call, request); err != nil {
+	if err := semanticCallToWireIntoBuf(call, request, nil); err != nil {
 		return nil, err
 	}
 	return request, nil
-}
-
-func semanticCallToWireInto(call *shardservice.ReplicatedCall, dst *shardservice.ReplicatedRequest) error {
-	return semanticCallToWireIntoBuf(call, dst, nil)
 }
 
 func semanticCallToWireIntoBuf(call *shardservice.ReplicatedCall, dst *shardservice.ReplicatedRequest, encodeBuf *[]byte) error {
@@ -416,17 +412,8 @@ func semanticCallToWireIntoBuf(call *shardservice.ReplicatedCall, dst *shardserv
 	return nil
 }
 
-// semanticReplyFromWireInto decodes the reply to a request that asked for at
+// semanticReplyFromWireTarget decodes the reply to a request that asked for at
 // most maxRows rows, any number when zero.
-func semanticReplyFromWireInto(
-	response *shardservice.ReplicatedResponse,
-	maxRows uint64,
-	dstReply *shardservice.ReplicatedReply,
-	decodeWS *shardservice.ResponseDecodeWorkspace,
-) (*shardservice.ReplicatedReply, error) {
-	return semanticReplyFromWireTarget(response, maxRows, dstReply, decodeWS, nil)
-}
-
 func semanticReplyFromWireTarget(
 	response *shardservice.ReplicatedResponse,
 	maxRows uint64,
@@ -527,11 +514,12 @@ func (executor *ReplicatedExecutor) doReplicatedCall(
 	if call.Request.Operation == shardservice.ReplicatedQueryLeader {
 		timeout = executor.sqlAttemptTimeout(call.SQL)
 	}
-	if !isLocalSyncSQLRead || executor.attemptTimeout <= 0 {
-		var cancel context.CancelFunc
-		attemptCtx, cancel = tightenTimeout(ctx, timeout)
-		defer cancel()
-	} else if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+	needTighten := !isLocalSyncSQLRead || executor.attemptTimeout <= 0
+	if !needTighten {
+		_, hasDeadline := ctx.Deadline()
+		needTighten = !hasDeadline
+	}
+	if needTighten {
 		var cancel context.CancelFunc
 		attemptCtx, cancel = tightenTimeout(ctx, timeout)
 		defer cancel()
@@ -559,7 +547,7 @@ func (executor *ReplicatedExecutor) doReplicatedCall(
 		reply *shardservice.ReplicatedReply
 		err   error
 	)
-	if nodeClient, ok := executor.client.(*ReplicatedNodeClient); ok && endpoint.Node == nodeClient.localNode {
+	if isLocalNodeClient && endpoint.Node == nodeClient.localNode {
 		reply, err = nodeClient.doLocalReplicatedCallPreStamped(attemptCtx, endpoint, call)
 	} else if semantic, ok := executor.client.(ReplicatedCallRoundTripper); ok {
 		reply, err = semantic.DoReplicatedCall(attemptCtx, endpoint, call)

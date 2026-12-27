@@ -290,68 +290,55 @@ func compareGatewayControlDirectoryEndpoint(left, right GatewayControlDirectoryE
 	return bytes.Compare(left.SessionID[:], right.SessionID[:])
 }
 
-func (directory *ReplicatedControlDirectory) Revision() uint64 {
+func (directory *ReplicatedControlDirectory) loadState() *replicatedControlDirectoryState {
 	if directory == nil {
-		return 0
+		return nil
 	}
-	state := directory.state.Load()
-	if state == nil {
-		return 0
+	return directory.state.Load()
+}
+
+func (directory *ReplicatedControlDirectory) Revision() uint64 {
+	if state := directory.loadState(); state != nil {
+		return state.revision
 	}
-	return state.revision
+	return 0
 }
 
 func (directory *ReplicatedControlDirectory) CatalogGeneration() uint64 {
-	if directory == nil {
-		return 0
+	if state := directory.loadState(); state != nil {
+		return state.catalogGeneration
 	}
-	state := directory.state.Load()
-	if state == nil {
-		return 0
-	}
-	return state.catalogGeneration
+	return 0
 }
 
 // Nodes returns the current physical cut. Historical records deliberately do
 // not reappear here; callers scanning safe-to-stop references must inspect the
 // catalog generation and current directory together.
 func (directory *ReplicatedControlDirectory) Nodes() []NodeRecord {
-	if directory == nil {
-		return nil
+	if state := directory.loadState(); state != nil {
+		return cloneNodeRecords(state.nodes)
 	}
-	state := directory.state.Load()
-	if state == nil {
-		return nil
-	}
-	return cloneNodeRecords(state.nodes)
+	return nil
 }
 
 // ShardControlEndpoints returns the union of current and historical physical
 // control addresses. Retaining the union is what lets old drain obligations
 // reach a departing process after its NodeRecord is removed.
 func (directory *ReplicatedControlDirectory) ShardControlEndpoints() []ReplicatedEndpoint {
-	if directory == nil {
-		return nil
+	if state := directory.loadState(); state != nil {
+		return slices.Clone(state.shardControlEndpoints)
 	}
-	state := directory.state.Load()
-	if state == nil {
-		return nil
-	}
-	return slices.Clone(state.shardControlEndpoints)
+	return nil
 }
 
 // GatewayControlEndpoints returns only the current participant roster. An
 // active drain certificate keeps its own immutable members and the opener's
 // historical union remains available for those members.
 func (directory *ReplicatedControlDirectory) GatewayControlEndpoints() []GatewayControlDirectoryEndpoint {
-	if directory == nil {
-		return nil
+	if state := directory.loadState(); state != nil {
+		return slices.Clone(state.gatewayControlEndpoints)
 	}
-	state := directory.state.Load()
-	if state == nil {
-		return nil
-	}
-	return slices.Clone(state.gatewayControlEndpoints)
+	return nil
 }
 
 // GatewayControlEndpointsWithHistory returns every participant identity ever
@@ -360,14 +347,10 @@ func (directory *ReplicatedControlDirectory) GatewayControlEndpoints() []Gateway
 // must use GatewayControlEndpoints so a removed participant cannot silently
 // disappear from the directory cut.
 func (directory *ReplicatedControlDirectory) GatewayControlEndpointsWithHistory() []GatewayControlDirectoryEndpoint {
-	if directory == nil {
-		return nil
+	if state := directory.loadState(); state != nil {
+		return slices.Clone(state.gatewayControlEndpointsHist)
 	}
-	state := directory.state.Load()
-	if state == nil {
-		return nil
-	}
-	return slices.Clone(state.gatewayControlEndpointsHist)
+	return nil
 }
 
 // ReadFrom consumes the complete node cut supplied by a catalog-backed
