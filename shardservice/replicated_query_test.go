@@ -20,6 +20,14 @@ import (
 	"github.com/thesyncim/vibedb/query"
 )
 
+func (budget replicatedSQLBudget) reservationBytes() int64 {
+	bytes, ok := budget.reservationBytesChecked(0)
+	if !ok {
+		return 0
+	}
+	return bytes
+}
+
 type blockingReplicatedSQLAdmissionOwner struct {
 	*fakeReplicatedOwner
 	entered chan struct{}
@@ -517,8 +525,8 @@ func TestReplicatedSQLSinglePointReadRefusalsSkipDataSnapshot(t *testing.T) {
 				owner: owner, requestTimeout: time.Second,
 				frames: replicatedFrameByteBudget{limit: 2 << 20},
 			}
-			response := server.executeReplicatedQueryCall(
-				t.Context(), request, state, inner, nil,
+			response := server.executeReplicatedQueryCallDirectInto(
+				t.Context(), request, state, inner, nil, false, inner != nil, false, nil, nil, nil,
 			)
 			if response.Kind != test.kind || response.Refusal != test.code {
 				t.Fatalf("response=%+v, want kind=%v refusal=%v", response, test.kind, test.code)
@@ -634,8 +642,8 @@ func TestReplicatedSQLPointAdmissionChargesTheTierNotTheDocumentBound(t *testing
 	// A budget below the tier reservation can never run the read: that is a
 	// deterministic bound, not a retry-later admission refusal.
 	server.frames.limit = charge - 1
-	response, grow := server.executeReplicatedQueryTierCall(
-		t.Context(), request, state, inner, owner, budget, MaxReplicatedSQLResultBytes, nil, false, false, nil,
+	response, grow := server.executeReplicatedQueryTierCallInto(
+		t.Context(), request, state, inner, owner, budget, MaxReplicatedSQLResultBytes, nil, false, false, nil, nil, nil,
 	)
 	if grow || response.Kind != ReplicatedRefusal || response.Refusal != ReplicatedRefusalReadBufferBound {
 		t.Fatalf("under-reserved point response=%+v grow=%v", response, grow)
@@ -648,8 +656,8 @@ func TestReplicatedSQLPointAdmissionChargesTheTierNotTheDocumentBound(t *testing
 	// bound is not charged up front, and the refusal classification still
 	// releases the complete tier lease.
 	server.frames.limit = charge
-	response, grow = server.executeReplicatedQueryTierCall(
-		t.Context(), request, state, inner, owner, budget, MaxReplicatedSQLResultBytes, nil, false, false, nil,
+	response, grow = server.executeReplicatedQueryTierCallInto(
+		t.Context(), request, state, inner, owner, budget, MaxReplicatedSQLResultBytes, nil, false, false, nil, nil, nil,
 	)
 	if grow || response.Kind != ReplicatedNotLeader {
 		t.Fatalf("tier-reserved point response=%+v grow=%v", response, grow)
@@ -711,8 +719,8 @@ func TestReplicatedSQLUnsupportedPrimaryCandidatesRetainSnapshotPath(t *testing.
 				dataErr:             raftmodel.ErrNotLeader,
 			}
 			server := testReplicatedServer(owner)
-			response := server.executeReplicatedQueryCall(
-				t.Context(), request, state, inner, nil,
+			response := server.executeReplicatedQueryCallDirectInto(
+				t.Context(), request, state, inner, nil, false, inner != nil, false, nil, nil, nil,
 			)
 			if response.Kind != ReplicatedNotLeader {
 				t.Fatalf("response=%+v, want not-leader from snapshot path", response)

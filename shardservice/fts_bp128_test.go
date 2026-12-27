@@ -8,9 +8,59 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
+	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
+
+func TestFTSBP128TranslationReusesScratch(t *testing.T) {
+	var q pgfts.TSQuery
+	var terms []ftsBP128TermInfo
+	for _, tc := range []struct {
+		raw  string
+		root pgfts.QueryOp
+		n    int
+	}{
+		{"  ONE_2  ", pgfts.OpLexeme, 1},
+		{"one AND two\tthree", pgfts.OpAnd, 3},
+		{"one OR two OR three", pgfts.OpOr, 3},
+	} {
+		if !ftsTranslateTINQLToPGFTS(&q, tc.raw, &terms, nil) ||
+			q.Empty() || q.Nodes[q.Root].Op != tc.root || len(terms) != tc.n || len(q.Nodes) != 2*tc.n-1 {
+			t.Fatalf("translation of %q: root=%d nodes=%v terms=%v", tc.raw, q.Root, q.Nodes, terms)
+		}
+		for i := 1; i < len(terms); i++ {
+			if terms[i-1].hash >= terms[i].hash {
+				t.Fatalf("hash order for %q: %v", tc.raw, terms)
+			}
+		}
+	}
+	for _, raw := range []string{
+		"", " ", "OR one", "one AND", "one OR AND two", "one OR two three",
+		"one two OR three", "one AND ONE", "one NOT two", "one*", "café", "(one)",
+	} {
+		if ftsTranslateTINQLToPGFTS(&q, raw, &terms, nil) || !q.Empty() ||
+			len(terms) != 0 || len(q.Arena) != 0 || len(q.Nodes) != 0 {
+			t.Fatalf("expected fallback with empty scratch for %q", raw)
+		}
+	}
+}
+
+func TestFTSScoreTableGenerationWrap(t *testing.T) {
+	var scratch ftsConnScratch
+	// With 128 slots the hash of 64 lands in the half hidden by a
+	// subsequent 64-slot search. A wrapped generation must clear both.
+	scratch.resetDocScores(64)
+	large, gen := scratch.resetDocScores(64)
+	*ftsDocScoreSlot(large, gen, 64) = ftsDocScoreEntry{doc: 64, gen: gen, score: 42}
+	scratch.resetDocScores(17)
+	scratch.docScoreGen = math.MaxUint32
+	scratch.resetDocScores(17)
+	large, gen = scratch.resetDocScores(64)
+	if ftsDocScoreSlot(large, gen, 64).gen == gen {
+		t.Fatal("a score from before generation wrap is visible")
+	}
+}
 
 func TestFTSBP128LiveDispatchParity(t *testing.T) {
 	srv, _ := newServer(t, Options{})
@@ -79,6 +129,9 @@ func TestFTSBP128LiveDispatchParity(t *testing.T) {
 	compare("SingleTerm_TopK10", "quantum",
 		`SELECT id, 0 AS "score", body AS "__fts_text" FROM docs WHERE body ==> 'quantum'`,
 		FTSGlobalScoreRequest{ScoreCols: []int32{1}, TextCol: 2, StripTextCol: true, OrderByScore: true, TopK: 10}, true)
+	compare("SingleTerm_TopK32", "quantum",
+		`SELECT id, 0 AS "score", body AS "__fts_text" FROM docs WHERE body ==> 'quantum'`,
+		FTSGlobalScoreRequest{ScoreCols: []int32{1}, TextCol: 2, StripTextCol: true, OrderByScore: true, TopK: 32}, true)
 	compare("ImplicitAND_TopK10", "quantum lattice",
 		`SELECT id, 0 AS "score", body AS "__fts_text" FROM docs WHERE body ==> 'quantum lattice'`,
 		FTSGlobalScoreRequest{ScoreCols: []int32{1}, TextCol: 2, StripTextCol: true, OrderByScore: true, TopK: 10}, true)
