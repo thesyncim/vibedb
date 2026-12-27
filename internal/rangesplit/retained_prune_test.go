@@ -332,7 +332,7 @@ func TestRetainedPrunerResumesAcrossBothApplyCrashWindows(t *testing.T) {
 	); !errors.Is(err, ErrRetainedPrune) {
 		t.Fatalf("unpublished prune authority=%v", err)
 	}
-	if _, err := NewRetainedPruner(
+	if _, err := NewCertifiedRetainedPruner(
 		partitioner, certificate, RetainedPruneAuthorityProof{}, nil,
 	); !errors.Is(err, ErrRetainedPrune) {
 		t.Fatalf("pruner accepted unpublished source authority=%v", err)

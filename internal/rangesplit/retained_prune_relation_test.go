@@ -20,6 +20,38 @@ func retainedPruneRelationCursor(relation replication.RelationID) RetainedPruneC
 	}
 }
 
+func TestRetainedPrunePendingReplayZeroAlloc(t *testing.T) {
+	cursor := retainedPruneRelationCursor(2)
+	cursor.phase = RetainedPruneAwaitingApply
+	cursor.pendingApplied, cursor.pendingEntry = cursor.applied, cursor.entry
+	cursor.pendingCount, cursor.pendingKeyBytes = 2, 3
+	cursor.resumeAfter = []byte("bc")
+	cursor.pendingKeys = appendPendingPruneRows(nil, 2,
+		[][]byte{[]byte("a"), cursor.resumeAfter}, [][]byte{{1}, {2, 3}})
+	pruner := RetainedPruner{cursor: cursor}
+	var workspace RetainedPruneWorkspace
+	batch, err := pruner.openPendingBatch(&workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pruner.cursor.pending = batch.Digest
+	if allocs := testing.AllocsPerRun(100, func() {
+		retry, err := pruner.openPendingBatch(&workspace)
+		if err != nil || retry.Digest != batch.Digest || retry.DocumentBytes != 3 ||
+			retry.KeyBytes != 3 || retry.Count != 2 || !validRetainedPruneCursor(&pruner.cursor) {
+			t.Fatalf("retry=%+v err=%v", retry, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm pending replay allocated %.2f times", allocs)
+	}
+	for end := range cursor.pendingKeys {
+		pruner.cursor.pendingKeys = cursor.pendingKeys[:end]
+		if _, err := pruner.openPendingBatch(&workspace); err == nil || validRetainedPruneCursor(&pruner.cursor) {
+			t.Fatalf("accepted truncated pending frames at byte %d", end)
+		}
+	}
+}
+
 func TestRetainedPruneRelationFramesAndDigestAreExact(t *testing.T) {
 	key, value := []byte("same-key"), []byte{0, 0xff, 0x80, 1}
 	var digests [2][sha256.Size]byte

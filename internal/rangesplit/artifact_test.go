@@ -166,8 +166,10 @@ func TestChildArtifactRejectsValidlyChecksummedWrongPlacementBeforeCallback(t *t
 	}
 	copy(artifact[valueStart:valueStart+valueBytes], left)
 	payloadBytes := int(binary.LittleEndian.Uint32(artifact[chunkStart+32 : chunkStart+36]))
-	chunkDigest := childArtifactDigestParts(
-		childArtifactChunkDomain,
+	hasher := sha256.New()
+	var chunkDigest, footerDigest [sha256.Size]byte
+	childArtifactDigestPartsInto(
+		hasher, &chunkDigest, childArtifactChunkDomain,
 		artifact[chunkStart:payloadStart],
 		artifact[payloadStart:payloadStart+payloadBytes],
 	)
@@ -175,8 +177,8 @@ func TestChildArtifactRejectsValidlyChecksummedWrongPlacementBeforeCallback(t *t
 	copy(artifact[chunkDigestStart:chunkDigestStart+sha256.Size], chunkDigest[:])
 	footerStart := chunkDigestStart + sha256.Size
 	copy(artifact[footerStart+64:footerStart+96], chunkDigest[:])
-	footerDigest := childArtifactDigest(
-		childArtifactFooterDomain, artifact[footerStart:footerStart+128],
+	childArtifactDigestPartsInto(
+		hasher, &footerDigest, childArtifactFooterDomain, artifact[footerStart:footerStart+128], nil,
 	)
 	copy(artifact[footerStart+128:footerStart+160], footerDigest[:])
 	callbacks := 0

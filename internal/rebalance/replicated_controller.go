@@ -2,8 +2,6 @@ package rebalance
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -27,12 +25,6 @@ var ErrReplicaMoveTargetUnobserved = errors.New("rebalance: replica move target 
 // ErrReplicaMoveBaseReplaced: the target reports an installed base but serves
 // no certificate of it, because a checkpoint already replaced its WAL base.
 var ErrReplicaMoveBaseReplaced = errors.New("rebalance: replica move target no longer serves its installed base")
-
-const (
-	replicaMoveCursorReady uint64 = iota + 1
-	replicaMoveCursorExecuting
-	replicaMoveCursorApplied
-)
 
 // ReplicatedOperationJournal is the sole durable controller journal. The
 // shipped implementation is gateway.ReplicatedCatalogAuthority, backed by the
@@ -97,45 +89,6 @@ type ReplicatedMoveExecution struct {
 	// controller could bind its certificate.
 	BaseReplacement bool
 	Proof           [32]byte
-}
-
-// OpenReplicatedMoveExecution verifies the already-journaled execution cut.
-// A move-set publisher may combine siblings only after each one has frozen
-// its own exact publication action; a fresh observation alone is not enough.
-//
-// TransitionReceiptDigest is deliberately excluded from that frozen witness:
-// unlike Proof, it is not part of this action's idempotency identity - it is
-// only a pass-through of the already-durable predecessor receipt a
-// receipt-aware publication chains against. The caller's current cut
-// supplies it fresh on every call (including every retry), the same way a
-// first-time execution derives it, so a receipt published after this
-// action's cursor first entered the executing state is never permanently
-// invisible to it.
-func OpenReplicatedMoveExecution(
-	record gateway.ReplicatedOperationRecord, plan *Plan, cut ReplicatedMoveCut,
-) (ReplicatedMoveExecution, bool) {
-	if plan == nil || !validReplicaMoveRecord(record, plan.OperationID()) || record.State != gateway.ReplicatedOperationRunning || record.Cursor[3] != replicaMoveCursorExecuting {
-		return ReplicatedMoveExecution{}, false
-	}
-	base, ok := replicaMoveRecordBaseDigest(record, plan)
-	if !ok {
-		return ReplicatedMoveExecution{}, false
-	}
-	if record.Proof != replicaMoveActionProof(plan.OperationID(), record.IntentDigest, base, record.Cursor) {
-		return ReplicatedMoveExecution{}, false
-	}
-	action := Action{Kind: ActionKind(record.Cursor[0]), Member: record.Cursor[1], CatalogGeneration: record.Cursor[2]}
-	if action.Kind == ActionRefreshCatalogFence {
-		action.ReplicaSetVersion = record.Cursor[4]
-	}
-	execution := ReplicatedMoveExecution{Action: action, PublicationApplied: record.Cursor[5],
-		PublicationReplicaSet: record.Cursor[4], LeaderTerm: record.Cursor[6], SnapshotBaseDigest: base, Proof: record.Proof}
-	if cut.TransitionReceiptFound {
-		if digest, err := cut.TransitionReceipt.ReceiptDigest(); err == nil {
-			execution.TransitionReceiptDigest = digest
-		}
-	}
-	return execution, true
 }
 
 // ownershipPublicationSteps bounds the steps a turn may take after its first
@@ -311,7 +264,8 @@ func executeReplicatedMoveStep(
 		record = newReplicaMoveRecord(
 			operation, cut.Catalog.Generation(), intent, plan, cut, action,
 		)
-		if err = settleReplicaMoveSubmit(ctx, journal, record); err != nil {
+		submitErr := journal.SubmitOperation(ctx, record)
+		if err = settleReplicaMoveWrite(ctx, journal, record, submitErr); err != nil {
 			return Action{}, err
 		}
 	} else {
@@ -356,9 +310,7 @@ func executeReplicatedMoveStep(
 	// the shared head. Legacy plans still require the same catalog generation.
 	catalogEvidenceOK := record.CatalogGeneration == cut.Catalog.Generation() || plan.transitionReady
 	if record.State == gateway.ReplicatedOperationComplete {
-		if action.Kind != ActionComplete || !catalogEvidenceOK || !replicaMoveCompletedRecordMatches(
-			record, operation, plan, cut,
-		) {
+		if action.Kind != ActionComplete || !catalogEvidenceOK || !replicaMoveCompletedRecordMatches(record, plan, cut) {
 			return Action{}, fmt.Errorf("%w: completed record differs from current action %d", ErrReplicatedMove, action.Kind)
 		}
 		if err = settleReplicaMoveDelete(ctx, journal, record); err != nil {
@@ -366,10 +318,8 @@ func executeReplicatedMoveStep(
 		}
 		return action, nil
 	}
-	recordBaseDigest, recordBaseOK := replicaMoveRecordBaseDigest(record, plan)
-	if !recordBaseOK || record.Proof != replicaMoveActionProof(
-		operation, record.IntentDigest, recordBaseDigest, record.Cursor,
-	) {
+	recordBaseDigest, recordBaseOK := verifiedReplicaMoveBase(record, plan)
+	if !recordBaseOK {
 		return Action{}, fmt.Errorf("%w: action witness digest differs at cursor %v", ErrReplicatedMove, record.Cursor)
 	}
 	if record.State == gateway.ReplicatedOperationRunning &&
@@ -400,31 +350,24 @@ func executeReplicatedMoveStep(
 		sameReplicaMoveAction(record.Cursor, replicaMoveActionCursor(action, record.Cursor[3], plan, cut)) {
 		if !catalogEvidenceOK ||
 			record.Cursor[4] != cut.Publication.ReplicaSetVersion ||
-			record.Cursor[5] > cut.Publication.Applied || record.Cursor[6] > cut.LeaderStatus.Term ||
-			record.Proof != replicaMoveActionProof(operation, record.IntentDigest, recordBaseDigest, record.Cursor) {
+			record.Cursor[5] > cut.Publication.Applied || record.Cursor[6] > cut.LeaderStatus.Term {
 			return Action{}, fmt.Errorf("%w: snapshot witness cursor=%v catalog=%d/%d publication=%d/%d term=%d", ErrReplicatedMove, record.Cursor, record.CatalogGeneration, cut.Catalog.Generation(), cut.Publication.ReplicaSetVersion, cut.Publication.Applied, cut.LeaderStatus.Term)
 		}
 		cut.Publication.Applied = record.Cursor[5]
 		cut.LeaderStatus.Term = record.Cursor[6]
 	}
-	wanted, wantedProof := replicaMoveActionWitness(
-		operation, record.IntentDigest, plan, cut, action, replicaMoveCursorReady,
-	)
+	// The stored proof already authenticates record.Cursor. Compare at the
+	// same phase, and compute a fresh proof only if we replace the record.
+	wanted := replicaMoveActionCursor(action, replicaMoveCursorReady, plan, cut)
 	currentCursor := wanted
 	currentCursor[3] = record.Cursor[3]
-	currentProof := replicaMoveActionProof(
-		operation, record.IntentDigest, recordBaseDigest, currentCursor,
-	)
-	if record.Cursor == currentCursor && record.Proof != currentProof {
-		return Action{}, fmt.Errorf("%w: action witness digest differs at cursor %v", ErrReplicatedMove, record.Cursor)
-	}
 	executingEvidenceOK := record.State == gateway.ReplicatedOperationRunning &&
 		record.Cursor[3] == replicaMoveCursorExecuting &&
 		record.Cursor[5] <= cut.Publication.Applied &&
 		record.Cursor[6] <= cut.LeaderStatus.Term &&
 		catalogEvidenceOK &&
 		record.Cursor[4] == cut.Publication.ReplicaSetVersion &&
-		recordBaseOK && recordBaseDigest == replicaMovePlanBaseDigest(plan)
+		recordBaseDigest == replicaMovePlanBaseDigest(plan)
 	sameAction := sameReplicaMoveAction(record.Cursor, wanted)
 	// ActionRefreshCatalogFence.ReplicaSetVersion is always re-derived from
 	// the live observation (Reconcile sets it from
@@ -478,10 +421,9 @@ func executeReplicatedMoveStep(
 		record.State == gateway.ReplicatedOperationRunning &&
 		record.Cursor[3] == replicaMoveCursorExecuting &&
 		(cut.Publication.Applied > record.Cursor[5] || cut.LeaderStatus.Term > record.Cursor[6])
-	if (record.Cursor != currentCursor || record.Proof != currentProof) && (!(executingEvidenceOK && sameAction) || replanReplacedBase) {
+	if record.Cursor != currentCursor && (!(executingEvidenceOK && sameAction) || replanReplacedBase) {
 		if record.State == gateway.ReplicatedOperationRunning &&
-			record.Cursor[3] == replicaMoveCursorApplied &&
-			sameReplicaMoveAction(record.Cursor, wanted) {
+			record.Cursor[3] == replicaMoveCursorApplied && sameAction {
 			return action, nil
 		}
 		// Atomic set admission can itself advance the catalog RF3 log. A
@@ -510,8 +452,7 @@ func executeReplicatedMoveStep(
 			(sameAction || headAdvanced || passiveReplicaMoveAction(ActionKind(record.Cursor[0])) || learnerObserved) &&
 			catalogEvidenceOK &&
 			(record.Cursor[4] == cut.Publication.ReplicaSetVersion || learnerObserved) &&
-			record.Cursor[5] <= cut.Publication.Applied && record.Cursor[6] <= cut.LeaderStatus.Term &&
-			record.Proof == replicaMoveActionProof(operation, record.IntentDigest, recordBaseDigest, record.Cursor)
+			record.Cursor[5] <= cut.Publication.Applied && record.Cursor[6] <= cut.LeaderStatus.Term
 		if record.State != gateway.ReplicatedOperationRunning && !refreshPlanned {
 			return Action{}, fmt.Errorf("%w: cannot refresh planned action: state=%d cursor=%v wanted=%v catalog=%d/%d", ErrReplicatedMove, record.State, record.Cursor, wanted, record.CatalogGeneration, cut.Catalog.Generation())
 		}
@@ -520,7 +461,7 @@ func executeReplicatedMoveStep(
 		next.Revision++
 		next.CatalogGeneration = cut.Catalog.Generation()
 		next.Cursor = wanted
-		next.Proof = wantedProof
+		next.Proof = replicaMoveActionProof(operation, next.IntentDigest, replicaMovePlanBaseDigest(plan), wanted)
 		if err = publishReplicaMoveRecord(ctx, journal, plan, record.Revision, &next); err != nil {
 			return Action{}, err
 		}
@@ -567,20 +508,13 @@ func executeReplicatedMoveStep(
 	} else {
 		return Action{}, ErrReplicatedMove
 	}
-	var execution ReplicatedMoveExecution
-	if record.State == gateway.ReplicatedOperationRunning &&
-		record.Cursor[3] == replicaMoveCursorExecuting {
-		var ok bool
-		execution, ok = OpenReplicatedMoveExecution(record, plan, cut)
-		if !ok || execution.Action != action {
-			return Action{}, fmt.Errorf("%w: executing action witness does not match current action", ErrReplicatedMove)
-		}
-	} else {
-		execution = replicaMoveExecution(operation, record.IntentDigest, plan, cut, action)
+	// Both a retry and a newly published action must execute the durable
+	// witness, including its original publication index and term.
+	execution, ok := OpenReplicatedMoveExecution(record, plan, cut)
+	if !ok || execution.Action != action {
+		return Action{}, fmt.Errorf("%w: executing action witness does not match current action", ErrReplicatedMove)
 	}
-	if baseReplaced {
-		execution.BaseReplacement = true
-	}
+	execution.BaseReplacement = baseReplaced
 	err = executor.ExecuteReplicaMove(ctx, operation, plan, execution)
 	if action.Kind == ActionTransferLeader {
 		err = settleReplicaMoveLeaderTransfer(ctx, operation, record, plan, observer, err)
@@ -644,300 +578,4 @@ func bindCreatedReplicaMoveBase(
 			cut.TargetStatus.CheckpointApplied, cut.TargetState.SnapshotBaseDigest[:8], served)
 	}
 	return plan, nil
-}
-
-// publishReplicaMoveRecord publishes the next revision of a move record. The
-// first revision written after the plan binds its snapshot base also retains
-// that base, so the base becomes durable with the first witness that commits
-// to its digest. A replica serves the certificate only while it is the
-// replica's current WAL base, and a checkpoint can replace it at any time;
-// from this write on, recovery reads the base from the record instead.
-func publishReplicaMoveRecord(
-	ctx context.Context,
-	journal ReplicatedOperationJournal,
-	plan *Plan,
-	expected uint64,
-	next *gateway.ReplicatedOperationRecord,
-) error {
-	if err := retainReplicaMoveBase(next, plan); err != nil {
-		return err
-	}
-	return settleReplicaMovePublish(ctx, journal, expected, *next)
-}
-
-func retainReplicaMoveBase(record *gateway.ReplicatedOperationRecord, plan *Plan) error {
-	if plan == nil || !plan.baseBound || len(record.MoveBase) != 0 {
-		return nil
-	}
-	base, err := appendReplicaMoveBase(nil, plan)
-	if err != nil {
-		return errors.Join(err, ErrReplicatedMove)
-	}
-	record.MoveBase = base
-	return nil
-}
-
-// PrepareReplicatedMoveRecord observes and freezes revision one without
-// executing an external action. It is the admission half used by a move set;
-// ordinary Resume performs a fresh observation after the atomic catalog batch.
-func PrepareReplicatedMoveRecord(
-	ctx context.Context, plan *Plan, observer ReplicatedMoveObserver,
-) (gateway.ReplicatedOperationRecord, error) {
-	if ctx == nil || plan == nil || observer == nil || plan.OperationID() == (OperationID{}) {
-		return gateway.ReplicatedOperationRecord{}, ErrReplicatedMove
-	}
-	operation := plan.OperationID()
-	cut, err := observer.ObserveReplicaMove(ctx, operation, gateway.ReplicatedOperationRecord{}, plan)
-	if err != nil || cut.Catalog == nil {
-		return gateway.ReplicatedOperationRecord{}, errors.Join(err, ErrReplicatedMove)
-	}
-	intent, err := AppendReplicaMoveIntent(nil, cut.Catalog, plan)
-	if err != nil {
-		return gateway.ReplicatedOperationRecord{}, errors.Join(err, ErrReplicatedMove)
-	}
-	action, err := Reconcile(plan, cut.Observation)
-	if err != nil {
-		return gateway.ReplicatedOperationRecord{}, err
-	}
-	return newReplicaMoveRecord(operation, cut.Catalog.Generation(), intent, plan, cut, action), nil
-}
-
-func newReplicaMoveRecord(
-	operation OperationID,
-	catalogGeneration uint64,
-	intent []byte,
-	plan *Plan,
-	cut ReplicatedMoveCut,
-	action Action,
-) gateway.ReplicatedOperationRecord {
-	digest := sha256.Sum256(intent)
-	cursor, proof := replicaMoveActionWitness(
-		operation, digest, plan, cut, action, replicaMoveCursorReady,
-	)
-	return gateway.ReplicatedOperationRecord{
-		ID: [32]byte(operation), Kind: gateway.ReplicatedOperationMove,
-		State: gateway.ReplicatedOperationPlanned, Revision: 1,
-		CatalogGeneration: catalogGeneration, Cursor: cursor,
-		Proof:        proof,
-		IntentDigest: digest, Intent: intent,
-	}
-}
-
-func validReplicaMoveRecord(record gateway.ReplicatedOperationRecord, operation OperationID) bool {
-	if record.ID != [32]byte(operation) || record.Kind != gateway.ReplicatedOperationMove ||
-		record.Revision == 0 || record.CatalogGeneration == 0 || len(record.Intent) == 0 ||
-		sha256.Sum256(record.Intent) != record.IntentDigest ||
-		record.State < gateway.ReplicatedOperationPlanned ||
-		record.State > gateway.ReplicatedOperationComplete {
-		return false
-	}
-	phase := record.Cursor[3]
-	if phase < replicaMoveCursorReady || phase > replicaMoveCursorApplied ||
-		record.Cursor[4] == 0 || record.Cursor[5] == 0 {
-		return false
-	}
-	return record.Proof != ([32]byte{})
-}
-
-func replicaMoveCompletedRecordMatches(
-	record gateway.ReplicatedOperationRecord,
-	operation OperationID,
-	plan *Plan,
-	cut ReplicatedMoveCut,
-) bool {
-	base, ok := replicaMoveRecordBaseDigest(record, plan)
-	if !ok || base != replicaMovePlanBaseDigest(plan) || record.Proof != replicaMoveActionProof(
-		operation, record.IntentDigest, base, record.Cursor,
-	) {
-		return false
-	}
-	cursor := replicaMoveActionCursor(Action{Kind: ActionComplete}, replicaMoveCursorApplied, plan, cut)
-	// Completion is already durable. New writes or an election may advance the
-	// terminal group's observation before journal deletion is retried, while
-	// Reconcile still proves the exact final membership and retired source.
-	return sameReplicaMoveAction(record.Cursor, cursor) && record.Cursor[3] == cursor[3] &&
-		record.Cursor[4] == cursor[4] && record.Cursor[5] <= cursor[5] &&
-		record.Cursor[6] <= cursor[6] && record.Cursor[7] == cursor[7]
-}
-
-func replicaMoveRecordBaseDigest(
-	record gateway.ReplicatedOperationRecord, plan *Plan,
-) ([32]byte, bool) {
-	if plan == nil {
-		return [32]byte{}, false
-	}
-	// Cursor[7] is only a compact hint. The proof authenticates the complete
-	// digest, so use it to distinguish an historical unbound witness from a
-	// currently bound digest whose low word happens to be zero.
-	zero := [32]byte{}
-	if plan.baseBound && record.Cursor[7] == binary.LittleEndian.Uint64(plan.baseDigest[:8]) &&
-		record.Proof == replicaMoveActionProof(
-			plan.OperationID(), record.IntentDigest, plan.baseDigest, record.Cursor,
-		) {
-		return plan.baseDigest, true
-	}
-	if record.Cursor[7] == 0 && record.Proof == replicaMoveActionProof(
-		plan.OperationID(), record.IntentDigest, zero, record.Cursor,
-	) {
-		return zero, true
-	}
-	return zero, false
-}
-
-func replicaMovePlanBaseDigest(plan *Plan) [32]byte {
-	if plan != nil && plan.baseBound {
-		return plan.baseDigest
-	}
-	return [32]byte{}
-}
-
-func replicaMoveActionCursor(
-	action Action, phase uint64, plan *Plan, cut ReplicatedMoveCut,
-) [8]uint64 {
-	baseTag := uint64(0)
-	if plan != nil && plan.baseBound {
-		baseTag = binary.LittleEndian.Uint64(plan.baseDigest[:8])
-	}
-	return [8]uint64{
-		uint64(action.Kind), action.Member, action.CatalogGeneration, phase,
-		cut.Publication.ReplicaSetVersion, cut.Publication.Applied,
-		cut.LeaderStatus.Term, baseTag,
-	}
-}
-
-func sameReplicaMoveAction(left, right [8]uint64) bool {
-	return left[0] == right[0] && left[1] == right[1] && left[2] == right[2]
-}
-
-// stepJournaledReplicaMoveAction reports the actions the executing node
-// journals under their exact step (replicaaction): a retry must reuse it.
-func stepJournaledReplicaMoveAction(kind ActionKind) bool {
-	return kind == ActionAdvanceOwnership || kind == ActionRetireSource
-}
-
-func passiveReplicaMoveAction(kind ActionKind) bool {
-	switch kind {
-	case ActionAwaitLeader, ActionAwaitSnapshotInstall, ActionAwaitCatchUp, ActionAwaitCatalogDrain:
-		return true
-	default:
-		return false
-	}
-}
-
-func replicaMoveActionProof(
-	operation OperationID,
-	intentDigest [32]byte,
-	baseDigest [32]byte,
-	cursor [8]uint64,
-) [32]byte {
-	var raw [32 + 32 + 32 + 8*8]byte
-	copy(raw[:32], operation[:])
-	copy(raw[32:64], intentDigest[:])
-	copy(raw[64:96], baseDigest[:])
-	for index := range cursor {
-		binary.LittleEndian.PutUint64(raw[96+index*8:], cursor[index])
-	}
-	return sha256.Sum256(raw[:])
-}
-
-func replicaMoveActionWitness(
-	operation OperationID,
-	intentDigest [32]byte,
-	plan *Plan,
-	cut ReplicatedMoveCut,
-	action Action,
-	phase uint64,
-) ([8]uint64, [32]byte) {
-	cursor := replicaMoveActionCursor(action, phase, plan, cut)
-	baseDigest := [32]byte{}
-	if plan != nil && plan.baseBound {
-		baseDigest = plan.baseDigest
-	}
-	return cursor, replicaMoveActionProof(operation, intentDigest, baseDigest, cursor)
-}
-
-func replicaMoveExecution(
-	operation OperationID,
-	intentDigest [32]byte,
-	plan *Plan,
-	cut ReplicatedMoveCut,
-	action Action,
-) ReplicatedMoveExecution {
-	_, proof := replicaMoveActionWitness(
-		operation, intentDigest, plan, cut, action, replicaMoveCursorExecuting,
-	)
-	execution := ReplicatedMoveExecution{
-		Action: action, PublicationApplied: cut.Publication.Applied,
-		PublicationReplicaSet: cut.Publication.ReplicaSetVersion,
-		LeaderTerm:            cut.LeaderStatus.Term, Proof: proof,
-	}
-	if plan != nil && plan.baseBound {
-		execution.SnapshotBaseDigest = plan.baseDigest
-	}
-	if cut.TransitionReceiptFound {
-		if digest, err := cut.TransitionReceipt.ReceiptDigest(); err == nil {
-			execution.TransitionReceiptDigest = digest
-		}
-	}
-	return execution
-}
-
-func settleReplicaMoveSubmit(
-	ctx context.Context,
-	journal ReplicatedOperationJournal,
-	record gateway.ReplicatedOperationRecord,
-) error {
-	err := journal.SubmitOperation(ctx, record)
-	if !errors.Is(err, gateway.ErrReplicatedCatalogPending) {
-		return err
-	}
-	if err = journal.RetryPending(ctx); err != nil {
-		return err
-	}
-	settled, err := journal.ReadOperation(ctx, record.ID)
-	if err != nil || !settled.Equal(record) {
-		return errors.Join(err, ErrReplicatedMove)
-	}
-	return nil
-}
-
-func settleReplicaMovePublish(
-	ctx context.Context,
-	journal ReplicatedOperationJournal,
-	expected uint64,
-	record gateway.ReplicatedOperationRecord,
-) error {
-	err := journal.PublishOperation(ctx, expected, record)
-	if !errors.Is(err, gateway.ErrReplicatedCatalogPending) {
-		return err
-	}
-	if err = journal.RetryPending(ctx); err != nil {
-		return err
-	}
-	settled, err := journal.ReadOperation(ctx, record.ID)
-	if err != nil || !settled.Equal(record) {
-		return errors.Join(err, ErrReplicatedMove)
-	}
-	return nil
-}
-
-func settleReplicaMoveDelete(
-	ctx context.Context,
-	journal ReplicatedOperationJournal,
-	record gateway.ReplicatedOperationRecord,
-) error {
-	err := journal.DeleteOperation(ctx, record.ID, record.Revision)
-	if errors.Is(err, gateway.ErrReplicatedCatalogPending) {
-		if err = journal.RetryPending(ctx); err != nil {
-			return err
-		}
-	}
-	if err != nil {
-		return err
-	}
-	_, err = journal.ReadOperation(ctx, record.ID)
-	if !errors.Is(err, gateway.ErrReplicatedOperationMissing) {
-		return errors.Join(err, ErrReplicatedMove)
-	}
-	return nil
 }

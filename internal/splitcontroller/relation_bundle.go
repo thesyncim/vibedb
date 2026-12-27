@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"errors"
 
+	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/rangesplit"
 	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -42,6 +43,72 @@ func (p *Plan) IndexRelations() []replication.RelationID {
 	return result
 }
 
+func sameSplitRelationPlacement(
+	left, right []sqldriver.ReplicatedShardRelationIdentity,
+) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		a, b := left[index], right[index]
+		if a.Relation != b.Relation || a.Kind != b.Kind || a.Table != b.Table ||
+			a.IndexID != b.IndexID || a.Incarnation != b.Incarnation ||
+			a.LocatorCount != b.LocatorCount || a.Unique != b.Unique ||
+			a.KeyEncoding != b.KeyEncoding || a.KeyArity != b.KeyArity ||
+			a.TupleVersion != b.TupleVersion || a.MapperVersion != b.MapperVersion ||
+			a.BucketBits != b.BucketBits {
+			return false
+		}
+	}
+	return true
+}
+
+// bindIndexRelations validates the dense base-plus-index layout. The
+// template belongs to an immutable child target, so the plan can retain its
+// index suffix without cloning the table and storage identities again.
+func (p *Plan) bindIndexRelations(template []sqldriver.ReplicatedShardRelationIdentity) error {
+	hasIndex := false
+	for i := range template {
+		if template[i].Kind == sqldriver.ReplicatedShardRelationGlobalIndex {
+			hasIndex = true
+			break
+		}
+	}
+	if !hasIndex {
+		return nil
+	}
+	for child := range p.childCount {
+		if child == p.retained {
+			continue
+		}
+		target := &p.targets[child]
+		if !sameSplitRelationPlacement(template, target.SQL.Relations) ||
+			target.SQL.RelationManifestDigest == ([sha256.Size]byte{}) {
+			return ErrInvalidPlan
+		}
+	}
+	for index, relation := range template {
+		if !p.validRelationTable(index, relation) {
+			return ErrInvalidPlan
+		}
+		if index == 0 {
+			continue
+		}
+		if relation.IndexID == 0 || relation.Incarnation == 0 ||
+			relation.LocatorCount == 0 || relation.LocatorCount > 8 ||
+			relation.KeyEncoding != sqldriver.ReplicatedRelationKeyCanonicalTuple ||
+			relation.KeyArity == 0 || relation.KeyArity > distribution.KeyspaceWidth ||
+			relation.TupleVersion != distribution.CurrentTupleVersion ||
+			relation.MapperVersion != distribution.NativeMapperVersion ||
+			relation.BucketBits != p.source.BucketBits ||
+			!distribution.ValidVirtualBucketBits(relation.BucketBits) {
+			return ErrInvalidPlan
+		}
+	}
+	p.indexRelations = template[1:len(template):len(template)]
+	return nil
+}
+
 // bindRelationBundle makes the split recipe cover every relation the source
 // shard store owns. With an authenticated source schema the bundle profile is
 // a pure function of persisted plan fields, so every replica that reopens the
@@ -54,6 +121,9 @@ func (p *Plan) bindRelationBundle(
 ) error {
 	if p == nil || p.partitioner == nil {
 		return ErrInvalidPlan
+	}
+	if err := p.bindIndexRelations(template); err != nil {
+		return err
 	}
 	authority := p.sourceAuthority
 	if authority != nil {

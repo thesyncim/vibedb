@@ -8,6 +8,63 @@ import (
 	"time"
 )
 
+func TestLedgerCollisionAndEvictionOrder(t *testing.T) {
+	// All keys hash to the final bucket, forcing a wrapped probe chain
+	// across index growth, backward-shift deletion and slot reuse.
+	const capacity = 12
+	ledger := NewLedger(LedgerConfig{
+		MaxEntries: capacity, MaxBytes: capacity * LedgerEntryOverheadBytes,
+		InFlightTTL: 5, CompletedTTL: 100, MaxEvictSteps: 1,
+	})
+	key := func(id byte) Digest { return Digest{8: 0xff, 16: id} }
+	request := Digest{1}
+	begin := func(id byte, now int64) {
+		t.Helper()
+		if result, _, err := ledger.Begin(key(id), request, now); err != nil || result.Duplicate {
+			t.Fatalf("begin %d duplicate=%t err=%v", id, result.Duplicate, err)
+		}
+	}
+	begin(0, 1)
+	waiter, _, err := ledger.Begin(key(0), request, 1)
+	if err != nil || waiter.Done == nil {
+		t.Fatalf("missing in-flight waiter, err=%v", err)
+	}
+	for id := byte(1); id < capacity; id++ {
+		begin(id, 2)
+		if err := ledger.Commit(key(id), request, OutcomeCommitted, int64(id), nil, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !ledger.Ack(key(7), 3) || !ledger.LookupView(key(1), 3, nil) {
+		t.Fatal("failed to acknowledge 7 or touch 1")
+	}
+	if _, _, ok := ledger.LookupInto(nil, key(3), 3); !ok {
+		t.Fatal("missing 3")
+	}
+	if result, _, err := ledger.Begin(key(2), request, 3); err != nil || !result.Duplicate {
+		t.Fatalf("missing duplicate 2, err=%v", err)
+	}
+	for i, victim := range [...]byte{0, 7, 4, 5} {
+		begin(capacity+byte(i), 6)
+		if ledger.LookupView(key(victim), 6, nil) {
+			t.Fatalf("admission %d did not evict %d", i, victim)
+		}
+	}
+	select {
+	case <-waiter.Done:
+	default:
+		t.Fatal("expiry failed to release the duplicate waiter")
+	}
+	for _, id := range [...]byte{1, 2, 3, 6, 8, 9, 10, 11} {
+		if snap, _, ok := ledger.LookupInto(nil, key(id), 6); !ok || snap.AffectedRows != int64(id) {
+			t.Fatalf("lost surviving key %d", id)
+		}
+	}
+	if stats := ledger.Stats(); stats.Entries != capacity || stats.Expirations != 1 || stats.Evictions != 3 {
+		t.Fatalf("unexpected accounting %+v", stats)
+	}
+}
+
 func TestLedgerZeroAllocsWarm(t *testing.T) {
 	ledger := NewLedger(LedgerConfig{
 		MaxEntries:   256,
