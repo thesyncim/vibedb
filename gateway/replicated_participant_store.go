@@ -168,7 +168,6 @@ type replicatedParticipantCatalogIndex struct {
 type replicatedPointBatchQuery struct {
 	key        []byte
 	table      string
-	pk         string
 	orderedKey []byte
 }
 

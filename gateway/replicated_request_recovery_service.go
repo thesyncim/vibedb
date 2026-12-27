@@ -251,7 +251,7 @@ func (service *DurableRequestService) AbortStuckRequest(
 		return DurableRequestOutcome{}, true, err
 	}
 
-	head, applied, err = service.advanceStuckToAbortTerminal(ctx, runner, home, key, execution, authority, reason, applied)
+	head, _, err = service.advanceStuckToAbortTerminal(ctx, runner, home, key, execution, authority, reason, applied)
 	if err != nil {
 		return DurableRequestOutcome{}, true, err
 	}

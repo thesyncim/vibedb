@@ -17,13 +17,38 @@ type coordinatorPredicate struct {
 	base int
 }
 
+type coordinatorConstraintTable struct {
+	idx  bytemap.Table[uint32]
+	vals []distribution.BoundConstraints
+}
+
+func (t *coordinatorConstraintTable) get(table string) (distribution.BoundConstraints, bool) {
+	if t == nil {
+		return nil, false
+	}
+	i, ok := t.idx.GetString(table)
+	if !ok {
+		return nil, false
+	}
+	return t.vals[i], true
+}
+
+func (t *coordinatorConstraintTable) set(table string, c distribution.BoundConstraints) {
+	if i, ok := t.idx.GetString(table); ok {
+		t.vals[i] = c
+		return
+	}
+	t.idx.PutString(table, uint32(len(t.vals)))
+	t.vals = append(t.vals, c)
+}
+
 // coordinatorConstraints tracks each physical occurrence independently. Reused
 // relations require the union of their consumers' domains; an unconstrained
 // consumer therefore prevents pruning that table. Inherited predicates cross
 // only plain path projections, never LIMIT, window, aggregate, or recursive
 // boundaries that would change which rows the inner statement selects.
-func coordinatorConstraints(snap *Snapshot, root *sqlast.SelectStmt, args []any) (map[string]distribution.BoundConstraints, error) {
-	result := make(map[string]distribution.BoundConstraints)
+func coordinatorConstraints(snap *Snapshot, root *sqlast.SelectStmt, args []any) (coordinatorConstraintTable, error) {
+	var result coordinatorConstraintTable
 	bases := make(map[*sqlast.SelectStmt]int)
 	aliases := make(map[*sqlast.SelectStmt][]string)
 	var index func(*sqlast.SelectStmt, int)
@@ -64,9 +89,9 @@ func coordinatorConstraints(snap *Snapshot, root *sqlast.SelectStmt, args []any)
 		if err != nil {
 			return err
 		}
-		prior, seen := result[table]
+		prior, seen := result.get(table)
 		if !seen {
-			result[table] = constraints
+			result.set(table, constraints)
 			return nil
 		}
 		for i := range prior {
@@ -169,14 +194,14 @@ func coordinatorConstraints(snap *Snapshot, root *sqlast.SelectStmt, args []any)
 		})
 	}
 	if err := visit(root, nil); err != nil {
-		return nil, err
+		return coordinatorConstraintTable{}, err
 	}
 	// A table that was not visited above is widened; missing proof must never
 	// become an empty set.
 	for _, table := range coordinatorPhysicalTables(root) {
-		if _, ok := result[table]; !ok {
+		if _, ok := result.get(table); !ok {
 			if err := add(table, nil); err != nil {
-				return nil, err
+				return coordinatorConstraintTable{}, err
 			}
 		}
 	}

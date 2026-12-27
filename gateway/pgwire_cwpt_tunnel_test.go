@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/pgwire"
@@ -224,11 +225,11 @@ func TestClusterCWPTTunnelZeroAllocs(t *testing.T) {
 	if err := run(); err != nil {
 		t.Fatalf("warmup: %v", err)
 	}
-	if a := testing.AllocsPerRun(20, func() {
+	if a := alloctest.PerRun(20, func() {
 		if err := run(); err != nil {
 			t.Fatal(err)
 		}
-	}); a != 0 && !raceDetectorEnabled { // the race detector drops pooled buffers
+	}); a != 0 {
 		t.Fatalf("cluster CWPT tunnel warm hop allocated %.2f times, want 0", a)
 	}
 }

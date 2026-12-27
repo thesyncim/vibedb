@@ -78,7 +78,6 @@ type CompressedShardExchangeScratch struct {
 	seenProbe    []uint64
 	antiAlive    []uint64
 	antiRows     []uint32
-	tbPart       columnbatch.TimeBucketDictResult
 	mergeTab     []uint32
 	groupTab     []uint32
 	groupMap     []uint32

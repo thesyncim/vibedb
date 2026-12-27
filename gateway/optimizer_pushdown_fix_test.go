@@ -673,11 +673,13 @@ func TestCoordinatorPathComparisonPruningEquivPropagationAndPreparedPushdown(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if constraints["messages"][0].Kind != distribution.DomainFinite || len(constraints["messages"][0].Values) != 1 {
-		t.Fatalf("messages shard pruning wiped by AND path comparison: %+v", constraints["messages"])
+	msgConstraints, _ := constraints.get("messages")
+	if msgConstraints[0].Kind != distribution.DomainFinite || len(msgConstraints[0].Values) != 1 {
+		t.Fatalf("messages shard pruning wiped by AND path comparison: %+v", msgConstraints)
 	}
-	if constraints["users"][0].Kind != distribution.DomainUnknown {
-		t.Fatalf("users should remain unbounded in inequality path comparison: %+v", constraints["users"])
+	userConstraints, _ := constraints.get("users")
+	if userConstraints[0].Kind != distribution.DomainUnknown {
+		t.Fatalf("users should remain unbounded in inequality path comparison: %+v", userConstraints)
 	}
 
 	// 2. Path comparison inside OR (`a.tenant_id = ... OR a.n = b.n`) MUST bail out
@@ -691,8 +693,9 @@ func TestCoordinatorPathComparisonPruningEquivPropagationAndPreparedPushdown(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if orConstraints["messages"][0].Kind != distribution.DomainUnknown {
-		t.Fatalf("OR with path comparison over-pruned messages: %+v", orConstraints["messages"])
+	orMsgConstraints, _ := orConstraints.get("messages")
+	if orMsgConstraints[0].Kind != distribution.DomainUnknown {
+		t.Fatalf("OR with path comparison over-pruned messages: %+v", orMsgConstraints)
 	}
 
 	// 3. EquivClasses implied constant propagation:

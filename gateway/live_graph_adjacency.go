@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/binary"
-	"math"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -60,7 +59,7 @@ func planAdjacency(snap *Snapshot, e driver.TableInfo, d driver.SessionGraphDefi
 		}
 		prep, ok := snap.replicatedTableResolvePrepFor([]byte(idx.Relation))
 		if !ok || prep.manifest == nil || prep.manifest.ShardCount() == 0 || prep.mapper == nil ||
-			prep.mapper.Arity() != 1 || prep.profile.Relation == 0 || prep.profile.Relation > math.MaxUint16 {
+			prep.mapper.Arity() != 1 || prep.profile.Relation == 0 {
 			continue
 		}
 		a := graphAdjacency{

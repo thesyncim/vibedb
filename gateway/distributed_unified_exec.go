@@ -176,8 +176,6 @@ type UnifiedCluster struct {
 	keyBuf       [8]byte
 	optNodes     [exprjit.MaxOps]exprjit.Node
 	peNodes      [exprjit.MaxOps]exprjit.Node
-	evalIn       exprjit.EvalInput
-	evalRes      exprjit.EvalResult
 	evalOutIdx   []uint32
 	rangesBuf    [1]exprjit.ColRange
 	groupAggs    []pipe.GroupAgg
