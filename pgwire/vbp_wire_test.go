@@ -647,3 +647,48 @@ func BenchmarkVBP(b *testing.B) {
 		}
 	}
 }
+
+func TestVBPRequestResetCommitsAfterCompleteBody(t *testing.T) {
+	enc, dec := NewVBPSession(2), NewVBPSession(2)
+	var write, read VBPScratch
+	req := VBPRequest{StmtID: 7, QueryCount: 2, Columns: []VBPColumn{
+		{Kind: VBPColBytes, Bytes: [][]byte{[]byte("old-a"), []byte("old-b")}},
+		{Kind: VBPColInt64, Int64: []int64{1, 2}},
+	}}
+	encode := func() []byte {
+		t.Helper()
+		frame, err := EncodeVBPRequestInto(nil, &req, enc, &write)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame
+	}
+	if _, err := DecodeVBPRequestViewInto(encode(), dec, &read); err != nil {
+		t.Fatal(err)
+	}
+	epoch, count := dec.Epoch(), dec.RingCount()
+	next := encode()
+	req.Flags = VBPFlagReset
+	req.Columns[0].Bytes = [][]byte{[]byte("new-a"), []byte("new-b")}
+	reset := encode()
+
+	// A trailing byte is detected only after all ring and anchor updates
+	// have been staged. The previous epoch must still be usable.
+	if _, err := DecodeVBPRequestViewInto(append(reset, 0xff), dec, &read); !errors.Is(err, ErrVBPCorrupt) {
+		t.Fatalf("reset with trailing data: %v, want ErrVBPCorrupt", err)
+	}
+	if dec.Epoch() != epoch || dec.RingCount() != count {
+		t.Fatal("invalid reset changed decoder state")
+	}
+	got, err := DecodeVBPRequestViewInto(next, dec, &read)
+	if err != nil || !bytes.Equal(got.Columns[0].Bytes[0], []byte("old-a")) {
+		t.Fatalf("previous epoch continuation = %+v, %v", got, err)
+	}
+	got, err = DecodeVBPRequestViewInto(reset, dec, &read)
+	if err != nil || !bytes.Equal(got.Columns[0].Bytes[0], []byte("new-a")) {
+		t.Fatalf("valid reset = %+v, %v", got, err)
+	}
+	if dec.Epoch() != enc.Epoch() || dec.RingCount() != enc.RingCount() {
+		t.Fatal("valid reset left the sessions out of sync")
+	}
+}

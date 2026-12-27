@@ -113,6 +113,36 @@ type CopyStageOptions struct {
 	BatchRows int // default CopyStageBatchRows
 }
 
+func (opts *CopyStageOptions) setDefaults() {
+	if opts.BatchRows <= 0 {
+		opts.BatchRows = CopyStageBatchRows
+	}
+	if opts.Format != CopyStageBinary {
+		if opts.Delimiter == 0 {
+			if opts.Format == CopyStageCSV {
+				opts.Delimiter = ','
+			} else {
+				opts.Delimiter = '\t'
+			}
+		}
+		if opts.Format == CopyStageCSV {
+			if opts.Quote == 0 {
+				opts.Quote = '"'
+			}
+			if opts.Escape == 0 {
+				opts.Escape = opts.Quote
+			}
+		}
+		if !opts.NullSet {
+			if opts.Format == CopyStageText {
+				opts.NullStr = `\N`
+			} else {
+				opts.NullStr = ""
+			}
+		}
+	}
+}
+
 // CopyColumnSlab holds one column's values for up to BatchRows rows in
 // contiguous column-major layout. Bit r in Nulls is 1 when row r is NULL.
 // Slices remain valid only during the synchronous onBatch callback invocation;
@@ -192,37 +222,10 @@ func NewCopyColumnarStage(specs []CopyStageColumnSpec, opts CopyStageOptions) (*
 	if len(specs) == 0 {
 		return nil, newError(sqlstateSyntaxError, "COPY columnar stage requires at least one column")
 	}
-	if opts.BatchRows <= 0 {
-		opts.BatchRows = CopyStageBatchRows
+	if opts.Format == CopyStageBinary && opts.Header {
+		return nil, newError(sqlstateFeatureNotSupported, "COPY HEADER is not supported in binary format")
 	}
-	if opts.Format == CopyStageBinary {
-		if opts.Header {
-			return nil, newError(sqlstateFeatureNotSupported, "COPY HEADER is not supported in binary format")
-		}
-	} else {
-		if opts.Delimiter == 0 {
-			if opts.Format == CopyStageCSV {
-				opts.Delimiter = ','
-			} else {
-				opts.Delimiter = '\t'
-			}
-		}
-		if opts.Format == CopyStageCSV {
-			if opts.Quote == 0 {
-				opts.Quote = '"'
-			}
-			if opts.Escape == 0 {
-				opts.Escape = opts.Quote
-			}
-		}
-		if !opts.NullSet {
-			if opts.Format == CopyStageText {
-				opts.NullStr = `\N`
-			} else {
-				opts.NullStr = ""
-			}
-		}
-	}
+	opts.setDefaults()
 
 	copiedSpecs := make([]CopyStageColumnSpec, len(specs))
 	slabs := make([]CopyColumnSlab, len(specs))

@@ -276,6 +276,37 @@ func TestCSB2ToPGWireEdgeCasesAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestCSB2RowErrorRollsBackFrame(t *testing.T) {
+	spec, cols := csb2TestSpec()
+	batch := makeCSB2TestBatch(8, 0)
+	batch[0].Ints[7] = math.MaxInt16 + 1
+	enc := colwire.NewStreamBatchEncoder(spec)
+	dec := colwire.NewStreamBatchDecoder(spec)
+	frame, err := enc.EncodeBatchInto(nil, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// All columns are prepared successfully. Only the last row fails to fit.
+	var w CSB2DataRowWriter
+	cols[0].typ = typeInt2
+	formats := []int16{formatBinary}
+	got, n, err := w.AppendCSB2Batch([]byte("prefix"), dec, frame, cols, formats, nil)
+	if err == nil || n != 0 || string(got) != "prefix" || dec.FrameSeq() != 0 {
+		t.Fatalf("failed frame returned %q, n=%d, err=%v, seq=%d", got, n, err, dec.FrameSeq())
+	}
+	if _, ok := dec.DictEntry(2, 0); ok {
+		t.Fatal("row error left a dictionary entry behind")
+	}
+
+	cols[0].typ = typeInt8
+	got, n, err = w.AppendCSB2Batch(got, dec, frame, cols, formats, nil)
+	want := append([]byte("prefix"), encodeWithRowEncoder(t, cols, formats, batch, nil)...)
+	if err != nil || n != 8 || dec.FrameSeq() != 1 || !bytes.Equal(got, want) {
+		t.Fatalf("retry returned %d bytes, n=%d, err=%v, seq=%d", len(got), n, err, dec.FrameSeq())
+	}
+}
+
 func TestCSB2ToPGWireZeroAllocs(t *testing.T) {
 	spec, cols := csb2TestSpec()
 	const rows = 4096
