@@ -5,6 +5,7 @@ import (
 	stdsql "database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -728,4 +729,44 @@ func BenchmarkRBACCheckParallel(b *testing.B) {
 			}
 		})
 	})
+}
+
+func TestRBACApplyCreateRoleInRoles(t *testing.T) {
+	base := RBACCatalogSnapshot{
+		Generation: 1,
+		Roles: []RBACRole{
+			{Name: "alpha", Inherit: true, ConnLimit: -1},
+			{Name: "beta", Inherit: true, ConnLimit: -1},
+		},
+	}
+
+	next, changed, err := ApplyCreateRole(base, &sqlast.CreateRoleStmt{
+		Name:    "gamma",
+		InRoles: []string{"beta", "alpha", "beta"},
+	})
+	if err != nil || !changed {
+		t.Fatalf("ApplyCreateRole(gamma): changed=%v err=%v", changed, err)
+	}
+	gamma, ok := next.RoleByName("gamma")
+	if !ok {
+		t.Fatal("missing gamma role")
+	}
+	want := []string{"alpha", "beta"}
+	if !slices.Equal(gamma.MemberOf, want) {
+		t.Fatalf("gamma.MemberOf = %v, want %v", gamma.MemberOf, want)
+	}
+
+	if _, _, err := ApplyCreateRole(base, &sqlast.CreateRoleStmt{
+		Name:    "self",
+		InRoles: []string{"self"},
+	}); !errors.Is(err, ErrRoleCycle) {
+		t.Fatalf("self-reference err = %v, want ErrRoleCycle", err)
+	}
+
+	if _, _, err := ApplyCreateRole(base, &sqlast.CreateRoleStmt{
+		Name:    "orphan",
+		InRoles: []string{"missing"},
+	}); !errors.Is(err, ErrRoleNotFound) {
+		t.Fatalf("missing parent err = %v, want ErrRoleNotFound", err)
+	}
 }

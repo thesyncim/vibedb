@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/thesyncim/vibedb/query"
@@ -135,7 +134,7 @@ func appendSortedGraphNames(dst []string, graphs map[string]*propertyGraphMeta, 
 			dst = append(dst, name)
 		}
 	}
-	sort.Strings(dst)
+	slices.Sort(dst)
 	return dst
 }
 
