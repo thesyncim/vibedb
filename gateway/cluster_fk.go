@@ -88,11 +88,6 @@ func childColumnRequired(snap *Snapshot, table, column string) bool {
 	return false
 }
 
-// ValidateClusterCreateTableForeignKeys verifies that every FOREIGN KEY on a
-// cluster CREATE TABLE references declared child columns, has matching column
-// arity (1..4), and—when the referenced parent table is self or already exists
-// in snap—targets a matching PRIMARY KEY or UNIQUE column tuple (order-independent,
-// matching PostgreSQL semantics).
 func eqFoldASCII(a, b string) bool {
 	if len(a) != len(b) {
 		return false
@@ -118,83 +113,106 @@ func eqFoldASCII(a, b string) bool {
 	return true
 }
 
+// Both catalog and transactional DDL check the columns declared by CREATE
+// TABLE before consulting their respective views of other tables.
+type createTableKeys struct {
+	columns bytemap.Set
+	primary []string
+	unique  [][]string
+}
+
+func foreignKeyPointers(paths []*sqlast.PathExpr) []string {
+	var buf [128]byte
+	ptrs := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if path != nil {
+			ptrs = append(ptrs, string(path.AppendPointer(buf[:0])))
+		}
+	}
+	return ptrs
+}
+
+func (keys *createTableKeys) collect(create *sqlast.CreateTableStmt) {
+	keys.columns.Reserve(len(create.Columns))
+	keys.unique = make([][]string, 0, len(create.UniqueConstraints))
+	keys.primary = foreignKeyPointers(create.PrimaryKey)
+	if len(keys.primary) != len(create.PrimaryKey) {
+		keys.primary = nil
+	}
+	var buf [128]byte
+	for i := range create.Columns {
+		col := &create.Columns[i]
+		if col.Path == nil {
+			continue
+		}
+		ptr := col.Path.AppendPointer(buf[:0])
+		keys.columns.Add(ptr)
+		if col.Unique {
+			keys.unique = append(keys.unique, []string{string(ptr)})
+		}
+	}
+	for _, uq := range create.UniqueConstraints {
+		if ptrs := foreignKeyPointers(uq); len(ptrs) > 0 && len(ptrs) == len(uq) {
+			keys.unique = append(keys.unique, ptrs)
+		}
+	}
+}
+
+func (keys *createTableKeys) validateColumns(child, parent []string) error {
+	if len(child) < 1 || len(child) > 4 {
+		return fmt.Errorf("%w: foreign key must specify between 1 and 4 columns", sqldriver.ErrInvalidForeignKey)
+	}
+	if keys.columns.Len() > 0 {
+		for _, cp := range child {
+			if !keys.columns.HasString(cp) {
+				return fmt.Errorf("%w: column %q referenced in foreign key constraint does not exist",
+					query.ErrUndefinedColumn, unescapePointerColumn(cp))
+			}
+		}
+	}
+	if len(parent) > 0 && len(parent) != len(child) {
+		return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match",
+			sqldriver.ErrInvalidForeignKey, len(child), len(parent))
+	}
+	return nil
+}
+
+func (keys *createTableKeys) validateSelfReference(arity int, table string, parent []string) error {
+	if len(parent) == 0 {
+		if len(keys.primary) != arity {
+			return fmt.Errorf("%w: referenced table %q has no matching primary key", sqldriver.ErrInvalidForeignKey, table)
+		}
+		return nil
+	}
+	if matchPointerSets(keys.primary, parent) {
+		return nil
+	}
+	for _, uq := range keys.unique {
+		if matchPointerSets(uq, parent) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q",
+		sqldriver.ErrInvalidForeignKey, table)
+}
+
+// ValidateClusterCreateTableForeignKeys verifies that every FOREIGN KEY on a
+// cluster CREATE TABLE references declared child columns, has matching column
+// arity (1..4), and—when the referenced parent table is self or already exists
+// in snap—targets a matching PRIMARY KEY or UNIQUE column tuple (order-independent,
+// matching PostgreSQL semantics).
 func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.CreateTableStmt) error {
 	if create == nil {
 		return nil
 	}
-	colSet := bytemap.NewSet(len(create.Columns))
-	var ptrBuf [128]byte
-	for i := range create.Columns {
-		if create.Columns[i].Path != nil {
-			colSet.Add(create.Columns[i].Path.AppendPointer(ptrBuf[:0]))
-		}
-	}
-	selfUniqueSets := make([][]string, 0, 1+len(create.UniqueConstraints))
-	var selfPKPtrs []string
-	if len(create.PrimaryKey) > 0 {
-		selfPKPtrs = make([]string, 0, len(create.PrimaryKey))
-		for _, p := range create.PrimaryKey {
-			if p != nil {
-				selfPKPtrs = append(selfPKPtrs, string(p.AppendPointer(nil)))
-			}
-		}
-		if len(selfPKPtrs) == len(create.PrimaryKey) {
-			selfUniqueSets = append(selfUniqueSets, selfPKPtrs)
-		} else {
-			selfPKPtrs = nil
-		}
-	}
-	for i := range create.Columns {
-		if create.Columns[i].Unique && create.Columns[i].Path != nil {
-			selfUniqueSets = append(selfUniqueSets, []string{string(create.Columns[i].Path.AppendPointer(nil))})
-		}
-	}
-	for _, uq := range create.UniqueConstraints {
-		if len(uq) == 0 {
-			continue
-		}
-		ptrs := make([]string, 0, len(uq))
-		for _, p := range uq {
-			if p != nil {
-				ptrs = append(ptrs, string(p.AppendPointer(nil)))
-			}
-		}
-		if len(ptrs) == len(uq) {
-			selfUniqueSets = append(selfUniqueSets, ptrs)
-		}
-	}
-
+	var keys createTableKeys
+	keys.collect(create)
 	validateOne := func(childPtrs []string, refTable string, refPtrs []string) error {
-		if len(childPtrs) < 1 || len(childPtrs) > 4 {
-			return fmt.Errorf("%w: foreign key must specify between 1 and 4 columns", sqldriver.ErrInvalidForeignKey)
-		}
-		if colSet.Len() > 0 {
-			for _, cp := range childPtrs {
-				if !colSet.Has(appendStringKey(ptrBuf[:0], cp)) {
-					return fmt.Errorf("%w: column %q referenced in foreign key constraint does not exist",
-						query.ErrUndefinedColumn, unescapePointerColumn(cp))
-				}
-			}
-		}
-		if len(refPtrs) > 0 && len(refPtrs) != len(childPtrs) {
-			return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match",
-				sqldriver.ErrInvalidForeignKey, len(childPtrs), len(refPtrs))
+		if err := keys.validateColumns(childPtrs, refPtrs); err != nil {
+			return err
 		}
 		if eqFoldASCII(refTable, create.Table) {
-			targetPtrs := refPtrs
-			if len(targetPtrs) == 0 {
-				if len(selfPKPtrs) == 0 || len(childPtrs) != len(selfPKPtrs) {
-					return fmt.Errorf("%w: referenced table %q has no matching primary key", sqldriver.ErrInvalidForeignKey, refTable)
-				}
-				targetPtrs = selfPKPtrs
-			}
-			for _, uq := range selfUniqueSets {
-				if matchPointerSets(uq, targetPtrs) {
-					return nil
-				}
-			}
-			return fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q",
-				sqldriver.ErrInvalidForeignKey, refTable)
+			return keys.validateSelfReference(len(childPtrs), refTable, refPtrs)
 		}
 		if snap == nil {
 			return nil
@@ -223,19 +241,13 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 
 	for i := range create.ForeignKeys {
 		fk := &create.ForeignKeys[i]
-		childPtrs := make([]string, 0, len(fk.Columns))
-		for _, p := range fk.Columns {
-			if p == nil {
-				return fmt.Errorf("%w: invalid foreign key column", sqldriver.ErrInvalidForeignKey)
-			}
-			childPtrs = append(childPtrs, string(p.AppendPointer(nil)))
+		childPtrs := foreignKeyPointers(fk.Columns)
+		if len(childPtrs) != len(fk.Columns) {
+			return fmt.Errorf("%w: invalid foreign key column", sqldriver.ErrInvalidForeignKey)
 		}
-		refPtrs := make([]string, 0, len(fk.RefColumns))
-		for _, p := range fk.RefColumns {
-			if p == nil {
-				return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
-			}
-			refPtrs = append(refPtrs, string(p.AppendPointer(nil)))
+		refPtrs := foreignKeyPointers(fk.RefColumns)
+		if len(refPtrs) != len(fk.RefColumns) {
+			return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
 		}
 		if err := validateOne(childPtrs, fk.RefTable, refPtrs); err != nil {
 			return err
@@ -243,22 +255,19 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 	}
 	for i := range create.Columns {
 		col := &create.Columns[i]
-		if col.Path == nil {
+		if col.Path == nil || (col.ForeignKey == nil && col.References == "") {
 			continue
 		}
 		colPtr := string(col.Path.AppendPointer(nil))
 		if col.ForeignKey != nil {
-			refPtrs := make([]string, 0, len(col.ForeignKey.RefColumns))
-			for _, p := range col.ForeignKey.RefColumns {
-				if p == nil {
-					return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
-				}
-				refPtrs = append(refPtrs, string(p.AppendPointer(nil)))
+			refPtrs := foreignKeyPointers(col.ForeignKey.RefColumns)
+			if len(refPtrs) != len(col.ForeignKey.RefColumns) {
+				return fmt.Errorf("%w: invalid referenced column", sqldriver.ErrInvalidForeignKey)
 			}
 			if err := validateOne([]string{colPtr}, col.ForeignKey.RefTable, refPtrs); err != nil {
 				return err
 			}
-		} else if col.References != "" {
+		} else {
 			if err := validateOne([]string{colPtr}, col.References, nil); err != nil {
 				return err
 			}
@@ -547,22 +556,20 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 				}
 				return queryErr
 			}
-			var keyBuf [128]byte
 			for row := range res.Rows.Len() {
 				if _, key, ok := rowToScalarTuple(&res.Rows, row, len(refCols)); ok {
 					if found != nil {
-						found.Add(appendStringKey(keyBuf[:0], key))
+						found.AddString(key)
 					} else if idx := slices.Index(distinct, key); idx >= 0 {
 						foundBits |= 1 << uint(idx)
 					}
 				}
 			}
 		}
-		var keyBuf [128]byte
 		for i, key := range distinct {
 			var hit bool
 			if found != nil {
-				hit = found.Has(appendStringKey(keyBuf[:0], key))
+				hit = found.HasString(key)
 			} else {
 				hit = foundBits&(1<<uint(i)) != 0
 			}
@@ -984,9 +991,8 @@ func extractDistinctFKTuples(docs [][]byte, ptrs []vibejson.CompiledPointer) ([]
 			continue
 		} else if len(distinct) >= 16 {
 			seen = bytemap.NewSet(max(len(docs), len(distinct)*2))
-			var tmpBuf [128]byte
 			for _, existing := range distinct {
-				seen.Add(appendStringKey(tmpBuf[:0], existing))
+				seen.AddString(existing)
 			}
 			seen.Add(keyBuf)
 		}

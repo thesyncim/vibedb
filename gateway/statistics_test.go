@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -26,6 +27,69 @@ func gatewayTestStatistics() []TableStatistics {
 			MostCommon: []ValueFrequency{{Value: `"acme"`, Frequency: .1}},
 		}},
 	}}
+}
+
+func TestUpdateTableStatisticsRepeatedBatch(t *testing.T) {
+	holder := NewCatalogHolder(testSnapshot(t, 1))
+	first := gatewayTestStatistics()[0]
+	second := gatewayTestStatistics()[0]
+	second.Columns[0].Path = "/user"
+	second.Partitions = append(second.Partitions, PartitionStatistics{Partition: "retired"})
+	updates := []TableStatistics{first, {Table: "unknown"}, second}
+	if err := holder.UpdateTableStatistics(updates, map[string]bool{"messages": true}); err != nil {
+		t.Fatal(err)
+	}
+	got := holder.LiveStatisticsDescriptors()
+	if len(got) != 1 || got[0].Table != "messages" || len(got[0].Partitions) != 2 ||
+		len(got[0].Columns) != 2 || got[0].Columns[0].Path != "/tenant_id" || got[0].Columns[1].Path != "/user" {
+		t.Fatalf("partial update = %+v", got)
+	}
+	if err := holder.UpdateTableStatistics(updates[:1], map[string]bool{"messages": false}); err != nil {
+		t.Fatal(err)
+	}
+	got = holder.LiveStatisticsDescriptors()
+	if len(got) != 1 || len(got[0].Columns) != 1 || got[0].Columns[0].Path != "/tenant_id" {
+		t.Fatalf("full update = %+v", got)
+	}
+}
+
+func TestPartialStatisticsMergeGroupsByPathSetAndPartition(t *testing.T) {
+	group := func(n float64, paths ...string) GroupStatistics {
+		return GroupStatistics{Paths: paths, Distinct: queryplanner.ExactEstimate(n)}
+	}
+	old := group(20, "/a", "/b")
+	kept := group(12, "/b", "/c")
+	replacement := group(17, "/b", "/a")
+	added := group(6, "/c", "/a")
+	previous := TableStatistics{
+		Groups: []GroupStatistics{old, kept},
+		Partitions: []PartitionStatistics{
+			{Partition: "left", Groups: []GroupStatistics{old, kept}},
+			{Partition: "right", Groups: []GroupStatistics{old}},
+		},
+	}
+	update := TableStatistics{
+		Groups: []GroupStatistics{replacement, added},
+		Partitions: []PartitionStatistics{
+			{Partition: "right", Groups: []GroupStatistics{added}},
+			{Partition: "left", Groups: []GroupStatistics{replacement}},
+		},
+	}
+	got := mergePartialTableStatistics(previous, update)
+	want := TableStatistics{
+		Groups: []GroupStatistics{replacement, kept, added},
+		Partitions: []PartitionStatistics{
+			{Partition: "right", Groups: []GroupStatistics{old, added}},
+			{Partition: "left", Groups: []GroupStatistics{replacement, kept}},
+		},
+		Columns: []ColumnStatistics{},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("merged statistics = %+v, want %+v", got, want)
+	}
+	if replacement.Paths[0] != "/b" || added.Paths[0] != "/c" {
+		t.Fatal("merge reordered group coordinates in the input")
+	}
 }
 
 func TestSnapshotStatisticsPersistAndPlan(t *testing.T) {

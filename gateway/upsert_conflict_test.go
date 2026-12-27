@@ -73,7 +73,7 @@ func TestReplicatedSQLMutationInputCountAcceptsComputedConflictUpdate(t *testing
 		profile:  ReplicatedTableProfile{Relation: 1, PrimaryKeys: []string{"/id"}},
 	}
 	statement.bound.rowKeys[0] = make([]distribution.Scalar, 1)
-	count, err := replicatedSQLMutationInputCount(&statement)
+	count, err := replicatedSQLMutationInputCount(&statement, false)
 	if err != nil || count != 1 {
 		t.Fatalf("input count = %d, error = %v, want 1", count, err)
 	}

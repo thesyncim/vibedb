@@ -16,8 +16,33 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/shardservice"
+	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
+
+func TestCreateTableSelfForeignKeyValidation(t *testing.T) {
+	for _, tc := range []struct {
+		definition string
+		want       error
+	}{
+		{"id INT PRIMARY KEY, parent INT, FOREIGN KEY (parent) REFERENCES tree", nil},
+		{"id INT PRIMARY KEY, a INT, b INT, UNIQUE (a, b), FOREIGN KEY (id, a) REFERENCES tree (b, a)", nil},
+		{"id INT PRIMARY KEY, a INT UNIQUE, FOREIGN KEY (id) REFERENCES tree (a)", nil},
+		{"id INT PRIMARY KEY, a INT, FOREIGN KEY (id) REFERENCES tree (a)", sqldriver.ErrInvalidForeignKey},
+		{"id INT PRIMARY KEY, a INT, FOREIGN KEY (id, a) REFERENCES tree", sqldriver.ErrInvalidForeignKey},
+	} {
+		stmt, err := sqlast.ParseStatement("CREATE TABLE tree (" + tc.definition + ")")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateClusterCreateTableForeignKeys(nil, stmt.CreateTable); !errors.Is(err, tc.want) {
+			t.Errorf("catalog validation of %q returned %v, want %v", tc.definition, err, tc.want)
+		}
+		if err := validateShadowCreateTableForeignKeys(nil, stmt.CreateTable); !errors.Is(err, tc.want) {
+			t.Errorf("transactional validation of %q returned %v, want %v", tc.definition, err, tc.want)
+		}
+	}
+}
 
 func TestClusterForeignKeyInteractiveRestrictCascadeAndSetNull(t *testing.T) {
 	executor, _ := newSQLRF3TestExecutor(t)

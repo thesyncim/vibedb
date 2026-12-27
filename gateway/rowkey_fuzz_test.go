@@ -37,7 +37,7 @@ func FuzzRowKeyMatchesPredicateKey(f *testing.F) {
 		if !ok || !bytes.Equal(key, want) {
 			t.Fatalf("(%s, %s): document key %x, predicate key %x (%v)", a, b, key, want, ok)
 		}
-		scalars, err := decodePrimaryKeyScalars(key)
+		scalars, err := appendPrimaryKeyScalars(nil, key)
 		if err != nil {
 			t.Fatalf("(%s, %s): decode %x: %v", a, b, key, err)
 		}

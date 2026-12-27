@@ -84,7 +84,7 @@ func BenchmarkCoordinatorLocalSourceFilters(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		f, _ := coordinatorLocalSourceFiltersWithStatus(sel, nil)
+		f, _ := coordinatorLocalSourceFilters(sel, nil)
 		if len(f) == 0 {
 			b.Fatal("expected filters")
 		}

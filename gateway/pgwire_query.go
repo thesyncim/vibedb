@@ -172,7 +172,7 @@ func (s *postgresSession) prepareStatement(
 		return tempStmt, tempErr
 	}
 	if parsed.Kind == sqlast.KindAnalyze {
-		stmt, analyzeErr := s.prepareAnalyze(ctx, text, parsed.AnalyzeStmt)
+		stmt, analyzeErr := s.prepareAnalyze(ctx, parsed.AnalyzeStmt)
 		if analyzeErr != nil {
 			return nil, analyzeErr
 		}
