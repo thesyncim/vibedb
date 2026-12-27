@@ -1,7 +1,6 @@
 package gatewayruntime
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -32,52 +31,6 @@ func writeNativeDataConnResponse(
 		return writeErr
 	}
 	return clearErr
-}
-
-func nativeDataRequestCandidate(source []byte) bool {
-	index := skipNativeJSONSpace(source, 0)
-	if index >= len(source) || source[index] != '{' {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+1)
-	if len(source)-index < len(`"op"`) ||
-		!bytes.Equal(source[index:index+len(`"op"`)], []byte(`"op"`)) {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+len(`"op"`))
-	if index >= len(source) || source[index] != ':' {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+1)
-	for _, operation := range [...]string{`"get"`, `"put"`, `"delete"`} {
-		if len(source)-index < len(operation) ||
-			!bytes.Equal(source[index:index+len(operation)], []byte(operation)) {
-			continue
-		}
-		next := index + len(operation)
-		if next == len(source) {
-			return true
-		}
-		switch source[next] {
-		case ',', '}', ' ', '\t', '\r', '\n':
-			return true
-		default:
-			return false
-		}
-	}
-	return false
-}
-
-func skipNativeJSONSpace(source []byte, index int) int {
-	for index < len(source) {
-		switch source[index] {
-		case ' ', '\t', '\r', '\n':
-			index++
-		default:
-			return index
-		}
-	}
-	return index
 }
 
 func serveRequestCapability(request *serveRequest) serviceauthz.Capability {

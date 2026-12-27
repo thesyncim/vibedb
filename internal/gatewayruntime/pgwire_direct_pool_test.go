@@ -77,7 +77,7 @@ func TestPostgreSQLDirectQueryOwnershipDetachesBuffers(t *testing.T) {
 		SQL: `UPDATE docs SET n = ? WHERE id = ?`, Params: params,
 		ParamTypes: types, Class: gateway.ClassInteractive,
 	}
-	owned, err := ownPostgresWriteQuery(query)
+	owned, err := ownPostgresWriteQueryInto(query, &postgresDirectSlot{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func TestPostgreSQLDirectQueryOwnershipPreservesEmptySliceNormalization(t *testi
 		{SQL: "UPDATE docs SET n=n+1 WHERE id='a'", Params: []shardservice.Param{}, ParamTypes: []driver.ParamType{}},
 	}
 	for index, query := range cases {
-		owned, err := ownPostgresWriteQuery(query)
+		owned, err := ownPostgresWriteQueryInto(query, &postgresDirectSlot{})
 		if err != nil {
 			t.Fatalf("case %d clone: %v", index, err)
 		}
@@ -182,7 +182,7 @@ func BenchmarkPostgreSQLDirectQueryOwnership(b *testing.B) {
 	b.Run("clone", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			if _, err := ownPostgresWriteQuery(query); err != nil {
+			if _, err := ownPostgresWriteQueryInto(query, &postgresDirectSlot{}); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -635,16 +635,15 @@ func TestPostgreSQLDirectSameTableOverlapsAndCloseCancels(t *testing.T) {
 }
 func TestPostgreSQLTableGateExclusiveAndCancellation(t *testing.T) {
 	var g postgresTableGate
-	release, err := g.acquire(t.Context(), false)
-	if err != nil {
+	if err := g.acquireShared(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	waiting := make(chan error, 1)
 	go func() {
-		unlock, err := g.acquire(ctx, true)
-		if unlock != nil {
-			unlock()
+		err := g.acquireExclusive(ctx)
+		if err == nil {
+			g.releaseExclusive()
 		}
 		waiting <- err
 	}()
@@ -664,25 +663,24 @@ func TestPostgreSQLTableGateExclusiveAndCancellation(t *testing.T) {
 	}
 	cancelled, stop := context.WithCancel(t.Context())
 	stop()
-	if _, err := g.acquire(cancelled, false); !errors.Is(err, context.Canceled) {
+	if err := g.acquireShared(cancelled); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 	cancel()
 	if err := <-waiting; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
-	release2, err := g.acquire(t.Context(), false)
-	if err != nil {
+	if err := g.acquireShared(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	release2()
-	release()
-	exclusive, err := g.acquire(t.Context(), true)
-	if err != nil {
+	g.releaseShared()
+	g.releaseShared()
+	if err := g.acquireExclusive(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	exclusive()
+	g.releaseExclusive()
 }
+
 func TestPostgreSQLDirectParallelIdentityUniqueness(t *testing.T) {
 	var mu sync.Mutex
 	identities := map[durableExecBatchIdentity]bool{}

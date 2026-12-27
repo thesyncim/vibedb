@@ -761,6 +761,17 @@ func TestGatewayReplicaRemoteActionsBuildExactOwnershipAndRetirementFences(t *te
 			MemberID: leader.Member, StoreID: leader.StoreID, NodeIncarnation: leader.NodeIncarnation + 1, Term: 17}}}}
 	operation := rebalance.OperationID{18}
 	step := [32]byte{19}
+	if err = remote.ProposeReplicaMoveOwnership(t.Context(), operation, step, route, command[:len(command)-1]); err != errGatewayReplicaControl {
+		t.Fatalf("truncated ownership transition error = %v", err)
+	}
+	wrong := route
+	wrong.EnrolledTarget.Member++
+	if err = remote.ProposeReplicaMoveOwnership(t.Context(), operation, step, wrong, command); err != errGatewayReplicaControl {
+		t.Fatalf("mismatched ownership target error = %v", err)
+	}
+	if actions.node != (rafttransport.NodeID{}) {
+		t.Fatal("invalid transition reached the action client")
+	}
 	if err = remote.ProposeReplicaMoveOwnership(t.Context(), operation, step, route, command); err != nil {
 		t.Fatal(err)
 	}

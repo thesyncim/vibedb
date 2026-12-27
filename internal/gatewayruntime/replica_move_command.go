@@ -17,7 +17,8 @@ func observeGatewayReplicaMoveCommand(ctx context.Context, observer gatewayRepli
 	if observer == nil {
 		return raftservice.CommandFence{}, errGatewayReplicaControl
 	}
-	candidates := cut.Membership.AppendControlEndpoints(nil)
+	var endpoints [gateway.ServingReplicaCount + 1]gateway.ReplicatedEndpoint
+	candidates := cut.Membership.AppendControlEndpoints(endpoints[:0])
 	if len(candidates) < gateway.ServingReplicaCount {
 		return raftservice.CommandFence{}, errGatewayReplicaControl
 	}

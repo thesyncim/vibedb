@@ -1,7 +1,6 @@
 package gatewayruntime
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -39,46 +38,14 @@ func readGatewayControlDirectoryCut(
 		if err != nil {
 			return gateway.ReplicatedControlDirectorySnapshot{}, err
 		}
-		if !source.Nodes.Valid() || source.Catalog == nil ||
-			source.CatalogHeadDigest == (replication.Digest{}) ||
-			source.Catalog.Generation() != source.Nodes.CatalogGeneration {
-			return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
-		}
-		live := gateway.ReplicatedControlDirectorySnapshot{
-			Revision: source.Nodes.Revision, CatalogGeneration: source.Nodes.CatalogGeneration,
-			// The durable cut retains historical incarnations so retirement
-			// proofs can address their exact identities. The live participant
-			// directory admits only the newest incarnation of each physical
-			// NodeID; otherwise a reincarnated node would create duplicate
-			// transport participants and fail closed during startup.
-			Nodes: slices.Clone(source.Nodes.CurrentNodes()),
-		}
-		if !live.Valid() {
-			return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
-		}
-		return live, nil
+		return frontendDrainRuntimeCutSnapshot(source)
 	}
 	if cutReader, ok := reader.(gateway.NodeDirectoryCutReader); ok {
 		cut, err := cutReader.ReadNodeDirectoryCut(ctx)
 		if err != nil {
 			return gateway.ReplicatedControlDirectorySnapshot{}, err
 		}
-		if !cut.Valid() {
-			return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
-		}
-		live := gateway.ReplicatedControlDirectorySnapshot{
-			Revision: cut.Revision, CatalogGeneration: cut.CatalogGeneration,
-			// The durable cut retains historical incarnations so retirement
-			// proofs can address their exact identities.  The live participant
-			// directory admits only the newest incarnation of each physical
-			// NodeID; otherwise a reincarnated node would create duplicate
-			// transport participants and fail closed during startup.
-			Nodes: slices.Clone(cut.CurrentNodes()),
-		}
-		if !live.Valid() {
-			return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
-		}
-		return live, nil
+		return liveControlDirectorySnapshot(cut)
 	}
 	versioned, ok := reader.(versionedControlDirectoryReader)
 	if !ok {
@@ -95,34 +62,28 @@ func readGatewayControlDirectoryCut(
 	// Collapse those physical identities to the newest incarnation for the
 	// current cut; the control directory keeps each exact historical endpoint
 	// separately for immutable drain fences.
-	latest := make(map[rafttransport.NodeID]gateway.NodeRecord, len(nodes))
-	for _, node := range nodes {
-		prior, found := latest[node.NodeID]
-		if found && prior.Incarnation > node.Incarnation {
-			continue
+	latest := make(map[rafttransport.NodeID]int, len(nodes))
+	for i := range nodes {
+		node := &nodes[i]
+		if j, found := latest[node.NodeID]; found {
+			if nodes[j].Incarnation > node.Incarnation {
+				continue
+			}
+			if nodes[j].Incarnation == node.Incarnation && nodes[j] != *node {
+				return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
+			}
 		}
-		if found && prior.Incarnation == node.Incarnation && prior != node {
-			return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
-		}
-		latest[node.NodeID] = node
+		latest[node.NodeID] = i
 	}
-	nodes = nodes[:0]
-	for _, node := range latest {
-		nodes = append(nodes, node)
-	}
-	nodes = slices.Clone(nodes)
-	slices.SortFunc(nodes, func(left, right gateway.NodeRecord) int {
-		return bytes.Compare(left.NodeID[:], right.NodeID[:])
-	})
-	var generation uint64
-	for _, node := range nodes {
-		if node.CatalogGeneration > generation {
-			generation = node.CatalogGeneration
-		}
-	}
+	// The reader retains ownership of its records, including historical rows.
 	cut := gateway.ReplicatedControlDirectorySnapshot{
-		Revision: revision, CatalogGeneration: generation, Nodes: nodes,
+		Revision: revision, Nodes: make([]gateway.NodeRecord, 0, len(latest)),
 	}
+	for _, i := range latest {
+		cut.Nodes = append(cut.Nodes, nodes[i])
+		cut.CatalogGeneration = max(cut.CatalogGeneration, nodes[i].CatalogGeneration)
+	}
+	slices.SortFunc(cut.Nodes, compareNodeRecords)
 	if !cut.Valid() {
 		return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
 	}
@@ -132,14 +93,24 @@ func readGatewayControlDirectoryCut(
 func frontendDrainRuntimeCutSnapshot(
 	source gateway.FrontendDrainRuntimeCut,
 ) (gateway.ReplicatedControlDirectorySnapshot, error) {
-	if !source.Nodes.Valid() || source.Catalog == nil ||
-		source.CatalogHeadDigest == (replication.Digest{}) ||
+	if source.Catalog == nil || source.CatalogHeadDigest == (replication.Digest{}) ||
 		source.Catalog.Generation() != source.Nodes.CatalogGeneration {
 		return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
 	}
+	return liveControlDirectorySnapshot(source.Nodes)
+}
+
+// CurrentNodes returns a detached, sorted projection. Historical incarnations
+// remain in the durable cut for retirement proofs and immutable drain fences.
+func liveControlDirectorySnapshot(
+	source gateway.NodeDirectoryCut,
+) (gateway.ReplicatedControlDirectorySnapshot, error) {
+	if !source.Valid() {
+		return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
+	}
 	cut := gateway.ReplicatedControlDirectorySnapshot{
-		Revision: source.Nodes.Revision, CatalogGeneration: source.Nodes.CatalogGeneration,
-		Nodes: slices.Clone(source.Nodes.CurrentNodes()),
+		Revision: source.Revision, CatalogGeneration: source.CatalogGeneration,
+		Nodes: source.CurrentNodes(),
 	}
 	if !cut.Valid() {
 		return gateway.ReplicatedControlDirectorySnapshot{}, errGatewayControlDirectory
@@ -596,27 +567,9 @@ func (runtime *Runtime) installControlDirectoryFromRuntimeCut(
 	return nil
 }
 
-// applyLiveControlDirectory applies one complete newer catalog directory and
-// then updates every dependent transport. Historical endpoint identities stay
-// in outbound openers; current gateway identities alone expand inbound TLS
-// admission. Existing drain machines retain their immutable member fences.
-func (runtime *Runtime) applyLiveControlDirectory(
-	ctx context.Context, cut gateway.ReplicatedControlDirectorySnapshot,
-) error {
-	if runtime == nil || runtime.controlDirectory == nil || ctx == nil {
-		return errGatewayControlDirectory
-	}
-	projection, err := runtime.readLiveControlDirectoryProjection(ctx)
-	if err != nil {
-		return err
-	}
-	if projection.cut.Revision != cut.Revision || projection.cut.CatalogGeneration != cut.CatalogGeneration ||
-		!reflect.DeepEqual(projection.cut.Nodes, cut.Nodes) {
-		return fmt.Errorf("%w: source cut changed while applying live control directory", errGatewayControlDirectory)
-	}
-	return runtime.applyLiveControlDirectoryProjection(ctx, projection)
-}
-
+// Apply the entire projection to the transports. Historical endpoint
+// identities stay in outbound openers. Only current gateway identities
+// expand inbound TLS admission.
 func (runtime *Runtime) applyLiveControlDirectoryProjection(
 	ctx context.Context, projection liveControlDirectoryProjection,
 ) error {

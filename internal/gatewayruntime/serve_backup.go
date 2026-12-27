@@ -108,13 +108,6 @@ func validGatewayBackupRequest(request serveRequest) bool {
 		request.MaxResultBytes == 0 && len(request.Params) == 0 && len(request.Statements) == 0
 }
 
-func gatewayBackupRequestCandidate(raw []byte) bool {
-	return exactOperationCandidate(raw, []byte(`"backup"`)) ||
-		exactOperationCandidate(raw, []byte(`"backup_status"`)) ||
-		exactOperationCandidate(raw, []byte(`"backup_list"`)) ||
-		exactOperationCandidate(raw, []byte(`"backup_release"`))
-}
-
 func validateGatewayBackupEnvelope(raw []byte) error {
 	if len(raw) == 0 || len(raw) > maxGatewayBackupRequestBytes || raw[0] != '{' || raw[len(raw)-1] != '}' {
 		return errInvalidGatewayBackupRequest

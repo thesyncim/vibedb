@@ -368,33 +368,6 @@ type replicaHealthPassRunner interface {
 	RunPass(context.Context) (gatewayReplicaHealthPass, error)
 }
 
-func runReplicaHealthController(
-	ctx context.Context,
-	controller replicaHealthPassRunner,
-	interval time.Duration,
-	logf func(string, ...any),
-) {
-	if ctx == nil || controller == nil || interval <= 0 || logf == nil {
-		return
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		pass, err := controller.RunPass(ctx)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			logf("gateway: replica health controller: %v", err)
-		} else if pass.Submitted != 0 {
-			logf("gateway: replica health controller submitted %d/%d certified replacement(s)",
-				pass.Submitted, pass.Certificates)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
-}
-
 type replicaHealthRevisionPassRunner interface {
 	RunPass(context.Context) (gatewayReplicaHealthRevisionPass, error)
 }

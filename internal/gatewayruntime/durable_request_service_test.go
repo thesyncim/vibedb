@@ -161,6 +161,12 @@ func TestStructuredExecBatchDirectCompletionHasNoAckRoundTrip(t *testing.T) {
 	}
 }
 
+func validateDurableExecBatchEnvelope(raw []byte) error {
+	var request serveRequest
+	var scratch serveRequestDecodeScratch
+	return decodeDurableExecBatchRequest(raw, &request, &scratch)
+}
+
 func TestStructuredExecBatchWireRejectsIdentityAmbiguityAndSpoofing(t *testing.T) {
 	valid := `{"op":"exec_batch","request_id":"01000000000000000000000000000000","installation_id":"02000000000000000000000000000000","issuer_epoch":7,"lane_ordinal":2,"grant_digest":"` + strings.Repeat("03", 32) + `","issuer_sequence":9,"class":"batch","statements":[{"sql":"DELETE FROM docs WHERE id = 1"}]}`
 	if err := validateDurableExecBatchEnvelope([]byte(valid)); err != nil {

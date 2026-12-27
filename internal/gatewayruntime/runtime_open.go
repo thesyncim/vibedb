@@ -11,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/hotshard"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 )
@@ -141,12 +140,6 @@ func (runtime *Runtime) open() error {
 	if err := runtime.initLiveObservability(); err != nil {
 		return err
 	}
-	var shardDial gateway.DialFunc = config.ShardDial
-	if shardDial == nil {
-		shardDial = func(ctx context.Context, address string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "tcp", address)
-		}
-	}
 	if !config.DevStaticCatalog {
 		runtime.journalLock, err = openGatewayJournalLock(config.CatalogSessionJournal)
 		if err != nil {
@@ -186,29 +179,25 @@ func (runtime *Runtime) open() error {
 			if len(config.ShardPeers) == 0 {
 				return fmt.Errorf("%w: shard peers are required for network transport", ErrInvalidConfig)
 			}
+			shardDial := servicetls.RawDial(config.ShardDial)
+			if shardDial == nil {
+				shardDial = dialGatewayTCP
+			}
 			runtime.shardTLS, err = servicetls.NewClient(servicetls.ClientOptions{
 				TLS: profile, Class: rafttransport.TrafficShardSQL, Endpoints: config.ShardPeers,
-				Dial: func(ctx context.Context, address string) (net.Conn, error) {
-					return shardDial(ctx, address)
-				}, HandshakeDeadline: servicetls.FixedDeadline(config.TLSHandshakeTimeout),
+				Dial: shardDial, HandshakeDeadline: servicetls.FixedDeadline(config.TLSHandshakeTimeout),
 				MaxConnections: config.MaxShardConnections, MaxHandshakes: config.MaxShardHandshakes,
 			})
 			if err != nil {
 				return fmt.Errorf("create authenticated shard transport: %w", err)
 			}
 		}
-		var clientID replication.ID128 = config.CatalogClientID
-		var retryHome replication.RetryHome = config.CatalogRetryHome
-		var catalogDial gateway.DialFunc = shardDial
-		if runtime.shardTLS != nil {
-			catalogDial = runtime.shardTLS.Dial
-		}
 		runtime.exec, runtime.holder, runtime.authority, runtime.replicated, runtime.replicatedPool, err = newReplicatedCatalogGateway(
-			runtime.ctx, config.CatalogPath, config.CatalogRouteSeedPath, catalogDial,
+			runtime.ctx, config.CatalogPath, config.CatalogRouteSeedPath,
 			profile, config.DevPlaintext, runtime.config.InternalAuthority,
 			config.CatalogBootstrapIfMissing, config.CatalogRelation, config.CatalogAttempts,
 			config.CatalogAttemptTimeout, config.TLSHandshakeTimeout, config.MaxShardConnections,
-			config.MaxShardHandshakes, config.CatalogSessionJournal, clientID, retryHome,
+			config.MaxShardHandshakes, config.CatalogSessionJournal, config.CatalogClientID, config.CatalogRetryHome,
 			config.CatalogSessionLease, runtime, admissionGuard, config.SlowQueryThreshold, slowObserver,
 			config.Clock, config.Transport,
 		)

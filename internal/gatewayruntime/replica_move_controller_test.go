@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/thesyncim/vibedb/internal/rebalanceexec"
 )
@@ -16,18 +15,16 @@ type oneReplicaMovePass struct {
 
 func (runner *oneReplicaMovePass) RunPass(context.Context) (rebalanceexec.ControllerPass, error) {
 	runner.calls++
-	runner.cancel()
+	if runner.cancel != nil {
+		runner.cancel()
+	}
 	return rebalanceexec.ControllerPass{Discovered: 3, Moves: 2, Advanced: 1}, nil
 }
 
 func TestRunReplicaMoveControllerUsesReplicatedPass(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	runner := &oneReplicaMovePass{cancel: cancel}
-	var logs int
-	runReplicaMoveController(ctx, runner, time.Hour, func(string, ...any) { logs++ })
-	if runner.calls != 1 || logs != 1 {
-		t.Fatalf("calls=%d logs=%d", runner.calls, logs)
-	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checkReplicaControllerPass(t, ctx, &oneReplicaHealthRevisionPass{}, &oneReplicaHealthPass{}, &oneReplicaMovePass{cancel: cancel})
 }
 
 func TestNewGatewayReplicaMoveControllerRejectsMissingAuthorities(t *testing.T) {

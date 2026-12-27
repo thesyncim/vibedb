@@ -447,8 +447,9 @@ func (runtime *Runtime) frontendDrainPreparedAckReceiversFromServiceCut(
 		return nil, fmt.Errorf("%w: receiver roster input cut valid=%t snapshot-nil=%t snapshot-generation=%d cut-catalog-generation=%d",
 			gateway.ErrScalingRevision, cut.Valid(), snapshot == nil, snapshotGeneration, cut.CatalogGeneration)
 	}
-	current := make(map[rafttransport.NodeID]gateway.NodeRecord, len(cut.CurrentNodes()))
-	for _, node := range cut.CurrentNodes() {
+	nodes := cut.CurrentNodes()
+	current := make(map[rafttransport.NodeID]gateway.NodeRecord, len(nodes))
+	for _, node := range nodes {
 		if !node.Valid() {
 			return nil, fmt.Errorf("%w: receiver roster has invalid current node %s incarnation=%d",
 				gateway.ErrScalingRevision, nodeIDHex(node.NodeID), node.Incarnation)
@@ -495,8 +496,9 @@ func (runtime *Runtime) frontendDrainPreparedAckReceiversFromServiceCut(
 		byIdentity[identity] = frontendDrainPreparedAckReceiver{node: node, endpoint: endpoint}
 		return nil
 	}
+	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
 	for index := 0; index < snapshot.ReplicatedRouteCount(); index++ {
-		route, ok := snapshot.ReplicatedRouteAt(index, nil)
+		route, ok := snapshot.ReplicatedRouteAt(index, replicas[:0])
 		if !ok || len(route.Replicas) != gateway.ServingReplicaCount {
 			return nil, fmt.Errorf("%w: receiver roster route index=%d valid=%t replicas=%d want=%d",
 				gateway.ErrScalingRevision, index, ok, len(route.Replicas), gateway.ServingReplicaCount)
@@ -533,7 +535,7 @@ func (runtime *Runtime) frontendDrainPreparedAckReceiversFromServiceCut(
 		}
 	}
 	if includeJoining {
-		for _, node := range cut.CurrentNodes() {
+		for _, node := range nodes {
 			if node.Lifecycle != gateway.NodeJoining || node.Roles&gateway.NodeRoleStorage == 0 {
 				continue
 			}

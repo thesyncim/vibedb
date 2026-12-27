@@ -394,7 +394,7 @@ func TestGatewayBackupConsistentEnvelopeValidationAndDecode(t *testing.T) {
 	}
 	for _, line := range validLines {
 		raw := []byte(line)
-		if !gatewayBackupRequestCandidate(raw) || validateGatewayBackupEnvelope(raw) != nil {
+		if classifyServeEnvelope(raw) != serveBackup || validateGatewayBackupEnvelope(raw) != nil {
 			t.Fatalf("valid canonical envelope rejected: %s", line)
 		}
 		var req serveRequest

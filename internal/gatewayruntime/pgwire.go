@@ -119,23 +119,6 @@ func validatePGEndpointOptions(opts PGEndpointOptions) error {
 	return nil
 }
 
-func startGatewayPostgreSQLWithOptions(
-	ctx context.Context,
-	opts PGEndpointOptions,
-	executor *gateway.Executor,
-	authority serviceauthz.Authority,
-	write func(context.Context, serviceauthz.Authority, gateway.Query) (*gateway.Result, error),
-	logf func(string, ...any),
-	frontend *frontendAdmission,
-	ddl ...func(context.Context, serviceauthz.Authority, string) error,
-) (*pgwire.Server, error) {
-	server, err := preparePGServer(ctx, opts, executor, authority, write, ddl...)
-	if err != nil {
-		return nil, err
-	}
-	return servePGServer(ctx, server, opts, logf, frontend, nil)
-}
-
 func preparePGServer(
 	ctx context.Context,
 	opts PGEndpointOptions,

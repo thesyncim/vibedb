@@ -271,7 +271,7 @@ func TestRuntimeParticipantDrainWaitsForNonControllerRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := servicetls.FixedDeadline(5 * time.Second)
-	coordinator, err := newGatewayClusterDrainCertifier(profiles[0].LocalIdentity().TrustDomain, profiles[0], deadline, deadline, deadline,
+	coordinator, _, err := newGatewayClusterDrainCertifier(profiles[0].LocalIdentity().TrustDomain, profiles[0], deadline, deadline, deadline,
 		func(ctx context.Context, address string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "tcp", address)
 		}, roster, 2)

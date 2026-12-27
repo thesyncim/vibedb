@@ -183,7 +183,7 @@ func TestGatewayRuntimeAuthenticatedCrossGatewayListenNotify(t *testing.T) {
 		srv, err := startGatewayPostgreSQLWithOptions(ctrlCtx, PGEndpointOptions{
 			Address:         "127.0.0.1:0",
 			NotificationBus: bus,
-		}, rt.exec, rt.config.InternalAuthority, nil, logf, nil)
+		}, rt.exec, rt.config.InternalAuthority, nil, logf)
 		if err != nil {
 			t.Fatalf("startGatewayPostgreSQLWithOptions: %v", err)
 		}

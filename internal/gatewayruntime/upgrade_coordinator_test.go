@@ -19,41 +19,35 @@ import (
 	"github.com/thesyncim/vibedb/internal/clusterversion"
 )
 
-type memByteCASBackend struct {
-	mu   sync.Mutex
-	data map[string][]byte
+// The store contract uses one replicated key. Reject any other key so a
+// change in the default cannot silently create an independent state record.
+type upgradeCASBackend struct {
+	mu      sync.Mutex
+	value   []byte
+	present bool
 }
 
-func newMemByteCASBackend() *memByteCASBackend {
-	return &memByteCASBackend{data: map[string][]byte{}}
-}
-
-func (b *memByteCASBackend) Get(_ context.Context, key string) ([]byte, bool, error) {
+func (b *upgradeCASBackend) Get(_ context.Context, key string) ([]byte, bool, error) {
+	if key != "cluster-upgrade/state" {
+		return nil, false, fmt.Errorf("unexpected upgrade key %q", key)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	v, ok := b.data[key]
-	if !ok {
-		return nil, false, nil
-	}
-	return append([]byte(nil), v...), true, nil
+	return bytes.Clone(b.value), b.present, nil
 }
 
-func (b *memByteCASBackend) CompareAndSwap(_ context.Context, key string, expected []byte, expectedPresent bool, next []byte) (bool, []byte, bool, error) {
+func (b *upgradeCASBackend) CompareAndSwap(_ context.Context, key string, expected []byte, expectedPresent bool, next []byte) (bool, []byte, bool, error) {
+	if key != "cluster-upgrade/state" {
+		return false, nil, false, fmt.Errorf("unexpected upgrade key %q", key)
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	cur, ok := b.data[key]
-	if !expectedPresent {
-		if ok {
-			return false, append([]byte(nil), cur...), true, nil
-		}
-		b.data[key] = append([]byte(nil), next...)
-		return true, append([]byte(nil), next...), true, nil
+	if b.present != expectedPresent || (b.present && !bytes.Equal(b.value, expected)) {
+		return false, bytes.Clone(b.value), b.present, nil
 	}
-	if !ok || !bytes.Equal(cur, expected) {
-		return false, append([]byte(nil), cur...), ok, nil
-	}
-	b.data[key] = append([]byte(nil), next...)
-	return true, append([]byte(nil), next...), true, nil
+	b.value = append(b.value[:0], next...)
+	b.present = true
+	return true, bytes.Clone(b.value), true, nil
 }
 
 func TestUpgradeStateStoresCASPersistenceAndCorruption(t *testing.T) {
@@ -78,6 +72,12 @@ func TestUpgradeStateStoresCASPersistenceAndCorruption(t *testing.T) {
 		if _, found, err := store.Read(ctx); err != nil || found {
 			t.Fatalf("empty Read = (%v, %v), want (false, nil)", found, err)
 		}
+		if swapped, obs, err := store.CompareAndSwap(ctx, 1, prepState); err != nil || swapped || obs.Generation != 0 {
+			t.Fatalf("update before creation = (%v, %+v, %v)", swapped, obs, err)
+		}
+		if swapped, obs, err := store.CompareAndSwap(ctx, 0, prepState); !errors.Is(err, clusterversion.ErrInvalidVersion) || swapped || obs.Generation != 0 {
+			t.Fatalf("create at generation 2 = (%v, %+v, %v)", swapped, obs, err)
+		}
 		swapped, obs, err := store.CompareAndSwap(ctx, 0, initState)
 		if err != nil || !swapped || obs.Generation != 1 {
 			t.Fatalf("initial CAS = (%v, %+v, %v)", swapped, obs, err)
@@ -87,16 +87,24 @@ func TestUpgradeStateStoresCASPersistenceAndCorruption(t *testing.T) {
 		if err != nil || swapped || obs.Generation != 1 {
 			t.Fatalf("duplicate create CAS = (%v, %+v, %v)", swapped, obs, err)
 		}
+		skipped := prepState.Clone()
+		skipped.Generation++
+		swapped, obs, err = store.CompareAndSwap(ctx, 1, skipped)
+		if !errors.Is(err, clusterversion.ErrUpgradeConflict) || swapped || obs.Generation != 1 {
+			t.Fatalf("skipped generation CAS = (%v, %+v, %v)", swapped, obs, err)
+		}
 		// Valid generation 1 -> 2 CAS succeeds.
 		swapped, obs, err = store.CompareAndSwap(ctx, 1, prepState)
 		if err != nil || !swapped || obs.Generation != 2 || obs.Phase != clusterversion.PhasePreparing {
 			t.Fatalf("gen 1->2 CAS = (%v, %+v, %v)", swapped, obs, err)
 		}
+		// The observed state belongs to the caller, including peer reports.
+		obs.NodeVersions[0].NodeID = "mutated"
 		// Stale expectedGeneration=1 must conflict cleanly.
 		staleNext := prepState.Clone()
 		staleNext.Generation = 2
 		swapped, obs, err = store.CompareAndSwap(ctx, 1, staleNext)
-		if err != nil || swapped || obs.Generation != 2 {
+		if err != nil || swapped || obs.Generation != 2 || obs.NodeVersions[0].NodeID != "n1" {
 			t.Fatalf("stale CAS = (%v, %+v, %v)", swapped, obs, err)
 		}
 		// Store-level active version downgrade refusal.
@@ -159,7 +167,7 @@ func TestUpgradeStateStoresCASPersistenceAndCorruption(t *testing.T) {
 	})
 
 	t.Run("replicated_cas_backend", func(t *testing.T) {
-		store, err := NewReplicatedUpgradeStateStore(newMemByteCASBackend(), "")
+		store, err := NewReplicatedUpgradeStateStore(&upgradeCASBackend{}, "")
 		if err != nil {
 			t.Fatal(err)
 		}

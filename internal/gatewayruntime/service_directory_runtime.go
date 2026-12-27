@@ -83,17 +83,12 @@ func runtimeServiceDirectoryCutFromFrontendDrainRuntimeCut(
 	profile *rafttransport.PeerTLS,
 	policyGeneration uint64,
 ) (serviceauthz.ServiceDirectoryCut, error) {
-	if ctx == nil || profile == nil || policyGeneration == 0 ||
-		!source.Nodes.Valid() || source.Catalog == nil || source.CatalogHeadDigest == (replication.Digest{}) ||
-		source.Catalog.Generation() != source.Nodes.CatalogGeneration || source.ServiceDirectoryRevision == 0 {
+	if ctx == nil || profile == nil || policyGeneration == 0 || source.ServiceDirectoryRevision == 0 {
 		return serviceauthz.ServiceDirectoryCut{}, errGatewayControlDirectory
 	}
-	snapshot := gateway.ReplicatedControlDirectorySnapshot{
-		Revision: source.Nodes.Revision, CatalogGeneration: source.Nodes.CatalogGeneration,
-		Nodes: source.Nodes.CurrentNodes(),
-	}
-	if !snapshot.Valid() {
-		return serviceauthz.ServiceDirectoryCut{}, errGatewayControlDirectory
+	snapshot, err := frontendDrainRuntimeCutSnapshot(source)
+	if err != nil {
+		return serviceauthz.ServiceDirectoryCut{}, err
 	}
 	return runtimeServiceDirectoryCut(ctx, frontendDrainRuntimeCutProjectionReader{cut: source},
 		snapshot, profile, policyGeneration)
@@ -282,9 +277,7 @@ func runtimeServiceDirectoryCut(
 		forwardedScopes = continuationScopesForSnapshot(cut.Catalog)
 		forwardedScopesGeneration = cut.Catalog.Generation()
 	} else if complete, ok := reader.(serviceDirectoryCompleteCutTestReader); ok {
-		var err error
-		material, readErr := complete.ReadCompleteServiceDirectoryCut(ctx)
-		err = readErr
+		material, err := complete.ReadCompleteServiceDirectoryCut(ctx)
 		if err != nil {
 			return serviceauthz.ServiceDirectoryCut{}, err
 		}

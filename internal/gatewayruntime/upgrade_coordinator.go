@@ -1,15 +1,9 @@
 package gatewayruntime
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -18,424 +12,9 @@ import (
 	"github.com/thesyncim/vibedb/internal/buildgate"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/clusterversion"
-	"github.com/thesyncim/vibedb/internal/controllerlease"
-	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-const (
-	defaultUpgradeProbeTimeout  = 5 * time.Second
-	defaultReplicatedUpgradeKey = "cluster-upgrade/state"
-	maxUpgradeStateFileBytes    = 4 << 20
-)
-
-var (
-	// ErrCorruptUpgradeState is returned when a persisted upgrade state file or
-	// replicated record fails checksum or schema validation.
-	ErrCorruptUpgradeState = errors.New("gatewayruntime: corrupt upgrade state")
-)
-
-// UpgradeStateStore provides linearizable Read and CAS persistence for
-// ClusterUpgradeState across coordinator restarts and multiple frontends.
-type UpgradeStateStore interface {
-	Read(ctx context.Context) (clusterversion.ClusterUpgradeState, bool, error)
-	CompareAndSwap(
-		ctx context.Context,
-		expectedGeneration uint64,
-		next clusterversion.ClusterUpgradeState,
-	) (swapped bool, observed clusterversion.ClusterUpgradeState, err error)
-}
-
-// MemoryUpgradeStateStore is a thread-safe in-memory UpgradeStateStore.
-type MemoryUpgradeStateStore struct {
-	mu      sync.Mutex
-	present bool
-	state   clusterversion.ClusterUpgradeState
-}
-
-// NewMemoryUpgradeStateStore creates an empty in-memory CAS store.
-func NewMemoryUpgradeStateStore() *MemoryUpgradeStateStore {
-	return &MemoryUpgradeStateStore{}
-}
-
-// Read returns the current persisted state, if any.
-func (s *MemoryUpgradeStateStore) Read(ctx context.Context) (clusterversion.ClusterUpgradeState, bool, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return clusterversion.ClusterUpgradeState{}, false, ctx.Err()
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.present {
-		return clusterversion.ClusterUpgradeState{}, false, nil
-	}
-	return s.state.Clone(), true, nil
-}
-
-// CompareAndSwap atomically commits next when expectedGeneration matches the
-// current persisted generation (0 for initial creation). It enforces monotonic
-// Generation and monotonic ActiveVersion.
-func (s *MemoryUpgradeStateStore) CompareAndSwap(
-	ctx context.Context,
-	expectedGeneration uint64,
-	next clusterversion.ClusterUpgradeState,
-) (bool, clusterversion.ClusterUpgradeState, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return false, clusterversion.ClusterUpgradeState{}, ctx.Err()
-	}
-	if err := next.Valid(); err != nil {
-		return false, clusterversion.ClusterUpgradeState{}, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if expectedGeneration == 0 {
-		if s.present {
-			return false, s.state.Clone(), nil
-		}
-		if next.Generation != 1 {
-			return false, clusterversion.ClusterUpgradeState{}, fmt.Errorf("%w: initial generation must be 1", clusterversion.ErrInvalidVersion)
-		}
-		s.state = next.Clone()
-		s.present = true
-		return true, next.Clone(), nil
-	}
-	if !s.present {
-		return false, clusterversion.ClusterUpgradeState{}, nil
-	}
-	if s.state.Generation != expectedGeneration {
-		return false, s.state.Clone(), nil
-	}
-	if next.Generation != expectedGeneration+1 {
-		return false, s.state.Clone(), fmt.Errorf("%w: expected next generation %d, got %d",
-			clusterversion.ErrUpgradeConflict, expectedGeneration+1, next.Generation)
-	}
-	if next.ActiveVersion.Compare(s.state.ActiveVersion) < 0 {
-		return false, s.state.Clone(), fmt.Errorf("%w: store refuses active version downgrade %s -> %s",
-			clusterversion.ErrVersionDowngrade, s.state.ActiveVersion, next.ActiveVersion)
-	}
-	s.state = next.Clone()
-	return true, next.Clone(), nil
-}
-
-// FileUpgradeStateStore is a crash-safe, cross-process durable
-// UpgradeStateStore backed by a checksummed file guarded by an exclusive
-// advisory lock file and atomic temp-file + fsync + rename writes.
-type FileUpgradeStateStore struct {
-	dataPath string
-	lockPath string
-	dir      string
-	mu       sync.Mutex
-}
-
-// NewFileUpgradeStateStore opens or creates a durable CAS store at path.
-func NewFileUpgradeStateStore(path string) (*FileUpgradeStateStore, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("%w: empty upgrade state file path", ErrInvalidConfig)
-	}
-	clean := filepath.Clean(path)
-	dir := filepath.Dir(clean)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("gatewayruntime: create upgrade state dir %q: %w", dir, err)
-	}
-	return &FileUpgradeStateStore{
-		dataPath: clean,
-		lockPath: clean + ".lock",
-		dir:      dir,
-	}, nil
-}
-
-func (s *FileUpgradeStateStore) withLock(fn func() error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	lf, err := os.OpenFile(s.lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("gatewayruntime: open upgrade state lock %q: %w", s.lockPath, err)
-	}
-	defer lf.Close()
-	if err := storeio.LockWriter(lf); err != nil {
-		return fmt.Errorf("gatewayruntime: lock upgrade state %q: %w", s.lockPath, err)
-	}
-	defer func() { _ = storeio.UnlockWriter(lf) }()
-	return fn()
-}
-
-func encodeCheckedUpgradeState(state clusterversion.ClusterUpgradeState) ([]byte, error) {
-	if err := state.Valid(); err != nil {
-		return nil, err
-	}
-	payload, err := json.Marshal(state)
-	if err != nil {
-		return nil, err
-	}
-	sum := sha256.Sum256(payload)
-	frame := make([]byte, len(payload)+len(sum))
-	copy(frame, payload)
-	copy(frame[len(payload):], sum[:])
-	return frame, nil
-}
-
-func decodeCheckedUpgradeState(raw []byte) (clusterversion.ClusterUpgradeState, error) {
-	if len(raw) <= sha256.Size || len(raw) > maxUpgradeStateFileBytes {
-		return clusterversion.ClusterUpgradeState{}, fmt.Errorf("%w: invalid frame size %d", ErrCorruptUpgradeState, len(raw))
-	}
-	payload := raw[:len(raw)-sha256.Size]
-	trailer := raw[len(raw)-sha256.Size:]
-	sum := sha256.Sum256(payload)
-	if !bytes.Equal(sum[:], trailer) {
-		return clusterversion.ClusterUpgradeState{}, fmt.Errorf("%w: sha256 checksum mismatch", ErrCorruptUpgradeState)
-	}
-	var state clusterversion.ClusterUpgradeState
-	if err := json.Unmarshal(payload, &state); err != nil {
-		return clusterversion.ClusterUpgradeState{}, fmt.Errorf("%w: json decode: %v", ErrCorruptUpgradeState, err)
-	}
-	if err := state.Valid(); err != nil {
-		return clusterversion.ClusterUpgradeState{}, fmt.Errorf("%w: %v", ErrCorruptUpgradeState, err)
-	}
-	return state, nil
-}
-
-func (s *FileUpgradeStateStore) readLocked() (clusterversion.ClusterUpgradeState, bool, error) {
-	raw, err := os.ReadFile(s.dataPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return clusterversion.ClusterUpgradeState{}, false, nil
-		}
-		return clusterversion.ClusterUpgradeState{}, false, err
-	}
-	state, err := decodeCheckedUpgradeState(raw)
-	if err != nil {
-		return clusterversion.ClusterUpgradeState{}, false, err
-	}
-	return state, true, nil
-}
-
-func (s *FileUpgradeStateStore) writeLocked(state clusterversion.ClusterUpgradeState) error {
-	frame, err := encodeCheckedUpgradeState(state)
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(s.dir, ".upgrade-state-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if _, err := tmp.Write(frame); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, s.dataPath); err != nil {
-		return err
-	}
-	cleanup = false
-	if d, err := os.Open(s.dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
-}
-
-// Read returns the persisted state from disk.
-func (s *FileUpgradeStateStore) Read(ctx context.Context) (clusterversion.ClusterUpgradeState, bool, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return clusterversion.ClusterUpgradeState{}, false, ctx.Err()
-	}
-	var (
-		state   clusterversion.ClusterUpgradeState
-		present bool
-	)
-	err := s.withLock(func() error {
-		var rerr error
-		state, present, rerr = s.readLocked()
-		return rerr
-	})
-	return state, present, err
-}
-
-// CompareAndSwap atomically persists next if the file's current generation
-// matches expectedGeneration.
-func (s *FileUpgradeStateStore) CompareAndSwap(
-	ctx context.Context,
-	expectedGeneration uint64,
-	next clusterversion.ClusterUpgradeState,
-) (bool, clusterversion.ClusterUpgradeState, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return false, clusterversion.ClusterUpgradeState{}, ctx.Err()
-	}
-	if err := next.Valid(); err != nil {
-		return false, clusterversion.ClusterUpgradeState{}, err
-	}
-	var (
-		swapped  bool
-		observed clusterversion.ClusterUpgradeState
-	)
-	err := s.withLock(func() error {
-		current, exists, rerr := s.readLocked()
-		if rerr != nil {
-			return rerr
-		}
-		if expectedGeneration == 0 {
-			if exists {
-				observed = current
-				return nil
-			}
-			if next.Generation != 1 {
-				return fmt.Errorf("%w: initial generation must be 1", clusterversion.ErrInvalidVersion)
-			}
-			if werr := s.writeLocked(next); werr != nil {
-				return werr
-			}
-			swapped = true
-			observed = next.Clone()
-			return nil
-		}
-		if !exists {
-			return nil
-		}
-		if current.Generation != expectedGeneration {
-			observed = current
-			return nil
-		}
-		if next.Generation != expectedGeneration+1 {
-			observed = current
-			return fmt.Errorf("%w: expected next generation %d, got %d",
-				clusterversion.ErrUpgradeConflict, expectedGeneration+1, next.Generation)
-		}
-		if next.ActiveVersion.Compare(current.ActiveVersion) < 0 {
-			observed = current
-			return fmt.Errorf("%w: store refuses active version downgrade %s -> %s",
-				clusterversion.ErrVersionDowngrade, current.ActiveVersion, next.ActiveVersion)
-		}
-		if werr := s.writeLocked(next); werr != nil {
-			return werr
-		}
-		swapped = true
-		observed = next.Clone()
-		return nil
-	})
-	return swapped, observed, err
-}
-
-// ReplicatedUpgradeStateStore adapts any linearizable
-// controllerlease.ReplicatedCASBackend (for example the cluster control Raft
-// group) into an UpgradeStateStore with SHA-256 payload integrity checks.
-type ReplicatedUpgradeStateStore struct {
-	backend controllerlease.ReplicatedCASBackend
-	key     string
-}
-
-// NewReplicatedUpgradeStateStore creates an UpgradeStateStore backed by
-// backend under key (defaulting to "cluster-upgrade/state").
-func NewReplicatedUpgradeStateStore(backend controllerlease.ReplicatedCASBackend, key string) (*ReplicatedUpgradeStateStore, error) {
-	if backend == nil {
-		return nil, fmt.Errorf("%w: nil ReplicatedCASBackend", ErrInvalidConfig)
-	}
-	if strings.TrimSpace(key) == "" {
-		key = defaultReplicatedUpgradeKey
-	}
-	return &ReplicatedUpgradeStateStore{backend: backend, key: key}, nil
-}
-
-// Read fetches and validates the replicated upgrade state record.
-func (s *ReplicatedUpgradeStateStore) Read(ctx context.Context) (clusterversion.ClusterUpgradeState, bool, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return clusterversion.ClusterUpgradeState{}, false, ctx.Err()
-	}
-	raw, found, err := s.backend.Get(ctx, s.key)
-	if err != nil || !found {
-		return clusterversion.ClusterUpgradeState{}, false, err
-	}
-	state, err := decodeCheckedUpgradeState(raw)
-	if err != nil {
-		return clusterversion.ClusterUpgradeState{}, false, err
-	}
-	return state, true, nil
-}
-
-// CompareAndSwap atomically updates the replicated upgrade state record.
-func (s *ReplicatedUpgradeStateStore) CompareAndSwap(
-	ctx context.Context,
-	expectedGeneration uint64,
-	next clusterversion.ClusterUpgradeState,
-) (bool, clusterversion.ClusterUpgradeState, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return false, clusterversion.ClusterUpgradeState{}, ctx.Err()
-	}
-	nextRaw, err := encodeCheckedUpgradeState(next)
-	if err != nil {
-		return false, clusterversion.ClusterUpgradeState{}, err
-	}
-	if expectedGeneration == 0 {
-		if next.Generation != 1 {
-			return false, clusterversion.ClusterUpgradeState{}, fmt.Errorf("%w: initial generation must be 1", clusterversion.ErrInvalidVersion)
-		}
-		swapped, currentRaw, found, cerr := s.backend.CompareAndSwap(ctx, s.key, nil, false, nextRaw)
-		if cerr != nil {
-			return false, clusterversion.ClusterUpgradeState{}, cerr
-		}
-		if swapped {
-			return true, next.Clone(), nil
-		}
-		if !found {
-			return false, clusterversion.ClusterUpgradeState{}, nil
-		}
-		obs, derr := decodeCheckedUpgradeState(currentRaw)
-		if derr != nil {
-			return false, clusterversion.ClusterUpgradeState{}, derr
-		}
-		return false, obs, nil
-	}
-
-	// Read current raw bytes so backend byte-CAS compares exact persisted payload.
-	curRaw, found, err := s.backend.Get(ctx, s.key)
-	if err != nil {
-		return false, clusterversion.ClusterUpgradeState{}, err
-	}
-	if !found {
-		return false, clusterversion.ClusterUpgradeState{}, nil
-	}
-	curState, err := decodeCheckedUpgradeState(curRaw)
-	if err != nil {
-		return false, clusterversion.ClusterUpgradeState{}, err
-	}
-	if curState.Generation != expectedGeneration {
-		return false, curState, nil
-	}
-	if next.Generation != expectedGeneration+1 {
-		return false, curState, fmt.Errorf("%w: expected next generation %d, got %d",
-			clusterversion.ErrUpgradeConflict, expectedGeneration+1, next.Generation)
-	}
-	if next.ActiveVersion.Compare(curState.ActiveVersion) < 0 {
-		return false, curState, fmt.Errorf("%w: store refuses active version downgrade %s -> %s",
-			clusterversion.ErrVersionDowngrade, curState.ActiveVersion, next.ActiveVersion)
-	}
-	swapped, observedRaw, obsFound, err := s.backend.CompareAndSwap(ctx, s.key, curRaw, true, nextRaw)
-	if err != nil {
-		return false, clusterversion.ClusterUpgradeState{}, err
-	}
-	if swapped {
-		return true, next.Clone(), nil
-	}
-	if !obsFound {
-		return false, clusterversion.ClusterUpgradeState{}, nil
-	}
-	obsState, derr := decodeCheckedUpgradeState(observedRaw)
-	if derr != nil {
-		return false, clusterversion.ClusterUpgradeState{}, derr
-	}
-	return false, obsState, nil
-}
+const defaultUpgradeProbeTimeout = 5 * time.Second
 
 // UpgradePeerProber retrieves a live NodeVersionReport from one peer endpoint.
 type UpgradePeerProber interface {
@@ -578,11 +157,7 @@ func NewUpgradeCoordinator(ctx context.Context, cfg UpgradeCoordinatorConfig) (*
 	}
 	prober := cfg.Prober
 	if prober == nil {
-		timeout := cfg.ProbeTimeout
-		if timeout <= 0 {
-			timeout = defaultUpgradeProbeTimeout
-		}
-		prober = NewHTTPUpgradePeerProber(cfg.TLSConfig, timeout)
+		prober = NewHTTPUpgradePeerProber(cfg.TLSConfig, cfg.ProbeTimeout)
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -746,9 +321,7 @@ func (c *UpgradeCoordinator) Status(ctx context.Context) (UpgradeStatusResponse,
 	if !replacedLocal {
 		peerSlice = append(peerSlice, local)
 	}
-	slices.SortFunc(peerSlice, func(a, b clusterversion.NodeVersionReport) int {
-		return strings.Compare(a.NodeID, b.NodeID)
-	})
+	slices.SortFunc(peerSlice, compareUpgradeReports)
 
 	resp := UpgradeStatusResponse{
 		LocalNode:       local,
@@ -787,73 +360,61 @@ func (c *UpgradeCoordinator) Status(ctx context.Context) (UpgradeStatusResponse,
 // and computes a safe one-node-at-a-time rolling upgrade plan without mutating
 // CAS state.
 func (c *UpgradeCoordinator) Plan(ctx context.Context, req UpgradePlanRequest) (UpgradePlanResponse, error) {
-	state, err := c.Sync(ctx)
+	state, input, err := c.rollingPlanInput(ctx, req.TargetVersion, req.Endpoints, req.Groups)
 	if err != nil {
 		return UpgradePlanResponse{}, err
 	}
-	target, err := clusterversion.ParseVersion(strings.TrimSpace(req.TargetVersion))
+	win, err := clusterversion.ValidateMixedVersionCluster(state.ActiveVersion, input.Nodes)
 	if err != nil {
 		return UpgradePlanResponse{}, err
 	}
-	peers := c.probeClusterPeers(ctx, req.Endpoints, state)
-	groups := req.Groups
-	if len(groups) == 0 && c.topologyProvider != nil {
-		groups, err = c.topologyProvider(ctx)
-		if err != nil {
-			return UpgradePlanResponse{}, fmt.Errorf("read upgrade topology: %w", err)
-		}
-	}
-	win, err := clusterversion.ValidateMixedVersionCluster(state.ActiveVersion, peers)
-	if err != nil {
-		return UpgradePlanResponse{}, err
-	}
-	plan, err := clusterversion.BuildRollingUpgradePlan(clusterversion.RollingPlanInput{
-		ActiveVersion: state.ActiveVersion,
-		TargetVersion: target,
-		Nodes:         peers,
-		Groups:        groups,
-	})
+	plan, err := clusterversion.BuildRollingUpgradePlan(input)
 	if err != nil {
 		return UpgradePlanResponse{}, err
 	}
 	return UpgradePlanResponse{
 		State:         state,
 		Plan:          plan,
-		Peers:         peers,
+		Peers:         input.Nodes,
 		Compatible:    true,
 		NegotiatedMin: win.MinCommon.String(),
 		NegotiatedMax: win.MaxCommon.String(),
 	}, nil
 }
 
-// Prepare locks TargetVersion in CAS (PhasePreparing) after verifying quorum
-// health and confirming every live peer supports ActiveVersion.
-func (c *UpgradeCoordinator) Prepare(ctx context.Context, req UpgradePrepareRequest) (clusterversion.ClusterUpgradeState, error) {
+// rollingPlanInput observes one catalog state and probes its peers before
+// resolving topology. Plan and Prepare apply their own quorum requirements.
+func (c *UpgradeCoordinator) rollingPlanInput(ctx context.Context, targetVersion string, endpoints []string, groups []clusterversion.RaftGroupTopology) (clusterversion.ClusterUpgradeState, clusterversion.RollingPlanInput, error) {
 	state, err := c.Sync(ctx)
 	if err != nil {
-		return clusterversion.ClusterUpgradeState{}, err
+		return state, clusterversion.RollingPlanInput{}, err
 	}
-	target, err := clusterversion.ParseVersion(strings.TrimSpace(req.TargetVersion))
+	target, err := clusterversion.ParseVersion(strings.TrimSpace(targetVersion))
 	if err != nil {
-		return clusterversion.ClusterUpgradeState{}, err
+		return state, clusterversion.RollingPlanInput{}, err
 	}
-	peers := c.probeClusterPeers(ctx, req.Endpoints, state)
-	groups := req.Groups
+	peers := c.probeClusterPeers(ctx, endpoints, state)
 	if len(groups) == 0 && c.topologyProvider != nil {
 		groups, err = c.topologyProvider(ctx)
 		if err != nil {
-			return clusterversion.ClusterUpgradeState{}, fmt.Errorf("read upgrade topology: %w", err)
+			return state, clusterversion.RollingPlanInput{}, fmt.Errorf("read upgrade topology: %w", err)
 		}
 	}
-	// When running multi-node or with explicit Raft group topology, verify a
-	// quorum-preserving drain plan exists before locking the upgrade in CAS.
-	if len(peers) > 1 || len(groups) > 0 {
-		if _, err := clusterversion.BuildRollingUpgradePlan(clusterversion.RollingPlanInput{
-			ActiveVersion: state.ActiveVersion,
-			TargetVersion: target,
-			Nodes:         peers,
-			Groups:        groups,
-		}); err != nil {
+	return state, clusterversion.RollingPlanInput{
+		ActiveVersion: state.ActiveVersion, TargetVersion: target, Nodes: peers, Groups: groups,
+	}, nil
+}
+
+// Prepare locks TargetVersion in CAS (PhasePreparing) after verifying quorum
+// health and confirming every live peer supports ActiveVersion.
+func (c *UpgradeCoordinator) Prepare(ctx context.Context, req UpgradePrepareRequest) (clusterversion.ClusterUpgradeState, error) {
+	state, input, err := c.rollingPlanInput(ctx, req.TargetVersion, req.Endpoints, req.Groups)
+	if err != nil {
+		return clusterversion.ClusterUpgradeState{}, err
+	}
+	// Require a quorum-preserving drain plan before locking a multi-node upgrade.
+	if len(input.Nodes) > 1 || len(input.Groups) > 0 {
+		if _, err := clusterversion.BuildRollingUpgradePlan(input); err != nil {
 			return clusterversion.ClusterUpgradeState{}, err
 		}
 	}
@@ -861,7 +422,7 @@ func (c *UpgradeCoordinator) Prepare(ctx context.Context, req UpgradePrepareRequ
 	if startedBy == "" {
 		startedBy = c.nodeID
 	}
-	next, err := state.Prepare(target, startedBy, peers, c.now())
+	next, err := state.Prepare(input.TargetVersion, startedBy, input.Nodes, c.now())
 	if err != nil {
 		return clusterversion.ClusterUpgradeState{}, err
 	}
@@ -886,17 +447,13 @@ func (c *UpgradeCoordinator) Advance(ctx context.Context, req UpgradeAdvanceRequ
 	var next clusterversion.ClusterUpgradeState
 	switch req.Phase {
 	case "":
-		// Auto-advance: preparing -> rolling; rolling -> verifying if all nodes support target, else refresh rolling.
 		if state.Phase == clusterversion.PhasePreparing {
 			next, err = state.BeginRolling(peers, c.now())
-		} else {
-			if verified, verr := state.MarkVerifying(peers, c.now()); verr == nil {
-				next = verified
-			} else if state.Phase == clusterversion.PhaseRolling {
-				next, err = state.BeginRolling(peers, c.now())
-			} else {
-				err = verr
-			}
+			break
+		}
+		next, err = state.MarkVerifying(peers, c.now())
+		if err != nil && state.Phase == clusterversion.PhaseRolling {
+			next, err = state.BeginRolling(peers, c.now())
 		}
 	case clusterversion.PhaseRolling:
 		next, err = state.BeginRolling(peers, c.now())
@@ -1069,29 +626,23 @@ func (c *UpgradeCoordinator) probeClusterPeers(
 				State:      clusterversion.NodeStateUnreachable,
 				LastSeenAt: c.now(),
 			}
-			if idx, ok := resultIdx.GetString(id); ok {
-				result[idx] = rep
-			} else {
-				resultIdx.PutString(id, uint32(len(result)))
-				result = append(result, rep)
+		} else {
+			if rep.NodeID == "" {
+				rep.NodeID = rawEP
 			}
-			continue
-		}
-		if rep.NodeID == "" {
-			rep.NodeID = rawEP
-		}
-		if rep.Endpoint == "" {
-			rep.Endpoint = rawEP
-		}
-		if rep.LastSeenAt.IsZero() {
-			rep.LastSeenAt = c.now()
-		}
-		if !rep.State.Valid() {
-			rep.State = clusterversion.NodeStateReady
-		}
-		if rep.NodeID == local.NodeID {
-			result[0] = local
-			continue
+			if rep.Endpoint == "" {
+				rep.Endpoint = rawEP
+			}
+			if rep.LastSeenAt.IsZero() {
+				rep.LastSeenAt = c.now()
+			}
+			if !rep.State.Valid() {
+				rep.State = clusterversion.NodeStateReady
+			}
+			if rep.NodeID == local.NodeID {
+				result[0] = local
+				continue
+			}
 		}
 		if idx, ok := resultIdx.GetString(rep.NodeID); ok {
 			result[idx] = rep
@@ -1100,10 +651,12 @@ func (c *UpgradeCoordinator) probeClusterPeers(
 			result = append(result, rep)
 		}
 	}
-	slices.SortFunc(result, func(a, b clusterversion.NodeVersionReport) int {
-		return strings.Compare(a.NodeID, b.NodeID)
-	})
+	slices.SortFunc(result, compareUpgradeReports)
 	return result
+}
+
+func compareUpgradeReports(a, b clusterversion.NodeVersionReport) int {
+	return strings.Compare(a.NodeID, b.NodeID)
 }
 
 func normalizeEndpointKey(ep string) string {

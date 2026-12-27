@@ -330,22 +330,14 @@ func postgresDirectUnknown(id replication.ID128, err error) error {
 	return fmt.Errorf("PostgreSQL write outcome unknown for request %x; verify database state before resubmitting: %w", id, errors.Join(durable.ErrCommitOutcomeUnknown, err))
 }
 
-// ownPostgresWriteQuery takes ownership of the mutable portions of a PG bind
-// request without routing it through JSON. The pgwire decoder reuses its
-// parameter buffers after Write returns, while SQL is an immutable Go string.
-// Keeping the same validation boundary as the journal writer makes this a
-// byte-for-byte semantic replacement for the old marshal/unmarshal copy on
-// the direct hot path.
 const (
 	postgresDirectMaxRetainedParams     = 64
 	postgresDirectMaxRetainedParamBytes = 4096
 )
 
-func ownPostgresWriteQuery(q gateway.Query) (gateway.Query, error) {
-	var scratch postgresDirectSlot
-	return ownPostgresWriteQueryInto(q, &scratch)
-}
-
+// ownPostgresWriteQueryInto copies mutable bind parameters into the slot.
+// The decoder can reuse its buffers when Write returns. SQL is immutable.
+// The owned parameters remain valid until the slot is reused.
 func ownPostgresWriteQueryInto(q gateway.Query, slot *postgresDirectSlot) (gateway.Query, error) {
 	owned := q
 	if len(q.Params) != 0 {
@@ -918,17 +910,4 @@ func (g *postgresTableGate) releaseExclusive() {
 	}
 	g.signal()
 	g.mu.Unlock()
-}
-
-func (g *postgresTableGate) acquire(ctx context.Context, exclusive bool) (func(), error) {
-	if exclusive {
-		if err := g.acquireExclusive(ctx); err != nil {
-			return nil, err
-		}
-		return g.releaseExclusive, nil
-	}
-	if err := g.acquireShared(ctx); err != nil {
-		return nil, err
-	}
-	return g.releaseShared, nil
 }

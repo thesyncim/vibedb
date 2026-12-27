@@ -260,39 +260,6 @@ func writeDurableExecBatchAckResponse(
 	return writer.Flush()
 }
 
-func durableExecBatchAckRequestCandidate(source []byte) bool {
-	index := skipNativeJSONSpace(source, 0)
-	if index >= len(source) || source[index] != '{' {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+1)
-	const operationKey = `"op"`
-	if len(source)-index < len(operationKey) ||
-		!bytes.Equal(source[index:index+len(operationKey)], []byte(operationKey)) {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+len(operationKey))
-	if index >= len(source) || source[index] != ':' {
-		return false
-	}
-	index = skipNativeJSONSpace(source, index+1)
-	const operation = `"ack_exec_batch"`
-	if len(source)-index < len(operation) ||
-		!bytes.Equal(source[index:index+len(operation)], []byte(operation)) {
-		return false
-	}
-	next := index + len(operation)
-	if next == len(source) {
-		return true
-	}
-	switch source[next] {
-	case ',', '}', ' ', '\t', '\r', '\n':
-		return true
-	default:
-		return false
-	}
-}
-
 func durableExecBatchAckString(
 	cursor vibejson.DecodeCursor,
 ) (vibejson.DecodeCursor, []byte, error) {

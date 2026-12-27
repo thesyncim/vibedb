@@ -108,7 +108,7 @@ func startAvailabilityTestEndpoint(
 		}
 	}
 	server, err := startGatewayPostgreSQLWithOptions(ctx, PGEndpointOptions{Address: "127.0.0.1:0"},
-		exec, authority, write, logf, nil)
+		exec, authority, write, logf)
 	if err != nil {
 		t.Fatalf("start PostgreSQL endpoint: %v", err)
 	}

@@ -37,8 +37,8 @@ func TestRunServingSplitControllerUsesDirectEmptyDirectoryPass(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runServingSplitController(
-			ctx, directory, new(splitcontroller.ControllerService), time.Hour,
+		runServingSplitControllerWithLease(
+			ctx, directory, new(splitcontroller.ControllerService), time.Hour, nil,
 			func(string, ...any) {},
 		)
 	}()

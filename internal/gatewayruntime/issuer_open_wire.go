@@ -65,10 +65,6 @@ func (request *issuerOpenWireRequest) UnmarshalVibeJSON(
 	return cursor, nil
 }
 
-func issuerOpenRequestCandidate(raw []byte) bool {
-	return exactOperationCandidate(raw, []byte(`"issuer_open"`))
-}
-
 func writeIssuerOpenResponse(writer *vibejson.Writer, result gateway.ReplicatedIssuerLaneGrant) error {
 	if writer == nil || result.Installation == (replication.ID128{}) || result.Epoch == 0 ||
 		result.LaneOrdinal >= gateway.MaxReplicatedIssuerLanes || result.GrantDigest == (replication.Digest{}) {
@@ -108,26 +104,4 @@ func writeIssuerOpenResponse(writer *vibejson.Writer, result gateway.ReplicatedI
 		return err
 	}
 	return writer.Flush()
-}
-
-func exactOperationCandidate(raw, quotedOperation []byte) bool {
-	index := skipNativeJSONSpace(raw, 0)
-	if index >= len(raw) || raw[index] != '{' {
-		return false
-	}
-	index = skipNativeJSONSpace(raw, index+1)
-	const operationKey = `"op"`
-	if len(raw)-index < len(operationKey) || !bytes.Equal(raw[index:index+len(operationKey)], []byte(operationKey)) {
-		return false
-	}
-	index = skipNativeJSONSpace(raw, index+len(operationKey))
-	if index >= len(raw) || raw[index] != ':' {
-		return false
-	}
-	index = skipNativeJSONSpace(raw, index+1)
-	if len(raw)-index < len(quotedOperation) || !bytes.Equal(raw[index:index+len(quotedOperation)], quotedOperation) {
-		return false
-	}
-	next := index + len(quotedOperation)
-	return next == len(raw) || bytes.ContainsRune([]byte(",} \t\r\n"), rune(raw[next]))
 }

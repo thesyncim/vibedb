@@ -169,16 +169,6 @@ func (runtime *gatewayServingSplitRuntime) Close() error {
 	return runtime.client.Close()
 }
 
-func runServingSplitController(
-	ctx context.Context,
-	directory splitcontroller.ControllerDirectory,
-	controller *splitcontroller.ControllerService,
-	interval time.Duration,
-	logf func(string, ...any),
-) {
-	runServingSplitControllerWithLease(ctx, directory, controller, interval, nil, logf)
-}
-
 func runServingSplitControllerWithLease(
 	ctx context.Context,
 	directory splitcontroller.ControllerDirectory,

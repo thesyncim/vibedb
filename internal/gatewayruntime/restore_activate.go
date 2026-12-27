@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -162,7 +161,7 @@ func executeGatewayRestore(ctx context.Context, manifest gatewayRestoreManifest)
 		}
 	}
 	deadline := servicetls.FixedDeadline(time.Duration(manifest.AttemptTimeoutMS) * time.Millisecond)
-	opener, err := newGatewayShardControlOpener(profile, deadline, dialGatewayRestore, endpoints, manifest.MaxConnections)
+	opener, err := newGatewayShardControlOpener(profile, deadline, dialGatewayTCP, endpoints, manifest.MaxConnections)
 	if err != nil {
 		return clusterrestore.ServingPermit{}, err
 	}
@@ -219,7 +218,7 @@ func newGatewayRestoreCatalog(ctx context.Context, manifest gatewayRestoreManife
 		return nil, nil, err
 	}
 	pool, err := gateway.NewAuthenticatedReplicatedClient(gateway.AuthenticatedReplicatedClientOptions{
-		TLS: profile, Dial: dialGatewayRestore, HandshakeDeadline: servicetls.FixedDeadline(timeout),
+		TLS: profile, Dial: dialGatewayTCP, HandshakeDeadline: servicetls.FixedDeadline(timeout),
 		MaxConnections: manifest.MaxConnections, MaxPerEndpoint: manifest.MaxConnections, MaxIdlePerEndpoint: 2,
 		MaxHandshakes: manifest.MaxConnections, MaxWaiters: manifest.MaxConnections, MaxIdleAge: 30 * time.Second, MaxLifetime: 15 * time.Minute,
 	})
@@ -255,10 +254,6 @@ func newGatewayRestoreCatalog(ctx context.Context, manifest gatewayRestoreManife
 		return fail(err)
 	}
 	return catalog, pool, nil
-}
-
-func dialGatewayRestore(ctx context.Context, address string) (net.Conn, error) {
-	return (&net.Dialer{}).DialContext(ctx, "tcp", address)
 }
 
 func openGatewayRestoreSession(ctx context.Context, executor *gateway.ReplicatedExecutor, route gateway.ReplicatedRoute, config gatewayRestoreSession, lease time.Duration) (*gateway.NativeSession, error) {
