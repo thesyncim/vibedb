@@ -6,9 +6,9 @@ package tin
 // scores rows lock-free against them. SQL SCORE() runs on this.
 //
 // The mirror rule: every arm below must produce bit-identical output to
-// the corresponding scoreInto arm for the same document, given the same
+// the corresponding scoreIntoWithScratch arm for the same document, given the same
 // statistics. Term frequencies come from the row's own spans (positions
-// for terms, span counts otherwise — exactly what scoreInto feeds the
+// for terms, span counts otherwise — exactly what scoreIntoWithScratch feeds the
 // kernel), document frequency from the pinned per-node idf, length from
 // the row's token count. TestScoreSingleAgreesWithScore proves the mirror
 // over the whole operator corpus; any divergence there is a bug here, not
@@ -146,24 +146,7 @@ func RefreshSegmentedStats(shards []Shard, q Query, st *ScoreStats) *ScoreStats 
 // entry). Warm scratch makes the call allocation-free: spans reuse the
 // scratch arena, and the BM25 math is scalar.
 func ScoreSingle(text string, q Query, st *ScoreStats, scratch *TextScratch) float64 {
-	if st == nil {
-		return 0
-	}
-	pairs := scanPairs(text, scratch.pairs[:0])
-	if !needsPositions(q) {
-		view := docView{pairs: pairs, length: uint32(len(pairs)), scratch: scratch}
-		cur := scoreCursor{st: st}
-		score, _ := view.scoreSingleUnsorted(q, &cur)
-		scratch.pairs = pairs[:0]
-		return score
-	}
-	sortTokPos(pairs)
-	view := docView{pairs: pairs, length: uint32(len(pairs)), scratch: scratch}
-	scratch.arena = scratch.arena[:0]
-	cur := scoreCursor{st: st}
-	score, _ := view.scoreSingleInto(q, &cur)
-	scratch.pairs = pairs[:0]
-	return score
+	return ScoreSingleBytes([]byte(text), q, st, scratch)
 }
 
 // ScoreSingleBytes is ScoreSingle over a caller-owned buffer: same lanes,
@@ -329,7 +312,7 @@ func (c *scoreCursor) skipKids(kids []Query) {
 	}
 }
 
-// scoreSingleInto mirrors scoreInto for one document: it returns the row's
+// scoreSingleInto mirrors scoreIntoWithScratch for one document: it returns the row's
 // score contribution and whether the row matches. Term frequencies are the
 // row's own span counts; membership is non-empty spans, the same test
 // MatchSingle uses.

@@ -220,7 +220,6 @@ type SealedReadScratch struct {
 	phSlotDocs []DocID
 	phMatched  []DocID
 	phLists    [][]uint32
-	phSlots    []uint32
 	phStage    []uint32
 	// spanCache decodes one term's positional blocks for span leaves.
 	spanCache streamPosTermCache
@@ -228,7 +227,7 @@ type SealedReadScratch struct {
 	// view binding this scratch to a reader (sealed_source.go).
 	qs  queryScratch
 	src sealedSource
-	// lay stages a layered query (layered.go): its source views and the
+	// lay stages a layered query (layered_source.go): its source views and the
 	// delta layer's runs before they merge with the base layer's.
 	lay layeredScratch
 }

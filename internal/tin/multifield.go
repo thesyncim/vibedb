@@ -3,7 +3,6 @@ package tin
 import (
 	"fmt"
 	"math"
-	"slices"
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -124,23 +123,5 @@ func (m *MultiFieldIndex) ScoreTINQL(tinql string, topK int, fieldWeights map[st
 	for doc, score := range combined {
 		out = append(out, Scored{Doc: doc, Score: score})
 	}
-	slices.SortFunc(out, func(a, b Scored) int {
-		if a.Score > b.Score {
-			return -1
-		}
-		if a.Score < b.Score {
-			return 1
-		}
-		if a.Doc < b.Doc {
-			return -1
-		}
-		if a.Doc > b.Doc {
-			return 1
-		}
-		return 0
-	})
-	if len(out) > topK {
-		out = out[:topK]
-	}
-	return out, nil
+	return topKScored(out, topK), nil
 }

@@ -546,13 +546,6 @@ func (s *sealedPostings) decodeGaps(bl *sealedBlock, posBit, base, c uint32, out
 	return out
 }
 
-// sealedRowPositions is a test convenience wrapper around sealedRowPositionsWithScratch.
-func (ix *Index) sealedRowPositions(s *sealedPostings, doc DocID, stage []uint32) ([]uint32, []uint32, bool) {
-	sc := ix.getQueryScratch()
-	defer ix.putQueryScratch(sc)
-	return ix.sealedRowPositionsWithScratch(sc, s, doc, stage)
-}
-
 // sealedRowPositionsWithScratch appends doc's positions to stage and returns the new
 // tail plus the extended stage, or false when doc is absent: one
 // block-index search, one cache probe, one binary search, one checkpointed
@@ -598,18 +591,16 @@ func (ix *Index) sealedRowPositionsWithScratch(sc *queryScratch, s *sealedPostin
 	return out[base:], out, true
 }
 
-// sealedTermSpans expands a sealed term posting list to span hits, one
-// block at a time: id and count streams decode in lockstep while the delta
-// bit offset accumulates sequentially, so no checkpoint seeks fire. posBuf
-// is index-owned staging reused per row.
-func (ix *Index) sealedTermSpans(s *sealedPostings, out []spanHit, posBuf []uint32) []spanHit {
+// appendSpans reads positions in posting order. The gap stream is
+// continuous across rows, so one reader per block can feed out directly.
+func (s *sealedPostings) appendSpans(out []spanHit) []spanHit {
 	for b := range s.blk {
 		bl := &s.blk[b]
 		idR := packReaderAt(s.ids, bl.idOff)
 		cntR := packReaderAt(s.cnts, bl.cntOff)
 		baseR := packReaderAt(s.bases, bl.baseOff)
 		id := DocID(s.first[b])
-		posBit := uint32(0)
+		posR := packReaderAt(s.pos, bl.posOff)
 		for k := uint32(0); k < bl.rows; k++ {
 			if k > 0 {
 				if bl.idW == 0 {
@@ -622,20 +613,12 @@ func (ix *Index) sealedTermSpans(s *sealedPostings, out []spanHit, posBuf []uint
 			if bl.cntW > 0 {
 				c = cntR.next(bl.cntW) + 1
 			}
-			pos := posBuf[:0]
 			cur := baseR.next(bl.baseW)
-			pos = append(pos, cur)
-			if c > 1 {
-				posR := packReaderSeek(s.pos, bl.posOff, posBit)
-				for t := uint32(1); t < c; t++ {
-					cur += posR.next(bl.posW)
-					pos = append(pos, cur)
-				}
+			out = append(out, spanHit{doc: id, start: cur, end: cur + 1})
+			for t := uint32(1); t < c; t++ {
+				cur += posR.next(bl.posW)
+				out = append(out, spanHit{doc: id, start: cur, end: cur + 1})
 			}
-			for _, pp := range pos {
-				out = append(out, spanHit{doc: id, start: pp, end: pp + 1})
-			}
-			posBit += (c - 1) * uint32(bl.posW)
 		}
 	}
 	return out

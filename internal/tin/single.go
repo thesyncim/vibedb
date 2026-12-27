@@ -27,7 +27,7 @@ type tokPos struct {
 //
 // The zero-alloc contract: on warm scratch (buffers sized to the documents
 // being matched) MatchSingle allocates nothing for ANY operator. Token
-// pairs thread by value (scanPairs), positions and phrase unions reuse
+// pairs thread by value (scanPairsBytes), positions and phrase unions reuse
 // merge/pool, final spans reuse spans, and every intermediate span list the
 // boolean combinators build lives in the arena bump buffer, which one call
 // resets and reuses throughout. Growth allocates only while sizing up.
@@ -36,7 +36,6 @@ type TextScratch struct {
 	merge []uint32
 	pool  []uint32
 	spans []spanHit
-	slots []uint32
 	lists [][]uint32
 	arena []spanHit
 	// comb stages one combinator's output (Then/Near/relations). Kid
@@ -74,6 +73,15 @@ func needsPositions(q Query) bool {
 	}
 }
 
+func hasToken(pairs []tokPos, term uint64) bool {
+	for _, tp := range pairs {
+		if tp.hash == term {
+			return true
+		}
+	}
+	return false
+}
+
 // matchUnsorted answers boolean structure over unsorted pairs: no term
 // observes positions, so membership is a linear scan with early exit and
 // the combinators fold booleans instead of span lists. Emptiness matches
@@ -82,12 +90,7 @@ func needsPositions(q Query) bool {
 func matchUnsorted(pairs []tokPos, q Query) bool {
 	switch q.Op {
 	case OpTerm:
-		for _, tp := range pairs {
-			if tp.hash == q.Term {
-				return true
-			}
-		}
-		return false
+		return hasToken(pairs, q.Term)
 	case OpAll:
 		return true
 	case OpAnd:
@@ -130,9 +133,6 @@ func matchUnsorted(pairs []tokPos, q Query) bool {
 	}
 }
 
-// MatchSingle reports whether text matches q. q must be parsed (expansions
-// resolved); expansion operators never appear because ParseTINQL desugars
-// them, and a zero OpOr (empty expansion) matches nothing.
 // stopCap bounds the stop set: queries with more distinct terms fall back
 // to the full scan, which stays exact. Sixteen covers every realistic
 // recheck while keeping the tracking on the stack, so the hot path grows
@@ -142,27 +142,12 @@ const stopCap = 16
 // decideUnsorted evaluates boolean structure over the distinct terms
 // found so far, without assuming the scan finished: done reports the
 // verdict is final (a later token cannot change it), verdict its value.
-// At end of text the verdict equals matchUnsorted exactly — duplicates
-// never affect membership, and every arm mirrors evalInto's emptiness,
-// including the zero-match AtLeast edge.
-func decideUnsorted(q Query, found []tokPos, eof bool) (done, verdict bool) {
-	has := func(term uint64) bool {
-		for _, tp := range found {
-			if tp.hash == term {
-				return true
-			}
-		}
-		return false
-	}
+// At end of text matchUnsorted answers from the final set of terms.
+func decideUnsorted(q Query, found []tokPos) (done, verdict bool) {
 	switch q.Op {
 	case OpTerm:
-		if has(q.Term) {
-			return true, true
-		}
-		if eof {
-			return true, false
-		}
-		return false, false
+		present := hasToken(found, q.Term)
+		return present, present
 	case OpAll:
 		return true, true
 	case OpAnd:
@@ -171,7 +156,7 @@ func decideUnsorted(q Query, found []tokPos, eof bool) (done, verdict bool) {
 		}
 		allTrue := true
 		for i := range q.Kids {
-			d, v := decideUnsorted(q.Kids[i], found, eof)
+			d, v := decideUnsorted(q.Kids[i], found)
 			if d && !v {
 				return true, false
 			}
@@ -179,20 +164,14 @@ func decideUnsorted(q Query, found []tokPos, eof bool) (done, verdict bool) {
 				allTrue = false
 			}
 		}
-		if allTrue {
-			return true, true
-		}
-		if eof {
-			return true, false
-		}
-		return false, false
+		return allTrue, allTrue
 	case OpOr:
 		if len(q.Kids) == 0 {
 			return true, false
 		}
 		allFalse := true
 		for i := range q.Kids {
-			d, v := decideUnsorted(q.Kids[i], found, eof)
+			d, v := decideUnsorted(q.Kids[i], found)
 			if d && v {
 				return true, true
 			}
@@ -200,21 +179,18 @@ func decideUnsorted(q Query, found []tokPos, eof bool) (done, verdict bool) {
 				allFalse = false
 			}
 		}
-		if allFalse || eof {
-			return true, false
-		}
-		return false, false
+		return allFalse, false
 	case OpAndNot:
 		if len(q.Kids) == 0 {
 			return true, false
 		}
-		d0, v0 := decideUnsorted(q.Kids[0], found, eof)
+		d0, v0 := decideUnsorted(q.Kids[0], found)
 		if d0 && !v0 {
 			return true, false
 		}
 		allBannedFalse := true
 		for _, k := range q.Kids[1:] {
-			d, v := decideUnsorted(k, found, eof)
+			d, v := decideUnsorted(k, found)
 			if d && v {
 				return true, false
 			}
@@ -222,27 +198,17 @@ func decideUnsorted(q Query, found []tokPos, eof bool) (done, verdict bool) {
 				allBannedFalse = false
 			}
 		}
-		if d0 && v0 && allBannedFalse {
-			return true, true
-		}
-		if eof {
-			return true, false
-		}
-		return false, false
+		matched := d0 && v0 && allBannedFalse
+		return matched, matched
 	case OpAtLeast:
 		matched := 0
 		for i := range q.Kids {
-			if d, v := decideUnsorted(q.Kids[i], found, eof); d && v {
+			if d, v := decideUnsorted(q.Kids[i], found); d && v {
 				matched++
 			}
 		}
-		if matched > 0 && matched >= q.Threshold {
-			return true, true
-		}
-		if eof {
-			return true, false
-		}
-		return false, false
+		enough := matched > 0 && matched >= q.Threshold
+		return enough, enough
 	default:
 		return false, false
 	}
@@ -273,146 +239,35 @@ func collectTerms(q *Query, out []uint64) ([]uint64, bool) {
 	return out, true
 }
 
-// scanPairsUntil tokenizes like scanPairs but returns once the distinct
-// terms found decide the verdict. Each outer iteration completes at most
-// one token (a separator or rune flushes at most once; word runs never
-// flush), so one top-of-loop hook observes every completion: membership
-// probe unrolled for the dominant single-term shape, dedupe, and the
-// decide walk on growth only — no calls on the hot path, which is what
-// keeps full scans near the untracked cost. Flush stays lean and
-// inlineable. Overshoot is bounded by one trailing word; its pairs are
-// ordinary scratch. Everything is values over caller-stack buffers, so
-// the scan allocates nothing by construction.
-func scanPairsUntil(text string, out []tokPos, q Query, needed []uint64, found []tokPos) ([]tokPos, []tokPos, bool, bool) {
-	s := pairScanner{out: out, h: fnvOffset}
-	i, n, base := 0, len(text), len(out)
-	for i < n {
-		if len(s.out) > base {
-			base = len(s.out)
-			h := s.out[base-1].hash
-			member := len(needed) == 1 && needed[0] == h
-			if !member {
-				for _, t := range needed {
-					if t == h {
-						member = true
-						break
-					}
-				}
-			}
-			if member {
-				dup := false
-				for _, tp := range found {
-					if tp.hash == h {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					found = append(found, tokPos{hash: h})
-					if d, v := decideUnsorted(q, found, false); d {
-						return s.out, found, true, v
-					}
-				}
-			}
-		}
-		c := text[i]
-		if c >= utf8.RuneSelf {
-			r, size := utf8.DecodeRuneInString(text[i:])
-			s.feed(r, size)
-			i += size
-			continue
-		}
-		if b := scanTab[c]; b == 0 {
-			s.flush()
-			i++
-			continue
-		}
-		if !s.inWord {
-			s.h = fnvOffset
-			s.inWord = true
-		}
-		h := s.h
-		for i < n {
-			c := text[i]
-			if c >= utf8.RuneSelf {
-				break
-			}
-			b := scanTab[c]
-			if b == 0 {
-				break
-			}
-			h = mix(h, b)
-			i++
-		}
-		s.h = h
-	}
-	s.flush()
-	if len(s.out) > base {
-		h := s.out[len(s.out)-1].hash
-		member := len(needed) == 1 && needed[0] == h
-		if !member {
-			for _, t := range needed {
-				if t == h {
-					member = true
-					break
-				}
-			}
-		}
-		if member {
-			dup := false
-			for _, tp := range found {
-				if tp.hash == h {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				found = append(found, tokPos{hash: h})
-				if d, v := decideUnsorted(q, found, false); d {
-					return s.out, found, true, v
-				}
-			}
-		}
-	}
-	return s.out, found, false, false
-}
-
-// scanPairsUntilBytes is scanPairsUntil over a caller-owned buffer: the
-// same fused machine and early-exit hooks, DecodeRune past multibyte
-// sequences, byte indexing elsewhere. Agreement with the string lane is
-// proved by TestScanPairsUntilAgrees; the two must stay structurally
-// identical for the same reason the score mirrors must.
+// scanPairsUntilBytes rechecks the verdict only when a new query term
+// appears. Each iteration completes at most one token. A final unterminated
+// word goes through the same membership check as a delimited one.
 func scanPairsUntilBytes(buf []byte, out []tokPos, q Query, needed []uint64, found []tokPos) ([]tokPos, []tokPos, bool, bool) {
 	s := pairScanner{out: out, h: fnvOffset}
 	i, n, base := 0, len(buf), len(out)
-	for i < n {
+	for {
 		if len(s.out) > base {
 			base = len(s.out)
 			h := s.out[base-1].hash
-			member := len(needed) == 1 && needed[0] == h
-			if !member {
-				for _, t := range needed {
-					if t == h {
-						member = true
-						break
-					}
+			var member bool
+			if len(needed) == 1 {
+				member = needed[0] == h
+			} else {
+				member = slices.Contains(needed, h)
+			}
+			if member && !hasToken(found, h) {
+				found = append(found, tokPos{hash: h})
+				if done, verdict := decideUnsorted(q, found); done {
+					return s.out, found, true, verdict
 				}
 			}
-			if member {
-				dup := false
-				for _, tp := range found {
-					if tp.hash == h {
-						dup = true
-						break
-					}
-				}
-				if !dup {
-					found = append(found, tokPos{hash: h})
-					if d, v := decideUnsorted(q, found, false); d {
-						return s.out, found, true, v
-					}
-				}
+		}
+		if i >= n {
+			if !s.inWord {
+				return s.out, found, false, false
 			}
+			s.flush()
+			continue
 		}
 		c := buf[i]
 		if c >= utf8.RuneSelf {
@@ -445,38 +300,9 @@ func scanPairsUntilBytes(buf []byte, out []tokPos, q Query, needed []uint64, fou
 		}
 		s.h = h
 	}
-	s.flush()
-	if len(s.out) > base {
-		h := s.out[len(s.out)-1].hash
-		member := len(needed) == 1 && needed[0] == h
-		if !member {
-			for _, t := range needed {
-				if t == h {
-					member = true
-					break
-				}
-			}
-		}
-		if member {
-			dup := false
-			for _, tp := range found {
-				if tp.hash == h {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				found = append(found, tokPos{hash: h})
-				if d, v := decideUnsorted(q, found, false); d {
-					return s.out, found, true, v
-				}
-			}
-		}
-	}
-	return s.out, found, false, false
 }
 
-// matchStopScan answers term-boolean structure while scanning, stopping
+// matchStopScanBytes answers term-boolean structure while scanning, stopping
 // once the distinct terms found decide the verdict: recheck candidates
 // are index-positive, so their terms are present and the exit fires on
 // nearly every row. Stale or over-accepted rows fall through to the full
@@ -484,24 +310,6 @@ func scanPairsUntilBytes(buf []byte, out []tokPos, q Query, needed []uint64, fou
 // caller-stack buffers (found never outgrows needed, both capped), so
 // oversized stop sets and degenerate term-free structure fall back to
 // the exact full scan.
-func matchStopScan(text string, q Query, scratch *TextScratch) bool {
-	var neededBuf [stopCap]uint64
-	needed, ok := collectTerms(&q, neededBuf[:0])
-	if !ok || len(needed) == 0 {
-		pairs := scanPairs(text, scratch.pairs[:0])
-		scratch.pairs = pairs
-		return matchUnsorted(pairs, q)
-	}
-	var foundBuf [stopCap]tokPos
-	out, found, stopped, verdict := scanPairsUntil(text, scratch.pairs[:0], q, needed, foundBuf[:0])
-	scratch.pairs = out
-	if stopped {
-		return verdict
-	}
-	return matchUnsorted(found, q)
-}
-
-// matchStopScanBytes is matchStopScan over a caller-owned buffer.
 func matchStopScanBytes(buf []byte, q Query, scratch *TextScratch) bool {
 	var neededBuf [stopCap]uint64
 	needed, ok := collectTerms(&q, neededBuf[:0])
@@ -526,11 +334,11 @@ func matchStopScanBytes(buf []byte, q Query, scratch *TextScratch) bool {
 func MatchSingleBytes(buf []byte, q Query, scratch *TextScratch) bool {
 	if !needsPositions(q) {
 		switch q.Op {
-		case OpTerm, OpOr, OpAtLeast, OpAll:
-			if q.Op == OpAll {
-				scratch.pairs = scratch.pairs[:0]
-				return true
-			}
+		case OpAll:
+			scratch.pairs = scratch.pairs[:0]
+			return true
+		case OpTerm, OpOr, OpAtLeast:
+			// Presence can decide these shapes before the end of the row.
 			return matchStopScanBytes(buf, q, scratch)
 		}
 		pairs := scanPairsBytes(buf, scratch.pairs[:0])
@@ -554,43 +362,10 @@ func MatchSingleBytes(buf []byte, q Query, scratch *TextScratch) bool {
 	return len(spans) > 0
 }
 
+// MatchSingle tests text against q with caller-owned scratch. The byte
+// scanner reads text in place and retains only hashes and positions.
 func MatchSingle(text string, q Query, scratch *TextScratch) bool {
-	// scanPairs, not scanString: the emit closure escapes to the heap on
-	// every call, while the slice-threading scanner allocates only on
-	// growth, so warm scratch makes this call free.
-	if !needsPositions(q) {
-		// Early exit pays exactly when the verdict can precede end of
-		// text: single terms, alternatives, and thresholds decide on
-		// presence, while conjunctions need the last term and banned
-		// terms need the whole text — tracking would tax every token
-		// for an exit that rarely fires, so those scan fully.
-		switch q.Op {
-		case OpTerm, OpOr, OpAtLeast, OpAll:
-			if q.Op == OpAll {
-				scratch.pairs = scratch.pairs[:0]
-				return true
-			}
-			return matchStopScan(text, q, scratch)
-		}
-		pairs := scanPairs(text, scratch.pairs[:0])
-		scratch.pairs = pairs
-		return matchUnsorted(pairs, q)
-	}
-	pairs := scanPairs(text, scratch.pairs[:0])
-	sortTokPos(pairs)
-	scratch.pairs = pairs
-	length := uint32(0)
-	for _, tp := range pairs {
-		if tp.pos+1 > length {
-			length = tp.pos + 1
-		}
-	}
-	view := docView{pairs: pairs, length: length, scratch: scratch}
-	scratch.arena = scratch.arena[:0]
-	spans := scratch.spans[:0]
-	spans = view.evalInto(q, spans)
-	scratch.spans = spans[:0]
-	return len(spans) > 0
+	return MatchSingleBytes([]byte(text), q, scratch)
 }
 
 // evalTemp evaluates kid into a fresh tail of the scratch arena, so sibling
@@ -828,13 +603,7 @@ func (v docView) phraseSpans(ph []PhrasePos, slop int, out []spanHit) []spanHit 
 	if len(ph) == 0 {
 		return out
 	}
-	anchor := -1
-	for i, slot := range ph {
-		if !slot.Any && len(slot.Alts) > 0 {
-			anchor = i
-			break
-		}
-	}
+	anchor := phraseAnchor(ph)
 	if anchor == -1 {
 		for s := uint32(0); s+uint32(len(ph)) <= v.length && v.length > 0; s++ {
 			out = append(out, spanHit{start: s, end: s + uint32(len(ph))})
@@ -858,15 +627,8 @@ func (v docView) phraseSpans(ph []PhrasePos, slop int, out []spanHit) []spanHit 
 			return out
 		}
 	}
-	slots := v.scratch.slots
-	if cap(slots) < len(ph) {
-		slots = make([]uint32, len(ph))
-	} else {
-		slots = slots[:len(ph)]
-	}
-	v.scratch.slots = slots
 	for _, a := range lists[anchor] {
-		if s0, s1, ok := chainFrom(ph, lists, v.length, anchor, a, slop, slots); ok {
+		if s0, s1, ok := chainFrom(ph, lists, v.length, anchor, a, slop); ok {
 			out = append(out, spanHit{start: s0, end: s1 + 1})
 		}
 	}

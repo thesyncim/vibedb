@@ -132,24 +132,7 @@ func feedEmit(r rune, size int, h uint64, pos uint32, inWord bool, emit func(uin
 // non-nil, each emit also carries the token's folded bytes, valid only for
 // the call's duration (they alias *spell, which the caller reuses).
 func scanStringRec(text string, spell *[]byte, emit func(hash uint64, pos uint32, spelling []byte)) {
-	var s scanner
-	s.emit = emit
-	s.spell = spell
-	for i := 0; i < len(text); {
-		c := text[i]
-		if c < utf8.RuneSelf {
-			b := foldByte(c)
-			if wordClass[b] {
-				s.take(b)
-			} else {
-				s.flush()
-			}
-			i++
-			continue
-		}
-		i += s.runeString(text[i:])
-	}
-	s.flush()
+	scanBytesRec([]byte(text), spell, emit)
 }
 
 // scanBytes streams (hash, 0-based position) pairs for a caller-owned
@@ -260,9 +243,8 @@ func init() {
 	}
 }
 
-// scanPairsBytes is scanPairs over a caller-owned buffer: same fused
-// scanTab machine, same token stream, no string conversion. The transient
-// byte lanes (MatchSingleBytes and company) build on it.
+// scanPairsBytes appends token hashes and positions without an emit
+// callback. It only reads buf so string inputs can use a zero-copy view.
 func scanPairsBytes(buf []byte, out []tokPos) []tokPos {
 	s := pairScanner{out: out, h: fnvOffset}
 	i, n := 0, len(buf)
@@ -306,57 +288,6 @@ func scanPairsBytes(buf []byte, out []tokPos) []tokPos {
 		}
 		s.h = h
 	nextBytesOuter:
-	}
-	s.flush()
-	return s.out
-}
-
-func scanPairs(text string, out []tokPos) []tokPos {
-	s := pairScanner{out: out, h: fnvOffset}
-	i, n := 0, len(text)
-	for i < n {
-		c := text[i]
-		if c >= utf8.RuneSelf {
-			r, size := utf8.DecodeRuneInString(text[i:])
-			s.feed(r, size)
-			i += size
-			continue
-		}
-		b := scanTab[c]
-		if b == 0 {
-			s.flush()
-			i++
-			continue
-		}
-		// ASCII word run: peel the first byte, hoist inWord, and flush
-		// directly on an ASCII separator to avoid bouncing through the
-		// outer loop.
-		if !s.inWord {
-			s.h = fnvOffset
-			s.inWord = true
-		}
-		h := mix(s.h, b)
-		i++
-		for i < n {
-			c := text[i]
-			if c >= utf8.RuneSelf {
-				s.h = h
-				goto nextStrOuter
-			}
-			b := scanTab[c]
-			if b == 0 {
-				s.out = append(s.out, tokPos{hash: h, pos: s.pos})
-				s.pos++
-				s.inWord = false
-				s.h = fnvOffset
-				i++
-				goto nextStrOuter
-			}
-			h = mix(h, b)
-			i++
-		}
-		s.h = h
-	nextStrOuter:
 	}
 	s.flush()
 	return s.out
@@ -510,12 +441,6 @@ func (s *scanner) feed(r rune, size int) int {
 		s.take(b)
 	}
 	return size
-}
-
-// runeString decodes one rune at text and feeds it, returning bytes consumed.
-func (s *scanner) runeString(text string) int {
-	r, size := utf8.DecodeRuneInString(text)
-	return s.feed(r, size)
 }
 
 // runeBytes decodes one rune at buf and feeds it, returning bytes consumed.

@@ -119,6 +119,8 @@ func TestBP128DeltaExactParityAndMerge(t *testing.T) {
 		"unique5 | solo2",
 		"unique5 & solo2",
 		"alpha & !missing",
+		"(!alpha & beta) | alpha",
+		"(!novelterm & gamma) | (novelterm & alpha)",
 	}
 
 	var sc, refSc BP128Scratch
@@ -617,6 +619,37 @@ func TestBP128DeltaNonReuseLeavesBaseImmutable(t *testing.T) {
 	}
 	if got, _, _ := base.CountExactInto(mustParseTSQuery(t, "newword"), &sc, nil); got != 0 {
 		t.Fatalf("base newword count=%d want 0", got)
+	}
+}
+
+func TestBP128DeltaFullBlockWithDeletedDeltaDoc(t *testing.T) {
+	b := NewBP128Builder(ConfigSimple)
+	for range bp128BlockDocs {
+		b.AddDocBytes([]byte("alpha"))
+	}
+	delta := NewBP128DeltaOverlay(bp128BlockDocs)
+	var v TSVector
+	dead := delta.AddTSVector(ToTSVectorInto(&v, ConfigSimple, "alpha"))
+	live := delta.AddTSVector(ToTSVectorInto(&v, ConfigSimple, "alpha alpha"))
+	delta.Kill(dead, 0)
+
+	// The entire base block can be copied. Its new tail must still be
+	// read from this term's delta list, skipping the deleted document.
+	q := mustParseTSQuery(t, "alpha")
+	for _, reuse := range []bool{false, true} {
+		base := b.Build()
+		var merged *BP128Index
+		if reuse {
+			var bmw *BP128BMWIndex
+			merged, bmw = MergeBP128DeltaReuse(base, delta, BuildBP128BMW(base), &BP128MergeScratch{})
+			assertBMWStrictlyConservative(t, "full block", merged, bmw)
+		} else {
+			merged = MergeBP128Delta(base, delta)
+		}
+		hits, err := merged.SearchBM25Into(q, bp128BlockDocs+2, nil, nil)
+		if err != nil || len(hits) != bp128BlockDocs+1 || hits[0].DocID != live {
+			t.Fatalf("reuse=%v got %d hits, err=%v, want %d with doc %d first", reuse, len(hits), err, bp128BlockDocs+1, live)
+		}
 	}
 }
 
