@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 // IVFRaBitQEx wraps per-cluster RaBitQExStore (2-bit or 4-bit SIGMOD-2025
@@ -48,7 +50,7 @@ type IVFRaBitQEx struct {
 
 	// Lazily populated only when MarkDeleted is called so read-only indexes
 	// carry zero lookup table memory or GC pointer overhead.
-	slotByDoc u64ToU32Table
+	slotByDoc idxutil.IDMap
 }
 
 // IVFRaBitQExScratch holds reusable query buffers so SearchInto allocates zero
@@ -214,13 +216,13 @@ func (idx *IVFRaBitQEx) MarkDeleted(docID uint64) bool {
 	if idx == nil || idx.count == 0 {
 		return false
 	}
-	if len(idx.slotByDoc.slots) == 0 {
-		idx.slotByDoc.init(idx.count)
+	if idx.slotByDoc.Len() == 0 {
+		idx.slotByDoc.Init(idx.count)
 		for i, id := range idx.extDocIDs {
-			idx.slotByDoc.set(id, uint32(i))
+			idx.slotByDoc.Set(id, uint32(i))
 		}
 	}
-	slot, ok := idx.slotByDoc.get(docID)
+	slot, ok := idx.slotByDoc.Get(docID)
 	if !ok {
 		return false
 	}

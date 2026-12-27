@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 // postingList stores one term's sorted document postings in 128-doc blocks with
@@ -35,7 +37,7 @@ type SparseIndex struct {
 	// Direct O(1) termID -> activeLists index for Dim <= maxDirectLists;
 	// sparse map fallback for ultra-large dimensions (> 1M).
 	listIdx     []int32
-	listMap     u32Int32Map
+	listMap     idxutil.TermMap
 	activeLists []postingList
 
 	// Contiguous flat arenas populated on Seal() / Open() to minimize GC scan
@@ -49,7 +51,7 @@ type SparseIndex struct {
 
 	// External docID <-> dense sequential internal slot mapping & tombstones.
 	docIDs          []uint64
-	docIDToInternal u64U32Map
+	docIDToInternal idxutil.FlatMap
 	deleted         []uint64
 	deletedCount    int
 
@@ -67,7 +69,7 @@ func NewIndex(cfg Config) (*SparseIndex, error) {
 		cfg:             norm,
 		quant:           norm.Quantization,
 		docIDs:          make([]uint64, 0, norm.InitialCapacity),
-		docIDToInternal: newU64U32Map(norm.InitialCapacity),
+		docIDToInternal: idxutil.NewFlatMap(norm.InitialCapacity),
 	}
 	if norm.Dim <= maxDirectLists {
 		idx.listIdx = make([]int32, norm.Dim)
@@ -75,7 +77,7 @@ func NewIndex(cfg Config) (*SparseIndex, error) {
 			idx.listIdx[i] = -1
 		}
 	} else {
-		idx.listMap.init(16)
+		idx.listMap = idxutil.NewTermMap(16)
 	}
 	if norm.InitialCapacity > 0 {
 		idx.deleted = make([]uint64, (norm.InitialCapacity+63)/64)
@@ -112,13 +114,11 @@ func (idx *SparseIndex) Insert(docID uint64, vec SparseVec) error {
 		return ErrIndexFull
 	}
 
-	if oldSlot, exists := idx.docIDToInternal.get(docID); exists {
-		idx.markDeletedLocked(oldSlot)
-	}
-
 	slot := uint32(len(idx.docIDs))
 	idx.docIDs = append(idx.docIDs, docID)
-	idx.docIDToInternal.set(docID, slot)
+	if oldSlot, exists := idx.docIDToInternal.Set(docID, slot); exists {
+		idx.markDeletedLocked(oldSlot)
+	}
 	if needWords := (len(idx.docIDs) + 63) / 64; len(idx.deleted) < needWords {
 		idx.deleted = append(idx.deleted, 0)
 	}
@@ -140,11 +140,10 @@ func (idx *SparseIndex) Delete(docID uint64) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	slot, exists := idx.docIDToInternal.get(docID)
+	slot, exists := idx.docIDToInternal.Delete(docID)
 	if !exists {
 		return false
 	}
-	idx.docIDToInternal.del(docID)
 	return idx.markDeletedLocked(slot)
 }
 
@@ -170,7 +169,7 @@ func (idx *SparseIndex) lookupListLocked(termID uint32) *postingList {
 		}
 		return &idx.activeLists[li]
 	}
-	if li, ok := idx.listMap.get(termID); ok {
+	if li, ok := idx.listMap.Get(termID); ok {
 		return &idx.activeLists[li]
 	}
 	return nil
@@ -186,12 +185,12 @@ func (idx *SparseIndex) getOrCreateListLocked(termID uint32) *postingList {
 		idx.listIdx[termID] = li
 		return &idx.activeLists[li]
 	}
-	if li, ok := idx.listMap.get(termID); ok {
+	if li, ok := idx.listMap.Get(termID); ok {
 		return &idx.activeLists[li]
 	}
-	li := int32(len(idx.activeLists))
+	li := uint32(len(idx.activeLists))
 	idx.activeLists = append(idx.activeLists, postingList{termID: termID})
-	idx.listMap.set(termID, li)
+	idx.listMap.Set(termID, li)
 	return &idx.activeLists[li]
 }
 

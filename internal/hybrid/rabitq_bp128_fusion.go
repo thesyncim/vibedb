@@ -7,6 +7,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/filterset"
 	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibedb/internal/idxutil"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/sparsevec"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -536,9 +537,9 @@ func pushTopKFromBitset(heap []Hit, words []uint64, dists []float32, limit, k in
 			}
 			item := Hit{DocID: uint64(id), Score: -dists[id]}
 			if len(heap) < k {
-				heap = pushHitHeap(heap, item)
-			} else if betterHit(item, heap[0]) {
-				replaceHitHeapRoot(heap, item)
+				heap = idxutil.FloatOrder.Push(heap, item)
+			} else if idxutil.FloatOrder.Better(item, heap[0]) {
+				idxutil.FloatOrder.ReplaceRoot(heap, item)
 			}
 		}
 	}
@@ -556,9 +557,9 @@ func selectFilteredTopKFromDists(dists []float32, filter DocFilter, hasFilter bo
 		for i, d := range dists {
 			item := Hit{DocID: uint64(i), Score: -d}
 			if len(heap) < k {
-				heap = pushHitHeap(heap, item)
-			} else if betterHit(item, heap[0]) {
-				replaceHitHeapRoot(heap, item)
+				heap = idxutil.FloatOrder.Push(heap, item)
+			} else if idxutil.FloatOrder.Better(item, heap[0]) {
+				idxutil.FloatOrder.ReplaceRoot(heap, item)
 			}
 		}
 	} else if filter.FilterSet != nil && filter.Roaring == nil && filter.DocBitset == nil {
@@ -576,9 +577,9 @@ func selectFilteredTopKFromDists(dists []float32, filter DocFilter, hasFilter bo
 				}
 				item := Hit{DocID: uint64(id32), Score: -dists[id32]}
 				if len(heap) < k {
-					heap = pushHitHeap(heap, item)
-				} else if betterHit(item, heap[0]) {
-					replaceHitHeapRoot(heap, item)
+					heap = idxutil.FloatOrder.Push(heap, item)
+				} else if idxutil.FloatOrder.Better(item, heap[0]) {
+					idxutil.FloatOrder.ReplaceRoot(heap, item)
 				}
 			}
 		} else {
@@ -591,9 +592,9 @@ func selectFilteredTopKFromDists(dists []float32, filter DocFilter, hasFilter bo
 				}
 				item := Hit{DocID: uint64(i), Score: -d}
 				if len(heap) < k {
-					heap = pushHitHeap(heap, item)
-				} else if betterHit(item, heap[0]) {
-					replaceHitHeapRoot(heap, item)
+					heap = idxutil.FloatOrder.Push(heap, item)
+				} else if idxutil.FloatOrder.Better(item, heap[0]) {
+					idxutil.FloatOrder.ReplaceRoot(heap, item)
 				}
 			}
 		}
@@ -607,21 +608,12 @@ func selectFilteredTopKFromDists(dists []float32, filter DocFilter, hasFilter bo
 			}
 			item := Hit{DocID: id, Score: -d}
 			if len(heap) < k {
-				heap = pushHitHeap(heap, item)
-			} else if betterHit(item, heap[0]) {
-				replaceHitHeapRoot(heap, item)
+				heap = idxutil.FloatOrder.Push(heap, item)
+			} else if idxutil.FloatOrder.Better(item, heap[0]) {
+				idxutil.FloatOrder.ReplaceRoot(heap, item)
 			}
 		}
 	}
 
-	n := len(heap)
-	if cap(dst) < n {
-		dst = make([]Hit, n)
-	} else {
-		dst = dst[:n]
-	}
-	for i := n - 1; i >= 0; i-- {
-		heap, dst[i] = popHitHeap(heap)
-	}
-	return dst, roaringBuf
+	return idxutil.FloatOrder.DrainInto(dst, heap), roaringBuf
 }

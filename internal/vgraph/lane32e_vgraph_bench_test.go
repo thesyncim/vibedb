@@ -4,6 +4,8 @@ import (
 	"context"
 	"math/rand/v2"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 func BenchmarkLane32E_VGraph(b *testing.B) {
@@ -128,15 +130,15 @@ func BenchmarkLane32E_VGraph(b *testing.B) {
 		}
 	})
 	b.Run("FlatMap_u64U32_Get", func(b *testing.B) {
-		var fm u64U32Map
+		var fm idxutil.FlatMap
 		for i := range uint64(4096) {
-			fm.set(i*2654435761, uint32(i))
+			fm.Set(i*2654435761, uint32(i))
 		}
 		var sink uint32
 		b.ReportAllocs()
 		for b.Loop() {
 			for i := range uint64(64) {
-				v, _ := fm.get(i * 2654435761)
+				v, _ := fm.Get(i * 2654435761)
 				sink += v
 			}
 		}

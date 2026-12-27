@@ -36,7 +36,7 @@ func quantizeSQ8Signed(src []float32, dst []byte) sq8Meta {
 	}
 	mid := 0.5 * (minV + maxV)
 	span := maxV - minV
-	if span <= 0 || math.IsNaN(span) || math.IsInf(span, 0) {
+	if span <= 0 || !isFiniteF64(span) {
 		clear(dst[:n])
 		return sq8Meta{offset: float32(mid)}
 	}
@@ -74,7 +74,7 @@ func (m sq8Meta) normalizeUnit(dim int) sq8Meta {
 	sumR := float64(m.sumR)
 	normSqR := float64(m.normSqR)
 	normSq := float64(dim)*o*o + 2*o*sumR + normSqR
-	if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
+	if normSq <= 0 || !isFiniteF64(normSq) {
 		return m
 	}
 	invNorm := 1.0 / math.Sqrt(normSq)
@@ -107,7 +107,7 @@ func QuantizeSQ8Uint8(src []float32, dst []uint8) (minVal, scale float32) {
 		}
 	}
 	span := maxV - minV
-	if span <= 0 || math.IsNaN(span) || math.IsInf(span, 0) {
+	if span <= 0 || !isFiniteF64(span) {
 		clear(dst[:n])
 		return float32(minV), 0
 	}
@@ -130,7 +130,7 @@ func QuantizeSQ8Uint8(src []float32, dst []uint8) (minVal, scale float32) {
 func normalizeL2Into(src, dst []float32) {
 	n := len(src)
 	normSq := float64(NormSqF32(src))
-	if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
+	if normSq <= 0 || !isFiniteF64(normSq) {
 		// Fallback to float64 accumulation in case float32 normSq overflowed or underflowed.
 		var sum64 float64
 		for i := 0; i < n; i++ {
@@ -145,7 +145,7 @@ func normalizeL2Into(src, dst []float32) {
 	}
 	invNorm64 := 1.0 / math.Sqrt(normSq)
 	invNorm := float32(invNorm64)
-	if math.IsInf(float64(invNorm), 0) || math.IsNaN(float64(invNorm)) {
+	if !isFiniteF64(float64(invNorm)) {
 		for i := 0; i < n; i++ {
 			dst[i] = float32(float64(src[i]) * invNorm64)
 		}
@@ -237,7 +237,7 @@ func quantizeSQ4Meta(src []float32, dst []byte, normalizeUnit bool) sq4Meta {
 	}
 
 	span := maxV - minV
-	if span <= 0 || math.IsNaN(span) || math.IsInf(span, 0) {
+	if span <= 0 || !isFiniteF64(span) {
 		clear(dst[:packedLen])
 		lo := minV
 		if normalizeUnit && lo != 0 {
@@ -363,9 +363,9 @@ func quantizeSQ4Meta(src []float32, dst []byte, normalizeUnit bool) sq4Meta {
 		denom := nf*sumC2 - sumC*sumC
 		if denom > 0 {
 			nextSc := (nf*sumXC - sumX*sumC) / denom
-			if nextSc > 0 && !math.IsNaN(nextSc) && !math.IsInf(nextSc, 0) {
+			if nextSc > 0 && isFiniteF64(nextSc) {
 				nextLo := (sumX - nextSc*sumC) / nf
-				if !math.IsNaN(nextLo) && !math.IsInf(nextLo, 0) {
+				if isFiniteF64(nextLo) {
 					lo = nextLo
 					sc = nextSc
 				}
@@ -375,7 +375,7 @@ func quantizeSQ4Meta(src []float32, dst []byte, normalizeUnit bool) sq4Meta {
 
 	if normalizeUnit {
 		normSq := nf*lo*lo + 2.0*lo*sc*sumC + sc*sc*sumC2
-		if normSq > 0 && !math.IsNaN(normSq) && !math.IsInf(normSq, 0) {
+		if normSq > 0 && isFiniteF64(normSq) {
 			invNorm := 1.0 / math.Sqrt(normSq)
 			lo *= invNorm
 			sc *= invNorm
@@ -420,7 +420,7 @@ func quantizeQuerySymI8Split(src []float32, dstEven, dstOdd []byte) (scale, sumQ
 		maxAbs = a
 	}
 	span := maxV - minV
-	if maxAbs <= 0 || span <= 0 || math.IsNaN(maxAbs) || math.IsInf(maxAbs, 0) || maxAbs > 0.75*span {
+	if maxAbs <= 0 || span <= 0 || !isFiniteF64(maxAbs) || maxAbs > 0.75*span {
 		return 0, sumQ, 0, false
 	}
 

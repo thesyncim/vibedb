@@ -221,7 +221,7 @@ func (s *RaBitQExStore) Add(vec []float32, scratch *RaBitQExScratch) (int, error
 	meta := s.meta[mStart : mStart+rabitqExMetaFloats]
 
 	rawNorm := float32(math.Sqrt(rawNormSq))
-	if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
+	if normSq <= 0 || !isFiniteF64(normSq) {
 		// Neutral zero-factor entry; code bytes remain zero (already cleared).
 		meta[0], meta[1], meta[2] = 0, 0, rawNorm
 		s.count++
@@ -265,7 +265,7 @@ func (s *RaBitQExStore) Add(vec []float32, scratch *RaBitQExScratch) (int, error
 	}
 
 	clear(bestC[:s.dim])
-	if std <= 0 || math.IsNaN(std) || math.IsInf(std, 0) {
+	if std <= 0 || !isFiniteF64(std) {
 		tLo, tHi = 0, 0
 	}
 	const steps = 12
@@ -344,14 +344,20 @@ func (s *RaBitQExStore) Add(vec []float32, scratch *RaBitQExScratch) (int, error
 // PrepareQueryInto rotates query q and builds the 16-entry uint8 FastScan LUT
 // per nibble inside caller-owned dst with zero heap allocations warm.
 func (s *RaBitQExStore) PrepareQueryInto(dst *RaBitQExQuery, q []float32) error {
-	if dst == nil || len(q) != s.dim {
+	return dst.prepare(q, s.dim, s.bits, s.byteGroups, s.centroid, s.signs1, s.signs2)
+}
+
+// prepare only needs the quantizer geometry and rotation. A mapped Vamana
+// graph can build the same tables without materializing a RaBitQExStore.
+func (dst *RaBitQExQuery) prepare(q []float32, dim, bits, byteGroups int, centroid, signs1, signs2 []float32) error {
+	if dst == nil || len(q) != dim {
 		return ErrRaBitQExCorrupt
 	}
-	if cap(dst.rot) < s.dim {
-		dst.rot = make([]float32, s.dim)
+	if cap(dst.rot) < dim {
+		dst.rot = make([]float32, dim)
 	}
-	rot := dst.rot[:s.dim]
-	numTables := 2 * s.byteGroups
+	rot := dst.rot[:dim]
+	numTables := 2 * byteGroups
 	needLUT := numTables * 16
 	if cap(dst.lut) < needLUT {
 		dst.lut = make([]uint8, needLUT)
@@ -359,35 +365,28 @@ func (s *RaBitQExStore) PrepareQueryInto(dst *RaBitQExQuery, q []float32) error 
 	lut := dst.lut[:needLUT]
 
 	var normSq, rawNormSq float64
-	if s.centroid != nil {
-		for i := range s.dim {
+	if len(centroid) != 0 {
+		for i := range dim {
 			v := float64(q[i])
 			rawNormSq += v * v
-			d := v - float64(s.centroid[i])
+			d := v - float64(centroid[i])
 			rot[i] = float32(d)
 			normSq += d * d
 		}
 	} else {
-		for i := range s.dim {
+		for i := range dim {
 			v := float64(q[i])
 			rawNormSq += v * v
 			rot[i] = q[i]
 		}
 		normSq = rawNormSq
 	}
-	rotateWithSigns(rot, s.signs1, s.signs2)
-
-	qAt := func(d int) float64 {
-		if d < s.dim {
-			return float64(rot[d])
-		}
-		return 0
-	}
+	rotateWithSigns(rot, signs1, signs2)
 
 	var lutMin, lutDelta float64
-	if s.bits == 4 {
+	if bits == 4 {
 		var maxAbs float64
-		for d := range s.dim {
+		for d := range dim {
 			av := math.Abs(float64(rot[d]))
 			if av > maxAbs {
 				maxAbs = av
@@ -396,12 +395,12 @@ func (s *RaBitQExStore) PrepareQueryInto(dst *RaBitQExQuery, q []float32) error 
 		bound := maxAbs * 15.0
 		lutMin = -bound
 		invDelta := 0.0
-		if bound > 0 && !math.IsNaN(bound) && !math.IsInf(bound, 0) {
+		if bound > 0 && isFiniteF64(bound) {
 			lutDelta = (2.0 * bound) / 255.0
 			invDelta = 255.0 / (2.0 * bound)
 		}
 		for d := range numTables {
-			qv := qAt(d)
+			qv := paddedQueryValue(rot, d)
 			tab := lut[d*16 : d*16+16]
 			for v := range 16 {
 				c := float64(2*v - 15)
@@ -420,20 +419,20 @@ func (s *RaBitQExStore) PrepareQueryInto(dst *RaBitQExQuery, q []float32) error 
 	} else { // B == 2
 		var maxPair float64
 		for g := range numTables {
-			p := (math.Abs(qAt(2*g)) + math.Abs(qAt(2*g+1))) * 3.0
+			p := (math.Abs(paddedQueryValue(rot, 2*g)) + math.Abs(paddedQueryValue(rot, 2*g+1))) * 3.0
 			if p > maxPair {
 				maxPair = p
 			}
 		}
 		lutMin = -maxPair
 		invDelta := 0.0
-		if maxPair > 0 && !math.IsNaN(maxPair) && !math.IsInf(maxPair, 0) {
+		if maxPair > 0 && isFiniteF64(maxPair) {
 			lutDelta = (2.0 * maxPair) / 255.0
 			invDelta = 255.0 / (2.0 * maxPair)
 		}
 		for g := range numTables {
-			q0 := qAt(2 * g)
-			q1 := qAt(2*g + 1)
+			q0 := paddedQueryValue(rot, 2*g)
+			q1 := paddedQueryValue(rot, 2*g+1)
 			tab := lut[g*16 : g*16+16]
 			for q1i := range 4 {
 				c1 := float64(2*q1i - 3)
@@ -454,9 +453,9 @@ func (s *RaBitQExStore) PrepareQueryInto(dst *RaBitQExQuery, q []float32) error 
 		}
 	}
 
-	dst.dim = s.dim
-	dst.bits = s.bits
-	dst.byteGroups = s.byteGroups
+	dst.dim = dim
+	dst.bits = bits
+	dst.byteGroups = byteGroups
 	dst.numTables = numTables
 	dst.normSq = float32(normSq)
 	dst.rawNorm = float32(math.Sqrt(rawNormSq))
@@ -465,6 +464,13 @@ func (s *RaBitQExStore) PrepareQueryInto(dst *RaBitQExQuery, q []float32) error 
 	dst.rot = rot
 	dst.lut = lut
 	return nil
+}
+
+func paddedQueryValue(rot []float32, d int) float64 {
+	if d < len(rot) {
+		return float64(rot[d])
+	}
+	return 0
 }
 
 // BatchDistancesInto scores every stored vector via 16-vector LUT FastScan

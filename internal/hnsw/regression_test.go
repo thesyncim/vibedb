@@ -4,6 +4,8 @@ import (
 	"errors"
 	"math"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 func TestRegression_NormalizeL2TinyAndCosineExtremeParity(t *testing.T) {
@@ -141,8 +143,8 @@ func TestRegression_IVFRaBitQCosineCrossTermAndOverflowGuards(t *testing.T) {
 	}
 	_ = centers
 
-	// Overflow guards on u64TableCap and ensureDedupCap.
-	if got := u64TableCap(math.MaxInt); got <= 0 {
-		t.Fatalf("u64TableCap(MaxInt) = %d", got)
+	// Overflow guards on idxutil.IDCapacity and ensureDedupCap.
+	if got := idxutil.IDCapacity(math.MaxInt); got <= 0 {
+		t.Fatalf("idxutil.IDCapacity(MaxInt) = %d", got)
 	}
 }

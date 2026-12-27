@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 // A parallel build links nodes on a single goroutine until the graph holds
@@ -211,7 +212,7 @@ func (idx *Index) prepareParallelBatchLocked(docIDs []uint64, n int) error {
 			// leave a half-built batch behind.
 			panic(fmt.Sprintf("hnsw: parallel allocation failed after capacity check: %v", err))
 		}
-		if oldNode, exists := idx.idToNode.set(docID, nodeID); exists {
+		if oldNode, exists := idx.idToNode.Set(docID, nodeID); exists {
 			idx.setDeletedLocked(oldNode)
 		}
 	}
@@ -229,10 +230,7 @@ func (b *ParallelBuilder) linkOrder(n int, seed uint64) []uint32 {
 	state := seed
 	for i := n - 1; i > 0; i-- {
 		state += 0x9e3779b97f4a7c15
-		z := state
-		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-		z ^= z >> 31
+		z := idxutil.SplitMix64(state)
 		j := int(z % uint64(i+1))
 		order[i], order[j] = order[j], order[i]
 	}

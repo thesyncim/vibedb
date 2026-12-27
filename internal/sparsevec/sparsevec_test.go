@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 func TestPgvectorTextSyntaxAndRoundTrip(t *testing.T) {
@@ -692,7 +694,7 @@ func bruteForceTopK(docs []SparseVec, idBase uint64, deleted map[uint64]bool, fi
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool {
-		return betterHit(hits[i], hits[j])
+		return idxutil.NaNLast.Better(hits[i], hits[j])
 	})
 	if len(hits) > k {
 		hits = hits[:k]

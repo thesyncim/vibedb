@@ -3,6 +3,8 @@ package vgraph
 import (
 	"fmt"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 // SignedNode records the deterministic positive-cluster assignment of one node
@@ -222,7 +224,7 @@ func (s *SignedScratch) clearBuckets() {
 func (s *SignedScratch) lookupNode(node uint32) (uint32, bool) {
 	buckets := s.buckets
 	mask := uint32(len(buckets) - 1)
-	h := hashNodeID(node) & mask
+	h := idxutil.Mix32(node) & mask
 	for {
 		bi := buckets[h]
 		if bi == 0 {
@@ -364,7 +366,7 @@ func signedComponentsInto(
 
 	for i := range m {
 		id := uniq[i]
-		h := hashNodeID(id) & mask
+		h := idxutil.Mix32(id) & mask
 		for buckets[h] != 0 {
 			h = (h + 1) & mask
 		}

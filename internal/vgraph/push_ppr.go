@@ -1,121 +1,5 @@
 package vgraph
 
-import (
-	"math/bits"
-	"slices"
-)
-
-// HubVectorEntry is one precomputed PPR contribution (Node, WeightQ30) in a
-// sealed hub-top-K table. WeightQ30 is expressed in Q34.30 fixed-point mass
-// [0, PPRScale], with the sum across one hub's entries <= PPRScale.
-type HubVectorEntry struct {
-	Node      uint32
-	WeightQ30 uint64
-}
-
-type hubTableIndex struct {
-	node  uint32
-	start uint32
-	count uint32
-}
-
-// HubVectorTable is an immutable, zero-allocation sorted lookup table mapping
-// high-degree hub NodeIDs to their precomputed sparse top-K PPR vectors.
-// Lookups run in O(log H) time with 0 B/op and 0 map probes.
-type HubVectorTable struct {
-	index   []hubTableIndex
-	entries []HubVectorEntry
-}
-
-// HubVectorInput pairs a hub NodeID with its precomputed sparse top-K vector
-// for building a sealed HubVectorTable.
-type HubVectorInput struct {
-	Node    uint32
-	Entries []HubVectorEntry
-}
-
-// NewHubVectorTable builds an immutable, sorted HubVectorTable from hubs.
-// Duplicate hub NodeIDs are deduplicated by keeping the last entry.
-// Each entry's WeightQ30 is clamped to [0, PPRScale] so fixed-point
-// multiplication (r[u] * WeightQ30) can never overflow uint64.
-func NewHubVectorTable(hubs []HubVectorInput) *HubVectorTable {
-	if len(hubs) == 0 {
-		return &HubVectorTable{}
-	}
-	sorted := make([]HubVectorInput, len(hubs))
-	copy(sorted, hubs)
-	slices.SortStableFunc(sorted, func(a, b HubVectorInput) int {
-		if a.Node < b.Node {
-			return -1
-		}
-		if a.Node > b.Node {
-			return 1
-		}
-		return 0
-	})
-	uniq := sorted[:0]
-	for i := range sorted {
-		if i+1 < len(sorted) && sorted[i+1].Node == sorted[i].Node {
-			continue
-		}
-		uniq = append(uniq, sorted[i])
-	}
-	totalEntries := 0
-	for i := range uniq {
-		totalEntries += len(uniq[i].Entries)
-	}
-	idx := make([]hubTableIndex, len(uniq))
-	entries := make([]HubVectorEntry, 0, totalEntries)
-	for i := range uniq {
-		start := uint32(len(entries))
-		for _, e := range uniq[i].Entries {
-			if e.WeightQ30 > PPRScale {
-				e.WeightQ30 = PPRScale
-			}
-			entries = append(entries, e)
-		}
-		idx[i] = hubTableIndex{
-			node:  uniq[i].Node,
-			start: start,
-			count: uint32(len(uniq[i].Entries)),
-		}
-	}
-	return &HubVectorTable{
-		index:   idx,
-		entries: entries[:len(entries):len(entries)],
-	}
-}
-
-// Lookup returns the precomputed sparse PPR vector for hub node in O(log H)
-// time with zero heap allocations.
-func (t *HubVectorTable) Lookup(node uint32) ([]HubVectorEntry, bool) {
-	if t == nil || len(t.index) == 0 {
-		return nil, false
-	}
-	idx := t.index
-	lo, hi := 0, len(idx)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if idx[mid].node < node {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo >= len(idx) || idx[lo].node != node {
-		return nil, false
-	}
-	s := idx[lo].start
-	e := s + idx[lo].count
-	return t.entries[s:e:e], true
-}
-
-// HubLookupFunc optionally supplies a precomputed sparse top-K PPR vector for
-// high-degree hub nodes. When (entries, true) is returned, PushPPRInto
-// substitutes residual r[u] directly into p[entry.Node] in O(K) time without
-// scanning u's adjacency list, accounting any truncated tail in HubMass/Lost.
-type HubLookupFunc func(node uint32) ([]HubVectorEntry, bool)
-
 // PushPPRConfig controls O(1/(alpha*epsilon)) deterministic fixed-point Q30
 // FIFO Forward-Push Personalized PageRank with closed-form dangling absorption,
 // optional per-edge-type weights, hub-vector substitution, and bounded-degree
@@ -177,187 +61,6 @@ const (
 	pprFlagPushed uint32 = 1 << 30
 	pprFlagHub    uint32 = 1 << 31
 )
-
-type pushPPRSlot struct {
-	nodePlusOne uint32 // 0 = empty; otherwise node + 1 (valid nodes < MaxUint32)
-	p           uint32 // accumulated Q30 mass in [0, 1<<30]
-	r           uint32 // residual Q30 mass in [0, 1<<30]
-	degFlags    uint32 // low 28 bits = degPlusOne (0=unknown), high 4 bits = flags
-}
-
-// PushPPRScratch holds reusable sparse O(1/(alpha*epsilon)) flat-hash working
-// memory for PushPPRInto. Reset clears only the touched 16-byte slots (never
-// O(N)), guaranteeing 0 B/op and 0 allocs/op after warmup independent of N.
-type PushPPRScratch struct {
-	slots        []pushPPRSlot
-	touchedSlots []uint32
-	queue        []uint32
-	neighBuf     []uint32
-	weightBuf    []uint32
-	edgeBuf      []CSREdge
-	scores       []PPRScore
-	lastStats    PPRStats
-}
-
-// hashNodeID is a fast, deterministic, architecture-independent bijective 32-bit
-// finalizer (lowbias32) used for sparse open-addressing tables across 32-bit and
-// 64-bit platforms.
-func hashNodeID(x uint32) uint32 {
-	x ^= x >> 16
-	x *= 0x7feb352d
-	x ^= x >> 15
-	x *= 0x846ca68b
-	x ^= x >> 16
-	return x
-}
-
-// Prepare pre-sizes sparse flat-hash scratch buffers for queries expected to
-// touch up to expectedTouched distinct nodes so every subsequent PushPPRInto
-// call performs zero heap allocations without allocating O(N) arrays.
-func (s *PushPPRScratch) Prepare(expectedTouched int) {
-	if expectedTouched < 64 {
-		expectedTouched = 64
-	}
-	sCap := nextPow2Int(expectedTouched * 2)
-	if len(s.slots) < sCap {
-		s.slots = make([]pushPPRSlot, sCap)
-	}
-	if cap(s.touchedSlots) < expectedTouched {
-		s.touchedSlots = make([]uint32, 0, expectedTouched)
-	}
-	qCap := nextPow2Int(expectedTouched + 1)
-	if len(s.queue) < qCap {
-		s.queue = make([]uint32, qCap)
-	}
-	if cap(s.neighBuf) < 256 {
-		s.neighBuf = make([]uint32, 0, 256)
-	}
-	if cap(s.weightBuf) < 256 {
-		s.weightBuf = make([]uint32, 0, 256)
-	}
-	if cap(s.edgeBuf) < 256 {
-		s.edgeBuf = make([]CSREdge, 0, 256)
-	}
-	if cap(s.scores) < max(256, min(expectedTouched, 4096)) {
-		s.scores = make([]PPRScore, 0, max(256, min(expectedTouched, 4096)))
-	}
-}
-
-// LastStats returns the exact fixed-point conservation and push diagnostics
-// from the most recent PushPPRInto invocation using this scratch.
-func (s *PushPPRScratch) LastStats() PPRStats {
-	if s == nil {
-		return PPRStats{}
-	}
-	return s.lastStats
-}
-
-// ResetStats clears lastStats to the zero value.
-func (s *PushPPRScratch) ResetStats() {
-	if s != nil {
-		s.lastStats = PPRStats{}
-	}
-}
-
-func (s *PushPPRScratch) ensureInit() {
-	if len(s.slots) == 0 {
-		s.slots = make([]pushPPRSlot, 256)
-	}
-	if len(s.queue) == 0 {
-		s.queue = make([]uint32, 128)
-	}
-}
-
-func (s *PushPPRScratch) clearTouched() {
-	slots := s.slots
-	for _, si := range s.touchedSlots {
-		slots[si] = pushPPRSlot{}
-	}
-	s.touchedSlots = s.touchedSlots[:0]
-	s.scores = s.scores[:0]
-}
-
-// callHubLookupSafe invokes user-supplied HubLookup while ensuring that any
-// panic immediately clears all touched slots in scratch so subsequent calls
-// never observe dirty hash table entries.
-func callHubLookupSafe(
-	sc *PushPPRScratch,
-	slots []pushPPRSlot,
-	touched []uint32,
-	fn HubLookupFunc,
-	u uint32,
-) (res []HubVectorEntry, ok bool) {
-	sc.slots = slots
-	sc.touchedSlots = touched
-	completed := false
-	defer func() {
-		if !completed {
-			sc.clearTouched()
-		}
-	}()
-	res, ok = fn(u)
-	completed = true
-	return res, ok
-}
-
-//go:noinline
-func growPushPPRQueue(queue []uint32, qHead, qCount uint32) ([]uint32, uint32, uint32, uint32) {
-	newCap := len(queue) * 2
-	if newCap < 128 {
-		newCap = 128
-	}
-	newQ := make([]uint32, newCap)
-	first := len(queue) - int(qHead)
-	if first >= int(qCount) {
-		copy(newQ, queue[qHead:qHead+qCount])
-	} else {
-		copy(newQ, queue[qHead:])
-		copy(newQ[first:], queue[:int(qCount)-first])
-	}
-	return newQ, uint32(newCap - 1), 0, qCount
-}
-
-// growSlots doubles the flat hash table during warmup while preserving exact
-// FIFO queue order by remapping queued slot indices and returning the new
-// slot index corresponding to trackedIdx (if trackedIdx != InvalidNodeID).
-//
-//go:noinline
-func growPushPPRSlots(
-	oldSlots []pushPPRSlot,
-	touched []uint32,
-	queue []uint32,
-	qHead, qCount, qMask uint32,
-	trackedIdx uint32,
-) ([]pushPPRSlot, []uint32, uint32, uint32) {
-	newCap := len(oldSlots) * 2
-	if newCap < 256 {
-		newCap = 256
-	}
-	newSlots := make([]pushPPRSlot, newCap)
-	shift := uint(32 - bits.TrailingZeros(uint(newCap)))
-	mask := uint32(newCap - 1)
-	remap := make([]uint32, len(oldSlots))
-	newTouched := touched[:0]
-	for _, oldIdx := range touched {
-		sl := oldSlots[oldIdx]
-		node := sl.nodePlusOne - 1
-		h := ((node ^ (node >> 16)) * 0x7feb352d) >> shift
-		for newSlots[h].nodePlusOne != 0 {
-			h = (h + 1) & mask
-		}
-		newSlots[h] = sl
-		remap[oldIdx] = h
-		newTouched = append(newTouched, h)
-	}
-	for i := uint32(0); i < qCount; i++ {
-		pos := (qHead + i) & qMask
-		queue[pos] = remap[queue[pos]]
-	}
-	if trackedIdx != InvalidNodeID {
-		trackedIdx = remap[trackedIdx]
-	}
-	return newSlots, newTouched, uint32(shift), trackedIdx
-}
 
 // PushPPRInto computes deterministic fixed-point Q30 (1<<30) FIFO Forward-Push
 // Personalized PageRank in O(1/(alpha*epsilon)) time and space independent of N.
@@ -423,7 +126,6 @@ func pushPPRInto(
 	if eps > PPRScale {
 		eps = PPRScale
 	}
-	eps32 := uint32(eps)
 	maxPushes := cfg.MaxPushes
 	if maxPushes <= 0 {
 		maxPushes = DefaultPPRMaxPushes
@@ -450,27 +152,8 @@ func pushPPRInto(
 
 	slots := scratch.slots
 	touched := scratch.touchedSlots[:0]
-	mask := uint32(len(slots) - 1)
-	shift := uint32(32 - bits.TrailingZeros(uint(len(slots))))
-	growLimit := len(slots) >> 1
-
-	queue := scratch.queue
-	qMask := uint32(len(queue) - 1)
-	var qHead, qTail, qCount uint32
-
-	enqueue := func(idx uint32) {
-		if slots[idx].degFlags&pprFlagQueued != 0 {
-			return
-		}
-		if qCount == uint32(len(queue)) {
-			queue, qMask, qHead, qTail = growPushPPRQueue(queue, qHead, qCount)
-			scratch.queue = queue
-		}
-		slots[idx].degFlags |= pprFlagQueued
-		queue[qTail] = idx
-		qTail = (qTail + 1) & qMask
-		qCount++
-	}
+	probe := newPushProbe(len(slots))
+	fifo := pushFIFO{mask: uint32(len(scratch.queue) - 1)}
 
 	// Insert unique valid seeds (recorded in touched[0..numSeeds-1]).
 	var numSeeds uint64
@@ -478,30 +161,17 @@ func pushPPRInto(
 		if s >= n {
 			continue
 		}
-		key := s + 1
-		h := ((s ^ (s >> 16)) * 0x7feb352d) >> shift
-		for {
-			curKey := slots[h].nodePlusOne
-			if curKey == 0 {
-				if len(touched) >= growLimit {
-					slots, touched, shift, _ = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, InvalidNodeID)
-					mask = uint32(len(slots) - 1)
-					growLimit = len(slots) >> 1
-					h = ((s ^ (s >> 16)) * 0x7feb352d) >> shift
-					for slots[h].nodePlusOne != 0 {
-						h = (h + 1) & mask
-					}
-				}
-				slots[h] = pushPPRSlot{nodePlusOne: key, degFlags: pprFlagSeed}
-				touched = append(touched, h)
-				numSeeds++
-				break
-			}
-			if curKey == key {
-				break
-			}
-			h = (h + 1) & mask
+		h := probe.find(slots, s)
+		if slots[h].nodePlusOne != 0 {
+			continue
 		}
+		if len(touched) >= probe.limit {
+			slots, touched, probe, _ = growPushPPRSlots(slots, touched, scratch.queue, fifo, InvalidNodeID)
+			h = probe.find(slots, s)
+		}
+		slots[h] = pushPPRSlot{nodePlusOne: s + 1, degFlags: pprFlagSeed}
+		touched = append(touched, h)
+		numSeeds++
 	}
 	if numSeeds == 0 {
 		scratch.slots = slots
@@ -521,8 +191,8 @@ func pushPPRInto(
 		}
 		si := touched[i]
 		slots[si].r = uint32(m)
-		if uint32(m) >= eps32 {
-			enqueue(si)
+		if m >= eps {
+			fifo.enqueue(scratch, slots, si)
 		}
 	}
 
@@ -543,458 +213,16 @@ func pushPPRInto(
 		baseNodeCount = base.header.NodeCount
 	}
 
-	// Dedicated 8-wide MLP-prefetched fast path for pure sealed CSR single-direction
-	// (DirOut or DirIn) without EdgeFilter or hub-substitution hooks.
-	// Peeking up to 8 queued FIFO items to issue parallel outOffsets and outEdges
-	// loads hides DRAM latency on multi-million-node graphs while executing every
-	// push in bit-for-bit identical FIFO order.
 	if delta == nil && filterZero && !hasHubHook && (dir == DirOut || dir == DirIn) && base != nil {
-		var csrOffsets []uint64
-		var csrEdges []CSREdge
-		if dir == DirOut {
-			csrOffsets = outOffsets
-			csrEdges = outEdges
-		} else {
-			csrOffsets = inOffsets
-			csrEdges = inEdges
+		offsets, edges := outOffsets, outEdges
+		if dir == DirIn {
+			offsets, edges = inOffsets, inEdges
 		}
-		hasCSR := len(csrOffsets) > 0
-		const batchCap = 8
-		var bStart [batchCap]uint64
-		var bEnd [batchCap]uint64
-		var bFirst [batchCap]CSREdge
-		var bNeed [batchCap]bool
-		var wTargets [8]uint32
-		var wWeights [8]uint32
-
-		for qCount > 0 && pushes < maxPushes {
-			batch := int(qCount)
-			if batch > batchCap {
-				batch = batchCap
-			}
-			// Phase 1: issue parallel CSR offset loads for next batch FIFO items.
-			if hasCSR {
-				for k := range batch {
-					bNeed[k] = false
-					si := queue[(qHead+uint32(k))&qMask]
-					slk := &slots[si]
-					ru := uint64(slk.r)
-					u := slk.nodePlusOne - 1
-					if ru >= eps && u < baseNodeCount {
-						s := csrOffsets[u]
-						e := csrOffsets[u+1]
-						bStart[k] = s
-						bEnd[k] = e
-						deg := e - s
-						isSeedUnpushed := (slk.degFlags&pprFlagSeed) != 0 && (slk.degFlags&pprFlagPushed) == 0
-						if deg > 0 && (isSeedUnpushed || maxHubDeg == 0 || deg <= maxHubDeg) {
-							if isSeedUnpushed || ru >= deg*eps {
-								bNeed[k] = true
-							}
-						}
-					} else if u < baseNodeCount {
-						bStart[k] = csrOffsets[u]
-						bEnd[k] = csrOffsets[u+1]
-					} else {
-						bStart[k] = 0
-						bEnd[k] = 0
-					}
-				}
-				// Phase 2: issue parallel first-edge loads ONLY for nodes likely to push.
-				for k := range batch {
-					if bNeed[k] {
-						bFirst[k] = csrEdges[bStart[k]]
-					}
-				}
-			} else {
-				for k := range batch {
-					bNeed[k] = false
-					bStart[k] = 0
-					bEnd[k] = 0
-				}
-			}
-
-			// Phase 3: process each item in exact FIFO order.
-			for k := 0; k < batch && pushes < maxPushes; k++ {
-				uIdx := queue[qHead]
-				qHead = (qHead + 1) & qMask
-				qCount--
-
-				sl := &slots[uIdx]
-				df := sl.degFlags &^ pprFlagQueued
-				sl.degFlags = df
-				ru := uint64(sl.r)
-				if ru < eps {
-					continue
-				}
-				isSeedUnpushed := (df&pprFlagSeed) != 0 && (df&pprFlagPushed) == 0
-				start := bStart[k]
-				end := bEnd[k]
-				edges := csrEdges[start:end]
-
-				if typeWeights == nil {
-					deg := end - start
-					if deg <= pprMaxDegStor {
-						df = (df &^ pprDegMask) | (uint32(deg) + 1)
-						sl.degFlags = df
-					}
-					if deg == 0 {
-						sl.p += uint32(ru)
-						sl.r = 0
-						sl.degFlags = df | pprFlagPushed
-						danglingAbsorbed += ru
-						pushes++
-						continue
-					}
-					if !isSeedUnpushed && maxHubDeg > 0 && deg > maxHubDeg {
-						stay := (ru * alpha) >> pprShift
-						if stay == 0 {
-							stay = 1
-						}
-						sl.p += uint32(stay)
-						sl.r = 0
-						sl.degFlags = df | pprFlagPushed | pprFlagHub
-						hubMass += ru
-						lost += ru - stay
-						pushes++
-						continue
-					}
-					if !isSeedUnpushed && ru < deg*eps {
-						continue
-					}
-					stay := (ru * alpha) >> pprShift
-					if stay == 0 {
-						stay = 1
-					}
-					rem := ru - stay
-					q := rem / deg
-					if q == 0 {
-						if rem == 0 {
-							sl.p += uint32(stay)
-							sl.r = 0
-							sl.degFlags = df | pprFlagPushed
-							pushes++
-						}
-						continue
-					}
-					q32 := uint32(q)
-					leftover := rem - q*deg
-					sl.p += uint32(stay)
-					sl.r = uint32(leftover)
-					sl.degFlags = df | pprFlagPushed
-					pushes++
-
-					var selfHit bool
-					for i := range edges {
-						var v uint32
-						if i == 0 && bNeed[k] {
-							v = bFirst[k].Target
-						} else {
-							v = edges[i].Target
-						}
-						if v >= n {
-							slots[uIdx].r += q32
-							continue
-						}
-						vKey := v + 1
-						h := (((v ^ (v >> 16)) * 0x7feb352d) >> shift) & mask
-						for {
-							ck := slots[h].nodePlusOne
-							if ck == 0 {
-								if len(touched) >= growLimit {
-									slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
-									mask = uint32(len(slots) - 1)
-									growLimit = len(slots) >> 1
-									h = (((v ^ (v >> 16)) * 0x7feb352d) >> shift) & mask
-									for slots[h].nodePlusOne != 0 {
-										h = (h + 1) & mask
-									}
-								}
-								slots[h] = pushPPRSlot{nodePlusOne: vKey, r: q32}
-								touched = append(touched, h)
-								touches++
-								if q32 >= eps32 {
-									enqueue(h)
-								}
-								break
-							}
-							if ck == vKey {
-								vsl := &slots[h]
-								nr := vsl.r + q32
-								vsl.r = nr
-								touches++
-								if h == uIdx {
-									selfHit = true
-								} else if nr >= eps32 && vsl.degFlags&pprFlagQueued == 0 {
-									vdf := vsl.degFlags
-									if vdf&pprFlagHub != 0 {
-										enqueue(h)
-									} else if vd1 := vdf & pprDegMask; vd1 == 0 {
-										enqueue(h)
-									} else {
-										vd := uint64(vd1 - 1)
-										if vd == 0 || (maxHubDeg > 0 && vd > maxHubDeg) || uint64(nr) >= vd*eps {
-											enqueue(h)
-										}
-									}
-								}
-								break
-							}
-							h = (h + 1) & mask
-						}
-					}
-					if selfHit {
-						vsl := &slots[uIdx]
-						if nr := uint64(vsl.r); nr >= eps && vsl.degFlags&pprFlagQueued == 0 {
-							if (maxHubDeg > 0 && deg > maxHubDeg) || nr >= deg*eps {
-								enqueue(uIdx)
-							}
-						}
-					}
-					continue
-				}
-
-				// Sealed single-direction weighted fast path.
-				var deg, totalW, maxW uint64
-				var minW uint64 = ^uint64(0)
-				small := len(edges) <= len(wTargets)
-				for i := range edges {
-					var e CSREdge
-					if i == 0 && bNeed[k] {
-						e = bFirst[k]
-					} else {
-						e = edges[i]
-					}
-					w32 := typeWeights[e.Type]
-					if w32 > 0 {
-						if small {
-							wTargets[deg] = e.Target
-							wWeights[deg] = w32
-						}
-						w := uint64(w32)
-						deg++
-						totalW += w
-						if w > maxW {
-							maxW = w
-						}
-						if w < minW {
-							minW = w
-						}
-					}
-				}
-				if deg <= pprMaxDegStor {
-					df = (df &^ pprDegMask) | (uint32(deg) + 1)
-					sl.degFlags = df
-				}
-				if deg == 0 || totalW == 0 {
-					sl.p += uint32(ru)
-					sl.r = 0
-					sl.degFlags = df | pprFlagPushed
-					danglingAbsorbed += ru
-					pushes++
-					continue
-				}
-				if !isSeedUnpushed && maxHubDeg > 0 && deg > maxHubDeg {
-					stay := (ru * alpha) >> pprShift
-					if stay == 0 {
-						stay = 1
-					}
-					sl.p += uint32(stay)
-					sl.r = 0
-					sl.degFlags = df | pprFlagPushed | pprFlagHub
-					hubMass += ru
-					lost += ru - stay
-					pushes++
-					continue
-				}
-				if !isSeedUnpushed && ru < deg*eps {
-					continue
-				}
-				stay := (ru * alpha) >> pprShift
-				if stay == 0 {
-					stay = 1
-				}
-				rem := ru - stay
-				if rem == 0 {
-					sl.p += uint32(stay)
-					sl.r = 0
-					sl.degFlags = df | pprFlagPushed
-					pushes++
-					continue
-				}
-				if (rem*maxW)/totalW == 0 {
-					continue
-				}
-				sl.p += uint32(stay)
-				sl.r = 0
-				sl.degFlags = df | pprFlagPushed
-				pushes++
-
-				uniformW := minW == maxW
-				var uniformShare uint64
-				if uniformW {
-					uniformShare = rem / deg
-				}
-				var distributed uint64
-				var selfHit bool
-				if small {
-					for i := uint64(0); i < deg; i++ {
-						var share uint64
-						if uniformW {
-							share = uniformShare
-						} else {
-							share = (rem * uint64(wWeights[i])) / totalW
-						}
-						if share == 0 {
-							continue
-						}
-						v := wTargets[i]
-						if v >= n {
-							continue
-						}
-						distributed += share
-						sh32 := uint32(share)
-						vKey := v + 1
-						h := (((v ^ (v >> 16)) * 0x7feb352d) >> shift) & mask
-						for {
-							ck := slots[h].nodePlusOne
-							if ck == 0 {
-								if len(touched) >= growLimit {
-									slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
-									mask = uint32(len(slots) - 1)
-									growLimit = len(slots) >> 1
-									h = (((v ^ (v >> 16)) * 0x7feb352d) >> shift) & mask
-									for slots[h].nodePlusOne != 0 {
-										h = (h + 1) & mask
-									}
-								}
-								slots[h] = pushPPRSlot{nodePlusOne: vKey, r: sh32}
-								touched = append(touched, h)
-								touches++
-								if sh32 >= eps32 {
-									enqueue(h)
-								}
-								break
-							}
-							if ck == vKey {
-								vsl := &slots[h]
-								nr := vsl.r + sh32
-								vsl.r = nr
-								touches++
-								if h == uIdx {
-									selfHit = true
-								} else if nr >= eps32 && vsl.degFlags&pprFlagQueued == 0 {
-									vdf := vsl.degFlags
-									if vdf&pprFlagHub != 0 {
-										enqueue(h)
-									} else if vd1 := vdf & pprDegMask; vd1 == 0 {
-										enqueue(h)
-									} else {
-										vd := uint64(vd1 - 1)
-										if vd == 0 || (maxHubDeg > 0 && vd > maxHubDeg) || uint64(nr) >= vd*eps {
-											enqueue(h)
-										}
-									}
-								}
-								break
-							}
-							h = (h + 1) & mask
-						}
-					}
-				} else {
-					for i := range edges {
-						var e CSREdge
-						if i == 0 && bNeed[k] {
-							e = bFirst[k]
-						} else {
-							e = edges[i]
-						}
-						w := uint64(typeWeights[e.Type])
-						if w == 0 {
-							continue
-						}
-						var share uint64
-						if uniformW {
-							share = uniformShare
-						} else {
-							share = (rem * w) / totalW
-						}
-						if share == 0 {
-							continue
-						}
-						v := e.Target
-						if v >= n {
-							continue
-						}
-						distributed += share
-						sh32 := uint32(share)
-						vKey := v + 1
-						h := (((v ^ (v >> 16)) * 0x7feb352d) >> shift) & mask
-						for {
-							ck := slots[h].nodePlusOne
-							if ck == 0 {
-								if len(touched) >= growLimit {
-									slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
-									mask = uint32(len(slots) - 1)
-									growLimit = len(slots) >> 1
-									h = (((v ^ (v >> 16)) * 0x7feb352d) >> shift) & mask
-									for slots[h].nodePlusOne != 0 {
-										h = (h + 1) & mask
-									}
-								}
-								slots[h] = pushPPRSlot{nodePlusOne: vKey, r: sh32}
-								touched = append(touched, h)
-								touches++
-								if sh32 >= eps32 {
-									enqueue(h)
-								}
-								break
-							}
-							if ck == vKey {
-								vsl := &slots[h]
-								nr := vsl.r + sh32
-								vsl.r = nr
-								touches++
-								if h == uIdx {
-									selfHit = true
-								} else if nr >= eps32 && vsl.degFlags&pprFlagQueued == 0 {
-									vdf := vsl.degFlags
-									if vdf&pprFlagHub != 0 {
-										enqueue(h)
-									} else if vd1 := vdf & pprDegMask; vd1 == 0 {
-										enqueue(h)
-									} else {
-										vd := uint64(vd1 - 1)
-										if vd == 0 || (maxHubDeg > 0 && vd > maxHubDeg) || uint64(nr) >= vd*eps {
-											enqueue(h)
-										}
-									}
-								}
-								break
-							}
-							h = (h + 1) & mask
-						}
-					}
-				}
-				if leftover := rem - distributed; leftover > 0 {
-					slots[uIdx].r += uint32(leftover)
-				}
-				if selfHit {
-					vsl := &slots[uIdx]
-					if nr := uint64(vsl.r); nr >= eps && vsl.degFlags&pprFlagQueued == 0 {
-						if (maxHubDeg > 0 && deg > maxHubDeg) || nr >= deg*eps {
-							enqueue(uIdx)
-						}
-					}
-				}
-			}
-		}
+		return scratch.pushCSR(offsets, edges, baseNodeCount, n, slots, touched, probe, fifo, alpha, eps, maxPushes, &cfg, dst)
 	}
 
-	for qCount > 0 && pushes < maxPushes {
-		uIdx := queue[qHead]
-		qHead = (qHead + 1) & qMask
-		qCount--
+	for fifo.count > 0 && pushes < maxPushes {
+		uIdx := fifo.pop(scratch.queue)
 
 		sl := &slots[uIdx]
 		df := sl.degFlags &^ pprFlagQueued
@@ -1040,30 +268,16 @@ func pushPPRInto(
 						break
 					}
 					v := hv.Node
-					vKey := v + 1
-					h := ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-					for {
-						ck := slots[h].nodePlusOne
-						if ck == 0 {
-							if len(touched) >= growLimit {
-								slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
-								mask = uint32(len(slots) - 1)
-								growLimit = len(slots) >> 1
-								h = ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-								for slots[h].nodePlusOne != 0 {
-									h = (h + 1) & mask
-								}
-							}
-							slots[h] = pushPPRSlot{nodePlusOne: vKey, p: uint32(add)}
-							touched = append(touched, h)
-							break
+					h := probe.find(slots, v)
+					if slots[h].nodePlusOne == 0 {
+						if len(touched) >= probe.limit {
+							slots, touched, probe, uIdx = growPushPPRSlots(slots, touched, scratch.queue, fifo, uIdx)
+							h = probe.find(slots, v)
 						}
-						if ck == vKey {
-							slots[h].p += uint32(add)
-							break
-						}
-						h = (h + 1) & mask
+						slots[h] = pushPPRSlot{nodePlusOne: v + 1}
+						touched = append(touched, h)
 					}
+					slots[h].p += uint32(add)
 					applied += add
 					touches++
 				}
@@ -1172,58 +386,28 @@ func pushPPRInto(
 						slots[uIdx].r += q32
 						continue
 					}
-					vKey := v + 1
-					h := ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-					for {
-						ck := slots[h].nodePlusOne
-						if ck == 0 {
-							if len(touched) >= growLimit {
-								slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
-								mask = uint32(len(slots) - 1)
-								growLimit = len(slots) >> 1
-								h = ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-								for slots[h].nodePlusOne != 0 {
-									h = (h + 1) & mask
-								}
-							}
-							slots[h] = pushPPRSlot{nodePlusOne: vKey, r: q32}
-							touched = append(touched, h)
-							touches++
-							if q32 >= eps32 {
-								enqueue(h)
-							}
-							break
+					h := probe.find(slots, v)
+					if slots[h].nodePlusOne == 0 {
+						if len(touched) >= probe.limit {
+							slots, touched, probe, uIdx = growPushPPRSlots(slots, touched, scratch.queue, fifo, uIdx)
+							h = probe.find(slots, v)
 						}
-						if ck == vKey {
-							vsl := &slots[h]
-							nr := vsl.r + q32
-							vsl.r = nr
-							touches++
-							if h == uIdx {
-								selfHit = true
-							} else if nr >= eps32 && vsl.degFlags&pprFlagQueued == 0 {
-								vdf := vsl.degFlags
-								if vdf&pprFlagHub != 0 {
-									enqueue(h)
-								} else if vd1 := vdf & pprDegMask; vd1 == 0 {
-									enqueue(h)
-								} else {
-									vd := uint64(vd1 - 1)
-									if vd == 0 || (maxHubDeg > 0 && vd > maxHubDeg) || uint64(nr) >= vd*eps {
-										enqueue(h)
-									}
-								}
-							}
-							break
-						}
-						h = (h + 1) & mask
+						slots[h] = pushPPRSlot{nodePlusOne: v + 1}
+						touched = append(touched, h)
+					}
+					slots[h].r += q32
+					touches++
+					if h == uIdx {
+						selfHit = true
+					} else if slots[h].ready(eps, maxHubDeg) {
+						fifo.enqueue(scratch, slots, h)
 					}
 				}
 				if selfHit {
 					vsl := &slots[uIdx]
 					if nr := uint64(vsl.r); nr >= eps && vsl.degFlags&pprFlagQueued == 0 {
 						if deg == 0 || (maxHubDeg > 0 && deg > maxHubDeg) || nr >= deg*eps {
-							enqueue(uIdx)
+							fifo.enqueue(scratch, slots, uIdx)
 						}
 					}
 				}
@@ -1308,51 +492,21 @@ func pushPPRInto(
 				}
 				distributed += share
 				sh32 := uint32(share)
-				vKey := v + 1
-				h := ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-				for {
-					ck := slots[h].nodePlusOne
-					if ck == 0 {
-						if len(touched) >= growLimit {
-							slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
-							mask = uint32(len(slots) - 1)
-							growLimit = len(slots) >> 1
-							h = ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-							for slots[h].nodePlusOne != 0 {
-								h = (h + 1) & mask
-							}
-						}
-						slots[h] = pushPPRSlot{nodePlusOne: vKey, r: sh32}
-						touched = append(touched, h)
-						touches++
-						if sh32 >= eps32 {
-							enqueue(h)
-						}
-						break
+				h := probe.find(slots, v)
+				if slots[h].nodePlusOne == 0 {
+					if len(touched) >= probe.limit {
+						slots, touched, probe, uIdx = growPushPPRSlots(slots, touched, scratch.queue, fifo, uIdx)
+						h = probe.find(slots, v)
 					}
-					if ck == vKey {
-						vsl := &slots[h]
-						nr := vsl.r + sh32
-						vsl.r = nr
-						touches++
-						if h == uIdx {
-							selfHit = true
-						} else if nr >= eps32 && vsl.degFlags&pprFlagQueued == 0 {
-							vdf := vsl.degFlags
-							if vdf&pprFlagHub != 0 {
-								enqueue(h)
-							} else if vd1 := vdf & pprDegMask; vd1 == 0 {
-								enqueue(h)
-							} else {
-								vd := uint64(vd1 - 1)
-								if vd == 0 || (maxHubDeg > 0 && vd > maxHubDeg) || uint64(nr) >= vd*eps {
-									enqueue(h)
-								}
-							}
-						}
-						break
-					}
-					h = (h + 1) & mask
+					slots[h] = pushPPRSlot{nodePlusOne: v + 1}
+					touched = append(touched, h)
+				}
+				slots[h].r += sh32
+				touches++
+				if h == uIdx {
+					selfHit = true
+				} else if slots[h].ready(eps, maxHubDeg) {
+					fifo.enqueue(scratch, slots, h)
 				}
 			}
 			if leftover := rem - distributed; leftover > 0 {
@@ -1362,7 +516,7 @@ func pushPPRInto(
 				vsl := &slots[uIdx]
 				if nr := uint64(vsl.r); nr >= eps && vsl.degFlags&pprFlagQueued == 0 {
 					if deg == 0 || (maxHubDeg > 0 && deg > maxHubDeg) || nr >= deg*eps {
-						enqueue(uIdx)
+						fifo.enqueue(scratch, slots, uIdx)
 					}
 				}
 			}
@@ -1533,51 +687,21 @@ func pushPPRInto(
 				}
 				distributed += share
 				sh32 := uint32(share)
-				vKey := v + 1
-				h := ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-				for {
-					ck := slots[h].nodePlusOne
-					if ck == 0 {
-						if len(touched) >= growLimit {
-							slots, touched, shift, uIdx = growPushPPRSlots(slots, touched, queue, qHead, qCount, qMask, uIdx)
-							mask = uint32(len(slots) - 1)
-							growLimit = len(slots) >> 1
-							h = ((v ^ (v >> 16)) * 0x7feb352d) >> shift
-							for slots[h].nodePlusOne != 0 {
-								h = (h + 1) & mask
-							}
-						}
-						slots[h] = pushPPRSlot{nodePlusOne: vKey, r: sh32}
-						touched = append(touched, h)
-						touches++
-						if sh32 >= eps32 {
-							enqueue(h)
-						}
-						break
+				h := probe.find(slots, v)
+				if slots[h].nodePlusOne == 0 {
+					if len(touched) >= probe.limit {
+						slots, touched, probe, uIdx = growPushPPRSlots(slots, touched, scratch.queue, fifo, uIdx)
+						h = probe.find(slots, v)
 					}
-					if ck == vKey {
-						vsl := &slots[h]
-						nr := vsl.r + sh32
-						vsl.r = nr
-						touches++
-						if h == uIdx {
-							selfHit = true
-						} else if nr >= eps32 && vsl.degFlags&pprFlagQueued == 0 {
-							vdf := vsl.degFlags
-							if vdf&pprFlagHub != 0 {
-								enqueue(h)
-							} else if vd1 := vdf & pprDegMask; vd1 == 0 {
-								enqueue(h)
-							} else {
-								vd := uint64(vd1 - 1)
-								if vd == 0 || (maxHubDeg > 0 && vd > maxHubDeg) || uint64(nr) >= vd*eps {
-									enqueue(h)
-								}
-							}
-						}
-						break
-					}
-					h = (h + 1) & mask
+					slots[h] = pushPPRSlot{nodePlusOne: v + 1}
+					touched = append(touched, h)
+				}
+				slots[h].r += sh32
+				touches++
+				if h == uIdx {
+					selfHit = true
+				} else if slots[h].ready(eps, maxHubDeg) {
+					fifo.enqueue(scratch, slots, h)
 				}
 			}
 			if cursor == 0 {
@@ -1591,68 +715,16 @@ func pushPPRInto(
 			vsl := &slots[uIdx]
 			if nr := uint64(vsl.r); nr >= eps && vsl.degFlags&pprFlagQueued == 0 {
 				if deg == 0 || (maxHubDeg > 0 && deg > maxHubDeg) || nr >= deg*eps {
-					enqueue(uIdx)
+					fifo.enqueue(scratch, slots, uIdx)
 				}
 			}
 		}
 	}
 
-	// Collect exact Q30 mass accounting, rank touched scores, and reset ONLY
-	// touched slots in a single O(touched) pass!
-	var massP, massR uint64
-	topK := cfg.TopK
-	scores := scratch.scores[:0]
-	touchedCount := len(touched)
-
-	if topK > 0 {
-		for _, si := range touched {
-			sl := slots[si]
-			slots[si] = pushPPRSlot{}
-			pu := uint64(sl.p)
-			massP += pu
-			massR += uint64(sl.r)
-			if pu == 0 {
-				continue
-			}
-			cand := PPRScore{Node: sl.nodePlusOne - 1, Score: pu}
-			if len(scores) < topK {
-				scores = append(scores, cand)
-				pprMinHeapSiftUp(scores, len(scores)-1)
-			} else if pprScoreBetter(cand, scores[0]) {
-				scores[0] = cand
-				pprMinHeapSiftDown(scores, 0)
-			}
-		}
-		slices.SortFunc(scores, pprCompareDesc)
-	} else {
-		for _, si := range touched {
-			sl := slots[si]
-			slots[si] = pushPPRSlot{}
-			pu := uint64(sl.p)
-			massP += pu
-			massR += uint64(sl.r)
-			if pu > 0 {
-				scores = append(scores, PPRScore{Node: sl.nodePlusOne - 1, Score: pu})
-			}
-		}
-		slices.SortFunc(scores, pprCompareDesc)
-	}
-
-	dst = append(dst, scores...)
-	scratch.slots = slots
-	scratch.touchedSlots = touched[:0]
-	scratch.scores = scores[:0]
-	scratch.lastStats = PPRStats{
-		Pushes:           pushes,
-		Touched:          touchedCount,
-		Touches:          touches,
-		DanglingAbsorbed: danglingAbsorbed,
-		HubMass:          hubMass,
-		Lost:             lost,
-		MassP:            massP,
-		MassR:            massR,
-	}
-	return dst
+	return scratch.finishPush(slots, touched, dst, cfg.TopK, PPRStats{
+		Pushes: pushes, Touches: touches, DanglingAbsorbed: danglingAbsorbed,
+		HubMass: hubMass, Lost: lost,
+	})
 }
 
 func appendPushPPREdges(

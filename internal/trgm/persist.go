@@ -10,10 +10,11 @@ import (
 	"io"
 	"math/bits"
 	"os"
-	"path/filepath"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/idxutil"
+	"github.com/thesyncim/vibedb/internal/idxutil/indexfile"
 	"github.com/thesyncim/vibedb/internal/indexio"
 )
 
@@ -90,62 +91,8 @@ func (cr *countingCRCReader) readUvarint32() (uint32, error) {
 // Save atomically persists the TrigramIndex to path in the compact, CRC32C-verified
 // .vtrgm binary format (temp file -> chmod 0600 -> fsync -> close -> atomic rename -> dir fsync).
 func (idx *TrigramIndex) Save(path string) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".vtrgm-*.tmp")
-	if err != nil {
-		return fmt.Errorf("trgm: create temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("trgm: chmod temp file: %w", err)
-	}
-
-	bw := bufio.NewWriterSize(tmp, vtrgmIOBufSize)
-	if _, err := idx.WriteTo(bw); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := bw.Flush(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("trgm: flush temp file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("trgm: fsync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("trgm: close temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("trgm: atomic rename: %w", err)
-	}
-	cleanup = false
-
-	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("trgm: fsync dir: %w", err)
-	}
-	return nil
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	syncErr := d.Sync()
-	closeErr := d.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
+	format := indexfile.Format{Name: "trgm", TempPattern: ".vtrgm-*.tmp", BufferSize: vtrgmIOBufSize, FileLabel: "temp file", DirLabel: "dir"}
+	return format.Save(path, idx.WriteTo)
 }
 
 // WriteTo serializes the TrigramIndex in canonical .vtrgm format to w.
@@ -555,16 +502,15 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 	}
 
 	// Build docToSlot table for live docs and verify no duplicate live DocIDs.
-	docToSlot := newU64Map(int(liveCount))
+	docToSlot := idxutil.NewFlatMap(int(liveCount))
 	for s := uint32(0); s < slotCount; s++ {
 		if deletedCount > 0 && (deleted[s>>6]>>(s&63))&1 != 0 {
 			continue
 		}
 		id := slotToDoc[s]
-		if _, dup := docToSlot.get(id); dup {
+		if _, dup := docToSlot.Set(id, s); dup {
 			return nil, fmt.Errorf("%w: duplicate live docID %d", ErrCorruptFile, id)
 		}
-		docToSlot.set(id, s)
 	}
 
 	// Section 3: slotTrgmLen.
@@ -586,7 +532,7 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 	// Section 4: dictionary + block directory.
 	blockArena := make([]bp128Block, blockCount)
 	postings := make([]postingList, dictCount)
-	dict := newU32Map(int(dictCount))
+	dict := idxutil.NewTermMap(int(dictCount))
 
 	type tailRange struct {
 		start uint64
@@ -693,7 +639,7 @@ func readVTRGM(r io.Reader, expectedSize int64, strictVerify bool) (*TrigramInde
 			tailCursor += uint64(tl)
 		}
 
-		dict.set(key, i)
+		dict.Set(key, i)
 		postings[i] = postingList{
 			trigram:   key,
 			totalDocs: totalDocs,

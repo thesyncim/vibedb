@@ -2,6 +2,8 @@ package hnsw
 
 import (
 	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibedb/internal/idxutil"
+	"github.com/thesyncim/vibedb/internal/idxutil/sealed"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -124,7 +126,7 @@ func (idx *Index) ResolveOrdinal(docID uint64) (uint32, bool) {
 		return 0, false
 	}
 	idx.mu.RLock()
-	ord, ok := idx.idToNode.get(docID)
+	ord, ok := idx.idToNode.Get(docID)
 	idx.mu.RUnlock()
 	return ord, ok
 }
@@ -153,63 +155,8 @@ func (idx *Index) ScoreExactOrdinalsBatchWithScratch(
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	s := scratch
-	if idx.cfg.Metric == MetricCosine {
-		if s == nil {
-			s = idx.acquireScratch(0)
-			defer idx.releaseScratch(s)
-		} else {
-			s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
-		}
-	}
-	qf, sumQ := idx.prepareExactQueryLocked(query, s)
-	idx.scoreExactOrdinalsLocked(qf, sumQ, ordinals, outDists, outFound)
+	idx.scoreOrdinals(query, ordinals, scratch, outDists, outFound)
 	return nil
-}
-
-func (idx *Index) prepareExactQueryLocked(query []float32, s *SearchScratch) (qf []float32, sumQ float32) {
-	qf = query
-	if idx.cfg.Metric == MetricCosine {
-		normalizeL2Into(query, s.queryF32[:idx.dim])
-		qf = s.queryF32[:idx.dim]
-	}
-	if !idx.store.keepF32 && idx.cfg.Metric != MetricL2 {
-		var s64 float64
-		for _, v := range qf {
-			s64 += float64(v)
-		}
-		sumQ = float32(s64)
-	}
-	return qf, sumQ
-}
-
-func (idx *Index) scoreExactOrdinalsLocked(
-	qf []float32,
-	sumQ float32,
-	ordinals []uint32,
-	outDists []float32,
-	outFound []bool,
-) {
-	count := uint32(idx.store.count)
-	hasDeleted := idx.deletedCount > 0
-	deleted := idx.deleted
-	for i, ord := range ordinals {
-		if ord >= count || (hasDeleted && (deleted[ord>>6]&(uint64(1)<<(ord&63))) != 0) {
-			outFound[i] = false
-			outDists[i] = 0
-			continue
-		}
-		outFound[i] = true
-		var raw float32
-		if idx.store.keepF32 {
-			raw = idx.store.distQueryF32(qf, ord)
-		} else if idx.cfg.Quantization == QuantSQ4 {
-			raw = idx.store.distQuerySQ4Asymmetric(qf, sumQ, ord)
-		} else {
-			raw = idx.store.distQuerySQ8Asymmetric(qf, sumQ, ord)
-		}
-		outDists[i] = idx.store.finalizeDistance(raw)
-	}
 }
 
 // SearchFilterSetInto runs 2-band filtered search over dense ordinals in fs:
@@ -248,82 +195,12 @@ func (idx *Index) SearchFilterSetWithOptionsInto(
 	if err := validateVector(query, idx.dim); err != nil {
 		return nil, err
 	}
-	dst = dst[:0]
-	if fs == nil {
-		return idx.searchFilteredCore(query, k, ef, nil, filter, scratch, false, dst)
+	if fs != nil && fs.Popcount() == 0 {
+		return dst[:0], nil
 	}
-	if fs.Popcount() == 0 {
-		return dst, nil
-	}
-
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-
-	live := idx.store.count - idx.deletedCount
-	if live <= 0 || idx.entryPoint < 0 {
-		return dst, nil
-	}
-
-	pop := fs.Popcount()
-	useExact := shouldUseExactScan(pop, live, opts)
-
-	s := scratch
-	if s == nil {
-		initNodes := 0
-		if !useExact {
-			initNodes = idx.store.count
-		}
-		s = idx.acquireScratch(initNodes)
-		defer idx.releaseScratch(s)
-	} else {
-		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
-	}
-
-	if !useExact {
-		effEf := effectiveFilteredEf(ef, idx.cfg.EfSearch, k, pop, live)
-		top, outN := idx.runSearchCoreLocked(query, k, effEf, fs, filter, false, s)
-		if filter == nil && outN < k && opts.ExactScanThreshold >= 0 && pop <= exactScanSelectivityCap && pop > outN {
-			useExact = true
-		} else {
-			if outN == 0 {
-				return dst, nil
-			}
-			if cap(dst) < outN {
-				dst = make([]SearchResult, outN)
-			} else {
-				dst = dst[:outN]
-			}
-			docIDs := idx.docIDs
-			for i := 0; i < outN; i++ {
-				dst[i] = SearchResult{
-					ID:       docIDs[top[i].id],
-					Distance: idx.store.finalizeDistance(top[i].dist),
-				}
-			}
-			sortResults(dst)
-			return dst, nil
-		}
-	}
-
-	outN := idx.exactScanFilterSetLocked(query, k, fs, filter, s)
-	if outN == 0 {
-		return dst, nil
-	}
-	if cap(dst) < outN {
-		dst = make([]SearchResult, outN)
-	} else {
-		dst = dst[:outN]
-	}
-	docIDs := idx.docIDs
-	for i := outN - 1; i >= 0; i-- {
-		c := s.results.pop()
-		dst[i] = SearchResult{
-			ID:       docIDs[c.id],
-			Distance: c.dist, // already finalized by scoreExactOrdinalsLocked
-		}
-	}
-	sortResults(dst)
-	return dst, nil
+	return idx.searchDocs(query, k, ef, idx.docIDs, fs, filter, opts, false, scratch, dst), nil
 }
 
 // SearchFilterSetOrdinalsInto runs 2-band filtered search returning dense
@@ -354,82 +231,17 @@ func (idx *Index) SearchFilterSetOrdinalsWithOptionsInto(
 	if err := validateVector(query, idx.dim); err != nil {
 		return nil, err
 	}
-	dst = dst[:0]
 	if fs != nil && fs.Popcount() == 0 {
-		return dst, nil
+		return dst[:0], nil
 	}
-
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-
-	live := idx.store.count - idx.deletedCount
-	if live <= 0 || idx.entryPoint < 0 {
-		return dst, nil
-	}
-
-	s := scratch
-	if s == nil {
-		s = idx.acquireScratch(idx.store.count)
-		defer idx.releaseScratch(s)
-	} else {
-		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
-	}
-
-	useExact := fs != nil && shouldUseExactScan(fs.Popcount(), live, opts)
-	if !useExact {
-		effEf := ef
-		if fs != nil {
-			effEf = effectiveFilteredEf(ef, idx.cfg.EfSearch, k, fs.Popcount(), live)
-		}
-		top, outN := idx.runSearchCoreLocked(query, k, effEf, fs, nil, false, s)
-		if fs != nil && outN < k && opts.ExactScanThreshold >= 0 && fs.Popcount() <= exactScanSelectivityCap && fs.Popcount() > outN {
-			useExact = true
-		} else {
-			if outN == 0 {
-				return dst, nil
-			}
-			if cap(dst) < outN {
-				dst = make([]OrdinalResult, outN)
-			} else {
-				dst = dst[:outN]
-			}
-			docIDs := idx.docIDs
-			for i := 0; i < outN; i++ {
-				dst[i] = OrdinalResult{
-					Ordinal:  top[i].id,
-					DocID:    docIDs[top[i].id],
-					Distance: idx.store.finalizeDistance(top[i].dist),
-				}
-			}
-			sortOrdinalResults(dst)
-			return dst, nil
-		}
-	}
-
-	outN := idx.exactScanFilterSetLocked(query, k, fs, nil, s)
-	if outN == 0 {
-		return dst, nil
-	}
-	if cap(dst) < outN {
-		dst = make([]OrdinalResult, outN)
-	} else {
-		dst = dst[:outN]
-	}
-	docIDs := idx.docIDs
-	for i := outN - 1; i >= 0; i-- {
-		c := s.results.pop()
-		dst[i] = OrdinalResult{
-			Ordinal:  c.id,
-			DocID:    docIDs[c.id],
-			Distance: c.dist,
-		}
-	}
-	sortOrdinalResults(dst)
-	return dst, nil
+	return idx.searchOrdinals(query, k, ef, idx.docIDs, fs, nil, opts, scratch, dst), nil
 }
 
-func (idx *Index) exactScanFilterSetLocked(
+func (idx *searchGraph) exactScanFilterSet(
 	query []float32,
+	docIDs []uint64,
 	k int,
 	fs *filterset.FilterSet,
 	filter func(docID uint64) bool,
@@ -440,19 +252,15 @@ func (idx *Index) exactScanFilterSetLocked(
 		s.results.reset()
 		return 0
 	}
-	batchCap := exactScanBatchSize
-	if pop := fs.Popcount(); pop < batchCap {
-		batchCap = pop
-	}
+	batchCap := min(exactScanBatchSize, fs.Popcount())
 	s.ensureExactBuffers(batchCap)
 
-	qf, sumQ := idx.prepareExactQueryLocked(query, s)
+	qf, sumQ := idx.prepareExactQuery(query, s)
 	res := &s.results
 	res.reset()
 
 	hasDeleted := idx.deletedCount > 0
 	deleted := idx.deleted
-	docIDs := idx.docIDs
 	ordsBuf := s.exactOrds[:batchCap]
 	distsBuf := s.exactDists[:batchCap]
 	foundBuf := s.exactFound[:batchCap]
@@ -479,7 +287,7 @@ func (idx *Index) exactScanFilterSetLocked(
 		if n == 0 {
 			break
 		}
-		idx.scoreExactOrdinalsLocked(qf, sumQ, ordsBuf[:n], distsBuf[:n], foundBuf[:n])
+		idx.scoreExactOrdinals(qf, sumQ, ordsBuf[:n], distsBuf[:n], foundBuf[:n])
 		for i := 0; i < n; i++ {
 			if !foundBuf[i] {
 				continue
@@ -504,37 +312,20 @@ func (idx *SealedIndexV2) WithOrdinalView(fn func(extIDs []uint64, deleted []uin
 	if fn == nil {
 		return nil
 	}
-	if !idx.pin() {
+	if idx == nil {
 		return storeio.ErrSealedClosed
 	}
-	defer idx.unpin()
-	var del []uint64
-	if idx.deletedCount > 0 {
-		del = idx.deleted
-	}
-	return fn(idx.ordinals.ExternalIDs(), del)
+	return sealed.WithOrdinalView(idx.container, &idx.ordinals, idx.deleted, idx.deletedCount, fn)
 }
 
 // OrdinalSnapshot returns defensive copies of the sealed index's dense
 // ordinal-to-external-ID table and tombstone bitset (nil when no tombstones
 // exist) while pinned, so callers never retain mmap-aliasing slices.
 func (idx *SealedIndexV2) OrdinalSnapshot() (extIDs []uint64, deleted []uint64) {
-	if !idx.pin() {
+	if idx == nil {
 		return nil, nil
 	}
-	defer idx.unpin()
-	n := idx.store.count
-	if n > 0 {
-		extIDs = make([]uint64, n)
-		for i := 0; i < n; i++ {
-			extIDs[i] = idx.ordinals.MustExternalID(uint32(i))
-		}
-	}
-	if idx.deletedCount > 0 && len(idx.deleted) > 0 {
-		deleted = make([]uint64, len(idx.deleted))
-		copy(deleted, idx.deleted)
-	}
-	return extIDs, deleted
+	return sealed.OrdinalSnapshot(idx.container, &idx.ordinals, idx.deleted, idx.deletedCount)
 }
 
 // ResolveOrdinal resolves an external uint64 docID to its live dense uint32
@@ -565,7 +356,7 @@ func (idx *SealedIndexV2) ResolveOrdinal(docID uint64) (uint32, bool) {
 	if m == nil {
 		return 0, false
 	}
-	return m.get(docID)
+	return m.Get(docID)
 }
 
 func (idx *SealedIndexV2) initIDModePinned() uint32 {
@@ -579,31 +370,13 @@ func (idx *SealedIndexV2) initIDModePinned() uint32 {
 		return 2
 	}
 	extIDs := idx.ordinals.ExternalIDs()
-	identity := true
-	for i, id := range extIDs {
-		if id != uint64(i) {
-			identity = false
-			break
-		}
-	}
-	if identity {
+	if idxutil.IdentityIDs(extIDs) {
 		idx.idMode.Store(1)
 		return 1
 	}
-	live := idx.store.count - idx.deletedCount
-	m := newU64ToU32Table(live)
-	hasDel := idx.deletedCount > 0
-	for u := 0; u < idx.store.count; u++ {
-		if hasDel && (idx.deleted[u>>6]&(uint64(1)<<(u&63))) != 0 {
-			continue
-		}
-		did := extIDs[u]
-		if _, dup := m.set(did, uint32(u)); dup {
-			idx.idMode.Store(2)
-			return 2
-		}
-	}
-	idx.idToOrd.Store(m)
+	// A duplicate leaves the reverse map unpublished. ResolveOrdinal then
+	// fails closed, while an explicit BuildDocIDLookup reports the duplicate.
+	idx.buildDocIDLookupLocked(extIDs)
 	idx.idMode.Store(2)
 	return 2
 }
@@ -641,70 +414,7 @@ func (idx *SealedIndexV2) SearchFilterSetWithOptionsInto(
 	if err := validateVector(query, idx.dim); err != nil {
 		return nil, err
 	}
-	dst = dst[:0]
-	live := idx.store.count - idx.deletedCount
-	if live <= 0 || idx.entryPoint < 0 || (fs != nil && fs.Popcount() == 0) {
-		return dst, nil
-	}
-
-	s := scratch
-	if s == nil {
-		s = idx.acquireScratch(idx.store.count)
-		defer idx.releaseScratch(s)
-	} else {
-		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
-	}
-
-	useExact := fs != nil && shouldUseExactScan(fs.Popcount(), live, opts)
-	if !useExact {
-		effEf := ef
-		if fs != nil {
-			effEf = effectiveFilteredEf(ef, idx.cfg.EfSearch, k, fs.Popcount(), live)
-		}
-		top, outN := idx.runSearchCore(query, k, effEf, fs, filter, nil, s)
-		if fs != nil && filter == nil && outN < k && opts.ExactScanThreshold >= 0 && fs.Popcount() <= exactScanSelectivityCap && fs.Popcount() > outN {
-			useExact = true
-		} else {
-			if outN == 0 {
-				return dst, nil
-			}
-			if cap(dst) < outN {
-				dst = make([]SearchResult, outN)
-			} else {
-				dst = dst[:outN]
-			}
-			for i := 0; i < outN; i++ {
-				dst[i] = SearchResult{
-					ID:       idx.ordinals.MustExternalID(top[i].id),
-					Distance: idx.store.finalizeDistance(top[i].dist),
-				}
-			}
-			sortResults(dst)
-			return dst, nil
-		}
-	}
-
-	outN, err := idx.exactScanFilterSet(query, k, fs, filter, s)
-	if err != nil {
-		return nil, err
-	}
-	if outN == 0 {
-		return dst, nil
-	}
-	if cap(dst) < outN {
-		dst = make([]SearchResult, outN)
-	} else {
-		dst = dst[:outN]
-	}
-	for i := outN - 1; i >= 0; i-- {
-		c := s.results.pop()
-		dst[i] = SearchResult{
-			ID:       idx.ordinals.MustExternalID(c.id),
-			Distance: c.dist, // already finalized by ScoreExactOrdinalsBatchWithScratch
-		}
-	}
-	sortResults(dst)
-	return dst, nil
+	return idx.searchDocs(query, k, ef, idx.ordinals.ExternalIDs(), fs, filter, opts, false, scratch, dst), nil
 }
 
 // SearchFilterSetOrdinalsInto runs 2-band filtered search returning dense
@@ -739,151 +449,5 @@ func (idx *SealedIndexV2) SearchFilterSetOrdinalsWithOptionsInto(
 	if err := validateVector(query, idx.dim); err != nil {
 		return nil, err
 	}
-	dst = dst[:0]
-	live := idx.store.count - idx.deletedCount
-	if live <= 0 || idx.entryPoint < 0 || (fs != nil && fs.Popcount() == 0) {
-		return dst, nil
-	}
-
-	s := scratch
-	if s == nil {
-		s = idx.acquireScratch(idx.store.count)
-		defer idx.releaseScratch(s)
-	} else {
-		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
-	}
-
-	useExact := fs != nil && shouldUseExactScan(fs.Popcount(), live, opts)
-	if !useExact {
-		effEf := ef
-		if fs != nil {
-			effEf = effectiveFilteredEf(ef, idx.cfg.EfSearch, k, fs.Popcount(), live)
-		}
-		top, outN := idx.runSearchCore(query, k, effEf, fs, nil, nil, s)
-		if fs != nil && outN < k && opts.ExactScanThreshold >= 0 && fs.Popcount() <= exactScanSelectivityCap && fs.Popcount() > outN {
-			useExact = true
-		} else {
-			if outN == 0 {
-				return dst, nil
-			}
-			if cap(dst) < outN {
-				dst = make([]OrdinalResult, outN)
-			} else {
-				dst = dst[:outN]
-			}
-			for i := 0; i < outN; i++ {
-				dst[i] = OrdinalResult{
-					Ordinal:  top[i].id,
-					DocID:    idx.ordinals.MustExternalID(top[i].id),
-					Distance: idx.store.finalizeDistance(top[i].dist),
-				}
-			}
-			sortOrdinalResults(dst)
-			return dst, nil
-		}
-	}
-
-	outN, err := idx.exactScanFilterSet(query, k, fs, nil, s)
-	if err != nil {
-		return nil, err
-	}
-	if outN == 0 {
-		return dst, nil
-	}
-	if cap(dst) < outN {
-		dst = make([]OrdinalResult, outN)
-	} else {
-		dst = dst[:outN]
-	}
-	for i := outN - 1; i >= 0; i-- {
-		c := s.results.pop()
-		dst[i] = OrdinalResult{
-			Ordinal:  c.id,
-			DocID:    idx.ordinals.MustExternalID(c.id),
-			Distance: c.dist,
-		}
-	}
-	sortOrdinalResults(dst)
-	return dst, nil
-}
-
-func (idx *SealedIndexV2) exactScanFilterSet(
-	query []float32,
-	k int,
-	fs *filterset.FilterSet,
-	filter func(docID uint64) bool,
-	s *SearchScratch,
-) (int, error) {
-	count := uint32(idx.store.count)
-	if count == 0 || fs.Popcount() == 0 {
-		s.results.reset()
-		return 0, nil
-	}
-	batchCap := exactScanBatchSize
-	if pop := fs.Popcount(); pop < batchCap {
-		batchCap = pop
-	}
-	s.ensureExactBuffers(batchCap)
-
-	res := &s.results
-	res.reset()
-
-	hasDeleted := idx.deletedCount > 0
-	deleted := idx.deleted
-	ordsBuf := s.exactOrds[:batchCap]
-	distsBuf := s.exactDists[:batchCap]
-	foundBuf := s.exactFound[:batchCap]
-
-	qf := query
-	if idx.cfg.Metric == MetricCosine {
-		s.ensureQueryBuffers(idx.dim, idx.cfg.Quantization)
-		normalizeL2Into(query, s.queryF32[:idx.dim])
-		qf = s.queryF32[:idx.dim]
-	}
-	var sumQ float32
-	if !idx.store.keepF32 && idx.cfg.Metric != MetricL2 {
-		var s64 float64
-		for _, v := range qf {
-			s64 += float64(v)
-		}
-		sumQ = float32(s64)
-	}
-
-	cur := uint32(0)
-	for cur < count {
-		n := 0
-		for n < batchCap {
-			ord, ok := fs.NextSet(cur)
-			if !ok || ord >= count {
-				cur = count
-				break
-			}
-			cur = ord + 1
-			if hasDeleted && (deleted[ord>>6]&(uint64(1)<<(ord&63))) != 0 {
-				continue
-			}
-			if filter != nil && !filter(idx.ordinals.MustExternalID(ord)) {
-				continue
-			}
-			ordsBuf[n] = ord
-			n++
-		}
-		if n == 0 {
-			break
-		}
-		idx.scoreExactOrdinalsBatchPinned(qf, sumQ, ordsBuf[:n], distsBuf[:n], foundBuf[:n])
-		for i := 0; i < n; i++ {
-			if !foundBuf[i] {
-				continue
-			}
-			d := distsBuf[i]
-			ord := ordsBuf[i]
-			if res.len() < k {
-				res.push(ord, d)
-			} else if d < res.topDist() {
-				res.replaceTop(ord, d)
-			}
-		}
-	}
-	return res.len(), nil
+	return idx.searchOrdinals(query, k, ef, idx.ordinals.ExternalIDs(), fs, nil, opts, scratch, dst), nil
 }

@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 func TestRegression_CorruptPersistChecks(t *testing.T) {
@@ -160,21 +162,22 @@ func TestRegression_MaxSimAndHeapEdges(t *testing.T) {
 	// NaN strict weak ordering: finite hit is strictly better than NaN.
 	nanHit := Hit{DocID: 1, Score: float32(math.NaN())}
 	finHit := Hit{DocID: 2, Score: -100}
-	if !betterHit(finHit, nanHit) || betterHit(nanHit, finHit) {
-		t.Fatalf("betterHit NaN ordering violated")
+	if !idxutil.NaNLast.Better(finHit, nanHit) || idxutil.NaNLast.Better(nanHit, finHit) {
+		t.Fatalf("NaN ordering violated")
 	}
-	if !worseHit(nanHit, finHit) || worseHit(finHit, nanHit) {
-		t.Fatalf("worseHit NaN ordering violated")
+	heap := idxutil.NaNLast.Push([]Hit{finHit}, nanHit)
+	if heap[0].DocID != nanHit.DocID {
+		t.Fatalf("NaN must be the worst hit at the heap root")
 	}
 
-	// Overflow guards on New and u64TableCap.
+	// Overflow guards on New and idxutil.IDCapacity.
 	if _, err := New(Config{Dim: 16, Quantization: QuantF32, InitialDocs: math.MaxInt}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("New InitialDocs overflow: got %v, want ErrInvalidConfig", err)
 	}
 	if _, err := New(Config{Dim: 16, Quantization: QuantF32, InitialTokens: math.MaxInt}); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("New InitialTokens overflow: got %v, want ErrInvalidConfig", err)
 	}
-	if got := u64TableCap(math.MaxInt); got <= 0 {
-		t.Fatalf("u64TableCap overflow returned non-positive %d", got)
+	if got := idxutil.IDCapacity(math.MaxInt); got <= 0 {
+		t.Fatalf("idxutil.IDCapacity overflow returned non-positive %d", got)
 	}
 }

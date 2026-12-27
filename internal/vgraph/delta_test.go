@@ -522,6 +522,16 @@ func TestPPRMetadataOnlyDeltaBitExactParity(t *testing.T) {
 	}
 }
 
+// openMappedForTest opens an externally managed read-only memory mapping
+// (used by Unix PROT_NONE guard-page tests).
+func openMappedForTest(data []byte, unmap func() error) (*Reader, error) {
+	if len(data) == 0 {
+		return nil, ErrCorrupt
+	}
+	ro := data[:len(data):len(data)]
+	return openRaw(ro, unmap, nil, true)
+}
+
 // TestChainedDerivationAfterBaseCloseUnmapsExactlyOnce verifies P1-1:
 // base -> overlay1 -> base.Close() -> DeriveDeltaBuilder(overlay1) -> Build()
 // -> overlay1.Close() -> concurrent reads on overlay2 -> overlay2.Close()
