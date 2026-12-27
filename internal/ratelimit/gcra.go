@@ -1,7 +1,7 @@
-// Package ratelimit is a lock-free rate limiter for operator limits checked
-// inline on the request path.
+// Package ratelimit provides lock-free request admission and blocking
+// bandwidth limits for concurrent transfers.
 //
-// It implements the generic cell rate algorithm (GCRA), the token bucket
+// Limiter implements the generic cell rate algorithm (GCRA), the token bucket
 // expressed as one theoretical arrival time. The whole state is one atomic
 // int64. There is no refill goroutine, no timer and no allocation. A request
 // costs one clock read and one compare-and-swap.

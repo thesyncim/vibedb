@@ -3,17 +3,55 @@ package snapshottransfer
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
+
+func TestArtifactVerificationDrainsAfterInvalidHeader(t *testing.T) {
+	// A malformed header stops manifest decoding before the final buffer.
+	// Hash verification must still account for the unread tail.
+	payload := make([]byte, 128<<10)
+	d := testDescriptor(payload)
+	raw, err := AppendDescriptor(nil, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.CreateTemp(t.TempDir(), "artifact")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := writeFull(f, append(raw, payload...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyReplicatedArtifact(f, d); !errors.Is(err, ErrDescriptor) || errors.Is(err, ErrChunk) {
+		t.Fatalf("malformed payload with matching hash: %v", err)
+	}
+	if _, err := f.WriteAt([]byte{1}, int64(DescriptorBytes+len(payload)-1)); err != nil {
+		t.Fatal(err)
+	}
+	budget, err := migrationbudget.New(transferBudgetConfig(1, 1<<30, 1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer budget.Close()
+	if err := verifyReplicatedArtifactWithHashBudgeted(t.Context(), budget, nil, f, d); !errors.Is(err, ErrChunk) {
+		t.Fatalf("mismatched hash in unread tail: %v", err)
+	}
+	if got := budget.Metrics().DiskRead.ConsumedBytes; got != uint64(len(payload)) {
+		t.Fatalf("disk bytes charged = %d, want %d", got, len(payload))
+	}
+}
 
 type snapshotAcceptAll struct{}
 

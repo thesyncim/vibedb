@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/ratelimit"
 )
 
 func TestPITRIncrementalChainDedupAndDependencySafePrune(t *testing.T) {
@@ -358,7 +360,7 @@ func TestPITRResilientStoreS3RetryThrottlingAndCancelNoLeak(t *testing.T) {
 		MaxConcurrency: 2,
 		BytesPerSecond: 64 << 10,
 		BurstBytes:     8 << 10,
-		Retry:          DefaultRetryPolicy(),
+		Retry:          ratelimit.DefaultRetryPolicy(),
 	})
 	cancelCtx, cancel := context.WithCancel(t.Context())
 	cancel()
