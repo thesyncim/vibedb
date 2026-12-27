@@ -324,6 +324,9 @@ func (s *session) shaped(text string) *prepared {
 // planShape prepares the shape of text, which has just been prepared as stmt,
 // if the session saw another statement of that shape.
 func (s *session) planShape(text string, stmt *prepared) {
+	if reuser, ok := stmt.runtime.(BackendStatementParseReuser); !ok || !reuser.ReusableForParse() {
+		return
+	}
 	p := &s.shape
 	if !p.scan(text) {
 		return
@@ -339,14 +342,18 @@ func (s *session) planShape(text string, stmt *prepared) {
 		}
 		// A string has the type of what it is compared with, or is text.
 		for _, strings := range [...]int32{0, oidText} {
-			shape := s.prepareShape(strings)
+			shape, failed := s.prepareShape(strings)
 			if shape == nil {
+				if !failed {
+					break
+				}
 				continue
 			}
 			if slices.EqualFunc(shape.cols, stmt.cols, sameColumn) && s.storeSimple(string(p.text), shape) {
 				return
 			}
 			shape.release()
+			break
 		}
 		p.refused.add(h)
 	}
@@ -355,7 +362,9 @@ func (s *session) planShape(text string, stmt *prepared) {
 func sameColumn(a, b column) bool { return a == b }
 
 // prepareShape prepares the shape with strings as the type of its strings.
-func (s *session) prepareShape(strings int32) *prepared {
+// failed reports whether compilation itself failed, as opposed to succeeding
+// with a plan that cannot be cached as this shape.
+func (s *session) prepareShape(strings int32) (*prepared, bool) {
 	p := &s.shape
 	parser := acquireRowDescParser()
 	defer releaseRowDescParser(parser, len(p.text))
@@ -364,7 +373,7 @@ func (s *session) prepareShape(strings int32) *prepared {
 	// columns parses only beside its table: there the prepared tree serves.
 	parsed := parser.ParseStatement(&tree, p.placeholders()) == nil
 	if parsed && !p.covers(&tree) {
-		return nil
+		return nil, false
 	}
 	oids := make([]int32, len(p.values))
 	for i, v := range p.values {
@@ -379,13 +388,13 @@ func (s *session) prepareShape(strings int32) *prepared {
 	}
 	stmt, err := s.prepare("", p.parameterized(), oids)
 	if err != nil {
-		return nil
+		return nil, true
 	}
 	reuser, ok := stmt.runtime.(BackendStatementParseReuser)
 	if !ok || !reuser.ReusableForParse() || stmt.wireParams != len(p.values) ||
 		!parsed && !p.coversPrepared(stmt) {
 		stmt.release()
-		return nil
+		return nil, false
 	}
 	for i, v := range p.values {
 		// A string is one unless its column has another type.
@@ -394,7 +403,7 @@ func (s *session) prepareShape(strings int32) *prepared {
 			oids[i] = oidText
 		}
 	}
-	return stmt
+	return stmt, false
 }
 
 func (p *simpleShape) coversPrepared(stmt *prepared) bool {

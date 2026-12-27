@@ -1444,9 +1444,8 @@ func (p *Parser) parsePrimaryKeyList(dst []*PathExpr) ([]*PathExpr, error) {
 	if err != nil {
 		return nil, err
 	}
-	if dst == nil {
-		return out, nil
-	}
+	// Copy out of p.ddlPaths: p.keyPaths persists across parses, while
+	// p.ddlPaths is rewound per statement and reused by later constraints.
 	return append(dst, out...), nil
 }
 

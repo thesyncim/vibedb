@@ -197,3 +197,14 @@ func TestReplicatedChildSchemaReplaysTinIndex(t *testing.T) {
 		t.Fatal("two-path USING tin replay accepted")
 	}
 }
+
+func TestReplicatedChildSchemaCompositePKFollowedByCompositeFK(t *testing.T) {
+	parentDDL := `CREATE TABLE fk_pair_parent (a INTEGER, b INTEGER, PRIMARY KEY (a, b))`
+	childDDL := `CREATE TABLE fk_pair_child (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES fk_pair_parent (a, b))`
+	if err := ValidateReplicatedChildSchemaDefinition("fk_pair_parent", []string{"/a", "/b"}, parentDDL, nil, nil); err != nil {
+		t.Fatalf("parent definition rejected: %v", err)
+	}
+	if err := ValidateReplicatedChildSchemaDefinition("fk_pair_child", []string{"/id"}, childDDL, nil, nil); err != nil {
+		t.Fatalf("child definition rejected after composite PK parent: %v", err)
+	}
+}
