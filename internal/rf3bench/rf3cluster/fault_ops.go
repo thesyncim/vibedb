@@ -147,6 +147,9 @@ func (c *Cluster) CrashAndRestartNode(ctx context.Context, nodeIdx int, hold tim
 	nodeIdx = normalizeNodeIdx(nodeIdx)
 	targetName := fmt.Sprintf("node-%d", nodeIdx+1)
 
+	releaseHold := c.holdCheckpoints()
+	defer releaseHold()
+
 	if err := c.stopNode(nodeIdx); err != nil {
 		return rf3bench.FaultTargetInfo{Target: targetName}, fmt.Errorf("stop %s: %w", targetName, err)
 	}
@@ -212,9 +215,17 @@ func (c *Cluster) restartNodeFromDiskWithWALCheck(ctx context.Context, nodeIdx i
 		_ = store.Close()
 		return recoveredWALSize, fmt.Errorf("NewNodeSubmissionSequencer: %w", err)
 	}
+	checkpoints, err := raftmember.NewNodeCheckpointCoordinator(seq, c.nodeStoreOpts.MaxGroups)
+	if err != nil {
+		_ = seq.Close()
+		_ = store.Close()
+		return recoveredWALSize, fmt.Errorf("NewNodeCheckpointCoordinator: %w", err)
+	}
+	checkpoints.SetCheckpointHold(c.holdCheckpoint)
 
 	reopenedShards := make(map[raftmember.GroupKey]*nodeShardMeta, len(ranges))
 	closeOpened := func() {
+		_ = checkpoints.Close()
 		for _, meta := range reopenedShards {
 			if meta.apply != nil {
 				_ = meta.apply.Close()
@@ -310,13 +321,14 @@ func (c *Cluster) restartNodeFromDiskWithWALCheck(ctx context.Context, nodeIdx i
 	node.mu.Lock()
 	node.store = store
 	node.sequencer = seq
+	node.checkpoints = checkpoints
 	node.shards = reopenedShards
 	node.mu.Unlock()
 
 	if err := c.startNodeRuntime(nodeIdx, ranges); err != nil {
 		closeOpened()
 		node.mu.Lock()
-		node.store, node.sequencer = nil, nil
+		node.store, node.sequencer, node.checkpoints = nil, nil, nil
 		node.mu.Unlock()
 		return recoveredWALSize, err
 	}
@@ -376,6 +388,9 @@ func (c *Cluster) waitNodeCaughtUp(ctx context.Context, nodeIdx int) error {
 func (c *Cluster) SplitRange(ctx context.Context, table string, rangeIdx int) (rf3bench.FaultTargetInfo, error) {
 	c.faultOpMu.Lock()
 	defer c.faultOpMu.Unlock()
+
+	releaseHold := c.holdCheckpoints()
+	defer releaseHold()
 
 	parent, topo, parentPos := c.selectSplittableRange(table, rangeIdx)
 	if parent == nil {
@@ -639,11 +654,12 @@ func (c *Cluster) registerLiveChildGroup(ctx context.Context, child *rangeInfo, 
 			node := c.nodes[idx]
 			node.mu.Lock()
 			seq := node.sequencer
+			checkpoints := node.checkpoints
 			store := node.store
 			pr := node.peerRuntime
 			down := node.down
 			node.mu.Unlock()
-			if down || seq == nil || store == nil || pr == nil {
+			if down || seq == nil || checkpoints == nil || store == nil || pr == nil {
 				errs[idx] = fmt.Errorf("node %d unavailable during live split", idx+1)
 				return
 			}
@@ -680,7 +696,7 @@ func (c *Cluster) registerLiveChildGroup(ctx context.Context, child *rangeInfo, 
 				errs[idx] = err
 				return
 			}
-			rt, err := raftmember.AdoptNodeRuntime(persistence, meta.db, meta.apply)
+			rt, err := c.adoptNodeRuntime(checkpoints, persistence, meta)
 			if err != nil {
 				_ = meta.apply.Close()
 				_ = meta.db.Close()
@@ -1100,6 +1116,9 @@ func (c *Cluster) InjectLatencyAndCancelStorm(
 	c.faultOpMu.Lock()
 	defer c.faultOpMu.Unlock()
 
+	releaseHold := c.holdCheckpoints()
+	defer releaseHold()
+
 	nodeIdx = normalizeNodeIdx(nodeIdx)
 	if cancelOps <= 0 {
 		cancelOps = 6
@@ -1390,6 +1409,9 @@ func (c *Cluster) CrashWithTornWALAndRestartNode(
 	nodeIdx = normalizeNodeIdx(nodeIdx)
 	targetName := fmt.Sprintf("node-%d", nodeIdx+1)
 	node := c.nodes[nodeIdx]
+
+	releaseHold := c.holdCheckpoints()
+	defer releaseHold()
 
 	if err := c.stopNode(nodeIdx); err != nil {
 		return rf3bench.FaultTargetInfo{Target: targetName}, fmt.Errorf("stop %s: %w", targetName, err)

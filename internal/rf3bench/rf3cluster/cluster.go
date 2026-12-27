@@ -57,6 +57,10 @@ const (
 	topologyRecoveryEpoch = uint64(3)
 	defaultLanesPerNode   = 4
 	defaultTickInterval   = 25 * time.Millisecond
+	// defaultCheckpointInterval compresses the serving node's ten-minute
+	// checkpoint cadence so multi-minute soaks exercise Raft log truncation
+	// and prefix reclamation.
+	defaultCheckpointInterval = 10 * time.Second
 
 	diskProbeTotalBytes      = uint64(10) << 30 // 10 GiB virtual filesystem size
 	diskProbeNormalAvail     = uint64(8) << 30  // 8 GiB free (well above SoftClearBytes)
@@ -126,11 +130,12 @@ var (
 
 // Config controls the physical RF3 multi-range cluster created for a soak run.
 type Config struct {
-	InitialRanges int
-	MaxRanges     int
-	DataDir       string
-	LanesPerNode  int
-	TickInterval  time.Duration
+	InitialRanges      int
+	MaxRanges          int
+	DataDir            string
+	LanesPerNode       int
+	TickInterval       time.Duration
+	CheckpointInterval time.Duration
 }
 
 type tlsAuthority struct {
@@ -262,6 +267,7 @@ type rf3Node struct {
 	down         bool
 	store        *raftstore.NodeStore
 	sequencer    *raftstore.NodeSubmissionSequencer
+	checkpoints  *raftmember.NodeCheckpointCoordinator
 	serveReg     *raftserve.Registry
 	lanes        *multiraft.ExecutionLanes
 	transportReg *rafttransport.StaticRegistry
@@ -467,8 +473,9 @@ type Cluster struct {
 
 	// cutoverMu serializes brief split cutover, snapshot pinning, and gateway failover
 	// against active transactions without blocking concurrent OLTP workers during steady state.
-	cutoverMu sync.RWMutex
-	faultOpMu sync.Mutex
+	cutoverMu       sync.RWMutex
+	faultOpMu       sync.Mutex
+	checkpointHolds atomic.Int64
 
 	// Pulse goroutine lifecycle.
 	stopPulse chan struct{}
@@ -501,6 +508,9 @@ func New(ctx context.Context, cfg Config) (*Cluster, error) {
 	}
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = defaultTickInterval
+	}
+	if cfg.CheckpointInterval <= 0 {
+		cfg.CheckpointInterval = defaultCheckpointInterval
 	}
 
 	rootDir := cfg.DataDir
@@ -1018,6 +1028,10 @@ func (c *Cluster) provisionNodeInitial(ctx context.Context, nodeIdx int, ranges 
 		return fmt.Errorf("NewNodeSubmissionSequencer: %w", err)
 	}
 	node.sequencer = seq
+	if node.checkpoints, err = raftmember.NewNodeCheckpointCoordinator(seq, c.nodeStoreOpts.MaxGroups); err != nil {
+		return fmt.Errorf("NewNodeCheckpointCoordinator: %w", err)
+	}
+	node.checkpoints.SetCheckpointHold(c.holdCheckpoint)
 
 	// Prepare and bind each shard's SQL database and ReplicatedApply in parallel
 	// across CPU cores so multi-range startup stays fast even under -race.
@@ -1257,7 +1271,7 @@ func (c *Cluster) startNodeRuntime(nodeIdx int, activeRanges []*rangeInfo) error
 			_ = lanes.Close()
 			return fmt.Errorf("BindNodeRuntimePersistence(%s): %w", r.shardID, err)
 		}
-		rt, err := raftmember.AdoptNodeRuntime(persistence, meta.db, meta.apply)
+		rt, err := c.adoptNodeRuntime(node.checkpoints, persistence, meta)
 		if err != nil {
 			_ = lanes.Close()
 			return fmt.Errorf("AdoptNodeRuntime(%s): %w", r.shardID, err)
@@ -1858,6 +1872,7 @@ func (c *Cluster) stopNode(nodeIdx int) error {
 	raftLn := node.raftListener
 	peerDone := node.peerDone
 	seq := node.sequencer
+	checkpoints := node.checkpoints
 	store := node.store
 	shards := make([]*nodeShardMeta, 0, len(node.shards))
 	for _, s := range node.shards {
@@ -1866,7 +1881,7 @@ func (c *Cluster) stopNode(nodeIdx int) error {
 	node.rpcCancel, node.rpcListener, node.rpcDone = nil, nil, nil
 	node.peerCancel, node.raftListener, node.peerDone = nil, nil, nil
 	node.peerRuntime, node.rpcServer, node.lanes, node.serveReg, node.transportReg = nil, nil, nil, nil, nil
-	node.sequencer, node.store = nil, nil
+	node.sequencer, node.checkpoints, node.store = nil, nil, nil
 	node.mu.Unlock()
 
 	var errs []error
@@ -1894,6 +1909,9 @@ func (c *Cluster) stopNode(nodeIdx int) error {
 		case <-time.After(10 * time.Second):
 		}
 	}
+	if checkpoints != nil {
+		errs = append(errs, checkpoints.Close())
+	}
 	for _, s := range shards {
 		if s.apply != nil {
 			_ = s.apply.Close()
@@ -1911,6 +1929,40 @@ func (c *Cluster) stopNode(nodeIdx int) error {
 		errs = append(errs, store.Close())
 	}
 	return errors.Join(errs...)
+}
+
+func (c *Cluster) holdCheckpoint(_, _ uint64) bool {
+	return c.checkpointHolds.Load() > 0
+}
+
+// holdCheckpoints pauses group checkpoint truncation across all live nodes
+// until the returned release function runs, preventing surviving replicas from
+// compacting past a stopped or catching-up follower (in-band MsgSnap is
+// unsupported by raftmember's immutable-base WAL runtime).
+func (c *Cluster) holdCheckpoints() func() {
+	c.checkpointHolds.Add(1)
+	return func() { c.checkpointHolds.Add(-1) }
+}
+
+// adoptNodeRuntime adopts one group's runtime and attaches it to its node's
+// checkpoint coordinator, matching serving nodes. Without the coordinator no
+// group checkpoint advances and the shared node log is never reclaimed.
+func (c *Cluster) adoptNodeRuntime(
+	checkpoints *raftmember.NodeCheckpointCoordinator, persistence *raftmember.NodeRuntimePersistence, meta *nodeShardMeta,
+) (*raftmember.Runtime, error) {
+	rt, err := raftmember.AdoptNodeRuntime(persistence, meta.db, meta.apply)
+	if err != nil {
+		return nil, err
+	}
+	if err := rt.ConfigureNodeCheckpointing(checkpoints, raftmember.NodeCheckpointOptions{
+		IntervalTicks: uint64(max(c.cfg.CheckpointInterval/c.cfg.TickInterval, 1)),
+		OnError: func(err error) {
+			fmt.Fprintf(os.Stderr, "rf3cluster: node checkpoint deferred: %v\n", err)
+		},
+	}); err != nil {
+		return nil, errors.Join(err, rt.Close())
+	}
+	return rt, nil
 }
 
 func compareGroupKeys(left, right raftmember.GroupKey) int {
