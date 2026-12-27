@@ -10,6 +10,7 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/idxutil/sealed"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -860,4 +861,15 @@ func TestSealedV2MemlifeAndCloseIdempotent(t *testing.T) {
 		t.Fatal("expected OpenSealedV2 error on corrupt file")
 	}
 	memlife.AssertDeltaZero(t, before, memlife.TagVGraph)
+}
+
+// openSealedV2FromRegion validates a VHNSW002 container backed by an existing
+// MmapRegion (used by fuzz and guard-page tests). Closes region on error.
+func openSealedV2FromRegion(region *storeio.MmapRegion, opts ...OpenV2Option) (*SealedIndexV2, error) {
+	oc := openConfig(opts)
+	container, err := storeio.OpenSealedV2Region(region, VHNSW002Magic, oc.SealedOpenOptions)
+	if err != nil {
+		return nil, sealed.MapStoreIOErr(err, ErrBadMagic, ErrBadVersion, ErrChecksumMismatch, ErrCorruptFile)
+	}
+	return openSealedV2Container(container, oc)
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/idxutil"
 	"hash/crc32"
 	"math"
 	"math/bits"
@@ -173,7 +174,7 @@ func (s *RaBitQStore) Add(vec []float32, scratch *RaBitQScratch) (int, error) {
 	meta := s.meta[mStart : mStart+rabitqMetaFloats]
 
 	rawNorm := float32(math.Sqrt(rawNormSq))
-	if normSq <= 0 || math.IsNaN(normSq) || math.IsInf(normSq, 0) {
+	if normSq <= 0 || !isFiniteF64(normSq) {
 		meta[0], meta[1], meta[2], meta[3] = 0, 0, 0, rawNorm
 		s.count++
 		return id, nil
@@ -265,7 +266,7 @@ func (s *RaBitQStore) PrepareQueryInto(dst *RaBitQQuery, q []float32) error {
 	span := qHi - qLo
 	qDelta := 0.0
 	invDelta := 0.0
-	if span > 0 && !math.IsNaN(span) && !math.IsInf(span, 0) {
+	if span > 0 && isFiniteF64(span) {
 		qDelta = span / 15.0
 		invDelta = 15.0 / span
 	}
@@ -658,10 +659,7 @@ func buildRaBitQSigns(dim int, seed uint64) []float32 {
 	x := seed
 	for i := range dim {
 		x += 0x9e3779b97f4a7c15
-		z := x
-		z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-		z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-		z = z ^ (z >> 31)
+		z := idxutil.SplitMix64(x)
 		if z&1 != 0 {
 			out[i] = -1
 		} else {

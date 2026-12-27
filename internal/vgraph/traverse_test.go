@@ -4,6 +4,8 @@ import (
 	"math"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 func TestSubtreeUnionIntersectModesAndAdaptiveParity(t *testing.T) {
@@ -638,7 +640,7 @@ func buildLargeBenchmarkGraph(b *testing.B) *Reader {
 	// Deterministic pseudo-random edges (500,000 total) plus realistic hub edges.
 	rng := uint64(0x5eed123456789abc)
 	nextU32 := func(mod uint32) uint32 {
-		rng = mix64(rng + 0x9e3779b97f4a7c15)
+		rng = idxutil.SplitMix64(rng + 0x9e3779b97f4a7c15)
 		return uint32(rng % uint64(mod))
 	}
 
@@ -799,7 +801,7 @@ func benchmarkPathPairs(n uint32) [][2]uint32 {
 	pairs := make([][2]uint32, 64)
 	rng := uint64(0xbadc0ffee0ddf00d)
 	for i := range pairs {
-		rng = mix64(rng + 0x9e3779b97f4a7c15)
+		rng = idxutil.SplitMix64(rng + 0x9e3779b97f4a7c15)
 		pairs[i] = [2]uint32{uint32(rng % uint64(n)), uint32((rng >> 32) % uint64(n))}
 	}
 	return pairs

@@ -5,6 +5,8 @@ import (
 	"math"
 	"slices"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 // bp128Block holds metadata and skip pointers for a single 128-doc bitpacked block.
@@ -79,14 +81,14 @@ type TrigramIndex struct {
 	cfg           Config
 	slotToDoc     []uint64
 	slotTrgmLen   []uint32
-	docToSlot     u64Map
+	docToSlot     idxutil.FlatMap
 	deleted       []uint64 // 1-bit-per-slot tombstone bitset
 	liveCount     int
 	deletedCount  int
 	docIDsSorted  bool   // true while slotToDoc is strictly ascending
 	minNonZeroLen uint32 // lower bound on smallest positive trigram count among live docs
 
-	dict     u32Map // trigram key -> index into postings
+	dict     idxutil.TermMap // trigram key -> index into postings
 	postings []postingList
 
 	// Contiguous backing arenas populated by Open() and Compact() for minimal GC overhead.
@@ -189,10 +191,6 @@ func (idx *TrigramIndex) Update(docID uint64, text string) {
 }
 
 func (idx *TrigramIndex) insertLocked(docID uint64, text string) {
-	if oldSlot, exists := idx.docToSlot.get(docID); exists {
-		idx.markDeletedLocked(oldSlot)
-	}
-
 	slot := uint32(len(idx.slotToDoc))
 	if slot > 0 && docID <= idx.slotToDoc[slot-1] {
 		idx.docIDsSorted = false
@@ -208,14 +206,16 @@ func (idx *TrigramIndex) insertLocked(docID uint64, text string) {
 	if tLen > 0 && (idx.minNonZeroLen == 0 || tLen < idx.minNonZeroLen) {
 		idx.minNonZeroLen = tLen
 	}
-	idx.docToSlot.set(docID, slot)
+	if oldSlot, exists := idx.docToSlot.Set(docID, slot); exists {
+		idx.markDeletedLocked(oldSlot)
+	}
 	idx.liveCount++
 
 	for _, t := range trgms {
-		listIdx, ok := idx.dict.get(t)
+		listIdx, ok := idx.dict.Get(t)
 		if !ok {
 			listIdx = uint32(len(idx.postings))
-			idx.dict.set(t, listIdx)
+			idx.dict.Set(t, listIdx)
 			idx.postings = append(idx.postings, postingList{
 				trigram:   t,
 				ownPacked: true,
@@ -258,11 +258,10 @@ func (idx *TrigramIndex) insertLocked(docID uint64, text string) {
 func (idx *TrigramIndex) Delete(docID uint64) bool {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	slot, ok := idx.docToSlot.get(docID)
+	slot, ok := idx.docToSlot.Delete(docID)
 	if !ok {
 		return false
 	}
-	idx.docToSlot.del(docID)
 	idx.markDeletedLocked(slot)
 	return true
 }
@@ -279,12 +278,12 @@ func (idx *TrigramIndex) Compact() {
 	if live == 0 {
 		idx.slotToDoc = nil
 		idx.slotTrgmLen = nil
-		idx.docToSlot = u64Map{}
+		idx.docToSlot = idxutil.FlatMap{}
 		idx.deleted = nil
 		idx.deletedCount = 0
 		idx.docIDsSorted = true
 		idx.minNonZeroLen = 0
-		idx.dict = u32Map{}
+		idx.dict = idxutil.TermMap{}
 		idx.postings = nil
 		idx.blockArena = nil
 		idx.packedArena = nil
@@ -317,7 +316,7 @@ func (idx *TrigramIndex) Compact() {
 	}
 	newSlotToDoc := make([]uint64, len(pairs))
 	newSlotTrgmLen := make([]uint32, len(pairs))
-	newDocToSlot := newU64Map(len(pairs))
+	newDocToSlot := idxutil.NewFlatMap(len(pairs))
 	var newMinNZ uint32
 	for newSlot, lp := range pairs {
 		ns := uint32(newSlot)
@@ -328,7 +327,7 @@ func (idx *TrigramIndex) Compact() {
 		if tl > 0 && (newMinNZ == 0 || tl < newMinNZ) {
 			newMinNZ = tl
 		}
-		newDocToSlot.set(lp.docID, ns)
+		newDocToSlot.Set(lp.docID, ns)
 	}
 
 	// Sort existing posting lists by ascending trigram key for deterministic layout.
@@ -343,7 +342,7 @@ func (idx *TrigramIndex) Compact() {
 		newPackedArena []byte
 		newTailArena   []byte
 		newPostings    = make([]postingList, 0, len(idx.postings))
-		newDict        = newU32Map(len(idx.postings))
+		newDict        = idxutil.NewTermMap(len(idx.postings))
 		blockBuf       [BP128BlockSize]uint32
 		tailDecBuf     [BP128BlockSize]uint32
 		slotsScratch   []uint32
@@ -360,7 +359,7 @@ func (idx *TrigramIndex) Compact() {
 	ranges := make([]rangeInfo, 0, len(idx.postings))
 
 	for _, t := range keys {
-		oldIdx, _ := idx.dict.get(t)
+		oldIdx, _ := idx.dict.Get(t)
 		oldP := &idx.postings[oldIdx]
 		slotsScratch = slotsScratch[:0]
 
@@ -430,7 +429,7 @@ func (idx *TrigramIndex) Compact() {
 		tailEnd := len(newTailArena)
 
 		newIdx := uint32(len(newPostings))
-		newDict.set(t, newIdx)
+		newDict.Set(t, newIdx)
 		newPostings = append(newPostings, postingList{
 			trigram:   t,
 			totalDocs: uint32(len(slotsScratch)),

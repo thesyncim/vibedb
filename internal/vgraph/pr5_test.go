@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 func TestDeltaOverlayAddedNodeBaseAncestorSubtreeUnionIntersect(t *testing.T) {
@@ -950,7 +952,7 @@ func buildHeavyTailHubCSR(tb testing.TB) *Reader {
 
 	rng := uint64(0x9a1b2c3d4e5f6071)
 	nextU32 := func() uint32 {
-		rng = mix64(rng + 0x9e3779b97f4a7c15)
+		rng = idxutil.SplitMix64(rng + 0x9e3779b97f4a7c15)
 		return uint32(rng)
 	}
 
@@ -1804,7 +1806,7 @@ func buildSyntheticClusteredCSR(tb testing.TB, nodeCount uint32, edgeCount uint6
 	extraEdges := edgeCount % uint64(nodeCount)
 	rng := uint64(0x2026c0de5eed1234)
 	nextU32 := func() uint32 {
-		rng = mix64(rng + 0x9e3779b97f4a7c15)
+		rng = idxutil.SplitMix64(rng + 0x9e3779b97f4a7c15)
 		return uint32(rng)
 	}
 

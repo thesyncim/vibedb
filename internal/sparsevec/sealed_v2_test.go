@@ -12,6 +12,8 @@ import (
 	"testing"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/idxutil"
+	"github.com/thesyncim/vibedb/internal/idxutil/sealed"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -631,7 +633,7 @@ func TestSealedV2GoldenCrossKernelParity(t *testing.T) {
 					want = append(want, Hit{DocID: sealed.ordinals.MustExternalID(ord), Score: refScores[ord]})
 				}
 			}
-			sort.Slice(want, func(i, j int) bool { return betterHit(want[i], want[j]) })
+			sort.Slice(want, func(i, j int) bool { return idxutil.NaNLast.Better(want[i], want[j]) })
 			if len(want) > k {
 				want = want[:k]
 			}
@@ -867,7 +869,7 @@ func TestSealedV2MemlifeAndCloseIdempotent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if len(sealed.idToOrd.entries) != 0 || sealed.idMode.Load() != 0 {
+	if sealed.idToOrd.Bytes() != 0 || sealed.idMode.Load() != 0 {
 		t.Fatal("expected idToOrd and idMode cleared on Close")
 	}
 	badPath := filepath.Join(dir, "bad.vspv")
@@ -878,4 +880,14 @@ func TestSealedV2MemlifeAndCloseIdempotent(t *testing.T) {
 		t.Fatal("expected OpenSealedV2 error on corrupt file")
 	}
 	memlife.AssertDeltaZero(t, before, memlife.TagVGraph)
+}
+
+// openSealedV2FromRegion validates a VSPV002 container backed by region.
+func openSealedV2FromRegion(region *storeio.MmapRegion, opts ...OpenV2Option) (*SealedIndexV2, error) {
+	oc := openConfig(opts)
+	container, err := storeio.OpenSealedV2Region(region, VSPV002Magic, oc.SealedOpenOptions)
+	if err != nil {
+		return nil, sealed.MapStoreIOErr(err, ErrBadMagic, ErrBadVersion, ErrChecksumMismatch, ErrCorruptFile)
+	}
+	return openSealedV2Container(container, oc)
 }

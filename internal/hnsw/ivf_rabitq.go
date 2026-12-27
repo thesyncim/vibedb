@@ -151,7 +151,7 @@ func BuildIVFRaBitQ(vecs []float32, n, dim, kLists, iters int, metric Metric, se
 
 		code := codes[slot*words : (slot+1)*words]
 		m := meta[slot*rabitqMetaFloats : (slot+1)*rabitqMetaFloats]
-		if resNormSq <= 0 || math.IsNaN(resNormSq) || math.IsInf(resNormSq, 0) {
+		if resNormSq <= 0 || !isFiniteF64(resNormSq) {
 			m[0], m[1], m[2] = 0, 0, 0
 			if metric == MetricInnerProduct {
 				m[3] = float32(dotXC)
@@ -626,7 +626,7 @@ func (idx *IVFRaBitQ) prepareListQuery(query, cent, rot []float32, planes []uint
 	span := qHi - qLo
 	qDelta := 0.0
 	invDelta := 0.0
-	if span > 0 && !math.IsNaN(span) && !math.IsInf(span, 0) {
+	if span > 0 && isFiniteF64(span) {
 		qDelta = span / 15.0
 		invDelta = 15.0 / span
 	}

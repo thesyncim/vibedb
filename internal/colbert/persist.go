@@ -8,13 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/crc32c"
-	"hash"
+	"github.com/thesyncim/vibedb/internal/idxutil/indexfile"
 	"hash/crc32"
 	"io"
 	"math"
 	"math/bits"
 	"os"
-	"path/filepath"
 )
 
 const (
@@ -37,62 +36,8 @@ var (
 // Save atomically persists idx to path in the crash-safe .vcolb binary format
 // (temp file -> chmod 0600 -> write -> flush -> fsync -> close -> rename -> dir fsync).
 func (idx *Index) Save(path string) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".vcolb-*.tmp")
-	if err != nil {
-		return fmt.Errorf("colbert: create temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("colbert: chmod temp file: %w", err)
-	}
-
-	bw := bufio.NewWriterSize(tmp, vcolbIOBufSize)
-	if _, err := idx.WriteTo(bw); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := bw.Flush(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("colbert: flush index file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("colbert: fsync index file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("colbert: close temp file: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return fmt.Errorf("colbert: atomic rename: %w", err)
-	}
-	cleanup = false
-
-	if err := syncDir(dir); err != nil {
-		return fmt.Errorf("colbert: fsync directory: %w", err)
-	}
-	return nil
-}
-
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	syncErr := d.Sync()
-	closeErr := d.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
+	format := indexfile.Format{Name: "colbert", TempPattern: ".vcolb-*.tmp", BufferSize: vcolbIOBufSize}
+	return format.Save(path, idx.WriteTo)
 }
 
 // Open loads and cryptographically/CRC-verifies a .vcolb sidecar from path.
@@ -122,10 +67,14 @@ func (idx *Index) WriteTo(w io.Writer) (int64, error) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	cw := &countingWriter{w: w}
 	crcH := crc32.New(crc32cTable)
 	shaH := sha256.New()
-	hw := &hashedWriter{w: cw, crc: crcH, sha: shaH}
+	hw := &indexfile.HashedWriter{
+		CountingWriter: indexfile.CountingWriter{W: w},
+		CRC:            crcH,
+		SHA:            shaH,
+	}
+	cw := &hw.CountingWriter
 
 	var flags uint32
 	if idx.cfg.AsymmetricQuery {
@@ -150,10 +99,10 @@ func (idx *Index) WriteTo(w io.Writer) (int64, error) {
 	binary.LittleEndian.PutUint32(hdr[60:64], 0)
 
 	if _, err := hw.Write(hdr[:]); err != nil {
-		return cw.n, err
+		return cw.N, err
 	}
 	if err := idx.writeBodyLocked(hw); err != nil {
-		return cw.n, err
+		return cw.N, err
 	}
 
 	var footer [vcolbFooterSize]byte
@@ -161,9 +110,9 @@ func (idx *Index) WriteTo(w io.Writer) (int64, error) {
 	shaH.Sum(footer[4:4])
 	copy(footer[36:44], vcolbFooterMagic[:])
 	if _, err := cw.Write(footer[:]); err != nil {
-		return cw.n, err
+		return cw.N, err
 	}
-	return cw.n, nil
+	return cw.N, nil
 }
 
 func (idx *Index) writeBodyLocked(w io.Writer) error {
@@ -339,7 +288,7 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*Index, error) {
 
 	crcH := crc32.New(crc32cTable)
 	shaH := sha256.New()
-	hr := &hashedReader{r: br, crc: crcH, sha: shaH}
+	hr := &indexfile.HashedReader{R: br, CRC: crcH, SHA: shaH}
 
 	var hdr [vcolbHeaderSize]byte
 	if _, err := io.ReadFull(hr, hdr[:]); err != nil {
@@ -451,10 +400,10 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*Index, error) {
 	}
 	idx.deletedCount = int(deletedCount)
 
-	idx.docIDToInternal.init(int(numDocs - deletedCount))
+	idx.docIDToInternal.Init(int(numDocs - deletedCount))
 	for i := uint32(0); i < numDocs; i++ {
 		if (idx.deleted[i>>6] & (uint64(1) << (i & 63))) == 0 {
-			if _, dup := idx.docIDToInternal.set(idx.docIDs[i], i); dup {
+			if _, dup := idx.docIDToInternal.Set(idx.docIDs[i], i); dup {
 				return nil, fmt.Errorf("%w: duplicate live docID %d", ErrCorruptFile, idx.docIDs[i])
 			}
 		}
@@ -654,57 +603,4 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*Index, error) {
 		return nil, fmt.Errorf("%w: trailing bytes after footer", ErrCorruptFile)
 	}
 	return idx, nil
-}
-
-type countingWriter struct {
-	w io.Writer
-	n int64
-}
-
-func (c *countingWriter) Write(p []byte) (int, error) {
-	n, err := c.w.Write(p)
-	c.n += int64(n)
-	return n, err
-}
-
-type hashedWriter struct {
-	w   io.Writer
-	crc hash.Hash32
-	sha hash.Hash
-}
-
-func (h *hashedWriter) Write(p []byte) (int, error) {
-	n, err := h.w.Write(p)
-	if n > 0 {
-		_, _ = h.crc.Write(p[:n])
-		_, _ = h.sha.Write(p[:n])
-	}
-	return n, err
-}
-
-type hashedReader struct {
-	r   *bufio.Reader
-	crc hash.Hash32
-	sha hash.Hash
-	b1  [1]byte
-}
-
-func (h *hashedReader) Read(p []byte) (int, error) {
-	n, err := h.r.Read(p)
-	if n > 0 {
-		_, _ = h.crc.Write(p[:n])
-		_, _ = h.sha.Write(p[:n])
-	}
-	return n, err
-}
-
-func (h *hashedReader) ReadByte() (byte, error) {
-	b, err := h.r.ReadByte()
-	if err != nil {
-		return 0, err
-	}
-	h.b1[0] = b
-	_, _ = h.crc.Write(h.b1[:])
-	_, _ = h.sha.Write(h.b1[:])
-	return b, nil
 }

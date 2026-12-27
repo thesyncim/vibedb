@@ -100,47 +100,14 @@ func (h *maxHeap) pop() candidate {
 	last := len(h.items) - 1
 	h.items[0] = h.items[last]
 	h.items = h.items[:last]
-	n := last
-	i := 0
-	for {
-		left := (i << 1) + 1
-		if left >= n {
-			break
-		}
-		largest := left
-		if right := left + 1; right < n && candidateLess(h.items[left], h.items[right]) {
-			largest = right
-		}
-		if !candidateLess(h.items[i], h.items[largest]) {
-			break
-		}
-		h.items[i], h.items[largest] = h.items[largest], h.items[i]
-		i = largest
-	}
+	siftDownMax(h.items, 0, last)
 	return top
 }
 
-// replaceTop overwrites the root (worst element) and sifts down in a single
-// O(log ef) pass without changing slice length (avoids pop+push double sift).
+// replaceTop performs a single sift without changing the heap's length.
 func (h *maxHeap) replaceTop(id uint32, dist float32) {
 	h.items[0] = candidate{id: id, dist: dist}
-	n := len(h.items)
-	i := 0
-	for {
-		left := (i << 1) + 1
-		if left >= n {
-			break
-		}
-		largest := left
-		if right := left + 1; right < n && candidateLess(h.items[left], h.items[right]) {
-			largest = right
-		}
-		if !candidateLess(h.items[i], h.items[largest]) {
-			break
-		}
-		h.items[i], h.items[largest] = h.items[largest], h.items[i]
-		i = largest
-	}
+	siftDownMax(h.items, 0, len(h.items))
 }
 
 // sortCandidates sorts items in ascending order of (dist, id) with 0 allocs/op.
@@ -166,7 +133,12 @@ func sortCandidates(items []candidate) {
 	for i := n/2 - 1; i >= 0; i-- {
 		siftDownMax(items, i, n)
 	}
-	for end := n - 1; end > 0; end-- {
+	drainMaxHeap(items)
+}
+
+// drainMaxHeap leaves the candidates in ascending order in their own storage.
+func drainMaxHeap(items []candidate) {
+	for end := len(items) - 1; end > 0; end-- {
 		items[0], items[end] = items[end], items[0]
 		siftDownMax(items, 0, end)
 	}
@@ -260,7 +232,6 @@ type SearchScratch struct {
 	querySQ8     []byte
 	querySQ4Even []byte
 	querySQ4Odd  []byte
-	rerankBuf    []candidate
 	exactOrds    []uint32
 	exactDists   []float32
 	exactFound   []bool
@@ -285,7 +256,6 @@ func newSearchScratch(dim int, quant Quantization, initNodes int) *SearchScratch
 		results:    maxHeap{items: make([]candidate, 0, 128)},
 		beam:       maxHeap{items: make([]candidate, 0, 128)},
 		queryF32:   make([]float32, dim),
-		rerankBuf:  make([]candidate, 0, 128),
 	}
 	switch quant {
 	case QuantSQ8:

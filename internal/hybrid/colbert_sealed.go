@@ -5,6 +5,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/colbert"
 	"github.com/thesyncim/vibedb/internal/filterset"
+	"github.com/thesyncim/vibedb/internal/idxutil"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -21,7 +22,7 @@ type SealedColBERTAdapter struct {
 	inited         bool
 	count          uint32
 	identityExtIDs bool
-	idToOrd        *u64ToU32Table
+	idToOrd        *idxutil.IDMap
 }
 
 var _ ColBERTReranker = (*SealedColBERTAdapter)(nil)
@@ -43,22 +44,16 @@ func (a *SealedColBERTAdapter) ensureInit() bool {
 	a.initOnce.Do(func() {
 		err := a.idx.WithOrdinalView(func(extIDs []uint64, deleted []uint64) error {
 			a.count = uint32(len(extIDs))
-			identity := true
-			for i, id := range extIDs {
-				if id != uint64(i) {
-					identity = false
-					break
-				}
-			}
+			identity := idxutil.IdentityIDs(extIDs)
 			a.identityExtIDs = identity
 			if !identity {
 				hasDel := len(deleted) > 0
-				m := newU64ToU32Table(len(extIDs))
+				m := idxutil.NewIDMap(len(extIDs))
 				for i, id := range extIDs {
 					if hasDel && bitsetHas(deleted, i) {
 						continue
 					}
-					m.set(id, uint32(i))
+					m.Set(id, uint32(i))
 				}
 				a.idToOrd = m
 			}
@@ -124,7 +119,7 @@ func (a *SealedColBERTAdapter) ResolveOrdinal(docID uint64) (uint32, bool) {
 		ord = uint32(docID)
 	} else {
 		var ok bool
-		ord, ok = a.idToOrd.get(docID)
+		ord, ok = a.idToOrd.Get(docID)
 		if !ok {
 			return 0, false
 		}
@@ -151,7 +146,7 @@ func (a *SealedColBERTAdapter) appendResolvedOrdinals(dst []uint32, candidateDoc
 		return dst
 	}
 	for _, id := range candidateDocIDs {
-		ord, ok := a.idToOrd.get(id)
+		ord, ok := a.idToOrd.Get(id)
 		if !ok {
 			continue
 		}

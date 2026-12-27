@@ -8,14 +8,15 @@
 // caller-owned scratch structures and open-addressed generation-stamped hash tables.
 package hybrid
 
-import "math"
+import (
+	"math"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
+)
 
 // Hit is one ranked document with its similarity/fused score, ordered
 // descending by Score (ties broken by ascending DocID).
-type Hit struct {
-	DocID uint64
-	Score float32
-}
+type Hit = idxutil.Hit
 
 // ScoreNorm selects per-list score normalization applied by FuseWeightedInto.
 type ScoreNorm uint8
@@ -87,20 +88,11 @@ func (s *FuseScratch) prepare(maxItems int) {
 	s.out = s.out[:0]
 }
 
-func hashDocID(id uint64) uint64 {
-	id ^= id >> 33
-	id *= 0xff51afd7ed558ccd
-	id ^= id >> 33
-	id *= 0xc4ceb9fe1a85ec53
-	id ^= id >> 33
-	return id
-}
-
 func (s *FuseScratch) addScore(docID uint64, delta float32) {
 	gen := s.gen
 	mask := s.mask
 	table := s.table
-	idx := hashDocID(docID) & mask
+	idx := idxutil.Mix64(docID) & mask
 	for {
 		slot := &table[idx]
 		if slot.gen != gen {
@@ -129,20 +121,12 @@ func (s *FuseScratch) finalizeTopK(topK int) []Hit {
 		slot := table[idx]
 		item := Hit{DocID: slot.docID, Score: slot.score}
 		if len(heap) < topK {
-			heap = pushHitHeap(heap, item)
-		} else if betterHit(item, heap[0]) {
-			replaceHitHeapRoot(heap, item)
+			heap = idxutil.FloatOrder.Push(heap, item)
+		} else if idxutil.FloatOrder.Better(item, heap[0]) {
+			idxutil.FloatOrder.ReplaceRoot(heap, item)
 		}
 	}
-	n := len(heap)
-	if cap(s.out) < n {
-		s.out = make([]Hit, n)
-	} else {
-		s.out = s.out[:n]
-	}
-	for i := n - 1; i >= 0; i-- {
-		heap, s.out[i] = popHitHeap(heap)
-	}
+	s.out = idxutil.FloatOrder.DrainInto(s.out, heap)
 	s.heap = heap[:0]
 	return s.out
 }
@@ -317,68 +301,4 @@ func FuseWeightedInto(lists [][]Hit, weights []float32, norm ScoreNorm, topK int
 		}
 	}
 	return scratch.finalizeTopK(topK)
-}
-
-func betterHit(a, b Hit) bool {
-	if a.Score != b.Score {
-		return a.Score > b.Score
-	}
-	return a.DocID < b.DocID
-}
-
-func worseHit(a, b Hit) bool {
-	if a.Score != b.Score {
-		return a.Score < b.Score
-	}
-	return a.DocID > b.DocID
-}
-
-func pushHitHeap(h []Hit, item Hit) []Hit {
-	h = append(h, item)
-	i := len(h) - 1
-	for i > 0 {
-		p := (i - 1) >> 1
-		if !worseHit(h[i], h[p]) {
-			break
-		}
-		h[i], h[p] = h[p], h[i]
-		i = p
-	}
-	return h
-}
-
-func siftDownHit(h []Hit, i int) {
-	n := len(h)
-	for {
-		l := (i << 1) + 1
-		if l >= n {
-			break
-		}
-		smallest := l
-		if r := l + 1; r < n && worseHit(h[r], h[l]) {
-			smallest = r
-		}
-		if !worseHit(h[smallest], h[i]) {
-			break
-		}
-		h[i], h[smallest] = h[smallest], h[i]
-		i = smallest
-	}
-}
-
-func replaceHitHeapRoot(h []Hit, item Hit) {
-	h[0] = item
-	siftDownHit(h, 0)
-}
-
-func popHitHeap(h []Hit) ([]Hit, Hit) {
-	top := h[0]
-	last := len(h) - 1
-	if last == 0 {
-		return h[:0], top
-	}
-	h[0] = h[last]
-	h = h[:last]
-	siftDownHit(h, 0)
-	return h, top
 }

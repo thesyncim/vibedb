@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 func makeClusteredTestDataset(n, dim, clusters int, seed int64) (vecs []float32, docIDs []uint64, queries [][]float32) {
@@ -383,7 +385,7 @@ func BenchmarkIVFRaBitQExMarkDeleted(b *testing.B) {
 		for i := range b.N {
 			clone := *base
 			clone.deleted = append([]uint64(nil), base.deleted...)
-			clone.slotByDoc = u64ToU32Table{}
+			clone.slotByDoc = idxutil.IDMap{}
 			clone.MarkDeleted(docIDs[i%len(docIDs)])
 		}
 	})

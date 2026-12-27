@@ -1,25 +1,6 @@
 package rangeidx
 
-func flatMapCap(count int) int {
-	if count <= 0 {
-		return 0
-	}
-	want := count + (count >> 2) + 4
-	capN := 16
-	for capN < want {
-		capN <<= 1
-	}
-	return capN
-}
-
-func mixU64(k uint64) uint64 {
-	k ^= k >> 30
-	k *= 0xbf58476d1ce4e5b9
-	k ^= k >> 27
-	k *= 0x94d049bb133111eb
-	k ^= k >> 31
-	return k
-}
+import "github.com/thesyncim/vibedb/internal/idxutil"
 
 // u64U64Map is a pointer-free open-addressing map[uint64]uint64 (16 B/slot, noscan)
 // with backward-shift deletion. Key 0 is stored out-of-band so every uint64 key
@@ -38,7 +19,7 @@ type u64U64Map struct {
 }
 
 func newU64U64Map(capHint int) u64U64Map {
-	n := flatMapCap(capHint)
+	n := idxutil.FlatCapacity(capHint)
 	if n == 0 {
 		return u64U64Map{}
 	}
@@ -61,7 +42,7 @@ func (m *u64U64Map) get(key uint64) (uint64, bool) {
 		return 0, false
 	}
 	mask := m.mask
-	i := mixU64(key) & mask
+	i := idxutil.SplitMix64(key) & mask
 	for {
 		e := m.entries[i]
 		if e.key == 0 {
@@ -86,7 +67,7 @@ func (m *u64U64Map) grow(newCap int) {
 		if e.key == 0 {
 			continue
 		}
-		i := mixU64(e.key) & mask
+		i := idxutil.SplitMix64(e.key) & mask
 		for m.entries[i].key != 0 {
 			i = (i + 1) & mask
 		}
@@ -109,7 +90,7 @@ func (m *u64U64Map) set(key, val uint64) {
 		m.grow(len(m.entries) << 1)
 	}
 	mask := m.mask
-	i := mixU64(key) & mask
+	i := idxutil.SplitMix64(key) & mask
 	for {
 		e := m.entries[i]
 		if e.key == 0 {
@@ -138,7 +119,7 @@ func (m *u64U64Map) del(key uint64) {
 		return
 	}
 	mask := m.mask
-	i := mixU64(key) & mask
+	i := idxutil.SplitMix64(key) & mask
 	for {
 		e := m.entries[i]
 		if e.key == 0 {
@@ -158,7 +139,7 @@ func (m *u64U64Map) del(key uint64) {
 			m.entries[hole] = u64U64Entry{}
 			return
 		}
-		ideal := mixU64(e.key) & mask
+		ideal := idxutil.SplitMix64(e.key) & mask
 		if (hole-ideal)&mask < (cur-ideal)&mask {
 			m.entries[hole] = e
 			hole = cur
@@ -178,7 +159,7 @@ type u64Set struct {
 }
 
 func newU64Set(capHint int) u64Set {
-	n := flatMapCap(capHint)
+	n := idxutil.FlatCapacity(capHint)
 	if n < 16 {
 		n = 16
 	}
@@ -199,7 +180,7 @@ func (s *u64Set) has(key uint64) bool {
 		return false
 	}
 	mask := s.mask
-	i := mixU64(key) & mask
+	i := idxutil.SplitMix64(key) & mask
 	for {
 		k := s.keys[i]
 		if k == 0 {
@@ -224,7 +205,7 @@ func (s *u64Set) grow(newCap int) {
 		if k == 0 {
 			continue
 		}
-		i := mixU64(k) & mask
+		i := idxutil.SplitMix64(k) & mask
 		for s.keys[i] != 0 {
 			i = (i + 1) & mask
 		}
@@ -246,7 +227,7 @@ func (s *u64Set) add(key uint64) {
 		s.grow(len(s.keys) << 1)
 	}
 	mask := s.mask
-	i := mixU64(key) & mask
+	i := idxutil.SplitMix64(key) & mask
 	for {
 		k := s.keys[i]
 		if k == 0 {
@@ -273,7 +254,7 @@ func (s *u64Set) del(key uint64) {
 		return
 	}
 	mask := s.mask
-	i := mixU64(key) & mask
+	i := idxutil.SplitMix64(key) & mask
 	for {
 		k := s.keys[i]
 		if k == 0 {
@@ -293,7 +274,7 @@ func (s *u64Set) del(key uint64) {
 			s.keys[hole] = 0
 			return
 		}
-		ideal := mixU64(k) & mask
+		ideal := idxutil.SplitMix64(k) & mask
 		if (hole-ideal)&mask < (cur-ideal)&mask {
 			s.keys[hole] = k
 			hole = cur

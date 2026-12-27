@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"syscall"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 // DefaultHashSeed is the default fixed seed used by Builder when no custom
@@ -24,7 +26,7 @@ type Builder struct {
 	normalizerHash [32]byte
 
 	nodes      []NodeMeta
-	keySeen    u64U32Map
+	keySeen    idxutil.FlatMap
 	outEdges   [][]CSREdge
 	inDegrees  []uint64
 	spans      []ProvenanceSpan
@@ -116,10 +118,10 @@ func (b *Builder) AddNode(meta NodeMeta) (uint32, error) {
 	}
 	id := uint32(len(b.nodes))
 	if meta.KeyHash != 0 {
-		if _, exists := b.keySeen.get(meta.KeyHash); exists {
+		if _, exists := b.keySeen.Get(meta.KeyHash); exists {
 			return InvalidNodeID, fmt.Errorf("%w: 0x%x", ErrDuplicateKeyHash, meta.KeyHash)
 		}
-		b.keySeen.set(meta.KeyHash, id)
+		b.keySeen.Set(meta.KeyHash, id)
 	}
 	meta.ID = id
 	if meta.Tree == (TreeLink{}) {
@@ -415,7 +417,7 @@ func (b *Builder) buildImage() ([]byte, error) {
 	hyperCount := b.hyperCount
 	docSpanCount := uint64(len(b.docSpans))
 
-	nonZeroKeys := b.keySeen.len()
+	nonZeroKeys := b.keySeen.Len()
 	hashCap, err := computeHashCap(nonZeroKeys)
 	if err != nil {
 		return nil, err

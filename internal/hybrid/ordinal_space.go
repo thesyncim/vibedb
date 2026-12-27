@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/colbert"
 	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibedb/internal/idxutil"
 	"github.com/thesyncim/vibedb/internal/sparsevec"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/tin"
@@ -42,7 +43,7 @@ type OrdinalSpace struct {
 	hasDeleted  bool
 	identity    bool
 	tinIdentity bool
-	idToOrd     *u64ToU32Table
+	idToOrd     *idxutil.IDMap
 	err         error
 }
 
@@ -205,7 +206,7 @@ func (s *OrdinalSpace) build() {
 		canonDel    []uint64
 		hasDeleted  bool
 		identity    = true
-		liveMap     *u64ToU32Table
+		liveMap     *idxutil.IDMap
 		canonExtTmp []uint64 // only populated when !identity && len(sources) > 1
 	)
 
@@ -218,12 +219,7 @@ func (s *OrdinalSpace) build() {
 			if uint64(canonCount) > math.MaxUint32 {
 				return fmt.Errorf("%w: ordinal count %d exceeds uint32", ErrOrdinalSpaceMismatch, canonCount)
 			}
-			for i, id := range extIDs {
-				if id != uint64(i) {
-					identity = false
-					break
-				}
-			}
+			identity = idxutil.IdentityIDs(extIDs)
 			if len(deleted) > 0 && countBitsPrefix(deleted, canonCount) > 0 {
 				words := (canonCount + 63) / 64
 				if words > len(deleted) {
@@ -234,12 +230,12 @@ func (s *OrdinalSpace) build() {
 				hasDeleted = true
 			}
 			if !identity {
-				liveMap = newU64ToU32Table(canonCount)
+				liveMap = idxutil.NewIDMap(canonCount)
 				for ord, id := range extIDs {
 					if hasDeleted && bitsetHas(canonDel, ord) {
 						continue
 					}
-					if prev, dup := liveMap.set(id, uint32(ord)); dup {
+					if prev, dup := liveMap.Set(id, uint32(ord)); dup {
 						return fmt.Errorf("%w: duplicate live external docID %d at ordinals %d and %d", ErrOrdinalSpaceMismatch, id, prev, ord)
 					}
 				}
@@ -307,7 +303,7 @@ func (s *OrdinalSpace) build() {
 				tailTextDocs = append(tailTextDocs, docID)
 				return true
 			}
-			if _, ok := liveMap.get(docID); ok {
+			if _, ok := liveMap.Get(docID); ok {
 				return true
 			}
 			tailTextDocs = append(tailTextDocs, docID)
@@ -334,21 +330,21 @@ func (s *OrdinalSpace) build() {
 					canonCount += len(tailTextDocs)
 				} else {
 					identity = false
-					liveMap = newU64ToU32Table(canonCount + len(tailTextDocs))
+					liveMap = idxutil.NewIDMap(canonCount + len(tailTextDocs))
 					for ord := 0; ord < canonCount; ord++ {
 						if hasDeleted && bitsetHas(canonDel, ord) {
 							continue
 						}
-						liveMap.set(uint64(ord), uint32(ord))
+						liveMap.Set(uint64(ord), uint32(ord))
 					}
 					for _, id := range tailTextDocs {
-						liveMap.set(id, uint32(canonCount))
+						liveMap.Set(id, uint32(canonCount))
 						canonCount++
 					}
 				}
 			} else {
 				for _, id := range tailTextDocs {
-					liveMap.set(id, uint32(canonCount))
+					liveMap.Set(id, uint32(canonCount))
 					canonCount++
 				}
 			}
@@ -427,11 +423,10 @@ func (s *OrdinalSpace) ResolveOrdinal(docID uint64) (uint32, bool) {
 		}
 		return ord, true
 	}
-	ord, ok := s.idToOrd.get(docID)
-	if !ok {
+	if s.idToOrd == nil {
 		return 0, false
 	}
-	return ord, true
+	return s.idToOrd.Get(docID)
 }
 
 // TinResolver returns the tin.OrdinalResolver to pass to TIN ScoreFilteredInto.

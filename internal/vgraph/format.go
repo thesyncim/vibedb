@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/idxutil"
 	"hash/crc32"
 	"math"
 
@@ -397,14 +398,6 @@ func sectionChecksums(b []byte) (uint32, uint64) {
 	return crc32.Checksum(b, crc32cTable), xxhash.Sum64(b)
 }
 
-// mix64 is the architecture-independent SplitMix64 finalizer used for
-// deterministic open-addressing probe indexing across 32-bit and 64-bit CPUs.
-func mix64(z uint64) uint64 {
-	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
-	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
-	return z ^ (z >> 31)
-}
-
 // HashKey computes a deterministic, architecture-independent 64-bit external
 // key hash parameterized by a generation's fixed HashSeed. A raw value of 0 is
 // remapped to 1 because KeyHash == 0 is reserved as the empty sentinel.
@@ -414,7 +407,7 @@ func HashKey(seed uint64, key []byte) uint64 {
 	binary.LittleEndian.PutUint64(seedBuf[:], seed)
 	_, _ = d.Write(seedBuf[:])
 	_, _ = d.Write(key)
-	h := mix64(d.Sum64() ^ seed)
+	h := idxutil.SplitMix64(d.Sum64() ^ seed)
 	if h == 0 {
 		return 1
 	}
@@ -422,7 +415,7 @@ func HashKey(seed uint64, key []byte) uint64 {
 }
 
 func hashSlotStart(seed, keyHash, mask uint64) uint64 {
-	return mix64(keyHash^seed) & mask
+	return idxutil.SplitMix64(keyHash^seed) & mask
 }
 
 func alignUpChecked(n, align uint64) (uint64, bool) {

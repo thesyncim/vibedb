@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/idxutil"
 )
 
 func TestRegression_CollectWindowCandsZeroesNegAndNaN(t *testing.T) {
@@ -73,11 +75,12 @@ func TestRegression_WANDNaNAndExtremeCosine(t *testing.T) {
 
 	nanHit := Hit{DocID: 1, Score: float32(math.NaN())}
 	finHit := Hit{DocID: 2, Score: 0.1}
-	if !betterHit(finHit, nanHit) || betterHit(nanHit, finHit) {
-		t.Fatal("betterHit NaN ordering violated")
+	if !idxutil.NaNLast.Better(finHit, nanHit) || idxutil.NaNLast.Better(nanHit, finHit) {
+		t.Fatal("NaN ordering violated")
 	}
-	if !worseHit(nanHit, finHit) || worseHit(finHit, nanHit) {
-		t.Fatal("worseHit NaN ordering violated")
+	heap := idxutil.NaNLast.Push([]Hit{finHit}, nanHit)
+	if heap[0].DocID != nanHit.DocID {
+		t.Fatal("NaN must be the worst hit at the heap root")
 	}
 
 	// CosineDistance extreme finite vectors (overflow and underflow in float32 normSq).
@@ -132,8 +135,8 @@ func TestRegression_CodecFloat16PersistAndNilSealed(t *testing.T) {
 		t.Fatalf("nil SealedIndexV2.Len() = %d, want 0", sNil.Len())
 	}
 
-	// flatMapCap extreme count overflow guard.
-	if got := flatMapCap(math.MaxInt); got <= 0 {
-		t.Fatalf("flatMapCap(MaxInt) = %d, want > 0", got)
+	// idxutil.FlatCapacity extreme count overflow guard.
+	if got := idxutil.FlatCapacity(math.MaxInt); got <= 0 {
+		t.Fatalf("idxutil.FlatCapacity(MaxInt) = %d, want > 0", got)
 	}
 }
