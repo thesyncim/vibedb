@@ -50,7 +50,14 @@ const runKeyBytes = 64
 // canHoldRunLocked reports whether the table's leaves may outgrow one leaf
 // while their rows wait.
 func (c *Table) canHoldRunLocked(state *fileStoreState) bool {
-	return c.useSyncPointCut() && !c.isColumnar() && c.checkpointGroup.Load() == nil &&
+	return !c.awaitsParentsLocked() && c.takesRunsLocked(state)
+}
+
+// takesRunsLocked is canHoldRunLocked for a table without a leaf that waits for
+// its parents. A leaf that filled up while one does would be rewritten, and wait
+// for its parents in turn.
+func (c *Table) takesRunsLocked(state *fileStoreState) bool {
+	return c.takesSyncPointCuts() && !c.isColumnar() && c.checkpointGroup.Load() == nil &&
 		!c.primaryBatchMaintainOverlaySlots(state.root)
 }
 

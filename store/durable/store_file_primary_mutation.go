@@ -786,9 +786,18 @@ func (c *Table) validatePrimarySchema(src []byte) error {
 // physical state immutable until the next fold. Recovery, online index work
 // and exceptional operations retain their established publication path.
 func (c *Table) useSyncPointCut() bool {
+	return c.takesSyncPointCuts() && !c.awaitsParentsLocked()
+}
+
+func (c *Table) takesSyncPointCuts() bool {
 	return c.syncPointCuts && c.packedLogicalCutEnabled() && c.syncJournalLane() &&
-		!c.journalBypass && !c.journalReplaying && !c.onlineIndexBuild.Load() &&
-		c.primaryTailSplit == nil && len(c.primaryPendingParents) == 0
+		!c.journalBypass && !c.journalReplaying && !c.onlineIndexBuild.Load()
+}
+
+// awaitsParentsLocked reports whether a rewritten leaf still waits for its
+// parents.
+func (c *Table) awaitsParentsLocked() bool {
+	return c.primaryTailSplit != nil || len(c.primaryPendingParents) != 0
 }
 
 // Try another journaled mutation on the current logical generation. Any
