@@ -48,7 +48,11 @@ func (s *colSort) begin(n int) []colSortKey {
 }
 
 // sort orders the rows 0 to n-1 into s.items.
-func (s *colSort) sort(n int) {
+func (s *colSort) sort(n int) { s.first(n, n) }
+
+// first is sort for a caller that reads only the first keep items. It may
+// leave rows that sort after them out of s.items.
+func (s *colSort) first(n, keep int) {
 	s.items = colGrow(s.items, n)
 	for i := range s.items {
 		s.items[i] = colKeyed{row: int32(i)}
@@ -72,6 +76,10 @@ func (s *colSort) sort(n int) {
 		sorted = s.items[i-1].key <= s.items[i].key
 	}
 	if !sorted {
+		if n >= colRadixRows && keep <= n/4 {
+			s.cut(total, keep)
+			n = len(s.items)
+		}
 		if n < colRadixRows {
 			slices.SortFunc(s.items, func(a, b colKeyed) int {
 				if c := cmp.Compare(a.key, b.key); c != 0 {
@@ -109,6 +117,29 @@ func (s *colSort) list(rows []int32) {
 	for i, row := range rows {
 		s.items[i] = colKeyed{row: row}
 	}
+}
+
+// cut drops rows whose leading key bits put them after the first keep rows. The
+// others stay in row order.
+func (s *colSort) cut(width, keep int) {
+	const digitBits = 8
+	shift := max(width-digitBits, 0)
+	var counts [1 << digitBits]int32
+	for i := range s.items {
+		counts[s.items[i].key>>shift&(1<<digitBits-1)]++
+	}
+	last, kept := 0, int(counts[0])
+	for kept < keep {
+		last++
+		kept += int(counts[last])
+	}
+	s.spare = colGrow(s.spare, len(s.items))
+	at := 0
+	for _, item := range s.items {
+		s.spare[at] = item
+		at += int(colBit(item.key>>shift <= uint64(last)))
+	}
+	s.items, s.spare = s.spare[:at], s.items
 }
 
 // radix sorts by the low width bits of the packed keys, a digit at a time.
