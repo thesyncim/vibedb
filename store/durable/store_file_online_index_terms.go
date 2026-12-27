@@ -548,10 +548,7 @@ func (r *onlineIndexRange) eachRun(
 			// Supplying that fact lets the canonical leaf builder choose
 			// its direct codec without materializing a component payload,
 			// exactly like the streamed checkpoint fold.
-			run.postings = append(run.postings, storeio.IndexTermLeafPosting{
-				Posting: storeio.TermPosting{TileID: item.tile, Rows: uint16(mathbits.OnesCount64(item.bits))},
-				Live:    &primaryExactChunk0LiveSentinel, Chunk0Bits: item.bits, Chunk0Only: true,
-			})
+			run.postings = append(run.postings, primaryExactChunk0Posting(item.tile, item.bits))
 		}
 		run.terms = append(run.terms, storeio.IndexTermLeafTerm{
 			Key: record, Postings: run.postings[first:len(run.postings):len(run.postings)],

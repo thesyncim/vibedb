@@ -1197,3 +1197,14 @@ func TestOnlineCreateIndexEvictedExactRootAdmission(t *testing.T) {
 		t.Fatalf("IndexCount after CreateIndex(idx_c) = %d, want 3", got)
 	}
 }
+
+func (c *Table) repartitionPrimaryForExactIndexLocked(ctx context.Context) error {
+	return c.repartitionPrimaryForExactIndexOwnedLocked(ctx, indexDDLOwner{})
+}
+
+// The build guard is deliberately absent from every mutation path. It is used
+// only to serialize DDL; optimistic leaf-reference reconciliation is what makes
+// ordinary reads and writes pay exactly zero for an online build.
+func (c *Table) onlineIndexBuilding() bool {
+	return c != nil && c.onlineIndexBuild.Load()
+}
