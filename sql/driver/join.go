@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -66,7 +67,7 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 	catalog *durable.DatabaseSnapshot,
 	driving string,
 	dependencies []physicalDependency,
-	pointKeys map[string][]string,
+	pointKeys []joinPointKeys,
 	bounds *primaryRangeBinding,
 ) (query.Source, error) {
 	rows := func(visit joinRowVisitor) error {
@@ -81,7 +82,7 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 			if snapshot == nil {
 				continue
 			}
-			if keys, filtered := pointKeys[dependency.name]; filtered {
+			if keys, filtered := lookupJoinPointKeys(pointKeys, dependency.name); filtered {
 				// Point-lookup only the primary keys admitted by top-level
 				// WHERE predicates, avoiding an O(N) scan and 16x heap copy
 				// of filtered-out rows.
@@ -178,7 +179,7 @@ func (c *conn) materializeDurableJoinSourceFiltered(
 // joinedPrimaryRange proves both inputs of an inner equijoin share a
 // single ordered key. Either side can supply a bound. Keep the original
 // predicates for SQL evaluation and decline expressions with extra sources.
-func (s *stmt) joinedPrimaryRange(meta map[string]joinTableKeyMeta, args []any) *primaryRangeBinding {
+func (s *stmt) joinedPrimaryRange(meta []joinTableKeyMeta, args []any) *primaryRangeBinding {
 	if len(meta) == 0 || s.tree == nil || s.tree.Select == nil {
 		return nil
 	}
@@ -200,7 +201,8 @@ func (s *stmt) joinedPrimaryRange(meta map[string]joinTableKeyMeta, args []any) 
 	if left == nil || right == nil || left.Source == right.Source || left.MergedUsing != 0 || right.MergedUsing != 0 {
 		return nil
 	}
-	x, y := meta[a.Name], meta[b.Name]
+	x, _ := lookupJoinTableKeyMeta(meta, a.Name)
+	y, _ := lookupJoinTableKeyMeta(meta, b.Name)
 	if x.columnar || y.columnar || x.primaryKey == "" || x.primaryKey != y.primaryKey || x.maxKeyBytes <= 0 || y.maxKeyBytes <= 0 {
 		return nil
 	}
@@ -220,18 +222,69 @@ func (s *stmt) joinedPrimaryRange(meta map[string]joinTableKeyMeta, args []any) 
 }
 
 type joinTableKeyMeta struct {
+	table       string
 	primaryKey  string // rowKeyPath of the table
 	maxKeyBytes int
 	columnar    bool
+}
+
+type joinPointKeys struct {
+	table string
+	keys  []string
+}
+
+func sortJoinTableKeyMeta(meta []joinTableKeyMeta) {
+	if len(meta) <= 16 {
+		return
+	}
+	slices.SortFunc(meta, func(a, b joinTableKeyMeta) int {
+		return cmp.Compare(a.table, b.table)
+	})
+}
+
+func lookupJoinTableKeyMeta(meta []joinTableKeyMeta, table string) (joinTableKeyMeta, bool) {
+	if len(meta) <= 16 {
+		for i := range meta {
+			if meta[i].table == table {
+				return meta[i], true
+			}
+		}
+		return joinTableKeyMeta{}, false
+	}
+	i, ok := slices.BinarySearchFunc(meta, table, func(m joinTableKeyMeta, target string) int {
+		return cmp.Compare(m.table, target)
+	})
+	if !ok {
+		return joinTableKeyMeta{}, false
+	}
+	return meta[i], true
+}
+
+func lookupJoinPointKeys(pointKeys []joinPointKeys, table string) ([]string, bool) {
+	if len(pointKeys) <= 16 {
+		for i := range pointKeys {
+			if pointKeys[i].table == table {
+				return pointKeys[i].keys, true
+			}
+		}
+		return nil, false
+	}
+	i, ok := slices.BinarySearchFunc(pointKeys, table, func(p joinPointKeys, target string) int {
+		return cmp.Compare(p.table, target)
+	})
+	if !ok {
+		return nil, false
+	}
+	return pointKeys[i].keys, true
 }
 
 // extractJoinPrimaryPointKeys inspects top-level AND conjuncts in a simple
 // inner/cross multi-table SELECT for primary-key equality/IN filters that can
 // be executed as O(log N) durable point lookups before heap join materialization.
 func (s *stmt) extractJoinPrimaryPointKeys(
-	meta map[string]joinTableKeyMeta,
+	meta []joinTableKeyMeta,
 	args []any,
-) map[string][]string {
+) []joinPointKeys {
 	if s == nil || s.tree == nil || s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
 		len(meta) == 0 {
 		return nil
@@ -299,7 +352,7 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 			return
 		}
 		tbl := sel.From[src].Name
-		km, ok := meta[tbl]
+		km, ok := lookupJoinTableKeyMeta(meta, tbl)
 		if !ok || km.columnar || km.primaryKey == "" || km.maxKeyBytes <= 0 {
 			return
 		}
@@ -317,13 +370,13 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 	}
 	walk(sel.Where)
 
-	var out map[string][]string
+	var out []joinPointKeys
 	for src, cand := range best {
 		if cand.expr == nil {
 			continue
 		}
 		tbl := sel.From[src].Name
-		km := meta[tbl]
+		km, _ := lookupJoinTableKeyMeta(meta, tbl)
 		rawKeys, err := bindPrimaryPredicateKeys(cand.expr, args, nil, km.maxKeyBytes)
 		if err != nil {
 			continue
@@ -355,10 +408,12 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 		} else {
 			dedup = append(dedup, rawKeys...)
 		}
-		if out == nil {
-			out = make(map[string][]string, 2)
-		}
-		out[tbl] = dedup
+		out = append(out, joinPointKeys{table: tbl, keys: dedup})
+	}
+	if len(out) > 16 {
+		slices.SortFunc(out, func(a, b joinPointKeys) int {
+			return cmp.Compare(a.table, b.table)
+		})
 	}
 	return out
 }
