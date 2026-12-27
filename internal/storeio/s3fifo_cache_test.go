@@ -193,7 +193,7 @@ func runClockMissRatio(capacity int, trace []uint64) float64 {
 }
 
 func TestS3FIFOZeroAllocsWarm(t *testing.T) {
-	if vjwRaceEnabled() {
+	if compactInPlaceRaceEnabled() {
 		t.Skip("alloc checks run without -race")
 	}
 	c := NewS3FIFOCache(1024, 16)

@@ -266,20 +266,20 @@ func TestLedgerStatsIncludesOffHeapMemlife(t *testing.T) {
 	ledger := testLedger(t, 128<<20)
 	before := ledger.Stats().OffHeap
 	const sz = 16 << 10
-	memlife.AddLive(memlife.TagCowBranch, sz)
+	memlife.AddLive(memlife.TagStoreIOArena, sz)
 	mid := ledger.Stats().OffHeap
-	if mid.Tags[memlife.TagCowBranch].LiveBytes != before.Tags[memlife.TagCowBranch].LiveBytes+sz {
-		memlife.SubLive(memlife.TagCowBranch, sz)
-		t.Fatalf("OffHeap TagCowBranch live = %d, want %d", mid.Tags[memlife.TagCowBranch].LiveBytes, before.Tags[memlife.TagCowBranch].LiveBytes+sz)
+	if mid.Tags[memlife.TagStoreIOArena].LiveBytes != before.Tags[memlife.TagStoreIOArena].LiveBytes+sz {
+		memlife.SubLive(memlife.TagStoreIOArena, sz)
+		t.Fatalf("OffHeap TagStoreIOArena live = %d, want %d", mid.Tags[memlife.TagStoreIOArena].LiveBytes, before.Tags[memlife.TagStoreIOArena].LiveBytes+sz)
 	}
 	if mid.TotalPeakBytes < mid.TotalLiveBytes {
-		memlife.SubLive(memlife.TagCowBranch, sz)
+		memlife.SubLive(memlife.TagStoreIOArena, sz)
 		t.Fatalf("OffHeap peak %d < live %d", mid.TotalPeakBytes, mid.TotalLiveBytes)
 	}
-	memlife.SubLive(memlife.TagCowBranch, sz)
+	memlife.SubLive(memlife.TagStoreIOArena, sz)
 	after := ledger.Stats().OffHeap
-	if after.Tags[memlife.TagCowBranch].LiveBytes != before.Tags[memlife.TagCowBranch].LiveBytes {
-		t.Fatalf("OffHeap TagCowBranch live after SubLive = %d, want %d", after.Tags[memlife.TagCowBranch].LiveBytes, before.Tags[memlife.TagCowBranch].LiveBytes)
+	if after.Tags[memlife.TagStoreIOArena].LiveBytes != before.Tags[memlife.TagStoreIOArena].LiveBytes {
+		t.Fatalf("OffHeap TagStoreIOArena live after SubLive = %d, want %d", after.Tags[memlife.TagStoreIOArena].LiveBytes, before.Tags[memlife.TagStoreIOArena].LiveBytes)
 	}
 	if a := testing.AllocsPerRun(200, func() { _ = ledger.Stats() }); a != 0 {
 		t.Fatalf("Ledger.Stats allocs = %.2f, want 0", a)

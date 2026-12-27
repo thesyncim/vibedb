@@ -262,7 +262,7 @@ func TestMVCCBitset1MOverheadReport(t *testing.T) {
 type pgTupleHeader struct {
 	xmin uint64
 	xmax uint64
-	cid  uint64 // 24 B/row mimicking PostgreSQL tuple header overhead
+	_    uint64 // 24 B/row mimicking PostgreSQL tuple header overhead
 }
 
 func BenchmarkMVCCBitset1MScan(b *testing.B) {

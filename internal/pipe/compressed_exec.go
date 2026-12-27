@@ -32,10 +32,6 @@ func (a *i128Acc) addU128(hi, lo uint64) {
 	a.hi += hi + carry
 }
 
-func (a *i128Acc) addI64(v int64) {
-	a.addU128(uint64(v>>63), uint64(v))
-}
-
 func (a *i128Acc) addMulI64(x, y int64) {
 	if x == 0 || y == 0 {
 		return
