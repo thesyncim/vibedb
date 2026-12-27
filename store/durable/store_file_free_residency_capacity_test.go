@@ -45,7 +45,7 @@ func TestFreeLogSealedCapacityServesWritesFromNonResidentSegments(t *testing.T) 
 		t.Fatal(err)
 	}
 	_ = file.Close()
-	file, fs = openRetireFixture(t, path, options)
+	_, fs = openRetireFixture(t, path, options)
 	freed := 0
 	for i := 1; i < rows-1; i += 2 {
 		if _, err := fs.Delete([]byte(fmt.Sprintf("k%05d", i))); err != nil {

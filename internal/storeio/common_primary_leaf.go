@@ -1059,41 +1059,6 @@ func commonPrimaryLeafUnusedBitsZero(encoded []byte, usedBits int) bool {
 	return encoded[len(encoded)-1]&^byte((1<<uint(usedBits&7))-1) == 0
 }
 
-func commonPrimaryLeafPackedByteAt(src []byte, bit int) byte {
-	at := bit >> 3
-	if at >= len(src) {
-		return 0
-	}
-	value := uint16(src[at])
-	if at+1 < len(src) {
-		value |= uint16(src[at+1]) << 8
-	}
-	return byte(value >> uint(bit&7))
-}
-
-func commonPrimaryLeafDeletePackedField(
-	dst, src []byte, oldBits, start, width int,
-) {
-	newBits := oldBits - width
-	whole := start >> 3
-	copy(dst[:whole], src[:whole])
-	out := whole
-	if keep := start & 7; keep != 0 {
-		mask := byte(1<<uint(keep)) - 1
-		dst[out] = src[out]&mask |
-			commonPrimaryLeafPackedByteAt(src, start+width)<<uint(keep)
-		out++
-	}
-	for ; out < len(dst); out++ {
-		dst[out] = commonPrimaryLeafPackedByteAt(
-			src, out*8+width,
-		)
-	}
-	if used := newBits & 7; used != 0 {
-		dst[len(dst)-1] &= byte(1<<uint(used)) - 1
-	}
-}
-
 func (v *CommonPrimaryLeafView) validateSlotRank(
 	slot uint8, rank int, control byte, seen *[4]uint64,
 ) bool {

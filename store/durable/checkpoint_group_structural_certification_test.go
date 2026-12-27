@@ -47,12 +47,6 @@ func structuralCertificationExactOptions(options Options) Options {
 	return options
 }
 
-func newStructuralCertificationGroup(
-	t *testing.T,
-) (string, []NamedTable, *TxnLog, *CheckpointGroup, Options) {
-	return newStructuralCertificationGroupWithOptions(t, structuralCertificationOptions())
-}
-
 func newStructuralCertificationGroupWithOptions(
 	t *testing.T, options Options,
 ) (string, []NamedTable, *TxnLog, *CheckpointGroup, Options) {
@@ -238,15 +232,6 @@ func requireStructuralCertificationRowsWithValue(
 			t.Fatalf("row %d = %q, want %q", row, got, want)
 		}
 	}
-}
-
-func requireStructuralCertificationSnapshotRows(
-	t testing.TB, snapshot *Snapshot, first, last int, present bool,
-) {
-	requireStructuralCertificationSnapshotRowsWithValue(
-		t, snapshot, first, last, present,
-		func(row int) []byte { return []byte(fmt.Sprintf(`{"n":%d}`, row)) },
-	)
 }
 
 func requireStructuralCertificationSnapshotRowsWithValue(

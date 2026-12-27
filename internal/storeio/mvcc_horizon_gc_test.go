@@ -85,7 +85,7 @@ func TestMVCCHorizonIsolationAndInlineFold100K(t *testing.T) {
 
 	// Releasing the OLAP reader allows the next write to fold down to 1 version.
 	eventsHorizon.Release(&olapTok)
-	hBuf, err = eventsChain.AppendAndFold(eventsHorizon, lastTS+1, 42, false, hBuf)
+	_, err = eventsChain.AppendAndFold(eventsHorizon, lastTS+1, 42, false, hBuf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,8 +162,7 @@ func TestMVCCHorizonMultipleReadersAndTombstones(t *testing.T) {
 func TestMVCCHorizonConcurrentOverflowAndRace(t *testing.T) {
 	th := NewTableHorizon(99)
 	var chain MVCCVersionChain
-	var hBuf []uint64
-	hBuf, _ = chain.AppendAndFold(th, 1, 1, false, hBuf)
+	_, _ = chain.AppendAndFold(th, 1, 1, false, nil)
 
 	// Hold > HorizonMaxSlots concurrent readers to verify overflow path under -race.
 	const numReaders = HorizonMaxSlots + 16

@@ -41,11 +41,7 @@ type UnifiedEqFilter struct {
 	numberIDs      []uint64
 
 	// Per-leaf state, rebuilt by prepareLeaf for each engaged unified leaf.
-	prepared      bool
-	dict          int16
-	dictNumbers   [2]uint64
-	templateCount int
-	holes         [unifiedMaxTemplates]int16
+	prepared bool
 }
 
 // UnifiedIntegerOrderFilter is the strict storage-native predicate for one

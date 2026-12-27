@@ -379,7 +379,6 @@ func BenchmarkDurableGroupCommit(b *testing.B) {
 			var completed atomic.Uint64
 
 			b.ResetTimer()
-			started := time.Now()
 			for c := 0; c < clients; c++ {
 				go func(id int) {
 					defer done.Done()
@@ -397,7 +396,7 @@ func BenchmarkDurableGroupCommit(b *testing.B) {
 				}(c)
 			}
 			startBarrier.Wait()
-			started = time.Now()
+			started := time.Now()
 			close(ready)
 			done.Wait()
 			elapsed := time.Since(started)
@@ -444,7 +443,6 @@ func BenchmarkDurableGroupCommit(b *testing.B) {
 		var firstErr error
 		var completed atomic.Uint64
 		b.ResetTimer()
-		started := time.Now()
 		for c := 0; c < clients; c++ {
 			go func(id int) {
 				defer done.Done()
@@ -462,7 +460,7 @@ func BenchmarkDurableGroupCommit(b *testing.B) {
 			}(c)
 		}
 		startBarrier.Wait()
-		started = time.Now()
+		started := time.Now()
 		close(ready)
 		done.Wait()
 		elapsed := time.Since(started)

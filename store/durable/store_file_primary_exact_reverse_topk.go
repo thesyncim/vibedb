@@ -40,7 +40,6 @@ type OrderedTopKScratch struct {
 	lastKey    []byte
 	termRefs   []orderedTopKPosting
 	maskProj   storeio.MaskProjectScratch
-	rawScratch []byte
 
 	// Per-chunk bucket-coalesced extraction scratch (0 B/0 warm).
 	buckets     []orderedTopKBucket
@@ -1054,17 +1053,6 @@ func checkOrderedTermKeyPrefix(
 		return false, 0
 	}
 	return checkOrderedTermKeyAtTracked(key, 0, 0, prefixLen, minArity, orderKinds, orderKindsSet)
-}
-
-func checkOrderedTermKeyAt(
-	key []byte,
-	startOffset, startCount int,
-	prefixLen, minArity int,
-	orderKinds *[store.MaxIndexColumns]orderedkey.Kind,
-	orderKindsSet *[store.MaxIndexColumns]bool,
-) bool {
-	ok, _ := checkOrderedTermKeyAtTracked(key, startOffset, startCount, prefixLen, minArity, orderKinds, orderKindsSet)
-	return ok
 }
 
 // checkOrderedAscSuffix validates the non-prefix suffix of an index key whose

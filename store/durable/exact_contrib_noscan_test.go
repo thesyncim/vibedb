@@ -186,7 +186,7 @@ func BenchmarkExactBucketIndexContribution(b *testing.B) {
 				m[string(arena[start:])] = uint16(i)
 				masks = append(masks, [4]uint64{uint64(i)})
 			}
-			if len(m) != nTerms {
+			if len(m) != nTerms || len(masks) != nTerms {
 				b.Fatal("bad len")
 			}
 		}

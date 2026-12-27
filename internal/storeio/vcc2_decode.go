@@ -760,9 +760,8 @@ func (v *VCC2View) DecodeStringAtWithScratchInto(col, row int, dst []byte, sc *V
 		}
 	}
 	var rowsBuf [][]byte
-	var arena []byte
 	var err error
-	rowsBuf, arena, err = v.DecodeStringColumnInto(col, rowsBuf, arena, sc)
+	rowsBuf, _, err = v.DecodeStringColumnInto(col, rowsBuf, nil, sc)
 	if err != nil {
 		return dst, false
 	}

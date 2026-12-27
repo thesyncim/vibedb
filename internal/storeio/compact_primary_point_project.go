@@ -78,7 +78,6 @@ type CompactPointScratch struct {
 	// Ephemeral pointer-free VKL1 restart-block locator (zero bytes on disk).
 	vkl1 vkl1LeafModel
 
-	rawBuf   []byte
 	unqBuf   []byte
 	valueBuf []byte
 	needed   [maxCompactPointCols]uint8

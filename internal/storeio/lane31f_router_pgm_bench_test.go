@@ -131,9 +131,8 @@ func BenchmarkLane31FBuildLocatorEntriesInto(b *testing.B) {
 	fillEmptyTabletIDs(locator[:])
 	leaves := make([]SegmentedTabletRouterLeaf, 3072)
 	for i := range leaves {
-		localID := uint16((i * 197) & (TabletLocalIdentityLocalCount - 1))
 		// Guarantee uniqueness for modular stride.
-		localID = uint16(i)
+		localID := uint16(i)
 		leaves[i] = SegmentedTabletRouterLeaf{LocalID: localID}
 		binary.LittleEndian.PutUint16(locator[int(localID)*2:], uint16(i/256)<<8|uint16(i&255))
 	}

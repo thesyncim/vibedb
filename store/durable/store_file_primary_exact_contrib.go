@@ -8,7 +8,6 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // exactBucketIndexContribution stores one physical index's per-term quadrant
@@ -176,10 +175,6 @@ func (c *exactBucketIndexContribution) intern(key []byte, rows, seen int) uint16
 		c.insertSlotHash(h, id)
 	}
 	return id
-}
-
-func (c exactBucketIndexContribution) lookup(term string) ([4]uint64, bool) {
-	return c.lookupBytes(byteview.Bytes(term))
 }
 
 func (c exactBucketIndexContribution) lookupBytes(key []byte) ([4]uint64, bool) {

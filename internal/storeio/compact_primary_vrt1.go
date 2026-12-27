@@ -174,10 +174,7 @@ type VRT1ColumnInput struct {
 type VRT1StripeScratch struct {
 	ints       []int64
 	floats     []float64
-	bools      []bool
 	texts      [][]byte
-	uuids      [][16]byte
-	nulls      []byte
 	packed     []byte
 	dictBuf    []byte
 	dictOffs   []uint32

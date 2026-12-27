@@ -212,7 +212,6 @@ type SOTAEngine struct {
 	encVal    []byte
 	vpkEncSc  storeio.VPK1EncodeScratch
 	vpkOutBuf []byte
-	readRow   SOTARow
 	coldCount uint64
 }
 

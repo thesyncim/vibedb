@@ -49,7 +49,6 @@ type compactPrimaryUnionScratch struct {
 	shapeEnds    []uint16
 	shapeOrder   []uint16
 	shapeCodes   []byte
-	overflow     []byte
 	members      []unionMember
 	rowMemStart  []uint32
 	rowMemEnd    []uint32
@@ -79,7 +78,6 @@ type compactPrimaryUnionScratch struct {
 	kvValsRaw    [][]byte
 	kvCountArena []byte
 	kvCountEnds  []uint32
-	colStreamOff []int
 	keyBlock     []byte
 }
 

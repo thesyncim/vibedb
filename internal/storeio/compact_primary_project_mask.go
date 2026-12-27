@@ -1699,14 +1699,14 @@ func (sc *MaskProjectScratch) decodeSingleShapeDirectColumn(
 			if mode == 4 || mode == 0 {
 				primed := false
 				var blk, stp, pos int
-				var iv int64
+				var iv, prevVal int64
 				for ri, rank := range ranks {
 					coord := st.shapeCoordinate(rank, ords[ri])
 					var ok bool
 					if mode == 4 {
-						iv, blk, stp, iv, pos, ok = packedDeltaIntegerSeq(st, 2, coord, primed, blk, stp, iv, pos)
+						iv, blk, stp, prevVal, pos, ok = packedDeltaIntegerSeq(st, 2, coord, primed, blk, stp, prevVal, pos)
 					} else {
-						iv, blk, stp, iv, pos, ok = uvarintDeltaIntegerSeq(st, 2, coord, primed, blk, stp, iv, pos)
+						iv, blk, stp, prevVal, pos, ok = uvarintDeltaIntegerSeq(st, 2, coord, primed, blk, stp, prevVal, pos)
 					}
 					if !ok {
 						return false

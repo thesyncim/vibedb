@@ -354,11 +354,9 @@ type tableWriteLane struct {
 	materializationBlock     *storemem.Block
 	materializationBefore    []byte
 	materializationAfter     []byte
-	// ingest is IngestSorted's reusable workspace. ingestDeferFlush skips the
-	// per-generation flush of ingest publications inside a redo-owned window,
-	// and structuralCountDelta carries a stager's document-count change into
-	// commitPrimaryStructural.
-	ingest                     *ingestWorkspace
+	// ingestDeferFlush skips the per-generation flush of ingest publications
+	// inside a redo-owned window, and structuralCountDelta carries a stager's
+	// document-count change into commitPrimaryStructural.
 	ingestDeferFlush           bool
 	structuralCountDelta       int64
 	primaryUnifiedIndexScratch []vibejson.IndexEntry
@@ -389,14 +387,11 @@ type tableWriteLane struct {
 	// overflowRetireScratch enumerates a superseded value's overflow-extent chain
 	// for retirement when a Put replaces or a Delete removes an out-of-line value.
 	overflowRetireScratch []storeio.PageRef
-	// overflowRefScratch and overflowPageScratch stage one out-of-line value's
-	// VOLATILE overflow chain on the deferred-canonical lane: the freshly minted
-	// extent identities and one reusable MaxPageSize encode buffer admitted through
-	// AdmitBufferedDirty. overflowValueScratch reassembles a chain's value when
-	// the exact index derives its terms or tail reclaim relocates the chain.
-	// All three are writer-private and reused, so a steady-state buffered overflow
-	// Put allocates nothing here.
-	overflowRefScratch      []storeio.PageRef
+	// overflowPageScratch stages one out-of-line value's reusable MaxPageSize
+	// encode buffer admitted through AdmitBufferedDirty. overflowValueScratch
+	// reassembles a chain's value when the exact index derives its terms or tail
+	// reclaim relocates the chain. Both are writer-private and reused, so a
+	// steady-state buffered overflow Put allocates nothing here.
 	overflowPageScratch     []byte
 	overflowValueScratch    []byte
 	overflowCompressScratch []byte
@@ -596,18 +591,11 @@ type tableIndexes struct {
 	quietExactScratch    []primaryExactResident
 	foldLeafBuilder      storeio.IndexTermLeafBuilder
 	// fold* slices are the streamed checkpoint fold's writer-owned scratch:
-	// the resolved changed-tile set, per-index entry ordering, per-term
-	// overlay tiles, the flat term/posting builder inputs, and the base-key
-	// arena with its rebind offsets. All transient within one fold call
-	// (AppendIndexTermLeaf copies everything), so reuse is safe and keeps
-	// the steady-state fold free of resolve-side allocation.
-	foldChangedTiles   []primaryExactProbeTile
-	foldEntryScratch   []uint32
-	foldTileScratch    []primaryExactProbeTile
-	foldTermScratch    []storeio.IndexTermLeafTerm
-	foldPostingScratch []storeio.IndexTermLeafPosting
-	foldKeyArena       []byte
-	foldKeyOffsets     []int
+	// the resolved changed-tile set, per-index entry ordering, and per-term
+	// overlay tiles. Transient within one fold call.
+	foldChangedTiles []primaryExactProbeTile
+	foldEntryScratch []uint32
+	foldTileScratch  []primaryExactProbeTile
 	// foldPlanScratch/foldRunScratch/foldDirtyRunScratch are the dirty-leaf
 	// fold's classification scratch: one plan per touched (index, term), the
 	// rule-1 run decomposition of the current leaf set, and the dirty-run

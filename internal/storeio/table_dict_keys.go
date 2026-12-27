@@ -28,16 +28,6 @@ func (idx *tableDictKeyIndex) reset() {
 	idx.data = idx.data[:0]
 }
 
-func (idx *tableDictKeyIndex) clone() tableDictKeyIndex {
-	return tableDictKeyIndex{
-		bloom: cloneSlice(idx.bloom),
-		exact: cloneSlice(idx.exact),
-		span:  cloneSlice(idx.span),
-		ends:  cloneSlice(idx.ends),
-		data:  bytes.Clone(idx.data),
-	}
-}
-
 func tableDictKeyBloomBits(key []byte) uint64 {
 	h := tableDictFNV64(key)
 	h2 := bits.RotateLeft64(h*0x9e3779b97f4a7c15, 29) ^ (h >> 17)

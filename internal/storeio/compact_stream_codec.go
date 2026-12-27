@@ -397,7 +397,6 @@ func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, li
 		s.structural.candBuf = enc
 		if len(enc) < bestLen {
 			dst = append(dst[:0], enc...)
-			bestLen = len(enc)
 			bestKind = StructuralIP
 		}
 	}
@@ -491,7 +490,6 @@ func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (
 		s.structural.candBuf = enc
 		if len(enc) < bestLen {
 			dst = append(dst[:0], enc...)
-			bestLen = len(enc)
 			bestKind = StructuralIP
 		}
 	}

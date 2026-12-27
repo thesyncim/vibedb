@@ -166,7 +166,7 @@ func residencyLaneImage(t *testing.T, fixture retireFixture) (storeImage, retire
 				entry.err = err
 				return
 			}
-			if _, err := c.Put([]byte("k00000"), []byte(retireFixtureDoc(0, 0))); err == nil {
+			if _, err = c.Put([]byte("k00000"), []byte(retireFixtureDoc(0, 0))); err == nil {
 				err = c.Close()
 			} else {
 				_ = c.Close()

@@ -64,9 +64,7 @@ func (v *BitWeavingView) Base() uint64 { return v.base }
 
 // BitWeavingScratch holds reusable scratch buffers for zero-alloc warm encode
 // and decode calls.
-type BitWeavingScratch struct {
-	words []uint64
-}
+type BitWeavingScratch struct{}
 
 func bwvMask(w uint8) uint64 {
 	if w == 64 {
@@ -90,12 +88,6 @@ func bwvGroupWordCount(numWords, groupIdx int) int {
 		return bwvGroupWords
 	}
 	return rem
-}
-
-func bwvSliceWordOffset(numWords, bitWidth int, groupIdx, sliceIdx, localWord int) int {
-	gStart := groupIdx * bwvGroupWords
-	gw := bwvGroupWordCount(numWords, groupIdx)
-	return (gStart*bitWidth + sliceIdx*gw + localWord) * 8
 }
 
 func bwvInt64ToOrdered(v int64) uint64 {

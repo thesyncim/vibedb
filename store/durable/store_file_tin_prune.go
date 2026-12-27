@@ -93,13 +93,6 @@ type tinSlotMap struct {
 	rows      int
 }
 
-func (m *tinSlotMap) count() int {
-	if m == nil {
-		return 0
-	}
-	return len(m.slots) + len(m.appended)
-}
-
 func (m *tinSlotMap) slotAt(ord uint64) (TinSlotHit, bool) {
 	if m == nil {
 		return TinSlotHit{}, false

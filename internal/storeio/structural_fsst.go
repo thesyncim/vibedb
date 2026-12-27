@@ -127,33 +127,6 @@ func (t *fsstCountTable) inc(sym fsstSymbol) {
 	}
 }
 
-func (t *fsstCountTable) incPair2(val uint64) {
-	gen := t.gen
-	gl := (gen << 4) | 2
-	mask := t.mask
-	slots := t.slots
-	i := fsstMixSym(val, 2) & mask
-	for {
-		s := &slots[i]
-		sgl := s.genLen
-		if sgl == gl && s.val == val {
-			s.count++
-			return
-		}
-		if sgl>>4 != gen {
-			s.val = val
-			s.count = 1
-			s.genLen = gl
-			t.active = append(t.active, i)
-			if len(t.active)*2 > len(slots) {
-				t.grow()
-			}
-			return
-		}
-		i = (i + 1) & mask
-	}
-}
-
 type fsstGainSlot struct {
 	val    uint64
 	gain   uint64
@@ -355,10 +328,7 @@ type fsstScratch struct {
 	compBuf     []byte
 	compLens    []int
 	bytesList   []fsstByteCount
-	pairCounts  fsstCountTable
 	directPairs fsstDirectCountTable
-	candsMap    fsstGainTable
-	cands       []fsstCand
 	hintBody    []byte
 }
 
@@ -510,10 +480,6 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 	dst = encodeRawOffsetsFromLens(dst, compLens)
 	dst = append(dst, compBuf...)
 	return dst, true
-}
-
-func (c *StructuralColumn) parseFSST(body []byte) error {
-	return c.parseFSSTMode(body, true)
 }
 
 func (c *StructuralColumn) parseFSSTMode(body []byte, validate bool) error {

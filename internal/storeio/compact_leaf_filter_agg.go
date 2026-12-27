@@ -54,12 +54,10 @@ func (v *CompactPrimaryStripeView) WithTableDict(dict *TableDict) CompactPrimary
 const maxLeafAggs = 32
 
 type leafAggBinding struct {
-	col     int // >=0: hole/union col, -1: absent, -2: constant (stored in constBuf[off:off+ln])
-	always  bool
-	varIdx  int
-	stream  compactStreamView
-	constOf int32
-	constLn int32
+	col    int // >=0: hole/union col, -1: absent, -2: constant (stored in constBuf[off:off+ln])
+	always bool
+	varIdx int
+	stream compactStreamView
 }
 
 // ExecuteLateMatAgg evaluates query over v in compressed space and accumulates

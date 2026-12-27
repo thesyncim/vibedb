@@ -2207,41 +2207,6 @@ func (c *Table) ExpireWideColumnarBefore(
 
 // --- Point lookup & decode helpers for wide overflow leaves -----------------
 
-func (c *Table) findKeyInWideColumnarLeaf(
-	lease *storeio.PageLease,
-	view *storeio.ColumnarPrimaryLeafView,
-	key []byte,
-	state *fileStoreState,
-) (int, bool, error) {
-	if !view.HasKeysOverflow() {
-		idx, found := view.FindKey(key)
-		lease.Release()
-		return idx, found, nil
-	}
-	if fk, ok := view.FirstKey(); ok && bytes.Compare(key, fk) < 0 {
-		lease.Release()
-		return 0, false, nil
-	}
-	if lk, ok := view.ExtLastKey(); ok && bytes.Compare(key, lk) > 0 {
-		lease.Release()
-		return 0, false, nil
-	}
-	kHead := view.KeyOverflowHead()
-	kTotal := view.KeyBlockTotalBytes()
-	rows := view.Len()
-	lease.Release()
-	keyBuf, err := c.readColumnarOverflowChainInto(nil, kHead, kTotal, state)
-	if err != nil {
-		return 0, false, err
-	}
-	keys, _, ok := storeio.DecodeKeyBlockInto(keyBuf, rows, nil, nil)
-	if !ok {
-		return 0, false, storeio.ErrCommonPrimaryLeafCorrupt
-	}
-	idx, found := slices.BinarySearchFunc(keys, key, bytes.Compare)
-	return idx, found, nil
-}
-
 func (c *Table) streamWideColumnarLeafChunks(
 	lease *storeio.PageLease,
 	view *storeio.ColumnarPrimaryLeafView,
