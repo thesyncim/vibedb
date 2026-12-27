@@ -67,10 +67,7 @@ func (registry *StaticRegistry) normalizeEnrollment(intent EnrollmentIntent) (En
 }
 
 func enrollmentVerifier(verifiers []EnrollmentVerifier) (EnrollmentVerifier, error) {
-	if len(verifiers) > 1 || (len(verifiers) == 1 && verifiers[0] == nil) {
-		return nil, ErrPeerUnauthorized
-	}
-	if len(verifiers) == 0 {
+	if len(verifiers) != 1 || verifiers[0] == nil {
 		return nil, ErrPeerUnauthorized
 	}
 	return verifiers[0], nil
@@ -563,7 +560,6 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 			}
 		}
 		delete(next.legacyDigests, intent.Group)
-		delete(next.legacyMembers, intent.Group)
 	}
 	if next.physical == nil {
 		next.physical = make(map[NodeID]PhysicalPeer)
@@ -594,9 +590,6 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 	if next.legacyDigests == nil {
 		next.legacyDigests = make(map[raftmember.GroupKey][sha256.Size]byte)
 	}
-	if next.legacyMembers == nil {
-		next.legacyMembers = make(map[raftmember.GroupKey]map[uint64]NodeID)
-	}
 	if priorDigest, ok := registry.rosterDigest(intent.Group); ok {
 		// A second enrollment may start only after the control plane has
 		// certified that the prior adjacent cut drained. Retaining one legacy
@@ -606,11 +599,6 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 			return ErrEnrollmentConflict
 		}
 		next.legacyDigests[intent.Group] = priorDigest
-		oldMembers := make(map[uint64]NodeID, len(priorMembers))
-		for _, member := range priorMembers {
-			oldMembers[member.MemberID] = member.Node
-		}
-		next.legacyMembers[intent.Group] = oldMembers
 	}
 	next.memberCount++
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
@@ -916,7 +904,6 @@ func (registry *StaticRegistry) RemoveGroup(
 	delete(next.localMembers, group)
 	delete(next.digests, group)
 	delete(next.legacyDigests, group)
-	delete(next.legacyMembers, group)
 	delete(next.authorities, group)
 	next.memberCount -= removed
 	withdrawn := false

@@ -135,8 +135,8 @@ func OpenSchemaTransition(data []byte) (SchemaTransitionView, error) {
 		binary.LittleEndian.Uint16(data[8:10]) != schemaTransitionFormat ||
 		binary.LittleEndian.Uint16(data[10:12]) != schemaTransitionHeaderBytes ||
 		binary.LittleEndian.Uint32(data[12:16]) != uint32(len(data)) ||
-		!zeroBytes(data[16:24]) || data[484] > 1 ||
-		!zeroBytes(data[485:488]) || !zeroBytes(data[496:512]) ||
+		!allZero(data[16:24]) || data[484] > 1 ||
+		!allZero(data[485:488]) || !allZero(data[496:512]) ||
 		!verifyRecord(data, schemaTransitionChecksumDomain) {
 		return SchemaTransitionView{}, fmt.Errorf("%w: schema transition envelope", ErrSchemaTransition)
 	}

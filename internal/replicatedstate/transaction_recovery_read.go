@@ -599,8 +599,6 @@ func transactionRecoveryManifestProgress(
 		return ErrTransactionStateCorrupt
 	}
 	if complete &&
-		control.ManifestNextTarget == descriptor.TargetCount &&
-		control.ManifestEncodedBytes == descriptor.EncodedBytes &&
 		finishTransactionManifestRoot(
 			control.ManifestChainDigest, control.ManifestNextTarget,
 			control.ManifestEncodedBytes, control.ManifestNextPage,

@@ -46,11 +46,6 @@ func (registry *StaticRegistry) PhysicalPeer(node NodeID) (PhysicalPeer, error) 
 	return peer, nil
 }
 
-// Peer is a concise lookup alias for PhysicalPeer.
-func (registry *StaticRegistry) Peer(node NodeID) (PhysicalPeer, error) {
-	return registry.PhysicalPeer(node)
-}
-
 // IsPeerEnrolled reports whether node is currently eligible for an
 // authenticated ordinary stream.  It does not inspect or grant group roles.
 func (registry *StaticRegistry) IsPeerEnrolled(node NodeID) bool {
@@ -179,38 +174,29 @@ func (registry *StaticRegistry) peerInUse(node NodeID) bool {
 	if registry == nil {
 		return false
 	}
+	current := registry.dynamic.Load()
+	inUse := func(key memberKey, record memberRecord) bool {
+		if record.node != node || registry.memberIsRetired(current, key) {
+			return false
+		}
+		view, ok := registry.currentAuthority(key.group)
+		if !ok {
+			return false
+		}
+		if _, active := view.roles[key.memberID]; active {
+			return true
+		}
+		return view.grant.SourceMember == key.memberID || view.grant.TargetMember == key.memberID
+	}
 	for key, record := range registry.nodes {
-		if record.node != node {
-			continue
-		}
-		if registry.memberIsRetired(registry.dynamic.Load(), key) {
-			continue
-		}
-		if view, ok := registry.currentAuthority(key.group); ok {
-			if _, active := view.roles[key.memberID]; active {
-				return true
-			}
-			if view.grant.SourceMember == key.memberID || view.grant.TargetMember == key.memberID {
-				return true
-			}
+		if inUse(key, record) {
+			return true
 		}
 	}
-	current := registry.dynamic.Load()
 	if current != nil {
 		for key, record := range current.nodes {
-			if record.node != node {
-				continue
-			}
-			if registry.memberIsRetired(current, key) {
-				continue
-			}
-			if view, ok := registry.currentAuthority(key.group); ok {
-				if _, active := view.roles[key.memberID]; active {
-					return true
-				}
-				if view.grant.SourceMember == key.memberID || view.grant.TargetMember == key.memberID {
-					return true
-				}
+			if inUse(key, record) {
+				return true
 			}
 		}
 	}
@@ -351,11 +337,6 @@ func (registry *StaticRegistry) ForgetRetiredPeer(proof PeerRetirementProof) err
 	return nil
 }
 
-// PurgeRetiredPeer is the control-plane wording for ForgetRetiredPeer.
-func (registry *StaticRegistry) PurgeRetiredPeer(proof PeerRetirementProof) error {
-	return registry.ForgetRetiredPeer(proof)
-}
-
 // CompleteRosterHandoff retires the one adjacent compatibility digest after a
 // control-plane fanout has observed queue drain from every authorized voter.
 // The registry cannot infer that remote fact locally, so the caller supplies a
@@ -397,18 +378,9 @@ func (registry *StaticRegistry) CompleteRosterHandoff(
 	}
 	next := cloneDynamicEnrollment(current)
 	delete(next.legacyDigests, proof.Group)
-	delete(next.legacyMembers, proof.Group)
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	registry.publishDynamic(next)
 	return nil
-}
-
-// AcknowledgeRosterHandoff is the control-plane wording for
-// CompleteRosterHandoff.
-func (registry *StaticRegistry) AcknowledgeRosterHandoff(
-	proof RosterHandoffProof,
-) error {
-	return registry.CompleteRosterHandoff(proof)
 }
 
 // RetireMember compacts one group mapping after the committed authority has
@@ -501,15 +473,7 @@ func (registry *StaticRegistry) RetireMember(
 	if next.legacyDigests == nil {
 		next.legacyDigests = make(map[raftmember.GroupKey][sha256.Size]byte)
 	}
-	if next.legacyMembers == nil {
-		next.legacyMembers = make(map[raftmember.GroupKey]map[uint64]NodeID)
-	}
 	next.legacyDigests[proof.Group] = currentDigest
-	oldMembers := make(map[uint64]NodeID, len(activeMembers)+1)
-	for _, member := range registry.membersForGroup(proof.Group, current) {
-		oldMembers[member.MemberID] = member.Node
-	}
-	next.legacyMembers[proof.Group] = oldMembers
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 	if len(commit) == 1 && commit[0] != nil {
 		if err := commit[0](); err != nil {

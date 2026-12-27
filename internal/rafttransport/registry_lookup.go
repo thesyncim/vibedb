@@ -507,7 +507,6 @@ func cloneDynamicEnrollment(current *dynamicEnrollment) *dynamicEnrollment {
 		physical:       make(map[NodeID]PhysicalPeer),
 		purgedPhysical: make(map[NodeID]struct{}),
 		legacyDigests:  make(map[raftmember.GroupKey][sha256.Size]byte),
-		legacyMembers:  make(map[raftmember.GroupKey]map[uint64]NodeID),
 		localMembers:   make(map[raftmember.GroupKey]uint64),
 		digests:        make(map[raftmember.GroupKey][sha256.Size]byte),
 		authorities:    make(map[raftmember.GroupKey]*authoritySlot),
@@ -536,13 +535,6 @@ func cloneDynamicEnrollment(current *dynamicEnrollment) *dynamicEnrollment {
 	}
 	for group, digest := range current.legacyDigests {
 		next.legacyDigests[group] = digest
-	}
-	for group, members := range current.legacyMembers {
-		copyMembers := make(map[uint64]NodeID, len(members))
-		for member, node := range members {
-			copyMembers[member] = node
-		}
-		next.legacyMembers[group] = copyMembers
 	}
 	for key, value := range current.localMembers {
 		next.localMembers[key] = value

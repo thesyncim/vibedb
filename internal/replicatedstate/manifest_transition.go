@@ -182,7 +182,7 @@ func OpenManifestTransition(data []byte) (ManifestTransitionView, error) {
 		binary.LittleEndian.Uint16(data[8:10]) != manifestTransitionFormat ||
 		binary.LittleEndian.Uint16(data[10:12]) != manifestTransitionHeaderBytes ||
 		binary.LittleEndian.Uint32(data[12:16]) != uint32(len(data)) ||
-		!zeroBytes(data[20:24]) || !zeroBytes(data[236:manifestTransitionHeaderBytes]) ||
+		!allZero(data[20:24]) || !allZero(data[236:manifestTransitionHeaderBytes]) ||
 		!verifyRecord(data, manifestTransitionChecksumDomain) {
 		return ManifestTransitionView{}, fmt.Errorf("%w: envelope", ErrManifestTransition)
 	}
@@ -681,7 +681,7 @@ func appendManifestOverlay(dst []byte, overlay manifestOverlay) ([]byte, error) 
 func openManifestOverlay(data []byte) (manifestOverlay, error) {
 	if len(data) < manifestOverlayHeaderBytes+recordChecksumLen ||
 		binary.LittleEndian.Uint16(data[0:2]) != manifestOverlayFormat ||
-		!zeroBytes(data[4:8]) || !verifyRecord(data, manifestOverlayChecksumDomain) {
+		!allZero(data[4:8]) || !verifyRecord(data, manifestOverlayChecksumDomain) {
 		return manifestOverlay{}, fmt.Errorf("%w: overlay envelope", ErrManifestTransition)
 	}
 	overlay := manifestOverlay{

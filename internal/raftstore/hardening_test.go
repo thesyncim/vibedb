@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/raftmodel"
-	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
 	pb "go.etcd.io/raft/v3/raftpb"
 	"google.golang.org/protobuf/proto"
 )
@@ -680,5 +679,3 @@ func BenchmarkNodeGroupCheckpointIndexVsSnapshot(b *testing.B) {
 		}
 	})
 }
-
-var _ = seglog.ErrBounds

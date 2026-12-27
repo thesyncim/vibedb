@@ -991,13 +991,11 @@ func scanSessionSystemSnapshot(
 			}
 			executionPinRecordCount++
 			executionPinResidentBytes += uint64(len(key) + len(value))
-			if record.Status == executionpin.StatusActive {
-				if _, duplicate := activeExecutionPins[record.PinID]; duplicate {
-					return ErrExecutionPinStateCorrupt
-				}
-				activeExecutionPins[record.PinID] = &scannedExecutionPin{
-					record: record, digest: sha256.Sum256(value),
-				}
+			if _, duplicate := activeExecutionPins[record.PinID]; duplicate {
+				return ErrExecutionPinStateCorrupt
+			}
+			activeExecutionPins[record.PinID] = &scannedExecutionPin{
+				record: record, digest: sha256.Sum256(value),
 			}
 			return nil
 

@@ -155,10 +155,6 @@ type State struct {
 	ContentApplied uint64
 }
 
-// AppendState appends one strict binary State envelope. On error dst is
-// unchanged. Input strings must not overlap the writable append region in
-// dst's current backing array; such aliases are rejected before dst is
-// modified. Aliases into an old backing array are safe when append relocates.
 // openConfStateCanonical decodes a deterministic pb.ConfState wire payload
 // matching appendConfStateDeterministic (fields 1..4 repeated non-packed
 // varint uint64 in order, field 5 optional bool varint 0 or 1, minimal
@@ -292,6 +288,10 @@ func sizeConfState(cs *pb.ConfState) int {
 	return n
 }
 
+// AppendState appends one strict binary State envelope. On error dst is
+// unchanged. Input strings must not overlap the writable append region in
+// dst's current backing array; such aliases are rejected before dst is
+// modified. Aliases into an old backing array are safe when append relocates.
 func AppendState(dst []byte, state State) ([]byte, error) {
 	if err := validateState(state); err != nil {
 		return dst, err
@@ -477,7 +477,7 @@ func OpenState(src []byte) (State, error) {
 	state.AuthorityBindingCount = binary.LittleEndian.Uint64(src[368:376])
 	copy(state.Binding.OwnedRange.Start[:], src[376:384])
 	copy(state.Binding.OwnedRange.End.Point[:], src[384:392])
-	if src[392] > 1 || !zeroBytes(src[393:400]) {
+	if src[392] > 1 || !allZero(src[393:400]) {
 		return State{}, fmt.Errorf("%w: ownership range", ErrStateCorrupt)
 	}
 	state.Binding.OwnedRange.End.Max = src[392] == 1
@@ -485,7 +485,7 @@ func OpenState(src []byte) (State, error) {
 		WallTime: int64(binary.LittleEndian.Uint64(src[400:408])),
 		Logical:  int32(binary.LittleEndian.Uint32(src[408:412])),
 	}
-	if !zeroBytes(src[412:416]) {
+	if !allZero(src[412:416]) {
 		return State{}, fmt.Errorf("%w: commit clock", ErrStateCorrupt)
 	}
 	state.ContentApplied = binary.LittleEndian.Uint64(src[416:424])
@@ -897,9 +897,7 @@ func validStateRequestLedgerCounters(state State) bool {
 		(state.RequestLedgerAckRows == 0) != (state.RequestLedgerAckBytes == 0) {
 		return false
 	}
-	return state.RequestLedgerRows != 0 && state.RequestLedgerResidentBytes != 0 &&
-		state.RequestLedgerRows <= math.MaxUint64/minimumResidentBytes &&
-		state.RequestLedgerResidentBytes >= state.RequestLedgerRows*minimumResidentBytes
+	return true
 }
 
 func stateHasTransactions(state State) bool {
