@@ -12,13 +12,10 @@ import (
 	"path/filepath"
 	"slices"
 
-	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbimage"
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	"github.com/thesyncim/vibedb/internal/raftservice"
-	"github.com/thesyncim/vibedb/internal/replication"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibejson"
 )
@@ -85,9 +82,39 @@ func devRandomIdentity() (string, error) {
 	return hex.EncodeToString(id[:]), nil
 }
 
-// ensureDevTables reconciles the retained inventory and, when schemaPath is
-// set, declares one more table. globals selects that schema's non-unique
-// global indexes; it is meaningless without a schema path.
+// A retired identity is never reused. The suffix also prevents stale
+// routes from aliasing a new table with the same SQL name.
+func (table *devTableProvision) allocateIdentities() error {
+	var err error
+	if table.GroupID, err = devRandomIdentity(); err != nil {
+		return err
+	}
+	if table.ShardIncarnation, err = devRandomIdentity(); err != nil {
+		return err
+	}
+	table.Distribution = "table-" + table.Table + "-" + table.GroupID[:12]
+	for i := range table.Stores {
+		if table.Stores[i], err = devRandomIdentity(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (inventory *devTableInventory) hasDeclaration(declared devTableProvision) (bool, error) {
+	found := false
+	for _, table := range inventory.Tables {
+		if table.Table != declared.Table {
+			continue
+		}
+		if !sameDevTableDeclaration(table, declared) {
+			return false, fmt.Errorf("%w: table %q already has another declaration", errDevCluster, declared.Table)
+		}
+		found = true
+	}
+	return found, nil
+}
+
 func readDevTableInventory(inventoryPath string) (devTableInventory, error) {
 	var inventory devTableInventory
 	raw, err := readDevFile(inventoryPath, 4<<20)
@@ -106,6 +133,9 @@ func readDevTableInventory(inventoryPath string) (devTableInventory, error) {
 	return inventory, nil
 }
 
+// ensureDevTables reconciles the retained inventory and, when schemaPath is
+// set, declares one more table. globals selects that schema's non-unique
+// global indexes; it is meaningless without a schema path.
 func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, schemaPath string, globals []string) error {
 	if schemaPath == "" && len(globals) != 0 {
 		return fmt.Errorf("%w: --global-index requires the --table-schema that declares it", errDevCluster)
@@ -122,60 +152,36 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		}
 		return nil
 	}
-	if cluster.PhysicalNodes != 0 {
-		var declarations []devTableProvision
-		if schemaPath != "" {
-			declaration, err := readDevTableSchema(schemaPath, globals)
-			if err != nil {
-				return err
-			}
-			declarations = []devTableProvision{declaration}
-		}
-		return ensureDevPhysicalTables(root, shardBinary, cluster, declarations, inventoryPath, inventory)
-	}
+	var declarations []devTableProvision
 	if schemaPath != "" {
 		declared, err := readDevTableSchema(schemaPath, globals)
 		if err != nil {
 			return err
 		}
+		declarations = []devTableProvision{declared}
+	}
+	if cluster.PhysicalNodes != 0 {
+		return ensureDevPhysicalTables(root, shardBinary, cluster, declarations, inventoryPath, inventory)
+	}
+	if len(declarations) != 0 {
+		declared := declarations[0]
 		// The shared data-member layout has no relation bundle preparation;
 		// creation-time indexes exist only on physical-node RF3 groups.
 		if len(declared.Indexes) != 0 {
 			return fmt.Errorf("%w: table %q: creation-time indexes require physical-node RF3", errDevCluster, declared.Table)
 		}
-		name, primaries, ddl := declared.Table, declared.PrimaryKeys, declared.CreateTable
-		found := false
-		for _, table := range inventory.Tables {
-			if table.Table == name {
-				if !sameDevTableDeclaration(table, declared) {
-					return fmt.Errorf("%w: table %q already has another declaration", errDevCluster, name)
-				}
-				found = true
-			}
+		found, err := inventory.hasDeclaration(declared)
+		if err != nil {
+			return err
 		}
 		if !found {
 			if len(inventory.Tables) >= 63 {
 				return fmt.Errorf("%w: data-node group limit", errDevCluster)
 			}
-			table := devTableProvision{Table: name, PrimaryKeys: slices.Clone(primaries), CreateTable: ddl,
-				ProvisionBundleFormat: gateway.ReplicatedTableProvisionBundleFormat}
-			table.GroupID, err = devRandomIdentity()
-			if err != nil {
+			table := devTableProvision{Table: declared.Table, PrimaryKeys: slices.Clone(declared.PrimaryKeys),
+				CreateTable: declared.CreateTable, ProvisionBundleFormat: gateway.ReplicatedTableProvisionBundleFormat}
+			if err := table.allocateIdentities(); err != nil {
 				return err
-			}
-			// A retired physical identity is never reused. Keeping the random
-			// group suffix in the distribution name also prevents stale route
-			// caches from aliasing a later table with the same SQL name.
-			table.Distribution = "table-" + name + "-" + table.GroupID[:12]
-			table.ShardIncarnation, err = devRandomIdentity()
-			if err != nil {
-				return err
-			}
-			for i := range table.Stores {
-				table.Stores[i], err = devRandomIdentity()
-				if err != nil {
-					return err
-				}
 			}
 			inventory.Tables = append(inventory.Tables, table)
 			raw, err := vibejson.Marshal(&inventory)
@@ -188,12 +194,12 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 		}
 	}
 	if len(inventory.Tables) == 0 {
-		for i, member := range cluster.DataMembers {
+		for _, member := range cluster.DataMembers {
 			raw, err := readDevFile(member.ServeManifest, 4<<20)
 			if err != nil {
 				return err
 			}
-			path := filepath.Join(filepath.Dir(cluster.DataMembers[i].ServeManifest), "serve-multigroup.vibejson")
+			path := filepath.Join(filepath.Dir(member.ServeManifest), "serve-multigroup.vibejson")
 			if err := replaceDevFile(path, raw); err != nil {
 				return err
 			}
@@ -203,7 +209,7 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 	if len(inventory.Tables) > 63 {
 		return errDevCluster
 	}
-	groups := make([][]string, 3)
+	var groups [devClusterRF3][]string
 	for i, member := range cluster.DataMembers {
 		groups[i] = []string{member.ServeManifest}
 	}
@@ -216,181 +222,37 @@ func ensureDevTables(root, shardBinary string, cluster *devClusterManifest, sche
 			table.Distribution != "" && table.Distribution != "table-"+table.Table+"-"+table.GroupID[:min(12, len(table.GroupID))] {
 			return errors.Join(errDevCluster, err)
 		}
-		path := filepath.Join(root, table.artifactStem()+"-catalog.vibejson")
-		bundlePath := filepath.Join(root, table.artifactStem()+devTableProvisionBundleSuffix)
-		raw, fragmentErr := readDevFile(path, 4<<20)
-		if fragmentErr != nil && !errors.Is(fragmentErr, os.ErrNotExist) {
-			return fragmentErr
+		files, err := readDevTableArtifacts(root, table)
+		if err != nil {
+			return err
 		}
-		bundle, bundleErr := readDevFile(bundlePath, 4<<20)
-		if bundleErr != nil && !errors.Is(bundleErr, os.ErrNotExist) {
-			return bundleErr
-		}
-		completed := fragmentErr == nil || bundleErr == nil
-		restoreFragment := false
-		// A completed bundle is the immutable schema/route proof. Reconcile its
-		// prepared manifests without validating against the mutable live SQL
-		// image; an ALTER may have advanced that image after publication.
-		members, group, err := prepareDevTable(root, shardBinary, *cluster, table, completed)
+		// ALTER may have advanced the live image. A published table must
+		// be validated against its immutable proof instead.
+		members, group, err := prepareDevTable(root, shardBinary, *cluster, table, files.fragment != nil || files.bundle != nil)
 		if err != nil {
 			return err
 		}
 		for i, member := range members {
 			groups[i] = append(groups[i], member.ServeManifest)
 		}
-		if bundleErr == nil {
-			catalogRaw, _, openErr := gateway.OpenReplicatedTableProvisionBundle(bundle)
-			if openErr != nil {
-				return openErr
-			}
-			if fragmentErr == nil && !bytes.Equal(catalogRaw, raw) {
-				return fmt.Errorf("%w: table %q bundle does not match its immutable catalog fragment", errDevCluster, table.Table)
-			}
-			if fragmentErr != nil {
-				raw = catalogRaw
-				fragmentErr = nil
-				restoreFragment = true
-			}
+		if err := files.publishDataTable(root, table, members, group, cluster.NodeLog); err != nil {
+			return err
 		}
-		if raw != nil && fragmentErr == nil {
-			addition, err := gateway.OpenReplicatedTableProvision(raw)
+		if files.bundle == nil {
+			cluster.additionalCatalogs = append(cluster.additionalCatalogs, files.path)
+			continue
+		}
+		if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
+			inventory.Tables[tableIndex].ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
+			raw, err := vibejson.Marshal(&inventory)
 			if err != nil {
 				return err
 			}
-			declarations, descriptors := addition.ReplicatedTableDeclarations(), addition.ReplicatedShardDescriptors()
-			if len(declarations) != 1 || declarations[0].CreateTable != table.CreateTable || len(descriptors) != 1 || descriptors[0].Group != group {
-				return errDevCluster
-			}
-			// Validate the complete immutable bundle before restoring a missing
-			// fragment or replacing the aggregate catalog. A substituted bundle
-			// must not poison either durable file on a failed restart.
-			if bundleErr == nil {
-				if err := validateDevPhysicalTableSplitSource(root, bundle, table, members, group, cluster.NodeLog); err != nil {
-					return err
-				}
-			}
-			if restoreFragment {
-				if err := writeDevFileOnce(path, raw); err != nil {
-					return err
-				}
-			}
-			if err := replaceDevFile(filepath.Join(root, "table-"+name+"-catalog.vibejson"), raw); err != nil {
-				return err
-			}
-			if bundleErr == nil {
-				if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
-					table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-					inventory.Tables[tableIndex] = table
-					inventoryRaw, marshalErr := vibejson.Marshal(&inventory)
-					if marshalErr != nil {
-						return marshalErr
-					}
-					if err := replaceDevFile(inventoryPath, inventoryRaw); err != nil {
-						return err
-					}
-				}
-				cluster.additionalCatalogs = append(cluster.additionalCatalogs, bundlePath)
-				continue
-			}
-			if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat && bundleErr != nil {
-				return fmt.Errorf("%w: table %q requires its split-source bundle", errDevCluster, table.Table)
-			}
-			candidate := table
-			candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-			sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, true, cluster.NodeLog)
-			if sourceErr == nil {
-				bundle, bundleErr := gateway.AppendReplicatedTableProvisionBundle(nil, raw, sourceRaw)
-				if bundleErr != nil {
-					return bundleErr
-				}
-				if err := writeDevFileOnce(bundlePath, bundle); err != nil {
-					return err
-				}
-				if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
-					table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-					inventory.Tables[tableIndex] = table
-					inventoryRaw, marshalErr := vibejson.Marshal(&inventory)
-					if marshalErr != nil {
-						return marshalErr
-					}
-					if err := replaceDevFile(inventoryPath, inventoryRaw); err != nil {
-						return err
-					}
-				}
-				cluster.additionalCatalogs = append(cluster.additionalCatalogs, bundlePath)
-			} else if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat {
-				return sourceErr
-			} else {
-				cluster.additionalCatalogs = append(cluster.additionalCatalogs, path)
-			}
-			continue
-		}
-		if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat && fragmentErr == nil && bundleErr != nil {
-			return errDevCluster
-		}
-		endpoints := make(map[distribution.EndpointID]string)
-		dist := distribution.DistributionName(table.distribution())
-		// Endpoint names identify physical nodes, not tables. Reuse the data
-		// nodes' provisioned capacity and topology identity for every group.
-		route, err := inspectDevPreparedRoute(endpoints, "data", dist, "all", name, primaries, group, replication.Digest{}, true, members)
-		if err != nil {
-			return err
-		}
-		manifest, err := distribution.NewManifest(dist, 1, []distribution.Shard{{ID: "all", AllocationGeneration: 1, Range: distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}, Leaders: route.leaders, Epoch: 1}})
-		if err != nil {
-			return err
-		}
-		rangeID, lineage, forwarding := deriveDevLogicalRangeAuthority(group, dist, "all", route.digest)
-		addition, err := gateway.NewSnapshotWithReplicatedTableMetadata(distribution.ClusterConfig{
-			Distributions: []distribution.DistributionSpec{{Name: dist, Arity: len(primaries), MapperVersion: distribution.NativeMapperVersion}},
-			Placements:    []distribution.TablePlacement{{Table: name, Distribution: dist, Columns: slices.Clone(primaries)}},
-			Manifests:     []*distribution.Manifest{manifest},
-		}, endpoints, 1, nil, nil, []gateway.ReplicatedShardDescriptor{{Distribution: dist, Shard: "all", Group: group, AllocationGeneration: 1,
-			Command:             raftservice.CommandFence{ReplicaSetVersion: 1, ActivePolicyGeneration: 1, ProtectionEpoch: 1, OwnershipEpoch: 1, SchemaGeneration: route.schemaGeneration, RelationManifestDigest: route.digest, RoutingVersion: 1, RouteGeneration: 1},
-			LogicalSchemaDigest: route.table.LogicalSchemaDigest, RangeIdentity: rangeID, LineageDigest: lineage, ForwardingRuleDigest: forwarding, Replicas: route.replicas,
-		}}, []gateway.ReplicatedTableProfile{route.table}, []gateway.ReplicatedTableDeclaration{{Table: name, CreateTable: table.CreateTable}})
-		if err != nil {
-			return err
-		}
-		provision, err := gateway.AppendReplicatedTableProvision(nil, addition)
-		if err != nil {
-			return err
-		}
-		if err := writeDevFileOnce(path, provision); err != nil {
-			return err
-		}
-		if err := replaceDevFile(filepath.Join(root, "table-"+name+"-catalog.vibejson"), provision); err != nil {
-			return err
-		}
-		candidate := table
-		candidate.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-		sourceRaw, sourceErr := buildDevPhysicalTableSplitSource(root, candidate, members, group, false, cluster.NodeLog)
-		if sourceErr != nil {
-			if table.ProvisionBundleFormat == gateway.ReplicatedTableProvisionBundleFormat {
-				return sourceErr
-			}
-			cluster.additionalCatalogs = append(cluster.additionalCatalogs, path)
-			continue
-		}
-		bundle, err = gateway.AppendReplicatedTableProvisionBundle(nil, provision, sourceRaw)
-		if err != nil {
-			return err
-		}
-		if err := writeDevFileOnce(bundlePath, bundle); err != nil {
-			return err
-		}
-		if table.ProvisionBundleFormat != gateway.ReplicatedTableProvisionBundleFormat {
-			table.ProvisionBundleFormat = gateway.ReplicatedTableProvisionBundleFormat
-			inventory.Tables[tableIndex] = table
-			inventoryRaw, marshalErr := vibejson.Marshal(&inventory)
-			if marshalErr != nil {
-				return marshalErr
-			}
-			if err := replaceDevFile(inventoryPath, inventoryRaw); err != nil {
+			if err := replaceDevFile(inventoryPath, raw); err != nil {
 				return err
 			}
 		}
-		cluster.additionalCatalogs = append(cluster.additionalCatalogs, bundlePath)
+		cluster.additionalCatalogs = append(cluster.additionalCatalogs, files.bundlePath)
 	}
 	for i, paths := range groups {
 		raw, err := composeDevGroupManifest(paths)

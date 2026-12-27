@@ -4,6 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"syscall"
+	"time"
+
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
 	"github.com/thesyncim/vibedb/internal/clusterbackupservice"
@@ -11,8 +18,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
-	"github.com/thesyncim/vibedb/internal/raftserve"
-	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicaaction"
 	"github.com/thesyncim/vibedb/internal/replicacontrol"
@@ -24,13 +29,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/splitcontroller"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"google.golang.org/protobuf/proto"
-	"net"
-	"os"
-	"path/filepath"
-	"sync/atomic"
-	"syscall"
-	"time"
 )
 
 func servePreparedRF3WithExecutionLanesAndGateway(
@@ -41,10 +39,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	embeddedGateway *rf3ManifestGateway,
 	diagnostics <-chan os.Signal,
 ) (resultErr error) {
-	if parent == nil {
-		return errRF3Serving
-	}
-	if listen == nil {
+	if parent == nil || listen == nil {
 		return errRF3Serving
 	}
 	if !validRF3ExecutionLanes(executionLaneCount) {
@@ -134,7 +129,6 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	}
 	initial := manifest
 	var promotionReady, promotionActivate chan struct{}
-	var promotionGate <-chan struct{}
 	if manifest.promotedStart {
 		initial, err = rf3PromotionInventory(manifest)
 		if err != nil {
@@ -322,43 +316,11 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		return closePrepared(componentShutdownError(cause))
 	}
 
-	runtimes := make([]*raftmember.Runtime, 0, len(preparedSet.groups))
-	identities := make([]raftmember.RuntimeIdentity, 0, len(preparedSet.groups))
-	commands := make([]raftservice.CommandFence, 0, len(preparedSet.groups))
-	readSources := make([]raftservice.ReadSource, 0, len(preparedSet.groups))
-	recoverySources := make([]raftservice.TransactionRecoverySource, 0, len(preparedSet.groups))
-	closeAdopted := func(cause error) error {
-		for _, runtime := range runtimes {
-			cause = errors.Join(cause, runtime.Close())
-		}
-		return cause
+	groups, err := adoptRF3Runtimes(preparedSet.groups)
+	if err != nil {
+		return err
 	}
-	for index := range preparedSet.groups {
-		item := &preparedSet.groups[index]
-		runtime, adoptErr := item.adoptRuntime()
-		if adoptErr != nil {
-			remaining := preparedSet.groups[index:]
-			if runtime != nil {
-				adoptErr = errors.Join(adoptErr, runtime.Close())
-				remaining = preparedSet.groups[index+1:]
-			}
-			return errors.Join(closeAdopted(adoptErr), closePreparedRF3Groups(remaining, nil))
-		}
-		runtimes = append(runtimes, runtime)
-		runtimePublication, publicationErr := runtime.Publication()
-		if publicationErr != nil || runtimePublication.ReplicaSetVersion != item.publication.ReplicaSetVersion || !proto.Equal(runtimePublication.ConfState, item.publication.ConfState) {
-			return errors.Join(closeAdopted(errors.Join(fmt.Errorf("%w: group %d publication changed during adoption", errRF3Serving, index), publicationErr)), closePreparedRF3Groups(preparedSet.groups[index+1:], nil))
-		}
-		identity := runtime.Identity()
-		identities = append(identities, identity)
-		command, commandErr := currentRF3CommandFence(item.apply, identity, runtimePublication)
-		if commandErr != nil {
-			return errors.Join(closeAdopted(fmt.Errorf("%w: group %d current command fence: %v", errRF3Serving, index, commandErr)), closePreparedRF3Groups(preparedSet.groups[index+1:], nil))
-		}
-		commands = append(commands, command)
-		readSources = append(readSources, item.apply)
-		recoverySources = append(recoverySources, item.apply)
-	}
+	runtimes, identities, commands := groups.runtimes, groups.identities, groups.commands
 	var diagnosticSerial atomic.Uint64
 	startupAuthorityExpected := make([]raftmember.GroupKey, 0, len(identities))
 	for _, identity := range identities {
@@ -369,7 +331,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		profile.LocalIdentity().Node,
 	)
 	if authorityErr != nil {
-		return closeAdopted(authorityErr)
+		return closeRF3Runtimes(runtimes, authorityErr)
 	}
 	if readAuthorityCache != nil {
 		defer func() { resultErr = errors.Join(resultErr, readAuthorityCache.Close()) }()
@@ -378,96 +340,22 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	// call, before lanes or serving eligibility can advance. Later SIGUSR1
 	// snapshots obtain a fresh detached cut from the same owner lanes.
 	emitRF3AuthorityStartupEvidence(manifest, &diagnosticSerial, startupAuthorityEvidence, startupAuthorityExpected)
-	restoreGates := make(map[raftmember.GroupKey]*shardservice.RestoreServingGate)
-	restoreOperations := make(map[raftmember.GroupKey][32]byte)
-	restoreGateList := make([]*shardservice.RestoreServingGate, 0, len(preparedSet.groups))
-	for index := range preparedSet.groups {
-		item := &preparedSet.groups[index]
-		operation := item.restoreOperation
-		if operation == ([32]byte{}) {
-			continue
-		}
-		itemGroup := groupFromBinding(item.base.Binding)
-		restoreGate, gateErr := shardservice.NewRestoreServingGate(
-			identities[index], profile.LocalIdentity().Node, operation,
-		)
-		if gateErr != nil {
-			return closeAdopted(gateErr)
-		}
-		restoreGates[itemGroup] = restoreGate
-		restoreOperations[itemGroup] = operation
-		restoreGateList = append(restoreGateList, restoreGate)
+	restores, err := newRF3RestoreGates(preparedSet.groups, identities, profile.LocalIdentity().Node)
+	if err != nil {
+		return closeRF3Runtimes(runtimes, err)
 	}
+	restoreOperations := restores.operations
 	var runtimePublication raftmodel.Publication
 	if len(runtimes) != 0 {
 		runtimePublication, _ = runtimes[0].Publication()
 	}
 
-	servingLimits := rf3RegistryLimitsForGroups(max(1, len(runtimes)))
-	// Only fixed group-table capacity grows ahead of enrollment. Proposal,
-	// waiter and completion byte arenas retain the shared startup budget.
-	servingLimits.MaxGroups = maxRF3ManifestGroups
-	servingRegistry, err := raftserve.NewRegistry(servingLimits)
+	execution, err := newRF3Execution(&groups, executionLaneCount, transportRegistry, profile, peerListener, remoteNodes, deadline)
 	if err != nil {
-		return closeAdopted(err)
+		return err
 	}
-	lanes, err := servingRegistry.NewExecutionLanes(executionLaneCount, rf3HostLimitsForGroups(maxRF3ManifestGroups))
-	if err != nil {
-		return errors.Join(closeAdopted(err), servingRegistry.Close())
-	}
-	entryClock := newRF3EntryClock()
-	if err := lanes.BindEntryClock(entryClock); err != nil {
-		return errors.Join(closeAdopted(err), lanes.Close(), servingRegistry.Close())
-	}
-	for index, runtime := range runtimes {
-		if err := lanes.Add(runtime); err != nil {
-			// Failed Add leaves this runtime and the remaining suffix owned
-			// here; Close on the lanes retires only the adopted prefix.
-			for _, unowned := range runtimes[index:] {
-				err = errors.Join(err, unowned.Close())
-			}
-			return errors.Join(err, lanes.Close(), servingRegistry.Close())
-		}
-	}
-
-	pulse := make(chan struct{}, 1)
-	progressMetrics := &raftservice.ProgressMetrics{Leaders: new(raftservice.LeaderWatch)}
-	progressMetrics.ProposalFailure = func(group raftmember.GroupKey, reason raftservice.ProposalFailureReason) {
-		fmt.Fprintf(os.Stderr, "RF3 proposal admission refused group=%x reason=%s\n", group.GroupID, reason)
-	}
-	progressMetrics.LeaderTransferSettled = func(report raftservice.LeaderTransferReport) {
-		fmt.Fprintf(os.Stderr, "RF3 leader transfer group=%x from=%d to=%d term=%d result=%s pending_ticks=%d admission=%s settlement=%s\n",
-			report.Group.GroupID, report.From, report.To, report.Term, report.Result, report.PendingTicks,
-			report.Admission, report.Settlement)
-	}
-	if len(identities) != 0 {
-		if err := progressMetrics.ConfigureGroups(identities); err != nil {
-			return errors.Join(err, lanes.Close(), servingRegistry.Close())
-		}
-	}
-	peer, err := raftservice.NewAuthenticatedExecutionPeerRuntime(raftservice.AuthenticatedExecutionPeerOptions{
-		Registry: transportRegistry, TLS: profile, Dial: rf3RegistryPeerDialer(transportRegistry), Listener: peerListener,
-		HandshakeDeadline: deadline, MaxInboundStreams: rf3MaxInboundStreams(len(remoteNodes)),
-		TickInterval: rf3TickInterval,
-		Execution: raftservice.ExecutionOptions{
-			Registry: servingRegistry, Lanes: lanes,
-			Members:                    identities,
-			CommandFences:              commands,
-			ReadSources:                readSources,
-			TransactionRecoverySources: recoverySources,
-			Pulse:                      pulse,
-			Limits:                     rf3OwnerLimits(),
-			ProgressMetrics:            progressMetrics,
-		},
-		Transport: rf3TransportOptions(remoteNodes, deadline),
-		Receiver: rafttransport.OrdinaryReceiverOptions{
-			ReadDeadline:       deadline,
-			RetainedFrameBytes: rafttransport.DefaultRetainedFrameBytes,
-		},
-	})
-	if err != nil {
-		return errors.Join(err, lanes.Close(), servingRegistry.Close())
-	}
+	peer, lanes, servingRegistry := execution.peer, execution.lanes, execution.registry
+	progressMetrics := execution.progress
 	bindRF3TransportFailureDiagnostics(nodeOwner, peer, transportRegistry)
 	// An assembly error after ownership transfer must close every runtime even
 	// when the listeners never start. Normal serving takes over this join below.
@@ -479,12 +367,8 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			resultErr = finishRF3Serving(errors.Join(resultErr, componentShutdownError(peer.Run(retireCtx))), lanes, servingRegistry)
 		}
 	}()
-	// enrollmentControl was built before this peer - and its transport - could
-	// exist (its route has to be ready when controlMux is assembled, well
-	// ahead of this construction). Attach the transport now, before the
-	// control listener starts accepting connections below, so every
-	// enrollment and ordinary traffic share the same registry publication;
-	// see EnrollmentControlService.AttachTransport.
+	// Join enrollment to the peer's registry publication before the control
+	// listener can admit the first request.
 	if err := enrollmentControl.AttachTransport(peer.Transport()); err != nil {
 		return err
 	}
@@ -528,7 +412,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	}
 	var nativeAuthorities *rf3NativeAuthorities
 	if nativeConfigured {
-		nativeAuthorities, err = newRF3NativeAuthorities(transportRegistry, gate, preparedSet.groups, identities, restoreGates, restoreOperations)
+		nativeAuthorities, err = newRF3NativeAuthorities(transportRegistry, gate, preparedSet.groups, identities, restores.byGroup, restoreOperations)
 		if err != nil {
 			return err
 		}
@@ -584,34 +468,34 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		defer func() { resultErr = errors.Join(resultErr, dynamicChildren.Close()) }()
 	}
 	if nativeListener != nil {
-		var childErr error
-		childPreparer, childErr = newRF3GroupChildPreparer(
+		childPreparer, err = newRF3GroupChildPreparer(
 			manifest, profile.LocalIdentity().Node,
 			peerListener.Addr(), nativeListener.Addr(), controlListener.Addr(), snapshotListener.Addr(),
 			dynamicChildren,
 		)
-		if childErr == nil {
-			defer func() { resultErr = errors.Join(resultErr, childPreparer.Close()) }()
-			childPreparer.inventory = adoptedInventory
-			childErr = adoptedInventory.checkCapacity(childPreparer.slots)
+		if err != nil {
+			return err
 		}
-		if childErr == nil {
-			concurrency := min(manifest.SplitControl.operationLimit(), 8)
-			childPrepareControl, childErr = splitcontroller.NewChildPrepareService(
-				splitcontroller.ChildPrepareServiceOptions{
-					Preparer: childPreparer,
-					Authorize: func(identity rafttransport.PeerIdentity, request splitcontroller.ChildPreparation) bool {
-						return request.ReplicaTarget().Node == profile.LocalIdentity().Node &&
-							policy.Check(identity.Node, serviceauthz.CapabilityMembership) == serviceauthz.DecisionAllow
-					},
-					ReadDeadline: deadline, WriteDeadline: deadline,
-					MaxConcurrent:    concurrency,
-					MaxInflightBytes: uint64(splitcontroller.MaxChildPrepareWireBytes) * uint64(concurrency),
+		defer func() { resultErr = errors.Join(resultErr, childPreparer.Close()) }()
+		childPreparer.inventory = adoptedInventory
+		if err := adoptedInventory.checkCapacity(childPreparer.slots); err != nil {
+			return err
+		}
+		concurrency := min(manifest.SplitControl.operationLimit(), 8)
+		childPrepareControl, err = splitcontroller.NewChildPrepareService(
+			splitcontroller.ChildPrepareServiceOptions{
+				Preparer: childPreparer,
+				Authorize: func(identity rafttransport.PeerIdentity, request splitcontroller.ChildPreparation) bool {
+					return request.ReplicaTarget().Node == profile.LocalIdentity().Node &&
+						policy.Check(identity.Node, serviceauthz.CapabilityMembership) == serviceauthz.DecisionAllow
 				},
-			)
-		}
-		if childErr != nil {
-			return childErr
+				ReadDeadline: deadline, WriteDeadline: deadline,
+				MaxConcurrent:    concurrency,
+				MaxInflightBytes: uint64(splitcontroller.MaxChildPrepareWireBytes) * uint64(concurrency),
+			},
+		)
+		if err != nil {
+			return err
 		}
 	}
 	var topologyActions func(raftmember.RuntimeIdentity, *splitcontroller.RuntimeStoreLease, *sqldriver.ReplicatedApply) (rf3SplitTopologyActions, error)
@@ -658,9 +542,9 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		return err
 	}
 	var restoreServingControl shardcontrol.Handler
-	if len(restoreGateList) != 0 {
+	if len(restores.gates) != 0 {
 		restoreServingControl, err = shardservice.NewRestoreServingControlRegistryService(
-			restoreGateList, policy, deadline, deadline,
+			restores.gates, policy, deadline, deadline,
 		)
 		if err != nil {
 			return err
@@ -676,39 +560,19 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	}
 	var server *shardservice.ReplicatedServer
 	if nativeConfigured {
-		authorities := nativeAuthorities
-		if err == nil {
-			server, err = shardservice.NewReplicatedServer(
-				peer.Owners(), shardservice.DefaultReplicatedInFlightFrameBytes,
-				rf3RequestTimeout,
-			)
-		}
-		if err == nil {
-			err = server.BindAuthorization(gate, nil)
-		}
-		if err == nil {
-			err = server.BindServingAuthority(authorities.serving)
-		}
-		if err == nil {
-			err = server.BindConcurrentServingAuthority(authorities.serving)
-		}
-		if err == nil {
-			err = server.BindTransitionalServingAuthority(authorities.transitional)
-		}
-		if err == nil {
-			err = server.BindConcurrentTransitionalServingAuthority(authorities.transitional)
-		}
-		if err == nil && manifest.ResourceGuard != nil {
-			// Only the native client service is gated; Raft peer, snapshot and
-			// control listeners keep replication and repair live under pressure.
-			err = server.BindResourceAdmission(manifest.ResourceGuard)
-		}
+		server, err = shardservice.NewReplicatedServer(
+			peer.Owners(), shardservice.DefaultReplicatedInFlightFrameBytes, rf3RequestTimeout,
+		)
 		if err != nil {
+			return err
+		}
+		if err := nativeAuthorities.bind(server, gate, manifest.ResourceGuard); err != nil {
 			return err
 		}
 	}
 	// serve-node reaches this same construction, so both binaries share it.
 	bindRF3ReadClock(server)
+	requireDirectory := server != nil && rf3ServiceDirectoryRefreshConfigured(manifest, embeddedGateway != nil)
 	var preparedAckControl shardcontrol.Handler
 	var preparedAckReader *rf3FrontendDrainPreparedAckCutReader
 	var canonicalRows gateway.FrontendDrainRuntimeCutRowReader
@@ -729,60 +593,17 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		if preparedAckReader != nil {
 			defer func() { resultErr = errors.Join(resultErr, preparedAckReader.Close()) }()
 		}
-		// A receiver with a managed source or embedded gateway must carry the
-		// explicit physical incarnation required by ReadLatest. Grouped
-		// fixtures without source seeds remain the nonmanaged form and have
-		// no refresh binding.
-		if rf3ServiceDirectoryRefreshConfigured(manifest, embeddedGateway != nil) {
-			if err := server.BindServiceDirectoryRefresh(
-				preparedAckReader, profile.LocalIdentity().Node, manifest.NodeIncarnation,
-				profile.LocalServiceKeyDigest(),
-			); err != nil {
-				return err
-			}
+		var managed *shardservice.ReplicatedServer
+		if requireDirectory {
+			managed = server
 		}
-		var preparedAckInstaller shardservice.FrontendDrainServiceCutInstaller = server
-		if !rf3ServiceDirectoryRefreshConfigured(manifest, embeddedGateway != nil) {
-			preparedAckInstaller = rf3NonmanagedPreparedAckInstaller{}
+		preparedAckControl, err = newRF3PreparedAckService(profile, policy, preparedAckReader, managed, manifest.NodeIncarnation, deadline)
+		if err != nil {
+			return err
 		}
-		preparedAckService, serviceErr := shardservice.NewFrontendDrainPreparedAckService(
-			shardservice.FrontendDrainPreparedAckServiceOptions{
-				Reader: preparedAckReader, Installer: preparedAckInstaller,
-				TrustDomain:  profile.LocalIdentity().TrustDomain,
-				Authorize:    rf3FrontendDrainPreparedAckAuthorizer(profile, policy),
-				ReadDeadline: deadline, WriteDeadline: deadline,
-			},
-		)
-		if serviceErr != nil {
-			return serviceErr
-		}
-		preparedAckControl = preparedAckService
-		// The physical source endpoint is fenced by the immutable node lifecycle
-		// incarnation in the manifest. Group RuntimeIdentity incarnations advance
-		// independently on every reopen and must never be advertised as the
-		// physical source identity.
-		sourceIncarnation := manifest.NodeIncarnation
-		if sourceIncarnation != 0 {
-			canonicalSource, sourceErr := gatewayruntime.NewFrontendDrainPreparedAckCutReadService(
-				gatewayruntime.FrontendDrainPreparedAckCutReadServiceOptions{
-					Authorize: rf3CanonicalSourcePeerAuthorizer(profile),
-					ReadCut: func(ctx context.Context) (gateway.FrontendDrainRuntimeCut, error) {
-						if canonicalRows == nil {
-							return gateway.FrontendDrainRuntimeCut{}, fmt.Errorf("%w: canonical frontend drain rows are not bound on source node=%x", errRF3Serving, profile.LocalIdentity().Node)
-						}
-						return gateway.ReadFrontendDrainRuntimeCutFromRows(ctx, canonicalRows)
-					},
-					Profile: profile, PolicyGeneration: policy.Generation(),
-					TrafficClass: rafttransport.TrafficShardControl,
-					SourceNode:   profile.LocalIdentity().Node, SourceIncarnation: sourceIncarnation,
-					SourceServiceKeyDigest: profile.LocalServiceKeyDigest(),
-					ReadDeadline:           deadline, WriteDeadline: deadline,
-				},
-			)
-			if sourceErr != nil {
-				return sourceErr
-			}
-			canonicalSourceControl = canonicalSource
+		canonicalSourceControl, err = newRF3CanonicalSourceControl(profile, policy, manifest.NodeIncarnation, deadline, &canonicalRows)
+		if err != nil {
+			return err
 		}
 	}
 	var nodeEnrollment *rf3NodeEnrollment
@@ -822,12 +643,12 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		// before they open the semantic catalog. Catalog leaders use the local
 		// row reader instead; a seed-less fixture must not wait on an empty
 		// source reader that can never succeed.
-		if rf3ServiceDirectoryRefreshConfigured(manifest, true) {
+		if requireDirectory {
 			preparedGateway.config.CanonicalFrontendDrainRuntimeSource = preparedAckReader
 		}
 		defer func() { resultErr = errors.Join(resultErr, preparedGateway.remote.Close()) }()
 	}
-	if server != nil && rf3ServiceDirectoryRefreshConfigured(manifest, embeddedGateway != nil) {
+	if requireDirectory {
 		if err := server.SetRequireServiceDirectory(true); err != nil {
 			return err
 		}
@@ -842,15 +663,15 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	defer stopSnapshot(context.Canceled)
 	defer stopNative(context.Canceled)
 	peerDone := make(chan error, 1)
-	peerFinished := false
+	events := rf3ServingEvents{peer: peerDone, initial: &initial}
 	peerStarted = true
 	go func() { peerDone <- peer.Run(peerCtx) }()
 	// Once started, this defer is the sole owner join on every return path,
 	// including failures while binding local canonical sources below.
 	defer func() {
 		stopPeer(context.Canceled)
-		if !peerFinished {
-			resultErr = errors.Join(resultErr, componentShutdownError(<-peerDone))
+		if events.peer != nil {
+			resultErr = errors.Join(resultErr, componentShutdownError(<-events.peer))
 		}
 		resultErr = finishRF3Serving(resultErr, lanes, servingRegistry)
 	}()
@@ -861,7 +682,7 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	}
 	if !peer.Running() || !peer.Owners().Running() {
 		peerErr := <-peerDone
-		peerFinished = true
+		events.peer = nil
 		return errors.Join(errors.New("RF3 peer failed before readiness"), peerErr)
 	}
 	if nodeEnrollment != nil {
@@ -873,46 +694,20 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		}
 	}
 	pulseDone := make(chan struct{})
-	go runRF3Pulse(peerCtx, pulse, pulseDone)
+	go runRF3Pulse(peerCtx, execution.pulse, pulseDone)
 	if manifest.promotedStart {
-		// Use the ordinary campaign path only on the preferred voter. One
-		// bounded loop per node respects read-authority quarantine and never
-		// changes Raft timeouts or the quorum needed for election.
 		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			// Allow peer transports to connect, then try at most once per
-			// group. Owners serialize observations and enforce election gates.
-			timer := time.NewTimer(120 * time.Millisecond)
-			defer timer.Stop()
-			select {
-			case <-peerCtx.Done():
-				return
-			case <-timer.C:
-			}
-			ctx, cancel := context.WithTimeout(peerCtx, time.Second)
-			defer cancel()
-			for _, id := range identities {
-				if id.MemberID != 1 {
-					continue
-				}
-				obs, e := peer.Owners().Probe(ctx, id.Group)
-				if e == nil && obs.Identity == id && obs.Status.LeaderID == 0 && obs.Status.Applied == 1 {
-					_ = peer.Owners().Campaign(ctx, id.Group)
-				}
-			}
-		}()
+		go runRF3PromotionCampaign(peerCtx, peer.Owners(), identities, done)
 		defer func() { stopPeer(context.Canceled); <-done }()
 	}
 	defer func() { stopPeer(context.Canceled); <-pulseDone }()
-	var catalogGenesisDone <-chan error
 	if manifest.CatalogGenesis != nil {
 		if catalogGroup, groupOK := rf3CatalogGenesisGroup(*manifest.CatalogGenesis); groupOK {
 			for index := range identities {
 				if identities[index].Group != catalogGroup {
 					continue
 				}
-				catalogGenesisDone = startRF3CatalogGenesis(
+				events.genesis = startRF3CatalogGenesis(
 					parent, manifest.CatalogGenesis, peer.Owners(), actionJournal, profile.LocalIdentity().Node,
 					identities[index], commands[index],
 				)
@@ -937,26 +732,17 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		if canonicalRows == nil {
 			canonicalRows = preparedGateway.config.CanonicalFrontendDrainRuntimeRows
 		}
-		if canonicalRows == nil {
-			// The local embedded optimization is intentionally leader-aware and
-			// runs before the first election. Keep the physical source route
-			// live with the retained catalog owner meanwhile; its serialized
-			// probe will begin succeeding as soon as this process is elected,
-			// while followers use another authenticated source seed.
-			canonicalRows, err = bindRF3RetainedCatalogRows(peer, &preparedSet, commands)
-			if err != nil {
-				return err
-			}
-			// Gateway Open reads Config.CanonicalFrontendDrainRuntimeRows, not
-			// this local binding. Copy the retained catalog owner onto the
-			// embedded config so a first-start leader does not dial an unopened
-			// gateway for its own cut.
-			preparedGateway.config.CanonicalFrontendDrainRuntimeRows = canonicalRows
-		}
-	} else if server != nil && canonicalRows == nil {
+	}
+	if canonicalRows == nil && (preparedGateway != nil || server != nil) {
+		// Before the first election the local leader-aware optimization may
+		// have no rows. Bind the retained catalog owner so a first-start
+		// leader does not dial its unopened gateway for the initial cut.
 		canonicalRows, err = bindRF3RetainedCatalogRows(peer, &preparedSet, commands)
 		if err != nil {
 			return err
+		}
+		if preparedGateway != nil {
+			preparedGateway.config.CanonicalFrontendDrainRuntimeRows = canonicalRows
 		}
 	}
 
@@ -1001,12 +787,13 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			)
 		}()
 	}
-	var enrollmentRecoveryDone chan error
+	events.control, events.snapshot, events.native = controlDone, snapshotDone, nativeDone
 	var stopEnrollmentRecovery context.CancelFunc
 	if nodeEnrollment != nil {
 		recoveryCtx, cancel := context.WithCancel(parent)
 		stopEnrollmentRecovery = cancel
-		enrollmentRecoveryDone = make(chan error, 1)
+		enrollmentRecoveryDone := make(chan error, 1)
+		events.enrollment = enrollmentRecoveryDone
 		go func() {
 			if err := waitRF3ServiceAdmission(recoveryCtx, controlAdmission, snapshotAdmission, nativeAdmission); err != nil {
 				enrollmentRecoveryDone <- err
@@ -1016,54 +803,28 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 		}()
 		defer func() {
 			cancel()
-			if enrollmentRecoveryDone != nil {
-				<-enrollmentRecoveryDone
+			if events.enrollment != nil {
+				<-events.enrollment
 			}
 		}()
 	}
-	var (
-		serviceCutReady <-chan struct{}
-	)
-	if server != nil && rf3ServiceDirectoryRefreshConfigured(manifest, embeddedGateway != nil) {
+	var serviceCutReady <-chan struct{}
+	if requireDirectory {
 		refreshCtx, cancelRefresh := context.WithCancel(parent)
-		ready := make(chan struct{})
-		serviceCutReady = ready
-		refreshReader := rf3LatestServiceCutReader(preparedAckReader)
-		if canonicalRows != nil {
-			refreshReader = rf3PreferLocalServiceCutReader{
-				local: rf3LocalCatalogServiceCutReader{
-					rows: canonicalRows, profile: profile, policyGeneration: policy.Generation(),
-				},
-				remote: preparedAckReader,
-			}
-		}
-		initialPoll := time.Second
-		if manifest.promotedStart {
-			initialPoll = 40 * time.Millisecond
-		}
-		go func() {
-			_ = runRF3FrontendDrainServiceCutRefresh(
-				refreshCtx, refreshReader, profile, manifest.NodeIncarnation, server,
-				initialPoll, ready,
-			)
-		}()
+		serviceCutReady = startRF3ServiceCutRefresh(refreshCtx, &manifest, preparedAckReader, canonicalRows, profile, policy, server)
 		defer cancelRefresh()
 	}
 	if readAuthorityCache != nil {
 		readAuthorityCache.Start(nativeCtx)
 	}
-	var (
-		embeddedGatewayState    *rf3EmbeddedGateway
-		embeddedGatewayOpened   chan *rf3EmbeddedGateway
-		embeddedGatewayDone     chan error
-		stopEmbeddedGateway     context.CancelCauseFunc
-		embeddedGatewayFinished bool
-	)
-	if embeddedGateway != nil {
+	var stopEmbeddedGateway context.CancelCauseFunc
+	if preparedGateway != nil {
 		gatewayCtx, stopGateway := context.WithCancelCause(context.Background())
 		stopEmbeddedGateway = stopGateway
-		embeddedGatewayOpened = make(chan *rf3EmbeddedGateway, 1)
-		embeddedGatewayDone = make(chan error, 1)
+		opened := make(chan *rf3EmbeddedGateway, 1)
+		done := make(chan error, 1)
+		events.gatewayOpened, events.gatewayDone = opened, done
+		events.promotionReady, events.promotionActivate = promotionReady, promotionActivate
 		preparedGateway.config.Activation = promotionActivate
 		preparedGateway.config.Prepared = promotionReady
 		if promotionReady != nil && !preparedGateway.config.ControlParticipantOnly {
@@ -1076,111 +837,25 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			preparedGateway.config.PromotionAck = ack
 			preparedGateway.config.PromotionAdvance = manifest.promotionAdvance
 		}
-		initialCut := serviceCutReady
-		go func() {
-			state := preparedGateway
-			var result error
-			defer func() { embeddedGatewayDone <- errors.Join(result, state.remote.Close()) }()
-			if err := waitRF3ServiceAdmission(gatewayCtx, controlAdmission, snapshotAdmission, nativeAdmission); err != nil {
-				result = err
-				return
-			}
-			if initialCut != nil {
-				if err := waitRF3FrontendDrainServiceCutReady(gatewayCtx, initialCut); err != nil {
-					result = fmt.Errorf("%w: wait for canonical frontend drain cut: %v", errRF3Serving, err)
-					return
-				}
-			}
-			runtime, openErr := gatewayruntime.Open(gatewayCtx, state.config)
-			if openErr != nil {
-				result = fmt.Errorf("%w: open embedded gateway: %v", errRF3Serving, openErr)
-				return
-			}
-			state.runtime = runtime
-			serveDone := make(chan error, 1)
-			go func() { serveDone <- state.runtime.Serve(gatewayCtx) }()
-			var serveErr error
-			select {
-			case <-state.runtime.Ready():
-				// Publish the state only after optional controllers, PostgreSQL,
-				// and every configured frontend listener have started. Open's
-				// catalog recovery is already complete at this point.
-				embeddedGatewayOpened <- state
-				serveErr = <-serveDone
-			case serveErr = <-serveDone:
-				// A startup failure before Ready must still enter the common
-				// node shutdown path, without advertising frontend readiness.
-			case <-gatewayCtx.Done():
-				serveErr = <-serveDone
-			}
-			result = errors.Join(serveErr, state.runtime.Close())
-		}()
+		go runRF3EmbeddedGateway(gatewayCtx, preparedGateway, controlAdmission, snapshotAdmission, nativeAdmission,
+			serviceCutReady, opened, done)
+	}
+
+	signals := rf3ServingSignals{
+		manifest: &manifest, profile: profile, owner: nodeOwner, node: nodeRuntime,
+		server: server, inventory: adoptedInventory, authority: readAuthorityCache,
+		progress: progressMetrics, prepared: preparedSet.groups, runtimes: runtimes,
+		diagnostics: diagnostics, serial: &diagnosticSerial,
 	}
 	var primary error
-	controlFinished, snapshotFinished, nativeFinished := false, false, false
-	frontendStartupCanceled := false
-	// Catalog genesis, election, and the first canonical cut regularly take
-	// longer than one RPC deadline. Native stays fail-closed until the cut is
-	// installed. Do not wait for that cut before advertising process readiness:
-	// an external gateway is started only after shards are ready, and blocking
-	// here deadlocks first-start refresh against an unopened publisher.
-	for primary == nil && !frontendStartupCanceled {
-		waitingGateway := embeddedGatewayOpened != nil && embeddedGatewayState == nil
-		if !waitingGateway {
-			break
-		}
-		select {
-		case <-promotionReady:
-			promotionReady = nil
-			promotionGate = manifest.promotionGate
-			fmt.Fprintln(os.Stderr, "vibedb-shard promotion preflight complete")
-		case <-promotionGate:
-			promotionGate = nil
-			if err := checkRF3Activation(initial); err != nil {
-				primary = err
-			} else {
-				close(promotionActivate)
-			}
-		case embeddedGatewayState = <-embeddedGatewayOpened:
-			embeddedGatewayOpened = nil
-		case <-serviceCutReady:
-			serviceCutReady = nil
-		case <-diagnostics:
-			emitRF3DiagnosticSnapshotWithResources(manifest, profile, nodeOwner, server, nil, &diagnosticSerial, adoptedInventory, preparedSet.groups, schemaActivator, progressMetrics, runtimes, peer.Owners(), rf3AuthorityDiagnostics{
-				RoundMetrics: peer.Owners().ReadAuthorityRoundMetrics,
-				Evidence:     peer.Owners().ReadAuthorityEvidence,
-			})
-		case err := <-embeddedGatewayDone:
-			embeddedGatewayFinished = true
-			primary = fmt.Errorf("RF3 embedded gateway stopped during startup: %w", err)
-		case err := <-enrollmentRecoveryDone:
-			enrollmentRecoveryDone = nil
-			if err != nil && parent.Err() == nil {
-				primary = fmt.Errorf("RF3 enrollment recovery: %w", err)
-			}
-		case err := <-catalogGenesisDone:
-			catalogGenesisDone = nil
-			if err != nil {
-				primary = fmt.Errorf("RF3 catalog genesis: %w", err)
-			}
-		case <-parent.Done():
-			// Parent cancellation is the normal lifecycle request.
-			frontendStartupCanceled = true
-			if stopEmbeddedGateway != nil {
-				stopEmbeddedGateway(context.Cause(parent))
-			}
-		case err := <-peerDone:
-			primary, peerFinished = fmt.Errorf("RF3 peer stopped during frontend startup: %w", err), true
-		case err := <-controlDone:
-			primary, controlFinished = fmt.Errorf("RF3 control listener stopped during frontend startup: %w", err), true
-		case err := <-snapshotDone:
-			primary, snapshotFinished = fmt.Errorf("RF3 snapshot listener stopped during frontend startup: %w", err), true
-		case err := <-nativeDone:
-			primary, nativeFinished = fmt.Errorf("RF3 native listener stopped during frontend startup: %w", err), true
+	if events.gatewayOpened != nil {
+		primary = events.wait(parent, &signals)
+		if primary == nil && events.gatewayOpened != nil {
+			stopEmbeddedGateway(context.Cause(parent))
 		}
 	}
 	var pitrArchiver *pitrShardArchiver
-	if manifest.PITR != nil && manifest.PITR.Enabled() && primary == nil && !frontendStartupCanceled {
+	if manifest.PITR != nil && manifest.PITR.Enabled() && primary == nil && events.gatewayOpened == nil {
 		var pitrErr error
 		pitrArchiver, pitrErr = startRF3PITRArchiver(parent, manifest.PITR, preparedSet.groups, nodeOwner)
 		if pitrErr != nil {
@@ -1191,11 +866,11 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 	if manifest.DevelopmentOnly {
 		topology = "RF1-development-only-no-HA"
 	}
-	if primary == nil && !frontendStartupCanceled {
+	if primary == nil && events.gatewayOpened == nil {
 		shardReady.Store(true)
 		gatewayAddress := "disabled"
-		if embeddedGatewayState != nil && embeddedGatewayState.runtime.Listener() != nil {
-			gatewayAddress = embeddedGatewayState.runtime.Listener().Addr().String()
+		if events.gateway != nil && events.gateway.runtime.Listener() != nil {
+			gatewayAddress = events.gateway.runtime.Listener().Addr().String()
 		}
 		fmt.Fprintf(os.Stderr,
 			"vibedb-shard %s ready distribution=%q shard=%q member=%d replica-set=%d peer=%s native=%s snapshot=%s control=%s gateway=%s\n",
@@ -1204,84 +879,39 @@ func servePreparedRF3WithExecutionLanesAndGateway(
 			runtimePublication.ReplicaSetVersion, peerListener.Addr(), nativeAddress,
 			snapshotAddress, controlListener.Addr(), gatewayAddress,
 		)
-		for {
-			select {
-			case <-diagnostics:
-				emitRF3DiagnosticSnapshotWithResources(manifest, profile, nodeOwner, server, embeddedGatewayState, &diagnosticSerial, adoptedInventory, preparedSet.groups, schemaActivator, progressMetrics, runtimes, peer.Owners(), rf3AuthorityDiagnostics{
-					RoundMetrics: peer.Owners().ReadAuthorityRoundMetrics,
-					Evidence:     peer.Owners().ReadAuthorityEvidence,
-				})
-				continue
-			case <-manifest.reloadSignals:
-				if err := reloadPreparedRF3Groups(parent, &manifest, profile, peer, adoptedInventory, schemaActivator, readAuthorityCache, nodeOwner); err != nil {
-					fmt.Fprintf(os.Stderr, "RF3 prepared group reload refused: %v\n", err)
-				}
-				continue
-			case <-parent.Done():
-				// A requested shutdown is not an error. Component failures observed below
-				// remain visible unless they are the expected cancellation result.
-			case err := <-peerDone:
-				primary, peerFinished = fmt.Errorf("RF3 peer stopped: %w", err), true
-			case err := <-controlDone:
-				primary, controlFinished = fmt.Errorf("RF3 control listener stopped: %w", err), true
-			case err := <-snapshotDone:
-				primary, snapshotFinished = fmt.Errorf("RF3 snapshot listener stopped: %w", err), true
-			case err := <-nativeDone:
-				primary, nativeFinished = fmt.Errorf("RF3 native listener stopped: %w", err), true
-			case err := <-embeddedGatewayDone:
-				embeddedGatewayFinished = true
-				primary = fmt.Errorf("RF3 embedded gateway stopped: %w", err)
-			case err := <-enrollmentRecoveryDone:
-				enrollmentRecoveryDone = nil
-				if err == nil || parent.Err() != nil {
-					continue
-				}
-				primary = fmt.Errorf("RF3 enrollment recovery: %w", err)
-			case err := <-catalogGenesisDone:
-				catalogGenesisDone = nil
-				if err != nil {
-					primary = fmt.Errorf("RF3 catalog genesis: %w", err)
-				} else {
-					// Finishing the one-time initializer is not a request to stop
-					// the physical node. In particular, standalone catalog voters
-					// must keep serving the cut that their followers need to open.
-					continue
-				}
-			}
-			break
-		}
+		primary = events.wait(parent, &signals)
 	}
 
 	if stopEnrollmentRecovery != nil {
 		stopEnrollmentRecovery()
-		if enrollmentRecoveryDone != nil {
-			primary = errors.Join(primary, componentShutdownError(<-enrollmentRecoveryDone))
-			enrollmentRecoveryDone = nil
+		if events.enrollment != nil {
+			primary = errors.Join(primary, componentShutdownError(<-events.enrollment))
+			events.enrollment = nil
 		}
 	}
 	// Fence and join client ingress before retiring Owner/Host/runtime.
 	if stopEmbeddedGateway != nil {
 		stopEmbeddedGateway(context.Canceled)
-		if embeddedGatewayState != nil {
-			primary = errors.Join(primary, embeddedGatewayState.runtime.Drain(context.Background()))
+		if events.gateway != nil {
+			primary = errors.Join(primary, events.gateway.runtime.Drain(context.Background()))
 		}
-		if embeddedGatewayDone != nil && !embeddedGatewayFinished {
-			primary = errors.Join(primary, componentShutdownError(<-embeddedGatewayDone))
+		if events.gatewayDone != nil {
+			primary = errors.Join(primary, componentShutdownError(<-events.gatewayDone))
 		}
 	}
 	if nativeConfigured {
 		stopNative(context.Canceled)
-		if !nativeFinished {
-			primary = errors.Join(primary, componentShutdownError(<-nativeDone))
+		if events.native != nil {
+			primary = errors.Join(primary, componentShutdownError(<-events.native))
 		}
 	}
 	stopSnapshot(context.Canceled)
-	if !snapshotFinished {
-		primary = errors.Join(primary, componentShutdownError(<-snapshotDone))
+	if events.snapshot != nil {
+		primary = errors.Join(primary, componentShutdownError(<-events.snapshot))
 	}
 	stopControl(context.Canceled)
-	if !controlFinished {
-		primary = errors.Join(primary, componentShutdownError(<-controlDone))
+	if events.control != nil {
+		primary = errors.Join(primary, componentShutdownError(<-events.control))
 	}
 	if pitrArchiver != nil {
 		flushCtx, cancelFlush := context.WithTimeout(context.Background(), rf3PITRShutdownFlushTimeout)

@@ -13,6 +13,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/internal/shardcontrol"
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
@@ -20,6 +21,53 @@ var (
 	errRF3FrontendDrainCutRefreshUnavailable = errors.New("vibedb-shard: canonical frontend drain cut refresh unavailable")
 	errRF3FrontendDrainCutRefreshState       = errors.New("vibedb-shard: canonical frontend drain cut refresh state mismatch")
 )
+
+// Bind the physical source to the immutable node lifecycle incarnation.
+// Group runtime incarnations advance independently on reopen. The caller
+// binds rows after the peer starts and before admitting control traffic.
+func newRF3CanonicalSourceControl(profile *rafttransport.PeerTLS, policy *serviceauthz.Policy,
+	incarnation uint64, deadline rafttransport.DeadlineFunc, rows *gateway.FrontendDrainRuntimeCutRowReader,
+) (shardcontrol.Handler, error) {
+	if incarnation == 0 {
+		return nil, nil
+	}
+	return gatewayruntime.NewFrontendDrainPreparedAckCutReadService(
+		gatewayruntime.FrontendDrainPreparedAckCutReadServiceOptions{
+			Authorize: rf3CanonicalSourcePeerAuthorizer(profile),
+			ReadCut: func(ctx context.Context) (gateway.FrontendDrainRuntimeCut, error) {
+				if *rows == nil {
+					return gateway.FrontendDrainRuntimeCut{}, fmt.Errorf("%w: canonical frontend drain rows are not bound on source node=%x", errRF3Serving, profile.LocalIdentity().Node)
+				}
+				return gateway.ReadFrontendDrainRuntimeCutFromRows(ctx, *rows)
+			},
+			Profile: profile, PolicyGeneration: policy.Generation(),
+			TrafficClass: rafttransport.TrafficShardControl,
+			SourceNode:   profile.LocalIdentity().Node, SourceIncarnation: incarnation,
+			SourceServiceKeyDigest: profile.LocalServiceKeyDigest(),
+			ReadDeadline:           deadline, WriteDeadline: deadline,
+		},
+	)
+}
+
+func startRF3ServiceCutRefresh(ctx context.Context, manifest *rf3Manifest,
+	reader *rf3FrontendDrainPreparedAckCutReader, rows gateway.FrontendDrainRuntimeCutRowReader,
+	profile *rafttransport.PeerTLS, policy *serviceauthz.Policy, server *shardservice.ReplicatedServer,
+) <-chan struct{} {
+	ready := make(chan struct{})
+	var source rf3LatestServiceCutReader = reader
+	if rows != nil {
+		source = rf3PreferLocalServiceCutReader{
+			local:  rf3LocalCatalogServiceCutReader{rows: rows, profile: profile, policyGeneration: policy.Generation()},
+			remote: reader,
+		}
+	}
+	initialPoll := time.Second
+	if manifest.promotedStart {
+		initialPoll = 40 * time.Millisecond
+	}
+	go runRF3FrontendDrainServiceCutRefresh(ctx, source, profile, manifest.NodeIncarnation, server, initialPoll, ready)
+	return ready
+}
 
 type rf3LatestServiceCutReader interface {
 	ReadLatestServiceCut(context.Context, frontenddrain.ServiceCutReadLatestRequest) (frontenddrain.ServiceCut, error)

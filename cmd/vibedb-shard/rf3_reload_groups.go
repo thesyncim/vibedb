@@ -34,55 +34,8 @@ func stripRF3RuntimeOps(m rf3Manifest) rf3Manifest {
 	return m
 }
 
-// Reload is append-only and local-operator authorized. It consumes already
-// prepared immutable artifacts, never creates storage or replaces a live
-// group. Existing query routes and execution lanes are unchanged.
-func validateRF3GroupAppend(current, next rf3Manifest) error {
-	old, all := current.groupBundles(), next.groupBundles()
-	if len(old) == 0 || len(all) < len(old) || len(all) > maxRF3ManifestGroups || current.DevelopmentOnly || next.DevelopmentOnly {
-		return errInvalidRF3Manifest
-	}
-	if !rf3ReadAuthorityManifestEqual(current.ReadAuthority, next.ReadAuthority) {
-		return fmt.Errorf("%w: reload changes read-authority policy", errInvalidRF3Manifest)
-	}
-	if err := validateRF3ReadAuthority(next.ReadAuthority, all, next.DevelopmentOnly); err != nil {
-		return err
-	}
-	if err := validateRF3GroupRosterUnion(all); err != nil {
-		return err
-	}
-	if next.Gateway != nil {
-		if _, err := rf3EmbeddedGatewayPeers(next, next.Gateway.ShardPeers); err != nil {
-			return err
-		}
-	}
-	a, b := stripRF3RuntimeOps(current.withGroup(old[0])), stripRF3RuntimeOps(next.withGroup(all[0]))
-	a.Digest, b.Digest = [32]byte{}, [32]byte{}
-	a.SplitControl.MaxOperations = a.SplitControl.operationLimit()
-	b.SplitControl.MaxOperations = b.SplitControl.operationLimit()
-	if !reflect.DeepEqual(a, b) {
-		return fmt.Errorf("%w: reload changes process configuration", errInvalidRF3Manifest)
-	}
-	for i := range old {
-		if !reflect.DeepEqual(old[i], all[i]) {
-			return fmt.Errorf("%w: reload replaces a retained group", errInvalidRF3Manifest)
-		}
-	}
-	groups := make(map[raftmember.GroupKey]bool, len(all))
-	var paths bytemap.Set
-	paths.Reserve(2 * len(all))
-	for _, group := range all {
-		if groups[group.Route.Group] || paths.HasString(group.WAL.Path) || paths.HasString(group.SQL.Path) || group.WAL.Path == group.SQL.Path ||
-			group.EnrolledTarget != nil {
-			return errInvalidRF3Manifest
-		}
-		groups[group.Route.Group] = true
-		paths.AddString(group.WAL.Path)
-		paths.AddString(group.SQL.Path)
-	}
-	return nil
-}
-
+// A reload may append new groups or retire an ordered subset. Neither
+// transition may replace a retained group or change process configuration.
 func validateRF3GroupTransition(current, next rf3Manifest) error {
 	old, all := current.groupBundles(), next.groupBundles()
 	if len(old) == 0 || len(all) == 0 || len(all) > maxRF3ManifestGroups ||
@@ -110,24 +63,22 @@ func validateRF3GroupTransition(current, next rf3Manifest) error {
 	if !reflect.DeepEqual(a, b) {
 		return fmt.Errorf("%w: reload changes process configuration", errInvalidRF3Manifest)
 	}
-	oldByGroup := make(map[raftmember.GroupKey]rf3ManifestGroup, len(old))
-	for _, bundle := range old {
-		oldByGroup[bundle.Route.Group] = bundle
+	oldByGroup := make(map[raftmember.GroupKey]int, len(old))
+	for i := range old {
+		oldByGroup[old[i].Route.Group] = i
 	}
 	added, retained := 0, 0
 	groups := make(map[raftmember.GroupKey]bool, len(all))
 	var paths bytemap.Set
 	paths.Reserve(2 * len(all))
 	for _, bundle := range all {
-		if groups[bundle.Route.Group] || paths.HasString(bundle.WAL.Path) || paths.HasString(bundle.SQL.Path) || bundle.WAL.Path == bundle.SQL.Path ||
-			bundle.EnrolledTarget != nil {
+		if groups[bundle.Route.Group] || bundle.EnrolledTarget != nil ||
+			!paths.AddString(bundle.WAL.Path) || !paths.AddString(bundle.SQL.Path) {
 			return errInvalidRF3Manifest
 		}
 		groups[bundle.Route.Group] = true
-		paths.AddString(bundle.WAL.Path)
-		paths.AddString(bundle.SQL.Path)
 		if previous, found := oldByGroup[bundle.Route.Group]; found {
-			if !reflect.DeepEqual(previous, bundle) {
+			if !reflect.DeepEqual(old[previous], bundle) {
 				return fmt.Errorf("%w: reload replaces a retained group", errInvalidRF3Manifest)
 			}
 			retained++
@@ -167,10 +118,9 @@ func validateRF3GroupTransition(current, next rf3Manifest) error {
 // the complete hosted roster. The parser performs the same check for files;
 // keeping it here protects in-memory callers of the append validators too.
 func validateRF3GroupRosterUnion(groups []rf3ManifestGroup) error {
-	nodes := make(map[rafttransport.NodeID]string, len(groups)*rf3ManifestMembers)
-	var addrIdx bytemap.Table[uint32]
-	addrIdx.Reserve(len(groups) * rf3ManifestMembers)
-	addrNodes := make([]rafttransport.NodeID, 0, len(groups)*rf3ManifestMembers)
+	count := len(groups) * rf3ManifestMembers
+	peers := rf3AddressRoster{byNode: make(map[rafttransport.NodeID]string, count)}
+	peers.addresses.Reserve(count)
 	for _, group := range groups {
 		count := group.MemberCount
 		if count == 0 {
@@ -179,26 +129,16 @@ func validateRF3GroupRosterUnion(groups []rf3ManifestGroup) error {
 		if count != rf3ManifestMembers {
 			return errInvalidRF3Manifest
 		}
-		members := make(map[uint64]bool, count)
-		groupNodes := make(map[rafttransport.NodeID]bool, count)
-		for _, member := range group.Members[:count] {
+		for i, member := range group.Members {
 			if member.MemberID == 0 || member.NodeID == (rafttransport.NodeID{}) ||
-				validateRF3Address(member.PeerAddress, false) != nil || members[member.MemberID] || groupNodes[member.NodeID] {
+				validateRF3Address(member.PeerAddress, false) != nil || !peers.add(member.NodeID, member.PeerAddress) {
 				return errInvalidRF3Manifest
 			}
-			members[member.MemberID], groupNodes[member.NodeID] = true, true
-			if prior, found := nodes[member.NodeID]; found && prior != member.PeerAddress {
-				return errInvalidRF3Manifest
-			}
-			if idx, found := addrIdx.GetString(member.PeerAddress); found {
-				if addrNodes[idx] != member.NodeID {
+			for _, prior := range group.Members[:i] {
+				if prior.MemberID == member.MemberID || prior.NodeID == member.NodeID {
 					return errInvalidRF3Manifest
 				}
-			} else {
-				addrIdx.PutString(member.PeerAddress, uint32(len(addrNodes)))
-				addrNodes = append(addrNodes, member.NodeID)
 			}
-			nodes[member.NodeID] = member.PeerAddress
 		}
 	}
 	return nil
@@ -274,11 +214,11 @@ func reloadPreparedRF3Groups(ctx context.Context, current *rf3Manifest, profile 
 		}
 	}
 	oldBundles, nextBundles := current.groupBundles(), next.groupBundles()
-	nextGroups := make(map[raftmember.GroupKey]struct{}, len(nextBundles))
-	for _, bundle := range nextBundles {
-		nextGroups[bundle.Route.Group] = struct{}{}
-	}
 	if len(nextBundles) < len(oldBundles) {
+		nextGroups := make(map[raftmember.GroupKey]struct{}, len(nextBundles))
+		for _, bundle := range nextBundles {
+			nextGroups[bundle.Route.Group] = struct{}{}
+		}
 		inventory.mu.Lock()
 		defer inventory.mu.Unlock()
 		if inventory.liveCount() != 0 || inventory.failed || inventory.root == nil {

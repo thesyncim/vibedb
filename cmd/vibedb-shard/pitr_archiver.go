@@ -1,16 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -21,120 +18,6 @@ import (
 	"go.etcd.io/raft/v3"
 	raftpb "go.etcd.io/raft/v3/raftpb"
 )
-
-const (
-	defaultPITRInterval              = 5 * time.Second
-	defaultPITRMaxSegmentRecords     = 4096
-	defaultPITRChunkMaxBytes         = 4 << 20
-	defaultPITRRetentionCeilingBytes = 1 << 30
-	pitrFlushRoundSegments           = 8
-	rf3PITRShutdownFlushTimeout      = 5 * time.Second
-	pitrWALCursorObjectKey           = "meta/wal_cursors.vibejson"
-	pitrWALSegmentListPrefix         = "wal/"
-	pitrCursorDocVersion             = 2
-	pitrGenesisMetadataVersion       = 2
-)
-
-// errPITRLegacyServe names the refusal of PITR flags on the legacy
-// single-process `serve` command, which has no Raft log to archive.
-var errPITRLegacyServe = errors.New("pitr: archiving is not supported by vibedb-shard serve")
-
-// rf3PITRConfig configures optional Raft log archiving on a shard daemon.
-// When nil or Enabled() == false, archiving is inactive.
-type rf3PITRConfig struct {
-	Store                 pitr.StoreConfig
-	StoreOverride         pitr.ObjectStore // optional test injection
-	Interval              time.Duration
-	MaxSegmentRecords     int
-	RetentionCeilingBytes uint64
-	// NodeID is the archiver identity claimed in the archive prefix. It is
-	// derived from the node's peer certificate and stable across restarts.
-	NodeID string
-	Now    func() time.Time
-	// runtime is process state shared by the checkpoint hold, metrics, and
-	// archiver. It is created before any Runtime ticks.
-	runtime *pitrRuntime
-}
-
-func (c *rf3PITRConfig) Enabled() bool {
-	if c == nil {
-		return false
-	}
-	return c.StoreOverride != nil || c.Store.Enabled()
-}
-
-type pitrFlagBindings struct {
-	archiveDir        *string
-	s3Bucket          *string
-	s3Endpoint        *string
-	s3Region          *string
-	s3Prefix          *string
-	s3PathStyle       *bool
-	interval          *time.Duration
-	maxSegmentRecords *int
-	retentionCeiling  *uint64
-}
-
-func registerPITRFlags(fs *flag.FlagSet) *pitrFlagBindings {
-	return &pitrFlagBindings{
-		archiveDir:        fs.String("pitr-archive-dir", "", "optional local filesystem directory for Raft log archiving"),
-		s3Bucket:          fs.String("pitr-s3-bucket", "", "optional S3-compatible bucket for Raft log archiving"),
-		s3Endpoint:        fs.String("pitr-s3-endpoint", "", "optional S3 endpoint URL for Raft log archiving"),
-		s3Region:          fs.String("pitr-s3-region", "", "optional S3 region for Raft log archiving"),
-		s3Prefix:          fs.String("pitr-s3-prefix", "", "optional S3 key prefix for Raft log archiving; one prefix per node"),
-		s3PathStyle:       fs.Bool("pitr-s3-path-style", false, "use path-style S3 addressing for Raft log archiving"),
-		interval:          fs.Duration("pitr-interval", defaultPITRInterval, "Raft log archive flush interval"),
-		maxSegmentRecords: fs.Int("pitr-max-segment-records", defaultPITRMaxSegmentRecords, "maximum records per VPIT archive segment"),
-		retentionCeiling:  fs.Uint64("pitr-retention-ceiling-bytes", defaultPITRRetentionCeilingBytes, "node-log bytes the archiver may hold back from checkpoint truncation; above it truncation proceeds and the gap is recorded"),
-	}
-}
-
-func (b *pitrFlagBindings) set() bool {
-	return b != nil && (strings.TrimSpace(*b.archiveDir) != "" || strings.TrimSpace(*b.s3Bucket) != "")
-}
-
-func (b *pitrFlagBindings) config() (*rf3PITRConfig, error) {
-	if b == nil {
-		return nil, nil
-	}
-	dir := strings.TrimSpace(*b.archiveDir)
-	bucket := strings.TrimSpace(*b.s3Bucket)
-	if dir == "" && bucket == "" {
-		return nil, nil
-	}
-	if dir != "" && bucket != "" {
-		return nil, fmt.Errorf("pitr: -pitr-archive-dir and -pitr-s3-bucket are mutually exclusive")
-	}
-	if *b.interval <= 0 {
-		return nil, fmt.Errorf("pitr: -pitr-interval must be positive")
-	}
-	if *b.maxSegmentRecords <= 0 {
-		return nil, fmt.Errorf("pitr: -pitr-max-segment-records must be positive")
-	}
-	if *b.retentionCeiling == 0 {
-		return nil, fmt.Errorf("pitr: -pitr-retention-ceiling-bytes must be positive")
-	}
-	return &rf3PITRConfig{
-		Store: pitr.StoreConfig{
-			ArchiveDir:     dir,
-			S3Bucket:       bucket,
-			S3Endpoint:     strings.TrimSpace(*b.s3Endpoint),
-			S3Region:       strings.TrimSpace(*b.s3Region),
-			S3Prefix:       strings.TrimSpace(*b.s3Prefix),
-			S3UsePathStyle: *b.s3PathStyle,
-		},
-		Interval:              *b.interval,
-		MaxSegmentRecords:     *b.maxSegmentRecords,
-		RetentionCeilingBytes: *b.retentionCeiling,
-	}, nil
-}
-
-// pitrNodeIdentity is the archive owner identity of a node: the cluster and
-// node IDs certified by its peer TLS profile.
-func pitrNodeIdentity(profile *rafttransport.PeerTLS) string {
-	local := profile.LocalIdentity()
-	return fmt.Sprintf("cluster-%x/node-%x", local.TrustDomain.ClusterID, local.Node)
-}
 
 // pitrWALSource is the committed-log read contract satisfied by both
 // *raftstore.Store and *raftstore.GroupView.
@@ -194,129 +77,6 @@ type pitrGenesisMetadata struct {
 	CreatedAt int64    `json:"created_at_unix_nano"`
 }
 
-// pitrWALCursorDoc is the archiver's durable cursor: NextIndex is the first
-// Raft index of each group not yet archived, valid through ArchivedThroughLSN.
-// Segments after ArchivedThroughLSN are scanned on startup.
-type pitrWALCursorDoc struct {
-	Version            int               `json:"version"`
-	NextIndex          map[string]uint64 `json:"next_index"`
-	ArchivedThroughLSN uint64            `json:"archived_through_lsn"`
-	UpdatedAt          int64             `json:"updated_at_unix_nano"`
-}
-
-// pitrGroupHold is the published durable cursor of one node-log group.
-type pitrGroupHold struct {
-	next atomic.Uint64
-}
-
-// pitrRuntime is the node-wide archive state read by the Raft checkpoint
-// hold (lock-free) and by the metrics endpoint.
-type pitrRuntime struct {
-	ceiling uint64
-	holds   atomic.Pointer[map[uint64]*pitrGroupHold]
-	// released is set while the node's retained log bytes exceed the ceiling:
-	// checkpoints then proceed and any truncated unarchived range is recorded
-	// as a gap.
-	released atomic.Bool
-	kick     chan struct{}
-
-	lagEntries      atomic.Uint64
-	lagSinceNano    atomic.Int64
-	retainedBytes   atomic.Uint64
-	flushFailures   atomic.Uint64
-	gaps            atomic.Uint64
-	gapEntries      atomic.Uint64
-	ceilingReleases atomic.Uint64
-	heldCheckpoints atomic.Uint64
-	archivedRecords atomic.Uint64
-	now             func() time.Time
-	// archiver is the running archiver, used to register per-group WAL
-	// groups appended by SIGHUP reload.
-	archiver atomic.Pointer[pitrShardArchiver]
-}
-
-func newPITRRuntime(ceiling uint64, now func() time.Time) *pitrRuntime {
-	if ceiling == 0 {
-		ceiling = defaultPITRRetentionCeilingBytes
-	}
-	if now == nil {
-		now = func() time.Time { return time.Now().UTC() }
-	}
-	return &pitrRuntime{ceiling: ceiling, kick: make(chan struct{}, 1), now: now}
-}
-
-// holdCheckpoint is the raftmember.NodeCheckpointHold of an archiving node:
-// a checkpoint at index may truncate the log only after the archiver's
-// durable cursor for the group has passed index, unless the node is over its
-// retention ceiling. It never blocks or allocates.
-func (r *pitrRuntime) holdCheckpoint(logKey, index uint64) bool {
-	if r.released.Load() {
-		return false
-	}
-	holds := r.holds.Load()
-	if holds == nil {
-		// The archiver has not started; nothing measures the ceiling yet.
-		return false
-	}
-	if hold := (*holds)[logKey]; hold != nil && index < hold.next.Load() {
-		return false
-	}
-	r.heldCheckpoints.Add(1)
-	select {
-	case r.kick <- struct{}{}:
-	default:
-	}
-	return true
-}
-
-func (r *pitrRuntime) publishHolds(sources []*pitrSourceState) {
-	holds := make(map[uint64]*pitrGroupHold, len(sources))
-	for _, s := range sources {
-		if s.LogKey != 0 {
-			holds[s.LogKey] = s.hold
-		}
-	}
-	r.holds.Store(&holds)
-}
-
-// prometheusWriter returns the archive metrics writer of an archiving
-// process, or nil when archiving is disabled.
-func (c *rf3PITRConfig) prometheusWriter() func(*bytes.Buffer) {
-	if c == nil || c.runtime == nil {
-		return nil
-	}
-	return c.runtime.writePrometheus
-}
-
-// writePrometheus appends the archive metrics in Prometheus text format.
-func (r *pitrRuntime) writePrometheus(buf *bytes.Buffer) {
-	if r == nil {
-		return
-	}
-	lagSeconds := 0.0
-	if since := r.lagSinceNano.Load(); since != 0 && r.lagEntries.Load() != 0 {
-		lagSeconds = r.now().Sub(time.Unix(0, since)).Seconds()
-	}
-	released := 0
-	if r.released.Load() {
-		released = 1
-	}
-	metric := func(name, kind, help string, value any) {
-		fmt.Fprintf(buf, "# HELP %s %s\n# TYPE %s %s\n%s %v\n", name, help, name, kind, name, value)
-	}
-	metric("vibedb_pitr_archive_lag_entries", "gauge", "Committed Raft entries on this node not yet archived, summed over archived groups.", r.lagEntries.Load())
-	metric("vibedb_pitr_archive_lag_seconds", "gauge", "Seconds since the archiver last had no committed entry left to archive; 0 when caught up.", lagSeconds)
-	metric("vibedb_pitr_archived_records_total", "counter", "Records written to the archive.", r.archivedRecords.Load())
-	metric("vibedb_pitr_flush_failures_total", "counter", "Archive flush rounds that failed; failed records are re-read from the Raft log.", r.flushFailures.Load())
-	metric("vibedb_pitr_gaps_total", "counter", "Gap records written because Raft entries were truncated before they were archived.", r.gaps.Load())
-	metric("vibedb_pitr_gap_entries_total", "counter", "Raft entries covered by gap records.", r.gapEntries.Load())
-	metric("vibedb_pitr_retained_log_bytes", "gauge", "Retained Raft log bytes of archived node-log groups, measured after the last failed flush and compared with the retention ceiling.", r.retainedBytes.Load())
-	metric("vibedb_pitr_retention_ceiling_bytes", "gauge", "Configured -pitr-retention-ceiling-bytes.", r.ceiling)
-	metric("vibedb_pitr_retention_ceiling_exceeded", "gauge", "1 while retained log bytes exceed the ceiling and checkpoints are not held.", released)
-	metric("vibedb_pitr_retention_ceiling_releases_total", "counter", "Transitions into the ceiling-exceeded state.", r.ceilingReleases.Load())
-	metric("vibedb_pitr_held_checkpoint_attempts_total", "counter", "Checkpoint publication attempts deferred until the archive caught up.", r.heldCheckpoints.Load())
-}
-
 type pitrSourceState struct {
 	pitrGroupSource
 	hold *pitrGroupHold
@@ -349,123 +109,6 @@ type pitrShardArchiver struct {
 	stopCh   chan struct{}
 	doneCh   chan struct{}
 	started  bool
-}
-
-type pitrCursorTable struct {
-	index  bytemap.Table[uint32]
-	values []uint64
-}
-
-func (c *pitrCursorTable) getString(key string) uint64 {
-	idx, ok := c.index.GetString(key)
-	if !ok {
-		return 0
-	}
-	return c.values[idx]
-}
-
-func (c *pitrCursorTable) setString(key string, val uint64) {
-	if idx, ok := c.index.GetString(key); ok {
-		c.values[idx] = val
-		return
-	}
-	c.index.PutString(key, uint32(len(c.values)))
-	c.values = append(c.values, val)
-}
-
-func (c *pitrCursorTable) advanceString(key string, next uint64) bool {
-	if idx, ok := c.index.GetString(key); ok {
-		if next > c.values[idx] {
-			c.values[idx] = next
-			return true
-		}
-		return false
-	}
-	if next == 0 {
-		return false
-	}
-	c.index.PutString(key, uint32(len(c.values)))
-	c.values = append(c.values, next)
-	return true
-}
-
-func (c *pitrCursorTable) reserve(n int) {
-	c.index.Reserve(n)
-	if cap(c.values) < n {
-		vals := make([]uint64, len(c.values), n)
-		copy(vals, c.values)
-		c.values = vals
-	}
-}
-
-func (c *pitrCursorTable) toMap() map[string]uint64 {
-	out := make(map[string]uint64, c.index.Len())
-	c.index.Iterate(func(key []byte, idx uint32) bool {
-		out[string(key)] = c.values[idx]
-		return true
-	})
-	return out
-}
-
-func loadPITRWALCursors(ctx context.Context, store pitr.ObjectStore) (pitrCursorTable, error) {
-	var cursors pitrCursorTable
-	var through uint64
-	raw, err := store.Get(ctx, pitrWALCursorObjectKey)
-	switch {
-	case err == nil:
-		var doc pitrWALCursorDoc
-		if err := vibejson.Unmarshal(raw, &doc); err != nil || doc.Version != pitrCursorDocVersion || doc.NextIndex == nil {
-			return pitrCursorTable{}, fmt.Errorf("%w: undecodable archive cursor %q", pitr.ErrCorrupted, pitrWALCursorObjectKey)
-		}
-		cursors.reserve(len(doc.NextIndex))
-		for k, v := range doc.NextIndex {
-			cursors.setString(k, v)
-		}
-		through = doc.ArchivedThroughLSN
-	case !errors.Is(err, pitr.ErrNotFound):
-		return pitrCursorTable{}, fmt.Errorf("pitr: read wal cursor state: %w", err)
-	}
-
-	// One flush writes several segments before the cursor document; a crash
-	// between them leaves archived segments the document does not cover.
-	walObjs, err := store.List(ctx, pitrWALSegmentListPrefix)
-	if err != nil {
-		return pitrCursorTable{}, fmt.Errorf("pitr: list wal segments for cursor recovery: %w", err)
-	}
-	dec := pitr.NewSegmentDecoder()
-	for _, obj := range walObjs {
-		if _, last, _, ok := pitr.ParseWALSegmentObjectKey(obj.Key); ok && last <= through {
-			continue
-		}
-		segBytes, err := store.Get(ctx, obj.Key)
-		if err != nil {
-			return pitrCursorTable{}, fmt.Errorf("pitr: read wal segment %q for cursor recovery: %w", obj.Key, err)
-		}
-		if _, _, err := dec.Decode(segBytes, func(rec pitr.WALRecord) error {
-			if rec.LSN <= through {
-				return nil
-			}
-			advancePITRCursor(&cursors, rec)
-			return nil
-		}); err != nil {
-			return pitrCursorTable{}, fmt.Errorf("pitr: decode wal segment %q for cursor recovery: %w", obj.Key, err)
-		}
-	}
-	return cursors, nil
-}
-
-// advancePITRCursor moves the cursor past an archived entry or gap record.
-func advancePITRCursor(cursors *pitrCursorTable, rec pitr.WALRecord) {
-	switch rec.Kind {
-	case pitr.RecordPut:
-		if group, idx, ok := pitr.ParseEntryKey(rec.Key); ok {
-			cursors.advanceString(group, idx+1)
-		}
-	case pitr.RecordGap:
-		if group, _, to, err := pitr.DecodeGapRecord(rec); err == nil {
-			cursors.advanceString(group, to+1)
-		}
-	}
 }
 
 func newPITRShardArchiver(ctx context.Context, cfg rf3PITRConfig, sources []pitrGroupSource) (*pitrShardArchiver, error) {
@@ -588,13 +231,35 @@ func pitrLastArchivedTimestamp(ctx context.Context, store pitr.ObjectStore) (int
 // reconcileLocked replaces the source set with the static sources plus the
 // node's current groups, keeping each group's durable cursor.
 func (a *pitrShardArchiver) reconcileLocked() error {
-	want := slices.Clone(a.static)
+	want := a.static
 	if a.discover != nil {
 		discovered, err := a.discover()
 		if err != nil {
 			return fmt.Errorf("pitr: discover node groups: %w", err)
 		}
-		want = append(want, discovered...)
+		if len(want) == 0 {
+			want = discovered
+		} else if len(discovered) != 0 {
+			want = append(slices.Clone(want), discovered...)
+		}
+	}
+	// The usual flush sees the same ordered set of unique groups. Refresh
+	// their borrowed log views without rebuilding either index or the holds.
+	if len(want) == len(a.sources) && a.runtime.holds.Load() != nil {
+		stable := true
+		for i, g := range want {
+			old := a.sources[i]
+			if g.Log == nil || g.Name != old.Name || g.LogKey != old.LogKey {
+				stable = false
+				break
+			}
+		}
+		if stable {
+			for i := range want {
+				a.sources[i].pitrGroupSource = want[i]
+			}
+			return nil
+		}
 	}
 	var previous bytemap.Table[uint32]
 	previous.Reserve(len(a.sources))
@@ -620,7 +285,8 @@ func (a *pitrShardArchiver) reconcileLocked() error {
 		}
 		changed = true
 		s := &pitrSourceState{pitrGroupSource: g, hold: &pitrGroupHold{}}
-		s.hold.next.Store(a.cursors.getString(g.Name))
+		cursor, _ := a.cursors.next.GetString(g.Name)
+		s.hold.next.Store(cursor)
 		next = append(next, s)
 	}
 	a.sources = next
@@ -818,7 +484,7 @@ func (a *pitrShardArchiver) updateLagLocked() {
 		if err != nil {
 			continue
 		}
-		if next := a.cursors.getString(s.Name); commit+1 > next && next != 0 {
+		if next, _ := a.cursors.next.GetString(s.Name); commit+1 > next && next != 0 {
 			lag += commit + 1 - next
 		} else if next == 0 && commit > 0 {
 			first, err := s.Log.FirstIndex()
@@ -915,7 +581,7 @@ func (a *pitrShardArchiver) readSourceLocked(src *pitrSourceState, batch []pendi
 			return batch, fmt.Errorf("pitr: read first index for %q: %w", src.Name, err)
 		}
 		first = max(first, 1)
-		next := a.cursors.getString(src.Name)
+		next, _ := a.cursors.next.GetString(src.Name)
 		switch {
 		case next == 0:
 			// First sight of the group: its archive range starts here.
@@ -964,23 +630,6 @@ func (a *pitrShardArchiver) readEntriesLocked(src *pitrSourceState, batch []pend
 		}
 	}
 	return batch, nil
-}
-
-func (a *pitrShardArchiver) persistCursorsLocked(ctx context.Context) error {
-	doc := pitrWALCursorDoc{
-		Version:            pitrCursorDocVersion,
-		NextIndex:          a.cursors.toMap(),
-		ArchivedThroughLSN: a.nextLSN - 1,
-		UpdatedAt:          a.now().UnixNano(),
-	}
-	raw, err := vibejson.Marshal(&doc)
-	if err != nil {
-		return fmt.Errorf("pitr: marshal wal cursors: %w", err)
-	}
-	if err := a.store.Put(ctx, pitrWALCursorObjectKey, raw); err != nil {
-		return fmt.Errorf("pitr: persist wal cursors: %w", err)
-	}
-	return nil
 }
 
 // Close stops the archive loop and performs a final bounded flush.

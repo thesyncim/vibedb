@@ -7,6 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/resourceguard"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 )
@@ -66,6 +67,30 @@ func newRF3NativeAuthorities(registry *rafttransport.StaticRegistry, authorizati
 	}
 	result.dynamic.Store(&groups)
 	return result, nil
+}
+
+func (authority *rf3NativeAuthorities) bind(server *shardservice.ReplicatedServer, gate *serviceauthz.Gate, guard *resourceguard.Guard) error {
+	if err := server.BindAuthorization(gate, nil); err != nil {
+		return err
+	}
+	if err := server.BindServingAuthority(authority.serving); err != nil {
+		return err
+	}
+	if err := server.BindConcurrentServingAuthority(authority.serving); err != nil {
+		return err
+	}
+	if err := server.BindTransitionalServingAuthority(authority.transitional); err != nil {
+		return err
+	}
+	if err := server.BindConcurrentTransitionalServingAuthority(authority.transitional); err != nil {
+		return err
+	}
+	// Only native client ingress is gated. Replication and repair must
+	// remain available under resource pressure.
+	if guard != nil {
+		return server.BindResourceAdmission(guard)
+	}
+	return nil
 }
 
 func (authority *rf3NativeAuthorities) serving(state raftservice.ServingState) bool {

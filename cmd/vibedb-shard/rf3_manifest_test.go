@@ -301,6 +301,37 @@ func TestParseRF3ManifestCanonicalMultiGroupBundles(t *testing.T) {
 	}
 }
 
+func TestParseRF3ManifestOrderedFieldsAndAddressOwnership(t *testing.T) {
+	grouped := multiGroupRF3Manifest(t)
+	first := `"peer_address": "member-1.internal:7400"`
+	second := `"peer_address": "member-2.internal:7400"`
+	withNative := strings.ReplaceAll(grouped, first, first+`, "store_id": "4142434445464748494a4b4c4d4e4f50", "native_address": "member-1.internal:7500"`)
+	raw := []byte(withNative)
+	m, err := parseRF3Manifest(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(raw)
+	if m.Groups[0].Members[0].NativeAddress != "member-1.internal:7500" || m.TLS.Certificate != "/run/secrets/member-cert.pem" {
+		t.Fatal("parsed manifest lost its owned strings")
+	}
+	for name, invalid := range map[string]string{
+		"escaped optional key":             strings.Replace(grouped, `"node_log"`, `"node_\u006cog"`, 1),
+		"duplicate incarnation":            strings.Replace(grouped, `"node_incarnation": 1,`, `"node_incarnation": 1, "node_incarnation": 1,`, 1),
+		"development flag on grouped node": strings.Replace(grouped, `"groups":`, `"development_only":true,"groups":`, 1),
+		"misplaced development flag":       strings.Replace(canonicalRF3Manifest, `"listeners":`, `"development_only":true,"listeners":`, 1),
+		"peer changes address":             strings.Replace(grouped, first, `"peer_address":"changed:7400"`, 1),
+		"native changes address":           strings.Replace(withNative, "member-1.internal:7500", "changed:7500", 1),
+		"native address reused":            strings.Replace(withNative, second, second+`, "store_id": "5152535455565758595a5b5c5d5e5f60", "native_address": "member-1.internal:7500"`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := parseRF3Manifest([]byte(invalid)); !errors.Is(err, errInvalidRF3Manifest) {
+				t.Fatalf("invalid manifest error = %v", err)
+			}
+		})
+	}
+}
+
 func TestParseRF3ManifestSharedKeyRequiresExactNodeLogBinding(t *testing.T) {
 	shared := multiGroupRF3Manifest(t)
 	nodeLogStart := strings.Index(shared, "  \"node_log\":")

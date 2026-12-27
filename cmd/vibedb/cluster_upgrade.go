@@ -142,13 +142,13 @@ func parseCSVEndpoints(raw string) []string {
 		return nil
 	}
 	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
+	out := parts[:0]
 	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
+		if p = strings.TrimSpace(p); p != "" {
 			out = append(out, p)
 		}
 	}
+	clear(parts[len(out):])
 	return out
 }
 

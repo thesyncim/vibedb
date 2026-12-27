@@ -34,9 +34,30 @@ func BenchmarkParsePrometheusLabels(b *testing.B) {
 	for b.Loop() {
 		dst.index.Reset()
 		dst.vals = dst.vals[:0]
-		dst.spans = dst.spans[:0]
 		appendPrometheusLabels(&dst, raw)
 		_ = dst.equal("profile", "gateway")
+	}
+}
+
+func TestDoctorPrometheusLabelsZeroAlloc(t *testing.T) {
+	raw := `kind="old",kind="new",profile="a\"}b\\c\nd",empty="",long="` + strings.Repeat("x", 256) + `"`
+	sample, ok := parsePrometheusLine("requests{" + raw + "} 12.5 123456")
+	if !ok || sample.name != "requests" || sample.value != 12.5 ||
+		sample.labels.get("profile") != "a\"}b\\c\nd" || sample.labels.get("kind") != "new" ||
+		!sample.labels.equal("empty", "") || !sample.labels.equal("missing", "") ||
+		sample.labels.equal("missing", "new") || len(sample.labels.get("long")) != 256 {
+		t.Fatal("wrong parsed metric or label value")
+	}
+	var labels promLabels
+	if allocs := testing.AllocsPerRun(100, func() {
+		labels.index.Reset()
+		labels.vals = labels.vals[:0]
+		appendPrometheusLabels(&labels, raw)
+		if !labels.equal("kind", "new") {
+			t.Fatal("lost duplicate label on reuse")
+		}
+	}); allocs != 0 {
+		t.Fatalf("reused label parser allocated %v times per run", allocs)
 	}
 }
 

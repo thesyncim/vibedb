@@ -122,28 +122,45 @@ func (owner *rf3NodeOwner) group(binding sqldriver.ReplicatedShardStoreBinding) 
 	return group, nil
 }
 
-func (owner *rf3NodeOwner) adopt(group *raftstore.GroupView, database *sqldriver.Database, apply *sqldriver.ReplicatedApply) (*raftmember.Runtime, error) {
+type rf3NodeAdoption struct {
+	bound   *raftstore.GroupView
+	logKey  uint64
+	profile sqldriver.ReplicatedApplyCapacityProfile
+}
+
+// Prove the SQL binding and apply capacity before either allocating a new
+// incarnation or reopening the one certified by a snapshot registration.
+func (owner *rf3NodeOwner) validateAdoption(group *raftstore.GroupView, database *sqldriver.Database,
+	apply *sqldriver.ReplicatedApply,
+) (rf3NodeAdoption, error) {
 	if owner == nil || group == nil || database == nil || apply == nil {
-		return nil, raftmember.ErrRuntimeOwnership
+		return rf3NodeAdoption{}, raftmember.ErrRuntimeOwnership
 	}
-	// Prove the exact SQL/group binding before durably allocating an incarnation.
 	profile, err := apply.CapacityQualificationProfile()
 	if err != nil {
-		return nil, err
+		return rf3NodeAdoption{}, err
 	}
 	bound, err := owner.group(profile.Binding)
 	if err != nil {
-		return nil, err
+		return rf3NodeAdoption{}, err
 	}
 	expected, err := bound.Descriptor()
 	if err != nil {
-		return nil, err
+		return rf3NodeAdoption{}, err
 	}
 	actual, err := group.Descriptor()
 	if err != nil || actual != expected {
-		return nil, errors.Join(raftmember.ErrBindingMismatch, err)
+		return rf3NodeAdoption{}, errors.Join(raftmember.ErrBindingMismatch, err)
 	}
 	if err := raftmember.ValidateNodeApplyCapacity(bound, apply); err != nil {
+		return rf3NodeAdoption{}, err
+	}
+	return rf3NodeAdoption{bound: bound, logKey: expected.LogKey, profile: profile}, nil
+}
+
+func (owner *rf3NodeOwner) adopt(group *raftstore.GroupView, database *sqldriver.Database, apply *sqldriver.ReplicatedApply) (*raftmember.Runtime, error) {
+	adoption, err := owner.validateAdoption(group, database, apply)
+	if err != nil {
 		return nil, err
 	}
 	// This cold control operation uses the same sequencer as live group appends.
@@ -152,7 +169,7 @@ func (owner *rf3NodeOwner) adopt(group *raftstore.GroupView, database *sqldriver
 	var submission raftstore.Submission
 	err = submission.Initialize()
 	if err == nil {
-		err = submission.PrepareBeginIncarnations([]uint64{expected.LogKey})
+		err = submission.PrepareBeginIncarnations([]uint64{adoption.logKey})
 	}
 	if err == nil {
 		_, err = owner.sequencer.TrySubmit(&submission)
@@ -164,22 +181,11 @@ func (owner *rf3NodeOwner) adopt(group *raftstore.GroupView, database *sqldriver
 	if err != nil {
 		return nil, err
 	}
-	identity, err := raftmember.RuntimeIdentityFromNodeGroup(bound, apply)
+	identity, err := raftmember.RuntimeIdentityFromNodeGroup(adoption.bound, apply)
 	if err != nil {
 		return nil, err
 	}
-	persistence, err := raftmember.BindNodeRuntimePersistence(owner.store, owner.sequencer, identity)
-	if err != nil {
-		return nil, err
-	}
-	runtime, err := raftmember.AdoptNodeRuntime(persistence, database, apply)
-	if err != nil {
-		return runtime, err
-	}
-	if err := runtime.ConfigureNodeCheckpointing(owner.checkpoints, raftmember.NodeCheckpointOptions{IntervalTicks: rf3WALGenerationIntervalTicks, OnError: func(err error) { fmt.Fprintf(os.Stderr, "RF3 node checkpoint deferred: %v\n", err) }}); err != nil {
-		return runtime, err
-	}
-	return runtime, nil
+	return owner.bindRuntime(identity, database, apply)
 }
 
 // registerAndAdoptDynamic publishes the certified post-transfer snapshot in
@@ -276,37 +282,27 @@ func (owner *rf3NodeOwner) descriptorRetired(ctx context.Context, descriptor raf
 func (owner *rf3NodeOwner) adoptRegistered(
 	group *raftstore.GroupView, database *sqldriver.Database, apply *sqldriver.ReplicatedApply,
 ) (*raftmember.Runtime, error) {
-	if owner == nil || group == nil || database == nil || apply == nil {
-		return nil, raftmember.ErrRuntimeOwnership
-	}
-	profile, err := apply.CapacityQualificationProfile()
+	adoption, err := owner.validateAdoption(group, database, apply)
 	if err != nil {
-		return nil, err
-	}
-	bound, err := owner.group(profile.Binding)
-	if err != nil {
-		return nil, err
-	}
-	expected, err := bound.Descriptor()
-	if err != nil {
-		return nil, err
-	}
-	actual, err := group.Descriptor()
-	if err != nil || actual != expected {
-		return nil, errors.Join(raftmember.ErrBindingMismatch, err)
-	}
-	if err := raftmember.ValidateNodeApplyCapacity(bound, apply); err != nil {
 		return nil, err
 	}
 	incarnation, err := group.NodeIncarnation()
 	if err != nil || incarnation == 0 {
 		return nil, errors.Join(raftmember.ErrRuntimeOwnership, err)
 	}
-	persistence, err := raftmember.BindNodeRuntimePersistence(owner.store, owner.sequencer,
-		raftmember.RuntimeIdentity{Group: groupFromBinding(profile.Binding), Distribution: profile.Binding.Distribution,
-			Shard: profile.Binding.Shard, AllocationGeneration: profile.Binding.AllocationGeneration,
-			MemberID: profile.Binding.MemberID, StoreID: profile.Binding.StoreID, NodeIncarnation: incarnation,
-			RelationManifestDigest: profile.RelationManifestDigest})
+	binding := adoption.profile.Binding
+	return owner.bindRuntime(raftmember.RuntimeIdentity{
+		Group: groupFromBinding(binding), Distribution: binding.Distribution,
+		Shard: binding.Shard, AllocationGeneration: binding.AllocationGeneration,
+		MemberID: binding.MemberID, StoreID: binding.StoreID, NodeIncarnation: incarnation,
+		RelationManifestDigest: adoption.profile.RelationManifestDigest,
+	}, database, apply)
+}
+
+func (owner *rf3NodeOwner) bindRuntime(identity raftmember.RuntimeIdentity, database *sqldriver.Database,
+	apply *sqldriver.ReplicatedApply,
+) (*raftmember.Runtime, error) {
+	persistence, err := raftmember.BindNodeRuntimePersistence(owner.store, owner.sequencer, identity)
 	if err != nil {
 		return nil, err
 	}
