@@ -2,8 +2,10 @@ package durable
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestPrimaryMutationCombinerGroupsSyncWrites(t *testing.T) {
@@ -31,7 +33,19 @@ func TestPrimaryMutationCombinerGroupsSyncWrites(t *testing.T) {
 			}
 		}(writer)
 	}
+	// Hold writer until a leader and at least one follower overlap in the
+	// combiner so fast syncs or scheduler ordering cannot serialize every call.
+	collection.writer.Lock()
 	start.Done()
+	deadline := time.Now().Add(5 * time.Second)
+	for collection.mutationCombiner.queueLen.Load() < 1 {
+		if time.Now().After(deadline) {
+			collection.writer.Unlock()
+			t.Fatal("timed out waiting for concurrent writes to enter combiner")
+		}
+		runtime.Gosched()
+	}
+	collection.writer.Unlock()
 	done.Wait()
 
 	stats := collection.Stats()

@@ -294,6 +294,9 @@ func (c *Table) shouldQueuePrimaryMutation(key, value []byte) bool {
 		c.writer.Unlock()
 		return false
 	}
+	// Reserve the active-leader hint before returning so another writer cannot
+	// sneak past the combiner while this caller enters submitPrimaryMutation.
+	c.mutationCombiner.leaderState.CompareAndSwap(0, -1)
 	return true
 }
 

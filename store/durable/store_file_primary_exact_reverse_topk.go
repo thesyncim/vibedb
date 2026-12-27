@@ -319,15 +319,14 @@ func (s *Snapshot) VisitIndexPrefixOrderedTopKWithOptions(
 
 	useJoinFilter := opts.JoinFilter != nil && opts.JoinFilter.Active() &&
 		opts.FilterOrderCol >= 0 && opts.FilterOrderCol < orderCols
-	var filterTextBuf [256]byte
 	var filterDecBuf [storeio.IndexTermMaxKeyBytes + 32]byte
 	termPassesJoinFilter := func(key []byte, prefixEnd int) bool {
 		if !useJoinFilter || prefixEnd <= 0 || 1+prefixEnd >= len(key)-1 {
 			return true
 		}
 		suf := key[1+prefixEnd : len(key)-1]
-		ft := filterTextBuf[:0]
-		if cv, fOK := decodeOrderSuffixString(suf, opts.FilterOrderCol, &ft); fOK {
+		sc.coveredText = sc.coveredText[:0]
+		if cv, fOK := decodeOrderSuffixString(suf, opts.FilterOrderCol, &sc.coveredText); fOK {
 			return opts.JoinFilter.MayContainBytes(cv.Raw)
 		}
 		// Fallback for numeric / general ascending components (single decode).
