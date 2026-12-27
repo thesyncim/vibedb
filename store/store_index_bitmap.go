@@ -3,8 +3,7 @@ package store
 // Persistent bitmap postings for declared table indexes.
 //
 // Table slots are stable for the lifetime of a key and a chunk holds at
-// most
-// 64 slots, so one uint64 is the native posting unit. A posting starts inline
+// most 64 slots. One uint64 is the native posting unit. A posting starts inline
 // for the overwhelmingly common one-to-four-chunk case. Wider postings promote
 // to a sparse persistent radix vector: an update path-copies only the nodes
 // leading to one chunk word, old snapshots keep their words, and an absent
@@ -26,80 +25,17 @@ type storeIndexMasks struct {
 	wide   storeIndexMaskVector
 }
 
-func (m storeIndexMasks) get(chunk uint32) uint64 {
-	if m.wide.root != nil {
-		return m.wide.get(chunk)
-	}
-	for i := 0; i < int(m.n); i++ {
-		if m.chunks[i] == chunk {
-			return m.masks[i]
-		}
-	}
-	return 0
-}
-
-func (m storeIndexMasks) set(chunk uint32, mask uint64) storeIndexMasks {
-	if m.wide.root != nil {
-		m.wide = m.wide.set(chunk, mask)
-		if m.wide.words <= storeIndexInlineMasks {
-			var compact storeIndexMasks
-			m.wide.each(func(id uint32, word uint64) bool {
-				compact = compact.set(id, word)
-				return true
-			})
-			return compact
-		}
-		return m
-	}
-	for i := 0; i < int(m.n); i++ {
-		if m.chunks[i] != chunk {
-			continue
-		}
-		if mask == 0 {
-			copy(m.chunks[i:], m.chunks[i+1:int(m.n)])
-			copy(m.masks[i:], m.masks[i+1:int(m.n)])
-			m.n--
-			m.chunks[m.n] = 0
-			m.masks[m.n] = 0
-		} else {
-			m.masks[i] = mask
-		}
-		return m
-	}
-	if mask == 0 {
-		return m
-	}
-	if m.n < storeIndexInlineMasks {
-		i := int(m.n)
-		for i > 0 && m.chunks[i-1] > chunk {
-			m.chunks[i] = m.chunks[i-1]
-			m.masks[i] = m.masks[i-1]
-			i--
-		}
-		m.chunks[i] = chunk
-		m.masks[i] = mask
-		m.n++
-		return m
-	}
-	for i := 0; i < int(m.n); i++ {
-		m.wide = m.wide.set(m.chunks[i], m.masks[i])
-	}
-	m.chunks = [storeIndexInlineMasks]uint32{}
-	m.masks = [storeIndexInlineMasks]uint64{}
-	m.n = 0
-	m.wide = m.wide.set(chunk, mask)
-	return m
-}
-
 func (m storeIndexMasks) update(chunk uint32, setBits, clearBits uint64) storeIndexMasks {
 	if m.wide.root != nil {
 		m.wide = m.wide.update(chunk, setBits, clearBits)
 		if m.wide.words <= storeIndexInlineMasks {
+			// Radix iteration already yields strictly increasing chunk IDs.
 			var compact storeIndexMasks
-			m.wide.each(func(id uint32, word uint64) bool {
-				compact = compact.set(id, word)
-				return true
-			})
+			it := m.iterator()
+			for i := range m.wide.words {
+				compact.chunks[i], compact.masks[i], _ = it.next()
+			}
+			compact.n = uint8(m.wide.words)
 			return compact
 		}
 		return m
@@ -126,7 +62,25 @@ func (m storeIndexMasks) update(chunk uint32, setBits, clearBits uint64) storeIn
 	if setBits == 0 {
 		return m
 	}
-	return m.set(chunk, setBits)
+	if m.n < storeIndexInlineMasks {
+		i := int(m.n)
+		for i > 0 && m.chunks[i-1] > chunk {
+			m.chunks[i] = m.chunks[i-1]
+			m.masks[i] = m.masks[i-1]
+			i--
+		}
+		m.chunks[i] = chunk
+		m.masks[i] = setBits
+		m.n++
+		return m
+	}
+	// No reader can observe this new vector until promotion completes.
+	// Populate it in place instead of path-copying each of the five words.
+	var wide storeIndexMaskVector
+	for i := range m.n {
+		wide = wide.setFresh(m.chunks[i], m.masks[i])
+	}
+	return storeIndexMasks{wide: wide.setFresh(chunk, setBits)}
 }
 
 func (m storeIndexMasks) empty() bool {
@@ -281,21 +235,6 @@ func (it *storeIndexMaskIterator) next() (uint32, uint64, bool) {
 	}
 }
 
-func (m storeIndexMasks) next(from uint64) (uint32, uint64, bool) {
-	if from > uint64(^uint32(0)) {
-		return 0, 0, false
-	}
-	if m.wide.root != nil {
-		return m.wide.next(from)
-	}
-	for i := 0; i < int(m.n); i++ {
-		if uint64(m.chunks[i]) >= from {
-			return m.chunks[i], m.masks[i], true
-		}
-	}
-	return 0, 0, false
-}
-
 // storeIndexMasksFromSorted builds one immutable posting without the
 // intermediate path copies used by online single-word updates. entries must be
 // strictly ascending by chunk and contain no zero masks.
@@ -376,46 +315,12 @@ func (v storeIndexMaskVector) get(id uint32) uint64 {
 	return leaf.masks[id&31]
 }
 
-func (v storeIndexMaskVector) set(id uint32, mask uint64) storeIndexMaskVector {
-	old := v.get(id)
-	if old == mask {
-		return v
-	}
-	if v.depth == 0 {
-		v.depth = storeIndexMaskMinDepth
-	}
-	for uint64(id) >= storeIndexMaskCapacity(v.depth) {
-		v.root = &storeIndexMaskBranch{children: [32]*storeIndexMaskBranch{v.root}}
-		v.depth++
-	}
-	v.root = storeIndexMaskBranchSet(v.root, v.depth, id, mask)
-	if old == 0 {
-		v.words++
-	} else if mask == 0 {
-		v.words--
-	}
-	if v.words == 0 {
-		return storeIndexMaskVector{}
-	}
-	for v.depth > storeIndexMaskMinDepth && storeIndexMaskOnlyFirstChild(v.root, v.depth) {
-		v.root = v.root.children[0]
-		v.depth--
-	}
-	return v
-}
-
 func (v storeIndexMaskVector) update(id uint32, setBits, clearBits uint64) storeIndexMaskVector {
-	if v.root == nil {
+	if v.root == nil || uint64(id) >= storeIndexMaskCapacity(v.depth) {
 		if setBits == 0 {
 			return v
 		}
-		return v.set(id, setBits)
-	}
-	if uint64(id) >= storeIndexMaskCapacity(v.depth) {
-		if setBits == 0 {
-			return v
-		}
-		return v.set(id, setBits)
+		v = v.extend(id)
 	}
 	root, old, mask := storeIndexMaskBranchUpdate(v.root, v.depth, id, setBits, clearBits)
 	if old == mask {
@@ -426,13 +331,13 @@ func (v storeIndexMaskVector) update(id uint32, setBits, clearBits uint64) store
 		v.words++
 	} else if mask == 0 {
 		v.words--
-	}
-	if v.words == 0 {
-		return storeIndexMaskVector{}
-	}
-	for v.depth > storeIndexMaskMinDepth && storeIndexMaskOnlyFirstChild(v.root, v.depth) {
-		v.root = v.root.children[0]
-		v.depth--
+		if v.words == 0 {
+			return storeIndexMaskVector{}
+		}
+		for v.depth > storeIndexMaskMinDepth && storeIndexMaskOnlyFirstChild(v.root) {
+			v.root = v.root.children[0]
+			v.depth--
+		}
 	}
 	return v
 }
@@ -442,7 +347,18 @@ func storeIndexMaskBranchUpdate(node *storeIndexMaskBranch, level uint8, id uint
 		if setBits == 0 {
 			return nil, 0, 0
 		}
-		return storeIndexMaskBranchSet(nil, level, id, setBits), 0, setBits
+		// The entire suffix is new. No path copies are needed here.
+		root := new(storeIndexMaskBranch)
+		tail := root
+		for ; level > 1; level-- {
+			i := (id >> (uint(level) * 5)) & 31
+			tail.children[i] = new(storeIndexMaskBranch)
+			tail = tail.children[i]
+		}
+		leaf := new(storeIndexMaskLeaf)
+		leaf.masks[id&31] = setBits
+		tail.leaves[(id>>5)&31] = leaf
+		return root, 0, setBits
 	}
 	if level == 1 {
 		i := (id >> 5) & 31
@@ -475,21 +391,8 @@ func storeIndexMaskBranchUpdate(node *storeIndexMaskBranch, level uint8, id uint
 	return &out, old, mask
 }
 
-func storeIndexMaskOnlyFirstChild(node *storeIndexMaskBranch, level uint8) bool {
-	if node == nil {
-		return false
-	}
-	if level == 1 {
-		if node.leaves[0] == nil {
-			return false
-		}
-		for _, leaf := range node.leaves[1:] {
-			if leaf != nil {
-				return false
-			}
-		}
-		return true
-	}
+// Only levels above the minimum depth can be shortened.
+func storeIndexMaskOnlyFirstChild(node *storeIndexMaskBranch) bool {
 	if node.children[0] == nil {
 		return false
 	}
@@ -516,24 +419,6 @@ func storeIndexMaskLeafSet(leaf *storeIndexMaskLeaf, id uint32, mask uint64) *st
 	}
 	out.masks[id&31] = mask
 	if mask == 0 && storeIndexMaskLeafEmpty(&out) {
-		return nil
-	}
-	return &out
-}
-
-func storeIndexMaskBranchSet(node *storeIndexMaskBranch, level uint8, id uint32, mask uint64) *storeIndexMaskBranch {
-	var out storeIndexMaskBranch
-	if node != nil {
-		out = *node
-	}
-	if level == 1 {
-		i := (id >> 5) & 31
-		out.leaves[i] = storeIndexMaskLeafSet(out.leaves[i], id, mask)
-	} else {
-		i := (id >> (uint(level) * 5)) & 31
-		out.children[i] = storeIndexMaskBranchSet(out.children[i], level-1, id, mask)
-	}
-	if mask == 0 && storeIndexMaskBranchEmpty(&out, level) {
 		return nil
 	}
 	return &out
@@ -572,19 +457,26 @@ func storeIndexMaskBranchBuild(entries []storeIndexChunkMask, level uint8) *stor
 	return node
 }
 
+// extend returns a vector deep enough to address id. An empty vector
+// needs no placeholders for the lower levels.
+func (v storeIndexMaskVector) extend(id uint32) storeIndexMaskVector {
+	v.depth = max(v.depth, storeIndexMaskMinDepth)
+	for uint64(id) >= storeIndexMaskCapacity(v.depth) {
+		if v.root != nil {
+			v.root = &storeIndexMaskBranch{children: [32]*storeIndexMaskBranch{v.root}}
+		}
+		v.depth++
+	}
+	return v
+}
+
 // setFresh OR-merges a non-zero chunk mask into an unshared, freshly
 // constructed wide vector without path-copying existing nodes.
 func (v storeIndexMaskVector) setFresh(id uint32, mask uint64) storeIndexMaskVector {
 	if mask == 0 {
 		return v
 	}
-	if v.depth == 0 {
-		v.depth = storeIndexMaskMinDepth
-	}
-	for uint64(id) >= storeIndexMaskCapacity(v.depth) {
-		v.root = &storeIndexMaskBranch{children: [32]*storeIndexMaskBranch{v.root}}
-		v.depth++
-	}
+	v = v.extend(id)
 	if v.root == nil {
 		v.root = new(storeIndexMaskBranch)
 	}
@@ -618,14 +510,7 @@ func (v storeIndexMaskVector) mergeSorted(changes []storeIndexChunkMask) storeIn
 	if len(changes) == 0 {
 		return v
 	}
-	if v.depth == 0 {
-		v.depth = storeIndexMaskMinDepth
-	}
-	maxID := changes[len(changes)-1].chunk
-	for uint64(maxID) >= storeIndexMaskCapacity(v.depth) {
-		v.root = &storeIndexMaskBranch{children: [32]*storeIndexMaskBranch{v.root}}
-		v.depth++
-	}
+	v = v.extend(changes[len(changes)-1].chunk)
 	var added uint32
 	v.root, added = storeIndexMaskBranchMerge(v.root, v.depth, changes)
 	v.words += added
@@ -726,66 +611,6 @@ func (v storeIndexMaskVector) each(fn func(uint32, uint64) bool) {
 	storeIndexMaskBranchEach(v.root, v.depth, 0, fn)
 }
 
-func (v storeIndexMaskVector) next(from uint64) (uint32, uint64, bool) {
-	if v.root == nil || from > uint64(^uint32(0)) || from >= storeIndexMaskCapacity(v.depth) {
-		return 0, 0, false
-	}
-	return storeIndexMaskBranchNext(v.root, v.depth, 0, from)
-}
-
-func storeIndexMaskLeafNext(leaf *storeIndexMaskLeaf, prefix, from uint64) (uint32, uint64, bool) {
-	if leaf == nil {
-		return 0, 0, false
-	}
-	start := 0
-	if from > prefix {
-		// Compare in uint64 before narrowing: a 32-bit int cannot hold every
-		// chunk-id difference, and this package has broken the 386 build twice
-		// on exactly that narrowing.
-		skip := from - prefix
-		if skip >= uint64(len(leaf.masks)) {
-			return 0, 0, false
-		}
-		start = int(skip)
-	}
-	i := nextNonZeroMask32(&leaf.masks, start)
-	if i < 32 {
-		return uint32(prefix + uint64(i)), leaf.masks[i], true
-	}
-	return 0, 0, false
-}
-
-func storeIndexMaskBranchNext(node *storeIndexMaskBranch, level uint8, prefix, from uint64) (uint32, uint64, bool) {
-	if node == nil {
-		return 0, 0, false
-	}
-	shift := uint(level) * 5
-	start := 0
-	if from > prefix {
-		skip := (from - prefix) >> shift
-		if skip >= 32 {
-			return 0, 0, false
-		}
-		start = int(skip)
-	}
-	for i := start; i < 32; i++ {
-		childPrefix := prefix + uint64(i)<<shift
-		childFrom := max(from, childPrefix)
-		var id uint32
-		var mask uint64
-		var ok bool
-		if level == 1 {
-			id, mask, ok = storeIndexMaskLeafNext(node.leaves[i], childPrefix, childFrom)
-		} else {
-			id, mask, ok = storeIndexMaskBranchNext(node.children[i], level-1, childPrefix, childFrom)
-		}
-		if ok {
-			return id, mask, true
-		}
-	}
-	return 0, 0, false
-}
-
 func storeIndexMaskLeafEach(leaf *storeIndexMaskLeaf, prefix uint32, fn func(uint32, uint64) bool) bool {
 	if leaf == nil {
 		return true
@@ -874,240 +699,4 @@ func storeIndexMaskBranchEachAll(node *storeIndexMaskBranch, level uint8, prefix
 			storeIndexMaskBranchEachAll(child, level-1, prefix|uint32(i)<<shift, visit)
 		}
 	}
-}
-
-// A separate persistent HAMT maps a composite scalar fingerprint to its
-// posting. Fingerprints are candidate routing only: a full-hash collision
-// deliberately shares one posting and the lookup's exact JSON recheck removes
-// false positives. That removes stored composite-key copies without weakening
-// correctness.
-type storeIndexPostingLeaf struct {
-	hash  uint64
-	masks storeIndexMasks
-}
-
-type storeIndexPostingSlot struct {
-	child *storeIndexPostingNode
-	leaf  *storeIndexPostingLeaf
-}
-
-const (
-	storeIndexTrieBits = 4
-	storeIndexTrieMask = (1 << storeIndexTrieBits) - 1
-)
-
-type storeIndexPostingNode struct {
-	slots [1 << storeIndexTrieBits]storeIndexPostingSlot
-}
-
-func storeIndexPostingLookup(root *storeIndexPostingNode, hash uint64) (storeIndexMasks, bool) {
-	for shift := uint(0); root != nil; shift += storeIndexTrieBits {
-		slot := root.slots[(hash>>shift)&storeIndexTrieMask]
-		if slot.leaf != nil {
-			if slot.leaf.hash == hash {
-				return slot.leaf.masks, true
-			}
-			return storeIndexMasks{}, false
-		}
-		root = slot.child
-	}
-	return storeIndexMasks{}, false
-}
-
-func storeIndexPostingSet(root *storeIndexPostingNode, hash uint64, chunk uint32, bit uint64, present bool) *storeIndexPostingNode {
-	return storeIndexPostingSetMask(root, hash, chunk, bit, present)
-}
-
-func storeIndexPostingSetMask(root *storeIndexPostingNode, hash uint64, chunk uint32, change uint64, present bool) *storeIndexPostingNode {
-	masks, _ := storeIndexPostingLookup(root, hash)
-	if present {
-		masks = masks.update(chunk, change, 0)
-	} else {
-		masks = masks.update(chunk, 0, change)
-	}
-	if masks.empty() {
-		return storeIndexPostingDelete(root, 0, hash)
-	}
-	return storeIndexPostingInsert(root, 0, &storeIndexPostingLeaf{hash: hash, masks: masks})
-}
-
-// storeIndexPostingUpdatePair applies one delete/update on oldHash and one
-// insert/update on nextHash (with oldHash != nextHash) in a single path-copy
-// pass, avoiding allocating and immediately discarding an intermediate root
-// node on every indexed column update.
-func storeIndexPostingUpdatePair(
-	root *storeIndexPostingNode,
-	shift uint,
-	oldHash uint64, oldLeaf *storeIndexPostingLeaf,
-	nextHash uint64, nextLeaf *storeIndexPostingLeaf,
-) *storeIndexPostingNode {
-	i1 := (oldHash >> shift) & storeIndexTrieMask
-	i2 := (nextHash >> shift) & storeIndexTrieMask
-	if i1 != i2 {
-		var out storeIndexPostingNode
-		if root != nil {
-			out = *root
-		}
-		out.slots[i1] = storeIndexPostingApplySlot(out.slots[i1], shift+storeIndexTrieBits, oldHash, oldLeaf)
-		out.slots[i2] = storeIndexPostingApplySlot(out.slots[i2], shift+storeIndexTrieBits, nextHash, nextLeaf)
-		if oldLeaf == nil && nextLeaf == nil && storeIndexPostingNodeEmpty(&out) {
-			return nil
-		}
-		return &out
-	}
-	if oldLeaf == nil {
-		root = storeIndexPostingDelete(root, shift, oldHash)
-	} else {
-		root = storeIndexPostingInsert(root, shift, oldLeaf)
-	}
-	if nextLeaf == nil {
-		return storeIndexPostingDelete(root, shift, nextHash)
-	}
-	return storeIndexPostingInsert(root, shift, nextLeaf)
-}
-
-func storeIndexPostingApplySlot(slot storeIndexPostingSlot, nextShift uint, hash uint64, leaf *storeIndexPostingLeaf) storeIndexPostingSlot {
-	if leaf == nil {
-		if slot.child != nil {
-			next := storeIndexPostingDelete(slot.child, nextShift, hash)
-			if next == slot.child {
-				return slot
-			}
-			slot.child = next
-			if single, ok := storeIndexPostingSingleton(next); ok {
-				return storeIndexPostingSlot{leaf: single}
-			}
-			return slot
-		}
-		if slot.leaf != nil && slot.leaf.hash == hash {
-			slot.leaf = nil
-		}
-		return slot
-	}
-	if slot.child != nil {
-		slot.child = storeIndexPostingInsert(slot.child, nextShift, leaf)
-		return slot
-	}
-	if slot.leaf == nil || slot.leaf.hash == hash {
-		slot.leaf = leaf
-		return slot
-	}
-	return storeIndexPostingSlot{child: storeIndexPostingSplit(nextShift, slot.leaf, leaf)}
-}
-
-// storeIndexPostingSplit creates the minimal subtree separating two distinct
-// leaves without allocating and immediately re-copying intermediate nodes.
-func storeIndexPostingSplit(shift uint, a, b *storeIndexPostingLeaf) *storeIndexPostingNode {
-	node := new(storeIndexPostingNode)
-	ia := (a.hash >> shift) & storeIndexTrieMask
-	ib := (b.hash >> shift) & storeIndexTrieMask
-	if ia != ib {
-		node.slots[ia].leaf = a
-		node.slots[ib].leaf = b
-		return node
-	}
-	node.slots[ia].child = storeIndexPostingSplit(shift+storeIndexTrieBits, a, b)
-	return node
-}
-
-// storeIndexPostingBuild creates a complete directory from unique leaves in
-// low-radix-first order. It allocates each reachable HAMT node exactly once.
-func storeIndexPostingBuild(leaves []*storeIndexPostingLeaf, shift uint) *storeIndexPostingNode {
-	if len(leaves) == 0 {
-		return nil
-	}
-	node := new(storeIndexPostingNode)
-	for first := 0; first < len(leaves); {
-		i := (leaves[first].hash >> shift) & storeIndexTrieMask
-		last := first + 1
-		for last < len(leaves) && (leaves[last].hash>>shift)&storeIndexTrieMask == i {
-			last++
-		}
-		if last-first == 1 {
-			node.slots[i].leaf = leaves[first]
-		} else {
-			node.slots[i].child = storeIndexPostingBuild(leaves[first:last], shift+storeIndexTrieBits)
-		}
-		first = last
-	}
-	return node
-}
-
-func storeIndexPostingInsert(root *storeIndexPostingNode, shift uint, add *storeIndexPostingLeaf) *storeIndexPostingNode {
-	var out storeIndexPostingNode
-	if root != nil {
-		out = *root
-	}
-	i := (add.hash >> shift) & storeIndexTrieMask
-	slot := out.slots[i]
-	if slot.child != nil {
-		slot.child = storeIndexPostingInsert(slot.child, shift+storeIndexTrieBits, add)
-		out.slots[i] = slot
-		return &out
-	}
-	if slot.leaf == nil || slot.leaf.hash == add.hash {
-		slot.leaf = add
-		out.slots[i] = slot
-		return &out
-	}
-	out.slots[i] = storeIndexPostingSlot{child: storeIndexPostingSplit(shift+storeIndexTrieBits, slot.leaf, add)}
-	return &out
-}
-
-func storeIndexPostingDelete(root *storeIndexPostingNode, shift uint, hash uint64) *storeIndexPostingNode {
-	if root == nil {
-		return nil
-	}
-	i := (hash >> shift) & storeIndexTrieMask
-	slot := root.slots[i]
-	if slot.child != nil {
-		next := storeIndexPostingDelete(slot.child, shift+storeIndexTrieBits, hash)
-		if next == slot.child {
-			return root
-		}
-		slot.child = next
-		if leaf, ok := storeIndexPostingSingleton(next); ok {
-			slot = storeIndexPostingSlot{leaf: leaf}
-		}
-	} else {
-		if slot.leaf == nil || slot.leaf.hash != hash {
-			return root
-		}
-		slot.leaf = nil
-	}
-	out := *root
-	out.slots[i] = slot
-	if storeIndexPostingNodeEmpty(&out) {
-		return nil
-	}
-	return &out
-}
-
-func storeIndexPostingNodeEmpty(node *storeIndexPostingNode) bool {
-	for i := range node.slots {
-		if node.slots[i].child != nil || node.slots[i].leaf != nil {
-			return false
-		}
-	}
-	return true
-}
-
-func storeIndexPostingSingleton(node *storeIndexPostingNode) (*storeIndexPostingLeaf, bool) {
-	if node == nil {
-		return nil, false
-	}
-	var one *storeIndexPostingLeaf
-	for i := range node.slots {
-		slot := node.slots[i]
-		if slot.child != nil {
-			return nil, false
-		}
-		if slot.leaf != nil {
-			if one != nil {
-				return nil, false
-			}
-			one = slot.leaf
-		}
-	}
-	return one, one != nil
 }

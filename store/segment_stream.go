@@ -44,19 +44,9 @@ type segmentStream struct {
 	// error together and the data comes first.
 	readErr error
 
-	// Commit statistics for this call steer the two adaptive policies below:
-	// srcChunkMax sizes chunk rolls from the mean committed document, and
-	// extendWalk judges entry headroom from the mean entry count.
-	docs       int64 // documents committed by this call
-	docBytes   int64 // their total source bytes
-	docEntries int64 // their total index entries
-}
-
-// record notes one committed document in the call's running statistics.
-func (d *segmentStream) record(bytes, entries int) {
-	d.docs++
-	d.docBytes += int64(bytes)
-	d.docEntries += int64(entries)
+	// srcChunkMax sizes future chunks from the mean committed document size.
+	docs     int64
+	docBytes int64
 }
 
 // offset translates a chunk position into this call's input offset.
@@ -160,21 +150,15 @@ func (d *segmentStream) srcChunkMax() int {
 	return int(bound)
 }
 
-// readDoc ingests the document whose first significant byte is at *pos,
-// advancing *pos past it on success using the resumable structural framer and
-// s.buildDoc (which writes directly into the entry arena's free tail).
-func (s *Segment) readDoc(d *segmentStream, pos *int) error {
-	return s.readDocSlow(d, *pos, pos)
-}
-
-// readDocSlow ingests one document through the resumable structural framer:
+// readDoc ingests one document through the resumable structural framer:
 // it locates the document's exact extent across refills, then hands that
 // extent to buildDoc, which behaves exactly as it does under Append — same
 // builder routing (including the stage-1 bitmap engine for large documents),
 // same diagnostic errors, same spill handling, same atomicity. Framing is
 // structure-only and skips string interiors with the vector scanner, so a
 // document spanning K refills is scanned once, not K times.
-func (s *Segment) readDocSlow(d *segmentStream, start int, pos *int) error {
+func (s *Segment) readDoc(d *segmentStream, pos *int) error {
+	start := *pos
 	var fr vibejson.ValueFrame
 	fr.Init(s.srcChunk[start:d.bufEnd][0])
 	framed := false
@@ -188,7 +172,7 @@ func (s *Segment) readDocSlow(d *segmentStream, start int, pos *int) error {
 	// buffered byte: a root number legitimately ends there, and anything
 	// else is truncation, which buildDoc rejects with its exact diagnosis.
 	end := start + fr.Framed
-	index, ref, err := s.buildDoc(s.srcChunk[start:end:end])
+	index, ref, err := s.buildDoc(s.srcChunk[start:end:end], nil)
 	if err != nil {
 		if !framed && d.readErr != nil {
 			// The stream broke mid-document; the read failure, not the
@@ -197,13 +181,10 @@ func (s *Segment) readDocSlow(d *segmentStream, start int, pos *int) error {
 		}
 		return fmt.Errorf("vibedb: invalid document at input offset %d: %w", d.offset(start), err)
 	}
-	built := len(index.Entries)
-	if ref.Rec != nil {
-		built = 2*built + 1 // the classic count, for the headroom statistics
-	}
 	s.srcChunk = s.srcChunk[:end]
 	s.commitDoc(index, ref)
-	d.record(end-start, built)
+	d.docs++
+	d.docBytes += int64(end - start)
 	*pos = end
 	return nil
 }

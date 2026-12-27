@@ -228,7 +228,7 @@ func TestPAXTableMultiBlockParityNullsDuplicatesAndSnapshotIsolation(t *testing.
 			t.Fatalf("ScanRange[%d] = %d, want %d", i, rangeDst[i], wantRange[i])
 		}
 	}
-	rangeDst, tmp, skipped, err = snap.ScanRange(1, 999_999, 1_000_000, rangeDst[:0], tmp[:0], &qs)
+	rangeDst, _, skipped, err = snap.ScanRange(1, 999_999, 1_000_000, rangeDst[:0], tmp[:0], &qs)
 	if err != nil || len(rangeDst) != 0 || skipped != 3 {
 		t.Fatalf("expected all 3 blocks skipped by zone map, got len=%d skipped=%d err=%v", len(rangeDst), skipped, err)
 	}

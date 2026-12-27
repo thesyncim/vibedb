@@ -441,7 +441,7 @@ func (c *Table) noteIndexesForChunkLocked(id uint32, old, next *Chunk, changed u
 			// every tuple in a dirty chunk are skipped by readers, so seed the
 			// delta with the complete old image exactly once (except whole-chunk
 			// delete, where marking dirty already shadows the base chunk).
-			b.dirty = b.dirty.set(id, 1)
+			b.dirty = b.dirty.update(id, 1, 0)
 			if oldLive && nextLive {
 				b.root = storeIndexSetChunk(b.root, b.exact, id, old, true)
 			}

@@ -464,10 +464,10 @@ func TestStoreExactIndexDefinitionErrors(t *testing.T) {
 func TestStoreIndexMasksPersistentPromotion(t *testing.T) {
 	var masks storeIndexMasks
 	for _, id := range []uint32{9, 1, 5, 2} {
-		masks = masks.set(id, uint64(1)<<id)
+		masks = masks.update(id, uint64(1)<<id, 0)
 	}
 	inline := masks
-	masks = masks.set(33, 7)
+	masks = masks.update(33, 7, 0)
 	if masks.wide.root == nil || inline.wide.root != nil {
 		t.Fatal("fifth chunk did not promote without modifying old value")
 	}
@@ -480,7 +480,7 @@ func TestStoreIndexMasksPersistentPromotion(t *testing.T) {
 		t.Fatalf("iteration order = %v", ids)
 	}
 	before := masks
-	masks = masks.set(5, 0)
+	masks = masks.update(5, 0, ^uint64(0))
 	if before.get(5) == 0 || masks.get(5) != 0 {
 		t.Fatal("persistent delete changed old bitmap or retained new bit")
 	}
@@ -489,10 +489,10 @@ func TestStoreIndexMasksPersistentPromotion(t *testing.T) {
 	}
 
 	var vector storeIndexMaskVector
-	vector = vector.set(1, 1)
-	vector = vector.set(1<<30, 2)
+	vector = vector.update(1, 1, 0)
+	vector = vector.update(1<<30, 2, 0)
 	deep := vector
-	vector = vector.set(1<<30, 0)
+	vector = vector.update(1<<30, 0, ^uint64(0))
 	if vector.depth != storeIndexMaskMinDepth || vector.get(1) != 1 || deep.get(1<<30) != 2 {
 		t.Fatal("radix vector did not shrink without changing retained root")
 	}
@@ -608,7 +608,7 @@ func TestStoreIndexMasksWideWithinOneLeaf(t *testing.T) {
 		func() storeIndexMasks {
 			var m storeIndexMasks
 			for _, e := range entries {
-				m = m.set(e.chunk, e.mask)
+				m = m.update(e.chunk, e.mask, 0)
 			}
 			return m
 		}(),
@@ -667,9 +667,8 @@ func TestStoreIndexMasksWideWithinOneLeaf(t *testing.T) {
 					from, chunk, mask, ok, entries[want].chunk, entries[want].mask)
 			}
 		}
-		// Dropping back to four words must demote to inline storage, which is
-		// the path that reads the wide vector out through each.
-		demoted := masks.set(18, 0)
+		// Dropping back to four words must demote to inline storage.
+		demoted := masks.update(18, 0, ^uint64(0))
 		if demoted.wide.root != nil || demoted.n != storeIndexInlineMasks {
 			t.Fatalf("demoted posting = %d inline words, wide=%v", demoted.n, demoted.wide.root != nil)
 		}
@@ -785,7 +784,13 @@ func TestStoreIndexPostingBulkBuild(t *testing.T) {
 		hash := i<<5 | 7
 		pending[hash] = []storeIndexChunkMask{{chunk: uint32(i & 63), mask: uint64(1) << (i & 63)}}
 	}
-	root := storeIndexBuildBulk(pending)
+	var bulk storeIndexBulkMap
+	for hash, entries := range pending {
+		for _, entry := range entries {
+			bulk.add(hash, entry.chunk, entry.mask)
+		}
+	}
+	root := storeIndexApplyBulkMap(nil, &bulk)
 	for hash, want := range pending {
 		got, ok := storeIndexPostingLookup(root, hash)
 		if !ok || got.get(want[0].chunk) != want[0].mask {
