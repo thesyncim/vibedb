@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
@@ -190,79 +189,14 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 	if create == nil {
 		return nil
 	}
-	var colSet bytemap.Set
-	var ptrBuf [128]byte
-	if len(create.Columns) > 0 {
-		colSet.Reserve(len(create.Columns))
-		for i := range create.Columns {
-			if create.Columns[i].Path != nil {
-				colSet.Add(create.Columns[i].Path.AppendPointer(ptrBuf[:0]))
-			}
-		}
-	}
-	selfUniqueSets := make([][]string, 0, 1+len(create.UniqueConstraints))
-	var selfPKPtrs []string
-	if len(create.PrimaryKey) > 0 {
-		selfPKPtrs = make([]string, 0, len(create.PrimaryKey))
-		for _, p := range create.PrimaryKey {
-			if p != nil {
-				selfPKPtrs = append(selfPKPtrs, string(p.AppendPointer(nil)))
-			}
-		}
-		if len(selfPKPtrs) == len(create.PrimaryKey) {
-			selfUniqueSets = append(selfUniqueSets, selfPKPtrs)
-		} else {
-			selfPKPtrs = nil
-		}
-	}
-	for i := range create.Columns {
-		if create.Columns[i].Unique && create.Columns[i].Path != nil {
-			selfUniqueSets = append(selfUniqueSets, []string{string(create.Columns[i].Path.AppendPointer(nil))})
-		}
-	}
-	for _, uq := range create.UniqueConstraints {
-		ptrs := make([]string, 0, len(uq))
-		for _, p := range uq {
-			if p != nil {
-				ptrs = append(ptrs, string(p.AppendPointer(nil)))
-			}
-		}
-		if len(ptrs) == len(uq) && len(ptrs) > 0 {
-			selfUniqueSets = append(selfUniqueSets, ptrs)
-		}
-	}
-
+	var keys createTableKeys
+	keys.collect(create)
 	validateOne := func(childPtrs []string, refTable string, refPtrs []string) error {
-		if len(childPtrs) < 1 || len(childPtrs) > 4 {
-			return fmt.Errorf("%w: foreign key must specify between 1 and 4 columns", driver.ErrInvalidForeignKey)
-		}
-		if colSet.Len() > 0 {
-			for _, cp := range childPtrs {
-				if !colSet.Has(appendStringKey(ptrBuf[:0], cp)) {
-					return fmt.Errorf("%w: column %q referenced in foreign key constraint does not exist",
-						query.ErrUndefinedColumn, unescapePointerColumn(cp))
-				}
-			}
-		}
-		if len(refPtrs) > 0 && len(refPtrs) != len(childPtrs) {
-			return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match",
-				driver.ErrInvalidForeignKey, len(childPtrs), len(refPtrs))
+		if err := keys.validateColumns(childPtrs, refPtrs); err != nil {
+			return err
 		}
 		if strings.EqualFold(refTable, create.Table) {
-			targetPtrs := refPtrs
-			if len(targetPtrs) == 0 {
-				if len(selfPKPtrs) == 0 || len(childPtrs) != len(selfPKPtrs) {
-					return fmt.Errorf("%w: referenced table %q has no matching primary key", driver.ErrInvalidForeignKey, refTable)
-				}
-				targetPtrs = selfPKPtrs
-			}
-			for _, uq := range selfUniqueSets {
-				if matchPointerSets(uq, targetPtrs) {
-					return nil
-				}
-			}
-			return fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q",
-				driver.ErrInvalidForeignKey, refTable)
+			return keys.validateSelfReference(len(childPtrs), refTable, refPtrs)
 		}
 		parentEntry, hasParent := work.tableEntry(refTable)
 		if !hasParent || parentEntry.flags&ddlTblShadow == 0 {
@@ -298,30 +232,15 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 
 	for _, col := range create.Columns {
 		if col.ForeignKey != nil && col.Path != nil {
-			refPtrs := make([]string, 0, len(col.ForeignKey.RefColumns))
-			for _, p := range col.ForeignKey.RefColumns {
-				if p != nil {
-					refPtrs = append(refPtrs, string(p.AppendPointer(nil)))
-				}
-			}
+			refPtrs := foreignKeyPointers(col.ForeignKey.RefColumns)
 			if err := validateOne([]string{string(col.Path.AppendPointer(nil))}, col.ForeignKey.RefTable, refPtrs); err != nil {
 				return err
 			}
 		}
 	}
 	for _, fk := range create.ForeignKeys {
-		childPtrs := make([]string, 0, len(fk.Columns))
-		for _, p := range fk.Columns {
-			if p != nil {
-				childPtrs = append(childPtrs, string(p.AppendPointer(nil)))
-			}
-		}
-		refPtrs := make([]string, 0, len(fk.RefColumns))
-		for _, p := range fk.RefColumns {
-			if p != nil {
-				refPtrs = append(refPtrs, string(p.AppendPointer(nil)))
-			}
-		}
+		childPtrs := foreignKeyPointers(fk.Columns)
+		refPtrs := foreignKeyPointers(fk.RefColumns)
 		if err := validateOne(childPtrs, fk.RefTable, refPtrs); err != nil {
 			return err
 		}

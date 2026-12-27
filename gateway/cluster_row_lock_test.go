@@ -344,9 +344,9 @@ func TestClusterRowLockAutocommitWriteBlockedByForUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveTableProfile: %v", err)
 	}
-	orderedKey, err := encodeOrderedTupleKey([]distribution.Scalar{distribution.NewString(h.leftKey)})
+	orderedKey, err := appendOrderedTupleKey(nil, []distribution.Scalar{distribution.NewString(h.leftKey)})
 	if err != nil {
-		t.Fatalf("encodeOrderedTupleKey: %v", err)
+		t.Fatalf("appendOrderedTupleKey: %v", err)
 	}
 	mutCmd, err := replication.AppendCommand(nil, replication.Command{
 		Kind:                   replication.CommandMutationBatch,

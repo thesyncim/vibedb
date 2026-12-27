@@ -107,7 +107,7 @@ func TestBoolRowKeyRefused(t *testing.T) {
 	if _, err := pointForOrderedCompositeKey(key, 1, 12); err != ErrReplicatedTransaction {
 		t.Fatalf("routing: %v", err)
 	}
-	if _, err := decodePrimaryKeyScalars(key); err != ErrReplicatedTransaction {
+	if _, err := appendPrimaryKeyScalars(nil, key); err != ErrReplicatedTransaction {
 		t.Fatalf("SQL parameters: %v", err)
 	}
 }

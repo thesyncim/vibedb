@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"testing"
@@ -996,4 +997,123 @@ func appendNativeMutationCompletion(
 		Storage: replication.CompletionInline, ResultLength: uint64(len(resultBytes)),
 		ResultDigest: digest, InlineResult: resultBytes,
 	})
+}
+
+// nativeCommandViewFingerprint checks the session fingerprint independently
+// using the decoded wire command and its borrowed mutation batches.
+func nativeCommandViewFingerprint(command replication.CommandView) replication.Digest {
+	hasher := sha256.New()
+	_, _ = hasher.Write(nativeFingerprintDomain)
+	var scalar [8]byte
+	binary.LittleEndian.PutUint64(scalar[:], uint64(command.Kind()))
+	_, _ = hasher.Write(scalar[:])
+	if command.AuthorityClass == replication.CommandAuthorityTopology {
+		_, _ = hasher.Write(nativeTopologyAuthorityMarker)
+	}
+	if replication.IsScopedSessionAuthority(command.AuthorityClass) {
+		scalar[0] = byte(command.AuthorityClass)
+		_, _ = hasher.Write(scalar[:1])
+	}
+	_, _ = hasher.Write(command.ClusterID[:])
+	_, _ = hasher.Write(command.ClusterIncarnation[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.TopologyRecoveryEpoch)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], uint64(len(command.Distribution)))
+	_, _ = hasher.Write(scalar[:])
+	_, _ = hasher.Write(command.Distribution)
+	binary.LittleEndian.PutUint64(scalar[:], uint64(len(command.Shard)))
+	_, _ = hasher.Write(scalar[:])
+	_, _ = hasher.Write(command.Shard)
+	binary.LittleEndian.PutUint64(scalar[:], command.AllocationGeneration)
+	_, _ = hasher.Write(scalar[:])
+	_, _ = hasher.Write(command.ShardIncarnation[:])
+	_, _ = hasher.Write(command.GroupID[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.ReplicaSetVersion)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.ActivePolicyGeneration)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.ProtectionEpoch)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.OwnershipEpoch)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.SchemaGeneration)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.RoutingVersion)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.RouteGeneration)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], uint64(len(command.Tenant)))
+	_, _ = hasher.Write(scalar[:])
+	_, _ = hasher.Write(command.Tenant)
+	_, _ = hasher.Write(command.ClientID[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.ClientEpoch)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.ClientSequence)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], command.AckThrough)
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], uint64(command.ExpectedDeadlineUnixNano))
+	_, _ = hasher.Write(scalar[:])
+	binary.LittleEndian.PutUint64(scalar[:], uint64(command.NextDeadlineUnixNano))
+	_, _ = hasher.Write(scalar[:])
+	_, _ = hasher.Write(command.RetryHome[:])
+	transaction := command.TransactionBytes()
+	binary.LittleEndian.PutUint64(scalar[:], uint64(len(transaction)))
+	_, _ = hasher.Write(scalar[:])
+	_, _ = hasher.Write(transaction)
+	executionPin := command.ExecutionPinBytes()
+	binary.LittleEndian.PutUint64(scalar[:], uint64(len(executionPin)))
+	_, _ = hasher.Write(scalar[:])
+	_, _ = hasher.Write(executionPin)
+	if command.Kind() == replication.CommandRouteGate {
+		gate := command.RouteGateBytes()
+		binary.LittleEndian.PutUint64(scalar[:], uint64(len(gate)))
+		_, _ = hasher.Write(scalar[:])
+		_, _ = hasher.Write(gate)
+	}
+	splitCapture := command.SplitCaptureActivationBytes()
+	binary.LittleEndian.PutUint64(scalar[:], uint64(len(splitCapture)))
+	_, _ = hasher.Write(scalar[:])
+	_, _ = hasher.Write(splitCapture)
+	if command.Kind() == replication.CommandSplitCaptureRetire {
+		retire := command.SplitCaptureRetireBytes()
+		binary.LittleEndian.PutUint64(scalar[:], uint64(len(retire)))
+		_, _ = hasher.Write(scalar[:])
+		_, _ = hasher.Write(retire)
+	}
+	binary.LittleEndian.PutUint64(scalar[:], uint64(command.RelationCount()))
+	_, _ = hasher.Write(scalar[:])
+	relations := command.RelationBatches()
+	for relations.Next() {
+		batch := relations.Batch()
+		binary.LittleEndian.PutUint64(scalar[:], uint64(batch.Relation))
+		_, _ = hasher.Write(scalar[:])
+		binary.LittleEndian.PutUint64(scalar[:], uint64(batch.MutationCount()))
+		_, _ = hasher.Write(scalar[:])
+		mutations := batch.Mutations()
+		for mutations.Next() {
+			mutation := mutations.Mutation()
+			kind := uint64(mutation.Kind)
+			if mutation.Times != nil {
+				kind |= 1 << 8
+			}
+			binary.LittleEndian.PutUint64(scalar[:], kind)
+			_, _ = hasher.Write(scalar[:])
+			binary.LittleEndian.PutUint64(scalar[:], uint64(len(mutation.Key)))
+			_, _ = hasher.Write(scalar[:])
+			_, _ = hasher.Write(mutation.Key)
+			binary.LittleEndian.PutUint64(scalar[:], uint64(len(mutation.Value)))
+			_, _ = hasher.Write(scalar[:])
+			_, _ = hasher.Write(mutation.Value)
+			binary.LittleEndian.PutUint64(scalar[:], mutation.ExpectedValueLength)
+			_, _ = hasher.Write(scalar[:])
+			_, _ = hasher.Write(mutation.ExpectedValueDigest[:])
+			if mutation.Times != nil {
+				_, _ = hasher.Write(mutation.Times[:])
+			}
+		}
+	}
+	var result replication.Digest
+	_ = hasher.Sum(result[:0])
+	return result
 }
