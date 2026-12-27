@@ -158,8 +158,6 @@ func TestComplexRouterLiveParityInvalidationAndZeroAllocs(t *testing.T) {
 	}
 }
 
-type driverValue = any
-
 func BenchmarkComplexRouter(b *testing.B) {
 	dsn := b.TempDir() + "/complex_bench.db"
 	db, err := sql.Open("vibedb", dsn)

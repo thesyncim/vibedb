@@ -23,60 +23,6 @@ var _ interface {
 	RangeSplitCaptureHeaderDigest(*rangesplit.Partitioner) ([32]byte, bool, error)
 } = (*ReplicatedApply)(nil)
 
-func replicatedApplyCapturePartitionerAtBoundary(
-	t testing.TB, base ReplicatedShardStoreIdentity, boundary distribution.KeyspacePoint,
-) *rangesplit.Partitioner {
-	t.Helper()
-	full := distribution.KeyRange{End: distribution.KeyspaceEnd{Max: true}}
-	manifest, err := distribution.NewManifest(
-		distribution.DistributionName(base.Binding.Distribution),
-		distribution.RoutingVersion(base.Binding.Authority.RoutingVersion),
-		[]distribution.Shard{{
-			ID:                   distribution.ShardID(base.Binding.Shard),
-			AllocationGeneration: distribution.ShardAllocationGeneration(base.Binding.AllocationGeneration),
-			Range:                full, Leaders: []distribution.EndpointID{"source"},
-			Epoch: distribution.OwnershipEpoch(base.Binding.Authority.OwnershipEpoch),
-		}},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan, err := autosplit.PlanSplit(manifest, autosplit.SplitRequest{
-		Recommendation: autosplit.Recommendation{
-			Source: autosplit.SourceIdentity{
-				Distribution:         distribution.DistributionName(base.Binding.Distribution),
-				Shard:                distribution.ShardID(base.Binding.Shard),
-				AllocationGeneration: distribution.ShardAllocationGeneration(base.Binding.AllocationGeneration),
-				Range:                full, BucketBits: distribution.DefaultVirtualBucketBits,
-				RoutingVersion: distribution.RoutingVersion(base.Binding.Authority.RoutingVersion),
-				OwnershipEpoch: distribution.OwnershipEpoch(base.Binding.Authority.OwnershipEpoch),
-			},
-			Kind:       autosplit.RecommendationBinarySplit,
-			Boundaries: [2]distribution.KeyspacePoint{boundary}, BoundaryCount: 1,
-			CandidateBin: 16, BenefitPPM: 1,
-		},
-		RetainChild:         0,
-		NextRoutingVersion:  distribution.RoutingVersion(base.Binding.Authority.RoutingVersion + 1),
-		AllocationHighWater: distribution.ShardAllocationGeneration(base.Binding.AllocationGeneration),
-		Destinations: []autosplit.Destination{{
-			Shard:                "capture-right-alt",
-			AllocationGeneration: distribution.ShardAllocationGeneration(base.Binding.AllocationGeneration + 1),
-			Leaders:              []distribution.EndpointID{"destination"},
-			OwnershipEpoch:       distribution.OwnershipEpoch(base.Binding.Authority.OwnershipEpoch + 1),
-		}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	partitioner, err := rangesplit.NewPartitioner(
-		plan, base.UserTable, []string{"/id"}, distribution.DefaultVirtualBucketBits,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return partitioner
-}
-
 func replicatedApplyDescendantPartitioner(
 	t testing.TB,
 	base ReplicatedShardStoreIdentity,

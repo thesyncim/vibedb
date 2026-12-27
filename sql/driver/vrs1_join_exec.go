@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -185,7 +184,6 @@ type vrs1JoinRows struct {
 	end    int
 	closed bool
 
-	scratch    storeio.VRT1StripeScratch
 	boundPreds []vrs1BoundJoinPred
 
 	// Fact projected columns (borrowed from immutable vrs1FactColCache).

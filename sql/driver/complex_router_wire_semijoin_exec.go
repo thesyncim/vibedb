@@ -340,7 +340,7 @@ func collectSemiJoinKeys(
 		var n0, n1 vibejson.Index
 		var ok0, ok1 bool
 		needleBuf, n0, ok0 = buildSemiJoinJSONIndex(sj.scopeVal, needleBuf, &e0)
-		needleBuf, n1, ok1 = buildSemiJoinJSONIndex(sj.memberVal, needleBuf, &e1)
+		_, n1, ok1 = buildSemiJoinJSONIndex(sj.memberVal, needleBuf, &e1)
 		if ok0 && ok1 {
 			var ws durable.IndexWorkspace
 			var masks []store.Mask
@@ -610,7 +610,7 @@ func execSemiJoinFTSFromParentIndex(
 		if canRangePrune && h.full() && (h.items[0].ord[0].kind == sjInt64 || h.items[0].ord[0].kind == sjString) {
 			var bIdx vibejson.Index
 			var bOK bool
-			nb, bIdx, bOK = buildSemiJoinJSONIndex(h.items[0].ord[0], nb, &eBound)
+			_, bIdx, bOK = buildSemiJoinJSONIndex(h.items[0].ord[0], nb, &eBound)
 			if bOK {
 				var span store.IndexRange
 				if sj.ord[0].desc {

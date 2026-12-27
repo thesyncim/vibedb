@@ -22,7 +22,6 @@ const testSeedBaseTS = int64(1700000000000)
 type workloadScale struct {
 	accounts    int
 	entities    int
-	memberships int
 	events      int
 	annotations int
 	readMarkers int

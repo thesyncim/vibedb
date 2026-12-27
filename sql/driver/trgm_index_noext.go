@@ -12,10 +12,7 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 )
 
-type (
-	trgmSearchScratchPtr struct{}
-	trgmHitSlice         struct{}
-)
+type trgmSearchScratchPtr struct{}
 
 type trgmIndexMeta struct {
 	Table      string

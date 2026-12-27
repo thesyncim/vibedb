@@ -292,9 +292,6 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("ordinary apply before sealed-stage reclaim = %v, %v", apply, err)
 	}
 	core = db.connector.db
-	core.mu.RLock()
-	finalTable = core.tables["docs"].collection
-	core.mu.RUnlock()
 	stage, err = db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, persisted,
 		applyOptions, rangesplit.ChildStageOptions{},

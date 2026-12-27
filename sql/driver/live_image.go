@@ -164,8 +164,8 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 		r := &mem.procedures
 		r.mu.Lock()
 		var raw []byte
-		if len(r.entries) > 0 {
-			raw, err = marshalProcedures(r.entries)
+		if snap := r.snap.Load(); snap != nil && len(snap.procs) > 0 {
+			raw, err = marshalProcedures(snap.procs)
 		}
 		r.mu.Unlock()
 		if err != nil {

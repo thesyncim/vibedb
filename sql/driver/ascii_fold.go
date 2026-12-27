@@ -1,12 +1,5 @@
 package driver
 
-func toLowerASCIIByte(c byte) byte {
-	if c-'A' <= 'Z'-'A' {
-		return c | 0x20
-	}
-	return c
-}
-
 func eqFoldASCII(a, b string) bool {
 	if len(a) != len(b) {
 		return false

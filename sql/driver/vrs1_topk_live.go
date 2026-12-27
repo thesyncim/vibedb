@@ -3,7 +3,6 @@ package driver
 import (
 	"bytes"
 	"encoding/binary"
-	"math"
 
 	"github.com/thesyncim/vibedb/internal/colview"
 	"github.com/thesyncim/vibedb/query"
@@ -312,6 +311,3 @@ func (r *vrs1Rows) tryExecVRS1DynamicTopK(
 	}
 	return true, nil
 }
-
-// vrs1NormalizeNaN ensures unused helper lint is satisfied while documenting PG order.
-var _ = math.IsNaN

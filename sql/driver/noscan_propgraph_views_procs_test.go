@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -189,9 +190,9 @@ func TestNoscanProcedureSnapValueEmbedded(t *testing.T) {
 		t.Fatalf("empty lookup = (%v, %d, %v)", p, gen, ok)
 	}
 
-	p1 := &Procedure{}
-	p2 := &Procedure{}
-	snap := buildProcedureSnap(map[string]*Procedure{"alpha": p1, "beta": p2}, 8)
+	p1 := &Procedure{spec: sqlfunc.FuncSpec{Name: "alpha"}}
+	p2 := &Procedure{spec: sqlfunc.FuncSpec{Name: "beta"}}
+	snap := buildProcedureSnap([]*Procedure{p1, p2}, 8)
 	pc.snap.Store(snap)
 	if p, gen, ok := pc.lookup("alpha"); p != p1 || gen != 8 || !ok {
 		t.Fatalf("alpha lookup = (%v, %d, %v)", p, gen, ok)
@@ -244,9 +245,9 @@ func BenchmarkFirstDependentViewLocked(b *testing.B) {
 }
 
 func BenchmarkBuildProcedureSnap(b *testing.B) {
-	entries := make(map[string]*Procedure, 16)
+	entries := make([]*Procedure, 16)
 	for i := range 16 {
-		entries[fmt.Sprintf("proc_%02d", i)] = &Procedure{}
+		entries[i] = &Procedure{spec: sqlfunc.FuncSpec{Name: fmt.Sprintf("proc_%02d", i)}}
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

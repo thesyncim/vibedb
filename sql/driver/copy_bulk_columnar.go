@@ -1131,11 +1131,7 @@ func (w *wideColumnarCopyWriter) appendColRunToWide(dstCol *columnbatch.Column, 
 					dstCol.AppendWideNull()
 					continue
 				}
-				f := float64(ints[r])
-				if math.IsNaN(f) || math.IsInf(f, 0) {
-					return fmt.Errorf("vibedb: non-finite float in column %q", specName)
-				}
-				dstCol.AppendWideFloat64(f)
+				dstCol.AppendWideFloat64(float64(ints[r]))
 			}
 		} else {
 			floats := cb.Floats

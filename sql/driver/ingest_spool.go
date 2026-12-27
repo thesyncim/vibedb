@@ -52,8 +52,6 @@ func (s *ingestSpool) close() {
 	}
 }
 
-func (s *ingestSpool) len() int64 { return s.n }
-
 func (s *ingestSpool) fail(err error) error {
 	if s.err == nil {
 		s.err = err

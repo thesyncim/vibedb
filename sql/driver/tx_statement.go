@@ -1467,40 +1467,6 @@ func (s *txTable) setMutationDocument(entry *txMutation, document []byte, remove
 	entry.bytes = s.docChunk[start:len(s.docChunk):len(s.docChunk)]
 }
 
-// ownMutationKey moves an ephemeral statement key into append-only
-// transaction storage before it becomes a map key or an order entry. Chunks
-// are never overwritten while the transaction is live, satisfying Go's map
-// key immutability rule; geometric chunks amortize ownership to a bounded
-// number of allocations rather than one allocation per inserted key.
-func (s *txTable) ownMutationKey(key string) string {
-	if len(key) == 0 {
-		return ""
-	}
-	if cap(s.keyChunk)-len(s.keyChunk) < len(key) {
-		if cap(s.keyChunk) != 0 {
-			s.keyChunks = append(s.keyChunks, s.keyChunk)
-		}
-		next := cap(s.keyChunk) * 2
-		if next < 4096 {
-			next = 4096
-		}
-		if next < len(key) {
-			next = len(key)
-		}
-		remaining := s.limits.MaxBatchBytes - s.stagedBytes
-		if remaining > 0 && next > remaining {
-			next = remaining
-		}
-		if next < len(key) {
-			next = len(key)
-		}
-		s.keyChunk = make([]byte, 0, next)
-	}
-	start := len(s.keyChunk)
-	s.keyChunk = append(s.keyChunk, key...)
-	return byteview.String(s.keyChunk[start:len(s.keyChunk):len(s.keyChunk)])
-}
-
 // Keep implements visibility filtering for the RF3 read cut. Ordinary local
 // transactions have no cut and preserve their existing source fast paths.
 func (s *txTable) Keep(key []byte) bool {

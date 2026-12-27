@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/sequence"
+	"github.com/thesyncim/vibedb/internal/sqlfunc"
 )
 
 func TestDriverRCU2ZeroAllocs(t *testing.T) {
@@ -18,9 +19,8 @@ func TestDriverRCU2ZeroAllocs(t *testing.T) {
 	var emptyDB database
 
 	var pc procedureCatalog
-	proc := &Procedure{}
-	pc.entries = map[string]*Procedure{"do_work": proc}
-	pc.snap.Store(buildProcedureSnap(pc.entries, 1))
+	proc := &Procedure{spec: sqlfunc.FuncSpec{Name: "do_work"}}
+	pc.snap.Store(buildProcedureSnap([]*Procedure{proc}, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
@@ -67,8 +67,7 @@ func TestDriverRCU2ConcurrentStress(t *testing.T) {
 		Start: 1, Increment: 1, MinValue: 1, MaxValue: 1_000_000, Cache: 1,
 	})
 	var pc procedureCatalog
-	pc.entries = map[string]*Procedure{"p": {}}
-	pc.snap.Store(buildProcedureSnap(pc.entries, 1))
+	pc.snap.Store(buildProcedureSnap([]*Procedure{{spec: sqlfunc.FuncSpec{Name: "p"}}}, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
@@ -98,9 +97,8 @@ func TestDriverRCU2ConcurrentStress(t *testing.T) {
 		})
 		_ = db.retireSequences([]string{"s0"})
 
-		next := map[string]*Procedure{"p": {}}
+		next := []*Procedure{{spec: sqlfunc.FuncSpec{Name: "p"}}}
 		pc.mu.Lock()
-		pc.entries = next
 		nextGen := pc.generation.Load() + 1
 		pc.snap.Store(buildProcedureSnap(next, nextGen))
 		pc.generation.Store(nextGen)
@@ -124,8 +122,9 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 		Start: 1, Increment: 1, MinValue: 1, MaxValue: 1_000_000, Cache: 1,
 	})
 	var pc procedureCatalog
-	pc.entries = map[string]*Procedure{"do_work": {}}
-	pc.snap.Store(buildProcedureSnap(pc.entries, 1))
+	legacyProc := &Procedure{spec: sqlfunc.FuncSpec{Name: "do_work"}}
+	legacyProcs := map[string]*Procedure{"do_work": legacyProc}
+	pc.snap.Store(buildProcedureSnap([]*Procedure{legacyProc}, 1))
 	pc.generation.Store(1)
 
 	tr := newTrgmRegistry()
@@ -178,7 +177,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				pc.mu.Lock()
-				if pc.entries["do_work"] != nil {
+				if legacyProcs["do_work"] != nil {
 					sink++
 				}
 				_ = pc.generation.Load()
