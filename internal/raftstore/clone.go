@@ -1,6 +1,9 @@
 package raftstore
 
-import pb "go.etcd.io/raft/v3/raftpb"
+import (
+	"github.com/thesyncim/vibedb/internal/raftmodel"
+	pb "go.etcd.io/raft/v3/raftpb"
+)
 
 func uint64Pointer(value uint64) *uint64 { return &value }
 
@@ -23,20 +26,24 @@ func cloneHardState(state *pb.HardState) *pb.HardState {
 	return newHardState(state.GetTerm(), state.GetVote(), state.GetCommit())
 }
 
-func cloneConfState(state *pb.ConfState) *pb.ConfState {
+// The store represents absent membership lists as nil, including zero-length
+// lists decoded from a checkpoint. Only normalize a detached copy.
+func normalizeStoredConfState(state *pb.ConfState) {
 	if state == nil {
-		return nil
+		return
 	}
-	result := &pb.ConfState{
-		Voters:         append([]uint64(nil), state.GetVoters()...),
-		Learners:       append([]uint64(nil), state.GetLearners()...),
-		VotersOutgoing: append([]uint64(nil), state.GetVotersOutgoing()...),
-		LearnersNext:   append([]uint64(nil), state.GetLearnersNext()...),
+	if len(state.Voters) == 0 {
+		state.Voters = nil
 	}
-	if state.AutoLeave != nil {
-		result.AutoLeave = boolPointer(state.GetAutoLeave())
+	if len(state.Learners) == 0 {
+		state.Learners = nil
 	}
-	return result
+	if len(state.VotersOutgoing) == 0 {
+		state.VotersOutgoing = nil
+	}
+	if len(state.LearnersNext) == 0 {
+		state.LearnersNext = nil
+	}
 }
 
 type entrySlab struct {
@@ -46,17 +53,30 @@ type entrySlab struct {
 	entryType pb.EntryType
 }
 
-func newEntrySlab(term, index uint64, entryType pb.EntryType, data []byte) *pb.Entry {
-	slab := &entrySlab{
-		term:      term,
-		index:     index,
-		entryType: entryType,
-	}
+// bind initializes one fresh slot at its final address. The protobuf and
+// its scalar pointer targets share the slot's lifetime.
+func (slab *entrySlab) bind(term, index uint64, entryType pb.EntryType) *pb.Entry {
+	slab.term, slab.index, slab.entryType = term, index, entryType
 	slab.entry.Term = &slab.term
 	slab.entry.Index = &slab.index
 	slab.entry.Type = &slab.entryType
-	slab.entry.Data = data
 	return &slab.entry
+}
+
+func newEntrySlab(term, index uint64, entryType pb.EntryType, data []byte) *pb.Entry {
+	entry := new(entrySlab).bind(term, index, entryType)
+	entry.Data = data
+	return entry
+}
+
+// copyEntryPayload consumes an exact span of the pre-sized arena. Clip
+// capacity so an append to this entry cannot overwrite the next payload.
+func copyEntryPayload(arena []byte, off *int, raw []byte) []byte {
+	end := *off + len(raw)
+	dst := arena[*off:end:end]
+	copy(dst, raw)
+	*off = end
+	return dst
 }
 
 func cloneEntries(entries []*pb.Entry) []*pb.Entry {
@@ -83,35 +103,32 @@ func cloneEntries(entries []*pb.Entry) []*pb.Entry {
 		if entry == nil {
 			continue
 		}
-		slab := &slabs[index]
-		slab.term = entry.GetTerm()
-		slab.index = entry.GetIndex()
-		slab.entryType = entry.GetType()
-		slab.entry.Term = &slab.term
-		slab.entry.Index = &slab.index
-		slab.entry.Type = &slab.entryType
+		dst := slabs[index].bind(entry.GetTerm(), entry.GetIndex(), entry.GetType())
 		if raw := entry.GetData(); len(raw) > 0 {
-			n := copy(dataArena[off:off+len(raw)], raw)
-			slab.entry.Data = dataArena[off : off+n : off+n]
-			off += n
+			dst.Data = copyEntryPayload(dataArena, &off, raw)
 		}
-		result[index] = &slab.entry
+		result[index] = dst
 	}
 	return result
 }
 
 func cloneSnapshot(snapshot *pb.Snapshot) *pb.Snapshot {
-	if snapshot == nil {
+	dst := raftmodel.CloneSnapshot(snapshot)
+	if dst == nil {
 		return nil
 	}
-	metadata := snapshot.GetMetadata()
-	var clonedMetadata *pb.SnapshotMetadata
-	if metadata != nil {
-		clonedMetadata = &pb.SnapshotMetadata{
-			ConfState: cloneConfState(metadata.GetConfState()),
-			Index:     uint64Pointer(metadata.GetIndex()),
-			Term:      uint64Pointer(metadata.GetTerm()),
+	if len(dst.Data) == 0 {
+		dst.Data = nil
+	}
+	if meta := dst.Metadata; meta != nil {
+		normalizeStoredConfState(meta.ConfState)
+		// Store snapshots always carry both scalar fields.
+		if meta.Index == nil {
+			meta.Index = new(uint64)
+		}
+		if meta.Term == nil {
+			meta.Term = new(uint64)
 		}
 	}
-	return &pb.Snapshot{Data: append([]byte(nil), snapshot.GetData()...), Metadata: clonedMetadata}
+	return dst
 }

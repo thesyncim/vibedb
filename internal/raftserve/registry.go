@@ -5,15 +5,16 @@ package raftserve
 
 import (
 	"errors"
+	"hash/maphash"
+	"math"
+	"sync"
+	"sync/atomic"
+
 	"github.com/thesyncim/vibedb/internal/multiraft"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
-	"hash/maphash"
-	"math"
-	"sync"
-	"sync/atomic"
 )
 
 const (
@@ -295,35 +296,25 @@ type Registry struct {
 	closed      bool
 }
 
-func chooseRegistryShardCount(limits Limits) int {
-	if limits.MaxGroups < minShardedGroups {
-		return 1
-	}
-	shards := maxRegistryShards
-	for shards > 1 {
-		perIdentities := limits.MaxOutstandingIdentities / shards
-		perAttempts := limits.MaxOutstandingAttempts / shards
-		perWaiters := limits.MaxWaiters / shards
-		perCompletion := limits.MaxRetainedCompletionBytes / int64(shards)
-		if limits.MaxGroups >= shards &&
-			perIdentities >= minIdentitiesPerShard &&
-			perAttempts >= perIdentities &&
-			perAttempts >= limits.MaxAttemptsPerIdentity &&
-			perWaiters >= perIdentities &&
-			int64(perIdentities)*int64(completionSlotBytes) <= perCompletion {
-			return shards
-		}
-		shards >>= 1
-	}
-	return 1
+// A registryPlan fixes all allocation sizes before any table is allocated.
+type registryPlan struct {
+	limits                       Limits
+	completionBytes, tenantBytes int
+	tableSize, groupTableSize    int
 }
 
-func choosePositionShardCount(limits Limits) int {
-	if limits.MaxGroups >= minShardedGroups || limits.MaxOutstandingIdentities < minPositionShardedIdentities {
-		return 1
+// Use group shards for large group sets. A smaller set can use position
+// shards if it has enough identities to fill them. Both modes must fit the
+// same per-shard capacity and completion budgets.
+func chooseRegistryShards(limits Limits) (count int, byPosition bool) {
+	byPosition = limits.MaxGroups < minShardedGroups
+	if byPosition && limits.MaxOutstandingIdentities < minPositionShardedIdentities {
+		return 1, false
 	}
-	shards := maxRegistryShards
-	for shards > 1 {
+	for shards := maxRegistryShards; shards > 1; shards >>= 1 {
+		if !byPosition && limits.MaxGroups < shards {
+			continue
+		}
 		perIdentities := limits.MaxOutstandingIdentities / shards
 		perAttempts := limits.MaxOutstandingAttempts / shards
 		perWaiters := limits.MaxWaiters / shards
@@ -333,22 +324,18 @@ func choosePositionShardCount(limits Limits) int {
 			perAttempts >= limits.MaxAttemptsPerIdentity &&
 			perWaiters >= perIdentities &&
 			int64(perIdentities)*int64(completionSlotBytes) <= perCompletion {
-			return shards
+			return shards, byPosition
 		}
-		shards >>= 1
 	}
-	return 1
+	return 1, false
 }
 
-func positionShardLimitsForIndex(limits Limits, shards, index int) Limits {
-	s := shardLimitsForIndex(limits, shards, index)
-	// Every group can have entries in every position sub-shard.
-	s.MaxGroups = limits.MaxGroups
-	return s
-}
-
-func shardLimitsForIndex(limits Limits, shards, index int) Limits {
-	perGroups := min(limits.MaxGroups, max(16, (limits.MaxGroups/shards)*2))
+func shardLimitsForIndex(limits Limits, shards, index int, byPosition bool) Limits {
+	// Every group can have entries in every position shard.
+	perGroups := limits.MaxGroups
+	if !byPosition {
+		perGroups = min(limits.MaxGroups, max(16, (limits.MaxGroups/shards)*2))
+	}
 	perIdentities := limits.MaxOutstandingIdentities / shards
 	if index < limits.MaxOutstandingIdentities%shards {
 		perIdentities++
@@ -378,26 +365,19 @@ func shardLimitsForIndex(limits Limits, shards, index int) Limits {
 	}
 }
 
-func initRegistryState(
-	registry *Registry,
-	limits Limits,
-	registryID uint64,
-	completionBytes int,
-	tenantBytes int,
-	tableSize int,
-	groupTableSize int,
-) {
+func (registry *Registry) initState(registryID uint64, plan registryPlan) {
+	limits := plan.limits
 	registry.limits = limits
 	registry.seed = maphash.MakeSeed()
 	registry.hashMask = math.MaxUint64
 	registry.registryID = registryID
-	registry.table = make([]positionSlot, tableSize)
-	registry.groupTable = make([]pendingGroupSlot, groupTableSize)
+	registry.table = make([]positionSlot, plan.tableSize)
+	registry.groupTable = make([]pendingGroupSlot, plan.groupTableSize)
 	registry.entries = make([]entryRecord, limits.MaxOutstandingIdentities)
 	registry.attempts = make([]attemptRecord, limits.MaxOutstandingAttempts)
 	registry.waiters = make([]waiterRecord, limits.MaxWaiters)
-	registry.tenantArena = make([]byte, tenantBytes)
-	registry.completionArena = make([]byte, completionBytes)
+	registry.tenantArena = make([]byte, plan.tenantBytes)
+	registry.completionArena = make([]byte, plan.completionBytes)
 	registry.settlementScratch = make([]byte, completionSlotBytes)
 	registry.settlementWork = &settlementWorkspace{}
 	registry.freeEntry = 0
@@ -459,7 +439,7 @@ func (registry *Registry) settleOwnedAppliedBatchSharded(
 // NewRegistry allocates every retained table, identity byte, completion byte,
 // and waiter wake channel before any proposal can be registered.
 func NewRegistry(limits Limits) (*Registry, error) {
-	completionBytes, tenantBytes, tableSize, groupTableSize, err := validateLimits(limits)
+	plan, err := validateLimits(limits)
 	if err != nil {
 		return nil, err
 	}
@@ -467,53 +447,22 @@ func NewRegistry(limits Limits) (*Registry, error) {
 	if err != nil {
 		return nil, err
 	}
-	shardCount := chooseRegistryShardCount(limits)
-	byPosition := false
-	if shardCount == 1 {
-		if posCount := choosePositionShardCount(limits); posCount > 1 {
-			shardCount = posCount
-			byPosition = true
+	shardCount, byPosition := chooseRegistryShards(limits)
+	var plans [maxRegistryShards]registryPlan
+	if shardCount > 1 {
+		for index := range shardCount {
+			plans[index], err = validateLimits(shardLimitsForIndex(limits, shardCount, index, byPosition))
+			if err != nil {
+				// The full budget is valid even if it cannot be divided.
+				shardCount = 1
+				break
+			}
 		}
 	}
 	if shardCount == 1 {
 		registry := &Registry{}
-		initRegistryState(
-			registry, limits, registryID,
-			completionBytes, tenantBytes, tableSize, groupTableSize,
-		)
+		registry.initState(registryID, plan)
 		return registry, nil
-	}
-	type validatedShardPlan struct {
-		limits     Limits
-		completion int
-		tenant     int
-		table      int
-		groupTable int
-	}
-	var plans [maxRegistryShards]validatedShardPlan
-	for index := 0; index < shardCount; index++ {
-		var sLimits Limits
-		if byPosition {
-			sLimits = positionShardLimitsForIndex(limits, shardCount, index)
-		} else {
-			sLimits = shardLimitsForIndex(limits, shardCount, index)
-		}
-		sComp, sTenant, sTable, sGroupTable, err := validateLimits(sLimits)
-		if err != nil {
-			registry := &Registry{}
-			initRegistryState(
-				registry, limits, registryID,
-				completionBytes, tenantBytes, tableSize, groupTableSize,
-			)
-			return registry, nil
-		}
-		plans[index] = validatedShardPlan{
-			limits:     sLimits,
-			completion: sComp,
-			tenant:     sTenant,
-			table:      sTable,
-			groupTable: sGroupTable,
-		}
 	}
 	registry := &Registry{
 		limits:          limits,
@@ -526,22 +475,12 @@ func NewRegistry(limits Limits) (*Registry, error) {
 		shardByPosition: byPosition,
 	}
 	for index := range registry.shards {
-		plan := plans[index]
-		initRegistryState(
-			&registry.shards[index].registry, plan.limits, registryID,
-			plan.completion, plan.tenant, plan.table, plan.groupTable,
-		)
+		registry.shards[index].registry.initState(registryID, plans[index])
 	}
 	return registry, nil
 }
 
-func validateLimits(limits Limits) (
-	completionBytes int,
-	tenantBytes int,
-	tableSize int,
-	groupTableSize int,
-	err error,
-) {
+func validateLimits(limits Limits) (registryPlan, error) {
 	if limits.MaxGroups <= 0 || limits.MaxGroups > multiraft.AbsoluteMaxGroups ||
 		limits.MaxOutstandingIdentities <= 0 ||
 		limits.MaxOutstandingIdentities > AbsoluteMaxOutstandingIdentities ||
@@ -554,24 +493,28 @@ func validateLimits(limits Limits) (
 		limits.MaxOutstandingAttempts < limits.MaxAttemptsPerIdentity ||
 		limits.MaxRetainedCompletionBytes <= 0 ||
 		limits.MaxRetainedCompletionBytes > AbsoluteMaxRetainedCompletionBytes {
-		return 0, 0, 0, 0, ErrInvalidLimits
+		return registryPlan{}, ErrInvalidLimits
 	}
 	completion64 := int64(limits.MaxOutstandingIdentities) * int64(completionSlotBytes)
 	tenant64 := int64(limits.MaxOutstandingIdentities) * int64(tenantSlotBytes)
 	maxInt := int64(^uint(0) >> 1)
 	if completion64 > limits.MaxRetainedCompletionBytes ||
 		completion64 > maxInt || tenant64 > maxInt {
-		return 0, 0, 0, 0, ErrInvalidLimits
+		return registryPlan{}, ErrInvalidLimits
 	}
-	tableSize = 1
+	tableSize := 1
 	for tableSize < limits.MaxOutstandingIdentities*2 {
 		tableSize <<= 1
 	}
-	groupTableSize = 1
+	groupTableSize := 1
 	for groupTableSize < limits.MaxGroups*2 {
 		groupTableSize <<= 1
 	}
-	return int(completion64), int(tenant64), tableSize, groupTableSize, nil
+	return registryPlan{
+		limits:          limits,
+		completionBytes: int(completion64), tenantBytes: int(tenant64),
+		tableSize: tableSize, groupTableSize: groupTableSize,
+	}, nil
 }
 
 func nextFree(index, count int) uint32 {
@@ -786,6 +729,17 @@ func (registry *Registry) checkOpenForHostLocked() error {
 	return nil
 }
 
+func (registry *Registry) servingSinks() multiraft.ServingSinks {
+	return multiraft.ServingSinks{
+		Settle:          registry.settleOwnedAppliedBatchSharded,
+		Proposals:       registry.settleProposalAdmission,
+		ProposalGroups:  registry.settleProposalGroupTermination,
+		ProposalPending: registry.hasPendingOwnedGroup,
+		ClaimSource:     registry.claimAppliedSource,
+		ReleaseSource:   registry.releaseAppliedSource,
+	}
+}
+
 // NewHost constructs a Host wired to this registry's settlement sink. Every
 // live Host constructed from one Registry must own disjoint GroupKeys. Before a
 // replacement Host admits the same GroupKey, callers must fence ingress,
@@ -800,14 +754,7 @@ func (registry *Registry) NewHost(limits multiraft.Limits) (*multiraft.Host, err
 	if err := registry.checkOpenForHostLocked(); err != nil {
 		return nil, err
 	}
-	return multiraft.NewHostWithServingSinks(limits, multiraft.ServingSinks{
-		Settle:          registry.settleOwnedAppliedBatchSharded,
-		Proposals:       registry.settleProposalAdmission,
-		ProposalGroups:  registry.settleProposalGroupTermination,
-		ProposalPending: registry.hasPendingOwnedGroup,
-		ClaimSource:     registry.claimAppliedSource,
-		ReleaseSource:   registry.releaseAppliedSource,
-	})
+	return multiraft.NewHostWithServingSinks(limits, registry.servingSinks())
 }
 
 // NewExecutionLanes constructs deterministic Host lanes sharing this
@@ -821,12 +768,5 @@ func (registry *Registry) NewExecutionLanes(count int, limits multiraft.Limits) 
 	if err := registry.checkOpenForHostLocked(); err != nil {
 		return nil, err
 	}
-	return multiraft.NewExecutionLanesWithServingSinks(count, limits, multiraft.ServingSinks{
-		Settle:          registry.settleOwnedAppliedBatchSharded,
-		Proposals:       registry.settleProposalAdmission,
-		ProposalGroups:  registry.settleProposalGroupTermination,
-		ProposalPending: registry.hasPendingOwnedGroup,
-		ClaimSource:     registry.claimAppliedSource,
-		ReleaseSource:   registry.releaseAppliedSource,
-	})
+	return multiraft.NewExecutionLanesWithServingSinks(count, limits, registry.servingSinks())
 }

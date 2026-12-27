@@ -325,7 +325,7 @@ func newNode(
 	// InitialState ConfState is not authoritative after later config entries.
 	frozen := &frozenStorage{}
 	recovery := recoveryStorage{
-		StableStore: stable, confState: cloneConfState(pub.ConfState),
+		StableStore: stable, confState: CloneConfState(pub.ConfState),
 		commitFloor: pub.Applied, frozen: frozen,
 	}
 	cfg := NewConfig(id, recovery, pub.Applied)

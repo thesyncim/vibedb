@@ -97,18 +97,17 @@ func validateReadySeriesDescriptors(group uint64, batches []raftmodel.PersistBat
 	return nil
 }
 
-// nodeReadySeriesCount returns one for the ordinary NodeReady form. The
-// private fixed descriptors are used by Submission and PersistReadySeries.
-func nodeReadySeriesCount(item NodeReady) int {
+// batchCount includes the one logical Ready in the ordinary NodeReady form.
+func (item *NodeReady) batchCount() int {
 	if item.seriesCount == 0 {
 		return 1
 	}
 	return int(item.seriesCount)
 }
 
-// nodeReadySeriesBatch accesses one logical descriptor without allocating a
-// temporary slice. Callers must pass an index below nodeReadySeriesCount.
-func nodeReadySeriesBatch(item *NodeReady, index int) *raftmodel.PersistBatch {
+// batchAt borrows a descriptor from item. The caller must check batchCount
+// against MaxReadySeries before iterating an untrusted series.
+func (item *NodeReady) batchAt(index int) *raftmodel.PersistBatch {
 	if item.seriesCount == 0 {
 		return &item.Batch
 	}
@@ -124,7 +123,7 @@ func nodeReadySeriesBatch(item *NodeReady, index int) *raftmodel.PersistBatch {
 // another aggregation must copy its pointers into stable storage first;
 // persistWave does this in seriesEntryArena before preflighting the next item.
 func (s *NodeStore) aggregateReadySeriesInto(item *NodeReady, entryPtrs []*pb.Entry) (raftmodel.PersistBatch, [16]byte, error) {
-	count := nodeReadySeriesCount(*item)
+	count := item.batchCount()
 	if count < 1 || count > MaxReadySeries {
 		return raftmodel.PersistBatch{}, [16]byte{}, ErrBounds
 	}
@@ -137,10 +136,9 @@ func (s *NodeStore) aggregateReadySeriesInto(item *NodeReady, entryPtrs []*pb.En
 			return raftmodel.PersistBatch{}, [16]byte{}, err
 		}
 	}
-	first := nodeReadySeriesBatch(item, 0)
-	result := raftmodel.PersistBatch{NodeIncarnation: first.NodeIncarnation, ReadyID: first.ReadyID}
+	first := item.batchAt(0)
 	if count == 1 {
-		result = *first
+		result := *first
 		var snapshotBytes []byte
 		if !canonicalEmptySnapshot(result.Snapshot) {
 			var err error
@@ -152,31 +150,25 @@ func (s *NodeStore) aggregateReadySeriesInto(item *NodeReady, entryPtrs []*pb.En
 		digest, err := s.readyDigest.digest(result, snapshotBytes)
 		return result, digest, err
 	}
-	if first.ReadyID > math.MaxUint64-uint64(count-1) {
-		return raftmodel.PersistBatch{}, [16]byte{}, ErrBounds
+	// Every multi-Ready item passed validateReadySeriesDescriptors above.
+	// IDs are contiguous, snapshots absent and HardStates monotonic. Fold
+	// the immutable series in order, retaining the last nonempty HardState.
+	result := raftmodel.PersistBatch{
+		NodeIncarnation: first.NodeIncarnation,
+		ReadyID:         item.series[count-1].ReadyID,
 	}
-	result.ReadyID = first.ReadyID + uint64(count-1)
-	result.MustSync = false
 	entryCount := 0
 	var outputFirst, outputLast uint64
-	var previousHard *pb.HardState
 	var digestIDs [MaxReadySeries]uint64
 	var digestValues [MaxReadySeries][16]byte
 	for i := 0; i < count; i++ {
-		batch := nodeReadySeriesBatch(item, i)
+		batch := &item.series[i]
 		digestIDs[i] = batch.ReadyID
 		if batch.MustSync {
 			result.MustSync = true
 		}
 		if !isEmptyHardState(batch.HardState) {
-			if previousHard != nil && (batch.HardState.GetTerm() < previousHard.GetTerm() ||
-				batch.HardState.GetCommit() < previousHard.GetCommit() ||
-				batch.HardState.GetTerm() == previousHard.GetTerm() && previousHard.GetVote() != 0 &&
-					batch.HardState.GetVote() != 0 && batch.HardState.GetVote() != previousHard.GetVote()) {
-				return raftmodel.PersistBatch{}, [16]byte{}, ErrInvalid
-			}
 			result.HardState = batch.HardState
-			previousHard = batch.HardState
 		}
 		// Apply each constituent's entry suffix to the aggregate in the same
 		// order as Raft would apply it. Consecutive appends are concatenated;
@@ -211,28 +203,14 @@ func (s *NodeStore) aggregateReadySeriesInto(item *NodeReady, entryPtrs []*pb.En
 					return raftmodel.PersistBatch{}, [16]byte{}, ErrBounds
 				}
 				entryCount = int(delta)
-				if entryCount < 0 || entryCount > len(entryPtrs) {
-					return raftmodel.PersistBatch{}, [16]byte{}, ErrBounds
-				}
 			}
 			if len(batch.Entries) > len(entryPtrs)-entryCount {
 				return raftmodel.PersistBatch{}, [16]byte{}, ErrBounds
 			}
-			for _, entry := range batch.Entries {
-				entryPtrs[entryCount] = entry
-				entryCount++
-			}
-			if uint64(len(batch.Entries)-1) > math.MaxUint64-firstIndex {
-				return raftmodel.PersistBatch{}, [16]byte{}, ErrBounds
-			}
-			outputLast = firstIndex + uint64(len(batch.Entries)) - 1
+			entryCount += copy(entryPtrs[entryCount:], batch.Entries)
+			outputLast = batch.Entries[len(batch.Entries)-1].GetIndex()
 		}
-		canonical := batch
-		var snapshotBytes []byte
-		if !canonicalEmptySnapshot(canonical.Snapshot) {
-			return raftmodel.PersistBatch{}, [16]byte{}, ErrUnsupportedSnapshot
-		}
-		digest, err := s.readyDigest.digest(*canonical, snapshotBytes)
+		digest, err := s.readyDigest.digest(*batch, nil)
 		if err != nil {
 			return raftmodel.PersistBatch{}, [16]byte{}, err
 		}
@@ -280,12 +258,12 @@ func compositeReadyDigest(ids [MaxReadySeries]uint64, digests [MaxReadySeries][1
 func validateReadySeriesTransitions(
 	state seglog.GroupSummary,
 	metadata seglog.GroupMetadata,
-	batches []raftmodel.PersistBatch,
+	item *NodeReady,
 ) error {
 	last := state.LastIndex
 	hard := metadata.Hard
-	for index := range batches {
-		batch := &batches[index]
+	for index := range item.batchCount() {
+		batch := item.batchAt(index)
 		if len(batch.Entries) != 0 {
 			first := batch.Entries[0].GetIndex()
 			if first <= last {
@@ -343,13 +321,7 @@ func (s *NodeStore) preflightReadyItem(item *NodeReady, entryPtrs []*pb.Entry) (
 	}
 	metadata = s.liveNodeMetadata(item.GroupID, metadata)
 	if canonicalEmptySnapshot(batch.Snapshot) {
-		var single [1]raftmodel.PersistBatch
-		series := item.series[:item.seriesCount]
-		if item.seriesCount == 0 {
-			single[0] = item.Batch
-			series = single[:]
-		}
-		if err := validateReadySeriesTransitions(state, metadata, series); err != nil {
+		if err := validateReadySeriesTransitions(state, metadata, item); err != nil {
 			return raftmodel.PersistBatch{}, seglog.GroupSummary{}, [16]byte{}, false, err
 		}
 	}
@@ -361,10 +333,7 @@ func (s *NodeStore) preflightReadyItem(item *NodeReady, entryPtrs []*pb.Entry) (
 		// this deterministic failure is reported.
 		return raftmodel.PersistBatch{}, seglog.GroupSummary{}, [16]byte{}, false, ErrInvalid
 	}
-	firstID := batch.ReadyID
-	if item.seriesCount != 0 {
-		firstID = item.series[0].ReadyID
-	}
+	firstID := item.batchAt(0).ReadyID
 	if state.ReadyID == math.MaxUint64 || firstID != state.ReadyID+1 {
 		return raftmodel.PersistBatch{}, seglog.GroupSummary{}, [16]byte{}, false, ErrInvalid
 	}
@@ -410,7 +379,7 @@ func (s *NodeStore) persistWaveLocked(ready []NodeReady, sequenced bool, superse
 		return ErrInvalid
 	}
 	for i := range ready {
-		if nodeReadySeriesCount(ready[i]) > MaxReadySeries {
+		if ready[i].batchCount() > MaxReadySeries {
 			return ErrBounds
 		}
 		_, registered := s.descriptorForLogKey(ready[i].GroupID)
@@ -490,7 +459,7 @@ func (s *NodeStore) persistWaveLocked(ready []NodeReady, sequenced bool, superse
 	overflowCount := 0
 	if len(s.commitHints) != 0 {
 		for i := range ready {
-			last := nodeReadySeriesBatch(&ready[i], nodeReadySeriesCount(ready[i])-1)
+			last := ready[i].batchAt(ready[i].batchCount() - 1)
 			if last.ReadyID == states[i].ReadyID {
 				continue
 			} // exact retries never flush a pending span
@@ -498,7 +467,7 @@ func (s *NodeStore) persistWaveLocked(ready []NodeReady, sequenced bool, superse
 				durable, _ := s.engine.Summary(ready[i].GroupID)
 				cachedDurable[i] = durable
 				hasDurable[i] = true
-				if hint.readyID-durable.ReadyID+uint64(nodeReadySeriesCount(ready[i])) > seglog.MaximumReadySpan {
+				if hint.readyID-durable.ReadyID+uint64(ready[i].batchCount()) > seglog.MaximumReadySpan {
 					overflowGroups[overflowCount] = ready[i].GroupID
 					overflowCount++
 				}
@@ -746,13 +715,11 @@ func (s *NodeStore) packWaveExtents(id seglog.WaveID, batches int) error {
 
 func nodeWaveID(ready []NodeReady) seglog.WaveID {
 	var canonical [MaxPersistGroupBatches * 24]byte
-	for i, item := range ready {
+	for i := range ready {
+		item := &ready[i]
 		word := canonical[i*24 : i*24+24]
 		binary.LittleEndian.PutUint64(word[0:8], item.GroupID)
-		batch := item.Batch
-		if item.seriesCount != 0 {
-			batch = item.series[item.seriesCount-1]
-		}
+		batch := item.batchAt(item.batchCount() - 1)
 		binary.LittleEndian.PutUint64(word[8:16], batch.NodeIncarnation)
 		binary.LittleEndian.PutUint64(word[16:24], batch.ReadyID)
 	}
