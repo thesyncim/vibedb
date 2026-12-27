@@ -5,6 +5,16 @@ import (
 	"io"
 )
 
+// BlockIO abstracts random-access durable storage so Replay executes identically
+// against real os.File instances and simulated crash-recovery disks.
+type BlockIO interface {
+	WriteAt(p []byte, off int64) (int, error)
+	ReadAt(p []byte, off int64) (int, error)
+	Sync() error
+	Size() (int64, error)
+	Truncate(size int64) error
+}
+
 // ReplayResult summarizes deterministic atomic-prefix crash recovery.
 type ReplayResult struct {
 	LastValidLSN    uint32
