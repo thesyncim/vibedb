@@ -1095,11 +1095,16 @@ func (s *stmt) queryRowsCandidates(
 			return s.queryPartitionedJoinRowsLocked(ctx, args)
 		}
 		hasColumnarDep := false
-		var depKeyMeta map[string]joinTableKeyMeta
+		var depKeyMetaBuf [8]joinTableKeyMeta
+		var depKeyMeta []joinTableKeyMeta
 		collectJoinMeta := !s.usesDirectDurableCatalog() && s.tree != nil &&
 			s.tree.Kind == sqlast.KindSelect && s.tree.Select != nil && s.tree.Select.Where != nil
 		if collectJoinMeta {
-			depKeyMeta = make(map[string]joinTableKeyMeta, len(s.dependencies))
+			if len(s.dependencies) <= len(depKeyMetaBuf) {
+				depKeyMeta = depKeyMetaBuf[:0]
+			} else {
+				depKeyMeta = make([]joinTableKeyMeta, 0, len(s.dependencies))
+			}
 		}
 		for _, dep := range s.dependencies {
 			dt, ok := s.conn.db.tables[dep.name]
@@ -1110,12 +1115,15 @@ func (s *stmt) queryRowsCandidates(
 				hasColumnarDep = true
 			}
 			if collectJoinMeta {
-				km := joinTableKeyMeta{columnar: dt.isColumnar(), primaryKey: dt.rowKeyPath()}
+				km := joinTableKeyMeta{table: dep.name, columnar: dt.isColumnar(), primaryKey: dt.rowKeyPath()}
 				if limits, lerr := tableMutationLimits(dt); lerr == nil {
 					km.maxKeyBytes = limits.MaxKeyBytes
 				}
-				depKeyMeta[dep.name] = km
+				depKeyMeta = append(depKeyMeta, km)
 			}
+		}
+		if collectJoinMeta {
+			sortJoinTableKeyMeta(depKeyMeta)
 		}
 		if s.usesDirectDurableCatalog() && !hasColumnarDep {
 			s.conn.prepareJoinIndexSourceMetaLocked(s.dependencies)
