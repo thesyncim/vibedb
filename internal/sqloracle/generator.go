@@ -784,8 +784,17 @@ func (g *Generator) wrapScalarExpr(r colRef) string {
 		return fmt.Sprintf("NULLIF(%s, %s)", r.expr, g.randomLiteral(r.typ, false))
 	case 4:
 		switch r.typ {
-		case ColInteger, ColNumeric:
-			// Safe small-constant arithmetic that cannot overflow int64 even on MinInt32/MaxInt32.
+		case ColInteger:
+			// Promote to BIGINT so small-constant arithmetic cannot overflow int4 on MinInt32/MaxInt32.
+			switch g.rng.IntN(3) {
+			case 0:
+				return fmt.Sprintf("CAST(%s AS BIGINT) + %d", r.expr, g.rng.IntN(5)+1)
+			case 1:
+				return fmt.Sprintf("CAST(%s AS BIGINT) - %d", r.expr, g.rng.IntN(5)+1)
+			default:
+				return fmt.Sprintf("CAST(%s AS BIGINT) * 2", r.expr)
+			}
+		case ColNumeric:
 			switch g.rng.IntN(3) {
 			case 0:
 				return fmt.Sprintf("%s + %d", r.expr, g.rng.IntN(5)+1)

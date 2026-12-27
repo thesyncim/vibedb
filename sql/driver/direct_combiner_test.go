@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -653,7 +654,7 @@ func BenchmarkDirectCombiner(b *testing.B) {
 			b.Fatalf("SetDefaultWALSyncMethod(%s): %v", mode.name, err)
 		}
 		for _, pipe := range []int{1, 16} {
-			b.Run(mode.name+"/update/pipe="+benchItoa(pipe), func(b *testing.B) {
+			b.Run(mode.name+"/update/pipe="+strconv.Itoa(pipe), func(b *testing.B) {
 				ctx := context.Background()
 				path := filepath.Join(b.TempDir(), "dc.db")
 				db, err := Open(path)
@@ -743,7 +744,7 @@ func BenchmarkDirectCombiner(b *testing.B) {
 				}
 			})
 
-			b.Run(mode.name+"/insert/pipe="+benchItoa(pipe), func(b *testing.B) {
+			b.Run(mode.name+"/insert/pipe="+strconv.Itoa(pipe), func(b *testing.B) {
 				ctx := context.Background()
 				path := filepath.Join(b.TempDir(), "dc.db")
 				db, err := Open(path)
