@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
 func TestShapeScan(t *testing.T) {
@@ -374,6 +376,45 @@ func TestWritesShareAPlan(t *testing.T) {
 		}
 		if s.shaped(fmt.Sprintf(query, 7)) == nil {
 			t.Errorf("%s has no shared plan", query)
+		}
+	}
+}
+
+// Memory sessions do not pin catalog layouts, so planShape must not
+// speculatively prepare parameterized variants and abort an active or
+// implicit transaction with SQLSTATE 25P02.
+func TestMemorySessionRepeatedQuotedWritesDoNotFailTx(t *testing.T) {
+	srv, err := NewServerWithBackend(
+		NewSessionBackend(func(context.Context, SessionIdentity) (*sqldriver.Session, error) {
+			return sqldriver.NewMemorySession(), nil
+		}),
+		Options{Auth: Trust()},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, conn := newFusedTestSession(t, srv, true)
+	run := func(query string) string {
+		return string(runSessionBytes(t, s, conn, appendPGMsg(nil, msgQuery, append([]byte(query), 0))))
+	}
+	for _, q := range []string{
+		`CREATE TABLE t (id INTEGER PRIMARY KEY, i INTEGER, m INTEGER)`,
+		`CREATE TABLE o (id INTEGER PRIMARY KEY, n INTEGER, note TEXT)`,
+		`CREATE TABLE r (id INTEGER PRIMARY KEY, n INTEGER)`,
+		`INSERT INTO t (id, i, m) VALUES (1, 5, 0), (2, 42, 0)`,
+		`INSERT INTO r (id, n) VALUES (2, 42), (3, 5), (9, 7)`,
+		`INSERT INTO o (id, n, note) VALUES (1, 5, 'a'), (2, 42, 'b'), (3, 7, 'c'), (4, NULL, 'd'), (5, 9, 'e')`,
+		`UPDATE t SET m = 1 WHERE i < '6'`,
+		`BEGIN`,
+		`UPDATE t SET m = 1 WHERE i < '6'`,
+		`ROLLBACK`,
+		`BEGIN`,
+		`DELETE FROM o WHERE id IN (SELECT id FROM r WHERE n > '9')`,
+		`ROLLBACK`,
+		`DELETE FROM o WHERE id IN (SELECT id FROM r WHERE n > '9')`,
+	} {
+		if out := run(q); strings.Contains(out, "25P02") || strings.Contains(out, "SERROR") {
+			t.Fatalf("%s => %q", q, out)
 		}
 	}
 }

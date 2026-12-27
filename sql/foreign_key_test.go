@@ -160,3 +160,20 @@ func TestForeignKeyColumnConstraintNameDoesNotLeak(t *testing.T) {
 		t.Fatalf("FK name = %q, want empty (should not inherit NOT NULL constraint name)", got)
 	}
 }
+
+func TestCompositePrimaryKeyDoesNotAliasForeignKeyOnParserReuse(t *testing.T) {
+	var p Parser
+	var stmt Statement
+	if err := p.ParseStatement(&stmt, `CREATE TABLE fk_pair_parent (a INTEGER, b INTEGER, PRIMARY KEY (a, b))`); err != nil {
+		t.Fatalf("parse parent: %v", err)
+	}
+	if err := p.ParseStatement(&stmt, `CREATE TABLE fk_pair_child (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, FOREIGN KEY (a, b) REFERENCES fk_pair_parent (a, b))`); err != nil {
+		t.Fatalf("parse child: %v", err)
+	}
+	if len(stmt.CreateTable.PrimaryKey) != 1 || stmt.CreateTable.PrimaryKey[0].Spec() != "id" {
+		t.Fatalf("child primary key = %+v, want [id]", stmt.CreateTable.PrimaryKey)
+	}
+	if len(stmt.CreateTable.Columns) != 3 || stmt.CreateTable.Columns[1].Required {
+		t.Fatalf("child column a mutated by FK parsing: %+v", stmt.CreateTable.Columns)
+	}
+}
