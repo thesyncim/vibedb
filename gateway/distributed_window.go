@@ -198,7 +198,6 @@ type WindowExecScratch struct {
 	places      []uint32
 	counts      []int32
 	starts      []int32
-	posBuf      []int32
 	posInts     []int
 	encTmp      colwire.Rows
 	encBuf      []byte
@@ -208,8 +207,6 @@ type WindowExecScratch struct {
 	dec         exchange.BlockDecoder
 	decTmp      colwire.Rows
 	ownArena    aggCellArena
-	alignedRows []colwire.Rows
-	keyHashes   []uint64
 	keyTmp      []byte
 
 	// Fast-path flags for single int64 partition + order keys.

@@ -360,7 +360,6 @@ func (s *ReplicatedShardParticipantStore) ReleaseRowLocks(
 		return s.releaseOwnerLocks(releaseCtx, snap, groupID, ownerID)
 	}
 
-	g = s.getOrCreateGroup(groupID)
 	for start := 0; start < len(keys); start += shardservice.MaxReplicatedRowLockKeys {
 		end := min(start+shardservice.MaxReplicatedRowLockKeys, len(keys))
 		chunk := keys[start:end]

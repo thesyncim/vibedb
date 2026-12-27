@@ -396,6 +396,3 @@ func (s *postgresSession) commitShadowViews(st *sessionDDLState) (replaced bool,
 	}
 	return replaced, nil
 }
-
-// Unused import guards.
-var _ = errors.Is

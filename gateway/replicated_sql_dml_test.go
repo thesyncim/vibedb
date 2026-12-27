@@ -609,42 +609,6 @@ func (c *rf3DMLCluster) seedAccount(ctx context.Context, id, tier, email string,
 	}
 }
 
-func (c *rf3DMLCluster) globalIndexCount(dist distribution.DistributionName, shard distribution.ShardID, rel replication.RelationID) int {
-	c.t.Helper()
-	route, ok := c.snapshot.ResolveReplicatedRoute(dist, shard, nil)
-	if !ok {
-		c.t.Fatalf("missing route %s/%s", dist, shard)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return len(c.kv[route.Group][rel])
-}
-
-func (c *rf3DMLCluster) hasGlobalIndexKey(table, indexName string, dist distribution.DistributionName, shard distribution.ShardID, rel replication.RelationID, email, id string) bool {
-	c.t.Helper()
-	route, ok := c.snapshot.ResolveReplicatedRoute(dist, shard, nil)
-	if !ok {
-		c.t.Fatalf("missing route %s/%s", dist, shard)
-	}
-	prog, err := c.snapshot.compileGlobalIndex(table, indexName, false)
-	if err != nil {
-		c.t.Fatalf("compileGlobalIndex %s.%s: %v", table, indexName, err)
-	}
-	var ws GlobalIndexWorkspace
-	idxRoute, err := prog.RouteScalars(
-		[]distribution.Scalar{distribution.NewString(email)},
-		[]distribution.Scalar{distribution.NewString(id)},
-		&ws,
-	)
-	if err != nil {
-		c.t.Fatalf("RouteScalars %s/%s: %v", email, id, err)
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, exists := c.kv[route.Group][rel][string(idxRoute.EntryKey)]
-	return exists
-}
-
 func rf3TestAuthContext(t testing.TB) context.Context {
 	t.Helper()
 	ctx, err := serviceauthz.WithAuthority(t.Context(), serviceauthz.Authority{

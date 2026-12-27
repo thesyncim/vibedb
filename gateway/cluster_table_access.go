@@ -82,10 +82,9 @@ type clusterGetGroup struct {
 }
 
 type clusterScan struct {
-	batch     tableaccess.RowBatch
-	batchRows int
-	push      *tableaccess.Pushdown
-	eval      tableaccess.PushEval
+	batch tableaccess.RowBatch
+	push  *tableaccess.Pushdown
+	eval  tableaccess.PushEval
 }
 
 var (

@@ -289,17 +289,20 @@ func (e *Executor) routeContextCached(
 
 	var physical *queryplanner.Plan
 	var planning queryplanner.OptimizerStatistics
-	maxAggregateBytes := p.withDefaults().MaxAggregateBytes
+	effProfile := p.withDefaults()
+	maxAggregateBytes := effProfile.MaxAggregateBytes
+	maxWorkerAggregateBytes := effProfile.MaxWorkerAggregateBytes
 	// For a nonaggregate, nongrouped shape, memory admission depends on the
 	// exact target partition estimates, target count, and effective aggregate
-	// memory cap. Bound predicates and LIMIT/OFFSET can change rows, CPU, and
+	// memory caps. Bound predicates and LIMIT/OFFSET can change rows, CPU, and
 	// network work without changing that admission decision, so this cache
-	// reuses only after the generation, route kind, exact targets, and cap all
+	// reuses only after the generation, route kind, exact targets, and caps all
 	// match. Aggregate and grouped shapes remain per-query because their memory
 	// admission also depends on grouping state.
 	cacheable := cache != nil && len(bound.aggregates) == 0 && len(bound.groupKeys) == 0
 	if cacheable && cache.generation == snap.Generation() && cache.statsEpoch == snap.StatsEpoch() && cache.physical != nil &&
 		cache.routeKind == route.Kind && cache.maxAggregateBytes == maxAggregateBytes &&
+		cache.maxWorkerAggregateBytes == maxWorkerAggregateBytes &&
 		slices.Equal(cache.targets, route.Targets) {
 		physical, planning = cache.physical, cache.planning
 	} else {
@@ -312,6 +315,7 @@ func (e *Executor) routeContextCached(
 			cache.routeKind = route.Kind
 			cache.targets = slices.Clone(route.Targets)
 			cache.maxAggregateBytes = maxAggregateBytes
+			cache.maxWorkerAggregateBytes = maxWorkerAggregateBytes
 			cache.physical = physical
 			cache.planning = planning
 		}

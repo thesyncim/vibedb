@@ -3,7 +3,6 @@ package gateway
 import (
 	"bytes"
 	"fmt"
-	"math/rand"
 	"net"
 	"strings"
 	"testing"
@@ -14,41 +13,6 @@ import (
 	"github.com/thesyncim/vibedb/pgwire"
 	"github.com/thesyncim/vibedb/shardservice"
 )
-
-const liveCSB2EventsDDL = `CREATE TABLE events (
-	id BIGINT PRIMARY KEY,
-	tenant TEXT,
-	email TEXT,
-	url TEXT,
-	price NUMERIC(12,2),
-	note TEXT
-)`
-
-func liveCSB2SeedEvents(t *testing.T, sess sqlDiagnosticWireSession, n int) {
-	t.Helper()
-	rng := rand.New(rand.NewSource(771))
-	tenants := []string{"acme", "globex", "initech", "umbrella", "stark", "wayne", "soylent", "oscorp", "cyberdyne", "hooli"}
-	for base := 0; base < n; base += 64 {
-		end := min(base+64, n)
-		var b strings.Builder
-		b.WriteString("INSERT INTO events(id,tenant,email,url,price,note) VALUES ")
-		for i := base; i < end; i++ {
-			if i > base {
-				b.WriteByte(',')
-			}
-			ten := tenants[i%len(tenants)]
-			email := fmt.Sprintf("user-%05d.%s@mail.enterprise.example.com", i, ten)
-			url := fmt.Sprintf("https://cdn.enterprise.example.com/api/v2/orgs/%s/projects/alpha/events/%06d?mode=live", ten, i)
-			cents := int64(100 + rng.Intn(99900))
-			note := "NULL"
-			if i%4 == 0 {
-				note = fmt.Sprintf("'note-%s-%04d'", ten, i)
-			}
-			fmt.Fprintf(&b, "(%d,'%s','%s','%s',%d.%02d,%s)", i+1, ten, email, url, cents/100, cents%100, note)
-		}
-		wireRequireOK(t, wireQueryWithTimeout(t, sess, b.String(), 30*time.Second), 'I')
-	}
-}
 
 func TestLiveRF3AdaptiveCSB2Tunnel(t *testing.T) {
 	c := newLiveRF3AlterCluster(t, "CREATE TABLE items (id BIGINT PRIMARY KEY, v BIGINT)", liveCWPTOrdersDDL)

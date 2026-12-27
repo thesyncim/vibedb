@@ -73,6 +73,7 @@ func (e executorPlanEntry) matchesPublished(generation, statsEpoch uint64, cache
 		e.statsEpoch == statsEpoch &&
 		e.routeKind == cache.routeKind &&
 		e.maxAggregateBytes == cache.maxAggregateBytes &&
+		e.maxWorkerAggregateBytes == cache.maxWorkerAggregateBytes &&
 		e.physical == cache.physical &&
 		slices.Equal(e.targets, cache.targets)
 }
@@ -293,16 +294,17 @@ func (e *Executor) publishPhysical(
 	// message buffer that must never outlive the request.
 	key := strings.Clone(sqlText)
 	entry := executorPlanEntry{
-		generation:        generation,
-		statsEpoch:        statsEpoch,
-		routeKind:         cache.routeKind,
-		targets:           slices.Clone(cache.targets),
-		maxAggregateBytes: cache.maxAggregateBytes,
-		groupLocal:        bound.groupLocal,
-		hasAggregates:     hasAggs,
-		statDigest:        statDigest,
-		physical:          cache.physical,
-		planning:          cache.planning,
+		generation:              generation,
+		statsEpoch:              statsEpoch,
+		routeKind:               cache.routeKind,
+		targets:                 slices.Clone(cache.targets),
+		maxAggregateBytes:       cache.maxAggregateBytes,
+		maxWorkerAggregateBytes: cache.maxWorkerAggregateBytes,
+		groupLocal:              bound.groupLocal,
+		hasAggregates:           hasAggs,
+		statDigest:              statDigest,
+		physical:                cache.physical,
+		planning:                cache.planning,
 	}
 	newSlot := &executorPlanSlot{
 		hash:  hash,

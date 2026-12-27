@@ -602,11 +602,6 @@ func (s *DistributedTxSession) batchReadAndStageUpdates(
 	return nil
 }
 
-type stagedRowUpdate struct {
-	row    distributedCandidateRow
-	newDoc []byte
-}
-
 // globalIndexUpdates maintains global index entries in two phases: release
 // deletes each changed or nulled old entry, and claim checks uniqueness and
 // writes the new entries. UPDATE runs both for each row in key order, as

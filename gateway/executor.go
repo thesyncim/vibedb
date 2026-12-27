@@ -323,14 +323,15 @@ type Explanation struct {
 // targets, and effective optimizer memory cap for which the physical tree was
 // selected.
 type preparedQueryExecution struct {
-	generation        uint64
-	statsEpoch        uint64
-	prepared          *PreparedPlan
-	routeKind         distribution.RouteKind
-	targets           []distribution.Target
-	maxAggregateBytes uint64
-	physical          *queryplanner.Plan
-	planning          queryplanner.OptimizerStatistics
+	generation              uint64
+	statsEpoch              uint64
+	prepared                *PreparedPlan
+	routeKind               distribution.RouteKind
+	targets                 []distribution.Target
+	maxAggregateBytes       uint64
+	maxWorkerAggregateBytes uint64
+	physical                *queryplanner.Plan
+	planning                queryplanner.OptimizerStatistics
 }
 
 // Query routes and dispatches q, retrying against a refreshed generation when a
@@ -548,6 +549,7 @@ func (e *Executor) queryWithProfileValidation(
 				cache.routeKind = entry.routeKind
 				cache.targets = entry.targets
 				cache.maxAggregateBytes = entry.maxAggregateBytes
+				cache.maxWorkerAggregateBytes = entry.maxWorkerAggregateBytes
 				cache.physical = entry.physical
 				cache.planning = entry.planning
 			}

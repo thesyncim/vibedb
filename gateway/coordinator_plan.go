@@ -101,7 +101,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 	// (e.g. a.k = 'x' AND b.k = 'y' AND a.k = b.k => empty result, 0 shards).
 	if coordinatorEquivContradictory(prepared.statement.Select, args) {
 		for _, table := range tables {
-			if c, ok := constraints[table]; ok {
+			if c, ok := constraints.get(table); ok {
 				for i := range c {
 					c[i] = distribution.EmptyDomain()
 				}
@@ -246,7 +246,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 			if bindErr != nil {
 				return nil, bindErr
 			}
-			bound.constraints = constraints[tables[index]]
+			bound.constraints, _ = constraints.get(tables[index])
 			routed, routeErr := e.routeContext(ctx, snap, &scan, bound, profile)
 			if routeErr != nil {
 				return nil, routeErr

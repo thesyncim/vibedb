@@ -214,13 +214,25 @@ func (h *CatalogHolder) UpdateTableStatistics(
 	updates []TableStatistics,
 	partialColumns map[string]bool,
 ) error {
-	return h.updateTableStatisticsPartial(updates, "", partialColumns)
+	var partialSet *bytemap.Set
+	if len(partialColumns) > 0 {
+		set := bytemap.NewSet(len(partialColumns))
+		for table, partial := range partialColumns {
+			if partial {
+				set.AddString(table)
+			}
+		}
+		if set.Len() > 0 {
+			partialSet = set
+		}
+	}
+	return h.updateTableStatisticsPartial(updates, "", partialSet)
 }
 
 func (h *CatalogHolder) updateTableStatisticsPartial(
 	updates []TableStatistics,
 	partialTable string,
-	partialColumns map[string]bool,
+	partialColumns *bytemap.Set,
 ) error {
 	if h == nil {
 		return ErrNoCatalog
@@ -257,7 +269,7 @@ func (h *CatalogHolder) updateTableStatisticsPartial(
 		if _, _, _, placed := cur.plannerTableFor(upd.Table); !placed {
 			continue
 		}
-		if (partialTable != "" && upd.Table == partialTable) || (partialColumns != nil && partialColumns[upd.Table]) {
+		if (partialTable != "" && upd.Table == partialTable) || (partialColumns != nil && partialColumns.HasString(upd.Table)) {
 			if idx, exists := byTableIdx.GetString(upd.Table); exists {
 				upd = mergePartialTableStatistics(byTable[idx], upd)
 			}

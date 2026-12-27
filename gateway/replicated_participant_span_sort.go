@@ -189,9 +189,6 @@ func (s *spanRowSorter) forEach(fn func(spanRowRecord) error) error {
 	return nil
 }
 
-// spilled reports whether any run left the heap.
-func (s *spanRowSorter) spilled() bool { return len(s.runs) != 0 }
-
 func (s *spanRowSorter) close() error {
 	if s.file == nil {
 		return nil
