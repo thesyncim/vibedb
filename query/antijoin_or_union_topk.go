@@ -174,10 +174,6 @@ func (sc *AntiJoinScratch) insertUnscopedKey(mask uint64, epoch uint32, key int6
 	sc.insertUnscopedKeyHash(mask, epoch, antiJoinHash64(uint64(key)), key)
 }
 
-func (sc *AntiJoinScratch) containsUnscopedKey(mask uint64, epoch uint32, key int64) bool {
-	return sc.containsUnscopedKeyHash(mask, epoch, antiJoinHash64(uint64(key)), key)
-}
-
 func (sc *AntiJoinScratch) ensureSlots(need int) uint64 {
 	size := antiJoinNextPow2(need * 2)
 	if len(sc.slots) < size {
@@ -940,14 +936,6 @@ func (sc *OrUnionTopKScratch) hasMemberHash(mask uint64, epoch uint32, h uint64,
 		}
 		idx = (idx + 1) & mask
 	}
-}
-
-func (sc *OrUnionTopKScratch) insertMember(mask uint64, epoch uint32, eid int64) {
-	sc.insertMemberHash(mask, epoch, antiJoinHash64(uint64(eid)), eid)
-}
-
-func (sc *OrUnionTopKScratch) hasMember(mask uint64, epoch uint32, eid int64) bool {
-	return sc.hasMemberHash(mask, epoch, antiJoinHash64(uint64(eid)), eid)
 }
 
 // greatestTS computes SQL GREATEST(last_event_at, created_at):

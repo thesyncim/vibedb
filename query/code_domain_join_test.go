@@ -300,7 +300,7 @@ func TestCodeDomainJoinZeroAllocsWarm(t *testing.T) {
 	if err = DictJoinGroupBySumCount(&bCol, &pCol, pMeas, nil, &cm, &sc); err != nil {
 		t.Fatal(err)
 	}
-	if pairBuf, err = DictInnerJoinPairsInto(pairBuf, &bCol, &pCol, &cm, &sc); err != nil {
+	if _, err = DictInnerJoinPairsInto(pairBuf, &bCol, &pCol, &cm, &sc); err != nil {
 		t.Fatal(err)
 	}
 

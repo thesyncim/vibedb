@@ -111,7 +111,7 @@ func (e *windowExecutor) tryRadixSortRows(
 		src, dst, inOrder = radixPassUint64(src, dst, inOrder, partKeys, partOrDiff, hist)
 		if partHasN {
 			// compareSpoolCells orders kindNull strictly before kindNumber (NULLS FIRST).
-			src, dst, inOrder = radixPassNull(src, dst, inOrder, partNull, true)
+			src, _, inOrder = radixPassNull(src, dst, inOrder, partNull, true)
 		}
 	}
 

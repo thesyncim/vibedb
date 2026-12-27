@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
@@ -1402,17 +1401,6 @@ type oocAggHT struct {
 
 const oocAggSlotBytes = 48
 
-func newOOCAggHT(capHint int) oocAggHT {
-	sz := 32
-	for sz < capHint*2 {
-		sz <<= 1
-	}
-	return oocAggHT{
-		slots: make([]oocAggSlot, sz),
-		mask:  uint64(sz - 1),
-	}
-}
-
 func (ht *oocAggHT) merge(key, cnt, sum, minV, maxV int64, level int) bool {
 	if (ht.count+1)*10 >= len(ht.slots)*7 {
 		return false // full -> caller must grow or spill
@@ -2565,5 +2553,3 @@ func OOCRemainingTempFiles(dir string) (int, error) {
 	}
 	return count, nil
 }
-
-var _ = fmt.Sprintf

@@ -57,8 +57,6 @@ type inljLeftPKHeapEntry struct {
 }
 
 type inljLeftPKPlan struct {
-	valid bool
-
 	aOpIdx int
 	bOpIdx int
 	cOpIdx int

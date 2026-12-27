@@ -90,8 +90,6 @@ var fileBP128Pool = sync.Pool{
 
 type fileBP128Term struct {
 	hash uint64
-	idf  float64
-	tf   uint32
 }
 
 type fileBP128Scratch struct {

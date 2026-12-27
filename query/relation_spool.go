@@ -153,9 +153,6 @@ type spoolColumn struct {
 	owner *relationSpool
 }
 
-func (c spoolColumn) len() int { return len(c.cells) }
-func (c spoolColumn) cap() int { return cap(c.cells) }
-
 func (s *relationSpool) colOwner(col int) *relationSpool {
 	if o := s.columns[col].owner; o != nil {
 		return o
@@ -1049,11 +1046,6 @@ func (s *relationSpool) reserveInitialSlab(hint int) {
 		s.dataCap += hint - oldCap
 		s.activeSlab = 0
 	}
-}
-
-func (s *relationSpool) allocGrowHint(need, initialHint int, maxBudgetExtra int64) []byte {
-	_, _, dst := s.allocGrowHintSpan(need, initialHint, maxBudgetExtra)
-	return dst
 }
 
 func (s *relationSpool) allocGrowSpan(need int, frame *statementFrame) (slabID, off uint32, dst []byte) {

@@ -8,7 +8,6 @@ import "math"
 type UniversalVecVM struct {
 	Regs     []UVecReg
 	OutArena []byte
-	tmpLower []byte
 }
 
 func (vm *UniversalVecVM) ensureRegs(n int) {

@@ -99,7 +99,6 @@ type CompressedExecScratch struct {
 	codeMap     columnbatch.EncodedDictCodeMap
 	joinPairs   []columnbatch.JoinPair
 	timeBuckets []columnbatch.TimeBucketCount
-	dictAggs    []columnbatch.DictGroupAgg
 	decodeBatch *columnbatch.Batch
 	projCols    []int
 	residual    []CompressedPredicate

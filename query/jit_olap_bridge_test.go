@@ -11,25 +11,24 @@ import (
 )
 
 type starJITFixture struct {
-	factRows    int
-	factRegion  []uint32
-	factCat     []uint32
-	factChan    []uint32
-	factProd    []uint32
-	dimRegion   []uint32
-	dimCat      []uint32
-	dimChan     []uint32
-	dimProd     []uint32
-	regBase     []uint64
-	catBase     []uint64
-	chanBase    []uint64
-	prodBase    []uint64
-	cols        [exprjit.MaxCols][]int64
-	nulls       [exprjit.MaxCols][]uint64
-	survMask    []uint64
-	survCount   int
-	tree        *pipe.JoinTree
-	allSurvTree *pipe.JoinTree
+	factRows   int
+	factRegion []uint32
+	factCat    []uint32
+	factChan   []uint32
+	factProd   []uint32
+	dimRegion  []uint32
+	dimCat     []uint32
+	dimChan    []uint32
+	dimProd    []uint32
+	regBase    []uint64
+	catBase    []uint64
+	chanBase   []uint64
+	prodBase   []uint64
+	cols       [exprjit.MaxCols][]int64
+	nulls      [exprjit.MaxCols][]uint64
+	survMask   []uint64
+	survCount  int
+	tree       *pipe.JoinTree
 }
 
 func buildStarJITFixture(factRows int, withNulls bool, allSurvive bool) *starJITFixture {

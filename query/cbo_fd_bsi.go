@@ -733,11 +733,10 @@ type SOTACBOScratch struct {
 	vFD      storeio.RoaringView
 	vAct     storeio.RoaringView
 
-	bmPtrs   [sotaMaxBMSlots]*storeio.RoaringView
-	bmOrder  [sotaMaxBMSlots]int
-	colIdx   [sotaMaxBMSlots]int
-	predUsed [sotaMaxBMSlots]bool
-	inSort   [8]int64
+	bmPtrs  [sotaMaxBMSlots]*storeio.RoaringView
+	bmOrder [sotaMaxBMSlots]int
+	colIdx  [sotaMaxBMSlots]int
+	inSort  [8]int64
 
 	// Zero-CRC32C L1-resident chunk-word scratch (8 KiB each) for < 1 us BSI1/VRP1 PopCount(AND).
 	curWords   [1024]uint64

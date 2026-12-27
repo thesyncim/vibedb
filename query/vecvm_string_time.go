@@ -195,19 +195,6 @@ func uvecLowerASCIIFixed(src, dst []byte) {
 	}
 }
 
-// uvecLowerASCIIInto lowercases ASCII 'A'..'Z' in src into dst using 8-byte
-// borrow-free SWAR while passing every non-ASCII/UTF-8 byte (>= 0x80) verbatim.
-func uvecLowerASCIIInto(src, dst []byte) []byte {
-	n := len(src)
-	if cap(dst) < n {
-		dst = make([]byte, n)
-	} else {
-		dst = dst[:n]
-	}
-	uvecLowerASCIIFixed(src, dst)
-	return dst
-}
-
 // uvecIndexSWAR finds the first occurrence of needle in haystack using an 8-byte
 // SWAR broadcast scan on needle[0]. Zero unsafe, zero allocations.
 func uvecIndexSWAR(haystack, needle []byte) int {
