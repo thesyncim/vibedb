@@ -523,7 +523,6 @@ func (p *Parser) parseUnnestTableRef(ref TableRef, pos int) (TableRef, error) {
 	return p.buildDerivedValuesTableRef(ref, alias, colNames, rows, pos), nil
 }
 
-// atArrayConstructor reports whether the next tokens are ARRAY '['.
 // unnestArgsAreLiteralArrays reports whether every UNNEST argument ahead is an
 // ARRAY[...] of literals, NULLs, and placeholders. That form lowers to a
 // VALUES relation; anything else is a general array expression.
@@ -568,14 +567,6 @@ func (p *Parser) atFunctionCall() bool {
 	}
 	peek := p.lx
 	return peek.next().kind == tokLParen
-}
-
-func (p *Parser) atArrayConstructor() bool {
-	if p.tok.kind != tokIdent || !tokenTextEqual(p.tok, "ARRAY") {
-		return false
-	}
-	peek := p.lx
-	return peek.next().kind == tokLBracket
 }
 
 // parseUnnestFunctionRef parses FROM unnest(expr [, ...]) [WITH ORDINALITY]

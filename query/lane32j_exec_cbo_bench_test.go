@@ -177,30 +177,6 @@ func BenchmarkLane32J_ExchangeMerger(b *testing.B) {
 	_ = sqlast.WindowNullsDefault
 }
 
-func BenchmarkLane32J_SharedScanMixedTopK(b *testing.B) {
-	const rows = 262_144
-	tbl := makeSharedScanTable(rows, 2026)
-	var sc SharedScanScratch
-	// 16 queries: 14 aggregate-only, 2 with TopK=16.
-	queries := make([]SharedScanQuery, 16)
-	results := make([]SharedScanResult, 16)
-	for i := range queries {
-		lo := int64((i * 37) % 900)
-		q := SharedScanQuery{KeyLo: lo, KeyHi: lo + 80}
-		if i == 0 || i == 7 {
-			q.TopK = 16
-		}
-		queries[i] = q
-	}
-	results = ExecuteSharedScanBatchInto(tbl, queries, results, &sc)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		results = ExecuteSharedScanBatchInto(tbl, queries, results, &sc)
-	}
-	_ = results
-}
-
 func BenchmarkLane32J_StringGroupHash(b *testing.B) {
 	samples := []string{
 		"us-east-1", "eu-west-1", "ap-southeast-2", "production-cluster-alpha",

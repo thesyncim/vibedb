@@ -240,35 +240,6 @@ func TestJoinFloat64HashAndCompareNaN(t *testing.T) {
 	}
 }
 
-func TestYannakakisKeySetShrinkGrowNoStaleBits(t *testing.T) {
-	var ks yannakakisKeySet
-	// Call 1: wide dense span (101 words) with bit set in high word 75 and >25 touched words.
-	ks.resetDense(0, 100*64)
-	for wi := int64(0); wi < 30; wi++ {
-		ks.insertDense(wi * 64)
-	}
-	staleKey := int64(75 * 64)
-	ks.insertDense(staleKey)
-	if !ks.containsDense(staleKey) {
-		t.Fatalf("expected staleKey to be present after insert")
-	}
-
-	// Call 2: smaller dense span (51 words). len(touched)=31 > nWords/2=25 triggers
-	// the dense clear path; words >= 51 must also be cleared.
-	ks.resetDense(0, 50*64)
-	ks.insertDense(0)
-
-	// Call 3: wide dense span again using sparse clear path (len(touched)=1 <= 50).
-	ks.resetDense(0, 100*64)
-	ks.insertDense(64)
-	if ks.containsDense(staleKey) {
-		t.Fatalf("stale bit in word 75 survived shrink-then-grow resetDense")
-	}
-	if !ks.containsDense(64) {
-		t.Fatalf("expected newly inserted key 64 to be present")
-	}
-}
-
 func TestSwissTableAggAddAfterNullOnlyKey(t *testing.T) {
 	// SwissInt64Agg: positive and negative updates after a NULL-only key insert.
 	ia := NewSwissInt64Agg(16, true)

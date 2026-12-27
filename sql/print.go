@@ -830,6 +830,10 @@ func (p *printer) source(path *PathExpr) {
 }
 
 func (p *printer) path(path *PathExpr) {
+	p.printPath(path, false)
+}
+
+func (p *printer) printPath(path *PathExpr, asText bool) {
 	if path == nil {
 		p.fail("a missing path")
 		return
@@ -856,7 +860,7 @@ func (p *printer) path(path *PathExpr) {
 	for i := range segments {
 		segment := &segments[i]
 		switch {
-		case i == len(segments)-1 && textStep(path):
+		case i == len(segments)-1 && asText && textStep(path):
 			p.word("->>")
 			if segment.IsIndex {
 				p.wordInt(int64(segment.Index))
@@ -871,6 +875,10 @@ func (p *printer) path(path *PathExpr) {
 		case segment.namedAt(i) && !(path.JSONStep && i == len(segments)-1):
 			p.raw(".")
 			p.rawIdent(segment.Key)
+		case i == len(segments)-1 && i > 0 && !path.JSONStep && !segment.IsIndex && segment.Key == "":
+			p.raw(`.""`)
+		case i == len(segments)-1 && textStep(path):
+			p.fail("a path whose last step requires ->>")
 		default:
 			p.raw("[")
 			p.quoted('\'', segment.Key)
@@ -1123,7 +1131,7 @@ func (p *printer) cast(e *ScalarExpr) {
 	}
 	if e.Cast == ScalarCastText && e.CastHint == ScalarCastHintNone && e.Left.Kind == ScalarPath && textStep(e.Left.Path) {
 		p.word("(")
-		p.path(e.Left.Path)
+		p.printPath(e.Left.Path, true)
 		p.raw(")")
 		return
 	}

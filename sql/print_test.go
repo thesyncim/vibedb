@@ -312,6 +312,7 @@ func FuzzPrintSelect(f *testing.F) {
 		`SELECT sum(a) OVER w FROM t WINDOW w AS (PARTITION BY b ORDER BY c ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)`,
 		`(SELECT a FROM t LIMIT 1) UNION (VALUES (1), (NULL)) ORDER BY 1`,
 		`SELECT o.id, x.n FROM o LEFT JOIN LATERAL (SELECT o.*, count(*) AS n FROM i WHERE i.o = o.id) x ON true`,
+		`SELECT"".""FROM"0"A`,
 	} {
 		f.Add(src)
 	}
@@ -362,5 +363,28 @@ func TestPrintRefusesWhatItCannotSpell(t *testing.T) {
 	captured := parse(`WITH t AS (SELECT 1 AS a) SELECT d.a FROM (SELECT a FROM public.t) d, t`)
 	if err := checkPrint(t, captured, "captured", false); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestPrintRoundTripsEmptyQuotedPathIdentifiers(t *testing.T) {
+	for _, src := range []string{
+		`SELECT"".""FROM"0"A`,
+		`SELECT ""."" FROM "0" A`,
+		`SELECT "" FROM t`,
+		`SELECT a."" FROM "0" A`,
+		`SELECT A.b."" FROM "0" A`,
+		`SELECT A."$doc".b."" FROM "0" A`,
+		`SELECT A.b->>'' FROM "0" A`,
+		`SELECT A[''][''] FROM "0" A`,
+	} {
+		var p Parser
+		var stmt SelectStmt
+		if err := p.Parse(&stmt, src); err != nil {
+			t.Errorf("Parse(%s) failed: %v", src, err)
+			continue
+		}
+		if err := checkPrint(t, &stmt, src, false); err != nil {
+			t.Errorf("%s unprintable: %v", src, err)
+		}
 	}
 }
