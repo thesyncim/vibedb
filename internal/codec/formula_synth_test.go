@@ -468,3 +468,40 @@ func BenchmarkFRL1VsCTR1GzipLZ4_64k(b *testing.B) {
 		}
 	})
 }
+
+func TestFormulaDictionaryZeroAllocAndWireOrder(t *testing.T) {
+	// First-seen entries are "ab", "", "c". Empty and nil share code 1.
+	vals := [][]byte{[]byte("ab"), {}, []byte("c"), nil, []byte("ab"), []byte("c")}
+	want := []byte{
+		3, 0, 0, 0, 2, 0, 0, 0,
+		0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0,
+		'a', 'b', 'c', 0x64, 0x08,
+	}
+	var sc FormulaScratch
+	if tryEncodeStrDict(vals, len(vals), len(want), &sc) {
+		t.Fatal("dictionary must be strictly smaller than the current best")
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !tryEncodeStrDict(vals, len(vals), len(want)+1, &sc) || !bytes.Equal(sc.trialBuf, want) {
+			t.Fatalf("got %x, want %x", sc.trialBuf, want)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm dictionary allocated %g times per run", allocs)
+	}
+
+	// At capacity, duplicates still fit but another distinct value must lose.
+	full := make([][]byte, frlMaxDictStr+1)
+	for i := range full {
+		full[i] = binary.LittleEndian.AppendUint32(nil, uint32(i))
+	}
+	if tryEncodeStrDict(full, len(full), 1<<20, &sc) {
+		t.Fatal("accepted oversized dictionary")
+	}
+	full[frlMaxDictStr] = full[0]
+	if !tryEncodeStrDict(full, len(full), 1<<20, &sc) {
+		t.Fatal("rejected duplicate at dictionary limit")
+	}
+	if !tryEncodeStrDict(vals, len(vals), len(want)+1, &sc) || !bytes.Equal(sc.trialBuf, want) {
+		t.Fatal("dictionary retained entries across scratch reuse")
+	}
+}

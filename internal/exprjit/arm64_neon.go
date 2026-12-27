@@ -5,9 +5,6 @@ package exprjit
 // Processes 4 rows per iteration (2 x 2-wide pairs) using LDR Q, STR Q,
 // ADD.2D, SUB.2D, CMEQ.2D, CMGT.2D, CMGE.2D, CMHS.2D, AND.16B, ORR.16B,
 // EOR.16B, BSL.16B, and finishes any trailing 0..3 rows with a scalar tail.
-const (
-	a64VRegLimit = 8 // V0..V7 only!
-)
 
 func (a *a64Asm) ldrQOff(vd, rn, byteOff uint32) {
 	imm := a.checkScaledOff("ldrQOff", byteOff, 4)

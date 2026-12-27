@@ -676,14 +676,7 @@ func TestDictFilterBytesEQAndPrefixParity(t *testing.T) {
 			codes[i] = uint32(i % 3)
 		}
 		p = packUint32(p, codes, 2)
-		stream := buildCraftedStripe(rows, struct {
-			name    string
-			colType ColType
-			enc     Encoding
-			flags   uint8
-			scale   int8
-			payload []byte
-		}{name: "d", colType: TypeBytes, enc: EncDict, flags: colFlagAllValid, payload: p})
+		stream := buildCraftedStripe(rows, craftedCol{name: "d", colType: TypeBytes, enc: EncDict, flags: colFlagAllValid, payload: p})
 
 		dst := GetBatch()
 		defer PutBatch(dst)

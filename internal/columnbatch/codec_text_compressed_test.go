@@ -180,6 +180,28 @@ func TestEncTemplateRoundTripAndFailClosed(t *testing.T) {
 		}
 	}
 
+	stripe := buildCraftedStripe(rows, craftedCol{
+		name: "log", colType: TypeBytes, enc: EncTemplate, payload: append(nullBytes, encoded...),
+	})
+	sel := []uint32{0, 1, 2, 17, 29, 63, 64, 255, rows - 1}
+	selected := GetBatch()
+	defer PutBatch(selected)
+	var sc CompressedOpScratch
+	if allocs := testing.AllocsPerRun(25, func() {
+		if err := DecodeSelectedRowsInto(selected, stripe, sel, []int{0}, &sc); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("selected template warm allocs = %.2f, want 0", allocs)
+	}
+	for i, row := range sel {
+		want, got := &src.Cols[0], &selected.Cols[0]
+		if got.IsNull(i) != want.IsNull(int(row)) ||
+			(!got.IsNull(i) && !bytes.Equal(got.Bytes(i), want.Bytes(int(row)))) {
+			t.Fatalf("selected template row %d differs from source", row)
+		}
+	}
+
 	// Fail-closed: truncated payload and nested EncTemplate rejection.
 	if err := decodeTemplateColumn(&b, &dst, rows, encoded[:len(encoded)-3]); err == nil {
 		t.Fatal("expected error for truncated EncTemplate")

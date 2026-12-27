@@ -630,9 +630,8 @@ func decodeColumnSelectedRows(
 
 	case TypeBytes:
 		if enc == EncTemplate {
-			var err error
-			sc.nullsU64, err = decodeTemplateSelectedRows(col, colFlags, nullData, rows, sel, data, sc.nullsU64, &sc.wideBatch, &sc.wideCol)
-			return err
+			ci := stripeColInfo{rows: rows, hasNulls: hasNulls, nullData: nullData, data: data}
+			return decodeTemplateSelectedRows(col, &ci, sel, sc)
 		}
 		col.DictRefs = col.DictRefs[:0]
 		col.DictCodes = col.DictCodes[:0]

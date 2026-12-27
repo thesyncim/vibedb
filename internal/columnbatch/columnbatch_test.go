@@ -520,14 +520,16 @@ func TestStripeFailClosedCorruption(t *testing.T) {
 	}
 }
 
-func buildCraftedStripe(rows uint32, cols ...struct {
+type craftedCol struct {
 	name    string
 	colType ColType
 	enc     Encoding
 	flags   uint8
 	scale   int8
 	payload []byte
-}) []byte {
+}
+
+func buildCraftedStripe(rows uint32, cols ...craftedCol) []byte {
 	var buf []byte
 	buf = append(buf, StripeMagic[0], StripeMagic[1], StripeMagic[2], StripeMagic[3], StripeVersion, 0)
 	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(cols)))
@@ -545,14 +547,6 @@ func buildCraftedStripe(rows uint32, cols ...struct {
 }
 
 func TestStripeCraftedValidCRCEdgeCases(t *testing.T) {
-	type craftedCol = struct {
-		name    string
-		colType ColType
-		enc     Encoding
-		flags   uint8
-		scale   int8
-		payload []byte
-	}
 	dst := GetBatch()
 	defer PutBatch(dst)
 

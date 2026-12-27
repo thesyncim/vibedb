@@ -456,6 +456,51 @@ func TestCompressedOpsDictFilterAndGroupBy(t *testing.T) {
 	}
 }
 
+func TestGroupByFloatDictionaryZeroAlloc(t *testing.T) {
+	// Two disjoint runs per key exercise both initialization and accumulation.
+	var keys []byte
+	for _, n := range []uint32{2, 2, 1, 1} {
+		keys = binary.LittleEndian.AppendUint32(keys, n)
+	}
+	keys = append(keys, "ab"...)
+	keys = binary.LittleEndian.AppendUint32(keys, 4)
+	for _, code := range []uint16{0, 1, 0, 1} {
+		keys = binary.LittleEndian.AppendUint16(keys, 2)
+		keys = binary.LittleEndian.AppendUint16(keys, code)
+	}
+	negZero := math.Copysign(0, -1)
+	values := []byte{4, 0, 2}
+	for _, v := range []float64{negZero, 0, math.NaN(), -4.5} {
+		values = binary.LittleEndian.AppendUint64(values, math.Float64bits(v))
+	}
+	values = packUint32(values, []uint32{0, 1, 2, 1, 3, 1, 3, 1}, 2)
+	stripe := buildCraftedStripe(8,
+		craftedCol{name: "key", colType: TypeBytes, enc: EncRLE, flags: colFlagAllValid, payload: keys},
+		craftedCol{name: "val", colType: TypeFloat64, enc: EncDict, flags: colFlagAllValid, payload: values},
+	)
+
+	var sc CompressedOpScratch
+	var got []DictGroupAgg
+	for _, tc := range []struct {
+		op   DictAggOp
+		want float64
+	}{{DictAggSumFloat64, -4.5}, {DictAggMinFloat64, -4.5}, {DictAggMaxFloat64, negZero}} {
+		allocs := testing.AllocsPerRun(25, func() {
+			var ok bool
+			var err error
+			got, ok, err = GroupByEncodedDict(stripe, 0, 1, tc.op, got, &sc)
+			if err != nil || !ok || len(got) != 2 || got[0].Code != 0 || got[0].Count != 4 ||
+				got[1].Code != 1 || got[1].Count != 4 || !math.IsNaN(got[1].FloatVal) ||
+				math.Float64bits(got[0].FloatVal) != math.Float64bits(tc.want) {
+				t.Fatalf("op %d got %+v, ok=%v err=%v", tc.op, got, ok, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("op %d warm allocs = %.2f, want 0", tc.op, allocs)
+		}
+	}
+}
+
 func TestCompressedOpsTextMatch(t *testing.T) {
 	// 1. EncFSST MatchEncodedTextEq & MatchEncodedTextLike
 	const rows = 256
@@ -559,6 +604,62 @@ func TestCompressedOpsTextMatch(t *testing.T) {
 	got, ok, err = MatchEncodedTextEq(tplStripe, 0, tplTarget, got, &sc)
 	if err != nil || !ok || !slices.Equal(got, []uint32{99}) {
 		t.Fatalf("Template Eq row 99: got=%v ok=%v err=%v", got, ok, err)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		got, ok, err = MatchEncodedTextEq(tplStripe, 0, tplTarget, got, &sc)
+		if err != nil || !ok || !slices.Equal(got, []uint32{99}) {
+			t.Fatalf("template slot match got=%v ok=%v err=%v", got, ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("template slot match warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestTemplateDictionarySlotAndResidualZeroAlloc(t *testing.T) {
+	// Five distinct strings force three-bit codes. The dictionary filter
+	// unpacks those codes into scratch also used for the outer template IDs.
+	const n = 20
+	var col Column
+	col.Init(ColSpec{Name: "x", Type: TypeBytes})
+	var ids [2 * n]uint32
+	for i := range n {
+		col.AppendString(fmt.Sprintf("word%d", i%5))
+		ids[2*i+1] = 1
+	}
+	var enc StripeEncoder
+	dict, ok, err := enc.tryEncodeDictBytes(&col, n, math.MaxInt)
+	if err != nil || !ok {
+		t.Fatalf("encode dictionary ok=%v err=%v", ok, err)
+	}
+
+	// Alternate "x=wordN" template rows with unprefixed residual rows.
+	data := packUint32([]byte{1, n, 0, 0, 0, 1}, ids[:], 1)
+	data = binary.LittleEndian.AppendUint32(data, n)
+	data = append(data, 1, 2, 0, 0, 0, 'x', '=', tplSlotBytes)
+	for range 2 {
+		data = append(data, byte(EncDict))
+		data = binary.LittleEndian.AppendUint32(data, uint32(len(dict)))
+		data = append(data, dict...)
+	}
+	stripe := craftSingleColStripe(t, TypeBytes, 2*n, EncTemplate, data)
+	slotNeedle, residualNeedle := []byte("x=word3"), []byte("word3")
+	var sc CompressedOpScratch
+	var got []uint32
+	if allocs := testing.AllocsPerRun(25, func() {
+		got, ok, err = MatchEncodedTextEq(stripe, 0, slotNeedle, got, &sc)
+		if err != nil || !ok || !slices.Equal(got, []uint32{6, 16, 26, 36}) {
+			t.Fatalf("slot equality got=%v ok=%v err=%v", got, ok, err)
+		}
+		got, ok, err = MatchEncodedTextEq(stripe, 0, residualNeedle, got, &sc)
+		if err != nil || !ok || !slices.Equal(got, []uint32{7, 17, 27, 37}) {
+			t.Fatalf("residual equality got=%v ok=%v err=%v", got, ok, err)
+		}
+		got, ok, err = MatchEncodedTextLikeRange(stripe, 0, "word3", false, 8, 39, got, &sc)
+		if err != nil || !ok || !slices.Equal(got, []uint32{17, 27, 37}) {
+			t.Fatalf("residual LIKE got=%v ok=%v err=%v", got, ok, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("template dictionary warm allocs = %.2f, want 0", allocs)
 	}
 }
 

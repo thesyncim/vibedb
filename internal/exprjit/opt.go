@@ -141,6 +141,23 @@ func isCommutativeOp(op Op) bool {
 	return opMeta[op].Commutative
 }
 
+// swapCmpOp reverses the operands of an integer comparison. Equality and
+// inequality are symmetric.
+func swapCmpOp(op Op) Op {
+	switch op {
+	case OpLt:
+		return OpGt
+	case OpLe:
+		return OpGe
+	case OpGt:
+		return OpLt
+	case OpGe:
+		return OpLe
+	default:
+		return op
+	}
+}
+
 func invertCmpOp(op Op) (Op, bool) {
 	switch op {
 	case OpEq:
@@ -340,21 +357,6 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 	}
 
 	// Helpers to inspect canonicalized node index in work[].
-	swapCmpOp := func(op Op) (Op, bool) {
-		switch op {
-		case OpEq, OpNe:
-			return op, true
-		case OpLt:
-			return OpGt, true
-		case OpLe:
-			return OpGe, true
-		case OpGt:
-			return OpLt, true
-		case OpGe:
-			return OpLe, true
-		}
-		return OpInvalid, false
-	}
 	matchCmpConst := func(idx int32) (target int32, op Op, c int64, ok bool) {
 		n := work[idx]
 		switch n.Op {
@@ -363,9 +365,7 @@ func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node
 				return n.A, n.Op, constVal[n.B], true
 			}
 			if isConst[n.A] && nState[n.A] == nsNever {
-				if sw, okS := swapCmpOp(n.Op); okS {
-					return n.B, sw, constVal[n.A], true
-				}
+				return n.B, swapCmpOp(n.Op), constVal[n.A], true
 			}
 		}
 		return -1, OpInvalid, 0, false
