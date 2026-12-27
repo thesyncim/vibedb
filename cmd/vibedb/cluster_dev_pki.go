@@ -52,7 +52,7 @@ type devIssuedIdentity struct {
 func writeDevCredentialsWithCA(root string, domain rafttransport.TrustDomain, nodes []rafttransport.NodeID, caCertificatePath, caKeyPath string) ([][2]string, string, error) {
 	return issueDevCredentials(root, domain, nodes, caCertificatePath, caKeyPath, nil)
 }
-func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []rafttransport.NodeID, caCertificatePath, caKeyPath string, issued map[string]devIssuedIdentity) ([][2]string, string, error) {
+func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []rafttransport.NodeID, caCertificatePath, caKeyPath string, issued *bytemap.Table[devIssuedIdentity]) ([][2]string, string, error) {
 	if (caCertificatePath == "") != (caKeyPath == "") {
 		return nil, "", errDevCluster
 	}
@@ -182,7 +182,7 @@ func issueDevCredentials(root string, domain rafttransport.TrustDomain, nodes []
 			if e != nil {
 				return nil, "", e
 			}
-			issued[certPath] = devIssuedIdentity{node: node, pin: sha256.Sum256(spki), certHash: sha256.Sum256(certPEM), keyHash: sha256.Sum256(keyPEM), rootHash: rootsHash}
+			issued.PutString(certPath, devIssuedIdentity{node: node, pin: sha256.Sum256(spki), certHash: sha256.Sum256(certPEM), keyHash: sha256.Sum256(keyPEM), rootHash: rootsHash})
 		}
 		result[i] = [2]string{certPath, keyPath}
 	}

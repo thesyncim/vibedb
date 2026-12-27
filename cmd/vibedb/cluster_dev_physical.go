@@ -175,7 +175,7 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 		}
 	}
 	identities := append(append(append([]rafttransport.NodeID{}, storageNodes...), gatewayNodes...), clientNode)
-	options.issued = make(map[string]devIssuedIdentity, len(identities))
+	options.issued = bytemap.NewTable[devIssuedIdentity](len(identities))
 	credentials, roots, err := issueDevCredentials(options.root,
 		rafttransport.TrustDomain{ClusterID: clusterID, ClusterIncarnation: clusterIncarnation}, identities,
 		options.tlsCACertificate, options.tlsCAKey, options.issued)
@@ -190,7 +190,8 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	canonicalSourceSeeds := make([]nodecontrol.BootstrapGatewaySeed, len(catalogPlacement))
 	for seedIndex, nodeIndex := range catalogPlacement {
 		node := storageNodes[nodeIndex]
-		pin := options.issued[credentials[nodeIndex][0]].pin
+		id, _ := options.issued.GetString(credentials[nodeIndex][0])
+		pin := id.pin
 		canonicalSourceSeeds[seedIndex] = nodecontrol.BootstrapGatewaySeed{
 			NodeID: node, Incarnation: 1,
 			ControlAddress: ports[1+nodeIndex*6+3], SPKIPinDigest: pin,
@@ -198,7 +199,8 @@ func initializeDevPhysicalCluster(options devClusterOptions, manifestPath string
 	}
 	gatewaySeeds := make([]nodecontrol.BootstrapGatewaySeed, physical)
 	for index, node := range gatewayNodes {
-		pin := options.issued[credentials[physical+index][0]].pin
+		id, _ := options.issued.GetString(credentials[physical+index][0])
+		pin := id.pin
 		gatewaySeeds[index] = nodecontrol.BootstrapGatewaySeed{
 			NodeID: node, Incarnation: 1,
 			ControlAddress: ports[1+index*6+4], SPKIPinDigest: pin,

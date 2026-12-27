@@ -856,7 +856,7 @@ func TestFrontendDrainPreparedAckSurvivesSameIdentityReceiverRestart(t *testing.
 }
 
 func TestAcknowledgeFrontendDrainGatewayReceiverRefreshesLaggingOpener(t *testing.T) {
-	source, localProfile, policy, localNode := refreshDedupExpandedSource(t)
+	source, _, _, localNode := refreshDedupExpandedSource(t)
 
 	// Generate a second authenticated gateway profile on the same trust domain
 	// to act as a newly joined gateway receiver missing from clusterControlOpener.
@@ -864,7 +864,7 @@ func TestAcknowledgeFrontendDrainGatewayReceiverRefreshesLaggingOpener(t *testin
 		{Node: rafttransport.NodeID{9}, Capabilities: serviceauthz.AllCapabilities},
 		{Node: rafttransport.NodeID{12}, Capabilities: serviceauthz.AllCapabilities},
 	})
-	localProfile = profiles[0]
+	localProfile := profiles[0]
 	remoteProfile := profiles[1]
 	policy, err := serviceauthz.NewPolicy(1, []serviceauthz.Entry{
 		{Node: localProfile.LocalIdentity().Node, Capabilities: serviceauthz.AllCapabilities},
