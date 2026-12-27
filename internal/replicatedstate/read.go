@@ -935,11 +935,7 @@ func (m *Machine) Snapshot(names ...string) (*ReadSnapshot, error) {
 	if err != nil {
 		return nil, m.fail(err)
 	}
-	state, present, sessionCount, slotCount, authorityCount, _, err := scanSessionSystemSnapshot(
-		systemSnapshot, m.options.MaxSessions, m.options.RetryWindow,
-		m.options.RequestLedgerCapacityBytes, m.options.RequestLedgerCleanupReserveBytes,
-		m.options.RequestLedgerRange, m.routeGateMaxRecords,
-	)
+	state, present, _, err := scanSystemSnapshot(systemSnapshot, &m.options, m.routeGateMaxRecords, nil)
 	if err != nil || present != m.initialized {
 		closeErr := cut.Close()
 		if err != nil {
@@ -948,9 +944,7 @@ func (m *Machine) Snapshot(names ...string) (*ReadSnapshot, error) {
 		return nil, m.fail(errors.Join(ErrInconsistentSnapshot, closeErr))
 	}
 	if present {
-		if sessionCount != state.SessionCount || slotCount != state.SessionSlotCount ||
-			authorityCount != state.AuthorityBindingCount ||
-			!equalState(state, m.state) ||
+		if !equalState(state, m.state) ||
 			!equalStatePublication(state, m.publication.Applied, m.publication.DataChainDigest,
 				m.publication.ConfState, m.publication.ReplicaSetVersion) {
 			return nil, m.fail(errors.Join(ErrInconsistentSnapshot, cut.Close()))

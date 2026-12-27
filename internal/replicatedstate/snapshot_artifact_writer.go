@@ -1,15 +1,14 @@
 package replicatedstate
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/replication"
 	"io"
 	"math"
-	"unicode/utf8"
+
+	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 // WriteSnapshotArtifact writes a deterministic, bounded-memory artifact for
@@ -54,31 +53,24 @@ func WriteSnapshotArtifact(
 		return SnapshotArtifactManifest{}, ErrInconsistentSnapshot
 	}
 	bundle := len(snapshot.relations) > 1
-	var relBuf [1]SnapshotArtifactRelation
 	var relations []SnapshotArtifactRelation
-	if !bundle && len(snapshot.relations) == 1 {
-		relations = relBuf[:1]
-	} else {
+	var headerManifestDigest [sha256.Size]byte
+	if bundle {
+		headerManifestDigest = snapshot.manifestDigest
 		relations = make([]SnapshotArtifactRelation, len(snapshot.relations))
-	}
-	for i := range snapshot.relations {
-		relation := &snapshot.relations[i]
-		relations[i] = SnapshotArtifactRelation{
-			Relation: relation.id, Kind: relation.kind, Table: []byte(relation.name),
+		for i := range snapshot.relations {
+			relation := &snapshot.relations[i]
+			relations[i] = SnapshotArtifactRelation{
+				Relation: relation.id, Kind: relation.kind, Table: []byte(relation.name),
+			}
 		}
-	}
-	headerRelations := relations
-	headerManifestDigest := snapshot.manifestDigest
-	if !bundle {
-		headerRelations = nil
-		headerManifestDigest = [sha256.Size]byte{}
 	}
 	chunkLimit := uint32(legacySnapshotArtifactChunkBytes)
 	if snapshot.captureName != "" || target > legacySnapshotArtifactChunkBytes {
 		chunkLimit = MaxSnapshotArtifactChunkBytes
 	}
 	header, headerDigest, err := appendSnapshotArtifactHeaderWithLimit(
-		hashScratch.headerBuf[:0], stateEnvelope, snapshot.userName, target, headerManifestDigest, headerRelations, bundle, chunkLimit, hashScratch,
+		hashScratch.headerBuf[:0], stateEnvelope, snapshot.userName, target, headerManifestDigest, relations, bundle, chunkLimit, hashScratch,
 	)
 	if err != nil {
 		return SnapshotArtifactManifest{}, err
@@ -104,13 +96,14 @@ func WriteSnapshotArtifact(
 		w: w, target: target, payload: payload,
 		compressLZ4: options.CompressLZ4, compressUCT1: options.CompressUCT1,
 		lz4Scratch: lz4Scratch, uct1Scratch: uct1Scratch, hashScratch: hashScratch,
-		encodedBytes: uint64(len(header)), headerDigest: headerDigest,
+		encodedBytes:   uint64(len(header)),
 		previousDigest: headerDigest, bundle: bundle,
 	}
 	writer.captureImage = snapshotArtifactEmptyCaptureImageDigest()
 	if err := writer.writeTable(SnapshotArtifactSystem, snapshot.RangeSystem); err != nil {
 		return SnapshotArtifactManifest{}, err
 	}
+	var imageDigest [sha256.Size]byte
 	for i := range snapshot.relations {
 		relation := &snapshot.relations[i]
 		user, ok := snapshot.Relation(relation.id)
@@ -140,13 +133,17 @@ func WriteSnapshotArtifact(
 		if err := writer.writeTable(SnapshotArtifactUser, rows); err != nil {
 			return SnapshotArtifactManifest{}, err
 		}
-		relations[i].Rows = writer.userRows - before
-		relations[i].ImageDigest = writer.image.sum()
+		imageDigest = writer.image.sum()
 		if bundle {
+			relations[i].Rows = writer.userRows - before
+			relations[i].ImageDigest = imageDigest
 			if err := writer.writeRelationCertificate(relations[i]); err != nil {
 				return SnapshotArtifactManifest{}, err
 			}
 		}
+	}
+	if bundle {
+		imageDigest = canonicalBundleImageDigest(relations)
 	}
 	writer.relation = 0
 	writer.relationKind = 0
@@ -154,32 +151,25 @@ func WriteSnapshotArtifact(
 	if err := writer.writeTable(SnapshotArtifactCapture, snapshot.RangeCapture); err != nil {
 		return SnapshotArtifactManifest{}, err
 	}
-	imageDigest := canonicalBundleImageDigest(relations)
-	captureImageDigest := writer.captureImage
-	digest, err := writer.writeFooter(imageDigest, captureImageDigest)
-	if err != nil {
-		return SnapshotArtifactManifest{}, err
+	if writer.encodedBytes > math.MaxUint64-snapshotArtifactFooterBytes {
+		return SnapshotArtifactManifest{}, fmt.Errorf("%w: artifact bytes", ErrSnapshotArtifactBound)
 	}
-	return SnapshotArtifactManifest{
-		State: cloneState(snapshot.state), UserTable: []byte(snapshot.userName),
-		Bundle: bundle, Relations: func() []SnapshotArtifactRelation {
-			if !bundle {
-				return nil
-			}
-			return relations
-		}(),
-		RelationManifestDigest: func() [sha256.Size]byte {
-			if bundle {
-				return snapshot.manifestDigest
-			}
-			return [sha256.Size]byte{}
-		}(),
+	manifest := SnapshotArtifactManifest{
+		Bundle: bundle, Relations: relations, RelationManifestDigest: headerManifestDigest,
 		TargetChunkBytes: uint32(target), Chunks: writer.chunks,
 		SystemRows: writer.systemRows, UserRows: writer.userRows, CaptureRows: writer.captureRows,
-		PayloadBytes: writer.payloadBytes, EncodedBytes: writer.encodedBytes,
+		PayloadBytes: writer.payloadBytes, EncodedBytes: writer.encodedBytes + snapshotArtifactFooterBytes,
 		HeaderDigest: headerDigest, LastChunkDigest: writer.previousDigest,
-		ImageDigest: imageDigest, CaptureImageDigest: captureImageDigest, Digest: digest,
-	}, nil
+		ImageDigest: imageDigest, CaptureImageDigest: writer.captureImage,
+	}
+	footer, digest := makeSnapshotArtifactFooter(&manifest, hashScratch)
+	if err := writeSnapshotArtifactBytes(w, footer); err != nil {
+		return SnapshotArtifactManifest{}, err
+	}
+	manifest.Digest = digest
+	manifest.State = cloneState(snapshot.state)
+	manifest.UserTable = []byte(snapshot.userName)
+	return manifest, nil
 }
 
 func normalizeSnapshotArtifactOptions(options SnapshotArtifactOptions) (int, error) {
@@ -191,166 +181,6 @@ func normalizeSnapshotArtifactOptions(options SnapshotArtifactOptions) (int, err
 		return 0, fmt.Errorf("%w: target chunk bytes %d", ErrSnapshotArtifactBound, target)
 	}
 	return target, nil
-}
-
-func makeSnapshotArtifactHeader(
-	stateEnvelope []byte,
-	userName string,
-	target int,
-) ([]byte, [sha256.Size]byte, error) {
-	return makeSnapshotArtifactHeaderForRelations(
-		stateEnvelope, userName, target, [sha256.Size]byte{}, nil, false,
-	)
-}
-
-func makeSnapshotArtifactHeaderForRelations(
-	stateEnvelope []byte,
-	userName string,
-	target int,
-	manifestDigest [sha256.Size]byte,
-	relations []SnapshotArtifactRelation,
-	bundle bool,
-) ([]byte, [sha256.Size]byte, error) {
-	return makeSnapshotArtifactHeaderWithLimit(stateEnvelope, userName, target, manifestDigest, relations, bundle, legacySnapshotArtifactChunkBytes)
-}
-
-// The declared ceiling is already authenticated by the header digest. Accept
-// exactly the two supported profiles, retaining old artifacts and cursors byte
-// for byte rather than changing a global constant in their identity grammar.
-func matchSnapshotArtifactHeaderForRelations(
-	stateEnvelope []byte, userName string, target int, manifestDigest [sha256.Size]byte,
-	relations []SnapshotArtifactRelation, bundle bool, expected [sha256.Size]byte,
-) ([]byte, [sha256.Size]byte, error) {
-	hashScratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
-	defer snapshotSHA256Pool.Put(hashScratch)
-	for _, limit := range [2]uint32{legacySnapshotArtifactChunkBytes, MaxSnapshotArtifactChunkBytes} {
-		header, digest, err := appendSnapshotArtifactHeaderWithLimit(
-			nil, stateEnvelope, userName, target, manifestDigest, relations, bundle, limit, hashScratch,
-		)
-		if err == nil && digest == expected {
-			return header, digest, nil
-		}
-	}
-	return nil, [sha256.Size]byte{}, fmt.Errorf("%w: header identity", ErrSnapshotArtifact)
-}
-
-func matchSnapshotArtifactHeaderMeta(
-	stateEnvelope []byte, userName string, target int, manifestDigest [sha256.Size]byte,
-	relations []SnapshotArtifactRelation, bundle bool, expected [sha256.Size]byte,
-) (uint32, uint64, [sha256.Size]byte, error) {
-	hashScratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
-	defer snapshotSHA256Pool.Put(hashScratch)
-	for _, limit := range [2]uint32{legacySnapshotArtifactChunkBytes, MaxSnapshotArtifactChunkBytes} {
-		header, digest, err := appendSnapshotArtifactHeaderWithLimit(
-			hashScratch.headerBuf[:0], stateEnvelope, userName, target, manifestDigest, relations, bundle, limit, hashScratch,
-		)
-		if err == nil && digest == expected {
-			return limit, uint64(len(header)), digest, nil
-		}
-	}
-	return 0, 0, [sha256.Size]byte{}, fmt.Errorf("%w: header identity", ErrSnapshotArtifact)
-}
-
-func makeSnapshotArtifactHeaderWithLimit(
-	stateEnvelope []byte, userName string, target int, manifestDigest [sha256.Size]byte,
-	relations []SnapshotArtifactRelation, bundle bool, chunkLimit uint32,
-) ([]byte, [sha256.Size]byte, error) {
-	hashScratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
-	defer snapshotSHA256Pool.Put(hashScratch)
-	return appendSnapshotArtifactHeaderWithLimit(
-		nil, stateEnvelope, userName, target, manifestDigest, relations, bundle, chunkLimit, hashScratch,
-	)
-}
-
-func appendSnapshotArtifactHeaderWithLimit(
-	dst []byte,
-	stateEnvelope []byte, userName string, target int, manifestDigest [sha256.Size]byte,
-	relations []SnapshotArtifactRelation, bundle bool, chunkLimit uint32,
-	hashScratch *snapshotSHA256Scratch,
-) ([]byte, [sha256.Size]byte, error) {
-	if !validSnapshotArtifactChunkLimit(chunkLimit) || target < MinSnapshotArtifactChunkBytes || uint64(target) > uint64(chunkLimit) {
-		return nil, [sha256.Size]byte{}, fmt.Errorf("%w: header chunk limit", ErrSnapshotArtifactBound)
-	}
-	if len(stateEnvelope) == 0 || len(stateEnvelope) > MaxStateEnvelopeBytes ||
-		len(userName) == 0 || len(userName) > replication.MaxTableBytes {
-		return nil, [sha256.Size]byte{}, fmt.Errorf("%w: header fields", ErrSnapshotArtifactBound)
-	}
-	descriptorBytes := 0
-	if bundle {
-		if len(relations) < 2 || len(relations) > replication.MaxRelationsPerBundle ||
-			manifestDigest == ([sha256.Size]byte{}) {
-			return nil, [sha256.Size]byte{}, fmt.Errorf("%w: relation header", ErrSnapshotArtifactBound)
-		}
-		descriptorBytes = sha256.Size
-		for i := range relations {
-			relation := &relations[i]
-			if relation.Relation != replication.RelationID(i+1) ||
-				(relation.Kind != RelationJSON && relation.Kind != RelationGlobalIndex) ||
-				len(relation.Table) == 0 || len(relation.Table) > replication.MaxIdentityBytes ||
-				!utf8.Valid(relation.Table) || bytes.IndexByte(relation.Table, 0) >= 0 ||
-				bytes.Equal(relation.Table, []byte(systemTableName)) ||
-				relation.Rows != 0 || relation.ImageDigest != ([sha256.Size]byte{}) {
-				return nil, [sha256.Size]byte{}, fmt.Errorf("%w: relation header %d", ErrSnapshotArtifact, i+1)
-			}
-			for prior := 0; prior < i; prior++ {
-				if bytes.Equal(relation.Table, relations[prior].Table) {
-					return nil, [sha256.Size]byte{}, fmt.Errorf("%w: duplicate relation header", ErrSnapshotArtifact)
-				}
-			}
-			descriptorBytes += snapshotArtifactRelationFixedBytes + len(relation.Table)
-		}
-		if !bytes.Equal(relations[0].Table, []byte(userName)) {
-			return nil, [sha256.Size]byte{}, fmt.Errorf("%w: primary relation", ErrSnapshotArtifact)
-		}
-	} else if len(relations) != 0 || manifestDigest != ([sha256.Size]byte{}) {
-		return nil, [sha256.Size]byte{}, fmt.Errorf("%w: singleton relation header", ErrSnapshotArtifact)
-	}
-	total := snapshotArtifactHeaderFixedBytes + len(stateEnvelope) + len(userName) +
-		descriptorBytes + snapshotArtifactChecksumBytes
-	if total > maxSnapshotArtifactHeaderBytes || uint64(total) > math.MaxUint32 {
-		return nil, [sha256.Size]byte{}, fmt.Errorf("%w: header bytes", ErrSnapshotArtifactBound)
-	}
-	if cap(dst) < total {
-		dst = make([]byte, total)
-	} else {
-		dst = dst[:total]
-		clear(dst[:snapshotArtifactHeaderFixedBytes])
-	}
-	header := dst
-	copy(header[0:8], snapshotArtifactHeaderMagic[:])
-	binary.LittleEndian.PutUint16(header[8:10], snapshotArtifactFormat)
-	binary.LittleEndian.PutUint16(header[10:12], snapshotArtifactHeaderFixedBytes)
-	binary.LittleEndian.PutUint32(header[12:16], uint32(total))
-	binary.LittleEndian.PutUint32(header[16:20], uint32(len(stateEnvelope)))
-	binary.LittleEndian.PutUint16(header[20:22], uint16(len(userName)))
-	if bundle {
-		binary.LittleEndian.PutUint16(header[22:24], 1)
-		binary.LittleEndian.PutUint16(header[32:34], uint16(len(relations)))
-		binary.LittleEndian.PutUint32(header[36:40], uint32(descriptorBytes))
-	}
-	binary.LittleEndian.PutUint32(header[24:28], uint32(target))
-	binary.LittleEndian.PutUint32(header[28:32], chunkLimit)
-	cursor := snapshotArtifactHeaderFixedBytes
-	cursor += copy(header[cursor:], stateEnvelope)
-	cursor += copy(header[cursor:], userName)
-	if bundle {
-		cursor += copy(header[cursor:], manifestDigest[:])
-		for i := range relations {
-			relation := &relations[i]
-			clear(header[cursor : cursor+snapshotArtifactRelationFixedBytes])
-			binary.LittleEndian.PutUint16(header[cursor:cursor+2], uint16(relation.Relation))
-			header[cursor+2] = byte(relation.Kind)
-			binary.LittleEndian.PutUint16(header[cursor+4:cursor+6], uint16(len(relation.Table)))
-			cursor += snapshotArtifactRelationFixedBytes
-			cursor += copy(header[cursor:], relation.Table)
-		}
-	}
-	if cursor != len(header)-sha256.Size {
-		return nil, [sha256.Size]byte{}, fmt.Errorf("%w: header geometry", ErrSnapshotArtifact)
-	}
-	digest := hashScratch.digest(snapshotArtifactHeaderDomain, header[:len(header)-sha256.Size])
-	copy(header[len(header)-sha256.Size:], digest[:])
-	return header, digest, nil
 }
 
 func (w *snapshotArtifactWriter) writeTable(
@@ -651,94 +481,33 @@ func (w *snapshotArtifactWriter) commitChunk(
 	w.previousDigest = digest
 }
 
-func (w *snapshotArtifactWriter) writeFooter(
-	imageDigest [sha256.Size]byte,
-	captureImageDigest [sha256.Size]byte,
-) ([sha256.Size]byte, error) {
-	if w.encodedBytes > math.MaxUint64-snapshotArtifactFooterBytes {
-		return [sha256.Size]byte{}, fmt.Errorf("%w: artifact bytes", ErrSnapshotArtifactBound)
-	}
-	totalBytes := w.encodedBytes + snapshotArtifactFooterBytes
-	footer, digest := makeSnapshotArtifactFooterWithScratch(
-		w.chunks, w.systemRows, w.userRows, w.captureRows, w.payloadBytes, totalBytes,
-		w.previousDigest, w.headerDigest, imageDigest, captureImageDigest, w.hashScratch,
-	)
-	if err := writeSnapshotArtifactBytes(w.w, footer[:]); err != nil {
-		return [sha256.Size]byte{}, err
-	}
-	w.encodedBytes = totalBytes
-	return digest, nil
-}
-
+// The footer borrows the header workspace until its next use.
 func makeSnapshotArtifactFooter(
-	chunks uint64,
-	systemRows uint64,
-	userRows uint64,
-	captureRows uint64,
-	payloadBytes uint64,
-	totalBytes uint64,
-	lastChunkDigest [sha256.Size]byte,
-	headerDigest [sha256.Size]byte,
-	imageDigest [sha256.Size]byte,
-	captureImageDigest [sha256.Size]byte,
-) ([snapshotArtifactFooterBytes]byte, [sha256.Size]byte) {
-	return makeSnapshotArtifactFooterWithScratch(
-		chunks, systemRows, userRows, captureRows, payloadBytes, totalBytes,
-		lastChunkDigest, headerDigest, imageDigest, captureImageDigest, nil,
-	)
-}
-
-func makeSnapshotArtifactFooterWithScratch(
-	chunks uint64,
-	systemRows uint64,
-	userRows uint64,
-	captureRows uint64,
-	payloadBytes uint64,
-	totalBytes uint64,
-	lastChunkDigest [sha256.Size]byte,
-	headerDigest [sha256.Size]byte,
-	imageDigest [sha256.Size]byte,
-	captureImageDigest [sha256.Size]byte,
-	hashScratch *snapshotSHA256Scratch,
-) ([snapshotArtifactFooterBytes]byte, [sha256.Size]byte) {
-	var footer [snapshotArtifactFooterBytes]byte
+	m *SnapshotArtifactManifest, hashScratch *snapshotSHA256Scratch,
+) ([]byte, [sha256.Size]byte) {
+	footer := hashScratch.headerBuf[:snapshotArtifactFooterBytes]
 	copy(footer[0:8], snapshotArtifactFooterMagic[:])
 	binary.LittleEndian.PutUint16(footer[8:10], snapshotArtifactFormat)
 	binary.LittleEndian.PutUint16(footer[10:12], snapshotArtifactFooterBytes)
 	binary.LittleEndian.PutUint32(footer[12:16], snapshotArtifactFooterBytes)
-	binary.LittleEndian.PutUint64(footer[16:24], chunks)
-	binary.LittleEndian.PutUint64(footer[24:32], chunks)
-	binary.LittleEndian.PutUint64(footer[32:40], systemRows)
-	binary.LittleEndian.PutUint64(footer[40:48], userRows)
-	binary.LittleEndian.PutUint64(footer[48:56], captureRows)
-	binary.LittleEndian.PutUint64(footer[56:64], payloadBytes)
-	binary.LittleEndian.PutUint64(footer[64:72], totalBytes)
-	copy(footer[72:104], lastChunkDigest[:])
-	copy(footer[104:136], headerDigest[:])
-	copy(footer[136:168], imageDigest[:])
-	copy(footer[168:200], captureImageDigest[:])
-	var digest [sha256.Size]byte
-	if hashScratch != nil {
-		digest = hashScratch.digest(snapshotArtifactFooterDomain, footer[:208])
-	} else {
-		digest = snapshotArtifactDigest(snapshotArtifactFooterDomain, footer[:208])
-	}
+	binary.LittleEndian.PutUint64(footer[16:24], m.Chunks)
+	binary.LittleEndian.PutUint64(footer[24:32], m.Chunks)
+	binary.LittleEndian.PutUint64(footer[32:40], m.SystemRows)
+	binary.LittleEndian.PutUint64(footer[40:48], m.UserRows)
+	binary.LittleEndian.PutUint64(footer[48:56], m.CaptureRows)
+	binary.LittleEndian.PutUint64(footer[56:64], m.PayloadBytes)
+	binary.LittleEndian.PutUint64(footer[64:72], m.EncodedBytes)
+	copy(footer[72:104], m.LastChunkDigest[:])
+	copy(footer[104:136], m.HeaderDigest[:])
+	copy(footer[136:168], m.ImageDigest[:])
+	copy(footer[168:200], m.CaptureImageDigest[:])
+	clear(footer[200:208])
+	digest := hashScratch.digest(snapshotArtifactFooterDomain, footer[:208])
 	copy(footer[208:240], digest[:])
 	return footer, digest
 }
 
 func snapshotArtifactEncodedBytes(
-	headerBytes uint64,
-	chunks uint64,
-	payloadBytes uint64,
-	withFooter bool,
-) (uint64, bool) {
-	return snapshotArtifactEncodedBytesWithRelations(
-		headerBytes, chunks, payloadBytes, 0, withFooter,
-	)
-}
-
-func snapshotArtifactEncodedBytesWithRelations(
 	headerBytes uint64,
 	chunks uint64,
 	payloadBytes uint64,

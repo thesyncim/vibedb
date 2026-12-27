@@ -360,10 +360,9 @@ func (v *beforeImageView) firstAbove(
 type beforeImageFault uint8
 
 const (
-	beforeImageFaultNone beforeImageFault = iota
 	// beforeImageFaultAfterCommitClock versions a release at the entry's
 	// commit clock instead of its commit timestamp.
-	beforeImageFaultAfterCommitClock
+	beforeImageFaultAfterCommitClock beforeImageFault = iota + 1
 	// beforeImageFaultSkipIndexRelations records base relations only.
 	beforeImageFaultSkipIndexRelations
 	// beforeImageFaultCommitBeforePersist keeps an entry's records although
@@ -771,15 +770,4 @@ func (m *Machine) recordFailedPersistFault(plan commandPlan, next State, applied
 		beforeImageFaultInjected == beforeImageFaultCommitBeforePersist && len(plan.changes) != 0 {
 		window.recordChanges(m.relations, plan.changes, plan.relations, next.CommitClock, next.CommitClock, applied)
 	}
-}
-
-// recordCount is the number of records the window holds.
-func (w *beforeImageWindow) recordCount() int {
-	w.segments.mu.Lock()
-	defer w.segments.mu.Unlock()
-	count := 0
-	for _, segment := range w.segments.list {
-		count += segment.records
-	}
-	return count
 }

@@ -634,19 +634,12 @@ func validateExpectedSnapshotArtifact(expected SnapshotArtifactManifest) error {
 		var rows uint64
 		for index := range expected.Relations {
 			relation := &expected.Relations[index]
-			if relation.Relation != replication.RelationID(index+1) ||
-				(relation.Kind != RelationJSON && relation.Kind != RelationGlobalIndex) ||
-				len(relation.Table) == 0 ||
-				len(relation.Table) > replication.MaxIdentityBytes ||
-				!utf8.Valid(relation.Table) ||
-				bytes.IndexByte(relation.Table, 0) >= 0 ||
+			if !validSnapshotRelation(relation, index) ||
 				relation.ImageDigest == ([32]byte{}) || rows > ^uint64(0)-relation.Rows {
 				return fmt.Errorf("%w: expected relation %d", ErrSnapshotStage, index+1)
 			}
-			for prior := 0; prior < index; prior++ {
-				if bytes.Equal(relation.Table, expected.Relations[prior].Table) {
-					return fmt.Errorf("%w: duplicate expected relation", ErrSnapshotStage)
-				}
+			if duplicateSnapshotTable(expected.Relations[:index], relation.Table) {
+				return fmt.Errorf("%w: duplicate expected relation", ErrSnapshotStage)
 			}
 			rows += relation.Rows
 		}
@@ -663,38 +656,7 @@ func validateExpectedSnapshotArtifact(expected SnapshotArtifactManifest) error {
 	if err != nil {
 		return fmt.Errorf("%w: expected state", ErrSnapshotStage)
 	}
-	headerRelations := make([]SnapshotArtifactRelation, len(expected.Relations))
-	for index := range expected.Relations {
-		headerRelations[index] = SnapshotArtifactRelation{
-			Relation: expected.Relations[index].Relation,
-			Kind:     expected.Relations[index].Kind,
-			Table:    expected.Relations[index].Table,
-		}
-	}
-	header, headerDigest, err := matchSnapshotArtifactHeaderForRelations(
-		stateEnvelope, string(expected.UserTable), int(expected.TargetChunkBytes),
-		expected.RelationManifestDigest, headerRelations, expected.Bundle, expected.HeaderDigest,
-	)
-	wantEncodedBytes, encodedBytesOK := snapshotArtifactEncodedBytes(
-		uint64(len(header)), expected.Chunks, expected.PayloadBytes, true,
-	)
-	if expected.Bundle {
-		certificates := uint64(len(expected.Relations)) * snapshotArtifactRelationBytes
-		if !encodedBytesOK || wantEncodedBytes > ^uint64(0)-certificates {
-			encodedBytesOK = false
-		} else {
-			wantEncodedBytes += certificates
-		}
-	}
-	_, wantFooterDigest := makeSnapshotArtifactFooter(
-		expected.Chunks, expected.SystemRows, expected.UserRows, expected.CaptureRows,
-		expected.PayloadBytes, expected.EncodedBytes,
-		expected.LastChunkDigest, expected.HeaderDigest, expected.ImageDigest,
-		expected.CaptureImageDigest,
-	)
-	if err != nil || headerDigest != expected.HeaderDigest ||
-		!encodedBytesOK || expected.EncodedBytes != wantEncodedBytes ||
-		expected.Digest != wantFooterDigest {
+	if !validSnapshotArtifactStream(stateEnvelope, &expected) {
 		return fmt.Errorf("%w: expected artifact identity", ErrSnapshotStage)
 	}
 	return nil

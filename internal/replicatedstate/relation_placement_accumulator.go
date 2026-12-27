@@ -161,30 +161,6 @@ func (a *relationPlacementAccumulator) removeDescriptor(point distribution.Keysp
 	return nil
 }
 
-func globalIndexProfilePoint(profile GlobalIndexProfile, key []byte) (distribution.KeyspacePoint, bool) {
-	if profile.IndexID == 0 || profile.Incarnation == 0 || profile.LocatorCount == 0 ||
-		profile.LocatorCount > 8 || profile.KeyEncoding != GlobalIndexKeyCanonicalTuple ||
-		profile.KeyArity == 0 || profile.KeyArity > distribution.KeyspaceWidth ||
-		profile.TupleVersion != distribution.CurrentTupleVersion ||
-		profile.MapperVersion != distribution.NativeMapperVersion ||
-		!distribution.ValidVirtualBucketBits(profile.BucketBits) {
-		return distribution.KeyspacePoint{}, false
-	}
-	point, consumed, ok := distribution.NativePointForEncodedTuplePrefix(
-		key, int(profile.KeyArity), profile.BucketBits,
-	)
-	if !ok {
-		return distribution.KeyspacePoint{}, false
-	}
-	if profile.Unique {
-		return point, consumed == len(key)
-	}
-	locatorBytes, ok := distribution.CanonicalTuplePrefixLen(
-		key[consumed:], int(profile.LocatorCount),
-	)
-	return point, ok && consumed+locatorBytes == len(key)
-}
-
 func (m *Machine) nextRelationPlacements(
 	changes []finalMutation,
 	plan commandPlan,

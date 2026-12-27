@@ -191,27 +191,6 @@ type SessionCapacityState struct {
 	ExecutionPinRecordCount uint64
 }
 
-func (m *Machine) validateCompletionResult(completion replication.CompletionView) error {
-	switch completion.ResultFormat {
-	case ResultFormatMutation:
-		if !isMutationResultCode(completion.ResultCode) {
-			return fmt.Errorf("%w: unsupported mutation result grammar", ErrCompletionCorrupt)
-		}
-		_, err := OpenMutationCompletionResult(completion.ResultCode, completion.InlineResult)
-		return err
-	case ResultFormatRouteGate:
-		if completion.ResultCode != ResultRouteGate {
-			return fmt.Errorf("%w: unsupported route-gate result grammar", ErrCompletionCorrupt)
-		}
-		if _, err := routegate.OpenOutcome(completion.InlineResult); err != nil {
-			return fmt.Errorf("%w: route-gate outcome", ErrCompletionCorrupt)
-		}
-		return nil
-	default:
-		return fmt.Errorf("%w: unsupported completion result grammar", ErrCompletionCorrupt)
-	}
-}
-
 // CommitClock returns the replicated commit clock of the published state.
 func (m *Machine) CommitClock() hlc.Timestamp {
 	m.mu.RLock()

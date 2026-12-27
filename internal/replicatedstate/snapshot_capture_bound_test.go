@@ -41,7 +41,7 @@ func TestSnapshotArtifactCaptureBoundProfilesPreserveResumeAndBase(t *testing.T)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got, err := snapshotArtifactCursorChunkLimit(cursor); err != nil || got != limit {
+				if got, err := validateSnapshotArtifactCursor(cursor, nil); err != nil || got != limit {
 					t.Fatalf("persisted cursor changed ceiling: %d %v", got, err)
 				}
 				resumed, _, err := ContinueSnapshotArtifact(bytes.NewReader(artifact[cursor.Offset():]), cursor, SnapshotArtifactCallbacks{})
@@ -85,7 +85,7 @@ func TestSnapshotArtifactEnforcesHistoricalCeilingBeforePayloadRead(t *testing.T
 	}
 	for _, limit := range []uint32{legacySnapshotArtifactChunkBytes - 1, legacySnapshotArtifactChunkBytes + 1, MaxSnapshotArtifactChunkBytes + 1} {
 		binary.LittleEndian.PutUint32(artifact[28:32], limit)
-		if _, _, _, err := readSnapshotArtifactHeader(bytes.NewReader(artifact)); !errors.Is(err, ErrSnapshotArtifactBound) {
+		if _, _, _, _, err := readSnapshotArtifactHeader(bytes.NewReader(artifact), nil); !errors.Is(err, ErrSnapshotArtifactBound) {
 			t.Fatalf("unknown ceiling %d accepted: %v", limit, err)
 		}
 	}

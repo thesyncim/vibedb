@@ -89,12 +89,7 @@ func TestSnapshotBaseInstallBindsExactOpenedImage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			forged := cloneSnapshotArtifactManifest(manifest)
 			mutate(&forged)
-			_, forged.Digest = makeSnapshotArtifactFooter(
-				forged.Chunks, forged.SystemRows, forged.UserRows, forged.CaptureRows,
-				forged.PayloadBytes, forged.EncodedBytes,
-				forged.LastChunkDigest, forged.HeaderDigest, forged.ImageDigest,
-				forged.CaptureImageDigest,
-			)
+			forged.Digest = testSnapshotFooterDigest(&forged)
 			base, err := BuildSnapshotBase(forged, source.bootstrap)
 			if err != nil {
 				t.Fatalf("self-consistent forged base build: %v", err)
@@ -132,12 +127,7 @@ func TestSnapshotBaseInstallAuditsImageAfterLiveApply(t *testing.T) {
 		_, manifest := writeSnapshotArtifactFixture(t, snapshot)
 		forged := cloneSnapshotArtifactManifest(manifest)
 		forged.ImageDigest[0] ^= 1
-		_, forged.Digest = makeSnapshotArtifactFooter(
-			forged.Chunks, forged.SystemRows, forged.UserRows, forged.CaptureRows,
-			forged.PayloadBytes, forged.EncodedBytes,
-			forged.LastChunkDigest, forged.HeaderDigest, forged.ImageDigest,
-			forged.CaptureImageDigest,
-		)
+		forged.Digest = testSnapshotFooterDigest(&forged)
 		base, err := BuildSnapshotBase(forged, machine.bootstrap)
 		if err != nil {
 			t.Fatalf("self-consistent forged base build: %v", err)
@@ -367,4 +357,11 @@ func FuzzOpenSnapshotBase(f *testing.F) {
 // logical tick over the commit clock it applies on), as Raft appends it.
 func testStampedEntryData(command []byte) []byte {
 	return raftmodel.AppendEntryData(nil, raftmodel.EntryStamp{Form: raftmodel.EntryStampDelta, Logical: 1}, command)
+}
+
+func testSnapshotFooterDigest(m *SnapshotArtifactManifest) [sha256.Size]byte {
+	scratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	defer snapshotSHA256Pool.Put(scratch)
+	_, digest := makeSnapshotArtifactFooter(m, scratch)
+	return digest
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -36,13 +37,12 @@ func AppendSnapshotArtifactCursor(
 	dst []byte,
 	cursor *SnapshotArtifactCursor,
 ) ([]byte, error) {
-	if err := validateSnapshotArtifactCursor(cursor); err != nil {
+	if _, err := validateSnapshotArtifactCursor(cursor, nil); err != nil {
 		return dst, err
 	}
-	stateEnvelope, err := AppendState(nil, cursor.manifest.State)
-	if err != nil {
-		return dst, fmt.Errorf("%w: cursor state", ErrSnapshotArtifact)
-	}
+	// Validation has already compared this owned envelope byte for byte
+	// with a canonical encoding of the cursor state.
+	stateEnvelope := cursor.expectedStateDocument
 	relationBytes := 0
 	if cursor.manifest.Bundle {
 		relationBytes = snapshotArtifactCursorRelationHeaderBytes
@@ -57,7 +57,7 @@ func AppendSnapshotArtifactCursor(
 		return dst, fmt.Errorf("%w: cursor bytes", ErrSnapshotArtifactBound)
 	}
 	region := writableAppendRegion(dst, total)
-	if byteSlicesOverlap(region, cursor.manifest.UserTable) {
+	if byteSlicesOverlap(region, cursor.manifest.UserTable) || byteSlicesOverlap(region, stateEnvelope) {
 		return dst, ErrCodecAlias
 	}
 	for i := range cursor.manifest.Relations {
@@ -237,8 +237,132 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 			return nil, fmt.Errorf("%w: cursor trailing relation", ErrSnapshotArtifact)
 		}
 	}
-	if err := validateSnapshotArtifactCursor(cursor); err != nil {
+	if _, err := validateSnapshotArtifactCursor(cursor, nil); err != nil {
 		return nil, err
 	}
 	return cursor, nil
+}
+
+func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor, hashScratch *snapshotSHA256Scratch) (uint32, error) {
+	if cursor == nil || cursor.encodedBytes == 0 ||
+		cursor.nextSequence != cursor.manifest.Chunks ||
+		cursor.previousDigest != cursor.manifest.LastChunkDigest ||
+		cursor.manifest.ImageDigest != ([sha256.Size]byte{}) ||
+		cursor.manifest.CaptureImageDigest != ([sha256.Size]byte{}) ||
+		cursor.manifest.Digest != ([sha256.Size]byte{}) || cursor.manifest.EncodedBytes != 0 ||
+		cursor.manifest.HeaderDigest == ([sha256.Size]byte{}) ||
+		cursor.captureImageDigest == ([sha256.Size]byte{}) ||
+		cursor.manifest.TargetChunkBytes < MinSnapshotArtifactChunkBytes ||
+		cursor.manifest.TargetChunkBytes > MaxSnapshotArtifactChunkBytes ||
+		(cursor.currentTable != SnapshotArtifactSystem &&
+			cursor.currentTable != SnapshotArtifactUser &&
+			cursor.currentTable != SnapshotArtifactCapture) ||
+		cursor.previousKeyBytes > replication.MaxMutationKeyBytes ||
+		len(cursor.expectedStateDocument) == 0 {
+		return 0, fmt.Errorf("%w: resume cursor", ErrSnapshotArtifact)
+	}
+	completedRelations := 0
+	if cursor.manifest.Bundle {
+		if len(cursor.manifest.Relations) < 2 ||
+			len(cursor.manifest.Relations) > replication.MaxRelationsPerBundle ||
+			cursor.manifest.RelationManifestDigest == ([sha256.Size]byte{}) {
+			return 0, fmt.Errorf("%w: resume relations", ErrSnapshotArtifact)
+		}
+		var relationRows uint64
+		for i := range cursor.manifest.Relations {
+			relation := &cursor.manifest.Relations[i]
+			if !validSnapshotRelation(relation, i) ||
+				relationRows > math.MaxUint64-relation.Rows {
+				return 0, fmt.Errorf("%w: resume relation identity", ErrSnapshotArtifact)
+			}
+			if duplicateSnapshotTable(cursor.manifest.Relations[:i], relation.Table) {
+				return 0, fmt.Errorf("%w: duplicate resume relation", ErrSnapshotArtifact)
+			}
+			if relation.ImageDigest != ([sha256.Size]byte{}) {
+				if completedRelations != i {
+					return 0, fmt.Errorf("%w: resume relation prefix", ErrSnapshotArtifact)
+				}
+				completedRelations++
+			} else if i < completedRelations || i > completedRelations && relation.Rows != 0 {
+				return 0, fmt.Errorf("%w: resume relation rows", ErrSnapshotArtifact)
+			}
+			relationRows += relation.Rows
+		}
+		if relationRows != cursor.manifest.UserRows ||
+			cursor.nextRelation != replication.RelationID(completedRelations+1) ||
+			!bytes.Equal(cursor.manifest.UserTable, cursor.manifest.Relations[0].Table) {
+			return 0, fmt.Errorf("%w: resume relation counters", ErrSnapshotArtifact)
+		}
+	} else if len(cursor.manifest.Relations) != 0 ||
+		cursor.manifest.RelationManifestDigest != ([sha256.Size]byte{}) || cursor.nextRelation != 0 {
+		return 0, fmt.Errorf("%w: resume singleton relation", ErrSnapshotArtifact)
+	}
+	if hashScratch == nil {
+		hashScratch = snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+		defer snapshotSHA256Pool.Put(hashScratch)
+	}
+	stateEnvelope, err := AppendState(hashScratch.stateBuf[:0], cursor.manifest.State)
+	if err != nil || !bytes.Equal(stateEnvelope, cursor.expectedStateDocument) {
+		return 0, fmt.Errorf("%w: resume state", ErrSnapshotArtifact)
+	}
+	if len(cursor.manifest.UserTable) == 0 ||
+		len(cursor.manifest.UserTable) > replication.MaxTableBytes ||
+		!utf8.Valid(cursor.manifest.UserTable) ||
+		bytes.IndexByte(cursor.manifest.UserTable, 0) >= 0 {
+		return 0, fmt.Errorf("%w: resume collection", ErrSnapshotArtifact)
+	}
+	chunkLimit, headerLen, headerOK := matchSnapshotArtifactHeader(stateEnvelope, &cursor.manifest, hashScratch)
+	wantEncodedBytes, encodedBytesOK := snapshotArtifactEncodedBytes(
+		headerLen, cursor.manifest.Chunks, cursor.manifest.PayloadBytes,
+		uint64(completedRelations), false,
+	)
+	if !headerOK ||
+		!encodedBytesOK || cursor.encodedBytes != wantEncodedBytes ||
+		!snapshotSystemRowsWithinState(cursor.manifest.State, cursor.manifest.SystemRows, cursor.uncountedSystemRows) {
+		return 0, fmt.Errorf("%w: resume header identity", ErrSnapshotArtifact)
+	}
+	if cursor.manifest.Chunks == 0 && completedRelations == 0 {
+		if cursor.encodedBytes != headerLen || cursor.nextSequence != 0 ||
+			cursor.manifest.SystemRows != 0 || cursor.manifest.UserRows != 0 ||
+			cursor.manifest.CaptureRows != 0 ||
+			cursor.manifest.PayloadBytes != 0 || cursor.previousKeyBytes != 0 ||
+			cursor.currentTable != SnapshotArtifactSystem || cursor.stateRowSeen ||
+			cursor.uncountedSystemRows != 0 ||
+			cursor.previousDigest != cursor.manifest.HeaderDigest ||
+			cursor.captureImageDigest != snapshotArtifactEmptyCaptureImageDigest() {
+			return 0, fmt.Errorf("%w: empty resume prefix", ErrSnapshotArtifact)
+		}
+		return chunkLimit, nil
+	}
+	// Past the system table every system row is behind the cursor: the
+	// rows are exactly the state's counted total plus the uncounted tally.
+	wantSystemRows, systemRowsOK := stateSystemRowCount(cursor.manifest.State)
+	if !systemRowsOK || wantSystemRows > math.MaxUint64-cursor.uncountedSystemRows {
+		return 0, fmt.Errorf("%w: resume system rows", ErrSnapshotArtifact)
+	}
+	wantSystemRows += cursor.uncountedSystemRows
+	if cursor.encodedBytes <= headerLen || cursor.previousKeyBytes == 0 ||
+		!cursor.stateRowSeen || cursor.manifest.SystemRows == 0 ||
+		cursor.currentTable == SnapshotArtifactSystem &&
+			(cursor.manifest.UserRows != 0 || cursor.manifest.CaptureRows != 0) ||
+		cursor.currentTable == SnapshotArtifactUser &&
+			(cursor.manifest.SystemRows != wantSystemRows ||
+				cursor.manifest.CaptureRows != 0) ||
+		cursor.currentTable == SnapshotArtifactCapture &&
+			(cursor.manifest.SystemRows != wantSystemRows) ||
+		(cursor.manifest.CaptureRows == 0) !=
+			(cursor.captureImageDigest == snapshotArtifactEmptyCaptureImageDigest()) {
+		// A relation certificate is a safe zero-row boundary and intentionally
+		// clears the previous key before the next dense relation.
+		if !cursor.manifest.Bundle || cursor.currentTable != SnapshotArtifactUser ||
+			cursor.previousKeyBytes != 0 || completedRelations == 0 ||
+			cursor.manifest.CaptureRows != 0 || !cursor.stateRowSeen ||
+			cursor.captureImageDigest != snapshotArtifactEmptyCaptureImageDigest() ||
+			cursor.manifest.SystemRows != wantSystemRows ||
+			completedRelations < len(cursor.manifest.Relations) &&
+				cursor.manifest.Relations[completedRelations].Rows != 0 {
+			return 0, fmt.Errorf("%w: resume prefix state", ErrSnapshotArtifact)
+		}
+	}
+	return chunkLimit, nil
 }

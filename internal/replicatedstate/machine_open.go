@@ -218,11 +218,9 @@ func OpenBundle(
 	if !ok || systemSnapshot == nil {
 		return nil, fmt.Errorf("%w: missing system snapshot", ErrInconsistentSnapshot)
 	}
-	openedTransactions := scannedTransactions{resumeLedgerBootstrap: options.ResumeLedgerBootstrap}
-	state, present, sessionCount, slotCount, authorityCount, openedRouteGate, err := scanSessionSystemSnapshot(
-		systemSnapshot, options.MaxSessions, options.RetryWindow,
-		options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes,
-		options.RequestLedgerRange, m.routeGateMaxRecords, &openedTransactions,
+	var openedTransactions scannedTransactions
+	state, present, openedRouteGate, err := scanSystemSnapshot(
+		systemSnapshot, &options, m.routeGateMaxRecords, &openedTransactions,
 	)
 	if err != nil {
 		return nil, err
@@ -256,7 +254,7 @@ func OpenBundle(
 			}
 			relationRowsPresent = false
 		}
-		if sessionCount != 0 || slotCount != 0 || relationRowsPresent {
+		if relationRowsPresent {
 			return nil, fmt.Errorf("%w: uninitialized system with durable rows", ErrStateCorrupt)
 		}
 		m.state = State{
@@ -310,12 +308,10 @@ func OpenBundle(
 		)
 	}
 	sourceRecovery := options.SchemaSourceRecovery != nil
-	if state.BootstrapDigest != bootstrapDigest || state.SessionCount != sessionCount ||
-		state.SessionSlotCount != slotCount || state.AuthorityBindingCount != authorityCount ||
-		state.SessionCount > options.MaxSessions {
-		return nil, fmt.Errorf("%w: persisted publication bootstrap_match=%v sessions=%d/%d slots=%d/%d authorities=%d/%d max_sessions=%d",
-			ErrStateCorrupt, state.BootstrapDigest == bootstrapDigest, state.SessionCount, sessionCount,
-			state.SessionSlotCount, slotCount, state.AuthorityBindingCount, authorityCount, options.MaxSessions)
+	if state.BootstrapDigest != bootstrapDigest {
+		return nil, fmt.Errorf("%w: persisted publication bootstrap_match=false sessions=%d/%d slots=%d/%d authorities=%d/%d max_sessions=%d",
+			ErrStateCorrupt, state.SessionCount, state.SessionCount, state.SessionSlotCount, state.SessionSlotCount,
+			state.AuthorityBindingCount, state.AuthorityBindingCount, options.MaxSessions)
 	}
 	if sourceRecovery {
 		if err := m.validateOpenedSchemaSource(state, prepared); err != nil {
