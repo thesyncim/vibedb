@@ -45,7 +45,6 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 				t.Fatal(err)
 			}
 			wal, database, apply := member.WAL, member.Database, member.Apply
-			base, applyID := member.Base, member.ApplyIdentity
 			t.Cleanup(func() { _ = apply.Close(); _ = database.Close(); _ = wal.Close() })
 			seedIncarnation, err := wal.BeginIncarnation()
 			if err != nil {
@@ -60,11 +59,11 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 				}
 			})
 			manifest := rf3Manifest{SQL: rf3ManifestSQL{Path: member.SQLPath, IdentityPath: filepath.Join(options.Root, "original-sql.json"), ApplyIdentityPath: filepath.Join(options.Root, "original-apply.json")}}
-			baseBytes, err := base.MarshalJSON()
+			baseBytes, err := member.Base.MarshalJSON()
 			if err != nil {
 				t.Fatal(err)
 			}
-			applyBytes, err := applyID.MarshalJSON()
+			applyBytes, err := member.ApplyIdentity.MarshalJSON()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -130,7 +129,7 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 				if err := errors.Join(apply.Close(), database.Close(), wal.Close()); err != nil {
 					t.Fatal(err)
 				}
-				base, applyID, err = loadRF3RetainedIdentities(manifest)
+				base, applyID, err := loadRF3RetainedIdentities(manifest)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -138,7 +137,7 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 				if err != nil {
 					t.Fatal(err)
 				}
-				base, applyID, database, apply, err = openRF3RetainedApply(member.SQLPath, wal, base, applyID)
+				base, _, database, apply, err = openRF3RetainedApply(member.SQLPath, wal, base, applyID)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -190,7 +189,7 @@ func testRF3SchemaLineageRepeatedCommittedSourceRecovery(t *testing.T, online bo
 				if err != nil {
 					t.Fatal(err)
 				}
-				base, applyID, database, apply, err = openRF3RetainedApply(member.SQLPath, wal, base, applyID)
+				_, _, database, apply, err = openRF3RetainedApply(member.SQLPath, wal, base, applyID)
 				if err != nil {
 					t.Fatal(err)
 				}

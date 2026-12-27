@@ -11,6 +11,20 @@ type rf3SnapshotFenceSource interface {
 	SnapshotAuthorizationFence() (replicatedstate.SnapshotFence, error)
 }
 
+// The target may be static or newly enrolled. Both must match the same
+// committed source publication before any snapshot bytes are served.
+func rf3SnapshotFenceMatches(fence *replicatedstate.SnapshotFence, descriptor *snapshottransfer.Descriptor) bool {
+	binding := &fence.Binding
+	group := raftmember.GroupKey{
+		ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
+		TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch, ShardIncarnation: binding.ShardIncarnation,
+		GroupID: binding.GroupID,
+	}
+	return fence.Applied != 0 && fence.RelationManifestDigest != ([32]byte{}) &&
+		group == descriptor.Group && descriptor.SchemaGeneration == binding.SchemaGeneration &&
+		descriptor.ReplicaSetVersion == fence.ReplicaSetVersion
+}
+
 func rf3SnapshotDataAuthorizer(source rf3SnapshotFenceSource, identity raftmember.RuntimeIdentity,
 	target rf3ManifestEnrolledTarget,
 ) snapshottransfer.AuthorizeFunc {
@@ -21,15 +35,7 @@ func rf3SnapshotDataAuthorizer(source rf3SnapshotFenceSource, identity raftmembe
 			return false
 		}
 		fence, err := source.SnapshotAuthorizationFence()
-		if err != nil || fence.Applied == 0 || fence.RelationManifestDigest == ([32]byte{}) {
-			return false
-		}
-		binding := fence.Binding
-		group := raftmember.GroupKey{ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
-			TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch, ShardIncarnation: binding.ShardIncarnation,
-			GroupID: binding.GroupID}
-		return group == descriptor.Group && descriptor.SchemaGeneration == binding.SchemaGeneration &&
-			descriptor.ReplicaSetVersion == fence.ReplicaSetVersion
+		return err == nil && rf3SnapshotFenceMatches(&fence, &descriptor)
 	}
 }
 
@@ -69,14 +75,6 @@ func rf3DynamicSnapshotDataAuthorizer(registry *rafttransport.StaticRegistry,
 			return false
 		}
 		fence, err := source.SnapshotAuthorizationFence()
-		if err != nil || fence.Applied == 0 || fence.RelationManifestDigest == ([32]byte{}) {
-			return false
-		}
-		binding := fence.Binding
-		group := raftmember.GroupKey{ClusterID: binding.ClusterID, ClusterIncarnation: binding.ClusterIncarnation,
-			TopologyRecoveryEpoch: binding.TopologyRecoveryEpoch, ShardIncarnation: binding.ShardIncarnation,
-			GroupID: binding.GroupID}
-		return group == descriptor.Group && descriptor.SchemaGeneration == binding.SchemaGeneration &&
-			descriptor.ReplicaSetVersion == fence.ReplicaSetVersion
+		return err == nil && rf3SnapshotFenceMatches(&fence, &descriptor)
 	}
 }

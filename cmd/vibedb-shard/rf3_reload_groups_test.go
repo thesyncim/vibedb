@@ -89,6 +89,15 @@ func TestRF3AppendPreservesCertifiedAndPendingSplitState(t *testing.T) {
 	}
 }
 
+// Append-only cases use the production transition checks with retirement
+// explicitly excluded.
+func validateRF3GroupAppend(current, next rf3Manifest) error {
+	if len(next.groupBundles()) < len(current.groupBundles()) {
+		return errInvalidRF3Manifest
+	}
+	return validateRF3GroupTransition(current, next)
+}
+
 func TestRF3ReloadOnlyAppendsIndependentPreparedGroups(t *testing.T) {
 	base, err := parseRF3Manifest([]byte(canonicalRF3Manifest))
 	if err != nil {

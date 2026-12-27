@@ -120,6 +120,52 @@ func (s *outageStore) Head(ctx context.Context, key string) (pitr.ObjectInfo, er
 	return s.ObjectStore.Head(ctx, key)
 }
 
+func TestPITRStableSourcesZeroAlloc(t *testing.T) {
+	const group = "orders/s0/gen-1"
+	first, reopened := new(mockPITRWALSource), new(mockPITRWALSource)
+	a := pitrShardArchiver{
+		runtime: newPITRRuntime(0, nil),
+		static:  []pitrGroupSource{{Name: group, LogKey: 3, Log: first}},
+	}
+	if a.cursors.advanceString(group, 0) || a.cursors.next.Len() != 0 ||
+		!a.cursors.advanceString(group, 42) || a.cursors.advanceString(group, 41) {
+		t.Fatal("cursor must start positive and advance monotonically")
+	}
+	if err := a.reconcileLocked(); err != nil {
+		t.Fatal(err)
+	}
+	holds := a.runtime.holds.Load()
+	hold := (*holds)[3]
+	if hold == nil || hold.next.Load() != 42 {
+		t.Fatal("hold did not start at the durable cursor")
+	}
+	a.static[0].Log = reopened
+	next := uint64(42)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if err := a.reconcileLocked(); err != nil {
+			t.Fatal(err)
+		}
+		next++
+		if !a.cursors.advanceString(group, next) || a.cursors.advanceString(group, next) {
+			t.Fatal("cursor must advance once per new index")
+		}
+		hold.next.Store(next)
+	}); allocs != 0 {
+		t.Fatalf("stable source reconciliation and cursor update allocated %v times per run", allocs)
+	}
+	if a.sources[0].Log != reopened || a.sources[0].hold != hold || a.runtime.holds.Load() != holds {
+		t.Fatal("reopening a log must refresh the view and preserve the checkpoint hold")
+	}
+	a.static[0].LogKey = 4
+	if err := a.reconcileLocked(); err != nil {
+		t.Fatal(err)
+	}
+	replaced := *a.runtime.holds.Load()
+	if replaced[3] != nil || replaced[4] == nil || replaced[4] == hold || replaced[4].next.Load() != next {
+		t.Fatal("a new log key must get a new hold seeded from the group cursor")
+	}
+}
+
 func TestPITRFlagsDisabledAndValidation(t *testing.T) {
 	fs := flag.NewFlagSet("test-disabled", flag.ContinueOnError)
 	b := registerPITRFlags(fs)

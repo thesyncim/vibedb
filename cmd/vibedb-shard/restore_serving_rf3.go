@@ -6,11 +6,46 @@ import (
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
+	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
+
+// Both the native authority and the control service must see the same gate
+// for each restored group. An ordinary startup needs no restore inventory.
+type rf3RestoreGates struct {
+	byGroup    map[raftmember.GroupKey]*shardservice.RestoreServingGate
+	operations map[raftmember.GroupKey][32]byte
+	gates      []*shardservice.RestoreServingGate
+}
+
+func newRF3RestoreGates(prepared []preparedRF3Group, identities []raftmember.RuntimeIdentity,
+	node rafttransport.NodeID,
+) (rf3RestoreGates, error) {
+	var result rf3RestoreGates
+	for i := range prepared {
+		item := &prepared[i]
+		if item.restoreOperation == ([32]byte{}) {
+			continue
+		}
+		gate, err := shardservice.NewRestoreServingGate(identities[i], node, item.restoreOperation)
+		if err != nil {
+			return rf3RestoreGates{}, err
+		}
+		if result.byGroup == nil {
+			result.byGroup = make(map[raftmember.GroupKey]*shardservice.RestoreServingGate)
+			result.operations = make(map[raftmember.GroupKey][32]byte)
+			result.gates = make([]*shardservice.RestoreServingGate, 0, len(prepared))
+		}
+		group := groupFromBinding(item.base.Binding)
+		result.byGroup[group] = gate
+		result.operations[group] = item.restoreOperation
+		result.gates = append(result.gates, gate)
+	}
+	return result, nil
+}
 
 // The target catalog must commit its one-time activation witness before normal
 // serving can open. This exception admits only that exact row and its bounded
