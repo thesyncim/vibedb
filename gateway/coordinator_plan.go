@@ -1440,19 +1440,7 @@ func (s *coordinatorSources) fragment(table string, index int) string {
 			if written > 0 {
 				buf = append(buf, ',')
 			}
-			buf = append(buf, '"')
-			if strings.IndexByte(column, '"') < 0 {
-				buf = append(buf, column...)
-			} else {
-				for i := 0; i < len(column); i++ {
-					ch := column[i]
-					buf = append(buf, ch)
-					if ch == '"' {
-						buf = append(buf, '"')
-					}
-				}
-			}
-			buf = append(buf, '"')
+			buf = appendQuotedSQLIdentifier(buf, column)
 			if multi {
 				buf = append(buf, " AS c"...)
 				buf = strconv.AppendInt(buf, int64(written), 10)
@@ -1470,19 +1458,8 @@ func (s *coordinatorSources) fragment(table string, index int) string {
 		buf = strconv.AppendInt(buf, int64(index), 10)
 		buf = append(buf, " AS __source"...)
 	}
-	buf = append(buf, " FROM \""...)
-	if strings.IndexByte(table, '"') < 0 {
-		buf = append(buf, table...)
-	} else {
-		for i := 0; i < len(table); i++ {
-			ch := table[i]
-			buf = append(buf, ch)
-			if ch == '"' {
-				buf = append(buf, '"')
-			}
-		}
-	}
-	buf = append(buf, '"')
+	buf = append(buf, " FROM "...)
+	buf = appendQuotedSQLIdentifier(buf, table)
 	return string(buf)
 }
 

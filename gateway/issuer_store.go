@@ -120,7 +120,7 @@ func OpenGatewayIssuerStore(options GatewayIssuerStoreOptions) (*GatewayIssuerSt
 			if _, err = io.ReadFull(rand.Reader, lanes[index][:]); err != nil {
 				return fail(err)
 			}
-			if lanes[index] != (requestledger.IssuerLane{}) && uniqueGatewayIssuerLane(lanes, index) {
+			if lanes[index] != (requestledger.IssuerLane{}) && !slices.Contains(lanes[:index], lanes[index]) {
 				break
 			}
 		}
@@ -138,15 +138,6 @@ func OpenGatewayIssuerStore(options GatewayIssuerStoreOptions) (*GatewayIssuerSt
 	}
 	return &GatewayIssuerStore{lock: lock, installation: installation,
 		epoch: epoch, lanes: lanes, secret: secret}, nil
-}
-
-func uniqueGatewayIssuerLane(lanes []requestledger.IssuerLane, index int) bool {
-	for prior := 0; prior < index; prior++ {
-		if lanes[prior] == lanes[index] {
-			return false
-		}
-	}
-	return true
 }
 
 func installGatewayIssuerStore(path string, raw []byte) error {
@@ -210,7 +201,7 @@ func (store *GatewayIssuerStore) RequestKey(grant GatewayIssuerLaneGrant,
 	}
 	if store.closed.Load() || request == (requestledger.RequestID{}) || sequence == 0 ||
 		grant.Installation != store.installation || grant.Epoch != store.epoch ||
-		!gatewayIssuerStoreHasLane(store.lanes, grant.Lane) {
+		!slices.Contains(store.lanes, grant.Lane) {
 		return requestledger.RequestKey{}, ErrGatewayIssuerGrant
 	}
 	want := gatewayIssuerGrantAuthenticator(store.secret, grant)
@@ -224,15 +215,6 @@ func (store *GatewayIssuerStore) RequestKey(grant GatewayIssuerLaneGrant,
 		return requestledger.RequestKey{}, ErrGatewayIssuerGrant
 	}
 	return key, nil
-}
-
-func gatewayIssuerStoreHasLane(lanes []requestledger.IssuerLane, lane requestledger.IssuerLane) bool {
-	for index := range lanes {
-		if lanes[index] == lane {
-			return true
-		}
-	}
-	return false
 }
 
 func (store *GatewayIssuerStore) Close() error {
@@ -256,7 +238,7 @@ func appendGatewayIssuerStoreRecord(dst []byte, installation replication.ID128, 
 		return dst, ErrGatewayIssuerStore
 	}
 	for index := range lanes {
-		if lanes[index] == (requestledger.IssuerLane{}) || !uniqueGatewayIssuerLane(lanes, index) {
+		if lanes[index] == (requestledger.IssuerLane{}) || slices.Contains(lanes[:index], lanes[index]) {
 			return dst, ErrGatewayIssuerStore
 		}
 	}
@@ -308,7 +290,7 @@ func openGatewayIssuerStoreRecord(raw []byte) (replication.ID128, uint64,
 		return replication.ID128{}, 0, nil, replication.Digest{}, ErrGatewayIssuerStore
 	}
 	for index := range lanes {
-		if lanes[index] == (requestledger.IssuerLane{}) || !uniqueGatewayIssuerLane(lanes, index) {
+		if lanes[index] == (requestledger.IssuerLane{}) || slices.Contains(lanes[:index], lanes[index]) {
 			return replication.ID128{}, 0, nil, replication.Digest{}, ErrGatewayIssuerStore
 		}
 	}
