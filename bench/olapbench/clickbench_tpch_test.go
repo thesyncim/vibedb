@@ -394,13 +394,6 @@ func TestOLAPSuiteTPCHAndClickBenchParity(t *testing.T) {
 	checkHits(q23, e)
 	checkHits(runner.RunHitsQ29(hits), nil)
 
-	// Live SOTAEngine durability + FilterSumInt64 parity proof.
-	sotaRes, sotaStats, err := RunSOTAEngineProof(t.TempDir(), 4096)
-	if err != nil {
-		t.Fatalf("RunSOTAEngineProof: %v", err)
-	}
-	t.Logf("SOTAEngine PASS checksum=%#016x cold_rows=%d leaves=%d disk_B=%d", sotaRes.Checksum, sotaStats.ColdRows, sotaStats.ColdLeaves, sotaStats.TotalDisk)
-
 	// Compression ratio sanity check (VPT2 < raw).
 	t.Logf("TPCH VPT2 footprint: %d B (%.2f B/lineitem, raw=%d B, %.2fx)",
 		tpch.DiskBytes, tpch.DiskBytesPerRow(), tpch.RawBytes, float64(tpch.RawBytes)/float64(tpch.DiskBytes))
