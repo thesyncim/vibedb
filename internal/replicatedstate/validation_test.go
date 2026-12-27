@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -543,8 +544,25 @@ func TestValidatedOpenAndExplicitAuditRouteEveryExtantRow(t *testing.T) {
 	}
 }
 
+func validateTestCompletionResult(completion replication.CompletionView) error {
+	switch completion.ResultFormat {
+	case ResultFormatMutation:
+		_, err := OpenMutationCompletionResult(completion.ResultCode, completion.InlineResult)
+		return err
+	case ResultFormatRouteGate:
+		if completion.ResultCode != ResultRouteGate {
+			return ErrCompletionCorrupt
+		}
+		if _, err := routegate.OpenOutcome(completion.InlineResult); err != nil {
+			return ErrCompletionCorrupt
+		}
+		return nil
+	default:
+		return ErrCompletionCorrupt
+	}
+}
+
 func TestCompletionResultGrammar(t *testing.T) {
-	fixture := newValidatedMachineFixture(t, mutationValidatorFuncs{}, nil)
 	for _, code := range []uint32{
 		ResultApplied, ResultTargetBound, ResultWrongShard, ResultSessionRetired,
 		ResultSessionOpened, ResultSessionRenewed, ResultSessionRevoked,
@@ -554,7 +572,7 @@ func TestCompletionResultGrammar(t *testing.T) {
 		if code == ResultApplied {
 			result, _ = AppendMutationCompletionResult(nil, code, 0)
 		}
-		if err := fixture.machine.validateCompletionResult(replication.CompletionView{
+		if err := validateTestCompletionResult(replication.CompletionView{
 			ResultFormat: ResultFormatMutation, ResultCode: code, InlineResult: result,
 		}); err != nil {
 			t.Fatalf("rejected result code %d: %v", code, err)
@@ -567,7 +585,7 @@ func TestCompletionResultGrammar(t *testing.T) {
 		{ResultFormat: ResultFormatMutation, ResultCode: ResultApplied},
 		{ResultFormat: ResultFormatMutation, ResultCode: ResultIndexConflict, InlineResult: make([]byte, 8)},
 	} {
-		if err := fixture.machine.validateCompletionResult(completion); !errors.Is(err, ErrCompletionCorrupt) {
+		if err := validateTestCompletionResult(completion); !errors.Is(err, ErrCompletionCorrupt) {
 			t.Fatalf("accepted invalid completion grammar %+v: %v", completion, err)
 		}
 	}

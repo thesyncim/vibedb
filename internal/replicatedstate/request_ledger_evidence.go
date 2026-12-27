@@ -6,19 +6,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
 
-func requestLedgerSchemaReleaseEvidenceAvailable(record requestledger.SchemaPinReleaseRecord) bool {
-	command, err := executionpin.OpenCommand(record.Command)
-	if err != nil || !requestLedgerSchemaReleaseCommandMatches(record, command) {
-		return false
-	}
-	proof, err := executionpin.OpenCompletion(record.Completion)
-	if err != nil {
-		return false
-	}
-	authority, err := executionpin.ReleaseAuthorityDigest(record.Command)
-	return err == nil && executionpin.ValidateReleasePair(command, proof, authority) == nil
-}
-
 func requestLedgerSchemaReleaseCommandAvailable(record requestledger.SchemaPinReleaseRecord) bool {
 	command, err := executionpin.OpenCommand(record.Command)
 	return err == nil && requestLedgerSchemaReleaseCommandMatches(record, command)

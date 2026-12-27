@@ -177,6 +177,20 @@ func TestBundleSnapshotArtifactFailedCallbackDoesNotAdvancePriorCursor(t *testin
 	if !errors.Is(err, callbackErr) || next == nil || next.Offset() != cursor.Offset() {
 		t.Fatalf("failed callback next=%d prior=%d err=%v", next.Offset(), cursor.Offset(), err)
 	}
+	_, next, err = ContinueSnapshotArtifact(
+		bytes.NewReader(artifact[prefixEnd:]), cursor, SnapshotArtifactCallbacks{
+			Chunk: func(_ SnapshotArtifactCheckpoint, _ *SnapshotArtifactCursor) error {
+				return callbackErr
+			},
+		},
+	)
+	if !errors.Is(err, callbackErr) {
+		t.Fatalf("chunk callback error = %v", err)
+	}
+	rolledBack, err := AppendSnapshotArtifactCursor(nil, next)
+	if err != nil || !bytes.Equal(rolledBack, rawBefore) {
+		t.Fatalf("failed chunk changed verified prefix: %v", err)
+	}
 	rawAfter, err := AppendSnapshotArtifactCursor(nil, cursor)
 	if err != nil || !bytes.Equal(rawAfter, rawBefore) {
 		t.Fatalf("prior cursor mutated after callback failure: equal=%v err=%v",
@@ -255,7 +269,7 @@ func TestBundleSnapshotArtifactMaximumRelationHeaderAndCursorAreBounded(t *testi
 	if err != nil || len(header) > maxSnapshotArtifactHeaderBytes {
 		t.Fatalf("header bytes=%d err=%v", len(header), err)
 	}
-	manifest, expectedState, encodedBytes, err := readSnapshotArtifactHeader(bytes.NewReader(header))
+	manifest, expectedState, encodedBytes, _, err := readSnapshotArtifactHeader(bytes.NewReader(header), nil)
 	if err != nil || len(manifest.Relations) != replication.MaxRelationsPerBundle ||
 		manifest.HeaderDigest != digest {
 		t.Fatalf("manifest relations=%d digest=%x err=%v",
@@ -281,7 +295,7 @@ func TestBundleSnapshotArtifactMaximumRelationHeaderAndCursorAreBounded(t *testi
 func TestBundleSnapshotArtifactRejectsRelationCertificateBeforeState(t *testing.T) {
 	artifact, _, snapshot := bundleSnapshotArtifactFixture(t)
 	defer snapshot.Close()
-	headerManifest, _, headerBytes, err := readSnapshotArtifactHeader(bytes.NewReader(artifact))
+	headerManifest, _, headerBytes, _, err := readSnapshotArtifactHeader(bytes.NewReader(artifact), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

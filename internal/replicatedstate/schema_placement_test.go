@@ -13,7 +13,7 @@ import (
 type schemaPlacementValidator struct{}
 
 func (schemaPlacementValidator) GlobalIndexPlacementPoint(key []byte) (distribution.KeyspacePoint, bool) {
-	return globalIndexProfilePoint(testGlobalIndexProfile(91, 7, 1, true), key)
+	return testGlobalIndexProfile(91, 7, 1, true).GlobalIndexStorageKeyPoint(key)
 }
 func (schemaPlacementValidator) GlobalIndexPlacementRange() distribution.KeyRange {
 	return testBinding().OwnedRange

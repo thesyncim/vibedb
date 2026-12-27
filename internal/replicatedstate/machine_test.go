@@ -16,6 +16,30 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
+// Single-relation fixtures use the same bundle cut and planner as apply.
+func (m *Machine) captureApplyCut() (durable.DatabaseSnapshot, *durable.Snapshot, *durable.Snapshot, error) {
+	cut, systemSnapshot, relations, err := m.captureBundleApplyCutLocked()
+	if err != nil {
+		return durable.DatabaseSnapshot{}, nil, nil, err
+	}
+	return cut, systemSnapshot, relations.values[0].value, nil
+}
+
+func (m *Machine) planCommand(
+	command replication.CommandView,
+	applied uint64,
+	state State,
+	systemSnapshot, userSnapshot pointSnapshot,
+	scratch *commandPlanScratch,
+) (commandPlan, error) {
+	var relations relationPointSnapshots
+	relations.count = 1
+	relations.values[0] = userSnapshot
+	return m.planBundleCommand(
+		command, applied, state.CommitClock.Next(), state, systemSnapshot, relations, scratch,
+	)
+}
+
 type machineFixture struct {
 	machine   *Machine
 	binding   Binding

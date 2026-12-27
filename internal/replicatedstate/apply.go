@@ -810,18 +810,6 @@ func configurationEntryDigest(meta raftmodel.ApplyMeta, conf *pb.ConfState) ([32
 	return digest, nil
 }
 
-func (m *Machine) captureApplyCut() (durable.DatabaseSnapshot, *durable.Snapshot, *durable.Snapshot, error) {
-	return m.captureApplyCutLocked()
-}
-
-func (m *Machine) captureApplyCutLocked() (durable.DatabaseSnapshot, *durable.Snapshot, *durable.Snapshot, error) {
-	cut, systemSnapshot, relations, err := m.captureBundleApplyCutLocked()
-	if err != nil {
-		return durable.DatabaseSnapshot{}, nil, nil, err
-	}
-	return cut, systemSnapshot, relations.values[0].value, nil
-}
-
 func (m *Machine) captureBundleApplyCutLocked() (
 	durable.DatabaseSnapshot,
 	*durable.Snapshot,

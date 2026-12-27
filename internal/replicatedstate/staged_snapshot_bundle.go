@@ -159,12 +159,8 @@ func PrepareStagedSnapshotBundle(
 	if err := validateState(state); err != nil {
 		return nil, errors.Join(ErrStagedSnapshot, err)
 	}
-	current, present, sessions, slots, authorities, _, scanErr := scanSessionSystemSnapshot(
-		systemSnapshot, options.MaxSessions, options.RetryWindow,
-		options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes,
-		options.RequestLedgerRange, routeGateRecordLimit(),
-	)
-	if scanErr != nil || sessions != 0 || slots != 0 || authorities != 0 ||
+	current, present, _, scanErr := scanSystemSnapshot(systemSnapshot, &options, routeGateRecordLimit(), nil)
+	if scanErr != nil || current.SessionCount != 0 ||
 		present && !equalState(current, state) {
 		return nil, errors.Join(ErrStagedSnapshot, scanErr)
 	}

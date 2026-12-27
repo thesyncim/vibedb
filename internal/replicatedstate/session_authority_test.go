@@ -166,6 +166,23 @@ func TestSessionAuthorityBindingCorruptionAndMissingRowFailReopen(t *testing.T) 
 				t.Fatal(err)
 			}
 		}},
+		{"wrong class", func(t *testing.T, fixture machineFixture, raw []byte, key [33]byte) {
+			binding, err := OpenAuthorityBinding(raw)
+			if err != nil || binding.AuthorityClass != replication.CommandAuthorityData {
+				t.Fatalf("expected a data binding, got %+v, %v", binding, err)
+			}
+			// A topology binding has the same stable identity and a valid
+			// checksum, but cannot authorize this data session.
+			replacement, err := AppendAuthorityBinding(nil, binding.Tenant, binding.ClientID, replication.CommandAuthorityTopology)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
+				return batch.Put(key[:], replacement)
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{"missing", func(t *testing.T, fixture machineFixture, _ []byte, key [33]byte) {
 			if err := fixture.system.Table.Update(func(batch *durable.WriteBatch) error {
 				return batch.Delete(key[:])

@@ -810,3 +810,16 @@ func TestAsOfReadsRaceWithApply(t *testing.T) {
 	close(stop)
 	readers.Wait()
 }
+
+const beforeImageFaultNone beforeImageFault = 0
+
+// recordCount is the number of records the window holds.
+func (w *beforeImageWindow) recordCount() int {
+	w.segments.mu.Lock()
+	defer w.segments.mu.Unlock()
+	count := 0
+	for _, segment := range w.segments.list {
+		count += segment.records
+	}
+	return count
+}

@@ -2,13 +2,11 @@ package replicatedstate
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 const (
@@ -441,30 +439,15 @@ func TestInteractiveCoordinatorReopenRecoveryReadAndSnapshotRows(t *testing.T) {
 	for name, row := range map[string]struct{ key, value []byte }{
 		"control": {controlKey[:], controlValue}, "payload": {payloadKey[:], payloadValue},
 	} {
-		if err := consumeInteractiveSnapshotRow(row.key, row.value); err != nil {
+		if err := consumeTestSystemRow(row.key, row.value, new(transactionManifestScratch)); err != nil {
 			t.Fatalf("%s snapshot row: %v", name, err)
 		}
 		corrupt := bytes.Clone(row.value)
 		corrupt[len(corrupt)-1] ^= 1
-		if err := consumeInteractiveSnapshotRow(row.key, corrupt); !errors.Is(err, ErrSnapshotArtifact) {
+		if err := consumeTestSystemRow(row.key, corrupt, new(transactionManifestScratch)); !errors.Is(err, ErrSnapshotArtifact) {
 			t.Fatalf("%s corrupt snapshot row error = %v", name, err)
 		}
 	}
-}
-
-func consumeInteractiveSnapshotRow(key, value []byte) error {
-	row := make([]byte, snapshotArtifactRowHeaderBytes+len(key)+len(value))
-	binary.LittleEndian.PutUint32(row[0:4], uint32(len(key)))
-	binary.LittleEndian.PutUint32(row[4:8], uint32(len(value)))
-	copy(row[snapshotArtifactRowHeaderBytes:], key)
-	copy(row[snapshotArtifactRowHeaderBytes+len(key):], value)
-	previous := make([]byte, replication.MaxMutationKeyBytes)
-	previousBytes := 0
-	_, err := consumeSnapshotArtifactRows(
-		snapshotArtifactChunk{Table: SnapshotArtifactSystem, Rows: 1},
-		row, nil, previous, &previousBytes, nil, true, nil, new(snapshotArtifactTransactionScratch),
-	)
-	return err
 }
 
 // The largest begin a command can carry survives apply, reopen and the

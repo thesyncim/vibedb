@@ -10,21 +10,6 @@ import (
 	"math"
 )
 
-func (m *Machine) planCommand(
-	command replication.CommandView,
-	applied uint64,
-	state State,
-	systemSnapshot, userSnapshot pointSnapshot,
-	scratch *commandPlanScratch,
-) (commandPlan, error) {
-	var relations relationPointSnapshots
-	relations.count = 1
-	relations.values[0] = userSnapshot
-	return m.planBundleCommand(
-		command, applied, state.CommitClock.Next(), state, systemSnapshot, relations, scratch,
-	)
-}
-
 // clock is the commit clock after the applying entry; only execution-pin
 // commands consult it.
 func (m *Machine) planBundleCommand(

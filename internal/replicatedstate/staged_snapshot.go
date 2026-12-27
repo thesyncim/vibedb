@@ -240,14 +240,9 @@ func prepareStagedSnapshot(
 			fmt.Errorf("%w: %v", ErrStagedSnapshot, err), cutSnapshot.Close(),
 		)
 	}
-	current, present, sessions, slots, authorities, _, scanErr := scanSessionSystemSnapshot(
-		systemSnapshot, options.MaxSessions, options.RetryWindow,
-		options.RequestLedgerCapacityBytes, options.RequestLedgerCleanupReserveBytes,
-		options.RequestLedgerRange,
-		routeGateRecordLimit(),
-	)
+	current, present, _, scanErr := scanSystemSnapshot(systemSnapshot, &options, routeGateRecordLimit(), nil)
 	closeErr := cutSnapshot.Close()
-	if scanErr != nil || closeErr != nil || sessions != 0 || slots != 0 || authorities != 0 ||
+	if scanErr != nil || closeErr != nil || current.SessionCount != 0 ||
 		present && !equalState(current, state) {
 		return nil, errors.Join(ErrStagedSnapshot, scanErr, closeErr)
 	}
@@ -422,16 +417,9 @@ func (p *StagedSnapshotPreparation) Finish(
 	if err != nil {
 		return nil, nil, SnapshotArtifactManifest{}, err
 	}
-	current, present, sessions, slots, authorities, _, scanErr := scanSessionSystemSnapshot(
-		systemSnapshot, p.prepared.options.MaxSessions, p.prepared.options.RetryWindow,
-		p.prepared.options.RequestLedgerCapacityBytes,
-		p.prepared.options.RequestLedgerCleanupReserveBytes,
-		p.prepared.options.RequestLedgerRange,
-		routeGateRecordLimit(),
-	)
+	current, present, _, scanErr := scanSystemSnapshot(systemSnapshot, &p.prepared.options, routeGateRecordLimit(), nil)
 	closeErr := systemSnapshot.Close()
-	if scanErr != nil || closeErr != nil || !present || sessions != 0 || slots != 0 ||
-		authorities != 0 ||
+	if scanErr != nil || closeErr != nil || !present || current.SessionCount != 0 ||
 		!equalState(current, p.state) || p.prepared.user.Table.Len() != p.userRows {
 		return nil, nil, SnapshotArtifactManifest{}, errors.Join(
 			ErrStagedSnapshot, scanErr, closeErr,

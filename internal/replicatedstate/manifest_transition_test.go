@@ -77,6 +77,53 @@ func TestManifestTransitionCodecRoundTripAndRejectsCorruption(t *testing.T) {
 	}
 }
 
+func TestManifestTransitionAndOverlaySharePathEncoding(t *testing.T) {
+	f := newRelationBundleFixture(t, true)
+	index := store.IndexDefinition{
+		Name: "by_kind_email", Kind: store.IndexExact, Paths: []string{"/kind", "/email"},
+	}
+	record := manifestStep(t, f.machine, ManifestAddLocalIndex, index)
+	view, err := OpenManifestTransition(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := f.machine.deriveManifestCandidate(view.ManifestTransition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := []byte("prefix")
+	dst := make([]byte, len(prefix), len(prefix)+candidate.overlaySize())
+	copy(dst, prefix)
+	encoded, err := candidate.appendOverlay(dst, view.FromSchemaGeneration, view.ToSchemaGeneration())
+	if err != nil || len(encoded) != cap(dst) || !bytes.HasPrefix(encoded, prefix) {
+		t.Fatalf("append overlay length=%d capacity=%d err=%v", len(encoded), cap(dst), err)
+	}
+	overlay := encoded[len(prefix):]
+	opened, err := openManifestOverlay(overlay)
+	if err != nil || len(opened.relations) != len(candidate.relations) {
+		t.Fatalf("open overlay: %v", err)
+	}
+	paths := []byte("\x05\x00/kind\x06\x00/email")
+	for _, raw := range [][]byte{record, overlay} {
+		offset := bytes.Index(raw, paths)
+		if offset < 0 {
+			t.Fatal("canonical index paths not found")
+		}
+		damaged := bytes.Clone(raw)
+		damaged[offset], damaged[offset+1] = 0xff, 0xff
+		if bytes.Equal(raw, record) {
+			sealRecord(damaged, manifestTransitionChecksumDomain)
+			_, err = OpenManifestTransition(damaged)
+		} else {
+			sealRecord(damaged, manifestOverlayChecksumDomain)
+			_, err = openManifestOverlay(damaged)
+		}
+		if !errors.Is(err, ErrManifestTransition) {
+			t.Fatalf("oversized path in resealed record: %v", err)
+		}
+	}
+}
+
 // TestManifestTransitionAppliesInPlaceAndKeepsEveryGenerationAdmissible drives
 // add and drop steps through two independent replicas, with writes planned at
 // every generation of the run interleaved, then reopens one replica from the

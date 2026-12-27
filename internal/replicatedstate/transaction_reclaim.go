@@ -174,10 +174,6 @@ func (r *retiredTransactionControls) remove(key [transactionControlStorageKeyByt
 	r.h.removeAt(pos)
 }
 
-func (r *retiredTransactionControls) count() int {
-	return len(r.h.entries)
-}
-
 // selectEligible deterministically selects up to maxCount oldest retired
 // TransactionControl entries eligible for reclamation without mutating the
 // underlying heap (so AdmitCommand and batch planning remain side-effect-free).

@@ -14,6 +14,41 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
+func makeSnapshotArtifactHeader(
+	stateEnvelope []byte,
+	userName string,
+	target int,
+) ([]byte, [sha256.Size]byte, error) {
+	return makeSnapshotArtifactHeaderForRelations(
+		stateEnvelope, userName, target, [sha256.Size]byte{}, nil, false,
+	)
+}
+
+func makeSnapshotArtifactHeaderForRelations(
+	stateEnvelope []byte,
+	userName string,
+	target int,
+	manifestDigest [sha256.Size]byte,
+	relations []SnapshotArtifactRelation,
+	bundle bool,
+) ([]byte, [sha256.Size]byte, error) {
+	hashScratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	defer snapshotSHA256Pool.Put(hashScratch)
+	return appendSnapshotArtifactHeaderWithLimit(
+		nil, stateEnvelope, userName, target, manifestDigest, relations, bundle, legacySnapshotArtifactChunkBytes, hashScratch,
+	)
+}
+
+func consumeTestSystemRow(key, value []byte, scratch *transactionManifestScratch) error {
+	payload := make([]byte, snapshotArtifactRowHeaderBytes+len(key)+len(value))
+	binary.LittleEndian.PutUint32(payload[0:4], uint32(len(key)))
+	binary.LittleEndian.PutUint32(payload[4:8], uint32(len(value)))
+	copy(payload[snapshotArtifactRowHeaderBytes:], key)
+	copy(payload[snapshotArtifactRowHeaderBytes+len(key):], value)
+	cursor := SnapshotArtifactCursor{stateRowSeen: true}
+	return cursor.consumeRows(snapshotArtifactChunk{Table: SnapshotArtifactSystem, Rows: 1}, payload, nil, scratch, nil)
+}
+
 type snapshotArtifactRow struct {
 	collection SnapshotArtifactTable
 	key        []byte
@@ -585,24 +620,7 @@ func TestSnapshotArtifactHiddenSystemKeyGrammar(t *testing.T) {
 		result[0] = prefix
 		return result
 	}
-	payload := func(key []byte) []byte {
-		result := make([]byte, snapshotArtifactRowHeaderBytes+len(key)+1)
-		binary.LittleEndian.PutUint32(result[0:4], uint32(len(key)))
-		binary.LittleEndian.PutUint32(result[4:8], 1)
-		copy(result[snapshotArtifactRowHeaderBytes:], key)
-		result[len(result)-1] = 1
-		return result
-	}
-	consume := func(key []byte) error {
-		previousKey := make([]byte, replication.MaxMutationKeyBytes)
-		previousKeyBytes := 0
-		_, err := consumeSnapshotArtifactRows(
-			snapshotArtifactChunk{Table: SnapshotArtifactSystem, Rows: 1},
-			payload(key), nil, previousKey, &previousKeyBytes, nil, true, nil, nil,
-		)
-		return err
-	}
-
+	consume := func(key []byte) error { return consumeTestSystemRow(key, []byte{1}, nil) }
 	for _, valid := range [][]byte{
 		key(1, sha256.Size+1),
 		key(2, sha256.Size+3),
@@ -628,23 +646,6 @@ func TestSnapshotArtifactHiddenSystemKeyGrammar(t *testing.T) {
 }
 
 func TestSnapshotArtifactValidatesExactTransactionRows(t *testing.T) {
-	rowPayload := func(key, value []byte) []byte {
-		result := make([]byte, snapshotArtifactRowHeaderBytes+len(key)+len(value))
-		binary.LittleEndian.PutUint32(result[0:4], uint32(len(key)))
-		binary.LittleEndian.PutUint32(result[4:8], uint32(len(value)))
-		copy(result[snapshotArtifactRowHeaderBytes:], key)
-		copy(result[snapshotArtifactRowHeaderBytes+len(key):], value)
-		return result
-	}
-	consume := func(key, value []byte, scratch *snapshotArtifactTransactionScratch) error {
-		previousKey := make([]byte, replication.MaxMutationKeyBytes)
-		previousKeyBytes := 0
-		_, err := consumeSnapshotArtifactRows(
-			snapshotArtifactChunk{Table: SnapshotArtifactSystem, Rows: 1},
-			rowPayload(key, value), nil, previousKey, &previousKeyBytes, nil, true, nil, scratch,
-		)
-		return err
-	}
 	control := transactionCodecControl(t)
 	controlValue, err := AppendTransactionControl(nil, control)
 	if err != nil {
@@ -684,7 +685,7 @@ func TestSnapshotArtifactValidatesExactTransactionRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	intentKey, _ := TransactionIntentStorageKey(1, []byte("intent-key"))
-	scratch := new(snapshotArtifactTransactionScratch)
+	scratch := new(transactionManifestScratch)
 	for name, row := range map[string]struct{ key, value []byte }{
 		"control":  {controlKey[:], controlValue},
 		"payload":  {payloadKey[:], payloadValue},
@@ -693,17 +694,17 @@ func TestSnapshotArtifactValidatesExactTransactionRows(t *testing.T) {
 		"intent":   {intentKey[:], intentValue},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := consume(row.key, row.value, scratch); err != nil {
+			if err := consumeTestSystemRow(row.key, row.value, scratch); err != nil {
 				t.Fatal(err)
 			}
 			corrupt := bytes.Clone(row.value)
 			corrupt[len(corrupt)-1] ^= 1
-			if err := consume(row.key, corrupt, scratch); !errors.Is(err, ErrSnapshotArtifact) {
+			if err := consumeTestSystemRow(row.key, corrupt, scratch); !errors.Is(err, ErrSnapshotArtifact) {
 				t.Fatalf("corrupt row error=%v", err)
 			}
 			wrongKey := bytes.Clone(row.key)
 			wrongKey[len(wrongKey)-1] ^= 1
-			if err := consume(wrongKey, row.value, scratch); !errors.Is(err, ErrSnapshotArtifact) {
+			if err := consumeTestSystemRow(wrongKey, row.value, scratch); !errors.Is(err, ErrSnapshotArtifact) {
 				t.Fatalf("mismatched key error=%v", err)
 			}
 		})
@@ -877,15 +878,7 @@ func TestSnapshotArtifactHistoricalSessionFenceGrammar(t *testing.T) {
 			if kind == "key" {
 				k[len(k)-1]++
 			}
-			payload := make([]byte, snapshotArtifactRowHeaderBytes+len(k)+len(v))
-			binary.LittleEndian.PutUint32(payload[0:4], uint32(len(k)))
-			binary.LittleEndian.PutUint32(payload[4:8], uint32(len(v)))
-			copy(payload[snapshotArtifactRowHeaderBytes:], k)
-			copy(payload[snapshotArtifactRowHeaderBytes+len(k):], v)
-			previous := make([]byte, replication.MaxMutationKeyBytes)
-			previousBytes := 0
-			_, err := consumeSnapshotArtifactRows(snapshotArtifactChunk{Table: SnapshotArtifactSystem, Rows: 1},
-				payload, nil, previous, &previousBytes, nil, true, nil, nil)
+			err := consumeTestSystemRow(k, v, nil)
 			if kind == "valid" && err != nil || kind != "valid" && !errors.Is(err, ErrSnapshotArtifact) {
 				t.Fatalf("historical fence grammar: %v", err)
 			}

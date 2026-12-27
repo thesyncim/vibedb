@@ -142,6 +142,20 @@ func AppendTransactionManifestPage(
 	return dst, nil
 }
 
+// Reopen and artifact verification each own one page of reusable decode
+// storage. Allocate it only if the image contains a manifest page.
+type transactionManifestScratch struct {
+	targets    []distributedtxn.TransactionTargetRef
+	identities []byte
+}
+
+func (s *transactionManifestScratch) prepare() {
+	if s.targets == nil {
+		s.targets = make([]distributedtxn.TransactionTargetRef, distributedtxn.MaxManifestPageTargets)
+		s.identities = make([]byte, distributedtxn.MaxManifestPageTargets*distributedtxn.MaxShardIdentityBytes*2)
+	}
+}
+
 // OpenTransactionManifestPageInto validates both the storage row and the
 // nested canonical VTM1 page using caller-owned decode arenas.
 func OpenTransactionManifestPageInto(

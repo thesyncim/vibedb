@@ -27,14 +27,14 @@ func TestRelationPlacementAccumulatorIsOrderIndependentAndTamperEvident(t *testi
 	left := newRelationPlacementAccumulator(owned, true)
 	right := newRelationPlacementAccumulator(owned, true)
 	for index := range keys {
-		point, ok := globalIndexProfilePoint(profile, keys[index])
+		point, ok := profile.GlobalIndexStorageKeyPoint(keys[index])
 		if !ok {
 			t.Fatalf("key %d is not canonical", index)
 		}
 		left.addRaw(point, keys[index], values[index])
 	}
 	for index := len(keys) - 1; index >= 0; index-- {
-		point, _ := globalIndexProfilePoint(profile, keys[index])
+		point, _ := profile.GlobalIndexStorageKeyPoint(keys[index])
 		right.addRaw(point, keys[index], values[index])
 	}
 	if left != right || left.rows != 2 || left.outside != 0 {
@@ -51,7 +51,7 @@ func TestRelationPlacementAccumulatorIsOrderIndependentAndTamperEvident(t *testi
 		t.Fatal("modified accumulator retained its durable state commitment")
 	}
 	relations[0].placement = left
-	point, _ := globalIndexProfilePoint(profile, keys[0])
+	point, _ := profile.GlobalIndexStorageKeyPoint(keys[0])
 	valueDigest := sha256.Sum256(values[0])
 	if err := relations[0].placement.removeDescriptor(
 		point, keys[0], uint64(len(values[0])), valueDigest,
@@ -73,7 +73,7 @@ func BenchmarkRelationPlacementAccumulatorMutation(b *testing.B) {
 		b.Fatal(err)
 	}
 	value := []byte(`["doc-1"]`)
-	point, ok := globalIndexProfilePoint(profile, key)
+	point, ok := profile.GlobalIndexStorageKeyPoint(key)
 	if !ok {
 		b.Fatal("canonical key rejected")
 	}

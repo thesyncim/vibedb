@@ -2,7 +2,10 @@
 
 package replicatedstate
 
-import "testing"
+import (
+	"encoding/binary"
+	"testing"
+)
 
 func TestSnapshotArtifactDigestZeroAllocs(t *testing.T) {
 	domain := snapshotArtifactChunkDomain
@@ -27,5 +30,29 @@ func TestSnapshotArtifactDigestZeroAllocs(t *testing.T) {
 				t.Fatalf("%s allocated %.2f times per run, want 0", tc.name, n)
 			}
 		})
+	}
+}
+
+// A caller that verifies rows without retaining chunk cursors needs no
+// heap allocation per chunk. Exercise the candidate and the borrowed key.
+func TestSnapshotArtifactAcceptChunkZeroAllocs(t *testing.T) {
+	chunk := snapshotArtifactChunk{Table: SnapshotArtifactUser, Rows: 1}
+	var payload [snapshotArtifactRowHeaderBytes + 2]byte
+	binary.LittleEndian.PutUint32(payload[:4], 1)
+	binary.LittleEndian.PutUint32(payload[4:8], 1)
+	payload[8], payload[9] = 'k', 'v'
+	var current SnapshotArtifactCursor
+	var scratch transactionManifestScratch
+	if n := testing.AllocsPerRun(100, func() {
+		current = SnapshotArtifactCursor{stateRowSeen: true, currentTable: SnapshotArtifactSystem}
+		if err := current.acceptChunk(chunk, len(payload), [32]byte{1}, payload[:],
+			SnapshotArtifactCallbacks{}, &scratch, nil); err != nil {
+			t.Fatal(err)
+		}
+	}); n != 0 {
+		t.Fatalf("accepted chunk allocated %.2f times per run", n)
+	}
+	if current.manifest.UserRows != 1 || current.previousKeyBytes != 1 || current.previousKey[0] != 'k' {
+		t.Fatal("verified chunk lost progress")
 	}
 }

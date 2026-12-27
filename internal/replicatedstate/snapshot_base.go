@@ -247,14 +247,8 @@ func (m *Machine) BuildBundleSnapshotBase() (
 	if !ok || system == nil {
 		return nil, SnapshotArtifactManifest{}, m.fail(ErrInconsistentSnapshot)
 	}
-	state, present, sessions, slots, authorities, _, err := scanSessionSystemSnapshot(
-		system, m.options.MaxSessions, m.options.RetryWindow,
-		m.options.RequestLedgerCapacityBytes, m.options.RequestLedgerCleanupReserveBytes,
-		m.options.RequestLedgerRange, m.routeGateMaxRecords,
-	)
-	if err != nil || !present || sessions != state.SessionCount ||
-		slots != state.SessionSlotCount || authorities != state.AuthorityBindingCount ||
-		!equalState(state, m.state) {
+	state, present, _, err := scanSystemSnapshot(system, &m.options, m.routeGateMaxRecords, nil)
+	if err != nil || !present || !equalState(state, m.state) {
 		return nil, SnapshotArtifactManifest{}, m.fail(errors.Join(ErrInconsistentSnapshot, err))
 	}
 	manifest := SnapshotArtifactManifest{
@@ -557,20 +551,13 @@ func validateBundleSnapshotManifest(manifest SnapshotArtifactManifest) error {
 	var rows uint64
 	for i := range manifest.Relations {
 		relation := &manifest.Relations[i]
-		if relation.Relation != replication.RelationID(i+1) ||
-			(relation.Kind != RelationJSON && relation.Kind != RelationGlobalIndex) ||
-			len(relation.Table) == 0 ||
-			len(relation.Table) > replication.MaxIdentityBytes ||
-			!utf8.Valid(relation.Table) ||
-			bytes.IndexByte(relation.Table, 0) >= 0 ||
+		if !validSnapshotRelation(relation, i) ||
 			bytes.Equal(relation.Table, []byte(systemTableName)) ||
 			relation.ImageDigest == ([sha256.Size]byte{}) || rows > math.MaxUint64-relation.Rows {
 			return fmt.Errorf("%w: bundle relation %d", ErrSnapshotBase, i+1)
 		}
-		for prior := 0; prior < i; prior++ {
-			if bytes.Equal(relation.Table, manifest.Relations[prior].Table) {
-				return fmt.Errorf("%w: duplicate bundle relation", ErrSnapshotBase)
-			}
+		if duplicateSnapshotTable(manifest.Relations[:i], relation.Table) {
+			return fmt.Errorf("%w: duplicate bundle relation", ErrSnapshotBase)
 		}
 		rows += relation.Rows
 	}
@@ -590,31 +577,8 @@ func validateBundleSnapshotManifest(manifest SnapshotArtifactManifest) error {
 	) {
 		return fmt.Errorf("%w: bundle identity", ErrSnapshotBase)
 	}
-	if streamed {
-		headerRelations := make([]SnapshotArtifactRelation, len(manifest.Relations))
-		for i := range manifest.Relations {
-			headerRelations[i] = SnapshotArtifactRelation{
-				Relation: manifest.Relations[i].Relation, Kind: manifest.Relations[i].Kind,
-				Table: manifest.Relations[i].Table,
-			}
-		}
-		header, headerDigest, headerErr := matchSnapshotArtifactHeaderForRelations(
-			stateEnvelope, string(manifest.UserTable), int(manifest.TargetChunkBytes),
-			manifest.RelationManifestDigest, headerRelations, true, manifest.HeaderDigest,
-		)
-		encoded, encodedOK := snapshotArtifactEncodedBytesWithRelations(
-			uint64(len(header)), manifest.Chunks, manifest.PayloadBytes,
-			uint64(len(manifest.Relations)), true,
-		)
-		_, footerDigest := makeSnapshotArtifactFooter(
-			manifest.Chunks, manifest.SystemRows, manifest.UserRows, manifest.CaptureRows,
-			manifest.PayloadBytes, manifest.EncodedBytes, manifest.LastChunkDigest,
-			manifest.HeaderDigest, manifest.ImageDigest, manifest.CaptureImageDigest,
-		)
-		if headerErr != nil || headerDigest != manifest.HeaderDigest || !encodedOK ||
-			encoded != manifest.EncodedBytes || footerDigest != manifest.Digest {
-			return fmt.Errorf("%w: streamed bundle identity", ErrSnapshotBase)
-		}
+	if streamed && !validSnapshotArtifactStream(stateEnvelope, &manifest) {
+		return fmt.Errorf("%w: streamed bundle identity", ErrSnapshotBase)
 	}
 	return nil
 }

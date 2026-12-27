@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -450,7 +449,6 @@ type snapshotArtifactWriter struct {
 	captureRows    uint64
 	payloadBytes   uint64
 	encodedBytes   uint64
-	headerDigest   [sha256.Size]byte
 	previousDigest [sha256.Size]byte
 	chunkHeader    [snapshotArtifactChunkHeaderBytes]byte
 	rowHeader      [snapshotArtifactRowHeaderBytes]byte
@@ -458,11 +456,6 @@ type snapshotArtifactWriter struct {
 	relationRecord [snapshotArtifactRelationBytes]byte
 	image          *canonicalImageHasher
 	captureImage   [sha256.Size]byte
-}
-
-type snapshotArtifactTransactionScratch struct {
-	targets    []distributedtxn.TransactionTargetRef
-	identities []byte
 }
 
 func cloneSnapshotArtifactManifest(manifest SnapshotArtifactManifest) SnapshotArtifactManifest {

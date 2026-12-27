@@ -9,6 +9,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
+func (r *retiredTransactionControls) count() int {
+	return len(r.h.entries)
+}
+
 func TestRetiredTransactionControlsReclaimedPastRetentionWindow(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	fixture.machine.options.TransactionRetentionWindow = 6
