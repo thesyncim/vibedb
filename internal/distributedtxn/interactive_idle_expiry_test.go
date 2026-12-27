@@ -275,7 +275,7 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 	// Keep making progress for an hour, one operation every 4s: the age of
 	// the transaction never expires it, only inactivity does.
 	for i := 0; i < 900; i++ {
-		now = wall.Advance(4 * time.Second)
+		wall.Advance(4 * time.Second)
 		if n := settleByTouch(coord); n != 0 {
 			t.Fatalf("touch at progress step %d = %d, want 0", i, n)
 		}
@@ -285,7 +285,7 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 	}
 
 	// Idle for the full timeout: now it is reaped.
-	now = wall.Advance(5 * time.Second)
+	wall.Advance(5 * time.Second)
 	if n := settleByTouch(coord); n != 1 {
 		t.Fatalf("touch after idle timeout = %d, want 1", n)
 	}

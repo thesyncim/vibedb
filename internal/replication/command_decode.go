@@ -477,13 +477,7 @@ func validateAndDigestCompactRelationBytes(
 	inlineRelationID RelationID,
 ) (distributedtxn.Digest, error) {
 	s := compactBatchCursorScratchPool.Get().(*compactBatchCursorScratch)
-	defer func() {
-		s.cursor.body = nil
-		s.cursor.keyPrefix = nil
-		s.cursor.staticBuf = nil
-		s.cursor.dictEntries = s.cursor.dictEntries[:0]
-		compactBatchCursorScratchPool.Put(s)
-	}()
+	defer s.release()
 	if s.hash == nil {
 		s.hash = sha256.New()
 	} else {
@@ -605,13 +599,7 @@ func validateAndDigestCompactRelationBytes(
 
 func validateCompactMutationBytes(src []byte, expectedCount uint32) error {
 	s := compactBatchCursorScratchPool.Get().(*compactBatchCursorScratch)
-	defer func() {
-		s.cursor.body = nil
-		s.cursor.keyPrefix = nil
-		s.cursor.staticBuf = nil
-		s.cursor.dictEntries = s.cursor.dictEntries[:0]
-		compactBatchCursorScratchPool.Put(s)
-	}()
+	defer s.release()
 	tail, err := s.cursor.Open(src)
 	if err != nil || len(tail) != 0 {
 		return corrupt("compact RMB1 frame")

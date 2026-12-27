@@ -3,7 +3,9 @@ package distributedtxn
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -173,4 +175,91 @@ func TestInteractiveTxnRowLockWriteGateBlocksConflictingCommit(t *testing.T) {
 	if _, err := tx3.Commit(ctx); err != nil {
 		t.Fatalf("tx3 commit after tx1 rollback: %v", err)
 	}
+}
+
+func TestInteractiveRowLockWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := NewMemoryParticipantStore()
+		ctx := t.Context()
+		key := []byte("row")
+		acquire := func(id uint64, strength RowLockStrength) error {
+			_, err := store.AcquireRowLocks(ctx, 1, id, hlc.Timestamp{WallTime: int64(id)}, RowLockAcquireRequest{
+				Keys: [][]byte{key}, Strength: strength, WaitMode: RowLockWaitBlock,
+			})
+			return err
+		}
+		if err := acquire(1, RowLockStrengthKeyShare); err != nil {
+			t.Fatal(err)
+		}
+		if err := acquire(2, RowLockStrengthShare); err != nil {
+			t.Fatal(err)
+		}
+
+		// NO KEY UPDATE only conflicts with SHARE here. Staging a write
+		// must wait on both holders, even on the same row.
+		locked := make(chan error, 1)
+		go func() { locked <- acquire(3, RowLockStrengthNoKeyUpdate) }()
+		writeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		staged := make(chan error, 1)
+		go func() {
+			staged <- store.StageIntents(writeCtx, 1, 4, hlc.Timestamp{WallTime: 4}, hlc.Timestamp{WallTime: 5},
+				[]WriteIntent{{Op: WriteOpPut, Key: key, Value: []byte("new")}})
+		}()
+		synctest.Wait()
+		table := store.getLockTable(store.getGroup(1))
+		if !slices.Equal(table.waitingOn[3], []uint64{2}) || !slices.Equal(table.waitingOn[4], []uint64{1, 2}) {
+			t.Fatalf("unexpected blockers %v", table.waitingOn)
+		}
+		cancel()
+		if err := <-staged; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled write returned %v", err)
+		}
+		if err := store.ReleaseRowLocks(ctx, 1, 2, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-locked; err != nil {
+			t.Fatal(err)
+		}
+		if len(table.waitingOn) != 0 || store.PendingIntentCount(1) != 0 {
+			t.Fatal("canceled write left a wait edge or intent")
+		}
+		for _, id := range []uint64{1, 3} {
+			if err := store.ReleaseRowLocks(ctx, 1, id, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if table.active.Load() != 0 {
+			t.Fatal("released row still has a waiter")
+		}
+	})
+}
+
+func TestInteractiveRowLockWaitDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := NewMemoryParticipantStore()
+		key := []byte("row")
+		req := RowLockAcquireRequest{
+			Keys: [][]byte{key, key}, Strength: RowLockStrengthUpdate, LeaseTTL: 2 * time.Second,
+		}
+		acquire := func(id uint64) (RowLockResult, error) {
+			return store.AcquireRowLocks(t.Context(), 1, id, hlc.Timestamp{WallTime: int64(id)}, req)
+		}
+		if _, err := acquire(1); err != nil {
+			t.Fatal(err)
+		}
+		req.WaitMode = RowLockWaitSkipLocked
+		if result, err := acquire(2); err != nil || result.AcquiredCount != 0 || result.Acquired(0) || result.Acquired(1) {
+			t.Fatalf("skip locked got %+v, %v", result, err)
+		}
+		req.WaitMode = RowLockWaitBlock
+		req.WaitTimeout = time.Second
+		if _, err := acquire(2); !errors.Is(err, ErrRowLocked) {
+			t.Fatalf("request deadline returned %v", err)
+		}
+		req.WaitTimeout = 2 * time.Second
+		if result, err := acquire(2); err != nil || result.AcquiredCount != 2 || !result.Acquired(0) || !result.Acquired(1) {
+			t.Fatalf("lease expiry got %+v, %v", result, err)
+		}
+	})
 }

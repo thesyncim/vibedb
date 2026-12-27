@@ -401,10 +401,6 @@ type readOnlyValidateAuthorityRuntime interface {
 	ValidateReadAuthorityTokenReadOnly(raftauthority.AuthorityToken) error
 }
 
-type readOnlyPointAuthorityRuntime interface {
-	ReadPointAuthorityTokenReadOnly() (raftauthority.AuthorityToken, bool, error)
-}
-
 // tryValidateReadAuthorityTokenReadOnly validates token while ExecutionLane
 // holds a shared read lock (TryRLock). handled is false when the underlying
 // runtime does not support the concurrent read-only edge or has a pending
@@ -521,59 +517,6 @@ func (host *Host) tryReadPointAdmission(
 	return true, true, result, nil
 }
 
-// tryReadPointAdmissionReadOnly performs steady-state warm point-read
-// admission while ExecutionLane holds a shared read lock (TryRLock). handled is
-// false whenever the runtime needs an exclusive mutation edge (token renewal
-// lead window, expired/missing token, pending outbound authority, pending
-// leader transfer, or a test stub without read-only support).
-func (host *Host) tryReadPointAdmissionReadOnly(
-	key raftmember.GroupKey,
-	expected raftmember.RuntimeIdentity,
-	term uint64,
-	authorize pointReadAdmissionCheck,
-) (handled, admitted, authorized bool, result PointReadAdmission, err error) {
-	group, err := host.lookup(key)
-	if err != nil {
-		return true, false, false, PointReadAdmission{}, err
-	}
-	if group.runtime == nil || group.identity != expected || group.memberID != expected.MemberID {
-		return true, false, false, PointReadAdmission{}, raftmodel.ErrNotLeader
-	}
-	statusReader, ok := group.runtime.(readOnlyStatusRuntime)
-	if !ok {
-		return false, false, false, PointReadAdmission{}, nil
-	}
-	tokenReader, ok := group.runtime.(readOnlyPointAuthorityRuntime)
-	if !ok {
-		return false, false, false, PointReadAdmission{}, nil
-	}
-	status, statusOK, err := statusReader.StatusReadOnly()
-	if err != nil {
-		return true, false, false, PointReadAdmission{}, err
-	}
-	if !statusOK {
-		return false, false, false, PointReadAdmission{}, nil
-	}
-	if status.MemberID != expected.MemberID || status.LeaderID != expected.MemberID ||
-		status.Term != term {
-		return true, false, false, PointReadAdmission{Identity: group.identity, Status: status}, raftmodel.ErrNotLeader
-	}
-	token, needsExclusive, tokenErr := tokenReader.ReadPointAuthorityTokenReadOnly()
-	if needsExclusive {
-		return false, false, false, PointReadAdmission{}, nil
-	}
-	if tokenErr != nil || token.Group != raftauthorityGroup(key) ||
-		token.Term != status.Term || token.Holder != expected.MemberID ||
-		token.HolderIncarnation != expected.NodeIncarnation {
-		return true, false, false, PointReadAdmission{}, nil
-	}
-	result = PointReadAdmission{Identity: group.identity, Status: status, Token: token}
-	if authorize != nil && !authorize(group.identity, status, token) {
-		return true, true, false, result, nil
-	}
-	return true, true, true, result, nil
-}
-
 // offerPointReadAuthority gives a warm read the same bounded renewal
 // opportunity as the serialized Owner path. A pending authority packet is
 // signaled through the existing coalesced async edge so an idle Owner wakes
@@ -592,18 +535,8 @@ func (host *Host) offerPointReadAuthority(group *groupState) bool {
 		// token still goes through the cut's final validation before use.
 		return true
 	}
-	pending, pendingOK := group.runtime.(authorityOutboundPendingRuntime)
-	if !pendingOK {
-		// Preserve the established optional-interface behavior. Without a
-		// non-destructive pending probe the serialized Owner must receive a
-		// conservative wake after a successful Ensure. Signal the coalesced
-		// async edge as well so a sleeping scheduler observes that wake.
-		host.recordActivity(group)
-		host.wake(group)
-		host.signalAsync(group)
-		return true
-	}
-	if pending.AuthorityOutboundPending() {
+	// Without a pending probe, conservatively wake the owner after renewal.
+	if pending, ok := group.runtime.(authorityOutboundPendingRuntime); !ok || pending.AuthorityOutboundPending() {
 		host.recordActivity(group)
 		host.wake(group)
 		host.signalAsync(group)
