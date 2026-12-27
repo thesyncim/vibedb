@@ -89,17 +89,6 @@ func buildDescribeBody(target byte, name string) []byte {
 	return b
 }
 
-func buildParseBody(name, sql string, oids []int32) []byte {
-	var b []byte
-	b = append(append(b, name...), 0)
-	b = append(append(b, sql...), 0)
-	b = binary.BigEndian.AppendUint16(b, uint16(len(oids)))
-	for _, o := range oids {
-		b = binary.BigEndian.AppendUint32(b, uint32(o))
-	}
-	return b
-}
-
 func buildPipelineBytes(n int) []byte {
 	var wire []byte
 	for range n {

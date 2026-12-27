@@ -1565,7 +1565,11 @@ func bindValue(
 		// it severalfold and leave that capacity pinned in the session writer.
 		value, err := sqlast.CoerceUnknown(numericParameterType(oid), text, time.Time{})
 		if err != nil {
-			return nil, err
+			var inputErr *sqlast.InputError
+			if errors.As(err, &inputErr) && validSQLState(inputErr.Code) {
+				return nil, newError(inputErr.Code, inputErr.Error())
+			}
+			return nil, newError(sqlstateInvalidTextRepresentation, err.Error())
 		}
 		if value.Kind != sqlast.OperandNumber {
 			slot.text = value.Text // NaN and the infinities

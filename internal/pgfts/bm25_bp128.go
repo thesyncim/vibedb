@@ -141,15 +141,11 @@ type BP128ShardStats struct {
 // BP128Scratch holds reusable query state so SearchBM25Into,
 // SearchBM25ExactInto, and SearchBM25GlobalInto execute with 0 B/op, 0 allocs/op warm.
 type BP128Scratch struct {
-	docBuf        [bp128BlockDocs]uint32
-	tfBuf         [bp128BlockDocs]uint32
 	cursors       []bp128Cursor
 	terms         []int
 	nodeTerm      []int // maps TSQuery node index -> cursor index (-1 if none)
 	deltaCursors  []bp128DeltaCursor
 	deltaNodeTerm []int
-	topIDs        []uint32
-	topSc         []float32
 }
 
 type bp128Cursor struct {

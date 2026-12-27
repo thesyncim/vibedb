@@ -679,6 +679,7 @@ func TestWarmUnnamedBindTypedParamsAllocationFree(t *testing.T) {
 
 func FuzzBindTypedParameters(f *testing.F) {
 	oids := []int32{oidNumeric, oidDate, oidTime, oidTimestamp, oidTimestamptz, oidUUID, oidBytea}
+	f.Add(uint8(0), uint8(0), []byte(""))
 	f.Add(uint8(0), uint8(1), encodeBinaryNumericRaw(3, 1, 0, 2, 1, 2345, 6700))
 	f.Add(uint8(0), uint8(1), encodeBinaryNumericRaw(0, 0, pgNumericNaN, 0))
 	f.Add(uint8(0), uint8(1), encodeBinaryNumericRaw(-1, 0, 0, 0))
@@ -731,6 +732,36 @@ func FuzzBindTypedParameters(f *testing.F) {
 			t.Fatalf("oid=%d fmt=%d produced unexpected value type %T", oid, format, val)
 		}
 	})
+}
+
+func TestBindTextNumericClassifiedSQLState(t *testing.T) {
+	cases := []struct {
+		name     string
+		oid      int32
+		raw      string
+		wantCode string
+	}{
+		{name: "empty_numeric", oid: oidNumeric, raw: "", wantCode: sqlstateInvalidTextRepresentation},
+		{name: "invalid_numeric", oid: oidNumeric, raw: "abc", wantCode: sqlstateInvalidTextRepresentation},
+		{name: "invalid_int4", oid: oidInt4, raw: "not-an-int", wantCode: sqlstateInvalidTextRepresentation},
+		{name: "overflow_int2", oid: oidInt2, raw: "99999", wantCode: sqlstateNumericValueOutOfRange},
+		{name: "overflow_int4", oid: oidInt4, raw: "99999999999", wantCode: sqlstateNumericValueOutOfRange},
+		{name: "invalid_float8", oid: oidFloat8, raw: "", wantCode: sqlstateInvalidTextRepresentation},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var decodeStore []byte
+			var slot boundValueSlot
+			_, err := bindParameter([]byte(tc.raw), formatText, tc.oid, sqldriver.ParamScalar, sqldriver.ParamTypeUnspecified, &slot, &decodeStore)
+			var pg *pgError
+			if !errors.As(err, &pg) {
+				t.Fatalf("bindParameter(%d, %q) returned %T (%v), want *pgError", tc.oid, tc.raw, err, err)
+			}
+			if pg.code != tc.wantCode {
+				t.Fatalf("bindParameter(%d, %q) SQLSTATE = %q, want %q", tc.oid, tc.raw, pg.code, tc.wantCode)
+			}
+		})
+	}
 }
 
 func BenchmarkPostgresUUIDInput(b *testing.B) {

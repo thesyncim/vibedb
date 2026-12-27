@@ -64,13 +64,6 @@ type raftLog struct {
 	applyingEntsPaused bool
 }
 
-// newLog returns log using the given storage and default options. It
-// recovers the log to the state that it just commits and applies the
-// latest snapshot.
-func newLog(storage Storage, logger Logger) *raftLog {
-	return newLogWithSize(storage, logger, noLimit)
-}
-
 // newLogWithSize returns a log using the given storage and max
 // message size.
 func newLogWithSize(storage Storage, logger Logger, maxApplyingEntsSize entryEncodingSize) *raftLog {
@@ -426,19 +419,6 @@ func (l *raftLog) entries(i uint64, maxSize entryEncodingSize) ([]*pb.Entry, err
 		return nil, nil
 	}
 	return l.slice(i, l.lastIndex()+1, maxSize)
-}
-
-// allEntries returns all entries in the log.
-func (l *raftLog) allEntries() []*pb.Entry {
-	ents, err := l.entries(l.firstIndex(), noLimit)
-	if err == nil {
-		return ents
-	}
-	if err == ErrCompacted { // try again if there was a racing compaction
-		return l.allEntries()
-	}
-	// TODO (xiangli): handle error?
-	panic(err)
 }
 
 // isUpToDate determines if a log with the given last entry is more up-to-date

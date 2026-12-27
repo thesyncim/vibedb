@@ -175,7 +175,7 @@ func TestTypedResultsToggleNoStatementBytesOrShareConnectionsLeak(t *testing.T) 
 
 	// DISCARD ALL must return both statementBytes and ShareConnections back to baseline.
 	requireWireOK(t, c.query(`DISCARD ALL`))
-	stmtBytes, portalBytes, cacheLen, expectedShare = sessionAccounting()
+	stmtBytes, portalBytes, cacheLen, _ = sessionAccounting()
 	if stmtBytes != 0 || portalBytes != 0 || cacheLen != 0 {
 		t.Fatalf("after DISCARD ALL: statementBytes=%d portalBytes=%d cacheLen=%d, want 0", stmtBytes, portalBytes, cacheLen)
 	}

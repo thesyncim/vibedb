@@ -268,26 +268,6 @@ func (s *session) builtinInitialParam(name string, p *parameter) string {
 	return p.initial
 }
 
-func (s *session) durationParam(name string) time.Duration {
-	switch name {
-	case "statement_timeout":
-		return s.statementTimeout
-	case "idle_session_timeout":
-		return s.idleSessionTimeout
-	case "idle_in_transaction_session_timeout":
-		return s.idleInTxTimeout
-	}
-	raw, ok := s.getParamView(name)
-	if !ok || raw == "" || raw == "0" {
-		return 0
-	}
-	ms, err := parsePGDurationMillis(raw)
-	if err != nil || ms <= 0 {
-		return 0
-	}
-	return time.Duration(ms) * time.Millisecond
-}
-
 // isTransactionShowParameter reports the SHOW parameters that describe the
 // open transaction, which are read when the statement executes rather than
 // when it is prepared.

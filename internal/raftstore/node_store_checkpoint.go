@@ -165,14 +165,6 @@ func (s *NodeStore) publishCheckpointPinnedKey(group uint64, snapshot *pb.Snapsh
 	return seglog.Checkpoint{ID: id, Index: index, Term: term}, nil
 }
 
-func (s *NodeStore) publishCheckpoint(group uint64, snapshot *pb.Snapshot) (seglog.Checkpoint, error) {
-	cp, err := s.publishCheckpointPinnedKey(group, snapshot)
-	if err == nil {
-		s.unpinCheckpoint(group, cp.ID)
-	}
-	return cp, err
-}
-
 func syncNodeDirectory(path string) error {
 	directory, err := os.Open(path)
 	if err != nil {

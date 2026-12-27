@@ -4,8 +4,6 @@ import pb "go.etcd.io/raft/v3/raftpb"
 
 func uint64Pointer(value uint64) *uint64 { return &value }
 
-func entryTypePointer(value pb.EntryType) *pb.EntryType { return &value }
-
 func boolPointer(value bool) *bool { return &value }
 
 // Keep protobuf scalars with their owner instead of allocating three pointers.
@@ -59,17 +57,6 @@ func newEntrySlab(term, index uint64, entryType pb.EntryType, data []byte) *pb.E
 	slab.entry.Type = &slab.entryType
 	slab.entry.Data = data
 	return &slab.entry
-}
-
-func cloneEntry(entry *pb.Entry) *pb.Entry {
-	if entry == nil {
-		return nil
-	}
-	var data []byte
-	if raw := entry.GetData(); len(raw) > 0 {
-		data = append([]byte(nil), raw...)
-	}
-	return newEntrySlab(entry.GetTerm(), entry.GetIndex(), entry.GetType(), data)
 }
 
 func cloneEntries(entries []*pb.Entry) []*pb.Entry {

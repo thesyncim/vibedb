@@ -251,30 +251,15 @@ type vcrSpan struct {
 	len uint32
 }
 
-type vcrIntRun struct {
-	val uint64
-	cnt uint32
-}
-
-type vcrStrRun struct {
-	row int32 // representative row index holding the run's bytes
-	cnt uint32
-}
-
 // VCRScratch holds reusable caller-owned scratch buffers so EncodeVCR1Into and
 // DecodeVCR1ViewInto perform 0 B/op, 0 allocs/op warm.
 type VCRScratch struct {
 	u64Buf    []uint64
-	deltaBuf  []uint64
 	packBuf   []uint64
-	intRuns   []vcrIntRun
-	strRuns   []vcrStrRun
 	dictSlots [vcrDictHashSize]vcrDictSlot
 	dictUsed  []uint16 // indices of occupied slots for O(unique) reset!
 	dictSpans []vcrSpan
-	dictBytes []byte
 	codes     []uint32
-	dirBuf    []byte
 	nullOffs  []uint32
 	colFlags  []uint8
 	colModes  []uint8

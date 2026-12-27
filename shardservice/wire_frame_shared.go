@@ -191,17 +191,6 @@ func (d *deccur) fixed16() [16]byte {
 	return v
 }
 
-func (d *deccur) fixed8() [8]byte {
-	var v [8]byte
-	if len(d.b) < len(v) {
-		d.fail(errTruncated)
-		return v
-	}
-	copy(v[:], d.b[:len(v)])
-	d.b = d.b[len(v):]
-	return v
-}
-
 func (d *deccur) hlcTimestamp() hlc.Timestamp {
 	if len(d.b) < hlc.BinarySize {
 		d.fail(errTruncated)

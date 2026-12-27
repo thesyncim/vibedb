@@ -1202,23 +1202,6 @@ func replicatedSQLRequestMatchesState(
 		uint64(inner.OwnershipEpoch) == request.Fence.Command.OwnershipEpoch
 }
 
-// fusedPointRefusalResponse performs the one bounded status refresh that a
-// fused point call may need after failing before it has an accepted cut. A
-// response with a state must carry an actual owner witness; if that witness is
-// unavailable, it returns the grammar's no-state unavailable form. kind is
-// normally ReplicatedRefusal; retaining ReplicatedNotLeader lets a refreshed
-// leader hint drive the gateway's existing retry path.
-func (server *ReplicatedServer) fusedPointRefusalResponse(
-	ctx context.Context,
-	request *ReplicatedRequest,
-	fusedPoint bool,
-	wireState *ReplicatedMemberState,
-	kind ReplicatedResponseKind,
-	code ReplicatedRefusalCode,
-) *ReplicatedResponse {
-	return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, kind, code, nil)
-}
-
 func (server *ReplicatedServer) fusedPointRefusalResponseInto(
 	ctx context.Context,
 	request *ReplicatedRequest,

@@ -96,7 +96,7 @@ func TestStreamALPWireRoundTripAndPushdown(t *testing.T) {
 	decWire, _ := EncodeALPDecimalWireInto(nil, decRows, &sc)
 	var decBytes []byte
 	var decGot [][]byte
-	decBytes, decGot, _, err = DecodeALPDecimalWireInto(decBytes[:0], decGot[:0], decWire, &sc)
+	_, decGot, _, err = DecodeALPDecimalWireInto(decBytes[:0], decGot[:0], decWire, &sc)
 	if err != nil || len(decGot) != len(decRows) {
 		t.Fatalf("dec decode err=%v len=%d", err, len(decGot))
 	}

@@ -636,23 +636,6 @@ func discoveryLike(value, pattern string) bool {
 	return row[len(v)]
 }
 
-// Schemaless tables expose their real key and the whole-document pseudo-column,
-// never fields inferred by scanning arbitrary data. All path projections are
-// JSON on this wire adapter, including paths constrained to a scalar type.
-func discoveryColumns(t *sqldriver.TableInfo) []sqldriver.ColumnInfo {
-	cols := append([]sqldriver.ColumnInfo(nil), t.Columns...)
-	found := false
-	for _, c := range cols {
-		if c.Path == t.PrimaryKey {
-			found = true
-		}
-	}
-	if !found && t.PrimaryKey != "" {
-		cols = append(cols, sqldriver.ColumnInfo{Path: t.PrimaryKey, Required: true})
-	}
-	return append(cols, sqldriver.ColumnInfo{Path: "/$doc", Required: true})
-}
-
 // discoveryColumnsVisit iterates a table's declared columns, synthetic primary
 // key (if absent from declared columns), and trailing /$doc pseudo-column with
 // zero slice allocation.

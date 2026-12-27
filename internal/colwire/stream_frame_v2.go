@@ -109,7 +109,6 @@ type csb2FastScratch struct {
 	rawBuf   []byte
 	i64      []int64
 	u64      []uint64
-	packed   []byte
 	codeToID []uint32
 	ids      []uint32
 	lz4Comp  *lz4.Compressor
@@ -130,7 +129,6 @@ type StreamBatchEncoder struct {
 	spec       []StreamColSpec
 	dicts      []*StreamDictEncoder
 	sc         StreamDictScratch
-	u64Scratch []uint64
 	forScratch []uint64
 	dictSnaps  []dictSnap
 	fast       csb2FastScratch

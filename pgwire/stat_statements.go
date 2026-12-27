@@ -126,10 +126,6 @@ func (e *stmtStatsEntry) ensureShards() *[stmtStatsShards]stmtStatsStripe {
 	return e.shards.Load()
 }
 
-func (e *stmtStatsEntry) record(dur time.Duration, rows int64) {
-	e.recordShard(0, dur, rows)
-}
-
 func (e *stmtStatsEntry) recordShard(shardIdx uint64, dur time.Duration, rows int64) {
 	var nanos uint64
 	if dur > 0 {
@@ -276,10 +272,6 @@ func (r *stmtStatsRegistry) recordBorrowed(database, user, rawSQL string, dur ti
 	if queryID, ok := hashNormalizedSQL(rawSQL); ok {
 		r.recordQuery(stmtStatsKey{database: database, user: user, queryID: queryID}, rawSQL, 0, dur, rows)
 	}
-}
-
-func (r *stmtStatsRegistry) recordAndGet(database, user, rawSQL string, dur time.Duration, rows int64) (*stmtStatsTable, *stmtStatsEntry) {
-	return r.recordAndGetShard(database, user, rawSQL, 0, dur, rows)
 }
 
 func (r *stmtStatsRegistry) recordAndGetShard(database, user, rawSQL string, shardIdx uint64, dur time.Duration, rows int64) (*stmtStatsTable, *stmtStatsEntry) {

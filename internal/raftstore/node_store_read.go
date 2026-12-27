@@ -502,39 +502,6 @@ func (s *NodeStore) decryptExtentIntoWorkspace(ws *nodeReadWorkspace, loc seglog
 	return nil
 }
 
-// loadExtentWithLease reads the ciphertext extent at loc using lease, releases
-// lease immediately after disk I/O, and decrypts the extent into ws.plainBuf.
-func (s *NodeStore) loadExtentWithLease(ws *nodeReadWorkspace, loc seglog.EntryLocation, lease seglog.ReadLease) error {
-	if loc.Bytes > s.bounds.maxWaveBytes || loc.Bytes > uint64(math.MaxInt) {
-		lease.Close()
-		return ErrBounds
-	}
-	overhead := uint64(s.crypto.aead.Overhead())
-	if loc.Bytes < overhead {
-		lease.Close()
-		return ErrCorrupt
-	}
-	if uint64(cap(ws.cipherBuf)) < loc.Bytes {
-		ws.cipherBuf = make([]byte, int(loc.Bytes))
-	}
-	var ciphertext []byte
-	var err error
-	if lease.Valid() {
-		ciphertext, err = lease.Read(loc, ws.cipherBuf[:int(loc.Bytes)])
-		lease.Close()
-	} else {
-		lease.Close()
-		if err = s.engine.PrepareSegment(loc.SegmentID); err != nil {
-			return err
-		}
-		ciphertext, err = s.engine.ReadLocation(loc, ws.cipherBuf[:int(loc.Bytes)])
-	}
-	if err != nil {
-		return err
-	}
-	return s.decryptExtentIntoWorkspace(ws, loc, ciphertext)
-}
-
 func (s *NodeStore) decodeExtentEntryInto(entryBytes []byte, dst []byte, ws *nodeReadWorkspace) ([]byte, error) {
 	codec, origLen, payload, err := s.inspectExtentEntry(entryBytes)
 	if err != nil {

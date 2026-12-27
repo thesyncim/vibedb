@@ -528,16 +528,6 @@ func (w *muxCoalescedWriter) writeBatch(
 	return err
 }
 
-func (w *muxCoalescedWriter) clearWriteDeadline() {
-	w.writeCancelMu.Lock()
-	_ = w.conn.SetWriteDeadline(time.Time{})
-	w.installedDeadline = time.Time{}
-	w.installedDeadlineNano.Store(0)
-	w.deadlineFromCtx = false
-	w.deadlineFromCtxAtomic.Store(false)
-	w.writeCancelMu.Unlock()
-}
-
 func isMuxWriteTimeoutError(err error) bool {
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		return true

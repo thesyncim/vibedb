@@ -983,24 +983,6 @@ func appendDirectJSON(dst []byte, view *colwire.View, op wireOp, end int) ([]byt
 	return dst, nil
 }
 
-// writeColwireBatch writes every row in dec straight into w's unified output
-// buffer using cw's reusable state.
-func writeColwireBatch(w *writer, cw *ColwireDataRowWriter, dec *colwire.Decoder, cols []column, formats []int16) error {
-	if w.err != nil {
-		return w.err
-	}
-	start := len(w.out)
-	var err error
-	w.out, err = cw.AppendBatch(w.out, dec, cols, formats)
-	if err != nil {
-		w.out = w.out[:start]
-		return err
-	}
-	w.sent += int64(len(w.out) - start)
-	w.maybeFlush()
-	return w.err
-}
-
 // AppendColumnarFrame decodes either a UCT1 frame ("UCT1") or a legacy CSB2
 // frame ("CSB2") directly into PostgreSQL DataRow messages appended to dst.
 // Reusing cw, uctSc, and csbDec performs zero allocations once buffers are warm.

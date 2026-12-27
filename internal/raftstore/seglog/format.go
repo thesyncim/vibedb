@@ -138,17 +138,6 @@ func marshalSegmentHeaderInto(b *[segmentIdentityBytes]byte, h segmentHeader) {
 	binary.LittleEndian.PutUint32(b[segmentIdentityBytes-4:], crc32.Checksum(b[:segmentIdentityBytes-4], crcTable))
 }
 
-func marshalSegmentHeaderArray(h segmentHeader) [segmentIdentityBytes]byte {
-	var b [segmentIdentityBytes]byte
-	marshalSegmentHeaderInto(&b, h)
-	return b
-}
-
-func marshalSegmentHeader(h segmentHeader) []byte {
-	b := marshalSegmentHeaderArray(h)
-	return b[:]
-}
-
 func unmarshalSegmentHeader(b []byte) (segmentHeader, error) {
 	if len(b) < segmentIdentityBytes {
 		return segmentHeader{}, fmt.Errorf("%w: segment header", ErrCorrupt)

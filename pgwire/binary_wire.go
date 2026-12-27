@@ -14,8 +14,6 @@ import (
 )
 
 const (
-	binaryWireVersion uint16 = 1
-
 	binOpPrepare         byte = 1
 	binOpExecInt64       byte = 2
 	binOpClose           byte = 3

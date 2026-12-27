@@ -402,12 +402,6 @@ func (w *writer) copyOutResponse(overallFormat byte, colCount int) {
 	w.end()
 }
 
-func (w *writer) copyData(data []byte) {
-	w.begin(msgCopyData)
-	w.raw(data)
-	w.end()
-}
-
 func (w *writer) copyDone()           { w.write(frameCopyDone[:]) }
 func (w *writer) emptyQueryResponse() { w.write(frameEmptyQuery[:]) }
 func (w *writer) noData()             { w.write(frameNoData[:]) }

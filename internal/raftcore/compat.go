@@ -37,9 +37,6 @@ var (
 
 func IsEmptyHardState(s *pb.HardState) bool { return upstream.IsEmptyHardState(s) }
 func IsEmptySnap(s *pb.Snapshot) bool       { return upstream.IsEmptySnap(s) }
-func isHardStateEqual(a, b *pb.HardState) bool {
-	return a.GetTerm() == b.GetTerm() && a.GetVote() == b.GetVote() && a.GetCommit() == b.GetCommit()
-}
 
 func confChangeToMsg(c pb.ConfChangeI) (*pb.Message, error) {
 	typ, data, err := pb.MarshalConfChange(c)

@@ -8,19 +8,9 @@ import (
 // Immutable enum pointers shared across messages to avoid per-message .Enum()
 // heap allocations. Callers must never mutate the pointees.
 var (
-	ptrMsgHup               = pb.MsgHup
-	ptrMsgBeat              = pb.MsgBeat
 	ptrMsgProp              = pb.MsgProp
 	ptrMsgApp               = pb.MsgApp
 	ptrMsgAppResp           = pb.MsgAppResp
-	ptrMsgSnap              = pb.MsgSnap
-	ptrMsgUnreachable       = pb.MsgUnreachable
-	ptrMsgSnapStatus        = pb.MsgSnapStatus
-	ptrMsgCheckQuorum       = pb.MsgCheckQuorum
-	ptrMsgTransferLeader    = pb.MsgTransferLeader
-	ptrMsgTimeoutNow        = pb.MsgTimeoutNow
-	ptrMsgReadIndex         = pb.MsgReadIndex
-	ptrMsgForgetLeader      = pb.MsgForgetLeader
 	ptrMsgStorageAppend     = pb.MsgStorageAppend
 	ptrMsgStorageAppendResp = pb.MsgStorageAppendResp
 	ptrMsgStorageApply      = pb.MsgStorageApply

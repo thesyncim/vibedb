@@ -328,7 +328,6 @@ type machineModelDriver struct {
 
 	step     int
 	trace    []string
-	pending  []string
 	counters map[string]int
 }
 

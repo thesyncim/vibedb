@@ -261,10 +261,6 @@ func (r *catalogMetadataRegistry) deleteSequenceAtLocked(i int) {
 	r.seqs = deleteIndexedAt(r.seqs, r.seqIdx, i, seqMetaName)
 }
 
-func (srv *Server) recordCatalogDDL(src string) {
-	srv.recordCatalogDDLWithProbe(src, nil)
-}
-
 func (srv *Server) recordCatalogDDLWithProbe(src string, probeCurrval func(string) (int64, bool)) {
 	if srv == nil || srv.catalogMeta == nil {
 		return
