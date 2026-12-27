@@ -6,37 +6,24 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/netpoll"
 )
 
-// SOTAWireParam is the PostgreSQL v3 startup parameter name used to negotiate
-// compact binary pipelining on a connection.
+// SOTAWireParam is the PostgreSQL v3 startup parameter for the wire mode.
 const SOTAWireParam = "_vibedb_wire"
-
-// SOTAWireVBP is the startup parameter value that selects unified VBP framing.
-const SOTAWireVBP = "vbp"
-
-// SOTAWireVZW1 is the startup parameter value that selects VZW1
-// zero-recompress columnar passthrough framing.
-const SOTAWireVZW1 = "vzw1"
 
 // SOTAWirePGv3 is the startup parameter value (and default) for PostgreSQL v3
 // extended pipelining.
 const SOTAWirePGv3 = "pgv3"
 
-// SOTAWireMode identifies the negotiated framing mode for a live connection.
+// SOTAWireMode identifies the framing used by the OnFrame callback.
 type SOTAWireMode uint8
 
-const (
-	// SOTAWireModePGv3 selects PostgreSQL v3 extended-protocol batch execution.
-	SOTAWireModePGv3 SOTAWireMode = iota
-	// SOTAWireModeVBP selects unified VBP compact binary batch framing.
-	SOTAWireModeVBP
-	// SOTAWireModeVZW1 selects VZW1 zero-recompress columnar passthrough framing.
-	SOTAWireModeVZW1
-)
+// SOTAWireModePGv3 identifies a PostgreSQL v3 extended-protocol batch.
+const SOTAWireModePGv3 SOTAWireMode = 0
 
 const (
 	sotaWireMaxStartupBytes = 65536
@@ -46,28 +33,20 @@ const (
 var (
 	// ErrSOTAWireUnsupported reports an unknown or unconfigured wire mode.
 	ErrSOTAWireUnsupported = errors.New("pgwire: unsupported wire mode")
-	// ErrSOTAWireFrameLimit reports a VBP or startup frame outside safety bounds.
+	// ErrSOTAWireFrameLimit reports a startup packet or pipeline batch outside safety bounds.
 	ErrSOTAWireFrameLimit = errors.New("pgwire: wire frame exceeds safety limit")
-	// ErrSOTAWireCRCRequired reports a VBP request missing VBPFlagCRC32C when
-	// RequireCRC32C is enabled.
-	ErrSOTAWireCRCRequired = errors.New("pgwire: VBP CRC32C flag required")
 	// ErrSOTAWireProtocol reports malformed startup or framing bytes.
 	ErrSOTAWireProtocol = errors.New("pgwire: malformed wire protocol frame")
 )
 
-// SOTAWireConfig configures ServeSOTAWireConn and HandlePipelinedOrVBP.
+// SOTAWireConfig configures ServeSOTAWireConn.
 type SOTAWireConfig struct {
 	MaxFrameBytes int
 	Limits        PipelineBatchLimits
 	ReadTimeout   time.Duration
 	WriteTimeout  time.Duration
 	PipelineExec  PipelineBatchExecutor
-	VBPExec       VBPBatchExecutor
-	VZW1Handler   func(net.Conn, *WireMemBudget, *VZW1SharedDictCache) error
-	VZW1Budget    *WireMemBudget
-	VZW1Dicts     *VZW1SharedDictCache
 	StartupParams func(params map[string]string) error
-	RequireCRC32C bool
 	OnFrame       func(mode SOTAWireMode, reqBytes, respBytes int)
 }
 
@@ -78,15 +57,14 @@ func (c SOTAWireConfig) maxFrame() int {
 	return c.MaxFrameBytes
 }
 
-// ServeSOTAWireConn performs PostgreSQL v3 startup negotiation (including
-// optional _vibedb_wire=vbp switching) on conn and serves batches until clean
-// close, EOF, or protocol error.
+// ServeSOTAWireConn performs PostgreSQL v3 startup and serves pipeline batches
+// until the client terminates the connection or a protocol error occurs.
 func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 	if conn == nil {
 		return ErrSOTAWireProtocol
 	}
 	conn = netpoll.WrapAdaptivePollConn(conn)
-	modeVal, params, err := readSOTAStartupParams(conn, cfg.ReadTimeout, cfg.StartupParams != nil)
+	supported, params, err := readSOTAStartupParams(conn, cfg.ReadTimeout, cfg.StartupParams != nil)
 	if err != nil {
 		return err
 	}
@@ -97,139 +75,18 @@ func ServeSOTAWireConn(conn net.Conn, cfg SOTAWireConfig) error {
 		}
 	}
 
-	var mode SOTAWireMode
-	var ackVal string
-	switch modeVal {
-	case "", SOTAWirePGv3:
-		if cfg.PipelineExec == nil {
-			err := ErrSOTAWireUnsupported
-			_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, err.Error())
-			return err
-		}
-		mode = SOTAWireModePGv3
-		ackVal = SOTAWirePGv3
-	case SOTAWireVBP:
-		if cfg.VBPExec == nil {
-			err := ErrSOTAWireUnsupported
-			_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, err.Error())
-			return err
-		}
-		mode = SOTAWireModeVBP
-		ackVal = SOTAWireVBP
-	case SOTAWireVZW1:
-		if cfg.VZW1Handler == nil {
-			err := ErrSOTAWireUnsupported
-			_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, err.Error())
-			return err
-		}
-		mode = SOTAWireModeVZW1
-		ackVal = SOTAWireVZW1
-	default:
-		err := ErrSOTAWireUnsupported
+	if !supported {
 		_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, "unsupported _vibedb_wire mode")
-		return err
-	}
-
-	if err := writeSOTAStartupOK(conn, cfg.WriteTimeout, ackVal); err != nil {
-		return err
-	}
-	return HandlePipelinedOrVBP(conn, mode, cfg)
-}
-
-// HandlePipelinedOrVBP runs the negotiated live framing loop on conn after
-// startup completes. Both modes reuse caller/session-local scratch buffers and
-// emit each batch response in a single Write syscall.
-func HandlePipelinedOrVBP(conn net.Conn, mode SOTAWireMode, cfg SOTAWireConfig) error {
-	if conn == nil {
-		return ErrSOTAWireProtocol
-	}
-	conn = netpoll.WrapAdaptivePollConn(conn)
-	switch mode {
-	case SOTAWireModeVBP:
-		if cfg.VBPExec == nil {
-			return ErrSOTAWireUnsupported
-		}
-		return serveVBPLoop(conn, cfg)
-	case SOTAWireModePGv3:
-		if cfg.PipelineExec == nil {
-			return ErrSOTAWireUnsupported
-		}
-		return servePGv3PipelineLoop(conn, cfg)
-	case SOTAWireModeVZW1:
-		if cfg.VZW1Handler == nil {
-			return ErrSOTAWireUnsupported
-		}
-		return cfg.VZW1Handler(conn, cfg.VZW1Budget, cfg.VZW1Dicts)
-	default:
 		return ErrSOTAWireUnsupported
 	}
-}
-
-func serveVBPLoop(conn net.Conn, cfg SOTAWireConfig) error {
-	maxFrame := cfg.maxFrame()
-	var lenHdr [4]byte
-	inBuf := make([]byte, min(sotaWireDefaultBufBytes, maxFrame))
-	respBuf := make([]byte, 4, min(sotaWireDefaultBufBytes, maxFrame)+4)
-	var reqSc, respSc VBPScratch
-	var reqSess, respSess *VBPSession
-
-	for {
-		setSOTADeadline(conn, conn.SetReadDeadline, cfg.ReadTimeout)
-		if _, err := io.ReadFull(conn, lenHdr[:]); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
-			}
-			return err
-		}
-		frameLen := int(binary.LittleEndian.Uint32(lenHdr[:]))
-		if frameLen == 0 {
-			return nil
-		}
-		if frameLen < vbpBaseHdrBytes || frameLen > maxFrame {
-			return ErrSOTAWireFrameLimit
-		}
-		if cap(inBuf) < frameLen {
-			inBuf = make([]byte, frameLen)
-		}
-		frame := inBuf[:frameLen]
-		if _, err := io.ReadFull(conn, frame); err != nil {
-			return err
-		}
-		if cfg.RequireCRC32C && frame[5]&VBPFlagCRC32C == 0 {
-			return ErrSOTAWireCRCRequired
-		}
-
-		// Stateless frames pass nil sessions; stateful frames lazily initialize
-		// lockstep per-connection ring-dictionary & temporal anchor sessions.
-		var curReqSess, curRespSess *VBPSession
-		if frame[5]&VBPFlagStateless == 0 {
-			if reqSess == nil {
-				reqSess = NewVBPSession(0)
-				respSess = NewVBPSession(0)
-			}
-			curReqSess = reqSess
-			curRespSess = respSess
-		}
-
-		out, err := ExecuteVBPBatchInto(respBuf[:4], frame, cfg.VBPExec, curReqSess, curRespSess, &reqSc, &respSc)
-		if err != nil {
-			return err
-		}
-		payloadLen := len(out) - 4
-		if payloadLen > maxFrame {
-			return ErrSOTAWireFrameLimit
-		}
-		binary.LittleEndian.PutUint32(out[0:4], uint32(payloadLen))
-		respBuf = out
-
-		setSOTADeadline(conn, conn.SetWriteDeadline, cfg.WriteTimeout)
-		if err := WriteVBPFrame(conn, out); err != nil {
-			return err
-		}
-		if cfg.OnFrame != nil {
-			cfg.OnFrame(SOTAWireModeVBP, 4+frameLen, len(out))
-		}
+	if cfg.PipelineExec == nil {
+		_ = writeSOTAStartupError(conn, cfg.WriteTimeout, sqlstateFeatureNotSupported, ErrSOTAWireUnsupported.Error())
+		return ErrSOTAWireUnsupported
 	}
+	if err := writeSOTAStartupOK(conn, cfg.WriteTimeout); err != nil {
+		return err
+	}
+	return servePGv3PipelineLoop(conn, cfg)
 }
 
 func servePGv3PipelineLoop(conn net.Conn, cfg SOTAWireConfig) error {
@@ -371,30 +228,30 @@ func hasPipelineFlushOrSync(in []byte) bool {
 
 const sotaWireStackStartupBytes = 512
 
-func readSOTAStartupParams(conn net.Conn, timeout time.Duration, needMap bool) (string, map[string]string, error) {
+func readSOTAStartupParams(conn net.Conn, timeout time.Duration, needMap bool) (bool, map[string]string, error) {
 	var hdr [8]byte
 	var stack [sotaWireStackStartupBytes]byte
 	for {
 		setSOTADeadline(conn, conn.SetReadDeadline, timeout)
 		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-			return "", nil, err
+			return false, nil, err
 		}
 		pktLen := binary.BigEndian.Uint32(hdr[0:4])
 		code := binary.BigEndian.Uint32(hdr[4:8])
 		if pktLen < 8 || pktLen > sotaWireMaxStartupBytes {
-			return "", nil, ErrSOTAWireFrameLimit
+			return false, nil, ErrSOTAWireFrameLimit
 		}
 		if code == codeSSLRequest || code == codeGSSENCRequest {
 			if pktLen != 8 {
-				return "", nil, ErrSOTAWireProtocol
+				return false, nil, ErrSOTAWireProtocol
 			}
 			if _, err := conn.Write([]byte{'N'}); err != nil {
-				return "", nil, err
+				return false, nil, err
 			}
 			continue
 		}
 		if code != protocolVersion30 {
-			return "", nil, ErrSOTAWireProtocol
+			return false, nil, ErrSOTAWireProtocol
 		}
 		bodyLen := int(pktLen - 8)
 		var body []byte
@@ -405,105 +262,76 @@ func readSOTAStartupParams(conn net.Conn, timeout time.Duration, needMap bool) (
 		}
 		if bodyLen > 0 {
 			if _, err := io.ReadFull(conn, body); err != nil {
-				return "", nil, err
+				return false, nil, err
 			}
 		}
 		if needMap {
-			return parseSOTAStartupBodyMap(body)
+			params := make(map[string]string, 4)
+			supported, err := parseSOTAStartupBodyMap(body, params)
+			return supported, params, err
 		}
-		modeVal, err := parseSOTAStartupBody(body)
-		return modeVal, nil, err
+		supported, err := parseSOTAStartupBody(body)
+		return supported, nil, err
 	}
 }
 
-func internSOTAWireMode(raw []byte) string {
-	switch string(raw) {
-	case "":
-		return ""
-	case SOTAWirePGv3:
-		return SOTAWirePGv3
-	case SOTAWireVBP:
-		return SOTAWireVBP
-	case SOTAWireVZW1:
-		return SOTAWireVZW1
-	default:
-		return string(raw)
-	}
+func supportedStartupWireMode(value string) bool {
+	return value == "" || value == SOTAWirePGv3
 }
 
-// parseSOTAStartupBody validates a PostgreSQL v3 startup parameter body and
-// extracts _vibedb_wire without allocating a map or key/value strings.
-func parseSOTAStartupBody(body []byte) (string, error) {
+// parseSOTAStartupBody checks the startup parameters without copying them.
+func parseSOTAStartupBody(body []byte) (bool, error) {
+	return parseSOTAStartupBodyMap(body, nil)
+}
+
+// parseSOTAStartupBodyMap reports whether the client requested PGv3. Only
+// callers with a startup callback need a copy of the parameters.
+func parseSOTAStartupBodyMap(body []byte, params map[string]string) (bool, error) {
 	if len(body) == 0 || body[len(body)-1] != 0 {
-		return "", ErrSOTAWireProtocol
+		return false, ErrSOTAWireProtocol
 	}
-	var modeVal string
+	supported := true
 	pos := 0
 	for pos < len(body) {
 		kEnd := bytes.IndexByte(body[pos:], 0)
 		if kEnd < 0 {
-			return "", ErrSOTAWireProtocol
+			return false, ErrSOTAWireProtocol
 		}
 		if kEnd == 0 {
 			if pos+1 != len(body) {
-				return "", ErrSOTAWireProtocol
+				return false, ErrSOTAWireProtocol
 			}
-			return modeVal, nil
+			return supported, nil
 		}
 		key := body[pos : pos+kEnd]
 		pos += kEnd + 1
 		vEnd := bytes.IndexByte(body[pos:], 0)
 		if vEnd < 0 {
-			return "", ErrSOTAWireProtocol
+			return false, ErrSOTAWireProtocol
 		}
-		if string(key) == SOTAWireParam {
-			modeVal = internSOTAWireMode(body[pos : pos+vEnd])
+		value := body[pos : pos+vEnd]
+		if string(key) == SOTAWireParam && !supportedStartupWireMode(string(value)) {
+			supported = false
+		}
+		if params != nil {
+			params[string(key)] = string(value)
 		}
 		pos += vEnd + 1
 	}
-	return "", ErrSOTAWireProtocol
+	return false, ErrSOTAWireProtocol
 }
 
-func parseSOTAStartupBodyMap(body []byte) (string, map[string]string, error) {
-	if len(body) == 0 || body[len(body)-1] != 0 {
-		return "", nil, ErrSOTAWireProtocol
-	}
-	params := make(map[string]string, 4)
-	pos := 0
-	for pos < len(body) {
-		kEnd := bytes.IndexByte(body[pos:], 0)
-		if kEnd < 0 {
-			return "", nil, ErrSOTAWireProtocol
-		}
-		if kEnd == 0 {
-			if pos+1 != len(body) {
-				return "", nil, ErrSOTAWireProtocol
-			}
-			return params[SOTAWireParam], params, nil
-		}
-		key := string(body[pos : pos+kEnd])
-		pos += kEnd + 1
-		vEnd := bytes.IndexByte(body[pos:], 0)
-		if vEnd < 0 {
-			return "", nil, ErrSOTAWireProtocol
-		}
-		params[key] = string(body[pos : pos+vEnd])
-		pos += vEnd + 1
-	}
-	return "", nil, ErrSOTAWireProtocol
-}
-
-func writeSOTAStartupOK(conn net.Conn, timeout time.Duration, modeVal string) error {
+func writeSOTAStartupOK(conn net.Conn, timeout time.Duration) error {
 	var buf [128]byte
 	out := buf[:0]
 	// AuthenticationOK ('R', len=8, code=0)
 	out = append(out, msgAuthentication, 0, 0, 0, 8, 0, 0, 0, 0)
-	// ParameterStatus ('S', len, "_vibedb_wire\0", modeVal+"\0")
-	out = appendSOTAParamStatus(out, SOTAWireParam, modeVal)
+	// ParameterStatus ('S', len, "_vibedb_wire\0", "pgv3\0")
+	out = appendSOTAParamStatus(out, SOTAWireParam, SOTAWirePGv3)
 	// ReadyForQuery ('Z', len=5, 'I')
 	out = appendReadyForQuery(out, statusIdle)
 	setSOTADeadline(conn, conn.SetWriteDeadline, timeout)
-	return WriteVBPFrame(conn, out)
+	return WritePipelineBatch(conn, out)
 }
 
 func writeSOTAStartupError(conn net.Conn, timeout time.Duration, code, msg string) error {
@@ -514,7 +342,7 @@ func writeSOTAStartupError(conn net.Conn, timeout time.Duration, code, msg strin
 		Message:  msg,
 	})
 	setSOTADeadline(conn, conn.SetWriteDeadline, timeout)
-	return WriteVBPFrame(conn, out)
+	return WritePipelineBatch(conn, out)
 }
 
 func appendSOTAParamStatus(dst []byte, key, val string) []byte {
@@ -534,4 +362,159 @@ func setSOTADeadline(conn net.Conn, fn func(time.Time) error, d time.Duration) {
 		return
 	}
 	_ = fn(time.Now().Add(d))
+}
+
+// DefaultMaxConnMemBytes caps scratch memory per connection at 64 KiB.
+const DefaultMaxConnMemBytes int64 = 64 << 10
+
+// ErrWireBudgetExceeded reports a refused connection or global reservation.
+var ErrWireBudgetExceeded = errors.New("pgwire: wire memory budget exceeded")
+
+// WireMemBudget enforces both a hard per-connection byte cap (MaxConnMemBytes)
+// and a lock-free atomic global memory ceiling across all connections.
+// Contains zero GC pointers.
+type WireMemBudget struct {
+	used         atomic.Int64
+	peak         atomic.Int64
+	rejected     atomic.Uint64
+	limit        int64
+	maxConnBytes int64
+}
+
+// NewWireMemBudget creates a global budget with per-connection cap maxConnBytes
+// (defaults to DefaultMaxConnMemBytes when <= 0).
+func NewWireMemBudget(globalLimit, maxConnBytes int64) *WireMemBudget {
+	if maxConnBytes <= 0 {
+		maxConnBytes = DefaultMaxConnMemBytes
+	}
+	if globalLimit < maxConnBytes {
+		globalLimit = maxConnBytes
+	}
+	return &WireMemBudget{
+		limit:        globalLimit,
+		maxConnBytes: maxConnBytes,
+	}
+}
+
+// Limit returns the global memory ceiling in bytes.
+func (b *WireMemBudget) Limit() int64 { return b.limit }
+
+// MaxConnMemBytes returns the hard per-connection byte cap.
+func (b *WireMemBudget) MaxConnMemBytes() int64 { return b.maxConnBytes }
+
+// Used returns currently reserved bytes across all connections.
+func (b *WireMemBudget) Used() int64 { return b.used.Load() }
+
+// Peak returns the high-water mark of global reserved bytes.
+func (b *WireMemBudget) Peak() int64 { return b.peak.Load() }
+
+// Rejected returns the count of refused reservations due to caps.
+func (b *WireMemBudget) Rejected() uint64 { return b.rejected.Load() }
+
+// Reserve atomically reserves n bytes if used+n <= limit.
+func (b *WireMemBudget) Reserve(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	if n > b.limit {
+		b.rejected.Add(1)
+		return false
+	}
+	for {
+		cur := b.used.Load()
+		if cur > b.limit-n {
+			b.rejected.Add(1)
+			return false
+		}
+		next := cur + n
+		if b.used.CompareAndSwap(cur, next) {
+			for {
+				p := b.peak.Load()
+				if next <= p || b.peak.CompareAndSwap(p, next) {
+					break
+				}
+			}
+			return true
+		}
+	}
+}
+
+// Release frees n previously reserved bytes.
+func (b *WireMemBudget) Release(n int64) {
+	if n <= 0 {
+		return
+	}
+	for {
+		cur := b.used.Load()
+		next := cur - n
+		if next < 0 {
+			next = 0
+		}
+		if b.used.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// WireConnBudget enforces the connection limit and reserves the same bytes
+// against the shared WireMemBudget.
+type WireConnBudget struct {
+	used   atomic.Int64
+	limit  int64
+	global *WireMemBudget
+}
+
+// AcquireConnBudget uses the global per-connection cap unless wantLimit
+// specifies a smaller positive limit.
+func (b *WireMemBudget) AcquireConnBudget(wantLimit int64) *WireConnBudget {
+	lim := b.maxConnBytes
+	if wantLimit > 0 && wantLimit < lim {
+		lim = wantLimit
+	}
+	return &WireConnBudget{
+		limit:  lim,
+		global: b,
+	}
+}
+
+// Reserve enforces both the per-connection cap and the global budget.
+func (cb *WireConnBudget) Reserve(n int64) error {
+	if n <= 0 {
+		return nil
+	}
+	for {
+		cur := cb.used.Load()
+		if cur > cb.limit-n {
+			cb.global.rejected.Add(1)
+			return ErrWireBudgetExceeded
+		}
+		if cb.used.CompareAndSwap(cur, cur+n) {
+			break
+		}
+	}
+	if !cb.global.Reserve(n) {
+		cb.used.Add(-n)
+		return ErrWireBudgetExceeded
+	}
+	return nil
+}
+
+// Release returns n bytes to both connection and global budgets.
+func (cb *WireConnBudget) Release(n int64) {
+	if n <= 0 {
+		return
+	}
+	cb.used.Add(-n)
+	cb.global.Release(n)
+}
+
+// Used returns bytes currently held by this connection.
+func (cb *WireConnBudget) Used() int64 { return cb.used.Load() }
+
+// Close releases any remaining reserved bytes.
+func (cb *WireConnBudget) Close() {
+	rem := cb.used.Swap(0)
+	if rem > 0 {
+		cb.global.Release(rem)
+	}
 }

@@ -65,7 +65,6 @@ type ColwireDataRowWriter struct {
 	verifyBuf     []byte
 	cwptActive    bool
 	cwpt          CWPTDataRowWriter
-	uct1Out       colwire.StreamBatchOutput
 }
 
 func (w *ColwireDataRowWriter) beginCWPTBatch(dec *colwire.PassthroughDecoder, cols []column, formats []int16) error {
@@ -980,93 +979,5 @@ func appendDirectJSON(dst []byte, view *colwire.View, op wireOp, end int) ([]byt
 		return dst, rowTooLarge()
 	}
 	binary.BigEndian.PutUint32(dst[lenAt:], uint32(len(dst)-lenAt-4))
-	return dst, nil
-}
-
-// AppendColumnarFrame decodes a UCT1 frame ("UCT1") directly into PostgreSQL
-// DataRow messages appended to dst. Reusing w and uctSc performs zero
-// allocations once buffers are warm.
-func (w *ColwireDataRowWriter) AppendColumnarFrame(
-	dst []byte,
-	frame []byte,
-	spec []colwire.StreamColSpec,
-	cols []column,
-	formats []int16,
-	uctSc *colwire.UCT1WireScratch,
-) ([]byte, error) {
-	if len(spec) != len(cols) {
-		return dst, rowWidthMismatch()
-	}
-	err := colwire.DecodeUCT1BatchInto(&w.uct1Out, frame, spec, uctSc)
-	if err != nil {
-		return dst, err
-	}
-	rows := w.uct1Out.RowCount
-	if rows == 0 {
-		return dst, nil
-	}
-	width := len(cols)
-	w.plans = slices.Grow(w.plans[:0], width)[:width]
-	for i := range width {
-		oid, format := cols[i].typ.oid, formatFor(formats, i)&1
-		if uint32(oid) < uint32(len(wireOps[0])) {
-			w.plans[i].op = wireOps[format][oid]
-		} else {
-			w.plans[i].op = opUnknown
-		}
-	}
-	batchStart := len(dst)
-	rowNeed := 7 + width*encodeSlack
-	var start int
-	for row := range rows {
-		if cap(dst)-len(dst) < rowNeed {
-			dst = slices.Grow(dst, rowNeed)
-		}
-		dst, start = pgv3enc.BeginDataRow(dst, uint16(width))
-		end := start + 5 + maxDataRowBytes - 4*width
-		for c := range width {
-			op := w.plans[c].op
-			end += 4
-			switch spec[c].Type {
-			case colwire.StreamColInt64:
-				dst, err = appendDirectInt(dst, w.uct1Out.Cols[c].Ints[row], op)
-			case colwire.StreamColFloat64:
-				v := w.uct1Out.Cols[c].Floats[row]
-				switch op {
-				case opFloat8Binary:
-					dst = pgv3enc.AppendFloat64Bin(dst, v)
-				case opFloat8, opJSON, opNumeric:
-					dst = pgv3enc.AppendFloat64Text(dst, v)
-				default:
-					return dst[:batchStart], cellTypeMismatch()
-				}
-			case colwire.StreamColDecimal, colwire.StreamColDict, colwire.StreamColStructural:
-				raw := w.uct1Out.Cols[c].Strings[row]
-				if len(dst)+4+len(raw) > end {
-					return dst[:batchStart], rowTooLarge()
-				}
-				switch op {
-				case opString, opJSON, opNumeric:
-					dst = pgv3enc.AppendBytes(dst, raw)
-				case opJSONBBinary:
-					if len(dst)+5+len(raw) > end {
-						return dst[:batchStart], rowTooLarge()
-					}
-					dst = append(append(appendUint32(dst, uint32(1+len(raw))), 1), raw...)
-				default:
-					dst, err = appendParsedField(dst, raw, op, end)
-				}
-			default:
-				return dst[:batchStart], cellTypeMismatch()
-			}
-			if err != nil {
-				return dst[:batchStart], err
-			}
-		}
-		if len(dst) > end {
-			return dst[:batchStart], rowTooLarge()
-		}
-		dst = pgv3enc.FinishDataRow(dst, start)
-	}
 	return dst, nil
 }

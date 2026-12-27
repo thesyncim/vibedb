@@ -39,8 +39,6 @@ func tcpPair(t testing.TB) (net.Conn, net.Conn) {
 	}
 }
 
-type bareTCPConn struct{ net.Conn }
-
 func TestAdaptivePollWrapperDelegates(t *testing.T) {
 	if wrapAdaptivePollConn(nil) != nil {
 		t.Fatal("expected nil for nil conn")
@@ -67,64 +65,4 @@ func TestAdaptivePollWrapperDelegates(t *testing.T) {
 	if wrapAdaptivePollConn(wrapped) != wrapped {
 		t.Fatal("expected double wrap to be idempotent")
 	}
-}
-
-func BenchmarkVBPDualSidedAdaptivePoll(b *testing.B) {
-	exec := &fastSliceVBPExec{data: []int64{42, 43, 44, 45}}
-	req := VBPRequest{
-		StmtID:     1,
-		QueryCount: 4,
-		Flags:      VBPFlagCRC32C,
-		Columns:    []VBPColumn{{Kind: VBPColInt64, Int64: []int64{0, 1, 2, 3}}},
-	}
-
-	runMode := func(b *testing.B, adaptive bool) {
-		srvRaw, cliRaw := tcpPair(b)
-		if tc, ok := srvRaw.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-		}
-		if tc, ok := cliRaw.(*net.TCPConn); ok {
-			_ = tc.SetNoDelay(true)
-		}
-		var srvConn, cliConn net.Conn = srvRaw, cliRaw
-		if !adaptive {
-			srvConn = bareTCPConn{srvRaw}
-			cliConn = bareTCPConn{cliRaw}
-		}
-		srvDone := make(chan error, 1)
-		go func() {
-			srvDone <- ServeSOTAWireConn(srvConn, SOTAWireConfig{
-				VBPExec:       exec,
-				RequireCRC32C: true,
-			})
-		}()
-		cli, err := NewVBPClient(cliConn, VBPClientConfig{
-			User:     "postgres",
-			Database: "bench",
-			Stateful: true,
-		})
-		if err != nil {
-			_ = srvRaw.Close()
-			_ = cliRaw.Close()
-			b.Fatalf("NewVBPClient: %v", err)
-		}
-		var encSc, decSc VBPScratch
-		// Warm once.
-		if _, err := cli.DoBatchInto(&req, &encSc, &decSc); err != nil {
-			b.Fatalf("warmup DoBatchInto: %v", err)
-		}
-		b.ReportAllocs()
-		b.ResetTimer()
-		for range b.N {
-			if _, err := cli.DoBatchInto(&req, &encSc, &decSc); err != nil {
-				b.Fatalf("DoBatchInto: %v", err)
-			}
-		}
-		b.StopTimer()
-		_ = cli.Close()
-		<-srvDone
-	}
-
-	b.Run("RawTCP", func(b *testing.B) { runMode(b, false) })
-	b.Run("AdaptivePoll", func(b *testing.B) { runMode(b, true) })
 }

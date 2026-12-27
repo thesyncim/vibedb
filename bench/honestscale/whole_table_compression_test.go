@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/pierrec/lz4/v4"
-	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 type corpusTable struct {
@@ -85,34 +84,6 @@ func gzipSize(cols [][]byte) int {
 		total += min(buf.Len(), len(raw))
 	}
 	return total
-}
-
-func cascadeSize(c *corpusTable) (cascadeBytes int, err error) {
-	var cSc storeio.CascadeScratch
-	var dst []byte
-
-	for _, col := range c.ints {
-		dst, _, _, err = storeio.EncodeCascadeInt64Into(dst[:0], col, &cSc)
-		if err != nil {
-			return 0, err
-		}
-		cascadeBytes += len(dst)
-	}
-	for _, col := range c.floats {
-		dst, _, _, err = storeio.EncodeCascadeFloat64Into(dst[:0], col, &cSc)
-		if err != nil {
-			return 0, err
-		}
-		cascadeBytes += len(dst)
-	}
-	for _, col := range c.strs {
-		dst, _, _, err = storeio.EncodeCascadeBytesInto(dst[:0], col, &cSc)
-		if err != nil {
-			return 0, err
-		}
-		cascadeBytes += len(dst)
-	}
-	return cascadeBytes, nil
 }
 
 func makeWebAnalyticsCorpus(rows int) *corpusTable {
@@ -265,27 +236,22 @@ func TestWholeTableCompression(t *testing.T) {
 	}
 
 	t.Logf("=== Honest Whole-Table Compression (%d rows/corpus) ===", rows)
-	t.Logf("%-20s | %10s | %10s | %10s | %10s",
-		"Corpus", "Raw (B)", "LZ4 (x)", "gzip (x)", "VPC2 (x)")
+	t.Logf("%-20s | %10s | %10s | %10s",
+		"Corpus", "Raw (B)", "LZ4 (x)", "gzip (x)")
 
-	var lz4All, gzAll, vpcAll []float64
+	var lz4All, gzAll []float64
 	for _, c := range corpora {
 		rawBytes := c.rawBytes()
 		colBytes := c.columnRawBytes()
 		lB := lz4Size(colBytes)
 		gB := gzipSize(colBytes)
-		vpcB, err := cascadeSize(c)
-		if err != nil {
-			t.Fatalf("%s cascade error: %v", c.name, err)
-		}
+
 		lr := float64(rawBytes) / float64(lB)
 		gr := float64(rawBytes) / float64(gB)
-		vr := float64(rawBytes) / float64(vpcB)
 		lz4All = append(lz4All, lr)
 		gzAll = append(gzAll, gr)
-		vpcAll = append(vpcAll, vr)
-		t.Logf("%-20s | %10d | %6d (%4.2fx) | %6d (%4.2fx) | %6d (%4.2fx)",
-			c.name, rawBytes, lB, lr, gB, gr, vpcB, vr)
+		t.Logf("%-20s | %10d | %6d (%4.2fx) | %6d (%4.2fx)",
+			c.name, rawBytes, lB, lr, gB, gr)
 	}
 
 	geoMean := func(xs []float64) float64 {
@@ -295,8 +261,8 @@ func TestWholeTableCompression(t *testing.T) {
 		}
 		return math.Exp(sum / float64(len(xs)))
 	}
-	t.Logf("GEO-MEAN (all 4, incl. uuid_hex_ctrl): LZ4=%.2fx | gzip=%.2fx | VPC2=%.2fx",
-		geoMean(lz4All), geoMean(gzAll), geoMean(vpcAll))
-	t.Logf("GEO-MEAN (3 compressible corpora)     : LZ4=%.2fx | gzip=%.2fx | VPC2=%.2fx",
-		geoMean(lz4All[:3]), geoMean(gzAll[:3]), geoMean(vpcAll[:3]))
+	t.Logf("GEO-MEAN (all 4, incl. uuid_hex_ctrl): LZ4=%.2fx | gzip=%.2fx",
+		geoMean(lz4All), geoMean(gzAll))
+	t.Logf("GEO-MEAN (3 compressible corpora)     : LZ4=%.2fx | gzip=%.2fx",
+		geoMean(lz4All[:3]), geoMean(gzAll[:3]))
 }

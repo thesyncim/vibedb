@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
-	"math"
 	"net"
 	"testing"
 )
@@ -190,32 +189,6 @@ func TestLane30JWriteBinaryWritesCoalesced(t *testing.T) {
 	}
 }
 
-func TestLane30JVBPUnpackAllBitWidths(t *testing.T) {
-	const n = 137
-	src := make([]uint64, n)
-	got := make([]uint64, n)
-	var packed []byte
-	for bw := uint8(0); bw <= 64; bw++ {
-		var mask uint64
-		if bw == 64 {
-			mask = math.MaxUint64
-		} else {
-			mask = (uint64(1) << bw) - 1
-		}
-		for i := range n {
-			src[i] = (uint64(i)*0x9e3779b185ebca87 + uint64(bw)*131) & mask
-		}
-		packed = vbpPackU64(packed[:0], src, bw)
-		clear(got)
-		vbpUnpackU64(got, packed, bw)
-		for i := range n {
-			if got[i] != src[i] {
-				t.Fatalf("bw=%d i=%d: got %#x want %#x", bw, i, got[i], src[i])
-			}
-		}
-	}
-}
-
 func TestLane30JTimestampCacheAndIPv4Parity(t *testing.T) {
 	var plan cwptColPlan
 	plan.reset()
@@ -315,18 +288,6 @@ func BenchmarkLane30JHotPaths(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-		}
-	})
-	b.Run("vbp_unpack_bw3_256", func(b *testing.B) {
-		vals := make([]uint64, 256)
-		for i := range vals {
-			vals[i] = uint64(i & 7)
-		}
-		packed := vbpPackU64(nil, vals, 3)
-		out := make([]uint64, 256)
-		b.ReportAllocs()
-		for b.Loop() {
-			vbpUnpackU64(out, packed, 3)
 		}
 	})
 	b.Run("cwpt_ts_same_sec_1000", func(b *testing.B) {

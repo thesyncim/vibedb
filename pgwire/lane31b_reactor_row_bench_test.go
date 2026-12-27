@@ -2,10 +2,9 @@ package pgwire
 
 import (
 	"bytes"
-	"io"
+	"errors"
 	"testing"
 
-	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 )
 
@@ -140,63 +139,6 @@ func BenchmarkLane31BColwireDirectIntJSONBBin(b *testing.B) {
 	}
 }
 
-func BenchmarkLane31BLateMatAppendRow(b *testing.B) {
-	cols := []LateMatColumn{
-		{OID: oidInt8, Format: formatText},
-		{OID: oidText, Format: formatText},
-		{OID: oidBool, Format: formatBinary},
-		{OID: oidInt4, Format: formatBinary},
-		{OID: oidInetLateMat, Format: formatBinary},
-	}
-	vals := [][]byte{
-		[]byte("123456789"),
-		[]byte(`"us-east-1"`),
-		[]byte("true"),
-		[]byte("42"),
-		[]byte(`"10.20.30.40"`),
-	}
-	var w LateMatDataRowWriter
-	dst := make([]byte, 0, 64*1024)
-	w.Reset(dst[:0], cols)
-	b.ReportAllocs()
-	for b.Loop() {
-		w.Reset(dst[:0], cols)
-		for i := range 256 {
-			if err := w.AppendRow(i, vals, 0); err != nil {
-				b.Fatal(err)
-			}
-		}
-	}
-}
-
-func BenchmarkLane31BVZW1DecodePassthrough(b *testing.B) {
-	const rows = 1024
-	_, _, _, vpcTS, vpcF64, vpcURL, _ := buildTestVZW1Dataset(b, rows)
-	view := VZW1FrameView{
-		Rows: rows,
-		Chunks: []VZW1ChunkView{
-			{Kind: VZW1ChunkInt64, Data: vpcTS},
-			{Kind: VZW1ChunkFloat64, Data: vpcF64},
-			{Kind: VZW1ChunkString, Data: vpcURL},
-		},
-	}
-	var sc storeio.CascadeScratch
-	var rowBuf []byte
-	var iCols [][]int64
-	var fCols [][]float64
-	var sCols [][][]byte
-	// Warm once.
-	if err := decodeVZW1PassthroughToPGDataRows(io.Discard, &view, &sc, &rowBuf, &iCols, &fCols, &sCols); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	for b.Loop() {
-		if err := decodeVZW1PassthroughToPGDataRows(io.Discard, &view, &sc, &rowBuf, &iCols, &fCols, &sCols); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkLane31BRowEncoderFixedBin(b *testing.B) {
 	const rows = 256
 	cols := []column{
@@ -245,4 +187,67 @@ func BenchmarkLane31BReactorRingWrappedDrain(b *testing.B) {
 		dst = r.DrainInto(dst[:0])
 	}
 	_ = dst
+}
+
+func TestPGv3StartupModeZeroAlloc(t *testing.T) {
+	for _, mode := range []string{"", "pgv3", "unknown"} {
+		want := mode != "unknown"
+		body := []byte("user\x00tester\x00_vibedb_wire\x00" + mode + "\x00\x00")
+		if n := testing.AllocsPerRun(100, func() {
+			ok, err := parseSOTAStartupBody(body)
+			if err != nil || ok != want {
+				t.Fatalf("mode %q without callback got (%t, %v), want (%t, nil)", mode, ok, err, want)
+			}
+		}); n != 0 {
+			t.Fatalf("mode %q allocated %v times", mode, n)
+		}
+		params := make(map[string]string)
+		ok, err := parseSOTAStartupBodyMap(body, params)
+		if err != nil || ok != want || params["user"] != "tester" || params[SOTAWireParam] != mode {
+			t.Fatalf("mode %q with callback got (%t, %v, %v)", mode, ok, params, err)
+		}
+		var s session
+		err = s.startupParameter(SOTAWireParam, mode)
+		if want && err != nil {
+			t.Fatalf("mode %q refused: %v", mode, err)
+		}
+		if !want {
+			var pg *pgError
+			if !errors.As(err, &pg) || pg.severity != "FATAL" || pg.code != sqlstateFeatureNotSupported {
+				t.Fatalf("mode %q got %v, want FATAL 0A000", mode, err)
+			}
+		}
+	}
+}
+
+func TestWireMemBudgetExhaustion(t *testing.T) {
+	budget := NewWireMemBudget(128<<10, 64<<10)
+	c1 := budget.AcquireConnBudget(64 << 10)
+	c2 := budget.AcquireConnBudget(64 << 10)
+	defer c1.Close()
+	defer c2.Close()
+
+	if err := c1.Reserve(48 << 10); err != nil {
+		t.Fatalf("c1 reserve 48 KiB failed: %v", err)
+	}
+	if err := c1.Reserve(32 << 10); !errors.Is(err, ErrWireBudgetExceeded) {
+		t.Fatalf("c1 exceeding 64 KiB cap got %v, want ErrWireBudgetExceeded", err)
+	}
+	// Reserving 64 KiB leaves only 16 KiB for the third connection.
+	if err := c2.Reserve(64 << 10); err != nil {
+		t.Fatalf("c2 reserve 64 KiB failed: %v", err)
+	}
+	c3 := budget.AcquireConnBudget(64 << 10)
+	if err := c3.Reserve(32 << 10); !errors.Is(err, ErrWireBudgetExceeded) {
+		t.Fatalf("c3 exceeding global 128 KiB cap got %v, want ErrWireBudgetExceeded", err)
+	}
+	c3.Close()
+	c2.Close()
+	c1.Close()
+	if budget.Used() != 0 {
+		t.Fatalf("expected global Used=0 after close, got %d", budget.Used())
+	}
+	if budget.Rejected() < 2 {
+		t.Fatalf("expected >=2 rejections, got %d", budget.Rejected())
+	}
 }
