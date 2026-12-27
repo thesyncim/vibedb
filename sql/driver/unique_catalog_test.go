@@ -83,7 +83,10 @@ func TestUniqueIndexMetadataCloneLayoutAndDurableProjection(t *testing.T) {
 		!indexes[0].Unique || indexes[0].Paths[0] != "/email" {
 		t.Fatalf("metadata clones changed with source: table=%+v indexes=%+v", clone.Indexes, indexes)
 	}
-	layout := epoch.tables["docs"]
+	layout, ok := epoch.tableLayout("docs")
+	if !ok {
+		t.Fatal("missing docs layout")
+	}
 	if len(layout.uniqueIndexes) != 1 || !layout.uniqueIndexes[0].Unique ||
 		layout.uniqueIndexes[0].Name != "by_email" || layout.uniqueIndexes[0].Paths[0] != "/email" {
 		t.Fatalf("immutable transaction unique indexes = %+v", layout.uniqueIndexes)

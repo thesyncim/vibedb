@@ -208,7 +208,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: live catalog layout is unavailable", ErrReplicatedApplyMismatch)
 	}
-	layout, ok := epoch.tables[base.UserTable]
+	layout, ok := epoch.tableLayout(base.UserTable)
 	if !ok || layout.incarnation != table || !layoutPrimaryKeysMatch(layout, base.UserPrimaryKeys) ||
 		layout.schema != table.schema {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},

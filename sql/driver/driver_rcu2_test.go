@@ -142,7 +142,7 @@ func BenchmarkDriverRCU2RegistriesParallel(b *testing.B) {
 			for pb.Next() {
 				iters++
 				db.seqMu.RLock()
-				if db.sequences["orders_id_seq"] != nil {
+				if v, _ := db.sequences.GetString("orders_id_seq"); v != nil {
 					sink++
 				}
 				db.seqMu.RUnlock()

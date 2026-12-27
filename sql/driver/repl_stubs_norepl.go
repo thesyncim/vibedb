@@ -269,10 +269,10 @@ func replicatedApplyMetaMatchesOptions(*replicatedApplyMeta, ReplicatedShardStor
 func randomShardStoreIdentity(ShardStoreBinding) (ShardStoreIdentity, error) {
 	return ShardStoreIdentity{}, errNoReplBuild
 }
-func addReplicatedSchemaStageProtection(string, map[string]string) error { return nil }
-func distributedTransactionStateOptions() durable.Options                { return durable.Options{} }
-func replicatedApplyDurableOptions(struct{}) durable.Options             { return durable.Options{} }
-func replicatedCaptureDurableOptions(struct{}) durable.Options           { return durable.Options{} }
+func addReplicatedSchemaStageProtection(string, *protectedStoragePaths) error { return nil }
+func distributedTransactionStateOptions() durable.Options                     { return durable.Options{} }
+func replicatedApplyDurableOptions(struct{}) durable.Options                  { return durable.Options{} }
+func replicatedCaptureDurableOptions(struct{}) durable.Options                { return durable.Options{} }
 func readReplicatedRelationDirectory(string) ([]replicatedAddedRelation, error) {
 	return nil, errNoReplBuild
 }

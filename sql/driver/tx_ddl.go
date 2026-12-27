@@ -460,9 +460,10 @@ func (t *tx) effectiveTablesLocked() map[string]*table {
 	db := t.conn.db
 	out := make(map[string]*table, len(db.tables)+len(t.tables))
 	if t.layoutEpoch != nil {
-		for name, layout := range t.layoutEpoch.tables {
+		for i := range t.layoutEpoch.tables {
+			layout := &t.layoutEpoch.tables[i]
 			if layout.incarnation != nil {
-				out[name] = layout.incarnation
+				out[layout.name] = layout.incarnation
 			}
 		}
 	} else {
@@ -509,7 +510,7 @@ func (t *tx) recordBaseTableLocked(name string) {
 	}
 	rec.flags |= ddlTableHasBase
 	if t.layoutEpoch != nil {
-		if layout, ok := t.layoutEpoch.tables[name]; ok && layout.incarnation != nil {
+		if layout, ok := t.layoutEpoch.tableLayout(name); ok && layout.incarnation != nil {
 			rec.base = txDDLBaseTable{
 				existed:     true,
 				incarnation: layout.incarnation,

@@ -105,7 +105,7 @@ func (d *database) storagePathInUseLocked(path string) bool {
 // recoverOrphanedTableStorage removes only names owned by the private SQL
 // table namespace and absent from the fully validated catalog. Such files are
 // the bounded recovery record for a crash before or after a catalog cutover.
-func (d *database) recoverOrphanedTableStorage(protected map[string]string) error {
+func (d *database) recoverOrphanedTableStorage(protected *protectedStoragePaths) error {
 	directory, err := os.Open(d.dataDir)
 	if os.IsNotExist(err) {
 		return nil
@@ -116,8 +116,9 @@ func (d *database) recoverOrphanedTableStorage(protected map[string]string) erro
 	defer directory.Close()
 
 	var protectedNames bytemap.Set
-	protectedNames.Reserve(len(protected) * 2)
-	for path, name := range protected {
+	protectedNames.Reserve(len(protected.entries) * 2)
+	for _, entry := range protected.entries {
+		path, name := entry.path, entry.name
 		base := filepath.Base(path)
 		protectedNames.AddString(base)
 		meta := d.catalog.Tables[name]

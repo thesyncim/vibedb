@@ -410,14 +410,26 @@ type compiledPersistentGraph struct {
 }
 
 type catalogLayoutEpoch struct {
-	fkTriggerTargets map[string]bool
+	fkTriggerTargets *bytemap.Set
 	identity         *catalogLayoutIdentity
 	version          uint64
-	tables           map[string]transactionTableLayout
+	tableIdx         bytemap.Table[uint32]
+	tables           []transactionTableLayout
 	views            map[string]*viewMeta
 	propertyGraphs   map[string]*propertyGraphMeta
 	compiledGraphIdx bytemap.Table[uint32]
 	compiledGraphs   []compiledPersistentGraph
+}
+
+func (e *catalogLayoutEpoch) tableLayout(name string) (transactionTableLayout, bool) {
+	if e == nil || len(e.tables) == 0 {
+		return transactionTableLayout{}, false
+	}
+	idx, ok := e.tableIdx.GetString(name)
+	if !ok || int(idx) >= len(e.tables) {
+		return transactionTableLayout{}, false
+	}
+	return e.tables[idx], true
 }
 
 func (e *catalogLayoutEpoch) compiledPropertyGraph(name string) *compiledPersistentGraph {
@@ -449,13 +461,25 @@ func newCatalogLayoutEpochWithGraphs(
 		version:  nextCatalogLayoutEpochVersion.Add(1),
 	}
 	if len(tables) != 0 {
-		epoch.tables = make(map[string]transactionTableLayout, len(tables))
-		for name, table := range tables {
+		var stackNames [8]string
+		names := stackNames[:0]
+		if len(tables) > len(stackNames) {
+			names = make([]string, 0, len(tables))
+		}
+		for name := range tables {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		epoch.tableIdx.Reserve(len(names))
+		epoch.tables = make([]transactionTableLayout, 0, len(names))
+		for _, name := range names {
+			table := tables[name]
 			limits, err := tableMutationLimits(table)
 			if len(table.meta.Triggers) > 0 && len(table.meta.ForeignKeys) > 0 {
 				epoch.addCascadeParents(tables, table)
 			}
-			epoch.tables[name] = transactionTableLayout{
+			idx := uint32(len(epoch.tables))
+			epoch.tables = append(epoch.tables, transactionTableLayout{
 				name:           name,
 				incarnation:    table,
 				primaryKey:     table.meta.PrimaryKey,
@@ -469,7 +493,8 @@ func newCatalogLayoutEpochWithGraphs(
 				limitsErr:      err,
 				schemaRev:      table.schemaRev,
 				caps:           table.meta.refreshCaps(),
-			}
+			})
+			epoch.tableIdx.PutString(name, idx)
 		}
 	}
 	if len(views) != 0 {
@@ -557,10 +582,10 @@ type database struct {
 	tables           map[string]*table
 	propertyGraphs   map[string]*propertyGraph
 	seqMu            sync.RWMutex
-	seqSnap          atomic.Pointer[map[string]*sequence.Sequence]
+	seqSnap          atomic.Pointer[sequenceSnapshot]
 	seqPersistMu     sync.Mutex
-	sequences        map[string]*sequence.Sequence
-	seqPersisted     map[string]seqStateEntry
+	sequences        bytemap.Table[*sequence.Sequence]
+	seqPersisted     bytemap.Table[seqStateEntry]
 	retired          []retiredTable
 	// txnReattach contains authoritative catalog tables that were
 	// successfully detached for a tentative DDL cut but could not be re-adopted
