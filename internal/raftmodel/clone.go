@@ -167,10 +167,7 @@ func CloneSnapshot(src *pb.Snapshot) *pb.Snapshot {
 	if src == nil {
 		return nil
 	}
-	dst := &pb.Snapshot{}
-	if src.Data != nil {
-		dst.Data = slices.Clone(src.Data)
-	}
+	dst := &pb.Snapshot{Data: slices.Clone(src.Data)}
 	if src.Metadata != nil {
 		var metaSlab struct {
 			meta  pb.SnapshotMetadata
@@ -185,9 +182,7 @@ func CloneSnapshot(src *pb.Snapshot) *pb.Snapshot {
 			metaSlab.term = *src.Metadata.Term
 			metaSlab.meta.Term = &metaSlab.term
 		}
-		if src.Metadata.ConfState != nil {
-			metaSlab.meta.ConfState = CloneConfState(src.Metadata.ConfState)
-		}
+		metaSlab.meta.ConfState = CloneConfState(src.Metadata.ConfState)
 		dst.Metadata = &metaSlab.meta
 	}
 	return dst
@@ -202,18 +197,10 @@ func CloneConfState(src *pb.ConfState) *pb.ConfState {
 		cs        pb.ConfState
 		autoLeave bool
 	}
-	if src.Voters != nil {
-		slab.cs.Voters = slices.Clone(src.Voters)
-	}
-	if src.Learners != nil {
-		slab.cs.Learners = slices.Clone(src.Learners)
-	}
-	if src.VotersOutgoing != nil {
-		slab.cs.VotersOutgoing = slices.Clone(src.VotersOutgoing)
-	}
-	if src.LearnersNext != nil {
-		slab.cs.LearnersNext = slices.Clone(src.LearnersNext)
-	}
+	slab.cs.Voters = slices.Clone(src.Voters)
+	slab.cs.Learners = slices.Clone(src.Learners)
+	slab.cs.VotersOutgoing = slices.Clone(src.VotersOutgoing)
+	slab.cs.LearnersNext = slices.Clone(src.LearnersNext)
 	if src.AutoLeave != nil {
 		slab.autoLeave = *src.AutoLeave
 		slab.cs.AutoLeave = &slab.autoLeave

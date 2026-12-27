@@ -132,6 +132,34 @@ func hard(term, commit uint64) *pb.HardState {
 	return &pb.HardState{Term: uint64Pointer(term), Vote: uint64Pointer(1), Commit: uint64Pointer(commit)}
 }
 
+func TestStoreCloneNormalizesOnlyDetachedFields(t *testing.T) {
+	conf := &pb.ConfState{
+		Voters: []uint64{1}, Learners: []uint64{}, VotersOutgoing: []uint64{},
+		LearnersNext: []uint64{}, AutoLeave: new(false),
+	}
+	src := &pb.Snapshot{Data: []byte{}, Metadata: &pb.SnapshotMetadata{ConfState: conf}}
+	dst := cloneSnapshot(src)
+	if dst.Data != nil || dst.Metadata.Index == nil || dst.Metadata.Term == nil {
+		t.Fatalf("unexpected store snapshot %v", dst)
+	}
+	_, initial, err := initialState(newHardState(1, 0, 1), conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cloned := range []*pb.ConfState{initial, dst.Metadata.ConfState} {
+		if cloned.Learners != nil || cloned.VotersOutgoing != nil || cloned.LearnersNext != nil ||
+			cloned.AutoLeave == nil || cloned.GetAutoLeave() || cloned.Voters[0] != 1 {
+			t.Fatalf("unexpected store configuration %v", cloned)
+		}
+		*cloned.AutoLeave = true
+		cloned.Voters[0] = 2
+	}
+	if conf.Learners == nil || conf.VotersOutgoing == nil || conf.LearnersNext == nil ||
+		conf.GetAutoLeave() || conf.Voters[0] != 1 {
+		t.Fatalf("source configuration changed to %v", conf)
+	}
+}
+
 func TestCreatePersistOpenAndDetachedStorage(t *testing.T) {
 	path, store, options := createTestStore(t)
 	incarnation, err := store.BeginIncarnation()

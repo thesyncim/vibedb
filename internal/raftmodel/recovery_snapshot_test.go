@@ -38,7 +38,7 @@ func TestRecoveryStorageDefersSnapshotsButPreservesRecoveryState(t *testing.T) {
 	machine.pub = clonePublication(published)
 	recovery := recoveryStorage{
 		StableStore: stable,
-		confState:   cloneConfState(published.ConfState),
+		confState:   CloneConfState(published.ConfState),
 		commitFloor: published.Applied,
 	}
 

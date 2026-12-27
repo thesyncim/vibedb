@@ -375,7 +375,12 @@ func (r *raft) refreshFastPeers() {
 }
 
 func (r *raft) hardState() *pb.HardState {
-	s := new(hardStateSlab)
+	return r.hardStateInto(new(hardStateSlab))
+}
+
+// hardStateInto binds the protobuf fields to the caller's slot. The slot
+// must stay at the same address until the Ready consumer releases it.
+func (r *raft) hardStateInto(s *hardStateSlab) *pb.HardState {
 	s.term = r.Term
 	s.vote = r.Vote
 	s.commit = r.raftLog.committed
