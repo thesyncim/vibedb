@@ -3,9 +3,6 @@ package storeio
 import (
 	"bytes"
 	"math/bits"
-
-	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/document"
 )
 
 // LeafAggOp identifies a zero-materialization compressed-domain aggregate.
@@ -76,11 +73,7 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatAgg(
 	if v == nil || sc == nil || len(specs) != len(acc) || len(specs) > maxLeafAggs {
 		return 0, false, nil
 	}
-	sc.SkippedByTemplate = false
-	sc.ShortCircuited = false
-	sc.vccRefValid = false
-	sc.vccRefCount = 0
-	if query != nil && (len(query.Preds) > len(sc.predCols) || len(query.OrPreds) > len(sc.orCols)) {
+	if !sc.begin(query) {
 		return 0, false, nil
 	}
 	if v.rows == 0 {
@@ -93,64 +86,31 @@ func (v *CompactPrimaryStripeView) ExecuteLateMatAgg(
 		return 0, true, nil
 	}
 
-	// Step 1: O(1) template/static key-presence short-circuit.
 	var preds, orPreds []LeafPredicate
 	if query != nil {
 		preds = query.Preds
 		orPreds = query.OrPreds
 	}
-	for i := range preds {
-		p := &preds[i]
-		if !p.Negate && p.Op.requiresPresence() && !leafStaticMayHaveKey(v, p.Key) {
-			sc.SkippedByTemplate = true
-			return 0, true, nil
-		}
-	}
-	if len(orPreds) > 0 {
-		anyPossible := false
-		for i := range orPreds {
-			p := &orPreds[i]
-			if p.Negate || !p.Op.requiresPresence() || leafStaticMayHaveKey(v, p.Key) {
-				anyPossible = true
-				break
-			}
-		}
-		if !anyPossible {
-			sc.SkippedByTemplate = true
-			return 0, true, nil
-		}
+	if !v.templateMayMatch(preds, orPreds) {
+		sc.SkippedByTemplate = true
+		return 0, true, nil
 	}
 
 	var saved [maxLeafAggs]LeafAggAcc
 	copy(saved[:len(acc)], acc)
-	var bindings [maxLeafAggs]leafAggBinding
-
-	restore := func() {
-		copy(acc, saved[:len(acc)])
+	var m int
+	var ok bool
+	switch {
+	case v.shapeCount != 1:
+		m, ok = v.execLateMatAggMultiShape(preds, orPreds, specs, acc, sc)
+	case v.hasUnion:
+		var bindings [maxLeafAggs]leafAggBinding
+		m, ok = v.execLateMatAggUnion(preds, orPreds, specs, acc, bindings[:len(specs)], sc)
+	default:
+		m, ok = v.execLateMatAggStandard(preds, orPreds, specs, acc, sc)
 	}
-
-	// Fast single-shape standard leaf.
-	if !v.hasUnion && v.shapeCount == 1 {
-		m, ok := v.execLateMatAggStandard(preds, orPreds, specs, acc, sc)
-		if !ok {
-			restore()
-			return 0, false, nil
-		}
-		return m, true, nil
-	}
-	// Fast single-shape union leaf.
-	if v.hasUnion && v.shapeCount == 1 {
-		m, ok := v.execLateMatAggUnion(preds, orPreds, specs, acc, bindings[:len(specs)], sc)
-		if !ok {
-			restore()
-			return 0, false, nil
-		}
-		return m, true, nil
-	}
-	// Multi-shape fallback.
-	m, ok := v.execLateMatAggMultiShape(preds, orPreds, specs, acc, sc)
 	if !ok {
-		restore()
+		copy(acc, saved[:len(acc)])
 		return 0, false, nil
 	}
 	return m, true, nil
@@ -194,7 +154,7 @@ func resolveStandardAggHolesCached(
 		sc.tplPredSig == pSig && sc.tplOrSig == oSig && sc.tplAggSig == aSig &&
 		bytes.Equal(sc.tplStatic, entry.template.static) &&
 		bytes.Equal(sc.tplEnds, entry.template.ends) {
-		return !sc.tplHasNested
+		return sc.tplSupported
 	}
 	sc.tplStatic = append(sc.tplStatic[:0], entry.template.static...)
 	sc.tplEnds = append(sc.tplEnds[:0], entry.template.ends...)
@@ -202,122 +162,8 @@ func resolveStandardAggHolesCached(
 	sc.tplOrSig = oSig
 	sc.tplAggSig = aSig
 	sc.tplHasCache = true
-	sc.tplHasNested = false
-	sc.tplConstBuf = sc.tplConstBuf[:0]
-
-	var skel [4096]byte
-	var tape [512]vibejson.IndexEntry
-	src, index, ok := compactProjectionTemplateIndex(entry.template, skel[:], tape[:])
-	if !ok || len(index.Entries) == 0 || index.Entries[0].Kind() != document.Object {
-		sc.tplHasNested = true
-		return false
-	}
-	for i := range preds {
-		sc.tplPredHoles[i] = -1
-	}
-	for i := range orPreds {
-		sc.tplOrHoles[i] = -1
-	}
-	for a := range specs {
-		sc.tplAggHoles[a] = -1
-	}
-	entries := index.Entries
-	child, hole := 1, 0
-	for range int(entries[0].Count()) {
-		value := child + 1
-		if value >= len(entries) || entries[child].Flags()&document.TapeFlagKey == 0 {
-			sc.tplHasNested = true
-			return false
-		}
-		key, ok := compactProjectionKeyBytes(src, &entries[child], sc.unqBuf[:0])
-		if !ok {
-			sc.tplHasNested = true
-			return false
-		}
-		holes, ok := compactProjectionSubtreeHoles(entries, value)
-		if !ok {
-			sc.tplHasNested = true
-			return false
-		}
-		switch {
-		case holes == 0:
-			rawConst := src[entries[value].Start:entries[value].End]
-			var off int32
-			copied := false
-			copyConst := func() int32 {
-				if !copied {
-					off = int32(len(sc.tplConstBuf))
-					sc.tplConstBuf = append(sc.tplConstBuf, rawConst...)
-					copied = true
-				}
-				return off
-			}
-			for i := range preds {
-				if bytes.Equal(key, preds[i].Key) {
-					sc.tplPredHoles[i] = -2
-					sc.tplConstOff[64+i] = copyConst()
-					sc.tplConstLen[64+i] = int32(len(rawConst))
-				}
-			}
-			for i := range orPreds {
-				if bytes.Equal(key, orPreds[i].Key) {
-					sc.tplOrHoles[i] = -2
-					sc.tplConstOff[96+i] = copyConst()
-					sc.tplConstLen[96+i] = int32(len(rawConst))
-				}
-			}
-			for a := range specs {
-				if specs[a].Op != LeafAggCountStar && bytes.Equal(key, specs[a].Key) {
-					sc.tplAggHoles[a] = -2
-					sc.tplConstOff[a] = copyConst()
-					sc.tplConstLen[a] = int32(len(rawConst))
-				}
-			}
-		case holes == 1:
-			for i := range preds {
-				if bytes.Equal(key, preds[i].Key) {
-					sc.tplPredHoles[i] = hole
-				}
-			}
-			for i := range orPreds {
-				if bytes.Equal(key, orPreds[i].Key) {
-					sc.tplOrHoles[i] = hole
-				}
-			}
-			for a := range specs {
-				if specs[a].Op != LeafAggCountStar && bytes.Equal(key, specs[a].Key) {
-					sc.tplAggHoles[a] = hole
-				}
-			}
-		default:
-			for i := range preds {
-				if bytes.Equal(key, preds[i].Key) {
-					sc.tplHasNested = true
-					return false
-				}
-			}
-			for i := range orPreds {
-				if bytes.Equal(key, orPreds[i].Key) {
-					sc.tplHasNested = true
-					return false
-				}
-			}
-			for a := range specs {
-				if specs[a].Op != LeafAggCountStar && bytes.Equal(key, specs[a].Key) {
-					sc.tplHasNested = true
-					return false
-				}
-			}
-		}
-		hole += holes
-		step := int(entries[value].Next)
-		if step <= 0 || step > len(entries)-value {
-			sc.tplHasNested = true
-			return false
-		}
-		child = value + step
-	}
-	return true
+	sc.tplSupported = sc.resolveStandardColumns(entry, preds, orPreds, nil, specs)
+	return sc.tplSupported
 }
 
 func (v *CompactPrimaryStripeView) execLateMatAggStandard(
@@ -326,89 +172,22 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 	acc []LeafAggAcc,
 	sc *LateMatScratch,
 ) (int, bool) {
-	entry, ok := v.shapeEntry(0)
+	entry, ok := v.standardFilterShape(sc)
 	if !ok {
 		return 0, false
-	}
-	if vcc1HasFlag(v) {
-		if !loadVCC1RefStreams(entry, v.rows, &sc.vccRefs, &sc.vccRefCount) {
-			return 0, false
-		}
-		sc.vccRefValid = true
 	}
 	if !resolveStandardAggHolesCached(entry, preds, orPreds, specs, sc) {
 		return 0, false
 	}
-	for i := range preds {
-		p := &preds[i]
-		if !p.Negate && p.Op.requiresPresence() && sc.tplPredHoles[i] == -1 {
-			sc.SkippedByTemplate = true
-			return 0, true
-		}
-	}
-	costOrderPreds(preds, sc.order[:len(preds)])
-
-	// Open predicate/aggregate streams lazily ONLY as needed!
-	var predOpened uint32
-	var orOpened uint32
-	var aggOpened uint32
-	var aggStreams [maxLeafAggs]compactStreamView
-
-	// Fast full-leaf path when there are no predicates: skip chunking & bitmasks
-	// and fuse aggregates sharing the same hole into one SIMD/vectorized pass.
-	if len(preds) == 0 && len(orPreds) == 0 {
-		var doneAgg uint32
-		for a := range specs {
-			bit := uint32(1) << uint(a)
-			if doneAgg&bit != 0 {
-				continue
-			}
-			sp := &specs[a]
-			if sp.Op == LeafAggCountStar {
-				acc[a].Count += int64(v.rows)
-				doneAgg |= bit
-				continue
-			}
-			hole := sc.tplAggHoles[a]
-			if hole == -1 {
-				doneAgg |= bit
-				continue
-			}
-			if hole == -2 {
-				off, ln := sc.tplConstOff[a], sc.tplConstLen[a]
-				if !aggConstantValue(sp, sc.tplConstBuf[off:off+ln], v.rows, &acc[a]) {
-					return 0, false
-				}
-				doneAgg |= bit
-				continue
-			}
-			if aggOpened&bit == 0 {
-				s, ok := compactProjectionStreamAt(entry, hole, entry.rows)
-				if !ok {
-					return 0, false
-				}
-				aggStreams[a] = s
-				aggOpened |= bit
-			}
-			groupMask := bit
-			for b := a + 1; b < len(specs); b++ {
-				if specs[b].Op != LeafAggCountStar && sc.tplAggHoles[b] == hole {
-					groupMask |= uint32(1) << uint(b)
-				}
-			}
-			if !aggStreamGroupOnRange(&aggStreams[a], specs, acc, a, groupMask, 0, v.rows, v.rows, true, sc) {
-				return 0, false
-			}
-			doneAgg |= groupMask
-		}
-		return v.rows, true
+	if !sc.orderPredicates(preds, &sc.pred.aggHoles) {
+		return 0, true
 	}
 
 	// Fused single-pass predicate + aggregate on a single bare FOR column
 	// (eliminates mask materialization and second column scan).
 	if len(preds) == 1 && len(orPreds) == 0 {
 		p := &preds[0]
-		pHole := sc.tplPredHoles[0]
+		pHole := sc.pred.aggHoles[0]
 		if !p.Negate && (p.Op == LeafPredEqInt || p.Op == LeafPredRangeInt) && pHole >= 0 {
 			allSameOrTrivial := true
 			var groupMask uint32
@@ -442,8 +221,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 							if specs[a].Op == LeafAggCountStar {
 								acc[a].Count += int64(surv)
 							} else if sc.tplAggHoles[a] == -2 {
-								off, ln := sc.tplConstOff[a], sc.tplConstLen[a]
-								if !aggConstantValue(&specs[a], sc.tplConstBuf[off:off+ln], surv, &acc[a]) {
+								if !aggConstantValue(&specs[a], sc.tplConstants.value(a), surv, &acc[a]) {
 									return 0, false
 								}
 							}
@@ -455,89 +233,30 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 		}
 	}
 
+	// Without predicates the entire leaf is one range. The selection mask
+	// is only needed for filtered chunks of at most 256 rows.
+	filtered := len(preds) != 0 || len(orPreds) != 0
+	step := v.rows
+	if filtered {
+		step = 256
+	}
+	var aggOpened uint32
+	var aggStreams [maxLeafAggs]compactStreamView
+	selection := leafSelection{view: v, sc: sc, lazy: &entry}
 	matched := 0
-	for base := 0; base < v.rows; base += 256 {
-		chunkRows := min(256, v.rows-base)
+	for base := 0; base < v.rows; base += step {
+		chunkRows := min(step, v.rows-base)
+		surv := chunkRows
 		var mask leafSelMask
-		mask.setAll(chunkRows)
-
-		for _, pi := range sc.order[:len(preds)] {
-			p := &preds[pi]
-			hole := sc.tplPredHoles[pi]
-			if hole == -1 {
-				var pm leafSelMask
-				evalMissingPredicate(p, chunkRows, &pm)
-				mask.andWith(&pm)
-			} else if hole == -2 {
-				off, ln := sc.tplConstOff[64+pi], sc.tplConstLen[64+pi]
-				if !evalPredicateOnValue(p, sc.tplConstBuf[off:off+ln], true) {
-					mask.clear(chunkRows)
-				}
-			} else {
-				bit := uint32(1) << uint(pi)
-				if predOpened&bit == 0 {
-					s, ok := compactProjectionStreamAt(entry, hole, entry.rows)
-					if !ok {
-						return 0, false
-					}
-					sc.predStream[pi] = s
-					predOpened |= bit
-				}
-				v.evalStreamPredicateOnChunk(&sc.predStream[pi], p, base, chunkRows, &mask, sc)
+		if filtered {
+			if !selection.selectChunk(preds, orPreds, base, chunkRows, &mask) {
+				return 0, false
 			}
 			if mask.isZero() {
-				sc.ShortCircuited = true
-				break
-			}
-		}
-		if mask.isZero() {
-			continue
-		}
-		if len(orPreds) > 0 {
-			var orMask leafSelMask
-			orMask.clear(chunkRows)
-			for oi := range orPreds {
-				p := &orPreds[oi]
-				rem := mask
-				rem.words[0] &^= orMask.words[0]
-				rem.words[1] &^= orMask.words[1]
-				rem.words[2] &^= orMask.words[2]
-				rem.words[3] &^= orMask.words[3]
-				if rem.isZero() {
-					break
-				}
-				hole := sc.tplOrHoles[oi]
-				if hole == -1 {
-					var pm leafSelMask
-					evalMissingPredicate(p, chunkRows, &pm)
-					rem.andWith(&pm)
-				} else if hole == -2 {
-					off, ln := sc.tplConstOff[96+oi], sc.tplConstLen[96+oi]
-					if !evalPredicateOnValue(p, sc.tplConstBuf[off:off+ln], true) {
-						rem.clear(chunkRows)
-					}
-				} else {
-					bit := uint32(1) << uint(oi)
-					if orOpened&bit == 0 {
-						s, ok := compactProjectionStreamAt(entry, hole, entry.rows)
-						if !ok {
-							return 0, false
-						}
-						sc.orStream[oi] = s
-						orOpened |= bit
-					}
-					v.evalStreamPredicateOnChunk(&sc.orStream[oi], p, base, chunkRows, &rem, sc)
-				}
-				orMask.orWith(&rem)
-			}
-			mask.andWith(&orMask)
-			if mask.isZero() {
-				sc.ShortCircuited = true
 				continue
 			}
+			surv = mask.count()
 		}
-
-		surv := mask.count()
 		matched += surv
 		fullChunk := surv == chunkRows
 		fullLeaf := base == 0 && chunkRows == v.rows && fullChunk
@@ -560,8 +279,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 				continue
 			}
 			if hole == -2 {
-				off, ln := sc.tplConstOff[a], sc.tplConstLen[a]
-				if !aggConstantValue(sp, sc.tplConstBuf[off:off+ln], surv, &acc[a]) {
+				if !aggConstantValue(sp, sc.tplConstants.value(a), surv, &acc[a]) {
 					return 0, false
 				}
 				doneAgg |= bit
@@ -605,31 +323,12 @@ func (v *CompactPrimaryStripeView) execLateMatAggUnion(
 	if !ok {
 		return 0, false
 	}
-	for i := range preds {
-		col, always, varIdx, st, kv, ok := resolveUnionKey(&u, v.dict, preds[i].Key, sc.unqBuf[:0])
-		if !ok {
-			return 0, false
-		}
-		if kv {
-			return v.execLateMatAggMultiShape(preds, orPreds, specs, acc, sc)
-		}
-		sc.predCols[i] = col
-		sc.predAlways[i] = always
-		sc.predVarIdx[i] = varIdx
-		sc.predStream[i] = st
+	kv, ok := sc.resolveUnionPredicates(&u, v.dict, preds, orPreds)
+	if !ok {
+		return 0, false
 	}
-	for i := range orPreds {
-		col, always, varIdx, st, kv, ok := resolveUnionKey(&u, v.dict, orPreds[i].Key, sc.unqBuf[:0])
-		if !ok {
-			return 0, false
-		}
-		if kv {
-			return v.execLateMatAggMultiShape(preds, orPreds, specs, acc, sc)
-		}
-		sc.orCols[i] = col
-		sc.orAlways[i] = always
-		sc.orVarIdx[i] = varIdx
-		sc.orStream[i] = st
+	if kv {
+		return v.execLateMatAggMultiShape(preds, orPreds, specs, acc, sc)
 	}
 	for a := range specs {
 		if specs[a].Op == LeafAggCountStar {
@@ -645,65 +344,20 @@ func (v *CompactPrimaryStripeView) execLateMatAggUnion(
 		}
 		bindings[a] = leafAggBinding{col: col, always: always, varIdx: varIdx, stream: st}
 	}
-	for i := range preds {
-		p := &preds[i]
-		if !p.Negate && p.Op.requiresPresence() && sc.predCols[i] == -1 {
-			sc.SkippedByTemplate = true
-			return 0, true
-		}
+	if !sc.orderPredicates(preds, &sc.pred.index) {
+		return 0, true
 	}
-	costOrderPreds(preds, sc.order[:len(preds)])
 
 	matched := 0
+	selection := leafSelection{view: v, sc: sc, union: &u}
 	for base := 0; base < u.rows; base += 256 {
 		chunkRows := min(256, u.rows-base)
 		var mask leafSelMask
-		mask.setAll(chunkRows)
-
-		for _, pi := range sc.order[:len(preds)] {
-			p := &preds[pi]
-			if sc.predCols[pi] < 0 {
-				var pm leafSelMask
-				evalMissingPredicate(p, chunkRows, &pm)
-				mask.andWith(&pm)
-			} else {
-				v.evalUnionStreamPredicateOnChunk(&u, &sc.predStream[pi], sc.predAlways[pi], sc.predVarIdx[pi], p, base, chunkRows, &mask, sc)
-			}
-			if mask.isZero() {
-				sc.ShortCircuited = true
-				break
-			}
+		if !selection.selectChunk(preds, orPreds, base, chunkRows, &mask) {
+			return 0, false
 		}
 		if mask.isZero() {
 			continue
-		}
-		if len(orPreds) > 0 {
-			var orMask leafSelMask
-			orMask.clear(chunkRows)
-			for oi := range orPreds {
-				p := &orPreds[oi]
-				rem := mask
-				rem.words[0] &^= orMask.words[0]
-				rem.words[1] &^= orMask.words[1]
-				rem.words[2] &^= orMask.words[2]
-				rem.words[3] &^= orMask.words[3]
-				if rem.isZero() {
-					break
-				}
-				if sc.orCols[oi] < 0 {
-					var pm leafSelMask
-					evalMissingPredicate(p, chunkRows, &pm)
-					rem.andWith(&pm)
-				} else {
-					v.evalUnionStreamPredicateOnChunk(&u, &sc.orStream[oi], sc.orAlways[oi], sc.orVarIdx[oi], p, base, chunkRows, &rem, sc)
-				}
-				orMask.orWith(&rem)
-			}
-			mask.andWith(&orMask)
-			if mask.isZero() {
-				sc.ShortCircuited = true
-				continue
-			}
 		}
 
 		surv := mask.count()
@@ -757,35 +411,12 @@ func (v *CompactPrimaryStripeView) execLateMatAggMultiShape(
 	costOrderPreds(preds, sc.order[:len(preds)])
 	matched := 0
 	for row := range v.rows {
-		okRow := true
-		for _, pi := range sc.order[:len(preds)] {
-			val, present, supported := v.readRowField(row, preds[pi].Key, sc)
-			if !supported {
-				return 0, false
-			}
-			if !evalPredicateOnValue(&preds[pi], val, present) {
-				okRow = false
-				break
-			}
+		match, supported := v.matchesLeafRow(row, preds, orPreds, sc)
+		if !supported {
+			return 0, false
 		}
-		if !okRow {
+		if !match {
 			continue
-		}
-		if len(orPreds) > 0 {
-			orHit := false
-			for oi := range orPreds {
-				val, present, supported := v.readRowField(row, orPreds[oi].Key, sc)
-				if !supported {
-					return 0, false
-				}
-				if evalPredicateOnValue(&orPreds[oi], val, present) {
-					orHit = true
-					break
-				}
-			}
-			if !orHit {
-				continue
-			}
 		}
 		matched++
 		for a := range specs {
