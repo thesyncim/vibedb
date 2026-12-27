@@ -143,6 +143,8 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 		return stagedPrimaryBatch{}, false, false, nil
 	}
 	run := !conditional && c.canHoldRunLocked(state)
+	// A leaf without room asks for the parents that keep it from holding a run.
+	settles := !conditional && !run && c.takesRunsLocked(state)
 	perLeaf := primaryWaitingRowsPerLeaf
 	if run {
 		perLeaf = runBatchRowsPerLeaf
@@ -283,7 +285,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					stableSlot, slotOK = storedSlot(rank, mutation.resident.Hash)
 					if !slotOK {
 						lease.Release()
-						return stagedPrimaryBatch{}, false, false, nil
+						return stagedPrimaryBatch{}, false, settles, nil
 					}
 					var decoded bool
 					c.overflowValueScratch, decoded = stripe.AppendValue(
@@ -382,7 +384,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 					}
 					if !slotOK {
 						lease.Release()
-						return stagedPrimaryBatch{}, false, false, nil
+						return stagedPrimaryBatch{}, false, settles, nil
 					}
 					countDelta = 1
 					if leafWasEmpty {
@@ -488,7 +490,7 @@ func (c *Table) tryStagePrimaryBatchOrdinaryOverlayLocked(
 			// Decline to copy-on-write so compression can absorb the pending
 			// rows into the same leaf; split only if that image cannot encode.
 			lease.Release()
-			return stagedPrimaryBatch{}, false, false, nil
+			return stagedPrimaryBatch{}, false, settles, nil
 		}
 		if filledEmpty {
 			c.batchOverlayFilledEmpty = append(

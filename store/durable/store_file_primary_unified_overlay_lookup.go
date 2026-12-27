@@ -898,6 +898,7 @@ func (o *primaryUnifiedOverlay) prepareBatch(
 		}
 		bucket.rows = rows
 		bucket.multiSlot = bucket.multiSlot || mutation.sharedSlot
+		bucket.usedSlots[mutation.stableSlot>>6] |= uint64(1) << uint(mutation.stableSlot&63)
 		if mutation.countDelta > 0 {
 			bucket.insertSlots[mutation.stableSlot>>6] |=
 				uint64(1) << uint(mutation.stableSlot&63)
@@ -1027,9 +1028,16 @@ func (o *primaryUnifiedOverlay) publishBatch(
 		len(prepared.records) == 0 {
 		return
 	}
+	folded := o.folded.Load()
 	for index := range prepared.buckets {
 		state := &prepared.buckets[index]
 		bucket := &o.buckets[state.slot]
+		if head := bucket.head.Load(); state.newBucket || head == 0 || o.records[head-1].generation <= folded {
+			for slot := range bucket.usedSlots {
+				bucket.usedSlots[slot].Store(0)
+			}
+			bucket.usedSlotsEpoch.Store(folded + 1)
+		}
 		if state.newBucket {
 			bucket.bucket.Store(state.bucket)
 			for slot := range bucket.insertSlots {
@@ -1046,7 +1054,9 @@ func (o *primaryUnifiedOverlay) publishBatch(
 		for slot := range bucket.insertSlots {
 			bucket.insertSlots[slot].Store(state.insertSlots[slot])
 		}
-		bucket.usedSlotsEpoch.Store(0)
+		for slot := range bucket.usedSlots {
+			bucket.usedSlots[slot].Or(state.usedSlots[slot])
+		}
 		if state.multiSlot {
 			bucket.multiSlot.Store(true)
 		}

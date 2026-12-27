@@ -380,6 +380,7 @@ type primaryUnifiedOverlayBatchBucket struct {
 	waitingBytes     int64
 	leafPayload      int
 	insertSlots      [4]uint64
+	usedSlots        [4]uint64
 	newBucket        bool
 	multiSlot        bool
 	scalarBase       storeio.PageRef
