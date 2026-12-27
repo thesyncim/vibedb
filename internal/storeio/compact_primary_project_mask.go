@@ -104,6 +104,8 @@ type MaskProjectScratch struct {
 	tmpKey [CommonPrimaryLeafMaxKeyBytes]byte
 	// The number of the leaf's rows before each waiting row.
 	waitingAt []int
+	// What the waiting rows hold as JSON only.
+	waitingText []byte
 	// Reusable dictionary-entry decode cache for compactStreamDictionary columns.
 	// Only tracks entries where dictSeen&(1<<id) != 0 for the current column/shape.
 	dictVals [64]CompactPointValue

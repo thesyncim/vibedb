@@ -358,6 +358,10 @@ func (s *Snapshot) projectWaitingLeaf(
 			Key: key, Value: arena[record.valueOff:valueEnd:valueEnd], Slot: record.slot,
 		})
 	}
-	rows, projected = stripe.MergeMaskWaitingRows(s.maskWaiting, projKeys, skipKeys, sc)
+	var typed storeio.TypedRowProjector
+	if schema := s.TypedTupleSchema(); schema != nil {
+		typed = schema
+	}
+	rows, projected = stripe.MergeMaskWaitingRows(s.maskWaiting, projKeys, skipKeys, typed, sc)
 	return rows, projected, nil
 }

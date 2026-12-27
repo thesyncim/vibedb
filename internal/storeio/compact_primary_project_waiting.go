@@ -15,17 +15,25 @@ type MaskWaitingRow struct {
 	Slot       uint8
 }
 
+// TypedRowProjector reads the binary rows of a table with typed columns.
+type TypedRowProjector interface {
+	// ProjectRow reads the columns projKeys of row into dst, stride apart. A
+	// value without a kind of its own is appended to text as JSON, or
+	// declined when text is nil. The others borrow from row.
+	ProjectRow(row []byte, projKeys []string, dst []CompactPointValue, stride int, text *[]byte) bool
+}
+
 // MergeMaskWaitingRows adds rows to the ones the last extraction from v left in
 // sc. The caller excluded from that extraction every row of the leaf that a
 // waiting row replaces. rows are in key order and take their place among the
 // leaf's rows, or go after them when skipKeys is set and the order is of no
-// use.
+// use. typed reads the binary rows, if there can be any.
 //
 // It returns the total number of rows, or false when a row needs the general
 // reader: escaped or duplicate names, or a scalar the leaf reader does not
 // decode either.
 func (v *CompactPrimaryStripeView) MergeMaskWaitingRows(
-	rows []MaskWaitingRow, projKeys []string, skipKeys bool, sc *MaskProjectScratch,
+	rows []MaskWaitingRow, projKeys []string, skipKeys bool, typed TypedRowProjector, sc *MaskProjectScratch,
 ) (int, bool) {
 	old, total := sc.rowCount, sc.rowCount+len(rows)
 	if len(rows) == 0 {
@@ -58,6 +66,10 @@ func (v *CompactPrimaryStripeView) MergeMaskWaitingRows(
 		moveMaskRows(sc.keyEnds, 0, old, sc.waitingAt)
 	}
 	sc.rowCount, sc.colCount = total, columns
+	var text *[]byte
+	if sc.waitingText = sc.waitingText[:0]; sc.KeepRaw {
+		text = &sc.waitingText
+	}
 	for i := range rows {
 		at := sc.waitingAt[i] + i
 		sc.slots[at] = rows[i].Slot
@@ -66,7 +78,13 @@ func (v *CompactPrimaryStripeView) MergeMaskWaitingRows(
 			sc.keyBuf = append(sc.keyBuf, rows[i].Key...)
 			sc.keyEnds[at] = uint32(len(sc.keyBuf))
 		}
-		if !projectWaitingRow(rows[i].Value, projKeys, sc.cols[at:], total, sc.KeepRaw) {
+		projected := false
+		if value := rows[i].Value; typed != nil && isVRT1Row(value) {
+			projected = typed.ProjectRow(value, projKeys, sc.cols[at:], total, text)
+		} else {
+			projected = projectWaitingRow(value, projKeys, sc.cols[at:], total, sc.KeepRaw)
+		}
+		if !projected {
 			sc.rowCount = 0
 			return 0, false
 		}

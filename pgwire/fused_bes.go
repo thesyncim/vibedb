@@ -158,16 +158,11 @@ func (s *session) resolveFusedSelectStmt(
 	if !view.resultFormatsValidFor(len(stmt.cols)) {
 		return nil, nil, nil, params, 0, nil, false
 	}
-	if stmt.paramOrder != nil {
-		if len(stmt.paramOrder) != nParams {
-			return nil, nil, nil, params, 0, nil, false
-		}
-		for i := range nParams {
-			if stmt.paramOrder[i] != i+1 {
-				return nil, nil, nil, params, 0, nil, false
-			}
-		}
+	args := stmt.directArgs()
+	if args > len(params) {
+		return nil, nil, nil, params, 0, nil, false
 	}
+	var values [2]int64
 	for i := range nParams {
 		if i < len(stmt.paramKinds) && stmt.paramKinds[i] != sqldriver.ParamScalar {
 			return nil, nil, nil, params, 0, nil, false
@@ -185,13 +180,16 @@ func (s *session) resolveFusedSelectStmt(
 		if !parsed || isNull {
 			return nil, nil, nil, params, 0, nil, false
 		}
-		params[i] = v
+		values[i] = v
+	}
+	for i := range args {
+		params[i] = values[stmt.directParam(i)]
 	}
 	resultFormats, ok = view.copyResultFormats(s.fusedFlusher.resultFmts[:], body)
 	if !ok {
 		return nil, nil, nil, params, 0, nil, false
 	}
-	return name, stmt, dw, params, nParams, resultFormats, true
+	return name, stmt, dw, params, args, resultFormats, true
 }
 
 // tryFusedBindExecuteSyncRaw fuses a raw Bind body + buffered

@@ -27,6 +27,8 @@ type directRead struct {
 	value sqlast.Operand // the key, unless there are bounds
 	cols  []string
 
+	computed *computedArgs // the parameters that the statement computes
+
 	bounds []directBound // of a range of keys
 	limit  *sqlast.Operand
 
@@ -173,7 +175,7 @@ func (d *directRead) plan(s *stmt, t *table, prev *directRead) {
 	if len(cols) == 0 || len(cols) > dirtyJSONMaxProjCols || len(cols) != len(headers) {
 		return
 	}
-	d.key, d.cols = key, cols
+	d.key, d.cols, d.computed = key, cols, s.computed
 	if d.bounds == nil {
 		if prev != nil && cap(prev.vals) >= len(cols) {
 			d.vals = prev.vals[:len(cols)]
@@ -250,7 +252,7 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 	if d.bounds != nil {
 		return d.appendRange(dst, oids, formats, params, paramCount)
 	}
-	n, ok := extractVRS1Int64OperandRaw(d.value, params, paramCount)
+	n, ok := d.integer(d.value, params, paramCount)
 	if !ok || len(oids) != len(d.cols) {
 		return dst, 0, false
 	}
@@ -281,6 +283,14 @@ func (d *directRead) append(dst []byte, oids []int32, formats []int16, params [2
 	return pgv3enc.FinishDataRow(out, start), 1, true
 }
 
+// integer returns the value of an operand.
+func (d *directRead) integer(o sqlast.Operand, params [2]int64, paramCount int) (int64, bool) {
+	if o.Kind == sqlast.OperandParam && o.Ordinal >= paramCount && d.computed != nil {
+		return d.computed.integer(o.Ordinal-paramCount, params, paramCount)
+	}
+	return extractVRS1Int64OperandRaw(o, params, paramCount)
+}
+
 // appendRange is append for a range of keys.
 func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, params [2]int64, paramCount int) (out []byte, rows int64, ok bool) {
 	if len(oids) != len(d.cols) {
@@ -289,7 +299,7 @@ func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, para
 	low, high, limit := int64(math.MinInt64), int64(math.MaxInt64), int64(-1)
 	empty := false
 	for i := range d.bounds {
-		n, ok := extractVRS1Int64OperandRaw(d.bounds[i].value, params, paramCount)
+		n, ok := d.integer(d.bounds[i].value, params, paramCount)
 		if !ok {
 			return dst, 0, false
 		}
@@ -311,7 +321,7 @@ func (d *directRead) appendRange(dst []byte, oids []int32, formats []int16, para
 		}
 	}
 	if d.limit != nil {
-		if limit, ok = extractVRS1Int64OperandRaw(*d.limit, params, paramCount); !ok || limit < 0 {
+		if limit, ok = d.integer(*d.limit, params, paramCount); !ok || limit < 0 {
 			return dst, 0, false
 		}
 	}

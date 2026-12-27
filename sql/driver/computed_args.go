@@ -2,6 +2,7 @@ package driver
 
 import (
 	"errors"
+	"math/bits"
 
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -105,6 +106,57 @@ func (a *computedArgs) append(args []any, c *conn) ([]any, error) {
 		args = append(args, value)
 	}
 	return args, nil
+}
+
+// integer returns the i-th computed parameter if it is a sum, a difference or
+// a product of integers. ok is false for everything else, a value out of range
+// included, which append computes or refuses.
+func (a *computedArgs) integer(i int, params [2]int64, paramCount int) (n int64, ok bool) {
+	if i >= len(a.operands) {
+		return 0, false
+	}
+	n, _, ok = a.arithmetic(a.operands[i].Expr, params, paramCount)
+	return n, ok
+}
+
+// arithmetic evaluates e and reports whether it is a bigint. A parameter
+// without a declared type passes for an integer, the narrower of the two.
+func (a *computedArgs) arithmetic(e *sqlast.ScalarExpr, params [2]int64, paramCount int) (n int64, big, ok bool) {
+	switch {
+	case e == nil:
+		return 0, false, false
+	case e.Kind == sqlast.ScalarLiteral:
+		t := sqlast.OperandType(e.Value)
+		if e.Value.Kind == sqlast.OperandParam {
+			t = a.query.ParameterType(e.Value.Ordinal).SQLType()
+		}
+		if t != sqlast.SQLTypeInt4 && t != sqlast.SQLTypeInt8 && t != sqlast.SQLTypeUnknown {
+			return 0, false, false
+		}
+		big = t == sqlast.SQLTypeInt8
+		n, ok = extractVRS1Int64OperandRaw(e.Value, params, paramCount)
+	case e.Kind == sqlast.ScalarBinary:
+		x, xBig, xOK := a.arithmetic(e.Left, params, paramCount)
+		y, yBig, yOK := a.arithmetic(e.Right, params, paramCount)
+		if !xOK || !yOK {
+			return 0, false, false
+		}
+		big = xBig || yBig
+		switch e.Op {
+		case sqlast.ScalarAdd:
+			n = x + y
+			ok = (n > x) == (y > 0)
+		case sqlast.ScalarSubtract:
+			n = x - y
+			ok = (n < x) == (y > 0)
+		case sqlast.ScalarMultiply:
+			hi, lo := bits.Mul64(uint64(x), uint64(y))
+			hi -= uint64(x>>63)&uint64(y) + uint64(y>>63)&uint64(x)
+			n = int64(lo)
+			ok = int64(hi) == n>>63
+		}
+	}
+	return n, big, ok && (big || n == int64(int32(n)))
 }
 
 func (a *computedArgs) close() {
