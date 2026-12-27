@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -99,13 +100,7 @@ func (t *tx) stageCreateView(
 			return nil, err
 		}
 		ddl := t.ensureDDLState()
-		if !ddl.viewsCloned {
-			t.views = cloneViewMetaMap(t.views)
-			if t.views == nil {
-				t.views = make(map[string]*viewMeta)
-			}
-			ddl.viewsCloned = true
-		}
+		t.ensureViewsClonedLocked()
 		t.recordBaseViewLocked(name)
 		t.views[name] = meta
 		ddl.markViewCreated(name)
@@ -140,13 +135,7 @@ func (t *tx) stageCreateView(
 		return nil, err
 	}
 	ddl := t.ensureDDLState()
-	if !ddl.viewsCloned {
-		t.views = cloneViewMetaMap(t.views)
-		if t.views == nil {
-			t.views = make(map[string]*viewMeta)
-		}
-		ddl.viewsCloned = true
-	}
+	t.ensureViewsClonedLocked()
 	t.recordBaseViewLocked(name)
 	t.views[name] = meta
 	ddl.markViewCreated(name)
@@ -186,7 +175,7 @@ func revalidateShadowDependentViews[T *table | *tempTable](
 	if affected.Len() == 0 {
 		return nil, nil
 	}
-	candidateViews := cloneViewMetaMap(views)
+	candidateViews := maps.Clone(views)
 	candidateViews[replacedName] = candidateMeta
 	depNames := make([]string, 0, affected.Len())
 	affected.Iterate(func(dep []byte) bool {
@@ -222,9 +211,8 @@ func (t *tx) stageDropView(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	effTables := t.effectiveTablesLocked()
 	if _, exists := t.views[drop.Name]; !exists {
-		if tbl, tableExists := effTables[drop.Name]; tableExists {
+		if tbl, tableExists := t.effectiveTableLocked(drop.Name); tableExists {
 			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl)
 		}
 		if drop.IfExists {
@@ -239,10 +227,7 @@ func (t *tx) stageDropView(
 		return nil, err
 	}
 	ddl := t.ensureDDLState()
-	if !ddl.viewsCloned {
-		t.views = cloneViewMetaMap(t.views)
-		ddl.viewsCloned = true
-	}
+	t.ensureViewsClonedLocked()
 	t.recordBaseViewLocked(drop.Name)
 	delete(t.views, drop.Name)
 	ddl.markViewDropped(drop.Name)
@@ -339,9 +324,7 @@ func (t *tx) stageCreateMaterializedView(
 	t.recordBaseTableLocked(name)
 	d.mu.RUnlock()
 
-	if t.tables == nil {
-		t.tables = make(map[string]*txTable)
-	}
+	t.ensureTables()
 	state := &txTable{
 		name:        name,
 		incarnation: candidate,
@@ -379,8 +362,7 @@ func (t *tx) stageDropMaterializedView(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	effTables := t.effectiveTablesLocked()
-	tbl, exists := effTables[name]
+	tbl, exists := t.effectiveTableLocked(name)
 	if !exists {
 		if _, viewExists := t.views[name]; viewExists {
 			return nil, wrongDropMaterializedViewObjectType(name, drop.Pos, "view")
@@ -437,8 +419,7 @@ func (t *tx) stageRefreshMaterializedView(
 		d.mu.RUnlock()
 		return nil, wrongRefreshMaterializedViewObjectType(name, refresh.Pos, "view")
 	}
-	effTables := t.effectiveTablesLocked()
-	tbl, exists := effTables[name]
+	tbl, exists := t.effectiveTableLocked(name)
 	if !exists {
 		d.mu.RUnlock()
 		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, name)
@@ -529,15 +510,15 @@ func (t *tx) execSequenceDDL(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	tables := t.effectiveTablesLocked()
 	graphs := t.effectivePropertyGraphsLocked()
 	names := sequenceNamespace{
 		sequence: t.effectiveSequenceExistsLocked,
 		relation: func(name string) string {
-			return relationKind(tables[name] != nil, t.views[name] != nil, graphs[name] != nil)
+			_, hasTable := t.effectiveTableLocked(name)
+			return relationKind(hasTable, t.views[name] != nil, graphs[name] != nil)
 		},
 		table: func(name string) (*tableMeta, bool) {
-			if tbl := tables[name]; tbl != nil {
+			if tbl, ok := t.effectiveTableLocked(name); ok {
 				return tbl.meta, true
 			}
 			return nil, false
@@ -584,10 +565,16 @@ func (t *tx) execSequenceDDL(
 			return nil, err
 		}
 	default:
-		for tableName, tbl := range tables {
+		var useErr error
+		t.forEachEffectiveTableLocked(func(tableName string, tbl *table) bool {
 			if err := checkSequenceUnused(name, tableName, tbl.meta); err != nil {
-				return nil, err
+				useErr = err
+				return false
 			}
+			return true
+		})
+		if useErr != nil {
+			return nil, useErr
 		}
 		if err := t.prepareSavepointsForDDL(); err != nil {
 			return nil, err

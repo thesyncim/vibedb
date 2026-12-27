@@ -3,6 +3,7 @@ package driver
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -454,36 +455,111 @@ func (t *tx) shadowTableExists(name string) bool {
 	return false
 }
 
+func (t *tx) ensureViewsClonedLocked() {
+	ddl := t.ensureDDLState()
+	if ddl.viewsCloned {
+		return
+	}
+	t.views = maps.Clone(t.views)
+	if t.views == nil {
+		t.views = make(map[string]*viewMeta)
+	}
+	ddl.viewsCloned = true
+}
+
+// effectiveTableLocked returns the table currently visible under name inside t.
+// Caller must hold t.conn.db.mu.RLock() (or Lock).
+func (t *tx) effectiveTableLocked(name string) (*table, bool) {
+	if t == nil {
+		return nil, false
+	}
+	if st := t.tables[name]; st != nil && st.incarnation != nil {
+		return st.incarnation, true
+	}
+	if t.ddl != nil && t.ddl.isTableDropped(name) {
+		return nil, false
+	}
+	if t.layoutEpoch != nil {
+		if layout, ok := t.layoutEpoch.tableLayout(name); ok && layout.incarnation != nil {
+			return layout.incarnation, true
+		}
+		return nil, false
+	}
+	if t.conn != nil && t.conn.db != nil {
+		tbl := t.conn.db.tables[name]
+		return tbl, tbl != nil
+	}
+	return nil, false
+}
+
+// forEachEffectiveTableLocked invokes fn for each table currently visible
+// inside t without allocating an intermediate map. Callers must not mutate
+// t.tables or t.ddl.tables during iteration.
+// Caller must hold t.conn.db.mu.RLock() (or Lock).
+func (t *tx) forEachEffectiveTableLocked(fn func(name string, tbl *table) bool) {
+	if t == nil {
+		return
+	}
+	if t.layoutEpoch != nil {
+		for i := range t.layoutEpoch.tables {
+			layout := &t.layoutEpoch.tables[i]
+			if layout.incarnation == nil {
+				continue
+			}
+			if t.ddl != nil && t.ddl.isTableDropped(layout.name) {
+				continue
+			}
+			if st := t.tables[layout.name]; st != nil && st.incarnation != nil {
+				continue
+			}
+			if !fn(layout.name, layout.incarnation) {
+				return
+			}
+		}
+	} else if t.conn != nil && t.conn.db != nil {
+		for name, tbl := range t.conn.db.tables {
+			if tbl == nil {
+				continue
+			}
+			if t.ddl != nil && t.ddl.isTableDropped(name) {
+				continue
+			}
+			if st := t.tables[name]; st != nil && st.incarnation != nil {
+				continue
+			}
+			if !fn(name, tbl) {
+				return
+			}
+		}
+	}
+	for name, st := range t.tables {
+		if st == nil || st.incarnation == nil {
+			continue
+		}
+		if !fn(name, st.incarnation) {
+			return
+		}
+	}
+}
+
+func (t *tx) effectiveTableCountLocked() int {
+	count := 0
+	t.forEachEffectiveTableLocked(func(string, *table) bool {
+		count++
+		return true
+	})
+	return count
+}
+
 // effectiveTablesLocked builds a map of all tables currently visible inside t.
 // Caller must hold t.conn.db.mu.RLock() (or Lock).
 func (t *tx) effectiveTablesLocked() map[string]*table {
 	db := t.conn.db
 	out := make(map[string]*table, len(db.tables)+len(t.tables))
-	if t.layoutEpoch != nil {
-		for i := range t.layoutEpoch.tables {
-			layout := &t.layoutEpoch.tables[i]
-			if layout.incarnation != nil {
-				out[layout.name] = layout.incarnation
-			}
-		}
-	} else {
-		for name, tbl := range db.tables {
-			out[name] = tbl
-		}
-	}
-	if t.ddl != nil {
-		t.ddl.tables.each(func(key []byte, rec *ddlTableRecord) bool {
-			if rec.flags&ddlTableDropped != 0 {
-				delete(out, byteview.String(key))
-			}
-			return true
-		})
-	}
-	for name, st := range t.tables {
-		if st != nil && st.incarnation != nil {
-			out[name] = st.incarnation
-		}
-	}
+	t.forEachEffectiveTableLocked(func(name string, tbl *table) bool {
+		out[name] = tbl
+		return true
+	})
 	return out
 }
 
@@ -577,9 +653,7 @@ func (t *tx) ensureShadowTableMaterializedLocked(ctx context.Context, name strin
 	if live == nil || live != layout.incarnation {
 		return nil, fmt.Errorf("%w: table %q was modified concurrently", ErrTransactionConflict, name)
 	}
-	if t.tables == nil {
-		t.tables = make(map[string]*txTable)
-	}
+	t.ensureTables()
 	state, err := newTransactionTableState(name, layout, true)
 	if err != nil {
 		return nil, err
@@ -826,25 +900,6 @@ func cloneShadowTable(src *table) *table {
 	return dst
 }
 
-func cloneViewMetaMap(src map[string]*viewMeta) map[string]*viewMeta {
-	if src == nil {
-		return nil
-	}
-	dst := make(map[string]*viewMeta, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
-}
-
-func cloneMap[K comparable, V any](src map[K]V) map[K]V {
-	dst := make(map[K]V, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
-}
-
 func appendUniqueSnapshot(list []*durable.Snapshot, snap *durable.Snapshot) []*durable.Snapshot {
 	if snap == nil {
 		return list
@@ -860,14 +915,13 @@ func appendUniqueSnapshot(list []*durable.Snapshot, snap *durable.Snapshot) []*d
 // --- Shadow Introspection Helpers for Session.Tables / Session.Views ---
 
 func (t *tx) shadowTablesInfoLocked() []TableInfo {
-	eff := t.effectiveTablesLocked()
-	out := make([]TableInfo, 0, len(eff))
-	for name, tbl := range eff {
-		if tbl == nil || tbl.meta == nil {
-			continue
+	var out []TableInfo
+	t.forEachEffectiveTableLocked(func(name string, tbl *table) bool {
+		if tbl.meta != nil {
+			out = append(out, tableInfoFromMeta(name, tbl.meta))
 		}
-		out = append(out, tableInfoFromMeta(name, tbl.meta))
-	}
+		return true
+	})
 	slices.SortFunc(out, func(a, b TableInfo) int {
 		return strings.Compare(a.Name, b.Name)
 	})
@@ -894,41 +948,48 @@ func (t *tx) shadowViewsInfoLocked() []ViewInfo {
 }
 
 func (t *tx) hasReferencingShadowForeignKeysLocked(tableName string) bool {
-	eff := t.effectiveTablesLocked()
-	for _, tbl := range eff {
-		if tbl == nil || tbl.meta == nil {
-			continue
+	found := false
+	t.forEachEffectiveTableLocked(func(_ string, tbl *table) bool {
+		if tbl.meta == nil {
+			return true
 		}
 		for _, fk := range tbl.meta.ForeignKeys {
 			if fk.RefTable == tableName {
-				return true
+				found = true
+				return false
 			}
 		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 func (t *tx) referencingShadowForeignKeysLocked(targetTable string) []referencingFK {
-	eff := t.effectiveTablesLocked()
-	var names []string
-	for name, tbl := range eff {
-		if tbl == nil || tbl.meta == nil || len(tbl.meta.ForeignKeys) == 0 {
-			continue
+	type childEntry struct {
+		name string
+		tbl  *table
+	}
+	var children []childEntry
+	t.forEachEffectiveTableLocked(func(name string, tbl *table) bool {
+		if tbl.meta == nil || len(tbl.meta.ForeignKeys) == 0 {
+			return true
 		}
 		for i := range tbl.meta.ForeignKeys {
 			if tbl.meta.ForeignKeys[i].RefTable == targetTable {
-				names = append(names, name)
+				children = append(children, childEntry{name: name, tbl: tbl})
 				break
 			}
 		}
-	}
-	slices.Sort(names)
+		return true
+	})
+	slices.SortFunc(children, func(a, b childEntry) int {
+		return strings.Compare(a.name, b.name)
+	})
 	var out []referencingFK
-	for _, name := range names {
-		tbl := eff[name]
-		for _, fk := range tbl.meta.ForeignKeys {
+	for _, child := range children {
+		for _, fk := range child.tbl.meta.ForeignKeys {
 			if fk.RefTable == targetTable {
-				out = append(out, referencingFK{childTable: name, fk: fk})
+				out = append(out, referencingFK{childTable: child.name, fk: fk})
 			}
 		}
 	}

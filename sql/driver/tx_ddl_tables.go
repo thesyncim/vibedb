@@ -73,8 +73,7 @@ func (t *tx) stageCreateTable(
 		return nil, sqldriver.ErrBadConn
 	}
 
-	effTables := t.effectiveTablesLocked()
-	if _, exists := effTables[definition.Name]; exists {
+	if _, exists := t.effectiveTableLocked(definition.Name); exists {
 		if definition.IfNotExists {
 			return result{}, nil
 		}
@@ -89,7 +88,7 @@ func (t *tx) stageCreateTable(
 	if _, exists := t.effectivePropertyGraphsLocked()[definition.Name]; exists {
 		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.Name)
 	}
-	if err := checkCatalogTableCount(len(effTables) + 1); err != nil {
+	if err := checkCatalogTableCount(t.effectiveTableCountLocked() + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", definition.Name, err)
 	}
 	if len(definition.PrimaryKey) > maxPrimaryKeyColumns {
@@ -212,7 +211,7 @@ func (t *tx) stageCreateTable(
 						ensureAttr().sqlType = col.SQLType
 					}
 					if col.Serial != sqlast.SerialNone || col.Identity != sqlast.IdentityNone {
-						seqName := t.allocateShadowSequenceNameLocked(definition.Name, colName, createdSeqs, effTables)
+						seqName := t.allocateShadowSequenceNameLocked(definition.Name, colName, createdSeqs)
 						state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
 						if seqErr != nil {
 							return nil, seqErr
@@ -302,7 +301,7 @@ func (t *tx) stageCreateTable(
 	if ct := statement.Tree().CreateTable; ct != nil {
 		fkDefs := collectCreateTableForeignKeys(ct)
 		if len(fkDefs) > 0 {
-			fks, fkErr := buildShadowForeignKeysMeta(definition.Name, meta, fkDefs, effTables)
+			fks, fkErr := t.buildShadowForeignKeysMetaLocked(definition.Name, meta, fkDefs)
 			if fkErr != nil {
 				return nil, fkErr
 			}
@@ -330,9 +329,7 @@ func (t *tx) stageCreateTable(
 	ddl := t.ensureDDLState()
 	t.recordBaseTableLocked(definition.Name)
 
-	if t.tables == nil {
-		t.tables = make(map[string]*txTable)
-	}
+	t.ensureTables()
 	state := &txTable{
 		name:          definition.Name,
 		incarnation:   candidate,
@@ -370,26 +367,26 @@ type createTableColAttr struct {
 	exactNumeric bool
 }
 
-func (t *tx) allocateShadowSequenceNameLocked(owner, column string, pending []shadowPendingSeq, tables map[string]*table) string {
+func (t *tx) allocateShadowSequenceNameLocked(owner, column string, pending []shadowPendingSeq) string {
 	return columnSequenceName(owner, column, func(name string) bool {
 		for i := range pending {
 			if pending[i].name == name {
 				return true
 			}
 		}
-		return tables[name] != nil || t.views[name] != nil || t.effectiveSequenceExistsLocked(name)
+		_, hasTable := t.effectiveTableLocked(name)
+		return hasTable || t.views[name] != nil || t.effectiveSequenceExistsLocked(name)
 	})
 }
 
-func buildShadowForeignKeysMeta(
+func (t *tx) buildShadowForeignKeysMetaLocked(
 	tableName string,
 	selfMeta *tableMeta,
 	fkDefs []sqlast.ForeignKeyDef,
-	effTables map[string]*table,
 ) ([]foreignKeyMeta, error) {
 	result := make([]foreignKeyMeta, 0, len(fkDefs))
 	for _, fkDef := range fkDefs {
-		fk, err := buildShadowForeignKeyMeta(tableName, selfMeta, fkDef, result, effTables)
+		fk, err := t.buildShadowForeignKeyMetaLocked(tableName, selfMeta, fkDef, result)
 		if err != nil {
 			return nil, err
 		}
@@ -398,12 +395,11 @@ func buildShadowForeignKeysMeta(
 	return result, nil
 }
 
-func buildShadowForeignKeyMeta(
+func (t *tx) buildShadowForeignKeyMetaLocked(
 	tableName string,
 	selfMeta *tableMeta,
 	fkDef sqlast.ForeignKeyDef,
 	existing []foreignKeyMeta,
-	effTables map[string]*table,
 ) (foreignKeyMeta, error) {
 	if len(fkDef.Columns) == 0 || len(fkDef.Columns) > store.MaxIndexColumns {
 		return foreignKeyMeta{}, fmt.Errorf("%w: foreign key must reference between 1 and %d columns", ErrInvalidForeignKey, store.MaxIndexColumns)
@@ -419,8 +415,8 @@ func buildShadowForeignKeyMeta(
 	if fkDef.RefTable == tableName {
 		parentMeta = selfMeta
 	} else {
-		parentTbl, ok := effTables[fkDef.RefTable]
-		if !ok || parentTbl == nil || parentTbl.meta == nil {
+		parentTbl, ok := t.effectiveTableLocked(fkDef.RefTable)
+		if !ok || parentTbl.meta == nil {
 			return foreignKeyMeta{}, fmt.Errorf("%w: referenced table %q does not exist", ErrTableNotFound, fkDef.RefTable)
 		}
 		parentMeta = parentTbl.meta
@@ -488,14 +484,14 @@ func firstDependentView(views map[string]*viewMeta, name string, isView bool) st
 	return best
 }
 
-func (t *tx) firstReferencingShadowFK(name string, effTables map[string]*table, excludeSelf bool) (string, string) {
+func (t *tx) firstReferencingShadowFK(name string, excludeSelf bool) (string, string) {
 	var bestTable, bestFK string
-	for tblName, tbl := range effTables {
-		if (excludeSelf && tblName == name) || tbl == nil || tbl.meta == nil {
-			continue
+	t.forEachEffectiveTableLocked(func(tblName string, tbl *table) bool {
+		if (excludeSelf && tblName == name) || tbl.meta == nil {
+			return true
 		}
 		if bestTable != "" && tblName >= bestTable {
-			continue
+			return true
 		}
 		for _, fk := range tbl.meta.ForeignKeys {
 			if fk.RefTable == name {
@@ -503,7 +499,8 @@ func (t *tx) firstReferencingShadowFK(name string, effTables map[string]*table, 
 				break
 			}
 		}
-	}
+		return true
+	})
 	return bestTable, bestFK
 }
 
@@ -528,8 +525,7 @@ func (t *tx) stageDropTable(
 	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
 		return nil, err
 	}
-	effTables := t.effectiveTablesLocked()
-	tbl, exists := effTables[name]
+	tbl, exists := t.effectiveTableLocked(name)
 	if !exists {
 		if drop.IfExists {
 			return result{}, nil
@@ -537,7 +533,7 @@ func (t *tx) stageDropTable(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
 	if tbl.meta.isMaterializedView() {
-		return nil, wrongMaterializedViewTableTarget(statement.Tree(), effTables)
+		return nil, wrongMaterializedViewTableTarget(statement.Tree(), t.effectiveTablesLocked())
 	}
 	if !drop.Cascade {
 		if dep := t.firstDependentShadowView(name, false); dep != "" {
@@ -556,7 +552,7 @@ func (t *tx) stageDropTable(
 		}
 	}
 	if !drop.Cascade {
-		if childTable, fkName := t.firstReferencingShadowFK(name, effTables, true); childTable != "" {
+		if childTable, fkName := t.firstReferencingShadowFK(name, true); childTable != "" {
 			return nil, fmt.Errorf(
 				"%w: table %q is referenced by foreign key constraint %q on table %q; drop the constraint or use DROP TABLE ... CASCADE",
 				ErrDependentObjects, name, fkName, childTable,
@@ -573,38 +569,43 @@ func (t *tx) stageDropTable(
 	// If CASCADE, remove referencing foreign keys from shadow copies of child tables.
 	if drop.Cascade {
 		if depViews := dependentViews(t.views, name, false); len(depViews) != 0 {
-			if !ddl.viewsCloned {
-				t.views = cloneViewMetaMap(t.views)
-				ddl.viewsCloned = true
-			}
+			t.ensureViewsClonedLocked()
 			for _, dep := range depViews {
 				t.recordBaseViewLocked(dep)
 				delete(t.views, dep)
 				ddl.markViewDropped(dep)
 			}
 		}
-		for gName, gMeta := range cloneMap(t.effectivePropertyGraphsLocked()) {
+		var dropGraphs []string
+		for gName, gMeta := range t.effectivePropertyGraphsLocked() {
 			if gMeta != nil && (gMeta.Vertices == name || gMeta.Edges == name) {
+				dropGraphs = append(dropGraphs, gName)
+			}
+		}
+		if len(dropGraphs) > 0 {
+			slices.Sort(dropGraphs)
+			for _, gName := range dropGraphs {
 				t.recordBasePropertyGraphLocked(gName)
 				graphs := t.ensurePropertyGraphsClonedLocked()
 				delete(graphs, gName)
 				ddl.markGraphDropped(gName)
 			}
 		}
-		for otherName, otherTbl := range effTables {
-			if otherName == name || otherTbl == nil || otherTbl.meta == nil || len(otherTbl.meta.ForeignKeys) == 0 {
-				continue
+		var fkChildTables []string
+		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
+			if otherName == name || otherTbl.meta == nil || len(otherTbl.meta.ForeignKeys) == 0 {
+				return true
 			}
-			hasRef := false
 			for _, fk := range otherTbl.meta.ForeignKeys {
 				if fk.RefTable == name {
-					hasRef = true
-					break
+					fkChildTables = append(fkChildTables, otherName)
+					return true
 				}
 			}
-			if !hasRef {
-				continue
-			}
+			return true
+		})
+		slices.Sort(fkChildTables)
+		for _, otherName := range fkChildTables {
 			otherState, err := t.ensureShadowTableMaterializedLocked(ctx, otherName)
 			if err != nil {
 				return nil, err
@@ -783,8 +784,7 @@ func (t *tx) stageAlterTable(
 	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
 		return nil, err
 	}
-	effTables := t.effectiveTablesLocked()
-	tbl, ok := effTables[definition.Table]
+	tbl, ok := t.effectiveTableLocked(definition.Table)
 	if !ok {
 		if definition.IfExists {
 			return result{}, nil
@@ -792,7 +792,7 @@ func (t *tx) stageAlterTable(
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
 	}
 	if tbl.meta.isMaterializedView() {
-		return nil, wrongMaterializedViewTableTarget(statement.Tree(), effTables)
+		return nil, wrongMaterializedViewTableTarget(statement.Tree(), t.effectiveTablesLocked())
 	}
 
 	if len(tbl.meta.Triggers) > 0 {
@@ -833,7 +833,7 @@ func (t *tx) stageAlterTable(
 			return nil, err
 		}
 		if added.ownsSequence() {
-			name := t.allocateShadowSequenceNameLocked(definition.Table, added.key, nil, effTables)
+			name := t.allocateShadowSequenceNameLocked(definition.Table, added.key, nil)
 			if err := added.newSequence(name, definition.Table); err != nil {
 				return nil, err
 			}
@@ -849,7 +849,7 @@ func (t *tx) stageAlterTable(
 		}
 		var checkForeignKey func([]byte) error
 		if alt.Column.ForeignKey != nil {
-			fk, err := buildShadowForeignKeyMeta(definition.Table, nextMeta, *alt.Column.ForeignKey, nextMeta.ForeignKeys, effTables)
+			fk, err := t.buildShadowForeignKeyMetaLocked(definition.Table, nextMeta, *alt.Column.ForeignKey, nextMeta.ForeignKeys)
 			if err != nil {
 				return nil, err
 			}
@@ -890,18 +890,24 @@ func (t *tx) stageAlterTable(
 		if definition.Field.Path == nextMeta.PrimaryKey {
 			return nil, fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, definition.Field.Path)
 		}
-		for otherName, otherTbl := range effTables {
-			if otherTbl == nil || otherTbl.meta == nil {
-				continue
+		var depErr error
+		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
+			if otherTbl.meta == nil {
+				return true
 			}
 			for _, fk := range otherTbl.meta.ForeignKeys {
 				if fk.RefTable == definition.Table && slices.Contains(fk.RefColumns, definition.Field.Path) {
-					return nil, fmt.Errorf(
+					depErr = fmt.Errorf(
 						"%w: cannot drop column %q of table %q because foreign key constraint %q on table %q depends on it",
 						ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, fk.Name, otherName,
 					)
+					return false
 				}
 			}
+			return true
+		})
+		if depErr != nil {
+			return nil, depErr
 		}
 		if genCol := columnReferencedByGenerated(nextMeta, definition.Field.Path); genCol != "" {
 			return nil, fmt.Errorf(
@@ -1137,7 +1143,7 @@ func (t *tx) stageAlterTable(
 		}
 		if alt != nil {
 			if alt.ForeignKey != nil {
-				fk, fkErr := buildShadowForeignKeyMeta(definition.Table, nextMeta, *alt.ForeignKey, nextMeta.ForeignKeys, effTables)
+				fk, fkErr := t.buildShadowForeignKeyMetaLocked(definition.Table, nextMeta, *alt.ForeignKey, nextMeta.ForeignKeys)
 				if fkErr != nil {
 					return nil, fkErr
 				}
@@ -1203,7 +1209,7 @@ func (t *tx) stageAlterTable(
 		}
 
 	case sqlast.AlterRenameTable:
-		if _, exists := effTables[definition.NewName]; exists {
+		if _, exists := t.effectiveTableLocked(definition.NewName); exists {
 			return nil, fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
 		}
 		if _, exists := t.views[definition.NewName]; exists {
@@ -1213,7 +1219,7 @@ func (t *tx) stageAlterTable(
 			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.NewName)
 		}
 		if err := checkPropertyGraphsForTableAlter(t.effectivePropertyGraphsLocked(), definition.Table, sqlast.AlterRenameTable, "", nextMeta, func(other string) *tableMeta {
-			if ot := effTables[other]; ot != nil {
+			if ot, ok := t.effectiveTableLocked(other); ok {
 				return ot.meta
 			}
 			return nil
@@ -1238,20 +1244,21 @@ func (t *tx) stageAlterTable(
 		delete(t.tables, definition.Table)
 		t.tables[definition.NewName] = state
 		// Update FK references in other shadow tables pointing to definition.Table.
-		for otherName, otherTbl := range effTables {
-			if otherName == definition.Table || otherTbl == nil || otherTbl.meta == nil {
-				continue
+		var fkChildTables []string
+		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
+			if otherName == definition.Table || otherTbl.meta == nil {
+				return true
 			}
-			refs := false
 			for _, fk := range otherTbl.meta.ForeignKeys {
 				if fk.RefTable == definition.Table {
-					refs = true
-					break
+					fkChildTables = append(fkChildTables, otherName)
+					return true
 				}
 			}
-			if !refs {
-				continue
-			}
+			return true
+		})
+		slices.Sort(fkChildTables)
+		for _, otherName := range fkChildTables {
 			otherState, err := t.ensureShadowTableMaterializedLocked(ctx, otherName)
 			if err != nil {
 				return nil, err
@@ -1339,7 +1346,7 @@ func (t *tx) stageAlterTable(
 	switch definition.Action {
 	case sqlast.AlterDropColumn, sqlast.AlterRenameColumn, sqlast.AlterSetType, sqlast.AlterDropNotNull, sqlast.AlterDropConstraint:
 		if err := checkPropertyGraphsForTableAlter(t.effectivePropertyGraphsLocked(), definition.Table, definition.Action, definition.Field.Path, nextMeta, func(other string) *tableMeta {
-			if ot := effTables[other]; ot != nil {
+			if ot, ok := t.effectiveTableLocked(other); ok {
 				return ot.meta
 			}
 			return nil
@@ -1421,8 +1428,7 @@ func (t *tx) stageCreateIndex(
 	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
 		return nil, err
 	}
-	effTables := t.effectiveTablesLocked()
-	tbl, exists := effTables[definition.Table]
+	tbl, exists := t.effectiveTableLocked(definition.Table)
 	if !exists {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
 	}
@@ -1493,9 +1499,8 @@ func (t *tx) resolveShadowDropIndexLocked(drop *sqlast.DropIndexStmt) (string, b
 	if drop == nil {
 		return "", false, errors.New("vibedb: DROP INDEX has no parsed definition")
 	}
-	effTables := t.effectiveTablesLocked()
 	if drop.HasTable {
-		tbl, exists := effTables[drop.Table]
+		tbl, exists := t.effectiveTableLocked(drop.Table)
 		if !exists {
 			if drop.IfExists {
 				return "", false, nil
@@ -1513,9 +1518,9 @@ func (t *tx) resolveShadowDropIndexLocked(drop *sqlast.DropIndexStmt) (string, b
 		return "", false, fmt.Errorf("%w: %q on table %q", ErrIndexNotFound, drop.Name, drop.Table)
 	}
 	var first, second string
-	for name, tbl := range effTables {
-		if tbl == nil || tbl.meta == nil {
-			continue
+	t.forEachEffectiveTableLocked(func(name string, tbl *table) bool {
+		if tbl.meta == nil {
+			return true
 		}
 		hasIdx := false
 		for i := range tbl.meta.Indexes {
@@ -1525,14 +1530,15 @@ func (t *tx) resolveShadowDropIndexLocked(drop *sqlast.DropIndexStmt) (string, b
 			}
 		}
 		if !hasIdx {
-			continue
+			return true
 		}
 		if first == "" || name < first {
 			second, first = first, name
 		} else if second == "" || name < second {
 			second = name
 		}
-	}
+		return true
+	})
 	if second != "" {
 		return "", false, fmt.Errorf("%w: %q exists on tables %q and %q; add ON table", ErrIndexAmbiguous, drop.Name, first, second)
 	}
@@ -1571,8 +1577,7 @@ func (t *tx) stageDropIndex(
 	if !found {
 		return result{}, nil
 	}
-	effTables := t.effectiveTablesLocked()
-	tbl := effTables[tableName]
+	tbl, _ := t.effectiveTableLocked(tableName)
 	var remaining []indexMeta
 	var dropped indexMeta
 	for _, idx := range tbl.meta.Indexes {
@@ -1585,20 +1590,26 @@ func (t *tx) stageDropIndex(
 	if dropped.Unique && dropped.Method == "" {
 		prospective := cloneTableMeta(tbl.meta)
 		prospective.Indexes = remaining
-		for otherName, otherTbl := range effTables {
-			if otherTbl == nil || otherTbl.meta == nil {
-				continue
+		var depErr error
+		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
+			if otherTbl.meta == nil {
+				return true
 			}
 			for _, fk := range otherTbl.meta.ForeignKeys {
 				if fk.RefTable == tableName {
 					if _, _, _, stillBacked := matchUniqueBacking(prospective, fk.RefColumns); !stillBacked {
-						return nil, fmt.Errorf(
+						depErr = fmt.Errorf(
 							"%w: cannot drop index %q on table %q because foreign key constraint %q on table %q depends on it",
 							ErrDependentObjects, drop.Name, tableName, fk.Name, otherName,
 						)
+						return false
 					}
 				}
 			}
+			return true
+		})
+		if depErr != nil {
+			return nil, depErr
 		}
 	}
 
@@ -1671,8 +1682,6 @@ func (t *tx) stageTruncate(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	effTables := t.effectiveTablesLocked()
-
 	targets := make([]string, 0, len(rawTargets))
 	var targetSet bytemap.Set
 	if len(rawTargets) > 0 {
@@ -1692,7 +1701,7 @@ func (t *tx) stageTruncate(
 				hint: "truncate a base table instead; views are read-only", pos: pos,
 			}
 		}
-		tbl, ok := effTables[name]
+		tbl, ok := t.effectiveTableLocked(name)
 		if !ok {
 			return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 		}
@@ -1710,9 +1719,9 @@ func (t *tx) stageTruncate(
 	if trunc.Cascade {
 		for i := 0; i < len(targets); i++ {
 			parent := targets[i]
-			for childName, childTbl := range effTables {
-				if childTbl == nil || childTbl.meta == nil {
-					continue
+			t.forEachEffectiveTableLocked(func(childName string, childTbl *table) bool {
+				if childTbl.meta == nil {
+					return true
 				}
 				for _, fk := range childTbl.meta.ForeignKeys {
 					if fk.RefTable == parent {
@@ -1721,24 +1730,31 @@ func (t *tx) stageTruncate(
 						}
 					}
 				}
-			}
+				return true
+			})
 		}
 	} else {
 		for _, name := range targets {
-			for childName, childTbl := range effTables {
-				if childName == name || childTbl == nil || childTbl.meta == nil {
-					continue
+			var depErr error
+			t.forEachEffectiveTableLocked(func(childName string, childTbl *table) bool {
+				if childName == name || childTbl.meta == nil {
+					return true
 				}
 				for _, fk := range childTbl.meta.ForeignKeys {
 					if fk.RefTable == name {
 						if !targetSet.HasString(childName) {
-							return nil, fmt.Errorf(
+							depErr = fmt.Errorf(
 								"%w: cannot truncate table %q referenced by foreign key constraint %q on table %q",
 								ErrDependentObjects, name, fk.Name, childName,
 							)
+							return false
 						}
 					}
 				}
+				return true
+			})
+			if depErr != nil {
+				return nil, depErr
 			}
 		}
 	}

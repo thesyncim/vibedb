@@ -548,6 +548,12 @@ func resetTableState(
 	state.overlaySource = query.NewFileOverlaySource(state)
 }
 
+func (t *tx) ensureTables() {
+	if t.tables == nil {
+		t.tables = make(map[string]*txTable)
+	}
+}
+
 func (t *tx) tableLayoutAtBegin(
 	name string,
 ) (transactionTableLayout, bool) {
@@ -835,9 +841,7 @@ func (t *tx) refreshStatementCutMode(
 	// observation; existing pending keys retain their earlier revision.
 	for _, state := range t.refreshStates {
 		if t.tables[state.name] == nil {
-			if t.tables == nil {
-				t.tables = make(map[string]*txTable)
-			}
+			t.ensureTables()
 			if state.conflicts != nil {
 				state.conflictRevision = state.conflicts.begin()
 				state.statementRevision = state.conflictRevision

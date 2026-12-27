@@ -5,6 +5,7 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 
@@ -497,12 +498,12 @@ func (t *tx) commitWithDDL() error {
 	}
 
 	// 7. Save rollback snapshot of in-memory catalog maps before cutting over.
-	savedTables := cloneMap(d.tables)
-	savedCatalogTables := cloneMap(d.catalog.Tables)
-	savedCatalogViews := cloneMap(d.catalog.Views)
-	savedCatalogPropertyGraphs := cloneMap(d.catalog.PropertyGraphs)
-	savedPropertyGraphs := cloneMap(d.propertyGraphs)
-	savedCatalogSeqs := cloneMap(d.catalog.Sequences)
+	savedTables := maps.Clone(d.tables)
+	savedCatalogTables := maps.Clone(d.catalog.Tables)
+	savedCatalogViews := maps.Clone(d.catalog.Views)
+	savedCatalogPropertyGraphs := maps.Clone(d.catalog.PropertyGraphs)
+	savedPropertyGraphs := maps.Clone(d.propertyGraphs)
+	savedCatalogSeqs := maps.Clone(d.catalog.Sequences)
 	savedGrants := cloneCatalogGrants(d.catalog.Grants)
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
