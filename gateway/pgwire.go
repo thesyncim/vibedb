@@ -624,6 +624,10 @@ func (s *postgresSession) Cancel() {
 func (s *postgresSession) Close() error {
 	s.portals.Reset()
 	s.Cancel()
+	if s.memory.Active() && s.flag != nil {
+		s.flag.BindShed(nil)
+	}
+	s.memory.Release()
 	s.liveGraphs.close()
 	s.liveGraphs = nil
 	s.txDDL = nil

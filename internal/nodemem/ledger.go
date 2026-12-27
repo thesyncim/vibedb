@@ -305,11 +305,16 @@ func (s *Share) tryChargeMode(n int64, countRefused bool) bool {
 }
 
 func (s *Share) tryChargeStripe(n int64, idx uint8, countRefused bool) bool {
+	ok, _ := s.tryChargeStripeKind(n, idx, countRefused)
+	return ok
+}
+
+func (s *Share) tryChargeStripeKind(n int64, idx uint8, countRefused bool) (ok, direct bool) {
 	if s == nil || n <= 0 {
-		return true
+		return true, false
 	}
 	if s.cacheBatch == 0 || n > s.cacheBatch {
-		return s.tryChargeDirect(n, countRefused)
+		return s.tryChargeDirect(n, countRefused), true
 	}
 	st := &s.stripes[idx]
 	for {
@@ -319,13 +324,13 @@ func (s *Share) tryChargeStripe(n int64, idx uint8, countRefused bool) bool {
 		}
 		if st.avail.CompareAndSwap(av, av-n) {
 			st.active.Add(n)
-			return true
+			return true, false
 		}
 		if !s.contended.Load() {
 			s.contended.Store(true)
 		}
 	}
-	return s.tryChargeRefill(n, idx, countRefused)
+	return s.tryChargeRefill(n, idx, countRefused), false
 }
 
 func (s *Share) tryChargeRefill(n int64, idx uint8, countRefused bool) bool {
@@ -429,17 +434,21 @@ func (s *Share) release(n int64) {
 }
 
 func (s *Share) releaseStripe(n int64, idx uint8) {
+	s.releaseStripeKind(n, idx, s.cacheBatch == 0 || n > s.cacheBatch)
+}
+
+func (s *Share) releaseStripeKind(n int64, idx uint8, direct bool) {
 	if s == nil || n <= 0 {
 		return
 	}
-	if s.cacheBatch == 0 || n > s.cacheBatch {
+	if direct || s.cacheBatch == 0 {
 		s.direct.Add(-n)
 		s.committed.Add(-n)
 		return
 	}
 	st := &s.stripes[idx]
 	st.active.Add(-n)
-	if st.avail.Load() < s.cacheBatch {
+	if n <= s.cacheBatch && st.avail.Load() < s.cacheBatch {
 		st.avail.Add(n)
 		return
 	}
