@@ -637,6 +637,10 @@ func (c *conn) prepareWithParser(ctx context.Context, origSrc string, partialAgg
 	if err != nil {
 		return nil, err
 	}
+	if ownedText != "" {
+		// The query keeps its source text, which must not be the caller's.
+		src = ownedText
+	}
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
