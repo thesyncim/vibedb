@@ -3,6 +3,7 @@ package query
 import (
 	"math"
 	"math/big"
+	"math/bits"
 	"strconv"
 	"sync"
 
@@ -193,6 +194,15 @@ func numericAggregateCell(
 			return dst, Cell{}, err
 		}
 		return dst, Cell{kind: TypeNumber, flag: cellNumberRaw, raw: dst[start:len(dst):len(dst)]}, nil
+	}
+	if average && a.flags == aggFlagInlineSum && a.smallScale == 0 && a.dscale == 0 {
+		if err := lease.reserve(budget, int64(len(dst))+averageInt64Bytes); err != nil {
+			return dst, Cell{}, err
+		}
+		start := len(dst)
+		if out, ok := appendAverageInt64(dst, a.smallCoeff, int64(aggInputCount(a))); ok {
+			return out, Cell{kind: TypeNumber, flag: cellNumberRaw, raw: out[start:len(out):len(out)]}, nil
+		}
 	}
 	if err := d.loadAcc(a, budget); err != nil {
 		return dst, Cell{}, err
@@ -433,4 +443,72 @@ func (w *Workspace) decimal() *sqlScalarDecimal {
 		w.numeric = new(sqlScalarDecimal)
 	}
 	return w.numeric
+}
+
+// averageInt64Bytes bounds what appendAverageInt64 appends: a sign, 19 digits,
+// a point and 34 fraction digits.
+const averageInt64Bytes = 55
+
+// appendAverageInt64 appends sum/count, rounded at the scale selectDivScale
+// gives it. It declines a quotient without fraction digits and one with more
+// than two 64-bit divisions produce.
+func appendAverageInt64(dst []byte, sum, count int64) ([]byte, bool) {
+	if count <= 0 {
+		return dst, false
+	}
+	mag, by := uint64(sum), uint64(count)
+	if sum < 0 {
+		mag = -mag
+	}
+	sumWeight, sumFirst := nbaseLead64(mag)
+	countWeight, countFirst := nbaseLead64(by)
+	qweight := sumWeight - countWeight
+	if sumFirst <= countFirst {
+		qweight--
+	}
+	scale := numericMinSigDigits - qweight*numericDecDigits
+	if scale <= 0 || scale > 16+18 {
+		return dst, false
+	}
+	// Each remainder is below by, so neither quotient exceeds its power of ten.
+	head := min(scale, 16)
+	tail := scale - head
+	whole, rem := mag/by, mag%by
+	hi, lo := bits.Mul64(rem, joinPow10Uint64[head])
+	high, rem := bits.Div64(hi, lo, by)
+	hi, lo = bits.Mul64(rem, joinPow10Uint64[tail])
+	low, rem := bits.Div64(hi, lo, by)
+	if rem >= by-rem {
+		if low++; low == joinPow10Uint64[tail] {
+			low = 0
+			if high++; high == joinPow10Uint64[head] {
+				high = 0
+				whole++
+			}
+		}
+	}
+	if sum < 0 && whole|high|low != 0 {
+		dst = append(dst, '-')
+	}
+	dst = strconv.AppendUint(dst, whole, 10)
+	// A leading 1 keeps the zeros; its place takes the point.
+	point := len(dst)
+	dst = strconv.AppendUint(dst, high+joinPow10Uint64[head], 10)
+	dst[point] = '.'
+	if tail != 0 {
+		end := len(dst)
+		last := dst[end-1]
+		dst = strconv.AppendUint(dst[:end-1], low+joinPow10Uint64[tail], 10)
+		dst[end-1] = last
+	}
+	return dst, true
+}
+
+// nbaseLead64 is nbaseLead for an integer.
+func nbaseLead64(v uint64) (weight, first int64) {
+	for v >= 10_000 {
+		v /= 10_000
+		weight++
+	}
+	return weight, int64(v)
 }

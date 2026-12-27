@@ -593,7 +593,7 @@ func (o *colOutput) sort() {
 	for i, t := range o.order {
 		keys[i] = colSortKey{vec: o.rows.vec(t.col), typ: o.types[t.col], desc: t.desc, nullsFirst: t.nullsFirst}
 	}
-	o.sorter.sort(n)
+	o.sorter.first(n, keep)
 	for i := range o.idx {
 		o.idx[i] = o.sorter.items[i].row
 	}

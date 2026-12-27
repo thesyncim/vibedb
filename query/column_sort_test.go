@@ -55,6 +55,14 @@ func TestColumnSortMatchesComparisons(t *testing.T) {
 			want[i] = int32(i)
 		}
 		slices.SortStableFunc(want, func(a, b int32) int { return s.compare(a, b, 0, len(keys)) })
+		for _, keep := range []int{0, 1, 20, n / 4, n} {
+			s.first(n, min(keep, n))
+			for i, row := range want[:min(keep, n)] {
+				if s.items[i].row != row {
+					t.Fatalf("round %d, first %d of %d rows: row %d is %d, want %d", round, keep, n, i, s.items[i].row, row)
+				}
+			}
+		}
 		s.sort(n)
 		for i := range want {
 			if s.items[i].row != want[i] {

@@ -302,9 +302,11 @@ func (c *PrimaryGraphCursor) VisitColumnBlocks(
 		}
 		for c.row < end {
 			// An out-of-line row splits the leaf's columns around it.
-			stop := c.row
-			for stop < end && !c.leaf.IsOverflow(stop) {
-				stop++
+			stop := end
+			if len(c.leaf.overflow) != 0 {
+				for stop = c.row; stop < end && !c.leaf.IsOverflow(stop); {
+					stop++
+				}
 			}
 			if chunk > 0 {
 				stop = min(stop, c.row+chunk)
