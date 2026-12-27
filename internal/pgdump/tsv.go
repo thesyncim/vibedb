@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 // CopyField represents one decoded field from a PostgreSQL COPY text row.
@@ -140,16 +142,16 @@ func DecodeCopyRow(line []byte, dst *CopyRowScratch) error {
 					dst.Arena = append(dst.Arena, byte(v&0xff))
 				case 'x':
 					if i+1 < len(raw) {
-						if h1, ok := fromHexDigit(raw[i+1]); ok {
+						if h1 := textscan.HexDigit(raw[i+1]); h1 <= 15 {
 							i++
 							v := h1
 							if i+1 < len(raw) {
-								if h2, ok := fromHexDigit(raw[i+1]); ok {
+								if h2 := textscan.HexDigit(raw[i+1]); h2 <= 15 {
 									i++
 									v = v*16 + h2
 								}
 							}
-							dst.Arena = append(dst.Arena, byte(v))
+							dst.Arena = append(dst.Arena, v)
 							continue
 						}
 					}
@@ -166,19 +168,6 @@ func DecodeCopyRow(line []byte, dst *CopyRowScratch) error {
 		start = end + 1
 	}
 	return nil
-}
-
-func fromHexDigit(b byte) (int, bool) {
-	switch {
-	case b >= '0' && b <= '9':
-		return int(b - '0'), true
-	case b >= 'a' && b <= 'f':
-		return int(b-'a') + 10, true
-	case b >= 'A' && b <= 'F':
-		return int(b-'A') + 10, true
-	default:
-		return 0, false
-	}
 }
 
 // AppendPGArrayToJSON converts a PostgreSQL text array literal (`{}`,
@@ -261,7 +250,7 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 			dst = append(dst, '"')
 			closed := false
 			for i < len(inner) {
-				if run := findJSONEscape(inner[i:]); run < 0 {
+				if run := textscan.FindJSONEscape(inner[i:]); run < 0 {
 					return dst[:start], fmt.Errorf("pgdump: unterminated quoted element in PostgreSQL array literal")
 				} else if run > 0 {
 					dst = append(dst, inner[i:i+run]...)
@@ -270,13 +259,13 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 				c := inner[i]
 				if c == '\\' && i+1 < len(inner) {
 					i++
-					dst = appendJSONEscapedByte(dst, inner[i])
+					dst = textscan.AppendJSONEscapedByte(dst, inner[i])
 					i++
 					continue
 				}
 				if c == '"' {
 					if i+1 < len(inner) && inner[i+1] == '"' {
-						dst = appendJSONEscapedByte(dst, '"')
+						dst = textscan.AppendJSONEscapedByte(dst, '"')
 						i += 2
 						continue
 					}
@@ -284,7 +273,7 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 					closed = true
 					break
 				}
-				dst = appendJSONEscapedByte(dst, c)
+				dst = textscan.AppendJSONEscapedByte(dst, c)
 				i++
 			}
 			if !closed {
@@ -331,7 +320,7 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 		dst = append(dst, '"')
 		for j := 0; j < len(rawElem); j++ {
 			if rawElem[j] != '\\' {
-				if run := findJSONEscape(rawElem[j:]); run < 0 {
+				if run := textscan.FindJSONEscape(rawElem[j:]); run < 0 {
 					dst = append(dst, rawElem[j:]...)
 					break
 				} else if run > 0 {
@@ -342,7 +331,7 @@ func AppendPGArrayToJSON(dst, src []byte) ([]byte, error) {
 			if rawElem[j] == '\\' && j+1 < len(rawElem) {
 				j++
 			}
-			dst = appendJSONEscapedByte(dst, rawElem[j])
+			dst = textscan.AppendJSONEscapedByte(dst, rawElem[j])
 		}
 		dst = append(dst, '"')
 	}
@@ -373,29 +362,4 @@ func consumeArrayComma(b []byte, i int, kind string) (int, error) {
 		return i, fmt.Errorf("pgdump: trailing comma in PostgreSQL array literal")
 	}
 	return i, nil
-}
-
-func appendJSONEscapedByte(dst []byte, c byte) []byte {
-	switch c {
-	case '"':
-		return append(dst, '\\', '"')
-	case '\\':
-		return append(dst, '\\', '\\')
-	case '\b':
-		return append(dst, '\\', 'b')
-	case '\f':
-		return append(dst, '\\', 'f')
-	case '\n':
-		return append(dst, '\\', 'n')
-	case '\r':
-		return append(dst, '\\', 'r')
-	case '\t':
-		return append(dst, '\\', 't')
-	default:
-		if c < 0x20 {
-			const hex = "0123456789abcdef"
-			return append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0x0f])
-		}
-		return append(dst, c)
-	}
 }

@@ -1,6 +1,10 @@
 package pginput
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
+)
 
 // Network checks PostgreSQL inet and cidr input. Short addresses are
 // zero-filled. Only cidr requires every bit outside the prefix to be zero.
@@ -68,11 +72,11 @@ func Network(text string, cidr bool, check func() error) (bool, error) {
 			return false, nil
 		}
 		for i := range digits {
-			d := hexValue[digits[i]]
-			if d == 0 {
+			d := textscan.HexDigit(digits[i])
+			if d > 15 {
 				return false, nil
 			}
-			raw[i/2] |= (d - 1) << (4 - 4*(i%2))
+			raw[i/2] |= d << (4 - 4*(i%2))
 		}
 	} else {
 		if !cidr {
@@ -205,11 +209,11 @@ func ipv6(s string, dst []byte, hasPrefix bool) bool {
 				hasDot = true
 				validHex = false
 			} else if validHex {
-				d := hexValue[c]
-				if d == 0 {
+				d := textscan.HexDigit(c)
+				if d > 15 {
 					validHex = false
 				} else {
-					word = word<<4 | uint16(d-1)
+					word = word<<4 | uint16(d)
 				}
 			}
 			i++

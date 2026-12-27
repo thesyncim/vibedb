@@ -17,7 +17,8 @@ func naiveAllBits01(s string) bool {
 
 func naiveAllHex(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if hexValue[s[i]] == 0 {
+		c := s[i]
+		if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f') {
 			return false
 		}
 	}

@@ -1,30 +1,15 @@
 //go:build go1.27 && !go1.28 && goexperiment.simd && amd64
 
-package sqlfunc
+package textscan
 
 import (
 	"math/bits"
 	"simd/archsimd"
 )
 
-var (
-	findJSONEscapeImpl   = findJSONEscapeScalar
-	findQuoteOrSlashImpl = findQuoteOrSlashScalar
-	findNonASCIIImpl     = findNonASCIIScalar
-)
-
-func init() {
-	if !archsimd.X86.AVX2() {
-		return
-	}
-	findJSONEscapeImpl = findJSONEscapeAVX2
-	findQuoteOrSlashImpl = findQuoteOrSlashAVX2
-	findNonASCIIImpl = findNonASCIIAVX2
-}
-
-func findJSONEscapeAVX2(b []byte) int {
+func FindJSONEscape(b []byte) int {
 	n := len(b)
-	if n < 32 {
+	if n < 32 || !archsimd.X86.AVX2() {
 		return findJSONEscapeScalar(b)
 	}
 	vCtrl := archsimd.BroadcastUint8x32(0x20)
@@ -47,23 +32,23 @@ func findJSONEscapeAVX2(b []byte) int {
 	return -1
 }
 
-func findQuoteOrSlashAVX2(b []byte) int {
+func FindEither(b []byte, first, second byte) int {
 	n := len(b)
-	if n < 32 {
-		return findQuoteOrSlashScalar(b)
+	if n < 32 || !archsimd.X86.AVX2() {
+		return FindEitherScalar(b, first, second)
 	}
-	vQuote := archsimd.BroadcastUint8x32('"')
-	vBack := archsimd.BroadcastUint8x32('\\')
+	vFirst := archsimd.BroadcastUint8x32(first)
+	vSecond := archsimd.BroadcastUint8x32(second)
 	i := 0
 	for n-i >= 32 {
 		v := archsimd.LoadUint8x32Array((*[32]uint8)(b[i:]))
-		if m := v.Equal(vQuote).Or(v.Equal(vBack)).ToBits(); m != 0 {
+		if m := v.Equal(vFirst).Or(v.Equal(vSecond)).ToBits(); m != 0 {
 			archsimd.ClearAVXUpperBits()
 			return i + bits.TrailingZeros32(m)
 		}
 		i += 32
 	}
-	if tail := findQuoteOrSlashScalar(b[i:]); tail >= 0 {
+	if tail := FindEitherScalar(b[i:], first, second); tail >= 0 {
 		archsimd.ClearAVXUpperBits()
 		return i + tail
 	}
@@ -71,9 +56,9 @@ func findQuoteOrSlashAVX2(b []byte) int {
 	return -1
 }
 
-func findNonASCIIAVX2(b []byte) int {
+func FindNonASCII(b []byte) int {
 	n := len(b)
-	if n < 32 {
+	if n < 32 || !archsimd.X86.AVX2() {
 		return findNonASCIIScalar(b)
 	}
 	vHigh := archsimd.BroadcastUint8x32(0x80)

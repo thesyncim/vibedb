@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 // appendArrayToString formats either a JSON array (`["a","b"]`) or a
@@ -238,7 +240,7 @@ func countJSONArray(s []byte, topLevelOnly bool, depth int) (int64, int, error) 
 func skipJSONString(s []byte, start int) (int, error) {
 	i := start + 1
 	for i < len(s) {
-		rel := findJSONEscape(s[i:])
+		rel := textscan.FindJSONEscape(s[i:])
 		if rel < 0 {
 			return 0, fmt.Errorf("%w: unterminated JSON string", ErrTypeMismatch)
 		}
@@ -260,7 +262,7 @@ func appendJSONStringUnescaped(dst, s []byte, start, startLen int) ([]byte, int,
 	i := start + 1
 	segStart := i
 	for i < len(s) {
-		rel := findJSONEscape(s[i:])
+		rel := textscan.FindJSONEscape(s[i:])
 		if rel < 0 {
 			return dst, 0, fmt.Errorf("%w: unterminated JSON string", ErrTypeMismatch)
 		}
@@ -305,14 +307,14 @@ func appendJSONStringUnescaped(dst, s []byte, start, startLen int) ([]byte, int,
 				if i+4 >= len(s) {
 					return dst, 0, fmt.Errorf("%w: truncated \\u escape in JSON string", ErrTypeMismatch)
 				}
-				r1, ok := parseHex4(s[i+1 : i+5])
-				if !ok {
+				r1 := textscan.Hex4(s[i+1], s[i+2], s[i+3], s[i+4])
+				if r1 < 0 {
 					return dst, 0, fmt.Errorf("%w: invalid \\u escape in JSON string", ErrTypeMismatch)
 				}
 				i += 5
 				r := rune(r1)
 				if utf16.IsSurrogate(r) && i+5 < len(s) && s[i] == '\\' && s[i+1] == 'u' {
-					if r2, ok2 := parseHex4(s[i+2 : i+6]); ok2 {
+					if r2 := textscan.Hex4(s[i+2], s[i+3], s[i+4], s[i+5]); r2 >= 0 {
 						r = utf16.DecodeRune(r, rune(r2))
 						i += 6
 					}
@@ -449,7 +451,7 @@ func walkPGArrayToString(dst, s, sep, nullStr []byte, hasNullStr bool, startLen 
 			segStart := i
 			closed := false
 			for i < len(s) {
-				rel := findQuoteOrSlash(s[i:])
+				rel := textscan.FindEither(s[i:], '"', '\\')
 				if rel < 0 {
 					return dst, 0, fmt.Errorf("%w: unterminated quoted element in PostgreSQL array", ErrTypeMismatch)
 				}
@@ -498,7 +500,7 @@ func walkPGArrayToString(dst, s, sep, nullStr []byte, hasNullStr bool, startLen 
 				return dst, 0, fmt.Errorf("%w: empty unquoted element in PostgreSQL array", ErrTypeMismatch)
 			}
 			var err error
-			if equalASCIIFoldBytes(elem, "NULL") {
+			if textscan.EqualFoldUpper(elem, "NULL") {
 				if hasNullStr {
 					dst, err = appendJoinedToken(dst, nullStr, sep, startLen, wrote)
 					if err != nil {
@@ -563,7 +565,7 @@ func countPGArray(s []byte, topLevelOnly bool, depth int) (int64, int, error) {
 			i++
 			closed := false
 			for i < len(s) {
-				rel := findQuoteOrSlash(s[i:])
+				rel := textscan.FindEither(s[i:], '"', '\\')
 				if rel < 0 {
 					return 0, 0, fmt.Errorf("%w: unterminated quoted element in PostgreSQL array", ErrTypeMismatch)
 				}
@@ -686,34 +688,17 @@ func appendArrayElemJSON(dst, elem, nullStr []byte, hasNullStr, first bool, star
 func appendJSONQuotedBytes(dst, src []byte, startLen int) ([]byte, error) {
 	dst = append(dst, '"')
 	segStart := 0
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if c >= 0x20 && c != '"' && c != '\\' {
-			continue
+	for segStart < len(src) {
+		run := textscan.FindJSONEscape(src[segStart:])
+		if run < 0 {
+			break
 		}
-		if len(dst)-startLen+(i-segStart)+6 > MaxOutputBytes {
+		i := segStart + run
+		if len(dst)-startLen+run+6 > MaxOutputBytes {
 			return dst, ErrOutputLimit
 		}
 		dst = append(dst, src[segStart:i]...)
-		switch c {
-		case '"':
-			dst = append(dst, '\\', '"')
-		case '\\':
-			dst = append(dst, '\\', '\\')
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		default:
-			const hex = "0123456789abcdef"
-			dst = append(dst, '\\', 'u', '0', '0', hex[c>>4], hex[c&0x0f])
-		}
+		dst = textscan.AppendJSONEscapedByte(dst, src[i])
 		segStart = i + 1
 	}
 	if len(dst)-startLen+(len(src)-segStart)+2 > MaxOutputBytes {
@@ -725,7 +710,7 @@ func appendJSONQuotedBytes(dst, src []byte, startLen int) ([]byte, error) {
 }
 
 func skipASCIISpace(b []byte, i int) int {
-	for i < len(b) && isASCIISpace(b[i]) {
+	for i < len(b) && textscan.IsSpace(b[i]) {
 		i++
 	}
 	return i
@@ -733,57 +718,14 @@ func skipASCIISpace(b []byte, i int) int {
 
 func trimASCIISpace(b []byte) []byte {
 	start := 0
-	for start < len(b) && isASCIISpace(b[start]) {
+	for start < len(b) && textscan.IsSpace(b[start]) {
 		start++
 	}
 	end := len(b)
-	for end > start && isASCIISpace(b[end-1]) {
+	for end > start && textscan.IsSpace(b[end-1]) {
 		end--
 	}
 	return b[start:end]
-}
-
-func isASCIISpace(c byte) bool {
-	return c <= ' ' && (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f')
-}
-
-func equalASCIIFoldBytes(b []byte, asciiUpper string) bool {
-	if len(b) != len(asciiUpper) {
-		return false
-	}
-	for i := 0; i < len(b); i++ {
-		c := b[i]
-		if c >= 'a' && c <= 'z' {
-			c -= 'a' - 'A'
-		}
-		if c != asciiUpper[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func parseHex4(b []byte) (uint16, bool) {
-	if len(b) != 4 {
-		return 0, false
-	}
-	var v uint16
-	for i := 0; i < 4; i++ {
-		c := b[i]
-		var d uint16
-		switch {
-		case c >= '0' && c <= '9':
-			d = uint16(c - '0')
-		case c >= 'a' && c <= 'f':
-			d = uint16(c - 'a' + 10)
-		case c >= 'A' && c <= 'F':
-			d = uint16(c - 'A' + 10)
-		default:
-			return 0, false
-		}
-		v = (v << 4) | d
-	}
-	return v, true
 }
 
 // arraySubscriptBuiltinName is the internal call name the parser gives an
@@ -880,7 +822,7 @@ func appendArrayElementText(dst, elem []byte, isJSON bool) ([]byte, bool, error)
 			dst = append(dst, elem[j])
 		}
 	default:
-		if (isJSON && string(elem) == "null") || (!isJSON && equalASCIIFoldBytes(elem, "NULL")) {
+		if (isJSON && string(elem) == "null") || (!isJSON && textscan.EqualFoldUpper(elem, "NULL")) {
 			return dst, false, nil
 		}
 		dst = append(dst, elem...)

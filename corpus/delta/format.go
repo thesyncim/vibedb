@@ -462,31 +462,6 @@ func validateHeaderFields(h Header, maxBytes uint64) error {
 	return nil
 }
 
-func isAllZero(b []byte) bool {
-	i := 0
-	n := len(b)
-	for ; i+32 <= n; i += 32 {
-		w := (*[32]byte)(b[i : i+32])
-		if binary.LittleEndian.Uint64(w[0:8])|
-			binary.LittleEndian.Uint64(w[8:16])|
-			binary.LittleEndian.Uint64(w[16:24])|
-			binary.LittleEndian.Uint64(w[24:32]) != 0 {
-			return false
-		}
-	}
-	for ; i+8 <= n; i += 8 {
-		if binary.LittleEndian.Uint64(b[i:i+8]) != 0 {
-			return false
-		}
-	}
-	for ; i < n; i++ {
-		if b[i] != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func isFiniteFloat32(v float32) bool {
 	return (math.Float32bits(v) & 0x7f800000) != 0x7f800000
 }
@@ -525,42 +500,6 @@ func encodeDeltaDocRaw(dst []byte, d DeltaDoc) {
 	binary.LittleEndian.PutUint32(dst[36:40], 0)
 }
 
-// compareBytesString compares b and s lexicographically with zero allocations
-// using 8-byte big-endian word comparisons (SWAR).
-func compareBytesString(b []byte, s string) int {
-	n := len(b)
-	if len(s) < n {
-		n = len(s)
-	}
-	i := 0
-	for ; i+8 <= n; i += 8 {
-		wb := binary.BigEndian.Uint64(b[i : i+8])
-		ws := uint64(s[i])<<56 | uint64(s[i+1])<<48 | uint64(s[i+2])<<40 | uint64(s[i+3])<<32 |
-			uint64(s[i+4])<<24 | uint64(s[i+5])<<16 | uint64(s[i+6])<<8 | uint64(s[i+7])
-		if wb != ws {
-			if wb < ws {
-				return -1
-			}
-			return 1
-		}
-	}
-	for ; i < n; i++ {
-		if b[i] != s[i] {
-			if b[i] < s[i] {
-				return -1
-			}
-			return 1
-		}
-	}
-	if len(b) < len(s) {
-		return -1
-	}
-	if len(b) > len(s) {
-		return 1
-	}
-	return 0
-}
-
 // decodeCanonicalUvarint decodes one canonical unsigned varint from b.
 // Rejects truncated varints, >64-bit overflows, and non-canonical overlong
 // encodings (trailing 0x00 byte when len > 1). Zero allocations.
@@ -573,17 +512,4 @@ func decodeCanonicalUvarint(b []byte) (uint64, int, bool) {
 		return 0, 0, false
 	}
 	return v, n, true
-}
-
-// checkedMulAdd64 computes base + a*b in uint64, reporting false on overflow.
-func checkedMulAdd64(base, a, b uint64) (uint64, bool) {
-	hi, prod := bits.Mul64(a, b)
-	if hi != 0 {
-		return 0, false
-	}
-	sum, carry := bits.Add64(base, prod, 0)
-	if carry != 0 {
-		return 0, false
-	}
-	return sum, true
 }

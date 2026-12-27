@@ -3,6 +3,8 @@ package pgdump
 import (
 	"math/rand/v2"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 func naiveTabOrSlash(b []byte) (int, bool) {
@@ -61,13 +63,13 @@ func TestSIMDScanMatchesNaive(t *testing.T) {
 				if gotI != wantI || gotS != wantS {
 					t.Fatalf("findTabOrSlash len=%d pos=%d b=0x%02x: got (%d,%t) want (%d,%t)", length, pos, b, gotI, gotS, wantI, wantS)
 				}
-				if got := findJSONEscape(s); got != naiveJSONEscape(s) {
+				if got := textscan.FindJSONEscape(s); got != naiveJSONEscape(s) {
 					t.Fatalf("findJSONEscape len=%d pos=%d b=0x%02x: got %d want %d", length, pos, b, got, naiveJSONEscape(s))
 				}
-				if got := findQuoteOrSlash(s); got != naiveQuoteOrSlash(s) {
+				if got := textscan.FindEither(s, '\'', '\\'); got != naiveQuoteOrSlash(s) {
 					t.Fatalf("findQuoteOrSlash len=%d pos=%d b=0x%02x: got %d want %d", length, pos, b, got, naiveQuoteOrSlash(s))
 				}
-				if got := findCommentSpecial(s); got != naiveCommentSpecial(s) {
+				if got := textscan.FindEither(s, '/', '*'); got != naiveCommentSpecial(s) {
 					t.Fatalf("findCommentSpecial len=%d pos=%d b=0x%02x: got %d want %d", length, pos, b, got, naiveCommentSpecial(s))
 				}
 				if got := findSQLNormalSpecial(s); got != findSQLNormalSpecialScalar(s) {
@@ -91,13 +93,13 @@ func TestSIMDScanMatchesNaive(t *testing.T) {
 		if gotI != wantI || gotS != wantS {
 			t.Fatalf("rand findTabOrSlash: got (%d,%t) want (%d,%t)", gotI, gotS, wantI, wantS)
 		}
-		if got := findJSONEscape(rb); got != naiveJSONEscape(rb) {
+		if got := textscan.FindJSONEscape(rb); got != naiveJSONEscape(rb) {
 			t.Fatalf("rand findJSONEscape: got %d want %d", got, naiveJSONEscape(rb))
 		}
-		if got := findQuoteOrSlash(rb); got != naiveQuoteOrSlash(rb) {
+		if got := textscan.FindEither(rb, '\'', '\\'); got != naiveQuoteOrSlash(rb) {
 			t.Fatalf("rand findQuoteOrSlash: got %d want %d", got, naiveQuoteOrSlash(rb))
 		}
-		if got := findCommentSpecial(rb); got != naiveCommentSpecial(rb) {
+		if got := textscan.FindEither(rb, '/', '*'); got != naiveCommentSpecial(rb) {
 			t.Fatalf("rand findCommentSpecial: got %d want %d", got, naiveCommentSpecial(rb))
 		}
 		if got := findSQLNormalSpecial(rb); got != findSQLNormalSpecialScalar(rb) {

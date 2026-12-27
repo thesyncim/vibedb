@@ -6,18 +6,18 @@ import (
 	"math/bits"
 	"simd/archsimd"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 var (
 	allBits01Impl               = allBits01Scalar
 	allHexASCIIImpl             = allHexASCIIScalar
-	findQuoteOrSlashImpl        = findQuoteOrSlashScalar
 	findJSONBOutsideSpecialImpl = findJSONBOutsideSpecialScalar
 )
 
 func allBits01(s string) bool              { return allBits01Impl(s) }
 func allHexASCII(s string) bool            { return allHexASCIIImpl(s) }
-func findQuoteOrSlash(s string) int        { return findQuoteOrSlashImpl(s) }
 func findJSONBOutsideSpecial(s string) int { return findJSONBOutsideSpecialImpl(s) }
 
 func init() {
@@ -26,7 +26,6 @@ func init() {
 	}
 	allBits01Impl = allBits01AVX2
 	allHexASCIIImpl = allHexASCIIAVX2
-	findQuoteOrSlashImpl = findQuoteOrSlashAVX2
 	findJSONBOutsideSpecialImpl = findJSONBOutsideSpecialAVX2
 }
 
@@ -76,10 +75,12 @@ func allHexASCIIAVX2(s string) bool {
 	return allHexASCIIScalar(s[i:])
 }
 
-func findQuoteOrSlashAVX2(s string) int {
+// Keep the vector loads on the string. Converting to []byte for a SIMD
+// array load copies the whole input, even when the slice does not escape.
+func findQuoteOrSlash(s string) int {
 	n := len(s)
-	if n < 32 {
-		return findQuoteOrSlashScalar(s)
+	if n < 32 || !archsimd.X86.AVX2() {
+		return textscan.FindEitherScalar([]byte(s), '"', '\\')
 	}
 	vQuote := archsimd.BroadcastUint8x32('"')
 	vSlash := archsimd.BroadcastUint8x32('\\')
@@ -92,7 +93,7 @@ func findQuoteOrSlashAVX2(s string) int {
 		}
 		i += 32
 	}
-	if tail := findQuoteOrSlashScalar(s[i:]); tail >= 0 {
+	if tail := textscan.FindEitherScalar([]byte(s[i:]), '"', '\\'); tail >= 0 {
 		archsimd.ClearAVXUpperBits()
 		return i + tail
 	}

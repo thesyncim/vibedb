@@ -4,17 +4,10 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
-const (
-	swarOnes  uint64 = 0x0101010101010101
-	swarHighs uint64 = 0x8080808080808080
-)
-
-func swarHasByte(w, pattern uint64) uint64 {
-	x := w ^ pattern
-	return (x - swarOnes) &^ x & swarHighs
-}
+const swarHighs uint64 = 0x8080808080808080
 
 func loadU32LE(s string, i int) uint32 {
 	w := s[i : i+4]
@@ -100,56 +93,11 @@ func allHexASCIIScalar(s string) bool {
 		i += 8
 	}
 	for ; i < n; i++ {
-		if hexValue[s[i]] == 0 {
+		if textscan.HexDigit(s[i]) > 15 {
 			return false
 		}
 	}
 	return true
-}
-
-func findQuoteOrSlashScalar(s string) int {
-	n := len(s)
-	i := 0
-	const (
-		quotes  uint64 = 0x2222222222222222
-		slashes uint64 = 0x5c5c5c5c5c5c5c5c
-	)
-	for n-i >= 32 {
-		w0 := loadU64LE(s, i)
-		w1 := loadU64LE(s, i+8)
-		w2 := loadU64LE(s, i+16)
-		w3 := loadU64LE(s, i+24)
-		m0 := swarHasByte(w0, quotes) | swarHasByte(w0, slashes)
-		m1 := swarHasByte(w1, quotes) | swarHasByte(w1, slashes)
-		m2 := swarHasByte(w2, quotes) | swarHasByte(w2, slashes)
-		m3 := swarHasByte(w3, quotes) | swarHasByte(w3, slashes)
-		if m0|m1|m2|m3 != 0 {
-			if m0 != 0 {
-				return i + (bits.TrailingZeros64(m0) >> 3)
-			}
-			if m1 != 0 {
-				return i + 8 + (bits.TrailingZeros64(m1) >> 3)
-			}
-			if m2 != 0 {
-				return i + 16 + (bits.TrailingZeros64(m2) >> 3)
-			}
-			return i + 24 + (bits.TrailingZeros64(m3) >> 3)
-		}
-		i += 32
-	}
-	for n-i >= 8 {
-		w := loadU64LE(s, i)
-		if m := swarHasByte(w, quotes) | swarHasByte(w, slashes); m != 0 {
-			return i + (bits.TrailingZeros64(m) >> 3)
-		}
-		i += 8
-	}
-	for ; i < n; i++ {
-		if c := s[i]; c == '"' || c == '\\' {
-			return i
-		}
-	}
-	return -1
 }
 
 func findJSONBOutsideSpecialScalar(s string) int {
@@ -164,10 +112,10 @@ func findJSONBOutsideSpecialScalar(s string) int {
 		w1 := loadU64LE(s, i+8)
 		w2 := loadU64LE(s, i+16)
 		w3 := loadU64LE(s, i+24)
-		m0 := swarHasByte(w0, quotes) | swarHasByte(w0, dashes) | swarDigitMask(w0)
-		m1 := swarHasByte(w1, quotes) | swarHasByte(w1, dashes) | swarDigitMask(w1)
-		m2 := swarHasByte(w2, quotes) | swarHasByte(w2, dashes) | swarDigitMask(w2)
-		m3 := swarHasByte(w3, quotes) | swarHasByte(w3, dashes) | swarDigitMask(w3)
+		m0 := textscan.HasByteMask(w0, quotes) | textscan.HasByteMask(w0, dashes) | swarDigitMask(w0)
+		m1 := textscan.HasByteMask(w1, quotes) | textscan.HasByteMask(w1, dashes) | swarDigitMask(w1)
+		m2 := textscan.HasByteMask(w2, quotes) | textscan.HasByteMask(w2, dashes) | swarDigitMask(w2)
+		m3 := textscan.HasByteMask(w3, quotes) | textscan.HasByteMask(w3, dashes) | swarDigitMask(w3)
 		if m0|m1|m2|m3 != 0 {
 			if m0 != 0 {
 				return i + (bits.TrailingZeros64(m0) >> 3)
@@ -184,7 +132,7 @@ func findJSONBOutsideSpecialScalar(s string) int {
 	}
 	for n-i >= 8 {
 		w := loadU64LE(s, i)
-		if m := swarHasByte(w, quotes) | swarHasByte(w, dashes) | swarDigitMask(w); m != 0 {
+		if m := textscan.HasByteMask(w, quotes) | textscan.HasByteMask(w, dashes) | swarDigitMask(w); m != 0 {
 			return i + (bits.TrailingZeros64(m) >> 3)
 		}
 		i += 8

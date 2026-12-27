@@ -60,7 +60,7 @@ func openMmapNoFollow(path string) (*storeio.MmapRegion, func() error, error) {
 	}
 	n, err := storeio.CheckMmapSize(uint64(st.Size))
 	if err != nil {
-		return nil, nil, mapStoreIOErr(err)
+		return nil, nil, storeErrors.MapStoreIOErr(err)
 	}
 	mapped, err := unix.Mmap(fd, 0, n, unix.PROT_READ, unix.MAP_SHARED)
 	if err != nil {
@@ -73,7 +73,7 @@ func openMmapNoFollow(path string) (*storeio.MmapRegion, func() error, error) {
 		if unix.Munmap(mapped) == nil {
 			memlife.RecordFree(memlife.TagStoreIOArena, trackID, uint64(cap(mapped)))
 		}
-		return nil, nil, mapStoreIOErr(err)
+		return nil, nil, storeErrors.MapStoreIOErr(err)
 	}
 	var unmapped atomic.Bool
 	unmap := func() error {
@@ -101,6 +101,9 @@ func madviseRandom(data []byte) {
 		_ = unix.Madvise(data, unix.MADV_RANDOM)
 	}
 }
+
+// Tests replace syncDirFunc to exercise ErrDurabilityUnknown.
+var syncDirFunc = syncDir
 
 // syncDir fsyncs the parent directory dir so newly linked sidecars and orphan
 // sweeps are durable across power loss. Intentionally omits O_NOFOLLOW so

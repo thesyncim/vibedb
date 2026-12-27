@@ -3,29 +3,18 @@
 package pginput
 
 import (
-	"math/bits"
 	"simd/archsimd"
 	"unsafe"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 func allBits01(s string) bool              { return allBits01NEON(s) }
 func allHexASCII(s string) bool            { return allHexASCIINEON(s) }
-func findQuoteOrSlash(s string) int        { return findQuoteOrSlashNEON(s) }
 func findJSONBOutsideSpecial(s string) int { return findJSONBOutsideSpecialNEON(s) }
 
 func strPtr16(s string, i int) *[16]uint8 {
 	return (*[16]uint8)(unsafe.Add(unsafe.Pointer(unsafe.StringData(s)), i))
-}
-
-func maskFirstByte(m archsimd.Mask8x16) int {
-	w := m.ToInt8x16().ToBits().ReshapeToUint64s()
-	if lo := w.GetElem(0); lo != 0 {
-		return bits.TrailingZeros64(lo) >> 3
-	}
-	if hi := w.GetElem(1); hi != 0 {
-		return 8 + (bits.TrailingZeros64(hi) >> 3)
-	}
-	return -1
 }
 
 func allBits01NEON(s string) bool {
@@ -93,10 +82,12 @@ func allHexASCIINEON(s string) bool {
 	return allHexASCIIScalar(s[i:])
 }
 
-func findQuoteOrSlashNEON(s string) int {
+// Keep the vector loads on the string. Converting to []byte for a SIMD
+// array load copies the whole input, even when the slice does not escape.
+func findQuoteOrSlash(s string) int {
 	n := len(s)
 	if n < 16 {
-		return findQuoteOrSlashScalar(s)
+		return textscan.FindEitherScalar([]byte(s), '"', '\\')
 	}
 	vQuote := archsimd.BroadcastUint8x16('"')
 	vSlash := archsimd.BroadcastUint8x16('\\')
@@ -112,28 +103,28 @@ func findQuoteOrSlashNEON(s string) int {
 		m3 := v3.Equal(vQuote).Or(v3.Equal(vSlash))
 		w := m0.Or(m1).Or(m2).Or(m3).ToInt8x16().ToBits().ReshapeToUint64s()
 		if w.GetElem(0)|w.GetElem(1) != 0 {
-			if p := maskFirstByte(m0); p >= 0 {
+			if p := textscan.MaskFirstByte(m0); p >= 0 {
 				return i + p
 			}
-			if p := maskFirstByte(m1); p >= 0 {
+			if p := textscan.MaskFirstByte(m1); p >= 0 {
 				return i + 16 + p
 			}
-			if p := maskFirstByte(m2); p >= 0 {
+			if p := textscan.MaskFirstByte(m2); p >= 0 {
 				return i + 32 + p
 			}
-			return i + 48 + maskFirstByte(m3)
+			return i + 48 + textscan.MaskFirstByte(m3)
 		}
 		i += 64
 	}
 	for n-i >= 16 {
 		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
 		m := v.Equal(vQuote).Or(v.Equal(vSlash))
-		if p := maskFirstByte(m); p >= 0 {
+		if p := textscan.MaskFirstByte(m); p >= 0 {
 			return i + p
 		}
 		i += 16
 	}
-	if tail := findQuoteOrSlashScalar(s[i:]); tail >= 0 {
+	if tail := textscan.FindEitherScalar([]byte(s[i:]), '"', '\\'); tail >= 0 {
 		return i + tail
 	}
 	return -1
@@ -160,23 +151,23 @@ func findJSONBOutsideSpecialNEON(s string) int {
 		m3 := v3.Equal(vQuote).Or(v3.Equal(vDash)).Or(v3.Sub(vZero).Less(vTen))
 		w := m0.Or(m1).Or(m2).Or(m3).ToInt8x16().ToBits().ReshapeToUint64s()
 		if w.GetElem(0)|w.GetElem(1) != 0 {
-			if p := maskFirstByte(m0); p >= 0 {
+			if p := textscan.MaskFirstByte(m0); p >= 0 {
 				return i + p
 			}
-			if p := maskFirstByte(m1); p >= 0 {
+			if p := textscan.MaskFirstByte(m1); p >= 0 {
 				return i + 16 + p
 			}
-			if p := maskFirstByte(m2); p >= 0 {
+			if p := textscan.MaskFirstByte(m2); p >= 0 {
 				return i + 32 + p
 			}
-			return i + 48 + maskFirstByte(m3)
+			return i + 48 + textscan.MaskFirstByte(m3)
 		}
 		i += 64
 	}
 	for n-i >= 16 {
 		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
 		m := v.Equal(vQuote).Or(v.Equal(vDash)).Or(v.Sub(vZero).Less(vTen))
-		if p := maskFirstByte(m); p >= 0 {
+		if p := textscan.MaskFirstByte(m); p >= 0 {
 			return i + p
 		}
 		i += 16

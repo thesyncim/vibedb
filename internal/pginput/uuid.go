@@ -1,6 +1,10 @@
 package pginput
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
+)
 
 // UUID accepts PostgreSQL's 32 hex digits, optional surrounding braces and
 // optional hyphens between any two groups of four digits.
@@ -8,22 +12,22 @@ func UUID(text string, out *[16]byte) bool {
 	if len(text) == 36 && text[8] == '-' && text[13] == '-' && text[18] == '-' && text[23] == '-' {
 		_ = text[35]
 		_ = out[15]
-		d0, d1 := hexValue[text[0]]-1, hexValue[text[1]]-1
-		d2, d3 := hexValue[text[2]]-1, hexValue[text[3]]-1
-		d4, d5 := hexValue[text[4]]-1, hexValue[text[5]]-1
-		d6, d7 := hexValue[text[6]]-1, hexValue[text[7]]-1
-		d8, d9 := hexValue[text[9]]-1, hexValue[text[10]]-1
-		d10, d11 := hexValue[text[11]]-1, hexValue[text[12]]-1
-		d12, d13 := hexValue[text[14]]-1, hexValue[text[15]]-1
-		d14, d15 := hexValue[text[16]]-1, hexValue[text[17]]-1
-		d16, d17 := hexValue[text[19]]-1, hexValue[text[20]]-1
-		d18, d19 := hexValue[text[21]]-1, hexValue[text[22]]-1
-		d20, d21 := hexValue[text[24]]-1, hexValue[text[25]]-1
-		d22, d23 := hexValue[text[26]]-1, hexValue[text[27]]-1
-		d24, d25 := hexValue[text[28]]-1, hexValue[text[29]]-1
-		d26, d27 := hexValue[text[30]]-1, hexValue[text[31]]-1
-		d28, d29 := hexValue[text[32]]-1, hexValue[text[33]]-1
-		d30, d31 := hexValue[text[34]]-1, hexValue[text[35]]-1
+		d0, d1 := textscan.HexDigit(text[0]), textscan.HexDigit(text[1])
+		d2, d3 := textscan.HexDigit(text[2]), textscan.HexDigit(text[3])
+		d4, d5 := textscan.HexDigit(text[4]), textscan.HexDigit(text[5])
+		d6, d7 := textscan.HexDigit(text[6]), textscan.HexDigit(text[7])
+		d8, d9 := textscan.HexDigit(text[9]), textscan.HexDigit(text[10])
+		d10, d11 := textscan.HexDigit(text[11]), textscan.HexDigit(text[12])
+		d12, d13 := textscan.HexDigit(text[14]), textscan.HexDigit(text[15])
+		d14, d15 := textscan.HexDigit(text[16]), textscan.HexDigit(text[17])
+		d16, d17 := textscan.HexDigit(text[19]), textscan.HexDigit(text[20])
+		d18, d19 := textscan.HexDigit(text[21]), textscan.HexDigit(text[22])
+		d20, d21 := textscan.HexDigit(text[24]), textscan.HexDigit(text[25])
+		d22, d23 := textscan.HexDigit(text[26]), textscan.HexDigit(text[27])
+		d24, d25 := textscan.HexDigit(text[28]), textscan.HexDigit(text[29])
+		d26, d27 := textscan.HexDigit(text[30]), textscan.HexDigit(text[31])
+		d28, d29 := textscan.HexDigit(text[32]), textscan.HexDigit(text[33])
+		d30, d31 := textscan.HexDigit(text[34]), textscan.HexDigit(text[35])
 		if (d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7 | d8 | d9 | d10 | d11 | d12 | d13 | d14 | d15 |
 			d16 | d17 | d18 | d19 | d20 | d21 | d22 | d23 | d24 | d25 | d26 | d27 | d28 | d29 | d30 | d31) > 15 {
 			return false
@@ -41,22 +45,22 @@ func UUID(text string, out *[16]byte) bool {
 	if len(text) == 32 {
 		_ = text[31]
 		_ = out[15]
-		d0, d1 := hexValue[text[0]]-1, hexValue[text[1]]-1
-		d2, d3 := hexValue[text[2]]-1, hexValue[text[3]]-1
-		d4, d5 := hexValue[text[4]]-1, hexValue[text[5]]-1
-		d6, d7 := hexValue[text[6]]-1, hexValue[text[7]]-1
-		d8, d9 := hexValue[text[8]]-1, hexValue[text[9]]-1
-		d10, d11 := hexValue[text[10]]-1, hexValue[text[11]]-1
-		d12, d13 := hexValue[text[12]]-1, hexValue[text[13]]-1
-		d14, d15 := hexValue[text[14]]-1, hexValue[text[15]]-1
-		d16, d17 := hexValue[text[16]]-1, hexValue[text[17]]-1
-		d18, d19 := hexValue[text[18]]-1, hexValue[text[19]]-1
-		d20, d21 := hexValue[text[20]]-1, hexValue[text[21]]-1
-		d22, d23 := hexValue[text[22]]-1, hexValue[text[23]]-1
-		d24, d25 := hexValue[text[24]]-1, hexValue[text[25]]-1
-		d26, d27 := hexValue[text[26]]-1, hexValue[text[27]]-1
-		d28, d29 := hexValue[text[28]]-1, hexValue[text[29]]-1
-		d30, d31 := hexValue[text[30]]-1, hexValue[text[31]]-1
+		d0, d1 := textscan.HexDigit(text[0]), textscan.HexDigit(text[1])
+		d2, d3 := textscan.HexDigit(text[2]), textscan.HexDigit(text[3])
+		d4, d5 := textscan.HexDigit(text[4]), textscan.HexDigit(text[5])
+		d6, d7 := textscan.HexDigit(text[6]), textscan.HexDigit(text[7])
+		d8, d9 := textscan.HexDigit(text[8]), textscan.HexDigit(text[9])
+		d10, d11 := textscan.HexDigit(text[10]), textscan.HexDigit(text[11])
+		d12, d13 := textscan.HexDigit(text[12]), textscan.HexDigit(text[13])
+		d14, d15 := textscan.HexDigit(text[14]), textscan.HexDigit(text[15])
+		d16, d17 := textscan.HexDigit(text[16]), textscan.HexDigit(text[17])
+		d18, d19 := textscan.HexDigit(text[18]), textscan.HexDigit(text[19])
+		d20, d21 := textscan.HexDigit(text[20]), textscan.HexDigit(text[21])
+		d22, d23 := textscan.HexDigit(text[22]), textscan.HexDigit(text[23])
+		d24, d25 := textscan.HexDigit(text[24]), textscan.HexDigit(text[25])
+		d26, d27 := textscan.HexDigit(text[26]), textscan.HexDigit(text[27])
+		d28, d29 := textscan.HexDigit(text[28]), textscan.HexDigit(text[29])
+		d30, d31 := textscan.HexDigit(text[30]), textscan.HexDigit(text[31])
 		if (d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7 | d8 | d9 | d10 | d11 | d12 | d13 | d14 | d15 |
 			d16 | d17 | d18 | d19 | d20 | d21 | d22 | d23 | d24 | d25 | d26 | d27 | d28 | d29 | d30 | d31) > 15 {
 			return false
@@ -81,7 +85,7 @@ func UUID(text string, out *[16]byte) bool {
 		if len(text) < 4 {
 			return false
 		}
-		a, b, c, d := hexValue[text[0]]-1, hexValue[text[1]]-1, hexValue[text[2]]-1, hexValue[text[3]]-1
+		a, b, c, d := textscan.HexDigit(text[0]), textscan.HexDigit(text[1]), textscan.HexDigit(text[2]), textscan.HexDigit(text[3])
 		if a|b|c|d > 15 {
 			return false
 		}
@@ -93,13 +97,6 @@ func UUID(text string, out *[16]byte) bool {
 		}
 	}
 	return len(text) == 0
-}
-
-// Store digit + 1 so the zero value denotes an invalid byte.
-var hexValue = [256]byte{
-	'0': 1, '1': 2, '2': 3, '3': 4, '4': 5, '5': 6, '6': 7, '7': 8, '8': 9, '9': 10,
-	'a': 11, 'b': 12, 'c': 13, 'd': 14, 'e': 15, 'f': 16,
-	'A': 11, 'B': 12, 'C': 13, 'D': 14, 'E': 15, 'F': 16,
 }
 
 // AppendUUID appends u in PostgreSQL's output form: lowercase, hyphenated

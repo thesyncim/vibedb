@@ -9,7 +9,11 @@
 // allocations per call.
 package recfile
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
+)
 
 // Sentinel errors returned by VREC0001 encoding, writing, opening, validation,
 // and read operations.
@@ -58,3 +62,8 @@ var (
 	// finalized or aborted.
 	ErrWriterClosed = errors.New("recfile: writer is closed")
 )
+
+var storeErrors = corpusio.StoreErrors{
+	TooLarge: ErrTooLarge, Closed: ErrClosed, Fault: ErrFault, Corrupt: ErrCorrupt,
+	WrapMapped: true,
+}

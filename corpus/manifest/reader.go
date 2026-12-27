@@ -125,12 +125,7 @@ func OpenReader(dir string, opts ...OpenOption) (*Reader, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("%w: empty directory path", ErrInvalidConfig)
 	}
-	cfg := defaultOpenConfig()
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
+	cfg := resolveOpenConfig(opts)
 	if cfg.maxManifestBytes <= 0 || cfg.maxManifestBytes > MaxAllowedManifestBytes {
 		return nil, fmt.Errorf("%w: maxManifestBytes must be in [1, %d], got %d",
 			ErrInvalidConfig, MaxAllowedManifestBytes, cfg.maxManifestBytes)

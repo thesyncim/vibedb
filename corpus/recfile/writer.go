@@ -9,9 +9,9 @@ import (
 	"math/bits"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/cespare/xxhash/v2"
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 )
 
 const writerIOBufSize = 256 << 10
@@ -308,7 +308,7 @@ func (w *Writer) Finalize() error {
 	}
 	w.tmpPath = ""
 
-	if err := syncDir(filepath.Dir(w.path)); err != nil {
+	if err := corpusio.SyncDir(filepath.Dir(w.path)); err != nil {
 		return fmt.Errorf("recfile: renamed to %q, but fsync parent directory failed: %w", w.path, err)
 	}
 	return nil
@@ -339,20 +339,4 @@ func (w *Writer) Abort() error {
 // partial output; call Finalize explicitly to commit the file.
 func (w *Writer) Close() error {
 	return w.Abort()
-}
-
-func syncDir(dir string) error {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	syncErr := d.Sync()
-	closeErr := d.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
 }

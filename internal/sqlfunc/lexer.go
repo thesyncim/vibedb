@@ -4,7 +4,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 // ---------------------------------------------------------------------------
@@ -58,11 +59,11 @@ const (
 
 type token struct {
 	kind     tokKind
+	quoted   bool
 	lit      string // unquoted/unescaped value
 	raw      string // original source text
 	start    int
 	end      int
-	quoted   bool
 	paramIdx int
 }
 
@@ -219,10 +220,10 @@ func (l *lexer) scan() (token, error) {
 			l.pos = tagEnd + closeRel + len(tag)
 			return token{kind: tokString, lit: body, raw: l.src[start:l.pos], start: start, end: l.pos}, nil
 		}
-		if l.pos+1 < n && l.src[l.pos+1] >= '0' && l.src[l.pos+1] <= '9' {
+		if l.pos+1 < n && textscan.IsDigit(l.src[l.pos+1]) {
 			l.pos++
 			numStart := l.pos
-			for l.pos < n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+			for l.pos < n && textscan.IsDigit(l.src[l.pos]) {
 				l.pos++
 			}
 			idx, err := strconv.Atoi(l.src[numStart:l.pos])
@@ -235,19 +236,19 @@ func (l *lexer) scan() (token, error) {
 	}
 
 	// Numbers (note: do NOT consume '..' in FOR i IN 1..10 as a float dot!)
-	if (c >= '0' && c <= '9') || (c == '.' && l.pos+1 < n && l.src[l.pos+1] >= '0' && l.src[l.pos+1] <= '9') {
+	if textscan.IsDigit(c) || (c == '.' && l.pos+1 < n && textscan.IsDigit(l.src[l.pos+1])) {
 		isFloat := false
 		if c == '.' {
 			isFloat = true
 			l.pos++
 		}
-		for l.pos < n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+		for l.pos < n && textscan.IsDigit(l.src[l.pos]) {
 			l.pos++
 		}
 		if !isFloat && l.pos < n && l.src[l.pos] == '.' && !(l.pos+1 < n && l.src[l.pos+1] == '.') {
 			isFloat = true
 			l.pos++
-			for l.pos < n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+			for l.pos < n && textscan.IsDigit(l.src[l.pos]) {
 				l.pos++
 			}
 		}
@@ -258,7 +259,7 @@ func (l *lexer) scan() (token, error) {
 				l.pos++
 			}
 			expDigits := 0
-			for l.pos < n && l.src[l.pos] >= '0' && l.src[l.pos] <= '9' {
+			for l.pos < n && textscan.IsDigit(l.src[l.pos]) {
 				l.pos++
 				expDigits++
 			}
@@ -439,8 +440,9 @@ func (l *lexer) scanSingleQuotedString(cEscapes bool) (string, error) {
 				b.WriteByte(esc)
 			case 'x':
 				if l.pos+2 <= n {
-					if v, err := strconv.ParseUint(l.src[l.pos:l.pos+2], 16, 8); err == nil {
-						b.WriteByte(byte(v))
+					hi, lo := textscan.HexDigit(l.src[l.pos]), textscan.HexDigit(l.src[l.pos+1])
+					if hi|lo <= 15 {
+						b.WriteByte(hi<<4 | lo)
 						l.pos += 2
 						continue
 					}
@@ -448,10 +450,9 @@ func (l *lexer) scanSingleQuotedString(cEscapes bool) (string, error) {
 				return "", fmt.Errorf("%w: invalid \\x escape in string literal", ErrCompile)
 			case 'u':
 				if l.pos+4 <= n {
-					if v, err := strconv.ParseUint(l.src[l.pos:l.pos+4], 16, 32); err == nil {
-						var tmp [4]byte
-						w := utf8.EncodeRune(tmp[:], rune(v))
-						b.Write(tmp[:w])
+					d := l.src[l.pos : l.pos+4]
+					if v := textscan.Hex4(d[0], d[1], d[2], d[3]); v >= 0 {
+						b.WriteRune(rune(v))
 						l.pos += 4
 						continue
 					}
