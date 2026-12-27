@@ -199,8 +199,12 @@ func (p *plan) runFileOverlayInto(e *Exec, snapshot *durable.Snapshot, overlay F
 // plain projections: joins can multiply rows and aggregate LIMIT applies only
 // after the complete input has been reduced.
 func (p *plan) primaryOrderedLimit(source *FileRangeSource) bool {
-	return source != nil && source.orderedPath != "" && p.hasLimit &&
-		p.limit > 0 && !p.grouped && !p.hasAggregate &&
+	return p.hasLimit && p.limit > 0 && p.primaryOrdered(source)
+}
+
+// primaryOrdered reports whether a scan of source meets the plan's ORDER BY.
+func (p *plan) primaryOrdered(source *FileRangeSource) bool {
+	return source != nil && source.orderedPath != "" && !p.grouped && !p.hasAggregate &&
 		len(p.joins) == 0 && len(p.marks) == 0 && !p.requiresSQLDomainScan() &&
 		len(p.order) == 1 && p.order[0].dir == Asc &&
 		p.valuePaths[p.order[0].value].pointer.String() == source.orderedPath
@@ -306,10 +310,10 @@ func (p *plan) runFileSnapshotBatched(
 		}
 	}
 	// Stream a fully covered bounded range in physical order when SQL
-	// requires no sort. The projected reader enforces result budgets.
+	// requires no other. The projected reader enforces result budgets.
 	streamRange := rangeSource != nil && len(rangeSource.lower) > 0 && len(rangeSource.upper) > 0 &&
 		rangeSource.predicatePath != "" && rangeSource.predicatePath == rangeSource.orderedPath &&
-		!p.hasLimit && len(p.order) == 0 && candidateMasks == nil
+		!p.hasLimit && (len(p.order) == 0 || p.primaryOrdered(rangeSource)) && candidateMasks == nil
 	if overlay == nil && candidateMasks != nil && len(p.joins) == 0 && len(p.marks) == 0 &&
 		!p.requiresSQLDomainScan() && stats.CandidateRows <= fileSmallAggMaxRows {
 		if handled, runErr := p.tryRunFileMasksProjected(e, snapshot, rangeSource, candidateMasks, n, &stats); handled {

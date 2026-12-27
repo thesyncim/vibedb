@@ -27,6 +27,19 @@ func (v *CompactPrimaryStripeView) FirstRankFrom(key []byte) int {
 	return lo
 }
 
+// SeekKey returns the rank that key has among the rows, or would have, and
+// whether it is there.
+func (v *CompactPrimaryStripeView) SeekKey(key []byte) (rank int, found bool) {
+	if v != nil && v.key.kind == compactStreamFront {
+		rank, found = v.frontLowerBound(key)
+		return max(0, rank), found
+	}
+	if rank, found = v.FindKey(key); !found {
+		rank = v.FirstRankFrom(key)
+	}
+	return rank, found
+}
+
 func (v *CompactPrimaryStripeView) FindKey(key []byte) (int, bool) {
 	if v == nil || len(key) == 0 || v.rows == 0 {
 		return 0, false

@@ -144,7 +144,7 @@ func (p *Prepared) WriteDirectPGv3Int64(
 			return dst, 0, false, nil
 		}
 	}
-	if s.computed != nil || s.checkPositionalArgumentCount(paramCount) != nil {
+	if s.checkPositionalArgumentCount(paramCount) != nil {
 		return dst, 0, false, nil
 	}
 	if err := c.usable(ctx); err != nil {
@@ -165,6 +165,9 @@ func (p *Prepared) WriteDirectPGv3Int64(
 		if ok || d.bounds == nil {
 			return out, rows, ok, nil
 		}
+	}
+	if s.computed != nil {
+		return dst, 0, false, nil
 	}
 
 	vc := s.vrs1Cache

@@ -26,7 +26,9 @@ type FieldRangeScratch struct {
 	block   FieldBlock
 	ranks   []int
 	records []uint32
+	places  []int // of the waiting rows, among those of the leaf
 	fields  []PointFieldValue
+	text    []byte // of a waiting row's values
 }
 
 // ProjectRangeFields passes the fields named keys of up to limit rows in
@@ -157,17 +159,29 @@ func (c *Table) projectRangeLeaf(
 	for i := range s.ranks {
 		s.ranks[i] = first + i
 	}
-	puts, gone := s.records[:0], false
+	inside := s.records[:0]
 	for _, index := range s.records {
 		key := overlay.recordKey(index)
-		if bytes.Compare(key, lower) < 0 || bytes.Compare(key, upper) >= 0 {
-			continue
+		if bytes.Compare(key, lower) >= 0 && bytes.Compare(key, upper) < 0 {
+			inside = append(inside, index)
 		}
-		if rank, found := stripe.FindKey(key); found {
+	}
+	if len(inside) > 1 {
+		sorted, err := overlay.sortLatestBucketRecordsSlice(inside)
+		if err != nil {
+			return limit, false, false
+		}
+		inside = inside[:sorted]
+	}
+	puts, gone := inside[:0], false
+	s.places = s.places[:0]
+	for _, index := range inside {
+		rank, found := stripe.SeekKey(overlay.recordKey(index))
+		if found {
 			s.ranks[rank-first], gone = -1, true
 		}
 		if overlay.records[index].kind == primaryUnifiedOverlayPut {
-			puts = append(puts, index)
+			puts, s.places = append(puts, index), append(s.places, rank)
 		}
 	}
 	if gone {
@@ -178,13 +192,6 @@ func (c *Table) projectRangeLeaf(
 			}
 		}
 		s.ranks = kept
-	}
-	if len(puts) > 1 {
-		np, err := overlay.sortLatestBucketRecordsSlice(puts)
-		if err != nil {
-			return limit, false, false
-		}
-		puts = puts[:np]
 	}
 	if limit >= 0 && len(s.ranks) > limit {
 		s.ranks = s.ranks[:limit]
@@ -197,15 +204,11 @@ func (c *Table) projectRangeLeaf(
 	if err != nil || !projected || rows != len(s.ranks) {
 		return limit, false, false
 	}
-	next := 0
-	for _, index := range puts {
+	next, typed := 0, c.TypedTupleSchema()
+	for i, index := range puts {
 		at := next
-		if next < rows {
-			if pos := stripe.FirstRankFrom(overlay.recordKey(index)); pos > first {
-				for at < rows && s.ranks[at] < pos {
-					at++
-				}
-			}
+		for at < rows && s.ranks[at] < s.places[i] {
+			at++
 		}
 		if limit >= 0 {
 			at = min(at, next+limit)
@@ -221,7 +224,8 @@ func (c *Table) projectRangeLeaf(
 			s.fields = make([]PointFieldValue, len(keys))
 		}
 		s.fields = s.fields[:len(keys)]
-		if !storeio.ProjectRow(overlay.recordValue(index), keys, s.fields, true) || !visit.VisitFields(s.fields) {
+		s.text = s.text[:0]
+		if !projectStoredRow(overlay.recordValue(index), typed, keys, s.fields, &s.text) || !visit.VisitFields(s.fields) {
 			return limit, false, false
 		}
 		if limit > 0 {
