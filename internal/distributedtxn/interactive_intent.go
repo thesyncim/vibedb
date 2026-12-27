@@ -326,9 +326,6 @@ var txnWorkspacePool = sync.Pool{
 	},
 }
 
-// InteractiveTxn is an active multi-statement distributed transaction spanning
-// independent shard/Raft groups.
-
 func (ws *txnWorkspace) indexRead(g *txnGroupState, key []byte, ridx int) error {
 	if g.readMap.active() {
 		return g.readMap.insert(ws, key, ridx)
@@ -511,9 +508,8 @@ func (t *InteractiveTxn) stageLocalWrite(ctx context.Context, groupID uint64, op
 	})
 }
 
-// Savepoint creates a named savepoint over the transaction's multi-shard staged
-
-// now: it validates reads and writes to no other group.
+// ValidatesReadsWithWrites reports whether committing now would validate reads
+// of group in the same command that commits its writes.
 func (t *InteractiveTxn) ValidatesReadsWithWrites(group uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -555,9 +551,6 @@ func (t *InteractiveTxn) StagedWrites(group uint64, prefix []byte, fn func(key, 
 		return fn(w.Key, w.Value)
 	})
 }
-
-// RollbackTo rolls back all staged writes and reads performed after the most
-// recent savepoint with the given name. The named savepoint itself remains active
 
 // groupWriteSet and groupKeySet view one workspace group in place.
 type groupWriteSet struct {
@@ -653,7 +646,7 @@ func (t *InteractiveTxn) collectGroupReadKeysLocked(groupID uint64, dst [][]byte
 	return dst
 }
 
-// operator limit.
+// writeLimitError reports SQLSTATE 53400 for a per-transaction write limit.
 func writeLimitError(name, what string, limit int64) error {
 	def, _ := settings.Lookup(name)
 	return def.Exceeded(what, limit)

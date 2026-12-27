@@ -346,12 +346,6 @@ func (host *Host) purgeGroup(group *groupState) {
 	}
 }
 
-func (host *Host) runInput(group *groupState) (result Progress, consumed bool, resultErr error) {
-	return host.runInputBounded(
-		group, raftmodel.MaxProposalBatchEntries, raftmodel.MaxProposalBatchBytes, false,
-	)
-}
-
 func (host *Host) runInputWithPreflight(
 	group *groupState,
 	verifiedLeaderTerm uint64,

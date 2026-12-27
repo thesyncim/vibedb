@@ -11,7 +11,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
-// Rolling back to an earlier savepoint drops it.
+// AddCommitCheck registers a check that runs at every isolation level.
+// Rolling back to an earlier savepoint drops the check.
 func (t *InteractiveTxn) AddCommitCheck(ctx context.Context, check CommitCheck) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -55,11 +56,8 @@ func (t *InteractiveTxn) runCommitChecksLocked(ctx context.Context) error {
 	return nil
 }
 
-// ValidatesReadsWithWrites reports whether a read of group is validated in the
-// one command that commits the transaction, if the transaction ends as it is
-
-// dirty shard groups using either the single-shard fast path or the 2-phase
-// parallel-commit write-intent protocol.
+// Commit atomically commits the transaction across all dirty shard groups
+// using the single-shard fast path or the two-phase write-intent protocol.
 func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 	if err := ctx.Err(); err != nil {
 		return hlc.Timestamp{}, err
@@ -725,5 +723,3 @@ func (t *InteractiveTxn) observeConflictError(err error) {
 		_, _ = t.coord.cfg.Clock.Update(sfe.ConflictTS)
 	}
 }
-
-// writeLimitError is the 53400 refusal of a write past a per-transaction
