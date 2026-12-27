@@ -2,6 +2,7 @@ package pgwire
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -1378,4 +1379,34 @@ func TestCopyFromStdinMemoryAndTempBulk(t *testing.T) {
 			t.Fatalf("pg_temp count = %s, want 3", rows)
 		}
 	})
+}
+
+func TestCopyFromBinaryChunkRollback(t *testing.T) {
+	c := connect(t)
+	requireWireOK(t, c.query(`CREATE TABLE chunks (id BIGINT PRIMARY KEY)`))
+	requireWireOK(t, c.query(`SET vibedb.copy_chunk_rows = 2`))
+	c.send(msgQuery, append([]byte(`COPY chunks (id) FROM STDIN (FORMAT BINARY)`), 0))
+	if msg := c.recv(); msg.tag != msgCopyInResponse {
+		t.Fatalf("expected CopyInResponse, got %q: %s", msg.tag, msg.body)
+	}
+
+	// Both INSERTs have run by the time CopyFail arrives. Only the first
+	// chunk, committed when the third row arrived, should survive.
+	data := appendCopyBinaryHeader(nil)
+	for id := uint64(1); id <= 4; id++ {
+		data = binary.BigEndian.AppendUint16(data, 1)
+		data = binary.BigEndian.AppendUint32(data, 8)
+		data = binary.BigEndian.AppendUint64(data, id)
+	}
+	c.send(msgCopyData, data[:7])
+	c.send(msgCopyData, nil)
+	c.send(msgFlush, nil)
+	c.send(msgSync, nil)
+	c.send(msgCopyData, appendCopyBinaryTrailer(data[7:]))
+	c.send(msgCopyFail, []byte("client aborted\x00"))
+	expectError(t, c.until(msgReadyForQuery), sqlstateQueryCanceled)
+	rows := rowsOf(t, c.query(`SELECT id FROM chunks ORDER BY id`))
+	if len(rows) != 2 || string(rows[0][0]) != "1" || string(rows[1][0]) != "2" {
+		t.Fatalf("committed rows = %q, want 1 and 2", rows)
+	}
 }
