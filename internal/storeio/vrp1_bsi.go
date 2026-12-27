@@ -50,7 +50,6 @@ type BSIScratch struct {
 	vGt     RoaringView
 	vTmp    RoaringView
 	vCur    RoaringView
-	vNext   RoaringView
 	idsBuf  []uint32
 	// Reusable OLAP scratch (0 allocs warm across Kth, InSortedInto, GroupByCountSum).
 	inKeys    []uint64

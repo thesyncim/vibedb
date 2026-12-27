@@ -698,7 +698,6 @@ type VPT2Dataset struct {
 	dir         []vpt2DSLeafDir
 	minPKs      []int64
 	chunkLens   []uint32
-	chunkOffs   []uint32 // relative offset within each leaf (derived at open, 0 B/row extra? wait: computed on the fly to save RAM!)
 	chunkEncs   []uint8
 	chunkFlags  []uint8
 	zoneFlags   []uint8

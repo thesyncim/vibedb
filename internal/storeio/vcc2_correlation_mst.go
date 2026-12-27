@@ -148,9 +148,6 @@ type VCC2EncodeScratch struct {
 	intDict   []int64
 	intHash   []uint32
 	intCodes  []uint16
-	fdSeen    []bool
-	fdLens    []uint32
-	fdIdx     []int
 }
 
 // VCC2DecodeScratch holds reusable per-column buffers for 0 B/op, 0 allocs/op warm decoding.

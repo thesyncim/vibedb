@@ -43,7 +43,6 @@ type BSITopKScratch struct {
 	lvlBM     [][8192]byte
 	compBM    [8192]byte
 	compOut   [8192]byte
-	winBuf    []BSITopKEntry
 	bsi       BSIScratch
 }
 
@@ -151,15 +150,8 @@ func (v *BSIView) TopKInto(
 	}
 	startLen := len(dst)
 	need := k
-	totalRows := uint64(v.rows)
-	var selCount uint64
-	if mask != nil {
-		selCount = mask.Count()
-		if selCount == 0 {
-			return dst
-		}
-	} else {
-		selCount = totalRows
+	if mask != nil && mask.Count() == 0 {
+		return dst
 	}
 
 	if nullsFirst {

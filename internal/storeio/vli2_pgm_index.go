@@ -150,20 +150,6 @@ func (v *VLI2View) BytesPerKey() float64 {
 // Bytes returns the underlying read-only VLI2 binary slice.
 func (v *VLI2View) Bytes() []byte { return v.raw }
 
-func (v *VLI2View) levelBounds(level int) (start, end uint32) {
-	off := v.levelOffsOff + level*4
-	b := v.raw[off : off+8]
-	return binary.LittleEndian.Uint32(b[0:4]), binary.LittleEndian.Uint32(b[4:8])
-}
-
-func (v *VLI2View) segAt(idx uint32) vli2Segment {
-	return vli2SegAt(v.raw[v.segOff:], int(idx))
-}
-
-func (v *VLI2View) segKeyAt(idx uint32) uint64 {
-	return vli2SegKey(v.raw[v.segOff:], int(idx))
-}
-
 // int64ToOrderedUint64 bijectively maps signed int64 onto uint64 preserving
 // total numeric order (MinInt64 -> 0, 0 -> 1<<63, MaxInt64 -> MaxUint64).
 func int64ToOrderedUint64(k int64) uint64 {
@@ -406,18 +392,6 @@ func findSegAround(segBuf []byte, n, lo, hi, hint int, key uint64) int {
 		}
 	}
 	return findSegInSlice(segBuf, n, lo, hi, key)
-}
-
-// findSegInRange returns the last segment index in [start, end) with seg.key <= key
-// using a bounded binary search around [lo, hi). Always returns a valid index in
-// [start, end) when end > start.
-func (v *VLI2View) findSegInRange(start, end uint32, lo, hi int, key uint64) uint32 {
-	if end <= start {
-		return start
-	}
-	segStart := v.segOff + int(start)*vli2SegmentLen
-	segEnd := v.segOff + int(end)*vli2SegmentLen
-	return start + uint32(findSegInSlice(v.raw[segStart:segEnd], int(end-start), lo, hi, key))
 }
 
 // PredictUint64 returns guaranteed inclusive-lo, exclusive-hi bounds [lo, hi)

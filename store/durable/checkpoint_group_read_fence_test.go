@@ -210,7 +210,7 @@ func TestCheckpointGroupReadAfterWriteSyncCounts(t *testing.T) {
 	for _, mode := range readFenceModes() {
 		t.Run(mode.name, func(t *testing.T) {
 			f := newReadFenceGroup(t, mode.walBacked, 1<<20)
-			next, unrooted := f.growUntilUnrooted(t, 0, 4096)
+			next, _ := f.growUntilUnrooted(t, 0, 4096)
 			if err := f.group.Checkpoint(); err != nil {
 				t.Fatalf("Checkpoint: %v", err)
 			}
@@ -234,7 +234,7 @@ func TestCheckpointGroupReadAfterWriteSyncCounts(t *testing.T) {
 			pointSyncs := f.syncs() - before
 
 			// write (structural), then current scan on an unrooted lane
-			next, unrooted = f.growUntilUnrooted(t, next, next+4096)
+			next, unrooted := f.growUntilUnrooted(t, next, next+4096)
 			before = f.syncs()
 			rows := 0
 			if err := f.user.RangeRawCurrent(func(_, _ []byte) error { rows++; return nil }); err != nil {

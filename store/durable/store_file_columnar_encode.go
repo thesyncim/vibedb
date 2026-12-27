@@ -221,10 +221,6 @@ func partitionColumnarKeysByFenceInto(dst []columnarLeafRange, current []structu
 	return dst
 }
 
-func partitionColumnarKeysByFence(current []structuralLeaf, keys [][]byte) []columnarLeafRange {
-	return partitionColumnarKeysByFenceInto(make([]columnarLeafRange, len(current)), current, keys)
-}
-
 func mergeAndEncodeColumnarLeaf(
 	oldKeys [][]byte,
 	oldBatch *columnbatch.Batch,

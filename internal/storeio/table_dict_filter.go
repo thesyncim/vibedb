@@ -14,8 +14,6 @@ type FSSTFilterScratch struct {
 	inLens    []int
 	inFirst   []byte
 	inLast    []byte
-	inMinLen  int
-	inMaxLen  int
 	inLenMask [4]uint64
 	inFirstBM [4]uint64
 	inLastBM  [4]uint64

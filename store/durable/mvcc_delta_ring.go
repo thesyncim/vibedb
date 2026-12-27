@@ -105,7 +105,6 @@ type mvccDeltaEntry struct {
 	deltaOff uint32
 	deltaLen uint32
 	slotIdx  uint32
-	flags    uint16
 	kind     uint8
 	pad      uint8
 }

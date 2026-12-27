@@ -230,11 +230,6 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 	// open, so the data lives until the last reader releases the file. A
 	// platform that refuses keeps the name until that release, a drop, or
 	// the next open.
-	fail := func(err error) error {
-		_ = f.Close()
-		_ = os.Remove(name)
-		return err
-	}
 	if tinCompactHook != nil {
 		tinCompactHook(tinCompactCreated, build.generation)
 	}
@@ -248,7 +243,7 @@ func (c *Table) compactTinBuild(sidecar string, build *tinSnapshotBuild) error {
 		ordKeyToOrd *bytemap.Table[uint64]
 		remap       []uint64
 	)
-	fail = func(err error) error {
+	fail := func(err error) error {
 		if ordKeyToOrd != nil && ordKeyToOrd != build.baseKeyToOrdinal {
 			_ = ordKeyToOrd.Close()
 			ordKeyToOrd = nil

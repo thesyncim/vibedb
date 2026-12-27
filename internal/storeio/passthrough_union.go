@@ -52,7 +52,6 @@ type UnionRawStreamWorkspace struct {
 	lens     []int
 	keyBuf   [256]byte
 	paths    columnShapePaths
-	filter   *UnifiedProjectionFilter
 }
 
 // ExtractRawUnionStreams borrows validated raw column streams (plus dense

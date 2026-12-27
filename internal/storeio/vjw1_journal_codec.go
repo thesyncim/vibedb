@@ -76,11 +76,6 @@ type vjwDecodeScratch struct {
 	arena []byte
 }
 
-func (s *vjwDecodeScratch) reset() {
-	s.raw = s.raw[:0]
-	s.arena = s.arena[:0]
-}
-
 // vjwWireKindFor returns the compressed wire kind for a batch record kind.
 func vjwWireKindFor(logicalKind uint16) (uint16, bool) {
 	switch logicalKind {

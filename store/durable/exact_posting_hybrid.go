@@ -67,15 +67,13 @@ type ExactPostingSet struct {
 // ExactPostingScratch holds reusable working buffers for multi-way
 // intersections at 0 B/op, 0 allocs/op warm.
 type ExactPostingScratch struct {
-	order     []int
-	curArr    []uint16
-	nxtArr    []uint16
-	curRuns   []postingRun
-	nxtRuns   []postingRun
-	curBits   [postingBitsetWords]uint64
-	nxtBits   [postingBitsetWords]uint64
-	buildRuns []postingRun
-	buildArr  []uint16
+	order   []int
+	curArr  []uint16
+	nxtArr  []uint16
+	curRuns []postingRun
+	nxtRuns []postingRun
+	curBits [postingBitsetWords]uint64
+	nxtBits [postingBitsetWords]uint64
 }
 
 // Reset clears s while retaining all backing arena capacities for zero-alloc reuse.

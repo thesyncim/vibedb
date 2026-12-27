@@ -60,11 +60,6 @@ type vccShapeScratch struct {
 	dictFlatUse int
 
 	deltas       []uint64
-	unpack       []int64
-	excRows      []uint16
-	excVals      []int64
-	excIDs       []uint32
-	fdMap        []uint32
 	fdCounts     []uint32
 	fdWinner     []uint32
 	fdBestWinner []uint32

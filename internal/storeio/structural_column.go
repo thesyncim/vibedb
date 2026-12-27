@@ -179,7 +179,6 @@ func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralS
 		scratch.candBuf = enc
 		if len(enc) < bestLen {
 			dst = append(dst[:start], enc...)
-			bestLen = len(enc)
 			bestKind = StructuralIP
 		}
 	}
@@ -188,7 +187,6 @@ func EncodeStructuralStringsInto(dst []byte, rows [][]byte, scratch *StructuralS
 			scratch.candBuf = enc
 			if len(enc) < bestLen {
 				dst = append(dst[:start], enc...)
-				bestLen = len(enc)
 				bestKind = StructuralFSST
 			}
 		}
@@ -229,7 +227,6 @@ func encodeStructuralBestInto(dst []byte, rows [][]byte, limit int, scratch *Str
 		scratch.candBuf = enc
 		if len(enc) < bestLen {
 			dst = append(dst[:start], enc...)
-			bestLen = len(enc)
 			bestKind = StructuralIP
 		}
 	}
@@ -311,7 +308,7 @@ func openStructuralColumnInto(dst *StructuralColumn, src []byte, validate bool) 
 }
 
 // resetMetadata clears all header, metadata, and slice references without
-// zeroing the 2.3 KiB FSST symbol arrays on non-FSST decodes. parseFSST
+// zeroing the 2.3 KiB FSST symbol arrays on non-FSST decodes. parseFSSTMode
 // overwrites active entries [0:symCnt] and clears the unused tail.
 func (c *StructuralColumn) resetMetadata() {
 	c.kind = 0
@@ -552,7 +549,7 @@ func (c *StructuralColumn) CountTimestampRange(lo, hi int64, loIncl, hiIncl bool
 	}
 	if c.tsWidth == 0 {
 		// Every row equals delta 0.
-		if loUnit == 0 && hiUnit >= 0 {
+		if loUnit == 0 {
 			return c.rows, nil
 		}
 		return 0, nil

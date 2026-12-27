@@ -97,7 +97,6 @@ type ALPScratch struct {
 	excLens  []uint16
 	packed   []byte
 	bestBuf  []byte
-	candBuf  []byte
 	scaleCnt [alpMaxScale + 2]int
 	decWork  []int64
 }
@@ -240,14 +239,6 @@ func alpPosWidth(rows int) uint8 {
 	return 4
 }
 
-func appendALPHeader(dst []byte, mode ALPMode, flags uint8, rows, bodyLen int) int {
-	start := len(dst)
-	dst = append(dst, alpMagic0, alpMagic1, alpMagic2, alpMagic3, alpVersion, byte(mode), flags, 0)
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(rows))
-	dst = binary.LittleEndian.AppendUint32(dst, uint32(bodyLen))
-	return start
-}
-
 func finalizeALPFrame(dst []byte, start int, mode ALPMode, flags uint8, rows int, body []byte) []byte {
 	dst = dst[:start]
 	dst = slices.Grow(dst, alpHdrLen+len(body)+alpCRCLen)
@@ -384,7 +375,6 @@ func EncodeALPFloat64Into(dst []byte, vals []float64, withCRC bool, scratch *ALP
 						buf = appendALPFloatExc(buf, scratch.excPos, scratch.excBits, pw)
 						scratch.bestBuf = buf
 						bestMode = ALPModeFloat64Delta
-						bestLen = len(buf)
 					}
 				}
 			}
@@ -1505,7 +1495,6 @@ func EncodeALPDecimalStringsInto(dst []byte, rows [][]byte, withCRC bool, scratc
 						buf = appendALPDecimalExc(buf, scratch.excPos, scratch.excLens, scratch.excBytes, pw)
 						scratch.bestBuf = buf
 						bestMode = ALPModeDecimalDelta
-						bestLen = len(buf)
 					}
 				}
 			}

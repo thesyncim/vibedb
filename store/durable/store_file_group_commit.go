@@ -44,10 +44,6 @@ const (
 	groupCommitBatchQuietGapFastSync = 18 * time.Microsecond
 )
 
-func groupCommitBurstHoldForSync() time.Duration {
-	return groupCommitBurstHoldForSyncMode(false)
-}
-
 func groupCommitBurstHoldForSyncMode(batchWave bool) time.Duration {
 	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
 		return groupCommitBurstHold
@@ -56,13 +52,6 @@ func groupCommitBurstHoldForSyncMode(batchWave bool) time.Duration {
 		return groupCommitBatchHoldFastSync
 	}
 	return groupCommitBurstHoldFastSync
-}
-
-func groupCommitBurstWaitForSync() time.Duration {
-	if pageio.EffectiveWALSyncMethod() == pageio.WALSyncFsyncWritethrough {
-		return groupCommitBurstWait
-	}
-	return groupCommitBurstWaitFastSync
 }
 
 // syncDurationEWMA packs (WALSyncMethod, duration nanos) into a single

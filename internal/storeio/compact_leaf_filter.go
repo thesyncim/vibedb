@@ -159,20 +159,6 @@ func (m *leafSelMask) orWith(o *leafSelMask) {
 	m.words[3] |= o.words[3]
 }
 
-func (m *leafSelMask) invert() {
-	n := m.rows
-	full := n >> 6
-	for i := range full {
-		m.words[i] = ^m.words[i]
-	}
-	if rem := n & 63; rem != 0 {
-		m.words[full] = (^m.words[full]) & ((uint64(1) << uint(rem)) - 1)
-	}
-	for i := full + 1; i < 4; i++ {
-		m.words[i] = 0
-	}
-}
-
 func (m *leafSelMask) count() int {
 	return bits.OnesCount64(m.words[0]) +
 		bits.OnesCount64(m.words[1]) +
@@ -195,30 +181,24 @@ type LateMatScratch struct {
 	vccRefs      [vccMaxRefHoles]compactStreamView
 	vccRefCount  int
 	vccRefValid  bool
-	// Cached shape-0 / union column bindings to keep repeated evaluations allocation-free.
-	stdStreams [64]compactStreamView
-	stdFound   [64]bool
-	stdValid   bool
-	stdRows    int
-	stdCols    int
-	constBuf   []byte
-	constOff   [128]int32
-	constLen   [128]int32
-	projCols   [64]int // >=0: hole/union col, -1: absent, -2: constant (constSlot c)
-	projAlways [64]bool
-	projVarIdx [64]int
-	projStream [64]compactStreamView
-	predCols   [32]int // >=0: hole/union col, -1: absent, -2: constant (constSlot 64+i)
-	predAlways [32]bool
-	predVarIdx [32]int
-	predStream [32]compactStreamView
-	orCols     [32]int // >=0: hole/union col, -1: absent, -2: constant (constSlot 96+i)
-	orAlways   [32]bool
-	orVarIdx   [32]int
-	orStream   [32]compactStreamView
-	order      [32]int
-	colCache   StructuralColumn
-	dictCol    TableDictFSSTColumn
+	constBuf     []byte
+	constOff     [128]int32
+	constLen     [128]int32
+	projCols     [64]int // >=0: hole/union col, -1: absent, -2: constant (constSlot c)
+	projAlways   [64]bool
+	projVarIdx   [64]int
+	projStream   [64]compactStreamView
+	predCols     [32]int // >=0: hole/union col, -1: absent, -2: constant (constSlot 64+i)
+	predAlways   [32]bool
+	predVarIdx   [32]int
+	predStream   [32]compactStreamView
+	orCols       [32]int // >=0: hole/union col, -1: absent, -2: constant (constSlot 96+i)
+	orAlways     [32]bool
+	orVarIdx     [32]int
+	orStream     [32]compactStreamView
+	order        [32]int
+	colCache     StructuralColumn
+	dictCol      TableDictFSSTColumn
 	// Cross-leaf template hole cache for identical shape templates (zero allocs).
 	tplStatic    []byte
 	tplEnds      []byte

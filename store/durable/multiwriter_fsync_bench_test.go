@@ -125,7 +125,6 @@ func BenchmarkMultiWriterFsyncScaling(b *testing.B) {
 
 				var completed atomic.Uint64
 				b.ResetTimer()
-				startedAll := time.Now()
 				for w := 0; w < writers; w++ {
 					go func(id int) {
 						defer done.Done()
@@ -154,7 +153,7 @@ func BenchmarkMultiWriterFsyncScaling(b *testing.B) {
 					}(w)
 				}
 				startBarrier.Wait()
-				startedAll = time.Now()
+				startedAll := time.Now()
 				close(ready)
 				done.Wait()
 				elapsed := time.Since(startedAll)

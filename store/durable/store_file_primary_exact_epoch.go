@@ -178,20 +178,6 @@ func primaryLiveSlots(count int) int {
 	return size
 }
 
-func newPrimaryLiveTable(
-	live map[uint32]*[storeio.TermPostingTileChunks]uint64,
-) *primaryLiveTable {
-	table := &primaryLiveTable{slots: make([]primaryLiveTableSlot, primaryLiveSlots(len(live)))}
-	for tileID, tile := range live {
-		var word uint64
-		if tile != nil {
-			word = tile[0]
-		}
-		table.insert(tileID, word)
-	}
-	return table
-}
-
 func newPrimaryLiveTableWords(live map[uint32]uint64) *primaryLiveTable {
 	table := &primaryLiveTable{slots: make([]primaryLiveTableSlot, primaryLiveSlots(len(live)))}
 	for tileID, word := range live {

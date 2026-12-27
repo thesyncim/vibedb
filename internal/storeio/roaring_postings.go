@@ -96,7 +96,6 @@ type RoaringScratch struct {
 	arrOut     []uint16
 	runsOut    []uint32
 	bmpOut     [vrpBmpBytes]byte
-	efBuf      []byte
 	dirBuf     []byte
 	payloadBuf []byte
 	chunkIDs   []uint16

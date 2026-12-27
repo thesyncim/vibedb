@@ -694,10 +694,7 @@ type LeafZonePruner struct {
 	bytePfx   []uint64
 	byteMasks []uint64
 	orScratch []uint32
-	orNext    []uint32
 	orSeen    []uint64
-	candTmp   []uint32
-	allLeaves int
 }
 
 // PruneLeavesInto evaluates expr against t and writes surviving candidate leaf

@@ -2,38 +2,6 @@ package storeio
 
 import "encoding/binary"
 
-// packCompiledDictAligned copies a dictionary op's fragments into aligned
-// fixed-stride slots inside f.skelBuf (payload at +0, length at +stride-1).
-// Returns the slice covering [0, cnt*stride) and the updated skelUsed offset.
-func (f *CompactPrimaryScanFast) packCompiledDictAligned(
-	d *CompactPrimaryScanDecoder,
-	op *scanCompiledOp,
-	stride, skelUsed int,
-) ([]byte, int, bool) {
-	// Align base to 16 bytes for clean SIMD/pair loads.
-	base := (skelUsed + 15) &^ 15
-	cnt := int(op.dCount)
-	total := cnt * stride
-	if cnt == 0 || base+total > len(f.skelBuf) {
-		return nil, skelUsed, false
-	}
-	first := int(op.dFirst)
-	frags := d.fragments[:]
-	maxLen := stride - 1
-	for id := range cnt {
-		ol := f.dictOL[first+id]
-		fs, fl := int(ol&0xffff), int(ol>>16)
-		if fl > maxLen || fs+fl > len(frags) {
-			return nil, skelUsed, false
-		}
-		p := base + id*stride
-		clear(f.skelBuf[p : p+stride])
-		copy(f.skelBuf[p:p+fl], frags[fs:fs+fl])
-		f.skelBuf[p+maxLen] = byte(fl)
-	}
-	return f.skelBuf[base : base+total : base+total], base + total, true
-}
-
 func (f *CompactPrimaryScanFast) packCompiledDictAlignedOff(
 	d *CompactPrimaryScanDecoder,
 	op *scanCompiledOp,

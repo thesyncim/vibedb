@@ -551,22 +551,6 @@ func (c *Table) preparePrimaryExactBucketDiff(
 	return true, false, nil
 }
 
-// prepareExactContributionDiff emits the diff between two derived contributions
-// of one bucket when the overlay window has room for all of it. False means
-// pressure; the caller unwinds prepared.
-func (c *Table) prepareExactContributionDiff(
-	epoch *primaryExactEpoch, prepared *primaryExactPrepared,
-	baseLive [4]uint64, baseByIndex []exactBucketIndexContribution,
-	finalLive [4]uint64, finalByIndex []exactBucketIndexContribution,
-	bucket storeio.BucketID, generation uint64,
-) bool {
-	return countExactContributionDiff(baseLive, finalLive, baseByIndex, finalByIndex).
-		fitsExactWindowRoom(exactWindowRoom(epoch)) &&
-		c.emitExactContributionDiff(
-			epoch, prepared, baseLive, baseByIndex, finalLive, finalByIndex, bucket, generation,
-		)
-}
-
 // emitExactContributionDiff publishes the absolute records taking one
 // bucket's tiles from the base contribution to the final contribution: one
 // live-word record per changed quadrant tile and one term record per changed

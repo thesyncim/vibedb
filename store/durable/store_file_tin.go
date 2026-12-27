@@ -279,10 +279,6 @@ func (b *tinSnapshotBuild) ordinalOf(key []byte) (uint64, bool) {
 	return b.baseKeyToOrdinal.Get(key)
 }
 
-func (b *tinSnapshotBuild) ordinalOfString(k string) (uint64, bool) {
-	return b.ordinalOf([]byte(k))
-}
-
 func (b *tinSnapshotBuild) bucketKeysAt(bucket storeio.BucketID) [][]byte {
 	if b == nil {
 		return nil
