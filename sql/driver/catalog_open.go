@@ -12,8 +12,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbjob"
-	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
@@ -79,8 +79,6 @@ func openDatabaseWithShardStorePolicy(
 	d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
 	d.propertyGraphs = make(map[string]*propertyGraph)
 	d.catalog.Sequences = make(map[string]*sequenceMeta)
-	d.sequences = make(map[string]*sequence.Sequence)
-	d.seqPersisted = make(map[string]seqStateEntry)
 	opened := false
 	defer func() {
 		if !opened {
@@ -321,7 +319,8 @@ func openDatabaseWithShardStorePolicy(
 	if err := checkCatalogViewCount(len(d.catalog.Views)); err != nil {
 		return nil, err
 	}
-	paths := make(map[string]string, len(d.catalog.Tables))
+	var paths protectedStoragePaths
+	paths.reserve(len(d.catalog.Tables))
 	for name, meta := range d.catalog.Tables {
 		if nameErr := validateCatalogTableName(name); nameErr != nil {
 			return nil, fmt.Errorf(
@@ -384,23 +383,23 @@ func openDatabaseWithShardStorePolicy(
 				name, optionsErr)
 		}
 		dataPath := d.tablePathForMeta(meta)
-		if previous, duplicate := paths[dataPath]; duplicate {
+		if previous, duplicate := paths.get(dataPath); duplicate {
 			return nil, fmt.Errorf(
 				"vibedb: SQL catalog tables %q and %q share storage identity %q",
 				previous, name, filepath.Base(dataPath),
 			)
 		}
-		paths[dataPath] = name
+		paths.set(dataPath, name)
 		d.tables[name] = t
 	}
 	registerAlias := func(path, owner string) error {
-		if previous, duplicate := paths[path]; duplicate {
+		if previous, duplicate := paths.get(path); duplicate {
 			return fmt.Errorf(
 				"vibedb: SQL catalog storage %q aliases %s storage %q",
 				previous, owner, filepath.Base(path),
 			)
 		}
-		paths[path] = owner
+		paths.set(path, owner)
 		return nil
 	}
 	if apply := d.catalog.ReplicatedApply; apply != nil {
@@ -469,13 +468,13 @@ func openDatabaseWithShardStorePolicy(
 	if err := removeStaleTxSpills(d.path); err != nil {
 		return nil, fmt.Errorf("vibedb: remove stale transaction spill files: %w", err)
 	}
-	if err := addReplicatedSchemaStageProtection(d.dataDir, paths); err != nil {
+	if err := addReplicatedSchemaStageProtection(d.dataDir, &paths); err != nil {
 		return nil, fmt.Errorf("vibedb: recover prepared schema target: %w", err)
 	}
 	// Namespace cleanup follows complete transaction membership validation and
 	// recovery. Before that proof, a catalog-omitted path may still be an
 	// unretired decision participant and must not be deleted as an orphan.
-	if err := d.recoverOrphanedTableStorage(paths); err != nil {
+	if err := d.recoverOrphanedTableStorage(&paths); err != nil {
 		return nil, err
 	}
 	if d.catalog.ReplicatedShardStore != nil {
@@ -564,6 +563,43 @@ func (d *database) recoverVisibleNamespace() error {
 		)
 	}
 	return nil
+}
+
+type protectedStoragePath struct {
+	path string
+	name string
+}
+
+type protectedStoragePaths struct {
+	idx     bytemap.Table[uint32]
+	entries []protectedStoragePath
+}
+
+func (p *protectedStoragePaths) reserve(n int) {
+	if n <= 0 {
+		return
+	}
+	p.idx.Reserve(n)
+	if cap(p.entries) < n {
+		p.entries = make([]protectedStoragePath, 0, n)
+	}
+}
+
+func (p *protectedStoragePaths) get(path string) (string, bool) {
+	idx, ok := p.idx.GetString(path)
+	if !ok || int(idx) >= len(p.entries) {
+		return "", false
+	}
+	return p.entries[idx].name, true
+}
+
+func (p *protectedStoragePaths) set(path, name string) {
+	if idx, ok := p.idx.GetString(path); ok && int(idx) < len(p.entries) {
+		p.entries[idx].name = name
+		return
+	}
+	p.idx.PutString(path, uint32(len(p.entries)))
+	p.entries = append(p.entries, protectedStoragePath{path: path, name: name})
 }
 
 type catalogTableOpen struct {

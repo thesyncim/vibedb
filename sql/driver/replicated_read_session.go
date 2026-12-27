@@ -67,7 +67,7 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 			continue
 		}
 		name := base.Relations[ordinal].Table
-		layout, exists := transaction.layoutEpoch.tables[name]
+		layout, exists := transaction.layoutEpoch.tableLayout(name)
 		if !exists || snapshot == nil {
 			return nil, ErrReplicatedApplyMismatch
 		}
@@ -196,7 +196,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 			continue
 		}
 		name := base.Relations[ordinal].Table
-		layout, exists := transaction.layoutEpoch.tables[name]
+		layout, exists := transaction.layoutEpoch.tableLayout(name)
 		if !exists || snapshot == nil {
 			return nil, ErrReplicatedApplyMismatch
 		}

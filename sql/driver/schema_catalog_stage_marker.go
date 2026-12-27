@@ -186,7 +186,7 @@ func readReplicatedSchemaStageMarker(dataDir string) (replicatedSchemaStageMarke
 
 func addReplicatedSchemaStageProtection(
 	dataDir string,
-	protected map[string]string,
+	protected *protectedStoragePaths,
 ) error {
 	marker, found, err := readReplicatedSchemaStageMarker(dataDir)
 	if err != nil || !found {
@@ -194,11 +194,11 @@ func addReplicatedSchemaStageProtection(
 	}
 	for i := range marker.storages {
 		name := hex.EncodeToString(marker.storages[i][:]) + ".vjc"
-		protected[filepath.Join(dataDir, replicatedSchemaTargetsDirectory, name)] = "prepared schema target"
+		protected.set(filepath.Join(dataDir, replicatedSchemaTargetsDirectory, name), "prepared schema target")
 	}
 	for i := range marker.sourceStorages {
 		name := hex.EncodeToString(marker.sourceStorages[i][:]) + ".vjc"
-		protected[filepath.Join(dataDir, replicatedSchemaSourcesDirectory, name)] = "draining schema source"
+		protected.set(filepath.Join(dataDir, replicatedSchemaSourcesDirectory, name), "draining schema source")
 	}
 	return nil
 }

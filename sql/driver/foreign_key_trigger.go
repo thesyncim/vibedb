@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	ast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -12,13 +13,13 @@ import (
 // including cycles, so ordinary DML never walks the schema.
 func (e *catalogLayoutEpoch) addCascadeParents(tables map[string]*table, child *table) {
 	for _, fk := range child.meta.ForeignKeys {
-		if e.fkTriggerTargets[fk.RefTable] || (fk.OnDelete == fkActionNoAction || fk.OnDelete == fkActionRestrict) && (fk.OnUpdate == fkActionNoAction || fk.OnUpdate == fkActionRestrict) {
+		if (e.fkTriggerTargets != nil && e.fkTriggerTargets.HasString(fk.RefTable)) || (fk.OnDelete == fkActionNoAction || fk.OnDelete == fkActionRestrict) && (fk.OnUpdate == fkActionNoAction || fk.OnUpdate == fkActionRestrict) {
 			continue
 		}
 		if e.fkTriggerTargets == nil {
-			e.fkTriggerTargets = make(map[string]bool)
+			e.fkTriggerTargets = bytemap.NewSet(4)
 		}
-		e.fkTriggerTargets[fk.RefTable] = true
+		e.fkTriggerTargets.AddString(fk.RefTable)
 		if parent := tables[fk.RefTable]; parent != nil {
 			e.addCascadeParents(tables, parent)
 		}
@@ -27,7 +28,7 @@ func (e *catalogLayoutEpoch) addCascadeParents(tables map[string]*table, child *
 
 func (d *database) fkTriggerTargetLocked(parent string) bool {
 	e := d.layoutEpoch.Load()
-	return e != nil && e.fkTriggerTargets[parent]
+	return e != nil && e.fkTriggerTargets != nil && e.fkTriggerTargets.HasString(parent)
 }
 
 type cascadeEvent struct {

@@ -8,9 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -34,7 +34,9 @@ type seqStateEntry struct {
 	Generation     uint64
 }
 
-type seqStateFileVibe map[string]seqStateEntry
+type seqStateFileVibe struct {
+	entries bytemap.Table[seqStateEntry]
+}
 
 var seqStateEntryFields = vibejson.MakeFieldSet("persisted_value", "is_called", "generation")
 
@@ -59,18 +61,22 @@ var seqStateVibeEncoder = sync.OnceValue(func() vibejson.Encoder[seqStateFileVib
 })
 
 func (m *seqStateFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.TrustedAppender {
-	entries := map[string]seqStateEntry(*m)
 	w = w.RawByteUnchecked('{')
-	names := make([]string, 0, len(entries))
-	for name := range entries {
-		names = append(names, name)
+	var stackNames [8]string
+	names := stackNames[:0]
+	if n := m.entries.Len(); n > len(stackNames) {
+		names = make([]string, 0, n)
 	}
+	m.entries.Iterate(func(key []byte, _ seqStateEntry) bool {
+		names = append(names, string(key))
+		return true
+	})
 	slices.Sort(names)
 	for i, name := range names {
 		if i != 0 {
 			w = w.RawByteUnchecked(',')
 		}
-		e := entries[name]
+		e, _ := m.entries.GetString(name)
 		w = w.String(name).RawUnchecked(`:{"persisted_value":`).Int(e.PersistedValue)
 		if e.IsCalled {
 			w = w.RawUnchecked(`,"is_called":true`)
@@ -87,7 +93,7 @@ func (m *seqStateFileVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.
 	if err := c.BeginObject("SQL sequence state"); err != nil {
 		return c, errors.New("vibedb: SQL sequence state must be a JSON object")
 	}
-	decoded := make(map[string]seqStateEntry)
+	var decoded bytemap.Table[seqStateEntry]
 	for first := true; ; first = false {
 		name, ok, err := c.NextField(first)
 		if err != nil {
@@ -96,16 +102,18 @@ func (m *seqStateFileVibe) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vibejson.
 		if !ok {
 			break
 		}
-		if err := checkCatalogSequenceCount(len(decoded) + 1); err != nil {
-			return c, err
+		if !decoded.HasString(name) {
+			if err := checkCatalogSequenceCount(decoded.Len() + 1); err != nil {
+				return c, err
+			}
 		}
 		var entry seqStateEntry
 		if err := decodeSeqStateEntry(&c, &entry); err != nil {
 			return c, fmt.Errorf("sequence %q state: %w", name, err)
 		}
-		decoded[strings.Clone(name)] = entry
+		decoded.PutString(name, entry)
 	}
-	*m = seqStateFileVibe(decoded)
+	m.entries = decoded
 	return c, nil
 }
 
@@ -204,14 +212,14 @@ func (d *database) loadSequenceCatalog() error {
 		}
 		meta.ID = sequence.NewID()
 		state := *meta
-		if entry, ok := disk[name]; ok && entry.Generation == meta.Version {
+		if entry, ok := disk.entries.GetString(name); ok && entry.Generation == meta.Version {
 			state.Last, state.Called = entry.PersistedValue, entry.IsCalled
-			d.seqPersisted[name] = entry
+			d.seqPersisted.PutString(name, entry)
 		}
 		if err := state.Validate(name); err != nil {
 			return err
 		}
-		d.sequences[name] = sequence.New(name, state, sequenceFile{d})
+		d.sequences.PutString(name, sequence.New(name, state, sequenceFile{d}))
 	}
 	return nil
 }
@@ -230,7 +238,7 @@ func (f sequenceFile) Swap(_ context.Context, name string, _, next sequence.Stat
 // Caller must hold d.seqPersistMu.
 func (d *database) persistSequenceStateLocked() error {
 	path := d.sequenceStatePath()
-	if len(d.seqPersisted) == 0 {
+	if d.seqPersisted.Len() == 0 {
 		if err := os.Remove(path); err != nil {
 			if os.IsNotExist(err) {
 				return nil
@@ -242,8 +250,8 @@ func (d *database) persistSequenceStateLocked() error {
 		}
 		return nil
 	}
-	v := seqStateFileVibe(d.seqPersisted)
-	payload, err := seqStateVibeEncoder().AppendJSON(make([]byte, 0, len(d.seqPersisted)*96+8), &v)
+	v := seqStateFileVibe{entries: d.seqPersisted}
+	payload, err := seqStateVibeEncoder().AppendJSON(make([]byte, 0, d.seqPersisted.Len()*96+8), &v)
 	if err != nil {
 		return err
 	}
@@ -288,13 +296,12 @@ func (d *database) persistSequenceStateLocked() error {
 func (d *database) persistSequenceEntry(name string, entry seqStateEntry) error {
 	d.seqPersistMu.Lock()
 	defer d.seqPersistMu.Unlock()
-	prev, hadPrev := d.seqPersisted[name]
-	d.seqPersisted[name] = entry
+	prev, hadPrev := d.seqPersisted.PutString(name, entry)
 	if err := d.persistSequenceStateLocked(); err != nil {
 		if hadPrev {
-			d.seqPersisted[name] = prev
+			d.seqPersisted.PutString(name, prev)
 		} else {
-			delete(d.seqPersisted, name)
+			d.seqPersisted.DeleteString(name)
 		}
 		return err
 	}
@@ -309,8 +316,7 @@ func (d *database) deletePersistedSequenceEntries(names []string) error {
 	defer d.seqPersistMu.Unlock()
 	changed := false
 	for _, name := range names {
-		if _, ok := d.seqPersisted[name]; ok {
-			delete(d.seqPersisted, name)
+		if _, deleted := d.seqPersisted.DeleteString(name); deleted {
 			changed = true
 		}
 	}

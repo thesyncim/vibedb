@@ -331,8 +331,9 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 		c.pinnedNames = names[:0]
 		transaction.tables = make(map[string]*txTable, len(names))
 		for _, name := range names {
+			layout, _ := transaction.layoutEpoch.tableLayout(name)
 			if err := transaction.materializeTable(
-				ctx, name, transaction.layoutEpoch.tables[name], !options.ReadOnly,
+				ctx, name, layout, !options.ReadOnly,
 			); err != nil {
 				transaction.releaseSnapshots()
 				return nil, err
@@ -340,8 +341,9 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 		}
 	} else {
 		transaction.tables = make(map[string]*txTable, len(transaction.layoutEpoch.tables))
-		for name, layout := range transaction.layoutEpoch.tables {
-			if err := transaction.materializeTable(ctx, name, layout, true); err != nil {
+		for i := range transaction.layoutEpoch.tables {
+			layout := transaction.layoutEpoch.tables[i]
+			if err := transaction.materializeTable(ctx, layout.name, layout, true); err != nil {
 				transaction.releaseSnapshots()
 				return nil, err
 			}
@@ -439,7 +441,7 @@ func pinnedReadTables(buf []string, scope *stmt, epoch *catalogLayoutEpoch) ([]s
 		if name == "" {
 			return true
 		}
-		if _, ok := epoch.tables[name]; !ok {
+		if _, ok := epoch.tableLayout(name); !ok {
 			return false
 		}
 		if !contains(name) {
@@ -570,8 +572,7 @@ func (t *tx) tableLayoutAtBegin(
 	if t.layoutEpoch == nil {
 		return transactionTableLayout{}, false
 	}
-	layout, ok := t.layoutEpoch.tables[name]
-	return layout, ok
+	return t.layoutEpoch.tableLayout(name)
 }
 
 func runtimeIsolationLevel(level sqldriver.IsolationLevel) (IsolationLevel, error) {

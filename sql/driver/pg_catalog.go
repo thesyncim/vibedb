@@ -656,7 +656,7 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 			meta: *sm,
 		}
 		if seqSnap != nil {
-			if rt := (*seqSnap)[name]; rt != nil {
+			if rt := seqSnap.lookup(name); rt != nil {
 				at := rt.Position()
 				entry.hasLast, entry.lastValue = at.Called, at.Last
 			} else {
