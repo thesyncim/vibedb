@@ -653,7 +653,6 @@ func (s *Statement) tryRunFused2WayInnerPK(
 		for bi := 0; bi < batchN; bi++ {
 			row := &fs.rows[start+bi]
 			keyBase := bi * bArity
-			skip := false
 			for c := range bArity {
 				spec := plan.bKeySpecs[c]
 				if spec.kind == leftPKKeyConst {
@@ -671,13 +670,9 @@ func (s *Statement) tryRunFused2WayInnerPK(
 					ln := int(av.IntVal & ((1 << 24) - 1))
 					fs.bKeys[keyBase+c] = JoinKeyValue{Kind: TypeString, String: byteview.String(fs.aText[off : off+ln])}
 				default:
-					skip = true
-					break
+					clearExecBorrowedViews(e)
+					return Cursor{}, false, nil
 				}
-			}
-			if skip {
-				clearExecBorrowedViews(e)
-				return Cursor{}, false, nil
 			}
 		}
 

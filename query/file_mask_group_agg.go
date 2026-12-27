@@ -72,7 +72,6 @@ type maskGroupAggState struct {
 	entries []maskGroupEntry
 	text    []byte
 	order   []int
-	curKeys [maskGroupMaxKeys]maskGroupKeyVal
 }
 
 func (g *maskGroupAggState) reset() {

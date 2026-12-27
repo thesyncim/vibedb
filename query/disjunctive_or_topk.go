@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 )
 
@@ -170,10 +171,9 @@ type disjTermRange struct {
 }
 
 type disjPostCursor struct {
-	pos  int
-	end  int
-	cur  uint32
-	done bool
+	pos int
+	end int
+	cur uint32
 }
 
 // ErrDisjunctiveInvalidInput reports invalid build parameters.
@@ -246,44 +246,62 @@ func (idx *recencyTermIndex) rangePostingCount(lo, hi int) int {
 	return int(idx.postOffs[hi] - idx.postOffs[lo])
 }
 
-type termPostPair struct {
-	termIdx int
-	docID   uint32
+type recencyTermRef struct {
+	key []byte
+	id  uint32
+}
+
+type recencyTermDict struct {
+	ids   bytemap.Table[uint32]
+	lists [][]uint32
+}
+
+func (d *recencyTermDict) add(term []byte, docID uint32) {
+	id, inserted := d.ids.GetOrPut(term, uint32(len(d.lists)))
+	if inserted {
+		d.lists = append(d.lists, []uint32{docID})
+		return
+	}
+	d.lists[id] = append(d.lists[id], docID)
 }
 
 // buildRecencyTermIndex seals raw (term, docID) entries into a pointer-free
 // sorted dictionary with deduplicated postings per term. When rankOf is nil,
 // postings are sorted ascending by docID; when non-nil, postings are sorted
 // ascending by (rankOf[docID], docID) so scans can break at a rank cutoff.
-func buildRecencyTermIndex(dict map[string][]uint32, rankOf []uint32) recencyTermIndex {
-	if len(dict) == 0 {
+func buildRecencyTermIndex(dict *recencyTermDict, rankOf []uint32) recencyTermIndex {
+	if dict == nil || dict.ids.Len() == 0 {
 		return recencyTermIndex{}
 	}
-	terms := make([]string, 0, len(dict))
+	refs := make([]recencyTermRef, 0, dict.ids.Len())
 	totalTermBytes := 0
 	totalPostings := 0
-	for t, list := range dict {
+	dict.ids.Iterate(func(key []byte, id uint32) bool {
+		list := dict.lists[id]
 		if len(list) == 0 {
-			continue
+			return true
 		}
-		terms = append(terms, t)
-		totalTermBytes += len(t)
+		refs = append(refs, recencyTermRef{key: key, id: id})
+		totalTermBytes += len(key)
 		totalPostings += len(list)
-	}
-	if len(terms) == 0 {
+		return true
+	})
+	if len(refs) == 0 {
 		return recencyTermIndex{}
 	}
-	slices.Sort(terms)
+	slices.SortFunc(refs, func(a, b recencyTermRef) int {
+		return bytes.Compare(a.key, b.key)
+	})
 
-	termOffs := make([]uint32, len(terms)+1)
+	termOffs := make([]uint32, len(refs)+1)
 	termData := make([]byte, 0, totalTermBytes)
-	postOffs := make([]uint32, len(terms)+1)
+	postOffs := make([]uint32, len(refs)+1)
 	postings := make([]uint32, 0, totalPostings)
 
-	for i, t := range terms {
+	for i, ref := range refs {
 		termOffs[i] = uint32(len(termData))
-		termData = append(termData, t...)
-		list := dict[t]
+		termData = append(termData, ref.key...)
+		list := dict.lists[ref.id]
 		// Always sort & dedup by docID first, then optionally re-order by rankOf.
 		slices.Sort(list)
 		u := 0
@@ -306,8 +324,8 @@ func buildRecencyTermIndex(dict map[string][]uint32, rankOf []uint32) recencyTer
 		postOffs[i] = uint32(len(postings))
 		postings = append(postings, list...)
 	}
-	termOffs[len(terms)] = uint32(len(termData))
-	postOffs[len(terms)] = uint32(len(postings))
+	termOffs[len(refs)] = uint32(len(termData))
+	postOffs[len(refs)] = uint32(len(postings))
 	return recencyTermIndex{
 		termOffs: termOffs,
 		termData: termData,
@@ -368,7 +386,7 @@ func BuildDisjunctiveORTopKIndex(
 		residuals = make([]uint64, nEnt)
 	}
 	entityIDToRank := make(map[uint32]uint32, nEnt)
-	titleDict := make(map[string][]uint32)
+	var titleDict recencyTermDict
 	var tsv pgfts.TSVector
 
 	for rank, orig := range order {
@@ -390,14 +408,14 @@ func BuildDisjunctiveORTopKIndex(
 			pgfts.ToTSVectorInto(&tsv, cfg, e.Title)
 			for i := range tsv.Entries {
 				ent := tsv.Entries[i]
-				term := string(tsv.Arena[ent.ArenaOff : ent.ArenaOff+ent.ArenaLen])
-				titleDict[term] = append(titleDict[term], uint32(rank))
+				term := tsv.Arena[ent.ArenaOff : ent.ArenaOff+ent.ArenaLen]
+				titleDict.add(term, uint32(rank))
 			}
 		}
 	}
 
 	accountToProf := make(map[uint32]uint32, nProf)
-	profileDict := make(map[string][]uint32)
+	var profileDict recencyTermDict
 	for pi, p := range profiles {
 		if _, dup := accountToProf[p.AccountID]; dup {
 			return nil, ErrDisjunctiveInvalidInput
@@ -407,8 +425,8 @@ func BuildDisjunctiveORTopKIndex(
 			pgfts.ToTSVectorInto(&tsv, cfg, p.Name)
 			for i := range tsv.Entries {
 				ent := tsv.Entries[i]
-				term := string(tsv.Arena[ent.ArenaOff : ent.ArenaOff+ent.ArenaLen])
-				profileDict[term] = append(profileDict[term], uint32(pi))
+				term := tsv.Arena[ent.ArenaOff : ent.ArenaOff+ent.ArenaLen]
+				profileDict.add(term, uint32(pi))
 			}
 		}
 	}
@@ -479,8 +497,8 @@ func BuildDisjunctiveORTopKIndex(
 		profileMinRank:    profileMinRank,
 		profileMemberOffs: newOffs,
 		profileMembers:    compact,
-		titleIdx:          buildRecencyTermIndex(titleDict, nil),
-		profileIdx:        buildRecencyTermIndex(profileDict, profileMinRank),
+		titleIdx:          buildRecencyTermIndex(&titleDict, nil),
+		profileIdx:        buildRecencyTermIndex(&profileDict, profileMinRank),
 	}, nil
 }
 

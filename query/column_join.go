@@ -247,21 +247,6 @@ func (h *colHash) build(chain bool) error {
 	return nil
 }
 
-// mayContainPacked exposes the build-side L1 SplitBlockBloom64 (or dense array)
-// so fact-table scans can reject non-matching packed keys before decoding payload columns.
-func (h *colHash) mayContainPacked(key uint64) bool {
-	if h.rows == 0 {
-		return false
-	}
-	if h.dense {
-		return key < uint64(len(h.heads)) && h.heads[key] != 0
-	}
-	if h.bloom.Active() {
-		return h.bloom.MayContainUint64(key)
-	}
-	return true
-}
-
 // mayContainInt64 tests a single-column int64 probe key against the build-side
 // direct array or L1 SplitBlockBloom64 without touching h.slots.
 func (h *colHash) mayContainInt64(k int64) bool {

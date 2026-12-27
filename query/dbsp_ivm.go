@@ -645,16 +645,6 @@ func (t *ivmValTreap) findMaxPos(root int32) (int64, bool) {
 	return t.findMaxPos(n.left)
 }
 
-func (t *ivmValTreap) freeSubtree(root int32) {
-	if root < 0 {
-		return
-	}
-	l, r := t.nodes[root].left, t.nodes[root].right
-	t.freeSubtree(l)
-	t.freeSubtree(r)
-	t.free = append(t.free, root)
-}
-
 // Rank treap orders live groups by (Sum DESC, GroupKey ASC) for O(K + log G) Top-K.
 type ivmRankNode struct {
 	sum   int64

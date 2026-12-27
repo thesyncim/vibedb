@@ -155,12 +155,11 @@ func init() {
 // After warming its group/top-K buffers, Run executes with 0 B/op, 0 allocs/op.
 // Not safe for concurrent use by multiple goroutines.
 type VecVM struct {
-	i64   [VecVMNumI64Regs][VecVMVectorLen]int64
-	f64   [VecVMNumF64Regs][VecVMVectorLen]float64
-	u32   [VecVMNumU32Regs][VecVMVectorLen]uint32
-	sel   [VecVMNumSelRegs][VecVMVectorLen]uint16
-	mask  [VecVMNumMaskRegs][VecVMMaskWords]uint64
-	nulls [VecVMNumI64Regs][VecVMMaskWords]uint64
+	i64  [VecVMNumI64Regs][VecVMVectorLen]int64
+	f64  [VecVMNumF64Regs][VecVMVectorLen]float64
+	u32  [VecVMNumU32Regs][VecVMVectorLen]uint32
+	sel  [VecVMNumSelRegs][VecVMVectorLen]uint16
+	mask [VecVMNumMaskRegs][VecVMMaskWords]uint64
 
 	selLen   [VecVMNumSelRegs]int
 	accSum   [VecVMNumAccRegs]int64
@@ -294,16 +293,6 @@ func (vm *VecVM) ensureTopKCap(k int) {
 	if cap(vm.topKHeap) < k {
 		vm.topKHeap = make([]VecTopKEntry, 0, k)
 	}
-}
-
-func (vm *VecVM) topKPushCandidate(v int64, rowID int64, k int, isMin bool) {
-	if len(vm.topKHeap) == k {
-		root := vm.topKHeap[0].Val
-		if (!isMin && v < root) || (isMin && v > root) {
-			return
-		}
-	}
-	vm.topKPush(v, rowID, k, isMin)
 }
 
 func (vm *VecVM) topKPush(val, rowID int64, k int, isMin bool) {

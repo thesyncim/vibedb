@@ -385,15 +385,11 @@ func TestCompressedExecEndToEndBenchmarkReport(t *testing.T) {
 	var (
 		totalJSONBytes uint64
 		totalDiskBytes uint64
-		partTables     []*durable.Table
-		partFiles      []*os.File
 		partSnaps      []*durable.Snapshot
 	)
 	for bi := 0; bi < numBlocks; bi++ {
 		p := filepath.Join(dir, fmt.Sprintf("part_%d.vjc", bi))
 		tbl, f := openExecTestTable(t, p, execTestLogSpecs())
-		partTables = append(partTables, tbl)
-		partFiles = append(partFiles, f)
 		defer f.Close()
 		defer tbl.Close()
 

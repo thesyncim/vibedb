@@ -336,18 +336,6 @@ func vecTopKInt64Nullable(
 	return dst
 }
 
-// worseInt64 reports whether a should rank AFTER b (i.e. a is closer to eviction
-// from the top-k set). Ties break by ascending row index, so larger idx is worse.
-func worseInt64(a, b vecTopKInt64Entry, desc bool) bool {
-	if a.key != b.key {
-		if desc {
-			return a.key < b.key
-		}
-		return a.key > b.key
-	}
-	return a.idx > b.idx
-}
-
 func siftDownInt64(heap []vecTopKInt64Entry, root, n int, desc bool) {
 	item := heap[root]
 	if !desc {

@@ -76,10 +76,6 @@ func (w *windowOutputWriter) remainingBudget() int64 {
 	return saturatedBytes(slack, rem)
 }
 
-func (w *windowOutputWriter) alloc(need int) []byte {
-	return w.dst.allocGrowHint(need, w.initialCap, w.remainingBudget())
-}
-
 func (w *windowOutputWriter) allocSpan(need int) (slabID, off uint32, dst []byte) {
 	return w.dst.allocGrowHintSpan(need, w.initialCap, w.remainingBudget())
 }

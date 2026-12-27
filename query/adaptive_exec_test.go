@@ -164,7 +164,7 @@ func TestAdaptiveJoinExecLEOFeedback(t *testing.T) {
 	exec.ConfigureFeedback(leo, key, 1, estRows)
 	exec.AddBuildBatch(build)
 	exec.FinalizeBuild()
-	dst = exec.ProbeBatch(probe, dst)
+	_ = exec.ProbeBatch(probe, dst)
 	stats := exec.Finish()
 
 	if !stats.Switched || !stats.FeedbackRecorded {

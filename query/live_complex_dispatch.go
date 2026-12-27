@@ -705,7 +705,6 @@ type liveComplexScratch struct {
 	explain  LiveComplexExplainInfo
 	active   bool
 	snapHook bool // true only when caller opted into live snapshot interception
-	intBuf   []int64
 }
 
 // InstallLiveComplexBinding attaches a snapshot-pinned binding and reusable
