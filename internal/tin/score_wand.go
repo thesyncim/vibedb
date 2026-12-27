@@ -97,15 +97,6 @@ func (ix *Index) scoreOrTopKFiltered(sc *queryScratch, q Query, topK int, fs *fi
 		float64(ix.tokens)/float64(max(ix.nDocs, 1)), nil, fs == nil)
 }
 
-// scoreOrWandTopK appends an all-term OR's best topK hits in rank order,
-// reporting false when the shape or selectivity favors streaming:
-// unexpanded term kids only, topK > 0, and the pre-gate must pass. df is
-// the shared view's document frequency (global for one index).
-func (ix *Index) scoreOrWandTopK(sc *queryScratch, kids []Query, boost float64, topK int, out []Scored,
-	nDocs int, avg float64, df func(term uint64) int) ([]Scored, bool) {
-	return ix.scoreOrWandTopKImpl(sc, kids, boost, topK, nil, nil, out, nDocs, avg, df, true)
-}
-
 // scoreOrWandTopKAlways runs Block-Max WAND unconditionally for all-term ORs
 // under caller-supplied global corpus statistics (used by distributed shard
 // search so no shard ever declines a valid all-term OR).

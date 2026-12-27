@@ -1,7 +1,6 @@
 // Package hnsw provides a zero-allocation, SIMD-accelerated, crash-safe
 // Hierarchical Navigable Small World (HNSW) approximate nearest neighbor index
-// for high-dimensional float32, SQ8, and 4-bit SQ4 quantized vectors, plus a
-// zero-alloc distributed multi-shard scatter-gather coordinator.
+// for high-dimensional float32, SQ8, and 4-bit SQ4 quantized vectors.
 //
 // It supports all three PostgreSQL pgvector distance operators:
 //   - MetricCosine       (<=>): cosine distance 1 - cos(a, b) via pre-normalized unit vectors

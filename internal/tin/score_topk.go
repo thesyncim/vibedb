@@ -31,14 +31,10 @@ import "github.com/thesyncim/vibedb/internal/filterset"
 // stays exact. A 1e-9 relative margin under the threshold keeps float
 // rounding from ever skipping a boundary tie.
 
-// scoreSingleTopK appends the term's best topK hits in rank order,
+// scoreSingleTopKFiltered appends the term's best topK hits in rank order,
 // reporting false when the query falls outside the fast path (missing
 // term, empty index, or topK outside 1..nHits-1, which the old pipeline
 // serves directly).
-func (ix *Index) scoreSingleTopK(sc *queryScratch, term uint64, boost float64, topK int, out []Scored) ([]Scored, bool) {
-	return ix.scoreSingleTopKFiltered(sc, term, boost, topK, nil, nil, out)
-}
-
 func (ix *Index) scoreSingleTopKFiltered(sc *queryScratch, term uint64, boost float64, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, bool) {
 	p := ix.postingsOf(term)
 	if p == nil || ix.nDocs == 0 {

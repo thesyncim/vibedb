@@ -88,41 +88,6 @@ func TestRegression_NaNTopKAndLUTScalarBounds(t *testing.T) {
 	if len(ri) != 1 || ri[0] != 1 || rd[0] != 0.5 {
 		t.Fatalf("rabitqExTopKInsert NaN corrupted result: ids=%v dists=%v", ri, rd)
 	}
-	top := insertHybridTopK([]HybridResult{{ID: 1, Score: 0.5}}, 1, HybridResult{ID: 2, Score: float32(math.NaN())})
-	if len(top) != 1 || top[0].ID != 1 {
-		t.Fatalf("insertHybridTopK NaN corrupted result: %+v", top)
-	}
-
-	// maxHammingThreshold must return dim+1 on NaN (matching amd64/arm64).
-	if h := maxHammingThreshold(64, 0.0, 1.0, []ivfCandidate{{score: float32(math.NaN())}}, 1); h != 65 {
-		t.Fatalf("maxHammingThreshold(NaN) = %d, want 65", h)
-	}
-
-	// mergeEntryLess strict weak ordering on NaN.
-	a := mergeEntry{res: SearchResult{ID: 1, Distance: float32(math.NaN())}}
-	b := mergeEntry{res: SearchResult{ID: 2, Distance: 1.0}}
-	if !mergeEntryLess(b, a) || mergeEntryLess(a, b) {
-		t.Fatal("mergeEntryLess NaN ordering violated")
-	}
-}
-
-func TestRegression_HybridCascadeSingleVectorRoundTrip(t *testing.T) {
-	vec := []float32{1, 2, 3, 4, 5, 6, 7, 8}
-	hc, err := BuildHybridCascade([]uint32{42}, vec, 8)
-	if err != nil {
-		t.Fatalf("BuildHybridCascade 1-vec: %v", err)
-	}
-	raw, err := hc.MarshalInto(nil)
-	if err != nil {
-		t.Fatalf("MarshalInto 1-vec: %v", err)
-	}
-	dec, err := OpenHybridCascade(raw)
-	if err != nil {
-		t.Fatalf("OpenHybridCascade 1-vec: %v", err)
-	}
-	if dec.Len() != 1 {
-		t.Fatalf("decoded Len = %d, want 1", dec.Len())
-	}
 }
 
 func TestRegression_FilteredVVRSmallDegreeSeedPanic(t *testing.T) {

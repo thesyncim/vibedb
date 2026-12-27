@@ -293,13 +293,6 @@ func popXorBytesScalar(a, b []byte) int {
 	return total
 }
 
-func reconstruct2BitDot(dimF float32, qm, dm Q2Meta, intDot int) float32 {
-	return dimF*qm.Offset*dm.Offset +
-		qm.Offset*dm.Scale*dm.SumCode +
-		dm.Offset*qm.Scale*qm.SumCode +
-		qm.Scale*dm.Scale*float32(intDot)
-}
-
 // maxSim2BitStridedScalar evaluates 2-bit bitplane MaxSim where each token occupies
 // 2*planeBytes bytes: [hiPlane (planeBytes)][loPlane (planeBytes)].
 // Uses 4x1 fused single-pass uint64 POPCNT loading each document plane once.

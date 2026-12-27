@@ -198,10 +198,6 @@ func (idx *Index) setDeletedLocked(nodeID uint32) {
 	}
 }
 
-func (idx *Index) isDeleted(nodeID uint32) bool {
-	return (idx.deleted[nodeID>>6] & (uint64(1) << (nodeID & 63))) != 0
-}
-
 // Stats returns a snapshot of index counts and memory accounting.
 func (idx *Index) Stats() Stats {
 	idx.mu.RLock()

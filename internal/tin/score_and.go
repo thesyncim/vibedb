@@ -449,27 +449,6 @@ func (ix *Index) sealedBlockFindRow(sc *queryScratch, s *sealedPostings, b int, 
 	return linearBlockRow(s, b, doc)
 }
 
-// listPos resolves one document's position in either layout: binary
-// search over the open array, block index plus cached search sealed.
-func (ix *Index) listPos(sc *queryScratch, p *postings, doc DocID) (int, bool) {
-	if p.sealed == nil {
-		lo, hi := 0, len(p.ids)
-		for lo < hi {
-			m := lo + (hi-lo)/2
-			if p.ids[m] < doc {
-				lo = m + 1
-			} else {
-				hi = m
-			}
-		}
-		if lo < len(p.ids) && p.ids[lo] == doc {
-			return lo, true
-		}
-		return 0, false
-	}
-	return ix.sealedFindRow(sc, p.sealed, doc)
-}
-
 // andKidScores accumulates one term kid's boost-scaled BM25 over keep
 // into sums, reading frequencies by position. Positions below the list's
 // odd tail stage for the kernel; a matched tail runs scalar, exactly

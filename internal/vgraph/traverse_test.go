@@ -357,7 +357,7 @@ func TestEpochWraparoundFullSliceClearAcrossGraphSizes(t *testing.T) {
 	buildChain := func(n uint32) *Reader {
 		b := NewBuilder(1)
 		for i := uint32(0); i < n; i++ {
-			tr := TreeLink{Parent: InvalidNodeID, SubtreeEnd: i}
+			var tr TreeLink
 			if i == 0 {
 				tr = TreeLink{Parent: InvalidNodeID, SubtreeEnd: n - 1}
 			} else {
