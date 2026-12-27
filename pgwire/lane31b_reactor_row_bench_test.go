@@ -229,21 +229,6 @@ func BenchmarkLane31BRowEncoderFixedBin(b *testing.B) {
 	}
 }
 
-func BenchmarkLane31BVectoredMixed(b *testing.B) {
-	const rows = 4096
-	cols := makeVectoredFixture(rows)
-	enc := NewVectoredRowBatchEncoder()
-	nop := func([]byte) error { return nil }
-	mixedFmts := []int16{formatBinary, formatText, formatBinary, formatText, formatText, formatBinary}
-	b.ReportAllocs()
-	for b.Loop() {
-		enc.Reset()
-		if err := enc.EncodeBatchFormats(cols, rows, mixedFmts, nop); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkLane31BReactorRingWrappedDrain(b *testing.B) {
 	var r reactorRing
 	payload := make([]byte, 3000)
