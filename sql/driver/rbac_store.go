@@ -1330,23 +1330,24 @@ func ApplyCreateRole(cur RBACCatalogSnapshot, s *sqlast.CreateRoleStmt) (RBACCat
 	if err := checkCatalogRoleCount(len(next.Roles) + 1); err != nil {
 		return cur, false, err
 	}
-	existing := make(map[string]struct{}, len(next.Roles))
-	for i := range next.Roles {
-		existing[next.Roles[i].Name] = struct{}{}
-	}
 	var inRoles []string
 	if len(s.InRoles) != 0 {
-		seen := make(map[string]struct{}, len(s.InRoles))
+		var existing bytemap.Set
+		existing.Reserve(len(next.Roles))
+		for i := range next.Roles {
+			existing.AddString(next.Roles[i].Name)
+		}
+		var seen bytemap.Set
+		seen.Reserve(len(s.InRoles))
 		inRoles = make([]string, 0, len(s.InRoles))
 		for _, parent := range s.InRoles {
 			if parent == s.Name {
 				return cur, false, fmt.Errorf("%w: role %q cannot be a member of itself", ErrRoleCycle, s.Name)
 			}
-			if _, ok := existing[parent]; !ok {
+			if !existing.HasString(parent) {
 				return cur, false, fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
 			}
-			if _, dup := seen[parent]; !dup {
-				seen[parent] = struct{}{}
+			if seen.AddString(parent) {
 				inRoles = append(inRoles, strings.Clone(parent))
 			}
 		}
