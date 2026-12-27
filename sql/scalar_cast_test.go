@@ -95,6 +95,34 @@ func TestPostgreSQLTypecastKeepsJSONOperatorBelowUnary(t *testing.T) {
 	}
 }
 
+func TestScalarCastTargetSpellings(t *testing.T) {
+	for _, tt := range []struct {
+		target string
+		cast   ScalarCastTarget
+		hint   ScalarCastHint
+	}{
+		{"pg_catalog.int8", ScalarCastNumeric, ScalarCastHintInt8},
+		{"double precision", ScalarCastNumeric, ScalarCastHintFloat8},
+		{"timestamp with time zone", ScalarCastText, ScalarCastHintTimestamptz},
+		{"timestamp without time zone", ScalarCastText, ScalarCastHintTimestamp},
+		{"vector(3)", ScalarCastVector, ScalarCastHintNone},
+		{"int4[]", ScalarCastArray, ScalarCastHintNone},
+	} {
+		src := "SELECT a::" + tt.target + ", CAST(a AS " + tt.target + ") FROM docs"
+		stmt, err := Parse(src)
+		if err != nil {
+			t.Fatalf("%s: %v", src, err)
+		}
+		short, long := stmt.Columns[0].Scalar, stmt.Columns[1].Scalar
+		name := strings.TrimPrefix(tt.target, "pg_catalog.")
+		if short == nil || long == nil || short.Cast != tt.cast || short.CastHint != tt.hint ||
+			!SameScalarExpr(short, long) || short.TargetPos != strings.Index(src, name) ||
+			long.TargetPos != strings.LastIndex(src, name) {
+			t.Fatalf("%s: unexpected cast targets %+v and %+v", src, short, long)
+		}
+	}
+}
+
 func TestScalarCastUnsupportedTargetsAndFormsArePositioned0A000(t *testing.T) {
 	tests := []struct {
 		source string
@@ -106,6 +134,10 @@ func TestScalarCastUnsupportedTargetsAndFormsArePositioned0A000(t *testing.T) {
 		{`SELECT a::"text" FROM docs`, `"text"`},
 		{`SELECT a::text[1] FROM docs`, "["},
 		{`SELECT a::public.text FROM docs`, "public"},
+		{`SELECT CAST(a AS public.vector(3)) FROM docs`, "public"},
+		{`SELECT CAST(a AS "char") FROM docs`, `"char"`},
+		{`SELECT a::pg_catalog."text" FROM docs`, `"text"`},
+		{`SELECT CAST(a AS pg_catalog."text") FROM docs`, `"text"`},
 	}
 	for _, test := range tests {
 		_, err := Parse(test.source)

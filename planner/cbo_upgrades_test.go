@@ -4,12 +4,8 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"slices"
-	"strings"
 	"testing"
 )
-
-// --- In-memory SQL 3-valued relational evaluator for exact rewrite verification ---
 
 type triVal uint8
 
@@ -157,296 +153,6 @@ func evalCompare3Val(op PredKind, lv, rv string) triVal {
 	return triFalse
 }
 
-func evalRelNode(n *RelNode, tables map[string][]evalRow) []evalRow {
-	if n == nil {
-		return nil
-	}
-	switch n.Op {
-	case OpLogicalEmpty:
-		return nil
-	case OpLogicalScan:
-		src := tables[n.Table]
-		out := make([]evalRow, 0, len(src))
-		for _, r := range src {
-			// Project raw row onto scan's ColumnIDs (mapping by table alias/col index).
-			// Tests bind table rows directly to the scan's ColumnIDs.
-			ok := true
-			for _, f := range n.PushedFilters {
-				if evalPred3Val(f, r) != triTrue {
-					ok = false
-					break
-				}
-			}
-			if !ok {
-				continue
-			}
-			row := make(evalRow, len(n.Columns))
-			for _, c := range n.Columns {
-				if v, exists := r[c]; exists {
-					row[c] = v
-				} else {
-					row[c] = "null"
-				}
-			}
-			out = append(out, row)
-			if n.HasPushedLim && int64(len(out)) >= n.PushedLimit {
-				break
-			}
-		}
-		return out
-	case OpLogicalFilter:
-		in := evalRelNode(n.Children[0], tables)
-		out := make([]evalRow, 0, len(in))
-		for _, r := range in {
-			if evalPred3Val(n.Predicate, r) == triTrue {
-				out = append(out, r)
-			}
-		}
-		return out
-	case OpLogicalProject:
-		in := evalRelNode(n.Children[0], tables)
-		out := make([]evalRow, 0, len(in))
-		for _, r := range in {
-			nr := make(evalRow, len(n.Projections))
-			for _, item := range n.Projections {
-				if item.IsConstant {
-					nr[item.OutputCol] = item.ConstantJSON
-				} else if item.IsPassThrough {
-					nr[item.OutputCol] = r[item.InputCol]
-				}
-			}
-			out = append(out, nr)
-		}
-		return out
-	case OpLogicalJoin, OpLogicalSemiJoin, OpLogicalAntiJoin:
-		leftRows := evalRelNode(n.Children[0], tables)
-		rightRows := evalRelNode(n.Children[1], tables)
-		lCols := n.Children[0].Props.EffectiveOutputCols().ToSlice()
-		rCols := n.Children[1].Props.EffectiveOutputCols().ToSlice()
-		jt := n.JoinType
-		if n.Op == OpLogicalSemiJoin {
-			jt = JoinSemi
-		} else if n.Op == OpLogicalAntiJoin {
-			jt = JoinAnti
-		}
-		merge := func(l, r evalRow) evalRow {
-			m := make(evalRow, len(lCols)+len(rCols))
-			for _, c := range lCols {
-				if l != nil {
-					m[c] = l[c]
-				} else {
-					m[c] = "null"
-				}
-			}
-			for _, c := range rCols {
-				if r != nil {
-					m[c] = r[c]
-				} else {
-					m[c] = "null"
-				}
-			}
-			return m
-		}
-		var out []evalRow
-		switch jt {
-		case JoinInner, JoinCross:
-			for _, l := range leftRows {
-				for _, r := range rightRows {
-					m := merge(l, r)
-					if evalPred3Val(n.Predicate, m) == triTrue {
-						out = append(out, m)
-					}
-				}
-			}
-		case JoinLeft:
-			for _, l := range leftRows {
-				matched := false
-				for _, r := range rightRows {
-					m := merge(l, r)
-					if evalPred3Val(n.Predicate, m) == triTrue {
-						out = append(out, m)
-						matched = true
-					}
-				}
-				if !matched {
-					out = append(out, merge(l, nil))
-				}
-			}
-		case JoinRight:
-			for _, r := range rightRows {
-				matched := false
-				for _, l := range leftRows {
-					m := merge(l, r)
-					if evalPred3Val(n.Predicate, m) == triTrue {
-						out = append(out, m)
-						matched = true
-					}
-				}
-				if !matched {
-					out = append(out, merge(nil, r))
-				}
-			}
-		case JoinFull:
-			rightMatched := make([]bool, len(rightRows))
-			for _, l := range leftRows {
-				matched := false
-				for ri, r := range rightRows {
-					m := merge(l, r)
-					if evalPred3Val(n.Predicate, m) == triTrue {
-						out = append(out, m)
-						matched = true
-						rightMatched[ri] = true
-					}
-				}
-				if !matched {
-					out = append(out, merge(l, nil))
-				}
-			}
-			for ri, r := range rightRows {
-				if !rightMatched[ri] {
-					out = append(out, merge(nil, r))
-				}
-			}
-		case JoinSemi:
-			for _, l := range leftRows {
-				for _, r := range rightRows {
-					m := merge(l, r)
-					if evalPred3Val(n.Predicate, m) == triTrue {
-						out = append(out, l)
-						break
-					}
-				}
-			}
-		case JoinAnti:
-			for _, l := range leftRows {
-				matched := false
-				for _, r := range rightRows {
-					m := merge(l, r)
-					if evalPred3Val(n.Predicate, m) == triTrue {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					out = append(out, l)
-				}
-			}
-		}
-		return out
-	case OpLogicalSort:
-		rows := slices.Clone(evalRelNode(n.Children[0], tables))
-		sortEvalRows(rows, n.OrderBy)
-		return rows
-	case OpLogicalLimit:
-		rows := evalRelNode(n.Children[0], tables)
-		return sliceEvalRows(rows, n.Offset, n.Limit, n.HasLimit)
-	case OpLogicalTopN:
-		rows := slices.Clone(evalRelNode(n.Children[0], tables))
-		sortEvalRows(rows, n.OrderBy)
-		return sliceEvalRows(rows, n.Offset, n.Limit, true)
-	case OpLogicalUnionAll:
-		var out []evalRow
-		for bi, c := range n.Children {
-			branchRows := evalRelNode(c, tables)
-			if len(n.BranchColMaps) == len(n.Children) {
-				outCols := n.Columns
-				for _, br := range branchRows {
-					mapped := make(evalRow, len(outCols))
-					for ci, oc := range outCols {
-						mapped[oc] = br[n.BranchColMaps[bi][ci]]
-					}
-					out = append(out, mapped)
-				}
-			} else {
-				out = append(out, branchRows...)
-			}
-		}
-		return out
-	default:
-		panic(fmt.Sprintf("unsupported op %s in evaluator", n.Op))
-	}
-}
-
-func sortEvalRows(rows []evalRow, order []OrderingColumn) {
-	slices.SortStableFunc(rows, func(a, b evalRow) int {
-		for _, term := range order {
-			va, vb := a[term.Column], b[term.Column]
-			aNull := va == "" || va == "null"
-			bNull := vb == "" || vb == "null"
-			if aNull && bNull {
-				continue
-			}
-			if aNull {
-				if term.NullsFirst {
-					return -1
-				}
-				return 1
-			}
-			if bNull {
-				if term.NullsFirst {
-					return 1
-				}
-				return -1
-			}
-			cmp, _ := compareScalarJSON(va, vb)
-			if cmp != 0 {
-				if term.Direction == Descending {
-					return -cmp
-				}
-				return cmp
-			}
-		}
-		return 0
-	})
-}
-
-func sliceEvalRows(rows []evalRow, offset, limit int64, hasLimit bool) []evalRow {
-	if offset >= int64(len(rows)) {
-		return nil
-	}
-	rows = rows[offset:]
-	if hasLimit && limit < int64(len(rows)) {
-		rows = rows[:limit]
-	}
-	return rows
-}
-
-func formatEvalRows(rows []evalRow, cols []ColumnID, sortBag bool) []string {
-	out := make([]string, len(rows))
-	for i, r := range rows {
-		var b strings.Builder
-		for ci, c := range cols {
-			if ci > 0 {
-				b.WriteByte('|')
-			}
-			v := r[c]
-			if v == "" {
-				v = "null"
-			}
-			b.WriteString(v)
-		}
-		out[i] = b.String()
-	}
-	if sortBag {
-		slices.Sort(out)
-	}
-	return out
-}
-
-func assertRelationalEquivalence(t *testing.T, name string, orig, opt *RelNode, tables map[string][]evalRow, cols []ColumnID, ordered bool) {
-	t.Helper()
-	orig.DeriveProperties()
-	opt.DeriveProperties()
-	gotOrig := formatEvalRows(evalRelNode(orig, tables), cols, !ordered)
-	gotOpt := formatEvalRows(evalRelNode(opt, tables), cols, !ordered)
-	if !slices.Equal(gotOrig, gotOpt) {
-		t.Fatalf("%s: relational mismatch!\norig rows: %v\nopt  rows: %v\norig tree:\n%s\nopt tree:\n%s",
-			name, gotOrig, gotOpt, orig.FormatTree(), opt.FormatTree())
-	}
-}
-
-// --- 1. 3-Valued Predicate Folding & Boolean Simplification Tests ---
-
 func TestRelationalEquivalencePredicateFolding3ValuedNullSemantics(t *testing.T) {
 	// Test rows covering NULL, boundary values, matching, and non-matching scalars.
 	rows := []evalRow{
@@ -549,10 +255,6 @@ func TestRelationalEquivalencePredicateFolding3ValuedNullSemantics(t *testing.T)
 		})
 	}
 }
-
-// --- 2. Join Predicate Pushdown, Equivalence Propagation & Outer Join Safety ---
-
-// --- 3. Selectivity & Cardinality Estimation Tests ---
 
 func TestSelectivityEstimationComprehensive(t *testing.T) {
 	cat, err := NewStatisticsCatalog(1, []TableStatistics{{
@@ -758,8 +460,6 @@ func TestSelectivityEstimationComprehensive(t *testing.T) {
 		t.Fatalf("multi-key EstimateJoinCardinality collapsed to %.1f (expected backoff > 10000)", multiEst)
 	}
 }
-
-// --- 4. Join Ordering & Physical Join Costing Plan-Quality Tests ---
 
 func TestJoinOrderingAndPhysicalCostingPlanQuality(t *testing.T) {
 	t.Run("symmetric-index-nested-loop-join-regardless-of-table-order", func(t *testing.T) {
@@ -1106,8 +806,6 @@ func TestJoinOrderingAndPhysicalCostingPlanQuality(t *testing.T) {
 		}
 	})
 }
-
-// --- 5. Benchmarks ---
 
 func BenchmarkPlannerSelectivityMultiPred(b *testing.B) {
 	cat, err := NewStatisticsCatalog(1, []TableStatistics{{
