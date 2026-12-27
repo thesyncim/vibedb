@@ -27,61 +27,68 @@ type TableBatch struct {
 
 var errTableBatch = errors.New("query: a table batch does not match the prepared columns")
 
-// tableBatchColumnIndex indexes table names to their declared column lists in a
-// pointer-free bytemap.Table backed by a flat slice so internal table-batch
-// validation and binding avoid map[string] lookups.
+// A tableBatchColumnIndex is shared by every query in a single preparation.
+// Small joins can borrow the names and column lists in one short slice. Use a
+// hash table for larger catalogs to bound the cost of each reference.
 type tableBatchColumnIndex struct {
-	index bytemap.Table[uint32]
-	cols  [][]string
+	small  []tableBatchFields
+	byName bytemap.Table[[]string]
 }
 
-func indexTableBatchColumns(columns map[string][]string) tableBatchColumnIndex {
-	if len(columns) == 0 {
-		return tableBatchColumnIndex{}
-	}
-	var tc tableBatchColumnIndex
-	tc.index.Reserve(len(columns))
-	tc.cols = make([][]string, 0, len(columns))
-	for name, names := range columns {
-		tc.index.PutString(name, uint32(len(tc.cols)))
-		tc.cols = append(tc.cols, names)
-	}
-	return tc
+type tableBatchFields struct {
+	table string
+	names []string
 }
 
 func (tc *tableBatchColumnIndex) lookup(name string) ([]string, bool) {
-	idx, ok := tc.index.GetString(name)
-	if !ok {
+	if tc == nil {
 		return nil, false
 	}
-	return tc.cols[idx], true
+	if tc.small == nil {
+		return tc.byName.GetString(name)
+	}
+	for i := range tc.small {
+		if tc.small[i].table == name {
+			return tc.small[i].names, true
+		}
+	}
+	return nil, false
 }
 
 func (tc *tableBatchColumnIndex) has(name string) bool {
-	return tc.index.HasString(name)
-}
-
-func (tc *tableBatchColumnIndex) empty() bool {
-	return len(tc.cols) == 0
+	_, ok := tc.lookup(name)
+	return ok
 }
 
 // PrepareTableBatchJoin is [PrepareParsedStatementWithParameterTypes] for a
-// caller that holds the tables as columns. columns names the top-level fields
-// the statement reads of each table; its map[string][]string type is retained
-// as part of the exported API contract. Any statement whose physical tables are
-// all in columns (joins, single tables, nested JSON paths, CTEs, derived
-// tables, uncorrelated subqueries, set operations, DISTINCT ON, windows, and
-// ordered aggregates) then runs over [FromTableBatches], as
-// [Statement.ReadsTableBatches] reports; any other statement is prepared as
-// usual.
+// caller that holds the tables as columns. Each table name maps to the ordered
+// list of top-level fields the statement reads. If all physical tables are
+// present and the plan supports batches, [Statement.ReadsTableBatches] reports
+// that the statement accepts [FromTableBatches]. Otherwise preparation follows
+// the ordinary document path.
 func PrepareTableBatchJoin(
 	src string,
 	tree *sqlast.SelectStmt,
 	parameterTypes []ParameterType,
 	columns map[string][]string,
 ) (*Statement, error) {
-	tableCols := indexTableBatchColumns(columns)
-	if !canUseTableBatches(tree, &tableCols) {
+	if tree == nil || len(columns) == 0 {
+		return PrepareParsedStatementWithParameterTypes(src, tree, parameterTypes)
+	}
+	tableCols := new(tableBatchColumnIndex)
+	const linearLimit = 8
+	if len(columns) <= linearLimit {
+		tableCols.small = make([]tableBatchFields, 0, len(columns))
+		for table, names := range columns {
+			tableCols.small = append(tableCols.small, tableBatchFields{table, names})
+		}
+	} else {
+		tableCols.byName.Reserve(len(columns))
+		for table, names := range columns {
+			tableCols.byName.PutString(table, names)
+		}
+	}
+	if !canUseTableBatches(tree, tableCols) {
 		return PrepareParsedStatementWithParameterTypes(src, tree, parameterTypes)
 	}
 	if err := checkParameterTypes(tree, parameterTypes); err != nil {
@@ -89,13 +96,12 @@ func PrepareTableBatchJoin(
 	}
 	s, err := prepareTreeInCorrelationContext(
 		src, tree, 0, nil, 0, nil, parameterTypes,
-		unknownOutputPrepareMode{relationJoin: true, tableColumns: columns},
+		unknownOutputPrepareMode{tableColumns: tableCols},
 	)
 	if err != nil {
 		return nil, err
 	}
-	s.tryBindTableBatches(&tableCols, nil)
-	if !s.allReadsTableBatches(nil) {
+	if !s.tryBindTableBatches(tableCols, nil) {
 		s.Release()
 		return PrepareParsedStatementWithParameterTypes(src, tree, parameterTypes)
 	}
@@ -106,9 +112,6 @@ func PrepareTableBatchJoin(
 // canUseTableBatches reports whether every physical table read anywhere in tree
 // is present in columns and no unsupported feature requires document snapshots.
 func canUseTableBatches(tree *sqlast.SelectStmt, columns *tableBatchColumnIndex) bool {
-	if tree == nil || columns.empty() {
-		return false
-	}
 	if recursive, _ := RecursiveSQLStatementRequired(tree); recursive {
 		return false
 	}
@@ -123,15 +126,9 @@ func canUseTableBatches(tree *sqlast.SelectStmt, columns *tableBatchColumnIndex)
 		}
 		for i := range sub.From {
 			ref := &sub.From[i]
-			if ref.Kind == sqlast.RelationTable {
-				if ref.Lateral != nil {
-					ok = false
-					return nil
-				}
-				if !columns.has(ref.Name) {
-					ok = false
-					return nil
-				}
+			if ref.Kind == sqlast.RelationTable && (ref.Lateral != nil || !columns.has(ref.Name)) {
+				ok = false
+				return nil
 			}
 		}
 		if sub.Set != nil && !setExprTableBatchesOK(sub.Set.Root, columns) {
@@ -194,78 +191,9 @@ type tableBatchPlan struct {
 	numPaths   []tableBatchPath
 }
 
-func (s *Statement) tryBindTableBatches(columns *tableBatchColumnIndex, seen *[]*Statement) {
-	if s == nil {
-		return
-	}
-	if seen != nil {
-		if slices.Contains(*seen, s) {
-			return
-		}
-		*seen = append(*seen, s)
-	}
-	if s.distinctOn != nil {
-		s.distinctOn.input.tryBindTableBatches(columns, seen)
-		return
-	}
-	if s.extAgg != nil {
-		s.extAgg.input.tryBindTableBatches(columns, seen)
-		return
-	}
-	if s.nested != nil {
-		if s.nested.window != nil {
-			s.nested.window.input.tryBindTableBatches(columns, seen)
-			return
-		}
-		if s.nested.ctes != nil && s.nested.ownsCTEs {
-			if seen == nil {
-				var seenStack [8]*Statement
-				buf := append(seenStack[:0], s)
-				seen = &buf
-			}
-			for _, def := range s.nested.ctes.defs {
-				if def != nil {
-					def.stmt.tryBindTableBatches(columns, seen)
-				}
-			}
-		}
-		if s.nested.set != nil {
-			for i := range s.nested.set.leaves {
-				s.nested.set.leaves[i].stmt.tryBindTableBatches(columns, seen)
-			}
-			return
-		}
-		for i := range s.nested.subqueries {
-			s.nested.subqueries[i].stmt.tryBindTableBatches(columns, seen)
-		}
-		if s.nested.scalar != nil && s.nested.scalar.subqueries != nil {
-			for i := range s.nested.scalar.subqueries.entries {
-				s.nested.scalar.subqueries.entries[i].stmt.tryBindTableBatches(columns, seen)
-			}
-		}
-		if s.nested.relationJoin != nil {
-			for i := range s.nested.relationJoin.operands {
-				op := &s.nested.relationJoin.operands[i]
-				if op.stmt != nil {
-					op.stmt.tryBindTableBatches(columns, seen)
-				}
-			}
-			return
-		}
-		if s.nested.derived != nil {
-			if s.nested.derived.stmt != nil {
-				s.nested.derived.stmt.tryBindTableBatches(columns, seen)
-			}
-			return
-		}
-		if s.nested.cte != nil {
-			return
-		}
-	}
-	s.tryBindSingleTableBatch(s.tree, columns)
-}
-
-func (s *Statement) allReadsTableBatches(seen *[]*Statement) bool {
+// tryBindTableBatches binds each physical read and rejects the whole plan if
+// any read still needs documents. A CTE can be reached through multiple paths.
+func (s *Statement) tryBindTableBatches(columns *tableBatchColumnIndex, seen *[]*Statement) bool {
 	if s == nil {
 		return true
 	}
@@ -276,17 +204,17 @@ func (s *Statement) allReadsTableBatches(seen *[]*Statement) bool {
 		*seen = append(*seen, s)
 	}
 	if s.distinctOn != nil {
-		return s.distinctOn.input.allReadsTableBatches(seen)
+		return s.distinctOn.input.tryBindTableBatches(columns, seen)
 	}
 	if s.extAgg != nil {
-		return s.extAgg.input.allReadsTableBatches(seen)
+		return s.extAgg.input.tryBindTableBatches(columns, seen)
 	}
 	if s.nested != nil {
 		if len(s.nested.decorrelated) != 0 {
 			return false
 		}
 		if s.nested.window != nil {
-			return s.nested.window.input.allReadsTableBatches(seen)
+			return s.nested.window.input.tryBindTableBatches(columns, seen)
 		}
 		if s.nested.ctes != nil && s.nested.ownsCTEs {
 			if seen == nil {
@@ -295,26 +223,26 @@ func (s *Statement) allReadsTableBatches(seen *[]*Statement) bool {
 				seen = &buf
 			}
 			for _, def := range s.nested.ctes.defs {
-				if def != nil && !def.stmt.allReadsTableBatches(seen) {
+				if def != nil && !def.stmt.tryBindTableBatches(columns, seen) {
 					return false
 				}
 			}
 		}
 		for i := range s.nested.subqueries {
-			if !s.nested.subqueries[i].stmt.allReadsTableBatches(seen) {
+			if !s.nested.subqueries[i].stmt.tryBindTableBatches(columns, seen) {
 				return false
 			}
 		}
 		if s.nested.scalar != nil && s.nested.scalar.subqueries != nil {
 			for i := range s.nested.scalar.subqueries.entries {
-				if !s.nested.scalar.subqueries.entries[i].stmt.allReadsTableBatches(seen) {
+				if !s.nested.scalar.subqueries.entries[i].stmt.tryBindTableBatches(columns, seen) {
 					return false
 				}
 			}
 		}
 		if s.nested.set != nil {
 			for i := range s.nested.set.leaves {
-				if !s.nested.set.leaves[i].stmt.allReadsTableBatches(seen) {
+				if !s.nested.set.leaves[i].stmt.tryBindTableBatches(columns, seen) {
 					return false
 				}
 			}
@@ -326,96 +254,83 @@ func (s *Statement) allReadsTableBatches(seen *[]*Statement) bool {
 				if op.physical && !op.batched {
 					return false
 				}
-				if op.stmt != nil && !op.stmt.allReadsTableBatches(seen) {
+				if !op.stmt.tryBindTableBatches(columns, seen) {
 					return false
 				}
 			}
 			return true
 		}
 		if s.nested.derived != nil {
-			if s.nested.derived.stmt != nil {
-				return s.nested.derived.stmt.allReadsTableBatches(seen)
-			}
-			return true
+			return s.nested.derived.stmt.tryBindTableBatches(columns, seen)
 		}
 		if s.nested.cte != nil {
-			return s.nested.cte.def.stmt.allReadsTableBatches(seen)
+			return s.nested.cte.def.stmt.tryBindTableBatches(columns, seen)
 		}
 	}
 	if s.tree == nil || len(s.tree.From) == 0 {
 		return true
 	}
-	return s.tablePlan != nil || (s.nested != nil && s.nested.tableBatch != nil)
-}
-
-func (s *Statement) tryBindSingleTableBatch(tree *sqlast.SelectStmt, columns *tableBatchColumnIndex) {
-	if s == nil || tree == nil {
-		return
-	}
+	tree := s.tree
 	if tree.Set != nil || tree.Correlation != nil || len(tree.From) != 1 {
-		return
+		return false
 	}
 	ref := &tree.From[0]
 	if ref.Kind != sqlast.RelationTable || ref.Lateral != nil {
-		return
+		return false
 	}
 	names, ok := columns.lookup(ref.Name)
 	if !ok {
-		return
+		return false
 	}
-	if s.nested != nil && (s.nested.relationJoin != nil || s.nested.derived != nil || s.nested.window != nil ||
-		s.nested.set != nil || len(s.nested.decorrelated) != 0 || s.nested.cte != nil) {
-		return
-	}
-	if s.nested != nil && len(s.nested.subqueries) == 0 {
-		if scalar := s.nested.scalar; scalar != nil && !scalar.hasAggregate && scalar.tinTopKPlan == nil &&
-			(scalar.subqueries == nil || len(scalar.subqueries.entries) == 0) {
-			q := &s.q
-			if !q.hasWhere && len(q.joins) == 0 && len(q.marks) == 0 && q.correlationSlots == 0 &&
-				len(q.groupBy) == 0 && len(q.orderBy) == 0 {
-				limit := -1
-				if q.hasLimit {
-					limit = q.limit
-				}
-				colMap := make([]int, len(q.columns))
-				headers := make([]string, len(q.columns))
-				allOK := true
-				for i := range q.columns {
-					col := &q.columns[i]
-					if col.agg != aggNone {
-						allOK = false
-						break
-					}
-					headers[i] = col.header
-					if col.cardinalityOnly || col.semanticOnly {
-						colMap[i] = -1
-						continue
-					}
-					path, err := compilePath(col.spec)
-					if err != nil || !path.topLevel {
-						allOK = false
-						break
-					}
-					idx := slices.Index(names, path.name)
-					if idx < 0 {
-						allOK = false
-						break
-					}
-					colMap[i] = idx
-				}
-				if allOK {
-					s.nested.tableBatch = &singleTableBatch{
-						table:   ref.Name,
-						columns: colMap,
-						headers: headers,
-						limit:   limit,
-					}
-					return
-				}
-			}
-		}
+	if batch := s.compileScalarTableBatch(ref.Name, names); batch != nil {
+		s.nested.tableBatch = batch
+		return true
 	}
 	s.tablePlan = compileSingleTableBatchPlan(s, tree, ref.Name, names)
+	return s.tablePlan != nil
+}
+
+// A scalar projection over top-level fields only needs a column permutation.
+func (s *Statement) compileScalarTableBatch(table string, names []string) *singleTableBatch {
+	if s.nested == nil || len(s.nested.subqueries) != 0 {
+		return nil
+	}
+	scalar := s.nested.scalar
+	if scalar == nil || scalar.hasAggregate || scalar.tinTopKPlan != nil ||
+		(scalar.subqueries != nil && len(scalar.subqueries.entries) != 0) {
+		return nil
+	}
+	q := &s.q
+	if q.hasWhere || len(q.joins) != 0 || len(q.marks) != 0 || q.correlationSlots != 0 ||
+		len(q.groupBy) != 0 || len(q.orderBy) != 0 {
+		return nil
+	}
+	columns := make([]int, len(q.columns))
+	headers := make([]string, len(q.columns))
+	for i := range q.columns {
+		col := &q.columns[i]
+		if col.agg != aggNone {
+			return nil
+		}
+		headers[i] = col.header
+		if col.cardinalityOnly || col.semanticOnly {
+			columns[i] = -1
+			continue
+		}
+		path, err := compilePath(col.spec)
+		if err != nil || !path.topLevel {
+			return nil
+		}
+		columns[i] = slices.Index(names, path.name)
+		if columns[i] < 0 {
+			return nil
+		}
+	}
+	limit := -1
+	if q.hasLimit {
+		limit = q.limit
+	}
+	return &singleTableBatch{table: table, columns: columns, headers: headers, limit: limit}
 }
 
 func compileSingleTableBatchPlan(s *Statement, tree *sqlast.SelectStmt, table string, names []string) *tableBatchPlan {
@@ -631,37 +546,35 @@ func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableB
 	w.raws = resize(w.raws, len(p.valuePaths))
 
 	// Fill filter columns first so WHERE can run before late columns are converted.
-	if err := fillTableBatchValueCols(ctx, w, batches, tb.table, p.filterCols, valuePaths, rows, &w.text); err != nil {
+	if err := fillTableBatchValueCols(ctx, w, batches, tb.table, p.filterCols, valuePaths, rows, &w.text, nil); err != nil {
 		return err
 	}
-	if p.where == nil {
-		if err := fillTableBatchValueCols(ctx, w, batches, tb.table, p.lateCols, valuePaths, rows, &w.lateText); err != nil {
-			return err
-		}
-		if err := fillTableBatchNumCols(ctx, w, batches, tb.table, valuePaths, numPaths, rows, &w.lateText); err != nil {
-			return err
-		}
-		if p.singleRow && !p.grouped && !p.requiresSQLDomainScan() && len(p.joins) == 0 {
-			return p.runAggregateDenseInto(dst, ctx, w)
-		}
-		if p.grouped && !p.requiresSQLDomainScan() && len(p.joins) == 0 {
-			return p.runGroupedMode(dst, ctx, nil, true, w)
-		}
-		selected, err := p.selectRows(ctx, nil, false, w)
+	var selected []int
+	var err error
+	if p.where != nil {
+		selected, err = p.selectRows(ctx, nil, false, w)
 		if err != nil {
 			return err
 		}
-		return p.emit(dst, ctx, selected, w)
+		if len(selected) == 0 {
+			return p.emit(dst, ctx, selected, w)
+		}
 	}
-	selected, err := p.selectRows(ctx, nil, false, w)
-	if err != nil {
+	if err := fillTableBatchValueCols(ctx, w, batches, tb.table, p.lateCols, valuePaths, rows, &w.lateText, selected); err != nil {
 		return err
 	}
-	if len(selected) > 0 {
-		if err := fillTableBatchValueCols(ctx, w, batches, tb.table, p.lateCols, valuePaths, rows, &w.lateText, selected); err != nil {
-			return err
+	if err := fillTableBatchNumCols(ctx, w, batches, tb.table, valuePaths, numPaths, rows, &w.lateText, selected); err != nil {
+		return err
+	}
+	if p.where == nil {
+		if (p.singleRow || p.grouped) && !p.requiresSQLDomainScan() && len(p.joins) == 0 {
+			if p.grouped {
+				return p.runGroupedMode(dst, ctx, nil, true, w)
+			}
+			return p.runAggregateDenseInto(dst, ctx, w)
 		}
-		if err := fillTableBatchNumCols(ctx, w, batches, tb.table, valuePaths, numPaths, rows, &w.lateText, selected); err != nil {
+		selected, err = p.selectRows(ctx, nil, false, w)
+		if err != nil {
 			return err
 		}
 	}
@@ -672,14 +585,10 @@ func fillTableBatchValueCols(
 	ctx *execCtx, w *Workspace, batches []TableBatch, table string,
 	cols []int, valuePaths []tableBatchPath, rows int,
 	text *[]byte,
-	selected ...[]int,
+	sel []int,
 ) error {
 	if len(cols) == 0 {
 		return nil
-	}
-	var sel []int
-	if len(selected) != 0 {
-		sel = selected[0]
 	}
 	textNeed := 0
 	for _, c := range cols {
@@ -694,22 +603,7 @@ func fillTableBatchValueCols(
 				return err
 			}
 			w.raws[c] = raws
-			var escaped int
-			var err error
-			if sel != nil {
-				for _, r := range sel {
-					if err = cancellationCheckpoint(w.cancel, r); err != nil {
-						return err
-					}
-					if n, escErr := escapedTextBytesCancelable(raws[r:r+1], w.cancel); escErr != nil {
-						return escErr
-					} else {
-						escaped += n
-					}
-				}
-			} else {
-				escaped, err = escapedTextBytesCancelable(raws, w.cancel)
-			}
+			escaped, err := tableBatchEscapedBytes(raws, sel, w.cancel)
 			if err != nil {
 				return err
 			}
@@ -732,20 +626,8 @@ func fillTableBatchValueCols(
 			clear(dst)
 		} else if len(bp.suffix.Tokens) != 0 {
 			raws := w.raws[c]
-			if sel != nil {
-				for _, r := range sel {
-					if err := cancellationCheckpoint(w.cancel, r); err != nil {
-						return err
-					}
-					dst[r] = classifyRawInto(raws[r], text)
-				}
-			} else {
-				for r, raw := range raws {
-					if err := cancellationCheckpoint(w.cancel, r); err != nil {
-						return err
-					}
-					dst[r] = classifyRawInto(raw, text)
-				}
+			if err := classifyTableBatchRaws(dst, raws, sel, text, w.cancel); err != nil {
+				return err
 			}
 		} else {
 			if err := fillTableBatchScalars(dst, batches, table, bp.col, bp.raw, text, w.cancel); err != nil {
@@ -761,14 +643,10 @@ func fillTableBatchNumCols(
 	ctx *execCtx, w *Workspace, batches []TableBatch, table string,
 	valuePaths, numPaths []tableBatchPath, rows int,
 	text *[]byte,
-	selected ...[]int,
+	sel []int,
 ) error {
 	if len(numPaths) == 0 {
 		return nil
-	}
-	var sel []int
-	if len(selected) != 0 {
-		sel = selected[0]
 	}
 	var reuseStack [16]int
 	var reuse []int
@@ -798,22 +676,7 @@ func fillTableBatchNumCols(
 				return err
 			}
 			w.numRaws = raws
-			var escaped int
-			var err error
-			if sel != nil {
-				for _, r := range sel {
-					if err = cancellationCheckpoint(w.cancel, r); err != nil {
-						return err
-					}
-					if n, escErr := escapedTextBytesCancelable(raws[r:r+1], w.cancel); escErr != nil {
-						return escErr
-					} else {
-						escaped += n
-					}
-				}
-			} else {
-				escaped, err = escapedTextBytesCancelable(raws, w.cancel)
-			}
+			escaped, err := tableBatchEscapedBytes(raws, sel, w.cancel)
 			if err != nil {
 				return err
 			}
@@ -843,20 +706,8 @@ func fillTableBatchNumCols(
 				return err
 			}
 			w.numRaws = raws
-			if sel != nil {
-				for _, r := range sel {
-					if err := cancellationCheckpoint(w.cancel, r); err != nil {
-						return err
-					}
-					dst[r] = classifyRawInto(raws[r], text)
-				}
-			} else {
-				for r, raw := range raws {
-					if err := cancellationCheckpoint(w.cancel, r); err != nil {
-						return err
-					}
-					dst[r] = classifyRawInto(raw, text)
-				}
+			if err := classifyTableBatchRaws(dst, raws, sel, text, w.cancel); err != nil {
+				return err
 			}
 		} else {
 			if err := fillTableBatchScalars(dst, batches, table, bp.col, false, text, w.cancel); err != nil {
@@ -864,6 +715,45 @@ func fillTableBatchNumCols(
 			}
 		}
 		ctx.nums[i].vals = dst
+	}
+	return nil
+}
+
+// A sparse gather leaves old values in unselected slots. Both the text
+// budget and classification must visit only the rows filled for this run.
+func tableBatchEscapedBytes(raws []vibejson.RawValue, selected []int, cancel *CancelFlag) (int, error) {
+	if selected == nil {
+		return escapedTextBytesCancelable(raws, cancel)
+	}
+	need := 0
+	for _, row := range selected {
+		if err := cancellationCheckpoint(cancel, row); err != nil {
+			return 0, err
+		}
+		n, err := escapedTextBytesCancelable(raws[row:row+1], cancel)
+		if err != nil {
+			return 0, err
+		}
+		need += n
+	}
+	return need, nil
+}
+
+func classifyTableBatchRaws(dst []scalar, raws []vibejson.RawValue, selected []int, text *[]byte, cancel *CancelFlag) error {
+	if selected != nil {
+		for _, row := range selected {
+			if err := cancellationCheckpoint(cancel, row); err != nil {
+				return err
+			}
+			dst[row] = classifyRawInto(raws[row], text)
+		}
+		return nil
+	}
+	for row, raw := range raws {
+		if err := cancellationCheckpoint(cancel, row); err != nil {
+			return err
+		}
+		dst[row] = classifyRawInto(raw, text)
 	}
 	return nil
 }

@@ -103,6 +103,61 @@ func tableBatchText(s *Statement, cursor *Cursor) string {
 	return out.String()
 }
 
+func BenchmarkPrepareTableBatchJoin(b *testing.B) {
+	const sql = `SELECT o.id, c.name FROM orders o JOIN customers c ON o.customer = c.id`
+	tree, err := sqlast.Parse(sql)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		s, err := PrepareTableBatchJoin(sql, tree, nil, tableBatchColumns)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !s.ReadsTableBatches() {
+			b.Fatal("the join does not read batches")
+		}
+		s.Release()
+	}
+}
+
+func TestTableBatchJoinSchemas(t *testing.T) {
+	const sql = `SELECT a.id FROM a CROSS JOIN b ORDER BY a.id`
+	for _, extra := range []int{0, 20} {
+		columns := map[string][]string{"a": {"id"}, "b": nil}
+		for i := range extra {
+			columns["unused"+strconv.Itoa(i)] = []string{"id"}
+		}
+		prepare := func() *Statement {
+			t.Helper()
+			tree, err := sqlast.Parse(sql)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := PrepareTableBatchJoin(sql, tree, nil, columns)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(s.Release)
+			return s
+		}
+
+		s := prepare()
+		if !s.ReadsTableBatches() {
+			t.Fatalf("catalog size %d missed a table with no projected fields", len(columns))
+		}
+		src := FromTableBatches([]TableBatch{int64Batch("a", 9, 3), {Table: "b", Rows: 2}})
+		if got, want := tableBatchResult(t, s, src, nil), "3|\n3|\n9|\n9|\n"; got != want {
+			t.Fatalf("catalog size %d got %q, want %q", len(columns), got, want)
+		}
+		delete(columns, "b")
+		if prepare().ReadsTableBatches() {
+			t.Fatalf("catalog size %d accepted a missing table", len(columns))
+		}
+	}
+}
+
 func TestTableBatchJoinMatchesDocuments(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string
@@ -174,6 +229,8 @@ func TestTableBatchJoinShapes(t *testing.T) {
 		{sql: `SELECT DISTINCT ON (c.region) c.region, o.id FROM orders o JOIN customers c ON o.customer = c.id ORDER BY c.region, o.id`},
 		{sql: `SELECT c.region, string_agg(o.note, ',' ORDER BY o.id) FROM orders o JOIN customers c ON o.customer = c.id GROUP BY c.region ORDER BY c.region`},
 		{sql: `SELECT id FROM orders UNION ALL SELECT id FROM customers ORDER BY 1`},
+		{sql: `WITH c AS (SELECT id FROM customers WHERE id <= ?) SELECT id FROM c UNION ALL TABLE c ORDER BY 1`, args: []any{int64(2)}},
+		{sql: `SELECT o.id FROM orders o JOIN customers c ON o.customer = c.id UNION ALL SELECT id FROM customers ORDER BY 1`},
 		{sql: `SELECT id FROM orders WHERE customer IN (SELECT id FROM customers WHERE region = 'n') ORDER BY id`},
 		{sql: `SELECT id, (SELECT COUNT(*) FROM regions) FROM orders ORDER BY id`},
 		{sql: `WITH c AS (SELECT id, meta.k.n AS kn FROM orders WHERE meta.k.n > 6) SELECT c.id, c.kn, cu.name FROM c JOIN customers cu ON c.id = cu.id ORDER BY c.id`},

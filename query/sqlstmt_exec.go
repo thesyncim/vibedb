@@ -584,7 +584,6 @@ func (s *Statement) childPrepareMode(preserveDocument, deferScalar bool) unknown
 	return unknownOutputPrepareMode{
 		preserveDocument: preserveDocument,
 		deferScalar:      deferScalar,
-		relationJoin:     s.tableColumns != nil,
 		tableColumns:     s.tableColumns,
 	}
 }

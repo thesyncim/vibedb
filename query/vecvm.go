@@ -1,11 +1,6 @@
 package query
 
-import (
-	"encoding/binary"
-	"errors"
-	"math"
-	"math/bits"
-)
+import "errors"
 
 const (
 	// VecVMVectorLen is the L1d-resident register vector width (8 KiB per int64/float64 column).
@@ -24,25 +19,6 @@ const (
 	VecVMNumMaskRegs = 2 // 2 * 128 B = 256 B
 	// VecVMNumAccRegs is the number of scalar accumulator registers in VecVM.
 	VecVMNumAccRegs = 4
-	// VecVMMaxGroupCodes is the default L1-resident direct group-array cap for DictEqAndGroupSumU32.
-	VecVMMaxGroupCodes = 4096
-
-	// UniversalVecVM aliases share the same L1d batch width and mask geometry.
-	UVecBatchRows = VecVMVectorLen
-	UVecNullWords = VecVMMaskWords
-	UVecShortMax  = 12 // prefix[4] + inline offset[8]
-
-	uvecGroupWidth = 8
-	uvecCtrlEmpty  = uint64(0x8080808080808080)
-	uvecSWAROnes   = uint64(0x0101010101010101)
-	uvecSWARLows   = uint64(0x7f7f7f7f7f7f7f7f)
-	uvecMaxLoadNum = 3
-	uvecMaxLoadDen = 4
-
-	uvecHashSeed = uint64(0xa0761d6478bd642f)
-	uvecHashK1   = uint64(0xe7037ed1a0b428db)
-	uvecHashK2   = uint64(0x8ebc6af09c88c6e3)
-	uvecHashK3   = uint64(0x589965cc75374cc3)
 )
 
 var (
@@ -50,8 +26,6 @@ var (
 	ErrVecVMInvalidProgram = errors.New("query: invalid VecVM program")
 	// ErrVecVMGroupDomainExceeded indicates a dictionary group code exceeded the configured group array capacity.
 	ErrVecVMGroupDomainExceeded = errors.New("query: VecVM group code exceeds configured domain")
-	// ErrUVecInvalidProgram reports an invalid UniversalVecVM bytecode instruction or register index.
-	ErrUVecInvalidProgram = errors.New("query: invalid universal vecvm program")
 )
 
 // VecOp identifies an instruction in the pointer-free VecVM bytecode stream.
@@ -445,8 +419,6 @@ func validateVecProgram(prog []VecInstr, in *VecVMInput) error {
 	return nil
 }
 
-// Shared low-level helpers used by both VecVM and UniversalVecVM.
-
 func vecNullSlice(nulls [][]uint64, colIdx int) []uint64 {
 	if colIdx < len(nulls) {
 		return nulls[colIdx]
@@ -521,47 +493,4 @@ func vecEmitMask8(out []uint16, k, i int, m uint64) int {
 		out[k+j] = base + off[j]
 	}
 	return k + cnt
-}
-
-func uvecMix64(a, b uint64) uint64 {
-	hi, lo := bits.Mul64(a, b)
-	return hi ^ lo
-}
-
-func uvecHashBytes(b []byte, seed uint64) uint64 {
-	n := len(b)
-	h := seed ^ uint64(n)*uvecHashK1
-	i := 0
-	for n-i >= 16 {
-		a := binary.LittleEndian.Uint64(b[i:])
-		c := binary.LittleEndian.Uint64(b[i+8:])
-		h = uvecMix64(a^uvecHashK2, c^h)
-		i += 16
-	}
-	if n-i >= 8 {
-		a := binary.LittleEndian.Uint64(b[i:])
-		c := binary.LittleEndian.Uint64(b[n-8:])
-		h = uvecMix64(a^uvecHashK3, c^h)
-	} else if n-i >= 4 {
-		a := uint64(binary.LittleEndian.Uint32(b[i:]))
-		c := uint64(binary.LittleEndian.Uint32(b[n-4:]))
-		h = uvecMix64(a^uvecHashK3, c^h)
-	} else if i < n {
-		var tail uint64
-		for k := i; k < n; k++ {
-			tail = (tail << 8) | uint64(b[k])
-		}
-		h = uvecMix64(tail^uvecHashK2, h)
-	}
-	return uvecMix64(h, h^uvecHashK1)
-}
-
-func uvecCanonicalFloat64Bits(f float64) uint64 {
-	if math.IsNaN(f) {
-		return 0x7ff8000000000001
-	}
-	if f == 0 {
-		return 0
-	}
-	return math.Float64bits(f)
 }

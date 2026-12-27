@@ -9,8 +9,50 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/alloctest"
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
+
+func TestColumnBatchNumericReuse(t *testing.T) {
+	raws := make([]vibejson.RawValue, 513)
+	for i := range raws {
+		raws[i].Src = []byte("42")
+	}
+	raws[63].Src = nil
+	raws[64].Src = []byte("null")
+	raws[256].Src = []byte("true")
+	var col numColumn
+	for _, cancel := range []*CancelFlag{nil, {}} {
+		for _, token := range []string{"-0", "1.2300", "1e2", "9223372036854775808"} {
+			raws[255].Src = []byte(token)
+			var err error
+			col, err = numericRawsCancelable(col, raws, cancel)
+			if err != nil || col.denseInt || col.rows != len(raws) {
+				t.Fatalf("fallback for %q got %d rows, dense %t, err %v", token, col.rows, col.denseInt, err)
+			}
+			for i, r := range raws {
+				got := col.scalarAt(i)
+				switch i {
+				case 63, 64, 256:
+					if got.kind != kindNull {
+						t.Fatalf("row %d should be null", i)
+					}
+				default:
+					if got.kind != kindNumber || string(got.num) != string(r.Bytes()) {
+						t.Fatalf("row %d got %q, want %q", i, got.num, r.Bytes())
+					}
+				}
+			}
+		}
+		raws[255].Src = []byte("0")
+		var err error
+		col, err = numericRawsCancelable(col, raws, cancel)
+		if err != nil || !col.denseInt || !col.scalarAt(255).isInt || col.scalarAt(255).ival != 0 ||
+			col.scalarAt(256).kind != kindNull || col.scalarAt(512).ival != 42 {
+			t.Fatalf("failed to reuse dense column after scalar input, err %v", err)
+		}
+	}
+}
 
 func buildColumnBatchTestSegment(tb testing.TB, docs []string) *store.Segment {
 	tb.Helper()

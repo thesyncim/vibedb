@@ -447,6 +447,16 @@ func joinKeyEqual(a, b columnarGroupKeyVal, arenaA, arenaB []byte) bool {
 	}
 }
 
+func canonicalJoinFloat64Bits(f float64) uint64 {
+	if math.IsNaN(f) {
+		return 0x7ff8000000000001
+	}
+	if f == 0 {
+		return 0
+	}
+	return math.Float64bits(f)
+}
+
 func hashJoinKeyVal(kv columnarGroupKeyVal, arena []byte) uint64 {
 	if kv.isNull {
 		return 0x9e3779b97f4a7c15
@@ -455,7 +465,7 @@ func hashJoinKeyVal(kv columnarGroupKeyVal, arena []byte) uint64 {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 		return columnbatch.CanonicalHash64Int64(kv.i64)
 	case columnbatch.TypeFloat64:
-		return columnbatch.CanonicalHash64Int64(int64(uvecCanonicalFloat64Bits(kv.f64)))
+		return columnbatch.CanonicalHash64Int64(int64(canonicalJoinFloat64Bits(kv.f64)))
 	case columnbatch.TypeBool:
 		if kv.bval {
 			return columnbatch.CanonicalHash64Int64(2)

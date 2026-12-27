@@ -429,11 +429,7 @@ func requiresGeneralizedRelationJoin(tree *sqlast.SelectStmt) bool {
 	return false
 }
 
-func (s *Statement) prepareRelationJoin(
-	argBase int,
-	correlation *lateralPrepareFrame,
-	tableColumns map[string][]string,
-) error {
+func (s *Statement) prepareRelationJoin(argBase int, correlation *lateralPrepareFrame) error {
 	if len(s.tree.From) <= 1 {
 		return nil
 	}
@@ -459,7 +455,7 @@ func (s *Statement) prepareRelationJoin(
 		switch ref.Kind {
 		case sqlast.RelationTable:
 			op.physical = true
-			if op.names, op.batched = tableColumns[ref.Name]; op.batched {
+			if op.names, op.batched = s.tableColumns.lookup(ref.Name); op.batched {
 				op.columns = len(op.names)
 				break
 			}

@@ -9,27 +9,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// --- SIMD Predicate Evaluation on columnbatch.Batch ---
-
-func queryOpToColumnBatchOp(op Op) (columnbatch.CompareOp, bool) {
-	switch op {
-	case Eq:
-		return columnbatch.OpEQ, true
-	case Ne:
-		return columnbatch.OpNE, true
-	case Lt:
-		return columnbatch.OpLT, true
-	case Le:
-		return columnbatch.OpLE, true
-	case Gt:
-		return columnbatch.OpGT, true
-	case Ge:
-		return columnbatch.OpGE, true
-	default:
-		return 0, false
-	}
-}
-
 func evalColumnarPredicate(
 	pred *compiledPredicate,
 	b *columnbatch.Batch,
@@ -56,7 +35,7 @@ func evalColumnarPredicateDepth(
 			return sc.selA[:0], true
 		}
 		col := &b.Cols[slot]
-		cbOp, ok := queryOpToColumnBatchOp(pred.op)
+		cbOp, ok := columnBatchCompareOp(pred.op)
 		if !ok {
 			return nil, false
 		}
@@ -446,7 +425,7 @@ func filterInt64WithFloat(op Op, col *columnbatch.Column, target float64, selIn,
 		}
 	}
 	if math.Trunc(target) == target {
-		cbOp, ok := queryOpToColumnBatchOp(op)
+		cbOp, ok := columnBatchCompareOp(op)
 		if !ok {
 			return nil, false
 		}
