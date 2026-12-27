@@ -247,25 +247,6 @@ func (h *colHash) build(chain bool) error {
 	return nil
 }
 
-// mayContainInt64 tests a single-column int64 probe key against the build-side
-// direct array or L1 SplitBlockBloom64 without touching h.slots.
-func (h *colHash) mayContainInt64(k int64) bool {
-	if h.rows == 0 || len(h.mins) != 1 {
-		return h.rows != 0
-	}
-	d := uint64(k) - uint64(h.mins[0])
-	if d >= h.spans[0] {
-		return false
-	}
-	if h.dense {
-		return h.heads[d] != 0
-	}
-	if h.bloom.Active() {
-		return h.bloom.MayContainUint64(d)
-	}
-	return true
-}
-
 func (h *colHash) headOf(key uint64, insert bool) *int32 {
 	if h.dense {
 		return &h.heads[key]

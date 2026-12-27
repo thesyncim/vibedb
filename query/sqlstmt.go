@@ -99,7 +99,7 @@ type Statement struct {
 	// SQL text before that mark can reach them. It is false for ordinary SQL and
 	// cleared before preparation returns.
 	preserveDocumentUnknown bool
-	tableColumns            map[string][]string
+	tableColumns            *tableBatchColumnIndex
 	usesTableBatches        bool
 	requiresCatalog         bool
 	drivingPredicate        *sqlast.Expr
@@ -449,11 +449,10 @@ type unknownOutputPrepareMode struct {
 	reuse            *Statement
 	deferScalar      bool
 	preserveDocument bool
-	// relationJoin plans every join in the relation pipeline, which can
-	// carry a physical key for any table relation.
-	relationJoin bool
-	// tableColumns names the columns in which the join's tables arrive.
-	tableColumns map[string][]string
+	// Mutation joins need the relation pipeline to carry physical keys.
+	mutationJoin bool
+	// Table batches also use the relation pipeline, including in child queries.
+	tableColumns *tableBatchColumnIndex
 }
 
 // PrepareMutationJoin prepares a SELECT whose joined rows drive a mutation of
@@ -464,7 +463,7 @@ type unknownOutputPrepareMode struct {
 func PrepareMutationJoin(src string, tree *sqlast.SelectStmt, parameterTypes []ParameterType) (*Statement, error) {
 	return prepareTreeInCorrelationContext(
 		src, tree, 0, nil, 0, nil, parameterTypes,
-		unknownOutputPrepareMode{relationJoin: true},
+		unknownOutputPrepareMode{mutationJoin: true},
 	)
 }
 
@@ -615,7 +614,8 @@ func prepareTreeInCorrelationContext(
 	if s.window() == nil && s.decorrelateScalarAggregateSubqueries() {
 		tree = s.tree
 	}
-	generalizedJoin := s.window() == nil && len(tree.From) > 1 && (mode.relationJoin || requiresGeneralizedRelationJoin(tree))
+	generalizedJoin := s.window() == nil && len(tree.From) > 1 &&
+		(mode.mutationJoin || mode.tableColumns != nil || requiresGeneralizedRelationJoin(tree))
 	if s.window() == nil && !generalizedJoin && len(tree.From) != 0 && tree.From[0].Kind == sqlast.RelationCTE {
 		if ctes == nil {
 			return nil, fmt.Errorf("query: CTE reference %q has no lexical definition", tree.From[0].Name)
@@ -633,7 +633,7 @@ func prepareTreeInCorrelationContext(
 		}
 	}
 	if s.window() == nil && generalizedJoin {
-		if err := s.prepareRelationJoin(argBase, correlation, mode.tableColumns); err != nil {
+		if err := s.prepareRelationJoin(argBase, correlation); err != nil {
 			s.Release()
 			return nil, err
 		}

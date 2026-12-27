@@ -1,8 +1,6 @@
 package query
 
 import (
-	"strconv"
-
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -71,15 +69,19 @@ func (d *denseIntColumn) isNull(row int) bool {
 }
 
 func (d *denseIntColumn) materializeScalars(dst []scalar) []scalar {
-	vals := resize(dst, d.rows)
-	if !d.hasNulls {
-		for i, v := range d.i64[:d.rows] {
+	return materializeIntScalars(dst, d.i64[:d.rows], d.nulls, d.hasNulls)
+}
+
+func materializeIntScalars(dst []scalar, values []int64, nulls []uint64, hasNulls bool) []scalar {
+	vals := resize(dst, len(values))
+	if !hasNulls {
+		for i, v := range values {
 			vals[i] = scalar{kind: kindNumber, isInt: true, ival: v}
 		}
 		return vals
 	}
-	for i, v := range d.i64[:d.rows] {
-		if (d.nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+	for i, v := range values {
+		if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
 			vals[i] = scalar{}
 		} else {
 			vals[i] = scalar{kind: kindNumber, isInt: true, ival: v}
@@ -187,21 +189,7 @@ func (nc *numColumn) materializeScalars() {
 	if !nc.denseInt {
 		return
 	}
-	vals := resize(nc.vals, nc.rows)
-	if !nc.hasNulls {
-		for i, v := range nc.i64[:nc.rows] {
-			vals[i] = scalar{kind: kindNumber, isInt: true, ival: v}
-		}
-	} else {
-		for i, v := range nc.i64[:nc.rows] {
-			if (nc.nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-				vals[i] = scalar{}
-			} else {
-				vals[i] = scalar{kind: kindNumber, isInt: true, ival: v}
-			}
-		}
-	}
-	nc.vals = vals
+	nc.vals = materializeIntScalars(nc.vals, nc.i64[:nc.rows], nc.nulls, nc.hasNulls)
 	nc.denseInt = false
 }
 
@@ -213,218 +201,104 @@ func (nc *numColumn) viewChunk(cb *columnbatch.Column, lo, hi int) {
 	cb.ViewInt64(nc.i64[lo:hi], nil, false)
 }
 
-// numericRawsDense extracts numeric values from raws into a GC-invisible flat
-// int64 + null-bitset layout when every numeric cell in the span is a plain
-// int64 (excluding "-0" so exact source spelling is preserved for MIN/MAX).
-// If any cell is a non-int64 number (decimal, exponent, bigint, or "-0"), it
-// falls back seamlessly to the exact scalar slice representation.
-func numericRawsDense(dst numColumn, raws []vibejson.RawValue) numColumn {
-	n := len(raws)
-	if n == 0 {
-		dst.vals = dst.vals[:0]
-		dst.i64 = dst.i64[:0]
-		dst.nulls = dst.nulls[:0]
-		dst.rows = 0
-		dst.hasNulls = false
-		dst.denseInt = true
-		return dst
+// rawScanEnd keeps cancellation checks out of the per-value loop. With a
+// flag, stop at the next checkpoint even if a scalar fallback starts mid-block.
+func rawScanEnd(start, rows int, cancel *CancelFlag) int {
+	if cancel == nil {
+		return rows
 	}
-	i64 := resize(dst.i64, n)
-	nulls := dst.nulls
-	hasNulls := false
-
-	for i, r := range raws {
-		if r.Kind() == document.Number {
-			if integer, ok := r.Int64(); ok && !(integer == 0 && len(r.Bytes()) > 1) {
-				i64[i] = integer
-				continue
-			}
-			// Non-int64 numeric token encountered: fall back to exact scalar slice.
-			return numericRawsFallback(dst, raws, i64, nulls, hasNulls, i)
-		}
-		if !hasNulls {
-			nw := columnbatch.NullWords(n)
-			nulls = resize(nulls, nw)
-			clear(nulls)
-			hasNulls = true
-		}
-		nulls[i>>6] |= uint64(1) << (uint(i) & 63)
-		i64[i] = 0
-	}
-
-	dst.vals = dst.vals[:0]
-	dst.i64 = i64
-	dst.nulls = nulls
-	dst.rows = n
-	dst.hasNulls = hasNulls
-	dst.denseInt = true
-	return dst
+	return min(rows, (start|cancellationCheckMask)+1)
 }
 
-func numericRawsDenseCancelable(dst numColumn, raws []vibejson.RawValue, cancel *CancelFlag) (numColumn, error) {
-	if cancel == nil {
-		return numericRawsDense(dst, raws), nil
-	}
+// numericRawsCancelable keeps plain integers in a dense column. A decimal,
+// exponent, out-of-range integer or negative zero needs the original spelling
+// for exact aggregates, including MIN and MAX.
+func numericRawsCancelable(dst numColumn, raws []vibejson.RawValue, cancel *CancelFlag) (numColumn, error) {
 	n := len(raws)
+	dst.vals = dst.vals[:0]
+	dst.i64 = resize(dst.i64[:0], n)
+	dst.nulls = dst.nulls[:0]
+	dst.rows = n
+	dst.hasNulls = false
+	dst.denseInt = true
 	if n == 0 {
-		dst.vals = dst.vals[:0]
-		dst.i64 = dst.i64[:0]
-		dst.nulls = dst.nulls[:0]
-		dst.rows = 0
-		dst.hasNulls = false
-		dst.denseInt = true
 		return dst, cancellationError(cancel)
 	}
-	i64 := resize(dst.i64, n)
-	nulls := dst.nulls
-	hasNulls := false
-
-	for i, r := range raws {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
-			dst.vals = dst.vals[:0]
-			dst.i64 = i64[:0]
-			dst.nulls = nulls[:0]
-			dst.rows = 0
-			dst.hasNulls = false
-			dst.denseInt = false
+	for start := 0; start < n; {
+		if err := cancellationError(cancel); err != nil {
+			dst.reset()
 			return dst, err
 		}
-		if r.Kind() == document.Number {
-			if integer, ok := r.Int64(); ok && !(integer == 0 && len(r.Bytes()) > 1) {
-				i64[i] = integer
+		end := rawScanEnd(start, n, cancel)
+		for i := start; i < end; i++ {
+			r := raws[i]
+			if r.Kind() == document.Number {
+				if integer, ok := r.Int64(); ok && !(integer == 0 && len(r.Bytes()) > 1) {
+					dst.i64[i] = integer
+					continue
+				}
+				return numericRawsFallback(dst, raws, i, cancel)
+			}
+			if !dst.hasNulls {
+				dst.nulls = resize(dst.nulls, columnbatch.NullWords(n))
+				clear(dst.nulls)
+				dst.hasNulls = true
+			}
+			dst.nulls[i>>6] |= uint64(1) << (uint(i) & 63)
+			dst.i64[i] = 0
+		}
+		start = end
+	}
+	if err := cancellationError(cancel); err != nil {
+		dst.reset()
+		return dst, err
+	}
+	return dst, nil
+}
+
+// numericRawsFallback reuses the already parsed prefix, then reads the rest
+// of the column as exact scalars. Non-numeric cells count as nulls here.
+func numericRawsFallback(dst numColumn, raws []vibejson.RawValue, split int, cancel *CancelFlag) (numColumn, error) {
+	dst.vals = resize(dst.vals, len(raws))
+	for i := range split {
+		if dst.hasNulls && (dst.nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+			dst.vals[i] = scalar{}
+		} else {
+			raw := raws[i].Bytes()
+			dst.vals[i] = scalar{kind: kindNumber, num: raw, raw: raw, isInt: true, ival: dst.i64[i]}
+		}
+	}
+	for start := split; start < len(raws); {
+		if err := cancellationCheckpoint(cancel, start); err != nil {
+			dst.reset()
+			return dst, err
+		}
+		end := rawScanEnd(start, len(raws), cancel)
+		for i := start; i < end; i++ {
+			r := raws[i]
+			if r.Kind() != document.Number {
+				dst.vals[i] = scalar{}
 				continue
 			}
-			return numericRawsFallbackCancelable(dst, raws, i64, nulls, hasNulls, i, cancel)
-		}
-		if !hasNulls {
-			nw := columnbatch.NullWords(n)
-			nulls = resize(nulls, nw)
-			clear(nulls)
-			hasNulls = true
-		}
-		nulls[i>>6] |= uint64(1) << (uint(i) & 63)
-		i64[i] = 0
-	}
-	if err := cancellationError(cancel); err != nil {
-		dst.vals = dst.vals[:0]
-		dst.i64 = i64[:0]
-		dst.nulls = nulls[:0]
-		dst.rows = 0
-		dst.hasNulls = false
-		dst.denseInt = false
-		return dst, err
-	}
-	dst.vals = dst.vals[:0]
-	dst.i64 = i64
-	dst.nulls = nulls
-	dst.rows = n
-	dst.hasNulls = hasNulls
-	dst.denseInt = true
-	return dst, nil
-}
-
-func numericRawsFallback(
-	dst numColumn,
-	raws []vibejson.RawValue,
-	i64 []int64,
-	nulls []uint64,
-	hasNulls bool,
-	split int,
-) numColumn {
-	n := len(raws)
-	vals := resize(dst.vals, n)
-	for j := 0; j < split; j++ {
-		if hasNulls && (nulls[j>>6]>>(uint(j)&63))&1 != 0 {
-			vals[j] = scalar{}
-		} else {
-			raw := raws[j].Bytes()
-			vals[j] = scalar{kind: kindNumber, num: raw, raw: raw, isInt: true, ival: i64[j]}
-		}
-	}
-	for j := split; j < n; j++ {
-		r := raws[j]
-		if r.Kind() == document.Number {
 			raw := r.Bytes()
 			value := scalar{kind: kindNumber, num: raw, raw: raw}
 			if integer, ok := r.Int64(); ok {
 				value.isInt, value.ival = true, integer
 			}
-			vals[j] = value
-		} else {
-			vals[j] = scalar{}
+			dst.vals[i] = value
 		}
-	}
-	dst.vals = vals
-	dst.i64 = i64[:0]
-	dst.nulls = nulls[:0]
-	dst.rows = n
-	dst.hasNulls = false
-	dst.denseInt = false
-	return dst
-}
-
-func numericRawsFallbackCancelable(
-	dst numColumn,
-	raws []vibejson.RawValue,
-	i64 []int64,
-	nulls []uint64,
-	hasNulls bool,
-	split int,
-	cancel *CancelFlag,
-) (numColumn, error) {
-	n := len(raws)
-	vals := resize(dst.vals, n)
-	for j := 0; j < split; j++ {
-		if hasNulls && (nulls[j>>6]>>(uint(j)&63))&1 != 0 {
-			vals[j] = scalar{}
-		} else {
-			raw := raws[j].Bytes()
-			vals[j] = scalar{kind: kindNumber, num: raw, raw: raw, isInt: true, ival: i64[j]}
-		}
-	}
-	for j := split; j < n; j++ {
-		if err := cancellationCheckpoint(cancel, j); err != nil {
-			clear(vals)
-			dst.vals = vals[:0]
-			dst.i64 = i64[:0]
-			dst.nulls = nulls[:0]
-			dst.rows = 0
-			dst.hasNulls = false
-			dst.denseInt = false
-			return dst, err
-		}
-		r := raws[j]
-		if r.Kind() == document.Number {
-			raw := r.Bytes()
-			value := scalar{kind: kindNumber, num: raw, raw: raw}
-			if integer, ok := r.Int64(); ok {
-				value.isInt, value.ival = true, integer
-			}
-			vals[j] = value
-		} else {
-			vals[j] = scalar{}
-		}
+		start = end
 	}
 	if err := cancellationError(cancel); err != nil {
-		clear(vals)
-		dst.vals = vals[:0]
-		dst.i64 = i64[:0]
-		dst.nulls = nulls[:0]
-		dst.rows = 0
-		dst.hasNulls = false
-		dst.denseInt = false
+		dst.reset()
 		return dst, err
 	}
-	dst.vals = vals
-	dst.i64 = i64[:0]
-	dst.nulls = nulls[:0]
-	dst.rows = n
+	dst.i64 = dst.i64[:0]
+	dst.nulls = dst.nulls[:0]
 	dst.hasNulls = false
 	dst.denseInt = false
 	return dst, nil
 }
-
-// --- Vectorized dense int64 filter classification & SIMD evaluation ---------
 
 func columnBatchCompareOp(op Op) (columnbatch.CompareOp, bool) {
 	switch op {
@@ -592,95 +466,47 @@ func classifyDenseIntColumn(
 	cancel *CancelFlag,
 ) (denseIntColumn, bool, error) {
 	n := len(raws)
+	dst.reset()
+	dst.valid = true
 	if n == 0 {
-		dst.i64 = dst.i64[:0]
-		dst.nulls = dst.nulls[:0]
-		dst.rows = 0
-		dst.hasNulls = false
-		dst.valid = true
 		return dst, true, cancellationError(cancel)
 	}
-	i64 := resize(dst.i64, n)
-	nulls := dst.nulls
-	hasNulls := false
-
-	if cancel == nil {
-		for i, r := range raws {
-			b := r.Bytes()
-			if len(b) == 0 || r.Kind() == document.Null {
-				if !hasNulls {
-					nw := columnbatch.NullWords(n)
-					nulls = resize(nulls, nw)
-					clear(nulls)
-					hasNulls = true
-				}
-				nulls[i>>6] |= uint64(1) << (uint(i) & 63)
-				i64[i] = 0
-				continue
-			}
-			if r.Kind() == document.Number {
-				if integer, ok := r.Int64(); ok {
-					i64[i] = integer
-					continue
-				}
-			}
-			dst.i64 = i64[:0]
-			dst.nulls = nulls[:0]
-			dst.rows = 0
-			dst.hasNulls = false
-			dst.valid = false
-			return dst, false, nil
-		}
-	} else {
-		for i, r := range raws {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
-				dst.i64 = i64[:0]
-				dst.nulls = nulls[:0]
-				dst.rows = 0
-				dst.hasNulls = false
-				dst.valid = false
-				return dst, false, err
-			}
-			b := r.Bytes()
-			if len(b) == 0 || r.Kind() == document.Null {
-				if !hasNulls {
-					nw := columnbatch.NullWords(n)
-					nulls = resize(nulls, nw)
-					clear(nulls)
-					hasNulls = true
-				}
-				nulls[i>>6] |= uint64(1) << (uint(i) & 63)
-				i64[i] = 0
-				continue
-			}
-			if r.Kind() == document.Number {
-				if integer, ok := r.Int64(); ok {
-					i64[i] = integer
-					continue
-				}
-			}
-			dst.i64 = i64[:0]
-			dst.nulls = nulls[:0]
-			dst.rows = 0
-			dst.hasNulls = false
-			dst.valid = false
-			return dst, false, nil
-		}
+	dst.i64 = resize(dst.i64, n)
+	dst.rows = n
+	for start := 0; start < n; {
 		if err := cancellationError(cancel); err != nil {
-			dst.i64 = i64[:0]
-			dst.nulls = nulls[:0]
-			dst.rows = 0
-			dst.hasNulls = false
-			dst.valid = false
+			dst.reset()
 			return dst, false, err
 		}
+		end := rawScanEnd(start, n, cancel)
+		for i := start; i < end; i++ {
+			r := raws[i]
+			kind := r.Kind()
+			if len(r.Bytes()) == 0 || kind == document.Null {
+				if !dst.hasNulls {
+					dst.nulls = resize(dst.nulls, columnbatch.NullWords(n))
+					clear(dst.nulls)
+					dst.hasNulls = true
+				}
+				dst.nulls[i>>6] |= uint64(1) << (uint(i) & 63)
+				dst.i64[i] = 0
+				continue
+			}
+			if kind == document.Number {
+				if integer, ok := r.Int64(); ok {
+					dst.i64[i] = integer
+					continue
+				}
+			}
+			dst.reset()
+			return dst, false, nil
+		}
+		start = end
 	}
-
-	dst.i64 = i64
-	dst.nulls = nulls
-	dst.rows = n
-	dst.hasNulls = hasNulls
-	dst.valid = true
+	if err := cancellationError(cancel); err != nil {
+		dst.reset()
+		return dst, false, err
+	}
 	return dst, true, nil
 }
 
@@ -860,648 +686,4 @@ func (p *plan) emitCountStarResult(dst *Result, count int) error {
 		dst.Columns[c].Cells[0] = cell
 	}
 	return nil
-}
-
-// --- Vectorized SIMD single-row aggregation ---------------------------------
-
-// selectionShape reports whether selected is strictly ascending within
-// [0, rows) and whether it covers every row [0, rows) densely.
-func selectionShape(selected []int, rows int) (dense, strictlyAscending bool) {
-	if len(selected) == 0 {
-		return rows == 0, true
-	}
-	prev := selected[0]
-	if prev < 0 || prev >= rows {
-		return false, false
-	}
-	for i := 1; i < len(selected); i++ {
-		cur := selected[i]
-		if cur <= prev || cur >= rows {
-			return false, false
-		}
-		prev = cur
-	}
-	return len(selected) == rows, true
-}
-
-// accumulateColumnBatch reduces all single-row aggregates in p over selected
-// using internal/columnbatch SIMD kernels (SumInt64, MinMaxInt64, CountNonNull)
-// for dense int64 columns, with exact overflow fallback to arbitrary-precision
-// decimalSum and scalar fallback for non-int64 / mixed columns.
-func (p *plan) accumulateColumnBatch(
-	accs []aggAcc,
-	ctx *execCtx,
-	selected []int,
-	dense bool,
-	budget *aggregateBudget,
-	w *Workspace,
-) error {
-	rowCount := len(selected)
-	strictlyAscending := true
-	if dense {
-		rowCount = ctx.rows
-	} else {
-		var isDense bool
-		isDense, strictlyAscending = selectionShape(selected, ctx.rows)
-		if isDense {
-			dense = true
-			rowCount = ctx.rows
-		}
-	}
-	if rowCount == 0 {
-		return nil
-	}
-	cancel := w.cancel
-	var cbSel *[]uint16
-	if !dense && strictlyAscending {
-		cb := ctx.ensureCB()
-		if cap(cb.sel) < columnbatch.MaxBatchRows {
-			cb.sel = make([]uint16, 0, columnbatch.MaxBatchRows)
-		}
-		cbSel = &cb.sel
-	}
-	denseCols := ctx.denseColsSlice()
-
-	for c, col := range p.columns {
-		switch col.agg {
-		case aggCount:
-			if col.value < 0 {
-				accs[c].count += rowCount
-				continue
-			}
-			hasDense := col.value < len(denseCols) && denseCols[col.value].valid
-			if hasDense && (dense || strictlyAscending) {
-				count, ok, err := countNonNullColumnBatch(&denseCols[col.value], selected, dense, cbSel, cancel)
-				if err != nil {
-					return err
-				}
-				if ok {
-					accs[c].count += count
-					continue
-				}
-			}
-			if hasDense {
-				d := &denseCols[col.value]
-				if dense {
-					for row := 0; row < rowCount; row++ {
-						if err := cancellationCheckpoint(cancel, row); err != nil {
-							return err
-						}
-						if !d.isNull(row) {
-							accs[c].count++
-						}
-					}
-				} else {
-					for i, row := range selected {
-						if err := cancellationCheckpoint(cancel, i); err != nil {
-							return err
-						}
-						if !d.isNull(row) {
-							accs[c].count++
-						}
-					}
-				}
-				continue
-			}
-			vals := ctx.values[col.value]
-			if dense {
-				for row := 0; row < rowCount; row++ {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
-						return err
-					}
-					if vals[row].kind != kindNull {
-						accs[c].count++
-					}
-				}
-			} else {
-				for i, row := range selected {
-					if err := cancellationCheckpoint(cancel, i); err != nil {
-						return err
-					}
-					if vals[row].kind != kindNull {
-						accs[c].count++
-					}
-				}
-			}
-
-		case aggSum, aggAvg:
-			nc := &ctx.nums[col.num]
-			if col.argType.IsFloat() {
-				if err := sumFloatColumn(&accs[c], nc, selected, dense, rowCount, cancel); err != nil {
-					return err
-				}
-				continue
-			}
-			if nc.denseInt && (dense || strictlyAscending) {
-				ok, err := sumInt64ColumnBatch(&accs[c], nc, selected, dense, budget, cbSel, cancel)
-				if err != nil {
-					return err
-				}
-				if ok {
-					continue
-				}
-			}
-			if dense {
-				for row := 0; row < rowCount; row++ {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
-						return err
-					}
-					value := nc.scalarAt(row)
-					if value.kind != kindNumber {
-						continue
-					}
-					if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
-						return err
-					}
-				}
-			} else {
-				for i, row := range selected {
-					if err := cancellationCheckpoint(cancel, i); err != nil {
-						return err
-					}
-					value := nc.scalarAt(row)
-					if value.kind != kindNumber {
-						continue
-					}
-					if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
-						return err
-					}
-				}
-			}
-
-		case aggMin, aggMax:
-			if col.num < 0 {
-				if err := foldTextExtremes(&accs[c], col, ctx, selected, dense, rowCount, budget, cancel); err != nil {
-					return err
-				}
-				continue
-			}
-			nc := &ctx.nums[col.num]
-			if nc.denseInt && (dense || strictlyAscending) {
-				ok, err := minMaxInt64ColumnBatch(&accs[c], col.agg, nc, selected, dense, budget, cbSel, cancel)
-				if err != nil {
-					return err
-				}
-				if ok {
-					continue
-				}
-			}
-			if dense {
-				for row := 0; row < rowCount; row++ {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
-						return err
-					}
-					value := nc.scalarAt(row)
-					if value.kind != kindNumber {
-						continue
-					}
-					if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
-						return err
-					}
-				}
-			} else {
-				for i, row := range selected {
-					if err := cancellationCheckpoint(cancel, i); err != nil {
-						return err
-					}
-					value := nc.scalarAt(row)
-					if value.kind != kindNumber {
-						continue
-					}
-					if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
-						return err
-					}
-				}
-			}
-		}
-	}
-	return w.checkCanceled()
-}
-
-// foldTextExtremes folds a typed text, date/time or interval MIN or MAX
-// over the batch's selected rows.
-func foldTextExtremes(
-	acc *aggAcc,
-	col planColumn,
-	ctx *execCtx,
-	selected []int,
-	dense bool,
-	rowCount int,
-	budget *aggregateBudget,
-	cancel *CancelFlag,
-) error {
-	if col.value < 0 {
-		return nil
-	}
-	if denseCols := ctx.denseColsSlice(); col.value < len(denseCols) && denseCols[col.value].valid {
-		return nil // a dense int64 column holds no strings
-	}
-	vals := ctx.values[col.value]
-	order := ExtremeOrderOf(col.argType)
-	fold := func(i, row int) error {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
-			return err
-		}
-		if vals[row].kind != kindString {
-			return nil
-		}
-		return acc.foldExtreme(col.agg, order, vals[row], 1, budget)
-	}
-	if dense {
-		for row := 0; row < rowCount; row++ {
-			if err := fold(row, row); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for i, row := range selected {
-		if err := fold(i, row); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func countNonNullColumnBatch(
-	d *denseIntColumn,
-	selected []int,
-	dense bool,
-	cbSel *[]uint16,
-	cancel *CancelFlag,
-) (int, bool, error) {
-	var total int
-	var cbCol columnbatch.Column
-	if dense {
-		for lo := 0; lo < d.rows; lo += columnbatch.MaxBatchRows {
-			if err := cancellationError(cancel); err != nil {
-				return 0, true, err
-			}
-			hi := min(lo+columnbatch.MaxBatchRows, d.rows)
-			d.viewChunk(&cbCol, lo, hi)
-			total += int(columnbatch.CountNonNull(&cbCol, nil))
-		}
-		return total, true, nil
-	}
-	pos := 0
-	for lo := 0; lo < d.rows && pos < len(selected); lo += columnbatch.MaxBatchRows {
-		if err := cancellationError(cancel); err != nil {
-			return 0, true, err
-		}
-		hi := min(lo+columnbatch.MaxBatchRows, d.rows)
-		if selected[pos] < lo {
-			return 0, false, nil
-		}
-		if selected[pos] >= hi {
-			continue
-		}
-		chunkSel := (*cbSel)[:0]
-		for pos < len(selected) {
-			r := selected[pos]
-			if r < lo {
-				return 0, false, nil
-			}
-			if r >= hi {
-				break
-			}
-			chunkSel = append(chunkSel, uint16(r-lo))
-			pos++
-		}
-		*cbSel = chunkSel
-		d.viewChunk(&cbCol, lo, hi)
-		if len(chunkSel) == hi-lo {
-			total += int(columnbatch.CountNonNull(&cbCol, nil))
-		} else {
-			total += int(columnbatch.CountNonNull(&cbCol, chunkSel))
-		}
-	}
-	if pos != len(selected) {
-		return 0, false, nil
-	}
-	return total, true, nil
-}
-
-// sumFloatColumn folds a float8 SUM or AVG over a batch in row order, in
-// double precision (aggAcc.accumulateFloat).
-func sumFloatColumn(acc *aggAcc, nc *numColumn, selected []int, dense bool, rowCount int, cancel *CancelFlag) error {
-	if dense {
-		for row := 0; row < rowCount; row++ {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
-				return err
-			}
-			if value := nc.scalarAt(row); value.kind == kindNumber {
-				if err := acc.accumulateFloat(value); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	for i, row := range selected {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
-			return err
-		}
-		if value := nc.scalarAt(row); value.kind == kindNumber {
-			if err := acc.accumulateFloat(value); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func sumInt64ColumnBatch(
-	acc *aggAcc,
-	nc *numColumn,
-	selected []int,
-	dense bool,
-	budget *aggregateBudget,
-	cbSel *[]uint16,
-	cancel *CancelFlag,
-) (bool, error) {
-	var cbCol columnbatch.Column
-	if dense {
-		for lo := 0; lo < nc.rows; lo += columnbatch.MaxBatchRows {
-			if err := cancellationError(cancel); err != nil {
-				return true, err
-			}
-			hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-			nc.viewChunk(&cbCol, lo, hi)
-			chunkSum, chunkCount, overflow := columnbatch.SumInt64(&cbCol, nil)
-			if !overflow {
-				if chunkCount > 0 {
-					if err := acc.addInt64Chunk(chunkSum, int(chunkCount), budget); err != nil {
-						return true, err
-					}
-				}
-				continue
-			}
-			if err := acc.accumulateInt64ChunkExact(&cbCol, nil, budget); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
-	}
-	pos := 0
-	for lo := 0; lo < nc.rows && pos < len(selected); lo += columnbatch.MaxBatchRows {
-		if err := cancellationError(cancel); err != nil {
-			return true, err
-		}
-		hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-		if selected[pos] < lo {
-			return false, nil
-		}
-		if selected[pos] >= hi {
-			continue
-		}
-		chunkSel := (*cbSel)[:0]
-		for pos < len(selected) {
-			r := selected[pos]
-			if r < lo {
-				return false, nil
-			}
-			if r >= hi {
-				break
-			}
-			chunkSel = append(chunkSel, uint16(r-lo))
-			pos++
-		}
-		*cbSel = chunkSel
-		nc.viewChunk(&cbCol, lo, hi)
-		var selArg []uint16
-		if len(chunkSel) != hi-lo {
-			selArg = chunkSel
-		}
-		chunkSum, chunkCount, overflow := columnbatch.SumInt64(&cbCol, selArg)
-		if !overflow {
-			if chunkCount > 0 {
-				if err := acc.addInt64Chunk(chunkSum, int(chunkCount), budget); err != nil {
-					return true, err
-				}
-			}
-			continue
-		}
-		if err := acc.accumulateInt64ChunkExact(&cbCol, selArg, budget); err != nil {
-			return true, err
-		}
-	}
-	if pos != len(selected) {
-		return false, nil
-	}
-	return true, nil
-}
-
-func (a *aggAcc) addInt64Chunk(chunkSum int64, chunkCount int, b *aggregateBudget) error {
-	if a.flags&aggFlagOverflow == 0 {
-		if err := a.lease.reserve(b, aggregateAccBaseBytes+8*32); err != nil {
-			return err
-		}
-		if a.flags&aggFlagInlineSum == 0 {
-			a.flags |= aggFlagInlineSum
-			a.smallCoeff = chunkSum
-			a.smallScale = 0
-			a.numN += chunkCount
-			return nil
-		}
-		if a.smallScale >= 0 {
-			if current, ok := multiplyPow10Int64(a.smallCoeff, a.smallScale); ok {
-				if sum, sumOK := checkedAddInt64(current, chunkSum); sumOK {
-					a.smallCoeff = sum
-					a.smallScale = 0
-					a.numN += chunkCount
-					return nil
-				}
-			}
-		} else if sum, scale, ok := addSmallDecimals(a.smallCoeff, a.smallScale, chunkSum, 0); ok {
-			a.smallCoeff = sum
-			a.smallScale = scale
-			a.numN += chunkCount
-			return nil
-		}
-	}
-	var intBuf [24]byte
-	val := scalar{
-		kind:  kindNumber,
-		isInt: true,
-		ival:  chunkSum,
-		num:   strconv.AppendInt(intBuf[:0], chunkSum, 10),
-	}
-	n, err := a.number(b)
-	if err != nil {
-		return err
-	}
-	if err := n.sum.add(val, &a.lease, b); err != nil {
-		return err
-	}
-	n.n += chunkCount
-	return nil
-}
-
-func (a *aggAcc) accumulateInt64ChunkExact(
-	col *columnbatch.Column,
-	sel []uint16,
-	b *aggregateBudget,
-) error {
-	var intBuf [24]byte
-	vals := col.I64[:col.Rows]
-	hasNulls := col.HasNulls()
-	nulls := col.Nulls
-	n, err := a.number(b)
-	if err != nil {
-		return err
-	}
-	if sel == nil {
-		for i, v := range vals {
-			if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-				continue
-			}
-			val := scalar{
-				kind:  kindNumber,
-				isInt: true,
-				ival:  v,
-				num:   strconv.AppendInt(intBuf[:0], v, 10),
-			}
-			if err := n.sum.add(val, &a.lease, b); err != nil {
-				return err
-			}
-			n.n++
-		}
-		return nil
-	}
-	for _, r := range sel {
-		if hasNulls && (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-			continue
-		}
-		v := vals[r]
-		val := scalar{
-			kind:  kindNumber,
-			isInt: true,
-			ival:  v,
-			num:   strconv.AppendInt(intBuf[:0], v, 10),
-		}
-		if err := n.sum.add(val, &a.lease, b); err != nil {
-			return err
-		}
-		n.n++
-	}
-	return nil
-}
-
-func minMaxInt64ColumnBatch(
-	acc *aggAcc,
-	kind aggKind,
-	nc *numColumn,
-	selected []int,
-	dense bool,
-	budget *aggregateBudget,
-	cbSel *[]uint16,
-	cancel *CancelFlag,
-) (bool, error) {
-	var cbCol columnbatch.Column
-	var found bool
-	var extreme int64
-	var totalCount int
-
-	if dense {
-		for lo := 0; lo < nc.rows; lo += columnbatch.MaxBatchRows {
-			if err := cancellationError(cancel); err != nil {
-				return true, err
-			}
-			hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-			nc.viewChunk(&cbCol, lo, hi)
-			cMin, cMax, cCount := columnbatch.MinMaxInt64(&cbCol, nil)
-			if cCount == 0 {
-				continue
-			}
-			cand := cMin
-			if kind == aggMax {
-				cand = cMax
-			}
-			if !found || (kind == aggMin && cand < extreme) || (kind == aggMax && cand > extreme) {
-				extreme = cand
-				found = true
-			}
-			totalCount += int(cCount)
-		}
-	} else {
-		pos := 0
-		for lo := 0; lo < nc.rows && pos < len(selected); lo += columnbatch.MaxBatchRows {
-			if err := cancellationError(cancel); err != nil {
-				return true, err
-			}
-			hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-			if selected[pos] < lo {
-				return false, nil
-			}
-			if selected[pos] >= hi {
-				continue
-			}
-			chunkSel := (*cbSel)[:0]
-			for pos < len(selected) {
-				r := selected[pos]
-				if r < lo {
-					return false, nil
-				}
-				if r >= hi {
-					break
-				}
-				chunkSel = append(chunkSel, uint16(r-lo))
-				pos++
-			}
-			*cbSel = chunkSel
-			nc.viewChunk(&cbCol, lo, hi)
-			var selArg []uint16
-			if len(chunkSel) != hi-lo {
-				selArg = chunkSel
-			}
-			cMin, cMax, cCount := columnbatch.MinMaxInt64(&cbCol, selArg)
-			if cCount == 0 {
-				continue
-			}
-			cand := cMin
-			if kind == aggMax {
-				cand = cMax
-			}
-			if !found || (kind == aggMin && cand < extreme) || (kind == aggMax && cand > extreme) {
-				extreme = cand
-				found = true
-			}
-			totalCount += int(cCount)
-		}
-		if pos != len(selected) {
-			return false, nil
-		}
-	}
-
-	if !found {
-		return true, nil
-	}
-	if acc.flags&aggFlagOverflow == 0 {
-		if err := acc.lease.reserve(budget, aggregateAccBaseBytes); err != nil {
-			return true, err
-		}
-		if acc.flags&aggFlagInlineExtreme == 0 ||
-			(kind == aggMin && extreme < acc.smallCoeff) ||
-			(kind == aggMax && extreme > acc.smallCoeff) {
-			acc.smallCoeff = extreme
-			acc.flags |= aggFlagInlineExtreme
-		}
-		acc.numN += totalCount
-		return true, nil
-	}
-	n, err := acc.number(budget)
-	if err != nil {
-		return true, err
-	}
-	cand := scalar{kind: kindNumber, isInt: true, ival: extreme}
-	if n.n == 0 ||
-		(kind == aggMin && compareScalar(cand, n.extreme) < 0) ||
-		(kind == aggMax && compareScalar(cand, n.extreme) > 0) {
-		n.owned = strconv.AppendInt(n.owned[:0], extreme, 10)
-		cand.num = n.owned
-		cand.raw = n.owned
-		n.extreme = cand
-	}
-	n.n += totalCount
-	return true, nil
 }

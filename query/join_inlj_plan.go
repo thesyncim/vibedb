@@ -309,7 +309,7 @@ func (s *Statement) tryPromoteTwoWayINLJ(
 	// Promote Statement in place to statementRelationJoin with INLJ!
 	prevSwap := s.swapLegacyJoin
 	s.swapLegacyJoin = false
-	if err := s.prepareRelationJoin(s.paramBase, nil, nil); err != nil {
+	if err := s.prepareRelationJoin(s.paramBase, nil); err != nil {
 		s.swapLegacyJoin = prevSwap
 		return nil
 	}

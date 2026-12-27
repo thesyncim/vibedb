@@ -5,8 +5,39 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/store"
+	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 )
+
+func BenchmarkBatchColumnNumbers(b *testing.B) {
+	for _, shape := range []string{"dense", "nullable", "decimal"} {
+		raws := make([]vibejson.RawValue, 4096)
+		integer := []byte("12345")
+		for i := range raws {
+			if shape == "dense" || i%17 != 0 {
+				raws[i].Src = integer
+			}
+		}
+		if shape == "decimal" {
+			raws[511].Src = []byte("3.14")
+		}
+		for _, cancel := range []*CancelFlag{nil, {}} {
+			b.Run(fmt.Sprintf("%s/cancel=%t", shape, cancel != nil), func(b *testing.B) {
+				dst, err := numericRawsCancelable(numColumn{}, raws, cancel)
+				if err != nil {
+					b.Fatal(err)
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					dst, err = numericRawsCancelable(dst, raws, cancel)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
 
 func buildColumnBatchBenchSegment(tb testing.TB, rows int) *store.Segment {
 	tb.Helper()

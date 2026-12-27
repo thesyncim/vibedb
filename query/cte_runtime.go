@@ -307,11 +307,8 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 		// clauses may legitimately resolve earlier definitions in this catalog.
 		catalog.defs = append(catalog.defs, def)
 		mode := s.childPrepareMode(s.preserveDocumentUnknown, false)
-		if checkReachable {
-			if !reachable.has(definition.Query) {
-				mode.tableColumns = nil
-				mode.relationJoin = false
-			}
+		if checkReachable && !reachable.has(definition.Query) {
+			mode.tableColumns = nil
 		}
 		child, err := prepareTreeInContext(
 			s.text, definition.Query, 0, catalog, def.argBase,

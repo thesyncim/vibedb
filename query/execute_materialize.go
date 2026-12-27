@@ -566,10 +566,6 @@ func (ctx *execCtx) numericColumn(dst numColumn, cp compiledPath, rows []int, ga
 	return numericRawsCancelable(dst, raws, w.cancel)
 }
 
-func numericRawsCancelable(dst numColumn, raws []vibejson.RawValue, cancel *CancelFlag) (numColumn, error) {
-	return numericRawsDenseCancelable(dst, raws, cancel)
-}
-
 func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Workspace) ([]int, error) {
 	if err := p.validateSQLJoinOuterDomains(
 		ctx.values, w.eval.binds, 0, ctx.rows, w.cancel,

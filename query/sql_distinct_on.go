@@ -45,7 +45,7 @@ func prepareDistinctOnStatement(
 	argBase int,
 	correlation *lateralPrepareFrame,
 	parameterTypes []ParameterType,
-	tableColumns ...map[string][]string,
+	tableColumns *tableBatchColumnIndex,
 ) (*Statement, error) {
 	distinctOn := tree.DistinctOnExprs()
 	inputTree := *tree
@@ -105,12 +105,9 @@ func prepareDistinctOnStatement(
 		inputTree.Columns = append(inputTree.Columns, hidden)
 	}
 
-	var mode unknownOutputPrepareMode
-	if len(tableColumns) != 0 && tableColumns[0] != nil {
-		mode = unknownOutputPrepareMode{relationJoin: true, tableColumns: tableColumns[0]}
-	}
 	inputStmt, err := prepareTreeInCorrelationContext(
-		src, &inputTree, subqueryLimit, ctes, argBase, correlation, parameterTypes, mode,
+		src, &inputTree, subqueryLimit, ctes, argBase, correlation, parameterTypes,
+		unknownOutputPrepareMode{tableColumns: tableColumns},
 	)
 	if err != nil {
 		return nil, err
