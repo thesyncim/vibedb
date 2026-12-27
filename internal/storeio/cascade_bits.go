@@ -6,45 +6,8 @@ import (
 )
 
 // Shared CRC32C table, hashes, and LSB-first bit packing helpers used by
-// both recursive CSC1 frames and VPC2 column frames.
+// VPC2 column frames and sibling storeio codecs.
 var cascadeCRCTable = crc32c.Table
-
-func cascadeBitMask(w uint8) uint64 {
-	if w == 64 {
-		return ^uint64(0)
-	}
-	return (uint64(1) << w) - 1
-}
-
-func cascadeReadBits(src []byte, bitPos int, w uint8) uint64 {
-	if w == 0 {
-		return 0
-	}
-	byteAt := bitPos >> 3
-	if w == 64 && bitPos&7 == 0 {
-		return binary.LittleEndian.Uint64(src[byteAt:])
-	}
-	shift := uint(bitPos & 7)
-	if byteAt+8 <= len(src) {
-		val := binary.LittleEndian.Uint64(src[byteAt:]) >> shift
-		if int(shift)+int(w) > 64 {
-			extra := uint64(src[byteAt+8]) << uint(64-int(shift))
-			val |= extra
-		}
-		return val & cascadeBitMask(w)
-	}
-	var val uint64
-	bitsRead := 0
-	curByte := byteAt
-	curShift := shift
-	for bitsRead < int(w) {
-		val |= (uint64(src[curByte]) >> curShift) << uint(bitsRead)
-		bitsRead += 8 - int(curShift)
-		curByte++
-		curShift = 0
-	}
-	return val & cascadeBitMask(w)
-}
 
 type cascadeBitWriter struct {
 	buf     []byte

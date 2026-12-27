@@ -71,17 +71,17 @@ func TestUnifiedCodecTreeBeatsGzipAllCorpora(t *testing.T) {
 		makeIncompressibleCorpus(rows),
 	}
 
-	t.Logf("=== Unified CTR1+AFM1 Tree vs Raw / LZ4 / gzip / VPC2+VCC (%d rows/corpus) ===", rows)
+	t.Logf("=== Unified CTR1+AFM1 Tree vs Raw / LZ4 / gzip / VPC2 (%d rows/corpus) ===", rows)
 	t.Logf("%-20s | %10s | %12s | %12s | %12s | %12s",
-		"Corpus", "Raw (B)", "LZ4 (x)", "gzip (x)", "VPC2+VCC(x)", "CTR1 (x)")
+		"Corpus", "Raw (B)", "LZ4 (x)", "gzip (x)", "VPC2 (x)", "CTR1 (x)")
 
-	var lz4All, gzAll, vccAll, ctrAll []float64
+	var lz4All, gzAll, vpcAll, ctrAll []float64
 	for _, c := range corpora {
 		rawBytes := c.rawBytes()
 		colRaw := c.columnRawBytes()
 		lB := lz4Size(colRaw)
 		gB := gzipSize(colRaw)
-		_, vccB, err := cascadeAndVCCSize(c)
+		vpcB, err := cascadeSize(c)
 		if err != nil {
 			t.Fatalf("%s cascade error: %v", c.name, err)
 		}
@@ -139,14 +139,14 @@ func TestUnifiedCodecTreeBeatsGzipAllCorpora(t *testing.T) {
 
 		lr := float64(rawBytes) / float64(lB)
 		gr := float64(rawBytes) / float64(gB)
-		vcr := float64(rawBytes) / float64(vccB)
+		vr := float64(rawBytes) / float64(vpcB)
 		cr := float64(rawBytes) / float64(len(framed))
 		lz4All = append(lz4All, lr)
 		gzAll = append(gzAll, gr)
-		vccAll = append(vccAll, vcr)
+		vpcAll = append(vpcAll, vr)
 		ctrAll = append(ctrAll, cr)
 		t.Logf("%-20s | %10d | %6d(%4.2fx) | %6d(%4.2fx) | %6d(%4.2fx) | %6d(%4.2fx)",
-			c.name, rawBytes, lB, lr, gB, gr, vccB, vcr, len(framed), cr)
+			c.name, rawBytes, lB, lr, gB, gr, vpcB, vr, len(framed), cr)
 		for _, cs := range st.Cols {
 			t.Logf("    col %2d kind=%d strat=%2d raw=%7d enc=%7d (%.2fx)",
 				cs.Index, cs.Kind, cs.Strategy, cs.RawBytes, cs.EncBytes, float64(cs.RawBytes)/float64(max(1, cs.EncBytes)))
@@ -166,10 +166,10 @@ func TestUnifiedCodecTreeBeatsGzipAllCorpora(t *testing.T) {
 		}
 		return math.Exp(sum / float64(len(xs)))
 	}
-	t.Logf("GEO-MEAN (all 5, incl. uuid_hex_ctrl): LZ4=%.2fx | gzip=%.2fx | VPC2+VCC=%.2fx | CTR1=%.2fx",
-		geoMean(lz4All), geoMean(gzAll), geoMean(vccAll), geoMean(ctrAll))
-	t.Logf("GEO-MEAN (4 compressible corpora)     : LZ4=%.2fx | gzip=%.2fx | VPC2+VCC=%.2fx | CTR1=%.2fx",
-		geoMean(lz4All[:4]), geoMean(gzAll[:4]), geoMean(vccAll[:4]), geoMean(ctrAll[:4]))
+	t.Logf("GEO-MEAN (all 5, incl. uuid_hex_ctrl): LZ4=%.2fx | gzip=%.2fx | VPC2=%.2fx | CTR1=%.2fx",
+		geoMean(lz4All), geoMean(gzAll), geoMean(vpcAll), geoMean(ctrAll))
+	t.Logf("GEO-MEAN (4 compressible corpora)     : LZ4=%.2fx | gzip=%.2fx | VPC2=%.2fx | CTR1=%.2fx",
+		geoMean(lz4All[:4]), geoMean(gzAll[:4]), geoMean(vpcAll[:4]), geoMean(ctrAll[:4]))
 	if gm := geoMean(ctrAll); gm < 6.0 {
 		t.Errorf("CTR1 geo-mean=%.2fx below 6.00x target", gm)
 	}

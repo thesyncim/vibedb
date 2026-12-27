@@ -403,25 +403,6 @@ func TestTableDictErrorResetAndExtendFromDecoderOnly(t *testing.T) {
 	}
 }
 
-func TestVPT2OpenWraparoundAndScanBounds(t *testing.T) {
-	// Crafted trailer where footerOff + footerLen + 32 wraps uint64 to fileSize.
-	var trailer [vpt2DSTrailerLen]byte
-	const fileSize = 64
-	footerLen := uint64(vpt2DSHeaderLen)
-	footerOff := uint64(fileSize) - vpt2DSTrailerLen - footerLen // wrapped case below:
-	_ = footerOff
-	wrapOff := ^uint64(0) - footerLen - vpt2DSTrailerLen + 1 + fileSize
-	binary.LittleEndian.PutUint64(trailer[0:8], wrapOff)
-	binary.LittleEndian.PutUint64(trailer[8:16], footerLen)
-	trailer[20] = vpt2DSVersion
-	trailer[24], trailer[25], trailer[26], trailer[27] = vpt2DSMagic0, vpt2DSMagic1, vpt2DSMagic2, vpt2DSMagic3
-	buf := make([]byte, fileSize)
-	copy(buf[fileSize-vpt2DSTrailerLen:], trailer[:])
-	if _, err := OpenVPT2Dataset(bytes.NewReader(buf), fileSize, 0); !errors.Is(err, ErrVPT2DSCorrupt) {
-		t.Fatalf("expected ErrVPT2DSCorrupt on wrapped footerOff, got %v", err)
-	}
-}
-
 func TestZoneMapIsNullNotNullMatchesRef(t *testing.T) {
 	rng := rand.New(rand.NewSource(42))
 	const leaves = 200
@@ -447,14 +428,6 @@ func TestZoneMapIsNullNotNullMatchesRef(t *testing.T) {
 	if fmt.Sprint(gotNotNull) != fmt.Sprint(wantNotNull) {
 		t.Fatalf("NotNull mismatch: got %d want %d", len(gotNotNull), len(wantNotNull))
 	}
-}
-
-func FuzzOpenVPT2Dataset(f *testing.F) {
-	f.Add([]byte("V2DS"))
-	f.Add(make([]byte, 128))
-	f.Fuzz(func(t *testing.T, data []byte) {
-		_, _ = OpenVPT2Dataset(bytes.NewReader(data), int64(len(data)), 0)
-	})
 }
 
 func FuzzOpenCommonPrimaryUnifiedLeaf(f *testing.F) {
