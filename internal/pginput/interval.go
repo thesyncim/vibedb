@@ -3,6 +3,8 @@ package pginput
 import (
 	"math"
 	"strconv"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 // Interval is a PostgreSQL interval: months, days and microseconds kept
@@ -187,31 +189,31 @@ func ParseInterval(text string) (Interval, error) {
 	for i := 0; i < len(s); {
 		c := s[i]
 		switch {
-		case isSpace(c) || c == '@':
+		case textscan.IsSpace(c) || c == '@':
 			i++
 			continue
 		case n == maxIntervalFields:
 			return Interval{}, ErrDateTimeSyntax
-		case isAlpha(c):
+		case textscan.IsAlpha(c):
 			j := i
-			for j < len(s) && isAlpha(s[j]) {
+			for j < len(s) && textscan.IsAlpha(s[j]) {
 				j++
 			}
 			fields[n] = intervalField{text: s[i:j], alpha: true}
 			n++
 			i = j
-		case isDigit(c) || c == '.' || c == '+' || c == '-':
+		case textscan.IsDigit(c) || c == '.' || c == '+' || c == '-':
 			j := i + 1
 			if c == '+' || c == '-' {
 				// "- 1 day": a lone sign applies to the next number.
-				for j < len(s) && isSpace(s[j]) {
+				for j < len(s) && textscan.IsSpace(s[j]) {
 					j++
 				}
-				if j == len(s) || !(isDigit(s[j]) || s[j] == '.') {
+				if j == len(s) || !(textscan.IsDigit(s[j]) || s[j] == '.') {
 					return Interval{}, ErrDateTimeSyntax
 				}
 			}
-			for j < len(s) && (isDigit(s[j]) || s[j] == '.' || s[j] == ':' || s[j] == '-') {
+			for j < len(s) && (textscan.IsDigit(s[j]) || s[j] == '.' || s[j] == ':' || s[j] == '-') {
 				j++
 			}
 			fields[n] = intervalField{text: s[i:j]}
@@ -438,7 +440,7 @@ func parseISOInterval(s string) (Interval, error) {
 		if s[0] == '+' || s[0] == '-' {
 			j = 1
 		}
-		for j < len(s) && (isDigit(s[j]) || s[j] == '.') {
+		for j < len(s) && (textscan.IsDigit(s[j]) || s[j] == '.') {
 			j++
 		}
 		numText := s[:j]
@@ -518,7 +520,7 @@ func parseISOInterval(s string) (Interval, error) {
 
 func isoAltField(s string, acc *intervalAcc, u intervalUnit, next byte) (string, error) {
 	j := 0
-	for j < len(s) && (isDigit(s[j]) || s[j] == '.') {
+	for j < len(s) && (textscan.IsDigit(s[j]) || s[j] == '.') {
 		j++
 	}
 	val, frac, err := parseIntervalNumber(s[:j])

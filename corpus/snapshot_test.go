@@ -57,8 +57,10 @@ func TestSnapshotStandaloneCASLifecycle(t *testing.T) {
 		t.Fatalf("empty Graph().StronglyConnectedComponentsInto = (%v, %v), want ([], [0])", m, o)
 	}
 
-	if !snap.Pin() || !snap.Pin() {
-		t.Fatal("expected two Pin calls to succeed")
+	for i := range 2 {
+		if !snap.Pin() {
+			t.Fatalf("Pin call %d failed", i+1)
+		}
 	}
 	if snap.ActivePins() != 2 || snap.Stats().ActivePins != 2 {
 		t.Fatalf("ActivePins = %d, Stats.ActivePins = %d, want 2",

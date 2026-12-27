@@ -10,6 +10,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -17,15 +18,9 @@ import (
 type OpenOption func(*openConfig)
 
 type openConfig struct {
-	checkBaseGen    bool
 	expectedBaseGen uint64
-	panicOnFault    bool
-}
-
-func defaultOpenConfig() openConfig {
-	return openConfig{
-		panicOnFault: true,
-	}
+	checkBaseGen    bool
+	corpusio.OpenConfig
 }
 
 // WithExpectedBaseGen requires the opened VLXS0001 sidecar to have
@@ -42,7 +37,7 @@ func WithExpectedBaseGen(gen uint64) OpenOption {
 // faults into ErrFault (default true).
 func WithPanicOnFault(enable bool) OpenOption {
 	return func(c *openConfig) {
-		c.panicOnFault = enable
+		c.PanicOnFault = enable
 	}
 }
 
@@ -97,7 +92,7 @@ func OpenBytes(data []byte, opts ...OpenOption) (*StatsFile, error) {
 	}
 	region, err := storeio.NewReadOnlyRegionFromBytes(data)
 	if err != nil {
-		return nil, mapStoreIOErr(err)
+		return nil, storeErrors.MapStoreIOErr(err)
 	}
 	return openRegion(region, nil, opts...)
 }
@@ -119,7 +114,7 @@ func openRegion(region *storeio.MmapRegion, unmap func() error, opts ...OpenOpti
 		cleanup()
 		return nil, fmt.Errorf("%w: file size %d smaller than header size %d", ErrCorruptStats, region.Size(), HeaderSize)
 	}
-	cfg := defaultOpenConfig()
+	cfg := openConfig{OpenConfig: corpusio.DefaultOpenConfig()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -157,7 +152,7 @@ func openRegion(region *storeio.MmapRegion, unmap func() error, opts ...OpenOpti
 
 		// Verify header page padding [HeaderSize..SectionAlign), inter-section
 		// alignment padding, and trailing alignment padding are all zero.
-		if !isAllZero(data[int(HeaderSize):int(SectionAlign)]) {
+		if !corpusio.IsAllZero(data[int(HeaderSize):int(SectionAlign)]) {
 			return fmt.Errorf("%w: non-zero header page padding", ErrCorruptStats)
 		}
 		cursor := SectionAlign
@@ -167,14 +162,14 @@ func openRegion(region *storeio.MmapRegion, unmap func() error, opts ...OpenOpti
 				continue
 			}
 			if sec.Offset > cursor {
-				if !isAllZero(data[int(cursor):int(sec.Offset)]) {
+				if !corpusio.IsAllZero(data[int(cursor):int(sec.Offset)]) {
 					return fmt.Errorf("%w: non-zero padding before section %d", ErrCorruptStats, i)
 				}
 			}
 			cursor = sec.Offset + sec.Length
 		}
 		if actualSize > cursor {
-			if !isAllZero(data[int(cursor):int(actualSize)]) {
+			if !corpusio.IsAllZero(data[int(cursor):int(actualSize)]) {
 				return fmt.Errorf("%w: non-zero trailing file padding", ErrCorruptStats)
 			}
 		}
@@ -189,7 +184,7 @@ func openRegion(region *storeio.MmapRegion, unmap func() error, opts ...OpenOpti
 			raw:          data[:actualSize:actualSize],
 			header:       hdr,
 			avgDocLen:    hdr.AvgDocLen(),
-			panicOnFault: cfg.panicOnFault,
+			panicOnFault: cfg.PanicOnFault,
 		}
 
 		if err := sf.parseSection0(sectionSlice(data, hdr.Sections[SectionTermStats])); err != nil {
@@ -203,18 +198,7 @@ func openRegion(region *storeio.MmapRegion, unmap func() error, opts ...OpenOpti
 		return nil
 	}
 
-	var err error
-	if cfg.panicOnFault {
-		err = mapStoreIOErr(storeio.WithPanicOnFaultRegion(region, validate))
-	} else {
-		err = func() error {
-			if !region.Pin() {
-				return ErrClosed
-			}
-			defer region.Unpin()
-			return validate()
-		}()
-	}
+	err := storeErrors.WithRegion(region, cfg.PanicOnFault, validate)
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -248,7 +232,7 @@ func (s *StatsFile) parseSection0(sec []byte) error {
 	}
 	termCount := binary.LittleEndian.Uint32(sec[0:4])
 	recSize := binary.LittleEndian.Uint32(sec[4:8])
-	if !isAllZero(sec[8:32]) {
+	if !corpusio.IsAllZero(sec[8:32]) {
 		return fmt.Errorf("%w: section 0 non-zero reserved sub-header bytes", ErrCorruptStats)
 	}
 	if uint64(termCount) != s.header.VocabSize || termCount == 0 {
@@ -258,7 +242,7 @@ func (s *StatsFile) parseSection0(sec []byte) error {
 	if recSize != TermStatRecordSize {
 		return fmt.Errorf("%w: section 0 record_size %d != %d", ErrCorruptStats, recSize, TermStatRecordSize)
 	}
-	wantLen, ok := checkedMulAdd64(termStatsSubHeaderSize, uint64(termCount), uint64(TermStatRecordSize))
+	wantLen, ok := corpusio.CheckedMulAdd64(termStatsSubHeaderSize, uint64(termCount), uint64(TermStatRecordSize))
 	if !ok || wantLen != uint64(len(sec)) {
 		return fmt.Errorf("%w: section 0 length %d != expected %d", ErrCorruptStats, len(sec), wantLen)
 	}
@@ -319,7 +303,7 @@ func (s *StatsFile) parseSection1(sec []byte) error {
 	termCount := binary.LittleEndian.Uint32(sec[0:4])
 	entrySize := binary.LittleEndian.Uint32(sec[4:8])
 	termBlobLen := binary.LittleEndian.Uint64(sec[8:16])
-	if !isAllZero(sec[16:32]) {
+	if !corpusio.IsAllZero(sec[16:32]) {
 		return fmt.Errorf("%w: section 1 non-zero reserved sub-header bytes", ErrCorruptStats)
 	}
 	if termCount != s.termCount || termCount == 0 {
@@ -332,7 +316,7 @@ func (s *StatsFile) parseSection1(sec []byte) error {
 	if termBlobLen > math.MaxUint32 {
 		return fmt.Errorf("%w: section 1 term_blob_len %d exceeds uint32", ErrTooLarge, termBlobLen)
 	}
-	dictEnd, ok := checkedMulAdd64(termDictSubHeaderSize, uint64(termCount), uint64(termDictEntrySize))
+	dictEnd, ok := corpusio.CheckedMulAdd64(termDictSubHeaderSize, uint64(termCount), uint64(termDictEntrySize))
 	if !ok {
 		return fmt.Errorf("%w: section 1 dict table size overflow", ErrCorruptStats)
 	}
@@ -551,7 +535,7 @@ func (s *StatsFile) WithFaultGuard(fn func() error) error {
 		s.region.Unpin()
 		return nil
 	}
-	return mapStoreIOErr(storeio.WithPanicOnFaultRegion(s.region, fn))
+	return storeErrors.MapStoreIOErr(storeio.WithPanicOnFaultRegion(s.region, fn))
 }
 
 // VerifyIntegrity recomputes HeaderXXH64 and BodyXXH64 over the mapped image
@@ -573,14 +557,7 @@ func (s *StatsFile) VerifyIntegrity() error {
 		}
 		return nil
 	}
-	if s.panicOnFault {
-		return mapStoreIOErr(storeio.WithPanicOnFaultRegion(s.region, check))
-	}
-	if !s.region.Pin() {
-		return ErrClosed
-	}
-	defer s.region.Unpin()
-	return check()
+	return storeErrors.WithRegion(s.region, s.panicOnFault, check)
 }
 
 // DF returns the exact document frequency of termID (0 if absent or closed).
@@ -706,74 +683,21 @@ func (s *StatsFile) LookupTermID(term string) (uint32, bool) {
 		return 0, false
 	}
 	defer s.region.Unpin()
-	termID, _, ok := s.lookupTermPinned(term)
+	termID, _, ok := s.lookupTermPinned([]byte(term))
 	return termID, ok
 }
 
-func (s *StatsFile) lookupTermPinned(term string) (termID uint32, entryIdx uint32, ok bool) {
-	n := s.termCount
-	if !s.hasTermDict || n == 0 || term == "" {
+func (s *StatsFile) lookupTermPinned(term []byte) (termID uint32, entryIdx uint32, ok bool) {
+	if !s.hasTermDict {
 		return 0, 0, false
 	}
-	dict := s.termDict
-	blob := s.termBlob
-	lo, hi := uint32(0), n
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		off := int(mid) * int(termDictEntrySize)
-		tOff := int(binary.LittleEndian.Uint32(dict[off : off+4]))
-		tLen := int(binary.LittleEndian.Uint32(dict[off+4 : off+8]))
-		if compareBytesString(blob[tOff:tOff+tLen], term) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo >= n {
+	idx, ok := corpusio.LookupTerm(s.termDict, s.termBlob, term, s.termCount, termDictEntrySize)
+	if !ok {
 		return 0, 0, false
 	}
-	off := int(lo) * int(termDictEntrySize)
-	tOff := int(binary.LittleEndian.Uint32(dict[off : off+4]))
-	tLen := int(binary.LittleEndian.Uint32(dict[off+4 : off+8]))
-	if compareBytesString(blob[tOff:tOff+tLen], term) != 0 {
-		return 0, 0, false
-	}
-	return binary.LittleEndian.Uint32(dict[off+8 : off+12]),
-		binary.LittleEndian.Uint32(dict[off+12 : off+16]),
-		true
-}
-
-func (s *StatsFile) lookupTermPinnedBytes(term []byte) (termID uint32, entryIdx uint32, ok bool) {
-	n := s.termCount
-	if !s.hasTermDict || n == 0 || len(term) == 0 {
-		return 0, 0, false
-	}
-	dict := s.termDict
-	blob := s.termBlob
-	lo, hi := uint32(0), n
-	for lo < hi {
-		mid := lo + (hi-lo)/2
-		off := int(mid) * int(termDictEntrySize)
-		tOff := int(binary.LittleEndian.Uint32(dict[off : off+4]))
-		tLen := int(binary.LittleEndian.Uint32(dict[off+4 : off+8]))
-		if bytes.Compare(blob[tOff:tOff+tLen], term) < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo >= n {
-		return 0, 0, false
-	}
-	off := int(lo) * int(termDictEntrySize)
-	tOff := int(binary.LittleEndian.Uint32(dict[off : off+4]))
-	tLen := int(binary.LittleEndian.Uint32(dict[off+4 : off+8]))
-	if !bytes.Equal(blob[tOff:tOff+tLen], term) {
-		return 0, 0, false
-	}
-	return binary.LittleEndian.Uint32(dict[off+8 : off+12]),
-		binary.LittleEndian.Uint32(dict[off+12 : off+16]),
-		true
+	off := int(idx) * int(termDictEntrySize)
+	return binary.LittleEndian.Uint32(s.termDict[off+8 : off+12]),
+		binary.LittleEndian.Uint32(s.termDict[off+12 : off+16]), true
 }
 
 // DFByTerm returns the exact document frequency of UTF-8 term string (0 if
@@ -787,7 +711,7 @@ func (s *StatsFile) DFByTerm(term string) uint64 {
 		return 0
 	}
 	defer s.region.Unpin()
-	_, entryIdx, ok := s.lookupTermPinned(term)
+	_, entryIdx, ok := s.lookupTermPinned([]byte(term))
 	if !ok {
 		return 0
 	}
@@ -933,27 +857,5 @@ func (s *StatsFile) forEachTermPinned(fn func(term []byte, termID uint32, df uin
 		if !fn(s.termBlob[tOff:tEnd:tEnd], termID, df) {
 			return
 		}
-	}
-}
-
-func mapStoreIOErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, ErrFault) || errors.Is(err, ErrClosed) ||
-		errors.Is(err, ErrTooLarge) || errors.Is(err, ErrCorruptStats) {
-		return err
-	}
-	switch {
-	case errors.Is(err, storeio.ErrTooLarge):
-		return fmt.Errorf("%w: %w", ErrTooLarge, err)
-	case errors.Is(err, storeio.ErrSealedClosed):
-		return fmt.Errorf("%w: %w", ErrClosed, err)
-	case errors.Is(err, storeio.ErrMappedFault):
-		return fmt.Errorf("%w: %w", ErrFault, err)
-	case errors.Is(err, storeio.ErrSealedCorrupt):
-		return fmt.Errorf("%w: %w", ErrCorruptStats, err)
-	default:
-		return err
 	}
 }

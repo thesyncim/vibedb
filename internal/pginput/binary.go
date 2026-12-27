@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"slices"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 // Bytea accepts either hex pairs or the legacy format with doubled
@@ -38,7 +40,7 @@ func Bytea(s string, check func() error) (bool, error) {
 			case ' ', '\t', '\r', '\n':
 				continue
 			}
-			if hexValue[c] == 0 || i == len(s) || hexValue[s[i]] == 0 {
+			if textscan.HexDigit(c) > 15 || i == len(s) || textscan.HexDigit(s[i]) > 15 {
 				return false, nil
 			}
 			i++
@@ -176,7 +178,7 @@ func AppendByteaHex(dst []byte, s string) ([]byte, error) {
 			}
 			if ok {
 				for ; i < len(body); i++ {
-					if hexValue[body[i]] == 0 {
+					if textscan.HexDigit(body[i]) > 15 {
 						ok = false
 						break
 					}
@@ -190,22 +192,22 @@ func AppendByteaHex(dst []byte, s string) ([]byte, error) {
 		}
 		for i := 0; i < len(body); {
 			c := body[i]
-			if isSpace(c) {
+			if textscan.IsSpace(c) {
 				i++
 				continue
 			}
-			hi := hexValue[c]
-			if hi == 0 {
+			hi := textscan.HexDigit(c)
+			if hi > 15 {
 				return dst, ErrByteaHexDigit
 			}
 			if i+1 == len(body) {
 				return dst, ErrByteaHexOdd
 			}
-			lo := hexValue[body[i+1]]
-			if lo == 0 {
+			lo := textscan.HexDigit(body[i+1])
+			if lo > 15 {
 				return dst, ErrByteaHexDigit
 			}
-			dst = append(dst, lowerHex[hi-1], lowerHex[lo-1])
+			dst = append(dst, lowerHex[hi], lowerHex[lo])
 			i += 2
 		}
 		return dst, nil

@@ -3,6 +3,8 @@ package lexstats
 import (
 	"math"
 	"testing"
+
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 )
 
 func TestBM25BatchExactParity(t *testing.T) {
@@ -94,12 +96,12 @@ func TestBM25BatchAndHelpersZeroAllocs(t *testing.T) {
 		t.Fatalf("BM25PlusBatch allocs = %v, want 0", a)
 	}
 	if a := testing.AllocsPerRun(20, func() {
-		_ = isAllZero(zeros)
+		_ = corpusio.IsAllZero(zeros)
 	}); a != 0 {
 		t.Fatalf("isAllZero allocs = %v, want 0", a)
 	}
 	if a := testing.AllocsPerRun(20, func() {
-		_ = compareBytesString(key, "benchmark_compare_kez")
+		_ = corpusio.CompareBytesString(key, "benchmark_compare_kez")
 	}); a != 0 {
 		t.Fatalf("compareBytesString allocs = %v, want 0", a)
 	}

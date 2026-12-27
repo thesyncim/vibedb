@@ -1,5 +1,7 @@
 package pginput
 
+import "github.com/thesyncim/vibedb/internal/textscan"
+
 // MAC checks PostgreSQL macaddr and macaddr8 input. macaddr8 also accepts
 // six bytes, expanding them to an EUI-64 when stored.
 func MAC(s string, extended bool, check func() error) (bool, error) {
@@ -11,10 +13,10 @@ func MAC(s string, extended bool, check func() error) (bool, error) {
 		if check == nil && len(s) == 23 {
 			sep := s[2]
 			if (sep == ':' || sep == '-' || sep == '.') && s[5] == sep && s[8] == sep && s[11] == sep && s[14] == sep && s[17] == sep && s[20] == sep {
-				if ((hexValue[s[0]] - 1) | (hexValue[s[1]] - 1) | (hexValue[s[3]] - 1) | (hexValue[s[4]] - 1) |
-					(hexValue[s[6]] - 1) | (hexValue[s[7]] - 1) | (hexValue[s[9]] - 1) | (hexValue[s[10]] - 1) |
-					(hexValue[s[12]] - 1) | (hexValue[s[13]] - 1) | (hexValue[s[15]] - 1) | (hexValue[s[16]] - 1) |
-					(hexValue[s[18]] - 1) | (hexValue[s[19]] - 1) | (hexValue[s[21]] - 1) | (hexValue[s[22]] - 1)) <= 15 {
+				if (textscan.HexDigit(s[0]) | textscan.HexDigit(s[1]) | textscan.HexDigit(s[3]) | textscan.HexDigit(s[4]) |
+					textscan.HexDigit(s[6]) | textscan.HexDigit(s[7]) | textscan.HexDigit(s[9]) | textscan.HexDigit(s[10]) |
+					textscan.HexDigit(s[12]) | textscan.HexDigit(s[13]) | textscan.HexDigit(s[15]) | textscan.HexDigit(s[16]) |
+					textscan.HexDigit(s[18]) | textscan.HexDigit(s[19]) | textscan.HexDigit(s[21]) | textscan.HexDigit(s[22])) <= 15 {
 					return true, nil
 				}
 			}
@@ -24,9 +26,9 @@ func MAC(s string, extended bool, check func() error) (bool, error) {
 	if check == nil && len(s) == 17 {
 		sep := s[2]
 		if (sep == ':' || sep == '-') && s[5] == sep && s[8] == sep && s[11] == sep && s[14] == sep {
-			if ((hexValue[s[0]] - 1) | (hexValue[s[1]] - 1) | (hexValue[s[3]] - 1) | (hexValue[s[4]] - 1) |
-				(hexValue[s[6]] - 1) | (hexValue[s[7]] - 1) | (hexValue[s[9]] - 1) | (hexValue[s[10]] - 1) |
-				(hexValue[s[12]] - 1) | (hexValue[s[13]] - 1) | (hexValue[s[15]] - 1) | (hexValue[s[16]] - 1)) <= 15 {
+			if (textscan.HexDigit(s[0]) | textscan.HexDigit(s[1]) | textscan.HexDigit(s[3]) | textscan.HexDigit(s[4]) |
+				textscan.HexDigit(s[6]) | textscan.HexDigit(s[7]) | textscan.HexDigit(s[9]) | textscan.HexDigit(s[10]) |
+				textscan.HexDigit(s[12]) | textscan.HexDigit(s[13]) | textscan.HexDigit(s[15]) | textscan.HexDigit(s[16])) <= 15 {
 				return true, nil
 			}
 		}
@@ -49,7 +51,7 @@ func MAC(s string, extended bool, check func() error) (bool, error) {
 
 func macSkipSpace(s string, check func() error) (string, error) {
 	i := 0
-	for i < len(s) && isSpace(s[i]) {
+	for i < len(s) && textscan.IsSpace(s[i]) {
 		if check != nil && i%4096 == 0 {
 			if err := check(); err != nil {
 				return "", err
@@ -91,7 +93,7 @@ func mac6(s string, sep byte, group int, check func() error) (bool, error) {
 		// PostgreSQL uses unsigned hexadecimal conversions. Check for
 		// overflow of the conversion before narrowing to an unsigned int.
 		var n uint64
-		for i < limit && hexValue[s[i]] != 0 {
+		for i < limit && textscan.HexDigit(s[i]) <= 15 {
 			if check != nil && i > 0 && i%4096 == 0 {
 				if err := check(); err != nil {
 					return false, err
@@ -100,7 +102,7 @@ func mac6(s string, sep byte, group int, check func() error) (bool, error) {
 			if n>>60 != 0 {
 				return false, nil
 			}
-			n = n<<4 | uint64(hexValue[s[i]]-1)
+			n = n<<4 | uint64(textscan.HexDigit(s[i]))
 			i++
 		}
 		if i == start {
@@ -121,8 +123,8 @@ func mac6(s string, sep byte, group int, check func() error) (bool, error) {
 func mac8(s string, check func() error) (bool, error) {
 	var separator byte
 	count := 0
-	for len(s) >= 2 && !isSpace(s[0]) {
-		if count == 8 || hexValue[s[0]] == 0 || hexValue[s[1]] == 0 {
+	for len(s) >= 2 && !textscan.IsSpace(s[0]) {
+		if count == 8 || textscan.HexDigit(s[0]) > 15 || textscan.HexDigit(s[1]) > 15 {
 			return false, nil
 		}
 		s = s[2:]

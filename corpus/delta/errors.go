@@ -21,7 +21,11 @@
 //     corpus-wide document frequency reconciliation.
 package delta
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
+)
 
 // Sentinel errors returned by VDELTA01 encoding, building, opening, stacking,
 // validation, and read operations.
@@ -97,3 +101,7 @@ var (
 	// crash durability of the directory entry could not be confirmed.
 	ErrDurabilityUnknown = errors.New("delta: file published, but parent directory fsync failed")
 )
+
+var storeErrors = corpusio.StoreErrors{
+	TooLarge: ErrTooLarge, Closed: ErrClosed, Fault: ErrFault, Corrupt: ErrCorruptDelta,
+}

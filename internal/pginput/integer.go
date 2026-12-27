@@ -3,6 +3,8 @@ package pginput
 import (
 	"errors"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 var (
@@ -99,7 +101,7 @@ func Integer(text string, bits int, check func() error) (int64, error) {
 		if c == '_' && i > 0 && s[i-1] != '_' {
 			continue
 		}
-		d := uint64(hexValue[c] - 1)
+		d := uint64(textscan.HexDigit(c))
 		if d >= base {
 			return 0, ErrIntegerSyntax
 		}

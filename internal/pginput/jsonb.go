@@ -1,6 +1,10 @@
 package pginput
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
+)
 
 // JSONBScalars checks the additional restrictions imposed by PostgreSQL
 // jsonb on an already syntactically valid JSON document in a UTF-8 database.
@@ -93,10 +97,5 @@ func unicodeEscape(s string) int {
 	if len(s) < 5 {
 		return -1
 	}
-	_ = s[4]
-	d0, d1, d2, d3 := hexValue[s[1]]-1, hexValue[s[2]]-1, hexValue[s[3]]-1, hexValue[s[4]]-1
-	if (d0 | d1 | d2 | d3) > 15 {
-		return -1
-	}
-	return int(d0)<<12 | int(d1)<<8 | int(d2)<<4 | int(d3)
+	return textscan.Hex4(s[1], s[2], s[3], s[4])
 }

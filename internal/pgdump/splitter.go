@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 // ChunkKind classifies each top-level directive emitted by StreamReader.
@@ -296,7 +298,7 @@ func (s *StreamReader) NextStatement() (ChunkKind, []byte, CopyHeader, error) {
 				}
 
 			case lexEscapeQuote:
-				if next := findQuoteOrSlash(chunk[i:]); next < 0 {
+				if next := textscan.FindEither(chunk[i:], '\'', '\\'); next < 0 {
 					s.stmtBuf = append(s.stmtBuf, chunk[i:]...)
 					i = n
 					continue
@@ -354,7 +356,7 @@ func (s *StreamReader) NextStatement() (ChunkKind, []byte, CopyHeader, error) {
 				}
 
 			case lexBlockComment:
-				if next := findCommentSpecial(chunk[i:]); next < 0 {
+				if next := textscan.FindEither(chunk[i:], '/', '*'); next < 0 {
 					i = n
 					continue
 				} else {
@@ -396,11 +398,11 @@ func (s *StreamReader) finalizeStatement() (ChunkKind, []byte, CopyHeader, error
 }
 
 func isSQLIdentStart(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80
+	return textscan.IsAlpha(b) || b == '_' || b >= 0x80
 }
 
 func isSQLIdentCont(b byte) bool {
-	return isSQLIdentStart(b) || (b >= '0' && b <= '9')
+	return isSQLIdentStart(b) || textscan.IsDigit(b)
 }
 
 func matchDollarTag(src []byte, pos int) ([]byte, int, bool) {
@@ -428,17 +430,8 @@ func matchDollarTag(src []byte, pos int) ([]byte, int, bool) {
 }
 
 func hasLeadingKeywordFold(src []byte, kw string) bool {
-	if len(src) < len(kw) {
+	if len(src) < len(kw) || !textscan.EqualFoldUpper(src[:len(kw)], kw) {
 		return false
-	}
-	for i := 0; i < len(kw); i++ {
-		c := src[i]
-		if c >= 'a' && c <= 'z' {
-			c -= 'a' - 'A'
-		}
-		if c != kw[i] {
-			return false
-		}
 	}
 	if len(src) == len(kw) {
 		return true

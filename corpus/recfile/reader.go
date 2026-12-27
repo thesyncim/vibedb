@@ -3,10 +3,10 @@ package recfile
 import (
 	"bytes"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"math"
 
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -16,14 +16,7 @@ type OpenOption func(*openConfig)
 type openConfig struct {
 	expectedSchemaTag uint64
 	verifyChecksum    bool
-	panicOnFault      bool
-}
-
-func defaultOpenConfig() openConfig {
-	return openConfig{
-		verifyChecksum: true,
-		panicOnFault:   true,
-	}
+	corpusio.OpenConfig
 }
 
 // WithExpectedSchemaTag requires Header().SchemaTag to equal tag on Open when
@@ -44,7 +37,7 @@ func WithVerifyChecksum(verify bool) OpenOption {
 // execute under a region-scoped debug.SetPanicOnFault guard converting
 // in-region OS memory faults into ErrFault (default true).
 func WithPanicOnFault(enable bool) OpenOption {
-	return func(c *openConfig) { c.panicOnFault = enable }
+	return func(c *openConfig) { c.PanicOnFault = enable }
 }
 
 // Reader provides concurrent, zero-allocation read-only access to a VREC0001
@@ -78,7 +71,7 @@ type Reader struct {
 func Open(path string, opts ...OpenOption) (*Reader, error) {
 	region, err := storeio.OpenMmapReadOnly(path)
 	if err != nil {
-		return nil, mapStoreIOErr(err)
+		return nil, storeErrors.MapStoreIOErr(err)
 	}
 	return openRegion(region, opts...)
 }
@@ -91,7 +84,7 @@ func OpenBytes(data []byte, opts ...OpenOption) (*Reader, error) {
 	}
 	region, err := storeio.NewReadOnlyRegionFromBytes(data)
 	if err != nil {
-		return nil, mapStoreIOErr(err)
+		return nil, storeErrors.MapStoreIOErr(err)
 	}
 	return openRegion(region, opts...)
 }
@@ -104,7 +97,7 @@ func openRegion(region *storeio.MmapRegion, opts ...OpenOption) (*Reader, error)
 		_ = region.Close()
 		return nil, fmt.Errorf("%w: file size %d smaller than header size %d", ErrCorrupt, region.Size(), HeaderSize)
 	}
-	cfg := defaultOpenConfig()
+	cfg := openConfig{OpenConfig: corpusio.DefaultOpenConfig(), verifyChecksum: true}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -154,23 +147,12 @@ func openRegion(region *storeio.MmapRegion, opts ...OpenOption) (*Reader, error)
 			keyLen:       hdr.KeyLen,
 			keyOrder:     hdr.KeyOrder(),
 			allowDup:     hdr.AllowDuplicateKeys(),
-			panicOnFault: cfg.panicOnFault,
+			panicOnFault: cfg.PanicOnFault,
 		}
 		return nil
 	}
 
-	var err error
-	if cfg.panicOnFault {
-		err = mapStoreIOErr(storeio.WithPanicOnFaultRegion(region, validate))
-	} else {
-		err = func() error {
-			if !region.Pin() {
-				return ErrClosed
-			}
-			defer region.Unpin()
-			return validate()
-		}()
-	}
+	err := storeErrors.WithRegion(region, cfg.PanicOnFault, validate)
 	if err != nil {
 		_ = region.Close()
 		return nil, err
@@ -308,21 +290,14 @@ func (r *Reader) WithFaultGuard(fn func() error) error {
 		}
 		return nil
 	}
-	return mapStoreIOErr(storeio.WithPanicOnFaultRegion(r.region, fn))
+	return storeErrors.MapStoreIOErr(storeio.WithPanicOnFaultRegion(r.region, fn))
 }
 
 func (r *Reader) runGuarded(fn func() error) error {
 	if r == nil || r.region == nil {
 		return ErrClosed
 	}
-	if r.panicOnFault {
-		return mapStoreIOErr(storeio.WithPanicOnFaultRegion(r.region, fn))
-	}
-	if !r.region.Pin() {
-		return ErrClosed
-	}
-	defer r.region.Unpin()
-	return fn()
+	return storeErrors.WithRegion(r.region, r.panicOnFault, fn)
 }
 
 // At copies the fixed-width record at ordinal index into dst[:RecordSize()]
@@ -753,22 +728,4 @@ func (r *Reader) rangeBytesPinned(key []byte) (uint64, uint64) {
 		}
 	}
 	return lo, uLo
-}
-
-func mapStoreIOErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	switch {
-	case errors.Is(err, storeio.ErrTooLarge):
-		return fmt.Errorf("%w: %w", ErrTooLarge, err)
-	case errors.Is(err, storeio.ErrSealedClosed):
-		return fmt.Errorf("%w: %w", ErrClosed, err)
-	case errors.Is(err, storeio.ErrMappedFault):
-		return fmt.Errorf("%w: %w", ErrFault, err)
-	case errors.Is(err, storeio.ErrSealedCorrupt):
-		return fmt.Errorf("%w: %w", ErrCorrupt, err)
-	default:
-		return err
-	}
 }

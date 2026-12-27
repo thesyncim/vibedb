@@ -129,48 +129,29 @@ func BM25Plus(tf, docLen uint32, idf, avgDocLen, k1, b, deltaParam float64) floa
 	return res
 }
 
+func scoreBuffer(dst []float64, n int) []float64 {
+	if cap(dst) < n {
+		return make([]float64, n)
+	}
+	return dst[:n]
+}
+
 // BM25Batch evaluates Okapi BM25 over parallel (tfs, docLens) slices into dst,
 // processing n = min(len(tfs), len(docLens)) elements. Reuses dst's backing
 // array with 0 allocs/op whenever cap(dst) >= n. Every output element agrees
 // bit-for-bit with BM25(tfs[i], docLens[i], idf, avgDocLen, k1, b).
 func BM25Batch(tfs, docLens []uint32, idf, avgDocLen, k1, b float64, dst []float64) []float64 {
-	n := len(tfs)
-	if len(docLens) < n {
-		n = len(docLens)
-	}
+	n := min(len(tfs), len(docLens))
 	if n == 0 {
 		return dst[:0]
 	}
-	var out []float64
-	if cap(dst) >= n {
-		out = dst[:n]
-	} else {
-		out = make([]float64, n)
-	}
+	out := scoreBuffer(dst, n)
 	if idf == 0 || !validBM25Params(idf, avgDocLen, k1, b) {
 		clear(out)
 		return out
 	}
 	bm25BatchImpl(tfs[:n], docLens[:n], idf, avgDocLen, k1, b, out)
 	return out
-}
-
-func bm25OverflowFree(idf, avgDocLen, k1, b float64) bool {
-	if avgDocLen <= 0 || math.IsNaN(avgDocLen) || math.IsInf(avgDocLen, 0) ||
-		math.IsNaN(idf) || math.IsInf(idf, 0) ||
-		math.IsNaN(k1) || math.IsInf(k1, 0) ||
-		math.IsNaN(b) || math.IsInf(b, 0) || k1 < 0 || b < 0 || b > 1 {
-		return false
-	}
-	const maxF = float64(math.MaxUint32)
-	return math.Abs(idf)*maxF*(k1+1) < 1e300 && maxF+k1*(1+maxF/avgDocLen) < 1e300
-}
-
-func bm25PlusOverflowFree(idf, avgDocLen, k1, b, deltaParam float64) bool {
-	if !bm25OverflowFree(idf, avgDocLen, k1, b) || math.IsNaN(deltaParam) || math.IsInf(deltaParam, 0) {
-		return false
-	}
-	return math.Abs(idf)*(k1+1+math.Abs(deltaParam)) < 1e300
 }
 
 func bm25BatchScalar(tfs, docLens []uint32, idf, avgDocLen, k1, b float64, out []float64) {
@@ -205,19 +186,11 @@ func bm25BatchScalar(tfs, docLens []uint32, idf, avgDocLen, k1, b float64, out [
 // array with 0 allocs/op whenever cap(dst) >= n. Every output element agrees
 // bit-for-bit with BM25Plus(tfs[i], docLens[i], idf, avgDocLen, k1, b, deltaParam).
 func BM25PlusBatch(tfs, docLens []uint32, idf, avgDocLen, k1, b, deltaParam float64, dst []float64) []float64 {
-	n := len(tfs)
-	if len(docLens) < n {
-		n = len(docLens)
-	}
+	n := min(len(tfs), len(docLens))
 	if n == 0 {
 		return dst[:0]
 	}
-	var out []float64
-	if cap(dst) >= n {
-		out = dst[:n]
-	} else {
-		out = make([]float64, n)
-	}
+	out := scoreBuffer(dst, n)
 	if idf == 0 || deltaParam < 0 || math.IsNaN(deltaParam) || math.IsInf(deltaParam, 0) ||
 		!validBM25Params(idf, avgDocLen, k1, b) {
 		clear(out)

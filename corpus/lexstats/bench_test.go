@@ -2,6 +2,8 @@ package lexstats
 
 import (
 	"testing"
+
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 )
 
 func BenchmarkBM25Batch4096(b *testing.B) {
@@ -66,7 +68,7 @@ func BenchmarkIsAllZero64K(b *testing.B) {
 	b.ResetTimer()
 	var ok bool
 	for i := 0; i < b.N; i++ {
-		ok = isAllZero(buf)
+		ok = corpusio.IsAllZero(buf)
 	}
 	if !ok {
 		b.Fatal("expected all zero")
@@ -80,7 +82,7 @@ func BenchmarkCompareBytesString(b *testing.B) {
 	b.ResetTimer()
 	var c int
 	for i := 0; i < b.N; i++ {
-		c = compareBytesString(key, target)
+		c = corpusio.CompareBytesString(key, target)
 	}
 	if c >= 0 {
 		b.Fatal("unexpected compare")

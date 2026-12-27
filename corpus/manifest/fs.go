@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 )
 
 var copyBufPool = sync.Pool{
@@ -161,7 +163,7 @@ func writeFileAtomic(
 		}
 	}()
 
-	if err := writeAll(tmp, data); err != nil {
+	if err := corpusio.WriteAll(tmp, data); err != nil {
 		return false, fmt.Errorf("manifest: write temp %q: %w", tmpName, err)
 	}
 	if err := fullSyncFile(tmp); err != nil {
@@ -209,22 +211,6 @@ func createExclusiveTemp(root *os.Root, label string) (string, *os.File, error) 
 		return "", nil, fmt.Errorf("manifest: create temp %q: %w", tmpName, err)
 	}
 	return "", nil, fmt.Errorf("manifest: create temp file for %q: exhausted unique names", label)
-}
-
-func writeAll(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		if n > 0 {
-			data = data[n:]
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
 }
 
 func formatCurrentPointer(gen uint64) []byte {

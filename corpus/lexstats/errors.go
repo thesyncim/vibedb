@@ -6,7 +6,11 @@
 // binary sidecar format.
 package lexstats
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
+)
 
 // Sentinel errors returned by VLXS0001 encoding, building, opening, validation,
 // reconciliation, overlay construction, and read operations.
@@ -64,3 +68,7 @@ var (
 	// crash durability of the directory entry could not be confirmed.
 	ErrDurabilityUnknown = errors.New("lexstats: file published, but parent directory fsync failed")
 )
+
+var storeErrors = corpusio.StoreErrors{
+	TooLarge: ErrTooLarge, Closed: ErrClosed, Fault: ErrFault, Corrupt: ErrCorruptStats,
+}

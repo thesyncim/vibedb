@@ -1,31 +1,23 @@
 package lexstats
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/bits"
-	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // TempPrefix marks temporary staging files created by Builder.WriteFile prior
 // to atomic publication and swept by SweepOrphanTemps.
 const TempPrefix = ".tmp-vlxs-"
-
-// syncDirFunc defaults to syncDir and is overridden only in white-box tests to
-// exercise ErrDurabilityUnknown error paths deterministically.
-var syncDirFunc = syncDir
 
 const (
 	termModeUnset uint8 = iota
@@ -319,36 +311,10 @@ func (b *Builder) WriteFile(path string) (Summary, error) {
 		return Summary{}, err
 	}
 
-	dir := filepath.Dir(path)
-	tmpPath, tmp, err := createExclusiveTemp(dir)
-	if err != nil {
+	if err := corpusio.LinkImmutable(path, TempPrefix, "lexstats", "sidecar", raw); err != nil {
 		return Summary{}, err
 	}
-	tmpClosed := false
-	defer func() {
-		if !tmpClosed {
-			_ = tmp.Close()
-		}
-		_ = os.Remove(tmpPath)
-	}()
-
-	if err := writeAll(tmp, raw); err != nil {
-		return Summary{}, fmt.Errorf("lexstats: write temp file %q: %w", tmpPath, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return Summary{}, fmt.Errorf("lexstats: fsync temp file %q: %w", tmpPath, err)
-	}
-	tmpClosed = true
-	if err := tmp.Close(); err != nil {
-		return Summary{}, fmt.Errorf("lexstats: close temp file %q: %w", tmpPath, err)
-	}
-
-	if err := os.Link(tmpPath, path); err != nil {
-		return Summary{}, fmt.Errorf("lexstats: publish immutable sidecar %q: %w", path, err)
-	}
-	_ = os.Remove(tmpPath)
-
-	if err := syncDirFunc(dir); err != nil {
+	if err := syncDirFunc(filepath.Dir(path)); err != nil {
 		return summary, fmt.Errorf("%w: %q: %w", ErrDurabilityUnknown, path, err)
 	}
 	return summary, nil
@@ -365,34 +331,9 @@ func SweepOrphanTemps(dir string) (int, error) {
 	if dir == "" {
 		return 0, fmt.Errorf("%w: empty directory", ErrInvalidConfig)
 	}
-	entries, err := os.ReadDir(dir)
+	removed, err := corpusio.RemoveOrphanTemps(dir, TempPrefix, "lexstats")
 	if err != nil {
-		return 0, fmt.Errorf("lexstats: read dir %q for orphan sweep: %w", dir, err)
-	}
-	removed := 0
-	for _, entry := range entries {
-		name := entry.Name()
-		if !strings.HasPrefix(name, TempPrefix) {
-			continue
-		}
-		full := filepath.Join(dir, name)
-		info, lerr := os.Lstat(full)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				continue
-			}
-			return removed, fmt.Errorf("lexstats: lstat temp file %q: %w", full, lerr)
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		if err := os.Remove(full); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return removed, fmt.Errorf("lexstats: remove orphaned temp %q: %w", full, err)
-		}
-		removed++
+		return removed, err
 	}
 	if removed > 0 {
 		if err := syncDirFunc(dir); err != nil {
@@ -476,12 +417,12 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, Summary, error) {
 		}
 
 		var ok bool
-		sec0Len, ok = checkedMulAdd64(termStatsSubHeaderSize, uint64(nTerms), uint64(TermStatRecordSize))
+		sec0Len, ok = corpusio.CheckedMulAdd64(termStatsSubHeaderSize, uint64(nTerms), uint64(TermStatRecordSize))
 		if !ok || sec0Len > maxBytes {
 			return nil, Summary{}, fmt.Errorf("%w: section 0 size exceeds platform limit", ErrTooLarge)
 		}
 		if hasDict {
-			sec1TableEnd, ok = checkedMulAdd64(termDictSubHeaderSize, uint64(nTerms), uint64(termDictEntrySize))
+			sec1TableEnd, ok = corpusio.CheckedMulAdd64(termDictSubHeaderSize, uint64(nTerms), uint64(termDictEntrySize))
 			if !ok {
 				return nil, Summary{}, fmt.Errorf("%w: section 1 table size overflow", ErrTooLarge)
 			}
@@ -630,41 +571,4 @@ func (b *Builder) encodeWithLimit(maxBytes uint64) ([]byte, Summary, error) {
 		BodyXXH64:            hdr.BodyXXH64,
 	}
 	return out, summary, nil
-}
-
-func createExclusiveTemp(dir string) (string, *os.File, error) {
-	const maxAttempts = 16
-	for range maxAttempts {
-		var rnd [8]byte
-		if _, err := rand.Read(rnd[:]); err != nil {
-			return "", nil, fmt.Errorf("lexstats: generate temp suffix: %w", err)
-		}
-		name := TempPrefix + hex.EncodeToString(rnd[:])
-		tmpPath := filepath.Join(dir, name)
-		f, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err == nil {
-			return tmpPath, f, nil
-		}
-		if errors.Is(err, os.ErrExist) {
-			continue
-		}
-		return "", nil, fmt.Errorf("lexstats: create temp file %q: %w", tmpPath, err)
-	}
-	return "", nil, fmt.Errorf("lexstats: create temp file in %q: exhausted unique names", dir)
-}
-
-func writeAll(w io.Writer, data []byte) error {
-	for len(data) > 0 {
-		n, err := w.Write(data)
-		if n > 0 {
-			data = data[n:]
-		}
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-	}
-	return nil
 }

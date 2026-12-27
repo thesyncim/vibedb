@@ -269,7 +269,7 @@ func TestDeltaStackProtNoneGuardPagesAndFaultRecovery(t *testing.T) {
 	buf2, body2Start, body2End, seg2 := mapGuarded(raw2)
 	defer func() { _ = unix.Munmap(buf2) }()
 
-	st, err := buildStack([]*Segment{seg0, seg1, seg2}, defaultOpenConfig())
+	st, err := buildStack([]*Segment{seg0, seg1, seg2}, resolveOpenConfig(nil))
 	if err != nil {
 		t.Fatalf("buildStack: %v", err)
 	}

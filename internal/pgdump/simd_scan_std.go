@@ -2,10 +2,4 @@
 
 package pgdump
 
-var (
-	findTabOrSlashImpl       = findTabOrSlashScalar
-	findJSONEscapeImpl       = findJSONEscapeScalar
-	findQuoteOrSlashImpl     = findQuoteOrSlashScalar
-	findCommentSpecialImpl   = findCommentSpecialScalar
-	findSQLNormalSpecialImpl = findSQLNormalSpecialScalar
-)
+func findSQLNormalSpecial(b []byte) int { return findSQLNormalSpecialScalar(b) }

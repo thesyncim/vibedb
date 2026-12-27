@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 // Numeric checks a PostgreSQL numeric input without expanding its exponent.
@@ -299,7 +301,7 @@ func radixNumeric(s string, shift, p, scale int, check func() error) (bool, erro
 		if s[i] == '_' && i > 0 && s[i-1] != '_' {
 			continue
 		}
-		v := hexValue[s[i]] - 1
+		v := textscan.HexDigit(s[i])
 		if v >= 1<<shift {
 			return false, nil
 		}
@@ -368,7 +370,7 @@ func radixNumeric(s string, shift, p, scale int, check func() error) (bool, erro
 		if s[i] == '_' {
 			continue
 		}
-		v := hexValue[s[i]] - 1
+		v := textscan.HexDigit(s[i])
 		for bit := shift - 1; bit >= 0; bit-- {
 			if i == first && bit >= bits.Len8(v) {
 				continue

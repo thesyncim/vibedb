@@ -1,6 +1,10 @@
 package pginput
 
-import "math"
+import (
+	"math"
+
+	"github.com/thesyncim/vibedb/internal/textscan"
+)
 
 // LSN validates a PostgreSQL WAL location. Each half must have one to
 // eight hexadecimal digits, without a prefix or surrounding whitespace.
@@ -14,7 +18,7 @@ func LSN(s string) bool {
 		if s[i] == '/' && !slash && digits > 0 {
 			slash = true
 			digits = 0
-		} else if hexValue[s[i]] != 0 && digits < 8 {
+		} else if textscan.HexDigit(s[i]) <= 15 && digits < 8 {
 			digits++
 		} else {
 			return false
@@ -83,7 +87,7 @@ func TID(s string, check func() error) (bool, error) {
 }
 
 func identifierSpace(s string, i int, check func() error) (int, error) {
-	for i < len(s) && isSpace(s[i]) {
+	for i < len(s) && textscan.IsSpace(s[i]) {
 		if check != nil && i%4096 == 0 {
 			if err := check(); err != nil {
 				return 0, err
@@ -128,7 +132,7 @@ func identifierNumber(s string, i int, kind identifierKind, check func() error) 
 				return 0, false, err
 			}
 		}
-		d := uint64(hexValue[s[i]] - 1)
+		d := uint64(textscan.HexDigit(s[i]))
 		if d >= base {
 			break
 		}

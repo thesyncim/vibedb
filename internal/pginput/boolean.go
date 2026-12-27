@@ -3,6 +3,8 @@
 // executor.
 package pginput
 
+import "github.com/thesyncim/vibedb/internal/textscan"
+
 // Boolean mirrors PostgreSQL boolin/bool.c: after trimming SQL whitespace it
 // accepts 1, 0, or a non-empty case-insensitive unique prefix of true/false,
 // yes/no, and on/off. In particular, "o" is ambiguous and therefore invalid.
@@ -62,22 +64,13 @@ func trimSpace(text string) string {
 		return text
 	}
 	start, end := 0, n
-	for start < end && isSpace(text[start]) {
+	for start < end && textscan.IsSpace(text[start]) {
 		start++
 	}
-	for end > start && isSpace(text[end-1]) {
+	for end > start && textscan.IsSpace(text[end-1]) {
 		end--
 	}
 	return text[start:end]
-}
-
-func isSpace(b byte) bool {
-	switch b {
-	case ' ', '\t', '\n', '\r', '\v', '\f':
-		return true
-	default:
-		return false
-	}
 }
 
 func equalFoldASCII(left, right string) bool {
@@ -85,14 +78,7 @@ func equalFoldASCII(left, right string) bool {
 		return false
 	}
 	for i := range left {
-		a, b := left[i], right[i]
-		if a >= 'A' && a <= 'Z' {
-			a += 'a' - 'A'
-		}
-		if b >= 'A' && b <= 'Z' {
-			b += 'a' - 'A'
-		}
-		if a != b {
+		if textscan.Lower(left[i]) != textscan.Lower(right[i]) {
 			return false
 		}
 	}
