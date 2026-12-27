@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
@@ -211,6 +212,35 @@ func TestWideColumnar65536ReopenVerifyAndSkip(t *testing.T) {
 		})
 		if allocs != 0 {
 			t.Fatalf("warm overflow MaterializeStripeInto allocs = %.2f, want 0", allocs)
+		}
+	}
+}
+
+func TestColumnarWideClusterMatchesStableOrder(t *testing.T) {
+	keys, batch := makeLogWideBatch(1024, 0, -1, "")
+	// Compare counting sort, ranked suffixes, and a prefix that exceeds
+	// the bucket budget against a stable comparison of the original rows.
+	for _, cols := range [][]int{{3, 4, 1}, {3, 1, 4}, {1, 4}, {4, 3, 4}} {
+		order := make([]int, batch.Rows)
+		for i := range order {
+			order[i] = i
+		}
+		slices.SortStableFunc(order, func(a, b int) int {
+			for _, col := range cols {
+				if cmp := compareWideColRows(&batch.Cols[col], a, b); cmp != 0 {
+					return cmp
+				}
+			}
+			return 0
+		})
+		sorted, physicalKeys, err := clusterSortWideBlock(batch, keys, cols, 17)
+		if err != nil {
+			t.Fatalf("cluster by %v: %v", cols, err)
+		}
+		for i, row := range order {
+			if sorted.Cols[0].I64[i] != batch.Cols[0].I64[row] || binary.BigEndian.Uint64(physicalKeys[i]) != uint64(17+i) {
+				t.Fatalf("cluster by %v at position %d: want source row %d and physical key %d", cols, i, row, 17+i)
+			}
 		}
 	}
 }
@@ -514,7 +544,7 @@ func TestWideColumnarSealThenInsertVerify(t *testing.T) {
 		t.Fatalf("PutColumnarWideBatch: %v", err)
 	}
 
-	// Seal while c.freeLoaded was false at the start of publishWideBlocksModeLocked.
+	// Seal while the reusable extents have not yet been loaded.
 	if _, err := tbl.SealWideColumnar([]int{3, 0}, []int{3, 4}); err != nil {
 		tbl.Close()
 		rf.Close()
@@ -609,6 +639,84 @@ func makeLogWideBatchWithRange(rows int, keyBase uint64, tsStart, tsStep int64, 
 	}
 	wb.Rows = rows
 	return keys, &wb
+}
+
+func TestColumnarWideAppendRetryAndPinnedExpiry(t *testing.T) {
+	f := openTestFile(t, filepath.Join(t.TempDir(), "append.vjc"))
+	defer f.Close()
+	table, err := Create(f, Options{ColumnarCols: logColumnarSpecs(), Durability: DurabilitySync})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := table.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	const rows = 256
+	prepare := func(first uint64) PreparedWideBlock {
+		t.Helper()
+		keys, batch := makeLogWideBatchWithRange(rows, first, int64(first), 1, 0, -1, "")
+		block, err := PrepareColumnarWideBlock(keys, batch, nil, nil, 1, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return block
+	}
+	first := prepare(1)
+	if err := table.PutColumnarWideBlocks([]PreparedWideBlock{first}); err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := table.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.Close()
+
+	// The overlap is detected after staging the existing leaf.
+	if err := table.AppendColumnarWideBlocks([]PreparedWideBlock{first}); !errors.Is(err, storeio.ErrInvalidWrite) {
+		t.Fatalf("overlapping append returned %v", err)
+	}
+	if table.Generation() != pinned.Generation() {
+		t.Fatal("rejected append published a generation")
+	}
+	if err := table.AppendColumnarWideBlocks([]PreparedWideBlock{prepare(rows + 1)}); err != nil {
+		t.Fatalf("retry append: %v", err)
+	}
+	const cutoff = rows/2 + 1
+	stats, err := table.ExpireWideColumnarBefore(0, cutoff, nil)
+	if err != nil || stats.FilteredBlocks != 1 || stats.KeptBlocks != 1 || stats.RowsDropped != rows/2 {
+		t.Fatalf("expire = %+v, %v", stats, err)
+	}
+	current, err := table.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+
+	checkKeys := func(s *Snapshot, first, last uint64) {
+		t.Helper()
+		next := first
+		err := s.ScanColumnarRawStripesInto(nil, func(v *ColumnarRawBlockView) error {
+			keys, _, err := v.MaterializeKeysInto(nil, nil)
+			if err != nil {
+				return err
+			}
+			for _, key := range keys {
+				if len(key) != 8 || binary.BigEndian.Uint64(key) != next {
+					return fmt.Errorf("key %x, want %d", key, next)
+				}
+				next++
+			}
+			return nil
+		})
+		if err != nil || next != last+1 {
+			t.Fatalf("generation %d scanned through %d, want %d, err=%v", s.Generation(), next-1, last, err)
+		}
+	}
+	checkKeys(pinned, 1, rows)
+	checkKeys(current, cutoff, 2*rows)
 }
 
 func TestWideColumnarExpireBeforeO1DropKeepAndStraddle(t *testing.T) {

@@ -375,73 +375,11 @@ func (o *primaryUnifiedOverlay) prepareSameSizeArenaReuse(
 	}, true
 }
 
-// prepare reserves and fills one record without publishing it. The caller may
-// abandon the reservation by doing nothing: the writer-owned count/used words
-// are advanced only by publish.
-func (o *primaryUnifiedOverlay) prepare(
-	bucket storeio.BucketID,
-	hash uint64,
-	generation uint64,
-	key, value []byte,
-	rawDelta, countDelta int,
-	kind, stableSlot uint8,
-) (primaryUnifiedOverlayPrepared, error) {
-	if o == nil {
-		return primaryUnifiedOverlayPrepared{}, fmt.Errorf(
-			"%w: unified row overlay disabled", storeio.ErrPageCachePinned,
-		)
-	}
-	return o.prepareWithLeafBytes(
-		bucket, hash, generation, key, value,
-		rawDelta, countDelta, kind, stableSlot, o.maxLeafBytes,
-	)
-}
-
-// prepareWithLeafBytes is the certified fixed-extent admission path. Only the
-// concurrent existing-key lane may pass less than maxLeafBytes, and only after
-// the fused scalar/generic admission proof certifies that exact routed extent.
-// All structural/shape-changing callers use prepare above.
-func (o *primaryUnifiedOverlay) prepareWithLeafBytes(
-	bucket storeio.BucketID,
-	hash uint64,
-	generation uint64,
-	key, value []byte,
-	rawDelta, countDelta int,
-	kind, stableSlot uint8,
-	leafBytes uint32,
-) (primaryUnifiedOverlayPrepared, error) {
-	return o.prepareWithLeafReservation(
-		bucket, hash, generation, key, value,
-		rawDelta, countDelta, kind, stableSlot,
-		leafBytes, leafBytes == o.maxLeafBytes,
-		storeio.CommonPrimaryUnifiedScalarPatch{},
-	)
-}
-
-// prepareWithLeafReservation records both the routed fixed extent and whether
+// prepareWithLeafReservationKnownWide records both the routed fixed extent and whether
 // this key's newest final shape needs the conservative maximum extent. The
 // distinction lets a Delete -> certified Put transition remove only that key's
 // wide charge without discarding the immutable tombstone record needed by old
 // readers or recovery-journal construction.
-func (o *primaryUnifiedOverlay) prepareWithLeafReservation(
-	bucket storeio.BucketID,
-	hash uint64,
-	generation uint64,
-	key, value []byte,
-	rawDelta, countDelta int,
-	kind, stableSlot uint8,
-	fixedLeafBytes uint32,
-	reservationWide bool,
-	scalarPatch storeio.CommonPrimaryUnifiedScalarPatch,
-) (primaryUnifiedOverlayPrepared, error) {
-	return o.prepareWithLeafReservationKnownWide(
-		bucket, hash, generation, key, value,
-		rawDelta, countDelta, kind, stableSlot,
-		fixedLeafBytes, reservationWide, scalarPatch,
-		false, false,
-	)
-}
-
 func (o *primaryUnifiedOverlay) prepareWithLeafReservationKnownWide(
 	bucket storeio.BucketID,
 	hash uint64,

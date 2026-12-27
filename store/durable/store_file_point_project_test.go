@@ -341,7 +341,7 @@ func TestPrimaryUnifiedOverlayDirectSlotParityAndRecycle(t *testing.T) {
 	pub(1, v1, primaryUnifiedOverlayPut)
 	// First lookup populates direct slot; second hits it.
 	for range 2 {
-		got, disp, _, _ := o.lookupDirectWithWide(bkt, hash, key, 1)
+		got, disp, _, _ := o.lookupWithWide(bkt, hash, key, 1)
 		if disp != primaryUnifiedOverlayValue || string(got) != string(v1) {
 			t.Fatalf("gen 1: disp=%d got=%q", disp, got)
 		}
@@ -350,36 +350,36 @@ func TestPrimaryUnifiedOverlayDirectSlotParityAndRecycle(t *testing.T) {
 	// o.heads[headSlot], so readers immediately observe gen 2 without a
 	// separate stamp call or o.heads re-validation.
 	pub(2, v2, primaryUnifiedOverlayPut)
-	got, disp, _, _ := o.lookupDirectWithWide(bkt, hash, key, 2)
+	got, disp, _, _ := o.lookupWithWide(bkt, hash, key, 2)
 	if disp != primaryUnifiedOverlayValue || string(got) != string(v2) {
 		t.Fatalf("gen 2: disp=%d got=%q", disp, got)
 	}
 	// Historical reader at gen 1 must still see v1.
-	got, disp, _, _ = o.lookupDirectWithWide(bkt, hash, key, 1)
+	got, disp, _, _ = o.lookupWithWide(bkt, hash, key, 1)
 	if disp != primaryUnifiedOverlayValue || string(got) != string(v1) {
 		t.Fatalf("hist gen 1: disp=%d got=%q", disp, got)
 	}
 	// Non-recycling global fold at gen 2: reader at gen 3 must see Missing!
 	o.markFolded(2, false)
-	if _, disp, _, _ := o.lookupDirectWithWide(bkt, hash, key, 3); disp != primaryUnifiedOverlayMissing {
+	if _, disp, _, _ := o.lookupWithWide(bkt, hash, key, 3); disp != primaryUnifiedOverlayMissing {
 		t.Fatalf("post-fold gen 3: disp=%d want missing", disp)
 	}
-	if _, disp, _, _ := o.lookupPendingDirectWithWide(bkt, hash, key); disp != primaryUnifiedOverlayMissing {
+	if _, disp, _, _ := o.lookupPendingWithWide(bkt, hash, key); disp != primaryUnifiedOverlayMissing {
 		t.Fatalf("post-fold pending: disp=%d want missing", disp)
 	}
 	// Full recycle and re-insert at gen 1 with v3: folds counter prevents stale reuse!
 	o.markFolded(2, true)
 	pub(1, v3, primaryUnifiedOverlayPut)
-	got, disp, _, _ = o.lookupDirectWithWide(bkt, hash, key, 1)
+	got, disp, _, _ = o.lookupWithWide(bkt, hash, key, 1)
 	if disp != primaryUnifiedOverlayValue || string(got) != string(v3) {
 		t.Fatalf("post-recycle gen 1: disp=%d got=%q want %q", disp, got, v3)
 	}
 	// Delete through overlay.
 	pub(2, nil, primaryUnifiedOverlayDelete)
-	if _, disp, _, _ := o.lookupDirectWithWide(bkt, hash, key, 2); disp != primaryUnifiedOverlayDeleted {
+	if _, disp, _, _ := o.lookupWithWide(bkt, hash, key, 2); disp != primaryUnifiedOverlayDeleted {
 		t.Fatalf("delete gen 2: disp=%d want deleted", disp)
 	}
-	if _, disp, _, _ := o.lookupPendingDirectWithWide(bkt, hash, key); disp != primaryUnifiedOverlayDeleted {
+	if _, disp, _, _ := o.lookupPendingWithWide(bkt, hash, key); disp != primaryUnifiedOverlayDeleted {
 		t.Fatalf("delete pending: disp=%d want deleted", disp)
 	}
 }
@@ -443,10 +443,10 @@ func TestPrimaryUnifiedOverlayDirectSlotConcurrentRace(t *testing.T) {
 					t.Errorf("empty value for key %d at gen %d", ki, g)
 					return
 				}
-				// Verify lookupDirectWithWide matches lookupWithWide parity on historical gen.
+				// Check the disposition at an older generation too.
 				if g > 2 {
 					hist := g - 2
-					_, hd, _, _ := o.lookupDirectWithWide(bkt, hashes[ki], keys[ki], hist)
+					_, hd, _, _ := o.lookupWithWide(bkt, hashes[ki], keys[ki], hist)
 					if hd != primaryUnifiedOverlayMissing && hd != primaryUnifiedOverlayValue && hd != primaryUnifiedOverlayDeleted {
 						t.Errorf("invalid disp %d", hd)
 						return
@@ -651,7 +651,7 @@ func BenchmarkH10OverlayLookupDirectHit(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		idx := i & 1023
-		_, disp, _, _ := o.lookupDirectWithWide(buckets[idx], hashes[idx], keys[idx], gen)
+		_, disp, _, _ := o.lookupWithWide(buckets[idx], hashes[idx], keys[idx], gen)
 		if disp != primaryUnifiedOverlayValue {
 			b.Fatalf("expected value, got %d", disp)
 		}
@@ -667,7 +667,7 @@ func BenchmarkH10OverlayLookupDirectMiss(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := range b.N {
-		_, disp, _, _ := o.lookupDirectWithWide(storeio.BucketID((i&63)+1), missHash+uint64(i), missKey, gen)
+		_, disp, _, _ := o.lookupWithWide(storeio.BucketID((i&63)+1), missHash+uint64(i), missKey, gen)
 		if disp != primaryUnifiedOverlayMissing {
 			b.Fatalf("expected missing, got %d", disp)
 		}

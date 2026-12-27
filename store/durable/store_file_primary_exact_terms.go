@@ -2,82 +2,27 @@ package durable
 
 import (
 	"bytes"
+	"cmp"
 	"fmt"
 	"math/bits"
 	"slices"
-
-	"github.com/thesyncim/vibejson/x/byteview"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-// buildPrimaryExactTerms materializes one physical index's sorted canonical
-// term slice from the (term → tile → bits) map, in the exact input shape the
-// cutter and leaf builder consume. Chunk-0-only postings encode through the
-// leaf's direct representations; the synthetic (tile, rows) record plus the
-// mask is the builder's complete input (see encode paths).
-func buildPrimaryExactTerms(
-	storeID [16]byte,
-	terms map[string]map[uint32]uint64,
-	live map[uint32]*[storeio.TermPostingTileChunks]uint64,
-) ([]storeio.IndexTermLeafTerm, error) {
-	if len(terms) == 0 {
-		return nil, nil
-	}
-	keys := make([]string, 0, len(terms))
-	totalPostings := 0
-	maxTiles := 0
-	for key, tileMap := range terms {
-		keys = append(keys, key)
-		totalPostings += len(tileMap)
-		if len(tileMap) > maxTiles {
-			maxTiles = len(tileMap)
-		}
-	}
-	slices.Sort(keys)
-	out := make([]storeio.IndexTermLeafTerm, len(keys))
-	postingSlab := make([]storeio.IndexTermLeafPosting, totalPostings)
-	tiles := make([]uint32, 0, maxTiles)
-	slabAt := 0
-	for termAt, key := range keys {
-		record, ok := storeio.OpenIndexTermKeyRecord(storeID, byteview.Bytes(key))
-		if !ok {
-			return nil, fmt.Errorf(
-				"%w: canonical exact term", storeio.ErrInvalidWrite,
-			)
-		}
-		tileMap := terms[key]
-		tiles = tiles[:0]
-		for tileID := range tileMap {
-			tiles = append(tiles, tileID)
-		}
-		slices.Sort(tiles)
-		postings := postingSlab[slabAt : slabAt+len(tiles) : slabAt+len(tiles)]
-		slabAt += len(tiles)
-		for postingAt, tileID := range tiles {
-			maskBits := tileMap[tileID]
-			liveMask := live[tileID]
-			if liveMask == nil {
-				return nil, storeio.ErrPrimaryExactIndexCorrupt
-			}
-			postings[postingAt] = storeio.IndexTermLeafPosting{
-				Posting: storeio.TermPosting{
-					TileID: tileID,
-					Rows:   uint16(bits.OnesCount64(maskBits)),
-				},
-				Live:       liveMask,
-				Chunk0Bits: maskBits, Chunk0Only: true,
-			}
-		}
-		out[termAt] = storeio.IndexTermLeafTerm{Key: record, Postings: postings}
-	}
-	return out, nil
+type primaryExactTermKeySpan struct {
+	off    uint32
+	length uint32
 }
 
-type primaryExactTermKeySpan struct {
-	off uint32
-	len uint32
+func primaryExactChunk0Posting(tileID uint32, mask uint64) storeio.IndexTermLeafPosting {
+	return storeio.IndexTermLeafPosting{
+		Posting:    storeio.TermPosting{TileID: tileID, Rows: uint16(bits.OnesCount64(mask))},
+		Live:       &primaryExactChunk0LiveSentinel,
+		Chunk0Bits: mask,
+		Chunk0Only: true,
+	}
 }
 
 type primaryExactTermTile struct {
@@ -107,64 +52,44 @@ func (t *primaryExactTermTiles) len() int {
 func (t *primaryExactTermTiles) set(tileID uint32, mask uint64) {
 	if t.big != nil {
 		t.big[tileID] = mask
-		return
+	} else if word := t.smallWord(tileID); word != nil {
+		*word = mask
+	} else {
+		t.addTile(tileID, mask)
 	}
-	if t.hasSingle {
-		if t.singleTile == tileID {
-			t.singleBits = mask
-			return
-		}
-	} else if len(t.small) == 0 {
-		t.singleTile = tileID
-		t.singleBits = mask
-		t.hasSingle = true
-		return
-	}
-	for i := range t.small {
-		if t.small[i].tileID == tileID {
-			t.small[i].bits = mask
-			return
-		}
-	}
-	if len(t.small) < 7 {
-		t.small = append(t.small, primaryExactTermTile{tileID: tileID, bits: mask})
-		return
-	}
-	m := make(map[uint32]uint64, len(t.small)+2)
-	if t.hasSingle {
-		m[t.singleTile] = t.singleBits
-		t.hasSingle = false
-	}
-	for _, p := range t.small {
-		m[p.tileID] = p.bits
-	}
-	t.small = nil
-	m[tileID] = mask
-	t.big = m
 }
 
 func (t *primaryExactTermTiles) orTile(tileID uint32, mask uint64) {
 	if t.big != nil {
 		t.big[tileID] |= mask
-		return
+	} else if word := t.smallWord(tileID); word != nil {
+		*word |= mask
+	} else {
+		t.addTile(tileID, mask)
 	}
+}
+
+// smallWord claims the inline word for the first tile. After a deletion the
+// slice can still contain the requested tile, so only claim an empty set.
+func (t *primaryExactTermTiles) smallWord(tileID uint32) *uint64 {
 	if t.hasSingle {
 		if t.singleTile == tileID {
-			t.singleBits |= mask
-			return
+			return &t.singleBits
 		}
 	} else if len(t.small) == 0 {
 		t.singleTile = tileID
-		t.singleBits = mask
 		t.hasSingle = true
-		return
+		return &t.singleBits
 	}
 	for i := range t.small {
 		if t.small[i].tileID == tileID {
-			t.small[i].bits |= mask
-			return
+			return &t.small[i].bits
 		}
 	}
+	return nil
+}
+
+func (t *primaryExactTermTiles) addTile(tileID uint32, mask uint64) {
 	if len(t.small) < 7 {
 		t.small = append(t.small, primaryExactTermTile{tileID: tileID, bits: mask})
 		return
@@ -252,7 +177,7 @@ func (s *primaryExactTermSet) getOrAdd(key []byte) int {
 	id := len(s.spans)
 	off := uint32(len(s.arena))
 	s.arena = append(s.arena, key...)
-	s.spans = append(s.spans, primaryExactTermKeySpan{off: off, len: uint32(len(key))})
+	s.spans = append(s.spans, primaryExactTermKeySpan{off: off, length: uint32(len(key))})
 	s.terms = append(s.terms, primaryExactTermTiles{})
 	s.index.Put(key, uint32(id))
 	return id
@@ -260,7 +185,7 @@ func (s *primaryExactTermSet) getOrAdd(key []byte) int {
 
 func (s *primaryExactTermSet) keyAt(id int) []byte {
 	sp := s.spans[id]
-	return s.arena[sp.off : sp.off+sp.len]
+	return s.arena[sp.off : sp.off+sp.length]
 }
 
 func buildPrimaryExactTermsWords(
@@ -281,9 +206,7 @@ func buildPrimaryExactTermsWords(
 		}
 		order = append(order, uint32(id))
 		totalPostings += n
-		if n > maxTiles {
-			maxTiles = n
-		}
+		maxTiles = max(maxTiles, n)
 	}
 	if len(order) == 0 {
 		return nil, nil
@@ -304,13 +227,7 @@ func buildPrimaryExactTermsWords(
 		}
 		tilePairs = terms.terms[id].appendTo(tilePairs[:0])
 		slices.SortFunc(tilePairs, func(a, b primaryExactTermTile) int {
-			if a.tileID < b.tileID {
-				return -1
-			}
-			if a.tileID > b.tileID {
-				return 1
-			}
-			return 0
+			return cmp.Compare(a.tileID, b.tileID)
 		})
 		postings := postingSlab[slabAt : slabAt+len(tilePairs) : slabAt+len(tilePairs)]
 		slabAt += len(tilePairs)
@@ -318,14 +235,7 @@ func buildPrimaryExactTermsWords(
 			if _, ok := live[tp.tileID]; !ok {
 				return nil, storeio.ErrPrimaryExactIndexCorrupt
 			}
-			postings[postingAt] = storeio.IndexTermLeafPosting{
-				Posting: storeio.TermPosting{
-					TileID: tp.tileID,
-					Rows:   uint16(bits.OnesCount64(tp.bits)),
-				},
-				Live:       &primaryExactChunk0LiveSentinel,
-				Chunk0Bits: tp.bits, Chunk0Only: true,
-			}
+			postings[postingAt] = primaryExactChunk0Posting(tp.tileID, tp.bits)
 		}
 		out[termAt] = storeio.IndexTermLeafTerm{Key: record, Postings: postings}
 	}
@@ -377,11 +287,6 @@ func (c *Table) encodePrimaryExactLeavesWords(
 	return leaves, nil
 }
 
-type exactBulkTermMeta struct {
-	off    uint32
-	length uint32
-}
-
 type exactBulkTermSlot struct {
 	hash   uint64
 	termID uint32 // 1-based; 0 means empty slot
@@ -398,7 +303,7 @@ type exactBulkPostingSlot struct {
 // during bulk exact-index builds.
 type exactBulkTermCollector struct {
 	termArena    []byte
-	termMeta     []exactBulkTermMeta
+	termMeta     []primaryExactTermKeySpan
 	termSlots    []exactBulkTermSlot
 	postingSlots []exactBulkPostingSlot
 	postingCount int
@@ -473,7 +378,7 @@ func (c *exactBulkTermCollector) internTerm(key []byte) (uint32, error) {
 			}
 			off := uint32(len(c.termArena))
 			c.termArena = append(c.termArena, key...)
-			c.termMeta = append(c.termMeta, exactBulkTermMeta{
+			c.termMeta = append(c.termMeta, primaryExactTermKeySpan{
 				off:    off,
 				length: uint32(len(key)),
 			})
@@ -531,19 +436,21 @@ func (c *exactBulkTermCollector) buildTerms(storeID [16]byte) ([]storeio.IndexTe
 	for rank, termID := range order {
 		ranks[termID-1] = uint32(rank)
 	}
-	offsets := make([]int, termCount+1)
+	// Each count becomes the term's write cursor, then its exclusive end
+	// in the posting slab. Adjacent terms share a boundary.
+	cursors := make([]int, termCount)
 	for _, slot := range c.postingSlots {
 		if slot.key == 0 {
 			continue
 		}
 		termID := uint32(slot.key >> 32)
-		offsets[ranks[termID-1]+1]++
+		cursors[ranks[termID-1]]++
 	}
-	for i := 1; i <= termCount; i++ {
-		offsets[i] += offsets[i-1]
+	next := 0
+	for rank, count := range cursors {
+		cursors[rank] = next
+		next += count
 	}
-	cursors := make([]int, termCount)
-	copy(cursors, offsets[:termCount])
 	postingSlab := make([]storeio.IndexTermLeafPosting, c.postingCount)
 	for _, slot := range c.postingSlots {
 		if slot.key == 0 {
@@ -554,17 +461,10 @@ func (c *exactBulkTermCollector) buildTerms(storeID [16]byte) ([]storeio.IndexTe
 		rank := ranks[termID-1]
 		pos := cursors[rank]
 		cursors[rank] = pos + 1
-		postingSlab[pos] = storeio.IndexTermLeafPosting{
-			Posting: storeio.TermPosting{
-				TileID: tileID,
-				Rows:   uint16(bits.OnesCount64(slot.bits)),
-			},
-			Live:       &primaryExactChunk0LiveSentinel,
-			Chunk0Bits: slot.bits,
-			Chunk0Only: true,
-		}
+		postingSlab[pos] = primaryExactChunk0Posting(tileID, slot.bits)
 	}
 	out := make([]storeio.IndexTermLeafTerm, termCount)
+	start := 0
 	for rank, termID := range order {
 		record, ok := storeio.OpenIndexTermKeyRecord(storeID, c.termBytes(termID))
 		if !ok {
@@ -572,8 +472,9 @@ func (c *exactBulkTermCollector) buildTerms(storeID [16]byte) ([]storeio.IndexTe
 				"%w: canonical exact term", storeio.ErrInvalidWrite,
 			)
 		}
-		start, end := offsets[rank], offsets[rank+1]
+		end := cursors[rank]
 		postings := postingSlab[start:end:end]
+		start = end
 		if len(postings) > 1 {
 			if len(postings) <= 16 {
 				for i := 1; i < len(postings); i++ {
@@ -587,13 +488,7 @@ func (c *exactBulkTermCollector) buildTerms(storeID [16]byte) ([]storeio.IndexTe
 				}
 			} else {
 				slices.SortFunc(postings, func(a, b storeio.IndexTermLeafPosting) int {
-					if a.Posting.TileID < b.Posting.TileID {
-						return -1
-					}
-					if a.Posting.TileID > b.Posting.TileID {
-						return 1
-					}
-					return 0
+					return cmp.Compare(a.Posting.TileID, b.Posting.TileID)
 				})
 			}
 		}

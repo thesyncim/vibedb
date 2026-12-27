@@ -1,6 +1,10 @@
 package durable
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/thesyncim/vibedb/internal/tin"
+)
 
 // TinBuildStateForTest reports, for snap's cached generation build, whether
 // tin index name is served by a streaming sidecar reader and whether its
@@ -38,4 +42,32 @@ func retainTinBuild(t testing.TB, c *Table, snap *Snapshot) *tinSnapshotBuild {
 // many closed by their last release or were force-closed by Close.
 func tinBaseFileStats(c *Table) (open int, bytes int64, closes, forced uint64) {
 	return c.tinBases.stats()
+}
+
+func tinKeySlabFromSlices(keys ...[]byte) tinKeySlab {
+	total := 0
+	for _, k := range keys {
+		total += len(k)
+	}
+	s := makeTinKeySlab(len(keys), total)
+	for _, k := range keys {
+		s.appendKey(k)
+	}
+	return s
+}
+
+func (b *tinSnapshotBuild) readerAt(name string) *tin.SealedReader {
+	if idx, ok := b.pathSlotIndex(name); ok {
+		return b.pathSlots[idx].reader
+	}
+	return nil
+}
+
+// tinBuild returns the build snap exposes, valid until the snapshot closes.
+func (c *Table) tinBuild(snap *Snapshot) (*tinSnapshotBuild, error) {
+	pin, err := c.tinPin(snap)
+	if err != nil {
+		return nil, err
+	}
+	return pin.build, nil
 }
