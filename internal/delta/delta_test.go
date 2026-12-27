@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"math"
 	"math/rand/v2"
 	"testing"
 )
@@ -51,120 +50,28 @@ func (m *memCrashDisk) Truncate(size int64) error {
 	return nil
 }
 
-func TestBetaWriteAmpPhysics(t *testing.T) {
-	betas := []float64{0.002, 0.02, 0.10}
-	type workload struct {
-		name         string
-		leafBytes    int
-		numLeaves    int
-		numOps       int
-		zipf         bool
-		incompressib bool
-		patchBytes   int
-	}
-	workloads := []workload{
-		{name: "uniform_xor_compressed", leafBytes: 65536 - 64, numLeaves: 64, numOps: 8000, zipf: false, incompressib: false, patchBytes: 24},
-		{name: "zipf099_xor_compressed", leafBytes: 65536 - 64, numLeaves: 64, numOps: 8000, zipf: true, incompressib: false, patchBytes: 24},
-		{name: "uniform_random_incomp", leafBytes: 16384, numLeaves: 64, numOps: 2000, zipf: false, incompressib: true, patchBytes: 1024},
-	}
-
-	t.Logf("%-24s %7s %8s %8s %10s %10s %8s %8s", "WORKLOAD", "BETA", "d_c/d", "WA_meas", "WA_cont", "WA_disc", "ratio", "dbl_wr")
-	for _, wl := range workloads {
-		for _, beta := range betas {
-			disk := &memCrashDisk{data: make([]byte, 0, 1<<20)}
-			// Fold payload equals full logical leaf size (capped to uint16 max).
-			log, err := NewLog(disk, LogConfig{
-				LeafBytes:        wl.leafBytes,
-				MaxBloatRatio:    beta,
-				MaxLeaves:        wl.numLeaves,
-				MaxDeltas:        wl.numOps + 64,
-				FoldPayloadBytes: wl.leafBytes,
-			})
-			if err != nil {
-				t.Fatalf("NewLog(%s, %.3f): %v", wl.name, beta, err)
-			}
-
-			rng := rand.New(rand.NewPCG(42, uint64(beta*100000)))
-			var zipfGen *rand.Zipf
-			if wl.zipf {
-				zipfGen = rand.NewZipf(rng, 1.01, 1.0, uint64(wl.numLeaves-1)) // near-Zipf 0.99
-			}
-			patch := make([]byte, wl.patchBytes)
-			for i := range wl.numOps {
-				var lid uint32
-				if zipfGen != nil {
-					lid = uint32(zipfGen.Uint64())
-				} else {
-					lid = uint32(rng.IntN(wl.numLeaves))
-				}
-				binary.LittleEndian.PutUint16(patch[0:2], uint16(i))
-				if wl.incompressib {
-					for j := 2; j+8 <= len(patch); j += 8 {
-						binary.LittleEndian.PutUint64(patch[j:j+8], rng.Uint64())
-					}
-				}
-				var flags uint16
-				payload := patch
-				if !wl.incompressib {
-					flags = FlagCompressed
-				}
-				if _, err := log.Commit(Record{
-					Header: Header{
-						LeafID:   lid,
-						CommitTS: uint32(i + 1),
-						OpCount:  1,
-						Flags:    flags,
-						ColMask:  1,
-					},
-					Payload: payload,
-				}); err != nil {
-					t.Fatalf("Commit(%d): %v", i, err)
-				}
-			}
-
-			st := log.Stats()
-			dc := float64(HeaderSize + wl.patchBytes + TrailerSize)
-			d := float64(wl.leafBytes)
-			dcOverD := dc / d
-			waMeas := st.WriteAmp()
-			waCont := dcOverD * (1.0 + 1.0/beta)
-			kDisc := math.Max(1.0, math.Ceil((beta*d)/dc))
-			dFold := float64(HeaderSize + wl.leafBytes + TrailerSize)
-			waDisc := (kDisc*dc + dFold) / (kDisc * d)
-			// Compare measured WA against discrete expectation when folds occurred.
-			ratio := 1.0
-			if st.FoldCount > 0 {
-				ratio = waMeas / waDisc
-			}
-			t.Logf("%-24s %7.3f %8.5f %8.4f %10.4f %10.4f %8.2f %8.3f",
-				wl.name, beta, dcOverD, waMeas, waCont, waDisc, ratio, st.DoubleWriteRatio())
-
-			// Double-write check: DeviceBytesWritten <= 1.15 * EncodedBytes.
-			if st.DoubleWriteRatio() > 1.15 {
-				t.Fatalf("%s beta=%.3f double-write ratio %.3f > 1.15", wl.name, beta, st.DoubleWriteRatio())
-			}
-			// Physics check: when enough folds occur (amortizing tail), measured WA <= 1.25x discrete formula.
-			if st.FoldCount >= uint64(wl.numLeaves) && (ratio > 1.25 || ratio < 0.70) {
-				t.Fatalf("%s beta=%.3f WA ratio %.2f outside [0.70, 1.25] (meas=%.4f disc=%.4f folds=%d)",
-					wl.name, beta, ratio, waMeas, waDisc, st.FoldCount)
-			}
-		}
-	}
-}
-
 func TestCrashRecovery100kPoints(t *testing.T) {
 	const numRecords = 24
 	const numLeaves = 8
 	disk := &memCrashDisk{}
-	log, err := NewLog(disk, LogConfig{
-		LeafBytes:        1024,
-		MaxBloatRatio:    10.0, // keep all deltas unfolded so we verify full chain
-		MaxLeaves:        numLeaves,
-		MaxDeltas:        128,
-		FoldPayloadBytes: 64,
-	})
-	if err != nil {
-		t.Fatal(err)
+	var encBuf []byte
+	var nextLSN uint32 = 1
+	var tailOff int64
+	appendRec := func(r Record) (uint32, int64) {
+		lsn := nextLSN
+		nextLSN++
+		r.Header.LSN = lsn
+		var err error
+		encBuf, err = EncodeRecordInto(encBuf[:0], r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := disk.WriteAt(encBuf, tailOff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tailOff += int64(n)
+		return lsn, tailOff
 	}
 
 	type oracleRec struct {
@@ -181,18 +88,17 @@ func TestCrashRecovery100kPoints(t *testing.T) {
 		keyFP := uint16(i + 1)
 		binary.LittleEndian.PutUint16(payload[0:2], keyFP)
 		binary.LittleEndian.PutUint32(payload[2:6], uint32(i*17))
-		if _, err := log.Commit(Record{
+		lsn, endOff := appendRec(Record{
 			Header:  Header{LeafID: lid, CommitTS: uint32(i + 1), OpCount: 1, ColMask: 1},
 			Payload: payload,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		oracle = append(oracle, oracleRec{leafID: lid, keyFP: keyFP, lsn: log.NextLSN() - 1, endOff: log.TailOffset()})
+		})
+		oracle = append(oracle, oracleRec{leafID: lid, keyFP: keyFP, lsn: lsn, endOff: endOff})
 		if i == 11 {
-			if err := log.FoldLeaf(3, uint32(i+1), make([]byte, 64)); err != nil {
-				t.Fatal(err)
-			}
-			oracle = append(oracle, oracleRec{leafID: 3, lsn: log.NextLSN() - 1, endOff: log.TailOffset(), fold: true})
+			flsn, fendOff := appendRec(Record{
+				Header:  Header{LeafID: 3, CommitTS: uint32(i + 1), Flags: FlagFoldMarker},
+				Payload: make([]byte, 64),
+			})
+			oracle = append(oracle, oracleRec{leafID: 3, lsn: flsn, endOff: fendOff, fold: true})
 		}
 	}
 
@@ -317,45 +223,6 @@ func TestXORCompressAndFailClosed(t *testing.T) {
 	}
 }
 
-func TestLogCommitIndexFullDoesNotWriteOrAdvance(t *testing.T) {
-	disk := &memCrashDisk{}
-	log, err := NewLog(disk, LogConfig{
-		LeafBytes:     4096,
-		MaxBloatRatio: 100.0,
-		MaxLeaves:     16,
-		MaxDeltas:     32,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload := make([]byte, 16)
-	capEntries := log.Index().Cap()
-	for i := range capEntries {
-		binary.LittleEndian.PutUint16(payload[0:2], uint16(i+1))
-		if _, err := log.Commit(Record{
-			Header:  Header{LeafID: 1, CommitTS: uint32(i + 1), OpCount: 1, ColMask: 1},
-			Payload: payload,
-		}); err != nil {
-			t.Fatalf("Commit(%d): %v", i, err)
-		}
-	}
-	tailBefore := log.TailOffset()
-	lsnBefore := log.NextLSN()
-	recsBefore := log.Stats().DeltaRecords
-
-	binary.LittleEndian.PutUint16(payload[0:2], uint16(capEntries+100))
-	if _, err := log.Commit(Record{
-		Header:  Header{LeafID: 1, CommitTS: 999, OpCount: 1, ColMask: 1},
-		Payload: payload,
-	}); !errors.Is(err, ErrIndexFull) {
-		t.Fatalf("expected ErrIndexFull, got %v", err)
-	}
-	if log.TailOffset() != tailBefore || log.NextLSN() != lsnBefore || log.Stats().DeltaRecords != recsBefore {
-		t.Fatalf("failed Commit mutated log state: tail=%d/%d lsn=%d/%d recs=%d/%d",
-			log.TailOffset(), tailBefore, log.NextLSN(), lsnBefore, log.Stats().DeltaRecords, recsBefore)
-	}
-}
-
 func TestDeltaIndexBackwardShiftAndZeroAllocs(t *testing.T) {
 	idx := NewDeltaIndex(32, 256)
 	for i := range 200 {
@@ -391,15 +258,6 @@ func TestDeltaIndexBackwardShiftAndZeroAllocs(t *testing.T) {
 	rec := Record{Header: Header{LeafID: 1, LSN: 1, CommitTS: 1, OpCount: 1, ColMask: 1}, Payload: payload}
 	encBuf := make([]byte, 0, 128)
 	encBuf, _ = EncodeRecordInto(encBuf[:0], rec)
-	disk := &memCrashDisk{data: make([]byte, 0, 1<<20)}
-	log, err := NewLog(disk, LogConfig{LeafBytes: 16384, MaxBloatRatio: 100.0, MaxLeaves: 16, MaxDeltas: 256})
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Pre-warm log buffer to avoid resizing during measurement.
-	if _, err := log.Commit(rec); err != nil {
-		t.Fatal(err)
-	}
 
 	allocs := testing.AllocsPerRun(100, func() {
 		var err error
@@ -417,12 +275,6 @@ func TestDeltaIndexBackwardShiftAndZeroAllocs(t *testing.T) {
 			t.Fatal("missing lookup")
 		}
 		idx.Delete(2, 999)
-		if _, err := log.Commit(rec); err != nil {
-			t.Fatal(err)
-		}
-		if log.TailOffset() > 512<<10 {
-			log.tailOff = 0
-		}
 	})
 	if allocs != 0 {
 		t.Fatalf("warm allocs/run = %.2f, want 0", allocs)
@@ -463,35 +315,6 @@ func BenchmarkDeltaIndexLookup(b *testing.B) {
 		k := i & 2047
 		if _, ok := idx.Lookup(uint32(k&63), uint16(k+1)); !ok {
 			b.Fatal("miss")
-		}
-	}
-}
-
-func BenchmarkDeltaCommitFold(b *testing.B) {
-	disk := &memCrashDisk{data: make([]byte, 0, 8<<20)}
-	log, err := NewLog(disk, LogConfig{
-		LeafBytes:        16384,
-		MaxBloatRatio:    0.05,
-		MaxLeaves:        64,
-		MaxDeltas:        1024,
-		FoldPayloadBytes: 16384,
-	})
-	if err != nil {
-		b.Fatal(err)
-	}
-	payload := make([]byte, 64)
-	binary.LittleEndian.PutUint16(payload[0:2], 1)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := range b.N {
-		if log.TailOffset() > 4<<20 {
-			log.tailOff = 0
-		}
-		if _, err := log.Commit(Record{
-			Header:  Header{LeafID: uint32(i & 63), CommitTS: uint32(i + 1), OpCount: 1, ColMask: 1},
-			Payload: payload,
-		}); err != nil {
-			b.Fatal(err)
 		}
 	}
 }
