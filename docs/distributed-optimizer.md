@@ -91,7 +91,7 @@ go test -bench=. -benchmem ./planner/...
 ## Source map
 
 - Cascades Memo, Properties & Search: [planner/types.go](../planner/types.go), [planner/memo.go](../planner/memo.go), [planner/rules.go](../planner/rules.go), [planner/optimizer.go](../planner/optimizer.go), [planner/colset.go](../planner/colset.go), [planner/fd.go](../planner/fd.go)
-- Logical IR & Transformations: [planner/ir.go](../planner/ir.go), [planner/transforms.go](../planner/transforms.go)
+- Logical IR & Cascades Rules: [planner/ir.go](../planner/ir.go), [planner/rules.go](../planner/rules.go)
 - DPhyp, GOO & Join Ordering: [planner/dphyp.go](../planner/dphyp.go), [planner/join_order.go](../planner/join_order.go)
 - Cost Model & Statistics: [planner/cost_model.go](../planner/cost_model.go), [planner/statistics.go](../planner/statistics.go), [planner/statistics_groups.go](../planner/statistics_groups.go)
 - Gateway Optimizer, Coordinator Plan & Plan Cache: [gateway/optimizer.go](../gateway/optimizer.go), [gateway/coordinator_plan.go](../gateway/coordinator_plan.go), [gateway/plan_cache.go](../gateway/plan_cache.go)
