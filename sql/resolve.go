@@ -664,23 +664,6 @@ func (p *Parser) usingColumnSource(path *PathExpr) (source, merged int, ok bool)
 	return 0, 0, false
 }
 
-// rangeVar answers the index of the range variable named name, or -1.
-//
-// The comparison is case-sensitive, unlike keyword matching. Identifiers here
-// are overwhelmingly JSON object keys, and JSON keys are case-sensitive, so
-// folding them would make `SELECT Name` and `SELECT name` read the same field
-// and one of them silently return nothing. Applying one rule to every
-// identifier — range variables included — is what stops the same spelling from
-// meaning different things in different clauses.
-func (p *Parser) rangeVar(name string) int {
-	for i := range p.out.From {
-		if p.out.From[i].Alias == name {
-			return i
-		}
-	}
-	return -1
-}
-
 // validate enforces the plan rules the engine already has, at parse time and
 // with a position.
 //

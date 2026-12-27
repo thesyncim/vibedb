@@ -1928,31 +1928,6 @@ func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) 
 	return node
 }
 
-// costDistributedJoinStep evaluates all legal physical join strategies
-// (Colocated, BroadcastLeft, BroadcastRight, Shuffle, Merge, IndexNestedLoop,
-// HashLocal/NestedLoop) for joining left and right, returning the cheapest
-// JoinTreeNode under obj.
-func costDistributedJoinStep(
-	left, right *JoinTreeNode,
-	joinType JoinType,
-	preds []JoinEdgeInput,
-	relations []JoinRelationSpec,
-	cfg CostConfig,
-	obj Objective,
-) *JoinTreeNode {
-	var eval joinStepEval
-	if !evalDistributedJoinStepWithSets(
-		&eval,
-		left, right,
-		ColSet{low: uint64(left.RelMask)},
-		ColSet{low: uint64(right.RelMask)},
-		joinType, preds, relations, cfg, obj, nil,
-	) {
-		return nil
-	}
-	return eval.materialize(nil, preds)
-}
-
 func evalDistributedJoinStepWithSets(
 	out *joinStepEval,
 	left, right *JoinTreeNode,

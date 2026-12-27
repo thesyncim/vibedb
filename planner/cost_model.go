@@ -1865,20 +1865,6 @@ func (m *DistributedPlanModel) joinKeyColumnsInto(memo *Memo, leftGroup, rightGr
 	return collectJoinKeyColumns(pred, lCols, rCols, lKeys, rKeys)
 }
 
-func (m *DistributedPlanModel) joinKeyColumns(memo *Memo, leftGroup, rightGroup GroupID, pred *Pred) ([]ColumnID, []ColumnID) {
-	var lBuf, rBuf [4]ColumnID
-	lKeys, rKeys := m.joinKeyColumnsInto(memo, leftGroup, rightGroup, pred, lBuf[:0], rBuf[:0])
-	n := len(lKeys)
-	if n == 0 {
-		return nil, nil
-	}
-	// Allocate a single combined slice for both left and right keys.
-	combined := make([]ColumnID, n*2)
-	copy(combined[:n], lKeys)
-	copy(combined[n:], rKeys)
-	return combined[:n:n], combined[n:]
-}
-
 func collectJoinKeyColumns(p *Pred, lCols, rCols ColSet, lKeys, rKeys []ColumnID) ([]ColumnID, []ColumnID) {
 	if p == nil {
 		return lKeys, rKeys
