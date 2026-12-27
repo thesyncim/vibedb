@@ -3,226 +3,17 @@ package shardservice
 import (
 	"context"
 	"errors"
-	"math"
 	"runtime/trace"
-	"sync"
-	"sync/atomic"
 	"time"
 
-	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/hlc"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
-
-// RF3 SQL uses the existing SQL codec and executor, with finite per-request
-// bounds inside the shared server admission budget.
-const (
-	MaxReplicatedSQLRequestBytes = 1 << 20
-	MaxReplicatedSQLResultBytes  = 4 << 20
-	replicatedSQLWorkingBytes    = 8 << 20
-
-	// A fenced SQL read can retain the query result, its owned wire cells, the
-	// inner SQL frame, and the outer RF3 frame while crossing its execution and
-	// write boundaries. Memory, intermediate, and aggregate execution each have
-	// their own independent allowance. Each execution tier reserves all of
-	// these accounts before taking a read cut; the final tier is unchanged.
-	replicatedSQLResultReservationCopies   = int64(4)
-	replicatedSQLWorkingReservationBudgets = int64(3)
-	replicatedSQLMaximumReservationBytes   = replicatedSQLResultReservationCopies*MaxReplicatedSQLResultBytes +
-		replicatedSQLWorkingReservationBudgets*replicatedSQLWorkingBytes
-)
-
-const (
-	maxPooledPointReadScratchBytes = 64 << 10
-	maxPooledSQLRequestSliceCap    = 32
-)
-
-type replicatedSQLLease struct {
-	budget    *replicatedFrameByteBudget
-	bytes     int64
-	directSQL *DirectSQLTarget
-	graph     *sqldriver.ReplicatedGraphProbe
-	point     sqldriver.ReplicatedReadLease
-	cursor    sqldriver.Cursor
-	cancel    query.CancelFlag
-	// memory is the attempt's reservation against the node query share.
-	memory nodemem.Reservation
-	// pointValue is the part of bytes charged for the located point value.
-	pointValue int64
-	pointBuf   []byte
-	encodedBuf []byte
-	pointCut   raftservice.LinearizablePointReadCut
-	dataCut    raftservice.LinearizableDataReadCut
-}
-
-var replicatedSQLRequestPool = sync.Pool{
-	New: func() any {
-		return &ShardRequest{}
-	},
-}
-
-func acquirePooledShardRequest() *ShardRequest {
-	return replicatedSQLRequestPool.Get().(*ShardRequest)
-}
-
-func releasePooledShardRequest(req *ShardRequest) {
-	if req == nil {
-		return
-	}
-	params := req.Params
-	paramTypes := req.ParamTypes
-	pkPaths := req.PrimaryKeyRead.PrimaryPaths
-	pkKeys := req.PrimaryKeyRead.Keys
-	scopes := req.AccessScopes
-	giKeys := req.GlobalIndexLookup.KeyTuples
-
-	*req = ShardRequest{}
-	if cap(params) > 0 && cap(params) <= maxPooledSQLRequestSliceCap {
-		clear(params[:cap(params)])
-		req.Params = params[:0]
-	}
-	if cap(paramTypes) > 0 && cap(paramTypes) <= maxPooledSQLRequestSliceCap {
-		clear(paramTypes[:cap(paramTypes)])
-		req.ParamTypes = paramTypes[:0]
-	}
-	if cap(pkPaths) > 0 && cap(pkPaths) <= MaxPrimaryKeyPaths {
-		clear(pkPaths[:cap(pkPaths)])
-		req.PrimaryKeyRead.PrimaryPaths = pkPaths[:0]
-	}
-	if cap(pkKeys) > 0 && cap(pkKeys) <= maxPooledSQLRequestSliceCap {
-		clear(pkKeys[:cap(pkKeys)])
-		req.PrimaryKeyRead.Keys = pkKeys[:0]
-	}
-	if cap(scopes) > 0 && cap(scopes) <= maxPooledSQLRequestSliceCap {
-		clear(scopes[:cap(scopes)])
-		req.AccessScopes = scopes[:0]
-	}
-	if cap(giKeys) > 0 && cap(giKeys) <= maxPooledSQLRequestSliceCap {
-		clear(giKeys[:cap(giKeys)])
-		req.GlobalIndexLookup.KeyTuples = giKeys[:0]
-	}
-	replicatedSQLRequestPool.Put(req)
-}
-
-var replicatedSQLLeasePool = sync.Pool{
-	New: func() any {
-		return &replicatedSQLLease{}
-	},
-}
-
-func acquireReplicatedSQLLease(budget *replicatedFrameByteBudget, bytes int64) *replicatedSQLLease {
-	lease := replicatedSQLLeasePool.Get().(*replicatedSQLLease)
-	lease.budget = budget
-	lease.bytes = bytes
-	return lease
-}
-
-// AdmitRead implements replicatedstate.PointReadAdmission for the point
-// source: once the row is located it charges the value's exact length against
-// the SQL frame budget before the value is copied, replacing the charge of a
-// discarded earlier attempt. It never waits; a full budget refuses the read.
-func (l *replicatedSQLLease) AdmitRead(valueBytes int) bool {
-	if l.budget == nil || valueBytes < 0 {
-		return false
-	}
-	if l.pointValue != 0 {
-		l.budget.releaseSQL(l.pointValue)
-		l.bytes -= l.pointValue
-		l.pointValue = 0
-	}
-	if valueBytes == 0 {
-		return true
-	}
-	charge := int64(valueBytes)
-	if !l.budget.tryReserveSQL(charge) {
-		return false
-	}
-	l.bytes += charge
-	l.pointValue = charge
-	return true
-}
-
-func (l *replicatedSQLLease) Release() {
-	if l.budget != nil {
-		l.budget.releaseSQL(l.bytes)
-		l.budget = nil
-		l.bytes = 0
-		l.pointValue = 0
-		l.directSQL = nil
-		l.pointCut = raftservice.LinearizablePointReadCut{}
-		_ = l.dataCut.Close()
-		if cap(l.pointBuf) > maxPooledPointReadScratchBytes {
-			l.pointBuf = nil
-		} else {
-			l.pointBuf = l.pointBuf[:0]
-		}
-		if len(l.encodedBuf) != 0 {
-			clear(l.encodedBuf)
-		}
-		if cap(l.encodedBuf) > maxPooledPointReadScratchBytes {
-			l.encodedBuf = nil
-		} else {
-			l.encodedBuf = l.encodedBuf[:0]
-		}
-		replicatedSQLLeasePool.Put(l)
-	}
-}
-
-func (server *ReplicatedServer) executeReplicatedQueryCall(
-	ctx context.Context,
-	request *ReplicatedRequest,
-	state raftservice.ServingState,
-	semantic *ShardRequest,
-	authorize raftservice.ProposalAuthorization,
-) *ReplicatedResponse {
-	return server.executeReplicatedQueryCallValidated(ctx, request, state, semantic, authorize, false, semantic != nil, false)
-}
-
-func (server *ReplicatedServer) executeReplicatedQueryCallValidated(
-	ctx context.Context,
-	request *ReplicatedRequest,
-	state raftservice.ServingState,
-	semantic *ShardRequest,
-	authorize raftservice.ProposalAuthorization,
-	semanticValidated bool,
-	inProcessSemantic bool,
-	fusedPoint bool,
-	concurrentAuthorize ...raftservice.ConcurrentReadAuthorization,
-) *ReplicatedResponse {
-	return server.executeReplicatedQueryCallDirect(
-		ctx, request, state, semantic, authorize, semanticValidated,
-		inProcessSemantic, fusedPoint, nil, concurrentAuthorize...,
-	)
-}
-
-func (server *ReplicatedServer) executeReplicatedQueryCallDirect(
-	ctx context.Context,
-	request *ReplicatedRequest,
-	state raftservice.ServingState,
-	semantic *ShardRequest,
-	authorize raftservice.ProposalAuthorization,
-	semanticValidated bool,
-	inProcessSemantic bool,
-	fusedPoint bool,
-	directSQL *DirectSQLTarget,
-	concurrentAuthorize ...raftservice.ConcurrentReadAuthorization,
-) *ReplicatedResponse {
-	var directAuthorize raftservice.ConcurrentReadAuthorization
-	if len(concurrentAuthorize) != 0 {
-		directAuthorize = concurrentAuthorize[0]
-	}
-	return server.executeReplicatedQueryCallDirectInto(
-		ctx, request, state, semantic, authorize, semanticValidated,
-		inProcessSemantic, fusedPoint, directSQL, directAuthorize, nil,
-	)
-}
 
 func (server *ReplicatedServer) executeReplicatedQueryCallDirectInto(
 	ctx context.Context,
@@ -328,117 +119,6 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirectInto(
 	return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst)
 }
 
-// Hints affect only the initial reservation, never plans, rows, authorization,
-// deadlines or result limits. Different parameters/schema generations may need
-// more memory and still escalate normally. Fixed direct-mapped atomic storage
-// avoids global mutex contention and SHA-256 overhead on every read.
-type replicatedSQLBudgetHints struct {
-	entries [256]atomic.Uint64
-}
-
-func hashSQLBudgetKey(sql string) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for i := 0; i < len(sql); i++ {
-		h ^= uint64(sql[i])
-		h *= prime64
-	}
-	if h&^uint64(0xff) == 0 {
-		h |= 1 << 8
-	}
-	return h
-}
-
-func (hints *replicatedSQLBudgetHints) lookup(key uint64) int {
-	entry := hints.entries[byte(key^(key>>8))].Load()
-	if entry&^uint64(0xff) == key&^uint64(0xff) {
-		tier := int(entry & 0xff)
-		if tier < len(replicatedSQLTiers) {
-			return tier
-		}
-	}
-	return 0
-}
-
-func (hints *replicatedSQLBudgetHints) record(key uint64, tier int) {
-	if tier <= 0 || tier >= len(replicatedSQLTiers) {
-		return
-	}
-	tag := key &^ uint64(0xff)
-	slot := &hints.entries[byte(key^(key>>8))]
-	for {
-		cur := slot.Load()
-		if cur&^uint64(0xff) == tag && int(cur&0xff) >= tier {
-			return
-		}
-		if slot.CompareAndSwap(cur, tag|uint64(tier)) {
-			return
-		}
-	}
-}
-
-type replicatedSQLBudget struct {
-	resultBytes  int
-	workingBytes int64
-	// spillBytes is the run-file quota: zero selects the engine default.
-	// An attempt that may continue as a cursor allows no spill, so work
-	// beyond its tier moves to the cursor instead of spilling twice.
-	spillBytes int64
-}
-
-// Each failed read-only attempt releases its complete workspace and cut before
-// the next reservation. No provisional rows escape. The final tier preserves
-// the old maximum allowance; small queries no longer reserve that maximum.
-var replicatedSQLTiers = [...]replicatedSQLBudget{
-	{resultBytes: 64 << 10, workingBytes: 256 << 10},
-	{resultBytes: 256 << 10, workingBytes: 1 << 20},
-	{resultBytes: 1 << 20, workingBytes: 4 << 20},
-	{resultBytes: MaxReplicatedSQLResultBytes, workingBytes: replicatedSQLWorkingBytes},
-}
-
-func (budget replicatedSQLBudget) reservationBytes() int64 {
-	bytes, ok := budget.reservationBytesChecked(0)
-	if !ok {
-		return 0
-	}
-	return bytes
-}
-
-func (budget replicatedSQLBudget) reservationBytesChecked(extra uint32) (int64, bool) {
-	if budget.resultBytes < 0 || budget.workingBytes < 0 {
-		return 0, false
-	}
-	result := int64(budget.resultBytes)
-	working := budget.workingBytes
-	if result > math.MaxInt64/replicatedSQLResultReservationCopies ||
-		working > math.MaxInt64/replicatedSQLWorkingReservationBudgets {
-		return 0, false
-	}
-	result *= replicatedSQLResultReservationCopies
-	working *= replicatedSQLWorkingReservationBudgets
-	if result > math.MaxInt64-working {
-		return 0, false
-	}
-	result += working
-	extraBytes := int64(extra)
-	if result > math.MaxInt64-extraBytes {
-		return 0, false
-	}
-	return result + extraBytes, true
-}
-func (budget replicatedSQLBudget) canGrow(err error, maximum int) bool {
-	if budget.resultBytes < maximum && errors.Is(err, query.ErrResultBudget) {
-		var result *query.ResultBudgetError
-		// A caller row cap is independent of memory and must not trigger a rerun.
-		return errors.As(err, &result) && !(result.RowLimit >= 0 && result.Rows > result.RowLimit)
-	}
-	return budget.workingBytes < replicatedSQLWorkingBytes && (errors.Is(err, query.ErrWorkBudget) || errors.Is(err, query.ErrIntermediateBudget) ||
-		errors.Is(err, query.ErrAggregateBudget) || errors.Is(err, query.ErrJoinPairBudget))
-}
-
 type replicatedSQLReadOwner interface {
 	ReadLinearizableDataInto(context.Context, raftservice.LinearizableDataReadRequest, *raftservice.LinearizableDataReadCut) error
 }
@@ -514,26 +194,6 @@ func replicatedSQLPointReadEligible(req *ShardRequest) bool {
 		!req.HasMinPosition && req.ReadFenceID.IsZero() && !req.RowBatch.present()
 }
 
-type fencedSQLResult struct {
-	encoded  []byte
-	semantic *ShardResponse
-}
-
-func (server *ReplicatedServer) executeReplicatedQueryTierCall(ctx context.Context, request *ReplicatedRequest, state raftservice.ServingState,
-	inner *ShardRequest, owner any, budget replicatedSQLBudget, maximum int,
-	authorize raftservice.ProposalAuthorization, fusedPoint, semanticDirect bool,
-	directSQL *DirectSQLTarget,
-	concurrentAuthorize ...raftservice.ConcurrentReadAuthorization) (*ReplicatedResponse, bool) {
-	var directAuthorize raftservice.ConcurrentReadAuthorization
-	if len(concurrentAuthorize) != 0 {
-		directAuthorize = concurrentAuthorize[0]
-	}
-	return server.executeReplicatedQueryTierCallInto(
-		ctx, request, state, inner, owner, budget, maximum,
-		authorize, fusedPoint, semanticDirect, directSQL, directAuthorize, nil,
-	)
-}
-
 func (server *ReplicatedServer) sqlQueryErrorResponseInto(
 	ctx context.Context,
 	request *ReplicatedRequest,
@@ -570,28 +230,15 @@ func (server *ReplicatedServer) sqlQueryErrorResponseInto(
 		readApplied = 1
 		wireState.Applied = 1
 	}
-	if semanticDirect {
-		if !replicatedSQLResponseFits(errResp, resultBytes) {
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
-		}
-		response := ensureReplicatedResponse(dst)
-		*response = ReplicatedResponse{
-			Kind: ReplicatedQueryResult, HasState: true, State: *wireState,
-			ReadApplied: readApplied, sqlResult: errResp, sqlOwned: true,
-		}
-		if !validReplicatedResponse(response) {
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
-		}
-		return response, false
-	}
-	encoded, encErr := encodeSQLReadError(errResp, resultBytes)
-	if encErr != nil {
+	result, err := fencedSQLReply(errResp, resultBytes, semanticDirect)
+	if err != nil {
 		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
 	}
 	response := ensureReplicatedResponse(dst)
 	*response = ReplicatedResponse{
 		Kind: ReplicatedQueryResult, HasState: true, State: *wireState,
-		ReadApplied: readApplied, Value: encoded,
+		ReadApplied: readApplied, Value: result.encoded,
+		sqlResult: result.semantic, sqlOwned: semanticDirect,
 	}
 	if !validReplicatedResponse(response) {
 		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
@@ -599,83 +246,73 @@ func (server *ReplicatedServer) sqlQueryErrorResponseInto(
 	return response, false
 }
 
-func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.Context, request *ReplicatedRequest, state raftservice.ServingState,
+// replicatedSQLReadCut checks the policy before reserving memory or asking
+// the owner for a read cut. A follower's applied floor remains independent
+// of any causal timestamp carried by the request.
+func (server *ReplicatedServer) replicatedSQLReadCut(req *ShardRequest) (hlc.Timestamp, *ShardResponse) {
+	switch req.ReadPolicy {
+	case ReadStale:
+		if req.ExecutionMode != ExecutionReadOnly {
+			return hlc.Timestamp{}, NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadStale is only valid for read-only requests")
+		}
+		if req.ReadCut.IsEmpty() {
+			return hlc.Timestamp{}, NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: replicated ReadStale requires an explicit read cut")
+		}
+		// The owner checks its closed timestamp against this exact cut.
+		return req.ReadCut, nil
+	case ReadFollower:
+		if req.ExecutionMode != ExecutionReadOnly {
+			return hlc.Timestamp{}, NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower is only valid for read-only requests")
+		}
+		if req.ReadAppliedFloor == 0 {
+			return hlc.Timestamp{}, NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower requires a leader-barrier applied floor")
+		}
+	case ReadSession, ReadStrong:
+	default:
+		return hlc.Timestamp{}, NewErrorResponse(ErrorUnsupportedReadPolicy, ErrUnsupportedReadPolicy.Error())
+	}
+	if req.ReadPolicy != ReadSession && req.ReadCut.IsEmpty() {
+		return hlc.Timestamp{}, nil
+	}
+	observed, err := admitSessionReadCut(server.ensureHLCClock(), req.ReadCut)
+	if err == nil {
+		return observed, nil
+	}
+	if ae, ok := errors.AsType[*AdmissionError](err); ok {
+		return hlc.Timestamp{}, ae.Response()
+	}
+	return hlc.Timestamp{}, NewErrorResponse(ErrorReadCutNotClosed, err.Error())
+}
+
+// replicatedSQLAttempt owns one tier reservation until a valid reply takes
+// it. Point and snapshot reads share the same bounds and reply destination.
+type replicatedSQLAttempt struct {
+	request        *ReplicatedRequest
+	lease          *replicatedSQLLease
+	dst            *ReplicatedResponse
+	budget         replicatedSQLBudget
+	maximum        int
+	observedTS     hlc.Timestamp
+	fusedPoint     bool
+	semanticDirect bool
+	retained       bool
+}
+
+func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(
+	ctx context.Context,
+	request *ReplicatedRequest,
+	state raftservice.ServingState,
 	inner *ShardRequest, owner any, budget replicatedSQLBudget, maximum int,
 	authorize raftservice.ProposalAuthorization, fusedPoint, semanticDirect bool,
 	directSQL *DirectSQLTarget,
 	directAuthorize raftservice.ConcurrentReadAuthorization,
-	dst *ReplicatedResponse) (*ReplicatedResponse, bool) {
+	dst *ReplicatedResponse,
+) (*ReplicatedResponse, bool) {
 	wireState := replicatedWireState(state)
-	if !inner.ReadPolicy.valid() {
-		return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-			NewErrorResponse(ErrorUnsupportedReadPolicy, ErrUnsupportedReadPolicy.Error()), dst)
-	}
-	var observedTS hlc.Timestamp
-	switch inner.ReadPolicy {
-	case ReadStale:
-		if inner.ExecutionMode != ExecutionReadOnly {
-			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-				NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadStale is only valid for read-only requests"), dst)
-		}
-		// An empty cut would mean "whatever this replica last closed", an
-		// unbounded staleness. A replicated ReadStale read always names the
-		// cut its caller minted from its staleness bound.
-		if inner.ReadCut.IsEmpty() {
-			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-				NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: replicated ReadStale requires an explicit read cut"), dst)
-		}
-		// The owner admits the cut against the closed timestamp its
-		// replica published at its applied index; nothing is cached here.
-		observedTS = inner.ReadCut
-	case ReadFollower:
-		if inner.ExecutionMode != ExecutionReadOnly {
-			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-				NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower is only valid for read-only requests"), dst)
-		}
-		// The codec already binds the floor to the policy; a zero floor would
-		// admit any local state, so it is refused here independently.
-		if inner.ReadAppliedFloor == 0 {
-			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-				NewErrorResponse(ErrorUnsupportedReadPolicy, "shardservice: ReadFollower requires a leader-barrier applied floor"), dst)
-		}
-		// An optional cut is the same causal HLC observation as for ReadStrong;
-		// it never replaces the applied floor.
-		if !inner.ReadCut.IsEmpty() {
-			obs, cutErr := admitSessionReadCut(server.ensureHLCClock(), inner.ReadCut)
-			if cutErr != nil {
-				var ae *AdmissionError
-				if errors.As(cutErr, &ae) {
-					return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState, ae.Response(), dst)
-				}
-				return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-					NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()), dst)
-			}
-			observedTS = obs
-		}
-	case ReadSession:
-		obs, cutErr := admitSessionReadCut(server.ensureHLCClock(), inner.ReadCut)
-		if cutErr != nil {
-			var ae *AdmissionError
-			if errors.As(cutErr, &ae) {
-				return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState, ae.Response(), dst)
-			}
-			return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-				NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()), dst)
-		}
-		observedTS = obs
-	case ReadStrong:
-		if !inner.ReadCut.IsEmpty() {
-			obs, cutErr := admitSessionReadCut(server.ensureHLCClock(), inner.ReadCut)
-			if cutErr != nil {
-				var ae *AdmissionError
-				if errors.As(cutErr, &ae) {
-					return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState, ae.Response(), dst)
-				}
-				return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect, budget.resultBytes, &wireState,
-					NewErrorResponse(ErrorReadCutNotClosed, cutErr.Error()), dst)
-			}
-			observedTS = obs
-		}
+	observedTS, refusal := server.replicatedSQLReadCut(inner)
+	if refusal != nil {
+		return server.sqlQueryErrorResponseInto(ctx, request, inner, authorize, fusedPoint, semanticDirect,
+			budget.resultBytes, &wireState, refusal, dst)
 	}
 	// A point read's located value is charged by its exact length when the
 	// source finds it (replicatedSQLLease.AdmitRead), never by the relation's
@@ -695,17 +332,19 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 	}
 	lease := acquireReplicatedSQLLease(&server.frames, charge)
 	lease.directSQL = directSQL
-	retained := false
+	attempt := replicatedSQLAttempt{
+		request: request, lease: lease, dst: dst, budget: budget, maximum: maximum,
+		observedTS: observedTS, fusedPoint: fusedPoint, semanticDirect: semanticDirect,
+	}
 	defer func() {
-		if !retained {
+		if !attempt.retained {
 			lease.Release()
 		}
 	}()
 	if pointRead {
 		if pointOwner, ok := owner.(replicatedSQLPointReadOwner); ok {
 			return server.executeReplicatedPointQueryTierCall(
-				ctx, request, state, inner, pointOwner, budget, maximum,
-				authorize, directAuthorize, fusedPoint, semanticDirect, observedTS, lease, &retained, dst,
+				ctx, &attempt, state, inner, pointOwner, authorize, directAuthorize,
 			)
 		}
 	}
@@ -938,76 +577,7 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(ctx context.C
 		}
 		execution.End()
 	}
-	if err != nil {
-		if ctx.Err() == nil && (budget.canGrow(err, maximum) ||
-			errors.Is(err, errSQLReadFrameBound) && budget.resultBytes < int(request.MaxValueBytes)) {
-			return nil, true
-		}
-		if errors.Is(err, errSQLReadFrameBound) {
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
-		}
-		if replicatedReadSourceGone(ctx, err) {
-			return replicatedReadSourceGoneResponseInto(dst), false
-		}
-		classified := classifyError(err)
-		if semanticDirect {
-			if !replicatedSQLResponseFits(classified, budget.resultBytes) {
-				if budget.resultBytes < int(request.MaxValueBytes) && ctx.Err() == nil {
-					return nil, true
-				}
-				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
-			}
-			res = fencedSQLResult{semantic: classified}
-		} else {
-			encoded, err := encodeSQLReadError(classified, budget.resultBytes)
-			if err != nil {
-				if errors.Is(err, errSQLReadFrameBound) {
-					if budget.resultBytes < int(request.MaxValueBytes) && ctx.Err() == nil {
-						return nil, true
-					}
-					return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
-				}
-				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
-			}
-			res = fencedSQLResult{encoded: encoded}
-		}
-	}
-	if err == nil && !observedTS.IsEmpty() {
-		if semanticDirect {
-			if res.semantic != nil && res.semantic.Kind != ResponseError {
-				res.semantic.SetObservedTimestamp(observedTS)
-			}
-		} else {
-			stamped, stampErr := stampEncodedSQLObservedTimestampInto(res.encoded, observedTS, budget.resultBytes)
-			if stampErr != nil {
-				if ctx.Err() == nil && budget.resultBytes < int(request.MaxValueBytes) {
-					return nil, true
-				}
-				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
-			}
-			res.encoded = stamped
-			lease.encodedBuf = stamped
-		}
-	}
-	wireState = replicatedReadState(wireState, request.Fence, readApplied)
-	response := ensureReplicatedResponse(dst)
-	if semanticDirect {
-		*response = ReplicatedResponse{
-			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
-			ReadApplied: readApplied,
-			sqlResult:   res.semantic, sqlOwned: true, readLease: lease,
-		}
-	} else {
-		*response = ReplicatedResponse{
-			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
-			ReadApplied: readApplied, Value: res.encoded, readLease: lease,
-		}
-	}
-	if !validReplicatedResponse(response) {
-		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
-	}
-	retained = true
-	return response, false
+	return server.finishReplicatedSQLRead(ctx, &attempt, &wireState, readApplied, res, err)
 }
 
 func (server *ReplicatedServer) pointQueryRefusalResponseInto(
@@ -1044,26 +614,20 @@ func (server *ReplicatedServer) pointQueryRefusalResponseInto(
 
 func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	ctx context.Context,
-	request *ReplicatedRequest,
+	attempt *replicatedSQLAttempt,
 	state raftservice.ServingState,
 	inner *ShardRequest,
 	owner replicatedSQLPointReadOwner,
-	budget replicatedSQLBudget,
-	maximum int,
 	authorize raftservice.ProposalAuthorization,
 	concurrentAuthorize raftservice.ConcurrentReadAuthorization,
-	fusedPoint, semanticDirect bool,
-	observedTS hlc.Timestamp,
-	lease *replicatedSQLLease,
-	retained *bool,
-	dst *ReplicatedResponse,
 ) (*ReplicatedResponse, bool) {
+	request, lease := attempt.request, attempt.lease
 	wireState := replicatedWireState(state)
 	primary := inner.PrimaryKeyRead
 	cut := &lease.pointCut
 	quorum := trace.StartRegion(ctx, "sql.read.quorum")
 	pointFence := state.Fence()
-	if fusedPoint {
+	if attempt.fusedPoint {
 		pointFence = replicatedServingFence(request.Fence)
 	}
 	// The concurrent predicate is the complete native SQL authorization for
@@ -1080,7 +644,7 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	}, cut)
 	quorum.End()
 	if err != nil {
-		return server.pointQueryRefusalResponseInto(ctx, request, fusedPoint, &wireState, err, dst)
+		return server.pointQueryRefusalResponseInto(ctx, request, attempt.fusedPoint, &wireState, err, attempt.dst)
 	}
 	defer cut.Close()
 	cutState := cut.State()
@@ -1088,7 +652,7 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	if !replicatedSQLRequestMatchesState(request, inner, cutState) ||
 		cutState.Status.MemberID != cutState.Identity.MemberID ||
 		cutState.Status.LeaderID != cutState.Identity.MemberID {
-		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, dst), false
+		return server.fusedPointRefusalResponseInto(ctx, request, attempt.fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalStaleFence, attempt.dst), false
 	}
 	point, err := cut.PointReadAdmittedInto(
 		ctx, primary.Relation, primary.Keys[0], int(primary.MaxDocumentBytes), lease.pointBuf[:0], lease,
@@ -1101,86 +665,88 @@ func (server *ReplicatedServer) executeReplicatedPointQueryTierCall(
 	// both the result and any refusal emitted below.
 	wireState = replicatedWireState(cut.State())
 	if err != nil {
-		return server.pointQueryRefusalResponseInto(ctx, request, fusedPoint, &wireState, err, dst)
+		return server.pointQueryRefusalResponseInto(ctx, request, attempt.fusedPoint, &wireState, err, attempt.dst)
 	}
 	source, ok := cut.Source().(replicatedSQLPointReadSource)
 	if !ok {
-		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
+		return server.fusedPointRefusalResponseInto(ctx, request, attempt.fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, attempt.dst), false
 	}
 	execution := trace.StartRegion(ctx, "sql.read.execute")
 	res, err := executeFencedSQLPointBudget(
-		ctx, source, primary, inner, budget, point, lease, semanticDirect,
+		ctx, source, primary, inner, attempt.budget, point, lease, attempt.semanticDirect,
 	)
 	execution.End()
+	return server.finishReplicatedSQLRead(ctx, attempt, &wireState, point.Fence.Applied, res, err)
+}
+
+// finishReplicatedSQLRead applies the same retry, timestamp and ownership
+// rules to point reads and snapshot reads. Only a valid result transfers
+// the SQL lease to the response.
+func (server *ReplicatedServer) finishReplicatedSQLRead(
+	ctx context.Context,
+	attempt *replicatedSQLAttempt,
+	wireState *ReplicatedMemberState,
+	readApplied uint64,
+	res fencedSQLResult,
+	err error,
+) (*ReplicatedResponse, bool) {
+	request, budget := attempt.request, attempt.budget
 	if err != nil {
-		if ctx.Err() == nil && (budget.canGrow(err, maximum) ||
+		if ctx.Err() == nil && (budget.canGrow(err, attempt.maximum) ||
 			errors.Is(err, errSQLReadFrameBound) && budget.resultBytes < int(request.MaxValueBytes)) {
 			return nil, true
 		}
 		if errors.Is(err, errSQLReadFrameBound) {
-			return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
+			return server.fusedPointRefusalResponseInto(ctx, request, attempt.fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, attempt.dst), false
 		}
 		if replicatedReadSourceGone(ctx, err) {
-			return replicatedReadSourceGoneResponseInto(dst), false
+			return replicatedReadSourceGoneResponseInto(attempt.dst), false
 		}
-		classified := classifyError(err)
-		if semanticDirect {
-			if !replicatedSQLResponseFits(classified, budget.resultBytes) {
+		reply, encodeErr := fencedSQLReply(classifyError(err), budget.resultBytes, attempt.semanticDirect)
+		if encodeErr != nil {
+			if errors.Is(encodeErr, errSQLReadFrameBound) {
 				if budget.resultBytes < int(request.MaxValueBytes) && ctx.Err() == nil {
 					return nil, true
 				}
-				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
+				return server.fusedPointRefusalResponseInto(ctx, request, attempt.fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, attempt.dst), false
 			}
-			res = fencedSQLResult{semantic: classified}
-		} else {
-			encoded, err := encodeSQLReadError(classified, budget.resultBytes)
-			if err != nil {
-				if errors.Is(err, errSQLReadFrameBound) {
-					if budget.resultBytes < int(request.MaxValueBytes) && ctx.Err() == nil {
-						return nil, true
-					}
-					return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
-				}
-				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
-			}
-			res = fencedSQLResult{encoded: encoded}
+			return server.fusedPointRefusalResponseInto(ctx, request, attempt.fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, attempt.dst), false
 		}
+		res = reply
 	}
-	if err == nil && !observedTS.IsEmpty() {
-		if semanticDirect {
+	if err == nil && !attempt.observedTS.IsEmpty() {
+		if attempt.semanticDirect {
 			if res.semantic != nil && res.semantic.Kind != ResponseError {
-				res.semantic.SetObservedTimestamp(observedTS)
+				res.semantic.SetObservedTimestamp(attempt.observedTS)
 			}
 		} else {
-			stamped, stampErr := stampEncodedSQLObservedTimestampInto(res.encoded, observedTS, budget.resultBytes)
+			stamped, stampErr := stampEncodedSQLObservedTimestampInto(res.encoded, attempt.observedTS, budget.resultBytes)
 			if stampErr != nil {
 				if ctx.Err() == nil && budget.resultBytes < int(request.MaxValueBytes) {
 					return nil, true
 				}
-				return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, dst), false
+				return server.fusedPointRefusalResponseInto(ctx, request, attempt.fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalReadBufferBound, attempt.dst), false
 			}
 			res.encoded = stamped
-			lease.encodedBuf = stamped
+			attempt.lease.encodedBuf = stamped
 		}
 	}
-	wireState = replicatedReadState(wireState, request.Fence, point.Fence.Applied)
-	response := ensureReplicatedResponse(dst)
-	if semanticDirect {
-		*response = ReplicatedResponse{
-			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
-			ReadApplied: point.Fence.Applied,
-			sqlResult:   res.semantic, sqlOwned: true, readLease: lease,
-		}
+	*wireState = replicatedReadState(*wireState, request.Fence, readApplied)
+	response := ensureReplicatedResponse(attempt.dst)
+	*response = ReplicatedResponse{
+		Kind: ReplicatedQueryResult, HasState: true, State: *wireState,
+		ReadApplied: readApplied, readLease: attempt.lease,
+	}
+	if attempt.semanticDirect {
+		response.sqlResult = res.semantic
+		response.sqlOwned = true
 	} else {
-		*response = ReplicatedResponse{
-			Kind: ReplicatedQueryResult, HasState: true, State: wireState,
-			ReadApplied: point.Fence.Applied, Value: res.encoded, readLease: lease,
-		}
+		response.Value = res.encoded
 	}
 	if !validReplicatedResponse(response) {
-		return server.fusedPointRefusalResponseInto(ctx, request, fusedPoint, &wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, dst), false
+		return server.fusedPointRefusalResponseInto(ctx, request, attempt.fusedPoint, wireState, ReplicatedRefusal, ReplicatedRefusalUnavailable, attempt.dst), false
 	}
-	*retained = true
+	attempt.retained = true
 	return response, false
 }
 
@@ -1251,452 +817,6 @@ func withReplicatedIntentOwner(response *ReplicatedResponse, err error) *Replica
 	return response
 }
 
-// replicatedSQLResponseFits reports whether response is of a shape an RF3 SQL
-// reply may have and is within limit bytes. Rows are checked for their shape
-// and are not charged: their encoder or materializer bounded their values, and
-// a decoded frame is bounded by its length and its DecodeLimits.
-func replicatedSQLResponseFits(response *ShardResponse, limit int) bool {
-	if response == nil || response.HasReadPosition || !response.ReadPosition.IsZero() ||
-		!response.DocumentScan.canonical() || response.DocumentScan.Present || !response.Exchange.canonical() || response.Exchange.present() ||
-		validateTransactionReply(response.Transaction) != nil || response.Transaction.Role != TransactionRoleNone ||
-		response.RowBatch != (RowBatchReply{}) || response.RowsAffected != 0 {
-		return false
-	}
-	remaining := limit
-	take := func(n int) bool {
-		if n < 0 || n > remaining {
-			return false
-		}
-		remaining -= n
-		return true
-	}
-	// Five-byte header, version, kind and absent read-position marker.
-	if !take(8) {
-		return false
-	}
-	if !response.ObservedTimestamp().IsEmpty() && !take(1+hlc.BinarySize) {
-		return false
-	}
-	if response.CursorID != 0 && (response.Kind != ResponseRows || !take(1+8)) {
-		return false
-	}
-	switch response.Kind {
-	case ResponseRows:
-		if len(response.Columns) > maxColumns || response.Rows.Len() > maxRows || len(response.Records) != 0 || response.ErrorKind != 0 || response.ErrorMessage != "" {
-			return false
-		}
-		if !takeColumns(take, response.Columns) {
-			return false
-		}
-		if response.Rows.Len() == 0 {
-			return true
-		}
-		return len(response.Columns) != 0 && response.Rows.Columns() == len(response.Columns)
-	case ResponseRecords:
-		if len(response.Columns) > maxColumns || len(response.Records) > maxRows || response.Rows.Len() != 0 ||
-			response.ErrorKind != 0 || response.ErrorMessage != "" || !takeColumns(take, response.Columns) {
-			return false
-		}
-		for _, record := range response.Records {
-			if len(record) != len(response.Columns) {
-				return false
-			}
-			for _, field := range record {
-				if field.Null && len(field.Bytes) != 0 || !take(1) ||
-					!field.Null && (!take(4) || !take(len(field.Bytes))) {
-					return false
-				}
-			}
-		}
-		return true
-	case ResponseError:
-		return response.ErrorKind.valid() && len(response.Columns) == 0 && response.Rows.Len() == 0 && len(response.Records) == 0 &&
-			take(5) && take(len(response.ErrorMessage))
-	default:
-		return false
-	}
-}
-
-// takeColumns charges the column and row counts and the column names.
-func takeColumns(take func(int) bool, columns []Column) bool {
-	if !take(uvarintSize(uint64(len(columns))) + 4) {
-		return false
-	}
-	for i := range columns {
-		name := len(columns[i].Name)
-		if !take(name) || !take(uvarintSize(uint64(name))+uvarintSize(uint64(uint32(columns[i].TypeOID)))) {
-			return false
-		}
-	}
-	return true
-}
-
-func replicatedSemanticSQLResultValid(response *ShardResponse) bool {
-	return response != nil && response.Kind.AnswersRead() &&
-		replicatedSQLResponseFits(response, MaxReplicatedSQLResultBytes)
-}
-
-// replicatedSQLResultRows returns the per-reply row ceiling requested by req,
-// or -1 when req omits MaxRows so ResultBytes and the node memory reservation
-// bound the reply instead of a fixed row count.
-func replicatedSQLResultRows(req *ShardRequest) int {
-	if req.MaxRows == 0 {
-		return -1
-	}
-	return int(min(req.MaxRows, uint64(maxRows)))
-}
-
-func executeFencedSQLBudget(ctx context.Context, source interface {
-	NewDataReadSession(context.Context, *replicatedstate.DataReadCut, query.ExecOptions) (*sqldriver.ReplicatedReadSession, error)
-}, cut *replicatedstate.DataReadCut, req *ShardRequest, budget replicatedSQLBudget, frame *replicatedSQLLease, semanticDirect bool) (res fencedSQLResult, err error) {
-	defer func() {
-		err = replicatedSQLContextError(ctx, err)
-		if err != nil {
-			res = fencedSQLResult{}
-		}
-	}()
-	maxBytes := budget.resultBytes
-	globalLookup := req.GlobalIndexLookup.present()
-	if req.ExecutionMode != ExecutionReadOnly || !req.ReadPolicy.valid() ||
-		req.Transaction.Operation != 0 || req.Exchange.Operation != 0 || req.Repartition.present() ||
-		req.DocumentScan.present() || req.mutationCapturePresent() ||
-		!req.ReadFenceID.IsZero() || req.HasMinPosition || req.RowBatch.present() ||
-		(globalLookup && (req.SQL != "" || len(req.Params) != 0 || req.PrimaryKeyRead.present() || !req.GlobalIndexLookup.canonical())) {
-		errResp := NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode")
-		if semanticDirect {
-			if !replicatedSQLResponseFits(errResp, budget.resultBytes) {
-				return fencedSQLResult{}, errSQLReadFrameBound
-			}
-			return fencedSQLResult{semantic: errResp}, nil
-		}
-		encoded, encErr := encodeSQLReadError(errResp, budget.resultBytes)
-		return fencedSQLResult{encoded: encoded}, encErr
-	}
-	rows := replicatedSQLResultRows(req)
-	if req.MaxResultBytes > 0 && req.MaxResultBytes < uint64(maxBytes) {
-		maxBytes = int(req.MaxResultBytes)
-	}
-	flag := &frame.cancel
-	flag.Reset()
-	flag.BindDone(ctx.Done())
-	defer flag.BindDone(nil)
-	extensions, extErr := ext.ManagerForImage(req.Extensions)
-	if extErr != nil {
-		return fencedSQLResult{}, extErr
-	}
-	options := query.ExecOptions{
-		Clock:  req.SQLClock,
-		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
-		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
-		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
-		AggregateBytes:               budget.workingBytes,
-		SpillBytes:                   budget.spillBytes,
-		Extensions:                   extensions,
-	}
-	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
-	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
-	if req.GraphRead.Present() {
-		return executeGraphProbe(ctx, source, cut, req, frame, maxBytes, budget.workingBytes, semanticDirect)
-	}
-	if globalLookup {
-		session, sessErr := source.NewDataReadSession(ctx, cut, options)
-		if sessErr != nil {
-			return fencedSQLResult{}, sessErr
-		}
-		defer session.Close()
-		lookup := req.GlobalIndexLookup
-		capacity := rows
-		if capacity < 0 || capacity > 256 {
-			capacity = 16
-		}
-		outRows := make([][]Cell, 0, capacity)
-		lookupErr := session.LookupGlobalIndexKeys(
-			ctx, byteview.String(lookup.Relation), lookup.IndexID,
-			lookup.Incarnation, lookup.KeyTuples, lookup.LocatorCount,
-			lookup.Unique, rows, int64(maxBytes),
-			func(locator []byte) error {
-				owned := append([]byte(nil), locator...)
-				outRows = append(outRows, []Cell{{Bytes: owned}})
-				return nil
-			},
-		)
-		var resp *ShardResponse
-		if lookupErr != nil {
-			resp = classifyError(lookupErr)
-		} else {
-			resp = RecordsResponse([]Column{{Name: "locator", TypeOID: pgOIDJSON}}, outRows)
-		}
-		if semanticDirect {
-			if !replicatedSQLResponseFits(resp, budget.resultBytes) {
-				return fencedSQLResult{}, errSQLReadFrameBound
-			}
-			return fencedSQLResult{semantic: resp}, nil
-		}
-		encoded, encErr := encodeSQLReadError(resp, budget.resultBytes)
-		return fencedSQLResult{encoded: encoded}, encErr
-	}
-	if reusable, ok := source.(replicatedSQLDataReadReuseSource); ok {
-		lease, acquireErr := reusable.AcquireReplicatedDataRead(
-			ctx, cut, req.SQL, req.ParamTypes, req.PartialAggregate, options,
-		)
-		if acquireErr == nil {
-			return executeFencedSQLLease(ctx, lease, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
-		}
-		if !errors.Is(acquireErr, sqldriver.ErrReplicatedReadReuseUnsupported) {
-			return fencedSQLResult{}, acquireErr
-		}
-	}
-	session, err := source.NewDataReadSession(ctx, cut, options)
-	if err != nil {
-		return fencedSQLResult{}, err
-	}
-	defer session.Close()
-	prepared, err := prepareShardSQL(
-		ctx, session, req.SQL, req.ParamTypes, req.PartialAggregate,
-	)
-	if err != nil {
-		return fencedSQLResult{}, err
-	}
-	defer prepared.Close()
-	cursor := &frame.cursor
-	defer cursor.Close()
-	if !semanticDirect && !req.PrimaryKeyRead.present() {
-		encoded, err := encodeSQLReadInto(ctx, frame.encodedBuf, prepared, runtimeArgs(req.Params), cursor, budget.resultBytes, flag)
-		if err != nil {
-			return fencedSQLResult{}, err
-		}
-		frame.encodedBuf = encoded
-		return fencedSQLResult{encoded: encoded}, nil
-	}
-	if req.PrimaryKeyRead.present() {
-		err = prepared.QueryCandidateKeysInto(ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPaths, req.PrimaryKeyRead.Keys, cursor)
-	} else {
-		err = prepared.QueryInto(ctx, runtimeArgs(req.Params), cursor)
-	}
-	if err != nil {
-		return fencedSQLResult{}, err
-	}
-	encoding := trace.StartRegion(ctx, "sql.read.encode")
-	defer encoding.End()
-	if semanticDirect {
-		if frame.directSQL != nil {
-			sem, matErr := materializeSQLReadCursorDirect(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag, frame.directSQL)
-			return fencedSQLResult{semantic: sem}, matErr
-		}
-		sem, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
-		return fencedSQLResult{semantic: sem}, matErr
-	}
-	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
-	if encErr == nil {
-		frame.encodedBuf = encoded
-	}
-	return fencedSQLResult{encoded: encoded}, encErr
-}
-
-func executeFencedSQLPointBudget(
-	ctx context.Context,
-	source replicatedSQLPointReadSource,
-	primary PrimaryKeyReadRequest,
-	req *ShardRequest,
-	budget replicatedSQLBudget,
-	point replicatedstate.PointReadResult,
-	frame *replicatedSQLLease,
-	semanticDirect bool,
-) (res fencedSQLResult, err error) {
-	defer func() {
-		err = replicatedSQLContextError(ctx, err)
-		if err != nil {
-			res = fencedSQLResult{}
-		}
-	}()
-	maxBytes := budget.resultBytes
-	if req.ExecutionMode != ExecutionReadOnly || !req.ReadPolicy.valid() ||
-		req.Transaction.Operation != 0 || req.Exchange.Operation != 0 || req.Repartition.present() ||
-		req.DocumentScan.present() || req.GlobalIndexLookup.present() || req.mutationCapturePresent() ||
-		!req.ReadFenceID.IsZero() || req.HasMinPosition || req.RowBatch.present() {
-		errResp := NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode")
-		if semanticDirect {
-			if !replicatedSQLResponseFits(errResp, budget.resultBytes) {
-				return fencedSQLResult{}, errSQLReadFrameBound
-			}
-			return fencedSQLResult{semantic: errResp}, nil
-		}
-		encoded, encErr := encodeSQLReadError(errResp, budget.resultBytes)
-		return fencedSQLResult{encoded: encoded}, encErr
-	}
-	rows := replicatedSQLResultRows(req)
-	if req.MaxResultBytes > 0 && req.MaxResultBytes < uint64(maxBytes) {
-		maxBytes = int(req.MaxResultBytes)
-	}
-	flag := &frame.cancel
-	flag.Reset()
-	flag.BindDone(ctx.Done())
-	defer flag.BindDone(nil)
-	extensions, extErr := ext.ManagerForImage(req.Extensions)
-	if extErr != nil {
-		return fencedSQLResult{}, extErr
-	}
-	options := query.ExecOptions{
-		Clock:  req.SQLClock,
-		Cancel: flag, ResultRows: rows, ResultBytes: int64(maxBytes),
-		MemoryBytes: budget.workingBytes, IntermediateBytes: budget.workingBytes,
-		GrowWorkBudgetOnIndexDecline: budget.workingBytes < replicatedSQLWorkingBytes,
-		AggregateBytes:               budget.workingBytes,
-		SpillBytes:                   budget.spillBytes,
-		Extensions:                   extensions,
-	}
-	options.Memory = beginReplicatedSQLMemory(&frame.memory, flag)
-	defer func() { err = endReplicatedSQLMemory(&frame.memory, flag, err) }()
-	if reusable, ok := source.(interface {
-		AcquireReplicatedTrustedPointReadInto(context.Context, replication.RelationID, []byte,
-			replicatedstate.PointReadResult, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
-	}); ok && point.Fence.Applied != 0 && point.Fence.RelationManifestDigest != ([32]byte{}) {
-		err := reusable.AcquireReplicatedTrustedPointReadInto(ctx, primary.Relation, primary.Keys[0],
-			point, primary.PrimaryPaths, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
-		if err == nil {
-			return executeFencedSQLLease(ctx, &frame.point, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
-		}
-		if !errors.Is(err, sqldriver.ErrReplicatedReadReuseUnsupported) {
-			return fencedSQLResult{}, err
-		}
-	}
-	if reusable, ok := source.(interface {
-		AcquireReplicatedPointReadInto(context.Context, replication.RelationID, []byte, bool,
-			[]byte, [][]byte, string, []sqldriver.ParamType, bool, query.ExecOptions, *sqldriver.ReplicatedReadLease) error
-	}); ok {
-		err := reusable.AcquireReplicatedPointReadInto(ctx, primary.Relation, primary.Keys[0],
-			point.Found, point.Value, primary.PrimaryPaths, req.SQL, req.ParamTypes, req.PartialAggregate, options, &frame.point)
-		if err == nil {
-			return executeFencedSQLLease(ctx, &frame.point, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
-		}
-		if !errors.Is(err, sqldriver.ErrReplicatedReadReuseUnsupported) {
-			return fencedSQLResult{}, err
-		}
-	}
-	if reusable, ok := source.(replicatedSQLPointReadReuseSource); ok {
-		lease, acquireErr := reusable.AcquireReplicatedPointRead(
-			ctx, primary.Relation, primary.Keys[0], point.Found, point.Value,
-			primary.PrimaryPaths, req.SQL, req.ParamTypes, req.PartialAggregate,
-			options,
-		)
-		if acquireErr == nil {
-			return executeFencedSQLLease(ctx, lease, req, budget, flag, &frame.cursor, semanticDirect, frame.directSQL, &frame.encodedBuf)
-		}
-		if !errors.Is(acquireErr, sqldriver.ErrReplicatedReadReuseUnsupported) {
-			return fencedSQLResult{}, acquireErr
-		}
-	}
-	session, err := source.NewPointReadSession(
-		ctx, primary.Relation, primary.Keys[0], point.Found, point.Value,
-		primary.PrimaryPaths, options,
-	)
-	if err != nil {
-		return fencedSQLResult{}, err
-	}
-	defer session.Close()
-	prepared, err := prepareShardSQL(
-		ctx, session, req.SQL, req.ParamTypes, req.PartialAggregate,
-	)
-	if err != nil {
-		return fencedSQLResult{}, err
-	}
-	defer prepared.Close()
-	cursor := &frame.cursor
-	defer cursor.Close()
-	if err := prepared.QueryCandidateKeysInto(
-		ctx, runtimeArgs(req.Params), primary.PrimaryPaths, primary.Keys, cursor,
-	); err != nil {
-		return fencedSQLResult{}, err
-	}
-	encoding := trace.StartRegion(ctx, "sql.read.encode")
-	defer encoding.End()
-	if semanticDirect {
-		if frame.directSQL != nil {
-			sem, matErr := materializeSQLReadCursorDirect(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag, frame.directSQL)
-			return fencedSQLResult{semantic: sem}, matErr
-		}
-		sem, matErr := materializeSQLReadCursor(cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
-		return fencedSQLResult{semantic: sem}, matErr
-	}
-	encoded, encErr := encodeSQLReadCursorInto(frame.encodedBuf, cursor.Snapshot(), prepared.Columns(), budget.resultBytes, flag)
-	if encErr == nil {
-		frame.encodedBuf = encoded
-	}
-	return fencedSQLResult{encoded: encoded}, encErr
-}
-
-func executeFencedSQLLease(
-	ctx context.Context,
-	lease *sqldriver.ReplicatedReadLease,
-	req *ShardRequest,
-	budget replicatedSQLBudget,
-	flag *query.CancelFlag,
-	cursor *sqldriver.Cursor,
-	semanticDirect bool,
-	directSQL *DirectSQLTarget,
-	encodedBuf *[]byte,
-) (res fencedSQLResult, err error) {
-	if lease == nil {
-		return fencedSQLResult{}, sqldriver.ErrReplicatedReadLeaseClosed
-	}
-	// Finish invalidates the lease on normal return. During a panic these
-	// defers close the cursor and retire its still-active execution slot.
-	defer func() { _ = lease.Abort(nil) }()
-	if cursor == nil {
-		cursor = &sqldriver.Cursor{}
-	}
-	defer func() { _ = cursor.Close() }()
-	whole := !semanticDirect && encodedBuf != nil && !req.PrimaryKeyRead.present()
-	if whole {
-		res.encoded, err = encodeSQLReadInto(ctx, *encodedBuf, lease, runtimeArgs(req.Params), cursor, budget.resultBytes, flag)
-		if err == nil {
-			*encodedBuf = res.encoded
-		}
-	} else if req.PrimaryKeyRead.present() {
-		err = lease.QueryCandidateKeysInto(
-			ctx, runtimeArgs(req.Params), req.PrimaryKeyRead.PrimaryPaths,
-			req.PrimaryKeyRead.Keys, cursor,
-		)
-	} else {
-		err = lease.QueryInto(ctx, runtimeArgs(req.Params), cursor)
-	}
-	if err == nil && !whole {
-		encoding := trace.StartRegion(ctx, "sql.read.encode")
-		if semanticDirect {
-			if directSQL != nil {
-				res.semantic, err = materializeSQLReadCursorDirect(
-					cursor.Snapshot(), lease.Columns(), budget.resultBytes, flag, directSQL,
-				)
-			} else {
-				res.semantic, err = materializeSQLReadCursor(
-					cursor.Snapshot(), lease.Columns(), budget.resultBytes, flag,
-				)
-			}
-		} else if encodedBuf != nil {
-			res.encoded, err = encodeSQLReadCursorInto(
-				*encodedBuf, cursor.Snapshot(), lease.Columns(), budget.resultBytes, flag,
-			)
-			if err == nil {
-				*encodedBuf = res.encoded
-			}
-		} else {
-			res.encoded, err = encodeSQLReadCursor(
-				cursor.Snapshot(), lease.Columns(), budget.resultBytes, flag,
-			)
-		}
-		encoding.End()
-	}
-	if closeErr := cursor.Close(); err == nil {
-		err = closeErr
-	}
-	finishErr := lease.Finish(err)
-	if err == nil {
-		err = finishErr
-	}
-	return res, err
-}
-
-// Preserve context errors for both query execution and result encoding.
 // replicatedReadSourceGone reports a read that stopped because this replica
 // can no longer answer it, not because the statement failed: its context was
 // canceled from outside (the server or the binding that carried the call is
@@ -1731,104 +851,10 @@ func replicatedReadSourceGoneResponseInto(dst *ReplicatedResponse) *ReplicatedRe
 	return response
 }
 
+// Preserve context errors for both query execution and result encoding.
 func replicatedSQLContextError(ctx context.Context, err error) error {
 	if contextErr := ctx.Err(); contextErr != nil && (err == nil || errors.Is(err, query.ErrCanceled)) {
 		return contextErr
 	}
-	return err
-}
-
-// sqlLimit leaves native frame capacity outside SQL execution reservations.
-// Small custom budgets retain their previous ability to run one maximum query.
-func (budget *replicatedFrameByteBudget) sqlLimit() int64 {
-	return min(budget.limit, max(replicatedSQLMaximumReservationBytes, budget.limit-defaultReplicatedNativeFrameHeadroom))
-}
-
-// tryReserveSQL atomically reserves SQL and shared frame capacity without
-// acquiring waitMu. Failed reservations never retain partial capacity.
-func (budget *replicatedFrameByteBudget) tryReserveSQL(bytes int64) bool {
-	limit := budget.sqlLimit()
-	if bytes <= 0 || bytes > limit {
-		return false
-	}
-	if next := budget.sqlUsed.Add(bytes); next >= bytes && next <= limit {
-		if budget.reserve(bytes) {
-			return true
-		}
-	}
-	budget.sqlUsed.Add(-bytes)
-	return false
-}
-
-func (budget *replicatedFrameByteBudget) releaseSQL(bytes int64) {
-	budget.sqlUsed.Add(-bytes)
-	budget.release(bytes)
-}
-
-// reserveSQL applies bounded backpressure before taking a ReadIndex cut. Waiting
-// requests retain only their already charged wire frames, never SQL workspaces
-// or snapshots. Native operations retain nonblocking shared-frame admission.
-func (budget *replicatedFrameByteBudget) reserveSQL(ctx context.Context, bytes int64) bool {
-	if budget == nil || bytes <= 0 || bytes > budget.sqlLimit() || ctx.Err() != nil {
-		return false
-	}
-	if budget.waiters.Load() == 0 && budget.tryReserveSQL(bytes) {
-		return true
-	}
-	budget.waitMu.Lock()
-	if budget.waiters.Load() >= 16 {
-		budget.waitMu.Unlock()
-		return false
-	}
-	budget.waiters.Add(1)
-	defer budget.waiters.Add(-1)
-	for {
-		if ctx.Err() != nil {
-			budget.waitMu.Unlock()
-			return false
-		}
-		if budget.tryReserveSQL(bytes) {
-			budget.waitMu.Unlock()
-			return true
-		}
-		if budget.changed == nil {
-			budget.changed = make(chan struct{})
-		}
-		changed := budget.changed
-		budget.waitMu.Unlock()
-		select {
-		case <-ctx.Done():
-			return false
-		case <-changed:
-		}
-		budget.waitMu.Lock()
-	}
-}
-
-// beginReplicatedSQLMemory starts one SQL attempt's reservation against the
-// installed node ledger and binds its shed signal into the attempt's flag.
-// It returns the reservation for ExecOptions.Memory, or nil when the node has
-// no memory plan.
-func beginReplicatedSQLMemory(memory *nodemem.Reservation, flag *query.CancelFlag) *nodemem.Reservation {
-	memory.Begin(nodemem.Installed())
-	if !memory.Active() {
-		return nil
-	}
-	flag.BindShed(memory.ShedSignal())
-	return memory
-}
-
-// endReplicatedSQLMemory reports a shed attempt as nodemem.ErrQueryShed
-// rather than a cancellation, unbinds the shed signal before the pooled flag
-// can be reused, and returns every byte the attempt charged.
-func endReplicatedSQLMemory(memory *nodemem.Reservation, flag *query.CancelFlag, err error) error {
-	if !memory.Active() {
-		return err
-	}
-	if err != nil && memory.Shed() && errors.Is(err, query.ErrCanceled) {
-		err = nodemem.ErrQueryShed
-	}
-	flag.BindShed(nil)
-	memory.Release()
 	return err
 }

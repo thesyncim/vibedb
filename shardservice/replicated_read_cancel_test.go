@@ -260,7 +260,9 @@ func TestReplicatedSQLReadQuorumOnAReplicaThatIsGoneIsStateFreeUnavailable(t *te
 					owner.cancel = cancel
 				}
 				server := testReplicatedServer(owner)
-				response := server.executeReplicatedQueryCall(ctx, request, state, inner, nil)
+				response := server.executeReplicatedQueryCallDirectInto(
+					ctx, request, state, inner, nil, false, inner != nil, false, nil, nil, nil,
+				)
 				if lane.point && (owner.pointCall != 1 || owner.dataCall != 0) ||
 					!lane.point && (owner.pointCall != 0 || owner.dataCall != 1) {
 					t.Fatalf("point/data calls=%d/%d", owner.pointCall, owner.dataCall)

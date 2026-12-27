@@ -418,6 +418,36 @@ func TestRowLockManagerLeaseExpiryRenewAndTermDrop(t *testing.T) {
 	}
 }
 
+func TestRowLockManagerReapExpiredCountsSlots(t *testing.T) {
+	mgr := NewRowLockManager()
+	group := testRowLockGroup(8)
+	now := time.Unix(100, 0)
+	mgr.SetClock(func() time.Time { return now })
+	keys := []ReplicatedRowLockKey{
+		{Relation: 1, Key: []byte("shared")},
+		{Relation: 1, Key: []byte("other")},
+	}
+	acquire := func(owner byte, ttl uint32, keys []ReplicatedRowLockKey) {
+		t.Helper()
+		if _, err := mgr.Acquire(t.Context(), group, 1, ReplicatedRowLockRequest{
+			Action: RowLockActionAcquire, OwnerID: testRowLockOwner(owner),
+			Strength: RowLockStrengthShare, LeaseTTLMs: ttl, Keys: keys,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	acquire(1, 1000, keys)
+	acquire(2, 2000, keys[:1])
+	gt := mgr.getGroup(group)
+	for _, want := range []int64{2, 1, 0} {
+		mgr.ReapExpired(now)
+		if groupCount, total := gt.activeCount.Load(), mgr.ActiveCount(); groupCount != want || total != want {
+			t.Fatalf("group slots = %d, total slots = %d, want %d", groupCount, total, want)
+		}
+		now = now.Add(time.Second)
+	}
+}
+
 func TestRowLockManagerGateWriteBlockingAndZeroAlloc(t *testing.T) {
 	mgr := NewRowLockManager()
 	group := testRowLockGroup(4)
@@ -455,6 +485,15 @@ func TestRowLockManagerGateWriteBlockingAndZeroAlloc(t *testing.T) {
 	})
 	if allocsOther != 0 {
 		t.Fatalf("unlocked-key active-group GateWrite allocs/op = %v, want 0", allocsOther)
+	}
+	// A disjoint write still needs a current term, even on an empty shard.
+	if err := mgr.GateWrite(ctx, group, term-1, RowLockOwnerID{}, viewOther, time.Second); !errors.Is(err, ErrRowLockStaleTerm) {
+		t.Fatalf("stale disjoint GateWrite = %v, want ErrRowLockStaleTerm", err)
+	}
+	// A batch must check the locked second key even if the first is disjoint.
+	batch := testMutationCommandView(t, 1, []byte("row-0"), []byte("row-1"))
+	if err := mgr.GateWrite(ctx, group, term, RowLockOwnerID{}, batch, time.Millisecond); !errors.Is(err, ErrRowLocked) {
+		t.Fatalf("partially locked GateWrite = %v, want ErrRowLocked", err)
 	}
 
 	// 4. GateWrite by the lock owner itself passes with 0 allocs!
