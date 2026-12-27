@@ -1,55 +1,69 @@
 # Examples
 
-[Project overview](../README.md) · [Documentation](../docs/README.md)
+[VibeDB](../README.md) / [Documentation](../docs/README.md) / Examples
 
-Every example is one `main.go` you can read top to bottom. Run them from
-the repository root with Go 1.27. They need no setup, finish in a second or
-two once compiled and remove any files they create.
+What changes when the metro closes for repairs? From the repository
+root with Go 1.27, run the [tour](tour/main.go). It creates two tables
+in memory and needs no server or input files.
 
 ```sh
 go run ./examples/tour
 ```
 
-They share one small world: a city transit network, intercity trains and
-the people who book them.
+Compare [the full output](../README.md#try-it-in-a-minute) with your run.
+The route changes inside the transaction, returns to the original path
+on rollback and changes again on commit. Search now finds the closed stop.
 
-| Run | What it shows | Guide |
+## Choose a program
+
+Each command runs one `main.go`. Follow the command link to its source.
+
+| Go sessions and bookings | What to check | Guide |
 | --- | --- | --- |
-| [`tour`](tour/main.go) | SQL, text search, vector similarity and graph routing over the same two tables, and a transaction that changes all of them | [Project overview](../README.md#try-it-in-a-minute) |
-| [`booking`](booking/main.go) | A prepared statement that sells the last seat exactly once | [Go sessions](../docs/api/sql.md) |
-| [`transaction`](transaction/main.go) | `vibedb.WithTx`: three rows change together or roll back | [Transactions](../docs/transactions.md) |
-| [`restart`](restart/main.go) | A local file that remembers sales across three opens | [First database](../docs/getting-started.md) |
-| [`search`](search/main.go) | A `tin` full-text index, `==>` and `SCORE()` | [Full-text search](../docs/api/search.md) |
-| [`vectors`](vectors/main.go) | A `VECTOR` column, cosine distance and an HNSW index | [Vector search](../docs/api/vectors.md) |
-| [`rail`](rail/main.go) | A graph over two tables that follows every `UPDATE` and `DELETE` | [Graph queries](../docs/api/sql-graph.md#query-a-graph-over-tables) |
-| [`graph`](graph/main.go) | A sealed graph in Go: weighted paths, filters and a weekend timetable | [Sealed graphs](../docs/api/sql-graph.md#query-a-sealed-graph) |
-| [`databasesql`](databasesql/main.go) | The standard `database/sql` pool, `Scan` and `sql.Tx` | [database/sql](../docs/api/go-sql.md) |
-| [`embedded`](embedded/main.go) | The smallest program: one table, one row, typed reads | [Go sessions](../docs/api/sql.md) |
+| [`go run ./examples/embedded`](embedded/main.go) | Read one row as typed Go values in the smallest program. | [Go sessions](../docs/api/sql.md) |
+| [`go run ./examples/booking`](booking/main.go) | Ana takes the last seat. Sam gets no row. | [Prepared statements](../docs/api/sql.md#prepare-a-statement) |
+| [`go run ./examples/transaction`](transaction/main.go) | Ana keeps her old ticket until the new seat is available. | [Transactions](../docs/transactions.md) |
+| [`go run ./examples/restart`](restart/main.go) | The seat count survives closing and reopening a file. | [First database](../docs/getting-started.md) |
+| [`go run ./examples/databasesql`](databasesql/main.go) | The pool returns one booking after a failed sale rolls back. | [`database/sql`](../docs/api/go-sql.md) |
 
-[`graph/airport.sql`](graph/airport.sql) is the weighted route example
-as plain SQL. Run its statements in order on one session, or feed the
-file to `psql` on a [local cluster](../docs/operations/local-cluster.md).
+| Find a station or route | What to check | Guide |
+| --- | --- | --- |
+| [`go run ./examples/tour`](tour/main.go) | Join departures, rank text and vectors, then route to search hits. | [Tour and output](../README.md#try-it-in-a-minute) |
+| [`go run ./examples/search`](search/main.go) | `==>` matches station guides. `SCORE()` changes when Market opens a lounge. | [Text indexes](../docs/api/search.md) |
+| [`go run ./examples/vectors`](vectors/main.go) | Cosine distance ranks the same stops after reopening an HNSW index. | [Vector search](../docs/api/vectors.md) |
+| [`go run ./examples/rail`](rail/main.go) | A live graph follows service updates and deletions. | [Graphs over tables](../docs/api/sql-graph.md#query-a-graph-over-tables) |
+| [`go run ./examples/graph`](graph/main.go) | Compare weighted paths and weekend filters on a sealed image. | [Sealed graphs](../docs/api/sql-graph.md#query-a-sealed-graph) |
+
+### Run the airport trip with psql
+
+Use the [RF3 quickstart](../README.md#three-node-rf3-cluster) with
+a fresh [local cluster](../docs/operations/local-cluster.md).
+Run [`graph/airport.sql`](graph/airport.sql) in order on
+one connection with autocommit. The temporary graph belongs to that
+session. During repairs the metro-only trip returns SQL `NULL`, which
+`psql` displays as a blank line by default.
 
 ## Expected output
 
-Each directory has a `main_test.go` that compares the program's output
-with the text quoted in the documentation. Check all of them at once.
+Each Go program has a `main_test.go` that compares its output with
+pinned text, as in the [tour test](tour/main_test.go). Check all programs
+from the repository root.
 
 ```sh
 go test ./examples/... -count=1
 ```
 
-A line of `ok` per example means the documentation still matches the
-code. If you change what an example prints, update its test and every
-page that quotes it.
+Look for `ok` for every package. If a program's output changes, update
+its test and [every page that quotes it](../docs/STYLE.md#quote-example-output-exactly).
 
 ## Where the data lives
 
-| Example | Storage |
+| Go programs | Storage |
 | --- | --- |
-| `restart`, `vectors` | A file catalog in a temporary directory, removed on exit |
-| `graph` | A sealed graph image held in memory |
-| All others | A memory session, gone when the program ends |
+| `restart`, `vectors` | Temporary file catalog, removed on exit |
+| `graph` | Sealed graph image in memory |
+| All other Go examples | In-memory SQL, discarded at close |
 
-To keep the data, pass your own path to `vibedb.Open` as the
-[first database guide](../docs/getting-started.md) does.
+To keep the files, [open your own catalog](../docs/getting-started.md).
+To inspect a copy, start with [Format 0](../docs/format.md#inspect-the-tutorial-database)
+and the [Internals Manual](../docs/formats/README.md).
