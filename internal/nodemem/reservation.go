@@ -36,6 +36,8 @@ type Reservation struct {
 	ledger   atomic.Pointer[Ledger]
 	epoch    uint64
 	bytes    atomic.Int64
+	stripe   atomic.Int64
+	direct   atomic.Int64
 	shed     atomic.Bool
 	regState atomic.Uint32
 
@@ -73,6 +75,8 @@ func (r *Reservation) Begin(l *Ledger) {
 		r.epoch = 1
 	}
 	r.bytes.Store(0)
+	r.stripe.Store(0)
+	r.direct.Store(0)
 	r.shed.Store(false)
 	r.regState.Store(regStateUnregistered)
 	r.ledger.Store(l)
@@ -133,14 +137,15 @@ func (r *Reservation) Raise(mark *atomic.Int64, used int64) error {
 		}
 		target := roundUpQuantum(used)
 		delta := target - m
-		if !l.Query.tryChargeStripe(delta, r.shard&creditShardMask, true) {
+		ok, direct := l.Query.tryChargeStripeKind(delta, r.shard&creditShardMask, true)
+		if !ok {
 			return &QueryShareError{Requested: delta, Used: l.Query.Used(), Limit: l.Query.limit}
 		}
 		if !mark.CompareAndSwap(m, target) {
-			l.Query.releaseStripe(delta, r.shard&creditShardMask)
+			l.Query.releaseStripeKind(delta, r.shard&creditShardMask, direct)
 			continue
 		}
-		r.charged(l, delta)
+		r.charged(l, delta, direct)
 		return nil
 	}
 }
@@ -161,22 +166,33 @@ func (r *Reservation) RaiseOwned(mark *int64, used int64) error {
 	}
 	target := roundUpQuantum(used)
 	delta := target - *mark
-	if !l.Query.tryChargeStripe(delta, r.shard&creditShardMask, true) {
+	ok, direct := l.Query.tryChargeStripeKind(delta, r.shard&creditShardMask, true)
+	if !ok {
 		return &QueryShareError{Requested: delta, Used: l.Query.Used(), Limit: l.Query.limit}
 	}
 	*mark = target
-	r.charged(l, delta)
+	r.charged(l, delta, direct)
 	return nil
 }
 
-func (r *Reservation) charged(l *Ledger, delta int64) {
+func (r *Reservation) charged(l *Ledger, delta int64, direct bool) {
+	if direct {
+		r.direct.Add(delta)
+	} else {
+		r.stripe.Add(delta)
+	}
 	total := r.bytes.Add(delta)
 	if r.regState.Load() == regStateReleased {
 		// Release raced concurrently with this Raise: return any residual
 		// charge immediately so the query share can never leak.
-		if leaked := r.bytes.Swap(0); leaked > 0 {
-			l.Query.releaseStripe(leaked, r.shard&creditShardMask)
+		idx := r.shard & creditShardMask
+		if leakedDirect := r.direct.Swap(0); leakedDirect > 0 {
+			l.Query.releaseStripeKind(leakedDirect, idx, true)
 		}
+		if leakedStripe := r.stripe.Swap(0); leakedStripe > 0 {
+			l.Query.releaseStripeKind(leakedStripe, idx, false)
+		}
+		r.bytes.Store(0)
 		return
 	}
 	if total >= registerBytes && r.regState.CompareAndSwap(regStateUnregistered, regStateRegistering) {
@@ -199,9 +215,17 @@ func (r *Reservation) Release() {
 		return
 	}
 	prev := r.regState.Swap(regStateReleased)
-	charged := r.bytes.Swap(0)
+	_ = r.bytes.Swap(0)
+	direct := r.direct.Swap(0)
+	stripe := r.stripe.Swap(0)
 	if prev == regStateRegistered {
 		l.unregister(r)
 	}
-	l.Query.releaseStripe(charged, r.shard&creditShardMask)
+	idx := r.shard & creditShardMask
+	if direct > 0 {
+		l.Query.releaseStripeKind(direct, idx, true)
+	}
+	if stripe > 0 {
+		l.Query.releaseStripeKind(stripe, idx, false)
+	}
 }

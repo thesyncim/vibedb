@@ -175,21 +175,61 @@ func TestStrictZeroOvershootUnder16CoreCreditStress(t *testing.T) {
 		}
 		parked += av
 	}
-	if got, want := share.committed.Load(), share.direct.Load()+parked; got != want {
-		// sum(active) must be 0 when all released; direct + parked == committed.
-		var active int64
-		for i := range share.stripes {
-			active += share.stripes[i].active.Load()
-		}
-		if got != share.direct.Load()+active+parked {
-			t.Fatalf("conservation violated: committed=%d direct=%d active=%d parked=%d",
-				got, share.direct.Load(), active, parked)
-		}
+	if d := share.direct.Load(); d != 0 {
+		t.Fatalf("share.direct=%d after all released, want 0", d)
+	}
+	var active int64
+	for i := range share.stripes {
+		active += share.stripes[i].active.Load()
+	}
+	if active != 0 {
+		t.Fatalf("sum(active)=%d after all released, want 0", active)
+	}
+	if got, want := share.committed.Load(), parked; got != want {
+		t.Fatalf("conservation violated: committed=%d parked=%d", got, want)
 	}
 	if u := share.Used(); u != 0 {
 		t.Fatalf("share.Used()=%d after all released, want 0", u)
 	}
 	// Drain must return committed to exactly 0.
+	share.drainCredits()
+	if c := share.committed.Load(); c != 0 {
+		t.Fatalf("committed=%d after drainCredits, want 0", c)
+	}
+}
+
+func TestReservationStripeReleaseAboveCacheBatch(t *testing.T) {
+	ledger := testLedger(t, 768<<20) // query share ~268 MiB, cacheBatch 4 MiB
+	share := ledger.Query
+	if share.cacheBatch <= 0 {
+		t.Fatal("expected credit caching enabled")
+	}
+	var r Reservation
+	var mark int64
+	for range 20 {
+		mark = 0
+		r.Begin(ledger)
+		// Accumulate > cacheBatch via multiple smaller Raises so all bytes
+		// are charged through a credit stripe rather than share.direct.
+		step := share.cacheBatch / 4
+		for used := step; used <= share.cacheBatch+step; used += step {
+			if err := r.RaiseOwned(&mark, used); err != nil {
+				t.Fatal(err)
+			}
+		}
+		r.Release()
+	}
+	if d := share.direct.Load(); d != 0 {
+		t.Fatalf("share.direct=%d after stripe releases above cacheBatch, want 0", d)
+	}
+	for i := range share.stripes {
+		if a := share.stripes[i].active.Load(); a != 0 {
+			t.Fatalf("stripe %d active=%d after release, want 0", i, a)
+		}
+	}
+	if u := share.Used(); u != 0 {
+		t.Fatalf("share.Used()=%d after release, want 0", u)
+	}
 	share.drainCredits()
 	if c := share.committed.Load(); c != 0 {
 		t.Fatalf("committed=%d after drainCredits, want 0", c)
