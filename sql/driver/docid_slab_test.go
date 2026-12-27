@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -254,4 +255,105 @@ func BenchmarkDocIDToKeySlabVsStringSlice(b *testing.B) {
 		}
 		_ = sink
 	})
+}
+
+// Compare with the file format directly so a matching change to both readers
+// and writers cannot silently alter a persisted sidecar.
+func TestSidecarMapWireBytes(t *testing.T) {
+	const gen uint64 = 0x0102030405060708
+	keys := []string{"", "dup", "a\x00b", "", "dup", "removed"}
+	next := uint64(len(keys) - 1)
+	reverse := bytemap.NewTable[uint64](2)
+	reverse.PutString(keys[4], 4)
+	reverse.PutString(keys[2], 2)
+	slab := newDocIDKeySlab(len(keys), 32)
+	for _, k := range keys[1:] {
+		slab.Append([]byte(k))
+	}
+	dead := bitsetSet(nil, 5)
+	path := filepath.Join(t.TempDir(), "index.map")
+	var syncs int
+	syncDir := func(dir string) error {
+		if dir != filepath.Dir(path) {
+			t.Fatalf("sync directory = %q", dir)
+		}
+		syncs++
+		return nil
+	}
+	check := func(magic [8]byte, version uint32) {
+		t.Helper()
+		want := append([]byte(nil), magic[:]...)
+		want = binary.LittleEndian.AppendUint32(want, version)
+		want = binary.LittleEndian.AppendUint64(want, gen)
+		want = binary.LittleEndian.AppendUint64(want, next)
+		want = binary.LittleEndian.AppendUint32(want, 2)
+		for _, id := range []uint64{2, 4} {
+			want = binary.LittleEndian.AppendUint64(want, id)
+			want = binary.LittleEndian.AppendUint32(want, uint32(len(keys[id])))
+			want = append(want, keys[id]...)
+			if version == 2 {
+				part := ""
+				if id == 2 {
+					part = "tenant"
+				}
+				want = binary.LittleEndian.AppendUint32(want, uint32(len(part)))
+				want = append(want, part...)
+			}
+		}
+		sum := sha256.Sum256(want)
+		want = append(want, sum[:]...)
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) || syncs != 1 {
+			t.Fatalf("%s v%d: syncs=%d, got %x, want %x", magic, version, syncs, got, want)
+		}
+		syncs = 0
+	}
+
+	for _, tc := range []struct {
+		magic [8]byte
+		kind  string
+	}{{hnswMapMagic, "HNSW"}, {sparseMapMagic, "sidecar"}} {
+		if err := saveVectorMap(path, tc.magic, gen, next, keys, reverse, syncDir); err != nil {
+			t.Fatal(err)
+		}
+		check(tc.magic, 1)
+		g, n, loaded, idx, err := loadVectorMap(path, tc.magic, tc.kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g != gen || n != next || len(loaded) != len(keys) || loaded[1] != "" || loaded[5] != "" || idx.Len() != 2 {
+			t.Fatalf("round trip: %d %d %q", g, n, loaded)
+		}
+		for _, id := range []uint64{2, 4} {
+			if got, ok := idx.GetString(keys[id]); !ok || got != id || loaded[id] != keys[id] {
+				t.Fatalf("bad key for %d", id)
+			}
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[len(raw)-1] ^= 1
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, _, err := loadVectorMap(path, tc.magic, tc.kind); err == nil {
+			t.Fatal("accepted a damaged checksum")
+		}
+	}
+	for _, magic := range [][8]byte{pgftsMapMagic, trgmMapMagic, rangeMapMagic} {
+		if err := saveSidecarMapSlab(path, magic, gen, next, slab, dead, reverse, syncDir); err != nil {
+			t.Fatal(err)
+		}
+		check(magic, 1)
+	}
+	entry := rangeIndexEntry{meta: rangeIndexMeta{Kind: "exclude"}, mapPath: path, nextDocID: next, docIDToKey: slab, docIDDead: dead, keyMap: reverse}
+	entry.setDocPart(2, []byte("tenant"))
+	if err := entry.saveMapLocked(gen, syncDir); err != nil {
+		t.Fatal(err)
+	}
+	check(rangeMapMagic, 2)
 }

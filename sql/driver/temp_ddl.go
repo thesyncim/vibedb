@@ -178,7 +178,7 @@ func applyTempCreateColumnMeta(
 	tableName string,
 	ct *sqlast.CreateTableStmt,
 	schemaMetaVal *schemaMeta,
-) ([]tempNamedEntry[*localSequence], []string, []string, error) {
+) ([]namedMetaEntry[*localSequence], []string, []string, error) {
 	type tempColAttr struct {
 		path         string
 		defaultSQL   string
@@ -200,7 +200,7 @@ func applyTempCreateColumnMeta(
 
 	var createdSeqIdx bytemap.Set
 	defer createdSeqIdx.Close()
-	var createdSeqs []tempNamedEntry[*localSequence]
+	var createdSeqs []namedMetaEntry[*localSequence]
 	var attrBuf [16]tempColAttr
 	attrs := attrBuf[:0]
 	if schemaMetaVal != nil && len(ct.Columns) > len(attrBuf) {
@@ -229,7 +229,7 @@ func applyTempCreateColumnMeta(
 					return nil, nil, nil, err
 				}
 				createdSeqIdx.AddString(seqName)
-				createdSeqs = append(createdSeqs, tempNamedEntry[*localSequence]{
+				createdSeqs = append(createdSeqs, namedMetaEntry[*localSequence]{
 					name: seqName,
 					val:  newLocalSequence(seqName, state),
 				})

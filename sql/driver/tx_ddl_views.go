@@ -5,11 +5,8 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
-	"maps"
-	"sort"
 	"strings"
 
-	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
@@ -89,7 +86,7 @@ func (t *tx) stageCreateView(
 		if err != nil {
 			return nil, err
 		}
-		var updatedDependents map[string]*viewMeta
+		var updatedDependents []namedViewMeta
 		if replacing {
 			updatedDependents, err = revalidateShadowDependentViews(ctx, t.conn.exec.Options.Cancel, name, meta, t.views, effTables)
 			if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
@@ -104,10 +101,10 @@ func (t *tx) stageCreateView(
 		t.recordBaseViewLocked(name)
 		t.views[name] = meta
 		ddl.markViewCreated(name)
-		for depName, depMeta := range updatedDependents {
-			t.recordBaseViewLocked(depName)
-			t.views[depName] = depMeta
-			ddl.markViewCreated(depName)
+		for _, dep := range updatedDependents {
+			t.recordBaseViewLocked(dep.name)
+			t.views[dep.name] = dep.meta
+			ddl.markViewCreated(dep.name)
 		}
 		ddl.opCount++
 		return result{}, nil
@@ -150,50 +147,10 @@ func revalidateShadowDependentViews[T *table | *tempTable](
 	candidateMeta *viewMeta,
 	views map[string]*viewMeta,
 	tables map[string]T,
-) (map[string]*viewMeta, error) {
-	var affected bytemap.Set
-	affected.AddString(replacedName)
-	for {
-		added := false
-		for candidate, meta := range views {
-			if meta == nil || affected.HasString(candidate) {
-				continue
-			}
-			for _, dep := range meta.ViewDependencies {
-				if affected.HasString(dep) {
-					affected.AddString(candidate)
-					added = true
-					break
-				}
-			}
-		}
-		if !added {
-			break
-		}
-	}
-	affected.DeleteString(replacedName)
-	if affected.Len() == 0 {
-		return nil, nil
-	}
-	candidateViews := maps.Clone(views)
-	candidateViews[replacedName] = candidateMeta
-	depNames := make([]string, 0, affected.Len())
-	affected.Iterate(func(dep []byte) bool {
-		depNames = append(depNames, string(dep))
-		return true
-	})
-	sort.Strings(depNames)
-	updated := make(map[string]*viewMeta, len(depNames))
-	for _, depName := range depNames {
-		old := views[depName]
-		rebuilt, err := buildViewMeta(ctx, cancel, depName, old.Query, old.Columns, candidateViews, tables, 0)
-		if err != nil {
-			return nil, fmt.Errorf("vibedb: cannot replace view %q because dependent view %q would become invalid: %w", replacedName, depName, err)
-		}
-		candidateViews[depName] = rebuilt
-		updated[depName] = rebuilt
-	}
-	return updated, nil
+) ([]namedViewMeta, error) {
+	var names [8]string
+	order := appendDependentViews(names[:0], views, replacedName, true)
+	return rebuildDependentViews(ctx, cancel, replacedName, candidateMeta, views, tables, order)
 }
 
 func (t *tx) stageDropView(
@@ -220,7 +177,7 @@ func (t *tx) stageDropView(
 		}
 		return nil, fmt.Errorf("%w: %q", ErrViewNotFound, drop.Name)
 	}
-	if dep := t.firstDependentShadowView(drop.Name, true); dep != "" {
+	if dep := firstDependentView(t.views, drop.Name, true); dep != "" {
 		return nil, fmt.Errorf("%w: view %q is required by view %q; DROP dependent views first", ErrDependentObjects, drop.Name, dep)
 	}
 	if err := t.prepareSavepointsForDDL(); err != nil {
@@ -375,7 +332,7 @@ func (t *tx) stageDropMaterializedView(
 	if !tbl.meta.isMaterializedView() {
 		return nil, wrongDropMaterializedViewObjectType(name, drop.Pos, "table")
 	}
-	if dep := t.firstDependentShadowView(name, false); dep != "" {
+	if dep := firstDependentView(t.views, name, false); dep != "" {
 		return nil, fmt.Errorf("%w: materialized view %q is required by view %q; DROP dependent views first", ErrDependentObjects, name, dep)
 	}
 	if err := t.prepareSavepointsForDDL(); err != nil {

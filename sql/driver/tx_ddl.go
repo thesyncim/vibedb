@@ -224,33 +224,6 @@ type txTableDDLSnapshotEntry struct {
 	snap txTableDDLSnapshot
 }
 
-type namedMetaEntry[V any] struct {
-	name string
-	val  V
-}
-
-func snapshotNamedMeta[V any](src map[string]V) []namedMetaEntry[V] {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]namedMetaEntry[V], 0, len(src))
-	for k, v := range src {
-		out = append(out, namedMetaEntry[V]{name: k, val: v})
-	}
-	return out
-}
-
-func cloneNamedMetaMap[V any](src []namedMetaEntry[V]) map[string]V {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make(map[string]V, len(src))
-	for i := range src {
-		dst[src[i].name] = src[i].val
-	}
-	return dst
-}
-
 type txSavepointDDLBackup struct {
 	opCount int
 
@@ -796,8 +769,8 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	ddl.propertyGraphsCloned = backup.propertyGraphsCloned
 	ddl.retainedSnapshots = retained
 	t.ddl = ddl
-	t.views = cloneNamedMetaMap(backup.views)
-	t.propertyGraphs = cloneNamedMetaMap(backup.propertyGraphs)
+	t.views = restoreNamedMeta(nil, backup.views, false)
+	t.propertyGraphs = restoreNamedMeta(nil, backup.propertyGraphs, false)
 
 	restoredTables := make(map[string]*txTable, len(backup.tables))
 	for i := range backup.tables {

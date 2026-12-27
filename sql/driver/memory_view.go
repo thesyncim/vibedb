@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql/driver"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -197,7 +196,7 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 	if def.Materialized {
 		return c.publishMemoryMaterialization(ctx, ddl, name, meta, def.WithNoData, nil)
 	}
-	var dependents map[string]*viewMeta
+	var dependents []namedViewMeta
 	if replacing {
 		dependents, err = revalidateShadowDependentViews(ctx, c.exec.Options.Cancel, name, meta, tc.views, tc.tables)
 		if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
@@ -213,7 +212,9 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		tc.views = make(map[string]*viewMeta)
 	}
 	tc.views[strings.Clone(name)] = meta
-	maps.Copy(tc.views, dependents)
+	for _, dep := range dependents {
+		tc.views[dep.name] = dep.meta
+	}
 	tc.epoch++
 	return result{}, nil
 }

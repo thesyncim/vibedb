@@ -6,7 +6,7 @@ import (
 )
 
 func TestSota6SnapCacheAndSeenHelpers(t *testing.T) {
-	var cache sota6SnapCache
+	var cache fkSnapshotCache
 	for i := range 12 {
 		name := fmt.Sprintf("p%d", i)
 		if _, ok := cache.lookup(name); ok {
@@ -19,7 +19,7 @@ func TestSota6SnapCacheAndSeenHelpers(t *testing.T) {
 	}
 	cache.close()
 
-	var seen sota6SeenStrings
+	var seen fkTableQueue
 	for i := range 24 {
 		k := fmt.Sprintf("k%d", i)
 		if !seen.add(k) {
@@ -30,7 +30,16 @@ func TestSota6SnapCacheAndSeenHelpers(t *testing.T) {
 		}
 	}
 
-	var tuples sota6SeenTuples
+	for i, name := range seen.names {
+		if name != fmt.Sprintf("k%d", i) || seen.add(name) {
+			t.Fatalf("duplicate or unordered closure entry %d: %s", i, name)
+		}
+	}
+	if len(seen.names) != 24 {
+		t.Fatalf("visited %d tables, want 24", len(seen.names))
+	}
+
+	var tuples fkTupleSet
 	for i := range 24 {
 		tk := fmt.Appendf(nil, "tuple-%02d", i)
 		if !tuples.add(tk) {
@@ -138,5 +147,40 @@ func TestFKTablePlanThresholdsAndReuse(t *testing.T) {
 	defer p2.close()
 	if p2.hasDirtyTables() || len(p2.tables) != 0 || len(p2.tableIdx) != 0 {
 		t.Fatalf("reused plan not clean: tables=%d tableIdx=%d", len(p2.tables), len(p2.tableIdx))
+	}
+}
+
+func TestFKCommitTableLookup(t *testing.T) {
+	var dirty [17]commitDirtyTable
+	for i := range dirty {
+		name := fmt.Sprintf("table_%02d", i)
+		dirty[i] = commitDirtyTable{name: name, state: &txTable{name: name}}
+	}
+	for _, count := range []int{0, 1, 4, 5, 8, 9, len(dirty)} {
+		plan := newFKMutationPlan(nil, nil, ExprEnv{})
+		plan.bindCommitTables(dirty[:count])
+		for i, table := range dirty {
+			var want *txWriteSet
+			if i < count {
+				want = &table.state.writes
+			}
+			if got := plan.txPending(table.name); got != want {
+				t.Fatalf("commit of %d tables: lookup %s = %p, want %p", count, table.name, got, want)
+			}
+		}
+		if got := plan.txPending("table_00a"); got != nil {
+			t.Fatalf("commit of %d tables included an unrelated write set", count)
+		}
+		plan.close()
+	}
+	plan := newFKMutationPlan(nil, nil, ExprEnv{})
+	defer plan.close()
+	if n := testing.AllocsPerRun(100, func() {
+		plan.bindCommitTables(dirty[:8])
+		if plan.txPending("table_06") != &dirty[6].state.writes {
+			t.Fatal("missing write set")
+		}
+	}); n != 0 {
+		t.Fatalf("small commit lookup allocated %.2f times", n)
 	}
 }

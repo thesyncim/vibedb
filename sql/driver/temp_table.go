@@ -148,51 +148,13 @@ func extractTempRowID(doc []byte) (string, bool) {
 	return s, true
 }
 
-type tempNamedEntry[V any] struct {
-	name string
-	val  V
-}
-
 type tempCatalogSnapshot struct {
 	valid          bool
 	extensions     *ext.Manager
-	views          []tempNamedEntry[*viewMeta]
-	propertyGraphs []tempNamedEntry[*propertyGraph]
-	tables         []tempNamedEntry[*tempTable]
-	sequences      []tempNamedEntry[*localSequence]
-}
-
-func snapshotMapEntries[V any](src map[string]V) []tempNamedEntry[V] {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]tempNamedEntry[V], 0, len(src))
-	for k, v := range src {
-		out = append(out, tempNamedEntry[V]{name: k, val: v})
-	}
-	return out
-}
-
-func restoreMapEntries[V any](dst map[string]V, src []tempNamedEntry[V], makeIfEmpty bool) map[string]V {
-	if len(src) == 0 {
-		if dst != nil {
-			clear(dst)
-			return dst
-		}
-		if makeIfEmpty {
-			return make(map[string]V)
-		}
-		return nil
-	}
-	if dst == nil {
-		dst = make(map[string]V, len(src))
-	} else {
-		clear(dst)
-	}
-	for i := range src {
-		dst[src[i].name] = src[i].val
-	}
-	return dst
+	views          []namedMetaEntry[*viewMeta]
+	propertyGraphs []namedMetaEntry[*propertyGraph]
+	tables         []namedMetaEntry[*tempTable]
+	sequences      []namedMetaEntry[*localSequence]
 }
 
 type tempSavepointFrame struct {
@@ -233,28 +195,28 @@ func newTempCatalog() *tempCatalog {
 }
 
 func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
-	var tables []tempNamedEntry[*tempTable]
+	var tables []namedMetaEntry[*tempTable]
 	if len(tc.tables) > 0 {
-		tables = make([]tempNamedEntry[*tempTable], 0, len(tc.tables))
+		tables = make([]namedMetaEntry[*tempTable], 0, len(tc.tables))
 		for k, v := range tc.tables {
-			tables = append(tables, tempNamedEntry[*tempTable]{name: k, val: v.clone()})
+			tables = append(tables, namedMetaEntry[*tempTable]{name: k, val: v.clone()})
 		}
 	}
 	return tempCatalogSnapshot{
 		valid:          true,
 		extensions:     tc.extensions,
-		views:          snapshotMapEntries(tc.views),
-		propertyGraphs: snapshotMapEntries(tc.propertyGraphs),
+		views:          snapshotNamedMeta(tc.views),
+		propertyGraphs: snapshotNamedMeta(tc.propertyGraphs),
 		tables:         tables,
-		sequences:      snapshotMapEntries(tc.sequences),
+		sequences:      snapshotNamedMeta(tc.sequences),
 	}
 }
 
 func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	tc.readSet = nil
 	tc.extensions = snap.extensions
-	tc.views = restoreMapEntries(tc.views, snap.views, false)
-	tc.propertyGraphs = restoreMapEntries(tc.propertyGraphs, snap.propertyGraphs, false)
+	tc.views = restoreNamedMeta(tc.views, snap.views, false)
+	tc.propertyGraphs = restoreNamedMeta(tc.propertyGraphs, snap.propertyGraphs, false)
 	if tc.tables == nil {
 		tc.tables = make(map[string]*tempTable, len(snap.tables))
 	} else {
@@ -263,7 +225,7 @@ func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	for i := range snap.tables {
 		tc.tables[snap.tables[i].name] = snap.tables[i].val.clone()
 	}
-	tc.sequences = restoreMapEntries(tc.sequences, snap.sequences, true)
+	tc.sequences = restoreNamedMeta(tc.sequences, snap.sequences, true)
 	tc.epoch++
 }
 

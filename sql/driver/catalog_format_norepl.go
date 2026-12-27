@@ -19,18 +19,7 @@ func migrateCatalogFormatOnOpen(c *catalogFile) (int, error) {
 		return 0, fmt.Errorf("invalid catalog format_version %q", c.FormatVersion)
 	}
 	if steps > 0 {
-		if c.Tables == nil {
-			c.Tables = make(map[string]*tableMeta)
-		}
-		if c.Views == nil {
-			c.Views = make(map[string]*viewMeta)
-		}
-		if c.PropertyGraphs == nil {
-			c.PropertyGraphs = make(map[string]*propertyGraphMeta)
-		}
-		if c.Sequences == nil {
-			c.Sequences = make(map[string]*sequenceMeta)
-		}
+		c.ensureObjectMaps()
 		if c.ReplicatedShardStore == nil && c.ShardStore == nil {
 			c.FormatVersion = "1.1"
 		}

@@ -59,16 +59,7 @@ func (tc *tempCatalog) snapshotMemoryRelations() *pgCatalogSnapshot {
 		sequences = append(sequences, SequenceInfo{Name: name, DataType: m.DataType, Start: m.Start, MinValue: m.MinValue, MaxValue: m.MaxValue, Increment: m.Increment, Cycle: m.Cycle, Cache: m.Cache, HasLast: m.Called, LastValue: m.Last})
 	}
 	snap := snapshotPGCatalogFromInfoWithSequences(tc.tableInfos(), catalogViewInfos(tc.views), sequences)
-	if len(tc.propertyGraphs) != 0 {
-		pgs := propertyGraphInfosFromMap(tc.propertyGraphs)
-		snap.propertyGraphs = make([]pgPropertyGraphRow, len(pgs))
-		for i, pg := range pgs {
-			snap.propertyGraphs[i] = pgPropertyGraphRow{
-				name: pg.Name,
-				oid:  snap.oids.oidFor("propgraph:" + pg.Name),
-			}
-		}
-	}
+	snap.propertyGraphs = pgPropertyGraphRows(tc.propertyGraphs, snap.oids)
 	for i := range snap.sequences {
 		seq := &snap.sequences[i]
 		seq.owner = tc.sequences[seq.name].role
