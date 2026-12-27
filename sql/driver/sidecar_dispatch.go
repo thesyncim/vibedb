@@ -83,11 +83,9 @@ type connSidecarState struct {
 	snap                durable.Snapshot
 	docIDs              []uint64
 	trgmScratch         trgmSearchScratchPtr
-	trgmHits            trgmHitSlice
 	trgmSimThreshold    float32
 	hasTrgmSimThreshold bool
 	sparseScratch       sparseSearchScratchPtr
-	sparseHits          sparseHitSlice
 	sparseQuery         sparseQueryVec
 	sparseFilter        sparseFilterEval
 	sparseFilterFn      func(uint64) bool
@@ -203,54 +201,6 @@ func (c *conn) materializeDocIDsToSegment(
 	}
 	c.pointRaw = document
 	return query.FromSegment(&c.pointDocs), nil
-}
-
-// saveSidecarMapFile atomically persists a checksummed docID <-> storageKey
-// mapping along with the table generation.
-func saveSidecarMapFile(
-	path string,
-	magic [8]byte,
-	tableGen uint64,
-	nextDocID uint64,
-	docIDToKey []string,
-	keyToDocID map[string]uint64,
-	syncDirFn func(string) error,
-) error {
-	totalKeyBytes := 0
-	for k := range keyToDocID {
-		totalKeyBytes += len(k)
-	}
-	const headerSize = 8 + 4 + 8 + 8 + 4
-	bodySize := headerSize + len(keyToDocID)*(8+4) + totalKeyBytes
-	buf := make([]byte, bodySize+sha256.Size)
-	copy(buf[0:8], magic[:])
-	binary.LittleEndian.PutUint32(buf[8:12], 1)
-	binary.LittleEndian.PutUint64(buf[12:20], tableGen)
-	binary.LittleEndian.PutUint64(buf[20:28], nextDocID)
-
-	off := headerSize
-	written := uint32(0)
-	for docID := uint64(1); docID < uint64(len(docIDToKey)); docID++ {
-		k := docIDToKey[docID]
-		if k == "" {
-			continue
-		}
-		if cur, ok := keyToDocID[k]; !ok || cur != docID {
-			continue
-		}
-		binary.LittleEndian.PutUint64(buf[off:off+8], docID)
-		off += 8
-		binary.LittleEndian.PutUint32(buf[off:off+4], uint32(len(k)))
-		off += 4
-		copy(buf[off:off+len(k)], k)
-		off += len(k)
-		written++
-	}
-	binary.LittleEndian.PutUint32(buf[28:32], written)
-	buf = buf[:off+sha256.Size]
-	sum := sha256.Sum256(buf[:off])
-	copy(buf[off:], sum[:])
-	return atomicWriteFile(path, buf, syncDirFn)
 }
 
 func loadSidecarMapFile(path string, magic [8]byte) (tableGen uint64, nextDocID uint64, docIDToKey []string, keyToDocID map[string]uint64, err error) {

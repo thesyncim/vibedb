@@ -675,7 +675,7 @@ func buildComplexSnapIndex(
 	// Scan child membership rows and populate rank-sorted lists + minMember.
 	var memIntern bytemap.Table[complexInternedStr]
 	mDec := complexMemberRowDecoder{plan: plan}
-	scratch, err = mSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
+	_, err = mSnap.RangeRawBuffer(scratch[:0], func(_, val []byte) error {
 		mDec.reset()
 		if err := vibejson.Unmarshal(val, &mDec); err != nil {
 			return err

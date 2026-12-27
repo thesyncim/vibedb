@@ -266,43 +266,6 @@ func directScalarStringArg(expr *sqlast.ScalarExpr, args []any) (string, bool) {
 	return "", false
 }
 
-// tryEvalDirectToTSVector evaluates literal/param to_tsvector(...) calls
-// directly in-process without SQL statement preparation or query execution.
-// Returns ok=false for NULL, invalid configs, or any more complex expression.
-func tryEvalDirectToTSVector(expr *sqlast.ScalarExpr, args []any, tsv *pgfts.TSVector, dst []byte) ([]byte, bool) {
-	if expr == nil || expr.Kind != sqlast.ScalarFunc || !strings.EqualFold(expr.Value.Text, "to_tsvector") {
-		return dst, false
-	}
-	cfg := pgfts.ConfigEnglish
-	var text string
-	var ok bool
-	switch len(expr.Whens) {
-	case 1:
-		text, ok = directScalarStringArg(expr.Whens[0].Result, args)
-		if !ok {
-			return dst, false
-		}
-	case 2:
-		cfgStr, cfgOK := directScalarStringArg(expr.Whens[0].Result, args)
-		if !cfgOK {
-			return dst, false
-		}
-		var err error
-		cfg, err = pgfts.ParseConfig(cfgStr)
-		if err != nil {
-			return dst, false
-		}
-		text, ok = directScalarStringArg(expr.Whens[1].Result, args)
-		if !ok {
-			return dst, false
-		}
-	default:
-		return dst, false
-	}
-	pgfts.ToTSVectorBytesInto(tsv, cfg, byteview.Bytes(text))
-	return pgfts.FormatTSVectorAppend(dst, tsv), true
-}
-
 // insertExprCol caches per-column metadata for flat INSERT VALUES statements
 // that include scalar expressions (to_tsvector, json/jsonb literal casts).
 type insertExprCol struct {
@@ -454,18 +417,6 @@ func appendFlatInsertOperandDirect(dst []byte, op *sqlast.Operand, args []any, i
 	default:
 		return dst, false
 	}
-}
-
-func encodeFlatInsertDocumentWithExprs(
-	src string,
-	insert *sqlast.InsertStmt,
-	row *sqlast.InsertRow,
-	args []any,
-	maxDocumentBytes int,
-	env ExprEnv,
-	meta *tableMeta,
-) ([]byte, error) {
-	return encodeFlatInsertDocumentWithExprsPlanInto(nil, nil, src, insert, row, args, maxDocumentBytes, env, meta, nil, nil, nil)
 }
 
 func encodeFlatInsertDocumentWithExprsInto(

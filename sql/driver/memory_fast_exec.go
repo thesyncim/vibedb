@@ -55,7 +55,6 @@ type MemoryFastExecutor struct {
 	packedMap  map[exprjit.PackedQuery]*exprjit.CompiledPacked
 	wireProg   exprjit.Program
 	wireCols   [exprjit.MaxCols]int
-	wireKeyBuf [256]byte
 	radix      pipe.FastRadixScratch
 	rleSc      pipe.RLEGroupScratch
 	dictJoinSc pipe.DictJoinScratch

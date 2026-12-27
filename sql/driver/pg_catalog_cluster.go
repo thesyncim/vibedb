@@ -34,15 +34,6 @@ func IsVirtualPGCatalogTable(name string) bool {
 	return isVirtualCatalogTable(name)
 }
 
-func isInfoSchemaSequencesTable(name string) bool {
-	return strings.EqualFold(name, "information_schema.sequences") ||
-		strings.EqualFold(name, "pg_catalog.information_schema_sequences")
-}
-
-func populateInfoSchemaSequences(col *store.Table, snap *pgCatalogSnapshot, _ []SequenceInfo) error {
-	return populateInfoSchemaSequencesFromSnap(col, snap)
-}
-
 // ApplyVirtualPGCatalogOutputSchema marks text/name output columns projected
 // from virtual pg_catalog and information_schema tables with
 // query.OutputSQLText so pgwire emits unquoted text (OID 25) matching

@@ -591,19 +591,6 @@ func validateAnalyzeColumns(table string, meta *tableMeta, cols []string) error 
 	return nil
 }
 
-// computeTableStats computes table and column statistics plus a unified
-// CRC32C-verified VCS1 binary blob. Callers with a snapshot-matching
-// TableVRS1Index should use computeTableStatsWithVRS1 for the zero-JSON fast path.
-func computeTableStats(
-	ctx context.Context,
-	meta *tableMeta,
-	snapshot *durable.Snapshot,
-	selectedColumns ...string,
-) (*TableStats, error) {
-	stats, _, _, err := computeTableStatsFull(ctx, meta, snapshot, nil, selectedColumns...)
-	return stats, err
-}
-
 func computeTableStatsWithVRS1(
 	ctx context.Context,
 	meta *tableMeta,

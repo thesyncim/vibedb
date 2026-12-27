@@ -448,7 +448,6 @@ type vrs1Rows struct {
 	nullGroupIdx   int
 	groupAggs      []vrs1AggAcc // flat [g*numAggOutputs + a]
 	groupOrder     []int
-	groupTextCol   int // index in workCols holding text bytes for text GROUP BY/MIN/MAX
 	aggWorkIdx     []int
 	aggGroupCol    int // index in workCols holding GROUP BY key column
 	aggErr         error
@@ -475,11 +474,8 @@ type vrs1Rows struct {
 	cachedCells         [][]query.Cell
 
 	// Reusable flat scratch for exprjit execution.
-	jitHashKeys   []int64
-	jitHashSums   []int64
-	jitHashCounts []uint64
-	jitOutIdx     []uint32
-	jitNodes      [exprjit.MaxOps]exprjit.Node
+	jitOutIdx []uint32
+	jitNodes  [exprjit.MaxOps]exprjit.Node
 }
 
 func (r *vrs1Rows) clearBorrowed() {

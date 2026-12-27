@@ -33,7 +33,6 @@ var sparseMapMagic = [8]byte{'V', 'S', 'M', 'A', 'P', '0', '0', '1'}
 
 type (
 	sparseSearchScratchPtr = *sparsevec.SearchScratch
-	sparseHitSlice         = []sparsevec.Hit
 	sparseQueryVec         = sparsevec.SparseVec
 )
 

@@ -40,28 +40,6 @@ type semiJoinVal struct {
 	b    bool
 }
 
-func (v semiJoinVal) equalTo(other semiJoinVal) bool {
-	if v.kind == sjNull || other.kind == sjNull {
-		return false
-	}
-	if v.kind == other.kind {
-		switch v.kind {
-		case sjInt64:
-			return v.i == other.i
-		case sjFloat64:
-			return v.f == other.f
-		case sjString:
-			return v.s == other.s
-		case sjBool:
-			return v.b == other.b
-		}
-	}
-	if (v.kind == sjInt64 && other.kind == sjFloat64) || (v.kind == sjFloat64 && other.kind == sjInt64) {
-		return compareSemiJoinNumeric(v, other) == 0
-	}
-	return false
-}
-
 func compareSemiJoinNumeric(a, b semiJoinVal) int {
 	if a.kind == sjInt64 && b.kind == sjInt64 {
 		return cmp.Compare(a.i, b.i)

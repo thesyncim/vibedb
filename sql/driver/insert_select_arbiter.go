@@ -26,7 +26,6 @@ type streamArbiter struct {
 	workspace durable.IndexWorkspace
 	masks     []store.Mask
 	tuple     []byte
-	old       []byte
 	doc       []byte
 }
 

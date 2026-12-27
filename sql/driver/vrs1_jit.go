@@ -486,19 +486,6 @@ func (vc *stmtVRS1Cache) compileFilterJIT(p *exprjit.Program) (*exprjit.Compiled
 	return cp, nil
 }
 
-func (r *vrs1Rows) ensureJITHash(capSize int) {
-	if len(r.jitHashKeys) < capSize {
-		r.jitHashKeys = make([]int64, capSize)
-		r.jitHashSums = make([]int64, capSize)
-		r.jitHashCounts = make([]uint64, capSize)
-	} else {
-		r.jitHashKeys = r.jitHashKeys[:capSize]
-		r.jitHashSums = r.jitHashSums[:capSize]
-		r.jitHashCounts = r.jitHashCounts[:capSize]
-		clear(r.jitHashCounts)
-	}
-}
-
 // tryExecVRS1AggJIT executes eligible ungrouped aggregates and single-column
 // int64 GROUP BY SUM/COUNT/AVG queries through internal/exprjit (ARM64 NEON /
 // x86_64 AVX2) directly over cached TableVRS1Index columns.
@@ -1001,28 +988,26 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 	if delta != nil {
 		mask := uint64(hashCap - 1)
 		addEntry := func(key, val int64) bool {
-			for {
-				slot := exprjit.HashMix64(uint64(key)) & mask
-				for range hashCap {
-					if hashCounts[slot] == 0 {
-						hashKeys[slot] = key
-						hashSums[slot] = val
-						hashCounts[slot] = 1
-						return true
-					}
-					if hashKeys[slot] == key {
-						next, ok := vrs1SafeAddI64(hashSums[slot], val)
-						if !ok {
-							return false
-						}
-						hashSums[slot] = next
-						hashCounts[slot]++
-						return true
-					}
-					slot = (slot + 1) & mask
+			slot := exprjit.HashMix64(uint64(key)) & mask
+			for range hashCap {
+				if hashCounts[slot] == 0 {
+					hashKeys[slot] = key
+					hashSums[slot] = val
+					hashCounts[slot] = 1
+					return true
 				}
-				return false
+				if hashKeys[slot] == key {
+					next, ok := vrs1SafeAddI64(hashSums[slot], val)
+					if !ok {
+						return false
+					}
+					hashSums[slot] = next
+					hashCounts[slot]++
+					return true
+				}
+				slot = (slot + 1) & mask
 			}
+			return false
 		}
 		// Add before taking away, so that no group empties while keys that
 		// probed past it are still being looked up.

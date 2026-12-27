@@ -353,7 +353,7 @@ func applyColumnAssignmentsInto(
 		lastMember int
 	}
 	var local [4]materializedAssignment
-	materialized := local[:]
+	var materialized []materializedAssignment
 	if len(assignments) <= len(local) {
 		materialized = local[:len(assignments)]
 	} else {

@@ -117,10 +117,12 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	var procedures ImageProcedures
 	if err == nil {
 		r, path := (&conn{db: d}).procedureRegistry()
-		if err = r.load(path); err == nil && len(r.entries) > 0 {
-			procedures = make(ImageProcedures, len(r.entries))
-			for name, p := range r.entries {
-				procedures[name] = p.spec
+		if err = r.load(path); err == nil {
+			if snap := r.snap.Load(); snap != nil && len(snap.procs) > 0 {
+				procedures = make(ImageProcedures, len(snap.procs))
+				for _, p := range snap.procs {
+					procedures[p.spec.Name] = p.spec
+				}
 			}
 		}
 	}

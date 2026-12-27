@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -44,18 +43,17 @@ type procedureSnap struct {
 	generation uint64
 }
 
-func buildProcedureSnap(entries map[string]*Procedure, generation uint64) *procedureSnap {
-	if len(entries) == 0 {
+func buildProcedureSnap(procs []*Procedure, generation uint64) *procedureSnap {
+	if len(procs) == 0 {
 		return &procedureSnap{generation: generation}
 	}
 	snap := &procedureSnap{
-		procs:      make([]*Procedure, 0, len(entries)),
+		procs:      procs,
 		generation: generation,
 	}
-	snap.index.Reserve(len(entries))
-	for name, proc := range entries {
-		snap.index.PutString(name, uint32(len(snap.procs)))
-		snap.procs = append(snap.procs, proc)
+	snap.index.Reserve(len(procs))
+	for i, proc := range procs {
+		snap.index.PutString(proc.spec.Name, uint32(i))
 	}
 	return snap
 }
@@ -64,7 +62,6 @@ type procedureCatalog struct {
 	generation atomic.Uint64
 	snap       atomic.Pointer[procedureSnap]
 	mu         sync.Mutex
-	entries    map[string]*Procedure
 }
 
 func (r *procedureCatalog) lookup(name string) (*Procedure, uint64, bool) {
@@ -201,10 +198,10 @@ func (p *Procedure) addMutation(src string, order []int) error {
 }
 
 func (r *procedureCatalog) load(path string) error {
-	if r.entries != nil {
+	if r.snap.Load() != nil {
 		return nil
 	}
-	entries := make(map[string]*Procedure)
+	var procs []*Procedure
 	if path != "" {
 		raw, err := os.ReadFile(path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -218,6 +215,7 @@ func (r *procedureCatalog) load(path string) error {
 			if doc.Version != 1 || doc.Procedures == nil {
 				return errors.New("invalid procedure catalog")
 			}
+			procs = make([]*Procedure, 0, len(doc.Procedures))
 			for name, spec := range doc.Procedures {
 				if name != spec.Name {
 					return errors.New("invalid procedure catalog key")
@@ -226,19 +224,18 @@ func (r *procedureCatalog) load(path string) error {
 				if e != nil {
 					return e
 				}
-				entries[name] = p
+				procs = append(procs, p)
 			}
 		}
 	}
-	r.entries = entries
-	r.snap.Store(buildProcedureSnap(entries, r.generation.Load()))
+	r.snap.Store(buildProcedureSnap(procs, r.generation.Load()))
 	return nil
 }
 
-func marshalProcedures(entries map[string]*Procedure) ([]byte, error) {
-	doc := procedureFile{1, make(map[string]sqlfunc.FuncSpec, len(entries))}
-	for name, proc := range entries {
-		doc.Procedures[name] = proc.spec
+func marshalProcedures(procs []*Procedure) ([]byte, error) {
+	doc := procedureFile{1, make(map[string]sqlfunc.FuncSpec, len(procs))}
+	for _, proc := range procs {
+		doc.Procedures[proc.spec.Name] = proc.spec
 	}
 	return json.Marshal(doc)
 }
@@ -271,19 +268,34 @@ func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver
 	if err != nil {
 		return nil, err
 	}
+	cur := r.snap.Load()
 	var old *sqlfunc.FuncSpec
-	if entry := r.entries[name]; entry != nil {
-		old = &entry.spec
+	oldIdx := -1
+	if cur != nil {
+		if idx, ok := cur.index.GetString(name); ok {
+			oldIdx = int(idx)
+			old = &cur.procs[oldIdx].spec
+		}
 	}
 	compiled, changed, err := applyProcedureDDL(tree, name, old)
 	if err != nil || !changed {
 		return driver.RowsAffected(0), err
 	}
-	next := maps.Clone(r.entries)
+	var next []*Procedure
+	if cur != nil {
+		next = make([]*Procedure, 0, len(cur.procs)+1)
+		next = append(next, cur.procs...)
+	}
 	if compiled != nil {
-		next[compiled.spec.Name] = compiled
-	} else {
-		delete(next, name)
+		if oldIdx >= 0 {
+			next[oldIdx] = compiled
+		} else {
+			next = append(next, compiled)
+		}
+	} else if oldIdx >= 0 {
+		last := len(next) - 1
+		next[oldIdx] = next[last]
+		next = next[:last]
 	}
 	if path != "" {
 		data, err := marshalProcedures(next)
@@ -292,13 +304,11 @@ func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver
 		}
 		c.db.advanceLayoutEpochLocked()
 		if err = atomicWriteFile(path, data, c.db.directorySync); err != nil {
-			r.entries = nil
 			r.snap.Store(nil)
 			r.generation.Add(1)
 			return nil, err
 		}
 	}
-	r.entries = next
 	nextGen := r.generation.Load() + 1
 	r.snap.Store(buildProcedureSnap(next, nextGen))
 	r.generation.Store(nextGen)
@@ -335,8 +345,14 @@ func (s *stmt) prepareCall(ctx context.Context) error {
 	if !loaded {
 		r.mu.Lock()
 		err = r.load(path)
-		def = r.entries[name]
-		generation = r.generation.Load()
+		if err == nil {
+			if snap := r.snap.Load(); snap != nil {
+				if idx, ok := snap.index.GetString(name); ok {
+					def = snap.procs[idx]
+				}
+				generation = snap.generation
+			}
+		}
 		r.mu.Unlock()
 		if err != nil {
 			return err

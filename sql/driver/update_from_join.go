@@ -37,9 +37,9 @@ func (c *conn) materializeUpdateFromJoinLocked(
 	var seeds []seedDocument
 	var keys []string
 	var patchBuf [8]jsonObjectPatch
-	patches := patchBuf[:0]
+	var patches []jsonObjectPatch
 	var singleBuf [8]singlePassJSONPatch
-	singlePatches := singleBuf[:0]
+	var singlePatches []singlePassJSONPatch
 	if len(assignments) > len(patchBuf) {
 		patches = make([]jsonObjectPatch, len(assignments))
 		singlePatches = make([]singlePassJSONPatch, len(assignments))

@@ -106,7 +106,6 @@ type copyExportScratch struct {
 	preDict  []copyExportPreDict
 	tmp      []byte
 	unescape []byte
-	nullIdx  []bool
 	rawPos   []int
 	rawVals  [][]byte
 	rawNull  []bool
@@ -926,13 +925,6 @@ func trimTrailingFloatZeros(raw []byte) []byte {
 		return raw[1:]
 	}
 	return raw
-}
-
-// pow10Fast holds exact IEEE-754 float64 powers of 10 for Clinger fast path.
-var pow10Fast = [23]float64{
-	1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9,
-	1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19,
-	1e20, 1e21, 1e22,
 }
 
 // parseFloat64Fast delegates Clinger's exact IEEE-754 decimal fast path to

@@ -4,12 +4,10 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"errors"
-	"fmt"
 
 	sqlstmt "github.com/thesyncim/vibedb/internal/stmt"
 	"github.com/thesyncim/vibedb/query"
 	ast "github.com/thesyncim/vibedb/sql"
-	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // AFTER fires after publication to the transaction overlay. A single
@@ -17,15 +15,6 @@ import (
 type txTriggerImages struct {
 	data []byte
 	ends []int
-}
-
-func (p *txTriggerImages) add(row []byte, limit int) error {
-	if len(row) > limit-len(p.data) {
-		return fmt.Errorf("%w: trigger OLD rows exceed %d bytes: %w", ErrTransactionTooLarge, limit, durable.ErrBatchTooLarge)
-	}
-	p.data = append(p.data, row...)
-	p.ends = append(p.ends, len(p.data))
-	return nil
 }
 
 func (p *txTriggerImages) get(i int) []byte {
@@ -197,42 +186,4 @@ func (c *conn) durableDependencies(deps []physicalDependency) []physicalDependen
 		}
 	}
 	return durable
-}
-
-// fireStatementTriggersAlone fires the statement triggers of a write that
-// selected no rows on a durable table: PostgreSQL fires them for every
-// statement. It runs in the open transaction or in its own.
-func (c *conn) fireStatementTriggersAlone(ctx context.Context, s *stmt, table string, event ast.TriggerEvent) (err error) {
-	if err := rlockContext(ctx, &c.db.mu); err != nil {
-		return err
-	}
-	var meta *tableMeta
-	if t := c.db.tables[table]; t != nil {
-		meta = t.meta
-	}
-	c.db.mu.RUnlock()
-	if !hasStatementTriggers(meta, event) {
-		return nil
-	}
-	if c.tx == nil {
-		tx, err := c.BeginTx(ctx, sqldriver.TxOptions{})
-		if err != nil {
-			return err
-		}
-		if err := c.fireStatementTriggersAlone(ctx, s, table, event); err != nil {
-			return errors.Join(err, tx.Rollback())
-		}
-		return tx.Commit()
-	}
-	triggers := newDMLTriggers(s, meta, event, false)
-	if c.triggerDepth == 0 {
-		if err := c.tx.savepoint(triggerMark); err != nil {
-			return err
-		}
-		defer func() { err = finishTriggerMark(c.tx, err) }()
-	}
-	if err := triggers.fireBefore(ctx); err != nil {
-		return err
-	}
-	return triggers.fireAfter(ctx)
 }

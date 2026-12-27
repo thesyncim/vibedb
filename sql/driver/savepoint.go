@@ -363,17 +363,3 @@ func restoreSavepointTable(state *txTable, mark *savepointTableMark) error {
 	// does not lower high-water accounting.
 	return nil
 }
-
-func cloneTxMutation(src *txMutation) *txMutation {
-	if src == nil {
-		return nil
-	}
-	dst := &txMutation{
-		remove: src.remove, existed: src.existed,
-		conflictRevision: src.conflictRevision,
-	}
-	if len(src.document()) != 0 {
-		dst.bytes = append([]byte(nil), src.document()...)
-	}
-	return dst
-}

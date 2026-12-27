@@ -14,7 +14,6 @@ import (
 
 type (
 	sparseSearchScratchPtr struct{}
-	sparseHitSlice         struct{}
 	sparseQueryVec         struct{}
 	sparseFilterEval       struct{}
 )

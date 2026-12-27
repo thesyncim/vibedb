@@ -616,7 +616,6 @@ type FileRBACStore struct {
 	dataPath string
 	lockPath string
 	dir      string
-	mu       sync.Mutex
 }
 
 // NewFileRBACStore opens or prepares a durable CAS RBAC store at path.

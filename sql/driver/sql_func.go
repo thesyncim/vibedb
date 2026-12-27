@@ -21,7 +21,6 @@ type sqlFuncScratch struct {
 	eval    *sqlfunc.EvalScratch
 	sfArgs  [8]sqlfunc.Value
 	sfSlice []sqlfunc.Value
-	extArgs [8]ext.Arg
 	extBuf  []byte
 }
 
