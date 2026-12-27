@@ -180,7 +180,7 @@ func TestSOTAWirePipelineRejectsMalformedTerminateWithoutHanging(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- HandlePipelinedOrVBP(c2, SOTAWireModePGv3, SOTAWireConfig{
+		errCh <- servePGv3PipelineLoop(c2, SOTAWireConfig{
 			PipelineExec: &mockPipelineExecutor{},
 			ReadTimeout:  500 * time.Millisecond,
 		})

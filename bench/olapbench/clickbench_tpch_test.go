@@ -362,7 +362,7 @@ func TestOLAPSuiteTPCHAndClickBenchParity(t *testing.T) {
 		if res.Checksum != wantTPCH[res.Name] {
 			t.Fatalf("%s checksum mismatch: got=%#x want=%#x", res.Name, res.Checksum, wantTPCH[res.Name])
 		}
-		t.Logf("%s PASS rows=%d checksum=%#016x leaves_scan=%d leaves_prune=%d", res.Name, res.Rows, res.Checksum, res.LeavesScan, res.LeavesPrune)
+		t.Logf("%s PASS rows=%d checksum=%#016x bwv1_bytes=%d", res.Name, res.Rows, res.Checksum, res.BytesRead)
 	}
 
 	wantHits := refHitsChecksums(hits)
@@ -373,7 +373,7 @@ func TestOLAPSuiteTPCHAndClickBenchParity(t *testing.T) {
 		if res.Checksum != wantHits[res.Name] {
 			t.Fatalf("%s checksum mismatch: got=%#x want=%#x", res.Name, res.Checksum, wantHits[res.Name])
 		}
-		t.Logf("%s PASS rows=%d checksum=%#016x leaves_scan=%d leaves_prune=%d", res.Name, res.Rows, res.Checksum, res.LeavesScan, res.LeavesPrune)
+		t.Logf("%s PASS rows=%d checksum=%#016x bwv1_bytes=%d", res.Name, res.Rows, res.Checksum, res.BytesRead)
 	}
 	checkHits(runner.RunHitsQ0(hits), nil)
 	q1, e := runner.RunHitsQ1(hits)
@@ -393,12 +393,6 @@ func TestOLAPSuiteTPCHAndClickBenchParity(t *testing.T) {
 	q23, e := runner.RunHitsQ23(hits)
 	checkHits(q23, e)
 	checkHits(runner.RunHitsQ29(hits), nil)
-
-	// Compression ratio sanity check (VPT2 < raw).
-	t.Logf("TPCH VPT2 footprint: %d B (%.2f B/lineitem, raw=%d B, %.2fx)",
-		tpch.DiskBytes, tpch.DiskBytesPerRow(), tpch.RawBytes, float64(tpch.RawBytes)/float64(tpch.DiskBytes))
-	t.Logf("Hits VPT2 footprint: %d B (%.2f B/row, raw=%d B, %.2fx)",
-		hits.DiskBytes, hits.DiskBytesPerRow(), hits.RawBytes, float64(hits.RawBytes)/float64(hits.DiskBytes))
 
 	// Optional duckdb CLI hook (graceful skip when absent).
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -461,7 +455,6 @@ func BenchmarkOLAPTPCH(b *testing.B) {
 		b.Fatal(err)
 	}
 	runner := NewOLAPRunner(0)
-	diskBPR := ds.DiskBytesPerRow()
 	nRows := float64(ds.LineRows())
 
 	run := func(name string, fn func(*TPCHDataSet) (QueryResult, error)) {
@@ -477,7 +470,6 @@ func BenchmarkOLAPTPCH(b *testing.B) {
 			}
 			el := b.Elapsed().Seconds()
 			b.ReportMetric(float64(b.N)*nRows/el, "rows/s")
-			b.ReportMetric(diskBPR, "disk_B/row")
 		})
 	}
 	run("Q1", runner.RunTPCHQ1)
@@ -495,7 +487,6 @@ func BenchmarkOLAPClickBench(b *testing.B) {
 		b.Fatal(err)
 	}
 	runner := NewOLAPRunner(0)
-	diskBPR := ds.DiskBytesPerRow()
 	nRows := float64(ds.Rows())
 
 	run := func(name string, fn func(*HitsDataSet) (QueryResult, error)) {
@@ -511,7 +502,6 @@ func BenchmarkOLAPClickBench(b *testing.B) {
 			}
 			el := b.Elapsed().Seconds()
 			b.ReportMetric(float64(b.N)*nRows/el, "rows/s")
-			b.ReportMetric(diskBPR, "disk_B/row")
 		})
 	}
 	run("Q0", func(d *HitsDataSet) (QueryResult, error) { return runner.RunHitsQ0(d), nil })

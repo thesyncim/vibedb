@@ -21,13 +21,11 @@ import (
 
 // QueryResult holds a deterministic result checksum and row count for one query.
 type QueryResult struct {
-	Name        string
-	Rows        int
-	Checksum    uint64
-	LeavesScan  int
-	LeavesPrune int
-	BytesRead   uint64
-	Summary     string
+	Name      string
+	Rows      int
+	Checksum  uint64
+	BytesRead uint64 // BWV1 bank bytes read after zone-map pruning
+	Summary   string
 }
 
 // TPCHConfig controls deterministic TPC-H dataset generation.
@@ -74,76 +72,18 @@ func DefaultHitsBenchConfig() HitsConfig {
 	return HitsConfig{Rows: 262144, Seed: 20260202}
 }
 
-// Column indices inside the VPT2 tables.
-const (
-	tpchCustColPK = iota
-	tpchCustColSeg
-	tpchCustColNation
-	tpchCustColName
-)
-
-const (
-	tpchOrdColPK = iota
-	tpchOrdColCustKey
-	tpchOrdColOrderDate
-	tpchOrdColShipPrio
-	tpchOrdColTotalPrice
-)
-
-const (
-	tpchLineColPK = iota
-	tpchLineColOrderKey
-	tpchLineColPartKey
-	tpchLineColSuppKey
-	tpchLineColQty
-	tpchLineColExtPriceCents
-	tpchLineColExtPriceF64
-	tpchLineColDiscPct
-	tpchLineColTaxPct
-	tpchLineColShipDate
-	tpchLineColRetStatus
-	tpchLineColNation
-	tpchLineColColorMatch
-	tpchLineColSupplyCostCents
-	tpchLineColComment
-)
-
-const (
-	hitsColPK = iota
-	hitsColAdvEngine
-	hitsColResWidth
-	hitsColEventTime
-	hitsColEventDate
-	hitsColUserID
-	hitsColCounterID
-	hitsColIsRefresh
-	hitsColDontCount
-	hitsColIsLink
-	hitsColIsDownload
-	hitsColRegionID
-	hitsColPhraseCode
-	hitsColTitleGoogle
-	hitsColRespTimeF64
-	hitsColPhrase
-	hitsColURL
-	hitsColTitle
-)
-
-// TPCHDataSet stores TPC-H customer/orders/lineitem in live VPT2 multi-leaf
-// columnar tables (with VLI2 PGM-Index, inline BWV1, ALP1 float64, shared FSST),
-// standalone BWV1/ALP1 side columns, and flat typed arrays for VecVM/HyperExec.
+// TPCHDataSet holds typed customer, order and lineitem columns for the query
+// runners, with standalone BWV1 and ALP1 encodings for scans and round trips.
 type TPCHDataSet struct {
 	Cfg TPCHConfig
 
-	// Customer columns + VPT2 table.
-	CustTable  *storeio.VPK2Table
+	// Customer columns.
 	CustKey    []int64
 	CustSeg    []uint32 // 0=AUTO, 1=BUILDING, 2=FURNITURE, 3=HOUSEHOLD, 4=MACHINERY
 	CustNation []int64
 	CustName   [][]byte
 
-	// Orders columns + VPT2 table.
-	OrdTable      *storeio.VPK2Table
+	// Orders columns.
 	OrdKey        []int64
 	OrdCustKey    []int64
 	OrdDate       []int64 // YYYYMMDD
@@ -153,8 +93,7 @@ type TPCHDataSet struct {
 	OrdDateBWV1   storeio.BWV1Column
 	ordDateBWVRaw []byte
 
-	// LineItem columns + VPT2 table + BWV1 + ALP1.
-	LineTable          *storeio.VPK2Table
+	// LineItem columns + BWV1 + ALP1.
 	LinePK             []int64
 	LineOrderKey       []int64
 	LinePartKey        []int64
@@ -173,30 +112,15 @@ type TPCHDataSet struct {
 	LineShipDateBWV1   storeio.BWV1Column
 	lineShipDateBWVRaw []byte
 	LineExtPriceALPRaw []byte
-
-	// Reusable scratch/engine arenas (0 allocs warm on VecVM/HyperExec paths).
-	RawBytes  int64
-	DiskBytes int64
-}
-
-// DiskBytesPerRow returns the total VPT2 serialized bytes per lineitem row.
-func (d *TPCHDataSet) DiskBytesPerRow() float64 {
-	if len(d.LinePK) == 0 {
-		return 0
-	}
-	return float64(d.DiskBytes) / float64(len(d.LinePK))
 }
 
 // LineRows returns the number of generated lineitem rows.
 func (d *TPCHDataSet) LineRows() int { return len(d.LinePK) }
 
-// HitsDataSet stores ClickBench hits in a live VPT2 multi-leaf columnar table
-// (inline BWV1, ALP1 float64, shared FSST), standalone BWV1/ALP1 columns, and
-// flat typed columns for VecVM/HyperExec.
+// HitsDataSet holds typed ClickBench columns and their BWV1 and ALP1 encodings.
 type HitsDataSet struct {
 	Cfg HitsConfig
 
-	Table            *storeio.VPK2Table
 	PK               []int64
 	AdvEngineID      []int64
 	AdvEngineU32     []uint32
@@ -221,17 +145,7 @@ type HitsDataSet struct {
 	EventDateBWV1    storeio.BWV1Column
 	eventDateBWVRaw  []byte
 	RespTimeALPRaw   []byte
-	RawBytes         int64
-	DiskBytes        int64
 	GoogleFilterVals []int64 // 1 if SearchPhraseCode != 0 && TitleHasGoogle == 1
-}
-
-// DiskBytesPerRow returns the serialized VPT2 footprint in bytes per row.
-func (d *HitsDataSet) DiskBytesPerRow() float64 {
-	if len(d.PK) == 0 {
-		return 0
-	}
-	return float64(d.DiskBytes) / float64(len(d.PK))
 }
 
 // Rows returns the number of generated hits rows.
@@ -288,8 +202,7 @@ func ymdFromDayOffset(baseYear int, dayOffset int) int64 {
 	return int64(t.Year()*10000 + int(t.Month())*100 + t.Day())
 }
 
-// GenerateTPCH builds a deterministic TPC-H dataset backed by live VPT2, BWV1,
-// and ALP1 columnar storage.
+// GenerateTPCH builds a deterministic TPC-H dataset.
 func GenerateTPCH(cfg TPCHConfig) (*TPCHDataSet, error) {
 	if cfg.Customers <= 0 || cfg.Orders <= 0 {
 		return nil, fmt.Errorf("olapbench: invalid TPCH config %+v", cfg)
@@ -306,31 +219,12 @@ func GenerateTPCH(cfg TPCHConfig) (*TPCHDataSet, error) {
 	ds.CustSeg = make([]uint32, nc)
 	ds.CustNation = make([]int64, nc)
 	ds.CustName = make([][]byte, nc)
-	custSegI64 := make([]int64, nc)
 	for i := range nc {
 		ds.CustKey[i] = int64(i + 1)
 		seg := uint32(rng.IntN(len(tpchSegments)))
 		ds.CustSeg[i] = seg
-		custSegI64[i] = int64(seg)
 		ds.CustNation[i] = int64(rng.IntN(25))
 		ds.CustName[i] = fmt.Appendf(nil, "Customer#%09d", i+1)
-		ds.RawBytes += 24 + int64(len(ds.CustName[i]))
-	}
-	custSchema := storeio.VPK1Schema{Cols: []storeio.VPK1ColSchema{
-		{Name: "c_custkey", Kind: storeio.VPK1Int64},
-		{Name: "c_mktsegment", Kind: storeio.VPK1Int64},
-		{Name: "c_nationkey", Kind: storeio.VPK1Int64},
-		{Name: "c_name", Kind: storeio.VPK1String},
-	}}
-	var err error
-	ds.CustTable, err = storeio.BuildVPK2Table(custSchema, []storeio.VPK1ColumnInput{
-		{Ints: ds.CustKey},
-		{Ints: custSegI64},
-		{Ints: ds.CustNation},
-		{Strings: ds.CustName},
-	}, storeio.VPK2TableOptions{LeafRows: 1024, PreferBWV1: true, TrainDict: true, DictCol: tpchCustColName})
-	if err != nil {
-		return nil, fmt.Errorf("build customer VPT2: %w", err)
 	}
 
 	// --- Orders ---
@@ -350,8 +244,8 @@ func GenerateTPCH(cfg TPCHConfig) (*TPCHDataSet, error) {
 		cents := int64(10000 + rng.IntN(25000000))
 		ds.OrdTotalCents[i] = cents
 		ds.OrdTotalPrice[i] = float64(cents) / 100.0
-		ds.RawBytes += 40
 	}
+	var err error
 	ds.ordDateBWVRaw, err = storeio.EncodeBWV1Int64(nil, ds.OrdDate)
 	if err != nil {
 		return nil, err
@@ -359,23 +253,6 @@ func GenerateTPCH(cfg TPCHConfig) (*TPCHDataSet, error) {
 	ds.OrdDateBWV1, err = storeio.OpenBWV1View(ds.ordDateBWVRaw)
 	if err != nil {
 		return nil, err
-	}
-	ordSchema := storeio.VPK1Schema{Cols: []storeio.VPK1ColSchema{
-		{Name: "o_orderkey", Kind: storeio.VPK1Int64},
-		{Name: "o_custkey", Kind: storeio.VPK1Int64},
-		{Name: "o_orderdate", Kind: storeio.VPK1Int64},
-		{Name: "o_shippriority", Kind: storeio.VPK1Int64},
-		{Name: "o_totalprice", Kind: storeio.VPK1Float64},
-	}}
-	ds.OrdTable, err = storeio.BuildVPK2Table(ordSchema, []storeio.VPK1ColumnInput{
-		{Ints: ds.OrdKey},
-		{Ints: ds.OrdCustKey},
-		{Ints: ds.OrdDate},
-		{Ints: ds.OrdShipPrio},
-		{Floats: ds.OrdTotalPrice},
-	}, storeio.VPK2TableOptions{LeafRows: 1024, PreferBWV1: true})
-	if err != nil {
-		return nil, fmt.Errorf("build orders VPT2: %w", err)
 	}
 
 	// --- LineItem (avg 3 rows per order -> deterministic 1..5) ---
@@ -395,7 +272,6 @@ func GenerateTPCH(cfg TPCHConfig) (*TPCHDataSet, error) {
 	ds.LineColorMatch = make([]int64, 0, estLines)
 	ds.LineSupplyCostCent = make([]int64, 0, estLines)
 	ds.LineComment = make([][]byte, 0, estLines)
-	retStatusI64 := make([]int64, 0, estLines)
 
 	var pk int64
 	for oi := range no {
@@ -435,12 +311,10 @@ func GenerateTPCH(cfg TPCHConfig) (*TPCHDataSet, error) {
 			ds.LineTaxPct = append(ds.LineTaxPct, tax)
 			ds.LineShipDate = append(ds.LineShipDate, shipDate)
 			ds.LineRetStatus = append(ds.LineRetStatus, rs)
-			retStatusI64 = append(retStatusI64, int64(rs))
 			ds.LineNation = append(ds.LineNation, nat)
 			ds.LineColorMatch = append(ds.LineColorMatch, color)
 			ds.LineSupplyCostCent = append(ds.LineSupplyCostCent, supCost)
 			ds.LineComment = append(ds.LineComment, cmt)
-			ds.RawBytes += 14*8 + int64(len(cmt))
 		}
 	}
 
@@ -454,51 +328,10 @@ func GenerateTPCH(cfg TPCHConfig) (*TPCHDataSet, error) {
 	}
 	var alpSc storeio.ALPScratch
 	ds.LineExtPriceALPRaw, _ = storeio.EncodeALPFloat64Into(nil, ds.LineExtPriceF64, true, &alpSc)
-
-	lineSchema := storeio.VPK1Schema{Cols: []storeio.VPK1ColSchema{
-		{Name: "l_pk", Kind: storeio.VPK1Int64},
-		{Name: "l_orderkey", Kind: storeio.VPK1Int64},
-		{Name: "l_partkey", Kind: storeio.VPK1Int64},
-		{Name: "l_suppkey", Kind: storeio.VPK1Int64},
-		{Name: "l_quantity", Kind: storeio.VPK1Int64},
-		{Name: "l_extprice_cents", Kind: storeio.VPK1Int64},
-		{Name: "l_extprice_f64", Kind: storeio.VPK1Float64},
-		{Name: "l_discount_pct", Kind: storeio.VPK1Int64},
-		{Name: "l_tax_pct", Kind: storeio.VPK1Int64},
-		{Name: "l_shipdate", Kind: storeio.VPK1Int64},
-		{Name: "l_ret_status", Kind: storeio.VPK1Int64},
-		{Name: "l_nationkey", Kind: storeio.VPK1Int64},
-		{Name: "l_color_match", Kind: storeio.VPK1Int64},
-		{Name: "l_supplycost", Kind: storeio.VPK1Int64},
-		{Name: "l_comment", Kind: storeio.VPK1String},
-	}}
-	ds.LineTable, err = storeio.BuildVPK2Table(lineSchema, []storeio.VPK1ColumnInput{
-		{Ints: ds.LinePK},
-		{Ints: ds.LineOrderKey},
-		{Ints: ds.LinePartKey},
-		{Ints: ds.LineSuppKey},
-		{Ints: ds.LineQty},
-		{Ints: ds.LineExtPriceCents},
-		{Floats: ds.LineExtPriceF64},
-		{Ints: ds.LineDiscPct},
-		{Ints: ds.LineTaxPct},
-		{Ints: ds.LineShipDate},
-		{Ints: retStatusI64},
-		{Ints: ds.LineNation},
-		{Ints: ds.LineColorMatch},
-		{Ints: ds.LineSupplyCostCent},
-		{Strings: ds.LineComment},
-	}, storeio.VPK2TableOptions{LeafRows: 1024, PreferBWV1: true, TrainDict: true, DictCol: tpchLineColComment})
-	if err != nil {
-		return nil, fmt.Errorf("build lineitem VPT2: %w", err)
-	}
-
-	ds.DiskBytes = int64(ds.CustTable.View().ByteSize() + ds.OrdTable.View().ByteSize() + ds.LineTable.View().ByteSize())
 	return ds, nil
 }
 
-// GenerateHits builds a deterministic ClickBench hits dataset backed by live
-// VPT2, BWV1, and ALP1 columnar storage.
+// GenerateHits builds a deterministic ClickBench dataset.
 func GenerateHits(cfg HitsConfig) (*HitsDataSet, error) {
 	if cfg.Rows <= 0 {
 		return nil, fmt.Errorf("olapbench: invalid Hits config %+v", cfg)
@@ -528,7 +361,6 @@ func GenerateHits(cfg HitsConfig) (*HitsDataSet, error) {
 		Title:            make([][]byte, n),
 		GoogleFilterVals: make([]int64, n),
 	}
-	phraseCodeI64 := make([]int64, n)
 	baseEpoch := int64(1372636800) // 2013-07-01 00:00:00 UTC
 
 	// Pre-build a small pool of URL strings to mimic realistic ClickBench cardinality.
@@ -580,7 +412,6 @@ func GenerateHits(cfg HitsConfig) (*HitsDataSet, error) {
 			pc = uint32(1 + rng.IntN(len(hitsPhrases)-1))
 		}
 		ds.PhraseCode[i] = pc
-		phraseCodeI64[i] = int64(pc)
 		ds.Phrase[i] = hitsPhrases[pc]
 		ti := rng.IntN(len(hitsTitles))
 		ds.Title[i] = hitsTitles[ti]
@@ -592,7 +423,6 @@ func GenerateHits(cfg HitsConfig) (*HitsDataSet, error) {
 		}
 		ds.URL[i] = urlPool[rng.IntN(urlPoolSize)]
 		ds.RespTimeF64[i] = float64(5+rng.IntN(5000)) / 100.0
-		ds.RawBytes += 15*8 + int64(len(ds.Phrase[i])+len(ds.URL[i])+len(ds.Title[i]))
 	}
 
 	var err error
@@ -614,51 +444,6 @@ func GenerateHits(cfg HitsConfig) (*HitsDataSet, error) {
 	}
 	var alpSc storeio.ALPScratch
 	ds.RespTimeALPRaw, _ = storeio.EncodeALPFloat64Into(nil, ds.RespTimeF64, true, &alpSc)
-
-	schema := storeio.VPK1Schema{Cols: []storeio.VPK1ColSchema{
-		{Name: "h_pk", Kind: storeio.VPK1Int64},
-		{Name: "AdvEngineID", Kind: storeio.VPK1Int64},
-		{Name: "ResolutionWidth", Kind: storeio.VPK1Int64},
-		{Name: "EventTime", Kind: storeio.VPK1Int64},
-		{Name: "EventDate", Kind: storeio.VPK1Int64},
-		{Name: "UserID", Kind: storeio.VPK1Int64},
-		{Name: "CounterID", Kind: storeio.VPK1Int64},
-		{Name: "IsRefresh", Kind: storeio.VPK1Int64},
-		{Name: "DontCountHits", Kind: storeio.VPK1Int64},
-		{Name: "IsLink", Kind: storeio.VPK1Int64},
-		{Name: "IsDownload", Kind: storeio.VPK1Int64},
-		{Name: "RegionID", Kind: storeio.VPK1Int64},
-		{Name: "SearchPhraseCode", Kind: storeio.VPK1Int64},
-		{Name: "TitleHasGoogle", Kind: storeio.VPK1Int64},
-		{Name: "RespTimeF64", Kind: storeio.VPK1Float64},
-		{Name: "SearchPhrase", Kind: storeio.VPK1String},
-		{Name: "URL", Kind: storeio.VPK1String},
-		{Name: "Title", Kind: storeio.VPK1String},
-	}}
-	ds.Table, err = storeio.BuildVPK2Table(schema, []storeio.VPK1ColumnInput{
-		{Ints: ds.PK},
-		{Ints: ds.AdvEngineID},
-		{Ints: ds.ResWidth},
-		{Ints: ds.EventTime},
-		{Ints: ds.EventDate},
-		{Ints: ds.UserID},
-		{Ints: ds.CounterID},
-		{Ints: ds.IsRefresh},
-		{Ints: ds.DontCountHits},
-		{Ints: ds.IsLink},
-		{Ints: ds.IsDownload},
-		{Ints: ds.RegionID},
-		{Ints: phraseCodeI64},
-		{Ints: ds.TitleHasGoogle},
-		{Floats: ds.RespTimeF64},
-		{Strings: ds.Phrase},
-		{Strings: ds.URL},
-		{Strings: ds.Title},
-	}, storeio.VPK2TableOptions{LeafRows: 1024, PreferBWV1: true, TrainDict: true, DictCol: hitsColURL})
-	if err != nil {
-		return nil, fmt.Errorf("build hits VPT2: %w", err)
-	}
-	ds.DiskBytes = int64(ds.Table.View().ByteSize())
 	return ds, nil
 }
 
@@ -718,13 +503,10 @@ func ensureOnes(r *OLAPRunner, n int) []int64 {
 // TPC-H Live SOTA Stack Execution (Q1, Q3, Q6, Q9, Q18)
 // ============================================================================
 
-// RunTPCHQ1: Pricing Summary Report over VPT2+BWV1+FusedVecVM.
+// RunTPCHQ1 computes the pricing summary and checks the ship date filter.
 func (r *OLAPRunner) RunTPCHQ1(ds *TPCHDataSet) (QueryResult, error) {
 	const shipCutoff = int64(19980902)
-	_, _, ls, lp, ok := ds.LineTable.View().ScanBWV1Count(tpchLineColShipDate, storeio.BWV1OpLE, 0, shipCutoff)
-	if !ok {
-		ls, lp = 0, 0
-	}
+	bwvCnt, bytesRead := ds.LineShipDateBWV1.CountInt64(storeio.BWV1OpLE, shipCutoff, 0)
 	// Exact fused per-group accumulation over 6 (returnflag, linestatus) codes.
 	var cnt, sumQty, sumBase, sumDiscPrice, sumCharge, sumDisc [6]int64
 	n := len(ds.LinePK)
@@ -763,6 +545,9 @@ func (r *OLAPRunner) RunTPCHQ1(ds *TPCHDataSet) (QueryResult, error) {
 		totalCnt += cnt[g]
 		totalQty += sumQty[g]
 	}
+	if int64(bwvCnt) != totalCnt {
+		return QueryResult{}, fmt.Errorf("TPCH-Q1 BWV1 count %d, want %d", bwvCnt, totalCnt)
+	}
 	if uint64(totalCnt) != jitCnt || totalQty != jitQty {
 		return QueryResult{}, fmt.Errorf("TPCH-Q1 JIT mismatch: got=(%d,%d) jit=(%d,%d)", totalCnt, totalQty, jitCnt, jitQty)
 	}
@@ -782,7 +567,7 @@ func (r *OLAPRunner) RunTPCHQ1(ds *TPCHDataSet) (QueryResult, error) {
 		h = fnvMixU64(h, uint64(sumCharge[g]))
 		h = fnvMixU64(h, uint64(sumDisc[g]))
 	}
-	return QueryResult{Name: "TPCH-Q1", Rows: groups, Checksum: h, LeavesScan: ls, LeavesPrune: lp}, nil
+	return QueryResult{Name: "TPCH-Q1", Rows: groups, Checksum: h, BytesRead: uint64(bytesRead)}, nil
 }
 
 // RunTPCHQ3: Shipping Priority using HyperExecJoin + HyperExecAgg.
@@ -888,17 +673,14 @@ func (r *OLAPRunner) RunTPCHQ3(ds *TPCHDataSet) (QueryResult, error) {
 	return QueryResult{Name: "TPCH-Q3", Rows: len(top), Checksum: h}, nil
 }
 
-// RunTPCHQ6: Forecasting Revenue Change over VPT2+BWV1 + verified native JIT
-// with static zone-map partial evaluation skip guard.
+// RunTPCHQ6 checks the BWV1 ship date filter before evaluating revenue.
 func (r *OLAPRunner) RunTPCHQ6(ds *TPCHDataSet) (QueryResult, error) {
 	const (
 		loDate = int64(19940101)
 		hiDate = int64(19941231)
 	)
-	bwvCnt, _, ls, lp, ok := ds.LineTable.View().ScanBWV1Count(tpchLineColShipDate, storeio.BWV1OpBetween, loDate, hiDate)
-	if !ok {
-		ls, lp = 0, 0
-	} else if bwvCnt == 0 && r.JIT != nil {
+	bwvCnt, bytesRead := ds.LineShipDateBWV1.CountInt64(storeio.BWV1OpBetween, loDate, hiDate)
+	if bwvCnt == 0 && r.JIT != nil {
 		// BWV1 proved zero matching shipDates; verify statically via exprjit
 		// partial evaluation with disjoint range and return immediately.
 		var optBuf [16]exprjit.Node
@@ -909,7 +691,7 @@ func (r *OLAPRunner) RunTPCHQ6(ds *TPCHDataSet) (QueryResult, error) {
 			{Min: 0, Max: 1 << 40},
 		}, optBuf[:0]); st == exprjit.BlockSkip {
 			h := fnvMixU64(fnvMixU64(fnvInit(), 0), 0)
-			return QueryResult{Name: "TPCH-Q6", Rows: 1, Checksum: h, LeavesScan: ls, LeavesPrune: lp}, nil
+			return QueryResult{Name: "TPCH-Q6", Rows: 1, Checksum: h, BytesRead: uint64(bytesRead)}, nil
 		}
 	}
 	cnt, rev, err := r.JIT.EvalTPCHQ6(ds.LineShipDate, ds.LineDiscPct, ds.LineQty, ds.LineExtPriceCents)
@@ -917,7 +699,7 @@ func (r *OLAPRunner) RunTPCHQ6(ds *TPCHDataSet) (QueryResult, error) {
 		return QueryResult{}, err
 	}
 	h := fnvMixU64(fnvMixU64(fnvInit(), cnt), uint64(rev))
-	return QueryResult{Name: "TPCH-Q6", Rows: 1, Checksum: h, LeavesScan: ls, LeavesPrune: lp}, nil
+	return QueryResult{Name: "TPCH-Q6", Rows: 1, Checksum: h, BytesRead: uint64(bytesRead)}, nil
 }
 
 // RunTPCHQ9: Product Type Profit Measure using HyperExecJoin + HyperExecAgg.
@@ -1022,23 +804,23 @@ func (r *OLAPRunner) RunTPCHQ18(ds *TPCHDataSet) (QueryResult, error) {
 // ClickBench Live SOTA Stack Execution (Q0,Q1,Q2,Q3,Q4,Q6,Q7,Q8,Q18,Q23,Q29)
 // ============================================================================
 
-// RunHitsQ0: SELECT COUNT(*) FROM hits (O(1) VPT2 metadata).
+// RunHitsQ0 reads the row count from BWV1 metadata.
 func (r *OLAPRunner) RunHitsQ0(ds *HitsDataSet) QueryResult {
-	cnt := ds.Table.View().Rows()
+	cnt := uint64(ds.AdvEngineBWV1.Count())
 	return QueryResult{Name: "CB-Q0", Rows: 1, Checksum: fnvMixU64(fnvInit(), cnt)}
 }
 
 // RunHitsQ1: SELECT COUNT(*) FROM hits WHERE AdvEngineID <> 0 (verified native JIT + BWV1).
 func (r *OLAPRunner) RunHitsQ1(ds *HitsDataSet) (QueryResult, error) {
-	_, bytesRead, ls, lp, ok := ds.Table.View().ScanBWV1Count(hitsColAdvEngine, storeio.BWV1OpGT, 0, 0)
-	if !ok {
-		ls, lp = 0, 0
-	}
+	bwvCnt, bytesRead := ds.AdvEngineBWV1.CountInt64(storeio.BWV1OpGT, 0, 0)
 	cnt, err := r.JIT.EvalHitsQ1(ds.AdvEngineID)
 	if err != nil {
 		return QueryResult{}, err
 	}
-	return QueryResult{Name: "CB-Q1", Rows: 1, Checksum: fnvMixU64(fnvInit(), cnt), LeavesScan: ls, LeavesPrune: lp, BytesRead: bytesRead}, nil
+	if uint64(bwvCnt) != cnt {
+		return QueryResult{}, fmt.Errorf("CB-Q1 BWV1 count %d, JIT count %d", bwvCnt, cnt)
+	}
+	return QueryResult{Name: "CB-Q1", Rows: 1, Checksum: fnvMixU64(fnvInit(), cnt), BytesRead: uint64(bytesRead)}, nil
 }
 
 // RunHitsQ2: SELECT SUM(AdvEngineID), COUNT(*), AVG(ResolutionWidth) FROM hits (verified native JIT).
@@ -1230,19 +1012,16 @@ func (r *OLAPRunner) RunHitsQ23(ds *HitsDataSet) (QueryResult, error) {
 	return QueryResult{Name: "CB-Q23", Rows: len(r.TopKOut), Checksum: h}, nil
 }
 
-// RunHitsQ29: SELECT SUM(ResolutionWidth) FROM hits WHERE CounterID=62 AND EventDate BETWEEN 20130701 AND 20130715 AND IsRefresh=0 (VPT2+BWV1 + verified native JIT).
+// RunHitsQ29: SELECT SUM(ResolutionWidth) FROM hits WHERE CounterID=62 AND EventDate BETWEEN 20130701 AND 20130715 AND IsRefresh=0 (BWV1 + verified native JIT).
 func (r *OLAPRunner) RunHitsQ29(ds *HitsDataSet) QueryResult {
 	const (
 		loDate = int64(20130701)
 		hiDate = int64(20130715)
 	)
-	_, bytesRead, ls, lp, ok := ds.Table.View().ScanBWV1Count(hitsColEventDate, storeio.BWV1OpBetween, loDate, hiDate)
-	if !ok {
-		ls, lp = 0, 0
-	}
+	_, bytesRead := ds.EventDateBWV1.CountInt64(storeio.BWV1OpBetween, loDate, hiDate)
 	cnt, sum, _ := r.JIT.EvalHitsQ29(ds.CounterID, ds.EventDate, ds.IsRefresh, ds.ResWidth)
 	h := fnvMixU64(fnvMixU64(fnvInit(), cnt), uint64(sum))
-	return QueryResult{Name: "CB-Q29", Rows: 1, Checksum: h, LeavesScan: ls, LeavesPrune: lp, BytesRead: bytesRead}
+	return QueryResult{Name: "CB-Q29", Rows: 1, Checksum: h, BytesRead: uint64(bytesRead)}
 }
 
 // CompareDuckDB runs an optional SQL query comparison via the duckdb CLI.

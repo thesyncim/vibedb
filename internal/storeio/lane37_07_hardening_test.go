@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 	"math"
 	"math/rand"
 	"testing"
@@ -81,95 +80,6 @@ func TestBWV1BetweenAcrossElidedPrefix(t *testing.T) {
 			dst, _ = col.FilterUint64Into(dst[:0], BWV1OpBetween, tc.lo, tc.hi)
 			if len(dst) != want {
 				t.Fatalf("FilterUint64Into len = %d, want %d", len(dst), want)
-			}
-		})
-	}
-}
-
-func TestVPK1FilterSumInt64OverflowBounds(t *testing.T) {
-	schema := VPK1Schema{
-		Cols: []VPK1ColSchema{
-			{Name: "k", Kind: VPK1Int64},
-			{Name: "v", Kind: VPK1Int64},
-		},
-	}
-	keys := make([]int64, 32)
-	vals := make([]int64, 32)
-	for i := range keys {
-		keys[i] = math.MinInt64 + int64(i)
-		vals[i] = 1000 + int64(i)
-	}
-	var sc VPK1EncodeScratch
-	raw, err := EncodeVPK1Into(nil, schema, false, []VPK1ColumnInput{
-		{Ints: keys},
-		{Ints: vals},
-	}, &sc)
-	if err != nil {
-		t.Fatalf("EncodeVPK1Into: %v", err)
-	}
-	var view VPK1View
-	if err := OpenVPK1Into(raw, schema.Hash(), &view); err != nil {
-		t.Fatalf("OpenVPK1Into: %v", err)
-	}
-	lo := int64(math.MinInt64) + 10
-	hi := int64(math.MaxInt64)
-	gotCnt, gotSum := view.FilterSumInt64(0, lo, hi, 1)
-	var wantCnt, wantSum int64
-	for i := range keys {
-		if keys[i] >= lo && keys[i] <= hi {
-			wantCnt++
-			wantSum += vals[i]
-		}
-	}
-	if gotCnt != wantCnt || gotSum != wantSum {
-		t.Fatalf("FilterSumInt64 = (%d, %d), want (%d, %d)", gotCnt, gotSum, wantCnt, wantSum)
-	}
-}
-
-func TestVPK1OpenFailClosedForged(t *testing.T) {
-	raw, schema, _, _ := buildVPK1Fixture(t, 128, true)
-	reseal := func(b []byte) []byte {
-		out := append([]byte(nil), b...)
-		pl := int(binary.LittleEndian.Uint32(out[24:28]))
-		crc := crc32.Checksum(out[:vpk1HeaderLen+pl], vpk1CRCTable)
-		binary.LittleEndian.PutUint32(out[vpk1HeaderLen+pl:], crc)
-		return out
-	}
-	cases := []struct {
-		name   string
-		mutate func([]byte)
-	}{
-		{"reserved_hflag", func(b []byte) { b[5] |= 1 << 7 }},
-		{"reserved_col_flag", func(b []byte) { b[vpk1HeaderLen+2] |= 1 << 7 }},
-		{"min_gt_max", func(b []byte) {
-			off := int(binary.LittleEndian.Uint32(b[vpk1HeaderLen+4 : vpk1HeaderLen+8]))
-			binary.LittleEndian.PutUint64(b[vpk1HeaderLen+off:], 999999)
-			binary.LittleEndian.PutUint64(b[vpk1HeaderLen+off+8:], 1)
-		}},
-		{"all_valid_wrong_nonnull", func(b []byte) {
-			binary.LittleEndian.PutUint32(b[vpk1HeaderLen+12:vpk1HeaderLen+16], 100)
-		}},
-		{"bad_anchor_row", func(b []byte) {
-			pl := int(binary.LittleEndian.Uint32(b[24:28]))
-			anchorCount := int(binary.LittleEndian.Uint16(b[28:30]))
-			aOff := vpk1HeaderLen + pl - anchorCount*vpk1AnchorBytes
-			binary.LittleEndian.PutUint32(b[aOff+8:aOff+12], 99999)
-		}},
-		{"bad_anchor_reserved", func(b []byte) {
-			pl := int(binary.LittleEndian.Uint32(b[24:28]))
-			anchorCount := int(binary.LittleEndian.Uint16(b[28:30]))
-			aOff := vpk1HeaderLen + pl - anchorCount*vpk1AnchorBytes
-			binary.LittleEndian.PutUint32(b[aOff+12:aOff+16], 1)
-		}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			b := append([]byte(nil), raw...)
-			tc.mutate(b)
-			b = reseal(b)
-			var view VPK1View
-			if err := OpenVPK1Into(b, schema.Hash(), &view); !errors.Is(err, ErrVPK1Corrupt) {
-				t.Fatalf("expected ErrVPK1Corrupt, got %v", err)
 			}
 		})
 	}
