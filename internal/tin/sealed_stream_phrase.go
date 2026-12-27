@@ -381,7 +381,6 @@ func (sr *SealedReader) phraseCollect(
 	sc.wandOrder = slotOrder[:0]
 
 	// Verify positional chains on candidate documents only.
-	slotsBuf := extendN(sc.phSlots[:0], len(ph))
 	posStage := sc.phStage[:0]
 	matched := sc.phMatched[:0]
 	tf := sc.tf[:0]
@@ -430,7 +429,7 @@ func (sr *SealedReader) phraseCollect(
 		}
 		hits := 0
 		for _, a := range lists[anchor] {
-			if _, _, ok := chainFrom(ph, lists, docLen, anchor, a, slop, slotsBuf); ok {
+			if _, _, ok := chainFrom(ph, lists, docLen, anchor, a, slop); ok {
 				hits++
 			}
 		}
@@ -441,7 +440,7 @@ func (sr *SealedReader) phraseCollect(
 		}
 	}
 	clear(lists)
-	sc.phCands, sc.phSlots, sc.phStage, sc.phLists = cands[:0], slotsBuf[:0], posStage[:0], lists[:0]
+	sc.phCands, sc.phStage, sc.phLists = cands[:0], posStage[:0], lists[:0]
 	sc.phMatched, sc.tf, sc.dl = matched[:0], tf[:0], dl[:0]
 	return matched, tf, dl, nil
 }
@@ -541,7 +540,7 @@ func (sr *SealedReader) ScoreFilteredWithResolver(
 		sc, pooled := borrowScratch(scratch)
 		defer releaseScratch(sc, pooled)
 		return sr.topKTermStats(q.Term, idf(int(sr.nDocs), int(entry.docFreq)), sr.AvgDocLen(), q.boostOf(), topK, nil, fs, res, sc, out)
-	case OpOr:
+	case OpOr, OpAnd:
 		if len(q.Kids) > 0 && allTerms(q.Kids) {
 			sc, pooled := borrowScratch(scratch)
 			defer releaseScratch(sc, pooled)
@@ -550,17 +549,9 @@ func (sr *SealedReader) ScoreFilteredWithResolver(
 				dfs = append(dfs, int(sr.DocFreq(k.Term)))
 			}
 			sc.kidDF = dfs
-			return sr.topKOrWAND(q.Kids, q.boostOf(), topK, int(sr.nDocs), sr.AvgDocLen(), dfs, nil, fs, res, sc, out)
-		}
-	case OpAnd:
-		if len(q.Kids) > 0 && allTerms(q.Kids) {
-			sc, pooled := borrowScratch(scratch)
-			defer releaseScratch(sc, pooled)
-			dfs := sc.kidDF[:0]
-			for _, k := range q.Kids {
-				dfs = append(dfs, int(sr.DocFreq(k.Term)))
+			if q.Op == OpOr {
+				return sr.topKOrWAND(q.Kids, q.boostOf(), topK, int(sr.nDocs), sr.AvgDocLen(), dfs, nil, fs, res, sc, out)
 			}
-			sc.kidDF = dfs
 			return sr.topKAnd(q.Kids, q.boostOf(), topK, int(sr.nDocs), sr.AvgDocLen(), dfs, nil, fs, res, sc, out)
 		}
 	case OpPhrase:

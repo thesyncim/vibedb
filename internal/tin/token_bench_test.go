@@ -32,12 +32,12 @@ func BenchmarkScanPairs(b *testing.B) {
 	for name, doc := range scanBenchDocs {
 		b.Run(name, func(b *testing.B) {
 			var out []tokPos
-			out = scanPairs(doc, out)
+			out = scanPairsBytes([]byte(doc), out)
 			b.SetBytes(int64(len(doc)))
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				out = scanPairs(doc, out[:0])
+				out = scanPairsBytes([]byte(doc), out[:0])
 			}
 			_ = out
 		})

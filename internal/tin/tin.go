@@ -114,32 +114,30 @@ type Index struct {
 // queryScratchPool so concurrent readers under Index.mu.RLock execute with
 // zero lock contention and zero steady-state heap allocations.
 type queryScratch struct {
-	scratchS        []Scored
-	scoreTF         []float64
-	scoreDL         []float64
-	scoreOut        []float64
-	topHeap         []Scored
-	andKeep         []DocID
-	andSums         []float64
-	andDL           []float64
-	andPTF          []float64
-	andPDL          []float64
-	andOther        []DocID
-	andPos          []int
-	andPoss         [][]int
-	decIDs          []DocID
-	decPos          []uint32
-	blk             [sealedBlkCacheEntries]sealedBlkCache
-	blkVictim       uint64
-	termLists       []*postings
-	wandCurs        []wandCursor
-	matchCands      []DocID
-	matchSlotLists  [][]uint32
-	matchChainSlots []uint32
-	matchPosStage   []uint32
-	matchOther      []DocID
-	missSrc         *sealedPostings
-	missBlk         int
+	scratchS       []Scored
+	scoreTF        []float64
+	scoreDL        []float64
+	scoreOut       []float64
+	topHeap        []Scored
+	andKeep        []DocID
+	andSums        []float64
+	andDL          []float64
+	andPTF         []float64
+	andPDL         []float64
+	andOther       []DocID
+	andPos         []int
+	andPoss        [][]int
+	decIDs         []DocID
+	blk            [sealedBlkCacheEntries]sealedBlkCache
+	blkVictim      uint64
+	termLists      []*postings
+	wandCurs       []wandCursor
+	matchCands     []DocID
+	matchSlotLists [][]uint32
+	matchPosStage  []uint32
+	matchOther     []DocID
+	missSrc        *sealedPostings
+	missBlk        int
 	// Canonical-fold staging for scoreKids: run boundaries (a stack,
 	// nested booleans push above their parent), merge cursors, and the
 	// merged run before it copies back.
@@ -195,10 +193,6 @@ func (sc *queryScratch) dropRefs() {
 	if len(sc.andPoss) > 0 {
 		clear(sc.andPoss)
 		sc.andPoss = sc.andPoss[:0]
-	}
-	if len(sc.matchSlotLists) > 0 {
-		clear(sc.matchSlotLists)
-		sc.matchSlotLists = sc.matchSlotLists[:0]
 	}
 	if cap(sc.wandCurs) > 0 {
 		clear(sc.wandCurs[:cap(sc.wandCurs)])

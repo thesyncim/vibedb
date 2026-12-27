@@ -62,19 +62,6 @@ type wandCursor struct {
 	kidIdx int   // original query-kid order for bit-identical multi-shard sums
 }
 
-// scoreOrTopK is a convenience wrapper for tests calling WAND directly.
-func (ix *Index) scoreOrTopK(q Query, topK int, out []Scored) ([]Scored, bool) {
-	sc := ix.getQueryScratch()
-	defer ix.putQueryScratch(sc)
-	return ix.scoreOrTopKWithScratch(sc, q, topK, out)
-}
-
-// scoreOrTopKWithScratch routes an all-term OR through WAND under the index's
-// own corpus statistics, mirroring scoreAndTopK.
-func (ix *Index) scoreOrTopKWithScratch(sc *queryScratch, q Query, topK int, out []Scored) ([]Scored, bool) {
-	return ix.scoreOrTopKFiltered(sc, q, topK, nil, nil, out)
-}
-
 func (ix *Index) scoreOrTopKFiltered(sc *queryScratch, q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, bool) {
 	kids := q.Kids
 	if topK <= 0 || len(kids) == 0 || !allTerms(kids) {

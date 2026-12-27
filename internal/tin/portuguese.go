@@ -186,82 +186,7 @@ func (a PortugueseAnalyzer) TokenizeInto(text string, dst []PortToken, arena []b
 // later occurrences reuse the result. The tokens are identical to
 // TokenizeInto's. A nil cache analyses every occurrence.
 func (a PortugueseAnalyzer) TokenizeCachedInto(text string, dst []PortToken, arena []byte, cache *PortWordCache) ([]PortToken, []byte) {
-	dst = dst[:0]
-	arena = arena[:0]
-	var wordBuf [128]byte
-	w := wordBuf[:0]
-	var pos uint32
-
-	flush := func() {
-		if len(w) == 0 {
-			return
-		}
-		if cache != nil && len(w) <= portWordCacheMaxWord {
-			stem, h, stop := cache.analyze(w, a.RemoveStopwords)
-			if !stop {
-				off := uint32(len(arena))
-				arena = append(arena, stem...)
-				dst = append(dst, PortToken{Hash: h, Pos: pos, ArenaOff: off, ArenaLen: uint32(len(stem))})
-			}
-			pos++
-			w = w[:0]
-			return
-		}
-		if a.RemoveStopwords && IsPortugueseStopword(w) {
-			w = w[:0]
-			pos++
-			return
-		}
-		stemmed := stemPortugueseInPlace(w)
-		off := uint32(len(arena))
-		arena = append(arena, stemmed...)
-		h := hashBytesFNV1a(stemmed)
-		dst = append(dst, PortToken{
-			Hash:     h,
-			Pos:      pos,
-			ArenaOff: off,
-			ArenaLen: uint32(len(stemmed)),
-		})
-		pos++
-		w = w[:0]
-	}
-
-	i, n := 0, len(text)
-	for i < n {
-		c := text[i]
-		if c < utf8.RuneSelf {
-			if b := scanTab[c]; b != 0 {
-				w = append(w, b)
-			} else {
-				flush()
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(text[i:])
-		i += size
-		if isCombiningMark(r) {
-			continue
-		}
-		if f := foldPortugueseRune(r); f != 0 {
-			w = append(w, f)
-			continue
-		}
-		if r == utf8.RuneError && size <= 1 {
-			flush()
-			continue
-		}
-		l := unicode.ToLower(r)
-		if !unicode.IsLetter(l) && !unicode.IsDigit(l) {
-			flush()
-			continue
-		}
-		var enc [utf8.UTFMax]byte
-		en := utf8.EncodeRune(enc[:], l)
-		w = append(w, enc[:en]...)
-	}
-	flush()
-	return dst, arena
+	return a.TokenizeBytesCachedInto([]byte(text), dst, arena, cache)
 }
 
 // TokenizeBytesInto is the []byte twin of TokenizeInto, executing with
@@ -353,66 +278,7 @@ func (a PortugueseAnalyzer) TokenizeBytesCachedInto(text []byte, dst []PortToken
 // scanPortugueseString streams (hash, pos, spelling) pairs for tin.Index.Add
 // and query parsing under AnalyzerPortuguese / AnalyzerPortugueseStop.
 func scanPortugueseString(text string, removeStop bool, spell *[]byte, emit func(hash uint64, pos uint32, spelling []byte)) {
-	var wordBuf [128]byte
-	w := wordBuf[:0]
-	var pos uint32
-
-	flush := func() {
-		if len(w) == 0 {
-			return
-		}
-		if removeStop && IsPortugueseStopword(w) {
-			w = w[:0]
-			pos++
-			return
-		}
-		stemmed := stemPortugueseInPlace(w)
-		h := hashBytesFNV1a(stemmed)
-		var sp []byte
-		if spell != nil {
-			mark := len(*spell)
-			*spell = append(*spell, stemmed...)
-			sp = (*spell)[mark:]
-		}
-		emit(h, pos, sp)
-		pos++
-		w = w[:0]
-	}
-
-	for i, n := 0, len(text); i < n; {
-		c := text[i]
-		if c < utf8.RuneSelf {
-			if b := scanTab[c]; b != 0 {
-				w = append(w, b)
-			} else {
-				flush()
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRuneInString(text[i:])
-		i += size
-		if isCombiningMark(r) {
-			continue
-		}
-		if f := foldPortugueseRune(r); f != 0 {
-			w = append(w, f)
-			continue
-		}
-		if r == utf8.RuneError && size <= 1 {
-			flush()
-			continue
-		}
-		l := unicode.ToLower(r)
-		if !unicode.IsLetter(l) && !unicode.IsDigit(l) {
-			flush()
-			continue
-		}
-		var enc [utf8.UTFMax]byte
-		en := utf8.EncodeRune(enc[:], l)
-		w = append(w, enc[:en]...)
-	}
-	flush()
+	scanPortugueseBytes([]byte(text), removeStop, spell, emit)
 }
 
 // scanPortugueseBytes is the []byte twin of scanPortugueseString for tin.Index.AddBytes.

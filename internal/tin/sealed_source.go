@@ -610,13 +610,7 @@ func (s *sealedSource) phrase(sc *queryScratch, ph []PhrasePos, slop int, docsOn
 	if len(ph) == 0 || s.err != nil {
 		return spans, docs
 	}
-	anchor := -1
-	for i, slot := range ph {
-		if !slot.Any && len(slot.Alts) > 0 {
-			anchor = i
-			break
-		}
-	}
+	anchor := phraseAnchor(ph)
 	if anchor == -1 {
 		// All-Any: every window of len(ph) words in every document.
 		n := uint32(len(ph))
@@ -652,7 +646,6 @@ func (s *sealedSource) phrase(sc *queryScratch, ph []PhrasePos, slop int, docsOn
 	sortDocIDs(cands)
 	cands = dedupeInto(cands)
 	lists := extendN(rs.phLists[:0], len(ph))
-	slots := extendN(rs.phSlots[:0], len(ph))
 	stage := rs.phStage[:0]
 	for _, doc := range cands {
 		if s.err != nil {
@@ -681,7 +674,7 @@ func (s *sealedSource) phrase(sc *queryScratch, ph []PhrasePos, slop int, docsOn
 			continue
 		}
 		for _, a := range lists[anchor] {
-			if s0, s1, ok := chainFrom(ph, lists, length, anchor, a, slop, slots); ok {
+			if s0, s1, ok := chainFrom(ph, lists, length, anchor, a, slop); ok {
 				if docsOnly {
 					docs = append(docs, doc)
 					break
@@ -691,7 +684,7 @@ func (s *sealedSource) phrase(sc *queryScratch, ph []PhrasePos, slop int, docsOn
 		}
 	}
 	clear(lists)
-	rs.phCands, rs.phLists, rs.phSlots, rs.phStage = cands[:0], lists[:0], slots[:0], stage[:0]
+	rs.phCands, rs.phLists, rs.phStage = cands[:0], lists[:0], stage[:0]
 	return spans, docs
 }
 

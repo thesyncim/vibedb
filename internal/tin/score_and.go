@@ -32,14 +32,6 @@ import "github.com/thesyncim/vibedb/internal/filterset"
 // whenever its document work does not exceed the total streaming work.
 const andGatePre = 2
 
-// scoreAndTopK appends an all-term AND's best topK hits in rank order,
-// reporting false when the query falls outside the fast path (non-term
-// kids, no top-K bound, or an unselective intersection the streaming
-// pipeline serves better).
-func (ix *Index) scoreAndTopK(sc *queryScratch, q Query, topK int, out []Scored) ([]Scored, bool) {
-	return ix.scoreAndTopKFiltered(sc, q, topK, nil, nil, out)
-}
-
 func (ix *Index) scoreAndTopKFiltered(sc *queryScratch, q Query, topK int, fs *filterset.FilterSet, res OrdinalResolver, out []Scored) ([]Scored, bool) {
 	kids := q.Kids
 	if topK <= 0 || len(kids) == 0 || !allTerms(kids) {
@@ -449,10 +441,6 @@ func (ix *Index) sealedBlockFindRow(sc *queryScratch, s *sealedPostings, b int, 
 	return linearBlockRow(s, b, doc)
 }
 
-// andKidScores accumulates one term kid's boost-scaled BM25 over keep
-// into sums, reading frequencies by position. Positions below the list's
-// odd tail stage for the kernel; a matched tail runs scalar, exactly
-// like the kernel's own tail.
 // extendN grows s by n elements reusing capacity, allocating only on
 // growth; the caller overwrites every new element before reading, so
 // fill loops store by index with no per-row append bounds checks.
@@ -465,6 +453,10 @@ func extendN[S ~[]E, E any](s S, n int) S {
 	return s[:len(s)+n]
 }
 
+// andKidScores accumulates one term kid's boost-scaled BM25 over keep
+// into sums, reading frequencies by position. Positions below the list's
+// odd tail stage for the kernel; a matched tail runs scalar, exactly
+// like the kernel's own tail.
 func (ix *Index) andKidScores(qsc *queryScratch, p *postings, idfV, avg, kidBoost float64, poss []int, dl, sums []float64) {
 	// Staging stores by index into one bulk extension: no per-row
 	// append bounds checks. The fill splits by layout so the hot

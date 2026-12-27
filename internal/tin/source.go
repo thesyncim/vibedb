@@ -70,13 +70,13 @@ func (ix *Index) appendTermDocs(_ *queryScratch, term uint64, out []DocID) []Doc
 	return out
 }
 
-func (ix *Index) appendTermSpans(sc *queryScratch, term uint64, out []spanHit) []spanHit {
+func (ix *Index) appendTermSpans(_ *queryScratch, term uint64, out []spanHit) []spanHit {
 	p := ix.postingsOf(term)
 	if p == nil {
 		return out
 	}
 	if p.sealed != nil {
-		return ix.sealedTermSpans(p.sealed, out, sc.decPos)
+		return p.sealed.appendSpans(out)
 	}
 	for i, id := range p.ids {
 		for _, pos := range positionsOf(p, i) {

@@ -3,12 +3,13 @@ package tin
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
-// TestScanPairsAgreesWithScanString locks scanPairs to scanString over
+// TestScanPairsAgreesWithScanString locks scanPairsBytes to scanString over
 // ASCII, folding, punctuation, digits, Latin-1, CJK, emoji, and malformed
-// input. scanPairs exists only to dodge the emit closure's heap escape, so
-// any tokenization drift is a correctness bug, not a dialect.
+// input. The specialized scanner must agree with the token stream used
+// for indexing.
 func TestScanPairsAgreesWithScanString(t *testing.T) {
 	corpus := []string{
 		"",
@@ -35,7 +36,7 @@ func TestScanPairsAgreesWithScanString(t *testing.T) {
 		scanString(text, func(h uint64, p uint32) {
 			want = append(want, tokPos{hash: h, pos: p})
 		})
-		got := scanPairs(text, nil)
+		got := scanPairsBytes([]byte(text), nil)
 		if len(got) != len(want) {
 			t.Fatalf("text %q: pairs %d, want %d", text, len(got), len(want))
 		}
@@ -45,7 +46,7 @@ func TestScanPairsAgreesWithScanString(t *testing.T) {
 			}
 		}
 		// Warmed reuse must append onto the same backing without drift.
-		reused := scanPairs(text, got[:0])
+		reused := scanPairsBytes([]byte(text), got[:0])
 		if len(reused) != len(want) {
 			t.Fatalf("text %q: reused pairs %d, want %d", text, len(reused), len(want))
 		}
@@ -55,4 +56,151 @@ func TestScanPairsAgreesWithScanString(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Keep an independent string implementation for the byte scanner parity
+// tests, including their checks of the exact early-exit point.
+func scanPairs(text string, out []tokPos) []tokPos {
+	s := pairScanner{out: out, h: fnvOffset}
+	i, n := 0, len(text)
+	for i < n {
+		c := text[i]
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			s.feed(r, size)
+			i += size
+			continue
+		}
+		b := scanTab[c]
+		if b == 0 {
+			s.flush()
+			i++
+			continue
+		}
+		// ASCII word run: peel the first byte, hoist inWord, and flush
+		// directly on an ASCII separator to avoid bouncing through the
+		// outer loop.
+		if !s.inWord {
+			s.h = fnvOffset
+			s.inWord = true
+		}
+		h := mix(s.h, b)
+		i++
+		for i < n {
+			c := text[i]
+			if c >= utf8.RuneSelf {
+				s.h = h
+				goto nextStrOuter
+			}
+			b := scanTab[c]
+			if b == 0 {
+				s.out = append(s.out, tokPos{hash: h, pos: s.pos})
+				s.pos++
+				s.inWord = false
+				s.h = fnvOffset
+				i++
+				goto nextStrOuter
+			}
+			h = mix(h, b)
+			i++
+		}
+		s.h = h
+	nextStrOuter:
+	}
+	s.flush()
+	return s.out
+}
+
+func scanPairsUntil(text string, out []tokPos, q Query, needed []uint64, found []tokPos) ([]tokPos, []tokPos, bool, bool) {
+	s := pairScanner{out: out, h: fnvOffset}
+	i, n, base := 0, len(text), len(out)
+	for i < n {
+		if len(s.out) > base {
+			base = len(s.out)
+			h := s.out[base-1].hash
+			member := len(needed) == 1 && needed[0] == h
+			if !member {
+				for _, t := range needed {
+					if t == h {
+						member = true
+						break
+					}
+				}
+			}
+			if member {
+				dup := false
+				for _, tp := range found {
+					if tp.hash == h {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					found = append(found, tokPos{hash: h})
+					if d, v := decideUnsorted(q, found); d {
+						return s.out, found, true, v
+					}
+				}
+			}
+		}
+		c := text[i]
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(text[i:])
+			s.feed(r, size)
+			i += size
+			continue
+		}
+		if b := scanTab[c]; b == 0 {
+			s.flush()
+			i++
+			continue
+		}
+		if !s.inWord {
+			s.h = fnvOffset
+			s.inWord = true
+		}
+		h := s.h
+		for i < n {
+			c := text[i]
+			if c >= utf8.RuneSelf {
+				break
+			}
+			b := scanTab[c]
+			if b == 0 {
+				break
+			}
+			h = mix(h, b)
+			i++
+		}
+		s.h = h
+	}
+	s.flush()
+	if len(s.out) > base {
+		h := s.out[len(s.out)-1].hash
+		member := len(needed) == 1 && needed[0] == h
+		if !member {
+			for _, t := range needed {
+				if t == h {
+					member = true
+					break
+				}
+			}
+		}
+		if member {
+			dup := false
+			for _, tp := range found {
+				if tp.hash == h {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				found = append(found, tokPos{hash: h})
+				if d, v := decideUnsorted(q, found); d {
+					return s.out, found, true, v
+				}
+			}
+		}
+	}
+	return s.out, found, false, false
 }
