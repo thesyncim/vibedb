@@ -108,17 +108,17 @@ func TestNoscanSemiJoinFTSCacheAndFlatAttrs(t *testing.T) {
 
 	c := buildSemiJoinFTSCache(pTok, mTok, nil, "q1", r1)
 	c = buildSemiJoinFTSCache(pTok, mTok, c, "q2", r2)
-	if got, ok := c.lookup("q1"); !ok || got != r1 {
+	if got, ok := c.lookup("q1"); !ok || got.driver != r1.driver || got.numRows != r1.numRows {
 		t.Fatalf("q1 lookup mismatch: (%v, %v)", got, ok)
 	}
-	if got, ok := c.lookup("q2"); !ok || got != r2 {
+	if got, ok := c.lookup("q2"); !ok || got.driver != r2.driver || got.numRows != r2.numRows {
 		t.Fatalf("q2 lookup mismatch: (%v, %v)", got, ok)
 	}
 	if _, ok := c.lookup("missing"); ok {
 		t.Fatal("unexpected hit")
 	}
 	if a := testing.AllocsPerRun(100, func() {
-		if got, ok := c.lookup("q2"); !ok || got != r2 {
+		if got, ok := c.lookup("q2"); !ok || got.driver != r2.driver || got.numRows != r2.numRows {
 			t.Fatal("lookup mismatch")
 		}
 	}); a != 0 {

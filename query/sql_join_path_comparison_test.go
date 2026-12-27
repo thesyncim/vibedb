@@ -322,8 +322,10 @@ func TestSQLJoinLayoutAndWarmAllocationGates(t *testing.T) {
 		// 3608 before index-covered WHERE elision and binary rows: the Workspace
 		// gains the covered-column slice and its AND flag (24 + 8 bytes), and
 		// fileJoinSide a row decode buffer (24 bytes).
-		if got := unsafe.Sizeof(joinBinding{}); got != 3704 {
-			t.Fatalf("joinBinding size = %d, want unchanged 3704", got)
+		// 3704 before joinBuild's flat integer keys and entries (two slices,
+		// 48 bytes), which probes read without scanning scalars.
+		if got := unsafe.Sizeof(joinBinding{}); got != 3752 {
+			t.Fatalf("joinBinding size = %d, want unchanged 3752", got)
 		}
 		if got := unsafe.Offsetof(joinBinding{}.lits); got != 8 {
 			t.Fatalf("joinBinding.lits offset = %d, want unchanged 8", got)
