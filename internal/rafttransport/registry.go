@@ -120,12 +120,6 @@ type PhysicalPeer struct {
 	State            PeerState
 }
 
-// PeerRecord and NodeEnrollment are aliases used by callers that refer to the
-// directory as a node registry.  They intentionally remain the same exact
-// bounded record.
-type PeerRecord = PhysicalPeer
-type NodeEnrollment = PhysicalPeer
-
 func (peer PhysicalPeer) normalized(domain TrustDomain) (PhysicalPeer, error) {
 	if peer.NodeID == (NodeID{}) {
 		peer.NodeID = peer.Node
@@ -180,10 +174,6 @@ type EnrollmentIntent struct {
 	// publishing a durable enrollment receipt.
 	Grant membershipgrant.Grant
 }
-
-// PeerEnrollment is an alternate name for the leaf intent used by node
-// provisioning code.
-type PeerEnrollment = EnrollmentIntent
 
 // EnrollmentVerifier is intentionally tiny so gateway can adapt its
 // committed GroupEnrollmentIntent without an import cycle.  Implementations
@@ -253,10 +243,6 @@ type MemberRetirementProof struct {
 	DirectoryRevision uint64
 }
 
-// MemberRemovalProof is the control-plane spelling used by some catalog
-// adapters. It is the same exact proof and carries no additional authority.
-type MemberRemovalProof = MemberRetirementProof
-
 // RosterHandoffProof certifies that every currently authorized endpoint has
 // drained the old roster cut. The registry uses it to retire the one adjacent
 // compatibility digest before a subsequent enrollment starts a new handoff.
@@ -267,10 +253,6 @@ type RosterHandoffProof struct {
 	AuthorityVersion  uint64
 	DirectoryRevision uint64
 }
-
-// RosterCompatibilityProof is an alternate name for the same exact handoff
-// fence used by control-plane adapters.
-type RosterCompatibilityProof = RosterHandoffProof
 
 type memberKey struct {
 	group    raftmember.GroupKey
@@ -344,13 +326,11 @@ type dynamicEnrollment struct {
 	purgedPhysical    map[NodeID]struct{}
 	peerDigest        [sha256.Size]byte
 	directoryRevision uint64
-	// legacyDigests/legacyMembers form one bounded enrollment handoff.  The
-	// current roster digest still names the complete member-to-node map, while
-	// the legacy cut lets already-authorized members finish in-flight traffic
-	// during staggered directory publication.  It is never accepted for a
-	// member absent from the old cut.
+	// legacyDigests forms one bounded enrollment handoff.  The current roster
+	// digest still names the complete member-to-node map, while the legacy cut
+	// lets already-authorized members finish in-flight traffic during
+	// staggered directory publication.
 	legacyDigests map[raftmember.GroupKey][sha256.Size]byte
-	legacyMembers map[raftmember.GroupKey]map[uint64]NodeID
 	localMembers  map[raftmember.GroupKey]uint64
 	digests       map[raftmember.GroupKey][sha256.Size]byte
 	authorities   map[raftmember.GroupKey]*authoritySlot
@@ -608,9 +588,6 @@ func NewStaticRegistryWithDirectory(
 	return registry, nil
 }
 
-// NewStaticRegistryFromAuthority is a descriptive alias for
-// NewStaticRegistryWithDirectory used by restart/replay adapters.
-
 // NewNodeRegistryWithDirectory installs initial groups into the same mutable
 // inventory used for later adoption. Retiring an initial replica can therefore
 // withdraw its exact mapping before the node receives a new member of that
@@ -698,11 +675,6 @@ func newEmptyRegistry(
 	registry.publishDynamic(&dynamicEnrollment{directoryRevision: registry.directoryRevision})
 	return registry, nil
 }
-
-// NewNodeRegistry is a descriptive alias for NewEmptyRegistry.
-
-// NewNodeRegistryWithLocalPeer is the node-registry spelling of
-// NewEmptyRegistryWithLocalPeer.
 
 func validTrustDomain(domain TrustDomain) bool {
 	return domain.ClusterID != ([16]byte{}) && domain.ClusterIncarnation != ([16]byte{})

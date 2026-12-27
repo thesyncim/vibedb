@@ -143,7 +143,7 @@ func OpenOwnershipTransition(data []byte) (OwnershipTransitionView, error) {
 		binary.LittleEndian.Uint16(data[10:12]) != ownershipTransitionHeaderBytes ||
 		binary.LittleEndian.Uint32(data[12:16]) != uint32(len(data)) ||
 		data[220] > 1 || data[237] > 1 ||
-		!zeroBytes(data[16:24]) || !zeroBytes(data[238:ownershipTransitionHeaderBytes]) ||
+		!allZero(data[16:24]) || !allZero(data[238:ownershipTransitionHeaderBytes]) ||
 		!verifyRecord(data, ownershipTransitionChecksumDomain) {
 		return OwnershipTransitionView{}, fmt.Errorf("%w: ownership transition envelope", ErrOwnershipTransition)
 	}
@@ -273,8 +273,4 @@ func memberInSorted(members []uint64, member uint64) bool {
 		}
 	}
 	return lo < len(members) && members[lo] == member
-}
-
-func zeroBytes(data []byte) bool {
-	return allZero(data)
 }

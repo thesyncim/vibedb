@@ -417,7 +417,7 @@ func TestPeerProfileAuthorizationFailsClosedWhenRenewalDropsTrust(t *testing.T) 
 	if err := local.Renew(newPeerTLSRenewalProfile(t, successor, localIdentity, localKey, peerTLSTestNow.Add(time.Hour), now)); err != nil {
 		t.Fatal(err)
 	}
-	if proof.Valid() || proof.Valid() {
+	if proof.Valid() {
 		t.Fatal("proof survived a renewal whose roots no longer trust the peer")
 	}
 }
