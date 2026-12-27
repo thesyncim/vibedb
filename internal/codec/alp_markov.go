@@ -86,7 +86,6 @@ func (f *ALPFrame) Params() (exp, fac uint8, patches uint32) {
 type ALPDecodeScratch struct {
 	rans storeio.RANSScratch
 	tmp  []byte
-	ints []int64
 }
 
 func alpEncodeVal(v float64, exp, fac uint8) (int64, bool) {

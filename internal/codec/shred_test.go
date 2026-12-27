@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
-	"slices"
 	"strings"
 	"testing"
 
@@ -13,7 +12,7 @@ import (
 )
 
 func TestShredNoUnsafeNoGoroutines(t *testing.T) {
-	for _, fn := range []string{"shred.go", "shred_pred.go"} {
+	for _, fn := range []string{"shred.go"} {
 		data, err := os.ReadFile(fn)
 		if err != nil {
 			t.Fatal(err)
@@ -181,70 +180,6 @@ func TestShredFailClosedCorruption(t *testing.T) {
 	}
 }
 
-func TestShredPredicateOracle(t *testing.T) {
-	rows := makeAPIPathRows(2048)
-	rows = append(rows, []byte("unmatched_prose_row"), []byte(""))
-	f := verifyRoundtrip(t, "pred_oracle", rows)
-
-	prefixes := []string{"", "/api/v2/accounts/", "/api/v2/invoices/", "/api/v2/accounts/1005/", "/missing/"}
-	var dst []uint32
-	var rowBuf []byte
-	for _, pfx := range prefixes {
-		pred := f.CompilePrefix([]byte(pfx))
-		got, err := f.EvalPrefixInto(dst, pred, &rowBuf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dst = got
-		var want []uint32
-		for i, r := range rows {
-			if bytes.HasPrefix(r, []byte(pfx)) {
-				want = append(want, uint32(i))
-			}
-		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("prefix %q mismatch: got len=%d want len=%d", pfx, len(got), len(want))
-		}
-	}
-	// Verify {Never, Always} pruning actually triggers on template predicates.
-	never, always, _ := f.CompilePrefix([]byte("/api/v2/accounts/")).StateStats()
-	if always < 1 || never < 2 {
-		t.Fatalf("expected Always>=1 and Never>=2 for /api/v2/accounts/, got never=%d always=%d", never, always)
-	}
-	if n, a, m := f.CompileLike("%/orders/%").StateStats(); a != 1 || n < 3 || m != 0 {
-		t.Fatalf("expected %%/orders/%% -> (never>=3, always=1, maybe=0), got (%d, %d, %d)", n, a, m)
-	}
-
-	likes := []string{
-		"", "%", "%%",
-		"/api/v2/accounts/%",
-		"%/orders/%",
-		"%/invoices/%",
-		"%/health/check/0",
-		"/api/v2/accounts/100_/orders/%",
-		"%/nonexistent/%",
-		`trailing\`,
-		"%prose%",
-	}
-	for _, pat := range likes {
-		pred := f.CompileLike(pat)
-		got, err := f.EvalLikeInto(dst, pred, &rowBuf)
-		if err != nil {
-			t.Fatal(err)
-		}
-		dst = got
-		var want []uint32
-		for i, r := range rows {
-			if shredLikeMatch(pat, r) {
-				want = append(want, uint32(i))
-			}
-		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("LIKE %q mismatch: got len=%d want len=%d", pat, len(got), len(want))
-		}
-	}
-}
-
 func TestShredZeroAllocsWarm(t *testing.T) {
 	rows := makeAPIPathRows(4096)
 	framed := MarshalShredInto(nil, rows)
@@ -257,15 +192,6 @@ func TestShredZeroAllocsWarm(t *testing.T) {
 		buf, _ = f.DecodeAtInto(buf, 1234)
 	}); allocs != 0 {
 		t.Fatalf("DecodeAtInto warm allocs=%.2f, want 0.00", allocs)
-	}
-
-	pred := f.CompileLike("%/orders/%")
-	matches := make([]uint32, 0, len(rows))
-	matches, _ = f.EvalLikeInto(matches, pred, &buf)
-	if allocs := testing.AllocsPerRun(50, func() {
-		matches, _ = f.EvalLikeInto(matches, pred, &buf)
-	}); allocs != 0 {
-		t.Fatalf("EvalLikeInto warm allocs=%.2f, want 0.00", allocs)
 	}
 }
 
@@ -344,22 +270,6 @@ func BenchmarkShredVsRawAndFSST(b *testing.B) {
 				buf, _ = f.DecodeAtInto(buf, i&(n-1))
 				shredBenchSink += uint64(len(buf))
 			}
-		})
-		b.Run(ds.name+"/EvalLike_TemplatePruned", func(b *testing.B) {
-			pat := "%/orders/%"
-			if ds.name == "Logs" {
-				pat = "%level=ERROR%"
-			}
-			pred := f.CompileLike(pat)
-			matches := make([]uint32, 0, n)
-			rowBuf := make([]byte, 0, 128)
-			b.ResetTimer()
-			b.ReportAllocs()
-			for range b.N {
-				matches, _ = f.EvalLikeInto(matches, pred, &rowBuf)
-				shredBenchSink += uint64(len(matches))
-			}
-			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(n), "ns/row")
 		})
 	}
 }

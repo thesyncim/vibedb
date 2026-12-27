@@ -24,9 +24,7 @@ const (
 
 // PGTranscodeScratch owns reusable temporary buffers for 0 B/op, 0 allocs/op
 // warm transcoding to PostgreSQL v3 DataRow messages.
-type PGTranscodeScratch struct {
-	valBuf []byte
-}
+type PGTranscodeScratch struct{}
 
 // TranscodeToPGv3DataRowsInto emits spec-exact PostgreSQL v3 DataRow ('D')
 // messages for every row in frame into dst[:0]. When formats is empty, every
