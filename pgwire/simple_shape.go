@@ -324,8 +324,14 @@ func (s *session) shaped(text string) *prepared {
 // planShape prepares the shape of text, which has just been prepared as stmt,
 // if the session saw another statement of that shape.
 func (s *session) planShape(text string, stmt *prepared) {
-	if reuser, ok := stmt.runtime.(BackendStatementParseReuser); !ok || !reuser.ReusableForParse() {
+	if s.sql != nil && s.sql.State() != sqldriver.SessionIdle &&
+		(s.clock.block != 0 || s.sql.State() == sqldriver.SessionFailedTransaction) {
 		return
+	}
+	if stmt.runtime != nil {
+		if reuser, ok := stmt.runtime.(BackendStatementParseReuser); !ok || !reuser.ReusableForParse() {
+			return
+		}
 	}
 	p := &s.shape
 	if !p.scan(text) {
@@ -353,7 +359,6 @@ func (s *session) planShape(text string, stmt *prepared) {
 				return
 			}
 			shape.release()
-			break
 		}
 		p.refused.add(h)
 	}

@@ -418,3 +418,55 @@ func TestMemorySessionRepeatedQuotedWritesDoNotFailTx(t *testing.T) {
 		}
 	}
 }
+
+// planShape must not speculatively prepare shapes inside an active explicit
+// transaction on any engine, so a speculative failure cannot abort it with
+// SQLSTATE 25P02.
+func TestPlanShapeSkipsActiveTransaction(t *testing.T) {
+	_, srv := setupReactorTestDB(t)
+	s, conn := newFusedTestSession(t, srv, true)
+	run := func(query string) string {
+		return string(runSessionBytes(t, s, conn, appendPGMsg(nil, msgQuery, append([]byte(query), 0))))
+	}
+	for _, q := range []string{
+		`CREATE TABLE txshape (id INTEGER PRIMARY KEY, i INTEGER, m INTEGER)`,
+		`INSERT INTO txshape (id, i, m) VALUES (1, 5, 0), (2, 42, 0)`,
+		`BEGIN`,
+		`SELECT id FROM txshape WHERE i < 6`,
+		`SELECT id FROM txshape WHERE i < 7`,
+		`UPDATE txshape SET m = 1 WHERE i < '6'`,
+		`UPDATE txshape SET m = 1 WHERE i < '7'`,
+	} {
+		if out := run(q); strings.Contains(out, "25P02") || strings.Contains(out, "SERROR") {
+			t.Fatalf("%s => %q", q, out)
+		}
+	}
+	if state := s.sql.State(); state != sqldriver.SessionInTransaction {
+		t.Fatalf("expected active transaction state %v, got %v", sqldriver.SessionInTransaction, state)
+	}
+	for _, q := range []string{
+		`SELECT id FROM txshape WHERE i < 6`,
+		`UPDATE txshape SET m = 1 WHERE i < '6'`,
+	} {
+		if !s.shape.scan(q) {
+			t.Fatalf("expected query to scan as a shape: %s", q)
+		}
+		if s.cachedSimple(string(s.shape.text), true) != nil {
+			t.Fatalf("expected shape not to be cached during active transaction: %s", q)
+		}
+	}
+	if out := run(`ROLLBACK`); strings.Contains(out, "SERROR") {
+		t.Fatalf("ROLLBACK => %q", out)
+	}
+	for _, q := range []string{
+		`SELECT id FROM txshape WHERE i < 6`,
+		`SELECT id FROM txshape WHERE i < 7`,
+	} {
+		if out := run(q); strings.Contains(out, "SERROR") {
+			t.Fatalf("%s => %q", q, out)
+		}
+	}
+	if !s.shape.scan(`SELECT id FROM txshape WHERE i < 6`) || s.cachedSimple(string(s.shape.text), true) == nil {
+		t.Fatal("expected shape to be cached once session is idle")
+	}
+}
