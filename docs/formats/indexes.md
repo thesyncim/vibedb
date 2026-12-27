@@ -37,7 +37,7 @@ sidecars.
 | Primary exact leaf pack | `VXP1` | Envelopes 1+ `VJTL`/`VJDS` leaves in one `<= 64 KiB` page | Durable page payload (raw or LZ4) | Replaced when pack has zero live members |
 | Hybrid roaring postings | `VRP1` | `AND`, `OR`, `AND NOT`, cardinality, docID scans | Zero-copy `noscan` buffer | Immutable; reused inside `BSI1` and sidecars |
 | Adaptive in-RAM posting set | *(in-memory)* | Secondary exact posting algebra over `uint32` docIDs | Heap `ExactPostingSet` (Array/Run/Bitset) | Caller-mutated; concurrent reads when immutable |
-| Multi-level PGM learned index | `VLI2` | Lower-bound / range routing on sorted `uint64`/`int64` keys | Zero-copy `noscan` buffer (embedded in `VPT2`) | Immutable per build; rebuilt on container write |
+| Multi-level PGM learned index | `VLI2` | Lower-bound / range routing on sorted `uint64`/`int64` keys | Zero-copy `noscan` buffer | Immutable per build; rebuilt on container write |
 | Learned-CDF leaf directory | `LCI1` | O(1) fence routing on monotone leaf keys (`<= 64` dynamic splits) | Cached in `leafDirLCI` per router generation | Bounded 64-entry delta buffer; synchronous `Rebuild` |
 | Binary Fuse filter (8/16-bit) | `BFF1` | Point-membership pruning (0% false negatives) | Immutable `noscan` slice | Rebuilt on write; safe for concurrent `Contains` |
 | Elias-Fano monotone sequence | `EF01` | Compressed sorted `uint64` postings, `At`, `NextGEQ` | Immutable `noscan` slices | Rebuilt on write; concurrent read-only queries |

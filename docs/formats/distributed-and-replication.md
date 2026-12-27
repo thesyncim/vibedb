@@ -26,7 +26,7 @@ without transcoding through JSON or row-oriented cells? VibeDB layers
 specialized framing codecs over validated storage streams:
 
 ```text
-Storage Leaf (VPK1 / VCS1)
+Storage Leaf (VCS1 / VCSB)
    |
    +--> CWPT (passthrough raw streams) -------+--> shardservice ResponseRows
    |       \                                  |
@@ -193,16 +193,6 @@ Body layout inside `bodyLen`:
    null bitmap bytes in column order.
 3. One complete, independently CRC32C-checked `CSB2` frame covering the
    `keepRows` surviving rows.
-
-### `UCT1` wire adapter
-
-Implemented in
-[`internal/colwire/uct1_frame.go`](../../internal/colwire/uct1_frame.go).
-`EncodeUCT1BatchInto` and `DecodeUCT1BatchInto` adapt `StreamColData` directly
-to `internal/codec`'s `UCT1` container (which races `CTR1`, `XCR1`, and `Raw`).
-`IsUCT1Frame` matches `"UCT1"` (`0x55 0x43 0x54 0x31`, LE u32 `0x31544355`).
-`DecodeUCT1BatchInto` rejects columns carrying nulls (`ErrUCT1WireCorrupt`) or
-mismatched kinds (`ErrStreamBatchSchema`).
 
 ### `XCB2`: columnar exchange block framing
 
@@ -801,7 +791,6 @@ validated against `replicatedFrameByteBudget` before allocation;
 | `CSB2` multi-column stream frame | [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`, `OpenCSB2FrameView`) |
 | `CSD1` delta dict & `CSW1` structural/ALP1 | [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`, `StreamDictDecoder`, `OpenALPWire`), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go) |
 | `CWPT` passthrough & masked/multi-shape | [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go), [`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go) (`PassthroughDecoder`) |
-| `UCT1` wire batch adapter | [`internal/colwire/uct1_frame.go`](../../internal/colwire/uct1_frame.go) (`EncodeUCT1BatchInto`, `DecodeUCT1BatchInto`) |
 | `CSBA` adaptive sparse-filter envelope | [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go) (`tryAppendCSBA`), [`shardservice/result_rows.go`](../../shardservice/result_rows.go) (`parseCSBAFrame`), [`pgwire/csba.go`](../../pgwire/csba.go) |
 | `XCB2` exchange block & mailbox | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go), [`internal/exchange/block.go`](../../internal/exchange/block.go), [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
 | `VZT1` zero-transcode tunnel | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go), [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/distributed_agg_vzt1.go`](../../gateway/distributed_agg_vzt1.go) |
