@@ -60,7 +60,7 @@ func openDatabaseWithShardStorePolicy(
 	}
 	d := &database{
 		path: absolute, dataDir: absolute + ".tables", lockFile: lockFile,
-		catalog: catalogFile{Version: catalogVersion, Tables: make(map[string]*tableMeta)},
+		catalog: catalogFile{Version: catalogVersion},
 		tables:  make(map[string]*table), syncDir: syncDir,
 		txnLimits:                  defaultDriverTxnLimits(),
 		replicatedSeedRecovery:     shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
@@ -75,10 +75,7 @@ func openDatabaseWithShardStorePolicy(
 		schemaSourceRecovery:       shardPolicy.schemaSourceRecovery,
 	}
 	d.layoutEpoch.Store(newCatalogLayoutEpoch(nil, nil))
-	d.catalog.Views = make(map[string]*viewMeta)
-	d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
 	d.propertyGraphs = make(map[string]*propertyGraph)
-	d.catalog.Sequences = make(map[string]*sequenceMeta)
 	opened := false
 	defer func() {
 		if !opened {
@@ -114,16 +111,8 @@ func openDatabaseWithShardStorePolicy(
 		if _, err := migrateCatalogFormatOnOpen(&d.catalog); err != nil {
 			return nil, fmt.Errorf("vibedb: SQL catalog %s: %w", absolute, err)
 		}
-		if d.catalog.Views == nil {
-			d.catalog.Views = make(map[string]*viewMeta)
-		}
-		if d.catalog.PropertyGraphs == nil {
-			d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
-		}
-		if d.catalog.Sequences == nil {
-			d.catalog.Sequences = make(map[string]*sequenceMeta)
-		}
 	}
+	d.catalog.ensureObjectMaps()
 	var initializeIdentity *ShardStoreIdentity
 	switch shardPolicy.mode {
 	case shardStoreOpenGeneric:

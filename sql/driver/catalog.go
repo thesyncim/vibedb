@@ -2,6 +2,7 @@ package driver
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -85,6 +86,54 @@ type catalogFile struct {
 	ReplicatedApply      *replicatedApplyMeta          `json:"replicated_apply,omitempty"`
 	// Settings holds ALTER SYSTEM and ALTER ROLE ... SET defaults.
 	Settings settings.Catalog `json:"settings,omitzero"`
+}
+
+// ensureObjectMaps initializes the writable relation catalogs. Read and
+// validate the required tables member before filling in missing maps.
+func (c *catalogFile) ensureObjectMaps() {
+	if c.Tables == nil {
+		c.Tables = make(map[string]*tableMeta)
+	}
+	if c.Views == nil {
+		c.Views = make(map[string]*viewMeta)
+	}
+	if c.PropertyGraphs == nil {
+		c.PropertyGraphs = make(map[string]*propertyGraphMeta)
+	}
+	if c.Sequences == nil {
+		c.Sequences = make(map[string]*sequenceMeta)
+	}
+}
+
+// Temporary and transactional savepoints store metadata as flat entries.
+// Only temporary catalogs can reuse a map during restore. Transaction views
+// may still refer to the immutable layout epoch.
+type namedMetaEntry[V any] struct {
+	name string
+	val  V
+}
+
+func snapshotNamedMeta[V any](src map[string]V) []namedMetaEntry[V] {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]namedMetaEntry[V], 0, len(src))
+	for k, v := range src {
+		out = append(out, namedMetaEntry[V]{name: k, val: v})
+	}
+	return out
+}
+
+func restoreNamedMeta[V any](dst map[string]V, src []namedMetaEntry[V], makeIfEmpty bool) map[string]V {
+	if dst != nil {
+		clear(dst)
+	} else if len(src) != 0 || makeIfEmpty {
+		dst = make(map[string]V, len(src))
+	}
+	for _, entry := range src {
+		dst[entry.name] = entry.val
+	}
+	return dst
 }
 
 // propertyGraphMeta is the durable catalog definition of one persistent
@@ -498,15 +547,11 @@ func newCatalogLayoutEpochWithGraphs(
 		}
 	}
 	if len(views) != 0 {
-		epoch.views = make(map[string]*viewMeta, len(views))
-		for name, meta := range views {
-			epoch.views[name] = meta
-		}
+		epoch.views = maps.Clone(views)
 	}
 	if len(propertyGraphs) != 0 {
-		epoch.propertyGraphs = make(map[string]*propertyGraphMeta, len(propertyGraphs))
+		epoch.propertyGraphs = maps.Clone(propertyGraphs)
 		for name, meta := range propertyGraphs {
-			epoch.propertyGraphs[name] = meta
 			p := liveGraphs[name]
 			if p == nil {
 				continue

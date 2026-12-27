@@ -108,10 +108,6 @@ func appendPropertyGraphInfos(dst []PropertyGraphInfo, graphs map[string]*proper
 	return dst
 }
 
-func propertyGraphInfosFromMap(graphs map[string]*propertyGraph) []PropertyGraphInfo {
-	return appendPropertyGraphInfos(nil, graphs)
-}
-
 func compilePropertyGraphFromMeta(name string, meta *propertyGraphMeta) (*propertyGraph, error) {
 	if meta == nil {
 		return nil, fmt.Errorf("vibedb: SQL catalog property graph %q has null metadata", name)
@@ -305,7 +301,7 @@ func (s *Session) PropertyGraphs(ctx context.Context) ([]PropertyGraphInfo, erro
 		if c.temps == nil {
 			return nil, nil
 		}
-		return propertyGraphInfosFromMap(c.temps.propertyGraphs), nil
+		return appendPropertyGraphInfos(nil, c.temps.propertyGraphs), nil
 	}
 	if c.db == nil {
 		return nil, nil
@@ -567,29 +563,38 @@ func (d *database) firstDependentPropertyGraphLocked(tableName string) string {
 	return firstDependentPropertyGraph(d.catalog.PropertyGraphs, tableName)
 }
 
-func (d *database) dropDependentPropertyGraphsLocked(tableName string) ([]string, map[string]*propertyGraphMeta, map[string]*propertyGraph) {
-	var stackDropped [8]string
-	dropped := stackDropped[:0]
-	for name, meta := range d.catalog.PropertyGraphs {
-		if meta != nil && (meta.Vertices == tableName || meta.Edges == tableName) {
-			dropped = append(dropped, name)
-		}
+// A cascade must roll back the catalog metadata and its compiled graph
+// together if the catalog write fails before publication.
+type droppedPropertyGraph struct {
+	name  string
+	meta  *propertyGraphMeta
+	graph *propertyGraph
+}
+
+func (d *database) dropDependentPropertyGraphsLocked(tableName string) []droppedPropertyGraph {
+	var inline [8]string
+	names := appendSortedGraphNames(inline[:0], d.catalog.PropertyGraphs, func(meta *propertyGraphMeta) bool {
+		return meta.Vertices == tableName || meta.Edges == tableName
+	})
+	if len(names) == 0 {
+		return nil
 	}
-	if len(dropped) == 0 {
-		return nil, nil, nil
-	}
-	slices.Sort(dropped)
-	out := make([]string, len(dropped))
-	copy(out, dropped)
-	savedMeta := make(map[string]*propertyGraphMeta, len(out))
-	savedGraph := make(map[string]*propertyGraph, len(out))
-	for _, name := range out {
-		savedMeta[name] = d.catalog.PropertyGraphs[name]
-		savedGraph[name] = d.propertyGraphs[name]
+	dropped := make([]droppedPropertyGraph, len(names))
+	for i, name := range names {
+		dropped[i] = droppedPropertyGraph{name: name, meta: d.catalog.PropertyGraphs[name], graph: d.propertyGraphs[name]}
 		delete(d.catalog.PropertyGraphs, name)
 		delete(d.propertyGraphs, name)
 	}
-	return out, savedMeta, savedGraph
+	return dropped
+}
+
+func (d *database) restorePropertyGraphsLocked(dropped []droppedPropertyGraph) {
+	for _, item := range dropped {
+		d.catalog.PropertyGraphs[item.name] = item.meta
+		if item.graph != nil {
+			d.propertyGraphs[item.name] = item.graph
+		}
+	}
 }
 
 func (d *database) checkDropIndexPropertyGraphLocked(tableName, indexName string) error {

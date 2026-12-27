@@ -713,6 +713,44 @@ func BenchmarkForeignKeyInsert(b *testing.B) {
 	}
 }
 
+func TestTxDropTableRestrictsAndCascadesOnlyReferencingForeignKeys(t *testing.T) {
+	db, _ := openFKTestDB(t)
+	mustExecFK(t, db, `CREATE TABLE parents (id INTEGER PRIMARY KEY)`)
+	mustExecFK(t, db, `CREATE TABLE owners (id INTEGER PRIMARY KEY)`)
+	mustExecFK(t, db, `CREATE TABLE children (
+		id INTEGER PRIMARY KEY,
+		parent_id INTEGER REFERENCES parents(id),
+		owner_id INTEGER REFERENCES owners(id)
+	)`)
+
+	restrict, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restrict.Exec(`DROP TABLE parents`); !errors.Is(err, ErrDependentObjects) {
+		t.Errorf("DROP TABLE without CASCADE = %v, want ErrDependentObjects", err)
+	}
+	if err := restrict.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+
+	cascade, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cascade.Rollback()
+	if _, err := cascade.Exec(`DROP TABLE parents CASCADE`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cascade.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	mustExecFK(t, db, `INSERT INTO children (id, parent_id) VALUES (1, 42)`)
+	if _, err := db.Exec(`INSERT INTO children (id, owner_id) VALUES (2, 42)`); !errors.Is(err, ErrForeignKeyViolation) {
+		t.Fatalf("unrelated foreign key after CASCADE = %v, want ErrForeignKeyViolation", err)
+	}
+}
+
 // TestMemoryDropTableCascadeDropsReferencingForeignKeys drops a referenced
 // table with CASCADE in a memory session: the child keeps its rows and loses
 // only the constraint, and a rolled-back drop keeps both.

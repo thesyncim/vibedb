@@ -98,10 +98,6 @@ type rbacRequirement struct {
 
 // --- vibejson catalog encoding & decoding ------------------------------------
 
-func appendCatalogRoles(w vibejson.TrustedAppender, roles map[string]*roleMeta) vibejson.TrustedAppender {
-	return appendCatalogMap(w, roles, appendRoleMeta)
-}
-
 func appendRoleMeta(w vibejson.TrustedAppender, meta *roleMeta) vibejson.TrustedAppender {
 	w = w.RawByteUnchecked('{')
 	first := true
@@ -200,10 +196,6 @@ func validateCatalogRoleName(name string) error {
 		return errors.New("vibedb: SQL catalog role cannot be named PUBLIC")
 	}
 	return nil
-}
-
-func decodeCatalogRoles(c *vibejson.DecodeCursor, dst *map[string]*roleMeta) error {
-	return decodeCatalogMap(c, dst, "SQL catalog roles", "vibedb: SQL catalog roles must be a JSON object", "roles", "role", true)
 }
 
 func decodeRoleMetaVibe(c *vibejson.DecodeCursor, dst *roleMeta) error {

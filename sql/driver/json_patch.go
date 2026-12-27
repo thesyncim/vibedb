@@ -24,6 +24,44 @@ var (
 	jsonFalseBytes = []byte("false")
 )
 
+// appendDriverJSONString quotes JSON for internal probes and catalog rows.
+// Leave HTML characters and non-ASCII bytes unchanged.
+func appendDriverJSONString(dst []byte, s string) []byte {
+	const hex = "0123456789abcdef"
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x20 && b != '"' && b != '\\' {
+			continue
+		}
+		if i > start {
+			dst = append(dst, s[start:i]...)
+		}
+		switch b {
+		case '"', '\\':
+			dst = append(dst, '\\', b)
+		case '\b':
+			dst = append(dst, '\\', 'b')
+		case '\f':
+			dst = append(dst, '\\', 'f')
+		case '\n':
+			dst = append(dst, '\\', 'n')
+		case '\r':
+			dst = append(dst, '\\', 'r')
+		case '\t':
+			dst = append(dst, '\\', 't')
+		default:
+			dst = append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0x0f])
+		}
+		start = i + 1
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
 // appendJSONString appends s as a quoted, HTML-safe RFC 8259 JSON string to dst
 // using vibejson's SWAR+SIMD string encoder.
 func appendJSONString(dst []byte, s string) []byte {

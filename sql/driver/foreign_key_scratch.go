@@ -170,7 +170,7 @@ type fkPlanScratch struct {
 	next      uint8
 	schema    *database
 	wrappers  []*table
-	seen      sota6SeenTuples
+	seen      fkTupleSet
 }
 
 func newFKMutationPlan(db *database, transaction *tx, env ExprEnv) *fkMutationPlan {
@@ -390,11 +390,9 @@ func (p *fkMutationPlan) close() {
 	}
 	clear(p.insertTape[:cap(p.insertTape)])
 	p.triggerOwner, p.memoryConn, p.memory, p.actions = nil, nil, nil, nil
-	for i := range p.commitWritesN {
-		p.commitWritesInline[i] = sota6CommitWrite{}
-	}
-	p.commitWritesN = 0
-	p.db, p.tx, p.env, p.commitWrites = nil, nil, ExprEnv{}, nil
+	clear(p.commitInline[:])
+	p.commitTables = nil
+	p.db, p.tx, p.env = nil, nil, ExprEnv{}
 	fkPlans.Put(p)
 }
 
@@ -448,7 +446,7 @@ func (p *fkMutationPlan) pointers(paths []string) ([]vibejson.CompiledPointer, e
 	return ptrs, err
 }
 
-type sota6SeenTuples struct {
+type fkTupleSet struct {
 	arena    [512]byte
 	used     int
 	spans    [16]struct{ off, n uint16 }
@@ -456,7 +454,7 @@ type sota6SeenTuples struct {
 	overflow *bytemap.Set
 }
 
-func (s *sota6SeenTuples) reset() {
+func (s *fkTupleSet) reset() {
 	s.used = 0
 	s.count = 0
 	if s.overflow != nil {
@@ -464,7 +462,7 @@ func (s *sota6SeenTuples) reset() {
 	}
 }
 
-func (s *sota6SeenTuples) has(key []byte) bool {
+func (s *fkTupleSet) has(key []byte) bool {
 	for i := range s.count {
 		sp := s.spans[i]
 		if int(sp.n) == len(key) && string(s.arena[sp.off:sp.off+sp.n]) == byteview.String(key) {
@@ -477,7 +475,7 @@ func (s *sota6SeenTuples) has(key []byte) bool {
 	return false
 }
 
-func (s *sota6SeenTuples) add(key []byte) bool {
+func (s *fkTupleSet) add(key []byte) bool {
 	if s.has(key) {
 		return false
 	}

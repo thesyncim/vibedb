@@ -14,18 +14,7 @@ var catalogFormatMigrations = func() *clusterversion.FormatMigrationRegistry[*ca
 	// v1.1 and preserve backward-compatible schema metadata without rewriting
 	// replicated canonical images.
 	if err := reg.Register(clusterversion.FormatV1_0, clusterversion.FormatV1_1, func(c *catalogFile) error {
-		if c.Tables == nil {
-			c.Tables = make(map[string]*tableMeta)
-		}
-		if c.Views == nil {
-			c.Views = make(map[string]*viewMeta)
-		}
-		if c.PropertyGraphs == nil {
-			c.PropertyGraphs = make(map[string]*propertyGraphMeta)
-		}
-		if c.Sequences == nil {
-			c.Sequences = make(map[string]*sequenceMeta)
-		}
+		c.ensureObjectMaps()
 		// Standalone catalogs record the upgraded format_version explicitly;
 		// replicated shard catalogs keep empty format_version if originally
 		// unversioned so canonical shard image digests stay byte-identical.

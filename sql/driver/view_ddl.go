@@ -75,11 +75,9 @@ func (c *conn) prepareViewDDL(
 					tree.CreateView.Name, tree.CreateView.Pos, t,
 				)
 			}
-			var effGraphs map[string]*propertyGraphMeta
+			effGraphs := c.db.catalog.PropertyGraphs
 			if c.tx != nil && c.tx.ddl != nil {
 				effGraphs = c.tx.effectivePropertyGraphsLocked()
-			} else {
-				effGraphs = c.db.catalog.PropertyGraphs
 			}
 			if _, isGraph := effGraphs[tree.CreateView.Name]; isGraph {
 				c.db.mu.RUnlock()
@@ -115,11 +113,9 @@ func (c *conn) prepareViewDDL(
 		}
 		_, viewExists := catalogViews[tree.DropView.Name]
 		tbl, tableExists := catalogTables[tree.DropView.Name]
-		var effGraphs map[string]*propertyGraphMeta
+		effGraphs := c.db.catalog.PropertyGraphs
 		if c.tx != nil && c.tx.ddl != nil {
 			effGraphs = c.tx.effectivePropertyGraphsLocked()
-		} else {
-			effGraphs = c.db.catalog.PropertyGraphs
 		}
 		_, graphExists := effGraphs[tree.DropView.Name]
 		c.db.mu.RUnlock()
@@ -437,8 +433,6 @@ func (d *database) revalidateDependentViewsLocked(
 			break
 		}
 	}
-	candidateViews := &viewOverlayResolver{base: d.catalog.Views}
-	candidateViews.set(replacedName, candidateMeta)
 
 	// Topological sort of affected views (dependency before dependent) with
 	// deterministic lexicographical tie-breaking.
@@ -467,11 +461,11 @@ func (d *database) revalidateDependentViewsLocked(
 		}
 	}
 	sortReady(ready)
-	order := make([]uint32, 0, nAffected)
+	order := make([]string, 0, nAffected)
 	for len(ready) > 0 {
 		curr := ready[0]
 		ready = ready[1:]
-		order = append(order, curr)
+		order = append(order, nodes[curr].name)
 		for _, next := range nodes[curr].dependents {
 			nodes[next].inDegree--
 			if nodes[next].inDegree == 0 {
@@ -489,27 +483,41 @@ func (d *database) revalidateDependentViewsLocked(
 			}
 		}
 		sortReady(rem)
-		order = append(order, rem...)
+		for _, i := range rem {
+			order = append(order, nodes[i].name)
+		}
 	}
 
-	updated := make([]namedViewMeta, 0, len(order))
-	for _, nodeIdx := range order {
-		depName := nodes[nodeIdx].name
-		old := d.catalog.Views[depName]
+	return rebuildDependentViews(ctx, cancel, replacedName, candidateMeta, d.catalog.Views, d.tables, order)
+}
+
+// Durable views use dependency order. Transactional and memory catalogs
+// validate in name order so the first reported invalid view stays stable.
+func rebuildDependentViews[T *table | *tempTable](
+	ctx context.Context, cancel *query.CancelFlag, replacedName string, candidateMeta *viewMeta,
+	views map[string]*viewMeta, tables map[string]T, order []string,
+) ([]namedViewMeta, error) {
+	if len(order) == 0 {
+		return nil, nil
+	}
+	candidate := &viewOverlayResolver{base: views, overlay: make([]namedViewMeta, 0, len(order)+1)}
+	candidate.set(replacedName, candidateMeta)
+	for _, name := range order {
+		old := views[name]
 		rebuilt, err := buildViewMetaWithResolver(
-			ctx, cancel, depName, old.Query, old.Columns,
-			candidateViews, candidateViews.lookup, d.tables, 0,
+			ctx, cancel, name, old.Query, old.Columns,
+			candidate, candidate.lookup, tables, 0,
 		)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"vibedb: cannot replace view %q because dependent view %q would become invalid: %w",
-				replacedName, depName, err,
+				replacedName, name, err,
 			)
 		}
-		candidateViews.set(depName, rebuilt)
-		updated = append(updated, namedViewMeta{name: depName, meta: rebuilt})
+		candidate.set(name, rebuilt)
 	}
-	return updated, nil
+	// The caller already has the replacement in slot zero.
+	return candidate.overlay[1:], nil
 }
 
 func (d *database) dropViewLocked(
@@ -603,15 +611,31 @@ func appendDependentViews(dst []string, views map[string]*viewMeta, root string,
 	start := len(dst)
 	var seen bytemap.Set
 	const setThreshold = 8
-	for candidate, meta := range views {
-		if candidate == root || meta == nil {
-			continue
+	contains := func(name string) bool {
+		if seen.Len() != 0 {
+			return seen.HasString(name)
 		}
-		deps := meta.TableDependencies
-		if rootIsView {
-			deps = meta.ViewDependencies
-		}
-		if slices.Contains(deps, root) {
+		return slices.Contains(dst[start:], name)
+	}
+	// Find direct dependencies first, then include any view that uses one
+	// already found. A single pass can pick up an entire level of siblings.
+	for {
+		before := len(dst)
+		for candidate, meta := range views {
+			if candidate == root || meta == nil {
+				continue
+			}
+			if before == start {
+				deps := meta.TableDependencies
+				if rootIsView {
+					deps = meta.ViewDependencies
+				}
+				if !slices.Contains(deps, root) {
+					continue
+				}
+			} else if contains(candidate) || !slices.ContainsFunc(meta.ViewDependencies, contains) {
+				continue
+			}
 			dst = append(dst, candidate)
 			if seen.Len() != 0 {
 				seen.AddString(candidate)
@@ -622,34 +646,8 @@ func appendDependentViews(dst []string, views map[string]*viewMeta, root string,
 				}
 			}
 		}
-	}
-	if len(dst) == start {
-		return dst
-	}
-	for head := start; head < len(dst); head++ {
-		cur := dst[head]
-		for candidate, meta := range views {
-			if candidate == root || meta == nil {
-				continue
-			}
-			if seen.Len() != 0 {
-				if seen.HasString(candidate) {
-					continue
-				}
-			} else if slices.Contains(dst[start:], candidate) {
-				continue
-			}
-			if slices.Contains(meta.ViewDependencies, cur) {
-				dst = append(dst, candidate)
-				if seen.Len() != 0 {
-					seen.AddString(candidate)
-				} else if len(dst)-start > setThreshold {
-					seen.Reserve(len(dst) - start)
-					for _, s := range dst[start:] {
-						seen.AddString(s)
-					}
-				}
-			}
+		if before == len(dst) || len(dst)-start == len(views) {
+			break
 		}
 	}
 	sort.Strings(dst[start:])
@@ -661,21 +659,26 @@ func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []
 	return appendDependentViews(nil, views, root, rootIsView)
 }
 
-func (d *database) firstDependentViewLocked(name string, view bool) string {
-	var first string
-	for candidate, meta := range d.catalog.Views {
+func firstDependentView(views map[string]*viewMeta, name string, isView bool) string {
+	var best string
+	for candidate, meta := range views {
 		if candidate == name || meta == nil {
 			continue
 		}
-		dependencies := meta.TableDependencies
-		if view {
-			dependencies = meta.ViewDependencies
+		if best != "" && candidate >= best {
+			continue
 		}
-		if slices.Contains(dependencies, name) {
-			if first == "" || candidate < first {
-				first = candidate
-			}
+		list := meta.TableDependencies
+		if isView {
+			list = meta.ViewDependencies
+		}
+		if slices.Contains(list, name) {
+			best = candidate
 		}
 	}
-	return first
+	return best
+}
+
+func (d *database) firstDependentViewLocked(name string, view bool) string {
+	return firstDependentView(d.catalog.Views, name, view)
 }

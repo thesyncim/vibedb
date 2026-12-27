@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	sqldriver "database/sql/driver"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -203,68 +202,50 @@ func (c *conn) materializeDocIDsToSegment(
 	return query.FromSegment(&c.pointDocs), nil
 }
 
-func loadSidecarMapFile(path string, magic [8]byte) (tableGen uint64, nextDocID uint64, docIDToKey []string, keyToDocID map[string]uint64, err error) {
-	raw, err := readFileChecked(path, magic)
-	if err != nil {
-		return 0, 0, nil, nil, err
+func (c *conn) materializeDocIDSlabToSegment(
+	ctx context.Context,
+	t *table,
+	snap *durable.Snapshot,
+	docIDToKey *bytemap.OrderedSlab,
+	docIDDead []uint64,
+	docIDs []uint64,
+) (query.Source, error) {
+	if len(docIDs) == 0 {
+		return query.FromSnapshot(store.Snapshot{}), nil
 	}
-	payloadEnd := len(raw) - sha256.Size
-	tableGen = binary.LittleEndian.Uint64(raw[12:20])
-	nextDocID = binary.LittleEndian.Uint64(raw[20:28])
-	count := binary.LittleEndian.Uint32(raw[28:32])
-	if nextDocID > 1<<28 {
-		return 0, 0, nil, nil, errors.New("vibedb: sidecar map nextDocID exceeds bounds")
-	}
-	docIDToKey = make([]string, nextDocID+1)
-	keyToDocID = make(map[string]uint64, int(count))
-
-	off := 32
-	for i := uint32(0); i < count; i++ {
-		if off+12 > payloadEnd {
-			return 0, 0, nil, nil, errors.New("vibedb: truncated sidecar map entry")
+	c.pointDocs.Reset()
+	document := c.pointRaw[:0]
+	for i, docID := range docIDs {
+		if i&31 == 0 {
+			if err := contextCheckpoint(ctx); err != nil {
+				c.pointRaw = document
+				c.pointDocs.Reset()
+				return query.Source{}, err
+			}
 		}
-		docID := binary.LittleEndian.Uint64(raw[off : off+8])
-		off += 8
-		klen := int(binary.LittleEndian.Uint32(raw[off : off+4]))
-		off += 4
-		if klen < 0 || off+klen > payloadEnd {
-			return 0, 0, nil, nil, errors.New("vibedb: truncated sidecar map key")
+		key := docIDSlabKey(docIDToKey, docIDDead, docID)
+		if len(key) == 0 {
+			continue
 		}
-		key := string(raw[off : off+klen])
-		off += klen
-		if docID == 0 || docID > nextDocID {
-			return 0, 0, nil, nil, errors.New("vibedb: sidecar map docID out of range")
+		var found bool
+		var err error
+		document, found, err = snapshotAppendRawForTable(t, snap, document[:0], key)
+		if err != nil {
+			c.pointRaw = document
+			c.pointDocs.Reset()
+			return query.Source{}, err
 		}
-		docIDToKey[docID] = key
-		keyToDocID[key] = docID
+		if !found {
+			continue
+		}
+		if _, err := c.pointDocs.Append(document); err != nil {
+			c.pointRaw = document
+			c.pointDocs.Reset()
+			return query.Source{}, err
+		}
 	}
-	if off != payloadEnd {
-		return 0, 0, nil, nil, errors.New("vibedb: trailing bytes in sidecar map file")
-	}
-	return tableGen, nextDocID, docIDToKey, keyToDocID, nil
-}
-
-func readFileChecked(path string, magic [8]byte) ([]byte, error) {
-	raw, err := osReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	const minSize = 8 + 4 + 8 + 8 + 4 + sha256.Size
-	if len(raw) < minSize {
-		return nil, errors.New("vibedb: truncated sidecar map file")
-	}
-	payloadEnd := len(raw) - sha256.Size
-	sum := sha256.Sum256(raw[:payloadEnd])
-	if !bytes.Equal(sum[:], raw[payloadEnd:]) {
-		return nil, errors.New("vibedb: sidecar map checksum mismatch")
-	}
-	if !bytes.Equal(raw[0:8], magic[:]) {
-		return nil, errors.New("vibedb: invalid sidecar map magic")
-	}
-	if ver := binary.LittleEndian.Uint32(raw[8:12]); ver != 1 {
-		return nil, fmt.Errorf("vibedb: unsupported sidecar map version %d", ver)
-	}
-	return raw, nil
+	c.pointRaw = document
+	return query.FromSegment(&c.pointDocs), nil
 }
 
 // --- Unified Lifecycle Dispatchers -------------------------------------------

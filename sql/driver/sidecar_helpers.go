@@ -9,8 +9,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-var osReadFile = os.ReadFile
-
 // ErrExclusionViolation reports that an INSERT or UPDATE conflicts with an
 // existing row under a declared EXCLUDE USING gist constraint (PostgreSQL
 // SQLSTATE 23P01: exclusion_violation).

@@ -68,9 +68,8 @@ func TestNoscanPropertyGraphChecksUnrelatedZeroAlloc(t *testing.T) {
 		if err := checkPropertyGraphsForTableAlter(graphs, "unrelated", sqlast.AlterRenameTable, "", &tableMeta{}, nil, false); err != nil {
 			t.Fatal(err)
 		}
-		dropped, sm, sg := d.dropDependentPropertyGraphsLocked("unrelated")
-		if len(dropped) != 0 || sm != nil || sg != nil {
-			t.Fatalf("unexpected drop: %v %v %v", dropped, sm, sg)
+		if dropped := d.dropDependentPropertyGraphsLocked("unrelated"); dropped != nil {
+			t.Fatalf("unexpected drop: %v", dropped)
 		}
 	}); allocs != 0 {
 		t.Fatalf("unrelated property graph checks allocated %.2f times, want 0", allocs)
@@ -180,6 +179,14 @@ func TestNoscanDependentViewsAndFirstDependentZeroAlloc(t *testing.T) {
 	if !slices.Equal(gotLarge, wantLarge) {
 		t.Fatalf("dependentViews(large) mismatch: got len=%d want len=%d", len(gotLarge), len(wantLarge))
 	}
+
+	// An existing destination prefix is neither a dependency nor part of the sort.
+	large["unrelated"] = &viewMeta{ViewDependencies: []string{"z_prefix"}}
+	large["v_00"].ViewDependencies = []string{"v_31"}
+	gotLarge = appendDependentViews([]string{"z_prefix"}, large, "v_00", true)
+	if gotLarge[0] != "z_prefix" || !slices.Equal(gotLarge[1:], wantLarge[1:]) {
+		t.Fatalf("view dependencies with a cycle = %v", gotLarge)
+	}
 }
 
 func TestNoscanProcedureSnapValueEmbedded(t *testing.T) {
@@ -274,5 +281,42 @@ func BenchmarkViewOverlayResolverLookup(b *testing.B) {
 		if r.lookup("v_09") == nil {
 			b.Fatal("miss")
 		}
+	}
+}
+
+func TestPropertyGraphCascadeRestoresMetadataAndLiveGraphs(t *testing.T) {
+	d := &database{propertyGraphs: make(map[string]*propertyGraph)}
+	d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
+	unrelated := &propertyGraphMeta{Vertices: "others", Edges: "edges"}
+	d.catalog.PropertyGraphs["keep"] = unrelated
+	var names []string
+	var metas []*propertyGraphMeta
+	var live []*propertyGraph
+	for i := range 12 {
+		name := fmt.Sprintf("g_%02d", i)
+		meta := &propertyGraphMeta{Vertices: "target", Edges: "edges"}
+		if i%2 == 0 {
+			meta.Vertices, meta.Edges = "vertices", "target"
+		}
+		d.catalog.PropertyGraphs[name] = meta
+		if i != 0 {
+			d.propertyGraphs[name] = &propertyGraph{}
+		}
+		names = append(names, name)
+		metas = append(metas, meta)
+		live = append(live, d.propertyGraphs[name])
+	}
+	dropped := d.dropDependentPropertyGraphsLocked("target")
+	if len(dropped) != len(names) || len(d.propertyGraphs) != 0 || len(d.catalog.PropertyGraphs) != 1 || d.catalog.PropertyGraphs["keep"] != unrelated {
+		t.Fatalf("cascade left %d definitions, %d live graphs and %d saved entries", len(d.catalog.PropertyGraphs), len(d.propertyGraphs), len(dropped))
+	}
+	d.restorePropertyGraphsLocked(dropped)
+	for i, name := range names {
+		if dropped[i].name != name || d.catalog.PropertyGraphs[name] != metas[i] || d.propertyGraphs[name] != live[i] {
+			t.Fatalf("graph %q did not round-trip", name)
+		}
+	}
+	if _, ok := d.propertyGraphs[names[0]]; ok {
+		t.Fatal("restored a missing compiled graph")
 	}
 }
