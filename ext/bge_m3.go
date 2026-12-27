@@ -10,6 +10,8 @@ import (
 	"github.com/thesyncim/vibedb/internal/hybrid"
 )
 
+const defaultRRFK = float64(hybrid.DefaultRRFK)
+
 // parseTokenMatrixF32 parses a JSON 2D array of float32 token vectors
 // (`[[0.1,0.2],[0.3,0.4]]`) into dst with zero heap allocations once dst has
 // capacity. Returns the flat token slice and the uniform per-token dimension.
@@ -49,9 +51,6 @@ func parseTokenMatrixF32(dst []float32, b []byte) ([]float32, int, error) {
 				v, err := parseFloat64Bytes(b[numStart:i])
 				if err != nil {
 					return out, 0, err
-				}
-				if math.IsNaN(v) || math.IsInf(v, 0) {
-					return out, 0, errInvalidText("non-finite float in token vector")
 				}
 				out = append(out, float32(v))
 				i = skipWS(b, i)
@@ -95,17 +94,6 @@ func parseTokenMatrixF32(dst []float32, b []byte) ([]float32, int, error) {
 		}
 		return out, 0, errInvalidText("unexpected character in token matrix")
 	}
-}
-
-func skipWS(b []byte, i int) int {
-	for i < len(b) && isWS(b[i]) {
-		i++
-	}
-	return i
-}
-
-func isWS(c byte) bool {
-	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // evalColBERTMaxSim evaluates colbert_maxsim(query_tokens, doc_tokens [, dim])
@@ -177,48 +165,4 @@ func evalColBERTMaxSim(dst []byte, args []Arg) ([]byte, Kind, bool, error) {
 	}
 	vectorScratchPool.Put(sc)
 	return AppendFloat64(dst, score), KindFloat64, false, nil
-}
-
-// evalRRFScore evaluates rrf_score(rank [, k]) = 1.0 / (k + rank), defaulting
-// k to hybrid.DefaultRRFK (60.0), at 0 B/op, 0 allocs/op.
-func evalRRFScore(dst []byte, args []Arg) ([]byte, Kind, bool, error) {
-	if len(args) < 1 || len(args) > 2 {
-		return dst, KindNull, false, errInvalidArg("rrf_score expects 1 or 2 arguments")
-	}
-	rank, ok := argAsFloat64(args[0])
-	if !ok {
-		return dst, KindNull, false, errInvalidArg("rrf_score rank must be numeric")
-	}
-	k := float64(hybrid.DefaultRRFK)
-	if len(args) == 2 {
-		kv, ok := argAsFloat64(args[1])
-		if !ok || kv < 0 {
-			return dst, KindNull, false, errInvalidArg("rrf_score k must be a non-negative number")
-		}
-		k = kv
-	}
-	if rank <= 0 || k+rank <= 0 {
-		return AppendFloat64(dst, 0), KindFloat64, false, nil
-	}
-	return AppendFloat64(dst, 1.0/(k+rank)), KindFloat64, false, nil
-}
-
-func argAsFloat64(a Arg) (float64, bool) {
-	switch a.Kind {
-	case KindInt64:
-		return float64(a.Int64), true
-	case KindFloat64:
-		if math.IsNaN(a.Float) || math.IsInf(a.Float, 0) {
-			return 0, false
-		}
-		return a.Float, true
-	case KindText, KindBytes:
-		v, err := parseFloat64Bytes(a.Bytes)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			return 0, false
-		}
-		return v, true
-	default:
-		return 0, false
-	}
 }

@@ -396,7 +396,7 @@ func TestTinCacheEvictionAndEmptySegments(t *testing.T) {
 		t.Fatalf("empty TinSegments len = %d, want 0", len(segs))
 	}
 
-	// Capture maxTinCacheStates distinct states and populate t1 for each.
+	// Backfill more states than the cache can retain.
 	snaps := make([]Snapshot, 0, maxTinCacheStates+2)
 	for i := range maxTinCacheStates + 2 {
 		if _, err := c.Put(fmt.Sprintf("k%d", i), []byte(`{"a":"alpha","b":"beta"}`)); err != nil {
@@ -415,6 +415,21 @@ func TestTinCacheEvictionAndEmptySegments(t *testing.T) {
 		c.mu.Unlock()
 		if cached > maxTinCacheStates {
 			t.Fatalf("tinCache grew to %d after BackfillIndex, want <= %d", cached, maxTinCacheStates)
+		}
+	}
+
+	// Even an evicted snapshot must rebuild against its own generation.
+	for i, snap := range snaps {
+		ix, err := c.TinIndex(snap, "t1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		q, err := ix.ParseTINQL("alpha")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := len(ix.Match(q, nil)); got != i+1 {
+			t.Fatalf("snapshot %d matched %d rows, want %d", i, got, i+1)
 		}
 	}
 

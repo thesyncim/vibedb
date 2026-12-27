@@ -27,317 +27,6 @@ var vectorScratchPool = sync.Pool{
 	},
 }
 
-// Dispatch hooks overridden in vector_simd_arm64.go (NEON) and
-// vector_simd_amd64.go (AVX2+FMA) when GOEXPERIMENT=simd is active.
-var (
-	l2DistSqF32Impl     = l2DistSqF32Scalar
-	cosineDistF32Impl   = cosineDistF32Scalar
-	innerProductF32Impl = innerProductF32Scalar
-	l1DistF32Impl       = l1DistF32Scalar
-	normSqF32Impl       = normSqF32Scalar
-
-	l2DistSqF64Impl     = l2DistSqF64Scalar
-	cosineDistF64Impl   = cosineDistF64Scalar
-	innerProductF64Impl = innerProductF64Scalar
-	l1DistF64Impl       = l1DistF64Scalar
-	normSqF64Impl       = normSqF64Scalar
-)
-
-// --- Public zero-alloc float32 / float64 vector kernels ----------------------
-
-// L2DistanceF32 computes Euclidean distance sqrt(sum((a[i]-b[i])^2)).
-func L2DistanceF32(a, b []float32) float64 {
-	return math.Sqrt(l2DistSqF32Impl(a, b))
-}
-
-// CosineDistanceF32 computes 1 - (a·b)/(||a||*||b||) in a single fused pass.
-// Returns NaN if either vector has zero norm, matching pgvector.
-func CosineDistanceF32(a, b []float32) float64 {
-	return cosineDistF32Impl(a, b)
-}
-
-// InnerProductF32 computes the dot product sum(a[i]*b[i]).
-func InnerProductF32(a, b []float32) float64 {
-	return innerProductF32Impl(a, b)
-}
-
-// L1DistanceF32 computes Manhattan distance sum(|a[i]-b[i]|).
-func L1DistanceF32(a, b []float32) float64 {
-	return l1DistF32Impl(a, b)
-}
-
-// VectorNormF32 computes Euclidean L2 norm sqrt(sum(a[i]^2)).
-func VectorNormF32(a []float32) float64 {
-	return math.Sqrt(normSqF32Impl(a))
-}
-
-// L2DistanceF64 computes Euclidean distance for float64 vectors.
-func L2DistanceF64(a, b []float64) float64 {
-	return math.Sqrt(l2DistSqF64Impl(a, b))
-}
-
-// CosineDistanceF64 computes 1 - (a·b)/(||a||*||b||) for float64 vectors.
-func CosineDistanceF64(a, b []float64) float64 {
-	return cosineDistF64Impl(a, b)
-}
-
-// InnerProductF64 computes the dot product sum(a[i]*b[i]) for float64 vectors.
-func InnerProductF64(a, b []float64) float64 {
-	return innerProductF64Impl(a, b)
-}
-
-// L1DistanceF64 computes Manhattan distance sum(|a[i]-b[i]|) for float64 vectors.
-func L1DistanceF64(a, b []float64) float64 {
-	return l1DistF64Impl(a, b)
-}
-
-// VectorNormF64 computes Euclidean L2 norm for float64 vectors.
-func VectorNormF64(a []float64) float64 {
-	return math.Sqrt(normSqF64Impl(a))
-}
-
-// --- Portable 4x-unrolled scalar reference kernels ---------------------------
-
-func l2DistSqF32Scalar(a, b []float32) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		d0 := float64(a[i]) - float64(b[i])
-		d1 := float64(a[i+1]) - float64(b[i+1])
-		d2 := float64(a[i+2]) - float64(b[i+2])
-		d3 := float64(a[i+3]) - float64(b[i+3])
-		s0 += d0 * d0
-		s1 += d1 * d1
-		s2 += d2 * d2
-		s3 += d3 * d3
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		d := float64(a[i]) - float64(b[i])
-		sum += d * d
-	}
-	return sum
-}
-
-func cosineDistF32Scalar(a, b []float32) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var dot0, dot1, na0, na1, nb0, nb1 float64
-	i := 0
-	for ; i+2 <= n; i += 2 {
-		a0, b0 := float64(a[i]), float64(b[i])
-		a1, b1 := float64(a[i+1]), float64(b[i+1])
-		dot0 += a0 * b0
-		dot1 += a1 * b1
-		na0 += a0 * a0
-		na1 += a1 * a1
-		nb0 += b0 * b0
-		nb1 += b1 * b1
-	}
-	dot := dot0 + dot1
-	na := na0 + na1
-	nb := nb0 + nb1
-	for ; i < n; i++ {
-		av, bv := float64(a[i]), float64(b[i])
-		dot += av * bv
-		na += av * av
-		nb += bv * bv
-	}
-	return finalizeCosine(dot, na, nb)
-}
-
-func finalizeCosine(dot, normASq, normBSq float64) float64 {
-	denom := math.Sqrt(normASq * normBSq)
-	if denom == 0 {
-		return math.NaN()
-	}
-	sim := dot / denom
-	if sim > 1.0 {
-		sim = 1.0
-	} else if sim < -1.0 {
-		sim = -1.0
-	}
-	return 1.0 - sim
-}
-
-func innerProductF32Scalar(a, b []float32) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		s0 += float64(a[i]) * float64(b[i])
-		s1 += float64(a[i+1]) * float64(b[i+1])
-		s2 += float64(a[i+2]) * float64(b[i+2])
-		s3 += float64(a[i+3]) * float64(b[i+3])
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		sum += float64(a[i]) * float64(b[i])
-	}
-	return sum
-}
-
-func l1DistF32Scalar(a, b []float32) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		s0 += math.Abs(float64(a[i]) - float64(b[i]))
-		s1 += math.Abs(float64(a[i+1]) - float64(b[i+1]))
-		s2 += math.Abs(float64(a[i+2]) - float64(b[i+2]))
-		s3 += math.Abs(float64(a[i+3]) - float64(b[i+3]))
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		sum += math.Abs(float64(a[i]) - float64(b[i]))
-	}
-	return sum
-}
-
-func normSqF32Scalar(a []float32) float64 {
-	n := len(a)
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		v0, v1, v2, v3 := float64(a[i]), float64(a[i+1]), float64(a[i+2]), float64(a[i+3])
-		s0 += v0 * v0
-		s1 += v1 * v1
-		s2 += v2 * v2
-		s3 += v3 * v3
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		v := float64(a[i])
-		sum += v * v
-	}
-	return sum
-}
-
-func l2DistSqF64Scalar(a, b []float64) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		d0 := a[i] - b[i]
-		d1 := a[i+1] - b[i+1]
-		d2 := a[i+2] - b[i+2]
-		d3 := a[i+3] - b[i+3]
-		s0 += d0 * d0
-		s1 += d1 * d1
-		s2 += d2 * d2
-		s3 += d3 * d3
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		d := a[i] - b[i]
-		sum += d * d
-	}
-	return sum
-}
-
-func cosineDistF64Scalar(a, b []float64) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var dot0, dot1, na0, na1, nb0, nb1 float64
-	i := 0
-	for ; i+2 <= n; i += 2 {
-		a0, b0 := a[i], b[i]
-		a1, b1 := a[i+1], b[i+1]
-		dot0 += a0 * b0
-		dot1 += a1 * b1
-		na0 += a0 * a0
-		na1 += a1 * a1
-		nb0 += b0 * b0
-		nb1 += b1 * b1
-	}
-	dot := dot0 + dot1
-	na := na0 + na1
-	nb := nb0 + nb1
-	for ; i < n; i++ {
-		av, bv := a[i], b[i]
-		dot += av * bv
-		na += av * av
-		nb += bv * bv
-	}
-	return finalizeCosine(dot, na, nb)
-}
-
-func innerProductF64Scalar(a, b []float64) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		s0 += a[i] * b[i]
-		s1 += a[i+1] * b[i+1]
-		s2 += a[i+2] * b[i+2]
-		s3 += a[i+3] * b[i+3]
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		sum += a[i] * b[i]
-	}
-	return sum
-}
-
-func l1DistF64Scalar(a, b []float64) float64 {
-	n := len(a)
-	if len(b) < n {
-		n = len(b)
-	}
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		s0 += math.Abs(a[i] - b[i])
-		s1 += math.Abs(a[i+1] - b[i+1])
-		s2 += math.Abs(a[i+2] - b[i+2])
-		s3 += math.Abs(a[i+3] - b[i+3])
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		sum += math.Abs(a[i] - b[i])
-	}
-	return sum
-}
-
-func normSqF64Scalar(a []float64) float64 {
-	n := len(a)
-	var s0, s1, s2, s3 float64
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		v0, v1, v2, v3 := a[i], a[i+1], a[i+2], a[i+3]
-		s0 += v0 * v0
-		s1 += v1 * v1
-		s2 += v2 * v2
-		s3 += v3 * v3
-	}
-	sum := (s0 + s1) + (s2 + s3)
-	for ; i < n; i++ {
-		v := a[i]
-		sum += v * v
-	}
-	return sum
-}
-
 // --- Zero-alloc pgvector text / packed-byte decoders -------------------------
 
 var pow10Table = [...]float64{
@@ -346,6 +35,8 @@ var pow10Table = [...]float64{
 	1e20, 1e21, 1e22,
 }
 
+// parseFloat64Bytes only returns finite values on success. The fast path
+// bounds both mantissa and exponent. The fallback rejects NaN and infinity.
 func parseFloat64Bytes(b []byte) (float64, error) {
 	if len(b) == 0 {
 		return 0, errInvalidText("empty number in vector literal")
@@ -440,13 +131,21 @@ func parseFloat64Bytes(b []byte) (float64, error) {
 	return v, nil
 }
 
-func trimASCIIWhitespace(b []byte) []byte {
-	start := 0
-	for start < len(b) && (b[start] == ' ' || b[start] == '\t' || b[start] == '\n' || b[start] == '\r') {
-		start++
+func skipWS(b []byte, i int) int {
+	for i < len(b) && isWS(b[i]) {
+		i++
 	}
+	return i
+}
+
+func isWS(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+func trimASCIIWhitespace(b []byte) []byte {
+	start := skipWS(b, 0)
 	end := len(b)
-	for end > start && (b[end-1] == ' ' || b[end-1] == '\t' || b[end-1] == '\n' || b[end-1] == '\r') {
+	for end > start && isWS(b[end-1]) {
 		end--
 	}
 	return b[start:end]
@@ -542,7 +241,8 @@ func evalVectorBinary(op vectorOp) ScalarFuncFunc {
 			return AppendFloat64(dst, applyVecOpF64(op, a.F64, b.F64)), KindFloat64, false, nil
 		}
 
-		// Packed float64 bytes path.
+		// A mixed pair can borrow one caller vector. Only retain decoded
+		// storage in the pool, or the next call could overwrite that input.
 		if a.Kind == KindVector64 || b.Kind == KindVector64 {
 			sc := vectorScratchPool.Get().(*vectorScratch)
 			va, err := argToF64(sc.f64a[:0], a)
@@ -550,13 +250,17 @@ func evalVectorBinary(op vectorOp) ScalarFuncFunc {
 				vectorScratchPool.Put(sc)
 				return dst, KindNull, false, err
 			}
-			sc.f64a = va
+			if a.Kind != KindVector64 || a.F64 == nil {
+				sc.f64a = va
+			}
 			vb, err := argToF64(sc.f64b[:0], b)
 			if err != nil {
 				vectorScratchPool.Put(sc)
 				return dst, KindNull, false, err
 			}
-			sc.f64b = vb
+			if b.Kind != KindVector64 || b.F64 == nil {
+				sc.f64b = vb
+			}
 			if len(va) != len(vb) {
 				la, lb := len(va), len(vb)
 				vectorScratchPool.Put(sc)
@@ -768,6 +472,14 @@ func evalVectorNorm(dst []byte, args []Arg) ([]byte, Kind, bool, error) {
 
 // --- Vectorized BatchFunc implementations (0 B/op, 0 allocs/op) --------------
 
+// A broadcast vector starts at offset zero in every row.
+func (c *BatchColumn) vectorStride() int {
+	if c.Broadcast {
+		return 0
+	}
+	return c.Dims
+}
+
 func evalBatchVectorBinary(op vectorOp) BatchFuncFunc {
 	return func(rows int, inputs []BatchColumn, out *BatchOutput) error {
 		if len(inputs) != 2 {
@@ -782,23 +494,16 @@ func evalBatchVectorBinary(op vectorOp) BatchFuncFunc {
 		if rows == 0 {
 			return nil
 		}
+		strideA, strideB := a.vectorStride(), b.vectorStride()
 		if a.Kind == KindVector32 && b.Kind == KindVector32 {
 			for i := 0; i < rows; i++ {
 				if a.IsNull(i) || b.IsNull(i) {
 					out.Nulls[i] = true
 					continue
 				}
-				var va, vb []float32
-				if a.Broadcast {
-					va = a.Float32[:dims]
-				} else {
-					va = a.Float32[i*dims : (i+1)*dims]
-				}
-				if b.Broadcast {
-					vb = b.Float32[:dims]
-				} else {
-					vb = b.Float32[i*dims : (i+1)*dims]
-				}
+				ai, bi := i*strideA, i*strideB
+				va := a.Float32[ai : ai+dims]
+				vb := b.Float32[bi : bi+dims]
 				dst[i] = applyVecOpF32(op, va, vb)
 			}
 			return nil
@@ -809,17 +514,9 @@ func evalBatchVectorBinary(op vectorOp) BatchFuncFunc {
 					out.Nulls[i] = true
 					continue
 				}
-				var va, vb []float64
-				if a.Broadcast {
-					va = a.Float64[:dims]
-				} else {
-					va = a.Float64[i*dims : (i+1)*dims]
-				}
-				if b.Broadcast {
-					vb = b.Float64[:dims]
-				} else {
-					vb = b.Float64[i*dims : (i+1)*dims]
-				}
+				ai, bi := i*strideA, i*strideB
+				va := a.Float64[ai : ai+dims]
+				vb := b.Float64[bi : bi+dims]
 				dst[i] = applyVecOpF64(op, va, vb)
 			}
 			return nil
@@ -833,7 +530,7 @@ func evalBatchVectorNorm(rows int, inputs []BatchColumn, out *BatchOutput) error
 		return errInvalidArg("batch vector_norm expects 1 input column")
 	}
 	a := &inputs[0]
-	dims := a.Dims
+	dims, stride := a.Dims, a.vectorStride()
 	dst := out.ResetFloat64(rows)
 	if rows == 0 {
 		return nil
@@ -844,12 +541,8 @@ func evalBatchVectorNorm(rows int, inputs []BatchColumn, out *BatchOutput) error
 				out.Nulls[i] = true
 				continue
 			}
-			var va []float32
-			if a.Broadcast {
-				va = a.Float32[:dims]
-			} else {
-				va = a.Float32[i*dims : (i+1)*dims]
-			}
+			start := i * stride
+			va := a.Float32[start : start+dims]
 			dst[i] = VectorNormF32(va)
 		}
 		return nil
@@ -860,12 +553,8 @@ func evalBatchVectorNorm(rows int, inputs []BatchColumn, out *BatchOutput) error
 				out.Nulls[i] = true
 				continue
 			}
-			var va []float64
-			if a.Broadcast {
-				va = a.Float64[:dims]
-			} else {
-				va = a.Float64[i*dims : (i+1)*dims]
-			}
+			start := i * stride
+			va := a.Float64[start : start+dims]
 			dst[i] = VectorNormF64(va)
 		}
 		return nil

@@ -115,10 +115,6 @@ func (b *WriteBatch) keyView(entry writeBatchEntry) string {
 	return byteview.String(b.keys[entry.keyOffset : entry.keyOffset+entry.keyLength])
 }
 
-func (b *WriteBatch) keyBytes(entry writeBatchEntry) []byte {
-	return b.keys[entry.keyOffset : entry.keyOffset+entry.keyLength]
-}
-
 func (b *WriteBatch) value(entry writeBatchEntry) []byte {
 	return b.values[entry.valueOffset : entry.valueOffset+entry.valueLength]
 }
@@ -744,16 +740,7 @@ func (c *Table) planWriteBatchLocked(batch *WriteBatch) (heapTxnPublish, error) 
 	for i := range stages {
 		stage := &stages[i]
 		nextChunk, err := buildStoreChunkMulti(
-			working.StateOptions,
-			schema,
-			postings,
-			stage.old,
-			stage.live,
-			stage.replace,
-			!stage.keysChanged,
-			batch,
-			&stage.slotEntry,
-			&c.putScratch,
+			working.StateOptions, schema, postings, stage, batch, &c.putScratch,
 		)
 		if err != nil {
 			return heapTxnPublish{}, err

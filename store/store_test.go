@@ -683,8 +683,7 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Both build paths, because buildDocSchema specializes buildDoc rather than
-	// branching inside it and so owns a second copy of the spill tail.
+	// Schema validation must preserve the same sealed storage bounds.
 	for _, variant := range []struct {
 		name    string
 		options Options

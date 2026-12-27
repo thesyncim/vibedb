@@ -126,19 +126,8 @@ func (b *Builder) Append(key string, src []byte) error {
 		b.current = newStoreBuilderChunk(b.options, b.shapes, capacity, entries)
 	}
 
-	// Segment.Append owns and validates src before any key or directory state is
-	// committed. Its rollback contract leaves the page unchanged on error.
-	var (
-		ord int
-		err error
-	)
-	if b.options.Schema == nil {
-		ord, err = b.current.Docs.Append(src)
-	} else {
-		ord, err = b.current.Docs.appendStoreSchema(
-			src, b.options.Schema,
-		)
-	}
+	// Validate the owned copy before committing the key or directory.
+	ord, err := b.current.Docs.appendDoc(src, b.options.Schema)
 	if err != nil {
 		return err
 	}

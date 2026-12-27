@@ -626,10 +626,7 @@ func (d *DeltaOverlay) SubtreeUnionIntersectInto(
 		uint32(anchor), uint32(subtreeRoot),
 		toVGraphEdgeFilter(filter), &scratch.inner, scratch.outBuf[:0],
 	)
-	for _, id := range scratch.outBuf {
-		dst = append(dst, NodeID(id))
-	}
-	return dst
+	return appendNodeIDs(dst, scratch.outBuf)
 }
 
 // PPRInto runs deterministic fixed-point Forward-Push PPR over base + overlay.
@@ -690,17 +687,8 @@ func (d *DeltaOverlay) TypedWalkInto(
 	scratch *WalkScratch,
 	out []WalkHit,
 ) ([]WalkHit, uint32, error) {
-	if d == nil || d.inner == nil {
-		if scratch != nil {
-			scratch.inner.ResetStats()
-		}
-		return out, WalkTruncatedNone, vgraph.ErrClosed
-	}
-	if dfa == nil {
-		if scratch != nil {
-			scratch.inner.ResetStats()
-		}
-		return out, WalkTruncatedNone, ErrInvalidDFA
+	if err := scratch.checkWalk(d != nil && d.inner != nil, dfa); err != nil {
+		return out, WalkTruncatedNone, err
 	}
 	if scratch == nil {
 		scratch = &WalkScratch{}
@@ -732,9 +720,7 @@ func (d *DeltaOverlay) SignedComponentsInto(
 	if scratch == nil {
 		scratch = &SignedScratch{}
 	}
-	scratch.inner.FixedCapacity = scratch.FixedCapacity
-	scratch.inner.TypeClass = scratch.TypeClass
-	if scratch.FixedCapacity && (len(nodes) > scratch.Capacity() || cap(scratch.nodeBuf) < len(nodes)) {
+	if !scratch.configure(len(nodes)) {
 		return SignedResult{}, ErrScratchTooSmall
 	}
 	scratch.nodeBuf = copyNodeIDsToUint32(scratch.nodeBuf, nodes)

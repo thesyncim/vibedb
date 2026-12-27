@@ -266,6 +266,43 @@ func TestInMemSnapshotToPAXTableParity(t *testing.T) {
 	}
 }
 
+func TestInMemValidityBoundaries(t *testing.T) {
+	tbl, err := NewInMemColumnarTable(InMemSchema{
+		PKCol: -1,
+		Cols:  []InMemColSpec{{Name: "score", Kind: InMemColFloat64}, {Name: "flag", Kind: InMemColBool}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rows := range []int{63, 64, 65, InMemStripeSize, InMemStripeSize + 1} {
+		for _, missing := range []int{-1, 0, 63, 64, rows - 1} {
+			b := tbl.NewBuilder()
+			for i := range rows {
+				if i != missing {
+					b.SetFloat64(0, float64(i)+0.5)
+					b.SetBool(1, i%2 == 0)
+				}
+				b.CommitRow()
+			}
+			snap, err := b.Publish()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := range rows {
+				valid := i != missing
+				score, ok := snap.Float64(0, i)
+				if ok != valid || snap.IsNull(0, i) == valid || (ok && score != float64(i)+0.5) {
+					t.Fatalf("rows=%d missing=%d Float64(%d) = %v, %v", rows, missing, i, score, ok)
+				}
+				flag, ok := snap.Bool(1, i)
+				if ok != valid || snap.IsNull(1, i) == valid || (ok && flag != (i%2 == 0)) {
+					t.Fatalf("rows=%d missing=%d Bool(%d) = %v, %v", rows, missing, i, flag, ok)
+				}
+			}
+		}
+	}
+}
+
 func TestInMemColumnarBoundsAndOverflow(t *testing.T) {
 	schema := InMemSchema{
 		Cols: []InMemColSpec{

@@ -69,38 +69,6 @@ func sortStorePackedStreamSpans(spans []storePackedStreamSpan) {
 	})
 }
 
-// storeIndexPending materializes a completed transient posting HAMT for the
-// one-time packed-base fold. It is never retained or used by steady queries.
-func storeIndexPending(root *storeIndexPostingNode) map[uint64][]storeIndexChunkMask {
-	if root == nil {
-		return nil
-	}
-	pending := make(map[uint64][]storeIndexChunkMask)
-	var walk func(*storeIndexPostingNode)
-	walk = func(node *storeIndexPostingNode) {
-		if node == nil {
-			return
-		}
-		for i := range node.slots {
-			slot := node.slots[i]
-			if slot.child != nil {
-				walk(slot.child)
-			}
-			if slot.leaf == nil {
-				continue
-			}
-			entries := make([]storeIndexChunkMask, 0, int(slot.leaf.masks.n)+int(slot.leaf.masks.wide.words))
-			slot.leaf.masks.each(func(chunk uint32, mask uint64) bool {
-				entries = append(entries, storeIndexChunkMask{chunk: chunk, mask: mask})
-				return true
-			})
-			pending[slot.leaf.hash] = entries
-		}
-	}
-	walk(root)
-	return pending
-}
-
 func countStoreIndexPosting(node *storeIndexPostingNode, streams, words *uint64) {
 	if node == nil {
 		return
@@ -236,31 +204,6 @@ func newStorePackedIndexFromBulk(m *storeIndexBulkMap) (*storePackedIndex, error
 		}
 		spans[i] = storePackedStreamSpan{hash: g.hash, start: start, count: g.count}
 	}
-	return newStorePackedIndexFromSpans(spans, arena)
-}
-
-func newStorePackedIndex(pending map[uint64][]storeIndexChunkMask) (*storePackedIndex, error) {
-	if len(pending) == 0 {
-		return nil, nil
-	}
-	if uint64(len(pending)) > uint64(^uint32(0)) {
-		return nil, ErrCheckpointTooLarge
-	}
-	var totalWords uint64
-	for _, entries := range pending {
-		totalWords += uint64(len(entries))
-	}
-	if totalWords > uint64(^uint32(0)) {
-		return nil, ErrCheckpointTooLarge
-	}
-	spans := make([]storePackedStreamSpan, 0, len(pending))
-	arena := make([]storeIndexChunkMask, 0, totalWords)
-	for hash, entries := range pending {
-		start := uint32(len(arena))
-		arena = append(arena, entries...)
-		spans = append(spans, storePackedStreamSpan{hash: hash, start: start, count: uint32(len(entries))})
-	}
-	sortStorePackedStreamSpans(spans)
 	return newStorePackedIndexFromSpans(spans, arena)
 }
 
@@ -544,23 +487,6 @@ func (p *storePackedIndex) lookup(hash uint64) (storeio.PostingSegmentView, bool
 	}
 	runtime.KeepAlive(p)
 	return segment, true
-}
-
-func (p *storePackedIndex) each(hash uint64, visit func(uint32, uint64) bool) bool {
-	it, ok := p.iterator(hash)
-	if !ok {
-		return true
-	}
-	for {
-		chunk, mask, next := it.next()
-		if !next {
-			return true
-		}
-		if !visit(chunk, mask) {
-			runtime.KeepAlive(p)
-			return false
-		}
-	}
 }
 
 func (p *storePackedIndex) eachAll(hash uint64, visit func(uint32, uint64)) {
