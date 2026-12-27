@@ -428,16 +428,10 @@ func (c *SourceCapture) nonDataSuffixLocked(
 		}
 		workspace.raw = raw
 		record, err := c.decodeEntry(raw, workspace)
-		if err != nil || record.Applied != applied || record.Term < previous.term ||
-			len(record.Transitions) != 0 ||
-			record.PreviousEntryDigest != previous.entryDigest ||
-			record.BeforeDataChainDigest != previous.dataChainDigest ||
+		if err != nil || !record.follows(applied, previous) || len(record.Transitions) != 0 ||
 			record.AfterDataChainDigest != previous.dataChainDigest ||
-			record.BeforeOwnershipEpoch != previous.ownershipEpoch ||
 			record.AfterOwnershipEpoch != previous.ownershipEpoch ||
-			record.BeforeRoutingVersion != previous.routingVersion ||
 			record.AfterRoutingVersion != previous.routingVersion ||
-			record.BeforeRouteGeneration != previous.routeGeneration ||
 			record.AfterRouteGeneration != previous.routeGeneration {
 			return false
 		}

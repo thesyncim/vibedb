@@ -206,72 +206,6 @@ type rangeCooldownState struct {
 	consecutiveFail uint8
 }
 
-type projectedNode struct {
-	id           distribution.EndpointID
-	domain       string
-	domainID     uint32
-	healthy      bool
-	draining     bool
-	diskUsed     uint64
-	diskCap      uint64
-	memUsed      uint64
-	memCap       uint64
-	loadUsed     uint64
-	loadCap      uint64
-	activeRecv   uint16
-	maxRecv      uint16
-	activeSend   uint16
-	maxSend      uint16
-	plannedOut   int
-	plannedIn    int
-	pressurePPM  uint64
-	diskPPM      uint64
-	memPPM       uint64
-	loadPPM      uint64
-	mustEvacuate bool
-	overloaded   bool
-}
-
-func (n *projectedNode) recompute(policy PlannerPolicy) {
-	n.diskPPM = utilizationPPM(n.diskUsed, n.diskCap)
-	if n.diskCap == 0 {
-		n.diskPPM = 0
-	}
-	n.memPPM = utilizationPPM(n.memUsed, n.memCap)
-	if n.memCap == 0 {
-		n.memPPM = 0
-	}
-	n.loadPPM = utilizationPPM(n.loadUsed, n.loadCap)
-	if n.loadCap == 0 {
-		n.loadPPM = 0
-	}
-	n.pressurePPM = max(n.diskPPM, max(n.memPPM, n.loadPPM))
-	n.mustEvacuate = !n.healthy || n.draining
-	n.overloaded = (n.diskCap != 0 && n.diskPPM >= policy.OverloadDiskPPM) ||
-		(n.memCap != 0 && n.memPPM >= policy.OverloadMemoryPPM) ||
-		(n.loadCap != 0 && n.loadPPM >= policy.OverloadLoadPPM)
-}
-
-func (n *projectedNode) canAcceptTarget(policy PlannerPolicy) bool {
-	if !n.healthy || n.draining || n.plannedIn >= policy.MaxMovesPerTargetNode {
-		return false
-	}
-	if n.maxRecv != 0 && uint32(n.activeRecv)+uint32(n.plannedIn) >= uint32(n.maxRecv) {
-		return false
-	}
-	return true
-}
-
-func (n *projectedNode) canSendSource(policy PlannerPolicy) bool {
-	if n.plannedOut >= policy.MaxMovesPerSourceNode {
-		return false
-	}
-	if n.maxSend != 0 && uint32(n.activeSend)+uint32(n.plannedOut) >= uint32(n.maxSend) {
-		return false
-	}
-	return true
-}
-
 type plannerCandidate struct {
 	rangeIdx       int
 	rangeID        uint64
@@ -340,11 +274,7 @@ func (p *Planner) RecordMoveFailure(rangeID uint64, tick uint64) uint64 {
 		ceiling = max(base*16, 64)
 	}
 	delay := cappedBackoff(base, ceiling, state.consecutiveFail)
-	if tick > math.MaxUint64-delay {
-		state.backoffUntil = math.MaxUint64
-	} else {
-		state.backoffUntil = tick + delay
-	}
+	state.backoffUntil = saturatingAddU64(tick, delay)
 	p.rangeHistory[rangeID] = state
 	return delay
 }
@@ -372,11 +302,9 @@ func (p *Planner) PruneCooldowns(tick uint64) {
 
 func (p *Planner) recordPlannedLocked(move PlannedMove, tick uint64) {
 	p.rangeHistory[move.RangeID] = rangeCooldownState{
-		lastMoveTick:    tick,
-		lastSource:      move.SourceEndpoint,
-		lastTarget:      move.TargetEndpoint,
-		backoffUntil:    0,
-		consecutiveFail: 0,
+		lastMoveTick: tick,
+		lastSource:   move.SourceEndpoint,
+		lastTarget:   move.TargetEndpoint,
 	}
 	if move.SourceEndpoint != "" {
 		p.nodeCooldown[move.SourceEndpoint] = tick
@@ -385,8 +313,7 @@ func (p *Planner) recordPlannedLocked(move PlannedMove, tick uint64) {
 
 // Plan evaluates state and returns a detached slice of planned moves.
 func (p *Planner) Plan(state ClusterState) ([]PlannedMove, PlannerStats, error) {
-	moves, stats, err := p.PlanInto(state, nil)
-	return moves, stats, err
+	return p.PlanInto(state, nil)
 }
 
 // PlanInto evaluates state and appends selected moves into dst (reusing its
@@ -433,7 +360,6 @@ func (p *Planner) PlanInto(
 		}
 		pn := projectedNode{
 			id:         src.ID,
-			domain:     src.FailureDomain,
 			domainID:   domainID,
 			healthy:    src.Healthy,
 			draining:   src.Draining,
@@ -451,13 +377,11 @@ func (p *Planner) PlanInto(
 		pn.recompute(p.policy)
 		p.nodes[i] = pn
 		if pn.canAcceptTarget(p.policy) &&
-			(pn.diskCap == 0 || pn.diskPPM < p.policy.MaxTargetDiskPPM) &&
-			(pn.memCap == 0 || pn.memPPM < p.policy.MaxTargetMemoryPPM) &&
-			(pn.loadCap == 0 || pn.loadPPM < p.policy.MaxTargetLoadPPM) {
+			pn.diskPPM < p.policy.MaxTargetDiskPPM &&
+			pn.memPPM < p.policy.MaxTargetMemoryPPM &&
+			pn.loadPPM < p.policy.MaxTargetLoadPPM {
 			hasEligibleTarget = true
-			if pn.pressurePPM < minEligiblePressure {
-				minEligiblePressure = pn.pressurePPM
-			}
+			minEligiblePressure = min(minEligiblePressure, pn.pressurePPM)
 		}
 	}
 	if !hasEligibleTarget || len(state.Ranges) == 0 {
@@ -639,281 +563,6 @@ func (p *Planner) PlanInto(
 	return out, stats, nil
 }
 
-type targetSkipKind uint8
-
-const (
-	skipNone targetSkipKind = iota
-	skipCapacity
-	skipDomain
-	skipReverse
-	skipHysteresis
-)
-
-func (p *Planner) selectTargetLocked(
-	r *RangeState,
-	srcIdx int,
-	reason MoveReason,
-	srcBefore uint64,
-	srcAfter uint64,
-	tick uint64,
-	hist rangeCooldownState,
-	hasHist bool,
-) (bestIdx int, bestDstBefore uint64, bestDstAfter uint64, bestImprovement uint64, skip targetSkipKind) {
-	bestIdx = -1
-	bestPeak := uint64(math.MaxUint64)
-	bestDstAfter = uint64(math.MaxUint64)
-	bestPlannedIn := math.MaxInt
-	skip = skipCapacity
-
-	srcNode := &p.nodes[srcIdx]
-	domainsBefore := 0
-	if p.policy.EnforceFailureDomains {
-		domainsBefore = countDistinctDomains(r.Replicas, -1, 0, p.nodes)
-	}
-
-	for dstIdx := range p.nodes {
-		if dstIdx == srcIdx {
-			continue
-		}
-		dst := &p.nodes[dstIdx]
-		if !dst.canAcceptTarget(p.policy) {
-			continue
-		}
-		if rangeHasNode(r.Replicas, dstIdx) {
-			continue
-		}
-		// Failure-domain preservation / improvement constraint.
-		if p.policy.EnforceFailureDomains && dst.domainID != 0 {
-			if remainingReplicasShareDomain(r.Replicas, srcIdx, dst.domainID, p.nodes) {
-				if skip == skipCapacity {
-					skip = skipDomain
-				}
-				continue
-			}
-			domainsAfter := countDistinctDomains(r.Replicas, srcIdx, dst.domainID, p.nodes)
-			if reason == MoveReasonFailureDomainRepair && domainsAfter <= domainsBefore {
-				if skip == skipCapacity {
-					skip = skipDomain
-				}
-				continue
-			}
-			if domainsAfter < domainsBefore {
-				if skip == skipCapacity {
-					skip = skipDomain
-				}
-				continue
-			}
-		}
-
-		// Hard disk / memory / load headroom safety rails.
-		dstAfter, ok := projectedNodePressureAfterAdd(dst, r, p.policy)
-		if !ok {
-			continue
-		}
-
-		// Reverse-move ping-pong guard for balance moves.
-		if reason == MoveReasonBalance && hasHist && p.policy.ReverseMoveCooldownTicks > 0 &&
-			hist.lastMoveTick != 0 && tick < hist.lastMoveTick+p.policy.ReverseMoveCooldownTicks &&
-			hist.lastSource == dst.id && hist.lastTarget == srcNode.id {
-			skip = skipReverse
-			continue
-		}
-
-		peakBefore := max(srcBefore, dst.pressurePPM)
-		peakAfter := max(srcAfter, dstAfter)
-		var peakDelta uint64
-		if peakBefore > peakAfter {
-			peakDelta = peakBefore - peakAfter
-		}
-		// Headroom margin between source pressure before the move and target
-		// pressure after the move. Requiring peakDelta > 0 and margin >=
-		// MinScoreImprovementPPM prevents both near-equal deadband thrash and
-		// overshoot ping-pong, while still converging smoothly at 500-range
-		// scale where one range is a small fraction of node capacity.
-		var margin uint64
-		if srcBefore > dstAfter {
-			margin = srcBefore - dstAfter
-		}
-
-		if reason == MoveReasonBalance {
-			if peakDelta == 0 || margin < p.policy.MinScoreImprovementPPM {
-				if skip != skipReverse {
-					skip = skipHysteresis
-				}
-				continue
-			}
-		}
-
-		improvement := margin
-		if improvement == 0 {
-			improvement = peakDelta
-		}
-
-		better := false
-		switch {
-		case bestIdx < 0:
-			better = true
-		case peakAfter != bestPeak:
-			better = peakAfter < bestPeak
-		case dstAfter != bestDstAfter:
-			better = dstAfter < bestDstAfter
-		case dst.plannedIn != bestPlannedIn:
-			better = dst.plannedIn < bestPlannedIn
-		default:
-			better = dst.id < p.nodes[bestIdx].id
-		}
-		if better {
-			bestIdx = dstIdx
-			bestPeak = peakAfter
-			bestDstBefore = dst.pressurePPM
-			bestDstAfter = dstAfter
-			bestImprovement = improvement
-			bestPlannedIn = dst.plannedIn
-		}
-	}
-	if bestIdx >= 0 {
-		skip = skipNone
-	}
-	return bestIdx, bestDstBefore, bestDstAfter, bestImprovement, skip
-}
-
-func projectedNodePressureAfterRemove(node *projectedNode, r *RangeState) uint64 {
-	diskUsed := saturatingSub(node.diskUsed, r.SizeBytes)
-	memUsed := saturatingSub(node.memUsed, r.MemoryBytes)
-	loadUsed := saturatingSub(node.loadUsed, r.Load)
-	var diskPPM, memPPM, loadPPM uint64
-	if node.diskCap != 0 {
-		diskPPM = utilizationPPM(diskUsed, node.diskCap)
-	}
-	if node.memCap != 0 {
-		memPPM = utilizationPPM(memUsed, node.memCap)
-	}
-	if node.loadCap != 0 {
-		loadPPM = utilizationPPM(loadUsed, node.loadCap)
-	}
-	return max(diskPPM, max(memPPM, loadPPM))
-}
-
-func projectedNodePressureAfterAdd(
-	node *projectedNode,
-	r *RangeState,
-	policy PlannerPolicy,
-) (uint64, bool) {
-	var diskPPM, memPPM, loadPPM uint64
-	if node.diskCap != 0 {
-		if r.SizeBytes > math.MaxUint64-node.diskUsed {
-			return 0, false
-		}
-		diskPPM = utilizationPPM(node.diskUsed+r.SizeBytes, node.diskCap)
-		if diskPPM > policy.MaxTargetDiskPPM {
-			return 0, false
-		}
-	}
-	if node.memCap != 0 {
-		if r.MemoryBytes > math.MaxUint64-node.memUsed {
-			return 0, false
-		}
-		memPPM = utilizationPPM(node.memUsed+r.MemoryBytes, node.memCap)
-		if memPPM > policy.MaxTargetMemoryPPM {
-			return 0, false
-		}
-	}
-	if node.loadCap != 0 {
-		if r.Load > math.MaxUint64-node.loadUsed {
-			return 0, false
-		}
-		loadPPM = utilizationPPM(node.loadUsed+r.Load, node.loadCap)
-		if loadPPM > policy.MaxTargetLoadPPM {
-			return 0, false
-		}
-	}
-	return max(diskPPM, max(memPPM, loadPPM)), true
-}
-
-func applyProjectedMove(src, dst *projectedNode, r *RangeState, policy PlannerPolicy) {
-	src.diskUsed = saturatingSub(src.diskUsed, r.SizeBytes)
-	src.memUsed = saturatingSub(src.memUsed, r.MemoryBytes)
-	src.loadUsed = saturatingSub(src.loadUsed, r.Load)
-	src.plannedOut++
-	src.recompute(policy)
-
-	dst.diskUsed = saturatingAddU64(dst.diskUsed, r.SizeBytes)
-	dst.memUsed = saturatingAddU64(dst.memUsed, r.MemoryBytes)
-	dst.loadUsed = saturatingAddU64(dst.loadUsed, r.Load)
-	dst.plannedIn++
-	dst.recompute(policy)
-}
-
-func rangeHasNode(replicas []int, nodeIdx int) bool {
-	return slices.Contains(replicas, nodeIdx)
-}
-
-func replicaSharesDomain(replicas []int, pos int, nodes []projectedNode) bool {
-	domainID := nodes[replicas[pos]].domainID
-	if domainID == 0 {
-		return false
-	}
-	for i, rep := range replicas {
-		if i != pos && nodes[rep].domainID == domainID {
-			return true
-		}
-	}
-	return false
-}
-
-func remainingReplicasShareDomain(
-	replicas []int,
-	removedNode int,
-	targetDomainID uint32,
-	nodes []projectedNode,
-) bool {
-	if targetDomainID == 0 {
-		return false
-	}
-	for _, rep := range replicas {
-		if rep == removedNode {
-			continue
-		}
-		if nodes[rep].domainID == targetDomainID {
-			return true
-		}
-	}
-	return false
-}
-
-func countDistinctDomains(
-	replicas []int,
-	replacedNode int,
-	replacementDomainID uint32,
-	nodes []projectedNode,
-) int {
-	// Ranges have small RF (typically 3, at most 5-7), so inline fixed stack
-	// deduplication stays zero-allocation.
-	var seen [16]uint32
-	count := 0
-	for _, rep := range replicas {
-		domainID := nodes[rep].domainID
-		if rep == replacedNode {
-			domainID = replacementDomainID
-		}
-		if domainID == 0 {
-			continue
-		}
-		dup := false
-		for i := 0; i < count; i++ {
-			if seen[i] == domainID {
-				dup = true
-				break
-			}
-		}
-		if !dup && count < len(seen) {
-			seen[count] = domainID
-			count++
-		}
-	}
-	return count
-}
-
 func comparePlannerCandidates(a, b plannerCandidate) int {
 	if order := cmp.Compare(a.reason, b.reason); order != 0 {
 		return order
@@ -939,18 +588,4 @@ func cappedBackoff(base, ceiling uint64, failures uint8) uint64 {
 		delay <<= 1
 	}
 	return min(delay, ceiling)
-}
-
-func saturatingSub(a, b uint64) uint64 {
-	if b >= a {
-		return 0
-	}
-	return a - b
-}
-
-func saturatingAddU64(a, b uint64) uint64 {
-	if b > math.MaxUint64-a {
-		return math.MaxUint64
-	}
-	return a + b
 }

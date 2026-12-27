@@ -25,7 +25,6 @@ type ownedMoveWorld struct {
 	postReceipt gateway.GroupPublicationReceipt
 	stage       int
 	certificate bool
-	journal     *crashingMoveJournal
 	// installed is false until the snapshot step bootstraps the target.
 	// checkpointInStep makes the target checkpoint the installed base away
 	// before the controller observes it again.

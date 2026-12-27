@@ -132,7 +132,7 @@ func (p *Plan) retainedSourceStep(observed Observation) (retainedStep, error) {
 	}
 	// The retirement and session entries advance the source past the cursor
 	// cut, and no capture remains to audit them.
-	if !complete || !p.sourceStateAheadOfPrune(observed.SourceState, certificate, *observed.Prune) {
+	if !complete || !p.sourceStateAheadOfPrune(observed.SourceState, certificate, observed.Prune) {
 		return 0, ErrTopologyConflict
 	}
 	if release.PruneSession || release.CaptureSession {
@@ -155,19 +155,24 @@ func (p *Plan) sourceStateAtPruneCut(
 		cutHolds(state, prune.SourceCut(), prune.SourceCoordinates())
 }
 
-// sourceStateAheadOfCutover reports that the published retained source applied
-// entries after the cutover cut before any prune cursor exists. Like a source
-// ahead of its prune cursor, it is pruned from the capture suffix: the pruner
-// audits each entry after the cut before it deletes anything.
-func (p *Plan) sourceStateAheadOfCutover(
+// Before the first prune checkpoint the certificate is the starting cut.
+// Thereafter the cursor names the last verified entry. Matching coordinates
+// and snapshot base allow a suffix audit, never an unchecked delete.
+func (p *Plan) sourceStateAheadOfPrune(
 	state replicatedstate.State,
 	certificate rangesplit.CutoverCertificate,
+	prune *rangesplit.RetainedPruneCursor,
 ) bool {
-	cut, coordinates := certificate.SourceCut(), certificate.SourceCoordinates()
-	return state.Applied > cut.Applied &&
-		state.Binding.OwnershipEpoch == coordinates.OwnershipEpoch &&
-		state.Binding.RoutingVersion == coordinates.RoutingVersion &&
-		state.Binding.RouteGeneration == coordinates.RouteGeneration &&
-		state.Binding.OwnedRange == p.children[p.retained].Range &&
+	coordinates := certificate.SourceCoordinates()
+	cut := certificate.SourceCut()
+	if prune != nil {
+		if prune.SourceCoordinates() != coordinates {
+			return false
+		}
+		cut = prune.SourceCut()
+	} else if state.Binding.OwnedRange != p.children[p.retained].Range {
+		return false
+	}
+	return state.Applied > cut.Applied && bindingMatchesCoordinates(&state.Binding, coordinates) &&
 		state.SnapshotBaseDigest == cut.BaseDigest
 }

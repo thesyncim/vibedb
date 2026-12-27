@@ -681,22 +681,11 @@ func validTailTransition(
 		transition.Before != nil && transition.BeforeWitness.Present ||
 		len(transition.Before) > replication.MaxMutationValueBytes ||
 		len(transition.After) > replication.MaxMutationValueBytes ||
-		previousKey != nil && (relation < previousRelation ||
-			relation == previousRelation && bytes.Compare(previousKey, transition.Key) >= 0) {
+		previousKey != nil && !relationKeyFollows(previousRelation, previousKey, relation, transition.Key) {
 		return false
 	}
-	if transition.Before != nil && len(transition.Before) == 0 ||
-		transition.After != nil && len(transition.After) == 0 ||
-		transition.BeforeWitness.Present && (transition.BeforeWitness.DocumentBytes == 0 ||
-			transition.BeforeWitness.DocumentBytes > replication.MaxMutationValueBytes ||
-			transition.BeforeWitness.Digest == ([sha256.Size]byte{})) ||
-		!transition.BeforeWitness.Present &&
-			(transition.BeforeWitness.DocumentBytes != 0 ||
-				transition.BeforeWitness.Point != (distribution.KeyspacePoint{}) ||
-				transition.BeforeWitness.Digest != ([sha256.Size]byte{})) {
-		return false
-	}
-	return true
+	return (transition.Before == nil || len(transition.Before) != 0) &&
+		(transition.After == nil || len(transition.After) != 0) && transition.BeforeWitness.valid()
 }
 
 func (p *Partitioner) tailBeforeWitness(

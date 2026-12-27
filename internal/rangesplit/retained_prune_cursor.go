@@ -266,78 +266,32 @@ func validRetainedPruneCursor(cursor *RetainedPruneCursor) bool {
 		len(cursor.pendingKeys) > replication.MaxCommandBytes {
 		return false
 	}
+	if cursor.phase == RetainedPruneAwaitingApply {
+		return cursor.pendingKeyBytes != 0 && cursor.pendingApplied != 0 &&
+			cursor.pendingApplied <= cursor.applied && cursor.pending != ([sha256.Size]byte{}) &&
+			cursor.pendingEntry != ([sha256.Size]byte{}) && len(cursor.resumeAfter) != 0 &&
+			cursor.remainingRows == 0 && cursor.remainingBytes == 0 &&
+			cursor.snapshotGeneration == 0 && cursor.retainedDigest == ([sha256.Size]byte{}) &&
+			validPendingPruneKeys(cursor)
+	}
+	// A pending delete and its resume position belong exclusively to the
+	// awaiting-apply phase, even when a scan spans several relations.
+	if cursor.pendingCount != 0 || cursor.pendingKeyBytes != 0 ||
+		cursor.pendingApplied != 0 || cursor.pending != ([sha256.Size]byte{}) ||
+		cursor.pendingEntry != ([sha256.Size]byte{}) || len(cursor.resumeAfter) != 0 ||
+		len(cursor.pendingKeys) != 0 {
+		return false
+	}
 	switch cursor.phase {
 	case RetainedPruneScan:
-		return cursor.pendingCount == 0 && cursor.pendingKeyBytes == 0 &&
-			cursor.pendingApplied == 0 && cursor.pending == ([sha256.Size]byte{}) &&
-			cursor.pendingEntry == ([sha256.Size]byte{}) && len(cursor.resumeAfter) == 0 &&
-			len(cursor.pendingKeys) == 0 &&
-			cursor.remainingRows == 0 && cursor.remainingBytes == 0 &&
+		return cursor.remainingRows == 0 && cursor.remainingBytes == 0 &&
 			cursor.snapshotGeneration == 0 && cursor.retainedDigest == ([sha256.Size]byte{})
-	case RetainedPruneAwaitingApply:
-		return cursor.pendingCount != 0 && cursor.pendingCount <= replication.MaxMutations &&
-			cursor.pendingKeyBytes != 0 && cursor.pendingApplied != 0 &&
-			cursor.pendingApplied <= cursor.applied && cursor.pending != ([sha256.Size]byte{}) &&
-			cursor.pendingEntry != ([sha256.Size]byte{}) &&
-			len(cursor.resumeAfter) != 0 && len(cursor.pendingKeys) != 0 &&
-			cursor.remainingRows == 0 &&
-			cursor.remainingBytes == 0 && cursor.snapshotGeneration == 0 &&
-			cursor.retainedDigest == ([sha256.Size]byte{}) && validPendingPruneKeys(cursor)
-	case RetainedPruneVerify:
-		return cursor.pendingCount == 0 && cursor.pendingKeyBytes == 0 &&
-			cursor.pendingApplied == 0 && cursor.pending == ([sha256.Size]byte{}) &&
-			cursor.pendingEntry == ([sha256.Size]byte{}) && len(cursor.resumeAfter) == 0 &&
-			len(cursor.pendingKeys) == 0 && cursor.snapshotGeneration != 0 &&
-			cursor.retainedDigest != ([sha256.Size]byte{})
-	case RetainedPruneComplete:
-		return uint16(cursor.relation) == cursor.relationCount && cursor.pendingCount == 0 && cursor.pendingKeyBytes == 0 &&
-			cursor.pendingApplied == 0 && cursor.pending == ([sha256.Size]byte{}) &&
-			cursor.pendingEntry == ([sha256.Size]byte{}) && len(cursor.resumeAfter) == 0 &&
-			len(cursor.pendingKeys) == 0 &&
+	case RetainedPruneVerify, RetainedPruneComplete:
+		return (cursor.phase != RetainedPruneComplete || uint16(cursor.relation) == cursor.relationCount) &&
 			cursor.snapshotGeneration != 0 && cursor.retainedDigest != ([sha256.Size]byte{})
 	default:
 		return false
 	}
-}
-
-func validPendingPruneKeys(cursor *RetainedPruneCursor) bool {
-	if cursor == nil || cursor.relation == 0 || cursor.pendingCount == 0 ||
-		cursor.pendingCount > replication.MaxMutations {
-		return false
-	}
-	raw := cursor.pendingKeys
-	var count, keyBytes uint64
-	var previous []byte
-	for len(raw) != 0 {
-		if count >= cursor.pendingCount || len(raw) < 6 ||
-			replication.RelationID(binary.LittleEndian.Uint16(raw[:2])) != cursor.relation {
-			return false
-		}
-		raw = raw[2:]
-		keySize := binary.LittleEndian.Uint32(raw[:4])
-		raw = raw[4:]
-		if keySize == 0 || keySize > replication.MaxMutationKeyBytes || uint64(keySize) > uint64(len(raw)) {
-			return false
-		}
-		size := int(keySize)
-		if previous != nil && bytes.Compare(previous, raw[:size]) >= 0 {
-			return false
-		}
-		previous = raw[:size]
-		count++
-		keyBytes += uint64(size)
-		raw = raw[size:]
-		if len(raw) < 4 {
-			return false
-		}
-		documentSize := binary.LittleEndian.Uint32(raw[:4])
-		raw = raw[4:]
-		if documentSize == 0 || documentSize > replication.MaxMutationValueBytes || uint64(documentSize) > uint64(len(raw)) {
-			return false
-		}
-		raw = raw[int(documentSize):]
-	}
-	return count == cursor.pendingCount && keyBytes == cursor.pendingKeyBytes
 }
 
 var errRetainedPruneScanStop = errors.New("rangesplit: retained prune scan stop")

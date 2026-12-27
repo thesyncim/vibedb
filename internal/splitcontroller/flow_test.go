@@ -318,7 +318,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongPruner, err := rangesplit.NewRetainedPruner(
+	wrongPruner, err := rangesplit.NewCertifiedRetainedPruner(
 		plan.partitioner, certificate, wrongAuthority, nil,
 	)
 	if err != nil {
@@ -331,7 +331,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 		!errors.Is(reconcileErr, ErrTopologyConflict) {
 		t.Fatalf("cross-operation prune action=%+v err=%v", action, reconcileErr)
 	}
-	pruner, err := rangesplit.NewRetainedPruner(
+	pruner, err := rangesplit.NewCertifiedRetainedPruner(
 		plan.partitioner, certificate, authority, nil,
 	)
 	if err != nil {
@@ -382,7 +382,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	if remoteStepPredecessorDigest(progressPayload) == progressPayload.PredecessorDigest {
 		t.Fatal("prune cursor was not bound to the exact action predecessor")
 	}
-	pruner, err = rangesplit.NewRetainedPruner(
+	pruner, err = rangesplit.NewCertifiedRetainedPruner(
 		plan.partitioner, certificate, authority, pruneRaw,
 	)
 	if err != nil {
@@ -405,7 +405,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 		if verifyErr != nil || closeErr != nil || has {
 			t.Fatalf("verify has=%v err=%v close=%v", has, verifyErr, closeErr)
 		}
-		pruner, err = rangesplit.NewRetainedPruner(
+		pruner, err = rangesplit.NewCertifiedRetainedPruner(
 			plan.partitioner, certificate, authority, pruneRaw,
 		)
 		if err != nil {
@@ -458,7 +458,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	if err := lateCut.Close(); err != nil {
 		t.Fatal(err)
 	}
-	pruner, err = rangesplit.NewRetainedPruner(
+	pruner, err = rangesplit.NewCertifiedRetainedPruner(
 		plan.partitioner, certificate, authority, pruneRaw,
 	)
 	if err != nil {

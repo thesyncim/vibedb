@@ -2,7 +2,6 @@ package rangesplit
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"io"
 	"math"
@@ -672,19 +671,9 @@ func validateExpectedChildArtifact(
 		return ErrChildStage
 	}
 	var footer [childArtifactFooterBytes]byte
-	copy(footer[0:8], childArtifactFooterMagic[:])
-	binary.LittleEndian.PutUint16(footer[8:10], childArtifactFormat)
-	binary.LittleEndian.PutUint16(footer[10:12], childArtifactFooterBytes)
-	binary.LittleEndian.PutUint32(footer[12:16], childArtifactFooterBytes)
-	binary.LittleEndian.PutUint64(footer[16:24], expected.Chunks)
-	binary.LittleEndian.PutUint64(footer[24:32], expected.Rows)
-	binary.LittleEndian.PutUint64(footer[32:40], expected.RowBytes)
-	binary.LittleEndian.PutUint64(footer[40:48], expected.PayloadBytes)
-	binary.LittleEndian.PutUint64(footer[48:56], expected.EncodedBytes)
-	binary.LittleEndian.PutUint64(footer[56:64], uint64(expected.Child))
-	copy(footer[64:96], expected.LastChunkDigest[:])
-	copy(footer[96:128], expected.HeaderDigest[:])
-	if childArtifactDigest(childArtifactFooterDomain, footer[:128]) != expected.Digest {
+	putChildArtifactFooter(&footer, &expected)
+	childArtifactDigestPartsInto(hasher, &computed, childArtifactFooterDomain, footer[:128], nil)
+	if computed != expected.Digest {
 		return ErrChildStage
 	}
 	return nil

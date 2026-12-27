@@ -3,11 +3,51 @@ package rebalance
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
 )
+
+func TestPlannerCapacityBounds(t *testing.T) {
+	policy := DefaultPlannerPolicy()
+	node := projectedNode{diskUsed: 800, diskCap: 1000, loadUsed: math.MaxUint64}
+	r := RangeState{SizeBytes: 50, Load: 1}
+	// Load has no configured capacity. Only disk contributes to pressure.
+	if ppm, ok := projectedNodePressureAfterAdd(&node, &r, policy); !ok || ppm != policy.MaxTargetDiskPPM {
+		t.Fatalf("at limit got %d ppm, eligible=%t", ppm, ok)
+	}
+	r.SizeBytes++
+	if _, ok := projectedNodePressureAfterAdd(&node, &r, policy); ok {
+		t.Fatal("accepted disk usage above the limit")
+	}
+	r.SizeBytes--
+	node.loadCap = math.MaxUint64
+	if _, ok := projectedNodePressureAfterAdd(&node, &r, policy); ok {
+		t.Fatal("accepted load overflow")
+	}
+}
+
+func TestPlannerPlanIntoZeroAlloc(t *testing.T) {
+	policy := DefaultPlannerPolicy()
+	policy.AutoRecordCooldowns = false
+	planner, err := NewPlanner(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := make500RangeClusterState(15, 500, true)
+	buf := make([]PlannedMove, 0, policy.MaxMovesPerTick)
+	if allocs := testing.AllocsPerRun(100, func() {
+		state.Tick++
+		moves, _, err := planner.PlanInto(state, buf)
+		if err != nil || len(moves) == 0 || &moves[0] != &buf[:1][0] {
+			t.Fatalf("planned %d moves, err=%v, expected output in caller buffer", len(moves), err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm planning allocated %.2f times", allocs)
+	}
+}
 
 func TestPlannerPingPongResistanceAndHysteresis(t *testing.T) {
 	policy := DefaultPlannerPolicy()
