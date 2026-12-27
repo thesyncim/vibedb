@@ -17,7 +17,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
-	"github.com/thesyncim/vibedb/store/durable"
 )
 
 // QueryResult holds a deterministic result checksum and row count for one query.
@@ -1244,56 +1243,6 @@ func (r *OLAPRunner) RunHitsQ29(ds *HitsDataSet) QueryResult {
 	cnt, sum, _ := r.JIT.EvalHitsQ29(ds.CounterID, ds.EventDate, ds.IsRefresh, ds.ResWidth)
 	h := fnvMixU64(fnvMixU64(fnvInit(), cnt), uint64(sum))
 	return QueryResult{Name: "CB-Q29", Rows: 1, Checksum: h, LeavesScan: ls, LeavesPrune: lp, BytesRead: bytesRead}
-}
-
-// RunSOTAEngineProof exercises durable.SOTAEngine end-to-end (typed zero-JSON
-// Put -> Flush -> Checkpoint -> FilterSumInt64) and verifies exact parity.
-func RunSOTAEngineProof(dir string, rows int) (QueryResult, durable.SOTAEngineStats, error) {
-	schema := storeio.VPK1Schema{Cols: []storeio.VPK1ColSchema{
-		{Name: "pk", Kind: storeio.VPK1Int64},
-		{Name: "date", Kind: storeio.VPK1Int64},
-		{Name: "val", Kind: storeio.VPK1Int64},
-	}}
-	eng, err := durable.OpenSOTAEngine(durable.SOTAEngineOptions{
-		Dir:         dir,
-		Schema:      schema,
-		SyncMode:    durable.SOTASyncBuffered,
-		MaxLeafRows: 1024,
-	})
-	if err != nil {
-		return QueryResult{}, durable.SOTAEngineStats{}, err
-	}
-	defer func() { _ = eng.Close() }()
-
-	var row durable.SOTARow
-	var wantCnt, wantSum int64
-	for i := range rows {
-		d := int64(20260101 + (i % 30))
-		v := int64((i*37)%1000 + 1)
-		row.Reset()
-		row.SetInt64(0, int64(i+1))
-		row.SetInt64(1, d)
-		row.SetInt64(2, v)
-		if _, err := eng.Put(&row); err != nil {
-			return QueryResult{}, durable.SOTAEngineStats{}, err
-		}
-		if d >= 20260105 && d <= 20260115 {
-			wantCnt++
-			wantSum += v
-		}
-	}
-	if err := eng.Flush(); err != nil {
-		return QueryResult{}, durable.SOTAEngineStats{}, err
-	}
-	if err := eng.Checkpoint(); err != nil {
-		return QueryResult{}, durable.SOTAEngineStats{}, err
-	}
-	gotCnt, gotSum := eng.FilterSumInt64(1, 20260105, 20260115, 2)
-	if gotCnt != wantCnt || gotSum != wantSum {
-		return QueryResult{}, eng.Stats(), fmt.Errorf("SOTAEngine FilterSumInt64 mismatch: got=(%d,%d) want=(%d,%d)", gotCnt, gotSum, wantCnt, wantSum)
-	}
-	h := fnvMixU64(fnvMixU64(fnvInit(), uint64(gotCnt)), uint64(gotSum))
-	return QueryResult{Name: "SOTAEngine-FilterSum", Rows: 1, Checksum: h}, eng.Stats(), nil
 }
 
 // CompareDuckDB runs an optional SQL query comparison via the duckdb CLI.
