@@ -1281,6 +1281,9 @@ func TestPrimaryUnifiedOverlayFirstWriteUsesHashedBucketSlot(t *testing.T) {
 }
 
 func TestPrimaryUnifiedOverlayLifecycleNoLeaks(t *testing.T) {
+	if !ownProcess(t) {
+		return
+	}
 	disable := memlife.EnableDebugTracking()
 	defer disable()
 	before := memlife.Snapshot()
