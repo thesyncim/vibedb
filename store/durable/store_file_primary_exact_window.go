@@ -3,8 +3,10 @@ package durable
 import (
 	"bytes"
 	"cmp"
+	"encoding/binary"
 	"math/bits"
 	"slices"
+	"sync"
 	"sync/atomic"
 )
 
@@ -162,13 +164,28 @@ type primaryExactSlabs struct {
 	terms        [primaryExactInitialTermBytes]byte
 }
 
-// exactOrder is a skip list over the terms of one index. finger is where the
-// writer inserted last, and before the entries in front of it, so that a run of
+// exactOrder is a skip list over the terms of one index. finger is where
+// the last term went in, and before the entries in front of it, so that a run of
 // ascending terms does not search from the top.
 type exactOrder struct {
 	heads  [exactOrderLevels]atomic.Uint32
 	finger uint32
 	before [exactOrderLevels]uint32
+}
+
+// exactOrdering brings the terms into order when a fold or a range read asks
+// for them. They come in no order, and to find the place of each as it arrives
+// would keep the writer busy with a list that most of its rows never need.
+type exactOrdering struct {
+	arrived atomic.Uint32 // entries that the writer has published
+	done    atomic.Uint32 // those of them in the lists
+	mu      sync.Mutex    // held to change the lists
+	batch   []exactArrival
+}
+
+type exactArrival struct {
+	front       uint64 // the term's first bytes
+	id, indexID uint32
 }
 
 // exactWindowMost is the most term records of any window. Tests lower it.
@@ -233,6 +250,8 @@ func (e *primaryExactEpoch) resetOverlay() {
 	e.tileRecords.trim()
 	e.towers.trim()
 	clear(e.order)
+	e.ordering.arrived.Store(0)
+	e.ordering.done.Store(0)
 	if len(*e.termBytes.Load()) > exactKeptBytes {
 		e.termBytes.Store(&e.initialTerms)
 	}
@@ -251,6 +270,7 @@ func (e *primaryExactEpoch) dropOverlaySlabs() {
 	e.tileRecords = exactChunks[primaryExactTileRecord]{}
 	e.towers = exactChunks[atomic.Uint32]{}
 	e.order = nil
+	e.ordering.batch = nil
 	e.termBytes.Store(nil)
 	e.initialTerms = nil
 }
@@ -405,9 +425,7 @@ func (e *primaryExactEpoch) reserveTermEntryMiss(
 	e.termTable.add(uint32(hash), entryIdx, e.termEntryN, func(id uint32) uint32 {
 		return e.termEntries.at(id).hash
 	})
-	if e.order != nil {
-		e.orderTerm(entryIdx, entry, term)
-	}
+	e.ordering.arrived.Store(entryIdx)
 	return entryIdx, true
 }
 
@@ -609,6 +627,45 @@ func (e *primaryExactEpoch) termBeforeWith(termBuf []byte, id uint32, term []byt
 	return bytes.Compare(termBuf[entry.termOff:end], term) < 0
 }
 
+// orderArrived puts the entries that arrived so far in their lists.
+func (e *primaryExactEpoch) orderArrived() {
+	o := &e.ordering
+	if o.done.Load() == o.arrived.Load() {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	first, last := o.done.Load()+1, o.arrived.Load()
+	o.batch = slices.Grow(o.batch[:0], int(last+1-first))
+	for id := first; id <= last; id++ {
+		entry := e.termEntries.at(id)
+		o.batch = append(o.batch, exactArrival{exactTermFront(e.termBytesFor(entry)), id, entry.indexID})
+	}
+	// Each term finds its place right behind the one before it.
+	slices.SortFunc(o.batch, func(a, b exactArrival) int {
+		if a.indexID != b.indexID {
+			return cmp.Compare(a.indexID, b.indexID)
+		}
+		if a.front != b.front {
+			return cmp.Compare(a.front, b.front)
+		}
+		return bytes.Compare(e.termBytesFor(e.termEntries.at(a.id)), e.termBytesFor(e.termEntries.at(b.id)))
+	})
+	for i := range o.batch {
+		entry := e.termEntries.at(o.batch[i].id)
+		e.orderTerm(o.batch[i].id, entry, e.termBytesFor(entry))
+	}
+	o.done.Store(last)
+}
+
+// exactTermFront holds the first bytes of a term. Terms whose fronts differ are
+// in the order of their fronts.
+func exactTermFront(term []byte) uint64 {
+	var front [8]byte
+	copy(front[:], term)
+	return binary.BigEndian.Uint64(front[:])
+}
+
 func (e *primaryExactEpoch) orderTerm(entryIdx uint32, entry *primaryExactTermEntry, term []byte) {
 	order := &e.order[entry.indexID]
 	height := exactOrderHeight(entryIdx)
@@ -627,8 +684,7 @@ func (e *primaryExactEpoch) orderTerm(entryIdx uint32, entry *primaryExactTermEn
 			height = 1
 		}
 	}
-	// Writer-only: internTerm has already published this term and cannot run
-	// concurrently with orderTerm, so loading termBuf once is safe.
+	// The terms of all entries in the lists are in the buffer that holds this one.
 	termBuf := *e.termBytes.Load()
 	// Climb from the last insertion while its level reaches the term, or start
 	// at the top when the term lies in front of it.
@@ -668,6 +724,7 @@ func (e *primaryExactEpoch) firstTerm(indexID uint32, lower []byte) uint32 {
 	if int(indexID) >= len(e.order) {
 		return primaryExactNilIdx
 	}
+	e.orderArrived()
 	order := &e.order[indexID]
 	if len(lower) == 0 {
 		return e.after(order, primaryExactNilIdx, 0).Load()

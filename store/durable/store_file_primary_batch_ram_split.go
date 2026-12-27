@@ -465,6 +465,86 @@ func (c *Table) publishLeafSplitLocked(split *leafSplit, generation uint64, quie
 	return true, nil
 }
 
+// splitMoves says where the rows of a leaf's right half go.
+type splitMoves struct {
+	live [4]uint64  // the slots of all rows
+	gone [4]uint64  // those of the right half
+	to   [256]uint8 // their slots in the new leaf
+}
+
+// moved returns the slots in the new leaf of those rows of slots that move.
+func (m *splitMoves) moved(slots *[4]uint64) (to [4]uint64) {
+	for q, word := range slots {
+		for word &= m.gone[q]; word != 0; word &= word - 1 {
+			slot := m.to[q<<6+bits.TrailingZeros64(word)]
+			to[slot>>6] |= 1 << (slot & 63)
+		}
+	}
+	return to
+}
+
+// cost bounds the records that emitSplitMoves makes.
+func (m *splitMoves) cost(terms []exactBucketIndexContribution) (cost exactDiffCost) {
+	cost.tiles, cost.tileRecords = 8, 8
+	for i := range terms {
+		for id := range terms[i].masks {
+			slots := &terms[i].masks[id]
+			moves := 0
+			for q, word := range slots {
+				if word &= m.gone[q]; word != 0 {
+					cost.termRecords++
+					moves += bits.OnesCount64(word)
+				}
+			}
+			if moves != 0 {
+				cost.termRecords += min(moves, 4)
+				cost.terms++
+				cost.termBytes += len(terms[i].termBytes(uint16(id)))
+			}
+		}
+	}
+	return cost
+}
+
+// emitSplitMoves records the postings that leave a leaf for the new one. False
+// means pressure, and the caller unwinds prepared.
+func (c *Table) emitSplitMoves(
+	epoch *primaryExactEpoch, prepared *primaryExactPrepared, m *splitMoves,
+	terms []exactBucketIndexContribution, from, to storeio.BucketID, generation uint64,
+) bool {
+	arrived := m.moved(&m.live)
+	for q := range uint32(4) {
+		if m.gone[q] != 0 && !c.emitPrimaryExactTileRecord(
+			epoch, prepared, uint32(from)<<2|q, generation, m.live[q]&^m.gone[q], false,
+		) || arrived[q] != 0 && !c.emitPrimaryExactTileRecord(
+			epoch, prepared, uint32(to)<<2|q, generation, arrived[q], false,
+		) {
+			return false
+		}
+	}
+	for i := range terms {
+		for id := range terms[i].masks {
+			slots := &terms[i].masks[id]
+			arrived := m.moved(slots)
+			if arrived == ([4]uint64{}) {
+				continue
+			}
+			term := terms[i].termBytes(uint16(id))
+			hash := primaryExactTermChainHash(storeio.IndexTermRouteHash(c.storeID, term), uint32(i))
+			for q := range uint32(4) {
+				if slots[q]&m.gone[q] != 0 && !c.emitPrimaryExactTermRecord(
+					epoch, prepared, hash, uint32(i), term, uint32(from)<<2|q, generation, slots[q]&^m.gone[q],
+				) || arrived[q] != 0 && !c.emitPrimaryExactTermRecord(
+					epoch, prepared, hash, uint32(i), term, uint32(to)<<2|q, generation, arrived[q],
+				) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 // prepareLeafSplitExactLocked records the postings that move with the right
 // half. The result is inactive when the index window has no room even after its
 // changes went into the leaves in memory.
@@ -475,18 +555,20 @@ func (c *Table) prepareLeafSplitExactLocked(
 		FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID, AllocationQuantum: state.root.PageSize,
 	}
 	bucket := split.route.Bucket
-	oldLive, old, err := c.derivePublishedContribution(nil, bucket, bounds, split.rows, nil)
+	if c.structuralScratch == nil {
+		c.structuralScratch = new(structuralPostingScratch)
+	}
+	live, terms, err := c.derivePublishedContribution(nil, bucket, bounds, split.rows, c.structuralScratch)
 	if err != nil {
 		return primaryExactPrepared{}, err
 	}
-	leftLive, left, err := c.derivePublishedContribution(nil, bucket, bounds, split.left, nil)
-	if err != nil {
-		return primaryExactPrepared{}, err
+	defer c.structuralScratch.put(terms)
+	moves := splitMoves{live: live}
+	for i, row := range split.rows[len(split.left):] {
+		moves.gone[row.Slot>>6] |= 1 << (row.Slot & 63)
+		moves.to[row.Slot] = split.right[i].Slot
 	}
-	rightLive, right, err := c.derivePublishedContribution(nil, split.rightBucket, bounds, split.right, nil)
-	if err != nil {
-		return primaryExactPrepared{}, err
-	}
+	cost := moves.cost(terms)
 	for range 2 {
 		epoch := c.primaryEpoch
 		if epoch == nil {
@@ -497,8 +579,8 @@ func (c *Table) prepareLeafSplitExactLocked(
 			termLinks: c.exactTermLinkScratch[:0], tileLinks: c.exactTileLinkScratch[:0],
 			termRecordMark: epoch.termRecordN, tileRecordMark: epoch.tileRecordN,
 		}
-		if c.prepareExactContributionDiff(epoch, &prepared, oldLive, old, leftLive, left, bucket, generation) &&
-			c.prepareExactContributionDiff(epoch, &prepared, [4]uint64{}, nil, rightLive, right, split.rightBucket, generation) {
+		if cost.fitsExactWindowRoom(exactWindowRoom(epoch)) &&
+			c.emitSplitMoves(epoch, &prepared, &moves, terms, bucket, split.rightBucket, generation) {
 			return prepared, nil
 		}
 		c.unwindPrimaryExactPrepared(&prepared)

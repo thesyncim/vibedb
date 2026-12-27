@@ -250,3 +250,54 @@ func TestExactWindowGrowsUnderReaders(t *testing.T) {
 	}
 	readers.Wait()
 }
+
+// Readers that walk an index in order bring in what arrived, while the writer
+// adds terms. Each walk is in order and has every term from before it began.
+func TestExactWindowOrdersForReaders(t *testing.T) {
+	e := newPrimaryExactEpoch(2)
+	const terms = 20000
+	term := func(i int) []byte {
+		// Half of the terms differ only behind their first eight bytes.
+		if i%2 == 0 {
+			return fmt.Appendf(nil, "the same start %08x", uint32(i)*0x9E3779B1)
+		}
+		return fmt.Appendf(nil, "%08x", uint32(i)*0x9E3779B1)
+	}
+	var added atomic.Int64
+	var readers sync.WaitGroup
+	e.ensureOverlayLocked()
+	for r := range 3 {
+		readers.Go(func() {
+			for index := uint32(r % 2); ; {
+				least := added.Load()
+				seen, last := int64(0), []byte(nil)
+				for id := e.firstTerm(index, nil); id != primaryExactNilIdx; id = e.nextTerm(id) {
+					key := e.termBytesFor(e.termEntries.at(id))
+					if bytes.Compare(last, key) >= 0 {
+						t.Errorf("index %d has %q behind %q", index, key, last)
+						return
+					}
+					last = key
+					seen++
+				}
+				if seen < least {
+					t.Errorf("index %d has %d terms, want %d", index, seen, least)
+					return
+				}
+				if least == terms {
+					return
+				}
+			}
+		})
+	}
+	for i := range terms {
+		for index := range uint32(2) {
+			key := term(i)
+			if _, ok := e.reserveTermEntry(uint64(i), index, key); !ok {
+				t.Fatalf("no room for term %d", i)
+			}
+		}
+		added.Store(int64(i + 1))
+	}
+	readers.Wait()
+}

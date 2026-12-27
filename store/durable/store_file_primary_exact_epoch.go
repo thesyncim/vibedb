@@ -343,6 +343,7 @@ type primaryExactEpoch struct {
 	tileRecords  exactChunks[primaryExactTileRecord]
 	towers       exactChunks[atomic.Uint32]
 	order        []exactOrder // one for each index
+	ordering     exactOrdering
 	// An entry's offset never changes. Readers pin the old or the new
 	// immutable prefix by loading one published slice header.
 	termBytes atomic.Pointer[[]byte]
