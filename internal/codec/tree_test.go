@@ -13,7 +13,7 @@ import (
 )
 
 func TestTreeNoUnsafeNoGoroutines(t *testing.T) {
-	for _, fn := range []string{"hex_pack.go", "tree.go"} {
+	for _, fn := range []string{"hex_pack.go", "tree.go", "tree_encode.go", "int_dictionary.go"} {
 		data, err := os.ReadFile(fn)
 		if err != nil {
 			t.Fatal(err)

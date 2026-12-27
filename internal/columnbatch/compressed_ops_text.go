@@ -8,15 +8,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-const (
-	fsstDFAMaxPatLen = 64
-	fsstDFASpecial   = uint8(253) // fsstEscape (0xFF) byte marker
-	fsstDFAInvalid   = uint8(254) // code >= symCount
-	fsstDFAMatch     = uint8(255) // pattern matched within/at end of symbol
-)
-
-// ---------- Zero-decompress text equality & SQL LIKE / ILIKE ----------
-
 // MatchEncodedTextEq matches exact equality on EncDict, EncConst, EncRLE,
 // EncFSST, and EncTemplate TypeBytes columns without decompressing non-matching rows.
 func MatchEncodedTextEq(
@@ -124,205 +115,132 @@ func matchBytesPayloadEq(ci *stripeColInfo, enc Encoding, data []byte, rows int,
 		return matchBytesEqSimple(ci, enc, data, rows, needle, dst, sc)
 
 	case EncFSST:
-		v, err := parseFSSTMeta(data, rows)
-		if err != nil {
-			return dst, false, err
-		}
-		// Direct byte-cursor state machine over FSST code stream:
-		// exits immediately on first mismatched symbol without decompressing rows!
-		for i := 0; i < rows; i++ {
-			if ci != nil && ci.isNull(i) {
-				continue
-			}
-			codes := v.rowCodes(i)
-			m := 0
-			matched := true
-			for p := 0; p < len(codes); p++ {
-				c := codes[p]
-				if c == fsstEscape {
-					p++
-					if p >= len(codes) {
-						return dst, false, ErrCorruptStream
-					}
-					if m >= len(needle) || needle[m] != codes[p] {
-						matched = false
-						break
-					}
-					m++
-					continue
-				}
-				if int(c) >= v.symCount {
-					return dst, false, ErrCorruptStream
-				}
-				sb := v.symBytes(c)
-				if m+len(sb) > len(needle) || !bytes.Equal(sb, needle[m:m+len(sb)]) {
-					matched = false
-					break
-				}
-				m += len(sb)
-			}
-			if matched && m == len(needle) {
-				dst = append(dst, uint32(i))
-			}
-		}
-		return dst, true, nil
-
+		return matchFSSTEq(ci, data, rows, needle, dst)
 	case EncTemplate:
-		var hasNulls bool
-		var nulls []uint64
-		if ci != nil && ci.hasNulls && !ci.allNull {
-			hasNulls = true
-			nw := NullWords(rows)
-			sc.nullsU64 = growScratch(sc.nullsU64, nw)
-			nulls = sc.nullsU64
-			for w := 0; w < nw; w++ {
-				nulls[w] = binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])
-			}
-		}
-		v, err := parseTemplateMeta(data, rows, hasNulls, nulls)
-		if err != nil {
-			return dst, false, err
-		}
-		ids := sc.ensureU32(rows)
-		unpackUint32(ids, v.idsPacked, v.idBW)
-
-		// Template-level static framing pruning BEFORE touching any slot sub-stripes!
-		var tplPossible [tplMaxTemplates]bool
-		var slotVals [tplMaxTemplates][tplMaxSlots][]byte
-		anyPossible := v.residualRows > 0
-		for t := 0; t < v.numTemplates; t++ {
-			td := &v.tpls[t]
-			var tp tplPattern
-			tp.numSlots = td.numSlots
-			for p := 0; p <= td.numSlots; p++ {
-				tp.parts[p] = td.parts[p]
-			}
-			if tp.match(needle, slotVals[t][:td.numSlots]) {
-				tplPossible[t] = true
-				anyPossible = true
-			}
-		}
-		if !anyPossible {
-			return dst, true, nil
-		}
-
-		// Build per-template row match vectors only for surviving templates.
-		var tplMatched [tplMaxTemplates][]bool
-		for t := 0; t < v.numTemplates; t++ {
-			if !tplPossible[t] {
-				continue
-			}
-			td := &v.tpls[t]
-			matchVec := make([]bool, td.rows)
-			for k := range matchVec {
-				matchVec[k] = true
-			}
-			for s := 0; s < td.numSlots; s++ {
-				sm := &td.slots[s]
-				want := slotVals[t][s]
-				if sm.kind == tplSlotInt64 {
-					wantInt, ok := isCanonicalNonNegInt64(want)
-					if !ok {
-						clear(matchVec)
-						break
-					}
-					sc.wideCol.Reset()
-					sc.wideCol.Type = TypeInt64
-					sc.wideCol.Rows = td.rows
-					if err := decodeInt64Column(&sc.wideBatch, &sc.wideCol, sm.enc, td.rows, sm.data); err != nil {
-						return dst, false, err
-					}
-					for k := 0; k < td.rows; k++ {
-						if matchVec[k] && sc.wideCol.I64[k] != wantInt {
-							matchVec[k] = false
-						}
-					}
-				} else {
-					subDst, ok, err := matchBytesPayloadEq(nil, sm.enc, sm.data, td.rows, want, sc.u32b[:0], sc)
-					sc.u32b = subDst
-					if err != nil {
-						return dst, false, err
-					}
-					if ok {
-						hit := make([]bool, td.rows)
-						for _, idx := range subDst {
-							hit[idx] = true
-						}
-						for k := 0; k < td.rows; k++ {
-							matchVec[k] = matchVec[k] && hit[k]
-						}
-					} else {
-						sc.wideCol.Reset()
-						sc.wideCol.Type = TypeBytes
-						sc.wideCol.Rows = td.rows
-						if err := decodeColumn(&sc.wideBatch, &sc.wideCol, sm.enc, colFlagAllValid, td.rows, sm.data); err != nil {
-							return dst, false, err
-						}
-						for k := 0; k < td.rows; k++ {
-							if matchVec[k] && !bytes.Equal(sc.wideCol.Bytes(k), want) {
-								matchVec[k] = false
-							}
-						}
-					}
-				}
-			}
-			tplMatched[t] = matchVec
-		}
-
-		var resHit []bool
-		if v.residualRows > 0 {
-			resHit = make([]bool, v.residualRows)
-			subDst, ok, err := matchBytesPayloadEq(nil, v.resEnc, v.resData, v.residualRows, needle, sc.u32b[:0], sc)
-			sc.u32b = subDst
-			if err != nil {
-				return dst, false, err
-			}
-			if ok {
-				for _, idx := range subDst {
-					resHit[idx] = true
-				}
-			} else {
-				rc := &sc.wideCol
-				rc.Reset()
-				rc.Type = TypeBytes
-				rc.Rows = v.residualRows
-				if err := decodeColumn(&sc.wideBatch, rc, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
-					return dst, false, err
-				}
-				for k := 0; k < v.residualRows; k++ {
-					if bytes.Equal(rc.Bytes(k), needle) {
-						resHit[k] = true
-					}
-				}
-			}
-		}
-
-		// Map template/residual hits back to original row indices.
-		var cur [tplMaxTemplates]int
-		resCur := 0
-		for i := 0; i < rows; i++ {
-			if ci != nil && ci.isNull(i) {
-				continue
-			}
-			id := int(ids[i])
-			if id < v.numTemplates {
-				idx := cur[id]
-				cur[id]++
-				if tplPossible[id] && tplMatched[id][idx] {
-					dst = append(dst, uint32(i))
-				}
-			} else if id == v.numTemplates && v.residualRows > 0 {
-				if resHit[resCur] {
-					dst = append(dst, uint32(i))
-				}
-				resCur++
-			}
-		}
-		return dst, true, nil
-
+		return matchTemplateEq(ci, data, rows, needle, dst, sc)
 	default:
 		return dst, false, nil
 	}
+}
+
+func matchTemplateEq(ci *stripeColInfo, data []byte, rows int, needle []byte, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	v, err := parseTemplateMeta(data, rows, nonNullInRange(ci, 0, rows))
+	if err != nil {
+		return dst, false, err
+	}
+
+	// Reject incompatible static fragments before unpacking any columns.
+	var possible [tplMaxTemplates]bool
+	var slotVals [tplMaxTemplates][tplMaxSlots][]byte
+	candidates := v.residualRows
+	for t := range v.numTemplates {
+		td := &v.tpls[t]
+		if td.match(needle, slotVals[t][:td.numSlots]) {
+			possible[t] = true
+			candidates += td.rows
+		}
+	}
+	if candidates == 0 {
+		return dst, true, nil
+	}
+
+	// Partition a single buffer by template ID, including the residual ID.
+	sc.tplMatches = growScratch(sc.tplMatches, candidates)
+	buf := sc.tplMatches
+	for i := range buf {
+		buf[i] = true
+	}
+	var hits [tplMaxTemplates + 1][]bool
+	for t := range v.numTemplates {
+		if !possible[t] {
+			continue
+		}
+		td := &v.tpls[t]
+		hits[t], buf = buf[:td.rows], buf[td.rows:]
+		for s := range td.numSlots {
+			if err := intersectTemplateSlot(hits[t], td.slots[s], slotVals[t][s], sc); err != nil {
+				return dst, false, err
+			}
+		}
+	}
+	if v.residualRows > 0 {
+		hits[v.numTemplates] = buf
+		res := tplSlotMeta{colType: TypeBytes, enc: v.resEnc, data: v.resData}
+		if err := intersectTemplateSlot(buf, res, needle, sc); err != nil {
+			return dst, false, err
+		}
+	}
+
+	// Nested dictionary filters also unpack into sc.u32. Read the template
+	// IDs only after the filters finish, then consume hits in row order.
+	ids := sc.ensureU32(rows)
+	unpackUint32(ids, v.idsPacked, v.idBW)
+	for row, id := range ids {
+		if ci != nil && ci.isNull(row) {
+			continue
+		}
+		if id > uint32(v.numTemplates) {
+			return dst, false, ErrCorruptStream
+		}
+		if id < uint32(v.numTemplates) && !possible[id] {
+			continue
+		}
+		if len(hits[id]) == 0 {
+			return dst, false, ErrCorruptStream
+		}
+		if hits[id][0] {
+			dst = append(dst, uint32(row))
+		}
+		hits[id] = hits[id][1:]
+	}
+	return dst, true, nil
+}
+
+func intersectTemplateSlot(matches []bool, slot tplSlotMeta, want []byte, sc *CompressedOpScratch) error {
+	rows := len(matches)
+	var wantInt int64
+	if slot.colType == TypeInt64 {
+		var ok bool
+		wantInt, ok = isCanonicalNonNegInt64(want)
+		if !ok {
+			clear(matches)
+			return nil
+		}
+	} else {
+		idxs, ok, err := matchBytesPayloadEq(nil, slot.enc, slot.data, rows, want, sc.u32b[:0], sc)
+		sc.u32b = idxs
+		if err != nil {
+			return err
+		}
+		if ok {
+			// Filters return ordered row indices. Clear the gaps so earlier
+			// slot comparisons remain in effect without a second bitmap.
+			start := 0
+			for _, idx := range idxs {
+				clear(matches[start:idx])
+				start = int(idx) + 1
+			}
+			clear(matches[start:])
+			return nil
+		}
+	}
+
+	col := &sc.wideCol
+	col.Reset()
+	col.Type, col.Rows = slot.colType, rows
+	if err := decodeColumn(&sc.wideBatch, col, slot.enc, colFlagAllValid, rows, slot.data); err != nil {
+		return err
+	}
+	if slot.colType == TypeInt64 {
+		for i, val := range col.I64[:rows] {
+			matches[i] = matches[i] && val == wantInt
+		}
+	} else {
+		for i := range matches {
+			matches[i] = matches[i] && bytes.Equal(col.Bytes(i), want)
+		}
+	}
+	return nil
 }
 
 // MatchEncodedTextLike evaluates SQL LIKE ('%', '_', and '\' escapes) directly
@@ -337,24 +255,7 @@ func MatchEncodedTextLike(
 	dst []uint32,
 	sc *CompressedOpScratch,
 ) ([]uint32, bool, error) {
-	dst = dst[:0]
-	if caseInsensitive && !isASCIIString(pattern) {
-		return dst, false, nil
-	}
-	ci, err := locateStripeCol(stripe, colIdx)
-	if err != nil {
-		return dst, false, err
-	}
-	if ci.colType != TypeBytes {
-		return dst, false, nil
-	}
-	if ci.rows == 0 || ci.allNull || ci.enc == EncAllNull {
-		return dst, true, nil
-	}
-	if sc == nil {
-		sc = &CompressedOpScratch{}
-	}
-	return matchBytesPayloadLikeRange(&ci, ci.enc, ci.data, ci.rows, pattern, caseInsensitive, 0, ci.rows, dst, sc)
+	return MatchEncodedTextLikeRange(stripe, colIdx, pattern, caseInsensitive, 0, MaxWideStripeRows, dst, sc)
 }
 
 // MatchEncodedTextLikeRange evaluates SQL LIKE / ILIKE against ONLY rows in
@@ -407,7 +308,7 @@ func tplCanSkipByLit(td *tplDef, litBytes []byte, pattern string, caseInsensitiv
 	}
 	for s := 0; s < td.numSlots; s++ {
 		sm := &td.slots[s]
-		if sm.kind == tplSlotInt64 {
+		if sm.colType == TypeInt64 {
 			if isAllASCIIDigits(litBytes) {
 				return false, false
 			}
@@ -587,437 +488,245 @@ func matchBytesPayloadLikeRange(ci *stripeColInfo, enc Encoding, data []byte, ro
 		return matchBytesLikeRangeSimple(ci, enc, data, rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 
 	case EncFSST:
-		v, err := parseFSSTMeta(data, rows)
-		if err != nil {
-			return dst, false, err
-		}
-		qBloom, hasQBloom := extractLikeTrigramBloom(pattern)
-
-		symNonASCII := false
-		if caseInsensitive {
-			for c := 0; c < v.symCount; c++ {
-				if !isASCIIBytes(v.symBytes(uint8(c))) {
-					symNonASCII = true
-					break
-				}
-			}
-		}
-
-		blkLo := rowLo >> 6
-		blkHi := (rowHi - 1) >> 6
-
-		// Fast path 1: pure prefix pattern "lit%" (no '_', inner '%', or '\').
-		if lit, ok := asPurePrefixPattern(pattern); ok {
-			litBytes := byteview.Bytes(lit)
-			for b := blkLo; b <= blkHi; b++ {
-				hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
-				if !hasFold && hasQBloom && !v.blockMatchesBloom(b, &qBloom) {
-					continue
-				}
-				if hasFold {
-					return dst, false, nil
-				}
-				rowStart := max(b<<6, rowLo)
-				rowEnd := min((b<<6)+fsstMiniBlockRows, rowHi)
-				for i := rowStart; i < rowEnd; i++ {
-					if ci != nil && ci.isNull(i) {
-						continue
-					}
-					if symNonASCII {
-						return dst, false, nil
-					}
-					if fsstRowHasPrefix(&v, i, litBytes, caseInsensitive) {
-						dst = append(dst, uint32(i))
-					}
-				}
-			}
-			return dst, true, nil
-		}
-
-		// Fast path 2: pure substring pattern "%lit%" (no '_', inner '%', or '\').
-		if lit, ok := asPureSubstringPattern(pattern); ok {
-			if len(lit) == 0 {
-				return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
-			}
-			litBytes := byteview.Bytes(lit)
-			lps := buildKMPLPS(sc, litBytes, caseInsensitive)
-
-			// Compressed-domain symbol DFA: 1 table lookup per FSST code instead of per-byte KMP.
-			// Use only when enough rows amortize table construction.
-			if rows >= 64 && len(litBytes) <= fsstDFAMaxPatLen && v.symCount <= int(fsstEscape) {
-				dfa := buildFSSTSubstringDFA(sc, &v, litBytes, lps, caseInsensitive)
-				row0 := dfa[:256]
-				for b := blkLo; b <= blkHi; b++ {
-					hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
-					if !hasFold && hasQBloom && !v.blockMatchesBloom(b, &qBloom) {
-						continue
-					}
-					if hasFold {
-						return dst, false, nil
-					}
-					if caseInsensitive && symNonASCII {
-						return dst, false, nil
-					}
-					rowStart := max(b<<6, rowLo)
-					rowEnd := min((b<<6)+fsstMiniBlockRows, rowHi)
-					prevOff := binary.LittleEndian.Uint32(v.offsets[rowStart*4 : rowStart*4+4])
-					for i := rowStart; i < rowEnd; i++ {
-						nextOff := binary.LittleEndian.Uint32(v.offsets[(i+1)*4 : (i+1)*4+4])
-						codes := v.stream[prevOff:nextOff]
-						prevOff = nextOff
-						if ci != nil && ci.isNull(i) {
-							continue
-						}
-						if caseInsensitive && fsstCodesHaveNonASCIIEscape(codes) {
-							return dst, false, nil
-						}
-						if fsstCodesContainDFA(codes, dfa, row0, litBytes, lps, caseInsensitive) {
-							dst = append(dst, uint32(i))
-						}
-					}
-				}
-				return dst, true, nil
-			}
-
-			var patByteMask [4]uint64
-			for _, pb := range litBytes {
-				if caseInsensitive {
-					pb = toLowerASCII(pb)
-				}
-				patByteMask[pb>>6] |= uint64(1) << (uint(pb) & 63)
-			}
-			var symInstantMatch [4]uint64
-			var symHasPatByte [4]uint64
-			var symStartState [fsstMaxSymbols]uint16
-			m := len(litBytes)
-			for c := 0; c < v.symCount; c++ {
-				sb := v.symBytes(uint8(c))
-				state := 0
-				matched := false
-				hasPatByte := false
-				for _, by := range sb {
-					if caseInsensitive {
-						by = toLowerASCII(by)
-					}
-					if (patByteMask[by>>6]>>(uint(by)&63))&1 != 0 {
-						hasPatByte = true
-					}
-					for state > 0 && !byteEqFold(by, litBytes[state], caseInsensitive) {
-						state = lps[state-1]
-					}
-					if byteEqFold(by, litBytes[state], caseInsensitive) {
-						state++
-						if state == m {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
-					symInstantMatch[c>>6] |= uint64(1) << (uint(c) & 63)
-				} else {
-					symStartState[c] = uint16(state)
-				}
-				if hasPatByte {
-					symHasPatByte[c>>6] |= uint64(1) << (uint(c) & 63)
-				}
-			}
-			for b := blkLo; b <= blkHi; b++ {
-				hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
-				if !hasFold && hasQBloom && !v.blockMatchesBloom(b, &qBloom) {
-					continue
-				}
-				if hasFold {
-					return dst, false, nil
-				}
-				if caseInsensitive && symNonASCII {
-					return dst, false, nil
-				}
-				rowStart := max(b<<6, rowLo)
-				rowEnd := min((b<<6)+fsstMiniBlockRows, rowHi)
-				for i := rowStart; i < rowEnd; i++ {
-					if ci != nil && ci.isNull(i) {
-						continue
-					}
-					if caseInsensitive && fsstRowHasNonASCIIEscape(&v, i) {
-						return dst, false, nil
-					}
-					if fsstRowContainsKMPBitset(&v, i, litBytes, lps, &symInstantMatch, &symHasPatByte, &symStartState, caseInsensitive) {
-						dst = append(dst, uint32(i))
-					}
-				}
-			}
-			return dst, true, nil
-		}
-
-		// General LIKE pattern (including '_', inner '%', and '\' escapes).
-		longLit, hasLongLit := longestUnescapedLiteralRun(pattern)
-		for b := blkLo; b <= blkHi; b++ {
-			hasFold := caseInsensitive && v.blockHasFoldToASCII(b)
-			if !hasFold && hasQBloom && !v.blockMatchesBloom(b, &qBloom) {
-				continue
-			}
-			if hasFold {
-				return dst, false, nil
-			}
-			rowStart := max(b<<6, rowLo)
-			rowEnd := min((b<<6)+fsstMiniBlockRows, rowHi)
-			for i := rowStart; i < rowEnd; i++ {
-				if ci != nil && ci.isNull(i) {
-					continue
-				}
-				rowBuf, err := v.decodeRowInto(sc.tmpBytes[:0], i)
-				sc.tmpBytes = rowBuf
-				if err != nil {
-					return dst, false, err
-				}
-				if caseInsensitive && !isASCIIBytes(rowBuf) {
-					return dst, false, nil
-				}
-				if hasLongLit && !bytesContainsFoldString(rowBuf, longLit, caseInsensitive) {
-					continue
-				}
-				if matchLikeBytes(rowBuf, pattern, caseInsensitive) {
-					dst = append(dst, uint32(i))
-				}
-			}
-		}
-		return dst, true, nil
-
+		return matchFSSTLikeRange(ci, data, rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 	case EncTemplate:
-		var hasNulls bool
-		var nulls []uint64
-		if ci != nil && ci.hasNulls && !ci.allNull {
-			hasNulls = true
-			nw := NullWords(rows)
-			sc.nullsU64 = growScratch(sc.nullsU64, nw)
-			nulls = sc.nullsU64
-			for w := 0; w < nw; w++ {
-				nulls[w] = binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])
-			}
-		}
-		v, err := parseTemplateMeta(data, rows, hasNulls, nulls)
-		if err != nil {
-			return dst, false, err
-		}
-
-		const (
-			tplSkip   uint8 = 0
-			tplHitAll uint8 = 1
-			tplCheck  uint8 = 2
-		)
-		var tplState [tplMaxTemplates]uint8
-		for t := 0; t < v.numTemplates; t++ {
-			td := &v.tpls[t]
-			if lit, ok := asPureSubstringPattern(pattern); ok {
-				litBytes := byteview.Bytes(lit)
-				if len(litBytes) == 0 {
-					tplState[t] = tplHitAll
-					continue
-				}
-				foundStatic, canSkip := tplCanSkipByLit(td, litBytes, pattern, caseInsensitive, sc)
-				if foundStatic {
-					tplState[t] = tplHitAll
-					continue
-				}
-				if canSkip {
-					tplState[t] = tplSkip
-					continue
-				}
-			} else if longLit, hasLongLit := longestUnescapedLiteralRun(pattern); hasLongLit {
-				// Necessary-condition pruning for general LIKE patterns containing '_'.
-				if _, canSkip := tplCanSkipByLit(td, byteview.Bytes(longLit), pattern, caseInsensitive, sc); canSkip {
-					tplState[t] = tplSkip
-					continue
-				}
-			}
-			if lit, ok := asPurePrefixPattern(pattern); ok {
-				litBytes := byteview.Bytes(lit)
-				p0 := td.parts[0]
-				if len(litBytes) <= len(p0) {
-					if bytesHasPrefixFold(p0, litBytes, caseInsensitive) {
-						tplState[t] = tplHitAll
-					} else {
-						tplState[t] = tplSkip
-					}
-					continue
-				}
-				if !bytesHasPrefixFold(litBytes, p0, caseInsensitive) {
-					tplState[t] = tplSkip
-					continue
-				}
-			}
-			tplState[t] = tplCheck
-		}
-
-		needDecode := v.residualRows > 0
-		allHit := v.residualRows == 0
-		for t := 0; t < v.numTemplates; t++ {
-			if tplState[t] == tplCheck {
-				needDecode = true
-			}
-			if tplState[t] != tplHitAll {
-				allHit = false
-			}
-		}
-		// Fast path: every template statically hits and no residual rows -> skip unpacking ids!
-		if allHit {
-			return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
-		}
-
-		ids := sc.ensureU32(rows)
-		unpackUint32(ids, v.idsPacked, v.idBW)
-
-		if !needDecode {
-			for i := rowLo; i < rowHi; i++ {
-				if ci != nil && ci.isNull(i) {
-					continue
-				}
-				id := int(ids[i])
-				if id < v.numTemplates && tplState[id] == tplHitAll {
-					dst = append(dst, uint32(i))
-				}
-			}
-			return dst, true, nil
-		}
-
-		var tplStart [tplMaxTemplates]int
-		var tplCount [tplMaxTemplates]int
-		resStart, resCount := 0, 0
-		for i := 0; i < rowLo; i++ {
-			if ci != nil && ci.isNull(i) {
-				continue
-			}
-			id := int(ids[i])
-			if id < v.numTemplates {
-				tplStart[id]++
-			} else if id == v.numTemplates {
-				resStart++
-			}
-		}
-		for i := rowLo; i < rowHi; i++ {
-			if ci != nil && ci.isNull(i) {
-				continue
-			}
-			id := int(ids[i])
-			if id < v.numTemplates {
-				tplCount[id]++
-			} else if id == v.numTemplates {
-				resCount++
-			}
-		}
-
-		var tplCols [tplMaxTemplates][tplMaxSlots]Column
-		var tmpBatch Batch
-		for t := 0; t < v.numTemplates; t++ {
-			if tplState[t] != tplCheck || tplCount[t] == 0 {
-				continue
-			}
-			td := &v.tpls[t]
-			for s := 0; s < td.numSlots; s++ {
-				sm := &td.slots[s]
-				ct := TypeBytes
-				if sm.kind == tplSlotInt64 {
-					ct = TypeInt64
-				}
-				col, err := decodeSubStripeColumn(&tmpBatch, ct, sm.enc, td.rows, sm.data)
-				if err != nil {
-					return dst, false, err
-				}
-				tplCols[t][s] = col
-			}
-		}
-
-		var resHit []bool
-		var resHitBuf [256]bool
-		if v.residualRows > 0 && resCount > 0 {
-			if resCount <= len(resHitBuf) {
-				resHit = resHitBuf[:resCount]
-				clear(resHit)
-			} else {
-				resHit = make([]bool, resCount)
-			}
-			subDst, ok, err := matchBytesPayloadLikeRange(nil, v.resEnc, v.resData, v.residualRows, pattern, caseInsensitive, resStart, resStart+resCount, sc.u32b[:0], sc)
-			sc.u32b = subDst
-			if err != nil {
-				return dst, false, err
-			}
-			if ok {
-				for _, idx := range subDst {
-					resHit[int(idx)-resStart] = true
-				}
-			} else {
-				rc := &sc.wideCol
-				rc.Reset()
-				rc.Type = TypeBytes
-				rc.Rows = v.residualRows
-				if err := decodeColumn(&sc.wideBatch, rc, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
-					return dst, false, err
-				}
-				for k := 0; k < resCount; k++ {
-					rb := rc.Bytes(resStart + k)
-					if caseInsensitive && !isASCIIBytes(rb) {
-						return dst, false, nil
-					}
-					if matchLikeBytes(rb, pattern, caseInsensitive) {
-						resHit[k] = true
-					}
-				}
-			}
-		}
-
-		var cur [tplMaxTemplates]int
-		copy(cur[:], tplStart[:])
-		resCur := 0
-		var numBuf [24]byte
-		for i := rowLo; i < rowHi; i++ {
-			if ci != nil && ci.isNull(i) {
-				continue
-			}
-			id := int(ids[i])
-			if id < v.numTemplates {
-				idx := cur[id]
-				cur[id]++
-				switch tplState[id] {
-				case tplSkip:
-					continue
-				case tplHitAll:
-					dst = append(dst, uint32(i))
-				case tplCheck:
-					td := &v.tpls[id]
-					rowBuf := sc.tmpBytes[:0]
-					for s := 0; s < td.numSlots; s++ {
-						rowBuf = append(rowBuf, td.parts[s]...)
-						if td.slots[s].kind == tplSlotInt64 {
-							rowBuf = append(rowBuf, strconv.AppendInt(numBuf[:0], tplCols[id][s].I64[idx], 10)...)
-						} else {
-							rowBuf = append(rowBuf, tplCols[id][s].Bytes(idx)...)
-						}
-					}
-					rowBuf = append(rowBuf, td.parts[td.numSlots]...)
-					sc.tmpBytes = rowBuf
-					if caseInsensitive && !isASCIIBytes(rowBuf) {
-						return dst, false, nil
-					}
-					if matchLikeBytes(rowBuf, pattern, caseInsensitive) {
-						dst = append(dst, uint32(i))
-					}
-				}
-			} else if id == v.numTemplates && v.residualRows > 0 {
-				if resHit[resCur] {
-					dst = append(dst, uint32(i))
-				}
-				resCur++
-			}
-		}
-		return dst, true, nil
-
+		return matchTemplateLikeRange(ci, data, rows, pattern, caseInsensitive, rowLo, rowHi, dst, sc)
 	default:
 		return dst, false, nil
 	}
 }
 
-// ---------- ASCII / LIKE / FSST stream helpers ----------
+func matchTemplateLikeRange(ci *stripeColInfo, data []byte, rows int, pattern string, caseInsensitive bool, rowLo, rowHi int, dst []uint32, sc *CompressedOpScratch) ([]uint32, bool, error) {
+	v, err := parseTemplateMeta(data, rows, nonNullInRange(ci, 0, rows))
+	if err != nil {
+		return dst, false, err
+	}
+
+	const (
+		tplSkip   uint8 = 0
+		tplHitAll uint8 = 1
+		tplCheck  uint8 = 2
+	)
+	var tplState [tplMaxTemplates]uint8
+	for t := 0; t < v.numTemplates; t++ {
+		td := &v.tpls[t]
+		if lit, ok := asPureSubstringPattern(pattern); ok {
+			litBytes := byteview.Bytes(lit)
+			if len(litBytes) == 0 {
+				tplState[t] = tplHitAll
+				continue
+			}
+			foundStatic, canSkip := tplCanSkipByLit(td, litBytes, pattern, caseInsensitive, sc)
+			if foundStatic {
+				tplState[t] = tplHitAll
+				continue
+			}
+			if canSkip {
+				tplState[t] = tplSkip
+				continue
+			}
+		} else if longLit, hasLongLit := longestUnescapedLiteralRun(pattern); hasLongLit {
+			// Necessary-condition pruning for general LIKE patterns containing '_'.
+			if _, canSkip := tplCanSkipByLit(td, byteview.Bytes(longLit), pattern, caseInsensitive, sc); canSkip {
+				tplState[t] = tplSkip
+				continue
+			}
+		}
+		if lit, ok := asPurePrefixPattern(pattern); ok {
+			litBytes := byteview.Bytes(lit)
+			p0 := td.parts[0]
+			if len(litBytes) <= len(p0) {
+				if bytesHasPrefixFold(p0, litBytes, caseInsensitive) {
+					tplState[t] = tplHitAll
+				} else {
+					tplState[t] = tplSkip
+				}
+				continue
+			}
+			if !bytesHasPrefixFold(litBytes, p0, caseInsensitive) {
+				tplState[t] = tplSkip
+				continue
+			}
+		}
+		tplState[t] = tplCheck
+	}
+
+	needDecode := v.residualRows > 0
+	allHit := v.residualRows == 0
+	for t := 0; t < v.numTemplates; t++ {
+		if tplState[t] == tplCheck {
+			needDecode = true
+		}
+		if tplState[t] != tplHitAll {
+			allHit = false
+		}
+	}
+	// Fast path: every template statically hits and no residual rows -> skip unpacking ids!
+	if allHit {
+		return emitNonNullRange(ci, rowLo, rowHi, dst), true, nil
+	}
+
+	// A dictionary filter on the residual rows uses the start of sc.u32.
+	offset := 0
+	if v.resEnc == EncDict {
+		offset = v.residualRows
+	}
+	ids := sc.ensureU32(offset + rows)[offset:]
+	unpackUint32(ids, v.idsPacked, v.idBW)
+
+	if !needDecode {
+		for i := rowLo; i < rowHi; i++ {
+			if ci != nil && ci.isNull(i) {
+				continue
+			}
+			id := int(ids[i])
+			if id < v.numTemplates && tplState[id] == tplHitAll {
+				dst = append(dst, uint32(i))
+			}
+		}
+		return dst, true, nil
+	}
+
+	var tplStart [tplMaxTemplates]int
+	var tplCount [tplMaxTemplates]int
+	resStart, resCount := 0, 0
+	for i := 0; i < rowLo; i++ {
+		if ci != nil && ci.isNull(i) {
+			continue
+		}
+		id := int(ids[i])
+		if id < v.numTemplates {
+			tplStart[id]++
+		} else if id == v.numTemplates {
+			resStart++
+		}
+	}
+	for i := rowLo; i < rowHi; i++ {
+		if ci != nil && ci.isNull(i) {
+			continue
+		}
+		id := int(ids[i])
+		if id < v.numTemplates {
+			tplCount[id]++
+		} else if id == v.numTemplates {
+			resCount++
+		}
+	}
+
+	// Only materialize slots needed in this range. The scratch batch owns
+	// both the columns and their backing arrays across repeated matches.
+	nSlots := 0
+	for t := range v.numTemplates {
+		if tplStart[t]+tplCount[t] > v.tpls[t].rows {
+			return dst, false, ErrCorruptStream
+		}
+		if tplState[t] == tplCheck && tplCount[t] > 0 {
+			nSlots += v.tpls[t].numSlots
+		}
+	}
+	if resStart+resCount > v.residualRows {
+		return dst, false, ErrCorruptStream
+	}
+	sc.wideBatch.Cols = growScratch(sc.wideBatch.Cols, nSlots)
+	cols := sc.wideBatch.Cols
+	var tplCols [tplMaxTemplates][]Column
+	for t := range v.numTemplates {
+		if tplState[t] != tplCheck || tplCount[t] == 0 {
+			continue
+		}
+		td := &v.tpls[t]
+		tplCols[t], cols = cols[:td.numSlots], cols[td.numSlots:]
+		if err := td.decodeSlots(&sc.wideBatch, tplCols[t]); err != nil {
+			return dst, false, err
+		}
+	}
+
+	var resHit []bool
+	var resHitBuf [256]bool
+	if v.residualRows > 0 && resCount > 0 {
+		if resCount <= len(resHitBuf) {
+			resHit = resHitBuf[:resCount]
+			clear(resHit)
+		} else {
+			sc.tplMatches = growScratch(sc.tplMatches, resCount)
+			resHit = sc.tplMatches
+			clear(resHit)
+		}
+		subDst, ok, err := matchBytesPayloadLikeRange(nil, v.resEnc, v.resData, v.residualRows, pattern, caseInsensitive, resStart, resStart+resCount, sc.u32b[:0], sc)
+		sc.u32b = subDst
+		if err != nil {
+			return dst, false, err
+		}
+		if ok {
+			for _, idx := range subDst {
+				resHit[int(idx)-resStart] = true
+			}
+		} else {
+			rc := &sc.wideCol
+			rc.Reset()
+			rc.Type = TypeBytes
+			rc.Rows = v.residualRows
+			if err := decodeColumn(&sc.wideBatch, rc, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
+				return dst, false, err
+			}
+			for k := 0; k < resCount; k++ {
+				rb := rc.Bytes(resStart + k)
+				if caseInsensitive && !isASCIIBytes(rb) {
+					return dst, false, nil
+				}
+				if matchLikeBytes(rb, pattern, caseInsensitive) {
+					resHit[k] = true
+				}
+			}
+		}
+	}
+
+	var cur [tplMaxTemplates]int
+	copy(cur[:], tplStart[:])
+	resCur := 0
+	var numBuf [24]byte
+	for i := rowLo; i < rowHi; i++ {
+		if ci != nil && ci.isNull(i) {
+			continue
+		}
+		id := int(ids[i])
+		if id < v.numTemplates {
+			idx := cur[id]
+			cur[id]++
+			switch tplState[id] {
+			case tplSkip:
+				continue
+			case tplHitAll:
+				dst = append(dst, uint32(i))
+			case tplCheck:
+				td := &v.tpls[id]
+				rowBuf := sc.tmpBytes[:0]
+				for s := 0; s < td.numSlots; s++ {
+					rowBuf = append(rowBuf, td.parts[s]...)
+					if td.slots[s].colType == TypeInt64 {
+						rowBuf = append(rowBuf, strconv.AppendInt(numBuf[:0], tplCols[id][s].I64[idx], 10)...)
+					} else {
+						rowBuf = append(rowBuf, tplCols[id][s].Bytes(idx)...)
+					}
+				}
+				rowBuf = append(rowBuf, td.parts[td.numSlots]...)
+				sc.tmpBytes = rowBuf
+				if caseInsensitive && !isASCIIBytes(rowBuf) {
+					return dst, false, nil
+				}
+				if matchLikeBytes(rowBuf, pattern, caseInsensitive) {
+					dst = append(dst, uint32(i))
+				}
+			}
+		} else if id == v.numTemplates && v.residualRows > 0 {
+			if resHit[resCur] {
+				dst = append(dst, uint32(i))
+			}
+			resCur++
+		}
+	}
+	return dst, true, nil
+}
 
 func isASCIIString(s string) bool {
 	for i := 0; i < len(s); i++ {
@@ -1145,345 +854,6 @@ func asPureSubstringPattern(p string) (string, bool) {
 		}
 	}
 	return p[1 : len(p)-1], true
-}
-
-func buildKMPLPS(sc *CompressedOpScratch, pat []byte, caseInsensitive bool) []int {
-	m := len(pat)
-	sc.kmpLPS = growScratch(sc.kmpLPS, m)
-	lps := sc.kmpLPS
-	lps[0] = 0
-	length := 0
-	for i := 1; i < m; {
-		if byteEqFold(pat[i], pat[length], caseInsensitive) {
-			length++
-			lps[i] = length
-			i++
-		} else if length != 0 {
-			length = lps[length-1]
-		} else {
-			lps[i] = 0
-			i++
-		}
-	}
-	return lps
-}
-
-// buildFSSTSubstringDFA builds an L1-resident KMP transition table indexed by
-// (state << 8) | fsstCode so each compressed FSST symbol advances in O(1).
-// Valid states are [0, len(pat)) (<= 63); sentinel values >= 253 mark
-// fsstEscape, invalid symbol codes, and match.
-func buildFSSTSubstringDFA(sc *CompressedOpScratch, v *fsstView, pat []byte, lps []int, caseInsensitive bool) []uint8 {
-	m := len(pat)
-	tableSize := m << 8
-	dfa := sc.ensureU8(&sc.fsstDFA, tableSize)
-
-	var patByteMask [4]uint64
-	for _, pb := range pat {
-		if caseInsensitive {
-			pb = toLowerASCII(pb)
-		}
-		patByteMask[pb>>6] |= uint64(1) << (uint(pb) & 63)
-	}
-	var symHasPatByte [4]uint64
-	var symInstantMatch [4]uint64
-	row0 := dfa[:256]
-	if !caseInsensitive {
-		for c := 0; c < v.symCount; c++ {
-			sb := v.symBytes(uint8(c))
-			state := 0
-			matched := false
-			hasPatByte := false
-			for _, by := range sb {
-				if (patByteMask[by>>6]>>(uint(by)&63))&1 != 0 {
-					hasPatByte = true
-				}
-				for state > 0 && by != pat[state] {
-					state = lps[state-1]
-				}
-				if by == pat[state] {
-					state++
-					if state == m {
-						matched = true
-						break
-					}
-				}
-			}
-			if matched {
-				row0[c] = fsstDFAMatch
-				symInstantMatch[c>>6] |= uint64(1) << (uint(c) & 63)
-			} else {
-				row0[c] = uint8(state)
-			}
-			if hasPatByte {
-				symHasPatByte[c>>6] |= uint64(1) << (uint(c) & 63)
-			}
-		}
-	} else {
-		for c := 0; c < v.symCount; c++ {
-			sb := v.symBytes(uint8(c))
-			state := 0
-			matched := false
-			hasPatByte := false
-			for _, by := range sb {
-				by = toLowerASCII(by)
-				if (patByteMask[by>>6]>>(uint(by)&63))&1 != 0 {
-					hasPatByte = true
-				}
-				for state > 0 && by != toLowerASCII(pat[state]) {
-					state = lps[state-1]
-				}
-				if by == toLowerASCII(pat[state]) {
-					state++
-					if state == m {
-						matched = true
-						break
-					}
-				}
-			}
-			if matched {
-				row0[c] = fsstDFAMatch
-				symInstantMatch[c>>6] |= uint64(1) << (uint(c) & 63)
-			} else {
-				row0[c] = uint8(state)
-			}
-			if hasPatByte {
-				symHasPatByte[c>>6] |= uint64(1) << (uint(c) & 63)
-			}
-		}
-	}
-	for c := v.symCount; c < int(fsstEscape); c++ {
-		row0[c] = fsstDFAInvalid
-	}
-	row0[fsstEscape] = fsstDFASpecial
-
-	for q := 1; q < m; q++ {
-		row := dfa[q<<8 : (q+1)<<8]
-		copy(row, row0)
-		if !caseInsensitive {
-			for c := 0; c < v.symCount; c++ {
-				word := c >> 6
-				bit := uint64(1) << (uint(c) & 63)
-				if (symHasPatByte[word]&bit) == 0 || (symInstantMatch[word]&bit) != 0 {
-					continue
-				}
-				sb := v.symBytes(uint8(c))
-				state := q
-				matched := false
-				for _, by := range sb {
-					for state > 0 && by != pat[state] {
-						state = lps[state-1]
-					}
-					if by == pat[state] {
-						state++
-						if state == m {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
-					row[c] = fsstDFAMatch
-				} else {
-					row[c] = uint8(state)
-				}
-			}
-		} else {
-			for c := 0; c < v.symCount; c++ {
-				word := c >> 6
-				bit := uint64(1) << (uint(c) & 63)
-				if (symHasPatByte[word]&bit) == 0 || (symInstantMatch[word]&bit) != 0 {
-					continue
-				}
-				sb := v.symBytes(uint8(c))
-				state := q
-				matched := false
-				for _, by := range sb {
-					by = toLowerASCII(by)
-					for state > 0 && by != toLowerASCII(pat[state]) {
-						state = lps[state-1]
-					}
-					if by == toLowerASCII(pat[state]) {
-						state++
-						if state == m {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
-					row[c] = fsstDFAMatch
-				} else {
-					row[c] = uint8(state)
-				}
-			}
-		}
-	}
-	return dfa
-}
-
-func fsstRowHasNonASCIIEscape(v *fsstView, row int) bool {
-	return fsstCodesHaveNonASCIIEscape(v.rowCodes(row))
-}
-
-func fsstCodesHaveNonASCIIEscape(codes []byte) bool {
-	for p := 0; p < len(codes); p++ {
-		if codes[p] == fsstEscape {
-			p++
-			if p < len(codes) && codes[p] >= 0x80 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func fsstCodesContainDFA(codes, dfa, row0, pat []byte, lps []int, caseInsensitive bool) bool {
-	q := 0
-	m := len(pat)
-	tableRow := row0
-	for p := 0; p < len(codes); p++ {
-		next := tableRow[codes[p]]
-		if next == 0 {
-			if q != 0 {
-				q = 0
-				tableRow = row0
-			}
-			continue
-		}
-		if next < fsstDFASpecial {
-			q = int(next)
-			off := q << 8
-			tableRow = dfa[off : off+256]
-			continue
-		}
-		if next == fsstDFAMatch {
-			return true
-		}
-		if next == fsstDFAInvalid {
-			return false
-		}
-		// fsstDFASpecial (fsstEscape): step single escaped literal byte through KMP.
-		p++
-		if p >= len(codes) {
-			return false
-		}
-		b := codes[p]
-		for q > 0 && !byteEqFold(b, pat[q], caseInsensitive) {
-			q = lps[q-1]
-		}
-		if byteEqFold(b, pat[q], caseInsensitive) {
-			q++
-			if q == m {
-				return true
-			}
-		}
-		off := q << 8
-		tableRow = dfa[off : off+256]
-	}
-	return false
-}
-
-func fsstRowHasPrefix(v *fsstView, row int, prefix []byte, caseInsensitive bool) bool {
-	if len(prefix) == 0 {
-		return true
-	}
-	codes := v.rowCodes(row)
-	m := 0
-	for p := 0; p < len(codes); p++ {
-		c := codes[p]
-		if c == fsstEscape {
-			p++
-			if p >= len(codes) {
-				return false
-			}
-			if !byteEqFold(codes[p], prefix[m], caseInsensitive) {
-				return false
-			}
-			m++
-			if m == len(prefix) {
-				return true
-			}
-			continue
-		}
-		if int(c) >= v.symCount {
-			return false
-		}
-		sb := v.symBytes(c)
-		for _, b := range sb {
-			if !byteEqFold(b, prefix[m], caseInsensitive) {
-				return false
-			}
-			m++
-			if m == len(prefix) {
-				return true
-			}
-		}
-	}
-	return m == len(prefix)
-}
-
-func fsstRowContainsKMPBitset(
-	v *fsstView,
-	row int,
-	pat []byte,
-	lps []int,
-	symInstantMatch *[4]uint64,
-	symHasPatByte *[4]uint64,
-	symStartState *[fsstMaxSymbols]uint16,
-	caseInsensitive bool,
-) bool {
-	codes := v.rowCodes(row)
-	q := 0
-	m := len(pat)
-	for p := 0; p < len(codes); p++ {
-		c := codes[p]
-		if c == fsstEscape {
-			p++
-			if p >= len(codes) {
-				return false
-			}
-			b := codes[p]
-			for q > 0 && !byteEqFold(b, pat[q], caseInsensitive) {
-				q = lps[q-1]
-			}
-			if byteEqFold(b, pat[q], caseInsensitive) {
-				q++
-				if q == m {
-					return true
-				}
-			}
-			continue
-		}
-		if int(c) >= v.symCount {
-			return false
-		}
-		word := c >> 6
-		bit := uint64(1) << (uint(c) & 63)
-		if (symInstantMatch[word] & bit) != 0 {
-			return true
-		}
-		if q == 0 {
-			q = int(symStartState[c])
-			continue
-		}
-		if (symHasPatByte[word] & bit) == 0 {
-			q = 0
-			continue
-		}
-		sb := v.symBytes(c)
-		for _, b := range sb {
-			for q > 0 && !byteEqFold(b, pat[q], caseInsensitive) {
-				q = lps[q-1]
-			}
-			if byteEqFold(b, pat[q], caseInsensitive) {
-				q++
-				if q == m {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 // tplLitContainedInSingleSlot reports whether a pure substring literal lit

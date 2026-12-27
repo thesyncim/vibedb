@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"hash/maphash"
 	"math"
 	"math/bits"
 	"slices"
@@ -128,7 +129,7 @@ type FormulaScratch struct {
 	trialBuf        []byte
 	bestBuf         []byte
 	bodyBuf         []byte
-	excIdx          []uint32
+	dictWork        []uint32
 	excOffs         []uint32
 	excData         []byte
 	excBM           []byte
@@ -208,15 +209,8 @@ func (f *FormulaFrame) ColumnMeta(col int) (FormulaColMeta, bool) {
 	}, true
 }
 
-func frlZigZagEncode(v int64) uint64 {
-	return (uint64(v) << 1) ^ uint64(v>>63)
-}
-
-func frlZigZagDecode(u uint64) int64 {
-	return int64((u >> 1) ^ -(u & 1))
-}
-
-func frlPackBits(dst []byte, vals []uint64, bw int) []byte {
+// frlPackBits writes unsigned deltas from base. Dictionary codes use base zero.
+func frlPackBits[T int64 | uint32](dst []byte, vals []T, base uint64, bw int) []byte {
 	nBytes := (len(vals)*bw + 7) >> 3
 	dst = slices.Grow(dst[:0], nBytes)[:nBytes]
 	clear(dst)
@@ -228,7 +222,7 @@ func frlPackBits(dst []byte, vals []uint64, bw int) []byte {
 	pos := 0
 	mask := (uint64(1) << uint(bw)) - 1
 	for _, v := range vals {
-		acc |= (v & mask) << accBits
+		acc |= ((uint64(v) - base) & mask) << accBits
 		accBits += uint(bw)
 		for accBits >= 8 {
 			dst[pos] = byte(acc)
@@ -411,11 +405,7 @@ func encodeFormulaIntCol(cols []FormulaColumn, colIdx, rows int, sc *FormulaScra
 		bw := bits.Len64(span)
 		packedBytes := (rows*bw + 7) >> 3
 		if packedBytes < len(sc.bestBuf) {
-			offs := make([]uint64, rows)
-			for i, v := range vals {
-				offs[i] = uint64(v) - uint64(minV)
-			}
-			sc.trialBuf = frlPackBits(sc.trialBuf[:0], offs, bw)
+			sc.trialBuf = frlPackBits(sc.trialBuf[:0], vals, uint64(minV), bw)
 			bestOp = OpIntFOR
 			bestA, bestB = frlNoCol, frlNoCol
 			bestPA, bestPB = minV, int64(bw)
@@ -455,7 +445,7 @@ func encodeFormulaIntCol(cols []FormulaColumn, colIdx, rows int, sc *FormulaScra
 		var tmp [binary.MaxVarintLen64]byte
 		for i := range rows {
 			d := vals[i] - pred(i)
-			n := binary.PutUvarint(tmp[:], frlZigZagEncode(d))
+			n := binary.PutUvarint(tmp[:], zigzagEncode64(d))
 			sc.resBuf = append(sc.resBuf, tmp[:n]...)
 			if len(sc.resBuf) >= len(sc.bestBuf)*2 && len(sc.bestBuf) > 0 {
 				return
@@ -669,28 +659,41 @@ func encodeFormulaStrCol(cols []FormulaColumn, colIdx, rows int, sc *FormulaScra
 }
 
 func tryEncodeStrDict(vals [][]byte, rows, limit int, sc *FormulaScratch) bool {
-	dict := make(map[string]uint32, 64)
-	entries := make([][]byte, 0, 64)
-	codes := make([]uint64, rows)
+	// Keep row indexes instead of copying keys. Slots hold code+1 (zero
+	// means empty), and first[code] preserves first-occurrence wire order.
+	// At most half the slots are occupied, even at the dictionary limit.
+	maxEntries := min(rows, frlMaxDictStr)
+	slotCount := 1 << bits.Len(uint(2*maxEntries-1))
+	size := slotCount + maxEntries + rows
+	sc.dictWork = slices.Grow(sc.dictWork[:0], size)[:size]
+	slots := sc.dictWork[:slotCount]
+	first := sc.dictWork[slotCount : slotCount : slotCount+maxEntries]
+	codes := sc.dictWork[slotCount+maxEntries:]
+	clear(slots)
+	seed := maphash.MakeSeed()
+	mask := uint64(slotCount - 1)
 	dictBytes := 0
 	for i, b := range vals {
-		id, ok := dict[string(b)]
-		if !ok {
-			if len(entries) >= frlMaxDictStr {
+		slot := maphash.Bytes(seed, b) & mask
+		for slots[slot] != 0 {
+			code := slots[slot] - 1
+			if bytes.Equal(vals[first[code]], b) {
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+		if slots[slot] == 0 {
+			if len(first) == frlMaxDictStr {
 				return false
 			}
-			id = uint32(len(entries))
-			dict[string(b)] = id
-			entries = append(entries, b)
+			first = append(first, uint32(i))
+			slots[slot] = uint32(len(first))
 			dictBytes += len(b)
 		}
-		codes[i] = uint64(id)
+		codes[i] = slots[slot] - 1
 	}
-	dictCount := len(entries)
-	bw := 0
-	if dictCount > 1 {
-		bw = bits.Len(uint(dictCount - 1))
-	}
+	dictCount := len(first)
+	bw := bits.Len(uint(dictCount - 1))
 	offsLen := (dictCount + 1) * 4
 	packedLen := (rows*bw + 7) >> 3
 	total := 8 + offsLen + dictBytes + packedLen
@@ -704,7 +707,8 @@ func tryEncodeStrDict(vals [][]byte, rows, limit int, sc *FormulaScratch) bool {
 	pos := 8
 	dataOff := pos + offsLen
 	cur := uint32(0)
-	for _, e := range entries {
+	for _, row := range first {
+		e := vals[row]
 		binary.LittleEndian.PutUint32(dst[pos:pos+4], cur)
 		copy(dst[dataOff+int(cur):], e)
 		cur += uint32(len(e))
@@ -712,7 +716,7 @@ func tryEncodeStrDict(vals [][]byte, rows, limit int, sc *FormulaScratch) bool {
 	}
 	binary.LittleEndian.PutUint32(dst[pos:pos+4], cur)
 	packedStart := dataOff + int(cur)
-	_ = frlPackBits(dst[packedStart:packedStart], codes, bw)
+	_ = frlPackBits(dst[packedStart:packedStart], codes, 0, bw)
 	sc.trialBuf = dst
 	return true
 }
@@ -758,7 +762,7 @@ func discoverBinaryConcat(vc, va, vb [][]byte) (pref, sep, suf []byte, ok bool) 
 func tryEncodeStrConcat(vc, va, vb [][]byte, pref, sep, suf []byte, rows, limit int, sc *FormulaScratch) bool {
 	maxExc := (rows * frlMaxExcPctNum) / 100
 	bmLen := (rows + 7) >> 3
-	sc.excIdx = sc.excIdx[:0]
+	excCount := 0
 	sc.excData = sc.excData[:0]
 	sc.excOffs = append(sc.excOffs[:0], 0)
 	sc.excBM = slices.Grow(sc.excBM[:0], bmLen)[:bmLen]
@@ -781,17 +785,16 @@ func tryEncodeStrConcat(vc, va, vb [][]byte, pref, sep, suf []byte, rows, limit 
 			match = len(c) == len(pref)+len(a)+len(suf)
 		}
 		if !match {
-			if len(sc.excIdx) >= maxExc {
+			if excCount >= maxExc {
 				return false
 			}
 			sc.excBM[i>>3] |= 1 << uint(i&7)
-			sc.excIdx = append(sc.excIdx, uint32(i))
+			excCount++
 			sc.excData = append(sc.excData, c...)
 			sc.excOffs = append(sc.excOffs, uint32(len(sc.excData)))
 		}
 	}
 
-	excCount := len(sc.excIdx)
 	total := 6 + len(pref) + len(sep) + len(suf) + 4
 	if excCount > 0 {
 		total += bmLen + (excCount+1)*4 + len(sc.excData)
@@ -1234,7 +1237,7 @@ func (f *FormulaFrame) decodeIntColCached(dst []int64, col int, sc *FormulaScrat
 					return dst[:0], ErrFormulaCorrupt
 				}
 				off += k
-				dst[i] += frlZigZagDecode(u)
+				dst[i] += zigzagDecode64(u)
 			}
 			if off != len(sc.resBuf) {
 				return dst[:0], ErrFormulaCorrupt

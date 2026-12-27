@@ -40,10 +40,6 @@ const (
 	a64CondGT uint32 = 12
 	a64CondLE uint32 = 13
 
-	// NZCV values that force a follow-up condition FALSE when CCMP's guard fails.
-	a64NZCVFalseLT uint32 = 4 // Z=1, N=0, C=0, V=0 -> LT/GT/NE all false
-	a64NZCVFalseLS uint32 = 2 // C=1, Z=0, N=0, V=0 -> LS/LE false
-
 	a64RET uint32 = 0xD65F03C0
 )
 

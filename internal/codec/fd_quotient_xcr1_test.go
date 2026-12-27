@@ -14,6 +14,34 @@ import (
 	"github.com/pierrec/lz4/v4"
 )
 
+func TestIntDictionaryReuse(t *testing.T) {
+	var d intDictionary
+	d.reset(1)
+	// Force multiple resizes, including key zero and dictionary code zero.
+	for i := range 256 {
+		key := int64(i - 128)
+		if code, added := d.getOrInsert(key, uint32(i)); !added || code != uint32(i) {
+			t.Fatalf("insert %d got code %d, added=%v", key, code, added)
+		}
+	}
+	for i := range 256 {
+		key := int64(i - 128)
+		if code, added := d.getOrInsert(key, 999); added || code != uint32(i) {
+			t.Fatalf("lookup %d got code %d, added=%v", key, code, added)
+		}
+	}
+
+	// Reuse the storage for pairs. Both halves of the key distinguish pairs.
+	d.reset(1)
+	for pass := uint32(1); pass <= 2; pass++ {
+		for i := range uint32(1024) {
+			if count := d.incPair(i/32, i%32); count != pass {
+				t.Fatalf("pair %d count %d, want %d", i, count, pass)
+			}
+		}
+	}
+}
+
 func buildCorrelatedXCR1Table(rows int, withNulls bool) ([]XCR1Column, int) {
 	rng := rand.New(rand.NewPCG(20261223, 991))
 

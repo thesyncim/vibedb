@@ -29,16 +29,11 @@ type CompressedOpScratch struct {
 	codeMap     EncodedDictCodeMap
 	// Group-by state indexed directly by integer dictionary code.
 	grpCounts []uint64
-	grpSeen   []uint8
-	grpSumI64 []int64
-	grpMinI64 []int64
-	grpMaxI64 []int64
-	grpSumF64 []float64
-	grpMinF64 []float64
-	grpMaxF64 []float64
+	grpI64    []int64
+	grpF64    []float64
 	// Reusable template decode scratch (no per-call heap allocations).
-	tmpBytes []byte
-	nullsU64 []uint64
+	tmpBytes   []byte
+	tplMatches []bool
 	// Reusable small-dim join lookup buffers (0 allocs warm).
 	joinDimOff []uint32
 	joinDimCnt []uint32
@@ -76,11 +71,6 @@ func (sc *CompressedOpScratch) ensureU32(n int) []uint32 {
 func (sc *CompressedOpScratch) ensureU32b(n int) []uint32 {
 	sc.u32b = growScratch(sc.u32b, n)
 	return sc.u32b
-}
-
-func (sc *CompressedOpScratch) ensureU8(buf *[]uint8, n int) []uint8 {
-	*buf = growScratch(*buf, n)
-	return *buf
 }
 
 func (sc *CompressedOpScratch) ensureHashTab(minSlots int) []uint64 {
