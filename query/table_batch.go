@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 )
@@ -26,9 +27,48 @@ type TableBatch struct {
 
 var errTableBatch = errors.New("query: a table batch does not match the prepared columns")
 
+// tableBatchColumnIndex indexes table names to their declared column lists in a
+// pointer-free bytemap.Table backed by a flat slice so internal table-batch
+// validation and binding avoid map[string] lookups.
+type tableBatchColumnIndex struct {
+	index bytemap.Table[uint32]
+	cols  [][]string
+}
+
+func indexTableBatchColumns(columns map[string][]string) tableBatchColumnIndex {
+	if len(columns) == 0 {
+		return tableBatchColumnIndex{}
+	}
+	var tc tableBatchColumnIndex
+	tc.index.Reserve(len(columns))
+	tc.cols = make([][]string, 0, len(columns))
+	for name, names := range columns {
+		tc.index.PutString(name, uint32(len(tc.cols)))
+		tc.cols = append(tc.cols, names)
+	}
+	return tc
+}
+
+func (tc *tableBatchColumnIndex) lookup(name string) ([]string, bool) {
+	idx, ok := tc.index.GetString(name)
+	if !ok {
+		return nil, false
+	}
+	return tc.cols[idx], true
+}
+
+func (tc *tableBatchColumnIndex) has(name string) bool {
+	return tc.index.HasString(name)
+}
+
+func (tc *tableBatchColumnIndex) empty() bool {
+	return len(tc.cols) == 0
+}
+
 // PrepareTableBatchJoin is [PrepareParsedStatementWithParameterTypes] for a
 // caller that holds the tables as columns. columns names the top-level fields
-// the statement reads of each table. Any statement whose physical tables are
+// the statement reads of each table; its map[string][]string type is retained
+// as part of the exported API contract. Any statement whose physical tables are
 // all in columns (joins, single tables, nested JSON paths, CTEs, derived
 // tables, uncorrelated subqueries, set operations, DISTINCT ON, windows, and
 // ordered aggregates) then runs over [FromTableBatches], as
@@ -40,7 +80,8 @@ func PrepareTableBatchJoin(
 	parameterTypes []ParameterType,
 	columns map[string][]string,
 ) (*Statement, error) {
-	if !canUseTableBatches(tree, columns) {
+	tableCols := indexTableBatchColumns(columns)
+	if !canUseTableBatches(tree, &tableCols) {
 		return PrepareParsedStatementWithParameterTypes(src, tree, parameterTypes)
 	}
 	if err := checkParameterTypes(tree, parameterTypes); err != nil {
@@ -53,7 +94,7 @@ func PrepareTableBatchJoin(
 	if err != nil {
 		return nil, err
 	}
-	s.tryBindTableBatches(columns, nil)
+	s.tryBindTableBatches(&tableCols, nil)
 	if !s.allReadsTableBatches(nil) {
 		s.Release()
 		return PrepareParsedStatementWithParameterTypes(src, tree, parameterTypes)
@@ -64,8 +105,8 @@ func PrepareTableBatchJoin(
 
 // canUseTableBatches reports whether every physical table read anywhere in tree
 // is present in columns and no unsupported feature requires document snapshots.
-func canUseTableBatches(tree *sqlast.SelectStmt, columns map[string][]string) bool {
-	if tree == nil || len(columns) == 0 {
+func canUseTableBatches(tree *sqlast.SelectStmt, columns *tableBatchColumnIndex) bool {
+	if tree == nil || columns.empty() {
 		return false
 	}
 	if recursive, _ := RecursiveSQLStatementRequired(tree); recursive {
@@ -87,7 +128,7 @@ func canUseTableBatches(tree *sqlast.SelectStmt, columns map[string][]string) bo
 					ok = false
 					return nil
 				}
-				if _, exists := columns[ref.Name]; !exists {
+				if !columns.has(ref.Name) {
 					ok = false
 					return nil
 				}
@@ -108,15 +149,14 @@ func canUseTableBatches(tree *sqlast.SelectStmt, columns map[string][]string) bo
 	return ok
 }
 
-func setExprTableBatchesOK(expr *sqlast.SetExpr, columns map[string][]string) bool {
+func setExprTableBatchesOK(expr *sqlast.SetExpr, columns *tableBatchColumnIndex) bool {
 	if expr == nil {
 		return true
 	}
 	switch expr.Kind {
 	case sqlast.SetTableExpr:
 		if expr.Table != nil && expr.Table.Ref.Kind == sqlast.RelationTable {
-			_, ok := columns[expr.Table.Ref.Name]
-			return ok
+			return columns.has(expr.Table.Ref.Name)
 		}
 		return true
 	case sqlast.SetBinaryExpr:
@@ -154,7 +194,7 @@ type tableBatchPlan struct {
 	numPaths   []tableBatchPath
 }
 
-func (s *Statement) tryBindTableBatches(columns map[string][]string, seen *[]*Statement) {
+func (s *Statement) tryBindTableBatches(columns *tableBatchColumnIndex, seen *[]*Statement) {
 	if s == nil {
 		return
 	}
@@ -308,7 +348,7 @@ func (s *Statement) allReadsTableBatches(seen *[]*Statement) bool {
 	return s.tablePlan != nil || (s.nested != nil && s.nested.tableBatch != nil)
 }
 
-func (s *Statement) tryBindSingleTableBatch(tree *sqlast.SelectStmt, columns map[string][]string) {
+func (s *Statement) tryBindSingleTableBatch(tree *sqlast.SelectStmt, columns *tableBatchColumnIndex) {
 	if s == nil || tree == nil {
 		return
 	}
@@ -319,7 +359,7 @@ func (s *Statement) tryBindSingleTableBatch(tree *sqlast.SelectStmt, columns map
 	if ref.Kind != sqlast.RelationTable || ref.Lateral != nil {
 		return
 	}
-	names, ok := columns[ref.Name]
+	names, ok := columns.lookup(ref.Name)
 	if !ok {
 		return
 	}
