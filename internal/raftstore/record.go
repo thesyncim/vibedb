@@ -490,13 +490,6 @@ func (d *readyDecoder) decode(data []byte, options normalizedOptions) (readyPayl
 	return unmarshalReadyPayloadMode(data, options, d)
 }
 
-// unmarshalReadyPayloadView is the bounded-replay variant used while building
-// an offline generation. Entry data aliases data and is valid only until the
-// caller releases that authenticated record buffer.
-func unmarshalReadyPayloadView(data []byte, options normalizedOptions) (readyPayload, error) {
-	return unmarshalReadyPayloadMode(data, options, nil)
-}
-
 type readyPayloadHeader struct {
 	entryCount  uint32
 	hardPresent bool

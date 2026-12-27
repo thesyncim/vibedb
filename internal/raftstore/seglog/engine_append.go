@@ -215,10 +215,6 @@ func (c *batchGroupCache) at(groups map[uint64]*engineGroup, id uint64, i int) *
 	return groups[id]
 }
 
-func (e *Engine) waveFitsActive(w Wave, frameBytes, events int) bool {
-	return e.waveFitsActiveWithGroups(w, frameBytes, events, nil)
-}
-
 func (e *Engine) waveFitsActiveWithGroups(w Wave, frameBytes, events int, cached *batchGroupCache) bool {
 	if e.sealHeadroom == 0 || frameBytes < 0 || events < 0 ||
 		len(e.log.events)+events > cap(e.log.events) ||
@@ -238,10 +234,6 @@ func (e *Engine) waveFitsActiveWithGroups(w Wave, frameBytes, events int, cached
 		}
 	}
 	return e.activeBuild != nil && missingBuildGroups <= cap(e.activeBuild.groups)-len(e.activeBuild.groups)
-}
-
-func (e *Engine) reclaimedWaveStates(batches []ReadyBatch) int {
-	return e.reclaimedWaveStatesWithGroups(batches, nil)
 }
 
 func (e *Engine) reclaimedWaveStatesWithGroups(batches []ReadyBatch, cached *batchGroupCache) int {

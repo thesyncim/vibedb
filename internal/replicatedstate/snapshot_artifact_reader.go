@@ -1114,19 +1114,6 @@ func validateSnapshotRequestLedgerRow(key, value []byte) error {
 	return nil
 }
 
-func validateSnapshotArtifactFooter(
-	footer []byte,
-	manifest SnapshotArtifactManifest,
-	previousDigest [sha256.Size]byte,
-	encodedBeforeFooter uint64,
-	stateRowSeen bool,
-	uncountedSystemRows uint64,
-) error {
-	return validateSnapshotArtifactFooterScratch(
-		footer, manifest, previousDigest, encodedBeforeFooter, stateRowSeen, uncountedSystemRows, nil,
-	)
-}
-
 func validateSnapshotArtifactFooterScratch(
 	footer []byte,
 	manifest SnapshotArtifactManifest,

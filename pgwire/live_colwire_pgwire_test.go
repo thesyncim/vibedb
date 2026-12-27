@@ -21,7 +21,6 @@ import (
 // SetColwireBatch (single direct batch), or SetColwireStream (multi-batch direct).
 type fakeColwireBackend struct {
 	mode   string // "materialized", "batch", "stream"
-	name   string
 	cols   []column
 	wire   []byte
 	chunks [][]byte

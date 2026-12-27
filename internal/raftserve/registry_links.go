@@ -8,25 +8,6 @@ import (
 	"math"
 )
 
-func (registry *Registry) linkGroupPendingAttemptLocked(attemptIndex uint32) bool {
-	if int(attemptIndex) >= len(registry.attempts) {
-		return false
-	}
-	attempt := &registry.attempts[attemptIndex]
-	if !attempt.hasFlag(attemptActive) || int(attempt.entry) >= len(registry.entries) {
-		return false
-	}
-	entry := &registry.entries[attempt.entry]
-	if !entry.active || entry.generation != attempt.entryGeneration {
-		return false
-	}
-	groupIndex, found, err := registry.findGroupLocked(entry.position.group)
-	if err != nil || !found {
-		return false
-	}
-	return registry.linkGroupPendingAttemptAtGroupLocked(attemptIndex, groupIndex)
-}
-
 func (registry *Registry) linkGroupPendingAttemptAtGroupLocked(
 	attemptIndex uint32,
 	groupIndex uint32,
@@ -211,20 +192,6 @@ func (registry *Registry) unlinkGroupPendingAttemptAtLocked(
 		registry.stats.PendingGroups--
 	}
 	return true
-}
-
-func (registry *Registry) unlinkGroupEntryLocked(
-	entryIndex uint32,
-	entry *entryRecord,
-) bool {
-	if entry == nil || !entry.active || int(entryIndex) >= len(registry.entries) {
-		return false
-	}
-	groupIndex, found, err := registry.findGroupLocked(entry.position.group)
-	if err != nil || !found {
-		return false
-	}
-	return registry.unlinkGroupEntryAtGroupLocked(entryIndex, entry, groupIndex)
 }
 
 func (registry *Registry) unlinkGroupEntryAtGroupLocked(
@@ -413,24 +380,6 @@ func (registry *Registry) allocateEntryLocked(
 	registry.stats.OutstandingIdentities++
 	registry.stats.PeakIdentities = max(registry.stats.PeakIdentities, registry.stats.OutstandingIdentities)
 	return index, generation, nil
-}
-
-func (registry *Registry) allocateAttemptLocked(
-	entryIndex uint32,
-	ownerEpoch uint64,
-) (uint32, uint64, error) {
-	if int(entryIndex) >= len(registry.entries) {
-		return noIndex, 0, registry.corruptLocked(errors.New("invalid attempt free-list head"))
-	}
-	entry := &registry.entries[entryIndex]
-	if !entry.active {
-		return noIndex, 0, registry.corruptLocked(errors.New("invalid attempt allocation owner or count"))
-	}
-	groupIndex, found, groupErr := registry.findGroupLocked(entry.position.group)
-	if groupErr != nil || !found {
-		return noIndex, 0, registry.corruptLocked(errors.New("attempt allocation lost its group"))
-	}
-	return registry.allocateAttemptAtGroupLocked(entryIndex, groupIndex, ownerEpoch)
 }
 
 func (registry *Registry) allocateAttemptAtGroupLocked(

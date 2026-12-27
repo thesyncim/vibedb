@@ -282,10 +282,6 @@ func newStorageAppendMsg(r *raft, rd Ready) *pb.Message {
 	return &s.msg
 }
 
-func newStorageAppendRespMsg(r *raft, rd Ready) *pb.Message {
-	return newStorageAppendRespMsgInto(new(msgSlab), r, rd)
-}
-
 func newStorageAppendRespMsgInto(s *msgSlab, r *raft, rd Ready) *pb.Message {
 	s.to = r.id
 	s.term = r.Term
@@ -324,10 +320,6 @@ func newStorageApplyMsg(r *raft, rd Ready) *pb.Message {
 		Responses: []*pb.Message{newStorageApplyRespMsgInto(new(msgSlab), r, ents)},
 	}
 	return &s.msg
-}
-
-func newStorageApplyRespMsg(r *raft, ents []*pb.Entry) *pb.Message {
-	return newStorageApplyRespMsgInto(new(msgSlab), r, ents)
 }
 
 func newStorageApplyRespMsgInto(s *msgSlab, r *raft, ents []*pb.Entry) *pb.Message {

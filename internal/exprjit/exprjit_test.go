@@ -765,7 +765,7 @@ func TestARM64NEONParityAndNegativeSecurity(t *testing.T) {
 		}
 	}
 	// DUP V0.2D, SP (Rn=31) must also be rejected.
-	if err := VerifyARM64Code([]uint32{0x4E080C00 | (31 << 5) | 0, a64RET}); err == nil {
+	if err := VerifyARM64Code([]uint32{0x4E080C00 | (31 << 5), a64RET}); err == nil {
 		t.Fatalf("ARM64 verifier ACCEPTED NEON DUP reading SP")
 	}
 

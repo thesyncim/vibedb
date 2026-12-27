@@ -498,11 +498,6 @@ func (s pointSnapshot) rangeRouteGateResults(
 	return nil
 }
 
-func ensureNoAuthoritySessionRows(snapshot pointSnapshot, tenant []byte,
-	clientID replication.ID128, retryWindow uint16, scope ...replication.CommandAuthorityClass) error {
-	return ensureNoAuthoritySessionRowsScratch(snapshot, tenant, clientID, retryWindow, nil, scope...)
-}
-
 func ensureNoAuthoritySessionRowsScratch(snapshot pointSnapshot, tenant []byte,
 	clientID replication.ID128, retryWindow uint16, scratch *commandPlanScratch,
 	scope ...replication.CommandAuthorityClass) error {

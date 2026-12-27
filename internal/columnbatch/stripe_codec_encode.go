@@ -493,7 +493,6 @@ func (e *StripeEncoder) encodeInt64Column(dst []byte, col *Column, rows int) ([]
 	var dictEncoded []byte
 	if rows >= 8 && bestSize > rows*2 {
 		if enc, ok := e.tryEncodeDictInt64(col, rows, bestSize); ok {
-			bestSize = len(enc)
 			bestEnc = EncDict
 			dictEncoded = enc
 		}
@@ -659,7 +658,6 @@ func (e *StripeEncoder) encodeFloat64Column(dst []byte, col *Column, rows int) (
 	}
 	var alpEncoded []byte
 	if enc, ok := e.tryEncodeALP(col, rows, bestSize); ok {
-		bestSize = len(enc)
 		bestEnc = EncALP
 		alpEncoded = enc
 	}
@@ -1017,7 +1015,6 @@ func (e *StripeEncoder) encodeBytesColumnWithTemplate(dst []byte, col *Column, r
 			n, err := e.lz4Comp.CompressBlock(rawScratch, e.lz4Scratch)
 			if err == nil && n > 0 && n+4 < bestSize && n+4 < len(rawScratch) {
 				lz4Candidate = e.lz4Scratch[:n]
-				bestSize = n + 4
 				bestEnc = EncLZ4
 			}
 		}

@@ -173,7 +173,6 @@ type noNullPlan struct {
 	isConst        []bool
 	constVal       []int64
 	lastUse        []int
-	canSkip        bool // true if dead-node + no-const evaluation fits cleanly with zero spills
 }
 
 // tryAlloc attempts linear-scan allocation of pl.loc using regs
@@ -582,7 +581,6 @@ func (pl *noNullPlan) hoistBitsetRegs() {
 	}
 	if pl.p.Sink == SinkFilterBitmask && pl.cp == nil && nextFree < 16 {
 		pl.regBitAcc = nextFree
-		nextFree++
 	}
 }
 

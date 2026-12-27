@@ -57,8 +57,6 @@ type StreamDictScratch struct {
 	alpSc     storeio.ALPScratch
 	alpView   storeio.ALPView
 	alpSpans  []storeio.ColumnSpan
-	rowBuf    []byte
-	rows      [][]byte
 }
 
 // StreamDictEncoder maintains an append-only, content-deduplicated dictionary

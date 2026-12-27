@@ -90,8 +90,7 @@ func TestManifestTransitionAppliesInPlaceAndKeepsEveryGenerationAdmissible(t *te
 	}
 	beforeContract := replicas[0].machine.applyContract
 	type entry struct {
-		data  []byte
-		check func(*testing.T, relationBundleFixture)
+		data []byte
 	}
 	var log []entry
 	log = append(log, entry{data: add})

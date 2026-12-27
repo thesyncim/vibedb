@@ -412,7 +412,7 @@ func refineHeadlinePhraseMatches(q *TSQuery, qLeaves []int32, words []hlWord) {
 	// Check if any exact phrase sequence occurs; if so, highlight only the words
 	// participating in actual phrase hits.
 	var inPhraseBuf [64]bool
-	inPhrase := inPhraseBuf[:0]
+	var inPhrase []bool
 	if len(words) <= len(inPhraseBuf) {
 		inPhrase = inPhraseBuf[:len(words)]
 	} else {

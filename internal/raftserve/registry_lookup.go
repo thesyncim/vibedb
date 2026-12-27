@@ -75,21 +75,6 @@ func (registry *Registry) findGroupLocked(
 	return noIndex, false, ErrGroupCapacity
 }
 
-func (registry *Registry) groupOwnerEpochLocked(group raftmember.GroupKey) (uint64, error) {
-	index, found, err := registry.findGroupLocked(group)
-	if err != nil {
-		return 0, err
-	}
-	if !found {
-		return 0, ErrRegistryCorrupt
-	}
-	slot := &registry.groupTable[index]
-	if slot.identityCount == 0 || slot.entryHead == noIndex {
-		return 0, ErrRegistryCorrupt
-	}
-	return slot.ownerEpoch, nil
-}
-
 func (registry *Registry) tenantSlot(index uint32) []byte {
 	if int(index) >= len(registry.entries) {
 		return nil

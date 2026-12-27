@@ -126,7 +126,6 @@ type CompactBatchEncoder struct {
 
 	bodyBuf     []byte
 	rawBuf      []byte
-	tmplBuf     []byte
 	staticArena []byte
 	holePos     []uint16
 	templates   []rmbTemplateDef
@@ -136,8 +135,6 @@ type CompactBatchEncoder struct {
 	holeCodes   []uint8        // cached dict slot code parallel to rowHoles
 	rowHoleOff  []uint32
 	holeWork    []rmbDictBuild
-	dictArena   []byte
-	dictSpans   []rmbBytesSpan
 	keyNums     []int64
 	tmplHolePos [rmbMaxHoles]uint16
 	auxHoles    [rmbMaxHoles]rmbBytesSpan

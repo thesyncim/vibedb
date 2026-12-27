@@ -37,11 +37,10 @@ func TestTransactionRelationPayloadPackedBorrowedCanonicalAndBounded(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := TransactionRelationPayloadStorageKey(id, batch.Relation)
-	if err != nil {
+	if _, err := TransactionRelationPayloadStorageKey(id, batch.Relation); err != nil {
 		t.Fatal(err)
 	}
-	if got := uint64(len(key) + len(record)); got != wantBytes {
+	if got := uint64(transactionRelationPayloadKeyBytes + len(record)); got != wantBytes {
 		t.Fatalf("resident bytes = %d, want %d", got, wantBytes)
 	}
 	if transactionRelationPayloadHeaderBytes != 48 {

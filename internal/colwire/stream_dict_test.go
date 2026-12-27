@@ -143,7 +143,7 @@ func TestStreamDictRoundTripAndDeltas(t *testing.T) {
 	if err != nil || delta != 5 {
 		t.Fatalf("frame 3: delta=%d err=%v, want 5", delta, err)
 	}
-	ids, got, err = dec.DecodeFrameRowsInto(ids[:0], got[:0], buf)
+	_, got, err = dec.DecodeFrameRowsInto(ids[:0], got[:0], buf)
 	if err != nil {
 		t.Fatalf("decode frame 3: %v", err)
 	}

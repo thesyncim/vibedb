@@ -192,14 +192,6 @@ func (v *pgBindView) copyResultFormats(dst []int16, body []byte) ([]int16, bool)
 	return dst[:n], true
 }
 
-func (v *pgBindView) paramBytes(body []byte, i int) ([]byte, bool) {
-	sp := v.params[i]
-	if sp.isNull {
-		return nil, true
-	}
-	return body[sp.off : sp.off+sp.len], false
-}
-
 // decodeInt64 decodes parameter i as an int64 directly from body without
 // intermediate copies. Returns (0, true, true) for SQL NULL, (val, false, true)
 // on success, and (0, false, false) for any malformed or incompatible encoding.

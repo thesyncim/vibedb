@@ -40,7 +40,7 @@ func genF64Program(rng *rand.Rand, simdOnly bool) *Program {
 			fIdx = append(fIdx, 1)
 			numCols = 2
 		} else {
-			edgeC := []float64{-3.5, -0.0, 0.0, 1.0, 2.5, 10.0, 100.0}
+			edgeC := []float64{-3.5, math.Copysign(0, -1), 0.0, 1.0, 2.5, 10.0, 100.0}
 			nodes = append(nodes, F64Const(edgeC[rng.IntN(len(edgeC))]))
 			fIdx = append(fIdx, 1)
 		}

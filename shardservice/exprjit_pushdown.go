@@ -109,7 +109,6 @@ type ShardExprJITExecutor struct {
 	uctCols    [3]codec.UnifiedColumn
 	uctBuf     []byte
 	uctScratch codec.UnifiedTableScratch
-	uctDec     codec.UnifiedDecoded
 }
 
 // NewShardExprJITExecutor constructs an executor with a bounded code cache and

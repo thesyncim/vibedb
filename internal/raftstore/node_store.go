@@ -142,49 +142,46 @@ const (
 )
 
 type NodeStore struct {
-	commitHints                               map[uint64]nodeCommitHint
-	pendingEntryPayloads                      [MaxPersistGroupBatches][nodeRecentTerms]nodeTermCoordinate
-	entryCacheArena                           []byte
-	entryCacheWriteCursor                     uint64
-	coordinateMu                              sync.RWMutex
-	coordinates                               map[uint64]nodeLogCoordinates
-	coordinateFailure                         atomic.Pointer[nodeCoordinateFailure]
-	mu                                        sync.Mutex
-	stateMu                                   sync.RWMutex
-	catalogMu                                 sync.Mutex
-	checkpointGCMu                            sync.Mutex
-	checkpointMu                              sync.Mutex
-	inFlightCheckpoints                       map[groupCheckpointKey]int
-	checkpointPublishSeq                      uint64
-	maintenance                               sync.WaitGroup
-	dir                                       string
-	identity                                  NodeIdentity
-	descriptors                               []GroupDescriptor
-	descriptorOrder                           []uint32
-	retiredLogKeys                            map[uint64]struct{}
-	nextLogKey                                uint64
-	key                                       Key
-	bounds                                    nodeStoreBounds
-	engine                                    *seglog.Engine
-	lock                                      *os.File
-	pinnedDir, metaFile                       *os.File
-	metaSize                                  int64
-	dirPathNUL, metaNameNUL                   string
-	crypto                                    fileCrypto
-	cryptoWork                                objectCryptoWorkspace
-	groupAAD                                  [40]byte
-	groupNonce                                [12]byte
-	plainArena, packedArena, cipherArena      []byte
-	lz4Scratch                                []byte
-	lz4Compressor                             *lz4.Compressor
-	readSlots                                 chan *nodeReadWorkspace
-	readPlain                                 []byte
-	readyDigest                               readyDigestWorkspace
-	cachedBatch                               seglog.WaveID
-	cachedSegment, cachedOffset, cachedExtent uint64
-	cacheValid                                bool
-	waveBatches                               [MaxPersistGroupBatches]seglog.ReadyBatch
-	waveEntryArena                            []seglog.Entry
+	commitHints                          map[uint64]nodeCommitHint
+	pendingEntryPayloads                 [MaxPersistGroupBatches][nodeRecentTerms]nodeTermCoordinate
+	entryCacheArena                      []byte
+	entryCacheWriteCursor                uint64
+	coordinateMu                         sync.RWMutex
+	coordinates                          map[uint64]nodeLogCoordinates
+	coordinateFailure                    atomic.Pointer[nodeCoordinateFailure]
+	mu                                   sync.Mutex
+	stateMu                              sync.RWMutex
+	catalogMu                            sync.Mutex
+	checkpointGCMu                       sync.Mutex
+	checkpointMu                         sync.Mutex
+	inFlightCheckpoints                  map[groupCheckpointKey]int
+	checkpointPublishSeq                 uint64
+	maintenance                          sync.WaitGroup
+	dir                                  string
+	identity                             NodeIdentity
+	descriptors                          []GroupDescriptor
+	descriptorOrder                      []uint32
+	retiredLogKeys                       map[uint64]struct{}
+	nextLogKey                           uint64
+	key                                  Key
+	bounds                               nodeStoreBounds
+	engine                               *seglog.Engine
+	lock                                 *os.File
+	pinnedDir, metaFile                  *os.File
+	metaSize                             int64
+	dirPathNUL, metaNameNUL              string
+	crypto                               fileCrypto
+	cryptoWork                           objectCryptoWorkspace
+	groupAAD                             [40]byte
+	groupNonce                           [12]byte
+	plainArena, packedArena, cipherArena []byte
+	lz4Scratch                           []byte
+	lz4Compressor                        *lz4.Compressor
+	readSlots                            chan *nodeReadWorkspace
+	readyDigest                          readyDigestWorkspace
+	cacheValid                           bool
+	waveBatches                          [MaxPersistGroupBatches]seglog.ReadyBatch
+	waveEntryArena                       []seglog.Entry
 	// aggregateReadySeriesInto uses this fixed scratch row while preflighting one
 	// logical series. The aggregate is copied into seriesEntryArena before the
 	// next group is preflighted, so cached batches never alias this row.

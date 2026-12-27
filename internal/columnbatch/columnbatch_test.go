@@ -117,12 +117,12 @@ func TestFilterInt64ParityAndEdgeCases(t *testing.T) {
 
 func TestFilterFloat64ParityAndNaN(t *testing.T) {
 	ops := []CompareOp{OpEQ, OpNE, OpLT, OpLE, OpGT, OpGE}
-	targets := []float64{math.Inf(-1), -10.5, -0.0, 0.0, 3.14, math.Inf(1), math.NaN()}
+	targets := []float64{math.Inf(-1), -10.5, math.Copysign(0, -1), 0.0, 3.14, math.Inf(1), math.NaN()}
 
 	var col Column
 	col.Init(ColSpec{Name: "f", Type: TypeFloat64})
 	specials := []float64{
-		math.Inf(-1), -100.0, -10.5, -0.0, 0.0, 3.14, 42.0, math.Inf(1), math.NaN(),
+		math.Inf(-1), -100.0, -10.5, math.Copysign(0, -1), 0.0, 3.14, 42.0, math.Inf(1), math.NaN(),
 	}
 	for i := 0; i < 131; i++ {
 		if i%7 == 0 {

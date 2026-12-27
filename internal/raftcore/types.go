@@ -16,8 +16,6 @@
 package raft
 
 import (
-	"fmt"
-
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
@@ -72,36 +70,4 @@ type logSlice struct {
 	prev entryID
 	// entries contains the consecutive entries representing this slice.
 	entries []*pb.Entry
-}
-
-// lastIndex returns the index of the last entry in this log slice. Returns
-// prev.index if there are no entries.
-func (s logSlice) lastIndex() uint64 {
-	return s.prev.index + uint64(len(s.entries))
-}
-
-// lastEntryID returns the ID of the last entry in this log slice, or prev if
-// there are no entries.
-func (s logSlice) lastEntryID() entryID {
-	if ln := len(s.entries); ln != 0 {
-		return pbEntryID(s.entries[ln-1])
-	}
-	return s.prev
-}
-
-// valid returns nil iff the logSlice is a well-formed log slice. See logSlice
-// comment for details on what constitutes a valid raft log slice.
-func (s logSlice) valid() error {
-	prev := s.prev
-	for i := range s.entries {
-		id := pbEntryID(s.entries[i])
-		if id.term < prev.term || id.index != prev.index+1 {
-			return fmt.Errorf("leader term %d: entries %+v and %+v not consistent", s.term, prev, id)
-		}
-		prev = id
-	}
-	if s.term < prev.term {
-		return fmt.Errorf("leader term %d: entry %+v has a newer term", s.term, prev)
-	}
-	return nil
 }

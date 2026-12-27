@@ -1,8 +1,6 @@
 package replicatedstate
 
 import (
-	"bytes"
-
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
@@ -42,30 +40,4 @@ func requestLedgerSchemaReleaseCommandMatches(
 		// binds the route certificate to its head/prepared result.
 		bindingDigest == executionpin.Digest(record.PinDigest) &&
 		command.PrepareTerminalDigest == executionpin.Digest(record.PreparedTerminalDigest)
-}
-
-func requestLedgerCompletionMatchesCommand(
-	command replication.CommandView,
-	completion replication.CompletionView,
-) bool {
-	return completion.AppliedSequence != 0 &&
-		completion.ClusterID == command.ClusterID &&
-		completion.ClusterIncarnation == command.ClusterIncarnation &&
-		completion.TopologyRecoveryEpoch == command.TopologyRecoveryEpoch &&
-		bytes.Equal(completion.Distribution, command.Distribution) &&
-		bytes.Equal(completion.Shard, command.Shard) &&
-		completion.AllocationGeneration == command.AllocationGeneration &&
-		completion.ShardIncarnation == command.ShardIncarnation &&
-		completion.GroupID == command.GroupID &&
-		completion.ReplicaSetVersion == command.ReplicaSetVersion &&
-		completion.ActivePolicyGeneration == command.ActivePolicyGeneration &&
-		completion.ProtectionEpoch == command.ProtectionEpoch &&
-		completion.RoutingVersion == command.RoutingVersion &&
-		completion.RouteGeneration == command.RouteGeneration &&
-		bytes.Equal(completion.Tenant, command.Tenant) &&
-		completion.ClientID == command.ClientID &&
-		completion.ClientEpoch == command.ClientEpoch &&
-		completion.ClientSequence == command.ClientSequence &&
-		completion.Fingerprint == command.Fingerprint &&
-		completion.RetryHome == command.RetryHome
 }

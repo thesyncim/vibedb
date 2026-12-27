@@ -351,10 +351,6 @@ type cwptToColwireScratch struct {
 
 var cwptToColwirePool = sync.Pool{New: func() any { return new(cwptToColwireScratch) }}
 
-func decodeCWPTToColwire(src []byte, limits colwire.DecodeLimits) ([]byte, []byte, error) {
-	return decodeCWPTToColwireInto(nil, src, limits, false)
-}
-
 func decodeCWPTToColwireInto(dst, src []byte, limits colwire.DecodeLimits, useCallerDst bool) ([]byte, []byte, error) {
 	s := cwptToColwirePool.Get().(*cwptToColwireScratch)
 	defer func() {

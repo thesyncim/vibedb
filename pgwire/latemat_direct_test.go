@@ -3,6 +3,7 @@ package pgwire
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -469,6 +470,7 @@ func TestLateMatToPGWireZeroAllocs(t *testing.T) {
 
 func FuzzLateMatToPGWire(f *testing.F) {
 	f.Add(int64(42), "hello world", int64(12345), uint8(2), uint8(0))
+	f.Add(int64(42), "\x7f", int64(12345), uint8(2), uint8(0))
 	f.Add(int64(-999), "café \"q\" \\ \n", int64(-705), uint8(3), uint8(1))
 	f.Fuzz(func(t *testing.T, id int64, txt string, mant int64, scale uint8, fmtCode uint8) {
 		scale %= 6
@@ -522,7 +524,10 @@ func FuzzLateMatToPGWire(f *testing.F) {
 		}
 		formats := []int16{int16(fmtCode), 0, int16(fmtCode), int16(fmtCode)}
 		rawID := fmt.Appendf(nil, "%d", id)
-		rawTxt := fmt.Appendf(nil, "%q", clean)
+		rawTxt, err := json.Marshal(clean)
+		if err != nil {
+			t.Fatalf("json.Marshal(%q) failed: %v", clean, err)
+		}
 		rawNum := []byte(numStr)
 		rawJSON := fmt.Appendf(nil, `{"n":%s}`, numStr)
 
@@ -552,6 +557,60 @@ func FuzzLateMatToPGWire(f *testing.F) {
 			t.Fatalf("fuzz mismatch fmt=%d id=%d txt=%q num=%s\ngot:  %x\nwant: %x", fmtCode, id, clean, numStr, w.Bytes(), want)
 		}
 	})
+}
+
+func TestLateMatToPGWireDELAndJSONUnicodeEscape(t *testing.T) {
+	pgCols := []column{
+		{typ: columnType{oid: oidInt8}},
+		{typ: columnType{oid: oidText}},
+		{typ: columnType{oid: oidNumeric}},
+		{typ: columnType{oid: oidJSONB}},
+	}
+	rawID := []byte("42")
+	rawNum := []byte("123.45")
+	rawJSON := []byte(`{"n":123.45}`)
+	for _, txtCase := range []struct {
+		name   string
+		rawTxt []byte
+	}{
+		{name: "literal_del", rawTxt: []byte("\"\x7f\"")},
+		{name: "escaped_del", rawTxt: []byte(`"\u007f"`)},
+	} {
+		for _, fmtCode := range []int16{0, 1} {
+			cols := []LateMatColumn{
+				{oidInt8, fmtCode},
+				{oidText, 0},
+				{oidNumeric, fmtCode},
+				{oidJSONB, fmtCode},
+			}
+			formats := []int16{fmtCode, 0, fmtCode, fmtCode}
+			var w LateMatDataRowWriter
+			w.Reset(nil, cols)
+			if err := w.AppendRow(0, [][]byte{rawID, txtCase.rawTxt, rawNum, rawJSON}, 0); err != nil {
+				t.Fatalf("%s fmt=%d AppendRow failed: %v", txtCase.name, fmtCode, err)
+			}
+			cwEnc := colwire.NewEncoder(len(cols), colwire.Options{})
+			var cwDec colwire.Decoder
+			var cwWriter ColwireDataRowWriter
+			defer cwWriter.Release()
+			cwEnc.AppendCell(0, query.Int64Cell(42))
+			cwEnc.AppendSpelling(1, txtCase.rawTxt)
+			cwEnc.AppendSpelling(2, rawNum)
+			cwEnc.AppendSpelling(3, rawJSON)
+			cwEnc.EndRow()
+			wire := cwEnc.AppendBatch(nil)
+			if _, err := cwDec.Decode(wire); err != nil {
+				t.Fatal(err)
+			}
+			want, err := cwWriter.AppendBatch(nil, &cwDec, pgCols, formats)
+			if err != nil {
+				t.Fatalf("%s fmt=%d ColwireDataRowWriter failed: %v", txtCase.name, fmtCode, err)
+			}
+			if !bytes.Equal(w.Bytes(), want) {
+				t.Fatalf("%s fmt=%d mismatch:\ngot:  %x\nwant: %x", txtCase.name, fmtCode, w.Bytes(), want)
+			}
+		}
+	}
 }
 
 func BenchmarkLateMatToPGWire(b *testing.B) {

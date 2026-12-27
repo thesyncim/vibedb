@@ -13,7 +13,6 @@ type CompressedOpScratch struct {
 	f64       []float64
 	u32       []uint32
 	u32b      []uint32
-	u32c      []uint32
 	dictOffs  []uint32
 	dictOffsB []uint32
 	hashTab   []uint64
@@ -38,12 +37,8 @@ type CompressedOpScratch struct {
 	grpMinF64 []float64
 	grpMaxF64 []float64
 	// Reusable template decode scratch (no per-call heap allocations).
-	tmpBytes  []byte
-	tplIds    []uint32
-	tplCursor [tplMaxTemplates]int
-	tplIntBuf [tplMaxTemplates][]int64
-	tplStrOff [tplMaxTemplates][]uint32
-	nullsU64  []uint64
+	tmpBytes []byte
+	nullsU64 []uint64
 	// Reusable small-dim join lookup buffers (0 allocs warm).
 	joinDimOff []uint32
 	joinDimCnt []uint32
@@ -81,11 +76,6 @@ func (sc *CompressedOpScratch) ensureU32(n int) []uint32 {
 func (sc *CompressedOpScratch) ensureU32b(n int) []uint32 {
 	sc.u32b = growScratch(sc.u32b, n)
 	return sc.u32b
-}
-
-func (sc *CompressedOpScratch) ensureU32c(n int) []uint32 {
-	sc.u32c = growScratch(sc.u32c, n)
-	return sc.u32c
 }
 
 func (sc *CompressedOpScratch) ensureU8(buf *[]uint8, n int) []uint8 {

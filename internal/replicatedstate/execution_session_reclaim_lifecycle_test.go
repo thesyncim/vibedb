@@ -169,7 +169,6 @@ func TestAppliedRecoverReplayAfterASecondTakeoverAppliesNothing(t *testing.T) {
 // mismatched lapse row cannot be opened; the same scan validates a staged
 // snapshot candidate.
 func TestCorruptLapseRowsAreRejectedAtOpen(t *testing.T) {
-	type mutate func(r *executionSessionReclaim, key [executionSessionLapseKeyBytes]byte, digest [32]byte, deadline int64, epoch uint64) func()
 	cases := []struct {
 		name string
 		do   func(t *testing.T, r *executionSessionReclaim, key [executionSessionLapseKeyBytes]byte, digest [32]byte, deadline int64, epoch uint64)
