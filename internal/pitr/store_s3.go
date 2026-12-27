@@ -1,28 +1,22 @@
 package pitr
 
 import (
-	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
-	"math"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/ratelimit"
 )
 
 const (
@@ -117,8 +111,8 @@ type S3Store struct {
 	retryBaseBackoff time.Duration
 	retryMaxBackoff  time.Duration
 	signingKey       atomic.Pointer[sigV4KeyCacheEntry]
-	limiter          *RateLimiter
-	sem              chan struct{}
+	limiter          *ratelimit.Bandwidth
+	sem              storeSlots
 }
 
 // NewS3Store validates cfg and creates a new S3Store.
@@ -221,15 +215,6 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 		prefix += "/"
 	}
 
-	var sem chan struct{}
-	if cfg.MaxConcurrency > 0 {
-		c := cfg.MaxConcurrency
-		if c > maxStoreConcurrency {
-			c = maxStoreConcurrency
-		}
-		sem = make(chan struct{}, c)
-	}
-
 	return &S3Store{
 		endpoint:        parsed,
 		region:          cfg.Region,
@@ -251,24 +236,9 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 		maxAttempts:      maxAttempts,
 		retryBaseBackoff: retryBaseBackoff,
 		retryMaxBackoff:  retryMaxBackoff,
-		limiter:          NewRateLimiter(cfg.BytesPerSecond, cfg.BurstBytes),
-		sem:              sem,
+		limiter:          ratelimit.NewBandwidth(cfg.BytesPerSecond, cfg.BurstBytes),
+		sem:              newStoreSlots(cfg.MaxConcurrency),
 	}, nil
-}
-
-func (s *S3Store) acquire(ctx context.Context) (func(), error) {
-	if s.sem == nil {
-		if ctx != nil {
-			return func() {}, ctx.Err()
-		}
-		return func() {}, nil
-	}
-	select {
-	case s.sem <- struct{}{}:
-		return func() { <-s.sem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
 }
 
 func (s *S3Store) fullKey(key string) string {
@@ -322,252 +292,6 @@ func (s *S3Store) buildURL(objectKey string, query url.Values) (*url.URL, string
 	return &u, rawPath
 }
 
-func (s *S3Store) getSigningKey(dateStamp string) []byte {
-	if cached := s.signingKey.Load(); cached != nil && cached.dateStamp == dateStamp {
-		return cached.key[:]
-	}
-	derived := deriveSigV4SigningKey(s.secretAccessKey, dateStamp, s.region, s3ServiceName)
-	entry := &sigV4KeyCacheEntry{dateStamp: dateStamp}
-	copy(entry.key[:], derived)
-	s.signingKey.Store(entry)
-	return entry.key[:]
-}
-
-func (s *S3Store) newSignedRequest(ctx context.Context, method, objectKey string, query url.Values, body []byte, precomputedSHA256 string) (*http.Request, error) {
-	u, rawPath := s.buildURL(objectKey, query)
-
-	var bodyReader io.Reader
-	payloadHash := emptyPayloadSHA256
-	if precomputedSHA256 != "" {
-		if !isValidSHA256Hex(precomputedSHA256) {
-			return nil, fmt.Errorf("%w: invalid precomputed sha256 digest", ErrCorrupted)
-		}
-		if len(body) > 0 {
-			bodyReader = bytes.NewReader(body)
-			payloadHash = precomputedSHA256
-		} else if precomputedSHA256 != emptyPayloadSHA256 {
-			return nil, fmt.Errorf("%w: precomputed sha256 does not match empty payload", ErrCorrupted)
-		}
-	} else if len(body) > 0 {
-		bodyReader = bytes.NewReader(body)
-		sum := sha256.Sum256(body)
-		payloadHash = hex.EncodeToString(sum[:])
-	}
-
-	req, err := http.NewRequestWithContext(ctx, method, u.String(), bodyReader)
-	if err != nil {
-		return nil, err
-	}
-	req.URL.Path = rawPath
-	req.URL.RawPath = awsURIEncode(rawPath, false)
-	req.Host = u.Host
-	if len(body) > 0 {
-		req.ContentLength = int64(len(body))
-	}
-	if s.sessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", s.sessionToken)
-	}
-
-	now := s.now().UTC()
-	dateStamp := now.Format("20060102")
-	signingKey := s.getSigningKey(dateStamp)
-	signV4WithKey(req, payloadHash, s.accessKeyID, signingKey, s.region, now, dateStamp)
-	return req, nil
-}
-
-func isRetryableS3Status(code int) bool {
-	switch code {
-	case http.StatusTooManyRequests,
-		http.StatusInternalServerError,
-		http.StatusBadGateway,
-		http.StatusServiceUnavailable,
-		http.StatusGatewayTimeout:
-		return true
-	default:
-		return false
-	}
-}
-
-func isRetryableS3Error(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) {
-		return false
-	}
-	var (
-		unknownAuth x509.UnknownAuthorityError
-		certInvalid x509.CertificateInvalidError
-		hostErr     x509.HostnameError
-	)
-	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) {
-		return false
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	if errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ETIMEDOUT) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr)
-}
-
-func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0, false
-	}
-	if secs, err := strconv.Atoi(raw); err == nil {
-		if secs <= 0 {
-			return 0, true
-		}
-		if int64(secs) > math.MaxInt64/int64(time.Second) {
-			return time.Duration(math.MaxInt64), true
-		}
-		return time.Duration(secs) * time.Second, true
-	}
-	if t, err := http.ParseTime(raw); err == nil {
-		d := t.Sub(now)
-		if d < 0 {
-			d = 0
-		}
-		return d, true
-	}
-	return 0, false
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (s *S3Store) retryDelay(attempt int, retryAfterHeader string) time.Duration {
-	if d, ok := parseRetryAfter(retryAfterHeader, s.now().UTC()); ok {
-		if d > s.retryMaxBackoff {
-			return s.retryMaxBackoff
-		}
-		return d
-	}
-	base := s.retryBaseBackoff
-	maxD := s.retryMaxBackoff
-	if base <= 0 {
-		return 0
-	}
-	delay := base
-	for i := 0; i < attempt; i++ {
-		if delay >= maxD/2 {
-			delay = maxD
-			break
-		}
-		delay *= 2
-	}
-	if delay > maxD {
-		delay = maxD
-	}
-	quarter := delay / 4
-	if quarter > 0 {
-		delay = delay - quarter + time.Duration(rand.Int64N(int64(quarter)+1))
-	}
-	return delay
-}
-
-// doWithRetry executes an idempotent S3 HTTP request with bounded exponential
-// backoff, Retry-After handling, and fresh SigV4 signing on every attempt.
-// handleResp must always close resp.Body and returns (retryable, err).
-func (s *S3Store) doWithRetry(
-	ctx context.Context,
-	op, key, method, objectKey string,
-	query url.Values,
-	body []byte,
-	precomputedSHA256 string,
-	handleResp func(*http.Response) (retryable bool, err error),
-) error {
-	payloadHash := precomputedSHA256
-	if payloadHash == "" && len(body) > 0 {
-		sum := sha256.Sum256(body)
-		payloadHash = hex.EncodeToString(sum[:])
-	}
-
-	opCtx, cancel := context.WithTimeout(ctx, s.requestTimeout)
-	defer cancel()
-
-	opLower := strings.ToLower(op)
-	for attempt := 0; attempt < s.maxAttempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		req, err := s.newSignedRequest(opCtx, method, objectKey, query, body, payloadHash)
-		if err != nil {
-			return fmt.Errorf("pitr: s3 %s request: %w", opLower, err)
-		}
-		resp, err := s.client.Do(req)
-		if err != nil {
-			if attempt+1 < s.maxAttempts && isRetryableS3Error(opCtx, err) {
-				delay := s.retryDelay(attempt, "")
-				if sleepErr := s.sleep(opCtx, delay); sleepErr != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					return fmt.Errorf("pitr: s3 %s %q: %w", opLower, key, err)
-				}
-				continue
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("pitr: s3 %s %q: %w", opLower, key, err)
-		}
-
-		if isRetryableS3Status(resp.StatusCode) {
-			statusErr := s3StatusError(op, key, resp)
-			retryAfter := resp.Header.Get("Retry-After")
-			drainAndClose(resp.Body)
-			if attempt+1 < s.maxAttempts && opCtx.Err() == nil {
-				delay := s.retryDelay(attempt, retryAfter)
-				if sleepErr := s.sleep(opCtx, delay); sleepErr != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					return statusErr
-				}
-				continue
-			}
-			return statusErr
-		}
-
-		retryable, handleErr := handleResp(resp)
-		if handleErr == nil {
-			return nil
-		}
-		if retryable && attempt+1 < s.maxAttempts && isRetryableS3Error(opCtx, handleErr) {
-			delay := s.retryDelay(attempt, "")
-			if sleepErr := s.sleep(opCtx, delay); sleepErr != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				return handleErr
-			}
-			continue
-		}
-		return handleErr
-	}
-	return fmt.Errorf("pitr: s3 %s %q: exhausted %d attempts", opLower, key, s.maxAttempts)
-}
-
 func (s *S3Store) Put(ctx context.Context, key string, data []byte) error {
 	return s.PutWithSHA256(ctx, key, data, "")
 }
@@ -581,13 +305,12 @@ func (s *S3Store) PutWithSHA256(ctx context.Context, key string, data []byte, sh
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return err
 	}
-	defer release()
-	if err := s.limiter.WaitN(ctx, len(data)); err != nil {
-		return err
+	defer s.sem.release()
+	if !s.limiter.WaitBytes(ctx, len(data)) {
+		return ctx.Err()
 	}
 	return s.doWithRetry(ctx, "PUT", key, http.MethodPut, s.fullKey(key), nil, data, sha256HexDigest, func(resp *http.Response) (bool, error) {
 		defer drainAndClose(resp.Body)
@@ -605,13 +328,12 @@ func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, err
 	}
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer release()
+	defer s.sem.release()
 	var out []byte
-	err = s.doWithRetry(ctx, "GET", key, http.MethodGet, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
+	err := s.doWithRetry(ctx, "GET", key, http.MethodGet, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
 		if resp.StatusCode == http.StatusNotFound {
 			drainAndClose(resp.Body)
 			return false, ErrNotFound
@@ -632,8 +354,8 @@ func (s *S3Store) Get(ctx context.Context, key string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := s.limiter.WaitN(ctx, len(out)); err != nil {
-		return nil, err
+	if !s.limiter.WaitBytes(ctx, len(out)) {
+		return nil, ctx.Err()
 	}
 	return out, nil
 }
@@ -647,35 +369,43 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, ObjectIn
 	if err := ValidateKey(key); err != nil {
 		return nil, ObjectInfo{}, err
 	}
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return nil, ObjectInfo{}, err
 	}
-	var resp *http.Response
+	resp, err := s.openResponse(ctx, key)
+	if err != nil {
+		s.sem.release()
+		return nil, ObjectInfo{}, err
+	}
+	return &storeStream{
+		throttledReader: throttledReader{ctx: ctx, inner: resp.Body, limiter: s.limiter},
+		slots:           s.sem,
+	}, s3ObjectInfo(key, resp), nil
+}
+
+// The successful response body outlives Open. Keep its request bound to the
+// caller's context for the entire stream.
+func (s *S3Store) openResponse(ctx context.Context, key string) (*http.Response, error) {
 	for attempt := 0; attempt < s.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			release()
-			return nil, ObjectInfo{}, err
+			return nil, err
 		}
 		req, reqErr := s.newSignedRequest(ctx, http.MethodGet, s.fullKey(key), nil, nil, "")
 		if reqErr != nil {
-			release()
-			return nil, ObjectInfo{}, fmt.Errorf("pitr: s3 get request: %w", reqErr)
+			return nil, fmt.Errorf("pitr: s3 get request: %w", reqErr)
 		}
 		r, doErr := s.client.Do(req)
 		if doErr != nil {
 			if attempt+1 < s.maxAttempts && isRetryableS3Error(ctx, doErr) {
 				if sleepErr := s.sleep(ctx, s.retryDelay(attempt, "")); sleepErr != nil {
-					release()
-					return nil, ObjectInfo{}, ctx.Err()
+					return nil, sleepErr
 				}
 				continue
 			}
-			release()
 			if ctx.Err() != nil {
-				return nil, ObjectInfo{}, ctx.Err()
+				return nil, ctx.Err()
 			}
-			return nil, ObjectInfo{}, fmt.Errorf("pitr: s3 get %q: %w", key, doErr)
+			return nil, fmt.Errorf("pitr: s3 get %q: %w", key, doErr)
 		}
 		if isRetryableS3Status(r.StatusCode) {
 			statusErr := s3StatusError("GET", key, r)
@@ -683,35 +413,30 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, ObjectIn
 			drainAndClose(r.Body)
 			if attempt+1 < s.maxAttempts && ctx.Err() == nil {
 				if sleepErr := s.sleep(ctx, s.retryDelay(attempt, retryAfter)); sleepErr != nil {
-					release()
 					if ctx.Err() != nil {
-						return nil, ObjectInfo{}, ctx.Err()
+						return nil, ctx.Err()
 					}
-					return nil, ObjectInfo{}, statusErr
+					return nil, statusErr
 				}
 				continue
 			}
-			release()
-			return nil, ObjectInfo{}, statusErr
+			return nil, statusErr
 		}
 		if r.StatusCode == http.StatusNotFound {
 			drainAndClose(r.Body)
-			release()
-			return nil, ObjectInfo{}, ErrNotFound
+			return nil, ErrNotFound
 		}
 		if r.StatusCode != http.StatusOK {
 			statusErr := s3StatusError("GET", key, r)
 			drainAndClose(r.Body)
-			release()
-			return nil, ObjectInfo{}, statusErr
+			return nil, statusErr
 		}
-		resp = r
-		break
+		return r, nil
 	}
-	if resp == nil {
-		release()
-		return nil, ObjectInfo{}, fmt.Errorf("pitr: s3 get %q: exhausted %d attempts", key, s.maxAttempts)
-	}
+	return nil, fmt.Errorf("pitr: s3 get %q: exhausted %d attempts", key, s.maxAttempts)
+}
+
+func s3ObjectInfo(key string, resp *http.Response) ObjectInfo {
 	var size int64
 	if cl := resp.Header.Get("Content-Length"); cl != "" {
 		if parsedSize, parseErr := strconv.ParseInt(cl, 10, 64); parseErr == nil && parsedSize >= 0 {
@@ -726,17 +451,12 @@ func (s *S3Store) Open(ctx context.Context, key string) (io.ReadCloser, ObjectIn
 			modTime = t.UTC()
 		}
 	}
-	info := ObjectInfo{
+	return ObjectInfo{
 		Key:     key,
 		Size:    size,
 		ETag:    strings.Trim(resp.Header.Get("ETag"), "\""),
 		ModTime: modTime,
 	}
-	rc := &resilientStreamCloser{
-		inner:   &throttledReadCloser{ctx: ctx, inner: resp.Body, limiter: s.limiter},
-		release: release,
-	}
-	return rc, info, nil
 }
 
 func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
@@ -746,13 +466,12 @@ func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
 	if err := ValidateKey(key); err != nil {
 		return ObjectInfo{}, err
 	}
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return ObjectInfo{}, err
 	}
-	defer release()
+	defer s.sem.release()
 	var info ObjectInfo
-	err = s.doWithRetry(ctx, "HEAD", key, http.MethodHead, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
+	err := s.doWithRetry(ctx, "HEAD", key, http.MethodHead, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
 		defer drainAndClose(resp.Body)
 		if resp.StatusCode == http.StatusNotFound {
 			return false, ErrNotFound
@@ -761,27 +480,7 @@ func (s *S3Store) Head(ctx context.Context, key string) (ObjectInfo, error) {
 			return false, s3StatusError("HEAD", key, resp)
 		}
 
-		var size int64
-		if cl := resp.Header.Get("Content-Length"); cl != "" {
-			parsedSize, err := strconv.ParseInt(cl, 10, 64)
-			if err == nil && parsedSize >= 0 {
-				size = parsedSize
-			}
-		} else if resp.ContentLength >= 0 {
-			size = resp.ContentLength
-		}
-		var modTime time.Time
-		if lm := resp.Header.Get("Last-Modified"); lm != "" {
-			if t, err := http.ParseTime(lm); err == nil {
-				modTime = t.UTC()
-			}
-		}
-		info = ObjectInfo{
-			Key:     key,
-			Size:    size,
-			ETag:    strings.Trim(resp.Header.Get("ETag"), "\""),
-			ModTime: modTime,
-		}
+		info = s3ObjectInfo(key, resp)
 		return false, nil
 	})
 	if err != nil {
@@ -797,11 +496,10 @@ func (s *S3Store) Delete(ctx context.Context, key string) error {
 	if err := ValidateKey(key); err != nil {
 		return err
 	}
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return err
 	}
-	defer release()
+	defer s.sem.release()
 	return s.doWithRetry(ctx, "DELETE", key, http.MethodDelete, s.fullKey(key), nil, nil, "", func(resp *http.Response) (bool, error) {
 		defer drainAndClose(resp.Body)
 		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotFound {
@@ -850,12 +548,11 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 			q.Set("continuation-token", continuationToken)
 		}
 
-		release, err := s.acquire(ctx)
-		if err != nil {
+		if err := s.sem.acquire(ctx); err != nil {
 			return nil, err
 		}
 		var body []byte
-		err = s.doWithRetry(ctx, "LIST", prefix, http.MethodGet, "", q, nil, "", func(resp *http.Response) (bool, error) {
+		err := s.doWithRetry(ctx, "LIST", prefix, http.MethodGet, "", q, nil, "", func(resp *http.Response) (bool, error) {
 			if resp.StatusCode != http.StatusOK {
 				err := s3StatusError("LIST", prefix, resp)
 				drainAndClose(resp.Body)
@@ -869,7 +566,7 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 			body = data
 			return false, nil
 		})
-		release()
+		s.sem.release()
 		if err != nil {
 			return nil, err
 		}
@@ -908,9 +605,7 @@ func (s *S3Store) List(ctx context.Context, prefix string) ([]ObjectInfo, error)
 		continuationToken = parsed.NextContinuationToken
 	}
 
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Key < results[j].Key
-	})
+	slices.SortFunc(results, compareObjectKeys)
 	return results, nil
 }
 
@@ -949,244 +644,4 @@ func readBoundedBody(r io.Reader, contentLength, maxBytes int64) ([]byte, error)
 		return nil, fmt.Errorf("%w: response body exceeds limit %d bytes", ErrCorrupted, maxBytes)
 	}
 	return data, nil
-}
-
-func s3StatusError(op, key string, resp *http.Response) error {
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	return &s3HTTPStatusError{
-		Op:         op,
-		Key:        key,
-		StatusCode: resp.StatusCode,
-		Message:    strings.TrimSpace(string(body)),
-	}
-}
-
-// signV4 signs req in-place using AWS Signature Version 4 for service "s3".
-func signV4(req *http.Request, payloadHash, accessKey, secretKey, region string, now time.Time) {
-	now = now.UTC()
-	dateStamp := now.Format("20060102")
-	signingKey := deriveSigV4SigningKey(secretKey, dateStamp, region, s3ServiceName)
-	signV4WithKey(req, payloadHash, accessKey, signingKey, region, now, dateStamp)
-}
-
-type s3Header struct {
-	key  string
-	vals []string
-}
-
-func appendCollapsedHeaderVal(dst []byte, s string) []byte {
-	s = strings.TrimSpace(s)
-	inSpace := false
-	for i := range len(s) {
-		c := s[i]
-		if c == ' ' || c == '\t' {
-			if !inSpace {
-				dst = append(dst, ' ')
-				inSpace = true
-			}
-			continue
-		}
-		inSpace = false
-		dst = append(dst, c)
-	}
-	return dst
-}
-
-func lowerHeaderKey(k string) string {
-	for i := range len(k) {
-		if k[i] >= 'A' && k[i] <= 'Z' {
-			return strings.ToLower(k)
-		}
-	}
-	return k
-}
-
-func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey []byte, region string, now time.Time, dateStamp string) {
-	var dateBuf [16]byte
-	amzDate := string(now.AppendFormat(dateBuf[:0], "20060102T150405Z"))
-
-	req.Header.Set("X-Amz-Date", amzDate)
-	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-
-	host := req.Host
-	if host == "" {
-		host = req.URL.Host
-	}
-
-	canonicalURI := awsURIEncode(req.URL.Path, false)
-	if canonicalURI == "" {
-		canonicalURI = "/"
-	}
-	canonicalQuery := canonicalQueryString(req.URL.Query())
-
-	var hdrBuf [8]s3Header
-	var hostVal [1]string
-	hostVal[0] = host
-	headers := hdrBuf[:0]
-	headers = append(headers, s3Header{key: "host", vals: hostVal[:]})
-	for k, vals := range req.Header {
-		lk := lowerHeaderKey(k)
-		if lk == "authorization" || lk == "host" {
-			continue
-		}
-		headers = append(headers, s3Header{key: lk, vals: vals})
-	}
-	slices.SortFunc(headers, func(a, b s3Header) int {
-		return strings.Compare(a.key, b.key)
-	})
-
-	var reqBuf [512]byte
-	creq := reqBuf[:0]
-	creq = append(creq, req.Method...)
-	creq = append(creq, '\n')
-	creq = append(creq, canonicalURI...)
-	creq = append(creq, '\n')
-	creq = append(creq, canonicalQuery...)
-	creq = append(creq, '\n')
-
-	for i := 0; i < len(headers); {
-		key := headers[i].key
-		creq = append(creq, key...)
-		creq = append(creq, ':')
-		first := true
-		for i < len(headers) && headers[i].key == key {
-			for _, v := range headers[i].vals {
-				if !first {
-					creq = append(creq, ',')
-				}
-				first = false
-				creq = appendCollapsedHeaderVal(creq, v)
-			}
-			i++
-		}
-		creq = append(creq, '\n')
-	}
-	creq = append(creq, '\n')
-
-	signedStart := len(creq)
-	firstKey := true
-	for i := 0; i < len(headers); {
-		key := headers[i].key
-		if !firstKey {
-			creq = append(creq, ';')
-		}
-		firstKey = false
-		creq = append(creq, key...)
-		for i < len(headers) && headers[i].key == key {
-			i++
-		}
-	}
-	signedEnd := len(creq)
-	creq = append(creq, '\n')
-	creq = append(creq, payloadHash...)
-
-	canonicalReqSum := sha256.Sum256(creq)
-	signedHeaders := creq[signedStart:signedEnd]
-
-	var stsBuf [256]byte
-	sts := stsBuf[:0]
-	sts = append(sts, sigV4Algorithm...)
-	sts = append(sts, '\n')
-	sts = append(sts, amzDate...)
-	sts = append(sts, '\n')
-	scopeStart := len(sts)
-	sts = append(sts, dateStamp...)
-	sts = append(sts, '/')
-	sts = append(sts, region...)
-	sts = append(sts, '/')
-	sts = append(sts, s3ServiceName...)
-	sts = append(sts, '/')
-	sts = append(sts, sigV4Terminator...)
-	scopeEnd := len(sts)
-	sts = append(sts, '\n')
-	sts = hex.AppendEncode(sts, canonicalReqSum[:])
-
-	mac := hmac.New(sha256.New, signingKey)
-	_, _ = mac.Write(sts)
-	var sigBuf [32]byte
-	sig := mac.Sum(sigBuf[:0])
-
-	var authBuf [256]byte
-	auth := authBuf[:0]
-	auth = append(auth, sigV4Algorithm...)
-	auth = append(auth, " Credential="...)
-	auth = append(auth, accessKey...)
-	auth = append(auth, '/')
-	auth = append(auth, sts[scopeStart:scopeEnd]...)
-	auth = append(auth, ", SignedHeaders="...)
-	auth = append(auth, signedHeaders...)
-	auth = append(auth, ", Signature="...)
-	auth = hex.AppendEncode(auth, sig)
-	req.Header.Set("Authorization", string(auth))
-}
-
-func deriveSigV4SigningKey(secretKey, dateStamp, region, service string) []byte {
-	kDate := hmacSHA256([]byte("AWS4"+secretKey), []byte(dateStamp))
-	kRegion := hmacSHA256(kDate, []byte(region))
-	kService := hmacSHA256(kRegion, []byte(service))
-	return hmacSHA256(kService, []byte(sigV4Terminator))
-}
-
-func hmacSHA256(key, data []byte) []byte {
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write(data)
-	return mac.Sum(nil)
-}
-
-func canonicalQueryString(q url.Values) string {
-	if len(q) == 0 {
-		return ""
-	}
-	type pair struct {
-		k string
-		v string
-	}
-	pairs := make([]pair, 0, len(q))
-	for k, vals := range q {
-		ek := awsURIEncode(k, true)
-		if len(vals) == 0 {
-			pairs = append(pairs, pair{k: ek, v: ""})
-			continue
-		}
-		for _, v := range vals {
-			pairs = append(pairs, pair{k: ek, v: awsURIEncode(v, true)})
-		}
-	}
-	sort.Slice(pairs, func(i, j int) bool {
-		if pairs[i].k != pairs[j].k {
-			return pairs[i].k < pairs[j].k
-		}
-		return pairs[i].v < pairs[j].v
-	})
-	var b strings.Builder
-	for i, p := range pairs {
-		if i > 0 {
-			b.WriteByte('&')
-		}
-		b.WriteString(p.k)
-		b.WriteByte('=')
-		b.WriteString(p.v)
-	}
-	return b.String()
-}
-
-func awsURIEncode(s string, encodeSlash bool) string {
-	const hexDigits = "0123456789ABCDEF"
-	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'A' && c <= 'Z') ||
-			(c >= 'a' && c <= 'z') ||
-			(c >= '0' && c <= '9') ||
-			c == '-' || c == '_' || c == '.' || c == '~' ||
-			(!encodeSlash && c == '/') {
-			b.WriteByte(c)
-			continue
-		}
-		b.WriteByte('%')
-		b.WriteByte(hexDigits[c>>4])
-		b.WriteByte(hexDigits[c&0x0F])
-	}
-	return b.String()
 }

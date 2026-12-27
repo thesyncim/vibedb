@@ -1,263 +1,88 @@
 package pitr
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
-	"math"
-	"math/rand/v2"
-	"net"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/ratelimit"
 )
 
-const (
-	defaultBurstFloorBytes  = 64 << 10
-	defaultBurstMaxBytes    = 4 << 20
-	defaultRetryInitialWait = 10 * time.Millisecond
-	defaultRetryMaxWait     = 2 * time.Second
-	defaultRetryJitter      = 0.25
-	maxStoreConcurrency     = 64
-)
+const maxStoreConcurrency = 64
 
-// RateLimiter is a thread-safe, zero-goroutine token-bucket bandwidth limiter
-// for PITR object-store uploads, downloads, and offline scrubs.
-type RateLimiter struct {
-	mu             sync.Mutex
-	bytesPerSecond int64
-	burst          float64
-	tokens         float64
-	last           time.Time
-}
+// A nil semaphore permits unlimited operations. An Open transfers ownership
+// of its slot to the returned stream until Close.
+type storeSlots chan struct{}
 
-// NewRateLimiter creates a token-bucket rate limiter capped at bytesPerSecond.
-// Non-positive bytesPerSecond returns nil (unlimited).
-func NewRateLimiter(bytesPerSecond, burstBytes int64) *RateLimiter {
-	if bytesPerSecond <= 0 {
+func newStoreSlots(limit int) storeSlots {
+	if limit <= 0 {
 		return nil
 	}
-	burst := burstBytes
-	if burst <= 0 {
-		burst = bytesPerSecond / 10
-		if burst < defaultBurstFloorBytes {
-			burst = defaultBurstFloorBytes
-		}
-		if burst > defaultBurstMaxBytes {
-			burst = defaultBurstMaxBytes
-		}
-		if bytesPerSecond < burst {
-			burst = bytesPerSecond
-		}
-	}
-	if burst < 1 {
-		burst = 1
-	}
-	return &RateLimiter{
-		bytesPerSecond: bytesPerSecond,
-		burst:          float64(burst),
-		tokens:         float64(burst),
-		last:           time.Now(),
-	}
+	return make(storeSlots, min(limit, maxStoreConcurrency))
 }
 
-// Limit returns the configured bytes/sec limit, or 0 when unlimited.
-func (l *RateLimiter) Limit() int64 {
-	if l == nil {
-		return 0
-	}
-	return l.bytesPerSecond
-}
-
-// Burst returns the configured burst size in bytes, or 0 when unlimited.
-func (l *RateLimiter) Burst() int64 {
-	if l == nil {
-		return 0
-	}
-	return int64(l.burst)
-}
-
-// WaitN blocks until n bytes of budget are available or ctx is canceled.
-func (l *RateLimiter) WaitN(ctx context.Context, n int) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
-	if l == nil || l.bytesPerSecond <= 0 || n <= 0 {
-		return nil
-	}
-	rem := n
-	for rem > 0 {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-		}
-		chunk := rem
-		if float64(chunk) > l.burst {
-			chunk = int(l.burst)
-			if chunk < 1 {
-				chunk = 1
-			}
-		}
-		wait, reserved := l.reserve(float64(chunk))
-		if wait <= 0 {
-			rem -= chunk
-			continue
-		}
-		timer := time.NewTimer(wait)
+func (slots storeSlots) acquire(ctx context.Context) error {
+	if slots == nil {
 		if ctx == nil {
-			<-timer.C
-			rem -= chunk
-			continue
+			return nil
 		}
-		select {
-		case <-timer.C:
-			rem -= chunk
-		case <-ctx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			l.refund(reserved)
-			return ctx.Err()
-		}
+		return ctx.Err()
 	}
-	return nil
-}
-
-func (l *RateLimiter) reserve(want float64) (time.Duration, float64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now()
-	if now.After(l.last) {
-		elapsed := now.Sub(l.last).Seconds()
-		l.tokens += elapsed * float64(l.bytesPerSecond)
-		if l.tokens > l.burst {
-			l.tokens = l.burst
-		}
-		l.last = now
+	if ctx == nil {
+		slots <- struct{}{}
+		return nil
 	}
-	l.tokens -= want
-	if l.tokens >= 0 {
-		return 0, want
-	}
-	deficit := -l.tokens
-	secs := deficit / float64(l.bytesPerSecond)
-	wait := time.Duration(math.Ceil(secs * float64(time.Second)))
-	if wait < time.Nanosecond {
-		wait = time.Nanosecond
-	}
-	return wait, want
-}
-
-func (l *RateLimiter) refund(amount float64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.tokens += amount
-	if l.tokens > l.burst {
-		l.tokens = l.burst
+	select {
+	case slots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
-type throttledReadCloser struct {
+func (slots storeSlots) release() {
+	if slots != nil {
+		<-slots
+	}
+}
+
+type throttledReader struct {
 	ctx     context.Context
 	inner   io.ReadCloser
-	limiter *RateLimiter
+	limiter *ratelimit.Bandwidth
 }
 
-func (r *throttledReadCloser) Read(dst []byte) (int, error) {
+func (r *throttledReader) Read(dst []byte) (int, error) {
 	if r.ctx != nil {
 		if err := r.ctx.Err(); err != nil {
 			return 0, err
 		}
 	}
-	if r.limiter != nil {
-		burst := int(r.limiter.Burst())
-		if burst > 0 && len(dst) > burst {
-			dst = dst[:burst]
-		}
-	}
+	dst = dst[:r.limiter.ReadSize(len(dst))]
 	n, err := r.inner.Read(dst)
-	if n > 0 && r.limiter != nil {
-		if waitErr := r.limiter.WaitN(r.ctx, n); waitErr != nil {
-			return n, waitErr
-		}
+	if n > 0 && r.limiter != nil && !r.limiter.WaitBytes(r.ctx, n) {
+		return n, r.ctx.Err()
 	}
 	return n, err
 }
 
-func (r *throttledReadCloser) Close() error {
-	return r.inner.Close()
+type storeStream struct {
+	throttledReader
+	slots storeSlots
+	once  sync.Once
 }
 
-// RetryPolicy configures idempotent retry with exponential backoff and jitter
-// for transient object-store I/O errors.
-type RetryPolicy struct {
-	MaxAttempts  int
-	InitialDelay time.Duration
-	MaxDelay     time.Duration
-	Jitter       float64
-	IsRetryable  func(error) bool
+func (r *storeStream) Close() error {
+	err := r.inner.Close()
+	r.once.Do(r.slots.release)
+	return err
 }
 
-// DefaultRetryPolicy returns a conservative production retry policy for
-// transient object-store errors.
-func DefaultRetryPolicy() RetryPolicy {
-	return RetryPolicy{
-		MaxAttempts:  4,
-		InitialDelay: defaultRetryInitialWait,
-		MaxDelay:     defaultRetryMaxWait,
-		Jitter:       defaultRetryJitter,
-	}
-}
-
-type s3HTTPStatusError struct {
-	Op         string
-	Key        string
-	StatusCode int
-	Message    string
-}
-
-func (e *s3HTTPStatusError) Error() string {
-	if e.Message == "" {
-		return "pitr: s3 " + e.Op + " " + quoteKey(e.Key) + ": HTTP " + itoa(e.StatusCode)
-	}
-	return "pitr: s3 " + e.Op + " " + quoteKey(e.Key) + ": HTTP " + itoa(e.StatusCode) + ": " + e.Message
-}
-
-func (e *s3HTTPStatusError) retryable() bool {
-	return e.StatusCode == 408 || e.StatusCode == 429 || (e.StatusCode >= 500 && e.StatusCode <= 599)
-}
-
-func quoteKey(k string) string {
-	return `"` + k + `"`
-}
-
-func itoa(v int) string {
-	if v == 0 {
-		return "0"
-	}
-	var buf [12]byte
-	i := len(buf)
-	neg := v < 0
-	if neg {
-		v = -v
-	}
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	if neg {
-		i--
-		buf[i] = '-'
-	}
-	return string(buf[i:])
-}
+// RetryPolicy configures idempotent transfer retries.
+type RetryPolicy = ratelimit.RetryPolicy
 
 // IsTransientError reports whether err is a transient I/O or HTTP 429/5xx
 // failure safe to retry idempotently.
@@ -287,105 +112,31 @@ func IsTransientError(err error) bool {
 	if errors.As(err, &statusErr) {
 		return statusErr.retryable()
 	}
-	if errors.Is(err, ErrTransientIO) ||
-		errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.EAGAIN) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.EPIPE) ||
-		errors.Is(err, syscall.ETIMEDOUT) ||
-		errors.Is(err, syscall.EINTR) {
-		return true
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr)
+	return errors.Is(err, ErrTransientIO) || ratelimit.TransientIO(err)
 }
 
 // Retry executes fn up to policy.MaxAttempts times with exponential backoff
 // and jitter on retryable errors, honoring ctx cancellation immediately.
 func Retry(ctx context.Context, policy RetryPolicy, fn func(attempt int) error) error {
-	maxAttempts := policy.MaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = 1
-	}
-	initial := policy.InitialDelay
-	if initial <= 0 {
-		initial = defaultRetryInitialWait
-	}
-	maxDelay := policy.MaxDelay
-	if maxDelay <= 0 {
-		maxDelay = defaultRetryMaxWait
-	}
-	if maxDelay < initial {
-		maxDelay = initial
-	}
-	jitter := policy.Jitter
-	if jitter < 0 {
-		jitter = 0
-	}
-	if jitter > 1 {
-		jitter = 1
-	}
 	retryable := policy.IsRetryable
 	if retryable == nil {
 		retryable = IsTransientError
 	}
-
-	delay := initial
-	var lastErr error
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
+	backoff := policy.Backoff()
+	for attempt := 1; ; attempt++ {
 		if ctx != nil {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 		}
 		err := fn(attempt)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		if attempt == maxAttempts || !retryable(err) {
+		if err == nil || attempt >= policy.MaxAttempts || !retryable(err) {
 			return err
 		}
-		wait := applyJitter(delay, jitter)
-		timer := time.NewTimer(wait)
-		if ctx == nil {
-			<-timer.C
-		} else {
-			select {
-			case <-timer.C:
-			case <-ctx.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				return ctx.Err()
-			}
-		}
-		if delay < maxDelay {
-			next := delay * 2
-			if next <= 0 || next > maxDelay {
-				next = maxDelay
-			}
-			delay = next
+		if !backoff.Wait(ctx) {
+			return ctx.Err()
 		}
 	}
-	return lastErr
-}
-
-func applyJitter(base time.Duration, jitter float64) time.Duration {
-	if base <= 0 || jitter <= 0 {
-		return base
-	}
-	factor := (1 - jitter) + rand.Float64()*(2*jitter)
-	out := time.Duration(float64(base) * factor)
-	if out < time.Nanosecond {
-		return time.Nanosecond
-	}
-	return out
 }
 
 // ResilientStoreOptions configures bounded concurrency, bandwidth throttling,
@@ -401,8 +152,8 @@ type ResilientStoreOptions struct {
 // bandwidth throttling, and exponential-backoff retries on transient errors.
 type ResilientStore struct {
 	inner   ObjectStore
-	sem     chan struct{}
-	limiter *RateLimiter
+	sem     storeSlots
+	limiter *ratelimit.Bandwidth
 	retry   RetryPolicy
 }
 
@@ -411,38 +162,11 @@ func NewResilientStore(inner ObjectStore, opts ResilientStoreOptions) *Resilient
 	if inner == nil {
 		return nil
 	}
-	var sem chan struct{}
-	if opts.MaxConcurrency > 0 {
-		c := opts.MaxConcurrency
-		if c > maxStoreConcurrency {
-			c = maxStoreConcurrency
-		}
-		sem = make(chan struct{}, c)
-	}
 	return &ResilientStore{
 		inner:   inner,
-		sem:     sem,
-		limiter: NewRateLimiter(opts.BytesPerSecond, opts.BurstBytes),
+		sem:     newStoreSlots(opts.MaxConcurrency),
+		limiter: ratelimit.NewBandwidth(opts.BytesPerSecond, opts.BurstBytes),
 		retry:   opts.Retry,
-	}
-}
-
-func (s *ResilientStore) acquire(ctx context.Context) (func(), error) {
-	if s.sem == nil {
-		if ctx != nil {
-			return func() {}, ctx.Err()
-		}
-		return func() {}, nil
-	}
-	if ctx == nil {
-		s.sem <- struct{}{}
-		return func() { <-s.sem }, nil
-	}
-	select {
-	case s.sem <- struct{}{}:
-		return func() { <-s.sem }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
 	}
 }
 
@@ -451,33 +175,31 @@ func (s *ResilientStore) Put(ctx context.Context, key string, data []byte) error
 }
 
 func (s *ResilientStore) PutWithSHA256(ctx context.Context, key string, data []byte, sha256HexDigest string) error {
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return err
 	}
-	defer release()
+	defer s.sem.release()
 	return Retry(ctx, s.retry, func(_ int) error {
-		if err := s.limiter.WaitN(ctx, len(data)); err != nil {
-			return err
+		if !s.limiter.WaitBytes(ctx, len(data)) {
+			return ctx.Err()
 		}
 		return putObjectWithSHA256(ctx, s.inner, key, data, sha256HexDigest)
 	})
 }
 
 func (s *ResilientStore) Get(ctx context.Context, key string) ([]byte, error) {
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer release()
+	defer s.sem.release()
 	var out []byte
-	err = Retry(ctx, s.retry, func(_ int) error {
+	err := Retry(ctx, s.retry, func(_ int) error {
 		data, getErr := s.inner.Get(ctx, key)
 		if getErr != nil {
 			return getErr
 		}
-		if waitErr := s.limiter.WaitN(ctx, len(data)); waitErr != nil {
-			return waitErr
+		if !s.limiter.WaitBytes(ctx, len(data)) {
+			return ctx.Err()
 		}
 		out = data
 		return nil
@@ -486,13 +208,12 @@ func (s *ResilientStore) Get(ctx context.Context, key string) ([]byte, error) {
 }
 
 func (s *ResilientStore) Open(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return nil, ObjectInfo{}, err
 	}
 	var rc io.ReadCloser
 	var info ObjectInfo
-	err = Retry(ctx, s.retry, func(_ int) error {
+	err := Retry(ctx, s.retry, func(_ int) error {
 		if streaming, ok := s.inner.(StreamingObjectStore); ok {
 			reader, objInfo, openErr := streaming.Open(ctx, key)
 			if openErr != nil {
@@ -506,42 +227,27 @@ func (s *ResilientStore) Open(ctx context.Context, key string) (io.ReadCloser, O
 		if getErr != nil {
 			return getErr
 		}
-		rc = io.NopCloser(newBytesReader(data))
+		rc = io.NopCloser(bytes.NewReader(data))
 		info = ObjectInfo{Key: key, Size: int64(len(data))}
 		return nil
 	})
 	if err != nil {
-		release()
+		s.sem.release()
 		return nil, ObjectInfo{}, err
 	}
-	wrapped := &resilientStreamCloser{
-		inner:   &throttledReadCloser{ctx: ctx, inner: rc, limiter: s.limiter},
-		release: release,
-	}
-	return wrapped, info, nil
-}
-
-type resilientStreamCloser struct {
-	inner   io.ReadCloser
-	once    sync.Once
-	release func()
-}
-
-func (r *resilientStreamCloser) Read(dst []byte) (int, error) { return r.inner.Read(dst) }
-func (r *resilientStreamCloser) Close() error {
-	err := r.inner.Close()
-	r.once.Do(r.release)
-	return err
+	return &storeStream{
+		throttledReader: throttledReader{ctx: ctx, inner: rc, limiter: s.limiter},
+		slots:           s.sem,
+	}, info, nil
 }
 
 func (s *ResilientStore) Head(ctx context.Context, key string) (ObjectInfo, error) {
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return ObjectInfo{}, err
 	}
-	defer release()
+	defer s.sem.release()
 	var info ObjectInfo
-	err = Retry(ctx, s.retry, func(_ int) error {
+	err := Retry(ctx, s.retry, func(_ int) error {
 		got, headErr := s.inner.Head(ctx, key)
 		if headErr != nil {
 			return headErr
@@ -553,24 +259,22 @@ func (s *ResilientStore) Head(ctx context.Context, key string) (ObjectInfo, erro
 }
 
 func (s *ResilientStore) Delete(ctx context.Context, key string) error {
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return err
 	}
-	defer release()
+	defer s.sem.release()
 	return Retry(ctx, s.retry, func(_ int) error {
 		return s.inner.Delete(ctx, key)
 	})
 }
 
 func (s *ResilientStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	release, err := s.acquire(ctx)
-	if err != nil {
+	if err := s.sem.acquire(ctx); err != nil {
 		return nil, err
 	}
-	defer release()
+	defer s.sem.release()
 	var list []ObjectInfo
-	err = Retry(ctx, s.retry, func(_ int) error {
+	err := Retry(ctx, s.retry, func(_ int) error {
 		got, listErr := s.inner.List(ctx, prefix)
 		if listErr != nil {
 			return listErr
@@ -586,24 +290,6 @@ func (s *ResilientStore) CleanOrphanTempFiles(ctx context.Context, minAge time.D
 		return cleaner.CleanOrphanTempFiles(ctx, minAge)
 	}
 	return 0, nil
-}
-
-func newBytesReader(data []byte) io.Reader {
-	return &sliceReader{data: data}
-}
-
-type sliceReader struct {
-	data []byte
-	off  int
-}
-
-func (r *sliceReader) Read(dst []byte) (int, error) {
-	if r.off >= len(r.data) {
-		return 0, io.EOF
-	}
-	n := copy(dst, r.data[r.off:])
-	r.off += n
-	return n, nil
 }
 
 var (

@@ -8,7 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -262,37 +262,7 @@ func (f *FileStore) walkFiles(ctx context.Context, fn func(path string, d fs.Dir
 // ListTempFiles returns any orphaned partial upload temporary files (.pitr-tmp-*)
 // under the FileStore root.
 func (f *FileStore) ListTempFiles(ctx context.Context) ([]ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var results []ObjectInfo
-	err := f.walkFiles(ctx, func(path string, d fs.DirEntry) error {
-		if !strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
-			return nil
-		}
-		rel, err := filepath.Rel(f.root, path)
-		if err != nil {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		results = append(results, ObjectInfo{
-			Key:     filepath.ToSlash(rel),
-			Size:    info.Size(),
-			ModTime: info.ModTime().UTC(),
-		})
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("pitr: list temp files: %w", err)
-	}
-	sort.Slice(results, func(i, j int) bool { return results[i].Key < results[j].Key })
-	return results, nil
+	return f.listFiles(ctx, "", true)
 }
 
 // SweepTempFiles removes orphaned partial upload temporary files (.pitr-tmp-*)
@@ -389,6 +359,10 @@ func (f *FileStore) Delete(ctx context.Context, key string) error {
 }
 
 func (f *FileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	return f.listFiles(ctx, prefix, false)
+}
+
+func (f *FileStore) listFiles(ctx context.Context, prefix string, temporary bool) ([]ObjectInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -398,7 +372,7 @@ func (f *FileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, erro
 
 	var results []ObjectInfo
 	err := f.walkFiles(ctx, func(path string, d fs.DirEntry) error {
-		if strings.HasPrefix(d.Name(), fileStoreTempPrefix) {
+		if strings.HasPrefix(d.Name(), fileStoreTempPrefix) != temporary {
 			return nil
 		}
 		rel, err := filepath.Rel(f.root, path)
@@ -424,12 +398,13 @@ func (f *FileStore) List(ctx context.Context, prefix string) ([]ObjectInfo, erro
 		return nil
 	})
 	if err != nil {
+		if temporary {
+			return nil, fmt.Errorf("pitr: list temp files: %w", err)
+		}
 		return nil, fmt.Errorf("pitr: list objects: %w", err)
 	}
 
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Key < results[j].Key
-	})
+	slices.SortFunc(results, compareObjectKeys)
 	return results, nil
 }
 

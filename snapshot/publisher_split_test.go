@@ -1,0 +1,377 @@
+package snapshot
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func splitPublisher(tb testing.TB) (Source, string, *Cursor, Position) {
+	tb.Helper()
+	db := openSource(tb, "local")
+	execSQL(tb, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	execSQL(tb, db, "CREATE TABLE other (id BIGINT PRIMARY KEY)")
+	s := Source{Name: "split", DB: db}
+	dir := tb.TempDir()
+	c, err := s.OpenCursor(tb.Context(), dir)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	base := c.Position()
+	execSQL(tb, db, columnarValues(0, 4096))
+	step(tb, c)
+	execSQL(tb, db, columnarValues(4096, 1))
+	at := step(tb, c)
+	if at.Base != base.Base {
+		tb.Fatal("unexpected seed")
+	}
+	if err = c.Checkpoint(tb.Context()); err != nil {
+		tb.Fatal(err)
+	}
+	cut, err := c.tail.ResumePoint(tb.Context())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	for _, table := range cut.Tables {
+		if table.Source.Generation != table.Replica.Generation {
+			return s, dir, c, at
+		}
+	}
+	tb.Fatal("fixture did not translate generations")
+	return s, dir, c, at
+}
+
+func TestPublisherResumeTranslated(t *testing.T) {
+	s, dir, c, base := splitPublisher(t)
+	ctx := t.Context()
+	execSQL(t, s.DB, columnarValues(4097, 1))
+	first := step(t, c)
+	for i := 4098; i <= 4100; i++ {
+		txPair(t, s.DB, i)
+		step(t, c)
+	}
+	last := c.Position()
+	if last.Base != base.Base {
+		t.Fatal("seed before restart")
+	}
+	c.fault = context.Canceled
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	txPair(t, s.DB, 4101)
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Position() != last {
+		t.Fatal("lost translated cuts", last, c.Position())
+	}
+	next := step(t, c)
+	if next.Base != base.Base || next.End <= last.End {
+		t.Fatal("lost base", next)
+	}
+	if ok, err := c.Next(ctx); ok || err != nil {
+		t.Fatal("duplicate", ok, err)
+	}
+	for _, cut := range []struct {
+		pos Position
+		end int64
+	}{{first, 4098}, {last, 4101}, {next, 4102}} {
+		checkPairCut(t, dir, cut.pos, 0, 4098, cut.end)
+	}
+}
+
+func BenchmarkPublisherResumeTranslated(b *testing.B) {
+	s, dir, c, base := splitPublisher(b)
+	for i := range 16 {
+		txPair(b, s.DB, 4097+i)
+		step(b, c)
+	}
+	benchmarkResumeAtTip(b, s, dir, c, base)
+}
+
+func overwrittenPublisher(t testing.TB) (Source, string, *Cursor, Position, Position) {
+	ctx := t.Context()
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	s := Source{Name: "rotate", DB: db}
+	dir := t.TempDir()
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(0, 4096))
+	before := step(t, c)
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(4096, 1))
+	after := step(t, c)
+	if after.Base != before.Base {
+		t.Fatal("lost seed during split")
+	}
+	return s, dir, c, before, after
+}
+
+func BenchmarkPublisherResumeOverwritten(b *testing.B) {
+	s, dir, c, base, _ := overwrittenPublisher(b)
+	benchmarkResumeAtTip(b, s, dir, c, base)
+}
+
+func TestPublisherResumeOverwrittenSplit(t *testing.T) {
+	s, dir, c, before, after := overwrittenPublisher(t)
+	ctx := t.Context()
+	db := s.DB
+	c.fault = context.Canceled
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(4097, 1))
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Position() != after {
+		t.Fatal("lost split", c.Position(), after)
+	}
+	last := step(t, c)
+	if last.Base != before.Base || last.End <= after.End {
+		t.Fatal("lost tail", last)
+	}
+	if ok, err := c.Next(ctx); ok || err != nil {
+		t.Fatal("duplicate", ok, err)
+	}
+	checkRows(t, dir, before.String(), 4096)
+	checkRows(t, dir, after.String(), 4097)
+	checkRows(t, dir, last.String(), 4098)
+}
+
+func rotatedPublisher(t testing.TB, mode string) (Source, string, *Cursor, Position) {
+	t.Helper()
+	ctx := t.Context()
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	s := Source{Name: "rotations", DB: db}
+	dir := t.TempDir()
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(0, 512))
+	base := step(t, c)
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 512; i < 8704; i += 512 {
+		execSQL(t, db, columnarValues(i, 512))
+		if mode != "backlog" || i == 8192 {
+			if pos := step(t, c); pos.Base != base.Base {
+				t.Fatal("lost seed before restart", i)
+			}
+		}
+		if mode == "early" && i == 2048 {
+			pos := c.Position()
+			c.fault = context.Canceled
+			if err = c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c, err = s.OpenCursor(ctx, dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Position() != pos {
+				t.Fatal("lost early cursor")
+			}
+		}
+	}
+	return s, dir, c, base
+}
+
+func TestPublisherResumeMultipleRotations(t *testing.T) {
+	for _, name := range []string{"stream", "backlog", "early"} {
+		t.Run(name, func(t *testing.T) {
+			s, dir, c, base := rotatedPublisher(t, name)
+			pos := c.Position()
+			c.fault = context.Canceled
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			execSQL(t, s.DB, columnarValues(8704, 1))
+			c, err := s.OpenCursor(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if c.Position() != pos {
+				t.Fatal("lost rotations", c.Position(), pos)
+			}
+			last := step(t, c)
+			if last.Base != base.Base || last.End <= pos.End {
+				t.Fatal("lost suffix", last)
+			}
+			if ok, err := c.Next(t.Context()); ok || err != nil {
+				t.Fatal("duplicate append", ok, err)
+			}
+			checkRows(t, dir, base.String(), 512)
+			checkRows(t, dir, pos.String(), 8704)
+			checkRows(t, dir, last.String(), 8705)
+			// No new publisher checkpoint. Cross another split and reopen again.
+			for i := 8705; i < 12801; i += 512 {
+				execSQL(t, s.DB, columnarValues(i, 512))
+				last = step(t, c)
+			}
+			if last.Base != base.Base {
+				t.Fatal("lost seed before second restart")
+			}
+			c.fault = context.Canceled
+			if err = c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			again, err := s.OpenCursor(t.Context(), dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer again.Close()
+			if again.Position() != last {
+				t.Fatal("lost second restart", again.Position(), last)
+			}
+			checkRows(t, dir, last.String(), 12801)
+		})
+	}
+}
+
+func BenchmarkPublisherResumeMultipleRotations(b *testing.B) {
+	s, dir, c, base := rotatedPublisher(b, "stream")
+	benchmarkResumeAtTip(b, s, dir, c, base)
+}
+
+func offlinePublisher(t testing.TB, count int) (Source, string, Position) {
+	t.Helper()
+	ctx := t.Context()
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	s := Source{Name: "offline", DB: db}
+	dir := t.TempDir()
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(0, 512))
+	base := step(t, c)
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 512; i < count; i += 512 {
+		execSQL(t, db, columnarValues(i, min(count-i, 512)))
+	}
+	return s, dir, base
+}
+
+func TestPublisherResumeOfflineSplits(t *testing.T) {
+	s, dir, base := offlinePublisher(t, 8704)
+	ctx := t.Context()
+	idle, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idle.Position() != base {
+		t.Fatal("lost offline cut", idle.Position(), base)
+	}
+	if err = idle.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		c, err := s.OpenCursor(ctx, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Position() != base {
+			t.Fatal("reseeded offline history", i, base, c.Position())
+		}
+		last := step(t, c)
+		if last.Base != base.Base || last.End <= base.End {
+			t.Fatal("lost seed", last)
+		}
+		if ok, err := c.Next(ctx); ok || err != nil {
+			t.Fatal("duplicate append", ok, err)
+		}
+		if err = c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		checkRows(t, dir, last.String(), 8704+i*4096)
+		base = last
+		if i == 0 {
+			for at := 8704; at < 12800; at += 512 {
+				execSQL(t, s.DB, columnarValues(at, 512))
+			}
+		}
+	}
+}
+
+func TestPublisherResumeOfflineStaleCheckpoint(t *testing.T) {
+	ctx := t.Context()
+	db := openSource(t, "local")
+	execSQL(t, db, "CREATE TABLE items (id BIGINT PRIMARY KEY, kind TEXT NOT NULL) USING columnar")
+	s := Source{Name: "stale", DB: db}
+	dir := t.TempDir()
+	c, err := s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(0, 512))
+	base := step(t, c)
+	if err = c.Checkpoint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, publisherCheckpoint)
+	stale, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	execSQL(t, db, columnarValues(512, 512))
+	step(t, c)
+	if err = c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1024; i < 4608; i += 512 {
+		execSQL(t, db, columnarValues(i, 512))
+	}
+	if err = os.WriteFile(path, stale, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = s.OpenCursor(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.Position().Base == base.Base {
+		t.Fatal("stale checkpoint claimed newer retention")
+	}
+	checkRows(t, dir, c.Position().String(), 4608)
+}
+
+// Repeatedly reclaim the same offline history. Publishing it would
+// acknowledge the split and change the workload for the next iteration.
+func BenchmarkPublisherResumeOffline(b *testing.B) {
+	s, dir, base := offlinePublisher(b, 8704)
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		c, err := s.OpenCursor(ctx, dir)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if c.Position() != base {
+			b.Fatal("reseeded", c.Position())
+		}
+		if err = c.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

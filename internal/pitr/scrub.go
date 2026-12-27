@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/ratelimit"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
@@ -83,7 +84,7 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 		return ScrubReport{}, fmt.Errorf("%w: nil object store", ErrCorrupted)
 	}
 
-	limiter := NewRateLimiter(opts.BytesPerSecond, opts.BurstBytes)
+	limiter := ratelimit.NewBandwidth(opts.BytesPerSecond, opts.BurstBytes)
 	report := ScrubReport{
 		Backups:            make([]BackupSummary, 0),
 		Segments:           make([]SegmentSummary, 0),
@@ -122,8 +123,8 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 			})
 			continue
 		}
-		if err := limiter.WaitN(ctx, len(raw)); err != nil {
-			return ScrubReport{}, err
+		if !limiter.WaitBytes(ctx, len(raw)) {
+			return ScrubReport{}, ctx.Err()
 		}
 		m, decErr := UnmarshalBaseBackupManifest(raw)
 		if decErr != nil {
@@ -268,8 +269,8 @@ func ScrubArchive(ctx context.Context, store ObjectStore, opts ScrubOptions) (Sc
 			})
 			continue
 		}
-		if err := limiter.WaitN(ctx, len(raw)); err != nil {
-			return ScrubReport{}, err
+		if !limiter.WaitBytes(ctx, len(raw)) {
+			return ScrubReport{}, ctx.Err()
 		}
 
 		hdr, sum, decErr := decoder.DecodeHeader(raw)
@@ -567,7 +568,7 @@ func checkManifestChainForScrub(m *BaseBackupManifest, idx *manifestIndex, visit
 func scrubBlobStreaming(
 	ctx context.Context,
 	store ObjectStore,
-	limiter *RateLimiter,
+	limiter *ratelimit.Bandwidth,
 	backupID string,
 	art BackupArtifact,
 	readBuf []byte,
@@ -624,9 +625,9 @@ func scrubBlobStreaming(
 		}
 		n, readErr := rc.Read(readBuf)
 		if n > 0 {
-			if err := limiter.WaitN(ctx, n); err != nil {
+			if !limiter.WaitBytes(ctx, n) {
 				_ = rc.Close()
-				return totalSize, nil, snapPayloadBuf, err
+				return totalSize, nil, snapPayloadBuf, ctx.Err()
 			}
 			if magicLen < len(magic) {
 				copied := copy(magic[magicLen:], readBuf[:n])
@@ -709,7 +710,7 @@ func scrubBlobStreaming(
 			if snapPayloadBuf == nil {
 				snapPayloadBuf = make([]byte, 0, replicatedstate.DefaultSnapshotArtifactChunkBytes)
 			}
-			throttled := &throttledReadCloser{ctx: ctx, inner: snapRC, limiter: limiter}
+			throttled := &throttledReader{ctx: ctx, inner: snapRC, limiter: limiter}
 			_, verifyErr := replicatedstate.VerifySnapshotArtifact(throttled, replicatedstate.SnapshotArtifactCallbacks{
 				PayloadBuffer: snapPayloadBuf,
 			})

@@ -65,12 +65,7 @@ func (reader *countedHashReader) Read(dst []byte) (int, error) {
 	if uint64(len(dst)) > reader.maximum-reader.bytes+1 {
 		dst = dst[:reader.maximum-reader.bytes+1]
 	}
-	if reader.limiter != nil {
-		burst := int(reader.limiter.Burst())
-		if burst > 0 && len(dst) > burst {
-			dst = dst[:burst]
-		}
-	}
+	dst = dst[:reader.limiter.ReadSize(len(dst))]
 	count, err := reader.source.Read(dst)
 	if count > 0 {
 		reader.bytes += uint64(count)

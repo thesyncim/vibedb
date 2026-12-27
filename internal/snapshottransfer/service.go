@@ -163,26 +163,6 @@ func (s *Service) Serve(ctx context.Context, conn rafttransport.PeerConnection) 
 		_ = conn.Close()
 		return fmt.Errorf("snapshottransfer: read chunk request: %w", err)
 	}
-	return s.serveRequestStopped(ctx, conn, request)
-}
-
-func (s *Service) serveRequest(
-	ctx context.Context, conn rafttransport.PeerConnection, request [requestBytes]byte,
-) error {
-	if s == nil || ctx == nil || conn == nil {
-		if conn != nil {
-			_ = conn.Close()
-		}
-		return ErrRepository
-	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	return s.serveRequestStopped(ctx, conn, request)
-}
-
-func (s *Service) serveRequestStopped(
-	ctx context.Context, conn rafttransport.PeerConnection, request [requestBytes]byte,
-) error {
 	responded, err := s.answer(ctx, conn, request)
 	return endStream(conn, s.writeDeadline, responded, err)
 }

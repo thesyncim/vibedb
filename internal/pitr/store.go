@@ -293,6 +293,27 @@ func (m *MemoryStore) AppendList(ctx context.Context, prefix string, dst []Objec
 	}
 	start := len(dst)
 	m.mu.RLock()
+	dst = m.appendListLocked(dst, prefix)
+	m.mu.RUnlock()
+	slices.SortFunc(dst[start:], compareObjectKeys)
+	return dst, nil
+}
+
+func (m *MemoryStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidatePrefix(prefix); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	results := m.appendListLocked(make([]ObjectInfo, 0, m.objIdx.Len()), prefix)
+	m.mu.RUnlock()
+	slices.SortFunc(results, compareObjectKeys)
+	return results, nil
+}
+
+func (m *MemoryStore) appendListLocked(dst []ObjectInfo, prefix string) []ObjectInfo {
 	for i := range m.objs {
 		obj := &m.objs[i]
 		if obj.flags&memObjAlive == 0 || !strings.HasPrefix(obj.key, prefix) {
@@ -305,38 +326,9 @@ func (m *MemoryStore) AppendList(ctx context.Context, prefix string, dst []Objec
 			ModTime: obj.modTime,
 		})
 	}
-	m.mu.RUnlock()
-	added := dst[start:]
-	slices.SortFunc(added, func(a, b ObjectInfo) int {
-		return strings.Compare(a.Key, b.Key)
-	})
-	return dst, nil
+	return dst
 }
 
-func (m *MemoryStore) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if err := ValidatePrefix(prefix); err != nil {
-		return nil, err
-	}
-	m.mu.RLock()
-	results := make([]ObjectInfo, 0, m.objIdx.Len())
-	for i := range m.objs {
-		obj := &m.objs[i]
-		if obj.flags&memObjAlive == 0 || !strings.HasPrefix(obj.key, prefix) {
-			continue
-		}
-		results = append(results, ObjectInfo{
-			Key:     obj.key,
-			Size:    int64(len(obj.data)),
-			ETag:    obj.etag,
-			ModTime: obj.modTime,
-		})
-	}
-	m.mu.RUnlock()
-	slices.SortFunc(results, func(a, b ObjectInfo) int {
-		return strings.Compare(a.Key, b.Key)
-	})
-	return results, nil
+func compareObjectKeys(a, b ObjectInfo) int {
+	return strings.Compare(a.Key, b.Key)
 }

@@ -143,7 +143,7 @@ func BenchmarkRepositoryVerifyArtifactFile(b *testing.B) {
 		b.SetBytes(int64(len(payload)))
 		b.ResetTimer()
 		for b.Loop() {
-			if err := verifyFileHash(f, descriptor); err != nil {
+			if err := verifyFileHashBudgeted(context.Background(), nil, nil, f, descriptor); err != nil {
 				b.Fatal(err)
 			}
 			if _, err := f.Seek(DescriptorBytes, 0); err != nil {
