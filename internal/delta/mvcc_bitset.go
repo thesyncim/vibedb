@@ -7,7 +7,11 @@ import (
 	"math"
 	"math/bits"
 	"slices"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
+
+var castagnoliTable = crc32c.Table
 
 const (
 	// MagicMVB1 is the canonical 4-byte little-endian magic for MVB1 frames.

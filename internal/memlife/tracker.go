@@ -25,7 +25,6 @@ const (
 	TagStoreMem Tag = iota
 	TagStoreIOArena
 	TagScratchLease
-	TagCowBranch
 	TagSpill
 	TagVGraph
 	TagExprJIT
@@ -37,7 +36,6 @@ var tagNames = [NumTags]string{
 	TagStoreMem:     "storemem",
 	TagStoreIOArena: "storeio_arena",
 	TagScratchLease: "scratch_lease",
-	TagCowBranch:    "cow_branch",
 	TagSpill:        "spill",
 	TagVGraph:       "vgraph",
 	TagExprJIT:      "exprjit",
