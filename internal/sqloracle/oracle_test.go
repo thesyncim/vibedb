@@ -189,6 +189,45 @@ func TestSQLOracleDMLExactIndexes(t *testing.T) {
 	}
 }
 
+func TestSQLOracleNoRECRegressionSeed(t *testing.T) {
+	t.Parallel()
+	t.Run("seed=0x002000632a32002c", func(t *testing.T) {
+		t.Parallel()
+		db := openOracleDB(t)
+		if err := RunNoRECSeed(db, 0x002000632a32002c, 4); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("int4_boundary_arithmetic", func(t *testing.T) {
+		t.Parallel()
+		db := openOracleDB(t)
+		schema := Schema{
+			Seed: 0x002000632a32002c,
+			Tables: []Table{{
+				Name: "t0",
+				Columns: []Column{
+					{Name: "id", Type: ColInteger, PrimaryKey: true, NotNull: true},
+					{Name: "i1", Type: ColInteger},
+				},
+			}},
+			DDL: []string{
+				"CREATE TABLE t0 (id SERIAL PRIMARY KEY, i1 INTEGER)",
+			},
+			Inserts: []string{
+				"INSERT INTO t0 (i1) VALUES (-2147483648)",
+				"INSERT INTO t0 (i1) VALUES (2147483647)",
+			},
+		}
+		if err := ExecSchema(db, schema); err != nil {
+			t.Fatal(err)
+		}
+		pred := Predicate{SQL: "(CAST(i1 AS BIGINT) - 3 != i1) AND (id < -9)"}
+		if err := CheckNoREC(db, schema, schema.Tables[0], pred); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func FuzzSQLOracle(f *testing.F) {
 	seeds := []uint64{
 		0x0000000000000001,
