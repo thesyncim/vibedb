@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -131,7 +131,7 @@ func (d *database) validateViewCatalog() error {
 	for name := range d.catalog.Views {
 		names = append(names, name)
 	}
-	sort.Strings(names)
+	slices.Sort(names)
 	for _, name := range names {
 		meta := d.catalog.Views[name]
 		rebuilt, err := buildViewMeta(
@@ -340,22 +340,10 @@ func equalViewMeta(left, right *viewMeta) bool {
 	if left == nil || right == nil || left.Query != right.Query {
 		return left == right
 	}
-	return equalStrings(left.Columns, right.Columns) &&
-		equalStrings(left.Outputs, right.Outputs) &&
-		equalStrings(left.ViewDependencies, right.ViewDependencies) &&
-		equalStrings(left.TableDependencies, right.TableDependencies)
-}
-
-func equalStrings(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
+	return slices.Equal(left.Columns, right.Columns) &&
+		slices.Equal(left.Outputs, right.Outputs) &&
+		slices.Equal(left.ViewDependencies, right.ViewDependencies) &&
+		slices.Equal(left.TableDependencies, right.TableDependencies)
 }
 
 func cloneStrings(values []string) []string {

@@ -416,7 +416,8 @@ func (tc *tempCatalog) applyOnCommit() {
 }
 
 func (tc *tempCatalog) applyOnCommitActions() {
-	var toDrop []string
+	var stackDrop [4]string
+	toDrop := stackDrop[:0]
 	for name, tbl := range tc.tables {
 		switch tbl.onCommit {
 		case sqlast.OnCommitDrop:
@@ -426,6 +427,9 @@ func (tc *tempCatalog) applyOnCommitActions() {
 			tc.readSet = nil
 			tbl.truncateRows()
 		}
+	}
+	if len(toDrop) > 1 {
+		slices.Sort(toDrop)
 	}
 	for _, name := range toDrop {
 		tc.dropTableMetadata(name)
@@ -437,8 +441,14 @@ func (tc *tempCatalog) applyOnCommitActions() {
 // and their rows stay. A transaction snapshot holds its own table clones, so
 // rollback restores the constraints.
 func (tc *tempCatalog) dropReferencingForeignKeys(name string) {
+	parent := tc.tables[name]
 	for childName, child := range tc.tables {
 		if childName == name || child == nil || child.meta == nil {
+			continue
+		}
+		if !slices.ContainsFunc(child.meta.ForeignKeys, func(fk foreignKeyMeta) bool {
+			return fk.RefTable == name
+		}) {
 			continue
 		}
 		parallel := len(child.fks) == len(child.meta.ForeignKeys)
@@ -455,14 +465,11 @@ func (tc *tempCatalog) dropReferencingForeignKeys(name string) {
 				keptFKs = append(keptFKs, child.fks[i])
 			}
 		}
-		if removed == 0 {
-			continue
-		}
 		child.meta.ForeignKeys = keptMeta
 		if parallel {
 			child.fks = keptFKs
 		}
-		if parent := tc.tables[name]; parent != nil {
+		if parent != nil {
 			parent.incoming -= removed
 		}
 	}
