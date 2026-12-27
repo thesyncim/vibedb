@@ -219,8 +219,9 @@ func (m *Machine) planTransactionCommand(
 		neededSlots = 1
 	}
 	if neededSlots != 0 && state.TransactionControlCount >= ceiling {
+		var previewBuf [maxRetiredTransactionReclaimPerApply]retiredTransactionEntry
 		preview := m.selectRetiredTransactionReclaimCandidates(
-			applied, state, neededSlots, storageKey, [transactionControlStorageKeyBytes]byte{}, excluded, maxRetiredTransactionReclaimPerApply,
+			applied, state, neededSlots, storageKey, [transactionControlStorageKeyBytes]byte{}, excluded, maxRetiredTransactionReclaimPerApply, previewBuf[:0],
 		)
 		if state.TransactionControlCount-uint64(len(preview)) >= ceiling {
 			plan.command.refusal = ErrAdmissionBound
@@ -543,8 +544,9 @@ func (m *Machine) planCoordinatorBeginPrepare(
 	}
 	ceiling := m.maxRetainedTransactions()
 	if state.TransactionControlCount > ceiling-2 {
+		var previewBuf [maxRetiredTransactionReclaimPerApply]retiredTransactionEntry
 		preview := m.selectRetiredTransactionReclaimCandidates(
-			applied, state, 2, coordinatorKey, targetKey, batchExcluded, maxRetiredTransactionReclaimPerApply,
+			applied, state, 2, coordinatorKey, targetKey, batchExcluded, maxRetiredTransactionReclaimPerApply, previewBuf[:0],
 		)
 		if state.TransactionControlCount-uint64(len(preview)) > ceiling-2 {
 			plan.command.refusal = ErrAdmissionBound

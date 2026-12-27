@@ -276,11 +276,18 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		return clonePublication(m.publication), nil
 	}
 	// Reuse the machine-owned scratch arena on the common singleton apply path
-	// when neither before-image history nor transition capture needs raw
-	// change.before bytes retained past planning.
+	// when transition capture does not need raw change.before bytes retained
+	// past planning. An armed as-of window stages before-images during
+	// describeFinalMutation instead of pinning change.before slices.
 	var scratch *commandPlanScratch
-	if m.beforeImages == nil && m.capture == nil {
+	window := m.beforeImages
+	if m.capture == nil {
 		scratch = &m.commandPlanScratch
+		if window != nil {
+			window.staging.begin()
+			scratch.beforeImages = &window.staging
+			defer window.staging.begin()
+		}
 		defer m.commandPlanScratch.release()
 	}
 	plan, planErr := m.planBundleCommand(
@@ -313,12 +320,26 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 			return raftmodel.Publication{}, m.fail(err)
 		}
 	}
+	if window != nil && scratch != nil && len(plan.changes) != 0 {
+		if err := window.staging.accept(m.relations, &plan, next.CommitClock, meta.Index); err != nil {
+			return raftmodel.Publication{}, m.fail(err)
+		}
+	}
 	if err := m.persistTransitionRows(next, plan.changes, plan, plan.systemRows); err != nil {
-		m.recordFailedPersistFault(plan, next, meta.Index)
+		if window != nil && scratch != nil && beforeImageFaultInjected == beforeImageFaultCommitBeforePersist {
+			window.commitStaged(next.CommitClock)
+		} else {
+			m.recordFailedPersistFault(plan, next, meta.Index)
+		}
 		return raftmodel.Publication{}, m.fail(err)
 	}
-	if window := m.beforeImages; window != nil {
-		m.recordBeforeImages(window, plan, next.CommitClock, next.CommitClock, meta.Index)
+	if window != nil {
+		if scratch != nil {
+			window.commitStaged(next.CommitClock)
+			m.ageBeforeImages(window, next.CommitClock)
+		} else {
+			m.recordBeforeImages(window, plan, next.CommitClock, next.CommitClock, meta.Index)
+		}
 	}
 	if activate {
 		if err := m.activateAppliedSplitCapture(command, meta.Index, adopted); err != nil {

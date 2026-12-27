@@ -190,6 +190,7 @@ func (r *retiredTransactionControls) selectEligible(
 	excludeA, excludeB [transactionControlStorageKeyBytes]byte,
 	batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{},
 	maxCount int,
+	dst []retiredTransactionEntry,
 ) []retiredTransactionEntry {
 	if r == nil || len(r.h.entries) == 0 || maxCount <= 0 {
 		return nil
@@ -197,11 +198,8 @@ func (r *retiredTransactionControls) selectEligible(
 	if maxCount > maxRetiredTransactionReclaimPerApply {
 		maxCount = maxRetiredTransactionReclaimPerApply
 	}
-	var (
-		selectedBuf [maxRetiredTransactionReclaimPerApply]retiredTransactionEntry
-		poppedBuf   [maxRetiredTransactionReclaimPerApply + 10]retiredTransactionEntry
-	)
-	selected := selectedBuf[:0]
+	var poppedBuf [maxRetiredTransactionReclaimPerApply + 10]retiredTransactionEntry
+	selected := dst[:0]
 	popped := poppedBuf[:0]
 	// Cap inspections to keep planning strictly bounded even when a few oldest
 	// entries are excluded by the current command or batch.
@@ -267,6 +265,7 @@ func (m *Machine) selectRetiredTransactionReclaimCandidates(
 	excludeA, excludeB [transactionControlStorageKeyBytes]byte,
 	batchExcluded map[[transactionControlStorageKeyBytes]byte]struct{},
 	maxCount int,
+	dst []retiredTransactionEntry,
 ) []retiredTransactionEntry {
 	return m.retiredTransactions.selectEligible(
 		applied,
@@ -278,6 +277,7 @@ func (m *Machine) selectRetiredTransactionReclaimCandidates(
 		excludeB,
 		batchExcluded,
 		maxCount,
+		dst,
 	)
 }
 
@@ -298,8 +298,9 @@ func (m *Machine) attachRetiredTransactionReclaim(
 	if headroom <= 0 {
 		return nil
 	}
+	var candidatesBuf [maxRetiredTransactionReclaimPerApply]retiredTransactionEntry
 	candidates := m.selectRetiredTransactionReclaimCandidates(
-		applied, state, neededSlots, excludeA, excludeB, batchExcluded, headroom,
+		applied, state, neededSlots, excludeA, excludeB, batchExcluded, headroom, candidatesBuf[:0],
 	)
 	for _, entry := range candidates {
 		view, found, err := transactionControlAt(systemSnapshot, entry.key)
