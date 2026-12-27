@@ -7,7 +7,7 @@ import (
 )
 
 // ErrUCT1WireCorrupt reports a malformed, unrecognized, or schema-mismatched
-// UCT1/CSB2 columnar wire frame.
+// UCT1 columnar wire frame.
 var ErrUCT1WireCorrupt = errors.New("colwire: corrupt UCT1 wire frame")
 
 // UCT1WireScratch holds caller-owned reusable state for zero-allocation warm
@@ -25,15 +25,6 @@ func IsUCT1Frame(frame []byte) bool {
 		frame[1] == codec.UnifiedTableMagic[1] &&
 		frame[2] == codec.UnifiedTableMagic[2] &&
 		frame[3] == codec.UnifiedTableMagic[3]
-}
-
-// IsCSB2Frame reports whether frame begins with the legacy "CSB2" magic tag.
-func IsCSB2Frame(frame []byte) bool {
-	return len(frame) >= 4 &&
-		frame[0] == streamBatchMagic[0] &&
-		frame[1] == streamBatchMagic[1] &&
-		frame[2] == streamBatchMagic[2] &&
-		frame[3] == streamBatchMagic[3]
 }
 
 // EncodeUCT1BatchInto encodes typed StreamColData columns matching spec into a
@@ -122,26 +113,4 @@ func DecodeUCT1BatchInto(
 		}
 	}
 	return nil
-}
-
-// DecodeColumnarFrameInto decodes either a UCT1 frame (magic "UCT1") or a
-// legacy CSB2 frame (magic "CSB2") transparently into out with zero allocations
-// once scratch and output buffers are warm.
-func DecodeColumnarFrameInto(
-	out *StreamBatchOutput,
-	frame []byte,
-	spec []StreamColSpec,
-	uctSc *UCT1WireScratch,
-	csbDec *StreamBatchDecoder,
-) (usedUCT1 bool, err error) {
-	if IsUCT1Frame(frame) {
-		return true, DecodeUCT1BatchInto(out, frame, spec, uctSc)
-	}
-	if IsCSB2Frame(frame) {
-		if csbDec == nil {
-			return false, ErrUCT1WireCorrupt
-		}
-		return false, csbDec.DecodeBatchInto(out, frame)
-	}
-	return false, ErrUCT1WireCorrupt
 }

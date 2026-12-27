@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/query"
 )
 
 func TestColwireDataRowWriterAppendColumnarFrame(t *testing.T) {
@@ -39,31 +40,43 @@ func TestColwireDataRowWriterAppendColumnarFrame(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeUCT1BatchInto: %v", err)
 	}
-	csbEnc := colwire.NewStreamBatchEncoder(spec)
-	csbFrame, err := csbEnc.EncodeBatchInto(nil, data)
-	if err != nil {
-		t.Fatalf("CSB2 EncodeBatchInto: %v", err)
-	}
-	csbDec := colwire.NewStreamBatchDecoder(spec)
 
 	var cw ColwireDataRowWriter
-	uctWire, usedUCT, err := cw.AppendColumnarFrame(nil, uctFrame, spec, cols, formats, &uctSc, csbDec)
-	if err != nil || !usedUCT {
-		t.Fatalf("AppendColumnarFrame(UCT1): used=%v err=%v", usedUCT, err)
+	uctWire, err := cw.AppendColumnarFrame(nil, uctFrame, spec, cols, formats, &uctSc)
+	if err != nil {
+		t.Fatalf("AppendColumnarFrame(UCT1): %v", err)
 	}
-	csbWire, usedUCT2, err := cw.AppendColumnarFrame(nil, csbFrame, spec, cols, formats, &uctSc, csbDec)
-	if err != nil || usedUCT2 {
-		t.Fatalf("AppendColumnarFrame(CSB2): used=%v err=%v", usedUCT2, err)
+	wantWire := func() []byte {
+		var re rowEncoder
+		re.reset(cols, formats)
+		re.cols[0].cells = make([]query.Cell, rows)
+		re.cols[1].cells = make([]query.Cell, rows)
+		re.cols[2].cells = make([]query.Cell, rows)
+		for r := range rows {
+			re.cols[0].cells[r] = query.Int64Cell(ints[r])
+			re.cols[1].cells[r] = query.FloatSpellingCell(floats[r], nil)
+			re.cols[2].cells[r] = query.QuotedStringCell(quoteCellBytes(strs[r]))
+		}
+		out, _, err := re.appendRows(nil, 0, rows, 1<<30)
+		if err != nil {
+			t.Fatalf("rowEncoder reference: %v", err)
+		}
+		return out
+	}()
+	if !bytes.Equal(uctWire, wantWire) {
+		t.Fatalf("DataRow mismatch between UCT1 (%d B) and reference (%d B)", len(uctWire), len(wantWire))
 	}
-	if !bytes.Equal(uctWire, csbWire) {
-		t.Fatalf("DataRow mismatch between UCT1 (%d B) and legacy CSB2 (%d B)", len(uctWire), len(csbWire))
+
+	// Legacy CSB2 frame must fail closed.
+	if _, err := cw.AppendColumnarFrame(nil, []byte("CSB21234567890"), spec, cols, formats, &uctSc); err == nil {
+		t.Fatal("expected legacy CSB2 frame to be rejected")
 	}
 
 	// Warm 0.00 allocs/run gate.
 	dst := make([]byte, 0, len(uctWire)+128)
 	if a := testing.AllocsPerRun(200, func() {
 		var err error
-		dst, _, err = cw.AppendColumnarFrame(dst[:0], uctFrame, spec, cols, formats, &uctSc, csbDec)
+		dst, err = cw.AppendColumnarFrame(dst[:0], uctFrame, spec, cols, formats, &uctSc)
 		if err != nil {
 			t.Fatalf("AppendColumnarFrame(UCT1): %v", err)
 		}
