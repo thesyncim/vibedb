@@ -514,14 +514,14 @@ func (s *postgresSession) graphBinding(ctx context.Context) *query.GraphBinding 
 	return &query.GraphBinding{Reader: s.graph, Context: ctx}
 }
 
-func (s *postgresSession) execOptions(ctx context.Context, withLimits bool) query.ExecOptions {
+func (s *postgresSession) execOptions(withLimits bool, graph *query.GraphBinding) query.ExecOptions {
 	opts := query.ExecOptions{
 		Clock:             s.clock.current,
 		Cancel:            s.flag,
 		Memory:            s.statementMemory(),
 		IntermediateBytes: s.intermediate,
 		SpillBytes:        s.tempFileLimit,
-		Graph:             s.graphBinding(ctx),
+		Graph:             graph,
 		Sequences:         s.sequenceSession(),
 		Extensions:        s.queryExtensions(),
 	}
@@ -642,7 +642,7 @@ func (s *postgresSession) queryVirtualCatalogInto(ctx context.Context, p *postgr
 		return rows.SetMaterialized(query.NewTextCursor("QUERY PLAN", plan), nil)
 	}
 	started := time.Now()
-	opts := s.execOptions(ctx, true)
+	opts := s.execOptions(true, s.graphBinding(ctx))
 	opts.CatalogFuncs = catalogFuncs
 	exec := &query.Exec{Options: opts}
 	cursor, runErr := p.compiled.RunInto(exec, query.FromDatabase(virtualDB.Snapshot(), driving), args)
@@ -691,13 +691,12 @@ func (s *postgresSession) queryLocalInto(ctx context.Context, p *postgresStateme
 			s.scalarExec = new(query.Exec)
 		}
 		exec := s.scalarExec
-		opts := s.execOptions(ctx, true)
-		opts.Graph = nil
+		var graph *query.GraphBinding
 		if s.graph != nil || s.liveGraphs != nil {
 			s.scalarGraph = query.GraphBinding{Reader: s.graph, Context: ctx, Catalog: s.liveGraphs}
-			opts.Graph = &s.scalarGraph
+			graph = &s.scalarGraph
 		}
-		exec.Options = opts
+		exec.Options = s.execOptions(true, graph)
 		defer func() { exec.Options = query.ExecOptions{}; s.scalarGraph = query.GraphBinding{} }()
 		cursor, err := p.runScalar(ctx, exec, args)
 		if err != nil {
@@ -706,10 +705,13 @@ func (s *postgresSession) queryLocalInto(ctx context.Context, p *postgresStateme
 		return rows.SetMaterialized(cursor, nil)
 	}
 	started := time.Now()
-	opts := s.execOptions(ctx, true)
+	var graph *query.GraphBinding
 	if s.liveGraphs != nil {
-		opts.Graph = &query.GraphBinding{Reader: s.graph, Catalog: s.liveGraphs, Context: ctx}
+		graph = &query.GraphBinding{Reader: s.graph, Catalog: s.liveGraphs, Context: ctx}
+	} else {
+		graph = s.graphBinding(ctx)
 	}
+	opts := s.execOptions(true, graph)
 	exec := &query.Exec{Options: opts}
 	cursor, err := p.runScalar(ctx, exec, args)
 	if err != nil {
@@ -753,7 +755,7 @@ func (s *postgresSession) queryDistributedTxInto(ctx context.Context, p *postgre
 		dtx.SetLockTimeout(s.lockTimeout)
 		ephemeral = true
 	}
-	execOpts := s.execOptions(ctx, true)
+	execOpts := s.execOptions(true, s.graphBinding(ctx))
 	if p.explain && p.analyze {
 		analyzed, execStats, pointLookup, queryErr := dtx.ExplainAnalyzePrepared(ctx, p.compiled, p.tree, args, execOpts)
 		if ephemeral {
@@ -1079,7 +1081,7 @@ func (s *postgresSession) streamAfterBound(ctx context.Context, p *postgresState
 		return false, nil
 	}
 	dtx.SetLockTimeout(s.lockTimeout)
-	stream, err := p.newRowStream(ctx, dtx, true, args, s.execOptions(ctx, false))
+	stream, err := p.newRowStream(ctx, dtx, true, args, s.execOptions(false, s.graphBinding(ctx)))
 	if err == nil {
 		err = rows.SetStream(stream)
 		if err != nil {
