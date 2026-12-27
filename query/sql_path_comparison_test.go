@@ -378,8 +378,9 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// catalog providers and cleared on return.
 		// 1160 before replicated apply replays an entry's times: Clock gains
 		// the submission instant (+8B); the replay flag fits bool padding.
-		if got := unsafe.Sizeof(statementScalar{}); got != 1168 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1168", got)
+		// 1144 after tin.TextScratch dropped unused slots []uint32 (-24B).
+		if got := unsafe.Sizeof(statementScalar{}); got != 1144 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 1144", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 72 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 72", got)
@@ -402,8 +403,9 @@ func TestSQLPathComparisonColdScalarLayoutGate(t *testing.T) {
 		// 386 (+16B, measured with the compiler's linux/386 sizes).
 		// 604 before replicated apply replays an entry's times: the
 		// submission instant (+8B) and the replay flag (+4B with padding).
-		if got := unsafe.Sizeof(statementScalar{}); got != 616 {
-			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 616", got)
+		// 604 after tin.TextScratch dropped unused slots []uint32 (-12B).
+		if got := unsafe.Sizeof(statementScalar{}); got != 604 {
+			t.Fatalf("unsafe.Sizeof(statementScalar{}) = %d, want 604", got)
 		}
 		if got := unsafe.Sizeof(statementScalarPredicate{}); got != 44 {
 			t.Fatalf("unsafe.Sizeof(statementScalarPredicate{}) = %d, want unchanged 44", got)

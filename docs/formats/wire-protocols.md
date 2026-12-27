@@ -7,9 +7,9 @@ every supported wire mode: the PostgreSQL v3 frontend/backend protocol
 (including TLS, SCRAM-SHA-256, simple and extended query state machines,
 pipelining, cancellation, and error/notice fields), `PGCOPY` binary and text/CSV
 `COPY` framing, the compact `VDB1` binary wire protocol, direct
-columnar-to-`DataRow` writers (`CWPT`, `CSBA`, `CSB2`, `VRS1`, `UCT1`,
-`LateMatDataRowWriter`), the optional `_vibedb_wire` negotiated extensions
-(`VBPW`, `VZW1`, and standalone `VWF1`), and a concise summary of the native
+columnar-to-`DataRow` writers (`CWPT`, `CSBA`, `CSB2`, `VRS1`), the optional
+`_vibedb_wire` negotiated extension (`pgv3` pipeline) and standalone `VWF1`
+frame, and a concise summary of the native
 `VD` SQL TCP wire protocol (version 1). For protocol selection guidance, see
 [Choose a protocol](../reference/protocols.md). For the full native `VD`
 specification, see [Native SQL wire format](../reference/native-wire.md). For
@@ -33,10 +33,6 @@ frame's endianness.
 | `VRS1` direct PGv3 writer | In-memory `VRS1` stripe -> PGv3 `'D'` | Big-endian output | **Live-wired** via `BackendDirectPGv3Writer` (`*postgresStatement` in `gateway/pgwire_direct.go`) |
 | `ColwireDataRowWriter` | Internal `colwire.Decoder` -> PGv3 `'D'` | Big-endian output | **Live-wired** in `pgwire/row_encoder.go` and `pgwire/backend.go` |
 | `BlitBinaryDataRowsInto` | Columnar stripes -> PGv3 `'D'` | Big-endian output | Helper in `pgwire/binary_blit.go`; called by `pgwire/pipeline_batch.go` and `pgwire/row_encoder.go` |
-| `UCT1` wire writer | `"UCT1"` (`0x55 0x43 0x54 0x31`) | Little-endian | **Library/test only** — no callers of `EncodeUCT1BatchInto` or `AppendColumnarFrame` outside `pgwire/` and `internal/colwire/` tests |
-| `LateMatDataRowWriter` | `durable.Table.ExecuteLateMat` -> PGv3 `'D'` | Big-endian output | **Library/test only** — no callers outside `pgwire/latemat_direct_test.go` |
-| `_vibedb_wire=vbp` (`VBPW`) | `"VBPW"` (`0x56 0x42 0x50 0x57`) | Little-endian | **Hook only — no external production registration** (`VBPExec`, `VBPExecFactory`, and `ServeSOTAWireConn` have zero callers in `cmd/` or `gateway/`) |
-| `_vibedb_wire=vzw1` (`VZW1`) | `"VZW1"` (`0x56 0x5a 0x57 0x31`) | Little-endian | **Hook only — no external production registration** (`VZW1Handler` has zero callers in `cmd/` or `gateway/`) |
 | `VWF1` unified wire frame | `"VWF1"` (`0x56 0x57 0x46 0x31`) | Little-endian | **Library/test only** — zero non-test callers import `internal/wire` |
 | Native SQL TCP wire v1 (`VD`) | `"VD\x01"` (`0x56 0x44 0x01`) | Little-endian (`CancelJob` u64 BE) | **Live-wired** via `ServeRemote` in `remote_wire.go` (see [native-wire.md](../reference/native-wire.md)) |
 
@@ -50,7 +46,7 @@ frame's endianness.
 - [4.4 `PGCOPY`: Binary and Text/CSV `COPY` Framing](#44-pgcopy-binary-and-textcsv-copy-framing)
 - [4.5 `VDB1`: Compact Native Binary Wire Protocol](#45-vdb1-compact-native-binary-wire-protocol)
 - [4.6 Direct Columnar-to-`DataRow` Wire Writers](#46-direct-columnar-to-datarow-wire-writers)
-- [4.7 Optional Negotiated Extensions (`_vibedb_wire`: `VBPW`, `VZW1`, and `VWF1`)](#47-optional-negotiated-extensions-_vibedb_wire-vbpw-vzw1-and-vwf1)
+- [4.7 Optional Wire Extensions (`_vibedb_wire` Pipeline and `VWF1`)](#47-optional-wire-extensions-_vibedb_wire-pipeline-and-vwf1)
 - [4.8 Native SQL TCP Wire v1 (`VD`)](#48-native-sql-tcp-wire-v1-vd)
 - [4.9 Hard Limits, Memory Budgets, and Failure Modes](#49-hard-limits-memory-budgets-and-failure-modes)
 - [4.10 Source Map](#410-source-map)
@@ -146,8 +142,6 @@ enforces valid UTF-8 on every name and value (`22021` on invalid UTF-8):
   `FATAL` `0A000`.
 - `_vibedb_wire` (`SOTAWireParam`):
   - `""` or `"pgv3"` (`SOTAWirePGv3`): removes `_vibedb_wire` and stays on standard PostgreSQL v3.
-  - `"vbp"` (`SOTAWireVBP`): requires `Options.VBPExec != nil || Options.VBPExecFactory != nil`, else `FATAL` `0A000`.
-  - `"vzw1"` (`SOTAWireVZW1`): requires `Options.VZW1Handler != nil`, else `FATAL` `0A000`.
   - Any other value: `FATAL` `0A000`.
 - All other parameters go through `resolveSettable` (same policy as `SET`);
   unrecognized or invalid parameters fail startup fatally.
@@ -198,8 +192,7 @@ Client                                      Server (SCRAM-SHA-256)
 `reportParameters` always emits `server_version = "16.0"`,
 `server_version_num = "160000"`, `server_encoding = "UTF8"`,
 `integer_datetimes = "on"`, `is_superuser = "off"`, `session_authorization`,
-optional `_vibedb_wire` (when `"vbp"` or `"vzw1"`), and every reportable
-parameter from `parameters`.
+and every reportable parameter from `parameters`.
 
 ### Standalone `_vibedb_wire` entry point (`ServeSOTAWireConn`)
 
@@ -208,7 +201,7 @@ listener entry point (`ServeSOTAWireConn`) that skips catalog session setup and
 `SCRAM`. It accepts `8 <= pktLen <= 65536` (`sotaWireMaxStartupBytes`), replies
 `'N'` to `SSLRequest`/`GSSENCRequest`, runs optional `cfg.StartupParams`,
 emits `AuthenticationOk` + `ParameterStatus("_vibedb_wire", ackVal)` +
-`ReadyForQuery('I')`, and enters `HandlePipelinedOrVBP`. Note that
+`ReadyForQuery('I')`, and enters `servePGv3PipelineLoop`. Note that
 `ServeSOTAWireConn` has **no callers outside `pgwire/` tests**.
 
 ---
@@ -745,160 +738,24 @@ stripe layout itself, see [Storage leaves](storage-leaves.md).
   `rowEncoder` on `errDirectNeedFallback` (e.g. escaped JSON strings under text
   OID).
 
-### `UCT1` and `LateMatDataRowWriter` (**library/test only**)
-
-- **`UCT1`** ([`internal/colwire/uct1_frame.go`](../../internal/colwire/uct1_frame.go),
-  `ColwireDataRowWriter.AppendColumnarFrame`): Wraps `internal/codec`
-  `UnifiedTableMagic` (`"UCT1"`, racing `CTR1`, `XCR1`, and raw). Rejects null
-  columns (`ErrUCT1WireCorrupt`). No callers exist outside `pgwire/` and
-  `internal/colwire/` tests.
-- **`LateMatDataRowWriter`** ([`pgwire/latemat_direct.go`](../../pgwire/latemat_direct.go)):
-  Encodes rows from `durable.Table.ExecuteLateMat` directly into PGv3 `DataRow`
-  frames (including a fast path for `inet` OID `869`). No callers exist outside
-  `pgwire/latemat_direct_test.go`.
-
 ---
 
-## 4.7 Optional Negotiated Extensions (`_vibedb_wire`: `VBPW`, `VZW1`, and `VWF1`)
+## 4.7 Optional Wire Extensions (`_vibedb_wire` Pipeline and `VWF1`)
 
 > [!NOTE]
-> **Production registration status:** Although `pgwire.Server` parses
-> `_vibedb_wire=vbp` and `_vibedb_wire=vzw1` when the corresponding `Options`
-> hooks are configured, **no external production caller** in `cmd/` or
-> `gateway/` registers `VBPExec`, `VBPExecFactory`, `VZW1Handler`, or calls
-> `ServeSOTAWireConn`. Likewise, **zero non-test Go files** import
+> **Production registration status:** `ServeSOTAWireConn` has no callers
+> outside `pgwire/` tests, and **zero non-test Go files** import
 > `internal/wire` (`VWF1`). These formats are documented from live library
 > source and unit tests.
 
 ### Stream loop framing (`pgwire/session_wire.go`)
 
-After `serveSOTAWireUpgrade` verifies `s.r.br.Buffered() == 0` (else
-`ErrSOTAWireProtocol`):
+After startup confirms `_vibedb_wire` is empty or `"pgv3"`:
 
-- **`SOTAWireModeVBP` (`serveVBPLoop`):** Each `VBPW` frame is prefixed with a
-  **4-byte little-endian `frameLen`** (excluding the prefix). `frameLen == 0`
-  closes cleanly; otherwise `12 <= frameLen <= maxFrame` (default `16 MiB`, else
-  `ErrSOTAWireFrameLimit`). When `RequireCRC32C` is true, `frame[5]&VBPFlagCRC32C`
-  must be set (else `ErrSOTAWireCRCRequired`). Stateful frames lazily allocate
-  separate `reqSess` and `respSess` `VBPSession` instances.
 - **`SOTAWireModePGv3` (`servePGv3PipelineLoop`):** Buffers PGv3 frames up to
   `maxFrame` (default `16 MiB`), waits for `Sync` (`'S'`), `Flush` (`'H'`), or
   `Terminate` (`'X'`, len 4), executes via `ExecutePipelinedBatchInto`, and
   writes the batch reply in one syscall.
-- **`SOTAWireModeVZW1`:** Hands `conn`, `SessionIdentity`, `VZW1Budget`
-  (defaulting to `NewWireMemBudget(64<<20, 64<<10)`), and `VZW1Dicts`
-  (defaulting to `NewVZW1SharedDictCache()`) to `Options.VZW1Handler`.
-
-### `VBPW`: Binary batch pipeline (`pgwire/vbp_*.go`)
-
-All fixed-width multi-byte integers are **little-endian**. Variable integers
-are unsigned LEB128 (`binary.AppendUvarint` / `binary.Uvarint`).
-
-#### Frame layout
-
-| Offset | Bytes | Type | Meaning |
-| ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"VBPW"` (`0x56 0x42 0x50 0x57`) |
-| 4 | 1 | `uint8` | Version, must equal `1` |
-| 5 | 1 | `uint8` | Flags (`VBPFlag*`) |
-| 6 | 2 | `uint16` | `colCount` (`0..256` = `vbpMaxCols`) |
-| 8 | 2 | `uint16` | `epoch` (pre-frame rolling 16-bit digest; initial `vbpInitEpoch = 0xA55A`) |
-| 10 | 2 | `uint16` | `queryCount` (`0..65535` = `vbpMaxQueries`) |
-| 12 | 0 or 4 | `uint32` | Optional `stmtID`, iff `VBPFlagHasStmtID` (`0x80`) |
-| 12/16 | var | bytes | Request or response body |
-| `end-4` | 0 or 4 | `uint32` | Optional Castagnoli CRC32C over `[0, end-4)`, iff `VBPFlagCRC32C` (`0x01`) |
-
-#### Header flags
-
-| Bit | Constant | Mask | Meaning |
-| ---: | --- | :---: | --- |
-| 0 | `VBPFlagCRC32C` | `0x01` | Trailing 4-byte LE CRC32C over header + optional `stmtID` + body |
-| 1 | `VBPFlagAllOK` | `0x02` | Zero per-query errors; error section omitted |
-| 2 | `VBPFlagAll1Row` | `0x04` | Every non-error query returned 1 row; row-count vector omitted |
-| 3 | `VBPFlagAll0Row` | `0x08` | Every non-error query returned 0 rows; row-count vector omitted |
-| 4 | `VBPFlagIsResp` | `0x10` | `0` = request, `1` = response |
-| 5 | `VBPFlagStateless` | `0x20` | No `VBPSession` state; invalid combined with `VBPFlagReset` |
-| 6 | `VBPFlagReset` | `0x40` | Resets `VBPSession` to initial state; `epoch` must equal `0xA55A` |
-| 7 | `VBPFlagHasStmtID` | `0x80` | 4-byte LE `stmtID` follows offset 12 |
-
-#### Body and column framing
-
-- **Request body:** `colCount` columns, each with `total = queryCount` values.
-- **Response body:**
-  1. If `VBPFlagAllOK == 0`: `errCount` (uvarint, `1..queryCount`), then
-     `errCount` sparse records sorted strictly by `QueryIndex`:
-     `idxDelta` (uvarint; `idx = prevNext + idxDelta`, `prevNext = idx + 1`),
-     `codeLen` (uvarint) + `code`, `msgLen` (uvarint) + `msg` (each `<= 4096` B).
-  2. If neither `VBPFlagAll0Row` nor `VBPFlagAll1Row` is set:
-     `okCount = queryCount - errCount` row counts via `encodeVBPStatelessU64`.
-  3. `colCount` columns, each with `total = totalRows` values (`totalRows <= 1<<20`
-     and `colCount * totalRows <= 1<<20`).
-
-Each column starts with `VBPColKind` (`1` = `int64`, `2` = `uint64`, `3` = `bytes`)
-and `nullFlag` (`0` = no nulls, `1` = LSB-first `ceil(total/8)`-byte bitmap with
-zero tail bits). If `nonNull == 0`, no tag or payload follows; otherwise a 1-byte
-encoding tag precedes the body:
-
-| Tag | Constant | Kind / Mode | Body After Tag |
-| :---: | --- | --- | --- |
-| `0x00` | `vbpEncIntSameAnchor` | Int / Stateful | Empty; repeats `anchor.intVal` |
-| `0x01` | `vbpEncIntAnchorConstStep` | Int / Stateful | Empty; `cur = anchor.intVal`, `cur += anchor.intStep` |
-| `0x02` | `vbpEncIntAnchorFOR` | Int / Stateful | `zzMin` (uvarint zigzag), `bw` (u8), packed `nonNull` deltas |
-| `0x03` | `vbpEncIntConst` | Int / Both | `value` (uvarint) |
-| `0x04` | `vbpEncIntFOR` | Int / Both | `minVal` (uvarint), `bw` (u8), packed `nonNull` deltas |
-| `0x05` | `vbpEncIntDelta` | Int / Both | `first` (u64 LE), `baseStep` (u64 LE), `bw` (u8), packed `nonNull-1` step deltas |
-| `0x06` | `vbpEncIntRaw64` | Int / Both | `nonNull` × `uint64` LE |
-| `0x10` | `vbpEncBytesSameAnchor` | Bytes / Stateful | Empty; repeats column's anchored bytes |
-| `0x11` | `vbpEncBytesRingConst` | Bytes / Stateful | `ringID` (uvarint, `< 1024`) |
-| `0x12` | `vbpEncBytesRingPalette` | Bytes / Stateful | `palCount` (uvarint, `1..256`), `palCount` `ringID` uvarints, `codeBW` (u8), packed indices |
-| `0x13` | `vbpEncBytesRingMix` | Bytes / Stateful | `missBitmap` (`ceil(nonNull/8)` B), `missCount` uvarint-len miss values (each `<= 4096` B), `hitBW` (u8), packed ring slot IDs |
-| `0x14` | `vbpEncBytesConst` | Bytes / Stateless | `len` (uvarint) + bytes |
-| `0x15` | `vbpEncBytesDict` | Bytes / Stateless | `dictCount` (uvarint, `1..256`), entries, `codeBW` (u8), packed indices |
-| `0x16` | `vbpEncBytesRLE` | Bytes / Stateless | `runs` (uvarint), `runs` × `(runLenMinus1, len, bytes)` |
-| `0x17` | `vbpEncBytesRaw` | Bytes / Both | `nonNull` uvarint-length-prefixed byte slices |
-
-**Atomic stateful commit:** `VBPSession` keeps a 1,024-slot FIFO ring
-(`vbpRingCap = 1024`), 2,048-slot hash table (`vbpHashCap = 2048`), 128 KiB
-byte arena (`vbpArenaCap = 128 KiB`), and 256-byte inline per-column anchor
-fallbacks (`vbpAnchorSlotBytes = 256`). Ring insertions and anchor updates are
-staged in `VBPScratch` and committed in `commitVBPSession` **only** after
-CRC32C, epoch (`vbpMixEpoch` / `vbpMixAnchorEpoch`), bounds, and trailing-byte
-checks all succeed. Epoch mismatch, missing session, or evicted slot references
-return `ErrVBPDesync`.
-
-### `VZW1`: Passthrough tunnel (`pgwire/vzw1_edge_tunnel.go`)
-
-All multi-byte integers are **little-endian**. `vzw1HdrLen = 32`,
-`vzw1DirLen = 12`, `vzw1MaxCols = 4096`, `vzw1MaxFramePayload = 16 MiB`.
-
-| Offset | Bytes | Type | Meaning |
-| ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"VZW1"` (`0x56 0x5a 0x57 0x31`) |
-| 4 | 1 | `uint8` | Version, must equal `1` |
-| 5 | 1 | `uint8` | `VZW1FrameType`: `1` `DataPassthrough`, `2` `DictInstall`, `3` `PGWireRaw`, `4` `EndOfStream` |
-| 6 | 2 | `uint16` | `colCount` (`0..4096`; `0` for simple frames) |
-| 8 | 4 | `uint32` | `rows` (`0` for simple frames) |
-| 12 | 4 | `uint32` | `seq` (strictly monotonic per direction starting at `1` in `VZW1EdgeProxy`) |
-| 16 | 4 | `uint32` | `payloadLen` (`<= 16 MiB`) |
-| 20 | 4 | `uint32` | `headerCRC`: Castagnoli CRC32C over `[0, 20)` |
-| 24 | 8 | `uint64` | `dictID` (shared `storeio.VPKTableDict` ID; `0` when unused) |
-| 32 | `payloadLen` | bytes | Payload (for `DataPassthrough`: `colCount × 12 B` directory + raw chunks) |
-| `32+payloadLen` | 4 | `uint32` | `bodyCRC`: Castagnoli CRC32C over `[0, 32+payloadLen)` |
-
-Each 12-byte chunk directory entry is `kind(u8)`, `encoding(u8)`,
-`bitWidth(u8)`, `flags(u8)`, `dataLen(u32 LE)`, `nonNull(u32 LE)`.
-`VZW1ChunkKind` values: `1` `Int64`, `2` `Float64`, `3` `Bool`, `4` `String`,
-`5` `VPC2`, `6` `VPK2Raw`. In `VZW1EdgeProxy.decodeVZW1PassthroughToPGDataRows`,
-any chunk kind other than `Int64`, `Float64`, or `String` fails with
-`ErrVZW1Corrupt`.
-
-Memory safety: `ReadVZW1FrameInto` verifies magic, version, `headerCRC`, and
-`payloadLen <= 16 MiB` before reserving buffer growth against `VZW1ConnBudget`
-(enforcing `DefaultMaxConnMemBytes = 64 KiB` per connection and the lock-free
-global `WireMemBudget` ceiling, returning `ErrVZW1BudgetExceeded` on breach).
-`VZW1SharedDictCache` validates installed dictionaries via
-`storeio.UnmarshalVPKTableDict` (0 B/conn). Missing referenced `dictID` returns
-`ErrVZW1DictMissing`; sequence mismatch returns `ErrVZW1Sequence`.
 
 ### `VWF1`: Unified columnar wire frame (`internal/wire/frame.go`)
 
@@ -959,7 +816,7 @@ error status codes (`1..26`, `255`), see
 | --- | --- | --- | --- |
 | `maxStartupPacket` | `10,000` B | `pgwire.Server` startup | Connection closed / `08P01` |
 | `sotaWireMaxStartupBytes` | `65,536` B | `ServeSOTAWireConn` startup | `ErrSOTAWireFrameLimit` |
-| `maxMessageBody` | `16 MiB` | PGv3, `VBPW`, `VZW1`, `VD` frames | `08P01` / `ErrSOTAWireFrameLimit` / `ErrVZW1Corrupt` / `ErrRemoteLimit` |
+| `maxMessageBody` | `16 MiB` | PGv3 and `VD` frames | `08P01` / `ErrSOTAWireFrameLimit` / `ErrRemoteLimit` |
 | `retainedBuffer` | `64 KiB` | Per-session PGv3 read/write buffer cap | Oversized buffer released after message/flush |
 | `maxIdentifier` | `256` B | Statement/portal names (`VDB1` user/db too) | `08P01` / `ErrBinaryWireProtocol` |
 | `maxStatements` / `maxPortals` | `1,024` | Per-session PGv3 object tables | `54000` |
@@ -971,9 +828,6 @@ error status codes (`1..26`, `255`), see
 | `SessionWorstCaseBytes` | `80 MiB` | `5 × 16 MiB` (body + prepared + bind + portal + `DataRow`) | Reported by node memory plan |
 | `maxErrorFieldBytes` | `4 KiB` | `ErrorResponse` diagnostic strings | UTF-8-safe truncation with `"..."` |
 | `maxProtocolErrorTreeNodes` | `1,024` | `pgError` unwrap cycle check | `XX000` (`invalidErrorTree`) |
-| `DefaultMaxConnMemBytes` | `64 KiB` | Per-connection `VZW1ConnBudget` cap | `ErrVZW1BudgetExceeded` |
-| `vbpMaxCols` / `vbpMaxQueries` / `vbpMaxTotalValues` | `256` / `65,535` / `1<<20` | `VBPW` batch dimensions | `ErrVBPLimit` |
-| `vbpRingCap` / `vbpArenaCap` / `vbpMaxDictVal` | `1,024` / `128 KiB` / `4,096` B | `VBPSession` ring dictionary | FIFO eviction; `ErrVBPDesync` on stale ref |
 | `pipeDMLMaxBatch` / `DirectInsertMaxParams` | `16` / `8` | `VDB1` inline DML batching | Falls back to single execution / error |
 | `directPipelineDepth` | `16` | PGv3 in-flight async autocommit writes | Bounds concurrency to pool lane count |
 | `maxRemoteCells` | `1<<20` | Native `VD` query reply cells | `ErrRemoteLimit` |
@@ -999,10 +853,7 @@ error status codes (`1..26`, `255`), see
 | `CWPT` passthrough & pushdown framing | [`internal/colwire/passthrough.go`](../../internal/colwire/passthrough.go) (`PassthroughDecoder`, `AppendPassthroughBatch`), [`internal/colwire/passthrough_pushdown.go`](../../internal/colwire/passthrough_pushdown.go), [`pgwire/cwpt_direct.go`](../../pgwire/cwpt_direct.go) (`CWPTDataRowWriter`), [`pgwire/backend.go`](../../pgwire/backend.go) (`BackendRows.SetCWPTStream`), [`gateway/pgwire_query.go`](../../gateway/pgwire_query.go) |
 | `CSBA`, `CSB2`, `CSD1`, `CSW1` | [`pgwire/csba.go`](../../pgwire/csba.go) (`IsCSBA`, `ParseCSBAFrame`, `csbaStreamState`), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go) (`CSB2DataRowWriter`), [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`), [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`) |
 | `VRS1` direct PGv3 writer | [`pgwire/vrs1_direct.go`](../../pgwire/vrs1_direct.go) (`tryExecuteDirectPGv3`), [`gateway/pgwire_direct.go`](../../gateway/pgwire_direct.go) (`*postgresStatement`) |
-| Binary stripe blit & `ColwireDataRowWriter` | [`pgwire/binary_blit.go`](../../pgwire/binary_blit.go) (`BlitBinaryDataRowsInto`), [`pgwire/colwire_direct.go`](../../pgwire/colwire_direct.go) (`ColwireDataRowWriter`, `AppendColumnarFrame`) |
-| `UCT1` & `LateMatDataRowWriter` (library/test only) | [`internal/colwire/uct1_frame.go`](../../internal/colwire/uct1_frame.go) (`EncodeUCT1BatchInto`, `DecodeUCT1BatchInto`), [`pgwire/latemat_direct.go`](../../pgwire/latemat_direct.go) (`LateMatDataRowWriter`) |
-| Standalone `_vibedb_wire` loops | [`pgwire/session_wire.go`](../../pgwire/session_wire.go) (`ServeSOTAWireConn`, `HandlePipelinedOrVBP`, `serveVBPLoop`, `servePGv3PipelineLoop`) |
-| `VBPW` codec, ring dictionary, and client | [`pgwire/vbp_wire.go`](../../pgwire/vbp_wire.go) (`EncodeVBPRequestInto`, `DecodeVBPRequestViewInto`, `EncodeVBPResponseInto`, `DecodeVBPResponseViewInto`, `ExecuteVBPBatchInto`), [`pgwire/vbp_session.go`](../../pgwire/vbp_session.go) (`VBPSession`, `VBPScratch`, `commitVBPSession`), [`pgwire/vbp_client.go`](../../pgwire/vbp_client.go) (`VBPClient`, `DialVBP`) |
-| `VZW1` tunnel, memory budget, and edge proxy | [`pgwire/vzw1_edge_tunnel.go`](../../pgwire/vzw1_edge_tunnel.go) (`WireMemBudget`, `VZW1ConnBudget`, `VZW1SharedDictCache`, `EncodeVZW1PassthroughInto`, `OpenVZW1FrameInto`, `ReadVZW1FrameInto`, `VZW1EdgeProxy`) |
+| Binary stripe blit & `ColwireDataRowWriter` | [`pgwire/binary_blit.go`](../../pgwire/binary_blit.go) (`BlitBinaryDataRowsInto`), [`pgwire/colwire_direct.go`](../../pgwire/colwire_direct.go) (`ColwireDataRowWriter`) |
+| Standalone `_vibedb_wire` pipeline loop | [`pgwire/session_wire.go`](../../pgwire/session_wire.go) (`ServeSOTAWireConn`, `servePGv3PipelineLoop`) |
 | `VWF1` unified wire frame (library/test only) | [`internal/wire/frame.go`](../../internal/wire/frame.go) (`EncodeFrameInto`, `DecodeFrameInto`), [`internal/wire/pgv3_transcode.go`](../../internal/wire/pgv3_transcode.go) (`TranscodeToPGv3DataRowsInto`) |
 | Native SQL TCP wire v1 (`VD`) | [`remote_wire.go`](../../remote_wire.go) (`packet`, `remoteErrors`), [`remote.go`](../../remote.go), [`docs/reference/native-wire.md`](../reference/native-wire.md) |

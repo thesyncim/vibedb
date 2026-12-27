@@ -210,7 +210,7 @@ canonical JSON payload. The payload can occupy up to 1 MiB. An
 
 Binary format specifications:
 
-- [Wire protocols, binary COPY, and transport negotiation](../formats/wire-protocols.md) — `VBPW`, `VZW1`, `VTR1`, `PGCOPY`, and `_vibedb_wire` handshake.
+- [Wire protocols, binary COPY, and transport negotiation](../formats/wire-protocols.md) — PGv3, `VDB1`, `VWF1`, `PGCOPY`, and `_vibedb_wire` handshake.
 - [Distributed exchange and replication binary formats](../formats/distributed-and-replication.md) — `VCR1`, `VZT1`, and `XCB2`.
 
 | If you are checking | Read |

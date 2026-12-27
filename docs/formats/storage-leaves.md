@@ -69,12 +69,9 @@ standalone packages.
 | `VS` | `0x5356` (2 B) | Structural string/value column (incl. FSST, ALP, VRT1) | **Live** — embedded in `VCS1`, `VRS1` |
 | `VTD1` | `0x31445456` | Shared table template + FSST dict | **Live** — referenced by `VCS1` leaves |
 | `VFD1` / `VFC1` | `0x31444656` / `0x31434656` | Shared-`TableDict` FSST column | **Live** — embedded in `VCS1` leaves |
-| `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal | **Live** — embedded in `VS`, `VRS1`, `VPC2`, `VPK1` |
-| `VRA1` | `0x31415256` | 8-way interleaved rANS byte codec | **Live** — embedded in `VPC2`, `CTR1`, `XCR1` |
-| `VPC2` | `0x32435056` | Per-column codec cascade frame | **Live** — `VPK1` decode/encode & `pgwire` edge tunnel (`vzw1_edge_tunnel.go`) |
-| `BWV1` | `0x31565742` | MSB-first ByteSlice integer banks | **Live (optional/codec)** — `internal/storeio`, embedded in `VPK1` |
-| `VPK1` / `VPTD` | `0x314b5056` / `0x44545056` | Binary relational leaf / shared FSST dict | **Not wired into `store/durable` pages** — used by `bench/olapbench/clickbench_tpch.go`, `internal/parquet/parquet.go`, and `pgwire/vzw1_edge_tunnel.go` |
-| `VPT2` | `0x32545056` | Multi-leaf `VPK1` + `VLI2` container | **Not wired into `store/durable` pages** — used by `bench/olapbench/clickbench_tpch.go` and `internal/parquet/parquet.go` |
+| `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal | **Live** — embedded in `VS`, `VRS1` |
+| `VRA1` | `0x31415256` | 8-way interleaved rANS byte codec | **Live** — embedded in `CTR1`, `XCR1` |
+| `BWV1` | `0x31565742` | MSB-first ByteSlice integer banks | **Live (optional/codec)** — `internal/storeio` |
 | `UCT1` | `0x31544355` | MDL-racing container (`CTR1`/`XCR1`/Raw) | **Live** — `PAX1`, `internal/colwire`, `internal/replicatedstate`, `shardservice`, `sql/driver/memory_fast_exec.go` |
 | `CTR1` | `0x31525443` | Unified MDL columnar tree frame | **Live** — backend inside `UCT1` (`internal/codec`) |
 | `XCR1` | `0x31524358` | FD-quotient + conditional `VRA1` codec | **Live** — backend inside `UCT1` (`internal/codec`) |
@@ -99,7 +96,7 @@ standalone packages.
 > separate 24-byte-header BitWeaving/V vertical layout that previously shared
 > the `BWV1` tag. Only the 32-byte-header `BWV1` ByteSlice layout remains.
 
-Four ASCII tags are intentionally reused across distinct container contexts;
+Three ASCII tags are intentionally reused across distinct container contexts;
 readers always dispatch from the enclosing file, page kind, or decoder API
 rather than probing magic bytes:
 
@@ -107,7 +104,6 @@ rather than probing magic bytes:
 | --- | --- | --- |
 | `VCS1` | Compact primary document leaf inside `PagePrimaryLeaf` (`compact_primary_stripe.go`) | Column statistics block inside `VSB1` section 4 (`vcs1_stats.go`) |
 | `VFD1` | Shared-`TableDict` FSST string column inside a `VCS1` leaf (`table_dict.go`) | Functional-dependency dictionary fold inside `TVC1` (`vcc1_correlation.go`) |
-| `VPC2` | Per-column codec cascade frame (`cascade_frame_codec.go`) | Local publisher checkpoint file (see [WAL and durability](wal-and-durability.md)) |
 | `VSP1` | Split image archive (`image_archive.go`) | Out-of-core query spill block (`query/out_of_core_exec.go`) |
 
 ---
@@ -538,54 +534,6 @@ SIMD scan kernels reside in `bwv1_byteslice_simd_amd64.go` and
 | 10 | var | `byte[]` | Mode payload (`ransProbBits = 12`, `ransScale = 4096`, `ransL = 65536`, `ransLanes = 8`) |
 | `len-4` | 4 | `u32` | Castagnoli CRC32C over `[0, len-4)` |
 
-### `VPC2` per-column codec cascade frame (`internal/storeio/cascade_frame_*.go`)
-
-Selects the winning inner codec from an O(1) stratified sample (`8 * 8 = 64`
-rows) and optionally applies the strictly smallest outer wrapper among raw,
-LZ4 (`>= 10%` smaller required), or `VRA1` rANS when `rawBodyLen >= 64`.
-
-| Offset | Length | Type | Field / constraint |
-| ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"VPC2"` (`0x32435056`) |
-| 4 | 1 | `u8` | Version `1` |
-| 5 | 1 | `u8` | `colKind`: `0=Int64`, `1=Float64`, `2=Bytes` |
-| 6 | 1 | `u8` | `codec` (`CascadeCodec` enum below) |
-| 7 | 1 | `u8` | `flags`: bit `0` (`vpc2FlagLZ4 = 1`), bit `1` (`vpc2FlagRANS = 2`); mutually exclusive; bits `2..7` must be `0` |
-| 8 | 4 | `u32` | `rowCount` (`<= vpc2MaxRows = 1<<20`) |
-| 12 | 4 | `u32` | `rawBodyLen` (`<= vpc2MaxRawBody = 64 MiB`) |
-| 16 | 4 | `u32` | `storedLen` (`== rawBodyLen` when `flags == 0`) |
-| 20 | 4 | `u32` | Reserved (must be `0`) |
-| 24 | `storedLen` | `byte[]` | Inner payload (or LZ4 / `VRA1` wrapped) |
-| `24+storedLen` | 4 | `u32` | Castagnoli CRC32C over `[0, 24+storedLen)` |
-
-`CascadeCodec` values: `0=Raw`, `1=Const`, `2=RLE`, `3=DeltaFOR`,
-`4=DoubleDelta`, `5=Gorilla`, `6=Dict` (`<= 65536` entries), `7=FixedRaw`,
-`8=FixedHex`, `9=ALP`. Limits: `vpc2MaxFrameLen = 64 MiB`,
-`vpc2MaxStrBytes = 16 MiB`.
-
-### `VPK1`, `VPTD`, and `VPT2` (benchmark / Parquet / edge-tunnel container)
-
-These three formats remain in `internal/storeio/` (`vpk1_binary_leaf*.go`,
-`vpk2_vli2_table.go`) and are consumed by `bench/olapbench/clickbench_tpch.go`,
-`internal/parquet/parquet.go` (`WriteVPT2FromParquet`), and
-`pgwire/vzw1_edge_tunnel.go` (`VZW1SharedDictCache`, `VZW1ChunkVPK2Raw`). They
-are **not** wired into `store/durable`'s `PagePrimaryLeaf` storage path.
-
-- **`VPK1`** (32 B LE header + `colCount * 16` B directory + column blocks + optional 16 B PK anchors every 64 rows + 4 B trailing CRC32C):
-  `magic("VPK1", 4)`, `ver(1)`, `hFlags(1; bit0=HasPK)`, `colCount(u16; 1..64)`,
-  `rows(u32; <= 1<<20)`, `schemaHash(u64 FNV-1a)`, `rsv(u32=0)`, `payloadLen(u32)`,
-  `anchorCount(u16)`, `rsv(u16=0)`. Supports `Int64` (`Const`, `U8..U64`, `BWV1`,
-  `DoubleDelta`; tag `5` rejected), `Float64` (`Raw`, `Const`, `ALP1`, `Gorilla`),
-  `Bool` (`Bitset`), and `String` (`Raw`, `Dict8`, `Dict16`, `FSST`, `SharedFSST`).
-- **`VPTD`** (20 B LE header + `symCnt` lengths in `[1,8]` + symbol bytes + 4 B CRC32C):
-  `magic("VPTD", 4)`, `ver(1)`, `symCnt(u8; 1..255)`, `rsv(u16=0)`,
-  `dictID(u64 FNV-1a)`, `symBytesLen(u32)`.
-- **`VPT2`** (64 B LE header + optional `VPTD` (`<= 64 KiB`) + `VLI2` PGM-Index + `leafCount * 32` B contiguous directory + `VPK1` leaves + 4 B CRC32C):
-  `magic("VPT2", 4)`, `ver(1)`, `flags(1; bit0=HasTableDict)`, `colCount(u16)`,
-  `leafCount(u32)`, `maxLeafRows(u32; 1..1<<20)`, `totalRows(u64)`, `schemaHash(u64)`,
-  `dictID(u64)`, `dictLen(u32)`, `vli2Len(u32)`, `dirOff(u32)`, `leavesOff(u32)`,
-  `rsv(u64=0)`.
-
 ---
 
 ## 1.7 Modern Multi-Column Codec Suite (`internal/codec/`)
@@ -815,8 +763,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 | `ErrCommonPrimaryLeafCorrupt`, `ErrCommonPrimaryLeafFull` | `internal/storeio` | `VCS1` / `VCSB` leaves |
 | `ErrColumnarLeafMismatch`, `ErrColumnarSchemaMismatch` | `store/durable` | Mixed `VCS1`/`VCSB` guard |
 | `ErrCompactVRT1Corrupt`, `ErrCompactVRT1Schema`, `ErrCompactVRT1Type`, `ErrTableVRS1Corrupt`, `ErrTableVRS1Schema`, `ErrTypedTupleCorrupt`, `ErrTypedTupleSchema`, `ErrTypedTupleType` | `internal/storeio`, `store/durable` | `VRS1`, `VRT1`, `TVR1` |
-| `ErrALPCorrupt`, `ErrALPWrongMode`, `ErrStructuralCorrupt`, `ErrStructuralWrongKind`, `ErrBWV1Corrupt`, `ErrRANSCorrupt`, `ErrCascadeCorrupt`, `ErrCascadeLimit`, `ErrTableDictCorrupt` | `internal/storeio` | Column codecs & `VTD1` |
-| `ErrVPK1Corrupt`, `ErrVPK1SchemaMismatch`, `ErrVPK1DictMismatch`, `ErrVPK2TableCorrupt` | `internal/storeio` | `VPK1`, `VPTD`, `VPT2` |
+| `ErrALPCorrupt`, `ErrALPWrongMode`, `ErrStructuralCorrupt`, `ErrStructuralWrongKind`, `ErrBWV1Corrupt`, `ErrRANSCorrupt`, `ErrTableDictCorrupt` | `internal/storeio` | Column codecs & `VTD1` |
 | `ErrUnifiedTableCorrupt`, `ErrTreeCorrupt`, `ErrXCR1Corrupt`, `ErrHexPackCorrupt` | `internal/codec` | `UCT1`, `CTR1`, `XCR1`, `HXP1` |
 | `ErrVSB1Corrupt`, `ErrVSK1Corrupt` | `internal/storeio` | Sidecar bundle & skip index |
 
@@ -859,13 +806,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`structural_column.go`](../../internal/storeio/structural_column.go) (`StructuralColumn`, `StructuralKind`),
   [`structural_fsst.go`](../../internal/storeio/structural_fsst.go),
   [`bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go) (`BWV1Column`, `EncodeBWV1Int64`),
-  [`rans_column_codec.go`](../../internal/storeio/rans_column_codec.go) (`RANSMode`, `RANSScratch`),
-  [`cascade_frame_codec.go`](../../internal/storeio/cascade_frame_codec.go) (`EncodeCascadeInt64Into`, `DecodeCascadeInt64Into`),
-  [`cascade_frame_select.go`](../../internal/storeio/cascade_frame_select.go) (`CascadeCodec`, `CascadeColKind`),
-  [`vpk1_binary_leaf.go`](../../internal/storeio/vpk1_binary_leaf.go) (`VPKTableDict`),
-  [`vpk2_vli2_table.go`](../../internal/storeio/vpk2_vli2_table.go) (`VPK2Table`, `BuildVPK2Table`),
-  [`parquet.go`](../../internal/parquet/parquet.go) (`WriteVPT2FromParquet`),
-  [`vzw1_edge_tunnel.go`](../../pgwire/vzw1_edge_tunnel.go) (`VZW1SharedDictCache`).
+  [`rans_column_codec.go`](../../internal/storeio/rans_column_codec.go) (`RANSMode`, `RANSScratch`).
 - **Modern multi-column codec suite (`internal/codec/`):**
   [`unified_table_codec.go`](../../internal/codec/unified_table_codec.go) (`UnifiedTableMagic`, `EncodeUnifiedTableInto`),
   [`tree.go`](../../internal/codec/tree.go) (`TreeMagic`, `TreeFrame`, `TreeStrategy`),
