@@ -34,34 +34,23 @@ func buildTestColumnarBatch(rows int) ([]StreamColSpec, []StreamColData) {
 	return spec, cols
 }
 
-func TestUCT1FrameRoundTripAndLegacyCSB2Compat(t *testing.T) {
+func TestUCT1FrameRoundTrip(t *testing.T) {
 	spec, cols := buildTestColumnarBatch(256)
 	var uctSc UCT1WireScratch
 	uctFrame, st, err := EncodeUCT1BatchInto(nil, spec, cols, &uctSc)
 	if err != nil {
 		t.Fatalf("EncodeUCT1BatchInto: %v", err)
 	}
-	if !IsUCT1Frame(uctFrame) || IsCSB2Frame(uctFrame) {
+	if !IsUCT1Frame(uctFrame) {
 		t.Fatalf("bad magic flags on UCT1 frame: %q", uctFrame[:4])
 	}
-
-	csbEnc := NewStreamBatchEncoder(spec)
-	csbFrame, err := csbEnc.EncodeBatchInto(nil, cols)
-	if err != nil {
-		t.Fatalf("CSB2 EncodeBatchInto: %v", err)
-	}
-	if !IsCSB2Frame(csbFrame) || IsUCT1Frame(csbFrame) {
-		t.Fatalf("bad magic flags on CSB2 frame: %q", csbFrame[:4])
-	}
-	t.Logf("256-row batch: raw=%d B, csb2=%d B, uct1=%d B (backend=%d)", st.RawBytes, len(csbFrame), len(uctFrame), st.Backend)
+	t.Logf("256-row batch: raw=%d B, uct1=%d B (backend=%d)", st.RawBytes, len(uctFrame), st.Backend)
 
 	var out StreamBatchOutput
-	csbDec := NewStreamBatchDecoder(spec)
 
-	// Decode UCT1 frame transparently.
-	usedUCT1, err := DecodeColumnarFrameInto(&out, uctFrame, spec, &uctSc, csbDec)
-	if err != nil || !usedUCT1 || out.RowCount != 256 {
-		t.Fatalf("DecodeColumnarFrameInto(UCT1): used=%v rows=%d err=%v", usedUCT1, out.RowCount, err)
+	// Decode UCT1 frame directly.
+	if err := DecodeUCT1BatchInto(&out, uctFrame, spec, &uctSc); err != nil || out.RowCount != 256 {
+		t.Fatalf("DecodeUCT1BatchInto: rows=%d err=%v", out.RowCount, err)
 	}
 	for r := range 256 {
 		if out.Cols[0].Ints[r] != cols[0].Ints[r] ||
@@ -72,25 +61,16 @@ func TestUCT1FrameRoundTripAndLegacyCSB2Compat(t *testing.T) {
 		}
 	}
 
-	// Decode legacy CSB2 frame transparently.
-	usedUCT1, err = DecodeColumnarFrameInto(&out, csbFrame, spec, &uctSc, csbDec)
-	if err != nil || usedUCT1 || out.RowCount != 256 {
-		t.Fatalf("DecodeColumnarFrameInto(CSB2): used=%v rows=%d err=%v", usedUCT1, out.RowCount, err)
-	}
-	for r := range 256 {
-		if out.Cols[0].Ints[r] != cols[0].Ints[r] ||
-			!bytes.Equal(out.Cols[2].Strings[r], cols[2].Strings[r]) {
-			t.Fatalf("CSB2 row %d mismatch", r)
-		}
-	}
-
-	// Fail-closed on unknown magic and corrupted CRC.
-	if _, err := DecodeColumnarFrameInto(&out, []byte("NOPE1234567890"), spec, &uctSc, csbDec); !errors.Is(err, ErrUCT1WireCorrupt) {
+	// Fail-closed on unknown magic, legacy CSB2 magic, and corrupted CRC.
+	if err := DecodeUCT1BatchInto(&out, []byte("NOPE1234567890"), spec, &uctSc); !errors.Is(err, ErrUCT1WireCorrupt) {
 		t.Fatalf("unknown magic err = %v, want ErrUCT1WireCorrupt", err)
+	}
+	if err := DecodeUCT1BatchInto(&out, []byte("CSB21234567890"), spec, &uctSc); !errors.Is(err, ErrUCT1WireCorrupt) {
+		t.Fatalf("legacy CSB2 magic err = %v, want ErrUCT1WireCorrupt", err)
 	}
 	badCRC := append([]byte(nil), uctFrame...)
 	badCRC[len(badCRC)-1] ^= 0x01
-	if _, err := DecodeColumnarFrameInto(&out, badCRC, spec, &uctSc, csbDec); err == nil {
+	if err := DecodeUCT1BatchInto(&out, badCRC, spec, &uctSc); err == nil {
 		t.Fatal("expected CRC corruption error")
 	}
 
@@ -105,12 +85,11 @@ func TestUCT1FrameRoundTripAndLegacyCSB2Compat(t *testing.T) {
 	})
 	t.Logf("EncodeUCT1BatchInto warm allocs = %.2f (from internal/codec.EncodeUnifiedTableInto)", encAllocs)
 	if a := testing.AllocsPerRun(200, func() {
-		used, err := DecodeColumnarFrameInto(&out, uctFrame, spec, &uctSc, csbDec)
-		if err != nil || !used {
-			t.Fatalf("DecodeColumnarFrameInto: used=%v err=%v", used, err)
+		if err := DecodeUCT1BatchInto(&out, uctFrame, spec, &uctSc); err != nil {
+			t.Fatalf("DecodeUCT1BatchInto: %v", err)
 		}
 	}); a != 0 {
-		t.Fatalf("DecodeColumnarFrameInto(UCT1) warm allocs = %.2f, want 0", a)
+		t.Fatalf("DecodeUCT1BatchInto warm allocs = %.2f, want 0", a)
 	}
 }
 

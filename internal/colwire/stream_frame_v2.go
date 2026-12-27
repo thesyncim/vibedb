@@ -106,23 +106,13 @@ type dictSnap struct {
 // CSB2 frames using FOR-delta ints, ALP1 floats/decimals, cross-frame CSD1
 // dictionaries, and CSW1 structural string codecs.
 type csb2FastScratch struct {
-	rawBuf   []byte
-	i64      []int64
-	u64      []uint64
-	codeToID []uint32
-	ids      []uint32
-	lz4Comp  *lz4.Compressor
-	lz4Src   []byte
-	lz4Dst   []byte
-	cswTmp   []byte
-}
-
-// StreamDictIndexed lets callers supplying already-dictionary-coded columns
-// (e.g. storeio.ColumnBlockDict) intern only Unique entries instead of hashing
-// every row.
-type StreamDictIndexed struct {
-	Unique [][]byte
-	Codes  []int64
+	rawBuf  []byte
+	i64     []int64
+	u64     []uint64
+	lz4Comp *lz4.Compressor
+	lz4Src  []byte
+	lz4Dst  []byte
+	cswTmp  []byte
 }
 
 type StreamBatchEncoder struct {
@@ -166,13 +156,6 @@ func (e *StreamBatchEncoder) FrameSeq() uint32 { return e.frameSeq }
 // EncodeBatchInto encodes cols as the next CSB2 frame appended to dst.
 // Zero heap allocations occur once dst, e, and cols backing arrays are warm.
 func (e *StreamBatchEncoder) EncodeBatchInto(dst []byte, cols []StreamColData) ([]byte, error) {
-	return e.EncodeBatchIndexedInto(dst, cols, nil)
-}
-
-// EncodeBatchIndexedInto behaves like EncodeBatchInto while allowing any
-// StreamColDict column with non-empty dictIdx[i].Unique to intern only its
-// unique dictionary entries instead of hashing every row.
-func (e *StreamBatchEncoder) EncodeBatchIndexedInto(dst []byte, cols []StreamColData, dictIdx []StreamDictIndexed) ([]byte, error) {
 	if e == nil || len(cols) != len(e.spec) || len(cols) > streamBatchMaxCols {
 		return dst, ErrStreamBatchSchema
 	}
@@ -184,13 +167,7 @@ func (e *StreamBatchEncoder) EncodeBatchIndexedInto(dst []byte, cols []StreamCol
 			n = len(cols[i].Ints)
 		case StreamColFloat64:
 			n = len(cols[i].Floats)
-		case StreamColDict:
-			if i < len(dictIdx) && len(dictIdx[i].Unique) > 0 {
-				n = len(dictIdx[i].Codes)
-			} else {
-				n = len(cols[i].Strings)
-			}
-		case StreamColDecimal, StreamColStructural:
+		case StreamColDict, StreamColDecimal, StreamColStructural:
 			n = len(cols[i].Strings)
 		default:
 			return dst, ErrStreamBatchSchema
@@ -260,13 +237,7 @@ func (e *StreamBatchEncoder) EncodeBatchIndexedInto(dst []byte, cols []StreamCol
 				gen:     ed.generation,
 			})
 			var err error
-			if i < len(dictIdx) && len(dictIdx[i].Unique) > 0 {
-				dst, e.fast.codeToID, e.fast.ids, _, err = e.EncodeDictIndexedInto(
-					i, dst, dictIdx[i].Unique, dictIdx[i].Codes, e.fast.codeToID, e.fast.ids,
-				)
-			} else {
-				dst, _, err = ed.EncodeFrameInto(dst, cols[i].Strings, &e.sc)
-			}
+			dst, _, err = ed.EncodeFrameInto(dst, cols[i].Strings, &e.sc)
 			if err != nil {
 				rollback()
 				return dst[:start], err

@@ -983,9 +983,9 @@ func appendDirectJSON(dst []byte, view *colwire.View, op wireOp, end int) ([]byt
 	return dst, nil
 }
 
-// AppendColumnarFrame decodes either a UCT1 frame ("UCT1") or a legacy CSB2
-// frame ("CSB2") directly into PostgreSQL DataRow messages appended to dst.
-// Reusing cw, uctSc, and csbDec performs zero allocations once buffers are warm.
+// AppendColumnarFrame decodes a UCT1 frame ("UCT1") directly into PostgreSQL
+// DataRow messages appended to dst. Reusing w and uctSc performs zero
+// allocations once buffers are warm.
 func (w *ColwireDataRowWriter) AppendColumnarFrame(
 	dst []byte,
 	frame []byte,
@@ -993,18 +993,17 @@ func (w *ColwireDataRowWriter) AppendColumnarFrame(
 	cols []column,
 	formats []int16,
 	uctSc *colwire.UCT1WireScratch,
-	csbDec *colwire.StreamBatchDecoder,
-) ([]byte, bool, error) {
+) ([]byte, error) {
 	if len(spec) != len(cols) {
-		return dst, false, rowWidthMismatch()
+		return dst, rowWidthMismatch()
 	}
-	usedUCT1, err := colwire.DecodeColumnarFrameInto(&w.uct1Out, frame, spec, uctSc, csbDec)
+	err := colwire.DecodeUCT1BatchInto(&w.uct1Out, frame, spec, uctSc)
 	if err != nil {
-		return dst, usedUCT1, err
+		return dst, err
 	}
 	rows := w.uct1Out.RowCount
 	if rows == 0 {
-		return dst, usedUCT1, nil
+		return dst, nil
 	}
 	width := len(cols)
 	w.plans = slices.Grow(w.plans[:0], width)[:width]
@@ -1039,35 +1038,35 @@ func (w *ColwireDataRowWriter) AppendColumnarFrame(
 				case opFloat8, opJSON, opNumeric:
 					dst = pgv3enc.AppendFloat64Text(dst, v)
 				default:
-					return dst[:batchStart], usedUCT1, cellTypeMismatch()
+					return dst[:batchStart], cellTypeMismatch()
 				}
 			case colwire.StreamColDecimal, colwire.StreamColDict, colwire.StreamColStructural:
 				raw := w.uct1Out.Cols[c].Strings[row]
 				if len(dst)+4+len(raw) > end {
-					return dst[:batchStart], usedUCT1, rowTooLarge()
+					return dst[:batchStart], rowTooLarge()
 				}
 				switch op {
 				case opString, opJSON, opNumeric:
 					dst = pgv3enc.AppendBytes(dst, raw)
 				case opJSONBBinary:
 					if len(dst)+5+len(raw) > end {
-						return dst[:batchStart], usedUCT1, rowTooLarge()
+						return dst[:batchStart], rowTooLarge()
 					}
 					dst = append(append(appendUint32(dst, uint32(1+len(raw))), 1), raw...)
 				default:
 					dst, err = appendParsedField(dst, raw, op, end)
 				}
 			default:
-				return dst[:batchStart], usedUCT1, cellTypeMismatch()
+				return dst[:batchStart], cellTypeMismatch()
 			}
 			if err != nil {
-				return dst[:batchStart], usedUCT1, err
+				return dst[:batchStart], err
 			}
 		}
 		if len(dst) > end {
-			return dst[:batchStart], usedUCT1, rowTooLarge()
+			return dst[:batchStart], rowTooLarge()
 		}
 		dst = pgv3enc.FinishDataRow(dst, start)
 	}
-	return dst, usedUCT1, nil
+	return dst, nil
 }
