@@ -1,57 +1,66 @@
 # Operator guide
 
-[Documentation](../README.md) / Operations · [Stability](../status.md)
+[VibeDB](../../README.md) / [Documentation](../README.md) / Operations
 
-**During an incident**, first establish what can still commit. Count voters
-for each affected group, including the catalog and request ledger. Preserve
-the original data directories, logs, build IDs and request IDs.
+**During an incident, establish what can still commit.** Count reachable
+voters for each affected group, including the catalog and request ledger.
+Each three-replica Raft group (RF3) needs two voters. Preserve the
+original data directories, logs, build IDs and request IDs.
 
-| What happened? | First decision |
+| What happened? | Start here |
 | --- | --- |
-| A write timed out | [Determine whether it committed](troubleshooting.md#resolve-an-uncertain-write) before issuing another write. |
-| A machine stopped responding | [Check quorum and disk health](node-failure.md) before changing membership. |
+| A write timed out | [Resolve the original attempt](troubleshooting.md#resolve-an-uncertain-write) before sending another write. A timeout can follow a commit. |
+| A machine stopped responding | [Check quorum and disk health](node-failure.md) before changing membership. Never force a new majority. |
 | A node refuses work | [Identify the admission limit](capacity-planning.md) before raising it. |
-| A move stopped progressing | [Read the blocker](scaling.md#read-blockers) before restarting a node. |
-| A file looks damaged | [Check a closed copy](verification.md) and preserve the original. |
-| Nothing obvious, but something is wrong | [Run the doctor](troubleshooting.md) across every node and read its `WARN` and `CRIT` lines. |
+| A replica move stalled | [Read the blocker](scaling.md#read-blockers) before restarting a node. |
+| A file looks damaged | Preserve the original and [verify a closed copy](verification.md). |
+| The cause is unclear | [Run the doctor](troubleshooting.md) across every node. Read the `WARN` and `CRIT` lines. |
 
-For a first deployment, [run three local processes](local-cluster.md).
-For a database embedded in an application, start with
-[backup and restore](embedded-backup.md).
+[First deployment](#plan-and-deploy) · [Monitoring and scaling](#operate-and-observe) · [Backup and repair](#protect-and-repair-data) · [Limitations](../status.md)
 
 ## Plan and deploy
 
-| Task | Guide |
-| --- | --- |
-| Plan failure drills and place replicas | [Deployment readiness](production-readiness.md) |
-| Size hosts, groups, disk, memory, and watermarks | [Capacity planning](capacity-planning.md) |
-| Start, query, and restart a local 3-node RF3 cluster | [Local cluster](local-cluster.md) |
-| Check two builds, restart onto a new one, or move data between builds | [Upgrades and compatibility](upgrades.md) |
-| Test a disposable deployment on Kubernetes | [Kubernetes (Kind)](kubernetes.md) |
+| Choose your path | First step | Check before continuing |
+| --- | --- | --- |
+| Embedded file | [Back up a closed catalog](embedded-backup.md) | Restore a copy with the writer's build. |
+| Local RF3 trial | [Start, query and restart three processes](local-cluster.md) | Use trusted loopback only. The supervisor stops all nodes when one exits. |
+| Multi-host cluster | [Place voters and plan failure drills](production-readiness.md) | [Size hosts, groups, disk and memory](capacity-planning.md). Check watermarks and [controller failover](production-readiness.md#plan-controller-failover). |
+| Kubernetes trial | [Run a disposable Kind deployment](kubernetes.md) | Check DNS, persistent volumes and restart behavior. This test uses `serve-rf3` per group replica. |
+| Move a file to RF3 | [Check promotion requirements](../design/local-promotion.md#check-before-you-move) | Cutover permanently stops the original writer. Clients must reconnect. |
+| Change builds | [Compare versions and formats](upgrades.md) | Rehearse on a copy before restarting or migrating data. |
 
 ## Operate and observe
 
 | Task | Guide |
 | --- | --- |
-| Scrape Prometheus `/metrics`, `/healthz`, `/readyz`, `SIGUSR1`, slow queries | [Observability](observability.md) |
-| Diagnose startup, SQL, quorum, or control failures | [Troubleshooting](troubleshooting.md) |
-| Add, rebalance, or decommission physical nodes | [Scaling and decommission](scaling.md) |
-| Configure and observe automatic hot-shard splits | [Hot-shard splits](hot-shard-splits.md) |
-| Tune and observe replica-move pacing | [Replica migration](migration.md) |
-| Handle node restarts, loss, and quorum loss | [Node failure](node-failure.md) |
-| Change a cluster's schema | Run the DDL over [SQL](../api/pgwire.md#cluster-schema-changes). To install one sealed catalog successor with the experimental command, see [schema rollouts](schema-rollouts.md) |
-| Review RF3 ownership, quorum, and retry invariants | [Distributed internals](distributed.md) |
+| Inspect Prometheus `/metrics`, `/healthz`, `/readyz`, `SIGUSR1` and slow queries | [Observability](observability.md) |
+| Diagnose startup, SQL, quorum and control failures | [Troubleshooting](troubleshooting.md) · [Node loss and restart](node-failure.md) |
+| Trace ownership, quorum and retries for a key | [Distributed internals](distributed.md) |
+| Add, rebalance or decommission physical nodes | [Scaling and decommission](scaling.md) |
+| Configure automatic splits or pace moves | [Hot-shard splits](hot-shard-splits.md) · [Replica migration](migration.md) |
+| Change a cluster schema | Run [DDL over SQL](../api/pgwire.md#cluster-schema-changes). The experimental [schema rollout command](schema-rollouts.md) installs one sealed catalog successor. |
 
 ## Protect and repair data
 
-| Task | Guide |
-| --- | --- |
-| Back up and restore a closed embedded database | [Embedded backup](embedded-backup.md) |
-| Choose a backup mode, restore a cluster or replay a group | [RF3 backup and restore](backup-restore.md) |
-| Check files, recover surviving rows or reclaim space | [Verification and repair](verification.md) |
+| Situation | Procedure | Verify |
+| --- | --- | --- |
+| Embedded writer can stop | [Close, copy and restore](embedded-backup.md) | Keep the entire directory together. |
+| Session must stay open | [Save a live snapshot](../design/live-snapshots.md#capture-a-live-session) | Use an idle session. |
+| Restore an RF3 cluster | [Cluster backup and restore](backup-restore.md) | Confirm `consistent=true`. Restore with the original build and fresh identities. |
+| Replay one group | [Raft log archive](backup-restore.md#raft-log-archiving-and-wal-export) | Check the final group index and any gaps. |
+| Recover surviving rows or reclaim space | [Verification and repair](verification.md) | Work on copies of closed files. |
+
+**Preserve cross-group transactions.** The default cluster backup uses
+one timestamp for every group. With `--allow-partial-transactions`, a
+restored booking could appear without the matching seat decrement.
 
 ## Preserve recovery options
 
-Work from copies of closed files. Keep journals, manifests and keys with
-their original owners. A successful file check cannot grant membership
-to a replica or make a restored cluster ready for traffic.
+Keep journals, manifests and keys with their original owners. A successful
+file check cannot grant membership to a replica or make a restored cluster
+ready for traffic.
+
+Use [Format 0](../format.md#recovery-unit) to identify the files that
+belong together. The [Internals Manual](../formats/README.md) describes
+[journal recovery](../formats/wal-and-durability.md) and
+[replicated state and Raft transport](../formats/distributed-and-replication.md).

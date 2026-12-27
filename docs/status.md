@@ -1,55 +1,112 @@
 # Limitations and compatibility
 
-[Documentation](README.md) · [Numeric limits](reference/limits.md) · [Deployment checklist](operations/production-readiness.md)
+[VibeDB](../README.md) / [Documentation](README.md) / Status
 
-VibeDB is in development and nothing is released. This page lists what
-will surprise you, so you can decide before you build on it. Three habits
-cover most of the risk.
+**Pre-release.** VibeDB has no published release or backward compatibility
+guarantee. Pin the revision, keep matching binaries with backups and
+test upgrades on a copy. Run your own workload with the client and
+storage mode you plan to use.
 
-1. Pin a revision and keep the matching binaries with your backups.
-2. Test an upgrade on a copy. Disk and wire formats can change between builds.
-3. Run your own workload against the interface you plan to use.
+| What are you deciding? | Start here |
+| --- | --- |
+| Can I use my PostgreSQL driver and SQL? | [PostgreSQL compatibility](#postgresql-compatibility) · [Workload checks](compatibility/sql-workload.md) |
+| Will my data and queries fit? | [Known limitations](#known-limitations) · [Numeric limits](reference/limits.md) |
+| Can I move or restore a database? | [Promotion and recovery](#promotion-and-recovery) · [Build compatibility](#build-and-data-compatibility) |
+| Which deployments have been tested? | [Platforms](#platform-support) · [Test evidence](#what-has-been-tested) · [Deployment checklist](operations/production-readiness.md) |
+
+**Lost a write reply?** A timeout can follow a successful commit. A
+blind retry can sell the same seat twice. [Resolve the original attempt](operations/troubleshooting.md#resolve-an-uncertain-write)
+before sending another write.
+
+- **Embedded file** — reopen and [inspect durable state](durability.md#operator-rules).
+- **PostgreSQL** — look up a unique booking ID recorded with the sale.
+  Reconnecting creates a new attempt.
+- **Replicated `exec_batch`** — reuse the [request identity and canonical bytes](design/exactly-once-writes.md).
 
 ## Known limitations
 
-Each row links to the page with the detail.
+### Sessions and indexes
 
-| If you need… | Plan for this |
+| Feature | Boundary |
 | --- | --- |
-| [In-memory SQL](api/sql.md#in-memory-limits) | Each database is private and volatile. A VALUES upsert can target the primary key or a declared unique key. Declare foreign keys at table creation. Use a file for HNSW indexes. |
-| [Concurrent callers](api/go-sql.md) | A native session serves one caller and one open result at a time. One process owns a file catalog. Use a pool within that process or connect through a server. |
-| [Large transactions](transactions.md#large-transactions) | A file-backed transaction has no row or table count limit. On Unix, a table's pending rows move to a spill file beside the catalog past about 64 MiB. Elsewhere they stay in memory, up to 1 GiB per table. A [replicated transaction](reference/limits.md#transaction-size) has no row, key or byte limit unless an operator [sets one](reference/limits.md#limits-you-can-set): the gateway spills its workspace past a bounded heap. There is no default 256-group admission limit. The durable decision must still fit its record format. Each 256-mutation page is one consensus round, so very large commits are slow. |
-| [Large reads](reference/limits.md#query-sql-and-pgwire) | Materialized results have no default cap. Only some plans stream. [Native TCP](reference/native-wire.md#frame-layout) caps each frame body at 16 MiB. On the cluster, a [streamed result](reference/sql.md#distributed-result-streaming) has no row or byte cap. **Known defect:** on the cluster, an autocommit `SELECT` with a duplicate-eliminating set operation, a predicate subquery or a recursive CTE still fails with `54000` once its result passes 4 MiB, because those shapes do not stream. Single-table scalar `DISTINCT` can spill and paginate when ordering by a projected output. Large read-write scans have previously returned `54000` beyond 65,536 keys. The coordinator can spill larger read sets, and a scan is one [read span](design/distributed-transactions.md#read-spans-and-phantoms) rather than one entry per key. RF3 validates read spans on the shard, so an insert into a range a serializable transaction scanned conflicts at commit, and writes outside the scanned ranges do not. |
-| [Live SQL graphs](api/sql-graph.md) | One vertex table and one edge table per binding. Use `CREATE PROPERTY GRAPH` for a persistent definition. Session bindings are temporary. A file session needs an index on the edge source column. Replicated queries require autocommit. Use row predicates on edges and nonnegative integer weights. Returning edge IDs requires an integer primary key. |
-| [Search](api/search.md) and [vectors](api/vectors.md) | A text index covers one string column. An HNSW index needs a file catalog. In memory, vector ordering scans every row. On the [cluster](operations/local-cluster.md), run `CREATE EXTENSION vector` once before using the distance operators. The cluster catalog records it for every SQL endpoint, across restarts. Inside `BEGIN`, cluster text search builds a temporary index over transaction-visible rows at the gateway. Use autocommit for large corpora. |
-| [Online promotion](design/local-promotion.md#check-before-you-move) | Check the schema first. Views, sequences, roles, persistent property graphs and unique secondary indexes block promotion. Columnar writes stream incrementally. A live cursor provisions empty tables before the first insert. A [publisher checkpoint](design/live-snapshots.md#restart-a-local-publisher) can avoid reseeding on restart. Exhausting journal history or changing the catalog can force a new seed. Each table declaration must state the source table's CHECK, DEFAULT, generated-column and foreign-key rules exactly. Cutover stops source writes permanently and clients reconnect. Voters share one host by default. Online promotion can [place voters on separate hosts](design/promotion-voters.md). |
-| [High availability](operations/production-readiness.md) | Each three-voter group needs a majority. Separate hosts to tolerate host failure. Controller failover requires explicit configuration. |
-| [Cluster backups](operations/backup-restore.md) | A backup exports every group at one shared timestamp, so a transaction across groups is captured whole or not at all. Check for `consistent=true` in the response. `--allow-partial-transactions` opts out and can capture such a transaction in only some groups. Restore needs the original build and fresh identities. |
+| [Memory](api/sql.md#in-memory-limits) | Each database is private and volatile. A `VALUES` upsert can target the primary key or a declared unique key. Declare foreign keys at table creation. |
+| [Concurrent callers](api/go-sql.md) | One caller and one open result per native session. One process owns the file catalog. Use a pool in that process or connect through a server. |
+| [Text search](api/search.md#search-inside-a-cluster-transaction) | A `tin` index covers one string column. Inside `BEGIN` the gateway builds temporary postings over transaction-visible rows. Use autocommit for large corpora. |
+| [Vectors](api/vectors.md) | In-memory vector ordering scans every row. HNSW needs a file catalog. Run `CREATE EXTENSION vector` once before using distance operators. The [cluster catalog](operations/local-cluster.md) keeps it enabled across SQL endpoints and restarts. |
+| [Live graphs](api/sql-graph.md) | One vertex table and one edge table per graph. `CREATE PROPERTY GRAPH` persists the definition. `TEMP` bindings last for the session. A file session needs an exact index on the edge source column. |
+| [Route queries](api/sql-graph.md#read-live-replicated-edges) | Use row predicates on edges and nonnegative integer weights. Returning edge IDs requires an integer primary key. Replicated walks require strong autocommit. |
 
-**Lost a write reply?** A timeout can follow a successful commit, so a
-blind retry can apply the write twice. Check the
-[local outcome](durability.md#operator-rules) or reuse the
-[cluster retry identity](design/exactly-once-writes.md) before sending
-the write again.
+### Large transactions
+
+| Deployment | What happens as the write grows |
+| --- | --- |
+| [File catalog](transactions.md#large-transactions) | No row or table count limit. On Unix a table's pending rows spill beside the catalog past about 64 MiB. Elsewhere they stay in memory, up to 1 GiB per table. |
+| [RF3](reference/limits.md#transaction-size) | No default transaction row, key or byte cap. The gateway spills its workspace beyond a bounded heap. Operators can [set limits](reference/limits.md#limits-you-can-set). A full scratch disk returns `53100`. |
+
+A [replicated transaction](transactions.md#large-rf3-transactions) can
+involve more than 256 groups by default. Its durable decision must still
+fit one control command. Each 256-mutation page costs a consensus round,
+so a large commit can be slow.
+
+### Large reads
+
+[Materialized results](reference/limits.md#query-sql-and-pgwire) have no
+default operator cap. The plan and protocol still matter.
+
+| Path | What to expect |
+| --- | --- |
+| [Native TCP](reference/native-wire.md#frame-layout) | Each frame body is limited to 16 MiB. |
+| [RF3 streaming](reference/sql.md#distributed-result-streaming) | Only eligible plans stream. A streamed result has no row or byte cap. Single-table scalar `DISTINCT` can spill and paginate when ordered by a projected output. |
+| **Known defect in RF3 autocommit** | A `SELECT` with a duplicate-eliminating set operation, predicate subquery or recursive CTE does not stream and still fails with `54000` once the result exceeds 4 MiB. |
+
+Large read-write scans have previously returned `54000` beyond 65,536
+keys. The coordinator can spill larger read sets. A scan records one
+[read span](design/distributed-transactions.md#read-spans-and-phantoms)
+for the range. RF3 validates spans on the shard. In a serializable
+transaction an insert into the scanned range conflicts at commit.
+Writes outside that range do not conflict with the scan.
+
+### Promotion and recovery
+
+**Check the [promotion requirements](design/local-promotion.md#check-before-you-move)
+before cutover.** Cutover permanently stops writes on the source.
+Clients must reconnect.
+
+| Check | What to plan for |
+| --- | --- |
+| Schema | Views, sequences, roles, persistent property graphs and unique secondary indexes block promotion. Match each table's `CHECK`, `DEFAULT`, generated columns, identities, types and foreign keys exactly. |
+| [Online copy](design/online-promotion.md) | Columnar writes stream incrementally. Declare `USING columnar` for those tables. A live cursor provisions empty tables before the first insert. |
+| [Publisher restart](design/live-snapshots.md#restart-a-local-publisher) | A checkpoint can avoid reseeding. A catalog change or exhausted journal history can force a new seed. |
+| [High availability](operations/production-readiness.md) | Each RF3 group needs two voters. Promotion places voters on one host by default. [Separate the hosts](design/promotion-voters.md) during online promotion to tolerate host failure. [Controller failover](operations/production-readiness.md#plan-controller-failover) requires explicit configuration. |
+
+A [cluster backup](operations/backup-restore.md) exports every group at
+one shared timestamp by default. Check for `consistent=true` in the reply.
+A consistent backup captures a cross-group transaction in full or leaves
+it out entirely.
+**`--allow-partial-transactions` can capture only part of a transaction.**
+Restore with the original build and fresh identities.
 
 ## PostgreSQL compatibility
 
-`psql`, pgx, lib/pq, JDBC and Bun connect over the PostgreSQL v3
-protocol. Connecting is not the same as compatibility. The server
-[reports version 16.0](../pgwire/server.go) so clients accept it, and the
-[comparison tests](../integration/pgcompat/README.md) use PostgreSQL 18.6.
-Neither number implies full SQL parity.
+`psql`, pgx, lib/pq, JDBC and Bun can connect over PostgreSQL v3.
+**SQL compatibility is partial.** The [server](../pgwire/server.go)
+advertises `16.0` for client startup. The [comparison suite](../integration/pgcompat/README.md)
+uses PostgreSQL 18.6. Neither version implies full SQL parity.
 
-- [Client support](api/pgwire.md#limitations) includes selected catalog views. Logical replication, large objects and holdable cursors are unsupported.
-- [Procedures](reference/procedures.md#check-the-limits-first) and [triggers](reference/triggers.md#check-the-limits-first) implement subsets of PL/pgSQL. Dynamic commands in procedures cannot run DDL. Trigger functions exclude dynamic SQL.
-- [Test your workload](compatibility/sql-workload.md) with your client. The [required scripts](../integration/pgcompat/approved-tests.txt) cover specific cases. SQLite comparisons cover shared SELECT behavior.
+| Check | Boundary |
+| --- | --- |
+| [Client behavior](api/pgwire.md#limitations) | Selected catalog views work. Logical replication, large objects and holdable cursors are unsupported. |
+| [Procedures](reference/procedures.md#check-the-limits-first) and [triggers](reference/triggers.md#check-the-limits-first) | Both implement subsets of PL/pgSQL. Dynamic commands in procedures cannot run DDL. Trigger functions exclude dynamic SQL. |
+| [Workload](compatibility/sql-workload.md) | Compare a migration, a write, a read and a failed write with your client. The [required scripts](../integration/pgcompat/approved-tests.txt) cover specific cases. SQLite comparisons cover shared `SELECT` behavior. |
 
 ## Build and data compatibility
 
-The [version command](operations/upgrades.md) checks supplied versions.
-Inventory peers separately. Keep matching [wire](reference/protocols.md)
-and [disk](format.md) formats for restores. A format number can stay the
-same across incompatible development builds.
+The [version command](operations/upgrades.md#1-check-the-builds) checks
+supplied version windows. [Inventory running peers](operations/upgrades.md#2-check-the-running-cluster)
+separately. Keep matching [wire](reference/protocols.md) and [disk](format.md)
+formats for restores. Incompatible builds can reuse a format number.
+The [Internals Manual](formats/README.md) names the revision that its
+layouts describe.
 
 For a legacy keyed JSON directory, export rows with the original build.
 Load a fresh SQL catalog and compare keys, counts and values before
@@ -57,13 +114,15 @@ retiring the old directory.
 
 ## Platform support
 
-[CI](../.github/workflows/ci.yml) runs unit, SQL, SIMD and storage race
-tests on Linux amd64 and arm64. Linux amd64 also runs distributed fault
-tests. macOS arm64 shares the portable replication suite. CI skips macOS
-amd64 and only cross-compiles Linux 386 and Windows 386, amd64 and arm64.
+| Platform | [CI coverage](../.github/workflows/ci.yml) |
+| --- | --- |
+| Linux amd64 and arm64 | Unit, SQL, SIMD and storage race tests. Linux amd64 also runs distributed fault tests. |
+| macOS arm64 | Portable replication suite. Strong reads use `ReadIndex`. |
+| Linux 386 and Windows 386, amd64 and arm64 | Cross-compilation only |
+| macOS amd64 | Skipped |
 
 Check [sync barriers](durability.md) and [read authority](design/reads-and-time.md)
-on the target host. macOS uses ReadIndex.
+on the target host.
 
 ## What has been tested
 
