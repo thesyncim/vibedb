@@ -281,31 +281,6 @@ func (c *listCursor) seekInCurrentBlock(target uint32) bool {
 	return false
 }
 
-// advanceTo advances cursor to target across blocks if needed.
-func (c *listCursor) advanceTo(target uint32) bool {
-	if c.curDoc == sentinelDoc {
-		return false
-	}
-	if target > c.curBlockMaxDoc {
-		bMax := c.pl.blockMaxDoc
-		nb := len(bMax)
-		b := c.blkIdx + 1
-		if b >= nb {
-			c.jumpToBlock(nb)
-			return false
-		}
-		if bMax[b] < target {
-			b = gallopGE(bMax, b, target)
-			if b >= nb {
-				c.jumpToBlock(nb)
-				return false
-			}
-		}
-		c.jumpToBlock(b)
-	}
-	return c.seekInCurrentBlock(target)
-}
-
 // scatterWindowFiltered accumulates all postings of c with docID in [wStart, wEnd)
 // directly into L1-resident scores[docID - wStart], skipping whole 128-doc blocks
 // whose max contribution <= blkSkipEps (0 in exact mode), and advances c >= wEnd.

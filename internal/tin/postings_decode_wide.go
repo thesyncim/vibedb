@@ -4,13 +4,6 @@ package tin
 
 import "simd/archsimd"
 
-// prefixSumDocIDs uses the 4x-unrolled scalar accumulator: on 64-bit DocIDs
-// the serial carry dependency runs in ~0.5 ns/doc in scalar ALU registers,
-// beating 2-lane vector broadcast+store by >6x on arm64 NEON.
-func prefixSumDocIDs(first DocID, deltas []uint32, dst []DocID) {
-	prefixSumDocIDsScalar(first, deltas, dst)
-}
-
 // u32ToF64 dispatches directly to the SIMD conversion kernel when enabled.
 func u32ToF64(src []uint32, dst []float64) {
 	if simdPostingsEnabled {

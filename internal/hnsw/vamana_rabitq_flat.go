@@ -95,15 +95,14 @@ type vvr1Cand struct {
 // VamanaRaBitQScratch holds caller-owned reusable state for strict zero-alloc
 // SearchInto and SearchRerankInto queries.
 type VamanaRaBitQScratch struct {
-	rq         RaBitQExQuery
-	visited    []uint32
-	gen        uint32
-	beam       []vvr1Cand
-	expanded   []bool
-	nbrIDs     []uint32
-	nbrDists   []float32
-	rerankBuf  []vvr1Cand
-	zeroCopyFn bool
+	rq        RaBitQExQuery
+	visited   []uint32
+	gen       uint32
+	beam      []vvr1Cand
+	expanded  []bool
+	nbrIDs    []uint32
+	nbrDists  []float32
+	rerankBuf []vvr1Cand
 }
 
 func (sc *VamanaRaBitQScratch) prepare(count, ef, maxDegree int) {
@@ -714,18 +713,6 @@ func (v *VamanaRaBitQ) neighborAt(base, j int) uint32 {
 		return binary.LittleEndian.Uint32(v.rawAdj[off : off+4])
 	}
 	return v.adj[base+j]
-}
-
-func (v *VamanaRaBitQ) metaAt(id int) (factor, normSq, rawNorm float32) {
-	if v.zeroCopy {
-		off := id * rabitqExMetaFloats * 4
-		factor = math.Float32frombits(binary.LittleEndian.Uint32(v.rawMeta[off : off+4]))
-		normSq = math.Float32frombits(binary.LittleEndian.Uint32(v.rawMeta[off+4 : off+8]))
-		rawNorm = math.Float32frombits(binary.LittleEndian.Uint32(v.rawMeta[off+8 : off+12]))
-		return factor, normSq, rawNorm
-	}
-	mOff := id * rabitqExMetaFloats
-	return v.quant.meta[mOff], v.quant.meta[mOff+1], v.quant.meta[mOff+2]
 }
 
 func (v *VamanaRaBitQ) scoreBatchInto(q *RaBitQExQuery, ids []uint32, dst []float32) []float32 {

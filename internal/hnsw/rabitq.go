@@ -120,7 +120,6 @@ type RaBitQQuery struct {
 	twoLo    float32 // 2 * qLo
 	twoDelta float32 // 2 * qDelta
 	bias     float32 // qLo*D + qDelta*sum(qInt)
-	cDot     float32 // <q - c, c> + ||c||^2 (for IP with centroid)
 	rot      []float32
 	planes   []uint64 // 4 * words (bit-planes 0..3)
 }

@@ -59,10 +59,9 @@ type RaBitQExStore struct {
 
 // RaBitQExScratch holds reusable buffers for zero-alloc RaBitQ-ex encoding.
 type RaBitQExScratch struct {
-	rot    []float32
-	codes  []uint8
-	bestC  []uint8
-	normed []float32
+	rot   []float32
+	codes []uint8
+	bestC []uint8
 }
 
 // RaBitQExQuery holds a prepared 8-bit LUT query for zero-alloc 16-vector

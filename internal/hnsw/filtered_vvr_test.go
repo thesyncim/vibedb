@@ -172,7 +172,7 @@ func TestFilteredVVRRecallAcrossSelectivities(t *testing.T) {
 			}
 			sumRecallAuto += filteredRecallAtK(gotIDs, want)
 
-			gotIDs, gotDists, _, err = idx.SearchFilteredRerankInto(
+			gotIDs, _, _, err = idx.SearchFilteredRerankInto(
 				q, vecs, bs, k,
 				FilteredSearchOptions{Ef: 180, Rerank: 80, Mode: FilteredModeACORN},
 				&sc, gotIDs, gotDists,
@@ -352,7 +352,7 @@ func BenchmarkFilteredVVRSelectivities(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				ids, _, _, err = idx.SearchFilteredInto(q, bs, k, FilteredSearchOptions{Ef: 128, Mode: FilteredModeAuto}, &sc, dstIDs, dstDists)
+				_, _, _, err = idx.SearchFilteredInto(q, bs, k, FilteredSearchOptions{Ef: 128, Mode: FilteredModeAuto}, &sc, dstIDs, dstDists)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -367,7 +367,7 @@ func BenchmarkFilteredVVRSelectivities(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for range b.N {
-				ids, _, _, err = idx.SearchFilteredInto(q, bs, k, FilteredSearchOptions{Ef: 128, Mode: FilteredModeACORN}, &sc, dstIDs, dstDists)
+				_, _, _, err = idx.SearchFilteredInto(q, bs, k, FilteredSearchOptions{Ef: 128, Mode: FilteredModeACORN}, &sc, dstIDs, dstDists)
 				if err != nil {
 					b.Fatal(err)
 				}

@@ -2,12 +2,6 @@
 
 package tin
 
-// prefixSumDocIDs writes dst[0] = first and dst[k] = dst[k-1] + DocID(deltas[k-1])
-// for k = 1..len(deltas). Scalar fallback for non-SIMD builds.
-func prefixSumDocIDs(first DocID, deltas []uint32, dst []DocID) {
-	prefixSumDocIDsScalar(first, deltas, dst)
-}
-
 // u32ToF64 converts len(src) uint32 values into dst[:len(src)].
 // Scalar fallback for non-SIMD builds.
 func u32ToF64(src []uint32, dst []float64) {

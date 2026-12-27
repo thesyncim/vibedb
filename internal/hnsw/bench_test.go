@@ -1,7 +1,6 @@
 package hnsw
 
 import (
-	"context"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -16,15 +15,6 @@ func TestMain(m *testing.M) {
 	}
 	if fixtureBGEM3.dir != "" {
 		_ = os.RemoveAll(fixtureBGEM3.dir)
-	}
-	if fixtureBGEM3.distSQ4Par != nil {
-		_ = fixtureBGEM3.distSQ4Par.Close()
-	}
-	if fixtureBGEM3.distSQ4TwoPhase != nil {
-		_ = fixtureBGEM3.distSQ4TwoPhase.Close()
-	}
-	if fixtureBGEM3.distSQ8Par != nil {
-		_ = fixtureBGEM3.distSQ8Par.Close()
 	}
 	os.Exit(code)
 }
@@ -482,26 +472,22 @@ func BenchmarkHNSWLoad1024D(b *testing.B) {
 // --- 10,000 x 1024-dim LexSimplex BGE-M3 Semantic Suite: F32 vs SQ8 vs SQ4 vs SQ4+F32 & 8-Shard Distributed ---
 
 type benchFixtureBGEM3 struct {
-	once            sync.Once
-	ids             []uint64
-	vecs            [][]float32
-	queries         [][]float32
-	truthTop10      [][]SearchResult
-	idxF32          *Index
-	idxSQ8Pure      *Index
-	idxSQ4Pure      *Index
-	idxSQ4Rer       *Index
-	distSQ4Seq      *DistributedIndex
-	distSQ4Par      *DistributedIndex
-	distSQ4TwoPhase *DistributedIndex
-	distSQ8Par      *DistributedIndex
-	dir             string
-	diskF32         int64
-	diskSQ8Pure     int64
-	diskSQ4Raw      int64
-	diskSQ4LZ4      int64
-	diskSQ4Rer      int64
-	err             error
+	once        sync.Once
+	ids         []uint64
+	vecs        [][]float32
+	queries     [][]float32
+	truthTop10  [][]SearchResult
+	idxF32      *Index
+	idxSQ8Pure  *Index
+	idxSQ4Pure  *Index
+	idxSQ4Rer   *Index
+	dir         string
+	diskF32     int64
+	diskSQ8Pure int64
+	diskSQ4Raw  int64
+	diskSQ4LZ4  int64
+	diskSQ4Rer  int64
+	err         error
 }
 
 var fixtureBGEM3 benchFixtureBGEM3
@@ -605,96 +591,6 @@ func getFixtureBGEM3(b *testing.B) *benchFixtureBGEM3 {
 			f.err = err
 			return
 		}
-
-		// Build 8-shard distributed indexes over the same 10,000 x 1024-dim corpus.
-		const numShards = 8
-		buildSharded := func(idxCfg Config, distCfg DistributedConfig) (*DistributedIndex, error) {
-			shards := make([]ShardSearcher, numShards)
-			for i := 0; i < numShards; i++ {
-				c := idxCfg
-				c.Seed = DefaultSeed + uint64(i)*0x9e3779b97f4a7c15
-				idx, err := New(c)
-				if err != nil {
-					return nil, err
-				}
-				shards[i] = NewLocalShardAdapter(uint32(i), idx)
-			}
-			dist, err := NewDistributedIndex(distCfg, shards)
-			if err != nil {
-				return nil, err
-			}
-			perIDs := make([][]uint64, numShards)
-			perVecs := make([][][]float32, numShards)
-			for i, id := range f.ids {
-				s := dist.RouteShard(id)
-				perIDs[s] = append(perIDs[s], id)
-				perVecs[s] = append(perVecs[s], f.vecs[i])
-			}
-			var swg sync.WaitGroup
-			serrs := make([]error, numShards)
-			for s := 0; s < numShards; s++ {
-				swg.Add(1)
-				go func(si int) {
-					defer swg.Done()
-					serrs[si] = shards[si].(*LocalShardAdapter).Index().InsertBatch(perIDs[si], perVecs[si])
-				}(s)
-			}
-			swg.Wait()
-			for _, e := range serrs {
-				if e != nil {
-					_ = dist.Close()
-					return nil, e
-				}
-			}
-			return dist, nil
-		}
-
-		sq4Cfg := Config{
-			Dim: bench10KDim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: false,
-			M: 16, EfConstruction: 100, EfSearch: bench10KEf, InitialCapacity: bench10KCount/numShards + 256,
-		}
-		f.distSQ4Seq, err = buildSharded(sq4Cfg, DistributedConfig{
-			Routing: RoutingConsistentHash, ParallelWorkers: 0, DefaultEfSearch: bench10KEf,
-		})
-		if err != nil {
-			f.err = err
-			return
-		}
-		// Reuse the same underlying SQ4 shards for parallel-8 benchmark to avoid duplicate setup time.
-		parShards := make([]ShardSearcher, numShards)
-		for i := 0; i < numShards; i++ {
-			parShards[i] = f.distSQ4Seq.Shard(i)
-		}
-		f.distSQ4Par, err = NewDistributedIndex(DistributedConfig{
-			Routing: RoutingConsistentHash, ParallelWorkers: numShards, DefaultEfSearch: bench10KEf,
-		}, parShards)
-		if err != nil {
-			f.err = err
-			return
-		}
-
-		f.distSQ4TwoPhase, err = buildSharded(Config{
-			Dim: bench10KDim, Metric: MetricCosine, Quantization: QuantSQ4, KeepFloat32: true, RerankFactor: 4,
-			M: 16, EfConstruction: 100, EfSearch: bench10KEf, InitialCapacity: bench10KCount/numShards + 256,
-		}, DistributedConfig{
-			Routing: RoutingConsistentHash, ParallelWorkers: numShards, DefaultEfSearch: bench10KEf,
-			TwoPhaseRerank: true, RerankFactor: 4,
-		})
-		if err != nil {
-			f.err = err
-			return
-		}
-
-		f.distSQ8Par, err = buildSharded(Config{
-			Dim: bench10KDim, Metric: MetricCosine, Quantization: QuantSQ8, KeepFloat32: false,
-			M: 16, EfConstruction: 100, EfSearch: bench10KEf, InitialCapacity: bench10KCount/numShards + 256,
-		}, DistributedConfig{
-			Routing: RoutingConsistentHash, ParallelWorkers: numShards, DefaultEfSearch: bench10KEf,
-		})
-		if err != nil {
-			f.err = err
-			return
-		}
 	})
 	if fixtureBGEM3.err != nil {
 		b.Fatalf("BGEM3 fixture setup failed: %v", fixtureBGEM3.err)
@@ -721,57 +617,4 @@ func BenchmarkHNSWSearch1024D_10K_BGEM3_SQ4(b *testing.B) {
 func BenchmarkHNSWSearch1024D_10K_BGEM3_SQ4Rerank(b *testing.B) {
 	f := getFixtureBGEM3(b)
 	runSearchBench10K(b, f.idxSQ4Rer, f.queries, f.truthTop10, f.diskSQ4Rer, nil)
-}
-
-func runDistributedBench10K(b *testing.B, dist *DistributedIndex, queries [][]float32, truth [][]SearchResult) {
-	b.Helper()
-	ctx := context.Background()
-	scratch := NewDistributedScratchFor(dist, bench10KK)
-
-	var recallSum float64
-	for i, q := range queries {
-		res, err := dist.SearchInto(ctx, q, bench10KK, nil, scratch)
-		if err != nil {
-			b.Fatalf("Distributed SearchInto: %v", err)
-		}
-		if truth != nil {
-			recallSum += computeRecallAtK(res, truth[i])
-		}
-	}
-	avgRecall := recallSum / float64(len(queries))
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		q := queries[i%len(queries)]
-		if _, err := dist.SearchInto(ctx, q, bench10KK, nil, scratch); err != nil {
-			b.Fatalf("Distributed SearchInto: %v", err)
-		}
-	}
-	b.StopTimer()
-
-	sec := b.Elapsed().Seconds()
-	if sec > 0 {
-		b.ReportMetric(float64(b.N)/sec, "qps")
-		b.ReportMetric((sec*1e6)/float64(b.N), "us/op")
-	}
-	if truth != nil {
-		b.ReportMetric(avgRecall, "recall@10")
-	}
-}
-
-func BenchmarkHNSWDistributed8Shards1024D_10K(b *testing.B) {
-	f := getFixtureBGEM3(b)
-	b.Run("SQ4_Sequential", func(b *testing.B) {
-		runDistributedBench10K(b, f.distSQ4Seq, f.queries, f.truthTop10)
-	})
-	b.Run("SQ4_Parallel8", func(b *testing.B) {
-		runDistributedBench10K(b, f.distSQ4Par, f.queries, f.truthTop10)
-	})
-	b.Run("SQ4_F32_TwoPhase_Parallel8", func(b *testing.B) {
-		runDistributedBench10K(b, f.distSQ4TwoPhase, f.queries, f.truthTop10)
-	})
-	b.Run("SQ8_Parallel8", func(b *testing.B) {
-		runDistributedBench10K(b, f.distSQ8Par, f.queries, f.truthTop10)
-	})
 }

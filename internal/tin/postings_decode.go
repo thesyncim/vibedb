@@ -947,35 +947,6 @@ func addOneU32Scalar(dst []uint32) {
 	}
 }
 
-func prefixSumDocIDsScalar(first DocID, deltas []uint32, dst []DocID) {
-	n := len(deltas)
-	dst[0] = first
-	if n == 0 {
-		return
-	}
-	_ = dst[n]
-	id := first
-	i := 0
-	for ; i+4 <= n; i += 4 {
-		d0 := DocID(deltas[i])
-		d1 := DocID(deltas[i+1])
-		d2 := DocID(deltas[i+2])
-		d3 := DocID(deltas[i+3])
-		id += d0
-		dst[i+1] = id
-		id += d1
-		dst[i+2] = id
-		id += d2
-		dst[i+3] = id
-		id += d3
-		dst[i+4] = id
-	}
-	for ; i < n; i++ {
-		id += DocID(deltas[i])
-		dst[i+1] = id
-	}
-}
-
 // prefixSumDocIDsPlus1 computes dst[0] = first and
 // dst[k] = dst[k-1] + DocID(deltas[k-1]) + 1 for k = 1..len(deltas) using a
 // balanced 2-level reduction tree per 4-doc group to halve loop-carried
