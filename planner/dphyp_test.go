@@ -3,9 +3,75 @@ package planner
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"testing"
 	"time"
 )
+
+func TestDPhypSolverReuse(t *testing.T) {
+	// Force one solver through inline, flat and growing sparse tables, including
+	// a search abandoned after exhausting the pair budget.
+	s := dphypPool.New().(*dphypSolver)
+	var first JoinTreePlan
+	var saved string
+	for _, n := range []int{4, 8, 20, 14, 8, 4} {
+		hg := JoinHypergraph{
+			Relations: make([]JoinRelationSpec, n),
+			Config:    DefaultCostConfig(), Objective: DefaultObjective(),
+			MaxCsgCmpPairs: defaultMaxCsgCmpPairs,
+		}
+		for i := range n {
+			hg.Relations[i] = JoinRelationSpec{Name: fmt.Sprintf("r%d", i)}
+			if i > 0 {
+				hg.Edges = append(hg.Edges, JoinHyperedge{
+					Left: SingletonRel(i - 1), Right: SingletonRel(i), JoinType: JoinInner,
+					Predicates: []JoinEdgeInput{{Left: i - 1, Right: i, LeftCol: "id", RightCol: "parent"}},
+				})
+			}
+		}
+		want, ok := new(dphypSolver).plan(&hg)
+		if !ok {
+			t.Fatalf("fresh solver exceeded budget for chain of %d", n)
+		}
+		got, ok := s.plan(&hg)
+		if !ok || !reflect.DeepEqual(got, want) {
+			t.Fatalf("reused solver differs for chain of %d: got %+v, want %+v", n, got, want)
+		}
+		if first.Root == nil {
+			first, saved = got, got.Root.String()
+		}
+		hg.MaxCsgCmpPairs = 1
+		if _, ok := s.plan(&hg); ok {
+			t.Fatalf("chain of %d fit a one-pair budget", n)
+		}
+		if first.Root.String() != saved {
+			t.Fatal("solver reuse modified a returned tree")
+		}
+	}
+}
+
+func TestGreedyJoinCombinesPredicatesWithoutMutatingInput(t *testing.T) {
+	preds := []JoinEdgeInput{
+		{Left: 0, Right: 1, LeftCol: "id", RightCol: "parent"},
+		{LeftCol: "untouched"},
+	}
+	other := JoinEdgeInput{Left: 1, Right: 0, LeftCol: "org", RightCol: "org"}
+	plan := PlanJoinTree(JoinHypergraph{
+		DPhypMaxRelations: 1,
+		Relations:         []JoinRelationSpec{{Name: "a"}, {Name: "b"}},
+		Edges: []JoinHyperedge{
+			{Left: SingletonRel(0), Right: SingletonRel(1), JoinType: JoinInner, Predicates: preds[:1]},
+			{Left: SingletonRel(1), Right: SingletonRel(0), JoinType: JoinInner, Predicates: []JoinEdgeInput{other}},
+		},
+	})
+	if plan.Algorithm != "goo" || plan.CsgCmpPairs != 1 || plan.Root == nil ||
+		!reflect.DeepEqual(plan.Root.Edges, []JoinEdgeInput{preds[0], other}) {
+		t.Fatalf("expected one greedy join with both predicates, got %+v", plan)
+	}
+	if preds[1].LeftCol != "untouched" {
+		t.Fatal("merged predicates overwrote the input backing array")
+	}
+}
 
 func TestDPhypFindsBushyPlanStrictlyCheaperThanLeftDeep(t *testing.T) {
 	// 4 tables: A(50), B(10000), C(10000), D(50)

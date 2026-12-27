@@ -1,0 +1,448 @@
+package sql
+
+import "strconv"
+
+// scalar prints e where an operator of at least the given precedence may
+// follow or precede it: 1 concatenation, 2 addition, 3 multiplication, 4 a
+// sign, 5 a cast or subscript.
+func (p *printer) scalar(e *ScalarExpr, precedence int) {
+	if e == nil {
+		p.fail("a missing expression")
+		return
+	}
+	if scalarPrecedence(e) < precedence {
+		p.group(e)
+		return
+	}
+	switch e.Kind {
+	case ScalarPath:
+		p.path(e.Path)
+	case ScalarLiteral:
+		if e.Value.Type != SQLTypeUnknown {
+			p.fail("a typed operand")
+		}
+		p.operand(e.Value)
+	case ScalarNull:
+		p.word("NULL")
+	case ScalarUnary:
+		if e.Op == ScalarNegative {
+			p.word("-")
+		} else {
+			p.word("+")
+		}
+		p.scalar(e.Left, 4)
+	case ScalarBinary:
+		p.binary(e)
+	case ScalarAggregate:
+		p.scalarAggregate(e)
+	case ScalarCast:
+		p.cast(e)
+	case ScalarCase:
+		p.word("CASE")
+		if e.Left != nil {
+			p.scalar(e.Left, 1)
+		}
+		for i := range e.Whens {
+			p.word("WHEN")
+			if when := &e.Whens[i]; when.Predicate != nil {
+				p.expr(when.Predicate)
+			} else {
+				p.scalar(when.Match, 1)
+			}
+			p.word("THEN")
+			p.scalar(e.Whens[i].Result, 1)
+		}
+		if e.Else != nil {
+			p.word("ELSE")
+			p.scalar(e.Else, 1)
+		}
+		p.word("END")
+	case ScalarScore:
+		p.word("SCORE()")
+	case ScalarFunc:
+		p.word(e.Value.Text)
+		if len(e.Whens) == 0 && isNiladicBuiltinScalarFunc(e.Value.Text) {
+			return
+		}
+		p.raw("(")
+		p.list(len(e.Whens), func(i int) { p.scalar(e.Whens[i].Result, 1) })
+		p.raw(")")
+	case ScalarPredicate:
+		if e.Predicate().Kind == ExprConstant {
+			p.fail("a constant condition used as a value")
+		}
+		p.word("(")
+		p.expr(e.Predicate())
+		p.raw(")")
+	case ScalarSubquery:
+		if e.IsExists() {
+			p.word("EXISTS")
+		}
+		p.subquery(e.Subquery())
+	default:
+		p.fail("an unknown expression")
+	}
+}
+
+// scalarPrecedence is the binding strength of e's own text.
+func scalarPrecedence(e *ScalarExpr) int {
+	switch e.Kind {
+	case ScalarUnary:
+		return 4
+	case ScalarBinary:
+		switch e.Op {
+		case ScalarConcat, ScalarVecCosineDist, ScalarVecL2Dist, ScalarVecInnerProduct:
+			return 1
+		case ScalarAdd, ScalarSubtract:
+			return 2
+		case ScalarMultiply, ScalarDivide, ScalarModulo:
+			return 3
+		}
+	}
+	return 5
+}
+
+func (p *printer) group(e *ScalarExpr) {
+	if e.Kind == ScalarPredicate {
+		p.scalar(e, 5)
+		return
+	}
+	p.word("(")
+	p.scalar(e, 1)
+	p.raw(")")
+}
+
+func (p *printer) subquery(s *SelectStmt) {
+	p.word("(")
+	var spec *CorrelationSpec
+	if s != nil {
+		spec = s.Correlation
+	}
+	p.query(s, p.scope, spec)
+	p.raw(")")
+}
+
+func (p *printer) binary(e *ScalarExpr) {
+	operator := ""
+	switch e.Op {
+	case ScalarAdd:
+		operator = "+"
+	case ScalarSubtract:
+		operator = "-"
+	case ScalarMultiply:
+		operator = "*"
+	case ScalarDivide:
+		operator = "/"
+	case ScalarModulo:
+		operator = "%"
+	case ScalarConcat:
+		operator = "||"
+	case ScalarVecCosineDist:
+		operator = "<=>"
+	case ScalarVecL2Dist:
+		operator = "<->"
+	case ScalarVecInnerProduct:
+		operator = "<#>"
+	case ScalarSubscript:
+		// A path would take the subscript as one more path segment.
+		if e.Left.Kind == ScalarPath {
+			p.group(e.Left)
+		} else {
+			p.scalar(e.Left, 5)
+		}
+		p.raw("[")
+		p.scalar(e.Right, 1)
+		p.raw("]")
+		return
+	default:
+		if !e.Op.Conditional() {
+			p.fail("a comparison used as a value")
+			return
+		}
+		// The parser halves a longer argument list into the same nested pairs.
+		p.word([...]string{"COALESCE(", "GREATEST(", "LEAST(", "NULLIF("}[e.Op-ScalarCoalesce])
+		p.scalar(e.Left, 1)
+		p.raw(",")
+		p.scalar(e.Right, 1)
+		p.raw(")")
+		return
+	}
+	precedence := scalarPrecedence(e)
+	p.scalar(e.Left, precedence)
+	p.word(operator)
+	p.scalar(e.Right, precedence+1)
+}
+
+func (p *printer) cast(e *ScalarExpr) {
+	if e.TypedConstant {
+		p.typedConstant(e.Cast, e.CastHint, e.Left.Value)
+		return
+	}
+	if e.Cast == ScalarCastText && e.CastHint == ScalarCastHintNone && e.Left.Kind == ScalarPath && textStep(e.Left.Path) {
+		p.word("(")
+		p.printPath(e.Left.Path, true)
+		p.raw(")")
+		return
+	}
+	if e.Left.Kind == ScalarLiteral && e.Left.Value.Kind == OperandBool {
+		// A condition reads TRUE as complete before it sees a ::.
+		p.word("CAST(")
+		p.operand(e.Left.Value)
+		p.word("AS ")
+		defer p.raw(")")
+	} else {
+		p.scalar(e.Left, 5)
+		p.raw("::")
+	}
+	switch e.Cast {
+	case ScalarCastText:
+		p.raw(textTypeName(e.CastHint))
+	case ScalarCastNumeric:
+		p.raw(numericTypeName(e.CastHint))
+	case ScalarCastBoolean:
+		p.raw("bool")
+	case ScalarCastJSON:
+		p.raw("json")
+	case ScalarCastArray:
+		p.raw("text[]")
+	case ScalarCastVector:
+		p.raw("vector")
+	}
+}
+
+func textTypeName(hint ScalarCastHint) string {
+	switch hint {
+	case ScalarCastHintInterval:
+		return "interval"
+	case ScalarCastHintTimestamp:
+		return "timestamp"
+	case ScalarCastHintTimestamptz:
+		return "timestamptz"
+	case ScalarCastHintOther:
+		return "date"
+	}
+	return "text"
+}
+
+func numericTypeName(hint ScalarCastHint) string {
+	switch hint {
+	case ScalarCastHintInt2:
+		return "int2"
+	case ScalarCastHintInt4:
+		return "int4"
+	case ScalarCastHintInt8:
+		return "int8"
+	case ScalarCastHintFloat4:
+		return "float4"
+	case ScalarCastHintFloat8:
+		return "float8"
+	}
+	return "numeric"
+}
+
+// typedConstant prints type 'literal', which is not the cast 'literal'::type:
+// only the former has a type before the statement is planned.
+func (p *printer) typedConstant(target ScalarCastTarget, hint ScalarCastHint, value Operand) {
+	text := value.Text
+	switch target {
+	case ScalarCastText:
+		p.word(textTypeName(hint))
+	case ScalarCastBoolean:
+		p.word("bool")
+		text = strconv.FormatBool(value.Bool)
+	case ScalarCastNumeric:
+		p.word(numericTypeName(hint))
+	default:
+		p.fail("a constant of an unknown type")
+	}
+	p.str(text)
+}
+
+func aggregateName(agg AggKind) string {
+	switch agg {
+	case AggCount:
+		return "count("
+	case AggSum:
+		return "sum("
+	case AggAvg:
+		return "avg("
+	case AggMin:
+		return "min("
+	case AggMax:
+		return "max("
+	case AggStringAgg:
+		return "string_agg("
+	case AggArrayAgg:
+		return "array_agg("
+	case AggJsonAgg:
+		return "json_agg("
+	case AggBoolAnd:
+		return "bool_and("
+	default:
+		return "bool_or("
+	}
+}
+
+func (p *printer) aggregate(
+	agg AggKind, distinct bool, path *PathExpr, argument *ScalarExpr,
+	separator string, order []WindowOrderTerm, filter *Expr,
+) {
+	p.word(aggregateName(agg))
+	if distinct {
+		p.word("DISTINCT")
+	}
+	p.argument(agg == AggCount, path, argument)
+	if agg == AggStringAgg {
+		p.raw(",")
+		p.str(separator)
+	}
+	p.windowOrder(order)
+	p.raw(")")
+	if filter != nil {
+		p.word("FILTER (WHERE")
+		p.expr(filter)
+		p.raw(")")
+	}
+}
+
+// argument prints one aggregate or window argument; count(*) has none.
+func (p *printer) argument(star bool, path *PathExpr, scalar *ScalarExpr) {
+	switch {
+	case scalar != nil:
+		p.scalar(scalar, 1)
+	case path == nil && star:
+		p.word("*")
+	default:
+		p.path(path)
+	}
+}
+
+// scalarAggregate unpacks the aggregate that newAggregateCall packs into the
+// general expression fields.
+func (p *printer) scalarAggregate(e *ScalarExpr) {
+	var orderBuf [4]WindowOrderTerm
+	var order []WindowOrderTerm
+	if len(e.Whens) <= len(orderBuf) {
+		order = orderBuf[:len(e.Whens)]
+	} else {
+		order = make([]WindowOrderTerm, len(e.Whens))
+	}
+	for i := range e.Whens {
+		order[i].Scalar = e.Whens[i].Match
+		if tag := e.Whens[i].Result; tag != nil && len(tag.Value.Text) > 0 {
+			order[i].Desc = tag.Value.Text[0] == 'D'
+			switch tag.Value.Text[len(tag.Value.Text)-1] {
+			case 'F':
+				order[i].Nulls = WindowNullsFirst
+			case 'L':
+				order[i].Nulls = WindowNullsLast
+			}
+		}
+	}
+	var filter *Expr
+	if e.Right != nil {
+		filter = e.Right.Whens[0].Predicate
+	}
+	p.aggregate(e.Agg, e.TypedConstant, e.Path, e.Left, e.Value.Text, order, filter)
+}
+
+// --- windows --------------------------------------------------------------
+
+func (p *printer) window(w *WindowExpr) {
+	p.word([...]string{
+		"row_number(", "rank(", "dense_rank(", "lag(", "lead(", "count(", "sum(", "avg(", "min(", "max(",
+		"ntile(", "percent_rank(", "cume_dist(", "first_value(", "last_value(", "nth_value(",
+	}[w.Kind])
+	if w.Distinct {
+		p.word("DISTINCT")
+	}
+	switch w.Kind {
+	case WindowRowNumber, WindowRank, WindowDenseRank, WindowPercentRank, WindowCumeDist:
+	case WindowNTile:
+		p.operand(w.Buckets)
+	default:
+		p.argument(w.Kind == WindowCount, w.Argument, w.ArgumentScalar)
+	}
+	if w.HasNth {
+		p.raw(",")
+		p.operand(w.Nth)
+	}
+	if w.HasOffset {
+		p.raw(",")
+		p.operand(w.Offset)
+	}
+	if w.HasDefault {
+		p.raw(",")
+		if w.DefaultNull {
+			p.word("NULL")
+		} else {
+			p.operand(w.Default)
+		}
+	}
+	p.raw(")")
+	if w.FromLast {
+		p.word("FROM LAST")
+	}
+	if w.IgnoreNulls {
+		p.word("IGNORE NULLS")
+	}
+	p.word("OVER")
+	if w.DirectName {
+		p.ident(w.Spec.Name)
+	} else {
+		p.windowSpec(&w.Spec)
+	}
+}
+
+func (p *printer) windowSpec(spec *WindowSpec) {
+	p.word("(")
+	if spec.Name != "" {
+		p.ident(spec.Name)
+	}
+	if len(spec.PartitionBy) != 0 && !spec.PartitionInherited {
+		p.word("PARTITION BY")
+		p.list(len(spec.PartitionBy), func(i int) {
+			var scalar *ScalarExpr
+			if len(spec.PartitionScalars) != 0 {
+				scalar = spec.PartitionScalars[i]
+			}
+			p.key(spec.PartitionBy[i], scalar)
+		})
+	}
+	if !spec.OrderInherited {
+		p.windowOrder(spec.OrderBy)
+	}
+	if frame := &spec.Frame; frame.Explicit && !spec.FrameInherited {
+		p.word([...]string{"ROWS", "GROUPS", "RANGE"}[frame.Unit])
+		p.word("BETWEEN")
+		p.frameBound(&frame.Start)
+		p.word("AND")
+		p.frameBound(&frame.End)
+		if frame.ExclusionExplicit {
+			p.word([...]string{
+				"EXCLUDE NO OTHERS", "EXCLUDE CURRENT ROW", "EXCLUDE GROUP", "EXCLUDE TIES",
+			}[frame.Exclusion])
+		}
+	}
+	p.raw(")")
+}
+
+func (p *printer) windowOrder(terms []WindowOrderTerm) {
+	if len(terms) == 0 {
+		return
+	}
+	p.word("ORDER BY")
+	p.list(len(terms), func(i int) {
+		p.key(terms[i].Path, terms[i].Scalar)
+		p.direction(terms[i].Desc, terms[i].Nulls)
+	})
+}
+
+func (p *printer) frameBound(bound *WindowFrameBound) {
+	if bound.Kind == WindowPreceding || bound.Kind == WindowFollowing {
+		p.operand(bound.Offset)
+	}
+	p.word([...]string{
+		"UNBOUNDED PRECEDING", "PRECEDING", "CURRENT ROW", "FOLLOWING", "UNBOUNDED FOLLOWING",
+	}[bound.Kind])
+}

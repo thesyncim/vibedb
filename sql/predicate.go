@@ -573,7 +573,9 @@ func (p *Parser) parseScalarCondition(
 	opPos := p.tok.pos
 	p.advance()
 	if isArrayQuantifierToken(p.tok) {
-		return p.parseScalarArrayQuantTail(scalarCtx, left, op, pos, opPos)
+		return p.parseArrayQuantTail(scalarCtx, arrayQuantifier{
+			scalar: left, op: op, pos: pos,
+		}, opPos)
 	}
 	right, err := p.parseScalarExpression(scalarCtx)
 	if err != nil {
@@ -661,7 +663,9 @@ func (p *Parser) parseLeafTail(
 	operatorPos := p.tok.pos
 	p.advance()
 	if isArrayQuantifierToken(p.tok) {
-		return p.parsePathArrayQuantTail(ctx, agg, path, op, pos, operatorPos)
+		return p.parseArrayQuantTail(scalarContextForPredicate(ctx), arrayQuantifier{
+			agg: agg, path: path, op: op, pos: pos,
+		}, operatorPos)
 	}
 	pathComparison := ctx == ctxWhere || ctx == ctxJoin || p.inCaseTruth() ||
 		p.correlation != nil && p.correlation.capture != nil
