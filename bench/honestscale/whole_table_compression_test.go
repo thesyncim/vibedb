@@ -87,61 +87,32 @@ func gzipSize(cols [][]byte) int {
 	return total
 }
 
-func cascadeAndVCCSize(c *corpusTable) (cascadeBytes, cascadeVCCBytes int, err error) {
+func cascadeSize(c *corpusTable) (cascadeBytes int, err error) {
 	var cSc storeio.CascadeScratch
 	var dst []byte
-	perColInt := make([]int, len(c.ints))
-	perColStr := make([]int, len(c.strs))
 
-	for i, col := range c.ints {
+	for _, col := range c.ints {
 		dst, _, _, err = storeio.EncodeCascadeInt64Into(dst[:0], col, &cSc)
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
-		perColInt[i] = len(dst)
 		cascadeBytes += len(dst)
 	}
 	for _, col := range c.floats {
 		dst, _, _, err = storeio.EncodeCascadeFloat64Into(dst[:0], col, &cSc)
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		cascadeBytes += len(dst)
-	}
-	for i, col := range c.strs {
-		dst, _, _, err = storeio.EncodeCascadeBytesInto(dst[:0], col, &cSc)
-		if err != nil {
-			return 0, 0, err
-		}
-		perColStr[i] = len(dst)
-		cascadeBytes += len(dst)
-	}
-
-	// Build VCC MST over int + string columns (only keep VCC when strictly smaller).
-	var vccCols []storeio.VCC2ColumnInput
-	for _, col := range c.ints {
-		vccCols = append(vccCols, storeio.VCC2ColumnInput{Kind: storeio.VCC2Int64, Ints: col})
 	}
 	for _, col := range c.strs {
-		vccCols = append(vccCols, storeio.VCC2ColumnInput{Kind: storeio.VCC2String, Strings: col})
-	}
-	if len(vccCols) >= 2 && c.rows <= (1<<20) {
-		var vSc storeio.VCC2EncodeScratch
-		frame, _, verr := storeio.EncodeVCC2Into(nil, vccCols, nil, &vSc)
-		if verr == nil {
-			floatBytes := cascadeBytes
-			for _, n := range perColInt {
-				floatBytes -= n
-			}
-			for _, n := range perColStr {
-				floatBytes -= n
-			}
-			if len(frame)+floatBytes < cascadeBytes {
-				return cascadeBytes, len(frame) + floatBytes, nil
-			}
+		dst, _, _, err = storeio.EncodeCascadeBytesInto(dst[:0], col, &cSc)
+		if err != nil {
+			return 0, err
 		}
+		cascadeBytes += len(dst)
 	}
-	return cascadeBytes, cascadeBytes, nil
+	return cascadeBytes, nil
 }
 
 func makeWebAnalyticsCorpus(rows int) *corpusTable {
@@ -294,29 +265,27 @@ func TestWholeTableCompression(t *testing.T) {
 	}
 
 	t.Logf("=== Honest Whole-Table Compression (%d rows/corpus) ===", rows)
-	t.Logf("%-20s | %10s | %10s | %10s | %10s | %10s",
-		"Corpus", "Raw (B)", "LZ4 (x)", "gzip (x)", "VPC2 (x)", "VPC2+VCC(x)")
+	t.Logf("%-20s | %10s | %10s | %10s | %10s",
+		"Corpus", "Raw (B)", "LZ4 (x)", "gzip (x)", "VPC2 (x)")
 
-	var lz4All, gzAll, vpcAll, vccAll []float64
+	var lz4All, gzAll, vpcAll []float64
 	for _, c := range corpora {
 		rawBytes := c.rawBytes()
 		colBytes := c.columnRawBytes()
 		lB := lz4Size(colBytes)
 		gB := gzipSize(colBytes)
-		vpcB, vccB, err := cascadeAndVCCSize(c)
+		vpcB, err := cascadeSize(c)
 		if err != nil {
 			t.Fatalf("%s cascade error: %v", c.name, err)
 		}
 		lr := float64(rawBytes) / float64(lB)
 		gr := float64(rawBytes) / float64(gB)
 		vr := float64(rawBytes) / float64(vpcB)
-		vcr := float64(rawBytes) / float64(vccB)
 		lz4All = append(lz4All, lr)
 		gzAll = append(gzAll, gr)
 		vpcAll = append(vpcAll, vr)
-		vccAll = append(vccAll, vcr)
-		t.Logf("%-20s | %10d | %6d (%4.2fx) | %6d (%4.2fx) | %6d (%4.2fx) | %6d (%4.2fx)",
-			c.name, rawBytes, lB, lr, gB, gr, vpcB, vr, vccB, vcr)
+		t.Logf("%-20s | %10d | %6d (%4.2fx) | %6d (%4.2fx) | %6d (%4.2fx)",
+			c.name, rawBytes, lB, lr, gB, gr, vpcB, vr)
 	}
 
 	geoMean := func(xs []float64) float64 {
@@ -326,8 +295,8 @@ func TestWholeTableCompression(t *testing.T) {
 		}
 		return math.Exp(sum / float64(len(xs)))
 	}
-	t.Logf("GEO-MEAN (all 4, incl. uuid_hex_ctrl): LZ4=%.2fx | gzip=%.2fx | VPC2=%.2fx | VPC2+VCC=%.2fx",
-		geoMean(lz4All), geoMean(gzAll), geoMean(vpcAll), geoMean(vccAll))
-	t.Logf("GEO-MEAN (3 compressible corpora)     : LZ4=%.2fx | gzip=%.2fx | VPC2=%.2fx | VPC2+VCC=%.2fx",
-		geoMean(lz4All[:3]), geoMean(gzAll[:3]), geoMean(vpcAll[:3]), geoMean(vccAll[:3]))
+	t.Logf("GEO-MEAN (all 4, incl. uuid_hex_ctrl): LZ4=%.2fx | gzip=%.2fx | VPC2=%.2fx",
+		geoMean(lz4All), geoMean(gzAll), geoMean(vpcAll))
+	t.Logf("GEO-MEAN (3 compressible corpora)     : LZ4=%.2fx | gzip=%.2fx | VPC2=%.2fx",
+		geoMean(lz4All[:3]), geoMean(gzAll[:3]), geoMean(vpcAll[:3]))
 }

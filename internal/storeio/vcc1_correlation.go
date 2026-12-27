@@ -59,19 +59,6 @@ const (
 	VCCEncStrFDFromDict uint8 = 12
 )
 
-// VCCColMeta exposes validated zero-copy column metadata from a VCC MST frame.
-type VCCColMeta struct {
-	Kind      VCC2ColKind
-	Encoding  uint8
-	Parent    int // -1 for root
-	BitWidth  uint8
-	DictCount uint32
-	ExcCount  uint32
-	Mul       int64
-	Div       uint32
-	Bias      int64
-}
-
 // VCCScratch is the canonical alias for reusable correlation codec scratch.
 type VCCScratch = VCC1Scratch
 
@@ -395,36 +382,6 @@ func packU64LE(dst []byte, vals []uint64, bw uint8) {
 	}
 	for _, v := range vals {
 		acc |= v << accBits
-		accBits += uint(bw)
-		for accBits >= 8 {
-			dst[pos] = byte(acc)
-			pos++
-			acc >>= 8
-			accBits -= 8
-		}
-	}
-	if accBits > 0 {
-		dst[pos] = byte(acc)
-	}
-}
-
-func packI64DeltaLE(dst []byte, vals []int64, base int64, bw uint8) {
-	if bw == 0 || len(vals) == 0 {
-		return
-	}
-	baseU := uint64(base)
-	if bw == 64 {
-		for i, v := range vals {
-			binary.LittleEndian.PutUint64(dst[i*8:i*8+8], uint64(v)-baseU)
-		}
-		return
-	}
-	mask := (uint64(1) << bw) - 1
-	var acc uint64
-	var accBits uint
-	pos := 0
-	for _, v := range vals {
-		acc |= ((uint64(v) - baseU) & mask) << accBits
 		accBits += uint(bw)
 		for accBits >= 8 {
 			dst[pos] = byte(acc)
