@@ -389,10 +389,6 @@ func (c *pitrCursorTable) advanceString(key string, next uint64) bool {
 	return true
 }
 
-func (c *pitrCursorTable) len() int {
-	return c.index.Len()
-}
-
 func (c *pitrCursorTable) reserve(n int) {
 	c.index.Reserve(n)
 	if cap(c.values) < n {

@@ -1545,18 +1545,6 @@ type promLabels struct {
 	spans [][2]uint32
 }
 
-func (l *promLabels) set(key, val string) {
-	off := uint32(len(l.vals))
-	l.vals = append(l.vals, val...)
-	end := uint32(len(l.vals))
-	if idx, ok := l.index.GetString(key); ok {
-		l.spans[idx] = [2]uint32{off, end}
-		return
-	}
-	l.index.PutString(key, uint32(len(l.spans)))
-	l.spans = append(l.spans, [2]uint32{off, end})
-}
-
 func (l *promLabels) setBytes(key string, val []byte) {
 	off := uint32(len(l.vals))
 	l.vals = append(l.vals, val...)

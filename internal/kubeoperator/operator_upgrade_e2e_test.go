@@ -77,16 +77,6 @@ func (p *e2ePodRuntime) coordinator() *gatewayruntime.UpgradeCoordinator {
 	return p.coord
 }
 
-func (p *e2ePodRuntime) endpoint() clusterversion.PeerPrefaceEndpoint {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return clusterversion.PeerPrefaceEndpoint{
-		NodeID:  p.name,
-		Profile: p.profile,
-		Version: p.version,
-	}
-}
-
 // e2eClusterBackend runs a live 3-shard + 2-gateway cluster with real
 // UpgradeCoordinator HTTP servers on every pod plus a real HTTP ClusterAdmin
 // server wired to kubeoperator.HTTPClusterAdminClient.

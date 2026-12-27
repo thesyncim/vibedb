@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibejson"
 )
@@ -20,7 +21,7 @@ import (
 // Provision the original directory from the prepared inventory and its exact
 // authenticated certificates. The immutable file is shared by all frontends;
 // runtime startup cannot manufacture membership or capacity records.
-func writeDevInitialNodeDirectory(cluster devClusterManifest, issued map[string]devIssuedIdentity) error {
+func writeDevInitialNodeDirectory(cluster devClusterManifest, issued *bytemap.Table[devIssuedIdentity]) error {
 	path := filepath.Join(filepath.Dir(cluster.CatalogPath), "initial-node-directory.vibejson")
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -33,8 +34,10 @@ func writeDevInitialNodeDirectory(cluster devClusterManifest, issued map[string]
 	}
 	records := make([]gateway.NodeRecord, 0, len(cluster.NodeManifests))
 	for index, node := range cluster.NodeManifests {
-		physical, frontend := issued[node.Certificate], issued[node.GatewayCertificate]
+		var physical, frontend devIssuedIdentity
 		if issued != nil {
+			physical, _ = issued.GetString(node.Certificate)
+			frontend, _ = issued.GetString(node.GatewayCertificate)
 			if physical.node == frontend.node || !physical.matches(node.Certificate, node.Key, cluster.Roots) || !frontend.matches(node.GatewayCertificate, node.GatewayKey, cluster.Roots) {
 				return errDevCluster
 			}

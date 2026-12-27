@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -60,7 +61,7 @@ var errDevCluster = errors.New("vibedb: invalid local development cluster")
 
 type devClusterOptions struct {
 	promotionHosts     [3]string
-	issued             map[string]devIssuedIdentity
+	issued             *bytemap.Table[devIssuedIdentity]
 	promotion          bool
 	root, shardBinary  string
 	replicas           int
