@@ -2,8 +2,6 @@ package gatewayruntime
 
 import (
 	"context"
-	"errors"
-	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rebalance"
@@ -71,39 +69,4 @@ func newGatewayReplicaMoveController(
 
 type replicaMovePassRunner interface {
 	RunPass(context.Context) (rebalanceexec.ControllerPass, error)
-}
-
-// runReplicaMoveController is the shipped gateway scheduling loop. It owns no
-// queue and performs no speculative retries: each pass reopens the RF3 catalog
-// directory, then advances each move through one journaled evidence boundary.
-func runReplicaMoveController(
-	ctx context.Context,
-	controller replicaMovePassRunner,
-	interval time.Duration,
-	logf func(string, ...any),
-) {
-	if ctx == nil || controller == nil || interval <= 0 || logf == nil {
-		return
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		started := time.Now()
-		pass, err := controller.RunPass(ctx)
-		observeMovePass(ctx, pass, err, time.Since(started), logf)
-		if err != nil && !errors.Is(err, context.Canceled) {
-			logf("gateway: replica move controller: %v", err)
-		} else if pass.Advanced != 0 || pass.Completed != 0 || pass.AbandonmentDeleted != 0 {
-			logf(
-				"gateway: replica move controller advanced %d/%d move(s), completed %d; abandoned %d/%d witnessed (%d scanned, %d bytes)",
-				pass.Advanced, pass.Moves, pass.Completed, pass.AbandonmentDeleted,
-				pass.AbandonmentWitnessed, pass.AbandonmentScanned, pass.AbandonmentBytes,
-			)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
-	}
 }

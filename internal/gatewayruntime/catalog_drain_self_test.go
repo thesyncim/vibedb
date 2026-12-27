@@ -65,7 +65,7 @@ func TestGatewayCatalogDrainAuthenticatesOwnRosterMember(t *testing.T) {
 		}()
 		return client, nil
 	}
-	coordinator, err := newGatewayClusterDrainCertifier(domain, profile, deadline, deadline, deadline, dial,
+	coordinator, _, err := newGatewayClusterDrainCertifier(domain, profile, deadline, deadline, deadline, dial,
 		[]gatewayControlEndpoint{{Member: member, Address: "local-gateway-control"}}, 1)
 	if err != nil {
 		t.Fatal(err)

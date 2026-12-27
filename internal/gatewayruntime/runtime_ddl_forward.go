@@ -41,7 +41,7 @@ const (
 type gatewayDDLForwardContextKey struct{}
 
 type gatewayDDLForwardRequest struct {
-	// Op must be first for exactOperationCandidate.
+	// The gateway dispatches on the first unescaped op field.
 	Op                 string                 `json:"op"`
 	JobID              uint64                 `json:"job_id,omitempty"`
 	Actor              string                 `json:"actor"`
@@ -127,9 +127,7 @@ func (runtime *Runtime) openDDL() error {
 		client, err := servicetls.NewClient(servicetls.ClientOptions{
 			TLS: config.TLSProfile, Class: rafttransport.TrafficGatewayClient,
 			Endpoints: []servicetls.Endpoint{{Address: config.DDLOwnerAddress, Node: config.DDLOwnerNode}},
-			Dial: func(ctx context.Context, address string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "tcp", address)
-			}, HandshakeDeadline: servicetls.FixedDeadline(config.TLSHandshakeTimeout),
+			Dial:      dialGatewayTCP, HandshakeDeadline: servicetls.FixedDeadline(config.TLSHandshakeTimeout),
 			MaxConnections: 16, MaxHandshakes: 16,
 		})
 		if err != nil {

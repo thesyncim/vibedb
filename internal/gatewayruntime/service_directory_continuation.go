@@ -16,7 +16,7 @@ import (
 // publishFrontendContinuationGrant performs the post-CAS half of a frontend
 // drain.  Admission has already been closed by syncFrontendDrainFromDirectory;
 // this call captures the exact still-open sockets and commits their immutable
-// grant before applyLiveControlDirectory installs the enforcing gate.  A
+// grant before the live directory installs the enforcing gate.  A
 // concurrent runtime can safely race this call because the catalog row is
 // updated with a digest-fenced CAS and the next directory tick re-reads it.
 func (runtime *Runtime) publishFrontendContinuationGrant(

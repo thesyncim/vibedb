@@ -182,7 +182,7 @@ func TestNativeDataRequestCandidateRequiresFirstUnescapedOperation(t *testing.T)
 		`{"op":"put" garbage`,
 	}
 	for _, source := range accepted {
-		if !nativeDataRequestCandidate([]byte(source)) {
+		if classifyServeEnvelope([]byte(source)) != serveNativeData {
 			t.Fatalf("candidate rejected %q", source)
 		}
 	}
@@ -193,7 +193,7 @@ func TestNativeDataRequestCandidateRequiresFirstUnescapedOperation(t *testing.T)
 		`{"op":"getter","table":"docs"}`,
 	}
 	for _, source := range rejected {
-		if nativeDataRequestCandidate([]byte(source)) {
+		if classifyServeEnvelope([]byte(source)) == serveNativeData {
 			t.Fatalf("candidate accepted %q", source)
 		}
 	}

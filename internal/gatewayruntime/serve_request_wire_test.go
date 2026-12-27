@@ -206,3 +206,39 @@ func BenchmarkServeRequestWireDecode(b *testing.B) {
 		}
 	}
 }
+
+func TestServeEnvelopeDispatchZeroAlloc(t *testing.T) {
+	for _, test := range []struct {
+		line string
+		kind serveEnvelopeKind
+	}{
+		{" { \t\"op\" : \"rbac_forward\" }", serveCatalogForward},
+		{`{"op":"object_forward"}`, serveCatalogForward},
+		{`{"op":"ddl_forward"}`, serveDDLForward},
+		{`{"op":"ddl_batch_forward","sql":"SELECT 1"}`, serveDDLForward},
+		{`{"op":"schema_settle"}`, serveDDLForward},
+		{`{"op":"issuer_open"}`, serveIssuerOpen},
+		{`{"op":"ack_exec_batch"}`, serveBatchAck},
+		{`{"op":"get","table":"docs","key":"abcdef"}`, serveNativeData},
+		{`{"op":"exec_batch"`, serveExecBatch},
+		{`{"op":"backup_release"}`, serveBackup},
+		{`{"op":"query","sql":"SELECT * FROM documents WHERE id = 1"}`, serveStandard},
+		{`{"op":"exec_batch"x}`, serveStandard},
+		{`{"op":"exec_batch`, serveStandard},
+		{`{"op":"exec_\u0062atch"}`, serveStandard},
+		{`{"op":"ddl_batch_forward_extra"}`, serveStandard},
+		{`{"sql":"","op":"object_forward"}`, serveStandard},
+	} {
+		line := []byte(test.line)
+		if got := classifyServeEnvelope(line); got != test.kind {
+			t.Fatalf("classify %q = %d, want %d", line, got, test.kind)
+		}
+		if allocs := testing.AllocsPerRun(100, func() {
+			if classifyServeEnvelope(line) != test.kind || clusterControlRequestCandidate(line) {
+				t.Fatal("unexpected dispatch")
+			}
+		}); allocs != 0 {
+			t.Fatalf("classify %q allocated %v times", line, allocs)
+		}
+	}
+}

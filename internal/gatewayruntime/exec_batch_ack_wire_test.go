@@ -102,7 +102,7 @@ func TestDurableExecBatchAckCandidateRequiresExactFirstOperation(t *testing.T) {
 		`{"op":"ack_exec_batch"}`,
 		`{ "op" : "ack_exec_batch" }`,
 	} {
-		if !durableExecBatchAckRequestCandidate([]byte(source)) {
+		if classifyServeEnvelope([]byte(source)) != serveBatchAck {
 			t.Fatalf("candidate rejected %q", source)
 		}
 	}
@@ -111,7 +111,7 @@ func TestDurableExecBatchAckCandidateRequiresExactFirstOperation(t *testing.T) {
 		`{"op":"ack_exec_batch_suffix"}`,
 		`{"op":"exec_batch"}`,
 	} {
-		if durableExecBatchAckRequestCandidate([]byte(source)) {
+		if classifyServeEnvelope([]byte(source)) == serveBatchAck {
 			t.Fatalf("non-candidate accepted %q", source)
 		}
 	}

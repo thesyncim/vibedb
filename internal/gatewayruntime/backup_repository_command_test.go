@@ -68,7 +68,7 @@ func testBackupRuntime(t *testing.T, repository *clusterbackup.BackupRepository,
 func serveBackupLine(t *testing.T, runtime gatewayBackupOperator, line string) string {
 	t.Helper()
 	raw := []byte(line)
-	if !gatewayBackupRequestCandidate(raw) || validateGatewayBackupEnvelope(raw) != nil {
+	if classifyServeEnvelope(raw) != serveBackup || validateGatewayBackupEnvelope(raw) != nil {
 		t.Fatalf("canonical envelope rejected: %s", line)
 	}
 	var request serveRequest

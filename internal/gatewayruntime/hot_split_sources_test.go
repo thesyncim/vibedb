@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -16,6 +17,14 @@ import (
 	"github.com/thesyncim/vibedb/store"
 	vibejson "github.com/thesyncim/vibejson"
 )
+
+func persistGatewaySplitPlacement(p sqldriver.ReplicatedPlacementProfile) persistedGatewaySplitPlacement {
+	return persistedGatewaySplitPlacement{
+		Format: p.Format, ShardKeys: slices.Clone(p.ShardKeys),
+		TupleVersion: uint16(p.TupleVersion), MapperVersion: uint16(p.MapperVersion),
+		RangeStart: p.Range.Start, RangeEnd: p.Range.End.Point, RangeEndMax: p.Range.End.Max,
+	}
+}
 
 func TestGatewaySplitSourceCanonicalBounds(t *testing.T) {
 	_, persisted := gatewayReplicaManifestFixture(t)

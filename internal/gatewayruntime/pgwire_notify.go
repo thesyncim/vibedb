@@ -56,17 +56,7 @@ func (t *gatewayControlNotifyTransport) PeerIDs() []string {
 				seen[ep.Member.Node] = struct{}{}
 				nodes = append(nodes, ep.Member.Node)
 			}
-			slices.SortFunc(nodes, func(a, b rafttransport.NodeID) int {
-				for i := range a {
-					if a[i] < b[i] {
-						return -1
-					}
-					if a[i] > b[i] {
-						return 1
-					}
-				}
-				return 0
-			})
+			slices.SortFunc(nodes, compareNodeIDs)
 		}
 	}
 	if len(nodes) == 0 {

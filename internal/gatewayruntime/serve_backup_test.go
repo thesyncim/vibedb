@@ -155,7 +155,7 @@ func TestGatewayBackupRawEnvelopeIsExactAndCanonical(t *testing.T) {
 	operation := sha256.Sum256([]byte("raw operation"))
 	id := hex.EncodeToString(operation[:])
 	valid := []byte(`{"op":"backup","backup_id":"` + id + `"}`)
-	if !gatewayBackupRequestCandidate(valid) || validateGatewayBackupEnvelope(valid) != nil {
+	if classifyServeEnvelope(valid) != serveBackup || validateGatewayBackupEnvelope(valid) != nil {
 		t.Fatal("canonical envelope rejected")
 	}
 	invalid := [][]byte{

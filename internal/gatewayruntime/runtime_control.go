@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/clusterbackup"
@@ -72,9 +71,7 @@ func (runtime *Runtime) openReplicaControl() error {
 	handshakeDeadline := servicetls.FixedDeadline(config.TLSHandshakeTimeout)
 	readDeadline := servicetls.FixedDeadline(time.Duration(manifest.Bounds.ReadTimeout) * time.Millisecond)
 	writeDeadline := servicetls.FixedDeadline(time.Duration(manifest.Bounds.WriteTimeout) * time.Millisecond)
-	dial := func(ctx context.Context, address string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "tcp", address)
-	}
+	dial := dialGatewayTCP
 	shardEndpoints := manifest.Shards
 	if runtime.controlDirectory != nil {
 		shardEndpoints = mergeGatewayShardControlEndpoints(
@@ -104,7 +101,7 @@ func (runtime *Runtime) openReplicaControl() error {
 			gatewayEndpoints, controlDirectoryGatewayEndpoints(runtime.controlDirectory),
 		)
 	}
-	drainer, clusterOpener, err := newGatewayClusterDrainCertifierWithOpener(
+	drainer, clusterOpener, err := newGatewayClusterDrainCertifier(
 		trust, profile, handshakeDeadline, readDeadline, writeDeadline, dial,
 		gatewayEndpoints, int(manifest.Bounds.MaxConcurrentDrains),
 	)

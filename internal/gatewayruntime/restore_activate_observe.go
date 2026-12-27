@@ -49,7 +49,7 @@ func probeGatewayRestoreCatalogReplica(parent context.Context, profile *rafttran
 ) (gateway.ReplicatedEndpoint, error) {
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
-	raw, err := dialGatewayRestore(ctx, endpoint.Address)
+	raw, err := dialGatewayTCP(ctx, endpoint.Address)
 	if err != nil {
 		return gateway.ReplicatedEndpoint{}, err
 	}

@@ -55,11 +55,6 @@ type persistedGatewaySplitPlacement struct {
 	RangeEndMax   bool     `json:"range_end_max"`
 }
 
-func persistGatewaySplitPlacement(p sqldriver.ReplicatedPlacementProfile) persistedGatewaySplitPlacement {
-	return persistedGatewaySplitPlacement{Format: p.Format, ShardKeys: slices.Clone(p.ShardKeys), TupleVersion: uint16(p.TupleVersion), MapperVersion: uint16(p.MapperVersion),
-		RangeStart: p.Range.Start, RangeEnd: p.Range.End.Point, RangeEndMax: p.Range.End.Max}
-}
-
 func (p persistedGatewaySplitPlacement) open() sqldriver.ReplicatedPlacementProfile {
 	return sqldriver.ReplicatedPlacementProfile{Format: p.Format, ShardKeys: slices.Clone(p.ShardKeys), TupleVersion: distribution.TupleVersion(p.TupleVersion), MapperVersion: distribution.MapperVersion(p.MapperVersion),
 		Range: distribution.KeyRange{Start: p.RangeStart, End: distribution.KeyspaceEnd{Point: p.RangeEnd, Max: p.RangeEndMax}}}

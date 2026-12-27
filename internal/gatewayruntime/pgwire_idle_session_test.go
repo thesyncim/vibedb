@@ -13,7 +13,23 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
+	"github.com/thesyncim/vibedb/pgwire"
 )
+
+func startGatewayPostgreSQLWithOptions(
+	ctx context.Context,
+	opts PGEndpointOptions,
+	executor *gateway.Executor,
+	authority serviceauthz.Authority,
+	write func(context.Context, serviceauthz.Authority, gateway.Query) (*gateway.Result, error),
+	logf func(string, ...any),
+) (*pgwire.Server, error) {
+	server, err := preparePGServer(ctx, opts, executor, authority, write)
+	if err != nil {
+		return nil, err
+	}
+	return servePGServer(ctx, server, opts, logf, nil, nil)
+}
 
 // The cluster's PostgreSQL endpoint never closes a session for being idle:
 // idle_session_timeout starts at zero, and a session that waits between
@@ -43,7 +59,7 @@ func TestGatewayPostgreSQLEndpointHasNoIdleClose(t *testing.T) {
 		}
 	}
 	server, err := startGatewayPostgreSQLWithOptions(ctx, PGEndpointOptions{Address: "127.0.0.1:0"},
-		exec, authority, nil, logf, nil)
+		exec, authority, nil, logf)
 	if err != nil {
 		t.Fatalf("start PostgreSQL endpoint: %v", err)
 	}

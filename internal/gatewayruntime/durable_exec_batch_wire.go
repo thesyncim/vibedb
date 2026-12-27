@@ -31,18 +31,6 @@ var durableExecBatchDecoder = func() vibejson.Decoder[durableExecBatchEnvelope] 
 	return decoder
 }()
 
-func validateDurableExecBatchEnvelope(raw []byte) error {
-	if len(raw) == 0 || len(raw) > maxServeRequestBytes {
-		return errInvalidDurableExecBatch
-	}
-	var request serveRequest
-	var scratch serveRequestDecodeScratch
-	if decodeDurableExecBatchRequest(raw, &request, &scratch) != nil {
-		return errInvalidDurableExecBatch
-	}
-	return nil
-}
-
 func decodeDurableExecBatchRequest(raw []byte, request *serveRequest,
 	scratch *serveRequestDecodeScratch) error {
 	if request == nil || scratch == nil || len(raw) == 0 || len(raw) > maxServeRequestBytes {
@@ -124,8 +112,4 @@ func (envelope *durableExecBatchEnvelope) UnmarshalVibeJSON(
 		return cursor, errInvalidDurableExecBatch
 	}
 	return cursor, nil
-}
-
-func durableExecBatchRequestCandidate(raw []byte) bool {
-	return exactOperationCandidate(raw, []byte(`"exec_batch"`))
 }

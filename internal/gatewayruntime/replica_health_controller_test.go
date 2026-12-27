@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -316,28 +317,33 @@ type oneReplicaHealthPass struct {
 
 func (runner *oneReplicaHealthPass) RunPass(context.Context) (gatewayReplicaHealthPass, error) {
 	runner.calls++
-	runner.cancel()
+	if runner.cancel != nil {
+		runner.cancel()
+	}
 	return gatewayReplicaHealthPass{Certificates: 2, Submitted: 1}, nil
 }
 
 func TestRunReplicaHealthControllerStartsImmediately(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	runner := &oneReplicaHealthPass{cancel: cancel}
-	var logs int
-	runReplicaHealthController(ctx, runner, time.Hour, func(string, ...any) { logs++ })
-	if runner.calls != 1 || logs != 1 {
-		t.Fatalf("calls=%d logs=%d", runner.calls, logs)
-	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checkReplicaControllerPass(t, ctx, &oneReplicaHealthRevisionPass{}, &oneReplicaHealthPass{cancel: cancel}, &oneReplicaMovePass{})
 }
 
 func TestReplicaControllerLifecycleJoinsBothLoops(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	moves := &oneReplicaMovePass{cancel: cancel}
-	health := &oneReplicaHealthPass{cancel: cancel}
-	revisions := &oneReplicaHealthRevisionPass{cancel: cancel}
-	done, err := startGatewayReplicaControllers(
-		ctx, revisions, moves, health, time.Hour, func(string, ...any) {},
-	)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checkReplicaControllerPass(t, ctx, &oneReplicaHealthRevisionPass{cancel: cancel},
+		&oneReplicaHealthPass{cancel: cancel}, &oneReplicaMovePass{cancel: cancel})
+}
+
+// Exercise the same scheduler when cancellation arrives at different stages
+// of the first pass. All three stages must finish before the loop exits.
+func checkReplicaControllerPass(t *testing.T, ctx context.Context, revisions *oneReplicaHealthRevisionPass,
+	health *oneReplicaHealthPass, moves *oneReplicaMovePass) {
+	t.Helper()
+	var logs []string
+	done, err := startGatewayReplicaControllers(ctx, revisions, moves, health, time.Hour,
+		func(format string, _ ...any) { logs = append(logs, format) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,6 +351,10 @@ func TestReplicaControllerLifecycleJoinsBothLoops(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("replica controllers did not join after cancellation")
+	}
+	if len(logs) != 3 || !strings.Contains(logs[0], "revision controller published") ||
+		!strings.Contains(logs[1], "health controller submitted") || !strings.Contains(logs[2], "move controller advanced") {
+		t.Fatalf("unexpected pass logs: %v", logs)
 	}
 	if revisions.calls != 1 || moves.calls != 1 || health.calls != 1 {
 		t.Fatalf("revision calls=%d move calls=%d health calls=%d",
@@ -361,7 +371,9 @@ func (runner *oneReplicaHealthRevisionPass) RunPass(
 	context.Context,
 ) (gatewayReplicaHealthRevisionPass, error) {
 	runner.calls++
-	runner.cancel()
+	if runner.cancel != nil {
+		runner.cancel()
+	}
 	return gatewayReplicaHealthRevisionPass{Groups: 1, Published: 1}, nil
 }
 

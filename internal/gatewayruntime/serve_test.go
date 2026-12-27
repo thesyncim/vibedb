@@ -12,10 +12,19 @@ import (
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/shardservice"
 	"github.com/thesyncim/vibedb/shardservice/shardtest"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
+
+func newGateway(catalogPath string) (*gateway.Executor, *gateway.CatalogHolder, error) {
+	return newGatewayWithDial(catalogPath, nil, serviceauthz.Authority{}, nil, 0, nil)
+}
+
+func serveGateway(ctx context.Context, listener net.Listener, exec *gateway.Executor, logf func(string, ...any)) error {
+	return serveGatewayDurableData(ctx, listener, exec, nil, nil, logf)
+}
 
 // serveShard is one in-process shard server bound to a real loopback listener,
 // plus the ownership coordinates a request must carry to be admitted.

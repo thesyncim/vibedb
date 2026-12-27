@@ -2,6 +2,9 @@ package gatewayruntime
 
 import (
 	"context"
+	"fmt"
+	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -11,6 +14,62 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
+
+// Only apply the live projection if the reader still exposes the fixture's cut.
+func (runtime *Runtime) applyLiveControlDirectory(
+	ctx context.Context, cut gateway.ReplicatedControlDirectorySnapshot,
+) error {
+	if runtime == nil || runtime.controlDirectory == nil || ctx == nil {
+		return errGatewayControlDirectory
+	}
+	projection, err := runtime.readLiveControlDirectoryProjection(ctx)
+	if err != nil {
+		return err
+	}
+	if projection.cut.Revision != cut.Revision || projection.cut.CatalogGeneration != cut.CatalogGeneration ||
+		!reflect.DeepEqual(projection.cut.Nodes, cut.Nodes) {
+		return fmt.Errorf("%w: source cut changed while applying live control directory", errGatewayControlDirectory)
+	}
+	return runtime.applyLiveControlDirectoryProjection(ctx, projection)
+}
+
+type versionedDirectoryFixture struct {
+	gateway.DirectoryReader
+	nodes []gateway.NodeRecord
+}
+
+func (reader versionedDirectoryFixture) ReadNodeDirectory(context.Context) ([]gateway.NodeRecord, uint64, error) {
+	return reader.nodes, 10, nil
+}
+
+func TestServiceDirectoryVersionedReaderRetainsHistory(t *testing.T) {
+	_, node, _, _, _ := frontendDrainSourceTestFixture(t)
+	old := node
+	old.Incarnation--
+	other := node
+	other.NodeID[0]++
+	other.CatalogGeneration++
+	reader := versionedDirectoryFixture{nodes: []gateway.NodeRecord{other, old, node, old}}
+	snapshot, err := readGatewayControlDirectoryCut(t.Context(), reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.Revision != 10 || snapshot.CatalogGeneration != other.CatalogGeneration ||
+		len(snapshot.Nodes) != 2 || snapshot.Nodes[0] != node || snapshot.Nodes[1] != other {
+		t.Fatalf("unexpected current directory: %+v", snapshot)
+	}
+	snapshot.Nodes[0].Revision++
+	if !slices.Equal(reader.nodes, []gateway.NodeRecord{other, old, node, old}) {
+		t.Fatal("live directory overwrote reader-owned history")
+	}
+
+	conflict := node
+	conflict.ControlAddress = "127.0.0.1:9103"
+	reader.nodes = []gateway.NodeRecord{node, conflict}
+	if _, err := readGatewayControlDirectoryCut(t.Context(), reader); err != errGatewayControlDirectory {
+		t.Fatalf("same incarnation with different control addresses: %v", err)
+	}
+}
 
 type runtimeCanonicalCutReaderTest struct {
 	gateway.DirectoryReader
