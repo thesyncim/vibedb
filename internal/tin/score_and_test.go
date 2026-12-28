@@ -38,7 +38,7 @@ func TestScoreAndTopK(t *testing.T) {
 					}
 					for _, topK := range []int{1, 5, 50, 0} {
 						got := ix.Score(q, topK, nil)
-						want := oldTopK(ix, q, topK)
+						want := ix.oldTopK(q, topK)
 						if !scoredRankEqual(got, want) {
 							t.Fatalf("n=%d seal=%v kids=%v boosts=%v topK=%d:\n got=%v\nwant=%v",
 								n, seal, ks, bs, topK, got, want)

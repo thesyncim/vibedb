@@ -166,7 +166,7 @@ func TestSealedContiguousHighDocIDOverflow(t *testing.T) {
 
 	// linearBlockRow must find both math.MaxUint64-1 and math.MaxUint64.
 	for _, target := range []DocID{DocID(math.MaxUint64 - 1), DocID(math.MaxUint64)} {
-		if _, ok := linearBlockRow(p.sealed, lastBlk, target); !ok {
+		if _, ok := p.sealed.linearBlockRow(lastBlk, target); !ok {
 			t.Fatalf("linearBlockRow missed high DocID %#x", uint64(target))
 		}
 	}

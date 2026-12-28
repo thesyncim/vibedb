@@ -67,7 +67,7 @@ func lexemeOrderKey(lex []byte) uint64 {
 	}
 }
 
-// finalizeTSVector turns the staged tokens in dst.rawToks into the vector:
+// finalize turns the staged tokens in v.rawToks into the vector:
 // each distinct lexeme once, in byte order, with its positions ascending and
 // deduplicated (of two entries at one position the higher weight is kept).
 //
@@ -76,28 +76,28 @@ func lexemeOrderKey(lex []byte) uint64 {
 // are chained in staging order, which is ascending position order for every
 // tokenizer; a chain that is not ascending (a parsed literal can list
 // positions in any order) is sorted on its own.
-func finalizeTSVector(dst *TSVector) {
-	toks := dst.rawToks
+func (v *TSVector) finalize() {
+	toks := v.rawToks
 	n := len(toks)
 	if n == 0 {
 		return
 	}
-	rawArena := dst.rawArena
+	rawArena := v.rawArena
 
 	size := 16
 	for size < 2*n {
 		size <<= 1
 	}
-	if cap(dst.lexSlots) < size {
-		dst.lexSlots = make([]uint32, size)
+	if cap(v.lexSlots) < size {
+		v.lexSlots = make([]uint32, size)
 	}
-	slots := dst.lexSlots[:size]
+	slots := v.lexSlots[:size]
 	clear(slots)
-	if cap(dst.lexNext) < n {
-		dst.lexNext = make([]uint32, n, max(n, 2*cap(dst.lexNext)))
+	if cap(v.lexNext) < n {
+		v.lexNext = make([]uint32, n, max(n, 2*cap(v.lexNext)))
 	}
-	next := dst.lexNext[:n]
-	groups := dst.lexGroups[:0]
+	next := v.lexNext[:n]
+	groups := v.lexGroups[:0]
 	mask := uint32(size - 1)
 
 	for i := range toks {
@@ -126,7 +126,7 @@ func finalizeTSVector(dst *TSVector) {
 			}
 		}
 	}
-	dst.lexGroups = groups
+	v.lexGroups = groups
 
 	// Reuse dead hash table slots as a 256-bucket MSB-radix index array so we
 	// sort 4-byte uint32 indices instead of swapping 32-byte lexGroup structs.
@@ -165,9 +165,9 @@ func finalizeTSVector(dst *TSVector) {
 
 	for _, gi := range order {
 		g := &groups[gi]
-		arenaOff := uint32(len(dst.Arena))
-		dst.Arena = append(dst.Arena, rawArena[g.off:g.off+g.length]...)
-		posOff := len(dst.Positions)
+		arenaOff := uint32(len(v.Arena))
+		v.Arena = append(v.Arena, rawArena[g.off:g.off+g.length]...)
+		posOff := len(v.Positions)
 
 		ascending := true
 		hasDupPos := false
@@ -183,9 +183,9 @@ func finalizeTSVector(dst *TSVector) {
 				hasDupPos = true
 			}
 			last = pos
-			dst.Positions = append(dst.Positions, pos)
+			v.Positions = append(v.Positions, pos)
 		}
-		positions := dst.Positions[posOff:]
+		positions := v.Positions[posOff:]
 		kept := len(positions)
 		if !ascending || hasDupPos {
 			if !ascending {
@@ -202,10 +202,10 @@ func finalizeTSVector(dst *TSVector) {
 				positions[kept] = pos
 				kept++
 			}
-			dst.Positions = dst.Positions[:posOff+kept]
+			v.Positions = v.Positions[:posOff+kept]
 		}
 
-		dst.Entries = append(dst.Entries, LexemeEntry{
+		v.Entries = append(v.Entries, LexemeEntry{
 			ArenaOff: arenaOff,
 			ArenaLen: g.length,
 			PosOff:   uint32(posOff),

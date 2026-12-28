@@ -64,10 +64,10 @@ func SupportsExactBP128Query(q *TSQuery) bool {
 	if q.Empty() {
 		return false
 	}
-	return supportsExactBP128Node(q, q.Root)
+	return q.supportsExactBP128Node(q.Root)
 }
 
-func supportsExactBP128Node(q *TSQuery, nodeIdx int32) bool {
+func (q *TSQuery) supportsExactBP128Node(nodeIdx int32) bool {
 	if nodeIdx < 0 || int(nodeIdx) >= len(q.Nodes) {
 		return false
 	}
@@ -76,10 +76,10 @@ func supportsExactBP128Node(q *TSQuery, nodeIdx int32) bool {
 	case OpLexeme:
 		return !n.Prefix && n.WeightMask == 0
 	case OpNot:
-		return supportsExactBP128Node(q, n.Left)
+		return q.supportsExactBP128Node(n.Left)
 	case OpAnd, OpOr:
-		return supportsExactBP128Node(q, n.Left) &&
-			supportsExactBP128Node(q, n.Right)
+		return q.supportsExactBP128Node(n.Left) &&
+			q.supportsExactBP128Node(n.Right)
 	default:
 		// OpPhrase or unknown ops fall back cleanly.
 		return false
@@ -88,7 +88,7 @@ func supportsExactBP128Node(q *TSQuery, nodeIdx int32) bool {
 
 // pureBP128Node recognizes a single lexeme or a tree of just one
 // boolean operator, as required by the specialized AND and OR loops.
-func pureBP128Node(q *TSQuery, nodeIdx int32, op QueryOp) bool {
+func (q *TSQuery) pureBP128Node(nodeIdx int32, op QueryOp) bool {
 	if nodeIdx < 0 || int(nodeIdx) >= len(q.Nodes) {
 		return false
 	}
@@ -96,7 +96,7 @@ func pureBP128Node(q *TSQuery, nodeIdx int32, op QueryOp) bool {
 	if n.Op == OpLexeme {
 		return !n.Prefix && n.WeightMask == 0
 	}
-	return n.Op == op && pureBP128Node(q, n.Left, op) && pureBP128Node(q, n.Right, op)
+	return n.Op == op && q.pureBP128Node(n.Left, op) && q.pureBP128Node(n.Right, op)
 }
 
 // ShardStatsInto populates dst with idx's exact Phase-1 document count, total
@@ -108,7 +108,7 @@ func (idx *BP128Index) ShardStatsInto(q *TSQuery, dst *BP128ShardStats) bool {
 	}
 	dst.DocCount = uint64(idx.numDocs)
 	dst.TotalDocLen = idx.totalDocLen
-	dst.Terms = collectQueryTermsSlice(q, q.Root, dst.Terms[:0])
+	dst.Terms = q.appendTerms(q.Root, dst.Terms[:0])
 	slices.SortFunc(dst.Terms, bytes.Compare)
 	u := 0
 	for _, term := range dst.Terms {
@@ -133,22 +133,22 @@ func (idx *BP128Index) ShardStatsInto(q *TSQuery, dst *BP128ShardStats) bool {
 	return true
 }
 
-func collectQueryTermsSlice(q *TSQuery, nodeIdx int32, out [][]byte) [][]byte {
+func (q *TSQuery) appendTerms(nodeIdx int32, out [][]byte) [][]byte {
 	n := q.Nodes[nodeIdx]
 	switch n.Op {
 	case OpLexeme:
 		return append(out, q.Arena[n.LexOff:n.LexOff+n.LexLen])
 	case OpNot:
-		return collectQueryTermsSlice(q, n.Left, out)
+		return q.appendTerms(n.Left, out)
 	case OpAnd, OpOr:
-		out = collectQueryTermsSlice(q, n.Left, out)
-		return collectQueryTermsSlice(q, n.Right, out)
+		out = q.appendTerms(n.Left, out)
+		return q.appendTerms(n.Right, out)
 	default:
 		return out
 	}
 }
 
-func bp128HasMatchableDoc(q *TSQuery, nodeIdx int32, nodeTerm []int) bool {
+func (q *TSQuery) hasMatchableDoc(nodeIdx int32, nodeTerm []int) bool {
 	n := q.Nodes[nodeIdx]
 	switch n.Op {
 	case OpLexeme:
@@ -156,37 +156,37 @@ func bp128HasMatchableDoc(q *TSQuery, nodeIdx int32, nodeTerm []int) bool {
 	case OpNot:
 		return true
 	case OpAnd:
-		return bp128HasMatchableDoc(q, n.Left, nodeTerm) && bp128HasMatchableDoc(q, n.Right, nodeTerm)
+		return q.hasMatchableDoc(n.Left, nodeTerm) && q.hasMatchableDoc(n.Right, nodeTerm)
 	case OpOr:
-		return bp128HasMatchableDoc(q, n.Left, nodeTerm) || bp128HasMatchableDoc(q, n.Right, nodeTerm)
+		return q.hasMatchableDoc(n.Left, nodeTerm) || q.hasMatchableDoc(n.Right, nodeTerm)
 	default:
 		return false
 	}
 }
 
-func bp128RequiresPositiveMatch(q *TSQuery, nodeIdx int32, negated bool) bool {
+func (q *TSQuery) requiresPositiveMatch(nodeIdx int32, negated bool) bool {
 	n := q.Nodes[nodeIdx]
 	switch n.Op {
 	case OpLexeme:
 		return !negated
 	case OpNot:
-		return bp128RequiresPositiveMatch(q, n.Left, !negated)
+		return q.requiresPositiveMatch(n.Left, !negated)
 	case OpAnd:
 		if negated {
-			return bp128RequiresPositiveMatch(q, n.Left, true) && bp128RequiresPositiveMatch(q, n.Right, true)
+			return q.requiresPositiveMatch(n.Left, true) && q.requiresPositiveMatch(n.Right, true)
 		}
-		return bp128RequiresPositiveMatch(q, n.Left, false) || bp128RequiresPositiveMatch(q, n.Right, false)
+		return q.requiresPositiveMatch(n.Left, false) || q.requiresPositiveMatch(n.Right, false)
 	case OpOr:
 		if negated {
-			return bp128RequiresPositiveMatch(q, n.Left, true) || bp128RequiresPositiveMatch(q, n.Right, true)
+			return q.requiresPositiveMatch(n.Left, true) || q.requiresPositiveMatch(n.Right, true)
 		}
-		return bp128RequiresPositiveMatch(q, n.Left, false) && bp128RequiresPositiveMatch(q, n.Right, false)
+		return q.requiresPositiveMatch(n.Left, false) && q.requiresPositiveMatch(n.Right, false)
 	default:
 		return false
 	}
 }
 
-func evalBP128Node(q *TSQuery, nodeIdx int32, nodeTerm []int, cursors []bp128Cursor, docID uint32) bool {
+func (q *TSQuery) evalBP128Node(nodeIdx int32, nodeTerm []int, cursors []bp128Cursor, docID uint32) bool {
 	n := q.Nodes[nodeIdx]
 	switch n.Op {
 	case OpLexeme:
@@ -197,19 +197,19 @@ func evalBP128Node(q *TSQuery, nodeIdx int32, nodeTerm []int, cursors []bp128Cur
 		c := &cursors[ci]
 		return !c.exhausted && c.curDoc == docID
 	case OpNot:
-		return !evalBP128Node(q, n.Left, nodeTerm, cursors, docID)
+		return !q.evalBP128Node(n.Left, nodeTerm, cursors, docID)
 	case OpAnd:
-		return evalBP128Node(q, n.Left, nodeTerm, cursors, docID) &&
-			evalBP128Node(q, n.Right, nodeTerm, cursors, docID)
+		return q.evalBP128Node(n.Left, nodeTerm, cursors, docID) &&
+			q.evalBP128Node(n.Right, nodeTerm, cursors, docID)
 	case OpOr:
-		return evalBP128Node(q, n.Left, nodeTerm, cursors, docID) ||
-			evalBP128Node(q, n.Right, nodeTerm, cursors, docID)
+		return q.evalBP128Node(n.Left, nodeTerm, cursors, docID) ||
+			q.evalBP128Node(n.Right, nodeTerm, cursors, docID)
 	default:
 		return false
 	}
 }
 
-func collectBM25Terms(idx *BP128Index, q *TSQuery, nodeIdx int32, out *[]int) {
+func (idx *BP128Index) collectBM25Terms(q *TSQuery, nodeIdx int32, out *[]int) {
 	n := q.Nodes[nodeIdx]
 	switch n.Op {
 	case OpLexeme:
@@ -239,8 +239,8 @@ func collectBM25Terms(idx *BP128Index, q *TSQuery, nodeIdx int32, out *[]int) {
 	case OpNot:
 		return
 	case OpAnd, OpOr, OpPhrase:
-		collectBM25Terms(idx, q, n.Left, out)
-		collectBM25Terms(idx, q, n.Right, out)
+		idx.collectBM25Terms(q, n.Left, out)
+		idx.collectBM25Terms(q, n.Right, out)
 	}
 }
 

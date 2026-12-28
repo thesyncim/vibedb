@@ -17,7 +17,7 @@ func vocabTerm(n int) string {
 	return fmt.Sprintf("t%07dx", (n*7919)%9999991)
 }
 
-func vocabOrdered(ix *Index) bool {
+func (ix *Index) vocabOrdered() bool {
 	return slices.IsSortedFunc(ix.spellIdx, func(a, b spellEntry) int {
 		return bytes.Compare(
 			ix.spellArena[a.off:a.off+a.length],
@@ -42,8 +42,8 @@ func TestVocabularyOrdersOnceForABatchOfNewTerms(t *testing.T) {
 	if _, err := ix.ParseTINQL(`t0000000x TO t9999999x`); err != nil {
 		t.Fatal(err)
 	}
-	if ix.spellTail != 0 || !vocabOrdered(ix) {
-		t.Fatalf("tail=%d ordered=%v after a reader", ix.spellTail, vocabOrdered(ix))
+	if ix.spellTail != 0 || !ix.vocabOrdered() {
+		t.Fatalf("tail=%d ordered=%v after a reader", ix.spellTail, ix.vocabOrdered())
 	}
 	// Known terms learn nothing, so they leave the table ordered.
 	ix.Add(DocID(terms+1), vocabTerm(3)+" "+vocabTerm(5))
@@ -98,7 +98,7 @@ func TestVocabularyOrderIsIndependentOfWhenReadersRan(t *testing.T) {
 			default:
 				read = false
 			}
-			if read && (ix.spellTail != 0 || !vocabOrdered(ix)) {
+			if read && (ix.spellTail != 0 || !ix.vocabOrdered()) {
 				t.Fatalf("seed %d: a reader left the table unordered", seed)
 			}
 		}
@@ -109,7 +109,7 @@ func TestVocabularyOrderIsIndependentOfWhenReadersRan(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatalf("seed %d: snapshot differs from the build with no interleaved readers", seed)
 		}
-		if !vocabOrdered(ix) || ix.spellTail != 0 {
+		if !ix.vocabOrdered() || ix.spellTail != 0 {
 			t.Fatalf("seed %d: table unordered after the snapshot", seed)
 		}
 	}
@@ -118,10 +118,10 @@ func TestVocabularyOrderIsIndependentOfWhenReadersRan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restored.spellTail != 0 || !vocabOrdered(restored) {
+	if restored.spellTail != 0 || !restored.vocabOrdered() {
 		t.Fatal("restored table is not ordered")
 	}
-	if clone := quiet.Clone(); clone.spellTail != 0 || !vocabOrdered(clone) ||
+	if clone := quiet.Clone(); clone.spellTail != 0 || !clone.vocabOrdered() ||
 		len(clone.spellIdx) != len(quiet.spellIdx) {
 		t.Fatal("clone's table is not the ordered table")
 	}
@@ -155,7 +155,7 @@ func TestVocabularyRangeExpansionSeesTermsLearnedSinceTheLastOrdering(t *testing
 		}
 		ix.rlockVocab()
 		got := ix.expandRange(&lo, &hi)
-		ordered := vocabOrdered(ix)
+		ordered := ix.vocabOrdered()
 		ix.mu.RUnlock()
 		if !ordered {
 			t.Fatalf("round %d: table unordered under the reader's lock", round)

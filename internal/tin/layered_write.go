@@ -254,8 +254,7 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 
 			// Fast path 1 & 2: raw posting block passthrough for base-only terms
 			// with zero dead docs and constant ordinal shift across each block.
-			if entry, ok, err := tryRawCopyBaseTerm(
-				base, baseEntry, dead, remap, remapIsNil, breaks, maxBaseDoc,
+			if entry, ok, err := base.tryRawCopyTerm(baseEntry, dead, remap, remapIsNil, breaks, maxBaseDoc,
 				rs, &rawPayBuf, sw,
 			); err != nil {
 				return sw.n, err
@@ -338,7 +337,7 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 		}
 		return base.dict.Lookup(h)
 	}
-	return writeStreamTail(sw, w, entries, docIDs, docLens, dictHashes, spelling, minDocLen, uint64(len(docIDs)), tokens)
+	return sw.writeTail(w, entries, docIDs, docLens, dictHashes, spelling, minDocLen, uint64(len(docIDs)), tokens)
 }
 
 // hasBreakInRange reports whether sorted breaks contains any b with lo < b <= hi.
@@ -390,7 +389,7 @@ func blockMaxDocUpperBound(b int, hdrs []streamBlockHeader, maxBaseDoc DocID) (D
 	return DocID(hi), true
 }
 
-// tryRawCopyBaseTerm attempts to copy a base-only out-of-line term's compressed
+// tryRawCopyTerm attempts to copy a base-only out-of-line term's compressed
 // block headers and packed payloads directly into sw without decoding positions
 // or re-encoding bit-packed blocks.
 //
@@ -399,8 +398,7 @@ func blockMaxDocUpperBound(b int, hdrs []streamBlockHeader, maxBaseDoc DocID) (D
 // rows, and is not an old out-of-line hapax eligible for inline promotion.
 // Block payloadCRC is verified before copying so corrupt base blocks fail
 // closed identically to the decoded path.
-func tryRawCopyBaseTerm(
-	base *SealedReader,
+func (base *SealedReader) tryRawCopyTerm(
 	baseEntry streamTermEntry,
 	dead *Tombstones,
 	remap func(DocID) DocID,

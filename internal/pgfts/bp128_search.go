@@ -17,7 +17,7 @@ func (idx *BP128Index) SearchBM25Into(q *TSQuery, k int, dst []BM25Hit, sc *BP12
 		sc = &local
 	}
 	sc.terms = sc.terms[:0]
-	collectBM25Terms(idx, q, q.Root, &sc.terms)
+	idx.collectBM25Terms(q, q.Root, &sc.terms)
 	if len(sc.terms) == 0 {
 		return dst[:0], nil
 	}
@@ -123,7 +123,7 @@ func (idx *BP128Index) searchBM25ExactInternal(q *TSQuery, k int, global *BP128G
 		return dst[:0], false, nil
 	}
 	// Pure disjunctive OR queries run the fastest WAND loop directly.
-	if global == nil && pureBP128Node(q, q.Root, OpOr) {
+	if global == nil && q.pureBP128Node(q.Root, OpOr) {
 		hits, err := idx.SearchBM25Into(q, k, dst, sc)
 		return hits, true, err
 	}
@@ -142,12 +142,12 @@ func (idx *BP128Index) searchBM25ExactInternal(q *TSQuery, k int, global *BP128G
 
 	// Determine whether the query can match any document without a positive cursor
 	// (e.g. `!missing`). Refuse top-K global scan if root matches empty set of cursors.
-	if !bp128HasMatchableDoc(q, q.Root, sc.nodeTerm) {
+	if !q.hasMatchableDoc(q.Root, sc.nodeTerm) {
 		return dst[:0], true, nil
 	}
 	// If root can match a doc with NO positive terms (e.g. pure negation `!foo`),
 	// decline cleanly to fallback so caller preserves full document set semantics.
-	if !bp128RequiresPositiveMatch(q, q.Root, false) {
+	if !q.requiresPositiveMatch(q.Root, false) {
 		return dst[:0], false, nil
 	}
 
@@ -182,7 +182,7 @@ func (idx *BP128Index) searchBM25ExactInternal(q *TSQuery, k int, global *BP128G
 				idx.advanceCursor(c, minDoc, avgDocLen)
 			}
 		}
-		matched := evalBP128Node(q, q.Root, sc.nodeTerm, cursors, minDoc)
+		matched := q.evalBP128Node(q.Root, sc.nodeTerm, cursors, minDoc)
 		docScore := 0.0
 		if matched {
 			dl := idx.docLens[minDoc]

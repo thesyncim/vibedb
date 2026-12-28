@@ -111,11 +111,11 @@ func sealTwin(t *testing.T, docs map[DocID]string) (*Index, *Index) {
 	return open, sealed
 }
 
-func matchString(ix *Index, q Query) string {
+func (ix *Index) matchString(q Query) string {
 	return fmt.Sprint(ix.Match(q, nil))
 }
 
-func scoreString(ix *Index, q Query) string {
+func (ix *Index) scoreString(q Query) string {
 	return fmt.Sprint(ix.Score(q, 0, nil))
 }
 
@@ -133,10 +133,10 @@ func TestSealedAgreesWithOpen(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseTINQL(%q): %v", input, err)
 		}
-		if got, want := matchString(sealed, q), matchString(open, q); got != want {
+		if got, want := sealed.matchString(q), open.matchString(q); got != want {
 			t.Fatalf("%q match:\n sealed %s\n open   %s", input, got, want)
 		}
-		if got, want := scoreString(sealed, q), scoreString(open, q); got != want {
+		if got, want := sealed.scoreString(q), open.scoreString(q); got != want {
 			t.Fatalf("%q score:\n sealed %s\n open   %s", input, got, want)
 		}
 	}
@@ -159,24 +159,24 @@ func TestSealedBlockBoundaries(t *testing.T) {
 		for hash, idx := range sealed.postIdx {
 			sp := &sealed.postHdrs[idx]
 			if sp.sealed == nil {
-				if s := sealPostings(open.postingsOf(hash)); s != nil {
+				if s := open.postingsOf(hash).seal(nil); s != nil {
 					sp.sealed = s
 					sp.ids, sp.off, sp.pos = nil, nil, nil
 				}
 			}
 		}
 		q := Query{Op: OpTerm, Term: mustHash(t, "shared")}
-		if got, want := matchString(sealed, q), matchString(open, q); got != want {
+		if got, want := sealed.matchString(q), open.matchString(q); got != want {
 			t.Fatalf("n=%d match:\n sealed %s\n open   %s", n, got, want)
 		}
-		if got, want := scoreString(sealed, q), scoreString(open, q); got != want {
+		if got, want := sealed.scoreString(q), open.scoreString(q); got != want {
 			t.Fatalf("n=%d score:\n sealed %s\n open   %s", n, got, want)
 		}
 		pq, err := open.ParseTINQL(`"shared term"`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := matchString(sealed, pq), matchString(open, pq); got != want {
+		if got, want := sealed.matchString(pq), open.matchString(pq); got != want {
 			t.Fatalf("n=%d phrase:\n sealed %s\n open   %s", n, got, want)
 		}
 		// Unseal restores the open rows exactly.
@@ -217,10 +217,10 @@ func TestSealedUnsealMutate(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseTINQL(%q): %v", input, err)
 		}
-		if got, want := matchString(sealed, q), matchString(fresh, q); got != want {
+		if got, want := sealed.matchString(q), fresh.matchString(q); got != want {
 			t.Fatalf("%q match after mutate:\n sealed %s\n fresh  %s", input, got, want)
 		}
-		if got, want := scoreString(sealed, q), scoreString(fresh, q); got != want {
+		if got, want := sealed.scoreString(q), fresh.scoreString(q); got != want {
 			t.Fatalf("%q score after mutate:\n sealed %s\n fresh  %s", input, got, want)
 		}
 	}
@@ -259,11 +259,11 @@ func TestSealedZeroAlloc(t *testing.T) {
 
 // openBytes tallies the open footprint the space test pins: 8 bytes per id,
 // 4 per offset boundary, 4 per position.
-func openBytes(ix *Index) uint64 {
+func (ix *Index) openBytes() uint64 {
 	var total uint64
 	for _, idx := range ix.postIdx {
 		p := &ix.postHdrs[idx]
-		total += 8*uint64(len(p.ids)) + 4*uint64(len(p.off)) + 4*uint64(len(p.pos))
+		total += p.openBytes()
 	}
 	return total
 }
@@ -453,14 +453,14 @@ func benchmarkMatchPhrase(b *testing.B, ix *Index) {
 func BenchmarkMatchPhraseOpen(b *testing.B)   { benchmarkMatchPhrase(b, sealedBenchIndex(false)) }
 func BenchmarkMatchPhraseSealed(b *testing.B) { benchmarkMatchPhrase(b, sealedBenchIndex(true)) }
 
-func sealedBytes(ix *Index) uint64 {
+func (ix *Index) sealedBytes() uint64 {
 	var total uint64
 	for _, idx := range ix.postIdx {
 		p := &ix.postHdrs[idx]
 		// Open leftovers (rare terms the directory would bloat) count
 		// at open rates: the tally stays honest.
 		if p.sealed == nil {
-			total += openBytesOf(p)
+			total += p.openBytes()
 			continue
 		}
 		total += p.sealed.sealedBytes()
@@ -477,13 +477,13 @@ func TestSealedSpace(t *testing.T) {
 	for id, text := range docs {
 		open.Add(id, text)
 	}
-	wantOpen := openBytes(open)
+	wantOpen := open.openBytes()
 	sealed := NewIndex()
 	for id, text := range docs {
 		sealed.Add(id, text)
 	}
 	sealed.Seal()
-	gotSealed := sealedBytes(sealed)
+	gotSealed := sealed.sealedBytes()
 	if gotSealed*2 > wantOpen {
 		t.Fatalf("sealed %d bytes, want at most half of open %d", gotSealed, wantOpen)
 	}
@@ -491,14 +491,14 @@ func TestSealedSpace(t *testing.T) {
 	// means the packed form was nil (unsealable gap) or no smaller.
 	for hash, idx := range sealed.postIdx {
 		sp := &sealed.postHdrs[idx]
-		openList := openBytesOf(open.postingsOf(hash))
+		openList := open.postingsOf(hash).openBytes()
 		if sp.sealed != nil {
 			if sb := sp.sealed.sealedBytes(); sb >= openList {
 				t.Fatalf("term %x: sealed %d bytes >= open %d", hash, sb, openList)
 			}
 			continue
 		}
-		if s := sealPostings(open.postingsOf(hash)); s != nil && s.sealedBytes() < openList {
+		if s := open.postingsOf(hash).seal(nil); s != nil && s.sealedBytes() < openList {
 			t.Fatalf("term %x: open at %d bytes but packed would cost %d", hash, openList, s.sealedBytes())
 		}
 	}
@@ -513,7 +513,7 @@ func TestSealedSpace(t *testing.T) {
 	if p == nil || p.sealed != nil {
 		t.Fatal("wide-gap list should stay open")
 	}
-	if got := matchString(ix, Query{Op: OpTerm, Term: mustHash(t, "gap")}); got != "[1 1099511627776]" {
+	if got := ix.matchString(Query{Op: OpTerm, Term: mustHash(t, "gap")}); got != "[1 1099511627776]" {
 		t.Fatalf("wide-gap match = %s", got)
 	}
 }

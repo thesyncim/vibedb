@@ -30,13 +30,11 @@ func (s *BP128MergeScratch) CompactPostings(idx *BP128Index) {
 	s.postings = idx.CompactPostings(s.postings)
 }
 
-// MergeBP128Delta folds delta into base and returns a fresh, immutable, 100%
-// pointer-free BP128Index preserving stable docIDs across [0, base+delta) so
-// callers never need to revive tin.Index or rescan the table. Dead docs have
-// zero postings emitted and docLen set to 0. Untouched terms and full base
-// blocks are raw-copied without unpacking or repacking.
-func MergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay) *BP128Index {
-	merged, _ := mergeBP128Delta(base, delta, nil, nil, false)
+// MergeDelta preserves document IDs and leaves the base index unchanged.
+// It returns the base for an empty delta. Otherwise it copies untouched
+// posting blocks and omits dead documents, setting their lengths to zero.
+func (base *BP128Index) MergeDelta(delta *BP128DeltaOverlay) *BP128Index {
+	merged, _ := base.mergeDelta(delta, nil, nil, false)
 	return merged
 }
 
@@ -47,10 +45,10 @@ func MergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay) *BP128Index {
 // Caller MUST hold exclusive ownership of base and prevBMW (no concurrent
 // readers may retain references to their internal slices).
 func MergeBP128DeltaReuse(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128BMWIndex, sc *BP128MergeScratch) (*BP128Index, *BP128BMWIndex) {
-	return mergeBP128Delta(base, delta, prevBMW, sc, true)
+	return base.mergeDelta(delta, prevBMW, sc, true)
 }
 
-func mergeBP128Delta(base *BP128Index, delta *BP128DeltaOverlay, prevBMW *BP128BMWIndex, sc *BP128MergeScratch, reuseBase bool) (*BP128Index, *BP128BMWIndex) {
+func (base *BP128Index) mergeDelta(delta *BP128DeltaOverlay, prevBMW *BP128BMWIndex, sc *BP128MergeScratch, reuseBase bool) (*BP128Index, *BP128BMWIndex) {
 	if delta == nil || delta.IsEmpty() {
 		return base, prevBMW
 	}

@@ -438,7 +438,7 @@ func (ix *Index) sealedBlockFindRow(sc *queryScratch, s *sealedPostings, b int, 
 		return binaryBlockRow(b, ids, doc)
 	}
 	sc.missSrc, sc.missBlk = s, b
-	return linearBlockRow(s, b, doc)
+	return s.linearBlockRow(b, doc)
 }
 
 // extendN grows s by n elements reusing capacity, allocating only on

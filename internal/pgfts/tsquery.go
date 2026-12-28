@@ -17,54 +17,27 @@ const stopNode int32 = -2
 // lexemes, and parentheses with exact PostgreSQL precedence (! > <N> > & > |).
 // Warm calls reusing dst execute with 0 B/op, 0 allocs/op.
 func ToTSQueryInto(dst *TSQuery, cfg Config, expr string) error {
-	if dst == nil {
-		return fmt.Errorf("pgfts: nil destination TSQuery")
-	}
-	dst.Reset()
-	dst.Config = cfg
-
-	p := tsqParser{
-		dst:     dst,
-		cfg:     cfg,
-		analyze: true,
-		s:       expr,
-	}
-	p.skipWS()
-	if p.eof() {
-		return nil
-	}
-	root, _, err := p.parseOr()
-	if err != nil {
-		dst.Reset()
-		return err
-	}
-	p.skipWS()
-	if !p.eof() {
-		dst.Reset()
-		return fmt.Errorf("pgfts: unexpected token at byte %d in tsquery %q", p.pos, expr)
-	}
-	if root == stopNode {
-		dst.Root = NoNode
-		return nil
-	}
-	dst.Root = root
-	return nil
+	return dst.parse(cfg, expr, true)
 }
 
 // ParseTSQueryInto parses a raw PostgreSQL tsquery literal (equivalent to
 // expr::tsquery / tsqueryin, preserving lexemes verbatim without re-stemming or
 // stopword removal) into dst. Warm calls reusing dst execute with 0 allocs/op.
 func ParseTSQueryInto(dst *TSQuery, expr string) error {
-	if dst == nil {
+	return dst.parse(ConfigSimple, expr, false)
+}
+
+func (q *TSQuery) parse(cfg Config, expr string, analyze bool) error {
+	if q == nil {
 		return fmt.Errorf("pgfts: nil destination TSQuery")
 	}
-	dst.Reset()
-	dst.Config = ConfigSimple
+	q.Reset()
+	q.Config = cfg
 
 	p := tsqParser{
-		dst:     dst,
-		cfg:     ConfigSimple,
-		analyze: false,
+		dst:     q,
+		cfg:     cfg,
+		analyze: analyze,
 		s:       expr,
 	}
 	p.skipWS()
@@ -73,19 +46,19 @@ func ParseTSQueryInto(dst *TSQuery, expr string) error {
 	}
 	root, _, err := p.parseOr()
 	if err != nil {
-		dst.Reset()
+		q.Reset()
 		return err
 	}
 	p.skipWS()
 	if !p.eof() {
-		dst.Reset()
+		q.Reset()
 		return fmt.Errorf("pgfts: unexpected token at byte %d in tsquery %q", p.pos, expr)
 	}
 	if root == stopNode {
-		dst.Root = NoNode
+		q.Root = NoNode
 		return nil
 	}
-	dst.Root = root
+	q.Root = root
 	return nil
 }
 
@@ -100,14 +73,14 @@ func PlainToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 	dst.Config = cfg
 	dst.scratch.toks = dst.scratch.toks[:0]
 
-	n := tokenizeQueryText(dst, cfg, text, false)
+	n := dst.tokenizeText(cfg, text, false)
 	if n == 0 {
 		return dst
 	}
-	root := addLexemeNode(dst, dst.scratch.toks[0], 0, false)
+	root := dst.addLexemeNode(dst.scratch.toks[0], 0, false)
 	for i := 1; i < n; i++ {
-		right := addLexemeNode(dst, dst.scratch.toks[i], 0, false)
-		root = addBinaryNode(dst, OpAnd, root, right, 0)
+		right := dst.addLexemeNode(dst.scratch.toks[i], 0, false)
+		root = dst.addBinaryNode(OpAnd, root, right, 0)
 	}
 	dst.Root = root
 	return dst
@@ -125,11 +98,11 @@ func PhraseToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 	dst.Config = cfg
 	dst.scratch.toks = dst.scratch.toks[:0]
 
-	n := tokenizeQueryText(dst, cfg, text, false)
+	n := dst.tokenizeText(cfg, text, false)
 	if n == 0 {
 		return dst
 	}
-	dst.Root = buildPhraseChain(dst, dst.scratch.toks[:n], 0, false)
+	dst.Root = dst.addPhraseChain(dst.scratch.toks[:n], 0, false)
 	return dst
 }
 
@@ -151,7 +124,7 @@ func WebsearchToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 		}
 		acc := dst.scratch.andNodes[0]
 		for _, id := range dst.scratch.andNodes[1:] {
-			acc = addBinaryNode(dst, OpAnd, acc, id, 0)
+			acc = dst.addBinaryNode(OpAnd, acc, id, 0)
 		}
 		dst.scratch.orNodes = append(dst.scratch.orNodes, acc)
 		dst.scratch.andNodes = dst.scratch.andNodes[:0]
@@ -199,13 +172,13 @@ func WebsearchToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 			inner := text[i+1 : closeIdx]
 			i = closeIdx + 1
 			dst.scratch.toks = dst.scratch.toks[:0]
-			cnt := tokenizeQueryText(dst, cfg, inner, false)
+			cnt := dst.tokenizeText(cfg, inner, false)
 			if cnt == 0 {
 				continue
 			}
-			node := buildPhraseChain(dst, dst.scratch.toks[:cnt], 0, false)
+			node := dst.addPhraseChain(dst.scratch.toks[:cnt], 0, false)
 			if negated {
-				node = addUnaryNode(dst, OpNot, node)
+				node = dst.addUnaryNode(OpNot, node)
 			}
 			dst.scratch.andNodes = append(dst.scratch.andNodes, node)
 			continue
@@ -230,20 +203,20 @@ func WebsearchToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 		}
 		segment := text[start:i]
 		dst.scratch.toks = dst.scratch.toks[:0]
-		cnt := tokenizeQueryText(dst, cfg, segment, false)
+		cnt := dst.tokenizeText(cfg, segment, false)
 		if cnt == 0 {
 			continue
 		}
 		var node int32
 		if cnt == 1 {
-			node = addLexemeNode(dst, dst.scratch.toks[0], 0, false)
+			node = dst.addLexemeNode(dst.scratch.toks[0], 0, false)
 		} else {
 			// Hyphenated / punctuation-split compound token (e.g. 'bem-estar'):
 			// join its analyzed pieces as a phrase, matching PG websearch behavior.
-			node = buildPhraseChain(dst, dst.scratch.toks[:cnt], 0, false)
+			node = dst.addPhraseChain(dst.scratch.toks[:cnt], 0, false)
 		}
 		if negated {
-			node = addUnaryNode(dst, OpNot, node)
+			node = dst.addUnaryNode(OpNot, node)
 		}
 		dst.scratch.andNodes = append(dst.scratch.andNodes, node)
 	}
@@ -255,7 +228,7 @@ func WebsearchToTSQueryInto(dst *TSQuery, cfg Config, text string) *TSQuery {
 	}
 	root := dst.scratch.orNodes[0]
 	for _, id := range dst.scratch.orNodes[1:] {
-		root = addBinaryNode(dst, OpOr, root, id, 0)
+		root = dst.addBinaryNode(OpOr, root, id, 0)
 	}
 	dst.Root = root
 	return dst
@@ -291,11 +264,9 @@ func isWebORBoundary(s string) bool {
 	return false
 }
 
-// --- AST Pool Constructors ---------------------------------------------------
-
-func addLexemeNode(dst *TSQuery, tok queryTok, weightMask uint8, prefix bool) int32 {
-	id := int32(len(dst.Nodes))
-	dst.Nodes = append(dst.Nodes, QueryNode{
+func (q *TSQuery) addLexemeNode(tok queryTok, weightMask uint8, prefix bool) int32 {
+	id := int32(len(q.Nodes))
+	q.Nodes = append(q.Nodes, QueryNode{
 		Op:         OpLexeme,
 		WeightMask: weightMask,
 		Prefix:     prefix,
@@ -309,9 +280,9 @@ func addLexemeNode(dst *TSQuery, tok queryTok, weightMask uint8, prefix bool) in
 	return id
 }
 
-func addUnaryNode(dst *TSQuery, op QueryOp, child int32) int32 {
-	id := int32(len(dst.Nodes))
-	dst.Nodes = append(dst.Nodes, QueryNode{
+func (q *TSQuery) addUnaryNode(op QueryOp, child int32) int32 {
+	id := int32(len(q.Nodes))
+	q.Nodes = append(q.Nodes, QueryNode{
 		Op:    op,
 		Left:  child,
 		Right: NoNode,
@@ -319,9 +290,9 @@ func addUnaryNode(dst *TSQuery, op QueryOp, child int32) int32 {
 	return id
 }
 
-func addBinaryNode(dst *TSQuery, op QueryOp, left, right int32, dist uint16) int32 {
-	id := int32(len(dst.Nodes))
-	dst.Nodes = append(dst.Nodes, QueryNode{
+func (q *TSQuery) addBinaryNode(op QueryOp, left, right int32, dist uint16) int32 {
+	id := int32(len(q.Nodes))
+	q.Nodes = append(q.Nodes, QueryNode{
 		Op:    op,
 		Dist:  dist,
 		Left:  left,
@@ -330,8 +301,8 @@ func addBinaryNode(dst *TSQuery, op QueryOp, left, right int32, dist uint16) int
 	return id
 }
 
-func buildPhraseChain(dst *TSQuery, toks []queryTok, weightMask uint8, prefix bool) int32 {
-	root := addLexemeNode(dst, toks[0], weightMask, prefix)
+func (q *TSQuery) addPhraseChain(toks []queryTok, weightMask uint8, prefix bool) int32 {
+	root := q.addLexemeNode(toks[0], weightMask, prefix)
 	for i := 1; i < len(toks); i++ {
 		d := uint32(1)
 		if toks[i].pos >= toks[i-1].pos {
@@ -340,8 +311,8 @@ func buildPhraseChain(dst *TSQuery, toks []queryTok, weightMask uint8, prefix bo
 		if d > uint32(MaxPhraseDistance) {
 			d = uint32(MaxPhraseDistance)
 		}
-		right := addLexemeNode(dst, toks[i], weightMask, prefix)
-		root = addBinaryNode(dst, OpPhrase, root, right, uint16(d))
+		right := q.addLexemeNode(toks[i], weightMask, prefix)
+		root = q.addBinaryNode(OpPhrase, root, right, uint16(d))
 	}
 	return root
 }
@@ -385,7 +356,7 @@ func (p *tsqParser) parseOr() (int32, uint16, error) {
 		case right == stopNode:
 			// Keep left.
 		default:
-			left = addBinaryNode(p.dst, OpOr, left, right, 0)
+			left = p.dst.addBinaryNode(OpOr, left, right, 0)
 			trailing = 0
 		}
 	}
@@ -412,7 +383,7 @@ func (p *tsqParser) parseAnd() (int32, uint16, error) {
 		case right == stopNode:
 			// Keep left.
 		default:
-			left = addBinaryNode(p.dst, OpAnd, left, right, 0)
+			left = p.dst.addBinaryNode(OpAnd, left, right, 0)
 			trailing = 0
 		}
 	}
@@ -456,7 +427,7 @@ func (p *tsqParser) parsePhrase() (int32, uint16, error) {
 			if sum > uint32(MaxPhraseDistance) {
 				sum = uint32(MaxPhraseDistance)
 			}
-			left = addBinaryNode(p.dst, OpPhrase, left, right, uint16(sum))
+			left = p.dst.addBinaryNode(OpPhrase, left, right, uint16(sum))
 			trailing = rTrail
 		}
 	}
@@ -510,7 +481,7 @@ func (p *tsqParser) parseNot() (int32, uint16, error) {
 		if child == stopNode {
 			return stopNode, trail, nil
 		}
-		return addUnaryNode(p.dst, OpNot, child), 0, nil
+		return p.dst.addUnaryNode(OpNot, child), 0, nil
 	}
 	return p.parsePrimary()
 }
@@ -655,7 +626,7 @@ func (p *tsqParser) parseLexeme() (int32, uint16, error) {
 			rawOff: off,
 			rawLen: uint32(len(p.dst.scratch.wordBuf)),
 		}
-		return addLexemeNode(p.dst, tok, weightMask, prefix), 0, nil
+		return p.dst.addLexemeNode(tok, weightMask, prefix), 0, nil
 	}
 
 	// Analyzed mode (ToTSQueryInto): tokenize under cfg.
@@ -663,17 +634,17 @@ func (p *tsqParser) parseLexeme() (int32, uint16, error) {
 	p.dst.scratch.toks = p.dst.scratch.toks[:0]
 	var cnt int
 	if !hasEscape {
-		cnt = tokenizeQueryText(p.dst, p.cfg, p.s[rawStart:rawEnd], prefix)
+		cnt = p.dst.tokenizeText(p.cfg, p.s[rawStart:rawEnd], prefix)
 	} else {
-		cnt = tokenizeQueryBytes(p.dst, p.cfg, p.dst.scratch.wordBuf, prefix)
+		cnt = p.dst.tokenizeBytes(p.cfg, p.dst.scratch.wordBuf, prefix)
 	}
 	if cnt == 0 {
 		return stopNode, 0, nil
 	}
 	if cnt == 1 {
-		return addLexemeNode(p.dst, p.dst.scratch.toks[0], weightMask, prefix), 0, nil
+		return p.dst.addLexemeNode(p.dst.scratch.toks[0], weightMask, prefix), 0, nil
 	}
-	return buildPhraseChain(p.dst, p.dst.scratch.toks[:cnt], weightMask, prefix), 0, nil
+	return p.dst.addPhraseChain(p.dst.scratch.toks[:cnt], weightMask, prefix), 0, nil
 }
 
 // --- PostgreSQL Text Output (FormatTSQueryAppend) ----------------------------
@@ -685,7 +656,7 @@ func FormatTSQueryAppend(dst []byte, q *TSQuery) []byte {
 	if q == nil || q.Empty() {
 		return dst
 	}
-	return formatTSQueryNode(dst, q, q.Root, 0, false)
+	return q.formatNode(dst, q.Root, 0, false)
 }
 
 // String returns the canonical PostgreSQL text representation of q.
@@ -714,7 +685,7 @@ func opPrecedence(op QueryOp) int {
 	}
 }
 
-func formatTSQueryNode(dst []byte, q *TSQuery, idx int32, parentPrec int, isRightChild bool) []byte {
+func (q *TSQuery) formatNode(dst []byte, idx int32, parentPrec int, isRightChild bool) []byte {
 	n := q.Nodes[idx]
 	prec := opPrecedence(n.Op)
 	needParens := prec < parentPrec || (isRightChild && prec == parentPrec && n.Op == OpPhrase)
@@ -744,9 +715,9 @@ func formatTSQueryNode(dst []byte, q *TSQuery, idx int32, parentPrec int, isRigh
 		}
 	case OpNot:
 		dst = append(dst, '!')
-		dst = formatTSQueryNode(dst, q, n.Left, prec, false)
+		dst = q.formatNode(dst, n.Left, prec, false)
 	case OpPhrase:
-		dst = formatTSQueryNode(dst, q, n.Left, prec, false)
+		dst = q.formatNode(dst, n.Left, prec, false)
 		if n.Dist == 1 {
 			dst = append(dst, " <-> "...)
 		} else {
@@ -754,15 +725,15 @@ func formatTSQueryNode(dst []byte, q *TSQuery, idx int32, parentPrec int, isRigh
 			dst = strconv.AppendUint(dst, uint64(n.Dist), 10)
 			dst = append(dst, "> "...)
 		}
-		dst = formatTSQueryNode(dst, q, n.Right, prec, true)
+		dst = q.formatNode(dst, n.Right, prec, true)
 	case OpAnd:
-		dst = formatTSQueryNode(dst, q, n.Left, prec, false)
+		dst = q.formatNode(dst, n.Left, prec, false)
 		dst = append(dst, " & "...)
-		dst = formatTSQueryNode(dst, q, n.Right, prec, true)
+		dst = q.formatNode(dst, n.Right, prec, true)
 	case OpOr:
-		dst = formatTSQueryNode(dst, q, n.Left, prec, false)
+		dst = q.formatNode(dst, n.Left, prec, false)
 		dst = append(dst, " | "...)
-		dst = formatTSQueryNode(dst, q, n.Right, prec, true)
+		dst = q.formatNode(dst, n.Right, prec, true)
 	}
 	if needParens {
 		dst = append(dst, ')')

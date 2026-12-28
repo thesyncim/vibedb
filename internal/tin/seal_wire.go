@@ -1,6 +1,9 @@
 package tin
 
-import "fmt"
+import (
+	"encoding/binary"
+	"fmt"
+)
 
 // Sealed wire format: the shippable unit for the distributed target.
 // Immutable sealed term segments marshal to a versioned byte string a
@@ -29,8 +32,8 @@ const (
 	sealWireVersion = 1
 )
 
-// sealWireLen reports the exact marshaled size.
-func sealWireLen(s *sealedPostings) int {
+// wireLen reports the exact marshaled size.
+func (s *sealedPostings) wireLen() int {
 	const blkDir = 1 + 4 + 8 + 16 + sealedCkptPerBlock*2
 	return 4 + 1 + 4 + 8 + 4 +
 		8*len(s.first) +
@@ -41,50 +44,40 @@ func sealWireLen(s *sealedPostings) int {
 		4 + 4*len(s.pos)
 }
 
-// MarshalSealed encodes one sealed list for shipment. It returns an
+// marshal encodes one sealed list for shipment. It returns an
 // error only for a structurally impossible list (nil or empty), never
 // for ordinary sealed data.
-func MarshalSealed(s *sealedPostings) ([]byte, error) {
+func (s *sealedPostings) marshal() ([]byte, error) {
 	if s == nil || len(s.blk) == 0 {
 		return nil, fmt.Errorf("tin seal wire: nothing to marshal")
 	}
-	out := make([]byte, 0, sealWireLen(s))
+	out := make([]byte, 0, s.wireLen())
 	out = append(out, sealWireMagic...)
 	out = append(out, sealWireVersion)
-	putU32 := func(v uint32) {
-		out = append(out, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
-	}
-	putU16 := func(v uint16) {
-		out = append(out, byte(v), byte(v>>8))
-	}
-	putU64 := func(v uint64) {
-		putU32(uint32(v))
-		putU32(uint32(v >> 32))
-	}
-	putU32(s.n)
-	putU64(s.occ)
-	putU32(uint32(len(s.blk)))
+	out = binary.LittleEndian.AppendUint32(out, s.n)
+	out = binary.LittleEndian.AppendUint64(out, s.occ)
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(s.blk)))
 	for _, f := range s.first {
-		putU64(f)
+		out = binary.LittleEndian.AppendUint64(out, f)
 	}
 	for i := range s.blk {
 		bl := &s.blk[i]
 		out = append(out, byte(bl.rows-1))
 		out = append(out, bl.idW, bl.cntW, bl.posW, bl.baseW)
-		putU32(bl.maxTF)
-		putU32(bl.minDocLen)
-		putU32(bl.idOff)
-		putU32(bl.cntOff)
-		putU32(bl.posOff)
-		putU32(bl.baseOff)
+		out = binary.LittleEndian.AppendUint32(out, bl.maxTF)
+		out = binary.LittleEndian.AppendUint32(out, bl.minDocLen)
+		out = binary.LittleEndian.AppendUint32(out, bl.idOff)
+		out = binary.LittleEndian.AppendUint32(out, bl.cntOff)
+		out = binary.LittleEndian.AppendUint32(out, bl.posOff)
+		out = binary.LittleEndian.AppendUint32(out, bl.baseOff)
 		for _, c := range bl.posCkpt {
-			putU16(c)
+			out = binary.LittleEndian.AppendUint16(out, c)
 		}
 	}
 	putStream := func(w []uint32) {
-		putU32(uint32(len(w)))
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(w)))
 		for _, v := range w {
-			putU32(v)
+			out = binary.LittleEndian.AppendUint32(out, v)
 		}
 	}
 	putStream(s.ids)

@@ -31,7 +31,7 @@ func wandCorpus() *Index {
 
 // streamOrTopK is the pre-WAND oracle: Score's own fallback (full
 // scoreInto plus topKScored), replicated exactly.
-func streamOrTopK(ix *Index, q Query, topK int) []Scored {
+func (ix *Index) streamOrTopK(q Query, topK int) []Scored {
 	var acc []Scored
 	ix.scoreInto(q, &acc)
 	s := topKScored(acc, topK)
@@ -62,7 +62,7 @@ func TestScoreOrWandTopKExact(t *testing.T) {
 			}
 			for _, topK := range []int{1, 5, 50} {
 				got, ok := ix.scoreOrTopK(q, topK, nil)
-				want := streamOrTopK(ix, q, topK)
+				want := ix.streamOrTopK(q, topK)
 				if pattern == "missing OR absent" {
 					if !ok || len(got) != 0 {
 						t.Fatalf("sealed=%v %s: ok=%v hits=%v, want empty serve", sealed, pattern, ok, got)
@@ -133,7 +133,7 @@ func TestScoreOrWandTopKMatchesScore(t *testing.T) {
 		}
 		for _, topK := range []int{1, 10, 100} {
 			got := ix.Score(q, topK, nil)
-			want := streamOrTopK(ix, q, topK)
+			want := ix.streamOrTopK(q, topK)
 			if len(got) != len(want) {
 				t.Fatalf("%s topK=%d: %d hits, want %d", pattern, topK, len(got), len(want))
 			}

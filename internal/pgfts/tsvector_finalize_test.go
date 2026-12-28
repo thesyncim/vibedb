@@ -9,21 +9,21 @@ import (
 	"testing"
 )
 
-// referenceFinalizeTSVector is the specification of finalizeTSVector: sort
+// referenceFinalize is the specification of finalize: sort
 // every staged (lexeme, position) pair by lexeme bytes and then by packed
 // position, then emit each distinct lexeme once with its positions ascending
 // and deduplicated, keeping the higher weight of two entries at one position.
-// It allocates freely; finalizeTSVector must produce exactly its output.
-func referenceFinalizeTSVector(dst *TSVector) {
-	toks := append([]rawLexPos(nil), dst.rawToks...)
-	arena := dst.rawArena
+// It allocates freely; finalize must produce exactly its output.
+func (v *TSVector) referenceFinalize() {
+	toks := append([]rawLexPos(nil), v.rawToks...)
+	arena := v.rawArena
 	sortRawLexPosReference(toks, arena)
 	for i := 0; i < len(toks); {
 		first := toks[i]
 		lex := arena[first.off : first.off+first.length]
-		arenaOff := uint32(len(dst.Arena))
-		dst.Arena = append(dst.Arena, lex...)
-		posOff := uint32(len(dst.Positions))
+		arenaOff := uint32(len(v.Arena))
+		v.Arena = append(v.Arena, lex...)
+		posOff := uint32(len(v.Positions))
 		j := i
 		for j < len(toks) {
 			cur := toks[j]
@@ -31,22 +31,22 @@ func referenceFinalizeTSVector(dst *TSVector) {
 				break
 			}
 			if cur.pos != 0 {
-				n := len(dst.Positions)
-				if n > int(posOff) && dst.Positions[n-1].Pos() == cur.pos.Pos() {
-					if cur.pos > dst.Positions[n-1] {
-						dst.Positions[n-1] = cur.pos
+				n := len(v.Positions)
+				if n > int(posOff) && v.Positions[n-1].Pos() == cur.pos.Pos() {
+					if cur.pos > v.Positions[n-1] {
+						v.Positions[n-1] = cur.pos
 					}
 				} else {
-					dst.Positions = append(dst.Positions, cur.pos)
+					v.Positions = append(v.Positions, cur.pos)
 				}
 			}
 			j++
 		}
-		dst.Entries = append(dst.Entries, LexemeEntry{
+		v.Entries = append(v.Entries, LexemeEntry{
 			ArenaOff: arenaOff,
 			ArenaLen: first.length,
 			PosOff:   posOff,
-			PosLen:   uint32(len(dst.Positions)) - posOff,
+			PosLen:   uint32(len(v.Positions)) - posOff,
 		})
 		i = j
 	}
@@ -84,7 +84,7 @@ func equalTSVectorOutput(a, b *TSVector) bool {
 // zero and high bytes, plus empty lexemes, positionless tokens, positions out
 // of order, repeated positions with different weights, and repeats of one
 // lexeme staged at different arena offsets.
-func stageRandomTokens(v *TSVector, rng *rand.Rand, n int) {
+func (v *TSVector) stageRandomTokens(rng *rand.Rand, n int) {
 	vocab := [][]byte{
 		[]byte(""), []byte("a"), []byte("ab"), []byte("abc"), []byte("b"),
 		[]byte("prefixo1"), []byte("prefixo12"), []byte("prefixo1a"), []byte("prefixo1\x00"),
@@ -129,14 +129,14 @@ func TestFinalizeTSVectorMatchesReference(t *testing.T) {
 		if round%400 == 0 {
 			n = 3000 + rng.Intn(3000)
 		}
-		stageRandomTokens(&got, rng, n)
+		got.stageRandomTokens(rng, n)
 		want.Reset()
 		want.rawToks = append(want.rawToks[:0], got.rawToks...)
 		want.rawArena = append(want.rawArena[:0], got.rawArena...)
-		referenceFinalizeTSVector(&want)
-		finalizeTSVector(&got)
+		want.referenceFinalize()
+		got.finalize()
 		if !equalTSVectorOutput(&got, &want) {
-			t.Fatalf("round %d (%d tokens): finalizeTSVector differs from the reference\n got  %s\n want %s",
+			t.Fatalf("round %d (%d tokens): finalize differs from the reference\n got  %s\n want %s",
 				round, n, FormatTSVectorAppend(nil, &got), FormatTSVectorAppend(nil, &want))
 		}
 	}
@@ -148,14 +148,14 @@ func TestFinalizeTSVectorReusesScratchAcrossSizes(t *testing.T) {
 	rng := rand.New(rand.NewSource(7))
 	var got, want TSVector
 	for _, n := range []int{5000, 3, 0, 1, 700, 2, 5000, 17} {
-		stageRandomTokens(&got, rng, n)
+		got.stageRandomTokens(rng, n)
 		want.Reset()
 		want.rawToks = append(want.rawToks[:0], got.rawToks...)
 		want.rawArena = append(want.rawArena[:0], got.rawArena...)
-		referenceFinalizeTSVector(&want)
-		finalizeTSVector(&got)
+		want.referenceFinalize()
+		got.finalize()
 		if !equalTSVectorOutput(&got, &want) {
-			t.Fatalf("%d tokens after reuse: finalizeTSVector differs from the reference", n)
+			t.Fatalf("%d tokens after reuse: finalize differs from the reference", n)
 		}
 	}
 }
@@ -217,7 +217,7 @@ func TestToTSVectorLongDocumentMatchesReference(t *testing.T) {
 			ToTSVectorBytesInto(&got, cfg, data)
 			want.rawToks = append(want.rawToks[:0], got.rawToks...)
 			want.rawArena = append(want.rawArena[:0], got.rawArena...)
-			referenceFinalizeTSVector(&want)
+			want.referenceFinalize()
 			if !equalTSVectorOutput(&got, &want) {
 				t.Fatalf("%d-byte document, config %v: to_tsvector differs from the reference (%d lexemes and %d positions, want %d and %d)",
 					size, cfg, len(got.Entries), len(got.Positions), len(want.Entries), len(want.Positions))
@@ -302,13 +302,13 @@ func BenchmarkFinalizeTSVector32K(b *testing.B) {
 	var v TSVector
 	v.rawArena = append(v.rawArena, staged.rawArena...)
 	v.rawToks = append(v.rawToks[:0], toks...)
-	finalizeTSVector(&v)
+	v.finalize()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		v.Reset()
 		v.rawToks = append(v.rawToks[:0], toks...)
-		finalizeTSVector(&v)
+		v.finalize()
 	}
 	benchIntSink = v.Len()
 }

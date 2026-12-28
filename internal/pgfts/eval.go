@@ -13,28 +13,28 @@ func Match(v *TSVector, q *TSQuery) bool {
 	if v == nil || q == nil || q.Empty() || len(v.Entries) == 0 {
 		return false
 	}
-	return evalBool(v, q, q.Root)
+	return v.evalBool(q, q.Root)
 }
 
-func evalBool(v *TSVector, q *TSQuery, idx int32) bool {
+func (v *TSVector) evalBool(q *TSQuery, idx int32) bool {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
-		return matchLexemeExists(v, q, idx)
+		return v.hasLexeme(q, idx)
 	case OpNot:
-		return !evalBool(v, q, n.Left)
+		return !v.evalBool(q, n.Left)
 	case OpAnd:
-		return evalBool(v, q, n.Left) && evalBool(v, q, n.Right)
+		return v.evalBool(q, n.Left) && v.evalBool(q, n.Right)
 	case OpOr:
-		return evalBool(v, q, n.Left) || evalBool(v, q, n.Right)
+		return v.evalBool(q, n.Left) || v.evalBool(q, n.Right)
 	case OpPhrase:
-		return evalPhraseAny(v, q, idx)
+		return v.evalPhraseAny(q, idx)
 	default:
 		return false
 	}
 }
 
-func matchLexemeExists(v *TSVector, q *TSQuery, idx int32) bool {
+func (v *TSVector) hasLexeme(q *TSQuery, idx int32) bool {
 	n := q.Nodes[idx]
 	lex := q.Arena[n.LexOff : n.LexOff+n.LexLen]
 	if !n.Prefix {
@@ -45,14 +45,14 @@ func matchLexemeExists(v *TSVector, q *TSQuery, idx int32) bool {
 		if n.WeightMask == 0 {
 			return true
 		}
-		return entryMatchesWeight(v, ei, n.WeightMask)
+		return v.entryMatchesWeight(ei, n.WeightMask)
 	}
 	ei := v.LowerBoundLexeme(lex)
 	for ei < len(v.Entries) {
 		if !bytes.HasPrefix(v.LexemeBytes(ei), lex) {
 			break
 		}
-		if n.WeightMask == 0 || entryMatchesWeight(v, ei, n.WeightMask) {
+		if n.WeightMask == 0 || v.entryMatchesWeight(ei, n.WeightMask) {
 			return true
 		}
 		ei++
@@ -60,7 +60,7 @@ func matchLexemeExists(v *TSVector, q *TSQuery, idx int32) bool {
 	return false
 }
 
-func entryMatchesWeight(v *TSVector, ei int, mask uint8) bool {
+func (v *TSVector) entryMatchesWeight(ei int, mask uint8) bool {
 	for _, p := range v.LexemePositions(ei) {
 		if (uint8(1)<<p.Weight())&mask != 0 {
 			return true
@@ -71,7 +71,7 @@ func entryMatchesWeight(v *TSVector, ei int, mask uint8) bool {
 
 // matchLexemeAtPos reports whether lexeme node idx occurs at 1-based position
 // pos in v (satisfying its WeightMask, if any).
-func matchLexemeAtPos(v *TSVector, q *TSQuery, idx int32, pos uint16) bool {
+func (v *TSVector) matchLexemeAtPos(q *TSQuery, idx int32, pos uint16) bool {
 	n := q.Nodes[idx]
 	lex := q.Arena[n.LexOff : n.LexOff+n.LexLen]
 	if !n.Prefix {
@@ -79,14 +79,14 @@ func matchLexemeAtPos(v *TSVector, q *TSQuery, idx int32, pos uint16) bool {
 		if ei < 0 {
 			return false
 		}
-		return entryHasPos(v, ei, pos, n.WeightMask)
+		return v.entryHasPos(ei, pos, n.WeightMask)
 	}
 	ei := v.LowerBoundLexeme(lex)
 	for ei < len(v.Entries) {
 		if !bytes.HasPrefix(v.LexemeBytes(ei), lex) {
 			break
 		}
-		if entryHasPos(v, ei, pos, n.WeightMask) {
+		if v.entryHasPos(ei, pos, n.WeightMask) {
 			return true
 		}
 		ei++
@@ -94,7 +94,7 @@ func matchLexemeAtPos(v *TSVector, q *TSQuery, idx int32, pos uint16) bool {
 	return false
 }
 
-func entryHasPos(v *TSVector, ei int, pos uint16, mask uint8) bool {
+func (v *TSVector) entryHasPos(ei int, pos uint16, mask uint8) bool {
 	positions := v.LexemePositions(ei)
 	lo, hi := 0, len(positions)
 	for lo < hi {
@@ -117,20 +117,20 @@ func entryHasPos(v *TSVector, ei int, pos uint16, mask uint8) bool {
 // phraseNodeWidth returns the positional span width (endPos - startPos) of node
 // idx inside a phrase expression, matching PostgreSQL's ExecPhraseData.width.
 // fixed is false only when an OpOr combines sub-phrases of differing widths.
-func phraseNodeWidth(q *TSQuery, idx int32) (width int32, fixed bool) {
+func (q *TSQuery) phraseNodeWidth(idx int32) (width int32, fixed bool) {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
 		return 0, true
 	case OpNot:
-		return phraseNodeWidth(q, n.Left)
+		return q.phraseNodeWidth(n.Left)
 	case OpPhrase:
-		wL, fL := phraseNodeWidth(q, n.Left)
-		wR, fR := phraseNodeWidth(q, n.Right)
+		wL, fL := q.phraseNodeWidth(n.Left)
+		wR, fR := q.phraseNodeWidth(n.Right)
 		return wL + int32(n.Dist) + wR, fL && fR
 	case OpAnd:
-		wL, fL := phraseNodeWidth(q, n.Left)
-		wR, fR := phraseNodeWidth(q, n.Right)
+		wL, fL := q.phraseNodeWidth(n.Left)
+		wR, fR := q.phraseNodeWidth(n.Right)
 		if wL == wR && fL && fR {
 			return wL, true
 		}
@@ -139,8 +139,8 @@ func phraseNodeWidth(q *TSQuery, idx int32) (width int32, fixed bool) {
 		}
 		return wL, false
 	case OpOr:
-		wL, fL := phraseNodeWidth(q, n.Left)
-		wR, fR := phraseNodeWidth(q, n.Right)
+		wL, fL := q.phraseNodeWidth(n.Left)
+		wR, fR := q.phraseNodeWidth(n.Right)
 		if wL == wR && fL && fR {
 			return wL, true
 		}
@@ -153,7 +153,7 @@ func phraseNodeWidth(q *TSQuery, idx int32) (width int32, fixed bool) {
 // matchEndingAt reports whether node idx matches inside v with its anchor (end)
 // position equal to endPos, restricted to positions within [minPos, maxPos]
 // when bounded (minPos == 0 means unbounded).
-func matchEndingAt(v *TSVector, q *TSQuery, idx int32, endPos, minPos, maxPos int32) bool {
+func (v *TSVector) matchEndingAt(q *TSQuery, idx int32, endPos, minPos, maxPos int32) bool {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
@@ -163,41 +163,41 @@ func matchEndingAt(v *TSVector, q *TSQuery, idx int32, endPos, minPos, maxPos in
 		if minPos > 0 && (endPos < minPos || endPos > maxPos) {
 			return false
 		}
-		return matchLexemeAtPos(v, q, idx, uint16(endPos))
+		return v.matchLexemeAtPos(q, idx, uint16(endPos))
 	case OpNot:
 		// Negated checks test global absence at endPos in v (never restricted
 		// by a cover window, so a nearby excluded term cannot be hidden).
-		return !matchEndingAt(v, q, n.Left, endPos, 0, 0)
+		return !v.matchEndingAt(q, n.Left, endPos, 0, 0)
 	case OpAnd:
-		return matchEndingAt(v, q, n.Left, endPos, minPos, maxPos) &&
-			matchEndingAt(v, q, n.Right, endPos, minPos, maxPos)
+		return v.matchEndingAt(q, n.Left, endPos, minPos, maxPos) &&
+			v.matchEndingAt(q, n.Right, endPos, minPos, maxPos)
 	case OpOr:
-		return matchEndingAt(v, q, n.Left, endPos, minPos, maxPos) ||
-			matchEndingAt(v, q, n.Right, endPos, minPos, maxPos)
+		return v.matchEndingAt(q, n.Left, endPos, minPos, maxPos) ||
+			v.matchEndingAt(q, n.Right, endPos, minPos, maxPos)
 	case OpPhrase:
-		return matchPhraseEndingAt(v, q, n.Left, int32(n.Dist), n.Right, endPos, minPos, maxPos)
+		return v.matchPhraseEndingAt(q, n.Left, int32(n.Dist), n.Right, endPos, minPos, maxPos)
 	default:
 		return false
 	}
 }
 
-func matchPhraseEndingAt(v *TSVector, q *TSQuery, leftIdx, dist, rightIdx, endPos, minPos, maxPos int32) bool {
-	wR, fixed := phraseNodeWidth(q, rightIdx)
+func (v *TSVector) matchPhraseEndingAt(q *TSQuery, leftIdx, dist, rightIdx, endPos, minPos, maxPos int32) bool {
+	wR, fixed := q.phraseNodeWidth(rightIdx)
 	if fixed {
-		if !matchEndingAt(v, q, rightIdx, endPos, minPos, maxPos) {
+		if !v.matchEndingAt(q, rightIdx, endPos, minPos, maxPos) {
 			return false
 		}
-		return matchEndingAt(v, q, leftIdx, endPos-dist-wR, minPos, maxPos)
+		return v.matchEndingAt(q, leftIdx, endPos-dist-wR, minPos, maxPos)
 	}
 	rn := q.Nodes[rightIdx]
 	if rn.Op == OpOr {
-		return matchPhraseEndingAt(v, q, leftIdx, dist, rn.Left, endPos, minPos, maxPos) ||
-			matchPhraseEndingAt(v, q, leftIdx, dist, rn.Right, endPos, minPos, maxPos)
+		return v.matchPhraseEndingAt(q, leftIdx, dist, rn.Left, endPos, minPos, maxPos) ||
+			v.matchPhraseEndingAt(q, leftIdx, dist, rn.Right, endPos, minPos, maxPos)
 	}
-	if !matchEndingAt(v, q, rightIdx, endPos, minPos, maxPos) {
+	if !v.matchEndingAt(q, rightIdx, endPos, minPos, maxPos) {
 		return false
 	}
-	return matchEndingAt(v, q, leftIdx, endPos-dist-wR, minPos, maxPos)
+	return v.matchEndingAt(q, leftIdx, endPos-dist-wR, minPos, maxPos)
 }
 
 type phraseAnchor struct {
@@ -210,14 +210,14 @@ type phraseAnchor struct {
 // findRequiredAnchor locates the rarest required positive lexeme inside a
 // phrase subtree together with its fixed positional offset to the phrase's
 // endPos. If any required lexeme is missing from v, anchor.impossible is set.
-func findRequiredAnchor(v *TSVector, q *TSQuery, idx, deltaToEnd int32, best *phraseAnchor) {
+func (v *TSVector) findRequiredAnchor(q *TSQuery, idx, deltaToEnd int32, best *phraseAnchor) {
 	if best.impossible {
 		return
 	}
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
-		cnt := countLexemePositions(v, q, idx)
+		cnt := v.countLexemePositions(q, idx)
 		if cnt == 0 {
 			best.impossible = true
 			return
@@ -228,20 +228,20 @@ func findRequiredAnchor(v *TSVector, q *TSQuery, idx, deltaToEnd int32, best *ph
 			best.posCount = cnt
 		}
 	case OpAnd:
-		findRequiredAnchor(v, q, n.Left, deltaToEnd, best)
-		findRequiredAnchor(v, q, n.Right, deltaToEnd, best)
+		v.findRequiredAnchor(q, n.Left, deltaToEnd, best)
+		v.findRequiredAnchor(q, n.Right, deltaToEnd, best)
 	case OpPhrase:
-		findRequiredAnchor(v, q, n.Right, deltaToEnd, best)
+		v.findRequiredAnchor(q, n.Right, deltaToEnd, best)
 		if best.impossible {
 			return
 		}
-		if wR, fixed := phraseNodeWidth(q, n.Right); fixed {
-			findRequiredAnchor(v, q, n.Left, deltaToEnd+int32(n.Dist)+wR, best)
+		if wR, fixed := q.phraseNodeWidth(n.Right); fixed {
+			v.findRequiredAnchor(q, n.Left, deltaToEnd+int32(n.Dist)+wR, best)
 		}
 	}
 }
 
-func countLexemePositions(v *TSVector, q *TSQuery, idx int32) int {
+func (v *TSVector) countLexemePositions(q *TSQuery, idx int32) int {
 	n := q.Nodes[idx]
 	lex := q.Arena[n.LexOff : n.LexOff+n.LexLen]
 	if !n.Prefix {
@@ -263,31 +263,31 @@ func countLexemePositions(v *TSVector, q *TSQuery, idx int32) int {
 	return total
 }
 
-func evalPhraseAny(v *TSVector, q *TSQuery, phraseIdx int32) bool {
-	return evalPhraseInRange(v, q, phraseIdx, 0, 0)
+func (v *TSVector) evalPhraseAny(q *TSQuery, phraseIdx int32) bool {
+	return v.evalPhraseInRange(q, phraseIdx, 0, 0)
 }
 
 // evalPhraseInRange checks whether phraseIdx matches anywhere in v, optionally
 // restricting all matched lexeme positions to [minPos, maxPos] when minPos > 0.
-func evalPhraseInRange(v *TSVector, q *TSQuery, phraseIdx, minPos, maxPos int32) bool {
+func (v *TSVector) evalPhraseInRange(q *TSQuery, phraseIdx, minPos, maxPos int32) bool {
 	if len(v.Positions) == 0 {
 		return false
 	}
 
 	best := phraseAnchor{leafIdx: NoNode}
-	findRequiredAnchor(v, q, phraseIdx, 0, &best)
+	v.findRequiredAnchor(q, phraseIdx, 0, &best)
 	if best.impossible {
 		return false
 	}
 	if best.leafIdx != NoNode {
-		return testLeafAnchor(v, q, phraseIdx, best.leafIdx, best.deltaToEnd, minPos, maxPos)
+		return v.testLeafAnchor(q, phraseIdx, best.leafIdx, best.deltaToEnd, minPos, maxPos)
 	}
 
 	// Fallback when no single required positive leaf exists (e.g., (a | b) <-> (c | d)
 	// or !a <-> !b): try candidate end positions from any positive leaf, or scan
 	// document positions if the entire phrase is negated.
 	foundPositive := false
-	if testAnyPositiveAnchor(v, q, phraseIdx, phraseIdx, 0, minPos, maxPos, &foundPositive) {
+	if v.testAnyPositiveAnchor(q, phraseIdx, phraseIdx, 0, minPos, maxPos, &foundPositive) {
 		return true
 	}
 	if foundPositive {
@@ -295,7 +295,7 @@ func evalPhraseInRange(v *TSVector, q *TSQuery, phraseIdx, minPos, maxPos int32)
 	}
 	// Purely negated phrase (e.g. !a <-> !b).
 	lo := int32(1)
-	hi := int32(maxPosOf(v)) + int32(q.Nodes[phraseIdx].Dist) + 1
+	hi := int32(v.maxPos()) + int32(q.Nodes[phraseIdx].Dist) + 1
 	if minPos > 0 {
 		lo = minPos
 		hi = maxPos
@@ -304,14 +304,14 @@ func evalPhraseInRange(v *TSVector, q *TSQuery, phraseIdx, minPos, maxPos int32)
 		hi = int32(MaxPosition)
 	}
 	for pos := lo; pos <= hi; pos++ {
-		if matchEndingAt(v, q, phraseIdx, pos, minPos, maxPos) {
+		if v.matchEndingAt(q, phraseIdx, pos, minPos, maxPos) {
 			return true
 		}
 	}
 	return false
 }
 
-func testLeafAnchor(v *TSVector, q *TSQuery, phraseIdx, leafIdx, deltaToEnd, minPos, maxPos int32) bool {
+func (v *TSVector) testLeafAnchor(q *TSQuery, phraseIdx, leafIdx, deltaToEnd, minPos, maxPos int32) bool {
 	n := q.Nodes[leafIdx]
 	lex := q.Arena[n.LexOff : n.LexOff+n.LexLen]
 	if !n.Prefix {
@@ -327,7 +327,7 @@ func testLeafAnchor(v *TSVector, q *TSQuery, phraseIdx, leafIdx, deltaToEnd, min
 			if n.WeightMask != 0 && (uint8(1)<<p.Weight())&n.WeightMask == 0 {
 				continue
 			}
-			if matchEndingAt(v, q, phraseIdx, pos+deltaToEnd, minPos, maxPos) {
+			if v.matchEndingAt(q, phraseIdx, pos+deltaToEnd, minPos, maxPos) {
 				return true
 			}
 		}
@@ -346,7 +346,7 @@ func testLeafAnchor(v *TSVector, q *TSQuery, phraseIdx, leafIdx, deltaToEnd, min
 			if n.WeightMask != 0 && (uint8(1)<<p.Weight())&n.WeightMask == 0 {
 				continue
 			}
-			if matchEndingAt(v, q, phraseIdx, pos+deltaToEnd, minPos, maxPos) {
+			if v.matchEndingAt(q, phraseIdx, pos+deltaToEnd, minPos, maxPos) {
 				return true
 			}
 		}
@@ -355,43 +355,43 @@ func testLeafAnchor(v *TSVector, q *TSQuery, phraseIdx, leafIdx, deltaToEnd, min
 	return false
 }
 
-func testAnyPositiveAnchor(v *TSVector, q *TSQuery, phraseIdx, curIdx, deltaToEnd, minPos, maxPos int32, foundPositive *bool) bool {
+func (v *TSVector) testAnyPositiveAnchor(q *TSQuery, phraseIdx, curIdx, deltaToEnd, minPos, maxPos int32, foundPositive *bool) bool {
 	n := q.Nodes[curIdx]
 	switch n.Op {
 	case OpLexeme:
 		*foundPositive = true
-		return testLeafAnchor(v, q, phraseIdx, curIdx, deltaToEnd, minPos, maxPos)
+		return v.testLeafAnchor(q, phraseIdx, curIdx, deltaToEnd, minPos, maxPos)
 	case OpNot:
 		return false
 	case OpOr, OpAnd:
-		if testAnyPositiveAnchor(v, q, phraseIdx, n.Left, deltaToEnd, minPos, maxPos, foundPositive) {
+		if v.testAnyPositiveAnchor(q, phraseIdx, n.Left, deltaToEnd, minPos, maxPos, foundPositive) {
 			return true
 		}
-		return testAnyPositiveAnchor(v, q, phraseIdx, n.Right, deltaToEnd, minPos, maxPos, foundPositive)
+		return v.testAnyPositiveAnchor(q, phraseIdx, n.Right, deltaToEnd, minPos, maxPos, foundPositive)
 	case OpPhrase:
-		if testAnyPositiveAnchor(v, q, phraseIdx, n.Right, deltaToEnd, minPos, maxPos, foundPositive) {
+		if v.testAnyPositiveAnchor(q, phraseIdx, n.Right, deltaToEnd, minPos, maxPos, foundPositive) {
 			return true
 		}
-		if wR, fixed := phraseNodeWidth(q, n.Right); fixed {
-			return testAnyPositiveAnchor(v, q, phraseIdx, n.Left, deltaToEnd+int32(n.Dist)+wR, minPos, maxPos, foundPositive)
+		if wR, fixed := q.phraseNodeWidth(n.Right); fixed {
+			return v.testAnyPositiveAnchor(q, phraseIdx, n.Left, deltaToEnd+int32(n.Dist)+wR, minPos, maxPos, foundPositive)
 		}
-		return testAnyPositiveAnchorVarR(v, q, phraseIdx, n.Left, int32(n.Dist), n.Right, deltaToEnd, minPos, maxPos, foundPositive)
+		return v.testVariableRightAnchor(q, phraseIdx, n.Left, int32(n.Dist), n.Right, deltaToEnd, minPos, maxPos, foundPositive)
 	default:
 		return false
 	}
 }
 
-func testAnyPositiveAnchorVarR(v *TSVector, q *TSQuery, phraseIdx, leftIdx, dist, rightIdx, deltaToEnd, minPos, maxPos int32, foundPositive *bool) bool {
-	if wR, fixed := phraseNodeWidth(q, rightIdx); fixed {
-		return testAnyPositiveAnchor(v, q, phraseIdx, leftIdx, deltaToEnd+dist+wR, minPos, maxPos, foundPositive)
+func (v *TSVector) testVariableRightAnchor(q *TSQuery, phraseIdx, leftIdx, dist, rightIdx, deltaToEnd, minPos, maxPos int32, foundPositive *bool) bool {
+	if wR, fixed := q.phraseNodeWidth(rightIdx); fixed {
+		return v.testAnyPositiveAnchor(q, phraseIdx, leftIdx, deltaToEnd+dist+wR, minPos, maxPos, foundPositive)
 	}
 	rn := q.Nodes[rightIdx]
 	if rn.Op == OpOr {
-		if testAnyPositiveAnchorVarR(v, q, phraseIdx, leftIdx, dist, rn.Left, deltaToEnd, minPos, maxPos, foundPositive) {
+		if v.testVariableRightAnchor(q, phraseIdx, leftIdx, dist, rn.Left, deltaToEnd, minPos, maxPos, foundPositive) {
 			return true
 		}
-		return testAnyPositiveAnchorVarR(v, q, phraseIdx, leftIdx, dist, rn.Right, deltaToEnd, minPos, maxPos, foundPositive)
+		return v.testVariableRightAnchor(q, phraseIdx, leftIdx, dist, rn.Right, deltaToEnd, minPos, maxPos, foundPositive)
 	}
-	wR, _ := phraseNodeWidth(q, rightIdx)
-	return testAnyPositiveAnchor(v, q, phraseIdx, leftIdx, deltaToEnd+dist+wR, minPos, maxPos, foundPositive)
+	wR, _ := q.phraseNodeWidth(rightIdx)
+	return v.testAnyPositiveAnchor(q, phraseIdx, leftIdx, deltaToEnd+dist+wR, minPos, maxPos, foundPositive)
 }

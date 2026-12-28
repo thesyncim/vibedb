@@ -210,8 +210,8 @@ func (l *Layered) ParseTINQLWithOverlay(input string, extra *Index) (Query, erro
 	if l.plain() {
 		return parseTINQLWithDict(&unionDict{base: l.base, extra: extra}, input)
 	}
-	rs, pooled := borrowScratch(nil)
-	defer releaseScratch(rs, pooled)
+	rs := getSealedReadScratch()
+	defer rs.release(true)
 	ld := &layeredDict{l: l, rs: rs}
 	q, err := parseTINQLWithDict(&unionDict{base: ld, extra: extra}, input)
 	if err == nil {

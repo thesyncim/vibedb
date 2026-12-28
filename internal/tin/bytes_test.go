@@ -132,7 +132,7 @@ func TestScanPairsUntilAgrees(t *testing.T) {
 	}
 	for _, c := range cases {
 		var neededBuf [stopCap]uint64
-		needed, ok := collectTerms(&c.query, neededBuf[:0])
+		needed, ok := c.query.collectTerms(neededBuf[:0])
 		if !ok || len(needed) == 0 {
 			t.Fatalf("query %+v: no stop set", c.query)
 		}
@@ -450,7 +450,7 @@ func FuzzByteLanesAgree(f *testing.F) {
 		queries = append(queries, Query{Op: OpTerm, Term: 0x9E3779B97F4A7C15})
 		for _, q := range queries {
 			var neededBuf [stopCap]uint64
-			needed, ok := collectTerms(&q, neededBuf[:0])
+			needed, ok := q.collectTerms(neededBuf[:0])
 			if !ok || len(needed) == 0 {
 				continue
 			}

@@ -52,7 +52,7 @@ func (d *BP128DeltaOverlay) loadCursor(c *bp128DeltaCursor, tid int, positive bo
 	c.curDoc, c.curTF = decodeBP128PostingNode(d.postPool[head], d.baseDocs, d.postOverflow)
 }
 
-func evalBP128DeltaNode(q *TSQuery, nodeIdx int32, nodeTerm []int, cursors []bp128DeltaCursor, docID uint32) bool {
+func (q *TSQuery) evalBP128DeltaNode(nodeIdx int32, nodeTerm []int, cursors []bp128DeltaCursor, docID uint32) bool {
 	n := q.Nodes[nodeIdx]
 	switch n.Op {
 	case OpLexeme:
@@ -63,13 +63,13 @@ func evalBP128DeltaNode(q *TSQuery, nodeIdx int32, nodeTerm []int, cursors []bp1
 		c := &cursors[ci]
 		return !c.exhausted && c.curDoc == docID
 	case OpNot:
-		return !evalBP128DeltaNode(q, n.Left, nodeTerm, cursors, docID)
+		return !q.evalBP128DeltaNode(n.Left, nodeTerm, cursors, docID)
 	case OpAnd:
-		return evalBP128DeltaNode(q, n.Left, nodeTerm, cursors, docID) &&
-			evalBP128DeltaNode(q, n.Right, nodeTerm, cursors, docID)
+		return q.evalBP128DeltaNode(n.Left, nodeTerm, cursors, docID) &&
+			q.evalBP128DeltaNode(n.Right, nodeTerm, cursors, docID)
 	case OpOr:
-		return evalBP128DeltaNode(q, n.Left, nodeTerm, cursors, docID) ||
-			evalBP128DeltaNode(q, n.Right, nodeTerm, cursors, docID)
+		return q.evalBP128DeltaNode(n.Left, nodeTerm, cursors, docID) ||
+			q.evalBP128DeltaNode(n.Right, nodeTerm, cursors, docID)
 	default:
 		return false
 	}
@@ -82,7 +82,7 @@ func (d *BP128DeltaOverlay) countExactInto(q *TSQuery, sc *BP128Scratch) int64 {
 	binding := bp128Binding{delta: d}
 	binding.bind(q, sc)
 	cursors, nodeTerm := sc.deltaCursors, sc.deltaNodeTerm
-	if !bp128HasMatchableDoc(q, q.Root, nodeTerm) {
+	if !q.hasMatchableDoc(q.Root, nodeTerm) {
 		return 0
 	}
 	var count int64
@@ -108,7 +108,7 @@ func (d *BP128DeltaOverlay) countExactInto(q *TSQuery, sc *BP128Scratch) int64 {
 				d.advanceCursor(c, minDoc)
 			}
 		}
-		if evalBP128DeltaNode(q, q.Root, nodeTerm, cursors, minDoc) {
+		if q.evalBP128DeltaNode(q.Root, nodeTerm, cursors, minDoc) {
 			if !d.IsDeltaDead(minDoc) {
 				count++
 			}
@@ -139,7 +139,7 @@ func CountExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q *TSQu
 	if !SupportsExactBP128Query(q) {
 		return 0, false, nil
 	}
-	if !bp128RequiresPositiveMatch(q, q.Root, false) {
+	if !q.requiresPositiveMatch(q.Root, false) {
 		return 0, false, nil
 	}
 	if sc == nil {
@@ -181,7 +181,7 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 	if !SupportsExactBP128Query(q) {
 		return dst[:0], false, nil
 	}
-	if !bp128RequiresPositiveMatch(q, q.Root, false) {
+	if !q.requiresPositiveMatch(q.Root, false) {
 		return dst[:0], false, nil
 	}
 	liveN := base.numDocs - delta.deadBaseCount + delta.LiveDeltaDocs()
@@ -213,7 +213,7 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 	}
 	threshold := 0.0
 	baseCursors := sc.cursors
-	if base.numDocs > 0 && bp128HasMatchableDoc(q, q.Root, sc.nodeTerm) {
+	if base.numDocs > 0 && q.hasMatchableDoc(q.Root, sc.nodeTerm) {
 		for {
 			minDoc := uint32(math.MaxUint32)
 			totalMax := 0.0
@@ -245,7 +245,7 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 						base.advanceCursor(c, minDoc, liveAvgLen)
 					}
 				}
-				if evalBP128Node(q, q.Root, sc.nodeTerm, baseCursors, minDoc) {
+				if q.evalBP128Node(q.Root, sc.nodeTerm, baseCursors, minDoc) {
 					dl := base.docLens[minDoc]
 					fastOK := !heapFull
 					if heapFull {
@@ -282,7 +282,7 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 	}
 
 	deltaCursors := sc.deltaCursors
-	if delta.LiveDeltaDocs() > 0 && bp128HasMatchableDoc(q, q.Root, sc.deltaNodeTerm) {
+	if delta.LiveDeltaDocs() > 0 && q.hasMatchableDoc(q.Root, sc.deltaNodeTerm) {
 		for {
 			minDoc := uint32(math.MaxUint32)
 			livePos := 0
@@ -306,7 +306,7 @@ func SearchBM25ExactWithDeltaInto(base *BP128Index, delta *BP128DeltaOverlay, q 
 						delta.advanceCursor(c, minDoc)
 					}
 				}
-				if evalBP128DeltaNode(q, q.Root, sc.deltaNodeTerm, deltaCursors, minDoc) {
+				if q.evalBP128DeltaNode(q.Root, sc.deltaNodeTerm, deltaCursors, minDoc) {
 					dl := delta.deltaDocLens[minDoc-delta.baseDocs]
 					heapFull := len(dst) == k
 					fastOK := !heapFull

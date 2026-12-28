@@ -234,11 +234,11 @@ func buildV1OutOfLineStream(t *testing.T, ix *Index) []byte {
 		}
 	}
 	slices.Sort(dictHashes)
-	if _, err := writeStreamTail(sw, &buf, entries, docIDs, docLens, dictHashes, func(h uint64) []byte {
+	if _, err := sw.writeTail(&buf, entries, docIDs, docLens, dictHashes, func(h uint64) []byte {
 		sp := ix.dict[h]
 		return ix.spellArena[sp.off : sp.off+sp.length]
 	}, ix.minDocLen, uint64(ix.nDocs), ix.tokens); err != nil {
-		t.Fatalf("writeStreamTail: %v", err)
+		t.Fatalf("writeTail: %v", err)
 	}
 	return buf.Bytes()
 }
@@ -495,7 +495,7 @@ func buildStreamWithExtraDictHash(t *testing.T) []byte {
 	dictHashes := append([]uint64(nil), termHashes...)
 	dictHashes = append(dictHashes, extraHash)
 	slices.Sort(dictHashes)
-	if _, err := writeStreamTail(sw, &buf, entries, []DocID{1, 2}, []uint32{2, 1}, dictHashes, func(h uint64) []byte {
+	if _, err := sw.writeTail(&buf, entries, []DocID{1, 2}, []uint32{2, 1}, dictHashes, func(h uint64) []byte {
 		if h == extraHash {
 			return []byte("unpostedghost")
 		}
