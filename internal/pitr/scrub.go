@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"strings"
 	"time"
@@ -610,9 +609,10 @@ func scrubBlobStreaming(
 		}}, snapPayloadBuf, nil
 	}
 
-	h := sha256Pool.Get().(hash.Hash)
-	h.Reset()
-	defer sha256Pool.Put(h)
+	hs := sha256Pool.Get()
+	hs.h.Reset()
+	defer sha256Pool.Put(hs)
+	h := hs.h
 	var (
 		totalSize int64
 		magic     [8]byte

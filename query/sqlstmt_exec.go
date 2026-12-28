@@ -35,6 +35,10 @@ func (s *Statement) Release() {
 		}
 		if s.nested.scalar != nil {
 			s.nested.scalar.releaseSubqueries()
+			s.nested.scalar.resultArena.release()
+			if s.nested.scalar.ordered != nil {
+				s.nested.scalar.ordered.arena.release()
+			}
 		}
 		s.nested.scalar = nil
 		for i := range s.nested.subqueries {

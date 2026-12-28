@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"hash"
 	"io"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 )
 
@@ -15,9 +15,10 @@ type sha256Scratch struct {
 	sum [sha256.Size]byte
 }
 
-var sha256Pool = sync.Pool{
-	New: func() any { return &sha256Scratch{h: sha256.New()} },
-}
+var sha256Pool = memlife.NewPool(
+	func() *sha256Scratch { return &sha256Scratch{h: sha256.New()} },
+	func(s *sha256Scratch) bool { s.h.Reset(); return true },
+)
 
 // budgetedWriter accounts serialized snapshot bytes before they enter the
 // wrapped writer. It is intentionally small and allocation-free on the hot
@@ -120,7 +121,7 @@ func budgetedHashChunk(
 	if budget == nil {
 		return sha256.Sum256(chunk), nil
 	}
-	s := sha256Pool.Get().(*sha256Scratch)
+	s := sha256Pool.Get()
 	s.h.Reset()
 	defer sha256Pool.Put(s)
 	for offset := 0; offset < len(chunk); {

@@ -166,10 +166,21 @@ type fileTinJoinInner struct {
 func (t *fileTinScratch) tinJoinInner() *fileTinJoinInner {
 	if t.joinInner == nil {
 		in := &fileTinJoinInner{}
+		in.arena.enableOffHeap()
+		in.orderArena.enableOffHeap()
 		in.onInnerRow = in.appendInnerRow
 		t.joinInner = in
 	}
 	return t.joinInner
+}
+
+func (t *fileTinScratch) release() {
+	if t == nil || t.joinInner == nil {
+		return
+	}
+	t.joinInner.arena.release()
+	t.joinInner.orderArena.release()
+	t.joinInner = nil
 }
 
 func (in *fileTinJoinInner) reset() {

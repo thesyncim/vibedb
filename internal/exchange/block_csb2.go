@@ -8,11 +8,11 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"sync"
 
 	"github.com/pierrec/lz4/v4"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -39,10 +39,37 @@ const (
 	xcbColHasNullBit uint8 = 0x80
 )
 
+const maxPooledCSB2Bytes = 1 << 20
+
 var (
-	csb2EncPool = sync.Pool{New: func() any { return new(csb2EncState) }}
-	csb2DecPool = sync.Pool{New: func() any { return new(csb2DecState) }}
+	csb2EncPool = memlife.NewPool(nil, (*csb2EncState).resetForPool)
+	csb2DecPool = memlife.NewPool(nil, (*csb2DecState).resetForPool)
 )
+
+func (e *csb2EncState) resetForPool() bool {
+	e.strRows = memlife.ResetSlice(e.strRows, 4096)
+	e.cols = memlife.ResetSlice(e.cols, int(MaxBlockColumns))
+	for i := range e.stages {
+		st := &e.stages[i]
+		st.reset()
+		st.ints = memlife.ReuseCap(st.ints, 8192)
+		st.bytes = memlife.ReuseBytes(st.bytes, maxPooledCSB2Bytes)
+		st.ends = memlife.ReuseCap(st.ends, 8192)
+		st.nulls = memlife.ReuseBytes(st.nulls, 8192)
+		st.bools = memlife.ReuseBytes(st.bools, 8192)
+	}
+	e.rawBuf = memlife.ReuseBytes(e.rawBuf, maxPooledCSB2Bytes)
+	e.lz4Buf = memlife.ReuseBytes(e.lz4Buf, maxPooledCSB2Bytes)
+	return cap(e.spec) <= int(MaxBlockColumns) && cap(e.stages) <= int(MaxBlockColumns)
+}
+
+func (d *csb2DecState) resetForPool() bool {
+	for i := range d.colBufs {
+		clear(d.colBufs[i])
+	}
+	d.lz4Buf = memlife.ReuseBytes(d.lz4Buf, maxPooledCSB2Bytes)
+	return cap(d.spec) <= int(MaxBlockColumns) && cap(d.colBufs) <= int(MaxBlockColumns)
+}
 
 func isXCB2(data []byte) bool {
 	return len(data) >= 4 &&
@@ -1009,7 +1036,7 @@ func isValidCleanStringContent(b []byte) bool {
 // single flat noscan []byte slab when non-integer columns are present so decoded
 // cells remain valid after decoder.Detach().
 func readXCB2(rows *colwire.Rows, batch *Batch, columns int, reusableArena *[]byte) error {
-	st := csb2DecPool.Get().(*csb2DecState)
+	st := csb2DecPool.Get()
 	defer csb2DecPool.Put(st)
 	return readXCB2WithState(st, rows, batch, columns, reusableArena)
 }

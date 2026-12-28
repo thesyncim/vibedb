@@ -315,11 +315,11 @@ func (r *BackupRepository) Publish(certificate Certificate, artifacts ...Artifac
 			return err
 		}
 		hash := acquireBackupSHA256()
-		written, copyErr := copyExact(io.MultiWriter(file, hash), input.Reader, certificate.Groups[index].ArtifactBytes)
+		written, copyErr := copyExact(io.MultiWriter(file, hash.h), input.Reader, certificate.Groups[index].ArtifactBytes)
 		syncErr := file.Sync()
 		closeErr := file.Close()
 		var digest [sha256.Size]byte
-		hash.Sum(digest[:0])
+		hash.h.Sum(digest[:0])
 		releaseBackupSHA256(hash)
 		if copyErr != nil || syncErr != nil || closeErr != nil || written != certificate.Groups[index].ArtifactBytes || digest != certificate.Groups[index].ArtifactHash {
 			return errors.Join(ErrArtifactEvidence, copyErr, syncErr, closeErr)

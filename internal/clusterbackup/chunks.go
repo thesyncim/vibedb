@@ -6,22 +6,22 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
+
+const maxPooledChunkCodecBytes = 512 << 10
 
 var (
 	chunkCastagnoli = crc32c.Table
-	chunkCodecPool  = sync.Pool{
-		New: func() any { return &chunkCodecScratch{} },
-	}
+	chunkCodecPool  = memlife.NewPool(nil, (*chunkCodecScratch).resetForPool)
 )
 
 // chunkCodecScratch owns reusable LZ4 compression and chunk I/O buffers pooled
@@ -34,18 +34,19 @@ type chunkCodecScratch struct {
 	rawBuf  []byte
 }
 
+func (sc *chunkCodecScratch) resetForPool() bool {
+	sc.compBuf = memlife.ReuseBytes(sc.compBuf, maxPooledChunkCodecBytes)
+	sc.encBuf = memlife.ReuseBytes(sc.encBuf, maxPooledChunkCodecBytes)
+	sc.decBuf = memlife.ReuseBytes(sc.decBuf, maxPooledChunkCodecBytes)
+	sc.rawBuf = memlife.ReuseBytes(sc.rawBuf, maxPooledChunkCodecBytes)
+	return true
+}
+
 func acquireChunkCodecScratch() *chunkCodecScratch {
-	return chunkCodecPool.Get().(*chunkCodecScratch)
+	return chunkCodecPool.Get()
 }
 
 func releaseChunkCodecScratch(sc *chunkCodecScratch) {
-	if sc == nil {
-		return
-	}
-	sc.compBuf = sc.compBuf[:0]
-	sc.encBuf = sc.encBuf[:0]
-	sc.decBuf = sc.decBuf[:0]
-	sc.rawBuf = sc.rawBuf[:0]
 	chunkCodecPool.Put(sc)
 }
 

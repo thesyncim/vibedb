@@ -10,9 +10,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"sync"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -300,33 +300,37 @@ func NewSegmentDecoder() *SegmentDecoder {
 	}
 }
 
-var decoderPool = sync.Pool{
-	New: func() any {
-		return NewSegmentDecoder()
-	},
+type sha256Scratch struct {
+	h hash.Hash
 }
 
-func getPooledDecoder() *SegmentDecoder {
-	d := decoderPool.Get().(*SegmentDecoder)
-	d.MaxDecompressedSize = DefaultMaxDecompressedSize
-	return d
-}
+var decoderPool = memlife.NewPool(NewSegmentDecoder, (*SegmentDecoder).resetForPool)
 
-func putPooledDecoder(d *SegmentDecoder) {
+func (d *SegmentDecoder) resetForPool() bool {
 	if cap(d.decompressBuf) > maxPooledDecompressBuf {
 		d.decompressBuf = nil
 	}
 	if cap(d.streamBuf) > maxPooledDecompressBuf {
 		d.streamBuf = nil
 	}
+	d.MaxDecompressedSize = DefaultMaxDecompressedSize
+	return true
+}
+
+func getPooledDecoder() *SegmentDecoder {
+	d := decoderPool.Get()
+	d.MaxDecompressedSize = DefaultMaxDecompressedSize
+	return d
+}
+
+func putPooledDecoder(d *SegmentDecoder) {
 	decoderPool.Put(d)
 }
 
-var sha256Pool = sync.Pool{
-	New: func() any {
-		return sha256.New()
-	},
-}
+var sha256Pool = memlife.NewPool(
+	func() *sha256Scratch { return &sha256Scratch{h: sha256.New()} },
+	func(s *sha256Scratch) bool { s.h.Reset(); return true },
+)
 
 func (d *SegmentDecoder) maxDecompressed() int {
 	if d.MaxDecompressedSize > 0 {
@@ -436,18 +440,18 @@ func decodeSegmentHeaderWithFullSHA(data []byte) (SegmentHeader, [32]byte, [32]b
 	}
 
 	checksumOffset := len(data) - SegmentChecksumSize
-	h := sha256Pool.Get().(hash.Hash)
-	h.Reset()
-	_, _ = h.Write(data[:checksumOffset])
+	h := sha256Pool.Get()
+	h.h.Reset()
+	_, _ = h.h.Write(data[:checksumOffset])
 	var bodySum [sha256.Size]byte
-	h.Sum(bodySum[:0])
+	h.h.Sum(bodySum[:0])
 	if !bytes.Equal(bodySum[:], data[checksumOffset:]) {
 		sha256Pool.Put(h)
 		return SegmentHeader{}, [32]byte{}, [32]byte{}, fmt.Errorf("%w: segment sha256 checksum mismatch", ErrCorrupted)
 	}
-	_, _ = h.Write(data[checksumOffset:])
+	_, _ = h.h.Write(data[checksumOffset:])
 	var fullSum [sha256.Size]byte
-	h.Sum(fullSum[:0])
+	h.h.Sum(fullSum[:0])
 	sha256Pool.Put(h)
 
 	return hdr, bodySum, fullSum, nil
@@ -734,7 +738,7 @@ type segmentStreamWriter struct {
 
 	enc        *SegmentEncoder
 	file       *os.File
-	fileHash   hash.Hash
+	fileHash   *sha256Scratch
 	nextSegID  uint64
 	prevSHA    [32]byte
 	segments   int
@@ -748,8 +752,8 @@ func newSegmentStreamWriter(stagePath string, maxSegmentBytes int, compression C
 	}
 	enc := NewSegmentEncoder()
 	enc.Reset(1, [32]byte{}, compression)
-	h := sha256Pool.Get().(hash.Hash)
-	h.Reset()
+	h := sha256Pool.Get()
+	h.h.Reset()
 	return &segmentStreamWriter{
 		stagePath:       stagePath,
 		maxSegmentBytes: maxSegmentBytes,
@@ -791,7 +795,7 @@ func (w *segmentStreamWriter) flushSegment() error {
 	if n != len(segBytes) {
 		return fmt.Errorf("pitr: short write on staged vpit segment: %d != %d", n, len(segBytes))
 	}
-	_, _ = w.fileHash.Write(segBytes)
+	_, _ = w.fileHash.h.Write(segBytes)
 	w.segments++
 	w.prevSHA = segSum
 	w.nextSegID++
@@ -828,7 +832,7 @@ func (w *segmentStreamWriter) Commit(targetPath string) (segments int, lastSegSH
 		return 0, [32]byte{}, [32]byte{}, fmt.Errorf("pitr: rename %q -> %q: %w", w.stagePath, targetPath, err)
 	}
 	_ = syncDir(filepath.Dir(targetPath))
-	w.fileHash.Sum(fileSHA[:0])
+	w.fileHash.h.Sum(fileSHA[:0])
 	w.committing = false
 	w.releaseHash()
 	return w.segments, w.prevSHA, fileSHA, nil

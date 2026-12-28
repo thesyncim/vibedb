@@ -8,9 +8,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"hash"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -232,11 +232,10 @@ type continuationDigestWorkspace struct {
 	buf [1024]byte
 }
 
-var continuationDigestPool = sync.Pool{
-	New: func() any {
-		return &continuationDigestWorkspace{h: sha256.New()}
-	},
-}
+var continuationDigestPool = memlife.NewPool(
+	func() *continuationDigestWorkspace { return &continuationDigestWorkspace{h: sha256.New()} },
+	func(ws *continuationDigestWorkspace) bool { ws.h.Reset(); return true },
+)
 
 const continuationDigestDomain = "vibedb/serviceauthz/frontend-continuation/v1\x00"
 
@@ -282,7 +281,7 @@ func (grant CommittedFrontendContinuationGrant) Digest() [32]byte {
 		return sha256.Sum256(stack[:pos])
 	}
 
-	ws := continuationDigestPool.Get().(*continuationDigestWorkspace)
+	ws := continuationDigestPool.Get()
 	ws.h.Reset()
 	pos := encodeContinuationHeader(ws.buf[:], grant)
 	// Batch tokens and protocol bytes through the pooled heap buffer so zero

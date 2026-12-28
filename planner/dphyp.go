@@ -3,22 +3,35 @@ package planner
 import (
 	"math/bits"
 	"slices"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
 	defaultDPhypMaxRelations = 16
 	dphypFlatMaxRelations    = 12
 	defaultMaxCsgCmpPairs    = 100_000
+	maxPooledDPhypSlots      = 4096
+	maxPooledDPhypLeaves     = 64
 )
 
-var dphypPool = sync.Pool{New: func() any {
+func newDPhypSolver() *dphypSolver {
 	s := new(dphypSolver)
 	s.binaryAdj = s.adjInline[:0]
 	s.predsBuf = s.predsInline[:0]
 	s.dpFlat = s.dpInline[:0]
 	return s
-}}
+}
+
+func (s *dphypSolver) resetForPool() bool {
+	s.reset()
+	return cap(s.dpTable) <= maxPooledDPhypSlots &&
+		cap(s.dpFlat) <= maxPooledDPhypSlots &&
+		cap(s.dpDirty) <= maxPooledDPhypSlots &&
+		cap(s.leafSlab) <= maxPooledDPhypLeaves
+}
+
+var dphypPool = memlife.NewPool(newDPhypSolver, (*dphypSolver).resetForPool)
 
 // PlanJoinTree uses exact DPhyp enumeration within the relation and pair
 // budgets. Larger searches fall back to Greedy Operator Ordering.
@@ -49,7 +62,7 @@ func PlanJoinTree(hg JoinHypergraph) JoinTreePlan {
 	}
 
 	if n <= hg.DPhypMaxRelations {
-		s := dphypPool.Get().(*dphypSolver)
+		s := dphypPool.Get()
 		plan, ok := s.plan(&hg)
 		dphypPool.Put(s)
 		if ok {

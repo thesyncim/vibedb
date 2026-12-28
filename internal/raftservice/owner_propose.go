@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/raftserve"
@@ -45,9 +45,7 @@ type returnDocsPoolBuf struct {
 	data [raftmodel.MaxNormalApplyReturnDocsBytes]byte
 }
 
-var returnDocsBufPool = sync.Pool{
-	New: func() any { return new(returnDocsPoolBuf) },
-}
+var returnDocsBufPool = memlife.NewPool[returnDocsPoolBuf](nil, nil)
 
 // Release returns the pooled ReturnDocs buffer to the pool.
 func (b *returnDocsPoolBuf) Release() {

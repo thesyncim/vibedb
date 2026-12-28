@@ -3,11 +3,27 @@ package jsonb
 import (
 	"encoding/binary"
 	"math"
-	"sync"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
-var encoderPool = sync.Pool{New: func() any { return new(Encoder) }}
+const (
+	maxPooledEncoderElems = 4096
+	maxPooledEncoderBytes = 64 << 10
+)
+
+var encoderPool = memlife.NewPool(nil, (*Encoder).resetForPool)
+
+func (e *Encoder) resetForPool() bool {
+	e.src = nil
+	return cap(e.nodes) <= maxPooledEncoderElems &&
+		cap(e.digits) <= maxPooledEncoderBytes &&
+		cap(e.strs) <= maxPooledEncoderBytes &&
+		cap(e.memb) <= maxPooledEncoderElems &&
+		cap(e.perm) <= maxPooledEncoderElems &&
+		cap(e.tmp) <= maxPooledEncoderElems
+}
 
 const (
 	nNull uint8 = iota
@@ -93,9 +109,8 @@ func (e *Encoder) Encode(dst, src []byte) ([]byte, error) {
 // Encode is a convenience wrapper using a pooled Encoder so repeated calls
 // reuse scratch buffers instead of allocating per call.
 func Encode(dst, src []byte) ([]byte, error) {
-	e := encoderPool.Get().(*Encoder)
+	e := encoderPool.Get()
 	out, err := e.Encode(dst, src)
-	e.src = nil
 	encoderPool.Put(e)
 	return out, err
 }

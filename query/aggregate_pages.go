@@ -6,6 +6,7 @@ import (
 	"math/bits"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -99,6 +100,7 @@ func (a *AggregatePages) Close() error {
 	if g != nil {
 		large := cap(g.groups) > 64 || cap(g.index.slots) > 128 || cap(g.arena.bytes) > 8192 || cap(g.arena.heads) > 64 || cap(g.arena.accs) > 128 || g.slab.isLarge()
 		if large && (!a.stream || g.retainedBytes() > 2<<20) {
+			g.slab.release()
 			g = nil
 		} else {
 			clear(g.groups)
@@ -506,14 +508,56 @@ func (t *noscanGroupIndex) grow() {
 	t.limit = (newCap * int(swissMaxLoadNum)) / int(swissMaxLoadDen)
 }
 
+const noscanSlabMmapMinBytes = 256 << 10
+
+var noscanSlabMmap = memlife.NewMmapBackend()
+
+func growNoscanSlabBytes(dst []byte, reg **memlife.Region, add int) []byte {
+	if add <= 0 || len(dst) > math.MaxInt-add {
+		return dst
+	}
+	need := len(dst) + add
+	newCap := need
+	if cap(dst) <= math.MaxInt/2 && cap(dst)*2 > newCap {
+		newCap = cap(dst) * 2
+	}
+	if newCap < 64 {
+		newCap = 64
+	}
+	if newCap >= noscanSlabMmapMinBytes {
+		if nextReg, err := noscanSlabMmap.Alloc(newCap, memlife.TagQueryScratch); err == nil {
+			if buf, err := nextReg.Bytes(); err == nil {
+				copy(buf, dst)
+				if *reg != nil {
+					_ = (*reg).Close()
+				}
+				*reg = nextReg
+				return buf[:len(dst)]
+			}
+			_ = nextReg.Close()
+		}
+	}
+	next := make([]byte, len(dst), newCap)
+	copy(next, dst)
+	if *reg != nil {
+		_ = (*reg).Close()
+		*reg = nil
+	}
+	return next
+}
+
 // noscanGroupSlab holds all resident GROUP BY and DISTINCT groups in flat,
 // pointer-free slices. Only rare arbitrary-precision or non-inline extreme
-// accumulators allocate entries in overflow.
+// accumulators allocate entries in overflow. When offHeap is enabled by a
+// strictly scoped owner, keyData and valData slabs >= 256 KiB are backed by
+// memlife.MmapBackend and released deterministically by release().
 type noscanGroupSlab struct {
 	index        noscanGroupIndex
 	descs        []noscanGroupDesc
 	keyData      []byte
 	valData      []byte
+	keyRegion    *memlife.Region
+	valRegion    *memlife.Region
 	accs         []noscanAggSlot
 	order        []uint32
 	overflow     []*numberAcc
@@ -521,6 +565,20 @@ type noscanGroupSlab struct {
 	scalarCount  int
 	accStride    int
 	configured   bool
+	offHeap      bool
+}
+
+func (s *noscanGroupSlab) release() {
+	if s.keyRegion != nil {
+		_ = s.keyRegion.Close()
+		s.keyRegion = nil
+		s.keyData = nil
+	}
+	if s.valRegion != nil {
+		_ = s.valRegion.Close()
+		s.valRegion = nil
+		s.valData = nil
+	}
 }
 
 func (s *noscanGroupSlab) active() bool { return s.configured }
@@ -657,6 +715,9 @@ func (s *noscanGroupSlab) appendHeader(key []byte, first uint64, charge int64, v
 		return 0, fmt.Errorf("query: group value slab exceeds 4 GiB")
 	}
 	id := len(s.descs)
+	if s.offHeap && len(s.keyData)+len(key) > cap(s.keyData) {
+		s.keyData = growNoscanSlabBytes(s.keyData, &s.keyRegion, len(key))
+	}
 	s.keyData = append(s.keyData, key...)
 	s.descs = append(s.descs, noscanGroupDesc{
 		first:  first,
@@ -786,6 +847,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 	if p.hasAggregate {
 		accStride = len(p.columns)
 	}
+	g.slab.offHeap = true
 	g.slab.configure(len(p.groupCols), accStride)
 	if accStride > 0 {
 		if cap(g.scratchAccs) < accStride {
@@ -823,6 +885,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 				if err := r.flush(g, budget); err != nil {
 					return err
 				}
+				g.slab.offHeap = true
 				g.slab.configure(len(p.groupCols), accStride)
 				id = 0
 				_, pos, _ = g.slab.index.lookupBytesSlot(w.groupKey, h, g.slab.descs, g.slab.keyData)
@@ -836,7 +899,14 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 				return fmt.Errorf("query: group value slab exceeds 4 GiB")
 			}
 			for _, c := range p.groupCols {
-				g.slab.valData = appendSlabScalar(g.slab.valData, ctx.values[c][row])
+				sc := ctx.values[c][row]
+				if g.slab.offHeap {
+					need := len(sc.raw) + len(sc.num) + len(sc.sval) + 32
+					if len(g.slab.valData)+need > cap(g.slab.valData) {
+						g.slab.valData = growNoscanSlabBytes(g.slab.valData, &g.slab.valRegion, need)
+					}
+				}
+				g.slab.valData = appendSlabScalar(g.slab.valData, sc)
 			}
 			first := uint64(id)
 			if r != nil {
@@ -874,6 +944,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 			if err := r.flush(g, budget); err != nil {
 				return err
 			}
+			g.slab.offHeap = true
 			g.slab.configure(len(p.groupCols), accStride)
 		}
 	}

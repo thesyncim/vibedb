@@ -7,8 +7,8 @@ import (
 	"hash"
 	"io"
 	"os"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 )
 
@@ -19,7 +19,7 @@ import (
 // bytes fail closed before EOF is reported.
 type PublishedArtifact struct {
 	file          *os.File
-	hash          hash.Hash
+	hash          *backupSHA256State
 	expectedHash  [sha256.Size]byte
 	expectedBytes uint64
 	readBytes     uint64
@@ -30,6 +30,10 @@ type PublishedArtifact struct {
 	chunked       *chunkedArtifactReader
 }
 
+type backupSHA256State struct {
+	h hash.Hash
+}
+
 type backupHasher struct {
 	h   hash.Hash
 	buf [512]byte
@@ -37,39 +41,38 @@ type backupHasher struct {
 }
 
 var (
-	backupSHA256Pool = sync.Pool{
-		New: func() any { return sha256.New() },
-	}
-	backupHasherPool = sync.Pool{
-		New: func() any { return &backupHasher{h: sha256.New()} },
-	}
-	backupCopyBufPool = sync.Pool{
-		New: func() any { return new([32 * 1024]byte) },
-	}
+	backupSHA256Pool = memlife.NewPool(
+		func() *backupSHA256State { return &backupSHA256State{h: sha256.New()} },
+		func(s *backupSHA256State) bool { s.h.Reset(); return true },
+	)
+	backupHasherPool = memlife.NewPool(
+		func() *backupHasher { return &backupHasher{h: sha256.New()} },
+		func(bh *backupHasher) bool { bh.h.Reset(); return true },
+	)
+	backupCopyBufPool = memlife.NewPool(
+		func() *[32 * 1024]byte { return new([32 * 1024]byte) },
+		nil,
+	)
 )
 
-func acquireBackupSHA256() hash.Hash {
-	h := backupSHA256Pool.Get().(hash.Hash)
-	h.Reset()
-	return h
+func acquireBackupSHA256() *backupSHA256State {
+	s := backupSHA256Pool.Get()
+	s.h.Reset()
+	return s
 }
 
-func releaseBackupSHA256(h hash.Hash) {
-	if h != nil {
-		backupSHA256Pool.Put(h)
-	}
+func releaseBackupSHA256(s *backupSHA256State) {
+	backupSHA256Pool.Put(s)
 }
 
 func acquireBackupSHA256Hasher() *backupHasher {
-	bh := backupHasherPool.Get().(*backupHasher)
+	bh := backupHasherPool.Get()
 	bh.h.Reset()
 	return bh
 }
 
 func releaseBackupSHA256Hasher(bh *backupHasher) {
-	if bh != nil {
-		backupHasherPool.Put(bh)
-	}
+	backupHasherPool.Put(bh)
 }
 
 func newPublishedArtifact(file *os.File, cut GroupCut) *PublishedArtifact {
@@ -128,7 +131,7 @@ func (a *PublishedArtifact) Read(dst []byte) (int, error) {
 		a.remaining -= uint64(n)
 		a.readBytes += uint64(n)
 		if a.hash != nil {
-			_, _ = a.hash.Write(dst[:n])
+			_, _ = a.hash.h.Write(dst[:n])
 		}
 	}
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -167,7 +170,7 @@ func (a *PublishedArtifact) finalizeVerification(sawEOF bool) error {
 			return a.verifyErr
 		}
 	}
-	a.hash.Sum(a.digest[:0])
+	a.hash.h.Sum(a.digest[:0])
 	if a.digest != a.expectedHash {
 		a.verifyErr = errors.Join(ErrRepository, ErrArtifactEvidence)
 		return a.verifyErr
@@ -210,14 +213,14 @@ func verifyArtifact(file *os.File, cut GroupCut) (uint64, error) {
 	}
 	hash := acquireBackupSHA256()
 	defer releaseBackupSHA256(hash)
-	buf := backupCopyBufPool.Get().(*[32 * 1024]byte)
+	buf := backupCopyBufPool.Get()
 	defer backupCopyBufPool.Put(buf)
-	n, err := io.CopyBuffer(hash, file, buf[:])
+	n, err := io.CopyBuffer(hash.h, file, buf[:])
 	if err != nil || uint64(n) != cut.ArtifactBytes {
 		return uint64(n), errors.Join(ErrArtifactEvidence, err)
 	}
 	var digest [sha256.Size]byte
-	hash.Sum(digest[:0])
+	hash.h.Sum(digest[:0])
 	if digest != cut.ArtifactHash {
 		return uint64(n), ErrArtifactEvidence
 	}

@@ -2,7 +2,7 @@ package corpus
 
 import (
 	"fmt"
-	"sync"
+	"github.com/thesyncim/vibedb/internal/memlife"
 
 	"github.com/thesyncim/vibedb/graph"
 	"github.com/thesyncim/vibedb/internal/colbert"
@@ -18,7 +18,7 @@ import (
 // execute with 0 B/op, 0 allocs/op.
 //
 // A SearchScratch is not safe for concurrent use; retain one per worker or pool
-// via sync.Pool. SearchInto clears query-borrowed pointers before returning so
+// via memlife.Pool. SearchInto clears query-borrowed pointers before returning so
 // a pooled scratch never retains caller closures, FilterSets, or query slices.
 type SearchScratch struct {
 	hybrid      *hybrid.SearchScratch
@@ -108,11 +108,22 @@ func (s *Snapshot) ParseNaturalTextQuery(text string) TextQuery {
 	}
 }
 
-var searchScratchPool = sync.Pool{
-	New: func() any {
-		return NewSearchScratch()
-	},
-}
+const (
+	maxPooledSearchHits  = 4096
+	maxPooledSearchLists = 64
+)
+
+var searchScratchPool = memlife.NewPool(NewSearchScratch, func(sc *SearchScratch) bool {
+	sc.resetTransient()
+	return cap(sc.textHits) <= maxPooledSearchHits &&
+		cap(sc.extraFlat) <= maxPooledSearchHits &&
+		cap(sc.extraLists) <= maxPooledSearchLists &&
+		cap(sc.denseOut) <= maxPooledSearchHits &&
+		cap(sc.textOut) <= maxPooledSearchHits &&
+		cap(sc.colbertOrds) <= maxPooledSearchHits &&
+		cap(sc.colbertIDs) <= maxPooledSearchHits &&
+		cap(sc.out) <= maxPooledSearchHits
+})
 
 // Search executes a multi-signal hybrid query and returns an owned slice of up
 // to q.TopK ranked SearchResult hits.
@@ -122,14 +133,13 @@ func (s *Snapshot) Search(q *Query) ([]SearchResult, error) {
 	}
 	defer s.Release()
 
-	sc := searchScratchPool.Get().(*SearchScratch)
+	sc := searchScratchPool.Get()
 	hits, err := s.searchIntoPinned(q, sc)
 	var out []SearchResult
 	if err == nil {
 		out = make([]SearchResult, len(hits))
 		copy(out, hits)
 	}
-	sc.resetTransient()
 	searchScratchPool.Put(sc)
 	if err != nil {
 		return nil, err

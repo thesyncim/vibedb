@@ -500,6 +500,7 @@ func parseTableNode(node vibejson.Node, tname []byte) (vname []byte, ncols int, 
 // not own: duplicate-member rejection and NUL-free decoded strings. The index
 // is byte-backed and bounded; decoded-key hashes are computed directly from
 // string tokens, so identities are never materialized as Go strings.
+// Nested module (x/vitessroute/go.mod) cannot import root internal/memlife; retention is bounded to needed <= 4096.
 var vschemaIndexPool = sync.Pool{
 	New: func() any {
 		buf := make([]vibejson.IndexEntry, 0, 64)

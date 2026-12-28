@@ -237,6 +237,7 @@ func (r *statementScalar) execute(
 			return Cursor{st: s, res: result, cur: -1, left: -1}, nil
 		}
 	}
+	r.resultArena.enableOffHeap()
 	r.resultArena.reset()
 	for outRow := 0; outRow < rows; outRow++ {
 		row := startRow + outRow
@@ -317,6 +318,7 @@ func (r *statementScalar) executeOrdered(
 	}
 	ordered.rows = ordered.rows[:0]
 	ordered.values = ordered.values[:0]
+	ordered.arena.enableOffHeap()
 	ordered.arena.reset()
 	orderCharge := int64(0)
 	defer func() { frame.intermediate.release(orderCharge) }()
@@ -496,6 +498,7 @@ func (r *statementScalar) executeOrdered(
 	}
 	result.resultBytesUsed = required
 
+	r.resultArena.enableOffHeap()
 	r.resultArena.reset()
 	for outRow := range selected {
 		if err := options.Cancel.checkpoint(outRow); err != nil {

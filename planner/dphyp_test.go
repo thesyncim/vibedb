@@ -11,7 +11,7 @@ import (
 func TestDPhypSolverReuse(t *testing.T) {
 	// Force one solver through inline, flat and growing sparse tables, including
 	// a search abandoned after exhausting the pair budget.
-	s := dphypPool.New().(*dphypSolver)
+	s := newDPhypSolver()
 	var first JoinTreePlan
 	var saved string
 	for _, n := range []int{4, 8, 20, 14, 8, 4} {

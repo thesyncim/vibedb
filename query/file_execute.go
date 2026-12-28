@@ -348,6 +348,10 @@ func (w *fileWorkspace) release() {
 	w.overflow = nil
 	w.accs = nil
 	w.fileGroups = nil
+	if w.tin != nil {
+		w.tin.release()
+		w.tin = nil
+	}
 	w.tokenFilter = nil
 	w.tokenFilterPath = ""
 	w.tokenFilterNeedle = nil
