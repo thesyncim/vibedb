@@ -2,10 +2,7 @@
 
 [VibeDB](../../README.md) / [Documentation](../README.md) / API guides
 
-A native Go session serves one caller and one open result at a time.
-Open the session in memory, on a local file or over an authenticated
-connection. Pass [`vibedb.DB`](../../vibedb.go) to application code.
-Use `database/sql` to share a pool across callers.
+VibeDB exposes a small set of client interfaces tailored to different deployment and concurrency models. A native Go session ([`vibedb.DB`](../../vibedb.go)) serves a single caller with at most one open result at a time and works identically in memory, over a local file catalog, or across an authenticated TCP connection. Applications that share connections across goroutines use the `database/sql` driver, while external tools and non-Go clients connect through the PostgreSQL v3 wire protocol.
 
 | Use case | Interface | Caller responsibilities |
 | --- | --- | --- |
@@ -18,18 +15,15 @@ Use `database/sql` to share a pool across callers.
 
 ## Conditional update in Go
 
-The [in-memory example](../../examples/booking/main.go) executes the same
-[prepared update](../../README.md#1-sell-the-last-seat) twice. The statement
-decrements `trains.seats` only when `seats > 0`. The first execution
-returns the new value through `RETURNING`. The second matches no rows.
+The [in-memory example](../../examples/booking/main.go) executes the same [prepared update](../../README.md#1-sell-the-last-seat) twice against a single row. Because the statement decrements `trains.seats` only when `seats > 0`, the first execution updates the row and returns the new count through `RETURNING`, whereas the second execution matches no rows.
 
-Run from the repository root with Go 1.27.
+Run the example from the repository root with Go 1.27:
 
 ```sh
 go run ./examples/booking
 ```
 
-The [example test](../../examples/booking/main_test.go) checks this output.
+The [example test](../../examples/booking/main_test.go) pins the following output:
 
 ```text
 Train 7 has 1 seat left.
@@ -53,20 +47,11 @@ Sam books a seat: sold out
 
 Run `go test ./examples/... -count=1` to [verify all example outputs](../../examples/README.md#expected-output).
 
-A procedure can return [multiple result sets](result-sets.md) as separate
-cursors. Use [jobs](jobs.md) to inspect or cancel work from another session.
+For stored procedures that export multiple cursors, see [reading multiple result sets](result-sets.md). To inspect or cancel long-running operations from another session, see [jobs](jobs.md).
 
 ## Moving between interfaces
 
-- **Buffer lifetime.** Copy borrowed strings and bytes before advancing or
-  closing a native cursor. Copy low-level query results before the next
-  execution reuses their buffers.
-- **Statement support.** Compare [embedded writes](../capabilities.md)
-  with [cluster support](../distributed-feature-state.md).
-  [Test the SQL](../compatibility/sql-workload.md) through the target driver.
-- **Missing values.** SQL `NULL` can represent an absent field or JSON
-  null. Use `IS MISSING` for absence and `query.Exists` for presence.
-  See the [data model](../data-model.md).
-- **Retries.** A write can commit before the client loses the reply.
-  Check the [protocol](../reference/protocols.md) and its
-  [retry rules](../design/exactly-once-writes.md) before enabling automatic retries.
+- **Buffer lifetime.** Native cursors borrow memory from the session, so callers must copy strings and byte slices before advancing or closing the cursor. Likewise, copy low-level `query` results before the next execution reuses their buffers.
+- **Statement support.** Embedded and replicated deployments support different write forms; compare [embedded capabilities](../capabilities.md) with [distributed feature state](../distributed-feature-state.md), and [test the SQL workload](../compatibility/sql-workload.md) through the target driver.
+- **Missing values.** SQL `NULL` matches both absent fields and explicit JSON `null`. Use `IS MISSING` in SQL or `query.Exists` in the query builder when presence must be distinguished from a stored `null`; see the [data model](../data-model.md).
+- **Retries.** A write can commit on the server before a client loses the reply. Review the [protocol semantics](../reference/protocols.md) and [retry rules](../design/exactly-once-writes.md) before enabling automatic retries.

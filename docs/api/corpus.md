@@ -2,14 +2,7 @@
 
 [Documentation](../README.md) / [APIs](README.md)
 
-Imagine a search for a court ruling. The results page also lists the
-decisions that each ruling cites. Between the search and the click, a
-refresh could assign the same graph node number to a different ruling.
-
-Keep one `corpus.Snapshot` open across search and traversal. If your
-vertices and edges already live in SQL tables and you need the latest
-commits, use a [temporary property graph](sql-graph.md#query-a-graph-over-tables)
-instead.
+A `corpus.Snapshot` pins a single immutable generation across both full-text search and graph traversal, ensuring that document-to-node ID mappings stay consistent even while a writer publishes newer generations concurrently. When vertices and edges already reside in SQL tables and queries must observe the latest commits, use a [temporary property graph](sql-graph.md#query-a-graph-over-tables) instead.
 
 | Task | Where to start |
 | --- | --- |
@@ -21,10 +14,7 @@ instead.
 
 ## A complete example
 
-This program indexes three rulings, searches them, and follows their
-citations while a writer publishes a new generation. Save it as
-`main.go` in an empty directory and run it from the root of a VibeDB
-checkout with `GOEXPERIMENT=simd go run /path/to/main.go`.
+The program below builds generation 5 with three documents and directed edges between them, acquires a reader snapshot, searches the text index, and traverses outgoing edges while a writer concurrently publishes generation 6. It also attempts to republish generation 6 to demonstrate `ErrStaleGeneration` ownership rules. Save it as `main.go` in an empty directory and run it from the root of a VibeDB checkout with `GOEXPERIMENT=simd go run /path/to/main.go`.
 
 ```go
 // Search three rulings, follow their citations, then publish a new
@@ -161,38 +151,21 @@ ruling 9003 cites 9002
 publish generation 6 again: corpus: generation must strictly advance: next generation 6 <= current 6
 ```
 
-The reader took its snapshot before the publish, so its hits and its
-node numbers both belong to generation 5. The last line is
-`ErrStaleGeneration`: the engine did not take the candidate, so the
-program closes it itself.
+Because the reader acquired its snapshot prior to publication, both its search hits and its node ordinals belong to generation 5. On the final line, `Engine.Publish` rejects the duplicate generation with `ErrStaleGeneration`; ownership stays with the caller, which closes `stale` directly.
 
 ## Build and publish
 
-A generation number connects the search data, the graph and your mapping
-from document IDs to node numbers. For example, document 9001 might be
-node 17 in generation 5 and node 23 in generation 6. Keep both mappings
-until the last reader of generation 5 finishes.
+A generation number binds the text index, the graph view, and the application's mapping from document IDs to node ordinals. Because the same document ID can map to a different node ordinal in a subsequent generation, keep each generation's mapping alive until the last reader holding that generation calls `Release`.
 
-1. Create a [builder](../../corpus/builder.go) with `corpus.NewBuilder`.
-   Add documents with `Add` or `AddBatch`. Store the mapping for that
-   generation before making the snapshot visible.
-2. Attach a `graph.Reader` from the same generation with `SetGraph`.
-   Call `Build`. If you abandon the builder, call `Discard`.
-3. Give the first snapshot to `corpus.NewEngine`. Build subsequent
-   snapshots separately and call `Engine.Publish` with a strictly higher
-   generation. A stale number returns `ErrStaleGeneration`.
+1. Create a [builder](../../corpus/builder.go) with `corpus.NewBuilder`, insert documents via `Add` or `AddBatch`, and persist the generation's document-to-node mapping before exposing the snapshot.
+2. Attach a `graph.Reader` built for the same generation using `SetGraph`, then call `Build` (or `Discard` if abandoning construction).
+3. Pass the initial snapshot to `corpus.NewEngine`. For updates, build each successor snapshot independently and publish it with `Engine.Publish` using a strictly higher generation number; non-increasing generations return `ErrStaleGeneration`.
 
-Successful publication transfers ownership to the engine. If it fails,
-you still own the candidate snapshot and must close it or retry.
-Previously acquired snapshots remain valid. The engine retires each one
-after its final release. Use `EngineOptions.OnReleaseError` to observe
-cleanup failures independently of publication.
+When `Publish` succeeds, ownership transfers to the engine; when it fails, the caller retains ownership of the candidate snapshot and must close it or retry. Previously acquired snapshots remain valid until their final `Release`, at which point the engine retires them. Set `EngineOptions.OnReleaseError` to observe asynchronous cleanup errors independently of publication.
 
 ## Keep the snapshot until traversal finishes
 
-This function looks up each hit in your generation-specific mapping.
-It follows outgoing edges and passes the cited node IDs to `visit`.
-The example assumes every outgoing edge represents a citation.
+The helper below resolves each search hit through the caller's generation-specific mapping, iterates outgoing edges, and passes each target node ID to `visit`:
 
 ```go
 func citations(engine *corpus.Engine, q *corpus.Query,
@@ -226,9 +199,7 @@ func citations(engine *corpus.Engine, q *corpus.Query,
 }
 ```
 
-A `graph.NodeID` is a zero-based ordinal. Save the generation alongside
-any node IDs you keep. Rebuild filters from document IDs with
-`NewFilterSetForDocIDs` when you move to another generation.
+Because `graph.NodeID` is a zero-based ordinal, always store the generation alongside any retained node IDs and rebuild filter sets from document IDs via `NewFilterSetForDocIDs` when advancing to a newer generation.
 
 | Symptom | Check |
 | --- | --- |
@@ -238,23 +209,11 @@ any node IDs you keep. Rebuild filters from document IDs with
 
 ## Traverse a graph split across machines
 
-Use `graph.DistributedTraversal` when the edges belong to several
-machines. A route maps a contiguous interval of global node IDs to a
-local shard or a client connection. A remote read returns an error on
-failure so a missing owner cannot silently turn into an empty row.
+Use `graph.DistributedTraversal` when a graph's edges are partitioned across multiple processes or hosts. Each route maps a contiguous interval of global node IDs to either a local shard or a remote client connection. Remote read failures propagate as errors rather than silently turning missing partitions into empty adjacency lists.
 
-1. Choose one immutable generation and split its global node IDs into
-   contiguous ranges. For all operations, give every owner a complete
-   analyzer for that generation and call
-   `graph.NewViewTraversalShard(view, start, end)`. Keep it open until
-   serving stops. A sealed reader serves rows directly. Other views copy
-   the owned adjacency rows and borrow metadata from the view.
-2. Serve each shard with `shard.ServeTraversal(conn)` on a dedicated,
-   authenticated stream. Close the connection when the method returns.
-   The application supplies authentication, connection deadlines and routing.
-3. Build a `graph.TraversalRoute` for each range in ascending order. Use
-   `graph.NewTraversalClient(conn)` for a remote owner or the shard itself
-   for a local owner. Publish all routes together when changing generations.
+1. Pick a single immutable generation and partition its global node IDs into contiguous intervals. For full operation support, give every owner a complete analyzer view for that generation via `graph.NewViewTraversalShard(view, start, end)` and keep the view open while serving. Sealed readers serve rows directly; other views copy owned adjacency rows and borrow metadata from the view.
+2. Serve each shard with `shard.ServeTraversal(conn)` over a dedicated, authenticated stream, closing the connection when `ServeTraversal` returns. Authentication, deadlines, and route discovery are supplied by the application.
+3. Construct one `graph.TraversalRoute` per range in ascending order—wrapping remote owners with `graph.NewTraversalClient(conn)` and passing local shards directly—and publish the complete route table together whenever switching generations.
 
 ```go
 walk, err := graph.NewDistributedTraversal(generation, nodes, routes)
@@ -273,43 +232,21 @@ for _, seeds := range queries {
 }
 ```
 
-Reuse the traversal across queries and give each worker its own scratch.
-The coordinator uses one visited bit per node and pages through high-degree
-rows. Cancellation takes effect between pages. Set a deadline to interrupt
-a blocked read. On a stream failure, discard the connection and client.
-The walk returns the original output prefix and an error.
+A single `DistributedTraversal` can be shared across queries as long as each worker uses its own scratch buffer. The coordinator tracks visited state with one bit per node and fetches high-degree rows in pages. Context cancellation takes effect between pages; set connection deadlines to interrupt blocked reads. If a stream fails, discard the connection and client—the call returns the original output prefix alongside the error.
 
 ### Read nodes, edges and provenance
 
-Use `graph.ReadScratch` for `NodeMeta`, `OutEdgesInto`, `InEdgesInto`,
-`HyperByContextInto`, `ColdRecordInto`, `ForEachOutWithPayload` and
-`ForEachInWithPayload`. Payload bytes are borrowed only during the callback.
-Use separate scratch for nested calls. An error on a later page cannot undo
-callbacks that already ran.
+Pass a `graph.ReadScratch` to `NodeMeta`, `OutEdgesInto`, `InEdgesInto`, `HyperByContextInto`, `ColdRecordInto`, `ForEachOutWithPayload`, and `ForEachInWithPayload`. Payload slices are borrowed only for the duration of the callback, and nested calls require separate scratch buffers. An error on a later page cannot undo callbacks that have already executed.
 
-`Generation()` and `NodeCount()` come from the routing table. The first
-shard answers generation-wide `EdgeCount`, `LookupByHash`, `Span` and
-`PayloadWidth` requests. Each complete view must agree on node ordinals,
-provenance IDs, edge order and payload widths. Upgrade both ends of a
-connection before using metadata operations.
+`Generation()` and `NodeCount()` are answered from the routing table, while the first shard answers generation-wide `EdgeCount`, `LookupByHash`, `Span`, and `PayloadWidth` calls. Every complete view must agree on node ordinals, provenance IDs, edge order, and payload widths; upgrade both ends of each connection before invoking metadata operations.
 
-If a partition only exposes adjacency, use `NewTraversalShard`. Supply both
-incoming and outgoing edges with global target IDs. That constructor copies
-the rows without retaining their source. It supports edge reads, BFS,
-shortest paths, all three PageRank variants, signed and unsigned components,
-and typed walks without active span filters. Reads that require missing
-metadata return `graph.ErrMissingView`. The stream remains usable.
+When a partition exposes only adjacency data, construct it with `NewTraversalShard` using both incoming and outgoing edges expressed in global node IDs. That constructor copies the adjacency rows without retaining their source and supports edge reads, BFS, shortest paths, all three PageRank variants, signed and unsigned components, and typed walks without active span filters. Requests requiring unavailable metadata return `graph.ErrMissingView` while leaving the stream usable.
 
 ### Choose an algorithm
 
-Start with the per-node cost below. For example, global PageRank on
-100 million nodes needs 1.6 billion bytes for its two score vectors.
-Also budget for page buffers, transport and any output you copy.
+Use the table below as a baseline for per-node coordinator memory; for example, global PageRank over 100 million nodes requires 1.6 billion bytes for its two score vectors alone, before accounting for page buffers, transport frames, or copied outputs.
 
-Give each worker a zero-value `graph.AnalysisScratch` for shortest
-paths, dense PageRank and unsigned components. It grows to fit the
-largest request. Reuse output slices across calls. Only global PageRank
-includes output storage in this table.
+Assign each worker a zero-value `graph.AnalysisScratch` for shortest paths, dense PageRank, and unsigned components. It grows to match the largest request and reuses caller-supplied output slices across calls. Among the entries below, only global `PageRank` includes output vector storage in its per-node figure.
 
 | Method | Result | Bytes per node |
 | --- | --- | ---: |
@@ -321,24 +258,13 @@ includes output storage in this table.
 | `WeaklyConnectedComponentsInto` | Components ordered by smallest member | 8 |
 | `StronglyConnectedComponentsInto` | Components in reverse topological order | 24 |
 
-Paths use the [local tie rules](../../graph/analyzer.go). The weighted path
-requests edge metadata from each shard. Use the same protocol version on
-both ends. Set a positive `PPRConfig.TopK` to limit the number of scores.
-After `PPRInto`, call `scratch.LastStats()` to inspect that run's pushes
-and residual mass. A whole-graph `PageRank` returns its own statistics.
+Shortest paths follow the [local tie-breaking rules](../../graph/analyzer.go), and weighted paths fetch edge metadata from each shard (requiring matching protocol versions on both ends). Set a positive `PPRConfig.TopK` to cap returned scores, and inspect `scratch.LastStats()` after `PPRInto` for push counts and residual mass; global `PageRank` returns its statistics directly.
 
-For a whole-graph ranking, call `scores, stats, err := d.PageRank(ctx, graph.PageRankConfig{}, scratch)`.
-The defaults are 0.85 damping, an L1 tolerance of 1e-10 and at most 100
-iterations. Each iteration distributes mass across matching outgoing
-edges. Parallel edges count separately. Teleportation and mass from
-nodes with no matching edges are uniform. Check `stats.Converged` and
-`stats.Delta` before using a result at the iteration limit. Copy the
-scores if you need them after reusing scratch or closing its workspace.
+Calling `scores, stats, err := d.PageRank(ctx, graph.PageRankConfig{}, scratch)` defaults to damping factor `0.85`, L1 tolerance `1e-10`, and a cap of 100 iterations. Each iteration distributes mass across matching outgoing edges (counting parallel edges individually), with teleportation and dangling-node mass distributed uniformly. Check `stats.Converged` and `stats.Delta` whenever the iteration cap is reached, and copy `scores` before reusing `scratch` or closing its workspace.
 
 ### Choose a network page size
 
-Upgrade every shard first. Larger pages can reduce round trips but
-require more memory per connection.
+Upgrade all shards before enabling larger page sizes, which trade higher per-connection memory for fewer round trips:
 
 | Access pattern | Setting | Words per page | Slots per worker |
 | --- | --- | ---: | ---: |
@@ -346,19 +272,13 @@ require more memory per connection.
 | High-degree rows | `scratch.BulkPages = true` | 16,384 | 64 |
 | Sequential scans | `scratch.ScanPages = true` | 65,536 | 16 |
 
-Scan mode takes precedence and requires `ReadScanEdges` support. It
-uses LZ4 when compression saves space. Allow about 258 KiB at each
-end of each connection plus server IDs and a compressor.
+Scan mode takes precedence over bulk mode, requires `ReadScanEdges` support, and compresses pages with LZ4 whenever compression reduces size; budget roughly 258 KiB at each end of a connection plus server IDs and a compressor instance.
 
-A sequential PageRank pass can use one slot. `scratch.ReservePages()`
-allocates the entire cache, about 4 MiB in bulk or scan mode.
-`scratch.ReleasePages()` drops the cache but keeps node arrays and
-scores. Connections retain their frames.
+A sequential PageRank pass can operate with a single slot. Call `scratch.ReservePages()` to preallocate the full page cache (roughly 4 MiB in bulk or scan mode), or `scratch.ReleasePages()` to free cached pages while retaining node arrays and score vectors; connections retain their framing buffers.
 
 ### Reuse workspaces across queries
 
-The following operations accept the same per-worker scratch types as the
-local analyzer. Reuse them to retain buffers between calls.
+The operations below accept the same per-worker scratch types as the local analyzer so buffers can be reused across calls:
 
 | Method | Scratch | Behavior |
 | --- | --- | --- |
@@ -368,21 +288,13 @@ local analyzer. Reuse them to retain buffers between calls.
 | `TypedWalkInto` | `WalkScratch` | Apply DFA transitions, provenance filters and visit limits in local order |
 | `SignedComponentsInto` | `SignedScratch` | Classify conflicts and contradictions within a supplied node set |
 
-Sparse PageRank makes two passes over a high-degree row to avoid storing
-it in full. Both personalized variants reuse cached pages between degree
-counting and score distribution. A worker can retain more pages within
-the same 64-page limit. Evicted pages are fetched again, and each new
-query starts with an empty cache.
+Sparse PageRank scans high-degree rows in two passes to avoid buffering them in full, and both personalized variants reuse cached pages between degree counting and score distribution within the 64-page limit. Evicted pages are refetched as needed, and each new query starts from an empty cache.
 
-Walk storage grows with visited states. Signed decomposition
-retains the supplied nodes and matching negative edges. Use fixed capacity
-to reject an oversized signed query. See the [parity tests](../../graph/paged_test.go)
-and [direct and TCP benchmarks](../../graph/paged_bench_test.go).
+Walk storage grows with visited states, while signed decomposition retains the supplied nodes and matching negative edges; use a fixed capacity to reject oversized signed queries. See the [parity tests](../../graph/paged_test.go) and [direct and TCP benchmarks](../../graph/paged_bench_test.go).
 
 ### Work with graphs larger than RAM
 
-There are two separate decisions. Choose where the shards read their
-edges, then choose where the coordinator keeps its work arrays.
+Graphs exceeding available memory involve two independent choices: where shards store their adjacency lists, and where the coordinator allocates its working arrays.
 
 | Data available at each owner | Constructor | Storage |
 | --- | --- | --- |
@@ -390,27 +302,13 @@ edges, then choose where the coordinator keeps its work arrays.
 | Only this owner’s rows | `graph.NewTraversalShard` | Copy adjacency into RAM |
 | Only this owner’s rows, too large for RAM | `graph.NewFileTraversalShard(ctx, dir, source, start, end)` | Stream adjacency to a temporary file and map it read-only |
 
-For either adjacency-only option, supply a `TraversalSource` with both
-directions in global node IDs. The file builder needs room in RAM for
-the largest row and fixed write buffers. On disk, reserve 16 bytes per
-edge record, 16 bytes per owned node and 8 bytes per shard. Count each
-directed edge twice across the cluster, once in each direction.
+Both adjacency-only constructors take a `TraversalSource` supplying both directions in global node IDs. The file builder holds only the largest single row plus fixed write buffers in RAM, reserving 16 bytes per edge record, 16 bytes per owned node, and 8 bytes per shard on disk (counting each directed edge twice across the cluster, once per direction).
 
-The source must stay immutable during construction and can close afterward.
-Call `shard.Close()` when finished. The file is unlinked at creation and
-cannot serve as a durable copy. Keep the original data for rebuilding.
-Mapped shards require a supported Unix system and use the same TCP
-protocol and metadata restrictions as the in-memory adjacency copy.
+The source must remain immutable during construction and may be closed afterward. Call `shard.Close()` when finished; because the backing file is unlinked upon creation, it is not durable and the original source must be retained for rebuilds. Mapped shards require a supported Unix platform and share the same TCP protocol and metadata limitations as in-memory adjacency shards.
 
-On supported Unix systems, opening a mapped graph with edges and more
-than 1,048,576 nodes needs eight temporary disk bytes per node for mirror
-validation. Set `TMPDIR` to a disk-backed directory with enough free space.
-Byte-slice readers and systems without this mapping support use heap memory
-for validation.
+On supported Unix systems, opening a mapped graph that contains edges and more than 1,048,576 nodes requires 8 bytes of temporary disk space per node for mirror validation, so point `TMPDIR` at a disk-backed directory with sufficient free space. Byte-slice readers and platforms without mapping support validate in heap memory instead.
 
-Use a file workspace to put the coordinator arrays and node outputs on disk.
-The example uses a previously constructed traversal and consumes the result
-before releasing the mapping.
+To place coordinator working arrays and output buffers on disk, open a file workspace and consume its outputs before releasing the mapping:
 
 ```go
 work, err := graph.NewFileWorkspace(dir, nodes)
@@ -428,59 +326,34 @@ for i := 1; i < len(offsets); i++ {
 }
 ```
 
-Budget `32*n + 8*ceil(n/64) + 4` bytes of temporary disk space per worker
-for `n` nodes. Creation writes the file before mapping it. Use a disk-backed
-directory and a 64-bit process for large images. The OS controls resident
-pages. Random walks can cause disk reads under pressure. The workspace is
-temporary and holds no durable graph data. Use `&work.Intersection` for
-subtree intersection. It shares the BFS bitmap and analysis arrays, so run
-one query at a time per workspace. Do not copy it or retain slices
-after closing it. Unsupported systems return `errors.ErrUnsupported`.
+Reserve `32*n + 8*ceil(n/64) + 4` bytes of temporary disk space per worker for `n` nodes; creation writes the full file before mapping it, so use a disk-backed directory and a 64-bit process for large graphs. Resident memory is managed by the OS page cache, and random walks may incur disk reads under memory pressure. Because `&work.Intersection` shares the BFS bitmap and analysis arrays, run at most one query at a time per workspace, do not copy the workspace, and do not retain slices after `Close`. Unsupported platforms return `errors.ErrUnsupported`.
 
-For workers dedicated to global PageRank, `graph.NewPageRankWorkspace(dir, nodes)`
-reserves just `16*n` bytes on disk. Pass `&work.Analysis` to `PageRank`.
-To keep only the highest scores after closing the mapping, call
-`graph.TopPageRankInto(ctx, scores, k, dst)` first. It uses the appended
-output as a heap of at most `k` entries. Scores sort highest first with
-lower node IDs first on ties.
+Workers dedicated solely to global PageRank can use `graph.NewPageRankWorkspace(dir, nodes)`, which reserves only `16*n` bytes on disk; pass `&work.Analysis` to `PageRank`. To retain only the highest-ranked entries after closing the mapping, call `graph.TopPageRankInto(ctx, scores, k, dst)` beforehand, which maintains a heap of at most `k` entries in the appended output sorted by descending score and ascending node ID on ties.
 
-See the [multi-shard tests](../../graph/distributed_test.go) and
-[TCP and mapped examples](../../graph/analysis_test.go).
+See the [multi-shard tests](../../graph/distributed_test.go) and [TCP and mapped examples](../../graph/analysis_test.go).
 
 ### Benchmark under a memory limit
 
-Run from the repository root with Linux Docker, cgroup v2 and
-disk-backed storage. The [single-container test](../../scripts/bench/run-graph-memory.sh)
-puts four shards and a coordinator under one 128 MiB memory limit with
-swap disabled. Reserve about 1 GiB of disk.
+With Linux Docker, cgroup v2, and roughly 1 GiB of disk-backed storage, run the [single-container script](../../scripts/bench/run-graph-memory.sh) from the repository root to place four shards and a coordinator under a shared 128 MiB memory limit with swap disabled:
 
 ```sh
 scripts/bench/run-graph-memory.sh
 ```
 
-The [fixture](../../graph/shard_file_bench_test.go) connects each node to
-its next 1,024 neighbors. The test scans outgoing edges over TCP and
-verifies weak components. Check `memory.max`, `memory.swap.max`,
-`memory.peak` and `memory.events`. Peak memory includes the file cache.
+The [fixture](../../graph/shard_file_bench_test.go) links each node to its next 1,024 neighbors, scans outgoing edges over TCP, and verifies weakly connected components. Inspect `memory.max`, `memory.swap.max`, `memory.peak` (which includes page cache), and `memory.events`.
 
 ### Benchmark shortest paths and global PageRank across processes
 
-The [cluster script](../../scripts/bench/run-graph-cluster.sh) gives each
-of five containers its own 128 MiB limit on one host. Reserve about 2 GiB
-of disk. Each run checks the [known shortest path and two PageRank scores](../../graph/cluster_bench_test.go)
-and contacts all four shards.
+The [cluster script](../../scripts/bench/run-graph-cluster.sh) assigns each of five containers its own 128 MiB memory limit on one host (requiring roughly 2 GiB of disk). Each run contacts all four shards and verifies the [known shortest path and two PageRank scores](../../graph/cluster_bench_test.go):
 
 ```sh
 scripts/bench/run-graph-cluster.sh
 GRAPH_PAGE_MODE=bulk scripts/bench/run-graph-cluster.sh
 ```
 
-Compare `requests/op`, `response-bytes/op` and elapsed time. The default
-uses scan pages. Allocation counts exclude setup and warmup. Server
-counters include runtime work after the first request.
+Compare `requests/op`, `response-bytes/op`, and elapsed time across scan mode (the default) and bulk mode. Allocation counts exclude setup and warmup, while server counters include runtime work after the first request.
 
-For a larger run, reserve **at least 67 GiB of free disk** in Docker
-before running either command.
+For the larger 2.16M-node run, reserve **at least 67 GiB of free disk** in Docker before invoking either script:
 
 ```sh
 GRAPH_MEMORY=1g VIBEDB_DISK_GRAPH_NODES=2162688 scripts/bench/run-graph-memory.sh
@@ -489,9 +362,4 @@ GRAPH_MEMORY=1g VIBEDB_CLUSTER_NODES=2162688 scripts/bench/run-graph-cluster.sh
 
 ## Check the implementation
 
-The [end-to-end test](../../corpus/facade_test.go) builds a corpus and swaps
-generations. See [snapshot lifetime](../../corpus/snapshot.go),
-[search methods](../../corpus/search.go) and [graph types](../../graph/graph.go).
-For mutable tables use [`CREATE PROPERTY GRAPH`](sql-graph.md#query-a-graph-over-tables) (or `CREATE TEMP PROPERTY GRAPH` for a session-local binding).
-For a fixed generation, [bind a distance reader](sql-graph.md#query-a-sealed-graph)
-to run SQL over the same graph. Labels, multiple element tables, vertex filters, `VALID FROM` and `WITH` options remain unsupported.
+The [end-to-end test](../../corpus/facade_test.go) exercises corpus construction and generation swaps; see [snapshot lifetime](../../corpus/snapshot.go), [search methods](../../corpus/search.go), and [graph types](../../graph/graph.go). For mutable SQL tables, use [`CREATE PROPERTY GRAPH`](sql-graph.md#query-a-graph-over-tables) (or `CREATE TEMP PROPERTY GRAPH` for a session-local binding). For a fixed generation exposed to SQL, [bind a distance reader](sql-graph.md#query-a-sealed-graph). Labels, multiple element tables, vertex filters, `VALID FROM`, and `WITH` options remain unsupported.
