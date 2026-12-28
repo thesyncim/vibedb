@@ -201,7 +201,8 @@ func TestGatewaySplitSourceRestartPreservesOriginalPlacementAfterRetainedCut(t *
 		t.Fatal(err)
 	}
 	sources, err := gatewayHotSplitSources(manifest, next)
-	if err != nil || !sources[source.Group].Placement.Equal(entry.Placement) {
+	src, _ := sources.get(source.Group)
+	if err != nil || !src.Placement.Equal(entry.Placement) {
 		t.Fatalf("restart rebound immutable source: %v", err)
 	}
 	if !gatewaySplitSourceRetainedRangeMatches(entry, left, narrow) {
@@ -233,7 +234,9 @@ func TestGatewaySplitSourceRejectsWrongRoleSchemaAndDescendant(t *testing.T) {
 		t.Fatal(err)
 	}
 	second, err := gatewayHotSplitSources(manifest, catalog)
-	if err != nil || !reflect.DeepEqual(first[source.Group], second[source.Group]) {
+	firstSrc, _ := first.get(source.Group)
+	secondSrc, _ := second.get(source.Group)
+	if err != nil || !reflect.DeepEqual(firstSrc, secondSrc) {
 		t.Fatal("restart changed authority", err)
 	}
 	for name, mutate := range map[string]func(*gatewaySplitSource){
@@ -261,7 +264,7 @@ func TestGatewaySplitSourceRejectsWrongRoleSchemaAndDescendant(t *testing.T) {
 	}
 	descendant := source.Group
 	descendant.GroupID[0]++
-	if _, found := first[descendant]; found {
+	if _, found := first.get(descendant); found {
 		t.Fatal("unlisted child inherited authority")
 	}
 	if !gatewaySplitSourceMatches(entry, source, profile) {

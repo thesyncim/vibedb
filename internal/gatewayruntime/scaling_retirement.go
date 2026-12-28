@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/clustercontrol"
@@ -216,7 +217,7 @@ func blockersFromEvidence(evidence gateway.NodeReferenceEvidence) []gateway.Scal
 	result := make([]gateway.ScalingBlocker, 0, 8)
 	add := func(code string, count uint32) {
 		if count != 0 {
-			result = append(result, gateway.ScalingBlocker{Code: code, Detail: fmt.Sprintf("%s reference count=%d", code, count), Node: evidence.NodeID, Revision: evidence.DirectoryRevision})
+			result = append(result, gateway.ScalingBlocker{Code: code, Detail: code + " reference count=" + strconv.FormatUint(uint64(count), 10), Node: evidence.NodeID, Revision: evidence.DirectoryRevision})
 		}
 	}
 	add("serving_replicas", evidence.ServingReplicas)

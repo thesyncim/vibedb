@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"time"
 
@@ -90,7 +91,7 @@ func (e *gatewayDDLForwardError) Is(target error) bool {
 type gatewayDDLForwardOwner struct {
 	jobs       dbjob.Registry
 	capability *gateway.ClientTLS
-	roster     map[rafttransport.NodeID]struct{}
+	roster     []rafttransport.NodeID // sorted
 	run        func(context.Context, serviceauthz.Authority, string) error
 	runBatch   func(context.Context, serviceauthz.Authority, uint64, []string) error
 	runRBAC    func(context.Context, serviceauthz.Authority, uint64, []byte) error
@@ -199,10 +200,12 @@ func (runtime *Runtime) openDDL() error {
 		return runObjects(actorCtx, actor, kind, changes)
 	}
 	if runtime.clientTLS != nil && runtime.replicaControlManifest != nil {
-		roster := make(map[rafttransport.NodeID]struct{}, len(runtime.replicaControlManifest.Gateways))
-		for _, endpoint := range runtime.replicaControlManifest.Gateways {
-			roster[endpoint.Member.Node] = struct{}{}
+		roster := make([]rafttransport.NodeID, len(runtime.replicaControlManifest.Gateways))
+		for i, endpoint := range runtime.replicaControlManifest.Gateways {
+			roster[i] = endpoint.Member.Node
 		}
+		slices.SortFunc(roster, compareNodeIDs)
+		roster = slices.Compact(roster)
 		runtime.ddlForwardOwner = &gatewayDDLForwardOwner{jobs: dbjob.Registry{Store: runtime.authority, Coordinator: hex.EncodeToString(runtime.config.InternalAuthority.Node[:]), Settle: runtime.discardJob}, capability: runtime.clientTLS,
 			roster: roster, run: runtime.pgDDL, runBatch: runtime.pgDDLBatch, runRBAC: runtime.pgRBACPublish, runObjects: runtime.pgObjectPublish,
 			settle: func() { runtime.schemaRecovery.Load().start() }, admission: make(chan struct{}, 16)}
@@ -248,7 +251,7 @@ func (owner *gatewayDDLForwardOwner) execute(ctx context.Context, raw []byte) ga
 		return gatewayDDLForwardFailure("error", "0A000", "coordinated DDL is unavailable on this gateway")
 	}
 	peer, authenticated := serviceauthz.FromContext(ctx)
-	_, member := owner.roster[peer.Node]
+	_, member := slices.BinarySearchFunc(owner.roster, peer.Node, compareNodeIDs)
 	if !authenticated || !member || owner.capability.Authorize(ctx,
 		serviceauthz.CapabilityDelegate|serviceauthz.CapabilitySchema, nil) != serviceauthz.DecisionAllow {
 		return gatewayDDLForwardFailure("error", "42501", "DDL forwarding authorization denied")

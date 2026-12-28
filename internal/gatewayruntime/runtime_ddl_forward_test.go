@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -53,8 +54,10 @@ func runtimeForwardDDLFixture(t *testing.T, run func(context.Context, serviceaut
 		{Member: gateway.ClusterCatalogDrainMember{Node: profiles[0].LocalIdentity().Node, Incarnation: 1}},
 		{Member: gateway.ClusterCatalogDrainMember{Node: profiles[1].LocalIdentity().Node, Incarnation: 1}},
 	}
+	ddlRoster := []rafttransport.NodeID{roster[0].Member.Node, roster[1].Member.Node}
+	slices.SortFunc(ddlRoster, compareNodeIDs)
 	owner.ddlForwardOwner = &gatewayDDLForwardOwner{capability: owner.clientTLS,
-		roster: map[rafttransport.NodeID]struct{}{roster[0].Member.Node: {}, roster[1].Member.Node: {}}, run: run, admission: make(chan struct{}, 16)}
+		roster: ddlRoster, run: run, admission: make(chan struct{}, 16)}
 	participant := runtimeParticipantForTest(t, profiles[1], policy)
 	participant.clientTLS, err = gateway.NewAuthorizedClientTLS(profiles[1], policy)
 	if err != nil {

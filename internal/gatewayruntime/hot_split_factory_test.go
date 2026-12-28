@@ -65,7 +65,7 @@ func TestGatewayHotSplitFactoryFreezesPortableAndReplicaLocalIdentity(t *testing
 	if source.Command.ReplicaSetVersion == 1 || target.ReplicaSetVersion != 1 {
 		t.Fatalf("child inherited parent membership version: parent=%d child=%d", source.Command.ReplicaSetVersion, target.ReplicaSetVersion)
 	}
-	configuration := sources[source.Group]
+	configuration, _ := sources.get(source.Group)
 	plan, err := splitcontroller.NewPlan(catalog, split, partitioner, []splitcontroller.ChildTarget{target}, splitcontroller.PlanSourceSchema{
 		SQL: configuration.SQL, Placement: configuration.Placement, LocalIndexes: configuration.LocalIndexes,
 	})
@@ -445,9 +445,13 @@ func gatewayHotSplitFactoryRegistrationPairFixture(
 	return catalog, manifest, first, second, source, work
 }
 
-func gatewayHotSplitFactoryForSources(sources map[raftmember.GroupKey]gatewaySplitSource) *gatewayHotSplitFactory {
-	versions := make(map[gatewayHotSplitSourceKey]gatewaySplitSource, len(sources))
-	for _, source := range sources {
+func gatewayHotSplitFactoryForSources(sources groupKeyTable[gatewaySplitSource]) *gatewayHotSplitFactory {
+	versions := make(map[gatewayHotSplitSourceKey]gatewaySplitSource, sources.len)
+	for i := range sources.slots {
+		if !sources.slots[i].occupied {
+			continue
+		}
+		source := sources.slots[i].val
 		versions[gatewayHotSplitSourceVersionKey(source)] = source
 	}
 	return &gatewayHotSplitFactory{sourceVersions: versions}

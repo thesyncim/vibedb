@@ -273,11 +273,11 @@ func allocateEnrollmentIdentity(
 	base = append(base, scalar[:]...)
 	binary.LittleEndian.PutUint64(scalar[:], uint64(move.ReplicaOrdinal))
 	base = append(base, scalar[:]...)
-	usedMembers := make(map[uint64]struct{}, len(serving)+1)
-	usedStores := make(map[[16]byte]struct{}, len(serving)+1)
-	for _, replica := range serving {
-		usedMembers[replica.Member] = struct{}{}
-		usedStores[replica.StoreID] = struct{}{}
+	usedMembers := make([]uint64, len(serving))
+	usedStores := make([][16]byte, len(serving))
+	for i, replica := range serving {
+		usedMembers[i] = replica.Member
+		usedStores[i] = replica.StoreID
 	}
 	for salt := uint64(0); salt < 1024; salt++ {
 		var saltBytes [8]byte
@@ -295,10 +295,10 @@ func allocateEnrollmentIdentity(
 		if store == ([16]byte{}) {
 			continue
 		}
-		if _, exists := usedMembers[member]; exists {
+		if slices.Contains(usedMembers, member) {
 			continue
 		}
-		if _, exists := usedStores[store]; exists {
+		if slices.Contains(usedStores, store) {
 			continue
 		}
 		return member, store, nil
@@ -322,15 +322,15 @@ func (runtime *Runtime) openScalingEnrollment(opener nodecontrol.StreamOpener,
 	if len(manifest.Shards) == 0 || len(manifest.Shards) != len(manifest.SplitSnapshots) {
 		return errScalingEnrollmentUnavailable
 	}
-	snapshotAddresses := make(map[rafttransport.NodeID]scalingSnapshotBinding, len(manifest.Shards))
+	snapshotAddresses := newNodeIDTable[scalingSnapshotBinding](len(manifest.Shards))
 	for index, shard := range manifest.Shards {
 		address := manifest.SplitSnapshots[index]
 		if shard.Node == (rafttransport.NodeID{}) || !validGatewayReplicaAddress(address) {
 			return errScalingEnrollmentUnavailable
 		}
-		snapshotAddresses[shard.Node] = scalingSnapshotBinding{
+		snapshotAddresses.put(shard.Node, scalingSnapshotBinding{
 			controlAddress: shard.ControlAddress, snapshotAddress: address,
-		}
+		})
 	}
 	source := func(ctx context.Context, intent gateway.GroupEnrollmentIntent) ([]byte, error) {
 		var voters [3]nodecontrol.PreparationMember
@@ -388,7 +388,7 @@ func (runtime *Runtime) openScalingEnrollment(opener nodecontrol.StreamOpener,
 func certifySourcePreparation(
 	intent gateway.GroupEnrollmentIntent,
 	route gateway.ReplicatedRoute,
-	snapshotAddresses map[rafttransport.NodeID]scalingSnapshotBinding,
+	snapshotAddresses nodeIDTable[scalingSnapshotBinding],
 	readNode func(gateway.ReplicatedEndpoint) (gateway.NodeRecord, error),
 ) ([gateway.ServingReplicaCount]nodecontrol.PreparationMember, error) {
 	var voters [gateway.ServingReplicaCount]nodecontrol.PreparationMember
@@ -448,7 +448,7 @@ func certifiedPreparationMember(
 // binding is a hard drift error rather than an invitation to reuse a peer or
 // native address.
 func preparationSnapshotAddress(
-	static map[rafttransport.NodeID]scalingSnapshotBinding, replica gateway.ReplicatedEndpoint, record gateway.NodeRecord,
+	static nodeIDTable[scalingSnapshotBinding], replica gateway.ReplicatedEndpoint, record gateway.NodeRecord,
 ) (string, error) {
 	if record.NodeID != replica.Node || record.Incarnation != replica.NodeIncarnation ||
 		record.ServiceKeyDigest == (replication.Digest{}) || record.Revision == 0 ||
@@ -462,7 +462,7 @@ func preparationSnapshotAddress(
 		}
 		return record.SnapshotAddress, nil
 	}
-	binding, found := static[replica.Node]
+	binding, found := static.get(replica.Node)
 	if !found || binding.controlAddress == "" || binding.controlAddress != replica.ControlAddress ||
 		!validGatewayReplicaAddress(binding.snapshotAddress) {
 		return "", errScalingEnrollmentDrift

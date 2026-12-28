@@ -161,7 +161,7 @@ type peerExchangeError struct {
 }
 
 func (e *peerExchangeError) Error() string {
-	return fmt.Sprintf("shardservice: exchange peer %s: %s", e.kind, e.message)
+	return "shardservice: exchange peer " + e.kind.String() + ": " + e.message
 }
 
 func (s *repartitionPeerSink) Close() error {

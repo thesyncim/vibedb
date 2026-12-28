@@ -166,7 +166,7 @@ type Server struct {
 
 	mu        sync.Mutex
 	conns     map[net.Conn]struct{}
-	listeners map[net.Listener]struct{}
+	listeners []net.Listener
 	closed    bool
 	closeDone chan struct{}
 	closeErr  error
@@ -310,7 +310,6 @@ func NewServer(db *sqldriver.Database, cfg Ownership, opts Options) (*Server, er
 		baseCtx:          baseCtx,
 		cancel:           cancel,
 		conns:            map[net.Conn]struct{}{},
-		listeners:        map[net.Listener]struct{}{},
 		closeDone:        make(chan struct{}),
 		journalCompact:   make(chan struct{}, 1),
 	}
@@ -509,10 +508,8 @@ func (s *Server) Close() error {
 		return s.closeErr
 	}
 	s.closed = true
-	listeners := make([]net.Listener, 0, len(s.listeners))
-	for l := range s.listeners {
-		listeners = append(listeners, l)
-	}
+	listeners := make([]net.Listener, len(s.listeners))
+	copy(listeners, s.listeners)
 	conns := make([]net.Conn, 0, len(s.conns))
 	for conn := range s.conns {
 		conns = append(conns, conn)
@@ -579,13 +576,26 @@ func (s *Server) addListener(l net.Listener) bool {
 	if s.closed {
 		return false
 	}
-	s.listeners[l] = struct{}{}
+	for i := range s.listeners {
+		if s.listeners[i] == l {
+			return true
+		}
+	}
+	s.listeners = append(s.listeners, l)
 	return true
 }
 
 func (s *Server) removeListener(l net.Listener) {
 	s.mu.Lock()
-	delete(s.listeners, l)
+	for i := range s.listeners {
+		if s.listeners[i] == l {
+			last := len(s.listeners) - 1
+			s.listeners[i] = s.listeners[last]
+			s.listeners[last] = nil
+			s.listeners = s.listeners[:last]
+			break
+		}
+	}
 	s.mu.Unlock()
 	_ = l.Close()
 }

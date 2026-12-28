@@ -34,20 +34,59 @@ func (backend *ScalingOperatorBackend) nodesResponse(ctx context.Context, respon
 	return response
 }
 
+type nodePacingEntry struct {
+	key    NodeReferenceKey
+	budget servicemetrics.MigrationBudgetSnapshot
+}
+
+type nodeAckEntry struct {
+	key      NodeReferenceKey
+	evidence gateway.SafeToStopEvidence
+}
+
+func lookupNodePacing(entries []nodePacingEntry, key NodeReferenceKey) servicemetrics.MigrationBudgetSnapshot {
+	for i := range entries {
+		if entries[i].key == key {
+			return entries[i].budget
+		}
+	}
+	return servicemetrics.MigrationBudgetSnapshot{}
+}
+
+func lookupNodeAck(entries []nodeAckEntry, key NodeReferenceKey) gateway.SafeToStopEvidence {
+	for i := range entries {
+		if entries[i].key == key {
+			return entries[i].evidence
+		}
+	}
+	return gateway.SafeToStopEvidence{}
+}
+
 // nodePacing returns each registered node aggregate's process-lifetime
 // throttle counters keyed by the exact node incarnation that registered it.
-func (backend *ScalingOperatorBackend) nodePacing() map[NodeReferenceKey]servicemetrics.MigrationBudgetSnapshot {
+func (backend *ScalingOperatorBackend) nodePacing() []nodePacingEntry {
 	if backend == nil || backend.distributedMetrics == nil {
 		return nil
 	}
 	count := backend.distributedMetrics.Len()
-	result := make(map[NodeReferenceKey]servicemetrics.MigrationBudgetSnapshot, count)
+	result := make([]nodePacingEntry, 0, count)
 	for index := 0; index < count; index++ {
 		sample, err := backend.distributedMetrics.SnapshotAt(index)
 		if err != nil || !sample.NodeAggregate || sample.NodeIncarnation == 0 {
 			continue
 		}
-		result[NodeReferenceKey{NodeID: sample.Node, Incarnation: sample.NodeIncarnation}] = sample.Budget
+		key := NodeReferenceKey{NodeID: sample.Node, Incarnation: sample.NodeIncarnation}
+		updated := false
+		for i := range result {
+			if result[i].key == key {
+				result[i].budget = sample.Budget
+				updated = true
+				break
+			}
+		}
+		if !updated {
+			result = append(result, nodePacingEntry{key: key, budget: sample.Budget})
+		}
 	}
 	return result
 }
@@ -61,8 +100,8 @@ func (backend *ScalingOperatorBackend) renderNodeStatuses(ctx context.Context, n
 	pacing := backend.nodePacing()
 	for _, node := range nodes {
 		key := NodeReferenceKey{NodeID: node.NodeID, Incarnation: node.Incarnation}
-		status := backend.nodeStatus(ctx, node, acknowledged[key])
-		budget := pacing[key]
+		status := backend.nodeStatus(ctx, node, lookupNodeAck(acknowledged, key))
+		budget := lookupNodePacing(pacing, key)
 		status.ThrottledCalls, status.ThrottledBytes = budget.ThrottledCalls, budget.ThrottledBytes
 		result = append(result, status)
 	}
@@ -109,19 +148,19 @@ type NodeReferenceKey struct {
 
 func (backend *ScalingOperatorBackend) terminalDrainAcknowledgements(
 	ctx context.Context,
-) map[NodeReferenceKey]gateway.SafeToStopEvidence {
-	result := make(map[NodeReferenceKey]gateway.SafeToStopEvidence)
+) []nodeAckEntry {
 	if backend == nil || backend.directory == nil || ctx == nil {
-		return result
+		return nil
 	}
 	intents, err := backend.directory.ListScalingIntents(ctx)
 	if err != nil {
-		return result
+		return nil
 	}
 	terminal, err := backend.directory.ListScalingTerminalIntents(ctx)
 	if err != nil {
 		terminal = nil
 	}
+	var result []nodeAckEntry
 	// Visit retained acknowledgements last without appending to either
 	// directory-owned slice or copying entire scaling intents.
 	for _, rows := range [...][]gateway.ScalingIntent{intents, terminal} {
@@ -131,7 +170,18 @@ func (backend *ScalingOperatorBackend) terminalDrainAcknowledgements(
 			if intent.Request.Kind != gateway.ScalingDecommission || !drain.Valid() || !intent.Evidence.RetiredAcknowledged {
 				continue
 			}
-			result[NodeReferenceKey{NodeID: drain.NodeID, Incarnation: drain.Incarnation}] = intent.Evidence
+			key := NodeReferenceKey{NodeID: drain.NodeID, Incarnation: drain.Incarnation}
+			updated := false
+			for j := range result {
+				if result[j].key == key {
+					result[j].evidence = intent.Evidence
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				result = append(result, nodeAckEntry{key: key, evidence: intent.Evidence})
+			}
 		}
 	}
 	return result

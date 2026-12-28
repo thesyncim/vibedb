@@ -312,21 +312,21 @@ func runtimeServiceDirectoryCut(
 	if source != nil {
 		records = slices.Clone(source.Nodes.Nodes)
 	}
-	latest := make(map[rafttransport.NodeID]gateway.NodeRecord, len(records))
+	latest := newNodeIDTable[gateway.NodeRecord](len(records))
 	for _, record := range records {
-		prior, found := latest[record.NodeID]
+		prior, found := latest.get(record.NodeID)
 		if found && prior.Incarnation > record.Incarnation {
 			continue
 		}
 		if found && prior.Incarnation == record.Incarnation && prior != record {
 			return serviceauthz.ServiceDirectoryCut{}, errGatewayControlDirectory
 		}
-		latest[record.NodeID] = record
+		latest.put(record.NodeID, record)
 	}
-	records = make([]gateway.NodeRecord, 0, len(latest))
-	for _, record := range latest {
+	records = make([]gateway.NodeRecord, 0, latest.len)
+	latest.forEach(func(_ rafttransport.NodeID, record gateway.NodeRecord) {
 		records = append(records, record)
-	}
+	})
 	slices.SortFunc(records, func(left, right gateway.NodeRecord) int {
 		return bytes.Compare(left.NodeID[:], right.NodeID[:])
 	})
@@ -581,9 +581,9 @@ func serviceBindingReplacements(
 	if len(records) == 0 || len(bindings) == 0 {
 		return nil, nil
 	}
-	byPrincipal := make(map[rafttransport.NodeID]serviceauthz.ServiceBinding, len(bindings))
+	byPrincipal := newNodeIDTable[serviceauthz.ServiceBinding](len(bindings))
 	for _, binding := range bindings {
-		byPrincipal[binding.Principal] = binding
+		byPrincipal.put(binding.Principal, binding)
 	}
 	result := make([]serviceauthz.ServiceBindingReplacement, 0)
 	for _, record := range records {
@@ -593,7 +593,7 @@ func serviceBindingReplacements(
 		marker := record.Replacement
 		roles := serviceRoleMask(record)
 		physicalRoles := roles &^ serviceauthz.ServiceRoleGateway
-		currentPhysical, physicalFound := byPrincipal[record.NodeID]
+		currentPhysical, physicalFound := byPrincipal.get(record.NodeID)
 		if physicalRoles != 0 && !physicalFound {
 			return nil, fmt.Errorf("%w: replacement successor physical binding is missing", errGatewayControlDirectory)
 		}
@@ -614,7 +614,7 @@ func serviceBindingReplacements(
 			priorPhysical.SessionID = marker.PredecessorGateway.SessionID
 			priorPhysical.SessionRevision = marker.PredecessorGateway.SessionRevision
 			priorPhysical.ParticipantDigest = [32]byte(marker.PredecessorGateway.ParticipantDigest)
-			currentPhysical = byPrincipal[record.NodeID]
+			currentPhysical, _ = byPrincipal.get(record.NodeID)
 		}
 		if physicalRoles != 0 {
 			if record.Gateway.NodeID == record.NodeID {
@@ -636,7 +636,7 @@ func serviceBindingReplacements(
 		if roles&serviceauthz.ServiceRoleGateway == 0 {
 			continue
 		}
-		currentGateway, gatewayFound := byPrincipal[record.Gateway.NodeID]
+		currentGateway, gatewayFound := byPrincipal.get(record.Gateway.NodeID)
 		if !gatewayFound {
 			return nil, fmt.Errorf("%w: replacement successor gateway binding is missing", errGatewayControlDirectory)
 		}
@@ -695,15 +695,15 @@ func uniqueContinuationGrantsForBindings(
 	grants []serviceauthz.CommittedFrontendContinuationGrant,
 	bindings []serviceauthz.ServiceBinding,
 ) []serviceauthz.CommittedFrontendContinuationGrant {
-	allowed := make(map[[32]byte]struct{}, len(bindings))
+	allowed := make([][32]byte, 0, len(bindings))
 	for _, binding := range bindings {
-		if binding.DrainFenceDigest != ([32]byte{}) {
-			allowed[binding.DrainFenceDigest] = struct{}{}
+		if binding.DrainFenceDigest != ([32]byte{}) && !slices.Contains(allowed, binding.DrainFenceDigest) {
+			allowed = append(allowed, binding.DrainFenceDigest)
 		}
 	}
 	result := make([]serviceauthz.CommittedFrontendContinuationGrant, 0, len(grants))
 	for _, grant := range grants {
-		if _, ok := allowed[grant.GrantDigest]; ok {
+		if slices.Contains(allowed, grant.GrantDigest) {
 			result = append(result, grant)
 			continue
 		}

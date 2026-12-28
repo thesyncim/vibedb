@@ -24,8 +24,7 @@ type shardConn struct {
 	sess   *sqldriver.Session
 	// stmtCache reuses lowered preparations across requests on this
 	// connection; see stmt_cache.go. Entries die with the session.
-	stmtCache map[shardStmtKey]*cachedStmt
-	stmtOrder []shardStmtKey
+	stmtEntries []shardStmtEntry
 	// enc owns the connection's wire-frame arena: every response encodes
 	// into it and dies in the socket Write, so steady-state responses
 	// allocate no frame memory.

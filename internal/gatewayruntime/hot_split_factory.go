@@ -62,14 +62,22 @@ func newGatewayHotSplitFactory(
 		return nil, err
 	}
 	factory := &gatewayHotSplitFactory{
-		sourceVersions: make(map[gatewayHotSplitSourceKey]gatewaySplitSource, len(sources)+len(provisioned)),
+		sourceVersions: make(map[gatewayHotSplitSourceKey]gatewaySplitSource, sources.len+len(provisioned)),
 		shards:         slices.Clone(manifest.Shards),
 		splitSnapshots: slices.Clone(manifest.SplitSnapshots),
 	}
-	for _, source := range sources {
-		if err := factory.registerSource(catalog, source); err != nil {
-			return nil, err
+	var regErr error
+	for i := range sources.slots {
+		if !sources.slots[i].occupied {
+			continue
 		}
+		if err := factory.registerSource(catalog, sources.slots[i].val); err != nil {
+			regErr = err
+			break
+		}
+	}
+	if regErr != nil {
+		return nil, regErr
 	}
 	for _, source := range provisioned {
 		if err := factory.registerSource(source.Fragment, source.Source); err != nil {
@@ -123,7 +131,7 @@ func (factory *gatewayHotSplitFactory) registerSource(fragment *gateway.Snapshot
 	if err != nil {
 		return errors.Join(errGatewayHotSplitSourceRegistration, err)
 	}
-	validatedSource, found := validated[source.Group]
+	validatedSource, found := validated.get(source.Group)
 	if !found {
 		return errGatewayHotSplitSourceRegistration
 	}

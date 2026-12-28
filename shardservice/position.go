@@ -2,7 +2,7 @@ package shardservice
 
 import (
 	"errors"
-	"fmt"
+	"strconv"
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -56,8 +56,8 @@ func (p Position) Validate() error {
 		return &PositionValidationError{Reason: "distribution is empty"}
 	}
 	if len(p.Distribution) > MaxPositionIdentityBytes {
-		return &PositionValidationError{Reason: fmt.Sprintf(
-			"distribution is %d bytes; limit is %d", len(p.Distribution), MaxPositionIdentityBytes)}
+		return &PositionValidationError{Reason: "distribution is " + strconv.Itoa(len(p.Distribution)) +
+			" bytes; limit is " + strconv.Itoa(MaxPositionIdentityBytes)}
 	}
 	if !utf8.ValidString(string(p.Distribution)) {
 		return &PositionValidationError{Reason: "distribution is not valid UTF-8"}
@@ -66,8 +66,8 @@ func (p Position) Validate() error {
 		return &PositionValidationError{Reason: "shard is empty"}
 	}
 	if len(p.Shard) > MaxPositionIdentityBytes {
-		return &PositionValidationError{Reason: fmt.Sprintf(
-			"shard is %d bytes; limit is %d", len(p.Shard), MaxPositionIdentityBytes)}
+		return &PositionValidationError{Reason: "shard is " + strconv.Itoa(len(p.Shard)) +
+			" bytes; limit is " + strconv.Itoa(MaxPositionIdentityBytes)}
 	}
 	if !utf8.ValidString(string(p.Shard)) {
 		return &PositionValidationError{Reason: "shard is not valid UTF-8"}

@@ -312,7 +312,7 @@ func (r *gatewaySchemaDDLRuntime) completeOnlineUniqueIndexLocked(
 		if readErr != nil {
 			return errors.Join(backfillErr, fmt.Errorf("read catalog to abort unique index %q: %w", indexName, readErr))
 		}
-		dropSQL := fmt.Sprintf("DROP INDEX %s ON %s", quoteGatewayDDLIdent(indexName), quoteGatewayDDLIdent(table))
+		dropSQL := "DROP INDEX " + quoteGatewayDDLIdent(indexName) + " ON " + quoteGatewayDDLIdent(table)
 		formattedDrop, _, formatErr := gateway.FormatReplicatedSchemaDDLSQL(abortSnap, table, dropSQL)
 		if formatErr != nil {
 			return errors.Join(backfillErr, fmt.Errorf("format abort drop for unique index %q: %w", indexName, formatErr))
@@ -792,13 +792,13 @@ func (r *gatewaySchemaDDLRuntime) executeSchemaRolloutLocked(ctx context.Context
 			return false, dataErr
 		}
 	}
-	byGroup := make(map[raftmember.GroupKey]gatewaySchemaDDLGate, len(gates))
+	byGroup := newGroupKeyTable[gatewaySchemaDDLGate](len(gates))
 	for _, gate := range gates {
-		byGroup[gate.route.Group] = gate
+		byGroup.put(gate.route.Group, gate)
 	}
 	builds := make([]gateway.SchemaDDLReplicaBuild, 0, len(gates)*gateway.ServingReplicaCount)
 	for _, descriptor := range descriptors {
-		gate, changed := byGroup[descriptor.Group]
+		gate, changed := byGroup.get(descriptor.Group)
 		if !changed {
 			continue
 		}

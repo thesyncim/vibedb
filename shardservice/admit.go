@@ -3,7 +3,7 @@ package shardservice
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -118,45 +118,43 @@ func (o Ownership) Admit(req *ShardRequest) error {
 	if req.Distribution != o.Distribution {
 		return &AdmissionError{
 			Kind: ErrorNotOwner,
-			Message: fmt.Sprintf(
-				"shardservice: not owner: request distribution %q, this shard serves %q",
-				req.Distribution, o.Distribution),
+			Message: "shardservice: not owner: request distribution " + strconv.Quote(string(req.Distribution)) +
+				", this shard serves " + strconv.Quote(string(o.Distribution)),
 			sentinel: distribution.ErrNotShardOwner,
 		}
 	}
 	if req.Shard != o.Shard {
 		return &AdmissionError{
 			Kind: ErrorNotOwner,
-			Message: fmt.Sprintf(
-				"shardservice: not owner: request shard %q, this shard serves %q",
-				req.Shard, o.Shard),
+			Message: "shardservice: not owner: request shard " + strconv.Quote(string(req.Shard)) +
+				", this shard serves " + strconv.Quote(string(o.Shard)),
 			sentinel: distribution.ErrNotShardOwner,
 		}
 	}
 	if req.AllocationGeneration != o.AllocationGeneration {
 		return &AdmissionError{
 			Kind: ErrorShardAllocation,
-			Message: fmt.Sprintf(
-				"shardservice: shard allocation generation mismatch: request %d, configured %d",
-				req.AllocationGeneration, o.AllocationGeneration),
+			Message: "shardservice: shard allocation generation mismatch: request " +
+				strconv.FormatUint(uint64(req.AllocationGeneration), 10) +
+				", configured " + strconv.FormatUint(uint64(o.AllocationGeneration), 10),
 			sentinel: distribution.ErrShardAllocation,
 		}
 	}
 	if req.RoutingVersion != o.RoutingVersion {
 		return &AdmissionError{
 			Kind: ErrorRoutingVersion,
-			Message: fmt.Sprintf(
-				"shardservice: routing version mismatch: request %d, configured %d",
-				req.RoutingVersion, o.RoutingVersion),
+			Message: "shardservice: routing version mismatch: request " +
+				strconv.FormatUint(uint64(req.RoutingVersion), 10) +
+				", configured " + strconv.FormatUint(uint64(o.RoutingVersion), 10),
 			sentinel: distribution.ErrRoutingVersion,
 		}
 	}
 	if req.OwnershipEpoch != o.Epoch {
 		return &AdmissionError{
 			Kind: ErrorOwnershipEpoch,
-			Message: fmt.Sprintf(
-				"shardservice: ownership epoch mismatch: request %d, configured %d",
-				req.OwnershipEpoch, o.Epoch),
+			Message: "shardservice: ownership epoch mismatch: request " +
+				strconv.FormatUint(uint64(req.OwnershipEpoch), 10) +
+				", configured " + strconv.FormatUint(uint64(o.Epoch), 10),
 			sentinel: distribution.ErrOwnershipEpoch,
 		}
 	}
@@ -178,9 +176,11 @@ func (o Ownership) Admit(req *ShardRequest) error {
 		if req.MinPosition.Distribution != o.Distribution || req.MinPosition.Shard != o.Shard {
 			return &AdmissionError{
 				Kind: ErrorPositionIdentity,
-				Message: fmt.Sprintf(
-					"shardservice: logical position identity mismatch: request position names (%q, %q), this shard serves (%q, %q)",
-					req.MinPosition.Distribution, req.MinPosition.Shard, o.Distribution, o.Shard),
+				Message: "shardservice: logical position identity mismatch: request position names (" +
+					strconv.Quote(string(req.MinPosition.Distribution)) + ", " +
+					strconv.Quote(string(req.MinPosition.Shard)) + "), this shard serves (" +
+					strconv.Quote(string(o.Distribution)) + ", " +
+					strconv.Quote(string(o.Shard)) + ")",
 				sentinel: ErrPositionIdentity,
 			}
 		}
@@ -192,10 +192,8 @@ func (o Ownership) Admit(req *ShardRequest) error {
 	}
 	if !req.ReadPolicy.valid() {
 		return &AdmissionError{
-			Kind: ErrorUnsupportedReadPolicy,
-			Message: fmt.Sprintf(
-				"shardservice: read policy %s is not supported",
-				req.ReadPolicy),
+			Kind:     ErrorUnsupportedReadPolicy,
+			Message:  "shardservice: read policy " + req.ReadPolicy.String() + " is not supported",
 			sentinel: ErrUnsupportedReadPolicy,
 		}
 	}
@@ -288,7 +286,7 @@ func admitSessionReadCut(clock *hlc.Clock, requested hlc.Timestamp) (hlc.Timesta
 	if err != nil {
 		return hlc.Timestamp{}, &AdmissionError{
 			Kind:     ErrorReadCutNotClosed,
-			Message:  fmt.Sprintf("shardservice: session read cut rejected: %v", err),
+			Message:  "shardservice: session read cut rejected: " + err.Error(),
 			sentinel: err,
 		}
 	}

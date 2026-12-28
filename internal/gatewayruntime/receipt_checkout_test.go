@@ -26,7 +26,7 @@ func receiptPoolFixture(t testing.TB) func() {
 	client, server := net.Pipe()
 	endpoint := gateway.ReplicatedEndpoint{Node: rafttransport.NodeID{2}, NodeIncarnation: 1, ControlAddress: "test"}
 	opener := &gatewayShardControlOpener{
-		members:  map[gatewayReplicaControlIdentity]string{{node: endpoint.Node, incarnation: 1}: endpoint.ControlAddress},
+		members:  []gatewayReplicaControlMemberAddress{{identity: gatewayReplicaControlIdentity{node: endpoint.Node, incarnation: 1}, address: endpoint.ControlAddress}},
 		closeCtx: context.Background(), slots: make(chan struct{}, 1), maxIdlePerEndpoint: 1,
 	}
 	key := gatewayShardControlPoolKey{node: endpoint.Node, address: endpoint.ControlAddress}

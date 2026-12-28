@@ -1,9 +1,11 @@
 package shardservice
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -17,14 +19,14 @@ var ErrReplicatedAuthentication = errors.New("shardservice: replicated peer auth
 // and fail-fast admission checks) never contend on ReplicatedServerTLS.mu.
 type replicatedServerTLSSnapshot struct {
 	tls           *rafttransport.PeerTLS
-	allow         map[rafttransport.NodeID]struct{}
+	allow         []rafttransport.NodeID // sorted, pointer-free
 	localIdentity rafttransport.PeerIdentity
 	generation    uint64
 }
 
 // ReplicatedServerTLS is the mandatory mTLS capability for a native RF3
-// listener. Its allowlist is an immutable set of certificate-bound gateway
-// NodeIDs; no subject strings or unauthenticated connection fallback exists.
+// listener. Its allowlist is an immutable sorted slice of certificate-bound
+// gateway NodeIDs; no subject strings or unauthenticated connection fallback exists.
 type ReplicatedServerTLS struct {
 	state            atomic.Pointer[replicatedServerTLSSnapshot]
 	generationAtomic atomic.Uint64
@@ -33,10 +35,10 @@ type ReplicatedServerTLS struct {
 
 	mu            sync.Mutex
 	tls           *rafttransport.PeerTLS
-	allow         map[rafttransport.NodeID]struct{}
+	allow         []rafttransport.NodeID
 	generation    uint64
 	active        map[net.Conn]uint64
-	localBindings map[*replicatedLocalBinding]struct{}
+	localBindings []*replicatedLocalBinding
 
 	_                 [64]byte // isolate hot atomic counters from write-side mu
 	authenticated     atomic.Uint64
@@ -57,8 +59,7 @@ func NewReplicatedServerTLS(profile *rafttransport.PeerTLS, allowed []rafttransp
 	}
 	capability := &ReplicatedServerTLS{
 		tls: profile, allow: allow, generation: 1,
-		active:        make(map[net.Conn]uint64),
-		localBindings: make(map[*replicatedLocalBinding]struct{}),
+		active: make(map[net.Conn]uint64),
 	}
 	capability.state.Store(&replicatedServerTLSSnapshot{
 		tls:           profile,
@@ -70,21 +71,38 @@ func NewReplicatedServerTLS(profile *rafttransport.PeerTLS, allowed []rafttransp
 	return capability, nil
 }
 
-func replicatedGatewayAllowlist(nodes []rafttransport.NodeID) (map[rafttransport.NodeID]struct{}, error) {
+func replicatedGatewayAllowlist(nodes []rafttransport.NodeID) ([]rafttransport.NodeID, error) {
 	if len(nodes) == 0 || len(nodes) > AbsoluteMaxReplicatedConnections {
 		return nil, ErrReplicatedAuthentication
 	}
-	result := make(map[rafttransport.NodeID]struct{}, len(nodes))
-	for _, node := range nodes {
-		if node == (rafttransport.NodeID{}) {
+	result := slices.Clone(nodes)
+	slices.SortFunc(result, func(a, b rafttransport.NodeID) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	for i := range result {
+		if result[i] == (rafttransport.NodeID{}) {
 			return nil, ErrReplicatedAuthentication
 		}
-		if _, exists := result[node]; exists {
+		if i > 0 && result[i] == result[i-1] {
 			return nil, ErrReplicatedAuthentication
 		}
-		result[node] = struct{}{}
 	}
 	return result, nil
+}
+
+func allowlistContains(allow []rafttransport.NodeID, node rafttransport.NodeID) bool {
+	if len(allow) <= 16 {
+		for i := range allow {
+			if allow[i] == node {
+				return true
+			}
+		}
+		return false
+	}
+	_, ok := slices.BinarySearchFunc(allow, node, func(a, b rafttransport.NodeID) int {
+		return bytes.Compare(a[:], b[:])
+	})
+	return ok
 }
 
 func (capability *ReplicatedServerTLS) snapshot() (*rafttransport.PeerTLS, uint64) {
@@ -123,7 +141,7 @@ func (capability *ReplicatedServerTLS) admit(connection rafttransport.PeerConnec
 	if snap == nil || generation != snap.generation {
 		return false
 	}
-	if _, allowed := snap.allow[identity.Node]; !allowed {
+	if !allowlistContains(snap.allow, identity.Node) {
 		return false
 	}
 	capability.mu.Lock()
@@ -131,7 +149,7 @@ func (capability *ReplicatedServerTLS) admit(connection rafttransport.PeerConnec
 	if generation != capability.generation {
 		return false
 	}
-	if _, allowed := capability.allow[identity.Node]; !allowed {
+	if !allowlistContains(capability.allow, identity.Node) {
 		return false
 	}
 	capability.active[connection] = generation
@@ -148,10 +166,11 @@ func (capability *ReplicatedServerTLS) release(connection net.Conn) {
 
 func (capability *ReplicatedServerTLS) closeActive() {
 	capability.mu.Lock()
-	for binding := range capability.localBindings {
+	for _, binding := range capability.localBindings {
 		binding.cancel()
-		delete(capability.localBindings, binding)
 	}
+	clear(capability.localBindings)
+	capability.localBindings = capability.localBindings[:0]
 	for connection := range capability.active {
 		_ = connection.Close()
 		delete(capability.active, connection)
@@ -183,10 +202,11 @@ func (capability *ReplicatedServerTLS) Rotate(profile *rafttransport.PeerTLS, al
 		generation:    capability.generation,
 	})
 	capability.generationAtomic.Store(capability.generation)
-	for binding := range capability.localBindings {
+	for _, binding := range capability.localBindings {
 		binding.cancel()
-		delete(capability.localBindings, binding)
 	}
+	clear(capability.localBindings)
+	capability.localBindings = capability.localBindings[:0]
 	for connection := range capability.active {
 		_ = connection.Close()
 		delete(capability.active, connection)

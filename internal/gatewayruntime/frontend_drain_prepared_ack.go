@@ -448,15 +448,15 @@ func (runtime *Runtime) frontendDrainPreparedAckReceiversFromServiceCut(
 			gateway.ErrScalingRevision, cut.Valid(), snapshot == nil, snapshotGeneration, cut.CatalogGeneration)
 	}
 	nodes := cut.CurrentNodes()
-	current := make(map[rafttransport.NodeID]gateway.NodeRecord, len(nodes))
+	current := newNodeIDTable[gateway.NodeRecord](len(nodes))
 	for _, node := range nodes {
 		if !node.Valid() {
 			return nil, fmt.Errorf("%w: receiver roster has invalid current node %s incarnation=%d",
 				gateway.ErrScalingRevision, nodeIDHex(node.NodeID), node.Incarnation)
 		}
-		current[node.NodeID] = node
+		current.put(node.NodeID, node)
 	}
-	byIdentity := make(map[frontendDrainPreparedAckReceiverIdentity]frontendDrainPreparedAckReceiver)
+	var byIdentity []frontendDrainPreparedAckReceiver
 	add := func(node gateway.NodeRecord, route *gateway.ReplicatedEndpoint) error {
 		if node.Lifecycle == gateway.NodeJoining {
 			if !includeJoining {
@@ -486,14 +486,16 @@ func (runtime *Runtime) frontendDrainPreparedAckReceiversFromServiceCut(
 					node.DataEndpoint, node.NativeEndpoint, node.ControlEndpoint)
 			}
 		}
-		identity := frontendDrainPreparedAckReceiverIdentity{node: node.NodeID, incarnation: node.Incarnation}
-		if prior, found := byIdentity[identity]; found {
-			if prior.node.ServiceKeyDigest != node.ServiceKeyDigest || prior.endpoint.ControlAddress != endpoint.ControlAddress {
-				return gateway.ErrScalingIdentity
+		for i := range byIdentity {
+			prior := byIdentity[i]
+			if prior.node.NodeID == node.NodeID && prior.node.Incarnation == node.Incarnation {
+				if prior.node.ServiceKeyDigest != node.ServiceKeyDigest || prior.endpoint.ControlAddress != endpoint.ControlAddress {
+					return gateway.ErrScalingIdentity
+				}
+				return nil
 			}
-			return nil
 		}
-		byIdentity[identity] = frontendDrainPreparedAckReceiver{node: node, endpoint: endpoint}
+		byIdentity = append(byIdentity, frontendDrainPreparedAckReceiver{node: node, endpoint: endpoint})
 		return nil
 	}
 	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
@@ -505,7 +507,7 @@ func (runtime *Runtime) frontendDrainPreparedAckReceiversFromServiceCut(
 		}
 		for replicaIndex := range route.Replicas {
 			replica := route.Replicas[replicaIndex]
-			node, found := current[replica.Node]
+			node, found := current.get(replica.Node)
 			if !found || node.Incarnation != replica.NodeIncarnation {
 				return nil, fmt.Errorf("%w: receiver roster route index=%d replica index=%d node=%s found=%t node-incarnation=%d replica-incarnation=%d",
 					gateway.ErrScalingRevision, index, replicaIndex, nodeIDHex(replica.Node), found, node.Incarnation, replica.NodeIncarnation)
@@ -522,7 +524,7 @@ func (runtime *Runtime) frontendDrainPreparedAckReceiversFromServiceCut(
 					!(includeJoining && binding.Lifecycle == serviceauthz.ServiceJoining)) {
 				continue
 			}
-			node, found := current[binding.PhysicalNode]
+			node, found := current.get(binding.PhysicalNode)
 			if !found || node.Incarnation != binding.PhysicalIncarnation ||
 				node.ServiceKeyDigest != replication.Digest(binding.KeyDigest) {
 				return nil, fmt.Errorf("%w: receiver service binding node=%s found=%t node-incarnation=%d binding-incarnation=%d node-key=%x binding-key=%x",
@@ -544,19 +546,11 @@ func (runtime *Runtime) frontendDrainPreparedAckReceiversFromServiceCut(
 			}
 		}
 	}
-	result := make([]frontendDrainPreparedAckReceiver, 0, len(byIdentity))
-	for _, receiver := range byIdentity {
-		result = append(result, receiver)
-	}
+	result := byIdentity
 	slices.SortFunc(result, func(left, right frontendDrainPreparedAckReceiver) int {
 		return bytes.Compare(left.node.NodeID[:], right.node.NodeID[:])
 	})
 	return result, nil
-}
-
-type frontendDrainPreparedAckReceiverIdentity struct {
-	node        rafttransport.NodeID
-	incarnation uint64
 }
 
 func (runtime *Runtime) frontendDrainPreparedAckRequest(
@@ -869,9 +863,9 @@ func (runtime *Runtime) acknowledgeFrontendDrainLifecycleRosterOnce(
 	for _, receiver := range physicalReceivers {
 		if runtime.preparedAckPhysicalOpener == nil && runtime.controlOpener != nil && runtime.controlDirectory != nil {
 			runtime.controlOpener.mu.RLock()
-			address, found := runtime.controlOpener.members[gatewayReplicaControlIdentity{
+			address, found := runtime.controlOpener.findMemberLocked(gatewayReplicaControlIdentity{
 				node: receiver.node.NodeID, incarnation: receiver.node.Incarnation,
-			}]
+			})
 			runtime.controlOpener.mu.RUnlock()
 			if !found || address != receiver.endpoint.ControlAddress {
 				_ = runtime.refreshLiveControlDirectory(ctx)
@@ -937,13 +931,13 @@ func (runtime *Runtime) acknowledgeFrontendDrainPreparedAckGatewayReceiver(
 		return gateway.ErrScalingState
 	}
 	runtime.clusterControlOpener.mu.RLock()
-	address, found := runtime.clusterControlOpener.members[member]
+	address, found := runtime.clusterControlOpener.findMemberLocked(member)
 	runtime.clusterControlOpener.mu.RUnlock()
 	if !found || address != receiver.GatewayAddress {
 		if runtime.controlDirectory != nil {
 			_ = runtime.refreshLiveControlDirectory(ctx)
 			runtime.clusterControlOpener.mu.RLock()
-			address, found = runtime.clusterControlOpener.members[member]
+			address, found = runtime.clusterControlOpener.findMemberLocked(member)
 			runtime.clusterControlOpener.mu.RUnlock()
 		}
 		if !found || address != receiver.GatewayAddress {

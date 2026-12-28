@@ -43,7 +43,7 @@ func TestShardStmtCacheReusesAndInvalidates(t *testing.T) {
 	if second != first {
 		t.Fatalf("repeated prepare returned distinct statements, want cache reuse")
 	}
-	if got := len(c.stmtCache); got != 1 {
+	if got := len(c.stmtEntries); got != 1 {
 		t.Fatalf("cache entries = %d, want 1", got)
 	}
 
@@ -75,7 +75,7 @@ func TestShardStmtCacheReusesAndInvalidates(t *testing.T) {
 	if txSecond != txFirst {
 		t.Fatalf("repeated in-transaction prepare returned distinct statements, want cache reuse")
 	}
-	if got := len(c.stmtCache); got != 2 {
+	if got := len(c.stmtEntries); got != 2 {
 		t.Fatalf("cache entries after transaction = %d, want 2", got)
 	}
 
@@ -93,7 +93,7 @@ func TestShardStmtCacheReusesAndInvalidates(t *testing.T) {
 	if txFirst.LayoutCurrent() {
 		t.Fatalf("a plan prepared in a transaction before the DDL is still current")
 	}
-	if got := len(c.stmtCache); got != 2 {
+	if got := len(c.stmtEntries); got != 2 {
 		t.Fatalf("cache entries after DDL = %d, want 2", got)
 	}
 
@@ -106,7 +106,7 @@ func TestShardStmtCacheReusesAndInvalidates(t *testing.T) {
 			release()
 		}
 	}
-	if got := len(c.stmtCache); got != shardStmtCacheMax {
+	if got := len(c.stmtEntries); got != shardStmtCacheMax {
 		t.Fatalf("cache entries = %d, want bound %d", got, shardStmtCacheMax)
 	}
 	fourth, _, release, err := c.prepareCached(ctx, pointRead, nil, false)
@@ -207,7 +207,7 @@ func TestShardStmtCacheKeyZeroAlloc(t *testing.T) {
 		if !ok {
 			t.Fatal("expected cacheable key")
 		}
-		if entry, hit := c.stmtCache[key]; !hit || entry.prep != first {
+		if idx := c.findStmtIndex(key); idx < 0 || c.stmtEntries[idx].stmt.prep != first {
 			t.Fatal("expected cache hit")
 		}
 	})
@@ -221,7 +221,7 @@ func TestShardStmtCacheKeyZeroAlloc(t *testing.T) {
 	if !ok {
 		t.Fatal("expected cacheable key")
 	}
-	if _, hit := c.stmtCache[key]; !hit {
+	if c.findStmtIndex(key) < 0 {
 		t.Fatal("expected cache hit before scratch mutation")
 	}
 	for i := range scratch {
@@ -229,7 +229,7 @@ func TestShardStmtCacheKeyZeroAlloc(t *testing.T) {
 	}
 	var freshScratch [64]byte
 	key2, _ := shardStmtCacheKey(sqlLit, paramTypes, false, freshScratch[:0])
-	if entry, hit := c.stmtCache[key2]; !hit || entry.prep != first {
+	if idx := c.findStmtIndex(key2); idx < 0 || c.stmtEntries[idx].stmt.prep != first {
 		t.Fatal("cache entry corrupted after mutating caller scratch")
 	}
 }

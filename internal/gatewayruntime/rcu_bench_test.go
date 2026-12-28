@@ -11,21 +11,21 @@ import (
 func addControlRosterMemberForTest(rt *Runtime, node rafttransport.NodeID, inc uint64) {
 	rt.controlRosterMu.Lock()
 	defer rt.controlRosterMu.Unlock()
-	prev := rt.controlRoster.Load()
-	nodes := make(map[rafttransport.NodeID]map[uint64]struct{}, 1)
-	if prev != nil {
-		for k, v := range prev.nodes {
-			nodes[k] = v
+	entries := rt.controlRoster.Load().entries()
+	for i := range entries {
+		if entries[i].node == node {
+			next, _ := entries[i].incarnations.add(inc)
+			entries[i].incarnations = next
+			rt.controlRoster.Store(buildControlRosterSnapshot(entries))
+			return
 		}
 	}
-	old := nodes[node]
-	dup := make(map[uint64]struct{}, len(old)+1)
-	for k := range old {
-		dup[k] = struct{}{}
-	}
-	dup[inc] = struct{}{}
-	nodes[node] = dup
-	rt.controlRoster.Store(&controlRosterSnapshot{nodes: nodes})
+	entries = append(entries, controlRosterEntry{
+		node:         node,
+		incarnations: controlRosterIncarnations{single: inc},
+		occupied:     true,
+	})
+	rt.controlRoster.Store(buildControlRosterSnapshot(entries))
 }
 
 func newWriteTableBenchFixture(tb testing.TB, count int) *postgresTableWriters {
@@ -63,11 +63,15 @@ func (w *postgresTableWriters) enterTableFast(table string) (*postgresTableActiv
 
 func BenchmarkControlRosterLookup(b *testing.B) {
 	var rt Runtime
-	roster := make(map[rafttransport.NodeID]map[uint64]struct{}, 16)
+	roster := make([]controlRosterEntry, 16)
 	nodes := make([]rafttransport.NodeID, 16)
 	for i := range nodes {
 		nodes[i][0] = byte(i + 1)
-		roster[nodes[i]] = map[uint64]struct{}{1: {}, 2: {}}
+		roster[i] = controlRosterEntry{
+			node:         nodes[i],
+			incarnations: controlRosterIncarnations{multi: []uint64{1, 2}},
+			occupied:     true,
+		}
 	}
 	rt.setControlRoster(roster)
 	b.ReportAllocs()
@@ -110,9 +114,11 @@ func TestGatewayRuntimeRCUZeroAllocsAndStress(t *testing.T) {
 	var rt Runtime
 	var n0 rafttransport.NodeID
 	n0[0] = 1
-	rt.setControlRoster(map[rafttransport.NodeID]map[uint64]struct{}{
-		n0: {1: {}},
-	})
+	rt.setControlRoster([]controlRosterEntry{{
+		node:         n0,
+		incarnations: controlRosterIncarnations{single: 1},
+		occupied:     true,
+	}})
 	checkRoster := func() {
 		if !rt.hasControlRosterNode(n0) {
 			t.Fatal("missing node")
@@ -137,7 +143,7 @@ func TestGatewayRuntimeRCUZeroAllocsAndStress(t *testing.T) {
 					return
 				default:
 					if inc, ok := rt.controlRosterIncarnations(node); ok {
-						_, _ = inc[uint64(1+id%4)]
+						_ = inc.has(uint64(1 + id%4))
 					}
 				}
 			}

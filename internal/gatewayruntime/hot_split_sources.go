@@ -117,7 +117,7 @@ func openGatewaySplitSources(encoded []persistedGatewaySplitSource, endpoints []
 		return nil, errGatewayReplicaControlManifest
 	}
 	sources := make([]gatewaySplitSource, len(encoded))
-	seen := make(map[raftmember.GroupKey]struct{}, len(encoded))
+	seen := newGroupKeyTable[struct{}](len(encoded))
 	for i, entry := range encoded {
 		source := gatewaySplitSource{Group: raftmember.GroupKey{
 			ClusterID: entry.ClusterID, ClusterIncarnation: entry.ClusterIncarnation,
@@ -154,10 +154,10 @@ func openGatewaySplitSources(encoded []persistedGatewaySplitSource, endpoints []
 		if err != nil || machine != source.RelationManifestDigest {
 			return nil, errGatewayReplicaControlManifest
 		}
-		if _, duplicate := seen[source.Group]; duplicate {
+		if _, duplicate := seen.get(source.Group); duplicate {
 			return nil, errGatewayReplicaControlManifest
 		}
-		seen[source.Group] = struct{}{}
+		seen.put(source.Group, struct{}{})
 		for j, replica := range entry.Replicas {
 			node, err := parseGatewayReplicaNode(replica.Node)
 			if err != nil || !validGatewaySplitRoot(replica.ChildRoot) ||
@@ -177,48 +177,75 @@ func openGatewaySplitSources(encoded []persistedGatewaySplitSource, endpoints []
 	return sources, nil
 }
 
+type distTableProfiles struct {
+	dist     distribution.DistributionName
+	profiles []gateway.ReplicatedTableProfile
+}
+
 // Explicit inventories select exact group/schema authorities. No
 // first-request learning, local authority synthesis, or fallback is permitted.
-func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gateway.Snapshot) (map[raftmember.GroupKey]gatewaySplitSource, error) {
+func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gateway.Snapshot) (groupKeyTable[gatewaySplitSource], error) {
 	if catalog == nil || len(manifest.Shards) == 0 || len(manifest.Shards) != len(manifest.SplitSnapshots) ||
 		len(manifest.SplitSources) > maxGatewaySplitSources {
-		return nil, hotshard.ErrInvalidPressureCut
+		return groupKeyTable[gatewaySplitSource]{}, hotshard.ErrInvalidPressureCut
 	}
-	endpoints := make(map[rafttransport.NodeID]gatewaySplitReplica, len(manifest.Shards))
+	endpoints := newNodeIDTable[gatewaySplitReplica](len(manifest.Shards))
 	for i, endpoint := range manifest.Shards {
-		if _, duplicate := endpoints[endpoint.Node]; duplicate {
-			return nil, hotshard.ErrInvalidPressureCut
+		if _, duplicate := endpoints.get(endpoint.Node); duplicate {
+			return groupKeyTable[gatewaySplitSource]{}, hotshard.ErrInvalidPressureCut
 		}
 		replica := gatewaySplitReplica{Node: endpoint.Node, Snapshot: manifest.SplitSnapshots[i]}
-		endpoints[endpoint.Node] = replica
+		endpoints.put(endpoint.Node, replica)
 	}
 	sources := manifest.SplitSources
 	descriptors := catalog.ReplicatedShardDescriptors()
 	profiles := catalog.ReplicatedTableProfiles()
-	byGroup := make(map[raftmember.GroupKey]gateway.ReplicatedShardDescriptor, len(descriptors))
+	byGroup := newGroupKeyTable[gateway.ReplicatedShardDescriptor](len(descriptors))
 	for _, descriptor := range descriptors {
-		byGroup[descriptor.Group] = descriptor
+		byGroup.put(descriptor.Group, descriptor)
 	}
 	byTable := bytemap.NewTable[gateway.ReplicatedTableProfile](len(profiles))
-	byDistribution := make(map[distribution.DistributionName][]gateway.ReplicatedTableProfile)
+	var byDistribution []distTableProfiles
 	for _, profile := range profiles {
 		byTable.PutString(profile.Table, profile)
 		placement, ok := catalog.Placement(profile.Table)
 		if !ok {
-			return nil, hotshard.ErrInvalidPressureCut
+			return groupKeyTable[gatewaySplitSource]{}, hotshard.ErrInvalidPressureCut
 		}
-		byDistribution[placement.Distribution] = append(byDistribution[placement.Distribution], profile)
+		idx := -1
+		for i := range byDistribution {
+			if byDistribution[i].dist == placement.Distribution {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			byDistribution[idx].profiles = append(byDistribution[idx].profiles, profile)
+		} else {
+			byDistribution = append(byDistribution, distTableProfiles{
+				dist:     placement.Distribution,
+				profiles: []gateway.ReplicatedTableProfile{profile},
+			})
+		}
 	}
-	result := make(map[raftmember.GroupKey]gatewaySplitSource, len(sources))
+	lookupProfiles := func(dist distribution.DistributionName) []gateway.ReplicatedTableProfile {
+		for i := range byDistribution {
+			if byDistribution[i].dist == dist {
+				return byDistribution[i].profiles
+			}
+		}
+		return nil
+	}
+	result := newGroupKeyTable[gatewaySplitSource](len(sources))
 	// A node-local root cannot authorize two independent source groups.
-	roots := make(map[gatewaySplitReplica]struct{}, len(sources)*gateway.ServingReplicaCount)
+	roots := make([]gatewaySplitReplica, 0, len(sources)*gateway.ServingReplicaCount)
 	for _, source := range sources {
 		logical, err := sqldriver.ReplicatedRelationManifestDigest(source.SQL)
 		if err != nil {
-			return nil, fmt.Errorf("%w: source %x SQL schema: %v", hotshard.ErrInvalidPressureCut, source.Group.GroupID, err)
+			return groupKeyTable[gatewaySplitSource]{}, fmt.Errorf("%w: source %x SQL schema: %v", hotshard.ErrInvalidPressureCut, source.Group.GroupID, err)
 		}
 		source.LogicalSchemaDigest = replication.Digest(logical)
-		descriptor, found := byGroup[source.Group]
+		descriptor, found := byGroup.get(source.Group)
 		profile, tableFound := byTable.GetString(source.Table)
 		placement, placed := catalog.Placement(source.Table)
 		if !found || !tableFound || !placed || placement.Distribution != descriptor.Distribution ||
@@ -226,14 +253,14 @@ func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gat
 			!slices.Equal(placement.Columns, source.Template.ShardKeys) ||
 			!gatewaySplitSourceMatches(source, descriptor, profile) || !validGatewaySplitTemplate(source.Template) ||
 			len(descriptor.Replicas) != gateway.ServingReplicaCount {
-			return nil, fmt.Errorf("%w: source %x catalog %d group/schema placement", hotshard.ErrInvalidPressureCut, source.Group.GroupID, catalog.Generation())
+			return groupKeyTable[gatewaySplitSource]{}, fmt.Errorf("%w: source %x catalog %d group/schema placement", hotshard.ErrInvalidPressureCut, source.Group.GroupID, catalog.Generation())
 		}
-		if !gatewaySplitSourceSQLIdentityMatches(source) || !gatewaySplitSourceProfilesMatch(source, byDistribution[descriptor.Distribution]) || source.SQL.Binding.Distribution != string(descriptor.Distribution) ||
+		if !gatewaySplitSourceSQLIdentityMatches(source) || !gatewaySplitSourceProfilesMatch(source, lookupProfiles(descriptor.Distribution)) || source.SQL.Binding.Distribution != string(descriptor.Distribution) ||
 			source.SQL.Binding.Shard != string(descriptor.Shard) || source.SQL.Binding.AllocationGeneration != uint64(descriptor.AllocationGeneration) ||
 			!slices.Equal(source.SQL.UserPrimaryKeys, profile.PrimaryKeys) || source.SQL.UserLimits.MaxKeyBytes != int(profile.MaxKeyBytes) ||
 			source.SQL.UserLimits.MaxDocumentBytes != int(profile.MaxDocumentBytes) ||
 			source.SQL.UserLimits.MaxBatchDocuments != source.Template.MaxBatchDocuments || source.SQL.UserLimits.MaxBatchBytes != source.Template.MaxBatchBytes {
-			return nil, fmt.Errorf("%w: source %x SQL identity/profile", hotshard.ErrInvalidPressureCut, source.Group.GroupID)
+			return groupKeyTable[gatewaySplitSource]{}, fmt.Errorf("%w: source %x SQL identity/profile", hotshard.ErrInvalidPressureCut, source.Group.GroupID)
 		}
 		manifest, manifestFound := catalog.Manifest(descriptor.Distribution)
 		var sourceRange distribution.KeyRange
@@ -248,39 +275,39 @@ func gatewayHotSplitSources(manifest gatewayReplicaControlManifest, catalog *gat
 			}
 		}
 		if !matchedRange || !gatewaySplitSourceRetainedRangeMatches(source, descriptor, sourceRange) {
-			return nil, fmt.Errorf("%w: source %x catalog %d retained range", hotshard.ErrInvalidPressureCut, source.Group.GroupID, catalog.Generation())
+			return groupKeyTable[gatewaySplitSource]{}, fmt.Errorf("%w: source %x catalog %d retained range", hotshard.ErrInvalidPressureCut, source.Group.GroupID, catalog.Generation())
 		}
 		digest, err := sqldriver.ReplicatedSchemaManifest(source.SQL, source.Placement, source.LocalIndexes)
 		if err != nil || digest != source.RelationManifestDigest {
-			return nil, fmt.Errorf("%w: source %x immutable schema digest: %v", hotshard.ErrInvalidPressureCut, source.Group.GroupID, err)
+			return groupKeyTable[gatewaySplitSource]{}, fmt.Errorf("%w: source %x immutable schema digest: %v", hotshard.ErrInvalidPressureCut, source.Group.GroupID, err)
 		}
 		source.SQL = source.SQL.Clone()
 		source.LocalIndexes = cloneGatewaySplitIndexes(source.LocalIndexes)
-		if _, duplicate := result[source.Group]; duplicate {
-			return nil, hotshard.ErrInvalidPressureCut
+		if _, duplicate := result.get(source.Group); duplicate {
+			return groupKeyTable[gatewaySplitSource]{}, hotshard.ErrInvalidPressureCut
 		}
 		for i, replica := range source.Replicas {
 			for j := 0; j < i; j++ {
 				if source.Replicas[j].Node == replica.Node {
-					return nil, hotshard.ErrInvalidPressureCut
+					return groupKeyTable[gatewaySplitSource]{}, hotshard.ErrInvalidPressureCut
 				}
 			}
-			endpoint, enrolled := endpoints[replica.Node]
+			endpoint, enrolled := endpoints.get(replica.Node)
 			if !enrolled || !validGatewaySplitRoot(replica.Root) || !validGatewayReplicaAddress(endpoint.Snapshot) {
-				return nil, hotshard.ErrInvalidPressureCut
+				return groupKeyTable[gatewaySplitSource]{}, hotshard.ErrInvalidPressureCut
 			}
 			// This catalog proves the immutable source schema, not current
 			// placement. An operator may enroll child roots after a replica
 			// move. buildChildTarget selects only the current catalog's exact
 			// members; historical or unrelated enrolled roots grant no role.
 			key := gatewaySplitReplica{Node: replica.Node, Root: replica.Root}
-			if _, duplicate := roots[key]; duplicate {
-				return nil, hotshard.ErrInvalidPressureCut
+			if slices.Contains(roots, key) {
+				return groupKeyTable[gatewaySplitSource]{}, hotshard.ErrInvalidPressureCut
 			}
-			roots[key] = struct{}{}
+			roots = append(roots, key)
 			source.Replicas[i].Snapshot = endpoint.Snapshot
 		}
-		result[source.Group] = source
+		result.put(source.Group, source)
 	}
 	return result, nil
 }

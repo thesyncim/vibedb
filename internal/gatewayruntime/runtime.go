@@ -404,7 +404,7 @@ type Runtime struct {
 	// Receivers that acknowledged frontendDrainAckedCut; owned by the refresh
 	// gate holder like the published digest below.
 	frontendDrainAckedCut           replication.Digest
-	frontendDrainAckedReceivers     map[frontendDrainAckedReceiver]struct{}
+	frontendDrainAckedReceivers     []frontendDrainAckedReceiver
 	publishedFrontendDrainCutDigest replication.Digest
 	publishedFrontendDrainCutValid  bool
 	publishedFrontendDrainSourceOK  bool

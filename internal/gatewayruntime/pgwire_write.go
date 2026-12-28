@@ -126,10 +126,11 @@ func (e *postgresWriteOutcomeError) Error() string {
 	if e.poisoned {
 		state = "server-side storage recovery is required"
 	}
+	reqHex := hexBytesString(e.request[:])
 	if e.previous {
-		return fmt.Sprintf("previous PostgreSQL write %x is awaiting recovery; this statement was not executed; %s; reconnecting does not resolve or cancel the previous write", e.request, state)
+		return "previous PostgreSQL write " + reqHex + " is awaiting recovery; this statement was not executed; " + state + "; reconnecting does not resolve or cancel the previous write"
 	}
-	return fmt.Sprintf("PostgreSQL write outcome unknown for request %x; %s; do not resubmit the write without verifying its outcome; reconnecting does not resolve or cancel it", e.request, state)
+	return "PostgreSQL write outcome unknown for request " + reqHex + "; " + state + "; do not resubmit the write without verifying its outcome; reconnecting does not resolve or cancel it"
 }
 
 func (e *postgresWriteOutcomeError) Unwrap() error { return e.cause }

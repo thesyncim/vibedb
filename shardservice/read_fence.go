@@ -51,6 +51,11 @@ type targetReservation = readFenceWriter
 // gate. Read fences are rare and writes stay allocation-free after the writer
 // slice reaches its concurrency high-water mark. The gate is deliberately not
 // durable: leases make an abandoned distributed read self-releasing.
+type readFenceEntry struct {
+	id    distributedtxn.ID
+	fence readFence
+}
+
 type readFenceSet struct {
 	// Hot read-only state on the fast path; written only by rare fence,
 	// target-barrier, close, or slow-writer transitions.
@@ -65,7 +70,7 @@ type readFenceSet struct {
 	stripePool memlife.Pool[readFenceStripe]
 
 	mu        sync.Mutex
-	active    map[distributedtxn.ID]readFence
+	active    []readFenceEntry
 	writers   []readFenceWriter
 	barriers  []targetReservation
 	changed   chan struct{}
@@ -76,7 +81,7 @@ type readFenceSet struct {
 
 func newReadFenceSet(limit int) *readFenceSet {
 	f := &readFenceSet{
-		active: make(map[distributedtxn.ID]readFence), changed: make(chan struct{}), limit: limit,
+		changed: make(chan struct{}), limit: limit,
 	}
 	f.stripePool = memlife.NewPool(func() *readFenceStripe {
 		return &f.stripes[f.stripeNext.Add(1)&readFenceStripeMask]
@@ -85,6 +90,22 @@ func newReadFenceSet(limit int) *readFenceSet {
 		f.stripes[i].idx = uint64(i)
 	}
 	return f
+}
+
+func (f *readFenceSet) findActiveLocked(id distributedtxn.ID) int {
+	for i := range f.active {
+		if f.active[i].id == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (f *readFenceSet) deleteActiveAtLocked(idx int) {
+	last := len(f.active) - 1
+	f.active[idx] = f.active[last]
+	f.active[last] = readFenceEntry{}
+	f.active = f.active[:last]
 }
 
 func (f *readFenceSet) fastWriterCount() int64 {
@@ -143,7 +164,8 @@ func (f *readFenceSet) acquire(
 	now := time.Now()
 	f.expireLocked(now)
 	fastBusy := f.fastWriterCount() > 0
-	if prior, ok := f.active[id]; ok {
+	if idx := f.findActiveLocked(id); idx >= 0 {
+		prior := f.active[idx].fence
 		if prior.bucketBits != bucketBits || !slices.Equal(prior.scopes, scopes) {
 			f.syncModeLocked()
 			return distributedtxn.ErrJournalConflict
@@ -154,8 +176,7 @@ func (f *readFenceSet) acquire(
 			!f.barrierConflictLocked(bucketBits, scopes) {
 			candidate := now.Add(lease)
 			if candidate.After(prior.deadline) {
-				prior.deadline = candidate
-				f.active[id] = prior
+				f.active[idx].fence.deadline = candidate
 			}
 		}
 		f.syncModeLocked()
@@ -170,10 +191,13 @@ func (f *readFenceSet) acquire(
 		f.syncModeLocked()
 		return errReadFenceBusy
 	}
-	f.active[id] = readFence{
-		deadline: now.Add(lease), bucketBits: bucketBits,
-		scopes: append([]distributedtxn.IntentScope(nil), scopes...),
-	}
+	f.active = append(f.active, readFenceEntry{
+		id: id,
+		fence: readFence{
+			deadline: now.Add(lease), bucketBits: bucketBits,
+			scopes: append([]distributedtxn.IntentScope(nil), scopes...),
+		},
+	})
 	f.syncModeLocked()
 	return nil
 }
@@ -184,8 +208,8 @@ func (f *readFenceSet) release(id distributedtxn.ID) error {
 	if f.closed {
 		return distributedtxn.ErrJournalClosed
 	}
-	if _, ok := f.active[id]; ok {
-		delete(f.active, id)
+	if idx := f.findActiveLocked(id); idx >= 0 {
+		f.deleteActiveAtLocked(idx)
 		f.syncModeLocked()
 		f.signalLocked()
 	}
@@ -207,8 +231,12 @@ func (f *readFenceSet) validate(
 	}
 	f.expireLocked(time.Now())
 	f.syncModeLocked()
-	fence, ok := f.active[id]
-	return ok && fence.bucketBits == bucketBits && slices.Equal(fence.scopes, scopes)
+	idx := f.findActiveLocked(id)
+	if idx < 0 {
+		return false
+	}
+	fence := f.active[idx].fence
+	return fence.bucketBits == bucketBits && slices.Equal(fence.scopes, scopes)
 }
 
 // enterWrite admits one scoped writer and returns a token that must be held
@@ -472,7 +500,8 @@ func (f *readFenceSet) fenceConflictLocked(
 	bucketBits uint8,
 	scopes []distributedtxn.IntentScope,
 ) bool {
-	for _, fence := range f.active {
+	for i := range f.active {
+		fence := &f.active[i].fence
 		if readScopesConflict(bucketBits, scopes, fence.bucketBits, fence.scopes) {
 			return true
 		}
@@ -485,7 +514,8 @@ func (f *readFenceSet) earliestFenceDeadlineLocked(
 	scopes []distributedtxn.IntentScope,
 ) time.Time {
 	earliest := time.Time{}
-	for _, fence := range f.active {
+	for i := range f.active {
+		fence := &f.active[i].fence
 		if readScopesConflict(bucketBits, scopes, fence.bucketBits, fence.scopes) &&
 			(earliest.IsZero() || fence.deadline.Before(earliest)) {
 			earliest = fence.deadline
@@ -515,9 +545,9 @@ func stopReadFenceTimer(timer *time.Timer) {
 
 func (f *readFenceSet) expireLocked(now time.Time) {
 	changed := false
-	for id, fence := range f.active {
-		if !fence.deadline.After(now) {
-			delete(f.active, id)
+	for i := len(f.active) - 1; i >= 0; i-- {
+		if !f.active[i].fence.deadline.After(now) {
+			f.deleteActiveAtLocked(i)
 			changed = true
 		}
 	}
@@ -541,5 +571,6 @@ func (f *readFenceSet) close() {
 	f.mode.Store(readFenceClosedBit)
 	f.activeCount.Store(0)
 	clear(f.active)
+	f.active = f.active[:0]
 	close(f.changed)
 }

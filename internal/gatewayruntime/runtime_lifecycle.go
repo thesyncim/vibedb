@@ -181,7 +181,7 @@ func (runtime *Runtime) runServe() {
 			} else {
 				upgradeStore = NewMemoryUpgradeStateStore()
 			}
-			nodeID := fmt.Sprintf("%x", runtime.config.InternalAuthority.Node)
+			nodeID := hexBytesString(runtime.config.InternalAuthority.Node[:])
 			if runtime.config.InternalAuthority.Node == ([16]byte{}) {
 				nodeID = "gateway-local"
 			}

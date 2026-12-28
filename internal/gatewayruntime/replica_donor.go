@@ -3,8 +3,8 @@ package gatewayruntime
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -25,10 +25,11 @@ type staleReplicaError struct {
 }
 
 func (err *staleReplicaError) Error() string {
-	return fmt.Sprintf(
-		"group %x: moving member %d would leave %d of %d replicas up to date; repair first: %s",
-		err.group.GroupID, err.retiring, err.upToDate, err.voters, strings.Join(err.stale, "; "),
-	)
+	return "group " + hexBytesString(err.group.GroupID[:]) +
+		": moving member " + strconv.FormatUint(err.retiring, 10) +
+		" would leave " + strconv.Itoa(err.upToDate) +
+		" of " + strconv.Itoa(err.voters) +
+		" replicas up to date; repair first: " + strings.Join(err.stale, "; ")
 }
 
 // replicaUpToDate judges one voter from its leader's progress table. A leader
@@ -113,9 +114,11 @@ func upToDateDonors(
 			donors = append(donors, replica.Member)
 			continue
 		}
-		refusal.stale = append(refusal.stale, fmt.Sprintf("member %d on node %x (match %d, leader checkpoint %d, active %t)",
-			replica.Member, replica.Node, observation.Progress.Match, observation.Status.CheckpointApplied,
-			observation.ProgressFound && observation.Progress.RecentActive))
+		refusal.stale = append(refusal.stale, "member "+strconv.FormatUint(replica.Member, 10)+
+			" on node "+hexBytesString(replica.Node[:])+
+			" (match "+strconv.FormatUint(observation.Progress.Match, 10)+
+			", leader checkpoint "+strconv.FormatUint(observation.Status.CheckpointApplied, 10)+
+			", active "+strconv.FormatBool(observation.ProgressFound && observation.Progress.RecentActive)+")")
 	}
 	if refusal.upToDate = len(donors); len(donors) <= len(route.Serving.Replicas)/2 {
 		return nil, refusal

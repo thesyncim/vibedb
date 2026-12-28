@@ -10,20 +10,25 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicacontrol"
 	"github.com/thesyncim/vibedb/internal/scaling"
 )
 
 // A physical group may serve several routes. Enrollment and inventory
 // reads visit it once in the order of its first appearance in the catalog.
-type scalingGroupSet map[raftmember.GroupKey]struct{}
+type scalingGroupSet struct {
+	tbl groupKeyTable[struct{}]
+}
 
-func (seen scalingGroupSet) add(group raftmember.GroupKey) bool {
-	if _, found := seen[group]; found {
+func makeScalingGroupSet(hint int) scalingGroupSet {
+	return scalingGroupSet{tbl: newGroupKeyTable[struct{}](hint)}
+}
+
+func (seen *scalingGroupSet) add(group raftmember.GroupKey) bool {
+	if _, found := seen.tbl.get(group); found {
 		return false
 	}
-	seen[group] = struct{}{}
+	seen.tbl.put(group, struct{}{})
 	return true
 }
 
@@ -68,7 +73,7 @@ func (controller *ScalingController) plan(ctx context.Context, intent gateway.Sc
 		return scaling.PlacementPlan{}, err
 	}
 	var inflight []gateway.GroupEnrollmentIntent
-	seen := make(scalingGroupSet, len(groups))
+	seen := makeScalingGroupSet(len(groups))
 	for _, group := range groups {
 		if !seen.add(group) {
 			continue
@@ -132,9 +137,9 @@ func (controller *ScalingController) collectCapacity(ctx context.Context, intent
 	if _, err := rand.Read(round[:]); err != nil {
 		return nil, nil, err
 	}
-	nodeByID := make(map[rafttransport.NodeID]int, len(nodes))
+	nodeByID := newNodeIDTable[int](len(nodes))
 	for index := range nodes {
-		nodeByID[nodes[index].NodeID] = index
+		nodeByID.put(nodes[index].NodeID, index)
 	}
 	// Reuse nodeByID for observations. Accepted reports always have a
 	// nonzero revision, so an empty slot cannot match a physical cut.
@@ -156,7 +161,7 @@ func (controller *ScalingController) collectCapacity(ctx context.Context, intent
 				Step: scalingCapacityStep(intent.ID, route.Group, 0), Group: route.Group}, route.Replicas)
 		}
 		for ordinal, replica := range route.Replicas {
-			nodeIndex, found := nodeByID[replica.Node]
+			nodeIndex, found := nodeByID.get(replica.Node)
 			if !found {
 				return nil, nil, fmt.Errorf("capacity node identity missing for %x", replica.Node)
 			}

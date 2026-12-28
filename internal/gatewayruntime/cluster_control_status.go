@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -178,8 +178,8 @@ func clusterUnplacedAdvisories(intent gateway.ScalingIntent) []clustercontrol.Ad
 		}
 		result = append(result, clustercontrol.Advisory{
 			Code: "unplaced_" + strings.ReplaceAll(unplaced.Code, "-", "_"), Replicas: unplaced.Replicas,
-			Detail: fmt.Sprintf("completed with %d replicas not movable to %s: %s (%s); they remain on their current nodes",
-				unplaced.Replicas, target, unplaced.Code, reason),
+			Detail: "completed with " + strconv.FormatUint(uint64(unplaced.Replicas), 10) +
+				" replicas not movable to " + target + ": " + unplaced.Code + " (" + reason + "); they remain on their current nodes",
 		})
 	}
 	return result
@@ -227,7 +227,7 @@ func (backend *ScalingOperatorBackend) progress(ctx context.Context, parent gate
 		internalGroupsMoved:    parent.CompletedInternalReplicas}
 	var phase gateway.EnrollmentState
 	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-	seen := make(scalingGroupSet, snapshot.ReplicatedRouteCount())
+	seen := makeScalingGroupSet(snapshot.ReplicatedRouteCount())
 	hash := sha256.New()
 	hash.Write([]byte("vibedb/cluster-control/group-inventory/v2\x00"))
 	for index := 0; index < snapshot.ReplicatedRouteCount(); index++ {

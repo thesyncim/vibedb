@@ -443,13 +443,60 @@ func (call ReplicatedCall) clone() ReplicatedCall {
 	}
 }
 
+type byteArenaCloner struct {
+	buf []byte
+}
+
+func newByteArenaCloner(total int) byteArenaCloner {
+	if total <= 0 {
+		return byteArenaCloner{}
+	}
+	return byteArenaCloner{buf: make([]byte, 0, total)}
+}
+
+var emptyClonedBytes = []byte{}
+
+func (a *byteArenaCloner) clone(src []byte) []byte {
+	if src == nil {
+		return nil
+	}
+	if len(src) == 0 {
+		return emptyClonedBytes
+	}
+	start := len(a.buf)
+	a.buf = append(a.buf, src...)
+	end := len(a.buf)
+	return a.buf[start:end:end]
+}
+
+func (a *byteArenaCloner) cloneMatrix(values [][]byte) [][]byte {
+	if values == nil {
+		return nil
+	}
+	clone := make([][]byte, len(values))
+	for index := range values {
+		clone[index] = a.clone(values[index])
+	}
+	return clone
+}
+
+func byteMatrixLen(values [][]byte) int {
+	total := 0
+	for i := range values {
+		total += len(values[i])
+	}
+	return total
+}
+
 func (request ReplicatedRequest) clone() ReplicatedRequest {
-	request.Command = slices.Clone(request.Command)
-	request.Command = request.Command[:len(request.Command):len(request.Command)]
-	request.Key = slices.Clone(request.Key)
-	request.BatchRead = slices.Clone(request.BatchRead)
-	request.Query = slices.Clone(request.Query)
-	request.RowLock = slices.Clone(request.RowLock)
+	total := len(request.Command) + len(request.Key) + len(request.BatchRead) +
+		len(request.Query) + len(request.RowLock)
+	arena := newByteArenaCloner(total)
+	request.Command = arena.clone(request.Command)
+	request.Key = arena.clone(request.Key)
+	request.BatchRead = arena.clone(request.BatchRead)
+	request.Query = arena.clone(request.Query)
+	request.RowLock = arena.clone(request.RowLock)
 	if request.Continuation != nil {
 		copy := *request.Continuation
 		request.Continuation = &copy
@@ -461,42 +508,67 @@ func (request *ShardRequest) clone() *ShardRequest {
 	if request == nil {
 		return nil
 	}
+	total := len(request.GraphRead.IDs) + len(request.GraphRead.Predicate) +
+		len(request.GraphRead.Value) + len(request.GraphRead.Start) +
+		len(request.GlobalIndexLookup.Relation) +
+		byteMatrixLen(request.GlobalIndexLookup.KeyTuples) +
+		byteMatrixLen(request.PrimaryKeyRead.PrimaryPaths) +
+		byteMatrixLen(request.PrimaryKeyRead.Keys) +
+		len(request.DocumentScan.Relation) + len(request.DocumentScan.After) +
+		len(request.Exchange.Batch.Data) +
+		len(request.Transaction.Record) + len(request.Transaction.ManifestSegment)
+	for i := range request.Params {
+		total += len(request.Params[i].Bytes)
+	}
+	for i := range request.Repartition.Targets {
+		total += len(request.Repartition.Targets[i].Address)
+	}
+	arena := newByteArenaCloner(total)
+
 	clone := *request
 	clone.SQL = strings.Clone(request.SQL)
-	clone.GraphRead.IDs = slices.Clone(request.GraphRead.IDs)
-	clone.GraphRead.Predicate = slices.Clone(request.GraphRead.Predicate)
-	clone.GraphRead.Value = slices.Clone(request.GraphRead.Value)
-	clone.GraphRead.Start = slices.Clone(request.GraphRead.Start)
+	clone.GraphRead.IDs = arena.clone(request.GraphRead.IDs)
+	clone.GraphRead.Predicate = arena.clone(request.GraphRead.Predicate)
+	clone.GraphRead.Value = arena.clone(request.GraphRead.Value)
+	clone.GraphRead.Start = arena.clone(request.GraphRead.Start)
 	clone.Distribution = distribution.DistributionName(strings.Clone(string(request.Distribution)))
 	clone.Shard = distribution.ShardID(strings.Clone(string(request.Shard)))
 	clone.MinPosition.Distribution = distribution.DistributionName(strings.Clone(string(request.MinPosition.Distribution)))
 	clone.MinPosition.Shard = distribution.ShardID(strings.Clone(string(request.MinPosition.Shard)))
-	clone.Params = make([]Param, len(request.Params))
-	for index, parameter := range request.Params {
-		clone.Params[index] = parameter
-		clone.Params[index].Bytes = slices.Clone(parameter.Bytes)
+	if len(request.Params) > 0 {
+		clone.Params = make([]Param, len(request.Params))
+		for index, parameter := range request.Params {
+			clone.Params[index] = parameter
+			clone.Params[index].Bytes = arena.clone(parameter.Bytes)
+		}
+	} else if request.Params != nil {
+		clone.Params = []Param{}
 	}
 	clone.ParamTypes = slices.Clone(request.ParamTypes)
 	clone.AccessScopes = slices.Clone(request.AccessScopes)
-	clone.GlobalIndexLookup.Relation = slices.Clone(request.GlobalIndexLookup.Relation)
-	clone.GlobalIndexLookup.KeyTuples = cloneByteMatrix(request.GlobalIndexLookup.KeyTuples)
-	clone.PrimaryKeyRead.PrimaryPaths = cloneByteMatrix(request.PrimaryKeyRead.PrimaryPaths)
-	clone.PrimaryKeyRead.Keys = cloneByteMatrix(request.PrimaryKeyRead.Keys)
-	clone.DocumentScan.Relation = slices.Clone(request.DocumentScan.Relation)
-	clone.DocumentScan.After = slices.Clone(request.DocumentScan.After)
+	clone.GlobalIndexLookup.Relation = arena.clone(request.GlobalIndexLookup.Relation)
+	clone.GlobalIndexLookup.KeyTuples = arena.cloneMatrix(request.GlobalIndexLookup.KeyTuples)
+	clone.PrimaryKeyRead.PrimaryPaths = arena.cloneMatrix(request.PrimaryKeyRead.PrimaryPaths)
+	clone.PrimaryKeyRead.Keys = arena.cloneMatrix(request.PrimaryKeyRead.Keys)
+	clone.DocumentScan.Relation = arena.clone(request.DocumentScan.Relation)
+	clone.DocumentScan.After = arena.clone(request.DocumentScan.After)
 	clone.Repartition.KeyColumns = slices.Clone(request.Repartition.KeyColumns)
-	clone.Repartition.Targets = make([]RepartitionTarget, len(request.Repartition.Targets))
-	for index, target := range request.Repartition.Targets {
-		clone.Repartition.Targets[index] = target
-		clone.Repartition.Targets[index].Address = slices.Clone(target.Address)
-		clone.Repartition.Targets[index].Distribution = distribution.DistributionName(strings.Clone(string(target.Distribution)))
-		clone.Repartition.Targets[index].Shard = distribution.ShardID(strings.Clone(string(target.Shard)))
+	if len(request.Repartition.Targets) > 0 {
+		clone.Repartition.Targets = make([]RepartitionTarget, len(request.Repartition.Targets))
+		for index, target := range request.Repartition.Targets {
+			clone.Repartition.Targets[index] = target
+			clone.Repartition.Targets[index].Address = arena.clone(target.Address)
+			clone.Repartition.Targets[index].Distribution = distribution.DistributionName(strings.Clone(string(target.Distribution)))
+			clone.Repartition.Targets[index].Shard = distribution.ShardID(strings.Clone(string(target.Shard)))
+		}
+	} else if request.Repartition.Targets != nil {
+		clone.Repartition.Targets = []RepartitionTarget{}
 	}
-	clone.Exchange.Batch.Data = slices.Clone(request.Exchange.Batch.Data)
+	clone.Exchange.Batch.Data = arena.clone(request.Exchange.Batch.Data)
 	clone.Exchange.Kinds = slices.Clone(request.Exchange.Kinds)
 	clone.Exchange.GroupKeys = slices.Clone(request.Exchange.GroupKeys)
-	clone.Transaction.Record = slices.Clone(request.Transaction.Record)
-	clone.Transaction.ManifestSegment = slices.Clone(request.Transaction.ManifestSegment)
+	clone.Transaction.Record = arena.clone(request.Transaction.Record)
+	clone.Transaction.ManifestSegment = arena.clone(request.Transaction.ManifestSegment)
 	if request.Transaction.manifestMeta != nil {
 		meta := *request.Transaction.manifestMeta
 		clone.Transaction.manifestMeta = &meta
@@ -504,24 +576,14 @@ func (request *ShardRequest) clone() *ShardRequest {
 	return &clone
 }
 
-func cloneByteMatrix(values [][]byte) [][]byte {
-	if values == nil {
-		return nil
-	}
-	clone := make([][]byte, len(values))
-	for index := range values {
-		clone[index] = slices.Clone(values[index])
-	}
-	return clone
-}
-
 func (reply *ReplicatedReply) clone() *ReplicatedReply {
 	if reply == nil {
 		return nil
 	}
+	arena := newByteArenaCloner(len(reply.Response.Completion) + len(reply.Response.Value))
 	clone := *reply
-	clone.Response.Completion = slices.Clone(reply.Response.Completion)
-	clone.Response.Value = slices.Clone(reply.Response.Value)
+	clone.Response.Completion = arena.clone(reply.Response.Completion)
+	clone.Response.Value = arena.clone(reply.Response.Value)
 	clone.Response.readLease = nil
 	clone.Response.sqlResult = nil
 	clone.Response.sqlOwned = false
@@ -534,6 +596,16 @@ func (response *ShardResponse) clone() *ShardResponse {
 	if response == nil {
 		return nil
 	}
+	total := len(response.DocumentScan.Next) + len(response.Transaction.Record) + len(response.Exchange.Batch.Data)
+	totalCells := 0
+	for i := range response.Records {
+		totalCells += len(response.Records[i])
+		for j := range response.Records[i] {
+			total += len(response.Records[i][j].Bytes)
+		}
+	}
+	arena := newByteArenaCloner(total)
+
 	clone := *response
 	clone.Columns = slices.Clone(response.Columns)
 	for index := range clone.Columns {
@@ -545,16 +617,30 @@ func (response *ShardResponse) clone() *ShardResponse {
 	clone.Rows = response.Rows.Clone()
 	if response.Records != nil {
 		clone.Records = make([][]Cell, len(response.Records))
-	}
-	for i, record := range response.Records {
-		clone.Records[i] = slices.Clone(record)
-		for j := range record {
-			clone.Records[i][j].Bytes = slices.Clone(record[j].Bytes)
+		var cellSlab []Cell
+		if totalCells > 0 {
+			cellSlab = make([]Cell, 0, totalCells)
+		}
+		for i, record := range response.Records {
+			if record == nil {
+				continue
+			}
+			if len(record) == 0 {
+				clone.Records[i] = []Cell{}
+				continue
+			}
+			start := len(cellSlab)
+			cellSlab = append(cellSlab, record...)
+			row := cellSlab[start:len(cellSlab):len(cellSlab)]
+			for j := range row {
+				row[j].Bytes = arena.clone(record[j].Bytes)
+			}
+			clone.Records[i] = row
 		}
 	}
-	clone.DocumentScan.Next = slices.Clone(response.DocumentScan.Next)
-	clone.Transaction.Record = slices.Clone(response.Transaction.Record)
-	clone.Exchange.Batch.Data = slices.Clone(response.Exchange.Batch.Data)
+	clone.DocumentScan.Next = arena.clone(response.DocumentScan.Next)
+	clone.Transaction.Record = arena.clone(response.Transaction.Record)
+	clone.Exchange.Batch.Data = arena.clone(response.Exchange.Batch.Data)
 	return &clone
 }
 

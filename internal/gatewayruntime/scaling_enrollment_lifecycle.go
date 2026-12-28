@@ -5,8 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"slices"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/rebalance"
@@ -27,7 +27,7 @@ func (controller *ScalingController) resumeEnrollments(ctx context.Context, pare
 		return false, errors.Join(err, errors.New("catalog snapshot unavailable while resuming enrollment"))
 	}
 	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-	seen := make(scalingGroupSet, snapshot.ReplicatedRouteCount())
+	seen := makeScalingGroupSet(snapshot.ReplicatedRouteCount())
 	progressed := false
 	var waiting error
 	for index := 0; index < snapshot.ReplicatedRouteCount(); index++ {
@@ -87,7 +87,7 @@ func (controller *ScalingController) reconcileIntentProgress(ctx context.Context
 		return nil, errors.Join(err, errors.New("catalog snapshot unavailable while reconciling scaling progress"))
 	}
 	var replicas [gateway.ServingReplicaCount]gateway.ReplicatedEndpoint
-	seen := make(scalingGroupSet, snapshot.ReplicatedRouteCount())
+	seen := makeScalingGroupSet(snapshot.ReplicatedRouteCount())
 	// Completion is counted atomically with the terminal child write. Terminal
 	// enrollment rows leave the active directory and may later be collected;
 	// never reconstruct this durable counter from a bounded history listing.
@@ -305,7 +305,7 @@ func (controller *ScalingController) submitEnrollmentMove(ctx context.Context, r
 	if !slices.Contains(donors, row.SnapshotSourceMember) {
 		return false, &staleReplicaError{group: row.Group, retiring: row.Source.Member,
 			voters: len(membership.Serving.Replicas), upToDate: len(donors),
-			stale: []string{fmt.Sprintf("member %d, the reserved snapshot source, is behind", row.SnapshotSourceMember)}}
+			stale: []string{"member " + strconv.FormatUint(row.SnapshotSourceMember, 10) + ", the reserved snapshot source, is behind"}}
 	}
 	moveRequest := rebalance.MoveRequest{Distribution: row.Distribution, Shard: row.Shard, Group: row.Group,
 		RetiringMember: row.Source.Member, SnapshotSourceMember: row.SnapshotSourceMember,
