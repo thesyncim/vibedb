@@ -310,6 +310,58 @@ func (s *ScanScratch) Reset() {
 	s.valueArena = s.valueArena[:0]
 }
 
+// ResetBounded drops individual oversized backing slices exceeding maxBytes
+// while retaining warm buffers within bounds and clearing all borrowed key and
+// value references.
+func (s *ScanScratch) ResetBounded(maxBytes int) {
+	clear(s.keys)
+	clear(s.values)
+	clear(s.remoteKeys)
+	s.paged, s.covered = false, false
+	s.pageGroup, s.fence = 0, 0
+	if maxBytes <= 0 {
+		*s = ScanScratch{}
+		return
+	}
+	sliceLimit := maxBytes / 24
+	if cap(s.keys) > sliceLimit {
+		s.keys = nil
+	} else {
+		s.keys = s.keys[:0]
+	}
+	if cap(s.values) > sliceLimit {
+		s.values = nil
+	} else {
+		s.values = s.values[:0]
+	}
+	if cap(s.remoteKeys) > sliceLimit {
+		s.remoteKeys = nil
+	} else {
+		s.remoteKeys = s.remoteKeys[:0]
+	}
+	if cap(s.remoteIdx) > maxBytes/8 {
+		s.remoteIdx = nil
+	} else {
+		s.remoteIdx = s.remoteIdx[:0]
+	}
+	if cap(s.found) > maxBytes {
+		s.found = nil
+	} else {
+		s.found = s.found[:0]
+	}
+	arenaLimit := maxBytes / 2
+	if cap(s.keyArena) > arenaLimit {
+		s.keyArena = nil
+	} else {
+		s.keyArena = s.keyArena[:0]
+	}
+	if cap(s.valueArena) > arenaLimit {
+		s.valueArena = nil
+	} else {
+		s.valueArena = s.valueArena[:0]
+	}
+}
+
 // Clear drops every borrowed key reference and keeps all capacity, for a
 // scratch its owner reuses scan after scan.
 func (s *ScanScratch) Clear() {

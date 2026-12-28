@@ -10,10 +10,8 @@ type structuralRouting struct {
 	table      *Table
 	tx         *storeio.WriteTransaction
 	state      *fileStoreState
-	path       *filePrimaryMutationPath
 	local      *primaryLocalizedLeafSplit
 	macro      *primaryMacroTabletSplit
-	edits      *columnarStage
 	leaves     []storeio.SegmentedTabletRouterLeaf
 	generation uint64
 	tabletID   uint32
@@ -25,8 +23,8 @@ type structuralRouting struct {
 	stable, reuse, rotate bool
 }
 
-func (r *structuralRouting) stage(routerScratch []byte, retiredLeaves []storeio.PageRef, part *structuralPart) error {
-	c, edits, finalLeaves := r.table, r.edits, r.leaves
+func (r *structuralRouting) stage(path *filePrimaryMutationPath, edits *columnarStage, routerScratch []byte, retiredLeaves []storeio.PageRef, part *structuralPart) error {
+	c, finalLeaves := r.table, r.leaves
 	isLocalized := r.local != nil
 	if !isLocalized && (len(finalLeaves) == 0 || len(finalLeaves[0].Fence) != 0) {
 		return storeio.ErrSegmentedTabletRouterCorrupt
@@ -51,7 +49,7 @@ func (r *structuralRouting) stage(routerScratch []byte, retiredLeaves []storeio.
 	}
 	if !isLocalized {
 		if r.macro == nil && edits != nil {
-			r.prepareUpdates()
+			r.prepareUpdates(edits)
 		}
 		if !r.reuse && !r.rotate && part == nil {
 			if err := r.replaceTablets(); err != nil {
@@ -59,15 +57,15 @@ func (r *structuralRouting) stage(routerScratch []byte, retiredLeaves []storeio.
 			}
 		}
 	}
-	if r.path.directLeaf {
+	if path.directLeaf {
 		return r.stageDirect(retiredLeaves)
 	}
-	return r.stageTablet(layout, routerScratch, retiredLeaves)
+	return r.stageTablet(path, edits, layout, routerScratch, retiredLeaves)
 }
 
-func (r *structuralRouting) prepareUpdates() {
+func (r *structuralRouting) prepareUpdates(edits *columnarStage) {
 	c, tabletID, generation := r.table, r.tabletID, r.generation
-	r.updates, r.stable = r.edits.prepare(c.primaryRouter.Load(), tabletID, generation)
+	r.updates, r.stable = edits.prepare(c.primaryRouter.Load(), tabletID, generation)
 	r.reuse = r.stable && (!c.anyActiveReaders() || c.columnarRoutesPrivate(tabletID))
 	if r.stable && !r.reuse && c.syncJournalLane() {
 		if previous := c.previousColumnarRouter(tabletID); previous != nil {
@@ -134,8 +132,8 @@ func (r *structuralRouting) stageDirect(retiredLeaves []storeio.PageRef) error {
 	return nil
 }
 
-func (r *structuralRouting) stageTablet(layout *storeio.TabletLayout, routerScratch []byte, retiredLeaves []storeio.PageRef) error {
-	c, tx, path, tabletID := r.table, r.tx, r.path, r.tabletID
+func (r *structuralRouting) stageTablet(path *filePrimaryMutationPath, edits *columnarStage, layout *storeio.TabletLayout, routerScratch []byte, retiredLeaves []storeio.PageRef) error {
+	c, tx, tabletID := r.table, r.tx, r.tabletID
 	state, generation, macro := r.state, r.generation, r.macro
 	oldLocator, ok := path.tablet.LocatorRef()
 	if !ok {
@@ -169,7 +167,7 @@ func (r *structuralRouting) stageTablet(layout *storeio.TabletLayout, routerScra
 	if r.local != nil {
 		smallOldAnchors[0] = path.anchorRoute.Ref
 		oldAnchorRefs = smallOldAnchors[:1]
-		rawRoot, err = r.stageLocalAnchors(oldLocator, locatorPage)
+		rawRoot, err = r.stageLocalAnchors(path, oldLocator, locatorPage)
 	} else {
 		// Allocate every anchor page (COW copies of the live stable IDs, fresh
 		// for any trailing IDs), then encode the complete bounded tablet.
@@ -186,7 +184,7 @@ func (r *structuralRouting) stageTablet(layout *storeio.TabletLayout, routerScra
 			}
 			oldAnchorRefs[route.PageID] = route.Ref
 		}
-		rawRoot, err = r.rebuildAnchors(layout, oldLocator, locatorPage, oldAnchorRefs, routerScratch)
+		rawRoot, err = r.rebuildAnchors(path, edits, layout, oldLocator, locatorPage, oldAnchorRefs, routerScratch)
 	}
 	if err != nil {
 		return err
@@ -258,8 +256,8 @@ func (r *structuralRouting) stageTablet(layout *storeio.TabletLayout, routerScra
 	return nil
 }
 
-func (r *structuralRouting) stageLocalAnchors(oldLocator storeio.PageRef, locatorPage storeio.TransactionPage) ([]byte, error) {
-	c, tx, path, tabletID := r.table, r.tx, r.path, r.tabletID
+func (r *structuralRouting) stageLocalAnchors(path *filePrimaryMutationPath, oldLocator storeio.PageRef, locatorPage storeio.TransactionPage) ([]byte, error) {
+	c, tx, tabletID := r.table, r.tx, r.tabletID
 	localized, generation := r.local, r.generation
 	var rawRoot []byte
 	var err error
@@ -389,7 +387,7 @@ func (r *structuralRouting) stageLocalAnchors(oldLocator storeio.PageRef, locato
 	return rawRoot, nil
 }
 
-func (r *structuralRouting) rebuildAnchors(layout *storeio.TabletLayout, oldLocator storeio.PageRef, locatorPage storeio.TransactionPage, oldAnchorRefs []storeio.PageRef, routerScratch []byte) ([]byte, error) {
+func (r *structuralRouting) rebuildAnchors(path *filePrimaryMutationPath, edits *columnarStage, layout *storeio.TabletLayout, oldLocator storeio.PageRef, locatorPage storeio.TransactionPage, oldAnchorRefs []storeio.PageRef, routerScratch []byte) ([]byte, error) {
 	c, tx, tabletID, generation := r.table, r.tx, r.tabletID, r.generation
 	pageCount := layout.PageCount()
 	var smallPages [4]storeio.TransactionPage
@@ -441,7 +439,7 @@ func (r *structuralRouting) rebuildAnchors(layout *storeio.TabletLayout, oldLoca
 	const locatorEnd = storeio.SegmentedTabletRouterRootBytes + storeio.SegmentedTabletRouterLocatorBytes
 	n := locatorEnd + pageCount*storeio.SegmentedTabletRouterAnchorPageBytes
 	if len(routerScratch) < n {
-		if r.edits == nil && len(c.primaryLeafScratch) >= n {
+		if edits == nil && len(c.primaryLeafScratch) >= n {
 			routerScratch = c.primaryLeafScratch[:n]
 		} else {
 			routerScratch = make([]byte, n)
@@ -483,7 +481,7 @@ func (r *structuralRouting) rebuildAnchors(layout *storeio.TabletLayout, oldLoca
 		storeio.GlobalTabletCatalogLocatorBytes + storeio.GlobalTabletCatalogTabletBytes +
 			pageCount*storeio.SegmentedTabletRouterAnchorPageBytes,
 	)
-	r.retired = uint64(oldLocator.Length + r.path.tabletRoute.Ref.Length)
+	r.retired = uint64(oldLocator.Length + path.tabletRoute.Ref.Length)
 	for _, ref := range oldAnchorRefs {
 		r.retired += uint64(ref.Length)
 	}

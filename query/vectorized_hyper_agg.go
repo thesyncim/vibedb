@@ -90,14 +90,18 @@ func (t *hyperAggTable) grow(seed uint64) {
 }
 
 // aggregate accumulates (keys, vals) into t with 0 B/op, 0 allocs/op warm.
-func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64) {
+func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64, distinctHint int) {
 	n := len(keys)
 	if n == 0 {
 		return
 	}
-	// Estimate initial table size conservatively; Zipf/heavy-dup workloads stay
-	// tiny and never trigger grow, while unique workloads avoid extra rehashes.
+	vals = vals[:n]
+	// Estimate initial table size from caller hint (capped at n) when known,
+	// falling back to n so unique workloads avoid extra rehashes.
 	est := n
+	if distinctHint > 0 && distinctHint < est {
+		est = distinctHint
+	}
 	if est < 16 {
 		est = 16
 	}
@@ -126,12 +130,8 @@ func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64) {
 				if grp.Key == k {
 					grp.Count++
 					grp.Sum += v
-					if v < grp.Min {
-						grp.Min = v
-					}
-					if v > grp.Max {
-						grp.Max = v
-					}
+					grp.Min = min(grp.Min, v)
+					grp.Max = max(grp.Max, v)
 					goto nextRow
 				}
 			}
@@ -207,6 +207,7 @@ func (a *HyperAggArena) ensureWorkers(w int) {
 
 func (a *HyperAggArena) runAggWorker(w, parts int, seed uint64) {
 	wk := &a.workers[w]
+	estHint := 0
 	for {
 		p := int(a.nextPart.Add(1) - 1)
 		if p >= parts {
@@ -217,7 +218,10 @@ func (a *HyperAggArena) runAggWorker(w, parts int, seed uint64) {
 			a.partSpans[p] = hyperAggSpan{}
 			continue
 		}
-		wk.tbl.aggregate(a.radix.keys[lo:hi], a.radix.auxI64[lo:hi], seed)
+		wk.tbl.aggregate(a.radix.keys[lo:hi], a.radix.auxI64[lo:hi], seed, estHint)
+		if got := len(wk.tbl.groups); got > 0 {
+			estHint = got + got>>2
+		}
 		start := len(wk.groups)
 		wk.groups = append(wk.groups, wk.tbl.groups...)
 		a.partSpans[p] = hyperAggSpan{
@@ -270,7 +274,7 @@ func HyperExecAgg(
 	if n <= threshold || radixBits == 0 {
 		arena.LastRadixBits = 0
 		arena.LastWorkers = 1
-		arena.directTbl.aggregate(keys, vals, seed)
+		arena.directTbl.aggregate(keys, vals, seed, 0)
 		arena.Groups = arena.directTbl.groups
 		return arena.Groups, nil
 	}

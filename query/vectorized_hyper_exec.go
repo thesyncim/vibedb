@@ -194,7 +194,7 @@ func (rb *hyperRadixBuf) partitionJoin(
 		h := &rb.workerHist[0]
 		clear(h[:parts])
 		for _, k := range keys {
-			h[hyperHashInt64(k, seed)>>shift]++
+			h[(hyperHashInt64(k, seed)>>shift)&(hyperMaxPartitions-1)]++
 		}
 	} else {
 		var wg sync.WaitGroup
@@ -312,7 +312,7 @@ func (rb *hyperRadixBuf) partitionAgg(
 		h := &rb.workerHist[0]
 		clear(h[:parts])
 		for _, k := range keys {
-			h[hyperHashInt64(k, seed)>>shift]++
+			h[(hyperHashInt64(k, seed)>>shift)&(hyperMaxPartitions-1)]++
 		}
 	} else {
 		var wg sync.WaitGroup
@@ -345,13 +345,14 @@ func (rb *hyperRadixBuf) partitionAgg(
 	dstK := rb.keys
 	dstV := rb.auxI64
 	if workers == 1 {
+		srcV := vals[:n]
 		cur := &rb.workerCur[0]
 		for i, k := range keys {
-			p := hyperHashInt64(k, seed) >> shift
+			p := (hyperHashInt64(k, seed) >> shift) & (hyperMaxPartitions - 1)
 			idx := cur[p]
 			cur[p] = idx + 1
 			dstK[idx] = k
-			dstV[idx] = vals[i]
+			dstV[idx] = srcV[i]
 		}
 		return
 	}

@@ -89,3 +89,45 @@ func TestInteractiveScanScratch(t *testing.T) {
 		t.Fatal("retained oversized key storage")
 	}
 }
+
+func TestScanScratchResetBounded(t *testing.T) {
+	keyRef := []byte("k")
+	valRef := []byte("v")
+	remRef := []byte("r")
+	keys := [][]byte{keyRef}
+	values := [][]byte{valRef}
+	remoteKeys := [][]byte{remRef}
+	s := ScanScratch{
+		keys:       keys,
+		values:     values,
+		remoteKeys: remoteKeys,
+		remoteIdx:  make([]int, 2, 16),
+		found:      make([]bool, 2, 16),
+		keyArena:   make([]byte, 4, 32),
+		valueArena: make([]byte, 4, 128),
+		paged:      true,
+		covered:    true,
+		pageGroup:  7,
+		fence:      3,
+	}
+	s.ResetBounded(128)
+	if keys[0] != nil || values[0] != nil || remoteKeys[0] != nil {
+		t.Fatal("retained borrowed slice reference")
+	}
+	if s.paged || s.covered || s.pageGroup != 0 || s.fence != 0 {
+		t.Fatal("did not clear page metadata")
+	}
+	if cap(s.keyArena) != 32 || cap(s.remoteIdx) != 16 || cap(s.found) != 16 {
+		t.Fatal("dropped warm buffers within bounds")
+	}
+	if s.valueArena != nil {
+		t.Fatal("retained oversized valueArena")
+	}
+	if cap(s.keys) != 1 || cap(s.values) != 1 || cap(s.remoteKeys) != 1 {
+		t.Fatal("dropped warm key/value slices within bounds")
+	}
+	s.ResetBounded(23)
+	if s.keys != nil || s.values != nil || s.remoteKeys != nil || s.keyArena != nil {
+		t.Fatal("did not drop buffers above tightened bound")
+	}
+}
