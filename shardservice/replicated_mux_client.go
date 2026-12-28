@@ -443,18 +443,18 @@ func (c *ReplicatedMuxConn) RoundTripInto(
 	if c == nil || ctx == nil || request == nil || dst == nil {
 		return ErrReplicatedWire
 	}
-	if !validReplicatedRequest(request) {
+	if !request.valid() {
 		return ErrReplicatedWire
 	}
-	maxResp, err := maximumReplicatedResponseBodyValidated(request)
+	maxResp, err := request.maxResponseBodyValidated()
 	if err != nil {
 		return err
 	}
 
-	canRoute := !c.disableRouteHandle && c.routes != nil && canUseReplicatedRouteHandle(request)
+	canRoute := !c.disableRouteHandle && c.routes != nil && request.canUseRouteHandle()
 	var routeKey replicatedRouteKey
 	if canRoute {
-		routeKey = routeKeyFromRequest(request)
+		routeKey = request.routeKey()
 	}
 
 	for attempt := 0; attempt < 2; attempt++ {
@@ -519,10 +519,10 @@ func (c *ReplicatedMuxConn) RoundTripCompactHandle(
 	if c == nil || ctx == nil || request == nil || routeHandle == 0 {
 		return nil, ErrReplicatedWire
 	}
-	if !validReplicatedRequest(request) || !canUseReplicatedRouteHandle(request) {
+	if !request.valid() || !request.canUseRouteHandle() {
 		return nil, ErrReplicatedWire
 	}
-	maxResp, err := maximumReplicatedResponseBodyValidated(request)
+	maxResp, err := request.maxResponseBodyValidated()
 	if err != nil {
 		return nil, err
 	}
@@ -573,7 +573,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 	slot.wantsBuf = payloadBuf != nil
 	slot.streamID = streamID
 	slot.maxResp = maxResp
-	slot.maxValueBytes = maxCompactResponseValueBytes(request)
+	slot.maxValueBytes = request.maxCompactResponseValueBytes()
 	slot.hasFence = useHandle != 0 || regHandle != 0
 	if slot.hasFence {
 		slot.fence = request.Fence
@@ -664,10 +664,10 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		c.fail(writeErr)
 		if isMuxWriteTimeoutError(writeErr) {
 			if cause := muxCallerExpiry(ctx); cause != nil {
-				return false, 0, 0, wrapMuxTransportError(request, errors.Join(cause, writeErr))
+				return false, 0, 0, request.wrapMuxTransportError(errors.Join(cause, writeErr))
 			}
 		}
-		return false, 0, 0, wrapMuxTransportError(request, writeErr)
+		return false, 0, 0, request.wrapMuxTransportError(writeErr)
 	}
 
 	// Wait for matched response, context cancellation, or connection failure.
@@ -726,7 +726,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
 		c.releaseSlotIdx(slotIdx)
-		return false, 0, 0, wrapMuxTransportError(request, context.Cause(ctx))
+		return false, 0, 0, request.wrapMuxTransportError(context.Cause(ctx))
 
 	case <-c.closedCh:
 		slot.mu.Lock()
@@ -745,7 +745,7 @@ func (c *ReplicatedMuxConn) roundTripOnceInto(
 		slot.mu.Unlock()
 		c.inFlight.Add(-1)
 		c.releaseSlotIdx(slotIdx)
-		return false, 0, 0, wrapMuxTransportError(request, c.closedErr())
+		return false, 0, 0, request.wrapMuxTransportError(c.closedErr())
 	}
 }
 
@@ -877,7 +877,7 @@ func (c *ReplicatedMuxConn) releaseSlotIdx(slotIdx uint32) {
 	}
 }
 
-func wrapMuxTransportError(request *ReplicatedRequest, err error) error {
+func (request *ReplicatedRequest) wrapMuxTransportError(err error) error {
 	if err == nil || request == nil {
 		return err
 	}
@@ -892,7 +892,7 @@ func wrapMuxTransportError(request *ReplicatedRequest, err error) error {
 	return err
 }
 
-func maxCompactResponseValueBytes(request *ReplicatedRequest) int {
+func (request *ReplicatedRequest) maxCompactResponseValueBytes() int {
 	switch request.Operation {
 	case ReplicatedReadLeader, ReplicatedReadFollower,
 		ReplicatedReadBatchLeader, ReplicatedQueryLeader:

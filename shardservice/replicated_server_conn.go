@@ -291,8 +291,7 @@ func (server *ReplicatedServer) authorizeReplicatedPeerWithDirectory(
 	scope, scoped := FrontendContinuationScopeForReplicatedRequest(request)
 	if scoped && request.Continuation != nil {
 		var scopeOK bool
-		scope, scopeOK = FrontendContinuationScopeForReplicatedRequestWithProtocol(request,
-			request.Continuation.Scope.Protocol)
+		scope, scopeOK = request.FrontendContinuationScope(request.Continuation.Scope.Protocol)
 		if !scopeOK {
 			return false
 		}
@@ -318,13 +317,13 @@ func (server *ReplicatedServer) authorizeReplicatedPeerWithDirectory(
 		}
 		return true
 	} else if directory.CheckDelegate(peer, request.Authority.Generation,
-		serviceFenceForReplicatedRequest(request)) != serviceauthz.DecisionAllow {
+		serviceauthz.ServiceFence{}) != serviceauthz.DecisionAllow {
 		return false
 	}
 	if scoped && scope.Action != serviceauthz.FrontendActionForwardedData {
 		return false
 	}
-	if !scoped && replicatedRequestRequiresServiceScope(request) {
+	if !scoped && request.requiresServiceScope() {
 		return false
 	}
 	if request.Authority.Node != peer.Identity.Node && directory.ManagedPrincipal(request.Authority.Node) {

@@ -83,7 +83,7 @@ type spanBound struct {
 
 // startsBy reports whether a span starting after lo begins at or before
 // the end hi of another, so the two overlap or touch.
-func startsBy(lo, hi spanBound) bool {
+func (lo spanBound) startsBy(hi spanBound) bool {
 	if lo.open || hi.open {
 		return true
 	}
@@ -154,12 +154,12 @@ func (ws *txnWorkspace) storeSpan(g *txnGroupState, i int, prev readSpanRec, pre
 func (ws *txnWorkspace) addSpan(g *txnGroupState, prefix []byte, after, through spanBound) (added bool, err error) {
 	if n := g.spans.Len(); n > 0 {
 		p, a, th := ws.spanAt(g, g.spanTail)
-		if bytes.Equal(p, prefix) && startsBy(after, th) && startsBy(a, through) {
+		if bytes.Equal(p, prefix) && after.startsBy(th) && a.startsBy(through) {
 			return false, ws.mergeSpan(g, g.spanTail, prefix, after, through)
 		}
 		for i := 0; i < n; i++ {
 			p, a, th := ws.spanAt(g, i)
-			if bytes.Equal(p, prefix) && startsBy(after, th) && startsBy(a, through) {
+			if bytes.Equal(p, prefix) && after.startsBy(th) && a.startsBy(through) {
 				return false, ws.mergeSpan(g, i, prefix, after, through)
 			}
 		}
@@ -186,7 +186,7 @@ func (ws *txnWorkspace) mergeSpan(g *txnGroupState, i int, prefix []byte, after,
 			continue
 		}
 		p, ja, jt := ws.spanAt(g, j)
-		if !bytes.Equal(p, prefix) || !startsBy(ja, nt) || !startsBy(na, jt) {
+		if !bytes.Equal(p, prefix) || !ja.startsBy(nt) || !na.startsBy(jt) {
 			continue
 		}
 		na, nt = minAfter(na, ja), maxThrough(nt, jt)
@@ -277,7 +277,7 @@ func (t *InteractiveTxn) recordSpanLocked(groupID uint64, prefix, after, through
 	return nil
 }
 
-func groupSpanCount(ws *txnWorkspace, groupID uint64) int {
+func (ws *txnWorkspace) groupSpanCount(groupID uint64) int {
 	if ws == nil {
 		return 0
 	}

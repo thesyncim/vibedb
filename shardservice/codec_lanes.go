@@ -9,7 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/exchange"
 )
 
-func encodeRepartitionRequest(e *encbuf, request RepartitionRequest) {
+func (e *encbuf) repartitionRequest(request RepartitionRequest) {
 	e.fixed16(request.Operation)
 	e.u32(request.Stage)
 	e.u32(request.Attempt)
@@ -33,7 +33,7 @@ func encodeRepartitionRequest(e *encbuf, request RepartitionRequest) {
 	e.u64(request.MaxMemory)
 }
 
-func decodeRepartitionRequest(d *deccur) (RepartitionRequest, error) {
+func (d *deccur) repartitionRequest() (RepartitionRequest, error) {
 	request := RepartitionRequest{
 		Operation: exchange.ID(d.fixed16()), Stage: d.u32(), Attempt: d.u32(),
 	}
@@ -78,7 +78,7 @@ func decodeRepartitionRequest(d *deccur) (RepartitionRequest, error) {
 	return request, nil
 }
 
-func encodeExchangeRequest(e *encbuf, request ExchangeRequest) {
+func (e *encbuf) exchangeRequest(request ExchangeRequest) {
 	e.u8(uint8(request.Operation))
 	e.fixed16(request.Key.Operation)
 	e.u32(request.Key.Stage)
@@ -94,7 +94,7 @@ func encodeExchangeRequest(e *encbuf, request ExchangeRequest) {
 		e.u64(request.TotalRows)
 		e.u64(request.TotalBytes)
 	case ExchangePush:
-		encodeExchangeBatch(e, request.Batch)
+		e.exchangeBatch(request.Batch)
 	case ExchangePull:
 		if request.HasAck {
 			e.u8(1)
@@ -122,7 +122,7 @@ func encodeExchangeRequest(e *encbuf, request ExchangeRequest) {
 	}
 }
 
-func decodeExchangeRequest(d *deccur) (ExchangeRequest, error) {
+func (d *deccur) exchangeRequest() (ExchangeRequest, error) {
 	request := ExchangeRequest{
 		Operation: ExchangeOperation(d.u8()),
 		Key: exchange.Key{
@@ -146,7 +146,7 @@ func decodeExchangeRequest(d *deccur) (ExchangeRequest, error) {
 		request.TotalRows = d.u64()
 		request.TotalBytes = d.u64()
 	case ExchangePush:
-		batch, err := decodeExchangeBatch(d)
+		batch, err := d.exchangeBatch()
 		if err != nil {
 			return ExchangeRequest{}, err
 		}
@@ -204,7 +204,7 @@ func decodeExchangeRequest(d *deccur) (ExchangeRequest, error) {
 	return request, nil
 }
 
-func encodeExchangeBatch(e *encbuf, batch exchange.Batch) {
+func (e *encbuf) exchangeBatch(batch exchange.Batch) {
 	e.u32(uint32(batch.Producer))
 	e.u32(batch.Sequence)
 	e.u32(batch.Rows)
@@ -216,7 +216,7 @@ func encodeExchangeBatch(e *encbuf, batch exchange.Batch) {
 	e.bytes(batch.Data)
 }
 
-func decodeExchangeBatch(d *deccur) (exchange.Batch, error) {
+func (d *deccur) exchangeBatch() (exchange.Batch, error) {
 	producer := d.u32()
 	batch := exchange.Batch{Sequence: d.u32(), Rows: d.u32()}
 	final := d.u8()
@@ -235,7 +235,7 @@ func decodeExchangeBatch(d *deccur) (exchange.Batch, error) {
 	return batch, nil
 }
 
-func encodeExchangeReply(e *encbuf, reply ExchangeReply) {
+func (e *encbuf) exchangeReply(reply ExchangeReply) {
 	e.u8(uint8(reply.Operation))
 	if reply.Operation != ExchangePull {
 		return
@@ -245,10 +245,10 @@ func encodeExchangeReply(e *encbuf, reply ExchangeReply) {
 		return
 	}
 	e.u8(0)
-	encodeExchangeBatch(e, reply.Batch)
+	e.exchangeBatch(reply.Batch)
 }
 
-func decodeExchangeReply(d *deccur) (ExchangeReply, error) {
+func (d *deccur) exchangeReply() (ExchangeReply, error) {
 	reply := ExchangeReply{Operation: ExchangeOperation(d.u8())}
 	if !reply.Operation.valid() {
 		return ExchangeReply{}, errBadEnum
@@ -260,7 +260,7 @@ func decodeExchangeReply(d *deccur) (ExchangeReply, error) {
 		}
 		reply.EOF = eof == 1
 		if !reply.EOF {
-			batch, err := decodeExchangeBatch(d)
+			batch, err := d.exchangeBatch()
 			if err != nil {
 				return ExchangeReply{}, err
 			}
@@ -276,7 +276,7 @@ func decodeExchangeReply(d *deccur) (ExchangeReply, error) {
 	return reply, nil
 }
 
-func encodeTransactionRequest(e *encbuf, tx TransactionRequest) {
+func (e *encbuf) transactionRequest(tx TransactionRequest) {
 	e.u8(uint8(tx.Operation))
 	if tx.Operation.stages() {
 		e.bytes(tx.Record)
@@ -301,7 +301,7 @@ func encodeTransactionRequest(e *encbuf, tx TransactionRequest) {
 	e.u64(tx.Revision)
 }
 
-func decodeTransactionRequest(d *deccur) (TransactionRequest, error) {
+func (d *deccur) transactionRequest() (TransactionRequest, error) {
 	tx := TransactionRequest{Operation: TransactionOperation(d.u8())}
 	if d.bad() {
 		return TransactionRequest{}, d.why
@@ -327,13 +327,13 @@ func decodeTransactionRequest(d *deccur) (TransactionRequest, error) {
 	if d.bad() {
 		return TransactionRequest{}, d.why
 	}
-	if err := validateTransactionRequest(&tx, true); err != nil {
+	if err := tx.validate(true); err != nil {
 		return TransactionRequest{}, err
 	}
 	return tx, nil
 }
 
-func encodeTransactionReply(e *encbuf, tx TransactionReply) {
+func (e *encbuf) transactionReply(tx TransactionReply) {
 	e.u8(uint8(tx.Role))
 	e.fixed16(tx.ID)
 	e.u64(tx.Revision)
@@ -352,7 +352,7 @@ func encodeTransactionReply(e *encbuf, tx TransactionReply) {
 	e.bytes(tx.Record)
 }
 
-func decodeTransactionReply(d *deccur) (TransactionReply, error) {
+func (d *deccur) transactionReply() (TransactionReply, error) {
 	tx := TransactionReply{Role: TransactionRole(d.u8())}
 	if tx.Role == TransactionRoleNone {
 		return TransactionReply{}, errBadTransaction
@@ -376,10 +376,8 @@ func decodeTransactionReply(d *deccur) (TransactionReply, error) {
 	if d.bad() {
 		return TransactionReply{}, d.why
 	}
-	if err := validateTransactionReply(tx); err != nil {
+	if err := tx.validate(); err != nil {
 		return TransactionReply{}, err
 	}
 	return tx, nil
 }
-
-// EncodeRequest writes req as one framed message. It is deterministic: equal

@@ -128,21 +128,16 @@ func validReplicatedExecutionPinScanValue(raw []byte) bool {
 	return err == nil
 }
 
-func encodeReplicatedExecutionPinScan(e *encbuf, request ReplicatedExecutionPinScanRequest) {
+func (e *encbuf) executionPinScan(request ReplicatedExecutionPinScanRequest) {
 	e.b = append(e.b, request.After[:]...)
 	e.u64(request.MinimumApplied)
-	e.b = binary.BigEndian.AppendUint16(e.b, request.Limit)
+	e.u16(request.Limit)
 }
 
-func decodeReplicatedExecutionPinScan(d *deccur) ReplicatedExecutionPinScanRequest {
+func (d *deccur) executionPinScan() ReplicatedExecutionPinScanRequest {
 	request := ReplicatedExecutionPinScanRequest{
 		After: executionpin.PinID(d.fixed32()), MinimumApplied: d.u64(),
 	}
-	if len(d.b) < 2 {
-		d.fail(errTruncated)
-	} else {
-		request.Limit = binary.BigEndian.Uint16(d.b[:2])
-		d.b = d.b[2:]
-	}
+	request.Limit = d.u16()
 	return request
 }

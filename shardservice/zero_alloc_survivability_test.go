@@ -303,14 +303,14 @@ func TestZeroAllocHotPathsWireCursorAndMux(t *testing.T) {
 		if err := decodeReplicatedSQLRequestInto(raw, pooled); err != nil {
 			t.Fatalf("warmup decodeReplicatedSQLRequestInto: %v", err)
 		}
-		releasePooledShardRequest(pooled)
+		pooled.releaseToPool()
 
 		allocs := alloctest.PerRun(500, func() {
 			dst := acquirePooledShardRequest()
 			if decErr := decodeReplicatedSQLRequestInto(raw, dst); decErr != nil {
 				t.Fatal(decErr)
 			}
-			releasePooledShardRequest(dst)
+			dst.releaseToPool()
 		})
 		if allocs != 0 {
 			t.Fatalf("pooled decodeReplicatedSQLRequestInto allocs/op = %.1f, want 0", allocs)
@@ -398,7 +398,7 @@ func TestBoundedBufferRetentionAfterGiantFrames(t *testing.T) {
 	// Verify replicatedSQLLease drops oversized pointBuf & encodedBuf on Release.
 	var budget replicatedFrameByteBudget
 	budget.limit = DefaultReplicatedInFlightFrameBytes
-	lease := acquireReplicatedSQLLease(&budget, 0)
+	lease := budget.acquireSQLLease(0)
 	lease.pointBuf = make([]byte, 16, maxPooledPointReadScratchBytes*4)
 	lease.encodedBuf = make([]byte, 16, maxPooledPointReadScratchBytes*4)
 	lease.Release()
@@ -407,11 +407,11 @@ func TestBoundedBufferRetentionAfterGiantFrames(t *testing.T) {
 			cap(lease.pointBuf), cap(lease.encodedBuf))
 	}
 
-	// Verify releasePooledShardRequest drops oversized slices (> 32) and scrubs small ones.
+	// Verify releaseToPool drops oversized slices (> 32) and scrubs small ones.
 	reqPool := acquirePooledShardRequest()
 	reqPool.Params = make([]Param, 64)
 	reqPool.PrimaryKeyRead.Keys = [][]byte{[]byte("a"), []byte("b")}
-	releasePooledShardRequest(reqPool)
+	reqPool.releaseToPool()
 	if reqPool.Params != nil {
 		t.Fatalf("oversized Params cap=%d was retained in pooled ShardRequest", cap(reqPool.Params))
 	}
@@ -661,7 +661,7 @@ func BenchmarkShardServiceZeroAllocHotPaths(b *testing.B) {
 		if err := decodeReplicatedSQLRequestInto(raw, pooled); err != nil {
 			b.Fatal(err)
 		}
-		releasePooledShardRequest(pooled)
+		pooled.releaseToPool()
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
@@ -669,7 +669,7 @@ func BenchmarkShardServiceZeroAllocHotPaths(b *testing.B) {
 			if err := decodeReplicatedSQLRequestInto(raw, dst); err != nil {
 				b.Fatal(err)
 			}
-			releasePooledShardRequest(dst)
+			dst.releaseToPool()
 		}
 	})
 }

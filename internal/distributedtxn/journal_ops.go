@@ -27,7 +27,7 @@ func (j *Journal) StageCoordinator(raw []byte) (Status, error) {
 		}
 		return Status{}, ErrJournalConflict
 	}
-	reserve := coordinatorControlReserve(record.State, false)
+	reserve := record.State.controlReserve(false)
 	if !j.admitsDataLocked(len(raw), reserve) {
 		j.mu.Unlock()
 		return Status{}, ErrTooLarge
@@ -89,7 +89,7 @@ func (j *Journal) StageManifestSegment(
 		return ManifestSegment{}, ErrJournalConflict
 	}
 	if index != segmentCount || page.Segment.FirstTarget != manifest.targetCount ||
-		!manifestPageWithinDescriptor(manifest, page, len(raw), coordinator.manifest) {
+		!manifest.pageWithinDescriptor(page, len(raw), coordinator.manifest) {
 		j.mu.Unlock()
 		return ManifestSegment{}, ErrJournalConflict
 	}
@@ -132,8 +132,7 @@ func (j *Journal) StageManifestSegment(
 	return page.Segment, nil
 }
 
-func manifestPageWithinDescriptor(
-	manifest *journalManifest,
+func (manifest *journalManifest) pageWithinDescriptor(
 	page ManifestPage,
 	rawBytes int,
 	descriptor ManifestDescriptor,
@@ -195,7 +194,7 @@ func (j *Journal) StageManifestCoordinator(raw []byte) (Status, error) {
 		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
-	reserve := coordinatorControlReserve(record.State, true)
+	reserve := record.State.controlReserve(true)
 	if !j.admitsDataLocked(len(raw), reserve) {
 		j.mu.Unlock()
 		return Status{}, ErrTooLarge
@@ -293,7 +292,7 @@ func (j *Journal) StageTarget(raw []byte) (Status, error) {
 		j.mu.Unlock()
 		return Status{}, ErrJournalBusy
 	}
-	reserve := targetControlReserve(record.State)
+	reserve := record.State.controlReserve()
 	if !j.admitsDataLocked(len(raw), reserve) {
 		j.mu.Unlock()
 		return Status{}, ErrTooLarge

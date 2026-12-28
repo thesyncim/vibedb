@@ -6,10 +6,10 @@ import (
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
-func validateReplicatedCommand(command ReplicatedCommand) error {
+func (command *ReplicatedCommand) validatedSize() (int, error) {
 	if command.ID.IsZero() || command.ControllerEpoch == 0 ||
 		command.ExecutionPinDigest == (Digest{}) {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	wantRole, wantPayload, creation, ok := replicatedOperationShape(command.Operation)
 	abortFence := command.Operation == ReplicatedAbortReleaseTarget &&
@@ -19,25 +19,25 @@ func validateReplicatedCommand(command ReplicatedCommand) error {
 	}
 	creation, ok = replicatedPagedShape(command.Operation, command.Page, creation, ok, abortFence)
 	if replicatedPageIndexPayload(command.Operation, command.Page) && len(command.Payload) != 0 {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	if !ok || command.Role != wantRole || command.PayloadKind != wantPayload ||
 		(creation && command.ExpectedRevision != 0) || (!creation && command.ExpectedRevision == 0) ||
 		!replicatedBeginWallValid(command.Operation, creation, command.BeginWall) {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	if replicatedCommandCarriesCommitTimestamp(command.Operation) {
 		if !validCommitTimestamp(command.Operation, command.CommitTimestamp) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 	} else if command.CommitTimestamp != (hlc.Timestamp{}) {
-		return ErrCorrupt
+		return 0, ErrCorrupt
 	}
 	carriesTarget := replicatedCommandCarriesTarget(
 		command.Operation, command.ExpectedRevision,
 	)
-	if !carriesTarget && !targetStageZero(command.Target) {
-		return ErrCorrupt
+	if !carriesTarget && !command.Target.isZero() {
+		return 0, ErrCorrupt
 	}
 	if carriesTarget {
 		if command.Target.CoordinatorGroup.IsZero() ||
@@ -45,24 +45,24 @@ func validateReplicatedCommand(command ReplicatedCommand) error {
 			command.Target.CoordinatorAllocation == 0 ||
 			command.Target.MutationDigest == (Digest{}) ||
 			!ValidateIntentScopes(command.Target.IntentScopes, command.Target.BucketBits) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 		if abortFence && (command.Target.BucketBits != 0 ||
 			len(command.Target.IntentScopes) != 0) {
-			return ErrCorrupt
+			return 0, ErrCorrupt
 		}
 	}
 	if err := validateReplicatedPayload(
 		command.Operation, wantPayload, command.ID, command.Payload,
 		command.Target.TargetOrdinal, command.Target.MutationDigest,
 	); err != nil {
-		return err
+		return 0, err
 	}
-	total := replicatedCommandEncodedSize(command)
-	if total > MaxReplicatedCommandBytes || !replicatedCommandShapeWithinBound(command) {
-		return ErrTooLarge
+	total := command.encodedSize()
+	if total > MaxReplicatedCommandBytes || !command.shapeWithinBound() {
+		return 0, ErrTooLarge
 	}
-	return nil
+	return total, nil
 }
 
 func validateReplicatedPayload(
@@ -187,7 +187,7 @@ func validateReplicatedCoordinatorPayload(
 	return nil
 }
 
-func replicatedCommandShapeWithinBound(command ReplicatedCommand) bool {
+func (command *ReplicatedCommand) shapeWithinBound() bool {
 	scopeBytes := len(command.Target.IntentScopes) * 8
 	switch command.Operation {
 	case ReplicatedBeginPrepareManifestCoordinator:
@@ -395,7 +395,7 @@ func validCommitTimestamp(_ ReplicatedOperation, ts hlc.Timestamp) bool {
 	return ts.WallTime >= 0 && ts.Logical >= 0
 }
 
-func targetStageZero(stage TransactionTargetStage) bool {
+func (stage TransactionTargetStage) isZero() bool {
 	return stage.CoordinatorGroup.IsZero() && stage.CoordinatorShardIncarnation.IsZero() &&
 		stage.CoordinatorAllocation == 0 && stage.BucketBits == 0 &&
 		len(stage.IntentScopes) == 0 && stage.MutationDigest == (Digest{}) &&

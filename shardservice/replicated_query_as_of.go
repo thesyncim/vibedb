@@ -26,9 +26,8 @@ func executeFencedSQLBudgetAsOf(
 	semanticDirect bool,
 ) (res fencedSQLResult, err error) {
 	defer res.checkContext(ctx, &err)
-	if !validFencedSQLRead(req, false) {
-		return fencedSQLReply(NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode"),
-			budget.resultBytes, semanticDirect)
+	if !req.validFencedSQLRead(false) {
+		return NewErrorResponse(ErrorMalformedRequest, "RF3 SQL read does not support this execution mode").fencedSQLReply(budget.resultBytes, semanticDirect)
 	}
 	flag := &frame.cancel
 	flag.Reset()

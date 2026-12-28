@@ -60,6 +60,7 @@ type encbuf struct {
 }
 
 func (e *encbuf) u8(v uint8)         { e.b = append(e.b, v) }
+func (e *encbuf) u16(v uint16)       { e.b = binary.BigEndian.AppendUint16(e.b, v) }
 func (e *encbuf) u32(v uint32)       { e.b = binary.BigEndian.AppendUint32(e.b, v) }
 func (e *encbuf) u64(v uint64)       { e.b = binary.BigEndian.AppendUint64(e.b, v) }
 func (e *encbuf) fixed16(v [16]byte) { e.b = append(e.b, v[:]...) }
@@ -140,6 +141,16 @@ func (d *deccur) u8() uint8 {
 	}
 	v := d.b[0]
 	d.b = d.b[1:]
+	return v
+}
+
+func (d *deccur) u16() uint16 {
+	if len(d.b) < 2 {
+		d.fail(errTruncated)
+		return 0
+	}
+	v := binary.BigEndian.Uint16(d.b[:2])
+	d.b = d.b[2:]
 	return v
 }
 

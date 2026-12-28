@@ -28,7 +28,7 @@ func reframe(frame []byte) []byte {
 
 // readPolicyOffset is the policy byte of an encoded request: frame header,
 // version, three length-prefixed strings and three u64 ownership fields.
-func readPolicyOffset(req *ShardRequest) int {
+func (req *ShardRequest) readPolicyOffset() int {
 	return 5 + 1 + 4 + len(req.SQL) + 4 + len(req.Distribution) + 4 + len(req.Shard) + 3*8
 }
 
@@ -52,8 +52,8 @@ func TestReadFollowerAppliedFloorWireRoundTripAndStrictDecode(t *testing.T) {
 	if diff := len(encoded) - len(strongBytes); diff != 1+8 {
 		t.Fatalf("floor overhead=%d, want 9", diff)
 	}
-	if encoded[readPolicyOffset(req)] != byte(ReadFollower) || byte(ReadFollower) != 3 {
-		t.Fatalf("policy byte=%d, want the stable value 3", encoded[readPolicyOffset(req)])
+	if encoded[req.readPolicyOffset()] != byte(ReadFollower) || byte(ReadFollower) != 3 {
+		t.Fatalf("policy byte=%d, want the stable value 3", encoded[req.readPolicyOffset()])
 	}
 	tail := encoded[len(encoded)-9:]
 	if tail[0] != readAppliedFloorMarker || binary.BigEndian.Uint64(tail[1:]) != req.ReadAppliedFloor {
@@ -72,7 +72,7 @@ func TestReadFollowerAppliedFloorWireRoundTripAndStrictDecode(t *testing.T) {
 	}
 
 	// The floor and the policy are bound in both directions, for encode
-	// (ValidateRequest) and decode alike.
+	// (Validate) and decode alike.
 	for name, mutate := range map[string]func(*ShardRequest){
 		"follower-without-floor": func(r *ShardRequest) { r.ReadAppliedFloor = 0 },
 		"strong-with-floor":      func(r *ShardRequest) { r.ReadPolicy = ReadStrong },
@@ -81,7 +81,7 @@ func TestReadFollowerAppliedFloorWireRoundTripAndStrictDecode(t *testing.T) {
 	} {
 		candidate := readFollowerTestRequest(9)
 		mutate(candidate)
-		if err := ValidateRequest(candidate); !errors.Is(err, errBadReadAppliedFloor) {
+		if err := candidate.Validate(); !errors.Is(err, errBadReadAppliedFloor) {
 			t.Fatalf("%s ValidateRequest=%v, want errBadReadAppliedFloor", name, err)
 		}
 		if _, err := EncodeRequestBytes(candidate); !errors.Is(err, errBadReadAppliedFloor) {
@@ -107,7 +107,7 @@ func TestReadFollowerAppliedFloorWireRoundTripAndStrictDecode(t *testing.T) {
 		t.Fatal("truncated floor decoded")
 	}
 	unknownPolicy := bytes.Clone(encoded)
-	unknownPolicy[readPolicyOffset(req)] = byte(ReadFollower) + 1
+	unknownPolicy[req.readPolicyOffset()] = byte(ReadFollower) + 1
 	if _, err := DecodeRequest(bytes.NewReader(unknownPolicy)); !errors.Is(err, errBadEnum) {
 		t.Fatalf("unknown policy decode=%v, want errBadEnum", err)
 	}
@@ -167,7 +167,7 @@ func TestReplicatedReadBarrierWireRoundTripAndRejection(t *testing.T) {
 	if err := EncodeReplicatedRequest(&canonical, request); err != nil {
 		t.Fatal(err)
 	}
-	if size, err := ReplicatedRequestFrameBytes(request); err != nil || size != canonical.Len() || size != 5+242 {
+	if size, err := request.FrameBytes(); err != nil || size != canonical.Len() || size != 5+242 {
 		t.Fatalf("barrier frame bytes=%d err=%v encoded=%d, want the bare 242-byte prefix", size, err, canonical.Len())
 	}
 	if canonical.Bytes()[0] != tagReplicatedRequest || canonical.Bytes()[6] != byte(ReplicatedReadBarrier) ||
@@ -183,11 +183,10 @@ func TestReplicatedReadBarrierWireRoundTripAndRejection(t *testing.T) {
 	if err != nil || !sameReadBarrierRequest(decoded, request) {
 		t.Fatalf("decoded barrier=%+v err=%v", decoded, err)
 	}
-	if maximum, err := maximumReplicatedResponseBody(request); err != nil || maximum != replicatedReadResponseFixedBodyBytes {
+	if maximum, err := request.maxResponseBody(); err != nil || maximum != replicatedReadResponseFixedBodyBytes {
 		t.Fatalf("barrier response bound=%d err=%v", maximum, err)
 	}
-	if scope, ok := FrontendContinuationScopeForReplicatedRequestWithProtocol(request,
-		serviceauthz.FrontendScopeNative); !ok ||
+	if scope, ok := request.FrontendContinuationScope(serviceauthz.FrontendScopeNative); !ok ||
 		scope.Operation != serviceauthz.ServiceOperationForwardedRead {
 		t.Fatalf("barrier continuation scope=%+v ok=%t, want a forwarded read", scope, ok)
 	}
@@ -201,7 +200,7 @@ func TestReplicatedReadBarrierWireRoundTripAndRejection(t *testing.T) {
 	if err != nil || streamID != 7 || !sameReadBarrierRequest(muxDecoded, request) {
 		t.Fatalf("mux barrier=%+v stream=%d err=%v", muxDecoded, streamID, err)
 	}
-	if canUseReplicatedRouteHandle(request) {
+	if request.canUseRouteHandle() {
 		t.Fatal("barrier admitted to the compact route-handle grammar")
 	}
 
@@ -237,7 +236,7 @@ func TestReplicatedReadBarrierWireRoundTripAndRejection(t *testing.T) {
 		decodedResponse.State != response.State || len(decodedResponse.Value) != 0 {
 		t.Fatalf("decoded barrier response=%+v err=%v", decodedResponse, err)
 	}
-	if canEncodeReplicatedMuxCompactResponse(response, response.State.Fence) {
+	if response.canEncodeCompact(response.State.Fence) {
 		t.Fatal("barrier result admitted to the compact response grammar")
 	}
 	var muxResponse bytes.Buffer
@@ -294,14 +293,13 @@ func TestReplicatedReadBarrierStaleDemandWire(t *testing.T) {
 		!sameReadBarrierRequest(muxDecoded, request) {
 		t.Fatalf("mux demand=%+v err=%v", muxDecoded, err)
 	}
-	if maximum, err := maximumReplicatedResponseBody(request); err != nil || maximum != replicatedReadResponseFixedBodyBytes {
+	if maximum, err := request.maxResponseBody(); err != nil || maximum != replicatedReadResponseFixedBodyBytes {
 		t.Fatalf("demand response bound=%d err=%v", maximum, err)
 	}
-	if scope, ok := FrontendContinuationScopeForReplicatedRequestWithProtocol(request,
-		serviceauthz.FrontendScopeNative); !ok || scope.Operation != serviceauthz.ServiceOperationForwardedRead {
+	if scope, ok := request.FrontendContinuationScope(serviceauthz.FrontendScopeNative); !ok || scope.Operation != serviceauthz.ServiceOperationForwardedRead {
 		t.Fatalf("demand continuation scope=%+v ok=%t", scope, ok)
 	}
-	if canUseReplicatedRouteHandle(request) || !replicatedReadOperation(request.Operation) {
+	if request.canUseRouteHandle() || !replicatedReadOperation(request.Operation) {
 		t.Fatal("demand barrier classified outside the barrier grammar")
 	}
 	request.MinimumApplied = 1

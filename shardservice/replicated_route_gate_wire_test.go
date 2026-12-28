@@ -71,7 +71,7 @@ func TestReplicatedRouteGateReadCanonicalWireAndBounds(t *testing.T) {
 	} {
 		bad := *request
 		mutate(&bad)
-		if validReplicatedRequest(&bad) {
+		if bad.valid() {
 			t.Fatalf("invalid accepted %+v", bad)
 		}
 	}
@@ -97,7 +97,7 @@ func TestReplicatedRouteGateReadCanonicalWireAndBounds(t *testing.T) {
 	if err := EncodeReplicatedResponse(&raw, response); err != nil {
 		t.Fatal(err)
 	}
-	maximum, err := maximumReplicatedResponseBody(request)
+	maximum, err := request.maxResponseBody()
 	if err != nil || maximum != replicatedReadResponseFixedBodyBytes+routegate.StatusBytes || raw.Len() != maximum+5 {
 		t.Fatalf("max %d %v", maximum, err)
 	}
@@ -115,7 +115,7 @@ func TestReplicatedRouteGateReadCanonicalWireAndBounds(t *testing.T) {
 		t.Fatalf("oversized response %v", err)
 	}
 	response.ReadApplied = 12
-	if validReplicatedResponse(response) {
+	if response.valid() {
 		t.Fatal("response ahead of state")
 	}
 }
@@ -147,7 +147,7 @@ func TestReplicatedRouteGateReadAuthorizationAndOwnerFences(t *testing.T) {
 	lease := &testPointReadLease{}
 	owner.lease = lease
 	response := server.executeReplicated(t.Context(), request)
-	if response.Kind != ReplicatedRouteGateReadResult || !validReplicatedResponse(response) ||
+	if response.Kind != ReplicatedRouteGateReadResult || !response.valid() ||
 		response.ReadApplied != 12 || response.State.Fence != request.Fence ||
 		response.State.Applied != 12 || response.State.Commit != 12 ||
 		owner.probeCalls.Load() != 0 || owner.request.Fence.Term != request.Fence.Term ||

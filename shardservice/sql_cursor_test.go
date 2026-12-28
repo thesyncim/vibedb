@@ -124,16 +124,16 @@ func TestSQLCursorRegistryLargeSlabSwapRemove(t *testing.T) {
 func TestSQLCursorRequestWire(t *testing.T) {
 	req := &ShardRequest{SQL: "SELECT 1", ExecutionMode: ExecutionReadOnly,
 		Cursor: SQLCursorRequest{Op: SQLCursorNext, PageBytes: 4096, ID: 77}}
-	if err := ValidateRequest(req); err != nil {
+	if err := req.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	req.ExecutionMode = ExecutionReadWrite
-	if err := ValidateRequest(req); err == nil {
+	if err := req.Validate(); err == nil {
 		t.Fatal("a cursor step on a write was admitted")
 	}
 	req.ExecutionMode = ExecutionReadOnly
 	req.Cursor.ID = 0
-	if err := ValidateRequest(req); err == nil {
+	if err := req.Validate(); err == nil {
 		t.Fatal("a Next without a cursor ID was admitted")
 	}
 }
@@ -165,7 +165,7 @@ func TestSQLCursorFramesRoundTrip(t *testing.T) {
 		t.Fatalf("decoded open %+v, %v", back, err)
 	}
 	req.Cursor.WorkMemBytes = 1
-	if err := ValidateRequest(req); err == nil {
+	if err := req.Validate(); err == nil {
 		t.Fatal("a Next carrying session limits was admitted")
 	}
 	req.Cursor.WorkMemBytes = 0
@@ -176,7 +176,7 @@ func TestSQLCursorFramesRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Frame 8, cursor 9, counts 1+4, column 1+1+1.
-	if !replicatedSQLResponseFits(resp, 25) || replicatedSQLResponseFits(resp, 24) {
+	if !resp.fitsSQLBudget(25) || resp.fitsSQLBudget(24) {
 		t.Fatal("a one-column page is not charged 25 bytes")
 	}
 	got, err := DecodeResponse(&b)

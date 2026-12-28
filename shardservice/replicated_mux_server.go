@@ -600,17 +600,17 @@ func (mc *muxServerConn) handleSlot(slot *muxServerSlot) {
 	useCompactResp := false
 	if decoded.routeHandle != 0 {
 		if response.HasState && response.State.Fence == request.Fence {
-			useCompactResp = canEncodeReplicatedMuxCompactResponse(response, request.Fence)
+			useCompactResp = response.canEncodeCompact(request.Fence)
 		} else if response.HasState && response.State.Fence != request.Fence {
 			// Serving fence changed (e.g. term/epoch/split): evict stale handle.
 			mc.routes.evict(decoded.routeHandle)
 			flags |= muxFlagRouteEvicted
 		}
-	} else if decoded.registerHandle != 0 && canUseReplicatedRouteHandle(request) &&
+	} else if decoded.registerHandle != 0 && request.canUseRouteHandle() &&
 		response.HasState && response.State.Fence == request.Fence {
-		if mc.routes.register(decoded.registerHandle, routeKeyFromRequest(request)) {
+		if mc.routes.register(decoded.registerHandle, request.routeKey()) {
 			flags |= muxFlagRouteRegistered
-			useCompactResp = canEncodeReplicatedMuxCompactResponse(response, request.Fence)
+			useCompactResp = response.canEncodeCompact(request.Fence)
 		}
 	}
 

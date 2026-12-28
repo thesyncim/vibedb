@@ -90,14 +90,14 @@ func TestPooledFanoutCtxLifecycleAndZeroAllocs(t *testing.T) {
 	if p.Err() != context.Canceled {
 		t.Fatalf("expected Canceled, got %v", p.Err())
 	}
-	releasePooledFanoutCtx(p)
+	p.release()
 
 	// A context derived from p may outlive the fan-out: it still has a parent,
 	// and p is not handed to the next one.
 	watched := acquirePooledFanoutCtx(bg)
 	derived, cancel := context.WithCancel(watched)
 	defer cancel()
-	releasePooledFanoutCtx(watched)
+	watched.release()
 	<-derived.Done()
 	if watched.Value(watched) != nil || context.Cause(derived) != context.Canceled {
 		t.Fatalf("derived context ended with %v", context.Cause(derived))
@@ -107,14 +107,14 @@ func TestPooledFanoutCtxLifecycleAndZeroAllocs(t *testing.T) {
 	if p2.Err() != nil {
 		t.Fatalf("reused ctx should be live, got %v", p2.Err())
 	}
-	releasePooledFanoutCtx(p2)
+	p2.release()
 
 	if a := testing.AllocsPerRun(200, func() {
 		fc := acquirePooledFanoutCtx(bg)
 		if fc.Err() != nil {
 			t.Fatal(fc.Err())
 		}
-		releasePooledFanoutCtx(fc)
+		fc.release()
 	}); !e5RaceEnabled && a != 0 {
 		t.Fatalf("pooledFanoutCtx acquire/release allocated %v times warm, want 0", a)
 	}

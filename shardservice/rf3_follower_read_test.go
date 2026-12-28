@@ -927,7 +927,7 @@ func TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor(t *testing.T) {
 	// acknowledged write without any data.
 	leaderBarrier := barrier(leader)
 	if leaderBarrier.Kind != ReplicatedReadBarrierResult || leaderBarrier.ReadApplied < applied1 ||
-		len(leaderBarrier.Value) != 0 || !validReplicatedResponse(leaderBarrier) {
+		len(leaderBarrier.Value) != 0 || !leaderBarrier.valid() {
 		t.Fatalf("leader barrier=%+v, want floor >= %d", leaderBarrier, applied1)
 	}
 	if got := barrier(follower1); got.Kind != ReplicatedNotLeader {
@@ -945,7 +945,7 @@ func TestReplicatedServerRF3ReadFollowerBarrierAndAppliedFloor(t *testing.T) {
 		Operation: ReplicatedReadBarrierStaleDemand, Authority: authority,
 		Capability: serviceauthz.CapabilityDataRead, Fence: replicatedWireState(leaderState).Fence,
 	}, true)
-	if demanded.Kind != ReplicatedReadBarrierResult || demanded.ReadApplied < applied1 || !validReplicatedResponse(demanded) {
+	if demanded.Kind != ReplicatedReadBarrierResult || demanded.ReadApplied < applied1 || !demanded.valid() {
 		t.Fatalf("demand barrier=%+v, want floor >= %d", demanded, applied1)
 	}
 	closedAfterDemand := func() hlc.Timestamp {
@@ -1255,7 +1255,7 @@ func BenchmarkReplicatedServerFollowerReadCutInto(b *testing.B) {
 		if !server.frames.reserveSQL(ctx, charge) {
 			b.Fatal("reserveSQL failed")
 		}
-		lease := acquireReplicatedSQLLease(&server.frames, charge)
+		lease := server.frames.acquireSQLLease(charge)
 		if err := followerInto.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
 			Fence:      dataFence,
 			Capability: serviceauthz.CapabilityDataRead,
@@ -1277,7 +1277,7 @@ func BenchmarkReplicatedServerFollowerReadCutInto(b *testing.B) {
 		if !server.frames.reserveSQL(ctx, charge) {
 			b.Fatal("reserveSQL failed")
 		}
-		lease := acquireReplicatedSQLLease(&server.frames, charge)
+		lease := server.frames.acquireSQLLease(charge)
 		if err := followerInto.ReadFollowerDataInto(ctx, raftservice.FollowerDataReadRequest{
 			Fence:      dataFence,
 			Capability: serviceauthz.CapabilityDataRead,
@@ -1339,7 +1339,7 @@ func BenchmarkReplicatedServerFollowerReadAppliedFloorCutInto(b *testing.B) {
 		if !server.frames.reserveSQL(ctx, charge) {
 			b.Fatal("reserveSQL failed")
 		}
-		lease := acquireReplicatedSQLLease(&server.frames, charge)
+		lease := server.frames.acquireSQLLease(charge)
 		if err := followerInto.ReadFollowerDataInto(ctx, request, &lease.dataCut); err != nil {
 			lease.Release()
 			b.Fatal(err)

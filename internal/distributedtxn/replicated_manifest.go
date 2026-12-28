@@ -231,7 +231,7 @@ func ReplicatedCoordinatorBindsTarget(
 		if ordinal >= uint64(len(record.Targets)) {
 			return false, false, ErrCorrupt
 		}
-		return true, targetRefCoveredBy(record.Targets[ordinal], want), nil
+		return true, record.Targets[ordinal].coveredBy(want), nil
 	}
 	if !equal4(payload[:4], manifestCoordinatorMagic) {
 		return false, false, ErrCorrupt
@@ -283,7 +283,7 @@ func openCanonicalManifestSegment(raw []byte) (manifestSegmentSummary, bool) {
 	return inspectCanonicalManifestSegment(raw, nil, true)
 }
 
-// targetRefCoveredBy reports that the coordinator group's own serving route
+// coveredBy reports that the coordinator group's own serving route
 // (want) is the route recorded for its target in the manifest, or the same
 // target after topology steps moved its ownership or routing forward: same
 // identity, allocation, mutations and state, and no generation lower. The
@@ -292,7 +292,7 @@ func openCanonicalManifestSegment(raw []byte) (manifestSegmentSummary, bool) {
 // group is proposed later under the group's newer fences with its manifest
 // unchanged; the envelope's binding check already proves those fences
 // current.
-func targetRefCoveredBy(recorded, want TransactionTargetRef) bool {
+func (recorded TransactionTargetRef) coveredBy(want TransactionTargetRef) bool {
 	if compareTargetIdentity(recorded, want) != 0 ||
 		recorded.AllocationGeneration != want.AllocationGeneration ||
 		recorded.MutationDigest != want.MutationDigest || recorded.State != want.State ||
@@ -480,7 +480,7 @@ func inspectCanonicalManifestSegment(
 				MutationDigest:       mutationDigest,
 			}
 			if match.exact {
-				match.matched = targetRefCoveredBy(current, match.want)
+				match.matched = current.coveredBy(match.want)
 			} else {
 				match.matched = current.MutationDigest == match.want.MutationDigest
 			}

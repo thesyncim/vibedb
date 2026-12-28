@@ -671,3 +671,81 @@ func TestRowLockManagerAcquireDoesNotResurrectExpiredLease(t *testing.T) {
 			ver.OwnerActive, ver.Acquired(0), ver.Acquired(1))
 	}
 }
+
+func TestRowLockWireZeroAlloc(t *testing.T) {
+	req := ReplicatedRowLockRequest{
+		Action: RowLockActionAcquire, OwnerID: testRowLockOwner(1), HasPriorLocks: true,
+		Strength: RowLockStrengthNoKeyUpdate, WaitMode: RowLockWaitSkipLocked,
+		Keys: []ReplicatedRowLockKey{{Relation: 1, Key: []byte("row")}},
+	}
+	var buf [64]byte
+	wire := ReplicatedRequest{Operation: ReplicatedRowLock, Fence: testReplicatedFence()}
+	var keys [1]ReplicatedRowLockKey
+	result := ReplicatedRowLockResultValue{
+		Term: 1, OwnerActive: true, KeyCount: 9, AcquiredCount: 2, AcquiredBitmap: []byte{0x80, 1},
+	}
+	allocs := alloctest.PerRun(1000, func() {
+		raw, err := AppendReplicatedRowLockRequest(buf[:0], req)
+		if err != nil || len(raw) < 5 || !bytes.Equal(raw[:5], []byte{1, 1, 1, 3, 2}) {
+			t.Fatalf("unexpected acquire header: %x, %v", raw, err)
+		}
+		wire.RowLock = raw
+		if err := ValidateReplicatedRequest(&wire); err != nil {
+			t.Fatal(err)
+		}
+		got, err := OpenReplicatedRowLockRequestInto(raw, keys[:0])
+		if err != nil || got.Strength != req.Strength || got.WaitMode != req.WaitMode ||
+			!got.Strength.ConflictsWith(RowLockStrengthShare) || got.Strength.ConflictsWith(RowLockStrengthKeyShare) {
+			t.Fatalf("decoded acquire: %+v, %v", got, err)
+		}
+		raw, err = AppendReplicatedRowLockResultValue(buf[:0], result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := OpenReplicatedRowLockResultValue(raw)
+		if err != nil || !res.Acquired(7) || !res.Acquired(8) || res.Acquired(9) {
+			t.Fatalf("decoded result: %+v, %v", res, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("row-lock codec allocs/op = %v, want 0", allocs)
+	}
+}
+
+func TestRowLockWireRejectsInvalidRequests(t *testing.T) {
+	req := ReplicatedRowLockRequest{
+		Action: RowLockActionAcquire, OwnerID: testRowLockOwner(1), Strength: RowLockStrengthShare,
+		Keys: []ReplicatedRowLockKey{{Relation: 1, Key: []byte("row")}},
+	}
+	raw, err := AppendReplicatedRowLockRequest(nil, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(b []byte) {
+		t.Helper()
+		wire := ReplicatedRequest{Operation: ReplicatedRowLock, Fence: testReplicatedFence(), RowLock: b}
+		if wire.valid() {
+			t.Fatalf("admitted invalid lock request %x", b)
+		}
+		if _, err := OpenReplicatedRowLockRequest(b); !errors.Is(err, ErrRowLockInvalid) {
+			t.Fatalf("invalid lock request %x decoded with error %v", b, err)
+		}
+	}
+	for i := range raw {
+		check(raw[:i])
+	}
+	check(append(bytes.Clone(raw), 0))
+	for _, change := range []struct {
+		index int
+		value byte
+	}{
+		{1, 0}, {1, byte(RowLockActionRelease)}, {2, 2}, // invalid action, release with strength, unknown flag
+		{3, 0}, {3, 5}, {4, 3}, // invalid strength and wait bytes
+		{rowLockRequestHeaderBytes + 1, 0}, // zero relation
+		{rowLockRequestHeaderBytes + 3, 0}, // empty key
+	} {
+		b := bytes.Clone(raw)
+		b[change.index] = change.value
+		check(b)
+	}
+}

@@ -458,14 +458,14 @@ func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel 
 }
 
 // Error replies retain the ordinary encoder and identical frame admission.
-func encodeSQLReadError(response *ShardResponse, limit int) ([]byte, error) {
-	if !replicatedSQLResponseFits(response, limit) {
+func (response *ShardResponse) encodeSQLReadError(limit int) ([]byte, error) {
+	if !response.fitsSQLBudget(limit) {
 		return nil, errSQLReadFrameBound
 	}
 	bufPtr := sqlReadEncodePool.Get().(*[]byte)
 	base := (*bufPtr)[:0]
 	e := encbuf{b: append(base, tagResponse, 0, 0, 0, 0)}
-	if err := appendShardResponse(&e, response); err != nil {
+	if err := e.shardResponse(response); err != nil {
 		releaseSQLReadEncodeBuf(bufPtr, e.b)
 		return nil, err
 	}

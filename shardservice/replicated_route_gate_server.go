@@ -28,16 +28,16 @@ func (server *ReplicatedServer) readRouteGate(ctx context.Context, request *Repl
 	}
 	if readErr == nil {
 		wireState = replicatedWireState(result.State)
-		wireState = replicatedReadState(wireState, request.Fence, result.Applied)
+		wireState = wireState.replicatedReadState(request.Fence, result.Applied)
 		value, encodeErr := AppendReplicatedRouteGateReadValue(nil,
 			result.Status)
-		response := ensureReplicatedResponse(dst)
+		response := dst.ensure()
 		*response = ReplicatedResponse{
 			Kind: ReplicatedRouteGateReadResult, HasState: true, State: wireState,
 			ReadApplied: result.Applied, Value: value, readLease: readLease,
 		}
 		if encodeErr == nil && result.Applied >= request.MinimumApplied &&
-			validReplicatedResponse(response) {
+			response.valid() {
 			return response
 		}
 		if readLease != nil {

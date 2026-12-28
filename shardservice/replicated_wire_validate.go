@@ -16,32 +16,21 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
+// ValidateReplicatedRequest checks the native request grammar and frame size.
 func ValidateReplicatedRequest(request *ReplicatedRequest) error {
-	if !validReplicatedRequest(request) {
-		return ErrReplicatedWire
-	}
-	if _, err := ReplicatedRequestFrameBytes(request); err != nil {
-		return err
-	}
-	return nil
+	_, err := request.FrameBytes()
+	return err
 }
 
 // ValidateReplicatedResponse exposes the same canonical response checks used
 // by DecodeReplicatedResponse. A response with a retained read lease remains
 // valid; ownership is released only by the corresponding reply lease.
 func ValidateReplicatedResponse(response *ReplicatedResponse) error {
-	if !validReplicatedResponse(response) {
+	if !response.valid() {
 		return ErrReplicatedWire
 	}
 	return nil
 }
-
-// EncodeReplicatedRequestBorrowed emits the fixed request prefix and borrows
-// the immutable command or point key as a second buffer. Small payload-bearing
-// frames use a bounded cleared scratch so a TLS stream sees one Write; larger
-// frames retain the scatter/writev path without a payload-sized userspace copy.
-// Payload-free frames instead reuse a per-connection FrameEncoder arena,
-// cleared before every reuse so no prior request's bytes linger in it.
 
 func validReplicatedGroup(group raftmember.GroupKey) bool {
 	return group.ClusterID != ([16]byte{}) &&
@@ -50,32 +39,25 @@ func validReplicatedGroup(group raftmember.GroupKey) bool {
 		group.GroupID != ([16]byte{})
 }
 
-func validReplicatedFence(fence ReplicatedFence, exact bool) bool {
-	if !validReplicatedGroup(fence.Group) || fence.AllocationGeneration == 0 {
-		return false
-	}
-	present := fence.MemberID != 0 || fence.StoreID != ([16]byte{}) ||
-		fence.NodeIncarnation != 0 || fence.Term != 0 || fence.Command != (raftservice.CommandFence{})
-	if !exact {
-		return !present
-	}
-	return fence.Command.Valid() && fence.MemberID != 0 && fence.StoreID != ([16]byte{}) &&
+func (fence *ReplicatedFence) valid() bool {
+	return validReplicatedGroup(fence.Group) && fence.AllocationGeneration != 0 &&
+		fence.Command.Valid() && fence.MemberID != 0 && fence.StoreID != ([16]byte{}) &&
 		fence.NodeIncarnation != 0 && fence.Term != 0
 }
 
-// validReplicatedProbeFence is the discovery grammar. A probe must carry the
+// validProbe is the discovery grammar. A probe must carry the
 // caller's exact catalog-authorized command contract so the receiver can
 // derive internal owner scopes while it is Draining, but it cannot assert a
 // member, store, node incarnation, or term that only the response may prove.
-// Keep this separate from validReplicatedFence: actual operations still
+// Keep this separate from valid: actual operations still
 // require the complete observed serving fence.
-func validReplicatedProbeFence(fence ReplicatedFence) bool {
+func (fence *ReplicatedFence) validProbe() bool {
 	return validReplicatedGroup(fence.Group) && fence.AllocationGeneration != 0 &&
 		fence.Command.Valid() && fence.MemberID == 0 && fence.StoreID == ([16]byte{}) &&
 		fence.NodeIncarnation == 0 && fence.Term == 0
 }
 
-func validReplicatedRequest(request *ReplicatedRequest) bool {
+func (request *ReplicatedRequest) valid() bool {
 	if request == nil {
 		return false
 	}
@@ -83,32 +65,10 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 		if !request.Continuation.Valid() {
 			return false
 		}
-		scope, ok := FrontendContinuationScopeForReplicatedRequestWithProtocol(request,
-			request.Continuation.Scope.Protocol)
+		scope, ok := request.FrontendContinuationScope(request.Continuation.Scope.Protocol)
 		if !ok || !sameFrontendContinuationScope(scope, request.Continuation.Scope) {
 			return false
 		}
-	}
-	if request.Operation != ReplicatedQueryLeader && len(request.Query) != 0 {
-		return false
-	}
-	if request.Operation != ReplicatedReadBatchLeader && len(request.BatchRead) != 0 {
-		return false
-	}
-	if request.Operation != ReplicatedRowLock && len(request.RowLock) != 0 {
-		return false
-	}
-	if request.Operation != ReplicatedExecutionPinRead &&
-		request.ExecutionPinRead != (ReplicatedExecutionPinReadRequest{}) {
-		return false
-	}
-	if request.Operation != ReplicatedExecutionPinScan &&
-		request.ExecutionPinScan != (ReplicatedExecutionPinScanRequest{}) {
-		return false
-	}
-	if request.Operation != ReplicatedOpenRequestScan &&
-		request.OpenRequestScan != (ReplicatedOpenRequestScanRequest{}) {
-		return false
 	}
 	authorityPresent := request.Authority.Node != (rafttransport.NodeID{}) ||
 		request.Authority.Generation != 0
@@ -120,32 +80,49 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 		(request.Capability != 0 && !request.Capability.Valid()) {
 		return false
 	}
-	switch request.Operation {
-	case ReplicatedProbe:
-		return validReplicatedProbeCapability(request.Capability) &&
-			validReplicatedProbeFence(request.Fence) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) &&
-			request.Relation == 0 && len(request.Key) == 0 && request.MinimumApplied == 0 &&
-			request.MaxValueBytes == 0 &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
-	case ReplicatedPropose:
-		if !validReplicatedProposalCapability(request.Capability) ||
-			request.Membership != (ReplicatedMembershipRequest{}) || request.Relation != 0 ||
-			len(request.Key) != 0 || request.MinimumApplied != 0 || request.MaxValueBytes != 0 ||
-			request.TransactionRead != (ReplicatedTransactionReadRequest{}) ||
-			request.RequestLedgerRead != (ReplicatedRequestLedgerReadRequest{}) {
+
+	// Reject every inactive arm of the request union before validating
+	// the selected operation. Only point reads carry a relation and key.
+	op := request.Operation
+	if op != ReplicatedPropose && len(request.Command) != 0 ||
+		op != ReplicatedMembership && request.Membership != (ReplicatedMembershipRequest{}) ||
+		op != ReplicatedQueryLeader && len(request.Query) != 0 ||
+		op != ReplicatedReadBatchLeader && len(request.BatchRead) != 0 ||
+		op != ReplicatedRowLock && len(request.RowLock) != 0 ||
+		op != ReplicatedTransactionRead && request.TransactionRead != (ReplicatedTransactionReadRequest{}) ||
+		op != ReplicatedRequestLedgerRead && request.RequestLedgerRead != (ReplicatedRequestLedgerReadRequest{}) ||
+		op != ReplicatedExecutionPinRead && request.ExecutionPinRead != (ReplicatedExecutionPinReadRequest{}) ||
+		op != ReplicatedExecutionPinScan && request.ExecutionPinScan != (ReplicatedExecutionPinScanRequest{}) ||
+		op != ReplicatedOpenRequestScan && request.OpenRequestScan != (ReplicatedOpenRequestScanRequest{}) {
+		return false
+	}
+	point := op == ReplicatedReadLeader || op == ReplicatedReadFollower
+	if !point && (request.Relation != 0 || len(request.Key) != 0) {
+		return false
+	}
+	if !point && op != ReplicatedReadBatchLeader {
+		if op != ReplicatedRouteGateRead && request.MinimumApplied != 0 ||
+			op != ReplicatedQueryLeader && request.MaxValueBytes != 0 {
 			return false
 		}
-		if !validReplicatedFence(request.Fence, true) || len(request.Command) == 0 ||
-			len(request.Command) > replication.MaxCommandBytes {
+	}
+	if op == ReplicatedProbe {
+		return validReplicatedProbeCapability(request.Capability) && request.Fence.validProbe()
+	}
+	if !request.Fence.valid() {
+		return false
+	}
+	switch op {
+	case ReplicatedPropose:
+		if !validReplicatedProposalCapability(request.Capability) ||
+			len(request.Command) == 0 || len(request.Command) > replication.MaxCommandBytes {
 			return false
 		}
 		command, err := replication.OpenCommand(request.Command)
 		if err != nil || !replicatedCommandCapabilityMatches(
 			request.Capability, command.Kind(), command.AuthorityClass,
-		) || !validReplicatedRequestLedgerPrincipal(request, command) ||
-			!replicatedExecutionPinAuthorityMatches(request, command) {
+		) || !request.validLedgerPrincipal(command) ||
+			!request.executionPinAuthorityMatches(command) {
 			return false
 		}
 		// The catalog coordinates its own placement. An unknown journal write
@@ -172,132 +149,58 @@ func validReplicatedRequest(request *ReplicatedRequest) bool {
 			command.RoutingVersion == request.Fence.Command.RoutingVersion &&
 			command.RouteGeneration == request.Fence.Command.RouteGeneration
 	case ReplicatedMembership:
-		// Semantic validation is deliberately performed by the serialized owner
-		// so malformed control requests receive a deterministic refusal class.
-		return (request.Capability == 0 || request.Capability == serviceauthz.CapabilityMembership) &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Relation == 0 && len(request.Key) == 0 && request.MinimumApplied == 0 &&
-			request.MaxValueBytes == 0 &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
+		// The serialized owner classifies malformed membership operations.
+		return request.Capability == 0 || request.Capability == serviceauthz.CapabilityMembership
 	case ReplicatedReadLeader, ReplicatedReadFollower:
 		return validReplicatedReadCapability(request.Capability) &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) &&
 			request.Relation != 0 && request.Relation <= replication.MaxRelationID &&
 			len(request.Key) != 0 && len(request.Key) <= replication.MaxMutationKeyBytes &&
 			request.MinimumApplied != 0 && request.MaxValueBytes != 0 &&
-			request.MaxValueBytes <= replication.MaxMutationValueBytes &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
+			request.MaxValueBytes <= replication.MaxMutationValueBytes
 	case ReplicatedReadBatchLeader:
-		if !validReplicatedReadCapability(request.Capability) ||
-			!validReplicatedFence(request.Fence, true) || len(request.Command) != 0 ||
-			request.Membership != (ReplicatedMembershipRequest{}) || request.Relation != 0 ||
-			len(request.Key) != 0 || request.MinimumApplied == 0 ||
-			request.MaxValueBytes == 0 ||
-			request.MaxValueBytes > replicatedstate.MaxPointReadBatchBytes ||
-			request.TransactionRead != (ReplicatedTransactionReadRequest{}) ||
-			request.RequestLedgerRead != (ReplicatedRequestLedgerReadRequest{}) {
+		if !validReplicatedReadCapability(request.Capability) || request.MinimumApplied == 0 ||
+			request.MaxValueBytes == 0 || request.MaxValueBytes > replicatedstate.MaxPointReadBatchBytes {
 			return false
 		}
 		_, batchErr := replicatedstate.OpenPointReadBatch(request.BatchRead)
 		return batchErr == nil
 	case ReplicatedQueryLeader:
 		return request.Capability == serviceauthz.CapabilityDataRead &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
-			len(request.Key) == 0 && request.MinimumApplied == 0 && len(request.BatchRead) == 0 &&
 			request.MaxValueBytes > 0 && request.MaxValueBytes <= MaxReplicatedSQLResultBytes &&
-			len(request.Query) > 0 && len(request.Query) <= MaxReplicatedSQLRequestBytes &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
+			len(request.Query) > 0 && len(request.Query) <= MaxReplicatedSQLRequestBytes
 	case ReplicatedTransactionRead:
-		return request.Capability == serviceauthz.CapabilityTransactionRecovery &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) &&
-			request.Relation == 0 && len(request.Key) == 0 && request.MinimumApplied == 0 &&
-			request.MaxValueBytes == 0 && validReplicatedTransactionRead(request.TransactionRead) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
+		return request.Capability == serviceauthz.CapabilityTransactionRecovery && request.TransactionRead.valid()
 	case ReplicatedRequestLedgerRead:
-		return request.Capability == serviceauthz.CapabilityRequestLedger &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
-			len(request.Key) == 0 && request.MinimumApplied == 0 && request.MaxValueBytes == 0 &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			validReplicatedRequestLedgerRead(request.RequestLedgerRead)
+		return request.Capability == serviceauthz.CapabilityRequestLedger && request.RequestLedgerRead.valid()
 	case ReplicatedExecutionPinRead:
 		return request.Capability == serviceauthz.CapabilityExecutionPin &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
-			len(request.Key) == 0 && len(request.BatchRead) == 0 && request.MinimumApplied == 0 &&
-			request.MaxValueBytes == 0 &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{}) &&
-			request.ExecutionPinRead.Pin != (executionpin.PinID{}) &&
-			request.ExecutionPinRead.MinimumApplied != 0
+			request.ExecutionPinRead.Pin != (executionpin.PinID{}) && request.ExecutionPinRead.MinimumApplied != 0
 	case ReplicatedExecutionPinScan:
-		return request.Capability == serviceauthz.CapabilityTransactionRecovery &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
-			len(request.Key) == 0 && len(request.BatchRead) == 0 && request.MinimumApplied == 0 &&
-			request.MaxValueBytes == 0 &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{}) &&
-			request.ExecutionPinScan.valid()
+		return request.Capability == serviceauthz.CapabilityTransactionRecovery && request.ExecutionPinScan.valid()
 	case ReplicatedOpenRequestScan:
-		return request.Capability == serviceauthz.CapabilityTransactionRecovery &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
-			len(request.Key) == 0 && len(request.BatchRead) == 0 && request.MinimumApplied == 0 &&
-			request.MaxValueBytes == 0 &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{}) &&
-			request.ExecutionPinRead == (ReplicatedExecutionPinReadRequest{}) &&
-			request.OpenRequestScan.valid()
+		return request.Capability == serviceauthz.CapabilityTransactionRecovery && request.OpenRequestScan.valid()
 	case ReplicatedRouteGateRead:
-		return request.Capability == serviceauthz.CapabilityDataWrite &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
-			len(request.Key) == 0 && len(request.BatchRead) == 0 && request.MinimumApplied != 0 &&
-			request.MaxValueBytes == 0 &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
+		return request.Capability == serviceauthz.CapabilityDataWrite && request.MinimumApplied != 0
 	case ReplicatedReadBarrier, ReplicatedReadBarrierStaleDemand:
-		// A data-read capability over one exact leader fence and nothing else:
-		// the leader returns only the floor, so no payload is representable.
-		return request.Capability == serviceauthz.CapabilityDataRead &&
-			validReplicatedFence(request.Fence, true) && len(request.Command) == 0 &&
-			request.Membership == (ReplicatedMembershipRequest{}) && request.Relation == 0 &&
-			len(request.Key) == 0 && len(request.BatchRead) == 0 && request.MinimumApplied == 0 &&
-			request.MaxValueBytes == 0 &&
-			request.TransactionRead == (ReplicatedTransactionReadRequest{}) &&
-			request.RequestLedgerRead == (ReplicatedRequestLedgerReadRequest{})
+		return request.Capability == serviceauthz.CapabilityDataRead
 	case ReplicatedRowLock:
-		if (request.Capability != 0 && request.Capability != serviceauthz.CapabilityDataWrite &&
-			request.Capability != serviceauthz.CapabilityDataRead) ||
-			!validReplicatedFence(request.Fence, true) || len(request.Command) != 0 ||
-			request.Membership != (ReplicatedMembershipRequest{}) || request.Relation != 0 ||
-			len(request.Key) != 0 || len(request.BatchRead) != 0 || request.MinimumApplied != 0 ||
-			request.MaxValueBytes != 0 ||
-			request.TransactionRead != (ReplicatedTransactionReadRequest{}) ||
-			request.RequestLedgerRead != (ReplicatedRequestLedgerReadRequest{}) {
+		if request.Capability != 0 && request.Capability != serviceauthz.CapabilityDataWrite &&
+			request.Capability != serviceauthz.CapabilityDataRead {
 			return false
 		}
-		_, lockErr := OpenReplicatedRowLockRequest(request.RowLock)
+		_, lockErr := openRowLockRequest(request.RowLock, nil, false)
 		return lockErr == nil
 	default:
 		return false
 	}
 }
 
-// validReplicatedRequestLedgerPrincipal keeps local-install identities off the
+// validLedgerPrincipal keeps local-install identities off the
 // authenticated RF3 wire. The outer authority is the trusted gateway service
 // (Delegate+RequestLedger); the immutable end-user issuer stays inside Head
 // and is not required to equal that service. Later operations carry only the
 // key digest, which the state machine binds to retained state.
-func validReplicatedRequestLedgerPrincipal(
-	request *ReplicatedRequest,
+func (request *ReplicatedRequest) validLedgerPrincipal(
 	command replication.CommandView,
 ) bool {
 	if request.Capability != serviceauthz.CapabilityRequestLedger {
@@ -327,8 +230,7 @@ func validReplicatedRequestLedgerPrincipal(
 	return head.Key.Scope == requestledger.ScopeAuthenticated
 }
 
-func replicatedExecutionPinAuthorityMatches(
-	request *ReplicatedRequest,
+func (request *ReplicatedRequest) executionPinAuthorityMatches(
 	command replication.CommandView,
 ) bool {
 	if command.Kind() != replication.CommandExecutionPin {
@@ -389,25 +291,21 @@ func validReplicatedReadCapability(capability serviceauthz.Capability) bool {
 		capability == serviceauthz.CapabilityTopology
 }
 
-func validReplicatedTransactionRead(request ReplicatedTransactionReadRequest) bool {
-	_, ok := replicatedTransactionRecoveryRead(request)
+func (request ReplicatedTransactionReadRequest) valid() bool {
+	_, ok := request.recoveryRead()
 	return ok
 }
 
-func validReplicatedRequestLedgerRead(request ReplicatedRequestLedgerReadRequest) bool {
-	return replicatedstate.ValidateRequestLedgerReadRequest(replicatedstate.RequestLedgerReadRequest{
-		Key: request.Key, ExpectedRangeIdentity: request.ExpectedRangeIdentity,
-		Kind: request.Kind, Ordinal: request.Ordinal, ContentRoot: request.ContentRoot,
-		MinimumApplied: request.MinimumApplied, MaxBytes: request.MaxBytes,
-	}) == nil
+func (request ReplicatedRequestLedgerReadRequest) valid() bool {
+	return replicatedstate.ValidateRequestLedgerReadRequest(replicatedstate.RequestLedgerReadRequest(request)) == nil
 }
 
-func validReplicatedMemberState(state ReplicatedMemberState) bool {
-	return validReplicatedFence(state.Fence, true) &&
+func (state *ReplicatedMemberState) valid() bool {
+	return state.Fence.valid() &&
 		state.Commit >= state.Applied && state.Applied >= state.CheckpointApplied
 }
 
-func replicatedCompletionTrailer(response *ReplicatedResponse) []byte {
+func (response *ReplicatedResponse) completionTrailer() []byte {
 	if response == nil || response.Kind != ReplicatedCompletion {
 		return nil
 	}
@@ -417,7 +315,7 @@ func replicatedCompletionTrailer(response *ReplicatedResponse) []byte {
 	return response.ReturnDocs
 }
 
-func assignReplicatedCompletionTrailer(response *ReplicatedResponse, trailer []byte) {
+func (response *ReplicatedResponse) assignCompletionTrailer(trailer []byte) {
 	if len(trailer) == 0 {
 		return
 	}
@@ -449,12 +347,12 @@ func validReplicatedResponseReturnDocs(resultCode uint32, raw []byte) bool {
 	return raftmodel.ValidateReturnDocsFrame(raw)
 }
 
-func validReplicatedResponse(response *ReplicatedResponse) bool {
+func (response *ReplicatedResponse) valid() bool {
 	if response == nil || response.HasState != (response.State != ReplicatedMemberState{}) ||
-		(response.HasState && !validReplicatedMemberState(response.State)) ||
+		(response.HasState && !response.State.valid()) ||
 		(response.IntentOwner != [replicatedIntentOwnerBytes]byte{} &&
-			!replicatedResponseCarriesIntentOwner(response)) ||
-		(response.LockHolderTag != 0 && !replicatedResponseCarriesLockHolder(response)) ||
+			!response.carriesIntentOwner()) ||
+		(response.LockHolderTag != 0 && !response.carriesLockHolder()) ||
 		len(response.Completion) > replicatedstate.MaxCompletionEnvelopeBytes ||
 		(len(response.MutationRefusal) != 0 && response.Kind != ReplicatedCompletion) ||
 		(len(response.ReturnDocs) != 0 && response.Kind != ReplicatedCompletion) ||
@@ -569,7 +467,7 @@ func validReplicatedResponse(response *ReplicatedResponse) bool {
 				response.RequestDigest == ([sha256.Size]byte{}) &&
 				response.Outcome == (raftserve.Outcome{}) && len(response.Completion) == 0 &&
 				response.ReadApplied != 0 && response.State.Applied >= response.ReadApplied &&
-				len(response.Value) == 0 && replicatedSemanticSQLResultValid(response.sqlResult)
+				len(response.Value) == 0 && response.sqlResult.validSemanticSQLResult()
 		}
 		return response.HasState && response.Refusal == ReplicatedRefusalNone &&
 			response.RequestDigest == ([sha256.Size]byte{}) &&

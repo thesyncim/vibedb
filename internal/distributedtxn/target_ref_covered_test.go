@@ -14,12 +14,12 @@ func TestTargetRefCoveredByAcceptsOnlyTheSameTargetMovedForward(t *testing.T) {
 		RoutingVersion: 10, AllocationGeneration: 5, OwnershipEpoch: 7,
 		AuthorityWitness: AuthorityWitness{0x11}, MutationDigest: Digest{0x22}, State: TargetStaged,
 	}
-	if !targetRefCoveredBy(recorded, recorded) {
+	if !recorded.coveredBy(recorded) {
 		t.Fatal("the recorded entry does not cover itself")
 	}
 	stepped := recorded
 	stepped.RoutingVersion, stepped.OwnershipEpoch, stepped.AuthorityWitness = 11, 8, AuthorityWitness{0x33}
-	if !targetRefCoveredBy(recorded, stepped) {
+	if !recorded.coveredBy(stepped) {
 		t.Fatal("the same target after an ownership step is not covered")
 	}
 	for name, mutate := range map[string]func(*TransactionTargetRef){
@@ -38,7 +38,7 @@ func TestTargetRefCoveredByAcceptsOnlyTheSameTargetMovedForward(t *testing.T) {
 	} {
 		want := recorded
 		mutate(&want)
-		if targetRefCoveredBy(recorded, want) {
+		if recorded.coveredBy(want) {
 			t.Fatalf("%s: the entry was accepted", name)
 		}
 	}

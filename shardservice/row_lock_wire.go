@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/rowlock"
 )
 
 // RowLockOwnerID uniquely identifies one transaction holding distributed row
@@ -24,56 +25,20 @@ const (
 	RowLockActionVerify
 )
 
-func (a RowLockAction) valid() bool {
-	return a >= RowLockActionAcquire && a <= RowLockActionVerify
-}
-
-// RowLockStrength identifies PostgreSQL row-level locking strength.
-type RowLockStrength uint8
+// RowLockStrength and RowLockWaitMode are the shared lock modes exposed to gateways.
+type RowLockStrength = rowlock.Strength
+type RowLockWaitMode = rowlock.WaitMode
 
 const (
-	RowLockStrengthNone RowLockStrength = iota
-	RowLockStrengthKeyShare
-	RowLockStrengthShare
-	RowLockStrengthNoKeyUpdate
-	RowLockStrengthUpdate
+	RowLockStrengthKeyShare    = rowlock.KeyShare
+	RowLockStrengthShare       = rowlock.Share
+	RowLockStrengthNoKeyUpdate = rowlock.NoKeyUpdate
+	RowLockStrengthUpdate      = rowlock.Update
+
+	RowLockWaitBlock      = rowlock.Block
+	RowLockWaitNoWait     = rowlock.NoWait
+	RowLockWaitSkipLocked = rowlock.SkipLocked
 )
-
-func (s RowLockStrength) valid() bool {
-	return s >= RowLockStrengthKeyShare && s <= RowLockStrengthUpdate
-}
-
-func (s RowLockStrength) isExclusive() bool {
-	return s == RowLockStrengthUpdate || s == RowLockStrengthNoKeyUpdate
-}
-
-// conflictsWith reports whether a lock of strength s held by one owner
-// blocks another owner from taking requested, per PostgreSQL's
-// "Conflicting Row-Level Locks" table.
-func (s RowLockStrength) conflictsWith(requested RowLockStrength) bool {
-	return rowLockConflictTable[s&7]&(1<<(requested&7)) != 0
-}
-
-// rowLockConflictTable[held] has bit m set when held conflicts with strength m.
-var rowLockConflictTable = [8]uint8{
-	RowLockStrengthKeyShare:    1 << RowLockStrengthUpdate,
-	RowLockStrengthShare:       1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
-	RowLockStrengthNoKeyUpdate: 1<<RowLockStrengthShare | 1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
-	RowLockStrengthUpdate:      1<<RowLockStrengthKeyShare | 1<<RowLockStrengthShare | 1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
-}
-
-// RowLockWaitMode controls conflict behavior during RowLockActionAcquire.
-type RowLockWaitMode uint8
-
-const (
-	RowLockWaitBlock RowLockWaitMode = iota
-	RowLockWaitNoWait
-	RowLockWaitSkipLocked
-)
-
-func (w RowLockWaitMode) valid() bool {
-	return w <= RowLockWaitSkipLocked
-}
 
 const (
 	// MaxReplicatedRowLockKeys bounds the number of keys in a single Op-18 RPC.
@@ -133,58 +98,50 @@ type ReplicatedRowLockResultValue struct {
 // Acquired reports whether request key index i was acquired (Acquire/SKIP LOCKED)
 // or verified held (Verify).
 func (v ReplicatedRowLockResultValue) Acquired(i int) bool {
-	if i < 0 || i >= int(v.KeyCount) {
-		return false
-	}
-	byteIdx := i >> 3
-	if byteIdx >= len(v.AcquiredBitmap) {
-		return false
-	}
-	return (v.AcquiredBitmap[byteIdx] & (1 << uint(i&7))) != 0
+	return rowlock.Acquired(v.AcquiredBitmap, int(v.KeyCount), i)
 }
 
-// ValidateReplicatedRowLockRequest validates req against the closed Op-18 grammar.
-func ValidateReplicatedRowLockRequest(req ReplicatedRowLockRequest) error {
-	if !req.Action.valid() || req.OwnerID == (RowLockOwnerID{}) {
-		return ErrRowLockInvalid
-	}
-	if len(req.Keys) > MaxReplicatedRowLockKeys {
-		return ErrRowLockInvalid
+func (req *ReplicatedRowLockRequest) validHeader(keys int) bool {
+	if req.OwnerID == (RowLockOwnerID{}) || keys > MaxReplicatedRowLockKeys {
+		return false
 	}
 	switch req.Action {
 	case RowLockActionAcquire:
-		if !req.Strength.valid() || !req.WaitMode.valid() || len(req.Keys) == 0 {
-			return ErrRowLockInvalid
-		}
+		return req.Strength.Valid() && req.WaitMode.Valid() && keys != 0
 	case RowLockActionRelease, RowLockActionRenew, RowLockActionVerify:
-		if req.Strength != RowLockStrengthNone || req.WaitMode != RowLockWaitBlock || req.WaitTimeoutMs != 0 {
-			return ErrRowLockInvalid
-		}
-		if req.Action == RowLockActionRenew && len(req.Keys) != 0 {
-			return ErrRowLockInvalid
-		}
+		return req.Strength == rowlock.None && req.WaitMode == RowLockWaitBlock &&
+			req.WaitTimeoutMs == 0 && (req.Action != RowLockActionRenew || keys == 0)
+	default:
+		return false
 	}
+}
+
+func validRowLockKey(rel replication.RelationID, size int) bool {
+	return rel != 0 && rel <= replication.MaxRelationID && size > 0 && size <= replication.MaxMutationKeyBytes
+}
+
+// validatedSize checks the Op-18 grammar and counts the bytes in one pass.
+// The key count and per-key limits bound the sum by MaxReplicatedRowLockRequestBytes.
+func (req *ReplicatedRowLockRequest) validatedSize() (int, error) {
+	if !req.validHeader(len(req.Keys)) {
+		return 0, ErrRowLockInvalid
+	}
+	size := rowLockRequestHeaderBytes
 	for i := range req.Keys {
-		k := req.Keys[i]
-		if k.Relation == 0 || k.Relation > replication.MaxRelationID ||
-			len(k.Key) == 0 || len(k.Key) > replication.MaxMutationKeyBytes {
-			return ErrRowLockInvalid
+		k := &req.Keys[i]
+		if !validRowLockKey(k.Relation, len(k.Key)) {
+			return 0, ErrRowLockInvalid
 		}
+		size += 4 + len(k.Key)
 	}
-	return nil
+	return size, nil
 }
 
 // AppendReplicatedRowLockRequest encodes req into dst in canonical binary form.
 func AppendReplicatedRowLockRequest(dst []byte, req ReplicatedRowLockRequest) ([]byte, error) {
-	if err := ValidateReplicatedRowLockRequest(req); err != nil {
+	size, err := req.validatedSize()
+	if err != nil {
 		return nil, err
-	}
-	size := rowLockRequestHeaderBytes
-	for i := range req.Keys {
-		size += 4 + len(req.Keys[i].Key)
-	}
-	if size > MaxReplicatedRowLockRequestBytes {
-		return nil, ErrRowLockInvalid
 	}
 	dst = slices.Grow(dst, size)
 	flags := uint8(0)
@@ -215,12 +172,18 @@ func AppendReplicatedRowLockRequest(dst []byte, req ReplicatedRowLockRequest) ([
 // OpenReplicatedRowLockRequest decodes and validates one canonical Op-18 payload.
 // Key byte slices alias src and are capacity-clamped.
 func OpenReplicatedRowLockRequest(src []byte) (ReplicatedRowLockRequest, error) {
-	return OpenReplicatedRowLockRequestInto(src, nil)
+	return openRowLockRequest(src, nil, true)
 }
 
 // OpenReplicatedRowLockRequestInto decodes src using keyBuf as optional backing
 // storage for Keys to avoid slice allocations on hot paths.
 func OpenReplicatedRowLockRequestInto(src []byte, keyBuf []ReplicatedRowLockKey) (ReplicatedRowLockRequest, error) {
+	return openRowLockRequest(src, keyBuf, true)
+}
+
+// Admission checks every key without allocating a slice of key descriptors.
+// Execution retains capacity-clamped views of the same bytes.
+func openRowLockRequest(src []byte, keyBuf []ReplicatedRowLockKey, keepKeys bool) (ReplicatedRowLockRequest, error) {
 	if len(src) < rowLockRequestHeaderBytes || len(src) > MaxReplicatedRowLockRequestBytes {
 		return ReplicatedRowLockRequest{}, ErrRowLockInvalid
 	}
@@ -242,52 +205,52 @@ func OpenReplicatedRowLockRequestInto(src []byte, keyBuf []ReplicatedRowLockKey)
 	req.LeaseTTLMs = binary.BigEndian.Uint32(src[37:41])
 	req.WaitTimeoutMs = binary.BigEndian.Uint32(src[41:45])
 	keyCount := int(binary.BigEndian.Uint16(src[45:47]))
-	if keyCount > MaxReplicatedRowLockKeys {
+	off := rowLockRequestHeaderBytes
+	if !req.validHeader(keyCount) || keyCount > (len(src)-off)/5 {
 		return ReplicatedRowLockRequest{}, ErrRowLockInvalid
 	}
-	off := rowLockRequestHeaderBytes
-	if keyCount > 0 {
+	if keepKeys && keyCount > 0 {
 		if cap(keyBuf) >= keyCount {
 			req.Keys = keyBuf[:keyCount]
 		} else {
 			req.Keys = make([]ReplicatedRowLockKey, keyCount)
 		}
-		for i := 0; i < keyCount; i++ {
-			if len(src)-off < 4 {
-				return ReplicatedRowLockRequest{}, ErrRowLockInvalid
-			}
-			rel := replication.RelationID(binary.BigEndian.Uint16(src[off : off+2]))
-			klen := int(binary.BigEndian.Uint16(src[off+2 : off+4]))
-			off += 4
-			if klen == 0 || klen > replication.MaxMutationKeyBytes || len(src)-off < klen {
-				return ReplicatedRowLockRequest{}, ErrRowLockInvalid
-			}
+	}
+	for i := range keyCount {
+		if len(src)-off < 4 {
+			return ReplicatedRowLockRequest{}, ErrRowLockInvalid
+		}
+		rel := replication.RelationID(binary.BigEndian.Uint16(src[off : off+2]))
+		klen := int(binary.BigEndian.Uint16(src[off+2 : off+4]))
+		off += 4
+		if !validRowLockKey(rel, klen) || len(src)-off < klen {
+			return ReplicatedRowLockRequest{}, ErrRowLockInvalid
+		}
+		if keepKeys {
 			req.Keys[i] = ReplicatedRowLockKey{
 				Relation: rel,
 				Key:      src[off : off+klen : off+klen],
 			}
-			off += klen
 		}
+		off += klen
 	}
 	if off != len(src) {
 		return ReplicatedRowLockRequest{}, ErrRowLockInvalid
 	}
-	if err := ValidateReplicatedRowLockRequest(req); err != nil {
-		return ReplicatedRowLockRequest{}, err
-	}
 	return req, nil
+}
+
+func validRowLockCounts(keys, acquired uint16, bitmapLen int) bool {
+	return keys <= MaxReplicatedRowLockKeys && acquired <= keys &&
+		(bitmapLen == 0 || bitmapLen == rowlock.BitmapBytes(int(keys)))
 }
 
 // AppendReplicatedRowLockResultValue encodes v into dst.
 func AppendReplicatedRowLockResultValue(dst []byte, v ReplicatedRowLockResultValue) ([]byte, error) {
-	if v.KeyCount > MaxReplicatedRowLockKeys || v.AcquiredCount > v.KeyCount {
-		return nil, ErrRowLockInvalid
-	}
-	wantBitmapLen := (int(v.KeyCount) + 7) / 8
-	if len(v.AcquiredBitmap) != 0 && len(v.AcquiredBitmap) != wantBitmapLen {
-		return nil, ErrRowLockInvalid
-	}
 	bitmapLen := len(v.AcquiredBitmap)
+	if !validRowLockCounts(v.KeyCount, v.AcquiredCount, bitmapLen) {
+		return nil, ErrRowLockInvalid
+	}
 	dst = slices.Grow(dst, rowLockResultHeaderBytes+bitmapLen)
 	flags := uint8(0)
 	if v.OwnerActive {
@@ -315,11 +278,7 @@ func OpenReplicatedRowLockResultValue(src []byte) (ReplicatedRowLockResultValue,
 	keyCount := binary.BigEndian.Uint16(src[9:11])
 	acquiredCount := binary.BigEndian.Uint16(src[11:13])
 	bitmapLen := int(binary.BigEndian.Uint16(src[13:15]))
-	if term == 0 || keyCount > MaxReplicatedRowLockKeys || acquiredCount > keyCount {
-		return ReplicatedRowLockResultValue{}, ErrRowLockInvalid
-	}
-	wantBitmapLen := (int(keyCount) + 7) / 8
-	if bitmapLen != 0 && bitmapLen != wantBitmapLen {
+	if term == 0 || !validRowLockCounts(keyCount, acquiredCount, bitmapLen) {
 		return ReplicatedRowLockResultValue{}, ErrRowLockInvalid
 	}
 	if len(src) != rowLockResultHeaderBytes+bitmapLen {

@@ -80,7 +80,7 @@ func (w resultWriter) release() {
 	resultWriterPool.Put(w.StreamWriter)
 }
 
-func appendResultRows(e *encbuf, rows *colwire.Rows, columns int) error {
+func (e *encbuf) resultRows(rows *colwire.Rows, columns int) error {
 	if rows.Len() == 0 {
 		e.b = append(e.b, emptyResult...)
 		return nil

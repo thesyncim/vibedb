@@ -53,14 +53,14 @@ func (r *ShardResponse) SQLDiagnostic() (SQLDiagnostic, bool) {
 }
 
 func newSQLDiagnosticResponse(diagnostic SQLDiagnostic) (*ShardResponse, bool) {
-	envelope, err := encodeSQLDiagnostic(diagnostic)
+	envelope, err := diagnostic.encode()
 	if err != nil {
 		return nil, false
 	}
 	return NewErrorResponse(ErrorMalformedRequest, envelope), true
 }
 
-func encodeSQLDiagnostic(diagnostic SQLDiagnostic) (string, error) {
+func (diagnostic SQLDiagnostic) encode() (string, error) {
 	if !validSQLState(diagnostic.Code) || diagnostic.Message == "" ||
 		len(diagnostic.Message) > maxSQLDiagnosticFieldBytes ||
 		len(diagnostic.Hint) > maxSQLDiagnosticFieldBytes ||
