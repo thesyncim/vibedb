@@ -489,14 +489,14 @@ func (p *Parser) validateTable() error {
 	for i := range p.tbl.Columns {
 		column := &p.tbl.Columns[i]
 		for j := 0; j < i; j++ {
-			if sameSpec(p.tbl.Columns[j].Path, column.Path) {
+			if p.tbl.Columns[j].Path.sameSpec(column.Path) {
 				return p.errfAt(column.Pos, "column %q is declared twice", column.Path.Spec())
 			}
 		}
 	}
 	for i, key := range p.tbl.PrimaryKey {
 		for j := 0; j < i; j++ {
-			if sameSpec(p.tbl.PrimaryKey[j], key) {
+			if p.tbl.PrimaryKey[j].sameSpec(key) {
 				return p.errfAt(p.tbl.PrimaryKeyPos, "PRIMARY KEY names %q twice", key.Spec())
 			}
 		}
@@ -506,7 +506,7 @@ func (p *Parser) validateTable() error {
 		// the author wrote rather than at the first document that violated it.
 		for j := range p.tbl.Columns {
 			column := &p.tbl.Columns[j]
-			if !sameSpec(column.Path, key) {
+			if !column.Path.sameSpec(key) {
 				continue
 			}
 			if column.explicitNull {
@@ -535,7 +535,7 @@ func (p *Parser) validateTable() error {
 		found := false
 		for j := range p.tbl.Columns {
 			column := &p.tbl.Columns[j]
-			if !sameSpec(column.Path, partCol) {
+			if !column.Path.sameSpec(partCol) {
 				continue
 			}
 			found = true

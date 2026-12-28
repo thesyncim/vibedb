@@ -3,8 +3,8 @@ package pgwire
 import (
 	"encoding/binary"
 	"math/bits"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -18,40 +18,10 @@ const (
 	copyExportMaxPoolCap = 1 << 20
 )
 
-type copyExportBuffer struct {
-	frame []byte
-	cell  []byte
-}
-
-var copyExportBufPool = sync.Pool{
-	New: func() any {
-		return &copyExportBuffer{
-			frame: make([]byte, 0, copyExportBufCap),
-			cell:  make([]byte, 0, 128),
-		}
-	},
-}
-
-func acquireCopyExportBuffer() *copyExportBuffer {
-	b := copyExportBufPool.Get().(*copyExportBuffer)
-	b.frame = b.frame[:0]
-	b.cell = b.cell[:0]
-	return b
-}
-
-func (b *copyExportBuffer) release() {
-	if cap(b.frame) > copyExportMaxPoolCap {
-		b.frame = make([]byte, 0, copyExportBufCap)
-	} else {
-		b.frame = b.frame[:0]
-	}
-	if cap(b.cell) > 16<<10 {
-		b.cell = make([]byte, 0, 128)
-	} else {
-		b.cell = b.cell[:0]
-	}
-	copyExportBufPool.Put(b)
-}
+var (
+	copyExportFrames = memlife.NewBytePool(copyExportBufCap, copyExportMaxPoolCap)
+	copyExportCells  = memlife.NewBytePool(128, 16<<10)
+)
 
 func beginCopyDataFrame(buf []byte) []byte {
 	return append(buf[:0], msgCopyData, 0, 0, 0, 0)

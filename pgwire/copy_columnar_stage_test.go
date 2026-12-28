@@ -489,3 +489,21 @@ func BenchmarkCopyColumnarStage4096(b *testing.B) {
 		})
 	}
 }
+
+func TestCopyColumnarPoolClearsReferencesAndBoundsBuffers(t *testing.T) {
+	p, err := acquireCopyColumnarStage([]CopyStageColumnSpec{CopyStageColText()}, CopyStageOptions{NullStr: "missing", NullSet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := p.stage
+	st.pending = make([]byte, 256<<10+1)
+	st.fieldScratch = make([]byte, 64<<10+1)
+	p.bulkCols[0].Data = []byte("row data")
+	if !p.resetForPool() || st.opts != (CopyStageOptions{}) || p.bulkCols[0].Data != nil || st.pending != nil || st.fieldScratch != nil {
+		t.Fatal("retained caller data or oversized scratch")
+	}
+	st.slabs[0].Data = make([]byte, 1<<20+1)
+	if p.resetForPool() {
+		t.Fatal("oversized column slab was retained")
+	}
+}

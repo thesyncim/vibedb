@@ -96,17 +96,7 @@ func getLowerBytemap[V any](t *bytemap.Table[V], s string) (V, bool) {
 		return zero, false
 	}
 	var stack [64]byte
-	if len(s) <= len(stack) {
-		for i := range len(s) {
-			c := s[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			stack[i] = c
-		}
-		return t.Get(stack[:len(s)])
-	}
-	return t.GetString(strings.ToLower(s))
+	return t.Get(appendASCIILower(stack[:0], s))
 }
 
 // lookupParameterFast resolves name case-insensitively against parameters in

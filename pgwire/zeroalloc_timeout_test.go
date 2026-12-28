@@ -75,11 +75,13 @@ func TestDrainDirectPendingErrorDrainsRemainingPooledWorkers(t *testing.T) {
 	p2.doneCh <- struct{}{}
 
 	s := &session{
-		w:          newWriter(&bytes.Buffer{}, 4096),
-		directPool: make(chan *directPooledSession, 2),
-		directPending: []pendingDirectExec{
-			{kind: pendingDirectExecResult, pooled: p1, text: "INSERT 1"},
-			{kind: pendingDirectExecResult, pooled: p2, text: "INSERT 2"},
+		w: newWriter(&bytes.Buffer{}, 4096),
+		sessionPipeline: sessionPipeline{
+			directPool: make(chan *directPooledSession, 2),
+			directPending: []pendingDirectExec{
+				{kind: pendingDirectExecResult, pooled: p1, text: "INSERT 1"},
+				{kind: pendingDirectExecResult, pooled: p2, text: "INSERT 2"},
+			},
 		},
 	}
 	_ = s.drainDirectPending()

@@ -291,6 +291,10 @@ func (q *transitionQueryParser) operand(allowAggregate, tracked bool) {
 	if q.err != nil {
 		return
 	}
+	var op string
+	if allowAggregate {
+		op = q.tok.triggerAggregate()
+	}
 	switch {
 	case q.tok.kind == tokString, q.tok.kind == tokInt, q.tok.kind == tokFloat, q.tok.kind == tokPlus, q.tok.kind == tokMinus, q.tok.isKeyword("TRUE"), q.tok.isKeyword("FALSE"):
 		q.literal()
@@ -299,11 +303,11 @@ func (q *transitionQueryParser) operand(allowAggregate, tracked bool) {
 		q.sql.WriteString("NULL")
 		q.advance()
 		return
-	case allowAggregate && (q.tok.isKeyword("COUNT") || q.tok.isKeyword("SUM") || q.tok.isKeyword("AVG") || q.tok.isKeyword("MIN") || q.tok.isKeyword("MAX")):
+	case op != "":
 		if next, err := q.lexer.peek(); err == nil && next.kind == tokLParen {
 			q.aggregate = true
-			count := q.tok.isKeyword("COUNT")
-			q.sql.WriteString(strings.ToUpper(q.tok.lit))
+			count := op == "COUNT"
+			q.sql.WriteString(op)
 			q.advance()
 			q.punct(tokLParen, "(")
 			if count && q.tok.kind == tokStar {
@@ -358,11 +362,12 @@ func (q *transitionQueryParser) predicate(having bool, depth int) {
 				q.operand(having, having)
 			}
 		}
-		if !q.tok.isKeyword("AND") && !q.tok.isKeyword("OR") {
+		op := q.tok.keyword("AND", "OR")
+		if op == "" {
 			return
 		}
 		q.sql.WriteByte(' ')
-		q.sql.WriteString(strings.ToUpper(q.tok.lit))
+		q.sql.WriteString(op)
 		q.sql.WriteByte(' ')
 		q.advance()
 	}

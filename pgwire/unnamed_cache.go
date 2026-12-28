@@ -90,8 +90,8 @@ func (s *session) unparkStatementWire(query string, types []byte) bool {
 // replaceUnnamed parks the unnamed statement, if there is one, and puts stmt,
 // which may be nil, in its place.
 func (s *session) replaceUnnamed(stmt *prepared) {
-	old := s.unnamedStmt
-	s.unnamedStmt = stmt
+	old := s.statements.unnamed
+	s.statements.unnamed = stmt
 	if old == nil {
 		return
 	}
@@ -119,7 +119,7 @@ func (s *session) dropParked() bool {
 // prepares an unnamed statement that the session still has. That statement is
 // then the unnamed one.
 func (s *session) parseAgain(data []byte) int {
-	if s.unnamedStmt == nil && len(s.parked) == 0 {
+	if s.statements.unnamed == nil && len(s.parked) == 0 {
 		return 0
 	}
 	if len(data) < 5 || s.rate != nil || len(s.directPending) != 0 || s.failed ||
@@ -143,7 +143,7 @@ func (s *session) parseAgain(data []byte) int {
 	if len(types) < 2 || len(types) != 2+4*int(binary.BigEndian.Uint16(types)) {
 		return 0
 	}
-	if old := s.unnamedStmt; old != nil && wireParamTypesEqual(old.paramOIDs, types) && old.reusableFor(s, query) {
+	if old := s.statements.unnamed; old != nil && wireParamTypesEqual(old.paramOIDs, types) && old.reusableFor(s, query) {
 		s.closePortalsOf(old)
 		return 1 + size
 	}

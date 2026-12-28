@@ -72,13 +72,15 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 	}
 	s.w.copyResponse(msgCopyOutResponse, cmd.wireFormat(), len(colNames))
 
-	exp := acquireCopyExportBuffer()
-	buf := beginCopyDataFrame(exp.frame)
-	cellScratch := exp.cell
+	frame, cell := copyExportFrames.Get(0), copyExportCells.Get(0)
+	buf := beginCopyDataFrame(*frame)
+	cellScratch := *cell
 	defer func() {
-		exp.frame, exp.cell = buf, cellScratch
-		exp.release()
+		*frame, *cell = buf, cellScratch
+		copyExportFrames.Put(frame)
+		copyExportCells.Put(cell)
 	}()
+
 	safe := cmd.exportSafeOptions()
 
 	if cmd.format == copyFormatBinary {

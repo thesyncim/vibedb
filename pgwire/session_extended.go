@@ -203,7 +203,7 @@ func (s *session) execute(p *portal, limit int32) error {
 		if stmt.deallocateAll {
 			s.deallocateAllStatements(stmt)
 		} else {
-			target, ok := s.getStmt(stmt.deallocateName)
+			target, ok := s.statements.get(stmt.deallocateName)
 			if !ok {
 				return newError(sqlstateInvalidStatementName,
 					fmt.Sprintf("prepared statement %q does not exist", stmt.deallocateName))
@@ -212,7 +212,7 @@ func (s *session) execute(p *portal, limit int32) error {
 				s.closePortalsOf(target)
 			}
 			target.release()
-			s.deleteStmt(stmt.deallocateName)
+			s.statements.delete(stmt.deallocateName)
 			s.statementBytes -= target.retainedBytes
 			s.statementBindBytes -= target.bindBytes
 			_ = s.syncConnMem()
@@ -607,14 +607,14 @@ func (s *session) startRuntime(p *portal) error {
 }
 
 func (s *session) invalidateRuntimePortals(current *portal) {
-	if p := s.unnamedPortal; p != nil && p != current && p.state == portalActiveRuntime {
+	if p := s.portals.unnamed; p != nil && p != current && p.state == portalActiveRuntime {
 		_ = p.runtime.Close()
 		p.state = portalInvalidated
 	}
-	if len(s.portals) == 0 {
+	if s.portals.namedLen() == 0 {
 		return
 	}
-	for _, candidate := range s.portals {
+	for _, candidate := range s.portals.eachNamed {
 		if candidate == current || candidate.state != portalActiveRuntime {
 			continue
 		}
@@ -628,18 +628,18 @@ func (s *session) invalidateRuntimePortals(current *portal) {
 // portal and its copied arguments, result formats, snapshot, and cursor do not.
 func (s *session) closeRuntimePortals() {
 	changed := false
-	if p := s.unnamedPortal; p != nil && p.stmt != nil && p.stmt.runtime != nil {
-		s.unnamedPortal = nil
+	if p := s.portals.unnamed; p != nil && p.stmt != nil && p.stmt.runtime != nil {
+		s.portals.unnamed = nil
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
 		changed = true
 	}
-	if len(s.portals) != 0 {
-		for name, candidate := range s.portals {
+	if s.portals.namedLen() != 0 {
+		for name, candidate := range s.portals.eachNamed {
 			if candidate.stmt == nil || candidate.stmt.runtime == nil {
 				continue
 			}
-			delete(s.portals, name)
+			s.portals.deleteNamed(name)
 			s.portalBytes -= candidate.retainedBytes
 			s.recyclePortal(candidate)
 			changed = true
@@ -659,32 +659,34 @@ func invalidatedPortalError() *pgError {
 			"the statement without a row limit")
 }
 
+func (s *session) releaseStatements() {
+	if st := s.statements.unnamed; st != nil {
+		st.release()
+		s.statements.unnamed = nil
+	}
+	for _, st := range s.statements.eachNamed {
+		st.release()
+	}
+	s.statements.resetNamed()
+}
+
 func (s *session) deallocateAllStatements(running *prepared) {
-	if p := s.unnamedPortal; p != nil && p.stmt != running {
-		s.unnamedPortal = nil
+	if p := s.portals.unnamed; p != nil && p.stmt != running {
+		s.portals.unnamed = nil
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
 	}
-	if len(s.portals) != 0 {
-		for name, p := range s.portals {
+	if s.portals.namedLen() != 0 {
+		for name, p := range s.portals.eachNamed {
 			if p.stmt == running {
 				continue
 			}
-			delete(s.portals, name)
+			s.portals.deleteNamed(name)
 			s.portalBytes -= p.retainedBytes
 			s.recyclePortal(p)
 		}
 	}
-	if st := s.unnamedStmt; st != nil {
-		st.release()
-		s.unnamedStmt = nil
-	}
-	if len(s.statements) != 0 {
-		for name, st := range s.statements {
-			st.release()
-			delete(s.statements, name)
-		}
-	}
+	s.releaseStatements()
 	s.dropParked()
 	s.statementBytes = 0
 	s.statementBindBytes = 0
@@ -692,27 +694,16 @@ func (s *session) deallocateAllStatements(running *prepared) {
 }
 
 func (s *session) discardAll() {
-	if p := s.unnamedPortal; p != nil {
-		s.unnamedPortal = nil
+	if p := s.portals.unnamed; p != nil {
+		s.portals.unnamed = nil
 		s.recyclePortal(p)
 	}
-	if len(s.portals) != 0 {
-		for name, p := range s.portals {
-			delete(s.portals, name)
-			s.recyclePortal(p)
-		}
+	for _, p := range s.portals.eachNamed {
+		s.recyclePortal(p)
 	}
+	s.portals.resetNamed()
 	s.portalBytes = 0
-	if st := s.unnamedStmt; st != nil {
-		st.release()
-		s.unnamedStmt = nil
-	}
-	if len(s.statements) != 0 {
-		for name, st := range s.statements {
-			st.release()
-			delete(s.statements, name)
-		}
-	}
+	s.releaseStatements()
 	s.dropParked()
 	s.clearSimpleCache()
 	s.statementBytes = 0

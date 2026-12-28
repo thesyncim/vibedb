@@ -63,12 +63,12 @@ func TestDirectWritesMatchExecutor(t *testing.T) {
 			reply := map[string][]byte{}
 			direct := 0
 			for _, table := range []string{"wa", "wb"} {
-				delete(s.statements, "st")
+				s.statements.delete("st")
 				runSessionBytes(t, s, conn, appendPGMsg(appendPGMsg(nil, msgParse, []byte("st\x00"+strings.ReplaceAll(test.query, "%T", table)+"\x00\x00\x00")), msgSync, nil))
 				if table == "wb" {
 					for _, params := range test.params {
 						reply[table] = append(reply[table], runSessionBytes(t, s, conn, bindFrames("p", nil, params...))...)
-						delete(s.portals, "p")
+						s.portals.delete("p")
 					}
 					continue
 				}

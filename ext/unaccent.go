@@ -218,7 +218,7 @@ func evalBatchUnaccent(rows int, inputs []BatchColumn, out *BatchOutput) error {
 }
 
 func registerUnaccent() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "unaccent",
 		Version:     "1.1",
 		Comment:     "text search dictionary that removes accents",

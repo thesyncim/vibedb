@@ -135,6 +135,7 @@ func ValidateTriggerPredicate(predicate string) ([]string, error) {
 }
 
 type triggerParser struct {
+	names           identifierBuffer
 	bound           bool
 	paired, usesOld bool
 	oldColumns      []bool
@@ -213,7 +214,7 @@ func (p *triggerParser) readField(parameter bool) {
 	}
 	name := p.tok.lit
 	if !p.tok.quoted {
-		name = strings.ToLower(name)
+		name = p.names.lower(name)
 	}
 	p.columns = append(p.columns, name)
 	if p.paired {

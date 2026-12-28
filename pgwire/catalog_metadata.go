@@ -786,7 +786,7 @@ func (r *catalogMetadataRegistry) applyAlterSequenceLocked(as *sqlast.AlterSeque
 	seq := &r.seqs[idx]
 	opts := as.Options
 	if opts.HasDataType {
-		seq.DataType = strings.ToLower(opts.DataType)
+		seq.DataType = catalogSequenceType(opts.DataType)
 		typeMin, typeMax := catalogSequenceTypeBounds(seq.DataType)
 		if !opts.HasMinValue && seq.MinValue < typeMin {
 			seq.MinValue = typeMin
@@ -848,6 +848,13 @@ func (r *catalogMetadataRegistry) applyAlterSequenceLocked(as *sqlast.AlterSeque
 	}
 }
 
+func catalogSequenceType(name string) string {
+	if typ := matchLower(name, "smallint", "integer", "bigint"); typ != "" {
+		return typ
+	}
+	return asciiLowerIfUpper(name)
+}
+
 func catalogSequenceTypeBounds(dataType string) (int64, int64) {
 	switch {
 	case eqFoldASCIIUpper(dataType, "SMALLINT"):
@@ -877,9 +884,9 @@ func buildCatalogSequenceMeta(
 	ownerTable string,
 	ownerColumn string,
 ) catalogSequenceMeta {
-	dt := strings.ToLower(defaultDataType)
+	dt := catalogSequenceType(defaultDataType)
 	if opts.HasDataType {
-		dt = strings.ToLower(opts.DataType)
+		dt = catalogSequenceType(opts.DataType)
 	}
 	typeMin, typeMax := catalogSequenceTypeBounds(dt)
 

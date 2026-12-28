@@ -18,9 +18,10 @@ func TestSQLFuncRegistryRCUZeroAllocsAndStress(t *testing.T) {
 	}
 	t.Run("lookup_exact_warm", func(t *testing.T) {
 		allocs := testing.AllocsPerRun(100, func() {
-			fn, ok := reg.Lookup("add_3", 2)
-			if !ok || fn == nil {
-				t.Fatal("missing add_3")
+			for _, name := range [...]string{"add_3", "AdD_3", ` "PuBlIc" . "ADD_3" `} {
+				if fn, ok := reg.Lookup(name, 2); !ok || fn == nil {
+					t.Fatalf("missing %s", name)
+				}
 			}
 		})
 		if allocs != 0 {

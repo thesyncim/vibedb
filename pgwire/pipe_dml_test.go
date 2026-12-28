@@ -105,7 +105,7 @@ func (spyIdleSession) Close() error { return nil }
 func newSpyPipeSession(t *testing.T, spy *spyBatchDMLStmt) (*session, *x5CountingConn) {
 	t.Helper()
 	conn := &x5CountingConn{}
-	s := newSession(nil, conn)
+	s := (*Server)(nil).newSession(conn)
 	s.sql = spyIdleSession{}
 	s.w.beforeWrite = nil
 	st := &prepared{
@@ -115,7 +115,7 @@ func newSpyPipeSession(t *testing.T, spy *spyBatchDMLStmt) (*session, *x5Countin
 		paramKinds: []sqldriver.ParamKind{sqldriver.ParamScalar},
 		paramTypes: []sqldriver.ParamType{sqldriver.ParamTypeUnspecified},
 	}
-	s.setStmt("upd", st)
+	s.statements.set("upd", st)
 	s.binaryStmts = []*prepared{st}
 	return s, conn
 }
@@ -233,7 +233,7 @@ func TestPipeDMLBatchPGv3ExactAndFailClosed(t *testing.T) {
 		spy1 := &spyBatchDMLStmt{kind: sqlast.KindUpdate, handled: true}
 		spy2 := &spyBatchDMLStmt{kind: sqlast.KindDelete, handled: true}
 		s, conn := newSpyPipeSession(t, spy1)
-		s.setStmt("del", &prepared{
+		s.statements.set("del", &prepared{
 			sql:        "DELETE FROM items WHERE id = $1",
 			runtime:    spy2,
 			wireParams: 1,
@@ -526,24 +526,21 @@ func TestPipeDMLRowDescParserPool(t *testing.T) {
 	}
 	defer sqlSess.Close()
 	s := &session{
-		server:       srv,
-		sql:          sqlSess,
-		typedResults: true,
+		server:          srv,
+		sql:             sqlSess,
+		sessionSettings: sessionSettings{typedResults: true},
 	}
 	p, err := s.prepare("", `SELECT id, val FROM items WHERE id = $1`, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.release()
-	if s.rowDescParser != nil {
-		t.Fatal("expected s.rowDescParser to remain nil when pooled")
-	}
 	if len(p.cols) != 2 || p.cols[0].tableOID == 0 || p.cols[0].attrNum != 1 {
 		t.Fatalf("unexpected enriched metadata: %+v", p.cols)
 	}
 	s.inferColumnParamOIDs(p, `SELECT id, val FROM items WHERE id = $1`)
-	if s.rowDescParser != nil {
-		t.Fatal("expected s.rowDescParser to remain nil after inferColumnParamOIDs")
+	if len(p.colParamOIDs) != 1 || p.colParamOIDs[0] == 0 {
+		t.Fatalf("unexpected inferred parameter types: %v", p.colParamOIDs)
 	}
 }
 
@@ -556,7 +553,7 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sqlSess.Close()
-	s := newSession(srv, &x5CountingConn{})
+	s := srv.newSession(&x5CountingConn{})
 	s.sql = sqlSess
 	s.typedResults = true
 	s.w.beforeWrite = nil
@@ -566,12 +563,12 @@ func TestReactorInlineRange64AndMutatedCountAll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.setStmt("rng", rngStmt)
+	s.statements.set("rng", rngStmt)
 	cntStmt, err := s.prepare("cnt", `SELECT COUNT(*) FROM items`, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.setStmt("cnt", cntStmt)
+	s.statements.set("cnt", cntStmt)
 
 	// Prime VRS1 caches.
 	rngWire := buildFusedBES("rng", nil, [][]byte{[]byte("10"), []byte("73")}, nil)

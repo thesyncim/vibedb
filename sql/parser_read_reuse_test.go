@@ -47,14 +47,16 @@ func TestParserReadPreparationRetainedBytesCountsGrowth(t *testing.T) {
 func TestParserReadPreparationCountsEveryDirectSliceCapacity(t *testing.T) {
 	// Inventory the struct independently of the accountant's field list, so
 	// future retained slice fields cannot silently disappear from the charge.
-	typ := reflect.TypeFor[Parser]()
-	for field := 0; field < typ.NumField(); field++ {
-		if typ.Field(field).Type.Kind() != reflect.Slice {
+	for _, field := range reflect.VisibleFields(reflect.TypeFor[Parser]()) {
+		if field.Type.Kind() != reflect.Slice {
 			continue
 		}
-		t.Run(typ.Field(field).Name, func(t *testing.T) {
-			var parser Parser
-			v := reflect.ValueOf(&parser).Elem().Field(field)
+		var parser Parser
+		v, err := reflect.ValueOf(&parser).Elem().FieldByIndexErr(field.Index)
+		if err != nil { // An optional state is absent from a direct read.
+			continue
+		}
+		t.Run(field.Name, func(t *testing.T) {
 			owned := reflect.MakeSlice(v.Type(), 0, 3)
 			reflect.NewAt(v.Type(), unsafe.Pointer(v.UnsafeAddr())).Elem().Set(owned)
 			got, ok := parser.ReadPreparationRetainedBytes()
@@ -137,5 +139,37 @@ func TestSessionReadScalarBudget(t *testing.T) {
 	p.SetCancellationCheck(func() error { return nil })
 	if _, ok := p.SessionReadRetainedBytes(); ok {
 		t.Fatal("retained cancellation callback")
+	}
+}
+
+func TestParserResetForReuseZeroAlloc(t *testing.T) {
+	var p Parser
+	var stmt SelectStmt
+	const budget = 256 << 10
+	query := "SELECT ID, name FROM docs WHERE id = ?"
+	p.SetCancellationCheck(func() error { return nil })
+	p.funcResolver = func(string) bool { return false }
+	if err := p.Parse(&stmt, query); err != nil {
+		t.Fatal(err)
+	}
+	p.cteNameScratch = []string{"borrowed"}
+	p.cteNameScratch = p.cteNameScratch[:0]
+	if !p.ResetForReuse(budget) || p.start == nil {
+		t.Fatal("discarded ordinary parser storage")
+	}
+	if p.lx.src != "" || p.out != nil || p.cancel != nil || p.lx.cancel != nil || p.funcResolver != nil ||
+		p.cteNameScratch[:1][0] != "" || !reflect.ValueOf(p.start.columns).IsZero() {
+		t.Fatal("parser retained caller data or pointers in unused scratch")
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		if err := p.Parse(&stmt, query); err != nil || !p.ResetForReuse(budget) {
+			t.Fatalf("warm parser reuse failed: %v", err)
+		}
+	}); n != 0 {
+		t.Fatalf("warm parse and reset allocated %v times", n)
+	}
+	p.tmp = make([]byte, 0, budget)
+	if p.ResetForReuse(budget) || !reflect.ValueOf(p).IsZero() {
+		t.Fatal("oversized parser storage survived release")
 	}
 }

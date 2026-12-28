@@ -1,10 +1,6 @@
 package sql
 
-import (
-	"strings"
-
-	"github.com/thesyncim/vibejson/x/byteview"
-)
+import "strings"
 
 // FunctionParam describes one formal argument of CREATE FUNCTION.
 type FunctionParam struct {
@@ -79,18 +75,6 @@ func (p *Parser) resolveScalarFuncName(tok token) (string, bool) {
 		return "", false
 	}
 	return p.internLowerASCII(tok.text), true
-}
-
-func (p *Parser) internLowerASCII(s string) string {
-	dst := p.text.allocDirty(len(s))
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		dst[i] = c
-	}
-	return byteview.String(dst)
 }
 
 func (p *Parser) scalarStarts(tok token) bool {
@@ -235,7 +219,8 @@ func extScalarFuncName(s string) (string, bool) {
 }
 
 func normalizeFunctionSQLType(raw string) (string, bool) {
-	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	var buf [maxTypeNameLen]byte
+	switch string(foldASCII(&buf, strings.TrimSpace(raw))) {
 	case "BIGINT", "INT8":
 		return "BIGINT", true
 	case "INT", "INTEGER", "INT4", "SMALLINT", "INT2":
@@ -506,7 +491,7 @@ func (p *Parser) parseCreateFunction(orReplace bool) error {
 			if p.tok.kind != tokIdent && p.tok.kind != tokString {
 				return p.errHere("expected language name after LANGUAGE")
 			}
-			lang := strings.ToLower(p.internToken(p.tok))
+			lang := p.internLowerToken(p.tok)
 			langPos := p.tok.pos
 			p.advance()
 			if p.createFunc.ReturnType == "TRIGGER" && lang != "plpgsql" {
@@ -841,15 +826,15 @@ func (p *Parser) parseSetConfigValue() error {
 }
 
 func (p *Parser) parseConfigNamespaceParam() (string, error) {
-	ns := strings.ToLower(p.internToken(p.tok))
+	ns := p.internLowerToken(p.tok)
 	p.advance() // ns
 	p.advance() // '.'
 	if p.tok.kind != tokIdent {
 		return "", p.errfHere("expected parameter name after '%s.'", ns)
 	}
-	param := strings.ToLower(p.internToken(p.tok))
+	param := p.internLowerToken(p.tok)
 	p.advance()
-	return ns + "." + param, nil
+	return p.qualifiedName(ns, param, false), nil
 }
 
 func (p *Parser) parseSetHNSWConfig(setPos int, local bool) error {

@@ -794,8 +794,8 @@ func BenchmarkNotifyHubPublish(b *testing.B) {
 	sessions := make([]*session, subscribers)
 	for i := range sessions {
 		s := &session{
-			pid:         int32(i + 1),
-			notifyQueue: make([]notification, 0, maxSessionNotifyQueue),
+			pid:                  int32(i + 1),
+			sessionNotifications: sessionNotifications{notifyQueue: make([]notification, 0, maxSessionNotifyQueue)},
 		}
 		hub.subscribe(s, "events")
 		sessions[i] = s
@@ -877,8 +877,8 @@ func BenchmarkNotifyHubPublishManyChannels(b *testing.B) {
 	const numChannels = 64
 	channels := make([]string, numChannels)
 	s := &session{
-		pid:         1,
-		notifyQueue: make([]notification, 0, maxSessionNotifyQueue),
+		pid:                  1,
+		sessionNotifications: sessionNotifications{notifyQueue: make([]notification, 0, maxSessionNotifyQueue)},
 	}
 	for i := range numChannels {
 		ch := fmt.Sprintf("channel_%03d", i)
@@ -912,9 +912,9 @@ func TestNotifyBytesBufferOverwriteNoAliasing(t *testing.T) {
 	hub := newNotifyHub()
 	srv := &Server{notifyHub: hub}
 	listener := &session{
-		server:      srv,
-		pid:         2,
-		notifyQueue: make([]notification, 0, 8),
+		server:               srv,
+		pid:                  2,
+		sessionNotifications: sessionNotifications{notifyQueue: make([]notification, 0, 8)},
 	}
 	hub.subscribe(listener, "chan_a")
 

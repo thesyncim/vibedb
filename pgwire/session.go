@@ -6,16 +6,11 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
-	"github.com/thesyncim/vibedb/internal/settings"
 	"github.com/thesyncim/vibedb/query"
-	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -33,287 +28,16 @@ import (
 // and both take the same exit. There is no attempt to write an error to a
 // connection that just failed to be read.
 
-// A session is one client connection.
-type session struct {
-	server *Server
-	conn   net.Conn
-	// baseContext carries the immutable accepted-socket token and its dynamic
-	// continuation provider. It is captured after pgwire admission and reused
-	// for every backend operation, including an idle session's next query.
-	baseContext context.Context
-	// clockCtx is baseContext with the current statement's SQL clock
-	// (sql_clock.go); baseContext points at it once the session is built.
-	clockCtx query.ClockContext
-	clock    sessionClock
-	r        *reader
-	w        *writer
-	// readFailed is set when reading from the client failed, so there is
-	// nobody to send an error to. endErr is what ended a reactor session.
-	readFailed bool
-	endErr     error
-
-	// pid and secret are the backend key a cancel request names this session
-	// by. See session.cancel.
-	pid    int32
-	secret int32
-
-	user     string
-	database string
-	// params are the run-time settings in effect. It is keyed by the canonical
-	// parameter spelling, never by whatever case the client used.
-	params *bytemap.BytesTable
-	// resetValues holds, per parameter, the value RESET restores when it is
-	// not the built-in one: from the startup packet or a catalog default.
-	// paramSources records each such value's source. Both stay nil for a
-	// session with neither.
-	resetValues *bytemap.BytesTable
-	// roleAdmitted marks a session counted against its role's CONNECTION
-	// LIMIT. It is written and read under the server's registry lock.
-	roleAdmitted bool
-	paramSources *bytemap.Table[settings.Source]
-	// appName caches params["application_name"] for activity updates.
-	appName string
-
-	// sql is the shared typed SQL runtime used by both database/sql and this
-	// protocol adapter.
-	sql         BackendSession
-	queryCancel query.CancelFlag
-	// cancelCheck is the session-bound method value passed through protocol-side
-	// scanners and the SQL runtime. Binding it once avoids rebuilding an escaping
-	// closure for every Parse or Query; a nil callback remains the standalone
-	// command helpers' no-check hot path.
-	cancelCheck func() error
-	// cancelMu makes the active-command boundary atomic with delivery of an
-	// out-of-band CancelRequest. Without it, a request received while this
-	// backend was idle could leave queryCancel armed and cancel the next
-	// statement instead. The mutex is touched once at command entry/exit and
-	// once per CancelRequest, never at an executor checkpoint or row.
-	cancelMu          sync.Mutex
-	cancelActive      bool
-	cancelShutdown    bool
-	cancelBackend     func()
-	directCancel      context.CancelFunc
-	directCtx         context.Context
-	statementTimeout  time.Duration
-	lockTimeout       time.Duration
-	statementDeadline time.Time
-	statementTimer    *time.Timer
-	statementTimerFn  func()
-	statementTimedOut bool
-	// transactionTimeout caches transaction_timeout. txDeadline is when the
-	// current transaction, explicit or implicit, must end; zero outside a
-	// transaction or with no timeout. timerIsTx marks the armed statement
-	// timer as the transaction deadline, and txTimedOut records that it fired.
-	// txTimedOut is guarded by cancelMu and survives endCancelable: the
-	// message loop turns it into the FATAL.
-	transactionTimeout time.Duration
-	// txWriteKeys and txWriteBytes cache the per-transaction write limits
-	// handed to the backend.
-	txWriteKeys  int64
-	txWriteBytes int64
-	// rate is the role's shared bucket pair while either rate limit is set,
-	// and nil otherwise; see rate_limit.go.
-	// tempFileLimit caches temp_file_limit in bytes, -1 for unlimited.
-	tempFileLimit int64
-	// resultRows and resultBytes cache vibedb.max_result_rows and
-	// vibedb.max_result_bytes, 0 for unlimited.
-	resultRows, resultBytes int64
-	rate                    *roleRate
-	stmtRate                int64
-	byteRate                int64
-	rateMark                int64
-	txDeadline              time.Time
-	timerIsTx               bool
-	txTimedOut              bool
-	txTimeoutReported       bool
-	// Activity telemetry read concurrently by pg_stat_activity under cancelMu.
-	startedAt       time.Time
-	clientAddr      string
-	activityAppName string
-	activityState   string
-	activityQuery   string
-
-	// idleSessionTimeout and idleInTxTimeout cache idle_session_timeout and
-	// idle_in_transaction_session_timeout so the message loop never parses a
-	// setting per message.
-	idleSessionTimeout time.Duration
-	idleInTxTimeout    time.Duration
-
-	// implicitExtended records the transaction opened for an extended-query
-	// batch. An explicit BEGIN leaves it false and therefore survives Sync.
-	implicitExtended bool
-	// DDL and statements that require autocommit must execute alone
-	// between Sync points.
-	extendedStandalone bool
-	extendedSQL        bool
-	// Session parameter changes are not transactionally undoable yet. They
-	// therefore require their own Sync-delimited batch instead of pretending
-	// to roll back with a later stored-row error.
-	extendedSessionChange bool
-
-	unnamedStmt        *prepared
-	unnamedPortal      *portal
-	statements         map[string]*prepared
-	portals            map[string]*portal
-	readDeadlineArmed  bool
-	writeDeadlineArmed bool
-	readDeadlineSetAt  time.Time
-	readDeadlineDur    time.Duration
-	writeDeadlineSetAt time.Time
-	writeDeadlineDur   time.Duration
-	// Simple queries execute synchronously and never suspend a portal.
-	// Allocate scratch only on first use and release all references after
-	// each statement, including failures.
-	simplePortal *portal
-	// sparePortal caches one closed extended-protocol portal across Sync and
-	// Close('P') so steady-state Bind/Execute/Sync loops avoid reallocating the
-	// portal struct and its argument stores.
-	sparePortal  *portal
-	fusedFlusher fusedBESFlusher
-
-	// simpleCache reuses lowered preparations across identical simple-query
-	// texts; see simple_cache.go. It shares the prepared-input byte budget
-	// with the named tables and dies with the session.
-	simpleCache *bytemap.Table[*prepared]
-	simpleOrder []*prepared
-	// parked are the unnamed statements that the session may take back, the
-	// one parked longest ago first; see unnamed_cache.go.
-	parked []*prepared
-	shape  simpleShape
-	// statementBytes and portalBytes account input retained by the two object
-	// tables. statementBytes includes statement/query names, parameter OIDs,
-	// numbered-parameter metadata, and a conservative parser/AST/lowered-plan
-	// shape charge, not merely SQL text. Per-message bounds alone are not
-	// enough: one session may hold many named statements and portals
-	// concurrently.
-	statementBytes int
-	// statementBindBytes accounts the high-water literal storage prepared
-	// statement compilers may retain after binding. It is separate from portal
-	// bytes because closing a portal does not release its statement's compiler
-	// arenas.
-	statementBindBytes int
-	portalBytes        int
-	// catalogOIDs are session-local continuation tokens for psql's multi-query
-	// \d exchange. They are assigned monotonically and never reused, so a table
-	// created between name resolution and detail lookup cannot retarget an oid.
-	catalogOIDs          []catalogOIDEntry
-	nextCatalogOID       uint32
-	transactionIsolation sqldriver.IsolationLevel
-	// transactionReadOnly is the access mode the open block began with, and
-	// transactionUsed records that the block has run a statement. SET
-	// TRANSACTION may change the block's modes only while it is unused.
-	transactionReadOnly bool
-	transactionUsed     bool
-	// transactionUncommitted labels the open block's READ COMMITTED run as
-	// READ UNCOMMITTED, and transactionDeferrable is its [NOT] DEFERRABLE
-	// mode. Both are what SHOW reports; neither changes execution.
-	transactionUncommitted bool
-	transactionDeferrable  bool
-	txSavedParams          *bytemap.BytesTable
-	txLocalParams          *bytemap.BytesTable
-	// txParamUndo journals every parameter change of the open block, oldest
-	// first, so ROLLBACK TO can revert the changes made after its savepoint
-	// (each savepoint records the journal length it was created at).
-	txParamUndo  []txParamUndo
-	txParamArena []byte
-	// readPolicy is the session's vibedb.read_policy; appliedReadPolicy is
-	// the policy the backend last accepted. They differ only inside an
-	// explicit transaction block, whose reads run strong whatever the session
-	// value says.
-	readPolicy        ReadPolicy
-	appliedReadPolicy ReadPolicy
-	// readStaleness is the session's vibedb.read_staleness and
-	// appliedReadStaleness the bound the backend last accepted. Unlike the
-	// policy it is not withdrawn for a transaction block: the strong policy
-	// that block runs under ignores it, so the two never differ once a SET
-	// returns.
-	readStaleness        time.Duration
-	appliedReadStaleness time.Duration
-	// typedResults controls whether plain column projections on declared tables
-	// emit native PostgreSQL column OIDs (text, int8, float8, bool) instead of
-	// json (OID 114). Controlled by SET vibedb.typed_results = on|off.
-	typedResults bool
-	// connMemShare/connMemReserved track enforced reservations against
-	// nodemem.ShareConnections for this session's baseline and retained
-	// prepared-statement/portal buffers.
-	connMemShare    *nodemem.Share
-	connMemReserved int64
-
-	// copyChunkRows > 0 commits autocommit COPY FROM in streaming chunks of
-	// at most copyChunkRows rows. Controlled by SET vibedb.copy_chunk_rows = N.
-	copyChunkRows int
-
-	// msg is the decoded frontend message, reused so a session that serves a
-	// million messages allocates one set of parameter slices.
-	msg frontendMessage
-	// rows is the per-row encoding scratch, retained for the same reason.
-	rows rowEncoder
-	// cells is scratch for collecting one row out of a cursor.
-	// rowDescParser is lazily allocated and reused across statement prepares
-	// to resolve RowDescription table OIDs, attribute numbers, and optional
-	// native typed result OIDs without reallocating parser arenas per prepare.
-	rowDescParser *sqlast.Parser
-	// rowDescCat caches precomputed RowDescription table/view OIDs and O(1)
-	// column attribute maps pinned to rowDescEpoch when the backend implements
-	// BackendCatalogEpoch.
-	rowDescCat   *rowDescCatalog
-	rowDescEpoch uint64
-
-	// failed marks the extended-protocol error state: after an error, every
-	// message up to the next Sync is discarded. Losing this would let a client
-	// that sent Parse/Bind/Execute/Sync as one batch have the Execute run
-	// against a Bind that had already failed.
-	failed bool
-	// terminated marks a clean client Terminate, which is not an error.
-	terminated bool
-	// binaryMode marks a VDB1 native binary wire session.
-	binaryMode  bool
-	binaryStmts []*prepared
-	// handedOff marks ownership transferred to Server.reactors so serve/serveConn
-	// skip releasing resources now owned by reactorConn.finalize().
-	handedOff bool
-	reactor   atomic.Pointer[reactorConn]
-
-	// directPool lends independent backend sessions to pipelined single-shard
-	// autocommit writes (see executeRuntimeExecAsync). Each borrowed session is
-	// unrelated to s.sql, so several such writes can have their durable commit
-	// in flight at once on one connection instead of serializing one at a time
-	// behind the read loop. directCreated bounds total pool membership;
-	// directPending is the ordered, not-yet-answered queue for this connection.
-	directPool    chan *directPooledSession
-	directCreated int
-	directPending []pendingDirectExec
-	activeRoleSet bool
-	// replyWaiter delays what the client sees until a committed change is in
-	// force everywhere. Nil for backends without such changes.
-	replyWaiter BackendReplyWaiter
-
-	// Asynchronous LISTEN / NOTIFY state. notifyMu protects notifyQueue,
-	// notifyDropped, notifyWaiting, notifyWoken, and notifyClosed.
-	notifyMu           sync.Mutex
-	notifyPending      atomic.Bool
-	notifyQueue        []notification
-	notifyDrain        []notification
-	notifyDropped      uint64
-	notifyWaiting      bool
-	notifyWoken        bool
-	notifyClosed       bool
-	notifyListenCount  int
-	txPendingNotifies  []queuedNotify
-	txPendingListens   []txListenOp
-	txNotifySavepoints []txNotifySavepoint
-}
-
-func newSession(s *Server, conn net.Conn) *session {
+func (s *Server) newSession(conn net.Conn) *session {
 	session := &session{
-		server:      s,
-		baseContext: serviceauthz.FrontendConnectionContextFromConn(context.Background(), conn),
-		params:      bytemap.NewBytesTable(len(parameters)),
-		// statements and portals allocate lazily on first named object write
-		// via setStmt/setPortal to keep idle/simple-query connections lean.
-		// A fresh backend session reads at the default bound without a call.
-		readStaleness:        DefaultReadStaleness,
-		appliedReadStaleness: DefaultReadStaleness,
+		server:           s,
+		sessionTransport: sessionTransport{baseContext: serviceauthz.FrontendConnectionContextFromConn(context.Background(), conn)},
+		params:           bytemap.NewBytesTable(len(parameters)),
+		// The backend starts at the default bound.
+		sessionTransaction: sessionTransaction{
+			readStaleness:        DefaultReadStaleness,
+			appliedReadStaleness: DefaultReadStaleness,
+		},
 	}
 	session.clockCtx.Context = session.baseContext
 	session.baseContext = &session.clockCtx
@@ -435,60 +159,6 @@ func (s *session) refreshWriteDeadline(conn net.Conn, wt time.Duration) {
 		s.writeDeadlineDur = wt
 		_ = conn.SetWriteDeadline(now.Add(wt))
 	}
-}
-
-func (s *session) getStmt(name string) (*prepared, bool) {
-	if name == "" {
-		return s.unnamedStmt, s.unnamedStmt != nil
-	}
-	st, ok := s.statements[name]
-	return st, ok
-}
-
-func (s *session) setStmt(name string, st *prepared) {
-	if name == "" {
-		s.unnamedStmt = st
-		return
-	}
-	if s.statements == nil {
-		s.statements = map[string]*prepared{}
-	}
-	s.statements[name] = st
-}
-
-func (s *session) deleteStmt(name string) {
-	if name == "" {
-		s.unnamedStmt = nil
-		return
-	}
-	delete(s.statements, name)
-}
-
-func (s *session) getPortal(name string) (*portal, bool) {
-	if name == "" {
-		return s.unnamedPortal, s.unnamedPortal != nil
-	}
-	p, ok := s.portals[name]
-	return p, ok
-}
-
-func (s *session) setPortal(name string, p *portal) {
-	if name == "" {
-		s.unnamedPortal = p
-		return
-	}
-	if s.portals == nil {
-		s.portals = map[string]*portal{}
-	}
-	s.portals[name] = p
-}
-
-func (s *session) deletePortal(name string) {
-	if name == "" {
-		s.unnamedPortal = nil
-		return
-	}
-	delete(s.portals, name)
 }
 
 // out and push implement authConn, which is how a SASL mechanism reaches the
@@ -750,9 +420,9 @@ func (s *session) release() {
 		}
 		s.directPool = nil
 	}
-	if p := s.unnamedPortal; p != nil {
+	if p := s.portals.unnamed; p != nil {
 		p.release()
-		s.unnamedPortal = nil
+		s.portals.unnamed = nil
 	}
 	if p := s.simplePortal; p != nil {
 		p.release()
@@ -762,19 +432,13 @@ func (s *session) release() {
 		p.release()
 		s.sparePortal = nil
 	}
-	for _, p := range s.portals {
+	for _, p := range s.portals.eachNamed {
 		p.release()
 	}
-	s.portals = nil
+	s.portals.named = nil
 	s.portalBytes = 0
-	if st := s.unnamedStmt; st != nil {
-		st.release()
-		s.unnamedStmt = nil
-	}
-	for _, st := range s.statements {
-		st.release()
-	}
-	s.statements = nil
+	s.releaseStatements()
+	s.statements.named = nil
 	s.dropParked()
 	s.parked = nil
 	s.clearSimpleCache()
@@ -787,10 +451,6 @@ func (s *session) release() {
 	}
 	s.rowDescCat = nil
 	s.rowDescEpoch = 0
-	if s.rowDescParser != nil {
-		s.rowDescParser.Release()
-		s.rowDescParser = nil
-	}
 	for i, st := range s.binaryStmts {
 		if st != nil {
 			st.release()

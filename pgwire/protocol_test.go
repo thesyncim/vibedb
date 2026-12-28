@@ -1528,9 +1528,7 @@ func TestAnOversizedMessageIsRefusedWithoutAllocating(t *testing.T) {
 func TestSessionRetainedInputsHaveAggregateBounds(t *testing.T) {
 	t.Run("prepared SQL", func(t *testing.T) {
 		s := &session{
-			statements:     map[string]*prepared{},
-			portals:        map[string]*portal{},
-			statementBytes: maxPreparedInputBytes,
+			sessionObjects: sessionObjects{statementBytes: maxPreparedInputBytes},
 			msg: frontendMessage{
 				name:  "next",
 				query: "SELECT 1",
@@ -1549,10 +1547,8 @@ func TestSessionRetainedInputsHaveAggregateBounds(t *testing.T) {
 			t.Fatalf("prepared OID charge = %d, want %d", charge, want)
 		}
 		s := &session{
-			statements: map[string]*prepared{},
-			portals:    map[string]*portal{},
 			// Leave one byte less than this Parse requires.
-			statementBytes: maxPreparedInputBytes - charge + 1,
+			sessionObjects: sessionObjects{statementBytes: maxPreparedInputBytes - charge + 1},
 			msg: frontendMessage{
 				name:      "s",
 				paramOIDs: make([]int32, oidCount),
@@ -1567,15 +1563,14 @@ func TestSessionRetainedInputsHaveAggregateBounds(t *testing.T) {
 	t.Run("portal arguments", func(t *testing.T) {
 		stmt := &prepared{name: "s", wireParams: 1}
 		s := &session{
-			statements:  map[string]*prepared{"s": stmt},
-			portals:     map[string]*portal{},
-			portalBytes: maxPortalBytes,
+			sessionObjects: sessionObjects{portalBytes: maxPortalBytes},
 			msg: frontendMessage{
 				name:   "s",
 				portal: "next",
 				params: [][]byte{[]byte("x")},
 			},
 		}
+		s.statements.set("s", stmt)
 		err := s.handleBind()
 		var pg *pgError
 		if !errors.As(err, &pg) || pg.code != sqlstateProgramLimitExceeded {
@@ -1585,21 +1580,20 @@ func TestSessionRetainedInputsHaveAggregateBounds(t *testing.T) {
 	t.Run("compiler high-water", func(t *testing.T) {
 		stmt := &prepared{name: "s", wireParams: 1}
 		s := &session{
-			statements:         map[string]*prepared{"s": stmt},
-			portals:            map[string]*portal{},
-			statementBindBytes: maxPreparedBindBytes,
+			sessionObjects: sessionObjects{statementBindBytes: maxPreparedBindBytes},
 			msg: frontendMessage{
 				name:   "s",
 				portal: "next",
 				params: [][]byte{[]byte("x")},
 			},
 		}
+		s.statements.set("s", stmt)
 		err := s.handleBind()
 		var pg *pgError
 		if !errors.As(err, &pg) || pg.code != sqlstateProgramLimitExceeded {
 			t.Fatalf("compiler storage beyond the session budget = %v", err)
 		}
-		if len(s.portals) != 0 {
+		if s.portals.namedLen() != 0 {
 			t.Fatal("a Bind rejected by compiler accounting published its portal")
 		}
 	})
@@ -1722,13 +1716,14 @@ func TestPreparedDerivedChargeUsesOwnedBackendBytes(t *testing.T) {
 	const backendBytes = 300
 	largeSQL := strings.Repeat(sqlText, maxPreparedInputBytes/(preparedPlanByteMultiplier*len(sqlText))+1)
 	stmt := &prepared{
+		name:       "insert_message",
 		sql:        largeSQL,
 		runtime:    &retainedBytesBackendStatement{bytes: backendBytes, ok: true},
 		paramKinds: make([]sqldriver.ParamKind, 3, 4),
 		paramTypes: make([]sqldriver.ParamType, 2, 4),
 		paramOrder: make([]int, 2, 8),
 	}
-	want := preparedPlanFixedBytes + backendBytes +
+	want := preparedPlanFixedBytes + len(stmt.name) + backendBytes +
 		int(unsafe.Sizeof(sqldriver.ParamKind(0)))*4 +
 		int(unsafe.Sizeof(sqldriver.ParamType(0)))*4 +
 		int(unsafe.Sizeof(int(0)))*8
@@ -1866,9 +1861,8 @@ func TestWarmUnnamedBindIsAllocationFreeForEveryParameterShape(t *testing.T) {
 				paramKinds: []sqldriver.ParamKind{tc.role},
 			}
 			s := &session{
-				w:           newWriter(io.Discard, 1<<20),
-				unnamedStmt: stmt,
-				portals:     map[string]*portal{},
+				w:              newWriter(io.Discard, 1<<20),
+				sessionObjects: sessionObjects{statements: protocolObjects[prepared]{unnamed: stmt}},
 				msg: frontendMessage{
 					params:       [][]byte{tc.raw},
 					paramFormats: []int16{tc.format},

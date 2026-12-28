@@ -577,7 +577,7 @@ func (s *Server) serveConn(conn net.Conn) (err error) {
 		}
 	}()
 	enableKeepAlive(conn)
-	sess = newSession(s, conn)
+	sess = s.newSession(conn)
 	return sess.serve()
 }
 

@@ -10,6 +10,7 @@ import (
 // ---------------------------------------------------------------------------
 
 type parser struct {
+	names     identifierBuffer
 	hasCursor bool
 	l         *lexer
 	allowDML  bool
@@ -183,7 +184,7 @@ func (p *parser) parseDeclVar() (declVar, error) {
 	if nameTok.kind != tokIdent {
 		return declVar{}, fmt.Errorf("%w: expected variable name in DECLARE, got %q", ErrCompile, nameTok.raw)
 	}
-	d := declVar{name: strings.ToLower(nameTok.lit)}
+	d := declVar{name: p.names.lower(nameTok.lit)}
 
 	pk, err := p.l.peek()
 	if err != nil {
@@ -372,7 +373,7 @@ func (p *parser) parseStmt() (stmtNode, error) {
 		if err := p.expectSemi("SELECT INTO"); err != nil {
 			return nil, err
 		}
-		return &assignStmt{varName: strings.ToLower(varTok.lit), expr: e}, nil
+		return &assignStmt{varName: p.names.lower(varTok.lit), expr: e}, nil
 
 	case pk.isKeyword("IF"):
 		return p.parseIfStmt()
@@ -435,7 +436,7 @@ func (p *parser) parseStmt() (stmtNode, error) {
 			if err := p.expectSemi("assignment"); err != nil {
 				return nil, err
 			}
-			return &assignStmt{varName: strings.ToLower(varTok.lit), expr: e}, nil
+			return &assignStmt{varName: p.names.lower(varTok.lit), expr: e}, nil
 		}
 		return nil, fmt.Errorf("%w starting with %q", ErrUnsupportedBlock, pk.raw)
 
@@ -596,7 +597,7 @@ func (p *parser) parseForStmt() (*forRangeStmt, error) {
 		return nil, err
 	}
 	return &forRangeStmt{
-		varName:   strings.ToLower(varTok.lit),
+		varName:   p.names.lower(varTok.lit),
 		reverse:   reverse,
 		startExpr: startExpr,
 		endExpr:   endExpr,

@@ -259,9 +259,10 @@ func (p *Parser) parseSequenceDataType() (string, error) {
 	if p.tok.kind != tokIdent {
 		return "", p.errHere("expected SMALLINT, INTEGER, or BIGINT after AS")
 	}
-	upper := strings.ToUpper(p.tok.text)
+	name := p.tok.text
 	p.advance()
-	switch upper {
+	var buf [maxTypeNameLen]byte
+	switch string(foldASCII(&buf, name)) {
 	case "SMALLINT", "INT2":
 		return "SMALLINT", nil
 	case "INTEGER", "INT", "INT4":
@@ -269,7 +270,7 @@ func (p *Parser) parseSequenceDataType() (string, error) {
 	case "BIGINT", "INT8":
 		return "BIGINT", nil
 	default:
-		return "", p.errfHere("sequence type must be SMALLINT, INTEGER, or BIGINT, got %s", upper)
+		return "", p.errfHere("sequence type must be SMALLINT, INTEGER, or BIGINT, got %s", asciiUpper(name))
 	}
 }
 

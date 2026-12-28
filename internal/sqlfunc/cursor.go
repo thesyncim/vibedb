@@ -112,7 +112,7 @@ func (p *parser) parseCursorDecl(d declVar) (declVar, error) {
 			if err != nil {
 				return d, err
 			}
-			d.cursorArgs = append(d.cursorArgs, cursorParam{name: strings.ToLower(name.lit), target: target})
+			d.cursorArgs = append(d.cursorArgs, cursorParam{name: p.names.lower(name.lit), target: target})
 			delim, err := p.l.next()
 			if err != nil {
 				return d, err
@@ -247,7 +247,7 @@ func (p *parser) parseCursorStmt() (stmtNode, error) {
 	if t.kind != tokIdent {
 		return nil, fmt.Errorf("%w: expected cursor name", ErrCompile)
 	}
-	s.name = strings.ToLower(t.lit)
+	s.name = p.names.lower(t.lit)
 	switch {
 	case s.open:
 		next, e := p.l.peek()

@@ -4,7 +4,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // UnprintableError reports a syntax tree that [AppendSelect] has no SQL text
@@ -13,7 +14,14 @@ type UnprintableError struct{ Reason string }
 
 func (e *UnprintableError) Error() string { return "cannot print this query as SQL: " + e.Reason }
 
-var printerPool = sync.Pool{New: func() any { return new(printer) }}
+var printerPool = memlife.NewPool(nil, (*printer).resetForPool)
+
+func (p *printer) resetForPool() bool {
+	// Nested queries pop their CTEs before returning. Clear the full backing
+	// store, including the names and query pointers above the current length.
+	*p = printer{ctes: memlife.ResetSlice(p.ctes[:cap(p.ctes)], maxClauseItems)}
+	return true
+}
 
 // AppendSelect appends SQL text for stmt to dst. Parsing the text yields the
 // same tree, positions aside: the same nodes, operand order, placeholder
@@ -23,25 +31,13 @@ var printerPool = sync.Pool{New: func() any { return new(printer) }}
 // The parser lowers several spellings to one tree, so the text is not the
 // authored one: x::uuid and x::date are the same node and print the same.
 func AppendSelect(dst []byte, stmt *SelectStmt) ([]byte, error) {
-	p := printerPool.Get().(*printer)
+	p := printerPool.Get()
 	p.dst = dst
-	p.err = nil
-	p.params = 0
-	p.base = 0
-	p.ctes = p.ctes[:0]
-	p.scope = nil
-	p.scopeTop = 0
 	p.query(stmt, nil, nil)
 	if p.err == nil && p.params != stmt.Params {
 		p.fail("placeholders are not in source order")
 	}
 	out, err := p.dst, p.err
-	p.dst = nil
-	p.scope = nil
-	p.err = nil
-	clear(p.ctes)
-	p.ctes = p.ctes[:0]
-	p.scopes[0] = printScope{}
 	printerPool.Put(p)
 	if err != nil {
 		return dst, err

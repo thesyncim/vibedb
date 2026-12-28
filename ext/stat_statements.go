@@ -166,7 +166,7 @@ func (r *boundStatStatementsReset) EvalInto(dst []byte, _ []Arg) ([]byte, Kind, 
 }
 
 func registerStatStatements() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "pg_stat_statements",
 		Version:     "1.11",
 		Comment:     "track planning and execution statistics of all SQL statements executed",

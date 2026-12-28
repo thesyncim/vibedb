@@ -216,7 +216,7 @@ func (m *spyMultiInsertSession) TryExecSimpleMultiInsert(_ context.Context, _ st
 func TestSimpleMultiInsertFastExecutorWiring(t *testing.T) {
 	conn := &x5CountingConn{}
 	spy := &spyMultiInsertSession{rows: 12, handled: true}
-	s := newSession(nil, conn)
+	s := (*Server)(nil).newSession(conn)
 	s.sql = spy
 	s.w.beforeWrite = nil
 	s.queryCancel = query.CancelFlag{}
@@ -369,13 +369,11 @@ func newBenchFusedSession(b *testing.B, srv *Server) (*session, *x5CountingConn)
 	b.Cleanup(func() { _ = sqlSess.Close() })
 	conn := &x5CountingConn{}
 	s := &session{
-		server:       srv,
-		sql:          sqlSess,
-		user:         "alice",
-		database:     "appdb",
-		typedResults: true,
-		statements:   make(map[string]*prepared),
-		portals:      make(map[string]*portal),
+		server:          srv,
+		sql:             sqlSess,
+		user:            "alice",
+		database:        "appdb",
+		sessionSettings: sessionSettings{typedResults: true},
 	}
 	s.setTransport(conn)
 	return s, conn

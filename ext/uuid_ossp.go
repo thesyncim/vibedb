@@ -6,7 +6,8 @@ import (
 	"encoding/binary"
 	"hash"
 	randv2 "math/rand/v2"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // Standard RFC 4122 UUID namespace constants.
@@ -26,15 +27,14 @@ const (
 // chacha8Pool pools ChaCha8 CSPRNG instances seeded from crypto/rand so
 // uuid_generate_v4, gen_random_uuid, gen_random_bytes, and gen_salt execute
 // with 0 B/op, 0 allocs/op on steady state.
-var chacha8Pool = sync.Pool{
-	New: func() any {
-		var seed [32]byte
-		if _, err := crand.Read(seed[:]); err != nil {
-			panic("ext: crypto/rand failed to seed ChaCha8: " + err.Error())
-		}
-		return randv2.NewChaCha8(seed)
-	},
-}
+// The stream has fixed storage and must advance across borrows.
+var chacha8Pool = memlife.NewPool(func() *randv2.ChaCha8 {
+	var seed [32]byte
+	if _, err := crand.Read(seed[:]); err != nil {
+		panic("ext: crypto/rand failed to seed ChaCha8: " + err.Error())
+	}
+	return randv2.NewChaCha8(seed)
+}, nil)
 
 type sha1Scratch struct {
 	h   hash.Hash
@@ -42,10 +42,14 @@ type sha1Scratch struct {
 	sum [sha1.Size]byte
 }
 
-var sha1Pool = sync.Pool{
-	New: func() any {
-		return &sha1Scratch{h: sha1.New()}
-	},
+var sha1Pool = memlife.NewPool(func() *sha1Scratch {
+	return &sha1Scratch{h: sha1.New()}
+}, (*sha1Scratch).resetForPool)
+
+func (s *sha1Scratch) resetForPool() bool {
+	s.h.Reset()
+	*s = sha1Scratch{h: s.h}
+	return true
 }
 
 // fillRandomBytes fills dst with cryptographically strong random bytes using a
@@ -54,7 +58,7 @@ func fillRandomBytes(dst []byte) {
 	if len(dst) == 0 {
 		return
 	}
-	rng := chacha8Pool.Get().(*randv2.ChaCha8)
+	rng := chacha8Pool.Get()
 	i := 0
 	for ; i+8 <= len(dst); i += 8 {
 		binary.LittleEndian.PutUint64(dst[i:i+8], rng.Uint64())
@@ -70,7 +74,7 @@ func fillRandomBytes(dst []byte) {
 // AppendUUIDv4 appends a random RFC 4122 version 4 UUID (36 lowercase ASCII
 // bytes) directly to dst with 0 B/op, 0 allocs/op.
 func AppendUUIDv4(dst []byte) []byte {
-	rng := chacha8Pool.Get().(*randv2.ChaCha8)
+	rng := chacha8Pool.Get()
 	lo := rng.Uint64()
 	hi := rng.Uint64()
 	chacha8Pool.Put(rng)
@@ -93,9 +97,8 @@ func AppendUUIDv5(dst []byte, ns [16]byte, name []byte) []byte {
 		copy(buf[16:], name)
 		digest = sha1.Sum(buf[:16+len(name)])
 	} else {
-		s := sha1Pool.Get().(*sha1Scratch)
+		s := sha1Pool.Get()
 		s.ns = ns
-		s.h.Reset()
 		_, _ = s.h.Write(s.ns[:])
 		_, _ = s.h.Write(name)
 		s.h.Sum(s.sum[:0])
@@ -243,7 +246,7 @@ func evalBatchUUIDGenerateV4(rows int, _ []BatchColumn, out *BatchOutput) error 
 	if rows == 0 {
 		return nil
 	}
-	rng := chacha8Pool.Get().(*randv2.ChaCha8)
+	rng := chacha8Pool.Get()
 	var raw [16]byte
 	for i := 0; i < rows; i++ {
 		binary.LittleEndian.PutUint64(raw[0:8], rng.Uint64())
@@ -258,7 +261,7 @@ func evalBatchUUIDGenerateV4(rows int, _ []BatchColumn, out *BatchOutput) error 
 }
 
 func registerUUIDOSSP() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "uuid-ossp",
 		Version:     "1.1",
 		Comment:     "generate universally unique identifiers (UUIDs)",

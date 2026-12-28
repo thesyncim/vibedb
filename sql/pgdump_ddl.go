@@ -307,7 +307,7 @@ func (p *Parser) parseAlterOwner(dst *Statement, objectKind string) error {
 
 func (p *Parser) parseOwnerRoleTarget() (string, error) {
 	if tokenTextEqual(p.tok, "CURRENT_USER") || tokenTextEqual(p.tok, "CURRENT_ROLE") || tokenTextEqual(p.tok, "SESSION_USER") {
-		name := p.internString(strings.ToLower(p.tok.text))
+		name := p.internLowerASCII(p.tok.text)
 		p.advance()
 		return name, nil
 	}

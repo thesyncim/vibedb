@@ -4,10 +4,13 @@ import (
 	"encoding/binary"
 	"math"
 	"strconv"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const vectorStackMaxDims = 1536
+
+const vectorMaxPooledDims = 8192
 
 type vectorScratch struct {
 	f32a []float32
@@ -16,15 +19,21 @@ type vectorScratch struct {
 	f64b []float64
 }
 
-var vectorScratchPool = sync.Pool{
-	New: func() any {
-		return &vectorScratch{
-			f32a: make([]float32, 0, 64),
-			f32b: make([]float32, 0, 64),
-			f64a: make([]float64, 0, 64),
-			f64b: make([]float64, 0, 64),
-		}
-	},
+var vectorScratchPool = memlife.NewPool(func() *vectorScratch {
+	return &vectorScratch{
+		f32a: make([]float32, 0, 64),
+		f32b: make([]float32, 0, 64),
+		f64a: make([]float64, 0, 64),
+		f64b: make([]float64, 0, 64),
+	}
+}, (*vectorScratch).resetForPool)
+
+func (sc *vectorScratch) resetForPool() bool {
+	sc.f32a = memlife.ReuseCap(sc.f32a, vectorMaxPooledDims)
+	sc.f32b = memlife.ReuseCap(sc.f32b, vectorMaxPooledDims)
+	sc.f64a = memlife.ReuseCap(sc.f64a, vectorMaxPooledDims)
+	sc.f64b = memlife.ReuseCap(sc.f64b, vectorMaxPooledDims)
+	return true
 }
 
 // --- Zero-alloc pgvector text / packed-byte decoders -------------------------
@@ -244,7 +253,7 @@ func evalVectorBinary(op vectorOp) ScalarFuncFunc {
 		// A mixed pair can borrow one caller vector. Only retain decoded
 		// storage in the pool, or the next call could overwrite that input.
 		if a.Kind == KindVector64 || b.Kind == KindVector64 {
-			sc := vectorScratchPool.Get().(*vectorScratch)
+			sc := vectorScratchPool.Get()
 			va, err := argToF64(sc.f64a[:0], a)
 			if err != nil {
 				vectorScratchPool.Put(sc)
@@ -273,7 +282,7 @@ func evalVectorBinary(op vectorOp) ScalarFuncFunc {
 
 		// Text or packed float32 path: use pooled scratch (0 allocs/op once warm,
 		// supports arbitrary dimensions without stack escape).
-		sc := vectorScratchPool.Get().(*vectorScratch)
+		sc := vectorScratchPool.Get()
 		va, err := argToF32(sc.f32a[:0], a)
 		if err != nil {
 			vectorScratchPool.Put(sc)
@@ -405,7 +414,7 @@ func evalVectorDims(dst []byte, args []Arg) ([]byte, Kind, bool, error) {
 		}
 		return AppendInt64(dst, int64(len(a.Bytes)/8)), KindInt64, false, nil
 	case KindText, KindBytes:
-		sc := vectorScratchPool.Get().(*vectorScratch)
+		sc := vectorScratchPool.Get()
 		v, err := ParseVectorTextF32(sc.f32a[:0], a.Bytes)
 		if err != nil {
 			vectorScratchPool.Put(sc)
@@ -430,7 +439,7 @@ func evalVectorNorm(dst []byte, args []Arg) ([]byte, Kind, bool, error) {
 		if a.F32 != nil {
 			return AppendFloat64(dst, VectorNormF32(a.F32)), KindFloat64, false, nil
 		}
-		sc := vectorScratchPool.Get().(*vectorScratch)
+		sc := vectorScratchPool.Get()
 		v, err := decodePackedF32(sc.f32a[:0], a.Bytes)
 		if err != nil {
 			vectorScratchPool.Put(sc)
@@ -444,7 +453,7 @@ func evalVectorNorm(dst []byte, args []Arg) ([]byte, Kind, bool, error) {
 		if a.F64 != nil {
 			return AppendFloat64(dst, VectorNormF64(a.F64)), KindFloat64, false, nil
 		}
-		sc := vectorScratchPool.Get().(*vectorScratch)
+		sc := vectorScratchPool.Get()
 		v, err := decodePackedF64(sc.f64a[:0], a.Bytes)
 		if err != nil {
 			vectorScratchPool.Put(sc)
@@ -455,7 +464,7 @@ func evalVectorNorm(dst []byte, args []Arg) ([]byte, Kind, bool, error) {
 		vectorScratchPool.Put(sc)
 		return AppendFloat64(dst, res), KindFloat64, false, nil
 	case KindText, KindBytes:
-		sc := vectorScratchPool.Get().(*vectorScratch)
+		sc := vectorScratchPool.Get()
 		v, err := ParseVectorTextF32(sc.f32a[:0], a.Bytes)
 		if err != nil {
 			vectorScratchPool.Put(sc)
@@ -563,7 +572,7 @@ func evalBatchVectorNorm(rows int, inputs []BatchColumn, out *BatchOutput) error
 }
 
 func registerVector() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "vector",
 		Version:     "0.8.0",
 		Comment:     "vector data type and ivfflat and hnsw access methods",

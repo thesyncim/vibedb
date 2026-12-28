@@ -1,19 +1,25 @@
 package pgwire
 
 import (
-	"sync"
-
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 )
 
-var testEncoders = sync.Pool{New: func() any { return new(rowEncoder) }}
+var testEncoders = memlife.NewPool(nil, func(e *rowEncoder) bool {
+	e.release()
+	*e = rowEncoder{
+		cols:  memlife.ResetSlice(e.cols[:cap(e.cols)], maxResultColumns),
+		ahead: memlife.ResetSlice(e.ahead[:cap(e.ahead)], maxResultColumns),
+	}
+	return true
+})
 
 // appendDataRow encodes one row the way a run of one row is.
 func appendDataRow(dst []byte, cells []query.Cell, cols []column, formats []int16) ([]byte, error) {
 	if len(cells) != len(cols) {
 		return dst, rowWidthMismatch()
 	}
-	e := testEncoders.Get().(*rowEncoder)
+	e := testEncoders.Get()
 	defer testEncoders.Put(e)
 	e.reset(cols, formats)
 	for i := range cells {
@@ -39,7 +45,7 @@ func (w *writer) writeDataRow(cells []query.Cell, cols []column, formats []int16
 }
 
 func verifyDataRows(rows query.Cursor, cols []column, formats []int16) error {
-	e := testEncoders.Get().(*rowEncoder)
+	e := testEncoders.Get()
 	defer testEncoders.Put(e)
 	e.reset(cols, formats)
 	return e.verify(0, 0, rows, make([]byte, 0, 4096))

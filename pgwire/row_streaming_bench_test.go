@@ -74,12 +74,10 @@ func BenchmarkSimpleQueryRowStreaming(b *testing.B) {
 			defer sqlSess.Close()
 
 			s := &session{
-				server:     srv,
-				sql:        sqlSess,
-				w:          newWriter(io.Discard, 1<<20),
-				statements: make(map[string]*prepared),
-				portals:    make(map[string]*portal),
-				user:       "tester",
+				server: srv,
+				sql:    sqlSess,
+				w:      newWriter(io.Discard, 1<<20),
+				user:   "tester",
 			}
 			defer func() {
 				s.clearSimpleCache()

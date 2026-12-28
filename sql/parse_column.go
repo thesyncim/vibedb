@@ -1,9 +1,6 @@
 package sql
 
-import (
-	"strconv"
-	"strings"
-)
+import "strconv"
 
 // Column definitions and SQL type parsing.
 
@@ -261,7 +258,8 @@ func (p *Parser) parseColumnTypeWithSerial() (JSONType, SerialKind, bool, string
 		// quoted one verbatim; either way the name is not in the catalog.
 		spelled := p.tok.text
 		if p.tok.kind == tokIdent {
-			spelled = strings.ToLower(spelled)
+			p.tmp = p.appendLowerName(p.tmp[:0], spelled)
+			spelled = string(p.tmp)
 		}
 		return 0, SerialNone, false, "", 0, p.undefinedTypeError(pos, spelled, reason)
 	}

@@ -553,7 +553,7 @@ func evalBatchDateRangeOverlaps(rows int, inputs []BatchColumn, out *BatchOutput
 }
 
 func registerDaterange() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "daterange",
 		Version:     "1.0",
 		Comment:     "PostgreSQL canonical ISO-8601 DATERANGE operations",

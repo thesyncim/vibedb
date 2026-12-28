@@ -8,7 +8,8 @@ import (
 	"encoding/binary"
 	"hash"
 	"strconv"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -87,12 +88,24 @@ type hmacScratch struct {
 	t       [32]byte
 }
 
+// Each pool owns fixed-size hash state and scratch arrays. Retain the hash
+// and clear all key, salt and digest buffers together after each operation.
+func (s *hmacScratch) resetForPool() bool {
+	s.h.Reset()
+	*s = hmacScratch{h: s.h}
+	return true
+}
+
+func newHMACPool(newHash func() hash.Hash) memlife.Pool[hmacScratch] {
+	return memlife.NewPool(func() *hmacScratch { return &hmacScratch{h: newHash()} }, (*hmacScratch).resetForPool)
+}
+
 var (
-	hmacMD5Pool    = sync.Pool{New: func() any { return &hmacScratch{h: md5.New()} }}
-	hmacSHA1Pool   = sync.Pool{New: func() any { return &hmacScratch{h: sha1.New()} }}
-	hmacSHA256Pool = sync.Pool{New: func() any { return &hmacScratch{h: sha256.New()} }}
-	hmacSHA384Pool = sync.Pool{New: func() any { return &hmacScratch{h: sha512.New384()} }}
-	hmacSHA512Pool = sync.Pool{New: func() any { return &hmacScratch{h: sha512.New()} }}
+	hmacMD5Pool    = newHMACPool(md5.New)
+	hmacSHA1Pool   = newHMACPool(sha1.New)
+	hmacSHA256Pool = newHMACPool(sha256.New)
+	hmacSHA384Pool = newHMACPool(sha512.New384)
+	hmacSHA512Pool = newHMACPool(sha512.New)
 )
 
 // AppendDigest appends the raw cryptographic digest of data for alg
@@ -123,7 +136,7 @@ func AppendDigest(dst, data, alg []byte) ([]byte, error) {
 // with 0 B/op, 0 allocs/op.
 func AppendHMAC(dst, data, key, alg []byte) ([]byte, error) {
 	var (
-		pool      *sync.Pool
+		pool      *memlife.Pool[hmacScratch]
 		blockSize int
 		digestLen int
 	)
@@ -142,13 +155,9 @@ func AppendHMAC(dst, data, key, alg []byte) ([]byte, error) {
 		return dst, errInvalidArg("cannot use hmac algorithm: unsupported hash type")
 	}
 
-	s := pool.Get().(*hmacScratch)
+	s := pool.Get()
 	s.computeHMAC(data, key, blockSize, digestLen)
 	dst = append(dst, s.outer[:digestLen]...)
-	// Scrub key material from pooled scratch before returning.
-	clear(s.kBlock[:blockSize])
-	clear(s.ipad[:blockSize])
-	clear(s.opad[:blockSize])
 	pool.Put(s)
 	return dst, nil
 }
@@ -197,7 +206,7 @@ func PBKDF2HMACSHA256(out, password, salt []byte, iterations int) error {
 	if len(salt)+4 > len((*hmacScratch)(nil).saltBuf) {
 		return errInvalidArg("pbkdf2 salt exceeds maximum supported length")
 	}
-	s := hmacSHA256Pool.Get().(*hmacScratch)
+	s := hmacSHA256Pool.Get()
 	s.prepareKey(password, sha256.BlockSize, sha256.Size)
 
 	n := copy(s.saltBuf[:], salt)
@@ -218,12 +227,6 @@ func PBKDF2HMACSHA256(out, password, salt []byte, iterations int) error {
 	}
 	copy(out, s.t[:len(out)])
 
-	// Scrub key/password-derived scratch before returning to pool.
-	clear(s.kBlock[:sha256.BlockSize])
-	clear(s.ipad[:sha256.BlockSize])
-	clear(s.opad[:sha256.BlockSize])
-	clear(s.u[:])
-	clear(s.t[:])
 	hmacSHA256Pool.Put(s)
 	return nil
 }
@@ -540,7 +543,7 @@ func evalBatchDigest(rows int, inputs []BatchColumn, out *BatchOutput) error {
 }
 
 func registerPgcrypto() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "pgcrypto",
 		Version:     "1.3",
 		Comment:     "cryptographic functions",

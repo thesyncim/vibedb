@@ -339,16 +339,14 @@ func requireIsolationGUC(v string) error {
 }
 
 func requireBoolGUC(v string) error {
-	switch strings.ToLower(strings.TrimSpace(strings.Trim(v, "'\""))) {
-	case "on", "off", "true", "false", "1", "0", "yes", "no":
+	if matchLower(strings.TrimSpace(strings.Trim(v, "'\"")), "on", "off", "true", "false", "1", "0", "yes", "no") != "" {
 		return nil
 	}
 	return fmt.Errorf("invalid boolean parameter value %q", v)
 }
 
 func requireEncoding(v string) error {
-	switch strings.ToUpper(strings.Trim(v, "'\"")) {
-	case "UTF8", "UNICODE", "UTF-8":
+	if matchLower(strings.Trim(v, "'\""), "utf8", "unicode", "utf-8") != "" {
 		return nil
 	}
 	return fmt.Errorf("this server emits UTF-8 only, and cannot serve client_encoding %s", v)
@@ -451,10 +449,8 @@ func transactionParameterSet(cmd setCommand) (result setCommand, ok bool, err er
 	if cmd.all || cmd.transaction != nil {
 		return cmd, false, nil
 	}
-	name := strings.ToLower(cmd.name)
-	switch name {
-	case "transaction_isolation", "transaction_read_only", "transaction_deferrable":
-	default:
+	name := matchLower(cmd.name, "transaction_isolation", "transaction_read_only", "transaction_deferrable")
+	if name == "" {
 		return cmd, false, nil
 	}
 	if cmd.reset {
@@ -492,25 +488,18 @@ func transactionParameterSet(cmd setCommand) (result setCommand, ok bool, err er
 // PostgreSQL's parse_bool does: any unique prefix of true, false, yes, no,
 // on (at least "on"), off (at least "of"), and 1 or 0.
 func parseBoolSetting(value string) (on, ok bool) {
-	v := strings.ToLower(value)
-	if v == "" {
+	var buf [len("false")]byte
+	if len(value) > len(buf) {
 		return false, false
 	}
-	switch {
-	case v == "1":
+	switch string(appendASCIILower(buf[:0], value)) {
+	case "1", "t", "tr", "tru", "true", "y", "ye", "yes", "on":
 		return true, true
-	case v == "0":
+	case "0", "f", "fa", "fal", "fals", "false", "n", "no", "of", "off":
 		return false, true
-	case strings.HasPrefix("true", v), strings.HasPrefix("yes", v):
-		return true, true
-	case strings.HasPrefix("false", v), strings.HasPrefix("no", v):
-		return false, true
-	case len(v) >= 2 && strings.HasPrefix("on", v):
-		return true, true
-	case len(v) >= 2 && strings.HasPrefix("off", v):
-		return false, true
+	default:
+		return false, false
 	}
-	return false, false
 }
 
 // parseSetCancelable decodes "SET [SESSION|LOCAL] name [=|TO] value" and
@@ -579,11 +568,11 @@ func parseSetCancelable(
 	}
 	if eqUpperASCII(name, "XML") && eqUpperASCII(s.peekWord(), "OPTION") {
 		s.word()
-		value := s.word()
-		if !s.atEnd() || !eqUpperASCII(value, "DOCUMENT") && !eqUpperASCII(value, "CONTENT") {
+		value := matchLower(s.word(), "document", "content")
+		if !s.atEnd() || value == "" {
 			return setCommand{}, newError(sqlstateSyntaxError, "SET XML OPTION requires DOCUMENT or CONTENT")
 		}
-		return setCommand{name: "xmloption", value: strings.ToLower(value), local: local}, nil
+		return setCommand{name: "xmloption", value: value, local: local}, nil
 	}
 	// SET TIME ZONE and SET NAMES are PostgreSQL's two spellings that do not
 	// name their parameter directly. Clients do send them.
@@ -811,7 +800,7 @@ func parseDeallocateCancelable(src string, check func() error) (nameResult strin
 	if eqUpperASCII(tok, "ALL") {
 		return "", true, nil
 	}
-	return strings.ToLower(tok), false, nil
+	return asciiLowerIfUpper(tok), false, nil
 }
 
 // appendUnquoteCancelable strips one layer of single quotes from a SET value

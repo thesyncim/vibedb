@@ -800,7 +800,7 @@ func TestStatStatementsPreparedCacheUnnamedReuseAndDeallocate(t *testing.T) {
 	if localStmt.statTable == nil || localStmt.statEntry == nil {
 		t.Fatal("expected prepared stats cache to be populated")
 	}
-	localSess := &session{unnamedStmt: localStmt}
+	localSess := &session{sessionObjects: sessionObjects{statements: protocolObjects[prepared]{unnamed: localStmt}}}
 	if !localSess.reuseUnnamedParse(localStmt, &frontendMessage{
 		query: localStmt.sql, paramOIDs: []int32{oidText},
 	}) {

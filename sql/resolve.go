@@ -683,7 +683,7 @@ func (p *Parser) sameResolvedPath(left, right *PathExpr) bool {
 	if leftOuter && leftBinding != rightBinding {
 		return false
 	}
-	return sameSpec(left, right)
+	return left.sameSpec(right)
 }
 
 // resolveDefinitionPaths binds the paths of a table or index definition. A

@@ -3,9 +3,9 @@ package pgwire
 import (
 	"context"
 	"slices"
-	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/resourceguard"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -68,46 +68,51 @@ type pooledCopyColumnar struct {
 	bulkCols []sqldriver.CopyColumnBatch
 }
 
-var copyColumnarPool sync.Pool
+var copyColumnarPool = memlife.NewPool(nil, (*pooledCopyColumnar).resetForPool)
 
 func acquireCopyColumnarStage(specs []CopyStageColumnSpec, opts CopyStageOptions) (*pooledCopyColumnar, error) {
 	opts.setDefaults()
+	var pooled *pooledCopyColumnar
 	if opts.BatchRows <= CopyStageBatchRows {
-		if pooled, ok := copyColumnarPool.Get().(*pooledCopyColumnar); ok && pooled != nil && pooled.stage != nil {
-			st := pooled.stage
-			if st.batchRows == opts.BatchRows && slices.Equal(st.specs, specs) && !(opts.Format == CopyStageBinary && opts.Header) {
-				st.opts = opts
-				st.Reset()
-				return pooled, nil
-			}
+		pooled = copyColumnarPool.Get()
+		if st := pooled.stage; st != nil && st.batchRows == opts.BatchRows && slices.Equal(st.specs, specs) && !(opts.Format == CopyStageBinary && opts.Header) {
+			st.opts = opts
+			return pooled, nil
 		}
+	} else {
+		pooled = new(pooledCopyColumnar)
 	}
 	st, err := NewCopyColumnarStage(specs, opts)
 	if err != nil {
 		return nil, err
 	}
-	return &pooledCopyColumnar{
-		stage:    st,
-		bulkCols: make([]sqldriver.CopyColumnBatch, len(specs)),
-	}, nil
+	pooled.stage = st
+	pooled.bulkCols = slices.Grow(pooled.bulkCols[:0], len(specs))[:len(specs)]
+	return pooled, nil
 }
 
-func (pooled *pooledCopyColumnar) release() {
-	if pooled == nil || pooled.stage == nil {
-		return
-	}
+func (pooled *pooledCopyColumnar) resetForPool() bool {
 	st := pooled.stage
-	if st.batchRows > CopyStageBatchRows || cap(st.pending) > 256<<10 || cap(st.fieldScratch) > 64<<10 {
-		return
+	if st == nil || st.batchRows > CopyStageBatchRows || cap(pooled.bulkCols) > 256 {
+		return false
 	}
+	// Row counts bound the fixed-width slabs. Bound variable-width data both
+	// per column and across the batch so wide COPY statements cannot pin it.
+	budget := 8 << 20
 	for i := range st.slabs {
-		if cap(st.slabs[i].Data) > 1<<20 {
-			return
+		slab := &st.slabs[i]
+		if cap(slab.Data) > 1<<20 || cap(slab.Data) > budget {
+			return false
 		}
+		budget -= cap(slab.Data)
+		slab.Data = memlife.ReuseBytes(slab.Data, 1<<20)
 	}
 	clear(pooled.bulkCols)
+	st.opts = CopyStageOptions{}
+	st.pending = memlife.ReuseBytes(st.pending, 256<<10)
+	st.fieldScratch = memlife.ReuseBytes(st.fieldScratch, 64<<10)
 	st.Reset()
-	copyColumnarPool.Put(pooled)
+	return true
 }
 
 func (s *session) executeCopyFromStdinColumnar(
@@ -154,7 +159,7 @@ func (s *session) executeCopyFromStdinColumnar(
 		tx.rollback(ctx)
 		return asPGError(err)
 	}
-	defer pooled.release()
+	defer copyColumnarPool.Put(pooled)
 	stage := pooled.stage
 	bulkCols := pooled.bulkCols
 	lastJobReport := time.Now()

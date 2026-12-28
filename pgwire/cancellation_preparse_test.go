@@ -155,13 +155,11 @@ func newPreparseTestSession(t *testing.T) (*session, *bytes.Buffer) {
 	}
 	output := new(bytes.Buffer)
 	s := &session{
-		database:   "app",
-		user:       "tester",
-		params:     bytemap.NewBytesTable(len(parameters)),
-		statements: map[string]*prepared{},
-		portals:    map[string]*portal{},
-		sql:        &embeddedSession{runtime},
-		w:          newWriter(output, 16<<10),
+		database: "app",
+		user:     "tester",
+		params:   bytemap.NewBytesTable(len(parameters)),
+		sql:      &embeddedSession{runtime},
+		w:        newWriter(output, 16<<10),
 	}
 	for _, e := range parameters {
 		s.setParamRaw(e.canonical, e.p.initial)
@@ -247,7 +245,7 @@ func TestMaxExtendedParseCancellationPublishesNothingAndReusesSession(t *testing
 	if err := s.handleCancelableParse(); err != nil {
 		t.Fatalf("prepare stable statement: %v", err)
 	}
-	stable := s.statements["stable"]
+	stable, _ := s.statements.get("stable")
 	if stable == nil {
 		t.Fatal("stable statement was not published")
 	}
@@ -273,10 +271,10 @@ func TestMaxExtendedParseCancellationPublishesNothingAndReusesSession(t *testing
 	if *checks != 8 {
 		t.Fatalf("extended Parse cancellation checks = %d, want 8", *checks)
 	}
-	if s.statements["canceled"] != nil {
+	if got, _ := s.statements.get("canceled"); got != nil {
 		t.Fatal("canceled extended Parse published a statement")
 	}
-	if s.statements["stable"] != stable {
+	if got, _ := s.statements.get("stable"); got != stable {
 		t.Fatal("canceled extended Parse disturbed an existing statement")
 	}
 
@@ -286,7 +284,7 @@ func TestMaxExtendedParseCancellationPublishesNothingAndReusesSession(t *testing
 	if err := s.handleCancelableParse(); err != nil {
 		t.Fatalf("extended Parse after cancellation: %v", err)
 	}
-	if s.statements["after"] == nil {
+	if got, _ := s.statements.get("after"); got == nil {
 		t.Fatal("session did not publish a statement after cancellation")
 	}
 }

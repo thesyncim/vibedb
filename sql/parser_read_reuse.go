@@ -79,8 +79,6 @@ func (p *Parser) SessionReadRetainedBytes() (int64, bool) {
 	addSlice(readReuseSliceBytes(p.rows))
 	addSlice(readReuseSliceBytes(p.updateAssignments))
 	addSlice(readReuseSliceBytes(p.conflictAssignments))
-	addSlice(readReuseSliceBytes(p.cols))
-	addSlice(readReuseSliceBytes(p.keyPaths))
 	addSlice(readReuseSliceBytes(p.idxPaths))
 	addSlice(readReuseSliceBytes(p.cteScratch))
 	addSlice(readReuseSliceBytes(p.cteNameScratch))
@@ -119,6 +117,7 @@ func (p *Parser) canReuseForRead() bool {
 		p.lx.cancel == nil &&
 		p.lx.cancelErr == nil &&
 		p.commandParserState == nil &&
+		p.merge == nil &&
 		p.nested == nil &&
 		p.window == nil &&
 		p.correlation == nil &&
