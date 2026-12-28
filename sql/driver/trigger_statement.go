@@ -17,7 +17,7 @@ func (t *TriggerInfo) matchesEvent(event ast.TriggerEvent) bool {
 	return events&event != 0
 }
 
-func hasStatementTriggers(m *tableMeta, event ast.TriggerEvent) bool {
+func (m *tableMeta) hasStatementTriggers(event ast.TriggerEvent) bool {
 	if m == nil {
 		return false
 	}
@@ -32,7 +32,7 @@ func hasStatementTriggers(m *tableMeta, event ast.TriggerEvent) bool {
 
 // A statement has no OLD or NEW row. The same compiled action runs once
 // even when the mutation matches no rows. The caller owns rollback.
-func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emit triggerEmitter, agg *TransitionAggregates, tx ...TriggerTransaction) error {
+func (m *tableMeta) fireStatementTriggers(event ast.TriggerEvent, after bool, emit triggerEmitter, agg *TransitionAggregates, tx ...TriggerTransaction) error {
 	if m == nil {
 		return nil
 	}
@@ -43,21 +43,21 @@ func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emi
 			continue
 		}
 		if t.Transition {
-			if queryTransition(m, i) {
+			if m.queryTransition(i) {
 				if agg == nil {
 					return errTriggerShape
 				}
 				if err := agg.queries.emit(&m.compiledConstraintsFor().checks[i], emit); err != nil {
 					return err
 				}
-			} else if bufferedJoin(m, i) {
+			} else if m.bufferedJoin(i) {
 				if agg == nil {
 					return errTriggerShape
 				}
 				if err := agg.joins.emit(m, i, emit, tx...); err != nil {
 					return err
 				}
-			} else if p := aggregateProgram(m, i); p != nil {
+			} else if p := m.aggregateProgram(i); p != nil {
 				if err := agg.emitAggregate(p, start, emit); err != nil {
 					return err
 				}
@@ -65,7 +65,7 @@ func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emi
 			}
 			if len(tx) > 0 {
 				if sink, ok := tx[0].(interface{ EndTransitionInsert(*ast.Statement) error }); ok {
-					a := triggerForEvent(&m.compiledConstraintsFor().checks[i], event).action
+					a := m.compiledConstraintsFor().checks[i].triggerForEvent(event).action
 					if err := sink.EndTransitionInsert(a.insert); err != nil {
 						return err
 					}
@@ -74,7 +74,7 @@ func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emi
 			continue
 		}
 		check := &m.compiledConstraintsFor().checks[i]
-		if _, err := runRowTrigger(nil, triggerForEvent(check, event), *t, nil, nil, 0, emit, tx...); err != nil {
+		if _, err := runRowTrigger(nil, check.triggerForEvent(event), *t, nil, nil, 0, emit, tx...); err != nil {
 			return err
 		}
 	}
@@ -83,7 +83,7 @@ func fireStatementTriggers(m *tableMeta, event ast.TriggerEvent, after bool, emi
 
 // HasStatementTriggers reports whether event requires statement-level work.
 func (c *ClusterTableConstraints) HasStatementTriggers(event ast.TriggerEvent) bool {
-	return c != nil && hasStatementTriggers(c.meta, event)
+	return c != nil && c.meta.hasStatementTriggers(event)
 }
 
 // FireStatementTriggers executes the matching bindings in name order. Emit
@@ -92,5 +92,5 @@ func (c *ClusterTableConstraints) FireStatementTriggers(event ast.TriggerEvent, 
 	if c == nil {
 		return nil
 	}
-	return fireStatementTriggers(c.meta, event, after, emit, agg, tx...)
+	return c.meta.fireStatementTriggers(event, after, emit, agg, tx...)
 }

@@ -258,7 +258,7 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 		clear(args)
 		return nil, true, err
 	}
-	t := c.db.tables[plan.tableName]
+	t := c.db.tables.get(plan.tableName)
 	entry := c.db.pgftsIdx.lookup(plan.tableName, plan.colPath)
 	if t == nil || entry == nil || (t.meta != nil && !t.meta.tableCaps().Has(TableCapPopulated)) {
 		c.db.mu.RUnlock()

@@ -52,7 +52,7 @@ func TestLivePointCutSkipsEagerSnapshotFold(t *testing.T) {
 	var folds func() uint64
 	if err := sqlConn.Raw(func(dc any) error {
 		c := dc.(*conn)
-		tbl := c.db.tables["items"]
+		tbl := c.db.tables.get("items")
 		if tbl == nil || tbl.collection == nil {
 			return fmt.Errorf("items table missing")
 		}
@@ -241,7 +241,7 @@ func TestLivePointCutCompositePKChurnZeroFolds(t *testing.T) {
 	var folds func() uint64
 	if err := sqlConn.Raw(func(dc any) error {
 		c := dc.(*conn)
-		tbl := c.db.tables["events"]
+		tbl := c.db.tables.get("events")
 		if tbl == nil || tbl.collection == nil {
 			return fmt.Errorf("events table missing")
 		}

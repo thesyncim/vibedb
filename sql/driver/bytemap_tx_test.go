@@ -39,7 +39,7 @@ func TestBytemapSerialReadSetZeroAllocs(t *testing.T) {
 
 	// Resetting table state preserves bytemap backing storage for 0 allocs/run.
 	if a := testing.AllocsPerRun(500, func() {
-		resetTableState(state, "docs", transactionTableLayout{}, false)
+		state.reset("docs", transactionTableLayout{}, false)
 		state.serialReadBytes = 0
 		transaction.serialReadKeys = 0
 		transaction.serialReadBytes = 0

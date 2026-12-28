@@ -452,8 +452,8 @@ func testReplicatedChildStageBundleMovesIndexRelationRows(t *testing.T, unknownP
 	core.mu.RLock()
 	members, membersErr := replicatedApplyCheckpointMembers(childBase, core)
 	group := core.checkpointGroup
-	baseTable := core.tables["docs"].collection
-	indexTable := core.tables["email_claims"].collection
+	baseTable := core.tables.get("docs").collection
+	indexTable := core.tables.get("email_claims").collection
 	core.mu.RUnlock()
 	if membersErr != nil || group == nil || len(members) != 3 || !group.Owns(members) {
 		t.Fatalf("bundle child checkpoint group members=%d err=%v", len(members), membersErr)

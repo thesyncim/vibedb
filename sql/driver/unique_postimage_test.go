@@ -306,7 +306,7 @@ func TestSota9PointerCacheConcurrent(t *testing.T) {
 			defer wg.Done()
 			for step := range 200 {
 				p := paths[(id*17+step)%len(paths)]
-				cp, err := compileOneUniqueIndex(&indexMeta{Name: p, Paths: []string{p}, Unique: true})
+				cp, err := (&indexMeta{Name: p, Paths: []string{p}, Unique: true}).compileUniqueIndex()
 				if err != nil {
 					t.Errorf("compileOneUniqueIndex(%q): %v", p, err)
 					return

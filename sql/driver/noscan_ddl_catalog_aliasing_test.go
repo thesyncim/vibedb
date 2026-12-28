@@ -184,12 +184,12 @@ func TestNoscanTxDDLNameSetNoAliasingAndClone(t *testing.T) {
 }
 
 func TestNoscanDependentViewsDiamond(t *testing.T) {
-	views := map[string]*viewMeta{
+	views := testNameTable(map[string]*viewMeta{
 		"v_left":  {TableDependencies: []string{"base"}},
 		"v_right": {TableDependencies: []string{"base"}},
 		"v_top":   {ViewDependencies: []string{"v_left", "v_right"}},
 		"v_other": {TableDependencies: []string{"unrelated"}},
-	}
+	})
 	got := dependentViews(views, "base", false)
 	want := []string{"v_left", "v_right", "v_top"}
 	if !slices.Equal(got, want) {

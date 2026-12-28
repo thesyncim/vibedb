@@ -313,7 +313,7 @@ func (a *ReplicatedApply) ValidateWALBasePreparation(
 	}
 	base := core.catalog.ReplicatedShardStore
 	if core.checkpointGroup == nil || base == nil ||
-		!walBaseManifestMatchesMachine(a, certificate.Manifest, *base) {
+		!a.matchesWALBaseManifest(certificate.Manifest, *base) {
 		return ErrReplicatedApplyMismatch
 	}
 	if err := core.checkpointGroup.ValidateRetentionWitness(preparation.retention); err != nil {
@@ -399,7 +399,7 @@ func (a *ReplicatedApply) PublishWALGenerationSelection(
 	}
 	base := core.catalog.ReplicatedShardStore
 	if core.checkpointGroup == nil || base == nil ||
-		!walBaseManifestMatchesMachine(a, certificate.Manifest, *base) {
+		!a.matchesWALBaseManifest(certificate.Manifest, *base) {
 		core.mu.Unlock()
 		return ErrReplicatedApplyMismatch
 	}
@@ -482,7 +482,7 @@ func (a *ReplicatedApply) SettleGenerationActivation(
 	group := core.checkpointGroup
 	base := core.catalog.ReplicatedShardStore
 	if group == nil || base == nil || base.RelationCount == 0 ||
-		!walBaseManifestMatchesMachine(a, certificate.Manifest, *base) ||
+		!a.matchesWALBaseManifest(certificate.Manifest, *base) ||
 		!walBaseBindingMatches(certificate.Manifest.State.Binding, *base, a.identity.Placement.Range) {
 		return ErrReplicatedApplyMismatch
 	}
@@ -536,7 +536,7 @@ func (a *ReplicatedApply) LatchGenerationActivation(
 	}
 	base := core.catalog.ReplicatedShardStore
 	if core.checkpointGroup == nil || base == nil || base.RelationCount == 0 ||
-		!walBaseManifestMatchesMachine(a, certificate.Manifest, *base) ||
+		!a.matchesWALBaseManifest(certificate.Manifest, *base) ||
 		!walBaseBindingMatches(certificate.Manifest.State.Binding, *base, a.identity.Placement.Range) ||
 		a.machine.Applied() != certificate.Manifest.State.Applied {
 		return ErrReplicatedApplyMismatch
@@ -781,8 +781,7 @@ func walBaseBindingMatches(
 	return certified == want
 }
 
-func walBaseManifestMatchesMachine(
-	apply *ReplicatedApply,
+func (apply *ReplicatedApply) matchesWALBaseManifest(
 	manifest replicatedstate.SnapshotArtifactManifest,
 	base ReplicatedShardStoreIdentity,
 ) bool {

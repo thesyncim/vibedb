@@ -400,9 +400,9 @@ func reuseReservedSchemaDDLTarget(directory string, target *catalogFile, previou
 		if old.Table != relation.Table || validateStorageIdentity(old.Storage) != nil {
 			return fmt.Errorf("%w: retained relation %d identity differs", ErrReplicatedSchemaDDLConflict, i)
 		}
-		relation.Storage, target.Tables[relation.Table].Storage = old.Storage, old.Storage
+		relation.Storage, target.Tables.get(relation.Table).Storage = old.Storage, old.Storage
 	}
-	refreshSchemaDDLTargetIdentity(target)
+	target.refreshSchemaDDLTargetIdentity()
 	raw, err := appendCatalogJSON(nil, *target)
 	if err != nil || !bytes.Equal(raw, previousCatalog) {
 		return fmt.Errorf("%w: rebuilt target catalog identity differs: %v", ErrReplicatedSchemaDDLConflict, err)

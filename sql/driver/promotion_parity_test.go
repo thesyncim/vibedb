@@ -67,7 +67,7 @@ func TestPromotionDeclarationParity(t *testing.T) {
 }
 
 func TestCompareDeclaredColumnsFlatSlice(t *testing.T) {
-	if err := compareDeclaredColumns(nil, nil); err != nil {
+	if err := (*schemaMeta)(nil).checkDeclaredColumns(nil); err != nil {
 		t.Fatalf("nil schemas: %v", err)
 	}
 	base := &schemaMeta{
@@ -86,7 +86,7 @@ func TestCompareDeclaredColumnsFlatSlice(t *testing.T) {
 			{Path: "/z", DefaultSQL: "'ok'"},
 		},
 	}
-	if err := compareDeclaredColumns(base, same); err != nil {
+	if err := base.checkDeclaredColumns(same); err != nil {
 		t.Fatalf("matching rules rejected: %v", err)
 	}
 	mismatch := &schemaMeta{
@@ -96,13 +96,13 @@ func TestCompareDeclaredColumnsFlatSlice(t *testing.T) {
 			{Path: "/z", DefaultSQL: "'ok'"},
 		},
 	}
-	if err := compareDeclaredColumns(base, mismatch); err == nil {
+	if err := base.checkDeclaredColumns(mismatch); err == nil {
 		t.Fatal("expected duplicate-path last-write-wins mismatch error")
 	}
 	extra := &schemaMeta{
 		Fields: append(append([]schemaFieldMeta(nil), same.Fields...), schemaFieldMeta{Path: "/b", Identity: "BY DEFAULT"}),
 	}
-	if err := compareDeclaredColumns(base, extra); err == nil {
+	if err := base.checkDeclaredColumns(extra); err == nil {
 		t.Fatal("expected extra-rule error")
 	}
 }
@@ -131,7 +131,7 @@ func BenchmarkPromotionCompareDeclaredColumns(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		if err := compareDeclaredColumns(src, dst); err != nil {
+		if err := src.checkDeclaredColumns(dst); err != nil {
 			b.Fatal(err)
 		}
 	}

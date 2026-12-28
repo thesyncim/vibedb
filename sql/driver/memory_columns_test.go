@@ -66,8 +66,8 @@ func TestMemoryColumnsRoundTrip(t *testing.T) {
 		}
 		id++
 	}
-	m := &s.conn.temps.tables["facts"].rows
-	if plain.conn.temps.tables["facts"].rows.columns != nil {
+	m := &s.conn.temps.tables.get("facts").rows
+	if plain.conn.temps.tables.get("facts").rows.columns != nil {
 		t.Fatal("missing row reference")
 	}
 	if m.columns == nil || m.count != count || m.columns.gap == 0 || len(m.order) != 0 || len(m.pages) != 0 {
@@ -178,14 +178,14 @@ func TestMemoryColumnSnapshotsAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(1, "abc")
-	if s.conn.temps.tables["facts"].rows.columns == nil {
+	if s.conn.temps.tables.get("facts").rows.columns == nil {
 		t.Fatal("transaction expanded the table")
 	}
 	columnExec(t, s, "UPDATE facts SET n=n+4 WHERE id=1")
 	check(5, "abc")
 	memoryViewInt(t, s, "UPDATE facts SET n=n+9999 WHERE id=1 RETURNING n", 10004)
 	check(10004, "abc")
-	if s.conn.temps.tables["facts"].rows.columns == nil {
+	if s.conn.temps.tables.get("facts").rows.columns == nil {
 		t.Fatal("scalar edit expanded table")
 	}
 	columnExec(t, s, "DELETE FROM facts WHERE id=2")
@@ -256,7 +256,7 @@ func TestMemoryColumnsDictionary(t *testing.T) {
 		if _, err := p.Exec(t.Context(), []any{i, i, fmt.Sprintf("label%d", i)}); err != nil {
 			t.Fatal(err)
 		}
-		if (s.conn.temps.tables["facts"].rows.columns != nil) != (i < 256) {
+		if (s.conn.temps.tables.get("facts").rows.columns != nil) != (i < 256) {
 			t.Fatalf("unexpected layout at %d", i)
 		}
 	}
@@ -268,7 +268,7 @@ func TestMemoryColumnReuseLimits(t *testing.T) {
 	s := columnSession(t)
 	tc := s.conn.temps
 	columnExec(t, s, insertFact, 1, 7, "old")
-	m := &tc.tables["facts"].rows
+	m := &tc.tables.get("facts").rows
 	d := m.columns
 	columnExec(t, s, "TRUNCATE facts")
 	if tc.recycled != d || d == nil {
@@ -305,7 +305,7 @@ func TestMemoryColumnReuseLimits(t *testing.T) {
 func TestMemoryColumnBatchRewind(t *testing.T) {
 	s := columnSession(t)
 	columnExec(t, s, insertFact, 1, 11, "a")
-	d := s.conn.temps.tables["facts"].rows.columns
+	d := s.conn.temps.tables.get("facts").rows.columns
 	dict := d.fields[d.index("label")].text
 	p := runtimePrepare(t, s, insertFact+",(?,?,?)")
 	// Force a new key gap and dictionary entry before a later long label
@@ -313,7 +313,7 @@ func TestMemoryColumnBatchRewind(t *testing.T) {
 	before := len(dict.raw)
 	args := []any{7, 55, "b", 8, 88, strings.Repeat("x", maxColumnTextBytes+1)}
 	for range 30 {
-		if ok, err := p.statement.insertColumns(t.Context(), s.conn.temps.tables["facts"], args); err != nil || ok {
+		if ok, err := p.statement.insertColumns(t.Context(), s.conn.temps.tables.get("facts"), args); err != nil || ok {
 			t.Fatalf("expected fallback, got %v, %v", ok, err)
 		}
 		if dict.codes.Len() != 1 || len(dict.raw) != before || d.gap != 0 {

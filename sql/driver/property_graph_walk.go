@@ -212,7 +212,7 @@ func (w *graphWalk) expand(id uint32) error {
 	}
 	if w.edges != nil {
 		f := &w.edges.fks[link]
-		for i := f.heads[string(w.encoded(id))]; i != 0; {
+		for i, _ := f.heads.Get(w.encoded(id)); i != 0; {
 			if err := w.step(); err != nil {
 				return err
 			}

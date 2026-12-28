@@ -28,14 +28,14 @@ func (c *conn) hasTriggerFunctionLocked(name string) bool {
 		return false
 	}
 	if c.temps != nil {
-		for _, t := range c.temps.tables {
+		for _, t := range c.temps.tables.all {
 			if matches(t.meta) {
 				return true
 			}
 		}
 	}
 	if c.memory == nil {
-		for _, t := range c.db.tables {
+		for _, t := range c.db.tables.all {
 			if matches(t.meta) {
 				return true
 			}
@@ -91,7 +91,7 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 		if err := d.settleCatalogLocked(); err != nil {
 			return nil, err
 		}
-		if t := d.tables[tableName]; t != nil && !t.meta.isMaterializedView() {
+		if t := d.tables.get(tableName); t != nil && !t.meta.isMaterializedView() {
 			meta = t.meta
 		}
 	}
@@ -101,7 +101,7 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 	prev := meta.Triggers
 	view := TriggerTable{
 		Triggers: prev, PrimaryKey: meta.PrimaryKey, PrimaryKeys: meta.PrimaryKeys,
-		Declared: meta.Schema != nil && !meta.Columnar, Generated: hasGeneratedColumns(meta),
+		Declared: meta.Schema != nil && !meta.Columnar, Generated: meta.hasGeneratedColumns(),
 		Column: func(name string) (generated, found bool) {
 			for _, f := range meta.Schema.Fields {
 				if field, ok := unescapeTopLevelPointerKey(f.Path); ok && field == name {
@@ -145,18 +145,18 @@ func (c *conn) changeTrigger(ctx context.Context, s *ast.Statement) (driver.Resu
 	// Commit compares the table identity, not just its schema revision.
 	// Give the new incarnation its own conflict clock. Existing writers
 	// must retry before they can publish a row checked under the old rules.
-	current := d.tables[tableName]
-	replacement := cloneShadowTable(current)
+	current := d.tables.get(tableName)
+	replacement := current.cloneShadow()
 	replacement.file, replacement.collection = current.file, current.collection
 	replacement.meta.Triggers = next
-	d.catalog.Tables[tableName] = replacement.meta
+	d.catalog.Tables.set(tableName, replacement.meta)
 	published, err := d.persistCatalogLocked()
 	if !published {
-		d.catalog.Tables[tableName] = meta
+		d.catalog.Tables.set(tableName, meta)
 		return nil, err
 	}
 	replacement.schemaRev = d.nextTableSchemaRevLocked()
-	d.tables[tableName] = replacement
+	d.tables.set(tableName, replacement)
 	d.advanceLayoutEpochLocked()
 	if err != nil {
 		return nil, err
@@ -231,7 +231,7 @@ func decodeTriggers(c *vibejson.DecodeCursor, dst *[]triggerMeta) error {
 }
 
 // Legacy zero masks denote INSERT OR UPDATE only.
-func hasDeleteTriggers(m *tableMeta) bool {
+func (m *tableMeta) hasDeleteTriggers() bool {
 	if m != nil {
 		for i := range m.Triggers {
 			if m.Triggers[i].Events&uint8(ast.TriggerDelete) != 0 {

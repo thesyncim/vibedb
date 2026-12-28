@@ -55,7 +55,7 @@ func TestVRT1SQLCutoverPureStorageAndParity(t *testing.T) {
 	// which are read as documents.
 	rawDB := db.connector.db
 	rawDB.mu.RLock()
-	col := rawDB.tables["items"].collection
+	col := rawDB.tables.get("items").collection
 	rawDB.mu.RUnlock()
 	if col.TypedTupleSchema() == nil {
 		_ = sess.Close()

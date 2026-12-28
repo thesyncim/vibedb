@@ -43,7 +43,7 @@ func TestUnexpandedDMLViewRefusalCoversReturningTrees(t *testing.T) {
 	const source = `RETURNING (SELECT id FROM selected)`
 	position := strings.LastIndex(source, "selected")
 	connection := conn{db: new(database)}
-	connection.tx = &tx{conn: &connection, views: map[string]*viewMeta{"selected": {}}}
+	connection.tx = &tx{conn: &connection, views: testNameTable(map[string]*viewMeta{"selected": {}})}
 	returning := &sqlast.SelectStmt{From: []sqlast.TableRef{{
 		Name: "selected", Pos: position,
 	}}}
@@ -207,7 +207,7 @@ func TestDMLViewRebindValidationAbsentPathAllocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	views := map[string]*viewMeta{"unrelated": {}}
+	views := testNameTable(map[string]*viewMeta{"unrelated": {}})
 	allocations := testing.AllocsPerRun(1000, func() {
 		if err := rejectReboundPreparedDMLViewReferences(statement, views); err != nil {
 			t.Fatal(err)

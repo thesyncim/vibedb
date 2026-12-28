@@ -55,10 +55,10 @@ func TestTriggerRowImages(t *testing.T) {
 		}
 		return nil
 	}
-	if err = fireAfterImages(m, got, old, ast.TriggerUpdate, emit); err != nil {
+	if err = m.fireAfterImages(got, old, ast.TriggerUpdate, emit); err != nil {
 		t.Fatal(err)
 	}
-	if err = fireAfterImages(m, nil, old, ast.TriggerDelete, emit); err != nil || count != 2 {
+	if err = m.fireAfterImages(nil, old, ast.TriggerDelete, emit); err != nil || count != 2 {
 		t.Fatal(err, count)
 	}
 }
@@ -79,7 +79,7 @@ func BenchmarkTriggerImages(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if err = fireAfterImages(m, out, old, ast.TriggerUpdate, emit); err != nil {
+		if err = m.fireAfterImages(out, old, ast.TriggerUpdate, emit); err != nil {
 			b.Fatal(err)
 		}
 	}

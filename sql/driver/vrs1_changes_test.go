@@ -195,7 +195,7 @@ func TestVRS1QueriesAfterChanges(t *testing.T) {
 		if err := session.Commit(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if idx, _, ok := db.connector.db.tables["items"].collection.AttachedVRS1LiveWithDelta(); !ok {
+		if idx, _, ok := db.connector.db.tables.get("items").collection.AttachedVRS1LiveWithDelta(); !ok {
 			t.Fatalf("step %d: no columnar copy", step)
 		} else {
 			copies[idx] = true

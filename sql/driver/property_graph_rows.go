@@ -18,7 +18,7 @@ func (s *Session) WithGraphRows(ctx context.Context, name string, fn func(*Graph
 	g := s.conn.sessionGraphs()
 	var p *propertyGraph
 	if g != nil {
-		p = g.names[name]
+		p = g.names.get(name)
 	}
 	if p == nil {
 		var err error

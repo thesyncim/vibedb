@@ -156,9 +156,9 @@ func isVectorSQLType(sqlType string) bool {
 	return ok
 }
 
-// typedKindOfField is classifyTypedSQLType for a stored column. TEXT and
+// typedKind is classifyTypedSQLType for a stored column. TEXT and
 // BOOLEAN have no SQLType: the JSON type alone declares them.
-func typedKindOfField(f *schemaFieldMeta) (typedColumnKind, int) {
+func (f *schemaFieldMeta) typedKind() (typedColumnKind, int) {
 	if f.SQLType != "" {
 		return classifyTypedSQLType(f.SQLType)
 	}
@@ -171,14 +171,14 @@ func typedKindOfField(f *schemaFieldMeta) (typedColumnKind, int) {
 	return typedNone, 0
 }
 
-func compileTypedColumns(meta *tableMeta) []typedColumn {
+func (meta *tableMeta) compileTypedColumns() []typedColumn {
 	if meta == nil || meta.Schema == nil {
 		return nil
 	}
 	var cols []typedColumn
 	for i := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[i]
-		kind, dim := typedKindOfField(f)
+		kind, dim := f.typedKind()
 		if kind == typedNone {
 			continue
 		}
@@ -191,17 +191,17 @@ func compileTypedColumns(meta *tableMeta) []typedColumn {
 	return cols
 }
 
-// typedColumnsOf returns the table's typed columns, compiled once per
+// typedColumns returns the table's typed columns, compiled once per
 // table-layout epoch alongside its DEFAULT and CHECK runners.
-func typedColumnsOf(meta *tableMeta) []typedColumn {
+func (meta *tableMeta) typedColumns() []typedColumn {
 	if meta == nil || meta.Schema == nil {
 		return nil
 	}
 	return meta.compiledConstraintsFor().typed
 }
 
-func hasTypedColumns(meta *tableMeta) bool {
-	return len(typedColumnsOf(meta)) != 0
+func (meta *tableMeta) hasTypedColumns() bool {
+	return len(meta.typedColumns()) != 0
 }
 
 // columnInputError is a typed column's input-function failure. Like the
@@ -227,7 +227,7 @@ func (e *columnInputError) Unwrap() error {
 	return nil
 }
 
-func typedSyntaxError(col *typedColumn) error {
+func (col *typedColumn) syntaxError() error {
 	code := "22P02"
 	switch col.kind {
 	case typedTimestamp, typedTimestampTZ, typedDate, typedTime, typedTimeTZ, typedInterval:
@@ -237,14 +237,14 @@ func typedSyntaxError(col *typedColumn) error {
 		"invalid input syntax for type %s on column %q", typedColumnLabels[col.kind], col.key)}
 }
 
-func typedInputError(col *typedColumn, err error) error {
+func (col *typedColumn) inputError(err error) error {
 	if pe, ok := err.(*pginput.Error); ok && pe != pginput.ErrDateTimeSyntax {
 		return &columnInputError{code: pe.SQLState(), msg: fmt.Sprintf("%s on column %q", pe.Error(), col.key)}
 	}
-	return typedSyntaxError(col)
+	return col.syntaxError()
 }
 
-func vectorInputError(col *typedColumn, format string, args ...any) error {
+func (col *typedColumn) vectorInputError(format string, args ...any) error {
 	return &columnInputError{code: "22000", msg: fmt.Sprintf(format, args...) + fmt.Sprintf(" on column %q", col.key)}
 }
 
@@ -277,7 +277,7 @@ var coerceTypedScratchPool = sync.Pool{
 
 const coerceTypedScratchMaxBytes = 64 << 10
 
-func releaseCoerceTypedScratch(s *coerceTypedScratch) {
+func (s *coerceTypedScratch) release() {
 	if s == nil {
 		return
 	}
@@ -296,7 +296,7 @@ func releaseCoerceTypedScratch(s *coerceTypedScratch) {
 	coerceTypedScratchPool.Put(s)
 }
 
-func appendCoercePatch(scratch *coerceTypedScratch, colKey string, raw []byte, asJSONString bool) *coerceTypedScratch {
+func (scratch *coerceTypedScratch) appendPatch(colKey string, raw []byte, asJSONString bool) *coerceTypedScratch {
 	if scratch == nil {
 		scratch = coerceTypedScratchPool.Get().(*coerceTypedScratch)
 	}
@@ -522,7 +522,7 @@ func coerceTypedColumnsAt(document []byte, meta *tableMeta, maxDocumentBytes int
 // when canonicalizing timestamps or other typed columns. If nothing changes, it
 // returns document itself without copying.
 func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocumentBytes int, now time.Time) ([]byte, error) {
-	cols := typedColumnsOf(meta)
+	cols := meta.typedColumns()
 	if len(cols) == 0 {
 		return document, nil
 	}
@@ -556,7 +556,7 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 			keyText, _, textErr = key.AppendText(keyText[:0])
 			if textErr != nil {
 				releasePooledJSONIndex(poolBuf)
-				releaseCoerceTypedScratch(scratch)
+				scratch.release()
 				return nil, textErr
 			}
 			keyBytes = keyText
@@ -575,87 +575,49 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 			col.kind == typedBool && (val.Src[0] == 't' || val.Src[0] == 'f')) {
 			continue
 		}
-		if col.kind == typedBool {
-			out, changed, err := assignBool(col, &val, textScratch[:0])
-			if err != nil {
-				releasePooledJSONIndex(poolBuf)
-				releaseCoerceTypedScratch(scratch)
-				return nil, err
-			}
-			if changed {
-				scratch = appendCoercePatch(scratch, col.key, out, false)
-			}
-			continue
-		}
-		if col.kind >= typedInt2 {
-			var (
-				out     []byte
-				changed bool
-				err     error
-			)
-			if col.kind == typedFloat8 {
-				out, changed, err = assignFloat(col, val.Src, &val, textScratch[:0], outScratch[:0])
-			} else {
-				out, changed, err = assignInteger(col, val.Src, &val, textScratch[:0], outScratch[:0])
+		if col.kind >= typedVector {
+			var out []byte
+			var changed, quote bool
+			switch col.kind {
+			case typedBool:
+				out, changed, err = col.assignBool(&val, textScratch[:0])
+			case typedFloat8:
+				out, changed, err = col.assignFloat(val.Src, &val, textScratch[:0], outScratch[:0])
+			case typedInt2, typedInt4, typedInt8:
+				out, changed, err = col.assignInteger(val.Src, &val, textScratch[:0], outScratch[:0])
+			case typedVarchar, typedBPChar, typedText:
+				out, changed, err = col.assignText(&val, textScratch[:0])
+				quote = true
+			case typedNumeric:
+				out, changed, err = col.assignNumeric(&val, textScratch[:0], outScratch[:0])
+			case typedVector:
+				out, changed, err = col.canonicalVector(val.Src, vecScratch[:0], outScratch[:0])
 			}
 			if err != nil {
 				releasePooledJSONIndex(poolBuf)
-				releaseCoerceTypedScratch(scratch)
+				scratch.release()
 				return nil, err
 			}
 			if changed {
-				scratch = appendCoercePatch(scratch, col.key, out, false)
-			}
-			continue
-		}
-		if col.kind >= typedVarchar && col.kind <= typedText {
-			out, changed, err := assignText(col, &val, textScratch[:0])
-			if err != nil {
-				releasePooledJSONIndex(poolBuf)
-				releaseCoerceTypedScratch(scratch)
-				return nil, err
-			}
-			if changed {
-				scratch = appendCoercePatch(scratch, col.key, out, true)
-			}
-			continue
-		}
-		if col.kind == typedVector || col.kind == typedNumeric {
-			var (
-				out     []byte
-				changed bool
-				err     error
-			)
-			if col.kind == typedNumeric {
-				out, changed, err = assignNumeric(col, &val, textScratch[:0], outScratch[:0])
-			} else {
-				out, changed, err = canonicalVector(col, val.Src, vecScratch[:0], outScratch[:0])
-			}
-			if err != nil {
-				releasePooledJSONIndex(poolBuf)
-				releaseCoerceTypedScratch(scratch)
-				return nil, err
-			}
-			if changed {
-				scratch = appendCoercePatch(scratch, col.key, out, false)
+				scratch = scratch.appendPatch(col.key, out, quote)
 			}
 			continue
 		}
 		if len(val.Src) < 2 || val.Src[0] != '"' {
 			releasePooledJSONIndex(poolBuf)
-			releaseCoerceTypedScratch(scratch)
-			if err := assignmentMismatch(col, val.Src); err != nil {
+			scratch.release()
+			if err := col.assignmentMismatch(val.Src); err != nil {
 				return nil, err
 			}
-			return nil, typedSyntaxError(col)
+			return nil, col.syntaxError()
 		}
 		text, clean := val.StringBytes()
 		if !clean {
 			decoded, ok, decErr := val.AppendText(textScratch[:0])
 			if decErr != nil || !ok {
 				releasePooledJSONIndex(poolBuf)
-				releaseCoerceTypedScratch(scratch)
-				return nil, typedSyntaxError(col)
+				scratch.release()
+				return nil, col.syntaxError()
 			}
 			text = decoded
 		}
@@ -664,7 +626,7 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 				continue
 			}
 			if fastOut, ok := parseFastCanonicalTimestamp(outScratch[:0], text, col.kind == typedTimestampTZ); ok {
-				scratch = appendCoercePatch(scratch, col.key, fastOut, true)
+				scratch = scratch.appendPatch(col.key, fastOut, true)
 				continue
 			}
 		}
@@ -674,32 +636,32 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 		out, err := appendCanonicalTypedText(outScratch[:0], col, byteview.String(text), now)
 		if err != nil {
 			releasePooledJSONIndex(poolBuf)
-			releaseCoerceTypedScratch(scratch)
+			scratch.release()
 			return nil, err
 		}
 		if bytes.Equal(out, text) {
 			continue
 		}
-		scratch = appendCoercePatch(scratch, col.key, out, true)
+		scratch = scratch.appendPatch(col.key, out, true)
 	}
 	releasePooledJSONIndex(poolBuf)
 	if scratch == nil || len(scratch.patches) == 0 {
-		releaseCoerceTypedScratch(scratch)
+		scratch.release()
 		return document, nil
 	}
 	if dst != nil {
 		out, patchErr := patchJSONObjectInto(dst[:0], document, scratch.patches, maxDocumentBytes)
-		releaseCoerceTypedScratch(scratch)
+		scratch.release()
 		return out, patchErr
 	}
 	patched, err := patchJSONObjectInto(scratch.docBuf[:0], document, scratch.patches, maxDocumentBytes)
 	if err != nil {
-		releaseCoerceTypedScratch(scratch)
+		scratch.release()
 		return nil, err
 	}
 	owned := make([]byte, len(patched))
 	copy(owned, patched)
-	releaseCoerceTypedScratch(scratch)
+	scratch.release()
 	return owned, nil
 }
 
@@ -714,38 +676,38 @@ func appendCanonicalTypedText(dst []byte, col *typedColumn, text string, now tim
 		}
 		canonical, ok := sqlast.CanonicalizeTimestampForKind(text, kind)
 		if !ok {
-			return dst, typedSyntaxError(col)
+			return dst, col.syntaxError()
 		}
 		return append(dst, canonical...), nil
 	case typedDate:
 		d, err := pginput.ParseDate(text, now)
 		if err != nil {
-			return dst, typedInputError(col, err)
+			return dst, col.inputError(err)
 		}
 		return pginput.AppendDate(dst, d), nil
 	case typedTime, typedTimeTZ:
 		withZone := col.kind == typedTimeTZ
 		us, zone, err := pginput.ParseTime(text, withZone, now)
 		if err != nil {
-			return dst, typedInputError(col, err)
+			return dst, col.inputError(err)
 		}
 		return pginput.AppendTime(dst, us, zone, withZone), nil
 	case typedInterval:
 		iv, err := pginput.ParseInterval(text)
 		if err != nil {
-			return dst, typedInputError(col, err)
+			return dst, col.inputError(err)
 		}
 		return pginput.AppendInterval(dst, iv), nil
 	case typedUUID:
 		var u [16]byte
 		if !pginput.UUID(text, &u) {
-			return dst, typedSyntaxError(col)
+			return dst, col.syntaxError()
 		}
 		return pginput.AppendUUID(dst, &u), nil
 	case typedBytea:
 		out, err := pginput.AppendByteaHex(dst, text)
 		if err != nil {
-			return dst, typedInputError(col, err)
+			return dst, col.inputError(err)
 		}
 		return out, nil
 	}
@@ -755,26 +717,26 @@ func appendCanonicalTypedText(dst []byte, col *typedColumn, text string, now tim
 // canonicalVector validates a vector written as pgvector text ('[1,2,3]') or
 // as a JSON number array, enforces VECTOR(n), and returns the canonical JSON
 // array with each element rounded to float4 and printed in its shortest form.
-func canonicalVector(col *typedColumn, src []byte, vec []float32, dst []byte) ([]byte, bool, error) {
+func (col *typedColumn) canonicalVector(src []byte, vec []float32, dst []byte) ([]byte, bool, error) {
 	text := src
 	isString := len(src) > 0 && src[0] == '"'
 	if isString {
 		if len(src) < 2 || src[len(src)-1] != '"' || bytes.IndexByte(src[1:len(src)-1], '\\') >= 0 {
-			return nil, false, typedSyntaxError(col)
+			return nil, false, col.syntaxError()
 		}
 		text = src[1 : len(src)-1]
 	} else if len(src) == 0 || src[0] != '[' {
-		return nil, false, typedSyntaxError(col)
+		return nil, false, col.syntaxError()
 	}
 	vec, err := ext.ParseVectorTextF32(vec, text)
 	if err != nil {
-		return nil, false, typedSyntaxError(col)
+		return nil, false, col.syntaxError()
 	}
 	if len(vec) == 0 {
-		return nil, false, vectorInputError(col, "vector must have at least 1 dimension")
+		return nil, false, col.vectorInputError("vector must have at least 1 dimension")
 	}
 	if col.dim != 0 && len(vec) != col.dim {
-		return nil, false, vectorInputError(col, "expected %d dimensions, not %d", col.dim, len(vec))
+		return nil, false, col.vectorInputError("expected %d dimensions, not %d", col.dim, len(vec))
 	}
 	dst = append(dst, '[')
 	for i, v := range vec {
@@ -804,7 +766,7 @@ func (k typedColumnKind) integerBits() int {
 	return 64
 }
 
-func integerRangeError(col *typedColumn) error {
+func (col *typedColumn) integerRangeError() error {
 	return &columnInputError{code: "22003", msg: typedColumnLabels[col.kind] + " out of range"}
 }
 
@@ -814,7 +776,7 @@ func integerRangeError(col *typedColumn) error {
 // exponent rounds ties away from zero (the numeric-to-integer cast), and a
 // string goes through the integer input function (int2in/int4in/int8in).
 // Any other JSON kind is left to the schema check.
-func assignInteger(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
+func (col *typedColumn) assignInteger(src []byte, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
 	bits := col.kind.integerBits()
 	lo, hi := int64(-1)<<(bits-1), int64(1)<<(bits-1)-1
 	switch {
@@ -823,13 +785,13 @@ func assignInteger(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf
 	case src[0] == '-' || src[0] >= '0' && src[0] <= '9':
 		if v, exact := parsePlainJSONInt(src); exact {
 			if v < lo || v > hi {
-				return nil, false, integerRangeError(col)
+				return nil, false, col.integerRangeError()
 			}
 			return nil, false, nil
 		}
 		v, ok := query.RoundNumberToInt64(src)
 		if !ok || v < lo || v > hi {
-			return nil, false, integerRangeError(col)
+			return nil, false, col.integerRangeError()
 		}
 		return strconv.AppendInt(dst, v, 10), true, nil
 	case src[0] == '"':
@@ -837,7 +799,7 @@ func assignInteger(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf
 		if !clean {
 			decoded, ok, err := val.AppendText(textBuf)
 			if err != nil || !ok {
-				return nil, false, typedSyntaxError(col)
+				return nil, false, col.syntaxError()
 			}
 			text = decoded
 		}
@@ -845,21 +807,21 @@ func assignInteger(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf
 		switch err {
 		case nil:
 		case pginput.ErrIntegerRange:
-			return nil, false, integerRangeError(col)
+			return nil, false, col.integerRangeError()
 		default:
-			return nil, false, typedSyntaxError(col)
+			return nil, false, col.syntaxError()
 		}
 		return strconv.AppendInt(dst, v, 10), true, nil
 	}
-	return nil, false, assignmentMismatch(col, src)
+	return nil, false, col.assignmentMismatch(src)
 }
 
 // assignFloat is PostgreSQL's assignment of a number or text to a float8
 // column. A number already spelled as float8out spells it is stored as written.
 // NaN and the infinities have no JSON spelling; the schema check refuses them.
-func assignFloat(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
+func (col *typedColumn) assignFloat(src []byte, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
 	if len(src) == 0 || src[0] != '"' && src[0] != '-' && (src[0] < '0' || src[0] > '9') {
-		return nil, false, assignmentMismatch(col, src)
+		return nil, false, col.assignmentMismatch(src)
 	}
 	text, isText := src, src[0] == '"'
 	if isText {
@@ -868,7 +830,7 @@ func assignFloat(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf, 
 			var ok bool
 			var err error
 			if decoded, ok, err = val.AppendText(textBuf); err != nil || !ok {
-				return nil, false, typedSyntaxError(col)
+				return nil, false, col.syntaxError()
 			}
 		}
 		text = bytes.TrimSpace(decoded)
@@ -879,12 +841,12 @@ func assignFloat(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf, 
 	if !ok {
 		var err error
 		if v, err = strconv.ParseFloat(byteview.String(text), 64); errors.Is(err, strconv.ErrRange) || v == 0 && err == nil && bytes.ContainsAny(text, "123456789") {
-			return nil, false, floatRangeError(col)
+			return nil, false, col.floatRangeError()
 		}
 	}
 	if isText && !ok {
 		if valid, err := pginput.Float(byteview.String(text), 64, nil); err != nil || !valid {
-			return nil, false, typedSyntaxError(col)
+			return nil, false, col.syntaxError()
 		}
 	}
 	if math.IsNaN(v) || math.IsInf(v, 0) {
@@ -900,7 +862,7 @@ func assignFloat(col *typedColumn, src []byte, val *vibejson.RawValue, textBuf, 
 // isPlainFloatInt reports whether float8out spells v with its plain digits.
 func isPlainFloatInt(v int64) bool { return v > -1e15 && v < 1e15 }
 
-func floatRangeError(col *typedColumn) error {
+func (col *typedColumn) floatRangeError() error {
 	return &columnInputError{code: "22003", msg: typedColumnLabels[col.kind] + " out of range"}
 }
 
@@ -935,12 +897,12 @@ func parsePlainJSONInt(src []byte) (v int64, exact bool) {
 	return int64(mag), true
 }
 
-// typedAssignmentChanged reports whether a column's typed input function
+// typedAssignmentChangesTo reports whether a column's typed input function
 // differs between two layouts of one table, as ALTER COLUMN ... TYPE between
 // integer widths or from text to a date/time type does. Every existing row
 // must then be assigned to the new type again: a value that no longer fits
 // is 22003 and text is parsed, exactly as on INSERT.
-func typedAssignmentChanged(before, after *tableMeta) bool {
+func (before *tableMeta) typedAssignmentChangesTo(after *tableMeta) bool {
 	if after == nil || after.Schema == nil {
 		return false
 	}

@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -269,13 +270,13 @@ func (c *conn) conflictUpdateRow(
 		return nil, false, err
 	}
 	if rowActions {
-		if err := validateAfterBeforeRow(meta, finalDoc, c.sqlClock()); err != nil {
+		if err := meta.validateAfterBeforeRow(finalDoc, c.sqlClock()); err != nil {
 			return nil, false, err
 		}
 	} else if meta != nil {
 		// A table with row actions reaches here only from a statement that
 		// runs them; any other caller is refused rather than skip them.
-		if err := validateCheckConstraints(meta, finalDoc, c.sqlClock()); err != nil {
+		if err := meta.validateCheckConstraints(finalDoc, c.sqlClock()); err != nil {
 			return nil, false, err
 		}
 	}
@@ -285,7 +286,7 @@ func (c *conn) conflictUpdateRow(
 	return finalDoc, true, nil
 }
 
-func lookupJSONContainerColumn(meta *tableMeta, colName string) (allowed bool, declared bool) {
+func (meta *tableMeta) lookupJSONContainerColumn(colName string) (allowed bool, declared bool) {
 	if meta == nil || meta.Schema == nil || colName == "" {
 		return false, false
 	}
@@ -329,12 +330,11 @@ func applyColumnAssignments(
 	meta *tableMeta,
 	env ExprEnv,
 ) ([]byte, error) {
-	return applyColumnAssignmentsInto(nil, document, excluded, assignments, args, evaluated, maxBytes, meta, env)
+	return (*columnUpdateScratch)(nil).applyAssignments(document, excluded, assignments, args, evaluated, maxBytes, meta, env)
 }
 
 // A non-nil scratch borrows the result until the next point update.
-func applyColumnAssignmentsInto(
-	scratch *columnUpdateScratch,
+func (scratch *columnUpdateScratch) applyAssignments(
 	document []byte,
 	excluded []byte,
 	assignments []sqlast.UpdateAssignment,
@@ -360,9 +360,9 @@ func applyColumnAssignmentsInto(
 		materialized = make([]materializedAssignment, len(assignments))
 	}
 	const inlineAssignLimit = 8
-	var byColumn map[string]int
+	var byColumn bytemap.Table[uint32]
 	if len(assignments) > inlineAssignLimit {
-		byColumn = make(map[string]int, len(assignments))
+		byColumn.Reserve(len(assignments))
 	}
 	hasExcluded := false
 	expressions := 0
@@ -419,7 +419,7 @@ func applyColumnAssignmentsInto(
 			}
 			kind := (vibejson.RawValue{Src: value}).Kind()
 			if kind == jsondoc.Object || kind == jsondoc.Array {
-				allowed, declared := lookupJSONContainerColumn(meta, assignments[i].Column)
+				allowed, declared := meta.lookupJSONContainerColumn(assignments[i].Column)
 				if !declared {
 					allowed = assignments[i].Expr.Kind == sqlast.ScalarFunc ||
 						assignments[i].Expr.Kind == sqlast.ScalarCast
@@ -441,7 +441,7 @@ func applyColumnAssignmentsInto(
 			hasExcluded = true
 		} else if assignments[i].Value.Kind == sqlast.OperandDefault {
 			var err error
-			value, err = resolveUpdateAssignmentDefault(meta, assignments[i].Column, maxBytes, env)
+			value, err = meta.resolveUpdateAssignmentDefault(assignments[i].Column, maxBytes, env)
 			if err != nil {
 				return nil, err
 			}
@@ -457,8 +457,8 @@ func applyColumnAssignmentsInto(
 			value:      value,
 			lastMember: -1,
 		}
-		if byColumn != nil {
-			byColumn[assignments[i].Column] = i
+		if len(assignments) > inlineAssignLimit {
+			byColumn.PutString(assignments[i].Column, uint32(i))
 		}
 	}
 	if expression != expressions {
@@ -518,7 +518,7 @@ func applyColumnAssignmentsInto(
 			}
 			kind := (vibejson.RawValue{Src: materialized[i].value}).Kind()
 			if kind == jsondoc.Object || kind == jsondoc.Array {
-				if meta != nil && !isJSONColumn(meta, assignments[i].Value.Text) && !isJSONColumn(meta, assignments[i].Column) {
+				if meta != nil && !meta.isJSONColumn(assignments[i].Value.Text) && !meta.isJSONColumn(assignments[i].Column) {
 					return nil, fmt.Errorf(
 						"vibedb: EXCLUDED column %q is not a scalar",
 						assignments[i].Value.Text,
@@ -560,8 +560,8 @@ func applyColumnAssignmentsInto(
 			keyText, _ = key.AppendText(keyText[:0])
 			keyBytes = keyText
 		}
-		if byColumn != nil {
-			if assignment, assigned := byColumn[byteview.String(keyBytes)]; assigned {
+		if len(assignments) > inlineAssignLimit {
+			if assignment, assigned := byColumn.Get(keyBytes); assigned {
 				// JSON lookup semantics are last-occurrence-wins. Replacing only the
 				// effective member preserves every shadowed duplicate byte-for-byte.
 				materialized[assignment].lastMember = member
@@ -881,7 +881,7 @@ func validateUpsertColumnAssignments(
 		}
 		value := assignment.Value
 		if value.Kind == sqlast.OperandExcluded &&
-			!declaredTopLevelColumn(meta, value.Text) {
+			!meta.declaredTopLevelColumn(value.Text) {
 			return &query.RelationColumnError{
 				Relation: "EXCLUDED",
 				Column:   value.Text,
@@ -995,7 +995,7 @@ func validateUpsertScalarPath(
 	column := path.Segments[0].Key
 	if unresolved {
 		matches := 0
-		if declaredTopLevelColumn(meta, column) {
+		if meta.declaredTopLevelColumn(column) {
 			// The target row and EXCLUDED expose the same declared columns.
 			// A bare declared name therefore matches both namespaces.
 			matches = 2
@@ -1007,7 +1007,7 @@ func validateUpsertScalarPath(
 			Pos:      path.Pos,
 		}
 	}
-	if declaredTopLevelColumn(meta, column) {
+	if meta.declaredTopLevelColumn(column) {
 		return nil
 	}
 	return &query.RelationColumnError{
@@ -1045,14 +1045,14 @@ func validateDeclaredColumnAssignment(
 	meta *tableMeta,
 	assignment sqlast.UpdateAssignment,
 ) error {
-	if !declaredTopLevelColumn(meta, assignment.Column) {
+	if !meta.declaredTopLevelColumn(assignment.Column) {
 		return &query.RelationColumnError{
 			Relation: table,
 			Column:   assignment.Column,
 			Pos:      assignment.Pos,
 		}
 	}
-	if isGeneratedColumn(meta, assignment.Column) && assignment.Value.Kind != sqlast.OperandDefault {
+	if meta.isGeneratedColumn(assignment.Column) && assignment.Value.Kind != sqlast.OperandDefault {
 		return fmt.Errorf(
 			"%w: column %q can only be updated to DEFAULT",
 			ErrGeneratedColumnWrite, assignment.Column,
@@ -1061,7 +1061,7 @@ func validateDeclaredColumnAssignment(
 	return nil
 }
 
-func declaredTopLevelColumn(meta *tableMeta, column string) bool {
+func (meta *tableMeta) declaredTopLevelColumn(column string) bool {
 	var scratch [128]byte
 	pointer := appendUpdateColumnPointer(scratch[:0], column)
 	if meta == nil || meta.Schema == nil {
@@ -1109,8 +1109,7 @@ func validateColumnAssignmentBindings(
 	return nil
 }
 
-func resolveUpdateAssignmentDefault(
-	meta *tableMeta,
+func (meta *tableMeta) resolveUpdateAssignmentDefault(
 	column string,
 	maxBytes int,
 	env ExprEnv,
@@ -1138,7 +1137,7 @@ func resolveUpdateAssignmentDefault(
 			return strconv.AppendInt(nil, v, 10), nil
 		}
 		if f.DefaultSQL != "" {
-			val, err := evalDefaultExpressionJSONForMeta(meta, column, f.DefaultSQL, maxBytes, env)
+			val, err := meta.evalDefaultExpressionJSON(column, f.DefaultSQL, maxBytes, env)
 			if err != nil {
 				return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", column, err)
 			}
@@ -1176,7 +1175,7 @@ func encodeAssignmentScalarInto(buf []byte, operand sqlast.Operand, args []any, 
 			return nil, errors.New("vibedb: invalid numeric parameter")
 		}
 		return append(buf, operand.Text...), nil
-	case operand.Kind == sqlast.OperandString && !(operand.Text == "null" && isJSONColumn(meta, column)) && utf8.ValidString(operand.Text):
+	case operand.Kind == sqlast.OperandString && !(operand.Text == "null" && meta.isJSONColumn(column)) && utf8.ValidString(operand.Text):
 		return appendJSONString(buf, operand.Text), nil
 	}
 	value, err := operandValueWithValidation(operand, args, false, true, meta, column)

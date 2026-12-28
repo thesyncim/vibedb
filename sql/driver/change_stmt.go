@@ -191,7 +191,7 @@ func (c *conn) mutationTargetSource(t *tx, m *txStatement, where *sqlast.Expr, a
 		return source, err
 	}
 	bounds, bounded, empty, err := c.bindPrimaryRangeProgram(
-		keyRangeProgram(state.incarnation, where), args, state.limits.MaxKeyBytes)
+		state.incarnation.keyRangeProgram(where), args, state.limits.MaxKeyBytes)
 	switch {
 	case err != nil:
 		return query.Source{}, err
@@ -212,7 +212,7 @@ func (c *conn) mutationTargetSource(t *tx, m *txStatement, where *sqlast.Expr, a
 }
 
 // keyRangeProgram returns the key range where allows, or nil for all keys.
-func keyRangeProgram(t *table, where *sqlast.Expr) *primaryRangeProgram {
+func (t *table) keyRangeProgram(where *sqlast.Expr) *primaryRangeProgram {
 	if len(t.primaries) > 1 {
 		return compileCompositePrimaryRangeProgram(where, t.meta.PrimaryKeys)
 	}
@@ -232,7 +232,7 @@ func (c *conn) beginUpdateRows(u *updateRows, statement *query.DMLStatement, arg
 	if c.db != nil {
 		u.extensions, u.functions = c.db.extensions, c.db.wasmFuncs
 	}
-	u.triggers = hasTriggerActions(table.meta)
+	u.triggers = table.meta.hasTriggerActions()
 	u.synthetic = isSyntheticRowID(table.meta.PrimaryKey)
 
 	update := statement.Tree().Update

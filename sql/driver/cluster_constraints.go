@@ -239,7 +239,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 		}
 	}
 	if len(triggers) > 0 {
-		if err := validateReplicatedTriggers(&tableMeta{Schema: schemaMetaFrom(compiledSchema), Triggers: triggers, Columnar: sota5EqFoldASCII(ct.AccessMethod, "columnar")}); err != nil {
+		if err := (&tableMeta{Schema: schemaMetaFrom(compiledSchema), Triggers: triggers, Columnar: sota5EqFoldASCII(ct.AccessMethod, "columnar")}).validateReplicatedTriggers(); err != nil {
 			return nil, err
 		}
 	}
@@ -373,7 +373,7 @@ func (c *ClusterTableConstraints) IsJSONColumn(colName string) bool {
 	if c == nil || !c.hasJSONCols {
 		return false
 	}
-	return isJSONColumn(c.meta, colName)
+	return c.meta.isJSONColumn(colName)
 }
 
 // CoerceJSONColumns unwraps single-quoted JSON object/array string literals
@@ -402,7 +402,7 @@ func (c *ClusterTableConstraints) CoerceTypedColumns(document []byte, maxDocumen
 
 // HasDeleteTriggers distinguishes DELETE from writes that supply NEW.
 func (c *ClusterTableConstraints) HasDeleteTriggers() bool {
-	return c != nil && hasDeleteTriggers(c.meta)
+	return c != nil && c.meta.hasDeleteTriggers()
 }
 
 // HasTriggers reports whether the table declares a row trigger.
@@ -550,7 +550,7 @@ func (c *ClusterTableConstraints) ValidateUpdateAssignments(assignments []vibesq
 		return nil
 	}
 	for i := range assignments {
-		if isGeneratedColumn(c.meta, assignments[i].Column) && assignments[i].Value.Kind != vibesql.OperandDefault {
+		if c.meta.isGeneratedColumn(assignments[i].Column) && assignments[i].Value.Kind != vibesql.OperandDefault {
 			return fmt.Errorf("%w: column %q", ErrGeneratedColumnWrite, assignments[i].Column)
 		}
 	}
@@ -564,7 +564,7 @@ func (c *ClusterTableConstraints) ValidateCheck(document []byte, clock query.Clo
 	if c == nil || !c.hasCheck {
 		return nil
 	}
-	return validateAfterBeforeRow(c.meta, document, clock)
+	return c.meta.validateAfterBeforeRow(document, clock)
 }
 
 type dryRunSequenceProvider struct{}

@@ -150,7 +150,7 @@ func (p *uniqueProbe) find(ctx context.Context, base *uniqueBase, x int, docs []
 	}
 	if !built {
 		n := 0
-		return rangeTableSnapshotRaw(base.table, base.snapshot, base.maxKeyBytes, func(key, doc []byte) error {
+		return base.table.rangeSnapshotRaw(base.snapshot, base.maxKeyBytes, func(key, doc []byte) error {
 			if n++; n&1023 == 0 {
 				if err := contextCheckpoint(ctx); err != nil {
 					return err

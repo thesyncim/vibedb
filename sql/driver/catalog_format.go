@@ -28,11 +28,11 @@ var catalogFormatMigrations = func() *clusterversion.FormatMigrationRegistry[*ca
 	return &reg
 }()
 
-// migrateCatalogFormatOnOpen validates c.FormatVersion against
+// migrateFormatOnOpen validates c.FormatVersion against
 // [clusterversion.MinReadableFormatVersion, clusterversion.CurrentFormatVersion]
 // and applies registered monotonic forward migrations in memory.
 // Legacy catalogs without format_version are treated as FormatV1_0.
-func migrateCatalogFormatOnOpen(c *catalogFile) (int, error) {
+func (c *catalogFile) migrateFormatOnOpen() (int, error) {
 	if c == nil {
 		return 0, fmt.Errorf("vibedb: nil catalog")
 	}

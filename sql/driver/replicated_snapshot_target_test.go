@@ -39,7 +39,7 @@ func TestReplicatedSnapshotTargetHostPreparationGuards(t *testing.T) {
 			}
 			defer collection.Close()
 			core := &database{path: filepath.Join(root, "catalog.vdb"), dataDir: root, catalog: catalog,
-				tables: map[string]*table{"docs": {meta: catalog.Tables["docs"], collection: collection}}, syncDir: func(path string) error {
+				tables: testNameTable(map[string]*table{"docs": {meta: catalog.Tables.get("docs"), collection: collection}}), syncDir: func(path string) error {
 					directory, openErr := os.Open(path)
 					if openErr != nil {
 						return openErr

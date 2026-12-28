@@ -188,7 +188,7 @@ func TestInsertOnConflictDoUpdateMaintainsLocalExactIndex(t *testing.T) {
 	}
 
 	database.connector.db.mu.RLock()
-	collection := database.connector.db.tables["docs"].collection
+	collection := database.connector.db.tables.get("docs").collection
 	database.connector.db.mu.RUnlock()
 	if collection == nil {
 		t.Fatal("indexed table was not materialized")

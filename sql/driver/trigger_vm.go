@@ -76,7 +76,7 @@ func (f *triggerVMFrame) ExecMutation(_ context.Context, i int, locals []sqlfunc
 	return f.emit(f.owner.inserts[i], op.Text, args)
 }
 
-func runTriggerVM(a *triggerProgram, s *triggerScratch, cur query.Cursor, dst, doc []byte, maxBytes int, emit triggerEmitter, tx ...TriggerTransaction) ([]byte, error) {
+func (a *triggerProgram) runVM(s *triggerScratch, cur query.Cursor, dst, doc []byte, maxBytes int, emit triggerEmitter, tx ...TriggerTransaction) ([]byte, error) {
 	fn := a.fn
 	if s.vm == nil {
 		n := 0

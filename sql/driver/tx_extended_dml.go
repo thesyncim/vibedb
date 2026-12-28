@@ -104,9 +104,9 @@ func (t *tx) admitStagedMutations(tableName string, state *txTable, staged []sta
 	return nil
 }
 
-func txTableDocumentKey(state *txTable, document []byte, maxKeyBytes int) (string, error) {
+func (state *txTable) documentKey(document []byte, maxKeyBytes int) (string, error) {
 	if state.incarnation != nil {
-		return tableDocumentKey(state.incarnation, document, maxKeyBytes)
+		return state.incarnation.documentKey(document, maxKeyBytes)
 	}
 	return documentKey(document, state.primaryKey, state.primary, maxKeyBytes)
 }

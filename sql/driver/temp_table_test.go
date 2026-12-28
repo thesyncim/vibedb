@@ -651,7 +651,7 @@ func TestTempTableMultiUniqueIndexReuseAndAmbiguousDropIndex(t *testing.T) {
 		{Name: "uq_a", Paths: []string{"/a"}, Unique: true},
 		{Name: "uq_b", Paths: []string{"/b"}, Unique: true},
 	}
-	if err := validateTempUniqueIndexOverDocs(tbl, idxs, &tbl.rows); err != nil {
+	if err := tbl.validateUniqueIndexOverDocs(idxs, &tbl.rows); err != nil {
 		t.Fatalf("expected disjoint unique values across two indexes, got: %v", err)
 	}
 	// Duplicate on the second index must still be caught.
@@ -664,7 +664,7 @@ func TestTempTableMultiUniqueIndexReuseAndAmbiguousDropIndex(t *testing.T) {
 		t.Fatalf("exec dup: %v", err)
 	}
 	_ = p.Close()
-	if err := validateTempUniqueIndexOverDocs(tbl, idxs, &tbl.rows); !errors.Is(err, ErrUniqueConstraint) {
+	if err := tbl.validateUniqueIndexOverDocs(idxs, &tbl.rows); !errors.Is(err, ErrUniqueConstraint) {
 		t.Fatalf("expected ErrUniqueConstraint on second index, got: %v", err)
 	}
 

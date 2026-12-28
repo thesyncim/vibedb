@@ -5,7 +5,6 @@ import (
 	sqldriver "database/sql/driver"
 	"fmt"
 	"io"
-	"maps"
 	"strconv"
 	"strings"
 	"time"
@@ -388,18 +387,18 @@ func (c *conn) queryMutationCTE(
 			return nil, ErrReadOnlyTransaction
 		}
 		before := tc.tables
-		staged := maps.Clone(before)
+		staged := before.clone()
 		for _, sub := range prepared {
 			target, ok := tableTargetRequiringBaseRelation(sub.stmt.tree)
 			if !ok {
 				return nil, fmt.Errorf("vibedb: unsupported mutation CTE target")
 			}
 			name, _ := stripPGTempPrefix(target.name)
-			if before[name] == nil {
+			if before.get(name) == nil {
 				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 			}
-			if staged[name] == before[name] {
-				staged[name] = before[name].clone()
+			if staged.get(name) == before.get(name) {
+				staged.set(name, before.get(name).clone())
 			}
 		}
 		outerTx := tc.inTx

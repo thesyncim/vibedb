@@ -253,7 +253,7 @@ func (s *txCopyBulkSlab) appendBatch(cols []CopyColumnBatch, rows int) error {
 				raw := cb.BytesAt(r)
 				if cm.typed.kind == typedVarchar || cm.typed.kind == typedBPChar {
 					var err error
-					if raw, err = cutText(&cm.typed, raw); err != nil {
+					if raw, err = cm.typed.cutText(raw); err != nil {
 						s.spareChunks = append(s.spareChunks, chunk)
 						rollback()
 						return err
@@ -399,7 +399,7 @@ func borrowCopySlab(cols []copyBulkColMeta, pkPos int, limits durable.Options, n
 	return s
 }
 
-func releaseCopySlab(s *txCopyBulkSlab) {
+func (s *txCopyBulkSlab) release() {
 	if s == nil {
 		return
 	}
@@ -569,7 +569,7 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 					}
 					if aligned {
 						for h := range holes {
-							dst[h] = toStoreioColumn(&ch.cols[h], off, maxCount)
+							dst[h] = ch.cols[h].toStoreioColumn(off, maxCount)
 						}
 						return dst
 					}
@@ -640,7 +640,7 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 					off = 0
 				}
 				for h := range holes {
-					dst[h] = toStoreioColumn(&s.winScratch[h], 0, maxCount)
+					dst[h] = s.winScratch[h].toStoreioColumn(0, maxCount)
 				}
 				return dst
 			}
@@ -673,14 +673,14 @@ func (s *txCopyBulkSlab) buildTypedIngestSource() (*durable.CopyTypedIngestSourc
 				}
 			}
 			for h := range holes {
-				dst[h] = toStoreioColumn(&s.winScratch[h], 0, maxCount)
+				dst[h] = s.winScratch[h].toStoreioColumn(0, maxCount)
 			}
 			return dst
 		},
 	}, nil
 }
 
-func toStoreioColumn(c *copySlabColChunk, off, n int) storeio.TypedIngestColumn {
+func (c *copySlabColChunk) toStoreioColumn(off, n int) storeio.TypedIngestColumn {
 	out := storeio.TypedIngestColumn{
 		NullCount: c.nullCount,
 	}
@@ -729,7 +729,7 @@ func (state *txTable) materializeCopyBulkSlab() error {
 		return nil
 	}
 	state.copySlab = nil
-	defer releaseCopySlab(s)
+	defer s.release()
 	if s.rows == 0 {
 		return nil
 	}

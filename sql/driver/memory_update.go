@@ -69,7 +69,7 @@ func (c *conn) updateMemoryPoint(
 			evaluated = &cur
 		}
 		seq := c.exprEnv()
-		doc, err = applyColumnAssignmentsInto(w, old, nil, tree.Assignments, args, evaluated, maxBytes, tbl.meta, seq)
+		doc, err = w.applyAssignments(old, nil, tree.Assignments, args, evaluated, maxBytes, tbl.meta, seq)
 		if err != nil {
 			return nil, err
 		}
@@ -84,7 +84,7 @@ func (c *conn) updateMemoryPoint(
 		if err = validateDocument(tbl.schema, doc, maxBytes, &w.tape); err != nil {
 			return nil, err
 		}
-		if err = validateCheckConstraints(tbl.meta, doc, c.sqlClock()); err != nil {
+		if err = tbl.meta.validateCheckConstraints(doc, c.sqlClock()); err != nil {
 			return nil, err
 		}
 		defer c.resetInsertKeyRaw()
@@ -308,7 +308,7 @@ func (a *memoryChangeAccess) RollbackTo(context.Context, tableaccess.Mark) error
 	// replacing c.temps.tables[t.name] with a clone of the post-Apply state.
 	// Undo this statement's writes on that live table so parent rows revert too.
 	if a.c != nil && a.c.temps != nil {
-		if live := a.c.temps.tables[t.name]; live != nil && live != t {
+		if live := a.c.temps.tables.get(t.name); live != nil && live != t {
 			t = live
 			a.table = live
 		}
@@ -616,10 +616,10 @@ func (c *conn) changeRowsMemory(
 	}
 	isUpdate := s.mutation.Kind() == query.DMLUpdate
 	event := sqlast.TriggerDelete
-	actions := hasDeleteTriggers(tbl.meta)
+	actions := tbl.meta.hasDeleteTriggers()
 	if isUpdate {
 		event = sqlast.TriggerUpdate
-		actions = hasTriggerActions(tbl.meta)
+		actions = tbl.meta.hasTriggerActions()
 	}
 	var triggers dmlTriggers
 	if actions {

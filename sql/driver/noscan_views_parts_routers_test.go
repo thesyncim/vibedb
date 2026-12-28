@@ -159,7 +159,7 @@ func TestNoscanPrunePartitionsDedup(t *testing.T) {
 		},
 		DefaultChild: "p_def",
 	}
-	matched, pruned, total := prunePartitions(pm, partitionRange{
+	matched, pruned, total := pm.prune(partitionRange{
 		hasPoints: true,
 		isNum:     true,
 		points: []partitionPoint{
@@ -186,7 +186,7 @@ func TestNoscanSchemaMetaFieldPositions(t *testing.T) {
 		{Path: "/a"},
 		{Path: "/b"},
 	}}
-	preserveSchemaFieldMetadata(dst, src)
+	dst.preserveFieldMetadata(src)
 	if dst.Fields[0].Path != "/c" || dst.Fields[0].DefaultSQL != "'x'" || dst.Fields[1].Path != "/a" || dst.Fields[2].Path != "/b" || dst.Fields[3].Path != "/d" {
 		t.Fatalf("unexpected field order: %+v", dst.Fields)
 	}

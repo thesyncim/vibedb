@@ -29,7 +29,7 @@ type MergeTable struct {
 	Columns []MergeColumn
 }
 
-func mergeTableOf(meta *tableMeta) (t MergeTable) {
+func (meta *tableMeta) mergeTable() (t MergeTable) {
 	if meta.Schema == nil {
 		return t
 	}
@@ -354,8 +354,8 @@ func (p *MergePlan) writeChoice(sb *strings.Builder, m *sqlast.MergeStmt, matche
 
 // mergeTriggers selects MERGE's trigger work: the events its WHEN clauses
 // name, in INSERT, UPDATE, DELETE order. DO NOTHING names none.
-func mergeTriggers(owner *stmt, meta *tableMeta, m *sqlast.MergeStmt) dmlTriggers {
-	if !hasTriggerActions(meta) {
+func (owner *stmt) mergeTriggers(meta *tableMeta, m *sqlast.MergeStmt) dmlTriggers {
+	if !meta.hasTriggerActions() {
 		return dmlTriggers{owner: owner, meta: meta}
 	}
 	var events [3]sqlast.TriggerEvent
@@ -518,7 +518,7 @@ func (mc *memoryMergeCommit) Done(ctx context.Context) error {
 		w.tbl.nextRowID = w.staged.nextRowID
 		return nil
 	}
-	w.c.temps.tables[w.tbl.name] = w.staged
+	w.c.temps.tables.set(w.tbl.name, w.staged)
 	return nil
 }
 
@@ -560,7 +560,7 @@ func (c *conn) runFileMerge(
 	if t.isolation == IsolationSerializable {
 		t.markSerializableRead(m.TargetTable)
 	}
-	state, ok := t.tables[m.TargetTable]
+	state, ok := t.tables.find(m.TargetTable)
 	if !ok || !t.shadowTableExists(m.TargetTable) {
 		return 0, nil, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
 	}
@@ -585,7 +585,7 @@ func (c *conn) runFileMerge(
 			var key string
 			var err error
 			if state.incarnation != nil && len(state.incarnation.primaries) > 1 {
-				key, err = tableDocumentKey(state.incarnation, doc, state.limits.MaxKeyBytes)
+				key, err = state.incarnation.documentKey(doc, state.limits.MaxKeyBytes)
 			} else {
 				key, err = documentKey(doc, state.primaryKey, state.primary, state.limits.MaxKeyBytes)
 			}

@@ -166,7 +166,7 @@ func (w *CopyBulkWriter) WriteBatch(cols []CopyColumnBatch, rows int) error {
 				raw := cb.BytesAt(r)
 				if cm.typed.kind == typedVarchar || cm.typed.kind == typedBPChar {
 					var err error
-					if raw, err = cutText(&cm.typed, raw); err != nil {
+					if raw, err = cm.typed.cutText(raw); err != nil {
 						return err
 					}
 				}

@@ -26,7 +26,7 @@ func (c *conn) runJoinFilterLocked(
 	collections := c.joinCatalog[:0]
 	hasColumnarDep := false
 	for _, dep := range deps {
-		tbl := c.db.tables[dep.name]
+		tbl := c.db.tables.get(dep.name)
 		if tbl == nil {
 			c.releaseJoinCatalog(collections)
 			return query.Cursor{}, missingTableDependency(dep.name, dep.pos, false)
@@ -52,7 +52,7 @@ func (c *conn) runJoinFilterLocked(
 		var bounds primaryRangeBinding
 		var bounded, empty bool
 		bounds, bounded, empty, err = c.bindPrimaryRangeProgram(
-			keyRangeProgram(t, filterTree.Where), args, t.collection.MaxKeyBytes())
+			t.keyRangeProgram(filterTree.Where), args, t.collection.MaxKeyBytes())
 		if empty {
 			src = query.FromSnapshot(store.Snapshot{})
 		} else if bounded {
@@ -94,7 +94,7 @@ func (c *conn) matchingJoinKeysLocked(
 	var seen bytemap.Set
 	var keys []string
 	for cursor.Next() {
-		key, err := joinedTargetKey(t, &cursor, width, limits.MaxKeyBytes)
+		key, err := t.joinedTargetKey(&cursor, width, limits.MaxKeyBytes)
 		if err != nil {
 			return nil, err
 		}

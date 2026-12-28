@@ -134,11 +134,11 @@ func (s *stmt) captureMutationInto(
 	if err := d.validateViewTableTargetLocked(s.mutation.Tree()); err != nil {
 		return err
 	}
-	t, ok := d.tables[s.mutation.Table()]
+	t, ok := d.tables.find(s.mutation.Table())
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Table())
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return err
 	}
@@ -208,7 +208,7 @@ func (s *stmt) captureMutationInto(
 		if documentErr != nil {
 			return documentErr
 		}
-		newKey, keyErr := tableDocumentKey(t, document, limits.MaxKeyBytes)
+		newKey, keyErr := t.documentKey(document, limits.MaxKeyBytes)
 		if keyErr != nil {
 			return keyErr
 		}
@@ -274,7 +274,7 @@ func (s *stmt) captureMutationInto(
 				return err
 			}
 			if !isSyntheticRowID(t.meta.PrimaryKey) {
-				newKey, err := tableDocumentKey(t, replacement, limits.MaxKeyBytes)
+				newKey, err := t.documentKey(replacement, limits.MaxKeyBytes)
 				if err != nil {
 					return err
 				}
@@ -348,11 +348,11 @@ func (s *stmt) captureMutationImagesInto(
 	if err := d.validateViewTableTargetLocked(s.mutation.Tree()); err != nil {
 		return err
 	}
-	t, ok := d.tables[s.mutation.Table()]
+	t, ok := d.tables.find(s.mutation.Table())
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, s.mutation.Table())
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return err
 	}
@@ -441,7 +441,7 @@ func (s *stmt) captureMutationImagesInto(
 	}
 	var wholeDocumentKey string
 	if s.mutation.Kind() == query.DMLUpdate && len(assignments) == 0 && !isSyntheticRowID(t.meta.PrimaryKey) {
-		wholeDocumentKey, err = tableDocumentKey(t, document, limits.MaxKeyBytes)
+		wholeDocumentKey, err = t.documentKey(document, limits.MaxKeyBytes)
 		if err != nil {
 			return err
 		}
@@ -541,7 +541,7 @@ func (s *stmt) captureMutationImagesInto(
 				); err != nil {
 					return err
 				}
-				if err := validateCheckConstraints(t.meta, replacement, s.conn.sqlClock()); err != nil {
+				if err := t.meta.validateCheckConstraints(replacement, s.conn.sqlClock()); err != nil {
 					return err
 				}
 				routeScratch, err = s.conn.routeUpdateInto(
@@ -551,7 +551,7 @@ func (s *stmt) captureMutationImagesInto(
 					return err
 				}
 				if !isSyntheticRowID(t.meta.PrimaryKey) {
-					newKey, keyErr := tableDocumentKey(t, replacement, limits.MaxKeyBytes)
+					newKey, keyErr := t.documentKey(replacement, limits.MaxKeyBytes)
 					if keyErr != nil {
 						return keyErr
 					}

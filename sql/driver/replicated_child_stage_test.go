@@ -172,7 +172,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 
 	core := db.connector.db
 	core.mu.RLock()
-	finalTable := core.tables["docs"].collection
+	finalTable := core.tables.get("docs").collection
 	core.mu.RUnlock()
 	stage, err := db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, nil,
@@ -339,7 +339,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	db = resumed
 	core = db.connector.db
 	core.mu.RLock()
-	finalTable = core.tables["docs"].collection
+	finalTable = core.tables.get("docs").collection
 	core.mu.RUnlock()
 	stage, err = db.OpenReplicatedChildStage(
 		base, fixture.partitioner, fixture.artifactManifest, persisted,
@@ -364,7 +364,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	expectedDigest, err := replicatedstate.InitialJSONRelationManifest(
 		base.Binding.Authority.SchemaGeneration, base.UserTable,
 		replicatedStateTableLimits(base.UserLimits), activated.ApplyIdentity.ValidationDigest,
-		replicatedApplyLocalIndexes(stage.table),
+		stage.table.replicatedApplyLocalIndexes(),
 	)
 	actualDigest, actualErr := activated.Apply.machine.RelationManifestDigest()
 	if err != nil || actualErr != nil || actualDigest != expectedDigest {
@@ -399,7 +399,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 		t.Fatalf("wrong InstallSnapshot before base install = %v", err)
 	}
 	core.mu.RLock()
-	if core.tables["docs"].collection != finalTable ||
+	if core.tables.get("docs").collection != finalTable ||
 		core.replicatedChildStageClaim != nil || core.replicatedApplyClaim != activated.Apply {
 		core.mu.RUnlock()
 		t.Fatal("activation copied user storage or failed claim handoff")
@@ -454,7 +454,7 @@ func testReplicatedChildStageNoCopyApplyHandoff(t *testing.T, unknownPublication
 	activated = retried
 	core = db.connector.db
 	core.mu.RLock()
-	finalTable = core.tables["docs"].collection
+	finalTable = core.tables.get("docs").collection
 	core.mu.RUnlock()
 	if _, err := activated.Apply.InstallSnapshot(activated.SnapshotBase); err != nil {
 		t.Fatal(err)

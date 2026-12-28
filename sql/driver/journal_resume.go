@@ -264,7 +264,7 @@ func (p *JournalResume) FollowRotations(ctx context.Context, s *Session) error {
 			}
 			m.origin = m.Source.Origin(m.Digest)
 		}
-		for name, t := range d.tables {
+		for name, t := range d.tables.all {
 			h, replayed := t.collection.ImageHeader()
 			m := p.Tables[filepath.Base(durable.RecoveryJournalPath(d.tablePath(name)))]
 			if m == nil {
@@ -306,7 +306,7 @@ func (p *JournalResume) withSource(ctx context.Context, s *Session, visit func(*
 	}
 	defer d.mu.Unlock()
 	jobs, ok := d.jobs.Store.(*dbjob.FileStore)
-	if !ok || d.closed || d.bulkLoad || d.catalogWritePending || d.cluster != nil || len(p.Tables) != len(d.tables) {
+	if !ok || d.closed || d.bulkLoad || d.catalogWritePending || d.cluster != nil || len(p.Tables) != d.tables.len() {
 		return storeio.ErrJournalGap
 	}
 	if err := d.stagedFailureError(); err != nil {
@@ -315,7 +315,7 @@ func (p *JournalResume) withSource(ctx context.Context, s *Session, visit func(*
 	if err := jobs.CheckImageIdle(ctx); err != nil {
 		return err
 	}
-	for name, t := range d.tables {
+	for name, t := range d.tables.all {
 		if t.collection == nil {
 			if _, err := d.materializeLocked(name, nil); err != nil {
 				return err
@@ -328,8 +328,8 @@ func (p *JournalResume) withSource(ctx context.Context, s *Session, visit func(*
 // Resume verifies all source positions together before attaching the cursor.
 func (c *JournalCursor) Resume(ctx context.Context, s *Session, p JournalResume) error {
 	return p.withSource(ctx, s, func(d *database, jobs *dbjob.FileStore) error {
-		order := make([]*durable.Table, 0, len(d.tables))
-		for _, t := range d.tables {
+		order := make([]*durable.Table, 0, d.tables.len())
+		for _, t := range d.tables.all {
 			order = append(order, t.collection)
 		}
 		c.Close()

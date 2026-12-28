@@ -232,7 +232,7 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 	if err := d.settleCatalogLocked(); err != nil {
 		return err
 	}
-	old, ok := d.tables[name]
+	old, ok := d.tables.find(name)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
@@ -324,7 +324,7 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		prevMeta := cloneTableMeta(old.meta)
+		prevMeta := old.meta.clone()
 		prevSchema := old.schema
 		prevPrimary := old.primary
 		prevPrimaries := old.primaries
@@ -333,7 +333,7 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		old.meta.PrimaryKeys = primaryKeysMeta
 		if newSchema != nil {
 			nextSM := schemaMetaFrom(newSchema)
-			preserveSchemaFieldMetadata(nextSM, prevMeta.Schema)
+			nextSM.preserveFieldMetadata(prevMeta.Schema)
 			old.meta.Schema = nextSM
 			old.schema = newSchema
 		}
@@ -345,7 +345,7 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		if err != nil {
 			if !published {
 				old.meta = prevMeta
-				d.catalog.Tables[name] = prevMeta
+				d.catalog.Tables.set(name, prevMeta)
 				old.schema = prevSchema
 				old.primary = prevPrimary
 				old.primaries = prevPrimaries
@@ -371,13 +371,13 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 	if err != nil {
 		return err
 	}
-	meta := cloneTableMeta(old.meta)
+	meta := old.meta.clone()
 	meta.Storage = identity
 	meta.PrimaryKey = pointers[0]
 	meta.PrimaryKeys = primaryKeysMeta
 	if newSchema != nil {
 		meta.Schema = schemaMetaFrom(newSchema)
-		preserveSchemaFieldMetadata(meta.Schema, old.meta.Schema)
+		meta.Schema.preserveFieldMetadata(old.meta.Schema)
 	}
 	meta.Materialized = false
 
@@ -391,7 +391,7 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 	if err := candidate.initColumnarLayout(); err != nil {
 		return fmt.Errorf("vibedb: ALTER TABLE ADD PRIMARY KEY %q: %w", name, err)
 	}
-	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
+	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
 		return fmt.Errorf("vibedb: ALTER TABLE ADD PRIMARY KEY %q: %w", name, err)
 	}
 	if err := d.buildRekeyedReplacementStorageLocked(ctx, name, old, candidate); err != nil {
@@ -442,12 +442,12 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 		adoptedCandidate = true
 	}
 
-	oldMeta := d.catalog.Tables[name]
+	oldMeta := d.catalog.Tables.get(name)
 	oldPath := d.tablePathForMeta(oldMeta)
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
-	d.catalog.Tables[name] = meta
-	d.tables[name] = candidate
+	d.catalog.Tables.set(name, meta)
+	d.tables.set(name, candidate)
 	d.retired = append(d.retired, retiredTable{
 		name:       name,
 		path:       oldPath,
@@ -457,8 +457,8 @@ func (d *database) replaceTablePrimaryKeyLockedContext(
 	})
 	published, persistErr := d.persistCatalogLocked()
 	if persistErr != nil && !published {
-		d.catalog.Tables[name] = oldMeta
-		d.tables[name] = old
+		d.catalog.Tables.set(name, oldMeta)
+		d.tables.set(name, old)
 		d.retired = d.retired[:retiredBefore]
 		d.catalogWritePending = previousPending
 		var candidateDetachErr error
@@ -511,7 +511,7 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 		return err
 	}
 	tmpPath := file.Name()
-	collection, err := durable.Create(file, durableOptions(candidate))
+	collection, err := durable.Create(file, candidate.durableOptions())
 	// The replacement stays private until publishTableStorageLocked renames it
 	// into place, so its bounded batches need no per-batch barrier: they are
 	// deferred and ResumeSyncs fences the whole file once before publication.
@@ -531,7 +531,7 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 					return nil
 				}
 				if candidate.isColumnar() {
-					if putErr := putColumnarSeeds(candidate, collection, batch); putErr != nil {
+					if putErr := candidate.putColumnarSeeds(collection, batch); putErr != nil {
 						return putErr
 					}
 				} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
@@ -551,7 +551,7 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 				batchBytes = 0
 				return nil
 			}
-			err = rangeTableSnapshotRaw(old, snapshot, collection.MaxKeyBytes(), func(_, document []byte) error {
+			err = old.rangeSnapshotRaw(snapshot, collection.MaxKeyBytes(), func(_, document []byte) error {
 				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
 					return checkpointErr
 				}
@@ -560,7 +560,7 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 						return valErr
 					}
 				}
-				newKey, keyErr := tableDocumentKey(candidate, document, collection.MaxKeyBytes())
+				newKey, keyErr := candidate.documentKey(document, collection.MaxKeyBytes())
 				if keyErr != nil {
 					return keyErr
 				}
@@ -607,7 +607,7 @@ func (d *database) buildRekeyedReplacementStorageLocked(
 		return errors.Join(statErr, d.discardUnpublishedStorageLocked(collection, file, tmpPath))
 	}
 	file, collection, err = d.publishTableStorageLocked(
-		tmpPath, path, file, collection, durableOptions(candidate),
+		tmpPath, path, file, collection, candidate.durableOptions(),
 	)
 	if err != nil {
 		return fmt.Errorf("vibedb: publish rekeyed SQL storage: %w", err)
@@ -640,7 +640,7 @@ func uniqueConstraintIndex(tableName, constraintName string, cols []*sqlast.Path
 		if j := strings.IndexByte(column[1:], '/'); j >= 0 {
 			column = column[:j+1]
 		}
-		if !columnExistsInTableMeta(meta, column) {
+		if !meta.columnExists(column) {
 			return indexMeta{}, fmt.Errorf("%w: column %q named in key does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(column, "/"))
 		}
 		colNames[i] = columnNameFromPointer(paths[i])
@@ -667,7 +667,7 @@ func (d *database) addUniqueConstraintLockedContext(
 	constraintName string,
 	cols []*sqlast.PathExpr,
 ) error {
-	t, exists := d.tables[tableName]
+	t, exists := d.tables.find(tableName)
 	if !exists {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
@@ -701,11 +701,11 @@ func (d *database) addUniqueConstraintLockedContext(
 		Paths:  paths,
 		Unique: true,
 	})
-	candidateMeta := cloneTableMeta(t.meta)
+	candidateMeta := t.meta.clone()
 	candidateMeta.Indexes = proposed
-	if err := durable.ValidateOptions(durableOptions(&table{
+	if err := durable.ValidateOptions((&table{
 		meta: candidateMeta, schema: t.schema,
-	})); err != nil {
+	}).durableOptions()); err != nil {
 		return fmt.Errorf("vibedb: ADD CONSTRAINT %q cannot be represented durably: %w", idxName, err)
 	}
 	if err := contextCheckpoint(ctx); err != nil {
@@ -728,7 +728,7 @@ func (d *database) addUniqueConstraintLockedContext(
 
 // hasArrayColumns reports whether meta declares any strict array column
 // (TEXT[], INTEGER[], VECTOR(N), ARRAY) — excluding ANY/JSON/JSONB.
-func hasArrayColumns(meta *tableMeta) bool {
+func (meta *tableMeta) hasArrayColumns() bool {
 	if meta == nil || meta.Schema == nil {
 		return false
 	}
@@ -750,7 +750,7 @@ func hasArrayColumns(meta *tableMeta) bool {
 // When all array columns already hold native JSON arrays (or NULL), this does
 // zero allocations.
 func coerceArrayColumns(document []byte, meta *tableMeta, maxDocumentBytes int) ([]byte, error) {
-	if !hasArrayColumns(meta) {
+	if !meta.hasArrayColumns() {
 		return document, nil
 	}
 	var arrayKeysBuf [8]string

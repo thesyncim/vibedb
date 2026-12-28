@@ -19,7 +19,7 @@ import (
 type memoryFK struct {
 	paths          []vibejson.CompiledPointer
 	primary        bool
-	heads          map[string]int
+	heads          *bytemap.Table[int]
 	children       bytemap.Table[uint32]
 	pages          []*[linksPerPage]memoryLink
 	used, free     int
@@ -40,7 +40,7 @@ type memoryLink struct {
 }
 
 func (f *memoryFK) reset() {
-	f.heads = make(map[string]int)
+	f.heads = bytemap.NewTable[int](0)
 	f.children.Reset()
 	f.pages = nil
 	f.used = 0
@@ -52,7 +52,7 @@ func cloneMemoryFKs(src []memoryFK) []memoryFK {
 	out := slices.Clone(src)
 	for i := range out {
 		f := &out[i]
-		f.heads = make(map[string]int, len(src[i].heads))
+		f.heads = bytemap.NewTable[int](src[i].heads.Len())
 		f.children = bytemap.Table[uint32]{}
 		if n := src[i].children.Len(); n > 0 {
 			f.children.Reserve(n)
@@ -68,13 +68,14 @@ func cloneMemoryFKs(src []memoryFK) []memoryFK {
 		}
 		// Parent bytes are recycled when the last sibling moves. Give each
 		// savepoint independent keys, shared only within its own sibling lists.
-		for key, h := range src[i].heads {
-			parent := []byte(key)
-			f.heads[byteview.String(parent)] = h
+		src[i].heads.Iterate(func(key []byte, h int) bool {
+			parent := bytes.Clone(key)
+			f.heads.Put(key, h)
 			for at := h; at != 0; at = f.slot(at).next {
 				f.slot(at).parent = parent
 			}
-		}
+			return true
+		})
 		f.scratch, f.spare = nil, nil
 	}
 	return out
@@ -90,13 +91,13 @@ func (f *memoryFK) unlink(child string) {
 	if s.prev != 0 {
 		f.slot(s.prev).next = s.next
 	} else if s.next == 0 {
-		delete(f.heads, byteview.String(s.parent))
+		f.heads.Delete(s.parent)
 		// No map key, sibling, or snapshot still refers to these bytes.
 		if cap(s.parent) <= maxRetainedFlatInsertBuf {
 			f.spare = s.parent[:0]
 		}
 	} else {
-		f.heads[byteview.String(s.parent)] = s.next
+		f.heads.Put(s.parent, s.next)
 	}
 	if s.next != 0 {
 		f.slot(s.next).prev = s.prev
@@ -116,7 +117,7 @@ func (f *memoryFK) link(child string, parent []byte) {
 	if len(parent) == 0 {
 		return
 	}
-	h := f.heads[string(parent)]
+	h, _ := f.heads.Get(parent)
 	if h == 0 {
 		parent = append(f.spare, parent...)
 		f.spare = nil
@@ -137,7 +138,7 @@ func (f *memoryFK) link(child string, parent []byte) {
 	if h != 0 {
 		f.slot(h).prev = i
 	}
-	f.heads[byteview.String(parent)] = i
+	f.heads.Put(parent, i)
 	f.children.PutString(child, uint32(i))
 }
 
@@ -162,9 +163,9 @@ func (f *memoryFK) encode(doc []byte) error {
 // The shared FK planner needs only table descriptors. Do not construct it
 // for a plain statement or a single insert referencing primary keys.
 func (tc *tempCatalog) fkSchema() *database {
-	d := &database{tables: make(map[string]*table, len(tc.tables))}
-	for name, t := range tc.tables {
-		d.tables[name] = t.asTableWrapper()
+	d := &database{tables: newNameTable[*table](tc.tables.len())}
+	for name, t := range tc.tables.all {
+		d.tables.set(name, t.asTableWrapper())
 	}
 	return d
 }
@@ -182,14 +183,14 @@ func (tc *tempCatalog) prepareFKs(name string, meta *tableMeta, ct *sqlast.Creat
 	for i, fk := range fks {
 		parent := meta
 		if fk.RefTable != name {
-			t := tc.tables[fk.RefTable]
+			t := tc.tables.get(fk.RefTable)
 			if t.materialization != nil || t.onCommit == sqlast.OnCommitDrop || t.onCommit == sqlast.OnCommitDeleteRows {
 				return nil, fmt.Errorf("%w: unstable parent %q", ErrInvalidForeignKey, fk.RefTable)
 			}
 			parent = t.meta
 		}
 		f := &indexes[i]
-		f.primary = slices.Equal(fk.RefColumns, tablePrimaryKeyPointers(parent))
+		f.primary = slices.Equal(fk.RefColumns, parent.primaryKeyPointers())
 		f.paths, err = compileFKPointers(fk.Columns)
 		if err != nil {
 			return nil, err
@@ -217,7 +218,7 @@ func (tc *tempCatalog) checkDirectFKs(t *tempTable, doc []byte) error {
 			return err
 		}
 		ref := t.meta.ForeignKeys[i]
-		if len(f.scratch) > 0 && !tc.tables[ref.RefTable].rows.contains(byteview.String(f.scratch)) {
+		if len(f.scratch) > 0 && !tc.tables.get(ref.RefTable).rows.contains(byteview.String(f.scratch)) {
 			f.scratch = nil
 			return fkViolationError(t.name, ref.Name, ref.RefTable)
 		}
@@ -268,8 +269,8 @@ func (p *fkMutationPlan) validateMemoryRows(ctx context.Context) error {
 			continue
 		}
 		name := p.tables[i].name
-		t := p.memory.tables[name]
-		if !tableHasUniqueIndexes(p.db.tables[name]) {
+		t := p.memory.tables.get(name)
+		if !p.db.tables.get(name).hasUniqueIndexes() {
 			continue
 		}
 		if err := p.validateUniqueOverlay(t); err != nil {
@@ -287,7 +288,7 @@ func (p *fkMutationPlan) publishMemoryRows() {
 		if len(tp.edits) == 0 {
 			continue
 		}
-		t := p.memory.tables[tp.name]
+		t := p.memory.tables.get(tp.name)
 		for ei := range tp.edits {
 			key := tp.KeyString(ei)
 			ed := &tp.edits[ei]
@@ -309,14 +310,14 @@ func (p *fkMutationPlan) publishMemoryRows() {
 }
 
 func (p *fkMutationPlan) memoryChildren(ctx context.Context, name string, fk foreignKeyMeta, tuple []byte, existsOnly bool) ([]fkMatchedRow, error) {
-	t := p.memory.tables[name]
+	t := p.memory.tables.get(name)
 	for i := range t.fks {
 		if t.meta.ForeignKeys[i].Name != fk.Name {
 			continue
 		}
 		f := &t.fks[i]
 		start := len(p.scratch.children)
-		for slot := f.heads[string(tuple)]; slot != 0; slot = f.slot(slot).next {
+		for slot, _ := f.heads.Get(tuple); slot != 0; slot = f.slot(slot).next {
 			if err := contextCheckpoint(ctx); err != nil {
 				return nil, err
 			}
@@ -361,13 +362,13 @@ func (c *conn) addMemoryForeignKey(ctx context.Context, next *tempTable, bare st
 	}
 	parent := next
 	if fk.RefTable != bare {
-		parent = tc.tables[fk.RefTable]
+		parent = tc.tables.get(fk.RefTable)
 		if parent.materialization != nil || parent.onCommit == sqlast.OnCommitDrop || parent.onCommit == sqlast.OnCommitDeleteRows {
 			return fmt.Errorf("%w: unstable parent %q", ErrInvalidForeignKey, fk.RefTable)
 		}
 	}
 	var f memoryFK
-	f.primary = slices.Equal(fk.RefColumns, tablePrimaryKeyPointers(parent.meta))
+	f.primary = slices.Equal(fk.RefColumns, parent.meta.primaryKeyPointers())
 	if f.paths, err = compileFKPointers(fk.Columns); err != nil {
 		return err
 	}
@@ -431,7 +432,7 @@ func (tc *tempCatalog) dropMemoryForeignKey(next *tempTable, name string) bool {
 	}
 	if ref == next.name {
 		next.incoming--
-	} else if parent := tc.tables[ref]; parent != nil {
+	} else if parent := tc.tables.get(ref); parent != nil {
 		parent.incoming--
 	}
 	return true

@@ -266,7 +266,7 @@ func TestExecContextCancellationWhileCatalogLockedPublishesNothing(t *testing.T)
 	c.db.mu.Unlock()
 	locked = false
 	c.db.mu.RLock()
-	_, exists := c.db.tables["canceled"]
+	_, exists := c.db.tables.find("canceled")
 	c.db.mu.RUnlock()
 	if exists {
 		t.Fatal("canceled CREATE TABLE was published after prepublication cancellation")
@@ -380,7 +380,7 @@ func TestReadCommittedCanceledRefreshKeepsPriorCutAndClosesStaging(t *testing.T)
 		t.Fatalf("refresh used %d Err checks, want deterministic cancellation at %d",
 			got, ctx.at)
 	}
-	for name, state := range transaction.tables {
+	for name, state := range transaction.tables.all {
 		var document []byte
 		if err := state.snapshot.RangeRaw(func(_, raw []byte) error {
 			var err error
@@ -431,9 +431,9 @@ func TestReadCommittedCanceledFirstCaptureInstallsNoLazyState(t *testing.T) {
 	); !errors.Is(err, context.Canceled) {
 		t.Fatalf("refresh = %v, want context.Canceled", err)
 	}
-	if len(transaction.tables) != 0 {
+	if transaction.tables.len() != 0 {
 		t.Fatalf("canceled first capture installed %d table states, want zero",
-			len(transaction.tables))
+			transaction.tables.len())
 	}
 	if len(transaction.refreshStates) != 0 || transaction.refreshStaged.len() != 0 {
 		t.Fatalf("canceled first capture retained staging: states=%d staged=%d",
@@ -441,7 +441,7 @@ func TestReadCommittedCanceledFirstCaptureInstallsNoLazyState(t *testing.T) {
 	}
 	transaction.conn.db.mu.RLock()
 	defer transaction.conn.db.mu.RUnlock()
-	for name, table := range transaction.conn.db.tables {
+	for name, table := range transaction.conn.db.tables.all {
 		if len(table.conflicts.active) != 0 {
 			t.Fatalf("canceled first capture registered conflict clock for %s", name)
 		}
@@ -622,7 +622,7 @@ func TestRuntimeCancelFlagInterruptsPreparedDDLWaitingForCatalogLock(t *testing.
 	flag.Reset()
 
 	session.conn.db.mu.RLock()
-	_, exists := session.conn.db.tables["canceled"]
+	_, exists := session.conn.db.tables.find("canceled")
 	session.conn.db.mu.RUnlock()
 	if exists {
 		t.Fatal("canceled runtime DDL was published")

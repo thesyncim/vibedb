@@ -35,7 +35,7 @@ func (a *txAccess) Writer(table string) (tableaccess.Writer, error) {
 }
 
 func (a *txAccess) table(name string) (*txTableAccess, error) {
-	state := a.tables[name]
+	state := a.tables.get(name)
 	if state == nil {
 		return nil, tableaccess.ErrUnknownTable
 	}
@@ -664,7 +664,7 @@ func (a *fileAccess) Get(ctx context.Context, keys [][]byte, dst *tableaccess.Ro
 		var err error
 		switch {
 		case !single:
-			a.raw, found[i], err = snapshotAppendRawForTable(t, &c.insertSnapshot, a.raw[:0], key)
+			a.raw, found[i], err = t.snapshotAppendRaw(&c.insertSnapshot, a.raw[:0], key)
 		case columnar:
 			a.raw, found[i], err = getColumnarRowJSONFromTable(a.raw[:0], t.collection, key)
 		default:
@@ -807,7 +807,7 @@ func (a *fileAccess) Commit(ctx context.Context) error {
 	var err error
 	if len(a.removed) != 0 {
 		before := t.collection.LatestGeneration()
-		_, err = deleteKeysAtomicForTable(t, a.removed)
+		_, err = t.deleteKeysAtomic(a.removed)
 		if collectionMutationPublished(t.collection, before, err) {
 			t.conflicts.recordKeys(a.removed)
 			d.hnswOnDeleteKeysLocked(a.name, t, a.removed)
@@ -844,7 +844,7 @@ func (d *database) storeRowsLocked(name string, t *table, rows []seedDocument) e
 		}
 	} else {
 		before := t.collection.LatestGeneration()
-		err = putSeedsAtomicForTable(t, rows)
+		err = t.putSeedsAtomic(rows)
 		if !collectionMutationPublished(t.collection, before, err) {
 			return err
 		}
@@ -864,7 +864,7 @@ func (a *fileAccess) put() error {
 	for i := range a.rows {
 		c.colKeys, c.colDocs = append(c.colKeys, byteview.Bytes(a.rows[i].key)), append(c.colDocs, a.rows[i].document)
 	}
-	return putColumnarDocs(t, c.colKeys, c.colDocs)
+	return t.putColumnarDocs(c.colKeys, c.colDocs)
 }
 
 // memoryAccess is a memory table to a statement. Rows change in place, and an
@@ -926,7 +926,7 @@ func (a *memoryAccess) Release(context.Context, tableaccess.Mark) error {
 func (a *memoryAccess) RollbackTo(context.Context, tableaccess.Mark) error {
 	a.snapshotForWrite()
 	// A later step that failed may have put a copy of the table back.
-	t := a.c.temps.tables[a.table.name]
+	t := a.c.temps.tables.get(a.table.name)
 	for i := len(a.undo) - 1; i >= 0; i-- {
 		u := &a.undo[i]
 		for j := range t.fks {

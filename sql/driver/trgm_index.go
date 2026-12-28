@@ -209,7 +209,7 @@ func (d *database) trgmRegistryLocked() (*trgmRegistry, error) {
 	}
 	pruned := false
 	for _, meta := range cat.Indexes {
-		t, exists := d.tables[meta.Table]
+		t, exists := d.tables.find(meta.Table)
 		if !exists {
 			pruned = true
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vtrgm"))
@@ -268,7 +268,7 @@ func (d *database) rebuildTrgmEntryLocked(e *trgmIndexEntry, t *table) error {
 	if t == nil || t.collection == nil {
 		return nil
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return err
 	}
@@ -277,7 +277,7 @@ func (d *database) rebuildTrgmEntryLocked(e *trgmIndexEntry, t *table) error {
 		return err
 	}
 	defer snap.Close()
-	if err := rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	if err := t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		var hasStr bool
 		var exErr error
 		e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
@@ -303,7 +303,7 @@ func (c *conn) execTrgmIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDD
 	}
 	defer c.db.mu.Unlock()
 
-	t, ok := c.db.tables[ddl.tableName]
+	t, ok := c.db.tables.find(ddl.tableName)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
 	}
@@ -318,7 +318,7 @@ func (c *conn) execTrgmIndexDDL(ctx context.Context, ddl *preparedSidecarIndexDD
 		}
 		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
 	}
-	if tableMetaHasIndexName(t.meta, ddl.indexName) {
+	if t.meta.hasIndexName(ddl.indexName) {
 		if ddl.ifNotExists {
 			return result{}, nil
 		}
@@ -553,7 +553,7 @@ func (d *database) flushTrgmIndexesLocked() error {
 	entries := d.trgmIdx.snapshotEntries()
 	var firstErr error
 	for _, e := range entries {
-		t := d.tables[e.meta.Table]
+		t := d.tables.get(e.meta.Table)
 		var tableGen uint64
 		if t != nil && t.collection != nil {
 			tableGen = t.collection.Generation()

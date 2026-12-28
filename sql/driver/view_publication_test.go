@@ -18,7 +18,7 @@ func TestViewCatalogCrashPublicationMatrix(t *testing.T) {
 			t.Run(operation+"/"+phase, func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "catalog.vdb")
 				database := openViewPublicationDatabase(t, path, operation == "drop")
-				original := database.catalog.Views["selected"]
+				original := database.catalog.Views.get("selected")
 				closed := false
 				defer func() {
 					if closed {
@@ -152,7 +152,7 @@ func assertTestViewGeneration(
 	wantGeneration *viewMeta,
 ) {
 	t.Helper()
-	generation, exists := database.catalog.Views["selected"]
+	generation, exists := database.catalog.Views.find("selected")
 	if exists != want {
 		t.Fatalf("selected view exists = %t, want %t", exists, want)
 	}
@@ -171,7 +171,7 @@ func assertCatalogFileView(t *testing.T, path string, want bool) {
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		t.Fatal(err)
 	}
-	_, exists := catalog.Views["selected"]
+	_, exists := catalog.Views.find("selected")
 	if exists != want {
 		t.Fatalf("published catalog view exists = %t, want %t", exists, want)
 	}

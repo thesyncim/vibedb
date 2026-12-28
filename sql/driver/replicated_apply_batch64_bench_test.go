@@ -337,7 +337,7 @@ func newReplicatedApplyBatch64Fixture(
 	group := core.checkpointGroup
 	system := core.replicatedApplyTable
 	capture := core.replicatedCaptureTable
-	userTable := core.tables[identity.UserTable]
+	userTable := core.tables.get(identity.UserTable)
 	core.mu.RUnlock()
 	if group == nil || system == nil || capture != nil || userTable == nil || userTable.collection == nil {
 		b.Fatal("replicated apply did not create a checkpoint group with lazy capture")
@@ -482,7 +482,7 @@ func fillReplicatedApplyBatch64RowsWithPayload(
 ) error {
 	core := database.connector.db
 	core.mu.RLock()
-	table := core.tables["docs"]
+	table := core.tables.get("docs")
 	if table == nil || table.collection == nil {
 		core.mu.RUnlock()
 		return fmt.Errorf("docs table is unavailable")
@@ -553,7 +553,7 @@ func verifyReplicatedApplyBatch64RowsWithPayload(
 ) error {
 	core := database.connector.db
 	core.mu.RLock()
-	table := core.tables[identity.UserTable]
+	table := core.tables.get(identity.UserTable)
 	if table == nil || table.collection == nil {
 		core.mu.RUnlock()
 		return fmt.Errorf("user table is unavailable")

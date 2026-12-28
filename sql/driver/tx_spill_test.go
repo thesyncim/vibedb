@@ -179,7 +179,7 @@ func TestTxSpillTransactionSemantics(t *testing.T) {
 		var ok bool
 		if err := session.Raw(func(dc any) error {
 			if tx := dc.(*conn).tx; tx != nil {
-				if state := tx.tables["t"]; state != nil {
+				if state := tx.tables.get("t"); state != nil {
 					ok = state.writes.spill != nil
 				}
 			}

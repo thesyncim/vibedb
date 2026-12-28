@@ -360,13 +360,13 @@ func TestVerifiedSchemaTargetPublishesCapturedShadowAndReopens(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	before := reopened.connector.db.tables[target.UserTable].collection.Stats().SnapshotFullScanCalls
+	before := reopened.connector.db.tables.get(target.UserTable).collection.Stats().SnapshotFullScanCalls
 	active, _, err := verified.OpenActivatedApply(reopened, target, testReplicatedApplyBootstrap(), testReplicatedApplyOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer active.Close()
-	if after := reopened.connector.db.tables[target.UserTable].collection.Stats().SnapshotFullScanCalls; after != before {
+	if after := reopened.connector.db.tables.get(target.UserTable).collection.Stats().SnapshotFullScanCalls; after != before {
 		t.Fatalf("activation rescanned audited target: before=%d after=%d", before, after)
 	}
 	var cut replicatedstate.DataReadCut

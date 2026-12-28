@@ -79,7 +79,7 @@ func BindRowTrigger(s *ast.CreateTriggerStmt, fn *sqlfunc.Trigger, pk string, ke
 		}
 	}
 	var check compiledCheckConstraint
-	compileRowTrigger(&check, t, nil)
+	check.compileRowTrigger(t, nil)
 	return t, check.runner.compileErr
 }
 
@@ -156,9 +156,9 @@ type triggerProgram struct {
 
 // compileRowTrigger compiles one trigger. table types the NEW and OLD columns
 // its expressions read; validation before the table is known passes nil.
-func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo, table *tableMeta) {
+func (check *compiledCheckConstraint) compileRowTrigger(t TriggerInfo, table *tableMeta) {
 	if t.Body == "" {
-		initCompiledStmtPool(&check.runner, triggerQuery(t.Predicate), table)
+		check.runner.init(triggerQuery(t.Predicate), table)
 		return
 	}
 	fn, err := sqlfunc.CompileTrigger(t.Body)
@@ -181,11 +181,11 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo, table *tab
 			check.runner.compileErr = ErrReplicatedShardStoreProfile
 			return
 		}
-		check.runner.compileErr = compileTransitionQuery(check, a)
+		check.runner.compileErr = check.compileTransitionQuery(a)
 		return
 	}
 	if len(fn.Aggregates) != 0 {
-		compileAggregate(check, a)
+		check.compileAggregate(a)
 		return
 	}
 	if fn.InsertTable != "" && fn.VM == nil {
@@ -209,7 +209,7 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo, table *tab
 			v := new(compiledCheckConstraint)
 			variant := t
 			variant.Body = body
-			compileRowTrigger(v, variant, table)
+			v.compileRowTrigger(variant, table)
 			if v.runner.compileErr != nil {
 				check.runner.compileErr = v.runner.compileErr
 				return
@@ -225,7 +225,7 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo, table *tab
 			check.runner.compileErr = err
 			return
 		}
-		initImageProjection(check, fn)
+		check.initImageProjection(fn)
 		return
 	}
 	if len(fn.Steps) != 0 {
@@ -233,11 +233,11 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo, table *tab
 		return
 	}
 	if fn.Predicate != "" {
-		initCompiledStmtPool(&check.runner, triggerQuery(fn.Predicate), table)
+		check.runner.init(triggerQuery(fn.Predicate), table)
 		return
 	}
 	if fn.RewriteColumn != "" {
-		initCompiledStmtPool(&check.runner, "SELECT "+fn.RewriteExpr+" FROM _check", table)
+		check.runner.init("SELECT "+fn.RewriteExpr+" FROM _check", table)
 		return
 	}
 	fn.InsertSQL, _, _, err = rewriteDriverNumberedParameters(fn.InsertSQL)
@@ -251,10 +251,10 @@ func compileRowTrigger(check *compiledCheckConstraint, t TriggerInfo, table *tab
 		return
 	}
 	if len(fn.Columns) != 0 {
-		initImageProjection(check, fn)
+		check.initImageProjection(fn)
 	}
 }
-func initImageProjection(check *compiledCheckConstraint, fn *sqlfunc.Trigger) {
+func (check *compiledCheckConstraint) initImageProjection(fn *sqlfunc.Trigger) {
 	var b strings.Builder
 	b.WriteString("SELECT ")
 	if len(fn.Columns) == 0 {
@@ -276,9 +276,9 @@ func initImageProjection(check *compiledCheckConstraint, fn *sqlfunc.Trigger) {
 		b.WriteByte('"')
 	}
 	b.WriteString(" FROM _check")
-	initCompiledStmtPool(&check.runner, b.String(), nil)
+	check.runner.init(b.String(), nil)
 }
-func hasTriggerActions(m *tableMeta) bool {
+func (m *tableMeta) hasTriggerActions() bool {
 	if m != nil {
 		for _, t := range m.Triggers {
 			if t.special() {
@@ -288,7 +288,7 @@ func hasTriggerActions(m *tableMeta) bool {
 	}
 	return false
 }
-func hasAfterTriggers(m *tableMeta) bool {
+func (m *tableMeta) hasAfterTriggers() bool {
 	if m != nil {
 		for _, t := range m.Triggers {
 			if t.After && (!t.Statement || t.Transition) {
@@ -301,7 +301,7 @@ func hasAfterTriggers(m *tableMeta) bool {
 
 type triggerEmitter = func(*ast.Statement, string, []any) error
 
-func triggerForEvent(c *compiledCheckConstraint, event ast.TriggerEvent) *compiledCheckConstraint {
+func (c *compiledCheckConstraint) triggerForEvent(event ast.TriggerEvent) *compiledCheckConstraint {
 	if c.action == nil || c.action.variants == nil {
 		return c
 	}
@@ -334,7 +334,7 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 		return nil, err
 	}
 	defer c.runner.release(r)
-	bindTriggerImages(r, doc, old, c.action != nil && c.action.fn.UsesOld)
+	r.bindTriggerImages(doc, old, c.action != nil && c.action.fn.UsesOld)
 	cur, err := r.stmt.RunInto(&r.exec, query.FromValidatedRaw(&r.rawSrc), nil)
 	if err != nil {
 		return nil, err
@@ -353,7 +353,7 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 	}
 	fn := c.action.fn
 	if fn.VM != nil {
-		return runTriggerVM(c.action, r.trigger, cur, dst, doc, maxBytes, emit, tx...)
+		return c.action.runVM(r.trigger, cur, dst, doc, maxBytes, emit, tx...)
 	}
 	if fn.RewriteColumn != "" {
 		cell := cur.Cell(0)
@@ -409,17 +409,17 @@ func runRowTrigger(dst []byte, c *compiledCheckConstraint, t TriggerInfo, doc, o
 	return doc, emit(c.action.insert, fn.InsertSQL, args)
 }
 func rowTriggers(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, after bool, maxBytes int, emit triggerEmitter, tx ...TriggerTransaction) ([]byte, error) {
-	if !hasTriggerActions(m) {
+	if !m.hasTriggerActions() {
 		return doc, nil
 	}
 
 	cc := m.compiledConstraintsFor()
 	for i, t := range m.Triggers {
-		if t.Statement && (!t.Transition || aggregateProgram(m, i) != nil || queryTransition(m, i)) || t.After != after || !t.matchesEvent(event) {
+		if t.Statement && (!t.Transition || m.aggregateProgram(i) != nil || m.queryTransition(i)) || t.After != after || !t.matchesEvent(event) {
 			continue
 		}
 		var err error
-		check := triggerForEvent(&cc.checks[i], event)
+		check := cc.checks[i].triggerForEvent(event)
 		if check != nil && check.action != nil && check.action.pair != nil {
 			if !check.action.pair.direct(m, old, doc) {
 				continue
@@ -444,20 +444,20 @@ func rewriteTriggerRowInto(dst []byte, m *tableMeta, doc []byte, update bool, ma
 	}
 	return rewriteTriggerImagesInto(dst, m, doc, nil, event, maxBytes)
 }
-func rewriteTriggerRow(m *tableMeta, doc []byte, update bool, maxBytes int) ([]byte, error) {
+func (m *tableMeta) rewriteTriggerRow(doc []byte, update bool, maxBytes int) ([]byte, error) {
 	return rewriteTriggerRowInto(nil, m, doc, update, maxBytes)
 }
-func fireAfterTriggers(m *tableMeta, doc []byte, update bool, emit triggerEmitter) error {
+func (m *tableMeta) fireAfterTriggers(doc []byte, update bool, emit triggerEmitter) error {
 	event := ast.TriggerInsert
 	if update {
 		event = ast.TriggerUpdate
 	}
-	return fireAfterImages(m, doc, nil, event, emit)
+	return m.fireAfterImages(doc, nil, event, emit)
 }
 
 // HasRowActions reports whether the statement needs the transactional row
 // hooks in addition to the generic constraint checker.
-func (c *ClusterTableConstraints) HasRowActions() bool { return c != nil && hasTriggerActions(c.meta) }
+func (c *ClusterTableConstraints) HasRowActions() bool { return c != nil && c.meta.hasTriggerActions() }
 
 // AfterRow runs after staging. Emit must execute synchronously in the
 // caller's transaction and must not retain or modify the statement or args.
@@ -471,7 +471,7 @@ func (c *ClusterTableConstraints) AfterRow(doc []byte, event ast.TriggerEvent, e
 func rewriteTriggerImagesInto(dst []byte, m *tableMeta, doc, old []byte, event ast.TriggerEvent, maxBytes int) ([]byte, error) {
 	return rowTriggers(dst, m, doc, old, event, false, maxBytes, nil)
 }
-func fireAfterImages(m *tableMeta, doc, old []byte, event ast.TriggerEvent, emit triggerEmitter, tx ...TriggerTransaction) error {
+func (m *tableMeta) fireAfterImages(doc, old []byte, event ast.TriggerEvent, emit triggerEmitter, tx ...TriggerTransaction) error {
 	_, err := rowTriggers(nil, m, doc, old, event, true, 0, emit, tx...)
 	return err
 }
@@ -485,14 +485,14 @@ func (c *ClusterTableConstraints) AfterImages(doc, old []byte, event ast.Trigger
 	if c == nil {
 		return nil
 	}
-	return fireAfterImages(c.meta, doc, old, event, emit, tx...)
+	return c.meta.fireAfterImages(doc, old, event, emit, tx...)
 }
 
 var missingTriggerImage = []byte("{}")
 
 // Pair validated images only for programs that reference OLD. Keep the
 // envelope private to its borrowed runner and bound its retained capacity.
-func bindTriggerImages(r *compiledStmtRunner, doc, old []byte, paired bool) {
+func (r *compiledStmtRunner) bindTriggerImages(doc, old []byte, paired bool) {
 	if len(doc) == 0 {
 		doc = missingTriggerImage
 	}

@@ -131,8 +131,9 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 		readOnly:    true,
 		isolation:   IsolationRepeatableRead,
 		layoutEpoch: a.database.layoutEpoch.Load(),
-		tables:      map[string]*txTable{state.name: state},
+		tables:      newNameTable[*txTable](1),
 	}
+	transaction.tables.set(state.name, state)
 	transaction.views = transaction.layoutEpoch.views
 	transaction.conn.tx = transaction
 	reader.session = Session{
@@ -196,10 +197,10 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 			fmt.Errorf("%w: relation %d is not the live JSON base relation", ErrReplicatedApplyMismatch, relation)
 	}
 
-	table := a.database.tables[base.UserTable]
+	table := a.database.tables.get(base.UserTable)
 	if table == nil || table != a.table || table.meta == nil ||
-		!slices.Equal(tableMetaPrimaryKeys(table.meta), base.UserPrimaryKeys) ||
-		!openedReplicatedRelationMatches(table, descriptor, base.Sidecars) {
+		!slices.Equal(table.meta.primaryKeyPaths(), base.UserPrimaryKeys) ||
+		!table.openedReplicatedRelationMatches(descriptor, base.Sidecars) {
 		return transactionTableLayout{}, nil, ReplicatedShardRelationIdentity{},
 			fmt.Errorf("%w: live replicated relation metadata differs", ErrReplicatedApplyMismatch)
 	}
@@ -221,7 +222,7 @@ func (a *ReplicatedApply) pointReadSessionLayoutCheckedLocked(
 	expectedManifest := proof.manifest
 	if !warmProof {
 		expectedManifest, err = replicatedSchemaManifestValidated(
-			*base, a.identity, replicatedApplyLocalIndexes(table),
+			*base, a.identity, table.replicatedApplyLocalIndexes(),
 		)
 	}
 	if err != nil || manifest != expectedManifest {

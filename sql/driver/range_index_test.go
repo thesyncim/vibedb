@@ -158,7 +158,7 @@ func TestRangeIdxExcludeAndGiSTEndToEnd(t *testing.T) {
 		}
 		c.db.mu.RLock()
 		defer c.db.mu.RUnlock()
-		tbl := c.db.tables["article_versions"]
+		tbl := c.db.tables.get("article_versions")
 		args := []any{"2023-06-01"}
 		_, used, qErr := c.rangeQuerySource(context.Background(), st.sidecar.rangePlan, tbl, nil, args)
 		if qErr != nil || !used {

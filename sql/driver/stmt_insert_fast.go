@@ -250,8 +250,7 @@ func (sc *simpleInsertCache) matchDirectPlan(spec *simpleInsertSpec, meta *table
 	return p, true
 }
 
-func matchOrCompileSimpleInsertDirectPlan(
-	sc *simpleInsertCache,
+func (sc *simpleInsertCache) matchOrCompileDirectPlan(
 	spec *simpleInsertSpec,
 	meta *tableMeta,
 	epoch *catalogLayoutEpoch,
@@ -260,7 +259,7 @@ func matchOrCompileSimpleInsertDirectPlan(
 		sc.hits++
 		return plan, true
 	}
-	compiled, ok := compileSimpleInsertDirectPlan(spec, meta, epoch)
+	compiled, ok := spec.compileDirectPlan(meta, epoch)
 	if !ok {
 		return nil, false
 	}
@@ -329,7 +328,7 @@ func fillSimpleInsertTypedCols(dst *[simpleInsertMaxCols]durable.ExactTypedColum
 	return nTyped
 }
 
-func compileSimpleInsertDirectPlan(spec *simpleInsertSpec, meta *tableMeta, epoch *catalogLayoutEpoch) (simpleInsertDirectPlan, bool) {
+func (spec *simpleInsertSpec) compileDirectPlan(meta *tableMeta, epoch *catalogLayoutEpoch) (simpleInsertDirectPlan, bool) {
 	if meta == nil || meta.Schema == nil || !meta.tableCaps().Has(simpleInsertDirectGenCaps) {
 		return simpleInsertDirectPlan{}, false
 	}
@@ -514,7 +513,7 @@ func (c *conn) prepareSimpleInsertRow(
 		doc = appendSimpleInsertJSONDoc(c.flatInsertBuf[:0], spec, plan, tsvFmt)
 		c.flatInsertBuf = doc
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return nil, nil, nil, 0, true, err
 	}
@@ -544,7 +543,7 @@ func (c *conn) tryExecSimpleInsertWithGenLocked(ctx context.Context, d *database
 	if c.activeRole != "" || t.collection == nil || d.stageHasNonPGFTSDerivedIndexesLocked(spec.table) {
 		return nil, false, nil
 	}
-	plan, ok := matchOrCompileSimpleInsertDirectPlan(&c.simpleInserts, spec, t.meta, d.layoutEpoch.Load())
+	plan, ok := c.simpleInserts.matchOrCompileDirectPlan(spec, t.meta, d.layoutEpoch.Load())
 	if !ok {
 		return nil, false, nil
 	}
@@ -591,7 +590,7 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		return nil, false, false, nil
 	}
 	epoch := d.layoutEpoch.Load()
-	plan, ok := matchOrCompileSimpleInsertDirectPlan(&c.simpleInserts, spec, t.meta, epoch)
+	plan, ok := c.simpleInserts.matchOrCompileDirectPlan(spec, t.meta, epoch)
 	if !ok {
 		return nil, false, false, nil
 	}
@@ -637,7 +636,7 @@ func (c *conn) tryExecSimpleInsertWithGenRLock(
 		_, err = col.PutWithTypedColumns(key, buf, c.simpleInserts.typedCols[:nTyped])
 		if collectionMutationPublished(col, before, err) {
 			if !t.conflicts.recordWriteNoActiveAtomic() {
-				drainNow = enqueuePendingConflict(d, t, key, nil, 0)
+				drainNow = d.enqueuePendingConflict(t, key, nil, 0)
 			}
 			if plan.hasGen {
 				d.pgftsOnPutNewTSVLocked(spec.table, t, key, plan.genColPath, tsv, buf)
@@ -842,7 +841,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		db.mu.RUnlock()
 		return false
 	}
-	t := db.tables[ins.Table]
+	t := db.tables.get(ins.Table)
 	if t == nil || t.collection == nil || t.meta == nil || t.meta.Schema == nil {
 		db.mu.RUnlock()
 		return false
@@ -896,12 +895,12 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		}
 	}
 	sc.bind(&rows[0])
-	plan, ok := matchOrCompileSimpleInsertDirectPlan(&c.simpleInserts, spec, meta, epoch)
+	plan, ok := c.simpleInserts.matchOrCompileDirectPlan(spec, meta, epoch)
 	if !ok {
 		db.mu.RUnlock()
 		return false
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		db.mu.RUnlock()
 		return false
@@ -1040,7 +1039,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 			_, err = col.PutWithTypedColumns(entry.Key, entry.Doc, entry.TypedCols)
 			if collectionMutationPublished(col, before, err) {
 				if !t.conflicts.recordWriteNoActiveAtomic() {
-					drainNow = enqueuePendingConflict(db, t, entry.Key, nil, 0)
+					drainNow = db.enqueuePendingConflict(t, entry.Key, nil, 0)
 				}
 				if plan.hasGen {
 					db.pgftsOnPutNewTSVLocked(ins.Table, t, entry.Key, plan.genColPath, &sc.tsv[0], entry.Doc)
@@ -1119,7 +1118,7 @@ func (p *Prepared) ExecDirectPGv3InsertBatch(
 		}
 		anyPub = true
 		if !t.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(db, t, entries[i].Key, nil, 0) {
+			db.enqueuePendingConflict(t, entries[i].Key, nil, 0) {
 			drainNow = true
 		}
 	}
@@ -1176,9 +1175,9 @@ func (c *conn) execSimpleInsertTemplate(ctx context.Context, spec *simpleInsertS
 	// Bound string parameters bypass SQL string-literal coercion (such as 'null' -> JSON null
 	// in operandValueWithValidation), so fall back to the full SQL path whenever a text literal
 	// targets a JSON/JSONB column.
-	if hasJSONColumns(meta) {
+	if meta.hasJSONColumns() {
 		for i := range spec.nCols {
-			if spec.values[i].kind == simpleInsertLitText && isJSONColumn(meta, spec.cols[i]) {
+			if spec.values[i].kind == simpleInsertLitText && meta.isJSONColumn(spec.cols[i]) {
 				return nil, false, nil
 			}
 		}

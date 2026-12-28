@@ -13,7 +13,7 @@ import (
 // Use one exact integer component to reject unrelated child rows before
 // reconstructing documents. The normal tuple comparison still verifies
 // every candidate, including the other columns of a composite key.
-func columnarFKProbe(t *table, fk foreignKeyMeta, parent [][]byte) (string, int64) {
+func (t *table) columnarFKProbe(fk foreignKeyMeta, parent [][]byte) (string, int64) {
 	for i, path := range fk.Columns {
 		name, ok := columnarFieldName(path)
 		if !ok || i >= len(parent) {
@@ -39,12 +39,12 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 	if snap.Len() == 0 {
 		return nil
 	}
-	name, want := columnarFKProbe(t, fk, parent)
+	name, want := t.columnarFKProbe(fk, parent)
 	var maxKeyBytes int
 	if t.collection != nil {
 		maxKeyBytes = t.collection.MaxKeyBytes()
 	} else {
-		maxKeyBytes = durableOptions(t).MaxKeyBytes
+		maxKeyBytes = t.durableOptions().MaxKeyBytes
 	}
 	batch := columnbatch.GetBatch()
 	defer columnbatch.PutBatch(batch)
@@ -84,7 +84,7 @@ func (p *fkMutationPlan) scanColumnarFKChildren(
 			if !needKey {
 				return errFKMatch
 			}
-			key, err := tableDocumentKey(t, doc, maxKeyBytes)
+			key, err := t.documentKey(doc, maxKeyBytes)
 			if err != nil {
 				return err
 			}

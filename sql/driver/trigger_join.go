@@ -52,7 +52,7 @@ func (p *transitionPair) direct(m *tableMeta, old, doc []byte) bool {
 	return err == nil && found && !right.IsNull() && bytes.Equal(left.Bytes(), right.Bytes())
 }
 
-func bufferedJoin(m *tableMeta, i int) bool {
+func (m *tableMeta) bufferedJoin(i int) bool {
 	if !m.Triggers[i].Transition {
 		return false
 	}

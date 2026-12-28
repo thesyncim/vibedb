@@ -61,7 +61,7 @@ func TestReplicatedDeclaredSchemaBindReopen(t *testing.T) {
 	identity, err := db.BindReplicatedShardStore(binding, "employees")
 	if errors.Is(err, storeio.ErrStrictAllocationUnsupported) {
 		core := db.connector.db
-		if !identity.IsZero() || core.catalog.ReplicatedShardStore != nil || core.tables["employees"].collection != nil {
+		if !identity.IsZero() || core.catalog.ReplicatedShardStore != nil || core.tables.get("employees").collection != nil {
 			t.Fatal("unsupported allocation retained a partial bind")
 		}
 		t.Skip("strict allocation requires Linux; exercised in Docker")
@@ -109,7 +109,7 @@ func TestReplicatedDeclaredSchemaBindReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	if !reopened.connector.db.tables["employees"].collection.HasSchema() {
+	if !reopened.connector.db.tables.get("employees").collection.HasSchema() {
 		t.Fatal("lost durable schema on reopen")
 	}
 	claim, applyIdentity, err := reopened.OpenReplicatedApply(identity, testReplicatedApplyBootstrap(), testReplicatedApplyOptions())
@@ -177,7 +177,7 @@ func TestReplicatedDeclaredSchemaBindReopen(t *testing.T) {
 	}
 	// A later arithmetic failure must roll back an earlier computed postimage.
 	second := bytes.Replace(valid, []byte("employee-0001"), []byte("employee-0002"), 1)
-	secondKey, err := documentKey(second, "/id", reopened.connector.db.tables["employees"].primary, 256)
+	secondKey, err := documentKey(second, "/id", reopened.connector.db.tables.get("employees").primary, 256)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +266,7 @@ func TestReplicatedDeclaredSchemaBindReopen(t *testing.T) {
 		t.Fatalf("recovered zero-row retry differs: %v", err)
 	}
 
-	value, found, err := again.connector.db.tables["employees"].collection.AppendRaw(nil, key)
+	value, found, err := again.connector.db.tables.get("employees").collection.AppendRaw(nil, key)
 	if err != nil || !found || !strings.Contains(string(value), `"score":95`) {
 		t.Fatalf("reopen after invalid write: %s %t %v", value, found, err)
 	}

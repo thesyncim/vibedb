@@ -46,7 +46,7 @@ func (c *conn) execInsertTemp(
 	}
 
 	c.temps.beforeWrite()
-	actions := hasTriggerActions(tbl.meta)
+	actions := tbl.meta.hasTriggerActions()
 	var triggers dmlTriggers
 	if actions {
 		meta := tbl.meta

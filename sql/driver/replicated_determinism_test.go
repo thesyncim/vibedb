@@ -61,8 +61,7 @@ func TestReplicaCheckReadsTheEntryTimes(t *testing.T) {
 
 func TestReplicaRefusesLocalFunctions(t *testing.T) {
 	for _, expr := range []string{"gen_random_uuid()", "nextval('s')"} {
-		err := validateRowChecks(determinismMeta(schemaFieldMeta{Path: "/name"}, expr+" IS NOT NULL"),
-			[]byte(`{"id":"a"}`), true, replayEnv(timesAt("2001-01-01T00:00:00Z")))
+		err := determinismMeta(schemaFieldMeta{Path: "/name"}, expr+" IS NOT NULL").validateRowChecks([]byte(`{"id":"a"}`), true, replayEnv(timesAt("2001-01-01T00:00:00Z")))
 		if !errors.Is(err, query.ErrNotReplayable) {
 			t.Errorf("%s: %v", expr, err)
 		}
@@ -283,7 +282,7 @@ func TestReplicasApplyingOneLogAgree(t *testing.T) {
 			t.Fatalf("entry %d: results %d and %d, want %d", i, got, other, entry.want)
 		}
 		if i == 3 {
-			raw, found, err := b.db.connector.db.tables["docs"].collection.AppendRaw(nil, entry.mutations[0].Key)
+			raw, found, err := b.db.connector.db.tables.get("docs").collection.AppendRaw(nil, entry.mutations[0].Key)
 			if err != nil || !found || !slices.Contains(splitJSONStrings(raw), "2001-06-01") {
 				t.Fatalf("'today' was not the entry's day: %s %v", raw, err)
 			}

@@ -150,7 +150,7 @@ func (a *addedColumn) rewrite(document []byte, schema *store.Schema, maxBytes in
 	if err := validateDocument(schema, row, maxBytes, &a.tape); err != nil {
 		return nil, err
 	}
-	if err := validateCheckConstraints(a.meta, row, a.env.Clock); err != nil {
+	if err := a.meta.validateCheckConstraints(row, a.env.Clock); err != nil {
 		return nil, err
 	}
 	return row, nil
@@ -163,7 +163,7 @@ func (d *database) addColumnLocked(
 	ctx context.Context, name string, t *table, schema *store.Schema, added *addedColumn,
 ) error {
 	if added.ownsSequence() {
-		if err := checkCatalogSequenceCount(len(d.catalog.Sequences) + 1); err != nil {
+		if err := checkCatalogSequenceCount(d.catalog.Sequences.len() + 1); err != nil {
 			return err
 		}
 		sequence := d.allocateOwnedSequenceNameLocked(name, added.key, nil)
@@ -173,7 +173,7 @@ func (d *database) addColumnLocked(
 	}
 	var foreignKey *foreignKeyMeta
 	if added.column.ForeignKey != nil {
-		prospective := cloneTableMeta(t.meta)
+		prospective := t.meta.clone()
 		prospective.Schema = schemaMetaFrom(schema)
 		fk, err := d.buildForeignKeyMetaLocked(name, prospective, *added.column.ForeignKey, t.meta.ForeignKeys)
 		if err != nil {
@@ -202,9 +202,9 @@ func (d *database) addColumnLocked(
 		// hand out a value an existing row already has.
 		state = sequence.Position()
 		if d.catalog.Sequences == nil {
-			d.catalog.Sequences = make(map[string]*sequenceMeta)
+			d.catalog.Sequences = newNameTable[*sequenceMeta](0)
 		}
-		d.catalog.Sequences[sequence.Name()] = &state
+		d.catalog.Sequences.set(sequence.Name(), &state)
 		staged = true
 		return nil
 	}
@@ -214,8 +214,8 @@ func (d *database) addColumnLocked(
 	if !staged {
 		return err
 	}
-	if d.tables[name] == t {
-		delete(d.catalog.Sequences, sequence.Name())
+	if d.tables.get(name) == t {
+		d.catalog.Sequences.remove(sequence.Name())
 		return err
 	}
 	d.installSequence(sequence.Name(), state)

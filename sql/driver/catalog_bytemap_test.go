@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func newTestPropertyGraphTables() map[string]*table {
+func newTestPropertyGraphTables() *nameTable[*table] {
 	vMeta := &tableMeta{
 		PrimaryKey: "/id",
 		Schema: &schemaMeta{
@@ -37,16 +37,16 @@ func newTestPropertyGraphTables() map[string]*table {
 			{Name: "e_dst", Paths: []string{"/dst"}},
 		},
 	}
-	return map[string]*table{"v": {meta: vMeta}, "e": {meta: eMeta}}
+	return testNameTable(map[string]*table{"v": {meta: vMeta}, "e": {meta: eMeta}})
 }
 
 func TestCatalogLayoutEpochCompiledPropertyGraphs(t *testing.T) {
 	tables := newTestPropertyGraphTables()
-	vTable, eTable := tables["v"], tables["e"]
+	vTable, eTable := tables.get("v"), tables.get("e")
 
 	const count = 24
-	metas := make(map[string]*propertyGraphMeta, count)
-	live := make(map[string]*propertyGraph, count)
+	metas := newNameTable[*propertyGraphMeta](count)
+	live := newNameTable[*propertyGraph](count)
 	for i := range count {
 		name := fmt.Sprintf("g_%02d", i)
 		meta := &propertyGraphMeta{
@@ -55,18 +55,18 @@ func TestCatalogLayoutEpochCompiledPropertyGraphs(t *testing.T) {
 			Source:   "/src",
 			Target:   "/dst",
 		}
-		metas[name] = meta
-		live[name] = &propertyGraph{
+		metas.set(name, meta)
+		live.set(name, &propertyGraph{
 			SessionGraphDefinition: propertyGraphDefFromMeta(name, meta),
-		}
+		})
 	}
 	// Uncompiled graph (missing live entry) must stay in propertyGraphs without entering compiledGraphs.
-	metas["g_uncompiled"] = &propertyGraphMeta{
+	metas.set("g_uncompiled", &propertyGraphMeta{
 		Vertices: "v",
 		Edges:    "e",
 		Source:   "/src",
 		Target:   "/dst",
-	}
+	})
 
 	epoch := newCatalogLayoutEpochWithGraphs(tables, nil, metas, live)
 	if len(epoch.compiledGraphs) != count {
@@ -81,7 +81,7 @@ func TestCatalogLayoutEpochCompiledPropertyGraphs(t *testing.T) {
 	for i := range count {
 		name := fmt.Sprintf("g_%02d", i)
 		got := epoch.compiledPropertyGraph(name)
-		if got == nil || got.graph != live[name] || got.meta != metas[name] || got.vTable != vTable || got.eTable != eTable {
+		if got == nil || got.graph != live.get(name) || got.meta != metas.get(name) || got.vTable != vTable || got.eTable != eTable {
 			t.Fatalf("compiledPropertyGraph(%q) mismatch: %+v", name, got)
 		}
 	}
@@ -98,9 +98,9 @@ func TestCatalogLayoutEpochCompiledPropertyGraphs(t *testing.T) {
 }
 
 func TestViewOverlayResolverResetAndNilEntry(t *testing.T) {
-	base := map[string]*viewMeta{
+	base := testNameTable(map[string]*viewMeta{
 		"v_00": {Query: "SELECT 1", Outputs: []string{"x"}},
-	}
+	})
 	r := &viewOverlayResolver{base: base}
 	for i := range 12 {
 		name := fmt.Sprintf("v_%02d", i)
@@ -115,11 +115,11 @@ func TestViewOverlayResolverResetAndNilEntry(t *testing.T) {
 		t.Fatal("expected nil lookup for shadowed nil view")
 	}
 	r.reset()
-	if r.idx.Len() != 0 || len(r.overlay) != 0 {
-		t.Fatalf("reset left idx.Len()=%d overlay=%d", r.idx.Len(), len(r.overlay))
+	if r.index.Len() != 0 || r.len() != 0 {
+		t.Fatalf("reset left index.Len()=%d overlay=%d", r.index.Len(), r.len())
 	}
-	if got := r.lookup("v_00"); got != base["v_00"] {
-		t.Fatalf("after reset lookup(v_00) = %v, want base %v", got, base["v_00"])
+	if got := r.lookup("v_00"); got != base.get("v_00") {
+		t.Fatalf("after reset lookup(v_00) = %v, want base %v", got, base.get("v_00"))
 	}
 	// Reuse after reset below and above index threshold.
 	r.set("v_01", &viewMeta{Query: "SELECT 3", Outputs: []string{"x"}})
@@ -130,13 +130,13 @@ func TestViewOverlayResolverResetAndNilEntry(t *testing.T) {
 
 func BenchmarkCatalogEpochCompiledPropertyGraphLookup(b *testing.B) {
 	tables := newTestPropertyGraphTables()
-	metas := make(map[string]*propertyGraphMeta, 32)
-	live := make(map[string]*propertyGraph, 32)
+	metas := newNameTable[*propertyGraphMeta](32)
+	live := newNameTable[*propertyGraph](32)
 	for i := range 32 {
 		name := fmt.Sprintf("graph_%02d", i)
 		meta := &propertyGraphMeta{Vertices: "v", Edges: "e", Source: "/src", Target: "/dst"}
-		metas[name] = meta
-		live[name] = &propertyGraph{SessionGraphDefinition: propertyGraphDefFromMeta(name, meta)}
+		metas.set(name, meta)
+		live.set(name, &propertyGraph{SessionGraphDefinition: propertyGraphDefFromMeta(name, meta)})
 	}
 	epoch := newCatalogLayoutEpochWithGraphs(tables, nil, metas, live)
 	b.ReportAllocs()

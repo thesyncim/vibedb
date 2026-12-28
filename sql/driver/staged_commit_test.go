@@ -248,7 +248,7 @@ func TestStagedCommitDiscardsUndecidedFile(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			storage := database.tables["a"].meta.Storage
+			storage := database.tables.get("a").meta.Storage
 			if err := database.close(); err != nil {
 				t.Fatal(err)
 			}

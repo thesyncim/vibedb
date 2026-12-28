@@ -809,7 +809,7 @@ func TestReplicatedReadReuseLayoutReplacementDoesNotReuseStaleSlot(t *testing.T)
 	core.mu.Lock()
 	oldTables := core.tables
 	oldEpoch := core.layoutEpoch.Load()
-	oldTable := oldTables["docs"]
+	oldTable := oldTables.get("docs")
 	if oldTable == nil || oldEpoch == nil {
 		core.mu.Unlock()
 		t.Fatal("replicated fixture has no live docs layout")
@@ -819,11 +819,11 @@ func TestReplicatedReadReuseLayoutReplacementDoesNotReuseStaleSlot(t *testing.T)
 		meta: oldTable.meta, schema: oldTable.schema, primary: oldTable.primary,
 		file: oldTable.file, collection: oldTable.collection,
 	}
-	replacedTables := make(map[string]*table, len(oldTables))
-	for name, table := range oldTables {
-		replacedTables[name] = table
+	replacedTables := newNameTable[*table](oldTables.len())
+	for name, table := range oldTables.all {
+		replacedTables.set(name, table)
 	}
-	replacedTables["docs"] = &replacement
+	replacedTables.set("docs", &replacement)
 	core.tables = replacedTables
 	core.layoutEpoch.Store(newCatalogLayoutEpoch(replacedTables, core.catalog.Views))
 	core.mu.Unlock()

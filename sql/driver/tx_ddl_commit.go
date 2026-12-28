@@ -5,7 +5,6 @@ import (
 	sqldriver "database/sql/driver"
 	"errors"
 	"fmt"
-	"maps"
 	"path/filepath"
 	"slices"
 
@@ -43,7 +42,7 @@ func (t *tx) commitWithDDL() error {
 			return true
 		}
 		name := byteview.String(key)
-		cur := d.tables[name]
+		cur := d.tables.get(name)
 		if !rec.base.existed {
 			if cur != nil {
 				casErr = fmt.Errorf("%w: table %q was created concurrently", ErrTransactionConflict, name)
@@ -65,7 +64,7 @@ func (t *tx) commitWithDDL() error {
 			return true
 		}
 		name := byteview.String(key)
-		if d.catalog.Views[name] != rec.base {
+		if d.catalog.Views.get(name) != rec.base {
 			casErr = fmt.Errorf("%w: view %q was modified concurrently", ErrTransactionConflict, name)
 			return false
 		}
@@ -79,7 +78,7 @@ func (t *tx) commitWithDDL() error {
 			return true
 		}
 		name := byteview.String(key)
-		if d.catalog.PropertyGraphs[name] != rec.base {
+		if d.catalog.PropertyGraphs.get(name) != rec.base {
 			casErr = fmt.Errorf("%w: property graph %q was modified concurrently", ErrTransactionConflict, name)
 			return false
 		}
@@ -93,7 +92,7 @@ func (t *tx) commitWithDDL() error {
 			return true
 		}
 		name := byteview.String(key)
-		curSeq := d.catalog.Sequences[name]
+		curSeq := d.catalog.Sequences.get(name)
 		if !rec.base.existed {
 			if curSeq != nil {
 				casErr = fmt.Errorf("%w: sequence %q was created concurrently", ErrTransactionConflict, name)
@@ -144,8 +143,8 @@ func (t *tx) commitWithDDL() error {
 
 	// 2. Serializable read-set checks on untouched existing tables.
 	if t.isolation == IsolationSerializable {
-		readNames := make([]string, 0, len(t.tables))
-		for name, state := range t.tables {
+		readNames := make([]string, 0, t.tables.len())
+		for name, state := range t.tables.all {
 			if state == nil || (!state.serialReadCoarse && len(state.serialReadOrder) == 0) {
 				continue
 			}
@@ -156,12 +155,12 @@ func (t *tx) commitWithDDL() error {
 		}
 		slices.Sort(readNames)
 		for _, name := range readNames {
-			state := t.tables[name]
+			state := t.tables.get(name)
 			origName := name
 			if info, managed := ddl.tableInfo(name); managed && info.originName != "" {
 				origName = info.originName
 			}
-			tbl := d.tables[origName]
+			tbl := d.tables.get(origName)
 			if tbl == nil {
 				return fmt.Errorf("%w: serializable read table %q was dropped after BEGIN", ErrTransactionConflict, origName)
 			}
@@ -200,23 +199,20 @@ func (t *tx) commitWithDDL() error {
 	var ddlPlans []ddlTablePlan
 	var dmlOnlyDirty []commitDirtyTable
 
-	sortedTableNames := make([]string, 0, len(t.tables))
-	for name := range t.tables {
-		sortedTableNames = append(sortedTableNames, name)
-	}
-	slices.Sort(sortedTableNames)
+	var stackNames [linearNameLimit]string
+	sortedTableNames := t.tables.sortedNames(stackNames[:0])
 
 	for _, name := range sortedTableNames {
-		state := t.tables[name]
+		state := t.tables.get(name)
 		if state == nil {
 			continue
 		}
 		info, managed := ddl.tableInfo(name)
 		if !managed {
-			if !stateHasDirtyOverlay(state) {
+			if !state.hasDirtyOverlay() {
 				continue
 			}
-			tbl := d.tables[name]
+			tbl := d.tables.get(name)
 			if tbl == nil || tbl != state.incarnation {
 				return fmt.Errorf("%w: table %q was dropped or replaced after BEGIN", ErrTransactionConflict, name)
 			}
@@ -234,11 +230,11 @@ func (t *tx) commitWithDDL() error {
 		// Shadow-managed table (newly created or altered/truncated/renamed).
 		var oldTbl *table
 		if info.originName != "" {
-			oldTbl = d.tables[info.originName]
+			oldTbl = d.tables.get(info.originName)
 			if oldTbl == nil {
 				return fmt.Errorf("%w: table %q was dropped concurrently", ErrTransactionConflict, info.originName)
 			}
-			if !info.truncated && stateHasDirtyOverlay(state) && state.conflicts != nil {
+			if !info.truncated && state.hasDirtyOverlay() && state.conflicts != nil {
 				key, historyOverflow, conflict := t.writeConflict(state)
 				if conflict {
 					if historyOverflow {
@@ -254,7 +250,7 @@ func (t *tx) commitWithDDL() error {
 			}
 		}
 
-		hasRows := txTableHasLivePendingRows(state)
+		hasRows := state.hasLivePendingRows()
 		needsStorage := false
 		copyExisting := false
 		if info.originName == "" {
@@ -285,7 +281,7 @@ func (t *tx) commitWithDDL() error {
 	var dropOrigNames []string
 	ddl.tables.each(func(key []byte, rec *ddlTableRecord) bool {
 		if rec.flags&ddlTableDroppedOrig != 0 {
-			if _, ok := d.tables[byteview.String(key)]; ok {
+			if _, ok := d.tables.find(byteview.String(key)); ok {
 				dropOrigNames = append(dropOrigNames, string(key))
 			}
 		}
@@ -304,7 +300,7 @@ func (t *tx) commitWithDDL() error {
 	// Check retirement capacity before creating any storage files.
 	retireCount := 0
 	for _, origName := range dropOrigNames {
-		if old := d.tables[origName]; old != nil && (old.collection != nil || old.file != nil) {
+		if old := d.tables.get(origName); old != nil && (old.collection != nil || old.file != nil) {
 			retireCount++
 		}
 	}
@@ -329,7 +325,7 @@ func (t *tx) commitWithDDL() error {
 	}
 	for i := range ddlPlans {
 		plan := &ddlPlans[i]
-		candMeta := cloneTableMeta(plan.state.incarnation.meta)
+		candMeta := plan.state.incarnation.meta.clone()
 		if plan.needsNewStorage || plan.originName == "" {
 			identity, idErr := d.newStorageIdentityLocked()
 			if idErr != nil {
@@ -350,7 +346,7 @@ func (t *tx) commitWithDDL() error {
 			discardBuilt()
 			return err
 		}
-		if err := durable.ValidateOptions(durableOptions(cand)); err != nil {
+		if err := durable.ValidateOptions(cand.durableOptions()); err != nil {
 			discardBuilt()
 			return fmt.Errorf("vibedb: commit table %q cannot be represented durably: %w", plan.finalName, err)
 		}
@@ -386,7 +382,7 @@ func (t *tx) commitWithDDL() error {
 				return true
 			}
 			name := string(key)
-			if gm, ok := t.propertyGraphs[name]; ok && gm != nil {
+			if gm, ok := t.propertyGraphs.find(name); ok && gm != nil {
 				compiled, cErr := compilePropertyGraphFromMeta(name, gm)
 				if cErr != nil {
 					pgCompileErr = cErr
@@ -412,7 +408,7 @@ func (t *tx) commitWithDDL() error {
 				discardBuilt()
 				return transactionBatchError(err)
 			}
-			dmlOnlyDirty[i].table = d.tables[dmlOnlyDirty[i].name]
+			dmlOnlyDirty[i].table = d.tables.get(dmlOnlyDirty[i].name)
 		}
 		for i := range dmlOnlyDirty {
 			if err := t.validateWriteSet(dmlOnlyDirty[i].table.collection, dmlOnlyDirty[i].name, dmlOnlyDirty[i].state); err != nil {
@@ -421,7 +417,7 @@ func (t *tx) commitWithDDL() error {
 			}
 		}
 		for i := range dmlOnlyDirty {
-			if err := validateTransactionUniqueCommit(dmlOnlyDirty[i].table, dmlOnlyDirty[i].state); err != nil {
+			if err := dmlOnlyDirty[i].table.validateTransactionUniqueCommit(dmlOnlyDirty[i].state); err != nil {
 				discardBuilt()
 				return err
 			}
@@ -467,7 +463,7 @@ func (t *tx) commitWithDDL() error {
 	}
 	if d.txnLog != nil {
 		for _, origName := range dropOrigNames {
-			if old := d.tables[origName]; old != nil && old.collection != nil {
+			if old := d.tables.get(origName); old != nil && old.collection != nil {
 				if err := d.txnLog.DetachTable(old.collection); err != nil {
 					rErr := rollbackTxnLog()
 					discardBuilt()
@@ -498,12 +494,12 @@ func (t *tx) commitWithDDL() error {
 	}
 
 	// 7. Save rollback snapshot of in-memory catalog maps before cutting over.
-	savedTables := maps.Clone(d.tables)
-	savedCatalogTables := maps.Clone(d.catalog.Tables)
-	savedCatalogViews := maps.Clone(d.catalog.Views)
-	savedCatalogPropertyGraphs := maps.Clone(d.catalog.PropertyGraphs)
-	savedPropertyGraphs := maps.Clone(d.propertyGraphs)
-	savedCatalogSeqs := maps.Clone(d.catalog.Sequences)
+	savedTables := d.tables.clone()
+	savedCatalogTables := d.catalog.Tables.clone()
+	savedCatalogViews := d.catalog.Views.clone()
+	savedCatalogPropertyGraphs := d.catalog.PropertyGraphs.clone()
+	savedPropertyGraphs := d.propertyGraphs.clone()
+	savedCatalogSeqs := d.catalog.Sequences.clone()
 	savedGrants := cloneCatalogGrants(d.catalog.Grants)
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
@@ -511,7 +507,7 @@ func (t *tx) commitWithDDL() error {
 
 	// Apply drops of original tables.
 	for _, origName := range dropOrigNames {
-		old := d.tables[origName]
+		old := d.tables.get(origName)
 		if old != nil && (old.collection != nil || old.file != nil) {
 			storagePath := d.tablePathForMeta(old.meta)
 			d.retired = append(d.retired, retiredTable{
@@ -520,8 +516,8 @@ func (t *tx) commitWithDDL() error {
 				file:    old.file, collection: old.collection,
 			})
 		}
-		delete(d.tables, origName)
-		delete(d.catalog.Tables, origName)
+		d.tables.remove(origName)
+		d.catalog.Tables.remove(origName)
 		if d.removeObjectGrantsLocked(origName) {
 			grantsChanged = true
 		}
@@ -540,28 +536,28 @@ func (t *tx) commitWithDDL() error {
 				})
 			}
 			if plan.originName != plan.finalName {
-				delete(d.tables, plan.originName)
-				delete(d.catalog.Tables, plan.originName)
+				d.tables.remove(plan.originName)
+				d.catalog.Tables.remove(plan.originName)
 				if d.renameObjectGrantsLocked(plan.originName, plan.finalName) {
 					grantsChanged = true
 				}
 			}
 		}
-		d.tables[plan.finalName] = plan.candidate
-		d.catalog.Tables[plan.finalName] = plan.candidate.meta
+		d.tables.set(plan.finalName, plan.candidate)
+		d.catalog.Tables.set(plan.finalName, plan.candidate.meta)
 	}
 
 	// Apply views.
 	if hasViewChanges {
 		if d.catalog.Views == nil {
-			d.catalog.Views = make(map[string]*viewMeta)
+			d.catalog.Views = newNameTable[*viewMeta](0)
 		}
 		ddl.views.each(func(key []byte, rec *ddlViewRecord) bool {
 			if rec.flags&ddlViewDropped == 0 {
 				return true
 			}
 			viewName := byteview.String(key)
-			delete(d.catalog.Views, viewName)
+			d.catalog.Views.remove(viewName)
 			if d.removeObjectGrantsLocked(viewName) {
 				grantsChanged = true
 			}
@@ -572,8 +568,8 @@ func (t *tx) commitWithDDL() error {
 				return true
 			}
 			viewName := string(key)
-			if vm, ok := t.views[viewName]; ok && vm != nil {
-				d.catalog.Views[viewName] = vm
+			if vm, ok := t.views.find(viewName); ok && vm != nil {
+				d.catalog.Views.set(viewName, vm)
 			}
 			return true
 		})
@@ -582,24 +578,24 @@ func (t *tx) commitWithDDL() error {
 	// Apply persistent property graphs.
 	if hasPropertyGraphChanges {
 		if d.catalog.PropertyGraphs == nil {
-			d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
+			d.catalog.PropertyGraphs = newNameTable[*propertyGraphMeta](0)
 		}
 		if d.propertyGraphs == nil {
-			d.propertyGraphs = make(map[string]*propertyGraph)
+			d.propertyGraphs = newNameTable[*propertyGraph](0)
 		}
 		ddl.graphs.each(func(key []byte, rec *ddlPropGraphRecord) bool {
 			if rec.flags&ddlGraphDropped == 0 {
 				return true
 			}
 			gName := byteview.String(key)
-			delete(d.catalog.PropertyGraphs, gName)
-			delete(d.propertyGraphs, gName)
+			d.catalog.PropertyGraphs.remove(gName)
+			d.propertyGraphs.remove(gName)
 			return true
 		})
 		for i := range compiledPGs {
 			pg := compiledPGs[i]
-			d.catalog.PropertyGraphs[pg.name] = pg.meta
-			d.propertyGraphs[pg.name] = pg.compiled
+			d.catalog.PropertyGraphs.set(pg.name, pg.meta)
+			d.propertyGraphs.set(pg.name, pg.compiled)
 		}
 	}
 
@@ -610,8 +606,8 @@ func (t *tx) commitWithDDL() error {
 			return true
 		}
 		seqName := byteview.String(key)
-		if d.catalog.Sequences[seqName] != nil {
-			delete(d.catalog.Sequences, seqName)
+		if d.catalog.Sequences.get(seqName) != nil {
+			d.catalog.Sequences.remove(seqName)
 			droppedSeqNames = append(droppedSeqNames, string(key))
 		}
 		return true
@@ -629,12 +625,12 @@ func (t *tx) commitWithDDL() error {
 			state = shadow.Position()
 		}
 		if shadow.Sequence == d.sequence(seqName) {
-			state = *d.catalog.Sequences[seqName]
+			state = *d.catalog.Sequences.get(seqName)
 		} else {
 			state.Version = sequence.NewID()
 		}
 		state.OwnerTable, state.OwnerColumn = shadow.table, shadow.column
-		d.catalog.Sequences[seqName] = &state
+		d.catalog.Sequences.set(seqName, &state)
 		return true
 	})
 
@@ -662,7 +658,7 @@ func (t *tx) commitWithDDL() error {
 			return true
 		}
 		seqName := string(key)
-		live, state := d.sequence(seqName), d.catalog.Sequences[seqName]
+		live, state := d.sequence(seqName), d.catalog.Sequences.get(seqName)
 		switch {
 		case shadow.Sequence == live:
 		case rec.base.altered && live != nil && live.Is(state.ID):
@@ -686,7 +682,7 @@ func (t *tx) commitWithDDL() error {
 	return d.settleDroppedTablesLocked()
 }
 
-func txTableHasLivePendingRows(state *txTable) bool {
+func (state *txTable) hasLivePendingRows() bool {
 	if state == nil {
 		return false
 	}
@@ -717,7 +713,7 @@ func (d *database) buildTxDDLStorageLocked(
 		return err
 	}
 	tmpPath := file.Name()
-	collection, err := durable.Create(file, durableOptions(candidate))
+	collection, err := durable.Create(file, candidate.durableOptions())
 	if err == nil {
 		batch := make([]seedDocument, 0, collection.MaxBatchDocuments())
 		batchBytes := 0
@@ -726,7 +722,7 @@ func (d *database) buildTxDDLStorageLocked(
 				return nil
 			}
 			if candidate.isColumnar() {
-				if putErr := putColumnarSeeds(candidate, collection, batch); putErr != nil {
+				if putErr := candidate.putColumnarSeeds(collection, batch); putErr != nil {
 					return putErr
 				}
 			} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
@@ -766,7 +762,7 @@ func (d *database) buildTxDDLStorageLocked(
 			var snap *durable.Snapshot
 			snap, err = old.collection.Snapshot()
 			if err == nil {
-				err = rangeTableSnapshotRaw(old, snap, collection.MaxKeyBytes(), func(key, document []byte) error {
+				err = old.rangeSnapshotRaw(snap, collection.MaxKeyBytes(), func(key, document []byte) error {
 					if cpErr := contextCheckpoint(ctx); cpErr != nil {
 						return cpErr
 					}
@@ -807,7 +803,7 @@ func (d *database) buildTxDDLStorageLocked(
 		return errors.Join(err, d.discardUnpublishedStorageLocked(collection, file, tmpPath))
 	}
 	file, collection, err = d.publishTableStorageLocked(
-		tmpPath, path, file, collection, durableOptions(candidate),
+		tmpPath, path, file, collection, candidate.durableOptions(),
 	)
 	if err != nil {
 		return fmt.Errorf("vibedb: publish transactional DDL SQL storage: %w", err)

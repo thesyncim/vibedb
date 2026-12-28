@@ -113,7 +113,7 @@ func TestExecDirectPGv3Int64ParityDeclineAndZeroAllocs(t *testing.T) {
 		i++
 		a, h, uerr := updAdd1.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
 		if uerr != nil || !h || a != 1 {
-			c := sess.conn.db.tables["items"].collection
+			c := sess.conn.db.tables.get("items").collection
 			t.Fatalf("warm iter=%d: a=%d h=%v err=%v stats=%+v", i, a, h, uerr, c.Stats())
 		}
 	})
@@ -229,7 +229,7 @@ func TestExecDirectPGv3Int64Batch(t *testing.T) {
 	}
 	out := make([]int64, len(params))
 	sess.conn.db.mu.RLock()
-	col := sess.conn.db.tables["items"].collection
+	col := sess.conn.db.tables.get("items").collection
 	sess.conn.db.mu.RUnlock()
 
 	before := col.Stats()

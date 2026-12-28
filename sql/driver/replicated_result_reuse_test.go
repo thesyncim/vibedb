@@ -27,13 +27,13 @@ func TestReplicatedReadReuseRetainsScrubbedResultWithinCacheBudget(t *testing.T)
 	if result.ReuseCapacityBytes() != capacity || len(result.Columns) != 0 || result.RowCount != 0 {
 		t.Fatal("result capacity lost or rows retained")
 	}
-	charged, ok := retainedReplicatedReadSlotBytes(slot)
+	charged, ok := slot.retainedBytes()
 	if !ok || charged != slot.retainedByte {
 		t.Fatal("idle cache accounting differs")
 	}
 	retained := *result
 	*result = query.Result{}
-	without, ok := retainedReplicatedReadSlotBytes(slot)
+	without, ok := slot.retainedBytes()
 	*result = retained
 	if !ok || charged-without != capacity {
 		t.Fatalf("result charge=%d want %d", charged-without, capacity)

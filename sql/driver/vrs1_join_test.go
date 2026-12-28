@@ -721,7 +721,7 @@ func runVRS1GeneralModeTest(
 	var dimTables [vrs1JoinMaxTables]*vrs1DimTable
 	s.conn.db.mu.RLock()
 	for i := range jc.plan.numTables {
-		idx := s.conn.db.tables[sel.From[i].Name].collection.AttachedVRS1Live()
+		idx := s.conn.db.tables.get(sel.From[i].Name).collection.AttachedVRS1Live()
 		if idx == nil {
 			s.conn.db.mu.RUnlock()
 			t.Fatalf("table %d missing VRS1 index", i)
@@ -876,7 +876,7 @@ func BenchmarkVRS1AdaptiveMorselJoin(b *testing.B) {
 		var dimTables [vrs1JoinMaxTables]*vrs1DimTable
 		c.db.mu.RLock()
 		for i := range jc.plan.numTables {
-			idxs[i] = c.db.tables[sel.From[i].Name].collection.AttachedVRS1Live()
+			idxs[i] = c.db.tables.get(sel.From[i].Name).collection.AttachedVRS1Live()
 		}
 		c.db.mu.RUnlock()
 		for i := 1; i < jc.plan.numTables; i++ {

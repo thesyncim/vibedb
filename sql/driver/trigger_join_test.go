@@ -116,7 +116,7 @@ func BenchmarkTriggerTransitionJoin(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := fireAfterImages(m, doc, old, ast.TriggerUpdate, emit); err != nil {
+		if err := m.fireAfterImages(doc, old, ast.TriggerUpdate, emit); err != nil {
 			b.Fatal(err)
 		}
 	}

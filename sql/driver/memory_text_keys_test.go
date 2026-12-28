@@ -53,7 +53,7 @@ func TestMemoryTextKeysBoundaries(t *testing.T) {
 		}
 		clear(b)
 	}
-	rows := &s.conn.temps.tables["facts"].rows
+	rows := &s.conn.temps.tables.get("facts").rows
 	if rows.columns == nil || rows.columns.keys == nil || len(rows.order) != 0 {
 		t.Fatal("keys expanded to rows")
 	}
@@ -104,7 +104,7 @@ func TestMemoryTextKeysRewindSnapshot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m := &s.conn.temps.tables["facts"].rows
+	m := &s.conn.temps.tables.get("facts").rows
 	before := m.clone()
 	if _, err := s.Exec(ctx, insertFact+",(?,?,?),(?,?,?)", key(255), 255, "a", key(256), 256, "b", key(5), 5, "oops"); err == nil {
 		t.Fatal("duplicate accepted")

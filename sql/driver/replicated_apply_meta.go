@@ -202,8 +202,7 @@ func ownedReplicatedPlacementProfile(profile ReplicatedPlacementProfile) Replica
 	return profile
 }
 
-func replicatedApplyMetaMatchesOptions(
-	meta *replicatedApplyMeta,
+func (meta *replicatedApplyMeta) matchesOptions(
 	identity ReplicatedShardStoreIdentity,
 	options ReplicatedApplyOptions,
 ) bool {
@@ -216,8 +215,8 @@ func replicatedApplyMetaMatchesOptions(
 	}
 	// SystemLimits and Sidecars are frozen at initial shard activation and stay
 	// unchanged when an online schema rollout adds or drops a global-index
-	// relation; allow them whenever validateReplicatedApplyMeta accepts them.
-	if validateReplicatedApplyMeta(meta, &identity) == nil {
+	// relation; allow them whenever validate accepts them.
+	if meta.validate(&identity) == nil {
 		want.SystemLimits = meta.SystemLimits
 		want.Sidecars = meta.Sidecars
 		return meta.equal(want)
@@ -284,13 +283,10 @@ func validateReplicatedApplyIdentity(
 	base ReplicatedShardStoreIdentity,
 ) error {
 	meta := replicatedApplyMetaFromIdentity(identity)
-	return validateReplicatedApplyMeta(&meta, &base)
+	return meta.validate(&base)
 }
 
-func validateReplicatedApplyMeta(
-	m *replicatedApplyMeta,
-	identity *ReplicatedShardStoreIdentity,
-) error {
+func (m *replicatedApplyMeta) validate(identity *ReplicatedShardStoreIdentity) error {
 	if m == nil {
 		return nil
 	}

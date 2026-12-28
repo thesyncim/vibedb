@@ -302,7 +302,7 @@ func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replic
 	if base == nil || uint16(id) > base.RelationCount || cut.Fence().Binding.SchemaGeneration != base.Binding.Authority.SchemaGeneration {
 		return "", nil, ErrReplicatedApplyMismatch
 	}
-	t := a.database.tables[base.Relations[id-1].Table]
+	t := a.database.tables.get(base.Relations[id-1].Table)
 	if t == nil || t.isColumnar() || t.meta == nil {
 		return "", nil, ErrReplicatedApplyMismatch
 	}
@@ -310,7 +310,7 @@ func (a *ReplicatedApply) graphIndex(cut *replicatedstate.DataReadCut, id replic
 		return "", nil, ErrReplicatedApplyMismatch
 	}
 	if g.Source == 0 {
-		if len(tablePrimaryKeyPointers(t.meta)) != 1 || !graphInteger(t.meta, t.meta.PrimaryKey) {
+		if len(t.meta.primaryKeyPointers()) != 1 || !t.meta.graphInteger(t.meta.PrimaryKey) {
 			return "", nil, ErrReplicatedApplyMismatch
 		}
 		return "", t.schema, nil

@@ -295,7 +295,7 @@ func (c *conn) optimizePreparedJoins(
 			}
 		}
 		if t == nil {
-			t = c.db.tables[tableName]
+			t = c.db.tables.get(tableName)
 		}
 		if t == nil {
 			return planner.JoinTableStats{}, false
@@ -344,7 +344,7 @@ func (c *conn) optimizePreparedJoins(
 			}
 		}
 		if t == nil {
-			t = c.db.tables[tableName]
+			t = c.db.tables.get(tableName)
 		}
 		if t == nil || t.isColumnar() || t.meta == nil {
 			return query.JoinTableIndexMeta{}, false
@@ -356,7 +356,7 @@ func (c *conn) optimizePreparedJoins(
 			rows = t.meta.Stats.RowCount
 		}
 		indexes := make([]query.JoinIndexInfo, 0, 1+len(t.meta.Indexes))
-		pkCols := tablePrimaryKeyPointers(t.meta)
+		pkCols := t.meta.primaryKeyPointers()
 		if len(pkCols) > 0 && len(pkCols) <= store.MaxIndexColumns {
 			var info query.JoinIndexInfo
 			info.Primary = true
@@ -385,12 +385,12 @@ func (c *conn) optimizePreparedJoins(
 		return query.JoinTableIndexMeta{
 			Indexes:        indexes,
 			RowCount:       rows,
-			EstimatedBytes: estimateTableMaterializedBytes(t, rows),
+			EstimatedBytes: t.estimateMaterializedBytes(rows),
 		}, true
 	})
 }
 
-func estimateTableMaterializedBytes(t *table, rows uint64) int64 {
+func (t *table) estimateMaterializedBytes(rows uint64) int64 {
 	estBytes := int64(rows) * joinMaterializationRowBytes
 	if t != nil && t.collection != nil && rows >= 256 {
 		// Use the O(1) PhysicalHighWaterBytes read instead of Table.Stats()
@@ -406,7 +406,7 @@ func estimateTableMaterializedBytes(t *table, rows uint64) int64 {
 	return estBytes
 }
 
-func copyTablePrimaryKeyPointers(meta *tableMeta, dst *[store.MaxIndexColumns]string) uint8 {
+func (meta *tableMeta) copyPrimaryKeyPointers(dst *[store.MaxIndexColumns]string) uint8 {
 	if meta == nil {
 		return 0
 	}

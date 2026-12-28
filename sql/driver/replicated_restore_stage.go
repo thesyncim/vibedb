@@ -127,7 +127,7 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	if expected.RelationCount > 1 {
 		sourcePlacement := applyOptions.Placement
 		sourcePlacement.Range = source.State.Binding.OwnedRange
-		digest, err := replicatedRestoreManifestAt(core, expected, sourcePlacement, restoreSourceSchemaBinding(expected.Binding, source.State.Binding))
+		digest, err := core.replicatedRestoreManifestAt(expected, sourcePlacement, restoreSourceSchemaBinding(expected.Binding, source.State.Binding))
 		if err != nil || digest != source.RelationManifestDigest {
 			return nil, ReplicatedApplyIdentity{}, fmt.Errorf("%w: authenticated source machine relation manifest: %v", ErrReplicatedRestoreStageProof, err)
 		}
@@ -148,7 +148,7 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	}
 	if core.catalog.ReplicatedApply == nil {
 		for i := range expected.Relations {
-			t := core.tables[expected.Relations[i].Table]
+			t := core.tables.get(expected.Relations[i].Table)
 			if t == nil || t.collection == nil || t.collection.Len() != 0 {
 				return nil, ReplicatedApplyIdentity{}, ErrReplicatedRestoreStageProof
 			}
@@ -168,10 +168,10 @@ func (d *Database) openReplicatedRestoreStage(expected ReplicatedShardStoreIdent
 	if core.checkpointGroup == nil && core.replicatedApplyTable.Len() != 0 {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
-	if projection == nil && cursor != nil && !restoreRowsCoverPrefix(core, expected, cursor.PrefixManifest()) {
+	if projection == nil && cursor != nil && !core.restoreRowsCoverPrefix(expected, cursor.PrefixManifest()) {
 		return nil, identity, ErrReplicatedRestoreStageProof
 	}
-	table := core.tables[expected.UserTable]
+	table := core.tables.get(expected.UserTable)
 	if table == nil || table.collection == nil {
 		return nil, identity, ErrReplicatedApplyMismatch
 	}
@@ -219,19 +219,19 @@ func restorePrefixMatchesSource(cursor *replicatedstate.SnapshotArtifactCursor, 
 	return true
 }
 
-func restoreRowsCoverPrefix(core *database, base ReplicatedShardStoreIdentity, prefix replicatedstate.SnapshotArtifactManifest) bool {
+func (core *database) restoreRowsCoverPrefix(base ReplicatedShardStoreIdentity, prefix replicatedstate.SnapshotArtifactManifest) bool {
 	if core == nil {
 		return false
 	}
 	if base.RelationCount == 1 {
-		t := core.tables[base.UserTable]
+		t := core.tables.get(base.UserTable)
 		return t != nil && t.collection != nil && t.collection.Len() >= prefix.UserRows
 	}
 	if len(prefix.Relations) != len(base.Relations) {
 		return false
 	}
 	for i := range base.Relations {
-		t := core.tables[base.Relations[i].Table]
+		t := core.tables.get(base.Relations[i].Table)
 		if t == nil || t.collection == nil || t.collection.Len() < prefix.Relations[i].Rows {
 			return false
 		}
@@ -317,7 +317,7 @@ func (s *ReplicatedRestoreStage) relationTable(relation int) (*durable.Table, er
 	if ordinal < 0 || ordinal >= len(s.base.Relations) {
 		return nil, ErrReplicatedRestoreStageProof
 	}
-	t := s.database.tables[s.base.Relations[ordinal].Table]
+	t := s.database.tables.get(s.base.Relations[ordinal].Table)
 	if t == nil || t.collection == nil {
 		return nil, ErrReplicatedRestoreStageProof
 	}

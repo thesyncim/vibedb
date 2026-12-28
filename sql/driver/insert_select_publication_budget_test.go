@@ -232,7 +232,7 @@ func TestInsertSelectReturningPublicationBudgetIsAtomic(t *testing.T) {
 					intermediate, insertSelectIntermediateResource, required, required-1)
 			}
 			if transaction {
-				state := session.conn.tx.tables[target]
+				state := session.conn.tx.tables.get(target)
 				if state == nil || state.writes.count() != 0 ||
 					state.stagedBytes != 0 {
 					t.Fatalf("failed RETURNING changed transaction overlay: %+v", state)
@@ -283,7 +283,7 @@ func TestTransactionInsertSelectStagesExactNativeRecordSize(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	state := tx.tables["publication_tx_target"]
+	state := tx.tables.get("publication_tx_target")
 	var account insertSelectStageAccount
 	staged, err := tx.stageInsertSelect(
 		ctx, prepared.statement.mutation, nil, state,
@@ -313,7 +313,7 @@ func TestTransactionInsertSelectStagesExactNativeRecordSize(t *testing.T) {
 	var below insertSelectStageAccount
 	_, err = session.conn.tx.stageInsertSelect(
 		ctx, prepared.statement.mutation, nil,
-		session.conn.tx.tables["publication_tx_target"],
+		session.conn.tx.tables.get("publication_tx_target"),
 		prepared.statement.insertSource, nil, &below, nil,
 	)
 	var intermediate *query.IntermediateBudgetError
@@ -322,7 +322,7 @@ func TestTransactionInsertSelectStagesExactNativeRecordSize(t *testing.T) {
 		t.Fatalf("native record boundary = %T %+v, want bytes %d limit %d",
 			err, intermediate, exact, exact-1)
 	}
-	if state := session.conn.tx.tables["publication_tx_target"]; state.writes.count() != 0 || state.stagedBytes != 0 {
+	if state := session.conn.tx.tables.get("publication_tx_target"); state.writes.count() != 0 || state.stagedBytes != 0 {
 		t.Fatalf("failed native staging changed overlay: %+v", state)
 	}
 	if err := session.Rollback(ctx); err != nil {
@@ -615,7 +615,7 @@ func probeInsertSelectReturningBudget(
 		); err != nil {
 			tb.Fatal(err)
 		}
-		state := tx.tables[prepared.statement.mutation.Table()]
+		state := tx.tables.get(prepared.statement.mutation.Table())
 		var account insertSelectStageAccount
 		staged, err := tx.stageInsertSelect(
 			ctx, prepared.statement.mutation, nil, state,
@@ -657,8 +657,8 @@ func probeInsertSelectReturningBudget(
 	sourceRoot := c.exec.Result.RetainedBytes()
 	c.pointDocs.Reset()
 	c.insertKeyRaw = c.insertKeyRaw[:0]
-	target := c.db.tables[prepared.statement.mutation.Table()]
-	limits, err := tableMutationLimits(target)
+	target := c.db.tables.get(prepared.statement.mutation.Table())
+	limits, err := target.mutationLimits()
 	if err != nil {
 		tb.Fatal(err)
 	}

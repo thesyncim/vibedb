@@ -157,7 +157,7 @@ func (f *memoryField) encode(op *sqlast.Operand, args []any) (uint64, bool) {
 
 func (t *tempTable) allowsColumnWrite() bool {
 	return !t.syntheticPK && len(t.primaries) <= 1 && t.materialization == nil &&
-		len(t.meta.Checks)+len(t.meta.Triggers) == 0 && (len(t.meta.Indexes) == 0 || !tableHasUniqueIndexes(t.asTableWrapper())) &&
+		len(t.meta.Checks)+len(t.meta.Triggers) == 0 && (len(t.meta.Indexes) == 0 || !t.asTableWrapper().hasUniqueIndexes()) &&
 		len(t.meta.ForeignKeys) == 0 && len(t.fks) == 0 && t.incoming == 0
 }
 
@@ -314,14 +314,14 @@ func (m *memoryRows) decodeInt64ColumnInto(col int, dst []int64) ([]int64, bool)
 	if m == nil || m.columns == nil {
 		return dst, false
 	}
-	return decodeMemoryColumnInt64Into(m.columns, col, m.first, m.count, dst)
+	return m.columns.decodeInt64Into(col, m.first, m.count, dst)
 }
 
 func (m *memoryRows) decodeDictCodesU32Into(col int, dictDst [][]byte, codeDst []uint32) ([][]byte, []uint32, bool) {
 	if m == nil || m.columns == nil {
 		return dictDst, codeDst, false
 	}
-	return decodeMemoryDictInto(m.columns, col, m.count, dictDst, codeDst)
+	return m.columns.decodeDictInto(col, m.count, dictDst, codeDst)
 }
 
 func (m *memoryRows) columnPoint(where *sqlast.Expr, args []any) (int, bool) {

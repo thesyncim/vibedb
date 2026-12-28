@@ -18,7 +18,7 @@ import (
 // fixed-schema non-columnar SQL table. Tables with JSON/JSONB, OBJECT/ARRAY,
 // NUMERIC/DECIMAL/MONEY, nested paths, or mixed union types cleanly return
 // (nil, false) and remain on the JSON storage path.
-func compileSQLTypedTupleSchema(meta *tableMeta) (*durable.TypedTupleSchema, bool) {
+func (meta *tableMeta) compileSQLTypedTupleSchema() (*durable.TypedTupleSchema, bool) {
 	if meta == nil || !meta.tableCaps().Has(TableCapVRS1Eligible) {
 		return nil, false
 	}
@@ -71,11 +71,11 @@ func compileSQLTypedTupleSchema(meta *tableMeta) (*durable.TypedTupleSchema, boo
 
 // attachSQLTypedTupleSchema compiles and attaches an immutable VRT1 schema to
 // t.collection when t is an eligible fixed-schema table.
-func attachSQLTypedTupleSchema(t *table) *durable.TypedTupleSchema {
+func (t *table) attachSQLTypedTupleSchema() *durable.TypedTupleSchema {
 	if t == nil || t.collection == nil || t.isColumnar() {
 		return nil
 	}
-	schema, ok := compileSQLTypedTupleSchema(t.meta)
+	schema, ok := t.meta.compileSQLTypedTupleSchema()
 	if !ok {
 		schema = nil // also drops the layout the table derived on its own
 	}

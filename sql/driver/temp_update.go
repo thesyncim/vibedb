@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	vibejson "github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -27,7 +28,7 @@ func (c *conn) execUpdateTemp(
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
-	actions := hasTriggerActions(tbl.meta)
+	actions := tbl.meta.hasTriggerActions()
 	if !actions && tbl.rows.columns != nil && s.pointCandidate && tbl.meta.PrimaryKey == s.pointPath && s.mutation.JoinFilter() == nil && returning == nil && !c.exec.Options.Cancel.Canceled() {
 		if n, ok, err := s.updateColumns(ctx, tbl, args); err != nil {
 			return nil, err
@@ -127,12 +128,15 @@ func (c *conn) matchTempFilterKeys(
 type inlineSeenStrings struct {
 	inline   [16]string
 	n        int
-	overflow map[string]struct{}
+	overflow *bytemap.Set
 }
 
 func (s *inlineSeenStrings) add(key string) bool {
-	for i := range s.n {
-		if s.inline[i] == key {
+	if s.overflow != nil {
+		return s.overflow.AddString(key)
+	}
+	for _, v := range s.inline[:s.n] {
+		if v == key {
 			return false
 		}
 	}
@@ -141,14 +145,11 @@ func (s *inlineSeenStrings) add(key string) bool {
 		s.n++
 		return true
 	}
-	if s.overflow == nil {
-		s.overflow = make(map[string]struct{}, 16)
+	s.overflow = bytemap.NewSet(2 * len(s.inline))
+	for _, v := range s.inline {
+		s.overflow.AddString(v)
 	}
-	if _, dup := s.overflow[key]; dup {
-		return false
-	}
-	s.overflow[key] = struct{}{}
-	return true
+	return s.overflow.AddString(key)
 }
 
 func (c *conn) execPermUpdateWithTempDep(
@@ -203,7 +204,7 @@ func (c *conn) execPermUpdateWithTempDep(
 	var seen inlineSeenStrings
 	for cur.Next() {
 		oldDoc := cur.Cell(0).Payload()
-		key, kErr := tableDocumentKey(permTbl, oldDoc, limits.MaxKeyBytes)
+		key, kErr := permTbl.documentKey(oldDoc, limits.MaxKeyBytes)
 		if kErr != nil {
 			return nil, kErr
 		}

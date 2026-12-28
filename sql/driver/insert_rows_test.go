@@ -106,11 +106,11 @@ func TestInsertRowsStayCanonical(t *testing.T) {
 func TestCheckReusesItsPlan(t *testing.T) {
 	meta := &tableMeta{Checks: []string{"qty > 0 AND qty < 100"}}
 	good, bad := []byte(`{"id":1,"qty":5}`), []byte(`{"id":1,"qty":-5}`)
-	if err := validateRowChecks(meta, bad, false, ExprEnv{}); !errors.Is(err, ErrCheckViolation) {
+	if err := meta.validateRowChecks(bad, false, ExprEnv{}); !errors.Is(err, ErrCheckViolation) {
 		t.Fatal(err)
 	}
 	if n := testing.AllocsPerRun(200, func() {
-		if err := validateRowChecks(meta, good, false, ExprEnv{}); err != nil {
+		if err := meta.validateRowChecks(good, false, ExprEnv{}); err != nil {
 			t.Fatal(err)
 		}
 	}); n != 0 {

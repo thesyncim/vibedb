@@ -52,12 +52,12 @@ func schemaShadowTable(t *testing.T, claim *ReplicatedApply, shadow ReplicatedSc
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate := &table{meta: catalog.Tables[relation.Table]}
-	candidate.schema, err = compileSchemaMeta(candidate.meta.Schema)
+	candidate := &table{meta: catalog.Tables.get(relation.Table)}
+	candidate.schema, err = candidate.meta.Schema.compile()
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection, err := durable.Open(file, durableOptions(candidate))
+	collection, err := durable.Open(file, candidate.durableOptions())
 	if err != nil {
 		file.Close()
 		t.Fatal(err)
@@ -527,7 +527,7 @@ func TestReplicatedSchemaDDLShadowBundleRestartBetweenRelationCommits(t *testing
 		t.Fatal(err)
 	}
 	defer file.Close()
-	collection, err := durable.Open(file, durableOptions(&table{meta: catalog.Tables[relation.Table]}))
+	collection, err := durable.Open(file, (&table{meta: catalog.Tables.get(relation.Table)}).durableOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

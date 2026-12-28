@@ -86,7 +86,7 @@ func (c *pgCatalogColSnap) atttypmod() int64 {
 
 // assignText is PostgreSQL's assignment to VARCHAR(n) or CHAR(n). The common
 // value has at most n bytes and is not decoded.
-func assignText(col *typedColumn, val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
+func (col *typedColumn) assignText(val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
 	src := val.Src
 	if len(src) != 0 && src[0] != '"' {
 		text, ok := appendScalarText(textBuf, src)
@@ -95,7 +95,7 @@ func assignText(col *typedColumn, val *vibejson.RawValue, textBuf []byte) ([]byt
 		}
 		if col.kind != typedText {
 			var err error
-			if text, err = cutText(col, text); err != nil {
+			if text, err = col.cutText(text); err != nil {
 				return nil, false, err
 			}
 		}
@@ -108,11 +108,11 @@ func assignText(col *typedColumn, val *vibejson.RawValue, textBuf []byte) ([]byt
 	if !clean {
 		decoded, ok, err := val.AppendText(textBuf)
 		if err != nil || !ok {
-			return nil, false, typedSyntaxError(col)
+			return nil, false, col.syntaxError()
 		}
 		text = decoded
 	}
-	cut, err := cutText(col, text)
+	cut, err := col.cutText(text)
 	return cut, err == nil && len(cut) != len(text), err
 }
 
@@ -140,28 +140,28 @@ func appendScalarText(dst, src []byte) ([]byte, bool) {
 
 // assignBool is PostgreSQL's assignment of text to a BOOLEAN column. A number
 // has no assignment cast to boolean.
-func assignBool(col *typedColumn, val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
+func (col *typedColumn) assignBool(val *vibejson.RawValue, textBuf []byte) ([]byte, bool, error) {
 	if len(val.Src) == 0 || val.Src[0] != '"' {
-		return nil, false, assignmentMismatch(col, val.Src)
+		return nil, false, col.assignmentMismatch(val.Src)
 	}
 	text, clean := val.StringBytes()
 	if !clean {
 		decoded, ok, err := val.AppendText(textBuf)
 		if err != nil || !ok {
-			return nil, false, typedSyntaxError(col)
+			return nil, false, col.syntaxError()
 		}
 		text = decoded
 	}
 	v, ok := settings.ParseBool(byteview.String(text))
 	if !ok {
-		return nil, false, typedSyntaxError(col)
+		return nil, false, col.syntaxError()
 	}
 	return strconv.AppendBool(textBuf[:0], v), true, nil
 }
 
 // assignmentMismatch reports a number or a boolean that PostgreSQL has no
 // assignment cast for. An array or object is left to the schema check.
-func assignmentMismatch(col *typedColumn, src []byte) error {
+func (col *typedColumn) assignmentMismatch(src []byte) error {
 	if len(src) == 0 {
 		return nil
 	}
@@ -196,7 +196,7 @@ func assignmentMismatch(col *typedColumn, src []byte) error {
 // Characters past n are an error unless all of them are spaces, which are cut.
 // CHAR(n) stores no trailing spaces at all: PostgreSQL ignores them in
 // comparisons, in length() and in casts to text.
-func cutText(col *typedColumn, text []byte) ([]byte, error) {
+func (col *typedColumn) cutText(text []byte) ([]byte, error) {
 	if len(text) > col.dim {
 		end := 0
 		for n := 0; n < col.dim && end < len(text); n++ {
@@ -225,19 +225,19 @@ func cutText(col *typedColumn, text []byte) ([]byte, error) {
 // read by the numeric input function. NUMERIC(p,s) rounds to s decimals, ties
 // away from zero, and prints all s of them; a number already written that way
 // is left as it is.
-func assignNumeric(col *typedColumn, val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
+func (col *typedColumn) assignNumeric(val *vibejson.RawValue, textBuf, dst []byte) ([]byte, bool, error) {
 	src, isText := val.Src, false
 	if len(src) != 0 && src[0] == '"' {
 		text, clean := val.StringBytes()
 		if !clean {
 			decoded, ok, err := val.AppendText(textBuf)
 			if err != nil || !ok {
-				return nil, false, typedSyntaxError(col)
+				return nil, false, col.syntaxError()
 			}
 			text = decoded
 		}
 		if ok, err := pginput.Numeric(byteview.String(text), 0, 0, nil); err != nil || !ok {
-			return nil, false, typedSyntaxError(col)
+			return nil, false, col.syntaxError()
 		}
 		src, isText = bytes.TrimPrefix(bytes.TrimSpace(text), []byte("+")), true
 		for _, c := range src {
@@ -249,7 +249,7 @@ func assignNumeric(col *typedColumn, val *vibejson.RawValue, textBuf, dst []byte
 		}
 	}
 	if len(src) == 0 || src[0] != '-' && src[0] != '.' && (src[0] < '0' || src[0] > '9') {
-		return nil, false, assignmentMismatch(col, src)
+		return nil, false, col.assignmentMismatch(src)
 	}
 	precision, scale := col.numericPrecisionScale()
 	if col.dim == 0 {

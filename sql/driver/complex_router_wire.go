@@ -364,7 +364,7 @@ func bindComplexPairKey(dst []byte, scope, part []byte) ([]byte, bool) {
 	return out, true
 }
 
-func resolveComplexRouterArgs(plan *complexRouterPlan, args []any, ra *resolvedComplexArgs) bool {
+func (plan *complexRouterPlan) resolveArgs(args []any, ra *resolvedComplexArgs) bool {
 	if plan.scopeParamIdx >= 0 {
 		if plan.scopeParamIdx >= len(args) {
 			return false
@@ -574,7 +574,7 @@ func appendComplexPairKeyBytes(dst []byte, a string, b []byte) []byte {
 	return append(dst, b...)
 }
 
-func populateComplexMemberKeys(p *complexRouterPlan) {
+func (p *complexRouterPlan) populateMemberKeys() {
 	if len(p.memberVals) == 0 {
 		return
 	}
@@ -596,7 +596,7 @@ type complexDBCache struct {
 
 var complexDBCaches sync.Map // *database -> *complexDBCache
 
-func getComplexDBCache(db *database) *complexDBCache {
+func (db *database) complexCache() *complexDBCache {
 	if v, ok := complexDBCaches.Load(db); ok {
 		return v.(*complexDBCache)
 	}
@@ -825,7 +825,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	}
 	c := s.conn
 	db := c.db
-	cache := getComplexDBCache(db)
+	cache := db.complexCache()
 	var raPtr *resolvedComplexArgs
 	var rows *complexRouterRows
 	if plan.hasParams {
@@ -833,7 +833,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 		if rows == nil {
 			rows = &complexRouterRows{cache: cache}
 		}
-		if !resolveComplexRouterArgs(plan, args, &rows.ra) {
+		if !plan.resolveArgs(args, &rows.ra) {
 			cache.rowSlot.Store(rows)
 			return nil, false, nil
 		}
@@ -843,11 +843,11 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	}
 
 	db.mu.RLock()
-	pt := db.tables[plan.parentTable]
-	mt := db.tables[plan.memberTable]
+	pt := db.tables.get(plan.parentTable)
+	mt := db.tables.get(plan.memberTable)
 	var at *table
 	if plan.acctTable != "" {
-		at = db.tables[plan.acctTable]
+		at = db.tables.get(plan.acctTable)
 	}
 	if pt == nil || mt == nil || pt.collection == nil || mt.collection == nil ||
 		pt.meta == nil || mt.meta == nil ||
@@ -868,7 +868,7 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 	idx := cache.snap.Load()
 	if idx.matchesSchemaAndTokens(plan, pTok, mTok, aTok) {
 		db.mu.RUnlock()
-		return execComplexRouterOnIndexWithRows(cache, idx, plan, raPtr, rows), true, nil
+		return cache.execOnIndexWithRows(idx, plan, raPtr, rows), true, nil
 	}
 	// Take durable snapshots under RLock so build runs completely lock-free.
 	pSnap, err := pt.collection.Snapshot()
@@ -937,14 +937,14 @@ func (s *stmt) tryExecComplexRouterQuery(ctx context.Context, args []any) (sqldr
 		}
 		return nil, true, err
 	}
-	return execComplexRouterOnIndexWithRows(cache, idx, plan, raPtr, rows), true, nil
+	return cache.execOnIndexWithRows(idx, plan, raPtr, rows), true, nil
 }
 
-func execComplexRouterOnIndex(cache *complexDBCache, idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs) *complexRouterRows {
-	return execComplexRouterOnIndexWithRows(cache, idx, plan, ra, nil)
+func (cache *complexDBCache) execOnIndex(idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs) *complexRouterRows {
+	return cache.execOnIndexWithRows(idx, plan, ra, nil)
 }
 
-func execComplexRouterOnIndexWithRows(cache *complexDBCache, idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs, rows *complexRouterRows) *complexRouterRows {
+func (cache *complexDBCache) execOnIndexWithRows(idx *complexSnapIndex, plan *complexRouterPlan, ra *resolvedComplexArgs, rows *complexRouterRows) *complexRouterRows {
 	if rows == nil {
 		rows = cache.rowSlot.Swap(nil)
 		if rows == nil {

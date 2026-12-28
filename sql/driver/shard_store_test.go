@@ -687,7 +687,7 @@ func TestShardStoreServingClaimAmbiguousPublicationFailsClosed(t *testing.T) {
 func TestShardStoreFenceStrictCatalogDecodeAndBounds(t *testing.T) {
 	standaloneFence := ShardStoreFence{OwnershipEpoch: 1, RoutingVersion: 1}
 	if err := checkCatalogSize(catalogFile{
-		Version: catalogVersion, Tables: map[string]*tableMeta{},
+		Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{}),
 		ShardStoreFence: &standaloneFence,
 	}); err == nil {
 		t.Fatal("catalog encoder accepted a shard store fence without identity")

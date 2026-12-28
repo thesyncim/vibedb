@@ -401,7 +401,7 @@ func (c *conn) columnTableMetaLocked(name string) *tableMeta {
 			return layout.incarnation.meta
 		}
 	}
-	if t := c.db.tables[name]; t != nil {
+	if t := c.db.tables.get(name); t != nil {
 		return t.meta
 	}
 	return nil

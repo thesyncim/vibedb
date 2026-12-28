@@ -17,7 +17,7 @@ import (
 )
 
 func TestUniqueIndexCatalogJSONCanonicalStrictAndLegacyCompatible(t *testing.T) {
-	catalog := catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{
+	catalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{
 		"docs": {
 			PrimaryKey: "/id",
 			Indexes: []indexMeta{
@@ -25,7 +25,7 @@ func TestUniqueIndexCatalogJSONCanonicalStrictAndLegacyCompatible(t *testing.T) 
 				{Name: "by_kind", Paths: []string{"/kind"}},
 			},
 		},
-	}}
+	})}
 	raw, err := catalog.MarshalJSON()
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestUniqueIndexCatalogJSONCanonicalStrictAndLegacyCompatible(t *testing.T) 
 	if err := decodeCatalogJSON(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	indexes := catalogFile(decoded).Tables["docs"].Indexes
+	indexes := catalogFile(decoded).Tables.get("docs").Indexes
 	if len(indexes) != 2 || !indexes[0].Unique || indexes[1].Unique {
 		t.Fatalf("decoded index uniqueness = %+v", indexes)
 	}
@@ -51,7 +51,7 @@ func TestUniqueIndexCatalogJSONCanonicalStrictAndLegacyCompatible(t *testing.T) 
 	if err := decodeCatalogJSON(legacy, &decoded); err != nil {
 		t.Fatalf("legacy catalog: %v", err)
 	}
-	if catalogFile(decoded).Tables["docs"].Indexes[0].Unique {
+	if catalogFile(decoded).Tables.get("docs").Indexes[0].Unique {
 		t.Fatal("legacy index defaulted to unique")
 	}
 
@@ -71,11 +71,11 @@ func TestUniqueIndexMetadataCloneLayoutAndDurableProjection(t *testing.T) {
 		{Name: "by_email", Paths: []string{"/email"}, Unique: true},
 		{Name: "by_kind", Paths: []string{"/kind"}},
 	}}
-	clone := cloneTableMeta(source)
+	clone := source.clone()
 	indexes := cloneIndexMeta(source.Indexes)
-	epoch := newCatalogLayoutEpoch(map[string]*table{
+	epoch := newCatalogLayoutEpoch(testNameTable(map[string]*table{
 		"docs": {meta: source},
-	}, nil)
+	}), nil)
 
 	source.Indexes[0].Paths[0] = "/changed"
 	source.Indexes[0].Unique = false
@@ -92,17 +92,17 @@ func TestUniqueIndexMetadataCloneLayoutAndDurableProjection(t *testing.T) {
 		t.Fatalf("immutable transaction unique indexes = %+v", layout.uniqueIndexes)
 	}
 
-	uniqueOptions := durableOptions(&table{meta: clone})
-	nonUnique := cloneTableMeta(clone)
+	uniqueOptions := (&table{meta: clone}).durableOptions()
+	nonUnique := clone.clone()
 	nonUnique.Indexes[0].Unique = false
-	nonUniqueOptions := durableOptions(&table{meta: nonUnique})
+	nonUniqueOptions := (&table{meta: nonUnique}).durableOptions()
 	if len(uniqueOptions.Indexes) != 2 || !uniqueOptions.Indexes[0].Unique ||
 		nonUniqueOptions.Indexes[0].Unique {
 		t.Fatalf("durable uniqueness projection:\n unique=%+v\nplain=%+v", uniqueOptions.Indexes, nonUniqueOptions.Indexes)
 	}
 
-	plainCatalog := catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{"docs": nonUnique}}
-	uniqueCatalog := catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{"docs": clone}}
+	plainCatalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{"docs": nonUnique})}
+	uniqueCatalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{"docs": clone})}
 	plainBound, err := catalogSizeUpperBound(plainCatalog)
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestUniqueIndexCatalogReopenPreservesSyncAndIntrospection(t *testing.T) {
 
 	core := database.connector.db
 	core.mu.Lock()
-	table := core.tables["docs"]
+	table := core.tables.get("docs")
 	core.mu.Unlock()
 	if _, err := table.collection.CreateUniqueIndex(store.IndexDefinition{
 		Name: "by_email", Paths: []string{"/email"}, Unique: true,
@@ -152,7 +152,7 @@ func TestUniqueIndexCatalogReopenPreservesSyncAndIntrospection(t *testing.T) {
 		t.Fatal(err)
 	}
 	core.mu.Lock()
-	changed, syncErr := syncTableIndexMeta(table)
+	changed, syncErr := table.syncIndexMeta()
 	if syncErr != nil || !changed {
 		core.mu.Unlock()
 		t.Fatalf("sync durable unique index = changed %v, err %v", changed, syncErr)
@@ -189,7 +189,7 @@ func TestUniqueIndexCatalogReopenPreservesSyncAndIntrospection(t *testing.T) {
 		!reflect.DeepEqual(tables[0].Indexes[0].Paths, []string{"/email"}) {
 		t.Fatalf("reopened introspection = %+v", tables)
 	}
-	if !reopened.connector.db.tables["docs"].meta.Indexes[0].Unique {
+	if !reopened.connector.db.tables.get("docs").meta.Indexes[0].Unique {
 		t.Fatal("durable index synchronization erased SQL uniqueness")
 	}
 }

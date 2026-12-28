@@ -33,11 +33,11 @@ const (
 	vrs1CellCacheMaxRows  = 16384
 )
 
-// compileTableVRS1Schema derives a TypedTupleSchema for an eligible fixed-schema
+// compileVRS1Schema derives a TypedTupleSchema for an eligible fixed-schema
 // SQL table. Tables with JSON/JSONB, OBJECT/ARRAY, NUMERIC/DECIMAL/MONEY,
 // nested paths, or mixed union types cleanly return ok=false and continue on
 // the standard JSON path.
-func compileTableVRS1Schema(meta *tableMeta) (schema *durable.TypedTupleSchema, pkCol int, names []string, ok bool) {
+func (meta *tableMeta) compileVRS1Schema() (schema *durable.TypedTupleSchema, pkCol int, names []string, ok bool) {
 	if meta == nil || !meta.tableCaps().Has(TableCapVRS1Eligible) {
 		return nil, -1, nil, false
 	}
@@ -91,7 +91,7 @@ func compileTableVRS1Schema(meta *tableMeta) (schema *durable.TypedTupleSchema, 
 	return compiled, pkCol, names, true
 }
 
-func vrs1ColumnIsTemporal(meta *tableMeta, col int) bool {
+func (meta *tableMeta) vrs1ColumnIsTemporal(col int) bool {
 	if meta == nil || meta.Schema == nil || col < 0 || col >= len(meta.Schema.Fields) {
 		return false
 	}
@@ -109,7 +109,7 @@ func (d *Database) RefreshTableVRS1(tableName string) (*durable.TableVRS1Index, 
 	}
 	db := d.connector.db
 	db.mu.RLock()
-	t := db.tables[tableName]
+	t := db.tables.get(tableName)
 	if t == nil {
 		db.mu.RUnlock()
 		return nil, ErrTableNotFound
@@ -122,7 +122,7 @@ func (d *Database) RefreshTableVRS1(tableName string) (*durable.TableVRS1Index, 
 	col := t.collection
 	db.mu.RUnlock()
 
-	schema, pkCol, _, ok := compileTableVRS1Schema(meta)
+	schema, pkCol, _, ok := meta.compileVRS1Schema()
 	if !ok {
 		return nil, nil
 	}
@@ -144,7 +144,7 @@ func (d *Database) TableVRS1Index(tableName string) *durable.TableVRS1Index {
 	}
 	db := d.connector.db
 	db.mu.RLock()
-	t := db.tables[tableName]
+	t := db.tables.get(tableName)
 	if t == nil || t.collection == nil {
 		db.mu.RUnlock()
 		return nil

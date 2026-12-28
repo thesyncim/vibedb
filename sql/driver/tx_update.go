@@ -115,7 +115,7 @@ func (c *conn) matchingKeysTransaction(
 			sortMutationKeys(present)
 			return present, nil
 		}
-		if err := admitTransactionSelection(&budget, selector.keys); err != nil {
+		if err := budget.admitSelection(selector.keys); err != nil {
 			return nil, err
 		}
 		c.matchKeys = selector.keys
@@ -175,7 +175,7 @@ func (c *conn) matchingKeysTransaction(
 		return nil, err
 	}
 	if window.limited {
-		if err := admitTransactionSelection(&budget, selector.keys); err != nil {
+		if err := budget.admitSelection(selector.keys); err != nil {
 			return nil, err
 		}
 		c.matchKeys = selector.keys
@@ -186,10 +186,7 @@ func (c *conn) matchingKeysTransaction(
 	return keys, nil
 }
 
-func admitTransactionSelection(
-	budget *transactionMatchBudget,
-	keys []string,
-) error {
+func (budget *transactionMatchBudget) admitSelection(keys []string) error {
 	for _, key := range keys {
 		if err := budget.admit(key); err != nil {
 			return err

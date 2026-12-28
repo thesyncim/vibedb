@@ -418,7 +418,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 
 	curEpoch := d.layoutEpoch.Load()
 	if d.closed || d.catalogNeedsSettleLocked() ||
-		curEpoch != self.epoch || d.tables[self.tableName] != t ||
+		curEpoch != self.epoch || d.tables.get(self.tableName) != t ||
 		t.collection == nil {
 		d.failDirectWriteQueueLocked(dc, self)
 		return
@@ -516,7 +516,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 	// releasing leadership or starting the hold timer so 16 concurrent writers
 	// never split into two out-of-phase 8-writer barriers.
 	if !fullSync {
-		nextLeader := finishDirectWriteWave(dc, n, false)
+		nextLeader := dc.finishWave(n, false)
 		pending := ack.Pending()
 		if pending {
 			dc.inFlight.Add(1)
@@ -553,7 +553,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 		dc.syncEWMA.record(time.Since(start))
 	}
 	signalDirectWriteWave(&local, n, ackErr)
-	if nextLeader := finishDirectWriteWave(dc, n, true); nextLeader != nil {
+	if nextLeader := dc.finishWave(n, true); nextLeader != nil {
 		nextLeader.signal()
 	}
 }
@@ -571,11 +571,11 @@ func signalDirectWriteWave(local *[directWriteMaxBatch]*directWriteReq, n int, a
 	}
 }
 
-func finishDirectWriteWave(dc *directWriteCombiner, n int, fullSync bool) *directWriteReq {
+func (dc *directWriteCombiner) finishWave(n int, fullSync bool) *directWriteReq {
 	var nextLeader *directWriteReq
 	dc.mu.Lock()
 	if n >= 2 {
-		updateDirectWriteBatchStats(dc, n)
+		dc.updateBatchStats(n)
 	} else if qn := int32(dc.queued); qn > 0 {
 		// Do not collapse batch hints when queued peers already arrived while
 		// this wave was in flight.
@@ -591,7 +591,7 @@ func finishDirectWriteWave(dc *directWriteCombiner, n int, fullSync bool) *direc
 		dc.smallStreak = 0
 	}
 	if dc.queued > 0 {
-		nextLeader = popDirectWriteLeaderLocked(dc)
+		nextLeader = dc.popLeaderLocked()
 	} else {
 		dc.running = false
 		if n >= 2 {
@@ -605,7 +605,7 @@ func finishDirectWriteWave(dc *directWriteCombiner, n int, fullSync bool) *direc
 	return nextLeader
 }
 
-func updateDirectWriteBatchStats(dc *directWriteCombiner, n int) {
+func (dc *directWriteCombiner) updateBatchStats(n int) {
 	if n >= 2 {
 		dc.lastBatchSize.Store(int32(n))
 		peak := int(dc.peakBatch.Load())
@@ -626,7 +626,7 @@ func updateDirectWriteBatchStats(dc *directWriteCombiner, n int) {
 	}
 }
 
-func popDirectWriteLeaderLocked(dc *directWriteCombiner) *directWriteReq {
+func (dc *directWriteCombiner) popLeaderLocked() *directWriteReq {
 	nextLeader := dc.head
 	dc.head = nextLeader.next
 	if dc.head == nil {
@@ -647,7 +647,7 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 		r.updated = updated
 		r.err = derr
 		return h && ((updated && derr == nil) || (derr != nil && collectionMutationPublished(t.collection, before, derr))) &&
-			!t.conflicts.recordWriteNoActiveAtomic() && enqueuePendingConflict(d, t, r.key, nil, 0)
+			!t.conflicts.recordWriteNoActiveAtomic() && d.enqueuePendingConflict(t, r.key, nil, 0)
 	}
 	col := t.collection
 	found, err := col.LatestContainsKey(r.key)
@@ -664,7 +664,7 @@ func (d *database) applySingleDirectWriteLocked(t *table, r *directWriteReq) boo
 		}
 		if collectionMutationPublished(col, before, err) {
 			if !t.conflicts.recordWriteNoActiveAtomic() {
-				drainNow = enqueuePendingConflict(d, t, r.key, nil, 0)
+				drainNow = d.enqueuePendingConflict(t, r.key, nil, 0)
 			}
 			if r.hasGen {
 				d.pgftsOnPutNewTSVLocked(r.tableName, t, r.key, r.genColPath, r.tsv, r.doc)
@@ -703,7 +703,7 @@ func (d *database) applyDirectUpdateRunLocked(t *table, local *[directWriteMaxBa
 			r.err = batchErr
 		}
 		if ops[i].Handled && ((ops[i].Updated && r.err == nil) || (r.err != nil && collectionMutationPublished(t.collection, before, r.err))) &&
-			!t.conflicts.recordWriteNoActiveAtomic() && enqueuePendingConflict(d, t, r.key, nil, 0) {
+			!t.conflicts.recordWriteNoActiveAtomic() && d.enqueuePendingConflict(t, r.key, nil, 0) {
 			drainNow = true
 		}
 	}
@@ -774,14 +774,14 @@ func (d *database) applyDirectInsertRunLocked(t *table, local *[directWriteMaxBa
 		if !pub[i] {
 			if errs[i] != nil && col.PersistenceError() != nil &&
 				!t.conflicts.recordWriteNoActiveAtomic() &&
-				enqueuePendingConflict(d, t, r.key, nil, 0) {
+				d.enqueuePendingConflict(t, r.key, nil, 0) {
 				drainNow = true
 			}
 			continue
 		}
 		anyPub = true
 		if !t.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(d, t, r.key, nil, 0) {
+			d.enqueuePendingConflict(t, r.key, nil, 0) {
 			drainNow = true
 		}
 	}

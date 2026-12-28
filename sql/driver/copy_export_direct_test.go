@@ -70,7 +70,7 @@ func TestCopyExportDirectEmitLeafZeroAllocs(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		releaseCopyExportScratch(sc)
+		sc.release()
 		if allocs != 0 {
 			t.Fatalf("fm=%d emitLeaf warm allocs=%v, want 0", fm, allocs)
 		}

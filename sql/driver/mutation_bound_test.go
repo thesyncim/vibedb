@@ -18,8 +18,8 @@ func TestAutocommitFilteredDeleteBeyondBatchBound(t *testing.T) {
 	connection := directTestConn(t).(*conn)
 	directExec(t, connection,
 		`CREATE TABLE docs (id STRING PRIMARY KEY, selected BOOL NOT NULL)`, nil)
-	table := connection.db.tables["docs"]
-	limits, err := tableMutationLimits(table)
+	table := connection.db.tables.get("docs")
+	limits, err := table.mutationLimits()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestAutocommitFilteredDeleteBeyondBatchBound(t *testing.T) {
 	} else if n, _ := res.RowsAffected(); n != int64(count) {
 		t.Fatalf("oversized filtered DELETE affected %d rows, want %d", n, count)
 	}
-	table = connection.db.tables["docs"]
+	table = connection.db.tables.get("docs")
 
 	snapshot, err := table.collection.Snapshot()
 	if err != nil {
@@ -73,7 +73,7 @@ func TestTransactionFilteredDeleteStopsAtCapturedBounds(t *testing.T) {
 			`{"id":"%04d","selected":true}`, i))
 	}
 	_, transaction, _ := beginRawDocsTransaction(t, documents...)
-	state := transaction.tables["docs"]
+	state := transaction.tables.get("docs")
 	state.limits.MaxBatchDocuments = len(documents) - 1
 
 	remove, err := query.PrepareDML(
@@ -98,7 +98,7 @@ func TestTransactionFilteredDeleteStopsAtByteBound(t *testing.T) {
 		[]byte(`{"id":"second","selected":true}`),
 	}
 	_, transaction, _ := beginRawDocsTransaction(t, documents...)
-	state := transaction.tables["docs"]
+	state := transaction.tables.get("docs")
 	firstKey, err := primaryScalarKey("first")
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestTransactionDeclaredColumnUpdateStopsAtProspectiveByteBound(t *testing.T
 	}
 	connection.tx = transaction
 	defer transaction.Rollback()
-	state := transaction.tables["docs"]
+	state := transaction.tables.get("docs")
 	keyA, err := primaryScalarKey("a")
 	if err != nil {
 		t.Fatal(err)

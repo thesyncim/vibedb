@@ -6,20 +6,17 @@ import (
 	"context"
 	"errors"
 	"math"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/distribution"
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // The reuse lane is intentionally small and private to one apply claim. It is
@@ -279,405 +276,6 @@ func (a *ReplicatedApply) replicatedReadReuseStats() replicatedReadReuseStats {
 	return a.readReuseAtomic.Load().stats()
 }
 
-// AcquireReplicatedDataRead validates a fresh data cut, then either attaches
-// it to an idle prepared slot or builds one ordinary session and preparation.
-func (a *ReplicatedApply) AcquireReplicatedDataRead(
-	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
-	text string,
-	parameterTypes []ParamType,
-	partialAggregate bool,
-	options query.ExecOptions,
-) (*ReplicatedReadLease, error) {
-	return a.acquireReplicatedDataRead(
-		ctx, cut, text, parameterTypes, partialAggregate, options, nil,
-	)
-}
-
-// AcquireReplicatedDataReadInto uses caller-owned lease storage. dst must be
-// zero or finished, must not be copied while active, and must remain alive until
-// Finish. The allocating API remains available for independently retained handles.
-func (a *ReplicatedApply) AcquireReplicatedDataReadInto(
-	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
-	text string,
-	parameterTypes []ParamType,
-	partialAggregate bool,
-	options query.ExecOptions,
-	dst *ReplicatedReadLease,
-) error {
-	if dst == nil || dst.cache != nil || dst.slot != nil {
-		return ErrReplicatedReadLeaseClosed
-	}
-	_, err := a.acquireReplicatedDataRead(
-		ctx, cut, text, parameterTypes, partialAggregate, options, dst,
-	)
-	return err
-}
-
-func (a *ReplicatedApply) acquireReplicatedDataRead(
-	ctx context.Context,
-	cut *replicatedstate.DataReadCut,
-	text string,
-	parameterTypes []ParamType,
-	partialAggregate bool,
-	options query.ExecOptions,
-	dst *ReplicatedReadLease,
-) (*ReplicatedReadLease, error) {
-	if partialAggregate || !replicatedReadReuseTextBound(text) ||
-		!replicatedReadReuseParamTypesBound(parameterTypes) {
-		return nil, ErrReplicatedReadReuseUnsupported
-	}
-	key, err := a.readReuseDataKey(text, parameterTypes, cutFenceDigest(cut))
-	if err != nil {
-		return nil, err
-	}
-	cache := a.replicatedReadReuseCache()
-	if cache == nil {
-		return nil, ErrReplicatedApplyClosed
-	}
-	slot, lease, err := cache.reserveInto(key, dst)
-	if err != nil {
-		return nil, err
-	}
-	if lease != nil {
-		if bindErr := a.bindWarmDataReadSlot(ctx, cache, slot, lease, cut, key, options); bindErr != nil {
-			_ = cache.finish(lease, bindErr)
-			return nil, bindErr
-		}
-		return lease, nil
-	}
-	return a.acquireReplicatedDataReadCold(
-		ctx, cache, slot, cut, text, parameterTypes, key, options, dst,
-	)
-}
-
-func (a *ReplicatedApply) bindWarmDataReadSlot(
-	ctx context.Context,
-	cache *replicatedReadReuseCache,
-	slot *replicatedReadReuseSlot,
-	lease *ReplicatedReadLease,
-	cut *replicatedstate.DataReadCut,
-	key replicatedReadReuseKey,
-	options query.ExecOptions,
-) error {
-	defer retireReplicatedReadLeaseOnPanic(cache, slot, lease)
-	reader, constructErr := a.newDataReadSessionInto(
-		ctx, cut, options, slot.reader,
-	)
-	if constructErr != nil {
-		return constructErr
-	}
-	if reader != slot.reader {
-		return ErrReplicatedReadReuseUnsupported
-	}
-	if _, bindErr := a.bindReplicatedReadReuseKey(key, slot.prepared); bindErr != nil {
-		return bindErr
-	}
-	return nil
-}
-
-func (a *ReplicatedApply) acquireReplicatedDataReadCold(
-	ctx context.Context,
-	cache *replicatedReadReuseCache,
-	slot *replicatedReadReuseSlot,
-	cut *replicatedstate.DataReadCut,
-	text string,
-	parameterTypes []ParamType,
-	key replicatedReadReuseKey,
-	options query.ExecOptions,
-	dst *ReplicatedReadLease,
-) (*ReplicatedReadLease, error) {
-	var pendingReader *ReplicatedReadSession
-	defer func() {
-		if cause := recover(); cause != nil {
-			reader := cache.retire(slot)
-			if pendingReader != reader {
-				closeReplicatedReadSlot(pendingReader)
-			}
-			closeReplicatedReadSlot(reader)
-			panic(cause)
-		}
-	}()
-
-	reader, err := a.newDataReadSessionInto(ctx, cut, options, nil)
-	if err != nil {
-		cache.cancelReservation(slot)
-		return nil, err
-	}
-	pendingReader = reader
-	prepared, err := prepareReplicatedRead(
-		ctx, reader, text, parameterTypes,
-	)
-	if err != nil {
-		_ = reader.Close()
-		cache.cancelReservation(slot)
-		return nil, err
-	}
-	if !prepared.statement.replicatedReadReuseEligible() {
-		// The bounded acquire already paid for ordinary preparation. Return a
-		// one-shot lease so the adapter does not prepare the same unsupported
-		// statement a second time on the fallback path; Finish always retires
-		// this non-cacheable slot.
-		if err := cache.install(slot, key, reader, prepared, false); err != nil {
-			_ = reader.Close()
-			cache.cancelReservation(slot)
-			return nil, err
-		}
-		return cache.leaseForInto(slot, dst), nil
-	}
-	key, err = a.bindReplicatedReadReuseKey(key, prepared)
-	if err != nil {
-		if !errors.Is(err, ErrReplicatedReadReuseUnsupported) {
-			_ = reader.Close()
-			cache.cancelReservation(slot)
-			return nil, err
-		}
-		if installErr := cache.install(slot, key, reader, prepared, false); installErr != nil {
-			_ = reader.Close()
-			cache.cancelReservation(slot)
-			return nil, installErr
-		}
-		return cache.leaseForInto(slot, dst), nil
-	}
-	if err := cache.install(slot, key, reader, prepared, true); err != nil {
-		_ = reader.Close()
-		cache.cancelReservation(slot)
-		return nil, err
-	}
-	return cache.leaseForInto(slot, dst), nil
-}
-
-// AcquireReplicatedPointRead is the point-read counterpart. Point bytes are
-// copied only into the fresh transaction state and are released on Finish.
-func (a *ReplicatedApply) AcquireReplicatedPointRead(
-	ctx context.Context,
-	relation replication.RelationID,
-	keyBytes []byte,
-	found bool,
-	raw []byte,
-	primaryPaths [][]byte,
-	text string,
-	parameterTypes []ParamType,
-	partialAggregate bool,
-	options query.ExecOptions,
-) (*ReplicatedReadLease, error) {
-	return a.acquireReplicatedPointRead(ctx, relation, keyBytes, found, raw, primaryPaths,
-		text, parameterTypes, partialAggregate, options, nil, false, [32]byte{}, false)
-}
-
-// AcquireReplicatedPointReadInto uses caller-owned lease storage. dst must be
-// zero or finished, must not be copied while active, and must remain alive until
-// Finish. The allocating API remains available for independently retained handles.
-func (a *ReplicatedApply) AcquireReplicatedPointReadInto(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
-	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
-	dst *ReplicatedReadLease,
-) error {
-	if dst == nil || dst.cache != nil || dst.slot != nil {
-		return ErrReplicatedReadLeaseClosed
-	}
-	_, err := a.acquireReplicatedPointRead(ctx, relation, keyBytes, found, raw, primaryPaths,
-		text, parameterTypes, partialAggregate, options, dst, false, [32]byte{}, false)
-	return err
-}
-
-// AcquireReplicatedTrustedPointReadInto is the trusted RF3 leader point-read
-// fast path for a PointReadResult produced directly by Machine.PointReadInto.
-// Because PointReadInto already validated key ownership against the live range
-// and read a validated stored document, verifying the fence's manifest digest
-// avoids re-parsing and re-validating the JSON payload before query execution.
-func (a *ReplicatedApply) AcquireReplicatedTrustedPointReadInto(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, point replicatedstate.PointReadResult, primaryPaths [][]byte,
-	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
-	dst *ReplicatedReadLease,
-) error {
-	if dst == nil || dst.cache != nil || dst.slot != nil {
-		return ErrReplicatedReadLeaseClosed
-	}
-	if point.Fence.Applied == 0 || point.Fence.RelationManifestDigest == ([32]byte{}) {
-		return ErrReplicatedApplyMismatch
-	}
-	manifest, err := a.machine.RelationManifestDigest()
-	if err != nil {
-		return err
-	}
-	if point.Fence.RelationManifestDigest != manifest {
-		return ErrReplicatedApplyMismatch
-	}
-	_, err = a.acquireReplicatedPointRead(ctx, relation, keyBytes, point.Found, point.Value, primaryPaths,
-		text, parameterTypes, partialAggregate, options, dst, true, manifest, true)
-	return err
-}
-
-func (a *ReplicatedApply) acquireReplicatedPointRead(ctx context.Context,
-	relation replication.RelationID, keyBytes []byte, found bool, raw []byte, primaryPaths [][]byte,
-	text string, parameterTypes []ParamType, partialAggregate bool, options query.ExecOptions,
-	dst *ReplicatedReadLease, trustedPoint bool, knownManifest [32]byte, hasManifest bool,
-) (*ReplicatedReadLease, error) {
-	if partialAggregate || !replicatedReadReuseTextBound(text) ||
-		!replicatedReadReuseParamTypesBound(parameterTypes) ||
-		len(primaryPaths) == 0 || len(primaryPaths) > distribution.KeyspaceWidth {
-		return nil, ErrReplicatedReadReuseUnsupported
-	}
-	for _, p := range primaryPaths {
-		if len(p) == 0 || len(p) > replicatedReadReuseMaxPath {
-			return nil, ErrReplicatedReadReuseUnsupported
-		}
-	}
-	var manifest [32]byte
-	if hasManifest {
-		manifest = knownManifest
-	}
-	key, err := a.readReuseKey(
-		relation, primaryPaths, text, parameterTypes, manifest,
-	)
-	if err != nil {
-		return nil, err
-	}
-	cache := a.replicatedReadReuseCache()
-	if cache == nil {
-		return nil, ErrReplicatedApplyClosed
-	}
-	slot, lease, err := cache.reserveInto(key, dst)
-	if err != nil {
-		return nil, err
-	}
-	if lease != nil {
-		if bindErr := a.bindWarmPointReadSlot(
-			ctx, cache, slot, lease, relation, keyBytes, found,
-			raw, primaryPaths, key, options, trustedPoint,
-		); bindErr != nil {
-			_ = cache.finish(lease, bindErr)
-			return nil, bindErr
-		}
-		return lease, nil
-	}
-	return a.acquireReplicatedPointReadCold(
-		ctx, cache, slot, relation, keyBytes, found, raw,
-		primaryPaths, text, parameterTypes, key, options, dst,
-	)
-}
-
-func (a *ReplicatedApply) bindWarmPointReadSlot(
-	ctx context.Context,
-	cache *replicatedReadReuseCache,
-	slot *replicatedReadReuseSlot,
-	lease *ReplicatedReadLease,
-	relation replication.RelationID,
-	keyBytes []byte,
-	found bool,
-	raw []byte,
-	primaryPaths [][]byte,
-	key replicatedReadReuseKey,
-	options query.ExecOptions,
-	trustedPoint bool,
-) error {
-	defer retireReplicatedReadLeaseOnPanic(cache, slot, lease)
-	if constructErr := a.bindPointExecutionChecked(
-		ctx, relation, keyBytes, found, raw, primaryPaths,
-		options, slot.reader, trustedPoint,
-	); constructErr != nil {
-		return constructErr
-	}
-	if _, bindErr := a.bindReplicatedReadReuseKey(key, slot.prepared); bindErr != nil {
-		return bindErr
-	}
-	return nil
-}
-
-func (a *ReplicatedApply) acquireReplicatedPointReadCold(
-	ctx context.Context,
-	cache *replicatedReadReuseCache,
-	slot *replicatedReadReuseSlot,
-	relation replication.RelationID,
-	keyBytes []byte,
-	found bool,
-	raw []byte,
-	primaryPaths [][]byte,
-	text string,
-	parameterTypes []ParamType,
-	key replicatedReadReuseKey,
-	options query.ExecOptions,
-	dst *ReplicatedReadLease,
-) (*ReplicatedReadLease, error) {
-	var pendingReader *ReplicatedReadSession
-	defer func() {
-		if cause := recover(); cause != nil {
-			reader := cache.retire(slot)
-			if pendingReader != reader {
-				closeReplicatedReadSlot(pendingReader)
-			}
-			closeReplicatedReadSlot(reader)
-			panic(cause)
-		}
-	}()
-
-	reader, err := a.newPointReadSessionInto(
-		ctx, relation, keyBytes, found, raw, primaryPaths, options, nil,
-	)
-	if err != nil {
-		cache.cancelReservation(slot)
-		return nil, err
-	}
-	pendingReader = reader
-	prepared, err := prepareReplicatedRead(
-		ctx, reader, text, parameterTypes,
-	)
-	if err != nil {
-		_ = reader.Close()
-		cache.cancelReservation(slot)
-		return nil, err
-	}
-	if !prepared.statement.replicatedReadReuseEligible() {
-		if err := cache.install(slot, key, reader, prepared, false); err != nil {
-			_ = reader.Close()
-			cache.cancelReservation(slot)
-			return nil, err
-		}
-		return cache.leaseForInto(slot, dst), nil
-	}
-	_, bindErr := a.bindReplicatedReadReuseKey(key, prepared)
-	if bindErr != nil && !errors.Is(bindErr, ErrReplicatedReadReuseUnsupported) {
-		_ = reader.Close()
-		cache.cancelReservation(slot)
-		return nil, bindErr
-	}
-	if err := cache.install(slot, key, reader, prepared, bindErr == nil); err != nil {
-		_ = reader.Close()
-		cache.cancelReservation(slot)
-		return nil, err
-	}
-	return cache.leaseForInto(slot, dst), nil
-}
-
-func setReadPreparationCancellation(parser *sqlast.Parser, ctx context.Context, cancel *query.CancelFlag) {
-	if ctx.Done() == nil && cancel == nil {
-		return
-	}
-	parser.SetCancellationCheck(func() error {
-		if err := contextCheckpoint(ctx); err != nil {
-			return err
-		}
-		if cancel != nil && cancel.Canceled() {
-			return query.ErrCanceled
-		}
-		return nil
-	})
-}
-
-func prepareReplicatedRead(
-	ctx context.Context, reader *ReplicatedReadSession, text string,
-	parameterTypes []ParamType,
-) (*Prepared, error) {
-	reader.conn.retainReadPreparation = true
-	defer func() { reader.conn.retainReadPreparation = false }()
-	if len(parameterTypes) == 0 {
-		return reader.Prepare(ctx, text)
-	}
-	return reader.PrepareWithParameterTypes(ctx, text, parameterTypes)
-}
-
 func (c *replicatedReadReuseCache) reserve(
 	key replicatedReadReuseKey,
 ) (*replicatedReadReuseSlot, *ReplicatedReadLease, error) {
@@ -709,28 +307,16 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 		}
 		slot := &c.slots[i]
 		if c.closedAtomic.Load() {
-			reader := c.retire(slot)
-			closeReplicatedReadSlot(reader)
+			c.retireAndClose(slot)
 			return nil, nil, ErrReplicatedApplyClosed
 		}
 		if slot.reader != nil && slot.key.equal(key) {
 			c.hits.Add(1)
-			gen := c.nextGeneration()
-			slot.active, slot.generation = true, gen
-			lease := dst
-			if lease == nil {
-				lease = &ReplicatedReadLease{}
-			}
-			*lease = ReplicatedReadLease{cache: c, slot: slot, generation: gen}
-			slot.lease = lease
-			c.liveGen[i].Store(gen)
-			c.liveLease[i].Store(lease)
-			return slot, lease, nil
+			return slot, c.leaseForInto(slot, dst), nil
 		}
 		c.slotState[i].v.Store(readReuseSlotParked)
 		if c.closedAtomic.Load() && c.slotState[i].v.CompareAndSwap(readReuseSlotParked, readReuseSlotActive) {
-			reader := c.retire(slot)
-			closeReplicatedReadSlot(reader)
+			c.retireAndClose(slot)
 			return nil, nil, ErrReplicatedApplyClosed
 		}
 	}
@@ -768,7 +354,7 @@ func (c *replicatedReadReuseCache) reserveInto(key replicatedReadReuseKey, dst *
 		slot.active, slot.generation, slot.key = true, c.nextGeneration(), key.owned()
 		c.slotState[i].v.Store(readReuseSlotActive)
 		c.mu.Unlock()
-		closeReplicatedReadSlot(oldReader)
+		oldReader.closeReuseSlot()
 		return slot, nil, nil
 	}
 	c.mu.Unlock()
@@ -825,18 +411,10 @@ func (c *replicatedReadReuseCache) cancelReservation(
 }
 
 func (c *replicatedReadReuseCache) retireAndClose(slot *replicatedReadReuseSlot) {
-	closeReplicatedReadSlot(c.retire(slot))
+	c.retire(slot).closeReuseSlot()
 }
 
-func retireReplicatedReadSlotOnPanic(c *replicatedReadReuseCache, slot *replicatedReadReuseSlot) {
-	if cause := recover(); cause != nil {
-		closeReplicatedReadSlot(c.retire(slot))
-		panic(cause)
-	}
-}
-
-func retireReplicatedReadLeaseOnPanic(
-	c *replicatedReadReuseCache,
+func (c *replicatedReadReuseCache) retireLeaseOnPanic(
 	slot *replicatedReadReuseSlot,
 	lease *ReplicatedReadLease,
 ) {
@@ -845,7 +423,7 @@ func retireReplicatedReadLeaseOnPanic(
 			lease.slot = nil
 			lease.cache = nil
 		}
-		closeReplicatedReadSlot(c.retire(slot))
+		c.retireAndClose(slot)
 		panic(cause)
 	}
 }
@@ -853,7 +431,7 @@ func retireReplicatedReadLeaseOnPanic(
 func (c *replicatedReadReuseCache) detachAndMeasureSlot(
 	slot *replicatedReadReuseSlot,
 ) (retained int64, keep bool, err error) {
-	defer retireReplicatedReadSlotOnPanic(c, slot)
+	defer c.retireLeaseOnPanic(slot, nil)
 	if reader := slot.reader; reader != nil && reader.session.current != nil {
 		err = reader.session.current.Close()
 	}
@@ -866,7 +444,7 @@ func (c *replicatedReadReuseCache) detachAndMeasureSlot(
 	if !slot.cacheable {
 		return 0, false, nil
 	}
-	if detachErr := detachReplicatedReadSlot(slot); detachErr != nil {
+	if detachErr := slot.detach(); detachErr != nil {
 		if errors.Is(detachErr, ErrReplicatedReadReuseUnsupported) {
 			// A stricter reset helper may decline an otherwise valid SQL read.
 			// Retention eligibility must never turn successful SQL into an error.
@@ -874,7 +452,7 @@ func (c *replicatedReadReuseCache) detachAndMeasureSlot(
 		}
 		return 0, false, detachErr
 	}
-	retained, ok := retainedReplicatedReadSlotBytes(slot)
+	retained, ok := slot.retainedBytes()
 	if !ok || retained > replicatedReadReuseMaxBytes {
 		return 0, false, nil
 	}
@@ -935,10 +513,10 @@ func (c *replicatedReadReuseCache) finish(
 	return nil
 }
 
-// detachReplicatedReadSlot runs without cache locks. It is the ownership
+// detach runs without cache locks. It is the ownership
 // boundary that drops every request/argument/point/rowset/Exec buffer while
 // preserving the parser, typed metadata, and prepared wrapper.
-func detachReplicatedReadSlot(slot *replicatedReadReuseSlot) error {
+func (slot *replicatedReadReuseSlot) detach() error {
 	if slot == nil || slot.reader == nil || slot.prepared == nil ||
 		slot.prepared.statement == nil {
 		return ErrReplicatedReadReuseUnsupported
@@ -949,9 +527,7 @@ func detachReplicatedReadSlot(slot *replicatedReadReuseSlot) error {
 	return slot.reader.resetForReadReuse()
 }
 
-func retainedReplicatedReadSlotBytes(
-	slot *replicatedReadReuseSlot,
-) (int64, bool) {
+func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 	if slot == nil || slot.reader == nil || slot.prepared == nil ||
 		slot.prepared.statement == nil {
 		return 0, false
@@ -1056,7 +632,7 @@ func (c *replicatedReadReuseCache) retire(
 	return reader
 }
 
-func closeReplicatedReadSlot(reader *ReplicatedReadSession) {
+func (reader *ReplicatedReadSession) closeReuseSlot() {
 	if reader != nil {
 		// A panic can occur after queryRows opens the internal rows but before
 		// Prepared publishes a Cursor in Session.current. Close that state too,
@@ -1093,274 +669,8 @@ func (c *replicatedReadReuseCache) shutdown() {
 	}
 	c.mu.Unlock()
 	for i := 0; i < count; i++ {
-		closeReplicatedReadSlot(retire[i])
+		retire[i].closeReuseSlot()
 	}
-}
-
-func (a *ReplicatedApply) readReuseKey(
-	relation replication.RelationID,
-	primaryPaths [][]byte,
-	text string,
-	parameterTypes []ParamType,
-	manifest [32]byte,
-) (replicatedReadReuseKey, error) {
-	if a == nil || a.database == nil {
-		return replicatedReadReuseKey{}, ErrReplicatedApplyClosed
-	}
-	if len(text) == 0 || len(text) > replicatedReadReuseMaxSQL {
-		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-	}
-	if len(parameterTypes) > replicatedReadReuseMaxParams {
-		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedReadReuseKey{}, err
-	}
-	base := a.database.catalog.ReplicatedShardStore
-	if base == nil {
-		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-	}
-	if relation == 0 || layoutIdentityToken(a.database.layoutEpoch.Load()) == nil {
-		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-	}
-	var table *table
-	if relation != 0 {
-		if int(relation) > len(base.Relations) {
-			return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-		}
-		if base.Relations[int(relation)-1].Table != base.UserTable {
-			return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-		}
-		table = a.database.tables[base.Relations[int(relation)-1].Table]
-		if table == nil || table.meta == nil || !primaryPathsMatchTable(primaryPaths, table.meta.PrimaryKey, table.meta.PrimaryKeys) {
-			return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-		}
-	}
-	if manifest == ([32]byte{}) {
-		var err error
-		manifest, err = a.machine.RelationManifestDigest()
-		if err != nil {
-			return replicatedReadReuseKey{}, err
-		}
-	}
-	key := replicatedReadReuseKey{
-		sql: text, paramTypes: parameterTypes,
-		relation: relation, primaryPathCount: uint8(len(primaryPaths)),
-		schemaGeneration: uint64(base.Binding.Authority.SchemaGeneration),
-		allocationGen:    uint64(base.Binding.AllocationGeneration),
-		layoutToken:      layoutIdentityToken(a.database.layoutEpoch.Load()),
-		manifestDigest:   manifest,
-	}
-	for i := range primaryPaths {
-		key.primaryPaths[i] = byteview.String(primaryPaths[i])
-	}
-	return key, nil
-}
-
-func (a *ReplicatedApply) readReuseDataKey(
-	text string, parameterTypes []ParamType, manifest [32]byte,
-) (replicatedReadReuseKey, error) {
-	if a == nil || a.database == nil {
-		return replicatedReadReuseKey{}, ErrReplicatedApplyClosed
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return replicatedReadReuseKey{}, err
-	}
-	base := a.database.catalog.ReplicatedShardStore
-	if base == nil || layoutIdentityToken(a.database.layoutEpoch.Load()) == nil {
-		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-	}
-	var relation replication.RelationID
-	var keyPaths [distribution.KeyspaceWidth]string
-	var keyPathCount uint8
-	for ordinal := range base.Relations {
-		if base.Relations[ordinal].Table == base.UserTable {
-			relation = replication.RelationID(ordinal + 1)
-			if table := a.database.tables[base.UserTable]; table != nil && table.meta != nil {
-				pks := tableMetaPrimaryKeys(table.meta)
-				keyPathCount = uint8(len(pks))
-				copy(keyPaths[:], pks)
-			}
-			break
-		}
-	}
-	if relation == 0 || keyPathCount == 0 {
-		return replicatedReadReuseKey{}, ErrReplicatedReadReuseUnsupported
-	}
-	if manifest == ([32]byte{}) {
-		var err error
-		manifest, err = a.machine.RelationManifestDigest()
-		if err != nil {
-			return replicatedReadReuseKey{}, err
-		}
-	}
-	return replicatedReadReuseKey{
-		sql: text, paramTypes: parameterTypes,
-		relation: relation, primaryPaths: keyPaths, primaryPathCount: keyPathCount,
-		schemaGeneration: uint64(base.Binding.Authority.SchemaGeneration),
-		allocationGen:    uint64(base.Binding.AllocationGeneration),
-		layoutToken:      layoutIdentityToken(a.database.layoutEpoch.Load()),
-		manifestDigest:   manifest,
-	}, nil
-}
-
-// bindReplicatedReadReuseKey records the physical relation proved by the
-// prepared statement. The first lane admits only the apply claim's primary
-// user relation, so a data read can carry an exact relation identity in its
-// cache key before preparation.
-func (a *ReplicatedApply) bindReplicatedReadReuseKey(
-	key replicatedReadReuseKey, prepared *Prepared,
-) (replicatedReadReuseKey, error) {
-	if prepared == nil || prepared.statement == nil || prepared.statement.query == nil ||
-		prepared.session == nil || prepared.session.conn == nil {
-		return key, ErrReplicatedReadReuseUnsupported
-	}
-	connection := prepared.session.conn
-	if connection.db != a.database || key.layoutToken == nil {
-		return key, ErrReplicatedReadReuseUnsupported
-	}
-	if connection.pointRead != nil {
-		if connection.pointRead.layout != key.layoutToken {
-			return key, ErrReplicatedReadReuseUnsupported
-		}
-	} else if connection.tx == nil || layoutIdentityToken(connection.tx.layoutEpoch) != key.layoutToken {
-		return key, ErrReplicatedReadReuseUnsupported
-	}
-	a.database.mu.RLock()
-	defer a.database.mu.RUnlock()
-	if err := a.checkLocked(); err != nil {
-		return key, err
-	}
-	base := a.database.catalog.ReplicatedShardStore
-	if base == nil || layoutIdentityToken(a.database.layoutEpoch.Load()) != key.layoutToken ||
-		uint64(base.Binding.Authority.SchemaGeneration) != key.schemaGeneration ||
-		uint64(base.Binding.AllocationGeneration) != key.allocationGen ||
-		key.relation == 0 || int(key.relation) > len(base.Relations) ||
-		base.Relations[int(key.relation)-1].Table != base.UserTable ||
-		prepared.statement.query.Table() != base.UserTable ||
-		!preparedReadPrimaryKeyMatches(prepared.statement, key) {
-		return key, ErrReplicatedReadReuseUnsupported
-	}
-	// Never relabel an old preparation with a newly published epoch. Both the
-	// attached transaction and the currently published layout must match the
-	// identity captured before preparation/lookup.
-	return key, nil
-}
-
-func preparedReadPrimaryKeyMatches(statement *stmt, key replicatedReadReuseKey) bool {
-	if statement == nil || key.primaryPathCount == 0 {
-		return false
-	}
-	if key.primaryPathCount == 1 {
-		return preparedReadPrimaryPath(statement) == key.primaryPaths[0]
-	}
-	if statement.primaryRange != nil && statement.primaryRange.exactPoint &&
-		int(key.primaryPathCount) == len(statement.primaryRange.paths) {
-		for i := uint8(0); i < key.primaryPathCount; i++ {
-			if statement.primaryRange.paths[i] != key.primaryPaths[i] {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-func preparedReadPrimaryPath(statement *stmt) string {
-	if statement == nil {
-		return ""
-	}
-	if statement.primaryPoint {
-		return statement.pointPath
-	}
-	if statement.primaryRange != nil {
-		return statement.primaryRange.path
-	}
-	return ""
-}
-
-func cutFenceDigest(cut *replicatedstate.DataReadCut) [32]byte {
-	if cut == nil {
-		return [32]byte{}
-	}
-	return cut.Fence().RelationManifestDigest
-}
-
-func replicatedReadReuseTextBound(text string) bool {
-	return len(text) != 0 && len(text) <= replicatedReadReuseMaxSQL
-}
-
-func replicatedReadReuseParamTypesBound(types []ParamType) bool {
-	if len(types) > replicatedReadReuseMaxParams {
-		return false
-	}
-	for _, typ := range types {
-		if typ >= ParamTypeInvalid {
-			return false
-		}
-	}
-	return true
-}
-
-func replicatedReadPathBound(path *sqlast.PathExpr) bool {
-	var scratch [replicatedReadReuseMaxPath]byte
-	return len(path.AppendPointer(scratch[:0])) <= len(scratch)
-}
-
-func (s *stmt) replicatedReadReuseEligible() bool {
-	if s == nil || s.closed || s.parser == nil || s.tree == nil ||
-		s.tree.Kind != sqlast.KindSelect || s.tree.Select == nil ||
-		s.tree.Explain || s.tree.Analyze || s.query == nil ||
-		s.query.RequiresCatalog() || s.query.NumJoins() != 0 ||
-		s.views != nil || s.catalogJoin || s.insertSource != nil || s.dependencies != nil ||
-		s.mutation != nil || !serializableDirectRelationSelect(
-		s.tree.Select, s.query.Table(),
-	) {
-		return false
-	}
-	selectTree := s.tree.Select
-	if selectTree.Distinct || len(selectTree.GroupBy) != 0 ||
-		selectTree.Having != nil || len(selectTree.Windows) != 0 ||
-		selectTree.Offset != nil || len(selectTree.From) != 1 {
-		return false
-	}
-	for i := range selectTree.Columns {
-		column := &selectTree.Columns[i]
-		if column.Path == nil || column.Scalar != nil || column.Window != nil ||
-			column.Agg != sqlast.AggNone || len(column.Path.Segments) == 0 ||
-			!replicatedReadPathBound(column.Path) {
-			return false
-		}
-	}
-	for i := range selectTree.OrderBy {
-		term := &selectTree.OrderBy[i]
-		if term.Scalar != nil || term.Path == nil || term.Output != 0 ||
-			!replicatedReadPathBound(term.Path) {
-			return false
-		}
-	}
-	if s.primaryPoint || (s.primaryRange != nil && s.primaryRange.exactPoint) {
-		// A point source has at most one row and therefore does not need a
-		// literal LIMIT. Parameterized limits remain unsupported below.
-	} else if s.primaryRange == nil || !s.primaryRange.coversPredicate {
-		return false
-	}
-	if selectTree.Limit != nil {
-		if selectTree.Limit.Kind != sqlast.OperandNumber {
-			return false
-		}
-		limit, err := strconv.ParseInt(selectTree.Limit.Text, 10, 64)
-		if err != nil || limit < 0 || limit > replicatedReadReuseMaxLimit {
-			return false
-		}
-	} else if !s.primaryPoint && (s.primaryRange == nil || !s.primaryRange.exactPoint) {
-		return false
-	}
-	return true
 }
 
 func (s *stmt) resetReadForReuse() error {

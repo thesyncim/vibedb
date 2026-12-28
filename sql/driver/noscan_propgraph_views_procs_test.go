@@ -10,11 +10,11 @@ import (
 )
 
 func TestNoscanAppendPropertyGraphInfos(t *testing.T) {
-	metas := map[string]*propertyGraphMeta{
+	metas := testNameTable(map[string]*propertyGraphMeta{
 		"g_b": {Vertices: "v", Edges: "e", Source: "/src", Target: "/dst"},
 		"g_a": {Vertices: "v", Edges: "e", Source: "/src", Target: "/dst", EdgeAlias: "e", EdgeWhere: "e.w > 0"},
 		"g_n": nil,
-	}
+	})
 	buf := make([]PropertyGraphInfo, 0, 4)
 	got := appendCatalogPropertyGraphInfos(buf, metas)
 	if len(got) != 2 || got[0].Name != "g_a" || got[1].Name != "g_b" {
@@ -32,11 +32,11 @@ func TestNoscanAppendPropertyGraphInfos(t *testing.T) {
 		t.Fatalf("warm appendCatalogPropertyGraphInfos allocated %.2f times, want 0", allocs)
 	}
 
-	graphs := map[string]*propertyGraph{
+	graphs := testNameTable(map[string]*propertyGraph{
 		"g_b": {SessionGraphDefinition: SessionGraphDefinition{Name: "g_b", Vertices: "v", Edges: "e", Source: "/src", Target: "/dst"}},
 		"g_a": {SessionGraphDefinition: SessionGraphDefinition{Name: "g_a", Vertices: "v", Edges: "e", Source: "/src", Target: "/dst"}},
 		"g_n": nil,
-	}
+	})
 	if allocs := testing.AllocsPerRun(50, func() {
 		buf = appendPropertyGraphInfos(buf[:0], graphs)
 		if len(buf) != 2 || buf[0].Name != "g_a" || buf[1].Name != "g_b" {
@@ -48,17 +48,17 @@ func TestNoscanAppendPropertyGraphInfos(t *testing.T) {
 }
 
 func TestNoscanPropertyGraphChecksUnrelatedZeroAlloc(t *testing.T) {
-	graphs := make(map[string]*propertyGraphMeta, 12)
+	graphs := newNameTable[*propertyGraphMeta](12)
 	for i := range 12 {
-		graphs[fmt.Sprintf("g_%02d", i)] = &propertyGraphMeta{
+		graphs.set(fmt.Sprintf("g_%02d", i), &propertyGraphMeta{
 			Vertices: "other_v",
 			Edges:    "other_e",
 			Source:   "/src",
 			Target:   "/dst",
-		}
+		})
 	}
 	d := &database{
-		tables: map[string]*table{"unrelated": {meta: &tableMeta{}}},
+		tables: testNameTable(map[string]*table{"unrelated": {meta: &tableMeta{}}}),
 	}
 	d.catalog.PropertyGraphs = graphs
 	if allocs := testing.AllocsPerRun(50, func() {
@@ -77,10 +77,10 @@ func TestNoscanPropertyGraphChecksUnrelatedZeroAlloc(t *testing.T) {
 }
 
 func TestNoscanViewOverlayResolverSmallAndSpill(t *testing.T) {
-	base := map[string]*viewMeta{
+	base := testNameTable(map[string]*viewMeta{
 		"base_only": {Query: "SELECT 1", Outputs: []string{"x"}},
 		"v0":        {Query: "SELECT 0", Outputs: []string{"x"}},
-	}
+	})
 	r := &viewOverlayResolver{base: base}
 
 	// Small overlay (<=8) uses linear scan without allocating bytemap table.
@@ -88,8 +88,8 @@ func TestNoscanViewOverlayResolverSmallAndSpill(t *testing.T) {
 		name := fmt.Sprintf("v%d", i)
 		r.set(name, &viewMeta{Query: fmt.Sprintf("SELECT %d", i), Outputs: []string{"x"}})
 	}
-	if r.idx.Len() != 0 {
-		t.Fatalf("expected lazy empty bytemap index for 8 overlays, got len=%d", r.idx.Len())
+	if r.index != nil {
+		t.Fatal("unexpected index for 8 overlays")
 	}
 	if got := r.lookup("v5"); got == nil || got.Query != "SELECT 5" {
 		t.Fatalf("small lookup v5 = %+v", got)
@@ -103,13 +103,13 @@ func TestNoscanViewOverlayResolverSmallAndSpill(t *testing.T) {
 		t.Fatalf("small overwrite v5 = %+v", got)
 	}
 
-	// Crossing threshold spills into value-embedded bytemap.Table[uint32].
+	// Crossing threshold spills into a bytemap index.
 	for i := 8; i < 20; i++ {
 		name := fmt.Sprintf("v%d", i)
 		r.set(name, &viewMeta{Query: fmt.Sprintf("SELECT %d", i), Outputs: []string{"x"}})
 	}
-	if r.idx.Len() != 20 {
-		t.Fatalf("expected spilled bytemap index len=20, got %d", r.idx.Len())
+	if r.index == nil || r.index.Len() != 20 {
+		t.Fatalf("expected spilled bytemap index len=20, got %v", r.index)
 	}
 	r.set("v12", &viewMeta{Query: "SELECT 120", Outputs: []string{"x"}})
 	if got := r.lookup("v12"); got == nil || got.Query != "SELECT 120" {
@@ -131,11 +131,11 @@ func TestNoscanViewOverlayResolverSmallAndSpill(t *testing.T) {
 }
 
 func TestNoscanDependentViewsAndFirstDependentZeroAlloc(t *testing.T) {
-	small := map[string]*viewMeta{
+	small := testNameTable(map[string]*viewMeta{
 		"v_c": {TableDependencies: []string{"base"}},
 		"v_a": {TableDependencies: []string{"base"}},
 		"v_b": {ViewDependencies: []string{"v_a"}},
-	}
+	})
 	var d database
 	d.catalog.Views = small
 	if got := d.firstDependentViewLocked("base", false); got != "v_a" {
@@ -165,15 +165,15 @@ func TestNoscanDependentViewsAndFirstDependentZeroAlloc(t *testing.T) {
 	}
 
 	// Verify >8 spill path produces exact sorted transitive closure without duplicates.
-	large := make(map[string]*viewMeta, 32)
-	large["v_00"] = &viewMeta{TableDependencies: []string{"base"}}
+	large := newNameTable[*viewMeta](32)
+	large.set("v_00", &viewMeta{TableDependencies: []string{"base"}})
 	wantLarge := make([]string, 32)
 	wantLarge[0] = "v_00"
 	for i := 1; i < 32; i++ {
 		name := fmt.Sprintf("v_%02d", i)
 		prev := fmt.Sprintf("v_%02d", i-1)
 		wantLarge[i] = name
-		large[name] = &viewMeta{ViewDependencies: []string{prev, "v_00"}}
+		large.set(name, &viewMeta{ViewDependencies: []string{prev, "v_00"}})
 	}
 	gotLarge := dependentViews(large, "base", false)
 	if !slices.Equal(gotLarge, wantLarge) {
@@ -181,8 +181,8 @@ func TestNoscanDependentViewsAndFirstDependentZeroAlloc(t *testing.T) {
 	}
 
 	// An existing destination prefix is neither a dependency nor part of the sort.
-	large["unrelated"] = &viewMeta{ViewDependencies: []string{"z_prefix"}}
-	large["v_00"].ViewDependencies = []string{"v_31"}
+	large.set("unrelated", &viewMeta{ViewDependencies: []string{"z_prefix"}})
+	large.get("v_00").ViewDependencies = []string{"v_31"}
 	gotLarge = appendDependentViews([]string{"z_prefix"}, large, "v_00", true)
 	if gotLarge[0] != "z_prefix" || !slices.Equal(gotLarge[1:], wantLarge[1:]) {
 		t.Fatalf("view dependencies with a cycle = %v", gotLarge)
@@ -217,12 +217,12 @@ func TestNoscanProcedureSnapValueEmbedded(t *testing.T) {
 }
 
 func BenchmarkAppendDependentViewsReuse(b *testing.B) {
-	views := make(map[string]*viewMeta, 32)
-	views["v_00"] = &viewMeta{TableDependencies: []string{"base"}}
+	views := newNameTable[*viewMeta](32)
+	views.set("v_00", &viewMeta{TableDependencies: []string{"base"}})
 	for i := 1; i < 32; i++ {
-		views[fmt.Sprintf("v_%02d", i)] = &viewMeta{
+		views.set(fmt.Sprintf("v_%02d", i), &viewMeta{
 			ViewDependencies: []string{fmt.Sprintf("v_%02d", i-1)},
-		}
+		})
 	}
 	dst := make([]string, 0, 32)
 	b.ReportAllocs()
@@ -236,9 +236,9 @@ func BenchmarkAppendDependentViewsReuse(b *testing.B) {
 }
 
 func BenchmarkFirstDependentViewLocked(b *testing.B) {
-	views := make(map[string]*viewMeta, 32)
+	views := newNameTable[*viewMeta](32)
 	for i := range 32 {
-		views[fmt.Sprintf("v_%02d", i)] = &viewMeta{TableDependencies: []string{"base"}}
+		views.set(fmt.Sprintf("v_%02d", i), &viewMeta{TableDependencies: []string{"base"}})
 	}
 	var d database
 	d.catalog.Views = views
@@ -267,12 +267,12 @@ func BenchmarkBuildProcedureSnap(b *testing.B) {
 }
 
 func BenchmarkViewOverlayResolverLookup(b *testing.B) {
-	base := make(map[string]*viewMeta, 32)
+	base := newNameTable[*viewMeta](32)
 	r := &viewOverlayResolver{base: base}
 	for i := range 16 {
 		name := fmt.Sprintf("v_%02d", i)
 		m := &viewMeta{Query: "SELECT 1", Outputs: []string{"x"}}
-		base[name] = m
+		base.set(name, m)
 		r.set(name, m)
 	}
 	b.ReportAllocs()
@@ -285,10 +285,10 @@ func BenchmarkViewOverlayResolverLookup(b *testing.B) {
 }
 
 func TestPropertyGraphCascadeRestoresMetadataAndLiveGraphs(t *testing.T) {
-	d := &database{propertyGraphs: make(map[string]*propertyGraph)}
-	d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
+	d := &database{propertyGraphs: newNameTable[*propertyGraph](0)}
+	d.catalog.PropertyGraphs = newNameTable[*propertyGraphMeta](0)
 	unrelated := &propertyGraphMeta{Vertices: "others", Edges: "edges"}
-	d.catalog.PropertyGraphs["keep"] = unrelated
+	d.catalog.PropertyGraphs.set("keep", unrelated)
 	var names []string
 	var metas []*propertyGraphMeta
 	var live []*propertyGraph
@@ -298,25 +298,25 @@ func TestPropertyGraphCascadeRestoresMetadataAndLiveGraphs(t *testing.T) {
 		if i%2 == 0 {
 			meta.Vertices, meta.Edges = "vertices", "target"
 		}
-		d.catalog.PropertyGraphs[name] = meta
+		d.catalog.PropertyGraphs.set(name, meta)
 		if i != 0 {
-			d.propertyGraphs[name] = &propertyGraph{}
+			d.propertyGraphs.set(name, &propertyGraph{})
 		}
 		names = append(names, name)
 		metas = append(metas, meta)
-		live = append(live, d.propertyGraphs[name])
+		live = append(live, d.propertyGraphs.get(name))
 	}
 	dropped := d.dropDependentPropertyGraphsLocked("target")
-	if len(dropped) != len(names) || len(d.propertyGraphs) != 0 || len(d.catalog.PropertyGraphs) != 1 || d.catalog.PropertyGraphs["keep"] != unrelated {
-		t.Fatalf("cascade left %d definitions, %d live graphs and %d saved entries", len(d.catalog.PropertyGraphs), len(d.propertyGraphs), len(dropped))
+	if len(dropped) != len(names) || d.propertyGraphs.len() != 0 || d.catalog.PropertyGraphs.len() != 1 || d.catalog.PropertyGraphs.get("keep") != unrelated {
+		t.Fatalf("cascade left %d definitions, %d live graphs and %d saved entries", d.catalog.PropertyGraphs.len(), d.propertyGraphs.len(), len(dropped))
 	}
 	d.restorePropertyGraphsLocked(dropped)
 	for i, name := range names {
-		if dropped[i].name != name || d.catalog.PropertyGraphs[name] != metas[i] || d.propertyGraphs[name] != live[i] {
+		if dropped[i].name != name || d.catalog.PropertyGraphs.get(name) != metas[i] || d.propertyGraphs.get(name) != live[i] {
 			t.Fatalf("graph %q did not round-trip", name)
 		}
 	}
-	if _, ok := d.propertyGraphs[names[0]]; ok {
+	if _, ok := d.propertyGraphs.find(names[0]); ok {
 		t.Fatal("restored a missing compiled graph")
 	}
 }

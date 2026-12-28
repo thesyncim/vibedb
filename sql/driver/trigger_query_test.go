@@ -21,7 +21,7 @@ func prepareQueryTrigger(t testing.TB) *compiledCheckConstraint {
 		t.Fatal(err)
 	}
 	var check compiledCheckConstraint
-	compileRowTrigger(&check, tr, nil)
+	check.compileRowTrigger(tr, nil)
 	if check.runner.compileErr != nil {
 		t.Fatal(check.runner.compileErr)
 	}

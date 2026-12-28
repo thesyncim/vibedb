@@ -76,8 +76,8 @@ func prepareReservedReplicatedBundle(t *testing.T) (string, *Database, Replicate
 		Relations:                make([]ReplicatedShardRelationIdentity, 3),
 	}
 	for i, name := range []string{"docs", "emails", "names"} {
-		table := db.connector.db.tables[name]
-		sealedOpts := durableOptions(table)
+		table := db.connector.db.tables.get(name)
+		sealedOpts := table.durableOptions()
 		sealedOpts.SealedRecoveryJournalBytes = ReplicatedUserRecoveryJournalBytes
 		sealedOpts.PortableSealedCapacity = true
 		sealedOpts.MaxBatchDocuments = replicatedMaxDistinctMutations
@@ -273,7 +273,7 @@ func TestBindReplicatedShardStoreBundleIdentityRejectsReservedNamespaceCollision
 			core := db.connector.db
 			reserved := filepath.Join(core.dataDir, expected.Relations[2].Storage+".vjc")
 			if kind == "catalog" {
-				expected.Relations[2].Storage = core.tables["names"].meta.Storage
+				expected.Relations[2].Storage = core.tables.get("names").meta.Storage
 				expected.RelationManifestDigest = replicatedRelationManifestDigest(expected)
 			} else {
 				if kind == "journal" {
@@ -350,7 +350,7 @@ func assertReservedBundleUnchanged(t *testing.T, db *Database, path string, befo
 	if core.catalog.ReplicatedShardStore != nil || core.catalogWritePending || core.txnLog.Options() != (durable.TxnLogOptions{}) {
 		t.Fatal("rejected identity changed publication/transaction state")
 	}
-	for name, table := range core.tables {
+	for name, table := range core.tables.all {
 		if table.collection != nil || table.file != nil || table.meta.Materialized || table.meta.SealedRecoveryJournalBytes != 0 {
 			t.Fatalf("rejected identity materialized %s", name)
 		}

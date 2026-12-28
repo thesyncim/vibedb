@@ -11,7 +11,7 @@ import (
 // Trace potential cascading writes at catalog publication. Only schemas
 // with triggered FK children need a directory. Mark each ancestor once,
 // including cycles, so ordinary DML never walks the schema.
-func (e *catalogLayoutEpoch) addCascadeParents(tables map[string]*table, child *table) {
+func (e *catalogLayoutEpoch) addCascadeParents(tables *nameTable[*table], child *table) {
 	for _, fk := range child.meta.ForeignKeys {
 		if (e.fkTriggerTargets != nil && e.fkTriggerTargets.HasString(fk.RefTable)) || (fk.OnDelete == fkActionNoAction || fk.OnDelete == fkActionRestrict) && (fk.OnUpdate == fkActionNoAction || fk.OnUpdate == fkActionRestrict) {
 			continue
@@ -20,7 +20,7 @@ func (e *catalogLayoutEpoch) addCascadeParents(tables map[string]*table, child *
 			e.fkTriggerTargets = bytemap.NewSet(4)
 		}
 		e.fkTriggerTargets.AddString(fk.RefTable)
-		if parent := tables[fk.RefTable]; parent != nil {
+		if parent := tables.get(fk.RefTable); parent != nil {
 			e.addCascadeParents(tables, parent)
 		}
 	}
@@ -47,7 +47,7 @@ type cascadeActions struct {
 // Keep transition images in the owning plan. DELETE may retire the page
 // containing OLD. Patched UPDATE rows and their originals are plan-owned.
 func (p *fkMutationPlan) queueCascade(m *tableMeta, event ast.TriggerEvent, old, doc []byte) error {
-	statement := hasStatementTriggers(m, event)
+	statement := m.hasStatementTriggers(event)
 	row := false
 	for i := range m.Triggers {
 		tr := &m.Triggers[i]
@@ -101,7 +101,7 @@ func (a *cascadeActions) fire(ctx context.Context, s *stmt, after bool) error {
 	}
 	if after {
 		for _, e := range a.statements {
-			if hasTransitionAggregates(e.meta, e.event) {
+			if e.meta.hasTransitionAggregates(e.event) {
 				if grouped == nil {
 					grouped = make(map[cascadeEvent]*TransitionAggregates)
 				}
@@ -237,7 +237,7 @@ func (p *fkMutationPlan) independentEffects(lp *localTriggerPlan) bool {
 		if len(p.tables[i].edits) == 0 {
 			continue
 		}
-		if !lp.addTriggerTargets(p.memory.tables[p.tables[i].name].meta) {
+		if !lp.addTriggerTargets(p.memory.tables.get(p.tables[i].name).meta) {
 			return false
 		}
 	}

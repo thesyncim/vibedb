@@ -131,7 +131,7 @@ func (a *fileChanges) Get(ctx context.Context, keys [][]byte, dst *tableaccess.R
 			continue
 		}
 		var err error
-		if a.raw, found[i], err = snapshotAppendRawForTable(a.table, a.base.snapshot, a.raw[:0], key); err != nil {
+		if a.raw, found[i], err = a.table.snapshotAppendRaw(a.base.snapshot, a.raw[:0], key); err != nil {
 			return err
 		}
 		if found[i] {
@@ -156,7 +156,7 @@ func (a *fileChanges) Exists(ctx context.Context, keys [][]byte, found []bool) e
 			continue
 		}
 		var err error
-		if found[i], err = snapshotContainsKeyForTable(a.table, a.base.snapshot, key); err != nil {
+		if found[i], err = a.table.snapshotContainsKey(a.base.snapshot, key); err != nil {
 			return err
 		}
 	}
@@ -318,7 +318,7 @@ func (a *fileChanges) commitUpdates(ctx context.Context) error {
 		key, m := a.writes.at(i)
 		var old []byte
 		if m.existed && snapshot != nil {
-			if old, _, err = snapshotAppendRawForTable(a.table, snapshot, nil, byteview.Bytes(key)); err != nil {
+			if old, _, err = a.table.snapshotAppendRaw(snapshot, nil, byteview.Bytes(key)); err != nil {
 				return err
 			}
 		}

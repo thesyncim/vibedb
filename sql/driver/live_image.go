@@ -49,7 +49,7 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 	if err := d.stagedFailureError(); err != nil {
 		return err
 	}
-	if d.bulkLoad || d.cluster != nil || d.catalog.ReplicatedShardStore != nil || d.catalog.ShardStore != nil || len(d.catalog.Sequences)+len(d.catalog.Roles)+len(d.catalog.Grants) > 0 {
+	if d.bulkLoad || d.cluster != nil || d.catalog.ReplicatedShardStore != nil || d.catalog.ShardStore != nil || d.catalog.Sequences.len()+d.catalog.Roles.len()+d.catalog.Grants.len() > 0 {
 		return errors.New("snapshot requires a standalone catalog without sequences or roles")
 	}
 	if err := d.settleCatalogLocked(); err != nil {
@@ -62,8 +62,8 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 	if err := jobs.CheckImageIdle(ctx); err != nil {
 		return err
 	}
-	tables := make([]*durable.Table, 0, len(d.tables))
-	for name, t := range d.tables {
+	tables := make([]*durable.Table, 0, d.tables.len())
+	for name, t := range d.tables.all {
 		// Include every empty store in a live cursor’s initial cut. Otherwise the
 		// first insert publishes a new file outside the cursor's journal set.
 		if tail != nil && t.collection == nil {
@@ -115,7 +115,7 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 		if err := copyFile(marker, filepath.Join(dir, filepath.Base(marker)), true); err != nil {
 			return err
 		}
-		for name, t := range d.tables {
+		for name, t := range d.tables.all {
 			if t.collection == nil {
 				continue
 			}
@@ -136,7 +136,7 @@ func (s *Session) stageImage(ctx context.Context, dst string, tail *JournalCurso
 // re-deriving durable keys rather than assuming an in-memory key encoding.
 func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 	tc := s.conn.temps
-	if tc == nil || len(tc.tables) == 0 || len(tc.sequences)+len(tc.views) != 0 {
+	if tc == nil || tc.tables.len() == 0 || tc.sequences.len()+tc.views.len() != 0 {
 		return errors.New("expected in-memory tables without sequences or views")
 	}
 	d, e := openDatabase(dst)
@@ -148,17 +148,17 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 			err = errors.Join(err, d.closeTerminal())
 		}
 	}()
-	for name, t := range tc.tables {
+	for name, t := range tc.tables.all {
 		if t.syntheticPK || t.materialization != nil || t.meta.Columnar {
 			return fmt.Errorf("unsupported in-memory snapshot layout for %q", name)
 		}
-		m := cloneTableMeta(t.meta)
+		m := t.meta.clone()
 		m.Materialized = false
 		m.Storage, err = d.newStorageIdentityLocked()
 		if err != nil {
 			return err
 		}
-		d.catalog.Tables[name] = m
+		d.catalog.Tables.set(name, m)
 	}
 	if mem := s.conn.memory; mem != nil {
 		r := &mem.procedures
@@ -177,8 +177,8 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 			}
 		}
 	}
-	if mem := s.conn.memory; mem != nil && len(mem.triggerFunctions) != 0 {
-		data, err := json.Marshal(triggerFunctionFile{Version: 1, Functions: mem.triggerFunctions})
+	if mem := s.conn.memory; mem != nil && mem.triggerFunctions.len() != 0 {
+		data, err := json.Marshal(newTriggerFunctionFile(mem.triggerFunctions))
 		if err != nil {
 			return err
 		}
@@ -198,7 +198,7 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 	if err != nil {
 		return err
 	}
-	for name, t := range tc.tables {
+	for name, t := range tc.tables.all {
 		if t.rows.count == 0 {
 			continue
 		}
@@ -206,7 +206,7 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 		if e != nil {
 			return e
 		}
-		limits, e := tableMutationLimits(target)
+		limits, e := target.mutationLimits()
 		if e != nil {
 			return e
 		}
@@ -230,7 +230,7 @@ func (s *Session) stageMemory(ctx context.Context, dst string) (err error) {
 			return err
 		}
 		for _, doc := range t.rows.all {
-			key, e := tableDocumentKey(target, doc, limits.MaxKeyBytes)
+			key, e := target.documentKey(doc, limits.MaxKeyBytes)
 			if e != nil {
 				return e
 			}
@@ -303,13 +303,13 @@ func (c *ImageCursor) Changed(ctx context.Context, s *Session) (bool, error) {
 		return false, err
 	}
 	epoch := d.layoutEpoch.Load()
-	changed := d.catalogWritePending || c.epoch != epoch || c.revision != rev || !c.initialized || c.index.Len() != len(d.tables)
+	changed := d.catalogWritePending || c.epoch != epoch || c.revision != rev || !c.initialized || c.index.Len() != d.tables.len()
 	if c.epoch != epoch || !c.initialized {
 		c.index.Reset()
 		c.generations = c.generations[:0]
 		c.initialized = true
 	}
-	for name, t := range d.tables {
+	for name, t := range d.tables.all {
 		gen := t.collection.Generation()
 		idx, ok := c.index.GetString(name)
 		if !ok {

@@ -84,7 +84,7 @@ func TestStoredRelativeLiteralOpens(t *testing.T) {
 		}
 		// A replica answers MutationValidationInvalid for any error that is
 		// not a violated CHECK, a result it records like every other.
-		if err := validateRowChecks(declared.meta, row, true, replayEnv(nil)); err == nil || errors.Is(err, ErrCheckViolation) {
+		if err := declared.meta.validateRowChecks(row, true, replayEnv(nil)); err == nil || errors.Is(err, ErrCheckViolation) {
 			t.Fatalf("replica row %s: %v", day, err)
 		}
 	}
@@ -115,7 +115,7 @@ func TestStoredRelativeLiteralOpens(t *testing.T) {
 		d := dc.(*conn).db
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		d.catalog.Tables["t"].addCheckConstraint("late", check)
+		d.catalog.Tables.get("t").addCheckConstraint("late", check)
 		_, err := d.persistCatalogLocked()
 		return err
 	}); err != nil {

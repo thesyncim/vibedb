@@ -58,7 +58,7 @@ func TestDirectWriteCombinerConcurrentInsertUpdateAndReopen(t *testing.T) {
 				_ = db.Close()
 				t.Fatalf("1c insert = (%d, %v, %v), want (1, true, nil)", rows, ok, err)
 			}
-			tbl := db.connector.db.tables["items"]
+			tbl := db.connector.db.tables.get("items")
 			if st := tbl.directCombiner.leaderState.Load(); st != 0 {
 				_ = db.Close()
 				t.Fatalf("1c insert left leaderState=%d, want 0", st)
@@ -304,7 +304,7 @@ func TestDirectWriteCombinerBatchStats(t *testing.T) {
 				defer preps[i].Close()
 			}
 
-			col := db.connector.db.tables["items"].collection
+			col := db.connector.db.tables.get("items").collection
 			measure := func(label string, fn func(w, i int) (bool, error)) {
 				before := col.Stats()
 				var fallbacks atomic.Int64
@@ -413,7 +413,7 @@ func TestDirectWriteCombinerSameKeyWaveAndCancellation(t *testing.T) {
 
 	// Same-key INSERT + UPDATE wave submitted directly to the combiner queue in
 	// strict FIFO order: INSERT(id=42, val=10) -> UPDATE(+5) -> UPDATE(+7) -> dup INSERT(id=42) -> UPDATE(+3).
-	tbl := d.tables["items"]
+	tbl := d.tables.get("items")
 	epoch := d.layoutEpoch.Load()
 	var keyBuf [16]byte
 	key := orderedkey.AppendInt64Ascending(keyBuf[:0], 42)
@@ -619,12 +619,12 @@ func TestDirectCombinerAdaptiveEWMAAndInFlight(t *testing.T) {
 
 	// Small-streak decay drops peak hint after 2 consecutive smaller waves.
 	var dc directWriteCombiner
-	updateDirectWriteBatchStats(&dc, 16)
-	updateDirectWriteBatchStats(&dc, 4)
+	dc.updateBatchStats(16)
+	dc.updateBatchStats(4)
 	if got := dc.peakBatch.Load(); got != 16 {
 		t.Fatalf("peak after 1 small wave = %d, want 16", got)
 	}
-	updateDirectWriteBatchStats(&dc, 4)
+	dc.updateBatchStats(4)
 	if got := dc.peakBatch.Load(); got != 4 {
 		t.Fatalf("peak after 2 small waves = %d, want 4", got)
 	}
@@ -692,7 +692,7 @@ func BenchmarkDirectCombiner(b *testing.B) {
 					}
 					defer preps[i].Close()
 				}
-				col := db.connector.db.tables["items"].collection
+				col := db.connector.db.tables.get("items").collection
 				before := col.Stats()
 				b.ReportAllocs()
 				b.ResetTimer()
@@ -768,7 +768,7 @@ func BenchmarkDirectCombiner(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
-				col := db.connector.db.tables["items"].collection
+				col := db.connector.db.tables.get("items").collection
 				before := col.Stats()
 				b.ReportAllocs()
 				b.ResetTimer()

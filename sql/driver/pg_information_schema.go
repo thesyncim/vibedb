@@ -101,7 +101,7 @@ func resolveReferencedUniqueConstraintSnap(refTable string, refPtrs []string, sn
 	if refTbl == nil {
 		return refTable + "_pkey", refPtrs
 	}
-	pkPtrs := tablePrimaryKeyPointers(refTbl.meta)
+	pkPtrs := refTbl.meta.primaryKeyPointers()
 	if len(refPtrs) == 0 || samePointerSet(refPtrs, pkPtrs) {
 		return refTbl.name + "_pkey", pkPtrs
 	}
@@ -113,7 +113,7 @@ func resolveReferencedUniqueConstraintSnap(refTable string, refPtrs []string, sn
 	return refTbl.name + "_pkey", pkPtrs
 }
 
-func checkConstraintNameAt(t *pgCatalogTableSnap, j int) string {
+func (t *pgCatalogTableSnap) checkConstraintNameAt(j int) string {
 	if j < len(t.meta.CheckNames) && t.meta.CheckNames[j] != "" {
 		return t.meta.CheckNames[j]
 	}
@@ -344,7 +344,7 @@ func populateInfoSchemaTableConstraints(col *store.Table, snap *pgCatalogSnapsho
 			}
 		}
 		for j := range t.meta.Checks {
-			if err := emit(checkConstraintNameAt(t, j), t.name, "CHECK"); err != nil {
+			if err := emit(t.checkConstraintNameAt(j), t.name, "CHECK"); err != nil {
 				return err
 			}
 		}
@@ -381,7 +381,7 @@ func populateInfoSchemaKeyColumnUsage(col *store.Table, snap *pgCatalogSnapshot)
 			continue
 		}
 		if t.pkIdxOID != 0 {
-			for k, ptr := range tablePrimaryKeyPointers(t.meta) {
+			for k, ptr := range t.meta.primaryKeyPointers() {
 				if err := emit(t.name+"_pkey", t.name, columnNameFromPointer(ptr), k+1, 0); err != nil {
 					return err
 				}
@@ -466,7 +466,7 @@ func populateInfoSchemaConstraintColumnUsage(col *store.Table, snap *pgCatalogSn
 			continue
 		}
 		if t.pkIdxOID != 0 {
-			for _, ptr := range tablePrimaryKeyPointers(t.meta) {
+			for _, ptr := range t.meta.primaryKeyPointers() {
 				if err := emit(t.name, columnNameFromPointer(ptr), t.name+"_pkey"); err != nil {
 					return err
 				}
@@ -486,7 +486,7 @@ func populateInfoSchemaConstraintColumnUsage(col *store.Table, snap *pgCatalogSn
 			refPtrs := fk.RefColumns
 			if len(refPtrs) == 0 {
 				if refTbl := snap.tableByName(fk.RefTable); refTbl != nil {
-					refPtrs = tablePrimaryKeyPointers(refTbl.meta)
+					refPtrs = refTbl.meta.primaryKeyPointers()
 				}
 			}
 			for _, ptr := range refPtrs {

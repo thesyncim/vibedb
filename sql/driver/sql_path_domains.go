@@ -68,7 +68,7 @@ func (c *conn) resolveDeclaredSQLPathDomain(
 	collection, pointer string,
 ) query.SQLPathDomain {
 	if tbl := c.lookupTempTable(collection); tbl != nil {
-		return declaredSQLPathDomain(tbl.meta, pointer)
+		return tbl.meta.declaredSQLPathDomain(pointer)
 	}
 	if _, explicit := stripPGTempPrefix(collection); explicit || c.db == nil {
 		return query.SQLPathDomainUnknown
@@ -80,12 +80,12 @@ func (c *conn) resolveDeclaredSQLPathDomain(
 		}
 	}
 	if relation == nil {
-		relation = c.db.tables[collection]
+		relation = c.db.tables.get(collection)
 	}
 	if relation == nil {
 		return query.SQLPathDomainUnknown
 	}
-	return declaredSQLPathDomain(relation.meta, pointer)
+	return relation.meta.declaredSQLPathDomain(pointer)
 }
 
 // validateDeclaredSQLPathComparisonDomains is PostgreSQL's analysis-time lane:
@@ -244,7 +244,7 @@ func sqlPathDomainName(domain query.SQLPathDomain) string {
 	}
 }
 
-func declaredSQLPathDomain(meta *tableMeta, pointer string) query.SQLPathDomain {
+func (meta *tableMeta) declaredSQLPathDomain(pointer string) query.SQLPathDomain {
 	if meta == nil || meta.Schema == nil {
 		return query.SQLPathDomainUnknown
 	}
@@ -451,7 +451,7 @@ func (c *conn) declaredSchemaField(collection, pointer string) *schemaFieldMeta 
 			}
 		}
 		if relation == nil {
-			relation = c.db.tables[collection]
+			relation = c.db.tables.get(collection)
 		}
 		if relation != nil {
 			meta = relation.meta

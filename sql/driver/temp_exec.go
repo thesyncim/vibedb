@@ -108,7 +108,7 @@ func (c *conn) classifyTempStatement(tree *sqlast.Statement) (tempOp bool, hasTe
 		}
 		return targetTemp, targetTemp || srcTemp
 	case sqlast.KindSelect:
-		if tree.Select != nil && selectReferencesTemp(c, tree.Select) {
+		if tree.Select != nil && c.selectReferencesTemp(tree.Select) {
 			return false, true
 		}
 		return false, false
@@ -116,7 +116,7 @@ func (c *conn) classifyTempStatement(tree *sqlast.Statement) (tempOp bool, hasTe
 	return false, false
 }
 
-func selectReferencesTemp(c *conn, sel *sqlast.SelectStmt) bool {
+func (c *conn) selectReferencesTemp(sel *sqlast.SelectStmt) bool {
 	if sel == nil {
 		return false
 	}
@@ -470,7 +470,7 @@ func (s *stmt) validateTempSelectDependencies(ctx context.Context, deps []physic
 		if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
 			return err
 		}
-		_, exists := s.conn.db.tables[dep.name]
+		_, exists := s.conn.db.tables.find(dep.name)
 		s.conn.db.mu.RUnlock()
 		if !exists {
 			return missingTableDependency(dep.name, dep.pos, s.conn.inActiveTx())

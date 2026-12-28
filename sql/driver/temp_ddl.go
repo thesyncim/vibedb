@@ -61,7 +61,7 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 	}
 
 	schemaMetaVal := schemaMetaForCreate(definition.Schema, ct)
-	createdSeqs, checkSQLs, checkNames, err := applyTempCreateColumnMeta(tc, name, ct, schemaMetaVal)
+	createdSeqs, checkSQLs, checkNames, err := tc.applyCreateColumnMeta(name, ct, schemaMetaVal)
 	if err != nil {
 		return nil, err
 	}
@@ -89,9 +89,9 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		return nil, sqlast.NewFeatureNotSupportedError(s.text, 0, "temporary tables cannot have foreign keys")
 	}
 	for i := range createdSeqs {
-		tc.sequences[createdSeqs[i].name] = createdSeqs[i].val
+		tc.sequences.set(createdSeqs[i].name, createdSeqs[i].val)
 	}
-	tc.tables[name] = &tempTable{
+	tc.tables.set(name, &tempTable{
 		fks:         fks,
 		name:        name,
 		meta:        meta,
@@ -100,9 +100,9 @@ func (c *conn) execCreateTempTable(ctx context.Context, s *stmt) (sqldriver.Resu
 		primaries:   tablePrimaries,
 		syntheticPK: len(ct.PrimaryKey) == 0,
 		onCommit:    ct.OnCommit,
-	}
+	})
 	for _, fk := range meta.ForeignKeys {
-		tc.tables[fk.RefTable].incoming++
+		tc.tables.get(fk.RefTable).incoming++
 	}
 	c.finishTempDDL(true)
 	return result{}, nil
@@ -173,8 +173,7 @@ func buildTempUniqueIndexes(name string, ct *sqlast.CreateTableStmt, singlePKPtr
 	return uniqueIndexes
 }
 
-func applyTempCreateColumnMeta(
-	tc *tempCatalog,
+func (tc *tempCatalog) applyCreateColumnMeta(
 	tableName string,
 	ct *sqlast.CreateTableStmt,
 	schemaMetaVal *schemaMeta,
@@ -352,7 +351,7 @@ func (c *conn) execCreateTempTableAsSelect(
 		}
 		tbl.rows.insert(tbl.nextSyntheticKey(), doc)
 	}
-	tc.tables[name] = tbl
+	tc.tables.set(name, tbl)
 	c.finishTempDDL(true)
 	return result{affected: int64(len(collected))}, nil
 }
@@ -457,7 +456,7 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 	}
 	tbl, bare, _ := c.temps.lookup(drop.Table)
 	if tbl == nil {
-		if c.memory != nil && c.temps.propertyGraphs[bare] != nil {
+		if c.memory != nil && c.temps.propertyGraphs.get(bare) != nil {
 			return nil, wrongPropertyGraphObjectType("DROP TABLE", bare, drop.Pos)
 		}
 		if drop.IfExists {
@@ -470,16 +469,16 @@ func (c *conn) execDropTempTable(ctx context.Context, drop *sqlast.DropTableStmt
 			return nil, err
 		}
 		for _, dep := range dependentViews(c.temps.views, bare, false) {
-			delete(c.temps.views, dep)
+			c.temps.views.remove(dep)
 		}
 	} else if err := c.temps.checkViewDependents(bare, false); err != nil {
 		return nil, err
 	}
-	if c.memory != nil && len(c.temps.propertyGraphs) != 0 {
+	if c.memory != nil && c.temps.propertyGraphs.len() != 0 {
 		if drop.Cascade {
-			for name, p := range c.temps.propertyGraphs {
+			for name, p := range c.temps.propertyGraphs.all {
 				if p != nil && (p.Vertices == bare || p.Edges == bare) {
-					delete(c.temps.propertyGraphs, name)
+					c.temps.propertyGraphs.remove(name)
 				}
 			}
 		} else if dep := firstDependentMemoryPropertyGraph(c.temps.propertyGraphs, bare); dep != "" {
@@ -539,13 +538,13 @@ func (c *conn) execTruncateTempTables(ctx context.Context, trunc *sqlast.Truncat
 		}
 		tbl.truncateRows()
 		if trunc.RestartIdentity && c.temps != nil {
-			for seqName, seq := range c.temps.sequences {
+			for seqName, seq := range c.temps.sequences.all {
 				if seq.table == bareNames[i] {
 					state, err := restartSequence(seq.Position())
 					if err != nil {
 						return nil, err
 					}
-					c.temps.sequences[seqName] = seq.with(state)
+					c.temps.sequences.set(seqName, seq.with(state))
 				}
 			}
 		}
@@ -589,7 +588,7 @@ func (c *conn) execCreateTempIndex(ctx context.Context, s *stmt) (sqldriver.Resu
 		Unique: def.Unique,
 	}
 	if def.Unique {
-		if err := validateTempUniqueIndexOverDocs(tbl, []indexMeta{newIdx}, &tbl.rows); err != nil {
+		if err := tbl.validateUniqueIndexOverDocs([]indexMeta{newIdx}, &tbl.rows); err != nil {
 			return nil, err
 		}
 	}
@@ -620,7 +619,7 @@ func (c *conn) execDropTempIndex(ctx context.Context, drop *sqlast.DropIndexStmt
 	}
 	if target.incoming != 0 {
 		for _, ref := range c.temps.fkSchema().referencingForeignKeysLocked(target.name) {
-			if _, name, _, ok := matchUniqueBacking(target.meta, ref.fk.RefColumns); ok && name == drop.Name {
+			if _, name, _, ok := target.meta.matchUniqueBacking(ref.fk.RefColumns); ok && name == drop.Name {
 				return nil, ErrDependentObjects
 			}
 		}
@@ -655,7 +654,7 @@ func (c *conn) findTempIndexTarget(drop *sqlast.DropIndexStmt) (*tempTable, erro
 	}
 	var target *tempTable
 	matches := 0
-	for _, tbl := range c.temps.tables {
+	for _, tbl := range c.temps.tables.all {
 		if tbl.meta == nil {
 			continue
 		}
@@ -713,7 +712,7 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 			return result{}, err
 		}
 	case sqlast.AlterSetNotNull:
-		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
+		if err := next.mutateColumnField(def.Field.Path, func(f *store.SchemaField) error {
 			f.Required = true
 			f.Types &^= store.SchemaNull
 			return nil
@@ -724,10 +723,10 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 			return nil, err
 		}
 	case sqlast.AlterDropNotNull:
-		if !next.syntheticPK && isTempPKPath(next.meta, def.Field.Path) {
+		if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
 			return nil, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, def.Field.Path)
 		}
-		if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
+		if err := next.mutateColumnField(def.Field.Path, func(f *store.SchemaField) error {
 			f.Required = false
 			f.Types |= store.SchemaNull
 			return nil
@@ -740,13 +739,13 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}
 	case sqlast.AlterSetDefault:
 		if alt != nil {
-			if err := setTempColumnDefault(next, &alt.Column, alt.Column.DefaultSQL, "have"); err != nil {
+			if err := next.setColumnDefault(&alt.Column, alt.Column.DefaultSQL, "have"); err != nil {
 				return nil, err
 			}
 		}
 	case sqlast.AlterDropDefault:
 		if alt != nil {
-			if err := setTempColumnDefault(next, &alt.Column, "", "drop"); err != nil {
+			if err := next.setColumnDefault(&alt.Column, "", "drop"); err != nil {
 				return nil, err
 			}
 		}
@@ -782,7 +781,7 @@ func (c *conn) execAlterTempTable(ctx context.Context, s *stmt) (sqldriver.Resul
 		}
 	}
 
-	c.temps.tables[bare] = next
+	c.temps.tables.set(bare, next)
 	c.finishTempDDL(true)
 	return result{}, nil
 }
@@ -793,7 +792,7 @@ func (c *conn) checkAlterTempDeps(bare string, tbl *tempTable, action sqlast.Alt
 	default:
 		return nil
 	}
-	if c.memory != nil && len(c.temps.propertyGraphs) != 0 {
+	if c.memory != nil && c.temps.propertyGraphs.len() != 0 {
 		if dep := firstDependentMemoryPropertyGraph(c.temps.propertyGraphs, bare); dep != "" {
 			verb := "alter"
 			if action == sqlast.AlterRenameTable {
@@ -819,7 +818,7 @@ func (c *conn) alterTempAddColumn(
 	alt *sqlast.AlterTableStmt,
 	limits durable.Options,
 ) (bool, error) {
-	fields := schemaFieldsFromMeta(next.meta.Schema)
+	fields := next.meta.Schema.fields()
 	for _, f := range fields {
 		if f.Path == def.Field.Path {
 			if def.IfNotExists {
@@ -840,7 +839,7 @@ func (c *conn) alterTempAddColumn(
 	}
 	prevMeta := next.meta.Schema
 	next.meta.Schema = schemaMetaFrom(schema)
-	preserveSchemaFieldMetadata(next.meta.Schema, prevMeta)
+	next.meta.Schema.preserveFieldMetadata(prevMeta)
 	next.schema = schema
 	added, err := newAddedColumn(&alt.Column, c.exprEnv())
 	if err != nil {
@@ -869,7 +868,7 @@ func (c *conn) alterTempAddColumn(
 		}
 	}
 	if added.sequence != nil {
-		c.temps.sequences[added.sequence.Name()] = added.sequence
+		c.temps.sequences.set(added.sequence.Name(), added.sequence)
 	}
 	return false, nil
 }
@@ -880,7 +879,7 @@ func (c *conn) alterTempDropColumn(
 	def query.AlterTableDefinition,
 	limits durable.Options,
 ) (bool, error) {
-	if !next.syntheticPK && isTempPKPath(next.meta, def.Field.Path) {
+	if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
 		return false, fmt.Errorf("%w: cannot drop PRIMARY KEY column %q", ErrInvalidTableDefinition, def.Field.Path)
 	}
 	if next.meta.Schema == nil {
@@ -913,7 +912,7 @@ func (c *conn) alterTempDropColumn(
 			return false, err
 		}
 		newMeta = schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(newMeta, next.meta.Schema)
+		newMeta.preserveFieldMetadata(next.meta.Schema)
 	}
 	next.meta.Schema = newMeta
 	next.meta.invalidateCompiledConstraints()
@@ -941,7 +940,7 @@ func (c *conn) alterTempSetType(
 	alt *sqlast.AlterTableStmt,
 	limits durable.Options,
 ) error {
-	if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
+	if err := next.mutateColumnField(def.Field.Path, func(f *store.SchemaField) error {
 		newTypes := def.Field.Types
 		if !f.Required {
 			newTypes |= store.SchemaNull
@@ -969,7 +968,7 @@ func (c *conn) alterTempRenameColumn(
 	def query.AlterTableDefinition,
 	limits durable.Options,
 ) error {
-	if !next.syntheticPK && isTempPKPath(next.meta, def.Field.Path) {
+	if !next.syntheticPK && next.meta.isTempPKPath(def.Field.Path) {
 		return fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", def.Field.Path)
 	}
 	oldCol, ok := unescapeTopLevelPointerKey(def.Field.Path)
@@ -977,7 +976,7 @@ func (c *conn) alterTempRenameColumn(
 		return fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
 	}
 	newPtr := string(appendUpdateColumnPointer(nil, def.NewName))
-	if err := mutateTempColumnField(next, def.Field.Path, func(f *store.SchemaField) error {
+	if err := next.mutateColumnField(def.Field.Path, func(f *store.SchemaField) error {
 		f.Path = newPtr
 		return nil
 	}); err != nil {
@@ -1005,15 +1004,15 @@ func (c *conn) alterTempRenameTable(bare string, next *tempTable, rawNewName str
 		return fmt.Errorf("%w: %q", ErrTableExists, newName)
 	}
 	next.name = newName
-	delete(c.temps.tables, bare)
-	for seqName, seq := range c.temps.sequences {
+	c.temps.tables.remove(bare)
+	for seqName, seq := range c.temps.sequences.all {
 		if seq.table == bare {
 			renamed := *seq
 			renamed.table = newName
-			c.temps.sequences[seqName] = &renamed
+			c.temps.sequences.set(seqName, &renamed)
 		}
 	}
-	c.temps.tables[newName] = next
+	c.temps.tables.set(newName, next)
 	c.finishTempDDL(true)
 	return nil
 }
@@ -1035,7 +1034,7 @@ func (c *conn) alterTempAddConstraint(
 		return sqlast.NewFeatureNotSupportedError(stmtText, 0, "EXCLUDE constraints on temporary or memory tables are not supported")
 	}
 	if len(alt.UniqueColumns) > 0 {
-		if err := addTempUniqueConstraint(next, bare, alt.NewName, alt.UniqueColumns); err != nil {
+		if err := next.addUniqueConstraint(bare, alt.NewName, alt.UniqueColumns); err != nil {
 			return err
 		}
 	}
@@ -1058,7 +1057,7 @@ func (c *conn) alterTempAddConstraint(
 	return nil
 }
 
-func schemaFieldsFromMeta(m *schemaMeta) []store.SchemaField {
+func (m *schemaMeta) fields() []store.SchemaField {
 	if m == nil {
 		return nil
 	}
@@ -1069,7 +1068,7 @@ func schemaFieldsFromMeta(m *schemaMeta) []store.SchemaField {
 	return fields
 }
 
-func setTempColumnDefault(tbl *tempTable, col *sqlast.ColumnDef, value, op string) error {
+func (tbl *tempTable) setColumnDefault(col *sqlast.ColumnDef, value, op string) error {
 	if col.Path == nil || tbl.meta.Schema == nil {
 		return nil
 	}
@@ -1093,15 +1092,15 @@ func setTempColumnDefault(tbl *tempTable, col *sqlast.ColumnDef, value, op strin
 	return nil
 }
 
-func isTempPKPath(meta *tableMeta, ptr string) bool {
+func (meta *tableMeta) isTempPKPath(ptr string) bool {
 	return meta != nil && (meta.PrimaryKey == ptr || slices.Contains(meta.PrimaryKeys, ptr))
 }
 
-func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.SchemaField) error) error {
+func (tbl *tempTable) mutateColumnField(ptr string, mutate func(*store.SchemaField) error) error {
 	if tbl.meta == nil || tbl.meta.Schema == nil {
 		return fmt.Errorf("vibedb: column %q does not exist", ptr)
 	}
-	fields := schemaFieldsFromMeta(tbl.meta.Schema)
+	fields := tbl.meta.Schema.fields()
 	foundIdx := -1
 	for i := range fields {
 		if fields[i].Path == ptr {
@@ -1120,7 +1119,7 @@ func mutateTempColumnField(tbl *tempTable, ptr string, mutate func(*store.Schema
 		return err
 	}
 	newMeta := schemaMetaFrom(schema)
-	preserveSchemaFieldMetadata(newMeta, tbl.meta.Schema)
+	newMeta.preserveFieldMetadata(tbl.meta.Schema)
 	if newPath := fields[foundIdx].Path; newPath != ptr {
 		old := tbl.meta.Schema.Fields[foundIdx]
 		for i := range newMeta.Fields {
@@ -1150,7 +1149,7 @@ func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) e
 		if err := validateDocument(tbl.schema, doc, limits.MaxDocumentBytes, &tape); err != nil {
 			return err
 		}
-		if err := validateCheckConstraints(tbl.meta, doc, c.sqlClock()); err != nil {
+		if err := tbl.meta.validateCheckConstraints(doc, c.sqlClock()); err != nil {
 			return err
 		}
 		tbl.rows.put(k, doc)
@@ -1160,21 +1159,21 @@ func (c *conn) revalidateTempTableRows(tbl *tempTable, limits durable.Options) e
 
 // --- Temp DML ----------------------------------------------------------------
 
-// addTempUniqueConstraint adds a unique index to next, a private table clone,
+// addUniqueConstraint adds a unique index to next, a private table clone,
 // after checking that its rows hold no duplicate.
-func addTempUniqueConstraint(next *tempTable, bare, name string, cols []*sqlast.PathExpr) error {
+func (next *tempTable) addUniqueConstraint(bare, name string, cols []*sqlast.PathExpr) error {
 	idx, err := uniqueConstraintIndex(bare, name, cols, next.meta)
 	if err != nil {
 		return err
 	}
-	if err := validateTempUniqueIndexOverDocs(next, []indexMeta{idx}, &next.rows); err != nil {
+	if err := next.validateUniqueIndexOverDocs([]indexMeta{idx}, &next.rows); err != nil {
 		return err
 	}
 	next.meta.Indexes = append(next.meta.Indexes, idx)
 	return nil
 }
 
-func validateTempUniqueIndexOverDocs(tbl *tempTable, indexes []indexMeta, rows *memoryRows) error {
+func (tbl *tempTable) validateUniqueIndexOverDocs(indexes []indexMeta, rows *memoryRows) error {
 	compiled, err := compileUniqueIndexes(indexes)
 	if err != nil {
 		return err

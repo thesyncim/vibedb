@@ -1,0 +1,602 @@
+package driver
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/thesyncim/vibedb/query"
+	sqlast "github.com/thesyncim/vibedb/sql"
+	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
+
+func (t *tx) beginQueryStatement(ctx context.Context, statement *stmt) error {
+	var (
+		root  string
+		views []viewDependency
+	)
+	if statement != nil {
+		if statement.query != nil {
+			root = statement.query.Table()
+		}
+		if statement.views != nil {
+			views = statement.views.dependencies
+		}
+	}
+	rowReads := len(views) == 0 && statement != nil &&
+		(statement.serialPointSafe || statement.indexLookup) &&
+		!statement.query.UsesFullText()
+	if err := t.refreshStatementCutMode(
+		ctx, root, statement.physicalDependencies(), views, false, rowReads,
+	); err != nil {
+		return err
+	}
+	if t.isolation != IsolationSerializable || statement == nil {
+		return nil
+	}
+	_, exactDriving := t.serializablePointQuery(statement)
+	driving := ""
+	if statement.query != nil {
+		driving = statement.query.Table()
+	}
+	for i := range statement.dependencies {
+		if exactDriving && statement.dependencies[i].name == driving {
+			continue
+		}
+		t.markSerializableRead(statement.dependencies[i].name)
+	}
+	if driving != "" && !exactDriving {
+		t.markSerializableRead(driving)
+	}
+	return nil
+}
+
+func (t *tx) beginVirtualCatalogQueryStatement(ctx context.Context, statement *stmt, physicalDeps []physicalDependency) error {
+	if len(physicalDeps) == 0 {
+		return nil
+	}
+	var views []viewDependency
+	if statement != nil && statement.views != nil {
+		views = statement.views.dependencies
+	}
+	if err := t.refreshStatementCut(ctx, physicalDeps[0].name, physicalDeps, views); err != nil {
+		return err
+	}
+	if t.isolation != IsolationSerializable {
+		return nil
+	}
+	for i := range physicalDeps {
+		t.markSerializableRead(physicalDeps[i].name)
+	}
+	return nil
+}
+
+func (t *tx) beginMutationStatement(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	prepared *stmt,
+) error {
+	var dependencies []physicalDependency
+	if prepared != nil {
+		dependencies = t.conn.durableDependencies(prepared.dependencies)
+	} else if statement != nil {
+		dependencies = dmlExecutablePhysicalDependencies(statement.Tree())
+	}
+	return t.beginMutationStatementOver(ctx, statement, prepared, dependencies)
+}
+
+// beginMutationStatementOver begins a mutation that reads dependencies from
+// the transaction view. A statement that also reads temporary tables names
+// only its durable dependencies.
+func (t *tx) beginMutationStatementOver(
+	ctx context.Context,
+	statement *query.DMLStatement,
+	prepared *stmt,
+	durable []physicalDependency,
+) error {
+	var (
+		root         string
+		dependencies []physicalDependency
+		views        []viewDependency
+	)
+	if statement != nil {
+		switch statement.Kind() {
+		case query.DDLCreateTable, query.DDLCreateIndex, query.DDLAlterTable, query.DDLDropTable,
+			query.DDLTruncate, query.DDLDropIndex:
+		default:
+			root = statement.Table()
+			dependencies = durable
+		}
+	}
+	if prepared != nil && prepared.views != nil {
+		views = prepared.views.dependencies
+	}
+	pointOnly := t.canUseLivePointCut(root, statement, prepared, dependencies, views)
+	rowReads := len(views) == 0 && statement != nil && !statement.UsesFullText() &&
+		(prepared != nil && prepared.serialMutationSafe ||
+			prepared == nil && serializableDirectMutationShape(statement.Tree()))
+	if err := t.refreshStatementCutMode(
+		ctx, root, dependencies, views, pointOnly, rowReads,
+	); err != nil {
+		return err
+	}
+	if t.isolation != IsolationSerializable || statement == nil {
+		return nil
+	}
+	target := statement.Table()
+	exactTarget := t.serializablePointMutation(statement, prepared)
+	if !exactTarget {
+		t.markSerializableRead(target)
+	}
+	for i := range dependencies {
+		if prepared == nil {
+			break
+		}
+		if exactTarget && dependencies[i].name == target {
+			continue
+		}
+		t.markSerializableRead(dependencies[i].name)
+	}
+	if prepared != nil && prepared.insertSource != nil {
+		for i := range prepared.insertSource.dependencies {
+			t.markSerializableRead(prepared.insertSource.dependencies[i].name)
+		}
+		if prepared.insertSource.statement != nil {
+			t.markSerializableRead(prepared.insertSource.statement.Table())
+		}
+	}
+	return nil
+}
+
+func (t *tx) canUseLivePointCut(
+	root string,
+	statement *query.DMLStatement,
+	prepared *stmt,
+	dependencies []physicalDependency,
+	views []viewDependency,
+) bool {
+	if t.isolation != IsolationReadCommitted || statement == nil || root == "" || len(views) != 0 {
+		return false
+	}
+	if statement.JoinFilter() != nil {
+		return false
+	}
+	if t.isShadowManagedTable(root) || t.isDroppedTable(root) {
+		return false
+	}
+	for i := range dependencies {
+		if dependencies[i].name != "" && dependencies[i].name != root {
+			return false
+		}
+	}
+	tree := statement.Tree()
+	if tree == nil {
+		return false
+	}
+	switch statement.Kind() {
+	case query.DMLInsert:
+		ins := tree.Insert
+		if ins == nil || ins.Source != nil || len(ins.Rows) != 1 ||
+			ins.HasConflictAction() || ins.Returning != nil {
+			return false
+		}
+		for _, expr := range ins.Rows[0].Exprs {
+			if serializableScalarHasSubquery(expr) {
+				return false
+			}
+		}
+		return true
+	case query.DMLUpdate:
+		upd := tree.Update
+		if upd == nil || upd.Filter == nil || upd.Returning != nil ||
+			len(upd.OrderBy) != 0 || upd.Limit != nil ||
+			t.conn.updateAssignsPrimaryKey(statement) {
+			return false
+		}
+		if prepared != nil && !prepared.serialMutationSafe {
+			return false
+		}
+		layout, exists := t.tableLayoutAtBegin(root)
+		if !exists || layout.incarnation == nil {
+			return false
+		}
+		if pk := layout.incarnation.rowKeyPath(); pk != "" {
+			if prepared == nil || !prepared.pointCandidate || prepared.pointPath != pk {
+				return false
+			}
+			return isSinglePKEqPredicate(upd.Filter.Where, pk)
+		}
+		return layout.incarnation.meta != nil &&
+			isCompositePKEqPredicate(upd.Filter.Where, layout.incarnation.meta.PrimaryKeys)
+	case query.DMLDelete:
+		del := tree.Delete
+		if del == nil || del.All || del.Filter == nil || del.Returning != nil ||
+			len(del.OrderBy) != 0 || del.Limit != nil {
+			return false
+		}
+		if prepared != nil && !prepared.serialMutationSafe {
+			return false
+		}
+		layout, exists := t.tableLayoutAtBegin(root)
+		if !exists || layout.incarnation == nil {
+			return false
+		}
+		if pk := layout.incarnation.rowKeyPath(); pk != "" {
+			if prepared == nil || !prepared.pointCandidate || prepared.pointPath != pk {
+				return false
+			}
+			return isSinglePKEqPredicate(del.Filter.Where, pk)
+		}
+		return layout.incarnation.meta != nil &&
+			isCompositePKEqPredicate(del.Filter.Where, layout.incarnation.meta.PrimaryKeys)
+	default:
+		return false
+	}
+}
+
+// isCompositePKEqPredicate reports whether where is a pure AND conjunction
+// binding every column of primaryKeys exactly once with a literal/parameter
+// equality predicate (no extra conjuncts, subqueries, or path comparisons).
+func isCompositePKEqPredicate(where *sqlast.Expr, primaryKeys []string) bool {
+	const maxCols = 16
+	n := len(primaryKeys)
+	if where == nil || n <= 1 || n > maxCols || containsRuntimeSQLPathComparison(where) {
+		return false
+	}
+	var seen [maxCols]bool
+	var matched int
+	var scratch [128]byte
+	var walk func(*sqlast.Expr) bool
+	walk = func(e *sqlast.Expr) bool {
+		if e == nil {
+			return false
+		}
+		if e.Kind == sqlast.ExprAnd {
+			if len(e.Kids) == 0 {
+				return false
+			}
+			for i := range e.Kids {
+				if !walk(e.Kids[i]) {
+					return false
+				}
+			}
+			return true
+		}
+		if e.Kind != sqlast.ExprCompare || e.Op != sqlast.OpEq ||
+			e.Subquery != nil || e.Path == nil || e.RightPath != nil || e.Agg != sqlast.AggNone {
+			return false
+		}
+		ptr := byteview.String(e.Path.AppendPointer(scratch[:0]))
+		for i, pk := range primaryKeys {
+			if pk == ptr {
+				if seen[i] {
+					return false
+				}
+				seen[i] = true
+				matched++
+				return true
+			}
+		}
+		return false
+	}
+	return walk(where) && matched == n
+}
+
+func isSinglePKEqPredicate(where *sqlast.Expr, primaryKey string) bool {
+	if primaryKey == "" || where == nil || where.Kind != sqlast.ExprCompare ||
+		where.Op != sqlast.OpEq || where.Subquery != nil ||
+		where.Path == nil || where.RightPath != nil {
+		return false
+	}
+	var scratch [128]byte
+	return byteview.String(where.Path.AppendPointer(scratch[:0])) == primaryKey
+}
+
+func (statement *stmt) physicalDependencies() []physicalDependency {
+	if statement == nil {
+		return nil
+	}
+	return statement.dependencies
+}
+
+// serializablePointMutation recognizes target reads whose complete logical
+// dependency is a bounded set of primary keys. INSERT SELECT and every scan,
+// secondary/range predicate, join, or subquery remain relation-coarse.
+func (t *tx) serializablePointMutation(
+	statement *query.DMLStatement,
+	prepared *stmt,
+) bool {
+	if statement == nil {
+		return false
+	}
+	state := t.tables.get(statement.Table())
+	if state == nil {
+		return false
+	}
+	if prepared != nil {
+		if !prepared.serialMutationSafe {
+			return false
+		}
+		switch statement.Kind() {
+		case query.DMLInsert:
+			return true
+		case query.DMLUpdate, query.DMLDelete:
+			return prepared.pointCandidate &&
+				prepared.pointPath == state.rowKeyPath()
+		default:
+			return false
+		}
+	}
+	tree := statement.Tree()
+	if tree == nil {
+		return false
+	}
+	if !serializableDirectMutationShape(tree) {
+		return false
+	}
+	switch statement.Kind() {
+	case query.DMLInsert:
+		return true
+	case query.DMLUpdate:
+		return isPrimaryPredicate(tree.Update.Filter.Where, state.rowKeyPath())
+	case query.DMLDelete:
+		return isPrimaryPredicate(tree.Delete.Filter.Where, state.rowKeyPath())
+	default:
+		return false
+	}
+}
+
+func serializableDirectMutationShape(statement *sqlast.Statement) bool {
+	if statement == nil {
+		return false
+	}
+	switch statement.Kind {
+	case sqlast.KindInsert:
+		return statement.Insert != nil && statement.Insert.Source == nil &&
+			(statement.Insert.Returning == nil || serializableDirectRelationSelect(
+				statement.Insert.Returning, statement.Insert.Table,
+			))
+	case sqlast.KindUpdate:
+		return statement.Update != nil && statement.Update.Filter != nil &&
+			serializableDirectRelationSelect(
+				statement.Update.Filter, statement.Update.Table,
+			) && (statement.Update.Returning == nil ||
+			serializableDirectRelationSelect(
+				statement.Update.Returning, statement.Update.Table,
+			))
+	case sqlast.KindDelete:
+		return statement.Delete != nil && statement.Delete.Filter != nil &&
+			serializableDirectRelationSelect(
+				statement.Delete.Filter, statement.Delete.Table,
+			) && (statement.Delete.Returning == nil ||
+			serializableDirectRelationSelect(
+				statement.Delete.Returning, statement.Delete.Table,
+			))
+	default:
+		return false
+	}
+}
+
+func (s *txTable) ensureMaterializedSnapshot() error {
+	if !s.livePointCut || s.snapshot != nil || s.incarnation == nil || s.incarnation.collection == nil {
+		return nil
+	}
+	snap := s.takeIdleSnapshot()
+	if err := s.incarnation.collection.SnapshotInto(snap); err != nil {
+		s.idleSnapshot = snap
+		return err
+	}
+	s.snapshot = snap
+	s.livePointCut = false
+	return nil
+}
+
+func (s *txTable) takeIdleSnapshot() *durable.Snapshot {
+	if snap := s.idleSnapshot; snap != nil {
+		s.idleSnapshot = nil
+		return snap
+	}
+	return new(durable.Snapshot)
+}
+
+func (t *tx) querySource(tableName string) (query.Source, error) {
+	if t.done {
+		return query.Source{}, errors.New("vibedb: transaction is finished")
+	}
+	state, ok := t.tables.find(tableName)
+	if !ok {
+		return query.Source{}, fmt.Errorf(
+			"%w: %q was not present when the transaction began",
+			ErrTableNotFound, tableName)
+	}
+	if err := state.ensureMaterializedSnapshot(); err != nil {
+		return query.Source{}, err
+	}
+	if err := t.spillFailure(); err != nil {
+		return query.Source{}, err
+	}
+	if state.copySlab != nil {
+		if err := state.materializeCopyBulkSlab(); err != nil {
+			return query.Source{}, err
+		}
+	}
+	if state.snapshot != nil && !state.truncated {
+		if state.readCut != nil && !state.readCut.FullOwnership() {
+			if state.writes.count() == 0 {
+				return query.FromFileFiltered(state.snapshot, &state.filterSource), nil
+			}
+			if err := materializeFilteredOverlayInto(&state.emptyDocs, state, primaryRangeBinding{}); err != nil {
+				return query.Source{}, err
+			}
+			return query.FromSegment(&state.emptyDocs), nil
+		}
+		if state.incarnation.isColumnar() {
+			if state.writes.count() == 0 {
+				return query.FromFileColumnar(state.snapshot, state.incarnation.columnarSchema), nil
+			}
+			if err := materializeColumnarOverlayInto(&state.emptyDocs, state); err != nil {
+				return query.Source{}, err
+			}
+			return query.FromSegment(&state.emptyDocs), nil
+		}
+		if state.writes.count() == 0 {
+			return query.FromFile(state.snapshot), nil
+		}
+		return query.FromFileOverlay(state.snapshot, &state.overlaySource), nil
+	}
+	if state.pointBacked {
+		// A point session has no durable snapshot. Preserve its exact source for
+		// callers that use QueryInto directly; QueryCandidateKeysInto reaches the
+		// same document through appendRaw and therefore retains identical
+		// predicate, projection, aggregate, order, and limit semantics.
+		state.emptyDocs.Reset()
+		if state.pointFound {
+			if _, err := state.emptyDocs.Append(state.pointDocument); err != nil {
+				return query.Source{}, err
+			}
+		}
+		return query.FromSegment(&state.emptyDocs), nil
+	}
+
+	// A table without a durable file was empty at the selected isolation cut.
+	// Its transaction view therefore consists only of the bounded pending set.
+	// Refill one retained Segment rather than allocate a heap Table on
+	// every read.
+	state.emptyDocs.Reset()
+	for wi := range state.writes.count() {
+		_, mutation := state.writes.at(wi)
+		if mutation.remove {
+			continue
+		}
+		if _, err := state.emptyDocs.Append(mutation.document()); err != nil {
+			return query.Source{}, err
+		}
+	}
+	return query.FromSegment(&state.emptyDocs), nil
+}
+
+// Lookup, RangePresent, and LenDelta implement query.FileOverlay
+// directly over the transaction's bounded pending map. Documents remain stable
+// for the execution: the connection refuses another statement while rows are
+// open.
+func (s *txTable) Lookup(key []byte) (value []byte, present, shadowed bool) {
+	if s.copySlab != nil {
+		_ = s.materializeCopyBulkSlab()
+	}
+	mutation, ok := s.writes.get(string(key))
+	if !ok {
+		return nil, false, false
+	}
+	if mutation.remove {
+		return nil, false, true
+	}
+	return mutation.document(), true, true
+}
+
+func (s *txTable) RangeInserts(visit func(value []byte) error) error {
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return err
+		}
+	}
+	for wi := range s.writes.count() {
+		_, mutation := s.writes.at(wi)
+		if mutation.existed || mutation.remove {
+			continue
+		}
+		if err := visit(mutation.document()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *txTable) RangePresent(visit func(key, value []byte) error) error {
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return err
+		}
+	}
+	for wi := range s.writes.count() {
+		key, mutation := s.writes.at(wi)
+		if mutation.remove {
+			continue
+		}
+		if err := visit(byteview.Bytes(key), mutation.document()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *txTable) LenDelta() int64 {
+	if s.copySlab != nil {
+		return s.writes.lenDelta() + int64(s.copySlab.rows)
+	}
+	return s.writes.lenDelta()
+}
+
+// appendRaw appends the transaction-visible document for key into dst.
+func (s *txTable) appendRaw(dst []byte, key string) ([]byte, bool, error) {
+	if !s.Keep(byteview.Bytes(key)) {
+		return dst, false, nil
+	}
+	if s.pointBacked {
+		if !s.pointFound || key != s.pointKey {
+			return dst, false, nil
+		}
+		return append(dst, s.pointDocument...), true, nil
+	}
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return dst, false, err
+		}
+	}
+	if mutation, ok := s.writes.get(key); ok {
+		if mutation.remove {
+			return dst, false, nil
+		}
+		return append(dst, mutation.document()...), true, nil
+	}
+	if s.truncated {
+		return dst, false, nil
+	}
+	if s.livePointCut {
+		return s.incarnation.collection.AppendDocument(dst, byteview.Bytes(key))
+	}
+	if s.snapshot == nil {
+		return dst, false, nil
+	}
+	if s.incarnation.isColumnar() {
+		return getColumnarRowJSONFromSnapshot(dst, s.snapshot, byteview.Bytes(key))
+	}
+	return s.snapshot.AppendDocument(dst, byteview.Bytes(key))
+}
+
+func (s *txTable) contains(key string) (bool, error) {
+	if s.pointBacked {
+		return s.pointFound && key == s.pointKey, nil
+	}
+	if s.copySlab != nil {
+		if err := s.materializeCopyBulkSlab(); err != nil {
+			return false, err
+		}
+	}
+	if mutation, ok := s.writes.get(key); ok {
+		return !mutation.remove, nil
+	}
+	if s.truncated {
+		return false, nil
+	}
+	if s.livePointCut {
+		return s.incarnation.collection.ContainsKey(byteview.Bytes(key))
+	}
+	if s.snapshot == nil {
+		return false, nil
+	}
+	if s.incarnation.isColumnar() {
+		return hasColumnarKeyInSnapshot(s.snapshot, byteview.Bytes(key))
+	}
+	return s.snapshot.ContainsKey(byteview.Bytes(key))
+}

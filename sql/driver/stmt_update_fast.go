@@ -80,8 +80,7 @@ func (c *fastIntUpdateCacheState) store(entry fastIntUpdateColEntry) {
 	c.mu.Unlock()
 }
 
-func validateFastIntUpdateStmt(
-	p *Prepared,
+func (p *Prepared) validateFastIntUpdate(
 	ctx context.Context,
 	paramCount int,
 ) (*sqlast.UpdateStmt, *sqlast.UpdateAssignment, *conn, *database, bool) {
@@ -130,7 +129,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	params [2]int64,
 	paramCount int,
 ) (affected int64, handled bool, err error) {
-	upd, assign, c, db, ok := validateFastIntUpdateStmt(p, ctx, paramCount)
+	upd, assign, c, db, ok := p.validateFastIntUpdate(ctx, paramCount)
 	if !ok {
 		return 0, false, nil
 	}
@@ -142,7 +141,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			db.mu.RUnlock()
 			return 0, false, nil
 		}
-		tbl := db.tables[tableName]
+		tbl := db.tables.get(tableName)
 		if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
 			db.mu.RUnlock()
 			return 0, false, nil
@@ -201,7 +200,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			before := tbl.collection.LatestGeneration()
 			h, updated, derr = tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
 			drainNow := h && ((updated && derr == nil) || (derr != nil && collectionMutationPublished(tbl.collection, before, derr))) &&
-				!tbl.conflicts.recordWriteNoActiveAtomic() && enqueuePendingConflict(db, tbl, pkKey, nil, 0)
+				!tbl.conflicts.recordWriteNoActiveAtomic() && db.enqueuePendingConflict(tbl, pkKey, nil, 0)
 			ack := tbl.releaseTable()
 			db.mu.RUnlock()
 			if drainNow {
@@ -254,7 +253,7 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		outAffected[0], handled, outErrs[0] = p.ExecDirectPGv3Int64(ctx, params[0], paramCount)
 		return handled
 	}
-	upd, assign, _, db, ok := validateFastIntUpdateStmt(p, ctx, paramCount)
+	upd, assign, _, db, ok := p.validateFastIntUpdate(ctx, paramCount)
 	if !ok {
 		return false
 	}
@@ -283,7 +282,7 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		db.mu.RUnlock()
 		return false
 	}
-	tbl := db.tables[tableName]
+	tbl := db.tables.get(tableName)
 	if tbl == nil || tbl.collection == nil || tbl.meta == nil || tbl.isColumnar() {
 		db.mu.RUnlock()
 		return false
@@ -341,7 +340,7 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		}
 		anyHandled = true
 		if ops[i].Updated && ops[i].Err == nil && !tbl.conflicts.recordWriteNoActiveAtomic() &&
-			enqueuePendingConflict(db, tbl, ops[i].Key, nil, 0) {
+			db.enqueuePendingConflict(tbl, ops[i].Key, nil, 0) {
 			drainNow = true
 		}
 	}

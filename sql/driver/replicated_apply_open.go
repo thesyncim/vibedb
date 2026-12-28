@@ -273,7 +273,7 @@ func (d *Database) openReplicatedApplyMachine(
 		}
 	}
 
-	t := core.tables[expected.UserTable]
+	t := core.tables.get(expected.UserTable)
 	if t == nil || t.collection == nil {
 		return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
 			"%w: replicated user table is unavailable", ErrReplicatedApplyMismatch,
@@ -285,7 +285,7 @@ func (d *Database) openReplicatedApplyMachine(
 	if core.catalog.ReplicatedApply == nil {
 		for ordinal := 0; ordinal < int(expected.RelationCount); ordinal++ {
 			relation := expected.Relations[ordinal]
-			table := core.tables[relation.Table]
+			table := core.tables.get(relation.Table)
 			if table == nil || table.collection == nil || table.collection.Len() != bootstrapRows {
 				return nil, ReplicatedApplyIdentity{}, fmt.Errorf(
 					"%w: first activation requires empty relation %q",
@@ -384,7 +384,7 @@ func (d *Database) openReplicatedApplyMachine(
 // resolved while applying a command: Open canonicalizes these definitions,
 // authenticates them in the schema-generation contract, and binds them to the
 // already-open table handle.
-func replicatedApplyLocalIndexes(t *table) []store.IndexDefinition {
+func (t *table) replicatedApplyLocalIndexes() []store.IndexDefinition {
 	if t == nil || t.meta == nil || t.meta.Columnar || len(t.meta.Indexes) == 0 {
 		return nil
 	}
@@ -410,17 +410,17 @@ func replicatedApplyRelations(
 	database *database,
 	claim *ReplicatedApply,
 ) ([]replicatedstate.RelationTable, error) {
-	baseTable := database.tables[base.UserTable]
+	baseTable := database.tables.get(base.UserTable)
 	if baseTable == nil || baseTable.collection == nil {
 		return nil, ErrReplicatedApplyMismatch
 	}
-	result, err := replicatedRelationSchemas(base, apply, replicatedApplyLocalIndexes(baseTable))
+	result, err := replicatedRelationSchemas(base, apply, baseTable.replicatedApplyLocalIndexes())
 	if err != nil {
 		return nil, err
 	}
 	for ordinal := range result {
 		relation := base.Relations[ordinal]
-		table := database.tables[relation.Table]
+		table := database.tables.get(relation.Table)
 		if table == nil || table.collection == nil {
 			return nil, fmt.Errorf(
 				"%w: relation %q is unavailable", ErrReplicatedApplyMismatch, relation.Table,
@@ -475,7 +475,7 @@ func replicatedApplyCheckpointMembers(
 	})
 	for ordinal := range base.Relations {
 		relation := base.Relations[ordinal]
-		table := database.tables[relation.Table]
+		table := database.tables.get(relation.Table)
 		if table == nil || table.collection == nil {
 			return nil, fmt.Errorf(
 				"%w: relation %q is unavailable", ErrReplicatedApplyMismatch, relation.Table,

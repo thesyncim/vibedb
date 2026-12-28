@@ -2,7 +2,6 @@ package driver
 
 import (
 	"fmt"
-	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -71,19 +70,19 @@ const maxClusterPrimaryKeyColumns = 4
 const maxCatalogBytes = 16 << 20
 
 type catalogFile struct {
-	Version              int                           `json:"version"`
-	FormatVersion        string                        `json:"format_version,omitempty"`
-	Tables               map[string]*tableMeta         `json:"tables"`
-	Views                map[string]*viewMeta          `json:"views,omitempty"`
-	PropertyGraphs       map[string]*propertyGraphMeta `json:"property_graphs,omitempty"`
-	Sequences            map[string]*sequenceMeta      `json:"sequences,omitempty"`
-	Roles                map[string]*roleMeta          `json:"roles,omitempty"`
-	Grants               map[string]map[string]uint8   `json:"grants,omitempty"`
-	ShardStore           *ShardStoreIdentity           `json:"shard_store,omitempty"`
-	ShardStoreFence      *ShardStoreFence              `json:"shard_store_fence,omitempty"`
-	ReplicatedShardStore *ReplicatedShardStoreIdentity `json:"replicated_shard_store,omitempty"`
-	ReplicatedChildApply *replicatedApplyMeta          `json:"replicated_child_apply,omitempty"`
-	ReplicatedApply      *replicatedApplyMeta          `json:"replicated_apply,omitempty"`
+	Version              int                            `json:"version"`
+	FormatVersion        string                         `json:"format_version,omitempty"`
+	Tables               *nameTable[*tableMeta]         `json:"tables"`
+	Views                *nameTable[*viewMeta]          `json:"views,omitempty"`
+	PropertyGraphs       *nameTable[*propertyGraphMeta] `json:"property_graphs,omitempty"`
+	Sequences            *nameTable[*sequenceMeta]      `json:"sequences,omitempty"`
+	Roles                *nameTable[*roleMeta]          `json:"roles,omitempty"`
+	Grants               *nameTable[*nameTable[uint8]]  `json:"grants,omitempty"`
+	ShardStore           *ShardStoreIdentity            `json:"shard_store,omitempty"`
+	ShardStoreFence      *ShardStoreFence               `json:"shard_store_fence,omitempty"`
+	ReplicatedShardStore *ReplicatedShardStoreIdentity  `json:"replicated_shard_store,omitempty"`
+	ReplicatedChildApply *replicatedApplyMeta           `json:"replicated_child_apply,omitempty"`
+	ReplicatedApply      *replicatedApplyMeta           `json:"replicated_apply,omitempty"`
 	// Settings holds ALTER SYSTEM and ALTER ROLE ... SET defaults.
 	Settings settings.Catalog `json:"settings,omitzero"`
 }
@@ -92,48 +91,17 @@ type catalogFile struct {
 // validate the required tables member before filling in missing maps.
 func (c *catalogFile) ensureObjectMaps() {
 	if c.Tables == nil {
-		c.Tables = make(map[string]*tableMeta)
+		c.Tables = newNameTable[*tableMeta](0)
 	}
 	if c.Views == nil {
-		c.Views = make(map[string]*viewMeta)
+		c.Views = newNameTable[*viewMeta](0)
 	}
 	if c.PropertyGraphs == nil {
-		c.PropertyGraphs = make(map[string]*propertyGraphMeta)
+		c.PropertyGraphs = newNameTable[*propertyGraphMeta](0)
 	}
 	if c.Sequences == nil {
-		c.Sequences = make(map[string]*sequenceMeta)
+		c.Sequences = newNameTable[*sequenceMeta](0)
 	}
-}
-
-// Temporary and transactional savepoints store metadata as flat entries.
-// Only temporary catalogs can reuse a map during restore. Transaction views
-// may still refer to the immutable layout epoch.
-type namedMetaEntry[V any] struct {
-	name string
-	val  V
-}
-
-func snapshotNamedMeta[V any](src map[string]V) []namedMetaEntry[V] {
-	if len(src) == 0 {
-		return nil
-	}
-	out := make([]namedMetaEntry[V], 0, len(src))
-	for k, v := range src {
-		out = append(out, namedMetaEntry[V]{name: k, val: v})
-	}
-	return out
-}
-
-func restoreNamedMeta[V any](dst map[string]V, src []namedMetaEntry[V], makeIfEmpty bool) map[string]V {
-	if dst != nil {
-		clear(dst)
-	} else if len(src) != 0 || makeIfEmpty {
-		dst = make(map[string]V, len(src))
-	}
-	for _, entry := range src {
-		dst[entry.name] = entry.val
-	}
-	return dst
 }
 
 // propertyGraphMeta is the durable catalog definition of one persistent
@@ -226,7 +194,7 @@ func (m *tableMeta) refreshCaps() TableCaps {
 	if m == nil {
 		return tableCapInitialized
 	}
-	c := computeTableCaps(m)
+	c := m.computeCaps()
 	m.caps.Store(uint64(c))
 	return c
 }
@@ -464,8 +432,8 @@ type catalogLayoutEpoch struct {
 	version          uint64
 	tableIdx         bytemap.Table[uint32]
 	tables           []transactionTableLayout
-	views            map[string]*viewMeta
-	propertyGraphs   map[string]*propertyGraphMeta
+	views            *nameTable[*viewMeta]
+	propertyGraphs   *nameTable[*propertyGraphMeta]
 	compiledGraphIdx bytemap.Table[uint32]
 	compiledGraphs   []compiledPersistentGraph
 }
@@ -493,37 +461,30 @@ func (e *catalogLayoutEpoch) compiledPropertyGraph(name string) *compiledPersist
 }
 
 func newCatalogLayoutEpoch(
-	tables map[string]*table,
-	views map[string]*viewMeta,
+	tables *nameTable[*table],
+	views *nameTable[*viewMeta],
 ) *catalogLayoutEpoch {
 	return newCatalogLayoutEpochWithGraphs(tables, views, nil, nil)
 }
 
 func newCatalogLayoutEpochWithGraphs(
-	tables map[string]*table,
-	views map[string]*viewMeta,
-	propertyGraphs map[string]*propertyGraphMeta,
-	liveGraphs map[string]*propertyGraph,
+	tables *nameTable[*table],
+	views *nameTable[*viewMeta],
+	propertyGraphs *nameTable[*propertyGraphMeta],
+	liveGraphs *nameTable[*propertyGraph],
 ) *catalogLayoutEpoch {
 	epoch := &catalogLayoutEpoch{
 		identity: new(catalogLayoutIdentity),
 		version:  nextCatalogLayoutEpochVersion.Add(1),
 	}
-	if len(tables) != 0 {
-		var stackNames [8]string
-		names := stackNames[:0]
-		if len(tables) > len(stackNames) {
-			names = make([]string, 0, len(tables))
-		}
-		for name := range tables {
-			names = append(names, name)
-		}
-		slices.Sort(names)
+	if tables.len() != 0 {
+		var stackNames [linearNameLimit]string
+		names := tables.sortedNames(stackNames[:0])
 		epoch.tableIdx.Reserve(len(names))
 		epoch.tables = make([]transactionTableLayout, 0, len(names))
 		for _, name := range names {
-			table := tables[name]
-			limits, err := tableMutationLimits(table)
+			table := tables.get(name)
+			limits, err := table.mutationLimits()
 			if len(table.meta.Triggers) > 0 && len(table.meta.ForeignKeys) > 0 {
 				epoch.addCascadeParents(tables, table)
 			}
@@ -536,7 +497,7 @@ func newCatalogLayoutEpochWithGraphs(
 				primary:        table.primary,
 				schema:         table.schema,
 				uniqueIndexes:  cloneUniqueIndexMeta(table.meta.Indexes),
-				limits:         stagedTransactionLimits(table, limits),
+				limits:         table.stagedTransactionLimits(limits),
 				batchDocuments: limits.MaxBatchDocuments,
 				batchBytes:     limits.MaxBatchBytes,
 				limitsErr:      err,
@@ -546,24 +507,24 @@ func newCatalogLayoutEpochWithGraphs(
 			epoch.tableIdx.PutString(name, idx)
 		}
 	}
-	if len(views) != 0 {
-		epoch.views = maps.Clone(views)
+	if views.len() != 0 {
+		epoch.views = views.clone()
 	}
-	if len(propertyGraphs) != 0 {
-		epoch.propertyGraphs = maps.Clone(propertyGraphs)
-		for name, meta := range propertyGraphs {
-			p := liveGraphs[name]
+	if propertyGraphs.len() != 0 {
+		epoch.propertyGraphs = propertyGraphs.clone()
+		for name, meta := range propertyGraphs.all {
+			p := liveGraphs.get(name)
 			if p == nil {
 				continue
 			}
-			v, e := tables[p.Vertices], tables[p.Edges]
+			v, e := tables.get(p.Vertices), tables.get(p.Edges)
 			if v == nil || e == nil || v.isColumnar() || e.isColumnar() {
 				continue
 			}
 			if indexes, err := p.check(v.meta, e.meta); err == nil && indexes.source != "" {
 				if len(epoch.compiledGraphs) == 0 {
-					epoch.compiledGraphIdx.Reserve(len(propertyGraphs))
-					epoch.compiledGraphs = make([]compiledPersistentGraph, 0, len(propertyGraphs))
+					epoch.compiledGraphIdx.Reserve(propertyGraphs.len())
+					epoch.compiledGraphs = make([]compiledPersistentGraph, 0, propertyGraphs.len())
 				}
 				idx := uint32(len(epoch.compiledGraphs))
 				epoch.compiledGraphs = append(epoch.compiledGraphs, compiledPersistentGraph{
@@ -610,7 +571,7 @@ type retiredTable struct {
 }
 
 type database struct {
-	triggerFunctions map[string]string
+	triggerFunctions *nameTable[string]
 	procedures       procedureCatalog
 	jobs             dbjob.Registry
 	catalogCommitBuf []byte
@@ -624,8 +585,8 @@ type database struct {
 	adoptTable       func(*durable.Table) error
 	detachTable      func(*durable.Table) error
 	catalog          catalogFile
-	tables           map[string]*table
-	propertyGraphs   map[string]*propertyGraph
+	tables           *nameTable[*table]
+	propertyGraphs   *nameTable[*propertyGraph]
 	seqMu            sync.RWMutex
 	seqSnap          atomic.Pointer[sequenceSnapshot]
 	seqPersistMu     sync.Mutex
@@ -751,7 +712,7 @@ func (d *database) nextTableSchemaRevLocked() uint64 {
 }
 
 func (d *database) advanceLayoutEpochLocked() {
-	for _, t := range d.tables {
+	for _, t := range d.tables.all {
 		if t != nil && t.meta != nil {
 			t.meta.invalidateCompiledConstraints()
 			t.meta.refreshCaps()

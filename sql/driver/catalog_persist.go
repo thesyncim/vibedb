@@ -419,7 +419,7 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 	if d.catalog.ReplicatedShardStore != nil {
 		return nil, ErrDirectWriteFenced
 	}
-	t, ok := d.tables[name]
+	t, ok := d.tables.find(name)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
@@ -444,18 +444,18 @@ func (d *database) materializeLocked(name string, documents []seedDocument) (*ta
 		return nil, err
 	}
 	tmpPath := file.Name()
-	options := durableOptions(t)
+	options := t.durableOptions()
 	collection, err := durable.Create(file, options)
 	if err == nil {
 		if !t.isColumnar() && !t.meta.isMaterializedView() && !t.meta.isUnpopulatedMatView() {
-			if s, ok := compileSQLTypedTupleSchema(t.meta); ok {
+			if s, ok := t.meta.compileSQLTypedTupleSchema(); ok {
 				collection.SetTypedTupleSchema(s)
 			}
 		}
 		switch {
 		case len(documents) == 0:
 		case t.isColumnar():
-			err = putColumnarSeeds(t, collection, documents)
+			err = t.putColumnarSeeds(collection, documents)
 		default:
 			err = putSeedsAtomic(collection, documents)
 		}
@@ -475,7 +475,7 @@ func (d *database) materializeColumnarBatchesLocked(
 	keys [][]byte,
 	batches []*columnbatch.Batch,
 ) (*table, error) {
-	t := d.tables[name]
+	t := d.tables.get(name)
 	if t == nil || t.collection != nil || !t.isColumnar() {
 		return t, nil
 	}
@@ -493,7 +493,7 @@ func (d *database) materializeColumnarBatchesLocked(
 		return nil, err
 	}
 	tmpPath := file.Name()
-	options := durableOptions(t)
+	options := t.durableOptions()
 	collection, err := durable.Create(file, options)
 	if err == nil && len(keys) > 0 {
 		err = collection.PutColumnarBatches(keys, batches)
@@ -513,7 +513,7 @@ func (d *database) publishMaterializedTableLocked(
 	collection *durable.Table,
 ) (*table, error) {
 	file, collection, err := d.publishTableStorageLocked(
-		tmpPath, path, file, collection, durableOptions(t),
+		tmpPath, path, file, collection, t.durableOptions(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: publish first SQL table: %w", err)
@@ -523,7 +523,7 @@ func (d *database) publishMaterializedTableLocked(
 			d.discardUnpublishedStorageLocked(collection, file, path))
 	}
 	t.file, t.collection = file, collection
-	attachSQLTypedTupleSchema(t)
+	t.attachSQLTypedTupleSchema()
 	t.meta.Materialized = true
 	d.catalogWritePending = true
 	// First materialization changes the readable physical layout while retaining
@@ -665,7 +665,7 @@ func (d *database) closeWithPolicy(terminal bool) error {
 			retryable = true
 		}
 	}
-	for _, t := range d.tables {
+	for _, t := range d.tables.all {
 		if t.collection != nil {
 			closeErr, completed := d.collectionCloseState(t.collection)
 			result = errors.Join(result, closeErr)
@@ -712,7 +712,7 @@ func (d *database) closeWithPolicy(terminal bool) error {
 		result = errors.Join(result, d.distributedTxnFile.Close())
 		d.distributedTxnFile = nil
 	}
-	for _, t := range d.tables {
+	for _, t := range d.tables.all {
 		if t.file != nil {
 			result = errors.Join(result, t.file.Close())
 			t.file = nil

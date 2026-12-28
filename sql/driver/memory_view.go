@@ -54,7 +54,7 @@ func (s *stmt) validateMemoryViews(ctx context.Context) error {
 		return err
 	}
 	views := s.conn.temps.views
-	if len(views) == 0 || s.tree.Kind == sqlast.KindSelect {
+	if views.len() == 0 || s.tree.Kind == sqlast.KindSelect {
 		return nil
 	}
 	if err := wrongViewTableTarget(s.tree, views); err != nil {
@@ -64,7 +64,7 @@ func (s *stmt) validateMemoryViews(ctx context.Context) error {
 }
 
 func (tc *tempCatalog) checkMatViewDependents(name string, view bool) error {
-	for _, tbl := range tc.tables {
+	for _, tbl := range tc.tables.all {
 		if def := tbl.materialization; def != nil && ((view && slices.Contains(def.ViewDependencies, name)) || (!view && slices.Contains(def.TableDependencies, name))) {
 			return fmt.Errorf("%w: %q is required by materialized view %q", ErrDependentObjects, name, tbl.name)
 		}
@@ -88,11 +88,11 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		return nil, c.analyzeMemoryTarget(ddl.analyze)
 	}
 	if refresh := ddl.refresh; refresh != nil {
-		tbl := tc.tables[refresh.Name]
-		if tc.views[refresh.Name] != nil {
+		tbl := tc.tables.get(refresh.Name)
+		if tc.views.get(refresh.Name) != nil {
 			return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "view")
 		}
-		if tc.propertyGraphs[refresh.Name] != nil {
+		if tc.propertyGraphs.get(refresh.Name) != nil {
 			return nil, wrongPropertyGraphObjectType("REFRESH MATERIALIZED VIEW", refresh.Name, refresh.Pos)
 		}
 		if tbl == nil {
@@ -105,11 +105,11 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 	}
 	if drop := ddl.drop; drop != nil {
 		if drop.Materialized {
-			tbl := tc.tables[drop.Name]
-			if tc.views[drop.Name] != nil {
+			tbl := tc.tables.get(drop.Name)
+			if tc.views.get(drop.Name) != nil {
 				return nil, wrongDropMaterializedViewObjectType(drop.Name, drop.Pos, "view")
 			}
-			if tc.propertyGraphs[drop.Name] != nil {
+			if tc.propertyGraphs.get(drop.Name) != nil {
 				return nil, wrongPropertyGraphObjectType("DROP MATERIALIZED VIEW", drop.Name, drop.Pos)
 			}
 			if tbl == nil {
@@ -124,17 +124,17 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 			if err := tc.checkViewDependents(drop.Name, false); err != nil {
 				return nil, err
 			}
-			delete(tc.tables, drop.Name)
+			tc.tables.remove(drop.Name)
 			tc.epoch++
 			return result{}, nil
 		}
-		if tbl := tc.tables[drop.Name]; tbl != nil {
+		if tbl := tc.tables.get(drop.Name); tbl != nil {
 			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl.asTableWrapper())
 		}
-		if tc.propertyGraphs[drop.Name] != nil {
+		if tc.propertyGraphs.get(drop.Name) != nil {
 			return nil, wrongDropViewPropertyGraphObjectType(drop.Name, drop.Pos)
 		}
-		if tc.views[drop.Name] == nil {
+		if tc.views.get(drop.Name) == nil {
 			if drop.IfExists {
 				return result{}, nil
 			}
@@ -143,7 +143,7 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		if err := tc.checkViewDependents(drop.Name, true); err != nil {
 			return nil, err
 		}
-		delete(tc.views, drop.Name)
+		tc.views.remove(drop.Name)
 		tc.epoch++
 		return result{}, nil
 	}
@@ -153,25 +153,25 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 	if err := validateCatalogTableName(name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW: %w", err)
 	}
-	if def.Materialized && (tc.tables[name] != nil || tc.views[name] != nil || tc.sequences[name] != nil || tc.propertyGraphs[name] != nil) {
-		if tbl := tc.tables[name]; tbl != nil && tbl.materialization != nil && def.IfNotExists {
+	if def.Materialized && (tc.tables.get(name) != nil || tc.views.get(name) != nil || tc.sequences.get(name) != nil || tc.propertyGraphs.get(name) != nil) {
+		if tbl := tc.tables.get(name); tbl != nil && tbl.materialization != nil && def.IfNotExists {
 			return result{}, nil
 		}
 		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
 	}
-	if tbl := tc.tables[name]; tbl != nil && def.OrReplace {
+	if tbl := tc.tables.get(name); tbl != nil && def.OrReplace {
 		return nil, wrongCreateOrReplaceViewObjectType(name, def.Pos, tbl.asTableWrapper())
 	}
-	if def.OrReplace && tc.propertyGraphs[name] != nil {
+	if def.OrReplace && tc.propertyGraphs.get(name) != nil {
 		return nil, wrongPropertyGraphObjectType("CREATE OR REPLACE VIEW", name, def.Pos)
 	}
-	if tc.tables[name] != nil || tc.sequences[name] != nil || tc.propertyGraphs[name] != nil {
-		if tc.propertyGraphs[name] != nil {
+	if tc.tables.get(name) != nil || tc.sequences.get(name) != nil || tc.propertyGraphs.get(name) != nil {
+		if tc.propertyGraphs.get(name) != nil {
 			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
 		}
 		return nil, fmt.Errorf("%w: relation %q already exists", ErrViewExists, name)
 	}
-	oldMeta, replacing := tc.views[name]
+	oldMeta, replacing := tc.views.find(name)
 	if replacing && !def.OrReplace {
 		if def.IfNotExists {
 			return result{}, nil
@@ -179,7 +179,7 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
 	}
 	if !replacing {
-		if err := checkCatalogViewCount(len(tc.views) + 1); err != nil {
+		if err := checkCatalogViewCount(tc.views.len() + 1); err != nil {
 			return nil, err
 		}
 	}
@@ -189,14 +189,14 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 		return nil, err
 	}
 	for _, dep := range meta.TableDependencies {
-		if tc.tables[dep].onCommit == sqlast.OnCommitDrop {
+		if tc.tables.get(dep).onCommit == sqlast.OnCommitDrop {
 			return nil, fmt.Errorf("%w: table %q will be dropped on commit", ErrDependentObjects, dep)
 		}
 	}
 	if def.Materialized {
 		return c.publishMemoryMaterialization(ctx, ddl, name, meta, def.WithNoData, nil)
 	}
-	var dependents []namedViewMeta
+	var dependents []namedMetaEntry[*viewMeta]
 	if replacing {
 		dependents, err = revalidateShadowDependentViews(ctx, c.exec.Options.Cancel, name, meta, tc.views, tc.tables)
 		if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
@@ -209,11 +209,11 @@ func (c *conn) execMemoryView(ctx context.Context, ddl *preparedViewDDL) (driver
 	// Immutable metadata pointers double as prepared-statement generations.
 	// Publish only after every dependent definition validated successfully.
 	if tc.views == nil {
-		tc.views = make(map[string]*viewMeta)
+		tc.views = newNameTable[*viewMeta](0)
 	}
-	tc.views[strings.Clone(name)] = meta
+	tc.views.set(strings.Clone(name), meta)
 	for _, dep := range dependents {
-		tc.views[dep.name] = dep.meta
+		tc.views.set(dep.name, dep.val)
 	}
 	tc.epoch++
 	return result{}, nil
@@ -259,7 +259,7 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	next.rows.rewind(count)
 	meta := next.meta
 	if len(meta.Indexes) > 0 {
-		if err := validateTempUniqueIndexOverDocs(next, meta.Indexes, &next.rows); err != nil {
+		if err := next.validateUniqueIndexOverDocs(meta.Indexes, &next.rows); err != nil {
 			return nil, err
 		}
 	}
@@ -281,7 +281,7 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	if slices.ContainsFunc(c.temps.readSet, func(t query.NamedSnapshot) bool { return t.Name == name }) {
 		c.temps.readSet = nil
 	}
-	c.temps.tables[name] = next
+	c.temps.tables.set(name, next)
 	// A refresh changes rows only. CREATE, DROP and transaction restore
 	// change the schema epoch and force a fresh plan on the next execution.
 	if old == nil {
@@ -289,7 +289,7 @@ func (c *conn) publishMemoryMaterialization(ctx context.Context, ddl *preparedVi
 	}
 	// Transaction snapshots share immutable document bytes. Recycle a
 	// displaced table only outside transactions and within a small budget.
-	if old != nil && !c.temps.inTx && reusableRefreshTable(old) {
+	if old != nil && !c.temps.inTx && old.reusableRefreshTable() {
 		old.rows.heap = nil
 		work.spare = old
 	}
@@ -309,7 +309,7 @@ type memoryRefresh struct {
 	key   []byte
 }
 
-func reusableRefreshTable(t *tempTable) bool {
+func (t *tempTable) reusableRefreshTable() bool {
 	if cap(t.rows.order) > 4096 {
 		return false
 	}
@@ -361,7 +361,7 @@ func (c *conn) analyzeMemoryTarget(analyze *sqlast.AnalyzeStmt) error {
 	if analyze.Table == "" {
 		return nil
 	}
-	if tc.views[analyze.Table] != nil {
+	if tc.views.get(analyze.Table) != nil {
 		return &wrongObjectTypeError{
 			operation: "ANALYZE",
 			name:      analyze.Table,
@@ -371,7 +371,7 @@ func (c *conn) analyzeMemoryTarget(analyze *sqlast.AnalyzeStmt) error {
 			pos:       analyze.Pos,
 		}
 	}
-	tbl := tc.tables[analyze.Table]
+	tbl := tc.tables.get(analyze.Table)
 	if tbl == nil {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, analyze.Table)
 	}

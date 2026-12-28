@@ -76,13 +76,13 @@ func (t *tx) stageCreateTable(
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableExists, definition.Name)
 	}
-	if _, exists := t.views[definition.Name]; exists {
+	if _, exists := t.views.find(definition.Name); exists {
 		if definition.IfNotExists {
 			return result{}, nil
 		}
 		return nil, fmt.Errorf("%w: relation %q is an ordinary view", ErrTableExists, definition.Name)
 	}
-	if _, exists := t.effectivePropertyGraphsLocked()[definition.Name]; exists {
+	if _, exists := t.effectivePropertyGraphsLocked().find(definition.Name); exists {
 		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.Name)
 	}
 	if err := checkCatalogTableCount(t.effectiveTableCountLocked() + 1); err != nil {
@@ -311,10 +311,10 @@ func (t *tx) stageCreateTable(
 	if err := candidate.initColumnarLayout(); err != nil {
 		return nil, err
 	}
-	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
+	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q cannot be represented durably: %w", definition.Name, err)
 	}
-	limits, err := tableMutationLimits(candidate)
+	limits, err := candidate.mutationLimits()
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +338,7 @@ func (t *tx) stageCreateTable(
 		limits:        limits,
 	}
 	state.overlaySource = query.NewFileOverlaySource(state)
-	t.tables[definition.Name] = state
+	t.tables.set(definition.Name, state)
 	t.attachTableToSavepoints(state)
 
 	ddl.unmarkTableDropped(definition.Name)
@@ -372,17 +372,17 @@ func (t *tx) allocateShadowSequenceNameLocked(owner, column string, pending []sh
 			}
 		}
 		_, hasTable := t.effectiveTableLocked(name)
-		return hasTable || t.views[name] != nil || t.effectiveSequenceExistsLocked(name)
+		return hasTable || t.views.get(name) != nil || t.effectiveSequenceExistsLocked(name)
 	})
 }
 
-// visitVisibleTxRows streams each row visible to the transaction.
-func visitVisibleTxRows(state *txTable, visit func(key string, doc []byte) error) error {
+// visitVisibleRows streams each row visible to the transaction.
+func (state *txTable) visitVisibleRows(visit func(key string, doc []byte) error) error {
 	if state == nil {
 		return nil
 	}
 	if state.snapshot != nil && !state.truncated {
-		if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
+		if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
 			ks := string(key)
 			if m, shadowed := state.writes.get(ks); shadowed {
 				if m.remove {
@@ -425,7 +425,7 @@ func (t *tx) stageAlterTable(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	if _, isView := t.views[definition.Table]; isView {
+	if _, isView := t.views.find(definition.Table); isView {
 		return nil, wrongViewTableTarget(statement.Tree(), t.views)
 	}
 	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
@@ -456,7 +456,7 @@ func (t *tx) stageAlterTable(
 	t.recordBaseTableLocked(definition.Table)
 
 	cur := state.incarnation
-	nextTable := cloneShadowTable(cur)
+	nextTable := cur.cloneShadow()
 	nextMeta := nextTable.meta
 	nextSchema := nextTable.schema
 	var rowRewrites []stagedTxMutation
@@ -467,12 +467,12 @@ func (t *tx) stageAlterTable(
 
 	switch definition.Action {
 	case sqlast.AlterAddColumn:
-		schema, noOp, err := compileAddedColumnSchema(nextMeta, definition.Field, definition.IfNotExists)
+		schema, noOp, err := nextMeta.compileAddedColumnSchema(definition.Field, definition.IfNotExists)
 		if err != nil || noOp {
 			return result{}, err
 		}
 		if alt.Column.HasGenerated {
-			if err := validateAddedGeneratedColumn(nextMeta.Schema, alt.Column); err != nil {
+			if err := nextMeta.Schema.validateAddedGeneratedColumn(alt.Column); err != nil {
 				return nil, err
 			}
 		}
@@ -487,7 +487,7 @@ func (t *tx) stageAlterTable(
 		}
 		prevMeta := nextMeta.Schema
 		nextMeta.Schema = schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
+		nextMeta.Schema.preserveFieldMetadata(prevMeta)
 		nextSchema = schema
 		nextTable.schema = schema
 		added.declare(nextMeta)
@@ -512,7 +512,7 @@ func (t *tx) stageAlterTable(
 		// that fails leaves the transaction as it was.
 		run = &rewriteRun{catalog: d.path}
 		defer run.close()
-		if err := visitVisibleTxRows(state, func(key string, document []byte) error {
+		if err := state.visitVisibleRows(func(key string, document []byte) error {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
@@ -556,13 +556,13 @@ func (t *tx) stageAlterTable(
 		if depErr != nil {
 			return nil, depErr
 		}
-		if genCol := columnReferencedByGenerated(nextMeta, definition.Field.Path); genCol != "" {
+		if genCol := nextMeta.columnReferencedByGenerated(definition.Field.Path); genCol != "" {
 			return nil, fmt.Errorf(
 				"%w: cannot drop column %q of table %q because generated column %q depends on it",
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
 			)
 		}
-		schema, noOp, err := compileMutatedColumnSchema(nextMeta, definition.Field.Path, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			return append(fields[:idx], fields[idx+1:]...), nil
 		})
 		if err != nil || noOp {
@@ -570,7 +570,7 @@ func (t *tx) stageAlterTable(
 		}
 		prevMeta := nextMeta.Schema
 		nextMeta.Schema = schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
+		nextMeta.Schema.preserveFieldMetadata(prevMeta)
 		nextSchema = schema
 		nextTable.schema = schema
 		var ok bool
@@ -580,7 +580,7 @@ func (t *tx) stageAlterTable(
 		}
 
 	case sqlast.AlterSetNotNull:
-		schema, noOp, err := compileMutatedColumnSchema(nextMeta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = true
 			fields[idx].Types &^= store.SchemaNull
 			return fields, nil
@@ -589,14 +589,14 @@ func (t *tx) stageAlterTable(
 			return result{}, err
 		}
 		var tape []vibejson.IndexEntry
-		if err := visitVisibleTxRows(state, func(_ string, doc []byte) error {
+		if err := state.visitVisibleRows(func(_ string, doc []byte) error {
 			return validateDocument(schema, doc, state.limits.MaxDocumentBytes, &tape)
 		}); err != nil {
 			return nil, err
 		}
 		prevMeta := nextMeta.Schema
 		nextMeta.Schema = schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
+		nextMeta.Schema.preserveFieldMetadata(prevMeta)
 		nextSchema = schema
 		nextTable.schema = schema
 
@@ -604,7 +604,7 @@ func (t *tx) stageAlterTable(
 		if definition.Field.Path == nextMeta.PrimaryKey {
 			return nil, fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, definition.Field.Path)
 		}
-		schema, noOp, err := compileMutatedColumnSchema(nextMeta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = false
 			fields[idx].Types |= store.SchemaNull
 			return fields, nil
@@ -614,12 +614,12 @@ func (t *tx) stageAlterTable(
 		}
 		prevMeta := nextMeta.Schema
 		nextMeta.Schema = schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
+		nextMeta.Schema.preserveFieldMetadata(prevMeta)
 		nextSchema = schema
 		nextTable.schema = schema
 
 	case sqlast.AlterSetType:
-		schema, noOp, err := compileMutatedColumnSchema(nextMeta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			newTypes := definition.Field.Types
 			if !fields[idx].Required {
 				newTypes |= store.SchemaNull
@@ -633,7 +633,7 @@ func (t *tx) stageAlterTable(
 		before := &tableMeta{Schema: nextMeta.Schema}
 		prevMeta := nextMeta.Schema
 		nextMeta.Schema = schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
+		nextMeta.Schema.preserveFieldMetadata(prevMeta)
 		if alt != nil {
 			for i := range nextMeta.Schema.Fields {
 				if nextMeta.Schema.Fields[i].Path == definition.Field.Path {
@@ -645,10 +645,10 @@ func (t *tx) stageAlterTable(
 		}
 		// A new typed input function (an integer width, a date/time type)
 		// assigns every visible row again, exactly as an INSERT would.
-		reassign := typedAssignmentChanged(before, nextMeta)
+		reassign := before.typedAssignmentChangesTo(nextMeta)
 		nextMeta.compiledConstraints.Store(nil) // compiled for the old layout
 		var tape []vibejson.IndexEntry
-		if err := visitVisibleTxRows(state, func(key string, doc []byte) error {
+		if err := state.visitVisibleRows(func(key string, doc []byte) error {
 			if reassign {
 				assigned, err := applyGeneratedColumns(append([]byte(nil), doc...), nextMeta, state.limits.MaxDocumentBytes, false)
 				if err != nil {
@@ -670,7 +670,7 @@ func (t *tx) stageAlterTable(
 		if definition.Field.Path == nextMeta.PrimaryKey {
 			return nil, fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", definition.Field.Path)
 		}
-		if genCol := columnReferencedByGenerated(nextMeta, definition.Field.Path); genCol != "" {
+		if genCol := nextMeta.columnReferencedByGenerated(definition.Field.Path); genCol != "" {
 			return nil, fmt.Errorf(
 				"%w: cannot rename column %q of table %q because generated column %q depends on it",
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
@@ -686,7 +686,7 @@ func (t *tx) stageAlterTable(
 				}
 			}
 		}
-		schema, noOp, err := compileMutatedColumnSchema(nextMeta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := nextMeta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			for i := range fields {
 				if fields[i].Path == newPtr {
 					return nil, fmt.Errorf("%w: %q", ErrColumnExists, newPtr)
@@ -700,7 +700,7 @@ func (t *tx) stageAlterTable(
 		}
 		prevMeta := nextMeta.Schema
 		nextMeta.Schema = schemaMetaFrom(schema)
-		preserveSchemaFieldMetadata(nextMeta.Schema, prevMeta)
+		nextMeta.Schema.preserveFieldMetadata(prevMeta)
 		for i := range nextMeta.Schema.Fields {
 			if nextMeta.Schema.Fields[i].Path == newPtr {
 				nextMeta.Schema.Fields[i].DefaultSQL = renamedMeta.DefaultSQL
@@ -783,7 +783,7 @@ func (t *tx) stageAlterTable(
 			if err := d.cluster.validateUniqueIndexLocality(definition.Table, idx.Name, idx.Paths); err != nil {
 				return nil, err
 			}
-			if err := validateVisibleRowsUnique(state, idx); err != nil {
+			if err := state.validateVisibleRowsUnique(idx); err != nil {
 				return nil, err
 			}
 			nextMeta.Indexes = append(nextMeta.Indexes, idx)
@@ -803,8 +803,8 @@ func (t *tx) stageAlterTable(
 				if err := nextMeta.validateRules(); err != nil {
 					return nil, err
 				}
-				if err := visitVisibleTxRows(state, func(_ string, doc []byte) error {
-					return validateCheckConstraints(nextMeta, doc, t.conn.sqlClock())
+				if err := state.visitVisibleRows(func(_ string, doc []byte) error {
+					return nextMeta.validateCheckConstraints(doc, t.conn.sqlClock())
 				}); err != nil {
 					return nil, err
 				}
@@ -859,10 +859,10 @@ func (t *tx) stageAlterTable(
 		if _, exists := t.effectiveTableLocked(definition.NewName); exists {
 			return nil, fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
 		}
-		if _, exists := t.views[definition.NewName]; exists {
+		if _, exists := t.views.find(definition.NewName); exists {
 			return nil, fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
 		}
-		if _, exists := t.effectivePropertyGraphsLocked()[definition.NewName]; exists {
+		if _, exists := t.effectivePropertyGraphsLocked().find(definition.NewName); exists {
 			return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.NewName)
 		}
 		if err := checkPropertyGraphsForTableAlter(t.effectivePropertyGraphsLocked(), definition.Table, sqlast.AlterRenameTable, "", nextMeta, func(other string) *tableMeta {
@@ -888,8 +888,8 @@ func (t *tx) stageAlterTable(
 		ddl.setTableInfo(definition.NewName, info)
 
 		state.name = definition.NewName
-		delete(t.tables, definition.Table)
-		t.tables[definition.NewName] = state
+		t.tables.remove(definition.Table)
+		t.tables.set(definition.NewName, state)
 		// Update FK references in other shadow tables pointing to definition.Table.
 		var fkChildTables []string
 		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
@@ -911,7 +911,7 @@ func (t *tx) stageAlterTable(
 				return nil, err
 			}
 			t.recordBaseTableLocked(otherName)
-			otherCloned := cloneShadowTable(otherState.incarnation)
+			otherCloned := otherState.incarnation.cloneShadow()
 			for i := range otherCloned.meta.ForeignKeys {
 				if otherCloned.meta.ForeignKeys[i].RefTable == definition.Table {
 					otherCloned.meta.ForeignKeys[i].RefTable = definition.NewName
@@ -943,14 +943,14 @@ func (t *tx) stageAlterTable(
 	if err := nextTable.initColumnarLayout(); err != nil {
 		return nil, err
 	}
-	if err := durable.ValidateOptions(durableOptions(nextTable)); err != nil {
+	if err := durable.ValidateOptions(nextTable.durableOptions()); err != nil {
 		return nil, fmt.Errorf("vibedb: ALTER TABLE %q cannot be represented durably: %w", definition.Table, err)
 	}
-	nextLimits, err := tableMutationLimits(nextTable)
+	nextLimits, err := nextTable.mutationLimits()
 	if err != nil {
 		return nil, err
 	}
-	nextLimits = stagedTransactionLimits(nextTable, nextLimits)
+	nextLimits = nextTable.stagedTransactionLimits(nextLimits)
 
 	// Transform visible rows before publishing the replacement schema. Existing
 	// staged writes take precedence over the snapshot. No mutation becomes
@@ -963,7 +963,7 @@ func (t *tx) stageAlterTable(
 		}
 		var used int64
 		var tape []vibejson.IndexEntry
-		if err := visitVisibleTxRows(state, func(key string, doc []byte) error {
+		if err := state.visitVisibleRows(func(key string, doc []byte) error {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}

@@ -60,20 +60,17 @@ var pgAuthMembersColumns = []string{
 // snapshotEmbeddedRolesLocked collects sorted RoleInfo entries from the
 // embedded database catalog. Caller must hold d.mu.RLock or d.mu.Lock.
 func (d *database) snapshotEmbeddedRolesLocked(oids *pgCatalogOIDAllocator) []RoleInfo {
-	if len(d.catalog.Roles) == 0 {
+	if d.catalog.Roles.len() == 0 {
 		return nil
 	}
-	names := make([]string, 0, len(d.catalog.Roles))
-	for name := range d.catalog.Roles {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	var stackNames [linearNameLimit]string
+	names := d.catalog.Roles.sortedNames(stackNames[:0])
 	if oids == nil {
 		oids = newPGCatalogOIDAllocator()
 	}
 	out := make([]RoleInfo, 0, len(names))
 	for _, name := range names {
-		meta := d.catalog.Roles[name]
+		meta := d.catalog.Roles.get(name)
 		if meta == nil {
 			continue
 		}
@@ -235,7 +232,7 @@ func BuildVirtualPGCatalogDBWithCatalog(
 ) (*store.Database, error) {
 	snap := snapshotPGCatalogFromInfoWithSequences(tables, views, sequences)
 	snap.roles = assignSortedRoleOIDs(roles, snap.oids)
-	return populateVirtualCatalogDB(snap, depNames)
+	return snap.populateVirtualCatalogDB(depNames)
 }
 
 func assignSortedRoleOIDs(roles []RoleInfo, oids *pgCatalogOIDAllocator) []RoleInfo {
@@ -252,7 +249,7 @@ func assignSortedRoleOIDs(roles []RoleInfo, oids *pgCatalogOIDAllocator) []RoleI
 	return sorted
 }
 
-func populateVirtualCatalogDB(snap *pgCatalogSnapshot, depNames []string) (*store.Database, error) {
+func (snap *pgCatalogSnapshot) populateVirtualCatalogDB(depNames []string) (*store.Database, error) {
 	var db store.Database
 	var seen bytemap.Set
 	useSet := len(depNames) > 16

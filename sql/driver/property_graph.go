@@ -49,7 +49,7 @@ type propertyGraph struct {
 
 type sessionGraphs struct {
 	conn           *conn
-	names          map[string]*propertyGraph
+	names          *nameTable[*propertyGraph]
 	scalar         bool
 	active         *propertyGraph
 	work           graphWalk
@@ -90,20 +90,20 @@ func (c *conn) execSessionGraph(ctx context.Context, tree *sqlast.Statement) (re
 	}
 	g := c.sessionGraphs()
 	if drop := tree.DropPropertyGraph; drop != nil {
-		if g == nil || g.names[drop.Name] == nil {
+		if g == nil || g.names.get(drop.Name) == nil {
 			if drop.IfExists {
 				return result{}, nil
 			}
 			return result{}, fmt.Errorf("vibedb: unknown session graph %q", drop.Name)
 		}
-		delete(g.names, drop.Name)
-		if len(g.names) == 0 && !c.hasPersistentPropertyGraphs() {
+		g.names.remove(drop.Name)
+		if g.names.len() == 0 && !c.hasPersistentPropertyGraphs() {
 			c.releaseSessionGraphs()
 		}
 		return result{}, nil
 	}
 	d := tree.CreatePropertyGraph
-	if g != nil && g.names[d.Name] != nil {
+	if g != nil && g.names.get(d.Name) != nil {
 		if d.IfNotExists {
 			return result{}, nil
 		}
@@ -114,14 +114,14 @@ func (c *conn) execSessionGraph(ctx context.Context, tree *sqlast.Statement) (re
 		return result{}, err
 	}
 	if g == nil {
-		g = &sessionGraphs{conn: c, names: make(map[string]*propertyGraph)}
+		g = &sessionGraphs{conn: c, names: newNameTable[*propertyGraph](0)}
 	} else if g.names == nil {
-		g.names = make(map[string]*propertyGraph)
+		g.names = newNameTable[*propertyGraph](0)
 	}
 	if err = g.pin(ctx, p, false); err != nil {
 		return result{}, err
 	}
-	g.names[p.Name] = p
+	g.names.set(p.Name, p)
 	if c.exec.Options.Graph == nil {
 		c.exec.Options.Graph = new(query.GraphBinding)
 	}
@@ -285,7 +285,7 @@ func newPropertyGraph(d *sqlast.CreatePropertyGraphStmt, src string) (*propertyG
 	return propertyGraphFromDefinition(def)
 }
 
-func graphInteger(t *tableMeta, path string) bool {
+func (t *tableMeta) graphInteger(path string) bool {
 	if t.Schema != nil {
 		for _, f := range t.Schema.Fields {
 			if f.Path == path {
@@ -304,9 +304,9 @@ type graphIndexes struct {
 }
 
 func (p *propertyGraph) check(v, e *tableMeta) (graphIndexes, error) {
-	if len(tablePrimaryKeyPointers(v)) != 1 || len(tablePrimaryKeyPointers(e)) != 1 ||
+	if len(v.primaryKeyPointers()) != 1 || len(e.primaryKeyPointers()) != 1 ||
 		(p.VertexKey != "" && v.PrimaryKey != p.VertexKey) || (p.EdgeKey != "" && e.PrimaryKey != p.EdgeKey) ||
-		!graphInteger(v, v.PrimaryKey) || !graphInteger(e, p.Source) || !graphInteger(e, p.Target) {
+		!v.graphInteger(v.PrimaryKey) || !e.graphInteger(p.Source) || !e.graphInteger(p.Target) {
 		return graphIndexes{}, errors.New("vibedb: expected primary keys and non-null integer graph endpoints")
 	}
 	out, in := -1, -1
@@ -338,7 +338,7 @@ func (p *propertyGraph) check(v, e *tableMeta) (graphIndexes, error) {
 }
 
 func (g *sessionGraphs) LookupGraph(ctx context.Context, name string) (query.GraphReader, error) {
-	p := g.names[name]
+	p := g.names.get(name)
 	var compiled *compiledPersistentGraph
 	var epoch *catalogLayoutEpoch
 	if p == nil && g.conn != nil {
@@ -416,7 +416,7 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 		if g.cachedGraph == p && g.cachedMemEpoch == c.temps.epoch && g.cachedV != nil && g.cachedE != nil {
 			v, e, indexes = g.cachedV, g.cachedE, g.cachedIndexes
 		} else {
-			v, e = c.temps.tables[p.Vertices], c.temps.tables[p.Edges]
+			v, e = c.temps.tables.get(p.Vertices), c.temps.tables.get(p.Edges)
 			if v == nil || e == nil {
 				return ErrTableNotFound
 			}
@@ -466,7 +466,7 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 	tx := c.tx
 	if tx != nil && tx.ddl != nil {
 		eff := tx.effectiveTablesLocked()
-		v, e = eff[p.Vertices], eff[p.Edges]
+		v, e = eff.get(p.Vertices), eff.get(p.Edges)
 		if v == nil || e == nil {
 			return ErrTableNotFound
 		}
@@ -484,7 +484,7 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 	} else if compiled != nil && epoch != nil && c.db.layoutEpoch.Load() == epoch {
 		v, e, indexes = compiled.vTable, compiled.eTable, compiled.indexes
 	} else {
-		v, e = c.db.tables[p.Vertices], c.db.tables[p.Edges]
+		v, e = c.db.tables.get(p.Vertices), c.db.tables.get(p.Edges)
 		if v == nil || e == nil {
 			return ErrTableNotFound
 		}
@@ -514,7 +514,7 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 				tx.markSerializableRead(p.Vertices)
 				tx.markSerializableRead(p.Edges)
 			}
-			vt, et := tx.tables[p.Vertices], tx.tables[p.Edges]
+			vt, et := tx.tables.get(p.Vertices), tx.tables.get(p.Edges)
 			if vt != nil && !vt.truncated {
 				w.vtx, w.vsnap = vt, vt.snapshot
 			} else if vt != nil {
@@ -536,7 +536,7 @@ func (g *sessionGraphs) pinFast(ctx context.Context, p *propertyGraph, compiled 
 				w.esnap = &w.edgeSnapshot
 			}
 		} else {
-			vt, et := tx.tables[p.Vertices], tx.tables[p.Edges]
+			vt, et := tx.tables.get(p.Vertices), tx.tables.get(p.Edges)
 			if vt == nil || et == nil || vt.incarnation != v || et.incarnation != e || tx.layoutEpoch != c.db.layoutEpoch.Load() {
 				return ErrTransactionConflict
 			}

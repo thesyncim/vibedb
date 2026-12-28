@@ -642,7 +642,7 @@ func TestVRS1WireDirectWireFrameChangesAndVRT1Parity(t *testing.T) {
 	if _, err := sess.Exec(ctx, `UPDATE docs SET val = 987654321 WHERE id = 6`); err != nil {
 		t.Fatal(err)
 	}
-	col := db.connector.db.tables["docs"].collection
+	col := db.connector.db.tables.get("docs").collection
 	if _, delta, ok := col.AttachedVRS1LiveWithDelta(); !ok || delta == nil {
 		t.Fatal("the columns stopped following the table")
 	}

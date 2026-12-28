@@ -54,7 +54,7 @@ func validateForeignKeyRun(
 		if err != nil {
 			return err
 		}
-		_, _, perm, ok := matchUniqueBacking(parent.meta, fk.RefColumns)
+		_, _, perm, ok := parent.meta.matchUniqueBacking(fk.RefColumns)
 		if !ok {
 			return fkViolationError(childName, fk.Name, fk.RefTable)
 		}

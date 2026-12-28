@@ -135,8 +135,8 @@ func TestReplicatedRestoreStageDiscardsAuthorityAndResumesBundle(t *testing.T) {
 		core.mu.RUnlock()
 		t.Fatal("restore copied source system or capture authority")
 	}
-	baseTable := core.tables["docs"].collection
-	globalTable := core.tables["email_claims"].collection
+	baseTable := core.tables.get("docs").collection
+	globalTable := core.tables.get("email_claims").collection
 	core.mu.RUnlock()
 	if value, found, readErr := baseTable.AppendRaw(nil, baseKey); readErr != nil ||
 		!found || !bytes.Equal(value, document) {
