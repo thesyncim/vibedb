@@ -533,6 +533,15 @@ func snapshotArtifactCaptureImageNext(
 	return digest
 }
 
+func writeSnapshotArtifactParts(w io.Writer, parts ...[]byte) error {
+	for _, p := range parts {
+		if err := writeSnapshotArtifactBytes(w, p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func writeSnapshotArtifactBytes(w io.Writer, src []byte) error {
 	for len(src) != 0 {
 		n, err := w.Write(src)

@@ -14,12 +14,11 @@ import (
 )
 
 var (
-	transactionCodecBytesSink    []byte
-	transactionCodecControlSink  TransactionControlView
-	transactionCodecPayloadSink  TransactionCoordinatorPayloadView
-	transactionCodecPageSink     TransactionManifestPageView
-	transactionCodecMutationSink TransactionNativeMutationView
-	transactionCodecIntentSink   TransactionIntentView
+	transactionCodecBytesSink   []byte
+	transactionCodecControlSink TransactionControlView
+	transactionCodecPayloadSink TransactionCoordinatorPayloadView
+	transactionCodecPageSink    TransactionManifestPageView
+	transactionCodecIntentSink  TransactionIntentView
 )
 
 func transactionCodecID(seed byte) distributedtxn.ID {
@@ -71,10 +70,7 @@ func transactionCodecControl(t testing.TB) TransactionControl {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutationBytes, err := TransactionNativeMutationResidentBytes(transactionCodecMutation())
-	if err != nil {
-		t.Fatal(err)
-	}
+	const mutationBytes = uint64(256)
 	intentBytes, err := TransactionIntentResidentBytes(len(transactionCodecMutation().Key))
 	if err != nil {
 		t.Fatal(err)
@@ -178,14 +174,6 @@ func TestTransactionSystemStorageKeysAreExactAndOrdered(t *testing.T) {
 	if err != nil || bytes.Compare(page1[:], page256[:]) >= 0 {
 		t.Fatalf("manifest keys not index ordered: %x / %x err=%v", page1, page256, err)
 	}
-	mutation1, err := TransactionNativeMutationStorageKey(id, 1, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mutation2, err := TransactionNativeMutationStorageKey(id, 2, 0)
-	if err != nil || bytes.Compare(mutation1[:], mutation2[:]) >= 0 {
-		t.Fatalf("mutation keys not relation/ordinal ordered: %x / %x err=%v", mutation1, mutation2, err)
-	}
 	rawKey := []byte{0x81, 'k'}
 	intent, err := TransactionIntentStorageKey(2, rawKey)
 	if err != nil || !bytes.Equal(intent, []byte{transactionIntentPrefix, 0, 2, 0x81, 'k'}) {
@@ -219,9 +207,6 @@ func TestTransactionSystemStorageKeysAreExactAndOrdered(t *testing.T) {
 	}
 	if _, err := TransactionControlStorageKey(distributedtxn.ReplicatedRoleInvalid, id); err == nil {
 		t.Fatal("invalid control role accepted")
-	}
-	if _, err := TransactionNativeMutationStorageKey(id, 0, 0); err == nil {
-		t.Fatal("zero relation accepted")
 	}
 }
 
@@ -639,50 +624,6 @@ func TestTransactionManifestPageRoundTripScratchAndRetryIdentity(t *testing.T) {
 	}
 }
 
-func TestTransactionNativeMutationRoundTripCanonicalKindsAndAlias(t *testing.T) {
-	id := transactionCodecID(8)
-	prior := transactionCodecCommandDigest(40)
-	for ordinal, mutation := range []replication.Mutation{
-		{Kind: replication.MutationPut, Key: []byte("a"), Value: []byte("1")},
-		{Kind: replication.MutationDelete, Key: []byte("b")},
-		{Kind: replication.MutationPutAbsentOrEqual, Key: []byte("c"), Value: []byte("2")},
-		{Kind: replication.MutationDeleteDigestEqual, Key: []byte("d"), ExpectedValueLength: 1, ExpectedValueDigest: prior},
-		{Kind: replication.MutationPutDigestEqual, Key: []byte("e"), Value: []byte("3"), ExpectedValueLength: 1, ExpectedValueDigest: prior},
-		{Kind: replication.MutationPutAbsent, Key: []byte("f"), Value: []byte("4")},
-		{Kind: replication.MutationPutPresent, Key: []byte("g"), Value: []byte("5")},
-	} {
-		encoded, err := AppendTransactionNativeMutation(nil, id, 2, uint32(ordinal), mutation)
-		if err != nil {
-			t.Fatalf("kind %d append: %v", mutation.Kind, err)
-		}
-		view, err := OpenTransactionNativeMutation(encoded)
-		if err != nil || view.ID != id || view.Relation != 2 || view.Ordinal != uint32(ordinal) ||
-			view.Mutation.Kind != mutation.Kind || !bytes.Equal(view.Mutation.Key, mutation.Key) ||
-			!bytes.Equal(view.Mutation.Value, mutation.Value) ||
-			cap(view.Mutation.Key) != len(view.Mutation.Key) || cap(view.Mutation.Value) != len(view.Mutation.Value) ||
-			view.Digest != TransactionNativeMutationDigest(id, 2, uint32(ordinal), mutation) {
-			t.Fatalf("kind %d view=%+v err=%v", mutation.Kind, view, err)
-		}
-		reencoded, err := AppendTransactionNativeMutation(nil, view.ID, view.Relation, view.Ordinal, view.Mutation)
-		if err != nil || !bytes.Equal(reencoded, encoded) {
-			t.Fatalf("kind %d canonical reencode equal=%t err=%v", mutation.Kind, bytes.Equal(reencoded, encoded), err)
-		}
-	}
-
-	encoded, err := AppendTransactionNativeMutation(nil, id, 1, 0, transactionCodecMutation())
-	if err != nil {
-		t.Fatal(err)
-	}
-	arena := append(make([]byte, 0, len(encoded)), encoded...)
-	view, err := OpenTransactionNativeMutation(arena)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, err := AppendTransactionNativeMutation(arena[:0], view.ID, view.Relation, view.Ordinal, view.Mutation); !errors.Is(err, ErrCodecAlias) || len(got) != 0 {
-		t.Fatalf("mutation alias append bytes=%d err=%v", len(got), err)
-	}
-}
-
 func TestTransactionIntentCollisionVerificationAndCanonicalReencode(t *testing.T) {
 	id := transactionCodecID(10)
 	rawKey := []byte("alpha")
@@ -726,10 +667,6 @@ func TestTransactionSystemRowsRejectCorruptionReservedAndExhaustion(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	mutation, err := AppendTransactionNativeMutation(nil, id, 1, 0, transactionCodecMutation())
-	if err != nil {
-		t.Fatal(err)
-	}
 	intent, err := AppendTransactionIntent(nil, id, 1, transactionCodecMutation().Key)
 	if err != nil {
 		t.Fatal(err)
@@ -752,7 +689,6 @@ func TestTransactionSystemRowsRejectCorruptionReservedAndExhaustion(t *testing.T
 			_, err := OpenTransactionManifestPageInto(raw, targets, identities)
 			return err
 		}},
-		{"mutation", mutation, 120, func(raw []byte) error { _, err := OpenTransactionNativeMutation(raw); return err }},
 		{"intent", intent, 72, func(raw []byte) error { _, err := OpenTransactionIntent(raw); return err }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -770,8 +706,6 @@ func TestTransactionSystemRowsRejectCorruptionReservedAndExhaustion(t *testing.T
 				sealRecord(reserved, transactionPayloadChecksumDomain)
 			case "manifest":
 				sealRecord(reserved, transactionManifestChecksumDomain)
-			case "mutation":
-				sealRecord(reserved, transactionMutationChecksumDomain)
 			case "intent":
 				sealRecord(reserved, transactionIntentChecksumDomain)
 			}
@@ -815,11 +749,6 @@ func TestTransactionSystemRowsWarmPathsAllocateNothing(t *testing.T) {
 	identities := make([]byte, distributedtxn.MaxManifestPageTargets*distributedtxn.MaxShardIdentityBytes*2)
 
 	mutation := transactionCodecMutation()
-	mutationEncoded, err := AppendTransactionNativeMutation(nil, id, 1, 0, mutation)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mutationScratch := make([]byte, 0, len(mutationEncoded))
 	intentEncoded, err := AppendTransactionIntent(nil, id, 1, mutation.Key)
 	if err != nil {
 		t.Fatal(err)
@@ -865,14 +794,6 @@ func TestTransactionSystemRowsWarmPathsAllocateNothing(t *testing.T) {
 		t.Fatalf("manifest warm allocations=%v", allocations)
 	}
 	if allocations := testing.AllocsPerRun(100, func() {
-		transactionCodecBytesSink, err = AppendTransactionNativeMutation(mutationScratch[:0], id, 1, 0, mutation)
-		if err != nil {
-			panic(err)
-		}
-		transactionCodecMutationSink, err = OpenTransactionNativeMutation(mutationEncoded)
-		if err != nil {
-			panic(err)
-		}
 		transactionCodecBytesSink, err = AppendTransactionIntent(intentScratch[:0], id, 1, mutation.Key)
 		if err != nil {
 			panic(err)
@@ -882,7 +803,7 @@ func TestTransactionSystemRowsWarmPathsAllocateNothing(t *testing.T) {
 			panic(err)
 		}
 	}); allocations != 0 && !(raceDetectorEnabled && allocations <= 2) {
-		t.Fatalf("mutation+intent warm allocations=%v", allocations)
+		t.Fatalf("intent warm allocations=%v", allocations)
 	}
 }
 
@@ -892,9 +813,8 @@ func FuzzTransactionSystemRowsCanonical(f *testing.F) {
 	payloadRow, _ := AppendTransactionCoordinatorPayload(nil, id, distributedtxn.ReplicatedPayloadCoordinator, payload)
 	pageID, segment, _ := transactionCodecManifestSegment(f)
 	page, _ := AppendTransactionManifestPage(nil, pageID, segment)
-	mutation, _ := AppendTransactionNativeMutation(nil, id, 1, 0, transactionCodecMutation())
 	intent, _ := AppendTransactionIntent(nil, id, 1, transactionCodecMutation().Key)
-	for tag, row := range [][]byte{control, payloadRow, page, mutation, intent} {
+	for tag, row := range [][]byte{control, payloadRow, page, intent} {
 		seed := append([]byte{byte(tag)}, row...)
 		f.Add(seed)
 	}
@@ -931,12 +851,6 @@ func FuzzTransactionSystemRowsCanonical(f *testing.F) {
 				TargetCount: view.TargetCount, Digest: view.Digest, Raw: view.Raw,
 			})
 		case 3:
-			view, openErr := OpenTransactionNativeMutation(row)
-			if openErr != nil {
-				return
-			}
-			rebuilt, err = AppendTransactionNativeMutation(nil, view.ID, view.Relation, view.Ordinal, view.Mutation)
-		case 4:
 			view, openErr := OpenTransactionIntent(row)
 			if openErr != nil {
 				return

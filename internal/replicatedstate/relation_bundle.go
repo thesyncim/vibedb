@@ -405,43 +405,8 @@ func (relation *relationTable) imageDigest(
 	snapshot *durable.Snapshot,
 	owned distribution.KeyRange,
 ) ([sha256.Size]byte, relationPlacementAccumulator, error) {
-	if relation == nil || snapshot == nil {
-		return [sha256.Size]byte{}, relationPlacementAccumulator{}, ErrInvalidTable
-	}
-	h, err := newCanonicalImageHasher(
-		relation.name, relation.target.Validation,
-		relation.target.ValidationDigest, relation.target.Validator,
-	)
-	if err != nil {
-		return [sha256.Size]byte{}, relationPlacementAccumulator{}, err
-	}
-	placementValidator, placementEnabled :=
-		relation.target.Validator.(GlobalIndexPlacementValidator)
-	placementRange := owned
-	if placementEnabled {
-		placementRange = placementValidator.GlobalIndexPlacementRange()
-		if !placementRange.Valid() {
-			return [sha256.Size]byte{}, relationPlacementAccumulator{}, ErrSchemaProfile
-		}
-	}
-	placement := newRelationPlacementAccumulator(placementRange, placementEnabled)
-	if err := snapshot.RangeDocuments(func(key, value []byte) error {
-		if relation.kind == RelationGlobalIndex &&
-			!validGlobalIndexLocator(value, relation.globalIndex.LocatorCount) {
-			return ErrSchemaProfile
-		}
-		if relation.kind == RelationGlobalIndex && placementEnabled {
-			point, ok := placementValidator.GlobalIndexPlacementPoint(key)
-			if !ok {
-				return ErrSchemaProfile
-			}
-			placement.addRaw(point, key, value)
-		}
-		return h.add(key, value)
-	}); err != nil {
-		return [sha256.Size]byte{}, relationPlacementAccumulator{}, err
-	}
-	return h.sum(), placement, nil
+	ordered, _, placement, err := relation.scanImage(snapshot, owned, false)
+	return ordered, placement, err
 }
 
 var certifiedIncrementalRowDomain = []byte("vibedb/range-split/child-stage-row\x00")
@@ -453,6 +418,14 @@ var certifiedIncrementalEmptyDomain = []byte("vibedb/range-split/child-stage-emp
 func (relation *relationTable) imageDigests(
 	snapshot *durable.Snapshot,
 	owned distribution.KeyRange,
+) ([sha256.Size]byte, [sha256.Size]byte, relationPlacementAccumulator, error) {
+	return relation.scanImage(snapshot, owned, true)
+}
+
+func (relation *relationTable) scanImage(
+	snapshot *durable.Snapshot,
+	owned distribution.KeyRange,
+	withIncremental bool,
 ) (
 	ordered, incremental [sha256.Size]byte,
 	placement relationPlacementAccumulator,
@@ -494,14 +467,15 @@ func (relation *relationTable) imageDigests(
 		if err := canonical.add(key, value); err != nil {
 			return err
 		}
-		row := rowHasher.digest(key, value)
-		addCertifiedIncrementalDigest(&incremental, row)
+		if withIncremental {
+			addCertifiedIncrementalDigest(&incremental, rowHasher.digest(key, value))
+		}
 		return nil
 	})
 	if err != nil {
 		return ordered, [sha256.Size]byte{}, relationPlacementAccumulator{}, err
 	}
-	if snapshot.Len() == 0 {
+	if withIncremental && snapshot.Len() == 0 {
 		incremental = sha256.Sum256(certifiedIncrementalEmptyDomain)
 	}
 	return canonical.sum(), incremental, placement, nil

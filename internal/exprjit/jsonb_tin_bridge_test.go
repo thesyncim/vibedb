@@ -107,18 +107,12 @@ func TestOpBitsetSlotAllBackendsAndEmulators(t *testing.T) {
 				if _, err := vp.EmitAMD64Hash(); err != nil {
 					t.Fatalf("EmitAMD64Hash: %v", err)
 				}
-				if _, _, err := vp.EmitRISCV64Hash(); err != nil {
-					t.Fatalf("EmitRISCV64Hash: %v", err)
-				}
 			case vp.UsesF64:
 				if _, _, err := vp.EmitARM64F64(); err != nil {
 					t.Fatalf("EmitARM64F64: %v", err)
 				}
 				if _, err := vp.EmitAMD64F64(); err != nil {
 					t.Fatalf("EmitAMD64F64: %v", err)
-				}
-				if _, _, err := vp.EmitRISCV64F64(); err != nil {
-					t.Fatalf("EmitRISCV64F64: %v", err)
 				}
 			default:
 				if _, _, err := vp.EmitARM64(); err != nil {
@@ -132,12 +126,6 @@ func TestOpBitsetSlotAllBackendsAndEmulators(t *testing.T) {
 				}
 				if _, err := vp.EmitAMD64NoNull(); err != nil {
 					t.Fatalf("EmitAMD64NoNull: %v", err)
-				}
-				if _, _, err := vp.EmitRISCV64(); err != nil {
-					t.Fatalf("EmitRISCV64: %v", err)
-				}
-				if _, _, err := vp.EmitRISCV64NoNull(); err != nil {
-					t.Fatalf("EmitRISCV64NoNull: %v", err)
 				}
 			}
 

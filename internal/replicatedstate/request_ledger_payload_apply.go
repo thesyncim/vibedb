@@ -14,11 +14,11 @@ func planRequestLedgerPutPending(plan requestLedgerCommandPlan, command requestl
 		return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.pendingRaw, true), nil
 	}
 	if rows.head.Revision != command.ExpectedRevision || rows.pendingFound || rows.head.Phase != requestledger.PhaseSealed {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	if pending.PayloadBuildDigest == (requestledger.Digest{}) {
 		if rows.payloadBuildFound {
-			return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+			return headConflict(plan, rows), nil
 		}
 	} else if !rows.payloadBuildFound || rows.payloadBuild.Phase != requestledger.PayloadBuildSealed ||
 		rows.payloadBuild.BuildDigest != pending.PayloadBuildDigest ||
@@ -28,27 +28,21 @@ func planRequestLedgerPutPending(plan requestLedgerCommandPlan, command requestl
 		rows.payloadBuild.PriorContinuationDigest != rows.head.ContinuationDigest ||
 		rows.payloadBuild.WaveOrdinal != rows.head.NextStepOrdinal ||
 		!requestLedgerPendingDynamicBounds(pending, rows.payloadBuild) {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.InstallPendingWave(rows.head, pending, rows.payloadBuild)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
-	materialized := requestLedgerMaterialized{continuationBytes: len(rows.continuationRaw)}
-	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
-	if !ok {
-		return plan, ErrStateCorrupt
-	}
-	materialized.pendingBytes = len(pendingView.Bytes())
-	afterReserved, ok := requestLedgerReservedBytes(next, materialized)
-	if !ok {
+	beforeMat := requestLedgerMaterialized{continuationBytes: len(rows.continuationRaw)}
+	afterMat := requestLedgerMaterialized{continuationBytes: len(rows.continuationRaw), pendingBytes: len(pendingView.Bytes())}
+	if !applyReservedDelta(&plan, rows.head, next, beforeMat, afterMat) {
 		return plan, ErrStateCorrupt
 	}
 	key := requestledger.AppendPendingKey(nil, command.Home, pending.KeyDigest)
 	plan.rows = append(plan.rows, newTransactionPut(key, pendingView.Bytes()))
 	plan.delta.rows++
 	plan.delta.residentBytes += int64(len(key) + len(pendingView.Bytes()))
-	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	return replaceRequestLedgerHead(plan, rows, next)
 }
 
@@ -58,7 +52,7 @@ func planRequestLedgerBeginPayload(plan requestLedgerCommandPlan, command reques
 		if bytes.Equal(rows.payloadBuildRaw, command.Payload) {
 			return witnessedRequestLedgerApplied(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw, true), nil
 		}
-		return witnessedRequestLedgerConflict(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw), nil
+		return payloadBuildConflict(plan, rows), nil
 	}
 	if rows.head.Phase != requestledger.PhaseSealed || rows.pendingFound ||
 		build.KeyDigest != rows.head.KeyDigest || build.RequestDigest != rows.head.RequestDigest ||
@@ -66,7 +60,7 @@ func planRequestLedgerBeginPayload(plan requestLedgerCommandPlan, command reques
 		build.WaveOrdinal != rows.head.NextStepOrdinal || build.Phase != requestledger.PayloadBuildStaging ||
 		build.Revision != command.Revision || build.TotalBytes > rows.head.MaxActivePayloadBytes ||
 		build.ChunkCount > rows.head.MaxActivePayloadChunks {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	key := requestledger.AppendPayloadBuildKey(nil, command.Home, command.KeyDigest)
 	rowBytes := len(key) + len(command.Payload)
@@ -90,18 +84,18 @@ func planRequestLedgerStagePayload(plan requestLedgerCommandPlan, command reques
 			rows.payloadBuild.NextChunkOrdinal == chunk.Ordinal+1 && rows.payloadBuild.Chain == chunk.Chain {
 			return witnessedRequestLedgerApplied(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw, true), nil
 		}
-		return witnessedRequestLedgerConflict(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw), nil
+		return payloadBuildConflict(plan, rows), nil
 	}
 	if !rows.payloadBuildFound || chunkFound || rows.payloadBuild.Revision != command.ExpectedRevision ||
 		rows.payloadBuild.BuildDigest != command.SubjectDigest {
 		if rows.payloadBuildFound {
-			return witnessedRequestLedgerConflict(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw), nil
+			return payloadBuildConflict(plan, rows), nil
 		}
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.AdvancePayloadBuild(rows.payloadBuild, chunk, command.Revision)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw), nil
+		return payloadBuildConflict(plan, rows), nil
 	}
 	nextRaw, err := requestledger.AppendPayloadBuild(nil, next)
 	if err != nil {
@@ -122,18 +116,18 @@ func planRequestLedgerSealPayload(plan requestLedgerCommandPlan, command request
 		if bytes.Equal(rows.payloadBuildRaw, command.Payload) {
 			return witnessedRequestLedgerApplied(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw, true), nil
 		}
-		return witnessedRequestLedgerConflict(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw), nil
+		return payloadBuildConflict(plan, rows), nil
 	}
 	if !rows.payloadBuildFound || rows.payloadBuild.Revision != command.ExpectedRevision ||
 		rows.payloadBuild.BuildDigest != command.SubjectDigest {
 		if rows.payloadBuildFound {
-			return witnessedRequestLedgerConflict(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw), nil
+			return payloadBuildConflict(plan, rows), nil
 		}
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.SealPayloadBuild(rows.payloadBuild, command.Revision)
 	if err != nil || next != desired {
-		return witnessedRequestLedgerConflict(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw), nil
+		return payloadBuildConflict(plan, rows), nil
 	}
 	key := requestledger.AppendPayloadBuildKey(nil, command.Home, command.KeyDigest)
 	plan.rows = append(plan.rows, newTransactionPut(key, command.Payload))
@@ -163,39 +157,34 @@ func planRequestLedgerAdvance(plan requestLedgerCommandPlan, command requestledg
 		return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.continuationRaw, true), nil
 	}
 	if rows.head.Revision != command.ExpectedRevision || !rows.pendingFound {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	var next requestledger.HeadRecord
 	var err error
 	if rows.pending.PayloadBuildDigest != (requestledger.Digest{}) {
 		if !rows.payloadBuildFound || rows.payloadBuild.BuildDigest != rows.pending.PayloadBuildDigest {
-			return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+			return headConflict(plan, rows), nil
 		}
 		next, err = requestledger.AdvancePendingWithBuild(
 			rows.head, rows.pending, continuation, rows.payloadBuild,
 		)
 	} else {
 		if rows.payloadBuildFound {
-			return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+			return headConflict(plan, rows), nil
 		}
 		next, err = requestledger.AdvancePending(rows.head, rows.pending, continuation)
 	}
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
-	payloadResident := next.CleanupPayloadBytes
-	materialized := requestLedgerMaterialized{
+	beforeMat := requestLedgerMaterialized{
 		pendingBytes: len(rows.pendingRaw), continuationBytes: len(rows.continuationRaw),
-		payloadResident: payloadResident,
+		payloadResident: next.CleanupPayloadBytes,
 	}
-	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
-	if !ok {
-		return plan, ErrStateCorrupt
+	afterMat := requestLedgerMaterialized{
+		continuationBytes: len(command.Payload), payloadResident: next.CleanupPayloadBytes,
 	}
-	materialized.pendingBytes = 0
-	materialized.continuationBytes = len(command.Payload)
-	afterReserved, ok := requestLedgerReservedBytes(next, materialized)
-	if !ok {
+	if !applyReservedDelta(&plan, rows.head, next, beforeMat, afterMat) {
 		return plan, ErrStateCorrupt
 	}
 	pendingKey := requestledger.AppendPendingKey(nil, command.Home, command.KeyDigest)
@@ -209,7 +198,6 @@ func planRequestLedgerAdvance(plan requestLedgerCommandPlan, command requestledg
 		plan.delta.rows++
 		plan.delta.residentBytes += int64(len(continuationKey) + len(command.Payload))
 	}
-	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	return replaceRequestLedgerHead(plan, rows, next)
 }
 
@@ -224,35 +212,30 @@ func planRequestLedgerCleanupPayload(
 		!rows.payloadBuildFound || rows.head.CleanupBuildDigest == (requestledger.Digest{}) ||
 		rows.head.CleanupBuildDigest != request.BuildDigest ||
 		rows.payloadBuild.BuildDigest != request.BuildDigest {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	chunk, err := requestledger.PlanPayloadCleanup(rows.head, request)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
-	var reclaimed uint64
-	for offset := uint64(0); offset < chunk.ChunkCount; offset++ {
-		ordinal := chunk.FirstOrdinal + offset
-		key := requestledger.AppendPayloadChunkKey(
-			nil, command.Home, command.KeyDigest, rows.payloadBuild.ContentRoot, ordinal,
-		)
-		raw, found, readErr := snapshot.appendRaw(nil, key)
-		if readErr != nil {
-			return plan, readErr
-		}
-		payload, openErr := requestledger.OpenPayloadChunk(raw)
-		if !found || openErr != nil || payload.KeyDigest != command.KeyDigest ||
-			payload.ContentRoot != rows.payloadBuild.ContentRoot ||
-			payload.BuildDigest != rows.payloadBuild.BuildDigest || payload.Ordinal != ordinal {
-			return plan, errors.Join(openErr, ErrStateCorrupt)
-		}
-		rowBytes := uint64(len(key) + len(raw))
-		if reclaimed > math.MaxUint64-rowBytes {
-			return plan, ErrStateCorrupt
-		}
-		reclaimed += rowBytes
-		plan.rows = append(plan.rows, newTransactionDelete(key))
-		plan.delta.rows--
+	reclaimed, err := reclaimLedgerRows(&plan, snapshot, chunk.FirstOrdinal, chunk.ChunkCount,
+		func(ordinal uint64) []byte {
+			return requestledger.AppendPayloadChunkKey(
+				nil, command.Home, command.KeyDigest, rows.payloadBuild.ContentRoot, ordinal,
+			)
+		},
+		func(ordinal uint64, raw []byte) error {
+			payload, openErr := requestledger.OpenPayloadChunk(raw)
+			if openErr != nil || payload.KeyDigest != command.KeyDigest ||
+				payload.ContentRoot != rows.payloadBuild.ContentRoot ||
+				payload.BuildDigest != rows.payloadBuild.BuildDigest || payload.Ordinal != ordinal {
+				return errors.Join(openErr, ErrStateCorrupt)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return plan, err
 	}
 	if chunk.Final {
 		key := requestledger.AppendPayloadBuildKey(nil, command.Home, command.KeyDigest)
@@ -271,22 +254,17 @@ func planRequestLedgerCleanupPayload(
 		rows.head, request, chunk, command.Revision,
 	)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
-	materialized := requestLedgerMaterialized{
-		continuationBytes: len(rows.continuationRaw),
-		payloadResident:   rows.head.CleanupPayloadBytes,
+	beforeMat := requestLedgerMaterialized{
+		continuationBytes: len(rows.continuationRaw), payloadResident: rows.head.CleanupPayloadBytes,
 	}
-	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
-	if !ok {
-		return plan, ErrStateCorrupt
+	afterMat := requestLedgerMaterialized{
+		continuationBytes: len(rows.continuationRaw), payloadResident: next.CleanupPayloadBytes,
 	}
-	materialized.payloadResident = next.CleanupPayloadBytes
-	afterReserved, ok := requestLedgerReservedBytes(next, materialized)
-	if !ok {
+	if !applyReservedDelta(&plan, rows.head, next, beforeMat, afterMat) {
 		return plan, ErrStateCorrupt
 	}
 	plan.delta.residentBytes -= int64(reclaimed)
-	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	return replaceRequestLedgerHead(plan, rows, next)
 }

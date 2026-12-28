@@ -189,17 +189,8 @@ func appendSnapshotArtifactHeaderWithLimit(
 	if total > maxSnapshotArtifactHeaderBytes || uint64(total) > math.MaxUint32 {
 		return nil, [sha256.Size]byte{}, fmt.Errorf("%w: header bytes", ErrSnapshotArtifactBound)
 	}
-	if cap(dst) < total {
-		dst = make([]byte, total)
-	} else {
-		dst = dst[:total]
-		clear(dst[:snapshotArtifactHeaderFixedBytes])
-	}
-	header := dst
-	copy(header[0:8], snapshotArtifactHeaderMagic[:])
-	binary.LittleEndian.PutUint16(header[8:10], snapshotArtifactFormat)
-	binary.LittleEndian.PutUint16(header[10:12], snapshotArtifactHeaderFixedBytes)
-	binary.LittleEndian.PutUint32(header[12:16], uint32(total))
+	var header []byte
+	dst, header = initRecordFrame(dst[:0], total, snapshotArtifactHeaderMagic, snapshotArtifactFormat, snapshotArtifactHeaderFixedBytes)
 	binary.LittleEndian.PutUint32(header[16:20], uint32(len(stateEnvelope)))
 	binary.LittleEndian.PutUint16(header[20:22], uint16(len(userName)))
 	if bundle {

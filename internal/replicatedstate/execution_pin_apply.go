@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
-	"math"
 
 	"github.com/thesyncim/vibedb/internal/executionpin"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -254,28 +253,9 @@ func executionPinAuthorityDigest(command replication.CommandView) executionpin.D
 }
 
 func (state *State) applyExecutionPinDelta(delta executionPinStateDelta) error {
-	if state == nil {
-		return ErrExecutionPinStateCorrupt
-	}
-	apply := func(value *uint64, change int64) bool {
-		if change < 0 {
-			magnitude := uint64(-change)
-			if *value < magnitude {
-				return false
-			}
-			*value -= magnitude
-			return true
-		}
-		increase := uint64(change)
-		if *value > math.MaxUint64-increase {
-			return false
-		}
-		*value += increase
-		return true
-	}
-	if !apply(&state.ExecutionPinRecordCount, delta.records) ||
-		!apply(&state.ActiveExecutionPinCount, delta.active) ||
-		!apply(&state.ExecutionPinResidentBytes, delta.resident) ||
+	if state == nil || !applySignedUint64(&state.ExecutionPinRecordCount, delta.records) ||
+		!applySignedUint64(&state.ActiveExecutionPinCount, delta.active) ||
+		!applySignedUint64(&state.ExecutionPinResidentBytes, delta.resident) ||
 		!validStateExecutionPinCounters(*state) {
 		return ErrExecutionPinStateCorrupt
 	}

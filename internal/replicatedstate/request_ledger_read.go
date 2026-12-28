@@ -76,25 +76,8 @@ func (m *Machine) appendRequestLedgerCompletion(
 	if len(resultBytes) != RequestLedgerCompletionResultBytes {
 		return dst, ErrCompletionCorrupt
 	}
-	resultDigest := replication.CompletionResultDigest(
-		result.ResultCode, ResultFormatRequestLedger, resultBytes,
-	)
-	return replication.AppendCompletionBytes(dst, replication.CompletionBytes{
-		ClusterID: m.binding.ClusterID, ClusterIncarnation: m.binding.ClusterIncarnation,
-		TopologyRecoveryEpoch: m.binding.TopologyRecoveryEpoch,
-		Distribution:          m.distribution, Shard: m.shard,
-		AllocationGeneration: m.binding.AllocationGeneration,
-		ShardIncarnation:     m.binding.ShardIncarnation, GroupID: m.binding.GroupID,
-		ReplicaSetVersion:      m.state.ReplicaSetVersion,
-		ActivePolicyGeneration: m.state.Binding.ActivePolicyGeneration,
-		ProtectionEpoch:        m.state.Binding.ProtectionEpoch,
-		RoutingVersion:         m.state.Binding.RoutingVersion, RouteGeneration: m.state.Binding.RouteGeneration,
-		Tenant: command.Tenant, ClientID: command.ClientID,
-		ClientEpoch: command.ClientEpoch, ClientSequence: command.ClientSequence,
-		Fingerprint: command.Fingerprint, RetryHome: command.RetryHome,
-		AppliedSequence: m.state.Applied,
-		ResultCode:      result.ResultCode, ResultFormat: ResultFormatRequestLedger,
-		Storage: replication.CompletionInline, ResultLength: uint64(len(resultBytes)),
-		ResultDigest: resultDigest, InlineResult: resultBytes,
-	})
+	return m.appendInlineCompletion(dst, command.Tenant, command.ClientID, command.ClientEpoch, command.ClientSequence,
+		command.Fingerprint, command.RetryHome, m.state.ReplicaSetVersion, m.state.Binding.ActivePolicyGeneration,
+		m.state.Binding.ProtectionEpoch, m.state.Binding.RoutingVersion, m.state.Binding.RouteGeneration, m.state.Applied,
+		result.ResultCode, ResultFormatRequestLedger, resultBytes)
 }

@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
-	pb "go.etcd.io/raft/v3/raftpb"
 )
 
 // manifestCandidate is the relation bundle a step publishes.
@@ -265,17 +263,14 @@ func (m *Machine) admitManifestTransition(data []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer m.releaseMutationPlan()
-	if err := m.checkUsable(); err != nil {
+	meta, err := m.prepareAdmissionLocked(ErrAdmissionBound)
+	if err != nil {
 		return err
-	}
-	if !m.initialized || m.state.Applied == math.MaxUint64-1 {
-		return ErrAdmissionBound
 	}
 	candidate, _, err := m.manifestTransitionOutcome(transition)
 	if err != nil {
 		return err
 	}
-	meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
 	next, rows, err := m.manifestTransitionState(meta, m.entryHasher.sum(meta, transition.Bytes()), transition, candidate)
 	if err != nil {
 		return err

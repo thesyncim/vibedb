@@ -418,38 +418,24 @@ func OpenBundle(
 		return m, nil
 	}
 	if activeActivation != nil {
-		if options.TransitionCaptureFactory == nil || options.TransitionCapture != nil {
+		if options.TransitionCapture != nil {
 			return nil, ErrSplitCaptureActivation
 		}
-		capture, captureErr := options.TransitionCaptureFactory(*activeActivation)
-		if captureErr != nil || capture == nil {
-			return nil, errors.Join(captureErr, ErrSplitCaptureActivation)
-		}
-		if m.reservedCaptureTarget.Table == nil &&
-			capture.Target().Table != nil &&
-			capture.Target().Name == TransitionCaptureTableName {
-			if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
-				return nil, err
-			}
+		capture, captureErr := m.openSplitCapture(*activeActivation, options.TransitionCaptureFactory)
+		if captureErr != nil {
+			return nil, captureErr
 		}
 		if err := m.beginTransitionCapture(capture); err != nil {
 			return nil, err
 		}
 		m.splitCapture = capture
 	} else if retiredCaptureActivation != nil {
-		if options.TransitionCaptureFactory == nil || options.TransitionCapture != nil {
+		if options.TransitionCapture != nil {
 			return nil, ErrSplitCaptureActivation
 		}
-		capture, captureErr := options.TransitionCaptureFactory(*retiredCaptureActivation)
-		if captureErr != nil || capture == nil {
-			return nil, errors.Join(captureErr, ErrSplitCaptureActivation)
-		}
-		if m.reservedCaptureTarget.Table == nil &&
-			capture.Target().Table != nil &&
-			capture.Target().Name == TransitionCaptureTableName {
-			if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
-				return nil, err
-			}
+		capture, captureErr := m.openSplitCapture(*retiredCaptureActivation, options.TransitionCaptureFactory)
+		if captureErr != nil {
+			return nil, captureErr
 		}
 		// Match retireSplitCaptureOnOwnershipEpochLocked: only finishable
 		// captures stay attached past ownership-epoch seal.

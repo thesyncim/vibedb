@@ -25,22 +25,11 @@ type RequestLedgerProgressReadValue struct {
 }
 
 func OpenRequestLedgerProgressReadValue(raw []byte) (RequestLedgerProgressReadValue, error) {
-	if len(raw) < requestLedgerProgressReadHeaderBytes ||
-		len(raw) > MaxRequestLedgerProgressReadBytes || raw[0]&^byte(1) != 0 {
+	head, cont, ok := openRequestLedgerTwoPartReadValue(raw, MaxRequestLedgerProgressReadBytes)
+	if !ok {
 		return RequestLedgerProgressReadValue{}, ErrRequestLedgerRead
 	}
-	headBytes := uint64(binary.LittleEndian.Uint32(raw[1:5]))
-	continuationBytes := uint64(binary.LittleEndian.Uint32(raw[5:9]))
-	if headBytes == 0 || uint64(len(raw)) != uint64(requestLedgerProgressReadHeaderBytes)+
-		headBytes+continuationBytes || (continuationBytes != 0) != (raw[0]&1 != 0) {
-		return RequestLedgerProgressReadValue{}, ErrRequestLedgerRead
-	}
-	offset := uint64(requestLedgerProgressReadHeaderBytes)
-	return RequestLedgerProgressReadValue{
-		Head:              raw[offset : offset+headBytes : offset+headBytes],
-		Continuation:      raw[offset+headBytes : offset+headBytes+continuationBytes : offset+headBytes+continuationBytes],
-		ContinuationFound: continuationBytes != 0,
-	}, nil
+	return RequestLedgerProgressReadValue{Head: head, Continuation: cont, ContinuationFound: len(cont) != 0}, nil
 }
 
 type RequestLedgerTerminalReadValue struct {

@@ -24,7 +24,7 @@ func planRequestLedgerExpirePlanning(
 	}
 	if rows.head.Revision != command.ExpectedRevision || rows.head.Phase != requestledger.PhasePlanning ||
 		state.Applied == math.MaxUint64 || request.ObservedAppliedIndex > state.Applied+1 {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	commitNanos := requestLedgerCommitClockNanos(clock)
 	indexExpired := state.Applied+1 >= rows.head.PlanningLeaseExpiryIndex &&
@@ -34,22 +34,16 @@ func planRequestLedgerExpirePlanning(
 		request.ObservedClockNanos >= rows.head.PlanningLeaseExpiryNanos &&
 		request.ObservedClockNanos <= commitNanos
 	if !indexExpired && !clockExpired {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.MarkPlanningExpired(rows.head, request, command.Revision)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	materialized := materializedRequestLedgerRows(rows)
-	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
-	if !ok {
+	if !applyReservedDelta(&plan, rows.head, next, materialized, materialized) {
 		return plan, ErrStateCorrupt
 	}
-	afterReserved, ok := requestLedgerReservedBytes(next, materialized)
-	if !ok {
-		return plan, ErrStateCorrupt
-	}
-	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	plan, err = deleteRequestLedgerPlanningExpiry(plan, rows.head, rows.home, snapshot)
 	if err != nil {
 		return plan, err
@@ -76,7 +70,7 @@ func planRequestLedgerRetireExpiredPlanning(
 		requestledger.ValidateRetireExpired(rows.head) != nil ||
 		rows.pendingFound || rows.continuationFound || rows.terminalFound || rows.payloadBuildFound ||
 		rows.preparedFound || rows.schemaPinFound {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	headKey := requestledger.AppendHeadKey(nil, rows.home, rows.head.KeyDigest)
 	headBytes := uint64(len(headKey) + len(rows.headRaw))
@@ -86,7 +80,7 @@ func planRequestLedgerRetireExpiredPlanning(
 	}
 	ack, err := requestledger.NewNotExecutedTombstone(rows.head, command.Revision, headBytes)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	encoded, err := requestledger.AppendAck(nil, ack)
 	if err != nil {
@@ -138,11 +132,11 @@ func (m *Machine) planRequestLedgerRestartPlanning(
 		state.Applied >= math.MaxUint64-rows.head.PlanningLeaseSpan-1 ||
 		request.ObservedAppliedIndex > state.Applied+1 ||
 		request.NextLeaseExpiryIndex != state.Applied+1+rows.head.PlanningLeaseSpan {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.RestartPlanningAt(rows.head, request, command.Revision, requestLedgerCommitClockNanos(clock))
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	materialized := materializedRequestLedgerRows(rows)
 	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
@@ -166,7 +160,7 @@ func (m *Machine) planRequestLedgerRestartPlanning(
 		// Restart is a durable-state CAS, not a stateless Create. Leave the
 		// compact expired fence intact and let the controller retry after
 		// capacity is reclaimed.
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	plan.delta.reservedBytes += int64(additional)
 	plan, err = putRequestLedgerPlanningExpiry(plan, next, rows.home, snapshot, false)
@@ -188,40 +182,35 @@ func planRequestLedgerCleanupPlanning(
 		return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.headRaw, true), nil
 	}
 	if rows.head.Revision != command.ExpectedRevision || rows.head.Phase != requestledger.PhaseExpired {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	chunk, err := requestledger.PlanPlanningCleanup(rows.head, request)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
-	var reclaimed uint64
-	for offset := uint64(0); offset < chunk.PageCount; offset++ {
-		ordinal := chunk.FirstOrdinal + offset
-		key := requestledger.AppendPlanPageKey(nil, command.Home, command.KeyDigest, ordinal)
-		raw, found, readErr := snapshot.appendRaw(nil, key)
-		if readErr != nil {
-			return plan, readErr
-		}
-		page, openErr := requestledger.OpenPlanPage(raw)
-		if !found || openErr != nil || page.KeyDigest != command.KeyDigest ||
-			page.PlanRoot != rows.head.PlanRoot || page.Ordinal != ordinal ||
-			page.Count != rows.head.PlanPageCount {
-			return plan, errors.Join(openErr, ErrStateCorrupt)
-		}
-		rowBytes := uint64(len(key) + len(raw))
-		if reclaimed > math.MaxUint64-rowBytes {
-			return plan, ErrStateCorrupt
-		}
-		reclaimed += rowBytes
-		plan.rows = append(plan.rows, newTransactionDelete(key))
-		plan.delta.rows--
+	reclaimed, err := reclaimLedgerRows(&plan, snapshot, chunk.FirstOrdinal, chunk.PageCount,
+		func(ordinal uint64) []byte {
+			return requestledger.AppendPlanPageKey(nil, command.Home, command.KeyDigest, ordinal)
+		},
+		func(ordinal uint64, raw []byte) error {
+			page, openErr := requestledger.OpenPlanPage(raw)
+			if openErr != nil || page.KeyDigest != command.KeyDigest ||
+				page.PlanRoot != rows.head.PlanRoot || page.Ordinal != ordinal ||
+				page.Count != rows.head.PlanPageCount {
+				return errors.Join(openErr, ErrStateCorrupt)
+			}
+			return nil
+		},
+	)
+	if err != nil {
+		return plan, err
 	}
 	if reclaimed != chunk.ReclaimedBytes {
 		return plan, ErrStateCorrupt
 	}
 	next, err := requestledger.AdvancePlanningCleanup(rows.head, request, chunk, command.Revision)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	plan.delta.residentBytes -= int64(reclaimed)
 	return replaceRequestLedgerHead(plan, rows, next)
@@ -241,21 +230,17 @@ func (m *Machine) planRequestLedgerCreate(
 			plan.completion.PlanningLeaseExpiryIndex = rows.head.PlanningLeaseExpiryIndex
 			return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.headRaw, true), nil
 		}
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	if rows.pendingFound || rows.continuationFound || rows.terminalFound {
 		return plan, ErrStateCorrupt
 	}
 	if state.Applied == math.MaxUint64 {
-		plan.completion.ResultCode = ResultRequestLedgerCapacity
-		plan.completion.Phase = requestledger.PhaseInvalid
-		return plan, nil
+		return capacityRefusal(plan), nil
 	}
 	materialized, materializeErr := requestledger.MaterializeCreateAt(head, state.Applied+1, requestLedgerCommitClockNanos(clock))
 	if materializeErr != nil || materialized.PlanningLeaseGeneration != materialized.PlanBuildGeneration {
-		plan.completion.ResultCode = ResultRequestLedgerCapacity
-		plan.completion.Phase = requestledger.PhaseInvalid
-		return plan, nil
+		return capacityRefusal(plan), nil
 	}
 	head = materialized
 	encoded, err := requestledger.AppendHead(nil, head)
@@ -293,9 +278,7 @@ func (m *Machine) planRequestLedgerCreate(
 		state.RequestLedgerReservedBytes, resident+reserved)
 	ordinaryCapacity := m.options.RequestLedgerCapacityBytes - m.options.RequestLedgerCleanupReserveBytes
 	if !ok || consumed > ordinaryCapacity {
-		plan.completion.ResultCode = ResultRequestLedgerCapacity
-		plan.completion.Phase = requestledger.PhaseInvalid
-		return plan, nil
+		return capacityRefusal(plan), nil
 	}
 	plan.rows = append(plan.rows, newTransactionPut(key, encoded))
 	if len(expiryKey) != 0 {
@@ -337,29 +320,24 @@ func planRequestLedgerAppendPages(
 				return plan, err
 			}
 			if !found || !bytes.Equal(stored, encoded) {
-				return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+				return headConflict(plan, rows), nil
 			}
 		}
 		if command.Seal != (rows.head.Phase == requestledger.PhaseSealed) {
-			return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+			return headConflict(plan, rows), nil
 		}
 		return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.headRaw, true), nil
 	}
 	if rows.head.Revision != command.ExpectedRevision || rows.head.Phase != requestledger.PhasePlanning {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.AdvanceHeadPageBatchWithLease(
 		rows.head, pages, command.Revision, command.Seal, applied, requestLedgerCommitClockNanos(clock),
 	)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
-	beforeReserved, ok := requestLedgerReservedBytes(rows.head, requestLedgerMaterialized{})
-	if !ok {
-		return plan, ErrStateCorrupt
-	}
-	afterReserved, ok := requestLedgerReservedBytes(next, requestLedgerMaterialized{})
-	if !ok {
+	if !applyReservedDelta(&plan, rows.head, next, requestLedgerMaterialized{}, requestLedgerMaterialized{}) {
 		return plan, ErrStateCorrupt
 	}
 	iter := pages.Iter()
@@ -384,7 +362,6 @@ func planRequestLedgerAppendPages(
 		plan.delta.rows++
 		plan.delta.residentBytes += int64(len(key) + len(encoded))
 	}
-	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	if command.Seal {
 		plan, err = deleteRequestLedgerPlanningExpiry(plan, rows.head, rows.home, snapshot)
 		if err != nil {
@@ -408,11 +385,11 @@ func planRequestLedgerSeal(plan requestLedgerCommandPlan, command requestledger.
 		return witnessedRequestLedgerApplied(plan, rows.head.Revision, rows.head.Phase, rows.headRaw, true), nil
 	}
 	if rows.head.Revision != command.ExpectedRevision {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.SealHead(rows.head, command.Revision)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	plan, err = deleteRequestLedgerPlanningExpiry(plan, rows.head, rows.home, snapshot)
 	if err != nil {

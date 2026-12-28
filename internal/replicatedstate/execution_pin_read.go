@@ -25,6 +25,23 @@ type ExecutionPinReadResult struct {
 	CommitClock hlc.Timestamp
 }
 
+func (m *Machine) openSystemReadCutLocked(minimumApplied uint64, requireLedger bool) (*durable.Snapshot, error) {
+	if err := m.checkUsable(); err != nil {
+		return nil, err
+	}
+	if !m.initialized || (requireLedger && (!m.options.RequestLedgerRange.enabled() || m.ledgerFrozen())) {
+		return nil, ErrWrongBinding
+	}
+	if minimumApplied != 0 && m.publication.Applied < minimumApplied {
+		return nil, ErrReadBehind
+	}
+	snapshot, err := m.executionPinReadCutLocked()
+	if err != nil {
+		return nil, m.fail(err)
+	}
+	return snapshot, nil
+}
+
 // ExecutionPinRead performs the serving read used to fence gateway side
 // effects. The caller supplies a ReadIndex-derived applied floor; a local or
 // follower-only observation cannot satisfy this contract.
@@ -37,18 +54,9 @@ func (m *Machine) ExecutionPinRead(
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.checkUsable(); err != nil {
-		return ExecutionPinReadResult{}, err
-	}
-	if !m.initialized {
-		return ExecutionPinReadResult{}, ErrWrongBinding
-	}
-	if m.publication.Applied < minimumApplied {
-		return ExecutionPinReadResult{}, ErrReadBehind
-	}
-	snapshot, err := m.executionPinReadCutLocked()
+	snapshot, err := m.openSystemReadCutLocked(minimumApplied, false)
 	if err != nil {
-		return ExecutionPinReadResult{}, m.fail(err)
+		return ExecutionPinReadResult{}, err
 	}
 	record, found, readErr := executionPinRecordAt(pointSnapshot{value: snapshot}, pin)
 	closeErr := m.applyCut.Close()
@@ -69,15 +77,9 @@ func (m *Machine) LookupExecutionPin(pin executionpin.PinID) (executionpin.Recor
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.checkUsable(); err != nil {
-		return executionpin.Record{}, false, err
-	}
-	if !m.initialized {
-		return executionpin.Record{}, false, ErrWrongBinding
-	}
-	snapshot, err := m.executionPinReadCutLocked()
+	snapshot, err := m.openSystemReadCutLocked(0, false)
 	if err != nil {
-		return executionpin.Record{}, false, m.fail(err)
+		return executionpin.Record{}, false, err
 	}
 	record, found, readErr := executionPinRecordAt(pointSnapshot{value: snapshot}, pin)
 	closeErr := m.applyCut.Close()
@@ -115,18 +117,9 @@ func (m *Machine) ScanActiveExecutionPins(
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if err := m.checkUsable(); err != nil {
-		return ExecutionPinScanResult{}, err
-	}
-	if !m.initialized {
-		return ExecutionPinScanResult{}, ErrWrongBinding
-	}
-	if m.publication.Applied < minimumApplied {
-		return ExecutionPinScanResult{}, ErrReadBehind
-	}
-	snapshot, err := m.executionPinReadCutLocked()
+	snapshot, err := m.openSystemReadCutLocked(minimumApplied, false)
 	if err != nil {
-		return ExecutionPinScanResult{}, m.fail(err)
+		return ExecutionPinScanResult{}, err
 	}
 	var lower [executionPinActiveStorageKeyBytes]byte
 	lower[0] = executionPinActivePrefix

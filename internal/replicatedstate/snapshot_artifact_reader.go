@@ -431,11 +431,8 @@ func validateSnapshotArtifactRelation(
 	previous [sha256.Size]byte,
 	hashScratch *snapshotSHA256Scratch,
 ) (SnapshotArtifactRelation, [sha256.Size]byte, error) {
-	if len(record) != snapshotArtifactRelationBytes || !manifest.Bundle ||
-		!bytes.Equal(record[0:8], snapshotArtifactRelationMagic[:]) ||
-		binary.LittleEndian.Uint16(record[8:10]) != snapshotArtifactFormat ||
-		binary.LittleEndian.Uint16(record[10:12]) != snapshotArtifactRelationBytes ||
-		binary.LittleEndian.Uint32(record[12:16]) != snapshotArtifactRelationBytes ||
+	if !manifest.Bundle || !validRecordEnvelope(record, snapshotArtifactRelationBytes, snapshotArtifactRelationBytes,
+		snapshotArtifactRelationMagic, snapshotArtifactFormat, snapshotArtifactRelationBytes, nil) ||
 		!allZero(record[19:24]) {
 		return SnapshotArtifactRelation{}, [sha256.Size]byte{},
 			fmt.Errorf("%w: relation certificate", ErrSnapshotArtifact)
@@ -471,11 +468,8 @@ func validateSnapshotArtifactFooter(
 	uncountedSystemRows uint64,
 	hashScratch *snapshotSHA256Scratch,
 ) error {
-	if len(footer) != snapshotArtifactFooterBytes ||
-		!bytes.Equal(footer[0:8], snapshotArtifactFooterMagic[:]) ||
-		binary.LittleEndian.Uint16(footer[8:10]) != snapshotArtifactFormat ||
-		binary.LittleEndian.Uint16(footer[10:12]) != snapshotArtifactFooterBytes ||
-		binary.LittleEndian.Uint32(footer[12:16]) != snapshotArtifactFooterBytes {
+	if !validRecordEnvelope(footer, snapshotArtifactFooterBytes, snapshotArtifactFooterBytes,
+		snapshotArtifactFooterMagic, snapshotArtifactFormat, snapshotArtifactFooterBytes, nil) {
 		return fmt.Errorf("%w: footer header", ErrSnapshotArtifact)
 	}
 	if encodedBeforeFooter > math.MaxUint64-snapshotArtifactFooterBytes {

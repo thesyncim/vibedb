@@ -32,7 +32,7 @@ type commandPlan struct {
 	routeGateResult       []byte
 	routeGateCommand      routegate.Command
 	routeGateApply        bool
-	routeGateRows         []routeGateRowMutation
+	routeGateRows         []transactionRowMutation
 	routeGateOutcome      routegate.Outcome
 	changes               []finalMutation
 	systemRows            []transactionRowMutation
@@ -75,17 +75,11 @@ type commandPlan struct {
 	lapseRows int
 }
 
-type routeGateRowMutation struct {
-	key    []byte
-	value  []byte
-	delete bool
-}
-
 func planRouteGateRows(
 	current *routegate.Machine,
 	command routegate.Command,
 	outcome routegate.Outcome,
-) ([]routeGateRowMutation, error) {
+) ([]transactionRowMutation, error) {
 	if current == nil || !outcome.Mutated {
 		return nil, ErrStateCorrupt
 	}
@@ -93,8 +87,8 @@ func planRouteGateRows(
 	if err != nil {
 		return nil, err
 	}
-	rows := make([]routeGateRowMutation, 0, 2)
-	rows = append(rows, routeGateRowMutation{key: routeGateHeadKey, value: head})
+	rows := make([]transactionRowMutation, 0, 2)
+	rows = append(rows, transactionRowMutation{key: routeGateHeadKey, value: head})
 	switch command.Operation {
 	case routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive:
 	case routegate.OperationCompactReleased:
@@ -106,9 +100,7 @@ func planRouteGateRows(
 		if keyErr != nil {
 			return nil, keyErr
 		}
-		rows = append(rows, routeGateRowMutation{
-			key: append([]byte(nil), key[:]...), delete: true,
-		})
+		rows = append(rows, newTransactionDelete(key[:]))
 	default:
 		return nil, ErrStateCorrupt
 	}
@@ -274,17 +266,22 @@ func (s *commandPlanScratch) ensureTransactionControlScopes() []distributedtxn.I
 	return s.transactionControlScopes
 }
 
-func (s *commandPlanScratch) appendSessionRecord(
-	record SessionRecord,
-) ([]byte, error) {
+func appendScratchInto[T any](dst *[]byte, val T, fn func([]byte, T) ([]byte, error)) ([]byte, error) {
+	if dst == nil {
+		return fn(nil, val)
+	}
+	encoded, err := fn((*dst)[:0], val)
+	if err == nil {
+		*dst = encoded
+	}
+	return encoded, err
+}
+
+func (s *commandPlanScratch) appendSessionRecord(record SessionRecord) ([]byte, error) {
 	if s == nil {
 		return AppendSessionRecord(nil, record)
 	}
-	encoded, err := AppendSessionRecord(s.sessionRecord[:0], record)
-	if err == nil {
-		s.sessionRecord = encoded
-	}
-	return encoded, err
+	return appendScratchInto(&s.sessionRecord, record, AppendSessionRecord)
 }
 
 func (s *commandPlanScratch) appendAuthorityBinding(
@@ -300,17 +297,11 @@ func (s *commandPlanScratch) appendAuthorityBinding(
 	return encoded, err
 }
 
-func (s *commandPlanScratch) appendSessionSlot(
-	slot SessionSlot,
-) ([]byte, error) {
+func (s *commandPlanScratch) appendSessionSlot(slot SessionSlot) ([]byte, error) {
 	if s == nil {
 		return AppendSessionSlot(nil, slot)
 	}
-	encoded, err := AppendSessionSlot(s.slotRecord[:0], slot)
-	if err == nil {
-		s.slotRecord = encoded
-	}
-	return encoded, err
+	return appendScratchInto(&s.slotRecord, slot, AppendSessionSlot)
 }
 
 func (m *Machine) releaseMutationPlan() {
@@ -481,25 +472,15 @@ func ensureNoAuthoritySessionRowsScratch(snapshot pointSnapshot, tenant []byte,
 	if scratch != nil {
 		dst = scratch.sessionRead[:0]
 	}
-	if len(scope) == 1 && replication.IsScopedSessionAuthority(scope[0]) {
-		digest := SessionKey(scope[0], tenant, clientID)
-		key := SessionStorageKey(digest)
-		record, found, err := snapshot.appendRaw(dst, key[:])
-		if scratch != nil {
-			scratch.sessionRead = record
-		}
-		if err != nil {
-			return err
-		}
-		if found {
-			return fmt.Errorf("%w: scoped session without binding", ErrSessionCorrupt)
-		}
-		return ensureNoSessionSlots(snapshot, digest, retryWindow)
-	}
-	for _, class := range [...]replication.CommandAuthorityClass{
+	classes := [...]replication.CommandAuthorityClass{
 		replication.CommandAuthorityData, replication.CommandAuthorityTopology,
 		replication.CommandAuthorityMembershipStableData,
-	} {
+	}
+	selected := classes[:]
+	if len(scope) == 1 && replication.IsScopedSessionAuthority(scope[0]) {
+		selected = scope
+	}
+	for _, class := range selected {
 		digest := SessionKey(class, tenant, clientID)
 		key := SessionStorageKey(digest)
 		record, found, err := snapshot.appendRaw(dst, key[:])
@@ -520,34 +501,50 @@ func ensureNoAuthoritySessionRowsScratch(snapshot pointSnapshot, tenant []byte,
 	return nil
 }
 
-func sessionAt(
+func readScratchRaw(
 	snapshot pointSnapshot,
-	key [33]byte,
-	scratch *commandPlanScratch,
-) (SessionView, bool, error) {
+	key []byte,
+	target *[]byte,
+	decodeRead []byte,
+	fixedDecode bool,
+) ([]byte, bool, error) {
 	var dst []byte
 	decodeCopy := false
-	if scratch != nil {
-		dst = scratch.sessionRead[:0]
-		if scratch.fixedDecode && cap(scratch.decodeRead) != 0 {
-			dst = scratch.decodeRead[:0]
+	if target != nil {
+		dst = (*target)[:0]
+		if fixedDecode && cap(decodeRead) != 0 {
+			dst = decodeRead[:0]
 			decodeCopy = true
 		}
 	}
-	record, found, err := snapshot.appendRaw(dst, key[:])
+	record, found, err := snapshot.appendRaw(dst, key)
+	if err != nil || !found {
+		return nil, found, err
+	}
+	if target != nil {
+		if decodeCopy {
+			if len(record) > cap(*target) {
+				return nil, false, ErrSessionCorrupt
+			}
+			*target = append((*target)[:0], record...)
+			record = *target
+		} else {
+			*target = record
+		}
+	}
+	return record, true, nil
+}
+
+func sessionAt(snapshot pointSnapshot, key [33]byte, scratch *commandPlanScratch) (SessionView, bool, error) {
+	var target *[]byte
+	var decodeRead []byte
+	var fixedDecode bool
+	if scratch != nil {
+		target, decodeRead, fixedDecode = &scratch.sessionRead, scratch.decodeRead, scratch.fixedDecode
+	}
+	record, found, err := readScratchRaw(snapshot, key[:], target, decodeRead, fixedDecode)
 	if err != nil || !found {
 		return SessionView{}, found, err
-	}
-	if scratch != nil {
-		if decodeCopy {
-			if len(record) > cap(scratch.sessionRead) {
-				return SessionView{}, false, ErrSessionCorrupt
-			}
-			scratch.sessionRead = append(scratch.sessionRead[:0], record...)
-			record = scratch.sessionRead
-		} else {
-			scratch.sessionRead = record
-		}
 	}
 	view, err := OpenSessionRecord(record)
 	if err != nil {
@@ -561,16 +558,13 @@ func sessionAt(
 
 func authorityBindingAt(snapshot pointSnapshot, key [33]byte,
 	scratch *commandPlanScratch) (AuthorityBindingView, bool, error) {
-	var dst []byte
+	var target *[]byte
 	if scratch != nil {
-		dst = scratch.authorityRead[:0]
+		target = &scratch.authorityRead
 	}
-	record, found, err := snapshot.appendRaw(dst, key[:])
+	record, found, err := readScratchRaw(snapshot, key[:], target, nil, false)
 	if err != nil || !found {
 		return AuthorityBindingView{}, found, err
-	}
-	if scratch != nil {
-		scratch.authorityRead = record
 	}
 	view, err := OpenAuthorityBinding(record)
 	if err != nil || key != AuthorityBindingStorageKey(view.Digest) {
@@ -580,34 +574,16 @@ func authorityBindingAt(snapshot pointSnapshot, key [33]byte,
 	return view, true, nil
 }
 
-func sessionSlotAt(
-	snapshot pointSnapshot,
-	key [35]byte,
-	scratch *commandPlanScratch,
-) (SessionSlotView, bool, error) {
-	var dst []byte
-	decodeCopy := false
+func sessionSlotAt(snapshot pointSnapshot, key [35]byte, scratch *commandPlanScratch) (SessionSlotView, bool, error) {
+	var target *[]byte
+	var decodeRead []byte
+	var fixedDecode bool
 	if scratch != nil {
-		dst = scratch.slotRead[:0]
-		if scratch.fixedDecode && cap(scratch.decodeRead) != 0 {
-			dst = scratch.decodeRead[:0]
-			decodeCopy = true
-		}
+		target, decodeRead, fixedDecode = &scratch.slotRead, scratch.decodeRead, scratch.fixedDecode
 	}
-	record, found, err := snapshot.appendRaw(dst, key[:])
+	record, found, err := readScratchRaw(snapshot, key[:], target, decodeRead, fixedDecode)
 	if err != nil || !found {
 		return SessionSlotView{}, found, err
-	}
-	if scratch != nil {
-		if decodeCopy {
-			if len(record) > cap(scratch.slotRead) {
-				return SessionSlotView{}, false, ErrSessionCorrupt
-			}
-			scratch.slotRead = append(scratch.slotRead[:0], record...)
-			record = scratch.slotRead
-		} else {
-			scratch.slotRead = record
-		}
 	}
 	view, err := OpenSessionSlot(record)
 	if err != nil {

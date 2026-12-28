@@ -64,12 +64,9 @@ func (m *Machine) ScanOpenRequestHeads(
 	if rangeIdentity != m.options.RequestLedgerRange.Identity {
 		return OpenRequestScanResult{}, ErrRequestLedgerRead
 	}
-	if m.publication.Applied < minimumApplied {
-		return OpenRequestScanResult{}, ErrReadBehind
-	}
-	snapshot, err := m.executionPinReadCutLocked()
+	snapshot, err := m.openSystemReadCutLocked(minimumApplied, true)
 	if err != nil {
-		return OpenRequestScanResult{}, m.fail(err)
+		return OpenRequestScanResult{}, err
 	}
 	point := pointSnapshot{value: snapshot}
 	result := OpenRequestScanResult{Requests: make([]requestledger.OpenRequest, 0, min(limit, 16))}

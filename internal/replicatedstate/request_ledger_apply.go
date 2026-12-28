@@ -146,7 +146,7 @@ func (m *Machine) planRequestLedgerCommand(
 	if rows.ackFound {
 		if rows.ack.KeyDigest != command.KeyDigest || rows.ack.RequestDigest != command.RequestDigest ||
 			rows.ack.PlanRoot != command.PlanRoot {
-			return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
+			return ackConflict(plan, rows), nil
 		}
 		if command.Operation == requestledger.OperationGC {
 			return planRequestLedgerGC(plan, command, rows, snapshot)
@@ -169,7 +169,7 @@ func (m *Machine) planRequestLedgerCommand(
 				), nil
 			}
 		}
-		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
+		return ackConflict(plan, rows), nil
 	}
 	if command.Operation == requestledger.OperationCreate {
 		return m.planRequestLedgerCreate(plan, command, state, clock, rows, snapshot)
@@ -180,7 +180,7 @@ func (m *Machine) planRequestLedgerCommand(
 	if !rows.headFound || rows.head.KeyDigest != command.KeyDigest ||
 		rows.head.RequestDigest != command.RequestDigest || rows.head.PlanRoot != command.PlanRoot {
 		if rows.headFound {
-			return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+			return headConflict(plan, rows), nil
 		}
 		return plan, nil
 	}
@@ -306,31 +306,67 @@ func RequestLedgerStateDigest(raw []byte) requestledger.Digest {
 	return digest
 }
 
+func ackConflict(plan requestLedgerCommandPlan, rows requestLedgerRows) requestLedgerCommandPlan {
+	return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw)
+}
+
+func payloadBuildConflict(plan requestLedgerCommandPlan, rows requestLedgerRows) requestLedgerCommandPlan {
+	return witnessedRequestLedgerConflict(plan, rows.payloadBuild.Revision, rows.head.Phase, rows.payloadBuildRaw)
+}
+
+func capacityRefusal(plan requestLedgerCommandPlan) requestLedgerCommandPlan {
+	plan.completion.ResultCode = ResultRequestLedgerCapacity
+	plan.completion.Phase = requestledger.PhaseInvalid
+	return plan
+}
+
+func headConflict(plan requestLedgerCommandPlan, rows requestLedgerRows) requestLedgerCommandPlan {
+	return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw)
+}
+
+func applyReservedDelta(
+	plan *requestLedgerCommandPlan,
+	before, after requestledger.HeadRecord,
+	matBefore, matAfter requestLedgerMaterialized,
+) bool {
+	beforeReserved, ok := requestLedgerReservedBytes(before, matBefore)
+	if !ok {
+		return false
+	}
+	afterReserved, ok := requestLedgerReservedBytes(after, matAfter)
+	if !ok {
+		return false
+	}
+	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
+	return true
+}
+
+func readLedgerRow[T any](
+	snapshot pointSnapshot, key []byte, open func([]byte) (T, error),
+	keyOf func(T) requestledger.Digest, want requestledger.Digest,
+) (T, []byte, bool, error) {
+	var zero T
+	raw, found, err := snapshot.appendRaw(nil, key)
+	if err != nil || !found {
+		return zero, raw, found, err
+	}
+	val, err := open(raw)
+	if err != nil || keyOf(val) != want {
+		return zero, nil, false, errors.Join(err, ErrStateCorrupt)
+	}
+	return val, raw, true, nil
+}
+
 func readRequestLedgerRows(snapshot pointSnapshot, home requestledger.LedgerHome, key requestledger.Digest, pendingScratch []requestledger.StepRef) (requestLedgerRows, error) {
 	rows := requestLedgerRows{home: home}
 	var err error
-	rows.ackRaw, rows.ackFound, err = snapshot.appendRaw(nil, requestledger.AppendAckKey(nil, home, key))
-	if err != nil {
+	if rows.ack, rows.ackRaw, rows.ackFound, err = readLedgerRow(snapshot, requestledger.AppendAckKey(nil, home, key), requestledger.OpenAck, func(r requestledger.AckRecord) requestledger.Digest { return r.KeyDigest }, key); err != nil {
 		return rows, err
 	}
-	if rows.ackFound {
-		rows.ack, err = requestledger.OpenAck(rows.ackRaw)
-		if err != nil || rows.ack.KeyDigest != key {
-			return rows, errors.Join(err, ErrStateCorrupt)
-		}
-	}
-	rows.headRaw, rows.headFound, err = snapshot.appendRaw(nil, requestledger.AppendHeadKey(nil, home, key))
-	if err != nil {
+	if rows.head, rows.headRaw, rows.headFound, err = readLedgerRow(snapshot, requestledger.AppendHeadKey(nil, home, key), requestledger.OpenHead, func(r requestledger.HeadRecord) requestledger.Digest { return r.KeyDigest }, key); err != nil {
 		return rows, err
 	}
-	if rows.headFound {
-		rows.head, err = requestledger.OpenHead(rows.headRaw)
-		if err != nil || rows.head.KeyDigest != key {
-			return rows, errors.Join(err, ErrStateCorrupt)
-		}
-	}
-	rows.pendingRaw, rows.pendingFound, err = snapshot.appendRaw(nil, requestledger.AppendPendingKey(nil, home, key))
-	if err != nil {
+	if rows.pendingRaw, rows.pendingFound, err = snapshot.appendRaw(nil, requestledger.AppendPendingKey(nil, home, key)); err != nil {
 		return rows, err
 	}
 	if rows.pendingFound {
@@ -346,57 +382,54 @@ func readRequestLedgerRows(snapshot pointSnapshot, home requestledger.LedgerHome
 			rows.pending = view.Record()
 		}
 	}
-	rows.continuationRaw, rows.continuationFound, err = snapshot.appendRaw(nil, requestledger.AppendContinuationKey(nil, home, key))
-	if err != nil {
+	if rows.continuation, rows.continuationRaw, rows.continuationFound, err = readLedgerRow(snapshot, requestledger.AppendContinuationKey(nil, home, key), requestledger.OpenContinuation, func(r requestledger.ContinuationRecord) requestledger.Digest { return r.KeyDigest }, key); err != nil {
 		return rows, err
 	}
-	if rows.continuationFound {
-		rows.continuation, err = requestledger.OpenContinuation(rows.continuationRaw)
-		if err != nil || rows.continuation.KeyDigest != key {
-			return rows, errors.Join(err, ErrStateCorrupt)
-		}
-	}
-	rows.terminalRaw, rows.terminalFound, err = snapshot.appendRaw(nil, requestledger.AppendTerminalKey(nil, home, key))
-	if err != nil {
+	if rows.terminal, rows.terminalRaw, rows.terminalFound, err = readLedgerRow(snapshot, requestledger.AppendTerminalKey(nil, home, key), requestledger.OpenTerminal, func(r requestledger.TerminalRecord) requestledger.Digest { return r.KeyDigest }, key); err != nil {
 		return rows, err
 	}
-	if rows.terminalFound {
-		rows.terminal, err = requestledger.OpenTerminal(rows.terminalRaw)
-		if err != nil || rows.terminal.KeyDigest != key {
-			return rows, errors.Join(err, ErrStateCorrupt)
-		}
-	}
-	rows.payloadBuildRaw, rows.payloadBuildFound, err = snapshot.appendRaw(nil, requestledger.AppendPayloadBuildKey(nil, home, key))
-	if err != nil {
+	if rows.payloadBuild, rows.payloadBuildRaw, rows.payloadBuildFound, err = readLedgerRow(snapshot, requestledger.AppendPayloadBuildKey(nil, home, key), requestledger.OpenPayloadBuild, func(r requestledger.PayloadBuildRecord) requestledger.Digest { return r.KeyDigest }, key); err != nil {
 		return rows, err
 	}
-	if rows.payloadBuildFound {
-		rows.payloadBuild, err = requestledger.OpenPayloadBuild(rows.payloadBuildRaw)
-		if err != nil || rows.payloadBuild.KeyDigest != key {
-			return rows, errors.Join(err, ErrStateCorrupt)
-		}
-	}
-	rows.preparedRaw, rows.preparedFound, err = snapshot.appendRaw(nil, requestledger.AppendPreparedTerminalKey(nil, home, key))
-	if err != nil {
+	if rows.prepared, rows.preparedRaw, rows.preparedFound, err = readLedgerRow(snapshot, requestledger.AppendPreparedTerminalKey(nil, home, key), requestledger.OpenPreparedTerminal, func(r requestledger.PreparedTerminalRecord) requestledger.Digest { return r.KeyDigest }, key); err != nil {
 		return rows, err
 	}
-	if rows.preparedFound {
-		rows.prepared, err = requestledger.OpenPreparedTerminal(rows.preparedRaw)
-		if err != nil || rows.prepared.KeyDigest != key {
-			return rows, errors.Join(err, ErrStateCorrupt)
-		}
-	}
-	rows.schemaPinRaw, rows.schemaPinFound, err = snapshot.appendRaw(nil, requestledger.AppendSchemaPinReleaseKey(nil, home, key))
-	if err != nil {
+	if rows.schemaPin, rows.schemaPinRaw, rows.schemaPinFound, err = readLedgerRow(snapshot, requestledger.AppendSchemaPinReleaseKey(nil, home, key), requestledger.OpenSchemaPinRelease, func(r requestledger.SchemaPinReleaseRecord) requestledger.Digest { return r.KeyDigest }, key); err != nil {
 		return rows, err
-	}
-	if rows.schemaPinFound {
-		rows.schemaPin, err = requestledger.OpenSchemaPinRelease(rows.schemaPinRaw)
-		if err != nil || rows.schemaPin.KeyDigest != key {
-			return rows, errors.Join(err, ErrStateCorrupt)
-		}
 	}
 	return rows, nil
+}
+
+func reclaimLedgerRows(
+	plan *requestLedgerCommandPlan,
+	snapshot pointSnapshot,
+	firstOrdinal, count uint64,
+	keyFn func(ordinal uint64) []byte,
+	validFn func(ordinal uint64, raw []byte) error,
+) (uint64, error) {
+	var reclaimed uint64
+	for offset := uint64(0); offset < count; offset++ {
+		ordinal := firstOrdinal + offset
+		key := keyFn(ordinal)
+		raw, found, readErr := snapshot.appendRaw(nil, key)
+		if readErr != nil {
+			return 0, readErr
+		}
+		if !found {
+			return 0, ErrStateCorrupt
+		}
+		if err := validFn(ordinal, raw); err != nil {
+			return 0, errors.Join(err, ErrStateCorrupt)
+		}
+		rowBytes := uint64(len(key) + len(raw))
+		if reclaimed > math.MaxUint64-rowBytes {
+			return 0, ErrStateCorrupt
+		}
+		reclaimed += rowBytes
+		plan.rows = append(plan.rows, newTransactionDelete(key))
+		plan.delta.rows--
+	}
+	return reclaimed, nil
 }
 
 type requestLedgerMaterialized struct {

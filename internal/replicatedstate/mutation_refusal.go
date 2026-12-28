@@ -68,14 +68,6 @@ func (r *MutationRefusal) Reset() {
 	r.detailLen = 0
 }
 
-// SetDetail copies up to MaxMutationRefusalDetailBytes bytes into r's inline
-// detail buffer without allocating.
-func (r *MutationRefusal) SetDetail(b []byte) {
-	n := min(len(b), MaxMutationRefusalDetailBytes)
-	copy(r.detail[:n], b[:n])
-	r.detailLen = uint8(n)
-}
-
 // SetDetailString copies up to MaxMutationRefusalDetailBytes bytes of s into
 // r's inline detail buffer without allocating.
 func (r *MutationRefusal) SetDetailString(s string) {

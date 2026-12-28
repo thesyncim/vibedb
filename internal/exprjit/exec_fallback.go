@@ -1,4 +1,4 @@
-//go:build (!((arm64 || amd64 || riscv64) && unix) && !((arm64 || amd64) && windows)) || nojit
+//go:build !((arm64 || amd64) && (unix || windows)) || nojit
 
 package exprjit
 

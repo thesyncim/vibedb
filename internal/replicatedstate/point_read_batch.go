@@ -358,17 +358,7 @@ func (m *Machine) PointReadBatchAdmittedInto(
 		}
 		return PointReadBatchResult{}, m.fail(err)
 	}
-	return PointReadBatchResult{Fence: m.pointReadBatchFence(), Data: dst}, nil
-}
-
-func (m *Machine) pointReadBatchFence() SnapshotFence {
-	return SnapshotFence{
-		Binding: m.state.Binding, RelationManifestDigest: m.manifestDigest,
-		ReplicaSetVersion: m.publication.ReplicaSetVersion,
-		Applied:           m.state.Applied, LastTerm: m.state.LastTerm,
-		LastEntryDigest: m.state.LastEntryDigest, DataChainDigest: m.state.DataChainDigest,
-		SnapshotBaseDigest: m.state.SnapshotBaseDigest,
-	}
+	return PointReadBatchResult{Fence: m.transactionRecoveryFenceLocked(), Data: dst}, nil
 }
 
 // pointReadBatchAdmitted builds the result under m.mu after the intent pass.
@@ -413,5 +403,5 @@ func (m *Machine) pointReadBatchAdmitted(
 		}
 		return PointReadBatchResult{}, m.fail(err)
 	}
-	return PointReadBatchResult{Fence: m.pointReadBatchFence(), Data: dst}, nil
+	return PointReadBatchResult{Fence: m.transactionRecoveryFenceLocked(), Data: dst}, nil
 }

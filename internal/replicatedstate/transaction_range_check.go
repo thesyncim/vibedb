@@ -35,42 +35,9 @@ func (s pointSnapshot) rangeFromRaw(lower []byte, visit func(key, value []byte) 
 }
 
 func (o *logicalOverlay) rangeFromRaw(lower []byte, visit func(key, value []byte) error) error {
-	ordered := o.rankedFrom(lower)
-	next := 0
-	emit := func(index int) error {
-		entry := &o.entries[index]
-		if entry.deleted {
-			return nil
-		}
-		return visit(o.key(entry), o.value(entry))
-	}
-	if o.base != nil || o.live != nil {
-		err := pointSnapshot{value: o.base, live: o.live}.rangeFromRaw(lower, func(key, value []byte) error {
-			for next < len(ordered) {
-				comparison := bytes.Compare(o.key(&o.entries[ordered[next]]), key)
-				if comparison > 0 {
-					break
-				}
-				next++
-				if err := emit(ordered[next-1]); err != nil {
-					return err
-				}
-				if comparison == 0 {
-					return nil
-				}
-			}
-			return visit(key, value)
-		})
-		if err != nil {
-			return err
-		}
-	}
-	for ; next < len(ordered); next++ {
-		if err := emit(ordered[next]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return o.mergeRange(o.rankedFrom(lower), func(v func(key, value []byte) error) error {
+		return pointSnapshot{value: o.base, live: o.live}.rangeFromRaw(lower, v)
+	}, visit)
 }
 
 // rangeCheckScratch is the reusable state of one command's range checks.

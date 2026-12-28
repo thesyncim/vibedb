@@ -66,12 +66,8 @@ func AppendSnapshotArtifactCursor(
 		}
 	}
 	start := len(dst)
-	dst = appendZeroBytes(dst, total)
-	frame := dst[start:]
-	copy(frame[0:8], snapshotArtifactCursorMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], snapshotArtifactCursorFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], snapshotArtifactCursorFixedBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
+	var frame []byte
+	dst, frame = initRecordFrame(dst, total, snapshotArtifactCursorMagic, snapshotArtifactCursorFormat, snapshotArtifactCursorFixedBytes)
 	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(stateEnvelope)))
 	binary.LittleEndian.PutUint16(frame[20:22], uint16(len(cursor.manifest.UserTable)))
 	binary.LittleEndian.PutUint16(frame[22:24], cursor.previousKeyBytes)
@@ -102,14 +98,7 @@ func AppendSnapshotArtifactCursor(
 		binary.LittleEndian.PutUint32(frame[at+36:at+40], uint32(relationBytes))
 		at += snapshotArtifactCursorRelationHeaderBytes
 		for i := range cursor.manifest.Relations {
-			relation := &cursor.manifest.Relations[i]
-			binary.LittleEndian.PutUint16(frame[at:at+2], uint16(relation.Relation))
-			frame[at+2] = byte(relation.Kind)
-			binary.LittleEndian.PutUint16(frame[at+4:at+6], uint16(len(relation.Table)))
-			binary.LittleEndian.PutUint64(frame[at+8:at+16], relation.Rows)
-			copy(frame[at+16:at+48], relation.ImageDigest[:])
-			at += snapshotArtifactCursorRelationFixedBytes
-			at += copy(frame[at:], relation.Table)
+			at = putSnapshotArtifactRelation48(frame, at, &cursor.manifest.Relations[i])
 		}
 	}
 	if at != len(frame)-sha256.Size {
@@ -123,14 +112,8 @@ func AppendSnapshotArtifactCursor(
 // OpenSnapshotArtifactCursor strictly decodes one complete persisted cursor.
 // The returned cursor owns its variable-length state and may be retained.
 func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
-	if len(src) < snapshotArtifactCursorFixedBytes+sha256.Size ||
-		len(src) > maxSnapshotArtifactCursorBytes {
-		return nil, fmt.Errorf("%w: cursor length", ErrSnapshotArtifact)
-	}
-	if !bytes.Equal(src[0:8], snapshotArtifactCursorMagic[:]) ||
-		binary.LittleEndian.Uint16(src[8:10]) != snapshotArtifactCursorFormat ||
-		binary.LittleEndian.Uint16(src[10:12]) != snapshotArtifactCursorFixedBytes ||
-		binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
+	if !validRecordEnvelope(src, snapshotArtifactCursorFixedBytes+sha256.Size, maxSnapshotArtifactCursorBytes,
+		snapshotArtifactCursorMagic, snapshotArtifactCursorFormat, snapshotArtifactCursorFixedBytes, nil) ||
 		src[29] > 1 {
 		return nil, fmt.Errorf("%w: cursor header", ErrSnapshotArtifact)
 	}
@@ -213,25 +196,12 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 		copy(cursor.manifest.RelationManifestDigest[:], header[:sha256.Size])
 		cursor.manifest.Relations = make([]SnapshotArtifactRelation, count)
 		at := relationStart + snapshotArtifactCursorRelationHeaderBytes
+		var ok bool
 		for i := range cursor.manifest.Relations {
-			if at > relationEnd-snapshotArtifactCursorRelationFixedBytes {
+			cursor.manifest.Relations[i], at, ok = openSnapshotArtifactRelation48(src, at, relationEnd)
+			if !ok {
 				return nil, fmt.Errorf("%w: cursor relation", ErrSnapshotArtifact)
 			}
-			fixed := src[at : at+snapshotArtifactCursorRelationFixedBytes]
-			nameBytes := int(binary.LittleEndian.Uint16(fixed[4:6]))
-			if fixed[3] != 0 || binary.LittleEndian.Uint16(fixed[6:8]) != 0 ||
-				nameBytes == 0 || nameBytes > replication.MaxIdentityBytes ||
-				at+snapshotArtifactCursorRelationFixedBytes > relationEnd-nameBytes {
-				return nil, fmt.Errorf("%w: cursor relation identity", ErrSnapshotArtifact)
-			}
-			relation := &cursor.manifest.Relations[i]
-			relation.Relation = replication.RelationID(binary.LittleEndian.Uint16(fixed[0:2]))
-			relation.Kind = RelationKind(fixed[2])
-			relation.Rows = binary.LittleEndian.Uint64(fixed[8:16])
-			copy(relation.ImageDigest[:], fixed[16:48])
-			at += snapshotArtifactCursorRelationFixedBytes
-			relation.Table = bytes.Clone(src[at : at+nameBytes])
-			at += nameBytes
 		}
 		if at != relationEnd {
 			return nil, fmt.Errorf("%w: cursor trailing relation", ErrSnapshotArtifact)

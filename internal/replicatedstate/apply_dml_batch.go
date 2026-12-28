@@ -292,12 +292,8 @@ func (m *Machine) planMutations(
 				return nil, 0, code, nil
 			}
 			value, matched, validation := validator.MaterializeConflict(mutation.key, candidate, program, current, found, written)
-			if validation != MutationValidationAccept {
-				code, ok := mutationValidationResult(validation)
-				if !ok {
-					return nil, 0, 0, fmt.Errorf("%w: conflict validator returned %d", ErrInvalidTable, validation)
-				}
-				return nil, 0, code, nil
+			if code, err := checkMutationValidation(validation, "conflict"); err != nil || code != ResultApplied {
+				return nil, 0, code, err
 			}
 			mutation.value = value
 			conflictMatched = matched
@@ -378,13 +374,9 @@ func (m *Machine) planMutations(
 					validation = ownership
 				}
 			}
-			if validation != MutationValidationAccept {
-				code, ok := mutationValidationResult(validation)
-				if !ok {
-					return nil, 0, 0, fmt.Errorf(
-						"%w: mutation validator returned %d", ErrInvalidTable, validation,
-					)
-				}
+			if code, err := checkMutationValidation(validation, "mutation"); err != nil {
+				return nil, 0, 0, err
+			} else if code != ResultApplied {
 				recordRefusal(uint32(mutation.ordinal), code)
 				return nil, 0, code, nil
 			}
@@ -412,31 +404,23 @@ func (m *Machine) planMutations(
 				return nil, 0, ResultKeyExists, nil
 			}
 		}
-		if mutation.condition == mutationPutDigestEqual {
+		if mutation.condition == mutationPutDigestEqual || mutation.condition == mutationDeleteDigestEqual {
 			if !found {
+				if mutation.condition == mutationDeleteDigestEqual {
+					continue
+				}
 				recordRefusal(uint32(mutation.ordinal), ResultIndexConflict)
 				return nil, 0, ResultIndexConflict, nil
 			}
 			expectedLength := binary.LittleEndian.Uint64(compare[:8])
 			currentDigest := sha256.Sum256(current)
-			if uint64(len(current)) != expectedLength ||
-				!bytes.Equal(currentDigest[:], compare[8:]) {
+			if uint64(len(current)) != expectedLength || !bytes.Equal(currentDigest[:], compare[8:]) {
 				recordRefusal(uint32(mutation.ordinal), ResultIndexConflict)
 				return nil, 0, ResultIndexConflict, nil
 			}
-		}
-		if mutation.condition == mutationDeleteDigestEqual {
-			if !found {
-				continue
+			if mutation.condition == mutationDeleteDigestEqual {
+				mutation.value = nil
 			}
-			expectedLength := binary.LittleEndian.Uint64(compare[:8])
-			currentDigest := sha256.Sum256(current)
-			if uint64(len(current)) != expectedLength ||
-				!bytes.Equal(currentDigest[:], compare[8:]) {
-				recordRefusal(uint32(mutation.ordinal), ResultIndexConflict)
-				return nil, 0, ResultIndexConflict, nil
-			}
-			mutation.value = nil
 		}
 		if relation.kind == RelationGlobalIndex {
 			if !mutation.isDelete() {
@@ -593,12 +577,8 @@ func (relation *relationTable) planMutationCheck(
 				target.Validator, mutation, current, found, owned,
 			)
 		}
-		if validation != MutationValidationAccept {
-			code, ok := mutationValidationResult(validation)
-			if !ok {
-				return 0, fmt.Errorf("%w: check validator returned %d", ErrInvalidTable, validation)
-			}
-			return code, nil
+		if code, err := checkMutationValidation(validation, "check"); err != nil || code != ResultApplied {
+			return code, err
 		}
 	}
 	if mutation.condition == mutationCheckAbsent {
@@ -666,6 +646,17 @@ func validGlobalIndexLocator(value []byte, count uint8) bool {
 		}
 	}
 	return true
+}
+
+func checkMutationValidation(validation MutationValidation, kind string) (uint32, error) {
+	if validation == MutationValidationAccept {
+		return ResultApplied, nil
+	}
+	code, ok := mutationValidationResult(validation)
+	if !ok {
+		return 0, fmt.Errorf("%w: %s validator returned %d", ErrInvalidTable, kind, validation)
+	}
+	return code, nil
 }
 
 func globalIndexLocatorsEqual(left, right []byte, count uint8) bool {

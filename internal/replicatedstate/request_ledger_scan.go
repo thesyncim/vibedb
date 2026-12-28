@@ -13,14 +13,7 @@ import (
 // requestLedgerImageScanner authenticates the hidden ledger image in one
 // ordered pass. Storage keys keep one request contiguous, so reopen scratch is
 // constant-sized regardless of retained request count.
-type requestLedgerImageScanner struct {
-	capacity  uint64
-	cleanup   uint64
-	authority RequestLedgerRange
-
-	rows, resident, reserved uint64
-	ackRows, ackBytes        uint64
-
+type requestLedgerCurrent struct {
 	current                                                   bool
 	home                                                      requestledger.LedgerHome
 	key                                                       requestledger.Digest
@@ -28,7 +21,6 @@ type requestLedgerImageScanner struct {
 	requestBytes                                              uint64
 	ackRowBytes                                               uint64
 	head                                                      requestledger.HeadRecord
-	inlinePlan                                                []byte
 	ack                                                       requestledger.AckRecord
 	pending                                                   requestledger.PendingWaveRecord
 	continuation                                              requestledger.ContinuationRecord
@@ -51,6 +43,18 @@ type requestLedgerImageScanner struct {
 	payloadChunkCount, payloadChunkBytes, payloadFirstOrdinal uint64
 	payloadChunkDataBytes                                     uint64
 	payloadChunkContent, payloadChunkBuild, payloadChunkChain requestledger.Digest
+}
+
+type requestLedgerImageScanner struct {
+	capacity  uint64
+	cleanup   uint64
+	authority RequestLedgerRange
+
+	rows, resident, reserved uint64
+	ackRows, ackBytes        uint64
+	inlinePlan               []byte
+
+	requestLedgerCurrent
 
 	snapshot                                                 *durable.Snapshot
 	issuer                                                   requestledger.IssuerHighwaterRecord
@@ -466,7 +470,7 @@ func (scan *requestLedgerImageScanner) expectIssuerSequence(
 	return nil
 }
 
-func (scan *requestLedgerImageScanner) observeIssuerHighwater(key, value []byte) error {
+func (scan *requestLedgerImageScanner) prepareNonRequestRow() error {
 	if scan == nil || !scan.authority.enabled() {
 		return ErrStateCorrupt
 	}
@@ -475,6 +479,13 @@ func (scan *requestLedgerImageScanner) observeIssuerHighwater(key, value []byte)
 			return err
 		}
 		scan.resetRequest()
+	}
+	return nil
+}
+
+func (scan *requestLedgerImageScanner) observeIssuerHighwater(key, value []byte) error {
+	if err := scan.prepareNonRequestRow(); err != nil {
+		return err
 	}
 	home, issuer, err := requestledger.OpenIssuerHighwaterKey(key)
 	record, openErr := requestledger.OpenIssuerHighwater(value)
@@ -492,14 +503,8 @@ func (scan *requestLedgerImageScanner) observeIssuerHighwater(key, value []byte)
 }
 
 func (scan *requestLedgerImageScanner) observePlanningExpiry(key, value []byte) error {
-	if scan == nil || !scan.authority.enabled() {
-		return ErrStateCorrupt
-	}
-	if scan.current {
-		if err := scan.finishRequest(); err != nil {
-			return err
-		}
-		scan.resetRequest()
+	if err := scan.prepareNonRequestRow(); err != nil {
+		return err
 	}
 	index, home, digest, keyErr := requestledger.OpenPlanningExpiryKey(key)
 	record, openErr := requestledger.OpenPlanningExpiryIndex(value)
@@ -518,14 +523,8 @@ func (scan *requestLedgerImageScanner) observePlanningExpiry(key, value []byte) 
 // inside the authority range; finish proves the rows name exactly the open
 // heads by count and order-independent digest, as for planning expiry.
 func (scan *requestLedgerImageScanner) observeOpenRequest(key, value []byte) error {
-	if scan == nil || !scan.authority.enabled() {
-		return ErrStateCorrupt
-	}
-	if scan.current {
-		if err := scan.finishRequest(); err != nil {
-			return err
-		}
-		scan.resetRequest()
+	if err := scan.prepareNonRequestRow(); err != nil {
+		return err
 	}
 	home, _, keyErr := requestledger.OpenOpenRequestKey(key)
 	if keyErr != nil || !requestledger.ValidOpenRequestValue(value) || !scan.authority.contains(home) ||
@@ -538,14 +537,8 @@ func (scan *requestLedgerImageScanner) observeOpenRequest(key, value []byte) err
 }
 
 func (scan *requestLedgerImageScanner) observeIssuerSequence(key, value []byte) error {
-	if scan == nil || !scan.authority.enabled() {
-		return ErrStateCorrupt
-	}
-	if scan.current {
-		if err := scan.finishRequest(); err != nil {
-			return err
-		}
-		scan.resetRequest()
+	if err := scan.prepareNonRequestRow(); err != nil {
+		return err
 	}
 	home, issuer, ordinal, err := requestledger.OpenIssuerSequenceKey(key)
 	record, openErr := requestledger.OpenIssuerSequence(value)
@@ -597,30 +590,8 @@ func xorRequestLedgerDigest(dst *requestledger.Digest, value requestledger.Diges
 }
 
 func (scan *requestLedgerImageScanner) resetRequest() {
-	capacity, cleanup, authority := scan.capacity, scan.cleanup, scan.authority
-	rows, resident, reserved := scan.rows, scan.resident, scan.reserved
-	ackRows, ackBytes := scan.ackRows, scan.ackBytes
-	snapshot, highwaterRaw := scan.snapshot, scan.highwaterRaw
-	inlinePlan := scan.inlinePlan[:0]
-	expectedIssuerSequences, actualIssuerSequences := scan.expectedIssuerSequences, scan.actualIssuerSequences
-	expectedIssuerSequenceDigest, actualIssuerSequenceDigest := scan.expectedIssuerSequenceDigest, scan.actualIssuerSequenceDigest
-	expectedPlanningExpiry, actualPlanningExpiry := scan.expectedPlanningExpiry, scan.actualPlanningExpiry
-	expectedPlanningExpiryDigest, actualPlanningExpiryDigest := scan.expectedPlanningExpiryDigest, scan.actualPlanningExpiryDigest
-	expectedOpenRequests, actualOpenRequests := scan.expectedOpenRequests, scan.actualOpenRequests
-	expectedOpenRequestDigest, actualOpenRequestDigest := scan.expectedOpenRequestDigest, scan.actualOpenRequestDigest
-	*scan = requestLedgerImageScanner{capacity: capacity, cleanup: cleanup, authority: authority,
-		inlinePlan: inlinePlan,
-		rows:       rows, resident: resident, reserved: reserved, ackRows: ackRows, ackBytes: ackBytes,
-		snapshot: snapshot, highwaterRaw: highwaterRaw,
-		expectedIssuerSequences: expectedIssuerSequences, actualIssuerSequences: actualIssuerSequences,
-		expectedIssuerSequenceDigest: expectedIssuerSequenceDigest,
-		actualIssuerSequenceDigest:   actualIssuerSequenceDigest,
-		expectedPlanningExpiry:       expectedPlanningExpiry, actualPlanningExpiry: actualPlanningExpiry,
-		expectedPlanningExpiryDigest: expectedPlanningExpiryDigest,
-		actualPlanningExpiryDigest:   actualPlanningExpiryDigest,
-		expectedOpenRequests:         expectedOpenRequests, actualOpenRequests: actualOpenRequests,
-		expectedOpenRequestDigest: expectedOpenRequestDigest,
-		actualOpenRequestDigest:   actualOpenRequestDigest}
+	scan.requestLedgerCurrent = requestLedgerCurrent{}
+	scan.inlinePlan = scan.inlinePlan[:0]
 }
 
 func (scan *requestLedgerImageScanner) finishRows() error {

@@ -36,7 +36,7 @@ func (m *Machine) planRequestLedgerCreateAcquire(
 	// loss.
 	refused := plan
 	if rows.headFound {
-		refused = witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw)
+		refused = headConflict(plan, rows)
 	} else {
 		refused.completion.ResultCode = ResultRequestLedgerNotFound
 		refused.completion.Phase = requestledger.PhaseInvalid
@@ -131,11 +131,14 @@ func planRequestLedgerPrepareReleaseComplete(
 	}
 	start := plan
 	conflict := witnessedRequestLedgerConflict(start, rows.head.Revision, rows.head.Phase, rows.headRaw)
+	stepOK := func(p requestLedgerCommandPlan, err error) bool {
+		return err == nil && p.completion.ResultCode == ResultApplied && !p.completion.ExactDuplicate
+	}
 	plan, err := planRequestLedgerPrepareTerminal(plan, prepare, rows)
 	if err != nil {
 		return start, err
 	}
-	if plan.completion.ResultCode != ResultApplied || plan.completion.ExactDuplicate {
+	if !stepOK(plan, nil) {
 		return conflict, nil
 	}
 	current, err := requestLedgerRowsAfterWrites(rows, plan.rows)
@@ -146,7 +149,7 @@ func planRequestLedgerPrepareReleaseComplete(
 	if err != nil {
 		return start, err
 	}
-	if plan.completion.ResultCode != ResultApplied || plan.completion.ExactDuplicate {
+	if !stepOK(plan, nil) {
 		return conflict, nil
 	}
 	if current, err = requestLedgerRowsAfterWrites(current, plan.rows); err != nil {
@@ -168,7 +171,7 @@ func planRequestLedgerPrepareReleaseComplete(
 	if err != nil {
 		return start, err
 	}
-	if plan.completion.ResultCode != ResultApplied || plan.completion.ExactDuplicate {
+	if !stepOK(plan, nil) {
 		return conflict, nil
 	}
 	plan.rows = requestLedgerLastWrites(plan.rows)

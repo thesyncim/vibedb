@@ -237,13 +237,7 @@ func (m *Machine) dataReadCutInto(
 		dst.relations[id-1] = snapshot
 		dst.validators[id-1], _ = relation.target.Validator.(OwnershipPointValidator)
 	}
-	dst.fence = SnapshotFence{
-		Binding: m.state.Binding, RelationManifestDigest: m.manifestDigest,
-		ReplicaSetVersion: m.publication.ReplicaSetVersion,
-		Applied:           m.state.Applied, LastTerm: m.state.LastTerm,
-		LastEntryDigest: m.state.LastEntryDigest, DataChainDigest: m.state.DataChainDigest,
-		SnapshotBaseDigest: m.state.SnapshotBaseDigest,
-	}
+	dst.fence = m.transactionRecoveryFenceLocked()
 	dst.selected, dst.open = selected, true
 	dst.owner = m
 	if asOf != nil {

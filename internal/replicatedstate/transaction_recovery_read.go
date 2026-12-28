@@ -349,12 +349,15 @@ func readTransactionRecoveryManifestPage(
 		}
 		return records, nil
 	}
-	coordinatorRaw, descriptor, err := transactionRecoveryManifestCoordinator(
-		snapshot, control, payload,
-	)
+	coordinatorRaw, err := transactionRecoveryCoordinatorPayload(snapshot, control, payload, cap(payload))
 	if err != nil {
 		return records, err
 	}
+	coord, err := distributedtxn.OpenManifestCoordinator(coordinatorRaw)
+	if err != nil {
+		return records, errors.Join(err, ErrTransactionStateCorrupt)
+	}
+	descriptor := coord.Manifest
 	if request.ManifestPage >= descriptor.SegmentCount {
 		return records, ErrTransactionRecoveryRead
 	}
@@ -474,41 +477,15 @@ func transactionRecoveryCoordinatorPayload(
 	arena []byte,
 	maxPayload int,
 ) ([]byte, error) {
-	if control.PayloadKind == distributedtxn.ReplicatedPayloadInteractiveCoordinator {
+	switch control.PayloadKind {
+	case distributedtxn.ReplicatedPayloadInteractiveCoordinator:
 		// The arena covers maxPayload; a larger stored record is refused
 		// before it is copied, never grown into.
 		if control.PayloadBytes > uint64(maxPayload) {
 			return nil, ErrReadBufferBound
 		}
-		key, _ := TransactionCoordinatorPayloadStorageKey(control.ID)
-		stored, found, err := snapshot.AppendRaw(arena[:0], key[:])
-		if err != nil || !found {
-			return nil, errors.Join(err, ErrTransactionStateCorrupt)
-		}
-		view, err := OpenTransactionCoordinatorPayload(stored)
-		if err != nil || view.ID != control.ID || view.Kind != control.PayloadKind ||
-			!transactionInteractiveCoordinatorPayloadValid(control.TransactionControl, view.Payload) {
-			return nil, errors.Join(err, ErrTransactionStateCorrupt)
-		}
-		n := copy(arena[:len(view.Payload)], view.Payload)
-		return arena[:n:n], nil
-	}
-	if control.PayloadKind == distributedtxn.ReplicatedPayloadManifestCoordinator {
-		coordinator, descriptor, err := transactionRecoveryManifestCoordinator(snapshot, control, arena)
-		if err != nil {
-			return nil, err
-		}
-		workspace := arena[:cap(arena)]
-		pageZero, err := transactionRecoveryManifestPage(
-			snapshot, control.ID, 0, workspace[len(coordinator):],
-		)
-		if err != nil || transactionManifestStartDigest(coordinator, pageZero) != control.MutationDigest ||
-			transactionRecoveryManifestProgress(control.TransactionControl, descriptor) != nil {
-			return nil, errors.Join(err, ErrTransactionStateCorrupt)
-		}
-		return coordinator, nil
-	}
-	if control.PayloadKind != distributedtxn.ReplicatedPayloadCoordinator {
+	case distributedtxn.ReplicatedPayloadManifestCoordinator, distributedtxn.ReplicatedPayloadCoordinator:
+	default:
 		return nil, ErrTransactionStateCorrupt
 	}
 	key, _ := TransactionCoordinatorPayloadStorageKey(control.ID)
@@ -517,50 +494,45 @@ func transactionRecoveryCoordinatorPayload(
 		return nil, errors.Join(err, ErrTransactionStateCorrupt)
 	}
 	view, err := OpenTransactionCoordinatorPayload(stored)
-	if err != nil || view.ID != control.ID || view.Kind != control.PayloadKind ||
-		view.Digest != control.PayloadDigest || uint64(len(view.Payload)) != control.PayloadBytes {
+	if err != nil || view.ID != control.ID || view.Kind != control.PayloadKind {
 		return nil, errors.Join(err, ErrTransactionStateCorrupt)
 	}
-	var targets [distributedtxn.MaxInlineTargets]distributedtxn.TransactionTargetRef
-	record, err := distributedtxn.OpenCoordinatorInto(view.Payload, targets[:])
 	resident, residentErr := TransactionCoordinatorPayloadResidentBytes(len(view.Payload))
-	if err != nil || residentErr != nil || record.ID != control.ID ||
-		uint64(len(record.Targets)) != control.PayloadCount ||
-		resident != control.ResidentPayloadBytes ||
-		distributedtxn.Digest(sha256.Sum256(view.Payload)) != control.PayloadDigest {
-		return nil, errors.Join(err, residentErr, ErrTransactionStateCorrupt)
+	switch control.PayloadKind {
+	case distributedtxn.ReplicatedPayloadInteractiveCoordinator:
+		if !transactionInteractiveCoordinatorPayloadValid(control.TransactionControl, view.Payload) {
+			return nil, ErrTransactionStateCorrupt
+		}
+	case distributedtxn.ReplicatedPayloadManifestCoordinator:
+		record, openErr := distributedtxn.OpenManifestCoordinator(view.Payload)
+		if openErr != nil || residentErr != nil || record.ID != control.ID ||
+			record.Manifest.TargetCount != control.PayloadCount ||
+			record.Manifest.EncodedBytes != control.PayloadBytes ||
+			resident != control.ResidentPayloadBytes {
+			return nil, errors.Join(openErr, residentErr, ErrTransactionStateCorrupt)
+		}
+		n := copy(arena[:len(view.Payload)], view.Payload)
+		coordinator := arena[:n:n]
+		workspace := arena[:cap(arena)]
+		pageZero, pageErr := transactionRecoveryManifestPage(snapshot, control.ID, 0, workspace[len(coordinator):])
+		if pageErr != nil || transactionManifestStartDigest(coordinator, pageZero) != control.MutationDigest ||
+			transactionRecoveryManifestProgress(control.TransactionControl, record.Manifest) != nil {
+			return nil, errors.Join(pageErr, ErrTransactionStateCorrupt)
+		}
+		return coordinator, nil
+	case distributedtxn.ReplicatedPayloadCoordinator:
+		var targets [distributedtxn.MaxInlineTargets]distributedtxn.TransactionTargetRef
+		record, openErr := distributedtxn.OpenCoordinatorInto(view.Payload, targets[:])
+		if view.Digest != control.PayloadDigest || uint64(len(view.Payload)) != control.PayloadBytes ||
+			openErr != nil || residentErr != nil || record.ID != control.ID ||
+			uint64(len(record.Targets)) != control.PayloadCount ||
+			resident != control.ResidentPayloadBytes ||
+			distributedtxn.Digest(sha256.Sum256(view.Payload)) != control.PayloadDigest {
+			return nil, errors.Join(openErr, residentErr, ErrTransactionStateCorrupt)
+		}
 	}
-	copy(arena[:len(view.Payload)], view.Payload)
-	return arena[:len(view.Payload):len(view.Payload)], nil
-}
-
-func transactionRecoveryManifestCoordinator(
-	snapshot *durable.Snapshot,
-	control TransactionControlView,
-	arena []byte,
-) ([]byte, distributedtxn.ManifestDescriptor, error) {
-	key, _ := TransactionCoordinatorPayloadStorageKey(control.ID)
-	stored, found, err := snapshot.AppendRaw(arena[:0], key[:])
-	if err != nil || !found {
-		return nil, distributedtxn.ManifestDescriptor{}, errors.Join(err, ErrTransactionStateCorrupt)
-	}
-	view, err := OpenTransactionCoordinatorPayload(stored)
-	if err != nil || view.ID != control.ID || view.Kind != control.PayloadKind {
-		return nil, distributedtxn.ManifestDescriptor{}, errors.Join(err, ErrTransactionStateCorrupt)
-	}
-	record, err := distributedtxn.OpenManifestCoordinator(view.Payload)
-	resident, residentErr := TransactionCoordinatorPayloadResidentBytes(len(view.Payload))
-	if err != nil || residentErr != nil || record.ID != control.ID ||
-		record.Manifest.TargetCount != control.PayloadCount ||
-		record.Manifest.EncodedBytes != control.PayloadBytes ||
-		resident != control.ResidentPayloadBytes {
-		return nil, distributedtxn.ManifestDescriptor{}, errors.Join(
-			err, residentErr, ErrTransactionStateCorrupt,
-		)
-	}
-	copy(arena[:len(view.Payload)], view.Payload)
-	raw := arena[:len(view.Payload):len(view.Payload)]
-	return raw, record.Manifest, nil
+	n := copy(arena[:len(view.Payload)], view.Payload)
+	return arena[:n:n], nil
 }
 
 func transactionRecoveryManifestPage(

@@ -165,27 +165,11 @@ func (m *Machine) persistTransitionRows(
 				}
 			}
 		}
-		for i := range transactionRows {
-			row := &transactionRows[i]
-			if row.delete {
-				err = systemBatch.Delete(row.key)
-			} else {
-				err = systemBatch.Put(row.key, row.value)
-			}
-			if err != nil {
-				return err
-			}
+		if err = putOrDeleteRows(systemBatch, transactionRows); err != nil {
+			return err
 		}
-		for i := range plan.routeGateRows {
-			row := &plan.routeGateRows[i]
-			if row.delete {
-				err = systemBatch.Delete(row.key)
-			} else {
-				err = systemBatch.Put(row.key, row.value)
-			}
-			if err != nil {
-				return err
-			}
+		if err = putOrDeleteRows(systemBatch, plan.routeGateRows); err != nil {
+			return err
 		}
 		if len(plan.routeGateResult) != 0 {
 			if err = systemBatch.Put(plan.routeGateResultKey[:], plan.routeGateResult); err != nil {
@@ -412,6 +396,21 @@ func (m *Machine) validatedTransitionStateSize(next State) (int, error) {
 // checkTransitionCapacityWithStateBytes consumes only an exact size from
 // validatedStateSize or AppendState. Singleton persistence already encoded and
 // fully validated the state; it must not repeat that work just to count bytes.
+func putOrDeleteRows(t *durable.WriteBatch, rows []transactionRowMutation) error {
+	for i := range rows {
+		var err error
+		if rows[i].delete {
+			err = t.Delete(rows[i].key)
+		} else {
+			err = t.Put(rows[i].key, rows[i].value)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Machine) checkTransitionCapacityWithStateBytes(
 	stateEnvelopeBytes int,
 	changes []finalMutation,

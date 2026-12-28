@@ -28,7 +28,7 @@ var (
 	routeGateResultMagic = [8]byte{'V', 'D', 'B', 'R', 'G', 'R', 'E', 'S'}
 )
 
-const routeGateResultChecksumDomain = "vibedb/replicated-state/route-gate-result-checksum\x00"
+var routeGateResultChecksumDomain = []byte("vibedb/replicated-state/route-gate-result-checksum\x00")
 
 type routeGateResultRecord struct {
 	SessionDigest  [sha256.Size]byte
@@ -80,7 +80,7 @@ func appendRouteGateResult(dst []byte, record routeGateResultRecord) ([]byte, er
 	if err != nil || len(encoded) != routegate.OutcomeBytes {
 		return dst[:start], ErrSessionCorrupt
 	}
-	sealRouteGateResult(frame)
+	sealRecord(frame, routeGateResultChecksumDomain)
 	return dst, nil
 }
 
@@ -89,7 +89,7 @@ func openRouteGateResult(raw []byte) (routeGateResultRecord, error) {
 		binary.LittleEndian.Uint16(raw[8:10]) != routeGateResultBytes ||
 		binary.LittleEndian.Uint32(raw[12:16]) != 0 ||
 		!allZero(raw[64+routegate.OutcomeBytes:routeGateResultBytes-recordChecksumLen]) ||
-		!verifyRouteGateResult(raw) {
+		!verifyRecord(raw, routeGateResultChecksumDomain) {
 		return routeGateResultRecord{}, fmt.Errorf("%w: route-gate result", ErrSessionCorrupt)
 	}
 	record := routeGateResultRecord{
@@ -105,23 +105,4 @@ func openRouteGateResult(raw []byte) (routeGateResultRecord, error) {
 	}
 	record.Outcome = outcome
 	return record, nil
-}
-
-func sealRouteGateResult(frame []byte) {
-	var material [len(routeGateResultChecksumDomain) + routeGateResultBytes - recordChecksumLen]byte
-	cursor := copy(material[:], routeGateResultChecksumDomain)
-	copy(material[cursor:], frame[:routeGateResultBytes-recordChecksumLen])
-	digest := sha256.Sum256(material[:])
-	copy(frame[routeGateResultBytes-recordChecksumLen:], digest[:])
-}
-
-func verifyRouteGateResult(frame []byte) bool {
-	if len(frame) != routeGateResultBytes {
-		return false
-	}
-	var material [len(routeGateResultChecksumDomain) + routeGateResultBytes - recordChecksumLen]byte
-	cursor := copy(material[:], routeGateResultChecksumDomain)
-	copy(material[cursor:], frame[:routeGateResultBytes-recordChecksumLen])
-	digest := sha256.Sum256(material[:])
-	return bytes.Equal(digest[:], frame[routeGateResultBytes-recordChecksumLen:])
 }

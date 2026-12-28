@@ -453,15 +453,13 @@ func (o *logicalOverlay) rankedFrom(lower []byte) []int {
 	return o.ranked[start:]
 }
 
-func (o *logicalOverlay) rangePrefixRaw(
-	prefix []byte,
+func (o *logicalOverlay) mergeRange(
+	ordered []int,
+	scan func(visit func(key, value []byte) error) error,
 	visit func(key, value []byte) error,
 ) error {
-	ordered := o.sorted(func(entry *logicalOverlayEntry) bool {
-		return bytes.HasPrefix(o.key(entry), prefix)
-	})
 	next := 0
-	emitOverlay := func(index int) error {
+	emit := func(index int) error {
 		entry := &o.entries[index]
 		if entry.deleted {
 			return nil
@@ -469,34 +467,43 @@ func (o *logicalOverlay) rangePrefixRaw(
 		return visit(o.key(entry), o.value(entry))
 	}
 	if o.base != nil || o.live != nil {
-		err := pointSnapshot{value: o.base, live: o.live}.rangePrefixRaw(prefix, func(key, value []byte) error {
+		if err := scan(func(key, value []byte) error {
 			for next < len(ordered) {
-				entry := &o.entries[ordered[next]]
-				comparison := bytes.Compare(o.key(entry), key)
+				comparison := bytes.Compare(o.key(&o.entries[ordered[next]]), key)
 				if comparison > 0 {
 					break
 				}
 				next++
-				if comparison == 0 {
-					return emitOverlay(ordered[next-1])
-				}
-				if err := emitOverlay(ordered[next-1]); err != nil {
+				if err := emit(ordered[next-1]); err != nil {
 					return err
+				}
+				if comparison == 0 {
+					return nil
 				}
 			}
 			return visit(key, value)
-		})
-		if err != nil {
+		}); err != nil {
 			return err
 		}
 	}
-	for next < len(ordered) {
-		if err := emitOverlay(ordered[next]); err != nil {
+	for ; next < len(ordered); next++ {
+		if err := emit(ordered[next]); err != nil {
 			return err
 		}
-		next++
 	}
 	return nil
+}
+
+func (o *logicalOverlay) rangePrefixRaw(
+	prefix []byte,
+	visit func(key, value []byte) error,
+) error {
+	ordered := o.sorted(func(entry *logicalOverlayEntry) bool {
+		return bytes.HasPrefix(o.key(entry), prefix)
+	})
+	return o.mergeRange(ordered, func(v func(key, value []byte) error) error {
+		return pointSnapshot{value: o.base, live: o.live}.rangePrefixRaw(prefix, v)
+	}, visit)
 }
 
 func (o *logicalOverlay) writeNet(batch *durable.WriteBatch) error {

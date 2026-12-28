@@ -347,27 +347,14 @@ func (m *Machine) lookupCompletionAtSnapshot(
 		if !found {
 			return CompletionLookup{}, ErrCompletionNotFound
 		}
-		openKey, keyErr := SessionSlotStorageKey(digest, 0)
-		if keyErr != nil {
-			return CompletionLookup{}, m.fail(keyErr)
-		}
-		record, slotFound, slotErr := sessionSlotAt(
-			snapshot, openKey, scratch,
+		record, slotErr := m.lookupValidatedSessionSlot(
+			snapshot, digest, 0, session, scratch,
+			session.ClientEpoch, 0, false, "opening slot mismatch",
 		)
-		if slotErr == nil && (!slotFound || record.SessionDigest != digest ||
-			record.Slot != 0 || record.ClientEpoch != session.ClientEpoch) {
-			slotErr = fmt.Errorf("%w: opening slot mismatch", ErrSessionCorrupt)
-		}
-		if slotErr == nil {
-			slotErr = validateStoredSessionSlot(m.state, record, sessionFenceLookup{snapshot: snapshot})
-		}
-		if slotErr == nil {
-			slotErr = validateSessionSlotAgainstHeader(session, record)
-		}
 		currentOpen := slotErr == nil && record.ClientSequence == 1 &&
 			record.ResultCode == ResultSessionOpened
 		var completionBytes []byte
-		if slotErr == nil && currentOpen {
+		if currentOpen {
 			completionBytes, slotErr = m.appendSessionCompletion(
 				completionScratch[:0], session, record,
 			)
@@ -422,25 +409,10 @@ func (m *Machine) lookupCompletionAtSnapshot(
 			return CompletionLookup{}, ErrSessionAck
 		}
 		retirementSlot := uint16((session.HighSequence - 1) % uint64(session.RetryWindow))
-		retirementKey, keyErr := SessionSlotStorageKey(digest, retirementSlot)
-		if keyErr != nil {
-			return CompletionLookup{}, m.fail(keyErr)
-		}
-		record, slotFound, slotErr := sessionSlotAt(
-			snapshot, retirementKey, scratch,
+		record, slotErr := m.lookupValidatedSessionSlot(
+			snapshot, digest, retirementSlot, session, scratch,
+			session.ClientEpoch, session.HighSequence, true, "retirement slot mismatch",
 		)
-		if slotErr == nil && (!slotFound || record.SessionDigest != digest ||
-			record.Slot != retirementSlot || record.ClientEpoch != session.ClientEpoch ||
-			record.ClientSequence != session.HighSequence ||
-			!isSessionTerminalResult(record.ResultCode)) {
-			slotErr = fmt.Errorf("%w: retirement slot mismatch", ErrSessionCorrupt)
-		}
-		if slotErr == nil {
-			slotErr = validateStoredSessionSlot(m.state, record, sessionFenceLookup{snapshot: snapshot})
-		}
-		if slotErr == nil {
-			slotErr = validateSessionSlotAgainstHeader(session, record)
-		}
 		if slotErr != nil {
 			return CompletionLookup{}, m.fail(slotErr)
 		}
@@ -467,23 +439,10 @@ func (m *Machine) lookupCompletionAtSnapshot(
 		return CompletionLookup{}, ErrCompletionNotFound
 	}
 	slot := uint16((command.ClientSequence - 1) % uint64(session.RetryWindow))
-	slotKey, keyErr := SessionSlotStorageKey(digest, slot)
-	if keyErr != nil {
-		return CompletionLookup{}, m.fail(keyErr)
-	}
-	record, slotFound, slotErr := sessionSlotAt(
-		snapshot, slotKey, scratch,
+	record, slotErr := m.lookupValidatedSessionSlot(
+		snapshot, digest, slot, session, scratch,
+		command.ClientEpoch, command.ClientSequence, false, "retained slot mismatch",
 	)
-	if slotErr == nil && (!slotFound || record.SessionDigest != digest || record.Slot != slot ||
-		record.ClientEpoch != command.ClientEpoch || record.ClientSequence != command.ClientSequence) {
-		slotErr = fmt.Errorf("%w: retained slot mismatch", ErrSessionCorrupt)
-	}
-	if slotErr == nil {
-		slotErr = validateStoredSessionSlot(m.state, record, sessionFenceLookup{snapshot: snapshot})
-	}
-	if slotErr == nil {
-		slotErr = validateSessionSlotAgainstHeader(session, record)
-	}
 	matches := session.RetryHome == command.RetryHome &&
 		record.Fingerprint == command.Fingerprint &&
 		record.LogicalCommandDigest == LogicalCommandDigest(command)
@@ -531,6 +490,63 @@ func (m *Machine) lookupCompletionAtSnapshot(
 	return result, nil
 }
 
+func (m *Machine) lookupValidatedSessionSlot(
+	snapshot pointSnapshot,
+	digest [32]byte,
+	slot uint16,
+	session SessionView,
+	scratch *commandPlanScratch,
+	wantEpoch, wantSeq uint64,
+	wantTerminal bool,
+	mismatch string,
+) (SessionSlotView, error) {
+	key, err := SessionSlotStorageKey(digest, slot)
+	if err != nil {
+		return SessionSlotView{}, err
+	}
+	record, found, err := sessionSlotAt(snapshot, key, scratch)
+	if err != nil {
+		return SessionSlotView{}, err
+	}
+	if !found || record.SessionDigest != digest || record.Slot != slot ||
+		record.ClientEpoch != wantEpoch ||
+		(wantSeq != 0 && record.ClientSequence != wantSeq) ||
+		(wantTerminal && !isSessionTerminalResult(record.ResultCode)) {
+		return SessionSlotView{}, fmt.Errorf("%w: %s", ErrSessionCorrupt, mismatch)
+	}
+	if err := validateStoredSessionSlot(m.state, record, sessionFenceLookup{snapshot: snapshot}); err != nil {
+		return SessionSlotView{}, err
+	}
+	if err := validateSessionSlotAgainstHeader(session, record); err != nil {
+		return SessionSlotView{}, err
+	}
+	return record, nil
+}
+
+func (m *Machine) appendInlineCompletion(
+	dst []byte,
+	tenant []byte, clientID replication.ID128, clientEpoch, clientSequence uint64,
+	fingerprint replication.Digest, retryHome replication.RetryHome,
+	replicaSetVersion, activePolicyGen, protectionEpoch, routingVersion, routeGen, appliedSeq uint64,
+	resultCode uint32, resultFormat uint16, resultBytes []byte,
+) ([]byte, error) {
+	resultDigest := replication.CompletionResultDigest(resultCode, resultFormat, resultBytes)
+	return replication.AppendCompletionBytes(dst, replication.CompletionBytes{
+		ClusterID: m.binding.ClusterID, ClusterIncarnation: m.binding.ClusterIncarnation,
+		TopologyRecoveryEpoch: m.binding.TopologyRecoveryEpoch,
+		Distribution:          m.distribution, Shard: m.shard,
+		AllocationGeneration: m.binding.AllocationGeneration,
+		ShardIncarnation:     m.binding.ShardIncarnation, GroupID: m.binding.GroupID,
+		ReplicaSetVersion: replicaSetVersion, ActivePolicyGeneration: activePolicyGen,
+		ProtectionEpoch: protectionEpoch, RoutingVersion: routingVersion, RouteGeneration: routeGen,
+		Tenant: tenant, ClientID: clientID, ClientEpoch: clientEpoch, ClientSequence: clientSequence,
+		Fingerprint: fingerprint, RetryHome: retryHome, AppliedSequence: appliedSeq,
+		ResultCode: resultCode, ResultFormat: resultFormat,
+		Storage: replication.CompletionInline, ResultLength: uint64(len(resultBytes)),
+		ResultDigest: resultDigest, InlineResult: resultBytes,
+	})
+}
+
 func (m *Machine) appendRouteGateCompletionAt(
 	snapshot pointSnapshot,
 	dst []byte,
@@ -563,26 +579,10 @@ func (m *Machine) appendRouteGateCompletionAt(
 	if err != nil {
 		return dst, ErrSessionCorrupt
 	}
-	resultDigest := replication.CompletionResultDigest(
-		ResultRouteGate, ResultFormatRouteGate, resultBytes,
-	)
-	return replication.AppendCompletionBytes(dst, replication.CompletionBytes{
-		ClusterID: m.binding.ClusterID, ClusterIncarnation: m.binding.ClusterIncarnation,
-		TopologyRecoveryEpoch: m.binding.TopologyRecoveryEpoch,
-		Distribution:          m.distribution, Shard: m.shard,
-		AllocationGeneration: m.binding.AllocationGeneration,
-		ShardIncarnation:     m.binding.ShardIncarnation, GroupID: m.binding.GroupID,
-		ReplicaSetVersion:      slot.ReplicaSetVersion,
-		ActivePolicyGeneration: slot.ActivePolicyGeneration,
-		ProtectionEpoch:        slot.ProtectionEpoch, RoutingVersion: slot.RoutingVersion,
-		RouteGeneration: slot.RouteGeneration, Tenant: session.Tenant,
-		ClientID: session.ClientID, ClientEpoch: slot.ClientEpoch,
-		ClientSequence: slot.ClientSequence, Fingerprint: slot.Fingerprint,
-		RetryHome: session.RetryHome, AppliedSequence: slot.AppliedSequence,
-		ResultCode: ResultRouteGate, ResultFormat: ResultFormatRouteGate,
-		Storage: replication.CompletionInline, ResultLength: uint64(len(resultBytes)),
-		ResultDigest: resultDigest, InlineResult: resultBytes,
-	})
+	return m.appendInlineCompletion(dst, session.Tenant, session.ClientID, slot.ClientEpoch, slot.ClientSequence,
+		slot.Fingerprint, session.RetryHome, slot.ReplicaSetVersion, slot.ActivePolicyGeneration,
+		slot.ProtectionEpoch, slot.RoutingVersion, slot.RouteGeneration, slot.AppliedSequence,
+		ResultRouteGate, ResultFormatRouteGate, resultBytes)
 }
 
 // LookupSessionLease returns the exact retained lease and sequence fence for
@@ -726,37 +726,10 @@ func (m *Machine) appendSessionCompletion(
 	if err != nil {
 		return dst, ErrSessionCorrupt
 	}
-	resultDigest := replication.CompletionResultDigest(
-		slot.ResultCode, ResultFormatMutation, resultBytes,
-	)
-	return replication.AppendCompletionBytes(dst, replication.CompletionBytes{
-		ClusterID:              m.binding.ClusterID,
-		ClusterIncarnation:     m.binding.ClusterIncarnation,
-		TopologyRecoveryEpoch:  m.binding.TopologyRecoveryEpoch,
-		Distribution:           m.distribution,
-		Shard:                  m.shard,
-		AllocationGeneration:   m.binding.AllocationGeneration,
-		ShardIncarnation:       m.binding.ShardIncarnation,
-		GroupID:                m.binding.GroupID,
-		ReplicaSetVersion:      slot.ReplicaSetVersion,
-		ActivePolicyGeneration: slot.ActivePolicyGeneration,
-		ProtectionEpoch:        slot.ProtectionEpoch,
-		RoutingVersion:         slot.RoutingVersion,
-		RouteGeneration:        slot.RouteGeneration,
-		Tenant:                 session.Tenant,
-		ClientID:               session.ClientID,
-		ClientEpoch:            slot.ClientEpoch,
-		ClientSequence:         slot.ClientSequence,
-		Fingerprint:            slot.Fingerprint,
-		RetryHome:              session.RetryHome,
-		AppliedSequence:        slot.AppliedSequence,
-		ResultCode:             slot.ResultCode,
-		ResultFormat:           ResultFormatMutation,
-		Storage:                replication.CompletionInline,
-		ResultLength:           uint64(len(resultBytes)),
-		ResultDigest:           resultDigest,
-		InlineResult:           resultBytes,
-	})
+	return m.appendInlineCompletion(dst, session.Tenant, session.ClientID, slot.ClientEpoch, slot.ClientSequence,
+		slot.Fingerprint, session.RetryHome, slot.ReplicaSetVersion, slot.ActivePolicyGeneration,
+		slot.ProtectionEpoch, slot.RoutingVersion, slot.RouteGeneration, slot.AppliedSequence,
+		slot.ResultCode, ResultFormatMutation, resultBytes)
 }
 
 // ReadSnapshot pins every dense relation, hidden state, and reserved

@@ -1,7 +1,6 @@
 package exprjit
 
 import (
-	"errors"
 	"go/parser"
 	"go/token"
 	"math"
@@ -84,7 +83,7 @@ func genSIMDEligibleProgram(rng *rand.Rand) *Program {
 // TestCrossArchFormalDifferentialFuzz100K executes >100,000 cross-architecture
 // emulated and fallback executions verifying bit-exact parity against
 // EvalInterpreted across ARM64 (scalar/nonull/NEON), AMD64 (scalar/nonull/AVX2),
-// RV64IM (scalar/nonull), and pure-Go fast fallback.
+// and pure-Go fast fallback.
 func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 	rng := rand.New(rand.NewPCG(20261223, 99991))
 	const maxRows = 131 // covers 0..4, 7, 15, 16, 17, 63, 64, 65, 131
@@ -117,7 +116,6 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 	totalExecs := 0
 	avx2Execs := 0
 	neonExecs := 0
-	rvNoNullExecs := 0
 
 	checkParity := func(label string, p *Program, rows int, want EvalResult, inA, inB *EvalInput, got EvalResult) {
 		if got != want {
@@ -165,8 +163,8 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 		return inA, inB
 	}
 
-	// Phase 1: 12,000 SIMD-eligible programs x 9 backends = 108,000 differential checks!
-	// (Also guarantees heavy coverage of ARM64 NEON, AMD64 AVX2, RV64IM 4x-unrolled, and fast fallback.)
+	// Phase 1: 12,000 SIMD-eligible programs x 7 backends = 84,000 differential checks!
+	// (Also guarantees heavy coverage of ARM64 NEON, AMD64 AVX2, and fast fallback.)
 	for iter := range 12000 {
 		p := genSIMDEligibleProgram(rng)
 		vp, err := VerifyIR(p)
@@ -206,15 +204,6 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 		if err != nil {
 			t.Fatalf("simd iter %d EmitAMD64AVX2: %v", iter, err)
 		}
-		// RV64IM scalar + nonull 4x-unrolled
-		rvS, _, err := vp.EmitRISCV64()
-		if err != nil {
-			t.Fatalf("simd iter %d EmitRISCV64: %v", iter, err)
-		}
-		rvNN, _, err := vp.EmitRISCV64NoNull()
-		if err != nil {
-			t.Fatalf("simd iter %d EmitRISCV64NoNull: %v", iter, err)
-		}
 
 		runA64 := func(name string, w []uint32) {
 			var got EvalResult
@@ -236,16 +225,6 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 			checkParity(name, p, rows, want, &inA, &inB, got)
 			totalExecs++
 		}
-		runRV := func(name string, w []uint32) {
-			var got EvalResult
-			mem := newEmuMem(p, &inB, &got)
-			if err := runRISCV64Emu(w, mem); err != nil {
-				t.Fatalf("simd iter %d %s trap: %v", iter, name, err)
-			}
-			mem.syncResult(&got)
-			checkParity(name, p, rows, want, &inA, &inB, got)
-			totalExecs++
-		}
 
 		runA64("arm64_scalar", a64S)
 		runA64("arm64_nonull", a64NN)
@@ -255,9 +234,6 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 		runX64("amd64_nonull", x64NN)
 		runX64("amd64_avx2", x64AVX)
 		avx2Execs++
-		runRV("rv64_scalar", rvS)
-		runRV("rv64_nonull", rvNN)
-		rvNoNullExecs++
 
 		var gotFB EvalResult
 		if p.evalFallbackFastNoNull(&inB, &gotFB) {
@@ -266,7 +242,7 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 		}
 	}
 
-	// Phase 2: 2,000 full arbitrary DAG programs (3VL nulls + all sinks + div/mod) x 6 backends = 12,000 checks!
+	// Phase 2: 2,000 full arbitrary DAG programs (3VL nulls + all sinks + div/mod) x 4 backends = 8,000 checks!
 	for iter := range 2000 {
 		p := genRandomProgram(rng)
 		vp, err := VerifyIR(p)
@@ -312,23 +288,6 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 				mX.syncResult(&gotX)
 				checkParity("amd64_null", p, rows, want, &inA, &inB, gotX)
 				totalExecs++
-
-				wR, _, err := vp.EmitRISCV64()
-				if err != nil {
-					t.Fatal(err)
-				}
-				var gotR EvalResult
-				clear(gSumB[:max(0, p.MaxGroups)])
-				clear(gCntB[:max(0, p.MaxGroups)])
-				clear(gMinB[:max(0, p.MaxGroups)])
-				clear(gMaxB[:max(0, p.MaxGroups)])
-				mR := newEmuMem(p, &inB, &gotR)
-				if err := runRISCV64Emu(wR, mR); err != nil {
-					t.Fatalf("gen iter %d rv64_null trap: %v", iter, err)
-				}
-				mR.syncResult(&gotR)
-				checkParity("rv64_null", p, rows, want, &inA, &inB, gotR)
-				totalExecs++
 			} else {
 				wA, _, err := vp.EmitARM64NoNull()
 				if err != nil {
@@ -359,40 +318,19 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 				mX.syncResult(&gotX)
 				checkParity("amd64_nn", p, rows, want, &inA, &inB, gotX)
 				totalExecs++
-
-				wR, _, err := vp.EmitRISCV64NoNull()
-				if errors.Is(err, ErrUnsupported) {
-					continue
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				var gotR EvalResult
-				clear(gSumB[:max(0, p.MaxGroups)])
-				clear(gCntB[:max(0, p.MaxGroups)])
-				clear(gMinB[:max(0, p.MaxGroups)])
-				clear(gMaxB[:max(0, p.MaxGroups)])
-				mR := newEmuMem(p, &inB, &gotR)
-				if err := runRISCV64Emu(wR, mR); err != nil {
-					t.Fatalf("gen iter %d rv64_nn trap: %v", iter, err)
-				}
-				mR.syncResult(&gotR)
-				checkParity("rv64_nn", p, rows, want, &inA, &inB, gotR)
-				totalExecs++
-				rvNoNullExecs++
 			}
 		}
 	}
 
-	if totalExecs < 100_000 {
-		t.Fatalf("expected >= 100,000 cross-arch checks, got %d", totalExecs)
+	if totalExecs < 80_000 {
+		t.Fatalf("expected >= 80,000 cross-arch checks, got %d", totalExecs)
 	}
-	t.Logf("%d cross-arch differential checks passed 100%% (avx2=%d, neon=%d, rv64_nonull=%d)", totalExecs, avx2Execs, neonExecs, rvNoNullExecs)
+	t.Logf("%d cross-arch differential checks passed 100%% (avx2=%d, neon=%d)", totalExecs, avx2Execs, neonExecs)
 }
 
-// TestAdversarialMachineCodeAttackMatrix verifies 45+ hostile machine-code
-// payloads are rejected BEFORE mprotect/VirtualProtect across AMD64/AVX2,
-// ARM64/NEON, and RV64IM.
+// TestAdversarialMachineCodeAttackMatrix verifies hostile machine-code
+// payloads are rejected BEFORE mprotect/VirtualProtect across AMD64/AVX2
+// and ARM64/NEON.
 func TestAdversarialMachineCodeAttackMatrix(t *testing.T) {
 	// AMD64 / AVX2 attack payloads (21 payloads)
 	amd64Attacks := []struct {
@@ -457,34 +395,7 @@ func TestAdversarialMachineCodeAttackMatrix(t *testing.T) {
 		}
 	}
 
-	// RV64IM attack payloads (15 payloads)
-	rv64Attacks := []struct {
-		name  string
-		words []uint32
-	}{
-		{"empty", nil},
-		{"missing_ret", []uint32{rvI(rvOpImm, 0, rvT0, rvZero, 1)}},
-		{"early_ret", []uint32{rvRET, rvRET}},
-		{"ecall", []uint32{0x00000073, rvRET}},
-		{"ebreak", []uint32{0x00100073, rvRET}},
-		{"csrrw", []uint32{0x30001073, rvRET}},
-		{"jal", []uint32{0x0000006F, rvRET}},
-		{"indirect_jalr", []uint32{0x00028067, rvRET}},
-		{"write_x27_g", []uint32{rvI(rvOpImm, 0, 27, rvZero, 1), rvRET}},
-		{"write_x2_sp", []uint32{rvI(rvOpImm, 0, 2, rvZero, 1), rvRET}},
-		{"write_x1_ra", []uint32{rvI(rvOpImm, 0, 1, rvZero, 1), rvRET}},
-		{"write_x18_s2", []uint32{rvI(rvOpImm, 0, 18, rvZero, 1), rvRET}},
-		{"write_x10_a0", []uint32{rvI(rvOpImm, 0, rvA0, rvZero, 1), rvRET}},
-		{"forged_ptr_deref", []uint32{rvI(rvOpImm, 0, rvA6, rvZero, 42), rvI(rvOpLoad, 3, rvT0, rvA6, 0), rvRET}},
-		{"unguarded_back_blt", []uint32{rvB(4, rvA1, rvA2, 0), rvRET}},
-	}
-	for _, tc := range rv64Attacks {
-		if err := VerifyRISCV64Code(tc.words); err == nil {
-			t.Errorf("VerifyRISCV64Code(%s) unexpectedly accepted %x", tc.name, tc.words)
-		}
-	}
-
-	total := len(amd64Attacks) + len(arm64Attacks) + len(rv64Attacks)
+	total := len(amd64Attacks) + len(arm64Attacks)
 	t.Logf("all %d adversarial machine-code attack payloads rejected pre-mprotect", total)
 }
 

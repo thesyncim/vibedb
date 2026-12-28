@@ -19,30 +19,26 @@ func planRequestLedgerComplete(plan requestLedgerCommandPlan, command requestled
 	if rows.head.Revision != command.ExpectedRevision || rows.pendingFound || !rows.continuationFound ||
 		rows.terminalFound || rows.payloadBuildFound || !rows.preparedFound || !rows.schemaPinFound ||
 		rows.schemaPin.Phase != requestledger.SchemaPinReleased {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	expected, err := requestledger.NewTerminal(
 		rows.head, rows.prepared, rows.schemaPin, command.Revision,
 	)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	expectedRaw, err := requestledger.AppendTerminal(nil, expected)
 	if err != nil || !bytes.Equal(expectedRaw, command.Payload) {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.MarkTerminal(rows.head, rows.prepared, rows.schemaPin, terminal)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
-	materialized := materializedRequestLedgerRows(rows)
-	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
-	if !ok {
-		return plan, ErrStateCorrupt
-	}
-	materialized.preparedBytes, materialized.schemaPinBytes = 0, 0
-	afterReserved, ok := requestLedgerReservedBytes(next, materialized)
-	if !ok {
+	beforeMat := materializedRequestLedgerRows(rows)
+	afterMat := beforeMat
+	afterMat.preparedBytes, afterMat.schemaPinBytes = 0, 0
+	if !applyReservedDelta(&plan, rows.head, next, beforeMat, afterMat) {
 		return plan, ErrStateCorrupt
 	}
 	key := requestledger.AppendTerminalKey(nil, command.Home, command.KeyDigest)
@@ -53,7 +49,6 @@ func planRequestLedgerComplete(plan requestLedgerCommandPlan, command requestled
 	plan.delta.rows--
 	plan.delta.residentBytes += int64(len(key)+len(command.Payload)) -
 		int64(len(preparedKey)+len(rows.preparedRaw)+len(schemaKey)+len(rows.schemaPinRaw))
-	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	return replaceRequestLedgerHead(plan, rows, next)
 }
 
@@ -70,27 +65,22 @@ func planRequestLedgerPrepareTerminal(
 	if rows.head.Revision != command.ExpectedRevision || rows.head.Phase != requestledger.PhaseSealed ||
 		rows.pendingFound || !rows.continuationFound || rows.payloadBuildFound ||
 		rows.preparedFound || rows.schemaPinFound || rows.head.CleanupBuildDigest != (requestledger.Digest{}) {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	next, err := requestledger.MarkTerminalPrepared(rows.head, rows.continuation, prepared)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
-	materialized := materializedRequestLedgerRows(rows)
-	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
-	if !ok {
-		return plan, ErrStateCorrupt
-	}
-	materialized.preparedBytes = len(command.Payload)
-	afterReserved, ok := requestLedgerReservedBytes(next, materialized)
-	if !ok {
+	beforeMat := materializedRequestLedgerRows(rows)
+	afterMat := beforeMat
+	afterMat.preparedBytes = len(command.Payload)
+	if !applyReservedDelta(&plan, rows.head, next, beforeMat, afterMat) {
 		return plan, ErrStateCorrupt
 	}
 	preparedKey := requestledger.AppendPreparedTerminalKey(nil, command.Home, command.KeyDigest)
 	plan.rows = append(plan.rows, newTransactionPut(preparedKey, command.Payload))
 	plan.delta.residentBytes += int64(len(preparedKey) + len(command.Payload))
 	plan.delta.rows++
-	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	return replaceRequestLedgerHead(plan, rows, next)
 }
 
@@ -111,16 +101,16 @@ func planRequestLedgerReleaseSchemaPin(
 	}
 	if rows.head.Revision != command.ExpectedRevision || rows.head.Phase != requestledger.PhasePrepared ||
 		!rows.preparedFound || rows.schemaPinFound {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	expected, err := requestledger.NewSchemaPinRelease(rows.head, rows.prepared, command.Revision, intent.Command)
 	if err != nil || expected.RecordDigest != intent.RecordDigest || !requestLedgerSchemaReleaseCommandAvailable(intent) {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	nested, err := executionpin.OpenCommand(intent.Command)
 	if err != nil || applied == 0 || nested.AuthorityNode != executionpin.ID(outer.ClientID) ||
 		nested.Binding.LedgerHomeGroup != executionpin.ID(outer.GroupID) {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	pin, found, err := executionPinRecordAt(snapshot, nested.PinID)
 	if err != nil {
@@ -130,7 +120,7 @@ func planRequestLedgerReleaseSchemaPin(
 	// first and invalidates this lease, or observes its terminal release. There
 	// is no pending native command for another gateway to replay.
 	if !found || pin.Status != executionpin.StatusActive {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	authority, err := executionpin.ReleaseAuthorityDigest(intent.Command)
 	if err != nil {
@@ -140,7 +130,7 @@ func planRequestLedgerReleaseSchemaPin(
 	// lease certificate, live or expired.
 	transition := executionpin.Apply(pin, true, nested, applied, hlc.Timestamp{}, authority, executionpin.Digest(sha256.Sum256(intent.Command)))
 	if transition.Reason != executionpin.ReasonApplied || !transition.Mutated || transition.Record.Status != executionpin.StatusReleased {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	proof, err := executionpin.CompletionFromRecord(executionpin.OperationRelease, transition.Record)
 	if err != nil {
@@ -158,14 +148,10 @@ func planRequestLedgerReleaseSchemaPin(
 	if err != nil {
 		return plan, err
 	}
-	materialized := materializedRequestLedgerRows(rows)
-	beforeReserved, ok := requestLedgerReservedBytes(rows.head, materialized)
-	if !ok {
-		return plan, ErrStateCorrupt
-	}
-	materialized.schemaPinBytes = len(encodedRelease)
-	afterReserved, ok := requestLedgerReservedBytes(next, materialized)
-	if !ok {
+	beforeMat := materializedRequestLedgerRows(rows)
+	afterMat := beforeMat
+	afterMat.schemaPinBytes = len(encodedRelease)
+	if !applyReservedDelta(&plan, rows.head, next, beforeMat, afterMat) {
 		return plan, ErrStateCorrupt
 	}
 	key := requestledger.AppendSchemaPinReleaseKey(nil, command.Home, command.KeyDigest)
@@ -189,7 +175,6 @@ func planRequestLedgerReleaseSchemaPin(
 		int64(executionPinActiveStorageKeyBytes+executionPinActiveValueBytes)
 	plan.delta.rows++
 	plan.delta.residentBytes += int64(len(key) + len(encodedRelease))
-	plan.delta.reservedBytes += int64(afterReserved) - int64(beforeReserved)
 	return replaceRequestLedgerHead(plan, rows, next)
 }
 
@@ -198,7 +183,7 @@ func planRequestLedgerAck(plan requestLedgerCommandPlan, command requestledger.C
 	if !rows.headFound || !rows.terminalFound || rows.head.Phase != requestledger.PhaseTerminal ||
 		rows.head.Revision != command.ExpectedRevision || request.TerminalRevision != rows.terminal.Revision ||
 		request.ResultDigest != rows.terminal.ResultDigest || request.AckToken != rows.terminal.AckToken {
-		return witnessedRequestLedgerConflict(plan, rows.head.Revision, rows.head.Phase, rows.headRaw), nil
+		return headConflict(plan, rows), nil
 	}
 	prior, err := requestLedgerPriorBytes(snapshot, rows)
 	if err != nil {
@@ -228,7 +213,7 @@ func planRequestLedgerGC(plan requestLedgerCommandPlan, command requestledger.Co
 	}
 	request, ok := command.GCRequest()
 	if !ok {
-		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
+		return ackConflict(plan, rows), nil
 	}
 	if command.Revision == rows.ack.Revision && requestledger.SameAckGCTransition(rows.ack, request) {
 		return witnessedRequestLedgerApplied(
@@ -236,11 +221,11 @@ func planRequestLedgerGC(plan requestLedgerCommandPlan, command requestledger.Co
 		), nil
 	}
 	if request.ExpectedAckDigest != rows.ack.AckDigest {
-		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
+		return ackConflict(plan, rows), nil
 	}
 	if rows.ack.GCPhase != requestledger.AckGCCollecting ||
 		command.ExpectedRevision != rows.ack.Revision || snapshot.overlay != nil || snapshot.value == nil && snapshot.live == nil {
-		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
+		return ackConflict(plan, rows), nil
 	}
 	prefix := requestledger.AppendHeadKey(nil, command.Home, command.KeyDigest)
 	prefix = prefix[:1+len(command.Home)+len(command.KeyDigest)]
@@ -272,14 +257,14 @@ func planRequestLedgerGC(plan requestLedgerCommandPlan, command requestledger.Co
 		return plan, err
 	}
 	if selected == 0 || reclaimed == 0 || reclaimed > rows.ack.PriorEncodedBytes-rows.ack.ReclaimedBytes {
-		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
+		return ackConflict(plan, rows), nil
 	}
 	final := !more && reclaimed == rows.ack.PriorEncodedBytes-rows.ack.ReclaimedBytes
 	next, err := requestledger.AdvanceAckGC(
 		rows.ack, request, command.Revision, rows.ack.GCCursor+uint64(selected), reclaimed, final,
 	)
 	if err != nil {
-		return witnessedRequestLedgerConflict(plan, rows.ack.Revision, requestledger.PhaseAcked, rows.ackRaw), nil
+		return ackConflict(plan, rows), nil
 	}
 	plan, err = planRequestLedgerSequencedAckGCComplete(plan, rows, next, snapshot)
 	if err != nil {

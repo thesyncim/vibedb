@@ -157,19 +157,12 @@ func (m *Machine) activateAppliedSplitCapture(command replication.CommandView, a
 		m.splitCaptureActivation, m.splitCapture = &a, adopted
 		return nil
 	}
-	if m.options.TransitionCaptureFactory == nil || m.capture != nil {
+	if m.capture != nil {
 		return ErrSplitCaptureActivation
 	}
-	capture, err := m.options.TransitionCaptureFactory(a)
-	if err != nil || capture == nil {
-		return errors.Join(err, ErrSplitCaptureActivation)
-	}
-	if m.reservedCaptureTarget.Table == nil &&
-		capture.Target().Table != nil &&
-		capture.Target().Name == TransitionCaptureTableName {
-		if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
-			return err
-		}
+	capture, err := m.openSplitCapture(a, m.options.TransitionCaptureFactory)
+	if err != nil {
+		return err
 	}
 	m.splitCaptureActivation = &a
 	if err := m.beginTransitionCapture(capture); err != nil {
@@ -177,6 +170,27 @@ func (m *Machine) activateAppliedSplitCapture(command replication.CommandView, a
 	}
 	m.splitCapture = capture
 	return nil
+}
+
+func (m *Machine) openSplitCapture(
+	activation SplitCaptureActivation,
+	factory func(SplitCaptureActivation) (TransitionCapture, error),
+) (TransitionCapture, error) {
+	if factory == nil {
+		return nil, ErrSplitCaptureActivation
+	}
+	capture, err := factory(activation)
+	if err != nil || capture == nil {
+		return nil, errors.Join(err, ErrSplitCaptureActivation)
+	}
+	if m.reservedCaptureTarget.Table == nil &&
+		capture.Target().Table != nil &&
+		capture.Target().Name == TransitionCaptureTableName {
+		if err := m.attachTransitionCaptureTargetLocked(capture.Target()); err != nil {
+			return nil, err
+		}
+	}
+	return capture, nil
 }
 
 func (m *Machine) retireSplitCaptureOnOwnershipEpochLocked() {

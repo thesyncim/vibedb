@@ -113,6 +113,64 @@ func PrepareStagedSnapshotFromCertifiedImage(
 	)
 }
 
+func prepareStagedCaptureSnapshot(
+	cutSnapshot *durable.DatabaseSnapshot,
+	capture TransitionCaptureTarget,
+) (uint64, [sha256.Size]byte, error) {
+	if capture.Table == nil && capture.Name == "" {
+		return 0, snapshotArtifactEmptyCaptureImageDigest(), nil
+	}
+	captureSnapshot, ok := cutSnapshot.Table(capture.Name)
+	if !ok || captureSnapshot == nil || captureSnapshot.Generation() == 0 || captureSnapshot.Len() != 0 {
+		return 0, [sha256.Size]byte{}, ErrStagedSnapshot
+	}
+	digest, err := snapshotArtifactOpaqueImageDigest(captureSnapshot)
+	if err != nil || digest != snapshotArtifactEmptyCaptureImageDigest() {
+		return 0, [sha256.Size]byte{}, errors.Join(ErrStagedSnapshot, err)
+	}
+	return captureSnapshot.Generation(), digest, nil
+}
+
+func anchorStagedSnapshotState(
+	prepared openInputs,
+	bootstrap *pb.Snapshot,
+	systemSnapshot *durable.Snapshot,
+	options *Options,
+	cut StagedSnapshotCut,
+	imageDigest [sha256.Size]byte,
+	placementDigest [sha256.Size]byte,
+) (State, []byte, bool, error) {
+	dataChainDigest, err := dataChainSeedDigest(prepared.applyContract, imageDigest)
+	if err != nil {
+		return State{}, nil, false, err
+	}
+	state := State{
+		Binding: prepared.binding, Applied: cut.Applied, LastTerm: cut.Term,
+		LastKind: RecordImportedSnapshot, LastEntryType: pb.EntryNormal,
+		LastEntryDigest: cut.EntryDigest, DataChainDigest: dataChainDigest,
+		ApplyContractDigest: prepared.applyContract,
+		ConfState:           cloneConfState(bootstrap.GetMetadata().GetConfState()),
+		ReplicaSetVersion:   1, BootstrapDigest: prepared.bootstrapDigest,
+		SnapshotBaseDigest:      prepared.bootstrapDigest,
+		SessionEpochHighWater:   cut.Applied,
+		RelationPlacementDigest: placementDigest,
+		CommitClock:             cut.CommitClock,
+		ContentApplied:          cut.Applied,
+	}
+	if err := validateState(state); err != nil {
+		return State{}, nil, false, fmt.Errorf("%w: %v", ErrStagedSnapshot, err)
+	}
+	current, present, _, scanErr := scanSystemSnapshot(systemSnapshot, options, routeGateRecordLimit(), nil)
+	if scanErr != nil || current.SessionCount != 0 || present && !equalState(current, state) {
+		return State{}, nil, false, errors.Join(ErrStagedSnapshot, scanErr)
+	}
+	stateEnvelope, err := AppendState(nil, state)
+	if err != nil {
+		return State{}, nil, false, err
+	}
+	return state, stateEnvelope, present, nil
+}
+
 func prepareStagedSnapshot(
 	binding Binding,
 	bootstrap *pb.Snapshot,
@@ -158,21 +216,9 @@ func prepareStagedSnapshot(
 	if userGeneration == 0 {
 		return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
 	}
-	var captureGeneration uint64
-	captureDigest := snapshotArtifactEmptyCaptureImageDigest()
-	if hasCapture {
-		captureSnapshot, captureOK := cutSnapshot.Table(captureTarget.Name)
-		if !captureOK || captureSnapshot == nil {
-			return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
-		}
-		captureGeneration = captureSnapshot.Generation()
-		if captureGeneration == 0 || captureSnapshot.Len() != 0 {
-			return nil, errors.Join(ErrStagedSnapshot, cutSnapshot.Close())
-		}
-		captureDigest, err = snapshotArtifactOpaqueImageDigest(captureSnapshot)
-		if err != nil || captureDigest != snapshotArtifactEmptyCaptureImageDigest() {
-			return nil, errors.Join(ErrStagedSnapshot, err, cutSnapshot.Close())
-		}
+	captureGeneration, captureDigest, err := prepareStagedCaptureSnapshot(&cutSnapshot, captureTarget)
+	if err != nil {
+		return nil, errors.Join(err, cutSnapshot.Close())
 	}
 
 	var imageDigest [sha256.Size]byte
@@ -216,39 +262,12 @@ func prepareStagedSnapshot(
 	if err != nil {
 		return nil, errors.Join(err, cutSnapshot.Close())
 	}
-	dataChainDigest, err := dataChainSeedDigest(prepared.applyContract, imageDigest)
-	if err != nil {
-		return nil, errors.Join(err, cutSnapshot.Close())
-	}
-	state := State{
-		Binding: prepared.binding, Applied: cut.Applied, LastTerm: cut.Term,
-		LastKind: RecordImportedSnapshot, LastEntryType: pb.EntryNormal,
-		LastEntryDigest: cut.EntryDigest, DataChainDigest: dataChainDigest,
-		ApplyContractDigest: prepared.applyContract,
-		ConfState:           cloneConfState(bootstrap.GetMetadata().GetConfState()),
-		ReplicaSetVersion:   1, BootstrapDigest: prepared.bootstrapDigest,
-		SnapshotBaseDigest: prepared.bootstrapDigest,
-		// Split children do not inherit the source session image yet. Fence every
-		// epoch that could have been allocated before this certified source cut,
-		// so a delayed command cannot create a fresh child-local session.
-		SessionEpochHighWater: cut.Applied,
-		CommitClock:           cut.CommitClock,
-		ContentApplied:        cut.Applied,
-	}
-	if err := validateState(state); err != nil {
-		return nil, errors.Join(
-			fmt.Errorf("%w: %v", ErrStagedSnapshot, err), cutSnapshot.Close(),
-		)
-	}
-	current, present, _, scanErr := scanSystemSnapshot(systemSnapshot, &options, routeGateRecordLimit(), nil)
+	state, stateEnvelope, present, stateErr := anchorStagedSnapshotState(
+		prepared, bootstrap, systemSnapshot, &options, cut, imageDigest, [sha256.Size]byte{},
+	)
 	closeErr := cutSnapshot.Close()
-	if scanErr != nil || closeErr != nil || current.SessionCount != 0 ||
-		present && !equalState(current, state) {
-		return nil, errors.Join(ErrStagedSnapshot, scanErr, closeErr)
-	}
-	stateEnvelope, err := AppendState(nil, state)
-	if err != nil {
-		return nil, err
+	if stateErr != nil || closeErr != nil {
+		return nil, errors.Join(stateErr, closeErr)
 	}
 	manifest := SnapshotArtifactManifest{
 		State:              cloneState(state),
@@ -306,15 +325,6 @@ func (p *StagedSnapshotPreparation) SeedMember() string {
 		return ""
 	}
 	return systemTableName
-}
-
-// UserMember returns the imported table whose exact pinned generation was
-// authenticated by the preparation scan.
-func (p *StagedSnapshotPreparation) UserMember() string {
-	if p == nil {
-		return ""
-	}
-	return p.prepared.userName
 }
 
 // UserGeneration returns the exact imported table generation pinned by

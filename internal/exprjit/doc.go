@@ -1,5 +1,5 @@
 // Package exprjit compiles verified, pure, branch-bounded SQL expression DAGs
-// into native machine code for ARM64, AMD64 (SysV and Windows x64), and RV64IM/D,
+// into native machine code for ARM64 and AMD64 (SysV and Windows x64),
 // with strict W^X memory protection, static instruction verification, and a
 // compile-time differential oracle self-check.
 //

@@ -1,4 +1,4 @@
-//go:build !nojit && (((arm64 || amd64 || riscv64) && unix) || ((arm64 || amd64) && windows))
+//go:build !nojit && (arm64 || amd64) && (unix || windows)
 
 package exprjit
 
@@ -360,23 +360,6 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, error) {
 			return raw, noNullRaw, nil
 		}
 		return raw, nil, nil
-	case "riscv64":
-		if vp.Program.Sink == SinkHashGroupSum {
-			_, raw, err := vp.EmitRISCV64Hash()
-			return raw, nil, err
-		}
-		if vp.UsesF64 {
-			_, raw, err := vp.EmitRISCV64F64()
-			return raw, nil, err
-		}
-		_, raw, err := vp.EmitRISCV64()
-		if err != nil {
-			return nil, nil, err
-		}
-		if _, noNullRaw, nerr := vp.EmitRISCV64NoNull(); nerr == nil {
-			return raw, noNullRaw, nil
-		}
-		return raw, nil, nil
 	default:
 		return nil, nil, ErrUnsupported
 	}
@@ -402,8 +385,6 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 		} else {
 			return &CompiledPacked{q: q, pl: pl}, nil
 		}
-	case "riscv64":
-		_, raw, err = EmitRISCV64Packed(pl)
 	default:
 		return &CompiledPacked{q: q, pl: pl}, nil
 	}

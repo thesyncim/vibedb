@@ -9,6 +9,56 @@ import (
 	"math"
 )
 
+func finishCoordinatorStage(
+	plan transactionCommandPlan,
+	command replication.CommandView,
+	control distributedtxn.ReplicatedCommand,
+	controlKey [transactionControlStorageKeyBytes]byte,
+	payloadBytes []byte,
+	durableControl TransactionControl,
+	extraRows int64,
+	extraBytes uint64,
+) (transactionCommandPlan, error) {
+	payloadRecord, err := AppendTransactionCoordinatorPayload(
+		nil, control.ID, control.PayloadKind, payloadBytes,
+	)
+	if err != nil {
+		return transactionCommandPlan{}, err
+	}
+	payloadKey, _ := TransactionCoordinatorPayloadStorageKey(control.ID)
+	controlSize, _ := TransactionControlResidentBytes(0)
+	payloadSize, err := TransactionCoordinatorPayloadResidentBytes(len(payloadBytes))
+	if err != nil {
+		return transactionCommandPlan{}, err
+	}
+	durableControl.ID = control.ID
+	durableControl.Role = control.Role
+	durableControl.State = uint8(distributedtxn.CoordinatorStaging)
+	durableControl.PayloadKind = control.PayloadKind
+	durableControl.ControllerEpoch = control.ControllerEpoch
+	durableControl.ExecutionPinDigest = control.ExecutionPinDigest
+	durableControl.BeginWall = control.BeginWall
+	durableControl.CoordinatorGroup = command.GroupID
+	durableControl.CoordinatorShardIncarnation = command.ShardIncarnation
+	durableControl.CoordinatorAllocation = command.AllocationGeneration
+	durableControl.ResidentControlBytes = controlSize
+	durableControl.ResidentPayloadBytes = payloadSize
+	encodedControl, err := AppendTransactionControl(nil, durableControl)
+	if err != nil {
+		return transactionCommandPlan{}, err
+	}
+	plan.rows = append(plan.rows,
+		newTransactionPut(controlKey[:], encodedControl),
+		newTransactionPut(payloadKey[:], payloadRecord),
+	)
+	plan.delta = transactionStateDelta{
+		controls: 1, active: 1, payloadRows: 1 + extraRows,
+		residentByte: int64(controlSize + payloadSize + extraBytes),
+	}
+	plan.command.resultCode = ResultApplied
+	return plan, nil
+}
+
 func (m *Machine) planInlineCoordinatorStage(
 	plan transactionCommandPlan,
 	command replication.CommandView,
@@ -24,44 +74,14 @@ func (m *Machine) planInlineCoordinatorStage(
 	if err != nil || record.ID != control.ID || record.Revision != 1 {
 		return transactionCommandPlan{}, ErrTransactionStateCorrupt
 	}
-	payloadRecord, err := AppendTransactionCoordinatorPayload(
-		nil, control.ID, control.PayloadKind, control.Payload,
-	)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	payloadKey, _ := TransactionCoordinatorPayloadStorageKey(control.ID)
-	controlBytes, _ := TransactionControlResidentBytes(0)
-	payloadBytes, _ := TransactionCoordinatorPayloadResidentBytes(len(control.Payload))
 	payloadDigest := distributedtxn.Digest(sha256.Sum256(control.Payload))
-	durableControl := TransactionControl{
-		ID: control.ID, Role: control.Role, State: uint8(distributedtxn.CoordinatorStaging),
-		Revision: 1, PayloadKind: control.PayloadKind,
-		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
-		BeginWall:     control.BeginWall,
-		PayloadDigest: payloadDigest, PayloadBytes: uint64(len(control.Payload)),
-		PayloadCount:     uint64(len(record.Targets)),
-		CoordinatorGroup: command.GroupID, CoordinatorShardIncarnation: command.ShardIncarnation,
-		CoordinatorAllocation: command.AllocationGeneration, MutationDigest: payloadDigest,
-		CoordinatorTargetOrdinal: targetOrdinal,
-		PrepareResultCode:        prepareResult,
-		ResidentControlBytes:     controlBytes, ResidentPayloadBytes: payloadBytes,
-		LastOperation: control.Operation, LastExpectedRevision: 0,
-		LastCommandDigest: commandDigest, LastResultCode: transactionPrepareResultOrApplied(prepareResult),
-		LastAppliedIndex: applied,
-	}
-	encodedControl, err := AppendTransactionControl(nil, durableControl)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(plan.rows,
-		newTransactionPut(controlKey[:], encodedControl),
-		newTransactionPut(payloadKey[:], payloadRecord),
-	)
-	plan.delta = transactionStateDelta{controls: 1, active: 1, payloadRows: 1,
-		residentByte: int64(controlBytes + payloadBytes)}
-	plan.command.resultCode = ResultApplied
-	return plan, nil
+	return finishCoordinatorStage(plan, command, control, controlKey, control.Payload, TransactionControl{
+		Revision: 1, PayloadDigest: payloadDigest, PayloadBytes: uint64(len(control.Payload)),
+		PayloadCount: uint64(len(record.Targets)), MutationDigest: payloadDigest,
+		CoordinatorTargetOrdinal: targetOrdinal, PrepareResultCode: prepareResult,
+		LastOperation: control.Operation, LastCommandDigest: commandDigest,
+		LastResultCode: transactionPrepareResultOrApplied(prepareResult), LastAppliedIndex: applied,
+	}, 0, 0)
 }
 
 func (m *Machine) planManifestCoordinatorStage(
@@ -82,15 +102,6 @@ func (m *Machine) planManifestCoordinatorStage(
 	if err != nil || record.ID != control.ID || record.Revision != 1 {
 		return transactionCommandPlan{}, ErrTransactionStateCorrupt
 	}
-	payloadRecord, err := AppendTransactionCoordinatorPayload(
-		nil, control.ID, control.PayloadKind, coordinatorRaw,
-	)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	payloadKey, _ := TransactionCoordinatorPayloadStorageKey(control.ID)
-	controlBytes, _ := TransactionControlResidentBytes(0)
-	payloadBytes, _ := TransactionCoordinatorPayloadResidentBytes(len(coordinatorRaw))
 	manifestBytes := uint64(0)
 	manifestRows := int64(0)
 	manifestChain := distributedtxn.Digest{}
@@ -118,38 +129,33 @@ func (m *Machine) planManifestCoordinatorStage(
 		return transactionCommandPlan{}, ErrTransactionStateCorrupt
 	}
 	payloadDigest := distributedtxn.Digest(sha256.Sum256(control.Payload))
-	durableControl := TransactionControl{
-		ID: control.ID, Role: control.Role, State: uint8(distributedtxn.CoordinatorStaging),
-		Revision: uint64(pages.Count()), PayloadKind: control.PayloadKind,
-		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
-		BeginWall:     control.BeginWall,
-		PayloadDigest: payloadDigest, PayloadBytes: record.Manifest.EncodedBytes,
-		PayloadCount:     record.Manifest.TargetCount,
-		CoordinatorGroup: command.GroupID, CoordinatorShardIncarnation: command.ShardIncarnation,
-		CoordinatorAllocation:    command.AllocationGeneration,
+	return finishCoordinatorStage(plan, command, control, controlKey, coordinatorRaw, TransactionControl{
+		Revision: uint64(pages.Count()), PayloadDigest: payloadDigest,
+		PayloadBytes: record.Manifest.EncodedBytes, PayloadCount: record.Manifest.TargetCount,
 		MutationDigest:           transactionManifestStartDigest(coordinatorRaw, firstPage),
-		CoordinatorTargetOrdinal: targetOrdinal,
-		PrepareResultCode:        prepareResult,
-		ResidentControlBytes:     controlBytes, ResidentPayloadBytes: payloadBytes,
+		CoordinatorTargetOrdinal: targetOrdinal, PrepareResultCode: prepareResult,
 		ResidentManifestBytes: manifestBytes,
-		LastOperation:         control.Operation, LastExpectedRevision: 0,
-		LastCommandDigest: commandDigest, LastResultCode: transactionPrepareResultOrApplied(prepareResult),
-		LastAppliedIndex:     applied,
-		ManifestNextPage:     uint32(pages.Count()),
-		ManifestNextTarget:   pages.TargetCount(),
-		ManifestEncodedBytes: pages.EncodedBytes(),
-		ManifestChainDigest:  manifestChain,
-	}
-	encodedControl, err := AppendTransactionControl(nil, durableControl)
+		LastOperation:         control.Operation, LastCommandDigest: commandDigest,
+		LastResultCode: transactionPrepareResultOrApplied(prepareResult), LastAppliedIndex: applied,
+		ManifestNextPage: uint32(pages.Count()), ManifestNextTarget: pages.TargetCount(),
+		ManifestEncodedBytes: pages.EncodedBytes(), ManifestChainDigest: manifestChain,
+	}, manifestRows, manifestBytes)
+}
+
+func putWitnessedControl(
+	plan transactionCommandPlan,
+	existing TransactionControl,
+	control distributedtxn.ReplicatedCommand,
+	commandDigest replication.Digest,
+	applied uint64,
+	controlKey [transactionControlStorageKeyBytes]byte,
+) (transactionCommandPlan, error) {
+	existing.stampWitness(control, commandDigest, applied, ResultApplied)
+	encoded, err := AppendTransactionControl(nil, existing)
 	if err != nil {
 		return transactionCommandPlan{}, err
 	}
-	plan.rows = append(plan.rows,
-		newTransactionPut(controlKey[:], encodedControl),
-		newTransactionPut(payloadKey[:], payloadRecord),
-	)
-	plan.delta = transactionStateDelta{controls: 1, active: 1, payloadRows: manifestRows + 1,
-		residentByte: int64(controlBytes + payloadBytes + manifestBytes)}
+	plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
 	plan.command.resultCode = ResultApplied
 	return plan, nil
 }
@@ -264,16 +270,9 @@ func (m *Machine) planManifestSegmentsStage(
 	existing.ManifestNextPage += uint32(segments.Count())
 	existing.ManifestNextTarget += segments.TargetCount()
 	existing.ManifestEncodedBytes += segments.EncodedBytes()
-	existing.stampWitness(control, commandDigest, applied, ResultApplied)
-	encoded, err := AppendTransactionControl(nil, existing)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
 	plan.delta.payloadRows = rows
 	plan.delta.residentByte = int64(resident)
-	plan.command.resultCode = ResultApplied
-	return plan, nil
+	return putWitnessedControl(plan, existing, control, commandDigest, applied, controlKey)
 }
 
 func (m *Machine) transactionRouteAuthorityWitness(
@@ -465,16 +464,7 @@ func (m *Machine) planCoordinatorTransition(
 		plan.delta.payloadRows = -rows
 		plan.delta.residentByte = -int64(removed)
 	}
-	existing.stampWitness(control, commandDigest, applied, ResultApplied)
-	encoded, err := AppendTransactionControl(nil, existing)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(
-		plan.rows, newTransactionPut(controlKey[:], encoded),
-	)
-	plan.command.resultCode = ResultApplied
-	return plan, nil
+	return putWitnessedControl(plan, existing, control, commandDigest, applied, controlKey)
 }
 
 // coordinatorCommitTimestamp is the commit timestamp a decision records: the

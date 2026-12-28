@@ -54,9 +54,7 @@ func (m *Machine) planRequestLedgerIssuerOpen(
 	)
 	ordinary := m.options.RequestLedgerCapacityBytes - m.options.RequestLedgerCleanupReserveBytes
 	if !capacityOK || consumed > ordinary {
-		plan.completion.ResultCode = ResultRequestLedgerCapacity
-		plan.completion.Phase = requestledger.PhaseInvalid
-		return plan, nil
+		return capacityRefusal(plan), nil
 	}
 	plan.rows = append(plan.rows, newTransactionPut(key, raw))
 	plan.delta.rows++
@@ -70,6 +68,17 @@ func (m *Machine) planRequestLedgerIssuerOpen(
 // and the per-sequence active row in the same transaction as Create. The
 // sequence row consumes the reservation prepaid by requestledger.Reservation;
 // the shared lane row is charged once when the lane first appears.
+func resetPlanForRefusal(plan requestLedgerCommandPlan) requestLedgerCommandPlan {
+	plan.rows = nil
+	plan.delta = requestLedgerStateDelta{}
+	plan.completion.PlanningLeaseExpiryIndex = 0
+	return plan
+}
+
+func resetPlanForConflict(plan requestLedgerCommandPlan, revision uint64, raw []byte) requestLedgerCommandPlan {
+	return witnessedRequestLedgerConflict(resetPlanForRefusal(plan), revision, requestledger.PhaseAcked, raw)
+}
+
 func (m *Machine) planRequestLedgerSequencedCreate(
 	plan requestLedgerCommandPlan,
 	command requestledger.CommandView,
@@ -100,12 +109,7 @@ func (m *Machine) planRequestLedgerSequencedCreate(
 			return plan, ErrStateCorrupt
 		}
 		if requestledger.IssuerHighwaterCoversKey(highwater, head.Key) {
-			plan.rows = nil
-			plan.delta = requestLedgerStateDelta{}
-			plan.completion.PlanningLeaseExpiryIndex = 0
-			return witnessedRequestLedgerConflict(
-				plan, highwater.Revision, requestledger.PhaseAcked, highwaterRaw,
-			), nil
+			return resetPlanForConflict(plan, highwater.Revision, highwaterRaw), nil
 		}
 	} else {
 		highwater, err = requestledger.NewIssuerHighwater(head.Key)
@@ -119,12 +123,7 @@ func (m *Machine) planRequestLedgerSequencedCreate(
 	}
 	if highwater.AdmittedSequence == math.MaxUint64 ||
 		head.Key.IssuerSequence != highwater.AdmittedSequence+1 {
-		plan.rows = nil
-		plan.delta = requestLedgerStateDelta{}
-		plan.completion.PlanningLeaseExpiryIndex = 0
-		return witnessedRequestLedgerConflict(
-			plan, highwater.Revision, requestledger.PhaseAcked, highwaterRaw,
-		), nil
+		return resetPlanForConflict(plan, highwater.Revision, highwaterRaw), nil
 	}
 
 	sequenceKey := requestledger.AppendIssuerSequenceKey(
@@ -149,12 +148,7 @@ func (m *Machine) planRequestLedgerSequencedCreate(
 		if sequence.KeyDigest == head.KeyDigest && sequence.RequestDigest == head.RequestDigest {
 			return plan, ErrStateCorrupt
 		}
-		plan.rows = nil
-		plan.delta = requestLedgerStateDelta{}
-		plan.completion.PlanningLeaseExpiryIndex = 0
-		return witnessedRequestLedgerConflict(
-			plan, sequence.Revision, requestledger.PhaseAcked, sequenceRaw,
-		), nil
+		return resetPlanForConflict(plan, sequence.Revision, sequenceRaw), nil
 	}
 
 	sequence, err := requestledger.NewIssuerSequence(head.Key, head.RequestDigest)
@@ -197,9 +191,7 @@ func (m *Machine) planRequestLedgerSequencedCreate(
 	)
 	ordinaryCapacity := m.options.RequestLedgerCapacityBytes - m.options.RequestLedgerCleanupReserveBytes
 	if !ok || consumed > ordinaryCapacity {
-		plan.rows = nil
-		plan.delta = requestLedgerStateDelta{}
-		plan.completion.PlanningLeaseExpiryIndex = 0
+		plan = resetPlanForRefusal(plan)
 		plan.completion.ResultCode = ResultRequestLedgerCapacity
 		plan.completion.Phase = requestledger.PhaseInvalid
 		plan.completion.Revision = 0

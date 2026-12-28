@@ -12,6 +12,16 @@ import (
 
 // clock is the commit clock after the applying entry; only execution-pin
 // commands consult it.
+func (m *Machine) refusalDetailFrom(scratch *commandPlanScratch) (MutationRefusal, bool) {
+	if scratch != nil && scratch.hasRefusal {
+		return scratch.refusal, true
+	}
+	if scratch == nil && m.hasLastRefusal {
+		return m.lastRefusal, true
+	}
+	return MutationRefusal{}, false
+}
+
 func (m *Machine) planBundleCommand(
 	command replication.CommandView,
 	applied uint64,
@@ -161,7 +171,7 @@ func (m *Machine) planBundleCommandUnaccounted(
 				}
 				plan.exactDuplicate = true
 				if command.AckThrough > session.AckThrough {
-					next = sessionRecord(session)
+					next = session.SessionRecord
 					next.AckThrough = command.AckThrough
 					plan.sessionRecord, err = scratch.appendSessionRecord(next)
 					if err != nil {
@@ -188,7 +198,7 @@ func (m *Machine) planBundleCommandUnaccounted(
 				plan.conflict = true
 				return plan, nil
 			}
-			next = sessionRecord(session)
+			next = session.SessionRecord
 		}
 	}
 
@@ -201,240 +211,174 @@ func (m *Machine) planBundleCommandUnaccounted(
 		plan.refusal = ErrSessionSequence
 		return plan, nil
 	}
-	switch command.Kind() {
-	case replication.CommandSessionRetire:
-		if command.AckThrough != next.HighSequence {
-			plan.refusal = ErrSessionAck
-			return plan, nil
-		}
-		if !m.mutableBindingMatchesState(command, state) {
-			// The terminal sequence cannot retain a stale completion because that
-			// would strand an active epoch at MaxUint64. Leave the session
-			// unchanged so the same sequence can be proposed with refreshed
-			// mutable fences. The Raft apply position still advances.
-			if command.ClientSequence == math.MaxUint64 {
-				plan.refusal = ErrStaleCommand
+	if command.Kind() != replication.CommandSessionRetire &&
+		command.Kind() != replication.CommandSessionRevoke &&
+		command.Kind() != replication.CommandSessionRenew &&
+		!m.mutableBindingMatchesState(command, state) {
+		plan.resultCode = ResultStaleFence
+	} else {
+		switch command.Kind() {
+		case replication.CommandSessionRetire, replication.CommandSessionRevoke:
+			if command.AckThrough != next.HighSequence {
+				plan.refusal = ErrSessionAck
 				return plan, nil
 			}
-			plan.resultCode = ResultStaleFence
-		} else {
-			plan.resultCode = ResultSessionRetired
-		}
-	case replication.CommandSessionRenew:
-		// An execution session's deadline is the replicated lapse rule's
-		// alone; a proposer can neither extend nor clear it.
-		if command.AuthorityClass == replication.CommandAuthorityExecutionSession ||
-			command.ExpectedDeadlineUnixNano != next.LeaseDeadlineUnixNano ||
-			command.NextDeadlineUnixNano <= command.ExpectedDeadlineUnixNano {
-			plan.refusal = ErrSessionLeaseDeadline
-			return plan, nil
-		}
-		if !m.mutableBindingMatchesState(command, state) {
-			plan.resultCode = ResultStaleFence
-		} else {
-			plan.resultCode = ResultSessionRenewed
-			next.LeaseDeadlineUnixNano = command.NextDeadlineUnixNano
-		}
-	case replication.CommandSessionRevoke:
-		if command.AckThrough != next.HighSequence {
-			plan.refusal = ErrSessionAck
-			return plan, nil
-		}
-		if command.AuthorityClass == replication.CommandAuthorityExecutionSession ||
-			command.ExpectedDeadlineUnixNano != next.LeaseDeadlineUnixNano {
-			plan.refusal = ErrSessionLeaseDeadline
-			return plan, nil
-		}
-		if !m.mutableBindingMatchesState(command, state) {
-			if command.ClientSequence == math.MaxUint64 {
-				plan.refusal = ErrStaleCommand
+			if command.Kind() == replication.CommandSessionRevoke &&
+				(command.AuthorityClass == replication.CommandAuthorityExecutionSession ||
+					command.ExpectedDeadlineUnixNano != next.LeaseDeadlineUnixNano) {
+				plan.refusal = ErrSessionLeaseDeadline
 				return plan, nil
 			}
-			plan.resultCode = ResultStaleFence
-		} else {
-			plan.resultCode = ResultSessionRevoked
-			next.LeaseDeadlineUnixNano = 0
-		}
-	case replication.CommandRouteGate:
-		if !m.mutableBindingMatchesState(command, state) {
-			plan.resultCode = ResultStaleFence
-			break
-		}
-		gateCommand, openErr := command.OpenRouteGate()
-		if openErr != nil || m.routeGate == nil {
-			return commandPlan{}, errors.Join(openErr, ErrStateCorrupt)
-		}
-		busy, err := m.refuseLedgerFreeze(gateCommand, command.AuthorityClass, state, systemSnapshot)
-		if err != nil {
-			return commandPlan{}, err
-		}
-		if busy {
-			plan.resultCode = ResultRouteGate
-			plan.routeGateCommand = gateCommand
-			plan.routeGateOutcome = routegate.Outcome{Reason: routegate.ReasonDrainBusy, Status: m.routeGate.Status()}
-			break
-		}
-		outcome := m.routeGate.Preview(gateCommand)
-		if outcome.Reason == routegate.ReasonInvalid {
-			return commandPlan{}, ErrStateCorrupt
-		}
-		plan.resultCode = ResultRouteGate
-		plan.routeGateCommand = gateCommand
-		plan.routeGateApply = true
-		plan.routeGateOutcome = outcome
-		if outcome.Mutated {
-			plan.routeGateRows, err = planRouteGateRows(m.routeGate, gateCommand, outcome)
+			if !m.mutableBindingMatchesState(command, state) {
+				// The terminal sequence cannot retain a stale completion because that
+				// would strand an active epoch at MaxUint64.
+				if command.ClientSequence == math.MaxUint64 {
+					plan.refusal = ErrStaleCommand
+					return plan, nil
+				}
+				plan.resultCode = ResultStaleFence
+			} else if command.Kind() == replication.CommandSessionRetire {
+				plan.resultCode = ResultSessionRetired
+			} else {
+				plan.resultCode = ResultSessionRevoked
+				next.LeaseDeadlineUnixNano = 0
+			}
+		case replication.CommandSessionRenew:
+			// An execution session's deadline is the replicated lapse rule's
+			// alone; a proposer can neither extend nor clear it.
+			if command.AuthorityClass == replication.CommandAuthorityExecutionSession ||
+				command.ExpectedDeadlineUnixNano != next.LeaseDeadlineUnixNano ||
+				command.NextDeadlineUnixNano <= command.ExpectedDeadlineUnixNano {
+				plan.refusal = ErrSessionLeaseDeadline
+				return plan, nil
+			}
+			if !m.mutableBindingMatchesState(command, state) {
+				plan.resultCode = ResultStaleFence
+			} else {
+				plan.resultCode = ResultSessionRenewed
+				next.LeaseDeadlineUnixNano = command.NextDeadlineUnixNano
+			}
+		case replication.CommandRouteGate:
+			gateCommand, openErr := command.OpenRouteGate()
+			if openErr != nil || m.routeGate == nil {
+				return commandPlan{}, errors.Join(openErr, ErrStateCorrupt)
+			}
+			busy, err := m.refuseLedgerFreeze(gateCommand, command.AuthorityClass, state, systemSnapshot)
 			if err != nil {
 				return commandPlan{}, err
 			}
-		}
-	case replication.CommandSplitCaptureActivate:
-		if !m.mutableBindingMatchesState(command, state) {
-			plan.resultCode = ResultStaleFence
-			break
-		}
-		plan, err = m.planSplitCaptureActivation(plan, command, applied, state, systemSnapshot)
-		if err != nil {
-			return commandPlan{}, err
-		}
-	case replication.CommandSplitCaptureRetire:
-		if !m.mutableBindingMatchesState(command, state) {
-			plan.resultCode = ResultStaleFence
-			break
-		}
-		plan, err = m.planSplitCaptureRetire(plan, command, state, systemSnapshot)
-		if err != nil {
-			return commandPlan{}, err
-		}
-	default:
-		if !m.mutableBindingMatchesState(command, state) {
-			plan.resultCode = ResultStaleFence
-			break
-		}
-		retainedPrune := false
-		if command.Kind() == replication.CommandRetainedPrune {
-			proof, ok := command.RetainedPruneProof()
-			binding := state.Binding
-			if !ok || proof.RetainedRange != binding.OwnedRange ||
-				proof.OwnershipEpoch != binding.OwnershipEpoch ||
-				proof.RoutingVersion != binding.RoutingVersion ||
-				proof.RouteGeneration != binding.RouteGeneration {
-				plan.resultCode = ResultStaleFence
+			if busy {
+				plan.resultCode, plan.routeGateCommand = ResultRouteGate, gateCommand
+				plan.routeGateOutcome = routegate.Outcome{Reason: routegate.ReasonDrainBusy, Status: m.routeGate.Status()}
 				break
 			}
-			retainedPrune = true
-		}
-		if command.Kind() == replication.CommandExecutionPin {
-			var executionErr error
-			plan, executionErr = m.planExecutionPinCommand(
-				plan, command, applied, clock, state, systemSnapshot,
-				next.LeaseDeadlineUnixNano == executionSessionHeldDeadline,
-			)
-			if executionErr != nil {
-				return commandPlan{}, executionErr
+			outcome := m.routeGate.Preview(gateCommand)
+			if outcome.Reason == routegate.ReasonInvalid {
+				return commandPlan{}, ErrStateCorrupt
 			}
-			break
-		}
-		if relationSnapshots.count != uint16(len(m.relations)) {
-			return commandPlan{}, ErrInconsistentSnapshot
-		}
-		clear(m.bundlePlan)
-		m.bundlePlan = m.bundlePlan[:0]
-		clear(m.bundleRelations)
-		m.bundleRelations = m.bundleRelations[:0]
-		if command.IsCompactBatches() {
-			m.rmbKeyArena = m.rmbKeyArena[:0]
-			m.rmbValArena = m.rmbValArena[:0]
-			m.rmbTimesArena = m.rmbTimesArena[:0]
-			if need := command.MutationCount(); cap(m.rmbTimesArena) < need {
-				m.rmbTimesArena = make([]hlc.StatementTimes, 0, need)
+			plan.resultCode, plan.routeGateCommand, plan.routeGateApply, plan.routeGateOutcome = ResultRouteGate, gateCommand, true, outcome
+			if outcome.Mutated {
+				if plan.routeGateRows, err = planRouteGateRows(m.routeGate, gateCommand, outcome); err != nil {
+					return commandPlan{}, err
+				}
 			}
-		}
-		plan.stagesRows = retainedPrune || command.MutationCount() != 0
-		plan.resultCode = ResultApplied
-		relationBatches := command.RelationBatches()
-		for relationBatches.Next() {
-			batch := relationBatches.Batch()
-			var (
-				blocked  bool
-				blockErr error
-			)
-			if m.checkpointGroup == nil || state.TransactionIntentRows != 0 {
-				if batch.IsCompact() {
-					blocked, blockErr = m.transactionBatchBlockedCompact(systemSnapshot, batch)
-				} else {
-					blocked, blockErr = transactionBatchBlocked(systemSnapshot, batch)
-				}
-				if blockErr != nil {
-					return commandPlan{}, blockErr
-				}
-				if blocked {
-					plan.resultCode = ResultIntentBusy
+		case replication.CommandSplitCaptureActivate:
+			plan, err = m.planSplitCaptureActivation(plan, command, applied, state, systemSnapshot)
+			if err != nil {
+				return commandPlan{}, err
+			}
+		case replication.CommandSplitCaptureRetire:
+			plan, err = m.planSplitCaptureRetire(plan, command, state, systemSnapshot)
+			if err != nil {
+				return commandPlan{}, err
+			}
+		default:
+			retainedPrune := false
+			if command.Kind() == replication.CommandRetainedPrune {
+				proof, ok := command.RetainedPruneProof()
+				binding := state.Binding
+				if !ok || proof.RetainedRange != binding.OwnedRange ||
+					proof.OwnershipEpoch != binding.OwnershipEpoch ||
+					proof.RoutingVersion != binding.RoutingVersion ||
+					proof.RouteGeneration != binding.RouteGeneration {
+					plan.resultCode = ResultStaleFence
 					break
 				}
+				retainedPrune = true
 			}
-			ordinal := int(batch.Relation) - 1
-			if ordinal < 0 || ordinal >= len(m.relations) {
-				plan.resultCode = ResultUnknownRelation
-				break
-			}
-			relation := &m.relations[ordinal]
-			changes, affectedRows, code, planErr := m.planMutations(
-				relation, batch, relationSnapshots.values[ordinal], scratch, retainedPrune,
-			)
-			if planErr != nil {
-				return commandPlan{}, planErr
-			}
-			if code != ResultApplied {
-				plan.resultCode = code
-				if scratch != nil && scratch.hasRefusal {
-					plan.refusalDetail = scratch.refusal
-					plan.hasRefusalDetail = true
-				} else if scratch == nil && m.hasLastRefusal {
-					plan.refusalDetail = m.lastRefusal
-					plan.hasRefusalDetail = true
-				}
-				break
-			}
-			if relation.kind == RelationJSON {
-				nextAffectedRows, affectedErr := addMutationAffectedRows(
-					plan.affectedRows, affectedRows,
+			if command.Kind() == replication.CommandExecutionPin {
+				var executionErr error
+				plan, executionErr = m.planExecutionPinCommand(
+					plan, command, applied, clock, state, systemSnapshot,
+					next.LeaseDeadlineUnixNano == executionSessionHeldDeadline,
 				)
-				if affectedErr != nil {
-					return commandPlan{}, affectedErr
+				if executionErr != nil {
+					return commandPlan{}, executionErr
 				}
-				plan.affectedRows = nextAffectedRows
+				break
 			}
-			if len(changes) == 0 {
-				continue
+			if relationSnapshots.count != uint16(len(m.relations)) {
+				return commandPlan{}, ErrInconsistentSnapshot
 			}
-			start := len(m.bundlePlan)
-			m.bundlePlan = append(m.bundlePlan, changes...)
-			m.bundleRelations = append(m.bundleRelations, plannedRelationChanges{
-				ordinal: uint16(ordinal), start: uint32(start), end: uint32(len(m.bundlePlan)),
-			})
-			var descriptors []mutationValueDescriptor
-			if scratch != nil {
-				descriptors = scratch.descriptors
+			m.resetBundlePlan(command)
+			plan.stagesRows = retainedPrune || command.MutationCount() != 0
+			plan.resultCode = ResultApplied
+			relationBatches := command.RelationBatches()
+			for relationBatches.Next() {
+				batch := relationBatches.Batch()
+				var (
+					blocked  bool
+					blockErr error
+				)
+				if m.checkpointGroup == nil || state.TransactionIntentRows != 0 {
+					if batch.IsCompact() {
+						blocked, blockErr = m.transactionBatchBlockedCompact(systemSnapshot, batch)
+					} else {
+						blocked, blockErr = transactionBatchBlocked(systemSnapshot, batch)
+					}
+					if blockErr != nil {
+						return commandPlan{}, blockErr
+					}
+					if blocked {
+						plan.resultCode = ResultIntentBusy
+						break
+					}
+				}
+				ordinal := int(batch.Relation) - 1
+				if ordinal < 0 || ordinal >= len(m.relations) {
+					plan.resultCode = ResultUnknownRelation
+					break
+				}
+				relation := &m.relations[ordinal]
+				changes, affectedRows, code, planErr := m.planMutations(
+					relation, batch, relationSnapshots.values[ordinal], scratch, retainedPrune,
+				)
+				if planErr != nil {
+					return commandPlan{}, planErr
+				}
+				if code != ResultApplied {
+					plan.resultCode = code
+					plan.refusalDetail, plan.hasRefusalDetail = m.refusalDetailFrom(scratch)
+					break
+				}
+				plan.affectedRows, plan.dataChainDigest, planErr = m.appendPlannedRelation(
+					ordinal, changes, affectedRows, plan.affectedRows, plan.dataChainDigest, scratch,
+				)
+				if planErr != nil {
+					return commandPlan{}, planErr
+				}
 			}
-			plan.dataChainDigest, planErr = m.dataChainHash.transitionDigest(
-				plan.dataChainDigest, relation.contract,
-				m.bundlePlan[start:], descriptors,
-			)
-			if planErr != nil {
-				return commandPlan{}, planErr
+			if plan.resultCode == ResultApplied {
+				plan.changes = m.bundlePlan
+				plan.relations = m.bundleRelations
+			} else {
+				clear(m.bundlePlan)
+				m.bundlePlan = m.bundlePlan[:0]
+				clear(m.bundleRelations)
+				m.bundleRelations = m.bundleRelations[:0]
+				plan.dataChainDigest = state.DataChainDigest
+				plan.affectedRows = 0
 			}
-		}
-		if plan.resultCode == ResultApplied {
-			plan.changes = m.bundlePlan
-			plan.relations = m.bundleRelations
-		} else {
-			clear(m.bundlePlan)
-			m.bundlePlan = m.bundlePlan[:0]
-			clear(m.bundleRelations)
-			m.bundleRelations = m.bundleRelations[:0]
-			plan.dataChainDigest = state.DataChainDigest
-			plan.affectedRows = 0
 		}
 	}
 
@@ -719,27 +663,22 @@ func (m *Machine) planSessionRelease(
 	}
 	switch {
 	case command.ClientEpoch < session.ClientEpoch:
-		// A newer epoch at the same stable identity proves the named older epoch
-		// was already retired. Never let an old release delete the newer image.
-		return plan, nil
+		plan.refusal = ErrRetryRetired
 	case command.ClientEpoch > session.ClientEpoch:
-		plan.release = false
 		plan.refusal = ErrSessionEpoch
-		return plan, nil
-	}
-	if session.Status != SessionRetired {
-		plan.release = false
+	case session.Status != SessionRetired:
 		plan.refusal = ErrSessionActive
-		return plan, nil
-	}
-	if command.ClientSequence != session.HighSequence {
-		plan.release = false
+	case command.ClientSequence != session.HighSequence:
 		plan.refusal = ErrSessionSequence
-		return plan, nil
-	}
-	if command.AckThrough != session.HighSequence-1 {
-		plan.release = false
+	case command.AckThrough != session.HighSequence-1:
 		plan.refusal = ErrSessionAck
+	}
+	if plan.refusal != nil {
+		if command.ClientEpoch < session.ClientEpoch {
+			plan.refusal = nil
+			return plan, nil
+		}
+		plan.release = false
 		return plan, nil
 	}
 	retirementSlot := uint16((session.HighSequence - 1) % uint64(session.RetryWindow))
@@ -836,24 +775,13 @@ func (m *Machine) planSessionRelease(
 			if keyErr != nil || !bytes.Equal(key, want[:]) {
 				return errors.Join(keyErr, ErrSessionCorrupt)
 			}
-			plan.routeGateRows = append(plan.routeGateRows, routeGateRowMutation{key: bytes.Clone(key), delete: true})
+			plan.routeGateRows = append(plan.routeGateRows, newTransactionDelete(key))
 			return nil
 		},
 	); err != nil {
 		return commandPlan{}, err
 	}
 	return plan, nil
-}
-
-func sessionRecord(view SessionView) SessionRecord {
-	return SessionRecord{
-		Tenant: view.Tenant, ClientID: view.ClientID, ClientEpoch: view.ClientEpoch,
-		AuthorityClass: view.AuthorityClass,
-		RetryHome:      view.RetryHome, AckThrough: view.AckThrough,
-		HighSequence: view.HighSequence, LeaseDeadlineUnixNano: view.LeaseDeadlineUnixNano,
-		Status:      view.Status,
-		RetryWindow: view.RetryWindow, PhysicalSlotCount: view.PhysicalSlotCount,
-	}
 }
 
 func sessionRetryFloor(session SessionView) uint64 {

@@ -116,14 +116,7 @@ func (m *Machine) PointReadAdmittedInto(
 		return PointReadResult{}, ErrReadBufferBound
 	}
 	result := PointReadResult{
-		Fence: SnapshotFence{
-			Binding: m.state.Binding, RelationManifestDigest: m.manifestDigest,
-			ReplicaSetVersion: m.publication.ReplicaSetVersion,
-			Applied:           m.state.Applied, LastTerm: m.state.LastTerm,
-			LastEntryDigest:    m.state.LastEntryDigest,
-			DataChainDigest:    m.state.DataChainDigest,
-			SnapshotBaseDigest: m.state.SnapshotBaseDigest,
-		},
+		Fence: m.transactionRecoveryFenceLocked(),
 		Found: found, Value: value,
 	}
 	return result, nil

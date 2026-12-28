@@ -22,12 +22,10 @@ const (
 	transactionPagedControlHeaderBytes = transactionControlHeaderBytes + 24
 	transactionPayloadHeaderBytes      = 96
 	transactionManifestHeaderBytes     = 112
-	transactionMutationHeaderBytes     = 160
 	transactionIntentHeaderBytes       = 80
 	transactionControlStorageKeyBytes  = 18
 	transactionPayloadStorageKeyBytes  = 17
 	transactionManifestKeyBytes        = 21
-	transactionMutationKeyBytes        = 23
 	// An intent's storage key is {prefix, relation, ordered key}: three
 	// bytes and the raw key itself when it is at most
 	// transactionIntentInlineKeyBytes long, else its first
@@ -61,9 +59,6 @@ const (
 		maxTransactionCoordinatorPayloadBytes + recordChecksumLen
 	MaxTransactionManifestPageRecordBytes = transactionManifestHeaderBytes +
 		distributedtxn.ManifestSegmentBytes + recordChecksumLen
-	MaxTransactionNativeMutationRecordBytes = transactionMutationHeaderBytes +
-		replication.MaxMutationKeyBytes + replication.MaxMutationValueBytes +
-		hlc.StatementTimesBytes + recordChecksumLen
 	MaxTransactionIntentRecordBytes = transactionIntentHeaderBytes +
 		replication.MaxMutationKeyBytes + recordChecksumLen
 
@@ -88,7 +83,6 @@ var (
 	transactionControlMagic  = [8]byte{'V', 'D', 'B', 'T', 'C', 'T', 'L', 0}
 	transactionPayloadMagic  = [8]byte{'V', 'D', 'B', 'T', 'P', 'A', 'Y', 0}
 	transactionManifestMagic = [8]byte{'V', 'D', 'B', 'T', 'P', 'A', 'G', 0}
-	transactionMutationMagic = [8]byte{'V', 'D', 'B', 'T', 'M', 'U', 'T', 0}
 	transactionIntentMagic   = [8]byte{'V', 'D', 'B', 'T', 'I', 'N', 'T', 0}
 
 	transactionControlChecksumDomain = []byte(
@@ -99,12 +93,6 @@ var (
 	)
 	transactionManifestChecksumDomain = []byte(
 		"vibedb/replicated-state/transaction-manifest-checksum\x00",
-	)
-	transactionMutationChecksumDomain = []byte(
-		"vibedb/replicated-state/transaction-mutation-checksum\x00",
-	)
-	transactionMutationDigestDomain = []byte(
-		"vibedb/replicated-state/transaction-mutation-digest\x00",
 	)
 	transactionIntentChecksumDomain = []byte(
 		"vibedb/replicated-state/transaction-intent-checksum\x00",
@@ -276,22 +264,6 @@ func TransactionManifestPageStorageKey(
 	return key, nil
 }
 
-func TransactionNativeMutationStorageKey(
-	id distributedtxn.ID,
-	relation replication.RelationID,
-	ordinal uint32,
-) ([transactionMutationKeyBytes]byte, error) {
-	var key [transactionMutationKeyBytes]byte
-	if id.IsZero() || !transactionRelationValid(relation) || ordinal >= replication.MaxMutations {
-		return key, ErrTransactionStateCorrupt
-	}
-	key[0] = transactionMutationPrefix
-	copy(key[1:17], id[:])
-	binary.BigEndian.PutUint16(key[17:19], uint16(relation))
-	binary.BigEndian.PutUint32(key[19:23], ordinal)
-	return key, nil
-}
-
 // TransactionIntentStorageKey is {intent-prefix, relation (big endian),
 // ordered key}. The ordered key is the raw key when it is at most
 // transactionIntentInlineKeyBytes long and otherwise that many leading bytes
@@ -393,14 +365,6 @@ func TransactionManifestPageResidentBytes(rawBytes int) (uint64, error) {
 	}
 	return transactionManifestKeyBytes + transactionManifestHeaderBytes +
 		uint64(rawBytes+recordChecksumLen), nil
-}
-
-func TransactionNativeMutationResidentBytes(mutation replication.Mutation) (uint64, error) {
-	if !transactionMutationValid(mutation) {
-		return 0, ErrTransactionStateCorrupt
-	}
-	return transactionMutationKeyBytes + transactionMutationHeaderBytes +
-		uint64(len(mutation.Key)+len(mutation.Value)+recordChecksumLen), nil
 }
 
 func TransactionIntentResidentBytes(rawKeyBytes int) (uint64, error) {

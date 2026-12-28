@@ -600,7 +600,7 @@ func EncodePrefixBE(s string) int64 {
 
 // F64ToI64Trunc converts x to int64 by truncating toward zero with Go/PG-safe
 // saturation: NaN -> 0, x >= 2^63 -> MaxInt64, x <= -2^63 -> MinInt64.
-// Matches ARM64 FCVTZS and guarded AMD64 VCVTTSD2SI / RV64D FCVT.L.D bit-for-bit.
+// Matches ARM64 FCVTZS and guarded AMD64 VCVTTSD2SI bit-for-bit.
 func F64ToI64Trunc(x float64) int64 {
 	if math.IsNaN(x) {
 		return 0

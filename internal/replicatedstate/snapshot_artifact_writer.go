@@ -298,13 +298,7 @@ func (w *snapshotArtifactWriter) flush() error {
 			wirePayload,
 		)
 	}
-	if err := writeSnapshotArtifactBytes(w.w, w.chunkHeader[:]); err != nil {
-		return err
-	}
-	if err := writeSnapshotArtifactBytes(w.w, wirePayload); err != nil {
-		return err
-	}
-	if err := writeSnapshotArtifactBytes(w.w, w.chunkDigest[:]); err != nil {
+	if err := writeSnapshotArtifactParts(w.w, w.chunkHeader[:], wirePayload, w.chunkDigest[:]); err != nil {
 		return err
 	}
 	w.commitChunk(len(wirePayload), w.chunkRows, total, w.chunkDigest)
@@ -342,19 +336,7 @@ func (w *snapshotArtifactWriter) writeExceptionalRow(
 	_, _ = hs.h.Write(value)
 	hs.h.Sum(hs.sum[:0])
 	w.chunkDigest = hs.sum
-	if err := writeSnapshotArtifactBytes(w.w, w.chunkHeader[:]); err != nil {
-		return err
-	}
-	if err := writeSnapshotArtifactBytes(w.w, w.rowHeader[:]); err != nil {
-		return err
-	}
-	if err := writeSnapshotArtifactBytes(w.w, key); err != nil {
-		return err
-	}
-	if err := writeSnapshotArtifactBytes(w.w, value); err != nil {
-		return err
-	}
-	if err := writeSnapshotArtifactBytes(w.w, w.chunkDigest[:]); err != nil {
+	if err := writeSnapshotArtifactParts(w.w, w.chunkHeader[:], w.rowHeader[:], key, value, w.chunkDigest[:]); err != nil {
 		return err
 	}
 	w.commitChunk(rowBytes, 1, total, w.chunkDigest)

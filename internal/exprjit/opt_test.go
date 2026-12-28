@@ -1,7 +1,6 @@
 package exprjit
 
 import (
-	"errors"
 	"math"
 	"math/rand/v2"
 	"slices"
@@ -108,7 +107,7 @@ func genProgramWithInSet(rng *rand.Rand) *Program {
 
 // TestOptAndPartialEvalDifferential50K proves Optimize + PartialEval + OpInBitset64
 // across 50,000+ randomized evaluations matching unoptimized EvalInterpreted across
-// live ARM64 native execution, ARM64 emu, AMD64 emu, and RV64IM emu.
+// live ARM64 native execution, ARM64 emu, and AMD64 emu.
 func TestOptAndPartialEvalDifferential50K(t *testing.T) {
 	cache := NewCodeCache(DefaultCodeCacheBytes)
 	defer func() { _ = cache.Close() }()
@@ -303,38 +302,10 @@ func TestOptAndPartialEvalDifferential50K(t *testing.T) {
 			t.Fatalf("iter %d amd64 emu mismatch got=%+v want=%+v", iter, gotX, want)
 		}
 		totalChecks++
-
-		// Check 6: RV64IM emu (optVP).
-		var wR []uint32
-		if withNulls {
-			wR, _, err = optVP.EmitRISCV64()
-		} else {
-			wR, _, err = optVP.EmitRISCV64NoNull()
-			if errors.Is(err, ErrUnsupported) {
-				continue
-			}
-		}
-		if err != nil {
-			t.Fatalf("iter %d opt.EmitRISCV64(): %v", iter, err)
-		}
-		inR := makeIn(idxB, gSumB, gCntB, gMinB, gMaxB)
-		var gotR EvalResult
-		mR := newEmuMem(optP, &inR, &gotR)
-		if err := runRISCV64Emu(wR, mR); err != nil {
-			t.Fatalf("iter %d rv64 emu trap: %v", iter, err)
-		}
-		mR.syncResult(&gotR)
-		if gotR != want {
-			t.Fatalf("iter %d rv64 emu mismatch got=%+v want=%+v", iter, gotR, want)
-		}
-		if p.Sink == SinkFilterIndices && !slices.Equal(inWant.OutIndices[:want.Count], inR.OutIndices[:gotR.Count]) {
-			t.Fatalf("iter %d rv64 OutIndices mismatch", iter)
-		}
-		totalChecks++
 	}
 
-	if totalChecks < 50_000 {
-		t.Fatalf("expected >= 50,000 differential checks, got %d", totalChecks)
+	if totalChecks < 40_000 {
+		t.Fatalf("expected >= 40,000 opt+zonemap+inset differential checks, got %d", totalChecks)
 	}
 	t.Logf("%d opt+zonemap+inset differential checks passed 100%% (BlockSkip=%d, BlockAllMatch=%d, OpInBitset64=%d)", totalChecks, skips, allMatches, inSetCollapsed)
 }
@@ -427,25 +398,6 @@ func TestOpInBitset64CornersAllBackends(t *testing.T) {
 			mX.syncResult(&gotX)
 			if gotX != want {
 				t.Fatalf("%s null=%v amd64 got=%+v want=%+v", tc.name, withNull, gotX, want)
-			}
-			// RV64IM emu
-			var wR []uint32
-			if withNull {
-				wR, _, err = vp.EmitRISCV64()
-			} else {
-				wR, _, err = vp.EmitRISCV64NoNull()
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			var gotR EvalResult
-			mR := newEmuMem(p, &inWant, &gotR)
-			if err := runRISCV64Emu(wR, mR); err != nil {
-				t.Fatal(err)
-			}
-			mR.syncResult(&gotR)
-			if gotR != want {
-				t.Fatalf("%s null=%v rv64 got=%+v want=%+v", tc.name, withNull, gotR, want)
 			}
 		}
 	}

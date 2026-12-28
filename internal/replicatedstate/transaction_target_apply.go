@@ -131,12 +131,8 @@ func (m *Machine) planSingleTargetApply(
 			plan.command.relations = spans
 			plan.command.dataChainDigest = digest
 			affectedRows = rows
-		} else if scratch != nil && scratch.hasRefusal {
-			plan.command.refusalDetail = scratch.refusal
-			plan.command.hasRefusalDetail = true
-		} else if scratch == nil && m.hasLastRefusal {
-			plan.command.refusalDetail = m.lastRefusal
-			plan.command.hasRefusalDetail = true
+		} else {
+			plan.command.refusalDetail, plan.command.hasRefusalDetail = m.refusalDetailFrom(scratch)
 		}
 	}
 	durableControl := TransactionControl{
@@ -374,6 +370,28 @@ func (m *Machine) checkPreparedRelease(command replication.CommandView, plan tra
 	return m.checkPlannedCapacity(next, finish.changes, finish, capacityRows{rows: plan.rows, release: true})
 }
 
+func removePayloadIntents(plan *transactionCommandPlan, batches []TransactionRelationPayloadView, count int) (uint64, uint64, error) {
+	intents := plan.intentRows(count, len(batches))
+	var removedMutation, removedIntent uint64
+	for _, payload := range batches {
+		key, n, keyErr := payload.RowKey()
+		if keyErr != nil {
+			return 0, 0, keyErr
+		}
+		plan.rows = append(plan.rows, newTransactionDelete(key[:n]))
+		removedMutation += uint64(n + len(payload.Bytes()))
+		mutations := payload.Batch.Mutations()
+		for mutations.Next() {
+			removed, err := intents.remove(plan, payload.Relation, mutations.Mutation().Key)
+			if err != nil {
+				return 0, 0, err
+			}
+			removedIntent += removed
+		}
+	}
+	return removedMutation, removedIntent, nil
+}
+
 func (m *Machine) planTargetTransition(
 	plan transactionCommandPlan,
 	command replication.CommandView,
@@ -436,35 +454,17 @@ func (m *Machine) planTargetTransition(
 	}
 	existing.State = uint8(distributedtxn.TargetReleased)
 	existing.Revision += 2
-	intents := plan.intentRows(int(existing.PayloadCount), len(batches))
-	var relationRows int64
-	for _, payload := range batches {
-		key, _ := payload.StorageKey()
-		plan.rows = append(plan.rows, newTransactionDelete(key[:]))
-		relationRows++
-		mutations := payload.Batch.Mutations()
-		for mutations.Next() {
-			if _, err := intents.remove(&plan, payload.Relation, mutations.Mutation().Key); err != nil {
-				return transactionCommandPlan{}, err
-			}
-		}
+	if _, _, err := removePayloadIntents(&plan, batches, int(existing.PayloadCount)); err != nil {
+		return transactionCommandPlan{}, err
 	}
+	relationRows := int64(len(batches))
 	removed := existing.ResidentMutationBytes + existing.ResidentIntentBytes
 	existing.ResidentMutationBytes, existing.ResidentIntentBytes = 0, 0
 	plan.delta.active = -1
 	plan.delta.payloadRows = -relationRows
 	plan.delta.residentByte = -int64(removed)
-	existing.stampWitness(control, commandDigest, applied, ResultApplied)
-	encoded, err := AppendTransactionControl(nil, existing)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(
-		plan.rows, newTransactionPut(controlKey[:], encoded),
-	)
-	plan.command.resultCode = ResultApplied
 	plan.holdRelease = releaseHold
-	return plan, nil
+	return putWitnessedControl(plan, existing, control, commandDigest, applied, controlKey)
 }
 
 func loadTransactionRelationPayloads(
@@ -508,6 +508,55 @@ func loadTransactionRelationPayloads(
 	return rows, nil
 }
 
+func (m *Machine) resetBundlePlan(command replication.CommandView) {
+	clear(m.bundlePlan)
+	m.bundlePlan = m.bundlePlan[:0]
+	clear(m.bundleRelations)
+	m.bundleRelations = m.bundleRelations[:0]
+	if command.IsCompactBatches() {
+		m.rmbKeyArena = m.rmbKeyArena[:0]
+		m.rmbValArena = m.rmbValArena[:0]
+		m.rmbTimesArena = m.rmbTimesArena[:0]
+		if need := command.MutationCount(); cap(m.rmbTimesArena) < need {
+			m.rmbTimesArena = make([]hlc.StatementTimes, 0, need)
+		}
+	}
+}
+
+func (m *Machine) appendPlannedRelation(
+	ordinal int,
+	changes []finalMutation,
+	batchAffectedRows, affectedRows int64,
+	dataChain [sha256.Size]byte,
+	scratch *commandPlanScratch,
+) (int64, [sha256.Size]byte, error) {
+	relation := &m.relations[ordinal]
+	if relation.kind == RelationJSON {
+		next, err := addMutationAffectedRows(affectedRows, batchAffectedRows)
+		if err != nil {
+			return 0, dataChain, err
+		}
+		affectedRows = next
+	}
+	if len(changes) == 0 {
+		return affectedRows, dataChain, nil
+	}
+	start := len(m.bundlePlan)
+	m.bundlePlan = append(m.bundlePlan, changes...)
+	m.bundleRelations = append(m.bundleRelations, plannedRelationChanges{
+		ordinal: uint16(ordinal), start: uint32(start), end: uint32(len(m.bundlePlan)),
+	})
+	var descriptors []mutationValueDescriptor
+	if scratch != nil {
+		descriptors = scratch.descriptors
+	}
+	var err error
+	dataChain, err = m.dataChainHash.transitionDigest(
+		dataChain, relation.contract, m.bundlePlan[start:], descriptors,
+	)
+	return affectedRows, dataChain, err
+}
+
 func (m *Machine) planStoredTransactionMutations(
 	command replication.CommandView,
 	rows []TransactionRelationPayloadView,
@@ -522,18 +571,7 @@ func (m *Machine) planStoredTransactionMutations(
 	if snapshots.count != uint16(len(m.relations)) {
 		return nil, nil, dataChain, 0, 0, ErrInconsistentSnapshot
 	}
-	clear(m.bundlePlan)
-	m.bundlePlan = m.bundlePlan[:0]
-	clear(m.bundleRelations)
-	m.bundleRelations = m.bundleRelations[:0]
-	if command.IsCompactBatches() {
-		m.rmbKeyArena = m.rmbKeyArena[:0]
-		m.rmbValArena = m.rmbValArena[:0]
-		m.rmbTimesArena = m.rmbTimesArena[:0]
-		if need := command.MutationCount(); cap(m.rmbTimesArena) < need {
-			m.rmbTimesArena = make([]hlc.StatementTimes, 0, need)
-		}
-	}
+	m.resetBundlePlan(command)
 	var affectedRows int64
 	for _, row := range rows {
 		batch := row.Batch
@@ -560,27 +598,8 @@ func (m *Machine) planStoredTransactionMutations(
 		if code != ResultApplied {
 			return nil, nil, dataChain, 0, code, nil
 		}
-		if m.relations[ordinal].kind == RelationJSON {
-			affectedRows, err = addMutationAffectedRows(affectedRows, batchAffectedRows)
-			if err != nil {
-				return nil, nil, dataChain, 0, 0, err
-			}
-		}
-		if len(changes) == 0 {
-			continue
-		}
-		start := len(m.bundlePlan)
-		m.bundlePlan = append(m.bundlePlan, changes...)
-		m.bundleRelations = append(m.bundleRelations, plannedRelationChanges{
-			ordinal: uint16(ordinal), start: uint32(start), end: uint32(len(m.bundlePlan)),
-		})
-		var descriptors []mutationValueDescriptor
-		if scratch != nil {
-			descriptors = scratch.descriptors
-		}
-		dataChain, err = m.dataChainHash.transitionDigest(
-			dataChain, m.relations[ordinal].contract,
-			m.bundlePlan[start:], descriptors,
+		affectedRows, dataChain, err = m.appendPlannedRelation(
+			ordinal, changes, batchAffectedRows, affectedRows, dataChain, scratch,
 		)
 		if err != nil {
 			return nil, nil, dataChain, 0, 0, err

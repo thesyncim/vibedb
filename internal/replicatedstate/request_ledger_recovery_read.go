@@ -48,24 +48,26 @@ type RequestLedgerWaveReadValue struct {
 	PendingFound bool
 }
 
-func OpenRequestLedgerWaveReadValue(raw []byte) (RequestLedgerWaveReadValue, error) {
-	if len(raw) < requestLedgerWaveReadHeaderBytes || len(raw) > MaxRequestLedgerWaveReadBytes ||
-		raw[0]&^byte(1) != 0 {
-		return RequestLedgerWaveReadValue{}, ErrRequestLedgerRead
+func openRequestLedgerTwoPartReadValue(raw []byte, maxBytes int) (head, second []byte, ok bool) {
+	if len(raw) < requestLedgerWaveReadHeaderBytes || len(raw) > maxBytes || raw[0]&^byte(1) != 0 {
+		return nil, nil, false
 	}
 	headBytes := uint64(binary.LittleEndian.Uint32(raw[1:5]))
-	pendingBytes := uint64(binary.LittleEndian.Uint32(raw[5:9]))
-	total := uint64(requestLedgerWaveReadHeaderBytes) + headBytes + pendingBytes
-	if headBytes == 0 || total != uint64(len(raw)) ||
-		(pendingBytes != 0) != (raw[0]&1 != 0) {
+	secondBytes := uint64(binary.LittleEndian.Uint32(raw[5:9]))
+	if headBytes == 0 || uint64(len(raw)) != uint64(requestLedgerWaveReadHeaderBytes)+headBytes+secondBytes ||
+		(secondBytes != 0) != (raw[0]&1 != 0) {
+		return nil, nil, false
+	}
+	off := uint64(requestLedgerWaveReadHeaderBytes)
+	return raw[off : off+headBytes : off+headBytes], raw[off+headBytes : off+headBytes+secondBytes : off+headBytes+secondBytes], true
+}
+
+func OpenRequestLedgerWaveReadValue(raw []byte) (RequestLedgerWaveReadValue, error) {
+	head, pending, ok := openRequestLedgerTwoPartReadValue(raw, MaxRequestLedgerWaveReadBytes)
+	if !ok {
 		return RequestLedgerWaveReadValue{}, ErrRequestLedgerRead
 	}
-	offset := uint64(requestLedgerWaveReadHeaderBytes)
-	value := RequestLedgerWaveReadValue{Head: raw[offset : offset+headBytes : offset+headBytes]}
-	offset += headBytes
-	value.PendingFound = pendingBytes != 0
-	value.Pending = raw[offset : offset+pendingBytes : offset+pendingBytes]
-	return value, nil
+	return RequestLedgerWaveReadValue{Head: head, Pending: pending, PendingFound: len(pending) != 0}, nil
 }
 
 var ErrRequestLedgerRead = errors.New("replicatedstate: invalid request-ledger recovery read")
@@ -273,28 +275,16 @@ func requestLedgerWaveRead(
 	home requestledger.LedgerHome,
 	keyDigest requestledger.Digest,
 ) ([]byte, error) {
-	if snapshot == nil || len(headRaw) == 0 ||
-		requestLedgerWaveReadHeaderBytes+len(headRaw) > cap(dst) {
+	if snapshot == nil {
 		return nil, ErrReadBufferBound
 	}
-	headBytes := len(headRaw)
-	value := dst[:requestLedgerWaveReadHeaderBytes+headBytes]
-	copy(value[requestLedgerWaveReadHeaderBytes:], headRaw)
-	clear(value[:requestLedgerWaveReadHeaderBytes])
-
-	pendingStart := len(value)
-	var storageKey [requestledger.FixedStorageKeyBytes]byte
-	pendingKey := requestledger.AppendPendingKey(storageKey[:0], home, keyDigest)
-	value, pendingFound, err := snapshot.AppendRaw(value, pendingKey)
+	value, err := requestLedgerCutHead(dst, headRaw, requestLedgerWaveReadHeaderBytes)
 	if err != nil {
 		return nil, err
 	}
-	if pendingFound {
-		value[0] |= 1
-		binary.LittleEndian.PutUint32(value[5:9], uint32(len(value)-pendingStart))
-	}
-	binary.LittleEndian.PutUint32(value[1:5], uint32(headBytes))
-	return value, nil
+	var storageKey [requestledger.FixedStorageKeyBytes]byte
+	return appendRequestLedgerCutRow(snapshot, value,
+		requestledger.AppendPendingKey(storageKey[:0], home, keyDigest), 1, 5)
 }
 
 func requestLedgerIssuerStatusRead(
