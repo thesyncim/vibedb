@@ -1,0 +1,196 @@
+# DISTINCT, DISTINCT ON, ORDER BY (ASC/DESC, NULLS FIRST/LAST, multi-col,
+# expressions), and LIMIT / OFFSET edge cases.
+
+statement ok
+CREATE TABLE ord_t (
+    id INTEGER PRIMARY KEY,
+    grp TEXT,
+    val INTEGER,
+    label TEXT
+)
+
+statement ok
+INSERT INTO ord_t (id, grp, val, label) VALUES
+    (1, 'b', 20, 'x'),
+    (2, 'a', NULL, 'y'),
+    (3, 'a', 10, 'z'),
+    (4, 'a', 10, 'w'),
+    (5, 'b', NULL, 'm'),
+    (6, 'c', 30, 'n'),
+    (7, 'b', 20, 'x'),
+    (8, NULL, 5, 'p'),
+    (9, NULL, NULL, 'q')
+
+# 1. SELECT DISTINCT with single and multiple columns including NULLs
+query I rowsort
+SELECT DISTINCT val FROM ord_t
+----
+5
+10
+20
+30
+NULL
+
+query TI rowsort
+SELECT DISTINCT grp, val FROM ord_t
+----
+NULL	5
+NULL	NULL
+a	10
+a	NULL
+b	20
+b	NULL
+c	30
+
+query TIT rowsort
+SELECT DISTINCT grp, val, label FROM ord_t
+----
+NULL	5	p
+NULL	NULL	q
+a	10	w
+a	10	z
+a	NULL	y
+b	20	x
+b	NULL	m
+c	30	n
+
+# 2. ORDER BY ASC / DESC with default PostgreSQL NULL ordering
+# ASC -> NULLS LAST; DESC -> NULLS FIRST
+query II
+SELECT id, val FROM ord_t ORDER BY val ASC, id ASC
+----
+8	5
+3	10
+4	10
+1	20
+7	20
+6	30
+2	NULL
+5	NULL
+9	NULL
+
+query II
+SELECT id, val FROM ord_t ORDER BY val DESC, id ASC
+----
+2	NULL
+5	NULL
+9	NULL
+6	30
+1	20
+7	20
+3	10
+4	10
+8	5
+
+# 3. Explicit NULLS FIRST and NULLS LAST
+query II
+SELECT id, val FROM ord_t ORDER BY val ASC NULLS FIRST, id ASC
+----
+2	NULL
+5	NULL
+9	NULL
+8	5
+3	10
+4	10
+1	20
+7	20
+6	30
+
+query II
+SELECT id, val FROM ord_t ORDER BY val DESC NULLS LAST, id ASC
+----
+6	30
+1	20
+7	20
+3	10
+4	10
+8	5
+2	NULL
+5	NULL
+9	NULL
+
+# 4. Mixed multi-column ORDER BY directions
+query TII
+SELECT grp, val, id
+FROM ord_t
+ORDER BY grp ASC NULLS FIRST, val DESC NULLS LAST, id ASC
+----
+NULL	5	8
+NULL	NULL	9
+a	10	3
+a	10	4
+a	NULL	2
+b	20	1
+b	20	7
+b	NULL	5
+c	30	6
+
+# 5. ORDER BY expression
+query IT
+SELECT id, label
+FROM ord_t
+ORDER BY COALESCE(val, 999) ASC, label ASC
+----
+8	p
+4	w
+3	z
+1	x
+7	x
+6	n
+5	m
+9	q
+2	y
+
+# 6. LIMIT and OFFSET edge cases
+query I
+SELECT id FROM ord_t ORDER BY id LIMIT 3
+----
+1
+2
+3
+
+query I
+SELECT id FROM ord_t ORDER BY id LIMIT 3 OFFSET 4
+----
+5
+6
+7
+
+query I
+SELECT id FROM ord_t ORDER BY id LIMIT 0
+----
+
+query I
+SELECT id FROM ord_t ORDER BY id LIMIT 5 OFFSET 100
+----
+
+query I
+SELECT id FROM ord_t ORDER BY id OFFSET 7
+----
+8
+9
+
+# 7. DISTINCT combined with ORDER BY and LIMIT/OFFSET
+query I
+SELECT DISTINCT val FROM ord_t WHERE val IS NOT NULL ORDER BY val DESC LIMIT 2 OFFSET 1
+----
+20
+10
+
+# 8. DISTINCT ON picking winner per group
+query TIT
+SELECT DISTINCT ON (grp) grp, val, label
+FROM ord_t
+ORDER BY grp ASC NULLS LAST, val DESC NULLS LAST, label ASC
+----
+a	10	w
+b	20	x
+c	30	n
+NULL	5	p
+
+# 9. Negative LIMIT / OFFSET must error
+statement error
+SELECT id FROM ord_t LIMIT -1
+
+statement error
+SELECT id FROM ord_t OFFSET -1

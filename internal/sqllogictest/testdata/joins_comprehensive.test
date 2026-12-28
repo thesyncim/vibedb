@@ -1,0 +1,258 @@
+# Comprehensive multi-way joins: INNER, LEFT, RIGHT, FULL, CROSS, self-joins,
+# composite join keys, NULL join keys, non-equi joins, ON vs WHERE semantics.
+
+statement ok
+CREATE TABLE j_dept (
+    id INTEGER PRIMARY KEY,
+    code TEXT,
+    parent_id INTEGER
+)
+
+statement ok
+CREATE TABLE j_emp (
+    id INTEGER PRIMARY KEY,
+    dept_id INTEGER,
+    mgr_id INTEGER,
+    name TEXT,
+    salary INTEGER
+)
+
+statement ok
+CREATE TABLE j_proj (
+    id INTEGER PRIMARY KEY,
+    dept_id INTEGER,
+    code TEXT,
+    budget INTEGER
+)
+
+statement ok
+CREATE TABLE j_assign (
+    emp_id INTEGER,
+    proj_id INTEGER,
+    role TEXT,
+    PRIMARY KEY (emp_id, proj_id)
+)
+
+statement ok
+INSERT INTO j_dept (id, code, parent_id) VALUES
+    (1, 'ENG', NULL),
+    (2, 'CORE', 1),
+    (3, 'OPS', 1),
+    (4, 'HR', NULL),
+    (5, NULL, 1)
+
+statement ok
+INSERT INTO j_emp (id, dept_id, mgr_id, name, salary) VALUES
+    (10, 1, NULL, 'alice', 200),
+    (11, 2, 10, 'bob', 150),
+    (12, 2, 11, 'carol', 140),
+    (13, 3, 10, 'dave', 130),
+    (14, NULL, 10, 'eve', 120),
+    (15, 99, NULL, 'frank', 110)
+
+statement ok
+INSERT INTO j_proj (id, dept_id, code, budget) VALUES
+    (100, 1, 'ENG', 500),
+    (101, 2, 'CORE', 300),
+    (102, 2, 'OTHER', 200),
+    (103, NULL, 'ENG', 100),
+    (104, 4, 'HR', 50)
+
+statement ok
+INSERT INTO j_assign (emp_id, proj_id, role) VALUES
+    (10, 100, 'lead'),
+    (11, 101, 'dev'),
+    (12, 101, 'dev'),
+    (13, 100, 'sre')
+
+# 1. Self-join: employee -> manager -> grand-manager
+query TTT rowsort
+SELECT e.name, m.name, gm.name
+FROM j_emp e
+LEFT JOIN j_emp m ON e.mgr_id = m.id
+LEFT JOIN j_emp gm ON m.mgr_id = gm.id
+----
+alice	NULL	NULL
+bob	alice	NULL
+carol	bob	alice
+dave	alice	NULL
+eve	alice	NULL
+frank	NULL	NULL
+
+# 2. Composite join key with NULLs (NULL never matches NULL with '=')
+query ITT rowsort
+SELECT d.id, d.code, p.code
+FROM j_dept d
+INNER JOIN j_proj p ON d.id = p.dept_id AND d.code = p.code
+----
+1	ENG	ENG
+2	CORE	CORE
+4	HR	HR
+
+# 3. Composite join key with IS NOT DISTINCT FROM (NULL matches NULL)
+query ITT rowsort
+SELECT d.id, d.code, p.code
+FROM j_dept d
+LEFT JOIN j_proj p ON d.id = p.dept_id AND d.code IS NOT DISTINCT FROM p.code
+----
+1	ENG	ENG
+2	CORE	CORE
+3	OPS	NULL
+4	HR	HR
+5	NULL	NULL
+
+# 4. 3-way INNER JOIN (emp -> dept -> proj)
+query TTT rowsort
+SELECT e.name, d.code, p.code
+FROM j_emp e
+INNER JOIN j_dept d ON e.dept_id = d.id
+INNER JOIN j_proj p ON d.id = p.dept_id AND d.code = p.code
+----
+alice	ENG	ENG
+bob	CORE	CORE
+carol	CORE	CORE
+
+# 5. 4-way JOIN (emp -> assign -> proj -> dept)
+query TTTT rowsort
+SELECT e.name, a.role, p.code, d.code
+FROM j_emp e
+INNER JOIN j_assign a ON e.id = a.emp_id
+INNER JOIN j_proj p ON a.proj_id = p.id
+LEFT JOIN j_dept d ON p.dept_id = d.id
+----
+alice	lead	ENG	ENG
+bob	dev	CORE	CORE
+carol	dev	CORE	CORE
+dave	sre	ENG	ENG
+
+# 6. ON vs WHERE predicate placement on LEFT JOIN
+# Predicate in ON keeps unmatched left rows with NULL right columns
+query TI rowsort
+SELECT d.code, e.salary
+FROM j_dept d
+LEFT JOIN j_emp e ON d.id = e.dept_id AND e.salary >= 150
+ORDER BY d.id
+----
+CORE	150
+ENG	200
+HR	NULL
+NULL	NULL
+OPS	NULL
+
+# Same predicate in WHERE filters out unmatched left rows
+query TI rowsort
+SELECT d.code, e.salary
+FROM j_dept d
+LEFT JOIN j_emp e ON d.id = e.dept_id
+WHERE e.salary >= 150
+----
+CORE	150
+ENG	200
+
+# 7. Anti-join via LEFT JOIN ... WHERE r.id IS NULL
+query T rowsort
+SELECT e.name
+FROM j_emp e
+LEFT JOIN j_dept d ON e.dept_id = d.id
+WHERE d.id IS NULL
+----
+eve
+frank
+
+# 8. FULL OUTER JOIN with NULL keys on both sides
+query TT rowsort
+SELECT e.name, d.code
+FROM j_emp e
+FULL OUTER JOIN j_dept d ON e.dept_id = d.id
+----
+NULL	HR
+NULL	NULL
+alice	ENG
+bob	CORE
+carol	CORE
+dave	OPS
+eve	NULL
+frank	NULL
+
+# 9. RIGHT OUTER JOIN preserving unmatched right rows
+query TT rowsort
+SELECT e.name, d.code
+FROM j_emp e
+RIGHT JOIN j_dept d ON e.dept_id = d.id
+----
+NULL	HR
+NULL	NULL
+alice	ENG
+bob	CORE
+carol	CORE
+dave	OPS
+
+# 10. Non-equi self-join: pairs of employees where a earns strictly more than b
+query TT rowsort
+SELECT a.name, b.name
+FROM j_emp a
+INNER JOIN j_emp b ON a.salary > b.salary AND a.dept_id = 2 AND b.dept_id = 2
+----
+bob	carol
+
+# 11. CROSS JOIN with filter equivalence (INNER JOIN ON true)
+query I rowsort cross_eq
+SELECT COUNT(*) FROM j_dept d CROSS JOIN j_assign a
+----
+20
+
+query I rowsort cross_eq
+SELECT COUNT(*) FROM j_dept d INNER JOIN j_assign a ON 1 = 1
+
+# 12. Join against empty table
+statement ok
+CREATE TABLE j_empty (id INTEGER PRIMARY KEY, label TEXT)
+
+query I
+SELECT COUNT(*) FROM j_emp e INNER JOIN j_empty x ON e.id = x.id
+----
+0
+
+query I
+SELECT COUNT(*) FROM j_emp e LEFT JOIN j_empty x ON e.id = x.id
+----
+6
+
+query I
+SELECT COUNT(*) FROM j_emp e RIGHT JOIN j_empty x ON e.id = x.id
+----
+0
+
+query I
+SELECT COUNT(*) FROM j_emp e FULL OUTER JOIN j_empty x ON e.id = x.id
+----
+6
+
+# 13. Multi-row duplicate join keys
+statement ok
+CREATE TABLE j_m1 (id INTEGER PRIMARY KEY, k INTEGER)
+
+statement ok
+CREATE TABLE j_m2 (id INTEGER PRIMARY KEY, k INTEGER)
+
+statement ok
+INSERT INTO j_m1 (id, k) VALUES (1, 10), (2, 10), (3, NULL)
+
+statement ok
+INSERT INTO j_m2 (id, k) VALUES (1, 10), (2, 10), (3, 10), (4, NULL)
+
+# 2 * 3 = 6 matching pairs; NULL never matches NULL
+query I
+SELECT COUNT(*) FROM j_m1 JOIN j_m2 ON j_m1.k = j_m2.k
+----
+6
+
+query I
+SELECT COUNT(*) FROM j_m1 LEFT JOIN j_m2 ON j_m1.k = j_m2.k
+----
+7
+
+query I
+SELECT COUNT(*) FROM j_m1 FULL OUTER JOIN j_m2 ON j_m1.k = j_m2.k
+----
+8
