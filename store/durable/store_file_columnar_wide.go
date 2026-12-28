@@ -289,6 +289,14 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 	if c.closed {
 		return stats, ErrClosed
 	}
+	if err := c.settleHeldLocked(); err != nil {
+		return stats, err
+	}
+	if c.awaitsParentsLocked() || c.overlay().hasPending() {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return stats, err
+		}
+	}
 	state := c.state.Load()
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return stats, nil
@@ -402,6 +410,14 @@ func (c *Table) ExpireWideColumnarBefore(
 	defer c.writer.Unlock()
 	if c.closed {
 		return stats, ErrClosed
+	}
+	if err := c.settleHeldLocked(); err != nil {
+		return stats, err
+	}
+	if c.awaitsParentsLocked() || c.overlay().hasPending() {
+		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
+			return stats, err
+		}
 	}
 	state := c.state.Load()
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {

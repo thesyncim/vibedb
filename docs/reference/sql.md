@@ -317,12 +317,12 @@ expiring old data drops whole child tables instead of deleting rows. File
 catalogs route rows to partitions only for some statements, so read
 [where partitions work](#where-partitions-work) before loading data.
 
-**`EXPIRE PARTITIONS` permanently deletes data, and there is no undo.** On
-an integer partition key, always give `BEFORE` an integer in the key's own
-unit. The `retention` option and the `'NOW()'` cutoffs compute Unix time in
-nanoseconds whatever unit the key uses. A key in seconds or milliseconds is
-always below that value, so expiry removes every partition that has an
-upper bound, including current ones.
+**`EXPIRE PARTITIONS` permanently deletes data, and there is no undo.**
+Omitting `BEFORE` (or specifying `BEFORE 'NOW()'`, `'NOW()-...'`, or
+`'NOW()+...'`) requires a temporal partition key (`TIMESTAMP`,
+`TIMESTAMPTZ`, or `DATE`) and is rejected on integer or text keys instead
+of comparing bounds against Unix nanoseconds. On an integer partition key,
+always pass an explicit integer cutoff in the key's own unit.
 
 The following statements run in autocommit mode on a file catalog. The
 [partition tests](../../sql/driver/partition_test.go) check the results
@@ -387,21 +387,23 @@ again to finish.
 The [partition write path](../../sql/driver/partition_dml.go) differs from
 PostgreSQL in ways that affect correctness:
 
-- **A statement commits once per partition.** If a multi-partition `INSERT`,
-  `UPDATE`, or `DELETE` fails partway, changes to the partitions already
-  processed remain. Give inserts an `ON CONFLICT` clause so that they are
-  safe to repeat, or keep each statement within one partition.
+- **Multi-partition DML is atomic.** Autocommit statements on a
+  partitioned parent execute inside an implicit transaction, and
+  in-transaction multi-partition writes run under an internal savepoint, so
+  a mid-statement failure rolls back every partition touched by the
+  statement. Multi-partition commits—including columnar children—publish
+  atomically through the transaction log while preserving native `VCSB`
+  layout.
 - **Keys are unique only within a partition.** Primary-key, `UNIQUE`, and
   `ON CONFLICT` checks look at the target child alone. Include the partition
   column in the primary key when the same key could arrive in two ranges.
 - **`UPDATE` does not move rows.** Changing the partition column leaves the
   row in its original child, where queries on the new value can miss it.
   Delete the row and insert it again instead.
-- **`LIMIT` and `RETURNING` apply to one partition at a time.** An `UPDATE`
-  or `DELETE` with `LIMIT 100` can change 100 rows in every matching child.
-  `RETURNING` yields rows only from the last child processed, although the
-  affected-row count covers all of them. Restrict such statements to a
-  single partition.
+- **`LIMIT` applies to one partition at a time.** An `UPDATE` or `DELETE`
+  with `LIMIT 100` can change 100 rows in every matching child. Restrict
+  such statements to a single partition. `RETURNING` merges rows across all
+  processed partitions.
 - **The partition column must have a value.** `INSERT` rejects a missing or
   `NULL` key, and also a key that no child covers when the parent has neither
   a default child nor `partition_interval`.
@@ -412,17 +414,15 @@ outcome as `Partitions Pruned: 2/3 (scanned: 1)`.
 
 #### Where partitions work
 
-**Unrouted rows are stored but hidden.** The transaction write path does
-not route rows. It stores them in the parent's own storage, where autocommit
-queries, which read only the children, do not find them. The statement still
-reports success, so load a partitioned table only with the routed forms:
+File catalogs route writes and reads on a partitioned parent across its
+child partitions both in autocommit mode and inside explicit `BEGIN`
+transactions:
 
 | Operation on the parent in a file catalog | Behavior |
 | --- | --- |
-| Autocommit `SELECT`, `UPDATE`, `DELETE`, and `INSERT ... VALUES` | Routed and pruned, provided the parent has no triggers. |
-| Autocommit `COPY ... FROM STDIN` | Routed when the parent is columnar with a one-column primary key and no secondary index, trigger, `CHECK`, foreign key, generated column, or identity column. Otherwise rows are not routed. |
-| `INSERT ... SELECT` | Refused for a columnar parent. For a row-format parent, rows are not routed. |
-| Any statement inside `BEGIN` | Not routed. Reads of the parent do not see its children, and `CREATE TABLE ... PARTITION BY` creates an ordinary table. Write to a child table directly instead, and keep keys within its bound, because a transaction does not check it. |
+| Autocommit `SELECT`, `UPDATE`, `DELETE`, `INSERT ... VALUES`, and `INSERT ... SELECT` | Routed, pruned, and atomic across partitions for both row and columnar parents (provided the parent has no triggers). |
+| `COPY ... FROM STDIN` (autocommit and inside `BEGIN`) | Routed into child partitions for both row and columnar parents, and atomic across partitions. |
+| Statements inside `BEGIN` | `INSERT` (`VALUES` and `SELECT`), `UPDATE`, `DELETE`, `RETURNING`, and `SELECT` route across child partitions and observe uncommitted writes. Direct child `INSERT` validates partition bounds inside `BEGIN`. Auto-creating missing `partition_interval` children requires autocommit or `READ COMMITTED`. |
 
 Other deployments treat the clause differently:
 
@@ -749,21 +749,22 @@ Combine queries with `UNION`, `INTERSECT`, or `EXCEPT` (each with `ALL` or
 most one row). Use either `LIMIT` or `FETCH` on a given query; combining
 both, or specifying `WITH TIES`, fails with `42601`.
 
-`WITH RECURSIVE` stops at 1 GiB of rows and requires an anchor that reads a
-relation (a bare `SELECT 1` anchor fails with `0A000`):
+`WITH RECURSIVE` stops at 1 GiB of rows and supports both relation-backed
+and tableless anchors (such as `SELECT 1`):
 
 ```sql
 WITH RECURSIVE n(i) AS (
-    SELECT player FROM scores
+    SELECT 1
     UNION ALL
     SELECT i + 1 FROM n WHERE i < 10
 )
 SELECT COUNT(*) FROM n;
 ```
 
-Given a single row for player `7`, this query returns `4`. Without the
-`WHERE` predicate, execution aborts with
-`recursive term needs iteration 1001, exceeding the limit of 1000`.
+This query returns `10`. Chained CTEs (including CTE bodies that reference
+earlier CTEs across joins) expose their output column names to later CTEs
+and the outer query. Without the `WHERE` predicate, recursive execution
+aborts with `recursive term needs iteration 1001, exceeding the limit of 1000`.
 
 ### Integers and input width
 
@@ -816,11 +817,17 @@ exceeding the two digits allowed to the left of the decimal point.
 
 ### Paths and arrays
 
-Access nested fields with `profile.name`, array elements with `items[0]`,
-and the full row document with `"$doc"`. JSON operators include `->`,
-`->>`, `?`, `?|`, `?&`, and `jsonb_set`. Quantified comparisons with `ANY`
-or `ALL` work over bound arrays, `ARRAY[...]`, paths, and computed arrays
-such as `string_to_array(...)` or `tsvector_to_array(...)`.
+Access nested fields with `profile.name`, declared array elements using
+PostgreSQL 1-based bracket subscripting (`tags[1]`), and the full row
+document with `"$doc"`. JSON operators include `->`, `->>`, `?`, `?|`,
+`?&`, and `jsonb_set`, including `->` and `->>` immediately after
+`json`/`jsonb` casts and JSON-returning functions. On declared array
+columns, `tags->>0` remains 0-based JSON text extraction.
+`json_extract_path` and `jsonb_extract_path` return JSON `null` (distinct
+from SQL `NULL`) when a present key holds JSON null, while the `_text`
+variants and missing keys return SQL `NULL`. Quantified comparisons with
+`ANY` or `ALL` work over bound arrays, `ARRAY[...]`, paths, and computed
+arrays such as `string_to_array(...)` or `tsvector_to_array(...)`.
 
 ```sql
 SELECT a.id, t.tag, t.position
@@ -854,10 +861,13 @@ queries).
   raises `22003` (for example, `2147483647 + 1`), whereas declared integer
   columns evaluate integer arithmetic of arbitrary width without
   overflowing and publish results as `integer`, `bigint`, or `smallint`.
-  Division by zero raises `22012`. Concatenate text with `||`, convert types
-  with `CAST` or `::` (`TEXT`, `BOOL`, `NUMERIC`, or `JSON`), and cast JSON
-  literals before inserting into `OBJECT` columns (for example,
-  `'{"a":1}'::JSON`).
+  Division by zero raises `22012`. Concatenate text with `||`, extract
+  substrings with `SUBSTRING(str FROM start [FOR len])` or
+  `SUBSTRING(str FOR len)`, locate substrings with `POSITION(sub IN str)`,
+  convert types with `CAST` or `::` (`TEXT`, `BOOL`, `NUMERIC`, or `JSON`,
+  including `CAST(int AS BOOLEAN)` where `0` is `false` and nonzero is
+  `true`), and cast JSON literals before inserting into `OBJECT` columns
+  (for example, `'{"a":1}'::JSON`).
 - Scalar and row comparisons support `=`, `!=`, `<>`, `<`, `<=`, `>`, and
   `>=`, alongside `IN`, `BETWEEN`, containment (`@>`), and ranked full-text
   matching (`==>` with `SCORE()`).
@@ -876,8 +886,11 @@ queries).
   `[ ]`. `JSON` columns have no comparison operators and report `42883`, as
   in PostgreSQL; extract a field with `->>` or test containment with `@>`.
 - Test nulls with `IS NULL` (literal `x = NULL` fails with `42601`) and
-  absence with `IS MISSING`. `IS DISTINCT FROM`, `IS TRUE`, `IS FALSE`, and
-  their `IS NOT` counterparts are also supported.
+  absence with `IS MISSING`. `IS DISTINCT FROM`, `IS TRUE`, `IS FALSE`,
+  `IS UNKNOWN`, and their `IS NOT` counterparts are also supported,
+  including after parenthesized boolean expressions (for example,
+  `(a = b) IS NOT TRUE`) and on the right-hand side of `IS [NOT] DISTINCT
+  FROM`.
 - Pattern matching supports `LIKE`, `ILIKE`, `SIMILAR TO`, and regular
   expressions (`~`, `~*`, `!~`, `!~*`) in both `WHERE` and select lists.
   `SIMILAR TO` accepts arbitrary text patterns under PostgreSQL's
@@ -888,17 +901,22 @@ queries).
   regexes, and boolean combinations of `AND`, `OR`, and `NOT`; `COALESCE`,
   `GREATEST`, `LEAST`, and `NULLIF` are also available.
 
-Scalar subqueries produce a single value and `EXISTS` always evaluates to
-true or false (including in select lists, `CASE`, and boolean expressions).
-Correlated `EXISTS` predicates run once per outer row unless rewritten as a
-simple equality semi-join; expect per-row execution under `OR`, non-equality
-correlations, or joins / `unnest` on either side. Correlations across set
-operations and references more than one query level out are unsupported for
-scalar and `EXISTS` subqueries.
+Scalar subqueries produce a single value (including comparisons such as
+`CASE WHEN (SELECT ...) = ...`), and `EXISTS` always evaluates to true or
+false (including in select lists, `CASE`, and boolean expressions).
+Correlated `EXISTS` and aggregate subqueries in `WHERE` execute as
+per-row checks when they cannot be rewritten as a simple equality
+semi-join; expect per-row execution under `OR`, non-equality correlations,
+or joins / `unnest` on either side. Correlations across set operations and
+references more than one query level out are unsupported for scalar and
+`EXISTS` subqueries.
 
 ### Aggregates and windows
 
-`COUNT(*)` counts rows and `COUNT(path)` counts non-null values. `COUNT`,
+`GROUP BY` supports `GROUPING SETS`, `ROLLUP`, and `CUBE` (including empty
+`()`, composite tuples, and Cartesian combinations) alongside
+`GROUPING(...)` bitmask expressions. `COUNT(*)` counts rows and
+`COUNT(path)` counts non-null values. `COUNT`,
 `SUM`, `AVG`, `MIN`, and `MAX` all support `DISTINCT` and
 `FILTER (WHERE ...)` with PostgreSQL result types: `COUNT` yields `bigint`,
 `SUM` over `smallint` or `integer` yields `bigint`, and `SUM` / `AVG` over

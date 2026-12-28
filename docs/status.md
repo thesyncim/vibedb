@@ -58,28 +58,37 @@ cover specific PostgreSQL cases, and SQLite comparisons cover shared
 ### Range partitions
 
 [Partitioned tables](reference/sql.md#range-partitioned-tables) are a
-file-catalog feature with sharp limits. **Writes to a partitioned parent
-inside `BEGIN` are stored where later queries do not find them**, a
-multi-partition statement commits once per partition, and keys are unique
-only within a partition. Check
+file-catalog feature with several remaining boundaries. `BEGIN`,
+`COPY ... FROM STDIN`, and `INSERT ... SELECT` route into child
+partitions, and multi-partition DML executes atomically (autocommit
+statements run inside an implicit transaction and in-transaction writes
+run under an internal savepoint, preserving native `VCSB` layout on
+columnar children via the transaction log). `EXPIRE PARTITIONS` without
+`BEFORE` (and `NOW()`-relative cutoffs) is rejected on non-temporal keys,
+so always [give an explicit cutoff](reference/sql.md#range-partitioned-tables)
+when expiring partitions by an integer key. Keys are unique only within
+a partition, and `UPDATE` does not move rows across partitions. Check
 [where partitions work](reference/sql.md#where-partitions-work) before
-loading data, and
-[give an explicit cutoff](reference/sql.md#range-partitioned-tables) when
-expiring partitions by an integer key.
+loading data.
 
 ### Concurrent updates
 
-The [isolation suite](../integration/pgcompat/isolation/locking_test.go)
-records these differences from PostgreSQL on a file catalog:
+Standalone file catalogs enforce PostgreSQL-style row locking in
+[row_lock.go](../sql/driver/row_lock.go) and pass all 56/56 cases in the
+[isolation suite](../integration/pgcompat/isolation/locking_test.go)
+under `VIBEDB_ISOLATION_STRICT=1`, including `P4` under repeatable read
+and serializable, `READ COMMITTED` EvalPlanQual re-evaluation, savepoint
+lock release, and 2- and 3-way deadlock detection:
 
-| Situation | PostgreSQL | File catalog |
-| --- | --- | --- |
-| Two transactions update the same row | The second waits for the first to finish | Neither waits. The second to commit fails with `40001`. |
-| The conflict occurs under repeatable read or serializable | Fails at the `UPDATE` | Fails at `COMMIT` |
-| `SELECT ... FOR UPDATE` on a row with an uncommitted update | Waits, then rereads the row | Does not wait for the update |
-| Two transactions update two rows in opposite order | Detects the deadlock and aborts one | Cannot deadlock, because updates do not block |
+| Situation | File catalog |
+| --- | --- |
+| Two transactions update the same row | `UPDATE` acquires `FOR NO KEY UPDATE` (or `FOR UPDATE` when changing the primary key) and `DELETE` acquires `FOR UPDATE`; the second transaction waits for the first to finish. Under `READ COMMITTED`, it re-evaluates the committed row (EvalPlanQual). |
+| The conflict occurs under repeatable read or serializable | Fails at the statement with `40001`. |
+| `SELECT ... FOR UPDATE` on a row with an uncommitted update | Waits for the update (unless `NOWAIT` or `SKIP LOCKED` is specified). |
+| Two or three transactions lock rows in a cycle | Detects the deadlock in the wait-for graph and aborts one transaction with `40P01`. |
 
-Handle `40001` at `COMMIT` as well as at each statement, and
+Serializable read-set conflicts and write skew can still fail at
+`COMMIT`, so handle `40001` at both statements and `COMMIT`, and
 [retry the whole transaction](transactions.md#commit-and-retry).
 
 ### Large transactions
@@ -170,7 +179,7 @@ review the [deployment checklist](operations/production-readiness.md).
 | Scope | Evidence |
 | --- | --- |
 | Embedded write atomicity | [Embedded write matrix](capabilities.md) built from executable cases |
-| Transaction isolation | [Hermitage anomaly cases](../integration/pgcompat/isolation/hermitage_test.go) at read committed, repeatable read, and serializable, plus [locking and savepoint cases](../integration/pgcompat/isolation/locking_test.go). They run on a file catalog through `pgwire`, and against PostgreSQL 18.6 when a reference server is configured. Known differences are recorded, not failed. |
+| Transaction isolation | [Hermitage anomaly cases](../integration/pgcompat/isolation/hermitage_test.go) at read committed, repeatable read, and serializable, plus [locking and savepoint cases](../integration/pgcompat/isolation/locking_test.go). They run on a file catalog through `pgwire`, and against PostgreSQL 18.6 when a reference server is configured. Standalone file catalogs pass 56/56 cases with `VIBEDB_ISOLATION_STRICT=1`. |
 | Query results | A [differential tester](../integration/pgcompat/README.md#seeded) replays generated sessions on VibeDB and PostgreSQL 18.6. Its [ternary logic partitioning](../integration/pgcompat/pgdiff/tlp.go) mode, the technique used by SQLancer, checks that splitting a query by a predicate preserves its result. The nightly run reports mismatches from that mode without failing. |
 | Cluster features | [Distributed feature ledger](distributed-feature-state.md) with commands and fault tests; partial coverage applies only to the linked conditions. |
 | Process and failure scenarios | [Qualification workflows](qualification/README.md) |
