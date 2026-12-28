@@ -641,13 +641,10 @@ func (s *session) executeFixed(p *portal, limit int32) error {
 			if err != nil {
 				return err
 			}
-			charge := 24 * cap(result.rows)
-			for _, row := range result.rows {
-				charge += 24 * cap(row)
-				for _, v := range row {
-					if v != nil {
-						charge += len(*v)
-					}
+			charge := 16*cap(result.rows.vals) + 8*cap(result.rows.valid)
+			for i, v := range result.rows.vals {
+				if result.rows.isValid(i) {
+					charge += len(v)
 				}
 			}
 			if charge > maxPortalBytes-s.portalBytes {
@@ -662,7 +659,8 @@ func (s *session) executeFixed(p *portal, limit int32) error {
 		fixed = p.discoveryRows
 	}
 	sent := 0
-	for p.row < len(fixed.rows) {
+	ncols := fixed.rows.ncols
+	for p.row < fixed.rows.nrows {
 		if s.takeCancel() {
 			return s.queryCanceledError()
 		}
@@ -670,7 +668,8 @@ func (s *session) executeFixed(p *portal, limit int32) error {
 			s.w.portalSuspended()
 			return nil
 		}
-		if err := s.w.fixedRow(fixed.cols, fixed.rows[p.row], p.formats); err != nil {
+		off := p.row * ncols
+		if err := s.w.fixedRow(fixed.cols, fixed.rows.vals[off:off+ncols], fixed.rows.valid, off, p.formats); err != nil {
 			return err
 		}
 		p.row++

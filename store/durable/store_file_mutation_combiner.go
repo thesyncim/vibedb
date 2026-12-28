@@ -107,7 +107,6 @@ type primaryMutationCombiner struct {
 	ringHead uint32
 	ringTail uint32
 	ringLen  int
-	queue    []*primaryMutationRequest // nil-element length mirror for len(combiner.queue)
 	waiters  int
 	running  bool
 	closed   bool
@@ -131,7 +130,6 @@ func combinerNextPow2(n int) int {
 }
 
 func (c *primaryMutationCombiner) syncQueueLen() {
-	c.queue = c.queue[:c.ringLen]
 	c.queueLen.Store(int32(c.ringLen))
 }
 
@@ -179,7 +177,6 @@ func newPrimaryMutationCombiner(
 	combiner := &primaryMutationCombiner{
 		ring:     make([]*primaryMutationRequest, ringCap),
 		ringMask: uint32(ringCap - 1),
-		queue:    make([]*primaryMutationRequest, 0, ringCap),
 		group:    make([]*primaryMutationRequest, 0, groupMax),
 		seen:     make([]primaryMutationPresence, 0, groupMax),
 		capacity: capacity,

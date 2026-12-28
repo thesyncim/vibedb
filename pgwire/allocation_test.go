@@ -89,7 +89,7 @@ func TestWarmFixedResultEncodingIsAllocationFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ok || len(result.rows) != 1 {
+	if !ok || result.rows.len() != 1 {
 		t.Fatal("compatibility SELECT did not produce one fixed result row")
 	}
 
@@ -109,7 +109,7 @@ func TestWarmFixedResultEncodingIsAllocationFree(t *testing.T) {
 				if err := w.rowDescription(result.cols, tc.formats); err != nil {
 					panic(err)
 				}
-				if err := w.fixedRow(result.cols, result.rows[0], tc.formats); err != nil {
+				if err := w.fixedRow(result.cols, result.rows.vals[:result.rows.ncols], result.rows.valid, 0, tc.formats); err != nil {
 					panic(err)
 				}
 				w.commandComplete(result.tag)

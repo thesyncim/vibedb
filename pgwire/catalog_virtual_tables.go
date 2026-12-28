@@ -10,23 +10,22 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-// catalogRowBuilder stores text result cells in parallel contiguous value and
-// validity slices so virtual catalog and psql shim builders avoid per-cell heap
-// string pointers and per-row []*string slice allocations while constructing
-// rows. materialize() points directly into vals without copying strings.
+// catalogRowBuilder stores text result cells in a contiguous []string slice
+// (16 B/cell, zero padding) plus a lazy validity bitset (allocated only when
+// NULL is inserted) so virtual catalog and psql shim builders avoid per-cell
+// heap string pointers and per-row slice allocations. materialize() wraps the
+// backing slices directly with zero copying.
 type catalogRowBuilder struct {
 	ncols int
 	vals  []string
-	valid []bool
+	valid []uint64 // nil means all cells non-NULL; bit i == 1 means non-NULL
 }
 
 func newCatalogRowBuilder(ncols, rowHint int) catalogRowBuilder {
 	if rowHint > 0 && ncols > 0 {
-		capCells := ncols * rowHint
 		return catalogRowBuilder{
 			ncols: ncols,
-			vals:  make([]string, 0, capCells),
-			valid: make([]bool, 0, capCells),
+			vals:  make([]string, 0, ncols*rowHint),
 		}
 	}
 	return catalogRowBuilder{ncols: ncols}
@@ -40,22 +39,39 @@ func (b *catalogRowBuilder) rowCount() int {
 }
 
 func (b *catalogRowBuilder) add(val string) {
+	if b.valid != nil {
+		idx := len(b.vals)
+		word := idx >> 6
+		if word >= len(b.valid) {
+			b.valid = append(b.valid, 0)
+		}
+		b.valid[word] |= uint64(1) << (idx & 63)
+	}
 	b.vals = append(b.vals, val)
-	b.valid = append(b.valid, true)
 }
 
 func (b *catalogRowBuilder) addNull() {
+	idx := len(b.vals)
+	word := idx >> 6
+	if b.valid == nil {
+		b.valid = make([]uint64, word+1, max(word+1, (cap(b.vals)+63)>>6))
+		for i := range word {
+			b.valid[i] = ^uint64(0)
+		}
+		if rem := idx & 63; rem != 0 {
+			b.valid[word] = (uint64(1) << rem) - 1
+		}
+	} else if word >= len(b.valid) {
+		b.valid = append(b.valid, 0)
+	}
 	b.vals = append(b.vals, "")
-	b.valid = append(b.valid, false)
 }
 
 func (b *catalogRowBuilder) addOpt(val string, valid bool) {
 	if valid {
-		b.vals = append(b.vals, val)
-		b.valid = append(b.valid, true)
+		b.add(val)
 	} else {
-		b.vals = append(b.vals, "")
-		b.valid = append(b.valid, false)
+		b.addNull()
 	}
 }
 
@@ -80,56 +96,56 @@ type catalogCell struct {
 	valid bool
 }
 
+func cellVal(s string) catalogCell { return catalogCell{val: s, valid: true} }
+
 func (b *catalogRowBuilder) cell(row, col int) catalogCell {
 	idx := row*b.ncols + col
-	return catalogCell{val: b.vals[idx], valid: b.valid[idx]}
+	if b.valid != nil && b.valid[idx>>6]&(uint64(1)<<(idx&63)) == 0 {
+		return catalogCell{}
+	}
+	return catalogCell{val: b.vals[idx], valid: true}
 }
 
-// materialize packs all rows by pointing directly into the contiguous vals
-// slice (zero string copy, 2 heap allocations for ptrs + row headers).
-func (b *catalogRowBuilder) materialize() [][]*string {
+// materialize returns the builder's contiguous backing slices directly with
+// zero allocation and zero copy.
+func (b *catalogRowBuilder) materialize() fixedRows {
 	nrows := b.rowCount()
 	if nrows == 0 {
-		return nil
+		return fixedRows{ncols: b.ncols}
 	}
-	total := nrows * b.ncols
-	ptrs := make([]*string, total)
-	rows := make([][]*string, nrows)
-	for i := range total {
-		if b.valid[i] {
-			ptrs[i] = &b.vals[i]
-		}
-	}
-	for r := range nrows {
-		off := r * b.ncols
-		rows[r] = ptrs[off : off+b.ncols : off+b.ncols]
-	}
-	return rows
+	return fixedRows{ncols: b.ncols, nrows: nrows, vals: b.vals, valid: b.valid}
 }
 
-func (b *catalogRowBuilder) materializeSelected(rowIdxs, projIdxs []int) [][]*string {
+func (b *catalogRowBuilder) materializeSelected(rowIdxs, projIdxs []int) fixedRows {
 	nrows := len(rowIdxs)
 	ncols := len(projIdxs)
 	if nrows == 0 {
-		return nil
+		return fixedRows{ncols: ncols}
 	}
 	total := nrows * ncols
-	ptrs := make([]*string, total)
-	rows := make([][]*string, nrows)
+	vals := make([]string, total)
+	var valid []uint64
 	pos := 0
-	for r, ri := range rowIdxs {
+	for _, ri := range rowIdxs {
 		base := ri * b.ncols
 		for _, ci := range projIdxs {
 			idx := base + ci
-			if b.valid[idx] {
-				ptrs[pos] = &b.vals[idx]
+			ok := b.valid == nil || b.valid[idx>>6]&(uint64(1)<<(idx&63)) != 0
+			if ok {
+				vals[pos] = b.vals[idx]
+				if valid != nil {
+					valid[pos>>6] |= uint64(1) << (pos & 63)
+				}
+			} else if valid == nil {
+				valid = make([]uint64, (total+63)>>6)
+				for j := range pos {
+					valid[j>>6] |= uint64(1) << (j & 63)
+				}
 			}
 			pos++
 		}
-		off := r * ncols
-		rows[r] = ptrs[off : off+ncols : off+ncols]
 	}
-	return rows
+	return fixedRows{ncols: ncols, nrows: nrows, vals: vals, valid: valid}
 }
 
 func findCatalogColIndex(cols []column, name string) (int, bool) {
@@ -336,7 +352,7 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 	return catalogResult(projCols, table.materializeSelected(matched, projIdxs)), true, nil
 }
 
-func filterSortProjectFixedRows(allCols []column, allRows [][]*string, q *virtualCatalogQuery) (*fixedResult, bool, error) {
+func filterSortProjectFixedRows(allCols []column, allRows fixedRows, q *virtualCatalogQuery) (*fixedResult, bool, error) {
 	if len(allCols) == 0 {
 		return nil, false, nil
 	}
@@ -344,53 +360,40 @@ func filterSortProjectFixedRows(allCols []column, allRows [][]*string, q *virtua
 	if !ok {
 		return nil, false, nil
 	}
-	filtered := make([][]*string, 0, len(allRows))
-	for _, row := range allRows {
+	matched := make([]int, 0, allRows.nrows)
+	for r := range allRows.nrows {
 		match := true
 		for pi, pred := range q.preds {
-			p := row[predIdxs[pi]]
-			var val string
-			if p != nil {
-				val = *p
-			}
-			if !catalogPredMatches(val, p != nil, pred) {
+			c := allRows.at(r, predIdxs[pi])
+			if !catalogPredMatches(c.val, c.valid, pred) {
 				match = false
 				break
 			}
 		}
 		if match {
-			filtered = append(filtered, row)
+			matched = append(matched, r)
 		}
 	}
 	if q.orderCol != "" {
 		if idx, exists := findCatalogColIndex(allCols, q.orderCol); exists {
 			mode := virtualCatalogSortMode(q.orderCol)
-			sort.SliceStable(filtered, func(i, j int) bool {
-				return compareVirtualCatalogCell(filtered[i][idx], filtered[j][idx], mode, q.orderDesc)
+			sort.SliceStable(matched, func(i, j int) bool {
+				return compareVirtualCatalogCellVal(allRows.at(matched[i], idx), allRows.at(matched[j], idx), mode, q.orderDesc)
 			})
 		}
 	}
-	if q.limit >= 0 && q.limit < len(filtered) {
-		filtered = filtered[:q.limit]
-	}
-	if q.star {
-		return catalogResult(allCols, filtered), true, nil
+	if q.limit >= 0 && q.limit < len(matched) {
+		matched = matched[:q.limit]
 	}
 	projCols, projIdxs, ok := resolveCatalogProjection(allCols, q)
 	if !ok {
 		return nil, false, nil
 	}
-	projRows := make([][]*string, len(filtered))
-	ptrs := make([]*string, len(filtered)*len(projIdxs))
-	for r, row := range filtered {
-		off := r * len(projIdxs)
-		out := ptrs[off : off+len(projIdxs) : off+len(projIdxs)]
-		for i, idx := range projIdxs {
-			out[i] = row[idx]
-		}
-		projRows[r] = out
+	b := catalogRowBuilder{ncols: allRows.ncols, vals: allRows.vals, valid: allRows.valid}
+	if q.star && len(matched) == allRows.nrows {
+		return catalogResult(allCols, allRows), true, nil
 	}
-	return catalogResult(projCols, projRows), true, nil
+	return catalogResult(projCols, b.materializeSelected(matched, projIdxs)), true, nil
 }
 
 type virtualCatalogSortKind uint8
@@ -427,17 +430,6 @@ func compareVirtualCatalogCellVal(ac, bc catalogCell, mode virtualCatalogSortKin
 	}
 	if bc.valid {
 		b = bc.val
-	}
-	return compareVirtualCatalogStrings(a, b, mode, desc)
-}
-
-func compareVirtualCatalogCell(ap, bp *string, mode virtualCatalogSortKind, desc bool) bool {
-	var a, b string
-	if ap != nil {
-		a = *ap
-	}
-	if bp != nil {
-		b = *bp
 	}
 	return compareVirtualCatalogStrings(a, b, mode, desc)
 }

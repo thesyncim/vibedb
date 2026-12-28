@@ -99,7 +99,7 @@ func BenchmarkLane30ACombinerQueueWake(b *testing.B) {
 				defer wg.Done()
 				for {
 					combiner.mu.Lock()
-					for len(combiner.queue) == 0 && !combiner.closed {
+					for combiner.ringLen == 0 && !combiner.closed {
 						combiner.mu.Unlock()
 						select {
 						case <-stop:
@@ -403,8 +403,8 @@ func TestLane30ACombinerRingWraparoundAndWake(t *testing.T) {
 			c.push(r)
 		}
 		c.syncQueueLen()
-		if len(c.queue) != 12 || c.queueLen.Load() != 12 {
-			t.Fatalf("round %d: len(queue)=%d queueLen=%d, want 12", round, len(c.queue), c.queueLen.Load())
+		if c.ringLen != 12 || c.queueLen.Load() != 12 {
+			t.Fatalf("round %d: ringLen=%d queueLen=%d, want 12", round, c.ringLen, c.queueLen.Load())
 		}
 		for i, want := range reqs {
 			got := c.popFront()
@@ -414,8 +414,8 @@ func TestLane30ACombinerRingWraparoundAndWake(t *testing.T) {
 			got.release()
 		}
 		c.syncQueueLen()
-		if len(c.queue) != 0 || c.queueLen.Load() != 0 {
-			t.Fatalf("round %d after drain: len(queue)=%d queueLen=%d, want 0", round, len(c.queue), c.queueLen.Load())
+		if c.ringLen != 0 || c.queueLen.Load() != 0 {
+			t.Fatalf("round %d after drain: ringLen=%d queueLen=%d, want 0", round, c.ringLen, c.queueLen.Load())
 		}
 		for idx, slot := range c.ring {
 			if slot != nil {

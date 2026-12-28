@@ -279,7 +279,7 @@ func isTransactionShowParameter(name string) bool {
 func singleTextResult(col, val, tag string) *fixedResult {
 	return &fixedResult{
 		cols: []column{{name: col, typ: typeText}},
-		rows: [][]*string{{strPtr(val)}},
+		rows: singleRowFixed([]string{val}, nil),
 		tag:  tag,
 	}
 }
@@ -315,14 +315,12 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 		return singleTextResult("wal_sync_method", pageio.EffectiveWALSyncMethod().String(), "SHOW"), nil
 	}
 	if eqFoldASCIIUpper(name, "ALL") {
-		result := &fixedResult{
-			cols: []column{
-				{name: "name", typ: typeText},
-				{name: "setting", typ: typeText},
-				{name: "description", typ: typeText},
-			},
-			tag: "SHOW",
+		cols := []column{
+			{name: "name", typ: typeText},
+			{name: "setting", typ: typeText},
+			{name: "description", typ: typeText},
 		}
+		b := newCatalogRowBuilder(3, len(parameters)+1)
 		for _, e := range parameters {
 			canonical, p := e.canonical, e.p
 			if p.setting != nil && p.setting.Flags&settings.FlagNoShowAll != 0 {
@@ -333,17 +331,20 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 			if p.setting != nil {
 				desc = p.setting.Short
 			}
-			result.rows = append(result.rows, []*string{
-				strPtr(canonical), strPtr(value), strPtr(desc),
-			})
+			b.add(canonical)
+			b.add(value)
+			b.add(desc)
 		}
-		result.rows = append(result.rows, []*string{
-			strPtr("wal_sync_method"),
-			strPtr(pageio.EffectiveWALSyncMethod().String()),
-			strPtr("WAL sync primitive aligned with PostgreSQL platform defaults (fdatasync on Linux, fsync on Darwin/Windows, or opt-in fsync_writethrough)"),
-		})
-		sortRowsByFirstColumn(result.rows)
-		return result, nil
+		b.add("wal_sync_method")
+		b.add(pageio.EffectiveWALSyncMethod().String())
+		b.add("WAL sync primitive aligned with PostgreSQL platform defaults (fdatasync on Linux, fsync on Darwin/Windows, or opt-in fsync_writethrough)")
+		rows := b.materialize()
+		sortRowsByFirstColumn(&rows)
+		return &fixedResult{
+			cols: cols,
+			rows: rows,
+			tag:  "SHOW",
+		}, nil
 	}
 	setting, resolveErr := resolveSetting(name)
 	if resolveErr != nil {
@@ -364,13 +365,26 @@ func (s *session) showResult(name string) (*fixedResult, error) {
 	return singleTextResult(canonical, s.getParam(canonical), "SHOW"), nil
 }
 
-func strPtr(s string) *string { return &s }
-
 // sortRowsByFirstColumn keeps SHOW ALL deterministic. Go's map iteration is
 // randomized, and a result set whose row order changed between calls would make
 // every test of it flaky and every diff of its output noise.
-func sortRowsByFirstColumn(rows [][]*string) {
-	slices.SortFunc(rows, func(a, b []*string) int { return strings.Compare(*a[0], *b[0]) })
+func sortRowsByFirstColumn(rows *fixedRows) {
+	if rows.nrows <= 1 {
+		return
+	}
+	idxs := make([]int, rows.nrows)
+	for i := range idxs {
+		idxs[i] = i
+	}
+	ncols := rows.ncols
+	slices.SortFunc(idxs, func(a, b int) int {
+		return strings.Compare(rows.vals[a*ncols], rows.vals[b*ncols])
+	})
+	vals := make([]string, len(rows.vals))
+	for dst, src := range idxs {
+		copy(vals[dst*ncols:dst*ncols+ncols], rows.vals[src*ncols:src*ncols+ncols])
+	}
+	rows.vals = vals
 }
 
 // applySet assigns or resets a run-time parameter, announcing the change when

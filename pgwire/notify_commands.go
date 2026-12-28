@@ -248,8 +248,8 @@ func (s *session) executePGNotify(p *portal, limit int32) error {
 		if err := s.emitNotification(ch, payload); err != nil {
 			return err
 		}
-		empty := ""
-		if err := s.w.fixedRow(stmt.cols, []*string{&empty}, p.formats); err != nil {
+		var empty [1]string
+		if err := s.w.fixedRow(stmt.cols, empty[:], nil, 0, p.formats); err != nil {
 			return err
 		}
 		p.row = 1

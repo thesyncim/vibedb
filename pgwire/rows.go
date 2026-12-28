@@ -347,7 +347,7 @@ func appendUint64(dst []byte, v uint64) []byte {
 // binary encodings when requested. int8 and float8 are converted back from
 // their digits, which is exact for every value that reached this path and is
 // the only place in this package where a value is re-parsed rather than carried.
-func (w *writer) fixedRow(cols []column, values []*string, formats []int16) error {
+func (w *writer) fixedRow(cols []column, values []string, valid []uint64, off int, formats []int16) error {
 	if len(values) != len(cols) {
 		return newError(sqlstateInternalError,
 			"a fixed result row does not match its result schema")
@@ -357,15 +357,15 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 			"a fixed result row has too many columns for the PostgreSQL protocol boundary")
 	}
 	size := 2 + 4*len(values)
-	for i, v := range values {
-		if v == nil {
+	for i, val := range values {
+		if valid != nil && valid[(off+i)>>6]&(uint64(1)<<((off+i)&63)) == 0 {
 			continue
 		}
-		n := len(*v)
+		n := len(val)
 		if formatFor(formats, i) == formatBinary {
 			switch cols[i].typ.oid {
 			case 1009: // fixed text[] values for current_schemas(false|true)
-				switch *v {
+				switch val {
 				case "{public}":
 					n = 30 // 20-byte header + 4-byte len + 6-byte "public"
 				case "{pg_catalog,public}":
@@ -375,18 +375,18 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 				}
 			case oidInt4:
 				n = 4
-				if _, err := strconv.ParseInt(*v, 10, 32); err != nil {
+				if _, err := strconv.ParseInt(val, 10, 32); err != nil {
 					return newError(sqlstateInternalError,
 						"a fixed column declared int4 does not contain an int32")
 				}
 			case oidInt8:
 				n = 8
-				if _, err := strconv.ParseInt(*v, 10, 64); err != nil {
+				if _, err := strconv.ParseInt(val, 10, 64); err != nil {
 					return newError(sqlstateInternalError,
 						"a fixed column declared int8 does not contain an int64")
 				}
 			case oidNumeric:
-				spec, err := parsePGNumericSpec(*v)
+				spec, err := parsePGNumericSpec(val)
 				if err != nil {
 					return newError(sqlstateInternalError,
 						"a fixed column declared numeric does not contain a number")
@@ -397,13 +397,13 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 				}
 			case oidFloat8:
 				n = 8
-				if _, err := strconv.ParseFloat(*v, 64); err != nil {
+				if _, err := strconv.ParseFloat(val, 64); err != nil {
 					return newError(sqlstateInternalError,
 						"a fixed column declared float8 does not contain a float64")
 				}
 			case oidBool:
 				n = 1
-				if *v != "t" && *v != "f" {
+				if val != "t" && val != "f" {
 					return newError(sqlstateInternalError,
 						"a fixed column declared bool does not contain t or f")
 				}
@@ -417,15 +417,15 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 	}
 	w.begin(msgDataRow)
 	w.int16(len(values))
-	for i, v := range values {
-		if v == nil {
+	for i, val := range values {
+		if valid != nil && valid[(off+i)>>6]&(uint64(1)<<((off+i)&63)) == 0 {
 			w.int32(-1)
 			continue
 		}
 		if formatFor(formats, i) == formatBinary {
 			switch cols[i].typ.oid {
 			case 1009:
-				if *v == "{pg_catalog,public}" {
+				if val == "{pg_catalog,public}" {
 					w.int32(44)
 					w.int32(1) // dimensions
 					w.int32(0) // no nulls
@@ -448,30 +448,30 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 				w.rawString("public")
 				continue
 			case oidInt4:
-				n, _ := strconv.ParseInt(*v, 10, 32)
+				n, _ := strconv.ParseInt(val, 10, 32)
 				w.int32(4)
 				w.out = binary.BigEndian.AppendUint32(w.out, uint32(n))
 				continue
 			case oidInt8:
-				n, _ := strconv.ParseInt(*v, 10, 64)
+				n, _ := strconv.ParseInt(val, 10, 64)
 				w.int32(8)
 				w.out = appendUint64(w.out, uint64(n))
 				continue
 			case oidNumeric:
-				spec, _ := parsePGNumericSpec(*v)
+				spec, _ := parsePGNumericSpec(val)
 				lenPos := len(w.out)
 				w.int32(0)
 				w.out = appendPGNumericBinarySpec(w.out, spec)
 				binary.BigEndian.PutUint32(w.out[lenPos:], uint32(len(w.out)-lenPos-4))
 				continue
 			case oidFloat8:
-				f, _ := strconv.ParseFloat(*v, 64)
+				f, _ := strconv.ParseFloat(val, 64)
 				w.int32(8)
 				w.out = appendUint64(w.out, math.Float64bits(f))
 				continue
 			case oidBool:
 				w.int32(1)
-				if *v == "t" {
+				if val == "t" {
 					w.out = append(w.out, 1)
 				} else {
 					w.out = append(w.out, 0)
@@ -479,8 +479,8 @@ func (w *writer) fixedRow(cols []column, values []*string, formats []int16) erro
 				continue
 			}
 		}
-		w.int32(int32(len(*v)))
-		w.rawString(*v)
+		w.int32(int32(len(val)))
+		w.rawString(val)
 	}
 	w.end()
 	return nil

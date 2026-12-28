@@ -217,7 +217,7 @@ func buildVirtualCatalogRows(
 	tableName, database, user string,
 	tables []sqldriver.TableInfo,
 	views []sqldriver.ViewInfo,
-) ([]column, [][]*string) {
+) ([]column, fixedRows) {
 	return buildVirtualCatalogRowsWithMeta(tableName, database, user, tables, views, nil)
 }
 
@@ -226,7 +226,7 @@ func buildVirtualCatalogRowsWithMeta(
 	tables []sqldriver.TableInfo,
 	views []sqldriver.ViewInfo,
 	meta *catalogMetadataSnapshot,
-) ([]column, [][]*string) {
+) ([]column, fixedRows) {
 	cols, b := buildVirtualCatalogTableWithMeta(tableName, database, user, tables, views, meta)
 	return cols, b.materialize()
 }

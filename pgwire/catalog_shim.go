@@ -419,11 +419,11 @@ func (s *session) ensureCatalogOIDs(tables []sqldriver.TableInfo) bool {
 // declared OIDs are still kept honest — text for names and rendered
 // definitions, int8 for counts and synthetic oids, bool for flags — because
 // this package's contract is that a RowDescription never lies about a value.
-func catalogResult(cols []column, rows [][]*string) *fixedResult {
+func catalogResult(cols []column, rows fixedRows) *fixedResult {
 	return &fixedResult{
 		cols: cols,
 		rows: rows,
-		tag:  "SELECT " + strconv.Itoa(len(rows)),
+		tag:  "SELECT " + strconv.Itoa(rows.len()),
 	}
 }
 
@@ -491,7 +491,7 @@ func (*catalogAnswer) listFunctions(string) *fixedResult {
 	// expressions are cataloged functions would invent oids for them.
 	return catalogResult(
 		textCols("Schema", "Name", "Result data type", "Argument data types", "Type"),
-		nil,
+		fixedRows{},
 	)
 }
 
@@ -509,7 +509,7 @@ func (a *catalogAnswer) listRoles(_ string) *fixedResult {
 		{name: "rolbypassrls", typ: typeBool},
 	}
 	if a == nil || len(a.roles) == 0 {
-		return catalogResult(cols, nil)
+		return catalogResult(cols, fixedRows{})
 	}
 	b := newCatalogRowBuilder(len(cols), len(a.roles))
 	for _, r := range a.roles {
@@ -571,11 +571,11 @@ func (a *catalogAnswer) resolveOID(name string) *fixedResult {
 		// Zero rows is the contract for a missing relation: psql sees the
 		// empty resolution and prints its own "Did not find any relation
 		// named ..." without a server error.
-		return catalogResult(cols, nil)
+		return catalogResult(cols, fixedRows{})
 	}
 	tableOID, ok := a.oidByName(t.Name)
 	if !ok {
-		return catalogResult(cols, nil)
+		return catalogResult(cols, fixedRows{})
 	}
 	b := newCatalogRowBuilder(len(cols), 1)
 	b.addUint64(uint64(tableOID))
@@ -604,7 +604,7 @@ func (a *catalogAnswer) tableDetail(capture string) *fixedResult {
 	}
 	t := a.tableByOID(capture)
 	if t == nil {
-		return catalogResult(cols, nil)
+		return catalogResult(cols, fixedRows{})
 	}
 	// relhasindex is true because every table has its primary-key index.
 	// amname is NULL rather than "heap": psql omits the access-method line,
@@ -648,7 +648,7 @@ func (a *catalogAnswer) tableColumns(capture string) *fixedResult {
 	}
 	t := a.tableByOID(capture)
 	if t == nil {
-		return catalogResult(cols, nil)
+		return catalogResult(cols, fixedRows{})
 	}
 	b := newCatalogRowBuilder(len(cols), len(t.Columns))
 	for _, col := range t.Columns {
@@ -682,7 +682,7 @@ func (a *catalogAnswer) tableIndexes(capture string) *fixedResult {
 	}
 	t := a.tableByOID(capture)
 	if t == nil {
-		return catalogResult(cols, nil)
+		return catalogResult(cols, fixedRows{})
 	}
 	// psql orders primary first, then by index name; it prints the text after
 	// " USING " in the definition, so "USING exact (id)" renders as
@@ -745,11 +745,11 @@ func (*catalogAnswer) tableForeignKeys(string) *fixedResult {
 		{name: "conname", typ: typeText},
 		{name: "condef", typ: typeText},
 		{name: "ontable", typ: typeText},
-	}, nil)
+	}, fixedRows{})
 }
 
 func (*catalogAnswer) tableReferencedBy(string) *fixedResult {
-	return catalogResult(textCols("conname", "ontable", "condef"), nil)
+	return catalogResult(textCols("conname", "ontable", "condef"), fixedRows{})
 }
 
 func (*catalogAnswer) tablePolicies(string) *fixedResult {
@@ -760,7 +760,7 @@ func (*catalogAnswer) tablePolicies(string) *fixedResult {
 		{name: "qual", typ: typeText},
 		{name: "withcheck", typ: typeText},
 		{name: "cmd", typ: typeText},
-	}, nil)
+	}, fixedRows{})
 }
 
 func (*catalogAnswer) tableStatistics(string) *fixedResult {
@@ -774,15 +774,15 @@ func (*catalogAnswer) tableStatistics(string) *fixedResult {
 		{name: "deps_enabled", typ: typeBool},
 		{name: "mcv_enabled", typ: typeBool},
 		{name: "stxstattarget", typ: typeInt8},
-	}, nil)
+	}, fixedRows{})
 }
 
 func (*catalogAnswer) tablePublications(string) *fixedResult {
-	return catalogResult(textCols("pubname", "rowfilter", "collist"), nil)
+	return catalogResult(textCols("pubname", "rowfilter", "collist"), fixedRows{})
 }
 
 func (*catalogAnswer) tableInheritanceParents(string) *fixedResult {
-	return catalogResult(textCols("inhparent"), nil)
+	return catalogResult(textCols("inhparent"), fixedRows{})
 }
 
 func (*catalogAnswer) tablePartitionChildren(string) *fixedResult {
@@ -791,7 +791,7 @@ func (*catalogAnswer) tablePartitionChildren(string) *fixedResult {
 		{name: "relkind", typ: typeText},
 		{name: "inhdetachpending", typ: typeBool},
 		{name: "partbound", typ: typeText},
-	}, nil)
+	}, fixedRows{})
 }
 
 // pointerDisplayName renders a catalog RFC 6901 pointer the way its SQL

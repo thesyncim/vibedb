@@ -197,7 +197,7 @@ func TestDiscoveryResultAndIdentityBounds(t *testing.T) {
 	a.tables = []sqldriver.TableInfo{{Name: "nullable", PrimaryKey: "/id", Columns: []sqldriver.ColumnInfo{col}}}
 	s.server.opts.MaxResultRows = 10
 	r, err := s.answerJDBCDiscovery(discoveryTestShape(t, "JDBC columns documents"), discoveryFilter{}, &a, nil)
-	if err != nil || *r.rows[0][4] != "f" {
+	if err != nil || !r.rows.at(0, 4).valid || r.rows.at(0, 4).val != "f" {
 		t.Fatalf("required nullable column: %v %+v", err, r)
 	}
 }

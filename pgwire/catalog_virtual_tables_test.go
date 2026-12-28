@@ -39,8 +39,8 @@ func TestVirtualCatalogTablesQueryParsingAndRows(t *testing.T) {
 			t.Fatalf("parseVirtualCatalogQuery(%q) = false, want true", q)
 		}
 		cols, rows := buildVirtualCatalogRows(parsed.table, "vibedb", "postgres", tables, views)
-		if len(cols) == 0 || len(rows) == 0 {
-			t.Fatalf("buildVirtualCatalogRows(%q) returned empty (%d cols, %d rows)", parsed.table, len(cols), len(rows))
+		if len(cols) == 0 || rows.len() == 0 {
+			t.Fatalf("buildVirtualCatalogRows(%q) returned empty (%d cols, %d rows)", parsed.table, len(cols), rows.len())
 		}
 	}
 
@@ -84,17 +84,17 @@ func TestVirtualCatalogMatViewsAndPGClassClusterSnapshot(t *testing.T) {
 		t.Fatal("parseVirtualCatalogQuery(pg_matviews) = false")
 	}
 	cols, rows := buildVirtualCatalogRows(parsed.table, "app", "postgres", tables, views)
-	if len(cols) != 7 || len(rows) != 1 {
-		t.Fatalf("pg_matviews cols=%d rows=%d, want 7 cols and 1 row", len(cols), len(rows))
+	if len(cols) != 7 || rows.len() != 1 {
+		t.Fatalf("pg_matviews cols=%d rows=%d, want 7 cols and 1 row", len(cols), rows.len())
 	}
-	if *rows[0][0] != "public" || *rows[0][1] != "mv_orders" || *rows[0][4] != "true" || *rows[0][5] != "true" ||
-		*rows[0][6] != "SELECT id, amount AS total FROM orders" {
-		t.Fatalf("unexpected pg_matviews row: %+v", rows[0])
+	if rows.at(0, 0).val != "public" || rows.at(0, 1).val != "mv_orders" || rows.at(0, 4).val != "true" || rows.at(0, 5).val != "true" ||
+		rows.at(0, 6).val != "SELECT id, amount AS total FROM orders" {
+		t.Fatalf("unexpected pg_matviews row: %+v", rows.vals)
 	}
 
 	// pg_tables excludes mv_orders while keeping orders.
 	_, tblRows := buildVirtualCatalogRows("pg_tables", "app", "postgres", tables, views)
-	if len(tblRows) != 1 || *tblRows[0][1] != "orders" {
+	if tblRows.len() != 1 || tblRows.at(0, 1).val != "orders" {
 		t.Fatalf("pg_tables = %+v, want only orders", tblRows)
 	}
 }
