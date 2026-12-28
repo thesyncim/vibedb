@@ -4,9 +4,14 @@ package main
 
 import (
 	"os"
+
+	"github.com/thesyncim/vibedb/internal/runtimeopt"
 )
 
-func main() { os.Exit(run(os.Args)) }
+func main() {
+	_ = runtimeopt.Tune(runtimeopt.Config{})
+	os.Exit(run(os.Args))
+}
 
 func run(args []string) int {
 	if len(args) >= 2 && args[1] == "snapshot" {
