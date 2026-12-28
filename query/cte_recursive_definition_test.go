@@ -51,9 +51,7 @@ func prepareRecursiveDefinitionFixture(
 		tb.Fatal(err)
 	}
 	definition := owner.cteCatalog().defs[0]
-	prepared, err := installStatementRecursiveDefinition(
-		owner, definition, descriptor, "seeds",
-	)
+	prepared, err := owner.installRecursiveDefinition(definition, descriptor, "seeds")
 	if err != nil {
 		graph.release()
 		owner.Release()
@@ -245,9 +243,7 @@ func TestRecursiveCTEDefinitionInstallationAndStatementReleaseLifecycle(t *testi
 		t, RecursiveCTEShared,
 		RecursiveCTELimits{MaxIterations: 32, MaxRows: 256, MaxBytes: -1},
 	)
-	if _, err := installStatementRecursiveDefinition(
-		fixture.owner, fixture.definition, fixture.prepared.descriptor, "seeds",
-	); !errors.Is(err, errStatementRecursiveDefinition) {
+	if _, err := fixture.owner.installRecursiveDefinition(fixture.definition, fixture.prepared.descriptor, "seeds"); !errors.Is(err, errStatementRecursiveDefinition) {
 		t.Fatalf("duplicate installation error = %v", err)
 	}
 	if fixture.definition.recursiveDefinition != fixture.prepared {
@@ -305,9 +301,7 @@ func TestRecursiveCTEDefinitionDefusesSingleReferenceBeforePublication(t *testin
 		owner.Release()
 		t.Fatalf("pre-installation mode = %s, want fused", mode)
 	}
-	prepared, err := installStatementRecursiveDefinition(
-		owner, definition, descriptor, "seeds",
-	)
+	prepared, err := owner.installRecursiveDefinition(definition, descriptor, "seeds")
 	if err != nil {
 		graph.release()
 		owner.Release()
@@ -402,9 +396,7 @@ func TestRecursiveCTEDefinitionValidationRejectsSchemaMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = installStatementRecursiveDefinition(
-		owner, owner.cteCatalog().defs[0], descriptor, "seeds",
-	)
+	_, err = owner.installRecursiveDefinition(owner.cteCatalog().defs[0], descriptor, "seeds")
 	if !errors.Is(err, errStatementRecursiveDefinition) ||
 		!strings.Contains(err.Error(), "column 0") {
 		t.Fatalf("schema mismatch error = %v", err)
@@ -433,9 +425,7 @@ func TestRecursiveCTEDefinitionPublicationRejectsAliasWithoutMutation(t *testing
 	relation := buildRelationSpoolForTest(t, [][]string{{"1"}, {`"exact"`}})
 	defer relation.release()
 	frame := beginRecursiveCTEFrame(t, ExecOptions{IntermediateBytes: -1})
-	charge, err := materializeRecursiveDefinitionResult(
-		&relation, &relation, frame, nil, "alias publication",
-	)
+	charge, err := relation.materializeRecursiveDefinitionResult(&relation, frame, nil, "alias publication")
 	if !errors.Is(err, errStatementRecursiveDefinition) || charge != 0 ||
 		frame.intermediate.used != 0 || relation.rows != 2 ||
 		string(cellFromScalar(relation.scalarAt(0, 1)).JSON()) != `"exact"` {

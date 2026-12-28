@@ -39,10 +39,10 @@ func ToTSVectorBytesInto(dst *TSVector, cfg Config, text []byte) *TSVector {
 			})
 		}
 	default:
-		scanTSVectorBytes(dst, cfg, text)
+		dst.scanBytes(cfg, text)
 	}
 
-	finalizeTSVector(dst)
+	dst.finalize()
 	return dst
 }
 
@@ -51,9 +51,9 @@ func vectorPosition(pos uint32) PosEntry {
 	return MakePosEntry(uint16(min(pos, uint32(MaxPosition))), WeightD)
 }
 
-func scanTSVectorBytes(dst *TSVector, cfg Config, text []byte) {
-	rawArena := dst.rawArena
-	rawToks := dst.rawToks
+func (v *TSVector) scanBytes(cfg Config, text []byte) {
+	rawArena := v.rawArena
+	rawToks := v.rawToks
 	var pos uint32
 	isEN := cfg == ConfigEnglish
 	tab := &scanTab
@@ -129,6 +129,6 @@ func scanTSVectorBytes(dst *TSVector, cfg Config, text []byte) {
 			wordStart = len(rawArena)
 		}
 	}
-	dst.rawArena = rawArena
-	dst.rawToks = rawToks
+	v.rawArena = rawArena
+	v.rawToks = rawToks
 }

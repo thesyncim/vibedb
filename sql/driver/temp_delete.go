@@ -26,7 +26,7 @@ func (c *conn) execDeleteTemp(
 	if tbl == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, tree.Table)
 	}
-	actions := hasDeleteTriggers(tbl.meta)
+	actions := tbl.meta.hasDeleteTriggers()
 	// Unconditional deletes have no key selection, predicates or row effects.
 	// Keep at most one private page for the next small batch.
 	if tree.All && !actions && returning == nil && tree.Limit == nil && len(tree.OrderBy) == 0 && s.mutation.JoinFilter() == nil && tbl.incoming == 0 && len(tbl.fks) == 0 && c.memory != nil && tbl.rows.columns == nil && !c.inActiveTx() && !c.exec.Options.Cancel.Canceled() {
@@ -73,15 +73,15 @@ func (c *conn) prepareTempDepMutation(
 	if err := rlockContext(ctx, &c.db.mu); err != nil {
 		return nil, "", false, err
 	}
-	permTbl, ok := c.db.tables[tableName]
+	permTbl, ok := c.db.tables.find(tableName)
 	var pkPath string
 	triggered := false
 	if ok && permTbl != nil && permTbl.meta != nil {
 		pkPath = permTbl.meta.PrimaryKey
 		if deleteOnly {
-			triggered = hasDeleteTriggers(permTbl.meta)
+			triggered = permTbl.meta.hasDeleteTriggers()
 		} else {
-			triggered = hasTriggerActions(permTbl.meta)
+			triggered = permTbl.meta.hasTriggerActions()
 		}
 	}
 	c.db.mu.RUnlock()
@@ -131,7 +131,7 @@ func (c *conn) execPermDeleteWithTempDep(
 	var seen inlineSeenStrings
 	for cur.Next() {
 		oldDoc := cur.Cell(0).Payload()
-		key, kErr := tableDocumentKey(permTbl, oldDoc, limits.MaxKeyBytes)
+		key, kErr := permTbl.documentKey(oldDoc, limits.MaxKeyBytes)
 		if kErr != nil {
 			return nil, kErr
 		}

@@ -3,6 +3,7 @@ package raftstore
 import (
 	"bytes"
 	"errors"
+	"math"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,36 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftstore/seglog"
 	pb "go.etcd.io/raft/v3/raftpb"
 )
+
+func TestReadySeriesFoldZeroAlloc(t *testing.T) {
+	store := &NodeStore{readyDigest: newReadyDigestWorkspace(), bounds: nodeStoreBounds{
+		maxWaveBytes: 1 << 20, maxEntriesPerGroup: 32, maxSegmentEvents: 128,
+	}}
+	item := NodeReady{GroupID: 1, seriesCount: 3}
+	item.series[0] = raftmodel.PersistBatch{
+		NodeIncarnation: 1, ReadyID: 7, MustSync: true, HardState: hard(2, 2),
+		Entries: []*pb.Entry{entry(2, 2, "a"), entry(3, 2, "b")},
+	}
+	item.series[1] = raftmodel.PersistBatch{
+		NodeIncarnation: 1, ReadyID: 8, HardState: hard(3, 3),
+		Entries: []*pb.Entry{entry(3, 3, "c")},
+	}
+	item.series[2] = raftmodel.PersistBatch{NodeIncarnation: 1, ReadyID: 9}
+	scratch := make([]*pb.Entry, MaxReadyEntries)
+	if allocs := testing.AllocsPerRun(100, func() {
+		if _, err := store.readyWaveAdmission(item); err != nil {
+			t.Fatal(err)
+		}
+		got, _, err := store.aggregateReadySeriesInto(&item, scratch)
+		if err != nil || !got.MustSync || got.ReadyID != 9 || got.HardState != item.series[1].HardState ||
+			len(got.Entries) != 2 || cap(got.Entries) != 2 || &got.Entries[0] != &scratch[0] ||
+			got.Entries[0] != item.series[0].Entries[0] || got.Entries[1] != item.series[1].Entries[0] {
+			t.Fatalf("folded batch %v, error %v", got, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("admission and fold allocated %v times", allocs)
+	}
+}
 
 func TestNodeStoreReadySeriesRetryAndReopen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "node")
@@ -117,6 +148,23 @@ func TestNodeStoreReadySeriesRejectsBeforeMutation(t *testing.T) {
 	gap := []raftmodel.PersistBatch{base, {NodeIncarnation: incarnation, ReadyID: 3}}
 	if err = store.PersistReadySeries(1, gap); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("ready gap=%v", err)
+	}
+	wrap := []raftmodel.PersistBatch{
+		{NodeIncarnation: incarnation, ReadyID: math.MaxUint64},
+		{NodeIncarnation: incarnation, ReadyID: 1},
+	}
+	if err = store.PersistReadySeries(1, wrap); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("ready ID overflow = %v", err)
+	}
+	for _, invalid := range []*pb.HardState{hard(1, 2), hard(2, 1), newHardState(2, 2, 2)} {
+		series := []raftmodel.PersistBatch{
+			{NodeIncarnation: incarnation, ReadyID: 1, HardState: hard(2, 2), Entries: base.Entries},
+			{NodeIncarnation: incarnation, ReadyID: 2},
+			{NodeIncarnation: incarnation, ReadyID: 3, HardState: invalid},
+		}
+		if err = store.PersistReadySeries(1, series); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid HardState %v across an empty Ready = %v", invalid, err)
+		}
 	}
 	committedThenReplaced := []raftmodel.PersistBatch{
 		{NodeIncarnation: incarnation, ReadyID: 1, HardState: hard(2, 3), Entries: []*pb.Entry{
@@ -352,7 +400,7 @@ func TestNodeSubmissionSequencerSeriesHistogramAndWaveFusion(t *testing.T) {
 	if ticket, err := second.Wait(); err != nil || ticket != secondTicket {
 		t.Fatalf("second completion=%d err=%v", ticket, err)
 	}
-	if len(observed) != 2 || observed[0].GroupID != 1 || observed[1].GroupID != 2 || nodeReadySeriesCount(observed[0]) != 2 || nodeReadySeriesCount(observed[1]) != 1 {
+	if len(observed) != 2 || observed[0].GroupID != 1 || observed[1].GroupID != 2 || observed[0].batchCount() != 2 || observed[1].batchCount() != 1 {
 		t.Fatalf("observed fused wave=%+v", observed)
 	}
 	stats := q.Stats()

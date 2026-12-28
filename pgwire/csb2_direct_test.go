@@ -83,7 +83,7 @@ func quoteCellBytes(s []byte) []byte {
 	return b
 }
 
-func loadRowEncoderFromCSB2(re *rowEncoder, cols []column, formats []int16, batch []colwire.StreamColData, nulls [][]uint64) {
+func (re *rowEncoder) loadCSB2(cols []column, formats []int16, batch []colwire.StreamColData, nulls [][]uint64) {
 	rows := len(batch[0].Ints)
 	re.reset(cols, formats)
 	for c := range cols {
@@ -116,7 +116,7 @@ func encodeWithRowEncoder(t testing.TB, cols []column, formats []int16, batch []
 	t.Helper()
 	rows := len(batch[0].Ints)
 	var re rowEncoder
-	loadRowEncoderFromCSB2(&re, cols, formats, batch, nulls)
+	re.loadCSB2(cols, formats, batch, nulls)
 	dst, _, err := re.appendRows(nil, 0, rows, 1<<30)
 	if err != nil {
 		t.Fatal(err)
@@ -419,7 +419,7 @@ func BenchmarkCSB2ToPGWire(b *testing.B) {
 		b.Run("RowEncoder/"+fc.name, func(b *testing.B) {
 			var re rowEncoder
 			dst := make([]byte, 0, rows*256)
-			loadRowEncoderFromCSB2(&re, cols, []int16{fc.code}, batch, nil)
+			re.loadCSB2(cols, []int16{fc.code}, batch, nil)
 			dst, _, err = re.appendRows(dst[:0], 0, rows, 1<<30)
 			if err != nil {
 				b.Fatal(err)

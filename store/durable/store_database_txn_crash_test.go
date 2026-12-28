@@ -522,7 +522,7 @@ func TestDatabaseTxnDropTargetRetiresFirst(t *testing.T) {
 	db2, _, b2 := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db2, "k", `{"n":2}`, "k", `{"n":2}`)
 	storeB := b2.storeID
-	log := lookupDatabaseTxnLog(db2)
+	log := db2.lookupTxnLog()
 	if log == nil || log.marker == nil {
 		t.Fatal("expected attached txn log")
 	}
@@ -557,7 +557,7 @@ func TestDatabaseTxnDropTargetRetiresFirst(t *testing.T) {
 	// Crash image: checkpoint past conditionals done, retirement not yet.
 	db4, _, b4 := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db4, "k", `{"n":3}`, "k", `{"n":3}`)
-	log4 := lookupDatabaseTxnLog(db4)
+	log4 := db4.lookupTxnLog()
 	if log4 == nil || log4.marker == nil {
 		t.Fatal("expected attached txn log")
 	}

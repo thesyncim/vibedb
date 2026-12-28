@@ -26,7 +26,7 @@ func BenchmarkStoreIndexBulkMergeInterleaved(b *testing.B) {
 			current, changes := benchmarkStoreIndexInterleaved(words)
 			b.ReportAllocs()
 			for b.Loop() {
-				storeIndexBenchmarkMasks = storeIndexMergeBulkMasks(current, changes)
+				storeIndexBenchmarkMasks = current.mergeBulk(changes)
 			}
 		})
 	}
@@ -43,15 +43,14 @@ func BenchmarkStoreIndexWideDeltaIteration(b *testing.B) {
 				}
 			}
 			const hash = 0x123456789abcdef0
-			index := storeIndexSnapshot{
-				root: storeIndexPostingInsert(nil, 0, &storeIndexPostingLeaf{
-					hash: hash, masks: storeIndexMasksFromSorted(entries),
-				}),
-			}
+			var index storeIndexSnapshot
+			index.root = index.root.insert(0, &storeIndexPostingLeaf{
+				hash: hash, masks: storeIndexMasksFromSorted(entries),
+			})
 			b.ReportAllocs()
 			for b.Loop() {
 				sum := uint64(0)
-				storeIndexEachCandidate(index, hash, func(chunk uint32, mask uint64) {
+				index.eachCandidate(hash, func(chunk uint32, mask uint64) {
 					sum += uint64(chunk) + mask
 				})
 				storeIndexBenchmarkSum = sum

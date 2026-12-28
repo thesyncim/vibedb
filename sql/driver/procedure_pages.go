@@ -180,7 +180,7 @@ func (q *localCursorPages) openInputs() error {
 		var in cursorJoinInput
 		if t, _, _ := q.step.conn.temps.lookup(name); t != nil {
 			in.mem = &t.rows
-		} else if in.disk = q.step.conn.tx.tables[name]; in.disk == nil {
+		} else if in.disk = q.step.conn.tx.tables.get(name); in.disk == nil {
 			return q.step.missingDependency(name, true)
 		}
 		q.inputs = append(q.inputs, in)

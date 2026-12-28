@@ -1,14 +1,18 @@
-# Choose columns, keys and indexes
+# Data model
 
-[Documentation](README.md) / [Design](design/README.md)
+[VibeDB](../README.md) / [Documentation](README.md) / Data model
 
-Which parts of a row deserve a typed column, and which can live in JSON?
-A leaderboard needs a stable player ID and a score you can sort, so make
-those required columns. The rest of a profile varies from player to
-player, so keep it together in one JSON column.
+Model entities with a primary key for stable row identity and typed
+columns for values used in constraints, joins, filters, and ordering.
+Reserve `JSON` or `JSONB` for attributes that vary across rows, and
+place independently updated entities in separate tables linked by
+foreign keys.
 
-Run these statements in order on one [SQL session](api/sql.md). They work
-in memory and in a file.
+## Typed columns and JSON paths
+
+Run the following statements in order on a fresh
+[memory or file session](api/sql.md). The table stores a required
+integer alongside an optional JSON object:
 
 ```sql
 CREATE TABLE scores (
@@ -25,49 +29,58 @@ UPDATE scores SET score = score + 1 WHERE id = 1;
 SELECT score, profile.team FROM scores WHERE id = 1;
 ```
 
-You get one row, `43` and `blue`. The update changed only the score, and
-`profile.team` reached into the JSON value with a dotted path.
+The query returns a single row with values `43` and `blue`. The update
+modifies only `score`, and the dotted path `profile.team` extracts a
+field from the JSON document.
 
-| When… | Use |
-| --- | --- |
-| Every row has the value and you filter or sort by it | A typed column, as in the [embedded example](../examples/embedded/main.go) |
-| The fields vary from row to row | A JSON column and dotted paths |
-| The thing has properties of its own, such as a team's name and city | Another table, referenced by its primary key |
+Both `JSON` and `JSONB` accept any JSON value, sorting object keys and
+stripping insignificant whitespace. `JSONB` additionally keeps only
+the last value for duplicate object keys and normalizes numeric
+spelling. See the [SQL type rules](reference/sql.md) for PostgreSQL
+compatibility limits.
 
 ## Missing fields and nulls
 
-Suppose a player can explicitly opt out of joining a team. You want to
-invite players who have never answered. Use a missing-field test.
+`IS MISSING` tests whether a JSON path is absent, whereas `IS NULL`
+matches both absent paths and explicit JSON nulls. Against the row
+inserted above, the following query returns no rows because
+`profile.team` is present:
 
 ```sql
 SELECT id FROM scores WHERE profile.team IS MISSING;
 ```
 
-The example player has answered, so this query returns no rows.
-A null test would also return players who explicitly opted out.
-
-| Stored profile | `profile.team IS MISSING` | `profile.team IS NULL` |
+| Stored `profile` | `profile.team IS MISSING` | `profile.team IS NULL` |
 | --- | --- | --- |
 | `{}` | true | true |
 | `{"team":null}` | false | true |
 | `{"team":"blue"}` | false | false |
-| No profile at all (SQL NULL) | true | true |
+| SQL `NULL` | true | true |
 
-Use `IS NOT NULL` for players with a team value.
+Use `IS NOT NULL` when a predicate must require a present, non-null
+value. JSON numbers compare by exact decimal value, so
+`profile.level = 1` matches `{"level":1}`, `{"level":1.0}`, and
+`{"level":1e0}`. See [storage keys and JSON encoding](document-model.md)
+for the underlying comparison and indexing representation.
 
-Numbers in JSON compare by decimal value. With profiles `{"level":1}`,
-`{"level":1.0}` and `{"level":1e0}`, the filter `profile.level = 1`
-returns all three rows. See [storage keys and JSON encoding](document-model.md)
-for how this affects indexes.
+## Indexes and access paths
 
-## Pick an access path
+Choose indexes to match query predicates and ordering requirements,
+bearing in mind that each additional index consumes space and adds
+maintenance work when indexed values change.
 
-Choose indexes by the questions your application repeats. Every extra
-index needs space and adds work when its indexed values change.
-
-| Question | Where to start |
+| Operation | Access path |
 | --- | --- |
-| What is player 1's score? | Use the primary key. For repeated lookups, prepare the query and reuse a [cursor](api/sql.md#embedded-sessions). Copy borrowed values before closing it. |
-| Who has exactly 42 points? | Try `CREATE INDEX by_score ON scores(score)` and inspect the [query plan](design/query-execution.md). |
-| Whose biography mentions cycling? | Put the biography in a string column and add a [full-text index](api/search.md#search-from-sql). |
-| Can one player reach another through teammates? | Model directed connections as [edge rows](design/property-graphs.md). For a fixed analytical snapshot, consider a [corpus graph](api/corpus.md). |
+| Lookup by `id` | Use the primary key. For repeated reads, prepare the query and reuse a [caller-owned cursor](api/sql.md#embedded-sessions), copying borrowed values before advancing or closing it. |
+| Equality filter on `score` | Create an exact index with `CREATE INDEX by_score ON scores(score)` and inspect the [execution plan](design/query-execution.md). |
+| Text matching and ranking | Use a [`tin` index](api/search.md#search-from-sql) on a string path, matching with `==>` and ranking with `SCORE()`. |
+| Nearest neighbors | Store a fixed dimension in a [`VECTOR` column](api/vectors.md) and query with an exact scan or a file-backed HNSW index. |
+| Graph traversal | Define a [property graph](design/property-graphs.md) over vertex and edge tables, or use a [sealed snapshot](api/sql-graph.md#query-a-sealed-graph) for a fixed generation. |
+| Time-range scans | [Partition by range](../sql/driver/partition_test.go) on the time key so predicates on that key can prune unrelated partitions. |
+
+An [exact index](reference/sql.md#choose-an-index) covers one to eight
+scalar paths, indexing JSON nulls while skipping missing fields,
+objects, and arrays. On a file catalog,
+[inspect the executed plan](design/query-execution.md#relational-operators-and-explain)
+to compare the chosen access path against the rows scanned and
+returned.

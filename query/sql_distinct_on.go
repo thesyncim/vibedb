@@ -197,7 +197,7 @@ func (s *Statement) runDistinctOnIntoFrame(
 		return Cursor{}, 0, err
 	}
 	cancel := e.Options.Cancel
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return Cursor{}, 0, err
 	}
 
@@ -205,7 +205,7 @@ func (s *Statement) runDistinctOnIntoFrame(
 	var charged int64
 	var inputCharged int64
 	releaseAll := func() {
-		clearExecBorrowedViews(&d.inExec)
+		d.inExec.clearBorrowedViews()
 		d.input.releaseRelations(frame)
 		if inputCharged > 0 {
 			budget.release(inputCharged)
@@ -342,7 +342,7 @@ func (s *Statement) runDistinctOnIntoFrame(
 		rowCount++
 	}
 
-	clearExecBorrowedViews(&d.inExec)
+	d.inExec.clearBorrowedViews()
 	d.input.releaseRelations(frame)
 	if inputCharged > 0 {
 		budget.release(inputCharged)

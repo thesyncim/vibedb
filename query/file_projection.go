@@ -31,11 +31,11 @@ func resizeFileProjection[T any](s []T, n int) []T {
 	return full[:n]
 }
 
-// fileProjectionPredicateEligible admits only predicates whose leaves consume
+// fileProjectionEligible admits only predicates whose leaves consume
 // classified scalar cells. Raw containment and join/mark leaves require the
 // complete document or an execution binding, so admitting them here would
 // silently change either their error or NULL semantics.
-func fileProjectionPredicateEligible(p *compiledPredicate) bool {
+func (p *compiledPredicate) fileProjectionEligible() bool {
 	if p == nil {
 		return true
 	}
@@ -46,7 +46,7 @@ func fileProjectionPredicateEligible(p *compiledPredicate) bool {
 		return true
 	case predAnd, predOr, predNot:
 		for _, kid := range p.kids {
-			if !fileProjectionPredicateEligible(kid) {
+			if !kid.fileProjectionEligible() {
 				return false
 			}
 		}
@@ -82,7 +82,7 @@ func (p *plan) fileProjectionBase(
 	if covered && span.predicatePath != span.orderedPath {
 		return false, false
 	}
-	if !covered && !fileProjectionPredicateEligible(p.where) {
+	if !covered && !p.where.fileProjectionEligible() {
 		return false, false
 	}
 	for _, column := range p.columns {
@@ -286,8 +286,7 @@ func fileProjectionFilterPathBytes(path string) int64 {
 	return bytes
 }
 
-func fileProjectionFilterBytesForRange(
-	p *plan,
+func (p *plan) fileProjectionFilterBytesForRange(
 	span *FileRangeSource,
 	ordered bool,
 ) int64 {
@@ -584,7 +583,7 @@ func projectedTextBytes(
 ) (int, error) {
 	need := 0
 	for i, field := range fields {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return 0, err
 		}
 		raw := field.JSON
@@ -801,7 +800,7 @@ func (s *fileSmallScan) projectedResultFromFields(
 	// An exact integer owns no text or raw bytes. Append it directly while
 	// charging the same rendered payload as the generic projection.
 	if filterCount == 0 && fieldCount == 1 && len(s.projectionOutput) == 1 && s.projectionOutput[0] == 0 && fields[0].Kind == storeio.UnifiedProjectionFieldInteger {
-		if err := cancellationCheckpoint(s.work.cancel, 0); err != nil {
+		if err := s.work.cancel.checkpoint(0); err != nil {
 			return err
 		}
 		value := fields[0].Integer
@@ -980,7 +979,7 @@ func (s *fileSmallScan) tryFileProjected(
 	)
 	filterBytes := s.projectionFilter
 	if replaceFilter {
-		filterBytes = fileProjectionFilterBytesForRange(s.p, span, s.ordered)
+		filterBytes = s.p.fileProjectionFilterBytesForRange(span, s.ordered)
 	}
 	// Every retained arena is live even when this execution does not happen to
 	// use the corresponding path. Admit their current capacities before sizing
@@ -1145,7 +1144,7 @@ func (s *fileSmallScan) tryFileProjected(
 	if err != nil {
 		return true, err
 	}
-	if err := s.work.checkCanceled(); err != nil {
+	if err := s.work.cancel.err(); err != nil {
 		return true, err
 	}
 	if !projected.Supported {
@@ -1216,7 +1215,7 @@ func (s *fileSmallScan) releaseFileProjection() {
 // A failed budget check replays the block one row at a time to preserve the
 // first offending row and the error reported to the caller.
 func (s *fileSmallScan) projectIntegerBlock(values [64]int64, n int) (bool, error) {
-	if err := cancellationCheckpoint(s.work.cancel, 0); err != nil {
+	if err := s.work.cancel.checkpoint(0); err != nil {
 		return false, err
 	}
 	r := &s.e.Result

@@ -234,7 +234,7 @@ func TestExhaustiveJoinDifferential(t *testing.T) {
 							t.Fatalf("query %d %s indexed=%v over %v / %v: RunInto: %v",
 								qi, strategy.name, indexed, outerDocs, innerRows, err)
 						}
-						want := referenceRunJoined(q, decodedOuter, func(doc any) bool {
+						want := q.referenceRun(decodedOuter, func(doc any) bool {
 							return refJoinsAll(q.joins, doc, reference)
 						})
 						if diff := compareResults(e.Result, want); diff != "" {
@@ -1923,7 +1923,7 @@ func TestFanOutEarlyLimitStopsAtPairBudgetWithoutSemanticError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	perPair := joinPairBytesPerRow(p, &p.joins[p.fanOutJoin])
+	perPair := p.joinPairBytesPerRow(&p.joins[p.fanOutJoin])
 	exec := Exec{Options: ExecOptions{
 		JoinPairBytes: sharedFanOutBuildBytes(4) + perPair,
 		ResultRows:    -1,
@@ -1969,7 +1969,7 @@ func TestFanOutDecodedTextSharesPairWorkspaceBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	perPair := joinPairBytesPerRow(p, &p.joins[p.fanOutJoin])
+	perPair := p.joinPairBytesPerRow(&p.joins[p.fanOutJoin])
 	exec := Exec{Options: ExecOptions{
 		JoinPairBytes: sharedFanOutBuildBytes(1) + perPair,
 		ResultRows:    -1,
@@ -2024,7 +2024,7 @@ func refJoinPairs(j Join, outer any, inner refTable) []any {
 // resolves it by walking a dotted path into a nested map. Neither knows how the
 // other does it, and the alias-wins rule falls out of the merge order rather
 // than being restated.
-func refFanOut(q *Query, docs []any, inner refTable) []any {
+func (q *Query) refFanOut(docs []any, inner refTable) []any {
 	fan := -1
 	for i, j := range q.joins {
 		if j.alias != "" {
@@ -2084,7 +2084,7 @@ func TestExhaustiveFanOutJoinDifferential(t *testing.T) {
 							t.Fatalf("query %d workers=%d indexed=%v over %v / %v: %v",
 								qi, workers, indexed, outerDocs, innerRows, err)
 						}
-						want := referenceRunJoined(q, refFanOut(q, decodedOuter, reference), nil)
+						want := q.referenceRun(q.refFanOut(decodedOuter, reference), nil)
 						if diff := compareResults(e.Result, want); diff != "" {
 							t.Fatalf("query %d workers=%d indexed=%v over %v / %v: %s",
 								qi, workers, indexed, outerDocs, innerRows, diff)

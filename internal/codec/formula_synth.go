@@ -20,7 +20,6 @@ const (
 
 	frlHeaderLen    = 24
 	frlDirLen       = 24
-	frlCRCLen       = 4
 	frlMaxCols      = 128
 	frlMaxRows      = 1 << 22
 	frlSampleMax    = 64
@@ -351,7 +350,7 @@ func EncodeFormulaInto(dst []byte, cols []FormulaColumn, sc *FormulaScratch) ([]
 	}
 
 	bodyLen := len(sc.bodyBuf)
-	total := frlHeaderLen + bodyLen + frlCRCLen
+	total := frlHeaderLen + bodyLen + frameCRCLen
 	dst = slices.Grow(dst[:0], total)[:total]
 	copy(dst[0:4], FormulaMagic)
 	dst[4] = FormulaVersion
@@ -360,9 +359,8 @@ func EncodeFormulaInto(dst []byte, cols []FormulaColumn, sc *FormulaScratch) ([]
 	binary.LittleEndian.PutUint32(dst[8:12], uint32(rows))
 	binary.LittleEndian.PutUint32(dst[12:16], uint32(bodyLen))
 	binary.LittleEndian.PutUint32(dst[16:20], 0)
-	binary.LittleEndian.PutUint32(dst[20:24], storeio.PageChecksum(dst[0:20]))
-	copy(dst[frlHeaderLen:frlHeaderLen+bodyLen], sc.bodyBuf)
-	binary.LittleEndian.PutUint32(dst[frlHeaderLen+bodyLen:total], storeio.PageChecksum(dst[frlHeaderLen:frlHeaderLen+bodyLen]))
+	copy(dst[frlHeaderLen:], sc.bodyBuf)
+	putFrameCRCs(dst, frlHeaderLen)
 	return dst, metas, nil
 }
 
@@ -853,33 +851,21 @@ func validateRawStrLayout(p []byte, rows int) bool {
 // Castagnoli CRC32C, opcode/type integrity, DAG parent indices < col, contiguous
 // offsets, affix & exception bounds) and returns a read-only view.
 func OpenFormulaFrame(data []byte) (*FormulaFrame, error) {
-	if len(data) < frlHeaderLen+frlCRCLen {
-		return nil, ErrFormulaCorrupt
-	}
-	if string(data[:4]) != FormulaMagic || data[4] != FormulaVersion || data[5] != 0 {
-		return nil, ErrFormulaCorrupt
-	}
-	if binary.LittleEndian.Uint32(data[16:20]) != 0 {
-		return nil, ErrFormulaCorrupt
-	}
-	hdrCRC := binary.LittleEndian.Uint32(data[20:24])
-	if storeio.PageChecksum(data[:20]) != hdrCRC {
+	if !validFrameHeader(data, FormulaMagic, FormulaVersion, frlHeaderLen) || data[5] != 0 || binary.LittleEndian.Uint32(data[16:20]) != 0 {
 		return nil, ErrFormulaCorrupt
 	}
 	nCols := int(binary.LittleEndian.Uint16(data[6:8]))
 	rowsU := binary.LittleEndian.Uint32(data[8:12])
-	bodyLen := uint64(binary.LittleEndian.Uint32(data[12:16]))
 	if nCols <= 0 || nCols > frlMaxCols || rowsU > frlMaxRows {
 		return nil, ErrFormulaCorrupt
 	}
-	if uint64(frlHeaderLen)+bodyLen+uint64(frlCRCLen) != uint64(len(data)) {
+	body, ok := checkedFrameBody(data, frlHeaderLen, binary.LittleEndian.Uint32(data[12:16]))
+	if !ok {
 		return nil, ErrFormulaCorrupt
 	}
-	body := data[frlHeaderLen : frlHeaderLen+int(bodyLen)]
-	bodyCRC := binary.LittleEndian.Uint32(data[frlHeaderLen+int(bodyLen):])
-	if storeio.PageChecksum(body) != bodyCRC {
-		return nil, ErrFormulaCorrupt
-	}
+	hdrCRC := binary.LittleEndian.Uint32(data[20:24])
+	bodyCRC := binary.LittleEndian.Uint32(data[len(data)-frameCRCLen:])
+	bodyLen := uint64(len(body))
 	dirLen := uint64(nCols) * frlDirLen
 	if bodyLen < dirLen {
 		return nil, ErrFormulaCorrupt

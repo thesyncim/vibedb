@@ -25,7 +25,7 @@ func OpenMemory() *sql.DB {
 // One physical connection may borrow the catalog at a time. Raising the
 // pool limit must never create a second database or share mutable maps.
 type memoryConnector struct {
-	triggerFunctions map[string]string
+	triggerFunctions *nameTable[string]
 	procedures       procedureCatalog
 	jobs             dbjob.Registry
 	schemaJob        dbjob.Job

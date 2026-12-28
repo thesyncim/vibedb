@@ -2,26 +2,28 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [SQL reference](sql.md) · [Triggers](triggers.md)
 
-Use `CALL` to execute a stored routine in memory, on disk or through
-the RF3 PostgreSQL gateway. If a statement fails and no handler catches
-the error, the entire call rolls back.
+Stored routines are invoked with `CALL` in memory, on disk, or through the
+RF3 PostgreSQL gateway. Unless an exception handler catches the error, any
+failed statement inside the body rolls back the entire call.
 
-Results on this page were read with psql from an embedded PostgreSQL
-endpoint over a file catalog, which prints a text value with JSON quotes.
+Outputs on this page were captured with `psql` against an embedded
+PostgreSQL endpoint backed by a file catalog, which formats text values with
+JSON quotes.
 
 ## Check the limits first
 
-- Use the public schema. Each name has one signature with up to eight
-  parameters. A ninth returns `42601`. The caller controls the
-  transaction.
-- A SQL procedure writes rows. Choose PL/pgSQL for output parameters,
-  cursors and error handlers. Dynamic commands accept one query or
-  write, excluding DDL.
-- Anonymous `DO` blocks run locally. They cannot write tables, take
-  arguments or return rows. A write inside one returns `0A000`.
-- [RF3](#deploy-a-procedure-to-rf3) requires autocommit for procedure
-  definitions. For file-backed databases, keep `procedures.json` in
-  the data directory when moving the database.
+- Procedures live in the `public` schema. Each name supports a single
+  signature with up to eight parameters (a ninth fails with `42601`), and
+  transaction control remains with the caller.
+- SQL-language procedures can write rows, while PL/pgSQL procedures add
+  output parameters, cursors, and exception handlers. Dynamic `EXECUTE`
+  commands accept a single query or DML statement, excluding DDL.
+- Anonymous `DO` blocks run locally only and cannot write tables, accept
+  arguments, or return rows; attempting a table write inside one returns
+  `0A000`.
+- [RF3 deployments](#deploy-a-procedure-to-rf3) require autocommit for
+  procedure DDL. When copying a file-backed database directory, include
+  `procedures.json`.
 
 ## Choose a routine
 
@@ -35,12 +37,12 @@ endpoint over a file catalog, which prints a text value with JSON quotes.
 | Return a summary | [Output parameters](#cursors-records-and-output-parameters) |
 | Return several result sets | [Exported cursors](#returning-multiple-result-sets) |
 
-The examples share the `items` table until the section on cursors.
+All examples through the cursor section operate on the same `items` table.
 
 ## Call a procedure
 
-This example stores and retrieves `blue`. Dropping the routine leaves
-the row in place.
+The procedure below inserts a row into `items`; dropping the procedure
+afterward leaves the inserted row intact:
 
 ```sql
 CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);
@@ -61,20 +63,22 @@ CALL
 DROP PROCEDURE
 ```
 
-A second `CALL add_item(7, ...)` fails with `23505` and writes nothing.
-After the drop, `CALL add_item` returns `42883`.
+A second `CALL add_item(7, ...)` fails with `23505` without modifying the
+table, and invoking `add_item` after `DROP PROCEDURE` returns `42883`.
 
-SQL bodies accept `INSERT`, `UPDATE` and `DELETE`. Use positional parameters
-inside the body. Statements run in one implicit transaction or under a
-savepoint in the caller's transaction. Prepare a repeated `CALL` on the same connection
-to reuse its plans. `CREATE OR REPLACE` replaces a matching definition.
+SQL procedure bodies support `INSERT`, `UPDATE`, and `DELETE` using
+positional parameters (`$1`, `$2`, and so on). Statements execute within one
+implicit transaction—or under a savepoint when inside a caller's
+transaction. Preparing a repeated `CALL` on the same connection reuses its
+plans, and `CREATE OR REPLACE` replaces a matching definition.
 
 ## Branch and loop over writes
 
-PL/pgSQL procedures can branch or loop over static `INSERT`, `UPDATE` and
-`DELETE` statements. The entire call shares the same transaction. An
-exception after a write rolls it back, even when the procedure contains
-only one write statement. This example adds three rows to `items`.
+PL/pgSQL procedures can branch and loop across static `INSERT`, `UPDATE`,
+and `DELETE` statements within a single transaction. An unhandled exception
+raised after a write rolls back all writes performed by the procedure, even
+if the body contains only a single write statement. The loop below inserts
+three rows into `items`:
 
 ```sql
 CREATE PROCEDURE add_range(first_id INTEGER, last_id INTEGER, color TEXT)
@@ -96,15 +100,16 @@ SELECT id, label FROM items ORDER BY id;
 10|"green"
 ```
 
-In `INSERT ... VALUES`, unquoted names can refer to inputs, local variables
-and loop counters. Use positional inputs in row expressions, for example
-`UPDATE items SET label = $3 WHERE id = $1`. Qualify columns whose names
-overlap local variables. Each static statement is prepared once per call plan.
+Inside `INSERT ... VALUES`, unquoted identifiers can reference input
+parameters, local variables, and loop counters; in row expressions such as
+`UPDATE items SET label = $3 WHERE id = $1`, use positional inputs and
+qualify column names that collide with local variables. Each static
+statement is prepared once per call plan.
 
-Use `SELECT ... INTO` to read table columns into scalar variables.
-A write can assign its result with `RETURNING ... INTO`. Use `STRICT`
-when exactly one row must match. A static write with multiple returned
-rows raises `P0003` even without `STRICT`.
+Use `SELECT ... INTO` to copy column values into scalar variables, or
+`RETURNING ... INTO` on a write statement. Add `STRICT` when exactly one row
+must match; a static write that returns multiple rows raises `P0003` even
+without `STRICT`.
 
 ```sql
 CREATE PROCEDURE rename_if_changed(k INTEGER, v TEXT)
@@ -121,36 +126,35 @@ CALL rename_if_changed(7, 'navy');
 CALL rename_if_changed(99, 'none');
 ```
 
-The first call renames item 7. The second finds no row for `STRICT` and
-returns `P0002: query returned no rows`.
+The first call renames item `7`, while the second finds no matching row for
+`STRICT` and fails with `P0002: query returned no rows`.
 
 ## Deploy a procedure to RF3
 
 On an RF3 cluster, gateways share procedure definitions through the
-replicated catalog. Each prepared `CALL` checks for replacement or removal
-before it runs. The following restrictions apply to distributed procedures.
+replicated catalog, and each prepared `CALL` checks for replacement or
+removal before running. The following constraints apply:
 
-- Run `CREATE [OR REPLACE] PROCEDURE` and `DROP PROCEDURE` outside a
-  transaction. They require schema permissions and, with RBAC enabled, a
-  superuser role.
-- `CALL` requires write permission and runs statements as the caller.
-  Use a session without temporary tables or uncommitted schema changes.
-- A custom gateway needs a shared procedure store. For table writes it also
-  needs a distributed transaction coordinator or an atomic write batch
+- Execute `CREATE [OR REPLACE] PROCEDURE` and `DROP PROCEDURE` outside an
+  explicit transaction; both require schema permissions and, when RBAC is
+  enabled, a superuser role.
+- `CALL` requires write permission, executes statements as the caller, and
+  requires a session without temporary tables or uncommitted schema changes.
+- A custom gateway must be wired to a shared procedure store and, for table
+  writes, a distributed transaction coordinator or an atomic write-batch
   backend.
 
 ## Run an anonymous block
 
-On an in-memory or file-backed connection, `DO` runs an anonymous block
-without registering a routine. It accepts a single-quoted or dollar-quoted
-body and defaults to `LANGUAGE plpgsql`, the only supported language for
-`DO`. Place the language clause before or after
-the body.
+In memory or file-backed sessions, `DO` executes an anonymous block without
+registering a procedure. It accepts either a single-quoted or dollar-quoted
+body and defaults to `LANGUAGE plpgsql` (the only language supported for
+`DO`), placed either before or after the body.
 
-PL/pgSQL procedures and blocks support local variables, scalar expressions,
-`PERFORM`, scalar `SELECT ... INTO`, conditions, loops, `ASSERT`,
-`RAISE EXCEPTION` and bare `RETURN`. Prepare a repeated `DO` to compile the
-body once. Each execution starts with fresh local values.
+PL/pgSQL procedures and `DO` blocks support local variables, scalar
+expressions, `PERFORM`, scalar `SELECT ... INTO`, conditionals, loops,
+`ASSERT`, `RAISE EXCEPTION`, and bare `RETURN`. Preparing a repeated `DO`
+compiles the body once, while each execution initializes fresh local state.
 
 ```sql
 DO $$
@@ -165,18 +169,19 @@ $$;
 
 ## Handle a failed statement
 
-A protected block can recover from a database error. Its writes roll back
-before the handler runs. Local variables keep their values and earlier
-writes outside the block survive. Match a common named condition such as
-`unique_violation`, a five-character `SQLSTATE`, or `OTHERS`. Combine
-conditions with `OR`. Handlers can read `SQLSTATE` and `SQLERRM`. A bare `RAISE;` rethrows
-the original error. An `EXIT` or `CONTINUE` that leaves a protected
-block releases its savepoint without discarding successful writes.
+A protected `BEGIN ... EXCEPTION` block rolls back its own writes before
+running the handler, leaving local variables intact and preserving earlier
+writes made outside the block. Handlers can match a common named condition
+such as `unique_violation`, a five-character `SQLSTATE`, or `OTHERS`, and
+may combine conditions with `OR`. Within a handler, `SQLSTATE` and `SQLERRM`
+expose the caught error, and a bare `RAISE;` rethrows it. Leaving a
+protected block with `EXIT` or `CONTINUE` releases its savepoint while
+keeping all successful writes.
 
-Use `RAISE EXCEPTION 'message' USING ERRCODE = 'Z9001'` to assign a
-literal error code. Inside a handler, `GET STACKED DIAGNOSTICS`
-copies the caught error into local variables, even when a nested
-declaration shadows `SQLSTATE` or `SQLERRM`.
+Attach `USING ERRCODE = 'Z9001'` to `RAISE EXCEPTION 'message'` to set a
+literal error code. Inside a handler, `GET STACKED DIAGNOSTICS` copies the
+caught error into local variables even if a nested declaration shadows
+`SQLSTATE` or `SQLERRM`:
 
 ```sql
 GET STACKED DIAGNOSTICS code = RETURNED_SQLSTATE, msg = MESSAGE_TEXT;
@@ -196,15 +201,16 @@ CALL put_item(7, 'teal');
 CALL put_item(11, 'red');
 ```
 
-Item 7 exists, so the handler updates it to `teal`. Item 11 is new and
-the insert stands.
+Because row `7` already exists, the handler catches `unique_violation` and
+updates its label to `teal`; row `11` is new, so its insert succeeds.
 
 ## Dynamic SQL in procedures
 
-`EXECUTE` accepts a text variable or an expression that constructs one
-`SELECT`, `INSERT`, `UPDATE` or `DELETE`. Use trusted SQL fragments and pass data
-through `USING`. Parameter numbers inside the command refer to the
-`USING` list. Never concatenate untrusted input into a command.
+`EXECUTE` runs a text variable or expression that builds a single `SELECT`,
+`INSERT`, `UPDATE`, or `DELETE` statement. Construct statements from trusted
+SQL fragments and pass user data through `USING`—positional parameters
+inside the command string refer to the `USING` list—rather than
+concatenating untrusted input into the SQL text.
 
 ```sql
 CREATE PROCEDURE relabel(k INTEGER, v TEXT) LANGUAGE plpgsql AS $$
@@ -215,8 +221,8 @@ END;
 $$;
 ```
 
-Use `INTO` with a query or a write that has a `RETURNING` clause.
-Put the target variables outside the command string.
+Attach `INTO` to capture rows from a query or a write with `RETURNING`,
+placing the target variables outside the command string:
 
 ```sql
 CREATE PROCEDURE rename_item(k INTEGER, v TEXT) LANGUAGE plpgsql AS $$
@@ -228,24 +234,24 @@ END;
 $$;
 ```
 
-Without `STRICT`, the first row supplies the values. An empty result sets
-the targets to null. Use `ORDER BY` when the choice of row matters.
-`STRICT` requires exactly one row. Zero rows raise `P0002` and multiple
-rows raise `P0003`. An unhandled failure rolls back the call, including
-the write that produced the rows.
+Without `STRICT`, the first returned row populates the target variables and
+an empty result assigns `NULL` (add `ORDER BY` when row order matters).
+With `STRICT`, zero rows raise `P0002` and multiple rows raise `P0003`. Any
+unhandled error rolls back the entire call, including the write that
+produced the rows.
 
-Literal commands and `CASE` expressions with literal alternatives can
-be prepared ahead of time. A prepared call caches at most one runtime
-command. Gateways with role checks prepare runtime commands under the
-current caller on each execution. Dynamic commands cannot contain multiple
-statements or DDL.
+Literal command strings and `CASE` expressions with literal branches can be
+prepared ahead of time, and a prepared call caches at most one runtime
+command. On gateways with role checks enabled, runtime commands are
+prepared under the current caller on every invocation. Dynamic commands
+cannot execute multiple statements or DDL.
 
 ## Cursors, records and output parameters
 
-A PL/pgSQL procedure with `OUT` or `INOUT` parameters returns one row.
-Pass `NULL` for each output-only argument. The result columns follow
-declaration order and exclude input-only parameters. Read the row with
-`QueryInto` on a native statement or `QueryRowContext` with `database/sql`.
+A PL/pgSQL procedure declaring `OUT` or `INOUT` parameters returns a single
+row containing only those output parameters in declaration order (pass
+`NULL` for output-only arguments). Read the row using `QueryInto` on a
+native statement or `QueryRowContext` through `database/sql`:
 
 ```sql
 CREATE TABLE invoice (id INTEGER PRIMARY KEY, qty INTEGER);
@@ -273,85 +279,87 @@ CALL summarize(10, NULL, NULL);
 23|1|2
 ```
 
-The row holds `total`, `first_id` and `last_id`.
+The returned row holds `total`, `first_id`, and `last_id`.
 
 ### Read a record
 
-A `RECORD` takes its field names from the latest query. Use aliases for
-computed columns. `SELECT INTO`, `RETURNING INTO`, `EXECUTE INTO` and
-`FETCH INTO` can assign a record. Read fields as `r.qty`. A missing field
-raises `42703` and an unassigned record raises `55000`. Assign the whole
-query result to the record. Individual field writes are unsupported.
+A `RECORD` variable adopts its field names from the most recent query (alias
+computed columns when referencing them by name) and can be assigned by
+`SELECT INTO`, `RETURNING INTO`, `EXECUTE INTO`, or `FETCH INTO`. Access
+fields as `r.qty`; referencing a missing field raises `42703`, and reading
+an unassigned record raises `55000`. Records must be assigned as whole query
+results—assigning individual fields is unsupported.
 
 ### Move through a cursor
 
-Declare a query with `c CURSOR FOR SELECT ...` and use `OPEN c`, or supply
-the query at `OPEN` as above. Dynamic queries use
-`OPEN c FOR EXECUTE command USING value`. A fetch sets `FOUND` and
-clears its targets on exhaustion. Fetch directions include `NEXT`,
-`PRIOR`, `FIRST`, `LAST`, `ABSOLUTE n` and `RELATIVE n`. Use
-`MOVE FORWARD 3 FROM c` to reposition a cursor without assigning a row.
-A bound cursor can declare typed arguments and accept positional values
-at `OPEN`.
+Cursors can be declared with `c CURSOR FOR SELECT ...` and opened with
+`OPEN c`, or assigned at `OPEN` time as shown above; dynamic queries use
+`OPEN c FOR EXECUTE command USING value`. Every fetch updates `FOUND` and
+clears its target variables upon exhaustion. Supported directions are
+`NEXT`, `PRIOR`, `FIRST`, `LAST`, `ABSOLUTE n`, and `RELATIVE n`, and
+`MOVE FORWARD 3 FROM c` repositions without assigning output. Bound cursors
+can declare typed arguments and receive positional values at `OPEN`.
 
-`OPEN` finishes the snapshot before returning, so subsequent writes cannot
-change its rows. Paging limits the input held during `OPEN`. It does
-not defer the query until `FETCH`.
+`OPEN` materializes the snapshot before returning so subsequent writes
+cannot alter its rows; paging limits only the working input held during
+`OPEN`, not when the query executes.
 
-- Eligible local projections, aggregates and windows read pages of up to
-  64 rows. A page also flushes when its input reaches 64 KiB.
-  A projection such as `SELECT n + 2 FROM t WHERE n % 3 = 1` can
-  evaluate each page independently. Ordering
-  can spill sorted runs. For simple `GROUP BY` queries, VibeDB combines
-  partial counts, sums, averages and extrema by key, applies `HAVING`
-  and writes the result in pages. A plain `SELECT DISTINCT a, b FROM t`
-  groups by the projected columns and removes duplicates across pages.
-  You can order the distinct rows by projected columns. Computed keys,
-  `LIMIT` and `OFFSET` prevent this optimization.
-  The [group spill threshold](limits.md#query-sql-and-pgwire)
-  limits the estimated size of each batch. Merging needs extra space for
-  input buffers, keys and numeric state. Each merge level packs up to 32 sorted
-  runs into a file. When the file fills, VibeDB merges it into one run at
-  the next level and releases the input file. This applies to both sort
-  orders and to custom spill directories. Static and dynamic queries can
-  both use this path.
-- Narrow projections over in-memory integer-key columns can read values
-  directly in primary-key order. Durable columnar scans decode one leaf
-  at a time. On a partially owned table, the scan checks keys against
-  the transaction's ownership range before applying filters and limits.
-- Local joins can mix inner, cross, left, right and full joins across
+- Eligible local projections, aggregates, and windows read pages of up to
+  64 rows (also flushing when input reaches 64 KiB). A projection such as
+  `SELECT n + 2 FROM t WHERE n % 3 = 1` evaluates each page independently,
+  and ordering can spill sorted runs. Simple `GROUP BY` queries combine
+  partial counts, sums, averages, and extrema by key, apply `HAVING`, and
+  emit rows in pages. Plain `SELECT DISTINCT a, b FROM t` groups by the
+  projected columns to deduplicate across pages and supports ordering by
+  projected columns (computed keys, `LIMIT`, and `OFFSET` disable this
+  optimization). The
+  [group spill threshold](limits.md#query-sql-and-pgwire) limits the
+  estimated size of each batch, while merging requires additional space for
+  input buffers, keys, and numeric state. Each merge level packs up to 32
+  sorted runs per file; once full, VibeDB merges them into a single run at
+  the next level and releases the input file, for both sort orders and
+  custom spill directories. Both static and dynamic queries can use this
+  path.
+- Narrow projections over in-memory integer-key columns read directly in
+  primary-key order, while durable columnar scans decode one leaf at a time.
+  On a partially owned table, the scan verifies keys against the
+  transaction's ownership range before applying filters and limits.
+- Local joins can mix inner, cross, left, right, and full joins across
   multiple tables when projecting plain columns without global ordering,
-  grouping, limits or offsets. Two tables with an equality in `ON` use the
-  [spilling hash join](sql.md#hash-two-table-equi-joins). For other joins, a
-  durable input is read once and saved for replay, spilling above a 256 KiB
-  estimate per input. Right and full joins
+  grouping, limits, or offsets. Two-table joins with an equality predicate
+  in `ON` use the [spilling hash join](sql.md#hash-two-table-equi-joins).
+  For other joins, each durable input is read once and buffered for replay,
+  spilling past a 256 KiB estimate per input, while right and full joins
   track matches before `WHERE` and spill large match sets. Without the hash
-  join, the number of page combinations can grow rapidly with each input. Queries that need
-  a final sort or grouped join use the ordinary executor.
+  join, page-combination work can grow rapidly with input size. Queries
+  requiring a final sort or grouped join fall back to the ordinary executor.
 
 ### Plan for temporary storage
 
-Tiny snapshots store cells directly. Longer snapshots use blocks of
-encoded rows. If a projection pushes shared cursor storage past 1 MiB,
-VibeDB moves that projection to temporary storage. An integer-only prefix
-uses a fixed stride at any projection width, with one checksum per row.
-If a later row needs a wider integer or a different representation, that
-row and its successors use an offset index for scrolling. The threshold
-counts logical bytes across the call and earlier exports in the transaction.
-It does not cap total RAM. Allow space for metadata, file buffers, the
-widest row and the source query. Even memory sessions need a writable
-temporary directory for large cursors. Procedure-local cursors close when
-the call ends. On systems that support unlinking open files, the process
-can reuse up to 16 truncated, unlinked handles in the default temporary
-directory across queries. Explicit spill directories always get fresh
-handles. VibeDB closes and removes named files on other systems.
+Small snapshots hold cells directly, while longer ones store blocks of
+encoded rows. Once a projection pushes shared cursor storage past 1 MiB,
+VibeDB spills that projection to temporary storage: an integer-only prefix
+uses a fixed stride at any width with one checksum per row, and if a later
+row requires a wider integer or a different representation, that row and
+all subsequent rows switch to an offset index to support scrolling. The
+1 MiB threshold tracks logical bytes across the call and any earlier exports
+in the same transaction rather than capping total RSS; budget space for
+metadata, file buffers, the widest row, and the source query. Even memory
+sessions require a writable temporary directory for large cursors.
+
+Procedure-local cursors close when the call returns. On platforms that
+support unlinking open files, the process caches up to 16 truncated,
+unlinked handles in the default temporary directory for reuse across
+queries (explicit spill directories always open fresh handles). On other
+platforms, VibeDB closes and deletes named files.
 
 ## Returning multiple result sets
 
-Use an explicit transaction and declare one `OUT REFCURSOR` or
-`INOUT REFCURSOR` per result. The first row contains the cursor names.
-Use `INOUT` to supply a name, or pass `NULL` to request a generated name.
-This example uses the `invoice` table above.
+To return multiple result sets, open an explicit transaction and declare one
+`OUT REFCURSOR` or `INOUT REFCURSOR` per result. The `CALL` returns a single
+row containing the cursor names; `INOUT` lets the caller supply a name,
+while passing `NULL` requests a generated name. The example below uses the
+`invoice` table from earlier:
 
 ```sql
 CREATE PROCEDURE invoice_report(INOUT ids REFCURSOR, INOUT amounts REFCURSOR)
@@ -382,27 +390,28 @@ CLOSE CURSOR
 COMMIT
 ```
 
-The `CALL` returns the two cursor names. `FETCH NEXT` reads invoice 1,
-`FETCH ALL FROM invoice_amounts` reads 5 and 8, and the last fetch
-continues `invoice_ids` from its position and reads 2.
+`CALL` returns the two cursor names; `FETCH NEXT` reads row `1`,
+`FETCH ALL FROM invoice_amounts` reads `5` and `8`, and the final fetch
+resumes `invoice_ids` to read `2`.
 
-Fetch on the same connection. Use double quotes around generated names.
-A fetch starts at the cursor's current position. Closing one result leaves
-other cursors available. `CLOSE ALL`, commit and rollback release all open
-cursors. Rolling back to a savepoint removes cursors opened since the mark
-and preserves the position of older cursors. The cursor store has no fixed
-projection size limit. Paged local scans honor explicit query limits.
-Materialized source queries and individual fetches still have their own
-result budgets. Use repeated `FETCH FORWARD 100 FROM invoice_ids`
-to keep each response within the result and transport limits.
+Always fetch on the same connection, double-quoting generated cursor names.
+Each fetch advances from the cursor's current position, and closing one
+cursor leaves the others open until `CLOSE ALL`, `COMMIT`, or `ROLLBACK`
+releases them all. Rolling back to a savepoint drops cursors opened after
+the savepoint while preserving the positions of older cursors. Although the
+cursor store imposes no fixed projection-size ceiling and paged local scans
+honor explicit query limits, materialized source queries and individual
+fetches remain bounded by their respective result budgets; use repeated
+`FETCH FORWARD 100 FROM invoice_ids` calls to stay within response and
+transport limits.
 
-Native clients and the Go SQL adapter can also use
-[`NextResultSet`](../api/result-sets.md) to fetch
-each result in declaration order. PostgreSQL clients use explicit
-`FETCH` commands as shown above.
+Native clients and the Go SQL adapter can also call
+[`NextResultSet`](../api/result-sets.md) to consume each result in
+declaration order, whereas PostgreSQL clients issue explicit `FETCH`
+commands as shown above.
 
 ## Check the behavior
 
 See the [exception tests](../../sql/driver/procedure_exception_flow_test.go),
-[exported cursor tests](../../sql/driver/procedure_results_test.go) and
+[exported cursor tests](../../sql/driver/procedure_results_test.go), and
 [RF3 output tests](../../gateway/pgwire_procedure_output_test.go).

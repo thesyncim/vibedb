@@ -201,7 +201,7 @@ func TestDDLTransactionLogRegistrationRollsBackOnDefiniteCatalogFailure(
 			_, ddlErr := db.Exec(test.ddl)
 			database.mu.Lock()
 			database.path = originalPath
-			rolledBack := database.tables["c"].collection
+			rolledBack := database.tables.get("c").collection
 			database.mu.Unlock()
 			if ddlErr == nil || errors.Is(ddlErr, durable.ErrCommitOutcomeUnknown) {
 				t.Fatalf("definitely unpublished %s = %v", test.ddl, ddlErr)
@@ -402,8 +402,8 @@ func TestMultiTableDecisionSyncUnknownOutcomePoisonsCatalog(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.close()
-	aHas := collectionHasKey(t, reopened.tables["a"].collection, "1")
-	bHas := collectionHasKey(t, reopened.tables["b"].collection, "1")
+	aHas := collectionHasKey(t, reopened.tables.get("a").collection, "1")
+	bHas := collectionHasKey(t, reopened.tables.get("b").collection, "1")
 	if aHas != bHas {
 		t.Fatalf("torn reopen: a=%v b=%v", aHas, bHas)
 	}

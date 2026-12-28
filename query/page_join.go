@@ -387,7 +387,7 @@ func (j *pageJoin) advance(src PageSource, cancel *CancelFlag, depth int) (bool,
 // starting over when no pass is active. Page boundaries depend only on the
 // rows, so a repeated pass sees the same pages.
 func (j *pageJoin) load(src PageSource, cancel *CancelFlag, i, width int) error {
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return err
 	}
 	in := &j.inputs[i]

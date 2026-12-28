@@ -78,10 +78,10 @@ func TestPlanPartitionsFilterAndLateColumns(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := columnSpecs(p, p.filterCols); !equalSpecs(got, test.filter) {
+			if got := p.columnSpecs(p.filterCols); !equalSpecs(got, test.filter) {
 				t.Errorf("filter columns = %v, want %v", got, test.filter)
 			}
-			if got := columnSpecs(p, p.lateCols); !equalSpecs(got, test.late) {
+			if got := p.columnSpecs(p.lateCols); !equalSpecs(got, test.late) {
 				t.Errorf("late columns = %v, want %v", got, test.late)
 			}
 			if total := len(p.filterCols) + len(p.lateCols); total != len(p.valuePaths) {
@@ -91,7 +91,7 @@ func TestPlanPartitionsFilterAndLateColumns(t *testing.T) {
 	}
 }
 
-func columnSpecs(p *plan, cols []int) []string {
+func (p *plan) columnSpecs(cols []int) []string {
 	out := make([]string, 0, len(cols))
 	for _, c := range cols {
 		out = append(out, p.valuePaths[c].spec)
@@ -204,7 +204,7 @@ func TestLateMaterializationMatchesReference(t *testing.T) {
 			if err != nil {
 				t.Fatalf("query %d %s: Run: %v", qi, mode.name, err)
 			}
-			if diff := compareResults(got, referenceRun(t, q, decoded)); diff != "" {
+			if diff := compareResults(got, q.referenceRun(decoded, nil)); diff != "" {
 				t.Fatalf("query %d %s: %s", qi, mode.name, diff)
 			}
 		}
@@ -258,7 +258,7 @@ func TestLateMaterializationSnapshot(t *testing.T) {
 		if gotKey, wantKey := resultKey(got), resultKey(want); gotKey != wantKey {
 			t.Fatalf("query %d snapshot/segment mismatch:\n got: %s\nwant: %s", qi, gotKey, wantKey)
 		}
-		if diff := compareResults(got, referenceRun(t, q, decoded)); diff != "" {
+		if diff := compareResults(got, q.referenceRun(decoded, nil)); diff != "" {
 			t.Fatalf("query %d snapshot vs reference: %s", qi, diff)
 		}
 	}

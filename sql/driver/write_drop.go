@@ -30,7 +30,7 @@ func (d *database) dropTableLockedContextJob(
 ) (sqldriver.Result, error) {
 	drop := statement.Tree().DropTable
 	name := drop.Table
-	t, exists := d.tables[name]
+	t, exists := d.tables.find(name)
 	if !exists {
 		if drop.IfExists {
 			return result{}, nil
@@ -120,16 +120,16 @@ func (d *database) dropTableLockedContextJob(
 	}
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
-	meta := d.catalog.Tables[name]
+	meta := d.catalog.Tables.get(name)
 	storagePath := d.tablePathForMeta(meta)
 	var rb struct {
 		ownedSeqs   []namedMetaEntry[*sequenceMeta]
 		savedFKs    []namedMetaEntry[[]foreignKeyMeta]
-		savedViews  []namedViewMeta
+		savedViews  []namedMetaEntry[*viewMeta]
 		savedGraphs []droppedPropertyGraph
 	}
 	var ownedSeqNames []string
-	for seqName, seqMeta := range d.catalog.Sequences {
+	for seqName, seqMeta := range d.catalog.Sequences.all {
 		if seqMeta != nil && seqMeta.OwnerTable == name {
 			ownedSeqNames = append(ownedSeqNames, seqName)
 			rb.ownedSeqs = append(rb.ownedSeqs, namedMetaEntry[*sequenceMeta]{name: seqName, val: seqMeta})
@@ -139,17 +139,17 @@ func (d *database) dropTableLockedContextJob(
 	grantsChanged := false
 	if drop.Cascade {
 		if depViews := dependentViews(d.catalog.Views, name, false); len(depViews) != 0 {
-			rb.savedViews = make([]namedViewMeta, 0, len(depViews))
+			rb.savedViews = make([]namedMetaEntry[*viewMeta], 0, len(depViews))
 			for _, dep := range depViews {
-				rb.savedViews = append(rb.savedViews, namedViewMeta{name: dep, meta: d.catalog.Views[dep]})
-				delete(d.catalog.Views, dep)
+				rb.savedViews = append(rb.savedViews, namedMetaEntry[*viewMeta]{name: dep, val: d.catalog.Views.get(dep)})
+				d.catalog.Views.remove(dep)
 				if d.removeObjectGrantsLocked(dep) {
 					grantsChanged = true
 				}
 			}
 		}
 		rb.savedGraphs = d.dropDependentPropertyGraphsLocked(name)
-		for otherName, otherTable := range d.tables {
+		for otherName, otherTable := range d.tables.all {
 			if otherName == name || otherTable == nil || otherTable.meta == nil || len(otherTable.meta.ForeignKeys) == 0 {
 				continue
 			}
@@ -161,14 +161,14 @@ func (d *database) dropTableLockedContextJob(
 		}
 	}
 	for _, seqName := range ownedSeqNames {
-		delete(d.catalog.Sequences, seqName)
+		d.catalog.Sequences.remove(seqName)
 	}
 	if d.removeObjectGrantsLocked(name) {
 		grantsChanged = true
 	}
 	restoreParentPartition := d.detachDroppedChildFromParentLocked(name, meta)
-	delete(d.catalog.Tables, name)
-	delete(d.tables, name)
+	d.catalog.Tables.remove(name)
+	d.tables.remove(name)
 	if retire {
 		d.retired = append(d.retired, retiredTable{
 			name: name, path: storagePath,
@@ -185,19 +185,19 @@ func (d *database) dropTableLockedContextJob(
 			d.catalog.Grants = savedGrants
 		}
 		for _, sf := range rb.savedFKs {
-			if otherTable := d.tables[sf.name]; otherTable != nil && otherTable.meta != nil {
+			if otherTable := d.tables.get(sf.name); otherTable != nil && otherTable.meta != nil {
 				otherTable.meta.ForeignKeys = sf.val
 			}
 		}
 		for _, seq := range rb.ownedSeqs {
-			d.catalog.Sequences[seq.name] = seq.val
+			d.catalog.Sequences.set(seq.name, seq.val)
 		}
 		d.restorePropertyGraphsLocked(rb.savedGraphs)
 		for _, sv := range rb.savedViews {
-			d.catalog.Views[sv.name] = sv.meta
+			d.catalog.Views.set(sv.name, sv.val)
 		}
-		d.catalog.Tables[name] = meta
-		d.tables[name] = t
+		d.catalog.Tables.set(name, meta)
+		d.tables.set(name, t)
 		d.retired = d.retired[:retiredBefore]
 		d.catalogWritePending = previousPending
 		if detached {

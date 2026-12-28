@@ -129,7 +129,7 @@ func (w *UnionRawStreamWorkspace) extractUnionCol(
 		streamRaw = streamRaw[st.encoded:]
 		cmp := bytes.Compare(unquoted, target)
 		if cmp == 0 {
-			kind, subKind, ok := rawStreamClassify(&st)
+			kind, subKind, ok := st.classifyRaw()
 			if !ok || kind == RawStreamRankAffine {
 				return RawMaskedColumnStream{}, false
 			}
@@ -299,7 +299,7 @@ func (w *UnionRawStreamWorkspace) ExtractRawMultiShapeStreams(
 			if !ok {
 				return RawMultiShapeBatch{}, false
 			}
-			kind, subKind, ok := rawStreamClassify(&st)
+			kind, subKind, ok := st.classifyRaw()
 			if !ok || kind == RawStreamRankAffine {
 				return RawMultiShapeBatch{}, false
 			}

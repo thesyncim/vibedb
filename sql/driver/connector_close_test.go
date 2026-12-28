@@ -35,7 +35,7 @@ func TestConnectorTerminalCloseReleasesOwnedHandlesAfterFenceFailure(t *testing.
 
 	database := connector.db
 	database.mu.Lock()
-	tableFile := database.tables["docs"].file
+	tableFile := database.tables.get("docs").file
 	lockFile := database.lockFile
 	fenceFailure := errors.New("injected terminal catalog fence failure")
 	database.catalogFencePending = true
@@ -54,8 +54,8 @@ func TestConnectorTerminalCloseReleasesOwnedHandlesAfterFenceFailure(t *testing.
 			database.closeDone, database.lockFile,
 		)
 	}
-	if database.tables["docs"].file != nil ||
-		database.tables["docs"].collection != nil {
+	if database.tables.get("docs").file != nil ||
+		database.tables.get("docs").collection != nil {
 		t.Fatal("terminal database retained a table handle")
 	}
 	if _, err := tableFile.Stat(); err == nil {
@@ -92,7 +92,7 @@ func TestConnectorTerminalCloseContinuesAfterTableCloseFailure(t *testing.T) {
 
 	database := connector.db
 	database.mu.Lock()
-	tableFile := database.tables["docs"].file
+	tableFile := database.tables.get("docs").file
 	lockFile := database.lockFile
 	collectionFailure := errors.New("injected terminal table close failure")
 	database.closeTable = func(collection *durable.Table) error {
@@ -112,8 +112,8 @@ func TestConnectorTerminalCloseContinuesAfterTableCloseFailure(t *testing.T) {
 			database.closeDone, database.lockFile,
 		)
 	}
-	if database.tables["docs"].file != nil ||
-		database.tables["docs"].collection != nil {
+	if database.tables.get("docs").file != nil ||
+		database.tables.get("docs").collection != nil {
 		t.Fatal("terminal database retained a table handle after close failure")
 	}
 	if _, err := tableFile.Stat(); err == nil {

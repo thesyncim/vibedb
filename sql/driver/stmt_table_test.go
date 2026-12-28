@@ -59,7 +59,7 @@ func openAccess(t *testing.T, fn func(*txAccess, *txTableAccess)) {
 
 func accessKey(t *testing.T, w *txTableAccess, id string) []byte {
 	t.Helper()
-	key, err := txTableDocumentKey(w.state, accessDoc(id), w.state.limits.MaxKeyBytes)
+	key, err := w.state.documentKey(accessDoc(id), w.state.limits.MaxKeyBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -552,7 +552,7 @@ func openMemoryAccess(t testing.TB, ddl string, inserts []string, fn func(*memor
 	}
 	if err := one.Raw(func(raw any) error {
 		c := raw.(*conn)
-		table := c.temps.tables["t"]
+		table := c.temps.tables.get("t")
 		if table == nil {
 			t.Fatal("missing memory table t")
 		}
@@ -868,7 +868,7 @@ func BenchmarkMemoryAccessScan(b *testing.B) {
 				sink := func(rb *tableaccess.RowBatch) error { rb.Take(&kept); return nil }
 				if err := one.Raw(func(raw any) error {
 					c := raw.(*conn)
-					a := &memoryAccess{c: c, table: c.temps.tables["t"]}
+					a := &memoryAccess{c: c, table: c.temps.tables.get("t")}
 					for range 4 {
 						if err := a.Scan(ctx, tableaccess.Span{}, nil, 0, sink); err != nil {
 							return err

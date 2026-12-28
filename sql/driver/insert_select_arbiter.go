@@ -34,7 +34,7 @@ var errInternalArbiter = errors.New("vibedb: internal ON CONFLICT arbiter maps a
 // newStreamArbiter builds the arbiter of index for state. The tuple map lives
 // in the transaction's spill file, which is opened if needed.
 func (t *tx) newStreamArbiter(state *txTable, index *indexMeta) (*streamArbiter, error) {
-	compiled, err := compileSingleUniqueIndex(index)
+	compiled, err := index.compileSingleUniqueIndex()
 	if err != nil {
 		return nil, err
 	}

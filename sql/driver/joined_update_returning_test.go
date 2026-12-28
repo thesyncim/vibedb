@@ -100,7 +100,12 @@ func BenchmarkJoinedUpdateReturning(b *testing.B) {
 				if err := st.QueryInto(ctx, nil, &cur); err != nil {
 					b.Fatal(err)
 				}
-				if !cur.Next() || !cur.Next() || cur.Next() {
+				for range 2 {
+					if !cur.Next() {
+						b.Fatal("expected two rows")
+					}
+				}
+				if cur.Next() {
 					b.Fatal("expected two rows")
 				}
 				if err := cur.Close(); err != nil {

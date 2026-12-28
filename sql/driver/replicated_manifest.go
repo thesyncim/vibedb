@@ -100,7 +100,7 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 		indexes[i] = meta
 	}
 	description := &tableMeta{Schema: schemaMetaFrom(schema.Schema), Triggers: schema.Triggers, Columnar: schema.Columnar}
-	if err := validateReplicatedTriggers(description); err != nil {
+	if err := description.validateReplicatedTriggers(); err != nil {
 		return ReplicatedShardStoreIdentity{}, err
 	}
 	// This value is only a hashing input. It deliberately has no fabricated
@@ -111,7 +111,7 @@ func initialReplicatedSchemaIdentity(binding ReplicatedShardStoreBinding,
 		Relations: []ReplicatedShardRelationIdentity{{
 			Relation: 1, Kind: ReplicatedShardRelationJSON, Table: schema.Table, Limits: limits,
 			LocalIndexDigest: replicatedLocalIndexDigest(indexes),
-			SchemaDigest:     replicatedTableDigest(description),
+			SchemaDigest:     description.replicatedDigest(),
 			Columnar:         schema.Columnar,
 		}},
 	}

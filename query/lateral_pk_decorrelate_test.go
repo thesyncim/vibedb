@@ -276,22 +276,22 @@ func TestExecuteDecorrelatedLateralPKParityAndZeroAlloc(t *testing.T) {
 	var sc LateralPKScratch
 	for _, softDel := range []bool{false, true} {
 		want := executeUnoptimizedLateralPK(raw, 1, outer, softDel, 0)
-		got := ExecuteDecorrelatedLateralPK(tbl, 1, outer, softDel, 0, &sc)
+		got := tbl.ExecuteInner(1, outer, softDel, 0, &sc)
 		if !slices.Equal(got, want) {
 			t.Fatalf("softDel=%v mismatch:\ngot =%v\nwant=%v", softDel, got, want)
 		}
 	}
 
 	// Empty outer input.
-	if got := ExecuteDecorrelatedLateralPK(tbl, 1, nil, true, 0, &sc); len(got) != 0 {
+	if got := tbl.ExecuteInner(1, nil, true, 0, &sc); len(got) != 0 {
 		t.Fatalf("expected empty result for nil outer, got %v", got)
 	}
 
 	// Zero-alloc warm gate.
 	sc.Out = make([]LateralPKOutputRow, 0, len(outer))
-	_ = ExecuteDecorrelatedLateralPK(tbl, 1, outer, true, 0, &sc)
+	_ = tbl.ExecuteInner(1, outer, true, 0, &sc)
 	if allocs := alloctest.PerRun(200, func() {
-		_ = ExecuteDecorrelatedLateralPK(tbl, 1, outer, true, 0, &sc)
+		_ = tbl.ExecuteInner(1, outer, true, 0, &sc)
 	}); allocs != 0 {
 		t.Fatalf("ExecuteDecorrelatedLateralPK warm allocs=%.2f, want 0.00", allocs)
 	}
@@ -335,7 +335,7 @@ func BenchmarkLateralPKDecorrelate100k(b *testing.B) {
 		b.Run(name+"/DecorrelatedSWAR_ZeroAlloc", func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				out := ExecuteDecorrelatedLateralPK(tbl, 1, outer, true, k, &sc)
+				out := tbl.ExecuteInner(1, outer, true, k, &sc)
 				lateralPKBenchSink = int64(len(out))
 			}
 		})

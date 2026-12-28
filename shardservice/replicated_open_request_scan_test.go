@@ -64,7 +64,7 @@ func testOpenRequestScanRequest(fence ReplicatedFence) *ReplicatedRequest {
 
 func TestReplicatedOpenRequestScanRequestGoldenRoundTripAndBounds(t *testing.T) {
 	request := testOpenRequestScanRequest(testReplicatedFence())
-	if !validReplicatedRequest(request) {
+	if !request.valid() {
 		t.Fatal("scan fixture is not a valid request")
 	}
 	var frame bytes.Buffer
@@ -72,7 +72,7 @@ func TestReplicatedOpenRequestScanRequestGoldenRoundTripAndBounds(t *testing.T) 
 		t.Fatal(err)
 	}
 	encoded := frame.Bytes()
-	if size, err := ReplicatedRequestFrameBytes(request); err != nil || size != len(encoded) ||
+	if size, err := request.FrameBytes(); err != nil || size != len(encoded) ||
 		len(encoded) != 5+replicatedOpenRequestScanRequestBodyBytes ||
 		encoded[0] != tagReplicatedOpenRequestScan ||
 		binary.BigEndian.Uint32(encoded[1:5]) != uint32(len(encoded)-1) {
@@ -92,7 +92,7 @@ func TestReplicatedOpenRequestScanRequestGoldenRoundTripAndBounds(t *testing.T) 
 		decoded.Capability != request.Capability {
 		t.Fatalf("decoded=%+v err=%v", decoded, err)
 	}
-	if maximum, err := maximumReplicatedResponseBodyValidated(request); err != nil ||
+	if maximum, err := request.maxResponseBodyValidated(); err != nil ||
 		maximum != replicatedReadResponseFixedBodyBytes+ReplicatedOpenRequestScanValueHeaderBytes+
 			0x40*requestledger.OpenRequestBytes {
 		t.Fatalf("maximum response body=%d err=%v", maximum, err)
@@ -120,14 +120,14 @@ func TestReplicatedOpenRequestScanRequestGoldenRoundTripAndBounds(t *testing.T) 
 	} {
 		mutated := testOpenRequestScanRequest(testReplicatedFence())
 		mutate(mutated)
-		if validReplicatedRequest(mutated) {
+		if mutated.valid() {
 			t.Fatalf("%s: invalid scan request accepted", name)
 		}
 	}
 	// A zero cursor starts the scan.
 	start := testOpenRequestScanRequest(testReplicatedFence())
 	start.OpenRequestScan.After = requestledger.RequestKey{}
-	if !validReplicatedRequest(start) {
+	if !start.valid() {
 		t.Fatal("zero-cursor scan refused")
 	}
 }
@@ -230,7 +230,7 @@ func TestReplicatedServerOpenRequestScanIsLeaderOnlyAndAuthorized(t *testing.T) 
 	}
 	response := testReplicatedServer(owner).executeReplicated(t.Context(), request)
 	if response.Kind != ReplicatedOpenRequestScanResult || response.ReadApplied != 12 ||
-		response.State.Fence != request.Fence || !validReplicatedResponse(response) ||
+		response.State.Fence != request.Fence || !response.valid() ||
 		owner.request.Capability != serviceauthz.CapabilityTransactionRecovery ||
 		owner.request.RangeIdentity != request.OpenRequestScan.RangeIdentity ||
 		owner.request.Limit != 2 || owner.request.MinimumApplied != 10 {
@@ -256,7 +256,7 @@ func TestReplicatedServerOpenRequestScanIsLeaderOnlyAndAuthorized(t *testing.T) 
 		owner.err, owner.result = test.err, raftservice.OpenRequestScanResult{}
 		response = testReplicatedServer(owner).executeReplicated(t.Context(), request)
 		if response.Kind != test.kind || response.Refusal != test.refusal || len(response.Value) != 0 ||
-			!validReplicatedResponse(response) {
+			!response.valid() {
 			t.Fatalf("%s: response=%+v", test.name, response)
 		}
 	}
@@ -303,7 +303,7 @@ func TestReplicatedOpenRequestScanCrossesEveryNativeFraming(t *testing.T) {
 		decodedMux.request.Capability != request.Capability || decodedMux.request.Fence != request.Fence {
 		t.Fatalf("mux request=%+v err=%v", decodedMux.request, err)
 	}
-	if canUseReplicatedRouteHandle(request) {
+	if request.canUseRouteHandle() {
 		t.Fatal("scan admitted to the compact request grammar")
 	}
 	entries := testOpenRequests(t, MaxReplicatedOpenRequestScanRows)
@@ -317,7 +317,7 @@ func TestReplicatedOpenRequestScanCrossesEveryNativeFraming(t *testing.T) {
 	if response.Kind != ReplicatedOpenRequestScanResult {
 		t.Fatalf("response=%+v", response)
 	}
-	maximum, err := maximumReplicatedResponseBodyValidated(request)
+	maximum, err := request.maxResponseBodyValidated()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,7 +369,7 @@ func TestReplicatedOpenRequestScanAuthorizationUsesRecoveryCapability(t *testing
 	scope, ok := FrontendContinuationScopeForReplicatedRequest(request)
 	if !ok || scope.Action != serviceauthz.FrontendActionGatewayTransactionRecovery ||
 		scope.Operation != serviceauthz.ServiceOperationTransactionRecovery ||
-		!replicatedRequestRequiresServiceScope(request) {
+		!request.requiresServiceScope() {
 		t.Fatalf("scan service scope=%+v ok=%t", scope, ok)
 	}
 }

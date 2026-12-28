@@ -229,7 +229,7 @@ type leoSlot struct {
 	meta          atomic.Uint64 // bits [0:1]=flags, [2:15]=observations, [16:63]=lastEpoch
 	lastActual    atomic.Uint64
 	lastEstBits   atomic.Uint64
-	_pad          [40]byte // 11*8 = 88 B + 40 B = 128 B (M4 cache line)
+	_             [40]byte // 11*8 = 88 B + 40 B = 128 B (M4 cache line)
 }
 
 func packLEOMeta(lastEpoch uint64, obs uint32, flags uint64) uint64 {

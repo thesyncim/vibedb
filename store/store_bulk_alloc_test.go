@@ -207,7 +207,7 @@ func TestStoreTableReplaceAllocation(t *testing.T) {
 }
 
 // TestStoreTableReplaceReservationKeepsExactTapes is the correctness half
-// of the reservation: prepareStoreSegment now hands buildDoc an arena the
+// of the reservation: prepareSegment now hands buildDoc an arena the
 // document is expected to fit in, but a published chunk must still retain the
 // exact tape and no arena, and must still answer byte-identically. It carries no
 // allocation assertion so the race and checkptr jobs, which skip Alloc tests,

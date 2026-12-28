@@ -53,7 +53,7 @@ func (s *Session) ScanDocumentsAfter(
 		d.mu.Unlock()
 		return nil, false, s.fail(err)
 	}
-	t, ok := d.tables[relation]
+	t, ok := d.tables.find(relation)
 	if !ok {
 		d.mu.Unlock()
 		return nil, false, s.fail(fmt.Errorf("%w: %q", ErrTableNotFound, relation))
@@ -164,7 +164,7 @@ func (s *Session) validatePrimaryDocumentDigests(
 	if tx.refusesWrites() {
 		return s.fail(ErrReadOnlyTransaction)
 	}
-	state := tx.tables[relation]
+	state := tx.tables.get(relation)
 	if state == nil {
 		return s.fail(fmt.Errorf("%w: %q", ErrTableNotFound, relation))
 	}

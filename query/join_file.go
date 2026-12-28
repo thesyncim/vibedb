@@ -223,7 +223,7 @@ func (b *fileJoinBatchBudget) admitRow(
 	}
 	if err := work.admitHighWater(
 		"durable batch filter workspace",
-		durableBatchRowFixedBytes(p, int(rows)),
+		p.durableBatchRowFixedBytes(int(rows)),
 		&b.scanReserved,
 	); err != nil {
 		return err
@@ -256,7 +256,7 @@ func (b *fileJoinBatchBudget) admitRow(
 // retain candidates, identity, and late-gather ordinals plus a scanWorker.
 // Charging those absent heap lanes here made the minimum 64 KiB configuration
 // reject batches whose real storage fit.
-func durableBatchRowFixedBytes(p *plan, rows int) int64 {
+func (p *plan) durableBatchRowFixedBytes(rows int) int64 {
 	if rows < 0 {
 		return math.MaxInt64
 	}
@@ -342,7 +342,7 @@ func (p *plan) bindFileJoins(
 	workBudget *heapWorkBudget,
 	stats *ExecStats,
 ) error {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	if len(p.joins) == 0 {
@@ -359,7 +359,7 @@ func (p *plan) bindFileJoins(
 	defer func() { w.eval.bindTo(w.joins[:len(p.joins)]) }()
 	w.storeIndexes = outer.AppendIndexes(w.storeIndexes[:0])
 	for i := range p.joins {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		j := &p.joins[i]
@@ -403,7 +403,7 @@ func (j *planJoin) bindFile(
 ) error {
 	b.reset()
 	b.scan.cancel = cancel
-	if err := b.scan.checkCanceled(); err != nil {
+	if err := b.scan.cancel.err(); err != nil {
 		return err
 	}
 	inner, ok := catalog.Table(j.collection)
@@ -411,7 +411,7 @@ func (j *planJoin) bindFile(
 		return fmt.Errorf(
 			"query: join: table %q is not in the database snapshot", j.collection)
 	}
-	if runtimeSQLJoinComparison(j) && j.innerPath == joinPrimaryKey {
+	if j.runtimeSQLJoinComparison() && j.innerPath == joinPrimaryKey {
 		b.sqlInnerKinds |= 1 << uint(kindString-1)
 	}
 	if j.fanOut {
@@ -432,7 +432,7 @@ func (j *planJoin) bindFile(
 		b.plan = j.inner
 		j.installStrategy(b, false, stats)
 		j.recordSQLInnerKinds(b)
-		return b.scan.checkCanceled()
+		return b.scan.cancel.err()
 	}
 
 	stoppable := j.innerPath == joinPrimaryKey
@@ -457,7 +457,7 @@ func (j *planJoin) bindFile(
 	b.plan = j.inner
 	j.installStrategy(b, overflowed, stats)
 	j.recordSQLInnerKinds(b)
-	return b.scan.checkCanceled()
+	return b.scan.cancel.err()
 }
 
 // runFileJoinedBatched executes a joined plan over a durable driving snapshot.
@@ -476,7 +476,7 @@ func (p *plan) runFileJoinedBatched(
 	n normalizedFileOptions,
 	stats ExecStats,
 ) error {
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
 	if p.hasLimit && p.limit == 0 && !p.requiresSQLDomainScan() {
@@ -492,7 +492,7 @@ func (p *plan) runFileJoinedBatched(
 			return err
 		}
 		e.Stats = stats
-		return prepareResult(&e.Result, p, 0)
+		return e.Result.prepare(p, 0)
 	}
 	// ==> binds before the joined side is collected: inner membership scans
 	// evaluate their plans during collection, so their queries must already
@@ -507,7 +507,7 @@ func (p *plan) runFileJoinedBatched(
 	if p.matchCount > 0 && p.fanOutJoin >= 0 && len(p.joins) == 1 && len(p.marks) == 0 {
 		return p.runFileTinJoined(e, snapshot, catalog, n, stats)
 	}
-	if compiledPredicateAlwaysFalse(p.where) &&
+	if p.where.alwaysFalse() &&
 		p.fanOutJoin >= 0 && len(p.joins) == 1 && len(p.marks) == 0 {
 		if _, ok := catalog.Table(p.joins[0].collection); !ok {
 			return fmt.Errorf(
@@ -516,7 +516,7 @@ func (p *plan) runFileJoinedBatched(
 			)
 		}
 		e.Stats = stats
-		return prepareResult(&e.Result, p, 0)
+		return e.Result.prepare(p, 0)
 	}
 	// The durable driving scan has its own bounded batch/merge frontier. The
 	// joined side is bound before that scan exists, so arm the configured
@@ -569,10 +569,10 @@ func (p *plan) runFileJoinedBatched(
 	if probeErr := p.collectFileJoinStats(e); probeErr != nil {
 		return probeErr
 	}
-	return e.Workspace.checkCanceled()
+	return e.Workspace.cancel.err()
 }
 
-func compiledPredicateAlwaysFalse(cp *compiledPredicate) bool {
+func (cp *compiledPredicate) alwaysFalse() bool {
 	if cp == nil {
 		return false
 	}
@@ -581,7 +581,7 @@ func compiledPredicateAlwaysFalse(cp *compiledPredicate) bool {
 	}
 	if cp.kind == predAnd {
 		for _, kid := range cp.kids {
-			if compiledPredicateAlwaysFalse(kid) {
+			if kid.alwaysFalse() {
 				return true
 			}
 		}
@@ -618,7 +618,7 @@ func (p *plan) collectFileJoinStats(e *Exec) error {
 		}
 	}
 	if first == nil {
-		first = e.Workspace.checkCanceled()
+		first = e.Workspace.cancel.err()
 	}
 	return first
 }
@@ -640,7 +640,7 @@ func (j *planJoin) collectFile(
 	workBudget *heapWorkBudget,
 ) (bool, error) {
 	scan := &b.scan
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return false, err
 	}
 	scan.heapWorkParent = workBudget
@@ -662,7 +662,7 @@ func (j *planJoin) collectFile(
 	var masks []store.Mask
 	var plannedBytes int64
 	var err error
-	if !runtimeSQLJoinComparison(j) {
+	if !j.runtimeSQLJoinComparison() {
 		masks, plannedBytes, err = j.inner.fileCandidateMasksBounded(
 			inner, &f.index, scan, remaining, false,
 		)
@@ -670,7 +670,7 @@ func (j *planJoin) collectFile(
 			return false, err
 		}
 	}
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return false, err
 	}
 	if plannedBytes != 0 && workBudget != nil {
@@ -690,7 +690,7 @@ func (j *planJoin) collectFile(
 	candidates := 0
 	if masks != nil {
 		for i, mask := range masks {
-			if err := cancellationCheckpoint(scan.cancel, i); err != nil {
+			if err := scan.cancel.checkpoint(i); err != nil {
 				return false, err
 			}
 			candidates += bits.OnesCount64(mask.Bits)
@@ -720,7 +720,7 @@ func (j *planJoin) collectFile(
 	innerVRT := inner.TypedTupleSchema()
 	f.vrtJSONBuf = f.vrtJSONBuf[:0]
 	appendRow := func(key, value []byte) error {
-		if err := scan.checkCanceled(); err != nil {
+		if err := scan.cancel.err(); err != nil {
 			return err
 		}
 		if innerVRT != nil && durable.IsTypedTuple(value) {
@@ -800,16 +800,16 @@ func (j *planJoin) drainFile(
 ) (bool, error) {
 	f := &b.file
 	if f.batchRows == 0 {
-		return false, b.scan.checkCanceled()
+		return false, b.scan.cancel.err()
 	}
 	scan := &b.scan
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return false, err
 	}
 	f.docs.Reset()
 	start := 0
 	for row, end := range f.ends {
-		if err := cancellationCheckpoint(scan.cancel, row); err != nil {
+		if err := scan.cancel.checkpoint(row); err != nil {
 			return false, err
 		}
 		if _, err := f.docs.Append(f.data[start:end]); err != nil {
@@ -834,7 +834,7 @@ func (j *planJoin) drainFile(
 
 	stop := false
 	for at, row := range selected {
-		if err := cancellationCheckpoint(scan.cancel, at); err != nil {
+		if err := scan.cancel.checkpoint(at); err != nil {
 			return false, err
 		}
 		if b.overflowed {
@@ -874,7 +874,7 @@ func (j *planJoin) drainFile(
 		}
 		b.overflowed = true
 		for i := range b.lits {
-			if err := cancellationCheckpoint(scan.cancel, i); err != nil {
+			if err := scan.cancel.checkpoint(i); err != nil {
 				return false, err
 			}
 			b.bloom.insert(hashJoinKey(b.lits[i].sval))
@@ -922,7 +922,7 @@ func (j *planJoin) drainFile(
 // whole execution if any is set. Rejecting the row in the meantime is safe
 // precisely because the result is thrown away.
 func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
-	if err := cancellationError(b.scan.cancel); err != nil {
+	if err := b.scan.cancel.err(); err != nil {
 		if pr.err == nil {
 			pr.err = err
 		}
@@ -943,7 +943,7 @@ func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
 		}
 		return false
 	}
-	if cancelErr := cancellationError(b.scan.cancel); cancelErr != nil {
+	if cancelErr := b.scan.cancel.err(); cancelErr != nil {
 		if pr.err == nil {
 			pr.err = cancelErr
 		}
@@ -971,7 +971,7 @@ func (b *joinBinding) probeFile(cell scalar, pr *joinProbe) bool {
 	pr.inner.text = pr.inner.text[:0]
 	document := vibejson.RawValue{Src: raw}
 	for i := range b.plan.valuePaths {
-		if cancelErr := cancellationCheckpoint(b.scan.cancel, i); cancelErr != nil {
+		if cancelErr := b.scan.cancel.checkpoint(i); cancelErr != nil {
 			if pr.err == nil {
 				pr.err = cancelErr
 			}

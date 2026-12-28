@@ -3,6 +3,8 @@ package exprjit
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"strconv"
 	"testing"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
@@ -112,6 +114,12 @@ func TestIRWireRoundTripAndParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("DecodeIRFrameInto: %v", err)
 			}
+			if len(wantVP.Types) != len(tc.prog.Nodes) || &wantVP.Program.Nodes[0] == &tc.prog.Nodes[0] {
+				t.Fatal("VerifyIR must retain types and own a copy of the nodes")
+			}
+			if gotVP.Types != nil || &gotVP.Program.Nodes[0] != &nodes[0] {
+				t.Fatal("wire verification must borrow the supplied nodes and discard temporary types")
+			}
 			if gotVP.FP != wantVP.FP ||
 				gotVP.UsedCol != wantVP.UsedCol ||
 				gotVP.F64ColMask != wantVP.F64ColMask ||
@@ -204,6 +212,35 @@ func TestIRWireFailClosedRejection(t *testing.T) {
 	var tiny [2]Node
 	if _, err := DecodeIRFrameInto(good, tiny[:]); err == nil {
 		t.Fatal("undersized node buffer accepted")
+	}
+}
+
+func TestIRRootBoundsZeroAlloc(t *testing.T) {
+	if strconv.IntSize < 64 {
+		t.Skip("roots fit in int32")
+	}
+	// The low 32 bits refer to valid nodes. Check the full index before
+	// narrowing to the wire representation or indexing during optimization.
+	shift := int64(1) << 32
+	for _, roots := range [][2]int{{int(shift) + 2, 0}, {2, int(shift)}} {
+		p := Program{
+			Nodes:   []Node{ColRef(0), ConstI64(0), Binary(OpGt, 0, 1)},
+			NumCols: 1, GroupCol: -1, Sink: SinkSumI64,
+			FilterNode: roots[0], ValueNode: roots[1],
+		}
+		if _, err := VerifyIR(&p); !errors.Is(err, ErrInvalidIR) {
+			t.Fatalf("VerifyIR accepted roots %v with error %v", roots, err)
+		}
+		if _, err := Optimize(&p); !errors.Is(err, ErrInvalidIR) {
+			t.Fatalf("Optimize accepted roots %v with error %v", roots, err)
+		}
+		if a := testing.AllocsPerRun(100, func() {
+			if _, err := EncodeIRFrame(nil, &p); err != ErrInvalidIR {
+				t.Fatalf("EncodeIRFrame returned %v for roots %v", err, roots)
+			}
+		}); a != 0 {
+			t.Fatalf("invalid root allocated %.2f times", a)
+		}
 	}
 }
 

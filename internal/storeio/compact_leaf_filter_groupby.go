@@ -575,7 +575,7 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 							code = uint32(compactReadBits(grpStream.data, row*wBits, wBits))
 						}
 					case compactStreamCrossFD:
-						bID, bOK := decodeCrossFDValueIDAt(&grpStream, &sc.vccRefs, sc.vccRefCount, row)
+						bID, bOK := grpStream.decodeCrossFDValueIDAt(&sc.vccRefs, sc.vccRefCount, row)
 						if !bOK {
 							return 0, false, nil
 						}
@@ -651,7 +651,7 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 						code = uint32(compactReadBits(grpStream.data, row*wBits, wBits))
 					}
 				case compactStreamCrossFD:
-					bID, bOK := decodeCrossFDValueIDAt(&grpStream, &sc.vccRefs, sc.vccRefCount, row)
+					bID, bOK := grpStream.decodeCrossFDValueIDAt(&sc.vccRefs, sc.vccRefCount, row)
 					if !bOK {
 						return 0, false, nil
 					}
@@ -678,12 +678,12 @@ func (v *CompactPrimaryStripeView) executeLateMatGroupBy(
 						continue
 					}
 					if hole == -2 {
-						if !aggRawValue(sp, sc.tplConstants.value(a), &sl.aggs[a]) {
+						if !sp.aggregateRaw(sc.tplConstants.value(a), &sl.aggs[a]) {
 							return 0, false, nil
 						}
 						continue
 					}
-					if !aggGroupRow(&aggStreams[a], sp, row, &sl.aggs[a], sc) {
+					if !aggStreams[a].aggGroupRow(sp, row, &sl.aggs[a], sc) {
 						return 0, false, nil
 					}
 				}
@@ -831,7 +831,7 @@ func (gs *GroupByScratch) aggregateGroupColumns(
 			rawConst := sc.tplConstants.value(a)
 			for i := range gs.activeCount {
 				code := gs.activeCodes[i]
-				if !aggConstantValue(sp, rawConst, int(gs.local[code].matched), &gs.local[code].aggs[a]) {
+				if !sp.aggregateConstant(rawConst, int(gs.local[code].matched), &gs.local[code].aggs[a]) {
 					return false
 				}
 			}
@@ -848,7 +848,7 @@ func (gs *GroupByScratch) aggregateGroupColumns(
 				}
 				iv := first + int64(base)*step
 				for i := range codes {
-					if !aggAddInt(&gs.local[codes[i]].aggs[a], iv, sp.Op) {
+					if !gs.local[codes[i]].aggs[a].addInt(iv, sp.Op) {
 						return false
 					}
 					iv += step
@@ -872,7 +872,7 @@ func (gs *GroupByScratch) aggregateGroupColumns(
 				} else {
 					iv = int64(uint64(fBase) + compactReadBits(packed, (base+i)*vw, vw))
 				}
-				if !aggAddInt(&gs.local[codes[i]].aggs[a], iv, sp.Op) {
+				if !gs.local[codes[i]].aggs[a].addInt(iv, sp.Op) {
 					return false
 				}
 			}
@@ -929,7 +929,7 @@ func (gs *GroupByScratch) aggregateGroupColumns(
 							if sp.Op == LeafAggSumDecimal || sp.Op == LeafAggMinDecimal || sp.Op == LeafAggMaxDecimal {
 								acc.Scale = sp.Scale
 							}
-							if !aggAddInt(acc, dVals[id], sp.Op) {
+							if !acc.addInt(dVals[id], sp.Op) {
 								return false
 							}
 						}
@@ -940,7 +940,7 @@ func (gs *GroupByScratch) aggregateGroupColumns(
 		}
 		// Generic column loop fallback (e.g. ALP1, Delta).
 		for i := range codes {
-			if !aggGroupRow(st, sp, base+i, &gs.local[codes[i]].aggs[a], sc) {
+			if !st.aggGroupRow(sp, base+i, &gs.local[codes[i]].aggs[a], sc) {
 				return false
 			}
 		}
@@ -948,18 +948,18 @@ func (gs *GroupByScratch) aggregateGroupColumns(
 	return true
 }
 
-func aggGroupRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *LeafAggAcc, sc *LateMatScratch) bool {
+func (st *compactStreamView) aggGroupRow(sp *LeafAggSpec, row int, acc *LeafAggAcc, sc *LateMatScratch) bool {
 	if st.kind == compactStreamCrossDelta || st.kind == compactStreamCrossFD {
-		return vcc1AggStreamRow(st, sp, row, acc, sc)
+		return st.aggVCC1Row(sp, row, acc, sc)
 	}
 	if sp.Op == LeafAggSumInt || sp.Op == LeafAggMinInt || sp.Op == LeafAggMaxInt {
 		if st.kind == compactStreamPrefixInt {
 			if first, step, ok := st.barePrefixIntegerArithmetic(); ok {
-				return aggAddInt(acc, first+int64(row)*step, sp.Op)
+				return acc.addInt(first+int64(row)*step, sp.Op)
 			}
 		}
-		if iv, ok := compactStreamIntegerValue(st, row); ok {
-			return aggAddInt(acc, iv, sp.Op)
+		if iv, ok := st.integerValue(row); ok {
+			return acc.addInt(iv, sp.Op)
 		}
 	}
 	if sp.Op == LeafAggCount {
@@ -980,7 +980,7 @@ func aggGroupRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *LeafAggAc
 		}
 	}
 	if (sp.Op == LeafAggSumDecimal || sp.Op == LeafAggMinDecimal || sp.Op == LeafAggMaxDecimal) &&
-		st.kind == compactStreamStructural && openStructuralColumnInto(&sc.colCache, st.data, false) == nil &&
+		st.kind == compactStreamStructural && sc.colCache.open(st.data, false) == nil &&
 		sc.colCache.kind == StructuralALP {
 		alp := &sc.colCache.alp
 		if alp.mode == ALPModeDecimalFOR && alp.scale <= sp.Scale && (alp.excCount == 0 || alp.findExcIndex(uint32(row)) < 0) {
@@ -999,8 +999,8 @@ func aggGroupRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *LeafAggAc
 				return false
 			}
 			acc.Scale = sp.Scale
-			return aggAddInt(acc, scaled, sp.Op)
+			return acc.addInt(scaled, sp.Op)
 		}
 	}
-	return aggStreamRow(st, sp, row, acc, sc)
+	return st.aggRow(sp, row, acc, sc)
 }

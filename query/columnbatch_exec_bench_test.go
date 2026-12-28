@@ -74,7 +74,7 @@ func BenchmarkSQLVectorizedColumnBatchAggregate(b *testing.B) {
 			if err != nil {
 				b.Fatalf("warmup RunInto: %v", err)
 			}
-			if n := countCursorRows(&cur); n != 1 {
+			if n := cur.countRows(); n != 1 {
 				b.Fatalf("unexpected row count: got %d, want 1", n)
 			}
 
@@ -85,7 +85,7 @@ func BenchmarkSQLVectorizedColumnBatchAggregate(b *testing.B) {
 				if err != nil {
 					b.Fatalf("RunInto: %v", err)
 				}
-				if countCursorRows(&cur) != 1 {
+				if cur.countRows() != 1 {
 					b.Fatal("unexpected row count")
 				}
 			}
@@ -107,7 +107,7 @@ func BenchmarkSQLVectorizedColumnBatchAggregate(b *testing.B) {
 			if err != nil {
 				b.Fatalf("warmup RunInto: %v", err)
 			}
-			if n := countCursorRows(&cur); n != 1 {
+			if n := cur.countRows(); n != 1 {
 				b.Fatalf("unexpected row count: got %d, want 1", n)
 			}
 
@@ -118,7 +118,7 @@ func BenchmarkSQLVectorizedColumnBatchAggregate(b *testing.B) {
 				if err != nil {
 					b.Fatalf("RunInto: %v", err)
 				}
-				if countCursorRows(&cur) != 1 {
+				if cur.countRows() != 1 {
 					b.Fatal("unexpected row count")
 				}
 			}
@@ -147,7 +147,7 @@ func BenchmarkSQLVectorizedColumnBatchFilter(b *testing.B) {
 			if err != nil {
 				b.Fatalf("warmup RunInto: %v", err)
 			}
-			if n := countCursorRows(&cur); n != 1 {
+			if n := cur.countRows(); n != 1 {
 				b.Fatalf("unexpected row count: got %d, want 1", n)
 			}
 
@@ -158,7 +158,7 @@ func BenchmarkSQLVectorizedColumnBatchFilter(b *testing.B) {
 				if err != nil {
 					b.Fatalf("RunInto: %v", err)
 				}
-				if countCursorRows(&cur) != 1 {
+				if cur.countRows() != 1 {
 					b.Fatal("unexpected row count")
 				}
 			}
@@ -180,7 +180,7 @@ func BenchmarkSQLVectorizedColumnBatchFilter(b *testing.B) {
 			if err != nil {
 				b.Fatalf("warmup RunInto: %v", err)
 			}
-			want := countCursorRows(&cur)
+			want := cur.countRows()
 			if want == 0 {
 				b.Fatal("expected non-empty selective projection")
 			}
@@ -192,7 +192,7 @@ func BenchmarkSQLVectorizedColumnBatchFilter(b *testing.B) {
 				if err != nil {
 					b.Fatalf("RunInto: %v", err)
 				}
-				if countCursorRows(&cur) != want {
+				if cur.countRows() != want {
 					b.Fatal("unexpected row count")
 				}
 			}

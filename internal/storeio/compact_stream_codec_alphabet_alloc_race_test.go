@@ -17,14 +17,14 @@ func TestCompactAlphabetRaceAllocationReferenceControl(t *testing.T) {
 		}
 		reference.alphabet[slot] = append(reference.alphabet[slot][:0], optimized.alphabet[slot]...)
 		optimized.finishAlphabet(slot, values, plan)
-		finishCompactAlphabetScalarReference(&reference, slot, values, plan)
+		reference.finishAlphabetScalarReference(slot, values, plan)
 		var optimizedBytes, referenceBytes int
 		optimizedAllocs := testing.AllocsPerRun(100, func() {
 			optimizedBytes += len(optimized.finishAlphabet(slot, values, plan).data)
 		})
 		referenceAllocs := testing.AllocsPerRun(100, func() {
-			referenceBytes += len(finishCompactAlphabetScalarReference(
-				&reference, slot, values, plan,
+			referenceBytes += len(reference.finishAlphabetScalarReference(
+				slot, values, plan,
 			).data)
 		})
 		t.Logf("race allocation control cardinality=%d width=%d: reservoir=%v scalar=%v allocs/run",

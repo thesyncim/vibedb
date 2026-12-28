@@ -38,7 +38,7 @@ func residentPrimaryRouterScalingFixture(tb testing.TB, count int) *ResidentPrim
 		hints: make([]pageCacheFrameHint, count),
 		empty: make([]atomic.Uint32, count),
 	}
-	residentPrimaryRouterScalingFinalize(router)
+	router.finalizeScaling()
 	router.generation.Store(100)
 	return router
 }

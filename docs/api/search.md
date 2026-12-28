@@ -2,50 +2,13 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-Use a `tin` index when you want to find words in a string column and
-rank the matches. This guide searches two product descriptions. It
-runs in a memory session, a file session or through the cluster's
-PostgreSQL endpoint. For spelling similarity, vectors
-or PostgreSQL text operators, [choose a different index](#vector-hybrid-postgresql-fts-trigram-and-range-engines).
+A `tin` index covers a single string column. The `==>` operator evaluates a TINQL expression against that index, and `SCORE()` returns the document's BM25 relevance score with higher values ranking first.
 
-For a complete program, run `go run ./examples/search` from the
-repository root. [It](../../examples/search/main.go) ranks four station
-guides, then shows a new match right after an `UPDATE`. Each line is a
-search expression, then the matching stations with their scores.
-
-```text
-lounge               -> Airport (0.71), Central (0.68)
-cafes                -> Market (1.23)
-market AND NOT ferry -> Market (0.71)
-"luggage lockers"    -> Central (1.18)
-ferr*                -> Harbor (1.18)
-escalator            -> no match
-Market opens a lounge with one UPDATE.
-lounge               -> Airport (0.37), Market (0.35), Central (0.35)
-```
-
-The last line shows two things. The index followed the `UPDATE` with
-nothing to refresh. And the scores for Airport and Central dropped,
-because a word that more documents contain counts for less.
-
-## Search inside a cluster transaction
-
-A search inside `BEGIN` sees your staged writes. The gateway reads the
-transaction's visible rows from every participating shard and builds
-temporary postings for the searched column. Even a primary-key filter
-needs the full corpus to compute `SCORE()`. Memory use grows with the
-rows and postings, and `LIMIT` only bounds the output. Use autocommit
-for large corpora so shards can use their persistent indexes.
-
-Create the index with a gateway that records its `tin` method. Older
-catalog entries with no method are ambiguous. Recreate those indexes
-before using transactional search.
+Full-text SQL queries work in memory sessions, file sessions, and through the cluster's PostgreSQL endpoint. Spelling similarity, vector search, and PostgreSQL text operators are handled by [separate index engines](#vector-hybrid-postgresql-fts-trigram-and-range-engines).
 
 ## Search from SQL
 
-Run each statement separately. The index covers the `body` column.
-The `==>` operator tests a search expression and `SCORE()` gives a
-higher rank to stronger matches.
+Execute each statement below sequentially in the same session to create and query a `tin` index over `docs(body)`:
 
 ```sql
 CREATE TABLE docs (id STRING PRIMARY KEY, body STRING);
@@ -60,57 +23,42 @@ ORDER BY SCORE() DESC
 LIMIT 10;
 ```
 
-Through psql in unaligned mode the result is:
+In unaligned mode, `psql` returns both matching rows ordered by descending BM25 score; because both contain `luxury`, the shorter document ranks first:
 
 ```text
 "d1"|0.20309236706162034
 "d2"|0.16540512368936092
 ```
 
-Both rows contain “luxury”. The shorter description ranks first. Try
-these replacements for the search expression to see what the index
-considers a match.
-
-| Expression | Matching IDs | Why |
+| Expression | Matching IDs | Match condition |
 | --- | --- | --- |
-| `'vintage'` | d1 | Only the first description contains this word |
-| `'cafe'` | d2 | The analyzer folds the accent in café |
-| `'luxury AND NOT goods'` | d1 | The second description contains goods |
-| `'"luxury goods"'` | d2 | The words occur together, in this order |
-| `'lux*'` | d1, d2 | A prefix |
-| `'luxory~1'` | none | Fuzzy matching starts from a word the index contains, and `luxory` is not one |
+| `'vintage'` | d1 | Only d1 contains the term. |
+| `'cafe'` | d2 | The analyzer folds the accent in `café`. |
+| `'luxury AND NOT goods'` | d1 | The term `goods` excludes d2. |
+| `'"luxury goods"'` | d2 | Both terms occur consecutively in the specified order. |
+| `'lux*'` | d1, d2 | A term starts with `lux`. |
+| `'luxory~1'` | none | The required base term `luxory` is absent from the vocabulary. |
 
-Combine the search with ordinary filters.
-`WHERE body ==> 'luxury' AND id > 'd1'` returns d2.
+Standard SQL predicates may narrow the match set—for example, `WHERE body ==> 'luxury' AND id > 'd1'` returns `d2`. Missing paths, `null`, and non-string values never match, even under `NOT`, and an empty TINQL expression returns zero rows without error.
 
-Missing paths, nulls and non-strings stay outside the match set even
-under `NOT`. A ranked table needs exactly one top-level `==>` predicate.
-Use `SCORE()` in the projection, filter or sort. It returns zero for a
-non-match. Ranking works with eligible joins. Avoid grouping, aggregates,
-subqueries and set operations in the ranked query.
+Each ranked table requires exactly one top-level `==>` predicate. `SCORE()` may appear in projections, filters, and sort expressions (returning `0` for non-matches) and supports eligible joins, but grouping, aggregates, subqueries, and set operations are not supported in ranked queries.
 
-A durable table allows 64 text index declarations. Reopening the
-database or running `TRUNCATE` preserves them. Run `DROP INDEX docs_body_tin`
-to remove this index after the examples.
+Durable tables accept up to 64 text index declarations, which persist across `TRUNCATE` and catalog reopens. Run `DROP INDEX docs_body_tin` to remove the example index.
 
-### When a search fails
+### Search errors
 
 | Message | Cause |
 | --- | --- |
 | `query: ==> over /body requires a tin index over that path (CREATE INDEX ... USING tin)` | The column has no `tin` index, or it was dropped. |
-| `query: ==> over /body: invalid TINQL query: tinql at byte 10: expected a query term` | The expression is incomplete, here `'luxury AND'`. The byte offset points into the expression. |
-| `query: ==> over /body: invalid TINQL query: tinql at byte 7: unclosed phrase` | A phrase is missing its closing quote, here `'"luxury'`. |
+| `query: ==> over /body: invalid TINQL query: tinql at byte 10: expected a query term` | `'luxury AND'` lacks a right operand. The byte offset points into the expression. |
+| `query: ==> over /body: invalid TINQL query: tinql at byte 7: unclosed phrase` | `'"luxury'` lacks a closing double quote. |
 | `sql: ... SCORE() requires a ==> full-text predicate in the statement` | `SCORE()` appears without a search. |
 | `sql: ... SCORE() needs exactly one ==> predicate in the statement` | A ranked query has two searches. Put both conditions in one expression. |
 | `sql: ... USING tin indexes one text path; compound full-text indexes are not supported` | The index names two columns. |
 
-An empty expression matches nothing and returns no error.
-
 ## Search from Go
 
-With the table above, this function body prints `d1`. Pass `db` as
-a `vibedb.DB` and `ctx` as a `context.Context`. Bind the entire search
-expression as a string. Reuse the cursor only after you close it.
+Bind the entire TINQL expression as a single string parameter. The fragment below queries the `docs` table above using a `vibedb.DB` named `db` and a `context.Context` named `ctx`, printing `d1`; close the cursor before reusing it.
 
 ```go
 var rows vibedb.Cursor
@@ -125,16 +73,30 @@ for rows.Next() {
 return rows.Close()
 ```
 
+Run `go run ./examples/search` from the repository root. The [example](../../examples/search/main.go) indexes four rows in `stations.guide`, executes six TINQL queries, modifies one row with `UPDATE`, and reruns the first query to demonstrate how increasing document frequency lowers BM25 scores for unchanged rows without a manual index refresh:
+
+```text
+lounge               -> Airport (0.71), Central (0.68)
+cafes                -> Market (1.23)
+market AND NOT ferry -> Market (0.71)
+"luggage lockers"    -> Central (1.18)
+ferr*                -> Harbor (1.18)
+escalator            -> no match
+Market opens a lounge with one UPDATE.
+lounge               -> Airport (0.37), Market (0.35), Central (0.35)
+```
+
+## Search inside a cluster transaction
+
+Inside an explicit `BEGIN` block, full-text search must reflect uncommitted writes. To do so, the gateway reads all transaction-visible rows from every participating shard and constructs temporary postings for the indexed column; even a primary-key filter requires the full corpus to compute `SCORE()`.
+
+Because memory usage scales with the visible corpus and postings—and `LIMIT` bounds only the returned rows—prefer autocommit for large corpora so shards can query their persistent indexes directly. Ensure indexes are created through a gateway that records the `tin` method; older catalog entries lacking a method are ambiguous and must be recreated before running transactional searches.
+
 ## Text analysis and TINQL
 
-The analyzer splits the input into runs of letters, digits and
-underscores. For example, `wi-fi` produces two terms. It lowercases ASCII,
-folds Latin-1 letters such as `é` to `e` and `ß` to `s`, and applies
-`unicode.ToLower` elsewhere. Terms use 64-bit FNV-1a hashes. There is
-no stemming, stop-word removal or synonym expansion.
+The default analyzer splits input into runs of letters, digits, and underscores (splitting `wi-fi` into two terms), lowercases ASCII characters, folds Latin-1 letters such as `é` to `e` and `ß` to `s`, and applies `unicode.ToLower` to all other runes. Terms are hashed with 64-bit FNV-1a. No stemming, stop-word removal, or synonym expansion is performed.
 
-TINQL uses uppercase operators. In `luxury and goods`, the lowercase
-word `and` is a search term. Use `luxury AND goods` to require both words.
+TINQL boolean operators are case-sensitive and must be uppercase: in `luxury and goods`, `and` is treated as a literal term, whereas `luxury AND goods` requires both terms.
 
 | Form | Examples |
 | --- | --- |
@@ -147,93 +109,56 @@ word `and` is a search term. Use `luxury AND goods` to require both words.
 | Positions | `apple IN WORDS 1 TO 3`, `apple IN FIRST 5 WORDS`, `a IN LAST 25%`, `a IN MIDDLE 50%` |
 | Boosts & spelling | `CONTAINS beer~1`, `"alpha beta"^1.5` (boosts in `[0, 10000]`) |
 
-Patterns expand against the vocabulary visible to the query. For
-`word~N`, the vocabulary must contain `word` itself. Distance uses
-byte-wise Levenshtein edits. Write `word~P:N` to change the required
-shared prefix from one byte to `P`. Wildcards are globs: `*` matches any
-run of characters and `?` matches one. `MATCHES` takes Go’s RE2 syntax.
-Either can expand to at most 4,096 terms. Write a percentage with no
-space before the sign. `a IN LAST 25 %` is a syntax error.
+Vocabulary-expanding constructs evaluate against the terms visible to the query:
 
-For a Go query builder use `query.Match(path, tinql)` on a source with
-a text index. Internal helpers include `Highlight` and `ExtractSnippets`,
-which retain the original UTF-8 spelling and accents.
+- **Fuzzy matching.** `word~N` requires `word` itself to appear in the vocabulary and measures byte-wise Levenshtein edit distance. The default shared prefix is one byte; `word~P:N` requires `P` shared leading bytes.
+- **Pattern matching.** `*` matches any sequence of characters, `?` matches a single character, and `MATCHES` uses Go's RE2 syntax. Each glob or regular expression may expand to at most 4,096 terms.
+- **Percentages.** Do not put whitespace before `%`; expressions such as `a IN LAST 25 %` are rejected by the parser.
+
+With the Go query builder, call `query.Match(path, tinql)` against an indexed source (bare segments and validated raw sources carry no index catalog). The internal `Highlight` and `ExtractSnippets` helpers preserve original UTF-8 spelling and accents.
 
 ## Ranking and execution
 
-BM25 uses `k1 = 1.2`, `b = 0.75` and the inverse document frequency
-`ln(1 + (N - df + 0.5) / (df + 0.5))`. Here `N` counts documents and
-`df` counts documents containing a term. Compare scores within the same
-generation. Adding documents can change the score of an unchanged row.
+BM25 uses `k1 = 1.2` and `b = 0.75`, with inverse document frequency `ln(1 + (N - df + 0.5) / (df + 0.5))`, where `N` is the total document count and `df` is the number of documents containing the term. Scores are meaningful only within a single generation, because adding documents shifts the score of unchanged rows.
 
-The scorer adds matching child scores in query order before applying a
-boolean node’s boost. This keeps floating-point results consistent across
-[SIMD and scalar kernels](../simd.md#full-text-fold-and-bm25-kernels),
-storage layouts and shard layouts. RF3 combines statistics across shards
-before ranking. See [the gateway](../../gateway/distributed_fts.go)
-and [the shard service](../../shardservice/fts.go).
+The scorer sums matching child scores in query order before applying a boolean node's boost, guaranteeing identical floating-point results across [SIMD and scalar kernels](../simd.md#full-text-fold-and-bm25-kernels), storage layouts, and shard distributions. In RF3 clusters, statistics are merged across shards prior to ranking; see the [gateway](../../gateway/distributed_fts.go) and [shard service](../../shardservice/fts.go).
 
-A single match with `ORDER BY SCORE() DESC LIMIT k` can go straight to
-the best k documents. Block-Max WAND skips blocks that cannot beat the
-current cutoff. AVX2 and NEON accelerate decoding and scoring. With
-at least 32,768 documents and `GOMAXPROCS >= 2`, a memory snapshot can
-search up to eight segments in parallel. The warm sealed reader can
-reuse its working memory (`TestSealedSourceWarmZeroAlloc`).
+Single-predicate queries with `ORDER BY SCORE() DESC LIMIT k` can use Block-Max WAND top-k retrieval to skip posting blocks unable to beat the current score cutoff, with AVX2 and NEON accelerating decoding and scoring. On memory snapshots holding at least 32,768 documents with `GOMAXPROCS >= 2`, up to eight segments may be searched in parallel. The warm sealed reader reuses its working memory (`TestSealedSourceWarmZeroAlloc`).
 
-### Search inside a transaction
+### Embedded transactions
 
-The embedded SQL driver includes staged inserts and updates in full-text
-results and suppresses staged deletes. The [transaction test](../../sql/driver/tin_fulltext_test.go)
-checks prefix matches against newly inserted terms. Bare segments and
-validated raw sources lack the index needed for `query.Match`.
+The embedded SQL driver reflects staged inserts and updates in full-text results and excludes staged deletes, as verified by the [transaction test](../../sql/driver/tin_fulltext_test.go) for prefix queries over newly inserted terms.
 
 ## Layered builds
 
-Each table caches up to four generations. When a row changes, the
-index compares chunks in memory or primary leaves on disk. A schema
-change, overflow rows or a difference above 50% can force a full scan.
+Each table caches up to four index generations. After a write, the engine diffs changed chunks in memory or changed primary leaves on disk; a schema change, overflow rows, or a change fraction above 50% may trigger a full scan instead.
 
-On disk the index has three parts.
+On disk, a layered `tin` index comprises three components:
 
-1. The sealed base holds postings in a CRC32C-checked `.tin` file.
-2. A shared copy-on-write bitmap hides replaced rows in the base.
-3. An in-memory delta indexes rows from changed leaves. A replacement
-   keeps its original ordinal.
+1. A sealed base storing postings in a CRC32C-checksummed `.tin` file.
+2. A shared copy-on-write bitmap masking replaced or deleted rows in the base.
+3. An in-memory delta indexing rows from changed leaves, where replacements retain their original ordinals.
 
-The scorer combines exact document counts, token totals and document
-frequencies from both layers. It skips deleted rows before ranking.
-`TestLayeredRandomizedParity` and `TestDurableTinLayeredRandomizedParity`
-compare updated indexes with fresh builds.
+Scoring combines exact document counts, token totals, and document frequencies across both layers while skipping deleted rows prior to ranking. `TestLayeredRandomizedParity` and `TestDurableTinLayeredRandomizedParity` verify equivalence against fresh full builds.
 
-### What survives a restart
+### Persistence and recovery
 
-One background saver merges live base rows with the delta, renumbers
-ordinals and rewrites the complete sidecar. It skips generations with
-no changed indexed leaves and waits until the physical root covers the
-generation. Checkpointed stores can therefore lag until a checkpoint
-or `Close`, which drains the saver.
+A single background saver merges live base rows with the delta, renumbers ordinals, and rewrites the sidecar file, skipping generations that did not modify indexed leaves and waiting until the physical root covers the generation. In checkpointed stores, the sidecar may lag behind until a checkpoint or `Close`, which drains the saver.
 
-After a crash, the first current snapshot can load an older valid base
-and read just the changed leaves. Without a usable sidecar the engine
-scans the table. Corruption detected while reading a postings block
-fails the query. An older snapshot retains its first build until close.
+Following a crash, the first current snapshot can load an older valid base and read only the modified leaves, falling back to a full table scan if no usable sidecar exists. Corruption detected while reading a posting block fails the query. Older snapshots retain their initial index build until closed.
 
-### What compaction costs
+### Compaction thresholds
 
-The background compactor creates a private `.tin.compact-*` file when
-delta rows plus dead rows exceed `max(4096, base documents / 8)`, or
-when a heap build exceeds 4,096 rows. A restart ignores that file. A
-pending save may use it. A late save cannot displace a newer generation.
+A background compactor builds a private `.tin.compact-*` file whenever either threshold is crossed:
 
-Beyond four times the threshold, the next build can scan the table
-and use that scan as its new base. After k consecutive compaction
-failures, retry requires `2^k` times the last failed row count.
-A successful compaction or save resets the count. Monitor
-`Stats.TinCompactions` and `Stats.TinCompactionErrors`.
+- Delta rows plus dead rows exceed `max(4096, base documents / 8)`.
+- A heap build exceeds 4,096 rows.
+
+A pending save may adopt that compacted file, whereas a restart ignores it and a late save cannot overwrite a newer generation. Beyond four times the threshold, the next build may rescan the table to produce a new base. After `k` consecutive compaction failures, retry waits until `2^k` times the last failed row count has accumulated; any successful compaction or save resets the counter. Monitor `Stats.TinCompactions` and `Stats.TinCompactionErrors`.
 
 ## Vector, hybrid, PostgreSQL FTS, trigram, and range engines
 
-| Goal | Engine | What to provide |
+| Operation | Engine | Input |
 | --- | --- | --- |
 | Nearest neighbors | HNSW (`.vhnsw`) | Dense vectors stored as `F32`, `SQ8` or `SQ4` |
 | Sparse retrieval | `SPARSEVEC` (`.vspv`) | Weighted terms |
@@ -243,40 +168,23 @@ A successful compaction or save resets the count. Monitor
 | Approximate spelling | `pg_trgm` (`.vtrgm`) | Text for similarity or pattern matching |
 | Prevent overlapping dates | Range index (`.vrng`) | `DATERANGE` exclusion constraint |
 
-See [vector search](vectors.md) for a nearest-neighbor query. Combine
-rankings and graph traversal in a [corpus snapshot](corpus.md).
+See [vector search](vectors.md) for nearest-neighbor queries, or combine rankings with graph traversal using a [corpus snapshot](corpus.md).
 
 ## Limitations
 
-Each SQL text index covers one string path. Weighted multi-field BM25F
-is internal to `tin.MultiFieldIndex`. The available analyzers include the
-default Latin-1 folding analyzer and a Portuguese legal analyzer.
-`internal/pgfts` bridges the `simple`, `english` and `portuguese`
-configurations. Faceted counts are unavailable. Distributed search has
-gateway and shard tests but lacks a Linux multi-process chaos test.
+SQL `tin` indexes cover a single string path; weighted multi-field BM25F is available only internally via `tin.MultiFieldIndex`. Built-in analyzers include the default Latin-1 folding analyzer and a Portuguese legal analyzer, while `internal/pgfts` provides `simple`, `english`, and `portuguese` configurations. Faceted counts are not supported. Distributed full-text search has gateway and shard test coverage, but has not yet been tested under Linux multi-process chaos faults.
 
 ### Releasing a snapshot
 
-Close durable snapshots promptly. A superseded base remains open while
-a cache entry, snapshot, save or compaction still needs it. Even an
-unlinked scratch file consumes disk until its last reader releases it.
+Close durable snapshots promptly. Superseded base files stay open as long as any cache entry, snapshot, save, or compaction still references them, and unlinked scratch files continue consuming disk space until their last reader closes.
 
-`Snapshot.TinBuildForPath` borrows the snapshot. An active call pins it
-until that call finishes. After close, `Ready` returns false,
-`AppendCandidateMasks` requests a scan and other calls return `ErrClosed`.
-The explicit `TinIndex` and `TinIndexForPath` methods materialize a heap
-index that remains usable after close.
+`Snapshot.TinBuildForPath` borrows the snapshot and pins it for the duration of the call. After close, `Ready` returns `false`, `AppendCandidateMasks` requests a scan, and all other methods return `ErrClosed`. In contrast, `TinIndex` and `TinIndexForPath` materialize standalone heap indexes that remain usable after the snapshot closes.
 
 ### Estimating memory
 
-Each generation copies key and ordinal mappings, the delta directory,
-document lengths, dictionary and cached term frequencies. Posting lists
-stay shared. A full scan can keep the index on the heap until save or
-compaction. Both operations rewrite the whole base.
+Each new generation copies key and ordinal maps, the delta directory, document lengths, the dictionary, and cached term frequencies, while sharing immutable posting lists. A full scan can hold the entire index on the heap until a save or compaction rewrites the base.
 
-Measure retained heap after writes and peak heap during compaction
-separately. The residency test runs one query per single-row write.
-The compaction test samples heap use every 200 µs.
+Measure steady-state retained heap and peak compaction heap separately—the residency benchmark issues one query per single-row write, and the compaction benchmark samples heap allocation every 200 µs:
 
 ```sh
 go test ./store/durable -run '^$' -bench '^BenchmarkTin(LayeredResidentHeap|CompactionPeakHeap)$' -benchtime=1x -count=3

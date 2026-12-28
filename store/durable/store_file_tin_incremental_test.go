@@ -117,9 +117,9 @@ func TestDurableTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 
 func assertDurableTinMatchesFresh(t *testing.T, docs *Table, snap *Snapshot, label string) {
 	t.Helper()
-	paths, err := compileSnapshotTinPaths(snap)
+	paths, err := snap.compileTinPaths()
 	if err != nil {
-		t.Fatalf("%s compileSnapshotTinPaths: %v", label, err)
+		t.Fatalf("%s compileTinPaths: %v", label, err)
 	}
 	fresh, err := buildTinSnapshot(snap, paths)
 	if err != nil {

@@ -12,10 +12,10 @@ func TestSetStatement386SaturatingMetadataAccounting(t *testing.T) {
 	if got := saturatedSetStatementParamEnd(math.MaxInt, 1); got != math.MaxInt {
 		t.Fatalf("parameter end = %d, want MaxInt", got)
 	}
-	if got := saturatedSetStatementInt(math.MaxInt, 1); got != math.MaxInt {
+	if got := saturatedIntAdd(math.MaxInt, 1); got != math.MaxInt {
 		t.Fatalf("positive stat sum = %d, want MaxInt", got)
 	}
-	if got := saturatedSetStatementInt(math.MinInt, -1); got != math.MinInt {
+	if got := saturatedIntAdd(math.MinInt, -1); got != math.MinInt {
 		t.Fatalf("negative stat sum = %d, want MinInt", got)
 	}
 }

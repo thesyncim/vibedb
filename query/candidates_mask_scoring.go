@@ -546,8 +546,7 @@ type andCandidateTask struct {
 	span     store.IndexRange
 }
 
-func scoreAndLeaf(
-	kid *compiledPredicate,
+func (kid *compiledPredicate) scoreAndLeaf(
 	caps sourceCaps,
 	paths []compiledPath,
 	indexes []store.IndexInfo,
@@ -619,7 +618,7 @@ func scoreAndLeaf(
 		if kid.containPlan == nil {
 			return candidateScore{}, false
 		}
-		return scoreContainsPlan(kid.containPlan, caps, paths, indexes, w, requireExact)
+		return kid.containPlan.scoreContainsPlan(caps, paths, indexes, w, requireExact)
 	case predMatch:
 		if kid.slot < 0 || kid.slot >= len(w.matchQueries) {
 			return candidateScore{}, false
@@ -665,8 +664,7 @@ func scoreAndLeaf(
 	}
 }
 
-func scoreContainsPlan(
-	p *compiledPredicate,
+func (p *compiledPredicate) scoreContainsPlan(
 	caps sourceCaps,
 	paths []compiledPath,
 	indexes []store.IndexInfo,
@@ -677,7 +675,7 @@ func scoreContainsPlan(
 		return candidateScore{}, false
 	}
 	if p.kind != predAnd {
-		return scoreAndLeaf(p, caps, paths, indexes, w, requireExact)
+		return p.scoreAndLeaf(caps, paths, indexes, w, requireExact)
 	}
 	var best candidateScore
 	have := false
@@ -687,7 +685,7 @@ func scoreContainsPlan(
 		have = true
 	}
 	for _, kid := range p.kids {
-		sc, ok := scoreContainsPlan(kid, caps, paths, indexes, w, requireExact)
+		sc, ok := kid.scoreContainsPlan(caps, paths, indexes, w, requireExact)
 		if !ok {
 			continue
 		}
@@ -698,8 +696,7 @@ func scoreContainsPlan(
 	return best, have
 }
 
-func collectAndTasks(
-	root *compiledPredicate,
+func (root *compiledPredicate) collectAndTasks(
 	cur *compiledPredicate,
 	caps sourceCaps,
 	paths []compiledPath,
@@ -716,8 +713,7 @@ func collectAndTasks(
 			continue
 		}
 		if kid.kind == predAnd {
-			tasks = collectAndTasks(
-				root, kid, caps, paths, indexes, w, requireExact,
+			tasks = root.collectAndTasks(kid, caps, paths, indexes, w, requireExact,
 				compound, haveCompound, tasks, hasUnbounded,
 			)
 			continue
@@ -767,7 +763,7 @@ func collectAndTasks(
 			})
 			continue
 		}
-		score, ok := scoreAndLeaf(kid, caps, paths, indexes, w, requireExact)
+		score, ok := kid.scoreAndLeaf(caps, paths, indexes, w, requireExact)
 		if !ok {
 			*hasUnbounded = true
 			continue

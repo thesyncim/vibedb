@@ -79,7 +79,7 @@ func (r *statementScalar) evalFunc(
 			}
 			need = saturatedBytes(need, scalarDisplayLen(a))
 		}
-		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar concat workspace"); err != nil {
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar concat workspace"); err != nil {
 			return statementScalarValue{}, err
 		}
 		growScalarArena(arena, int(need))
@@ -198,7 +198,7 @@ func (r *statementScalar) evalFunc(
 			if v < 0 {
 				v = -v
 			}
-			v, err := checkIntegerRange(node, v)
+			v, err := node.checkIntegerRange(v)
 			if err != nil {
 				return statementScalarValue{}, err
 			}
@@ -277,7 +277,7 @@ func arenaJSONValueBounded(
 	if end > start && (*arena)[start] == '"' {
 		// Escaped JSON strings append decoded text into *arena during classifyRawInto.
 		rawLen := int64(end - start)
-		if err := reserveScalarArena(intermediate, charge, arena, rawLen, resource); err != nil {
+		if err := intermediate.reserveScalarArena(charge, arena, rawLen, resource); err != nil {
 			return statementScalarValue{}, err
 		}
 		growScalarArena(arena, int(rawLen))
@@ -301,8 +301,7 @@ func isScalarControlErr(err error) bool {
 		errors.Is(err, ErrCanceled)
 }
 
-func reserveScalarArena(
-	intermediate *intermediateBudget,
+func (intermediate *intermediateBudget) reserveScalarArena(
 	charge *int64,
 	arena *[]byte,
 	additional int64,
@@ -488,7 +487,7 @@ func scalarJSONBytesBounded(
 		return falseBytes, nil
 	}
 	need := scalarJSONEncodedLen(v)
-	if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
 		return nil, err
 	}
 	growScalarArena(arena, int(need))

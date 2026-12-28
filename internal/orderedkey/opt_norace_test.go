@@ -2,7 +2,29 @@
 
 package orderedkey
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
+
+func TestStringEscapedTailZeroAlloc(t *testing.T) {
+	text := strings.Repeat("café\x00", 64)
+	raw := []byte(text)
+	dst := make([]byte, 0, len(text)+64+3)
+	if allocs := testing.AllocsPerRun(200, func() {
+		var ok bool
+		dst, ok = AppendStringString(dst[:0], text, Descending)
+		if !ok || len(dst) != cap(dst) {
+			t.Fatal("unexpected string encoding")
+		}
+		dst, ok = AppendString(dst[:0], raw, Descending)
+		if !ok || len(dst) != cap(dst) {
+			t.Fatal("unexpected byte encoding")
+		}
+	}); allocs != 0 {
+		t.Fatalf("escaped tail allocated %.2f allocs/op, want 0", allocs)
+	}
+}
 
 func TestEncodeAndDecodeAllHotPathsZeroAlloc(t *testing.T) {
 	dst := make([]byte, 0, 512)

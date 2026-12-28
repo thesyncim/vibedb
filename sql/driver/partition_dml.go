@@ -79,7 +79,7 @@ func (c *conn) validateChildPartitionInsertLocked(
 	if pm == nil || !pm.isChild() {
 		return nil
 	}
-	parent := c.db.tables[pm.Parent]
+	parent := c.db.tables.get(pm.Parent)
 	isDefault := len(pm.Children) == 0
 	for r := range tree.Rows {
 		kNum, kStr, kIsNum, err := resolveInsertRowPartitionKey(tree, tree.Rows[r].Values, child.meta, args)
@@ -146,7 +146,7 @@ func (c *conn) insertPartitionedLocked(
 		if err != nil {
 			return nil, err
 		}
-		childName, _, found := findPartitionForKey(pm, kNum, kStr, kIsNum)
+		childName, _, found := pm.findForKey(kNum, kStr, kIsNum)
 		if !found {
 			if pm.IntervalNS <= 0 || !kIsNum {
 				return nil, fmt.Errorf("vibedb: no partition of relation %q found for row key %q", parentName, kStr)
@@ -179,7 +179,7 @@ func (c *conn) insertPartitionedLocked(
 	var totalAffected int64
 	for i := range groups {
 		childName := groups[i].name
-		child := c.db.tables[childName]
+		child := c.db.tables.get(childName)
 		if child == nil {
 			return nil, fmt.Errorf("%w: partition %q", ErrTableNotFound, childName)
 		}
@@ -216,10 +216,10 @@ func (c *conn) changePartitionedRowsLocked(
 		where = origTree.Delete.Filter.Where
 	}
 	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
-	matched, _, _ := prunePartitions(pm, rng)
+	matched, _, _ := pm.prune(rng)
 	var totalAffected int64
 	for _, childName := range matched {
-		child := c.db.tables[childName]
+		child := c.db.tables.get(childName)
 		if child == nil || child.collection == nil {
 			continue
 		}

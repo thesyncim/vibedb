@@ -37,6 +37,11 @@ func TestStructuralSpans(t *testing.T) {
 		view, values := textColumn(t, 300, escapes)
 		var w ColumnBlockWorkspace
 		var scratch columnBlockScratch
+		for _, first := range []int{-1, len(values), maxIntValue} {
+			if w.structuralSpans(&scratch, &view, first, make([]ColumnSpan, 1)) {
+				t.Fatalf("accepted span starting at %d", first)
+			}
+		}
 		for first := 0; first < len(values); first += 37 {
 			spans := make([]ColumnSpan, min(50, len(values)-first))
 			if !w.structuralSpans(&scratch, &view, first, spans) {

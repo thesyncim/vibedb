@@ -286,7 +286,7 @@ func (s *Statement) tryBindTableBatches(columns *tableBatchColumnIndex, seen *[]
 		s.nested.tableBatch = batch
 		return true
 	}
-	s.tablePlan = compileSingleTableBatchPlan(s, tree, ref.Name, names)
+	s.tablePlan = s.compileSingleTableBatchPlan(tree, ref.Name, names)
 	return s.tablePlan != nil
 }
 
@@ -333,13 +333,13 @@ func (s *Statement) compileScalarTableBatch(table string, names []string) *singl
 	return &singleTableBatch{table: table, columns: columns, headers: headers, limit: limit}
 }
 
-func compileSingleTableBatchPlan(s *Statement, tree *sqlast.SelectStmt, table string, names []string) *tableBatchPlan {
+func (s *Statement) compileSingleTableBatchPlan(tree *sqlast.SelectStmt, table string, names []string) *tableBatchPlan {
 	if s.params == 0 {
 		p, err := s.q.compiled()
 		if err != nil {
 			return nil
 		}
-		valuePaths, numPaths, ok := resolveTableBatchPaths(p, names, nil, nil, s.subqueryLimit == 1)
+		valuePaths, numPaths, ok := p.resolveTableBatchPaths(names, nil, nil, s.subqueryLimit == 1)
 		if !ok {
 			return nil
 		}
@@ -412,7 +412,7 @@ func allSingleTableBatchPaths(tree *sqlast.SelectStmt, names []string) bool {
 	return ok
 }
 
-func resolveTableBatchPath(cp *compiledPath, names []string, needRaw, allowEmptyRoot bool) (tableBatchPath, bool) {
+func (cp *compiledPath) resolveTableBatchPath(names []string, needRaw, allowEmptyRoot bool) (tableBatchPath, bool) {
 	if cp.join != joinPathOuter {
 		return tableBatchPath{}, false
 	}
@@ -441,8 +441,7 @@ func resolveTableBatchPath(cp *compiledPath, names []string, needRaw, allowEmpty
 	return tableBatchPath{col: idx, suffix: suffix, raw: needRaw}, true
 }
 
-func resolveTableBatchPaths(
-	p *plan,
+func (p *plan) resolveTableBatchPaths(
 	names []string,
 	valBuf, numBuf []tableBatchPath,
 	allowEmptyRoot bool,
@@ -456,7 +455,7 @@ func resolveTableBatchPaths(
 		valuePaths = make([]tableBatchPath, len(p.valuePaths))
 	}
 	for i := range p.valuePaths {
-		bp, valid := resolveTableBatchPath(&p.valuePaths[i], names, predicateNeedsRaw(p.where, i), allowEmptyRoot)
+		bp, valid := p.valuePaths[i].resolveTableBatchPath(names, p.where.needsRaw(i), allowEmptyRoot)
 		if !valid {
 			return nil, nil, false
 		}
@@ -468,7 +467,7 @@ func resolveTableBatchPaths(
 		numPaths = make([]tableBatchPath, len(p.numPaths))
 	}
 	for i := range p.numPaths {
-		bp, valid := resolveTableBatchPath(&p.numPaths[i], names, false, false)
+		bp, valid := p.numPaths[i].resolveTableBatchPath(names, false, false)
 		if !valid {
 			return nil, nil, false
 		}
@@ -478,14 +477,14 @@ func resolveTableBatchPaths(
 }
 
 func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableBatchPlan, w *Workspace) error {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	valuePaths, numPaths := tb.valuePaths, tb.numPaths
 	if len(valuePaths) != len(p.valuePaths) || len(numPaths) != len(p.numPaths) {
 		var valStack, numStack [16]tableBatchPath
 		var ok bool
-		valuePaths, numPaths, ok = resolveTableBatchPaths(p, tb.names, valStack[:0], numStack[:0], false)
+		valuePaths, numPaths, ok = p.resolveTableBatchPaths(tb.names, valStack[:0], numStack[:0], false)
 		if !ok {
 			return errTableBatch
 		}
@@ -523,7 +522,7 @@ func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableB
 		rows += b.Rows
 	}
 	if p.hasLimit && p.limit == 0 && !p.requiresSQLDomainScan() {
-		return prepareResult(dst, p, 0)
+		return dst.prepare(p, 0)
 	}
 	if err := w.activeHeapWorkBudget().admitPlanner(p, rows, heapWorkSegment, false, 0); err != nil {
 		return err
@@ -546,7 +545,7 @@ func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableB
 	w.raws = resize(w.raws, len(p.valuePaths))
 
 	// Fill filter columns first so WHERE can run before late columns are converted.
-	if err := fillTableBatchValueCols(ctx, w, batches, tb.table, p.filterCols, valuePaths, rows, &w.text, nil); err != nil {
+	if err := ctx.fillTableBatchValueCols(w, batches, tb.table, p.filterCols, valuePaths, rows, &w.text, nil); err != nil {
 		return err
 	}
 	var selected []int
@@ -560,10 +559,10 @@ func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableB
 			return p.emit(dst, ctx, selected, w)
 		}
 	}
-	if err := fillTableBatchValueCols(ctx, w, batches, tb.table, p.lateCols, valuePaths, rows, &w.lateText, selected); err != nil {
+	if err := ctx.fillTableBatchValueCols(w, batches, tb.table, p.lateCols, valuePaths, rows, &w.lateText, selected); err != nil {
 		return err
 	}
-	if err := fillTableBatchNumCols(ctx, w, batches, tb.table, valuePaths, numPaths, rows, &w.lateText, selected); err != nil {
+	if err := ctx.fillTableBatchNumCols(w, batches, tb.table, valuePaths, numPaths, rows, &w.lateText, selected); err != nil {
 		return err
 	}
 	if p.where == nil {
@@ -581,8 +580,8 @@ func (p *plan) runTableBatchesInto(dst *Result, batches []TableBatch, tb *tableB
 	return p.emit(dst, ctx, selected, w)
 }
 
-func fillTableBatchValueCols(
-	ctx *execCtx, w *Workspace, batches []TableBatch, table string,
+func (ctx *execCtx) fillTableBatchValueCols(
+	w *Workspace, batches []TableBatch, table string,
 	cols []int, valuePaths []tableBatchPath, rows int,
 	text *[]byte,
 	sel []int,
@@ -639,8 +638,8 @@ func fillTableBatchValueCols(
 	return nil
 }
 
-func fillTableBatchNumCols(
-	ctx *execCtx, w *Workspace, batches []TableBatch, table string,
+func (ctx *execCtx) fillTableBatchNumCols(
+	w *Workspace, batches []TableBatch, table string,
 	valuePaths, numPaths []tableBatchPath, rows int,
 	text *[]byte,
 	sel []int,
@@ -727,7 +726,7 @@ func tableBatchEscapedBytes(raws []vibejson.RawValue, selected []int, cancel *Ca
 	}
 	need := 0
 	for _, row := range selected {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return 0, err
 		}
 		n, err := escapedTextBytesCancelable(raws[row:row+1], cancel)
@@ -742,7 +741,7 @@ func tableBatchEscapedBytes(raws []vibejson.RawValue, selected []int, cancel *Ca
 func classifyTableBatchRaws(dst []scalar, raws []vibejson.RawValue, selected []int, text *[]byte, cancel *CancelFlag) error {
 	if selected != nil {
 		for _, row := range selected {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return err
 			}
 			dst[row] = classifyRawInto(raws[row], text)
@@ -750,7 +749,7 @@ func classifyTableBatchRaws(dst []scalar, raws []vibejson.RawValue, selected []i
 		return nil
 	}
 	for row, raw := range raws {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
 		dst[row] = classifyRawInto(raw, text)
@@ -779,10 +778,10 @@ func fillTableBatchNestedRaws(
 			for si < len(selected) && selected[si] < end {
 				row := selected[si]
 				si++
-				if err := cancellationCheckpoint(cancel, row); err != nil {
+				if err := cancel.checkpoint(row); err != nil {
 					return err
 				}
-				raw, err := resolveNestedCellRaw(&cells[row-off], suffix)
+				raw, err := cells[row-off].resolveNestedRaw(suffix)
 				if err != nil {
 					return err
 				}
@@ -803,10 +802,10 @@ func fillTableBatchNestedRaws(
 		}
 		cells := b.Columns[colIdx]
 		for r := range cells {
-			if err := cancellationCheckpoint(cancel, off+r); err != nil {
+			if err := cancel.checkpoint(off + r); err != nil {
 				return err
 			}
-			raw, err := resolveNestedCellRaw(&cells[r], suffix)
+			raw, err := cells[r].resolveNestedRaw(suffix)
 			if err != nil {
 				return err
 			}
@@ -817,7 +816,7 @@ func fillTableBatchNestedRaws(
 	return nil
 }
 
-func resolveNestedCellRaw(c *Cell, suffix vibejson.CompiledPointer) (vibejson.RawValue, error) {
+func (c *Cell) resolveNestedRaw(suffix vibejson.CompiledPointer) (vibejson.RawValue, error) {
 	switch {
 	case c.kind == TypeNull && c.flag&cellMissing != 0:
 		return vibejson.RawValue{}, nil
@@ -847,7 +846,7 @@ func tableBatchTextNeed(batches []TableBatch, table string, colIdx int, needRaw 
 		}
 		cells := b.Columns[colIdx]
 		for r := range cells {
-			if err := cancellationCheckpoint(cancel, r); err != nil {
+			if err := cancel.checkpoint(r); err != nil {
 				return 0, err
 			}
 			c := &cells[r]
@@ -888,17 +887,17 @@ func fillTableBatchScalars(dst []scalar, batches []TableBatch, table string, col
 		}
 		cells := b.Columns[colIdx]
 		for r := range cells {
-			if err := cancellationCheckpoint(cancel, off+r); err != nil {
+			if err := cancel.checkpoint(off + r); err != nil {
 				return err
 			}
-			dst[off+r] = cellToScalar(&cells[r], needRaw, text)
+			dst[off+r] = cells[r].toScalar(needRaw, text)
 		}
 		off += b.Rows
 	}
 	return nil
 }
 
-func cellToScalar(cell *Cell, needRaw bool, text *[]byte) scalar {
+func (cell *Cell) toScalar(needRaw bool, text *[]byte) scalar {
 	switch cell.kind {
 	case TypeNull:
 		if cell.flag&cellMissing != 0 {
@@ -1022,7 +1021,7 @@ func (tb *singleTableBatch) fill(e *Exec, src Source, cancel *CancelFlag) error 
 			if b.Table != tb.table || b.Rows == 0 {
 				continue
 			}
-			if err := cancellationCheckpoint(cancel, off); err != nil {
+			if err := cancel.checkpoint(off); err != nil {
 				dst.abortResult()
 				return err
 			}
@@ -1073,7 +1072,7 @@ func (op *relationJoinOperand) loadBatches(src Source, frame *statementFrame, ca
 		rows += b.Rows
 	}
 	spool, charge := &op.spool, int64(0)
-	err := reserveSpoolBytes(frame, resource, &charge, relationSpoolRetainedBytes(rows, op.columns, 0))
+	err := frame.reserveSpoolBytes(resource, &charge, relationSpoolRetainedBytes(rows, op.columns, 0))
 	if err == nil {
 		err = spool.beginGrow(rows, op.columns)
 	}
@@ -1105,7 +1104,7 @@ func (s *relationSpool) borrowCells(
 	dst []spoolCell, cells []Cell, frame *statementFrame, cancel *CancelFlag, resource string, charge *int64,
 ) error {
 	for i := range cells {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return err
 		}
 		cell := &cells[i]

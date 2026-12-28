@@ -11,7 +11,7 @@ import (
 // buffers in dst to achieve 0 B/op, 0 allocs/op on warm decode.
 // All bounds, 32-bit integer safety, and CRC32C checks are fail-closed.
 func DecodeBatchInto(dst *Batch, src []byte) error {
-	return decodeBatchProjected(dst, src, nil, false)
+	return dst.decodeProjected(src, nil, nil, true)
 }
 
 // DecodeBatchProjectedInto decodes only the requested 0-based column indices
@@ -22,119 +22,111 @@ func DecodeBatchInto(dst *Batch, src []byte) error {
 //
 // Warm reuse of dst performs 0 allocations for schemas with <= 64 columns.
 func DecodeBatchProjectedInto(dst *Batch, src []byte, cols []int) error {
-	return decodeBatchProjected(dst, src, cols, false)
+	return dst.decodeProjected(src, cols, nil, true)
 }
 
 // DecodeBatchProjectedTrustedCRCInto is like DecodeBatchProjectedInto for
 // callers whose enclosing storage page (e.g., storeio.PagePrimaryLeaf) has
 // already verified a full-page CRC32C checksum and admitted the stripe.
 func DecodeBatchProjectedTrustedCRCInto(dst *Batch, src []byte, cols []int) error {
-	return decodeBatchProjected(dst, src, cols, true)
+	return dst.decodeProjected(src, cols, nil, false)
 }
 
-func decodeBatchProjected(dst *Batch, src []byte, cols []int, skipCRC bool) error {
+// A nil projection selects every column, an empty projection selects none.
+func projectionSize(cols []int, numCols int) (int, error) {
+	if cols == nil {
+		return numCols, nil
+	}
+	for _, idx := range cols {
+		if idx < 0 || idx >= numCols {
+			return 0, ErrBoundsExceeded
+		}
+	}
+	return len(cols), nil
+}
+
+func (dst *Batch) prepareDecode(rows, cols int) {
+	dst.Rows = rows
+	dst.ClearSel()
+	if cap(dst.Cols) < cols {
+		old := dst.Cols
+		dst.Cols = make([]Column, cols)
+		copy(dst.Cols, old)
+	} else {
+		dst.Cols = dst.Cols[:cols]
+	}
+}
+
+func (col *Column) setStripeMetadata(src []byte, sp *stripeColSpan) {
+	// Compare before copying so a warm schema needs no name allocations.
+	name := src[sp.nameStart:sp.nameEnd]
+	if col.Name != string(name) {
+		col.Name = string(name)
+	}
+	col.Type = sp.colType
+	col.Scale = sp.scale
+}
+
+// decodeProjected shares framing between full and single-row reads. A nil
+// rowIdx selects the whole batch. Only explicit projections need an index.
+func (dst *Batch) decodeProjected(src []byte, cols []int, rowIdx *int, verifyCRC bool) error {
 	if dst == nil {
 		return ErrInvalidBatch
 	}
-	numCols, rows, err := parseStripeHeader(src, false, !skipCRC)
+	numCols, rows, err := parseStripeHeader(src, false, verifyCRC)
 	if err != nil {
 		return err
 	}
-
-	// Fast path: decode all columns in a single pass when cols == nil.
-	if cols == nil {
-		dst.Rows = rows
-		dst.ClearSel()
-		if cap(dst.Cols) >= numCols {
-			dst.Cols = dst.Cols[:numCols]
-		} else {
-			old := dst.Cols
-			dst.Cols = make([]Column, numCols)
-			copy(dst.Cols, old)
+	outRows := rows
+	if rowIdx != nil {
+		if *rowIdx < 0 || *rowIdx >= rows {
+			return ErrInvalidBatch
 		}
-		pos := stripeHeaderSize
-		for i := 0; i < numCols; i++ {
-			sp, nextPos, err := parseStripeColSpan(src, pos)
+		outRows = 1
+	}
+	outCols, err := projectionSize(cols, numCols)
+	if err != nil {
+		return err
+	}
+	var spans []stripeColSpan
+	if cols != nil {
+		var stack [64]stripeColSpan
+		spans = growScratch(stack[:], numCols)
+		if err := parseStripeColSpans(src, numCols, spans); err != nil {
+			return err
+		}
+	}
+
+	dst.prepareDecode(outRows, outCols)
+	pos := stripeHeaderSize
+	for i := range outCols {
+		var sp stripeColSpan
+		if cols == nil {
+			sp, pos, err = parseStripeColSpan(src, pos)
 			if err != nil {
 				dst.Reset()
 				return err
 			}
-			pos = nextPos
-			col := &dst.Cols[i]
-			nameBytes := src[sp.nameStart:sp.nameEnd]
-			// Zero-alloc name comparison when warm-decoding with the same schema.
-			if col.Name != string(nameBytes) {
-				col.Name = string(nameBytes)
-			}
-			col.Type = sp.colType
-			col.Scale = sp.scale
+		} else {
+			sp = spans[cols[i]]
+		}
+		col := &dst.Cols[i]
+		col.setStripeMetadata(src, &sp)
+		payload := src[sp.payloadStart:sp.payloadEnd]
+		if rowIdx == nil {
 			col.Rows = rows
-			if err := decodeColumn(dst, col, sp.enc, sp.colFlags, rows, src[sp.payloadStart:sp.payloadEnd]); err != nil {
-				dst.Reset()
-				return err
-			}
+			err = dst.decodeColumn(col, sp.enc, sp.colFlags, rows, payload)
+		} else {
+			err = dst.decodeColumnRow(col, sp.enc, sp.colFlags, rows, *rowIdx, payload)
 		}
-		if pos != len(src) {
-			dst.Reset()
-			return ErrCorruptStream
-		}
-		return nil
-	}
-
-	// Validate requested column indices before touching dst.
-	for _, idx := range cols {
-		if idx < 0 || idx >= numCols {
-			return ErrBoundsExceeded
-		}
-	}
-
-	// Index column spans on the stack for <= 64 columns (0 heap allocs).
-	var stackSpans [64]stripeColSpan
-	var spans []stripeColSpan
-	if numCols <= len(stackSpans) {
-		spans = stackSpans[:numCols]
-	} else {
-		spans = make([]stripeColSpan, numCols)
-	}
-
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		sp, nextPos, err := parseStripeColSpan(src, pos)
 		if err != nil {
-			return err
-		}
-		spans[i] = sp
-		pos = nextPos
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
-	}
-
-	outCols := len(cols)
-	dst.Rows = rows
-	dst.ClearSel()
-	if cap(dst.Cols) >= outCols {
-		dst.Cols = dst.Cols[:outCols]
-	} else {
-		old := dst.Cols
-		dst.Cols = make([]Column, outCols)
-		copy(dst.Cols, old)
-	}
-
-	for outIdx, srcIdx := range cols {
-		sp := &spans[srcIdx]
-		col := &dst.Cols[outIdx]
-		nameBytes := src[sp.nameStart:sp.nameEnd]
-		if col.Name != string(nameBytes) {
-			col.Name = string(nameBytes)
-		}
-		col.Type = sp.colType
-		col.Scale = sp.scale
-		col.Rows = rows
-		if err := decodeColumn(dst, col, sp.enc, sp.colFlags, rows, src[sp.payloadStart:sp.payloadEnd]); err != nil {
 			dst.Reset()
 			return err
 		}
+	}
+	if cols == nil && pos != len(src) {
+		dst.Reset()
+		return ErrCorruptStream
 	}
 	return nil
 }
@@ -143,94 +135,81 @@ func decodeBatchProjected(dst *Batch, src []byte, cols []int, skipCRC bool) erro
 // requested columns (nil for all) from a standard or wide VCSB stripe into dst.
 // rowCount must be <= MaxBatchRows so dst remains a standard cache-resident Batch.
 func DecodeWideStripeChunkInto(dst *Batch, src []byte, rowStart, rowCount int, cols []int) error {
+	var batch Batch
+	var col Column
+	return dst.decodeWideChunk(src, rowStart, rowCount, cols, &batch, &col)
+}
+
+func (dst *Batch) decodeWideChunk(src []byte, rowStart, rowCount int, cols []int, batch *Batch, full *Column) error {
 	if dst == nil {
 		return ErrInvalidBatch
 	}
 	if rowStart < 0 || rowCount < 0 || rowCount > MaxBatchRows {
 		return ErrBoundsExceeded
 	}
-	numCols, numRows, err := validateStripeHeaderAndCols(src, true)
+	numCols, rows, err := parseStripeHeader(src, true, true)
 	if err != nil {
 		return err
 	}
-	if rowStart+rowCount > numRows {
+	if rowStart > rows || rowCount > rows-rowStart {
 		return ErrBoundsExceeded
 	}
-	if cols == nil {
-		cols = make([]int, numCols)
-		for i := range cols {
-			cols[i] = i
-		}
-	}
-	for _, idx := range cols {
-		if idx < 0 || idx >= numCols {
-			return ErrBoundsExceeded
-		}
-	}
-	if numRows <= MaxBatchRows && rowStart == 0 && rowCount == numRows {
+	if rowStart == 0 && rowCount == rows {
 		return DecodeBatchProjectedTrustedCRCInto(dst, src, cols)
 	}
-
-	var stackSpans [64]stripeColSpan
-	var spans []stripeColSpan
-	if numCols <= len(stackSpans) {
-		spans = stackSpans[:numCols]
-	} else {
-		spans = make([]stripeColSpan, numCols)
+	outCols, err := projectionSize(cols, numCols)
+	if err != nil {
+		return err
 	}
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		sp, nextPos, err := parseStripeColSpan(src, pos)
-		if err != nil {
-			return err
+	var stack [64]stripeColSpan
+	spans := growScratch(stack[:], numCols)
+	if err := parseStripeColSpans(src, numCols, spans); err != nil {
+		return err
+	}
+	dst.prepareDecode(rowCount, outCols)
+	for i := range outCols {
+		idx := i
+		if cols != nil {
+			idx = cols[i]
 		}
-		spans[i] = sp
-		pos = nextPos
-	}
-
-	outCols := len(cols)
-	dst.Rows = rowCount
-	dst.ClearSel()
-	if cap(dst.Cols) >= outCols {
-		dst.Cols = dst.Cols[:outCols]
-	} else {
-		dst.Cols = make([]Column, outCols)
-	}
-	var fullBatch Batch
-	var fullCol Column
-	for outIdx, srcIdx := range cols {
-		sp := &spans[srcIdx]
-		col := &dst.Cols[outIdx]
-		nameBytes := src[sp.nameStart:sp.nameEnd]
-		if col.Name != string(nameBytes) {
-			col.Name = string(nameBytes)
-		}
-		col.Type = sp.colType
-		col.Scale = sp.scale
+		sp := &spans[idx]
+		col := &dst.Cols[i]
+		col.setStripeMetadata(src, sp)
 		col.Reset()
 		if rowCount == 0 {
 			continue
 		}
-		fullCol.Type = sp.colType
-		fullCol.Scale = sp.scale
-		fullCol.Rows = numRows
-		fullCol.Reset()
-		if err := decodeColumn(&fullBatch, &fullCol, sp.enc, sp.colFlags, numRows, src[sp.payloadStart:sp.payloadEnd]); err != nil {
+		full.Reset()
+		full.Type, full.Scale, full.Rows = sp.colType, sp.scale, rows
+		if err := batch.decodeColumn(full, sp.enc, sp.colFlags, rows, src[sp.payloadStart:sp.payloadEnd]); err != nil {
 			dst.Reset()
 			return err
 		}
-		fullCol.Rows = numRows
-		if err := col.copyRange(&fullCol, rowStart, rowStart+rowCount); err != nil {
+		if err := col.copyRange(full, rowStart, rowStart+rowCount); err != nil {
 			dst.Reset()
 			return err
 		}
-		col.Rows = rowCount
-		col.RefreshNullState()
 	}
 	return nil
 }
 
-func decodeColumn(batch *Batch, col *Column, enc Encoding, colFlags uint8, rows int, payload []byte) error {
+func (batch *Batch) decompressColumn(data []byte) ([]byte, error) {
+	if len(data) < 4 {
+		return nil, ErrCorruptStream
+	}
+	rawLen := binary.LittleEndian.Uint32(data[:4])
+	if rawLen == 0 || rawLen > stripeMaxArenaSize {
+		return nil, ErrBoundsExceeded
+	}
+	batch.scratch = growScratch(batch.scratch, int(rawLen))
+	n, err := lz4.UncompressBlock(data[4:], batch.scratch)
+	if err != nil || n != len(batch.scratch) {
+		return nil, ErrCorruptStream
+	}
+	return batch.scratch, nil
+}
+
+func (batch *Batch) decodeColumn(col *Column, enc Encoding, colFlags uint8, rows int, payload []byte) error {
 	col.resizeNulls(rows)
 	col.hasNulls = false
 
@@ -240,13 +219,7 @@ func decodeColumn(batch *Batch, col *Column, enc Encoding, colFlags uint8, rows 
 		case colFlagAllValid:
 			// Nulls already zeroed by resizeNulls.
 		case colFlagAllNull:
-			nw := NullWords(rows)
-			for w := 0; w < nw; w++ {
-				col.Nulls[w] = ^uint64(0)
-			}
-			if rem := rows & 63; rem != 0 {
-				col.Nulls[nw-1] = (uint64(1) << uint(rem)) - 1
-			}
+			fillRowBits(col.Nulls, rows)
 			col.hasNulls = true
 		case 0:
 			nw := NullWords(rows)
@@ -278,7 +251,7 @@ func decodeColumn(batch *Batch, col *Column, enc Encoding, colFlags uint8, rows 
 		if rows > 0 && colFlags != colFlagAllNull {
 			return ErrInvalidEncoding
 		}
-		allocateZeroColumnPayload(col, rows)
+		col.zeroPayload(rows)
 		return nil
 	}
 
@@ -286,51 +259,48 @@ func decodeColumn(batch *Batch, col *Column, enc Encoding, colFlags uint8, rows 
 		if len(data) != 0 {
 			return ErrCorruptStream
 		}
-		allocateZeroColumnPayload(col, 0)
+		col.zeroPayload(0)
 		return nil
 	}
 
 	if enc == EncLZ4 {
-		if len(data) < 4 {
-			return ErrCorruptStream
+		var err error
+		data, err = batch.decompressColumn(data)
+		if err != nil {
+			return err
 		}
-		rawLenU32 := binary.LittleEndian.Uint32(data[:4])
-		if rawLenU32 == 0 || uint64(rawLenU32) > stripeMaxArenaSize {
-			return ErrBoundsExceeded
-		}
-		rawLen := int(rawLenU32)
-		if cap(batch.scratch) < rawLen {
-			batch.scratch = make([]byte, rawLen)
-		} else {
-			batch.scratch = batch.scratch[:rawLen]
-		}
-		n, err := lz4.UncompressBlock(data[4:], batch.scratch)
-		if err != nil || n != rawLen {
-			return ErrCorruptStream
-		}
-		return decodeRawColumn(col, rows, batch.scratch[:n])
+		enc = EncRaw
 	}
 
 	switch col.Type {
 	case TypeInt64, TypeDecimal:
-		return decodeInt64Column(batch, col, enc, rows, data)
+		return batch.decodeInt64Column(col, enc, rows, data)
 	case TypeFloat64:
-		return decodeFloat64Column(batch, col, enc, rows, data)
+		return batch.decodeFloat64Column(col, enc, rows, data)
 	case TypeBool:
-		return decodeBoolColumn(col, enc, rows, data)
+		return col.decodeBool(enc, rows, data)
 	case TypeBytes:
-		return decodeBytesColumn(batch, col, enc, rows, data)
+		return batch.decodeBytesColumn(col, enc, rows, data)
 	case TypeDynamic:
 		if enc != EncRaw {
 			return ErrInvalidEncoding
 		}
-		return decodeRawDynamicColumn(col, rows, data)
+		return col.decodeRawDynamic(rows, data)
 	default:
 		return ErrInvalidColumn
 	}
 }
 
-func allocateZeroColumnPayload(col *Column, rows int) {
+func fillRowBits(words []uint64, rows int) {
+	for i := range words {
+		words[i] = ^uint64(0)
+	}
+	if rem := rows & 63; rem != 0 {
+		words[len(words)-1] = (uint64(1) << uint(rem)) - 1
+	}
+}
+
+func (col *Column) zeroPayload(rows int) {
 	switch col.Type {
 	case TypeInt64, TypeDecimal:
 		col.resizeI64(rows)
@@ -354,24 +324,46 @@ func allocateZeroColumnPayload(col *Column, rows int) {
 	}
 }
 
-func decodeRawColumn(col *Column, rows int, data []byte) error {
-	switch col.Type {
-	case TypeInt64, TypeDecimal:
-		return decodeInt64Column(nil, col, EncRaw, rows, data)
-	case TypeFloat64:
-		return decodeFloat64Column(nil, col, EncRaw, rows, data)
-	case TypeBool:
-		return decodeBoolColumn(col, EncRaw, rows, data)
-	case TypeBytes:
-		return decodeRawBytesColumn(col, rows, data)
-	case TypeDynamic:
-		return decodeRawDynamicColumn(col, rows, data)
-	default:
-		return ErrInvalidColumn
+// Numeric RLE stores a uint16 run length and an eight-byte value per run.
+// Zero runs cannot describe a nonempty column and signal invalid framing.
+func numericRunCount(data []byte, rows int) int {
+	if len(data) < 4 {
+		return 0
 	}
+	runs := binary.LittleEndian.Uint32(data[:4])
+	if runs > uint32(rows) || len(data) != 4+int(runs)*10 {
+		return 0
+	}
+	return int(runs)
 }
 
-func decodeInt64Column(batch *Batch, col *Column, enc Encoding, rows int, data []byte) error {
+// The packed codes follow the dictionary's float64 bit patterns. A zero
+// count signals an invalid dictionary.
+func floatDictionaryLayout(data []byte, rows int) (count, bw, valsEnd int) {
+	if len(data) < 3 {
+		return 0, 0, 0
+	}
+	count = int(binary.LittleEndian.Uint16(data[:2]))
+	bw = int(data[2])
+	valsEnd = 3 + count*8
+	if count == 0 || count > maxScalarDictEntries || count > rows || bw > 8 || len(data) != valsEnd+packedByteLen(rows, bw) {
+		return 0, 0, 0
+	}
+	return count, bw, valsEnd
+}
+
+func floatDeltaWidth(data []byte, rows int) int {
+	if len(data) == 0 {
+		return 0
+	}
+	keep := 8 - int(data[0])
+	if keep < 1 || keep > 7 || len(data) != 1+rows*keep {
+		return 0
+	}
+	return keep
+}
+
+func (batch *Batch) decodeInt64Column(col *Column, enc Encoding, rows int, data []byte) error {
 	col.resizeI64(rows)
 	dst := col.I64
 	switch enc {
@@ -395,18 +387,11 @@ func decodeInt64Column(batch *Batch, col *Column, enc Encoding, rows int, data [
 		return nil
 
 	case EncDict:
-		return decodeDictInt64Column(batch, col, rows, data)
+		return batch.decodeDictInt64Column(col, rows, data)
 
 	case EncRLE:
-		if len(data) < 4 {
-			return ErrCorruptStream
-		}
-		runsU32 := binary.LittleEndian.Uint32(data[:4])
-		if runsU32 == 0 || runsU32 > uint32(rows) {
-			return ErrCorruptStream
-		}
-		runs := int(runsU32)
-		if len(data) != 4+runs*10 {
+		runs := numericRunCount(data, rows)
+		if runs == 0 {
 			return ErrCorruptStream
 		}
 		row := 0
@@ -462,14 +447,14 @@ func decodeInt64Column(batch *Batch, col *Column, enc Encoding, rows int, data [
 		}
 
 	case EncDoD:
-		return decodeDoDColumn(col, rows, data)
+		return col.decodeDoD(rows, data)
 
 	default:
 		return ErrInvalidEncoding
 	}
 }
 
-func decodeFloat64Column(batch *Batch, col *Column, enc Encoding, rows int, data []byte) error {
+func (batch *Batch) decodeFloat64Column(col *Column, enc Encoding, rows int, data []byte) error {
 	col.resizeF64(rows)
 	dst := col.F64
 	switch enc {
@@ -493,17 +478,8 @@ func decodeFloat64Column(batch *Batch, col *Column, enc Encoding, rows int, data
 		return nil
 
 	case EncDict:
-		if len(data) < 3 {
-			return ErrCorruptStream
-		}
-		dictCount := int(binary.LittleEndian.Uint16(data[0:2]))
-		bw := int(data[2])
-		if dictCount == 0 || dictCount > maxScalarDictEntries || dictCount > rows || bw > 8 {
-			return ErrCorruptStream
-		}
-		valsEnd := 3 + dictCount*8
-		packedLen := packedByteLen(rows, bw)
-		if len(data) != valsEnd+packedLen {
+		dictCount, bw, valsEnd := floatDictionaryLayout(data, rows)
+		if dictCount == 0 {
 			return ErrCorruptStream
 		}
 		var dictVals [maxScalarDictEntries]float64
@@ -532,15 +508,8 @@ func decodeFloat64Column(batch *Batch, col *Column, enc Encoding, rows int, data
 		return nil
 
 	case EncDeltaFOR:
-		if len(data) < 1 {
-			return ErrCorruptStream
-		}
-		tzBytes := int(data[0])
-		if tzBytes < 1 || tzBytes > 7 {
-			return ErrCorruptStream
-		}
-		keep := 8 - tzBytes
-		if len(data) != 1+rows*keep {
+		keep := floatDeltaWidth(data, rows)
+		if keep == 0 {
 			return ErrCorruptStream
 		}
 		p := data[1:]
@@ -552,7 +521,7 @@ func decodeFloat64Column(batch *Batch, col *Column, enc Encoding, rows int, data
 			}
 			return nil
 		}
-		shift := uint(tzBytes * 8)
+		shift := uint((8 - keep) * 8)
 		pos := 0
 		for i := 0; i < rows; i++ {
 			var u uint64
@@ -565,15 +534,8 @@ func decodeFloat64Column(batch *Batch, col *Column, enc Encoding, rows int, data
 		return nil
 
 	case EncRLE:
-		if len(data) < 4 {
-			return ErrCorruptStream
-		}
-		runsU32 := binary.LittleEndian.Uint32(data[:4])
-		if runsU32 == 0 || runsU32 > uint32(rows) {
-			return ErrCorruptStream
-		}
-		runs := int(runsU32)
-		if len(data) != 4+runs*10 {
+		runs := numericRunCount(data, rows)
+		if runs == 0 {
 			return ErrCorruptStream
 		}
 		row := 0
@@ -596,14 +558,14 @@ func decodeFloat64Column(batch *Batch, col *Column, enc Encoding, rows int, data
 		return nil
 
 	case EncALP:
-		return decodeALPColumn(batch, col, rows, data)
+		return batch.decodeALPColumn(col, rows, data)
 
 	default:
 		return ErrInvalidEncoding
 	}
 }
 
-func decodeBoolColumn(col *Column, enc Encoding, rows int, data []byte) error {
+func (col *Column) decodeBool(enc Encoding, rows int, data []byte) error {
 	col.resizeBools(rows)
 	nw := NullWords(rows)
 	switch enc {
@@ -628,12 +590,7 @@ func decodeBoolColumn(col *Column, enc Encoding, rows int, data []byte) error {
 			return ErrCorruptStream
 		}
 		if data[0] == 1 {
-			for w := 0; w < nw; w++ {
-				col.Bools[w] = ^uint64(0)
-			}
-			if rem := rows & 63; rem != 0 {
-				col.Bools[nw-1] = (uint64(1) << uint(rem)) - 1
-			}
+			fillRowBits(col.Bools, rows)
 		}
 		return nil
 
@@ -689,12 +646,10 @@ func decodeBoolColumn(col *Column, enc Encoding, rows int, data []byte) error {
 	}
 }
 
-func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data []byte) error {
+func (batch *Batch) decodeBytesColumn(col *Column, enc Encoding, rows int, data []byte) error {
 	switch enc {
 	case EncRaw:
-		col.DictRefs = col.DictRefs[:0]
-		col.DictCodes = col.DictCodes[:0]
-		return decodeRawBytesColumn(col, rows, data)
+		return col.decodeRawBytes(rows, data)
 
 	case EncConst:
 		if len(data) < 4 {
@@ -799,20 +754,20 @@ func decodeBytesColumn(batch *Batch, col *Column, enc Encoding, rows int, data [
 		return nil
 
 	case EncDict:
-		return decodeDictBytesColumn(batch, col, rows, data)
+		return batch.decodeDictBytesColumn(col, rows, data)
 
 	case EncFSST:
-		return decodeFSSTColumn(col, rows, data)
+		return col.decodeFSST(rows, data)
 
 	case EncTemplate:
-		return decodeTemplateColumn(batch, col, rows, data)
+		return batch.decodeTemplateColumn(col, rows, data)
 
 	default:
 		return ErrInvalidEncoding
 	}
 }
 
-func decodeRawBytesColumn(col *Column, rows int, data []byte) error {
+func (col *Column) decodeRawBytes(rows int, data []byte) error {
 	col.DictRefs = col.DictRefs[:0]
 	col.DictCodes = col.DictCodes[:0]
 	if len(data) < 4 {
@@ -848,7 +803,7 @@ func decodeRawBytesColumn(col *Column, rows int, data []byte) error {
 	return nil
 }
 
-func decodeRawDynamicColumn(col *Column, rows int, data []byte) error {
+func (col *Column) decodeRawDynamic(rows int, data []byte) error {
 	if len(data) < 4 {
 		return ErrCorruptStream
 	}

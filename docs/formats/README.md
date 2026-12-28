@@ -20,11 +20,11 @@ checksums.
 | Chapter | Specification | Scope |
 | --- | --- | --- |
 | Overview | [Format and protocol architecture](ARCHITECTURE.md) | Live layering at `8536349d4`, real magic overlaps/collisions, invariants, and realistic consolidation plan |
-| Chapter 1 | [Storage leaves and sidecar bundle](storage-leaves.md) | `ALP1`, `BWV1`, `VS`, `VTD1`/`VFC1`, `VCD1`/`VFD1`, `VRS1`/`VRT1`/`TVR1`, `VCSW`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VCS1`), `VSK1`/`VTT1`/`WSK1`, `VRA1`, `PAX1`, and `internal/codec` |
+| Chapter 1 | [Storage leaves and sidecar bundle](storage-leaves.md) | `ALP1`, `BWV1`, `VS`, `VTD1`/`VFC1`, `VCD1`/`VFD1`, `VRS1`/`VRT1`/`TVR1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VCS1`), `VSK1`/`VTT1`/`WSK1`, `VRA1`, `PAX1`, and `internal/codec` |
 | Chapter 2 | [WAL and durability](wal-and-durability.md) | `VJOURNAL`, `VRED`, `VJW1` front-coded LZ4 journal batches, `MVB1`, and crash/torn-tail recovery framing |
-| Chapter 3 | [Indexes](indexes.md) | `VLI2`, `LCI1`, `EF01`, `BFF1`, `TRG1`, `VZM2`, `VVR1`, `IVR1`/`IRX1`/`RBTQ`/`RBQX`, `PGB1`/`BP1S`, `HLL1`/`DDS1`, `VGRAPH01`, `BFS1`, `VRNG0001`, `VTRGM001`, `VSPV0001`/`VSPV002`, `VCOLB001`/`VCOLB002`, `VHNSW001`/`VHNSW002`, and in-memory `VART` |
-| Chapter 4 | [Wire protocols](wire-protocols.md) | PostgreSQL v3 framing, `VDB1` binary wire, `VWF1`, `CWPT`, `CSBA`, `CSB2`, and `CSW1` |
-| Chapter 5 | [Distributed exchange, replicated state, and Raft transport](distributed-and-replication.md) | `CSB2`/`CSD1`/`CSW1`/`CWPT`/`CSBA`/`UCT1`/`XCB2`/`VZT1`/`DBLM1`/`EJI1`/`PJA1`, `VDBCMD`/`VDBCMP`/`RMB1`/`VCR1`/`JID1`/`JID2`/`JCP1`/`VRL1`/`VDBRSM`/`VDBSNAP`/`VDS1`/`VDSQ`, `VTC1`..`VTRC`, row-lock wire, `VDRF`, peer TLS, `VDBGATE`, `VBENROL`, `VBSNAP`/`BKI1`, `VBSPREQ` |
+| Chapter 3 | [Indexes](indexes.md) | `VLI2`, `LCI1`, `EF01`, `BFF1`, `TRG1`, `VVR1`, `IVR1`/`IRX1`/`RBTQ`/`RBQX`, `PGB1`/`BP1S`, `HLL1`/`DDS1`, `VGRAPH01`, `BFS1`, `VRNG0001`, `VTRGM001`, `VSPV0001`/`VSPV002`, `VCOLB001`/`VCOLB002`, `VHNSW001`/`VHNSW002`, and in-memory `VART` |
+| Chapter 4 | [Wire protocols](wire-protocols.md) | PostgreSQL v3 framing, `VDB1` binary wire, `CWPT`, `CSBA`, `CSB2`, and `CSW1` |
+| Chapter 5 | [Distributed exchange, replicated state, and Raft transport](distributed-and-replication.md) | `CSB2`/`CSD1`/`CSW1`/`CWPT`/`CSBA`/`UCT1`/`XCB2`/`VZT1`/`DBLM1`/`EJI1`/`PJA1`, `VDBCMD`/`VDBCMP`/`RMB1`/`VCR1`/`JID1`/`JID2`/`JCP1`/`VRL1`/`VDBRSM`/`VDBSNAP`, `VTC1`..`VTRC`, row-lock wire, `VDRF`, peer TLS, `VDBGATE`, `VBENROL`, `VBSNAP`/`BKI1`, `VBSPREQ` |
 
 ## Conventions
 
@@ -77,7 +77,6 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `VXP1` | `0x31505856` | Primary exact leaf pack | LE; CRC32C validated | Live | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) |
 | `VJTL` | `0x4c544a56` | Exact-term index leaf | LE; enclosing `SJPAGE00` | Live | [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go) |
 | `VJDS` | `0x53444a56` | Dense single-row exact-term leaf | LE; enclosing `SJPAGE00` | Live | [`internal/storeio/index_term_dense.go`](../../internal/storeio/index_term_dense.go) |
-| `VCSW` | `0x57534356` | Copy-on-write column-swap chunk | LE; trailing 4 B CRC32C | Live | [`internal/storeio/column_swap_update.go`](../../internal/storeio/column_swap_update.go) |
 | `VSB1` | `0x31425356` | Snapshot-pinned sidecar bundle | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) |
 | `TBI1` | `0x31494254` | Snapshot-pinned table `BSI1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_bsi.go`](../../store/durable/store_file_bsi.go) |
 | `TDI1` | `0x31494454` | Snapshot-pinned table `VBD1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_bsi_dict.go`](../../store/durable/store_file_bsi_dict.go) |
@@ -137,7 +136,6 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `BSI1` | `0x31495342` | Bit-sliced index over `VRP1` slices | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go) |
 | `VBD1` | `0x31444256` | Order-preserving string dictionary `BSI1` | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go) |
 | `VZM1` | `0x314d5a56` | Column-major extent zonemap table | LE; CRC32C validated | Live | [`internal/storeio/zonemap_table.go`](../../internal/storeio/zonemap_table.go) |
-| `VZM2` | `0x324d5a56` | 2D/3D Morton/Hilbert zone-map pruner | LE; header CRC32C | Live | [`internal/storeio/vzm2_zorder_cluster.go`](../../internal/storeio/vzm2_zorder_cluster.go) |
 | `VVR1` | `0x31525656` | Flat Vamana + RaBitQ-ex vector graph | LE; header CRC32C | Live | [`internal/hnsw/vamana_rabitq_flat.go`](../../internal/hnsw/vamana_rabitq_flat.go) |
 | `PGB1` | `0x31424750` | BP128 inverted BM25 full-text index | LE; header CRC32C | Live | [`internal/pgfts/bm25_bp128.go`](../../internal/pgfts/bm25_bp128.go) |
 | `BP1S` | `0x53315042` | Snapshot-pinned durable `PGB1` sidecar | LE; header CRC32C | Live | [`store/durable/store_file_fts_bp128.go`](../../store/durable/store_file_fts_bp128.go) |
@@ -169,7 +167,6 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `DBLM1` | `44 42 4c 4d 31` | Standalone predicate-transfer Bloom filter | LE; header CRC32C over hdr+payload | Live | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) |
 | `EJI1` | `0x31494a45` | Portable verified `exprjit` IR wire frame | LE; trailing 4 B CRC32C | Live | [`internal/exprjit/ir_wire.go`](../../internal/exprjit/ir_wire.go) |
 | `PJA1` | `0x31414a50` | Shard `exprjit` partial aggregate frame | LE; trailing 4 B CRC32C | Live | [`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go) |
-| `VWF1` | `0x31465756` | Unified columnar wire frame | LE; CRC32C validated | Live | [`internal/wire/frame.go`](../../internal/wire/frame.go) |
 | `VDB1\x00\x01\x00\x00` | `56 44 42 31 00 01 00 00` | Native binary client wire protocol | Protocol-specific | Live | [`pgwire/binary_wire.go`](../../pgwire/binary_wire.go) |
 | `VDBCMD\x00\x00` | `56 44 42 43 4d 44 00 00` | Outer deterministic replication command | LE; 8 B `CRC32C \|\| ^CRC32C` | Live | [`internal/replication/command.go`](../../internal/replication/command.go) |
 | `VDBCMP\x00\x00` | `56 44 42 43 4d 50 00 00` | Retained command completion envelope | LE; 8 B `CRC32C \|\| ^CRC32C` | Live | [`internal/replication/completion.go`](../../internal/replication/completion.go) |
@@ -180,8 +177,6 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `VDBRSM\x00\x00` | `56 44 42 52 53 4d 00 00` | Replicated state header | LE; trailing 32 B domain SHA-256 | Live | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go) |
 | `VDBTCTL\x00` .. `VDBTREL\x00` | ASCII 8 B | Hidden transaction state records | LE; trailing 32 B domain SHA-256 | Live | [`internal/replicatedstate/transaction_codec.go`](../../internal/replicatedstate/transaction_codec.go) |
 | `VDBSNAP\x00` / `VDBSCHK\x00` / `VDBSREL\x00` / `VDBSEND\x00` | ASCII 8 B | Snapshot artifact stream (`UCT1`/LZ4 chunks) | LE; domain SHA-256 | Live | [`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) |
-| `VDS1` | `0x31534456` | Merkle leaf delta snapshot stream frame | LE; trailing 4 B CRC32C + 128-bit fingerprint | Live | [`replication/delta_snapshot_stream.go`](../../replication/delta_snapshot_stream.go) |
-| `VDSQ` | `0x51534456` | Deterministic cross-shard batch envelope | LE; trailing 4 B CRC32C | Live | [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) |
 | `VTC1` / `VTP1` | `0x31435456` / `0x31505456` | Inline txn coordinator and target records | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go) |
 | `VTD1` | `0x31445456` | Interactive MVCC decision record (see [disambiguation](#context-disambiguation)) | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go) |
 | `VTI1` / `VTCI` | `0x31495456` / `0x49435456` | Interactive MVCC intent and coordinator lease | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go), [`interactive_record.go`](../../internal/distributedtxn/interactive_record.go) |
@@ -239,8 +234,5 @@ longer exist anywhere in non-test Go code on `origin/main` (`8536349d4`):
 `HVQ1`, `IVH1`, `VWS1`, `GCR1`, `DLOC`, `DRUN`, `CPC1`, `SLM1`, `SLA1`,
 `CWL1`, `WEL1`, `MBS1`, `IPM1`, `VDR1` (and `replication/delta_catchup.go`),
 plus retired `VPK1`, `VPTD`, `VPT2`, `VPC2` cascade framing, `PAR1` Parquet
-interchange, `VBPW`, `VZW1`, `latemat_direct`, and `uct1_frame`.
-
-Note: `VDS1` and `VDSQ` remain **live** in
-[`replication/delta_snapshot_stream.go`](../../replication/delta_snapshot_stream.go)
-and [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go).
+interchange, `VBPW`, `VZW1`, `latemat_direct`, `uct1_frame`, `VWF1`, `VDS1`,
+and `VDSQ`.

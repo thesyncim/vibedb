@@ -89,7 +89,7 @@ func (d *database) storagePathInUseLocked(path string) bool {
 			d.replicatedCapturePath(d.catalog.ReplicatedChildApply) == path) {
 		return true
 	}
-	for _, meta := range d.catalog.Tables {
+	for _, meta := range d.catalog.Tables.all {
 		if d.tablePathForMeta(meta) == path {
 			return true
 		}
@@ -121,7 +121,7 @@ func (d *database) recoverOrphanedTableStorage(protected *protectedStoragePaths)
 		path, name := entry.path, entry.name
 		base := filepath.Base(path)
 		protectedNames.AddString(base)
-		meta := d.catalog.Tables[name]
+		meta := d.catalog.Tables.get(name)
 		protectJournal := meta != nil && meta.Materialized
 		if apply := d.catalog.ReplicatedApply; apply != nil &&
 			(d.replicatedApplyPath(apply) == path || d.replicatedCapturePath(apply) == path) {
@@ -208,7 +208,7 @@ func storageIdentityValid(identity string) bool {
 	return identity != "" && validateStorageIdentity(identity) == nil
 }
 
-func cloneTableMeta(source *tableMeta) *tableMeta {
+func (source *tableMeta) clone() *tableMeta {
 	clone := tableMeta{
 		PrimaryKey:                 source.PrimaryKey,
 		Storage:                    source.Storage,
@@ -255,20 +255,20 @@ func cloneTableMeta(source *tableMeta) *tableMeta {
 	}
 	if source.MaterializedView != nil {
 		mv := *source.MaterializedView
-		mv.Columns = cloneStrings(source.MaterializedView.Columns)
-		mv.Outputs = cloneStrings(source.MaterializedView.Outputs)
+		mv.Columns = cloneStringSlice(source.MaterializedView.Columns)
+		mv.Outputs = cloneStringSlice(source.MaterializedView.Outputs)
 		clone.MaterializedView = &mv
 	}
 	if source.Stats != nil {
-		clone.Stats = cloneTableStats(source.Stats)
+		clone.Stats = source.Stats.clone()
 	}
 	if source.Partitioning != nil {
-		clone.Partitioning = clonePartitionMeta(source.Partitioning)
+		clone.Partitioning = source.Partitioning.clone()
 	}
 	return &clone
 }
 
-func cloneTableStats(source *TableStats) *TableStats {
+func (source *TableStats) clone() *TableStats {
 	if source == nil {
 		return nil
 	}
@@ -295,7 +295,7 @@ func (d *database) truncateTableStorageLockedContext(
 	ctx context.Context,
 	name string,
 ) error {
-	t, ok := d.tables[name]
+	t, ok := d.tables.find(name)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
@@ -310,8 +310,8 @@ func (d *database) truncateTableStorageLockedContext(
 	); err != nil {
 		return err
 	}
-	d.hnswOnTruncateTableLocked(name, d.tables[name])
-	d.sidecarsOnTruncateTableLocked(name, d.tables[name])
+	d.hnswOnTruncateTableLocked(name, d.tables.get(name))
+	d.sidecarsOnTruncateTableLocked(name, d.tables.get(name))
 	return nil
 }
 
@@ -346,7 +346,7 @@ func (d *database) truncateTablesLockedContext(
 		if i < len(stmt.Positions) {
 			pos = stmt.Positions[i]
 		}
-		if _, isView := d.catalog.Views[name]; isView {
+		if _, isView := d.catalog.Views.find(name); isView {
 			return &wrongObjectTypeError{
 				operation: "TRUNCATE",
 				name:      name,
@@ -356,10 +356,10 @@ func (d *database) truncateTablesLockedContext(
 				pos:       pos,
 			}
 		}
-		if _, isGraph := d.catalog.PropertyGraphs[name]; isGraph {
+		if _, isGraph := d.catalog.PropertyGraphs.find(name); isGraph {
 			return wrongPropertyGraphObjectType("TRUNCATE", name, pos)
 		}
-		t, ok := d.tables[name]
+		t, ok := d.tables.find(name)
 		if !ok {
 			return fmt.Errorf("%w: %q", ErrTableNotFound, name)
 		}
@@ -418,7 +418,7 @@ func (d *database) truncateTablesLockedContext(
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		t, ok := d.tables[name]
+		t, ok := d.tables.find(name)
 		if !ok {
 			return fmt.Errorf("%w: %q", ErrTableNotFound, name)
 		}
@@ -427,8 +427,8 @@ func (d *database) truncateTablesLockedContext(
 		); err != nil {
 			return err
 		}
-		d.hnswOnTruncateTableLocked(name, d.tables[name])
-		d.sidecarsOnTruncateTableLocked(name, d.tables[name])
+		d.hnswOnTruncateTableLocked(name, d.tables.get(name))
+		d.sidecarsOnTruncateTableLocked(name, d.tables.get(name))
 	}
 
 	if stmt.RestartIdentity {
@@ -462,7 +462,7 @@ func (d *database) dropIndexStorageLockedContext(
 	tableName string,
 	indexName string,
 ) error {
-	t, ok := d.tables[tableName]
+	t, ok := d.tables.find(tableName)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, tableName)
 	}
@@ -481,10 +481,10 @@ func (d *database) dropIndexStorageLockedContext(
 		return fmt.Errorf("%w: %q", ErrIndexNotFound, indexName)
 	}
 	if dropped.Unique && dropped.Method == "" {
-		prospective := cloneTableMeta(t.meta)
+		prospective := t.meta.clone()
 		prospective.Indexes = indexes
 		for _, ref := range d.referencingForeignKeysLocked(tableName) {
-			if _, _, _, stillBacked := matchUniqueBacking(prospective, ref.fk.RefColumns); !stillBacked {
+			if _, _, _, stillBacked := prospective.matchUniqueBacking(ref.fk.RefColumns); !stillBacked {
 				return fmt.Errorf(
 					"%w: cannot drop index %q on table %q because foreign key constraint %q on table %q depends on it",
 					ErrDependentObjects, indexName, tableName, ref.fk.Name, ref.childTable,
@@ -520,7 +520,7 @@ func (d *database) dropIndexInPlaceLocked(
 	}
 	t.schemaRev = d.nextTableSchemaRevLocked()
 	d.advanceLayoutEpochLocked()
-	if _, syncErr := syncTableIndexMeta(t); err != nil || syncErr != nil {
+	if _, syncErr := t.syncIndexMeta(); err != nil || syncErr != nil {
 		d.catalogWritePending = true
 		if err != nil {
 			return err
@@ -547,7 +547,7 @@ func (d *database) resolveDropIndexLocked(
 		return "", false, errors.New("vibedb: DROP INDEX has no parsed definition")
 	}
 	if drop.HasTable {
-		t, exists := d.tables[drop.Table]
+		t, exists := d.tables.find(drop.Table)
 		if !exists {
 			if drop.IfExists {
 				return "", false, nil
@@ -565,7 +565,7 @@ func (d *database) resolveDropIndexLocked(
 		return "", false, fmt.Errorf("%w: %q on table %q",
 			ErrIndexNotFound, drop.Name, drop.Table)
 	}
-	for name, t := range d.tables {
+	for name, t := range d.tables.all {
 		for i := range t.meta.Indexes {
 			if t.meta.Indexes[i].Name != drop.Name {
 				continue
@@ -610,7 +610,7 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	if err := d.settleCatalogLocked(); err != nil {
 		return err
 	}
-	old, ok := d.tables[name]
+	old, ok := d.tables.find(name)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
@@ -630,11 +630,11 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	if err != nil {
 		return err
 	}
-	meta := cloneTableMeta(old.meta)
+	meta := old.meta.clone()
 	meta.Storage = identity
 	meta.Indexes = cloneIndexMeta(indexes)
 	meta.Schema = schemaMetaFrom(schema)
-	preserveSchemaFieldMetadata(meta.Schema, old.meta.Schema)
+	meta.Schema.preserveFieldMetadata(old.meta.Schema)
 	if mutateMeta != nil && meta.Schema != nil {
 		mutateMeta(meta)
 	}
@@ -646,13 +646,13 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	if err := candidate.initColumnarLayout(); err != nil {
 		return fmt.Errorf("vibedb: replacement table %q: %w", name, err)
 	}
-	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
+	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
 		return fmt.Errorf("vibedb: replacement table %q: %w", name, err)
 	}
 	if old.collection != nil {
 		if err := d.buildReplacementStorageWithGeneratedLocked(
 			ctx, name, old, candidate, copyDocuments,
-			typedAssignmentChanged(old.meta, candidate.meta), transform,
+			old.meta.typedAssignmentChangesTo(candidate.meta), transform,
 		); err != nil {
 			return err
 		}
@@ -713,12 +713,12 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 		adoptedCandidate = true
 	}
 
-	oldMeta := d.catalog.Tables[name]
+	oldMeta := d.catalog.Tables.get(name)
 	oldPath := d.tablePathForMeta(oldMeta)
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
-	d.catalog.Tables[name] = meta
-	d.tables[name] = candidate
+	d.catalog.Tables.set(name, meta)
+	d.tables.set(name, candidate)
 	if retire {
 		d.retired = append(d.retired, retiredTable{
 			name: name, path: oldPath,
@@ -728,8 +728,8 @@ func (d *database) replaceTableStorageWithGeneratedLockedContext(
 	}
 	published, persistErr := d.persistCatalogLocked()
 	if persistErr != nil && !published {
-		d.catalog.Tables[name] = oldMeta
-		d.tables[name] = old
+		d.catalog.Tables.set(name, oldMeta)
+		d.tables.set(name, old)
 		d.retired = d.retired[:retiredBefore]
 		d.catalogWritePending = previousPending
 		var candidateDetachErr error
@@ -828,7 +828,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 		return err
 	}
 	tmpPath := file.Name()
-	collection, err := durable.Create(file, durableOptions(candidate))
+	collection, err := durable.Create(file, candidate.durableOptions())
 	if err == nil && copyDocuments {
 		var snapshot *durable.Snapshot
 		snapshot, err = old.collection.Snapshot()
@@ -840,7 +840,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 					return nil
 				}
 				if candidate.isColumnar() {
-					if putErr := putColumnarSeeds(candidate, collection, batch); putErr != nil {
+					if putErr := candidate.putColumnarSeeds(collection, batch); putErr != nil {
 						return putErr
 					}
 				} else if updateErr := collection.Update(func(write *durable.WriteBatch) error {
@@ -862,7 +862,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 				batchBytes = 0
 				return nil
 			}
-			err = rangeTableSnapshotRaw(old, snapshot, collection.MaxKeyBytes(), func(key, document []byte) error {
+			err = old.rangeSnapshotRaw(snapshot, collection.MaxKeyBytes(), func(key, document []byte) error {
 				if checkpointErr := contextCheckpoint(ctx); checkpointErr != nil {
 					return checkpointErr
 				}
@@ -921,7 +921,7 @@ func (d *database) buildReplacementStorageWithGeneratedLocked(
 		))
 	}
 	file, collection, err = d.publishTableStorageLocked(
-		tmpPath, path, file, collection, durableOptions(candidate),
+		tmpPath, path, file, collection, candidate.durableOptions(),
 	)
 	if err != nil {
 		return fmt.Errorf("vibedb: publish replacement SQL storage: %w", err)

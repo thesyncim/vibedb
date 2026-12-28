@@ -51,7 +51,7 @@ func (p *tablePartitionMeta) isChild() bool {
 	return p != nil && p.Parent != ""
 }
 
-func clonePartitionMeta(src *tablePartitionMeta) *tablePartitionMeta {
+func (src *tablePartitionMeta) clone() *tablePartitionMeta {
 	if src == nil {
 		return nil
 	}
@@ -360,7 +360,7 @@ func findRangePartitionForKey(children []childPartitionMeta, keyNum int64, keySt
 	return "", false
 }
 
-func findPartitionForKey(p *tablePartitionMeta, keyNum int64, keyStr string, isNum bool) (child string, isDefault bool, found bool) {
+func (p *tablePartitionMeta) findForKey(keyNum int64, keyStr string, isNum bool) (child string, isDefault bool, found bool) {
 	if name, ok := findRangePartitionForKey(p.Children, keyNum, keyStr, isNum); ok {
 		return name, false, true
 	}

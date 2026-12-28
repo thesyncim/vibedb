@@ -656,7 +656,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 	bs, bsSlot := acquireExactRangeBitset()
 	useBitset := true
 	releaseBS := func() {
-		releaseExactRangeBitset(bs, bsSlot)
+		bs.releaseRangeBitset(bsSlot)
 	}
 
 	flushBitset := func() {
@@ -919,10 +919,8 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
 					break
 				}
-				if primaryExactResidentHasTerm(
-					resident, s.collection.storeID, key,
-				) ||
-					!primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
+				if resident.hasTerm(s.collection.storeID, key) ||
+					!epoch.entryVisible(entry, s.state.root.Generation) {
 					continue
 				}
 				bounded, err := appendTerm(key)
@@ -1055,15 +1053,14 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 	return append(dst, acc...), true, nil
 }
 
-func primaryExactResidentHasTerm(
-	resident *primaryExactResident,
+func (r *primaryExactResident) hasTerm(
 	storeID [16]byte,
 	key []byte,
 ) bool {
-	if resident == nil || len(resident.leaves) == 0 {
+	if r == nil || len(r.leaves) == 0 {
 		return false
 	}
-	at := primaryExactLeafAt(resident.leaves, key, 0)
+	at := primaryExactLeafAt(r.leaves, key, 0)
 	if at < 0 {
 		at = 0
 	}
@@ -1071,8 +1068,8 @@ func primaryExactResidentHasTerm(
 		Canonical: key,
 		RouteHash: storeio.IndexTermRouteHash(storeID, key),
 	}
-	for ; at < len(resident.leaves); at++ {
-		leaf := &resident.leaves[at]
+	for ; at < len(r.leaves); at++ {
+		leaf := &r.leaves[at]
 		if bytes.Compare(leaf.firstKey, key) > 0 {
 			break
 		}

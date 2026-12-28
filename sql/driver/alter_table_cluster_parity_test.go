@@ -524,7 +524,7 @@ func testReplicatedApplyKeyForTable(t *testing.T, database *Database, tableName 
 	core := database.connector.db
 	core.mu.RLock()
 	defer core.mu.RUnlock()
-	table := core.tables[tableName]
+	table := core.tables.get(tableName)
 	if table == nil {
 		t.Fatalf("table %q not found in database", tableName)
 	}

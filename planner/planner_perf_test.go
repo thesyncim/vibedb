@@ -317,14 +317,14 @@ func TestEndToEndCascadesMemoWithDistributedPlanModel(t *testing.T) {
 	join.DeriveProperties()
 	memo := NewMemo(Limits{})
 	cat := NewRelMemoCatalog()
-	rootGroup, err := LowerToMemo(join, memo, cat)
+	rootGroup, err := join.LowerToMemo(memo, cat)
 	if err != nil {
 		t.Fatal(err)
 	}
 	model := NewDistributedPlanModel(cat, DefaultCostConfig())
 	opt := &Optimizer{
 		Memo:      memo,
-		Rules:     StandardCascadesRules(cat),
+		Rules:     cat.StandardCascadesRules(),
 		Model:     model,
 		Objective: DefaultObjective(),
 	}
@@ -339,12 +339,12 @@ func TestEndToEndCascadesMemoWithDistributedPlanModel(t *testing.T) {
 	// Because dim_nation is tiny (25 rows) and fact_orders is huge (100k rows)
 	// partitioned on a different key, Cascades must pick BroadcastJoin (with
 	// OpBroadcast enforcer on dim_nation) rather than shuffling 100k rows!
-	if !planContainsOp(plan, OpBroadcastJoin) || !planContainsOp(plan, OpBroadcast) {
+	if !plan.containsOp(OpBroadcastJoin) || !plan.containsOp(OpBroadcast) {
 		t.Fatalf("expected BroadcastJoin + Broadcast enforcer, got:\n%s", plan)
 	}
 }
 
-func planContainsOp(p *Plan, op Operator) bool {
+func (p *Plan) containsOp(op Operator) bool {
 	if p == nil {
 		return false
 	}
@@ -352,7 +352,7 @@ func planContainsOp(p *Plan, op Operator) bool {
 		return true
 	}
 	for _, c := range p.Children {
-		if planContainsOp(c, op) {
+		if c.containsOp(op) {
 			return true
 		}
 	}

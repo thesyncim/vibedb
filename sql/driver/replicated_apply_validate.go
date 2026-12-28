@@ -156,7 +156,7 @@ type replicatedSQLPlacementValidator struct {
 
 func (v *replicatedSQLMutationValidator) ValidateTableSchema(schema *store.Schema) bool {
 	return v.schema != nil && schema != nil &&
-		replicatedSchemaDigest(schemaMetaFrom(v.schema)) == replicatedSchemaDigest(schemaMetaFrom(schema))
+		schemaMetaFrom(v.schema).replicatedDigest() == schemaMetaFrom(schema).replicatedDigest()
 }
 
 func newReplicatedSQLMutationValidator(
@@ -261,7 +261,7 @@ func (v *replicatedSQLMutationValidator) validateRowChecksDetailedLocked(value [
 		return replicatedstate.MutationValidationAccept
 	}
 	first := 0
-	if hasTriggerActions(v.meta) {
+	if v.meta.hasTriggerActions() {
 		first = len(v.meta.Triggers)
 	}
 	env := replayEnv(times)

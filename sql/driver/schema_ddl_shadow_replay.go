@@ -84,9 +84,9 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 			return nil, ErrReplicatedSchemaDDLConflict
 		}
 		relation := catalog.ReplicatedShardStore.Relations[id-1]
-		meta := catalog.Tables[relation.Table]
+		meta := catalog.Tables.get(relation.Table)
 		candidate := &table{meta: meta}
-		candidate.schema, err = compileSchemaMeta(meta.Schema)
+		candidate.schema, err = meta.Schema.compile()
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +98,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 			return nil, err
 		}
 		files = append(files, file)
-		c, err := durable.Open(file, durableOptions(candidate))
+		c, err := durable.Open(file, candidate.durableOptions())
 		if err != nil {
 			return nil, err
 		}
@@ -160,8 +160,8 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 			if alt.Column.Path != nil {
 				colPtr := string(alt.Column.Path.AppendPointer(nil))
 				colName := strings.TrimPrefix(colPtr, "/")
-				srcMeta := sourceCatalog.Tables[sourceCatalog.ReplicatedShardStore.UserTable]
-				dstMeta := catalog.Tables[catalog.ReplicatedShardStore.UserTable]
+				srcMeta := sourceCatalog.Tables.get(sourceCatalog.ReplicatedShardStore.UserTable)
+				dstMeta := catalog.Tables.get(catalog.ReplicatedShardStore.UserTable)
 				if srcMeta != nil && srcMeta.Schema != nil && dstMeta != nil && dstMeta.Schema != nil {
 					var oldSQLType sqlast.JSONType
 					var required bool
@@ -184,11 +184,11 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 				}
 			}
 		case sqlast.AlterExpirePartitions:
-			srcMeta := sourceCatalog.Tables[sourceCatalog.ReplicatedShardStore.UserTable]
+			srcMeta := sourceCatalog.Tables.get(sourceCatalog.ReplicatedShardStore.UserTable)
 			if srcMeta == nil || srcMeta.Partitioning == nil || !srcMeta.Partitioning.isParent() {
 				return result, ErrReplicatedSchemaDDLConflict
 			}
-			if expErr := prepareExpireTransform(&rowTransform, srcMeta.Partitioning, alt.ExpireBefore); expErr != nil {
+			if expErr := rowTransform.prepareExpireTransform(srcMeta.Partitioning, alt.ExpireBefore); expErr != nil {
 				return result, expErr
 			}
 		}
@@ -218,7 +218,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 					if targetRelID == 1 {
 						relation := catalog.ReplicatedShardStore.Relations[0]
 						maxDocBytes = relation.Limits.MaxDocumentBytes
-						if m := catalog.Tables[relation.Table]; m != nil && len(m.Checks) != 0 {
+						if m := catalog.Tables.get(relation.Table); m != nil && len(m.Checks) != 0 {
 							checkMeta = m
 						}
 						relTransform = &rowTransform
@@ -435,7 +435,7 @@ func replaySchemaDDLShadowRelation(ctx context.Context, target *durable.Table, m
 			}
 		}
 		if mutation.AfterPresent && checkMeta != nil && len(checkMeta.Checks) != 0 {
-			if err := validateRowChecks(checkMeta, after, false, ExprEnv{}); err != nil {
+			if err := checkMeta.validateRowChecks(after, false, ExprEnv{}); err != nil {
 				return err
 			}
 		}

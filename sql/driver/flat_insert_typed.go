@@ -171,7 +171,7 @@ func (e *FlatInsertEncoder) compileDirectPlan(plan *FlatInsertPlan, meta *tableM
 	if meta == nil || e.insert == nil || e.insert.Source != nil {
 		return
 	}
-	if len(e.insert.Columns) == 0 || hasJSONColumns(meta) || hasArrayColumns(meta) || hasGeneratedColumns(meta) {
+	if len(e.insert.Columns) == 0 || meta.hasJSONColumns() || meta.hasArrayColumns() || meta.hasGeneratedColumns() {
 		return
 	}
 	if schema != nil {

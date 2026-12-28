@@ -81,7 +81,7 @@ func TestFoldGenerationMigrationTabletVectorBuildsAuthenticatedCatalog(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	root, err := FoldGenerationMigrationTabletVector(vector, cache, image.bounds, folder)
+	root, err := vector.Fold(cache, image.bounds, folder)
 	if err != nil {
 		t.Fatal(err)
 	}

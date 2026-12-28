@@ -7,17 +7,17 @@ import (
 	"github.com/thesyncim/vibedb/internal/tin"
 )
 
-// tokenizeQueryText analyzes text under cfg and appends surviving (lexeme, raw,
-// 1-based pos) tuples into dst.scratch.toks and dst.Arena with 0 allocs warm.
+// tokenizeText analyzes text under cfg and appends surviving (lexeme, raw,
+// 1-based pos) tuples into q.scratch.toks and q.Arena with 0 allocs warm.
 // When keepStopwords is true, stopwords are retained (used for prefix terms).
-func tokenizeQueryText(dst *TSQuery, cfg Config, text string, keepStopwords bool) int {
-	return tokenizeQueryBytes(dst, cfg, []byte(text), keepStopwords)
+func (q *TSQuery) tokenizeText(cfg Config, text string, keepStopwords bool) int {
+	return q.tokenizeBytes(cfg, []byte(text), keepStopwords)
 }
 
 // Keep raw spellings alongside stems so CompileToTINQLInto does not
 // stem a second time. Unescaped tokens and string inputs share this walk.
-func tokenizeQueryBytes(dst *TSQuery, cfg Config, text []byte, keepStopwords bool) int {
-	start := len(dst.scratch.toks)
+func (q *TSQuery) tokenizeBytes(cfg Config, text []byte, keepStopwords bool) int {
+	start := len(q.scratch.toks)
 
 	var rawBuf [128]byte
 	raw := rawBuf[:0]
@@ -61,37 +61,37 @@ func tokenizeQueryBytes(dst *TSQuery, cfg Config, text []byte, keepStopwords boo
 		if !keepStopwords && IsStopword(cfg, raw) {
 			continue
 		}
-		rawOff := uint32(len(dst.Arena))
-		dst.Arena = append(dst.Arena, raw...)
+		rawOff := uint32(len(q.Arena))
+		q.Arena = append(q.Arena, raw...)
 		rawLen := uint32(len(raw))
 
 		var lexOff, lexLen uint32
 		switch cfg {
 		case ConfigPortuguese:
 			// Use the index analyzer with caller-owned token and spelling buffers.
-			dst.scratch.portToks, dst.scratch.portArena = (tin.PortugueseAnalyzer{RemoveStopwords: false}).TokenizeBytesInto(
-				dst.Arena[rawOff:rawOff+rawLen], dst.scratch.portToks, dst.scratch.portArena,
+			q.scratch.portToks, q.scratch.portArena = (tin.PortugueseAnalyzer{RemoveStopwords: false}).TokenizeBytesInto(
+				q.Arena[rawOff:rawOff+rawLen], q.scratch.portToks, q.scratch.portArena,
 			)
 			var lexBytes []byte
-			if len(dst.scratch.portToks) > 0 {
-				pt := dst.scratch.portToks[0]
-				lexBytes = dst.scratch.portArena[pt.ArenaOff : pt.ArenaOff+pt.ArenaLen]
+			if len(q.scratch.portToks) > 0 {
+				pt := q.scratch.portToks[0]
+				lexBytes = q.scratch.portArena[pt.ArenaOff : pt.ArenaOff+pt.ArenaLen]
 			} else {
-				lexBytes = dst.Arena[rawOff : rawOff+rawLen]
+				lexBytes = q.Arena[rawOff : rawOff+rawLen]
 			}
-			lexOff = uint32(len(dst.Arena))
-			dst.Arena = append(dst.Arena, lexBytes...)
+			lexOff = uint32(len(q.Arena))
+			q.Arena = append(q.Arena, lexBytes...)
 			lexLen = uint32(len(lexBytes))
 		case ConfigEnglish:
 			stemmed := stemEnglishInPlace(raw)
-			lexOff = uint32(len(dst.Arena))
-			dst.Arena = append(dst.Arena, stemmed...)
+			lexOff = uint32(len(q.Arena))
+			q.Arena = append(q.Arena, stemmed...)
 			lexLen = uint32(len(stemmed))
 		default:
 			lexOff = rawOff
 			lexLen = rawLen
 		}
-		dst.scratch.toks = append(dst.scratch.toks, queryTok{
+		q.scratch.toks = append(q.scratch.toks, queryTok{
 			lexOff: lexOff,
 			lexLen: lexLen,
 			rawOff: rawOff,
@@ -99,5 +99,5 @@ func tokenizeQueryBytes(dst *TSQuery, cfg Config, text []byte, keepStopwords boo
 			pos:    pos,
 		})
 	}
-	return len(dst.scratch.toks) - start
+	return len(q.scratch.toks) - start
 }

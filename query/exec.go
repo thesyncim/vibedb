@@ -179,10 +179,10 @@ func sourceIndependentSQLSource() Source {
 	return FromSegment(&sqlUnit.segment)
 }
 
-// fromRelationSpool binds the private statement-owned columnar relation
+// source binds the private statement-owned columnar relation
 // source. It is intentionally unexported: callers cannot provide the lifetime
 // and ownership guarantees Statement establishes before returning this handle.
-func fromRelationSpool(s *relationSpool) Source {
+func (s *relationSpool) source() Source {
 	return Source{kind: sourceRelationSpool, payload: unsafe.Pointer(s)}
 }
 
@@ -626,7 +626,7 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 	}
 	e.Workspace.cancel = e.Options.Cancel
 	e.bindNodeMemory()
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
 	e.Workspace.resetJoinBindings()
@@ -700,7 +700,7 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 		if docs == nil {
 			return fmt.Errorf("query: FromSegment was given a nil Segment")
 		}
-		if err := rejectJoins(p, "FromSegment"); err != nil {
+		if err := p.rejectJoins("FromSegment"); err != nil {
 			return err
 		}
 		e.Stats = ExecStats{}
@@ -713,7 +713,7 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 		if raw == nil || len(raw.value) == 0 {
 			return fmt.Errorf("query: FromValidatedRaw was given an empty source")
 		}
-		if err := rejectJoins(p, "FromValidatedRaw"); err != nil {
+		if err := p.rejectJoins("FromValidatedRaw"); err != nil {
 			return err
 		}
 		return p.runValidatedRawInto(e, raw.value)
@@ -722,7 +722,7 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 		if spool == nil {
 			return fmt.Errorf("query: relation spool source is nil")
 		}
-		if err := rejectJoins(p, "relation spool"); err != nil {
+		if err := p.rejectJoins("relation spool"); err != nil {
 			return err
 		}
 		e.Stats = ExecStats{}
@@ -740,30 +740,30 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 		if tb == nil {
 			return errTableBatch
 		}
-		if err := rejectJoins(p, "FromTableBatches"); err != nil {
+		if err := p.rejectJoins("FromTableBatches"); err != nil {
 			return err
 		}
 		e.Stats = ExecStats{}
 		return p.runTableBatchesInto(&e.Result, *(*[]TableBatch)(src.payload), tb, &e.Workspace)
 	case sourceHeapSnapshot:
-		if err := rejectJoins(p, "FromSnapshot"); err != nil {
+		if err := p.rejectJoins("FromSnapshot"); err != nil {
 			return err
 		}
 		e.Stats = ExecStats{}
 		return p.runSnapshotInto(e, src.heap, heapCatalog{})
 	case sourceFileSnapshot:
-		if err := rejectJoins(p, "FromFile"); err != nil {
+		if err := p.rejectJoins("FromFile"); err != nil {
 			return err
 		}
 		return p.runFileInto(e, src.file, durable.DatabaseSnapshot{}, nil)
 	case sourceFileColumnar:
-		if err := rejectJoins(p, "FromFileColumnar"); err != nil {
+		if err := p.rejectJoins("FromFileColumnar"); err != nil {
 			return err
 		}
 		schema := (*ColumnarSchema)(src.payload)
 		return p.runFileColumnarSourceInto(e, src.file, schema)
 	case sourceMultiFileColumnar:
-		if err := rejectJoins(p, "FromMultiFileColumnar"); err != nil {
+		if err := p.rejectJoins("FromMultiFileColumnar"); err != nil {
 			return err
 		}
 		mp := (*multiFileColumnarPayload)(src.payload)
@@ -772,7 +772,7 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 		}
 		return p.runMultiFileColumnarSourceInto(e, mp.snaps, mp.schema)
 	case sourceFileRange:
-		if err := rejectJoins(p, "FromFileRange"); err != nil {
+		if err := p.rejectJoins("FromFileRange"); err != nil {
 			return err
 		}
 		if src.payload == nil {
@@ -786,7 +786,7 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 			e, src.file, durable.DatabaseSnapshot{}, rangeSource,
 		)
 	case sourceFileFiltered:
-		if err := rejectJoins(p, "FromFileFiltered"); err != nil {
+		if err := p.rejectJoins("FromFileFiltered"); err != nil {
 			return err
 		}
 		filter := (*FileFilterSource)(src.payload)
@@ -795,7 +795,7 @@ func (q *Query) runIntoWithTableBatch(e *Exec, src Source, correlations []scalar
 		}
 		return p.runFileOverlayInto(e, src.file, filter)
 	case sourceFileOverlay:
-		if err := rejectJoins(p, "FromFileOverlay"); err != nil {
+		if err := p.rejectJoins("FromFileOverlay"); err != nil {
 			return err
 		}
 		var overlay FileOverlay
@@ -847,10 +847,10 @@ func (p *plan) runEmptyFileDatabaseInto(
 ) error {
 	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
-	if err := rejectTinMatch(p, "a durable snapshot"); err != nil {
+	if err := p.rejectTinMatch("a durable snapshot"); err != nil {
 		return err
 	}
 	n, err := normalizeFileOptions(e.Options)
@@ -888,7 +888,7 @@ func (p *plan) runEmptyFileDatabaseInto(
 // resolving it from a second, independently taken snapshot is precisely the
 // skew a join must not be able to express — so this is a hard rejection rather
 // than a fallback that would quietly answer a different question.
-func rejectJoins(p *plan, constructor string) error {
+func (p *plan) rejectJoins(constructor string) error {
 	if len(p.joins) == 0 && len(p.marks) == 0 {
 		return nil
 	}

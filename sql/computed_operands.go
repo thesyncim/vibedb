@@ -1,7 +1,5 @@
 package sql
 
-import "slices"
-
 // A ComputedOperand is a comparison's constant side that reads parameters or
 // calls functions. Its value is the same for every row, so the caller
 // evaluates it once per execution and binds it like any other parameter.
@@ -75,7 +73,7 @@ func (b *operandBinder) predicate(e *Expr) {
 			b.predicate(kid)
 		}
 		if e.Kind == ExprOr {
-			mergeEqualities(e)
+			e.mergeEqualities()
 		}
 	case ExprScalarCompare:
 		b.compare(e)
@@ -84,13 +82,12 @@ func (b *operandBinder) predicate(e *Expr) {
 
 // mergeEqualities turns id = 1 OR id = 2 into id IN (1, 2), which is how the
 // parser delivers an IN list with an expression in it.
-func mergeEqualities(e *Expr) {
+func (e *Expr) mergeEqualities() {
 	first := e.Kids[0]
 	for _, kid := range e.Kids {
 		if kid.Kind != ExprCompare || kid.Op != OpEq || kid.Negated || kid.Agg != AggNone || kid.Path == nil ||
 			kid.RightPath != nil || kid.Subquery != nil || kid.Value.Kind > OperandParam || kid.Value.Kind == OperandJSON ||
-			first.Path.Source != kid.Path.Source || first.Path.MergedUsing != kid.Path.MergedUsing ||
-			!slices.Equal(first.Path.Segments, kid.Path.Segments) {
+			first.Path.MergedUsing != kid.Path.MergedUsing || !sameSpec(first.Path, kid.Path) {
 			return
 		}
 	}

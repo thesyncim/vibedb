@@ -377,12 +377,12 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 	}
 	defer c.db.mu.Unlock()
 
-	t, ok := c.db.tables[spec.Table]
+	t, ok := c.db.tables.find(spec.Table)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, spec.Table)
 	}
 	// Check duplicate name against regular indexes on all tables.
-	for tblName, tbl := range c.db.tables {
+	for tblName, tbl := range c.db.tables.all {
 		for i := range tbl.meta.Indexes {
 			if tbl.meta.Indexes[i].Name == idxName {
 				if spec.IfNotExists && tblName == spec.Table {
@@ -729,7 +729,7 @@ func (d *database) flushHNSWIndexesLocked() error {
 		}
 		if e.dirty {
 			tableGen := uint64(0)
-			if t := d.tables[e.meta.Table]; t != nil && t.collection != nil {
+			if t := d.tables.get(e.meta.Table); t != nil && t.collection != nil {
 				tableGen = t.collection.Generation()
 			}
 			if err := e.persistLocked(tableGen, d.directorySync); err != nil && firstErr == nil {

@@ -21,7 +21,7 @@ var errBadCommittedRead = errors.New("shardservice: frame carries an invalid com
 
 // validCommittedRead admits a committed read only on a single strong SQL
 // SELECT: no other lane applies its intent rule.
-func validCommittedRead(req *ShardRequest) bool {
+func (req *ShardRequest) validCommittedRead() bool {
 	if !req.CommittedRead {
 		return req.CommittedReadTransaction.IsZero() && req.CommittedReadRelation == 0
 	}
@@ -33,9 +33,9 @@ func validCommittedRead(req *ShardRequest) bool {
 		req.ReadFenceID.IsZero() && !req.HasMinPosition
 }
 
-// validSQLCursorRequest admits a cursor step only on an ordinary read-only
+// validSQLCursor admits a cursor step only on an ordinary read-only
 // SQL statement; every other lane has its own paging or none.
-func validSQLCursorRequest(req *ShardRequest) bool {
+func (req *ShardRequest) validSQLCursor() bool {
 	if !req.Cursor.present() {
 		return true
 	}
@@ -46,7 +46,7 @@ func validSQLCursorRequest(req *ShardRequest) bool {
 		req.ReadFenceID.IsZero() && !req.HasMinPosition
 }
 
-func validateTransactionRequest(tx *TransactionRequest, cacheDecodedMeta bool) error {
+func (tx *TransactionRequest) validate(cacheDecodedMeta bool) error {
 	if tx == nil {
 		return errBadTransaction
 	}
@@ -133,7 +133,7 @@ func validateTransactionRequest(tx *TransactionRequest, cacheDecodedMeta bool) e
 	return nil
 }
 
-func validateTransactionReply(tx TransactionReply) error {
+func (tx TransactionReply) validate() error {
 	if tx.Role == TransactionRoleNone {
 		if !tx.ID.IsZero() || tx.Revision != 0 ||
 			tx.RecoveryExpired ||
@@ -238,7 +238,7 @@ func borrowTransactionManifestScratch() *transactionManifestScratch {
 	return transactionManifestScratchPool.Get().(*transactionManifestScratch)
 }
 
-func releaseTransactionManifestScratch(scratch *transactionManifestScratch) {
+func (scratch *transactionManifestScratch) release() {
 	if scratch != nil {
 		transactionManifestScratchPool.Put(scratch)
 	}
@@ -246,7 +246,7 @@ func releaseTransactionManifestScratch(scratch *transactionManifestScratch) {
 
 func inspectTransactionManifestSegment(raw []byte) (transactionManifestSegmentMeta, error) {
 	scratch := borrowTransactionManifestScratch()
-	defer releaseTransactionManifestScratch(scratch)
+	defer scratch.release()
 	page, err := distributedtxn.OpenManifestSegment(raw, scratch.targets[:], scratch.identities[:])
 	if err != nil {
 		return transactionManifestSegmentMeta{}, err
@@ -263,13 +263,13 @@ func inspectTransactionManifestFirstSegment(
 		return transactionManifestSegmentMeta{}, err
 	}
 	scratch := borrowTransactionManifestScratch()
-	defer releaseTransactionManifestScratch(scratch)
+	defer scratch.release()
 	page, err := reader.OpenNext(raw, scratch.targets[:], scratch.identities[:])
 	if err != nil {
 		return transactionManifestSegmentMeta{}, err
 	}
 	meta := transactionManifestMeta(page)
-	if !manifestFirstPageWithinDescriptor(meta, len(raw), descriptor) {
+	if !meta.firstPageWithinDescriptor(len(raw), descriptor) {
 		return transactionManifestSegmentMeta{}, distributedtxn.ErrCorrupt
 	}
 	if descriptor.SegmentCount == 1 {
@@ -295,8 +295,7 @@ func transactionManifestMeta(page distributedtxn.ManifestPage) transactionManife
 	return meta
 }
 
-func manifestFirstPageWithinDescriptor(
-	meta transactionManifestSegmentMeta,
+func (meta transactionManifestSegmentMeta) firstPageWithinDescriptor(
 	rawBytes int,
 	descriptor distributedtxn.ManifestDescriptor,
 ) bool {
@@ -313,7 +312,7 @@ func manifestFirstPageWithinDescriptor(
 		uint64(rawBytes) < descriptor.EncodedBytes
 }
 
-func validGraphRead(req *ShardRequest) bool {
+func (req *ShardRequest) validGraphRead() bool {
 	return req.GraphRead.Valid() && req.ExecutionMode == ExecutionReadOnly &&
 		(req.ReadPolicy == ReadStrong && req.ReadAppliedFloor == 0 ||
 			req.ReadPolicy == ReadFollower && req.ReadAppliedFloor != 0) && req.ReadCut.IsEmpty() && !req.ReadAsOf &&
@@ -325,7 +324,7 @@ func validGraphRead(req *ShardRequest) bool {
 		!req.FTSStats.present() && !req.FTSGlobalScore.present() && req.MaxRows == 1 && req.MaxResultBytes >= 128
 }
 
-func validateExchangeRequest(req *ShardRequest) error {
+func (req *ShardRequest) validateExchange() error {
 	if !req.Exchange.canonical() {
 		return errBadExchange
 	}
@@ -351,7 +350,7 @@ func validateExchangeRequest(req *ShardRequest) error {
 	return nil
 }
 
-func validateRepartitionRequest(req *ShardRequest) error {
+func (req *ShardRequest) validateRepartition() error {
 	if !req.Repartition.canonical() {
 		return errBadRepartition
 	}
@@ -368,10 +367,10 @@ func validateRepartitionRequest(req *ShardRequest) error {
 	return nil
 }
 
-// validateRequestCrossFields enforces cross-lane mutual-exclusion and mode
-// rules shared by ValidateRequest and decodeRequestFields. Callers invoke
-// validateExchangeRequest and validateRepartitionRequest beforehand.
-func validateRequestCrossFields(req *ShardRequest) error {
+// validateCrossFields enforces cross-lane mutual-exclusion and mode
+// rules shared by Validate and requestFields. Callers invoke
+// validateExchange and validateRepartition beforehand.
+func (req *ShardRequest) validateCrossFields() error {
 	if req.MutationCapture && req.MutationImageCapture {
 		return errBadMutationCapture
 	}
@@ -432,12 +431,17 @@ func validateRequestCrossFields(req *ShardRequest) error {
 	return nil
 }
 
-// ValidateRequest validates the complete semantic request grammar without
+// Validate checks the complete semantic request grammar without
 // serializing it. The replicated semantic dispatcher uses this entry point
 // for its local path so local execution observes the same bounds and field
 // exclusions as the authenticated wire path. It deliberately does not mutate
 // req or retain any of its borrowed buffers.
-func ValidateRequest(req *ShardRequest) error {
+func (req *ShardRequest) Validate() error {
+	_, err := RequestFrameBytes(req)
+	return err
+}
+
+func (req *ShardRequest) validateFields() error {
 	if req == nil {
 		return errors.New("shardservice: ValidateRequest requires a non-nil request")
 	}
@@ -450,10 +454,10 @@ func ValidateRequest(req *ShardRequest) error {
 	if !validSQLClock(req.SQLClock) {
 		return errBadSQLClock
 	}
-	if !validSQLCursorRequest(req) {
+	if !req.validSQLCursor() {
 		return errBadSQLCursor
 	}
-	if !validCommittedRead(req) {
+	if !req.validCommittedRead() {
 		return errBadCommittedRead
 	}
 	if !req.ReadPolicy.valid() {
@@ -486,16 +490,16 @@ func ValidateRequest(req *ShardRequest) error {
 			return errBadParam
 		}
 	}
-	if err := validateTransactionRequest(&req.Transaction, false); err != nil {
+	if err := req.Transaction.validate(false); err != nil {
 		return err
 	}
-	if err := validateExchangeRequest(req); err != nil {
+	if err := req.validateExchange(); err != nil {
 		return err
 	}
-	if err := validateRepartitionRequest(req); err != nil {
+	if err := req.validateRepartition(); err != nil {
 		return err
 	}
-	if req.GraphRead.Present() && !validGraphRead(req) {
+	if req.GraphRead.Present() && !req.validGraphRead() {
 		return errBadGraphRead
 	}
 	if !req.GlobalIndexLookup.canonical() {
@@ -536,7 +540,7 @@ func ValidateRequest(req *ShardRequest) error {
 	if !distributedtxn.ValidateIntentScopes(req.AccessScopes, req.BucketBits) {
 		return errBadTransaction
 	}
-	if err := validateRequestCrossFields(req); err != nil {
+	if err := req.validateCrossFields(); err != nil {
 		return err
 	}
 	if req.HasMinPosition {
@@ -546,27 +550,21 @@ func ValidateRequest(req *ShardRequest) error {
 	} else if !req.MinPosition.IsZero() {
 		return errNonCanonicalPosition
 	}
-	if _, err := requestFrameBytes(req); err != nil {
-		return err
-	}
 	return nil
 }
 
 // RequestFrameBytes returns the exact encoded request size, including the
 // five-byte frame header, without materializing a frame. It shares the same
-// checked size grammar used by ValidateRequest and is intended for admission
+// checked size grammar used by ShardRequest.Validate for admission
 // reservations at semantic and remote transport boundaries.
 func RequestFrameBytes(req *ShardRequest) (int, error) {
-	if err := ValidateRequest(req); err != nil {
+	if err := req.validateFields(); err != nil {
 		return 0, err
 	}
-	return requestFrameBytes(req)
+	return req.frameBytes()
 }
 
-func requestFrameBytes(req *ShardRequest) (int, error) {
-	if req == nil {
-		return 0, errBadParam
-	}
+func (req *ShardRequest) frameBytes() (int, error) {
 	fc := frameSizeCounter{total: 1} // wire version
 	add := fc.add
 	addBytes := fc.addBytes
@@ -689,17 +687,17 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 		}
 	}
 	if req.Repartition.present() {
-		if err := add(1 + repartitionRequestBytes(req.Repartition)); err != nil {
+		if err := add(1 + req.Repartition.encodedBytes()); err != nil {
 			return 0, err
 		}
 	}
 	if req.Exchange.present() {
-		if err := add(1 + exchangeRequestBytes(req.Exchange)); err != nil {
+		if err := add(1 + req.Exchange.encodedBytes()); err != nil {
 			return 0, err
 		}
 	}
 	if req.Transaction.Operation != TransactionNone {
-		if err := add(1 + transactionRequestBytes(req.Transaction)); err != nil {
+		if err := add(1 + req.Transaction.encodedBytes()); err != nil {
 			return 0, err
 		}
 	}
@@ -784,7 +782,7 @@ func requestFrameBytes(req *ShardRequest) (int, error) {
 	return fc.total + 5, nil // tag and four-byte length are included in the frame header
 }
 
-func repartitionRequestBytes(request RepartitionRequest) int {
+func (request RepartitionRequest) encodedBytes() int {
 	// fixed operation plus stage, attempt, producer, key/target counts and
 	// block rows/bytes, followed by the memory ceiling.
 	total := 16 + 4*7 + 8
@@ -799,7 +797,7 @@ func repartitionRequestBytes(request RepartitionRequest) int {
 	return total
 }
 
-func exchangeRequestBytes(request ExchangeRequest) int {
+func (request ExchangeRequest) encodedBytes() int {
 	total := 1 + 16 + 4 + 4 + 4
 	switch request.Operation {
 	case ExchangeOpen:
@@ -819,7 +817,7 @@ func exchangeRequestBytes(request ExchangeRequest) int {
 	return total
 }
 
-func transactionRequestBytes(request TransactionRequest) int {
+func (request TransactionRequest) encodedBytes() int {
 	total := 1
 	switch {
 	case request.Operation.stages():

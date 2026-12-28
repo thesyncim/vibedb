@@ -148,7 +148,7 @@ func loadDiscoveryShapes() []discoveryShape {
 		}
 		for i := range shapes {
 			shapes[i].tokens, _ = discoveryTokens(shapes[i].SQL, nil)
-			shapes[i].resultCols = buildDiscoveryResultColumns(&shapes[i])
+			shapes[i].resultCols = shapes[i].resultColumns()
 			idx := bytemap.NewTable[uint32](len(shapes[i].resultCols))
 			for ci, c := range shapes[i].resultCols {
 				idx.PutString(c.name, uint32(ci))
@@ -503,7 +503,7 @@ func (s *session) discoveryShim(text string, check func() error) (*fixedResult, 
 		}
 		owned := make([]string, len(tokens))
 		copy(owned, tokens)
-		return &fixedResult{cols: discoveryResultColumns(shape), discovery: &discoveryQuery{shape: shape, filter: filter, tokens: owned}}, true, nil
+		return &fixedResult{cols: shape.resultCols, discovery: &discoveryQuery{shape: shape, filter: filter, tokens: owned}}, true, nil
 	}
 	return nil, false, nil
 }
@@ -682,14 +682,7 @@ func discoveryColumnPosition(t *sqldriver.TableInfo, path string) int {
 	return 0
 }
 
-func discoveryResultColumns(shape *discoveryShape) []column {
-	if shape.resultCols != nil {
-		return shape.resultCols
-	}
-	return buildDiscoveryResultColumns(shape)
-}
-
-func buildDiscoveryResultColumns(shape *discoveryShape) []column {
+func (shape *discoveryShape) resultColumns() []column {
 	cols := textCols(shape.Columns...)
 	if shape.Name == "GoLand search path" {
 		cols[1].typ = columnType{oid: 1009, size: -1}
@@ -713,7 +706,7 @@ func buildDiscoveryResultColumns(shape *discoveryShape) []column {
 }
 
 func (s *session) answerDiscovery(shape *discoveryShape, f discoveryFilter, a *catalogAnswer) (*fixedResult, error) {
-	cols := discoveryResultColumns(shape)
+	cols := shape.resultCols
 	ncols := len(cols)
 	var rows [][]*string
 	var buildErr error

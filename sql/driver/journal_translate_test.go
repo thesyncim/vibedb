@@ -232,7 +232,7 @@ func TestColumnarMixedMutationOneGeneration(t *testing.T) {
 	}
 	run("CREATE TABLE moves (id BIGINT PRIMARY KEY) USING columnar")
 	run("INSERT INTO moves (id) VALUES (1)")
-	table := s.conn.db.tables["moves"].collection
+	table := s.conn.db.tables.get("moves").collection
 	before := table.Generation()
 	if err := s.Begin(ctx, TxOptions{}); err != nil {
 		t.Fatal(err)
@@ -376,7 +376,7 @@ func testAcknowledgedCheckpointInGroup(t *testing.T, layout string) {
 	read()
 	var left *journalMember
 	for i := range c.members {
-		if c.members[i].table == c.db.tables["left_items"].collection {
+		if c.members[i].table == c.db.tables.get("left_items").collection {
 			left = &c.members[i]
 		}
 	}

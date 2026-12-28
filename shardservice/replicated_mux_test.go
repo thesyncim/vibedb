@@ -189,7 +189,7 @@ func TestReplicatedMuxWireRoundTripAndExactParity(t *testing.T) {
 	}
 
 	// Register handle 7 and round-trip compact request ('C').
-	routes.register(7, routeKeyFromRequest(req))
+	routes.register(7, req.routeKey())
 	var compactBuf bytes.Buffer
 	if err := enc.EncodeReplicatedMuxCompactRequest(&compactBuf, 99, 7, req); err != nil {
 		t.Fatalf("EncodeReplicatedMuxCompactRequest: %v", err)

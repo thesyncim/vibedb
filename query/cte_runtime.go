@@ -494,7 +494,7 @@ func (s *Statement) runFusedCTE(
 ) (Cursor, error) {
 	ref := s.cteReference()
 	def := ref.def
-	if err := cancellationError(parent.Options.Cancel); err != nil {
+	if err := parent.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	args, err := def.boundArgs(frame)
@@ -550,14 +550,14 @@ func (s *Statement) runCTE(
 	if ref == nil {
 		return src, nil
 	}
-	if err := cancellationError(parent.Options.Cancel); err != nil {
+	if err := parent.Options.Cancel.err(); err != nil {
 		return Source{}, err
 	}
 	if ref.mode() == cteSharedMaterialized {
 		if err := ref.def.ensureMaterialized(parent, src, s, frame); err != nil {
 			return Source{}, err
 		}
-		return fromRelationSpool(&ref.def.spool), nil
+		return ref.def.spool.source(), nil
 	}
 	ref.spool.reset()
 	ref.activeBytes = 0
@@ -568,7 +568,7 @@ func (s *Statement) runCTE(
 		return Source{}, err
 	}
 	ref.activeBytes = charge
-	return fromRelationSpool(&ref.spool), nil
+	return ref.spool.source(), nil
 }
 
 func (d *statementCTE) ensureMaterialized(
@@ -663,7 +663,7 @@ func (d *statementCTE) cleanupChild(frame *statementFrame) {
 	if d == nil || d.stmt == nil {
 		return
 	}
-	clearExecBorrowedViews(&d.exec)
+	d.exec.clearBorrowedViews()
 	d.stmt.releaseRelations(frame)
 }
 
@@ -736,9 +736,7 @@ func (c *statementCTEs) releaseExecution(frame *statementFrame) {
 			continue
 		}
 		publicationFrame := def.publicationFrame(frame)
-		if def.recursiveDefinition != nil {
-			def.recursiveDefinition.releaseExecution(publicationFrame)
-		}
+		def.recursiveDefinition.releaseExecution()
 		def.cleanupChild(publicationFrame)
 		def.spool.reset()
 		if publicationFrame != nil {
@@ -765,15 +763,13 @@ func (c *statementCTEs) discardExecution() {
 		if def == nil {
 			continue
 		}
-		if def.recursiveDefinition != nil {
-			def.recursiveDefinition.discardExecution()
-		}
+		def.recursiveDefinition.releaseExecution()
 		publicationFrame := def.publicationFrame(nil)
 		if publicationFrame != nil {
 			def.cleanupChild(publicationFrame)
 			publicationFrame.intermediate.release(def.activeBytes)
 		} else {
-			clearExecBorrowedViews(&def.exec)
+			def.exec.clearBorrowedViews()
 			if def.stmt != nil {
 				def.stmt.discardRelations()
 			}
@@ -796,9 +792,7 @@ func (c *statementCTEs) release() {
 		}
 		publicationFrame := def.publicationFrame(nil)
 		if publicationFrame != nil {
-			if def.recursiveDefinition != nil {
-				def.recursiveDefinition.releaseExecution(publicationFrame)
-			}
+			def.recursiveDefinition.releaseExecution()
 			def.cleanupChild(publicationFrame)
 			publicationFrame.intermediate.release(def.activeBytes)
 			def.activeBytes = 0

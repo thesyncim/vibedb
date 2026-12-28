@@ -187,16 +187,16 @@ func (s *Snapshot) CompileDataSkippingFilter(
 		}
 		switch predicate.Op {
 		case DataSkippingEqual:
-			mergeDataSkippingLower(constraint, term, true)
-			mergeDataSkippingUpper(constraint, term, true)
+			constraint.mergeLower(term, true)
+			constraint.mergeUpper(term, true)
 		case DataSkippingLess:
-			mergeDataSkippingUpper(constraint, term, false)
+			constraint.mergeUpper(term, false)
 		case DataSkippingLessEqual:
-			mergeDataSkippingUpper(constraint, term, true)
+			constraint.mergeUpper(term, true)
 		case DataSkippingGreater:
-			mergeDataSkippingLower(constraint, term, false)
+			constraint.mergeLower(term, false)
 		case DataSkippingGreaterEqual:
-			mergeDataSkippingLower(constraint, term, true)
+			constraint.mergeLower(term, true)
 		default:
 			continue
 		}
@@ -436,8 +436,7 @@ func (f *DataSkippingFilter) constraint(ordinal uint8) *dataSkippingConstraint {
 	return constraint
 }
 
-func mergeDataSkippingLower(
-	constraint *dataSkippingConstraint,
+func (constraint *dataSkippingConstraint) mergeLower(
 	term []byte,
 	inclusive bool,
 ) {
@@ -456,8 +455,7 @@ func mergeDataSkippingLower(
 	}
 }
 
-func mergeDataSkippingUpper(
-	constraint *dataSkippingConstraint,
+func (constraint *dataSkippingConstraint) mergeUpper(
 	term []byte,
 	inclusive bool,
 ) {

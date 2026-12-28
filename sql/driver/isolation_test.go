@@ -145,12 +145,12 @@ func TestReadCommittedCapturesSameIncarnationAfterFirstMaterialization(t *testin
 
 func TestReadCommittedCapturesOnlyStatementDependencies(t *testing.T) {
 	prepared, transaction := readCommittedDependencyFixture(t, 8)
-	if len(transaction.tables) != 0 {
+	if transaction.tables.len() != 0 {
 		t.Fatalf("READ COMMITTED BEGIN materialized %d table states, want zero",
-			len(transaction.tables))
+			transaction.tables.len())
 	}
 	transaction.conn.db.mu.RLock()
-	for name, table := range transaction.conn.db.tables {
+	for name, table := range transaction.conn.db.tables.all {
 		if len(table.conflicts.active) != 0 {
 			transaction.conn.db.mu.RUnlock()
 			t.Fatalf("READ COMMITTED BEGIN registered conflict clock for %s", name)
@@ -163,16 +163,16 @@ func TestReadCommittedCapturesOnlyStatementDependencies(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	if len(transaction.tables) != 1 {
+	if transaction.tables.len() != 1 {
 		t.Fatalf("point statement materialized %d table states, want one",
-			len(transaction.tables))
+			transaction.tables.len())
 	}
-	if state := transaction.tables["docs_000"]; state == nil || state.snapshot == nil {
+	if state := transaction.tables.get("docs_000"); state == nil || state.snapshot == nil {
 		t.Fatal("driving dependency was not captured")
 	}
 	transaction.conn.db.mu.RLock()
 	defer transaction.conn.db.mu.RUnlock()
-	for name, table := range transaction.conn.db.tables {
+	for name, table := range transaction.conn.db.tables.all {
 		want := 0
 		if name == "docs_000" {
 			want = 1
@@ -205,16 +205,16 @@ func TestReadCommittedCapturesRecursiveExecutableClosure(t *testing.T) {
 	if err := runDirectQuery(prepared, nil, dest); err != nil {
 		t.Fatal(err)
 	}
-	if len(transaction.tables) != 3 {
+	if transaction.tables.len() != 3 {
 		t.Fatalf("recursive statement materialized %d states, want three",
-			len(transaction.tables))
+			transaction.tables.len())
 	}
 	for _, name := range []string{"docs_000", "docs_001", "docs_002"} {
-		if state := transaction.tables[name]; state == nil || state.snapshot == nil {
+		if state := transaction.tables.get(name); state == nil || state.snapshot == nil {
 			t.Fatalf("dependency %s was not captured", name)
 		}
 	}
-	if state := transaction.tables["docs_003"]; state != nil {
+	if state := transaction.tables.get("docs_003"); state != nil {
 		t.Fatal("unrelated docs_003 acquired transaction state")
 	}
 }
@@ -493,7 +493,7 @@ func TestReadCommittedPostOverflowStatementObservationSurvivesPeerFinish(t *test
 	// invariant used by ordinary autocommit publication.
 	db := transactionSession.conn.db
 	db.mu.Lock()
-	clock := &db.tables["docs"].conflicts
+	clock := &db.tables.get("docs").conflicts
 	for i := 0; i <= txConflictHistoryKeys; i++ {
 		clock.recordKeys([]string{fmt.Sprintf("overflow-%d", i)})
 	}
@@ -914,9 +914,9 @@ func TestSerializablePointClassifierRejectsNestedSameTableExecution(t *testing.T
 	state := &txTable{primaryKey: prepared.pointPath}
 	transaction := &tx{
 		isolation: IsolationSerializable,
-		tables: map[string]*txTable{
+		tables: testNameTable(map[string]*txTable{
 			prepared.query.Table(): state,
-		},
+		}),
 	}
 	if _, exact := transaction.serializablePointQuery(prepared); exact {
 		t.Fatal("nested same-table execution was misclassified as an exact point read")
@@ -965,7 +965,7 @@ func TestSerializableExactReadBoundsPromoteCoarse(t *testing.T) {
 		transaction := &tx{
 			isolation: IsolationSerializable,
 			readOnly:  true,
-			tables:    map[string]*txTable{"docs": state},
+			tables:    testNameTable(map[string]*txTable{"docs": state}),
 		}
 		transaction.trackSerializablePointRead(state, "ignored")
 		transaction.markSerializableRead("docs")

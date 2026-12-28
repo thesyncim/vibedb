@@ -46,7 +46,7 @@ func (s Snapshot) CompileKey(key string) CompiledKey {
 	}
 	compiled.seed = s.state.seed
 	compiled.hash = maphash.String(compiled.seed, key)
-	compiled.loc, compiled.located = storeStateKeyLookup(s.state, compiled.hash, key)
+	_, compiled.loc, compiled.located = s.state.lookupKeyChunk(compiled.hash, key)
 	compiled.generation = s.state.Generation
 	return compiled
 }
@@ -57,18 +57,18 @@ func (c *Table) CompileKey(key string) CompiledKey {
 	return snap.CompileKey(key)
 }
 
-// storeKeyCompiledFallback resolves a compiled-key cache miss. Callers check
+// lookupCompiledFallback resolves a compiled-key cache miss. Callers check
 // the stable slot inline so a hit pays no extra helper call. Fingerprints and
 // cached addresses are never authoritative without a complete-key check.
-func storeKeyCompiledFallback(state *State, key CompiledKey) (*Chunk, Location, bool) {
-	if state == nil {
+func (s *State) lookupCompiledFallback(key CompiledKey) (*Chunk, Location, bool) {
+	if s == nil {
 		return nil, Location{}, false
 	}
 	hash := key.hash
-	if key.seed != state.seed {
-		hash = maphash.String(state.seed, key.key)
+	if key.seed != s.seed {
+		hash = maphash.String(s.seed, key.key)
 	}
-	chunk, loc, ok := storeStateKeyLookupChunk(state, hash, key.key)
+	chunk, loc, ok := s.lookupKeyChunk(hash, key.key)
 	if !ok {
 		return nil, Location{}, false
 	}
@@ -87,7 +87,7 @@ func (s Snapshot) GetRawKey(key CompiledKey) (vibejson.RawValue, bool) {
 			return vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[loc.Slot]))}, true
 		}
 	}
-	chunk, loc, ok := storeKeyCompiledFallback(state, key)
+	chunk, loc, ok := state.lookupCompiledFallback(key)
 	if !ok {
 		return vibejson.RawValue{}, false
 	}
@@ -106,7 +106,7 @@ func (s Snapshot) GetKey(key CompiledKey) (vibejson.Index, bool) {
 			return chunk.Docs.Doc(int(chunk.Ord[loc.Slot])), true
 		}
 	}
-	chunk, loc, ok := storeKeyCompiledFallback(state, key)
+	chunk, loc, ok := state.lookupCompiledFallback(key)
 	if !ok {
 		return vibejson.Index{}, false
 	}

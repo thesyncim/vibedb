@@ -10,7 +10,7 @@ func (p *printer) scalar(e *ScalarExpr, precedence int) {
 		p.fail("a missing expression")
 		return
 	}
-	if scalarPrecedence(e) < precedence {
+	if e.precedence() < precedence {
 		p.group(e)
 		return
 	}
@@ -84,8 +84,8 @@ func (p *printer) scalar(e *ScalarExpr, precedence int) {
 	}
 }
 
-// scalarPrecedence is the binding strength of e's own text.
-func scalarPrecedence(e *ScalarExpr) int {
+// precedence is the binding strength of e's own text.
+func (e *ScalarExpr) precedence() int {
 	switch e.Kind {
 	case ScalarUnary:
 		return 4
@@ -167,7 +167,7 @@ func (p *printer) binary(e *ScalarExpr) {
 		p.raw(")")
 		return
 	}
-	precedence := scalarPrecedence(e)
+	precedence := e.precedence()
 	p.scalar(e.Left, precedence)
 	p.word(operator)
 	p.scalar(e.Right, precedence+1)
@@ -178,7 +178,7 @@ func (p *printer) cast(e *ScalarExpr) {
 		p.typedConstant(e.Cast, e.CastHint, e.Left.Value)
 		return
 	}
-	if e.Cast == ScalarCastText && e.CastHint == ScalarCastHintNone && e.Left.Kind == ScalarPath && textStep(e.Left.Path) {
+	if e.Cast == ScalarCastText && e.CastHint == ScalarCastHintNone && e.Left.Kind == ScalarPath && e.Left.Path.textStep() {
 		p.word("(")
 		p.printPath(e.Left.Path, true)
 		p.raw(")")

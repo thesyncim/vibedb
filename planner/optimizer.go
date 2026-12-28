@@ -108,7 +108,7 @@ func newPlan(group GroupID, exprID ExprID, expr Expression, children []*Plan, pr
 	if len(provided.Ordering) > 0 {
 		p.Provided.Ordering = slices.Clone(provided.Ordering)
 	}
-	p.fingerprint = planFingerprint(p)
+	p.fingerprint = p.digest()
 	return p
 }
 
@@ -734,7 +734,7 @@ func (o *Optimizer) buildCandidate(
 
 	// Check feasibility, branch-and-bound pruning, and dominance BEFORE
 	// allocating &Plan{}, cloning Expression/Children/Provided, or computing
-	// planFingerprint.
+	// the plan fingerprint.
 	if o.satisfiesProperties(group, provided, required) {
 		if !o.Objective.feasible(cost) {
 			o.stats.MemoryRejected++
@@ -978,7 +978,7 @@ func planPayloadBytes(expressionChildren, planChildren int, provided PhysicalPro
 	return addMemoRun(total, len(provided.Ordering), unsafe.Sizeof(OrderingColumn{}))
 }
 
-func planFingerprint(p *Plan) planDigest {
+func (p *Plan) digest() planDigest {
 	digest := planDigest{high: fnv64Offset, low: 0x6c62272e07bb0142}
 	digest.add(uint64(p.Expression.Op))
 	digest.add(uint64(p.Expression.Private))

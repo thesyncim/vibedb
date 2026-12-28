@@ -24,11 +24,11 @@ func (v *CompactPrimaryStripeView) evalStreamPredicateOnChunk(
 
 	// Sparse / masked path: ONLY evaluate rows whose bit is STILL 1 in mask!
 	if st.kind == compactStreamCrossFD {
-		evalCrossFDPredicateOnChunk(st, p, base, chunkRows, mask, sc)
+		st.evalCrossFDPredicateOnChunk(p, base, chunkRows, mask, sc)
 		return
 	}
 	if st.kind == compactStreamCrossDelta {
-		evalCrossDeltaPredicateOnChunk(st, p, base, chunkRows, mask, sc)
+		st.evalCrossDeltaPredicateOnChunk(p, base, chunkRows, mask, sc)
 		return
 	}
 	aw := mask.activeWords()
@@ -40,7 +40,7 @@ func (v *CompactPrimaryStripeView) evalStreamPredicateOnChunk(
 			clear(sc.dictMatch[:])
 			for id := range st.dictCount {
 				entry, ok := st.dictionaryEntry(id)
-				if ok && evalPredicateOnValue(p, entry, true) {
+				if ok && p.matchesValue(entry, true) {
 					sc.dictMatch[id>>6] |= uint64(1) << uint(id&63)
 				}
 			}
@@ -96,7 +96,7 @@ func (v *CompactPrimaryStripeView) evalStreamPredicateOnChunk(
 	}
 
 	// Pre-open structural column once per chunk instead of per surviving row.
-	if st.kind == compactStreamStructural && openStructuralColumnInto(&sc.colCache, st.data, false) == nil {
+	if st.kind == compactStreamStructural && sc.colCache.open(st.data, false) == nil {
 		col := &sc.colCache
 		switch col.kind {
 		case StructuralTimestamp:
@@ -180,7 +180,7 @@ func (v *CompactPrimaryStripeView) evalStreamPredicateOnChunk(
 			w &= w - 1
 			local := wi*64 + bit
 			row := base + local
-			if !evalPredicateOnStreamRow(st, p, row, sc) {
+			if !st.evalPredicateAt(p, row, sc) {
 				mask.clearBit(local)
 			}
 		}
@@ -328,7 +328,7 @@ func (v *CompactPrimaryStripeView) tryCompressedFullColumn(
 		return true
 
 	case compactStreamStructural:
-		if err := openStructuralColumnInto(&sc.colCache, st.data, false); err != nil {
+		if err := sc.colCache.open(st.data, false); err != nil {
 			return false
 		}
 		switch sc.colCache.kind {
@@ -425,20 +425,20 @@ func (v *CompactPrimaryStripeView) evalUnionStreamPredicateOnChunk(
 			row := base + local
 			rm := u.rowMask(row)
 			if !u.bitAt(rm, varIdx) {
-				if !evalPredicateOnValue(p, nil, false) {
+				if !p.matchesValue(nil, false) {
 					mask.clearBit(local)
 				}
 				continue
 			}
 			ord := u.denseOrdinal(row, varIdx)
-			if !evalPredicateOnStreamRow(st, p, ord, sc) {
+			if !st.evalPredicateAt(p, ord, sc) {
 				mask.clearBit(local)
 			}
 		}
 	}
 }
 
-func compactStreamIntegerValue(st *compactStreamView, row int) (int64, bool) {
+func (st *compactStreamView) integerValue(row int) (int64, bool) {
 	if row < 0 || row >= st.count {
 		return 0, false
 	}
@@ -471,10 +471,10 @@ func compactStreamIntegerValue(st *compactStreamView, row int) (int64, bool) {
 	}
 }
 
-func evalPredicateOnStreamRow(st *compactStreamView, p *LeafPredicate, row int, sc *LateMatScratch) bool {
+func (st *compactStreamView) evalPredicateAt(p *LeafPredicate, row int, sc *LateMatScratch) bool {
 	// Fast integer paths (zero ASCII formatting!).
 	if p.Op == LeafPredEqInt || p.Op == LeafPredRangeInt {
-		if iv, ok := compactStreamIntegerValue(st, row); ok {
+		if iv, ok := st.integerValue(row); ok {
 			var hit bool
 			if p.Op == LeafPredEqInt {
 				hit = iv == p.IntLo
@@ -491,7 +491,7 @@ func evalPredicateOnStreamRow(st *compactStreamView, p *LeafPredicate, row int, 
 
 	// Fast structural binary comparisons without string formatting!
 	if st.kind == compactStreamStructural {
-		if err := openStructuralColumnInto(&sc.colCache, st.data, false); err == nil {
+		if err := sc.colCache.open(st.data, false); err == nil {
 			switch sc.colCache.kind {
 			case StructuralTimestamp:
 				if p.Op == LeafPredEqTimestamp || p.Op == LeafPredRangeTimestamp {
@@ -539,7 +539,7 @@ func evalPredicateOnStreamRow(st *compactStreamView, p *LeafPredicate, row int, 
 		return false
 	}
 	sc.rawBuf = raw
-	return evalPredicateOnValue(p, raw, true)
+	return p.matchesValue(raw, true)
 }
 
 func isNumberSpelling(raw []byte) bool {
@@ -548,7 +548,7 @@ func isNumberSpelling(raw []byte) bool {
 
 // numberInIntRange is LeafPredRangeInt for a number that is not spelled as an
 // int64. The ends of the int64 range stand for no bound.
-func numberInIntRange(p *LeafPredicate, raw []byte) bool {
+func (p *LeafPredicate) numberInIntRange(raw []byte) bool {
 	if p.IntLo != math.MinInt64 || !p.LoIncl {
 		if c := compareNumberToInt(raw, p.IntLo); c < 0 || c == 0 && !p.LoIncl {
 			return false
@@ -636,7 +636,7 @@ func compareNumberToInt(raw []byte, v int64) int {
 	return order
 }
 
-func evalPredicateOnValue(p *LeafPredicate, raw []byte, present bool) bool {
+func (p *LeafPredicate) matchesValue(raw []byte, present bool) bool {
 	if !present {
 		return p.matchesMissing()
 	}
@@ -660,7 +660,7 @@ func evalPredicateOnValue(p *LeafPredicate, raw []byte, present bool) bool {
 			hit = (v > p.IntLo || (p.LoIncl && v == p.IntLo)) &&
 				(v < p.IntHi || (p.HiIncl && v == p.IntHi))
 		} else if isNumberSpelling(raw) {
-			hit = numberInIntRange(p, raw)
+			hit = p.numberInIntRange(raw)
 		}
 	case LeafPredEqDecimal:
 		if !isNull && len(raw) > 0 && raw[0] != '"' {

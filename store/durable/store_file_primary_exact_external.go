@@ -69,7 +69,7 @@ func buildPrimaryExactIndexesFromMergedRun(
 		if err := pack.Finish(); err != nil {
 			return err
 		}
-		if err := drainExactPackStaged(pack, catalog); err != nil {
+		if err := pack.drainStaged(catalog); err != nil {
 			return err
 		}
 		ref, leaves, err := catalog.Finish()
@@ -114,7 +114,7 @@ func buildPrimaryExactIndexesFromMergedRun(
 			); err != nil {
 				return err
 			}
-			return drainExactPackStaged(pack, catalog)
+			return pack.drainStaged(catalog)
 		},
 	)
 	if err != nil {

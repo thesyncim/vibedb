@@ -92,7 +92,7 @@ func appendLower(
 			if !needsChange {
 				return s, nil
 			}
-			if err := reserveScalarArena(intermediate, charge, arena, int64(len(b)), "scalar lower workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, int64(len(b)), "scalar lower workspace"); err != nil {
 				return "", err
 			}
 			growScalarArena(arena, len(b))
@@ -148,7 +148,7 @@ func appendLowerSlowUTF8(
 				need = saturatedBytes(need, int64(utf8.RuneLen(unicode.ToLower(ch))))
 				j += size
 			}
-			if err := reserveScalarArena(intermediate, charge, arena, need, "scalar lower workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, need, "scalar lower workspace"); err != nil {
 				return "", err
 			}
 			growScalarArena(arena, int(need))
@@ -185,7 +185,7 @@ func appendLowerSlowUTF8(
 	if !needsChange {
 		return s, nil
 	}
-	if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar lower workspace"); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), "scalar lower workspace"); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, len(s))
@@ -240,7 +240,7 @@ func appendUpper(
 			if !needsChange {
 				return s, nil
 			}
-			if err := reserveScalarArena(intermediate, charge, arena, int64(len(b)), "scalar upper workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, int64(len(b)), "scalar upper workspace"); err != nil {
 				return "", err
 			}
 			growScalarArena(arena, len(b))
@@ -296,7 +296,7 @@ func appendUpperSlowUTF8(
 				need = saturatedBytes(need, int64(utf8.RuneLen(unicode.ToUpper(ch))))
 				j += size
 			}
-			if err := reserveScalarArena(intermediate, charge, arena, need, "scalar upper workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, need, "scalar upper workspace"); err != nil {
 				return "", err
 			}
 			growScalarArena(arena, int(need))
@@ -333,7 +333,7 @@ func appendUpperSlowUTF8(
 	if !needsChange {
 		return s, nil
 	}
-	if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar upper workspace"); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), "scalar upper workspace"); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, len(s))
@@ -407,7 +407,7 @@ func appendReplaceAll(
 	if oldS == "" {
 		runes := int64(runeCountFast(s))
 		need := saturatedBytes(int64(len(s)), saturatedProduct(saturatedBytes(runes, 1), int64(len(newS))))
-		if err := reserveScalarArena(intermediate, charge, arena, need, "scalar replace workspace"); err != nil {
+		if err := intermediate.reserveScalarArena(charge, arena, need, "scalar replace workspace"); err != nil {
 			return "", err
 		}
 		growScalarArena(arena, int(need))
@@ -415,7 +415,7 @@ func appendReplaceAll(
 		*arena = append(*arena, newS...)
 		iter := 0
 		for i := 0; i < len(s); {
-			if err := cancellationCheckpoint(cancel, iter); err != nil {
+			if err := cancel.checkpoint(iter); err != nil {
 				return "", err
 			}
 			iter++
@@ -437,7 +437,7 @@ func appendReplaceAll(
 	} else {
 		need = int64(len(s)) - count*int64(len(oldS)-len(newS))
 	}
-	if err := reserveScalarArena(intermediate, charge, arena, need, "scalar replace workspace"); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, need, "scalar replace workspace"); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, int(need))
@@ -445,7 +445,7 @@ func appendReplaceAll(
 	pos := 0
 	iter := 0
 	for {
-		if err := cancellationCheckpoint(cancel, iter); err != nil {
+		if err := cancel.checkpoint(iter); err != nil {
 			return "", err
 		}
 		iter++
@@ -660,7 +660,7 @@ func appendReverse(
 	if len(s) <= 1 {
 		return s, nil
 	}
-	if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar reverse workspace"); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), "scalar reverse workspace"); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, len(s))
@@ -716,7 +716,7 @@ func appendPad(
 			int64(len(remStr)),
 		)
 	}
-	if err := reserveScalarArena(intermediate, charge, arena, outBytes, "scalar pad workspace"); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, outBytes, "scalar pad workspace"); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, int(outBytes))
@@ -758,7 +758,7 @@ func appendInitcap(
 	}
 	newWord := true
 	if isASCII(s) {
-		if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar initcap workspace"); err != nil {
+		if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), "scalar initcap workspace"); err != nil {
 			return "", err
 		}
 		growScalarArena(arena, len(s))
@@ -796,7 +796,7 @@ func appendInitcap(
 			scanNewWord = true
 		}
 	}
-	if err := reserveScalarArena(intermediate, charge, arena, need, "scalar initcap workspace"); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, need, "scalar initcap workspace"); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, int(need))
@@ -827,7 +827,7 @@ func appendTranslate(
 		return s, nil
 	}
 	if isASCII(s) && isASCII(from) && isASCII(to) {
-		if err := reserveScalarArena(intermediate, charge, arena, int64(len(s)), "scalar translate workspace"); err != nil {
+		if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), "scalar translate workspace"); err != nil {
 			return "", err
 		}
 		growScalarArena(arena, len(s))
@@ -884,7 +884,7 @@ func appendTranslate(
 			ti++
 		}
 	}
-	if err := reserveScalarArena(intermediate, charge, arena, need, "scalar translate workspace"); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, need, "scalar translate workspace"); err != nil {
 		return "", err
 	}
 	growScalarArena(arena, int(need))

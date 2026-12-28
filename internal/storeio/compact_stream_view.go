@@ -22,6 +22,29 @@ type compactStreamView struct {
 	dict      *TableDict
 }
 
+// compactStreamBounds returns the dictionary count and successive ends of
+// the directory, dictionary and data sections. All three size fields are
+// uint16, so even the largest layout fits in int on 32-bit hosts. A zero
+// total means the header or a section is truncated.
+func compactStreamBounds(src []byte) (dictCount, dirEnd, dataStart, total int) {
+	if len(src) < compactStreamHeader {
+		return 0, 0, 0, 0
+	}
+	dictCount = int(binary.LittleEndian.Uint16(src[2:]))
+	dirEnd = compactStreamHeader + 2*dictCount
+	dataStart = dirEnd + int(binary.LittleEndian.Uint16(src[8:]))
+	total = dataStart + int(binary.LittleEndian.Uint16(src[10:]))
+	if total > len(src) {
+		return 0, 0, 0, 0
+	}
+	return dictCount, dirEnd, dataStart, total
+}
+
+func compactStreamEncodedLen(src []byte) (int, bool) {
+	_, _, _, total := compactStreamBounds(src)
+	return total, total != 0
+}
+
 func openCompactStream(src []byte) (compactStreamView, error) {
 	return openCompactStreamWithDict(src, nil)
 }
@@ -30,42 +53,25 @@ func openCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, 
 	corrupt := func(what string) (compactStreamView, error) {
 		return compactStreamView{}, fmt.Errorf("%w: compact stream %s", ErrCommonPrimaryLeafCorrupt, what)
 	}
-	if len(src) < compactStreamHeader {
-		return corrupt("header")
-	}
-	kind := src[0]
-	width := src[1]
-	if kind >= compactStreamKindLimit {
-		return corrupt("kind")
-	}
-	count := int(binary.LittleEndian.Uint32(src[4:]))
-	dictCount := int(binary.LittleEndian.Uint16(src[2:]))
-	dictBytes := int(binary.LittleEndian.Uint16(src[8:]))
-	dataBytes := int(binary.LittleEndian.Uint16(src[10:]))
-	dirBytes := 2 * dictCount
-	total64 := uint64(compactStreamHeader) + uint64(dirBytes) +
-		uint64(dictBytes) + uint64(dataBytes)
-	if total64 > uint64(len(src)) {
+	v, ok := admittedCompactStreamWithDict(src, dict)
+	if !ok {
+		if len(src) < compactStreamHeader {
+			return corrupt("header")
+		}
 		return corrupt("section bounds")
 	}
-	total := int(total64)
-	v := compactStreamView{
-		kind: kind, width: width, count: count, dictCount: dictCount,
-		dictDir:  src[compactStreamHeader : compactStreamHeader+dirBytes],
-		dictData: src[compactStreamHeader+dirBytes : compactStreamHeader+dirBytes+dictBytes],
-		data:     src[compactStreamHeader+dirBytes+dictBytes : total], encoded: total,
-		dict: dict,
+	if v.kind >= compactStreamKindLimit {
+		return corrupt("kind")
 	}
 	previous := uint32(0)
-	for id := 0; id < dictCount; id++ {
+	for id := range v.dictCount {
 		end := uint32(binary.LittleEndian.Uint16(v.dictDir[id*2:]))
 		if end < previous || uint64(end) > uint64(len(v.dictData)) {
 			return corrupt("dictionary directory")
 		}
 		previous = end
 	}
-	if dictCount == 0 && len(v.dictData) != 0 ||
-		dictCount != 0 && int(previous) != len(v.dictData) {
+	if int(previous) != len(v.dictData) {
 		return corrupt("dictionary length")
 	}
 	if err := v.validate(); err != nil {
@@ -82,25 +88,16 @@ func admittedCompactStream(src []byte) (compactStreamView, bool) {
 }
 
 func admittedCompactStreamWithDict(src []byte, dict *TableDict) (compactStreamView, bool) {
-	if len(src) < compactStreamHeader {
+	dictCount, dirEnd, dataStart, total := compactStreamBounds(src)
+	if total == 0 {
 		return compactStreamView{}, false
 	}
-	dictCount := int(binary.LittleEndian.Uint16(src[2:]))
-	dictBytes := int(binary.LittleEndian.Uint16(src[8:]))
-	dataBytes := int(binary.LittleEndian.Uint16(src[10:]))
-	dirBytes := 2 * dictCount
-	total64 := uint64(compactStreamHeader) + uint64(dirBytes) +
-		uint64(dictBytes) + uint64(dataBytes)
-	if total64 > uint64(len(src)) {
-		return compactStreamView{}, false
-	}
-	total := int(total64)
 	return compactStreamView{
 		kind: src[0], width: src[1],
 		count: int(binary.LittleEndian.Uint32(src[4:])), dictCount: dictCount,
-		dictDir:  src[compactStreamHeader : compactStreamHeader+dirBytes],
-		dictData: src[compactStreamHeader+dirBytes : compactStreamHeader+dirBytes+dictBytes],
-		data:     src[compactStreamHeader+dirBytes+dictBytes : total], encoded: total,
+		dictDir:  src[compactStreamHeader:dirEnd],
+		dictData: src[dirEnd:dataStart],
+		data:     src[dataStart:total], encoded: total,
 		dict: dict,
 	}, true
 }
@@ -243,7 +240,7 @@ func (v compactStreamView) validate() error {
 			return corrupt("structural metadata")
 		}
 		var col StructuralColumn
-		if err := openStructuralColumnInto(&col, v.data, true); err != nil || col.rows != v.count || col.kind == StructuralRaw {
+		if err := col.open(v.data, true); err != nil || col.rows != v.count || col.kind == StructuralRaw {
 			return corrupt("structural data")
 		}
 	case compactStreamDictFSST:
@@ -521,7 +518,7 @@ func (v compactStreamView) appendValue(dst []byte, row int) ([]byte, bool) {
 			return out, true
 		}
 		var col StructuralColumn
-		if err := openStructuralColumnInto(&col, v.data, false); err != nil {
+		if err := col.open(v.data, false); err != nil {
 			return dst[:start], false
 		}
 		quoted := col.kind != StructuralALP && col.kind != StructuralVRT1

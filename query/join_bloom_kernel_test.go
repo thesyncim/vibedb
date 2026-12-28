@@ -68,7 +68,7 @@ func TestJoinBloomKernelDifferential(t *testing.T) {
 }
 
 // The reference retains the pre-change signature materialization and counters.
-func bloomAdmitsReference(b *joinBloom, hash uint64, pr *joinProbe) bool {
+func (b *joinBloom) admitsReference(hash uint64, pr *joinProbe) bool {
 	index, word := b.signature(hash)
 	block := &b.blocks[index]
 	pr.tested++
@@ -107,7 +107,7 @@ func BenchmarkJoinBloomKernel(b *testing.B) {
 				b.ReportAllocs()
 				if reference {
 					for i := range b.N {
-						bloomAdmitsReference(&filter, hashes[start+(i&1023)], &probe)
+						filter.admitsReference(hashes[start+(i&1023)], &probe)
 					}
 				} else {
 					for i := range b.N {

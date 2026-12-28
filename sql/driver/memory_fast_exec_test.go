@@ -222,11 +222,11 @@ func TestMemoryFastExecParityAndZeroAllocs(t *testing.T) {
 	rng := rand.New(rand.NewPCG(2026, 4242))
 	const rows = 5000
 	tbl := populateMemoryBenchTable(t, s, "events", rows, rng)
-	idCol := ColumnIndex(tbl, "id")
-	grpCol := ColumnIndex(tbl, "grp")
-	valCol := ColumnIndex(tbl, "val")
-	tsCol := ColumnIndex(tbl, "ts")
-	tagCol := ColumnIndex(tbl, "tag")
+	idCol := tbl.columnIndex("id")
+	grpCol := tbl.columnIndex("grp")
+	valCol := tbl.columnIndex("val")
+	tsCol := tbl.columnIndex("ts")
+	tagCol := tbl.columnIndex("tag")
 
 	valNulls := makeNullMask(rows, 11, 7)
 	grpNulls := makeNullMask(rows, 22, 9)
@@ -354,11 +354,11 @@ func TestMemoryFastExecParityAndZeroAllocs(t *testing.T) {
 	t.Cleanup(func() { _ = s2.Close() })
 	leftT := populateMemoryBenchTable(t, s2, "left_ticks", 250, rand.New(rand.NewPCG(1, 2)))
 	rightT := populateMemoryBenchTable(t, s2, "right_quotes", 200, rand.New(rand.NewPCG(3, 4)))
-	lTS, _ := leftT.rows.decodeInt64ColumnInto(ColumnIndex(leftT, "ts"), nil)
-	rTS, _ := rightT.rows.decodeInt64ColumnInto(ColumnIndex(rightT, "ts"), nil)
+	lTS, _ := leftT.rows.decodeInt64ColumnInto(leftT.columnIndex("ts"), nil)
+	rTS, _ := rightT.rows.decodeInt64ColumnInto(rightT.columnIndex("ts"), nil)
 	for _, dir := range []query.ASOFDirection{query.ASOFBackward, query.ASOFForward, query.ASOFNearest} {
 		for _, tol := range []int64{-1, 0, 15} {
-			got, err := exec.ASOFJoinInto(leftT, -1, ColumnIndex(leftT, "ts"), rightT, -1, ColumnIndex(rightT, "ts"), dir, tol)
+			got, err := exec.ASOFJoinInto(leftT, -1, leftT.columnIndex("ts"), rightT, -1, rightT.columnIndex("ts"), dir, tol)
 			if err != nil {
 				t.Fatalf("ASOFJoinInto(dir=%d tol=%d): %v", dir, tol, err)
 			}
@@ -381,11 +381,11 @@ func TestMemoryFastExecParityAndZeroAllocs(t *testing.T) {
 	}
 	lpTbl, _, _ := s2.conn.temps.lookup("lp")
 	rpTbl, _, _ := s2.conn.temps.lookup("rp")
-	lpPart, _ := lpTbl.rows.decodeInt64ColumnInto(ColumnIndex(lpTbl, "part"), nil)
-	lpTS, _ := lpTbl.rows.decodeInt64ColumnInto(ColumnIndex(lpTbl, "ts"), nil)
-	rpPart, _ := rpTbl.rows.decodeInt64ColumnInto(ColumnIndex(rpTbl, "part"), nil)
-	rpTS, _ := rpTbl.rows.decodeInt64ColumnInto(ColumnIndex(rpTbl, "ts"), nil)
-	gotMP, err := exec.ASOFJoinInto(lpTbl, ColumnIndex(lpTbl, "part"), ColumnIndex(lpTbl, "ts"), rpTbl, ColumnIndex(rpTbl, "part"), ColumnIndex(rpTbl, "ts"), query.ASOFBackward, 20)
+	lpPart, _ := lpTbl.rows.decodeInt64ColumnInto(lpTbl.columnIndex("part"), nil)
+	lpTS, _ := lpTbl.rows.decodeInt64ColumnInto(lpTbl.columnIndex("ts"), nil)
+	rpPart, _ := rpTbl.rows.decodeInt64ColumnInto(rpTbl.columnIndex("part"), nil)
+	rpTS, _ := rpTbl.rows.decodeInt64ColumnInto(rpTbl.columnIndex("ts"), nil)
+	gotMP, err := exec.ASOFJoinInto(lpTbl, lpTbl.columnIndex("part"), lpTbl.columnIndex("ts"), rpTbl, rpTbl.columnIndex("part"), rpTbl.columnIndex("ts"), query.ASOFBackward, 20)
 	if err != nil {
 		t.Fatalf("multi-part ASOFJoinInto: %v", err)
 	}
@@ -395,11 +395,11 @@ func TestMemoryFastExecParityAndZeroAllocs(t *testing.T) {
 	}
 
 	// 6. SlidingMinMaxInto exact parity.
-	gotMin, gotMax, err := exec.SlidingMinMaxInto(leftT, ColumnIndex(leftT, "val"), 16)
+	gotMin, gotMax, err := exec.SlidingMinMaxInto(leftT, leftT.columnIndex("val"), 16)
 	if err != nil {
 		t.Fatalf("SlidingMinMaxInto: %v", err)
 	}
-	lVal, _ := leftT.rows.decodeInt64ColumnInto(ColumnIndex(leftT, "val"), nil)
+	lVal, _ := leftT.rows.decodeInt64ColumnInto(leftT.columnIndex("val"), nil)
 	wantMin, wantMax := refSlidingMinMaxNaive(lVal, 16)
 	if !slices.Equal(gotMin, wantMin) || !slices.Equal(gotMax, wantMax) {
 		t.Fatalf("SlidingMinMaxInto mismatch")
@@ -457,11 +457,11 @@ func BenchmarkMemoryFastExec100k(b *testing.B) {
 	tbl := populateMemoryBenchTable(b, s, "events", rows, rng)
 	rightT := populateMemoryBenchTable(b, s, "quotes", 10_000, rand.New(rand.NewPCG(999, 111)))
 
-	grpCol := ColumnIndex(tbl, "grp")
-	valCol := ColumnIndex(tbl, "val")
-	idCol := ColumnIndex(tbl, "id")
-	tsCol := ColumnIndex(tbl, "ts")
-	rTSCol := ColumnIndex(rightT, "ts")
+	grpCol := tbl.columnIndex("grp")
+	valCol := tbl.columnIndex("val")
+	idCol := tbl.columnIndex("id")
+	tsCol := tbl.columnIndex("ts")
+	rTSCol := rightT.columnIndex("ts")
 
 	exec := NewMemoryFastExecutor(exprjit.DefaultCodeCacheBytes)
 	b.Cleanup(func() { _ = exec.Close() })
@@ -566,11 +566,11 @@ func TestMemoryFastExecUnifiedEnginesParityAndZeroAllocs(t *testing.T) {
 	rng := rand.New(rand.NewPCG(202612, 999111))
 	tbl := populateMemoryBenchTable(t, s, "u_events", rows, rng)
 	rightT := populateMemoryBenchTable(t, s, "u_right", 512, rand.New(rand.NewPCG(1234, 5678)))
-	idCol := ColumnIndex(tbl, "id")
-	grpCol := ColumnIndex(tbl, "grp")
-	valCol := ColumnIndex(tbl, "val")
-	tagCol := ColumnIndex(tbl, "tag")
-	rTagCol := ColumnIndex(rightT, "tag")
+	idCol := tbl.columnIndex("id")
+	grpCol := tbl.columnIndex("grp")
+	valCol := tbl.columnIndex("val")
+	tagCol := tbl.columnIndex("tag")
+	rTagCol := rightT.columnIndex("tag")
 
 	exec := NewMemoryFastExecutor(exprjit.DefaultCodeCacheBytes)
 	t.Cleanup(func() { _ = exec.Close() })
@@ -726,14 +726,14 @@ func TestMemoryFastExecUnifiedEnginesParityAndZeroAllocs(t *testing.T) {
 	p8Tbl, _, _ := s.conn.temps.lookup("p8")
 	pq8 := exprjit.PackedQuery{Width: 8, Op: exprjit.OpBetween, C0: 20, C1: 60, Sink: exprjit.SinkCount}
 	var p8Res exprjit.EvalResult
-	_, p8Used, err := exec.EvalPackedColumnInto(p8Tbl, ColumnIndex(p8Tbl, "code"), pq8, &p8Res)
+	_, p8Used, err := exec.EvalPackedColumnInto(p8Tbl, p8Tbl.columnIndex("code"), pq8, &p8Res)
 	if err != nil || !p8Used {
 		t.Fatalf("EvalPackedColumnInto p8: used=%v err=%v", p8Used, err)
 	}
 	var wantP8 uint64
 	for i := range 512 {
 		// zigzag(i%100) is stored directly in p8.code; verify exact parity with stored raw byte
-		raw := p8Tbl.rows.columns.fields[ColumnIndex(p8Tbl, "code")].code(i)
+		raw := p8Tbl.rows.columns.fields[p8Tbl.columnIndex("code")].code(i)
 		if int64(raw) >= 20 && int64(raw) <= 60 {
 			wantP8++
 		}
@@ -935,11 +935,11 @@ func BenchmarkMemoryFastExecUnified100k(b *testing.B) {
 	const rows = 100_000
 	tbl := populateMemoryBenchTable(b, s, "bu_events", rows, rand.New(rand.NewPCG(77, 88)))
 	rightT := populateMemoryBenchTable(b, s, "bu_right", 10_000, rand.New(rand.NewPCG(99, 11)))
-	idCol := ColumnIndex(tbl, "id")
-	grpCol := ColumnIndex(tbl, "grp")
-	valCol := ColumnIndex(tbl, "val")
-	tagCol := ColumnIndex(tbl, "tag")
-	rTagCol := ColumnIndex(rightT, "tag")
+	idCol := tbl.columnIndex("id")
+	grpCol := tbl.columnIndex("grp")
+	valCol := tbl.columnIndex("val")
+	tagCol := tbl.columnIndex("tag")
+	rTagCol := rightT.columnIndex("tag")
 
 	exec := NewMemoryFastExecutor(exprjit.DefaultCodeCacheBytes)
 	b.Cleanup(func() { _ = exec.Close() })

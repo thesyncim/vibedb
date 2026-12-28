@@ -48,8 +48,7 @@ func prepareRecursiveStatementGraph(
 		recursiveStmt.Release()
 		tb.Fatal("recursive Statement term did not select the generalized relation join")
 	}
-	anchor, err := PrepareRecursiveCTEStatementTerm(
-		anchorStmt,
+	anchor, err := anchorStmt.PrepareRecursiveCTETerm(
 		RecursiveCTEStatementTermOptions{ParamBase: anchorBase},
 	)
 	if err != nil {
@@ -57,8 +56,7 @@ func prepareRecursiveStatementGraph(
 		recursiveStmt.Release()
 		tb.Fatal(err)
 	}
-	recursive, err := PrepareRecursiveCTEStatementTerm(
-		recursiveStmt,
+	recursive, err := recursiveStmt.PrepareRecursiveCTETerm(
 		RecursiveCTEStatementTermOptions{
 			ParamBase: recursiveBase, RecursiveRelation: "delta",
 		},
@@ -238,9 +236,7 @@ func TestRecursiveCTEStatementParamBaseAndFrameAreExact(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer nested.Release()
-	nestedAnchor, err := PrepareRecursiveCTEStatementTerm(
-		nested, RecursiveCTEStatementTermOptions{ParamBase: 1},
-	)
+	nestedAnchor, err := nested.PrepareRecursiveCTETerm(RecursiveCTEStatementTermOptions{ParamBase: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,7 +244,7 @@ func TestRecursiveCTEStatementParamBaseAndFrameAreExact(t *testing.T) {
 	stop, err := PrepareRecursiveCTECallbackTerm(
 		[]string{"node"},
 		func(exec *Exec, _ RecursiveCTETermInput) error {
-			return prepareRecursiveCTETestResult(exec, []string{"node"}, 0)
+			return exec.prepareRecursiveCTETestResult([]string{"node"}, 0)
 		},
 	)
 	if err != nil {
@@ -285,9 +281,7 @@ func TestRecursiveCTEStatementStrictResultArityIsAtomicAndReusable(t *testing.T)
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	anchor, err := PrepareRecursiveCTEStatementTerm(
-		statement, RecursiveCTEStatementTermOptions{},
-	)
+	anchor, err := statement.PrepareRecursiveCTETerm(RecursiveCTEStatementTermOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +291,7 @@ func TestRecursiveCTEStatementStrictResultArityIsAtomicAndReusable(t *testing.T)
 	stopOne, err := PrepareRecursiveCTECallbackTerm(
 		[]string{"node"},
 		func(exec *Exec, _ RecursiveCTETermInput) error {
-			return prepareRecursiveCTETestResult(exec, []string{"node"}, 0)
+			return exec.prepareRecursiveCTETestResult([]string{"node"}, 0)
 		},
 	)
 	if err != nil {
@@ -337,7 +331,7 @@ func TestRecursiveCTEStatementStrictResultArityIsAtomicAndReusable(t *testing.T)
 	stopTwo, err := PrepareRecursiveCTECallbackTerm(
 		[]string{"node", "label"},
 		func(exec *Exec, _ RecursiveCTETermInput) error {
-			return prepareRecursiveCTETestResult(exec, []string{"node", "label"}, 0)
+			return exec.prepareRecursiveCTETestResult([]string{"node", "label"}, 0)
 		},
 	)
 	if err != nil {
@@ -372,8 +366,7 @@ func TestRecursiveCTEStatementTargetLifecycleAndDuplicateAdapter(t *testing.T) {
 	if mode := statement.cteReference().mode(); mode != cteFused {
 		t.Fatalf("initial direct CTE mode = %s, want fused", mode)
 	}
-	term, err := PrepareRecursiveCTEStatementTerm(
-		statement,
+	term, err := statement.PrepareRecursiveCTETerm(
 		RecursiveCTEStatementTermOptions{RecursiveRelation: "delta"},
 	)
 	if err != nil {
@@ -382,8 +375,7 @@ func TestRecursiveCTEStatementTargetLifecycleAndDuplicateAdapter(t *testing.T) {
 	if mode := statement.cteReference().mode(); mode == cteFused {
 		t.Fatal("recursive target remained fused")
 	}
-	if _, err := PrepareRecursiveCTEStatementTerm(
-		statement,
+	if _, err := statement.PrepareRecursiveCTETerm(
 		RecursiveCTEStatementTermOptions{RecursiveRelation: "delta"},
 	); !errors.Is(err, ErrRecursiveCTEStatement) {
 		t.Fatalf("duplicate adapter error = %v", err)

@@ -395,7 +395,7 @@ func (sw *scanWorker) filterSegment() {
 	sw.err = nil
 	sw.selected = sw.selected[:0]
 	sw.matchCount = 0
-	if err := cancellationError(sw.cancel); err != nil {
+	if err := sw.cancel.err(); err != nil {
 		sw.err = err
 		return
 	}
@@ -403,7 +403,7 @@ func (sw *scanWorker) filterSegment() {
 	span := rows[sw.lo:sw.hi]
 	textNeed := 0
 	for at, c := range p.filterCols {
-		if err := cancellationCheckpoint(sw.cancel, at); err != nil {
+		if err := sw.cancel.checkpoint(at); err != nil {
 			sw.err = err
 			return
 		}
@@ -453,11 +453,11 @@ func (p *plan) selectSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store
 	scan := pool.split(ctx.rows, workers)
 	var masks []store.Mask
 	if !compact {
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return nil, false, err
 		}
 		w.liveMasks = snapshot.AppendLiveMasks(w.liveMasks[:0])
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return nil, false, err
 		}
 		masks = w.liveMasks
@@ -483,11 +483,11 @@ func (p *plan) countSnapshotParallel(ctx *execCtx, w *Workspace, snapshot store.
 	scan := pool.split(ctx.rows, workers)
 	var masks []store.Mask
 	if !compact {
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return 0, false, err
 		}
 		w.liveMasks = snapshot.AppendLiveMasks(w.liveMasks[:0])
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return 0, false, err
 		}
 		masks = w.liveMasks
@@ -531,7 +531,7 @@ func (sw *scanWorker) filterSnapshot() {
 	sw.err = nil
 	sw.selected = sw.selected[:0]
 	sw.matchCount = 0
-	if err := cancellationError(sw.cancel); err != nil {
+	if err := sw.cancel.err(); err != nil {
 		sw.err = err
 		return
 	}
@@ -554,7 +554,7 @@ func (sw *scanWorker) filterSnapshot() {
 	}
 	textNeed := 0
 	for at, c := range p.filterCols {
-		if err := cancellationCheckpoint(sw.cancel, at); err != nil {
+		if err := sw.cancel.checkpoint(at); err != nil {
 			sw.err = err
 			return
 		}
@@ -588,7 +588,7 @@ func (sw *scanWorker) filterSnapshot() {
 // that defines a snapshot scan's row numbering.
 func expandMasks(dst []store.Location, masks []store.Mask, cancel *CancelFlag) ([]store.Location, error) {
 	for i, mask := range masks {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return dst, err
 		}
 		for word := mask.Bits; word != 0; word &= word - 1 {
@@ -598,7 +598,7 @@ func expandMasks(dst []store.Location, masks []store.Mask, cancel *CancelFlag) (
 			})
 		}
 	}
-	return dst, cancellationError(cancel)
+	return dst, cancel.err()
 }
 
 // classifyAndSelectDense classifies filter-only columns into per-worker
@@ -609,7 +609,7 @@ func expandMasks(dst []store.Location, masks []store.Mask, cancel *CancelFlag) (
 func (sw *scanWorker) classifyAndSelectDense(p *plan) error {
 	spanLen := sw.hi - sw.lo
 	if spanLen <= 0 {
-		return cancellationError(sw.cancel)
+		return sw.cancel.err()
 	}
 	sw.denseCols = resize(sw.denseCols, len(p.valuePaths))
 	allDense := true
@@ -631,7 +631,7 @@ func (sw *scanWorker) classifyAndSelectDense(p *plan) error {
 		if sw.countOnly {
 			total := 0
 			for chunkLo := 0; chunkLo < spanLen; chunkLo += columnbatch.MaxBatchRows {
-				if err := cancellationError(sw.cancel); err != nil {
+				if err := sw.cancel.err(); err != nil {
 					return err
 				}
 				chunkHi := min(chunkLo+columnbatch.MaxBatchRows, spanLen)
@@ -640,11 +640,11 @@ func (sw *scanWorker) classifyAndSelectDense(p *plan) error {
 				total += len(sel)
 			}
 			sw.matchCount = total
-			return cancellationError(sw.cancel)
+			return sw.cancel.err()
 		}
 		base := sw.lo
 		for chunkLo := 0; chunkLo < spanLen; chunkLo += columnbatch.MaxBatchRows {
-			if err := cancellationError(sw.cancel); err != nil {
+			if err := sw.cancel.err(); err != nil {
 				return err
 			}
 			chunkHi := min(chunkLo+columnbatch.MaxBatchRows, spanLen)
@@ -655,7 +655,7 @@ func (sw *scanWorker) classifyAndSelectDense(p *plan) error {
 				sw.selected = append(sw.selected, off+int(r))
 			}
 		}
-		return cancellationError(sw.cancel)
+		return sw.cancel.err()
 	}
 	return sw.classifyAndSelectLocalFallback(p, spanLen)
 }
@@ -683,7 +683,7 @@ func (sw *scanWorker) classifyAndSelectLocalFallback(p *plan, spanLen int) error
 		col := resize(sw.fallbackCols[c], spanLen)
 		for j, r := range sw.raws[c] {
 			if sw.cancel != nil {
-				if err := cancellationCheckpoint(sw.cancel, j); err != nil {
+				if err := sw.cancel.checkpoint(j); err != nil {
 					sw.fallbackCols[c] = col
 					return err
 				}
@@ -696,7 +696,7 @@ func (sw *scanWorker) classifyAndSelectLocalFallback(p *plan, spanLen int) error
 		total := 0
 		for row := 0; row < spanLen; row++ {
 			if sw.cancel != nil {
-				if err := cancellationCheckpoint(sw.cancel, row); err != nil {
+				if err := sw.cancel.checkpoint(row); err != nil {
 					return err
 				}
 			}
@@ -710,7 +710,7 @@ func (sw *scanWorker) classifyAndSelectLocalFallback(p *plan, spanLen int) error
 	base := sw.lo
 	for row := 0; row < spanLen; row++ {
 		if sw.cancel != nil {
-			if err := cancellationCheckpoint(sw.cancel, row); err != nil {
+			if err := sw.cancel.checkpoint(row); err != nil {
 				return err
 			}
 		}
@@ -776,7 +776,7 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 	for _, c := range p.filterCols {
 		col := ctx.values[c]
 		for j, r := range sw.raws[c] {
-			if err := cancellationCheckpoint(sw.cancel, j); err != nil {
+			if err := sw.cancel.checkpoint(j); err != nil {
 				return err
 			}
 			col[sw.lo+j] = classifyRawInto(r, &sw.text)
@@ -795,7 +795,7 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 	if sw.countOnly {
 		total := 0
 		for row := sw.lo; row < sw.hi; row++ {
-			if err := cancellationCheckpoint(sw.cancel, row); err != nil {
+			if err := sw.cancel.checkpoint(row); err != nil {
 				return err
 			}
 			if p.where.eval(ctx.values, row, &sw.eval) {
@@ -806,9 +806,7 @@ func (sw *scanWorker) classifyAndSelect(p *plan, ctx *execCtx, textNeed int) err
 		return sw.eval.firstError()
 	}
 	var err error
-	sw.selected, err = selectSpanCancelable(
-		p.where, sw.selected, ctx.values, sw.lo, sw.hi, &sw.eval, sw.cancel,
-	)
+	sw.selected, err = p.where.selectSpanCancelable(sw.selected, ctx.values, sw.lo, sw.hi, &sw.eval, sw.cancel)
 	if err != nil {
 		return err
 	}

@@ -106,7 +106,7 @@ func (ctx *execCtx) materialize(p *plan, selected, sourceRows []int, compact boo
 			}
 		} else {
 			for i, row := range selected {
-				if err := cancellationCheckpoint(w.cancel, i); err != nil {
+				if err := w.cancel.checkpoint(i); err != nil {
 					return nil, err
 				}
 				gathered[i] = sourceRows[row]
@@ -184,7 +184,7 @@ func (ctx *execCtx) compactOnto(
 		col := ctx.values[c]
 		if len(col) > 0 {
 			for i, row := range selected {
-				if err := cancellationCheckpoint(cancel, i); err != nil {
+				if err := cancel.checkpoint(i); err != nil {
 					return selected, err
 				}
 				col[i] = col[row]
@@ -197,12 +197,12 @@ func (ctx *execCtx) compactOnto(
 	}
 	ctx.rows = len(selected)
 	for i := range selected {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return selected, err
 		}
 		selected[i] = i
 	}
-	return selected, cancellationError(cancel)
+	return selected, cancel.err()
 }
 
 // appendMaskLocations resolves ascending scan ordinals to stable chunk/slot
@@ -237,13 +237,13 @@ func appendMaskLocations(
 		return dst, nil
 	}
 	for i, mask := range masks {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return dst, err
 		}
 		count := bits.OnesCount64(mask.Bits)
 		word, ordinal := mask.Bits, base
 		for next < len(rows) && rows[next] < base+count {
-			if err := cancellationCheckpoint(cancel, next); err != nil {
+			if err := cancel.checkpoint(next); err != nil {
 				return dst, err
 			}
 			for ordinal < rows[next] {
@@ -258,7 +258,7 @@ func appendMaskLocations(
 		}
 		base += count
 	}
-	return dst, cancellationError(cancel)
+	return dst, cancel.err()
 }
 
 // extract materializes every value and numeric column for the rows in scope.
@@ -289,14 +289,14 @@ func (ctx *execCtx) extractValues(p *plan, cols []int, rows []int, gather bool, 
 	}
 	textNeed := 0
 	for at, c := range cols {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		raws, err := ctx.rawColumn(w.raws[c][:0], p.valuePaths[c], rows, gather)
 		if err != nil {
 			return err
 		}
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return err
 		}
 		w.raws[c] = raws
@@ -331,14 +331,14 @@ func (ctx *execCtx) extractSnapshotValues(p *plan, snapshot store.Snapshot, cols
 	}
 	textNeed := 0
 	for at, c := range cols {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		raws, err := ctx.rawSnapshotColumn(w.raws[c][:0], snapshot, p.valuePaths[c], rows, gather)
 		if err != nil {
 			return err
 		}
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return err
 		}
 		w.raws[c] = raws
@@ -371,7 +371,7 @@ func escapedTextBytesCancelable(raws []vibejson.RawValue, cancel *CancelFlag) (i
 	}
 	need := 0
 	for i, r := range raws {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return 0, err
 		}
 		b := r.Bytes()
@@ -379,7 +379,7 @@ func escapedTextBytesCancelable(raws []vibejson.RawValue, cancel *CancelFlag) (i
 			need += len(b)
 		}
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return 0, err
 	}
 	return need, nil
@@ -450,24 +450,19 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 			}
 			col := resize(ctx.values[c], len(raws))
 			for j, r := range raws {
-				if err := cancellationCheckpoint(w.cancel, j); err != nil {
+				if err := w.cancel.checkpoint(j); err != nil {
 					return err
 				}
 				col[j] = classifyRawInto(r, text)
 			}
 			ctx.values[c] = col
 		}
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return err
 		}
 	}
-	if skippedAny && p.where != nil && p.where.isColumnBatchShape() && !p.where.canColumnBatchFilter(ctx.denseColsSlice(), 0) {
-		denseCols := ctx.denseColsSlice()
-		for _, c := range cols {
-			if c < len(denseCols) && denseCols[c].valid && len(ctx.values[c]) == 0 && p.where.referencesCol(c) {
-				ctx.values[c] = denseCols[c].materializeScalars(ctx.values[c])
-			}
-		}
+	if skippedAny {
+		ctx.restoreFilterScalars(p.where, cols)
 	}
 	return nil
 }
@@ -475,7 +470,7 @@ func (ctx *execCtx) classifyColumns(p *plan, cols []int, text *[]byte, textNeed 
 func (ctx *execCtx) extractNums(p *plan, rows []int, gather bool, w *Workspace) error {
 	ctx.nums = resize(ctx.nums, len(p.numPaths))
 	for i, cp := range p.numPaths {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		nc, err := ctx.numericColumn(ctx.nums[i], cp, rows, gather, w)
@@ -497,14 +492,14 @@ func (ctx *execCtx) extractSnapshotNums(p *plan, snapshot store.Snapshot, rows [
 func (ctx *execCtx) extractSnapshotNumCols(p *plan, snapshot store.Snapshot, cols []int, rows []store.Location, gather bool, w *Workspace) error {
 	ctx.nums = resize(ctx.nums, len(p.numPaths))
 	for at, i := range cols {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		raws, err := ctx.rawSnapshotColumn(w.numRaws[:0], snapshot, p.numPaths[i], rows, gather)
 		if err != nil {
 			return err
 		}
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return err
 		}
 		w.numRaws = raws
@@ -559,7 +554,7 @@ func (ctx *execCtx) numericColumn(dst numColumn, cp compiledPath, rows []int, ga
 	if err != nil {
 		return numColumn{}, err
 	}
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return numColumn{}, err
 	}
 	w.numRaws = raws
@@ -584,7 +579,7 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 		case p.where == nil:
 			selected = resize(selected[:0], ctx.rows)
 			for row := 0; row < ctx.rows; row++ {
-				if err := cancellationCheckpoint(cancel, row); err != nil {
+				if err := cancel.checkpoint(row); err != nil {
 					w.selected = selected[:row]
 					return nil, err
 				}
@@ -594,7 +589,7 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 			if p.where.canColumnBatchFilter(ctx.denseColsSlice(), 0) {
 				const spanRows = cancellationCheckMask + 1
 				for lo := 0; lo < ctx.rows; lo += spanRows {
-					if err := cancellationError(cancel); err != nil {
+					if err := cancel.err(); err != nil {
 						w.selected = selected
 						return nil, w.eval.errorOr(err)
 					}
@@ -604,9 +599,7 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 				break
 			}
 			var err error
-			selected, err = selectSpanCancelable(
-				p.where, selected, ctx.values, 0, ctx.rows, &w.eval, cancel,
-			)
+			selected, err = p.where.selectSpanCancelable(selected, ctx.values, 0, ctx.rows, &w.eval, cancel)
 			if err != nil {
 				w.selected = selected
 				return nil, err
@@ -614,7 +607,7 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 		default:
 			if denseCols := ctx.denseColsSlice(); p.where.canColumnBatchFilter(denseCols, 0) {
 				for i, row := range candidates {
-					if err := cancellationCheckpoint(cancel, i); err != nil {
+					if err := cancel.checkpoint(i); err != nil {
 						w.selected = selected
 						return nil, w.eval.errorOr(err)
 					}
@@ -625,7 +618,7 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 				break
 			}
 			for i, row := range candidates {
-				if err := cancellationCheckpoint(cancel, i); err != nil {
+				if err := cancel.checkpoint(i); err != nil {
 					w.selected = selected
 					return nil, w.eval.errorOr(err)
 				}
@@ -635,7 +628,7 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 			}
 		}
 		w.selected = selected
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			return nil, w.eval.errorOr(err)
 		}
 		return selected, nil
@@ -687,8 +680,7 @@ func (p *plan) selectRows(ctx *execCtx, candidates []int, compact bool, w *Works
 // is still span-bounded for predicate shapes selectSpan deliberately declines.
 // The nil cancellation path never calls this helper, so its single whole-span
 // dispatch remains exactly as before.
-func selectSpanCancelable(
-	p *compiledPredicate,
+func (p *compiledPredicate) selectSpanCancelable(
 	dst []int,
 	cols [][]scalar,
 	lo, hi int,
@@ -697,7 +689,7 @@ func selectSpanCancelable(
 ) ([]int, error) {
 	const spanRows = cancellationCheckMask + 1
 	for lo < hi {
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			return dst, eval.errorOr(err)
 		}
 		end := min(lo+spanRows, hi)
@@ -712,7 +704,7 @@ func selectSpanCancelable(
 		}
 		lo = end
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return dst, eval.errorOr(err)
 	}
 	return dst, nil
@@ -767,7 +759,7 @@ func (ctx *execCtx) expandPairs(p *plan, j *planJoin, b *joinBinding, selected [
 		maxPairs = limit
 	}
 	for i, row := range selected {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			w.pairOuterScan, w.pairOuterRows = outerScan, outerRows
 			w.pairInner, w.pairInnerPair = inner, innerPair
 			return err
@@ -872,7 +864,7 @@ func (ctx *execCtx) locateSelected(
 			}
 		} else {
 			for i, row := range selected {
-				if err := cancellationCheckpoint(w.cancel, i); err != nil {
+				if err := w.cancel.checkpoint(i); err != nil {
 					return rows, err
 				}
 				rows = append(rows, w.storeRows[row])
@@ -882,7 +874,7 @@ func (ctx *execCtx) locateSelected(
 		// An uncompacted scan numbered its rows by position in the snapshot's
 		// live chunk/slot order, which is the order the live masks enumerate.
 		w.liveMasks = snapshot.AppendLiveMasks(w.liveMasks[:0])
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return rows, err
 		}
 		var err error
@@ -892,7 +884,7 @@ func (ctx *execCtx) locateSelected(
 		}
 	}
 	w.lateStoreRows = rows
-	return rows, cancellationError(w.cancel)
+	return rows, w.cancel.err()
 }
 
 // materializeFanOut is materializeSnapshot for a plan whose join produces pairs.

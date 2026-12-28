@@ -155,16 +155,16 @@ func (t *tx) pushMark(name string) {
 	if t.conn != nil {
 		frame.portalMark = t.conn.portals.Mark()
 	}
-	if depth := len(t.savepoints); depth < len(t.markSpare) && len(t.tables) <= 4 && t.ddl == nil {
+	if depth := len(t.savepoints); depth < len(t.markSpare) && t.tables.len() <= 4 && t.ddl == nil {
 		if t.markSpare[depth] == nil {
 			t.markSpare[depth] = &txMarkScratch{}
 		}
 		frame.scratch = t.markSpare[depth]
 		frame.tables = frame.scratch.entries[:0]
-	} else if len(t.tables) > 0 {
-		frame.tables = make([]savepointTableEntry, 0, len(t.tables))
+	} else if t.tables.len() > 0 {
+		frame.tables = make([]savepointTableEntry, 0, t.tables.len())
 	}
-	for tableName, state := range t.tables {
+	for tableName, state := range t.tables.all {
 		frame.markTable(tableName, state.writes.count(), state.stagedBytes)
 	}
 	t.savepoints = append(t.savepoints, frame)
@@ -223,8 +223,8 @@ func (t *tx) rollbackToSavepoint(name string) error {
 		restored := &t.savepoints[index]
 		restored.scratch = nil
 		restored.tableIdx = nil
-		restored.tables = make([]savepointTableEntry, 0, len(t.tables))
-		for tableName, state := range t.tables {
+		restored.tables = make([]savepointTableEntry, 0, t.tables.len())
+		for tableName, state := range t.tables.all {
 			restored.markTable(tableName, state.writes.count(), state.stagedBytes)
 		}
 		restored.ddlBackup = t.captureDDLSavepoint()
@@ -260,11 +260,11 @@ func (t *tx) restoreMark(index int) error {
 	t.releaseSince(&frame)
 	for i := range frame.tables {
 		entry := &frame.tables[i]
-		state := t.tables[entry.name]
+		state := t.tables.get(entry.name)
 		if state == nil {
 			continue
 		}
-		if err := restoreSavepointTable(state, &entry.mark); err != nil {
+		if err := state.restoreSavepoint(&entry.mark); err != nil {
 			return err
 		}
 	}
@@ -276,7 +276,7 @@ func (t *tx) restoreMark(index int) error {
 	for i := range frame.tables {
 		entry := &frame.tables[i]
 		orderLen, stagedBytes := entry.mark.orderLen, entry.mark.stagedBytes
-		if state := t.tables[entry.name]; state != nil {
+		if state := t.tables.get(entry.name); state != nil {
 			orderLen, stagedBytes = state.writes.count(), state.stagedBytes
 		}
 		entry.mark.reset(orderLen, stagedBytes)
@@ -322,7 +322,7 @@ func (t *tx) recordSavepointOverwrite(state *txTable, key string, at int, entry 
 	}
 }
 
-func restoreSavepointTable(state *txTable, mark *savepointTableMark) error {
+func (state *txTable) restoreSavepoint(mark *savepointTableMark) error {
 	if state == nil || mark == nil {
 		return nil
 	}

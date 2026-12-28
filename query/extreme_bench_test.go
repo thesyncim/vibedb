@@ -58,7 +58,7 @@ func BenchmarkSQLMinMaxTyped(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if countCursorRows(&cur) == 0 {
+				if cur.countRows() == 0 {
 					b.Fatal("no rows")
 				}
 			}

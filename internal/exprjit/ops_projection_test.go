@@ -30,30 +30,30 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 		}
 		// Check ARM64, AMD64, RV64 emission & static verification.
 		if vp.UsesF64 {
-			if _, _, err := EmitARM64F64(vp); err != nil {
+			if _, _, err := vp.EmitARM64F64(); err != nil {
 				t.Fatalf("op %s EmitARM64F64 failed: %v", m.Name, err)
 			}
-			if _, err := EmitAMD64F64(vp); err != nil {
+			if _, err := vp.EmitAMD64F64(); err != nil {
 				t.Fatalf("op %s EmitAMD64F64 failed: %v", m.Name, err)
 			}
-			if _, _, err := EmitRISCV64F64(vp); err != nil {
+			if _, _, err := vp.EmitRISCV64F64(); err != nil {
 				t.Fatalf("op %s EmitRISCV64F64 failed: %v", m.Name, err)
 			}
 		} else {
-			if _, _, err := EmitARM64(vp); err != nil {
+			if _, _, err := vp.EmitARM64(); err != nil {
 				t.Fatalf("op %s EmitARM64 failed: %v", m.Name, err)
 			}
-			if _, err := EmitAMD64(vp); err != nil {
+			if _, err := vp.EmitAMD64(); err != nil {
 				t.Fatalf("op %s EmitAMD64 failed: %v", m.Name, err)
 			}
-			if _, _, err := EmitRISCV64(vp); err != nil {
+			if _, _, err := vp.EmitRISCV64(); err != nil {
 				t.Fatalf("op %s EmitRISCV64 failed: %v", m.Name, err)
 			}
 		}
 		// Check fallback path runs cleanly (either 4x fast or full interpreter).
 		fbIn := buildCanonicalInput(vp, 17)
 		var fbRes EvalResult
-		if !evalFallbackFastNoNull(p, &fbIn, &fbRes) {
+		if !p.evalFallbackFastNoNull(&fbIn, &fbRes) {
 			if err := EvalInterpreted(p, &fbIn, &fbRes); err != nil {
 				t.Fatalf("op %s fallback failed: %v", m.Name, err)
 			}
@@ -77,54 +77,54 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 		}
 		switch {
 		case s == SinkHashGroupSum:
-			if _, _, _, err := EmitARM64Hash(vp); err != nil {
+			if _, _, _, err := vp.EmitARM64Hash(); err != nil {
 				t.Fatalf("sink %s EmitARM64Hash failed: %v", sm.Name, err)
 			}
-			if _, err := EmitAMD64Hash(vp); err != nil {
+			if _, err := vp.EmitAMD64Hash(); err != nil {
 				t.Fatalf("sink %s EmitAMD64Hash failed: %v", sm.Name, err)
 			}
-			if _, _, err := EmitRISCV64Hash(vp); err != nil {
+			if _, _, err := vp.EmitRISCV64Hash(); err != nil {
 				t.Fatalf("sink %s EmitRISCV64Hash failed: %v", sm.Name, err)
 			}
 		case s == SinkTopKF64:
 			// SinkTopKF64 executes via verified inline-heap evalTopKF64Fast / EvalInterpreted
 			// across all platforms; confirm native F64 emitters fail closed rather than
 			// emitting partial code.
-			if _, _, err := EmitARM64F64(vp); err == nil {
+			if _, _, err := vp.EmitARM64F64(); err == nil {
 				t.Fatalf("sink %s EmitARM64F64 unexpectedly succeeded", sm.Name)
 			}
-			if _, err := EmitAMD64F64(vp); err == nil {
+			if _, err := vp.EmitAMD64F64(); err == nil {
 				t.Fatalf("sink %s EmitAMD64F64 unexpectedly succeeded", sm.Name)
 			}
-			if _, _, err := EmitRISCV64F64(vp); err == nil {
+			if _, _, err := vp.EmitRISCV64F64(); err == nil {
 				t.Fatalf("sink %s EmitRISCV64F64 unexpectedly succeeded", sm.Name)
 			}
 			topIn := buildCanonicalInput(vp, 17)
 			var topGot EvalResult
-			if err := evalTopKF64Fast(p, &topIn, &topGot); err != nil {
+			if err := p.evalTopKF64Fast(&topIn, &topGot); err != nil {
 				t.Fatalf("sink %s evalTopKF64Fast failed: %v", sm.Name, err)
 			}
 			if topGot.Count != want.Count {
 				t.Fatalf("sink %s count mismatch got=%d want=%d", sm.Name, topGot.Count, want.Count)
 			}
 		case vp.UsesF64:
-			if _, _, err := EmitARM64F64(vp); err != nil {
+			if _, _, err := vp.EmitARM64F64(); err != nil {
 				t.Fatalf("sink %s EmitARM64F64 failed: %v", sm.Name, err)
 			}
-			if _, err := EmitAMD64F64(vp); err != nil {
+			if _, err := vp.EmitAMD64F64(); err != nil {
 				t.Fatalf("sink %s EmitAMD64F64 failed: %v", sm.Name, err)
 			}
-			if _, _, err := EmitRISCV64F64(vp); err != nil {
+			if _, _, err := vp.EmitRISCV64F64(); err != nil {
 				t.Fatalf("sink %s EmitRISCV64F64 failed: %v", sm.Name, err)
 			}
 		default:
-			if _, _, err := EmitARM64(vp); err != nil {
+			if _, _, err := vp.EmitARM64(); err != nil {
 				t.Fatalf("sink %s EmitARM64 failed: %v", sm.Name, err)
 			}
-			if _, err := EmitAMD64(vp); err != nil {
+			if _, err := vp.EmitAMD64(); err != nil {
 				t.Fatalf("sink %s EmitAMD64 failed: %v", sm.Name, err)
 			}
-			if _, _, err := EmitRISCV64(vp); err != nil {
+			if _, _, err := vp.EmitRISCV64(); err != nil {
 				t.Fatalf("sink %s EmitRISCV64 failed: %v", sm.Name, err)
 			}
 		}
@@ -491,9 +491,9 @@ func TestOpsProjectionDifferential50K(t *testing.T) {
 		// ARM64 emu
 		var aWords []uint32
 		if vp.UsesF64 {
-			aWords, _, err = EmitARM64F64(vp)
+			aWords, _, err = vp.EmitARM64F64()
 		} else {
-			aWords, _, err = EmitARM64(vp)
+			aWords, _, err = vp.EmitARM64()
 		}
 		if err != nil {
 			t.Fatalf("trial %d emit ARM64: %v", trial, err)
@@ -511,9 +511,9 @@ func TestOpsProjectionDifferential50K(t *testing.T) {
 		// AMD64 emu
 		var xCode []byte
 		if vp.UsesF64 {
-			xCode, err = EmitAMD64F64(vp)
+			xCode, err = vp.EmitAMD64F64()
 		} else {
-			xCode, err = EmitAMD64(vp)
+			xCode, err = vp.EmitAMD64()
 		}
 		if err != nil {
 			t.Fatalf("trial %d emit AMD64: %v", trial, err)
@@ -531,9 +531,9 @@ func TestOpsProjectionDifferential50K(t *testing.T) {
 		// RV64IM/D emu
 		var rWords []uint32
 		if vp.UsesF64 {
-			rWords, _, err = EmitRISCV64F64(vp)
+			rWords, _, err = vp.EmitRISCV64F64()
 		} else {
-			rWords, _, err = EmitRISCV64(vp)
+			rWords, _, err = vp.EmitRISCV64()
 		}
 		if err != nil {
 			t.Fatalf("trial %d emit RV64: %v", trial, err)
@@ -551,7 +551,7 @@ func TestOpsProjectionDifferential50K(t *testing.T) {
 		// Fallback check
 		fbIn := makeIn()
 		var fbRes EvalResult
-		if !evalFallbackFastNoNull(p, &fbIn, &fbRes) {
+		if !p.evalFallbackFastNoNull(&fbIn, &fbRes) {
 			if err := EvalInterpreted(p, &fbIn, &fbRes); err != nil {
 				t.Fatalf("trial %d fallback: %v", trial, err)
 			}
@@ -566,7 +566,7 @@ func TestOpsProjectionDifferential50K(t *testing.T) {
 			var wDF EvalResult
 			inDF := EvalInput{RowCount: rows, Cols: cols}
 			_ = EvalInterpreted(pDF, &inDF, &wDF)
-			if aw, _, e := EmitARM64NoNull(vpDF); e == nil {
+			if aw, _, e := vpDF.EmitARM64NoNull(); e == nil {
 				m := newEmuMem(pDF, &inDF, &EvalResult{})
 				if err := runARM64Emu(aw, m); err != nil {
 					t.Fatalf("trial %d ARM64NoNull DF: %v", trial, err)
@@ -578,7 +578,7 @@ func TestOpsProjectionDifferential50K(t *testing.T) {
 				}
 				checks++
 			}
-			if xc, e := EmitAMD64NoNull(vpDF); e == nil {
+			if xc, e := vpDF.EmitAMD64NoNull(); e == nil {
 				m := newEmuMem(pDF, &inDF, &EvalResult{})
 				if err := runAMD64Emu(xc, m); err != nil {
 					t.Fatalf("trial %d AMD64NoNull DF: %v", trial, err)
@@ -590,7 +590,7 @@ func TestOpsProjectionDifferential50K(t *testing.T) {
 				}
 				checks++
 			}
-			if rw, _, e := EmitRISCV64NoNull(vpDF); e == nil {
+			if rw, _, e := vpDF.EmitRISCV64NoNull(); e == nil {
 				m := newEmuMem(pDF, &inDF, &EvalResult{})
 				if err := runRISCV64Emu(rw, m); err != nil {
 					t.Fatalf("trial %d RV64NoNull DF: %v", trial, err)

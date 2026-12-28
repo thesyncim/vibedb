@@ -471,9 +471,9 @@ func (c *conn) rangeMutationRows(
 	fn func(key, document []byte) error,
 ) error {
 	if t.isColumnar() {
-		return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)
+		return t.rangeSnapshotRaw(snapshot, maxKeyBytes, fn)
 	}
-	prog := keyRangeProgram(t, where)
+	prog := t.keyRangeProgram(where)
 	bounds, bounded, empty, err := c.bindPrimaryRangeProgram(prog, args, maxKeyBytes)
 	if err != nil || empty {
 		return err
@@ -489,7 +489,7 @@ func (c *conn) rangeMutationRows(
 		}
 	}
 	if !bounded && !indexed {
-		return rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, fn)
+		return t.rangeSnapshotRaw(snapshot, maxKeyBytes, fn)
 	}
 	if schema := snapshot.TypedTupleSchema(); schema != nil {
 		visit := fn

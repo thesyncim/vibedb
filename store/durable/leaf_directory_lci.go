@@ -35,7 +35,7 @@ func getLeafDirLCIScratch() *leafDirLCIScratch {
 	return &leafDirLCIScratch{}
 }
 
-func putLeafDirLCIScratch(sc *leafDirLCIScratch) {
+func (sc *leafDirLCIScratch) release() {
 	if sc == nil {
 		return
 	}
@@ -101,7 +101,7 @@ func buildLeafDirLCI(router *storeio.ResidentPrimaryRouter, generation uint64) *
 		return d
 	}
 	sc := getLeafDirLCIScratch()
-	defer putLeafDirLCIScratch(sc)
+	defer sc.release()
 
 	if cap(sc.prefix) < len(firstFence) {
 		sc.prefix = make([]byte, len(firstFence))

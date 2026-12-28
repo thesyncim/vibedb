@@ -246,7 +246,7 @@ func TestFailedFirstTransactionCommitMayLeaveEmptyTableResidue(t *testing.T) {
 
 	connection := &conn{db: database}
 	database.mu.Lock()
-	conflicts := &database.tables["docs"].conflicts
+	conflicts := &database.tables.get("docs").conflicts
 	conflictRevision := conflicts.begin()
 	database.mu.Unlock()
 	var writes txWriteSet
@@ -258,7 +258,7 @@ func TestFailedFirstTransactionCommitMayLeaveEmptyTableResidue(t *testing.T) {
 	}
 	state.name = "docs"
 	transaction := &tx{
-		conn: connection, tables: map[string]*txTable{"docs": state},
+		conn: connection, tables: testNameTable(map[string]*txTable{"docs": state}),
 	}
 	connection.tx = transaction
 	if err := transaction.Commit(); err == nil {
@@ -269,7 +269,7 @@ func TestFailedFirstTransactionCommitMayLeaveEmptyTableResidue(t *testing.T) {
 	// failed apply can leave that empty durable file as documented residue; it
 	// must not retain the rejected document.
 	database.mu.RLock()
-	collection := database.tables["docs"].collection
+	collection := database.tables.get("docs").collection
 	database.mu.RUnlock()
 	if collection != nil {
 		snap, snapErr := collection.Snapshot()
@@ -1027,7 +1027,7 @@ func TestTransactionDeleteRetainsOneBoundedExistenceScratch(t *testing.T) {
 	_, transaction, keys := beginRawDocsTransaction(
 		t, firstDocument, secondDocument,
 	)
-	state := transaction.tables["docs"]
+	state := transaction.tables.get("docs")
 	for _, key := range keys {
 		if err := transaction.stage(state, key, nil, true); err != nil {
 			t.Fatal(err)
@@ -1069,13 +1069,13 @@ func TestFinishedTransactionReleasesRetainedState(t *testing.T) {
 	txWrites.insertValue("key", txMutation{bytes: make([]byte, 1<<20)})
 	transaction := &tx{
 		conn: connection,
-		tables: map[string]*txTable{
+		tables: testNameTable(map[string]*txTable{
 			"docs": {
 				name:           "docs",
 				writes:         txWrites,
 				validationTape: make([]vibejson.IndexEntry, 1024),
 			},
-		},
+		}),
 	}
 	connection.tx = transaction
 
@@ -1142,7 +1142,7 @@ func TestTransactionValidationTapeGrowsOnceAndReuses(t *testing.T) {
 func TestTransactionOversizedValuesNeverEnterPendingState(t *testing.T) {
 	base := []byte(`{"id":"base","payload":"intact"}`)
 	database, transaction, keys := beginRawDocsTransaction(t, base)
-	state := transaction.tables["docs"]
+	state := transaction.tables.get("docs")
 	tooLarge := `{"id":"base","payload":"` +
 		strings.Repeat("x", state.limits.MaxDocumentBytes) + `"}`
 
@@ -1198,7 +1198,7 @@ func TestTransactionOversizedValuesNeverEnterPendingState(t *testing.T) {
 	); !errors.Is(err, durable.ErrDocumentTooLarge) {
 		t.Fatalf("rollback oversized INSERT = %v, want ErrDocumentTooLarge", err)
 	}
-	rolledState := rolledBack.tables["docs"]
+	rolledState := rolledBack.tables.get("docs")
 	assertEmptyTransactionPending(t, rolledState)
 	if err := rolledBack.Rollback(); err != nil {
 		t.Fatal(err)
@@ -1259,7 +1259,7 @@ func TestFailedStatementDoesNotPartiallyChangeTransactionOverlay(t *testing.T) {
 
 func TestTransactionInsertPreflightsRemainingBatchRows(t *testing.T) {
 	_, transaction, _ := beginRawDocsTransaction(t)
-	state := transaction.tables["docs"]
+	state := transaction.tables.get("docs")
 	state.limits.MaxBatchDocuments = 64
 	var sql strings.Builder
 	sql.WriteString(`INSERT INTO docs VALUES `)
@@ -1288,7 +1288,7 @@ func TestTransactionInsertPreflightsRemainingBatchRows(t *testing.T) {
 
 func TestTransactionInsertEnforcesCumulativeBytesBeforeStaging(t *testing.T) {
 	_, transaction, _ := beginRawDocsTransaction(t)
-	state := transaction.tables["docs"]
+	state := transaction.tables.get("docs")
 	state.limits.MaxBatchBytes = 128
 	insert, err := query.PrepareDML(`INSERT INTO docs VALUES (?), (?)`)
 	if err != nil {
@@ -1312,7 +1312,7 @@ func TestTransactionInsertEnforcesCumulativeBytesBeforeStaging(t *testing.T) {
 func TestTransactionInsertCanReplacePendingDeleteAtBatchLimit(t *testing.T) {
 	base := []byte(`{"id":"base","payload":"before"}`)
 	_, transaction, keys := beginRawDocsTransaction(t, base)
-	state := transaction.tables["docs"]
+	state := transaction.tables.get("docs")
 	state.limits.MaxBatchDocuments = 1
 	if err := transaction.stage(state, keys[0], nil, true); err != nil {
 		t.Fatal(err)
@@ -1358,8 +1358,8 @@ func beginRawDocsTransaction(
 	database.mu.Lock()
 	_, setupErr := database.createTableLocked(create)
 	if setupErr == nil && len(documents) != 0 {
-		table := database.tables["docs"]
-		limits, limitsErr := tableMutationLimits(table)
+		table := database.tables.get("docs")
+		limits, limitsErr := table.mutationLimits()
 		if limitsErr != nil {
 			setupErr = limitsErr
 		}
@@ -1440,7 +1440,7 @@ func assertRawDocument(
 ) {
 	t.Helper()
 	database.mu.RLock()
-	collection := database.tables["docs"].collection
+	collection := database.tables.get("docs").collection
 	database.mu.RUnlock()
 	got, found, err := collection.AppendRaw(nil, []byte(key))
 	if err != nil {

@@ -189,7 +189,7 @@ type GroupByRewriteResult struct {
 // RewriteGroupBy simplifies GROUP BY keys using verified exact, null-safe
 // functional dependencies (including transitive chains A -> B -> C).
 // Duplicate keys are removed. Surviving key order is preserved. Allocates 0 B warm.
-func RewriteGroupBy(g *FDGraph, tableID uint32, groupKeys []uint32, sc *SOTACBOScratch) GroupByRewriteResult {
+func (g *FDGraph) RewriteGroupBy(tableID uint32, groupKeys []uint32, sc *SOTACBOScratch) GroupByRewriteResult {
 	var res GroupByRewriteResult
 	n := len(groupKeys)
 	if n == 0 {

@@ -307,8 +307,8 @@ func (v *CompactPrimaryStripeView) compactProjectionUnionFieldAt(
 	start := len(valueScratch)
 	if len(resolver.segments) == 1 {
 		var fieldOK bool
-		valueScratch, fieldOK = compactProjectionFieldAt(
-			&stream.view, denseOrd, valueScratch, field, &stream.state,
+		valueScratch, fieldOK = stream.view.projectionFieldAt(
+			denseOrd, valueScratch, field, &stream.state,
 		)
 		if !fieldOK {
 			return valueScratch[:start], false
@@ -319,7 +319,7 @@ func (v *CompactPrimaryStripeView) compactProjectionUnionFieldAt(
 		}
 		return valueScratch, true
 	}
-	return projectCanonicalObjectField(&stream.view, denseOrd, resolver, 1, valueScratch, field)
+	return stream.view.projectCanonicalObjectField(denseOrd, resolver, 1, valueScratch, field)
 }
 
 func compactProjectionRawFieldAt(
@@ -332,13 +332,12 @@ func compactProjectionRawFieldAt(
 	if stream.hole == UnifiedHoleContainer || stream.hole < 0 {
 		return valueScratch, false
 	}
-	return projectCanonicalObjectField(&stream.view, rowOrdinal, resolver, 0, valueScratch, field)
+	return stream.view.projectCanonicalObjectField(rowOrdinal, resolver, 0, valueScratch, field)
 }
 
 // A union column has already consumed the first path segment. A raw
 // document starts at the root. Both use the same bounded rendering buffer.
-func projectCanonicalObjectField(
-	stream *compactStreamView,
+func (stream *compactStreamView) projectCanonicalObjectField(
 	rowOrdinal int,
 	resolver *UnifiedHoleResolver,
 	firstSeg int,
@@ -346,7 +345,7 @@ func projectCanonicalObjectField(
 	field *UnifiedProjectionField,
 ) ([]byte, bool) {
 	var rawBuf [1024]byte
-	required, peak, bounded := compactProjectionValueLen(*stream, rowOrdinal)
+	required, peak, bounded := stream.projectionValueLen(rowOrdinal)
 	if !bounded || peak > len(rawBuf) {
 		return valueScratch, false
 	}

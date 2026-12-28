@@ -31,17 +31,17 @@ func (s *localSequence) with(state sequence.State) *localSequence {
 func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, error) {
 	tc := c.temps
 	names := sequenceNamespace{
-		sequence: func(name string) bool { return tc.sequences[name] != nil },
+		sequence: func(name string) bool { return tc.sequences.get(name) != nil },
 		relation: func(name string) string {
-			return relationKind(tc.tables[name] != nil, tc.views[name] != nil, tc.propertyGraphs[name] != nil)
+			return relationKind(tc.tables.get(name) != nil, tc.views.get(name) != nil, tc.propertyGraphs.get(name) != nil)
 		},
 		table: func(name string) (*tableMeta, bool) {
-			if t := tc.tables[name]; t != nil {
+			if t := tc.tables.get(name); t != nil {
 				return t.meta, true
 			}
 			return nil, false
 		},
-		count: len(tc.sequences),
+		count: tc.sequences.len(),
 	}
 	name, found, err := names.resolve(ddl)
 	if err != nil {
@@ -50,7 +50,7 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 	if !found {
 		return result{}, nil
 	}
-	seq := tc.sequences[name]
+	seq := tc.sequences.get(name)
 	switch {
 	case ddl.create != nil:
 		if err := names.checkOwner(ddl.create.Options); err != nil {
@@ -60,7 +60,7 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 		if err != nil {
 			return nil, err
 		}
-		tc.sequences[name] = newLocalSequence(name, state)
+		tc.sequences.set(name, newLocalSequence(name, state))
 	case ddl.alter != nil && ddl.alter.HasOwnerTo:
 		if err := c.checkOwnerChangeAllowed(ddl.alter.OwnerTo, "ALTER SEQUENCE OWNER TO"); err != nil {
 			return nil, err
@@ -69,7 +69,7 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 		// This controls pg_sequences.sequenceowner only, not privileges.
 		altered := *seq
 		altered.role = ddl.alter.OwnerTo
-		tc.sequences[name] = &altered
+		tc.sequences.set(name, &altered)
 	case ddl.alter != nil:
 		if err := names.checkOwnerChange(name, seq.table, ddl.alter.Options); err != nil {
 			return nil, err
@@ -79,14 +79,14 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 		if state, err = state.Alter(ddl.alter.Options); err != nil {
 			return nil, err
 		}
-		tc.sequences[name] = seq.with(state)
+		tc.sequences.set(name, seq.with(state))
 	default:
-		for table, t := range tc.tables {
+		for table, t := range tc.tables.all {
 			if err := checkSequenceUnused(name, table, t.meta); err != nil {
 				return nil, err
 			}
 		}
-		delete(tc.sequences, name)
+		tc.sequences.remove(name)
 	}
 	tc.epoch++
 	return result{}, nil
@@ -95,16 +95,16 @@ func (c *conn) execMemorySequence(ddl *preparedSequenceDDL) (sqldriver.Result, e
 // A column rename preserves its owned sequences. Dropping the column drops
 // those sequences with it. Replace metadata only after the row rewrite succeeds.
 func (tc *tempCatalog) alterOwnedSequenceColumn(table, column, replacement string) {
-	for name, seq := range tc.sequences {
+	for name, seq := range tc.sequences.all {
 		if seq.table != table || seq.column != column {
 			continue
 		}
 		if replacement == "" {
-			delete(tc.sequences, name)
+			tc.sequences.remove(name)
 			continue
 		}
 		renamed := *seq
 		renamed.column = replacement
-		tc.sequences[name] = &renamed
+		tc.sequences.set(name, &renamed)
 	}
 }

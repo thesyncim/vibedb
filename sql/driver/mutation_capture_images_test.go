@@ -287,7 +287,7 @@ func TestPrimaryDocumentDigestAcceptsCanonicalStagedOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := session.conn.tx.tables["digest_images"]
+	state := session.conn.tx.tables.get("digest_images")
 	visible, found, err := state.appendRaw(nil, key)
 	if err != nil || !found {
 		t.Fatalf("staged overlay = %s, found:%v err:%v", visible, found, err)

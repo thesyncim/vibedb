@@ -322,7 +322,7 @@ func TestVRS1SecondaryPredicatesAndOrderByParity(t *testing.T) {
 				t.Fatalf("top row after INSERT = (%d, %d), want (%d, 9999999)", topID, topVal, rows+1)
 			}
 			db.connector.db.mu.RLock()
-			col := db.connector.db.tables["items"].collection
+			col := db.connector.db.tables.get("items").collection
 			db.connector.db.mu.RUnlock()
 			liveIdx, liveDelta, liveOK := col.AttachedVRS1LiveWithDelta()
 			liveRows := 0

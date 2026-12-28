@@ -206,7 +206,7 @@ func (d *database) loadSequenceCatalog() error {
 			return fmt.Errorf("vibedb: decode SQL sequence state: %w", err)
 		}
 	}
-	for name, meta := range d.catalog.Sequences {
+	for name, meta := range d.catalog.Sequences.all {
 		if meta == nil {
 			return fmt.Errorf("vibedb: SQL sequence %q has null catalog metadata", name)
 		}

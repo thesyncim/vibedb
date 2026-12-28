@@ -42,7 +42,7 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 	if len(expr.Whens) == 0 {
 		return 0, fmt.Errorf("query: scalar CASE has no WHEN arms")
 	}
-	if err := validateTypedCaseResultDomains(s, expr); err != nil {
+	if err := s.validateTypedCaseResultDomains(expr); err != nil {
 		return 0, err
 	}
 	root := int32(len(r.nodes))
@@ -224,7 +224,7 @@ func (r *statementScalar) compileCase(s *Statement, expr *sqlast.ScalarExpr) (in
 		program.fallbackDom = caseDomainNull
 	}
 	program.domain = domain
-	if err := inferTypedCaseParameterTypes(s, expr, &program); err != nil {
+	if err := s.inferTypedCaseParameterTypes(expr, &program); err != nil {
 		return 0, err
 	}
 	r.cases[caseIndex] = program

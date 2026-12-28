@@ -269,8 +269,7 @@ func (b *Batch) StageBuiltMaterializationTarget(
 		)
 	}
 	header, _, openErr := OpenPage(after)
-	if openErr != nil || header.StoreID != view.Header().StoreID ||
-		!materializationPageHeaderMatchesRef(header, target.Ref) {
+	if openErr != nil || !header.matches(view.Header().StoreID, target.Ref) {
 		return fmt.Errorf(
 			"%w: materialization built after-image", ErrInvalidWrite,
 		)

@@ -124,11 +124,11 @@ type tinOrdinalTable struct {
 	liveRows            int
 }
 
-// copyTinOrdinals creates a COW derivation table sharing base's immutable key,
+// copyOrdinals creates a COW derivation table sharing base's immutable key,
 // slot, key-to-ordinal, leaf-ref, and bucket-key base tables without copying
 // O(N) structures. When an uncompacted delta grows past half its base plus a
 // small floor, it flattens once to keep amortized derivation cost O(1).
-func copyTinOrdinals(base *tinSnapshotBuild) *tinOrdinalTable {
+func (base *tinSnapshotBuild) copyOrdinals() *tinOrdinalTable {
 	t := &tinOrdinalTable{
 		liveRows: base.liveRows,
 	}

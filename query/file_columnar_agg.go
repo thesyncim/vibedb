@@ -43,7 +43,7 @@ func float64MaxPG(cur, v float64) float64 {
 	return cur
 }
 
-func mergeColumnarAggState(dst, src *columnarAggState) bool {
+func (dst *columnarAggState) merge(src *columnarAggState) bool {
 	if src.count == 0 && !src.hasExtreme {
 		return true
 	}
@@ -103,74 +103,59 @@ func mergeColumnarAggState(dst, src *columnarAggState) bool {
 	return true
 }
 
-func accumulateColumnarAggColumns(
-	planCols []planColumn,
-	b *columnbatch.Batch,
-	valToBatch []int,
-	numToBatch []int,
-	aggs []columnarAggState,
-	sel []uint16,
-	filtered bool,
-) bool {
-	for ci, pc := range planCols {
+func (p *plan) resetColumnarAggs(aggs []columnarAggState) []columnarAggState {
+	if cap(aggs) < len(p.columns) {
+		aggs = make([]columnarAggState, len(p.columns))
+	} else {
+		aggs = aggs[:len(p.columns)]
+	}
+	for i, col := range p.columns {
+		aggs[i].reset(col.agg)
+	}
+	return aggs
+}
+
+func (p *plan) emitColumnarAggs(e *Exec, aggs []columnarAggState) error {
+	r := &e.Result
+	if err := r.prepare(p, 1); err != nil {
+		return err
+	}
+	for i := range p.columns {
+		cell, err := aggs[i].finalizeCell(&e.Workspace, r)
+		if err != nil {
+			return err
+		}
+		r.Columns[i].Cells[0] = cell
+	}
+	return nil
+}
+
+func (p *plan) accumulateColumnarSingleRowBatch(
+	sc *fileColumnarScratch, b *columnbatch.Batch, aggs []columnarAggState,
+	where *compiledPredicate, pred *columnarPredScratch, sel []uint16,
+) error {
+	sel, active, err := where.filterColumnar(b, sc.valToBatch, sel, pred)
+	if err != nil || active == 0 {
+		return err
+	}
+	for ci, pc := range p.columns {
 		st := &aggs[ci]
 		switch pc.agg {
 		case aggCount:
 			if pc.value < 0 {
-				if filtered {
-					st.count += int64(len(sel))
-				} else {
-					st.count += int64(b.Rows)
-				}
-			} else {
-				slot := valToBatch[pc.value]
-				if slot >= 0 {
-					if filtered {
-						st.count += columnbatch.CountNonNull(&b.Cols[slot], sel)
-					} else {
-						st.count += columnbatch.CountNonNull(&b.Cols[slot], nil)
-					}
-				}
+				st.count += int64(active)
+			} else if slot := sc.valToBatch[pc.value]; slot >= 0 {
+				st.count += columnbatch.CountNonNull(&b.Cols[slot], sel)
 			}
 		case aggSum, aggAvg, aggMin, aggMax:
 			if pc.num < 0 {
-				// A textual MIN/MAX (TypeBytes) folds in the row engine.
-				return false
+				// Textual MIN/MAX folds in the row engine.
+				return errColumnarNeedFallback
 			}
-			slot := numToBatch[pc.num]
-			if slot < 0 {
-				continue
-			}
-			if !accumulateColumnarBatchAgg(st, &b.Cols[slot], sel, filtered) {
-				return false
+			if slot := sc.numToBatch[pc.num]; slot >= 0 && !st.accumulateBatch(&b.Cols[slot], sel) {
+				return errColumnarNeedFallback
 			}
 		}
-	}
-	return true
-}
-
-func (p *plan) accumulateColumnarSingleRowBatch(
-	b *columnbatch.Batch,
-	valToBatch []int,
-	numToBatch []int,
-	aggs []columnarAggState,
-	pred *columnarPredScratch,
-) error {
-	var sel []uint16
-	filtered := false
-	if p.where != nil {
-		var ok bool
-		sel, ok = evalColumnarPredicate(p.where, b, valToBatch, nil, pred)
-		if !ok {
-			return errColumnarNeedFallback
-		}
-		filtered = true
-		if len(sel) == 0 {
-			return nil
-		}
-	}
-	if !accumulateColumnarAggColumns(p.columns, b, valToBatch, numToBatch, aggs, sel, filtered) {
-		return errColumnarNeedFallback
 	}
 	return nil
 }
@@ -187,7 +172,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	stats ExecStats,
 ) (bool, error) {
 	if p.hasLimit && p.limit == 0 {
-		if err := prepareResult(&e.Result, p, 0); err != nil {
+		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
 		stats.Workers = 1
@@ -202,14 +187,13 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	// scanning or decoding any columnar leaves.
 	if p.where == nil && p.allColumnarCountStar() {
 		r := &e.Result
-		if err := prepareResult(r, p, 1); err != nil {
+		if err := r.prepare(p, 1); err != nil {
 			return true, err
 		}
 		cnt := int64(snapshot.Len())
 		for i := range p.columns {
 			r.Columns[i].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(cnt)}
 		}
-		r.RowCount = 1
 		stats.Workers = 1
 		stats.RowsScanned = 0
 		stats.Batches = 0
@@ -220,15 +204,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		return true, nil
 	}
 
-	numCols := len(p.columns)
-	if cap(sc.aggs) < numCols {
-		sc.aggs = make([]columnarAggState, numCols)
-	} else {
-		sc.aggs = sc.aggs[:numCols]
-	}
-	for i, col := range p.columns {
-		sc.aggs[i].reset(col.agg)
-	}
+	sc.aggs = p.resetColumnarAggs(sc.aggs)
 
 	var rowsScanned uint64
 	var batches uint64
@@ -241,32 +217,25 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	var scanErr error
 	if workers == 1 {
 		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
+			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 				return err
 			}
-			return p.accumulateColumnarSingleRowBatch(b, sc.valToBatch, sc.numToBatch, sc.aggs, &sc.pred)
+			return p.accumulateColumnarSingleRowBatch(sc, b, sc.aggs, p.where, &sc.pred, nil)
 		})
 	} else {
 		ws := sc.ensureWorkers(workers)
 		for w := 0; w < workers; w++ {
-			if cap(ws[w].aggs) < numCols {
-				ws[w].aggs = make([]columnarAggState, numCols)
-			} else {
-				ws[w].aggs = ws[w].aggs[:numCols]
-			}
-			for i, col := range p.columns {
-				ws[w].aggs[i].reset(col.agg)
-			}
+			ws[w].aggs = p.resetColumnarAggs(ws[w].aggs)
 			ws[w].rowsScanned = 0
 			ws[w].batches = 0
 			ws[w].peakRows = 0
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
 			ww := &ws[w]
-			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 				return err
 			}
-			return p.accumulateColumnarSingleRowBatch(b, sc.valToBatch, sc.numToBatch, ww.aggs, &ww.pred)
+			return p.accumulateColumnarSingleRowBatch(sc, b, ww.aggs, p.where, &ww.pred, nil)
 		})
 		if scanErr == nil {
 			for w := 0; w < workers; w++ {
@@ -277,7 +246,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 					peakRows = ww.peakRows
 				}
 				for ci := range p.columns {
-					if !mergeColumnarAggState(&sc.aggs[ci], &ww.aggs[ci]) {
+					if !sc.aggs[ci].merge(&ww.aggs[ci]) {
 						scanErr = errColumnarNeedFallback
 						break
 					}
@@ -295,19 +264,9 @@ func (p *plan) runFileColumnarSingleRowAgg(
 		return true, scanErr
 	}
 
-	// Materialize the single aggregate result row into e.Result (0 allocs warm).
-	r := &e.Result
-	if err := prepareResult(r, p, 1); err != nil {
+	if err := p.emitColumnarAggs(e, sc.aggs); err != nil {
 		return true, err
 	}
-	for i := range p.columns {
-		cell, err := finalizeColumnarAggCell(&sc.aggs[i], &e.Workspace, r)
-		if err != nil {
-			return true, err
-		}
-		r.Columns[i].Cells[0] = cell
-	}
-	r.RowCount = 1
 
 	stats.Workers = workers
 	stats.RowsScanned = rowsScanned
@@ -319,15 +278,7 @@ func (p *plan) runFileColumnarSingleRowAgg(
 	return true, nil
 }
 
-func accumulateColumnarBatchAgg(
-	st *columnarAggState,
-	col *columnbatch.Column,
-	sel []uint16,
-	filtered bool,
-) bool {
-	if !filtered {
-		sel = nil
-	}
+func (st *columnarAggState) accumulateBatch(col *columnbatch.Column, sel []uint16) bool {
 	switch col.Type {
 	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 		st.colType = col.Type
@@ -433,7 +384,7 @@ func accumulateColumnarBatchAgg(
 	return false
 }
 
-func finalizeColumnarAggCell(st *columnarAggState, w *Workspace, r *Result) (Cell, error) {
+func (st *columnarAggState) finalizeCell(w *Workspace, r *Result) (Cell, error) {
 	switch st.kind {
 	case aggCount:
 		return Cell{kind: TypeNumber, flag: cellInteger, word: uint64(st.count)}, nil

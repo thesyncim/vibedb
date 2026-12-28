@@ -2,7 +2,6 @@ package codec
 
 import (
 	"encoding/binary"
-	"hash/crc32"
 	"math"
 	"math/bits"
 
@@ -56,10 +55,8 @@ func EncodeXCR1Into(dst []byte, cols []XCR1Column, sc *XCR1Scratch) ([]byte, err
 	binary.LittleEndian.PutUint32(out[6:10], uint32(rows))
 	binary.LittleEndian.PutUint16(out[10:12], uint16(len(cols)))
 	binary.LittleEndian.PutUint32(out[12:16], uint32(bodyLen))
-	binary.LittleEndian.PutUint32(out[16:20], crc32.Checksum(out[0:16], xcrCRCTable))
-
-	bodyCRC := crc32.Checksum(out[bodyStart:], xcrCRCTable)
-	out = binary.LittleEndian.AppendUint32(out, bodyCRC)
+	out = binary.LittleEndian.AppendUint32(out, 0)
+	putFrameCRCs(out, xcrHeaderLen)
 	return out, nil
 }
 
@@ -216,7 +213,7 @@ func encodeBestXCR1Bytes(ci, rows int, vals [][]byte, nulls []byte, sc *XCR1Scra
 func buildBytesDict(ci, rows int, vals [][]byte, nulls []byte, sc *XCR1Scratch) bool {
 	sc.byteDict.Reset()
 	sc.dictSlab.Reset()
-	codes := growUint32(sc.colCodes[ci], rows)
+	codes := resizeScratch(sc.colCodes[ci], rows)
 	for i := range rows {
 		if isNullAt(nulls, i) {
 			codes[i] = 0
@@ -330,7 +327,7 @@ func (sc *XCR1Scratch) setFORCodes(ci int, vals []int64, minV int64, span uint64
 		sc.colDictOK[ci] = false
 		return
 	}
-	codes := growUint32(sc.colCodes[ci], len(vals))
+	codes := resizeScratch(sc.colCodes[ci], len(vals))
 	for i, v := range vals {
 		codes[i] = uint32(uint64(v) - uint64(minV))
 	}
@@ -378,7 +375,7 @@ func putUintDeltas(dst []byte, vals []int64, minV int64, wb int) {
 func buildInt64Dict(ci, rows int, vals []int64, nulls []byte, sc *XCR1Scratch) bool {
 	sc.intDict.reset(min(rows, xcrMaxDictCard))
 	sc.intVals = sc.intVals[:0]
-	codes := growUint32(sc.colCodes[ci], rows)
+	codes := resizeScratch(sc.colCodes[ci], rows)
 	for i := range rows {
 		if isNullAt(nulls, i) {
 			codes[i] = 0
@@ -427,8 +424,8 @@ func tryBestFDCat(ci, rows int, cardY uint32, yCodes []uint32, yNulls []byte, be
 
 		// Fast strided Boyer-Moore sample pre-screen (no hash table) to reject
 		// uncorrelated parents before probing the pair counts.
-		sc.modalCodes = growUint32(sc.modalCodes, int(cardX))
-		sc.modalCounts = growUint32(sc.modalCounts, int(cardX))
+		sc.modalCodes = resizeScratch(sc.modalCodes, int(cardX))
+		sc.modalCounts = resizeScratch(sc.modalCounts, int(cardX))
 		if cardY > 1 && rows >= 1024 {
 			step := (rows / 512) | 1
 			clear(sc.modalCodes)
@@ -562,8 +559,8 @@ func (sc *XCR1Scratch) voteModalInts(parent int, vals []int64, yNulls []byte) {
 	cardX := sc.colCards[parent]
 	xCodes := sc.colCodes[parent]
 	xNulls := sc.colNulls[parent]
-	sc.modalInts = growInt64(sc.modalInts, int(cardX))
-	sc.modalCounts = growUint32(sc.modalCounts, int(cardX))
+	sc.modalInts = resizeScratch(sc.modalInts, int(cardX))
+	sc.modalCounts = resizeScratch(sc.modalCounts, int(cardX))
 	clear(sc.modalInts)
 	clear(sc.modalCounts)
 	for i := range vals {

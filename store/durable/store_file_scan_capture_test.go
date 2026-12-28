@@ -16,7 +16,7 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	overlay.directoryReady.Store(true)
 
 	// Clean overlay (bucketCount == 0) must not allocate or touch the 16 KiB directory.
-	got, err := capturePrimaryCurrentScanOverlay(nil, overlay)
+	got, err := overlay.captureForScan(nil)
 	if err != nil {
 		t.Fatalf("clean capture error: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	overlay.setBucketHead(slotB, 2)
 	overlay.bucketCount.Store(2)
 
-	got, err = capturePrimaryCurrentScanOverlay(got, overlay)
+	got, err = overlay.captureForScan(got)
 	if err != nil {
 		t.Fatalf("dirty capture error: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 	overlay.setBucketHead(slotA, 0)
 	overlay.setBucketHead(slotB, 0)
 	overlay.bucketCount.Store(0)
-	got, err = capturePrimaryCurrentScanOverlay(got, overlay)
+	got, err = overlay.captureForScan(got)
 	if err != nil {
 		t.Fatalf("post-clean capture error: %v", err)
 	}
@@ -80,10 +80,10 @@ func TestPrimaryCurrentScanOverlayCaptureCleanAndDirty(t *testing.T) {
 			t.Fatalf("dirtyMask[%d] = %#x, want 0", w, m)
 		}
 	}
-	releasePrimaryCurrentScanOverlayCapture(got)
+	got.release()
 
 	allocs := alloctest.PerRun(200, func() {
-		c, cErr := capturePrimaryCurrentScanOverlay(nil, overlay)
+		c, cErr := overlay.captureForScan(nil)
 		if cErr != nil || c != nil {
 			t.Fatalf("warm clean capture failed: %v %v", c, cErr)
 		}
@@ -99,7 +99,7 @@ func BenchmarkPrimaryCurrentScanOverlayCaptureClean(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		got, err := capturePrimaryCurrentScanOverlay(nil, overlay)
+		got, err := overlay.captureForScan(nil)
 		if err != nil || got != nil {
 			b.Fatal(err)
 		}
@@ -127,11 +127,11 @@ func TestPrimaryCurrentScanOverlayCaptureAfterDisplacingLeafFolds(t *testing.T) 
 		overlay.publishBatch(&prepared)
 	}
 	overlay.markBucketFolded(first, 2)
-	got, err := capturePrimaryCurrentScanOverlay(nil, overlay)
+	got, err := overlay.captureForScan(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer releasePrimaryCurrentScanOverlayCapture(got)
+	defer got.release()
 	if a, b := got.head(first), got.head(second); a != 0 || b != 2 {
 		t.Fatalf("heads = %d, %d, want 0, 2", a, b)
 	}
@@ -144,7 +144,7 @@ func TestPrimaryCurrentScanCaptureCacheSurvivesGCAndBoundsCap(t *testing.T) {
 	ptrs := make([]*primaryCurrentScanOverlayCapture, primaryCurrentScanCaptureCacheCap+3)
 	for i := range ptrs {
 		ptrs[i] = new(primaryCurrentScanOverlayCapture)
-		releasePrimaryCurrentScanOverlayCapture(ptrs[i])
+		ptrs[i].release()
 	}
 	retained := 0
 	for i := range primaryCurrentScanCaptureSlots {
@@ -169,11 +169,11 @@ func TestPrimaryCurrentScanCaptureCacheSurvivesGCAndBoundsCap(t *testing.T) {
 	if !found {
 		t.Fatal("cached overlay capture directory was dropped across GC")
 	}
-	releasePrimaryCurrentScanOverlayCapture(got)
+	got.release()
 
 	if a := alloctest.PerRun(500, func() {
 		d := acquirePrimaryCurrentScanOverlayCapture()
-		releasePrimaryCurrentScanOverlayCapture(d)
+		d.release()
 	}); a != 0 {
 		t.Fatalf("warm capture acquire/release allocs = %.2f, want 0", a)
 	}
@@ -199,10 +199,10 @@ func BenchmarkPrimaryCurrentScanOverlayCaptureDirty(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		got, err := capturePrimaryCurrentScanOverlay(nil, overlay)
+		got, err := overlay.captureForScan(nil)
 		if err != nil || got == nil {
 			b.Fatal(err)
 		}
-		releasePrimaryCurrentScanOverlayCapture(got)
+		got.release()
 	}
 }

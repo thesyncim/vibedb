@@ -9,8 +9,8 @@ func (l *Layered) Match(q Query, scratch *SealedReadScratch, out []DocID) ([]Doc
 	if l.plain() {
 		return l.base.Match(q, scratch, out)
 	}
-	rs, pooled := borrowScratch(scratch)
-	defer releaseScratch(rs, pooled)
+	rs, pooled := scratch.borrow()
+	defer rs.release(pooled)
 	base := len(out)
 	out = matchInto(rs.bindLayered(l), &rs.qs, q, out)
 	if _, err := rs.unbindLayered(); err != nil {
@@ -28,8 +28,8 @@ func (l *Layered) RefreshScoreStats(q Query, st *ScoreStats, scratch *SealedRead
 	if st == nil {
 		st = &ScoreStats{}
 	}
-	rs, pooled := borrowScratch(scratch)
-	defer releaseScratch(rs, pooled)
+	rs, pooled := scratch.borrow()
+	defer rs.release(pooled)
 	refreshScoreStats(rs.bindLayered(l), &rs.qs, q, st)
 	if _, err := rs.unbindLayered(); err != nil {
 		return st, err
@@ -64,8 +64,8 @@ func (l *Layered) ScoreFilteredWithResolver(q Query, topK int, fs *filterset.Fil
 	if l.plain() {
 		return l.base.ScoreFilteredWithResolver(q, topK, fs, res, scratch, out)
 	}
-	rs, pooled := borrowScratch(scratch)
-	defer releaseScratch(rs, pooled)
+	rs, pooled := scratch.borrow()
+	defer rs.release(pooled)
 	ls := rs.bindLayered(l)
 	base := len(out)
 	var kst StreamStats

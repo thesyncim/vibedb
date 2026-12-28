@@ -83,7 +83,7 @@ func corruptReplicatedApplyTableForTest(
 	core := database.connector.db
 	core.mu.Lock()
 	defer core.mu.Unlock()
-	table := core.tables[identity.UserTable]
+	table := core.tables.get(identity.UserTable)
 	if core.checkpointGroup == nil || core.replicatedApplyTable == nil ||
 		table == nil || table.collection == nil {
 		t.Fatal("replicated apply checkpoint group is unavailable")
@@ -205,7 +205,7 @@ func testReplicatedApplyKey(t testing.TB, database *Database, document []byte) [
 	t.Helper()
 	core := database.connector.db
 	core.mu.RLock()
-	table := core.tables["docs"]
+	table := core.tables.get("docs")
 	key, err := documentKey(document, table.meta.PrimaryKey, table.primary, table.collection.MaxKeyBytes())
 	core.mu.RUnlock()
 	if err != nil {
@@ -236,7 +236,7 @@ func TestReplicatedApplyUsesReplayBackedCheckpointGroup(t *testing.T) {
 	core.mu.RLock()
 	group := core.checkpointGroup
 	system := core.replicatedApplyTable
-	user := core.tables[base.UserTable].collection
+	user := core.tables.get(base.UserTable).collection
 	capture := core.replicatedCaptureTable
 	core.mu.RUnlock()
 	if group == nil {
@@ -351,7 +351,7 @@ func TestReplicatedApplyAuthenticatesAndMaintainsNativeExactIndexes(t *testing.T
 	probe := func(raw []byte) [][]byte {
 		t.Helper()
 		core.mu.RLock()
-		collection := core.tables[base.UserTable].collection
+		collection := core.tables.get(base.UserTable).collection
 		core.mu.RUnlock()
 		snapshot, err := collection.Snapshot()
 		if err != nil {
@@ -525,8 +525,8 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 	}
 	core := database.connector.db
 	core.mu.RLock()
-	baseTable := core.tables["docs"].collection
-	globalTable := core.tables["email_claims"].collection
+	baseTable := core.tables.get("docs").collection
+	globalTable := core.tables.get("email_claims").collection
 	systemTable := core.replicatedApplyTable
 	captureTable := core.replicatedCaptureTable
 	group := core.checkpointGroup
@@ -713,8 +713,8 @@ func TestReplicatedApplyServesAuthenticatedBaseAndGlobalRelationBundle(t *testin
 	}
 	reopenedCore := reopened.connector.db
 	reopenedCore.mu.RLock()
-	reopenedBase := reopenedCore.tables["docs"].collection
-	reopenedGlobal := reopenedCore.tables["email_claims"].collection
+	reopenedBase := reopenedCore.tables.get("docs").collection
+	reopenedGlobal := reopenedCore.tables.get("email_claims").collection
 	reopenedGroup := reopenedCore.checkpointGroup
 	reopenedCore.mu.RUnlock()
 	if value, found, readErr := reopenedBase.AppendRaw(nil, baseKey); readErr != nil ||
@@ -1197,7 +1197,7 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 		core.catalog.ReplicatedApply.Sidecars != canonicalReplicatedApplySidecarsForLimits(identity.SystemLimits) ||
 		core.replicatedApplyTable.SealedRecoveryJournalBytes() !=
 			identity.Sidecars.SystemRecoveryJournalBytes ||
-		len(core.catalog.Tables) != 1 || core.tables["docs"] == nil {
+		core.catalog.Tables.len() != 1 || core.tables.get("docs") == nil {
 		core.mu.RUnlock()
 		t.Fatal("activation did not retain one visible table plus hidden participant")
 	}
@@ -1218,7 +1218,7 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	valid := testReplicatedApplyCommand(base, epoch, 2, replication.Mutation{
 		Kind: replication.MutationPut, Key: validKey, Value: validDocument,
 	})
-	beforeClock := core.tables["docs"].conflicts.observe()
+	beforeClock := core.tables.get("docs").conflicts.observe()
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(3), valid); err != nil {
 		t.Fatalf("apply valid PUT: %v", err)
 	}
@@ -1228,10 +1228,10 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	if _, format := completionResult(t, claim, valid); format != replicatedstate.ResultFormatMutation {
 		t.Fatalf("valid result format = %d, want current format", format)
 	}
-	if after := core.tables["docs"].conflicts.observe(); after <= beforeClock {
+	if after := core.tables.get("docs").conflicts.observe(); after <= beforeClock {
 		t.Fatalf("conflict clock did not advance: before=%d after=%d", beforeClock, after)
 	}
-	got, found, err := core.tables["docs"].collection.AppendRaw(nil, validKey)
+	got, found, err := core.tables.get("docs").collection.AppendRaw(nil, validKey)
 	if err != nil || !found || !bytes.Equal(got, validDocument) {
 		t.Fatalf("stored row = %q,%v,%v", got, found, err)
 	}
@@ -1240,18 +1240,18 @@ func TestReplicatedApplyActivateValidateAndExactReopen(t *testing.T) {
 	invalid := testReplicatedApplyCommand(base, epoch, 3, replication.Mutation{
 		Kind: replication.MutationPut, Key: wrongKey, Value: []byte(`{"id":"b"}`),
 	})
-	beforeRefusalClock := core.tables["docs"].conflicts.observe()
+	beforeRefusalClock := core.tables.get("docs").conflicts.observe()
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(4), invalid); err != nil {
 		t.Fatalf("apply invalid PUT refusal: %v", err)
 	}
-	if after := core.tables["docs"].conflicts.observe(); after != beforeRefusalClock {
+	if after := core.tables.get("docs").conflicts.observe(); after != beforeRefusalClock {
 		t.Fatalf("definite pre-user refusal advanced conflict clock: before=%d after=%d",
 			beforeRefusalClock, after)
 	}
 	if got := completionResultCode(t, claim, invalid); got != replicatedstate.ResultInvalidDocument {
 		t.Fatalf("invalid result = %d, want invalid-document", got)
 	}
-	if _, found, err := core.tables["docs"].collection.AppendRaw(nil, wrongKey); err != nil || found {
+	if _, found, err := core.tables.get("docs").collection.AppendRaw(nil, wrongKey); err != nil || found {
 		t.Fatalf("invalid PUT durable row found=%v err=%v", found, err)
 	}
 
@@ -1487,7 +1487,7 @@ func TestReplicatedApplyPlacementRangeAndAdmissionParity(t *testing.T) {
 		t.Fatalf("present in-range DELETE = %d", code)
 	}
 	validator := newReplicatedSQLMutationValidator(
-		base, database.connector.db.tables["docs"], options.Placement,
+		base, database.connector.db.tables.get("docs"), options.Placement,
 	)
 	if got := validator.ValidateDelete(upper.key, upper.document, true); got != replicatedstate.MutationValidationWrongShard {
 		t.Fatalf("pure present wrong-shard DELETE validation = %d", got)
@@ -1514,7 +1514,7 @@ func TestReplicatedApplyPlacementRangeAndAdmissionParity(t *testing.T) {
 func TestReplicatedSQLPlacementValidatorEscapedStringAndClosedScalarSet(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "placement-validator")
 	defer database.Close()
-	table := database.connector.db.tables["docs"]
+	table := database.connector.db.tables.get("docs")
 	profile := testReplicatedApplyOptions().Placement
 	validator := newReplicatedSQLMutationValidator(base, table, profile)
 
@@ -1553,7 +1553,7 @@ func TestReplicatedSQLPlacementValidatorEscapedStringAndClosedScalarSet(t *testi
 func TestReplicatedSQLPlacementValidatorCanonicalNumberParity(t *testing.T) {
 	_, database, base := bindReplicatedApplyTestRoot(t, "placement-number")
 	defer database.Close()
-	table := database.connector.db.tables["docs"]
+	table := database.connector.db.tables.get("docs")
 	number, err := distribution.NewNumber("1")
 	if err != nil {
 		t.Fatal(err)
@@ -1872,7 +1872,7 @@ func TestReplicatedApplyActivationPublicationSettlement(t *testing.T) {
 		if got := completionResultCode(t, claim, command); got != replicatedstate.ResultApplied {
 			t.Fatalf("transaction result after definite cleanup = %d, want applied", got)
 		}
-		stored, found, readErr := core.tables["docs"].collection.AppendRaw(nil, key)
+		stored, found, readErr := core.tables.get("docs").collection.AppendRaw(nil, key)
 		if readErr != nil || !found || !bytes.Equal(stored, document) {
 			t.Fatalf(
 				"row after definite cleanup = %q,%v,%v, want %s",
@@ -2552,7 +2552,7 @@ func TestReplicatedApplyObserverConservativelyPublishesUnknownOutcome(t *testing
 	// the durability contract this regression exercises.
 	restore := durable.InstallCheckpointGroupDecisionAppendFaultForFacadeTest()
 	t.Cleanup(restore)
-	clock := &database.connector.db.tables["docs"].conflicts
+	clock := &database.connector.db.tables.get("docs").conflicts
 	before := clock.observe()
 	if _, err := claim.ApplyNormal(testReplicatedApplyMeta(3), command); !errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 		t.Fatalf("decision-append apply = %v, want unknown outcome", err)
@@ -2613,7 +2613,7 @@ func TestReplicatedApplyNormalBatchPublishesNetNoopConflictUnion(t *testing.T) {
 		{Meta: testReplicatedApplyMeta(5), Data: deleteCommand},
 	}
 	core := database.connector.db
-	clock := &core.tables["docs"].conflicts
+	clock := &core.tables.get("docs").conflicts
 	beforeClock := clock.observe()
 	beforeStats := core.checkpointGroup.Stats()
 	witnesses := make([][32]byte, len(entries))
@@ -2634,7 +2634,7 @@ func TestReplicatedApplyNormalBatchPublishesNetNoopConflictUnion(t *testing.T) {
 		afterStats.Updates != beforeStats.Updates+1 {
 		t.Fatalf("batch group stats = before %+v after %+v", beforeStats, afterStats)
 	}
-	if _, found, err := core.tables["docs"].collection.AppendRaw(nil, key); err != nil || found {
+	if _, found, err := core.tables.get("docs").collection.AppendRaw(nil, key); err != nil || found {
 		t.Fatalf("net-noop user row = found %v, err %v", found, err)
 	}
 }
@@ -3196,7 +3196,7 @@ func TestReplicatedApplyTransactionByteFloorIsMandatoryAndExact(t *testing.T) {
 	defer database.Close()
 	core := database.connector.db
 	core.mu.RLock()
-	table := core.tables["docs"]
+	table := core.tables.get("docs")
 	if table == nil || table.collection == nil || table.meta == nil {
 		core.mu.RUnlock()
 		t.Fatal("prepared base table is unavailable")

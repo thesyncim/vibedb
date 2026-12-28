@@ -180,8 +180,8 @@ func newFKMutationPlan(db *database, transaction *tx, env ExprEnv) *fkMutationPl
 }
 
 func (p *fkMutationPlan) tablePlan(name string) *fkTablePlan {
-	if p.tableIdx != nil && len(p.tableIdx) > 0 {
-		if idx, ok := p.tableIdx[name]; ok {
+	if p.tableIdx != nil && p.tableIdx.Len() > 0 {
+		if idx, ok := p.tableIdx.GetString(name); ok {
 			return &p.tables[idx]
 		}
 		return nil
@@ -201,10 +201,10 @@ func (p *fkMutationPlan) ensureTablePlan(name string) *fkTablePlan {
 	idx := len(p.tables)
 	if idx == fkTableIndexThreshold {
 		if p.tableIdx == nil {
-			p.tableIdx = make(map[string]int, fkTableIndexThreshold*2)
+			p.tableIdx = bytemap.NewTable[uint32](fkTableIndexThreshold * 2)
 		}
 		for i := range idx {
-			p.tableIdx[p.tables[i].name] = i
+			p.tableIdx.PutString(p.tables[i].name, uint32(i))
 		}
 	}
 	if idx < cap(p.tables) {
@@ -213,8 +213,8 @@ func (p *fkMutationPlan) ensureTablePlan(name string) *fkTablePlan {
 	} else {
 		p.tables = append(p.tables, fkTablePlan{name: name})
 	}
-	if p.tableIdx != nil && len(p.tableIdx) > 0 {
-		p.tableIdx[name] = idx
+	if p.tableIdx != nil && p.tableIdx.Len() > 0 {
+		p.tableIdx.PutString(name, uint32(idx))
 	}
 	return &p.tables[idx]
 }
@@ -271,7 +271,7 @@ func (p *fkMutationPlan) closeSnapshots() {
 
 func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 	if p.tx != nil {
-		if st := p.tx.tables[name]; st != nil {
+		if st := p.tx.tables.get(name); st != nil {
 			if st.truncated {
 				return nil, nil
 			}
@@ -284,14 +284,14 @@ func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 			if !ok {
 				return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 			}
-			if cur := p.db.tables[name]; cur == nil || cur != layout.incarnation {
+			if cur := p.db.tables.get(name); cur == nil || cur != layout.incarnation {
 				return nil, fmt.Errorf("%w: table %q was dropped or replaced during a READ COMMITTED transaction", ErrTransactionConflict, name)
 			}
 		} else {
 			if _, err := p.getTable(name); err != nil {
 				return nil, err
 			}
-			st := p.tx.tables[name]
+			st := p.tx.tables.get(name)
 			if st == nil || st.truncated {
 				return nil, nil
 			}
@@ -305,7 +305,7 @@ func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 	if tp.hasSnap {
 		return tp.snapshot, nil
 	}
-	t, ok := p.db.tables[name]
+	t, ok := p.db.tables.find(name)
 	if !ok || t.collection == nil {
 		tp.snapshot = nil
 		tp.hasSnap = true
@@ -352,11 +352,7 @@ func (p *fkMutationPlan) close() {
 		p.tables = p.tables[:0]
 	}
 	if p.tableIdx != nil {
-		if len(p.tableIdx) > 16 {
-			p.tableIdx = nil
-		} else {
-			clear(p.tableIdx)
-		}
+		p.tableIdx.Reset()
 	}
 	clear(s.single[:])
 	clear(s.children)
@@ -380,7 +376,7 @@ func (p *fkMutationPlan) close() {
 	}
 	s.ndocs = 0
 	if p.memory != nil {
-		clear(s.schema.tables)
+		s.schema.tables.reset()
 		for _, t := range s.wrappers {
 			*t = table{}
 		}
@@ -399,17 +395,17 @@ func (p *fkMutationPlan) close() {
 func (p *fkMutationPlan) bindMemorySchema(tc *tempCatalog) {
 	s := &p.scratch
 	if s.schema == nil {
-		s.schema = &database{tables: make(map[string]*table, len(tc.tables))}
+		s.schema = &database{tables: newNameTable[*table](tc.tables.len())}
 	}
 	p.db = s.schema
-	for name, t := range tc.tables {
-		i := len(p.db.tables)
+	for name, t := range tc.tables.all {
+		i := p.db.tables.len()
 		if i == len(s.wrappers) {
 			s.wrappers = append(s.wrappers, new(table))
 		}
 		w := s.wrappers[i]
 		w.meta, w.schema, w.primary, w.primaries = t.meta, t.schema, t.primary, t.primaries
-		p.db.tables[name] = w
+		p.db.tables.set(name, w)
 	}
 }
 
@@ -417,7 +413,7 @@ func (p *fkMutationPlan) childLimits(t *table) (durable.Options, error) {
 	if p.memory != nil {
 		return tempMutationLimits(), nil
 	}
-	return tableMutationLimits(t)
+	return t.mutationLimits()
 }
 
 func (p *fkMutationPlan) pointers(paths []string) ([]vibejson.CompiledPointer, error) {

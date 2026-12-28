@@ -313,7 +313,7 @@ func (c *Table) poisonPersistence(_ error) {
 // further writes until reopen resolves the atomic all-or-nothing outcome.
 // T4's TxnLog coordinator is the only caller; pre-append prepare failures must
 // never reach this hook.
-func joinCatalogCommitOutcomeUnknown(c *Table, cause error) error {
+func (c *Table) joinCatalogCommitOutcomeUnknown(cause error) error {
 	if c == nil {
 		return nil
 	}

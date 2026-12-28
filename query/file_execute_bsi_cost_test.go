@@ -114,7 +114,7 @@ func evaluateCostDecisionForTest(t *testing.T, snap *durable.Snapshot, bundle *F
 		targetInt = iv
 	}
 	eval := func() (bool, bsiCostReason) {
-		return shouldUseFileBSI(sc, stats, shape, targetInt, groupDict)
+		return sc.shouldUse(stats, shape, targetInt, groupDict)
 	}
 	use, reason := eval()
 	return use, reason, eval

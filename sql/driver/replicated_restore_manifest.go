@@ -26,10 +26,10 @@ func (d *Database) ReplicatedRelationManifestForBinding(identity ReplicatedShard
 	if core.closed || core.catalog.ReplicatedShardStore == nil || !core.catalog.ReplicatedShardStore.Equal(identity) {
 		return [32]byte{}, ErrReplicatedShardStoreIdentityMismatch
 	}
-	return replicatedRestoreManifestAt(core, identity, placement, binding)
+	return core.replicatedRestoreManifestAt(identity, placement, binding)
 }
 
-func replicatedRestoreManifestAt(core *database, identity ReplicatedShardStoreIdentity, placement ReplicatedPlacementProfile, binding ReplicatedShardStoreBinding) ([32]byte, error) {
+func (core *database) replicatedRestoreManifestAt(identity ReplicatedShardStoreIdentity, placement ReplicatedPlacementProfile, binding ReplicatedShardStoreBinding) ([32]byte, error) {
 	projected := ownedReplicatedShardStoreIdentity(identity)
 	projected.Binding = binding
 	if projected.RelationSchemaGeneration != binding.Authority.SchemaGeneration {

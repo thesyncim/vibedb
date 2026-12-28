@@ -7,12 +7,11 @@ import (
 	"github.com/thesyncim/vibejson/document"
 )
 
-func initChunkSegment(
-	docs *Segment,
+func (s *Segment) initForChunk(
 	options StateOptions,
 	postings bool,
 ) {
-	*docs = Segment{
+	*s = Segment{
 		Options:    options.IndexOptions,
 		ShapeTapes: options.ShapeTapes,
 		Postings:   postings,
@@ -33,22 +32,22 @@ func initChunkSegment(
 	// reads use each row's Rec pointer, and sealIngest releases the cache, so
 	// a non-shape chunk carries no 248-byte idle cache in its Chunk struct.
 	if options.ShapeTapes {
-		docs.shapes = &ShapeCache{}
-		docs.shapes.arenaMinRecords = 1
-		docs.shapes.arenaMinFields = 1
-		docs.shapes.arenaMinSlots = 1
-		docs.shapes.arenaMinBytes = 1
+		s.shapes = &ShapeCache{}
+		s.shapes.arenaMinRecords = 1
+		s.shapes.arenaMinFields = 1
+		s.shapes.arenaMinSlots = 1
+		s.shapes.arenaMinBytes = 1
 	}
 }
 
-// prepareStoreSegment seeds the shape cache only with surviving rows.
+// prepareSegment seeds the shape cache only with surviving rows.
 // Template tapes and narrow values use chunk-local offsets, so reserve
 // storage for them even when the source bytes are shared with old.
-func prepareStoreSegment(chunk *Chunk, options StateOptions, postings bool, old *Chunk, replace uint64) {
-	docs := &chunk.Docs
-	initChunkSegment(docs, options, postings)
-	count := bits.OnesCount64(chunk.Live)
-	chunk.Count = uint8(count)
+func (c *Chunk) prepareSegment(options StateOptions, postings bool, old *Chunk, replace uint64) {
+	docs := &c.Docs
+	docs.initForChunk(options, postings)
+	count := bits.OnesCount64(c.Live)
+	c.Count = uint8(count)
 	docs.docs = make([]vibejson.Index, 0, count)
 	if old == nil {
 		return
@@ -60,7 +59,7 @@ func prepareStoreSegment(chunk *Chunk, options StateOptions, postings bool, old 
 
 	var entryCap, narrowCap int
 	shaped := false
-	for left := chunk.Live & old.Live &^ replace; left != 0; left &= left - 1 {
+	for left := c.Live & old.Live &^ replace; left != 0; left &= left - 1 {
 		ord := int(old.Ord[bits.TrailingZeros64(left)])
 		if hasTemplates {
 			if template, ok := old.Docs.TemplateAt(ord); ok {
@@ -101,40 +100,40 @@ func prepareStoreSegment(chunk *Chunk, options StateOptions, postings bool, old 
 	}
 }
 
-// appendStoreDoc carries one validated immutable document into a new dense
+// appendDocFrom carries one validated immutable document into a new dense
 // Segment without copying its source or rebuilding its structural tape. Narrow
 // shape values are the sole set-relative storage: copy them into the new slab
 // and rewrite the private offset before commit. commitDoc then rebuilds any
 // enabled chunk-local postings or value dictionary against the new ordinal.
-func appendStoreDoc(dst *Segment, old *Segment, oldOrd int) int {
+func (s *Segment) appendDocFrom(old *Segment, oldOrd int) int {
 	if template, ok := old.TemplateAt(oldOrd); ok {
-		used := len(dst.entryChunk)
-		dst.entryChunk = old.synthStoreTemplate(oldOrd, template, dst.entryChunk)
-		index := vibejson.Index{Src: old.DocAt(oldOrd).Src, Entries: dst.entryChunk[used:]}
-		return dst.commitDoc(index, ShapeTapeRef{})
+		used := len(s.entryChunk)
+		s.entryChunk = old.synthStoreTemplate(oldOrd, template, s.entryChunk)
+		index := vibejson.Index{Src: old.DocAt(oldOrd).Src, Entries: s.entryChunk[used:]}
+		return s.commitDoc(index, ShapeTapeRef{})
 	}
 	index := old.DocAt(oldOrd)
 	ref := old.ShapeTapeRefAt(oldOrd)
 	promoted := false
-	if ref.Rec == nil && dst.ShapeTapes {
-		index, ref, promoted = copyStoreShapeTape(dst, index)
+	if ref.Rec == nil && s.ShapeTapes {
+		index, ref, promoted = s.copyShapeTape(index)
 	}
 	if ref.Narrow && !promoted {
 		n := uint32(len(ref.Rec.Fields))
 		oldRef := ref
-		ref.off = uint32(len(dst.narrow))
+		ref.off = uint32(len(s.narrow))
 		for i := range n {
-			dst.narrow = append(dst.narrow, old.NarrowAt(oldOrd, oldRef, int(i)))
+			s.narrow = append(s.narrow, old.NarrowAt(oldOrd, oldRef, int(i)))
 		}
 	}
-	return dst.commitDoc(index, ref)
+	return s.commitDoc(index, ref)
 }
 
-// copyStoreShapeTape promotes one reused classic flat object into the new
+// copyShapeTape promotes one reused classic flat object into the new
 // chunk's compact representation without modifying its immutable old tape.
 // Resolve preserves the ordinary repeat-sighting economics, and the exact key
 // comparison preserves shapeTapeCompact's collision-proof trust boundary.
-func copyStoreShapeTape(dst *Segment, index vibejson.Index) (vibejson.Index, ShapeTapeRef, bool) {
+func (s *Segment) copyShapeTape(index vibejson.Index) (vibejson.Index, ShapeTapeRef, bool) {
 	entries := index.Entries
 	if len(entries) == 0 {
 		return index, ShapeTapeRef{}, false
@@ -144,7 +143,7 @@ func copyStoreShapeTape(dst *Segment, index vibejson.Index) (vibejson.Index, Sha
 	if root.Kind() != document.Object || count == 0 {
 		return index, ShapeTapeRef{}, false
 	}
-	shape, ok := dst.shapes.Resolve(nodeFromEntries(index.Src, entries))
+	shape, ok := s.shapes.Resolve(nodeFromEntries(index.Src, entries))
 	if !ok || shape.rec.dupKeys {
 		return index, ShapeTapeRef{}, false
 	}
@@ -158,10 +157,10 @@ func copyStoreShapeTape(dst *Segment, index vibejson.Index) (vibejson.Index, Sha
 		End:      root.End,
 		enriched: root.KeysHashed(),
 	}
-	if root.End <= ShapeNarrowMaxEnd && !dst.wideValueTapes &&
-		uint64(len(dst.narrow))+uint64(count) <= uint64(^uint32(0)) {
+	if root.End <= ShapeNarrowMaxEnd && !s.wideValueTapes &&
+		uint64(len(s.narrow))+uint64(count) <= uint64(^uint32(0)) {
 		ref.Narrow = true
-		ref.off = dst.appendNarrowShapeValues(entries, count)
+		ref.off = s.appendNarrowShapeValues(entries, count)
 		return vibejson.Index{Src: index.Src}, ref, true
 	}
 	values := make([]vibejson.IndexEntry, count)
@@ -171,20 +170,20 @@ func copyStoreShapeTape(dst *Segment, index vibejson.Index) (vibejson.Index, Sha
 	return vibejson.Index{Src: index.Src, Entries: values}, ref, true
 }
 
-// populateChunkKeys copies the live keys into one owned arena. Replacement
+// populateKeys copies the live keys into one owned arena. Replacement
 // keys come from either a single write or the batch entries for this stage.
 // A value-only edit can borrow the entire immutable heap directory.
-func populateChunkKeys(chunk, old *Chunk, replace uint64, key string, stage *heapChunkStage, batch *WriteBatch) {
+func (c *Chunk) populateKeys(old *Chunk, replace uint64, key string, stage *heapChunkStage, batch *WriteBatch) {
 	var oldLive uint64
 	if old != nil {
 		oldLive = old.Live
-		if old.keySpans != nil && chunk.Live == oldLive {
+		if old.keySpans != nil && c.Live == oldLive {
 			unchanged := stage != nil && !stage.keysChanged
 			if stage == nil {
 				unchanged = replace == 0 || old.Key(bits.TrailingZeros64(replace)) == key
 			}
 			if unchanged {
-				chunk.keySpans, chunk.keyBytes = old.keySpans, old.keyBytes
+				c.keySpans, c.keyBytes = old.keySpans, old.keyBytes
 				return
 			}
 		}
@@ -197,15 +196,15 @@ func populateChunkKeys(chunk, old *Chunk, replace uint64, key string, stage *hea
 			total += batch.entries[stage.slotEntry[slot]].keyLength
 		}
 	}
-	for left := chunk.Live &^ replace; left != 0; left &= left - 1 {
+	for left := c.Live &^ replace; left != 0; left &= left - 1 {
 		total += len(old.Key(bits.TrailingZeros64(left)))
 	}
 
 	// Spans are addressed by physical slot, including just-removed slots.
-	spans := make([]chunkKeySpan, bits.Len64(chunk.Live|oldLive))
+	spans := make([]chunkKeySpan, bits.Len64(c.Live|oldLive))
 	data := make([]byte, total)
 	pos := 0
-	for left := chunk.Live; left != 0; left &= left - 1 {
+	for left := c.Live; left != 0; left &= left - 1 {
 		slot := bits.TrailingZeros64(left)
 		k := key
 		if replace&(uint64(1)<<uint(slot)) == 0 {
@@ -216,7 +215,7 @@ func populateChunkKeys(chunk, old *Chunk, replace uint64, key string, stage *hea
 		spans[slot] = chunkKeySpan{off: uint32(pos), len: uint32(len(k))}
 		pos += copy(data[pos:], k)
 	}
-	chunk.keySpans, chunk.keyBytes = spans, data
+	c.keySpans, c.keyBytes = spans, data
 }
 
 // buildStoreChunk rebuilds a chunk with at most one new document. live is
@@ -230,7 +229,7 @@ func buildStoreChunk(
 		return nil, nil
 	}
 	chunk := &Chunk{Live: live}
-	prepareStoreSegment(chunk, options, postings, old, replace)
+	chunk.prepareSegment(options, postings, old, replace)
 	chunk.Docs.singleAppend = true
 	replaceSlot := bits.TrailingZeros64(replace) // 64 for a delete
 	for left := live; left != 0; left &= left - 1 {
@@ -243,11 +242,11 @@ func buildStoreChunk(
 				return nil, err
 			}
 		} else {
-			ord = appendStoreDoc(&chunk.Docs, &old.Docs, int(old.Ord[slot]))
+			ord = chunk.Docs.appendDocFrom(&old.Docs, int(old.Ord[slot]))
 		}
 		chunk.Ord[slot] = uint8(ord)
 	}
-	populateChunkKeys(chunk, old, replace, key, nil, nil)
+	chunk.populateKeys(old, replace, key, nil, nil)
 	chunk.Docs.sealIngest()
 	return chunk, nil
 }

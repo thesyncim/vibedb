@@ -253,17 +253,17 @@ func validateReplicatedCatalog(c catalogFile) error {
 	}
 	return nil
 }
-func validateOpenedReplicatedCatalog(d *database) error {
+func (d *database) validateReplicatedCatalog() error {
 	if d != nil && (d.catalog.ReplicatedShardStore != nil || d.catalog.ReplicatedApply != nil || d.catalog.ReplicatedChildApply != nil) {
 		return errNoReplBuild
 	}
 	return nil
 }
-func validateReplicatedApplyMeta(*replicatedApplyMeta, *ReplicatedShardStoreIdentity) error {
+func (*replicatedApplyMeta) validate(*ReplicatedShardStoreIdentity) error {
 	return errNoReplBuild
 }
 func validateReplicatedUserTableName(string) error { return errNoReplBuild }
-func replicatedApplyMetaMatchesOptions(*replicatedApplyMeta, ReplicatedShardStoreIdentity, ReplicatedOpenOptions) bool {
+func (*replicatedApplyMeta) matchesOptions(ReplicatedShardStoreIdentity, ReplicatedOpenOptions) bool {
 	return false
 }
 func randomShardStoreIdentity(ShardStoreBinding) (ShardStoreIdentity, error) {
@@ -334,6 +334,6 @@ func (s *relationDigestScratch) finish() [sha256.Size]byte {
 
 var relationDigestPool = sync.Pool{New: func() any { return &relationDigestScratch{Hash: sha256.New()} }}
 
-func replicatedSchemaDigest(*schemaMeta) [sha256.Size]byte {
+func (*schemaMeta) replicatedDigest() [sha256.Size]byte {
 	return [sha256.Size]byte{}
 }

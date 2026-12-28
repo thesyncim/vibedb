@@ -77,7 +77,7 @@ func (c *conn) execAlterSetting(ctx context.Context, st *sqlast.AlterSettingStmt
 		if name == "" {
 			return true
 		}
-		meta := c.db.catalog.Roles[name]
+		meta := c.db.catalog.Roles.get(name)
 		return meta != nil && meta.Superuser
 	}
 	auth := AlterSettingAuthority{
@@ -86,11 +86,11 @@ func (c *conn) execAlterSetting(ctx context.Context, st *sqlast.AlterSettingStmt
 			if role == active || isSuper(active) {
 				return true
 			}
-			meta := c.db.catalog.Roles[active]
+			meta := c.db.catalog.Roles.get(active)
 			return meta != nil && meta.CreateRole && !isSuper(role)
 		},
 		RoleExists: func(role string) bool {
-			_, ok := c.db.catalog.Roles[role]
+			_, ok := c.db.catalog.Roles.find(role)
 			return ok
 		},
 		DatabaseExists: func(string) bool { return false },

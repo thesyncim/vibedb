@@ -84,8 +84,8 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 			t.Fatal(err)
 		}
 		relation.Storage = storage
-		target.Tables[relation.Table].Storage = storage
-		candidates[i] = &table{meta: target.Tables[relation.Table]}
+		target.Tables.get(relation.Table).Storage = storage
+		candidates[i] = &table{meta: target.Tables.get(relation.Table)}
 	}
 	storage := target.ReplicatedShardStore.Relations[0].Storage
 	target.ReplicatedShardStore.UserStorage = storage
@@ -101,7 +101,7 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 		if err != nil {
 			t.Fatal(err)
 		}
-		candidate.collection, err = durable.Create(candidate.file, durableOptions(candidate))
+		candidate.collection, err = durable.Create(candidate.file, candidate.durableOptions())
 		if err != nil {
 			_ = candidate.file.Close()
 			t.Fatal(err)
@@ -454,7 +454,7 @@ func testReplicatedSchemaTargetRollover(t *testing.T, path string, database *Dat
 		}
 		activeCore := activated.connector.db
 		activeCore.mu.RLock()
-		collection := activeCore.tables[targetIdentity.UserTable].collection
+		collection := activeCore.tables.get(targetIdentity.UserTable).collection
 		activeCore.mu.RUnlock()
 		snapshot, err := collection.Snapshot()
 		if err != nil {

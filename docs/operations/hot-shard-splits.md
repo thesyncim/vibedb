@@ -2,16 +2,9 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Hot-shard splits
 
-Use this page when one range takes most of the load and you want to know
-whether the cluster will split it, or why a split you expected has not
-finished. Nothing here is run by hand: the controller splits ranges on
-its own.
+Consult this guide when a single key range absorbs most of a cluster's load and you want to determine whether the controller will split it automatically or why an expected split has stalled. Splits require no manual trigger; the controller schedules them on its own.
 
-Start by checking the distribution of writes. A split can spread writes
-to many keys across new ranges. If a single key accounts for the load,
-every update still goes to one owner. Check
-`vibedb_hot_shard_unsplittable_sources` and
-`vibedb_hot_shard_unsplittable_windows_total` before adding nodes:
+First inspect how writes are distributed across keys. Splitting redistributes writes that span many keys, whereas updates targeting a single hot key continue to route to one owner regardless of how many ranges or nodes exist. Check `vibedb_hot_shard_unsplittable_sources` and `vibedb_hot_shard_unsplittable_windows_total` before adding capacity:
 
 ```sh
 curl -s http://127.0.0.1:9461/metrics | grep -E 'hot_shard_unsplittable|split_barriers'
@@ -24,14 +17,7 @@ vibedb_hot_shard_unsplittable_sources 0
 vibedb_hot_shard_unsplittable_windows_total 0
 ```
 
-A non-zero `unsplittable_sources` counts ranges whose latest window put the
-load in one hot bucket that cannot be divided. Adding nodes will not help
-those ranges.
-
-For a range with many active keys, check the pressure history, available
-replica slots and [cutover barriers](#observe-splits) in that order.
-The controller schedules the work automatically.
-[Follow a change of ownership](../design/topology-changes.md#hot-shard-splits).
+A non-zero `unsplittable_sources` value counts ranges whose latest window concentrated load into a single indivisible bucket; adding nodes will not relieve those ranges. For ranges with load spread across many keys, inspect the pressure history, available replica slots, and [cutover barriers](#observe-splits) in that order; the controller schedules eligible splits automatically. See [topology changes](../design/topology-changes.md#hot-shard-splits) for how ownership transfers during a split.
 
 ## Trigger policy
 
@@ -61,8 +47,7 @@ measure and supply real capacity numbers for realistic workloads.
 
 ## Observe splits
 
-Read the controller's native `{"op":"metrics"}` response or scrape
-[Prometheus](observability.md). Compare two samples from the same process.
+Query the controller's native `{"op":"metrics"}` endpoint or scrape [Prometheus](observability.md), comparing two samples collected from the same process.
 
 | Question | Native counters |
 | --- | --- |
@@ -70,11 +55,7 @@ Read the controller's native `{"op":"metrics"}` response or scrape
 | Did a split start or finish? | `split_triggered`, `split_completed`, `split_faults` |
 | Is the shard handling control messages? | `split_control_requests`, `split_control_completions`, `split_control_faults` |
 
-If a split waits, inspect `vibedb_split_barriers_total{reason=...}` or
-`split_barriers_<reason>`. Match the operation ID with the log entry
-`split controller: operation <id> waits at phase <n>: <reason>: <detail>`.
-Slot 5 in the [operation cursor](../design/topology-changes.md#split-operation-cursor)
-records the same reason. Work resumes at the saved phase.
+When a split stalls, check `vibedb_split_barriers_total{reason=...}` (or `split_barriers_<reason>` in native metrics) and match the operation ID against log lines of the form `split controller: operation <id> waits at phase <n>: <reason>: <detail>`. Slot 5 of the [operation cursor](../design/topology-changes.md#split-operation-cursor) persists the same reason so work resumes from the saved phase.
 
 | Reason | What to check |
 | --- | --- |
@@ -87,12 +68,7 @@ records the same reason. Work resumes at the saved phase.
 | `action_unroutable` | Check the shard-control route to the next destination. |
 | `source_transactions_active` | An open distributed transaction prevents sealing the source. |
 
-The last barrier triggers recovery across all ledger ranges. Watch
-`vibedb_txn_recovery_attempts_total{trigger="topology_barrier"}`.
-If `vibedb_txn_recovery_stuck` stays positive, the request retains its
-intents. [Resolve the transaction](../design/topology-changes.md#transaction-barriers)
-before expecting cutover. After `split_completed` advances, read known
-keys on both sides of the boundary.
+The `source_transactions_active` barrier triggers recovery across all ledger ranges; watch `vibedb_txn_recovery_attempts_total{trigger="topology_barrier"}`. If `vibedb_txn_recovery_stuck` stays non-zero, the request continues holding its intents and you must [resolve the transaction](../design/topology-changes.md#transaction-barriers) before cutover can finish. Once `split_completed` increments, verify reads for known keys on both sides of the split boundary.
 
 ## Limitations
 

@@ -76,7 +76,7 @@ func newReplicatedApplyBatch64ReadCorpus(
 	database, claim, identity, group := newReplicatedApplyBatch64Fixture(tb)
 	core := database.connector.db
 	core.mu.RLock()
-	table := core.tables[identity.UserTable]
+	table := core.tables.get(identity.UserTable)
 	if table == nil || table.collection == nil {
 		core.mu.RUnlock()
 		tb.Fatalf("replicated user table %q is unavailable", identity.UserTable)
@@ -316,7 +316,7 @@ func runtimeReadCorpusMissingKey(
 	tb.Helper()
 	core := corpus.database.connector.db
 	core.mu.RLock()
-	table := core.tables[corpus.identity.UserTable]
+	table := core.tables.get(corpus.identity.UserTable)
 	if table == nil || table.collection == nil {
 		core.mu.RUnlock()
 		tb.Fatal("runtime-read user table is unavailable")

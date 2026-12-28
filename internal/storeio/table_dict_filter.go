@@ -37,11 +37,11 @@ func (sc *FSSTFilterScratch) orFirstOK(dec *fsstDecoder, firstByte byte) {
 	}
 }
 
-// matchDecodedEqual compares row's decoded bytes directly against needle in
+// matchEqual compares row's decoded bytes directly against needle in
 // compressed space (register-width uint64 XOR), writing zero output bytes and
 // exiting on the very first mismatching byte. 100% sound for ANY valid FSST
 // encoding (canonical or non-canonical escapes).
-func matchDecodedEqual(dec *fsstDecoder, src, needle []byte) bool {
+func (dec *fsstDecoder) matchEqual(src, needle []byte) bool {
 	pos := 0
 	nLen := len(needle)
 	p := 0
@@ -75,10 +75,10 @@ func matchDecodedEqual(dec *fsstDecoder, src, needle []byte) bool {
 	return pos == nLen
 }
 
-// matchDecodedPrefix reports whether row's decoded bytes start with prefix,
+// matchPrefix reports whether row's decoded bytes start with prefix,
 // comparing directly in compressed space with zero output buffer. 100% sound
 // across symbol boundaries, escapes, and multi-byte UTF-8.
-func matchDecodedPrefix(dec *fsstDecoder, src, prefix []byte) bool {
+func (dec *fsstDecoder) matchPrefix(src, prefix []byte) bool {
 	pos := 0
 	pLen := len(prefix)
 	p := 0
@@ -225,7 +225,7 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 				src := c.data[pos : pos+l]
 				code := src[0]
 				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
-					matchDecodedEqual(c.dec, src, needle) {
+					c.dec.matchEqual(src, needle) {
 					dst = append(dst, uint32(baseRow+i))
 				}
 				pos += l
@@ -248,7 +248,7 @@ func (c *TableDictFSSTColumn) FilterEqualInto(
 		if code != fsstEscapeCode && firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) == 0 {
 			continue
 		}
-		if matchDecodedEqual(c.dec, src, needle) {
+		if c.dec.matchEqual(src, needle) {
 			dst = append(dst, uint32(r))
 		}
 	}
@@ -348,7 +348,7 @@ func (c *TableDictFSSTColumn) CountEqual(needle []byte, dict *TableDict, sc *FSS
 		if code != fsstEscapeCode && firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) == 0 {
 			continue
 		}
-		if matchDecodedEqual(c.dec, src, needle) {
+		if c.dec.matchEqual(src, needle) {
 			hits++
 		}
 	}
@@ -402,7 +402,7 @@ func (c *TableDictFSSTColumn) FilterPrefixInto(
 				src := c.data[pos : pos+l]
 				code := src[0]
 				if (code == fsstEscapeCode || firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) != 0) &&
-					matchDecodedPrefix(c.dec, src, prefix) {
+					c.dec.matchPrefix(src, prefix) {
 					dst = append(dst, uint32(baseRow+i))
 				}
 				pos += l
@@ -425,7 +425,7 @@ func (c *TableDictFSSTColumn) FilterPrefixInto(
 		if code != fsstEscapeCode && firstOK[code>>6]&(uint64(1)<<(uint(code)&63)) == 0 {
 			continue
 		}
-		if matchDecodedPrefix(c.dec, src, prefix) {
+		if c.dec.matchPrefix(src, prefix) {
 			dst = append(dst, uint32(r))
 		}
 	}
@@ -605,7 +605,7 @@ func (c *TableDictFSSTColumn) FilterInInto(
 			continue
 		}
 		for _, nd := range needles {
-			if len(nd) > 0 && matchDecodedEqual(c.dec, src, nd) {
+			if len(nd) > 0 && c.dec.matchEqual(src, nd) {
 				dst = append(dst, uint32(r))
 				break
 			}

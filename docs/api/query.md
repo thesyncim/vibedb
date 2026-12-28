@@ -2,26 +2,17 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Stability](../status.md)
 
-Use `query` when you already hold the data you want to read. A source
-can be as small as a single segment or include every table visible at
-one instant. For a database that opens tables, handles writes and
-manages transactions for you, use [a SQL session](sql.md).
+Use the `query` package when the application already holds the data to scan—whether a single in-memory segment or a coherent snapshot spanning all tables in a catalog. For table management, writes, and transactional control, use [a SQL session](sql.md) instead.
 
-The builder returns columns. SQL gives you a cursor that applies
-the final projection and row limits. Both examples add up scores
-for active players.
+The fluent builder returns a columnar `Result`, whereas SQL execution returns a cursor that applies final projections and row limits. Both examples below filter rows where `active` is `true` and sum `score` grouped by `team`.
 
 ## Entry points
 
-Share `query.Select` plans after compilation. A SQL statement prepared
-with `query.PrepareStatement` serves one caller at a time. Release it
-when done.
+Compiled `query.Select` plans can be shared across goroutines. In contrast, a SQL statement returned by `query.PrepareStatement` serves one caller at a time and must be released when no longer needed.
 
 ## Builder example
 
-Import `github.com/thesyncim/vibedb/query` and
-`github.com/thesyncim/vibedb/store`. Run this inside a function that
-returns an error. The third player is inactive, so the total is 11.
+Import `github.com/thesyncim/vibedb/query` and `github.com/thesyncim/vibedb/store`, and run the snippet below inside a function returning `error`. Because the third row has `active` set to `false`, the summed score for `red` is `11`.
 
 ```go
 var docs store.Segment
@@ -56,9 +47,7 @@ for i := 0; i < res.RowCount; i++ {
 red 11
 ```
 
-The two columns appear in the order passed to `Select`. If two columns
-have the same name, use their positions. `res.Column(name)` returns
-only the first match.
+Columns appear in the order passed to `Select`. When multiple output columns share a name, access them by ordinal position because `res.Column(name)` returns only the first match.
 
 | To do this | Use |
 | --- | --- |
@@ -74,8 +63,7 @@ only the first match.
 
 ## SQL `SELECT` statements
 
-Use the same segment as the builder example. Bind `true` at execution
-time and read the output in score order. This example has one team.
+The equivalent SQL statement runs against the same segment, binding `true` at execution time and scanning output ordered by total score:
 
 ```go
 stmt, err := query.PrepareStatement(`
@@ -97,14 +85,9 @@ for cur.Next() {
 }
 ```
 
-This prints `red 11` as well. A segment has no table name, so the name
-after `FROM` only has to parse.
+This prints `red 11` as well. Because a bare segment carries no table name, the identifier following `FROM` only needs to parse.
 
-Iterate `cur` even if you only need one row. The underlying result
-can include hidden columns for `HAVING` and rows skipped by `OFFSET`.
-For a join, supply one snapshot covering all tables with
-`FromDatabase` or `FromFileDatabase`. See the [SQL reference](../reference/sql.md)
-for expressions, joins, subqueries, CTEs, set operations and windows.
+Always iterate through `cur`, even when fetching a single row, since the underlying result may include hidden columns for `HAVING` or rows skipped by `OFFSET`. For joins across multiple tables, supply a single coherent snapshot via `FromDatabase` or `FromFileDatabase`. See the [SQL reference](../reference/sql.md) for expressions, joins, subqueries, CTEs, set operations, and window functions.
 
 ## Sources and ownership
 
@@ -115,17 +98,11 @@ for expressions, joins, subqueries, CTEs, set operations and windows.
 | Durable snapshot + staged writes | `FromFileOverlay` | Copied into `Result` |
 | Coherent catalog cut | `FromDatabase`, `FromFileDatabase` | Caller closes durable cut |
 
-Keep the source alive until you finish reading. A cell can expose a
-`Bool`, `Int64`, `Float64`, `Text` or `TextBytes` value. Check `IsNull`
-when absence affects the result. Treat borrowed bytes as read-only.
+Keep the input source alive until all result cells have been read. Cells expose typed accessors (`Bool`, `Int64`, `Float64`, `Text`, and `TextBytes`), and callers should check `IsNull` when field absence affects semantics. Borrowed byte slices must be treated as read-only.
 
-With staged writes, an unordered scan returns unchanged rows first, then the
-rows the transaction stored. Use `ORDER BY` when order matters.
-Use `JSON` to encode one value or `AppendJSON` with your own buffer.
+Over staged writes, an unordered scan yields unchanged rows first followed by rows stored by the transaction; specify `ORDER BY` whenever output ordering matters. Use `JSON` to encode a single cell or `AppendJSON` to write into a caller-owned buffer.
 
-For repeated reads keep one workspace per worker. Here `q` is the
-builder query above and `segments` is a slice of `*store.Segment`.
-Each segment produces its own totals.
+For repeated executions, keep one `query.Exec` workspace per worker. In the loop below, `q` is the builder query defined above and `segments` is a slice of `*store.Segment`:
 
 ```go
 var exec query.Exec
@@ -138,37 +115,21 @@ for _, segment := range segments {
 }
 ```
 
-Consume or copy the output inside the loop. The next `RunInto` invalidates
-the previous result even if the new call fails. Warm reads over heap
-sources can reuse all buffers when the rows, groups, decoded text and
-index work fit the previous capacities. `exec.Stats` describes the last run.
+Consume or copy results inside the loop, because the next `RunInto` call invalidates the previous result even if execution fails. Warm runs over heap sources reuse all buffers when rows, groups, decoded text, and index work stay within prior capacities. Execution counters for the most recent run are exposed through `exec.Stats`.
 
 ## Value semantics
 
-A builder condition is true or false. A SQL condition can also be
-unknown. SQL `IS NULL` matches null and missing fields. `IS MISSING`
-matches only missing fields.
+Builder predicates are two-valued (true or false), whereas SQL predicates are three-valued and can also evaluate to unknown. SQL `IS NULL` matches both JSON `null` and missing fields; `IS MISSING` matches only missing fields.
 
-Comparisons stay within one JSON type. The numbers `1`, `1.0` and `1e0`
-compare equal. Sorting and grouping use the type order
-`null < bool < number < string < container`.
+Ordered comparisons operate within a single JSON type, with `1`, `1.0`, and `1e0` comparing equal. Sorting and grouping follow the type order `null < bool < number < string < container`.
 
-`Match(path, tinql)` needs an indexed source. A bare segment or validated
-raw source has no index catalog and returns `query: ==> full-text match
-is not supported over a bare segment; query an in-memory table snapshot`.
-To search rows fetched by primary key, pass the table's durable snapshot
-with `source.WithFullTextSnapshot(snapshot)`: the search parses against
-that snapshot's `tin` index and rechecks each fetched row. When those rows
-include writes a transaction has not committed, also call
-`exec.BindPointFullTextOverlay(overlay)` before the next run so the search
-parses against the staged text too. The binding lasts one run.
+`Match(path, tinql)` requires an indexed source. Executing it against a bare segment or validated raw source returns `query: ==> full-text match is not supported over a bare segment; query an in-memory table snapshot`. When evaluating a full-text predicate against rows fetched by primary key, attach the table's durable snapshot via `source.WithFullTextSnapshot(snapshot)` so the query parses against that snapshot's `tin` index and rechecks each fetched row. If those rows include uncommitted transaction writes, call `exec.BindPointFullTextOverlay(overlay)` before the next execution so parsing incorporates the staged text as well; that binding lasts for a single run.
 
-A statement run with the wrong number of arguments returns `query:
-statement has 1 placeholder(s) and 0 argument(s) were bound`.
+Supplying the wrong argument count returns `query: statement has 1 placeholder(s) and 0 argument(s) were bound`.
 
 ## Resource controls
 
-Start with zero-valued `ExecOptions`. The memory limits are off until you set them.
+Zero-valued `ExecOptions` leave memory limits disabled until configured explicitly:
 
 | Resource | Default | Disable |
 | --- | ---: | ---: |
@@ -180,26 +141,15 @@ Start with zero-valued `ExecOptions`. The memory limits are off until you set th
 | Durable batch / workers | 4,096 rows / `GOMAXPROCS` | Set `BatchRows` / `Workers` |
 | Execution memory target | Durable reads spill past 64 MiB; heap work is unlimited (min 64 KiB) | — |
 
-A durable read that fits in one batch runs on the calling goroutine and starts
-no workers. A larger one that needs only some paths of each document gives
-every worker its own key ranges to read. With `LIMIT` and no `ORDER BY`, each
-range is read only until it has enough rows.
+A durable read that fits within a single batch runs inline on the calling goroutine without spawning workers. Larger reads that project only a subset of document paths partition key ranges across workers, and unordered queries with `LIMIT` stop scanning each range once enough rows have been collected.
 
-A required operation that exceeds its budget returns an error such as
-`*ResultBudgetError`. Discard the result. With `ResultRows = 2` the
-three-row segment above returns `query: result has 3 rows, exceeding
-the execution limit of 2: query: result exceeds execution budget`. An optional index that cannot
-fit its workspace can fall back to a scan. For cooperative cancellation,
-assign a reusable `*CancelFlag` to `ExecOptions.Cancel` and handle `ErrCanceled`.
+Exceeding a required budget returns an error such as `*ResultBudgetError`, in which case the partial result must be discarded. With `ResultRows = 2`, the three-row segment above fails with `query: result has 3 rows, exceeding the execution limit of 2: query: result exceeds execution budget`. Optional indexes that exceed their workspace budget may fall back to a scan. For cooperative cancellation, pass a reusable `*CancelFlag` in `ExecOptions.Cancel` and check for `ErrCanceled`.
 
 ## Boundaries and limitations
 
-Builder joins compare equal keys. An unread alias tests whether a match
-exists. Only one join can multiply the rows. Switch to SQL for multiple
-such joins, `HAVING`, `OFFSET`, windows or set operations.
+Builder joins support equality keys only. An unread join alias acts as an existence check, and only one join may multiply rows; use SQL for multiple multiplying joins, `HAVING`, `OFFSET`, window functions, or set operations.
 
-View expansion stops at depth 32, 1,024 references or 16 MiB of SQL.
-Recursive CTEs stop at 1 GiB of state, so that endless recursion ends.
+View expansion is bounded at depth 32, 1,024 references, or 16 MiB of SQL. Recursive CTEs enforce a 1 GiB state limit to bound non-terminating queries.
 
 ## Source map
 

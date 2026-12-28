@@ -190,9 +190,9 @@ func BuildCompressedLikeBlockIndex(col *CDEFSSTColumn) (*CompressedLikeBlockInde
 	return idx, nil
 }
 
-// CompileFSSTLike parses a PostgreSQL LIKE/ILIKE pattern (supporting '%', '_',
+// CompileLike parses a PostgreSQL LIKE/ILIKE pattern (supporting '%', '_',
 // and '\' escapes) and precomputes FSST symbol-table transition metadata for col.
-func CompileFSSTLike(col *CDEFSSTColumn, pattern string, insensitive bool) (*CompiledFSSTLike, error) {
+func (col *CDEFSSTColumn) CompileLike(pattern string, insensitive bool) (*CompiledFSSTLike, error) {
 	if col == nil || col.SymCount > cdeFSSTMaxSymbols {
 		return nil, ErrCDEInvalidInput
 	}

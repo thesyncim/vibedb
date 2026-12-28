@@ -231,8 +231,8 @@ func makeEntitiesAndMemberships(rows, tenants, accounts, members int, seed uint6
 		}
 	}
 	slices.SortFunc(pubOrder, func(a, b uint32) int {
-		aTS, aNull := greatestTS(&e, int(a))
-		bTS, bNull := greatestTS(&e, int(b))
+		aTS, aNull := e.greatestTS(int(a))
+		bTS, bNull := e.greatestTS(int(b))
 		if orUnionBetter(aTS, aNull, e.EntityID[a], bTS, bNull, e.EntityID[b]) {
 			return -1
 		}
@@ -283,7 +283,7 @@ func bruteForceOrUnionTopK(e EntitiesColumnar, m MembershipsColumnar, req OrUnio
 		if !isMem && !isPub {
 			continue
 		}
-		ts, isNull := greatestTS(&e, r)
+		ts, isNull := e.greatestTS(r)
 		cands = append(cands, OrUnionTopKRow{
 			RowIdx:    uint32(r),
 			EntityID:  e.EntityID[r],

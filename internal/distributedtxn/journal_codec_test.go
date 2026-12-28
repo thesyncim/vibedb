@@ -187,12 +187,12 @@ func TestDirtyBufferAppendZeroBytesParity(t *testing.T) {
 	for i := range cmdDst {
 		cmdDst[i] = 0xff
 	}
-	cmd := fencedReplicatedTestCommand(ReplicatedCommand{
+	cmd := (ReplicatedCommand{
 		Role: ReplicatedRoleCoordinator, Operation: ReplicatedBeginPrepareCoordinator,
 		ID: testID(), PayloadKind: ReplicatedPayloadCoordinator,
 		Payload: wantCoord,
 		Target:  fusedTargetStage(ReplicatedBeginPrepareCoordinator, 0, manifestTarget(1).MutationDigest),
-	})
+	}).withTestFence()
 	wantCmd, err := AppendReplicatedCommand(nil, cmd)
 	if err != nil {
 		t.Fatal(err)

@@ -16,7 +16,7 @@ func TestTxnLogRecycleSyncFailurePoisonsCatalog(t *testing.T) {
 		t.Fatalf("seed committed decision: %v", err)
 	}
 
-	log := lookupDatabaseTxnLog(db)
+	log := db.lookupTxnLog()
 	if log == nil || log.marker == nil {
 		t.Fatal("seed commit did not mint a transaction marker")
 	}

@@ -23,7 +23,7 @@ func TestStreamWorkspaceEncoding(t *testing.T) {
 					values[n-1] = []byte("9")
 				}
 				a := got.encode(values)
-				b := encodeCompactShapeBeforeAlphabetUnionReuse(&ref, values, nil, 0, nil, nil)
+				b := ref.encodeShapeBeforeAlphabetUnionReuse(values, nil, 0, nil, nil)
 				assertCompactEncodingEqual(t, a, b)
 				x, err := a.appendBinary(nil)
 				if err != nil {

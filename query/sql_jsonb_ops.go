@@ -141,7 +141,7 @@ func evalJSONBConcat(
 				merged[idx].v = v
 				return nil
 			}
-			if err := reserveScalarArena(intermediate, charge, arena, entryOverhead, resource); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, entryOverhead, resource); err != nil {
 				return err
 			}
 			pos := len(merged)
@@ -185,7 +185,7 @@ func evalJSONBConcat(
 			return statementScalarValue{}, fmt.Errorf("%w: invalid jsonb object: %v", ErrScalarInvalidText, err)
 		}
 
-		if err := reserveScalarArena(intermediate, charge, arena, outNeed, resource); err != nil {
+		if err := intermediate.reserveScalarArena(charge, arena, outNeed, resource); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
@@ -203,7 +203,7 @@ func evalJSONBConcat(
 	}
 
 	need := saturatedBytes(saturatedBytes(int64(len(leftRaw)), int64(len(rightRaw))), 8)
-	if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
 		return statementScalarValue{}, err
 	}
 	start := len(*arena)
@@ -266,7 +266,7 @@ func evalJSONBDelete(
 	}
 
 	need := saturatedBytes(int64(len(leftRaw)), 4)
-	if err := reserveScalarArena(intermediate, charge, arena, need, resource); err != nil {
+	if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
 		return statementScalarValue{}, err
 	}
 
@@ -534,7 +534,7 @@ func evalJSONBDeleteKeys(
 			entryNeed := saturatedBytes(saturatedBytes(jsonStringEncodedLen(k), int64(len(v.Bytes()))), 2)
 			if entryNeed > slack {
 				grow := entryNeed - slack
-				if err := reserveScalarArena(intermediate, charge, arena, grow, resource); err != nil {
+				if err := intermediate.reserveScalarArena(charge, arena, grow, resource); err != nil {
 					budgetErr = err
 					return err
 				}

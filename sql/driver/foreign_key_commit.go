@@ -33,7 +33,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 			continue
 		}
 		name := tp.name
-		t := p.db.tables[name]
+		t := p.db.tables.get(name)
 		if t == nil {
 			return fmt.Errorf("%w: %q", ErrTableNotFound, name)
 		}
@@ -65,7 +65,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 	var generations [8]uint64
 	before := slices.Grow(generations[:0], len(dirty))
 	for _, name := range dirty {
-		before = append(before, p.db.tables[name].collection.LatestGeneration())
+		before = append(before, p.db.tables.get(name).collection.LatestGeneration())
 	}
 	var err error
 	if len(dirty) == 1 {
@@ -74,7 +74,7 @@ func (p *fkMutationPlan) commitAutocommitLocked(ctx context.Context) error {
 		err = p.commitTogether(dirty)
 	}
 	for i, name := range dirty {
-		t := p.db.tables[name]
+		t := p.db.tables.get(name)
 		if collectionMutationPublished(t.collection, before[i], err) {
 			tp := p.tablePlan(name)
 			t.conflicts.recordBinary(tp)
@@ -112,7 +112,7 @@ func (w *fkWrites) next(name string) ([]byte, []byte, bool, bool) {
 }
 
 func (p *fkMutationPlan) commitOne(name string) error {
-	t := p.db.tables[name]
+	t := p.db.tables.get(name)
 	err := t.collection.Update(func(batch *durable.WriteBatch) error {
 		w := fkWrites{plan: p}
 		for {
@@ -144,7 +144,7 @@ func (p *fkMutationPlan) commitTogether(dirty []string) error {
 	var local [8]durable.NamedTable
 	members := slices.Grow(local[:0], len(dirty))
 	for _, name := range dirty {
-		c := p.db.tables[name].collection
+		c := p.db.tables.get(name).collection
 		members = append(members, durable.NamedTable{Name: name, Table: c, BatchDocumentsHint: min(p.tableEditsLen(name), c.MaxBatchDocuments())})
 	}
 	w := fkWrites{plan: p}
@@ -172,13 +172,13 @@ func (p *fkMutationPlan) commitWideColumnar(name string, limitErr error) error {
 			docs = append(docs, doc)
 		}
 	}
-	t := p.db.tables[name]
+	t := p.db.tables.get(name)
 	if len(docs) > 0 {
-		return putColumnarDocs(t, keys, docs)
+		return t.putColumnarDocs(keys, docs)
 	}
 	if len(keys) == 0 {
 		return nil
 	}
-	_, err := deleteColumnarRows(t, keys)
+	_, err := t.deleteColumnarRows(keys)
 	return err
 }

@@ -36,7 +36,7 @@ func buildVCS1TableStats(t testing.TB, tableID uint32, rows uint64, colNDV uint6
 	return view
 }
 
-func countCrossJoins(p *PhysicalPlan) int {
+func (p *PhysicalPlan) countCrossJoins() int {
 	if p == nil {
 		return 0
 	}
@@ -49,7 +49,7 @@ func countCrossJoins(p *PhysicalPlan) int {
 	return n
 }
 
-func planJoinBuildCost(p *PhysicalPlan) float64 {
+func (p *PhysicalPlan) joinBuildCost() float64 {
 	if p == nil {
 		return 0
 	}
@@ -94,7 +94,7 @@ func TestCBOJoinOrderDPSubAvoidsCrossProductAndGiantBuild(t *testing.T) {
 	if err := plan.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if got := countCrossJoins(&plan); got != 0 {
+	if got := plan.countCrossJoins(); got != 0 {
 		t.Fatalf("expected 0 cross/nested-loop joins on connected 4-table chain, got %d", got)
 	}
 	// Verify every join chooses the smaller input as its build side.
@@ -123,8 +123,8 @@ func TestCBOJoinOrderDPSubAvoidsCrossProductAndGiantBuild(t *testing.T) {
 
 	// Compare cost against naive left-deep order joining huge x tiny (cross-product).
 	naiveCost := (100_000.0 * 20.0 * (in.Params.NestedLoopPair + 1.0))
-	if planJoinBuildCost(&plan) >= naiveCost {
-		t.Fatalf("CBO cost %g not strictly better than naive cross-product %g", planJoinBuildCost(&plan), naiveCost)
+	if plan.joinBuildCost() >= naiveCost {
+		t.Fatalf("CBO cost %g not strictly better than naive cross-product %g", plan.joinBuildCost(), naiveCost)
 	}
 
 	// Also verify null fraction affects edge selectivity.
@@ -172,7 +172,7 @@ func TestCBOJoinOrderStarSixTablesAndGreedyTwelveTables(t *testing.T) {
 	if starPlan.Len != 2*starN-1 {
 		t.Fatalf("star node count = %d, want %d", starPlan.Len, 2*starN-1)
 	}
-	if got := countCrossJoins(&starPlan); got != 0 {
+	if got := starPlan.countCrossJoins(); got != 0 {
 		t.Fatalf("star unexpected cross joins = %d", got)
 	}
 	var buf [512]byte
@@ -204,7 +204,7 @@ func TestCBOJoinOrderStarSixTablesAndGreedyTwelveTables(t *testing.T) {
 	if gPlan.Len != 2*greedyN-1 {
 		t.Fatalf("greedy node count = %d, want %d", gPlan.Len, 2*greedyN-1)
 	}
-	if got := countCrossJoins(&gPlan); got != 0 {
+	if got := gPlan.countCrossJoins(); got != 0 {
 		t.Fatalf("greedy unexpected cross joins = %d", got)
 	}
 }
@@ -232,7 +232,7 @@ func TestCBOJoinOrderDisconnectedFallback(t *testing.T) {
 	if err := plan.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if got := countCrossJoins(&plan); got != 1 {
+	if got := plan.countCrossJoins(); got != 1 {
 		t.Fatalf("disconnected cross joins = %d, want 1", got)
 	}
 }
@@ -357,14 +357,14 @@ func TestCBOJoinOrderWarmZeroAllocs(t *testing.T) {
 		in6 := CBOJoinOrderInput{Relations: rels[:6], Edges: edges[:5], NodeCount: 3, Params: params}
 		p := AcquireCBODPScratch()
 		_, _ = OptimizeJoinOrder(in6, p)
-		ReleaseCBODPScratch(p)
+		p.Release()
 		if allocs := alloctest.PerRun(50, func() {
 			s := AcquireCBODPScratch()
 			if _, ok := OptimizeJoinOrder(in6, s); !ok {
-				ReleaseCBODPScratch(s)
+				s.Release()
 				panic("OptimizeJoinOrder failed")
 			}
-			ReleaseCBODPScratch(s)
+			s.Release()
 		}); allocs != 0 {
 			t.Errorf("pooled DPsub n=6 allocated %.2f allocs/run, want 0", allocs)
 		}
@@ -457,7 +457,7 @@ func TestOptimizeJoinOrderLEOFedbackAndSafeBound(t *testing.T) {
 	}
 	baseRows := basePlan.Node(basePlan.Root).EstRows
 	// Record 10x larger actual cardinality at epoch 1.
-	RecordLEOJoinFeedback(leo, 0b11, 0b01, 0b10, 0xabcd, 1, baseRows, uint64(baseRows*10))
+	leo.RecordJoinFeedback(0b11, 0b01, 0b10, 0xabcd, 1, baseRows, uint64(baseRows*10))
 	inLEO := inNoLEO
 	inLEO.LEO = leo
 	inLEO.TableEpochs = []uint64{1, 1}
@@ -485,7 +485,7 @@ func BenchmarkOptimizeJoinOrderLEOSafeBound(b *testing.B) {
 	}
 	sb := BuildSafeBoundFromDegrees(deg)
 	leo := NewLEOFeedbackTable(DefaultLEOConfig())
-	RecordLEOJoinFeedback(leo, 0b11, 0b01, 0b10, 0x42, 1, 1000, 10000)
+	leo.RecordJoinFeedback(0b11, 0b01, 0b10, 0x42, 1, 1000, 10000)
 
 	rels := []CBOMultiWayRelation{
 		{TableID: 1, Caps: CBOStorageCaps{RowBytes: 64}},

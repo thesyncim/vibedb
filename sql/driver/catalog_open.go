@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -61,7 +60,7 @@ func openDatabaseWithShardStorePolicy(
 	d := &database{
 		path: absolute, dataDir: absolute + ".tables", lockFile: lockFile,
 		catalog: catalogFile{Version: catalogVersion},
-		tables:  make(map[string]*table), syncDir: syncDir,
+		tables:  newNameTable[*table](0), syncDir: syncDir,
 		txnLimits:                  defaultDriverTxnLimits(),
 		replicatedSeedRecovery:     shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
 		replicatedSeedPending:      shardPolicy.mode == shardStoreOpenReplicatedChildStageResume || shardPolicy.mode == shardStoreOpenReplicatedSnapshotTarget,
@@ -75,7 +74,7 @@ func openDatabaseWithShardStorePolicy(
 		schemaSourceRecovery:       shardPolicy.schemaSourceRecovery,
 	}
 	d.layoutEpoch.Store(newCatalogLayoutEpoch(nil, nil))
-	d.propertyGraphs = make(map[string]*propertyGraph)
+	d.propertyGraphs = newNameTable[*propertyGraph](0)
 	opened := false
 	defer func() {
 		if !opened {
@@ -85,7 +84,7 @@ func openDatabaseWithShardStorePolicy(
 			// so this stack frame never becomes its last owner.
 			_ = d.closeTerminal()
 			if !d.closeCompleted() {
-				retainTerminalDatabase(d)
+				d.retainTerminal()
 			}
 		}
 	}()
@@ -108,7 +107,7 @@ func openDatabaseWithShardStorePolicy(
 		if d.catalog.Version != catalogVersion || d.catalog.Tables == nil {
 			return nil, fmt.Errorf("vibedb: unsupported SQL catalog version %d", d.catalog.Version)
 		}
-		if _, err := migrateCatalogFormatOnOpen(&d.catalog); err != nil {
+		if _, err := d.catalog.migrateFormatOnOpen(); err != nil {
 			return nil, fmt.Errorf("vibedb: SQL catalog %s: %w", absolute, err)
 		}
 	}
@@ -255,9 +254,7 @@ func openDatabaseWithShardStorePolicy(
 			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyUninitialized, absolute)
 		}
 		if !d.catalog.ReplicatedShardStore.Equal(shardPolicy.expectedReplicated) ||
-			!replicatedApplyMetaMatchesOptions(
-				d.catalog.ReplicatedApply,
-				*d.catalog.ReplicatedShardStore,
+			!d.catalog.ReplicatedApply.matchesOptions(*d.catalog.ReplicatedShardStore,
 				shardPolicy.expectedReplicatedOptions,
 			) {
 			return nil, fmt.Errorf("%w: %s", ErrReplicatedApplyMismatch, absolute)
@@ -302,15 +299,15 @@ func openDatabaseWithShardStorePolicy(
 	if err := d.ensureDataDir(); err != nil {
 		return nil, err
 	}
-	if err := checkCatalogTableCount(len(d.catalog.Tables)); err != nil {
+	if err := checkCatalogTableCount(d.catalog.Tables.len()); err != nil {
 		return nil, err
 	}
-	if err := checkCatalogViewCount(len(d.catalog.Views)); err != nil {
+	if err := checkCatalogViewCount(d.catalog.Views.len()); err != nil {
 		return nil, err
 	}
 	var paths protectedStoragePaths
-	paths.reserve(len(d.catalog.Tables))
-	for name, meta := range d.catalog.Tables {
+	paths.reserve(d.catalog.Tables.len())
+	for name, meta := range d.catalog.Tables.all {
 		if nameErr := validateCatalogTableName(name); nameErr != nil {
 			return nil, fmt.Errorf(
 				"vibedb: SQL catalog table name %q: %w", name, nameErr)
@@ -344,11 +341,11 @@ func openDatabaseWithShardStorePolicy(
 				primaries[i] = cp
 			}
 		}
-		schema, schemaErr := compileSchemaMeta(meta.Schema)
+		schema, schemaErr := meta.Schema.compile()
 		if schemaErr != nil {
 			return nil, fmt.Errorf("vibedb: SQL catalog table %q schema: %w", name, schemaErr)
 		}
-		for _, pkPtr := range tableMetaPrimaryKeys(meta) {
+		for _, pkPtr := range meta.primaryKeyPaths() {
 			if schemaErr := validatePrimarySchema(pkPtr, schema); schemaErr != nil {
 				return nil, fmt.Errorf(
 					"vibedb: SQL catalog table %q primary key: %w",
@@ -366,7 +363,7 @@ func openDatabaseWithShardStorePolicy(
 		if colErr := t.initColumnarLayout(); colErr != nil {
 			return nil, fmt.Errorf("vibedb: SQL catalog table %q columnar layout: %w", name, colErr)
 		}
-		if optionsErr := durable.ValidateOptions(durableOptions(t)); optionsErr != nil {
+		if optionsErr := durable.ValidateOptions(t.durableOptions()); optionsErr != nil {
 			return nil, fmt.Errorf(
 				"vibedb: SQL catalog table %q durable definition: %w",
 				name, optionsErr)
@@ -379,7 +376,7 @@ func openDatabaseWithShardStorePolicy(
 			)
 		}
 		paths.set(dataPath, name)
-		d.tables[name] = t
+		d.tables.set(name, t)
 	}
 	registerAlias := func(path, owner string) error {
 		if previous, duplicate := paths.get(path); duplicate {
@@ -403,7 +400,7 @@ func openDatabaseWithShardStorePolicy(
 		if d.catalog.ReplicatedApply != nil {
 			return nil, ErrReplicatedApplyMismatch
 		}
-		if err := validateReplicatedApplyMeta(reserved, d.catalog.ReplicatedShardStore); err != nil {
+		if err := reserved.validate(d.catalog.ReplicatedShardStore); err != nil {
 			return nil, err
 		}
 		if err := registerAlias(d.replicatedApplyPath(reserved), "reserved replicated apply"); err != nil {
@@ -413,11 +410,11 @@ func openDatabaseWithShardStorePolicy(
 			return nil, err
 		}
 	}
-	for name, meta := range d.catalog.Views {
+	for name, meta := range d.catalog.Views.all {
 		if err := validateCatalogViewMeta(name, meta); err != nil {
 			return nil, err
 		}
-		if _, exists := d.tables[name]; exists {
+		if _, exists := d.tables.find(name); exists {
 			return nil, fmt.Errorf(
 				"vibedb: SQL catalog relation %q is both a table and a view",
 				name,
@@ -467,7 +464,7 @@ func openDatabaseWithShardStorePolicy(
 		return nil, err
 	}
 	if d.catalog.ReplicatedShardStore != nil {
-		if err := validateOpenedReplicatedCatalog(d); err != nil {
+		if err := d.validateReplicatedCatalog(); err != nil {
 			return nil, fmt.Errorf("vibedb: open replicated SQL catalog: %w", err)
 		}
 		// Bind publishes the complete catalog identity before it mints the
@@ -603,8 +600,8 @@ type catalogTableOpen struct {
 }
 
 func (d *database) openCatalogTablesWithTransactionsLocked(openOptions ReplicatedOpenOptions) error {
-	requests := make([]durable.TransactionTableOpen, 0, len(d.tables)+3)
-	opened := make([]catalogTableOpen, 0, len(d.tables)+3)
+	requests := make([]durable.TransactionTableOpen, 0, d.tables.len()+3)
+	opened := make([]catalogTableOpen, 0, d.tables.len()+3)
 	abortFiles := func(cause error) error {
 		for i := range opened {
 			cause = errors.Join(cause, opened[i].file.Close())
@@ -716,13 +713,10 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 			})
 		}
 	}
-	names := make([]string, 0, len(d.tables))
-	for name := range d.tables {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	var stackNames [linearNameLimit]string
+	names := d.tables.sortedNames(stackNames[:0])
 	for _, name := range names {
-		t := d.tables[name]
+		t := d.tables.get(name)
 		path := d.tablePathForMeta(t.meta)
 		file, err := os.OpenFile(path, os.O_RDWR, 0)
 		if os.IsNotExist(err) {
@@ -737,7 +731,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		if err != nil {
 			return abortFiles(err)
 		}
-		options := durableOptions(t)
+		options := t.durableOptions()
 		// The durable page catalog is authoritative after an interrupted online
 		// index publication. Nil rehydrates that complete durable definition.
 		options.Indexes = nil
@@ -873,7 +867,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 		}
 		entry.table.file = entry.file
 		entry.table.collection = collection
-		attachSQLTypedTupleSchema(entry.table)
+		entry.table.attachSQLTypedTupleSchema()
 		// After a crash the publisher may reconnect after ordinary SQL
 		// writers. Preserve the journal path for recovered columnar redo.
 		if checkpointGroup == nil && d.catalog.ReplicatedShardStore == nil {
@@ -928,7 +922,7 @@ func (d *database) openCatalogTablesWithTransactionsLocked(openOptions Replicate
 			entry.table.meta.Materialized = true
 			d.catalogWritePending = true
 		}
-		changed, syncErr := syncTableIndexMeta(entry.table)
+		changed, syncErr := entry.table.syncIndexMeta()
 		if syncErr != nil {
 			return fmt.Errorf(
 				"vibedb: read durable table %q index catalog: %w",

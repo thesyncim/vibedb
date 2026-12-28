@@ -88,9 +88,6 @@ func (s *CopyBulkSliceSource) Rewind() error {
 //     validating the full run; for empty/newly materialized tables, the writer
 //     commits in one structural generation for typical bulk loads.
 func (c *Table) CopyBulkIngestSorted(src IngestSource) (IngestStats, error) {
-	if c == nil || src == nil {
-		return IngestStats{}, ErrClosed
-	}
 	return c.IngestSorted(src)
 }
 
@@ -218,15 +215,4 @@ type CopyTypedIngestSource struct {
 	Window func(rowStart, maxCount int, dst []storeio.TypedIngestColumn) []storeio.TypedIngestColumn
 	// KeyAt appends the orderedkey encoding of sorted row index absRow to dst.
 	KeyAt func(dst []byte, absRow int) []byte
-}
-
-// CopyBulkIngestTyped loads a strictly ascending typed column stream directly
-// into an empty table as standard single-shape VCS1 compact primary leaves.
-// It returns ErrIngestUnsupported when c is non-empty, has active secondary
-// indexes, or cannot use sorted ingest.
-func (c *Table) CopyBulkIngestTyped(src *CopyTypedIngestSource) (IngestStats, error) {
-	if c == nil || src == nil {
-		return IngestStats{}, ErrClosed
-	}
-	return c.ingestTyped(src)
 }

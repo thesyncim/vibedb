@@ -59,7 +59,7 @@ func TestReplicatedSchemaDigestCanonicalFrame(t *testing.T) {
 	want := sha256.Sum256(frame)
 	for range 4 {
 		before := slices.Clone(meta.Fields)
-		if got := replicatedSchemaDigest(meta); got != want || !slices.Equal(meta.Fields, before) {
+		if got := meta.replicatedDigest(); got != want || !slices.Equal(meta.Fields, before) {
 			t.Fatalf("digest %x, want %x, fields %v", got, want, meta.Fields)
 		}
 		slices.Reverse(meta.Fields)
@@ -81,6 +81,6 @@ func BenchmarkReplicatedSchemaDigest(b *testing.B) {
 	meta := &schemaMeta{Root: 32, Fields: []schemaFieldMeta{{Path: "/id", Types: 8, Required: true}, {Path: "/n", Types: 4}}}
 	b.ReportAllocs()
 	for b.Loop() {
-		replicatedSchemaDigest(meta)
+		meta.replicatedDigest()
 	}
 }

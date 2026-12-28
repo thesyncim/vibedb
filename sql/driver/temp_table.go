@@ -55,7 +55,7 @@ func (t *tempTable) cloneRows() *tempTable {
 		materialization: t.materialization,
 		incoming:        t.incoming,
 		name:            t.name,
-		meta:            cloneTableMeta(t.meta),
+		meta:            t.meta.clone(),
 		schema:          t.schema,
 		primary:         t.primary,
 		primaries:       slices.Clone(t.primaries),
@@ -96,7 +96,7 @@ func (t *tempTable) documentKey(document []byte, maxKeyBytes int) (string, error
 	if t.syntheticPK {
 		return t.nextSyntheticKey(), nil
 	}
-	return tableDocumentKey(t.asTableWrapper(), document, maxKeyBytes)
+	return t.asTableWrapper().documentKey(document, maxKeyBytes)
 }
 
 func (t *tempTable) truncateRows() {
@@ -172,10 +172,10 @@ type tempCatalog struct {
 	updateScratch   *columnUpdateScratch
 	extensions      *ext.Manager
 	readSet         []query.NamedSnapshot // the last read's tables, never modified in place
-	views           map[string]*viewMeta
-	propertyGraphs  map[string]*propertyGraph
-	tables          map[string]*tempTable
-	sequences       map[string]*localSequence
+	views           *nameTable[*viewMeta]
+	propertyGraphs  *nameTable[*propertyGraph]
+	tables          *nameTable[*tempTable]
+	sequences       *nameTable[*localSequence]
 	epoch           uint64
 	inTx            bool
 	txReadOnly      bool
@@ -188,27 +188,27 @@ type tempCatalog struct {
 
 func newTempCatalog() *tempCatalog {
 	return &tempCatalog{
-		tables:    make(map[string]*tempTable),
-		sequences: make(map[string]*localSequence),
+		tables:    newNameTable[*tempTable](0),
+		sequences: newNameTable[*localSequence](0),
 		epoch:     1,
 	}
 }
 
 func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 	var tables []namedMetaEntry[*tempTable]
-	if len(tc.tables) > 0 {
-		tables = make([]namedMetaEntry[*tempTable], 0, len(tc.tables))
-		for k, v := range tc.tables {
+	if tc.tables.len() > 0 {
+		tables = make([]namedMetaEntry[*tempTable], 0, tc.tables.len())
+		for k, v := range tc.tables.all {
 			tables = append(tables, namedMetaEntry[*tempTable]{name: k, val: v.clone()})
 		}
 	}
 	return tempCatalogSnapshot{
 		valid:          true,
 		extensions:     tc.extensions,
-		views:          snapshotNamedMeta(tc.views),
-		propertyGraphs: snapshotNamedMeta(tc.propertyGraphs),
+		views:          tc.views.snapshot(),
+		propertyGraphs: tc.propertyGraphs.snapshot(),
 		tables:         tables,
-		sequences:      snapshotNamedMeta(tc.sequences),
+		sequences:      tc.sequences.snapshot(),
 	}
 }
 
@@ -218,12 +218,12 @@ func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	tc.views = restoreNamedMeta(tc.views, snap.views, false)
 	tc.propertyGraphs = restoreNamedMeta(tc.propertyGraphs, snap.propertyGraphs, false)
 	if tc.tables == nil {
-		tc.tables = make(map[string]*tempTable, len(snap.tables))
+		tc.tables = newNameTable[*tempTable](len(snap.tables))
 	} else {
-		clear(tc.tables)
+		tc.tables.reset()
 	}
 	for i := range snap.tables {
-		tc.tables[snap.tables[i].name] = snap.tables[i].val.clone()
+		tc.tables.set(snap.tables[i].name, snap.tables[i].val.clone())
 	}
 	tc.sequences = restoreNamedMeta(tc.sequences, snap.sequences, true)
 	tc.epoch++
@@ -370,7 +370,7 @@ func (tc *tempCatalog) endTx() {
 }
 
 func (tc *tempCatalog) applyOnCommit() {
-	if tc == nil || len(tc.tables) == 0 {
+	if tc == nil || tc.tables.len() == 0 {
 		return
 	}
 	tc.readSet = nil
@@ -380,7 +380,7 @@ func (tc *tempCatalog) applyOnCommit() {
 func (tc *tempCatalog) applyOnCommitActions() {
 	var stackDrop [4]string
 	toDrop := stackDrop[:0]
-	for name, tbl := range tc.tables {
+	for name, tbl := range tc.tables.all {
 		switch tbl.onCommit {
 		case sqlast.OnCommitDrop:
 			tc.readSet = nil
@@ -403,8 +403,8 @@ func (tc *tempCatalog) applyOnCommitActions() {
 // and their rows stay. A transaction snapshot holds its own table clones, so
 // rollback restores the constraints.
 func (tc *tempCatalog) dropReferencingForeignKeys(name string) {
-	parent := tc.tables[name]
-	for childName, child := range tc.tables {
+	parent := tc.tables.get(name)
+	for childName, child := range tc.tables.all {
 		if childName == name || child == nil || child.meta == nil {
 			continue
 		}
@@ -439,20 +439,20 @@ func (tc *tempCatalog) dropReferencingForeignKeys(name string) {
 }
 
 func (tc *tempCatalog) dropTableMetadata(name string) {
-	if t := tc.tables[name]; t != nil && t.meta != nil {
+	if t := tc.tables.get(name); t != nil && t.meta != nil {
 		if tc.recycled != nil && tc.recycled.schema == t.meta.Schema {
 			tc.recycled = nil
 		}
 		for _, fk := range t.meta.ForeignKeys {
-			if parent := tc.tables[fk.RefTable]; parent != nil {
+			if parent := tc.tables.get(fk.RefTable); parent != nil {
 				parent.incoming--
 			}
 		}
 	}
-	delete(tc.tables, name)
-	for seqName, seq := range tc.sequences {
+	tc.tables.remove(name)
+	for seqName, seq := range tc.sequences.all {
 		if seq.table == name {
-			delete(tc.sequences, seqName)
+			tc.sequences.remove(seqName)
 		}
 	}
 	tc.epoch++
@@ -462,13 +462,13 @@ func (tc *tempCatalog) discardAll() {
 	if tc == nil {
 		return
 	}
-	clear(tc.tables)
+	tc.tables.reset()
 	tc.readSet = nil
 	tc.recycled = nil
 	tc.spareProjection = nil
-	clear(tc.views)
-	clear(tc.propertyGraphs)
-	clear(tc.sequences)
+	tc.views.reset()
+	tc.propertyGraphs.reset()
+	tc.sequences.reset()
 	tc.txBase = tempCatalogSnapshot{}
 	tc.savepoints = nil
 	if tc.portals != nil {
@@ -482,7 +482,7 @@ func (tc *tempCatalog) discardAll() {
 
 func (tc *tempCatalog) allocateOwnedSequenceName(table, column string, pending *bytemap.Set) string {
 	return columnSequenceName(table, column, func(name string) bool {
-		return (pending != nil && pending.HasString(name)) || tc.sequences[name] != nil || tc.tables[name] != nil || tc.views[name] != nil
+		return (pending != nil && pending.HasString(name)) || tc.sequences.get(name) != nil || tc.tables.get(name) != nil || tc.views.get(name) != nil
 	})
 }
 
@@ -494,7 +494,7 @@ func stripPGTempPrefix(name string) (bare string, explicitTemp bool) {
 }
 
 func (tc *tempCatalog) nameExists(name string, includeMemoryObjects bool) bool {
-	return tc.tables[name] != nil || includeMemoryObjects && (tc.sequences[name] != nil || tc.views[name] != nil || tc.propertyGraphs[name] != nil)
+	return tc.tables.get(name) != nil || includeMemoryObjects && (tc.sequences.get(name) != nil || tc.views.get(name) != nil || tc.propertyGraphs.get(name) != nil)
 }
 
 func (tc *tempCatalog) lookup(name string) (tbl *tempTable, bare string, explicitTemp bool) {
@@ -502,15 +502,15 @@ func (tc *tempCatalog) lookup(name string) (tbl *tempTable, bare string, explici
 	if tc == nil {
 		return nil, bare, explicitTemp
 	}
-	return tc.tables[bare], bare, explicitTemp
+	return tc.tables.get(bare), bare, explicitTemp
 }
 
 func (tc *tempCatalog) tableInfos() []TableInfo {
-	if tc == nil || len(tc.tables) == 0 {
+	if tc == nil || tc.tables.len() == 0 {
 		return nil
 	}
-	out := make([]TableInfo, 0, len(tc.tables))
-	for name, tbl := range tc.tables {
+	out := make([]TableInfo, 0, tc.tables.len())
+	for name, tbl := range tc.tables.all {
 		out = append(out, tableInfoFromMeta(name, tbl.meta))
 	}
 	slices.SortFunc(out, func(a, b TableInfo) int {
@@ -559,7 +559,7 @@ func (c *conn) isTempName(name string) bool {
 	if explicit {
 		return true
 	}
-	return c != nil && c.temps != nil && c.temps.tables[bare] != nil
+	return c != nil && c.temps != nil && c.temps.tables.get(bare) != nil
 }
 
 func (c *conn) isTempIndex(indexName, tableName string) bool {
@@ -575,7 +575,7 @@ func (c *conn) isTempIndex(indexName, tableName string) bool {
 		}
 		return false
 	}
-	for _, tbl := range c.temps.tables {
+	for _, tbl := range c.temps.tables.all {
 		if tbl.meta != nil {
 			for _, idx := range tbl.meta.Indexes {
 				if idx.Name == indexName {

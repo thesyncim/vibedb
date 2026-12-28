@@ -21,13 +21,9 @@ func (p *plan) runFileColumnarProjection(
 	stats ExecStats,
 ) (bool, error) {
 	r := &e.Result
-	if err := prepareResult(r, p, 0); err != nil {
+	if err := r.prepare(p, 0); err != nil {
 		return true, err
 	}
-	for i := range r.Columns {
-		r.Columns[i].Cells = r.Columns[i].Cells[:0]
-	}
-	r.RowCount = 0
 
 	var rowsScanned uint64
 	var batches uint64
@@ -46,74 +42,11 @@ func (p *plan) runFileColumnarProjection(
 	}
 
 	scanErr := snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-		if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
+		if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 			return err
 		}
 
-		var sel []uint16
-		filtered := false
-		if p.where != nil {
-			var ok bool
-			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, &sc.pred)
-			if !ok {
-				return errColumnarNeedFallback
-			}
-			filtered = true
-			if len(sel) == 0 {
-				return nil
-			}
-		}
-
-		addCount := b.Rows
-		if filtered {
-			addCount = len(sel)
-		}
-		if limit >= 0 && r.RowCount+addCount > limit {
-			addCount = limit - r.RowCount
-		}
-		if err := r.admitResultShape(len(p.columns), r.RowCount+addCount); err != nil {
-			return err
-		}
-
-		for _, pc := range p.columns {
-			if pc.value < 0 {
-				return errColumnarNeedFallback
-			}
-			slot := sc.valToBatch[pc.value]
-			if slot >= 0 && b.Cols[slot].Type == columnbatch.TypeDynamic {
-				return errColumnarNeedFallback
-			}
-		}
-
-		for ci, pc := range p.columns {
-			slot := sc.valToBatch[pc.value]
-			dst := r.Columns[ci].Cells
-			if slot < 0 {
-				for k := 0; k < addCount; k++ {
-					dst = append(dst, nullCell())
-				}
-				r.Columns[ci].Cells = dst
-				continue
-			}
-			col := &b.Cols[slot]
-			if filtered {
-				for k := 0; k < addCount; k++ {
-					cell := columnarCellAt(col, int(sel[k]), r)
-					dst = append(dst, cell)
-				}
-			} else {
-				for k := 0; k < addCount; k++ {
-					cell := columnarCellAt(col, k, r)
-					dst = append(dst, cell)
-				}
-			}
-			r.Columns[ci].Cells = dst
-		}
-		r.RowCount += addCount
-		if limit >= 0 && r.RowCount >= limit {
-			return errStopColumnarScan
-		}
-		return nil
+		return p.appendColumnarBatch(r, b, sc, p.where, nil, limit)
 	})
 	if errors.Is(scanErr, errColumnarNeedFallback) {
 		return false, nil
@@ -131,6 +64,62 @@ func (p *plan) runFileColumnarProjection(
 	stats.ColumnarProjectedCols = len(projCols)
 	e.Stats = stats
 	return true, nil
+}
+
+func (p *plan) appendColumnarBatch(
+	r *Result, b *columnbatch.Batch, sc *fileColumnarScratch,
+	where *compiledPredicate, sel []uint16, limit int,
+) error {
+	sel, addCount, err := where.filterColumnar(b, sc.valToBatch, sel, &sc.pred)
+	if err != nil || addCount == 0 {
+		return err
+	}
+	if limit >= 0 && r.RowCount+addCount > limit {
+		addCount = limit - r.RowCount
+	}
+	if err := r.admitResultShape(len(p.columns), r.RowCount+addCount); err != nil {
+		return err
+	}
+
+	for _, pc := range p.columns {
+		if pc.value < 0 {
+			return errColumnarNeedFallback
+		}
+		slot := sc.valToBatch[pc.value]
+		if slot >= 0 && b.Cols[slot].Type == columnbatch.TypeDynamic {
+			return errColumnarNeedFallback
+		}
+	}
+
+	for ci, pc := range p.columns {
+		slot := sc.valToBatch[pc.value]
+		dst := r.Columns[ci].Cells
+		if slot < 0 {
+			for k := 0; k < addCount; k++ {
+				dst = append(dst, nullCell())
+			}
+			r.Columns[ci].Cells = dst
+			continue
+		}
+		col := &b.Cols[slot]
+		if sel != nil {
+			for k := 0; k < addCount; k++ {
+				cell := columnarCellAt(col, int(sel[k]), r)
+				dst = append(dst, cell)
+			}
+		} else {
+			for k := 0; k < addCount; k++ {
+				cell := columnarCellAt(col, k, r)
+				dst = append(dst, cell)
+			}
+		}
+		r.Columns[ci].Cells = dst
+	}
+	r.RowCount += addCount
+	if limit >= 0 && r.RowCount >= limit {
+		return errStopColumnarScan
+	}
+	return nil
 }
 
 func columnarCellAt(col *columnbatch.Column, row int, r *Result) Cell {
@@ -541,7 +530,7 @@ func (p *plan) runFileColumnarTopN(
 ) (bool, error) {
 	k := p.limit
 	if k == 0 {
-		if err := prepareResult(&e.Result, p, 0); err != nil {
+		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
 		stats.Workers = 1
@@ -594,24 +583,11 @@ func (p *plan) runFileColumnarTopN(
 			}
 		}
 
-		var sel []uint16
-		filtered := false
-		if p.where != nil {
-			var ok bool
-			sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, pred)
-			if !ok {
-				return errColumnarNeedFallback
-			}
-			filtered = true
-			if len(sel) == 0 {
-				return nil
-			}
+		sel, active, err := p.where.filterColumnar(b, sc.valToBatch, nil, pred)
+		if err != nil || active == 0 {
+			return err
 		}
-
-		active := b.Rows
-		if filtered {
-			active = len(sel)
-		}
+		filtered := sel != nil
 
 		var col0 *columnbatch.Column
 		if os0 >= 0 {
@@ -729,7 +705,7 @@ func (p *plan) runFileColumnarTopN(
 	var scanErr error
 	if workers == 1 {
 		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
+			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 				return err
 			}
 			return processBatch(b, &sc.topN, &sc.pred)
@@ -744,7 +720,7 @@ func (p *plan) runFileColumnarTopN(
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
 			ww := &ws[w]
-			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 				return err
 			}
 			return processBatch(b, &ww.topN, &ww.pred)
@@ -784,14 +760,14 @@ func (p *plan) runFileColumnarTopN(
 
 	outRows := len(winners)
 	r := &e.Result
-	if err := prepareResult(r, p, outRows); err != nil {
+	if err := r.prepare(p, outRows); err != nil {
 		return true, err
 	}
 	numProj := len(p.columns)
 	for rowOut, slot := range winners {
 		pBase := slot * numProj
 		for ci := 0; ci < numProj; ci++ {
-			r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(&sc.topN.projVals[pBase+ci], sc.topN.arena, r)
+			r.Columns[ci].Cells[rowOut] = sc.topN.projVals[pBase+ci].cell(sc.topN.arena, r)
 		}
 	}
 	r.RowCount = outRows

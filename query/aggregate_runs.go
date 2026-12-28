@@ -131,7 +131,7 @@ func (b *groupBatch) write(m *spillManager, groups []fileGroup) (spillRun, error
 	}
 	start := b.file.offset
 	for i, g := range groups {
-		if err := cancellationCheckpoint(m.cancel, i); err != nil {
+		if err := m.cancel.checkpoint(i); err != nil {
 			return spillRun{}, err
 		}
 		if err := b.writeGroup(m, g); err != nil {
@@ -210,7 +210,7 @@ func (b *groupBatch) promote(m *spillManager) error {
 	start := next.file.offset
 	err := m.mergeGroups(b.runs[:b.used], func(g fileGroup) error {
 		err := next.writeGroup(m, g)
-		releasePageGroup(m.budget, g)
+		m.budget.releasePageGroup(g)
 		return err
 	})
 	if err != nil {

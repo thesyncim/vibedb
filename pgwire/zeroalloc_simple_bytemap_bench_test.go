@@ -241,14 +241,4 @@ func BenchmarkHotStringCleanups(b *testing.B) {
 			}
 		}
 	})
-	b.Run("parse_sota_startup", func(b *testing.B) {
-		body := []byte("user\x00tester\x00database\x00app\x00_vibedb_wire\x00pgv3\x00\x00")
-		b.ReportAllocs()
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			if _, err := parseSOTAStartupBody(body); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
 }

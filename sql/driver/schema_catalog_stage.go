@@ -332,7 +332,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 		return proof, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
 
-	staged := &database{catalog: targetCatalog, tables: make(map[string]*table, len(targetIdentity.Relations))}
+	staged := &database{catalog: targetCatalog, tables: newNameTable[*table](len(targetIdentity.Relations))}
 	opened := make([]*table, 0, len(targetIdentity.Relations))
 	defer func() {
 		if handoff != nil && handoff.staged == staged && resultErr == nil {
@@ -350,7 +350,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 				ErrReplicatedSchemaCatalogImage, relation.Table,
 			)
 		}
-		meta := targetCatalog.Tables[relation.Table]
+		meta := targetCatalog.Tables.get(relation.Table)
 		if meta == nil || meta.Storage != relation.Storage || !meta.Materialized {
 			return proof, ErrReplicatedSchemaCatalogImage
 		}
@@ -361,12 +361,12 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 			return proof, openErr
 		}
 		candidate := &table{meta: meta, file: file}
-		candidate.schema, openErr = compileSchemaMeta(meta.Schema)
+		candidate.schema, openErr = meta.Schema.compile()
 		if openErr != nil {
 			_ = file.Close()
 			return proof, openErr
 		}
-		options := durableOptions(candidate)
+		options := candidate.durableOptions()
 		options.Indexes = nil
 		candidate.collection, openErr = durable.Open(file, options)
 		if openErr != nil {
@@ -381,7 +381,7 @@ func (a *ReplicatedApply) certifyReplicatedSchemaTargetWithHandoff(
 				return proof, openErr
 			}
 		}
-		staged.tables[relation.Table] = candidate
+		staged.tables.set(relation.Table, candidate)
 		opened = append(opened, candidate)
 	}
 	applyIdentity := targetCatalog.ReplicatedApply.identity()

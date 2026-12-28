@@ -86,7 +86,7 @@ func (fn shimFunctions) parseFixedSelectCancelable(
 			return fixedResult{}, false, nil
 		}
 		// An explicit output name wins, exactly as AS does in real SQL.
-		if alias, ok := parseAlias(&s); ok {
+		if alias, ok := s.parseAlias(); ok {
 			col.name = alias
 		}
 		if len(cols) >= maxResultColumns {
@@ -330,7 +330,7 @@ func (fn shimFunctions) parseShimItem(s *scanner) (shimColumn, bool) {
 }
 
 // parseAlias reads an optional output name, with or without AS.
-func parseAlias(s *scanner) (string, bool) {
+func (s *scanner) parseAlias() (string, bool) {
 	save := s.pos
 	word := s.word()
 	if word == "" {

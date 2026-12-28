@@ -549,7 +549,7 @@ func TestDatabaseTxnDropBarrierRetiresFirst(t *testing.T) {
 	db2, _, b2 := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db2, "k", `{"n":2}`, "k", `{"n":2}`)
 	storeB := b2.storeID
-	log := lookupDatabaseTxnLog(db2)
+	log := db2.lookupTxnLog()
 	if log == nil || log.marker == nil {
 		t.Fatal("expected attached txn log")
 	}
@@ -672,7 +672,7 @@ func TestDatabaseTxnAbsentLogCleanOpen(t *testing.T) {
 	if _, err := coll.Put([]byte("k"), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if lookupDatabaseTxnLog(db) != nil {
+	if db.lookupTxnLog() != nil {
 		t.Fatal("TxnLog attached without txn.vtm")
 	}
 	dir := db.Dir()
@@ -682,7 +682,7 @@ func TestDatabaseTxnAbsentLogCleanOpen(t *testing.T) {
 	}
 
 	reopened := reopenTxnDatabase(t, dir)
-	if lookupDatabaseTxnLog(reopened) != nil {
+	if reopened.lookupTxnLog() != nil {
 		t.Fatal("TxnLog attached on clean absent reopen")
 	}
 	got, ok := reopened.Table("orders")
@@ -896,14 +896,14 @@ func TestDatabaseTxnRecoverySecondCrash(t *testing.T) {
 func TestDatabaseTxnLogLifecycleOpenCloseReopen(t *testing.T) {
 	db, _, _ := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db, "k", `{"n":1}`, "k", `{"n":1}`)
-	if lookupDatabaseTxnLog(db) == nil {
+	if db.lookupTxnLog() == nil {
 		t.Fatal("expected attached TxnLog after multi-table commit")
 	}
 	dir := db.Dir()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if lookupDatabaseTxnLog(db) != nil {
+	if db.lookupTxnLog() != nil {
 		t.Fatal("TxnLog seam survived Close")
 	}
 	if err := db.Update(func(*DatabaseBatch) error { return nil }); !errors.Is(err, ErrDatabaseClosed) {
@@ -924,7 +924,7 @@ func TestDatabaseTxnLogLifecycleOpenCloseReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("reopened Update: %v", err)
 	}
-	if lookupDatabaseTxnLog(reopened) == nil {
+	if reopened.lookupTxnLog() == nil {
 		t.Fatal("expected TxnLog after fresh marker commit")
 	}
 }
@@ -992,10 +992,10 @@ func recoveryProofFixture(t testing.TB, count int) (*storeio.TxnDecisions, []*Ta
 		value := string([]byte{'{', '"', 'n', '"', ':', byte('0' + i), '}'})
 		mustTxnUpdate2(t, db, "left", value, "right", value)
 	}
-	log := lookupDatabaseTxnLog(db)
+	log := db.lookupTxnLog()
 	log.commitMu.Lock()
 	defer log.commitMu.Unlock()
-	decisions, err := rescanTxnLogMarker(log)
+	decisions, err := log.rescanMarker()
 	if err != nil || decisions == nil {
 		t.Fatal(err)
 	}

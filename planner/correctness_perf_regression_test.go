@@ -267,7 +267,7 @@ func TestIntraBucketHistogramRangeAndNullAndUnboundSelectivity(t *testing.T) {
 		t.Fatalf("EstimateTableSelectivity(status IN (NULL)) = %v, want 0", inNullOnly.Value)
 	}
 
-	// 7. SQL `x = NULL` MUST return exact 0.0 in estimatePredListSelectivity & DeriveProperties.
+	// 7. SQL `x = NULL` MUST return exact 0.0 in estimateConjunctSelectivity & DeriveProperties.
 	scan := &RelNode{
 		Op: OpLogicalScan, Table: "orders", Columns: []ColumnID{1},
 		ColNames:   map[ColumnID]string{1: "/status"},
@@ -279,8 +279,8 @@ func TestIntraBucketHistogramRangeAndNullAndUnboundSelectivity(t *testing.T) {
 	}
 	eq := NewEquivClasses()
 	var nn ColSet
-	if sel := estimatePredListSelectivity(scan, []*Pred{ColEqConst(1, "null")}, eq, &nn); sel != 0 {
-		t.Fatalf("estimatePredListSelectivity(c1 = null) = %v, want 0", sel)
+	if sel := scan.estimateConjunctSelectivity([]*Pred{ColEqConst(1, "null")}, eq, &nn); sel != 0 {
+		t.Fatalf("estimateConjunctSelectivity(c1 = null) = %v, want 0", sel)
 	}
 	props := nullFilter.DeriveProperties()
 	if props.Rows.Value != 0 {
@@ -522,10 +522,10 @@ func TestJoinAssociativityRulePredicateValidationAndCrossCardinality(t *testing.
 
 		memo := NewMemo(Limits{})
 		cat := NewRelMemoCatalog()
-		if _, err := LowerToMemo(abc, memo, cat); err != nil {
+		if _, err := abc.LowerToMemo(memo, cat); err != nil {
 			t.Fatal(err)
 		}
-		if err := memo.Explore(context.Background(), StandardCascadesRules(cat)); err != nil {
+		if err := memo.Explore(context.Background(), cat.StandardCascadesRules()); err != nil {
 			t.Fatal(err)
 		}
 		// Inspect every OpLogicalJoin expression in memo: its predicate columns MUST be a subset of (leftCols ∪ rightCols)!
@@ -558,7 +558,7 @@ func TestJoinAssociativityRulePredicateValidationAndCrossCardinality(t *testing.
 
 		memo := NewMemo(Limits{})
 		cat := NewRelMemoCatalog()
-		if _, err := LowerToMemo(abc, memo, cat); err != nil {
+		if _, err := abc.LowerToMemo(memo, cat); err != nil {
 			t.Fatal(err)
 		}
 		if err := memo.Explore(context.Background(), []Rule{joinAssociativityRule{catalog: cat}}); err != nil {
@@ -596,11 +596,11 @@ func TestCascadesDiscoversMultiLevelBushyJoinBCJoinAD(t *testing.T) {
 
 	memo := NewMemo(Limits{})
 	cat := NewRelMemoCatalog()
-	root, err := LowerToMemo(abcd, memo, cat)
+	root, err := abcd.LowerToMemo(memo, cat)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := memo.Explore(context.Background(), StandardCascadesRules(cat)); err != nil {
+	if err := memo.Explore(context.Background(), cat.StandardCascadesRules()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -647,7 +647,7 @@ func TestDistributedPlanModelBroadcastJoinAndEnforcerOrdering(t *testing.T) {
 
 				memo := NewMemo(Limits{})
 				cat := NewRelMemoCatalog()
-				root, err := LowerToMemo(join, memo, cat)
+				root, err := join.LowerToMemo(memo, cat)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -685,14 +685,14 @@ func TestDistributedPlanModelBroadcastJoinAndEnforcerOrdering(t *testing.T) {
 		}
 		memo := NewMemo(Limits{})
 		cat := NewRelMemoCatalog()
-		root, err := LowerToMemo(scan, memo, cat)
+		root, err := scan.LowerToMemo(memo, cat)
 		if err != nil {
 			t.Fatal(err)
 		}
 		model := NewDistributedPlanModel(cat, DefaultCostConfig())
 		opt := &Optimizer{
 			Memo:      memo,
-			Rules:     StandardCascadesRules(cat),
+			Rules:     cat.StandardCascadesRules(),
 			Model:     model,
 			Objective: DefaultObjective(),
 		}
@@ -707,7 +707,7 @@ func TestDistributedPlanModelBroadcastJoinAndEnforcerOrdering(t *testing.T) {
 		if !plan.Provided.Satisfies(required) {
 			t.Fatalf("plan provided %s does not satisfy required %s", plan.Provided, required)
 		}
-		if plan.Expression.Op != OpSort || !planContainsOp(plan, OpBroadcast) {
+		if plan.Expression.Op != OpSort || !plan.containsOp(OpBroadcast) {
 			t.Fatalf("expected OpSort above OpBroadcast enforcer, got:\n%s", plan)
 		}
 
@@ -721,7 +721,7 @@ func TestDistributedPlanModelBroadcastJoinAndEnforcerOrdering(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Optimize(Replicated + c1 Ordering) failed: %v", err)
 		}
-		if plan2.Expression.Op != OpSort || !planContainsOp(plan2, OpBroadcast) {
+		if plan2.Expression.Op != OpSort || !plan2.containsOp(OpBroadcast) {
 			t.Fatalf("expected OpSort above OpBroadcast for multi-shard input, got:\n%s", plan2)
 		}
 	})
@@ -846,13 +846,13 @@ func BenchmarkCascadesDistributed3WayJoin(b *testing.B) {
 	for b.Loop() {
 		memo := NewMemo(Limits{})
 		cat := NewRelMemoCatalog()
-		root, err := LowerToMemo(j2, memo, cat)
+		root, err := j2.LowerToMemo(memo, cat)
 		if err != nil {
 			b.Fatal(err)
 		}
 		opt := &Optimizer{
 			Memo:      memo,
-			Rules:     StandardCascadesRules(cat),
+			Rules:     cat.StandardCascadesRules(),
 			Model:     NewDistributedPlanModel(cat, DefaultCostConfig()),
 			Objective: DefaultObjective(),
 		}

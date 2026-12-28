@@ -63,9 +63,7 @@ func prepareRecursiveSQLDefinition(
 		}
 	}()
 
-	recursiveTree, recursiveName, err := recursiveSQLFullFrameTermTree(
-		plan, definition.names, ownerParams,
-	)
+	recursiveTree, recursiveName, err := plan.fullFrameTermTree(definition.names, ownerParams)
 	if err != nil {
 		return prepared, positionedRecursiveSQLCloneError(src, plan.term, err)
 	}
@@ -99,24 +97,21 @@ func prepareRecursiveSQLDefinition(
 	prepared.recursiveStmt.ensureNested().ctes = privateCatalog
 	prepared.recursiveStmt.nested.ownsCTEs = true
 
-	anchorCoercions, recursiveCoercions, err := prepareRecursiveSQLCommonTypes(
-		definition, prepared.anchorStmt, prepared.recursiveStmt,
+	anchorCoercions, recursiveCoercions, err := definition.prepareRecursiveSQLCommonTypes(prepared.anchorStmt, prepared.recursiveStmt,
 		options.parameterTypes,
 	)
 	if err != nil {
 		return prepared, err
 	}
 
-	prepared.anchor, err = PrepareRecursiveCTEStatementTerm(
-		prepared.anchorStmt,
+	prepared.anchor, err = prepared.anchorStmt.PrepareRecursiveCTETerm(
 		RecursiveCTEStatementTermOptions{ParamBase: 0},
 	)
 	if err != nil {
 		return prepared, err
 	}
 	prepared.anchor.coercions = anchorCoercions
-	prepared.recursive, err = PrepareRecursiveCTEStatementTerm(
-		prepared.recursiveStmt,
+	prepared.recursive, err = prepared.recursiveStmt.PrepareRecursiveCTETerm(
 		RecursiveCTEStatementTermOptions{
 			ParamBase: 0, RecursiveRelation: recursiveName,
 		},
@@ -159,8 +154,7 @@ func prepareRecursiveSQLDefinition(
 // type; this second check is observable for varchar/bpchar followed by name.
 // Every slice returned here is nil unless a direct unknown output needs a
 // runtime conversion.
-func prepareRecursiveSQLCommonTypes(
-	definition *statementCTE,
+func (definition *statementCTE) prepareRecursiveSQLCommonTypes(
 	anchor, recursive *Statement,
 	parameterTypes []ParameterType,
 ) (anchorCoercions, recursiveCoercions []setStatementColumnCoercion, err error) {
@@ -397,8 +391,7 @@ func (p *recursiveSQLPreparedDefinition) install(
 			p.plan.definition.Name, errStatementRecursiveDefinition,
 		)
 	}
-	if err := installFullFrameRecursiveSQLDefinition(
-		owner, definition, p.descriptor, p.anchor, p.recursive,
+	if err := owner.installFullFrameRecursiveSQLDefinition(definition, p.descriptor, p.anchor, p.recursive,
 		p.anchorStmt, p.recursiveStmt, p.base,
 	); err != nil {
 		return err
@@ -412,8 +405,7 @@ func (p *recursiveSQLPreparedDefinition) install(
 // CTE parameter ranges retain their original absolute ordinals. The generic
 // callback installer rejects overlapping term slices; this hook instead proves
 // exact full-frame identity before publishing the same runtime sidecar.
-func installFullFrameRecursiveSQLDefinition(
-	owner *Statement,
+func (owner *Statement) installFullFrameRecursiveSQLDefinition(
 	definition *statementCTE,
 	descriptor *RecursiveCTEDescriptor,
 	anchor, recursive *RecursiveCTEStatementTerm,
@@ -838,8 +830,7 @@ func rebaseRecursiveSQLWindowSpec(
 	)
 }
 
-func recursiveSQLFullFrameTermTree(
-	plan *recursiveSQLDefinitionPlan,
+func (plan *recursiveSQLDefinitionPlan) fullFrameTermTree(
 	names []string,
 	ownerParams int,
 ) (*sqlast.SelectStmt, string, error) {

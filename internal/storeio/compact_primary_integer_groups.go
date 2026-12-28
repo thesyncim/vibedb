@@ -64,7 +64,7 @@ func (v *CompactPrimaryStripeView) SupportsIntegerGroups(
 		if !ok || entry.rows != v.rows {
 			return false
 		}
-		groupHole := resolveCompactProjectionTemplate(groupResolver, entry.template, keyScratch)
+		groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
 		if groupHole < 0 || groupHole >= entry.template.holes {
 			return false
 		}
@@ -77,7 +77,7 @@ func (v *CompactPrimaryStripeView) SupportsIntegerGroups(
 			return false
 		}
 		if sumResolver != nil {
-			sumHole := resolveCompactProjectionTemplate(sumResolver, entry.template, keyScratch)
+			sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
 			if sumHole < 0 || sumHole >= entry.template.holes {
 				return false
 			}
@@ -99,7 +99,7 @@ func (v *CompactPrimaryStripeView) SupportsIntegerGroups(
 		if !ok || entry.rows < 0 {
 			return false
 		}
-		groupHole := resolveCompactProjectionTemplate(groupResolver, entry.template, keyScratch)
+		groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
 		if groupHole < 0 || groupHole >= entry.template.holes {
 			return false
 		}
@@ -107,7 +107,7 @@ func (v *CompactPrimaryStripeView) SupportsIntegerGroups(
 			return false
 		}
 		if sumResolver != nil {
-			sumHole := resolveCompactProjectionTemplate(sumResolver, entry.template, keyScratch)
+			sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
 			if sumHole < 0 || sumHole >= entry.template.holes {
 				return false
 			}
@@ -184,7 +184,7 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 		if !ok || entry.rows != v.rows {
 			return false, nil
 		}
-		groupHole := resolveCompactProjectionTemplate(groupResolver, entry.template, keyScratch)
+		groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
 		if groupHole < 0 || groupHole >= entry.template.holes {
 			return false, nil
 		}
@@ -201,7 +201,7 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 			sameCol bool
 		)
 		if sumResolver != nil {
-			sumHole := resolveCompactProjectionTemplate(sumResolver, entry.template, keyScratch)
+			sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
 			if sumHole < 0 || sumHole >= entry.template.holes {
 				return false, nil
 			}
@@ -278,7 +278,7 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 		if !ok || entry.rows < 0 {
 			return false, nil
 		}
-		groupHole := resolveCompactProjectionTemplate(groupResolver, entry.template, keyScratch)
+		groupHole := groupResolver.resolveProjectionTemplate(entry.template, keyScratch)
 		if groupHole < 0 || groupHole >= entry.template.holes {
 			// UnifiedHoleAbsent and UnifiedHoleContainer are both negative;
 			// neither has SQL's all-integer semantics required by this lane.
@@ -290,7 +290,7 @@ func (v *CompactPrimaryStripeView) visitResolvedIntegerGroups(
 		}
 		var sumStream compactStreamView
 		if sumResolver != nil {
-			sumHole := resolveCompactProjectionTemplate(sumResolver, entry.template, keyScratch)
+			sumHole := sumResolver.resolveProjectionTemplate(entry.template, keyScratch)
 			if sumHole < 0 || sumHole >= entry.template.holes {
 				return false, nil
 			}

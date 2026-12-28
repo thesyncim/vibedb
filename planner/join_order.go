@@ -195,24 +195,19 @@ const (
 
 type relColFilterGroup struct {
 	col          string
+	eqVal        string
+	neqVal       string
+	extraFilters []JoinFilterHint
+	scalarRange
+	inCount      int
+	neqCount     int
 	hasEq        bool
 	eqKnown      bool
-	eqVal        string
 	hasIn        bool
-	inCount      int
-	hasLo        bool
-	loVal        string
-	loInc        bool
-	hasHi        bool
-	hiVal        string
-	hiInc        bool
 	hasIsNull    bool
 	hasIsNotNull bool
 	hasStrict    bool
 	neqKnown     bool
-	neqVal       string
-	neqCount     int
-	extraFilters []JoinFilterHint
 }
 
 // EstimateRelationCardinality estimates the surviving row count of rel after
@@ -313,7 +308,7 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 					return 0
 				}
 				if c, err := CanonicalScalarJSON(f.UpperJSON); err == nil {
-					tightenRelUpper(g, c, f.Op == JoinFilterLte)
+					g.tightenUpper(c, f.Op == JoinFilterLte)
 				} else {
 					g.extraFilters = append(g.extraFilters, f)
 				}
@@ -327,7 +322,7 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 					return 0
 				}
 				if c, err := CanonicalScalarJSON(f.LowerJSON); err == nil {
-					tightenRelLower(g, c, f.Op == JoinFilterGte)
+					g.tightenLower(c, f.Op == JoinFilterGte)
 				} else {
 					g.extraFilters = append(g.extraFilters, f)
 				}
@@ -343,8 +338,8 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 				cLo, errLo := CanonicalScalarJSON(f.LowerJSON)
 				cHi, errHi := CanonicalScalarJSON(f.UpperJSON)
 				if errLo == nil && errHi == nil {
-					tightenRelLower(g, cLo, true)
-					tightenRelUpper(g, cHi, true)
+					g.tightenLower(cLo, true)
+					g.tightenUpper(cHi, true)
 				} else {
 					g.extraFilters = append(g.extraFilters, f)
 				}
@@ -392,42 +387,17 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 			sels = append(sels, sel)
 			continue
 		}
-		// Validate merged range bounds.
-		if g.hasLo && g.hasHi {
-			if cmp, err := CompareCanonicalScalarJSON(g.loVal, g.hiVal); err == nil {
-				if cmp > 0 || (cmp == 0 && (!g.loInc || !g.hiInc)) {
-					return 0
-				}
-				if cmp == 0 && g.loInc && g.hiInc {
-					if g.eqKnown && !equalCanonicalScalars(g.eqVal, g.loVal) {
-						return 0
-					}
-					g.hasEq = true
-					g.eqKnown = true
-					g.eqVal = g.loVal
-					g.hasLo, g.hasHi = false, false
-				}
-			}
-		}
-		// Check equality vs range and neq contradictions.
-		if g.eqKnown {
-			if g.neqKnown && equalCanonicalScalars(g.eqVal, g.neqVal) {
+		if empty, point := g.canonicalBounds(); empty {
+			return 0
+		} else if point {
+			if g.eqKnown && !equalCanonicalScalars(g.eqVal, g.loVal) {
 				return 0
 			}
-			if g.hasLo {
-				if cmp, err := CompareCanonicalScalarJSON(g.eqVal, g.loVal); err == nil {
-					if cmp < 0 || (cmp == 0 && !g.loInc) {
-						return 0
-					}
-				}
-			}
-			if g.hasHi {
-				if cmp, err := CompareCanonicalScalarJSON(g.eqVal, g.hiVal); err == nil {
-					if cmp > 0 || (cmp == 0 && !g.hiInc) {
-						return 0
-					}
-				}
-			}
+			g.hasEq, g.eqKnown, g.eqVal = true, true, g.loVal
+			g.hasLo, g.hasHi = false, false
+		}
+		if g.eqKnown && (g.neqKnown && equalCanonicalScalars(g.eqVal, g.neqVal) || !g.contains(g.eqVal)) {
+			return 0
 		}
 
 		// Emit at most one dominant selectivity per column (no double-counting subsumed bounds).
@@ -489,34 +459,6 @@ func EstimateRelationCardinality(rel JoinRelationInput) float64 {
 		est = base
 	}
 	return est
-}
-
-func tightenRelLower(g *relColFilterGroup, val string, inc bool) {
-	if !g.hasLo {
-		g.hasLo, g.loVal, g.loInc = true, val, inc
-		return
-	}
-	cmp, err := CompareCanonicalScalarJSON(val, g.loVal)
-	if err != nil {
-		return
-	}
-	if cmp > 0 || (cmp == 0 && !inc) {
-		g.loVal, g.loInc = val, inc
-	}
-}
-
-func tightenRelUpper(g *relColFilterGroup, val string, inc bool) {
-	if !g.hasHi {
-		g.hasHi, g.hiVal, g.hiInc = true, val, inc
-		return
-	}
-	cmp, err := CompareCanonicalScalarJSON(val, g.hiVal)
-	if err != nil {
-		return
-	}
-	if cmp < 0 || (cmp == 0 && !inc) {
-		g.hiVal, g.hiInc = val, inc
-	}
 }
 
 func estimateSingleFilterSelectivity(rel JoinRelationInput, f JoinFilterHint, baseRows float64) (float64, bool) {
@@ -632,11 +574,7 @@ func estimateSingleFilterSelectivity(rel JoinRelationInput, f JoinFilterHint, ba
 		if isNullScalarJSON(pat) {
 			return 0, true
 		}
-		rawPat := pat
-		if decoded, ok := decodeCanonicalJSONString(pat); ok {
-			rawPat = decoded
-		}
-		kind, lit, litRunes := classifyLikePattern(rawPat)
+		kind, lit, litRunes := classifyLikePattern(rawLikePattern(pat))
 		switch kind {
 		case likePatternMatchAll:
 			return clampSelectivity(nonNullFrac, minFloor, 1.0), false

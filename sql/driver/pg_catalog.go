@@ -432,12 +432,12 @@ type pgCatalogViewSnap struct {
 
 // Assign OIDs in name order so collisions resolve the same way for both
 // memory and durable catalogs. A row only needs the graph name.
-func pgPropertyGraphRows[T propertyGraph | propertyGraphMeta](graphs map[string]*T, oids *pgCatalogOIDAllocator) []pgPropertyGraphRow {
-	if len(graphs) == 0 {
+func pgPropertyGraphRows[T propertyGraph | propertyGraphMeta](graphs *nameTable[*T], oids *pgCatalogOIDAllocator) []pgPropertyGraphRow {
+	if graphs.len() == 0 {
 		return nil
 	}
-	rows := make([]pgPropertyGraphRow, 0, len(graphs))
-	for name, g := range graphs {
+	rows := make([]pgPropertyGraphRow, 0, graphs.len())
+	for name, g := range graphs.all {
 		if g != nil {
 			rows = append(rows, pgPropertyGraphRow{name: name})
 		}
@@ -503,11 +503,11 @@ func (s *pgCatalogSnapshot) catalogName() string {
 func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	snap := &pgCatalogSnapshot{
 		oids:     newPGCatalogOIDAllocator(),
-		tableIdx: bytemap.NewTable[uint32](len(d.tables)),
+		tableIdx: bytemap.NewTable[uint32](d.tables.len()),
 	}
 
-	tableNames := make([]string, 0, len(d.tables))
-	for name := range d.tables {
+	tableNames := make([]string, 0, d.tables.len())
+	for name := range d.tables.all {
 		tableNames = append(tableNames, name)
 	}
 	slices.Sort(tableNames)
@@ -516,12 +516,12 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 	var pkSet bytemap.Set
 	var seenPtr bytemap.Set
 	for _, name := range tableNames {
-		t := d.tables[name]
+		t := d.tables.get(name)
 		if t == nil || t.meta == nil {
 			continue
 		}
 		tblOID := snap.oids.oidFor("rel:" + name)
-		pkPtrs := tablePrimaryKeyPointers(t.meta)
+		pkPtrs := t.meta.primaryKeyPointers()
 		pkSet.Reset()
 		for _, p := range pkPtrs {
 			pkSet.AddString(p)
@@ -620,14 +620,14 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 		snap.tableIdx.PutString(snap.tables[i].name, uint32(i))
 	}
 
-	viewNames := make([]string, 0, len(d.catalog.Views))
-	for name := range d.catalog.Views {
+	viewNames := make([]string, 0, d.catalog.Views.len())
+	for name := range d.catalog.Views.all {
 		viewNames = append(viewNames, name)
 	}
 	slices.Sort(viewNames)
 	snap.views = make([]pgCatalogViewSnap, 0, len(viewNames))
 	for _, name := range viewNames {
-		vm := d.catalog.Views[name]
+		vm := d.catalog.Views.get(name)
 		if vm == nil {
 			continue
 		}
@@ -640,15 +640,15 @@ func (d *database) snapshotPGCatalogLocked() *pgCatalogSnapshot {
 
 	snap.propertyGraphs = pgPropertyGraphRows(d.catalog.PropertyGraphs, snap.oids)
 
-	seqNames := make([]string, 0, len(d.catalog.Sequences))
-	for name := range d.catalog.Sequences {
+	seqNames := make([]string, 0, d.catalog.Sequences.len())
+	for name := range d.catalog.Sequences.all {
 		seqNames = append(seqNames, name)
 	}
 	slices.Sort(seqNames)
 	snap.sequences = make([]pgCatalogSeqSnap, 0, len(seqNames))
 	seqSnap := d.seqSnap.Load()
 	for _, name := range seqNames {
-		sm := d.catalog.Sequences[name]
+		sm := d.catalog.Sequences.get(name)
 		if sm == nil {
 			continue
 		}
@@ -741,7 +741,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 		isVirtual := isVirtualCatalogTable(dep.name) &&
 			(sota5HasPrefixFoldASCII(dep.name, "pg_catalog.") ||
 				sota5HasPrefixFoldASCII(dep.name, "information_schema.") ||
-				s.conn.db.tables[dep.name] == nil)
+				s.conn.db.tables.get(dep.name) == nil)
 		if isVirtual {
 			virtualDeps = append(virtualDeps, dep.name)
 		} else {
@@ -770,7 +770,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 	if len(physicalDeps) > 0 && s.conn.tx == nil {
 		physicalSnaps = make([]physicalTableSnap, 0, len(physicalDeps))
 		for _, dep := range physicalDeps {
-			t, ok := s.conn.db.tables[dep.name]
+			t, ok := s.conn.db.tables.find(dep.name)
 			if !ok {
 				closePhysicalSnaps()
 				s.conn.db.mu.RUnlock()
@@ -858,7 +858,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 				return nil, err
 			}
 			for _, dep := range physicalDeps {
-				state, ok := s.conn.tx.tables[dep.name]
+				state, ok := s.conn.tx.tables.find(dep.name)
 				if !ok {
 					return nil, missingTableDependency(dep.name, dep.pos, true)
 				}
@@ -867,7 +867,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 					return nil, err
 				}
 				if state.snapshot != nil {
-					if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
+					if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
 						if shadowed := state.writes.has(string(key)); shadowed {
 							return nil
 						}
@@ -911,7 +911,7 @@ func (s *stmt) queryVirtualCatalogRows(ctx context.Context, args []any) (*rows, 
 				if ps.snap == nil {
 					continue
 				}
-				rangeErr := rangeTableSnapshotRaw(ps.table, ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
+				rangeErr := ps.table.rangeSnapshotRaw(ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
 					if err := checkRow(len(key), len(doc)); err != nil {
 						return err
 					}
@@ -1076,7 +1076,7 @@ func (p *pgCatalogFuncProvider) IndexDef(indexOID int64, columnNo int) (string, 
 	for i := range p.snap.tables {
 		t := &p.snap.tables[i]
 		if t.pkIdxOID == indexOID {
-			pkPtrs := tablePrimaryKeyPointers(t.meta)
+			pkPtrs := t.meta.primaryKeyPointers()
 			if columnNo > 0 {
 				if columnNo > len(pkPtrs) {
 					return "", false
@@ -1126,7 +1126,7 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 		t := &p.snap.tables[i]
 		if t.pkIdxOID != 0 {
 			if p.snap.oids.oidFor("con:"+t.name+":"+t.name+"_pkey") == conOID {
-				pkPtrs := tablePrimaryKeyPointers(t.meta)
+				pkPtrs := t.meta.primaryKeyPointers()
 				cols := make([]string, len(pkPtrs))
 				for k, ptr := range pkPtrs {
 					cols[k] = columnNameFromPointer(ptr)
@@ -1155,7 +1155,7 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 				refPtrs := fk.RefColumns
 				if len(refPtrs) == 0 {
 					if refTbl := p.snap.tableByName(fk.RefTable); refTbl != nil {
-						refPtrs = tablePrimaryKeyPointers(refTbl.meta)
+						refPtrs = refTbl.meta.primaryKeyPointers()
 					}
 				}
 				refCols := make([]string, len(refPtrs))
@@ -1176,7 +1176,7 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 			}
 		}
 		for j, expr := range t.meta.Checks {
-			conName := checkConstraintNameAt(t, j)
+			conName := t.checkConstraintNameAt(j)
 			if p.snap.oids.oidFor("con:"+t.name+":c:"+conName) == conOID {
 				return fmt.Sprintf("CHECK (%s)", expr), true
 			}
@@ -1272,7 +1272,7 @@ func selectTargetsRoleCatalog(tree *sqlast.SelectStmt) bool {
 	return false
 }
 
-func applyVirtualCatalogOutputSchema(s *stmt, cols []query.OutputColumn) {
+func (s *stmt) applyVirtualCatalogOutputSchema(cols []query.OutputColumn) {
 	if s == nil || !s.virtualCatalog {
 		return
 	}

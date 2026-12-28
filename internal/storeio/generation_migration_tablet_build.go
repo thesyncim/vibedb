@@ -80,12 +80,11 @@ func (b *GenerationMigrationTabletBuilder) Finish(priorTabletMax []byte) (Genera
 	return GenerationMigrationTabletEmission{TabletID: b.tabletID, Ref: child.ref, FirstKey: first, LastKey: last, Records: b.records}, nil
 }
 
-// FoldGenerationMigrationTabletVector authenticates each final target tablet,
+// Fold authenticates each final target tablet,
 // derives only its boundary keys, and emits the replacement global catalog.
 // Every ordinal must be populated: sparse vectors fail closed before a root is
 // returned.
-func FoldGenerationMigrationTabletVector(
-	vector *GenerationMigrationTabletVector,
+func (vector *GenerationMigrationTabletVector) Fold(
 	cache *PageCache,
 	bounds GlobalTabletCatalogBounds,
 	folder *PrimaryGraphCatalogFolder,
@@ -99,7 +98,7 @@ func FoldGenerationMigrationTabletVector(
 		if tabletID != expected || entry.Target == (PageRef{}) {
 			return ErrGlobalTabletCatalogCorrupt
 		}
-		first, last, err := AppendPrimaryTabletKeyBounds(cache, entry.Target, bounds, firstScratch[:0], lastScratch[:0])
+		first, last, err := cache.AppendPrimaryTabletKeyBounds(entry.Target, bounds, firstScratch[:0], lastScratch[:0])
 		if err != nil {
 			return err
 		}

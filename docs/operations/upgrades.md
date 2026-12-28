@@ -2,22 +2,11 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Upgrades
 
-Use this page before you replace a binary: to check that two builds can
-run together, to restart a cluster onto a new build, or to move data when
-they cannot.
+Use this guide before replacing any binary to confirm whether two builds can interoperate, coordinate a rolling restart when they can, or migrate data logically when they cannot.
 
-Treat the writer commit as part of the backup. Keep its binaries and a
-[verified copy](backup-restore.md) until you have tested the replacement.
-Opening a catalog can migrate files. Always try the new binary on a copy
-before opening the original. The catalog migration registry checks that
-every required step exists before running the first one. A step can
-still fail while converting data, so keep the original copy.
+Treat the writer commit as part of every backup, retaining its binaries and a [verified copy](backup-restore.md) until the replacement build is validated. Because opening a catalog can migrate files in place, always test the candidate binary on a copy first; although the migration registry verifies that every required step exists before executing the first one, a conversion step can still fail mid-way.
 
-**What works today.** Nothing is released, so there is no supported
-mixed-build path. Two processes connect only when their builds name
-exactly the same wire grammar and disk grammar. A rolling restart is
-therefore possible between builds with identical grammars. For any other
-pair, use [logical migration](#moving-data-to-a-new-build).
+**Current compatibility boundary.** Because VibeDB has no released version series yet, there is no supported mixed-build path: two processes connect only when their builds report identical wire and disk grammars. Rolling restarts are therefore limited to builds sharing identical grammars; for any other pair, use [logical migration](#moving-data-to-a-new-build).
 
 | Boundary | What to check |
 | --- | --- |
@@ -27,12 +16,9 @@ pair, use [logical migration](#moving-data-to-a-new-build).
 
 ## 1. Check the builds
 
-Internal TLS streams exchange a 104-byte preface containing wire and disk
-grammar digests and capability bits. Peers whose grammars differ, or that
-lack a capability the other requires, refuse the stream. Even matching
-prefaces cannot prove that every application operation behaves the same.
+Internal TLS streams open with a 104-byte preface carrying wire and disk grammar digests plus capability bits; peers whose grammars diverge or that lack a required capability refuse the connection. Even matching prefaces, however, do not guarantee that every application-level behavior is unchanged.
 
-Print a build's version window:
+Print a build's version window with:
 
 ```sh
 vibedb cluster version
@@ -45,9 +31,7 @@ max_supported: 1.1
 features:      base_rf3, tin_persisted_sidecar, gateway_latency_histograms, remote_scram_pgwire, global_index_split_prune, multi_column_unique, batched_copy, rolling_upgrade_v1
 ```
 
-Check that window against other builds without contacting anything. Give
-each peer as a window, `min..max`. A bare version such as `1.0` means the
-window `1.0..1.0`, so two bare versions that differ never overlap.
+Check compatibility against peer builds offline by specifying each peer's window as `min..max`. A bare version such as `1.0` represents the single-point window `1.0..1.0`, so two distinct bare versions never overlap.
 
 ```sh
 vibedb cluster version --check-peers 1.0..1.1,1.0..1.1 --active 1.0
@@ -70,17 +54,9 @@ Add `--json` for `compatible`, `negotiated_min`, `negotiated_max` and
 
 ## 2. Check the running cluster
 
-Run the candidate build's `vibedb` against every node's metrics address.
-With `--endpoints`, the command checks that this binary and the live nodes
-can run at the active version. It also compares each live node's wire
-and disk grammar IDs with this binary. Missing or different IDs give
-exit status 1, even when version numbers agree.
+Run the candidate build's `vibedb` binary against every node's metrics endpoint. With `--endpoints`, the command verifies that the candidate and all live nodes share the active version and compares each peer's wire and disk grammar IDs against the candidate; missing or mismatched IDs exit with status `1` even if version numbers match.
 
-Use `--json` to see `wire_grammar_digest` and `disk_grammar_digest` for the
-candidate and each responding peer. If either differs, keep the old
-build running and use [logical migration](#moving-data-to-a-new-build).
-Additional `--check-peers` inputs supply version windows only. This check
-cannot verify files on disk or replace a restore rehearsal.
+Pass `--json` to inspect `wire_grammar_digest` and `disk_grammar_digest` for both the candidate and each responding peer. If either digest differs, leave the existing build running and follow [logical migration](#moving-data-to-a-new-build). Any extra `--check-peers` inputs check version windows only; this command neither validates files on disk nor substitutes for a restore rehearsal.
 
 ```sh
 vibedb cluster version \
@@ -96,18 +72,11 @@ peer:          http://127.0.0.1:9463 node=b1c32ea9335b7cc799afbf7c41b5d43b windo
 compatible:    true (common window 1.0..1.1, min binary 1.1)
 ```
 
-These lines follow the four shown in step 1. They come from a
-[local cluster](local-cluster.md) started with three metrics addresses.
-Prometheus exports the same facts per process as
-`vibedb_cluster_binary_version_info` and `vibedb_cluster_active_version_info`.
+The output above follows the four lines from step 1 and comes from a [local cluster](local-cluster.md) started with three metrics addresses. Prometheus exposes the same state per process via `vibedb_cluster_binary_version_info` and `vibedb_cluster_active_version_info`.
 
 ## 3. Plan and record a rolling restart
 
-Each gateway keeps an upgrade record with a phase: `idle`, `preparing`,
-`rolling`, `verifying`, `finalized` or `aborted`. `vibedb cluster upgrade`
-reads and advances it through the first endpoint you list, and the
-[Kubernetes operator](kubernetes.md) drives the same record while it
-replaces pods.
+Each gateway maintains an upgrade record stepping through `idle`, `preparing`, `rolling`, `verifying`, `finalized`, or `aborted`. `vibedb cluster upgrade` reads and advances that record through the first listed endpoint, and the [Kubernetes operator](kubernetes.md) drives the same record while replacing pods.
 
 ```sh
 vibedb cluster upgrade status --endpoints "$ENDPOINTS"
@@ -133,22 +102,11 @@ already_target: 0394eb74a04c07c8fcde472caea119ba, b1c32ea9335b7cc799afbf7c41b5d4
 steps:
 ```
 
-`plan` changes nothing. On a cluster already at the target, as here, the
-order and steps are empty. When nodes remain to be replaced, `node_order`
-lists them with nodes that lead no Raft group first, and `steps` adds a
-leader transfer before any node that leads one. The plan is refused when
-quorum is degraded. If you rely on the gateway to supply Raft topology,
-both `plan` and `prepare` stop when its configured lookup fails.
+`plan` is read-only. When every node is already on the target version (as above), `node_order` and `steps` are empty; when nodes still need replacement, `node_order` orders nodes leading no Raft groups ahead of leaders, and `steps` inserts a leader transfer before each leader node. Planning is refused while quorum is degraded, and when Raft topology comes from the gateway, both `plan` and `prepare` stop if the configured lookup fails.
 
-Give `prepare` a complete inventory. The record pins the node IDs it sees.
-Every `advance` and `finalize` needs fresh reports from that same set.
-Addresses can change. If a node is missing, restore connectivity and retry
-with the full list. If membership changed, abort and prepare a new plan.
-This check cannot discover a node omitted from the original inventory.
+Supply a complete node inventory to `prepare`: the record pins the observed node IDs, and every subsequent `advance` and `finalize` requires fresh reports from that exact set (addresses may change). If a node is unreachable, restore connectivity and retry with the full list; if cluster membership changed, abort and prepare a fresh plan. Note that this check cannot detect a node omitted from the original inventory.
 
-Verification and finalization also compare the reported wire and disk
-grammar digests across peers. Each binary must be able to rejoin at the
-target version. A common version window alone is insufficient.
+Verification and finalization also compare reported wire and disk grammar digests across peers, requiring every binary to be able to rejoin at the target version rather than relying on a shared version window alone.
 
 To carry out the plan, record each stage as you reach it, and restart the
 nodes yourself in the planned order between `advance` calls:
@@ -160,9 +118,7 @@ vibedb cluster upgrade advance  --endpoints "$ENDPOINTS" --phase verifying
 vibedb cluster upgrade finalize --endpoints "$ENDPOINTS"
 ```
 
-Run `status` after each command, and stop if `compatible` is not `true`.
-`vibedb cluster upgrade abort --endpoints "$ENDPOINTS" --reason "<text>"`
-records an abandoned upgrade.
+Run `status` after each transition and halt if `compatible` ceases to be `true`; `vibedb cluster upgrade abort --endpoints "$ENDPOINTS" --reason "<text>"` records an abandoned rollout.
 
 | Message | Cause |
 | --- | --- |
@@ -170,31 +126,17 @@ records an abandoned upgrade.
 | `cluster upgrade plan: --target is required`, exit status 2 | `plan` and `prepare` need `--target`. |
 | `cluster upgrade plan: clusterversion: cannot skip intermediate cluster versions: 1.1 -> 9.9 (version_skip): HTTP 412`, exit status 1 | The target is more than one version ahead. A target below the active version is refused as a downgrade. |
 
-Know two things about this record before you rely on it:
+Keep two caveats in mind when relying on this record:
 
-- It belongs to one gateway. It is stored in a file beside that gateway's
-  catalog session journal, `<journal>.upgrade-state`, or in memory when
-  the gateway has no journal, in which case a restart forgets it. The
-  commands that change it go to the first endpoint only.
-- It records progress. It does not make an incompatible pair of builds
-  compatible: the grammar check in step 1 still decides whether two
-  processes connect.
+- **Per-gateway scope:** The record belongs solely to the first endpoint's gateway and is persisted at `<journal>.upgrade-state` beside its catalog session journal (or kept only in memory, and therefore lost on restart, when no journal is configured).
+- **Bookkeeping only:** The record tracks operator progress rather than enforcing or relaxing compatibility; the grammar check in step 1 still determines whether two processes can connect.
 
 ## Moving data to a new build
 
-1. Build `vibedb`, `vibedb-shard`, `vibedb-gateway` and `vibedb-verify`
-   together. Use explicit paths to avoid starting a stale binary from `PATH`.
-2. Pause writes. Take an [embedded backup](embedded-backup.md), an
-   [RF3 backup](backup-restore.md) or a complete stopped cluster copy.
-   For a closed SQL catalog, copy its whole directory, including the job
-   journal (for example `app.vdb.jobs`) if present. Keep the entire backup
-   for the old build.
-3. Export through the old application, for example with SQL `SELECT`.
-   Save schema definitions alongside rows. Create a fresh root with the
-   new build and load the export.
-4. Compare row counts, known keys, indexed reads and application invariants.
-   Route clients only after the checks pass. Once the new system takes
-   writes, returning to the old backup would lose those changes.
+1. Build `vibedb`, `vibedb-shard`, `vibedb-gateway`, and `vibedb-verify` from the same revision and invoke them via explicit paths to avoid picking up stale binaries from `PATH`.
+2. Pause writes and capture an [embedded backup](embedded-backup.md), an [RF3 backup](backup-restore.md), or a complete stopped cluster copy. For a closed SQL catalog, copy the entire directory (including the job journal, such as `app.vdb.jobs`, if present) and retain it for the old build.
+3. Export schema definitions and rows through the old build (for example via SQL `SELECT`), initialize a fresh cluster root with the new build, and load the exported dataset.
+4. Verify row counts, known keys, indexed lookups, and application invariants before routing client traffic; once the new cluster accepts writes, rolling back to the old backup would discard them.
 
 ## Tests that pin this behaviour
 

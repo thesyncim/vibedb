@@ -2,79 +2,98 @@
 
 [Documentation](README.md) / Contributing
 
-Give the reader a question they can answer by the end of the page.
-“Can I reuse this cursor?” is easier to write for than “Cursor lifecycle.”
-Show the step that makes reuse safe and the failure to expect if someone
-skips it.
+Write clear, fluent systems-engineering prose in the style of
+PostgreSQL, DuckDB, SQLite, ClickHouse, or Go standard library
+documentation. State what each component does, what guarantees it
+provides, and the conditions under which those guarantees hold.
 
-## Write for someone in the middle of a task
+## Engineering prose
 
-- **Lead with the task.** Open with the question, then a copy-and-paste
-  example that works, then its output. Options and failure modes follow.
-- **Use fewer words.** One idea per paragraph. Cut hedging and
-  repetition. Prefer a small runnable example to a paragraph of
-  description.
-- **Go deep below the quick path.** Recovery, isolation, replication and
-  formats deserve the mechanism, the invariant and a worked example. Put
-  that depth after the part a skimmer needs.
-- **Stay in one world.** The examples share trains, stations and
-  bookings. Reuse them before inventing a new scenario.
-- **Show only what you ran.** Never invent output, numbers or features
-  to make a page read better.
+- Write cohesive paragraphs with natural sentence rhythm, combining
+  closely related clauses instead of chopping every thought into short,
+  staccato sentences. Avoid both robotic choppiness and bloated filler.
+- Use descriptive titles and stable section names that open directly
+  with the behavior, contract, or procedure. Do not use rhetorical
+  questions as headings or opening hooks, fictional storytelling
+  scenarios in prose or tables, or sales language.
+- Name the component responsible for each action, distinguishing the
+  client, SQL session, storage engine, and Raft group.
+- Specify the deployment mode, transaction context, and resource limits
+  that affect a behavior, and keep visibility distinct from durability.
+- Document ownership and lifetime for cursors, snapshots, and borrowed
+  memory, stating explicitly when the caller must release or copy a
+  value.
+- Describe failure conditions, observable errors, and recovery steps;
+  place warnings before irreversible operations and explain how to
+  resolve an uncertain commit before retrying.
+- Use tables for mode comparisons, numbered lists for ordered steps,
+  and diagrams for data flow and commit order.
 
-## Where a change belongs
+## Document scope
 
-| Reader’s question | Update |
+Keep the full explanation of each topic in one place and link to it
+from related pages.
+
+| Subject | Location |
 | --- | --- |
-| What can I try in five minutes? | [Project overview](../README.md) or [first run](getting-started.md) |
-| Who owns this result and when can I release it? | [API guides](api/README.md) |
-| What happens after a crash? | [Design](design/README.md) for the invariant, [operations](operations/README.md) for recovery |
-| Which flag, syntax or limit applies? | [Reference](reference/README.md) |
-| What test supports the claim? | [Qualification](qualification/README.md) or [benchmarks](benchmarks/README.md) |
+| Capabilities, prerequisites, and first run | [Overview](../README.md) and [getting started](getting-started.md) |
+| Client contracts and resource ownership | [API guides](api/README.md) |
+| Invariants and implementation | [Design](design/README.md) and [binary formats](formats/README.md) |
+| Deployment, backup, and recovery | [Operations](operations/README.md) |
+| Syntax, flags, and limits | [Reference](reference/README.md) |
+| Test coverage and measurements | [Qualification](qualification/README.md) and [benchmarks](benchmarks/README.md) |
 
-Choose one home for the full explanation. Elsewhere, give the reader
-enough context to choose the right link.
+Use one H1 per page and link back to the parent section. Before
+renaming a heading, check incoming links across the repository and
+preserve any linked fragment with the original heading or an explicit
+HTML `id`. Link to source files and tests with relative paths,
+preferring symbol names over line numbers.
 
-## Review a page
+## Runnable examples
 
-1. **Name the environment.** Specify the client and storage mode. SQL
-   that parses locally may fail on a replicated session.
-2. **Make the first example runnable.** State prerequisites, working
-   directory and initial data. Use a language tag on every code block.
-   Mark partial snippets and define their variables.
-3. **Show success.** Include a result row, a file to inspect or a command
-   that checks the outcome. Run the example in a fresh directory.
-4. **Explain failure before risk.** Put warnings before destructive
-   commands. If a reply can be lost, explain how to check for a committed
-   write before retrying.
-5. **Support the claim.** Link to an implementation and test with relative
-   paths. For measurements, identify the build, machine, workload and
-   warmup. Keep raw samples with the benchmark artifacts.
-6. **Preserve navigation.** Use one title, a link to the parent section
-   and stable headings. Check incoming links before renaming a heading.
-   Prefer symbols over line numbers that drift.
+Keep examples concise, stating prerequisites, working directory,
+initial data, and session requirements. Tag every code block with a
+language, label fragments, and define their inputs.
+
+Execute commands in a fresh directory or catalog, run SQL in the
+stated order on the specified client, and compile Go fragments in a
+scratch module. Include an observable result (such as a row, error code,
+or file) and note both cleanup steps and any retained data.
 
 ## Quote example output exactly
 
-Programs under [examples](../examples/README.md) each have a
-`main_test.go` that pins their output. When a page quotes that output,
-copy it from a run. If you change what an example prints, update its
-test and every page that quotes it.
+The [example programs](../examples/README.md) pin their output in
+`main_test.go`. Copy each command and transcript verbatim, preserving
+spacing, ordering, blank lines, and numeric precision. Describe the
+operation neutrally in the surrounding prose and keep example schema
+data inside the code and transcript.
+
+When a program's output changes, update the test and every page that
+quotes it together, then run the example tests from the repository root:
 
 ```sh
 go test ./examples/... -count=1
 ```
 
-For SQL shown in a page, run the literal statements on a fresh session
-and paste the result. For a Go fragment, compile it in a scratch module
-before you publish it.
+## Evidence and limits
+
+Link guarantees to both the implementation and a test, call out
+unsupported cases and known defects, and scope compatibility claims to
+the tested client, protocol, and SQL subset.
+
+When reporting benchmarks, include units, revision, toolchain,
+hardware, workload, cache state, and warmup, and keep raw samples with
+the benchmark artifacts. Distinguish measured results from configured
+limits, and never invent commands, flags, outputs, or benchmark
+numbers.
 
 ## Generated documents
 
-Edit the generator or manifest for generated content. The capability and
-unsafe inventories have marker comments around the generated blocks.
+Edit the generator or manifest rather than the generated file,
+regenerate from the repository root, and preserve marker comments
+around generated blocks.
 
-| Page | Regenerate command |
+| Page | Regeneration command |
 | --- | --- |
 | `docs/capabilities.md` | `go generate ./internal/conformance` |
 | `docs/distributed-feature-state.md` | `go generate ./internal/featurestate` |
@@ -83,22 +102,22 @@ unsafe inventories have marker comments around the generated blocks.
 
 ## Verify changes
 
-Run the same checks as [docs CI](../.github/workflows/docs.yml) from the repository root.
+Run the [documentation CI checks](../.github/workflows/docs.yml) from
+the repository root:
 
 ```sh
 venv=$(mktemp -d)
 python3 -m venv "$venv"
-"$venv/bin/python" -m pip install -r scripts/docs/requirements.txt
+"$venv/bin/python" -m pip install -q -r scripts/docs/requirements.txt
 "$venv/bin/python" -m unittest discover -s scripts/docs -p 'test_*.py'
 make docs-check PYTHON="$venv/bin/python"
+rm -rf "$venv"
 git diff --check
 ```
 
-Expect a line such as `Checked 106 Markdown files and 1867 local links
-(0 verified archive members); no errors.` from the checker.
-
-[The checker](../scripts/docs/check.py) reads every Markdown file. It
-checks local paths, headings, HTML and source line anchors, one H1 per
-page and closed fences. A clean run still leaves example execution and
-technical review to the author. Delete the temporary virtual environment
-when finished.
+The unit tests must report `OK`, and the
+[checker](../scripts/docs/check.py) must report `no errors.` It
+validates local paths, heading fragments, HTML anchors, and source line
+ranges across the repository, and checks authored pages for a single H1
+and closed code fences. Verify runnable examples and technical claims
+separately.

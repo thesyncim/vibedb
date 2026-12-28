@@ -411,7 +411,7 @@ func TestLane30ACombinerRingWraparoundAndWake(t *testing.T) {
 			if got != want {
 				t.Fatalf("round %d pop %d mismatch", round, i)
 			}
-			releasePrimaryMutationRequest(got)
+			got.release()
 		}
 		c.syncQueueLen()
 		if len(c.queue) != 0 || c.queueLen.Load() != 0 {
@@ -435,7 +435,7 @@ func TestLane30ACombinerRingWraparoundAndWake(t *testing.T) {
 		}()
 		<-r.done
 		wg.Wait()
-		releasePrimaryMutationRequest(r)
+		r.release()
 	}
 }
 
@@ -475,7 +475,7 @@ func TestLane30ASyncDurationEWMAAndAdaptiveWindow(t *testing.T) {
 
 func TestLane30AWALRingBitmapAndQueueWrap(t *testing.T) {
 	tbl := &Table{}
-	ring := getWALRing(tbl)
+	ring := tbl.getOrCreateWALRing()
 	t.Cleanup(func() {
 		walRings.Delete(tbl)
 	})

@@ -420,7 +420,7 @@ func (j *statementRelationJoin) configureINLJ(
 				if j.stages[i].ref.Join == sqlast.JoinInner && !st.operandFilters[i+1].nullable {
 					innerEqs = st.operandFilters[i+1].eqs
 				}
-				if _, matched := matchStageJoinIndex(&j.stages[i], mi.Indexes, innerEqs); !matched {
+				if _, matched := j.stages[i].matchJoinIndex(mi.Indexes, innerEqs); !matched {
 					allInnerIndexed = false
 					break
 				}
@@ -472,7 +472,7 @@ func (j *statementRelationJoin) configureINLJ(
 				if rightMeta, okR := resolve(op.ref.Name); okR {
 					rightEst = estimateOperandRowsWithIndexes(rightMeta, st.operandFilters[1].eqs)
 				}
-				if match, matched := matchRightStageLeftIndex(stage, leftMeta.Indexes); matched &&
+				if match, matched := stage.matchLeftIndex(leftMeta.Indexes); matched &&
 					shouldPlanINLJ(rightEst, leftMeta.RowCount, leftMeta.EstimatedBytes, match, hasLimit) {
 					st.stagePlans[i] = inljStagePlan{
 						planned:      true,
@@ -500,7 +500,7 @@ func (j *statementRelationJoin) configureINLJ(
 			innerEqs = appendSourceEqualities(st.stagePlans[i].leftOnEqs[:0], stage.ref.On.Expr, stage.index)
 			st.stagePlans[i].leftOnEqs = innerEqs
 		}
-		match, matched := matchStageJoinIndex(stage, innerMeta.Indexes, innerEqs)
+		match, matched := stage.matchJoinIndex(innerMeta.Indexes, innerEqs)
 		if !matched {
 			continue
 		}
@@ -870,7 +870,7 @@ prefixLoop:
 			if len(synth.keys) == 0 {
 				return math.Inf(1), false
 			}
-			match, matched := matchStageJoinIndex(&synth, metas[next].Indexes, st.operandFilters[next].eqs)
+			match, matched := synth.matchJoinIndex(metas[next].Indexes, st.operandFilters[next].eqs)
 			if !matched {
 				allINLJ = false
 				cost += float64(max(metas[next].RowCount, 1))*1.5 + curRows
@@ -928,7 +928,7 @@ prefixLoop:
 				if len(synth.keys) == 0 {
 					continue
 				}
-				match, matched := matchStageJoinIndex(&synth, metas[cand].Indexes, st.operandFilters[cand].eqs)
+				match, matched := synth.matchJoinIndex(metas[cand].Indexes, st.operandFilters[cand].eqs)
 				if !matched {
 					continue
 				}

@@ -23,8 +23,8 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 			catalog, reserved := childReservationCatalogFixture(t)
 			base := catalog.ReplicatedShardStore
 			if shape.local {
-				catalog.Tables[base.UserTable].Indexes = []indexMeta{{Name: "by_email", Paths: []string{"/email"}}}
-				base.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(catalog.Tables[base.UserTable].Indexes)
+				catalog.Tables.get(base.UserTable).Indexes = []indexMeta{{Name: "by_email", Paths: []string{"/email"}}}
+				base.Relations[0].LocalIndexDigest = replicatedLocalIndexDigest(catalog.Tables.get(base.UserTable).Indexes)
 			}
 			if shape.global {
 				schema, _, _ := childSchemaIdentity(t, false, true)
@@ -33,11 +33,11 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 				global.Limits = base.UserLimits
 				base.Relations = append(base.Relations, global)
 				base.RelationCount++
-				meta := cloneTableMeta(catalog.Tables[base.UserTable])
+				meta := catalog.Tables.get(base.UserTable).clone()
 				meta.PrimaryKey = "/key"
 				meta.Storage = global.Storage
 				meta.Indexes = nil
-				catalog.Tables[global.Table] = meta
+				catalog.Tables.set(global.Table, meta)
 			}
 			for generation := 0; generation < 2; generation++ {
 				if generation != 0 {
@@ -60,7 +60,7 @@ func TestReplicatedSchemaCatalogUsesExactMachineManifest(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				want, err := ReplicatedSchemaManifest(*base, apply.Placement, replicatedApplyLocalIndexes(&table{meta: catalog.Tables[base.UserTable]}))
+				want, err := ReplicatedSchemaManifest(*base, apply.Placement, (&table{meta: catalog.Tables.get(base.UserTable)}).replicatedApplyLocalIndexes())
 				if err != nil || image.RelationManifestDigest != want || image.LocalRelationManifestDigest != base.RelationManifestDigest {
 					t.Fatalf("schema domains got=%x want=%x err=%v", image.RelationManifestDigest, want, err)
 				}

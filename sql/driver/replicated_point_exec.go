@@ -77,7 +77,7 @@ func (a *ReplicatedApply) bindPointExecutionChecked(ctx context.Context, relatio
 	p.paths = [distribution.KeyspaceWidth]string{}
 	p.pathCount = uint8(len(reader.pointProof.base.UserPrimaryKeys))
 	copy(p.paths[:], reader.pointProof.base.UserPrimaryKeys)
-	p.maxKeyBytes, p.layout = layout.limits.MaxKeyBytes, layoutIdentityToken(a.database.layoutEpoch.Load())
+	p.maxKeyBytes, p.layout = layout.limits.MaxKeyBytes, a.database.layoutEpoch.Load().identityToken()
 	reader.conn.pointRead = p
 	reader.conn.exec.Options = options
 	reader.conn.adoptClock(options.Clock)

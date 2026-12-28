@@ -37,7 +37,7 @@ func topKExactIndex(t *testing.T, seal bool, n int) *Index {
 }
 
 // oldTopK runs the pre-fast-path pipeline: gather everything, then select.
-func oldTopK(ix *Index, q Query, topK int) []Scored {
+func (ix *Index) oldTopK(q Query, topK int) []Scored {
 	var acc []Scored
 	ix.scoreInto(q, &acc)
 	return topKScored(acc, topK)
@@ -55,7 +55,7 @@ func TestScoreSingleTopKExact(t *testing.T) {
 					q := Query{Op: OpTerm, Term: mustHash(t, term), Boost: boost}
 					for _, topK := range topKs {
 						got := ix.Score(q, topK, nil)
-						want := oldTopK(ix, q, topK)
+						want := ix.oldTopK(q, topK)
 						if !reflect.DeepEqual(got, want) {
 							t.Fatalf("n=%d seal=%v term=%q boost=%v topK=%d:\n got=%v\nwant=%v",
 								n, seal, term, boost, topK, got, want)
@@ -71,7 +71,7 @@ func TestScoreSingleTopKExact(t *testing.T) {
 			for _, term := range []string{"zipf", "common"} {
 				q := Query{Op: OpTerm, Term: mustHash(t, term)}
 				for _, topK := range []int{1, 10, n / 2} {
-					if !reflect.DeepEqual(ix.Score(q, topK, nil), oldTopK(ix, q, topK)) {
+					if !reflect.DeepEqual(ix.Score(q, topK, nil), ix.oldTopK(q, topK)) {
 						t.Fatalf("post-remove n=%d seal=%v term=%q topK=%d mismatch",
 							n, seal, term, topK)
 					}

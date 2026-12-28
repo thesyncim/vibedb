@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func computeColRanges(p *Program, in *EvalInput) []ColRange {
+func (p *Program) computeColRanges(in *EvalInput) []ColRange {
 	ranges := make([]ColRange, p.NumCols)
 	for c := range p.NumCols {
 		if in.RowCount == 0 {
@@ -205,8 +205,8 @@ func TestOptAndPartialEvalDifferential50K(t *testing.T) {
 		totalChecks++
 
 		// Check 2: PartialEval(vp, realRanges).
-		ranges := computeColRanges(p, &inWant)
-		peP, status := PartialEval(vp, ranges)
+		ranges := p.computeColRanges(&inWant)
+		peP, status := vp.PartialEval(ranges)
 		if _, err := VerifyIR(peP); err != nil {
 			t.Fatalf("iter %d VerifyIR(pe): %v (pe=%+v)", iter, err, peP)
 		}
@@ -263,12 +263,12 @@ func TestOptAndPartialEvalDifferential50K(t *testing.T) {
 		// Check 4: ARM64 emu (optVP).
 		var wA []uint32
 		if withNulls {
-			wA, _, err = EmitARM64(optVP)
+			wA, _, err = optVP.EmitARM64()
 		} else {
-			wA, _, err = EmitARM64NoNull(optVP)
+			wA, _, err = optVP.EmitARM64NoNull()
 		}
 		if err != nil {
-			t.Fatalf("iter %d EmitARM64(opt): %v", iter, err)
+			t.Fatalf("iter %d opt.EmitARM64(): %v", iter, err)
 		}
 		inA := makeIn(idxB, gSumB, gCntB, gMinB, gMaxB)
 		var gotA EvalResult
@@ -285,12 +285,12 @@ func TestOptAndPartialEvalDifferential50K(t *testing.T) {
 		// Check 5: AMD64 emu (optVP).
 		var cX []byte
 		if withNulls {
-			cX, err = EmitAMD64(optVP)
+			cX, err = optVP.EmitAMD64()
 		} else {
-			cX, err = EmitAMD64NoNull(optVP)
+			cX, err = optVP.EmitAMD64NoNull()
 		}
 		if err != nil {
-			t.Fatalf("iter %d EmitAMD64(opt): %v", iter, err)
+			t.Fatalf("iter %d opt.EmitAMD64(): %v", iter, err)
 		}
 		inX := makeIn(idxB, gSumB, gCntB, gMinB, gMaxB)
 		var gotX EvalResult
@@ -307,15 +307,15 @@ func TestOptAndPartialEvalDifferential50K(t *testing.T) {
 		// Check 6: RV64IM emu (optVP).
 		var wR []uint32
 		if withNulls {
-			wR, _, err = EmitRISCV64(optVP)
+			wR, _, err = optVP.EmitRISCV64()
 		} else {
-			wR, _, err = EmitRISCV64NoNull(optVP)
+			wR, _, err = optVP.EmitRISCV64NoNull()
 			if errors.Is(err, ErrUnsupported) {
 				continue
 			}
 		}
 		if err != nil {
-			t.Fatalf("iter %d EmitRISCV64(opt): %v", iter, err)
+			t.Fatalf("iter %d opt.EmitRISCV64(): %v", iter, err)
 		}
 		inR := makeIn(idxB, gSumB, gCntB, gMinB, gMaxB)
 		var gotR EvalResult
@@ -386,16 +386,16 @@ func TestOpInBitset64CornersAllBackends(t *testing.T) {
 			if !withNull {
 				inFB := EvalInput{RowCount: len(vals), Cols: cols}
 				var gotFB EvalResult
-				if !evalFallbackFastNoNull(p, &inFB, &gotFB) || gotFB != want {
+				if !p.evalFallbackFastNoNull(&inFB, &gotFB) || gotFB != want {
 					t.Fatalf("%s fallback mismatch got=%+v want=%+v", tc.name, gotFB, want)
 				}
 			}
 			// ARM64 emu
 			var wA []uint32
 			if withNull {
-				wA, _, err = EmitARM64(vp)
+				wA, _, err = vp.EmitARM64()
 			} else {
-				wA, _, err = EmitARM64NoNull(vp)
+				wA, _, err = vp.EmitARM64NoNull()
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -412,9 +412,9 @@ func TestOpInBitset64CornersAllBackends(t *testing.T) {
 			// AMD64 emu
 			var cX []byte
 			if withNull {
-				cX, err = EmitAMD64(vp)
+				cX, err = vp.EmitAMD64()
 			} else {
-				cX, err = EmitAMD64NoNull(vp)
+				cX, err = vp.EmitAMD64NoNull()
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -431,9 +431,9 @@ func TestOpInBitset64CornersAllBackends(t *testing.T) {
 			// RV64IM emu
 			var wR []uint32
 			if withNull {
-				wR, _, err = EmitRISCV64(vp)
+				wR, _, err = vp.EmitRISCV64()
 			} else {
-				wR, _, err = EmitRISCV64NoNull(vp)
+				wR, _, err = vp.EmitRISCV64NoNull()
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -470,7 +470,7 @@ func TestOptAlgebraic3VLAndZoneMap(t *testing.T) {
 	}
 	// With zone-map HasNulls=false, c0 * 0 MUST fold to constant 0!
 	vpMul0, _ := VerifyIR(pMul0)
-	peMul0, _ := PartialEval(vpMul0, []ColRange{{Min: -10, Max: 10, HasNulls: false}})
+	peMul0, _ := vpMul0.PartialEval([]ColRange{{Min: -10, Max: 10, HasNulls: false}})
 	if len(peMul0.Nodes) != 1 || peMul0.Nodes[0].Op != OpConstI64 || peMul0.Nodes[0].Imm != 0 {
 		t.Fatalf("expected non-null c0 * 0 -> Const(0), got %+v", peMul0.Nodes)
 	}
@@ -498,13 +498,13 @@ func TestOptAlgebraic3VLAndZoneMap(t *testing.T) {
 		t.Fatalf("expected 12-node OR-chain -> 2-node OpInBitset64, got %+v", optIn.Nodes)
 	}
 	vpIn, _ := VerifyIR(optIn)
-	if !EligibleForARM64NEON(vpIn) && !EligibleForAMD64AVX2(vpIn) {
+	if !EligibleForARM64NEON(vpIn) && !vpIn.EligibleForAMD64AVX2() {
 		// Note: OpInBitset64 is scalar-fast (3 insns); check node shrinkage holds.
 		t.Logf("collapsed 12 -> %d nodes (OpInBitset64 base=%d mask=%#x)", len(optIn.Nodes), optIn.Nodes[1].Imm, optIn.Nodes[1].Mask)
 	}
 
 	// 3. Zone-map BlockSkip (even when HasNulls=true!) and BlockAllMatch.
-	_, stSkip := PartialEval(vpIn, []ColRange{{Min: 100, Max: 200, HasNulls: true}})
+	_, stSkip := vpIn.PartialEval([]ColRange{{Min: 100, Max: 200, HasNulls: true}})
 	if stSkip != BlockSkip {
 		t.Fatalf("expected BlockSkip for [100,200], got %v", stSkip)
 	}
@@ -517,7 +517,7 @@ func TestOptAlgebraic3VLAndZoneMap(t *testing.T) {
 		Sink:       SinkCount,
 	}
 	vpRange, _ := VerifyIR(pRange)
-	peAll, stAll := PartialEval(vpRange, []ColRange{{Min: 5, Max: 50, HasNulls: false}})
+	peAll, stAll := vpRange.PartialEval([]ColRange{{Min: 5, Max: 50, HasNulls: false}})
 	if stAll != BlockAllMatch || peAll.FilterNode != -1 {
 		t.Fatalf("expected BlockAllMatch with FilterNode=-1, got status=%v filter=%d", stAll, peAll.FilterNode)
 	}
@@ -532,7 +532,7 @@ func TestOptAlgebraic3VLAndZoneMap(t *testing.T) {
 		Sink:       SinkSumI64,
 	}
 	vpAbs, _ := VerifyIR(pAbs)
-	peAbs, _ := PartialEval(vpAbs, []ColRange{{Min: 0, Max: 100, HasNulls: false}})
+	peAbs, _ := vpAbs.PartialEval([]ColRange{{Min: 0, Max: 100, HasNulls: false}})
 	if len(peAbs.Nodes) != 1 || peAbs.Nodes[0].Op != OpColRef {
 		t.Fatalf("expected OpAbs eliminated when Min>=0, got %+v", peAbs.Nodes)
 	}
@@ -590,7 +590,7 @@ func TestOptAndPartialEvalZeroAllocs(t *testing.T) {
 	ranges := []ColRange{{Min: 0, Max: 100, HasNulls: false}}
 
 	optAllocs := testing.AllocsPerRun(200, func() {
-		_, _ = OptimizeInto(p, dst[:0])
+		_, _ = p.OptimizeInto(dst[:0])
 	})
 	if optAllocs != 0 {
 		t.Fatalf("OptimizeInto allocated %.2f/run, want 0", optAllocs)

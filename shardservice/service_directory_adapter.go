@@ -42,7 +42,7 @@ func (request *ReplicatedRequest) SetFrontendContinuation(
 	if request == nil || !envelope.Valid() {
 		return ErrInvalidFrontendContinuationEnvelope
 	}
-	scope, ok := FrontendContinuationScopeForReplicatedRequestWithProtocol(request, envelope.Scope.Protocol)
+	scope, ok := request.FrontendContinuationScope(envelope.Scope.Protocol)
 	if !ok || !sameFrontendContinuationScope(scope, envelope.Scope) {
 		return ErrInvalidFrontendContinuationEnvelope
 	}
@@ -64,14 +64,14 @@ func sameFrontendContinuationScope(left, right serviceauthz.FrontendContinuation
 func FrontendContinuationScopeForReplicatedRequest(
 	request *ReplicatedRequest,
 ) (serviceauthz.FrontendContinuationScopeRecord, bool) {
-	return FrontendContinuationScopeForReplicatedRequestWithProtocol(request, serviceauthz.FrontendScopeNative)
+	return request.FrontendContinuationScope(serviceauthz.FrontendScopeNative)
 }
 
-// FrontendContinuationScopeForReplicatedRequestWithProtocol derives the same
+// FrontendContinuationScope derives the same
 // closed native operation/resource scope while retaining the authenticated
 // frontend origin (Native or PostgreSQL) in the committed envelope.
-func FrontendContinuationScopeForReplicatedRequestWithProtocol(
-	request *ReplicatedRequest, protocol serviceauthz.FrontendContinuationScope,
+func (request *ReplicatedRequest) FrontendContinuationScope(
+	protocol serviceauthz.FrontendContinuationScope,
 ) (serviceauthz.FrontendContinuationScopeRecord, bool) {
 	if request == nil || request.Fence.Group == (raftmember.GroupKey{}) || !request.Capability.Valid() {
 		return serviceauthz.FrontendContinuationScopeRecord{}, false
@@ -179,7 +179,7 @@ func FrontendContinuationScopeForReplicatedRequestWithProtocol(
 	return scope, true
 }
 
-func replicatedRequestRequiresServiceScope(request *ReplicatedRequest) bool {
+func (request *ReplicatedRequest) requiresServiceScope() bool {
 	if request == nil {
 		return false
 	}
@@ -206,7 +206,7 @@ func replicatedRequestRequiresServiceScope(request *ReplicatedRequest) bool {
 	}
 }
 
-func encodeFrontendContinuation(e *encbuf, envelope *serviceauthz.FrontendContinuationEnvelope) {
+func (e *encbuf) frontendContinuation(envelope *serviceauthz.FrontendContinuationEnvelope) {
 	e.u8(continuationWireTag)
 	e.b = append(e.b, envelope.GrantDigest[:]...)
 	e.b = append(e.b, envelope.ConnToken[:]...)
@@ -225,7 +225,7 @@ func encodeFrontendContinuation(e *encbuf, envelope *serviceauthz.FrontendContin
 	e.b = append(e.b, scope.FenceDigest[:]...)
 }
 
-func decodeFrontendContinuation(d *deccur) *serviceauthz.FrontendContinuationEnvelope {
+func (d *deccur) frontendContinuation() *serviceauthz.FrontendContinuationEnvelope {
 	if len(d.b) != continuationEnvelopeBytes {
 		d.fail(ErrInvalidFrontendContinuationEnvelope)
 		return nil
@@ -255,18 +255,9 @@ func decodeFrontendContinuation(d *deccur) *serviceauthz.FrontendContinuationEnv
 	return envelope
 }
 
-func frontendContinuationTailBytes(request *ReplicatedRequest) int {
+func (request *ReplicatedRequest) continuationTailBytes() int {
 	if request != nil && request.Continuation != nil {
 		return continuationEnvelopeBytes
 	}
 	return 0
-}
-
-// serviceFenceForReplicatedRequest is deliberately empty until a request has
-// an explicit committed continuation fence. Active gateway principals need no
-// continuation; a draining principal is therefore denied by the directory
-// gate rather than being allowed to smuggle session fields through the old
-// native wire grammar.
-func serviceFenceForReplicatedRequest(*ReplicatedRequest) serviceauthz.ServiceFence {
-	return serviceauthz.ServiceFence{}
 }

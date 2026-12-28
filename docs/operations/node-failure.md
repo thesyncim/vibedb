@@ -2,28 +2,17 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Node failure
 
-Use this page when a node of a replicated cluster stops, loses its disk
-or loses its network. Find the row of the [quorum table](#quorum-impact)
-that matches what is still reachable, then follow the matching procedure.
+Follow this runbook when a node in a replicated cluster stops, loses its disk, or becomes unreachable on the network. Match the number of reachable voting replicas to the [quorum table](#quorum-impact), then execute the corresponding recovery procedure.
 
-**Leave the failed disk intact.** A disconnected replica may still be
-running. Establish which members can reach each other before changing
-membership. Count voting replicas separately for the catalog, request
-ledger and each affected data group. Exclude learners.
+**Leave the failed disk intact.** A disconnected replica may still be running, so verify which members can communicate before making any membership change. Count voting replicas separately for the catalog group, the request ledger, and each affected data group, excluding learners.
 
-To see what the cluster itself believes, ask a reachable gateway:
+To inspect the cluster's recorded directory state, query any reachable gateway:
 
 ```sh
 vibedb cluster nodes --profile "${operator_profile:?}"
 ```
 
-It prints one line per node with `lifecycle=joining`, `active`, `draining`
-or `decommissioned`. The line reports the directory, not liveness: a node
-that just died is still `active`. Check each node's own
-[`/healthz` and `/readyz`](observability.md#prometheus-metrics-healthz-readyz) for liveness.
-
-If the incident interrupted a write, [reconcile its outcome](troubleshooting.md#resolve-an-uncertain-write)
-under the original identity. A timeout does not establish that it failed.
+Each output line reports a node's directory state (`lifecycle=joining`, `active`, `draining`, or `decommissioned`) rather than live reachability, so a node that just crashed still appears as `active`. Query each node's own [`/healthz` and `/readyz`](observability.md#prometheus-metrics-healthz-readyz) endpoints to check liveness. If the incident interrupted a write, [reconcile its outcome](troubleshooting.md#resolve-an-uncertain-write) under the original identity, because a timeout does not prove the write failed.
 
 ## Quorum impact
 
@@ -49,12 +38,7 @@ under `last child output`.
 
 ### The original storage is intact
 
-Restart `serve-node` with its existing manifest and binary. The node
-writes one line per group to standard error, each starting
-`vibedb-shard RF3 ready distribution=`. Wait for them, then confirm a
-linearizable read. A start that fails prints `error RF3 node manifest:`
-or `error serve RF3 node:` and the cause. Never edit the manifest or
-substitute another node's directory.
+Restart `serve-node` with its existing manifest and binary. As each hosted group comes up, the node logs a line to standard error starting with `vibedb-shard RF3 ready distribution=`; wait for every group to report ready and then verify a linearizable read. Startup failures print `error RF3 node manifest:` or `error serve RF3 node:` followed by the cause. Never hand-edit the manifest or substitute another node's directory.
 
 ### The disk is lost or untrusted
 
@@ -69,41 +53,25 @@ substitute another node's directory.
 
 ### A replica's rows differ from its group's
 
-A schema change compares each replica's global indexes with the ones the
-change was prepared from. A replica that applied the same log but holds
-other entries stops with `this replica's rows differ from its group's`,
-and stops again at every restart, because it reads the same change. The
-other replicas change their schema and keep serving. The check covers
-global indexes only, so passing it does not prove that a replica is intact.
+During a schema change, each replica compares its global indexes against the snapshot the change was prepared from. A replica that applied the same Raft log yet holds divergent index entries halts with `this replica's rows differ from its group's` and repeats that failure on every restart because it re-reads the same change, while the other replicas advance their schema and continue serving. Because this check inspects global indexes only, passing it does not guarantee that non-indexed data on the replica is intact.
 
-Keep the node stopped and its disk intact for the report, then replace it
-as for [an untrusted disk](#the-disk-is-lost-or-untrusted).
+Keep the divergent node stopped with its disk preserved for investigation, then replace it using the procedure for [an untrusted disk](#the-disk-is-lost-or-untrusted).
 
 ### The catalog group has no quorum
 
-Gateways then refuse new SQL logins, statements of sessions that have a role
-and statements that name a view, with SQLSTATE `57P03`. That includes operator
-accounts: a gateway cannot tell whether a role was revoked
-([why](../design/security.md#roles-on-several-gateways)). Sessions without a
-role that are already open keep running their other statements.
+Without catalog quorum, gateways reject new SQL logins, statements on sessions carrying a role, and statements referencing a view with SQLSTATE `57P03`, including operator logins, because a gateway cannot verify whether a role was revoked ([why](../design/security.md#roles-on-several-gateways)). Already-open sessions without a role can continue executing other statements.
 
-Neither diagnosis nor recovery needs SQL:
+Neither diagnosis nor recovery requires SQL access:
 
-1. Run `vibedb cluster doctor --endpoints <url,...>` against the nodes'
-   metrics listeners, or read `/readyz` and `/metrics` directly. They are
-   served by each process and do not read the catalog.
-2. Find the nodes that hold catalog replicas and are down. Restart them as
-   described [above](#the-original-storage-is-intact). `serve-node` reads its
-   manifest and disk, not the catalog.
-3. With two voters back, logins work again. Nothing else needs a reset.
+1. Run `vibedb cluster doctor --endpoints <url,...>` against the nodes' metrics listeners, or query `/readyz` and `/metrics` directly; each process serves those endpoints locally without consulting the catalog.
+2. Identify the stopped nodes that host catalog replicas and restart them as described [above](#the-original-storage-is-intact), since `serve-node` boots from its manifest and local disk rather than the catalog.
+3. Once two catalog voters are reachable again, logins resume automatically without any reset.
 
-`vibedb cluster nodes` and `status` read the catalog and fail until then.
+Until quorum returns, `vibedb cluster nodes` and `status` also fail because both read the catalog.
 
 ### A majority is permanently lost
 
-[Restore a certified backup](backup-restore.md) into fresh identities.
-A single surviving replica cannot recreate a quorum. Keep traffic away
-from the old cluster before switching clients to the recovered one.
+[Restore a certified backup](backup-restore.md) into fresh cluster identities. A single surviving replica cannot recreate a quorum, and you must isolate traffic from the old cluster before directing clients to the recovered one.
 
 ## Limitations
 
@@ -114,24 +82,13 @@ from the old cluster before switching clients to the recovered one.
 
 ## Verify restart behavior locally
 
-On macOS or Linux, run the [three-process test](../../internal/raftservice/process_rf3_test.go)
-on a filesystem that supports strict allocation. On any other filesystem
-the test skips, and so does the partition test below. Read the output for
-`--- SKIP` before you count a run as a pass.
+On macOS or Linux, run the [three-process test](../../internal/raftservice/process_rf3_test.go) on a filesystem supporting strict allocation (on other filesystems both this test and the partition test below skip, so check the output for `--- SKIP` before treating a run as a pass):
 
 ```sh
 GOEXPERIMENT=simd go test ./internal/raftservice -run '^TestRF3NaturalFailoverAndQuorumRecovery$' -count=1 -v
 ```
 
-The test kills a leader after an acknowledged write, waits for a natural
-election, then pauses another voter. The minority must leave the next
-write pending. Once quorum returns, the client retries the original
-command bytes. The old leader catches up from its own files. Finally,
-all three processes are killed and restarted with their original stores.
-A conditional write in the same client session verifies the previous
-value, and every voter must apply the new write. This covers process
-failure with intact storage on one host. It does not simulate power loss
-or disk replacement.
+The test terminates a leader after an acknowledged write, waits for a natural election, and then pauses a second voter to confirm that the minority leaves the next write pending. Once quorum returns, the client retries the original command bytes and the former leader catches up from its local files. Finally, all three processes are killed and restarted against their original stores; a conditional write in the same client session verifies the prior value and confirms that every voter applies the new write. Because all three processes share one host with intact storage, this test exercises process failure rather than power loss or disk replacement.
 
 ## Verify peer isolation and WAL recovery
 
@@ -140,44 +97,15 @@ GOEXPERIMENT=simd go test ./internal/raftservice -run '^TestRF3PeerPartition$' -
 GOEXPERIMENT=simd go test ./internal/raftstore -run '^TestWALProcessCrash$' -count=1 -v
 ```
 
-The partition test cuts incoming and outgoing Raft connections on the
-leader while clients can still reach it. The majority must elect a leader
-and apply a conditional write. The isolated voter must refuse a read
-barrier and catch up after the connections reopen. The test then isolates
-the replacement leader in the same way, so each run covers two failovers.
-All three voters run on one host over loopback in the local test.
+`TestRF3PeerPartition` severs incoming and outgoing Raft connections on the leader while leaving client access open, verifying that the majority elects a new leader, applies a conditional write, and forces the isolated former leader to reject read barriers before catching up once connectivity returns. It then isolates the replacement leader in the same manner so each run covers two failovers (all over loopback on one host).
 
-The [CI guest partition job](../../.github/workflows/clock-fault-matrix.yml)
-runs the same scenario as `BenchmarkRF3PeerPartition` across three Linux VMs,
-nightly, on pull requests that change the code it covers and on manual dispatch. Each has its own kernel,
-ext4 disk and network interface. Bridge rules drop traffic between the
-leader and both peers while the coordinator can still reach every guest.
-The job checks both packet counters and records the three boot IDs.
-The VMs share one physical runner.
+The [CI guest partition job](../../.github/workflows/clock-fault-matrix.yml) executes the same scenario as `BenchmarkRF3PeerPartition` across three Linux VMs (nightly, on pull requests touching covered code, and on manual dispatch). Each guest runs its own kernel, ext4 filesystem, and network interface on a shared physical runner, while bridge rules drop traffic between the leader and both peers without interrupting coordinator access; the job asserts both packet counters and records all three boot IDs.
 
-The matrix runs once with ReadIndex and once with a one-second authority
-grant on Linux's suspend-aware clock. In the authority case, look for
-`validated authority read` before isolation and after each of two failovers.
-The test requires the leader's successful authority counter to increase
-and the returned index to cover the last acknowledged write. It also
-checks that the isolated former leader refuses the read. The test grant differs from both deployed
-[grant durations](../design/reads-and-time.md). Compare election times
-only across runs using the same policy.
+The matrix runs once with `ReadIndex` and once with a one-second authority grant backed by Linux's suspend-aware clock. Under read authority, look for `validated authority read` before isolation and after each of the two failovers: the test requires the leader's authority-read counter to advance, the returned index to cover the last acknowledged write, and the isolated former leader to refuse the read. Because this one-second test grant differs from both deployed [grant durations](../design/reads-and-time.md), compare election times only across runs sharing the same policy.
 
-Six `guest-graph` jobs measure [repeated routes, filter changes and fresh searches](../benchmarks/README.md#compare-the-airport-trip)
-on healthy guests with the same two read policies. Use the partition
-jobs to check isolation and recovery. The graph jobs time steady reads
-with one group leader on each guest at the start.
+Six `guest-graph` jobs measure [repeated routes, filter changes and fresh searches](../benchmarks/README.md#compare-the-airport-trip) on healthy guests under those same two read policies; use the partition jobs to verify isolation and recovery, and the graph jobs to measure steady-state reads with one group leader starting on each guest.
 
-The WAL test kills a writer during a partial append, before sync, after
-sync and after acknowledgement. A complete unsynced record may survive
-a process kill. A partial record must be discarded and synced records
-must survive. The repeated restart case kills the
-writer three times, including once after a new incarnation becomes durable
-and before it writes a replacement. Recovery must preserve the acknowledged
-prefix and reject every previous writer. The OS
-page cache survives the kill, so this test cannot establish power-loss
-durability.
+`TestWALProcessCrash` kills a writer during a partial append, before sync, after sync, and after acknowledgement. Complete unsynced records may survive a process kill, whereas partial records must be discarded and synced records must persist. In the repeated-restart case, the writer is killed three times (including once after a new incarnation becomes durable and before it writes a replacement), confirming that recovery retains the acknowledged prefix and rejects every superseded writer. Because the OS page cache survives `SIGKILL`, this test does not establish power-loss durability.
 
 ## Source map
 

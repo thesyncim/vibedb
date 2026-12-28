@@ -360,12 +360,12 @@ func TestReplicatedSQLResponseSizeMatchesCodec(t *testing.T) {
 			size = 13 + uvarintSize(uint64(name)) + 1 + name
 		}
 		for _, limit := range []int{-1, 0, size - 1, size, size + 1} {
-			if got, want := replicatedSQLResponseFits(response, limit), limit >= size; got != want {
+			if got, want := response.fitsSQLBudget(limit), limit >= size; got != want {
 				t.Fatalf("response %d size %d limit %d fits=%v want=%v", i, size, limit, got, want)
 			}
 		}
 	}
-	if replicatedSQLResponseFits(nil, 100) || replicatedSQLResponseFits(&ShardResponse{Kind: ResponseRows, Rows: rowsOfJSON([][]Cell{{{Null: true}}})}, 100) {
+	if (*ShardResponse)(nil).fitsSQLBudget(100) || (&ShardResponse{Kind: ResponseRows, Rows: rowsOfJSON([][]Cell{{{Null: true}}})}).fitsSQLBudget(100) {
 		t.Fatal("invalid shape accepted")
 	}
 }
@@ -601,7 +601,7 @@ func TestReplicatedSQLFusedPointRefusalEnvelopeUsesWitness(t *testing.T) {
 			if response.Kind != test.wantKind || response.Refusal != test.wantCode ||
 				response.HasState != test.wantState ||
 				(test.wantState && response.State.Fence != test.wantFence) ||
-				!validReplicatedResponse(response) {
+				!response.valid() {
 				t.Fatalf("response=%+v, want kind=%v code=%v state=%t", response,
 					test.wantKind, test.wantCode, test.wantState)
 			}
@@ -610,7 +610,7 @@ func TestReplicatedSQLFusedPointRefusalEnvelopeUsesWitness(t *testing.T) {
 				t.Fatalf("encode response=%+v: %v", response, err)
 			}
 			decoded, err := DecodeReplicatedResponse(&frame)
-			if err != nil || !validReplicatedResponse(decoded) {
+			if err != nil || !decoded.valid() {
 				t.Fatalf("decoded=%+v err=%v", decoded, err)
 			}
 			wantPointCalls := 1
@@ -675,7 +675,7 @@ func TestReplicatedSQLLeaseAdmitsTheLocatedValueByItsLength(t *testing.T) {
 	if !server.frames.tryReserveSQL(charge) {
 		t.Fatal("tier reservation refused")
 	}
-	lease := acquireReplicatedSQLLease(&server.frames, charge)
+	lease := server.frames.acquireSQLLease(charge)
 	if !lease.AdmitRead(value) || server.frames.used.Load() != charge+value {
 		t.Fatalf("value admission used=%d", server.frames.used.Load())
 	}

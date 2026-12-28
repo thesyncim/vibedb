@@ -169,7 +169,7 @@ func (c *conn) runMergeInternal(
 	if c.db != nil {
 		c.db.mu.RLock()
 	}
-	plan, err := CompileMerge(m, mergeTableOf(targetMeta), types, params, nil, c.transactionNow())
+	plan, err := CompileMerge(m, targetMeta.mergeTable(), types, params, nil, c.transactionNow())
 	if c.db != nil {
 		c.db.mu.RUnlock()
 	}
@@ -218,7 +218,7 @@ func (c *conn) runMergeInternal(
 	// collects its own transition rows.
 	owner := &stmt{conn: c}
 	defer owner.Close()
-	triggers := mergeTriggers(owner, targetMeta, m)
+	triggers := owner.mergeTriggers(targetMeta, m)
 	if err := triggers.fireBefore(ctx); err != nil {
 		return fail(err)
 	}
@@ -262,14 +262,14 @@ func (c *conn) resolveMergeRelations(m *sqlast.MergeStmt) (*table, durable.Optio
 		return temp.asTableWrapper(), tempMutationLimits(), c.mergeSourceIsTable(m), nil
 	}
 	if c.memory != nil {
-		if c.temps.views[m.TargetTable] != nil {
+		if c.temps.views.get(m.TargetTable) != nil {
 			return nil, durable.Options{}, false, mergeIntoView(m)
 		}
 		return nil, durable.Options{}, false, fmt.Errorf("%w: %q", ErrTableNotFound, m.TargetTable)
 	}
 	c.db.mu.RLock()
-	targetTbl := c.db.tables[m.TargetTable]
-	isView := c.db.catalog.Views[m.TargetTable] != nil
+	targetTbl := c.db.tables.get(m.TargetTable)
+	isView := c.db.catalog.Views.get(m.TargetTable) != nil
 	c.db.mu.RUnlock()
 	if isView {
 		return nil, durable.Options{}, false, mergeIntoView(m)
@@ -280,7 +280,7 @@ func (c *conn) resolveMergeRelations(m *sqlast.MergeStmt) (*table, durable.Optio
 	if targetTbl.meta.isMaterializedView() {
 		return nil, durable.Options{}, false, mergeIntoMaterializedView(m)
 	}
-	limits, err := durable.NormalizeOptions(durableOptions(targetTbl))
+	limits, err := durable.NormalizeOptions(targetTbl.durableOptions())
 	if err != nil {
 		return nil, durable.Options{}, false, err
 	}
@@ -299,7 +299,7 @@ func (c *conn) mergeSourceIsTable(m *sqlast.MergeStmt) bool {
 	}
 	c.db.mu.RLock()
 	defer c.db.mu.RUnlock()
-	return c.db.tables[m.SourceTable] != nil
+	return c.db.tables.get(m.SourceTable) != nil
 }
 
 func mergeIntoView(m *sqlast.MergeStmt) error {
@@ -526,7 +526,7 @@ func (c *conn) mergeSourceTableColumns(tableName string) []string {
 		meta = temp.meta
 	} else if c.db != nil {
 		c.db.mu.RLock()
-		if t := c.db.tables[tableName]; t != nil {
+		if t := c.db.tables.get(tableName); t != nil {
 			meta = t.meta
 		}
 		c.db.mu.RUnlock()

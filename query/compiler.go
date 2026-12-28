@@ -174,7 +174,7 @@ func (c *compiler) resetReadReuse() (retainedBytes int64, retained bool) {
 		c.release()
 		return 0, false
 	}
-	bytes, ok := readReuseCompilerBytes(c)
+	bytes, ok := c.readReuseBytes()
 	if !ok || bytes > readReuseMaxCompilerBytes {
 		c.release()
 		return 0, false

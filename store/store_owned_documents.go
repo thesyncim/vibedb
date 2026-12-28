@@ -62,7 +62,7 @@ func (b *Builder) compactDocuments(state *State) error {
 					narrowWidth = storeOwnedNarrowStorageWidth(narrowKind)
 				}
 			} else {
-				narrowKind, narrowWidth = storeOwnedNarrowStorage(docs, i, ref)
+				narrowKind, narrowWidth = docs.ownedNarrowStorage(i, ref)
 			}
 			rootStart, rootEnd := ref.Start, ref.End
 			templateID, templated := uint32(0), false
@@ -250,7 +250,7 @@ func storeOwnedDocumentDataBytes(chunks storeChunkVector) (int, error) {
 		for i := 0; i < chunk.Docs.Len(); i++ {
 			index := chunk.Docs.DocAt(i)
 			ref := chunk.Docs.ShapeTapeRefAt(i)
-			narrowKind, narrowWidth := storeOwnedNarrowStorage(&chunk.Docs, i, ref)
+			narrowKind, narrowWidth := chunk.Docs.ownedNarrowStorage(i, ref)
 			var ok bool
 			total, ok = storeOwnedDocumentEnd(total, index, ref, narrowKind, narrowWidth, false)
 			if !ok {

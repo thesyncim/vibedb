@@ -76,11 +76,11 @@ func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {
 	if updates && c.db.fkTriggerTargetLocked(m.Table()) {
 		return true
 	}
-	t := c.db.tables[m.Table()]
+	t := c.db.tables.get(m.Table())
 	if m.Kind() == query.DMLDelete {
-		return t != nil && hasDeleteTriggers(t.meta)
+		return t != nil && t.meta.hasDeleteTriggers()
 	}
-	return t != nil && hasTriggerActions(t.meta)
+	return t != nil && t.meta.hasTriggerActions()
 }
 
 // Cache the compiled insert on the owning prepared statement. Do not retain
@@ -177,7 +177,7 @@ func (s *stmt) fireLocalTrigger(ctx context.Context, meta *tableMeta, doc, old [
 		}
 	}
 	p.ctx = ctx
-	err := fireAfterImages(meta, doc, old, event, p.callback, p)
+	err := meta.fireAfterImages(doc, old, event, p.callback, p)
 	p.ctx = nil
 	return err
 }
@@ -194,7 +194,7 @@ func (s *stmt) fireLocalStatementTrigger(ctx context.Context, meta *tableMeta, e
 	}
 	defer func() { s.conn.triggerDepth-- }()
 	if !after {
-		if hasTransitionAggregates(meta, event) {
+		if meta.hasTransitionAggregates(event) {
 			if p.aggregates == nil {
 				p.aggregates = new(TransitionAggregates)
 			} else {
@@ -207,7 +207,7 @@ func (s *stmt) fireLocalStatementTrigger(ctx context.Context, meta *tableMeta, e
 		defer p.aggregates.Reset()
 	}
 	p.ctx = ctx
-	err := fireStatementTriggers(meta, event, after, p.callback, p.aggregates, p)
+	err := meta.fireStatementTriggers(event, after, p.callback, p.aggregates, p)
 	p.ctx = nil
 	return err
 }
@@ -229,12 +229,12 @@ type memoryTriggerMark struct {
 	durable bool
 }
 
-func appendOnlyTarget(t *tempTable) bool {
+func (t *tempTable) appendOnlyTarget() bool {
 	return t != nil && !t.syntheticPK && t.incoming == 0 && len(t.fks) == 0 && t.rows.columns == nil
 }
 
 func (p *localTriggerPlan) addMemoryTarget(t *tempTable) bool {
-	if !appendOnlyTarget(t) {
+	if !t.appendOnlyTarget() {
 		return false
 	}
 	for i, m := range p.marks {
@@ -275,11 +275,11 @@ func (p *localTriggerPlan) addTriggerTargets(meta *tableMeta) bool {
 			continue
 		}
 		fn := checks[i].action.fn
-		if fn.InsertTable != "" && !p.addMemoryTarget(tables[fn.InsertTable]) {
+		if fn.InsertTable != "" && !p.addMemoryTarget(tables.get(fn.InsertTable)) {
 			return false
 		}
 		for _, step := range fn.Steps {
-			if a := step.Action; a != nil && a.InsertTable != "" && !p.addMemoryTarget(tables[a.InsertTable]) {
+			if a := step.Action; a != nil && a.InsertTable != "" && !p.addMemoryTarget(tables.get(a.InsertTable)) {
 				return false
 			}
 		}
@@ -322,7 +322,7 @@ func (c *conn) finishTriggerTables(tables []memoryTriggerTable, failed bool) {
 	if failed {
 		for _, m := range tables {
 			m.table.rows.rewind(m.rows)
-			c.temps.tables[m.table.name] = m.table
+			c.temps.tables.set(m.table.name, m.table)
 		}
 		c.temps.readSet = nil
 	}

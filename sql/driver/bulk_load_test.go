@@ -34,7 +34,7 @@ func bulkTableTable(t *testing.T, d *database, name string) *durable.Table {
 	t.Helper()
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	tbl := d.tables[name]
+	tbl := d.tables.get(name)
 	if tbl == nil || tbl.collection == nil {
 		t.Fatalf("table %q has no table", name)
 	}
@@ -130,7 +130,7 @@ func TestBulkLoadDefersBarriersUntilEnd(t *testing.T) {
 	d.mu.Lock()
 	d.syncDir = func(dir string) error {
 		dirSyncs++
-		if c := d.tables["items"].collection; c.SyncsDeferred() || c.ResumeFences() == 0 {
+		if c := d.tables.get("items").collection; c.SyncsDeferred() || c.ResumeFences() == 0 {
 			t.Errorf("directory %s fenced before table items was fenced", dir)
 		}
 		if _, err := os.Stat(path + bulkLoadMarkerSuffix); err == nil {

@@ -21,7 +21,7 @@ func (j *planJoin) buildSide(
 	workBudget *heapWorkBudget,
 ) error {
 	scan := &b.scan
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return err
 	}
 	scan.heapWorkParent = workBudget
@@ -40,14 +40,14 @@ func (j *planJoin) buildSide(
 		}
 	}
 	var masks []store.Mask
-	if !runtimeSQLJoinComparison(j) {
+	if !j.runtimeSQLJoinComparison() {
 		var err error
 		masks, err = j.inner.storeCandidateMasks(inner, scan)
 		if err != nil {
 			return err
 		}
 	}
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return err
 	}
 	if masks == nil {
@@ -56,7 +56,7 @@ func (j *planJoin) buildSide(
 	}
 	candidates := 0
 	for i, mask := range masks {
-		if err := cancellationCheckpoint(scan.cancel, i); err != nil {
+		if err := scan.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		candidates += bits.OnesCount64(mask.Bits)
@@ -73,7 +73,7 @@ func (j *planJoin) buildSide(
 	}
 	b.rows = b.rows[:0]
 	for i, mask := range masks {
-		if err := cancellationCheckpoint(scan.cancel, i); err != nil {
+		if err := scan.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		for word := mask.Bits; word != 0; word &= word - 1 {
@@ -95,7 +95,7 @@ func (j *planJoin) buildSide(
 	if err := b.build.index(); err != nil {
 		return err
 	}
-	return scan.checkCanceled()
+	return scan.cancel.err()
 }
 
 // drainBuild filters one batch of joined rows and records each survivor's join
@@ -112,7 +112,7 @@ func (j *planJoin) drainBuild(
 		return nil
 	}
 	scan := &b.scan
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return err
 	}
 	ctx := &scan.ctx
@@ -134,7 +134,7 @@ func (j *planJoin) drainBuild(
 		b.keys = inner.AppendRowKeys(b.keys[:0], b.rows)
 	}
 	for at, row := range selected {
-		if err := cancellationCheckpoint(scan.cancel, at); err != nil {
+		if err := scan.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		if j.innerPath == joinPrimaryKey {
@@ -184,7 +184,7 @@ func (j *planJoin) collect(
 	workBudget *heapWorkBudget,
 ) (bool, error) {
 	scan := &b.scan
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return false, err
 	}
 	scan.heapWorkParent = workBudget
@@ -203,14 +203,14 @@ func (j *planJoin) collect(
 		}
 	}
 	var masks []store.Mask
-	if !runtimeSQLJoinComparison(j) {
+	if !j.runtimeSQLJoinComparison() {
 		var err error
 		masks, err = j.inner.storeCandidateMasks(inner, scan)
 		if err != nil {
 			return false, err
 		}
 	}
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return false, err
 	}
 	if masks == nil {
@@ -227,7 +227,7 @@ func (j *planJoin) collect(
 	// exact cardinality rather than an estimate of one.
 	candidates := 0
 	for i, mask := range masks {
-		if err := cancellationCheckpoint(scan.cancel, i); err != nil {
+		if err := scan.cancel.checkpoint(i); err != nil {
 			return false, err
 		}
 		candidates += bits.OnesCount64(mask.Bits)
@@ -249,7 +249,7 @@ func (j *planJoin) collect(
 
 	b.rows = b.rows[:0]
 	for i, mask := range masks {
-		if err := cancellationCheckpoint(scan.cancel, i); err != nil {
+		if err := scan.cancel.checkpoint(i); err != nil {
 			return false, err
 		}
 		for word := mask.Bits; word != 0; word &= word - 1 {
@@ -331,7 +331,7 @@ func (j *planJoin) drain(
 		return false, nil
 	}
 	scan := &b.scan
-	if err := scan.checkCanceled(); err != nil {
+	if err := scan.cancel.err(); err != nil {
 		return false, err
 	}
 	ctx := &scan.ctx
@@ -353,7 +353,7 @@ func (j *planJoin) drain(
 		b.keys = inner.AppendRowKeys(b.keys[:0], b.rows)
 	}
 	for at, row := range selected {
-		if err := cancellationCheckpoint(scan.cancel, at); err != nil {
+		if err := scan.cancel.checkpoint(at); err != nil {
 			return false, err
 		}
 		if b.overflowed {
@@ -396,7 +396,7 @@ func (j *planJoin) drain(
 		}
 		b.overflowed = true
 		for i := range b.lits {
-			if err := cancellationCheckpoint(scan.cancel, i); err != nil {
+			if err := scan.cancel.checkpoint(i); err != nil {
 				return false, err
 			}
 			b.bloom.insert(hashJoinKey(b.lits[i].sval))
@@ -452,7 +452,7 @@ func (j *planJoin) recordSQLInnerKinds(b *joinBinding) {
 // domains. Runtime SQL joins already force the complete live inner scan; this
 // loop only classifies the key column that scan extracted anyway.
 func (j *planJoin) observeSQLInnerKinds(b *joinBinding, ctx *execCtx) {
-	if !runtimeSQLJoinComparison(j) || j.innerPath == joinPrimaryKey {
+	if !j.runtimeSQLJoinComparison() || j.innerPath == joinPrimaryKey {
 		return
 	}
 	for row := 0; row < ctx.rows; row++ {

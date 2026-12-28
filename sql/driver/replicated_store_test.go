@@ -106,7 +106,7 @@ func rejectReplicatedStrictAllocationUnsupported(
 	}
 	core := database.connector.db
 	core.mu.RLock()
-	table := core.tables["docs"]
+	table := core.tables.get("docs")
 	invalid := !identity.IsZero() ||
 		core.catalog.ReplicatedShardStore != nil || core.catalogWritePending ||
 		table == nil || table.meta.Materialized ||
@@ -158,8 +158,8 @@ func TestReplicatedShardStorePortableSealedBind(t *testing.T) {
 	core := database.connector.db
 	core.mu.RLock()
 	defer core.mu.RUnlock()
-	table := core.tables["docs"]
-	if table.collection == nil || !durableOptions(table).PortableSealedCapacity || !core.txnLog.Options().PortableCapacity {
+	table := core.tables.get("docs")
+	if table.collection == nil || !table.durableOptions().PortableSealedCapacity || !core.txnLog.Options().PortableCapacity {
 		t.Fatal("RF3 bind did not select portable journals and transaction marker")
 	}
 }
@@ -314,7 +314,7 @@ func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
 	}
 	core := database.connector.db
 	core.mu.RLock()
-	boundTable := core.tables["docs"]
+	boundTable := core.tables.get("docs")
 	if boundTable == nil || !boundTable.meta.Materialized ||
 		boundTable.meta.Storage != identity.UserStorage ||
 		boundTable.meta.SealedRecoveryJournalBytes != ReplicatedUserRecoveryJournalBytes ||
@@ -401,7 +401,7 @@ func TestReplicatedShardStoreBindOpenIdentityAndDirectFence(t *testing.T) {
 	// Model a trusted replicated apply below the SQL surface, then prove reopen
 	// validates the frozen profile without incorrectly requiring the table to
 	// remain empty forever.
-	if _, err := reopened.connector.db.tables["docs"].collection.Put(
+	if _, err := reopened.connector.db.tables.get("docs").collection.Put(
 		[]byte("applied"), []byte(`{"id":"applied"}`),
 	); err != nil {
 		t.Fatalf("trusted test apply: %v", err)
@@ -622,7 +622,7 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 		defer db.Close()
 		core := db.connector.db
 		core.mu.RLock()
-		priorTable := core.tables["docs"]
+		priorTable := core.tables.get("docs")
 		priorStorage := priorTable.meta.Storage
 		priorMarkerOptions := core.txnLog.Options()
 		priorEntries, readErr := os.ReadDir(core.dataDir)
@@ -642,7 +642,7 @@ func TestBindReplicatedShardStorePublicationOutcomes(t *testing.T) {
 			t.Fatalf("identity after definite failure = %v", err)
 		}
 		core.mu.RLock()
-		afterTable := core.tables["docs"]
+		afterTable := core.tables.get("docs")
 		afterMarkerOptions := core.txnLog.Options()
 		published := core.catalog.ReplicatedShardStore
 		core.mu.RUnlock()
@@ -810,7 +810,7 @@ func TestBindReplicatedShardStoreRejectsLivePreexistingMarker(t *testing.T) {
 	_, db, binding, _ := prepareReplicatedTestRoot(t, "preexisting-marker", false)
 	defer db.Close()
 	core := db.connector.db
-	priorTable := core.tables["docs"]
+	priorTable := core.tables.get("docs")
 	priorStorage := priorTable.meta.Storage
 	priorOptions := core.txnLog.Options()
 	if err := core.txnLog.EnsureMinted(); err != nil {
@@ -829,7 +829,7 @@ func TestBindReplicatedShardStoreRejectsLivePreexistingMarker(t *testing.T) {
 		t.Fatalf("bind with live ordinary marker = %+v, %v", identity, err)
 	}
 	if persistCalls != 0 || core.catalog.ReplicatedShardStore != nil ||
-		core.tables["docs"] != priorTable || priorTable.meta.Storage != priorStorage ||
+		core.tables.get("docs") != priorTable || priorTable.meta.Storage != priorStorage ||
 		priorTable.meta.Materialized || priorTable.collection != nil || priorTable.file != nil ||
 		core.txnLog.Options() != priorOptions {
 		t.Fatalf(
@@ -873,7 +873,7 @@ func TestBindReplicatedShardStoreMarkerMintResidueSettlesExactly(t *testing.T) {
 		int64(ReplicatedTransactionMarkerBytes)
 	core.mu.RLock()
 	published := core.catalog.ReplicatedShardStore
-	table := core.tables["docs"]
+	table := core.tables.get("docs")
 	publishedExactly := published != nil && published.Equal(identity) &&
 		table != nil && table.meta.Materialized &&
 		table.meta.Storage == identity.UserStorage &&
@@ -1079,16 +1079,16 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = session.Close()
-		if database.connector.db.tables["docs"].collection != nil {
+		if database.connector.db.tables.get("docs").collection != nil {
 			t.Fatal("test table unexpectedly materialized")
 		}
 		// A declaration is supported, but its compiled and retained profiles
 		// must agree before any durable materialization.
-		database.connector.db.tables["docs"].schema = nil
+		database.connector.db.tables.get("docs").schema = nil
 		if _, err := database.BindReplicatedShardStore(binding, "docs"); !errors.Is(err, ErrReplicatedShardStoreProfile) {
 			t.Fatalf("schemaful bind = %v", err)
 		}
-		if database.connector.db.tables["docs"].collection != nil {
+		if database.connector.db.tables.get("docs").collection != nil {
 			t.Fatal("rejected bind materialized schemaful table")
 		}
 	})
@@ -1109,7 +1109,7 @@ func TestReplicatedShardStoreProfileAndBindConnectExclusion(t *testing.T) {
 	t.Run("materialized_empty", func(t *testing.T) {
 		_, database, binding, _ := prepareReplicatedTestRoot(t, "materialized-empty", true)
 		defer database.Close()
-		table := database.connector.db.tables["docs"]
+		table := database.connector.db.tables.get("docs")
 		if table == nil || table.collection == nil || table.collection.Len() != 0 {
 			t.Fatal("fixture is not an empty materialized table")
 		}
@@ -1577,8 +1577,8 @@ func TestBindReplicatedShardStoreBundleRejectsOverlongRelationBeforeMutation(t *
 	core := database.connector.db
 	core.mu.RLock()
 	beforeOptions := core.txnLog.Options()
-	baseBefore := core.tables["docs"].collection
-	globalBefore := core.tables[name].collection
+	baseBefore := core.tables.get("docs").collection
+	globalBefore := core.tables.get(name).collection
 	core.mu.RUnlock()
 	if baseBefore != nil || globalBefore != nil {
 		t.Fatal("fixture relations were materialized before bundle bind")
@@ -1599,8 +1599,8 @@ func TestBindReplicatedShardStoreBundleRejectsOverlongRelationBeforeMutation(t *
 	core.mu.RLock()
 	defer core.mu.RUnlock()
 	if core.catalog.ReplicatedShardStore != nil ||
-		core.tables["docs"].collection != baseBefore ||
-		core.tables[name].collection != globalBefore ||
+		core.tables.get("docs").collection != baseBefore ||
+		core.tables.get(name).collection != globalBefore ||
 		core.txnLog.Options() != beforeOptions {
 		t.Fatal("rejected overlong relation changed catalog, storage, or transaction-log profile")
 	}
@@ -1666,7 +1666,7 @@ func TestPrimaryOnlySQLTableHasSchemaFreeDurableProfile(t *testing.T) {
 	if err := testRuntimeExec(session, `CREATE TABLE docs (PRIMARY KEY (id))`, nil); err != nil {
 		t.Fatal(err)
 	}
-	if table := database.connector.db.tables["docs"]; table == nil || table.schema != nil || table.meta.Schema != nil {
+	if table := database.connector.db.tables.get("docs"); table == nil || table.schema != nil || table.meta.Schema != nil {
 		t.Fatalf("primary-only table durable schema = %+v", table)
 	}
 	for _, document := range []string{`{"value":1}`, `{"id":null}`, `{"id":{}}`} {
@@ -1687,7 +1687,7 @@ func TestPrimaryOnlySQLTableHasSchemaFreeDurableProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if table := reopened.connector.db.tables["docs"]; table.schema != nil || table.collection.HasSchema() {
+	if table := reopened.connector.db.tables.get("docs"); table.schema != nil || table.collection.HasSchema() {
 		t.Fatal("schema-free primary table reopened with a durable schema")
 	}
 	if err := reopened.Close(); err != nil {
@@ -1714,7 +1714,7 @@ func TestReplicatedDirtyCommitDefense(t *testing.T) {
 		t.Fatalf("dirty Commit = %v, want direct fence", err)
 	}
 	session.conn.directWritesFenced = false
-	if got := database.connector.db.tables["docs"].collection.Len(); got != 0 {
+	if got := database.connector.db.tables.get("docs").collection.Len(); got != 0 {
 		t.Fatalf("dirty fenced Commit published %d rows", got)
 	}
 }

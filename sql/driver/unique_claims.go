@@ -251,7 +251,7 @@ func (u *uniqueClaims) oldRow(i int) ([]byte, bool, error) {
 	}
 	var found bool
 	var err error
-	u.raw, found, err = snapshotAppendRawForTable(u.base.table, u.base.snapshot, u.raw[:0], byteview.Bytes(key))
+	u.raw, found, err = u.base.table.snapshotAppendRaw(u.base.snapshot, u.raw[:0], byteview.Bytes(key))
 	return u.raw, found, err
 }
 
@@ -392,7 +392,7 @@ func (u *uniqueClaims) built(x int) bool {
 // meetStored reads every stored row for an index the store does not keep.
 func (u *uniqueClaims) meetStored(ctx context.Context, x int) error {
 	n := 0
-	return rangeTableSnapshotRaw(u.base.table, u.base.snapshot, u.base.maxKeyBytes, func(key, doc []byte) error {
+	return u.base.table.rangeSnapshotRaw(u.base.snapshot, u.base.maxKeyBytes, func(key, doc []byte) error {
 		if n++; n&1023 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err

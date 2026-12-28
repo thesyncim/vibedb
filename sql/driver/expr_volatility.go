@@ -95,7 +95,7 @@ func (m *tableMeta) readsClock() bool {
 }
 
 func (m *tableMeta) typedInputReadsClock() bool {
-	for _, col := range typedColumnsOf(m) {
+	for _, col := range m.typedColumns() {
 		if col.kind == typedDate || col.kind == typedTime || col.kind == typedTimeTZ {
 			return true
 		}
@@ -122,10 +122,10 @@ func BindConflictDefaults(action *sqlast.InsertConflictUpdate, constraints *Clus
 		value := sqlast.Operand{Kind: sqlast.OperandNull}
 		if constraints != nil {
 			column := action.Assignments[i].Column
-			if isGeneratedColumn(constraints.meta, column) || constraints.meta.defaultPerRow(column) {
+			if constraints.meta.isGeneratedColumn(column) || constraints.meta.defaultPerRow(column) {
 				return nil, errReplicatedConflictProgram
 			}
-			raw, err := resolveUpdateAssignmentDefault(constraints.meta, column, maxBytes, env)
+			raw, err := constraints.meta.resolveUpdateAssignmentDefault(column, maxBytes, env)
 			if err != nil {
 				return nil, err
 			}

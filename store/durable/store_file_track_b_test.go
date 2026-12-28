@@ -572,7 +572,7 @@ func TestPrimaryMutationCombinerPooledZeroAllocAndBufferCap(t *testing.T) {
 	hugeKey := bytes.Repeat([]byte("k"), primaryMutationPoolMaxBufBytes+128)
 	hugeVal := bytes.Repeat([]byte("v"), primaryMutationPoolMaxBufBytes+1024)
 	req := acquirePrimaryMutationRequest(primaryMutationPut, hugeKey, hugeVal)
-	releasePrimaryMutationRequest(req)
+	req.release()
 	if req.key != nil || req.value != nil {
 		t.Fatalf("oversized buffers were not dropped: keyCap=%d valCap=%d",
 			cap(req.key), cap(req.value))
@@ -581,10 +581,10 @@ func TestPrimaryMutationCombinerPooledZeroAllocAndBufferCap(t *testing.T) {
 	smallReq := acquirePrimaryMutationRequest(primaryMutationPut, []byte("secret-key"), []byte("secret-val"))
 	keyBacking := smallReq.key[:cap(smallReq.key)]
 	valBacking := smallReq.value[:cap(smallReq.value)]
-	releasePrimaryMutationRequest(smallReq)
+	smallReq.release()
 	if bytes.Contains(keyBacking, []byte("secret-key")) ||
 		bytes.Contains(valBacking, []byte("secret-val")) {
-		t.Fatal("releasePrimaryMutationRequest did not scrub payload bytes")
+		t.Fatal("release did not scrub payload bytes")
 	}
 
 	// 2. Verify warm submitPrimaryMutation + takePrimaryMutationGroup + signal

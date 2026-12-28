@@ -51,7 +51,7 @@ distinct packages:
 | Codecs:    ALP1, BWV1, VS, VRA1, VTD1/VFC1/VCD1/VFD1,                |
 |            internal/codec (CTR1, XCR1, UCT1, FRL1, HXP1, AFM1, GSH1) |
 | Indexes:   VLI2, LCI1, EF01, BFF1, TRG1, VBM1/VRP1/BSI1/VBD1,        |
-|            VZM1/VZM2, VSK1/VTT1/WSK1, VVR1, PGB1/BP1S, VSB1/VCS1     |
+|            VZM1, VSK1/VTT1/WSK1, VVR1, PGB1/BP1S, VSB1/VCS1          |
 +----------------------------------------------------------------------+
 ```
 
@@ -63,11 +63,10 @@ not exist on `8536349d4`. Current live ownership is:
 
 | Package | Live contents at `8536349d4` |
 | --- | --- |
-| [`internal/storeio`](../../internal/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCSB`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFC1`, `VCD1`/`VFD1`, `VSB1`, `VCS1` stats, `VZM1`/`VZM2`, `VSK1`/`VTT1`/`WSK1`, `VLI2`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
+| [`internal/storeio`](../../internal/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCSB`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFC1`, `VCD1`/`VFD1`, `VSB1`, `VCS1` stats, `VZM1`, `VSK1`/`VTT1`/`WSK1`, `VLI2`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
 | [`internal/codec`](../../internal/codec) | `CTR1`, `XCR1`, `UCT1`, `FRL1`, `HXP1`, `AFM1`, `GSH1`, `CMDL`, `CNCD` |
 | [`internal/delta`](../../internal/delta) | `MVB1` (`mvcc_bitset.go`) |
 | [`internal/index`](../../internal/index) | `LCI1`, `EF01`, `BFF1`, `TRG1`, in-memory `VART` (`art_swar.go`) |
-| [`internal/wire`](../../internal/wire) | `VWF1` (`frame.go`) and `pgv3_transcode.go` |
 | [`internal/colwire`](../../internal/colwire) | `CSB2`, `CSD1`, `CSW1`, `CWPT`, `UCT1` wire adapter |
 | [`internal/exchange`](../../internal/exchange) | `XCB2` shuffle blocks and bounded `Mailbox` |
 | [`internal/replication`](../../internal/replication) | `VDBCMD`, `VDBCMP`, `RMB1`, `VCR1`, `JID1`/`JID2`/`JCP1` |
@@ -97,10 +96,10 @@ Note: `VPC2` now identifies only the local publisher checkpoint `.publisher-v1` 
 
 | Domain | Overlapping live formats | Notes |
 | --- | --- | --- |
-| Columnar wire framing | `CWPT`, `CSBA`, `CSB2`/`CSD1`/`CSW1`, `XCB2`, `VZT1`, `VWF1` | `CWPT` carries raw leaf streams; `CSBA`, `XCB2`, and `VZT1` wrap `CSB2`/`CWPT` with distinct outer headers and checksums; `VWF1` (`internal/wire`) is a newer standalone frame. |
+| Columnar wire framing | `CWPT`, `CSBA`, `CSB2`/`CSD1`/`CSW1`, `XCB2`, `VZT1` | `CWPT` carries raw leaf streams; `CSBA`, `XCB2`, and `VZT1` wrap `CSB2`/`CWPT` with distinct outer headers and checksums. |
 | Columnar compression containers | `VRS1`, `CTR1`, `XCR1`, `UCT1`, `PAX1` | `UCT1` already unifies `CTR1`, `XCR1`, and `Raw` and is live in snapshot chunks (`snapshot_uct1.go`) and `PJA1` hash-group pushdown. |
 | Endianness & checksum conventions | LE + trailing CRC32C vs LE + header CRC32C vs BE + no frame CRC (mTLS) | `CWPT` and `CSBA` checksum only `body`; `VZT1` checksums header and full frame; `VDBCMD`/`VDBCMP` append `CRC32C \|\| ^CRC32C`; `internal/replicatedstate` appends domain-separated SHA-256; `VDRF` and `shardservice` RPCs are big-endian. |
-| Replication snapshot codecs | `VDBSNAP` (`internal/replicatedstate`), `VDS1`/`VDSQ` (`replication/`), `BKI1` (`internal/backupimage`) | `VDBSNAP` + `BKI1` serve live RF3 snapshot transfer; `VDS1` and `VDSQ` are live in top-level `replication/` as standalone Merkle delta / deterministic sequencer codecs. |
+| Replication snapshot codecs | `VDBSNAP` (`internal/replicatedstate`), `BKI1` (`internal/backupimage`) | `VDBSNAP` + `BKI1` serve live RF3 snapshot transfer. |
 | Bloom filter framing | `DBL1` (embedded inside `VZT1`) vs `DBLM1` (standalone) | Both live in `gateway/` with different magic lengths (4 B vs 5 B) and headers. |
 
 ## Core design invariants

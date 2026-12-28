@@ -1339,7 +1339,7 @@ func TestCheckpointGroupCertificateCanonicalSlots(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer log.Close()
-		file, certificate, err := openCheckpointGroupCertificate(log)
+		file, certificate, err := log.openCheckpointGroupCertificate(os.O_RDWR)
 		if file != nil {
 			_ = file.Close()
 		}
@@ -1848,7 +1848,7 @@ func TestCheckpointGroupOpenDatabaseRechecksAfterActivation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	log, err := ensureDatabaseTxnLog(db)
+	log, err := db.ensureTxnLog()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2084,7 +2084,7 @@ func TestCheckpointGroupActivationPostRenameFailureSettlesExactCertificate(t *te
 		members[i] = NamedTable{Name: name, Table: collection}
 		basenames[i] = filepath.Base(collection.file.Name())
 	}
-	log, err := ensureDatabaseTxnLog(db)
+	log, err := db.ensureTxnLog()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2946,7 +2946,7 @@ func TestCheckpointGroupCertificateDoesNotDependOnMarkerDecisionSync(t *testing.
 
 func TestCheckpointGroupRejectsNonContiguousSurvivingMarkerPrefix(t *testing.T) {
 	_, named, log, _ := newCheckpointGroupTestStore(t, 8)
-	members, err := checkpointGroupMembers(named)
+	members, err := CheckpointGroupOptions{}.orderedMembers(named)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2957,7 +2957,7 @@ func TestCheckpointGroupRejectsNonContiguousSurvivingMarkerPrefix(t *testing.T) 
 	}})
 	var decisions *storeio.TxnDecisions
 	if err == nil {
-		decisions, err = rescanTxnLogMarker(log)
+		decisions, err = log.rescanMarker()
 	}
 	log.commitMu.Unlock()
 	if err != nil {
@@ -3802,7 +3802,7 @@ func TestCheckpointGroupPersistentFenceRejectsOpenDatabase(t *testing.T) {
 		}
 		members = append(members, NamedTable{Name: name, Table: collection})
 	}
-	log, err := ensureDatabaseTxnLog(db)
+	log, err := db.ensureTxnLog()
 	if err != nil {
 		t.Fatal(err)
 	}

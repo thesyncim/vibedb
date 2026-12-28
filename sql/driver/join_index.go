@@ -55,7 +55,7 @@ func (c *conn) prepareJoinIndexSourceMetaLocked(dependencies []physicalDependenc
 	src.count = 0
 	for i := range dependencies {
 		name := dependencies[i].name
-		t, ok := c.db.tables[name]
+		t, ok := c.db.tables.find(name)
 		if !ok || t == nil || t.meta == nil {
 			continue
 		}
@@ -63,15 +63,15 @@ func (c *conn) prepareJoinIndexSourceMetaLocked(dependencies []physicalDependenc
 		p.resetBinding()
 		p.name = name
 		p.columnar = t.isColumnar()
-		p.primaryCount = copyTablePrimaryKeyPointers(t.meta, &p.primaryCols)
-		if limits, err := tableMutationLimits(t); err == nil {
+		p.primaryCount = t.meta.copyPrimaryKeyPointers(&p.primaryCols)
+		if limits, err := t.mutationLimits(); err == nil {
 			p.maxKeyBytes = limits.MaxKeyBytes
 		}
 		var rows uint64
 		if t.collection != nil {
 			rows = t.collection.Len()
 		}
-		p.estBytes = estimateTableMaterializedBytes(t, rows)
+		p.estBytes = t.estimateMaterializedBytes(rows)
 		src.count++
 	}
 }
@@ -124,7 +124,7 @@ func (c *conn) bindTransactionJoinIndexSource(
 	src.count = 0
 	for i := range dependencies {
 		name := dependencies[i].name
-		state, ok := transaction.tables[name]
+		state, ok := transaction.tables.find(name)
 		if !ok || state == nil || state.incarnation == nil || state.incarnation.meta == nil {
 			continue
 		}
@@ -135,12 +135,12 @@ func (c *conn) bindTransactionJoinIndexSource(
 		p.txState = state
 		p.snapshot = state.snapshot
 		p.maxKeyBytes = state.limits.MaxKeyBytes
-		p.primaryCount = copyTablePrimaryKeyPointers(state.incarnation.meta, &p.primaryCols)
+		p.primaryCount = state.incarnation.meta.copyPrimaryKeyPointers(&p.primaryCols)
 		var rows uint64
 		if state.snapshot != nil && !state.truncated {
 			rows = state.snapshot.Len()
 		}
-		p.estBytes = estimateTableMaterializedBytes(state.incarnation, rows)
+		p.estBytes = state.incarnation.estimateMaterializedBytes(rows)
 		if !state.truncated && state.snapshot != nil {
 			p.indexSession.Reset(state.snapshot)
 			p.indexes = state.snapshot.AppendIndexes(p.indexes[:0])

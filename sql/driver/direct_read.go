@@ -78,7 +78,7 @@ func (s *stmt) directRead() *directRead {
 		db.mu.RLock()
 		prev := d
 		d = &directRead{epoch: db.layoutEpoch.Load()}
-		if t := db.tables[s.tree.Select.From[0].Name]; t != nil {
+		if t := db.tables.get(s.tree.Select.From[0].Name); t != nil {
 			d.plan(s, t, prev)
 		}
 		db.mu.RUnlock()

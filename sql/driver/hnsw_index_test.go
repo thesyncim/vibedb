@@ -590,7 +590,7 @@ func TestHNSWSQLZeroAlloc(t *testing.T) {
 	qVec := makeUnitVectors(1, 128, 271)[0]
 	qText := formatVecText(qVec)
 	args := []any{qText, qText}
-	tbl := db.tables["docs"]
+	tbl := db.tables.get("docs")
 	entry := db.hnsw.lookupForQuery("docs", "/embedding", hnsw.MetricCosine)
 	if entry == nil || entry.idx == nil {
 		t.Fatal("expected live HNSW index entry")
@@ -789,7 +789,7 @@ func BenchmarkSQLHNSW2000x128PushdownZeroAlloc(b *testing.B) {
 	qVec := makeUnitVectors(1, 128, 888)[0]
 	qText := formatVecText(qVec)
 	args := []any{qText}
-	tbl := db.tables["docs"]
+	tbl := db.tables.get("docs")
 
 	db.mu.RLock()
 	defer db.mu.RUnlock()
@@ -893,8 +893,8 @@ func TestHNSWRebuildParallelPipeline(t *testing.T) {
 	}
 
 	// Serial reference: scan order, rows with a vector only.
-	tbl := db.tables["docs"]
-	limits, err := tableMutationLimits(tbl)
+	tbl := db.tables.get("docs")
+	limits, err := tbl.mutationLimits()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -905,7 +905,7 @@ func TestHNSWRebuildParallelPipeline(t *testing.T) {
 	var wantKeys []string
 	var parseBuf []float32
 	var strBuf []byte
-	err = rangeTableSnapshotRaw(tbl, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	err = tbl.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		vec, sb, ok, perr := extractVectorFromJSON(entry.colPtr, doc, parseBuf, strBuf)
 		parseBuf, strBuf = vec, sb
 		if perr != nil {
@@ -951,7 +951,7 @@ func TestHNSWRebuildParallelPipeline(t *testing.T) {
 			t.Fatalf("row %d nearest distance %g, want ~0", i, res[0].Distance)
 		}
 		var found bool
-		docBuf, found, err = snapshotAppendRawForTable(tbl, snap, docBuf[:0], []byte(entry.docIDToKey[res[0].ID]))
+		docBuf, found, err = tbl.snapshotAppendRaw(snap, docBuf[:0], []byte(entry.docIDToKey[res[0].ID]))
 		if err != nil || !found {
 			t.Fatalf("row %d: key of docID %d not found: %v", i, res[0].ID, err)
 		}

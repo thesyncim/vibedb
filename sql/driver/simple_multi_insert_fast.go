@@ -334,8 +334,7 @@ func classifySimpleMultiCol(sqlType string) (kind simpleMultiColKind, bits int, 
 	return smColUntyped, 0, textLimit
 }
 
-func compileSimpleMultiInsertCols(
-	sc *simpleMultiInsertScratch,
+func (sc *simpleMultiInsertScratch) compileColumns(
 	meta *tableMeta,
 	nCols int,
 ) (ok bool) {
@@ -676,12 +675,12 @@ func (c *conn) tryExecSimpleMultiInsert(ctx context.Context, src string) (sqldri
 		d.mu.RUnlock()
 		return nil, false, nil
 	}
-	t := d.tables[tableName]
+	t := d.tables.get(tableName)
 	if t == nil || t.meta == nil {
 		d.mu.RUnlock()
 		return nil, false, nil
 	}
-	if !compileSimpleMultiInsertCols(sc, t.meta, nCols) {
+	if !sc.compileColumns(t.meta, nCols) {
 		d.mu.RUnlock()
 		return nil, false, nil
 	}
@@ -690,7 +689,7 @@ func (c *conn) tryExecSimpleMultiInsert(ctx context.Context, src string) (sqldri
 		return nil, false, nil
 	}
 	epoch := d.layoutEpoch.Load()
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		d.mu.RUnlock()
 		return nil, true, err
@@ -1137,7 +1136,7 @@ func (c *conn) tryExecSimpleMultiInsert(ctx context.Context, src string) (sqldri
 	defer d.mu.Unlock()
 	d.drainPendingConflictsLocked()
 	if d.closed || d.catalogNeedsSettleLocked() || d.layoutEpoch.Load() != epoch ||
-		d.tables[tableName] != t {
+		d.tables.get(tableName) != t {
 		return nil, false, nil
 	}
 	var putErr error

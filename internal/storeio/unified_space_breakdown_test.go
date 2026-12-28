@@ -49,7 +49,7 @@ func TestUnifiedCompetitiveSpaceBreakdown(t *testing.T) {
 		if len(window) > CommonPrimaryLeafWideSlots {
 			window = window[:CommonPrimaryLeafWideSlots]
 		}
-		count, extent, err := planUnifiedLeaf(builder, seed, window)
+		count, extent, err := builder.planLeaf(seed, window)
 		if err != nil {
 			t.Fatal(err)
 		}

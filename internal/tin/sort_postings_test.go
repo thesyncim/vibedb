@@ -18,10 +18,10 @@ func TestSortPostingsAlreadySortedZeroAllocs(t *testing.T) {
 
 	// Verify already-sorted fast path makes 0 allocations.
 	allocs := testing.AllocsPerRun(20, func() {
-		sortPostings(p, nil)
+		p.sort(&postingSortScratch{})
 	})
 	if allocs != 0 {
-		t.Fatalf("sortPostings(already sorted) allocs = %v, want 0", allocs)
+		t.Fatalf("sort(already sorted) allocs = %v, want 0", allocs)
 	}
 }
 
@@ -47,7 +47,9 @@ func TestSortPostingsInterleavedLargeNLogN(t *testing.T) {
 	}
 	p.off = append(p.off, uint32(len(p.pos)))
 
-	scratch := sortPostings(p, nil)
+	var s postingSortScratch
+	p.sort(&s)
+	scratch := s.ord
 	if len(scratch) != n {
 		t.Fatalf("returned scratch len = %d, want %d", len(scratch), n)
 	}
@@ -77,7 +79,9 @@ func TestSortPostingsStaleScratchReuseAndStability(t *testing.T) {
 		off: []uint32{0, 1, 2, 3, 4, 5},
 		pos: []uint32{10, 20, 30, 40, 50},
 	}
-	outScratch := sortPostings(p, staleScratch)
+	s := postingSortScratch{ord: staleScratch}
+	p.sort(&s)
+	outScratch := s.ord
 	if len(outScratch) != len(p.ids) || cap(outScratch) != 64 {
 		t.Fatalf("scratch reuse failed: len=%d cap=%d, want len=%d cap=64", len(outScratch), cap(outScratch), len(p.ids))
 	}

@@ -214,7 +214,7 @@ func TestEdgeCasesAndGallopIntersect(t *testing.T) {
 	for i := 0; i < 4000; i++ {
 		spaceIx.Add(DocID(i+1), "common alpha beta gamma "+strings.Repeat("word ", 5))
 	}
-	openB := openBytes(spaceIx)
+	openB := spaceIx.openBytes()
 	spaceIx.Seal()
 	var sealedB uint64
 	var postingsCount uint64
@@ -224,7 +224,7 @@ func TestEdgeCasesAndGallopIntersect(t *testing.T) {
 			sealedB += p.sealed.sealedBytes()
 			postingsCount += uint64(p.sealed.n)
 		} else {
-			sealedB += openBytesOf(p)
+			sealedB += p.openBytes()
 			postingsCount += uint64(len(p.ids))
 		}
 	}

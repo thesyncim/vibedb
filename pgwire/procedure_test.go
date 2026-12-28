@@ -27,7 +27,7 @@ func TestProcedureWire(t *testing.T) {
 				if protocol == "simple" {
 					msgs = c.query(query)
 				} else {
-					msgs = extendedSQL(c, query, nil)
+					msgs = c.extendedSQL(query, nil)
 				}
 				checkRoutineTag(t, msgs, tag)
 				if protocol == "extended" && !has(msgs, msgNoData) {
@@ -89,9 +89,9 @@ func TestProcedureNamedBind(t *testing.T) {
 func TestDoWire(t *testing.T) {
 	c := connectSQLCatalog(t)
 	checkRoutineTag(t, c.query("DO $$ BEGIN NULL; END $$;"), "DO")
-	checkRoutineTag(t, extendedSQL(c, "DO $$ DECLARE i int := 0; BEGIN FOR j IN 1..3 LOOP i := i + j; END LOOP; IF i <> 6 THEN RAISE EXCEPTION 'bad'; END IF; END $$;", nil), "DO")
+	checkRoutineTag(t, c.extendedSQL("DO $$ DECLARE i int := 0; BEGIN FOR j IN 1..3 LOOP i := i + j; END LOOP; IF i <> 6 THEN RAISE EXCEPTION 'bad'; END IF; END $$;", nil), "DO")
 	expectError(t, c.query("DO $$ BEGIN RAISE EXCEPTION 'boom'; END $$;"), "P0001")
-	expectError(t, extendedSQL(c, "DO $$ BEGIN RAISE EXCEPTION 'boom'; END $$;", nil), "P0001")
+	expectError(t, c.extendedSQL("DO $$ BEGIN RAISE EXCEPTION 'boom'; END $$;", nil), "P0001")
 }
 
 func BenchmarkProcedureCommandTag(b *testing.B) {

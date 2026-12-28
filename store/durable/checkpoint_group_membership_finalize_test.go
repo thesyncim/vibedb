@@ -19,7 +19,7 @@ func TestCheckpointMembershipFinalizeExactSuccessorAndSilentRetry(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := openCheckpointMembershipCertificate(group.log)
+	prepared, err := group.log.openCheckpointMembershipCertificate()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestCheckpointMembershipFinalizeExactSuccessorAndSilentRetry(t *testing.T) 
 	if err := group.FinalizeMembershipTransition(witness, authorization, 2, command); err != nil {
 		t.Fatal(err)
 	}
-	final, err := openCheckpointMembershipCertificate(group.log)
+	final, err := group.log.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(final) != witness || final.prepared != witness || final.commandDigest != command {
 		t.Fatalf("lost original command witness: %+v %v", final, err)
 	}

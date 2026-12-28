@@ -43,13 +43,13 @@ func BenchmarkRelationSpoolFoundation(b *testing.B) {
 
 	b.Run("columnar-relation", func(b *testing.B) {
 		var exec Exec
-		if err := plan.RunInto(&exec, fromRelationSpool(&spool)); err != nil {
+		if err := plan.RunInto(&exec, spool.source()); err != nil {
 			b.Fatal(err)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if err := plan.RunInto(&exec, fromRelationSpool(&spool)); err != nil {
+			if err := plan.RunInto(&exec, spool.source()); err != nil {
 				b.Fatal(err)
 			}
 			sqlSink += exec.Result.RowCount

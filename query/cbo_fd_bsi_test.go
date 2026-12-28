@@ -143,7 +143,7 @@ func TestSOTAFDGroupByRewriteAndParity(t *testing.T) {
 	fd.Edges = append(fd.Edges, FDEdge{TableID: 1, DetColID: 12, DepColID: 10, Exact: true, NullSafe: true})
 
 	// GROUP BY zip, city -> GROUP BY zip.
-	r1 := RewriteGroupBy(&fd, 1, []uint32{10, 11}, sc)
+	r1 := fd.RewriteGroupBy(1, []uint32{10, 11}, sc)
 	if len(r1.Keys) != 1 || r1.Keys[0] != 10 || r1.ReducedCount != 1 {
 		t.Fatalf("GROUP BY (10,11) got keys=%v reduced=%d, want [10] reduced=1", r1.Keys, r1.ReducedCount)
 	}
@@ -155,19 +155,19 @@ func TestSOTAFDGroupByRewriteAndParity(t *testing.T) {
 	var fdNoCycle FDGraph
 	fdNoCycle.AddVFD1Edge(1, 10, 11, &vfdExact, &dictA)
 	fdNoCycle.Edges = append(fdNoCycle.Edges, FDEdge{TableID: 1, DetColID: 11, DepColID: 12, Exact: true, NullSafe: true})
-	r2 := RewriteGroupBy(&fdNoCycle, 1, []uint32{12, 11, 10}, sc)
+	r2 := fdNoCycle.RewriteGroupBy(1, []uint32{12, 11, 10}, sc)
 	if len(r2.Keys) != 1 || r2.Keys[0] != 10 || r2.ReducedCount != 2 {
 		t.Fatalf("GROUP BY (12,11,10) got keys=%v reduced=%d, want [10] reduced=2", r2.Keys, r2.ReducedCount)
 	}
 
 	// Cycle breaks ties by keeping earliest key in input.
-	rCycle := RewriteGroupBy(&fd, 1, []uint32{12, 10}, sc)
+	rCycle := fd.RewriteGroupBy(1, []uint32{12, 10}, sc)
 	if len(rCycle.Keys) != 1 || rCycle.Keys[0] != 12 {
 		t.Fatalf("cyclic GROUP BY (12,10) got keys=%v, want [12]", rCycle.Keys)
 	}
 
 	// Duplicate keys collapse cleanly.
-	rDup := RewriteGroupBy(&fdNoCycle, 1, []uint32{10, 10, 11}, sc)
+	rDup := fdNoCycle.RewriteGroupBy(1, []uint32{10, 10, 11}, sc)
 	if len(rDup.Keys) != 1 || rDup.Keys[0] != 10 || rDup.ReducedCount != 2 {
 		t.Fatalf("duplicate GROUP BY (10,10,11) got keys=%v reduced=%d", rDup.Keys, rDup.ReducedCount)
 	}
@@ -175,7 +175,7 @@ func TestSOTAFDGroupByRewriteAndParity(t *testing.T) {
 	// Fail-closed: approximate VFD1 (with exceptions) MUST NOT drop dependent key!
 	var fdApprox FDGraph
 	fdApprox.AddVFD1Edge(1, 10, 11, &vfdApprox, &dictAErr)
-	rApprox := RewriteGroupBy(&fdApprox, 1, []uint32{10, 11}, sc)
+	rApprox := fdApprox.RewriteGroupBy(1, []uint32{10, 11}, sc)
 	if len(rApprox.Keys) != 2 || rApprox.ReducedCount != 0 {
 		t.Fatalf("approximate FD must NOT eliminate GROUP BY key: got keys=%v reduced=%d", rApprox.Keys, rApprox.ReducedCount)
 	}
@@ -418,7 +418,7 @@ func TestSOTABSIExactCardinalityAndJoinOrderCliff(t *testing.T) {
 			{ColID: 2, Op: CBOPredEq, Key: preds[1].Key, Bitmap: &bm2},
 		},
 	}
-	estBM, ok := EstimateExactCardinality(&tblBM, &stats, preds, nil, sc)
+	estBM, ok := tblBM.EstimateExactCardinality(&stats, preds, nil, sc)
 	if !ok || !estBM.UsedBSI || estBM.ExactRows != 100 {
 		t.Fatalf("Roaring exact estimate got ok=%v %+v, want ExactRows=100", ok, estBM)
 	}
@@ -435,7 +435,7 @@ func TestSOTABSIExactCardinalityAndJoinOrderCliff(t *testing.T) {
 			{ColID: 2, Kind: storeio.VCS1KindInt64, BSI: &bsi2},
 		},
 	}
-	estBSI, ok := EstimateExactCardinality(&tblBSI, &stats, preds, nil, sc)
+	estBSI, ok := tblBSI.EstimateExactCardinality(&stats, preds, nil, sc)
 	if !ok || estBSI.ExactRows != 100 {
 		t.Fatalf("BSI1 exact estimate got ok=%v %+v, want ExactRows=100", ok, estBSI)
 	}
@@ -457,14 +457,14 @@ func TestSOTABSIExactCardinalityAndJoinOrderCliff(t *testing.T) {
 		{"neq_and_eq", []CBOPredicate{{ColID: 1, Op: CBOPredNEq, Kind: storeio.VCS1KindInt64, Key: storeio.VCS1OrderKeyInt64(8)}, preds[1]}, 100},
 	}
 	for _, tc := range cases {
-		got, ok := EstimateExactCardinality(&tblBSI, &stats, tc.ps, nil, sc)
+		got, ok := tblBSI.EstimateExactCardinality(&stats, tc.ps, nil, sc)
 		if !ok || got.ExactRows != tc.want {
 			t.Fatalf("case %s: got ok=%v rows=%d, want %d", tc.name, ok, got.ExactRows, tc.want)
 		}
 	}
 
 	// Fail closed when a predicate has no binding.
-	if _, ok := EstimateExactCardinality(&tblBSI, &stats, []CBOPredicate{{ColID: 999, Op: CBOPredEq, Key: 1}}, nil, sc); ok {
+	if _, ok := tblBSI.EstimateExactCardinality(&stats, []CBOPredicate{{ColID: 999, Op: CBOPredEq, Key: 1}}, nil, sc); ok {
 		t.Fatal("expected unbound column to return ok=false")
 	}
 
@@ -570,13 +570,13 @@ func TestSOTACBOWarmZeroAllocs(t *testing.T) {
 	sc := NewSOTACBOScratch()
 
 	// Warm up every path.
-	_ = RewriteGroupBy(&fd, 1, gbKeys, sc)
+	_ = fd.RewriteGroupBy(1, gbKeys, sc)
 	if _, err := PushEqPredicateViaVFD1(&vfd, &dictA, 10, 11, sfTarget, nil, true, sc); err != nil {
 		t.Fatal(err)
 	}
 	_ = EliminateRedundantFKJoins(joinIn, JoinTypeInner, proj, &fd, sc)
-	_, _ = EstimateExactCardinality(&tblBM, &stats, preds, nil, sc)
-	_, _ = EstimateExactCardinality(&tblBSI, &stats, preds, nil, sc)
+	_, _ = tblBM.EstimateExactCardinality(&stats, preds, nil, sc)
+	_, _ = tblBSI.EstimateExactCardinality(&stats, preds, nil, sc)
 	_ = OptimizeJoinOrderSOTA(joinIn, []BSITableIndex{tblBM}, nil, JoinTypeInner, nil, 1, gbKeys, &fd, sc)
 
 	if isRaceDetector() {
@@ -587,12 +587,12 @@ func TestSOTACBOWarmZeroAllocs(t *testing.T) {
 		name string
 		fn   func()
 	}{
-		{"RewriteGroupBy", func() { _ = RewriteGroupBy(&fd, 1, gbKeys, sc) }},
+		{"RewriteGroupBy", func() { _ = fd.RewriteGroupBy(1, gbKeys, sc) }},
 		{"PushEqPredicateViaVFD1_predOnly", func() { _, _ = PushEqPredicateViaVFD1(&vfd, &dictA, 10, 11, sfTarget, nil, false, sc) }},
 		{"PushEqPredicateViaVFD1_evalBitmap", func() { _, _ = PushEqPredicateViaVFD1(&vfd, &dictA, 10, 11, sfTarget, nil, true, sc) }},
 		{"EliminateRedundantFKJoins", func() { _ = EliminateRedundantFKJoins(joinIn, JoinTypeInner, proj, &fd, sc) }},
-		{"EstimateExact_Roaring", func() { _, _ = EstimateExactCardinality(&tblBM, &stats, preds, nil, sc) }},
-		{"EstimateExact_BSI1", func() { _, _ = EstimateExactCardinality(&tblBSI, &stats, preds, nil, sc) }},
+		{"EstimateExact_Roaring", func() { _, _ = tblBM.EstimateExactCardinality(&stats, preds, nil, sc) }},
+		{"EstimateExact_BSI1", func() { _, _ = tblBSI.EstimateExactCardinality(&stats, preds, nil, sc) }},
 		{"OptimizeJoinOrderSOTA", func() {
 			_ = OptimizeJoinOrderSOTA(joinIn, []BSITableIndex{tblBM}, nil, JoinTypeInner, nil, 1, gbKeys, &fd, sc)
 		}},
@@ -673,7 +673,7 @@ func BenchmarkCBOCardEstimation_IndependenceVsBSIExact(b *testing.B) {
 		b.ReportAllocs()
 		var est BSICardEstimate
 		for i := 0; i < b.N; i++ {
-			est, _ = EstimateExactCardinality(&tblBM, &stats, preds, nil, sc)
+			est, _ = tblBM.EstimateExactCardinality(&stats, preds, nil, sc)
 		}
 		b.ReportMetric(float64(est.ExactRows)/500.0, "err_x")
 	})
@@ -681,7 +681,7 @@ func BenchmarkCBOCardEstimation_IndependenceVsBSIExact(b *testing.B) {
 		b.ReportAllocs()
 		var est BSICardEstimate
 		for i := 0; i < b.N; i++ {
-			est, _ = EstimateExactCardinality(&tblDense, &stats, preds, nil, sc)
+			est, _ = tblDense.EstimateExactCardinality(&stats, preds, nil, sc)
 		}
 		b.ReportMetric(float64(est.ExactRows)/5000.0, "err_x")
 	})
@@ -689,7 +689,7 @@ func BenchmarkCBOCardEstimation_IndependenceVsBSIExact(b *testing.B) {
 		b.ReportAllocs()
 		var est BSICardEstimate
 		for i := 0; i < b.N; i++ {
-			est, _ = EstimateExactCardinality(&tblBSI, &stats, preds, nil, sc)
+			est, _ = tblBSI.EstimateExactCardinality(&stats, preds, nil, sc)
 		}
 		b.ReportMetric(float64(est.ExactRows)/500.0, "err_x")
 	})

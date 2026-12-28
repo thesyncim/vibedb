@@ -119,7 +119,7 @@ func (j *statementRelationJoin) walkStage(
 	if probeRightSide {
 		if len(stage.keys) == 0 {
 			for rrow := 0; rrow < right.rows; rrow++ {
-				if err := cancellationCheckpoint(cancel, rrow); err != nil {
+				if err := cancel.checkpoint(rrow); err != nil {
 					return pairs, err
 				}
 				found := false
@@ -142,7 +142,7 @@ func (j *statementRelationJoin) walkStage(
 					}
 				}
 			}
-			return pairs, cancellationError(cancel)
+			return pairs, cancel.err()
 		}
 
 		mask := uint64(len(j.buckets) - 1)
@@ -159,7 +159,7 @@ func (j *statementRelationJoin) walkStage(
 			pb := j.pinnedBuild
 			for rrow := 0; rrow < right.rows; rrow++ {
 				if cancel != nil {
-					if err := cancellationCheckpoint(cancel, rrow); err != nil {
+					if err := cancel.checkpoint(rrow); err != nil {
 						return pairs, err
 					}
 				}
@@ -188,14 +188,14 @@ func (j *statementRelationJoin) walkStage(
 					}
 				} else if probePath.singleKeyOK {
 					var err error
-					probeKey, isNull, keyOK, val, err = relationJoinPathInt64Fast(right, rrow, probePath, &j.rightText)
+					probeKey, isNull, keyOK, val, err = right.joinPathInt64Fast(rrow, probePath, &j.rightText)
 					if err != nil {
 						return pairs, err
 					}
 				} else {
 					j.rightText = j.rightText[:0]
 					var err error
-					val, err = relationJoinPathScalar(right, rrow, probePath, &j.rightText)
+					val, err = right.joinPathScalar(rrow, probePath, &j.rightText)
 					if err != nil {
 						return pairs, err
 					}
@@ -282,11 +282,11 @@ func (j *statementRelationJoin) walkStage(
 					}
 				}
 			}
-			return pairs, cancellationError(cancel)
+			return pairs, cancel.err()
 		}
 
 		for rrow := 0; rrow < right.rows; rrow++ {
-			if err := cancellationCheckpoint(cancel, rrow); err != nil {
+			if err := cancel.checkpoint(rrow); err != nil {
 				return pairs, err
 			}
 			found := false
@@ -327,13 +327,13 @@ func (j *statementRelationJoin) walkStage(
 				}
 			}
 		}
-		return pairs, cancellationError(cancel)
+		return pairs, cancel.err()
 	}
 
 	// Probe left against right build side (INNER, LEFT, FULL, CROSS).
 	if len(stage.keys) == 0 {
 		for lrow := 0; lrow < left.rows; lrow++ {
-			if err := cancellationCheckpoint(cancel, lrow); err != nil {
+			if err := cancel.checkpoint(lrow); err != nil {
 				return pairs, err
 			}
 			found := false
@@ -374,7 +374,7 @@ func (j *statementRelationJoin) walkStage(
 		emitUnmatchedLeft := stage.ref.Join == sqlast.JoinLeft || isFull
 		for lrow := 0; lrow < left.rows; lrow++ {
 			if cancel != nil {
-				if err := cancellationCheckpoint(cancel, lrow); err != nil {
+				if err := cancel.checkpoint(lrow); err != nil {
 					return pairs, err
 				}
 			}
@@ -403,14 +403,14 @@ func (j *statementRelationJoin) walkStage(
 				}
 			} else if probePath.singleKeyOK {
 				var err error
-				probeKey, isNull, keyOK, val, err = relationJoinPathInt64Fast(left, lrow, probePath, &j.leftText)
+				probeKey, isNull, keyOK, val, err = left.joinPathInt64Fast(lrow, probePath, &j.leftText)
 				if err != nil {
 					return pairs, err
 				}
 			} else {
 				j.leftText = j.leftText[:0]
 				var err error
-				val, err = relationJoinPathScalar(left, lrow, probePath, &j.leftText)
+				val, err = left.joinPathScalar(lrow, probePath, &j.leftText)
 				if err != nil {
 					return pairs, err
 				}
@@ -508,7 +508,7 @@ func (j *statementRelationJoin) walkStage(
 		isFull := stage.ref.Join == sqlast.JoinFull
 		emitUnmatchedLeft := stage.ref.Join == sqlast.JoinLeft || isFull
 		for lrow := 0; lrow < left.rows; lrow++ {
-			if err := cancellationCheckpoint(cancel, lrow); err != nil {
+			if err := cancel.checkpoint(lrow); err != nil {
 				return pairs, err
 			}
 			found := false
@@ -556,7 +556,7 @@ func (j *statementRelationJoin) walkStage(
 
 	if stage.ref.Join == sqlast.JoinFull {
 		for rrow := 0; rrow < right.rows; rrow++ {
-			if err := cancellationCheckpoint(cancel, rrow); err != nil {
+			if err := cancel.checkpoint(rrow); err != nil {
 				return pairs, err
 			}
 			if j.matched[rrow] == j.epoch {
@@ -567,7 +567,7 @@ func (j *statementRelationJoin) walkStage(
 			}
 		}
 	}
-	return pairs, cancellationError(cancel)
+	return pairs, cancel.err()
 }
 
 func relationJoinPairBytes(base int64, pairs int) int64 {
@@ -669,18 +669,14 @@ func (j *statementRelationJoin) usingValue(
 	var err error
 	if lrow >= 0 {
 		j.leftText = j.leftText[:0]
-		lv, err = relationJoinPathScalar(
-			left, lrow, stage.using[using].left, &j.leftText,
-		)
+		lv, err = left.joinPathScalar(lrow, stage.using[using].left, &j.leftText)
 		if err != nil {
 			return scalar{}, err
 		}
 	}
 	if rrow >= 0 {
 		j.rightText = j.rightText[:0]
-		rv, err = relationJoinPathScalar(
-			right, rrow, stage.using[using].right, &j.rightText,
-		)
+		rv, err = right.joinPathScalar(rrow, stage.using[using].right, &j.rightText)
 		if err != nil {
 			return scalar{}, err
 		}

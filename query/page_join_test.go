@@ -74,7 +74,7 @@ func drainPages(t testing.TB, s *Statement, e *Exec, src PageSource, args []any)
 }
 
 // wholeRows runs the statement once over whole relations.
-func wholeRows(s *Statement, named []NamedSnapshot) (map[string]int, error) {
+func (s *Statement) wholeRows(named []NamedSnapshot) (map[string]int, error) {
 	var e Exec
 	defer e.Release()
 	c, err := s.RunInto(&e, FromNamedSnapshots(named, s.Table()), nil)
@@ -157,7 +157,7 @@ func testPageJoinMatchesWholeRelations(t *testing.T) {
 			}
 			tables := map[string][]string{"a": joinDocs("a", sizes[0], 2, pad), "b": joinDocs("b", sizes[1], 3, pad), "c": joinDocs("c", sizes[2], 1, "")}
 			named := namedDocs(t, tables)
-			want, err := wholeRows(s, named)
+			want, err := s.wholeRows(named)
 			if err != nil {
 				t.Fatal(text, err)
 			}

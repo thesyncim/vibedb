@@ -469,7 +469,7 @@ func TestSetTreeControlAndPeakByteAccountingAreExact(t *testing.T) {
 			executor.frame.intermediate.used, rootCharge)
 	}
 
-	before := setTreeExecutorTestCapacities(&executor)
+	before := executor.testCapacities()
 	options.MaxBytes = wantPeak - 1
 	result, err = executor.Run(plan, program, options)
 	if !errors.Is(err, ErrSetTreeBytes) || result.Rows() != 0 {
@@ -484,7 +484,7 @@ func TestSetTreeControlAndPeakByteAccountingAreExact(t *testing.T) {
 		t.Fatalf("failed peak run retained bytes/root/peak = %d/%d/%d",
 			executor.frame.intermediate.used, executor.rootSlot, executor.PeakBytes())
 	}
-	if after := setTreeExecutorTestCapacities(&executor); after != before {
+	if after := executor.testCapacities(); after != before {
 		t.Fatalf("failed warmed admission changed capacities from %+v to %+v", before, after)
 	}
 
@@ -535,7 +535,7 @@ type setTreeExecutorCapacities struct {
 	binaryColumns, binaryData                    int
 }
 
-func setTreeExecutorTestCapacities(e *SetTreeExecutor) setTreeExecutorCapacities {
+func (e *SetTreeExecutor) testCapacities() setTreeExecutorCapacities {
 	result := setTreeExecutorCapacities{
 		slots: cap(e.slots), free: cap(e.free), nodes: cap(e.nodeSlots),
 		arities: cap(e.arities), depths: cap(e.depths), parents: cap(e.parents),

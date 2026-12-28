@@ -35,7 +35,7 @@ func bytesEqualFoldASCII(b []byte, lit string) bool {
 // `ALL($1)` into Go scalar values suitable for native `In` / `Cmp` lowering.
 // It accepts JSON array strings/bytes (e.g. `[1,2]`, `["a","b"]`), PostgreSQL
 // array text literals (e.g. `{1,2}`, `{"a,b",NULL}`), and typed Go slices.
-func parseArrayParamValues(c *compiler, arg any) (vals []any, hasNull, isNull bool, err error) {
+func (c *compiler) parseArrayParamValues(arg any) (vals []any, hasNull, isNull bool, err error) {
 	switch v := arg.(type) {
 	case nil:
 		return nil, false, true, nil
@@ -43,16 +43,16 @@ func parseArrayParamValues(c *compiler, arg any) (vals []any, hasNull, isNull bo
 		if v == nil {
 			return nil, false, true, nil
 		}
-		return parseArrayTextValues(c, byteview.Bytes(*v))
+		return c.parseArrayTextValues(byteview.Bytes(*v))
 	case string:
-		return parseArrayTextValues(c, byteview.Bytes(v))
+		return c.parseArrayTextValues(byteview.Bytes(v))
 	case []byte:
 		if v == nil {
 			return nil, false, true, nil
 		}
-		return parseArrayTextValues(c, v)
+		return c.parseArrayTextValues(v)
 	case vibejson.RawValue:
-		return parseArrayTextValues(c, v.Src)
+		return c.parseArrayTextValues(v.Src)
 	case []int64:
 		if v == nil {
 			return nil, false, true, nil
@@ -149,7 +149,7 @@ func parseArrayParamValues(c *compiler, arg any) (vals []any, hasNull, isNull bo
 	}
 }
 
-func parseArrayTextValues(c *compiler, raw []byte) (vals []any, hasNull, isNull bool, err error) {
+func (c *compiler) parseArrayTextValues(raw []byte) (vals []any, hasNull, isNull bool, err error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return nil, false, false, fmt.Errorf(
@@ -231,7 +231,7 @@ func parseArrayTextValues(c *compiler, raw []byte) (vals []any, hasNull, isNull 
 		return vals, hasNull, false, nil
 	}
 	if trimmed[0] == '{' && trimmed[len(trimmed)-1] == '}' {
-		return parsePGArrayLiteralValues(c, trimmed)
+		return c.parsePGArrayLiteralValues(trimmed)
 	}
 	return nil, false, false, fmt.Errorf(
 		"%w: ANY/ALL array parameter must start with '[' (JSON array) or '{' (PostgreSQL array)",
@@ -239,7 +239,7 @@ func parseArrayTextValues(c *compiler, raw []byte) (vals []any, hasNull, isNull 
 	)
 }
 
-func parsePGArrayLiteralValues(c *compiler, literal []byte) (vals []any, hasNull, isNull bool, err error) {
+func (c *compiler) parsePGArrayLiteralValues(literal []byte) (vals []any, hasNull, isNull bool, err error) {
 	inner := literal[1 : len(literal)-1]
 	if len(bytes.TrimSpace(inner)) == 0 {
 		return nil, false, false, nil
@@ -346,7 +346,7 @@ func parseArrayParamScalars(
 	c *compiler,
 	arg any,
 ) (out []scalar, hasNull, isNull bool, err error) {
-	vals, hasNull, isNull, err := parseArrayParamValues(c, arg)
+	vals, hasNull, isNull, err := c.parseArrayParamValues(arg)
 	if err != nil || isNull {
 		return dst[:0], hasNull, isNull, err
 	}

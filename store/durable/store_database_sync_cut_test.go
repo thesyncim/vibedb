@@ -23,7 +23,7 @@ func syncCutPair(t testing.TB, indexes ...store.IndexDefinition) (*Database, str
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if log := detachDatabaseTxnLog(db); log != nil {
+		if log := db.detachTxnLog(); log != nil {
 			_ = log.Close()
 		}
 		_ = db.Close()
@@ -72,7 +72,7 @@ func BenchmarkSyncCutTxn(b *testing.B) {
 	db, _, _ := syncCutPair(b)
 	a, _ := db.Table("a")
 	z, _ := db.Table("b")
-	log, err := ensureDatabaseTxnLog(db)
+	log, err := db.ensureTxnLog()
 	if err != nil {
 		b.Fatal(err)
 	}

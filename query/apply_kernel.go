@@ -359,7 +359,7 @@ func (k *ApplyKernel) Run(
 			"query: apply source shape is %dx%d: %w", leftRows, leftColumns, ErrApplySource,
 		)
 	}
-	outputColumns, ok := checkedRecursiveAdd(leftColumns, k.options.rightColumns)
+	outputColumns, ok := checkedSizeAdd(leftColumns, k.options.rightColumns)
 	if !ok || outputColumns <= 0 {
 		return ApplyResult{}, ErrApplySize
 	}
@@ -384,7 +384,7 @@ func (k *ApplyKernel) Run(
 	}()
 
 	for leftRow := 0; leftRow < leftRows; leftRow++ {
-		if err = cancellationError(k.options.cancel); err != nil {
+		if err = k.options.cancel.err(); err != nil {
 			return ApplyResult{}, err
 		}
 		left := ApplyLeftRow{cells: k.leftCells}
@@ -447,7 +447,7 @@ func (k *ApplyKernel) Run(
 			return ApplyResult{}, err
 		}
 	}
-	if err = cancellationError(k.options.cancel); err != nil {
+	if err = k.options.cancel.err(); err != nil {
 		return ApplyResult{}, err
 	}
 	return ApplyResult{view: recursiveView{
@@ -470,11 +470,11 @@ func (k *ApplyKernel) resetRun() {
 }
 
 func (k *ApplyKernel) prepareRunStorage(leftColumns, outputColumns int) error {
-	scratchCells, ok := checkedRecursiveAdd(leftColumns, outputColumns)
+	scratchCells, ok := checkedSizeAdd(leftColumns, outputColumns)
 	if !ok {
 		return ErrApplySize
 	}
-	scratchCells, ok = checkedRecursiveAdd(scratchCells, k.options.parameterColumns)
+	scratchCells, ok = checkedSizeAdd(scratchCells, k.options.parameterColumns)
 	if !ok {
 		return ErrApplySize
 	}
@@ -521,7 +521,7 @@ func applyCellScratch(cells []Cell, need int) ([]Cell, error) {
 
 func (k *ApplyKernel) loadLeft(source ApplySource, row int) error {
 	for column := range k.leftCells {
-		if err := cancellationCheckpoint(k.options.cancel, column); err != nil {
+		if err := k.options.cancel.checkpoint(column); err != nil {
 			return err
 		}
 		cell := source.Cell(row, column)
@@ -533,13 +533,13 @@ func (k *ApplyKernel) loadLeft(source ApplySource, row int) error {
 		return err
 	}
 	k.leftPayload = payload
-	return cancellationError(k.options.cancel)
+	return k.options.cancel.err()
 }
 
 func (k *ApplyKernel) ownKey(parameters ApplyParameters) error {
 	k.key.reset()
 	if k.options.parameterColumns == 0 {
-		return cancellationError(k.options.cancel)
+		return k.options.cancel.err()
 	}
 	payload, err := measureRecursiveRow(parameters.cells, k.options.cancel)
 	if err != nil {
@@ -596,15 +596,15 @@ func (k *ApplyKernel) appendRight(row []Cell) error {
 	if k.pendingBytes == math.MaxInt64 {
 		return ErrApplySize
 	}
-	return cancellationError(k.options.cancel)
+	return k.options.cancel.err()
 }
 
 func (k *ApplyKernel) admitOutput(rowBytes int64) error {
-	rows, ok := checkedRecursiveAdd(k.result.rows, k.pendingRows)
+	rows, ok := checkedSizeAdd(k.result.rows, k.pendingRows)
 	if !ok {
 		return ErrApplySize
 	}
-	rows, ok = checkedRecursiveAdd(rows, 1)
+	rows, ok = checkedSizeAdd(rows, 1)
 	if !ok {
 		return ErrApplySize
 	}
@@ -639,7 +639,7 @@ func (k *ApplyKernel) publishRight(
 ) error {
 	if rows == 0 {
 		if k.options.kind == ApplyCross {
-			return cancellationError(k.options.cancel)
+			return k.options.cancel.err()
 		}
 		// The right callback cannot reserve a row it did not emit. Null
 		// extension therefore always performs its own output admission.
@@ -650,14 +650,14 @@ func (k *ApplyKernel) publishRight(
 	}
 	leftColumns := len(k.leftCells)
 	for offset := 0; offset < rows; offset++ {
-		if err := cancellationCheckpoint(k.options.cancel, offset); err != nil {
+		if err := k.options.cancel.checkpoint(offset); err != nil {
 			return err
 		}
 		rightRow := start + offset
 		for column := 0; column < k.options.rightColumns; column++ {
 			k.outputCells[leftColumns+column] = relation.cell(rightRow, column)
 		}
-		payload := saturatedBytes(k.leftPayload, applySpoolRowPayload(relation, rightRow))
+		payload := saturatedBytes(k.leftPayload, relation.rowPayload(rightRow))
 		rowBytes := recursiveRowRetainedBytes(k.result.columns, payload)
 		if payload == math.MaxInt64 || rowBytes == math.MaxInt64 {
 			return ErrApplySize
@@ -677,7 +677,7 @@ func (k *ApplyKernel) publishRight(
 		k.pendingRows = 0
 		k.pendingBytes = 0
 	}
-	return cancellationError(k.options.cancel)
+	return k.options.cancel.err()
 }
 
 func (k *ApplyKernel) publishNullExtended(reserved bool) error {
@@ -703,10 +703,10 @@ func (k *ApplyKernel) publishNullExtended(reserved bool) error {
 		k.pendingRows = 0
 		k.pendingBytes = 0
 	}
-	return cancellationError(k.options.cancel)
+	return k.options.cancel.err()
 }
 
-func applySpoolRowPayload(spool *recursiveSpool, row int) int64 {
+func (spool *recursiveSpool) rowPayload(row int) int64 {
 	if spool == nil || row < 0 || row >= spool.rows {
 		return math.MaxInt64
 	}
@@ -808,7 +808,7 @@ func (b *ApplyParameterBinder) Append(cell Cell) error {
 	if b.err != nil {
 		return b.err
 	}
-	if err := cancellationError(b.kernel.options.cancel); err != nil {
+	if err := b.kernel.options.cancel.err(); err != nil {
 		b.err = err
 		return err
 	}
@@ -829,7 +829,7 @@ func (b *ApplyParameterBinder) Checkpoint() error {
 		return ErrApplyBinderInactive
 	}
 	if b.err == nil {
-		b.err = cancellationError(b.kernel.options.cancel)
+		b.err = b.kernel.options.cancel.err()
 	}
 	return b.err
 }
@@ -889,7 +889,7 @@ func (a *ApplyRightAppender) Checkpoint() error {
 		return ErrApplyAppenderInactive
 	}
 	if a.err == nil {
-		a.err = cancellationError(a.kernel.options.cancel)
+		a.err = a.kernel.options.cancel.err()
 	}
 	return a.err
 }

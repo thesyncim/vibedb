@@ -109,10 +109,10 @@ func (c *JournalCursor) reset(d *database, jobs *dbjob.FileStore, resume *Journa
 		return e
 	}
 	*c = JournalCursor{db: d, epoch: d.layoutEpoch.Load(), revision: rev, pending: -1, marker: d.txnLog.ImageMarkerPosition()}
-	c.members = make([]journalMember, 0, len(d.tables))
-	c.order = make([]*durable.Table, 0, len(d.tables))
-	images := make([]journalImage, len(d.tables))
-	for name, t := range d.tables {
+	c.members = make([]journalMember, 0, d.tables.len())
+	c.order = make([]*durable.Table, 0, d.tables.len())
+	images := make([]journalImage, d.tables.len())
+	for name, t := range d.tables.all {
 		if t.collection == nil {
 			continue
 		}
@@ -254,7 +254,7 @@ func (c *JournalCursor) checkLocked() error {
 		return storeio.ErrJournalGap
 	}
 	n := 0
-	for _, t := range d.tables {
+	for _, t := range d.tables.all {
 		if t.collection != nil {
 			n++
 		}

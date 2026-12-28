@@ -67,7 +67,7 @@ const (
 // that a join computed, without defaults, triggers, generated columns, checks
 // or shards, changes the columns that it names and nothing else.
 func (u *updateRows) planUpdate() updatePlan {
-	if u.joined == nil || u.triggers || hasGeneratedColumns(u.meta) ||
+	if u.joined == nil || u.triggers || u.meta.hasGeneratedColumns() ||
 		len(u.meta.Checks)+len(u.meta.Triggers) != 0 || u.conn.clusterBinding(u.statement.Table()) != nil {
 		return updateInOrder
 	}
@@ -253,7 +253,7 @@ func (u *updateRows) UpdateRow(_ context.Context, row int, key, old []byte) ([]b
 			}
 			evaluated = &u.evaluated
 		}
-		document, err = applyColumnAssignmentsInto(&u.set, old, nil, assignments, u.args, evaluated, maxBytes, u.meta, u.env)
+		document, err = u.set.applyAssignments(old, nil, assignments, u.args, evaluated, maxBytes, u.meta, u.env)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -271,7 +271,7 @@ func (u *updateRows) UpdateRow(_ context.Context, row int, key, old []byte) ([]b
 	if err := validateDocument(u.schema, document, maxBytes, u.tape); err != nil {
 		return nil, nil, err
 	}
-	if err := validateRowChecks(u.meta, document, !u.triggers, u.env); err != nil {
+	if err := u.meta.validateRowChecks(document, !u.triggers, u.env); err != nil {
 		return nil, nil, err
 	}
 	if err := u.conn.routeUpdate(u.statement, u.args, document); err != nil {

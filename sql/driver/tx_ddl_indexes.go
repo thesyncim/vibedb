@@ -13,14 +13,14 @@ import (
 )
 
 // validateVisibleRowsUnique checks that no two visible rows share a non-null tuple of idx.
-func validateVisibleRowsUnique(state *txTable, idx indexMeta) error {
+func (state *txTable) validateVisibleRowsUnique(idx indexMeta) error {
 	compiled, err := compileUniqueIndexes([]indexMeta{idx})
 	if err != nil {
 		return err
 	}
 	var seenTuples bytemap.Set
 	var tupleBuf []byte
-	return visitVisibleTxRows(state, func(_ string, doc []byte) error {
+	return state.visitVisibleRows(func(_ string, doc []byte) error {
 		var found bool
 		var kErr error
 		tupleBuf, found, kErr = appendUniqueTupleKey(tupleBuf[:0], doc, compiled[0])
@@ -54,7 +54,7 @@ func (t *tx) stageCreateIndex(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	if _, isView := t.views[definition.Table]; isView {
+	if _, isView := t.views.find(definition.Table); isView {
 		return nil, wrongViewTableTarget(statement.Tree(), t.views)
 	}
 	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
@@ -89,7 +89,7 @@ func (t *tx) stageCreateIndex(
 	}
 	t.recordBaseTableLocked(definition.Table)
 
-	nextTable := cloneShadowTable(state.incarnation)
+	nextTable := state.incarnation.cloneShadow()
 	newIdx := indexMeta{
 		Name:   definition.Definition.Name,
 		Paths:  append([]string(nil), definition.Definition.Paths...),
@@ -97,18 +97,18 @@ func (t *tx) stageCreateIndex(
 		Method: indexDefinitionMethod(definition),
 	}
 	nextTable.meta.Indexes = append(nextTable.meta.Indexes, newIdx)
-	if err := durable.ValidateOptions(durableOptions(nextTable)); err != nil {
+	if err := durable.ValidateOptions(nextTable.durableOptions()); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE INDEX %q cannot be represented durably: %w", definition.Definition.Name, err)
 	}
 
 	// If UNIQUE, validate uniqueness across all currently visible rows in tx.
 	if definition.Unique {
-		if err := validateVisibleRowsUnique(state, newIdx); err != nil {
+		if err := state.validateVisibleRowsUnique(newIdx); err != nil {
 			return nil, err
 		}
 	}
 
-	nextLimits, err := tableMutationLimits(nextTable)
+	nextLimits, err := nextTable.mutationLimits()
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +195,7 @@ func (t *tx) stageDropIndex(
 		return nil, sqldriver.ErrBadConn
 	}
 	if drop.HasTable {
-		if _, isView := t.views[drop.Table]; isView {
+		if _, isView := t.views.find(drop.Table); isView {
 			return nil, wrongViewTableTarget(statement.Tree(), t.views)
 		}
 		if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
@@ -220,7 +220,7 @@ func (t *tx) stageDropIndex(
 		remaining = append(remaining, idx)
 	}
 	if dropped.Unique && dropped.Method == "" {
-		prospective := cloneTableMeta(tbl.meta)
+		prospective := tbl.meta.clone()
 		prospective.Indexes = remaining
 		var depErr error
 		t.forEachEffectiveTableLocked(func(otherName string, otherTbl *table) bool {
@@ -229,7 +229,7 @@ func (t *tx) stageDropIndex(
 			}
 			for _, fk := range otherTbl.meta.ForeignKeys {
 				if fk.RefTable == tableName {
-					if _, _, _, stillBacked := matchUniqueBacking(prospective, fk.RefColumns); !stillBacked {
+					if _, _, _, stillBacked := prospective.matchUniqueBacking(fk.RefColumns); !stillBacked {
 						depErr = fmt.Errorf(
 							"%w: cannot drop index %q on table %q because foreign key constraint %q on table %q depends on it",
 							ErrDependentObjects, drop.Name, tableName, fk.Name, otherName,
@@ -245,7 +245,7 @@ func (t *tx) stageDropIndex(
 		}
 	}
 
-	for gName, gMeta := range t.effectivePropertyGraphsLocked() {
+	for gName, gMeta := range t.effectivePropertyGraphsLocked().all {
 		if gMeta != nil && gMeta.Edges == tableName {
 			hasOther := false
 			for _, idx := range remaining {
@@ -268,9 +268,9 @@ func (t *tx) stageDropIndex(
 	}
 	t.recordBaseTableLocked(tableName)
 
-	nextTable := cloneShadowTable(state.incarnation)
+	nextTable := state.incarnation.cloneShadow()
 	nextTable.meta.Indexes = remaining
-	nextLimits, err := tableMutationLimits(nextTable)
+	nextLimits, err := nextTable.mutationLimits()
 	if err != nil {
 		return nil, err
 	}

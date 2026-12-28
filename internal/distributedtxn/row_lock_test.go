@@ -207,7 +207,7 @@ func TestInteractiveRowLockWaiters(t *testing.T) {
 				[]WriteIntent{{Op: WriteOpPut, Key: key, Value: []byte("new")}})
 		}()
 		synctest.Wait()
-		table := store.getLockTable(store.getGroup(1))
+		table := store.getGroup(1).locks.Load()
 		if !slices.Equal(table.waitingOn[3], []uint64{2}) || !slices.Equal(table.waitingOn[4], []uint64{1, 2}) {
 			t.Fatalf("unexpected blockers %v", table.waitingOn)
 		}

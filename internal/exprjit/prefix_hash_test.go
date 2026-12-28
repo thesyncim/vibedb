@@ -209,7 +209,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		checks++
 
 		// ARM64 scalar + noNull emu
-		aWords, _, err := EmitARM64(vp)
+		aWords, _, err := vp.EmitARM64()
 		if err != nil {
 			t.Fatalf("trial %d EmitARM64: %v", trial, err)
 		}
@@ -226,7 +226,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		checks++
 
 		if nullRate == 0 {
-			aNNWords, _, err := EmitARM64NoNull(vp)
+			aNNWords, _, err := vp.EmitARM64NoNull()
 			if err != nil {
 				t.Fatalf("trial %d EmitARM64NoNull: %v", trial, err)
 			}
@@ -244,7 +244,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		}
 
 		// AMD64 scalar + noNull emu
-		xCode, err := EmitAMD64(vp)
+		xCode, err := vp.EmitAMD64()
 		if err != nil {
 			t.Fatalf("trial %d EmitAMD64: %v", trial, err)
 		}
@@ -261,7 +261,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		checks++
 
 		if nullRate == 0 {
-			xNNCode, err := EmitAMD64NoNull(vp)
+			xNNCode, err := vp.EmitAMD64NoNull()
 			if err != nil {
 				t.Fatalf("trial %d EmitAMD64NoNull: %v", trial, err)
 			}
@@ -279,7 +279,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		}
 
 		// RV64IM scalar + noNull emu
-		rWords, _, err := EmitRISCV64(vp)
+		rWords, _, err := vp.EmitRISCV64()
 		if err != nil {
 			t.Fatalf("trial %d EmitRISCV64: %v", trial, err)
 		}
@@ -296,7 +296,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		checks++
 
 		if nullRate == 0 {
-			if rNNWords, _, rerr := EmitRISCV64NoNull(vp); rerr == nil {
+			if rNNWords, _, rerr := vp.EmitRISCV64NoNull(); rerr == nil {
 				rnIn := makeIn()
 				var rnRes EvalResult
 				rnMem := newEmuMem(&p, &rnIn, &rnRes)
@@ -314,7 +314,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		// Fast pure-Go fallback check (runs 4x-unrolled path for NOT-NULL SinkCount/SinkSumI64).
 		fbIn := makeIn()
 		var fbRes EvalResult
-		if !evalFallbackFastNoNull(&p, &fbIn, &fbRes) {
+		if !p.evalFallbackFastNoNull(&fbIn, &fbRes) {
 			if err := EvalInterpreted(&p, &fbIn, &fbRes); err != nil {
 				t.Fatalf("trial %d fallback interp: %v", trial, err)
 			}
@@ -435,7 +435,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		}
 
 		// ARM64 general emu
-		aWords, _, _, err := EmitARM64Hash(vp)
+		aWords, _, _, err := vp.EmitARM64Hash()
 		if err != nil {
 			t.Fatalf("hash trial %d EmitARM64Hash: %v", trial, err)
 		}
@@ -450,7 +450,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		checks++
 
 		// AMD64 hash emu
-		xCode, err := EmitAMD64Hash(vp)
+		xCode, err := vp.EmitAMD64Hash()
 		if err != nil {
 			t.Fatalf("hash trial %d EmitAMD64Hash: %v", trial, err)
 		}
@@ -465,7 +465,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		checks++
 
 		// RV64IM hash emu
-		rWords, _, err := EmitRISCV64Hash(vp)
+		rWords, _, err := vp.EmitRISCV64Hash()
 		if err != nil {
 			t.Fatalf("hash trial %d EmitRISCV64Hash: %v", trial, err)
 		}
@@ -482,7 +482,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		// Fallback check (SinkHashGroupSum uses pure-Go interpreter path directly).
 		fbIn, fbK, fbS, fbC := makeIn()
 		var fbRes EvalResult
-		if evalFallbackFastNoNull(&p, &fbIn, &fbRes) {
+		if p.evalFallbackFastNoNull(&fbIn, &fbRes) {
 			t.Fatalf("hash trial %d fallback fast unexpectedly accepted SinkHashGroupSum", trial)
 		}
 		if err := EvalInterpreted(&p, &fbIn, &fbRes); err != nil {

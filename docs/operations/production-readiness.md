@@ -2,18 +2,11 @@
 
 [Documentation](../README.md) / [Operations](README.md) / Deployment readiness
 
-Use this page as the checklist before a cluster carries data you cannot
-lose. Each row of the table names the test evidence that exists and the
-rehearsal that is still yours to run.
+Complete this checklist before putting data you cannot afford to lose on a cluster. The maturity table below links each operational workflow to the test evidence checked into this repository and the live rehearsal you still need to perform in your own environment.
 
-Write down the maximum data loss, longest acceptable outage and failures
-your service must survive. Then rehearse each failure while clients are
-writing. VibeDB has no production support window.
+Before running drills, document your recovery point objective (maximum acceptable data loss), recovery time objective (longest acceptable outage), and required fault tolerance, then rehearse each failure mode under active client writes. VibeDB carries no production support window.
 
-For each rehearsal, record the build, topology, workload, last acknowledged
-write and time to the first successful read and write after recovery.
-Compare the recovered data with the client record. A green readiness
-probe alone cannot prove the application recovered.
+During each rehearsal, record the build revision, cluster topology, workload profile, last acknowledged write, and elapsed time to the first successful read and write after recovery. Reconcile the recovered dataset against the client's record, because a passing readiness probe does not establish that application data is intact.
 
 ## Workflow maturity
 
@@ -29,61 +22,35 @@ probe alone cannot prove the application recovered.
 | Change schema or binaries | Gateway and operator tests | Rehearse [DDL](../api/pgwire.md#cluster-schema-changes) and [upgrades](upgrades.md) separately |
 | Deploy on Kubernetes | `ci.yml` Kind job | Check [placement and persistent storage](kubernetes.md) |
 
-See [CI scope](../qualification/README.md) and the [distributed test ledger](../distributed-feature-state.md)
-for test conditions. A workflow name alone says nothing about its latest run.
+See [CI scope](../qualification/README.md) and the [distributed test ledger](../distributed-feature-state.md) for the exact conditions of each suite; a workflow name alone does not reflect its latest run status.
 
 ## Physical node topology
 
-A physical node runs `vibedb-shard serve-node` with a frontend, local
-replicas and shared persistence. Each group needs two of its three voters.
-Distribute replicas across hosts so losing one host leaves a majority.
-Count groups and traffic per node when [sizing capacity](capacity-planning.md).
+Each physical node runs `vibedb-shard serve-node`, combining a frontend, local replicas, and shared persistence in one process. Because every RF3 group requires two of its three voters to commit, distribute replicas across independent hosts so that losing any single host preserves a majority. Account for both group count and per-node traffic when [sizing capacity](capacity-planning.md).
 
 ### Isolate traffic
 
-Separate Raft, native, snapshot, replica-control, gateway-control and
-client endpoints. Use the [protocol map](../reference/protocols.md) to
-choose listeners. Keep trusted SQL on loopback. Configure TLS and SCRAM
-for remote SQL and test the actual application roles.
+Separate the Raft, native, snapshot, replica-control, gateway-control, and client listeners using the [protocol map](../reference/protocols.md). Keep trusted unauthenticated SQL on loopback, enable TLS and SCRAM for remote SQL connections, and verify permissions with the actual application roles.
 
 ### Plan controller failover
 
-Controller failover is opt-in. Set `-controller-lease-dir` to a directory
-shared by every frontend to enable the active-standby lease. The default
-is empty. The development launcher leaves it unset. The lease lasts
-`-controller-lease-ttl`, 10 seconds by default, so allow at least that
-long for a standby to take over. `vibedb_controller_lease_leader` is `1`
-on the frontend that holds it.
+Active-standby controller failover is opt-in and disabled by default (including under the development launcher). To enable it, pass a directory shared by every frontend via `-controller-lease-dir`. The lease duration defaults to 10 seconds (`-controller-lease-ttl`), so standbys can take at least that long to assume leadership; `vibedb_controller_lease_leader` reports `1` on the frontend holding the lease.
 
-The standby compares its wall clock with the recorded expiry before
-taking over. Compare-and-swap protects ownership changes. Rehearse clock
-skew and loss of the shared directory. Tests in `internal/controllerlease`
-and `internal/gatewayruntime` exercise the lease in process. They do
-not demonstrate failover between independent processes.
+Before taking over, a standby compares its wall clock against the recorded lease expiry, with compare-and-swap guarding ownership transitions. Rehearse both clock skew and loss of the shared lease directory, as the existing tests in `internal/controllerlease` and `internal/gatewayruntime` exercise the lease in process rather than across independent processes.
 
 ### Test credentials and monitoring
 
-Use [the CLI](../reference/cli.md#pki-policy-and-version) with an existing
-CA to provision operators and nodes, rotate certificates and inspect,
-grant or revoke policy. Apply a `rotate-cert --reuse-key` renewal to
-a running process with `SIGHUP`.
+Use [the CLI](../reference/cli.md#pki-policy-and-version) with an existing CA to provision operator and node identities, rotate certificates, and inspect, grant, or revoke authorization policies. Renewals created with `rotate-cert --reuse-key` can be loaded into a running process with `SIGHUP`.
 
-Follow the [monitoring guide](observability.md) to test probes, Prometheus,
-SQL activity and statement statistics, slow-query logs, tracing and
-`vibedb cluster doctor` before the first incident.
+Before the first incident, follow the [monitoring guide](observability.md) to verify health probes, Prometheus scrapes, SQL activity and statement statistics, slow-query logging, distributed tracing, and `vibedb cluster doctor`.
 
 ## Operator responsibilities
 
-1. Supervise each process independently. The development launcher stops
-   every child if one exits.
-2. Protect CA material, WAL and acknowledgement keys. Test certificate
-   rotation while clients are connected.
-3. Save a verified backup off-host. Time a full restore and compare
-   application records before switching traffic.
-4. Monitor disk space, memory pressure, rejected requests and file
-   descriptors against the [configured limits](../reference/limits.md).
-5. Keep the previous binaries and a compatible backup until the new build
-   passes the same checks.
+1. Supervise each `serve-node` process independently; the development launcher terminates every child process when one exits.
+2. Protect CA keys, WAL keys, and acknowledgement keys, and rehearse certificate rotation while clients remain connected.
+3. Store a verified backup off-host, time a full restore, and validate application invariants before redirecting client traffic.
+4. Monitor disk space, memory pressure, admission rejections, and file descriptors against the [configured limits](../reference/limits.md).
+5. Retain the previous binaries and a compatible backup until the replacement build passes the same verification checks.
 
 ## Source map
 

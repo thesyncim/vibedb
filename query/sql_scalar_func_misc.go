@@ -405,7 +405,7 @@ func (r *statementScalar) evalMiscFunc(
 			for _, n := range lengths {
 				size += 4 + intDigits64(n) // [1:n]
 			}
-			if err := reserveScalarArena(intermediate, intermediateCharge, arena, int64(size), "scalar array_dims workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(intermediateCharge, arena, int64(size), "scalar array_dims workspace"); err != nil {
 				return statementScalarValue{}, err
 			}
 			start := len(*arena)
@@ -454,7 +454,7 @@ func (r *statementScalar) evalMiscFunc(
 				if wrote {
 					add = saturatedBytes(add, int64(len(delim)))
 				}
-				if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
+				if err := intermediate.reserveScalarArena(intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
 					return err
 				}
 				if wrote {
@@ -469,7 +469,7 @@ func (r *statementScalar) evalMiscFunc(
 			if wrote {
 				add = saturatedBytes(add, int64(len(delim)))
 			}
-			if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(intermediateCharge, arena, add, "scalar array_to_string workspace"); err != nil {
 				return err
 			}
 			if wrote {
@@ -514,7 +514,7 @@ func (r *statementScalar) evalMiscFunc(
 				return statementScalarValue{}, err
 			}
 		}
-		if err := reserveScalarArena(intermediate, intermediateCharge, arena, 2, "scalar string_to_array workspace"); err != nil {
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, 2, "scalar string_to_array workspace"); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
@@ -522,7 +522,7 @@ func (r *statementScalar) evalMiscFunc(
 		// Empty input has no fields. A trailing delimiter adds an empty field.
 		rem := s
 		for iter, more := 0, s != ""; more; iter++ {
-			if err := cancellationCheckpoint(cancel, iter); err != nil {
+			if err := cancel.checkpoint(iter); err != nil {
 				return statementScalarValue{}, err
 			}
 			var part string
@@ -544,7 +544,7 @@ func (r *statementScalar) evalMiscFunc(
 			if iter != 0 {
 				add = saturatedBytes(add, 1)
 			}
-			if err := reserveScalarArena(intermediate, intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(intermediateCharge, arena, add, "scalar string_to_array workspace"); err != nil {
 				return statementScalarValue{}, err
 			}
 			if iter != 0 {

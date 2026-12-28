@@ -344,7 +344,7 @@ func TestColumnBatchZeroAllocsSteadyState(t *testing.T) {
 				if err != nil {
 					t.Fatalf("warmup: %v", err)
 				}
-				if countCursorRows(&cur) != 1 {
+				if cur.countRows() != 1 {
 					t.Fatal("expected 1 row")
 				}
 			}
@@ -354,7 +354,7 @@ func TestColumnBatchZeroAllocsSteadyState(t *testing.T) {
 				if err != nil {
 					panic(err)
 				}
-				if countCursorRows(&cur) != 1 {
+				if cur.countRows() != 1 {
 					panic("unexpected row count")
 				}
 			})

@@ -95,10 +95,10 @@ func (m *storeIndexBulkMap) add(hash uint64, chunk uint32, mask uint64) {
 	}
 }
 
-// storeIndexApplyBulkMap merges all grouped backfill postings into root while
+// applyTo merges all grouped backfill postings into root while
 // cloning each touched HAMT node at most once per batch. Untouched subtrees
 // remain shared with older snapshots.
-func storeIndexApplyBulkMap(root *storeIndexPostingNode, m *storeIndexBulkMap) *storeIndexPostingNode {
+func (m *storeIndexBulkMap) applyTo(root *storeIndexPostingNode) *storeIndexPostingNode {
 	if len(m.groups) == 0 {
 		return root
 	}
@@ -108,11 +108,10 @@ func storeIndexApplyBulkMap(root *storeIndexPostingNode, m *storeIndexBulkMap) *
 	})
 	var stack [MaxChunkDocuments]storeIndexChunkMask
 	scratch := stack[:0]
-	return storeIndexPostingMergeBulk(root, m.groups, m.nodes, 0, &scratch)
+	return root.mergeBulk(m.groups, m.nodes, 0, &scratch)
 }
 
-func storeIndexBulkLeaf(
-	g storeIndexBulkGroup,
+func (g storeIndexBulkGroup) postingLeaf(
 	nodes []storeIndexBulkNode,
 	existing *storeIndexPostingLeaf,
 	scratch *[]storeIndexChunkMask,
@@ -139,13 +138,12 @@ func storeIndexBulkLeaf(
 	}
 	*scratch = s
 	if existing != nil {
-		return &storeIndexPostingLeaf{hash: g.hash, masks: storeIndexMergeBulkMasks(existing.masks, s)}
+		return &storeIndexPostingLeaf{hash: g.hash, masks: existing.masks.mergeBulk(s)}
 	}
 	return &storeIndexPostingLeaf{hash: g.hash, masks: storeIndexMasksFromSorted(s)}
 }
 
-func storeIndexPostingMergeBulk(
-	root *storeIndexPostingNode,
+func (root *storeIndexPostingNode) mergeBulk(
 	groups []storeIndexBulkGroup,
 	nodes []storeIndexBulkNode,
 	shift uint,
@@ -158,12 +156,11 @@ func storeIndexPostingMergeBulk(
 	if root != nil {
 		*out = *root
 	}
-	storeIndexPostingMergeBulkInto(out, groups, nodes, shift, scratch)
+	out.mergeBulkInto(groups, nodes, shift, scratch)
 	return out
 }
 
-func storeIndexPostingMergeBulkInto(
-	out *storeIndexPostingNode,
+func (out *storeIndexPostingNode) mergeBulkInto(
 	groups []storeIndexBulkGroup,
 	nodes []storeIndexBulkNode,
 	shift uint,
@@ -180,24 +177,22 @@ func storeIndexPostingMergeBulkInto(
 		if last-first == 1 {
 			g := groups[first]
 			if slot.child != nil {
-				slot.child = storeIndexPostingMergeBulk(slot.child, groups[first:last], nodes, nextShift, scratch)
+				slot.child = slot.child.mergeBulk(groups[first:last], nodes, nextShift, scratch)
 			} else if slot.leaf == nil {
-				slot.leaf = storeIndexBulkLeaf(g, nodes, nil, scratch)
+				slot.leaf = g.postingLeaf(nodes, nil, scratch)
 			} else if slot.leaf.hash == g.hash {
-				slot.leaf = storeIndexBulkLeaf(g, nodes, slot.leaf, scratch)
+				slot.leaf = g.postingLeaf(nodes, slot.leaf, scratch)
 			} else {
-				slot.child = storeIndexPostingSplit(nextShift, slot.leaf, storeIndexBulkLeaf(g, nodes, nil, scratch))
+				slot.child = storeIndexPostingSplit(nextShift, slot.leaf, g.postingLeaf(nodes, nil, scratch))
 				slot.leaf = nil
 			}
-		} else if slot.child != nil {
-			slot.child = storeIndexPostingMergeBulk(slot.child, groups[first:last], nodes, nextShift, scratch)
-		} else if slot.leaf == nil {
-			slot.child = storeIndexPostingMergeBulk(nil, groups[first:last], nodes, nextShift, scratch)
+		} else if slot.child != nil || slot.leaf == nil {
+			slot.child = slot.child.mergeBulk(groups[first:last], nodes, nextShift, scratch)
 		} else {
 			existing := slot.leaf
 			seed := new(storeIndexPostingNode)
 			seed.slots[(existing.hash>>nextShift)&storeIndexTrieMask].leaf = existing
-			storeIndexPostingMergeBulkInto(seed, groups[first:last], nodes, nextShift, scratch)
+			seed.mergeBulkInto(groups[first:last], nodes, nextShift, scratch)
 			slot.child = seed
 			slot.leaf = nil
 		}
@@ -206,12 +201,12 @@ func storeIndexPostingMergeBulkInto(
 	}
 }
 
-// storeIndexMergeBulkMasks merges an ordered backfill suffix into one current
+// mergeBulk merges an ordered backfill suffix into one current
 // posting directly in the persistent radix tree without allocating an
 // intermediate merged slice. Untouched subtrees of current are shared directly
 // by pointer; touched nodes are path-copied.
 // Provenance: ALGO-ROARING-001.
-func storeIndexMergeBulkMasks(current storeIndexMasks, changes []storeIndexChunkMask) storeIndexMasks {
+func (current storeIndexMasks) mergeBulk(changes []storeIndexChunkMask) storeIndexMasks {
 	if len(changes) == 0 {
 		return current
 	}

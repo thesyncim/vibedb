@@ -209,7 +209,7 @@ func TestWindowKernelNullTreatmentFrameValuesFromFirstAndLast(t *testing.T) {
 		},
 	}
 	result := runWindowTest(t, &input, &plan)
-	for row, got := range setTestRows(result) {
+	for row, got := range result.testRows() {
 		want := []string{setTestMissing, `"b"`, `"e"`, `"b"`, `"d"`, `null`, `"b"`}
 		if !slices.Equal(got, want) {
 			t.Fatalf("row %d = %v, want %v", row, got, want)
@@ -269,7 +269,7 @@ func TestWindowKernelIgnoreNullsComposesWithExclusionAndSortedPositions(t *testi
 				nullTreatment: windowIgnoreNulls, fromLast: true},
 		},
 	}
-	got := setTestRows(runWindowTest(t, &input, &plan))
+	got := runWindowTest(t, &input, &plan).testRows()
 	want := referenceWindowIntegerRows(t, &input, &plan)
 	if !equalSetTestRows(got, want) {
 		t.Fatalf("got=%v\nwant=%v", got, want)
@@ -310,7 +310,7 @@ func TestWindowKernelAggregateFilterAndDistinctExactSemantics(t *testing.T) {
 		},
 	}
 	result := runWindowTest(t, &input, &plan)
-	for row, got := range setTestRows(result) {
+	for row, got := range result.testRows() {
 		want := []string{`6`, `5`, `3`, `10.00`, `6.00`, `2.0000000000000000`, `1`, `3.0`}
 		if !slices.Equal(got, want) {
 			t.Fatalf("row %d = %v, want %v", row, got, want)
@@ -354,7 +354,7 @@ func TestWindowKernelDistinctFilterSlidingExclusionDifferential(t *testing.T) {
 				distinct: true},
 		},
 	}
-	got := setTestRows(runWindowTest(t, &input, &plan))
+	got := runWindowTest(t, &input, &plan).testRows()
 	want := referenceWindowIntegerRows(t, &input, &plan)
 	if !equalSetTestRows(got, want) {
 		t.Fatalf("got=%v\nwant=%v", got, want)
@@ -1014,15 +1014,15 @@ func TestWindowKernelAliasRejectionPreservesInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	frame.intermediate.release(charge)
-	want := setTestRows(&executor.result)
-	wantCaps := windowExecutorCapacities(&executor)
+	want := executor.result.testRows()
+	wantCaps := executor.testCapacities()
 	if _, err := executor.execute(&executor.result, &plan, &frame, nil); !errors.Is(err, errWindowAlias) {
 		t.Fatalf("alias error = %v", err)
 	}
-	if got := setTestRows(&executor.result); !equalSetTestRows(got, want) {
+	if got := executor.result.testRows(); !equalSetTestRows(got, want) {
 		t.Fatalf("alias rejection mutated input: got %v, want %v", got, want)
 	}
-	if got := windowExecutorCapacities(&executor); got != wantCaps {
+	if got := executor.testCapacities(); got != wantCaps {
 		t.Fatalf("alias rejection changed high-water: got %+v, want %+v", got, wantCaps)
 	}
 }
@@ -1056,12 +1056,12 @@ func TestWindowKernelBudgetAdmissionPrecedesGrowth(t *testing.T) {
 			{kind: windowCount, column: -1, frame: rangeFrame},
 		},
 	}
-	shape, err := measureWindowExecution(&input, &plan, nil)
+	shape, err := input.measureWindowExecution(&plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var executor windowExecutor
-	before := windowExecutorCapacities(&executor)
+	before := executor.testCapacities()
 	var frame statementFrame
 	if err := frame.begin(ExecOptions{IntermediateBytes: shape.workCharge - 1}); err != nil {
 		t.Fatal(err)
@@ -1069,7 +1069,7 @@ func TestWindowKernelBudgetAdmissionPrecedesGrowth(t *testing.T) {
 	if _, err := executor.execute(&input, &plan, &frame, nil); !errors.Is(err, ErrIntermediateBudget) {
 		t.Fatalf("workspace budget error = %v, want %v", err, ErrIntermediateBudget)
 	}
-	if got := windowExecutorCapacities(&executor); got != before {
+	if got := executor.testCapacities(); got != before {
 		t.Fatalf("failed workspace admission grew %+v to %+v", before, got)
 	}
 	if frame.intermediate.used != 0 || executor.result.rows != 0 {
@@ -1104,7 +1104,7 @@ func TestWindowKernelSinglePassPayloadBudgetExact(t *testing.T) {
 			}},
 		},
 	}
-	shape, err := measureWindowExecution(&input, &plan, nil)
+	shape, err := input.measureWindowExecution(&plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1196,11 +1196,11 @@ func TestWindowKernelCancellationNoPartialAndReuse(t *testing.T) {
 	}
 	var cancel CancelFlag
 	cancel.Cancel()
-	before := windowExecutorCapacities(&executor)
+	before := executor.testCapacities()
 	if _, err := executor.execute(&input, &plan, &frame, &cancel); !errors.Is(err, ErrCanceled) {
 		t.Fatalf("pre-cancel error = %v", err)
 	}
-	if got := windowExecutorCapacities(&executor); got != before {
+	if got := executor.testCapacities(); got != before {
 		t.Fatalf("pre-cancel grew %+v to %+v", before, got)
 	}
 	cancel.Reset()
@@ -1232,12 +1232,12 @@ func TestWindowKernelPreparedReuseZeroAllocAndRelease(t *testing.T) {
 	if allocations := alloctest.PerRun(300, run); allocations != 0 {
 		t.Fatalf("warmed window execution allocated %.2f times, want 0", allocations)
 	}
-	if windowExecutorCapacities(&executor) == (windowTestCapacities{}) {
+	if executor.testCapacities() == (windowTestCapacities{}) {
 		t.Fatal("test did not establish high-water storage")
 	}
 	executor.release()
 	executor.release()
-	if got := windowExecutorCapacities(&executor); got != (windowTestCapacities{}) {
+	if got := executor.testCapacities(); got != (windowTestCapacities{}) {
 		t.Fatalf("Release retained high-water: %+v", got)
 	}
 	run()
@@ -1409,7 +1409,7 @@ func TestWindowKernelDifferentialRandomIntegerFrames(t *testing.T) {
 		}
 		result := runWindowTest(t, &input, &plan)
 		want := referenceWindowIntegerRows(t, &input, &plan)
-		if got := setTestRows(result); !equalSetTestRows(got, want) {
+		if got := result.testRows(); !equalSetTestRows(got, want) {
 			t.Fatalf("iteration %d\nframe=%+v\ndata=%v\ngot=%v\nwant=%v",
 				iteration, frameSpec, data, got, want)
 		}
@@ -1478,7 +1478,7 @@ func TestWindowKernelOverflowGuards(t *testing.T) {
 	}
 	input := relationSpool{rows: math.MaxInt}
 	plan := windowPlan{functions: []windowFunctionSpec{{kind: windowRowNumber, column: -1}}}
-	if _, err := measureWindowExecution(&input, &plan, nil); !errors.Is(err, errWindowSize) {
+	if _, err := input.measureWindowExecution(&plan, nil); !errors.Is(err, errWindowSize) {
 		t.Fatalf("row workspace overflow = %v, want %v", err, errWindowSize)
 	}
 	groupsPlan := windowPlan{functions: []windowFunctionSpec{{
@@ -1488,7 +1488,7 @@ func TestWindowKernelOverflowGuards(t *testing.T) {
 			end:  windowFrameBound{kind: windowCurrentRow},
 		},
 	}}}
-	if _, err := measureWindowExecution(&input, &groupsPlan, nil); !errors.Is(err, errWindowSize) {
+	if _, err := input.measureWindowExecution(&groupsPlan, nil); !errors.Is(err, errWindowSize) {
 		t.Fatalf("group workspace overflow = %v, want %v", err, errWindowSize)
 	}
 	invalidFrames := []windowRowsFrame{
@@ -1516,7 +1516,7 @@ type windowTestCapacities struct {
 	columns, data         int
 }
 
-func windowExecutorCapacities(e *windowExecutor) windowTestCapacities {
+func (e *windowExecutor) testCapacities() windowTestCapacities {
 	return windowTestCapacities{
 		order: cap(e.order), scratch: cap(e.sortScratch), deque: cap(e.deque),
 		groups: cap(e.groups), extrema: cap(e.extrema),
@@ -1827,9 +1827,7 @@ func referenceWindowIntegerRows(
 						"%d", referenceWindowTile(local, rows, function.buckets),
 					)
 				case windowLag, windowLead:
-					target, ok := referenceWindowOffsetPosition(
-						input, order, partitionStart, function, local, rows,
-					)
+					target, ok := input.referenceWindowOffsetPosition(order, partitionStart, function, local, rows)
 					if !ok {
 						if function.hasDefault {
 							result[row][column] = windowScalarString(function.defaultVal)
@@ -1843,8 +1841,7 @@ func referenceWindowIntegerRows(
 					}
 				case windowCount, windowSum, windowMin, windowMax:
 					group := referenceWindowGroupAt(groups, local)
-					lo, hi := referenceWindowFrame(
-						input, plan.order, order, partitionStart,
+					lo, hi := input.referenceWindowFrame(plan.order, order, partitionStart,
 						function.frame, local, rows, groups, group,
 					)
 					count, sum := 0, int64(0)
@@ -1916,8 +1913,7 @@ func referenceWindowIntegerRows(
 					}
 				case windowFirstValue, windowLastValue, windowNthValue:
 					group := referenceWindowGroupAt(groups, local)
-					lo, hi := referenceWindowFrame(
-						input, plan.order, order, partitionStart,
+					lo, hi := input.referenceWindowFrame(plan.order, order, partitionStart,
 						function.frame, local, rows, groups, group,
 					)
 					target, seen := -1, 0
@@ -1967,8 +1963,7 @@ func referenceWindowIntegerRows(
 	return result
 }
 
-func referenceWindowOffsetPosition(
-	input *relationSpool,
+func (input *relationSpool) referenceWindowOffsetPosition(
 	order []int,
 	partitionStart int,
 	function windowFunctionSpec,
@@ -2044,8 +2039,7 @@ func referenceWindowTile(position, rows, buckets int) int {
 	return extra + (position-largeRows)/base + 1
 }
 
-func referenceWindowFrame(
-	input *relationSpool,
+func (input *relationSpool) referenceWindowFrame(
 	keys []windowOrderKey,
 	order []int,
 	partitionStart int,
@@ -2055,12 +2049,10 @@ func referenceWindowFrame(
 	group int,
 ) (int, int) {
 	if frame.unit == windowFrameRange {
-		start := referenceWindowRangeBound(
-			input, keys, order, partitionStart, frame.start,
+		start := input.referenceWindowRangeBound(keys, order, partitionStart, frame.start,
 			true, position, rows, groups, group,
 		)
-		end := referenceWindowRangeBound(
-			input, keys, order, partitionStart, frame.end,
+		end := input.referenceWindowRangeBound(keys, order, partitionStart, frame.end,
 			false, position, rows, groups, group,
 		)
 		if end < start {
@@ -2145,8 +2137,7 @@ func referenceWindowFrame(
 	return start, end
 }
 
-func referenceWindowRangeBound(
-	input *relationSpool,
+func (input *relationSpool) referenceWindowRangeBound(
 	keys []windowOrderKey,
 	order []int,
 	partitionStart int,

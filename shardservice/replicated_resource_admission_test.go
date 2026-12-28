@@ -96,7 +96,7 @@ func TestReplicatedResourceAdmissionRefusesBeforeOwnerWork(t *testing.T) {
 	for _, request := range []*ReplicatedRequest{read, propose} {
 		response := server.executeReplicated(context.Background(), request)
 		if response.Kind != ReplicatedRefusal || response.Refusal != ReplicatedRefusalMemoryPressure ||
-			response.HasState || !validReplicatedResponse(response) {
+			response.HasState || !response.valid() {
 			t.Fatalf("operation %d refused response = %+v", request.Operation, response)
 		}
 		// The refusal must survive the wire grammar unchanged.
@@ -134,7 +134,7 @@ func TestReplicatedResourceAdmissionRefusesBeforeOwnerWork(t *testing.T) {
 		t.Fatalf("read with only disk tripped = %+v", response)
 	}
 	if response := server.executeReplicated(context.Background(), propose); response.Refusal != ReplicatedRefusalDiskPressure ||
-		!validReplicatedResponse(response) {
+		!response.valid() {
 		t.Fatalf("propose with disk tripped = %+v", response)
 	}
 }

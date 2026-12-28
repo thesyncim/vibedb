@@ -617,8 +617,8 @@ func AcquireMultiModalScratch() *MultiModalScratch {
 	return multiModalScratchPool.Get().(*MultiModalScratch)
 }
 
-// ReleaseMultiModalScratch clears borrowed filter references and returns sc to the pool.
-func ReleaseMultiModalScratch(sc *MultiModalScratch) {
+// Release clears borrowed filter references and returns sc to the pool.
+func (sc *MultiModalScratch) Release() {
 	if sc == nil {
 		return
 	}
@@ -914,7 +914,7 @@ func (e *MultiModalExecutor) ExecuteInto(q *MultiModalQuery, sc *MultiModalScrat
 	}
 	if sc == nil {
 		sc = AcquireMultiModalScratch()
-		defer ReleaseMultiModalScratch(sc)
+		defer sc.Release()
 	}
 	params := e.Params
 	if params.RaBitQBlockVecCost == 0 {
@@ -935,7 +935,7 @@ func (e *MultiModalExecutor) ExecuteForcedInto(strategy MultiModalStrategy, q *M
 	}
 	if sc == nil {
 		sc = AcquireMultiModalScratch()
-		defer ReleaseMultiModalScratch(sc)
+		defer sc.Release()
 	}
 	sc.out = sc.out[:0]
 	if q.Filter.IsEmpty() {

@@ -184,7 +184,7 @@ func (p *plan) runFileColumnarSourceInto(
 	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
 	e.Workspace.clearColumnarGroupOrdered()
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
 	n, err := normalizeFileOptions(e.Options)
@@ -402,13 +402,13 @@ func (p *plan) canRunColumnarFastPlan() bool {
 			return false
 		}
 	}
-	if p.where != nil && !canColumnarPredicate(p.where) {
+	if p.where != nil && !p.where.canEvalColumnar() {
 		return false
 	}
 	return true
 }
 
-func canColumnarPredicate(pred *compiledPredicate) bool {
+func (pred *compiledPredicate) canEvalColumnar() bool {
 	if pred == nil {
 		return true
 	}
@@ -423,7 +423,7 @@ func canColumnarPredicate(pred *compiledPredicate) bool {
 		return len(pred.kids) == 1 && pred.kids[0].kind == predIsNull
 	case predAnd, predOr:
 		for _, k := range pred.kids {
-			if !canColumnarPredicate(k) {
+			if !k.canEvalColumnar() {
 				return false
 			}
 		}
@@ -475,8 +475,8 @@ func (p *plan) runFileColumnarFast(
 	}
 }
 
-func acceptColumnarBatch(ws *Workspace, rows int, rowsScanned, batches *uint64, peakRows *int) (bool, error) {
-	if err := ws.checkCanceled(); err != nil {
+func (ws *Workspace) acceptColumnarBatch(rows int, rowsScanned, batches *uint64, peakRows *int) (bool, error) {
+	if err := ws.cancel.err(); err != nil {
 		return false, err
 	}
 	if rows == 0 {
@@ -524,7 +524,7 @@ func (p *plan) runFileColumnarFallback(
 	var rowsScanned uint64
 	var batches uint64
 	scanErr := snapshot.ScanColumnarInto(nil, &sc.batch, func(b *columnbatch.Batch) error {
-		if err := e.Workspace.checkCanceled(); err != nil {
+		if err := e.Workspace.cancel.err(); err != nil {
 			return err
 		}
 		batches++

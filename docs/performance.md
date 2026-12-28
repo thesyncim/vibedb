@@ -1,88 +1,106 @@
-# Measure performance
+# Performance and benchmarking
 
-[Documentation](README.md) · [Benchmark recipes](benchmarks/README.md) · [Stability](status.md)
+[VibeDB](../README.md) / [Documentation](README.md) / Performance
 
-How do you get a number you can trust? Start with one operation you can
-verify. If your application fetches a single score, prepare the lookup,
-check the returned score and close the cursor in both builds. A benchmark
-that drains a whole result answers a different question.
+Define the exact timed operation before comparing builds, keeping
+input data, query text, concurrency, and durability settings identical
+and verifying query results in every build. Time to first row and full
+result consumption should be measured separately.
 
-For a first run, [reproduce the README numbers](benchmarks/README.md#reproduce-the-readme-numbers).
-Two commands measure a prepared lookup and the heap a loaded table
-retains. Run them on a quiet machine and take the median of five samples.
+## Reproduce the embedded benchmarks
 
-## Read the numbers
+The [README benchmark recipes](benchmarks/README.md#reproduce-the-readme-numbers)
+record the revision, machine, Go version, and commands. Run them from
+the repository root on an idle host and report the median of five
+samples for each case.
 
-| Question | Measure | Common mistake |
+| Benchmark | Measurement boundary | Metric |
 | --- | --- | --- |
-| Did requests get faster? | Latency at the same offered rate, including tail percentiles | Inferring speed from fewer allocations |
-| How much memory did the operation allocate? | `B/op` and `allocs/op`, plus totals across a batch | Reading a rounded zero as proof of zero allocations |
-| What memory remains live? | Heap after GC, scannable bytes and peak process RSS separately | Counting only Go heap when files are mapped |
-| How much disk does the database need? | File lengths and allocated blocks, including indexes and journals | Treating compressed bytes as physical disk usage |
+| [`BenchmarkEmbeddedRead`](../vibedb_test.go), prepared case | Bind an integer key, read the returned integer, and close the cursor (with statement preparation excluded and a warm cache for the file case). | `ns/op`, `B/op`, `allocs/op` |
+| [`BenchmarkMemoryBatchInsert`](../memory_layout_bench_test.go) | Load 16,384 rows in batches of 64 and measure live Go heap growth after GC relative to an empty table. | `heap-B/row` by key type |
 
-For example, one [TCP sample](benchmarks/cursor-results.md#cursor-reuse-under-contention)
-reported zero allocations per operation and 18 allocations in 1,000
-rounds. The Go runtime added three threads. The distinction matters
-when sizing a process with many concurrent sessions.
+## Metric interpretation
+
+| Resource | Measurement | Interpretation |
+| --- | --- | --- |
+| Latency | Distribution and tail percentiles at a fixed offered rate | Report throughput and failed requests alongside latency. |
+| Allocation | `B/op` and `allocs/op`, plus byte and allocation totals per batch | Integer averages can hide occasional allocations. |
+| Retained memory | Live heap after GC, scannable bytes, and peak process RSS | Mapped pages and other non-heap memory contribute to RSS. |
+| Disk | Logical file lengths and allocated blocks, including indexes and journals | Compression and sparse files affect physical usage. |
+
+For example, a [recorded run](benchmarks/cursor-results.md#cursor-reuse-under-contention)
+with eight TCP sessions reported `0 allocs/op`, yet process totals
+showed 15,960 bytes across 18 allocations over 1,000 rounds while the
+Go runtime added three threads. Inspecting batch totals catches
+occasional allocations that per-operation rounding masks.
 
 ## Harnesses
 
-The [competitive suite](../bench/competitive/README.md) runs each engine
-in isolation. Its [coverage manifest](../bench/competitive/COVERAGE.md)
-tracks executable tests. Consult the [results registry](../bench/competitive/RESULTS.md)
-for published comparisons.
+The [competitive suite](../bench/competitive/README.md) runs each
+engine in isolation; its [coverage manifest](../bench/competitive/COVERAGE.md)
+lists executable cases and the
+[results registry](../bench/competitive/RESULTS.md) indexes published
+comparisons.
 
-| Question | Command under `bench/competitive/cmd/` |
+| Command under `bench/competitive/cmd/` | Measurement |
 | --- | --- |
-| How fast is one embedded workload? | `mixed` measures latency, throughput, memory and disk. |
-| Can run order explain a difference? | `mixedsuite` rotates engine order using a Latin square and saves each run as TSV. |
-| Where did the memory and disk go? | `footprint` reports logical size, physical blocks, Go memory and RSS. |
-| Does the file keep growing under churn? | `churndisk` follows disk usage. `saturation` finds the host's throughput plateau. |
-| What does a pinned snapshot cost? | `snapshotpressure` measures retained resources. |
-| How much does SQL add? | `sqlsurface` compares embedded SQL and the PostgreSQL endpoint. |
-| What happens at cold open or under memory pressure? | `lifecycle` times each stage. `outofram` tests streaming when data exceeds RAM. |
+| `mixed` | Embedded latency, throughput, memory, and disk usage |
+| `mixedsuite` | Run-order effects using a Latin square and per-run TSV files |
+| `footprint` | Logical size, allocated blocks, Go memory, and process RSS |
+| `churndisk` | Disk growth under repeated mutations |
+| `saturation` | Host throughput as load increases |
+| `snapshotpressure` | Resources retained by pinned snapshots |
+| `sqlsurface` | Embedded SQL and PostgreSQL endpoint costs |
+| `lifecycle` | Stage timings including cold open |
+| `outofram` | Streaming with a data set larger than RAM |
 
 Use `TestRandomKeyBatchIngestReport` and `BenchmarkRandomKeyBatchIngest`
-in `store/durable` to inspect leaf occupancy, splits and synchronization
-by operation window. For faults across three replicas, run the
-[external process harness](../bench/rf3chaos/README.md) against the exact
-build you intend to deploy.
+in [`store/durable`](../store/durable/) to measure leaf occupancy,
+splits, and syncs by operation window. For RF3 fault testing, run the
+[external process harness](../bench/rf3chaos/README.md) against the
+deployment build.
 
 ## Allocation gate
+
+Run either command from the repository root; the first compares
+against the merge base with local `main`, and the second compares
+against the previous commit.
 
 ```sh
 go run ./bench/gate
 go run ./bench/gate -base "$(git rev-parse HEAD^)"
 ```
 
-The first command compares against the merge base with local `main`.
-The second compares against the previous commit. Both builds run on the
-same machine. The [gate](../bench/gate/README.md) rejects increases in
-`allocs/op` and increases above 5% in `B/op` across seven selected tests.
-`BenchmarkFileStoreCreateFromFloor` checks bytes only. The pull request
-workflow uses the PR base commit. Pushes to `main` skip this gate.
+The [gate](../bench/gate/README.md) runs seven benchmarks on the same
+host and takes the minimum of three samples per metric, failing on any
+increase in `allocs/op` or more than a 5% rise in `B/op`
+(`BenchmarkFileStoreCreateFromFloor` checks `B/op` only; latency is
+excluded). The [pull request workflow](../.github/workflows/bench-gate.yml)
+compares against the PR base commit, while pushes to `main` skip the
+gate.
 
 ## Comparison and publication rules
 
-1. **Freeze the inputs.** Save the commit, local edits, Go version,
-   lockfiles, hardware, OS, filesystem, cache budget, seed or corpus digest
-   and warmup procedure.
-2. **Match acknowledgements.** Identify what each engine has persisted
-   when a write returns. Record the durability configuration. Compare
-   mmap usage, connection counts and index coverage. For example, bbolt
-   maps the whole file, the SQLite adapter uses one connection and plain
-   key-value engines skip exact-index workloads.
-3. **Keep the raw runs.** Include slow and failed repetitions. Document
-   exclusion rules before running. `publishcheck` validates the inventory,
-   revision and receipt digests in a trusted directory. A reviewer still
-   needs to assess hardware and workload parity.
-4. **Limit the conclusion.** A single in-process Raft group measures
-   local costs. Scale-out needs multiple hosts. `BenchmarkScan` reads
-   one byte per document, so use a full-payload scan to estimate byte
-   throughput.
+1. **Record the environment.** Save the revision, local changes,
+   toolchain, lockfiles, hardware, OS, filesystem, cache budgets, seed
+   or corpus digest, warmup procedure, [SIMD build mode](simd.md), and
+   CPU capabilities.
+2. **Match write guarantees.** Document the persistence boundary at
+   acknowledgement for each engine, along with mapping policy,
+   connection counts, and index coverage (for example, bbolt maps the
+   entire file, the SQLite adapter uses a single connection, and plain
+   key-value engines skip exact-index workloads).
+3. **Retain raw samples.** Define exclusion rules beforehand and keep
+   slow or failed repetitions. `publishcheck` verifies inventory,
+   revision, and receipt digests in a trusted directory; review
+   hardware and workload parity separately.
+4. **Limit conclusions to measured work.** A single in-process Raft
+   group measures local overhead rather than multi-host scale-out, and
+   `BenchmarkScan` reads only one byte per document, so use a
+   full-payload scan when estimating byte throughput.
 
 ## Source map
 
-- [bench/gate/main.go](../bench/gate/main.go) · [bench/rf3chaos/main.go](../bench/rf3chaos/main.go)
-- [bench/competitive/internal/coverage/manifest.go](../bench/competitive/internal/coverage/manifest.go) · [bench/competitive/cmd/publishcheck](../bench/competitive/cmd/publishcheck)
-- [scripts/bench/run-ci-competitive-evidence.sh](../scripts/bench/run-ci-competitive-evidence.sh)
+- [Allocation gate](../bench/gate/main.go) · [RF3 fault harness](../bench/rf3chaos/main.go)
+- [Coverage manifest](../bench/competitive/internal/coverage/manifest.go) · [Publication checks](../bench/competitive/cmd/publishcheck)
+- [CI evidence collection](../scripts/bench/run-ci-competitive-evidence.sh)

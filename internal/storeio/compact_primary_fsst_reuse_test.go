@@ -106,8 +106,8 @@ func TestCompactPrimaryBaseFSSTHintReuseAndFallback(t *testing.T) {
 		"truncSyms": []byte{structuralMagic0, structuralMagic1, structuralVersion, byte(StructuralFSST), 0, 0, 0, 0, 1, 4, 'a', 'b'},
 		"zeroLen":   []byte{structuralMagic0, structuralMagic1, structuralVersion, byte(StructuralFSST), 0, 0, 0, 0, 1, 0},
 	} {
-		if parseFSSTTableFromBody(&tbl, bad) {
-			t.Fatalf("parseFSSTTableFromBody accepted invalid hint %q", name)
+		if tbl.parseFromBody(bad) {
+			t.Fatalf("parseFromBody accepted invalid hint %q", name)
 		}
 	}
 }

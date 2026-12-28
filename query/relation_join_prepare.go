@@ -223,7 +223,7 @@ func (j *statementRelationJoin) materializeOperand(
 	op.dimValid = false
 	op.spool.reset()
 	op.active = 0
-	if err := cancellationError(parent.Options.Cancel); err != nil {
+	if err := parent.Options.Cancel.err(); err != nil {
 		return err
 	}
 	if op.batched {
@@ -258,7 +258,7 @@ func (j *statementRelationJoin) materializeOperand(
 		return nil
 	}
 
-	acquireJoinExecInto(&op.exec)
+	op.exec.acquireJoinBuffers()
 	var cursor Cursor
 	if op.physical {
 		nestedSource, err := src.subquerySource(owner.Table(), op.ref.Name)
@@ -334,7 +334,7 @@ func (j *statementRelationJoin) materializeOperand(
 		"joined operand spool",
 	)
 	frame.intermediate.release(resultBytes)
-	clearExecBorrowedViews(&op.exec)
+	op.exec.clearBorrowedViews()
 	if op.stmt != nil {
 		op.stmt.releaseRelations(frame)
 	}

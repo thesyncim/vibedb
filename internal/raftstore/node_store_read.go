@@ -132,8 +132,8 @@ func (v *GroupView) InitialState() (*pb.HardState, *pb.ConfState, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	term, vote, commit := state.Hard.Term, state.Hard.Vote, state.Hard.Commit
-	return &pb.HardState{Term: &term, Vote: &vote, Commit: &commit}, cloneConfState(snapshot.GetMetadata().GetConfState()), nil
+	hard := newHardState(state.Hard.Term, state.Hard.Vote, state.Hard.Commit)
+	return initialState(hard, snapshot.GetMetadata().GetConfState())
 }
 
 func (v *GroupView) Snapshot() (*pb.Snapshot, error) {
@@ -416,16 +416,10 @@ func (v *GroupView) Entries(lo, hi, maxSize uint64) ([]*pb.Entry, error) {
 					copy(data, encoded)
 				}
 			}
-			slab := allocSlab()
-			slab.term = loc.Term
-			slab.index = loc.Index
-			slab.entryType = loc.Type
-			slab.entry.Term = &slab.term
-			slab.entry.Index = &slab.index
-			slab.entry.Type = &slab.entryType
-			slab.entry.Data = data
+			entry := allocSlab().bind(loc.Term, loc.Index, loc.Type)
+			entry.Data = data
 			size += entrySize
-			result = append(result, &slab.entry)
+			result = append(result, entry)
 		}
 		ws.lease.Close()
 		if stopped {

@@ -23,12 +23,12 @@ func compileTriggerBlock(fn *sqlfunc.Trigger, table *tableMeta) (*compiledTrigge
 		}
 		c := new(compiledCheckConstraint)
 		if op.Predicate != nil {
-			initCompiledStmtPool(&c.runner, triggerQuery(op.Predicate.Predicate), table)
+			c.runner.init(triggerQuery(op.Predicate.Predicate), table)
 		} else {
 			if op.Action.RewriteColumn != "" {
 				b.rewrites++
 			}
-			compileRowTrigger(c, TriggerInfo{Body: op.Action.Body}, table)
+			c.compileRowTrigger(TriggerInfo{Body: op.Action.Body}, table)
 		}
 		if err := c.runner.compileErr; err != nil {
 			return nil, err
@@ -38,13 +38,13 @@ func compileTriggerBlock(fn *sqlfunc.Trigger, table *tableMeta) (*compiledTrigge
 	return b, nil
 }
 
-func triggerCondition(c *compiledCheckConstraint, doc, old []byte, paired bool) (bool, error) {
+func (c *compiledCheckConstraint) triggerCondition(doc, old []byte, paired bool) (bool, error) {
 	r, err := c.runner.acquire()
 	if err != nil {
 		return false, err
 	}
 	defer c.runner.release(r)
-	bindTriggerImages(r, doc, old, paired)
+	r.bindTriggerImages(doc, old, paired)
 	cur, err := r.stmt.RunInto(&r.exec, query.FromValidatedRaw(&r.rawSrc), nil)
 	if err != nil {
 		return false, err
@@ -74,7 +74,7 @@ func (b *compiledTriggerBlock) run(dst, doc, old []byte, maxBytes int, emit trig
 		op := &b.code[pc]
 		switch {
 		case op.Predicate != nil:
-			pass, err := triggerCondition(b.expressions[pc], doc, old, op.Predicate.UsesOld)
+			pass, err := b.expressions[pc].triggerCondition(doc, old, op.Predicate.UsesOld)
 			if err != nil {
 				return nil, err
 			}

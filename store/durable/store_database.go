@@ -356,7 +356,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		name, encoded := tablename.Decode(base)
 		if !encoded {
 			if strings.HasSuffix(base, collectionFileSuffix) {
-				return nil, abortDatabaseOpen(d, txnRecovery, fmt.Errorf(
+				return nil, d.abortOpen(txnRecovery, fmt.Errorf(
 					"%w: %q; recreate the unreleased database",
 					ErrUnsupportedDatabaseLayout, base,
 				))
@@ -365,7 +365,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		}
 		file, openErr := openCatalogPrimary(root, base)
 		if openErr != nil {
-			return nil, abortDatabaseOpen(d, txnRecovery, fmt.Errorf(
+			return nil, d.abortOpen(txnRecovery, fmt.Errorf(
 				"vibedb: durable table %q: %w", name, openErr,
 			))
 		}
@@ -379,7 +379,7 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 		collection, openErr := openTable(file, options.Options, cfg)
 		if openErr != nil {
 			_ = file.Close()
-			return nil, abortDatabaseOpen(d, txnRecovery, fmt.Errorf(
+			return nil, d.abortOpen(txnRecovery, fmt.Errorf(
 				"vibedb: durable table %q: %w", name, openErr,
 			))
 		}
@@ -394,24 +394,22 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 	if err := validateOrphanRecoveryJournals(
 		root, items, txnRecovery.decisions,
 	); err != nil {
-		return nil, abortDatabaseOpen(d, txnRecovery, err)
+		return nil, d.abortOpen(txnRecovery, err)
 	}
-	if err := preflightAndReplayDatabaseTxnRecovery(
-		txnRecovery, opened, nil,
-	); err != nil {
-		return nil, abortDatabaseOpen(d, txnRecovery, err)
+	if err := txnRecovery.preflightAndReplay(opened, nil); err != nil {
+		return nil, d.abortOpen(txnRecovery, err)
 	}
-	if err := reconcileDatabaseTxnAfterOpens(txnRecovery, opened); err != nil {
-		return nil, abortDatabaseOpen(d, txnRecovery, err)
+	if err := txnRecovery.reconcileAfterOpens(opened); err != nil {
+		return nil, d.abortOpen(txnRecovery, err)
 	}
 	if err := removeOrphanRecoveryJournals(dir, items); err != nil {
-		return nil, abortDatabaseOpen(d, txnRecovery, err)
+		return nil, d.abortOpen(txnRecovery, err)
 	}
 	// Attach only when txn.vtm still exists after reconciliation. Lazy mint on
 	// the first Database.Update stands otherwise. Table opens (and their
 	// stray consumption) completed above before any commit can run.
 	if !txnRecovery.absent && txnRecovery.log != nil && txnRecovery.log.marker != nil {
-		attachDatabaseTxnLog(d, txnRecovery.log)
+		d.attachTxnLog(txnRecovery.log)
 	} else if txnRecovery.log != nil {
 		_ = txnRecovery.log.Close()
 	}
@@ -419,13 +417,11 @@ func OpenDatabase(dir string, options DatabaseOptions) (*Database, error) {
 	return d, nil
 }
 
-// abortDatabaseOpen releases construction-owned resources without invoking
+// abortOpen releases construction-owned resources without invoking
 // Table.Close. A deferred-open table may still hold unreplayed
 // journal evidence; the public close path is allowed to checkpoint and recycle
 // that evidence and therefore must never run before catalog recovery succeeds.
-func abortDatabaseOpen(
-	d *Database, recovery *databaseTxnRecovery, cause error,
-) error {
+func (d *Database) abortOpen(recovery *databaseTxnRecovery, cause error) error {
 	cleanupErr := error(nil)
 	if d != nil {
 		for i := range d.entries {
@@ -564,7 +560,7 @@ func (d *Database) CreateTable(name string, options Options) (*Table, error) {
 	if d.state != databaseOpen {
 		return nil, ErrDatabaseClosed
 	}
-	if log := lookupDatabaseTxnLog(d); log != nil && log.checkpointGroupMutationFenced() {
+	if log := d.lookupTxnLog(); log != nil && log.checkpointGroupMutationFenced() {
 		return nil, ErrCheckpointGroupOwned
 	}
 	if _, exists := d.collectionIdx.GetString(name); exists {
@@ -598,7 +594,7 @@ func (d *Database) CreateTable(name string, options Options) (*Table, error) {
 		}
 		return nil, err
 	}
-	if log := lookupDatabaseTxnLog(d); log != nil {
+	if log := d.lookupTxnLog(); log != nil {
 		if err := log.registerTableUnlessCheckpointGroup(collection); err != nil {
 			_ = collection.closeResources()
 			_ = file.Close()
@@ -695,7 +691,7 @@ func (d *Database) DropTable(name string) error {
 	if d.state != databaseOpen {
 		return ErrDatabaseClosed
 	}
-	if log := lookupDatabaseTxnLog(d); log != nil && log.checkpointGroupMutationFenced() {
+	if log := d.lookupTxnLog(); log != nil && log.checkpointGroupMutationFenced() {
 		return ErrCheckpointGroupOwned
 	}
 	idx, ok := d.collectionIdx.GetString(name)
@@ -743,7 +739,7 @@ func (d *Database) DropTable(name string) error {
 		return errors.Join(closeErr,
 			fmt.Errorf("vibedb: persist dropped table journal: %w", err))
 	}
-	if log := lookupDatabaseTxnLog(d); log != nil {
+	if log := d.lookupTxnLog(); log != nil {
 		log.unregisterTable(entry.collection)
 	}
 	d.collectionIdx.DeleteString(name)
@@ -822,7 +818,7 @@ func (d *Database) Close() error {
 	if d.state == databaseClosed {
 		return d.closeErr
 	}
-	if log := lookupDatabaseTxnLog(d); log != nil && log.checkpointGroupOwned() {
+	if log := d.lookupTxnLog(); log != nil && log.checkpointGroupOwned() {
 		return ErrCheckpointGroupOwned
 	}
 	if d.state == databaseOpen {
@@ -836,7 +832,7 @@ func (d *Database) Close() error {
 		// Detach and close the decision log on the first attempt so a closed
 		// Database cannot leak the txn.vtm fd or leave a stale registry entry
 		// for a reopened Database in the same process.
-		if log := detachDatabaseTxnLog(d); log != nil {
+		if log := d.detachTxnLog(); log != nil {
 			d.rememberCloseError(log.Close())
 		}
 	}

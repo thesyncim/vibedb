@@ -523,7 +523,7 @@ func matchMembershipExistsSubquery(sub *sqlast.SelectStmt, info LiveSemiJoinSche
 			if hasCorr || term.RightPath == nil {
 				return false
 			}
-			outerCol, bound := lateralLookupOuterCorrBinding(sub.Correlation, term.RightPath)
+			outerCol, bound := lateralLookupOuterBinding(sub.Correlation, term.RightPath)
 			if !bound || outerCol != info.EntityIDCol {
 				return false
 			}
@@ -534,22 +534,6 @@ func matchMembershipExistsSubquery(sub *sqlast.SelectStmt, info LiveSemiJoinSche
 		}
 	}
 	return hasTenant && hasAccount && hasCorr
-}
-
-func lateralLookupOuterCorrBinding(spec *sqlast.CorrelationSpec, rp *sqlast.PathExpr) (string, bool) {
-	if spec == nil || rp == nil {
-		return "", false
-	}
-	for _, ref := range spec.References {
-		if ref.Path == rp && ref.Binding >= 0 && ref.Binding < len(spec.Bindings) {
-			b := spec.Bindings[ref.Binding]
-			if b.Depth == 1 && b.Source == 0 && len(b.Segments) == 1 && !b.Segments[0].IsIndex && b.Segments[0].Key != "" {
-				return b.Segments[0].Key, true
-			}
-			return "", false
-		}
-	}
-	return "", false
 }
 
 // ============================================================================
@@ -611,11 +595,10 @@ type LateralPKLeftOutputRow struct {
 	Score     int64
 }
 
-// ExecuteDecorrelatedLateralPKLeft evaluates LEFT JOIN LATERAL PK lookup in
+// ExecuteLeft evaluates LEFT JOIN LATERAL PK lookup in
 // exact outer order, preserving NULL, missing, and soft-deleted outer rows with
 // Matched=false. Runs at 0 B/op, 0 allocs/op warm when sc.leftOut has capacity.
-func ExecuteDecorrelatedLateralPKLeft(
-	table *LateralPKTable,
+func (table *LateralPKTable) ExecuteLeft(
 	tenantID uint64,
 	outer []LateralPKOuterRow,
 	filterSoftDelete bool,
@@ -709,7 +692,7 @@ type liveComplexScratch struct {
 
 // InstallLiveComplexBinding attaches a snapshot-pinned binding and reusable
 // scratch to e.Workspace for live Q2/Q3 dispatch and EXPLAIN attribution.
-func InstallLiveComplexBinding(e *Exec, b *LiveComplexBinding) {
+func (e *Exec) InstallLiveComplexBinding(b *LiveComplexBinding) {
 	if e == nil {
 		return
 	}
@@ -732,7 +715,7 @@ func InstallLiveComplexBinding(e *Exec, b *LiveComplexBinding) {
 }
 
 // EnableLiveComplexSnapshotHook opts e into live plan.runSnapshotInto interception.
-func EnableLiveComplexSnapshotHook(e *Exec, enabled bool) {
+func (e *Exec) EnableLiveComplexSnapshotHook(enabled bool) {
 	if e == nil || e.Workspace.liveComplex == nil {
 		return
 	}
@@ -741,7 +724,7 @@ func EnableLiveComplexSnapshotHook(e *Exec, enabled bool) {
 
 // LiveComplexExplain returns the EXPLAIN attribution recorded by the last
 // execution on e.
-func LiveComplexExplain(e *Exec) (LiveComplexExplainInfo, bool) {
+func (e *Exec) LiveComplexExplain() (LiveComplexExplainInfo, bool) {
 	if e == nil || e.Workspace.liveComplex == nil {
 		return LiveComplexExplainInfo{}, false
 	}
@@ -750,7 +733,7 @@ func LiveComplexExplain(e *Exec) (LiveComplexExplainInfo, bool) {
 
 // ExecuteLiveSemiJoinTopK executes Q2 on e using its installed binding and
 // records EXPLAIN engine attribution. Warm execution runs at 0 B/op, 0 allocs/op.
-func ExecuteLiveSemiJoinTopK(e *Exec) ([]MaterializedEntity, error) {
+func (e *Exec) ExecuteLiveSemiJoinTopK() ([]MaterializedEntity, error) {
 	if e == nil || e.Workspace.liveComplex == nil || e.Workspace.liveComplex.binding == nil {
 		return nil, nil
 	}
@@ -765,7 +748,7 @@ func ExecuteLiveSemiJoinTopK(e *Exec) ([]MaterializedEntity, error) {
 		return nil, nil
 	}
 	cands := b.Memberships.Lookup(b.SemiJoinQuery.TenantID, b.AccountID)
-	res := LateMatSemiJoinTopK(b.Entities, cands, b.SemiJoinQuery, &sc.semiJoin)
+	res := b.Entities.LateMatSemiJoinTopK(cands, b.SemiJoinQuery, &sc.semiJoin)
 	sc.explain = LiveComplexExplainInfo{
 		FastPath:   LiveComplexFastPathSemiJoinTopK,
 		Engine:     ExplainEngineLateMat,
@@ -780,7 +763,7 @@ func ExecuteLiveSemiJoinTopK(e *Exec) ([]MaterializedEntity, error) {
 
 // ExecuteLiveLateralPK executes Q3 (INNER or LEFT) on e using its installed
 // binding and records EXPLAIN engine attribution. Warm execution runs at 0 B/op, 0 allocs/op.
-func ExecuteLiveLateralPK(e *Exec) (innerOut []LateralPKOutputRow, leftOut []LateralPKLeftOutputRow, ok bool) {
+func (e *Exec) ExecuteLiveLateralPK() (innerOut []LateralPKOutputRow, leftOut []LateralPKLeftOutputRow, ok bool) {
 	if e == nil || e.Workspace.liveComplex == nil || e.Workspace.liveComplex.binding == nil {
 		return nil, nil, false
 	}
@@ -796,8 +779,7 @@ func ExecuteLiveLateralPK(e *Exec) (innerOut []LateralPKOutputRow, leftOut []Lat
 	}
 	lim := int(b.LateralSpec.Plan.OuterCTELimit)
 	if b.LateralSpec.IsLeft {
-		sc.leftOut = ExecuteDecorrelatedLateralPKLeft(
-			b.LateralTable, b.LateralTenant, b.LateralOuter,
+		sc.leftOut = b.LateralTable.ExecuteLeft(b.LateralTenant, b.LateralOuter,
 			b.LateralSpec.Plan.FilterSoftDelete, lim, sc.leftOut, &sc.lateral,
 		)
 		sc.explain = LiveComplexExplainInfo{
@@ -813,8 +795,7 @@ func ExecuteLiveLateralPK(e *Exec) (innerOut []LateralPKOutputRow, leftOut []Lat
 		}
 		return nil, sc.leftOut, true
 	}
-	innerOut = ExecuteDecorrelatedLateralPK(
-		b.LateralTable, b.LateralTenant, b.LateralOuter,
+	innerOut = b.LateralTable.ExecuteInner(b.LateralTenant, b.LateralOuter,
 		b.LateralSpec.Plan.FilterSoftDelete, lim, &sc.lateral,
 	)
 	sc.explain = LiveComplexExplainInfo{
@@ -852,11 +833,11 @@ func (p *plan) tryRunLiveComplexSnapshot(e *Exec, snapshot store.Snapshot, catal
 			}
 			return false, nil
 		}
-		res, err := ExecuteLiveSemiJoinTopK(e)
+		res, err := e.ExecuteLiveSemiJoinTopK()
 		if err != nil {
 			return false, err
 		}
-		if err := prepareResult(&e.Result, p, len(res)); err != nil {
+		if err := e.Result.prepare(p, len(res)); err != nil {
 			return false, err
 		}
 		for i, row := range res {

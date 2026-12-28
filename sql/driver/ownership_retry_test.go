@@ -73,7 +73,7 @@ func addOwnershipRetryAuxTable(
 	if err == nil {
 		_, err = database.materializeLocked("aux", nil)
 	}
-	aux := database.tables["aux"]
+	aux := database.tables.get("aux")
 	database.mu.Unlock()
 	statement.Release()
 	if err != nil {
@@ -114,7 +114,7 @@ func TestReplicatedApplyRetriesRetainedCandidateDetachBeforeReplacement(t *testi
 	claim, identity, err := db.openReplicatedApply(
 		base, bootstrap, options,
 		func(current *database) (bool, error) {
-			user := current.tables[base.UserTable]
+			user := current.tables.get(base.UserTable)
 			hidden := &table{
 				file:       current.replicatedApplyFile,
 				collection: current.replicatedApplyTable,
@@ -210,7 +210,7 @@ func TestReplacementOwnershipFailuresAreRetriedBeforeCleanup(t *testing.T) {
 		prepareIncarnationTable(t, database)
 		aux := addOwnershipRetryAuxTable(t, database)
 		database.mu.RLock()
-		old := database.tables["docs"]
+		old := database.tables.get("docs")
 		conditional := ownershipRetryConditionalImage(
 			t, database, "docs", old, "aux", aux,
 		)
@@ -239,10 +239,10 @@ func TestReplacementOwnershipFailuresAreRetriedBeforeCleanup(t *testing.T) {
 			database.mu.Unlock()
 			t.Fatalf("definite replacement failure = %v, want not-exist", err)
 		}
-		if database.tables["docs"] != old || len(database.retired) != 1 {
+		if database.tables.get("docs") != old || len(database.retired) != 1 {
 			database.mu.Unlock()
 			t.Fatalf("replacement rollback ownership = old %v retired %+v",
-				database.tables["docs"] == old, database.retired)
+				database.tables.get("docs") == old, database.retired)
 		}
 		quarantined := database.retired[0]
 		if quarantined.collection == nil || quarantined.file == nil ||
@@ -292,7 +292,7 @@ func TestReplacementOwnershipFailuresAreRetriedBeforeCleanup(t *testing.T) {
 		prepareIncarnationTable(t, database)
 		aux := addOwnershipRetryAuxTable(t, database)
 		database.mu.RLock()
-		old := database.tables["docs"]
+		old := database.tables.get("docs")
 		_ = ownershipRetryConditionalImage(
 			t, database, "docs", old, "aux", aux,
 		)

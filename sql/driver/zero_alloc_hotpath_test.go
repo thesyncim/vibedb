@@ -94,9 +94,9 @@ func TestZeroAllocInsertOnConflictDoNothingSingleAndMultiRow(t *testing.T) {
 			panic(runErr)
 		}
 	})
-	if len(cn.insertSeeds) != 0 || len(cn.insertSeen) != 0 || len(cn.insertKeyRaw) != 0 || cn.insertSnapshot.Len() != 0 {
+	if len(cn.insertSeeds) != 0 || cn.insertSeenLen() != 0 || len(cn.insertKeyRaw) != 0 || cn.insertSnapshot.Len() != 0 {
 		t.Fatalf("single-row INSERT left dirty scratch: seeds=%d seen=%d keyRaw=%d snap=%d",
-			len(cn.insertSeeds), len(cn.insertSeen), len(cn.insertKeyRaw), cn.insertSnapshot.Len())
+			len(cn.insertSeeds), cn.insertSeenLen(), len(cn.insertKeyRaw), cn.insertSnapshot.Len())
 	}
 
 	multi := prepareZeroAllocStmt(t, rawConn,
@@ -384,9 +384,9 @@ func TestZeroAllocQuerySnapNestedFallbackAndErrorCleanup(t *testing.T) {
 	if _, err := upsert.Exec([]sqldriver.Value{"k-01", int64(-5)}); err == nil {
 		t.Fatal("expected CHECK constraint failure on upsert")
 	}
-	if cn.insertSnapshot.Len() != 0 || len(cn.insertSeeds) != 0 || len(cn.insertSeen) != 0 {
+	if cn.insertSnapshot.Len() != 0 || len(cn.insertSeeds) != 0 || cn.insertSeenLen() != 0 {
 		t.Fatalf("failed upsert leaked scratch: snap=%d seeds=%d seen=%d",
-			cn.insertSnapshot.Len(), len(cn.insertSeeds), len(cn.insertSeen))
+			cn.insertSnapshot.Len(), len(cn.insertSeeds), cn.insertSeenLen())
 	}
 
 	updCols := prepareZeroAllocStmt(t, rawConn, `UPDATE docs SET n = ? WHERE id = ?`)
@@ -483,7 +483,7 @@ func TestZeroAllocReplicatedDataReadIntoAndTrustedPointLongKey(t *testing.T) {
 	longID := "tenant-0123456789abcdef-region-us-east-key-0000000001"
 	longDoc := []byte(fmt.Sprintf(`{"id":%q,"score":42}`, longID))
 	f.claim.database.mu.RLock()
-	tbl := f.claim.database.tables["docs"]
+	tbl := f.claim.database.tables.get("docs")
 	longKeyStr, err := documentKey(longDoc, tbl.meta.PrimaryKey, tbl.primary, tbl.collection.MaxKeyBytes())
 	f.claim.database.mu.RUnlock()
 	if err != nil {
@@ -652,7 +652,7 @@ func TestZeroAllocConcurrentSelectAndReplicatedReadReuse(t *testing.T) {
 	longID := "tenant-0123456789abcdef-region-us-east-key-0000000001"
 	longDoc := []byte(fmt.Sprintf(`{"id":%q,"score":42}`, longID))
 	f.claim.database.mu.RLock()
-	tbl := f.claim.database.tables["docs"]
+	tbl := f.claim.database.tables.get("docs")
 	longKeyStr, err := documentKey(longDoc, tbl.meta.PrimaryKey, tbl.primary, tbl.collection.MaxKeyBytes())
 	f.claim.database.mu.RUnlock()
 	if err != nil {
@@ -1183,7 +1183,7 @@ func BenchmarkZeroAllocReplicatedTrustedPointReadIntoLongKey(b *testing.B) {
 	longID := "tenant-0123456789abcdef-region-us-east-key-0000000001"
 	longDoc := []byte(fmt.Sprintf(`{"id":%q,"bucket":"b0","score":42,"payload":"hello"}`, longID))
 	f.claim.database.mu.RLock()
-	tbl := f.claim.database.tables["docs"]
+	tbl := f.claim.database.tables.get("docs")
 	longKeyStr, err := documentKey(longDoc, tbl.meta.PrimaryKey, tbl.primary, tbl.collection.MaxKeyBytes())
 	f.claim.database.mu.RUnlock()
 	if err != nil {

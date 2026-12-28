@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -61,15 +60,15 @@ func propertyGraphInfoFromMeta(name string, m *propertyGraphMeta) PropertyGraphI
 	}
 }
 
-func appendCatalogPropertyGraphInfos(dst []PropertyGraphInfo, graphs map[string]*propertyGraphMeta) []PropertyGraphInfo {
-	if len(graphs) == 0 {
+func appendCatalogPropertyGraphInfos(dst []PropertyGraphInfo, graphs *nameTable[*propertyGraphMeta]) []PropertyGraphInfo {
+	if graphs.len() == 0 {
 		return dst
 	}
 	start := len(dst)
-	if cap(dst)-len(dst) < len(graphs) {
-		dst = slices.Grow(dst, len(graphs))
+	if cap(dst)-len(dst) < graphs.len() {
+		dst = slices.Grow(dst, graphs.len())
 	}
-	for name, meta := range graphs {
+	for name, meta := range graphs.all {
 		if meta == nil {
 			continue
 		}
@@ -79,15 +78,15 @@ func appendCatalogPropertyGraphInfos(dst []PropertyGraphInfo, graphs map[string]
 	return dst
 }
 
-func appendPropertyGraphInfos(dst []PropertyGraphInfo, graphs map[string]*propertyGraph) []PropertyGraphInfo {
-	if len(graphs) == 0 {
+func appendPropertyGraphInfos(dst []PropertyGraphInfo, graphs *nameTable[*propertyGraph]) []PropertyGraphInfo {
+	if graphs.len() == 0 {
 		return dst
 	}
 	start := len(dst)
-	if cap(dst)-len(dst) < len(graphs) {
-		dst = slices.Grow(dst, len(graphs))
+	if cap(dst)-len(dst) < graphs.len() {
+		dst = slices.Grow(dst, graphs.len())
 	}
-	for name, p := range graphs {
+	for name, p := range graphs.all {
 		if p == nil {
 			continue
 		}
@@ -124,8 +123,8 @@ func compilePropertyGraphFromMeta(name string, meta *propertyGraphMeta) (*proper
 	return propertyGraphFromDefinition(propertyGraphDefFromMeta(name, meta))
 }
 
-func appendSortedGraphNames(dst []string, graphs map[string]*propertyGraphMeta, keep func(*propertyGraphMeta) bool) []string {
-	for name, meta := range graphs {
+func appendSortedGraphNames(dst []string, graphs *nameTable[*propertyGraphMeta], keep func(*propertyGraphMeta) bool) []string {
+	for name, meta := range graphs.all {
 		if meta != nil && (keep == nil || keep(meta)) {
 			dst = append(dst, name)
 		}
@@ -134,8 +133,8 @@ func appendSortedGraphNames(dst []string, graphs map[string]*propertyGraphMeta, 
 	return dst
 }
 
-func validatePropertyGraphTables(p *propertyGraph, tables map[string]*table, revalidating bool) error {
-	v, e := tables[p.Vertices], tables[p.Edges]
+func (p *propertyGraph) validateTables(tables *nameTable[*table], revalidating bool) error {
+	v, e := tables.get(p.Vertices), tables.get(p.Edges)
 	if v == nil || e == nil {
 		if revalidating {
 			return fmt.Errorf("vibedb: SQL catalog property graph %q references missing table", p.Name)
@@ -171,57 +170,57 @@ func validatePropertyGraphTables(p *propertyGraph, tables map[string]*table, rev
 }
 
 func (d *database) validatePropertyGraphCatalog() error {
-	if len(d.catalog.PropertyGraphs) == 0 {
+	if d.catalog.PropertyGraphs.len() == 0 {
 		return nil
 	}
-	if err := checkCatalogPropertyGraphCount(len(d.catalog.PropertyGraphs)); err != nil {
+	if err := checkCatalogPropertyGraphCount(d.catalog.PropertyGraphs.len()); err != nil {
 		return err
 	}
 	if d.propertyGraphs == nil {
-		d.propertyGraphs = make(map[string]*propertyGraph, len(d.catalog.PropertyGraphs))
+		d.propertyGraphs = newNameTable[*propertyGraph](d.catalog.PropertyGraphs.len())
 	}
 	var stackNames [8]string
 	names := stackNames[:0]
-	if len(d.catalog.PropertyGraphs) > len(stackNames) {
-		names = make([]string, 0, len(d.catalog.PropertyGraphs))
+	if d.catalog.PropertyGraphs.len() > len(stackNames) {
+		names = make([]string, 0, d.catalog.PropertyGraphs.len())
 	}
 	names = appendSortedGraphNames(names, d.catalog.PropertyGraphs, nil)
 	for _, name := range names {
-		meta := d.catalog.PropertyGraphs[name]
-		if _, exists := d.tables[name]; exists {
+		meta := d.catalog.PropertyGraphs.get(name)
+		if _, exists := d.tables.find(name); exists {
 			return fmt.Errorf("vibedb: SQL catalog relation %q is both a table and a property graph", name)
 		}
-		if _, exists := d.catalog.Views[name]; exists {
+		if _, exists := d.catalog.Views.find(name); exists {
 			return fmt.Errorf("vibedb: SQL catalog relation %q is both a view and a property graph", name)
 		}
-		if _, exists := d.catalog.Sequences[name]; exists {
+		if _, exists := d.catalog.Sequences.find(name); exists {
 			return fmt.Errorf("vibedb: SQL catalog relation %q is both a sequence and a property graph", name)
 		}
 		p, err := compilePropertyGraphFromMeta(name, meta)
 		if err != nil {
 			return fmt.Errorf("vibedb: revalidate SQL catalog property graph %q: %w", name, err)
 		}
-		if err := validatePropertyGraphTables(p, d.tables, true); err != nil {
+		if err := p.validateTables(d.tables, true); err != nil {
 			return err
 		}
-		d.propertyGraphs[name] = p
+		d.propertyGraphs.set(name, p)
 	}
 	return nil
 }
 
 func (c *conn) hasPersistentPropertyGraphs() bool {
 	if c.memory != nil {
-		return c.temps != nil && len(c.temps.propertyGraphs) != 0
+		return c.temps != nil && c.temps.propertyGraphs.len() != 0
 	}
 	if c.tx != nil && c.tx.ddl != nil && c.tx.ddl.propertyGraphsCloned {
-		return len(c.tx.propertyGraphs) != 0
+		return c.tx.propertyGraphs.len() != 0
 	}
 	if c.tx != nil && c.tx.layoutEpoch != nil {
-		return len(c.tx.layoutEpoch.propertyGraphs) != 0
+		return c.tx.layoutEpoch.propertyGraphs.len() != 0
 	}
 	if c.db != nil {
 		if epoch := c.db.layoutEpoch.Load(); epoch != nil {
-			return len(epoch.propertyGraphs) != 0
+			return epoch.propertyGraphs.len() != 0
 		}
 	}
 	return false
@@ -236,13 +235,13 @@ func (c *conn) lookupPersistentPropertyGraphFast(ctx context.Context, name strin
 		if c.temps == nil {
 			return nil, nil, nil, nil
 		}
-		return c.temps.propertyGraphs[name], nil, nil, nil
+		return c.temps.propertyGraphs.get(name), nil, nil, nil
 	}
 	if c.db == nil || c.pointRead != nil {
 		return nil, nil, nil, nil
 	}
 	if c.tx != nil && c.tx.ddl != nil && c.tx.ddl.propertyGraphsCloned {
-		meta := c.tx.propertyGraphs[name]
+		meta := c.tx.propertyGraphs.get(name)
 		if meta == nil {
 			return nil, nil, nil, nil
 		}
@@ -259,14 +258,14 @@ func (c *conn) lookupPersistentPropertyGraphFast(ctx context.Context, name strin
 		if compiled := epoch.compiledPropertyGraph(name); compiled != nil {
 			return compiled.graph, compiled, epoch, nil
 		}
-		if epoch.propertyGraphs[name] == nil {
+		if epoch.propertyGraphs.get(name) == nil {
 			return nil, nil, nil, nil
 		}
 	}
 	if err := rlockContext(ctx, &c.db.mu); err != nil {
 		return nil, nil, nil, err
 	}
-	p := c.db.propertyGraphs[name]
+	p := c.db.propertyGraphs.get(name)
 	c.db.mu.RUnlock()
 	return p, nil, nil, nil
 }
@@ -324,12 +323,12 @@ func (c *conn) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlas
 		return c.execSessionGraph(ctx, tree)
 	}
 	if tree.Kind == sqlast.KindDropPropertyGraph && tree.DropPropertyGraph != nil {
-		if g := c.sessionGraphs(); g != nil && g.names[tree.DropPropertyGraph.Name] != nil {
+		if g := c.sessionGraphs(); g != nil && g.names.get(tree.DropPropertyGraph.Name) != nil {
 			if c.inActiveTx() {
 				return result{}, errors.New("vibedb: declare or drop a session graph outside a transaction")
 			}
-			delete(g.names, tree.DropPropertyGraph.Name)
-			if len(g.names) == 0 && !c.hasPersistentPropertyGraphs() {
+			g.names.remove(tree.DropPropertyGraph.Name)
+			if g.names.len() == 0 && !c.hasPersistentPropertyGraphs() {
 				c.releaseSessionGraphs()
 			}
 			return result{}, nil
@@ -366,41 +365,41 @@ func (c *conn) execMemoryPropertyGraphDDL(ctx context.Context, src string, tree 
 		return result{}, ErrReadOnlyTransaction
 	}
 	if drop := tree.DropPropertyGraph; drop != nil {
-		if tbl := tc.tables[drop.Name]; tbl != nil {
-			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, memoryTableObjectKind(tbl))
+		if tbl := tc.tables.get(drop.Name); tbl != nil {
+			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tbl.objectKind())
 		}
-		if tc.views[drop.Name] != nil {
+		if tc.views.get(drop.Name) != nil {
 			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "view")
 		}
-		if tc.sequences[drop.Name] != nil {
+		if tc.sequences.get(drop.Name) != nil {
 			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "sequence")
 		}
-		if tc.propertyGraphs[drop.Name] == nil {
+		if tc.propertyGraphs.get(drop.Name) == nil {
 			if drop.IfExists {
 				return result{}, nil
 			}
 			return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphNotFound, drop.Name)
 		}
 		tc.beforeWrite()
-		delete(tc.propertyGraphs, drop.Name)
+		tc.propertyGraphs.remove(drop.Name)
 		tc.epoch++
 		return result{}, nil
 	}
 	d := tree.CreatePropertyGraph
-	if d.IfNotExists && tc.propertyGraphs[d.Name] != nil {
+	if d.IfNotExists && tc.propertyGraphs.get(d.Name) != nil {
 		return result{}, nil
 	}
-	if err := checkMemoryPropertyGraphNameAvailable(tc, d.Name, d.Pos); err != nil {
+	if err := tc.checkPropertyGraphNameAvailable(d.Name, d.Pos); err != nil {
 		return result{}, err
 	}
-	if err := checkCatalogPropertyGraphCount(len(tc.propertyGraphs) + 1); err != nil {
+	if err := checkCatalogPropertyGraphCount(tc.propertyGraphs.len() + 1); err != nil {
 		return result{}, err
 	}
 	p, err := newPropertyGraph(d, src)
 	if err != nil {
 		return result{}, err
 	}
-	v, e := tc.tables[p.Vertices], tc.tables[p.Edges]
+	v, e := tc.tables.get(p.Vertices), tc.tables.get(p.Edges)
 	if v == nil || e == nil {
 		return result{}, ErrTableNotFound
 	}
@@ -412,24 +411,24 @@ func (c *conn) execMemoryPropertyGraphDDL(ctx context.Context, src string, tree 
 	}
 	tc.beforeWrite()
 	if tc.propertyGraphs == nil {
-		tc.propertyGraphs = make(map[string]*propertyGraph)
+		tc.propertyGraphs = newNameTable[*propertyGraph](0)
 	}
-	tc.propertyGraphs[p.Name] = p
+	tc.propertyGraphs.set(p.Name, p)
 	tc.epoch++
 	return result{}, nil
 }
 
-func checkMemoryPropertyGraphNameAvailable(tc *tempCatalog, name string, pos int) error {
-	if tc.propertyGraphs[name] != nil {
+func (tc *tempCatalog) checkPropertyGraphNameAvailable(name string, pos int) error {
+	if tc.propertyGraphs.get(name) != nil {
 		return fmt.Errorf("%w: %q", ErrPropertyGraphExists, name)
 	}
-	if tc.tables[name] != nil || tc.views[name] != nil || tc.sequences[name] != nil {
+	if tc.tables.get(name) != nil || tc.views.get(name) != nil || tc.sequences.get(name) != nil {
 		return fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, name)
 	}
 	return nil
 }
 
-func memoryTableObjectKind(t *tempTable) string {
+func (t *tempTable) objectKind() string {
 	if t != nil && t.materialization != nil {
 		return "materialized view"
 	}
@@ -440,48 +439,48 @@ func (d *database) createPropertyGraphLocked(ctx context.Context, src string, st
 	if err := contextCheckpoint(ctx); err != nil {
 		return result{}, err
 	}
-	if stmt.IfNotExists && d.catalog.PropertyGraphs[stmt.Name] != nil {
+	if stmt.IfNotExists && d.catalog.PropertyGraphs.get(stmt.Name) != nil {
 		return result{}, nil
 	}
-	if _, exists := d.catalog.PropertyGraphs[stmt.Name]; exists {
+	if _, exists := d.catalog.PropertyGraphs.find(stmt.Name); exists {
 		return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphExists, stmt.Name)
 	}
-	if _, exists := d.tables[stmt.Name]; exists {
+	if _, exists := d.tables.find(stmt.Name); exists {
 		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
 	}
-	if _, exists := d.catalog.Views[stmt.Name]; exists {
+	if _, exists := d.catalog.Views.find(stmt.Name); exists {
 		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
 	}
-	if _, exists := d.catalog.Sequences[stmt.Name]; exists {
+	if _, exists := d.catalog.Sequences.find(stmt.Name); exists {
 		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
 	}
-	if err := checkCatalogPropertyGraphCount(len(d.catalog.PropertyGraphs) + 1); err != nil {
+	if err := checkCatalogPropertyGraphCount(d.catalog.PropertyGraphs.len() + 1); err != nil {
 		return result{}, err
 	}
 	p, err := newPropertyGraph(stmt, src)
 	if err != nil {
 		return result{}, err
 	}
-	if err := validatePropertyGraphTables(p, d.tables, false); err != nil {
+	if err := p.validateTables(d.tables, false); err != nil {
 		return result{}, err
 	}
 	meta := propertyGraphMetaFromDef(p.SessionGraphDefinition)
 	if d.catalog.PropertyGraphs == nil {
-		d.catalog.PropertyGraphs = make(map[string]*propertyGraphMeta)
+		d.catalog.PropertyGraphs = newNameTable[*propertyGraphMeta](0)
 	}
 	if d.propertyGraphs == nil {
-		d.propertyGraphs = make(map[string]*propertyGraph)
+		d.propertyGraphs = newNameTable[*propertyGraph](0)
 	}
-	d.catalog.PropertyGraphs[p.Name] = meta
-	d.propertyGraphs[p.Name] = p
+	d.catalog.PropertyGraphs.set(p.Name, meta)
+	d.propertyGraphs.set(p.Name, p)
 	d.catalogWritePending = true
 	if _, err := d.persistCatalogLocked(); err != nil {
 		if !d.catalogWritePending {
 			d.advanceLayoutEpochLocked()
 			return result{}, err
 		}
-		delete(d.catalog.PropertyGraphs, p.Name)
-		delete(d.propertyGraphs, p.Name)
+		d.catalog.PropertyGraphs.remove(p.Name)
+		d.propertyGraphs.remove(p.Name)
 		d.catalogWritePending = false
 		return result{}, err
 	}
@@ -493,34 +492,34 @@ func (d *database) dropPropertyGraphLocked(ctx context.Context, drop *sqlast.Dro
 	if err := contextCheckpoint(ctx); err != nil {
 		return result{}, err
 	}
-	if tbl, exists := d.tables[drop.Name]; exists {
-		return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tableObjectKind(tbl))
+	if tbl, exists := d.tables.find(drop.Name); exists {
+		return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tbl.objectKind())
 	}
-	if _, exists := d.catalog.Views[drop.Name]; exists {
+	if _, exists := d.catalog.Views.find(drop.Name); exists {
 		return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "view")
 	}
-	if _, exists := d.catalog.Sequences[drop.Name]; exists {
+	if _, exists := d.catalog.Sequences.find(drop.Name); exists {
 		return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "sequence")
 	}
-	oldMeta, exists := d.catalog.PropertyGraphs[drop.Name]
+	oldMeta, exists := d.catalog.PropertyGraphs.find(drop.Name)
 	if !exists {
 		if drop.IfExists {
 			return result{}, nil
 		}
 		return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphNotFound, drop.Name)
 	}
-	oldGraph := d.propertyGraphs[drop.Name]
-	delete(d.catalog.PropertyGraphs, drop.Name)
-	delete(d.propertyGraphs, drop.Name)
+	oldGraph := d.propertyGraphs.get(drop.Name)
+	d.catalog.PropertyGraphs.remove(drop.Name)
+	d.propertyGraphs.remove(drop.Name)
 	d.catalogWritePending = true
 	if _, err := d.persistCatalogLocked(); err != nil {
 		if !d.catalogWritePending {
 			d.advanceLayoutEpochLocked()
 			return result{}, err
 		}
-		d.catalog.PropertyGraphs[drop.Name] = oldMeta
+		d.catalog.PropertyGraphs.set(drop.Name, oldMeta)
 		if oldGraph != nil {
-			d.propertyGraphs[drop.Name] = oldGraph
+			d.propertyGraphs.set(drop.Name, oldGraph)
 		}
 		d.catalogWritePending = false
 		return result{}, err
@@ -529,9 +528,9 @@ func (d *database) dropPropertyGraphLocked(ctx context.Context, drop *sqlast.Dro
 	return result{}, nil
 }
 
-func firstDependentPropertyGraph(graphs map[string]*propertyGraphMeta, tableName string) string {
+func firstDependentPropertyGraph(graphs *nameTable[*propertyGraphMeta], tableName string) string {
 	var first string
-	for name, meta := range graphs {
+	for name, meta := range graphs.all {
 		if meta == nil {
 			continue
 		}
@@ -544,9 +543,9 @@ func firstDependentPropertyGraph(graphs map[string]*propertyGraphMeta, tableName
 	return first
 }
 
-func firstDependentMemoryPropertyGraph(graphs map[string]*propertyGraph, tableName string) string {
+func firstDependentMemoryPropertyGraph(graphs *nameTable[*propertyGraph], tableName string) string {
 	var first string
-	for name, p := range graphs {
+	for name, p := range graphs.all {
 		if p == nil {
 			continue
 		}
@@ -581,27 +580,27 @@ func (d *database) dropDependentPropertyGraphsLocked(tableName string) []dropped
 	}
 	dropped := make([]droppedPropertyGraph, len(names))
 	for i, name := range names {
-		dropped[i] = droppedPropertyGraph{name: name, meta: d.catalog.PropertyGraphs[name], graph: d.propertyGraphs[name]}
-		delete(d.catalog.PropertyGraphs, name)
-		delete(d.propertyGraphs, name)
+		dropped[i] = droppedPropertyGraph{name: name, meta: d.catalog.PropertyGraphs.get(name), graph: d.propertyGraphs.get(name)}
+		d.catalog.PropertyGraphs.remove(name)
+		d.propertyGraphs.remove(name)
 	}
 	return dropped
 }
 
 func (d *database) restorePropertyGraphsLocked(dropped []droppedPropertyGraph) {
 	for _, item := range dropped {
-		d.catalog.PropertyGraphs[item.name] = item.meta
+		d.catalog.PropertyGraphs.set(item.name, item.meta)
 		if item.graph != nil {
-			d.propertyGraphs[item.name] = item.graph
+			d.propertyGraphs.set(item.name, item.graph)
 		}
 	}
 }
 
 func (d *database) checkDropIndexPropertyGraphLocked(tableName, indexName string) error {
-	if len(d.catalog.PropertyGraphs) == 0 {
+	if d.catalog.PropertyGraphs.len() == 0 {
 		return nil
 	}
-	edge := d.tables[tableName]
+	edge := d.tables.get(tableName)
 	if edge == nil || edge.meta == nil {
 		return nil
 	}
@@ -613,7 +612,7 @@ func (d *database) checkDropIndexPropertyGraphLocked(tableName, indexName string
 		return nil
 	}
 	for _, name := range names {
-		meta := d.catalog.PropertyGraphs[name]
+		meta := d.catalog.PropertyGraphs.get(name)
 		hasOther := false
 		for _, idx := range edge.meta.Indexes {
 			if idx.Name == indexName {
@@ -632,7 +631,7 @@ func (d *database) checkDropIndexPropertyGraphLocked(tableName, indexName string
 }
 
 func checkPropertyGraphsForTableAlter(
-	graphs map[string]*propertyGraphMeta,
+	graphs *nameTable[*propertyGraphMeta],
 	tableName string,
 	action sqlast.AlterTableAction,
 	colPtr string,
@@ -640,7 +639,7 @@ func checkPropertyGraphsForTableAlter(
 	otherMeta func(name string) *tableMeta,
 	requireSourceIndex bool,
 ) error {
-	if len(graphs) == 0 {
+	if graphs.len() == 0 {
 		return nil
 	}
 	var stackNames [8]string
@@ -651,7 +650,7 @@ func checkPropertyGraphsForTableAlter(
 		return nil
 	}
 	for _, name := range names {
-		meta := graphs[name]
+		meta := graphs.get(name)
 		if action == sqlast.AlterRenameTable {
 			return fmt.Errorf("%w: cannot rename table %q because property graph %q depends on it", ErrDependentObjects, tableName, name)
 		}
@@ -788,13 +787,13 @@ func (t *tx) recordBasePropertyGraphLocked(name string) {
 	}
 	rec.flags |= ddlGraphHasBase
 	if t.layoutEpoch != nil {
-		rec.base = t.layoutEpoch.propertyGraphs[name]
+		rec.base = t.layoutEpoch.propertyGraphs.get(name)
 		return
 	}
-	rec.base = t.conn.db.catalog.PropertyGraphs[name]
+	rec.base = t.conn.db.catalog.PropertyGraphs.get(name)
 }
 
-func (t *tx) ensurePropertyGraphsClonedLocked() map[string]*propertyGraphMeta {
+func (t *tx) ensurePropertyGraphsClonedLocked() *nameTable[*propertyGraphMeta] {
 	ddl := t.ensureDDLState()
 	if ddl.propertyGraphsCloned {
 		return t.propertyGraphs
@@ -803,15 +802,15 @@ func (t *tx) ensurePropertyGraphsClonedLocked() map[string]*propertyGraphMeta {
 	if t.layoutEpoch != nil {
 		base = t.layoutEpoch.propertyGraphs
 	}
-	t.propertyGraphs = maps.Clone(base)
+	t.propertyGraphs = base.clone()
 	if t.propertyGraphs == nil {
-		t.propertyGraphs = make(map[string]*propertyGraphMeta)
+		t.propertyGraphs = newNameTable[*propertyGraphMeta](0)
 	}
 	ddl.propertyGraphsCloned = true
 	return t.propertyGraphs
 }
 
-func (t *tx) effectivePropertyGraphsLocked() map[string]*propertyGraphMeta {
+func (t *tx) effectivePropertyGraphsLocked() *nameTable[*propertyGraphMeta] {
 	if t.ddl != nil && t.ddl.propertyGraphsCloned {
 		return t.propertyGraphs
 	}
@@ -846,16 +845,16 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 		}
 	}
 	if drop := tree.DropPropertyGraph; drop != nil {
-		if tbl, exists := effTables[drop.Name]; exists {
-			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tableObjectKind(tbl))
+		if tbl, exists := effTables.find(drop.Name); exists {
+			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, tbl.objectKind())
 		}
-		if _, exists := effViews[drop.Name]; exists {
+		if _, exists := effViews.find(drop.Name); exists {
 			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "view")
 		}
 		if t.effectiveSequenceExistsLocked(drop.Name) {
 			return result{}, wrongDropPropertyGraphObjectType(drop.Name, drop.Pos, "sequence")
 		}
-		if effGraphs[drop.Name] == nil {
+		if effGraphs.get(drop.Name) == nil {
 			if drop.IfExists {
 				return result{}, nil
 			}
@@ -863,42 +862,42 @@ func (t *tx) execPropertyGraphDDL(ctx context.Context, src string, tree *sqlast.
 		}
 		t.recordBasePropertyGraphLocked(drop.Name)
 		graphs := t.ensurePropertyGraphsClonedLocked()
-		delete(graphs, drop.Name)
+		graphs.remove(drop.Name)
 		t.ddl.markGraphDropped(drop.Name)
 		t.ddl.opCount++
 		return result{}, nil
 	}
 	stmt := tree.CreatePropertyGraph
-	if stmt.IfNotExists && effGraphs[stmt.Name] != nil {
+	if stmt.IfNotExists && effGraphs.get(stmt.Name) != nil {
 		return result{}, nil
 	}
-	if _, exists := effGraphs[stmt.Name]; exists {
+	if _, exists := effGraphs.find(stmt.Name); exists {
 		return result{}, fmt.Errorf("%w: %q", ErrPropertyGraphExists, stmt.Name)
 	}
-	if _, exists := effTables[stmt.Name]; exists {
+	if _, exists := effTables.find(stmt.Name); exists {
 		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
 	}
-	if _, exists := effViews[stmt.Name]; exists {
+	if _, exists := effViews.find(stmt.Name); exists {
 		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
 	}
 	if t.effectiveSequenceExistsLocked(stmt.Name) {
 		return result{}, fmt.Errorf("%w: relation %q already exists", ErrPropertyGraphExists, stmt.Name)
 	}
-	if err := checkCatalogPropertyGraphCount(len(effGraphs) + 1); err != nil {
+	if err := checkCatalogPropertyGraphCount(effGraphs.len() + 1); err != nil {
 		return result{}, err
 	}
 	p, err := newPropertyGraph(stmt, src)
 	if err != nil {
 		return result{}, err
 	}
-	if err := validatePropertyGraphTables(p, effTables, false); err != nil {
+	if err := p.validateTables(effTables, false); err != nil {
 		return result{}, err
 	}
 	t.recordBasePropertyGraphLocked(p.Name)
 	t.recordBaseTableLocked(p.Vertices)
 	t.recordBaseTableLocked(p.Edges)
 	graphs := t.ensurePropertyGraphsClonedLocked()
-	graphs[p.Name] = propertyGraphMetaFromDef(p.SessionGraphDefinition)
+	graphs.set(p.Name, propertyGraphMetaFromDef(p.SessionGraphDefinition))
 	t.ddl.markGraphCreated(p.Name)
 	t.ddl.opCount++
 	return result{}, nil

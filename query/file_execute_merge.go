@@ -108,7 +108,7 @@ func (m *fileMerge) consume(part filePartial) {
 	}
 	err := part.err
 	if err == nil {
-		err = cancellationError(m.e.Options.Cancel)
+		err = m.e.Options.Cancel.err()
 	}
 	if err == nil {
 		err = m.fold(part)
@@ -126,7 +126,7 @@ func (m *fileMerge) fold(part filePartial) error {
 	switch {
 	case p.grouped:
 		for i := range part.groups {
-			if err := cancellationCheckpoint(e.Options.Cancel, i); err != nil {
+			if err := e.Options.Cancel.checkpoint(i); err != nil {
 				return err
 			}
 			g := &part.groups[i]
@@ -189,7 +189,7 @@ func (m *fileMerge) fold(part filePartial) error {
 				admit = min(admit, max(p.limit-m.resultRows, 0))
 			}
 			for i := 0; i < admit; i++ {
-				if err := cancellationCheckpoint(e.Options.Cancel, i); err != nil {
+				if err := e.Options.Cancel.checkpoint(i); err != nil {
 					return err
 				}
 				payload, ok := fileResultPayloadBytes(part.rows[i])
@@ -244,10 +244,10 @@ func (m *fileMerge) fold(part filePartial) error {
 			m.compactAt ^= 1
 			survivors.rewind()
 			for i := range m.rows {
-				if err := cancellationCheckpoint(e.Options.Cancel, i); err != nil {
+				if err := e.Options.Cancel.checkpoint(i); err != nil {
 					return err
 				}
-				repacked, err := repackRow(survivors, m.rows[i])
+				repacked, err := survivors.repackRow(m.rows[i])
 				if err != nil {
 					return err
 				}

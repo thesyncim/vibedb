@@ -151,7 +151,7 @@ func TestReplicatedServerFusesReadProbeAndDynamicServingAuthorization(t *testing
 		MaxValueBytes: 1024,
 	}
 	response := server.executeReplicated(t.Context(), request)
-	if response.Kind != ReplicatedReadFound || !validReplicatedResponse(response) ||
+	if response.Kind != ReplicatedReadFound || !response.valid() ||
 		owner.probeCalls.Load() != 0 || authorityCalls.Load() != 1 {
 		t.Fatalf("allowed response=%+v probes=%d authority=%d",
 			response, owner.probeCalls.Load(), authorityCalls.Load())
@@ -312,7 +312,7 @@ func TestReplicatedServerServesFoundEmptyReadWithoutConflatingMiss(t *testing.T)
 		MinimumApplied: 10, MaxValueBytes: 1024}
 	response := server.executeReplicated(context.Background(), request)
 	if response.Kind != ReplicatedReadFound || response.ReadApplied != 12 ||
-		len(response.Value) != 0 || !validReplicatedResponse(response) ||
+		len(response.Value) != 0 || !response.valid() ||
 		response.State.Fence != request.Fence || response.State.Applied != 12 ||
 		response.State.Commit != 12 || owner.probeCalls.Load() != 0 {
 		t.Fatalf("response=%+v", response)
@@ -320,7 +320,7 @@ func TestReplicatedServerServesFoundEmptyReadWithoutConflatingMiss(t *testing.T)
 	owner.readResult.Found = false
 	response = server.executeReplicated(context.Background(), request)
 	if response.Kind != ReplicatedReadMissing || response.ReadApplied != 12 ||
-		!validReplicatedResponse(response) || owner.probeCalls.Load() != 0 {
+		!response.valid() || owner.probeCalls.Load() != 0 {
 		t.Fatalf("miss response=%+v", response)
 	}
 }
@@ -345,14 +345,14 @@ func TestReplicatedServerSuccessfulBatchReadUsesAcceptedFenceWithoutRefresh(t *t
 		BatchRead:      packed,
 		MinimumApplied: 10, MaxValueBytes: 1024,
 	}
-	if !validReplicatedRequest(request) {
+	if !request.valid() {
 		t.Fatal("batch-read fixture is not a valid wire request")
 	}
 	response := testReplicatedServer(owner).executeReplicated(t.Context(), request)
 	if response.Kind != ReplicatedReadBatchResult || response.ReadApplied != 12 ||
 		response.State.Fence != request.Fence || response.State.Applied != 12 ||
 		response.State.Commit != 12 || owner.probeCalls.Load() != 0 ||
-		!validReplicatedResponse(response) {
+		!response.valid() {
 		t.Fatalf("response=%+v probes=%d", response, owner.probeCalls.Load())
 	}
 }
@@ -369,14 +369,14 @@ func TestReplicatedServerSuccessfulExecutionPinReadUsesAcceptedFenceWithoutRefre
 			Pin: executionpin.PinID{1}, MinimumApplied: 10,
 		},
 	}
-	if !validReplicatedRequest(request) {
+	if !request.valid() {
 		t.Fatal("execution-pin fixture is not a valid wire request")
 	}
 	response := testReplicatedServer(owner).executeReplicated(t.Context(), request)
 	if response.Kind != ReplicatedExecutionPinReadResult || response.ReadApplied != 12 ||
 		response.State.Fence != request.Fence || response.State.Applied != 12 ||
 		response.State.Commit != 12 || owner.probeCalls.Load() != 0 ||
-		!validReplicatedResponse(response) {
+		!response.valid() {
 		t.Fatalf("response=%+v probes=%d", response, owner.probeCalls.Load())
 	}
 }
@@ -399,7 +399,7 @@ func TestReplicatedServerPreservesTypedPointReadBounds(t *testing.T) {
 			response := server.executeReplicated(context.Background(), request)
 			if response.Kind != ReplicatedRefusal || response.Refusal != test.refusal ||
 				!response.HasState || response.State.Applied != state.Status.Applied ||
-				!validReplicatedResponse(response) || owner.probeCalls.Load() != 1 {
+				!response.valid() || owner.probeCalls.Load() != 1 {
 				t.Fatalf("response=%+v", response)
 			}
 		})
@@ -595,7 +595,7 @@ func TestReplicatedServerFusesProposalProbeAndDynamicServingAuthorization(t *tes
 	response := server.executeReplicated(context.Background(), request)
 	if response.Kind != ReplicatedCompletion || response.State.Applied != 9 ||
 		response.State.Commit != 9 || response.State.CheckpointApplied != 7 ||
-		!validReplicatedResponse(response) || owner.probeCalls.Load() != 0 ||
+		!response.valid() || owner.probeCalls.Load() != 0 ||
 		owner.authorizedCalls.Load() != 1 || authorityCalls.Load() != 1 {
 		t.Fatalf("fused response=%+v probes=%d submissions=%d authority=%d",
 			response, owner.probeCalls.Load(), owner.authorizedCalls.Load(), authorityCalls.Load())
@@ -787,7 +787,7 @@ func TestReplicatedServerCountsExceptionalProposalDowngrades(t *testing.T) {
 		server := testReplicatedServer(owner)
 		response := server.executeReplicated(context.Background(), request)
 		if response.Kind != ReplicatedCompletion || response.State.Applied != 9 ||
-			response.State.Commit != 9 || !validReplicatedResponse(response) ||
+			response.State.Commit != 9 || !response.valid() ||
 			owner.probeCalls.Load() != 1 {
 			t.Fatalf("response=%+v stats=%+v", response, server.Stats())
 		}
@@ -828,7 +828,7 @@ func TestReplicatedServerCountsExceptionalProposalDowngrades(t *testing.T) {
 		if response.Kind != ReplicatedRefusal ||
 			response.Refusal != ReplicatedRefusalAdmissionBound ||
 			response.Outcome != (raftserve.Outcome{}) ||
-			stats.ProposalInvalidDeterministic != 0 || !validReplicatedResponse(response) {
+			stats.ProposalInvalidDeterministic != 0 || !response.valid() {
 			t.Fatalf("response=%+v stats=%+v", response, stats)
 		}
 	})
@@ -843,7 +843,7 @@ func TestReplicatedServerCountsExceptionalProposalDowngrades(t *testing.T) {
 		if response.Kind != ReplicatedRefusal ||
 			response.Refusal != ReplicatedRefusalExecutionPinRefused ||
 			response.Outcome != (raftserve.Outcome{}) || !response.HasState ||
-			stats.ProposalInvalidDeterministic != 0 || !validReplicatedResponse(response) {
+			stats.ProposalInvalidDeterministic != 0 || !response.valid() {
 			t.Fatalf("response=%+v stats=%+v", response, stats)
 		}
 		// The response round-trips the native codec unchanged.
@@ -872,7 +872,7 @@ func TestReplicatedServerCountsExceptionalProposalDowngrades(t *testing.T) {
 			response.Refusal != ReplicatedRefusalRouteGateDraining ||
 			response.Outcome != (raftserve.Outcome{}) || !response.HasState ||
 			stats.ProposalInvalidDeterministic != 0 || stats.ProposalUnknownSubmit != 0 ||
-			!validReplicatedResponse(response) {
+			!response.valid() {
 			t.Fatalf("response=%+v stats=%+v", response, stats)
 		}
 		var encoded bytes.Buffer
@@ -914,7 +914,7 @@ func TestReplicatedServerCountsExceptionalProposalDowngrades(t *testing.T) {
 		if response.Kind != ReplicatedRefusal ||
 			response.Refusal != ReplicatedRefusalDeterministic ||
 			response.State.Applied != 9 || response.State.Commit != 9 ||
-			!validReplicatedResponse(response) {
+			!response.valid() {
 			t.Fatalf("response=%+v stats=%+v", response, server.Stats())
 		}
 	})

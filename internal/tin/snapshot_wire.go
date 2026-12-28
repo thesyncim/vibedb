@@ -23,7 +23,7 @@ import (
 //	  (sorted in spellIdx order; FNV-1a/64 term hashes are recomputed on decode)
 //	docs: nDocs u32 | [ docID u64 | length u32 | nTerms u32 | terms[nTerms] u64 ]...
 //	post: nPost u32 | [ hash u64 | kind u8 (1=sealed, 0=open) | payload ]...
-//	  sealed payload: byteLen u32 | MarshalSealed bytes
+//	  sealed payload: byteLen u32 | tinS bytes
 //	  open payload:   n u32 | ids[n] u64 | off[n+1] u32 | nPos u32 | pos[nPos] u32
 //	crc32c (4 bytes LE over all preceding bytes)
 const (
@@ -55,7 +55,7 @@ func commonPrefixLenBytes(a, b []byte) int {
 // slice that UnmarshalSnapshot restores directly without re-tokenizing or
 // re-scanning documents. The sorted vocabulary is front-coded (prefixLen +
 // suffixLen uvarints + suffix bytes) and sealed posting lists are written in
-// their compact bit-packed form via MarshalSealed.
+// their compact bit-packed tinS form.
 func (ix *Index) MarshalSnapshot() ([]byte, error) {
 	if ix == nil {
 		return nil, fmt.Errorf("tin snapshot wire: nil index")
@@ -111,7 +111,7 @@ func (ix *Index) MarshalSnapshot() ([]byte, error) {
 		p := ix.postingsOf(h)
 		out = binary.LittleEndian.AppendUint64(out, h)
 		if p.sealed != nil {
-			sealedBytes, err := MarshalSealed(p.sealed)
+			sealedBytes, err := p.sealed.marshal()
 			if err != nil {
 				return nil, fmt.Errorf("tin snapshot wire: marshal sealed term %x: %w", h, err)
 			}

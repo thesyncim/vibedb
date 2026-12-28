@@ -7,7 +7,7 @@ import (
 )
 
 // FuzzPGWireFrontendDecode fuzzes the untrusted frontend wire message framing
-// and decoding path (startup packets + message stream framing + decodeFrontend)
+// and decoding path (startup packets + message stream framing + decode)
 // for zero panics, fail-closed framing errors, and bounded allocations.
 func FuzzPGWireFrontendDecode(f *testing.F) {
 	seed := func(tag byte, body []byte) {
@@ -78,7 +78,7 @@ func FuzzPGWireFrontendDecode(f *testing.F) {
 				}
 				break
 			}
-			if err := decodeFrontend(&m, tag, body); err != nil {
+			if err := m.decode(tag, body); err != nil {
 				continue
 			}
 			checkDecoded(t, &m)

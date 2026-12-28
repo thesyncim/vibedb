@@ -61,7 +61,7 @@ func TestPGWireLiveMergeReturningStreaming(t *testing.T) {
 	}
 
 	// 2. Extended query protocol: live MERGE ... RETURNING with bound parameters.
-	extMsgs := extendedSQL(c, `
+	extMsgs := c.extendedSQL(`
 		MERGE INTO tgt AS t
 		USING (SELECT $1::int AS id, $2::text AS tag, $3::int AS val) AS s
 		ON t.id = s.id
@@ -182,7 +182,7 @@ func TestPGWireRBACEndToEndAndSQLSTATE42501(t *testing.T) {
 	expectError(t, c.query(`UPDATE secrets SET body = 'hacked' WHERE id = 1`), sqlstateInsufficientPrivilege)
 	expectError(t, c.query(`DELETE FROM secrets WHERE id = 1`), sqlstateInsufficientPrivilege)
 	// Extended protocol also maps permission denied to 42501.
-	expectError(t, extendedSQL(c, `INSERT INTO secrets (id, body) VALUES ($1::int, $2::text)`, [][]byte{[]byte("2"), []byte("nope")}), sqlstateInsufficientPrivilege)
+	expectError(t, c.extendedSQL(`INSERT INTO secrets (id, body) VALUES ($1::int, $2::text)`, [][]byte{[]byte("2"), []byte("nope")}), sqlstateInsufficientPrivilege)
 
 	// RESET ROLE restores superuser privileges.
 	if got := commandTagOf(t, requireQueryReady(t, c, `RESET ROLE`)); got != "RESET" {
@@ -212,11 +212,11 @@ func TestPGWireRBACEndToEndAndSQLSTATE42501(t *testing.T) {
 	// Extended query protocol SET ROLE / RESET ROLE and SET ROLE inside explicit tx.
 	requireQueryReady(t, c, `CREATE ROLE ext_reader`)
 	requireQueryReady(t, c, `GRANT SELECT ON secrets TO ext_reader`)
-	if got := commandTagOf(t, extendedSQL(c, `SET ROLE ext_reader`, nil)); got != "SET" {
+	if got := commandTagOf(t, c.extendedSQL(`SET ROLE ext_reader`, nil)); got != "SET" {
 		t.Fatalf("extended SET ROLE tag = %q, want %q", got, "SET")
 	}
-	expectError(t, extendedSQL(c, `DELETE FROM secrets WHERE id = 1`, nil), sqlstateInsufficientPrivilege)
-	if got := commandTagOf(t, extendedSQL(c, `SET ROLE NONE`, nil)); got != "SET" {
+	expectError(t, c.extendedSQL(`DELETE FROM secrets WHERE id = 1`, nil), sqlstateInsufficientPrivilege)
+	if got := commandTagOf(t, c.extendedSQL(`SET ROLE NONE`, nil)); got != "SET" {
 		t.Fatalf("extended SET ROLE NONE tag = %q, want %q", got, "SET")
 	}
 	requireQueryReady(t, c, `BEGIN`)
@@ -228,7 +228,7 @@ func TestPGWireRBACEndToEndAndSQLSTATE42501(t *testing.T) {
 		t.Fatalf("tx SELECT as ext_reader = %v, want [[1]]", txRows)
 	}
 	requireQueryReady(t, c, `COMMIT`)
-	if got := commandTagOf(t, extendedSQL(c, `RESET ROLE`, nil)); got != "RESET" {
+	if got := commandTagOf(t, c.extendedSQL(`RESET ROLE`, nil)); got != "RESET" {
 		t.Fatalf("extended RESET ROLE tag = %q, want %q", got, "RESET")
 	}
 	// Dropping a role with outstanding grants is refused with 2BP01 until revoked.
@@ -258,7 +258,7 @@ func TestPGWireMatViewsCatalogAndSQLSTATE55000(t *testing.T) {
 
 	// Querying unpopulated matview fails with SQLSTATE 55000 (object_not_in_prerequisite_state).
 	expectError(t, c.query(`SELECT id, amount FROM mv_orders`), sqlstateObjectNotInPrereqState)
-	expectError(t, extendedSQL(c, `SELECT id, amount FROM mv_orders`, nil), sqlstateObjectNotInPrereqState)
+	expectError(t, c.extendedSQL(`SELECT id, amount FROM mv_orders`, nil), sqlstateObjectNotInPrereqState)
 
 	// pg_catalog.pg_matviews lists mv_orders with ispopulated = false; pg_tables excludes it.
 	mvRows := queryTextRows(t, c, `SELECT schemaname, matviewname, ispopulated FROM pg_catalog.pg_matviews`)

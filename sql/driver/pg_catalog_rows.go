@@ -146,7 +146,7 @@ func populatePGClass(col *store.Table, snap *pgCatalogSnapshot) error {
 			return err
 		}
 		if t.pkIdxOID != 0 {
-			pkLen := len(tablePrimaryKeyPointers(t.meta))
+			pkLen := len(t.meta.primaryKeyPointers())
 			if err := emit(t.pkIdxOID, t.name+"_pkey", "i", false, true, pkLen, 0, float64(t.rowCount)); err != nil {
 				return err
 			}
@@ -272,7 +272,7 @@ func populatePGIndex(col *store.Table, snap *pgCatalogSnapshot) error {
 	for i := range snap.tables {
 		t := &snap.tables[i]
 		if t.pkIdxOID != 0 {
-			pkPtrs := tablePrimaryKeyPointers(t.meta)
+			pkPtrs := t.meta.primaryKeyPointers()
 			vecBuf = appendAttnumVector(vecBuf[:0], t.colByPtr, pkPtrs)
 			if err := emit(t.pkIdxOID, t.oid, len(pkPtrs), true, true, vecBuf); err != nil {
 				return err
@@ -363,7 +363,7 @@ func populatePGConstraint(col *store.Table, snap *pgCatalogSnapshot) error {
 	for i := range snap.tables {
 		t := &snap.tables[i]
 		if t.pkIdxOID != 0 {
-			pkPtrs := tablePrimaryKeyPointers(t.meta)
+			pkPtrs := t.meta.primaryKeyPointers()
 			conName := t.name + "_pkey"
 			conOID := snap.oids.oidFor("con:" + t.name + ":" + conName)
 			conkeyBuf = attnumsForPointersInto(conkeyBuf[:0], t.colByPtr, pkPtrs)
@@ -388,7 +388,7 @@ func populatePGConstraint(col *store.Table, snap *pgCatalogSnapshot) error {
 				refOID = refTbl.oid
 				refPtrs := fk.RefColumns
 				if len(refPtrs) == 0 {
-					refPtrs = tablePrimaryKeyPointers(refTbl.meta)
+					refPtrs = refTbl.meta.primaryKeyPointers()
 				}
 				confkeyBuf = attnumsForPointersInto(confkeyBuf[:0], refTbl.colByPtr, refPtrs)
 				confkey = confkeyBuf
@@ -547,7 +547,7 @@ func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 	for i := range snap.tables {
 		t := &snap.tables[i]
 		if t.pkIdxOID != 0 {
-			pkPtrs := tablePrimaryKeyPointers(t.meta)
+			pkPtrs := t.meta.primaryKeyPointers()
 			cols := make([]string, len(pkPtrs))
 			for k, ptr := range pkPtrs {
 				cols[k] = columnNameFromPointer(ptr)

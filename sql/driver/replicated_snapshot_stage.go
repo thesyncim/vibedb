@@ -93,7 +93,7 @@ func (d *Database) ResumeReplicatedSnapshotActivation(
 	if err := core.settleCatalogLocked(); err != nil {
 		return activation, false, err
 	}
-	table := core.tables[expected.UserTable]
+	table := core.tables.get(expected.UserTable)
 	if table == nil || table.collection == nil || core.replicatedApplyTable == nil {
 		return activation, false, fmt.Errorf("%w: durable activation tables", ErrReplicatedSnapshotStageProof)
 	}
@@ -249,13 +249,13 @@ func (d *Database) OpenReplicatedSnapshotStage(
 	if core.txnLog == nil || core.txnLog.Options() != expectedTxnLogOptions(expected) {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
-	t := core.tables[expected.UserTable]
+	t := core.tables.get(expected.UserTable)
 	if t == nil || t.collection == nil {
 		return nil, ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
 	if core.catalog.ReplicatedApply == nil {
 		for ordinal := range expected.Relations {
-			table := core.tables[expected.Relations[ordinal].Table]
+			table := core.tables.get(expected.Relations[ordinal].Table)
 			if table == nil || table.collection == nil || table.collection.Len() != 0 {
 				return nil, ReplicatedApplyIdentity{}, ErrReplicatedSnapshotStageProof
 			}

@@ -15,7 +15,7 @@ func ownerOlder(tsA uint64, idA RowLockOwnerID, tsB uint64, idB RowLockOwnerID) 
 	return bytes.Compare(idA[:], idB[:]) < 0
 }
 
-func collectBlockers(waiter RowLockOwnerID, slot *rowLockSlot, strength RowLockStrength, buf []RowLockOwnerID) []RowLockOwnerID {
+func (slot *rowLockSlot) collectBlockers(waiter RowLockOwnerID, strength RowLockStrength, buf []RowLockOwnerID) []RowLockOwnerID {
 	out := buf[:0]
 	if blocks(slot.exclusive, waiter, slot.exclusiveStr, strength) {
 		out = append(out, slot.exclusive)
@@ -118,17 +118,16 @@ func (gt *groupLockTable) wouldCycle(waiter RowLockOwnerID, blockers []RowLockOw
 
 // waitDieMustAbortLocked returns true if any conflicting holder on slot is
 // strictly older than (requesterTS, requesterID).
-func waitDieMustAbortLocked(
+func (slot *rowLockSlot) waitDieMustAbortLocked(
 	requesterID RowLockOwnerID,
 	requesterTS uint64,
 	strength RowLockStrength,
-	slot *rowLockSlot,
 ) bool {
 	if slot == nil {
 		return false
 	}
 	checkHolder := func(holderID RowLockOwnerID, holderLease *rowLockOwnerLease, held RowLockStrength) bool {
-		if holderID == (RowLockOwnerID{}) || holderID == requesterID || !held.conflictsWith(strength) {
+		if !blocks(holderID, requesterID, held, strength) {
 			return false
 		}
 		var holderTS uint64
@@ -148,7 +147,7 @@ func waitDieMustAbortLocked(
 	return false
 }
 
-func earliestConflictExpiryLocked(requester RowLockOwnerID, slot *rowLockSlot) time.Time {
+func (slot *rowLockSlot) earliestConflictExpiryLocked(requester RowLockOwnerID) time.Time {
 	var earliestNs int64
 	has := false
 	observe := func(holder RowLockOwnerID, lease *rowLockOwnerLease) {
@@ -250,7 +249,7 @@ func RowLockConflictHolder(err error) (RowLockOwnerID, uint64, bool) {
 }
 
 // conflictLocked builds the refusal for a conflict on slot. The slot's shard lock is held.
-func conflictLocked(slot *rowLockSlot, requester RowLockOwnerID, refusal error) error {
+func (slot *rowLockSlot) conflictLocked(requester RowLockOwnerID, refusal error) error {
 	holder := slot.exclusive
 	holderLease := slot.exclusiveLease
 	if holder == requester {

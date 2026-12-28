@@ -109,7 +109,7 @@ type neonPlan struct {
 	poolSize       int
 }
 
-func planARM64NEON(vp *VerifiedProgram) (*neonPlan, bool) {
+func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, bool) {
 	if vp == nil {
 		return nil, false
 	}
@@ -601,15 +601,15 @@ func planARM64NEON(vp *VerifiedProgram) (*neonPlan, bool) {
 // EligibleForARM64NEON reports whether vp can be compiled to the pure-register
 // 2-wide ARM64 NEON fast loop (V0..V7 only, zero spills).
 func EligibleForARM64NEON(vp *VerifiedProgram) bool {
-	_, ok := planARM64NEON(vp)
+	_, ok := vp.planARM64NEON()
 	return ok
 }
 
 // EmitARM64NEON compiles an eligible NOT-NULL VerifiedProgram into a verified
 // 4-row unrolled (2 x 2-wide) 64-bit ARM64 NEON loop (V0..V7 only, zero spills)
 // with a scalar tail for trailing 0..3 rows.
-func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
-	pl, ok := planARM64NEON(vp)
+func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
+	pl, ok := vp.planARM64NEON()
 	if !ok {
 		return nil, nil, ErrUnsupported
 	}
@@ -834,7 +834,7 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	}
 	a.patchBCond(skipVec4, a64CondLT, a.pos())
 
-	emitNEONScalarTail(&a, p, pl, regCnt, regSum, regOutPtr)
+	a.emitNEONScalarTail(p, pl, regCnt, regSum, regOutPtr)
 
 	// Epilogue.
 	if p.Sink == SinkProjectI64 {
@@ -854,7 +854,7 @@ func EmitARM64NEON(vp *VerifiedProgram) ([]uint32, []byte, error) {
 // indices in X8..X15 as the NEON vector plan; scalar-hoisted constants are
 // materialized on demand into scratch registers so tail code never clobbers
 // live value slots.
-func emitNEONScalarTail(a *a64Asm, p *Program, pl *neonPlan, regCnt, regSum, regOutPtr uint32) {
+func (a *a64Asm) emitNEONScalarTail(p *Program, pl *neonPlan, regCnt, regSum, regOutPtr uint32) {
 	nodes := p.Nodes
 	a.cmp(a64Row, a64Count)
 	skipTail := a.pos()

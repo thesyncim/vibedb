@@ -27,7 +27,7 @@ func (o *primaryUnifiedOverlay) lookupWithWide(
 	// Writer-stamped direct slot is authoritative without touching the 2 MiB
 	// o.heads table whenever its hash, bucket, key, generation, and folds match.
 	if val, disp, slot, wide, _, _, _, _, _, hit := o.probeDirectSlot(
-		uint32(bucket), hash, key, true, generation,
+		uint32(bucket), hash, key, generation,
 	); hit {
 		return val, disp, slot, wide
 	}
@@ -38,6 +38,31 @@ func (o *primaryUnifiedOverlay) lookupWithWide(
 	if head == 0 {
 		return nil, primaryUnifiedOverlayMissing, 0, false
 	}
+	record, value := o.visibleRecord(head, bucket, hash, key, generation, o.folded.Load())
+	if record == nil {
+		return nil, primaryUnifiedOverlayMissing, 0, false
+	}
+	if record.kind == primaryUnifiedOverlayDelete {
+		return nil, primaryUnifiedOverlayDeleted, record.slot, record.reservationWide != 0
+	}
+	return value, primaryUnifiedOverlayValue, record.slot, record.reservationWide != 0
+}
+
+// lookupPending is for a writer holding the current routed leaf. Looking
+// strictly past every legal generation excludes even records folded at the
+// current generation, which lookup still needs for pre-fold readers.
+func (o *primaryUnifiedOverlay) lookupPending(
+	bucket storeio.BucketID, hash uint64, key []byte,
+) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
+	return o.lookupWithWide(bucket, hash, key, math.MaxUint64)
+}
+
+// visibleRecord resolves a direct-slot miss for ordinary and projected reads.
+// The global fold ends the chain. A bucket fold only skips records, since
+// colliding buckets can share this chain.
+func (o *primaryUnifiedOverlay) visibleRecord(
+	head uint32, bucket storeio.BucketID, hash uint64, key []byte, generation, globalStale uint64,
+) (*primaryUnifiedOverlayRecord, []byte) {
 	// A fold that keeps the visible generation leaves the pre-fold and the
 	// post-fold route indistinguishable to a reader at that generation, so such
 	// a reader keeps the records that fold consumed: applied over either route
@@ -46,132 +71,38 @@ func (o *primaryUnifiedOverlay) lookupWithWide(
 	// leaves. Later generations resolve against the new base and ignore every
 	// folded record; this also lets a writer fall back structurally when an
 	// in-flight old reader temporarily prevents arena recycling.
-	globalStale := o.folded.Load()
-	stale := globalStale
-	if generation <= stale {
+	if generation <= globalStale {
 		globalStale = o.staleBoundaryBefore(generation)
-		stale = globalStale
 	}
-	if bStale := o.bucketStaleBefore(bucket, generation); bStale > stale {
-		stale = bStale
-	}
-	records := o.records
-	arena := o.arena
-	arenaLen := uint64(len(arena))
-	bucket32 := uint32(bucket)
-	keyLen := uint16(len(key))
-	for head != 0 {
+	stale := max(globalStale, o.bucketStaleBefore(bucket, generation))
+	records, arena := o.records, o.arena
+	for head != 0 && uint64(head) <= uint64(len(records)) {
 		record := &records[head-1]
 		if record.generation <= globalStale {
 			break
 		}
-		if record.generation <= stale {
-			head = record.previous
+		head = record.previous
+		if record.generation <= stale || record.generation > generation ||
+			record.hash != hash || record.bucket != uint32(bucket) || record.keyLen != uint16(len(key)) {
 			continue
 		}
-		if record.hash == hash &&
-			record.bucket == bucket32 &&
-			record.keyLen == keyLen &&
-			record.generation <= generation &&
-			uint64(record.keyOffset)+uint64(record.keyLen) <= arenaLen &&
-			bytes.Equal(
-				arena[record.keyOffset:uint32(record.keyOffset)+uint32(record.keyLen)],
-				key,
-			) {
-			end := uint64(record.valueOff) + uint64(record.valueLen)
-			if end > arenaLen {
-				return nil, primaryUnifiedOverlayMissing, 0, false
-			}
-			wide := record.reservationWide != 0
-			if record.kind == primaryUnifiedOverlayDelete {
-				return nil, primaryUnifiedOverlayDeleted, record.slot, wide
-			}
-			if record.kind != primaryUnifiedOverlayPut {
-				return nil, primaryUnifiedOverlayMissing, 0, false
-			}
-			return arena[record.valueOff:uint32(end):uint32(end)],
-				primaryUnifiedOverlayValue, record.slot, wide
+		keyEnd := uint64(record.keyOffset) + uint64(record.keyLen)
+		if keyEnd > uint64(len(arena)) || !bytes.Equal(arena[record.keyOffset:keyEnd], key) {
+			continue
 		}
-		head = record.previous
-	}
-	return nil, primaryUnifiedOverlayMissing, 0, false
-}
-
-// lookupPending returns the newest unfolded overlay record for key. Writers
-// holding the current routed leaf must use this instead of lookup: after a
-// non-recycling fold at generation G, o.folded == G and o.buckets is cleared,
-// while o.heads retains records at G for historical readers at G.
-func (o *primaryUnifiedOverlay) lookupPending(
-	bucket storeio.BucketID, hash uint64, key []byte,
-) ([]byte, primaryUnifiedOverlayDisposition, uint8) {
-	value, disposition, slot, _ := o.lookupPendingWithWide(bucket, hash, key)
-	return value, disposition, slot
-}
-
-func (o *primaryUnifiedOverlay) lookupPendingWithWide(
-	bucket storeio.BucketID, hash uint64, key []byte,
-) ([]byte, primaryUnifiedOverlayDisposition, uint8, bool) {
-	if o == nil || o.count.Load() == 0 || !o.directoryReady.Load() ||
-		len(key) == 0 || len(key) > math.MaxUint16 {
-		return nil, primaryUnifiedOverlayMissing, 0, false
-	}
-	if val, disp, slot, wide, _, _, _, _, _, hit := o.probeDirectSlot(
-		uint32(bucket), hash, key, false, 0,
-	); hit {
-		return val, disp, slot, wide
-	}
-	head := o.heads[hash&(primaryUnifiedOverlayTable-1)].Load()
-	if head == 0 {
-		return nil, primaryUnifiedOverlayMissing, 0, false
-	}
-	globalStale := o.folded.Load()
-	stale := globalStale
-	if o.hasBucketFold.Load() {
-		if slot, found := o.bucketSlot(bucket); found {
-			if bStale := o.buckets[slot].foldedGen.Load(); bStale > stale {
-				stale = bStale
-			}
-		}
-	}
-	records := o.records
-	arena := o.arena
-	arenaLen := uint64(len(arena))
-	bucket32 := uint32(bucket)
-	keyLen := uint16(len(key))
-	for head != 0 {
-		record := &records[head-1]
-		if record.generation <= globalStale {
+		end := uint64(record.valueOff) + uint64(record.valueLen)
+		if end > uint64(len(arena)) {
 			break
 		}
-		if record.generation <= stale {
-			head = record.previous
-			continue
+		switch record.kind {
+		case primaryUnifiedOverlayDelete:
+			return record, nil
+		case primaryUnifiedOverlayPut:
+			return record, arena[record.valueOff:end:end]
 		}
-		if record.hash == hash &&
-			record.bucket == bucket32 &&
-			record.keyLen == keyLen &&
-			uint64(record.keyOffset)+uint64(record.keyLen) <= arenaLen &&
-			bytes.Equal(
-				arena[record.keyOffset:uint32(record.keyOffset)+uint32(record.keyLen)],
-				key,
-			) {
-			end := uint64(record.valueOff) + uint64(record.valueLen)
-			if end > arenaLen {
-				return nil, primaryUnifiedOverlayMissing, 0, false
-			}
-			wide := record.reservationWide != 0
-			if record.kind == primaryUnifiedOverlayDelete {
-				return nil, primaryUnifiedOverlayDeleted, record.slot, wide
-			}
-			if record.kind != primaryUnifiedOverlayPut {
-				return nil, primaryUnifiedOverlayMissing, 0, false
-			}
-			return arena[record.valueOff:uint32(end):uint32(end)],
-				primaryUnifiedOverlayValue, record.slot, wide
-		}
-		head = record.previous
+		break
 	}
-	return nil, primaryUnifiedOverlayMissing, 0, false
+	return nil, nil
 }
 
 // pendingKeyReservationWide reports the newest pending fold shape for key.

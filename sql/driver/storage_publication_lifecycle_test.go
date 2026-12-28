@@ -80,14 +80,14 @@ func TestStoragePublicationCrashReopenJournalFirstStoreSecond(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = reopened.close() })
 
-			got := reopened.tables["docs"]
+			got := reopened.tables.get("docs")
 			if got == nil {
 				t.Fatal("reopen lost the catalog-owned table")
 			}
 			if test.publishStore {
 				assertAdoptedPublicationCandidate(t, got, key)
 				repaired := readMaterializationRecoveryCatalog(t, catalogPath)
-				if meta := repaired.Tables["docs"]; meta == nil || !meta.Materialized {
+				if meta := repaired.Tables.get("docs"); meta == nil || !meta.Materialized {
 					t.Fatalf("recovered catalog metadata = %+v, want materialized", meta)
 				}
 				assertPathExists(t, finalPath)
@@ -121,7 +121,7 @@ func TestDiscardTableStorageRetainsOwnershipUntilCloseCompletes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection, err := durable.Create(file, durableOptions(candidate))
+	collection, err := durable.Create(file, candidate.durableOptions())
 	if err != nil {
 		_ = file.Close()
 		t.Fatal(err)
@@ -219,7 +219,7 @@ func TestRetiredConnectorTransfersIncompleteTerminalCloseToProcessOwner(t *testi
 
 	database := connector.db
 	database.mu.RLock()
-	collection := database.tables["docs"].collection
+	collection := database.tables.get("docs").collection
 	database.mu.RUnlock()
 	closeFailure := errors.New("injected retryable terminal close")
 	var closeCalls atomic.Int32
@@ -268,9 +268,9 @@ func TestTerminalCloseDrainsRetiredPathsAfterCompletedStickyError(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection, err := durable.Create(file, durableOptions(&table{
+	collection, err := durable.Create(file, (&table{
 		meta: &tableMeta{PrimaryKey: "/id"},
-	}))
+	}).durableOptions())
 	if err != nil {
 		_ = file.Close()
 		t.Fatal(err)
@@ -325,7 +325,7 @@ func prepareUnmaterializedPublicationTable(
 	if createErr == nil {
 		createErr = database.ensureDataDir()
 	}
-	table := database.tables["docs"]
+	table := database.tables.get("docs")
 	var finalPath string
 	if table != nil {
 		finalPath = database.tablePathForMeta(table.meta)
@@ -357,7 +357,7 @@ func buildClosedPublicationCandidate(
 		t.Fatal(err)
 	}
 	tmpPath := file.Name()
-	collection, err := durable.Create(file, durableOptions(table))
+	collection, err := durable.Create(file, table.durableOptions())
 	if err != nil {
 		_ = file.Close()
 		t.Fatal(err)

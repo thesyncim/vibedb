@@ -45,7 +45,7 @@ func TestPersistRejectsProspectiveCatalogBeforeEncoding(t *testing.T) {
 		path: path,
 		catalog: catalogFile{
 			Version: catalogVersion,
-			Tables: map[string]*tableMeta{
+			Tables: testNameTable(map[string]*tableMeta{
 				"docs": {
 					PrimaryKey: "/id",
 					Indexes: []indexMeta{{
@@ -55,7 +55,7 @@ func TestPersistRejectsProspectiveCatalogBeforeEncoding(t *testing.T) {
 						},
 					}},
 				},
-			},
+			}),
 		},
 	}
 
@@ -74,7 +74,7 @@ func TestPersistRejectsProspectiveCatalogBeforeEncoding(t *testing.T) {
 func TestCatalogSizePreflightCoversIndentedEncoding(t *testing.T) {
 	catalog := catalogFile{
 		Version: catalogVersion,
-		Tables: map[string]*tableMeta{
+		Tables: testNameTable(map[string]*tableMeta{
 			"quotes\"<&": {
 				PrimaryKey: "/line\nid",
 				Schema: &schemaMeta{
@@ -91,7 +91,7 @@ func TestCatalogSizePreflightCoversIndentedEncoding(t *testing.T) {
 				}},
 				Materialized: true,
 			},
-		},
+		}),
 	}
 	bound, err := catalogSizeUpperBound(catalog)
 	if err != nil {
@@ -136,7 +136,7 @@ func TestCatalogSizePreflightAccountsForPlacementShardKey(t *testing.T) {
 	}
 	primary := "/" + strings.Repeat("x", 4096)
 	catalog.ReplicatedShardStore.UserPrimaryKeys = []string{primary}
-	catalog.Tables[catalog.ReplicatedShardStore.UserTable].PrimaryKey = primary
+	catalog.Tables.get(catalog.ReplicatedShardStore.UserTable).PrimaryKey = primary
 	catalog.ReplicatedApply.Placement.ShardKeys = []string{primary}
 	catalog.ReplicatedApply.ValidationDigest = replicatedApplyProfileDigest(
 		*catalog.ReplicatedShardStore, catalog.ReplicatedApply.Placement,
@@ -161,11 +161,10 @@ func TestOpenRejectsTableCountBeforeOpeningMaterializedHandles(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "too-many-tables.vdb")
 	catalog := catalogFile{
 		Version: catalogVersion,
-		Tables:  make(map[string]*tableMeta, maxCatalogTables+1),
+		Tables:  newNameTable[*tableMeta](maxCatalogTables + 1),
 	}
 	for i := 0; i <= maxCatalogTables; i++ {
-		catalog.Tables[fmt.Sprintf("table_%03d", i)] =
-			boundedCatalogTableMeta(true)
+		catalog.Tables.set(fmt.Sprintf("table_%03d", i), boundedCatalogTableMeta(true))
 	}
 	// Encode the deliberately invalid over-count image through the internal
 	// appender; the exported marshaler correctly rejects it before allocation.
@@ -201,15 +200,15 @@ func TestCreateTableRejectsProspectiveTableCount(t *testing.T) {
 	database := &database{
 		catalog: catalogFile{
 			Version: catalogVersion,
-			Tables:  make(map[string]*tableMeta, maxCatalogTables),
+			Tables:  newNameTable[*tableMeta](maxCatalogTables),
 		},
-		tables: make(map[string]*table, maxCatalogTables),
+		tables: newNameTable[*table](maxCatalogTables),
 	}
 	for i := 0; i < maxCatalogTables; i++ {
 		name := fmt.Sprintf("table_%03d", i)
 		meta := boundedCatalogTableMeta(false)
-		database.catalog.Tables[name] = meta
-		database.tables[name] = &table{meta: meta}
+		database.catalog.Tables.set(name, meta)
+		database.tables.set(name, &table{meta: meta})
 	}
 	statement, err := query.PrepareDML(
 		`CREATE TABLE overflow (id STRING PRIMARY KEY)`)
@@ -223,10 +222,10 @@ func TestCreateTableRejectsProspectiveTableCount(t *testing.T) {
 	); !errors.Is(err, ErrTooManyTables) {
 		t.Fatalf("CREATE TABLE above catalog count = %v, want ErrTooManyTables", err)
 	}
-	if _, exists := database.tables["overflow"]; exists {
+	if _, exists := database.tables.find("overflow"); exists {
 		t.Fatal("rejected CREATE TABLE mutated the live catalog")
 	}
-	if _, exists := database.catalog.Tables["overflow"]; exists {
+	if _, exists := database.catalog.Tables.find("overflow"); exists {
 		t.Fatal("rejected CREATE TABLE mutated persisted catalog metadata")
 	}
 }

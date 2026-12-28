@@ -40,7 +40,7 @@ func wordDistance(w int32) float64 {
 	return wordDistTable[w]
 }
 
-func applyRankNorm(res float64, v *TSVector, norm uint32, meanHarmonic float64, countStripped bool) float32 {
+func (v *TSVector) applyRankNorm(res float64, norm uint32, meanHarmonic float64, countStripped bool) float32 {
 	if res <= 0 {
 		return 0
 	}
@@ -80,7 +80,7 @@ type rankLeaf struct {
 
 // collectPositiveLeaves appends positive (non-negated) OpLexeme nodes of q
 // into dst, also reporting whether q contains any OpAnd or OpPhrase operator.
-func collectPositiveLeaves(v *TSVector, q *TSQuery, idx int32, dst []rankLeaf, hasAnd, hasPhrase, hasNot *bool) []rankLeaf {
+func (v *TSVector) collectPositiveLeaves(q *TSQuery, idx int32, dst []rankLeaf, hasAnd, hasPhrase, hasNot *bool) []rankLeaf {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
@@ -109,18 +109,15 @@ func collectPositiveLeaves(v *TSVector, q *TSQuery, idx int32, dst []rankLeaf, h
 		// Negated terms do not contribute positive rank weights.
 		*hasNot = true
 		return dst
-	case OpAnd:
-		*hasAnd = true
-		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase, hasNot)
-		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase, hasNot)
-	case OpOr:
-		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase, hasNot)
-		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase, hasNot)
-	case OpPhrase:
-		*hasAnd = true
-		*hasPhrase = true
-		dst = collectPositiveLeaves(v, q, n.Left, dst, hasAnd, hasPhrase, hasNot)
-		return collectPositiveLeaves(v, q, n.Right, dst, hasAnd, hasPhrase, hasNot)
+	case OpAnd, OpOr, OpPhrase:
+		if n.Op != OpOr {
+			*hasAnd = true
+		}
+		if n.Op == OpPhrase {
+			*hasPhrase = true
+		}
+		dst = v.collectPositiveLeaves(q, n.Left, dst, hasAnd, hasPhrase, hasNot)
+		return v.collectPositiveLeaves(q, n.Right, dst, hasAnd, hasPhrase, hasNot)
 	default:
 		return dst
 	}
@@ -140,7 +137,7 @@ func Rank(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 
 	var leafStack [64]rankLeaf
 	var hasAnd, hasPhrase, hasNot bool
-	leaves := collectPositiveLeaves(v, q, q.Root, leafStack[:0], &hasAnd, &hasPhrase, &hasNot)
+	leaves := v.collectPositiveLeaves(q, q.Root, leafStack[:0], &hasAnd, &hasPhrase, &hasNot)
 	if len(leaves) == 0 {
 		return 0
 	}
@@ -157,14 +154,14 @@ func Rank(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 
 	var score float64
 	if hasAnd && matchedCount >= 2 && len(v.Positions) > 0 {
-		score = calcRankAnd(v, leaves, w)
+		score = v.rankAnd(leaves, w)
 	} else {
-		score = calcRankOr(v, leaves, w)
+		score = v.rankOr(leaves, w)
 	}
-	return applyRankNorm(score, v, norm, 0, true)
+	return v.applyRankNorm(score, norm, 0, true)
 }
 
-func calcRankOr(v *TSVector, leaves []rankLeaf, w [4]float32) float64 {
+func (v *TSVector) rankOr(leaves []rankLeaf, w [4]float32) float64 {
 	var total float64
 	for _, lf := range leaves {
 		if lf.entryStart >= lf.entryEnd {
@@ -203,7 +200,7 @@ func calcRankOr(v *TSVector, leaves []rankLeaf, w [4]float32) float64 {
 	return total / float64(len(leaves))
 }
 
-func calcRankAnd(v *TSVector, leaves []rankLeaf, w [4]float32) float64 {
+func (v *TSVector) rankAnd(leaves []rankLeaf, w [4]float32) float64 {
 	// Combine proximity between pairs of matched distinct query terms with
 	// base frequency-weighted relevance (mirrors PG tsrank.c calc_rank_and).
 	var proxSum float64
@@ -216,7 +213,7 @@ func calcRankAnd(v *TSVector, leaves []rankLeaf, w [4]float32) float64 {
 			if leaves[j].entryStart >= leaves[j].entryEnd {
 				continue
 			}
-			pScore := pairProximityScore(v, leaves[i], leaves[j], w)
+			pScore := v.pairProximityScore(leaves[i], leaves[j], w)
 			if pScore > 0 {
 				proxSum += pScore
 				pairs++
@@ -224,14 +221,14 @@ func calcRankAnd(v *TSVector, leaves []rankLeaf, w [4]float32) float64 {
 		}
 	}
 	if pairs == 0 {
-		return calcRankOr(v, leaves, w)
+		return v.rankOr(leaves, w)
 	}
 	return (proxSum / float64(pairs)) / invPosNorm
 }
 
 // pairProximityScore computes the distance-decayed proximity sum between two
 // matched query leaves in O(|P_a| + |P_b|) time with 0 allocations.
-func pairProximityScore(v *TSVector, a, b rankLeaf, w [4]float32) float64 {
+func (v *TSVector) pairProximityScore(a, b rankLeaf, w [4]float32) float64 {
 	// Fast path for exact non-prefix lexemes (single TSVector entry each).
 	if a.entryEnd-a.entryStart == 1 && b.entryEnd-b.entryStart == 1 {
 		return slicePairProximity(
@@ -312,7 +309,7 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 
 	var leafStack [64]rankLeaf
 	var hasAnd, hasPhrase, hasNot bool
-	leaves := collectPositiveLeaves(v, q, q.Root, leafStack[:0], &hasAnd, &hasPhrase, &hasNot)
+	leaves := v.collectPositiveLeaves(q, q.Root, leafStack[:0], &hasAnd, &hasPhrase, &hasNot)
 	if len(leaves) == 0 || len(leaves) > 64 {
 		// Fallback for empty positive set or pathological >64-leaf query.
 		if len(leaves) == 0 {
@@ -321,7 +318,7 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 		if !Match(v, q) {
 			return 0
 		}
-		return rankCDFallback(v, q, w, norm)
+		return v.rankCDFallback(q, w, norm)
 	}
 
 	var nodeToLeafStack [128]int8
@@ -365,7 +362,7 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 		return 0
 	}
 	if !hasNot && !hasPhrase {
-		if !evalCoverBool(q, q.Root, anyLeafMask, nodeToLeaf) {
+		if !q.evalCoverBool(q.Root, anyLeafMask, nodeToLeaf) {
 			return 0
 		}
 	} else if !Match(v, q) {
@@ -390,11 +387,11 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 		}
 	}
 	satisfies := func(loIdx, hiIdx int) bool {
-		if !evalCoverBool(q, q.Root, presentMask, nodeToLeaf) {
+		if !q.evalCoverBool(q.Root, presentMask, nodeToLeaf) {
 			return false
 		}
 		if hasPhrase {
-			return evalCoverWithPhrases(v, q, q.Root, presentMask, nodeToLeaf, int32(occ[loIdx].pos), int32(occ[hiIdx].pos))
+			return v.evalCoverWithPhrases(q, q.Root, presentMask, nodeToLeaf, int32(occ[loIdx].pos), int32(occ[hiIdx].pos))
 		}
 		return true
 	}
@@ -499,10 +496,10 @@ func RankCD(v *TSVector, q *TSQuery, weights [4]float32, norm uint32) float32 {
 	if nCovers > 1 && sumInvGap > 0 {
 		meanHarmonic = float64(nCovers-1) / sumInvGap
 	}
-	return applyRankNorm(totalScore, v, norm, meanHarmonic, false)
+	return v.applyRankNorm(totalScore, norm, meanHarmonic, false)
 }
 
-func evalCoverBool(q *TSQuery, idx int32, presentMask uint64, nodeToLeaf []int8) bool {
+func (q *TSQuery) evalCoverBool(idx int32, presentMask uint64, nodeToLeaf []int8) bool {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
@@ -516,17 +513,17 @@ func evalCoverBool(q *TSQuery, idx int32, presentMask uint64, nodeToLeaf []int8)
 		// satisfied by absence within any sub-cover.
 		return true
 	case OpAnd, OpPhrase:
-		return evalCoverBool(q, n.Left, presentMask, nodeToLeaf) &&
-			evalCoverBool(q, n.Right, presentMask, nodeToLeaf)
+		return q.evalCoverBool(n.Left, presentMask, nodeToLeaf) &&
+			q.evalCoverBool(n.Right, presentMask, nodeToLeaf)
 	case OpOr:
-		return evalCoverBool(q, n.Left, presentMask, nodeToLeaf) ||
-			evalCoverBool(q, n.Right, presentMask, nodeToLeaf)
+		return q.evalCoverBool(n.Left, presentMask, nodeToLeaf) ||
+			q.evalCoverBool(n.Right, presentMask, nodeToLeaf)
 	default:
 		return false
 	}
 }
 
-func evalCoverWithPhrases(v *TSVector, q *TSQuery, idx int32, presentMask uint64, nodeToLeaf []int8, minPos, maxPos int32) bool {
+func (v *TSVector) evalCoverWithPhrases(q *TSQuery, idx int32, presentMask uint64, nodeToLeaf []int8, minPos, maxPos int32) bool {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
@@ -538,22 +535,22 @@ func evalCoverWithPhrases(v *TSVector, q *TSQuery, idx int32, presentMask uint64
 	case OpNot:
 		return true
 	case OpAnd:
-		return evalCoverWithPhrases(v, q, n.Left, presentMask, nodeToLeaf, minPos, maxPos) &&
-			evalCoverWithPhrases(v, q, n.Right, presentMask, nodeToLeaf, minPos, maxPos)
+		return v.evalCoverWithPhrases(q, n.Left, presentMask, nodeToLeaf, minPos, maxPos) &&
+			v.evalCoverWithPhrases(q, n.Right, presentMask, nodeToLeaf, minPos, maxPos)
 	case OpOr:
-		return evalCoverWithPhrases(v, q, n.Left, presentMask, nodeToLeaf, minPos, maxPos) ||
-			evalCoverWithPhrases(v, q, n.Right, presentMask, nodeToLeaf, minPos, maxPos)
+		return v.evalCoverWithPhrases(q, n.Left, presentMask, nodeToLeaf, minPos, maxPos) ||
+			v.evalCoverWithPhrases(q, n.Right, presentMask, nodeToLeaf, minPos, maxPos)
 	case OpPhrase:
-		return evalPhraseInRange(v, q, idx, minPos, maxPos)
+		return v.evalPhraseInRange(q, idx, minPos, maxPos)
 	default:
 		return false
 	}
 }
 
 // rankCDFallback handles pathological queries with > 64 positive lexemes.
-func rankCDFallback(v *TSVector, q *TSQuery, w [4]float32, norm uint32) float32 {
+func (v *TSVector) rankCDFallback(q *TSQuery, w [4]float32, norm uint32) float32 {
 	var hasAnd, hasPhrase, hasNot bool
-	leaves := collectPositiveLeaves(v, q, q.Root, nil, &hasAnd, &hasPhrase, &hasNot)
+	leaves := v.collectPositiveLeaves(q, q.Root, nil, &hasAnd, &hasPhrase, &hasNot)
 	var sum float64
 	for _, lf := range leaves {
 		for ei := lf.entryStart; ei < lf.entryEnd; ei++ {
@@ -566,7 +563,7 @@ func rankCDFallback(v *TSVector, q *TSQuery, w [4]float32, norm uint32) float32 
 			}
 		}
 	}
-	return applyRankNorm(sum/float64(len(leaves)), v, norm, 1.0, false)
+	return v.applyRankNorm(sum/float64(len(leaves)), norm, 1.0, false)
 }
 
 // --- Zero-Alloc Introsort for cdOcc ------------------------------------------

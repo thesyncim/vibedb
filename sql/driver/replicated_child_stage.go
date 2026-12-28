@@ -123,7 +123,7 @@ func (d *Database) OpenReplicatedChildStage(
 			"vibedb: qualify replicated transaction marker: %w", markerErr,
 		)
 	}
-	t := core.tables[expected.UserTable]
+	t := core.tables.get(expected.UserTable)
 	if t == nil || t.collection == nil {
 		return nil, fmt.Errorf(
 			"%w: replicated user table is unavailable", ErrReplicatedApplyMismatch,
@@ -138,7 +138,7 @@ func (d *Database) OpenReplicatedChildStage(
 	} else {
 		collections := make([]*durable.Table, len(expected.Relations))
 		for ordinal := range expected.Relations {
-			relation := core.tables[expected.Relations[ordinal].Table]
+			relation := core.tables.get(expected.Relations[ordinal].Table)
 			if relation == nil || relation.collection == nil {
 				return nil, fmt.Errorf(
 					"%w: replicated relation %q is unavailable",
@@ -157,9 +157,7 @@ func (d *Database) OpenReplicatedChildStage(
 	if core.catalog.ReplicatedApply != nil {
 		cursor, ok := stage.Cursor()
 		if !ok || cursor.Phase() != rangesplit.ChildStageSealed ||
-			!replicatedApplyMetaMatchesOptions(
-				core.catalog.ReplicatedApply, expected, applyOptions,
-			) || core.replicatedApplyTable == nil {
+			!core.catalog.ReplicatedApply.matchesOptions(expected, applyOptions) || core.replicatedApplyTable == nil {
 			return nil, ErrReplicatedChildStageProof
 		}
 	}
@@ -314,7 +312,7 @@ func (s *ReplicatedChildStage) activate(
 		connector.refs != 1 || core.closed || core.replicatedChildStageClaim != s ||
 		core.replicatedApplyClaim != nil || core.catalog.ReplicatedShardStore == nil ||
 		!core.catalog.ReplicatedShardStore.Equal(s.base) ||
-		core.tables[s.base.UserTable] != s.table {
+		core.tables.get(s.base.UserTable) != s.table {
 		return ReplicatedChildActivation{}, ErrReplicatedChildStageClosed
 	}
 	if err := core.settleCatalogLocked(); err != nil {
@@ -381,7 +379,7 @@ func (s *ReplicatedChildStage) activate(
 				System: system,
 				User: replicatedstate.UserTable{
 					Name:         s.base.UserTable,
-					LocalIndexes: replicatedApplyLocalIndexes(s.table),
+					LocalIndexes: s.table.replicatedApplyLocalIndexes(),
 					Target: replicatedstate.TableTarget{
 						Table:            s.table.collection,
 						Validation:       replicatedstate.ValidationProfile(identity.ValidationProfile),

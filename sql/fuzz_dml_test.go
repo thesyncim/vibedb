@@ -126,11 +126,11 @@ func FuzzParseStatement(f *testing.F) {
 		// A second parse into the same warmed Parser must produce the same
 		// tree, which is where a stale arena or a scratch buffer that outlived
 		// its statement would show.
-		first := dumpAny(&stmt)
+		first := stmt.dump()
 		if err := p.ParseStatement(&stmt, src); err != nil {
 			t.Fatalf("reparse of an accepted statement failed: %v", err)
 		}
-		if second := dumpAny(&stmt); second != first {
+		if second := stmt.dump(); second != first {
 			t.Fatalf("reparse differs:\nfirst  %s\nsecond %s", first, second)
 		}
 	})
@@ -153,7 +153,7 @@ func isSourceIndependentSelect(t *testing.T, s *Statement) bool {
 		case column.Agg != AggNone:
 			t.Fatalf("FROM-less SELECT accepted an aggregate")
 		case column.Scalar != nil:
-			if hasPath, hasAggregate := scalarDependencyKinds(column.Scalar); hasPath || hasAggregate {
+			if hasPath, hasAggregate := column.Scalar.dependencyKinds(); hasPath || hasAggregate {
 				t.Fatalf("FROM-less SELECT accepted a path or aggregate scalar")
 			}
 		default:
@@ -308,10 +308,10 @@ func checkInsert(t *testing.T, s *InsertStmt) {
 				if j >= len(row.Exprs) || row.Exprs[j] == nil {
 					t.Fatalf("row %d value %d has OperandExpression without an expression", i, j)
 				}
-				if hasPath, hasAgg := scalarDependencyKinds(row.Exprs[j]); hasPath || hasAgg {
+				if hasPath, hasAgg := row.Exprs[j].dependencyKinds(); hasPath || hasAgg {
 					t.Fatalf("row %d value %d expression depends on row/aggregate: path=%v agg=%v", i, j, hasPath, hasAgg)
 				}
-				if scalarHasDisallowedInsertExpr(row.Exprs[j]) {
+				if row.Exprs[j].hasDisallowedInsertExpr() {
 					t.Fatalf("row %d value %d expression contains disallowed subquery or SCORE()", i, j)
 				}
 				seen += checkScalarInvariants(t, &SelectStmt{}, row.Exprs[j], nil)
@@ -582,41 +582,41 @@ func checkCreateIndex(t *testing.T, s *CreateIndexStmt) {
 	}
 }
 
-func scalarHasDisallowedInsertExpr(expr *ScalarExpr) bool {
+func (expr *ScalarExpr) hasDisallowedInsertExpr() bool {
 	if expr == nil {
 		return false
 	}
 	if expr.Kind == ScalarScore {
 		return true
 	}
-	if scalarHasDisallowedInsertExpr(expr.Left) ||
-		scalarHasDisallowedInsertExpr(expr.Right) ||
-		scalarHasDisallowedInsertExpr(expr.Else) {
+	if expr.Left.hasDisallowedInsertExpr() ||
+		expr.Right.hasDisallowedInsertExpr() ||
+		expr.Else.hasDisallowedInsertExpr() {
 		return true
 	}
 	for i := range expr.Whens {
-		if predicateHasDisallowedInsertExpr(expr.Whens[i].Predicate) ||
-			scalarHasDisallowedInsertExpr(expr.Whens[i].Match) ||
-			scalarHasDisallowedInsertExpr(expr.Whens[i].Result) {
+		if expr.Whens[i].Predicate.hasDisallowedInsertExpr() ||
+			expr.Whens[i].Match.hasDisallowedInsertExpr() ||
+			expr.Whens[i].Result.hasDisallowedInsertExpr() {
 			return true
 		}
 	}
 	return false
 }
 
-func predicateHasDisallowedInsertExpr(expr *Expr) bool {
+func (expr *Expr) hasDisallowedInsertExpr() bool {
 	if expr == nil {
 		return false
 	}
 	if expr.Subquery != nil || expr.Agg != AggNone || expr.Path != nil || expr.RightPath != nil {
 		return true
 	}
-	if scalarHasDisallowedInsertExpr(expr.ScalarLeft) ||
-		scalarHasDisallowedInsertExpr(expr.ScalarRight) {
+	if expr.ScalarLeft.hasDisallowedInsertExpr() ||
+		expr.ScalarRight.hasDisallowedInsertExpr() {
 		return true
 	}
 	for _, child := range expr.Kids {
-		if predicateHasDisallowedInsertExpr(child) {
+		if child.hasDisallowedInsertExpr() {
 			return true
 		}
 	}

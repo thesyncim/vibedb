@@ -87,7 +87,7 @@ func TestSWARFilterPackedBitsetParityAndFailClosed(t *testing.T) {
 							want = append(want, uint32(i))
 						}
 					}
-					got, handled, err := swarFilterPackedBitset(&ci, packed, rows, bw, mb, uint32(card-1), nil)
+					got, handled, err := ci.swarFilterPackedBitset(packed, rows, bw, mb, uint32(card-1), nil)
 					if err != nil {
 						t.Fatalf("bw=%d card=%d rows=%d mi=%d unexpected err: %v", bw, card, rows, mi, err)
 					}
@@ -104,14 +104,14 @@ func TestSWARFilterPackedBitsetParityAndFailClosed(t *testing.T) {
 					badVals := append([]uint32(nil), vals...)
 					badVals[rows/2] = uint32(card)
 					badPacked := packUint32(nil, badVals, bw)
-					_, handled, err := swarFilterPackedBitset(&ci, badPacked, rows, bw, allMask, uint32(card-1), nil)
+					_, handled, err := ci.swarFilterPackedBitset(badPacked, rows, bw, allMask, uint32(card-1), nil)
 					if !handled || err != ErrCorruptStream {
 						t.Fatalf("bw=%d card=%d rows=%d expected ErrCorruptStream, got handled=%v err=%v",
 							bw, card, rows, handled, err)
 					}
 					// Also verify OOB check triggers even with an empty mask.
 					emptyMask := make([]uint64, words)
-					_, handled, err = swarFilterPackedBitset(&ci, badPacked, rows, bw, emptyMask, uint32(card-1), nil)
+					_, handled, err = ci.swarFilterPackedBitset(badPacked, rows, bw, emptyMask, uint32(card-1), nil)
 					if !handled || err != ErrCorruptStream {
 						t.Fatalf("bw=%d card=%d rows=%d empty mask expected ErrCorruptStream, got handled=%v err=%v",
 							bw, card, rows, handled, err)
@@ -123,6 +123,7 @@ func TestSWARFilterPackedBitsetParityAndFailClosed(t *testing.T) {
 }
 
 func TestFilterCodesBitsetU32AndSumInt64ByDictBitset(t *testing.T) {
+	var noNulls *stripeColInfo
 	rng := rand.New(rand.NewPCG(7, 11))
 	for _, card := range []int{8, 50, 64, 130, 512} {
 		const rows = 517
@@ -148,7 +149,7 @@ func TestFilterCodesBitsetU32AndSumInt64ByDictBitset(t *testing.T) {
 				wantCnt++
 			}
 		}
-		gotIdx, err := filterCodesBitsetU32(nil, codes, 0, rows, card, mask, nil)
+		gotIdx, err := noNulls.filterCodesBitsetU32(codes, 0, rows, card, mask, nil)
 		if err != nil {
 			t.Fatalf("card=%d err=%v", card, err)
 		}
@@ -177,7 +178,7 @@ func TestFilterCodesBitsetU32AndSumInt64ByDictBitset(t *testing.T) {
 		// Fail-closed OOB check.
 		badCodes := append([]uint32(nil), codes...)
 		badCodes[rows-1] = uint32(card)
-		if _, err := filterCodesBitsetU32(nil, badCodes, 0, rows, card, mask, nil); err != ErrCorruptStream {
+		if _, err := noNulls.filterCodesBitsetU32(badCodes, 0, rows, card, mask, nil); err != ErrCorruptStream {
 			t.Fatalf("card=%d expected ErrCorruptStream, got %v", card, err)
 		}
 	}
@@ -299,6 +300,7 @@ func stringsContainsUpper(s string) bool {
 }
 
 func TestSWARCompactHelpersAndAll2BitMasks(t *testing.T) {
+	var noNulls *stripeColInfo
 	// Test compactEvenBits64, compactNibbleHiBits64, compactByteHiBits64 on random patterns.
 	rng := rand.New(rand.NewPCG(1234, 5678))
 	for range 256 {
@@ -363,7 +365,7 @@ func TestSWARCompactHelpersAndAll2BitMasks(t *testing.T) {
 					want = append(want, uint32(i))
 				}
 			}
-			got, handled, err := swarFilterPackedBitset(info, packed, rows, 2, mb, 3, nil)
+			got, handled, err := info.swarFilterPackedBitset(packed, rows, 2, mb, 3, nil)
 			if err != nil || !handled || !slices.Equal(got, want) {
 				t.Fatalf("mask=%#x nulls=%v handled=%v err=%v got=%v want=%v", m, info != nil, handled, err, got, want)
 			}
@@ -372,21 +374,22 @@ func TestSWARCompactHelpersAndAll2BitMasks(t *testing.T) {
 
 	// Short nullData and short packed buffers must fail closed without panicking.
 	shortCI := stripeColInfo{rows: rows, hasNulls: true, nullData: make([]byte, 4)}
-	if _, _, err := swarFilterPacked(&shortCI, packed, rows, 2, 0, 1, 3, nil); err != ErrCorruptStream {
+	if _, _, err := shortCI.swarFilterPacked(packed, rows, 2, 0, 1, 3, nil); err != ErrCorruptStream {
 		t.Fatalf("short nullData swarFilterPacked: got %v want ErrCorruptStream", err)
 	}
-	if _, _, err := swarFilterPackedBitset(&shortCI, packed, rows, 2, []uint64{5}, 3, nil); err != ErrCorruptStream {
+	if _, _, err := shortCI.swarFilterPackedBitset(packed, rows, 2, []uint64{5}, 3, nil); err != ErrCorruptStream {
 		t.Fatalf("short nullData swarFilterPackedBitset: got %v want ErrCorruptStream", err)
 	}
-	if _, _, err := swarFilterPacked(nil, packed[:4], rows, 2, 0, 1, 3, nil); err != ErrCorruptStream {
+	if _, _, err := noNulls.swarFilterPacked(packed[:4], rows, 2, 0, 1, 3, nil); err != ErrCorruptStream {
 		t.Fatalf("short packed swarFilterPacked: got %v want ErrCorruptStream", err)
 	}
-	if _, err := filterCodesBitsetU32(nil, []uint32{0, 1}, 0, 2, 65, []uint64{1}, nil); err != ErrCorruptStream {
+	if _, err := noNulls.filterCodesBitsetU32([]uint32{0, 1}, 0, 2, 65, []uint64{1}, nil); err != ErrCorruptStream {
 		t.Fatalf("short matchBits filterCodesBitsetU32: got %v want ErrCorruptStream", err)
 	}
 }
 
 func BenchmarkSWARFilterPackedBitset_4096(b *testing.B) {
+	var noNulls *stripeColInfo
 	for _, bw := range []int{2, 4, 8} {
 		b.Run(fmt.Sprintf("bw%d", bw), func(b *testing.B) {
 			card := 1 << uint(bw)
@@ -408,7 +411,7 @@ func BenchmarkSWARFilterPackedBitset_4096(b *testing.B) {
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				var err error
-				dst, _, err = swarFilterPackedBitset(nil, packed, MaxBatchRows, bw, mb, uint32(card-1), dst[:0])
+				dst, _, err = noNulls.swarFilterPackedBitset(packed, MaxBatchRows, bw, mb, uint32(card-1), dst[:0])
 				if err != nil {
 					b.Fatal(err)
 				}

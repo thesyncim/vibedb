@@ -148,7 +148,7 @@ func (s *stmt) matchVRS1JoinQuery(
 		if errL != nil || errR != nil || lk != durable.TypedColInt64 || rk != durable.TypedColInt64 {
 			return vrs1JoinPlan{}, false
 		}
-		if vrs1ColumnIsTemporal(metas[leftSrc], leftCol) || vrs1ColumnIsTemporal(metas[rightSrc], rightCol) {
+		if metas[leftSrc].vrs1ColumnIsTemporal(leftCol) || metas[rightSrc].vrs1ColumnIsTemporal(rightCol) {
 			return vrs1JoinPlan{}, false
 		}
 		plan.tables[i] = vrs1JoinTableSpec{
@@ -217,7 +217,7 @@ func (s *stmt) matchVRS1JoinQuery(
 		plan.groupTbl = gp.Source
 		plan.groupCol = gc
 		plan.groupKind = gk
-		plan.groupIsTime = vrs1ColumnIsTemporal(metas[gp.Source], gc)
+		plan.groupIsTime = metas[gp.Source].vrs1ColumnIsTemporal(gc)
 	}
 
 	// SELECT list (require aggregate/grouped query shape).
@@ -288,7 +288,7 @@ func (s *stmt) matchVRS1JoinQuery(
 				return vrs1JoinPlan{}, false
 			}
 			col, found := vrs1FindColumn(colNames[rc.Path.Source], rc.Path)
-			if !found || vrs1ColumnIsTemporal(metas[rc.Path.Source], col) {
+			if !found || metas[rc.Path.Source].vrs1ColumnIsTemporal(col) {
 				return vrs1JoinPlan{}, false
 			}
 			kind, err := schemas[rc.Path.Source].ColumnKind(col)
@@ -407,7 +407,7 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 
 	c.db.mu.RLock()
 	for i := 0; i < numTables; i++ {
-		t := c.db.tables[sel.From[i].Name]
+		t := c.db.tables.get(sel.From[i].Name)
 		if t == nil || t.collection == nil || t.meta == nil || t.meta.isUnpopulatedMatView() || t.meta.isMaterializedView() {
 			c.db.mu.RUnlock()
 			return nil, false, nil
@@ -453,7 +453,7 @@ func (s *stmt) tryExecVRS1JoinQuery(ctx context.Context, args []any) (sqldriver.
 		var pkCols [vrs1JoinMaxTables]int
 		var colNames [vrs1JoinMaxTables][]string
 		for i := 0; i < numTables; i++ {
-			sc, pk, names, ok := compileTableVRS1Schema(metas[i])
+			sc, pk, names, ok := metas[i].compileVRS1Schema()
 			if !ok {
 				s.vrs1JoinCache = &stmtVRS1JoinCache{metas: metas, eligible: false, plan: vrs1JoinPlan{numTables: numTables}}
 				return nil, false, nil

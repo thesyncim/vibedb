@@ -48,14 +48,14 @@ func TestAlphabetInts(t *testing.T) {
 		for _, nulls := range []int{0, 5, 50} {
 			values := randomNullInts(300, most, nulls)
 			view := alphabetColumn(t, values)
-			digits, ok := alphabetDigits(&view)
+			digits, ok := view.alphabetDigits()
 			if !ok {
 				t.Fatalf("below %d with %d%% nulls: width %d", most, nulls, view.width)
 			}
 			for first := 0; first < len(values); first += 37 {
 				ints := make([]int64, min(150, len(values)-first))
 				isNull := make([]bool, len(ints))
-				any, ok := alphabetInts(&view, &digits, first, ints, isNull)
+				any, ok := view.alphabetInts(&digits, first, ints, isNull)
 				if !ok || nulls == 0 && any {
 					t.Fatalf("read = %v, nulls %v", ok, any)
 				}
@@ -73,17 +73,17 @@ func TestAlphabetInts(t *testing.T) {
 	}
 	for _, odd := range []string{"-0", "1234567890123456789", "-1234567890123456789"} {
 		view := alphabetColumn(t, []string{"17", odd, "null"})
-		digits, ok := alphabetDigits(&view)
+		digits, ok := view.alphabetDigits()
 		if !ok {
 			t.Fatal(odd)
 		}
-		if _, ok = alphabetInts(&view, &digits, 0, make([]int64, 3), make([]bool, 3)); ok {
+		if _, ok = view.alphabetInts(&digits, 0, make([]int64, 3), make([]bool, 3)); ok {
 			t.Errorf("%s was read as an integer", odd)
 		}
 	}
 	for _, other := range []string{`"17"`, "1.5", "true", "1e3"} {
 		view := alphabetColumn(t, []string{"17", other, "null"})
-		if _, ok := alphabetDigits(&view); ok {
+		if _, ok := view.alphabetDigits(); ok {
 			t.Errorf("%s has only digits", other)
 		}
 	}
@@ -95,8 +95,8 @@ func BenchmarkAlphabetInts(b *testing.B) {
 		ints, isNull := make([]int64, 1024), make([]bool, 1024)
 		b.ReportAllocs()
 		for b.Loop() {
-			digits, _ := alphabetDigits(&view)
-			if _, ok := alphabetInts(&view, &digits, 0, ints, isNull); !ok {
+			digits, _ := view.alphabetDigits()
+			if _, ok := view.alphabetInts(&digits, 0, ints, isNull); !ok {
 				b.Fatal("not read")
 			}
 		}

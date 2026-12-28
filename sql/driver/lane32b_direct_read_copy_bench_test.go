@@ -188,7 +188,7 @@ func BenchmarkLane32BCopyExportDirectLeaf(b *testing.B) {
 			}
 			sc := copyExportScratchPool.Get().(*copyExportScratch)
 			sc.ensureCols(len(cols))
-			defer releaseCopyExportScratch(sc)
+			defer sc.release()
 			exp := copyDirectEmitter{
 				cols:       cols,
 				opts:       opts,
@@ -228,7 +228,7 @@ func BenchmarkLane32BResolveCopyExportCols(b *testing.B) {
 		b.Run(fmt.Sprintf("cols=%d", n), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				cols, paths, ok := resolveCopyExportCols(meta, req)
+				cols, paths, ok := meta.resolveCopyExportCols(req)
 				if !ok || len(cols) != n || len(paths) != n {
 					b.Fatal("resolve failed")
 				}

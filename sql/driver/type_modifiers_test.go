@@ -177,6 +177,6 @@ func TestFlatInsertKeepsModifiersOnTheFastPath(t *testing.T) {
 }
 
 func cutTextInto(dst []byte, text string) ([]byte, error) {
-	cut, err := cutText(&typedColumn{kind: typedVarchar, dim: 3}, byteview.Bytes(text))
+	cut, err := (&typedColumn{kind: typedVarchar, dim: 3}).cutText(byteview.Bytes(text))
 	return append(dst, cut...), err
 }

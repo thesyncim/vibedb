@@ -156,7 +156,7 @@ func DetachReplicatedReply(lease ReplicatedReplyLease) (*ReplicatedReply, error)
 		ownedLease.Release()
 		return reply, nil
 	}
-	detached := cloneReplicatedReply(reply)
+	detached := reply.clone()
 	lease.Release()
 	return detached, nil
 }
@@ -201,7 +201,7 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
-	frameBytes, err := ReplicatedCallFrameBytes(&call)
+	frameBytes, err := call.FrameBytes()
 	if err != nil {
 		return nil, err
 	}
@@ -285,7 +285,7 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 	request := &call.Request
 	semanticSQL := call.SQL
 	if semanticSQL == nil || call.Request.Operation != ReplicatedQueryLeader {
-		owned := cloneReplicatedCall(call)
+		owned := call.clone()
 		request, semanticSQL = &owned.Request, owned.SQL
 	}
 	server.semanticDispatch.Add(1)
@@ -300,7 +300,7 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 		lease.Release()
 		return nil, ErrReplicatedAuthentication
 	}
-	if err := fillSemanticReplyFromExecutedResponse(&lease.replyBuf, response); err != nil {
+	if err := lease.replyBuf.fillFromResponse(response); err != nil {
 		if response != nil && response.readLease != nil {
 			response.readLease.Release()
 		}
@@ -316,8 +316,8 @@ func (server *ReplicatedServer) DispatchReplicated(ctx context.Context, call Rep
 	return lease, nil
 }
 
-func fillSemanticReplyFromExecutedResponse(dst *ReplicatedReply, response *ReplicatedResponse) error {
-	if response == nil || !validReplicatedResponse(response) {
+func (dst *ReplicatedReply) fillFromResponse(response *ReplicatedResponse) error {
+	if !response.valid() {
 		return ErrReplicatedWire
 	}
 	if response != &dst.Response {
@@ -341,14 +341,6 @@ func fillSemanticReplyFromExecutedResponse(dst *ReplicatedReply, response *Repli
 	return nil
 }
 
-func semanticReplyFromExecutedResponse(response *ReplicatedResponse) (*ReplicatedReply, error) {
-	reply := new(ReplicatedReply)
-	if err := fillSemanticReplyFromExecutedResponse(reply, response); err != nil {
-		return nil, err
-	}
-	return reply, nil
-}
-
 // ValidateReplicatedReply validates the common semantic result grammar used by
 // local consumers and by the remote adapter after decoding its SQL frame.
 func ValidateReplicatedReply(reply *ReplicatedReply) error {
@@ -365,7 +357,7 @@ func ValidateReplicatedReply(reply *ReplicatedReply) error {
 	} else if reply.SQL != nil || response.sqlResult != nil {
 		return ErrReplicatedWire
 	}
-	if !validReplicatedResponse(&response) {
+	if !response.valid() {
 		return ErrReplicatedWire
 	}
 	return nil
@@ -380,22 +372,22 @@ func validReplicatedPeerIdentity(identity rafttransport.PeerIdentity) bool {
 // ValidateReplicatedCall validates the transport-neutral semantic envelope
 // without taking a local admission reservation or retaining caller buffers.
 func ValidateReplicatedCall(call *ReplicatedCall) error {
-	_, err := ReplicatedCallFrameBytes(call)
+	_, err := call.FrameBytes()
 	return err
 }
 
-// ReplicatedCallFrameBytes returns the exact native frame footprint that a
+var replicatedCallFrameMarker = [1]byte{1}
+
+// FrameBytes returns the exact native frame footprint that a
 // remote adapter would emit for call. SQL includes its one inner SQL frame;
 // local dispatch uses this same value for the shared byte budget without
 // actually encoding the inner frame.
-var replicatedCallFrameMarker = [1]byte{1}
-
-func ReplicatedCallFrameBytes(call *ReplicatedCall) (int, error) {
+func (call *ReplicatedCall) FrameBytes() (int, error) {
 	if call == nil {
 		return 0, ErrReplicatedWire
 	}
 	if call.SQL == nil {
-		return ReplicatedRequestFrameBytes(&call.Request)
+		return call.Request.FrameBytes()
 	}
 	if call.Request.Operation != ReplicatedQueryLeader || len(call.Request.Query) != 0 ||
 		call.SQL.Authority != call.Request.Authority {
@@ -414,14 +406,14 @@ func ReplicatedCallFrameBytes(call *ReplicatedCall) (int, error) {
 	}
 	wireRequest := call.Request
 	wireRequest.Query = replicatedCallFrameMarker[:]
-	if !validReplicatedRequest(&wireRequest) {
+	if !wireRequest.valid() {
 		return 0, ErrReplicatedWire
 	}
 	// QueryLeader contributes max-value bytes, the four-byte payload length,
 	// the complete inner SQL frame, and any outer continuation proof to the
 	// common 242-byte native prefix.
 	const replicatedRequestPrefixBytes = 242
-	total := replicatedRequestPrefixBytes + 4 + 4 + inner + frontendContinuationTailBytes(&call.Request) + 5
+	total := replicatedRequestPrefixBytes + 4 + 4 + inner + call.Request.continuationTailBytes() + 5
 	if total-5 > maxFrameBody {
 		return 0, ErrReplicatedWire
 	}
@@ -447,14 +439,14 @@ func WireReplicatedReply(reply *ReplicatedReply) (*ReplicatedResponse, error) {
 	return &response, nil
 }
 
-func cloneReplicatedCall(call ReplicatedCall) ReplicatedCall {
+func (call ReplicatedCall) clone() ReplicatedCall {
 	return ReplicatedCall{
-		Request: cloneReplicatedRequest(call.Request),
-		SQL:     cloneShardRequest(call.SQL),
+		Request: call.Request.clone(),
+		SQL:     call.SQL.clone(),
 	}
 }
 
-func cloneReplicatedRequest(request ReplicatedRequest) ReplicatedRequest {
+func (request ReplicatedRequest) clone() ReplicatedRequest {
 	request.Command = slices.Clone(request.Command)
 	request.Command = request.Command[:len(request.Command):len(request.Command)]
 	request.Key = slices.Clone(request.Key)
@@ -468,7 +460,7 @@ func cloneReplicatedRequest(request ReplicatedRequest) ReplicatedRequest {
 	return request
 }
 
-func cloneShardRequest(request *ShardRequest) *ShardRequest {
+func (request *ShardRequest) clone() *ShardRequest {
 	if request == nil {
 		return nil
 	}
@@ -526,7 +518,7 @@ func cloneByteMatrix(values [][]byte) [][]byte {
 	return clone
 }
 
-func cloneReplicatedReply(reply *ReplicatedReply) *ReplicatedReply {
+func (reply *ReplicatedReply) clone() *ReplicatedReply {
 	if reply == nil {
 		return nil
 	}
@@ -536,12 +528,12 @@ func cloneReplicatedReply(reply *ReplicatedReply) *ReplicatedReply {
 	clone.Response.readLease = nil
 	clone.Response.sqlResult = nil
 	clone.Response.sqlOwned = false
-	clone.SQL = cloneShardResponse(reply.SQL)
+	clone.SQL = reply.SQL.clone()
 	clone.Response.sqlResult = clone.SQL
 	return &clone
 }
 
-func cloneShardResponse(response *ShardResponse) *ShardResponse {
+func (response *ShardResponse) clone() *ShardResponse {
 	if response == nil {
 		return nil
 	}

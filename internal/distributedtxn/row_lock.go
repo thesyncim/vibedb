@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/rowlock"
 )
 
 var (
@@ -21,44 +22,20 @@ var (
 	ErrDeadlockDetected = errors.New("distributed transaction deadlock detected")
 )
 
-// RowLockStrength classifies SQL row-level lock modes.
-type RowLockStrength uint8
+// RowLockStrength and RowLockWaitMode are the shared lock modes exposed to gateways.
+type RowLockStrength = rowlock.Strength
+type RowLockWaitMode = rowlock.WaitMode
 
 const (
-	RowLockStrengthNone        RowLockStrength = 0
-	RowLockStrengthKeyShare    RowLockStrength = 1
-	RowLockStrengthShare       RowLockStrength = 2
-	RowLockStrengthNoKeyUpdate RowLockStrength = 3
-	RowLockStrengthUpdate      RowLockStrength = 4
-)
+	RowLockStrengthNone        = rowlock.None
+	RowLockStrengthKeyShare    = rowlock.KeyShare
+	RowLockStrengthShare       = rowlock.Share
+	RowLockStrengthNoKeyUpdate = rowlock.NoKeyUpdate
+	RowLockStrengthUpdate      = rowlock.Update
 
-// IsExclusive reports whether the lock strength conflicts with other writers and shared locks.
-func (s RowLockStrength) IsExclusive() bool {
-	return s == RowLockStrengthNoKeyUpdate || s == RowLockStrengthUpdate
-}
-
-// ConflictsWith reports whether a lock of strength s held by one transaction
-// blocks another from taking requested, per PostgreSQL's "Conflicting
-// Row-Level Locks" table.
-func (s RowLockStrength) ConflictsWith(requested RowLockStrength) bool {
-	return rowLockConflictTable[s&7]&(1<<(requested&7)) != 0
-}
-
-// rowLockConflictTable[held] has bit m set when held conflicts with strength m.
-var rowLockConflictTable = [8]uint8{
-	RowLockStrengthKeyShare:    1 << RowLockStrengthUpdate,
-	RowLockStrengthShare:       1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
-	RowLockStrengthNoKeyUpdate: 1<<RowLockStrengthShare | 1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
-	RowLockStrengthUpdate:      1<<RowLockStrengthKeyShare | 1<<RowLockStrengthShare | 1<<RowLockStrengthNoKeyUpdate | 1<<RowLockStrengthUpdate,
-}
-
-// RowLockWaitMode controls contention behavior during lock acquisition.
-type RowLockWaitMode uint8
-
-const (
-	RowLockWaitBlock      RowLockWaitMode = 0
-	RowLockWaitNoWait     RowLockWaitMode = 1
-	RowLockWaitSkipLocked RowLockWaitMode = 2
+	RowLockWaitBlock      = rowlock.Block
+	RowLockWaitNoWait     = rowlock.NoWait
+	RowLockWaitSkipLocked = rowlock.SkipLocked
 )
 
 // RowLockHolderError is a refused acquire (ErrRowLocked or
@@ -90,7 +67,7 @@ func (e *RowLockHolderError) Error() string { return e.Err.Error() }
 func (e *RowLockHolderError) Unwrap() error { return e.Err }
 
 // DefaultRowLockLeaseTTL is the default shard-leader lock lease duration.
-const DefaultRowLockLeaseTTL = 30 * time.Second
+const DefaultRowLockLeaseTTL = rowlock.DefaultLeaseTTL
 
 // RowLockAcquireRequest describes one shard-group lock acquisition batch.
 type RowLockAcquireRequest struct {
@@ -113,14 +90,7 @@ type RowLockResult struct {
 
 // Acquired reports whether request key index i was acquired or verified.
 func (r RowLockResult) Acquired(i int) bool {
-	if i < 0 || i >= r.KeyCount {
-		return false
-	}
-	byteIdx := i >> 3
-	if byteIdx >= len(r.AcquiredMask) {
-		return false
-	}
-	return r.AcquiredMask[byteIdx]&(1<<(uint(i)&7)) != 0
+	return rowlock.Acquired(r.AcquiredMask, r.KeyCount, i)
 }
 
 // ParticipantRowLocker is an optional ParticipantStore extension implemented by
@@ -464,12 +434,7 @@ func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogL
 			continue
 		}
 		toRelease = append(toRelease, bytes.Clone(kBytes))
-		if g.lockMap.active() {
-			_ = g.lockMap.remove(kBytes, entry.lockIdx)
-		}
-		g.locks[entry.lockIdx].active = false
-		g.activeLocks--
-		t.lockKeys--
+		t.deactivateLockLocked(g, entry.lockIdx, kBytes)
 	}
 	t.mu.Unlock()
 
@@ -484,10 +449,7 @@ func (t *InteractiveTxn) ReleaseRowLocksSince(ctx context.Context, sinceLockLogL
 // anyway, or DefaultRowLockLeaseTTL when idle expiry is off. A holder whose
 // gateway died is freed once it passes, by the shard's waiters, inline.
 func (c *InteractiveCoordinator) rowLockLeaseWindow() time.Duration {
-	if c.cfg.IdleTimeout > 0 {
-		return c.cfg.IdleTimeout
-	}
-	return DefaultRowLockLeaseTTL
+	return rowlock.LeaseTTL(c.cfg.IdleTimeout)
 }
 
 // rowLockLeaseTTL is the lease each acquire and renewal asks for: the
@@ -649,10 +611,6 @@ func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
 	if !ok {
 		return true, nil
 	}
-	type groupKeys struct {
-		groupID uint64
-		keys    [][]byte
-	}
 	t.mu.Lock()
 	if txnLifecycleState(t.state.Load()) != txnActive {
 		t.mu.Unlock()
@@ -667,7 +625,7 @@ func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
 		return true, nil
 	}
 	txnID := t.id
-	var checks []groupKeys
+	var checks []groupLockKeys
 	for i := range t.ws.groups {
 		g := &t.ws.groups[i]
 		if g.activeLocks == 0 {
@@ -680,7 +638,7 @@ func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
 			}
 		}
 		if len(keys) > 0 {
-			checks = append(checks, groupKeys{groupID: g.groupID, keys: keys})
+			checks = append(checks, groupLockKeys{groupID: g.groupID, keys: keys})
 		}
 	}
 	t.mu.Unlock()
@@ -697,17 +655,26 @@ func (t *InteractiveTxn) VerifyRowLocks(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-type groupReleaseBatch struct {
+func (t *InteractiveTxn) deactivateLockLocked(g *txnGroupState, idx int, key []byte) {
+	if g.lockMap.active() {
+		_ = g.lockMap.remove(key, idx)
+	}
+	g.locks[idx].active = false
+	g.activeLocks--
+	t.lockKeys--
+}
+
+type groupLockKeys struct {
 	groupID uint64
 	keys    [][]byte
 }
 
-func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupReleaseBatch {
+func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupLockKeys {
 	if t.ws == nil || targetLen >= len(t.ws.lockLog) {
 		return nil
 	}
 	ws := t.ws
-	var batches []groupReleaseBatch
+	var batches []groupLockKeys
 	for i := len(ws.lockLog) - 1; i >= targetLen; i-- {
 		entry := ws.lockLog[i]
 		g := &ws.groups[entry.groupIdx]
@@ -735,25 +702,20 @@ func (t *InteractiveTxn) undoLocksToLocked(targetLen int) []groupReleaseBatch {
 		}
 		if bidx < 0 {
 			bidx = len(batches)
-			batches = append(batches, groupReleaseBatch{groupID: g.groupID})
+			batches = append(batches, groupLockKeys{groupID: g.groupID})
 		}
 		batches[bidx].keys = append(batches[bidx].keys, bytes.Clone(kBytes))
-		if g.lockMap.active() {
-			_ = g.lockMap.remove(kBytes, entry.lockIdx)
-		}
-		g.locks[entry.lockIdx].active = false
+		t.deactivateLockLocked(g, entry.lockIdx, kBytes)
 		if entry.lockIdx == len(g.locks)-1 {
 			g.locks = g.locks[:entry.lockIdx]
 		}
-		g.activeLocks--
-		t.lockKeys--
 	}
 	ws.lockLog = ws.lockLog[:targetLen]
 	if len(batches) == 0 {
 		return nil
 	}
 	if len(batches) > 1 {
-		slices.SortFunc(batches, func(a, b groupReleaseBatch) int {
+		slices.SortFunc(batches, func(a, b groupLockKeys) int {
 			switch {
 			case a.groupID < b.groupID:
 				return -1

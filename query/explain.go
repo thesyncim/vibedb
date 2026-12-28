@@ -248,7 +248,7 @@ func newExplainAnalyze(analysis *ExplainAnalysis) *explainAnalyze {
 		ElapsedNS:               analysis.ElapsedNanoseconds,
 		Rows:                    analysis.Rows,
 		ActualAccessPath:        analysis.ActualAccessPath,
-		Engine:                  resolveExplainEngine(analysis).String(),
+		Engine:                  analysis.resolveEngine().String(),
 		ZonemapSkippedLeaves:    s.DataSkippedStripes,
 		Workers:                 s.Workers,
 		RowsTotal:               s.RowsTotal,
@@ -326,8 +326,8 @@ func (p *plan) explainJSONAnalysis(
 	plan := explainPlan{
 		Node:          node,
 		Table:         collection,
-		AccessPath:    explainAccessPath(sourcePlan.where, sourcePlan.valuePaths, len(sourcePlan.joins), options),
-		Engine:        predictExplainEngine(sourcePlan, options).String(),
+		AccessPath:    sourcePlan.where.explainAccessPath(sourcePlan.valuePaths, len(sourcePlan.joins), options),
+		Engine:        sourcePlan.predictExplainEngine(options).String(),
 		Scope:         "logical",
 		FilterColumns: explainColumns(sourcePlan.valuePaths, sourcePlan.filterCols),
 		LateColumns:   explainColumns(sourcePlan.valuePaths, sourcePlan.lateCols),
@@ -359,8 +359,8 @@ func (p *plan) explainJSONAnalysis(
 	}
 	plan.Output = append([]string(nil), p.headers[:outputCount]...)
 	if sourcePlan.where != nil {
-		plan.Where = explainPredicateSummary(sourcePlan.where)
-		plan.Predicate = explainPredicateTree(sourcePlan.where, sourcePlan.valuePaths)
+		plan.Where = sourcePlan.where.explainSummary()
+		plan.Predicate = sourcePlan.where.explainTree(sourcePlan.valuePaths)
 	}
 	if options.IndexCatalogKnown {
 		plan.Scope = "source-aware"
@@ -430,15 +430,15 @@ func (p *plan) explainJSONAnalysis(
 		}
 		for key := 0; key < explained.KeyCount; key++ {
 			explained.Keys = append(explained.Keys, explainJoinKey{
-				Left:  explainPlanPath(sourcePlan, mark.outer[key]),
-				Right: explainPlanPath(mark.inner, mark.innerKeys[key]),
+				Left:  sourcePlan.explainPath(mark.outer[key]),
+				Right: mark.inner.explainPath(mark.innerKeys[key]),
 			})
 		}
 		if mark.probe >= 0 {
-			explained.Probe = explainPlanPath(sourcePlan, mark.probe)
+			explained.Probe = sourcePlan.explainPath(mark.probe)
 		}
 		if mark.value >= 0 {
-			explained.Value = explainPlanPath(mark.inner, mark.value)
+			explained.Value = mark.inner.explainPath(mark.value)
 		}
 		if mark.kind == correlatedMarkScalar {
 			explained.Operator = explainOperator(mark.op)
@@ -452,7 +452,7 @@ func (p *plan) explainJSONAnalysis(
 	return byteview.String(encoded), nil
 }
 
-func explainPlanPath(plan *plan, column int) string {
+func (plan *plan) explainPath(column int) string {
 	if plan == nil || column < 0 || column >= len(plan.valuePaths) {
 		return ""
 	}
@@ -644,7 +644,7 @@ func (w *statementWindow) explain(analyze bool) []explainWindow {
 		}
 		for j, path := range stage.spec.PartitionBy {
 			if j < len(stage.spec.PartitionScalars) && stage.spec.PartitionScalars[j] != nil {
-				explained.PartitionBy = append(explained.PartitionBy, explainWindowScalar(w, stage.spec.PartitionScalars[j]))
+				explained.PartitionBy = append(explained.PartitionBy, w.explainScalar(stage.spec.PartitionScalars[j]))
 			} else {
 				explained.PartitionBy = append(explained.PartitionBy, w.input.spec(path))
 			}
@@ -653,7 +653,7 @@ func (w *statementWindow) explain(analyze bool) []explainWindow {
 			term := &stage.spec.OrderBy[at]
 			orderPath := ""
 			if term.Scalar != nil {
-				orderPath = explainWindowScalar(w, term.Scalar)
+				orderPath = w.explainScalar(term.Scalar)
 			} else {
 				orderPath = w.input.spec(term.Path)
 			}
@@ -679,7 +679,7 @@ func (w *statementWindow) explain(analyze bool) []explainWindow {
 			if expr.Argument != nil {
 				function.Argument = w.input.spec(expr.Argument)
 			} else if expr.ArgumentScalar != nil {
-				function.Argument = explainWindowScalar(w, expr.ArgumentScalar)
+				function.Argument = w.explainScalar(expr.ArgumentScalar)
 			}
 			switch expr.Kind {
 			case sqlast.WindowLag, sqlast.WindowLead:
@@ -721,7 +721,7 @@ func (w *statementWindow) explain(analyze bool) []explainWindow {
 	return stages
 }
 
-func explainWindowScalar(w *statementWindow, sc *sqlast.ScalarExpr) string {
+func (w *statementWindow) explainScalar(sc *sqlast.ScalarExpr) string {
 	if w != nil && sc != nil {
 		if ord := w.inputScalarOrdinal(sc); ord >= 0 && ord < len(w.input.Columns()) {
 			if name := w.input.Columns()[ord]; name != "" {
@@ -807,7 +807,7 @@ func (s *Statement) explainCTEs() []explainCTE {
 		if def == nil {
 			continue
 		}
-		mode, reason := explainCTEMode(def)
+		mode, reason := def.explainMode()
 		result = append(result, explainCTE{
 			Name: definition.Name, Mode: mode, Reason: reason,
 			References: def.references, Evaluations: def.runEvaluations,
@@ -816,7 +816,7 @@ func (s *Statement) explainCTEs() []explainCTE {
 	return result
 }
 
-func explainCTEMode(def *statementCTE) (string, string) {
+func (def *statementCTE) explainMode() (string, string) {
 	if def == nil || def.definition == nil {
 		return "unused", "definition is not referenced"
 	}
@@ -848,7 +848,7 @@ func explainColumns(paths []compiledPath, columns []int) []string {
 	return result
 }
 
-func explainAccessPath(predicate *compiledPredicate, paths []compiledPath, joins int, options ExplainOptions) string {
+func (predicate *compiledPredicate) explainAccessPath(paths []compiledPath, joins int, options ExplainOptions) string {
 	if options.PrimaryPoint {
 		// Point materialization is the driver's first choice, with a bounded
 		// fallback to the normal source when the point set exceeds its memory
@@ -877,19 +877,19 @@ func explainAccessPath(predicate *compiledPredicate, paths []compiledPath, joins
 		}
 		return "full-scan"
 	}
-	if joins != 0 && !explainHasPosting(predicate) && !explainHasExactCandidate(predicate) {
+	if joins != 0 && !predicate.explainHasPosting() && !predicate.explainHasExactCandidate() {
 		return "adaptive-join-or-scan"
 	}
-	if explainHasPosting(predicate) {
+	if predicate.explainHasPosting() {
 		return "adaptive-posting-or-scan"
 	}
-	if explainHasExactCandidate(predicate) {
+	if predicate.explainHasExactCandidate() {
 		return "adaptive-exact-index-or-scan"
 	}
 	return "full-scan"
 }
 
-func explainHasPosting(predicate *compiledPredicate) bool {
+func (predicate *compiledPredicate) explainHasPosting() bool {
 	if predicate == nil {
 		return false
 	}
@@ -897,14 +897,14 @@ func explainHasPosting(predicate *compiledPredicate) bool {
 		return true
 	}
 	for _, child := range predicate.kids {
-		if explainHasPosting(child) {
+		if child.explainHasPosting() {
 			return true
 		}
 	}
 	return false
 }
 
-func explainHasExactCandidate(predicate *compiledPredicate) bool {
+func (predicate *compiledPredicate) explainHasExactCandidate() bool {
 	if predicate == nil {
 		return false
 	}
@@ -923,14 +923,14 @@ func explainHasExactCandidate(predicate *compiledPredicate) bool {
 		}
 	}
 	for _, child := range predicate.kids {
-		if explainHasExactCandidate(child) {
+		if child.explainHasExactCandidate() {
 			return true
 		}
 	}
 	return false
 }
 
-func explainPredicateSummary(predicate *compiledPredicate) string {
+func (predicate *compiledPredicate) explainSummary() string {
 	if predicate == nil {
 		return ""
 	}
@@ -970,7 +970,7 @@ func explainPredicateSummary(predicate *compiledPredicate) string {
 	}
 }
 
-func explainPredicateTree(predicate *compiledPredicate, paths []compiledPath) *explainPredicate {
+func (predicate *compiledPredicate) explainTree(paths []compiledPath) *explainPredicate {
 	if predicate == nil {
 		return nil
 	}
@@ -1016,7 +1016,7 @@ func explainPredicateTree(predicate *compiledPredicate, paths []compiledPath) *e
 		node.RightPath = paths[predicate.slot].spec
 	}
 	for _, child := range predicate.kids {
-		if explained := explainPredicateTree(child, paths); explained != nil {
+		if explained := child.explainTree(paths); explained != nil {
 			node.Children = append(node.Children, *explained)
 		}
 	}

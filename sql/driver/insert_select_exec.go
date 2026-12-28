@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -319,11 +320,6 @@ func (c *conn) insertSelectLocked(
 	clear(c.insertSeeds)
 	seeds := c.insertSeeds[:0]
 	c.insertKeyRaw = c.insertKeyRaw[:0]
-	if c.insertSeen == nil {
-		c.insertSeen = make(map[string]struct{})
-	} else {
-		clear(c.insertSeen)
-	}
 	c.pointDocs.Reset()
 	scratch := c.pointRaw[:0]
 	var rowDocBuf []byte
@@ -331,17 +327,9 @@ func (c *conn) insertSelectLocked(
 	cancellable := ctx.Done() != nil
 	row := 0
 	defer func() {
-		if cap(seeds) > maxRetainedInsertSeeds {
-			c.insertSeeds = nil
-		} else {
-			clear(seeds)
-			c.insertSeeds = seeds[:0]
-		}
-		if len(c.insertSeen) > maxRetainedInsertSeen {
-			c.insertSeen = nil
-		} else {
-			clear(c.insertSeen)
-		}
+		c.insertSeeds = seeds
+		c.resetInsertSeeds()
+		c.resetInsertSeen()
 		c.resetInsertKeyRaw()
 		c.pointRaw = scratch
 	}()
@@ -369,7 +357,7 @@ func (c *conn) insertSelectLocked(
 		if err != nil {
 			return nil, err
 		}
-		if err := validateCheckConstraints(t.meta, document, c.sqlClock()); err != nil {
+		if err := t.meta.validateCheckConstraints(document, c.sqlClock()); err != nil {
 			return nil, err
 		}
 		if err := validateDocumentWithIntermediateBudget(
@@ -379,19 +367,20 @@ func (c *conn) insertSelectLocked(
 			return nil, err
 		}
 		var key string
+		// The duplicate index copies the key and each seed owns its published
+		// string. Only the current row needs the encoding buffer here.
 		c.insertKeyRaw, key, _, err = appendTableDocumentKeyBudgeted(
-			c.insertKeyRaw, document, t, limits.MaxKeyBytes, &intermediate,
+			c.insertKeyRaw[:0], document, t, limits.MaxKeyBytes, &intermediate,
 		)
 		if err != nil {
 			return nil, err
 		}
-		if _, duplicate := c.insertSeen[key]; duplicate {
+		if !c.rememberInsertKey(key) {
 			return nil, fmt.Errorf(
 				"%w: %q appears twice in one SELECT source",
 				ErrDuplicatePrimaryKey, key,
 			)
 		}
-		c.insertSeen[key] = struct{}{}
 		if len(seeds) >= limits.MaxBatchDocuments {
 			return nil, fmt.Errorf(
 				"vibedb: INSERT SELECT admits more than %d documents: %w",
@@ -499,7 +488,7 @@ func (c *conn) runInsertSourceLocked(
 		clear(c.joinCatalog)
 		collections := c.joinCatalog[:0]
 		for _, dependency := range plan.dependencies {
-			table := c.db.tables[dependency.name]
+			table := c.db.tables.get(dependency.name)
 			if table == nil {
 				c.releaseJoinCatalog(collections)
 				return query.Cursor{}, 0, missingTableDependency(
@@ -552,11 +541,11 @@ func (c *conn) runInsertSourceLocked(
 		}
 		return cursor, retained, nil
 	}
-	table := c.db.tables[statement.Table()]
+	table := c.db.tables.get(statement.Table())
 	if table == nil {
 		return query.Cursor{}, 0, missingTableDependency(
 			statement.Table(),
-			insertSourceDependencyPosition(plan, statement.Table()), false,
+			plan.dependencyPosition(statement.Table()), false,
 		)
 	}
 	if table.meta.isUnpopulatedMatView() {
@@ -583,7 +572,7 @@ func (c *conn) runInsertSourceLocked(
 	return cursor, retained, nil
 }
 
-func insertSourceDependencyPosition(plan *insertSelectPlan, name string) int {
+func (plan *insertSelectPlan) dependencyPosition(name string) int {
 	if plan != nil {
 		for i := range plan.dependencies {
 			if plan.dependencies[i].name == name {
@@ -595,6 +584,25 @@ func insertSourceDependencyPosition(plan *insertSelectPlan, name string) int {
 		}
 	}
 	return 0
+}
+
+func (c *conn) rememberInsertKey(key string) bool {
+	if c.insertSeen == nil {
+		c.insertSeen = new(bytemap.Table[struct{}])
+	}
+	_, duplicate := c.insertSeen.PutString(key, struct{}{})
+	return !duplicate
+}
+
+func (c *conn) resetInsertSeen() {
+	if c.insertSeen == nil {
+		return
+	}
+	if c.insertSeen.Len() > maxRetainedInsertSeen || c.insertSeen.ArenaBytes() > maxRetainedFlatInsertBuf {
+		c.insertSeen = nil
+		return
+	}
+	c.insertSeen.Reset()
 }
 
 func insertSelectSeenKeyBytesLen(encoded int) int64 {
@@ -642,14 +650,9 @@ func (t *tx) stageInsertSelect(
 	sourceRootBytes := c.exec.Result.RetainedBytes()
 	c.pointDocs.Reset()
 	c.insertKeyRaw = c.insertKeyRaw[:0]
-	if c.insertSeen == nil {
-		c.insertSeen = make(map[string]struct{})
-	} else {
-		clear(c.insertSeen)
-	}
 	scratch := c.pointRaw[:0]
 	defer func() {
-		clear(c.insertSeen)
+		c.resetInsertSeen()
 		c.pointRaw = scratch
 	}()
 	prospectiveDistinct := state.writes.count()
@@ -659,7 +662,7 @@ func (t *tx) stageInsertSelect(
 	var txTableMeta *tableMeta
 	if state.incarnation != nil {
 		txTableMeta = state.incarnation.meta
-	} else if tbl := c.db.tables[insert.Table]; tbl != nil {
+	} else if tbl := c.db.tables.get(insert.Table); tbl != nil {
 		txTableMeta = tbl.meta
 	}
 	var rowDocBuf []byte
@@ -690,13 +693,13 @@ func (t *tx) stageInsertSelect(
 			return dst, err
 		}
 		if actionMeta != nil {
-			document, err = rewriteTriggerRow(actionMeta, document, false, state.limits.MaxDocumentBytes)
+			document, err = actionMeta.rewriteTriggerRow(document, false, state.limits.MaxDocumentBytes)
 			if err != nil {
 				return dst, err
 			}
 		}
 		if txTableMeta != nil {
-			if err := validateAfterBeforeRow(txTableMeta, document, t.conn.sqlClock()); err != nil {
+			if err := txTableMeta.validateAfterBeforeRow(document, t.conn.sqlClock()); err != nil {
 				return dst, err
 			}
 		}
@@ -721,13 +724,12 @@ func (t *tx) stageInsertSelect(
 		if err != nil {
 			return dst, err
 		}
-		if _, duplicate := c.insertSeen[key]; duplicate {
+		if !c.rememberInsertKey(key) {
 			return dst, fmt.Errorf(
 				"%w: %q appears twice in one SELECT source",
 				ErrDuplicatePrimaryKey, key,
 			)
 		}
-		c.insertSeen[key] = struct{}{}
 		var found bool
 		found, err = state.contains(key)
 		if err != nil {
@@ -807,7 +809,7 @@ func (t *tx) runInsertSource(
 	requiresCatalog := statement.RequiresCatalog()
 	if requiresCatalog {
 		for _, dependency := range plan.dependencies {
-			if st := t.tables[dependency.name]; st != nil && st.incarnation != nil &&
+			if st := t.tables.get(dependency.name); st != nil && st.incarnation != nil &&
 				st.incarnation.meta.isUnpopulatedMatView() {
 				return query.Cursor{}, 0, fmt.Errorf(
 					"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
@@ -823,7 +825,7 @@ func (t *tx) runInsertSource(
 		}
 		return statement.RunIntermediateInto(&t.conn.exec, source, args)
 	}
-	if st := t.tables[statement.Table()]; st != nil && st.incarnation != nil &&
+	if st := t.tables.get(statement.Table()); st != nil && st.incarnation != nil &&
 		st.incarnation.meta.isUnpopulatedMatView() {
 		return query.Cursor{}, 0, fmt.Errorf(
 			"%w: %q; run REFRESH MATERIALIZED VIEW to populate it",
@@ -832,7 +834,7 @@ func (t *tx) runInsertSource(
 	}
 	source, err := t.querySource(statement.Table())
 	if err != nil {
-		pos := insertSourceDependencyPosition(plan, statement.Table())
+		pos := plan.dependencyPosition(statement.Table())
 		if errors.Is(err, ErrTableNotFound) {
 			return query.Cursor{}, 0, missingTableDependency(
 				statement.Table(), pos, true,

@@ -24,14 +24,14 @@ func (t *recursiveGraphAnchorPhysicalTerm) RunRecursiveCTETerm(
 	if input.Delta.Valid() || input.Iteration != 0 {
 		return fmt.Errorf("anchor received a recursive delta")
 	}
-	if err := prepareRecursiveCTETestResult(exec, recursiveGraphOutputColumns, 1); err != nil {
+	if err := exec.prepareRecursiveCTETestResult(recursiveGraphOutputColumns, 1); err != nil {
 		return err
 	}
 	if err := exec.Result.admitResultCell(t.start); err != nil {
 		return err
 	}
 	exec.Result.Columns[0].Cells[0] = t.start
-	return cancellationError(exec.Options.Cancel)
+	return exec.Options.Cancel.err()
 }
 
 type recursiveGraphStepPhysicalTerm struct{}
@@ -53,7 +53,7 @@ func (*recursiveGraphStepPhysicalTerm) RunRecursiveCTETerm(
 	}
 	rows := 0
 	for edge := 0; edge < base.rows; edge++ {
-		if err := cancellationCheckpoint(exec.Options.Cancel, edge); err != nil {
+		if err := exec.Options.Cancel.checkpoint(edge); err != nil {
 			return err
 		}
 		from := cellFromScalar(base.scalarAt(0, edge))
@@ -67,14 +67,12 @@ func (*recursiveGraphStepPhysicalTerm) RunRecursiveCTETerm(
 			}
 		}
 	}
-	if err := prepareRecursiveCTETestResult(
-		exec, recursiveGraphOutputColumns, rows,
-	); err != nil {
+	if err := exec.prepareRecursiveCTETestResult(recursiveGraphOutputColumns, rows); err != nil {
 		return err
 	}
 	write := 0
 	for edge := 0; edge < base.rows; edge++ {
-		if err := cancellationCheckpoint(exec.Options.Cancel, edge); err != nil {
+		if err := exec.Options.Cancel.checkpoint(edge); err != nil {
 			return err
 		}
 		from := cellFromScalar(base.scalarAt(0, edge))
@@ -98,7 +96,7 @@ func (*recursiveGraphStepPhysicalTerm) RunRecursiveCTETerm(
 		exec.Result.Columns[0].Cells[write] = to
 		write++
 	}
-	return cancellationError(exec.Options.Cancel)
+	return exec.Options.Cancel.err()
 }
 
 func recursiveGraphIntegerCell(value int) Cell {
@@ -174,7 +172,7 @@ func assertRecursiveGraphDifferential(
 	frame := beginRecursiveCTEFrame(tb, options)
 	var runtime RecursiveCTERuntime
 	result, err := runtime.execute(
-		descriptor, fromRelationSpool(&base), frame, options,
+		descriptor, base.source(), frame, options,
 	)
 	if err != nil {
 		tb.Fatal(err)

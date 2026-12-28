@@ -55,7 +55,7 @@ func TestNativePointFastPathMatchesGenericRouter(t *testing.T) {
 		if err != nil {
 			t.Fatalf("documentShardKey(%s): %v", document, err)
 		}
-		got, err := routeShardKey(binding, key)
+		got, err := binding.routeShardKey(key)
 		if err != nil {
 			t.Fatalf("routeShardKey(%s): %v", document, err)
 		}
@@ -93,7 +93,7 @@ func TestPlacedWriteComparesCompleteFencedTarget(t *testing.T) {
 	good := distribution.Route{
 		Kind: distribution.RouteSingle, Targets: []distribution.Target{state.target},
 	}
-	if err := checkShardKeyImmutable(binding, nil, good, document); err != nil {
+	if err := binding.checkShardKeyImmutable(nil, good, document); err != nil {
 		t.Fatalf("exact fenced target rejected: %v", err)
 	}
 
@@ -108,7 +108,7 @@ func TestPlacedWriteComparesCompleteFencedTarget(t *testing.T) {
 			stale := good
 			stale.Targets = append([]distribution.Target(nil), good.Targets...)
 			mutate(&stale.Targets[0])
-			if err := checkShardKeyImmutable(binding, nil, stale, document); !errors.Is(err, ErrShardKeyImmutable) {
+			if err := binding.checkShardKeyImmutable(nil, stale, document); !errors.Is(err, ErrShardKeyImmutable) {
 				t.Fatalf("stale %s target: err=%v, want ErrShardKeyImmutable", name, err)
 			}
 

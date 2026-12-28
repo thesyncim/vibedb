@@ -131,7 +131,7 @@ func (g *CheckpointGroup) ObserveMembershipTransition(
 	if g.walBacked {
 		sourceCert = g.walBackedCertificateLocked()
 	}
-	record, err := openCheckpointMembershipCertificate(g.log)
+	record, err := g.log.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(record) != witness ||
 		record.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
@@ -160,13 +160,7 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
 	}
-	var ordered []checkpointGroupMember
-	var err error
-	if g.walBacked {
-		ordered, err = checkpointGroupMembersForWALBackedAdopt(target)
-	} else {
-		ordered, err = checkpointGroupMembers(target)
-	}
+	ordered, err := g.opts.orderedMembers(target)
 	if err != nil || len(ordered) > checkpointMembershipMaxMembers {
 		return CheckpointMembershipWitness{}, errors.Join(ErrCheckpointMembershipTransition, err)
 	}
@@ -194,7 +188,7 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 		g, currentCert(), ordered, authorization,
 	)
 	if fastErr == nil {
-		if prior, openErr := openCheckpointMembershipCertificate(g.log); openErr == nil &&
+		if prior, openErr := g.log.openCheckpointMembershipCertificate(); openErr == nil &&
 			prior.source == fast.source && prior.target == fast.target &&
 			prior.authorization == fast.authorization {
 			unlockCheckpointMembershipTables(order)
@@ -205,14 +199,10 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 		}
 	}
 	unlockCheckpointMembershipTables(order)
-	if g.walBacked {
-		if err := g.checkpointWALBackedLocked(); err != nil {
-			return CheckpointMembershipWitness{}, err
-		}
-	} else {
-		if err := g.checkpointLocked(); err != nil {
-			return CheckpointMembershipWitness{}, err
-		}
+	if err := g.checkpointLocked(); err != nil {
+		return CheckpointMembershipWitness{}, err
+	}
+	if !g.walBacked {
 		// An empty marker is essential: after a catalog-selected target reopen there
 		// must be no retained decision whose participants name the old stores.
 		if err := g.recycleMarkerLocked(); err != nil {
@@ -226,7 +216,7 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	if err != nil {
 		return CheckpointMembershipWitness{}, err
 	}
-	witness, err := writeCheckpointMembershipCertificate(g.log, record)
+	witness, err := g.log.writeCheckpointMembershipCertificate(record)
 	if err != nil {
 		return CheckpointMembershipWitness{}, g.poisonLocked(journalCommitOutcomeUnknown(err))
 	}
@@ -360,8 +350,7 @@ func checkpointMembershipMembersFromTables(
 	return target, nil
 }
 
-func selectCheckpointMembershipForRecovery(
-	log *TxnLog,
+func (l *TxnLog) selectCheckpointMembershipForRecovery(
 	file *os.File,
 	source checkpointGroupCertificate,
 	members []checkpointGroupMember,
@@ -371,7 +360,7 @@ func selectCheckpointMembershipForRecovery(
 		authority.authorization == ([sha256.Size]byte{}) {
 		return checkpointGroupCertificate{}, ErrCheckpointMembershipTransition
 	}
-	record, err := openCheckpointMembershipCertificate(log)
+	record, err := l.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(record) != authority.witness ||
 		record.authorization != authority.authorization ||
 		record.source != checkpointMembershipSourceDigest(source) {
@@ -399,7 +388,7 @@ func selectCheckpointMembershipForRecovery(
 	}
 	// A process restart may see a complete membership write whose caller
 	// never observed Sync. Fence that authority before publishing its target.
-	if err := syncCheckpointMembershipCertificate(log, record); err != nil {
+	if err := l.syncCheckpointMembershipCertificate(record); err != nil {
 		return checkpointGroupCertificate{}, err
 	}
 	if _, err := file.WriteAt(
@@ -423,13 +412,12 @@ func selectCheckpointMembershipForRecovery(
 	return selected, nil
 }
 
-func validateSelectedCheckpointMembership(
-	log *TxnLog,
+func (l *TxnLog) validateSelectedCheckpointMembership(
 	selected checkpointGroupCertificate,
 	members []checkpointGroupMember,
 	authority checkpointMembershipRecoveryAuthority,
 ) error {
-	record, err := openCheckpointMembershipCertificate(log)
+	record, err := l.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(record) != authority.witness ||
 		record.authorization != authority.authorization ||
 		record.applied > selected.applied ||
@@ -448,10 +436,7 @@ func validateSelectedCheckpointMembership(
 	return nil
 }
 
-func validCheckpointMembershipCertificateSuccessor(
-	log *TxnLog,
-	previous, selected checkpointGroupCertificate,
-) bool {
+func (l *TxnLog) validCheckpointMembershipSuccessor(previous, selected checkpointGroupCertificate) bool {
 	if previous.sequence == math.MaxUint64 || previous.sequence+1 != selected.sequence ||
 		previous.applied != selected.applied ||
 		previous.txnHighWater != selected.txnHighWater ||
@@ -468,7 +453,7 @@ func validCheckpointMembershipCertificateSuccessor(
 		selected.retentionApplied != 0 || selected.retentionCommitment != ([24]byte{}) {
 		return false
 	}
-	record, err := openCheckpointMembershipCertificate(log)
+	record, err := l.openCheckpointMembershipCertificate()
 	if err != nil || record.source != checkpointMembershipSourceDigest(previous) ||
 		len(record.members) != len(selected.members) {
 		return false
@@ -577,20 +562,20 @@ func decodeCheckpointMembershipCertificate(buf []byte) (checkpointMembershipCert
 	return c, nil
 }
 
-func writeCheckpointMembershipCertificate(
-	log *TxnLog, c checkpointMembershipCertificate,
+func (l *TxnLog) writeCheckpointMembershipCertificate(
+	c checkpointMembershipCertificate,
 ) (CheckpointMembershipWitness, error) {
-	if log == nil || log.root == nil {
+	if l == nil || l.root == nil {
 		return CheckpointMembershipWitness{}, ErrCheckpointMembershipTransition
 	}
 	path := checkpointMembershipFilename
-	info, statErr := log.root.Lstat(path)
+	info, statErr := l.root.Lstat(path)
 	if errors.Is(statErr, os.ErrNotExist) {
 		encoded, err := encodeCheckpointMembershipCertificate(c)
 		if err != nil {
 			return CheckpointMembershipWitness{}, err
 		}
-		if err := replaceCheckpointMembershipFile(log, encoded, c.sequence, nil, 0); err != nil {
+		if err := l.replaceCheckpointMembershipFile(encoded, c.sequence, nil, 0); err != nil {
 			return CheckpointMembershipWitness{}, err
 		}
 		return checkpointMembershipWitness(c), nil
@@ -598,7 +583,7 @@ func writeCheckpointMembershipCertificate(
 	if statErr != nil {
 		return CheckpointMembershipWitness{}, statErr
 	}
-	file, err := log.root.OpenFile(path, os.O_RDWR, 0o600)
+	file, err := l.root.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		return CheckpointMembershipWitness{}, err
 	}
@@ -638,7 +623,7 @@ func writeCheckpointMembershipCertificate(
 		if err != nil {
 			return CheckpointMembershipWitness{}, err
 		}
-		if err := replaceCheckpointMembershipFile(log, encoded, c.sequence, priorEncoded, prior.sequence); err != nil {
+		if err := l.replaceCheckpointMembershipFile(encoded, c.sequence, priorEncoded, prior.sequence); err != nil {
 			return CheckpointMembershipWitness{}, err
 		}
 		return checkpointMembershipWitness(c), nil
@@ -670,8 +655,8 @@ func writeCheckpointMembershipCertificate(
 // encoded: a temporary file holding encoded (and prior, when given) in their
 // sequence slots is synced, renamed over the current file and the directory is
 // synced. A crash leaves either the previous file or the new one.
-func replaceCheckpointMembershipFile(
-	log *TxnLog, encoded []byte, sequence uint64, prior []byte, priorSequence uint64,
+func (l *TxnLog) replaceCheckpointMembershipFile(
+	encoded []byte, sequence uint64, prior []byte, priorSequence uint64,
 ) error {
 	slotBytes := checkpointMembershipSlotBytes(len(encoded))
 	image := make([]byte, checkpointMembershipSlots*slotBytes)
@@ -682,10 +667,10 @@ func replaceCheckpointMembershipFile(
 		}
 		copy(image[int(priorSequence%checkpointMembershipSlots)*slotBytes:], prior)
 	}
-	if err := log.root.Remove(checkpointMembershipTempFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := l.root.Remove(checkpointMembershipTempFilename); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	file, err := log.root.OpenFile(checkpointMembershipTempFilename, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := l.root.OpenFile(checkpointMembershipTempFilename, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -697,17 +682,17 @@ func replaceCheckpointMembershipFile(
 		writeErr = pageio.DataSync(file)
 	}
 	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return errors.Join(err, log.root.Remove(checkpointMembershipTempFilename))
+		return errors.Join(err, l.root.Remove(checkpointMembershipTempFilename))
 	}
 	if checkpointGroupFaultHook != nil {
 		if err := checkpointGroupFaultHook(checkpointGroupAfterMembershipSync); err != nil {
 			return err
 		}
 	}
-	if err := log.root.Rename(checkpointMembershipTempFilename, checkpointMembershipFilename); err != nil {
+	if err := l.root.Rename(checkpointMembershipTempFilename, checkpointMembershipFilename); err != nil {
 		return journalCommitOutcomeUnknown(err)
 	}
-	if err := syncTxnLogDirectory(log.root); err != nil {
+	if err := syncTxnLogDirectory(l.root); err != nil {
 		return journalCommitOutcomeUnknown(err)
 	}
 	if checkpointGroupFaultHook != nil {
@@ -718,18 +703,18 @@ func replaceCheckpointMembershipFile(
 	return nil
 }
 
-func openCheckpointMembershipCertificate(log *TxnLog) (checkpointMembershipCertificate, error) {
-	if log == nil || log.root == nil {
+func (l *TxnLog) openCheckpointMembershipCertificate() (checkpointMembershipCertificate, error) {
+	if l == nil || l.root == nil {
 		return checkpointMembershipCertificate{}, ErrCheckpointMembershipTransition
 	}
-	info, err := log.root.Lstat(checkpointMembershipFilename)
+	info, err := l.root.Lstat(checkpointMembershipFilename)
 	if err != nil {
 		return checkpointMembershipCertificate{}, err
 	}
 	if !info.Mode().IsRegular() {
 		return checkpointMembershipCertificate{}, ErrCheckpointMembershipTransition
 	}
-	file, err := log.root.OpenFile(checkpointMembershipFilename, os.O_RDONLY, 0)
+	file, err := l.root.OpenFile(checkpointMembershipFilename, os.O_RDONLY, 0)
 	if err != nil {
 		return checkpointMembershipCertificate{}, err
 	}

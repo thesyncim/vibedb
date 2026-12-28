@@ -55,7 +55,7 @@ type CBOJoinOrderInput struct {
 
 // CBODPScratch holds flat, pointer-free (noscan) DPsub working memory so warm
 // multi-way join planning executes with 0 B/op, 0 allocs/op. Not safe for
-// concurrent use; use AcquireCBODPScratch / ReleaseCBODPScratch for pooled access.
+// concurrent use; use AcquireCBODPScratch / CBODPScratch.Release for pooled access.
 type CBODPScratch struct {
 	cost       [cboDPSubsets]float64
 	rows       [cboDPSubsets]float64
@@ -101,8 +101,8 @@ func AcquireCBODPScratch() *CBODPScratch {
 	return cboDPScratchPool.Get().(*CBODPScratch)
 }
 
-// ReleaseCBODPScratch returns sc to the pool.
-func ReleaseCBODPScratch(sc *CBODPScratch) {
+// Release returns sc to the pool.
+func (sc *CBODPScratch) Release() {
 	if sc == nil {
 		return
 	}
@@ -195,11 +195,10 @@ func cboEdgeSelectivity(
 	return 0.10
 }
 
-// RecordLEOJoinFeedback records observed join output cardinality for a DPsub
+// RecordJoinFeedback records observed join output cardinality for a DPsub
 // partition (mask = sub | comp) using the exact key lookup performed inside
 // optimizeJoinOrderDPSub.
-func RecordLEOJoinFeedback(
-	tbl *LEOFeedbackTable,
+func (tbl *LEOFeedbackTable) RecordJoinFeedback(
 	mask, sub, comp uint16,
 	joinGraphKey, epoch uint64,
 	estimatedRows float64,
@@ -269,7 +268,7 @@ func OptimizeJoinOrder(in CBOJoinOrderInput, sc *CBODPScratch) (PhysicalPlan, bo
 	}
 	if sc == nil {
 		sc = AcquireCBODPScratch()
-		defer ReleaseCBODPScratch(sc)
+		defer sc.Release()
 	}
 	return optimizeJoinOrderDPSub(in, params, sc)
 }
@@ -525,7 +524,7 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 	if sc.validGen[fullMask] != gen {
 		return plan, false
 	}
-	root, ok := emitDPPhysicalPlan(&plan, sc, fullMask)
+	root, ok := plan.emitDP(sc, fullMask)
 	if !ok {
 		return plan, false
 	}
@@ -534,7 +533,7 @@ func optimizeJoinOrderDPSub(in CBOJoinOrderInput, params CBOCostParams, sc *CBOD
 	return plan, true
 }
 
-func emitDPPhysicalPlan(plan *PhysicalPlan, sc *CBODPScratch, mask uint16) (int16, bool) {
+func (plan *PhysicalPlan) emitDP(sc *CBODPScratch, mask uint16) (int16, bool) {
 	if mask&(mask-1) == 0 {
 		// Singleton leaf scan.
 		idx := bits.TrailingZeros16(mask)
@@ -550,11 +549,11 @@ func emitDPPhysicalPlan(plan *PhysicalPlan, sc *CBODPScratch, mask uint16) (int1
 			Selectivity: sc.relSel[idx],
 		})
 	}
-	lIdx, ok := emitDPPhysicalPlan(plan, sc, sc.leftSub[mask])
+	lIdx, ok := plan.emitDP(sc, sc.leftSub[mask])
 	if !ok {
 		return -1, false
 	}
-	rIdx, ok := emitDPPhysicalPlan(plan, sc, sc.rightSub[mask])
+	rIdx, ok := plan.emitDP(sc, sc.rightSub[mask])
 	if !ok {
 		return -1, false
 	}
@@ -1146,7 +1145,7 @@ func (s *Statement) OptimizeJoinsFromVCS1SOTA(
 			gbLen++
 		}
 		if gbOK && gbLen > 0 {
-			res := RewriteGroupBy(fd, tblIn.TableID, gbKeys[:gbLen], &sp.scratch)
+			res := fd.RewriteGroupBy(tblIn.TableID, gbKeys[:gbLen], &sp.scratch)
 			sp.HasGroupByRewrite = true
 			sp.GroupByTableID = tblIn.TableID
 			sp.GroupByReducedCount = res.ReducedCount
@@ -1192,7 +1191,7 @@ func (s *Statement) OptimizeJoinsFromVCS1SOTA(
 		if !relHas[i] || in.BSI == nil || len(in.Preds) == 0 {
 			continue
 		}
-		est, ok := EstimateExactCardinality(in.BSI, in.Stats, in.Preds, in.PredStrings, &sp.scratch)
+		est, ok := in.BSI.EstimateExactCardinality(in.Stats, in.Preds, in.PredStrings, &sp.scratch)
 		if !ok {
 			continue
 		}

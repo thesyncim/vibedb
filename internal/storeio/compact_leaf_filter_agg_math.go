@@ -33,7 +33,7 @@ func checkedMulAddInt64(acc, val int64, count int) (int64, bool) {
 	return checkedAddInt64(acc, int64(lo))
 }
 
-func aggAddInt(acc *LeafAggAcc, val int64, op LeafAggOp) bool {
+func (acc *LeafAggAcc) addInt(val int64, op LeafAggOp) bool {
 	switch op {
 	case LeafAggCount:
 		acc.Count++
@@ -67,7 +67,7 @@ func aggAddInt(acc *LeafAggAcc, val int64, op LeafAggOp) bool {
 	}
 }
 
-func aggConstantValue(sp *LeafAggSpec, raw []byte, count int, acc *LeafAggAcc) bool {
+func (sp *LeafAggSpec) aggregateConstant(raw []byte, count int, acc *LeafAggAcc) bool {
 	if count == 0 || bytes.Equal(raw, []byte("null")) {
 		return true
 	}
@@ -96,7 +96,7 @@ func aggConstantValue(sp *LeafAggSpec, raw []byte, count int, acc *LeafAggAcc) b
 		if !ok {
 			return false
 		}
-		return aggAddInt(acc, iv, sp.Op)
+		return acc.addInt(iv, sp.Op)
 	case LeafAggSumDecimal:
 		m, ok := parseDecimalAtScale(raw, sp.Scale)
 		if !ok {
@@ -120,14 +120,14 @@ func aggConstantValue(sp *LeafAggSpec, raw []byte, count int, acc *LeafAggAcc) b
 			return false
 		}
 		acc.Scale = sp.Scale
-		return aggAddInt(acc, m, sp.Op)
+		return acc.addInt(m, sp.Op)
 	default:
 		return false
 	}
 }
 
-func aggRawValue(sp *LeafAggSpec, raw []byte, acc *LeafAggAcc) bool {
-	return aggConstantValue(sp, raw, 1, acc)
+func (sp *LeafAggSpec) aggregateRaw(raw []byte, acc *LeafAggAcc) bool {
+	return sp.aggregateConstant(raw, 1, acc)
 }
 
 func sumMinMaxPacked32Scalar(data []byte, count int) (sum uint64, mn, mx uint64) {
@@ -151,8 +151,7 @@ func sumMinMaxPacked32Scalar(data []byte, count int) (sum uint64, mn, mx uint64)
 // fusedFORPredAgg evaluates a single non-negated int equality/range predicate
 // and accumulates all int aggs in groupMask on the exact same bare FOR column
 // in one branch-lean pass with zero intermediate bitmasks.
-func fusedFORPredAgg(
-	st *compactStreamView,
+func (st *compactStreamView) fusedFORPredAgg(
 	p *LeafPredicate,
 	specs []LeafAggSpec,
 	acc []LeafAggAcc,
@@ -419,7 +418,7 @@ func commitFORGroupAggs(
 	return true
 }
 
-// aggALPDecimalGroupOnChunk evaluates one or more decimal aggregates over an
+// aggDecimalGroupOnChunk evaluates one or more decimal aggregates over an
 // ALP DecimalFOR or DecimalDelta stream in a single O(chunk) pass using block
 // unpacking, an advancing exception cursor, and zero ASCII formatting for
 // non-exception rows. Returns false only to signal fallback (e.g., raw mode or

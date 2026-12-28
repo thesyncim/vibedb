@@ -161,7 +161,7 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 		}
 		return nil
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return err
 	}
@@ -209,7 +209,7 @@ func (d *database) rebuildHNSWEntryLocked(e *hnswIndexEntry, t *table) error {
 	errStopped := errors.New("hnsw rebuild stopped")
 	cur := <-free
 	cur.reset()
-	scanErr := rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	scanErr := t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		if failed.Load() {
 			return errStopped
 		}

@@ -9,11 +9,11 @@ import "strings"
 // Applying this on the cold parser path also leaves distributed planners the
 // same path predicate they receive for city = 'Lisbon'; no row-time wrapper,
 // document decode, or extra dependency is needed.
-func lowerTextPathEquality(node *Expr) {
-	if node.Op != OpEq {
+func (e *Expr) lowerTextPathEquality() {
+	if e.Op != OpEq {
 		return
 	}
-	left, right := node.ScalarLeft, node.ScalarRight
+	left, right := e.ScalarLeft, e.ScalarRight
 	if left.Kind == ScalarLiteral {
 		left, right = right, left
 	}
@@ -31,6 +31,6 @@ func lowerTextPathEquality(node *Expr) {
 			return
 		}
 	}
-	*node = Expr{Kind: ExprCompare, Op: OpEq, Column: -1,
-		Path: left.Left.Path, Value: right.Value, Pos: node.Pos}
+	*e = Expr{Kind: ExprCompare, Op: OpEq, Column: -1,
+		Path: left.Left.Path, Value: right.Value, Pos: e.Pos}
 }

@@ -212,7 +212,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 					return 0, false
 				}
 				if s.kind == compactStreamFOR && s.dictCount == 0 && len(s.dictDir) == 0 && len(s.dictData) == 0 && s.validIntegerFORData() {
-					surv, handled, ok := fusedFORPredAgg(&s, p, specs, acc, groupMask)
+					surv, handled, ok := s.fusedFORPredAgg(p, specs, acc, groupMask)
 					if handled {
 						if !ok {
 							return 0, false
@@ -221,7 +221,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 							if specs[a].Op == LeafAggCountStar {
 								acc[a].Count += int64(surv)
 							} else if sc.tplAggHoles[a] == -2 {
-								if !aggConstantValue(&specs[a], sc.tplConstants.value(a), surv, &acc[a]) {
+								if !specs[a].aggregateConstant(sc.tplConstants.value(a), surv, &acc[a]) {
 									return 0, false
 								}
 							}
@@ -279,7 +279,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 				continue
 			}
 			if hole == -2 {
-				if !aggConstantValue(sp, sc.tplConstants.value(a), surv, &acc[a]) {
+				if !sp.aggregateConstant(sc.tplConstants.value(a), surv, &acc[a]) {
 					return 0, false
 				}
 				doneAgg |= bit
@@ -300,10 +300,10 @@ func (v *CompactPrimaryStripeView) execLateMatAggStandard(
 				}
 			}
 			if fullChunk {
-				if !aggStreamGroupOnRange(&aggStreams[a], specs, acc, a, groupMask, base, chunkRows, surv, fullLeaf, sc) {
+				if !aggStreams[a].aggGroupOnRange(specs, acc, a, groupMask, base, chunkRows, surv, fullLeaf, sc) {
 					return 0, false
 				}
-			} else if !aggStreamGroupOnChunk(&aggStreams[a], specs, acc, a, groupMask, base, chunkRows, &mask, surv, sc) {
+			} else if !aggStreams[a].aggGroupOnChunk(specs, acc, a, groupMask, base, chunkRows, &mask, surv, sc) {
 				return 0, false
 			}
 			doneAgg |= groupMask
@@ -335,7 +335,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggUnion(
 			bindings[a] = leafAggBinding{col: -1}
 			continue
 		}
-		col, always, varIdx, st, kv, ok := resolveUnionKey(&u, v.dict, specs[a].Key, sc.unqBuf[:0])
+		col, always, varIdx, st, kv, ok := u.resolveKey(v.dict, specs[a].Key, sc.unqBuf[:0])
 		if !ok {
 			return 0, false
 		}
@@ -375,7 +375,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggUnion(
 				continue
 			}
 			if b.always {
-				if !aggStreamOnChunk(&b.stream, sp, base, chunkRows, &mask, surv, fullLeaf, &acc[a], sc) {
+				if !b.stream.aggOnChunk(sp, base, chunkRows, &mask, surv, fullLeaf, &acc[a], sc) {
 					return 0, false
 				}
 				continue
@@ -392,7 +392,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggUnion(
 						continue
 					}
 					ord := u.denseOrdinal(row, b.varIdx)
-					if !aggStreamRow(&b.stream, sp, ord, &acc[a], sc) {
+					if !b.stream.aggRow(sp, ord, &acc[a], sc) {
 						return 0, false
 					}
 				}
@@ -432,7 +432,7 @@ func (v *CompactPrimaryStripeView) execLateMatAggMultiShape(
 			if !present {
 				continue
 			}
-			if !aggRawValue(sp, val, &acc[a]) {
+			if !sp.aggregateRaw(val, &acc[a]) {
 				return 0, false
 			}
 		}

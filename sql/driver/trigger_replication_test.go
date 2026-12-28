@@ -17,7 +17,7 @@ func TestReplicatedBindingRejectsTriggerWithoutDeclaredSchema(t *testing.T) {
 	defer db.Close()
 	core := db.connector.db
 	core.mu.Lock()
-	meta := core.tables["docs"].meta
+	meta := core.tables.get("docs").meta
 	meta.Triggers = []triggerMeta{{Name: "guard", Function: "guard_doc", Predicate: "id IS NULL", Message: "missing id"}}
 	core.mu.Unlock()
 	if _, err := db.BindReplicatedShardStore(binding, "docs"); !errors.Is(err, ErrReplicatedShardStoreProfile) {
@@ -53,24 +53,24 @@ func TestReplicatedTriggerLifecycle(t *testing.T) {
 	}
 	m := &tableMeta{Schema: schemaMetaFrom(v.schema)}
 	v.meta = m
-	initial := replicatedTableDigest(m)
-	target := catalogFile{Tables: map[string]*tableMeta{"employees": m}, ReplicatedShardStore: &ReplicatedShardStoreIdentity{UserTable: "employees"}, ReplicatedApply: &replicatedApplyMeta{}}
+	initial := m.replicatedDigest()
+	target := catalogFile{Tables: testNameTable(map[string]*tableMeta{"employees": m}), ReplicatedShardStore: &ReplicatedShardStoreIdentity{UserTable: "employees"}, ReplicatedApply: &replicatedApplyMeta{}}
 	apply := func(sql string) error {
 		q, err := query.PrepareDML(sql)
 		if err != nil {
 			return err
 		}
 		defer q.Release()
-		_, _, err = lowerReplicatedSchemaDDL(&target, q)
+		_, _, err = target.lowerReplicatedSchemaDDL(q)
 		return err
 	}
 	if err := apply(`ALTER TABLE employees ADD CONSTRAINT "` + name + `" CHECK (` + chk + ")"); err != nil {
 		t.Fatal(err)
 	}
-	if len(m.Triggers) != 1 || m.Triggers[0] != tr || replicatedTableDigest(m) == initial {
+	if len(m.Triggers) != 1 || m.Triggers[0] != tr || m.replicatedDigest() == initial {
 		t.Fatal("trigger not bound into schema identity")
 	}
-	expected := &ReplicatedShardRelationIdentity{SchemaDigest: replicatedTableDigest(m)}
+	expected := &ReplicatedShardRelationIdentity{SchemaDigest: m.replicatedDigest()}
 	initialID, err := initialReplicatedSchemaIdentity(testReplicatedBinding(41), testReplicatedApplyOptions().Placement, InitialReplicatedRelationSchema{Table: "employees", PrimaryKeys: []string{"/id"}, Schema: v.schema, Triggers: []TriggerInfo{tr}})
 	if err != nil || initialID.Relations[0].SchemaDigest != expected.SchemaDigest {
 		t.Fatalf("initial schema digest disagrees: %v", err)
@@ -97,7 +97,7 @@ func TestReplicatedTriggerLifecycle(t *testing.T) {
 	if err := apply(`ALTER TABLE employees DROP CONSTRAINT "` + name + `"`); err != nil {
 		t.Fatal(err)
 	}
-	if replicatedTableDigest(m) != initial || v.ValidatePut(key, invalid) != replicatedstate.MutationValidationAccept {
+	if m.replicatedDigest() != initial || v.ValidatePut(key, invalid) != replicatedstate.MutationValidationAccept {
 		t.Fatal("drop left trigger installed")
 	}
 }

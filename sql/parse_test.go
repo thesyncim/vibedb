@@ -171,7 +171,7 @@ func TestGrammarShapes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse(%q) = %v, want success", tc.src, err)
 			}
-			if got := dumpStmt(stmt); got != tc.want {
+			if got := stmt.dump(); got != tc.want {
 				t.Fatalf("Parse(%q):\n got %s\nwant %s", tc.src, got, tc.want)
 			}
 		})
@@ -269,7 +269,7 @@ func TestOperatorPrecedence(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse(WHERE %s) = %v, want success", tc.src, err)
 			}
-			got := dumpStmt(stmt)
+			got := stmt.dump()
 			want := `select path(0:x) from t where ` + tc.want
 			if got != want {
 				t.Fatalf("WHERE %s:\n got %s\nwant %s", tc.src, got, want)
@@ -420,7 +420,7 @@ func TestRangeVariableResolution(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse(%q) = %v, want success", tc.src, err)
 			}
-			if got := dumpStmt(stmt); got != tc.want {
+			if got := stmt.dump(); got != tc.want {
 				t.Fatalf("Parse(%q):\n got %s\nwant %s", tc.src, got, tc.want)
 			}
 		})
@@ -509,7 +509,7 @@ func TestLexicalConventions(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse(%q) = %v, want success", tc.src, err)
 			}
-			if got := dumpStmt(stmt); got != tc.want {
+			if got := stmt.dump(); got != tc.want {
 				t.Fatalf("Parse(%q):\n got %s\nwant %s", tc.src, got, tc.want)
 			}
 		})
@@ -524,7 +524,7 @@ func TestOrderByAliasResolvesToItsProjection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse = %v, want success", err)
 	}
-	if got, want := dumpStmt(stmt),
+	if got, want := stmt.dump(),
 		`select path(0:team) as t count(*) from docs/u group 0:team order 0:team:asc`; got != want {
 		t.Fatalf("\n got %s\nwant %s", got, want)
 	}
@@ -540,7 +540,7 @@ func TestOrderByAggregateAliasResolvesToOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse = %v, want success", err)
 	}
-	if got, want := dumpStmt(stmt),
+	if got, want := stmt.dump(),
 		`select path(0:team) sum(0:score) as total from docs group 0:team order output(1):desc`; got != want {
 		t.Fatalf("\n got %s\nwant %s", got, want)
 	}
@@ -556,7 +556,7 @@ func TestOrderByFallsBackToAPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse = %v, want success", err)
 	}
-	if got, want := dumpStmt(stmt),
+	if got, want := stmt.dump(),
 		`select path(0:team) as t from docs group 0:team order 0:team:asc`; got != want {
 		t.Fatalf("\n got %s\nwant %s", got, want)
 	}
@@ -579,7 +579,7 @@ func TestParserReuseProducesIdenticalTrees(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q) = %v", src, err)
 		}
-		want[i] = dumpStmt(stmt)
+		want[i] = stmt.dump()
 	}
 
 	var p Parser
@@ -591,7 +591,7 @@ func TestParserReuseProducesIdenticalTrees(t *testing.T) {
 			if err := p.Parse(&stmt, src); err != nil {
 				t.Fatalf("pass %d: Parse(%q) = %v", pass, src, err)
 			}
-			if got := dumpStmt(&stmt); got != want[i] {
+			if got := stmt.dump(); got != want[i] {
 				t.Fatalf("pass %d, %q:\n got %s\nwant %s", pass, src, got, want[i])
 			}
 		}
@@ -621,11 +621,11 @@ func TestStatementDoesNotBorrowSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse = %v, want success", err)
 	}
-	want := dumpStmt(stmt)
+	want := stmt.dump()
 	for i := range source {
 		source[i] = 'z'
 	}
-	if got := dumpStmt(stmt); got != want {
+	if got := stmt.dump(); got != want {
 		t.Fatalf("statement changed after the source was overwritten:\n got %s\nwant %s", got, want)
 	}
 }

@@ -274,13 +274,13 @@ func TestByteSliceNoAliasingVRS1DeltaTextPred(t *testing.T) {
 		exprKind: sqlast.ExprIn,
 		sList:    []string{"alpha", "bravo", "zulu"},
 	}
-	if !vrs1EvalDeltaPredVal(&bpEq, delta, 0) || !vrs1EvalDeltaPredVal(&bpLt, delta, 0) ||
-		!vrs1EvalDeltaPredVal(&bpBetween, delta, 0) || !vrs1EvalDeltaPredVal(&bpIn, delta, 0) {
+	if !bpEq.evalDeltaValue(delta, 0) || !bpLt.evalDeltaValue(delta, 0) ||
+		!bpBetween.evalDeltaValue(delta, 0) || !bpIn.evalDeltaValue(delta, 0) {
 		t.Fatalf("expected all delta text predicates to match 'bravo'")
 	}
 	copy(buf, "omega")
-	if vrs1EvalDeltaPredVal(&bpEq, delta, 0) || vrs1EvalDeltaPredVal(&bpLt, delta, 0) ||
-		vrs1EvalDeltaPredVal(&bpBetween, delta, 0) || vrs1EvalDeltaPredVal(&bpIn, delta, 0) {
+	if bpEq.evalDeltaValue(delta, 0) || bpLt.evalDeltaValue(delta, 0) ||
+		bpBetween.evalDeltaValue(delta, 0) || bpIn.evalDeltaValue(delta, 0) {
 		t.Fatalf("expected all delta text predicates to stop matching after buffer overwrite to 'omega'")
 	}
 }
@@ -437,7 +437,7 @@ func BenchmarkByteZeroAllocVRS1DeltaTextPred(b *testing.B) {
 		hits := 0
 		for b.Loop() {
 			for r := range rows {
-				if vrs1EvalDeltaPredVal(&bp, delta, r) {
+				if bp.evalDeltaValue(delta, r) {
 					hits++
 				}
 			}

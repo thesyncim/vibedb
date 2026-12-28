@@ -248,7 +248,7 @@ func TestDurableGroupCommitSameKeyFIFO(t *testing.T) {
 	}
 	defer func() {
 		for _, r := range reqs {
-			releasePrimaryMutationRequest(r)
+			r.release()
 		}
 	}()
 
@@ -680,7 +680,7 @@ func TestGroupCommitErrBatchTooLargePreservesSameKeyFIFO(t *testing.T) {
 	}
 	defer func() {
 		for _, r := range reqs {
-			releasePrimaryMutationRequest(r)
+			r.release()
 		}
 	}()
 

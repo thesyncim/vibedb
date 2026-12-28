@@ -107,12 +107,12 @@ func (b *UnifiedPrimaryLeafBuilder) keepKeys(keys [][]byte) (compactStreamEncodi
 		return stored.encoding(), true
 	}
 	stream, ok := b.compact.stream.encodeAs(stored.kind, keys, nil, 0)
-	return stream, ok && keptCodecSuits(stored, stream)
+	return stream, ok && stored.keptCodecSuits(stream)
 }
 
 // keptCodecSuits reports whether a column takes about as much space per row in
 // its new encoding as it did in the stored one.
-func keptCodecSuits(stored *compactStreamView, stream compactStreamEncoding) bool {
+func (stored *compactStreamView) keptCodecSuits(stream compactStreamEncoding) bool {
 	return uint64(stream.encodedBytes())*uint64(stored.count)*keptCodecSlack <=
 		uint64(stored.encoded)*uint64(stream.count)*(keptCodecSlack+1)+uint64(16*stored.count*keptCodecSlack)
 }
@@ -186,7 +186,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepColumn(
 	default:
 		return stream, false, nil
 	}
-	return stream, ok && keptCodecSuits(stored, stream), nil
+	return stream, ok && stored.keptCodecSuits(stream), nil
 }
 
 // columnValues lists the spellings of one column in row order. They must have
@@ -359,7 +359,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepDictionary(stored *compactStreamView, ho
 		if source >= 0 {
 			continue
 		}
-		id, found := findCompactDictionaryID(stored, b.columnValue(at, hole))
+		id, found := stored.findDictionaryID(b.columnValue(at, hole))
 		if !found {
 			return compactStreamEncoding{}, false
 		}
@@ -483,7 +483,7 @@ func (b *UnifiedPrimaryLeafBuilder) keepFSST(stored *compactStreamView, hole int
 			if len(value) < 2 || value[0] != '"' {
 				return compactStreamEncoding{}, false
 			}
-			if !parsed && !parseFSSTTableFromBody(&sc.table, stored.data) {
+			if !parsed && !sc.table.parseFromBody(stored.data) {
 				return compactStreamEncoding{}, false
 			}
 			parsed = true

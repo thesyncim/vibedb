@@ -455,7 +455,7 @@ func TestScoreSegmentedShippedExact(t *testing.T) {
 	var shards []Shard
 	for _, sh := range live {
 		sh.Ix.Seal()
-		wire, err := MarshalSegment(sh.Ix.ExportSegment())
+		wire, err := sh.Ix.ExportSegment().Marshal()
 		if err != nil {
 			t.Fatalf("marshal: %v", err)
 		}

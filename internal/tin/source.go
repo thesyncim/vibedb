@@ -79,7 +79,7 @@ func (ix *Index) appendTermSpans(_ *queryScratch, term uint64, out []spanHit) []
 		return p.sealed.appendSpans(out)
 	}
 	for i, id := range p.ids {
-		for _, pos := range positionsOf(p, i) {
+		for _, pos := range p.positions(i) {
 			out = append(out, spanHit{doc: id, start: pos, end: pos + 1})
 		}
 	}

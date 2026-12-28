@@ -141,7 +141,7 @@ func (s *stmt) pageJoinEligible(memory bool) bool {
 				return false
 			}
 		} else {
-			d := s.conn.tx.tables[f.Name]
+			d := s.conn.tx.tables.get(f.Name)
 			if d == nil || d.snapshot == nil || d.incarnation == nil {
 				return false
 			}

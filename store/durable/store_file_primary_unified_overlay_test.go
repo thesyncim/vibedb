@@ -1382,10 +1382,10 @@ func TestPrimaryUnifiedOverlayOversizedKeyLookupFailsClosed(t *testing.T) {
 	if _, disp, _, _ := overlay.lookupWithWide(1, hash, oversized, 1); disp != primaryUnifiedOverlayMissing {
 		t.Fatalf("lookupWithWide(oversized) disp=%v, want missing", disp)
 	}
-	if _, disp, _, _ := overlay.lookupPendingWithWide(1, hash, oversized); disp != primaryUnifiedOverlayMissing {
-		t.Fatalf("lookupPendingWithWide(oversized) disp=%v, want missing", disp)
+	if _, disp, _, _ := overlay.lookupPending(1, hash, oversized); disp != primaryUnifiedOverlayMissing {
+		t.Fatalf("lookupPending(oversized) disp=%v, want missing", disp)
 	}
-	if _, _, _, _, _, _, _, _, _, hit := overlay.probeDirectSlot(1, hash, oversized, true, 1); hit {
+	if _, _, _, _, _, _, _, _, _, hit := overlay.probeDirectSlot(1, hash, oversized, 1); hit {
 		t.Fatal("probeDirectSlot(oversized) unexpectedly hit")
 	}
 	if _, ok := overlay.sameSizeReusableRecord(1, hash, oversized, 7, 0, 1); ok {

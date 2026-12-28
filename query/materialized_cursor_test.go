@@ -120,8 +120,16 @@ func TestMaterializedNativeCellsPreservePrecisionAndCursorOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cursor.Next() || !cursor.Next() || cursor.Next() {
-		t.Fatal("materialized cursor lost rows")
+	for row, want := range []Cell{text, number} {
+		if !cursor.Next() {
+			t.Fatalf("materialized cursor lost row %d", row)
+		}
+		if got := cursor.Cell(0); CompareCells(&got, &want) != 0 {
+			t.Fatalf("row %d = %s, want %s", row, got.JSON(), want.JSON())
+		}
+	}
+	if cursor.Next() {
+		t.Fatal("materialized cursor returned extra rows")
 	}
 	result.RowCount++
 	if _, err := NewResultCursor(result); err == nil {

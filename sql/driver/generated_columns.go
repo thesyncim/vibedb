@@ -32,7 +32,7 @@ type genColSlot struct {
 	present bool
 }
 
-func hasGeneratedColumns(meta *tableMeta) bool {
+func (meta *tableMeta) hasGeneratedColumns() bool {
 	if meta == nil || meta.Schema == nil {
 		return false
 	}
@@ -44,7 +44,7 @@ func hasGeneratedColumns(meta *tableMeta) bool {
 	return false
 }
 
-func isGeneratedColumn(meta *tableMeta, colName string) bool {
+func (meta *tableMeta) isGeneratedColumn(colName string) bool {
 	if meta == nil || meta.Schema == nil || colName == "" {
 		return false
 	}
@@ -105,7 +105,7 @@ func validateGeneratedColumnDefsWithResolver(columns []sqlast.ColumnDef, funcRes
 
 // validateAddedGeneratedColumn validates a GENERATED ALWAYS AS (...) STORED
 // column being added via ALTER TABLE ADD COLUMN.
-func validateAddedGeneratedColumn(existing *schemaMeta, col sqlast.ColumnDef) error {
+func (existing *schemaMeta) validateAddedGeneratedColumn(col sqlast.ColumnDef) error {
 	if !col.HasGenerated || col.Path == nil {
 		return nil
 	}
@@ -259,7 +259,7 @@ func checkGeneratedPathRef(colName string, path *sqlast.PathExpr, genSet, knownC
 
 // columnReferencedByGenerated returns the name of the first generated column on
 // meta whose expression references colPath (e.g. "/price"), or "" if none does.
-func columnReferencedByGenerated(meta *tableMeta, colPath string) string {
+func (meta *tableMeta) columnReferencedByGenerated(colPath string) string {
 	if meta == nil || meta.Schema == nil {
 		return ""
 	}
@@ -332,7 +332,7 @@ func predReferencesColumn(expr *sqlast.Expr, targetCol string) bool {
 	return false
 }
 
-func hasJSONColumns(meta *tableMeta) bool {
+func (meta *tableMeta) hasJSONColumns() bool {
 	if meta == nil || meta.Schema == nil {
 		return false
 	}
@@ -345,7 +345,7 @@ func hasJSONColumns(meta *tableMeta) bool {
 	return false
 }
 
-func hasGeneratedJSONColumns(meta *tableMeta) bool {
+func (meta *tableMeta) hasGeneratedJSONColumns() bool {
 	for i := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[i]
 		if f.GeneratedExpr != "" && (f.SQLType == "JSON" || f.SQLType == "JSONB") {
@@ -355,7 +355,7 @@ func hasGeneratedJSONColumns(meta *tableMeta) bool {
 	return false
 }
 
-func isJSONColumn(meta *tableMeta, colName string) bool {
+func (meta *tableMeta) isJSONColumn(colName string) bool {
 	if meta == nil || meta.Schema == nil || colName == "" {
 		return false
 	}
@@ -385,7 +385,7 @@ type jsonColumnKey struct {
 // this runs again on every rewrite of a row, where the text 5 and the stored
 // string "5" look the same.
 func coerceJSONColumns(document []byte, meta *tableMeta, maxDocumentBytes int) ([]byte, error) {
-	if !hasJSONColumns(meta) {
+	if !meta.hasJSONColumns() {
 		return document, nil
 	}
 	var jsonKeysBuf [8]jsonColumnKey
@@ -452,7 +452,7 @@ func coerceJSONColumns(document []byte, meta *tableMeta, maxDocumentBytes int) (
 			if !column.binary {
 				continue
 			}
-			normal, err := normalizeJSONB(column, val.Src)
+			normal, err := column.normalizeJSONB(val.Src)
 			if err != nil {
 				return nil, err
 			}
@@ -474,7 +474,7 @@ func coerceJSONColumns(document []byte, meta *tableMeta, maxDocumentBytes int) (
 		}
 		var canonical []byte
 		if column.binary {
-			if canonical, err = normalizeJSONB(column, trimmed); err != nil {
+			if canonical, err = column.normalizeJSONB(trimmed); err != nil {
 				return nil, err
 			}
 		} else if canonical, err = vibejson.AppendCanonicalize(nil, trimmed); err != nil {
@@ -521,7 +521,7 @@ const maxPooledJSONB = 1 << 16
 
 // normalizeJSONB returns the stored form of a jsonb object or array: src
 // itself when it already has that form, else a new slice.
-func normalizeJSONB(column *jsonColumnKey, src []byte) ([]byte, error) {
+func (column *jsonColumnKey) normalizeJSONB(src []byte) ([]byte, error) {
 	n := jsonbNormalizers.Get().(*jsonbNormalizer)
 	if len(src) <= maxPooledJSONB {
 		defer jsonbNormalizers.Put(n)
@@ -582,17 +582,17 @@ func applyGeneratedColumns(
 // spelling, refusing input their type rejects.
 func coerceDeclaredColumns(document []byte, meta *tableMeta, maxDocumentBytes int) ([]byte, error) {
 	var err error
-	if hasJSONColumns(meta) {
+	if meta.hasJSONColumns() {
 		if document, err = coerceJSONColumns(document, meta, maxDocumentBytes); err != nil {
 			return nil, err
 		}
 	}
-	if hasArrayColumns(meta) {
+	if meta.hasArrayColumns() {
 		if document, err = coerceArrayColumns(document, meta, maxDocumentBytes); err != nil {
 			return nil, err
 		}
 	}
-	if hasTypedColumns(meta) {
+	if meta.hasTypedColumns() {
 		if document, err = coerceTypedColumns(document, meta, maxDocumentBytes); err != nil {
 			return nil, err
 		}
@@ -653,7 +653,7 @@ func markGeneratedSlots(root vibejson.Node, slots []genColSlot, reject bool) (bo
 // rejectGeneratedColumnValues refuses a row that supplies a value for a
 // GENERATED ALWAYS AS (...) STORED column.
 func rejectGeneratedColumnValues(document []byte, meta *tableMeta) error {
-	if !hasGeneratedColumns(meta) {
+	if !meta.hasGeneratedColumns() {
 		return nil
 	}
 	var slotsBuf [16]genColSlot
@@ -678,7 +678,7 @@ func applyGeneratedColumnsWithRuntime(
 	if err != nil {
 		return nil, err
 	}
-	if !hasGeneratedColumns(meta) {
+	if !meta.hasGeneratedColumns() {
 		return document, nil
 	}
 	var slotsBuf [16]genColSlot
@@ -710,11 +710,11 @@ func applyGeneratedColumnsWithRuntime(
 		funcCount = customFuncs.Count()
 		funcResolver = customFuncs.HasFunc
 	}
-	runner, genCache, err := acquireGeneratedEvalRunner(meta, slots, funcCount, funcResolver)
+	runner, genCache, err := meta.acquireGeneratedEvalRunner(slots, funcCount, funcResolver)
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile generated column expressions: %w", err)
 	}
-	defer releaseGeneratedEvalRunner(genCache, runner)
+	defer genCache.releaseRunner(runner)
 
 	runner.rawSrc.Bind(document)
 	src := query.FromValidatedRaw(&runner.rawSrc)
@@ -779,13 +779,13 @@ func applyGeneratedColumnsWithRuntime(
 	if err != nil {
 		return nil, err
 	}
-	if hasGeneratedJSONColumns(meta) {
+	if meta.hasGeneratedJSONColumns() {
 		rewritten, err = coerceJSONColumns(rewritten, meta, maxDocumentBytes)
 		if err != nil {
 			return nil, err
 		}
 	}
-	if hasTypedColumns(meta) {
+	if meta.hasTypedColumns() {
 		rewritten, err = coerceTypedColumns(rewritten, meta, maxDocumentBytes)
 		if err != nil {
 			return nil, err
@@ -794,8 +794,7 @@ func applyGeneratedColumnsWithRuntime(
 	return rewritten, nil
 }
 
-func acquireGeneratedEvalRunner(
-	meta *tableMeta,
+func (meta *tableMeta) acquireGeneratedEvalRunner(
 	slots []genColSlot,
 	funcCount int,
 	funcResolver func(string) bool,
@@ -803,7 +802,7 @@ func acquireGeneratedEvalRunner(
 	cc := meta.compiledConstraintsFor()
 	if cc != nil {
 		if cached := cc.genCache.Load(); cached != nil && cached.funcCount == funcCount && len(cached.keys) == len(slots) {
-			r, err := acquireGenPoolRunner(&cached.runner, funcResolver, meta)
+			r, err := cached.runner.acquireGenRunner(funcResolver, meta)
 			if err == nil {
 				return r, cached, nil
 			}
@@ -841,7 +840,7 @@ func acquireGeneratedEvalRunner(
 	return runner, nil, nil
 }
 
-func acquireGenPoolRunner(p *compiledStmtPool, funcResolver func(string) bool, meta *tableMeta) (*compiledStmtRunner, error) {
+func (p *compiledStmtPool) acquireGenRunner(funcResolver func(string) bool, meta *tableMeta) (*compiledStmtRunner, error) {
 	if r := p.hot.Swap(nil); r != nil {
 		return r, nil
 	}
@@ -855,7 +854,7 @@ func acquireGenPoolRunner(p *compiledStmtPool, funcResolver func(string) bool, m
 	return &compiledStmtRunner{stmt: stmt}, nil
 }
 
-func releaseGeneratedEvalRunner(cache *compiledGenEvalCache, r *compiledStmtRunner) {
+func (cache *compiledGenEvalCache) releaseRunner(r *compiledStmtRunner) {
 	if r == nil {
 		return
 	}
@@ -983,7 +982,7 @@ func applyUpdateAssignmentDefaults(
 				break
 			}
 			if f.DefaultSQL != "" {
-				val, err := evalDefaultExpressionJSONForMeta(meta, assignments[i].Column, f.DefaultSQL, maxDocumentBytes, env)
+				val, err := meta.evalDefaultExpressionJSON(assignments[i].Column, f.DefaultSQL, maxDocumentBytes, env)
 				if err != nil {
 					return nil, fmt.Errorf("vibedb: evaluate DEFAULT for %q: %w", assignments[i].Column, err)
 				}

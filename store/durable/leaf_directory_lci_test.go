@@ -203,7 +203,7 @@ func TestLeafDirLCIScratchSurvivesGCAndReusesAcrossGeneration(t *testing.T) {
 		raw:    make([][]byte, 0, 128),
 		prefix: make([]byte, 0, 64),
 	}
-	putLeafDirLCIScratch(sc)
+	sc.release()
 	runtime.GC()
 	got := getLeafDirLCIScratch()
 	if got != sc || cap(got.raw) < 128 || cap(got.prefix) < 64 {
@@ -211,12 +211,12 @@ func TestLeafDirLCIScratchSurvivesGCAndReusesAcrossGeneration(t *testing.T) {
 	}
 	// Oversized raw slice drops independently while bounded prefix stays retained.
 	got.raw = make([][]byte, 0, lciScratchMaxFences+1)
-	putLeafDirLCIScratch(got)
+	got.release()
 	got2 := getLeafDirLCIScratch()
 	if got2.raw != nil || cap(got2.prefix) < 64 {
 		t.Fatalf("expected oversized raw drop only, got raw=%v cap(prefix)=%d", got2.raw != nil, cap(got2.prefix))
 	}
-	putLeafDirLCIScratch(got2)
+	got2.release()
 
 	// Verify AdvanceGeneration reuses the cached *leafDirLCI pointer without rebuilding.
 	table, done := openManyLeafTable(t, 12_000)

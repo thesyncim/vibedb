@@ -50,7 +50,7 @@ const (
 type TypedColumnSpec struct {
 	Name string
 	Kind TypedColumnKind
-	// NotNull makes ValidateTypedTuple reject a tuple that holds NULL here.
+	// NotNull makes ValidateTuple reject a tuple that holds NULL here.
 	NotNull bool
 }
 
@@ -181,7 +181,7 @@ func ReadTypedTupleInt64(b []byte, schema *TypedTupleSchema, colIdx int) (val in
 // its precomputed fixed offset in dst without shifting bytes or allocating.
 // Returns patched=false with nil error when the target column is NULL.
 func PatchTypedTupleInt64InPlace(dst []byte, schema *TypedTupleSchema, colIdx int, newVal int64) (bool, error) {
-	if err := validateTypedTupleHeader(schema, dst); err != nil {
+	if err := schema.validateHeader(dst); err != nil {
 		return false, err
 	}
 	if colIdx < 0 || colIdx >= len(schema.cols) {
@@ -202,7 +202,7 @@ func PatchTypedTupleInt64InPlace(dst []byte, schema *TypedTupleSchema, colIdx in
 // AppendVRT1AsCanonicalJSON serializes a validated VRT1 binary tuple into
 // canonical alphabetical-key JSON in dst. Warm calls allocate zero bytes.
 func AppendVRT1AsCanonicalJSON(dst []byte, schema *TypedTupleSchema, src []byte) ([]byte, error) {
-	if err := validateTypedTupleHeader(schema, src); err != nil {
+	if err := schema.validateHeader(src); err != nil {
 		return dst, err
 	}
 	bitmap := src[typedTupleHeaderBytes:schema.fixedStart]
@@ -582,12 +582,12 @@ func EncodeTypedTupleInto(dst []byte, schema *TypedTupleSchema, vals []TypedValu
 	return dst, nil
 }
 
-func validateTypedTupleHeader(schema *TypedTupleSchema, src []byte) error {
-	if schema == nil {
+func (s *TypedTupleSchema) validateHeader(src []byte) error {
+	if s == nil {
 		return ErrTypedTupleSchema
 	}
-	if len(src) < schema.varDataOff {
-		return fmt.Errorf("%w: truncated tuple (%d < %d)", ErrTypedTupleCorrupt, len(src), schema.varDataOff)
+	if len(src) < s.varDataOff {
+		return fmt.Errorf("%w: truncated tuple (%d < %d)", ErrTypedTupleCorrupt, len(src), s.varDataOff)
 	}
 	if src[0] != typedTupleMagic[0] || src[1] != typedTupleMagic[1] ||
 		src[2] != typedTupleMagic[2] || src[3] != typedTupleMagic[3] {
@@ -599,11 +599,11 @@ func validateTypedTupleHeader(schema *TypedTupleSchema, src []byte) error {
 	if src[5] != 0 {
 		return fmt.Errorf("%w: non-zero reserved flags %#x", ErrTypedTupleCorrupt, src[5])
 	}
-	if int(binary.LittleEndian.Uint16(src[6:8])) != len(schema.cols) {
+	if int(binary.LittleEndian.Uint16(src[6:8])) != len(s.cols) {
 		return fmt.Errorf("%w: column count mismatch", ErrTypedTupleCorrupt)
 	}
-	if rem := len(schema.cols) & 7; rem != 0 {
-		lastByte := src[typedTupleHeaderBytes+schema.bitmapBytes-1]
+	if rem := len(s.cols) & 7; rem != 0 {
+		lastByte := src[typedTupleHeaderBytes+s.bitmapBytes-1]
 		if (lastByte >> rem) != 0 {
 			return fmt.Errorf("%w: non-zero unused NULL bitmap bits", ErrTypedTupleCorrupt)
 		}
@@ -639,23 +639,23 @@ func typedColumnSchemaType(kind TypedColumnKind) store.SchemaType {
 	}
 }
 
-// ValidateTypedTuple performs full canonical fail-closed validation on src,
+// ValidateTuple performs full canonical fail-closed validation on src,
 // including the schema's NOT NULL columns.
-func ValidateTypedTuple(schema *TypedTupleSchema, src []byte) error {
-	if err := validateTypedTupleHeader(schema, src); err != nil {
+func (s *TypedTupleSchema) ValidateTuple(src []byte) error {
+	if err := s.validateHeader(src); err != nil {
 		return err
 	}
-	bitmap := src[typedTupleHeaderBytes:schema.fixedStart]
-	if err := schema.notNullViolation(bitmap); err != nil {
+	bitmap := src[typedTupleHeaderBytes:s.fixedStart]
+	if err := s.notNullViolation(bitmap); err != nil {
 		return err
 	}
-	fixed := src[schema.fixedStart:schema.varOffStart]
-	varOff := src[schema.varOffStart:schema.varDataOff]
-	varLen := uint32(len(src) - schema.varDataOff)
+	fixed := src[s.fixedStart:s.varOffStart]
+	varOff := src[s.varOffStart:s.varDataOff]
+	varLen := uint32(len(src) - s.varDataOff)
 
 	var prev uint32
-	for i := range schema.cols {
-		c := schema.cols[i]
+	for i := range s.cols {
+		c := s.cols[i]
 		isNull := (bitmap[i>>3] & (1 << (uint(i) & 7))) != 0
 		if c.kind == TypedColText {
 			end := binary.LittleEndian.Uint32(varOff[int(c.offset)*4:])
@@ -690,7 +690,7 @@ func ValidateTypedTuple(schema *TypedTupleSchema, src []byte) error {
 // DecodeTypedTupleInto validates and decodes all columns of src into dst.
 // Text slices borrow src directly. Warm calls perform zero heap allocations.
 func DecodeTypedTupleInto(dst []TypedValue, schema *TypedTupleSchema, src []byte) ([]TypedValue, error) {
-	if err := validateTypedTupleHeader(schema, src); err != nil {
+	if err := schema.validateHeader(src); err != nil {
 		return nil, err
 	}
 	n := len(schema.cols)
@@ -760,7 +760,7 @@ func DecodeTypedTupleInto(dst []TypedValue, schema *TypedTupleSchema, src []byte
 // ReadTypedInt64 projects one int64 (or timestamp) column in O(1) without
 // decoding any other column.
 func ReadTypedInt64(schema *TypedTupleSchema, src []byte, col int) (int64, bool, error) {
-	if err := validateTypedTupleHeader(schema, src); err != nil {
+	if err := schema.validateHeader(src); err != nil {
 		return 0, false, err
 	}
 	if col < 0 || col >= len(schema.cols) {
@@ -779,7 +779,7 @@ func ReadTypedInt64(schema *TypedTupleSchema, src []byte, col int) (int64, bool,
 
 // ReadTypedFloat64 projects one float64 column in O(1).
 func ReadTypedFloat64(schema *TypedTupleSchema, src []byte, col int) (float64, bool, error) {
-	if err := validateTypedTupleHeader(schema, src); err != nil {
+	if err := schema.validateHeader(src); err != nil {
 		return 0, false, err
 	}
 	if col < 0 || col >= len(schema.cols) {
@@ -798,7 +798,7 @@ func ReadTypedFloat64(schema *TypedTupleSchema, src []byte, col int) (float64, b
 
 // ReadTypedBool projects one bool column in O(1).
 func ReadTypedBool(schema *TypedTupleSchema, src []byte, col int) (bool, bool, error) {
-	if err := validateTypedTupleHeader(schema, src); err != nil {
+	if err := schema.validateHeader(src); err != nil {
 		return false, false, err
 	}
 	if col < 0 || col >= len(schema.cols) {
@@ -820,7 +820,7 @@ func ReadTypedBool(schema *TypedTupleSchema, src []byte, col int) (bool, bool, e
 
 // ReadTypedUUID projects one 16-byte UUID column in O(1).
 func ReadTypedUUID(schema *TypedTupleSchema, src []byte, col int) ([16]byte, bool, error) {
-	if err := validateTypedTupleHeader(schema, src); err != nil {
+	if err := schema.validateHeader(src); err != nil {
 		return [16]byte{}, false, err
 	}
 	if col < 0 || col >= len(schema.cols) {
@@ -842,7 +842,7 @@ func ReadTypedUUID(schema *TypedTupleSchema, src []byte, col int) ([16]byte, boo
 // ReadTypedText projects one variable-length text column in O(1), returning a
 // borrowed slice into src with zero copying.
 func ReadTypedText(schema *TypedTupleSchema, src []byte, col int) ([]byte, bool, error) {
-	if err := validateTypedTupleHeader(schema, src); err != nil {
+	if err := schema.validateHeader(src); err != nil {
 		return nil, false, err
 	}
 	if col < 0 || col >= len(schema.cols) {
@@ -978,7 +978,7 @@ func EncodeTypedTuplesToStripeInto(
 	rows := len(tuples)
 	scratch.ensure(schema, rows)
 	for r, src := range tuples {
-		if err := validateTypedTupleHeader(schema, src); err != nil {
+		if err := schema.validateHeader(src); err != nil {
 			return nil, err
 		}
 		bitmap := src[typedTupleHeaderBytes:schema.fixedStart]
@@ -1078,7 +1078,7 @@ func appendVRT1ExactTermWithMode(
 	vrt []byte,
 	fullArity bool,
 ) ([]byte, bool, error) {
-	if err := validateTypedTupleHeader(schema, vrt); err != nil {
+	if err := schema.validateHeader(vrt); err != nil {
 		return dst, false, err
 	}
 	// Keep components local so scratch does not escape through the caller's slice.

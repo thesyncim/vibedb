@@ -428,8 +428,7 @@ func matchSingleKeyIndex(
 	return best, bestRank < 999
 }
 
-func matchStageJoinIndex(
-	stage *relationJoinStage,
+func (stage *relationJoinStage) matchJoinIndex(
 	indexes []JoinIndexInfo,
 	localEqs []inljLocalEq,
 ) (inljIndexMatch, bool) {
@@ -493,8 +492,7 @@ func matchStageJoinIndex(
 	return best, bestRank < 999
 }
 
-func matchRightStageLeftIndex(
-	stage *relationJoinStage,
+func (stage *relationJoinStage) matchLeftIndex(
 	indexes []JoinIndexInfo,
 ) (inljIndexMatch, bool) {
 	if stage == nil || len(stage.keys) == 0 || len(indexes) == 0 {

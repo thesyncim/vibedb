@@ -372,7 +372,7 @@ func TestSimpleInsertDirectGenAndNoKeyMap(t *testing.T) {
 		t.Fatal("missing pgfts entry")
 	}
 	c.db.mu.RLock()
-	tbl := c.db.tables["items"]
+	tbl := c.db.tables.get("items")
 	c.db.mu.RUnlock()
 	entry.ensureBP128(tbl)
 	entry.mu.Lock()
@@ -545,7 +545,7 @@ func BenchmarkSimpleInsertMultiIndexTypedBypass(b *testing.B) {
 					}
 				}
 				c.db.mu.RLock()
-				tbl := c.db.tables["events"]
+				tbl := c.db.tables.get("events")
 				c.db.mu.RUnlock()
 				// Warm schema/plan once before timing.
 				if _, err := c.ExecContext(ctx, `INSERT INTO events (id, a, b, c, grp, tag) VALUES (0, 0, 'b0', 0, 0, 'tag-0')`, nil); err != nil {
@@ -719,7 +719,7 @@ func TestExecDirectPGv3InsertBatchCombinerAndBatchPGFTS(t *testing.T) {
 	if !handled || errs[0] != nil || aff[0] != 1 {
 		t.Fatalf("1c k=1 insert failed: handled=%v aff=%d err=%v", handled, aff[0], errs[0])
 	}
-	if st := db.connector.db.tables["items"].directCombiner.leaderState.Load(); st != 0 {
+	if st := db.connector.db.tables.get("items").directCombiner.leaderState.Load(); st != 0 {
 		t.Fatalf("1c k=1 insert left leaderState=%d, want 0", st)
 	}
 	// Single-row duplicate PK must return ErrDuplicatePrimaryKey via outErrs[0].

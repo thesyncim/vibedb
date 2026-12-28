@@ -32,9 +32,9 @@ func (idx *BP128Index) countExactInternal(q *TSQuery, sc *BP128Scratch, isDead f
 		sc = &local
 	}
 	// Fast path: pure conjunctive AND / single-lexeme query with rarest-term driving.
-	if pureBP128Node(q, q.Root, OpAnd) {
+	if q.pureBP128Node(q.Root, OpAnd) {
 		sc.terms = sc.terms[:0]
-		allFound := collectConjunctiveBP128Terms(idx, q, q.Root, &sc.terms)
+		allFound := idx.collectConjunctiveTerms(q, q.Root, &sc.terms)
 		if !allFound {
 			return 0, true, nil
 		}
@@ -128,10 +128,10 @@ func (idx *BP128Index) countExactInternal(q *TSQuery, sc *BP128Scratch, isDead f
 	binding := bp128Binding{base: idx}
 	binding.bind(q, sc)
 	cursors := sc.cursors
-	if !bp128HasMatchableDoc(q, q.Root, sc.nodeTerm) {
+	if !q.hasMatchableDoc(q.Root, sc.nodeTerm) {
 		return 0, true, nil
 	}
-	if !bp128RequiresPositiveMatch(q, q.Root, false) {
+	if !q.requiresPositiveMatch(q.Root, false) {
 		return 0, false, nil
 	}
 	var count int64
@@ -157,7 +157,7 @@ func (idx *BP128Index) countExactInternal(q *TSQuery, sc *BP128Scratch, isDead f
 				idx.advanceCursorDocs(c, minDoc)
 			}
 		}
-		if evalBP128Node(q, q.Root, sc.nodeTerm, cursors, minDoc) {
+		if q.evalBP128Node(q.Root, sc.nodeTerm, cursors, minDoc) {
 			if !bp128DocIsDead(minDoc, isDead, deadBits) {
 				count++
 			}
@@ -172,7 +172,7 @@ func (idx *BP128Index) countExactInternal(q *TSQuery, sc *BP128Scratch, isDead f
 	return count, true, nil
 }
 
-func collectConjunctiveBP128Terms(idx *BP128Index, q *TSQuery, nodeIdx int32, dst *[]int) bool {
+func (idx *BP128Index) collectConjunctiveTerms(q *TSQuery, nodeIdx int32, dst *[]int) bool {
 	n := q.Nodes[nodeIdx]
 	switch n.Op {
 	case OpLexeme:
@@ -183,8 +183,8 @@ func collectConjunctiveBP128Terms(idx *BP128Index, q *TSQuery, nodeIdx int32, ds
 		*dst = append(*dst, ti)
 		return true
 	case OpAnd:
-		return collectConjunctiveBP128Terms(idx, q, n.Left, dst) &&
-			collectConjunctiveBP128Terms(idx, q, n.Right, dst)
+		return idx.collectConjunctiveTerms(q, n.Left, dst) &&
+			idx.collectConjunctiveTerms(q, n.Right, dst)
 	default:
 		return false
 	}

@@ -30,7 +30,7 @@ func (c *conn) insertLocked(
 	returned *query.Cursor,
 ) (sqldriver.Result, error) {
 	tree := statement.Tree().Insert
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +334,7 @@ func (p *insertExprPlan) prepare(insert *sqlast.InsertStmt, ordinals []uint32, m
 			idx:         idx,
 			quotedStart: st,
 			quotedEnd:   uint32(len(p.quotedBuf)),
-			isJSON:      len(col.Segments) == 1 && !col.Segments[0].IsIndex && isJSONColumn(meta, col.Segments[0].Key),
+			isJSON:      len(col.Segments) == 1 && !col.Segments[0].IsIndex && meta.isJSONColumn(col.Segments[0].Key),
 		}
 	}
 	return p.cols
@@ -723,14 +723,14 @@ func encodeFlatInsertDocumentInto(
 	}
 	encoded, err := flatInsertEncoder().AppendJSON(dst, document)
 	documentErr := document.err
-	releaseFlatInsertDocument(document)
+	document.release()
 	if documentErr != nil {
 		return dst, documentErr
 	}
 	return encoded, err
 }
 
-func releaseFlatInsertDocument(document *flatInsertDocument) {
+func (document *flatInsertDocument) release() {
 	*document = flatInsertDocument{}
 	flatInsertDocumentPool.Put(document)
 }

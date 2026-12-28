@@ -62,8 +62,8 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 	})
 
 	// Reconstruct sealed postings directly from blocks.
-	sc, pooled := borrowScratch(nil)
-	defer releaseScratch(sc, pooled)
+	sc := getSealedReadScratch()
+	defer sc.release(true)
 
 	ix.postIdx = make(map[uint64]uint32, len(sr.termHashes))
 	ix.postHdrs = make([]postings, 0, len(sr.termHashes))

@@ -15,10 +15,10 @@ func BenchmarkPrepareUnrelatedSelectViewCatalog(b *testing.B) {
 			connection.db.mu.Lock()
 			for i := 0; i < views; i++ {
 				name := fmt.Sprintf("unrelated_%03d", i)
-				connection.db.catalog.Views[name] = &viewMeta{
+				connection.db.catalog.Views.set(name, &viewMeta{
 					Query: `SELECT id FROM docs`, Outputs: []string{"id"},
 					TableDependencies: []string{"docs"},
-				}
+				})
 			}
 			connection.db.mu.Unlock()
 

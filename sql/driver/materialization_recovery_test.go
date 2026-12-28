@@ -25,7 +25,7 @@ func TestOpenRepairsLaggingMaterializationCatalogEntry(t *testing.T) {
 	keys := prepareIncarnationTable(
 		t, database, `CREATE INDEX by_kind ON docs (kind)`,
 	)
-	storage := database.tables["docs"].meta.Storage
+	storage := database.tables.get("docs").meta.Storage
 	dataPath := database.tablePath("docs")
 	if storage == "" {
 		t.Fatal("materialized table did not receive a unique storage identity")
@@ -39,10 +39,10 @@ func TestOpenRepairsLaggingMaterializationCatalogEntry(t *testing.T) {
 	live = nil
 
 	catalog := readMaterializationRecoveryCatalog(t, path)
-	if !catalog.Tables["docs"].Materialized {
+	if !catalog.Tables.get("docs").Materialized {
 		t.Fatal("fixture catalog was not materialized")
 	}
-	catalog.Tables["docs"].Materialized = false
+	catalog.Tables.get("docs").Materialized = false
 	raw, err := json.MarshalIndent(catalog, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func assertRepairedMaterializationCatalog(
 	storage string,
 ) {
 	t.Helper()
-	meta := catalog.Tables["docs"]
+	meta := catalog.Tables.get("docs")
 	if meta == nil {
 		t.Fatal("repaired catalog lost docs table metadata")
 	}
@@ -122,7 +122,7 @@ func assertRecoveredMaterialization(
 	firstKey string,
 ) {
 	t.Helper()
-	table := database.tables["docs"]
+	table := database.tables.get("docs")
 	if table == nil || table.collection == nil {
 		t.Fatal("reopen did not adopt the catalog-owned durable store")
 	}

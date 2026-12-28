@@ -41,7 +41,7 @@ func TestEncFSSTRoundTripAndFailClosed(t *testing.T) {
 	dst.hasNulls = src.Cols[0].hasNulls
 	dst.Rows = rows
 
-	if err := decodeFSSTColumn(&dst, rows, encoded); err != nil {
+	if err := dst.decodeFSST(rows, encoded); err != nil {
 		t.Fatalf("decodeFSSTColumn: %v", err)
 	}
 	for i := 0; i < rows; i++ {
@@ -60,7 +60,7 @@ func TestEncFSSTRoundTripAndFailClosed(t *testing.T) {
 		if src.Cols[0].IsNull(idx) {
 			continue
 		}
-		if err := decodeFSSTRow(&rowCol, rows, idx, encoded); err != nil {
+		if err := rowCol.decodeFSSTRow(rows, idx, encoded); err != nil {
 			t.Fatalf("decodeFSSTRow(%d): %v", idx, err)
 		}
 		if !bytes.Equal(rowCol.Bytes(0), src.Cols[0].Bytes(idx)) {
@@ -74,7 +74,7 @@ func TestEncFSSTRoundTripAndFailClosed(t *testing.T) {
 	_ = stripe
 
 	// Fail-closed checks.
-	if err := decodeFSSTColumn(&dst, rows, encoded[:len(encoded)-1]); err == nil {
+	if err := dst.decodeFSST(rows, encoded[:len(encoded)-1]); err == nil {
 		t.Fatal("expected error for truncated FSST")
 	}
 	badEsc := make([]byte, 0, 128)
@@ -84,7 +84,7 @@ func TestEncFSSTRoundTripAndFailClosed(t *testing.T) {
 	badEsc = binary.LittleEndian.AppendUint32(badEsc, 1)       // offsets[1]
 	badEsc = binary.LittleEndian.AppendUint32(badEsc, 1)       // streamLen
 	badEsc = append(badEsc, fsstEscape)                        // dangling escape byte!
-	if err := decodeFSSTColumn(&dst, 1, badEsc); err == nil {
+	if err := dst.decodeFSST(1, badEsc); err == nil {
 		t.Fatal("expected error for dangling FSST escape")
 	}
 	badSym := make([]byte, 0, 128)
@@ -94,7 +94,7 @@ func TestEncFSSTRoundTripAndFailClosed(t *testing.T) {
 	badSym = binary.LittleEndian.AppendUint32(badSym, 1)       // offsets[1]
 	badSym = binary.LittleEndian.AppendUint32(badSym, 1)       // streamLen
 	badSym = append(badSym, 5)                                 // invalid symbol index 5 >= 1
-	if err := decodeFSSTColumn(&dst, 1, badSym); err == nil {
+	if err := dst.decodeFSST(1, badSym); err == nil {
 		t.Fatal("expected error for OOB FSST symbol code")
 	}
 	// Non-zero trailing padding bit in foldBits must fail closed.
@@ -105,7 +105,7 @@ func TestEncFSSTRoundTripAndFailClosed(t *testing.T) {
 	badFold = binary.LittleEndian.AppendUint32(badFold, 0)
 	badFold = binary.LittleEndian.AppendUint32(badFold, 0)
 	badFold = binary.LittleEndian.AppendUint32(badFold, 0)
-	if err := decodeFSSTColumn(&dst, 1, badFold); err == nil {
+	if err := dst.decodeFSST(1, badFold); err == nil {
 		t.Fatal("expected error for dirty FSST foldBits padding")
 	}
 }
@@ -148,7 +148,7 @@ func TestEncTemplateRoundTripAndFailClosed(t *testing.T) {
 	dst.Rows = rows
 
 	var b Batch
-	if err := decodeTemplateColumn(&b, &dst, rows, encoded); err != nil {
+	if err := b.decodeTemplateColumn(&dst, rows, encoded); err != nil {
 		t.Fatalf("decodeTemplateColumn: %v", err)
 	}
 	for i := 0; i < rows; i++ {
@@ -172,7 +172,7 @@ func TestEncTemplateRoundTripAndFailClosed(t *testing.T) {
 		if src.Cols[0].IsNull(idx) {
 			continue
 		}
-		if err := decodeTemplateRow(&rowCol, 0, nullBytes, rows, idx, encoded); err != nil {
+		if err := rowCol.decodeTemplateRow(0, nullBytes, rows, idx, encoded); err != nil {
 			t.Fatalf("decodeTemplateRow(%d): %v", idx, err)
 		}
 		if !bytes.Equal(rowCol.Bytes(0), src.Cols[0].Bytes(idx)) {
@@ -203,7 +203,7 @@ func TestEncTemplateRoundTripAndFailClosed(t *testing.T) {
 	}
 
 	// Fail-closed: truncated payload and nested EncTemplate rejection.
-	if err := decodeTemplateColumn(&b, &dst, rows, encoded[:len(encoded)-3]); err == nil {
+	if err := b.decodeTemplateColumn(&dst, rows, encoded[:len(encoded)-3]); err == nil {
 		t.Fatal("expected error for truncated EncTemplate")
 	}
 	nested := make([]byte, 0, 32)
@@ -219,7 +219,7 @@ func TestEncTemplateRoundTripAndFailClosed(t *testing.T) {
 	var oneCol Column
 	oneCol.Init(ColSpec{Name: "x", Type: TypeBytes})
 	oneCol.resizeNulls(1)
-	if err := decodeTemplateColumn(&b, &oneCol, 1, nested); err == nil {
+	if err := b.decodeTemplateColumn(&oneCol, 1, nested); err == nil {
 		t.Fatal("expected error for nested EncTemplate")
 	}
 }

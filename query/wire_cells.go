@@ -136,7 +136,7 @@ func cellRank(kind ValueType) int {
 // NextRun advances c over up to limit surviving rows that are contiguous in
 // the result and returns their number, zero at the end. RunCells reads them.
 func (c *Cursor) NextRun(limit int, cancel *CancelFlag) (int, error) {
-	next, err := c.nextWithCancel(cancel)
+	next, err := c.NextWithCancel(cancel)
 	if err != nil || !next {
 		return 0, err
 	}

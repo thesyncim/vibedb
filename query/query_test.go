@@ -179,7 +179,7 @@ func TestExhaustiveQueryDifferential(t *testing.T) {
 				if err != nil {
 					t.Fatalf("query %d %s over %s: Run: %v", qi, mode.name, docs, err)
 				}
-				want := referenceRun(t, q, decoded)
+				want := q.referenceRun(decoded, nil)
 				if diff := compareResults(got, want); diff != "" {
 					t.Fatalf("query %d %s over %v: %s", qi, mode.name, jsonStrings(docs), diff)
 				}
@@ -228,19 +228,10 @@ func decodeDocs(t testing.TB, docs [][]byte) []any {
 	return out
 }
 
-// referenceRun evaluates q's semantics over decoded documents independently of
-// the executor: encoding/json values, math/big number comparison, and linear
-// grouping.
-func referenceRun(t testing.TB, q *Query, docs []any) refResult {
-	return referenceRunJoined(q, docs, nil)
-}
-
-// referenceRunJoined is referenceRun with an extra row filter, the seam
-// join_test.go plugs its naive nested-loop semi-join into. It is a parameter
-// rather than a second copy of the dispatch below so that the join differential
-// and the query differential are checking against literally the same reference
-// projection, aggregation, grouping, ordering, and limiting.
-func referenceRunJoined(q *Query, docs []any, joined func(doc any) bool) refResult {
+// referenceRun uses decoded documents, math/big comparisons, and linear
+// grouping independently of the executor. Join tests supply a nested-loop
+// filter to the same projection, aggregation, ordering, and limit logic.
+func (q *Query) referenceRun(docs []any, joined func(doc any) bool) refResult {
 	grouped := len(q.groupBy) > 0
 	hasAgg := false
 	for _, c := range q.columns {
@@ -268,11 +259,11 @@ func referenceRunJoined(q *Query, docs []any, joined func(doc any) bool) refResu
 
 	switch {
 	case grouped:
-		return refGrouped(q, docs, selected, headers)
+		return q.refGrouped(docs, selected, headers)
 	case singleRow:
-		return refAggregate(q, docs, selected, headers)
+		return q.refAggregate(docs, selected, headers)
 	default:
-		return refProjection(q, docs, selected, headers)
+		return q.refProjection(docs, selected, headers)
 	}
 }
 
@@ -291,7 +282,7 @@ type refCell struct {
 	raw  []byte
 }
 
-func refProjection(q *Query, docs []any, selected []int, headers []string) refResult {
+func (q *Query) refProjection(docs []any, selected []int, headers []string) refResult {
 	res := refResult{headers: headers}
 	type row struct {
 		cells []refCell
@@ -303,31 +294,31 @@ func refProjection(q *Query, docs []any, selected []int, headers []string) refRe
 		for c, col := range q.columns {
 			cells[c] = refCellFromScalar(refClassify(refResolve(col.spec, docs[i])))
 		}
-		rows = append(rows, row{cells: cells, order: refOrderKeys(q, docs[i])})
+		rows = append(rows, row{cells: cells, order: q.refOrderKeys(docs[i])})
 	}
 	idx := stableOrder(len(rows), func(a, b int) int { return refCompareOrder(q, rows[a].order, rows[b].order) })
-	idx = applyLimit(q, idx)
+	idx = q.refApplyLimit(idx)
 	for _, i := range idx {
 		res.rows = append(res.rows, rows[i].cells)
 	}
 	return res
 }
 
-func refAggregate(q *Query, docs []any, selected []int, headers []string) refResult {
+func (q *Query) refAggregate(docs []any, selected []int, headers []string) refResult {
 	accs := make([]refAcc, len(q.columns))
 	for _, i := range selected {
-		refAccumulate(q, accs, docs[i])
+		q.refAccumulate(accs, docs[i])
 	}
 	res := refResult{headers: headers}
-	cells := refAggregateCells(q, accs, nil)
-	idx := applyLimit(q, []int{0})
+	cells := q.refAggregateCells(accs, nil)
+	idx := q.refApplyLimit([]int{0})
 	if len(idx) == 1 {
 		res.rows = append(res.rows, cells)
 	}
 	return res
 }
 
-func refGrouped(q *Query, docs []any, selected []int, headers []string) refResult {
+func (q *Query) refGrouped(docs []any, selected []int, headers []string) refResult {
 	type grp struct {
 		keys []refScalar // parallel to q.groupBy
 		accs []refAcc
@@ -356,7 +347,7 @@ func refGrouped(q *Query, docs []any, selected []int, headers []string) refResul
 			keys[k] = refClassify(refResolve(gp, docs[i]))
 		}
 		g := findGroup(keys)
-		refAccumulate(q, g.accs, docs[i])
+		q.refAccumulate(g.accs, docs[i])
 	}
 
 	res := refResult{headers: headers}
@@ -366,15 +357,15 @@ func refGrouped(q *Query, docs []any, selected []int, headers []string) refResul
 	}
 	var rows []row
 	for _, g := range groups {
-		cells := refAggregateCellsGrouped(q, g.accs, g.keys)
+		cells := q.refAggregateCells(g.accs, g.keys)
 		order := make([]refScalar, len(q.orderBy))
 		for oi, o := range q.orderBy {
-			order[oi] = g.keys[groupIndex(q, o.path)]
+			order[oi] = g.keys[q.refGroupIndex(o.path)]
 		}
 		rows = append(rows, row{cells: cells, order: order})
 	}
 	idx := stableOrder(len(rows), func(a, b int) int { return refCompareOrder(q, rows[a].order, rows[b].order) })
-	idx = applyLimit(q, idx)
+	idx = q.refApplyLimit(idx)
 	for _, i := range idx {
 		res.rows = append(res.rows, rows[i].cells)
 	}
@@ -390,7 +381,7 @@ type refAcc struct {
 	max   float64
 }
 
-func refAccumulate(q *Query, accs []refAcc, doc any) {
+func (q *Query) refAccumulate(accs []refAcc, doc any) {
 	for c, col := range q.columns {
 		switch col.agg {
 		case aggCount:
@@ -424,19 +415,11 @@ func refAccumulate(q *Query, accs []refAcc, doc any) {
 	}
 }
 
-func refAggregateCells(q *Query, accs []refAcc, _ []refScalar) []refCell {
+func (q *Query) refAggregateCells(accs []refAcc, keys []refScalar) []refCell {
 	cells := make([]refCell, len(q.columns))
 	for c, col := range q.columns {
-		cells[c] = refAggCell(col, accs[c])
-	}
-	return cells
-}
-
-func refAggregateCellsGrouped(q *Query, accs []refAcc, keys []refScalar) []refCell {
-	cells := make([]refCell, len(q.columns))
-	for c, col := range q.columns {
-		if col.agg == aggNone {
-			cells[c] = refCellFromScalar(keys[groupIndex(q, col.spec)])
+		if keys != nil && col.agg == aggNone {
+			cells[c] = refCellFromScalar(keys[q.refGroupIndex(col.spec)])
 			continue
 		}
 		cells[c] = refAggCell(col, accs[c])
@@ -469,7 +452,7 @@ func refNumericOrNull(n int, v float64) refCell {
 	return refCell{kind: TypeNumber, agg: true, numF: v}
 }
 
-func groupIndex(q *Query, path string) int {
+func (q *Query) refGroupIndex(path string) int {
 	for i, g := range q.groupBy {
 		if g == path {
 			return i
@@ -478,7 +461,7 @@ func groupIndex(q *Query, path string) int {
 	return 0
 }
 
-func refOrderKeys(q *Query, doc any) []refScalar {
+func (q *Query) refOrderKeys(doc any) []refScalar {
 	keys := make([]refScalar, len(q.orderBy))
 	for i, o := range q.orderBy {
 		keys[i] = refClassify(refResolve(o.path, doc))
@@ -508,7 +491,7 @@ func refCompareOrder(q *Query, a, b []refScalar) int {
 	return 0
 }
 
-func applyLimit(q *Query, idx []int) []int {
+func (q *Query) refApplyLimit(idx []int) []int {
 	if q.hasLimit && len(idx) > q.limit {
 		return idx[:q.limit]
 	}

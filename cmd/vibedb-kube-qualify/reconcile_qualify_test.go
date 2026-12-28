@@ -14,6 +14,53 @@ import (
 	"github.com/thesyncim/vibejson"
 )
 
+func TestQualifyIndexReindexesMovedMember(t *testing.T) {
+	var rc qualifyRuntimeCluster
+	for _, name := range []string{"c", "a", "b"} {
+		rc.members.put(qualifyMember{PodName: name, Healthy: true})
+	}
+	if removed, ok := rc.members.delete("a"); !ok || removed.PodName != "a" {
+		t.Fatal("failed to remove middle member")
+	}
+	if _, ok := rc.members.get("a"); ok {
+		t.Fatal("deleted member is still indexed")
+	}
+	if moved, ok := rc.members.get("b"); !ok || moved.PodName != "b" {
+		t.Fatal("failed to reindex the moved member")
+	}
+	rc.members.put(qualifyMember{PodName: "b", Healthy: false})
+	members, healthy := rc.sortedHealthsLocked()
+	if len(members) != 2 || members[0].PodName != "b" || members[1].PodName != "c" || healthy != 1 {
+		t.Fatalf("members = %+v, healthy = %d", members, healthy)
+	}
+}
+
+func TestQualifyKubeResourceRoutes(t *testing.T) {
+	k := &qualifyKubeServer{services: make(map[kubeoperator.NamespacedName]*kubeoperator.Service)}
+	const base = "/api/v1/namespaces/test"
+	for _, tc := range []struct {
+		method, path string
+		status       int
+	}{
+		{http.MethodGet, base, http.StatusNotFound},
+		{http.MethodPatch, base + "/services/other", http.StatusNotFound},
+		{http.MethodPost, base + "/services", http.StatusCreated},
+		{http.MethodPatch, base + "/services/other", http.StatusNotFound},
+		{http.MethodPatch, base + "/services/gateway", http.StatusOK},
+	} {
+		body := bytes.NewBufferString(`{"metadata":{"name":"gateway"}}`)
+		w := httptest.NewRecorder()
+		k.serveHTTP(w, httptest.NewRequest(tc.method, tc.path, body))
+		if w.Code != tc.status {
+			t.Fatalf("%s %s returned %d, want %d", tc.method, tc.path, w.Code, tc.status)
+		}
+	}
+	key := kubeoperator.NamespacedName{Namespace: "test", Name: "gateway"}
+	if svc := k.services[key]; len(k.services) != 1 || svc == nil || svc.Metadata.ResourceVersion == "" {
+		t.Fatalf("unexpected stored services: %+v", k.services)
+	}
+}
+
 func TestReconcileQualifySelfContainedFullLifecycle(t *testing.T) {
 	var out bytes.Buffer
 	err := runReconcileQualify([]string{

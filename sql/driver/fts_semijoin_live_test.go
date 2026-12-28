@@ -485,7 +485,7 @@ func BenchmarkFTSSemiJoinTopK132k(b *testing.B) {
 	}
 	defer func() { _ = sess.Close() }()
 	c := sess.conn
-	cache := getComplexDBCache(db.connector.db)
+	cache := db.connector.db.complexCache()
 
 	commonSQL := `SELECT it.item_id, it.group_id, it.created_at
 FROM items it
@@ -520,7 +520,7 @@ LIMIT 30`
 	// Prime BP128 index once outside timing.
 	entry := db.connector.db.pgftsIdx.lookup("items", "/body_tsv")
 	db.connector.db.mu.RLock()
-	pt := db.connector.db.tables["items"]
+	pt := db.connector.db.tables.get("items")
 	entry.ensureBP128(pt)
 	db.connector.db.mu.RUnlock()
 
@@ -607,16 +607,16 @@ LIMIT 30`
 	}
 	sj := stCommon.complexPlan.sj
 	db.connector.db.mu.RLock()
-	mt := db.connector.db.tables["links"]
-	pt = db.connector.db.tables["items"]
+	mt := db.connector.db.tables.get("links")
+	pt = db.connector.db.tables.get("items")
 	pSnap, _ := pt.collection.Snapshot()
 	mSnap, _ := mt.collection.Snapshot()
 	pMeta, mMeta := pt.meta, mt.meta
 	keySet, strKeys, intKeys, _ := collectSemiJoinKeys(mSnap, mMeta, sj)
 	_ = mSnap.Close()
 	ftsKeys, _ := entry.collectBP128MatchKeys(pt, &sj.tsPlan.constQuery, nil)
-	idxName, hasOrd0 := findSemiJoinParentIndex(pMeta, sj)
-	ord0NotNull := semiJoinColIsNotNull(pMeta, sj.ord[0].col)
+	idxName, hasOrd0 := pMeta.findSemiJoinParentIndex(sj)
+	ord0NotNull := pMeta.semiJoinColIsNotNull(sj.ord[0].col)
 	db.connector.db.mu.RUnlock()
 	defer func() { _ = pSnap.Close() }()
 

@@ -51,7 +51,7 @@ var stripeEncoderPool = sync.Pool{
 	},
 }
 
-func putStripeEncoder(e *StripeEncoder) {
+func (e *StripeEncoder) release() {
 	e.ResetScratch()
 	stripeEncoderPool.Put(e)
 }
@@ -141,7 +141,7 @@ func (e *StripeEncoder) resizeDictIndices(rows int) []uint32 {
 func EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 	enc := stripeEncoderPool.Get().(*StripeEncoder)
 	out, err := enc.EncodeBatch(dst, b)
-	putStripeEncoder(enc)
+	enc.release()
 	return out, err
 }
 
@@ -161,7 +161,7 @@ func (e *StripeEncoder) EncodeBatch(dst []byte, b *Batch) ([]byte, error) {
 func EncodeWideStripe(dst []byte, wb *WideBatch) ([]byte, error) {
 	enc := stripeEncoderPool.Get().(*StripeEncoder)
 	out, err := enc.EncodeWideStripe(dst, wb)
-	putStripeEncoder(enc)
+	enc.release()
 	return out, err
 }
 

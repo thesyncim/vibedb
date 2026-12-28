@@ -96,7 +96,7 @@ func vrs1CompileOnePred(e *sqlast.Expr, meta *tableMeta, schema *durable.TypedTu
 	if err != nil {
 		return vrs1Pred{}, false
 	}
-	isTemp := vrs1ColumnIsTemporal(meta, col)
+	isTemp := meta.vrs1ColumnIsTemporal(col)
 	switch e.Kind {
 	case sqlast.ExprIsNull:
 		return vrs1Pred{
@@ -276,7 +276,7 @@ func (s *stmt) matchVRS1Query(t *table, schema *durable.TypedTupleSchema, pkCol 
 			return vrs1QueryPlan{}, false
 		}
 		orderCol, found := vrs1FindColumn(colNames, term.Path)
-		if !found || vrs1ColumnIsTemporal(t.meta, orderCol) {
+		if !found || t.meta.vrs1ColumnIsTemporal(orderCol) {
 			return vrs1QueryPlan{}, false
 		}
 		orderKind, err := schema.ColumnKind(orderCol)
@@ -343,7 +343,7 @@ func (s *stmt) matchVRS1AggPlan(
 		plan.hasGroupBy = true
 		plan.groupCol = gc
 		plan.groupKind = gk
-		plan.groupIsTime = vrs1ColumnIsTemporal(t.meta, gc)
+		plan.groupIsTime = t.meta.vrs1ColumnIsTemporal(gc)
 		vrs1AddUniqueCol(&plan.aggNeedCols, &plan.aggNeedKinds, gc, gk)
 	}
 
@@ -394,7 +394,7 @@ func (s *stmt) matchVRS1AggPlan(
 			plan.aggOutputs[i] = vrs1AggOutput{agg: rc.Agg, col: col, colKind: kind}
 		case sqlast.AggMin, sqlast.AggMax:
 			col, found := vrs1FindColumn(colNames, rc.Path)
-			if !found || vrs1ColumnIsTemporal(t.meta, col) {
+			if !found || t.meta.vrs1ColumnIsTemporal(col) {
 				return vrs1QueryPlan{}, false
 			}
 			kind, err := schema.ColumnKind(col)

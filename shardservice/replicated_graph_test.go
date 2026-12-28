@@ -24,7 +24,7 @@ func TestGraphProbeWire(t *testing.T) {
 	if err != nil || !bytes.Equal(encodeRequest(t, got), frame) {
 		t.Fatal(err)
 	}
-	clone := cloneShardRequest(got)
+	clone := got.clone()
 	got.GraphRead.IDs[0]++
 	got.GraphRead.Start[0]++
 	if !bytes.Equal(clone.GraphRead.IDs, r.GraphRead.IDs) || !bytes.Equal(clone.GraphRead.Start, r.GraphRead.Start) {
@@ -43,7 +43,7 @@ func TestGraphProbeWire(t *testing.T) {
 	} {
 		bad := r
 		edit(&bad)
-		if ValidateRequest(&bad) == nil {
+		if bad.Validate() == nil {
 			t.Fatalf("invalid graph request accepted %+v", bad.GraphRead)
 		}
 	}
@@ -109,7 +109,7 @@ func TestGraphProjectionWire(t *testing.T) {
 	if err != nil || !bytes.Equal(encodeRequest(t, got), frame) {
 		t.Fatal(err)
 	}
-	clone := cloneShardRequest(got)
+	clone := got.clone()
 	got.GraphRead.Predicate[0]++
 	if !bytes.Equal(clone.GraphRead.Predicate, r.GraphRead.Predicate) {
 		t.Fatal("borrowed predicate")
@@ -119,12 +119,12 @@ func TestGraphProjectionWire(t *testing.T) {
 		t.Fatal("borrowed filter")
 	}
 	r.GraphRead.Filter = 0
-	if ValidateRequest(&r) == nil {
+	if r.Validate() == nil {
 		t.Fatal("filter value without a field")
 	}
 	r.GraphRead.Value = nil
 	r.ReadAppliedFloor = 0
-	if ValidateRequest(&r) == nil {
+	if r.Validate() == nil {
 		t.Fatal("unfenced continuation")
 	}
 }

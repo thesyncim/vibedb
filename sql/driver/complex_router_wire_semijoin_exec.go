@@ -27,13 +27,13 @@ import (
 func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) (sqldriver.Rows, bool, error) {
 	c := s.conn
 	db := c.db
-	cache := getComplexDBCache(db)
+	cache := db.complexCache()
 
 	if err := rlockContext(ctx, &db.mu); err != nil {
 		return nil, true, err
 	}
-	pt := db.tables[sj.parentTable]
-	mt := db.tables[sj.memberTable]
+	pt := db.tables.get(sj.parentTable)
+	mt := db.tables.get(sj.memberTable)
 	if pt == nil || mt == nil || pt.collection == nil || mt.collection == nil ||
 		pt.meta == nil || mt.meta == nil ||
 		pt.meta.isMaterializedView() || mt.meta.isMaterializedView() {
@@ -46,7 +46,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 	if sc := cache.sjFTS.Load(); sc != nil && sc.parentTok == pTok && sc.memberTok == mTok {
 		if res, ok := sc.lookup(sj.queryKey); ok {
 			db.mu.RUnlock()
-			return returnSemiJoinFTSResult(cache, res, sj), true, nil
+			return cache.returnSemiJoinFTSResult(res, sj), true, nil
 		}
 	}
 
@@ -73,7 +73,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 			numCols: len(sj.outCols),
 			driver:  sj.memberTable,
 		}
-		return returnSemiJoinFTSResult(cache, storeSemiJoinFTSCache(cache, pTok, mTok, sj.queryKey, res), sj), true, nil
+		return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
 	}
 
 	keySet, strKeys, intKeys, ok := collectSemiJoinKeys(mSnap, mMeta, sj)
@@ -93,12 +93,12 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 			numCols: len(sj.outCols),
 			driver:  sj.memberTable,
 		}
-		return returnSemiJoinFTSResult(cache, storeSemiJoinFTSCache(cache, pTok, mTok, sj.queryKey, res), sj), true, nil
+		return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
 	}
 
-	parentIdxName, parentIdxHasOrd0 := findSemiJoinParentIndex(pMeta, sj)
+	parentIdxName, parentIdxHasOrd0 := pMeta.findSemiJoinParentIndex(sj)
 	hasParentIdx := parentIdxName != ""
-	ord0NotNull := semiJoinColIsNotNull(pMeta, sj.ord[0].col)
+	ord0NotNull := pMeta.semiJoinColIsNotNull(sj.ord[0].col)
 	canRangePrune := parentIdxHasOrd0 && (!sj.ord[0].nullsFirst || ord0NotNull)
 
 	var bpCount int64
@@ -113,7 +113,7 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 				numCols: len(sj.outCols),
 				driver:  sj.tsvCol,
 			}
-			return returnSemiJoinFTSResult(cache, storeSemiJoinFTSCache(cache, pTok, mTok, sj.queryKey, res), sj), true, nil
+			return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
 		}
 	}
 
@@ -151,10 +151,10 @@ func (s *stmt) tryExecSemiJoinFTSTopK(ctx context.Context, sj *semiJoinFTSPlan) 
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
-	return returnSemiJoinFTSResult(cache, storeSemiJoinFTSCache(cache, pTok, mTok, sj.queryKey, res), sj), true, nil
+	return cache.returnSemiJoinFTSResult(cache.storeSemiJoinFTSCache(pTok, mTok, sj.queryKey, res), sj), true, nil
 }
 
-func returnSemiJoinFTSResult(cache *complexDBCache, res *semiJoinFTSResult, sj *semiJoinFTSPlan) *complexRouterRows {
+func (cache *complexDBCache) returnSemiJoinFTSResult(res *semiJoinFTSResult, sj *semiJoinFTSPlan) *complexRouterRows {
 	rows := cache.rowSlot.Swap(nil)
 	if rows == nil {
 		rows = &complexRouterRows{cache: cache}
@@ -182,8 +182,7 @@ func returnSemiJoinFTSResult(cache *complexDBCache, res *semiJoinFTSResult, sj *
 	return rows
 }
 
-func storeSemiJoinFTSCache(
-	cache *complexDBCache,
+func (cache *complexDBCache) storeSemiJoinFTSCache(
 	pTok, mTok complexTableToken,
 	key string,
 	res *semiJoinFTSResult,
@@ -197,7 +196,7 @@ func storeSemiJoinFTSCache(
 	return stored
 }
 
-func findExactPrefixIndex(meta *tableMeta, cols ...string) string {
+func (meta *tableMeta) findExactPrefixIndex(cols ...string) string {
 	if meta == nil || len(cols) == 0 {
 		return ""
 	}
@@ -223,14 +222,14 @@ func findExactPrefixIndex(meta *tableMeta, cols ...string) string {
 	return best
 }
 
-func findSemiJoinParentIndex(meta *tableMeta, sj *semiJoinFTSPlan) (name string, hasOrd0 bool) {
-	if n := findExactPrefixIndex(meta, sj.scopeCol, sj.parentJoin, sj.ord[0].col); n != "" {
+func (meta *tableMeta) findSemiJoinParentIndex(sj *semiJoinFTSPlan) (name string, hasOrd0 bool) {
+	if n := meta.findExactPrefixIndex(sj.scopeCol, sj.parentJoin, sj.ord[0].col); n != "" {
 		return n, true
 	}
-	return findExactPrefixIndex(meta, sj.scopeCol, sj.parentJoin), false
+	return meta.findExactPrefixIndex(sj.scopeCol, sj.parentJoin), false
 }
 
-func semiJoinColIsNotNull(meta *tableMeta, col string) bool {
+func (meta *tableMeta) semiJoinColIsNotNull(col string) bool {
 	if meta == nil || meta.Schema == nil {
 		return false
 	}
@@ -333,7 +332,7 @@ func collectSemiJoinKeys(
 		return nil
 	}
 
-	idxName := findExactPrefixIndex(mMeta, sj.scopeCol, sj.memberKey)
+	idxName := mMeta.findExactPrefixIndex(sj.scopeCol, sj.memberKey)
 	if idxName != "" {
 		var needleBuf []byte
 		var e0, e1 [1]vibejson.IndexEntry
@@ -377,7 +376,7 @@ func collectSemiJoinKeys(
 	return keySet, strKeys, intKeys, true
 }
 
-func finalizeSemiJoinHeap(h *semiJoinHeap, driver string, cands uint64) *semiJoinFTSResult {
+func (h *semiJoinHeap) finalize(driver string, cands uint64) *semiJoinFTSResult {
 	sj := h.sj
 	slices.SortFunc(h.items, func(a, b semiJoinCand) int {
 		return semiJoinCandCompare(&a, &b, sj)
@@ -566,7 +565,7 @@ func execSemiJoinFTSFromBP128Keys(
 			return nil, false
 		}
 	}
-	return finalizeSemiJoinHeap(&h, sj.tsvCol, cands), true
+	return h.finalize(sj.tsvCol, cands), true
 }
 
 func execSemiJoinFTSFromParentIndex(
@@ -679,7 +678,7 @@ func execSemiJoinFTSFromParentIndex(
 			return nil, false
 		}
 	}
-	return finalizeSemiJoinHeap(&h, idxName, cands), true
+	return h.finalize(idxName, cands), true
 }
 
 func execSemiJoinFTSFromScan(
@@ -705,7 +704,7 @@ func execSemiJoinFTSFromScan(
 	if err != nil {
 		return nil, false
 	}
-	return finalizeSemiJoinHeap(&h, sj.parentTable, cands), true
+	return h.finalize(sj.parentTable, cands), true
 }
 
 func isJSONNullOrAbsent(ptr vibejson.CompiledPointer, doc []byte) (bool, error) {

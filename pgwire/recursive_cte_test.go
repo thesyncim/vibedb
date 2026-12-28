@@ -46,7 +46,7 @@ func TestPGWireRecursiveCTESimpleExtendedAndPositionedRefusal(t *testing.T) {
 	simple := strings.Replace(recursiveCTEWireExtendedSQL, "$1", "0", 1)
 	for name, msgs := range map[string][]backendMessage{
 		"simple":   c.query(simple),
-		"extended": extendedSQL(c, recursiveCTEWireExtendedSQL, [][]byte{[]byte("0")}),
+		"extended": c.extendedSQL(recursiveCTEWireExtendedSQL, [][]byte{[]byte("0")}),
 	} {
 		rows := rowsOf(t, msgs)
 		if len(rows) != 4 {
@@ -67,10 +67,8 @@ func TestPGWireRecursiveCTESimpleExtendedAndPositionedRefusal(t *testing.T) {
 		recursiveCTEWireDependencySQL,
 	)
 	for name, msgs := range map[string][]backendMessage{
-		"simple dependency": c.query(dependencySimple),
-		"extended dependency": extendedSQL(
-			c, recursiveCTEWireDependencySQL, [][]byte{[]byte("3"), []byte("0")},
-		),
+		"simple dependency":   c.query(dependencySimple),
+		"extended dependency": c.extendedSQL(recursiveCTEWireDependencySQL, [][]byte{[]byte("3"), []byte("0")}),
 	} {
 		rows := rowsOf(t, msgs)
 		if len(rows) != 4 {
@@ -97,7 +95,7 @@ func TestPGWireRecursiveCTESimpleExtendedAndPositionedRefusal(t *testing.T) {
 	wantPosition := strconv.Itoa(utf8.RuneCountInString(unsupported[:bytePos]) + 1)
 	for name, msgs := range map[string][]backendMessage{
 		"simple":   c.query(unsupported),
-		"extended": extendedSQL(c, unsupported, nil),
+		"extended": c.extendedSQL(unsupported, nil),
 	} {
 		fields := expectError(t, msgs, sqlstateFeatureNotSupported)
 		if fields['P'] != wantPosition {

@@ -265,7 +265,7 @@ func cellFromScalar(s scalar) Cell {
 // worker, page-cache, and execution-workspace storage may be reused immediately
 // after materialization without leaving a borrowed result.
 func (r *Result) ownFileCell(cell Cell) Cell {
-	return ownResultCellIntoSlab(&r.fileData, cell)
+	return r.fileData.ownResultCell(cell)
 }
 
 // ownProjectedCell owns a cell produced immediately by cellFromScalar in the
@@ -361,10 +361,10 @@ func ownResultCellInto(data []byte, cell Cell) (Cell, []byte) {
 	return cell, data
 }
 
-// ownResultCellIntoSlab copies the variable-width parts of cell into an
+// ownResultCell copies the variable-width parts of cell into an
 // immutable slabbed arena and rederives a clean string's text view from the
 // copied JSON spelling.
-func ownResultCellIntoSlab(arena *byteSlabArena, cell Cell) Cell {
+func (arena *byteSlabArena) ownResultCell(cell Cell) Cell {
 	textAliasesRaw := cellTextAliasesRaw(cell)
 	if len(cell.raw) != 0 &&
 		!staticResultBytes(cell.raw, nullBytes) &&

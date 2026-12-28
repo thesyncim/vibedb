@@ -142,7 +142,7 @@ func TestDerivedTableSimpleAndExtendedProtocol(t *testing.T) {
 		t.Fatalf("simple derived rows = %q, want [[b 2]]", rows)
 	}
 
-	msgs := extendedSQL(c,
+	msgs := c.extendedSQL(
 		`SELECT d.id FROM (`+
 			`SELECT id, kind, n FROM docs WHERE kind = $1`+
 			`) d WHERE d.n >= $2 ORDER BY d.id`,
@@ -170,7 +170,7 @@ func TestConfiguredIntermediateBudgetFailsBeforeAnyDataRowAndRecovers(t *testing
 		t.Fatal("intermediate-budget failure emitted a partial simple-query DataRow")
 	}
 
-	msgs = extendedSQL(c, statement, nil)
+	msgs = c.extendedSQL(statement, nil)
 	expectError(t, msgs, sqlstateProgramLimitExceeded)
 	if has(msgs, msgDataRow) {
 		t.Fatal("intermediate-budget failure emitted a partial extended-query DataRow")

@@ -218,7 +218,7 @@ func decideUnsorted(q Query, found []tokPos) (done, verdict bool) {
 // set; structural operators contribute none. It reports false when the
 // set would overflow the caller's bounded buffer, in which case the
 // caller scans fully.
-func collectTerms(q *Query, out []uint64) ([]uint64, bool) {
+func (q *Query) collectTerms(out []uint64) ([]uint64, bool) {
 	if q.Op == OpTerm {
 		for _, h := range out {
 			if h == q.Term {
@@ -232,7 +232,7 @@ func collectTerms(q *Query, out []uint64) ([]uint64, bool) {
 	}
 	for i := range q.Kids {
 		var ok bool
-		if out, ok = collectTerms(&q.Kids[i], out); !ok {
+		if out, ok = q.Kids[i].collectTerms(out); !ok {
 			return nil, false
 		}
 	}
@@ -312,7 +312,7 @@ func scanPairsUntilBytes(buf []byte, out []tokPos, q Query, needed []uint64, fou
 // the exact full scan.
 func matchStopScanBytes(buf []byte, q Query, scratch *TextScratch) bool {
 	var neededBuf [stopCap]uint64
-	needed, ok := collectTerms(&q, neededBuf[:0])
+	needed, ok := q.collectTerms(neededBuf[:0])
 	if !ok || len(needed) == 0 {
 		pairs := scanPairsBytes(buf, scratch.pairs[:0])
 		scratch.pairs = pairs

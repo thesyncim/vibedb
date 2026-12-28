@@ -144,17 +144,11 @@ func packAppend(vals []uint32, w uint8, out []uint32) []uint32 {
 	return out
 }
 
-// sealPostings compresses p, which must be sorted, without per-block document
-// length bounds (minDocLen stays 0 so readers fall back to ix.minDocLen).
-// It returns nil — leaving the list open — when an id gap escapes 32 bits.
-func sealPostings(p *postings) *sealedPostings {
-	return sealPostingsWithLens(p, nil)
-}
-
-// sealPostingsWithLens compresses p, recording exact per-block (maxTF, minDocLen)
-// when ix is non-nil. DocID deltas encode as d-1 (so contiguous runs use idW=0)
+// seal compresses a sorted list, recording exact per-block (maxTF, minDocLen)
+// when ix is non-nil. An ID gap wider than 32 bits leaves the list open and
+// returns nil. DocID deltas encode as d-1 (so contiguous runs use idW=0)
 // and term frequencies encode as tf-1 (so tf==1 blocks use cntW=0, costing 0 bits).
-func sealPostingsWithLens(p *postings, ix *Index) *sealedPostings {
+func (p *postings) seal(ix *Index) *sealedPostings {
 	n := len(p.ids)
 	if n == 0 || p.sealed != nil {
 		return nil
@@ -455,7 +449,7 @@ func (ix *Index) sealedFindRow(sc *queryScratch, s *sealedPostings, doc DocID) (
 		return binaryBlockRow(b, ids, doc)
 	}
 	sc.missSrc, sc.missBlk = s, b
-	return linearBlockRow(s, b, doc)
+	return s.linearBlockRow(b, doc)
 }
 
 // binaryBlockRow searches decoded block ids for doc.
@@ -478,7 +472,7 @@ func binaryBlockRow(b int, ids []DocID, doc DocID) (int, bool) {
 // linearBlockRow scans one block's id deltas with early exit: prefix
 // decoding forces a scan from the block start, but absence past doc stops
 // it — usually well before the 128th row.
-func linearBlockRow(s *sealedPostings, b int, doc DocID) (int, bool) {
+func (s *sealedPostings) linearBlockRow(b int, doc DocID) (int, bool) {
 	bl := &s.blk[b]
 	first := DocID(s.first[b])
 	if bl.idW == 0 {

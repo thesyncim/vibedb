@@ -40,7 +40,7 @@ func (g *CheckpointGroup) FinalizeMembershipTransition(
 	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return ErrCheckpointMembershipTransition
 	}
-	prior, err := openCheckpointMembershipCertificate(g.log)
+	prior, err := g.log.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(prior) != witness || prior.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
@@ -99,7 +99,7 @@ func (g *CheckpointGroup) FinalizeMembershipTransition(
 		}
 	}
 	final.target = checkpointMembershipTargetDigest(final.members)
-	_, err = writeCheckpointMembershipCertificate(g.log, final)
+	_, err = g.log.writeCheckpointMembershipCertificate(final)
 	if err != nil {
 		// A readable record is not proof that a failed write/Sync became
 		// durable. Do not let a device-silent retry certify uncertain bytes.
@@ -137,7 +137,7 @@ func (g *CheckpointGroup) ObserveCommittedSourceMembershipTransition(
 	if g.walBacked && !g.opts.WALBackedAdoptExisting {
 		return ErrCheckpointMembershipTransition
 	}
-	record, err := openCheckpointMembershipCertificate(g.log)
+	record, err := g.log.openCheckpointMembershipCertificate()
 	if err != nil || checkpointMembershipWitness(record) != witness || record.authorization != authorization {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
@@ -192,7 +192,7 @@ func (g *CheckpointGroup) ensureMembershipDurableLocked(record checkpointMembers
 	if g.membershipDurableSequence == record.sequence {
 		return nil
 	}
-	if err := syncCheckpointMembershipCertificate(g.log, record); err != nil {
+	if err := g.log.syncCheckpointMembershipCertificate(record); err != nil {
 		return g.poisonLocked(journalCommitOutcomeUnknown(err))
 	}
 	g.membershipDurableSequence = record.sequence
@@ -201,12 +201,12 @@ func (g *CheckpointGroup) ensureMembershipDurableLocked(record checkpointMembers
 
 // Recovery may inherit a readable but unsynced publication from another
 // process. Its first acknowledgement fences both the exact record and name.
-func syncCheckpointMembershipCertificate(log *TxnLog, record checkpointMembershipCertificate) (resultErr error) {
-	info, err := log.root.Lstat(checkpointMembershipFilename)
+func (l *TxnLog) syncCheckpointMembershipCertificate(record checkpointMembershipCertificate) (resultErr error) {
+	info, err := l.root.Lstat(checkpointMembershipFilename)
 	if err != nil || !info.Mode().IsRegular() {
 		return errors.Join(ErrCheckpointMembershipTransition, err)
 	}
-	file, err := log.root.OpenFile(checkpointMembershipFilename, os.O_RDWR, 0)
+	file, err := l.root.OpenFile(checkpointMembershipFilename, os.O_RDWR, 0)
 	if err != nil {
 		return err
 	}
@@ -235,7 +235,7 @@ func syncCheckpointMembershipCertificate(log *TxnLog, record checkpointMembershi
 			return journalCommitOutcomeUnknown(err)
 		}
 	}
-	if err := syncTxnLogDirectory(log.root); err != nil {
+	if err := syncTxnLogDirectory(l.root); err != nil {
 		return journalCommitOutcomeUnknown(err)
 	}
 	return nil
@@ -288,7 +288,7 @@ func validateFinalizedCheckpointMembershipTransition(
 	}
 	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
 	log := &TxnLog{root: root}
-	record, err := openCheckpointMembershipCertificate(log)
+	record, err := log.openCheckpointMembershipCertificate()
 	if err != nil {
 		return fmt.Errorf("open finalized membership receipt: %w", err)
 	}
@@ -300,7 +300,7 @@ func validateFinalizedCheckpointMembershipTransition(
 	}
 	var selected checkpointGroupCertificate
 	fromRootVector := false
-	file, cert, err := openCheckpointGroupCertificateFlags(log, os.O_RDONLY)
+	file, cert, err := log.openCheckpointGroupCertificate(os.O_RDONLY)
 	if errors.Is(err, os.ErrNotExist) {
 		// A WAL-backed group has no certificate file; its selected cut is the
 		// exact-root vector. The serving group in this process holds that

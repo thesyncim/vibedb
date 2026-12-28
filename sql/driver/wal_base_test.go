@@ -185,7 +185,7 @@ func TestReplicatedApplyCaptureWALBaseSealsOneScanWithoutArtifact(t *testing.T) 
 	group := core.checkpointGroup
 	members := []durable.NamedTable{
 		{Name: replicatedstate.SystemTableName, Table: core.replicatedApplyTable},
-		{Name: "docs", Table: core.tables["docs"].collection},
+		{Name: "docs", Table: core.tables.get("docs").collection},
 	}
 	if core.replicatedCaptureTable != nil {
 		members = append(members, durable.NamedTable{
@@ -545,7 +545,7 @@ func TestReplicatedApplyCaptureWALBaseMaxLegalRowHasNoPayloadGrowth(t *testing.T
 	var id []byte
 	core := database.connector.db
 	core.mu.RLock()
-	table := core.tables[base.UserTable]
+	table := core.tables.get(base.UserTable)
 	for idBytes := 1; idBytes <= base.UserLimits.MaxKeyBytes; idBytes++ {
 		candidateID := bytes.Repeat([]byte{'k'}, idBytes)
 		candidateDocument := make([]byte, 0, idBytes+9)

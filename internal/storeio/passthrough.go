@@ -147,14 +147,14 @@ func OpenRawColumnStreamInto(dst *RawStreamView, kind RawStreamKind, subKind uin
 		if v.kind != compactStreamStructural {
 			return ErrRawStreamInvalid
 		}
-		if err := openStructuralColumnInto(&dst.st, v.data, true); err != nil {
+		if err := dst.st.open(v.data, true); err != nil {
 			return ErrRawStreamInvalid
 		}
 		if dst.st.rows != rows || dst.st.kind == StructuralRaw || uint8(dst.st.kind) != subKind {
 			return ErrRawStreamInvalid
 		}
 	case RawStreamPrefixInt:
-		if v.kind != compactStreamPrefixInt || subKind != 0 || !barePrefixIntStream(&v) {
+		if v.kind != compactStreamPrefixInt || subKind != 0 || !v.isBarePrefixInt() {
 			return ErrRawStreamInvalid
 		}
 	case RawStreamRankAffine:
@@ -325,8 +325,8 @@ func (r *RawStreamView) DecodeDictionaryCodes(dst []int64) ([]int64, error) {
 	return dst, nil
 }
 
-// rawStreamClassify maps a validated compactStreamView to its passthrough kind.
-func rawStreamClassify(v *compactStreamView) (RawStreamKind, uint8, bool) {
+// classifyRaw maps a validated compactStreamView to its passthrough kind.
+func (v *compactStreamView) classifyRaw() (RawStreamKind, uint8, bool) {
 	switch v.kind {
 	case compactStreamFOR:
 		if v.width >= 64 || len(v.data) < 8 {
@@ -347,7 +347,7 @@ func rawStreamClassify(v *compactStreamView) (RawStreamKind, uint8, bool) {
 		}
 		return RawStreamDictionary, 0, true
 	case compactStreamStructural:
-		if len(v.data) < structuralHdrLen || v.data[0] != structuralMagic0 || v.data[1] != structuralMagic1 || v.data[2] != structuralVersion {
+		if !hasStructuralHeader(v.data) {
 			return RawStreamNone, 0, false
 		}
 		sk := StructuralKind(v.data[3])
@@ -356,7 +356,7 @@ func rawStreamClassify(v *compactStreamView) (RawStreamKind, uint8, bool) {
 		}
 		return RawStreamStructural, uint8(sk), true
 	case compactStreamPrefixInt:
-		if !barePrefixIntStream(v) {
+		if !v.isBarePrefixInt() {
 			return RawStreamNone, 0, false
 		}
 		return RawStreamPrefixInt, 0, true
@@ -372,7 +372,7 @@ func rawStreamClassify(v *compactStreamView) (RawStreamKind, uint8, bool) {
 	}
 }
 
-func barePrefixIntStream(v *compactStreamView) bool {
+func (v *compactStreamView) isBarePrefixInt() bool {
 	prefix, ok := v.dictionaryEntry(0)
 	suffix, ok2 := v.dictionaryEntry(1)
 	return ok && ok2 && len(v.data) >= 2 && len(prefix)+len(suffix) == 0
@@ -670,7 +670,7 @@ func (w *RawStreamWorkspace) ExtractRawColumnStreams(
 			}
 			continue
 		}
-		kind, subKind, ok := rawStreamClassify(&st)
+		kind, subKind, ok := st.classifyRaw()
 		if !ok {
 			return 0, nil, false
 		}
@@ -753,7 +753,7 @@ func ExtractRawColumnStreamsByHoles(
 				}
 				continue
 			}
-			kind, subKind, ok := rawStreamClassify(&st)
+			kind, subKind, ok := st.classifyRaw()
 			if !ok {
 				return dst[:0], false
 			}

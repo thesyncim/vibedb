@@ -463,7 +463,7 @@ func BuildTINBM25TopKProgram(spec BM25TopKSpec) (*Program, error) {
 // topKF64Insert maintains an inline min-heap of the highest-scoring Top-K rows
 // in in.OutTopKIdx/in.OutTopKScore (root 0 = worst retained entry; exact ties
 // break deterministically on lowest rowID). NaN scores are ignored. Zero allocs.
-func topKF64Insert(in *EvalInput, res *EvalResult, rowID int32, score float64) {
+func (in *EvalInput) topKF64Insert(res *EvalResult, rowID int32, score float64) {
 	k := in.TopK
 	if k <= 0 || math.IsNaN(score) {
 		return
@@ -548,8 +548,8 @@ func SortTopKF64Desc(idx []int32, scores []float64) {
 // evalTopKF64Fast evaluates SinkTopKF64 programs by computing the filter-node
 // dependency cone first and skipping all value-scoring work (including BM25
 // divisions) for every non-matching row. Zero allocations warm.
-func evalTopKF64Fast(p *Program, in *EvalInput, res *EvalResult) error {
-	if err := CheckBounds(p, in); err != nil {
+func (p *Program) evalTopKF64Fast(in *EvalInput, res *EvalResult) error {
+	if err := p.CheckBounds(in); err != nil {
 		return err
 	}
 	if res == nil {
@@ -558,7 +558,7 @@ func evalTopKF64Fast(p *Program, in *EvalInput, res *EvalResult) error {
 	if in.RowCount == 0 || in.TopK <= 0 {
 		return nil
 	}
-	if tryEvalBM25TopKNoNull(p, in, res) {
+	if p.tryEvalBM25TopKNoNull(in, res) {
 		return nil
 	}
 	nodes := p.Nodes
@@ -776,7 +776,7 @@ func evalTopKF64Fast(p *Program, in *EvalInput, res *EvalResult) error {
 			evalNode(valOrder[k], r, wordIdx, bitMask)
 		}
 		if !nulls[valIdx] {
-			topKF64Insert(in, res, rowBase+int32(r), math.Float64frombits(uint64(vals[valIdx])))
+			in.topKF64Insert(res, rowBase+int32(r), math.Float64frombits(uint64(vals[valIdx])))
 		}
 	}
 	return nil
@@ -786,7 +786,7 @@ func evalTopKF64Fast(p *Program, in *EvalInput, res *EvalResult) error {
 // BuildTINBM25TopKProgram directly without per-row opcode dispatch, skipping
 // docLen/TF loads and BM25 divisions whenever no term posting bitset matches.
 // Returns false if p or in falls outside this exact fast-path shape.
-func tryEvalBM25TopKNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
+func (p *Program) tryEvalBM25TopKNoNull(in *EvalInput, res *EvalResult) bool {
 	if p == nil || in == nil || res == nil || p.Sink != SinkTopKF64 {
 		return false
 	}
@@ -913,7 +913,7 @@ func tryEvalBM25TopKNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
 			tf := tfCols[t][r]
 			s += (weights[t] * tf) / (tf + ln)
 		}
-		topKF64Insert(in, res, rowBase+int32(r), s)
+		in.topKF64Insert(res, rowBase+int32(r), s)
 	}
 	return true
 }

@@ -917,8 +917,8 @@ func TestPlanWinnerIndependentOfEnforcerOrder(t *testing.T) {
 func TestPlanFingerprintIsFixedWidthAndCollisionSafeForTieBreaking(t *testing.T) {
 	left := &Plan{Expression: Expression{Op: OpTableScan}, Cost: Cost{CPU: 1}}
 	right := &Plan{Expression: Expression{Op: OpIndexScan}, Cost: Cost{CPU: 1}}
-	left.fingerprint = planFingerprint(left)
-	right.fingerprint = planFingerprint(right)
+	left.fingerprint = left.digest()
+	right.fingerprint = right.digest()
 	if len(left.Fingerprint()) != 32 || left.Fingerprint() == right.Fingerprint() {
 		t.Fatalf("fingerprints = %q and %q", left.Fingerprint(), right.Fingerprint())
 	}

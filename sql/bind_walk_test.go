@@ -61,7 +61,7 @@ func TestBindWalkAndUnknownLiteralsSOTAParityAndZeroAllocs(t *testing.T) {
 	if err := BindColumnTypes(deepStmt.Select, colFn); err != nil {
 		t.Fatalf("BindColumnTypes(deepSQL) failed: %v", err)
 	}
-	if err := CoerceUnknownLiterals(stmt, nil, time.Unix(0, 0)); err != nil {
+	if err := stmt.CoerceUnknownLiterals(nil, time.Unix(0, 0)); err != nil {
 		t.Fatalf("CoerceUnknownLiterals(cteSQL) failed: %v", err)
 	}
 
@@ -102,7 +102,7 @@ func BenchmarkBindWalkAndLiterals(b *testing.B) {
 	})
 	b.Run("coerce_unknown_literals_cte_5", func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
-			_ = CoerceUnknownLiterals(stmt, nil, now)
+			_ = stmt.CoerceUnknownLiterals(nil, now)
 		}
 	})
 	b.Run("names_relative_time_miss", func(b *testing.B) {

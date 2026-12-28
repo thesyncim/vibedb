@@ -232,8 +232,7 @@ func (a *fileArena) takeString(src []byte) (string, error) {
 // the reservation. Sizing exactly also means the span is never grown, which is
 // the invariant the returned views depend on: a later append that moved it would
 // silently repoint every scalar handed out for an earlier column of the row.
-func ownScalars(
-	a *fileArena,
+func (a *fileArena) ownScalars(
 	ctx *execCtx,
 	row int,
 	cols []planColumn,
@@ -293,7 +292,7 @@ func ownScalars(
 // detached row rather than to a batch column, and it holds the same invariant:
 // the byte span is sized exactly first, so it is never grown while the views
 // into it are being handed out.
-func repackRow(a *fileArena, r fileRow) (fileRow, error) {
+func (a *fileArena) repackRow(r fileRow) (fileRow, error) {
 	n := len(r.values) + len(r.order)
 	if n == 0 {
 		return r, nil
@@ -595,14 +594,14 @@ func (p *plan) resultLimit() int {
 }
 
 func (p *plan) fileRowResultInto(result Result, rows []fileRow, cancel *CancelFlag) (Result, error) {
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return result, err
 	}
-	if err := prepareResult(&result, p, len(rows)); err != nil {
+	if err := result.prepare(p, len(rows)); err != nil {
 		return result, err
 	}
 	for row := range rows {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return result, err
 		}
 		if err := result.fillFileRow(row, rows[row]); err != nil {
@@ -628,7 +627,7 @@ func (p *plan) fileGroupResultInto(
 	groups []fileGroup,
 	w *Workspace,
 ) (Result, error) {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return result, err
 	}
 	if p.hasLimit && p.limit < len(groups) {
@@ -639,18 +638,18 @@ func (p *plan) fileGroupResultInto(
 		}
 	} else {
 		slices.SortStableFunc(groups, p.compareResultGroups)
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return result, err
 		}
 	}
 	if p.hasLimit && len(groups) > p.limit {
 		groups = groups[:p.limit]
 	}
-	if err := prepareResult(&result, p, len(groups)); err != nil {
+	if err := result.prepare(p, len(groups)); err != nil {
 		return result, err
 	}
 	for row := range groups {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return result, err
 		}
 		if err := p.fillAggregateCells(&result, row, groups[row].accs, groups[row].scalars, w); err != nil {

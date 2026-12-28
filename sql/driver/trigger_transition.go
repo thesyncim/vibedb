@@ -14,7 +14,7 @@ func transitionEvent(events uint8, old bool) bool {
 
 // A compiled insert identifies one transition statement. Two bindings
 // with identical SQL still own independent nested statement boundaries.
-func visitTransitionPrograms(m *tableMeta, event ast.TriggerEvent, visit func(*TriggerInfo, *triggerProgram) error) error {
+func (m *tableMeta) visitTransitionPrograms(event ast.TriggerEvent, visit func(*TriggerInfo, *triggerProgram) error) error {
 	if m == nil {
 		return nil
 	}
@@ -23,7 +23,7 @@ func visitTransitionPrograms(m *tableMeta, event ast.TriggerEvent, visit func(*T
 		if !t.Transition || !t.matchesEvent(event) {
 			continue
 		}
-		a := triggerForEvent(&m.compiledConstraintsFor().checks[i], event).action
+		a := m.compiledConstraintsFor().checks[i].triggerForEvent(event).action
 		if a == nil || a.fn == nil || a.insert == nil {
 			return errTriggerShape
 		}
@@ -40,11 +40,11 @@ func VisitTransitionInserts(c *ClusterTableConstraints, event ast.TriggerEvent, 
 	if c == nil {
 		return nil
 	}
-	return visitTransitionPrograms(c.meta, event, func(_ *TriggerInfo, a *triggerProgram) error { return visit(a.insert) })
+	return c.meta.visitTransitionPrograms(event, func(_ *TriggerInfo, a *triggerProgram) error { return visit(a.insert) })
 }
 
-func validateTransitionTargets(m *tableMeta, event ast.TriggerEvent, lookup func(string) (*tableMeta, error)) error {
-	return visitTransitionPrograms(m, event, func(_ *TriggerInfo, a *triggerProgram) error {
+func (m *tableMeta) validateTransitionTargets(event ast.TriggerEvent, lookup func(string) (*tableMeta, error)) error {
+	return m.visitTransitionPrograms(event, func(_ *TriggerInfo, a *triggerProgram) error {
 		_, err := lookup(a.fn.InsertTable)
 		return err
 	})
@@ -60,7 +60,7 @@ type transitionChild struct {
 }
 
 func (p *localTriggerPlan) prepareTransitions(ctx context.Context, m *tableMeta, event ast.TriggerEvent) error {
-	return visitTransitionPrograms(m, event, func(binding *TriggerInfo, a *triggerProgram) error {
+	return m.visitTransitionPrograms(event, func(binding *TriggerInfo, a *triggerProgram) error {
 		c := p.owner.conn
 		target, err := c.transitionTarget(a.fn.InsertTable)
 		if err != nil {
@@ -79,7 +79,7 @@ func (p *localTriggerPlan) prepareTransitions(ctx context.Context, m *tableMeta,
 				}
 			}
 		}
-		if !hasStatementTriggers(target, ast.TriggerInsert) {
+		if !target.hasStatementTriggers(ast.TriggerInsert) {
 			if child != nil {
 				child.step.Close()
 				delete(p.children, a.insert)
@@ -140,7 +140,7 @@ func (c *ClusterTableConstraints) ValidateTransitionTargets(event ast.TriggerEve
 	if c == nil {
 		return nil
 	}
-	return validateTransitionTargets(c.meta, event, func(name string) (*tableMeta, error) {
+	return c.meta.validateTransitionTargets(event, func(name string) (*tableMeta, error) {
 		t, err := lookup(name)
 		if t == nil || err != nil {
 			return nil, err

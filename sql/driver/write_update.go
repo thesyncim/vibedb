@@ -371,7 +371,7 @@ func (c *conn) tryExecCompositePKDeleteLocked(
 	}
 	name := statement.Table()
 	d := c.db
-	if hasTriggerActions(t.meta) ||
+	if t.meta.hasTriggerActions() ||
 		d.hasReferencingForeignKeysLocked(name) ||
 		(d.rangeIdx != nil && d.rangeIdx.hasExcludes(name)) ||
 		c.clusterBinding(name) != nil {
@@ -627,7 +627,7 @@ func (c *conn) tryExecCompositePKUpdateLocked(
 	}
 	name := statement.Table()
 	d := c.db
-	if hasTriggerActions(t.meta) ||
+	if t.meta.hasTriggerActions() ||
 		len(t.meta.Checks) != 0 || len(t.meta.ForeignKeys) != 0 ||
 		d.hasReferencingForeignKeysLocked(name) ||
 		(d.rangeIdx != nil && d.rangeIdx.hasExcludes(name)) ||
@@ -821,7 +821,7 @@ func (c *conn) changeRowsLocked(ctx context.Context, statement *query.DMLStateme
 	if returning != nil && returned == nil {
 		return nil, errors.New("vibedb: internal RETURNING cursor is nil")
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return nil, err
 	}
@@ -1067,7 +1067,7 @@ func (c *conn) matchingKeysLocked(
 			sortMutationKeys(present)
 			return present, nil
 		}
-		if err := admitMutationSelection(&budget, selector.keys); err != nil {
+		if err := budget.admitSelection(selector.keys); err != nil {
 			return nil, err
 		}
 		c.matchKeys = selector.keys
@@ -1097,7 +1097,7 @@ func (c *conn) matchingKeysLocked(
 			return nil, err
 		}
 		if window.limited {
-			if err := admitMutationSelection(&budget, selector.keys); err != nil {
+			if err := budget.admitSelection(selector.keys); err != nil {
 				return nil, err
 			}
 			c.matchKeys = selector.keys
@@ -1122,7 +1122,7 @@ func (c *conn) matchingKeysLocked(
 		return nil, err
 	}
 	if window.limited {
-		if err := admitMutationSelection(&budget, selector.keys); err != nil {
+		if err := budget.admitSelection(selector.keys); err != nil {
 			return nil, err
 		}
 		c.matchKeys = selector.keys
@@ -1141,10 +1141,7 @@ func sortMutationKeys(keys []string) {
 	}
 }
 
-func admitMutationSelection(
-	budget *mutationMatchBudget,
-	keys []string,
-) error {
+func (budget *mutationMatchBudget) admitSelection(keys []string) error {
 	for _, key := range keys {
 		if err := budget.admit(len(key)); err != nil {
 			return err

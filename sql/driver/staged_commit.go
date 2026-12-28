@@ -91,15 +91,15 @@ var errStagedCommitCorrupt = errors.New("vibedb: corrupt staged transaction")
 // stagedCommitEligible reports whether t commits through a staging file when
 // its write set exceeds the single-publication bounds. Columnar and
 // replicated tables keep their native bounds.
-func stagedCommitEligible(t *table) bool {
+func (t *table) stagedCommitEligible() bool {
 	return t != nil && t.meta != nil && !t.meta.Columnar &&
 		t.meta.SealedRecoveryJournalBytes == 0
 }
 
 // stagedTransactionLimits widens a table's per-statement admission bounds for
 // a transaction that can commit through staging.
-func stagedTransactionLimits(t *table, limits durable.Options) durable.Options {
-	if !stagedCommitEligible(t) {
+func (t *table) stagedTransactionLimits(limits durable.Options) durable.Options {
+	if !t.stagedCommitEligible() {
 		return limits
 	}
 	if txSpillSupported {
@@ -177,7 +177,7 @@ func (t *tx) stagedCommitAllowed(dirty []commitDirtyTable) bool {
 		return false
 	}
 	for i := range dirty {
-		if !stagedCommitEligible(dirty[i].table) || dirty[i].table.collection == nil {
+		if !dirty[i].table.stagedCommitEligible() || dirty[i].table.collection == nil {
 			return false
 		}
 	}
@@ -193,7 +193,7 @@ func (t *tx) commitStaged(dirty []commitDirtyTable) error {
 	}
 	d := t.conn.db
 	path := d.stagedCommitPath()
-	if err := writeStagedCommit(d, path, dirty); err != nil {
+	if err := d.writeStagedCommit(path, dirty); err != nil {
 		return err
 	}
 	// The decision is durable. From here the transaction is committed and
@@ -214,15 +214,15 @@ func (t *tx) commitStaged(dirty []commitDirtyTable) error {
 	return nil
 }
 
-func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err error) {
-	return writeStage(d, path, stagedCommitBuffer, func(w *stagedWriter) error {
+func (d *database) writeStagedCommit(path string, dirty []commitDirtyTable) (err error) {
+	return d.writeStage(path, stagedCommitBuffer, func(w *stagedWriter) error {
 		for i := range dirty {
 			state, meta := dirty[i].state, dirty[i].table.meta
 			w.table(dirty[i].name, meta.Storage)
 			index := uint32(i)
 			// Decide from the table as it is now: a unique index created after
 			// BEGIN constrains this apply too.
-			if metaHasUniqueIndex(meta) {
+			if meta.hasUniqueIndex() {
 				for wi := range state.writes.count() {
 					if key, m := state.writes.at(wi); m.existed {
 						w.delete(index, byteview.Bytes(key))
@@ -251,7 +251,7 @@ func writeStagedCommit(d *database, path string, dirty []commitDirtyTable) (err 
 	})
 }
 
-func writeStage(d *database, path string, size int, emit func(*stagedWriter) error) (err error) {
+func (d *database) writeStage(path string, size int, emit func(*stagedWriter) error) (err error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return fmt.Errorf("vibedb: create staged transaction: %w", err)
@@ -676,7 +676,7 @@ func (d *database) applyStagedCommitLocked(path string) (err error) {
 			}
 			name := string(body[4 : 4+nameLength])
 			storage := string(body[4+nameLength:])
-			table := d.tables[name]
+			table := d.tables.get(name)
 			if table == nil || table.collection == nil || table.meta == nil ||
 				table.meta.Storage != storage {
 				return fmt.Errorf("%w: table %q is not the staged incarnation", errStagedCommitCorrupt, name)
@@ -797,7 +797,7 @@ func (s *stmt) stagedAutocommitEligible(catalogJobID uint64) bool {
 	d := s.conn.db
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return stagedCommitEligible(d.tables[s.mutation.Table()])
+	return d.tables.get(s.mutation.Table()).stagedCommitEligible()
 }
 
 // execStagedAutocommit reruns one autocommit statement that exceeds a durable
@@ -870,7 +870,7 @@ func (s *stmt) execInTransaction(ctx context.Context, transaction *tx, args []an
 	return transaction.execPreparedMutationContext(ctx, s, args)
 }
 
-func metaHasUniqueIndex(meta *tableMeta) bool {
+func (meta *tableMeta) hasUniqueIndex() bool {
 	for i := range meta.Indexes {
 		if meta.Indexes[i].Unique {
 			return true

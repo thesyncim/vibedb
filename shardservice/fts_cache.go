@@ -61,7 +61,7 @@ func (e *ftsCacheEntry) touch() {
 	}
 }
 
-func estimateFTSEntryBytes(entry *ftsCacheEntry) int64 {
+func (entry *ftsCacheEntry) estimatedBytes() int64 {
 	if entry == nil {
 		return 0
 	}
@@ -273,7 +273,7 @@ func (c *ftsIndexCache) putIfGenLocked(key ftsCacheKey, gen uint64, entry *ftsCa
 	if entry == nil {
 		return nil
 	}
-	entryBytes := estimateFTSEntryBytes(entry)
+	entryBytes := entry.estimatedBytes()
 	entry.approxBytes = entryBytes
 	maxEntries := c.maxEntries
 	if maxEntries <= 0 {

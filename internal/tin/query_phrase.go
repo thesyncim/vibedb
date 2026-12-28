@@ -159,7 +159,7 @@ func (ix *Index) slotPositions(sc *queryScratch, alts []uint64, doc DocID, stage
 			if p.sealed == nil {
 				lo := lowerBoundDocID(p.ids, 0, len(p.ids), doc)
 				if lo < len(p.ids) && p.ids[lo] == doc {
-					return positionsOf(p, lo), stage
+					return p.positions(lo), stage
 				}
 				return nil, stage
 			}
@@ -178,7 +178,7 @@ func (ix *Index) slotPositions(sc *queryScratch, alts []uint64, doc DocID, stage
 		if p.sealed == nil {
 			lo := lowerBoundDocID(p.ids, 0, len(p.ids), doc)
 			if lo < len(p.ids) && p.ids[lo] == doc {
-				stage = append(stage, positionsOf(p, lo)...)
+				stage = append(stage, p.positions(lo)...)
 			}
 			continue
 		}
@@ -259,7 +259,7 @@ func (ix *Index) matchExactPairDocsWithScratch(sc *queryScratch, ha, hb uint64, 
 				}
 				continue
 			}
-			if _, ok := ix.docs[a]; ok && adjacentPair(positionsOf(pa, i), positionsOf(pb, j)) {
+			if _, ok := ix.docs[a]; ok && adjacentPair(pa.positions(i), pb.positions(j)) {
 				out = append(out, a)
 			}
 			i++
@@ -281,7 +281,7 @@ func (ix *Index) matchExactPairDocsWithScratch(sc *queryScratch, ha, hb uint64, 
 			if !ok {
 				continue
 			}
-			mine := positionsOf(drive, i)
+			mine := drive.positions(i)
 			if drive != pa {
 				mine, other = other, mine
 			}
@@ -315,7 +315,7 @@ func (ix *Index) matchExactPairDocsWithScratch(sc *queryScratch, ha, hb uint64, 
 				if lo >= len(probe.ids) || probe.ids[lo] != doc {
 					continue
 				}
-				other = positionsOf(probe, lo)
+				other = probe.positions(lo)
 			}
 			if drive != pa {
 				mine, other = other, mine
@@ -335,7 +335,7 @@ func (ix *Index) matchExactPairDocsWithScratch(sc *queryScratch, ha, hb uint64, 
 func (ix *Index) matchSelfPairDocs(sc *queryScratch, p *postings, out []DocID) []DocID {
 	if p.sealed == nil {
 		for i, doc := range p.ids {
-			pos := positionsOf(p, i)
+			pos := p.positions(i)
 			if _, ok := ix.docs[doc]; ok && adjacentPair(pos, pos) {
 				out = append(out, doc)
 			}
@@ -422,7 +422,7 @@ func latestBefore(slots []uint32, cur uint32, slop int) (uint32, bool) {
 	return 0, false
 }
 
-// positionsOf returns the position slice for one posting row.
-func positionsOf(p *postings, row int) []uint32 {
+// positions returns the position slice for one posting row.
+func (p *postings) positions(row int) []uint32 {
 	return p.pos[p.off[row]:p.off[row+1]]
 }

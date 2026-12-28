@@ -120,22 +120,23 @@ type PageHeader struct {
 	Kind          PageKind
 }
 
+// matchesRef compares the identity fields carried in both the page and its
+// reference. The reference's offset is checked separately against file bounds.
+func (h *PageHeader) matchesRef(ref PageRef) bool {
+	return h.LogicalID == ref.LogicalID && h.Generation == ref.Generation &&
+		h.PageSize == ref.Length && h.Kind == ref.Kind
+}
+
+func (h *PageHeader) matches(storeID [16]byte, ref PageRef) bool {
+	return h.StoreID == storeID && h.matchesRef(ref)
+}
+
 // InitPage clears one caller-owned physical page, writes its canonical header,
 // and returns the exact payload window for the caller to fill. The returned
 // slice aliases dst. Call SealPage only after filling it. No allocation is
 // performed.
 func InitPage(dst []byte, header PageHeader) ([]byte, error) {
-	if err := validatePageHeader(header); err != nil {
-		return nil, err
-	}
-	if uint64(len(dst)) < uint64(header.PageSize) {
-		return nil, fmt.Errorf("%w: page buffer has %d bytes, need %d", ErrInvalidWrite, len(dst), header.PageSize)
-	}
-	page := dst[:int(header.PageSize)]
-	clear(page)
-	writePageHeader(page, header)
-	end := PageHeaderSize + int(header.PayloadLength)
-	return page[PageHeaderSize:end:end], nil
+	return header.initPage(dst, true)
 }
 
 // initPageAroundPayload is InitPage for an encoder that overwrites every
@@ -145,32 +146,40 @@ func InitPage(dst []byte, header PageHeader) ([]byte, error) {
 // and still holds whatever dst held; sealing it before the caller has filled
 // all of it makes those bytes durable.
 func initPageAroundPayload(dst []byte, header PageHeader) ([]byte, error) {
-	if err := validatePageHeader(header); err != nil {
+	return header.initPage(dst, false)
+}
+
+func (h *PageHeader) initPage(dst []byte, clearPayload bool) ([]byte, error) {
+	if err := h.validate(); err != nil {
 		return nil, err
 	}
-	if uint64(len(dst)) < uint64(header.PageSize) {
-		return nil, fmt.Errorf("%w: page buffer has %d bytes, need %d", ErrInvalidWrite, len(dst), header.PageSize)
+	if uint64(len(dst)) < uint64(h.PageSize) {
+		return nil, fmt.Errorf("%w: page buffer has %d bytes, need %d", ErrInvalidWrite, len(dst), h.PageSize)
 	}
-	page := dst[:int(header.PageSize)]
-	writePageHeader(page, header)
-	end := PageHeaderSize + int(header.PayloadLength)
-	clear(page[end : len(page)-PageTrailerSize])
+	page := dst[:int(h.PageSize)]
+	end := PageHeaderSize + int(h.PayloadLength)
+	if clearPayload {
+		clear(page)
+	} else {
+		clear(page[end : len(page)-PageTrailerSize])
+	}
+	h.writeTo(page)
 	return page[PageHeaderSize:end:end], nil
 }
 
-// writePageHeader writes every byte of the canonical header, the reserved
+// writeTo writes every byte of the canonical header, the reserved
 // ranges as zero.
-func writePageHeader(page []byte, header PageHeader) {
+func (h *PageHeader) writeTo(page []byte) {
 	copy(page[0:8], pageMagic)
 	binary.LittleEndian.PutUint16(page[8:10], pageVersion)
 	binary.LittleEndian.PutUint16(page[10:12], PageHeaderSize)
-	page[12] = byte(header.Kind)
+	page[12] = byte(h.Kind)
 	clear(page[13:16])
-	binary.LittleEndian.PutUint32(page[16:20], header.PageSize)
-	binary.LittleEndian.PutUint32(page[20:24], header.PayloadLength)
-	binary.LittleEndian.PutUint64(page[24:32], header.Generation)
-	binary.LittleEndian.PutUint64(page[32:40], header.LogicalID)
-	copy(page[40:56], header.StoreID[:])
+	binary.LittleEndian.PutUint32(page[16:20], h.PageSize)
+	binary.LittleEndian.PutUint32(page[20:24], h.PayloadLength)
+	binary.LittleEndian.PutUint64(page[24:32], h.Generation)
+	binary.LittleEndian.PutUint64(page[32:40], h.LogicalID)
+	copy(page[40:56], h.StoreID[:])
 	clear(page[56:PageHeaderSize])
 }
 
@@ -198,7 +207,7 @@ func sealPage(page []byte, validatePadding bool) (uint32, error) {
 	page = page[:int(header.PageSize)]
 	payloadEnd := PageHeaderSize + int(header.PayloadLength)
 	trailer := len(page) - PageTrailerSize
-	if !allZero(page[13:16]) || !allZero(page[56:64]) ||
+	if !pageReservedZero(page) ||
 		validatePadding && !allZero(page[payloadEnd:trailer]) {
 		return 0, fmt.Errorf("%w: non-zero page reserved bytes or padding", ErrInvalidWrite)
 	}
@@ -243,10 +252,15 @@ func OpenPage(src []byte) (PageHeader, []byte, error) {
 		PageChecksum(page[:trailer]) != checksum {
 		return PageHeader{}, nil, fmt.Errorf("%w: checksum", ErrPageCorrupt)
 	}
-	if !allZero(page[13:16]) || !allZero(page[56:64]) {
+	if !pageReservedZero(page) {
 		return PageHeader{}, nil, fmt.Errorf("%w: reserved bytes", ErrPageCorrupt)
 	}
 	return header, page[PageHeaderSize:payloadEnd:payloadEnd], nil
+}
+
+func pageReservedZero(page []byte) bool {
+	return page[13]|page[14]|page[15] == 0 &&
+		binary.LittleEndian.Uint64(page[56:PageHeaderSize]) == 0
 }
 
 func decodePageHeader(src []byte) (PageHeader, bool) {
@@ -263,18 +277,18 @@ func decodePageHeader(src []byte) (PageHeader, bool) {
 		LogicalID:     binary.LittleEndian.Uint64(src[32:40]),
 	}
 	copy(header.StoreID[:], src[40:56])
-	return header, validatePageHeader(header) == nil
+	return header, header.validate() == nil
 }
 
-func validatePageHeader(header PageHeader) error {
-	if header.StoreID == ([16]byte{}) || header.Generation == 0 || header.LogicalID == 0 {
+func (h *PageHeader) validate() error {
+	if h.StoreID == ([16]byte{}) || h.Generation == 0 || h.LogicalID == 0 {
 		return fmt.Errorf("%w: zero page identity", ErrInvalidWrite)
 	}
-	if !validPageKind(header.Kind) {
+	if !validPageKind(h.Kind) {
 		return fmt.Errorf("%w: page kind", ErrInvalidWrite)
 	}
-	if !validPageExtentSize(header.Kind, header.PageSize) ||
-		uint64(header.PayloadLength) > uint64(header.PageSize)-PageHeaderSize-PageTrailerSize {
+	if !validPageExtentSize(h.Kind, h.PageSize) ||
+		uint64(h.PayloadLength) > uint64(h.PageSize)-PageHeaderSize-PageTrailerSize {
 		return fmt.Errorf("%w: page or payload size", ErrInvalidWrite)
 	}
 	return nil

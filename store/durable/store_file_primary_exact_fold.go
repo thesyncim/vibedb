@@ -53,7 +53,7 @@ func (c *Table) prepareDirtyPrimaryExactFoldOf(
 ) (primaryExactPrepared, error) {
 	if epoch.mayHaveRebase.Load() {
 		for i := range epoch.tileEntryN {
-			if epoch.rebaseFrom(pendingTileHead(epoch, pending, uint32(i+1)), atGen) != 0 {
+			if epoch.rebaseFrom(epoch.pendingTileHead(pending, uint32(i+1)), atGen) != 0 {
 				return c.prepareFoldedPrimaryExactOf(epoch, atGen, baseGen, nil, nil, nil, pending)
 			}
 		}
@@ -112,7 +112,7 @@ func (c *Table) foldLiveTable(
 	for i := 0; i < epoch.tileEntryN; i++ {
 		entryIdx := uint32(i + 1)
 		entry := epoch.tileEntries.at(entryIdx)
-		for recIdx := pendingTileHead(epoch, pending, entryIdx); recIdx != primaryExactNilIdx; {
+		for recIdx := epoch.pendingTileHead(pending, entryIdx); recIdx != primaryExactNilIdx; {
 			record := epoch.tileRecords.at(recIdx)
 			recIdx = record.next
 			if record.gen <= atGen {
@@ -219,7 +219,7 @@ func (c *Table) foldDirtyIndex(
 		lo := len(overlaySlab)
 		for id := entry.newest.Load(); id != primaryExactNilIdx; {
 			posting := epoch.postings.at(id)
-			if record := epoch.recordAt(pendingPostingHead(epoch, pending, id), atGen); record != nil {
+			if record := epoch.recordAt(epoch.pendingPostingHead(pending, id), atGen); record != nil {
 				overlaySlab = append(overlaySlab, primaryExactProbeTile{
 					tileID: posting.tileID, bits: record.bits,
 				})

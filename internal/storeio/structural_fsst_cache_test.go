@@ -25,11 +25,38 @@ func buildTestFSSTEncoded(t testing.TB, prefix string, n int) ([]byte, [][]byte)
 	return enc, rows
 }
 
+func TestFSSTSymbolTableBoundaries(t *testing.T) {
+	// A structural stream can encode a row using escapes alone. A reusable
+	// encoder hint or a standalone dictionary requires at least one symbol.
+	src := appendStructuralHeader(nil, StructuralFSST, 1)
+	src = append(src, 0)
+	src = encodeRawOffsetsFromLens(src, []int{2})
+	src = append(src, fsstEscapeCode, 'x')
+	col, err := DecodeStructuralColumn(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := col.DecodeRow(nil, 0); err != nil || string(got) != "x" {
+		t.Fatalf("escape-only row = %q, %v", got, err)
+	}
+	if _, ok := fsstSerializedHeader(src); ok {
+		t.Fatal("empty encoder hint")
+	}
+	for _, raw := range [][]byte{nil, {0}, {2, 1}, {1, 0}, {1, 9}, {1, 2, 'x'}, {1, 1, 'x', 'y'}} {
+		if _, err := parseFSSTTableBytes(raw, nil); err != ErrTableDictCorrupt {
+			t.Fatalf("table %x returned %v", raw, err)
+		}
+	}
+	if _, err := parseFSSTTableBytes([]byte{1, 1, 'x'}, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStructuralFSSTDecoderCacheParityAndZeroAllocs(t *testing.T) {
 	encA, rowsA := buildTestFSSTEncoded(t, "alpha", 128)
 	encB, rowsB := buildTestFSSTEncoded(t, "beta-other", 128)
 
-	// Verify exact parity against openStructuralColumnInto across both distinct stripes.
+	// Verify exact parity against open across both distinct stripes.
 	checkParity := func(enc []byte, rows [][]byte) {
 		t.Helper()
 		var buf []byte
@@ -56,11 +83,15 @@ func TestStructuralFSSTDecoderCacheParityAndZeroAllocs(t *testing.T) {
 	corrupt := append([]byte(nil), encA...)
 	if len(corrupt) > structuralHdrLen+20 {
 		corrupt[structuralHdrLen+5] ^= 0x01
-		decA, _, _, _, errA := lookupOrCacheFSSTDecoder(encA[structuralHdrLen:], len(rowsA))
-		if errA != nil {
-			t.Fatalf("lookup A: %v", errA)
+		var scratch fsstCachedDecoder
+		// Two lookups admit the original table to the shared cache.
+		body := encA[structuralHdrLen:]
+		_, _, _, _, _ = lookupOrCacheFSSTDecoderInto(body, len(rowsA), &scratch)
+		decA, _, _, okA, errA := lookupOrCacheFSSTDecoderInto(body, len(rowsA), &scratch)
+		if !okA || errA != nil || decA == &scratch {
+			t.Fatalf("cache admission failed: handled=%t err=%v", okA, errA)
 		}
-		decC, _, _, okC, errC := lookupOrCacheFSSTDecoder(corrupt[structuralHdrLen:], len(rowsA))
+		decC, _, _, okC, errC := lookupOrCacheFSSTDecoderInto(corrupt[structuralHdrLen:], len(rowsA), &scratch)
 		if okC && errC == nil && decC == decA {
 			t.Fatal("mutated symbol header aliased cached FSST decoder")
 		}
@@ -161,7 +192,7 @@ func BenchmarkStructuralFSSTAppendAdmitted(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			var col StructuralColumn
-			if err := openStructuralColumnInto(&col, enc, false); err != nil {
+			if err := col.open(enc, false); err != nil {
 				b.Fatal(err)
 			}
 			d := append(dst[:0], '"')

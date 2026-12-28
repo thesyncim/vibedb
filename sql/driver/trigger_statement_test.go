@@ -37,7 +37,7 @@ func TestTriggerStatementScopeBinding(t *testing.T) {
 		tr := testStatementTrigger(t, after)
 		m := &tableMeta{Triggers: []TriggerInfo{tr}}
 		c := &ClusterTableConstraints{meta: m}
-		if !c.HasStatementTriggers(ast.TriggerInsert) || !c.HasStatementTriggers(ast.TriggerUpdate) || hasAfterTriggers(m) || c.HasStatementTriggers(ast.TriggerDelete) {
+		if !c.HasStatementTriggers(ast.TriggerInsert) || !c.HasStatementTriggers(ast.TriggerUpdate) || m.hasAfterTriggers() || c.HasStatementTriggers(ast.TriggerDelete) {
 			t.Fatalf("bad event binding %+v", tr)
 		}
 		calls := 0
@@ -99,15 +99,15 @@ func TestTriggerStatementReplicatedDDL(t *testing.T) {
 	}
 	v, _, _ := employeeValidator(t)
 	m := &tableMeta{Schema: schemaMetaFrom(v.schema)}
-	initial := replicatedTableDigest(m)
-	target := catalogFile{Tables: map[string]*tableMeta{"employees": m}, ReplicatedShardStore: &ReplicatedShardStoreIdentity{UserTable: "employees"}, ReplicatedApply: &replicatedApplyMeta{}}
+	initial := m.replicatedDigest()
+	target := catalogFile{Tables: testNameTable(map[string]*tableMeta{"employees": m}), ReplicatedShardStore: &ReplicatedShardStoreIdentity{UserTable: "employees"}, ReplicatedApply: &replicatedApplyMeta{}}
 	apply := func(sql string) {
 		q, err := query.PrepareDML(sql)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer q.Release()
-		if _, _, err = lowerReplicatedSchemaDDL(&target, q); err != nil {
+		if _, _, err = target.lowerReplicatedSchemaDDL(q); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,14 +115,14 @@ func TestTriggerStatementReplicatedDDL(t *testing.T) {
 	if len(m.Triggers) != 1 || m.Triggers[0] != tr {
 		t.Fatalf("binding lost: %+v", m.Triggers)
 	}
-	digest := replicatedTableDigest(m)
+	digest := m.replicatedDigest()
 	m.Triggers[0].Statement = false
-	if digest == replicatedTableDigest(m) {
+	if digest == m.replicatedDigest() {
 		t.Fatal("statement and row bindings share a digest")
 	}
 	m.Triggers[0].Statement = true
 	apply(`ALTER TABLE employees DROP CONSTRAINT "` + name + `"`)
-	if replicatedTableDigest(m) != initial {
+	if m.replicatedDigest() != initial {
 		t.Fatal("DROP left trigger metadata")
 	}
 }

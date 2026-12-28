@@ -144,7 +144,7 @@ func (s *sealedSource) appendTermDocs(_ *queryScratch, term uint64, out []DocID)
 // liveRows compacts the block just decoded into the scratch to its live
 // rows and returns their count.
 func (s *sealedSource) liveRows(rows int) int {
-	return compactLive(s.dead, s.rs.ids[:], s.rs.cnts[:], rows)
+	return s.dead.compactLive(nil, nil, s.rs.ids[:], s.rs.cnts[:], rows)
 }
 
 // OrdinalResolver maps an external document ID to its canonical dense uint32
@@ -172,16 +172,9 @@ func filterAllowsDoc(fs *filterset.FilterSet, res OrdinalResolver, doc DocID) bo
 }
 
 // compactLive compacts one decoded block's first rows (ids and counts
-// together, order kept) to the rows dead does not hold, returning their
-// count; a nil set keeps every row.
-func compactLive(dead *Tombstones, ids []DocID, cnts []uint32, rows int) int {
-	return compactLiveFiltered(dead, nil, nil, ids, cnts, rows)
-}
-
-// compactLiveFiltered compacts one decoded block's first rows (ids and counts
 // together, order kept) to rows not dead and allowed by (fs, res) (nil fs means
 // all), returning the surviving row count with zero allocations.
-func compactLiveFiltered(dead *Tombstones, fs *filterset.FilterSet, res OrdinalResolver, ids []DocID, cnts []uint32, rows int) int {
+func (dead *Tombstones) compactLive(fs *filterset.FilterSet, res OrdinalResolver, ids []DocID, cnts []uint32, rows int) int {
 	if dead == nil && fs == nil {
 		return rows
 	}
@@ -703,8 +696,8 @@ func (sr *SealedReader) docAt(i int) DocID {
 // shape, as on the heap. A corrupt or unreadable block returns out
 // unchanged and the error.
 func (sr *SealedReader) Match(q Query, scratch *SealedReadScratch, out []DocID) ([]DocID, error) {
-	rs, pooled := borrowScratch(scratch)
-	defer releaseScratch(rs, pooled)
+	rs, pooled := scratch.borrow()
+	defer rs.release(pooled)
 	base := len(out)
 	out = matchInto(rs.bind(sr), &rs.qs, q, out)
 	if _, err := rs.unbind(); err != nil {
@@ -722,8 +715,8 @@ func (sr *SealedReader) RefreshScoreStats(q Query, st *ScoreStats, scratch *Seal
 	if st == nil {
 		st = &ScoreStats{}
 	}
-	rs, pooled := borrowScratch(scratch)
-	defer releaseScratch(rs, pooled)
+	rs, pooled := scratch.borrow()
+	defer rs.release(pooled)
 	refreshScoreStats(rs.bind(sr), &rs.qs, q, st)
 	if _, err := rs.unbind(); err != nil {
 		return st, err
@@ -741,8 +734,8 @@ func (sr *SealedReader) scoreGenericFiltered(q Query, topK int, fs *filterset.Fi
 	if fs != nil && fs.Popcount() == 0 {
 		return out, StreamStats{}, nil
 	}
-	rs, pooled := borrowScratch(scratch)
-	defer releaseScratch(rs, pooled)
+	rs, pooled := scratch.borrow()
+	defer rs.release(pooled)
 	qs := &rs.qs
 	qs.scratchS = qs.scratchS[:0]
 	scoreIntoWithScratch(rs.bind(sr), qs, q, &qs.scratchS)

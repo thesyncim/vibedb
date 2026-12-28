@@ -127,12 +127,8 @@ func (n *Node) validateObservedPublication(index uint64, returned Publication) e
 }
 
 func clonePublication(publication Publication) Publication {
-	publication.ConfState = cloneConfState(publication.ConfState)
+	publication.ConfState = CloneConfState(publication.ConfState)
 	return publication
-}
-
-func cloneConfState(state *pb.ConfState) *pb.ConfState {
-	return CloneConfState(state)
 }
 
 func confStateHasMembers(state *pb.ConfState) bool {

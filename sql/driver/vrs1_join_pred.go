@@ -8,21 +8,21 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func isColNull(cb *vrs1ColBuf, row int) bool {
+func (cb *vrs1ColBuf) isNull(row int) bool {
 	return len(cb.nulls) != 0 && (cb.nulls[row>>3]&(1<<(uint(row)&7))) != 0
 }
 
 func matchColPreds(preds []vrs1BoundPred, cols []vrs1ColBuf, row int) bool {
 	for i := range preds {
-		if !evalColPred(&preds[i], &cols[i], row) {
+		if !preds[i].evalColPred(&cols[i], row) {
 			return false
 		}
 	}
 	return true
 }
 
-func evalColPred(bp *vrs1BoundPred, cb *vrs1ColBuf, row int) bool {
-	isNull := isColNull(cb, row)
+func (bp *vrs1BoundPred) evalColPred(cb *vrs1ColBuf, row int) bool {
+	isNull := cb.isNull(row)
 	if bp.exprKind == sqlast.ExprIsNull {
 		if bp.negated {
 			return !isNull

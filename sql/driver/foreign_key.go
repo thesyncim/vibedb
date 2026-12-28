@@ -39,17 +39,11 @@ func referentialActionToMeta(a sqlast.ReferentialAction) string {
 	}
 }
 
-func tablePrimaryKeyPointers(meta *tableMeta) []string {
+func (meta *tableMeta) primaryKeyPointers() []string {
 	if meta == nil || isSyntheticRowID(meta.PrimaryKey) {
 		return nil
 	}
-	if len(meta.PrimaryKeys) > 1 {
-		return meta.PrimaryKeys
-	}
-	if meta.PrimaryKey != "" {
-		return []string{meta.PrimaryKey}
-	}
-	return nil
+	return meta.primaryKeyPaths()
 }
 
 // matchColumnSetPermutation checks whether cols (in any order, without duplicates)
@@ -83,11 +77,11 @@ func matchColumnSetPermutation(target, cols []string) ([]int, bool) {
 
 // matchUniqueBacking verifies that refCols is backed by parentMeta's PRIMARY KEY
 // or one of its UNIQUE exact indexes. perm[backingPos] = refColsPos.
-func matchUniqueBacking(parentMeta *tableMeta, refCols []string) (isPK bool, indexName string, perm []int, ok bool) {
+func (parentMeta *tableMeta) matchUniqueBacking(refCols []string) (isPK bool, indexName string, perm []int, ok bool) {
 	if parentMeta == nil || len(refCols) == 0 {
 		return false, "", nil, false
 	}
-	pkCols := tablePrimaryKeyPointers(parentMeta)
+	pkCols := parentMeta.primaryKeyPointers()
 	if p, matched := matchColumnSetPermutation(pkCols, refCols); matched {
 		return true, "", p, true
 	}
@@ -105,11 +99,11 @@ func matchUniqueBacking(parentMeta *tableMeta, refCols []string) (isPK bool, ind
 
 // findChildLookupIndex checks if childMeta has a PK or exact index matching cols
 // (in any order) so parent DELETE/UPDATE can avoid scanning the child table.
-func findChildLookupIndex(childMeta *tableMeta, cols []string) (isPK bool, indexName string, perm []int, ok bool) {
+func (childMeta *tableMeta) findChildLookupIndex(cols []string) (isPK bool, indexName string, perm []int, ok bool) {
 	if childMeta == nil || len(cols) == 0 {
 		return false, "", nil, false
 	}
-	pkCols := tablePrimaryKeyPointers(childMeta)
+	pkCols := childMeta.primaryKeyPointers()
 	if p, matched := matchColumnSetPermutation(pkCols, cols); matched {
 		return true, "", p, true
 	}
@@ -125,11 +119,11 @@ func findChildLookupIndex(childMeta *tableMeta, cols []string) (isPK bool, index
 	return false, "", nil, false
 }
 
-func columnExistsInTableMeta(meta *tableMeta, ptr string) bool {
+func (meta *tableMeta) columnExists(ptr string) bool {
 	if meta == nil {
 		return false
 	}
-	for _, pk := range tablePrimaryKeyPointers(meta) {
+	for _, pk := range meta.primaryKeyPointers() {
 		if pk == ptr {
 			return true
 		}
@@ -280,7 +274,7 @@ func (d *database) buildForeignKeyMetaLocked(
 				}
 			}
 		}
-		if !columnExistsInTableMeta(childMeta, ptr) {
+		if !childMeta.columnExists(ptr) {
 			return foreignKeyMeta{}, fmt.Errorf("%w: column %q of relation %q does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(ptr, "/"), childTableName)
 		}
 		cols[i] = ptr
@@ -290,7 +284,7 @@ func (d *database) buildForeignKeyMetaLocked(
 	if def.RefTable == childTableName {
 		parentMeta = childMeta
 	} else {
-		parent, ok := d.tables[def.RefTable]
+		parent, ok := d.tables.find(def.RefTable)
 		if !ok {
 			return foreignKeyMeta{}, fmt.Errorf("%w: %q", ErrTableNotFound, def.RefTable)
 		}
@@ -299,7 +293,7 @@ func (d *database) buildForeignKeyMetaLocked(
 
 	var refCols []string
 	if len(def.RefColumns) == 0 {
-		refCols = append([]string(nil), tablePrimaryKeyPointers(parentMeta)...)
+		refCols = append([]string(nil), parentMeta.primaryKeyPointers()...)
 	} else {
 		refCols = make([]string, len(def.RefColumns))
 		var seenRef bytemap.Set
@@ -323,7 +317,7 @@ func (d *database) buildForeignKeyMetaLocked(
 					}
 				}
 			}
-			if !columnExistsInTableMeta(parentMeta, ptr) {
+			if !parentMeta.columnExists(ptr) {
 				return foreignKeyMeta{}, fmt.Errorf("%w: referenced column %q of relation %q does not exist", query.ErrUndefinedColumn, strings.TrimPrefix(ptr, "/"), def.RefTable)
 			}
 			refCols[i] = ptr
@@ -336,7 +330,7 @@ func (d *database) buildForeignKeyMetaLocked(
 			ErrInvalidForeignKey, len(cols), len(refCols),
 		)
 	}
-	if _, _, _, ok := matchUniqueBacking(parentMeta, refCols); !ok {
+	if _, _, _, ok := parentMeta.matchUniqueBacking(refCols); !ok {
 		return foreignKeyMeta{}, fmt.Errorf(
 			"%w: there is no unique or primary key constraint matching given keys for referenced table %q",
 			ErrInvalidForeignKey, def.RefTable,
@@ -388,7 +382,7 @@ func (d *database) buildForeignKeysMetaLocked(
 // self-referential foreign keys on targetTable itself are ignored.
 func (d *database) firstReferencingForeignKeyLocked(targetTable string, excludeSelf bool) (string, string) {
 	var child, constraint string
-	for name, t := range d.tables {
+	for name, t := range d.tables.all {
 		if excludeSelf && name == targetTable || t == nil || t.meta == nil || child != "" && name >= child {
 			continue
 		}
@@ -419,7 +413,7 @@ func (d *database) referencingForeignKeysLocked(targetTable string) []referencin
 func (d *database) appendReferencingFKs(out []referencingFK, targetTable string) []referencingFK {
 	var firstNames [4]string
 	names := firstNames[:0]
-	for name, t := range d.tables {
+	for name, t := range d.tables.all {
 		if t == nil || t.meta == nil || len(t.meta.ForeignKeys) == 0 {
 			continue
 		}
@@ -435,7 +429,7 @@ func (d *database) appendReferencingFKs(out []referencingFK, targetTable string)
 	}
 	slices.Sort(names)
 	for _, name := range names {
-		t := d.tables[name]
+		t := d.tables.get(name)
 		for i := range t.meta.ForeignKeys {
 			if t.meta.ForeignKeys[i].RefTable == targetTable {
 				out = append(out, referencingFK{childTable: name, fk: t.meta.ForeignKeys[i]})
@@ -448,7 +442,7 @@ func (d *database) appendReferencingFKs(out []referencingFK, targetTable string)
 // columnReferencedByForeignKeyLocked checks whether colPtr on tableName is used
 // by any foreign key on tableName or referenced by any foreign key on any table.
 func (d *database) columnReferencedByForeignKeyLocked(tableName, colPtr string) (string, string) {
-	if t := d.tables[tableName]; t != nil && t.meta != nil {
+	if t := d.tables.get(tableName); t != nil && t.meta != nil {
 		for i := range t.meta.ForeignKeys {
 			fk := &t.meta.ForeignKeys[i]
 			for _, c := range fk.Columns {
@@ -546,7 +540,7 @@ func (p *fkMutationPlan) propagateDelete(
 						old = edit.newDoc
 					}
 				}
-				if hasDeleteTriggers(target.meta) {
+				if target.meta.hasDeleteTriggers() {
 					if _, err := rewriteTriggerImagesInto(nil, target.meta, nil, old, sqlast.TriggerDelete, 0); err != nil {
 						return err
 					}
@@ -574,7 +568,7 @@ func (p *fkMutationPlan) propagateDelete(
 			if err != nil {
 				return err
 			}
-			defVals, err := evaluateForeignKeyColumnDefaults(childTable.meta, ref.fk.Columns, limits.MaxDocumentBytes, p.env)
+			defVals, err := childTable.meta.evaluateForeignKeyColumnDefaults(ref.fk.Columns, limits.MaxDocumentBytes, p.env)
 			if err != nil {
 				return err
 			}
@@ -704,7 +698,7 @@ func (p *fkMutationPlan) propagateUpdateBatch(
 				if err != nil {
 					return err
 				}
-				defVals, err := evaluateForeignKeyColumnDefaults(childTable.meta, ref.fk.Columns, limits.MaxDocumentBytes, p.env)
+				defVals, err := childTable.meta.evaluateForeignKeyColumnDefaults(ref.fk.Columns, limits.MaxDocumentBytes, p.env)
 				if err != nil {
 					return err
 				}
@@ -783,7 +777,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 				d := &p.scratch.docs[slot]
 				d.old, d.patch = curDocClone, patched
 			}
-			if hasTriggerActions(childTable.meta) {
+			if childTable.meta.hasTriggerActions() {
 				before := patched
 				patched, err = rewriteTriggerImagesInto(rewriteBuf, childTable.meta, patched, curDocClone, sqlast.TriggerUpdate, limits.MaxDocumentBytes)
 				if slot >= 0 && len(patched) > 0 && &patched[0] != &before[0] {
@@ -800,12 +794,12 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			if err := validateDocument(childTable.schema, patched, limits.MaxDocumentBytes, &p.insertTape); err != nil {
 				return err
 			}
-			if err := validateAfterBeforeRow(childTable.meta, patched, p.env.Clock); err != nil {
+			if err := childTable.meta.validateAfterBeforeRow(patched, p.env.Clock); err != nil {
 				return err
 			}
 			var newKeyOff, newKeyLen uint32
 			changed := false
-			if p.memory == nil || !p.memory.tables[childName].syntheticPK {
+			if p.memory == nil || !p.memory.tables.get(childName).syntheticPK {
 				if len(childTable.primaries) <= 1 {
 					var keyBuf [128]byte
 					keyBytes, _, keyErr := appendDocumentKey(keyBuf[:0], patched, childTable.meta.PrimaryKey, childTable.primary, limits.MaxKeyBytes)
@@ -819,7 +813,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 						p.scratch.matchKeys = append(p.scratch.matchKeys, keyBytes...)
 					}
 				} else {
-					keyStr, keyErr := tableDocumentKey(childTable, patched, limits.MaxKeyBytes)
+					keyStr, keyErr := childTable.documentKey(patched, limits.MaxKeyBytes)
 					if keyErr != nil {
 						return keyErr
 					}
@@ -870,7 +864,7 @@ func (p *fkMutationPlan) applyChildColumnUpdatesBatch(
 			oldKey := p.scratch.matchKeys[w.oldKeyOff : w.oldKeyOff+w.oldKeyLen]
 			p.recordEditBytes(childName, oldKey, w.curDoc, w.patched, false, true)
 		}
-		if hasTriggerActions(childTable.meta) {
+		if childTable.meta.hasTriggerActions() {
 			if err := p.queueCascade(childTable.meta, sqlast.TriggerUpdate, w.curDoc, w.patched); err != nil {
 				return err
 			}
@@ -894,8 +888,7 @@ func fkNullValues(buf *[store.MaxIndexColumns][]byte, n int) [][]byte {
 	return out
 }
 
-func evaluateForeignKeyColumnDefaults(
-	meta *tableMeta,
+func (meta *tableMeta) evaluateForeignKeyColumnDefaults(
 	cols []string,
 	maxDocumentBytes int,
 	env ExprEnv,

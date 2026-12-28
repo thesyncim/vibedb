@@ -74,7 +74,7 @@ func TestWALRingBufferedVisibleAwaitsJournalTicket(t *testing.T) {
 					return
 				}
 				// Force contended walRing leader/follower path by holding leaderState active.
-				ring := getWALRing(tbl)
+				ring := tbl.getOrCreateWALRing()
 				ring.leaderState.Store(-1)
 				defer ring.leaderState.Store(0)
 				var wg sync.WaitGroup
@@ -195,7 +195,7 @@ func TestWALRingDuplicateKeysPreserveFIFOOrder(t *testing.T) {
 
 	// 2. Queued flushWALRingBatch path (use fresh key).
 	dupKey2 := []byte("dup-queued")
-	ring := getWALRing(tbl)
+	ring := tbl.getOrCreateWALRing()
 	slots := make([]*walRingSlot, 0, len(entries))
 	order := make([]int, len(entries))
 	for i, e := range entries {

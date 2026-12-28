@@ -109,7 +109,7 @@ func NewReplicatedChildApplyIdentity(
 		return ReplicatedApplyIdentity{}, err
 	}
 	meta := newReplicatedApplyMeta(base, strings.Clone(storage), strings.Clone(captureStorage), options)
-	if err := validateReplicatedApplyMeta(&meta, &base); err != nil {
+	if err := meta.validate(&base); err != nil {
 		return ReplicatedApplyIdentity{}, err
 	}
 	return meta.identity(), nil

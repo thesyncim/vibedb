@@ -55,7 +55,7 @@ func TestMemRowLockBytemapSlabAndSkipLocked(t *testing.T) {
 		t.Fatalf("ReleaseRowLocks(all): %v", err)
 	}
 	if g := store.getGroup(1); g != nil {
-		if lt := store.getLockTable(g); lt != nil && lt.active.Load() != 0 {
+		if lt := g.locks.Load(); lt != nil && lt.active.Load() != 0 {
 			t.Fatalf("leaked active lock slots: %d", lt.active.Load())
 		}
 	}

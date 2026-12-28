@@ -118,7 +118,7 @@ func TestFKTablePlanThresholdsAndReuse(t *testing.T) {
 	for _, name := range tables {
 		p.recordEdit(name, "k0", nil, []byte(`{"v":0}`), false, false)
 	}
-	if p.tableIdx == nil || len(p.tableIdx) != len(tables) {
+	if p.tableIdx == nil || p.tableIdx.Len() != len(tables) {
 		t.Fatalf("expected tableIdx with %d entries, got %v", len(tables), p.tableIdx)
 	}
 	for i := 1; i < 12; i++ {
@@ -145,8 +145,12 @@ func TestFKTablePlanThresholdsAndReuse(t *testing.T) {
 
 	p2 := newFKMutationPlan(nil, nil, ExprEnv{})
 	defer p2.close()
-	if p2.hasDirtyTables() || len(p2.tables) != 0 || len(p2.tableIdx) != 0 {
-		t.Fatalf("reused plan not clean: tables=%d tableIdx=%d", len(p2.tables), len(p2.tableIdx))
+	indexLen := 0
+	if p2.tableIdx != nil {
+		indexLen = p2.tableIdx.Len()
+	}
+	if p2.hasDirtyTables() || len(p2.tables) != 0 || indexLen != 0 {
+		t.Fatalf("reused plan not clean: tables=%d tableIdx=%d", len(p2.tables), indexLen)
 	}
 }
 

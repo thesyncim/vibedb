@@ -265,7 +265,7 @@ func TestSafeBoundZeroUnderestimates1200Joins(t *testing.T) {
 		for _, c := range dp {
 			actual += c
 		}
-		est := EstimateMultiWayJoinBound(&q)
+		est := q.EstimateMultiWayJoinBound()
 		if est < actual {
 			t.Fatalf("CHAIN trial %d (n=%d): UNDERESTIMATE est=%d < actual=%d", trial, nRels, est, actual)
 		}
@@ -350,7 +350,7 @@ func TestSafeBoundZeroUnderestimates1200Joins(t *testing.T) {
 				}
 			}
 		}
-		est := EstimateMultiWayJoinBound(&q)
+		est := q.EstimateMultiWayJoinBound()
 		if est < actual {
 			t.Fatalf("TRIANGLE trial %d (set=%v): UNDERESTIMATE est=%d < actual=%d", trial, setSem, est, actual)
 		}
@@ -403,7 +403,7 @@ func TestChooseJoinOrderSafeBoundAndZeroAllocs(t *testing.T) {
 	q.Edges[1] = SafeBoundEdge{Attr: 0, LeftRel: 1, LeftCol: 0, RightRel: 2, RightCol: 0}
 
 	var orderBuf [SafeBoundMaxRels]uint8
-	order, cost := ChooseJoinOrderSafeBound(&q, orderBuf[:0])
+	order, cost := q.ChooseJoinOrder(orderBuf[:0])
 	if len(order) != 3 {
 		t.Fatalf("order len=%d want 3", len(order))
 	}
@@ -422,14 +422,14 @@ func TestChooseJoinOrderSafeBoundAndZeroAllocs(t *testing.T) {
 		t.Fatalf("EstimateBinaryJoinBound allocs=%.2f, want 0", a)
 	}
 	if a := alloctest.PerRun(500, func() {
-		if EstimateMultiWayJoinBound(&q) == 0 {
+		if q.EstimateMultiWayJoinBound() == 0 {
 			t.Fatal("zero bound")
 		}
 	}); a != 0 {
 		t.Fatalf("EstimateMultiWayJoinBound allocs=%.2f, want 0", a)
 	}
 	if a := alloctest.PerRun(500, func() {
-		ord, _ := ChooseJoinOrderSafeBound(&q, orderBuf[:0])
+		ord, _ := q.ChooseJoinOrder(orderBuf[:0])
 		if len(ord) != 3 {
 			t.Fatal("bad len")
 		}
@@ -493,13 +493,13 @@ func BenchmarkSafeBound(b *testing.B) {
 	b.Run("TriangleAGMJoinBound", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			_ = EstimateMultiWayJoinBound(&qTri)
+			_ = qTri.EstimateMultiWayJoinBound()
 		}
 	})
 	b.Run("ChooseJoinOrder4", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			_, _ = ChooseJoinOrderSafeBound(&q4, orderBuf[:0])
+			_, _ = q4.ChooseJoinOrder(orderBuf[:0])
 		}
 	})
 	b.Run("AppendMarshal", func(b *testing.B) {

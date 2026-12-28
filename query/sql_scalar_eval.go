@@ -25,7 +25,7 @@ func (r *statementScalar) evalNodes(
 		// checkpoints alone would make cancellation wait for that whole program.
 		// The nil flag remains one predictable branch and the armed atomic load is
 		// amortized across cancellationCheckMask+1 nodes.
-		if err := cancellationCheckpoint(cancel, i-start); err != nil {
+		if err := cancel.checkpoint(i - start); err != nil {
 			return err
 		}
 		write := i
@@ -62,7 +62,7 @@ func (r *statementScalar) evalNodes(
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: TypeAny}
 			}
 			if node.sqlType.IsInteger() {
-				v, err := evalIntegerNegate(node, left.value)
+				v, err := node.evalIntegerNegate(left.value)
 				if err != nil {
 					return err
 				}
@@ -146,7 +146,7 @@ func (r *statementScalar) evalNodes(
 					return &ScalarTypeError{Pos: node.pos, Operation: "concatenation", Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
 				}
 				need := saturatedBytes(int64(len(left.value.sval)), int64(len(right.value.sval)))
-				if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar concatenation workspace"); err != nil {
+				if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar concatenation workspace"); err != nil {
 					return err
 				}
 				growScalarArena(arena, int(need))
@@ -214,7 +214,7 @@ func (r *statementScalar) evalNodes(
 				return &ScalarTypeError{Pos: node.pos, Operation: scalarOperationName(node.op), Left: valueTypeOfScalar(left.value), Right: valueTypeOfScalar(right.value)}
 			}
 			if node.sqlType.IsInteger() {
-				v, err := evalIntegerBinary(node, left.value, right.value)
+				v, err := node.evalIntegerBinary(left.value, right.value)
 				if err != nil {
 					return err
 				}
@@ -247,7 +247,7 @@ func (r *statementScalar) evalNodes(
 		case statementScalarCast:
 			left := r.values[node.left]
 			if node.cast != sqlast.ScalarCastNumeric || !node.sqlType.IsInteger() {
-				materializeIntScalar(&left, arena)
+				left.materializeInt(arena)
 			}
 			var err error
 			value, err = r.evalCast(
@@ -395,7 +395,7 @@ func scalarIntNum(v scalar, buf *[24]byte) []byte {
 	return v.num
 }
 
-func materializeIntScalar(v *statementScalarValue, arena *[]byte) {
+func (v *statementScalarValue) materializeInt(arena *[]byte) {
 	if v.value.kind == kindNumber && v.value.isInt && len(v.value.num) == 0 {
 		start := len(*arena)
 		*arena = strconv.AppendInt(*arena, v.value.ival, 10)
@@ -578,7 +578,7 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 					} else {
 						out = evalArrayQuantTri(idx.Root(), left, Op(node.op), node.insensitive)
 					}
-					putScalarJSONTapes(tapes)
+					tapes.release()
 				}
 			}
 		}

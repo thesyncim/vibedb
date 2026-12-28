@@ -25,7 +25,7 @@ func copyTxnConditionalJournal(
 func TestTxnLogOnlineRecycleBlockedByUnregisteredConditional(t *testing.T) {
 	db, _, _ := openTxnDBWithAB(t)
 	mustTxnUpdate2(t, db, "k", `{"n":1}`, "k", `{"n":1}`)
-	log := lookupDatabaseTxnLog(db)
+	log := db.lookupTxnLog()
 	if log == nil || log.marker == nil {
 		t.Fatal("committed transaction did not attach a marker")
 	}

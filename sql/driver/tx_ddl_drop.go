@@ -46,7 +46,7 @@ func (t *tx) stageDropTable(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	if _, isView := t.views[name]; isView {
+	if _, isView := t.views.find(name); isView {
 		return nil, wrongViewTableTarget(statement.Tree(), t.views)
 	}
 	if err := wrongPropertyGraphTableTarget(statement.Tree(), t.effectivePropertyGraphsLocked()); err != nil {
@@ -95,7 +95,7 @@ func (t *tx) stageDropTable(
 			t.ensureViewsClonedLocked()
 			for _, dep := range depViews {
 				t.recordBaseViewLocked(dep)
-				delete(t.views, dep)
+				t.views.remove(dep)
 				ddl.markViewDropped(dep)
 			}
 		}
@@ -105,7 +105,7 @@ func (t *tx) stageDropTable(
 		})
 		for _, gName := range dropGraphs {
 			t.recordBasePropertyGraphLocked(gName)
-			delete(t.ensurePropertyGraphsClonedLocked(), gName)
+			t.ensurePropertyGraphsClonedLocked().remove(gName)
 			ddl.markGraphDropped(gName)
 		}
 		var fkChildTables []string
@@ -128,7 +128,7 @@ func (t *tx) stageDropTable(
 				return nil, err
 			}
 			t.recordBaseTableLocked(otherName)
-			cloned := cloneShadowTable(otherState.incarnation)
+			cloned := otherState.incarnation.cloneShadow()
 			cloned.meta.ForeignKeys = withoutReferencingFKs(cloned.meta.ForeignKeys, name)
 			otherState.incarnation = cloned
 			info, ok := ddl.tableInfo(otherName)
@@ -154,11 +154,11 @@ func (t *tx) stageDropTable(
 	}
 
 	// Retain any snapshot from t.tables[name] so ROLLBACK TO SAVEPOINT can restore it.
-	if st := t.tables[name]; st != nil {
+	if st := t.tables.get(name); st != nil {
 		if st.snapshot != nil {
 			ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, st.snapshot)
 		}
-		delete(t.tables, name)
+		t.tables.remove(name)
 	}
 	ddl.markTableDropped(name)
 
@@ -208,7 +208,7 @@ func (t *tx) stageTruncate(
 		if i < len(trunc.Positions) {
 			pos = trunc.Positions[i]
 		}
-		if _, isView := t.views[name]; isView {
+		if _, isView := t.views.find(name); isView {
 			return nil, &wrongObjectTypeError{
 				operation: "TRUNCATE", name: name, actual: "view", expected: "table",
 				hint: "truncate a base table instead; views are read-only", pos: pos,

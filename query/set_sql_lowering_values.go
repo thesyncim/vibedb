@@ -397,7 +397,7 @@ func (r *setSQLValuesRunner) runIntoFrame(
 	if r == nil || exec == nil {
 		return Cursor{}, fmt.Errorf("query: VALUES execution requires a prepared runner and Exec")
 	}
-	clearExecBorrowedViews(exec)
+	exec.clearBorrowedViews()
 	exec.Stats = ExecStats{}
 	if len(args) != r.params {
 		return Cursor{}, fmt.Errorf(
@@ -405,7 +405,7 @@ func (r *setSQLValuesRunner) runIntoFrame(
 			r.params, len(args),
 		)
 	}
-	if err := cancellationError(exec.Options.Cancel); err != nil {
+	if err := exec.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	rowLimit, byteLimit, err := normalizeResultBudget(exec.Options)
@@ -424,7 +424,7 @@ func (r *setSQLValuesRunner) runIntoFrame(
 	r.bound = resize(r.bound, len(r.values))
 	payload := int64(0)
 	for index := range r.values {
-		if err = cancellationCheckpoint(exec.Options.Cancel, index); err != nil {
+		if err = exec.Options.Cancel.checkpoint(index); err != nil {
 			return Cursor{}, err
 		}
 		cell, resolveErr := r.resolveValue(&r.values[index], args)
@@ -441,7 +441,7 @@ func (r *setSQLValuesRunner) runIntoFrame(
 	if payload > int64(math.MaxInt) {
 		return Cursor{}, result.resultByteBudgetError(r.rows, math.MaxInt64)
 	}
-	if err = cancellationError(exec.Options.Cancel); err != nil {
+	if err = exec.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 
@@ -465,7 +465,7 @@ func (r *setSQLValuesRunner) runIntoFrame(
 		result.Columns[column].Cells = cells
 	}
 	for row := 0; row < r.rows; row++ {
-		if err = cancellationCheckpoint(exec.Options.Cancel, row); err != nil {
+		if err = exec.Options.Cancel.checkpoint(row); err != nil {
 			return Cursor{}, err
 		}
 		for column := 0; column < columns; column++ {

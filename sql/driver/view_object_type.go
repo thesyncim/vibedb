@@ -32,7 +32,7 @@ func (e *wrongObjectTypeError) Unwrap() error   { return ErrWrongObjectType }
 func (e *wrongObjectTypeError) Position() int   { return e.pos }
 func (e *wrongObjectTypeError) SQLHint() string { return e.hint }
 
-func tableObjectKind(t *table) string {
+func (t *table) objectKind() string {
 	if t != nil && t.meta.isMaterializedView() {
 		return "materialized view"
 	}
@@ -61,7 +61,7 @@ func wrongDropViewObjectType(name string, pos int, t *table) error {
 }
 
 func wrongCreateOrReplaceViewObjectType(name string, pos int, t *table) error {
-	actual := tableObjectKind(t)
+	actual := t.objectKind()
 	hint := "CREATE OR REPLACE VIEW can only replace an ordinary view"
 	if actual == "materialized view" {
 		hint = "use DROP MATERIALIZED VIEW followed by CREATE MATERIALIZED VIEW, or REFRESH MATERIALIZED VIEW"
@@ -243,10 +243,10 @@ func tableTargetRequiringBaseRelation(statement *sqlast.Statement) (viewTableTar
 
 func wrongViewTableTarget(
 	statement *sqlast.Statement,
-	views map[string]*viewMeta,
+	views *nameTable[*viewMeta],
 ) error {
 	target, relevant := tableTargetRequiringBaseRelation(statement)
-	if !relevant || views[target.name] == nil {
+	if !relevant || views.get(target.name) == nil {
 		return nil
 	}
 	return &wrongObjectTypeError{
@@ -276,9 +276,9 @@ func newWrongMatViewTargetError(statement *sqlast.Statement, target viewTableTar
 
 func wrongMaterializedViewTableTarget(
 	statement *sqlast.Statement,
-	tables map[string]*table,
+	tables *nameTable[*table],
 ) error {
-	if statement == nil || len(tables) == 0 {
+	if statement == nil || tables.len() == 0 {
 		return nil
 	}
 	// CREATE INDEX and DROP INDEX are supported on materialized views.
@@ -289,7 +289,7 @@ func wrongMaterializedViewTableTarget(
 	if !relevant {
 		return nil
 	}
-	t := tables[target.name]
+	t := tables.get(target.name)
 	if t == nil || !t.meta.isMaterializedView() {
 		return nil
 	}
@@ -298,9 +298,9 @@ func wrongMaterializedViewTableTarget(
 
 func wrongMaterializedViewTxTarget(
 	statement *sqlast.Statement,
-	tables map[string]*txTable,
+	tables *nameTable[*txTable],
 ) error {
-	if statement == nil || len(tables) == 0 {
+	if statement == nil || tables.len() == 0 {
 		return nil
 	}
 	if statement.Kind == sqlast.KindCreateIndex || statement.Kind == sqlast.KindDropIndex {
@@ -310,7 +310,7 @@ func wrongMaterializedViewTxTarget(
 	if !relevant {
 		return nil
 	}
-	state := tables[target.name]
+	state := tables.get(target.name)
 	if state == nil || state.incarnation == nil || !state.incarnation.meta.isMaterializedView() {
 		return nil
 	}
@@ -332,7 +332,7 @@ func (c *conn) validateViewStatementContext(
 	if !hasTableTarget && !hasUnexpandedQuery {
 		return nil
 	}
-	var views map[string]*viewMeta
+	var views *nameTable[*viewMeta]
 	if c.tx != nil {
 		if c.tx.done {
 			return errors.New("vibedb: transaction is finished")
@@ -379,25 +379,25 @@ func wrongDropViewPropertyGraphObjectType(name string, pos int) error {
 	}
 }
 
-func wrongPropertyGraphTarget[V any](statement *sqlast.Statement, graphs map[string]*V) error {
-	if len(graphs) == 0 {
+func wrongPropertyGraphTarget[V any](statement *sqlast.Statement, graphs *nameTable[*V]) error {
+	if graphs.len() == 0 {
 		return nil
 	}
 	target, ok := tableTargetRequiringBaseRelation(statement)
 	if !ok {
 		return nil
 	}
-	if graphs[target.name] != nil {
+	if graphs.get(target.name) != nil {
 		return wrongPropertyGraphObjectType(target.operation, target.name, target.pos)
 	}
 	return nil
 }
 
-func wrongPropertyGraphTableTarget(statement *sqlast.Statement, graphs map[string]*propertyGraphMeta) error {
+func wrongPropertyGraphTableTarget(statement *sqlast.Statement, graphs *nameTable[*propertyGraphMeta]) error {
 	return wrongPropertyGraphTarget(statement, graphs)
 }
 
-func wrongMemoryPropertyGraphTableTarget(statement *sqlast.Statement, graphs map[string]*propertyGraph) error {
+func wrongMemoryPropertyGraphTableTarget(statement *sqlast.Statement, graphs *nameTable[*propertyGraph]) error {
 	return wrongPropertyGraphTarget(statement, graphs)
 }
 

@@ -74,10 +74,10 @@ func (c Clock) resolved() Clock {
 
 func (c Clock) pinned() bool { return c.Statement != 0 && c.Transaction != 0 }
 
-// pinExecClock resolves e's Clock for one top-level execution and returns
+// pinClock resolves e's Clock for one top-level execution and returns
 // the value to restore afterwards, so a caller-owned Exec that is reused
 // for later statements never keeps a stale instant.
-func pinExecClock(e *Exec) (restore Clock, pinned bool) {
+func (e *Exec) pinClock() (restore Clock, pinned bool) {
 	if e.Options.Replay || e.Options.Clock.pinned() {
 		return Clock{}, false
 	}

@@ -54,7 +54,7 @@ func TestSQLReplyWindowMatchesReceiver(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%d rows in %d bytes: %v", tc.rows, len(frame), err)
 		}
-		if response.Rows.Len() != tc.rows || !replicatedSemanticSQLResultValid(response) {
+		if response.Rows.Len() != tc.rows || !response.validSemanticSQLResult() {
 			t.Fatalf("%d rows in %d bytes, payload %d: the receiver refuses them", tc.rows, len(frame), response.Rows.PayloadBytes())
 		}
 	}
@@ -68,7 +68,7 @@ func TestSQLReplyWindowMatchesReceiver(t *testing.T) {
 		t.Fatal(err)
 	}
 	response, err := DecodeReplicatedSQLResponseInto(encoded.Bytes(), nil)
-	if err != nil || encoded.Len() > MaxReplicatedSQLResultBytes || !replicatedSemanticSQLResultValid(response) {
+	if err != nil || encoded.Len() > MaxReplicatedSQLResultBytes || !response.validSemanticSQLResult() {
 		t.Fatalf("NULL rows in %d bytes: %v", encoded.Len(), err)
 	}
 }

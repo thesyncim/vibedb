@@ -83,7 +83,7 @@ func (l *TxnLog) ResetDischargedForCheckpointGroupActivation() error {
 		if err := l.verifyMarkerDirectoryLocked(); err != nil {
 			return err
 		}
-		decisions, err := rescanTxnLogMarker(l)
+		decisions, err := l.rescanMarker()
 		if err != nil {
 			return err
 		}
@@ -187,7 +187,7 @@ func (l *TxnLog) poisonCheckpointGroupActivationBaselineLocked(cause error) erro
 	}
 	l.poison = poisoned
 	for _, collection := range l.registeredTables() {
-		_ = joinCatalogCommitOutcomeUnknown(collection, poisoned)
+		_ = collection.joinCatalogCommitOutcomeUnknown(poisoned)
 	}
 	return poisoned
 }
@@ -315,7 +315,7 @@ func newCheckpointGroup(
 	if options.WALBacked {
 		return newWALBackedCheckpointGroup(log, members, options, seed)
 	}
-	ordered, err := checkpointGroupMembers(members)
+	ordered, err := options.orderedMembers(members)
 	if err != nil {
 		return nil, err
 	}
@@ -406,25 +406,11 @@ func newCheckpointGroup(
 	if log.marker == nil {
 		return nil, fmt.Errorf("%w: transaction marker is not open", ErrCheckpointGroupCorrupt)
 	}
-	order := make([]*Table, len(ordered))
-	for i := range ordered {
-		order[i] = ordered[i].collection
+	order, err := lockCheckpointActivation(ordered)
+	if err != nil {
+		return nil, err
 	}
-	sortTableSnapshotOrder(order)
-	for _, collection := range order {
-		collection.writer.Lock()
-	}
-	defer func() {
-		for i := len(order) - 1; i >= 0; i-- {
-			order[i].writer.Unlock()
-		}
-	}()
-	for _, collection := range order {
-		if collection.closed || collection.checkpointGroup.Load() != nil ||
-			collection.checkpointGroupRetired.Load() || collection.onlineCompactionFlight.Load() {
-			return nil, ErrCheckpointGroupOwned
-		}
-	}
+	defer unlockCheckpointMembershipTables(order)
 	if seed != nil {
 		for _, image := range seed.Images {
 			if image.Table.Generation() != image.Generation {
@@ -432,16 +418,16 @@ func newCheckpointGroup(
 			}
 		}
 	}
-	if err := claimCheckpointGroupCatalogLocked(log, ordered); err != nil {
+	if err := log.claimCheckpointGroupCatalogLocked(ordered); err != nil {
 		return nil, err
 	}
 	if checkpointGroupAfterDirectoryMembershipHook != nil {
 		checkpointGroupAfterDirectoryMembershipHook()
 	}
-	file, _, openErr := openCheckpointGroupCertificate(log)
+	file, _, openErr := log.openCheckpointGroupCertificate(os.O_RDWR)
 	if openErr == nil {
 		cause := ErrCheckpointGroupRecoveryRequired
-		terminalFenceCheckpointGroupActivationLocked(log, order, cause)
+		log.fenceCheckpointGroupActivationLocked(order, cause)
 		return nil, errors.Join(cause, file.Close())
 	}
 	if !errors.Is(openErr, os.ErrNotExist) {
@@ -449,11 +435,11 @@ func newCheckpointGroup(
 		// still a persistent ownership claim. Returning mutable generic handles
 		// here would recreate the same post-publication escape as a failed
 		// directory Sync.
-		terminalFenceCheckpointGroupActivationLocked(log, order, openErr)
+		log.fenceCheckpointGroupActivationLocked(order, openErr)
 		return nil, openErr
 	}
 	published := false
-	decisions, scanErr := rescanTxnLogMarker(log)
+	decisions, scanErr := log.rescanMarker()
 	if scanErr != nil {
 		return nil, scanErr
 	}
@@ -492,7 +478,7 @@ func newCheckpointGroup(
 		markerEpoch: log.marker.Header().Epoch, members: ordered,
 		seedApplied: seedApplied, seedState: seedState, seedMember: seedMember,
 	}
-	file, published, openErr = createCheckpointGroupCertificate(log, certificate)
+	file, published, openErr = log.createCheckpointGroupCertificate(certificate)
 	if openErr != nil {
 		if published {
 			// The canonical name is already visible. Settle the exact published
@@ -501,7 +487,7 @@ func newCheckpointGroup(
 			settleErr := syncTxnLogDirectory(log.root)
 			var recovered checkpointGroupCertificate
 			if settleErr == nil {
-				file, recovered, settleErr = openCheckpointGroupCertificate(log)
+				file, recovered, settleErr = log.openCheckpointGroupCertificate(os.O_RDWR)
 			}
 			if settleErr == nil && recovered.sequence == certificate.sequence &&
 				equalCheckpointGroupCertificateBody(recovered, certificate) {
@@ -512,30 +498,23 @@ func newCheckpointGroup(
 					settleErr = errors.Join(settleErr, file.Close())
 					file = nil
 				}
-				terminalFenceCheckpointGroupActivationLocked(log, order, errors.Join(openErr, settleErr))
+				log.fenceCheckpointGroupActivationLocked(order, errors.Join(openErr, settleErr))
 				return nil, errors.Join(openErr, settleErr)
 			}
 		} else {
 			return nil, openErr
 		}
 	}
-	group, err := checkpointGroupFromCertificateLocked(
-		log, file, certificate, ordered, options,
-	)
+	group, err := log.checkpointGroupFromCertificateLocked(file, certificate, ordered, options)
 	if err != nil {
-		terminalFenceCheckpointGroupActivationLocked(log, order, err)
+		log.fenceCheckpointGroupActivationLocked(order, err)
 		return nil, errors.Join(err, file.Close())
 	}
 	if err := group.validateRecoveredMembersLocked(true); err != nil {
-		terminalFenceCheckpointGroupActivationLocked(log, order, err)
+		log.fenceCheckpointGroupActivationLocked(order, err)
 		return nil, errors.Join(err, file.Close())
 	}
-	for _, collection := range order {
-		collection.checkpointGroup.Store(group)
-	}
-	log.checkpointGroup = group
-	group.enableBufferedJournalWritesLocked()
-	group.pinAdaptiveJournalsLocked()
+	group.publishOwnershipLocked(order)
 	return group, nil
 }
 
@@ -543,20 +522,20 @@ func newCheckpointGroup(
 // the exact fixed membership while commitMu excludes Adopt/Detach/commit. A
 // pre-existing extra registration is a definite pre-publication refusal; it is
 // intentionally not terminally fenced because no certificate exists yet.
-func claimCheckpointGroupCatalogLocked(
-	log *TxnLog, members []checkpointGroupMember,
+func (l *TxnLog) claimCheckpointGroupCatalogLocked(
+	members []checkpointGroupMember,
 ) error {
-	if log == nil {
+	if l == nil {
 		return ErrCheckpointGroupCorrupt
 	}
 	memberSet := make(map[*Table]struct{}, len(members))
 	for _, member := range members {
 		memberSet[member.collection] = struct{}{}
 	}
-	log.regMu.Lock()
-	for registered := range log.registered {
+	l.regMu.Lock()
+	for registered := range l.registered {
 		if _, ok := memberSet[registered]; !ok {
-			log.regMu.Unlock()
+			l.regMu.Unlock()
 			return fmt.Errorf(
 				"%w: registered table outside fixed checkpoint membership",
 				ErrTxnTable,
@@ -564,23 +543,23 @@ func claimCheckpointGroupCatalogLocked(
 		}
 	}
 	for _, member := range members {
-		if _, ok := log.registered[member.collection]; ok {
+		if _, ok := l.registered[member.collection]; ok {
 			continue
 		}
-		log.registered[member.collection] = struct{}{}
-		log.collections = append(log.collections, member.collection)
+		l.registered[member.collection] = struct{}{}
+		l.collections = append(l.collections, member.collection)
 	}
-	log.regMu.Unlock()
+	l.regMu.Unlock()
 
-	return validateCheckpointGroupDirectoryMembership(log, members)
+	return l.validateCheckpointGroupDirectoryMembership(members)
 }
 
 // validateCheckpointGroupDirectoryMembership rejects discovered engine files
 // outside the fixed set at activation and recovery. The persistent certificate
 // fences the whole physical directory on generic reopen, so it must not strand
 // an already-open unregistered page file outside its membership.
-func validateCheckpointGroupDirectoryMembership(
-	log *TxnLog, members []checkpointGroupMember,
+func (l *TxnLog) validateCheckpointGroupDirectoryMembership(
+	members []checkpointGroupMember,
 ) error {
 	var allowed, optional, seen bytemap.Set
 	allowed.Reserve(len(members) * 2)
@@ -594,7 +573,7 @@ func validateCheckpointGroupDirectoryMembership(
 			optional.AddString(filepath.Base(RecoveryJournalPath(member.collection.file.Name())))
 		}
 	}
-	entries, err := fs.ReadDir(log.root.FS(), ".")
+	entries, err := fs.ReadDir(l.root.FS(), ".")
 	if err != nil {
 		return err
 	}
@@ -638,7 +617,7 @@ func validateCheckpointGroupDirectoryMembership(
 			name == checkpointGroupFilename || name == ExactRootVectorFilename {
 			continue
 		}
-		candidate, openErr := log.root.OpenFile(name, os.O_RDONLY, 0)
+		candidate, openErr := l.root.OpenFile(name, os.O_RDONLY, 0)
 		if openErr != nil {
 			return openErr
 		}
@@ -660,39 +639,32 @@ func validateCheckpointGroupDirectoryMembership(
 	return nil
 }
 
-// terminalFenceCheckpointGroupActivationLocked is used only after the fixed
+// fenceCheckpointGroupActivationLocked is used only after the fixed
 // certificate may have become visible. commitMu and every member writer are
 // held, so waiters can observe only the pre-publication generic state or this
 // permanent retired state—never mutable handles beside an uncertain cert.
-func terminalFenceCheckpointGroupActivationLocked(
-	log *TxnLog, order []*Table, cause error,
-) {
+func (l *TxnLog) fenceCheckpointGroupActivationLocked(order []*Table, cause error) {
 	for _, collection := range order {
 		collection.checkpointGroupRetired.Store(true)
 		collection.checkpointGroup.Store(nil)
 	}
-	log.checkpointGroupRetired = true
-	log.checkpointGroup = nil
-	if cause != nil && log.poison == nil {
-		log.poison = cause
+	l.checkpointGroupRetired = true
+	l.checkpointGroup = nil
+	if cause != nil && l.poison == nil {
+		l.poison = cause
 	}
 }
 
-func checkpointGroupMembers(members []NamedTable) ([]checkpointGroupMember, error) {
-	return checkpointGroupMembersForMode(members, false)
-}
-
-func checkpointGroupFromCertificateLocked(
-	log *TxnLog,
+func (l *TxnLog) checkpointGroupFromCertificateLocked(
 	file *os.File,
 	certificate checkpointGroupCertificate,
 	members []checkpointGroupMember,
 	options CheckpointGroupOptions,
 ) (*CheckpointGroup, error) {
-	if log == nil || log.marker == nil || file == nil {
+	if l == nil || l.marker == nil || file == nil {
 		return nil, ErrCheckpointGroupCorrupt
 	}
-	if err := validateCheckpointGroupCertificate(certificate, log.marker.Header(), members); err != nil {
+	if err := validateCheckpointGroupCertificate(certificate, l.marker.Header(), members); err != nil {
 		return nil, err
 	}
 	info, err := file.Stat()
@@ -700,7 +672,7 @@ func checkpointGroupFromCertificateLocked(
 		return nil, err
 	}
 	group := &CheckpointGroup{
-		log: log, members: members, namedMembers: checkpointNamedMembers(members),
+		log: l, members: members, namedMembers: checkpointNamedMembers(members),
 		opts: options,
 		file: file, fileInfo: info, sequence: certificate.sequence,
 		txnBase: certificate.txnBase, markerEpoch: certificate.markerEpoch,
@@ -726,42 +698,49 @@ func checkpointGroupFromCertificateLocked(
 		// An empty marker anchored at the terminal transaction has no record
 		// whose ID can seed generic marker recovery. Preserve the checkpoint
 		// certificate's exhausted durable counter instead of wrapping to one.
-		log.nextTxnID = math.MaxUint64
+		l.nextTxnID = math.MaxUint64
 	}
 	return group, nil
 }
 
-func (g *CheckpointGroup) attachLocked() error {
-	if g == nil || g.log == nil || g.log.marker == nil ||
-		g.log.checkpointGroup != nil || g.log.checkpointGroupRetired {
-		return ErrCheckpointGroupOwned
-	}
-	order := make([]*Table, len(g.members))
-	for i := range g.members {
-		order[i] = g.members[i].collection
-	}
-	sortTableSnapshotOrder(order)
-	for _, c := range order {
-		c.writer.Lock()
-	}
-	defer func() {
-		for i := len(order) - 1; i >= 0; i-- {
-			order[i].writer.Unlock()
-		}
-	}()
+// lockCheckpointActivation checks the entire catalog under the member writer
+// locks. The caller holds commitMu and keeps these locks through publication.
+func lockCheckpointActivation(members []checkpointGroupMember) ([]*Table, error) {
+	order := checkpointMembershipLockOrder(members)
+	lockCheckpointMembershipTables(order)
 	for _, c := range order {
 		if c.closed || c.checkpointGroup.Load() != nil || c.checkpointGroupRetired.Load() ||
 			c.onlineCompactionFlight.Load() {
-			return ErrCheckpointGroupOwned
+			unlockCheckpointMembershipTables(order)
+			return nil, ErrCheckpointGroupOwned
 		}
 	}
+	return order, nil
+}
+
+func (g *CheckpointGroup) attachLocked() error {
+	if g == nil || g.log == nil || (!g.walBacked && g.log.marker == nil) ||
+		g.log.checkpointGroup != nil || g.log.checkpointGroupRetired {
+		return ErrCheckpointGroupOwned
+	}
+	order, err := lockCheckpointActivation(g.members)
+	if err != nil {
+		return err
+	}
+	defer unlockCheckpointMembershipTables(order)
+	g.publishOwnershipLocked(order)
+	return nil
+}
+
+func (g *CheckpointGroup) publishOwnershipLocked(order []*Table) {
 	for _, c := range order {
 		c.checkpointGroup.Store(g)
 	}
 	g.log.checkpointGroup = g
-	g.enableBufferedJournalWritesLocked()
-	g.pinAdaptiveJournalsLocked()
-	return nil
+	if !g.walBacked {
+		g.enableBufferedJournalWritesLocked()
+		g.pinAdaptiveJournalsLocked()
+	}
 }
 
 func (g *CheckpointGroup) pinAdaptiveJournalsLocked() {
@@ -769,7 +748,7 @@ func (g *CheckpointGroup) pinAdaptiveJournalsLocked() {
 		return
 	}
 	for _, member := range g.members {
-		pinCheckpointGroupAdaptiveJournalLocked(member.collection)
+		member.collection.pinCheckpointGroupAdaptiveJournalLocked()
 	}
 }
 
@@ -779,7 +758,7 @@ func (g *CheckpointGroup) pinAdaptiveJournalsLocked() {
 // checkpoint groups amortize unsynced kind-4 conditional appends across their
 // full nominal window and must neither issue mid-apply GrowCapacity header
 // syncs without a group checkpoint nor shrink/re-grow across clean reopens.
-func pinCheckpointGroupAdaptiveJournalLocked(c *Table) {
+func (c *Table) pinCheckpointGroupAdaptiveJournalLocked() {
 	if c == nil || c.journal == nil {
 		return
 	}

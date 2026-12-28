@@ -39,7 +39,7 @@ func acquireCopyExportBuffer() *copyExportBuffer {
 	return b
 }
 
-func releaseCopyExportBuffer(b *copyExportBuffer) {
+func (b *copyExportBuffer) release() {
 	if cap(b.frame) > copyExportMaxPoolCap {
 		b.frame = make([]byte, 0, copyExportBufCap)
 	} else {
@@ -57,7 +57,7 @@ func beginCopyDataFrame(buf []byte) []byte {
 	return append(buf[:0], msgCopyData, 0, 0, 0, 0)
 }
 
-func flushCopyDataFrame(w *writer, buf []byte) ([]byte, error) {
+func (w *writer) flushCopyDataFrame(buf []byte) ([]byte, error) {
 	if len(buf) <= 5 {
 		return buf[:0], w.err
 	}
@@ -80,7 +80,7 @@ type copyExportSafeOptions struct {
 	tsSafe   bool
 }
 
-func computeCopyExportSafeOptions(cmd *copyCommand) copyExportSafeOptions {
+func (cmd *copyCommand) exportSafeOptions() copyExportSafeOptions {
 	d, q, e := cmd.delimiter, cmd.quote, cmd.escape
 	isDigitOrSign := func(b byte) bool {
 		return b == '-' || (b >= '0' && b <= '9')

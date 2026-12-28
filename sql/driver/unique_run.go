@@ -137,7 +137,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 			return nil
 		}
 		var found bool
-		raw, found, err = snapshotAppendRawForTable(scope.table, snap, raw[:0], byteview.Bytes(key))
+		raw, found, err = scope.table.snapshotAppendRaw(snap, raw[:0], byteview.Bytes(key))
 		if err != nil || !found {
 			return err
 		}
@@ -205,7 +205,7 @@ func validateUniqueRun(ctx context.Context, scope *uniqueRunScope) error {
 			if inStore[i] {
 				continue
 			}
-			if err := rangeTableSnapshotRaw(scope.table, snap, scope.state.limits.MaxKeyBytes, func(key, doc []byte) error {
+			if err := scope.table.rangeSnapshotRaw(snap, scope.state.limits.MaxKeyBytes, func(key, doc []byte) error {
 				k := byteview.String(key)
 				if _, shadowed := lookupStaged(k); shadowed || w.has(k) {
 					return nil

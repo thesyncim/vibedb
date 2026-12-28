@@ -31,7 +31,7 @@ func BenchmarkCompactAlphabetFinishVariedV1(b *testing.B) {
 	b.Run("scalar-reference", func(b *testing.B) {
 		var scratch compactStreamScratch
 		scratch.alphabet[0] = append(scratch.alphabet[0][:0], alphabet...)
-		warm := finishCompactAlphabetScalarReference(&scratch, 0, values, plan)
+		warm := scratch.finishAlphabetScalarReference(0, values, plan)
 		warmExpected := append([]byte(nil), warm.data...)
 		if !bytes.Equal(winner.data, warmExpected) {
 			b.Fatal("normal encoder winner differs from scalar reference")
@@ -40,7 +40,7 @@ func BenchmarkCompactAlphabetFinishVariedV1(b *testing.B) {
 		b.SetBytes(int64(bytesPerOp))
 		b.ResetTimer()
 		for range b.N {
-			encoded := finishCompactAlphabetScalarReference(&scratch, 0, values, plan)
+			encoded := scratch.finishAlphabetScalarReference(0, values, plan)
 			compactAlphabetBenchmarkSink = encoded.data
 		}
 		b.StopTimer()
@@ -54,7 +54,7 @@ func BenchmarkCompactAlphabetFinishVariedV1(b *testing.B) {
 		scratch.alphabet[0] = append(scratch.alphabet[0][:0], alphabet...)
 		warm := scratch.finishAlphabet(0, values, plan)
 		warmExpected := append([]byte(nil), warm.data...)
-		reference := finishCompactAlphabetScalarReference(&setup, 0, values, plan)
+		reference := setup.finishAlphabetScalarReference(0, values, plan)
 		if !bytes.Equal(warmExpected, reference.data) || !bytes.Equal(winner.data, warmExpected) {
 			b.Fatal("reservoir output differs from scalar reference")
 		}

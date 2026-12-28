@@ -2,19 +2,19 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-Operator limits are off by default. A statement, transaction, role or
-tenant is bounded by disk until you set a limit. Each limit is a
-PostgreSQL-style setting that you can set for the whole cluster, a
-database, a role, a session or one transaction.
-[Setting your own limits](#setting-your-own-limits) lists them. The
-rest of this page covers the bounds the engine applies to protect its
-own memory, file descriptors and wire formats.
+Operator-configured resource limits are disabled by default, leaving
+statements, transactions, roles, and tenants bounded only by available disk
+unless configured explicitly. Each limit is exposed as a PostgreSQL-style
+setting scoped to the cluster, a database, a role, a session, or a single
+transaction (see [Setting your own limits](#setting-your-own-limits)). The
+sections that follow document the built-in bounds the engine enforces to
+protect memory, file descriptors, and wire framing.
 
 ## Setting your own limits
 
 ### Where to set a limit
 
-The narrowest scope that has a value wins, as in PostgreSQL:
+As in PostgreSQL, the narrowest scope that defines a value takes precedence:
 
 | Scope | Statement | Who can run it | Persisted |
 | --- | --- | --- | --- |
@@ -27,29 +27,28 @@ The narrowest scope that has a value wins, as in PostgreSQL:
 | Session | `SET name = value` | the session's role | session |
 | Transaction | `SET LOCAL name = value` | the session's role | until `COMMIT` or `ROLLBACK` |
 
-Order from lowest to highest: cluster, every role, database, role,
-role in a database, startup packet, session. A server flag such as
-`vibedb-shard serve-node -pg-statement-timeout` overrides `ALTER SYSTEM`. `RESET name` returns
-to the catalog value for the session's database and role, not to the
-built-in default. `ALTER ... RESET name` and `ALTER ... RESET ALL`
-remove catalog values, and `DROP ROLE` removes that role's values.
+From lowest to highest precedence, the order is cluster, every role,
+database, role, role in a database, startup packet, and session. Server
+flags such as `vibedb-shard serve-node -pg-statement-timeout` override
+`ALTER SYSTEM`. `RESET name` restores the catalog setting for the session's
+database and role rather than the built-in default; `ALTER ... RESET name`
+and `ALTER ... RESET ALL` delete stored catalog values, and `DROP ROLE`
+removes that role's settings.
 
-Catalog values are read once, when a session starts. A change applies
-to sessions that start afterwards. On a cluster the values sit in the
-replicated role catalog, so every gateway and every restarted gateway
-uses the same values. On an
-embedded file catalog they are stored in the catalog file. A memory
-session refuses `ALTER ... SET` with `0A000`. An embedded catalog has
-no database name, so `ALTER DATABASE ... SET` returns `42704` there.
+Catalog settings are resolved once when a session starts, so changes apply
+only to subsequent sessions. On a cluster they reside in the replicated role
+catalog—ensuring every gateway and restarted gateway sees the same values—and
+on an embedded file catalog they are persisted in the catalog file. A memory
+session rejects `ALTER ... SET` with `0A000`, and an embedded catalog
+returns `42704` for `ALTER DATABASE ... SET` because it has no database name.
 
-The timeouts and `work_mem` are user settings, as in PostgreSQL. The
-`vibedb.max_transaction_write_*`, rate and `temp_file_limit` limits are superuser settings: a
-non-superuser cannot raise or clear its own limit with `SET` or
-`ALTER ROLE`; both return `42501`.
-`SHOW name`, `current_setting('name')`, `pg_settings` (with `source`
-and `context`) and `pg_db_role_setting` show the effective and stored
-values. `pg_db_role_setting` reports database and role names, not
-OIDs.
+Timeouts and `work_mem` are user settings, as in PostgreSQL. By contrast,
+the `vibedb.max_transaction_write_*`, rate, and `temp_file_limit` settings
+require superuser privileges, so a non-superuser attempting to raise or clear
+them via `SET` or `ALTER ROLE` receives `42501`. Query `SHOW name`,
+`current_setting('name')`, `pg_settings` (with `source` and `context`), and
+`pg_db_role_setting` to inspect effective and stored values; note that
+`pg_db_role_setting` reports database and role names rather than OIDs.
 
 ### Limits you can set
 
@@ -70,46 +69,46 @@ OIDs.
 | `CONNECTION LIMIT` (`CREATE ROLE` / `ALTER ROLE`) | Concurrent sessions of a non-superuser role on one gateway | `-1` (unlimited) | `53300` | cluster `pgwire` |
 | `work_mem` | Logical storage for intermediate results of one statement | shown as `64MB`, which bounds nothing until it is set | `54000` | `pgwire` |
 
-Timeout units follow PostgreSQL: a bare number is milliseconds, and
-`'5s'`, `'2min'` or `'1h'` work too. Byte settings accept `kB`, `MB`,
-`GB` and `TB`. A write limit counts a key once, however often the
-transaction rewrites it, and applies to explicit and autocommit
-transactions. `SET LOCAL` inside an open transaction applies to its
-later writes. The error names the setting and the limit, for example
-`transaction write key count exceeds vibedb.max_transaction_write_keys (1000)`.
+Timeout values follow PostgreSQL unit syntax: a bare number denotes
+milliseconds, and strings such as `'5s'`, `'2min'`, or `'1h'` are accepted.
+Byte limits accept `kB`, `MB`, `GB`, and `TB`. Write limits count each
+distinct key once regardless of how many times a transaction rewrites it,
+covering both explicit and autocommit transactions; `SET LOCAL` inside an
+open transaction applies to its remaining writes. Failures name both the
+setting and its threshold (for example,
+`transaction write key count exceeds vibedb.max_transaction_write_keys (1000)`).
 
-A rate is a token bucket that holds one second's worth: a role set
-to 100 statements per second can start 100 at once, then one every
-10 ms. Every session of the role on a gateway draws on the same bucket.
-A statement over the rate is refused before it runs; nothing waits, so
-the client chooses how to back off, and the refusal holds until the
-bucket refills. Bytes are counted when they cross the connection and
-charged at the session's next statement, so one large result can put the
-role over its byte rate for the statements that follow. The rates are
-superuser settings, normally set with `ALTER ROLE ... SET`, and like
-`CONNECTION LIMIT` they never throttle a superuser, so a cluster-wide
-rate cannot lock out the role that would lift it. Without roles the
-single user is a superuser, so rates apply only to non-superuser roles.
-Rates and connection limits are counted on each gateway, not across
-the cluster.
+Rate limits use a token bucket sized for one second of capacity: a role
+limited to 100 statements per second can issue 100 immediately and then one
+every 10 ms. All sessions belonging to the role on a single gateway share
+the bucket. Statements exceeding the rate are rejected immediately rather
+than queued, leaving backoff policy to the client until the bucket refills.
+Byte rates count bytes as they cross the wire and charge them on the
+session's next statement, so a single large result can exhaust the role's
+allowance for subsequent statements. Like `CONNECTION LIMIT`, rate limits
+are superuser settings (typically applied with `ALTER ROLE ... SET`) that
+never throttle superusers, preventing a cluster-wide limit from locking out
+administrators; when roles are disabled, the sole user is a superuser, so
+rate limits apply only to non-superuser roles. Both rate limits and
+connection limits are tracked per gateway rather than cluster-wide.
 
-`temp_file_limit` counts the sorted runs that `ORDER BY` and `GROUP BY`
-spill when they read durable pages, including the old and new runs that
-coexist during a merge. Rows still in memory are sorted and grouped in
-memory, under `work_mem`, without temporary files. On the cluster, both
-settings also travel with each
+`temp_file_limit` counts sorted runs spilled by `ORDER BY` and `GROUP BY`
+when scanning durable pages, including both input and output runs that
+coexist during a merge. Rows held in memory are sorted and grouped under
+`work_mem` without creating temporary files. On a cluster, both settings
+propagate with each
 [shard cursor](../design/query-execution.md#shard-cursors), so a shard's
-paged sort or grouping spills under the session's `work_mem` and fails
-with `53400` past its `temp_file_limit`. It does not yet count the other spill files listed under
-[Work that can spill](#work-that-can-spill) or a cluster transaction's
-workspace scratch.
+paged sort or grouping spills under the session's `work_mem` and fails with
+`53400` if it exceeds `temp_file_limit`. Other spill files listed under
+[Work that can spill](#work-that-can-spill) and cluster transaction
+workspace scratch files are not yet counted against `temp_file_limit`.
 
-An unset limit costs nothing at run time. Catalog values are resolved
-once per session, never per statement. Each write limit is one
-comparison against zero on the write path, and an unset rate is one
-nil check per statement, with no allocation and no shared counter. A
-set rate costs one clock read and one atomic compare-and-swap per
-statement; there is no background refill.
+Unset limits add negligible runtime overhead. Because catalog settings are
+resolved once at session start, an unset write limit is a single comparison
+against zero on the write path, and an unset rate limit is a single nil
+check per statement with no allocation or shared counter. An active rate
+limit performs one clock read and one atomic compare-and-swap per statement,
+with no background refill goroutine.
 
 ```sql
 -- Every session of role reporting stops a statement after 30 s.
@@ -126,9 +125,9 @@ SET LOCAL vibedb.max_transaction_write_bytes = 0;
 
 ## Engine bounds
 
-Start with the component that refused the request. A row can fit the
-query workspace and still exceed the client frame size. Sizes below
-use binary units (1 MiB = 1,048,576 bytes).
+Identify the component that rejected the request before adjusting limits: a
+row can fit within the query workspace yet exceed the client frame size.
+All sizes below use binary units (1 MiB = 1,048,576 bytes).
 
 | Symptom | Check first |
 | --- | --- |
@@ -139,49 +138,49 @@ use binary units (1 MiB = 1,048,576 bytes).
 | A replicated request cannot acquire a pin | [RF3 admission](#shard-services-and-rf3) |
 | A transaction is refused as too large | [Transaction size](#transaction-size) |
 
-A **hard limit** rejects larger inputs. A **default** can depend on the
-chosen profile. A **spill threshold** moves work to temporary storage.
-A **retention limit** caps idle reuse. Exceeding it can allocate memory
-on the next call.
+In the tables that follow, a **hard limit** rejects larger inputs outright,
+a **default** may vary by profile, a **spill threshold** moves intermediate
+state to temporary storage, and a **retention limit** caps idle buffer reuse
+(so exceeding it may cause subsequent calls to allocate).
 
 ## Process memory and file descriptors
 
 These startup checks apply to `vibedb-gateway serve`,
-`vibedb-shard serve-node` and `vibedb-shard serve-rf3`. An embedded
-library session has no node memory plan.
+`vibedb-shard serve-node`, and `vibedb-shard serve-rf3`. Embedded library
+sessions do not use a node memory plan.
 
 ### Before starting the process
 
-- Set `ulimit -n` to at least the sum of listener connection caps plus
-  1,024. Startup reports the required value. Allow extra descriptors
-  for outbound pools that exceed the reserve.
-- Omit `-max-memory-bytes` to use 90% of a finite cgroup memory limit.
-  Without one, admission by memory is off. Passing `0` directly to
-  the server disables the watermark and plan. The
-  [development launcher](cli.md#cluster-dev) handles zero differently.
-- The process reads the lowest finite `memory.max` (v2) or
-  `memory.limit_in_bytes` (v1) once, from its cgroup to the mount root.
-  The node plan caps its bound at 90% of that limit even with a larger
-  explicit watermark.
-- On the gateway, set `-min-free-disk-bytes` to reserve disk headroom.
-  It defaults to zero, which disables the check.
-- On `serve-node` and `serve-rf3`, the disk guard is on by default.
-  From 85% used (`-disk-soft-pressure-pct`) it refuses bulk and backup
-  writes. Below 256 MiB free (`-disk-min-free-bytes`) or from 92% used
-  (`-disk-hard-reserve-pct`) it also refuses user writes.
-  `-min-free-disk-bytes` is a legacy alias for the byte floor.
-  At the hard reserve, DDL that adds or rewrites data is refused with
-  `53100` before any work starts: `CREATE TABLE`, `CREATE INDEX` and
-  `ALTER TABLE` (`ADD COLUMN`, `ALTER COLUMN ... TYPE`,
-  `ADD CONSTRAINT`). Metadata-only `ALTER TABLE`, such as `RENAME`, is
-  refused too: it frees nothing, and each schema change still writes a
-  new copy of the table on every replica. DDL that frees space is always
-  admitted, so you can recover: `DROP TABLE`, `DROP INDEX`, `TRUNCATE`,
-  and `ALTER TABLE` that only drops columns or constraints. Cancelling or
-  finishing a schema job that started before the disk filled is also
-  admitted. `cluster dev` passes `--node-disk-soft-pressure-pct`,
-  `--node-disk-hard-reserve-pct` and `--node-disk-min-free-bytes` to
-  every node.
+- Raise `ulimit -n` to at least the sum of configured listener connection
+  caps plus 1,024; startup reports the required minimum, and extra
+  descriptors should be budgeted for outbound pools exceeding that reserve.
+- Omit `-max-memory-bytes` to default to 90% of a finite cgroup memory
+  limit (without one, memory admission is disabled). Passing `0` directly to
+  the server disables both the watermark and the plan, whereas the
+  [development launcher](cli.md#cluster-dev) treats `0` the same as
+  omitting the flag.
+- At startup, the process reads the lowest finite `memory.max` (cgroup v2)
+  or `memory.limit_in_bytes` (cgroup v1) walking up to the mount root, and
+  caps the node plan at 90% of that value even when a larger watermark is
+  passed explicitly.
+- On the gateway, `-min-free-disk-bytes` reserves disk headroom and defaults
+  to `0` (disabled).
+- On `serve-node` and `serve-rf3`, the disk guard is enabled by default:
+  starting at 85% used (`-disk-soft-pressure-pct`) it rejects bulk and
+  backup writes, and below 256 MiB free (`-disk-min-free-bytes`, legacy
+  alias `-min-free-disk-bytes`) or starting at 92% used
+  (`-disk-hard-reserve-pct`) it also rejects user writes. At the hard
+  reserve, DDL that adds or rewrites data—`CREATE TABLE`, `CREATE INDEX`,
+  and `ALTER TABLE` (`ADD COLUMN`, `ALTER COLUMN ... TYPE`,
+  `ADD CONSTRAINT`)—is refused with `53100` before any work begins.
+  Metadata-only `ALTER TABLE` statements such as `RENAME` are refused as
+  well, because each schema change writes a new copy of the table on every
+  replica while freeing no space. Space-reclaiming DDL remains admitted so
+  operators can recover (`DROP TABLE`, `DROP INDEX`, `TRUNCATE`, and
+  `ALTER TABLE` dropping only columns or constraints), as do cancelling or
+  finishing schema jobs that began before the disk filled. `cluster dev`
+  forwards `--node-disk-soft-pressure-pct`, `--node-disk-hard-reserve-pct`,
+  and `--node-disk-min-free-bytes` to every node.
 
 ### When the server refuses work
 
@@ -190,27 +189,25 @@ library session has no node memory plan.
 | Memory pressure | `53200` | `out_of_memory` |
 | Insufficient disk space | `53100` | `disk_full` |
 
-Retry once the node recovers. The gateway returns the refusal directly.
-It keeps the leader route and does not retry on a different replica.
-These checks run before new gateway SQL requests and RF3 native data
-reads and writes, including calls dispatched in process. Replication,
-snapshots, control, topology and transaction recovery can still proceed.
+Retry only after the node recovers. The gateway returns the refusal directly
+without switching replicas or retrying on another node. These guards run
+ahead of new gateway SQL requests and RF3 native data reads and writes
+(including in-process calls), while replication, snapshots, control,
+topology, and transaction recovery remain permitted.
 
-On a development cluster at the disk hard reserve, an autocommit `INSERT`
-over the PostgreSQL endpoint returns `53100` with `gateway: SQL request
-was not admitted by this invocation`, followed by `gateway: replicated
-shard refused the request: vibedb: resource watermark exceeded: disk
-free-space floor breached`. An `UPDATE` refused at the percentage
-reserve carried `vibedb: disk hard reserve headroom reached; rejecting
-user write to preserve emergency space for WAL, compaction, and deletes`
-instead.
+On a development cluster hitting the disk hard reserve, an autocommit
+`INSERT` over PostgreSQL returns `53100` with
+`gateway: SQL request was not admitted by this invocation` followed by
+`gateway: replicated shard refused the request: vibedb: resource watermark exceeded: disk free-space floor breached`.
+An `UPDATE` refused at the percentage reserve instead reports
+`vibedb: disk hard reserve headroom reached; rejecting user write to preserve emergency space for WAL, compaction, and deletes`.
+Inside `BEGIN`, the same `INSERT` initially returns `INSERT 0 1` and then
+`COMMIT` fails with `53100` carrying that disk message, leaving nothing
+written.
 
-Inside `BEGIN`, the same `INSERT` reports `INSERT 0 1`, and `COMMIT`
-returns `53100` with the same disk message. Nothing was written.
-
-The memory sample refreshes at most once per 250 ms. Linux uses
-`RssAnon`. If unavailable, the process estimates an upper bound from
-Go memory still held by the runtime plus mapped off-heap arenas.
+Memory usage is sampled at most once every 250 ms, reading `RssAnon` on
+Linux; if unavailable, the process computes an upper bound from Go runtime
+retained memory plus mapped off-heap arenas.
 
 ### Where memory goes
 
@@ -222,50 +219,51 @@ Go memory still held by the runtime plus mapped off-heap arenas.
 | 10% | Connections | Enforced. Each PostgreSQL session reserves 256 KiB at startup, then its retained statement and portal bytes. A full share refuses the session with `53200`. |
 | 10% | Headroom | Never charged |
 
-Unless you set `GOMEMLIMIT`, the runtime soft limit is the plan bound
-minus the page cache share. With the watermark disabled and a finite
-cgroup limit, the runtime uses 80% of that limit.
+Unless `GOMEMLIMIT` is set explicitly, the Go runtime soft memory limit
+defaults to the plan bound minus the page-cache share (or 80% of a finite
+cgroup limit when the watermark is disabled).
 
-**SQL reads.** Gateway PostgreSQL queries, including `RETURNING` and
-cross-shard sources, and shard SQL reads reserve in 32 KiB increments
-for results, heap work, aggregates and join pairs. The reservation
-precedes allocation except for join-pair addresses charged on commit.
-A failed reservation returns `53200` without retrying on a larger tier.
-Check concurrency as well as individual statement budgets. The shard
-working and result tiers are 8 and 4 MiB, and the interactive coordinator
-allows 16 MiB. A resumable shard read that outgrows its tier continues
-as a [shard cursor](../design/query-execution.md#shard-cursors), which
-spills past the working tier instead of failing.
+**SQL reads.** Gateway PostgreSQL queries (including `RETURNING` and
+cross-shard sources) and shard SQL reads reserve memory in 32 KiB increments
+for results, heap work, aggregates, and join pairs. Reservations occur prior
+to allocation, except for join-pair addresses charged on commit, and a
+failed reservation returns `53200` without retrying on a larger tier. Account
+for concurrency as well as per-statement budgets: shard working and result
+tiers are 8 MiB and 4 MiB, and the interactive coordinator allows 16 MiB.
+A resumable shard read that outgrows its tier transitions to a
+[shard cursor](../design/query-execution.md#shard-cursors), spilling past
+the working tier rather than failing.
 
-**Cancellation under pressure.** When a sample exceeds the bound, the
-node cancels statements charged at least 1 MiB, largest first, with
-`53200`. It aims for the smaller of half the initial query charge and
-half the query share. If no eligible statement was running at the
-start, the target is zero. Newly admitted large statements can also
-be cancelled until a sample falls below 15/16 of the bound.
+**Cancellation under pressure.** When a memory sample exceeds the bound, the
+node cancels statements holding at least 1 MiB—largest first—with `53200`,
+aiming to free the smaller of half the initial query charge and half the
+query share (or zero if no eligible statement was running when pressure
+started). Newly admitted large statements may also be cancelled until a
+sample drops below 15/16 of the bound.
 
-**Page cache.** A table keeps its opening grant until close. The node
-reduces the preferred grant (normally 64 MiB) only if it can preserve
-transaction page and byte bounds, overlay windows and buffer counts.
-RF3 system and capture tables can shrink to about 17 MiB. Default SQL
-tables with primary overlays need the full 64 MiB. The node always
-grants the minimum. Earlier grants stay in place.
+**Page cache.** Each table holds its opening grant until closed. The node
+reduces the preferred grant (normally 64 MiB) only when it can still satisfy
+transaction page and byte bounds, overlay windows, and buffer counts: RF3
+system and capture tables can shrink to roughly 17 MiB, whereas default SQL
+tables with primary overlays require the full 64 MiB. The minimum grant is
+always honored and existing grants remain untouched.
 
-Check `vibedb_memory_page_cache_grants_over_share_bytes` and the log
-for the bound required to cover the grants. Mapped pages become
-resident on use. A grant measures capacity and can exceed actual RSS.
+Monitor `vibedb_memory_page_cache_grants_over_share_bytes` and startup logs
+for the bound required to cover all active grants. Because mapped pages
+become resident only on access, a grant reflects capacity rather than
+current RSS.
 
-**Outside these reservations.** Allow for runtime overhead, stacks,
-Raft and session buffers, executor batches, fixed workers, pooled
-scratch, results waiting to send, buffered shard replies, SQL writes
-(including INSERT SELECT staging), full-text builds, commit and
-retirement buffers and snapshot transfers. The OS can still kill the
-process or refuse a file open with `EMFILE`.
+**Outside these reservations.** Budget extra memory for runtime overhead,
+goroutine stacks, Raft and session buffers, executor batches, fixed workers,
+pooled scratch space, outbound results, buffered shard replies, SQL writes
+(including `INSERT SELECT` staging), full-text index builds, commit and
+retirement buffers, and snapshot transfers. The kernel can still OOM-kill the
+process or fail file opens with `EMFILE`.
 
 ## Storage and full-text search
 
-Check both table count and catalog size when adding tables. A database
-can exhaust catalog space before reaching its descriptor allowance.
+Monitor both table count and catalog size when adding tables, since a
+database can exhaust catalog space before hitting its file-descriptor limit.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |
@@ -280,11 +278,11 @@ can exhaust catalog space before reaching its descriptor allowance.
 
 ### Work that can spill
 
-Allow temporary space for both sides of a merge. A small batch budget
-can produce many runs even if the final result contains few rows.
+Size temporary storage for both sides of a merge: a small batch budget can
+generate many runs even when the final result contains only a few rows.
 
 | Resource | Value | Kind |
-| --- | ---: | --- |
+| --- | --- | --- |
 | [Procedure cursor snapshots](procedures.md#returning-multiple-result-sets) | 1 MiB shared logical storage before spilling a projection to temporary files | spill threshold |
 | [Local cursor join replay](procedures.md#cursors-records-and-output-parameters) | 256 KiB per durable input, plus page scratch | spill threshold |
 | [Distributed join replay](sql.md#distributed-result-streaming) | 256 KiB per replayed input before spilling, plus page scratch | spill threshold |
@@ -318,13 +316,13 @@ can produce many runs even if the final result contains few rows.
 ### Transaction size
 
 | Where the transaction runs | Bound | Kind |
-| --- | ---: | --- |
+| --- | --- | --- |
 | File catalog or memory session | No row or table count limit per statement or transaction. On a file catalog on Unix, a table's pending rows move to a spill file beside the catalog past about 64 MiB. Elsewhere they stay in memory, up to 1 GiB per table. Some commits keep a smaller single-step bound. [Large transactions](../transactions.md#large-transactions) lists them. | hard |
 | RF3 cluster | No per-table or per-shard row limit: a Raft group's writes larger than one replicated command commit as [paged targets](../design/paged-transaction-targets.md). An interactive transaction has no key or byte limit unless you [set one](#limits-you-can-set): the gateway keeps 32,768 entries per workspace structure, and 16 MiB of keys and values on the heap and spills the rest to unlinked scratch files; a participant caches 65,536 key states per group and evicts older ones. One key or value is at most 4 GiB. Scratch files sit beside the gateway's session journal (the temporary directory without one) and grow with every byte written, overwrites included; a full disk fails the statement with `53100`. Each 256-mutation page is one consensus round, so commit time grows with size. An `UPDATE` or `DELETE` inside the transaction reads 1,024 candidate keys per page and holds only the current page; with a join, a subquery, `ORDER BY` or `LIMIT`, and for `SELECT ... FOR UPDATE` and `MERGE`, the tables read are loaded into memory ([statement scans](../design/distributed-transactions.md#statement-scans-and-the-write-fence)). Only inactivity expires a transaction (the coordinator's idle timeout, five minutes by default, counting only time with no statement, call or commit in flight; no background task enforces it, and the first operation that meets an expired transaction aborts it); there is no total-lifetime limit. | hard |
 | Savepoints per transaction | 64 | hard |
 
-[Large transactions](../transactions.md#large-transactions) also
-explains how a file-backed commit larger than one batch stays atomic.
+[Large transactions](../transactions.md#large-transactions) explains how
+file-backed commits spanning multiple batches preserve atomicity.
 
 ### PostgreSQL connections and messages
 
@@ -347,9 +345,9 @@ explains how a file-backed commit larger than one batch stays atomic.
 | Native RF3 reads: concurrency / bytes / scatter | 256 (max 65,536) / 256 MiB (max 64 GiB) / 16 (max 1,024) | default / hard |
 | Native RF3 point and batch read charge | 64 B while the read is in flight (plus the batch's pressure points), then the response's actual length until it is released; a response that does not fit is refused as read admission (retryable) | invariant |
 
-A gateway enforces both per-shard and combined limits. For example,
-two interactive sources of 30,000 rows each fit separately but exceed
-the combined 50,000-row allowance if all rows are returned.
+Gateways enforce both per-shard and aggregate limits: two interactive
+sources returning 30,000 rows each fit individually, yet exceed the
+combined 50,000-row ceiling if both are materialized together.
 
 | Operation class | Scatter | Concurrency | Aggregate rows / bytes | Per-shard rows / bytes | Whole / shard deadline |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -391,35 +389,38 @@ the combined 50,000-row allowance if all rows are returned.
 
 ### If a request cannot acquire a pin
 
-Separate ledger capacity, session capacity and execution pins. They
-fail at different stages of an [exactly-once write](../design/exactly-once-writes.md).
+Ledger capacity, session capacity, and execution pins are tracked separately
+and fail at distinct stages of an
+[exactly-once write](../design/exactly-once-writes.md):
 
-1. **Create.** The ledger must reserve enough bytes for the request.
-   An insufficient reservation returns a ledger-capacity refusal.
-2. **Open.** At the session cap the group refuses new sessions before
-   Raft, unless the leader estimates the next stamp can reclaim an expired
-   session. Only an accepted Open reclaims sessions at apply. The gateway
-   reopens its pin session on renewal or recovery.
-3. **Acquire.** A full pin table causes an admission refusal before
-   Raft. With a deadline, the caller retries until space frees or the
-   deadline expires. Expiry returns an unresolved outcome with the
-   refusal as its cause. Recovery and calls without deadlines return
-   after one refusal. The request remains Sealed for a later attempt.
+1. **Create.** The ledger must reserve sufficient bytes for the request;
+   otherwise creation fails with a ledger-capacity refusal.
+2. **Open.** At the session cap, the group rejects new sessions before Raft
+   unless the leader estimates that the next stamp can reclaim an expired
+   session (actual reclamation occurs only when an accepted `Open` applies).
+   The gateway reopens its pin session during renewal or recovery.
+3. **Acquire.** A full pin table produces an admission refusal before Raft.
+   If the caller has a deadline, it retries until capacity frees or the
+   deadline expires (returning an unresolved outcome carrying the refusal as
+   its cause); recovery paths and calls without deadlines return after a
+   single refusal, leaving the request `Sealed` for a later attempt.
 
-A held pin protects its session until release or takeover. A session
-holding a pin receives an index conflict if it commands another pin
-without being its holder. An identity stays bound to its class until
-release or reclamation. Released identities consume no extra slots.
+A held pin protects its session until release or takeover. Commanding a
+second pin from a session that already holds one returns an index conflict.
+Each identity remains bound to its class until release or reclamation, and
+released identities consume no extra slots.
 
-One accepted Open reclaims up to two expired sessions. The minimum
-hidden-table profile determines how many fit after reserving the Open's
-own rows and retry window, including space for at least one full-ring
-session. A larger local limit never changes that calculation.
+Each accepted `Open` reclaims up to two expired sessions. The number of
+reclaimable sessions is derived from the minimum hidden-table profile after
+reserving the `Open`'s own rows and retry window (including room for at
+least one full-ring session); raising a local limit does not alter that
+calculation.
 
 ## Durable storage
 
-Use the [on-disk format](../format.md) to identify the relevant file.
-The decision log and per-group Raft WAL have different limits.
+Refer to the [on-disk format](../format.md) to identify each storage file.
+Note that the decision log and the per-group Raft WAL enforce distinct
+limits.
 
 | Resource | Value | Kind |
 | --- | ---: | --- |

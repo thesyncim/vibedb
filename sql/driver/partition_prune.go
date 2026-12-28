@@ -436,9 +436,9 @@ func collectPartitionConjuncts(expr *sqlast.Expr, srcIdx int, keyPtr, keyType st
 	}
 }
 
-// prunePartitions selects only the child partitions that can overlap rng in
+// prune selects only the child partitions that can overlap rng in
 // O(log P + K) time. Returns matched child names, pruned count, and total count.
-func prunePartitions(p *tablePartitionMeta, rng partitionRange) (matched []string, pruned int, total int) {
+func (p *tablePartitionMeta) prune(rng partitionRange) (matched []string, pruned int, total int) {
 	if p == nil {
 		return nil, 0, 0
 	}

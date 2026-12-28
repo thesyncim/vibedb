@@ -372,7 +372,7 @@ func TestReplicatedSchemaDDLShadowRenameColumnEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	docsMeta := targetCat.Tables["docs"]
+	docsMeta := targetCat.Tables.get("docs")
 	foundPoints := false
 	for _, f := range docsMeta.Schema.Fields {
 		if f.Path == "/score" {
@@ -521,11 +521,11 @@ func TestReplicatedSchemaDDLTargetRenameConstraintAndDrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cat4.Tables["docs"].ForeignKeys) != 0 {
-		t.Fatalf("ForeignKeys after DROP fk_parent = %+v, want empty", cat4.Tables["docs"].ForeignKeys)
+	if len(cat4.Tables.get("docs").ForeignKeys) != 0 {
+		t.Fatalf("ForeignKeys after DROP fk_parent = %+v, want empty", cat4.Tables.get("docs").ForeignKeys)
 	}
-	if !slices.Equal(cat4.Tables["docs"].CheckNames, []string{"chk_inline"}) {
-		t.Fatalf("CheckNames = %q, want [chk_inline]", cat4.Tables["docs"].CheckNames)
+	if !slices.Equal(cat4.Tables.get("docs").CheckNames, []string{"chk_inline"}) {
+		t.Fatalf("CheckNames = %q, want [chk_inline]", cat4.Tables.get("docs").CheckNames)
 	}
 	_ = id3
 	_ = errors.Join(claim.Close(), db.Close())

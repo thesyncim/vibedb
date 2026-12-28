@@ -244,7 +244,7 @@ func BenchmarkComplexRouter(b *testing.B) {
 			return fmt.Errorf("expected complex router hit: ok=%v err=%v", ok, err)
 		}
 		_ = r.Close()
-		cache := getComplexDBCache(dc.db)
+		cache := dc.db.complexCache()
 		idx := cache.snap.Load()
 		plan := s.complexPlan
 		dest := make([]sqldriver.Value, 1)
@@ -252,15 +252,15 @@ func BenchmarkComplexRouter(b *testing.B) {
 		b.Run("ExecWarm", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				rr := execComplexRouterOnIndex(cache, idx, plan, nil)
+				rr := cache.execOnIndex(idx, plan, nil)
 				for rr.Next(dest) != io.EOF {
 				}
 				_ = rr.Close()
 			}
 		})
 
-		pt := dc.db.tables[plan.parentTable]
-		mt := dc.db.tables[plan.memberTable]
+		pt := dc.db.tables.get(plan.parentTable)
+		mt := dc.db.tables.get(plan.memberTable)
 		pSnap, err := pt.collection.Snapshot()
 		if err != nil {
 			return err

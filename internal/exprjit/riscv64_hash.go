@@ -8,7 +8,7 @@ func (a *rvAsm) bltu(rs1, rs2 uint32) int {
 	return pos
 }
 
-func emitRVSplitMix64(a *rvAsm, dst, src, tmpA, tmpB uint32) {
+func (a *rvAsm) emitSplitMix64(dst, src, tmpA, tmpB uint32) {
 	a.srli(tmpA, src, 30)
 	a.xor(dst, src, tmpA)
 	a.loadImm64(tmpB, splitMix64C1)
@@ -24,7 +24,7 @@ func emitRVSplitMix64(a *rvAsm, dst, src, tmpA, tmpB uint32) {
 // EmitRISCV64Hash compiles a verified SinkHashGroupSum program into RV64IM
 // machine code with a bounded linear-probing loop (step < hashCap), verified
 // by VerifyRISCV64HashCode. Caller-saved registers only; never touches X27/g.
-func EmitRISCV64Hash(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) EmitRISCV64Hash() ([]uint32, []byte, error) {
 	if vp == nil || vp.Program.Sink != SinkHashGroupSum {
 		return nil, nil, ErrInvalidIR
 	}
@@ -166,7 +166,7 @@ func EmitRISCV64Hash(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			setNullBit(i, rvT0)
 		case OpHashMix64:
 			loadNode(rvT0, int(n.A))
-			emitRVSplitMix64(&a, rvT0, rvT0, rvT1, rvT2)
+			a.emitSplitMix64(rvT0, rvT0, rvT1, rvT2)
 			storeNode(i, rvT0)
 			getNull(rvT0, int(n.A))
 			setNullBit(i, rvT0)
@@ -401,7 +401,7 @@ func EmitRISCV64Hash(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.ld(rvT2, rvA6, 0)
 	loadNode(rvT3, p.ValueNode)
 	a.addi(rvT4, rvA7, -1)
-	emitRVSplitMix64(&a, rvT1, rvT2, rvT5, rvT6)
+	a.emitSplitMix64(rvT1, rvT2, rvT5, rvT6)
 	a.and(rvT1, rvT1, rvT4)
 	a.addi(rvT0, rvZero, 0)
 
@@ -482,17 +482,7 @@ func EmitRISCV64Hash(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	}
 	a.emit(rvRET)
 
-	if err := VerifyRISCV64HashCode(a.w); err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", err, len(a.w))
-	}
-	raw := make([]byte, len(a.w)*4)
-	for i, w := range a.w {
-		raw[i*4] = byte(w)
-		raw[i*4+1] = byte(w >> 8)
-		raw[i*4+2] = byte(w >> 16)
-		raw[i*4+3] = byte(w >> 24)
-	}
-	return a.w, raw, nil
+	return finalizeWords(a.w, VerifyRISCV64HashCode, "rv64-hash")
 }
 
 // VerifyRISCV64HashCode validates an emitted RV64IM SinkHashGroupSum stream.

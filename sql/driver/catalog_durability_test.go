@@ -35,8 +35,8 @@ func TestCatalogFenceFailureKeepsPublishedDefinition(t *testing.T) {
 		t.Fatalf("CREATE TABLE fence failure = %v, want unknown outcome", err)
 	}
 	database.mu.RLock()
-	_, tableRetained := database.tables["docs"]
-	_, catalogRetained := database.catalog.Tables["docs"]
+	_, tableRetained := database.tables.find("docs")
+	_, catalogRetained := database.catalog.Tables.find("docs")
 	database.mu.RUnlock()
 	if !tableRetained || !catalogRetained {
 		t.Fatal("published catalog definition was rolled back in memory")
@@ -54,7 +54,7 @@ func TestCatalogFenceFailureKeepsPublishedDefinition(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.close()
-	if _, exists := reopened.tables["docs"]; !exists {
+	if _, exists := reopened.tables.find("docs"); !exists {
 		t.Fatal("renamed catalog did not contain the retained table")
 	}
 }
@@ -131,10 +131,10 @@ func TestUnpublishedDropRollbackPreservesUnrelatedRetirement(t *testing.T) {
 	active := &table{meta: meta}
 	database := &database{
 		path: filepath.Join(t.TempDir(), "missing", "catalog.vdb"),
-		catalog: catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{
+		catalog: catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{
 			"docs": meta,
-		}},
-		tables:  map[string]*table{"docs": active},
+		})},
+		tables:  testNameTable(map[string]*table{"docs": active}),
 		retired: []retiredTable{{name: "unrelated"}},
 	}
 	drop, err := query.PrepareDML(`DROP TABLE docs`)
@@ -146,7 +146,7 @@ func TestUnpublishedDropRollbackPreservesUnrelatedRetirement(t *testing.T) {
 	if _, err := database.dropTableLockedContext(context.Background(), drop); err == nil {
 		t.Fatal("DROP unexpectedly published through a missing catalog directory")
 	}
-	if database.tables["docs"] != active || database.catalog.Tables["docs"] != meta {
+	if database.tables.get("docs") != active || database.catalog.Tables.get("docs") != meta {
 		t.Fatal("unpublished DROP did not restore the active table")
 	}
 	if len(database.retired) != 1 || database.retired[0].name != "unrelated" {
@@ -187,7 +187,7 @@ func TestIndexFenceFailureKeepsPublishedDefinition(t *testing.T) {
 		!errors.Is(err, fenceFailure) {
 		t.Fatalf("CREATE INDEX fence failure = %v, want unknown outcome", err)
 	}
-	if got := len(database.tables["docs"].meta.Indexes); got != 1 {
+	if got := len(database.tables.get("docs").meta.Indexes); got != 1 {
 		t.Fatalf("published index count = %d, want 1", got)
 	}
 
@@ -200,9 +200,9 @@ func TestIndexFenceFailureKeepsPublishedDefinition(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.close()
-	if got := len(reopened.tables["docs"].meta.Indexes); got != 1 ||
-		reopened.tables["docs"].meta.Indexes[0].Name != "by_kind" {
-		t.Fatalf("reopened indexes = %+v, want by_kind", reopened.tables["docs"].meta.Indexes)
+	if got := len(reopened.tables.get("docs").meta.Indexes); got != 1 ||
+		reopened.tables.get("docs").meta.Indexes[0].Name != "by_kind" {
+		t.Fatalf("reopened indexes = %+v, want by_kind", reopened.tables.get("docs").meta.Indexes)
 	}
 }
 
@@ -287,7 +287,7 @@ func TestTableFileFenceFailureCleansUnpublishedFirstWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.close()
-	snapshot, err := reopened.tables["docs"].collection.Snapshot()
+	snapshot, err := reopened.tables.get("docs").collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestReopenRefusesToAdoptTableBeforeRecoveryFence(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.close()
-	raw, found, err := reopened.tables["docs"].collection.AppendRaw(nil, []byte(key))
+	raw, found, err := reopened.tables.get("docs").collection.AppendRaw(nil, []byte(key))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,7 +492,7 @@ func TestFailedFirstWriteCleansTemporaryTableFile(t *testing.T) {
 			err,
 		)
 	}
-	if database.tables["docs"].collection != nil {
+	if database.tables.get("docs").collection != nil {
 		t.Fatal("failed first write installed a table")
 	}
 	if _, statErr := os.Stat(database.tablePath("docs")); !os.IsNotExist(statErr) {
@@ -537,7 +537,7 @@ func TestReopenRejectsMissingMaterializedTableFile(t *testing.T) {
 		key: key, document: []byte(`{"id":"a"}`),
 	}})
 	tablePath := database.tablePath("docs")
-	materialized := database.tables["docs"].meta.Materialized
+	materialized := database.tables.get("docs").meta.Materialized
 	database.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -613,7 +613,7 @@ func TestCatalogSymlinkUsesCanonicalLockAndTableDirectory(t *testing.T) {
 			canonicalRealPath, canonicalRealPath+".tables",
 		)
 	}
-	snapshot, err := reopened.tables["docs"].collection.Snapshot()
+	snapshot, err := reopened.tables.get("docs").collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}

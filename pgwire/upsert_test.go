@@ -144,7 +144,7 @@ func TestPGWireUpsertValuesExtendedMixedReturning(t *testing.T) {
 			visits = EXCLUDED.visits
 		RETURNING id, name, visits, note
 	`
-	messages := extendedSQL(c, statement, [][]byte{
+	messages := c.extendedSQL(statement, [][]byte{
 		[]byte(`{"id":"existing","name":"updated","visits":9,"note":"ignored"}`),
 		[]byte(`{"id":"fresh","name":"inserted","visits":2,"note":"candidate"}`),
 	})
@@ -183,7 +183,7 @@ func TestPGWireUpsertValuesCanonicalDuplicateCardinalityAtomicRecovery(t *testin
 		INSERT INTO wire_upsert_cardinality VALUES ({"id":7,"value":"kept"})
 	`))
 
-	failure := extendedSQL(c, `
+	failure := c.extendedSQL(`
 		INSERT INTO wire_upsert_cardinality VALUES ($1), ($2), ($3)
 		ON CONFLICT DO UPDATE SET value = EXCLUDED.value
 		RETURNING id, value
@@ -206,7 +206,7 @@ func TestPGWireUpsertValuesCanonicalDuplicateCardinalityAtomicRecovery(t *testin
 		t.Fatalf("cardinality failure published candidates: %q", rows)
 	}
 
-	recovered := extendedSQL(c, `
+	recovered := c.extendedSQL(`
 		INSERT INTO wire_upsert_cardinality VALUES ($1)
 		ON CONFLICT DO UPDATE SET value = EXCLUDED.value
 		RETURNING id, value

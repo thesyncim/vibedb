@@ -312,9 +312,7 @@ func (p *primaryConcurrentContextPool) waitDrained() {
 	p.waitMu.Unlock()
 }
 
-func (p *primaryConcurrentContextPool) release(
-	context *primaryConcurrentContext,
-) {
+func (p *primaryConcurrentContextPool) release(context *primaryConcurrentContext) {
 	if p == nil || context == nil {
 		return
 	}
@@ -845,7 +843,7 @@ func (c *Table) tryConcurrentPrimaryPut(
 		leafLease.Release()
 		return false, false, ErrClosed
 	}
-	current, disposition, overlaySlot, previousWide := c.overlay().lookupPendingWithWide(
+	current, disposition, overlaySlot, previousWide := c.overlay().lookupPending(
 		route.Bucket, route.Hash, key,
 	)
 	pendingInfo := c.overlay().pendingBucketInfo(route.Bucket)
@@ -1146,7 +1144,7 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		leafLease.Release()
 		return false, false, ErrClosed
 	}
-	current, disposition, overlaySlot, previousWide := c.overlay().lookupPendingWithWide(
+	current, disposition, overlaySlot, previousWide := c.overlay().lookupPending(
 		route.Bucket, route.Hash, key,
 	)
 	pendingInfo := c.overlay().pendingBucketInfo(route.Bucket)

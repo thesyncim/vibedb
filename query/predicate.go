@@ -1002,7 +1002,7 @@ type columnCount struct {
 // Equality literals always have one, so this only excludes the derived
 // containment equalities, which carry a boundPath instead of a registered
 // column.
-func mergeableEquality(p *compiledPredicate) bool {
+func (p *compiledPredicate) mergeableEquality() bool {
 	return p.kind == predCmp && p.op == Eq && p.col >= 0 && p.boundPath == ""
 }
 
@@ -1015,7 +1015,7 @@ func (c *compiler) coalesceEqualityDisjuncts(kids []*compiledPredicate, reg *pat
 	// runs, so no recursion can re-enter it.
 	counts := c.counts[:0]
 	for _, kid := range kids {
-		if !mergeableEquality(kid) {
+		if !kid.mergeableEquality() {
 			continue
 		}
 		if i := countIndex(counts, kid.col); i >= 0 {
@@ -1040,7 +1040,7 @@ func (c *compiler) coalesceEqualityDisjuncts(kids []*compiledPredicate, reg *pat
 	out := c.kids.alloc(len(kids))[:0]
 	for _, kid := range kids {
 		i := -1
-		if mergeableEquality(kid) {
+		if kid.mergeableEquality() {
 			i = countIndex(counts, kid.col)
 		}
 		if i < 0 || counts[i].n < 2 {
@@ -1064,7 +1064,7 @@ func (c *compiler) coalesceEqualityDisjuncts(kids []*compiledPredicate, reg *pat
 
 	for _, tally := range counts {
 		if tally.slot >= 0 {
-			finishMembership(out[tally.slot], reg)
+			out[tally.slot].finishMembership(reg)
 		}
 	}
 	return out
@@ -1085,7 +1085,7 @@ func countIndex(counts []columnCount, col int) int {
 // deduplicated so eval can search them, needles kept in step, and the posting
 // probe set when the path is the narrow shape the Segment posting layer
 // addresses.
-func finishMembership(p *compiledPredicate, reg *pathRegistry) {
+func (p *compiledPredicate) finishMembership(reg *pathRegistry) {
 	// Sorted and compacted in place, in step, rather than through a permuted
 	// copy: the permutation and the two output slices were three allocations
 	// per rewritten disjunction, and a membership assembled this way holds a

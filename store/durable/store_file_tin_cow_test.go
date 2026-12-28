@@ -778,7 +778,7 @@ func TestTinCOWAmortizedFlattenOnHeavyGrowth(t *testing.T) {
 	}
 
 	// Insert 1300 rows in batches of 50 (triggering incremental derivation past
-	// len(base)/2 + 1024 so copyTinOrdinals runs its amortized flatten path).
+	// len(base)/2 + 1024 so copyOrdinals runs its amortized flatten path).
 	next := 200
 	for step := 0; step < 26; step++ {
 		if err := c.Update(func(w *WriteBatch) error {
@@ -853,7 +853,7 @@ func TestTinCOWOrdinalTableOverlayEdges(t *testing.T) {
 	}
 
 	buildFrom := func(parent *tinSnapshotBuild, diff *tinLeafDiff) (*tinSnapshotBuild, []uint64) {
-		tbl := copyTinOrdinals(parent)
+		tbl := parent.copyOrdinals()
 		var killed []uint64
 		if err := tbl.applyKeys(parent, diff,
 			func(ord uint64) { killed = append(killed, ord) },
@@ -1013,7 +1013,7 @@ func BenchmarkTinDerivedSingleWrite(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		paths, err := compileSnapshotTinPaths(baseSnap)
+		paths, err := baseSnap.compileTinPaths()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -1060,7 +1060,7 @@ func BenchmarkTinDerivedSingleWrite(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		paths, err := compileSnapshotTinPaths(baseSnap)
+		paths, err := baseSnap.compileTinPaths()
 		if err != nil {
 			b.Fatal(err)
 		}

@@ -133,7 +133,7 @@ func TestCompactPrimaryStructuralRoundTripAndFlags(t *testing.T) {
 					}
 					if st.kind == compactStreamStructural {
 						var col StructuralColumn
-						if err := openStructuralColumnInto(&col, st.data, true); err != nil {
+						if err := col.open(st.data, true); err != nil {
 							t.Fatal(err)
 						}
 						foundStructural = true
@@ -274,7 +274,7 @@ func TestCompactPrimaryStructuralRoundTripAndFlags(t *testing.T) {
 			if !ws.load(&view, filter.resolvers, 0, view.Len()) {
 				t.Fatalf("ColumnBlockWorkspace.load(%s) failed", projField)
 			}
-			// Also verify compactProjectionValueLen matches decoded value length.
+			// Also verify projectionValueLen matches decoded value length.
 			entry, _ := view.shapeEntry(0)
 			raw := entry.streamRaw
 			for range entry.template.holes {
@@ -289,7 +289,7 @@ func TestCompactPrimaryStructuralRoundTripAndFlags(t *testing.T) {
 						if !ok {
 							t.Fatalf("appendValue row %d failed", row)
 						}
-						cur, peak, ok := compactProjectionValueLen(st, row)
+						cur, peak, ok := st.projectionValueLen(row)
 						if !ok || cur != len(vb) || peak != len(vb) {
 							t.Fatalf("row %d length bounds=%d/%d ok=%v, want %d", row, cur, peak, ok, len(vb))
 						}

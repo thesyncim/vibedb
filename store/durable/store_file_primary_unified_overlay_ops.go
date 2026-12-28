@@ -20,7 +20,7 @@ func (c *Table) canonicalPrimaryMutationValue(src []byte) ([]byte, error) {
 	}
 	if c != nil && IsTypedTuple(src) {
 		if schema := c.TypedTupleSchema(); schema != nil {
-			if err := ValidateTypedTuple(schema, src); err != nil {
+			if err := schema.ValidateTuple(src); err != nil {
 				return nil, err
 			}
 			return src, nil
@@ -154,7 +154,7 @@ func (c *Table) tryPrimaryUnifiedOverlayPut(
 	if baseFound && !slotOK {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	current, disposition, overlaySlot, previousWide := overlay.lookupPendingWithWide(
+	current, disposition, overlaySlot, previousWide := overlay.lookupPending(
 		route.Bucket, route.Hash, key,
 	)
 	bInfo := overlay.pendingBucketInfo(route.Bucket)
@@ -376,7 +376,7 @@ func (c *Table) tryPrimaryUnifiedOverlayDelete(
 	if baseFound && !slotOK {
 		return false, false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-	current, disposition, overlaySlot, previousWide := overlay.lookupPendingWithWide(
+	current, disposition, overlaySlot, previousWide := overlay.lookupPending(
 		route.Bucket, route.Hash, key,
 	)
 	bInfo := overlay.pendingBucketInfo(route.Bucket)

@@ -2,40 +2,39 @@
 
 [Documentation](../README.md) / [Design](README.md) / Security model
 
-A request passes two checks. The listener establishes an identity. The
-service decides whether that identity can perform this operation. For
-example, a gateway that can read user data still needs a separate grant
-to export a backup.
+Cluster authorization separates identity from permission in two checks: the
+listener authenticates the caller, and the receiving service verifies that the
+authenticated identity holds the capability required for the requested
+operation (for example, a gateway authorized to read user rows still requires
+`backup` to export a backup).
 
-| Entry point | Who controls access? |
+| Entry point | Access control boundary |
 | --- | --- |
-| Embedded database | The application and the operating system protect the files. |
-| PostgreSQL endpoint | The listener authenticates clients. Check its TLS and login settings. |
-| Internal cluster service | Mutual TLS identifies the peer. The receiving service enforces its capabilities. |
+| Embedded database | Application code and operating-system file permissions protect database files. |
+| PostgreSQL endpoint | The listener authenticates clients according to its TLS and login configuration. |
+| Internal cluster service | Mutual TLS authenticates the peer, and the receiving service enforces capabilities. |
 
-**Invariant.** A cluster service runs an operation only when the peer's
-certificate proves a listed node identity and the policy grants the
-capability that operation requires: to the peer itself for its own work,
-or to the user it forwards for, in which case the peer must also hold
-`delegate`. Neither a network position nor a valid certificate without a
-grant is enough.
+**Invariant.** A cluster service executes an operation only when the peer's
+certificate proves a listed node identity and the policy grants the required
+capability—either directly to the peer for its own work or to the forwarded
+user when the peer also holds `delegate`. Neither network placement nor a valid
+certificate lacking the required grant suffices.
 
-For deployment precautions and private reporting see [Security](../../SECURITY.md).
+Deployment guidance and private vulnerability reporting live in
+[Security](../../SECURITY.md).
 
 ## Trust model and transport (`servicetls`)
 
-**Trust every member with replication authority.** Raft handles crashes and
-partitions. A compromised member can send messages that appear to come
-from a leader.
+**Every member holding replication authority must be trusted.** Raft
+tolerates crashes and network partitions, not Byzantine members; a compromised
+replica can forge messages that appear to originate from a leader.
 
-Peers prove a 16-byte NodeID, cluster ID and incarnation in a critical X.509
-extension. DNS names and certificate common names grant no privileges.
-`NodeAuthorizer` publishes the allowlist atomically. Removing a peer blocks
-new handshakes. Existing streams can finish their current handler.
-
-A peer also negotiates an application protocol (ALPN) during the handshake.
-Each listener accepts its own protocol so a stream for one service cannot
-be reused for another.
+Peers prove a 16-byte `NodeID`, cluster ID, and incarnation via a critical
+X.509 extension (DNS names and common names carry no authority).
+`NodeAuthorizer` publishes the allowlist atomically: removing a peer blocks new
+handshakes immediately while allowing existing streams to finish their current
+handler. Peers also negotiate a per-service ALPN protocol during the handshake
+so a stream opened for one service cannot be replayed against another:
 
 | Service | Protocols |
 | --- | --- |
@@ -45,11 +44,10 @@ be reused for another.
 
 ## Capabilities and delegation (`serviceauthz`)
 
-For a forwarded statement the replica checks the gateway's `delegate`
-grant, then checks the user's NodeID and required capability against
-the exact policy generation. An invalid statement cannot authorize an
-action. For its own recovery and ledger work, the gateway presents its
-service identity.
+For forwarded statements, replicas verify both the gateway's `delegate` grant
+and the user's `NodeID` and required capability against the exact policy
+generation (invalid statements cannot authorize actions). For recovery and
+ledger work of its own, the gateway authenticates under its service identity.
 
 | Capability | Grants |
 | --- | --- |
@@ -65,9 +63,9 @@ service identity.
 
 ### Read a policy
 
-`vibedb cluster policy show` prints the generation and one line per
-principal. This is the policy `vibedb cluster dev` wrote for a three-node
-cluster, with the node IDs shortened:
+`vibedb cluster policy show` prints the policy generation and one line per
+principal. The following output comes from the policy written by
+`vibedb cluster dev` for a three-node cluster (with node IDs shortened):
 
 ```console
 $ vibedb cluster policy show --policy <root>/authorization-policy.vibejson
@@ -81,83 +79,76 @@ generation=1 principals=7
 bc83… data_read,data_write,delegate,execution_pin,request_ledger,schema,topology,transaction_recovery
 ```
 
-The three storage identities and the client hold only data access. Two
-gateways can delegate and recover requests. One gateway, the controller,
-also holds `membership` and `backup`. No principal holds
+Here, the three storage identities and client hold only data access, two
+gateways can delegate and recover requests, and the controller gateway
+additionally holds `membership` and `backup`; no principal holds
 `restore_activate`.
 
-The file is a strict format. Keys, their order and the order of the
-capability names are fixed, and a file that departs from them is refused
-whole with `serviceauthz: invalid policy`. Capabilities must appear in
-this order: `data_read`, `data_write`, `schema`, `delegate`, `membership`,
-`topology`, `transaction_recovery`, `request_ledger`, `execution_pin`,
-`backup`, `restore_activate`.
-
-`policy grant` and `policy revoke --capabilities` write the names in
-this order, whatever order you pass them in, and refuse an unknown name
-without changing the file.
+The policy format fixes key names, key order, and capability order, rejecting
+any non-canonical file whole with `serviceauthz: invalid policy`. Capabilities
+must appear in the order: `data_read`, `data_write`, `schema`, `delegate`,
+`membership`, `topology`, `transaction_recovery`, `request_ledger`,
+`execution_pin`, `backup`, `restore_activate`. Both `policy grant` and
+`policy revoke --capabilities` emit names in canonical order regardless of
+input order and reject unknown names without modifying the file.
 
 ### Example permissions
 
-A backup worker with `backup` can stage a restore while the target is
-closed. Opening that target requires a separate `restore_activate` grant.
-Likewise, `data_write` alone cannot publish topology changes even though
-the catalog itself lives in a replicated table.
+A backup worker holding `backup` may stage a restore onto a closed target,
+whereas opening that target requires a separate `restore_activate` grant.
+Similarly, `data_write` alone cannot publish topology changes even though the
+catalog itself is stored in a replicated table.
 
 ## At-rest and client authentication
 
-**Storage.** Per-group write-ahead logs and shared node logs use
-AES-256-GCM. A digest chain binds each log to its group or node. Protect
-other files, backup repositories and private keys separately.
+**Storage.** Per-group write-ahead logs and shared node logs encrypt records
+with AES-256-GCM and bind each log to its group or node with a digest chain.
+Database table files, backup repositories, and private keys must be protected
+separately.
 
-**PostgreSQL.** For remote clients use `pgwire.RequireTLS` and
-`pgwire.SCRAM`. The client negotiates TLS with `SSLRequest` and proves
-its password with `SCRAM-SHA-256`. Reserve `Trust` for loopback. It runs
-each connection under the configured frontend principal.
+**PostgreSQL.** Remote deployments should enable `pgwire.RequireTLS` and
+`pgwire.SCRAM`, negotiating TLS via `SSLRequest` and authenticating passwords
+with `SCRAM-SHA-256`. Reserve `Trust` for loopback only, where connections run
+under the configured frontend principal.
 
-**Credential rotation.** Use the [cluster CLI](../reference/cli.md) with
-your CA. `init-operator` and `init-node` issue credentials. Inspect and
-change grants with `policy show`, `policy grant` and `policy revoke`.
-`cluster dev` generates disposable credentials.
-
-During renewal keep the identity and leaf key fixed. Run `rotate-cert
---reuse-key` and send `SIGHUP` to publish the chain and roots together
-without closing streams. Peers pin the key digest for each incarnation.
-Replacing the key requires a new physical peer record.
+**Credential rotation.** Use the [cluster CLI](../reference/cli.md) with your
+CA (`init-operator` and `init-node` issue credentials, and `policy show`,
+`policy grant`, and `policy revoke` manage grants; `cluster dev` generates
+disposable credentials). When renewing certificates, preserve the identity and
+leaf key with `rotate-cert --reuse-key` and send `SIGHUP` to publish the
+updated chain and roots atomically without dropping streams; peers pin the key
+digest per incarnation, so replacing the key requires a new physical peer
+record.
 
 ## Roles on several gateways
 
-A gateway decides by the roles it holds in memory, for at most one second
-after it asked the catalog group for the current generation. That is its
-lease. Statements renew it: one that finds more than half of it used starts a
-linearizable read of a small catalog record and does not wait. A gateway that
-was idle for a second waits for that read. There is no background renewal.
+Each gateway caches catalog roles in memory under a one-second lease measured
+from before the linearizable catalog read is sent, using a clock that continues
+advancing during sleep (`CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC_RAW` on
+macOS). There is no background renewal: any statement observing more than half
+the lease elapsed kicks off an asynchronous linearizable read of a small
+catalog record without waiting, while a gateway idle past one second blocks on
+that read.
 
-`REVOKE`, `DROP ROLE`, `ALTER ROLE`, `DROP VIEW` and a `CREATE OR REPLACE VIEW`
-that replaces a view reply 1.05 seconds after they commit. Every lease that
-started before the commit has then ended. They need no list of gateways and
-write nothing to the shards. A transaction that changes several views waits
-once, at `COMMIT`. The wait holds no lock and starts after the outcome is
-decided, so cancelling it does not turn a committed change into an error. A
-client that disconnects during the wait gets no reply, as with any commit.
-Repeating the statement is safe, and it waits again.
+`REVOKE`, `DROP ROLE`, `ALTER ROLE`, `DROP VIEW`, and view-replacing
+`CREATE OR REPLACE VIEW` statements wait 1.05 seconds after committing before
+replying so every lease started before the commit has expired—requiring neither
+a gateway list nor writes to data shards. A transaction modifying multiple
+views waits once at `COMMIT`. Because the wait holds no lock and begins only
+after the outcome is decided, cancelling it does not convert a committed change
+into an error (a client disconnecting during the wait observes no reply, as on
+any commit, and replaying the statement waits again). A script issuing 100
+sequential `REVOKE` statements on one session therefore takes roughly 105
+seconds, though one statement can name multiple tables and roles and wait once,
+and concurrent sessions wait in parallel.
 
-A script of 100 `REVOKE` statements on one session takes about 105 seconds.
-One statement can name several tables and roles and waits once. Statements on
-several sessions wait at the same time.
-
-Other changes reply at once, such as `GRANT`, `CREATE ROLE`, `CREATE VIEW` and
-`ALTER ROLE ... SET`. A refused statement reads the catalog again before it
-fails, so a new grant works at once everywhere.
-
-A lease is timed from before the catalog read is sent, on a clock that also
-runs while the machine sleeps (`CLOCK_BOOTTIME` on Linux,
-`CLOCK_MONOTONIC_RAW` on macOS). The read is linearizable.
-
-When a lease has ended and the catalog group does not answer for three
-seconds, these fail with `57P03`: statements of a session that has a role, new
-logins, and statements that name a view. Sessions without a role keep running
-their other statements.
+Additive changes—`GRANT`, `CREATE ROLE`, `CREATE VIEW`, and
+`ALTER ROLE ... SET`—reply immediately; any refused statement re-reads the
+catalog once before failing so new grants take effect everywhere immediately.
+When a lease expires and the catalog group fails to answer for three seconds,
+statements on sessions with a role, new logins, and statements referencing a
+view fail closed with `57P03`, while roleless sessions continue serving other
+statements.
 
 ## Tests that pin this design
 
@@ -172,18 +163,18 @@ their other statements.
 
 ## Limitations
 
-- Operators manage the CA, distribute secrets across hosts and supply any
+- Operators manage the CA, distribute secrets across hosts, and supply any
   external key management or hardware security module.
-- Cluster capabilities apply across the cluster for each principal. Embedded
-  SQL has separate durable roles and table permissions through `CREATE ROLE`,
-  `ALTER ROLE`, `DROP ROLE`, `GRANT`, `REVOKE` and `SET ROLE`. Readers use
-  immutable permission snapshots. Row-level access rules are unavailable.
-- On a cluster, roles, grants and `ALTER ROLE ... SET` defaults live in
-  the replicated catalog. Once `REVOKE`, `DROP ROLE` or `ALTER ROLE` has
-  returned, no gateway starts a statement or a login under the old state.
-  See [Roles on several gateways](#roles-on-several-gateways). Statements
-  and cursors already running continue, as in PostgreSQL.
-- Revocation alone leaves open streams connected.
+- Cluster capabilities apply cluster-wide per principal. Embedded SQL provides
+  separate durable roles and table permissions via `CREATE ROLE`, `ALTER ROLE`,
+  `DROP ROLE`, `GRANT`, `REVOKE`, and `SET ROLE` backed by immutable permission
+  snapshots; row-level security is unavailable.
+- On a cluster, roles, grants, and `ALTER ROLE ... SET` defaults reside in the
+  replicated catalog. Once `REVOKE`, `DROP ROLE`, or `ALTER ROLE` returns, no
+  gateway starts a new statement or login under the old state (see
+  [Roles on several gateways](#roles-on-several-gateways)), while already
+  running statements and cursors finish as in PostgreSQL.
+- Revocation alone does not close already open streams.
 
 ## Source map
 

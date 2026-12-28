@@ -195,7 +195,7 @@ func benchmarkReplicatedApplyKey(
 	t.Helper()
 	core := database.connector.db
 	core.mu.RLock()
-	table := core.tables["docs"]
+	table := core.tables.get("docs")
 	key, err := documentKey(
 		document, table.meta.PrimaryKey, table.primary, table.collection.MaxKeyBytes(),
 	)

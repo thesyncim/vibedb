@@ -17,7 +17,7 @@ func TestDropTableRetryAfterRetirementSyncFailureIsPoisoned(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed committed decision: %v", err)
 	}
-	log := lookupDatabaseTxnLog(db)
+	log := db.lookupTxnLog()
 	if log == nil || log.marker == nil {
 		t.Fatal("seed commit did not mint transaction marker")
 	}
@@ -98,7 +98,7 @@ func TestDropTableFoldsBeforeFullMarkerRetirement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	attachDatabaseTxnLog(db, log)
+	db.attachTxnLog(log)
 	if err := db.Update(func(batch *DatabaseBatch) error {
 		a, err := batch.Table("a")
 		if err != nil {

@@ -27,7 +27,7 @@ func CompileToTINQLInto(dst []byte, q *TSQuery) (tinql []byte, exact bool) {
 		return dst[start:], true
 	}
 	var isAll bool
-	dst, exact, isAll = emitTINQL(dst, q, q.Root, 0)
+	dst, exact, isAll = q.emitTINQL(dst, q.Root, 0)
 	if isAll && len(dst) == start {
 		dst = append(dst, '*')
 	}
@@ -49,7 +49,8 @@ const (
 // weight filters, no <N> with N != 1, no unrepresentable negations inside
 // phrases, and all terms valid single TINQL tokens). Used to guarantee
 // soundness under OpNot (never negating an over-approximation).
-func isExactTINQL(q *TSQuery, idx int32) bool {
+// Phrase operands need a span, so they also exclude document-level NOT and AND.
+func (q *TSQuery) isExactTINQL(idx int32, inPhrase bool) bool {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
@@ -65,46 +66,20 @@ func isExactTINQL(q *TSQuery, idx int32) bool {
 		}
 		return isCleanTINQLTerm(q.RawBytes(idx), false)
 	case OpNot:
-		return isExactTINQL(q, n.Left)
+		return !inPhrase && q.isExactTINQL(n.Left, false)
 	case OpAnd, OpOr:
-		return isExactTINQL(q, n.Left) && isExactTINQL(q, n.Right)
+		if inPhrase && n.Op == OpAnd {
+			return false
+		}
+		return q.isExactTINQL(n.Left, inPhrase) && q.isExactTINQL(n.Right, inPhrase)
 	case OpPhrase:
 		if n.Dist != 1 {
 			return false
 		}
-		if isSimpleAdjPhraseChain(q, idx, false) {
+		if !inPhrase && q.adjacentPhraseKind(idx, false) == adjPhraseExact {
 			return true
 		}
-		return isExactSpanOperand(q, n.Left) && isExactSpanOperand(q, n.Right)
-	default:
-		return false
-	}
-}
-
-// isExactSpanOperand reports whether idx produces exact 1-token-or-phrase spans
-// safe to feed into TINQL THEN/0 (no OpNot, no OpAnd, no OpAll).
-func isExactSpanOperand(q *TSQuery, idx int32) bool {
-	n := q.Nodes[idx]
-	switch n.Op {
-	case OpLexeme:
-		if n.WeightMask != 0 {
-			return false
-		}
-		if n.Prefix {
-			lex := q.LexemeBytes(idx)
-			if q.Config == ConfigPortuguese && hasPortugueseStopwordWithPrefix(lex) {
-				return false
-			}
-			return isCleanTINQLTerm(lex, true)
-		}
-		return isCleanTINQLTerm(q.RawBytes(idx), false)
-	case OpOr:
-		return isExactSpanOperand(q, n.Left) && isExactSpanOperand(q, n.Right)
-	case OpPhrase:
-		if n.Dist != 1 {
-			return false
-		}
-		return isExactSpanOperand(q, n.Left) && isExactSpanOperand(q, n.Right)
+		return q.isExactTINQL(n.Left, true) && q.isExactTINQL(n.Right, true)
 	default:
 		return false
 	}
@@ -112,13 +87,13 @@ func isExactSpanOperand(q *TSQuery, idx int32) bool {
 
 // hasOpNot reports whether subtree idx contains an OpNot node (which compiles
 // to document-level * AND NOT and cannot safely be placed inside THEN/N).
-func hasOpNot(q *TSQuery, idx int32) bool {
+func (q *TSQuery) hasOpNot(idx int32) bool {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpNot:
 		return true
 	case OpAnd, OpOr, OpPhrase:
-		return hasOpNot(q, n.Left) || hasOpNot(q, n.Right)
+		return q.hasOpNot(n.Left) || q.hasOpNot(n.Right)
 	default:
 		return false
 	}
@@ -132,13 +107,13 @@ const (
 	adjPhraseWeighted
 )
 
-// simpleAdjPhraseChainKind classifies idx in a single traversal as not a simple
+// adjacentPhraseKind classifies idx in a single traversal as not a simple
 // adjacent phrase chain, an exact unweighted chain, or a weighted superset chain.
-func simpleAdjPhraseChainKind(q *TSQuery, idx int32) adjPhraseKind {
+func (q *TSQuery) adjacentPhraseKind(idx int32, allowWeights bool) adjPhraseKind {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
-		if n.Prefix || !isCleanPhraseWord(q.RawBytes(idx)) {
+		if n.Prefix || !allowWeights && n.WeightMask != 0 || !isCleanPhraseWord(q.RawBytes(idx)) {
 			return adjPhraseNone
 		}
 		if n.WeightMask != 0 {
@@ -149,11 +124,11 @@ func simpleAdjPhraseChainKind(q *TSQuery, idx int32) adjPhraseKind {
 		if n.Dist != 1 {
 			return adjPhraseNone
 		}
-		lk := simpleAdjPhraseChainKind(q, n.Left)
+		lk := q.adjacentPhraseKind(n.Left, allowWeights)
 		if lk == adjPhraseNone {
 			return adjPhraseNone
 		}
-		rk := simpleAdjPhraseChainKind(q, n.Right)
+		rk := q.adjacentPhraseKind(n.Right, allowWeights)
 		if rk == adjPhraseNone {
 			return adjPhraseNone
 		}
@@ -163,33 +138,6 @@ func simpleAdjPhraseChainKind(q *TSQuery, idx int32) adjPhraseKind {
 		return adjPhraseExact
 	default:
 		return adjPhraseNone
-	}
-}
-
-// isSimpleAdjPhraseChain reports whether idx is a tree of Dist == 1 OpPhrase
-// nodes over plain non-prefix lexemes safe to emit as a quoted TINQL phrase
-// "w1 w2 ...". When allowWeights is true, weight-filtered lexemes are allowed
-// (producing a sound superset with exact == false).
-func isSimpleAdjPhraseChain(q *TSQuery, idx int32, allowWeights bool) bool {
-	n := q.Nodes[idx]
-	switch n.Op {
-	case OpLexeme:
-		if n.Prefix {
-			return false
-		}
-		if !allowWeights && n.WeightMask != 0 {
-			return false
-		}
-		raw := q.RawBytes(idx)
-		return isCleanPhraseWord(raw)
-	case OpPhrase:
-		if n.Dist != 1 {
-			return false
-		}
-		return isSimpleAdjPhraseChain(q, n.Left, allowWeights) &&
-			isSimpleAdjPhraseChain(q, n.Right, allowWeights)
-	default:
-		return false
 	}
 }
 
@@ -242,16 +190,16 @@ func isCleanPhraseWord(raw []byte) bool {
 
 // emitTINQL appends TINQL for node idx into dst.
 // Returns (newDst, exact, isMatchAll).
-func emitTINQL(dst []byte, q *TSQuery, idx int32, parentPrec int) ([]byte, bool, bool) {
+func (q *TSQuery) emitTINQL(dst []byte, idx int32, parentPrec int) ([]byte, bool, bool) {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpLexeme:
-		return emitTINQLLexeme(dst, q, idx)
+		return q.emitTINQLLexeme(dst, idx)
 
 	case OpNot:
 		// Soundness: we can only negate an EXACT sub-expression. Negating an
 		// over-approximation would drop true matches (false negatives).
-		if !isExactTINQL(q, n.Left) {
+		if !q.isExactTINQL(n.Left, false) {
 			return append(dst, '*'), false, true
 		}
 		needParens := parentPrec > tinPrecAndNot
@@ -260,27 +208,27 @@ func emitTINQL(dst []byte, q *TSQuery, idx int32, parentPrec int) ([]byte, bool,
 		}
 		dst = append(dst, "* AND NOT "...)
 		var childExact bool
-		dst, childExact, _ = emitTINQL(dst, q, n.Left, tinPrecAtom)
+		dst, childExact, _ = q.emitTINQL(dst, n.Left, tinPrecAtom)
 		if needParens {
 			dst = append(dst, ')')
 		}
 		return dst, childExact, false
 
 	case OpAnd:
-		return emitTINQLAnd(dst, q, n.Left, n.Right, parentPrec)
+		return q.emitTINQLAnd(dst, n.Left, n.Right, parentPrec)
 
 	case OpOr:
-		return emitTINQLOr(dst, q, n.Left, n.Right, parentPrec)
+		return q.emitTINQLOr(dst, n.Left, n.Right, parentPrec)
 
 	case OpPhrase:
-		return emitTINQLPhrase(dst, q, idx, parentPrec)
+		return q.emitTINQLPhrase(dst, idx, parentPrec)
 
 	default:
 		return append(dst, '*'), false, true
 	}
 }
 
-func emitTINQLLexeme(dst []byte, q *TSQuery, idx int32) ([]byte, bool, bool) {
+func (q *TSQuery) emitTINQLLexeme(dst []byte, idx int32) ([]byte, bool, bool) {
 	n := q.Nodes[idx]
 	exact := n.WeightMask == 0
 
@@ -351,16 +299,16 @@ func appendSanitizedTINQLWord(dst, b []byte) []byte {
 	return dst
 }
 
-func emitTINQLAnd(dst []byte, q *TSQuery, leftIdx, rightIdx int32, parentPrec int) ([]byte, bool, bool) {
+func (q *TSQuery) emitTINQLAnd(dst []byte, leftIdx, rightIdx int32, parentPrec int) ([]byte, bool, bool) {
 	ln := q.Nodes[leftIdx]
 	rn := q.Nodes[rightIdx]
 
 	// Idiomatic TINQL A AND NOT B when right child is OpNot.
 	if rn.Op == OpNot {
-		if !isExactTINQL(q, rn.Left) {
+		if !q.isExactTINQL(rn.Left, false) {
 			// Drop inexact negated operand to keep a sound superset.
 			var lExact, lAll bool
-			dst, lExact, lAll = emitTINQL(dst, q, leftIdx, parentPrec)
+			dst, lExact, lAll = q.emitTINQL(dst, leftIdx, parentPrec)
 			_ = lExact
 			return dst, false, lAll
 		}
@@ -369,9 +317,9 @@ func emitTINQLAnd(dst []byte, q *TSQuery, leftIdx, rightIdx int32, parentPrec in
 			dst = append(dst, '(')
 		}
 		var lExact, rExact bool
-		dst, lExact, _ = emitTINQL(dst, q, leftIdx, tinPrecAndNot)
+		dst, lExact, _ = q.emitTINQL(dst, leftIdx, tinPrecAndNot)
 		dst = append(dst, " AND NOT "...)
-		dst, rExact, _ = emitTINQL(dst, q, rn.Left, tinPrecAtom)
+		dst, rExact, _ = q.emitTINQL(dst, rn.Left, tinPrecAtom)
 		if needParens {
 			dst = append(dst, ')')
 		}
@@ -380,9 +328,9 @@ func emitTINQLAnd(dst []byte, q *TSQuery, leftIdx, rightIdx int32, parentPrec in
 
 	// Symmetric !A & B -> B AND NOT A when left is OpNot and right is positive.
 	if ln.Op == OpNot {
-		if !isExactTINQL(q, ln.Left) {
+		if !q.isExactTINQL(ln.Left, false) {
 			var rExact, rAll bool
-			dst, rExact, rAll = emitTINQL(dst, q, rightIdx, parentPrec)
+			dst, rExact, rAll = q.emitTINQL(dst, rightIdx, parentPrec)
 			_ = rExact
 			return dst, false, rAll
 		}
@@ -391,9 +339,9 @@ func emitTINQLAnd(dst []byte, q *TSQuery, leftIdx, rightIdx int32, parentPrec in
 			dst = append(dst, '(')
 		}
 		var rExact, lExact bool
-		dst, rExact, _ = emitTINQL(dst, q, rightIdx, tinPrecAndNot)
+		dst, rExact, _ = q.emitTINQL(dst, rightIdx, tinPrecAndNot)
 		dst = append(dst, " AND NOT "...)
-		dst, lExact, _ = emitTINQL(dst, q, ln.Left, tinPrecAtom)
+		dst, lExact, _ = q.emitTINQL(dst, ln.Left, tinPrecAtom)
 		if needParens {
 			dst = append(dst, ')')
 		}
@@ -401,15 +349,15 @@ func emitTINQLAnd(dst []byte, q *TSQuery, leftIdx, rightIdx int32, parentPrec in
 	}
 
 	// Check if either operand collapses to match-all (*) due to inexact negation.
-	if collapsesToMatchAll(q, leftIdx) {
+	if q.collapsesToMatchAll(leftIdx) {
 		var rExact, rAll bool
-		dst, rExact, rAll = emitTINQL(dst, q, rightIdx, parentPrec)
+		dst, rExact, rAll = q.emitTINQL(dst, rightIdx, parentPrec)
 		_ = rExact
 		return dst, false, rAll
 	}
-	if collapsesToMatchAll(q, rightIdx) {
+	if q.collapsesToMatchAll(rightIdx) {
 		var lExact, lAll bool
-		dst, lExact, lAll = emitTINQL(dst, q, leftIdx, parentPrec)
+		dst, lExact, lAll = q.emitTINQL(dst, leftIdx, parentPrec)
 		_ = lExact
 		return dst, false, lAll
 	}
@@ -419,18 +367,18 @@ func emitTINQLAnd(dst []byte, q *TSQuery, leftIdx, rightIdx int32, parentPrec in
 		dst = append(dst, '(')
 	}
 	var lExact, rExact bool
-	dst, lExact, _ = emitTINQL(dst, q, leftIdx, tinPrecAnd)
+	dst, lExact, _ = q.emitTINQL(dst, leftIdx, tinPrecAnd)
 	dst = append(dst, " AND "...)
-	dst, rExact, _ = emitTINQL(dst, q, rightIdx, tinPrecAnd)
+	dst, rExact, _ = q.emitTINQL(dst, rightIdx, tinPrecAnd)
 	if needParens {
 		dst = append(dst, ')')
 	}
 	return dst, lExact && rExact, false
 }
 
-func emitTINQLOr(dst []byte, q *TSQuery, leftIdx, rightIdx int32, parentPrec int) ([]byte, bool, bool) {
+func (q *TSQuery) emitTINQLOr(dst []byte, leftIdx, rightIdx int32, parentPrec int) ([]byte, bool, bool) {
 	// If either side collapses to *, A OR * == * (sound superset).
-	if collapsesToMatchAll(q, leftIdx) || collapsesToMatchAll(q, rightIdx) {
+	if q.collapsesToMatchAll(leftIdx) || q.collapsesToMatchAll(rightIdx) {
 		return append(dst, '*'), false, true
 	}
 	needParens := parentPrec > tinPrecOr
@@ -438,51 +386,45 @@ func emitTINQLOr(dst []byte, q *TSQuery, leftIdx, rightIdx int32, parentPrec int
 		dst = append(dst, '(')
 	}
 	var lExact, rExact bool
-	dst, lExact, _ = emitTINQL(dst, q, leftIdx, tinPrecOr)
+	dst, lExact, _ = q.emitTINQL(dst, leftIdx, tinPrecOr)
 	dst = append(dst, " OR "...)
-	dst, rExact, _ = emitTINQL(dst, q, rightIdx, tinPrecOr)
+	dst, rExact, _ = q.emitTINQL(dst, rightIdx, tinPrecOr)
 	if needParens {
 		dst = append(dst, ')')
 	}
 	return dst, lExact && rExact, false
 }
 
-func emitTINQLPhrase(dst []byte, q *TSQuery, idx int32, parentPrec int) ([]byte, bool, bool) {
+func (q *TSQuery) emitTINQLPhrase(dst []byte, idx int32, parentPrec int) ([]byte, bool, bool) {
 	n := q.Nodes[idx]
 
 	// Fast path 1: contiguous <-> chain of plain words -> TINQL "w1 w2 ...".
 	// Exact when no lexeme carries a weight filter; sound superset (exact=false)
 	// when a weight filter is present.
 	if n.Dist == 1 {
-		switch simpleAdjPhraseChainKind(q, idx) {
-		case adjPhraseExact:
+		if kind := q.adjacentPhraseKind(idx, true); kind != adjPhraseNone {
 			dst = append(dst, '"')
-			dst = emitSimplePhraseWords(dst, q, idx, true)
+			dst = q.emitSimplePhraseWords(dst, idx, true)
 			dst = append(dst, '"')
-			return dst, true, false
-		case adjPhraseWeighted:
-			dst = append(dst, '"')
-			dst = emitSimplePhraseWords(dst, q, idx, true)
-			dst = append(dst, '"')
-			return dst, false, false
+			return dst, kind == adjPhraseExact, false
 		}
 	}
 
 	// If either side contains OpNot (or collapses to *), TINQL forbids * inside
 	// THEN/N. Emit the positive side(s) as a sound superset with exact=false.
-	leftHasNot := hasOpNot(q, n.Left) || collapsesToMatchAll(q, n.Left)
-	rightHasNot := hasOpNot(q, n.Right) || collapsesToMatchAll(q, n.Right)
+	leftHasNot := q.hasOpNot(n.Left) || q.collapsesToMatchAll(n.Left)
+	rightHasNot := q.hasOpNot(n.Right) || q.collapsesToMatchAll(n.Right)
 	if leftHasNot || rightHasNot {
 		switch {
 		case leftHasNot && rightHasNot:
 			return append(dst, '*'), false, true
 		case leftHasNot:
 			var rAll bool
-			dst, _, rAll = emitTINQL(dst, q, n.Right, parentPrec)
+			dst, _, rAll = q.emitTINQL(dst, n.Right, parentPrec)
 			return dst, false, rAll
 		default:
 			var lAll bool
-			dst, _, lAll = emitTINQL(dst, q, n.Left, parentPrec)
+			dst, _, lAll = q.emitTINQL(dst, n.Left, parentPrec)
 			return dst, false, lAll
 		}
 	}
@@ -493,9 +435,9 @@ func emitTINQLPhrase(dst []byte, q *TSQuery, idx int32, parentPrec int) ([]byte,
 		if needParens {
 			dst = append(dst, '(')
 		}
-		dst, _, _ = emitTINQL(dst, q, n.Left, tinPrecAnd)
+		dst, _, _ = q.emitTINQL(dst, n.Left, tinPrecAnd)
 		dst = append(dst, " AND "...)
-		dst, _, _ = emitTINQL(dst, q, n.Right, tinPrecAnd)
+		dst, _, _ = q.emitTINQL(dst, n.Right, tinPrecAnd)
 		if needParens {
 			dst = append(dst, ')')
 		}
@@ -506,23 +448,23 @@ func emitTINQLPhrase(dst []byte, q *TSQuery, idx int32, parentPrec int) ([]byte,
 	// operands are exact span operands; otherwise tight sound superset).
 	// Distance > 1 (<N>) -> THEN/(N-1) (matches 1..N distance: tight sound
 	// superset with exact = false for post-recheck!).
-	exact := n.Dist == 1 && isExactSpanOperand(q, n.Left) && isExactSpanOperand(q, n.Right)
+	exact := n.Dist == 1 && q.isExactTINQL(n.Left, true) && q.isExactTINQL(n.Right, true)
 	needParens := parentPrec > tinPrecProx
 	if needParens {
 		dst = append(dst, '(')
 	}
-	dst, _, _ = emitTINQL(dst, q, n.Left, tinPrecAtom)
+	dst, _, _ = q.emitTINQL(dst, n.Left, tinPrecAtom)
 	dst = append(dst, " THEN/"...)
 	dst = strconv.AppendUint(dst, uint64(n.Dist-1), 10)
 	dst = append(dst, ' ')
-	dst, _, _ = emitTINQL(dst, q, n.Right, tinPrecAtom)
+	dst, _, _ = q.emitTINQL(dst, n.Right, tinPrecAtom)
 	if needParens {
 		dst = append(dst, ')')
 	}
 	return dst, exact, false
 }
 
-func emitSimplePhraseWords(dst []byte, q *TSQuery, idx int32, first bool) []byte {
+func (q *TSQuery) emitSimplePhraseWords(dst []byte, idx int32, first bool) []byte {
 	n := q.Nodes[idx]
 	if n.Op == OpLexeme {
 		if !first {
@@ -530,22 +472,22 @@ func emitSimplePhraseWords(dst []byte, q *TSQuery, idx int32, first bool) []byte
 		}
 		return append(dst, q.RawBytes(idx)...)
 	}
-	dst = emitSimplePhraseWords(dst, q, n.Left, first)
-	return emitSimplePhraseWords(dst, q, n.Right, false)
+	dst = q.emitSimplePhraseWords(dst, n.Left, first)
+	return q.emitSimplePhraseWords(dst, n.Right, false)
 }
 
-func collapsesToMatchAll(q *TSQuery, idx int32) bool {
+func (q *TSQuery) collapsesToMatchAll(idx int32) bool {
 	n := q.Nodes[idx]
 	switch n.Op {
 	case OpNot:
-		return !isExactTINQL(q, n.Left)
+		return !q.isExactTINQL(n.Left, false)
 	case OpOr:
-		return collapsesToMatchAll(q, n.Left) || collapsesToMatchAll(q, n.Right)
+		return q.collapsesToMatchAll(n.Left) || q.collapsesToMatchAll(n.Right)
 	case OpAnd:
-		return collapsesToMatchAll(q, n.Left) && collapsesToMatchAll(q, n.Right)
+		return q.collapsesToMatchAll(n.Left) && q.collapsesToMatchAll(n.Right)
 	case OpPhrase:
-		return (hasOpNot(q, n.Left) || collapsesToMatchAll(q, n.Left)) &&
-			(hasOpNot(q, n.Right) || collapsesToMatchAll(q, n.Right))
+		return (q.hasOpNot(n.Left) || q.collapsesToMatchAll(n.Left)) &&
+			(q.hasOpNot(n.Right) || q.collapsesToMatchAll(n.Right))
 	default:
 		return false
 	}

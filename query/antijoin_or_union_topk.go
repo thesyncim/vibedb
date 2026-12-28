@@ -940,7 +940,7 @@ func (sc *OrUnionTopKScratch) hasMemberHash(mask uint64, epoch uint32, h uint64,
 
 // greatestTS computes SQL GREATEST(last_event_at, created_at):
 // NULL inputs are ignored unless both are NULL.
-func greatestTS(e *EntitiesColumnar, r int) (ts int64, isNull bool) {
+func (e *EntitiesColumnar) greatestTS(r int) (ts int64, isNull bool) {
 	leValid := len(e.LastEventValid) == 0 || e.LastEventValid[r]
 	crValid := len(e.CreatedValid) == 0 || e.CreatedValid[r]
 	var a, b int64
@@ -1037,7 +1037,7 @@ func EvalOrUnionTopKInto(
 			}
 			sc.seenEpoch[rowIdx] = epoch
 			r := int(rowIdx)
-			ts, isNull := greatestTS(&entities, r)
+			ts, isNull := entities.greatestTS(r)
 			stats.EntitiesScored++
 			var pushed bool
 			heap, pushed = orUnionPush(heap, req.Limit, OrUnionTopKRow{
@@ -1070,7 +1070,7 @@ func EvalOrUnionTopKInto(
 		// Once heap is full and the current public row cannot beat heap[0], stop immediately.
 		for _, rowIdx := range entities.PublicOrder {
 			r := int(rowIdx)
-			ts, isNull := greatestTS(&entities, r)
+			ts, isNull := entities.greatestTS(r)
 			if len(heap) == req.Limit && !orUnionBetter(ts, isNull, entities.EntityID[r], heap[0].SortTS, heap[0].SortNull, heap[0].EntityID) {
 				stats.EarlyExits++
 				break
@@ -1166,7 +1166,7 @@ func EvalOrUnionTopKInto(
 		if entities.TenantID[r] != req.TenantID {
 			continue
 		}
-		ts, isNull := greatestTS(&entities, r)
+		ts, isNull := entities.greatestTS(r)
 		eid := entities.EntityID[r]
 		if len(heap) == req.Limit && !orUnionBetter(ts, isNull, eid, heap[0].SortTS, heap[0].SortNull, heap[0].EntityID) {
 			stats.CutoffSkips++

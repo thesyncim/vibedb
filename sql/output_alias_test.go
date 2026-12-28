@@ -38,7 +38,7 @@ func TestPostgreSQLBareOutputAliasMatchesASAST(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, want := dumpStmt(bare), dumpStmt(explicit); got != want {
+			if got, want := bare.dump(), explicit.dump(); got != want {
 				t.Fatalf("bare alias AST differs from AS:\n got %s\nwant %s", got, want)
 			}
 		})
@@ -52,7 +52,7 @@ func TestPostgreSQLBareOutputAliasMatchesASAST(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := dumpAny(bare), dumpAny(explicit); got != want {
+	if got, want := bare.dump(), explicit.dump(); got != want {
 		t.Fatalf("bare RETURNING alias AST differs from AS:\n got %s\nwant %s", got, want)
 	}
 }

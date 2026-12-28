@@ -753,7 +753,7 @@ func (c *Table) ensureSyncJournalMutationRoomLocked(
 func (c *Table) validatePrimarySchema(src []byte) error {
 	if c != nil && IsTypedTuple(src) {
 		if vrtSchema := c.TypedTupleSchema(); vrtSchema != nil {
-			return ValidateTypedTuple(vrtSchema, src)
+			return vrtSchema.ValidateTuple(src)
 		}
 	}
 	schema := c.options.Table.Schema

@@ -75,6 +75,13 @@ var (
 	ErrStructuralWrongKind = errors.New("storeio: structural column kind mismatch")
 )
 
+// hasStructuralHeader checks the fixed prefix before callers read the kind
+// and row count. Each kind validates its own body.
+func hasStructuralHeader(src []byte) bool {
+	return len(src) >= structuralHdrLen && src[0] == structuralMagic0 &&
+		src[1] == structuralMagic1 && src[2] == structuralVersion
+}
+
 // StructuralColumn provides fail-closed O(1) random-access decoding and typed
 // timestamp scans over an encoded string column without allocating per row.
 type StructuralColumn struct {
@@ -220,20 +227,17 @@ func DecodeStructuralColumn(src []byte) (*StructuralColumn, error) {
 // caller-owned dst without allocating on the heap. Any truncation, unknown
 // version/kind, overflow, or trailing bytes fails closed and resets dst.
 func DecodeStructuralColumnInto(dst *StructuralColumn, src []byte) error {
-	return openStructuralColumnInto(dst, src, true)
+	return dst.open(src, true)
 }
 
-// openStructuralColumnInto parses src into caller-owned dst without heap
-// allocation. When validate is false (admitted data), it skips full-column
-// walks such as FSST byte validation.
-func openStructuralColumnInto(dst *StructuralColumn, src []byte, validate bool) error {
-	if dst == nil {
+// open parses src using the column's storage. Already admitted data can
+// skip full-column walks such as FSST code validation.
+func (c *StructuralColumn) open(src []byte, validate bool) error {
+	if c == nil {
 		return ErrStructuralCorrupt
 	}
-	dst.resetMetadata()
-	if len(src) < structuralHdrLen ||
-		src[0] != structuralMagic0 || src[1] != structuralMagic1 ||
-		src[2] != structuralVersion {
+	c.resetMetadata()
+	if !hasStructuralHeader(src) {
 		return ErrStructuralCorrupt
 	}
 	kind := StructuralKind(src[3])
@@ -241,31 +245,31 @@ func openStructuralColumnInto(dst *StructuralColumn, src []byte, validate bool) 
 	if rowCount > structuralMaxRows {
 		return ErrStructuralCorrupt
 	}
-	dst.kind = kind
-	dst.rows = int(rowCount)
-	dst.raw = src
+	c.kind = kind
+	c.rows = int(rowCount)
+	c.raw = src
 	body := src[structuralHdrLen:]
 	var err error
 	switch kind {
 	case StructuralRaw:
-		err = dst.parseRaw(body)
+		err = c.parseRaw(body)
 	case StructuralTimestamp:
-		err = dst.parseTimestamp(body)
+		err = c.parseTimestamp(body)
 	case StructuralUUID:
-		err = dst.parseUUID(body)
+		err = c.parseUUID(body)
 	case StructuralIP:
-		err = dst.parseIP(body)
+		err = c.parseIP(body)
 	case StructuralFSST:
-		err = dst.parseFSSTMode(body, validate)
+		err = c.parseFSSTMode(body, validate)
 	case StructuralALP:
-		err = dst.parseALP(body)
+		err = c.parseALP(body)
 	case StructuralVRT1:
-		err = dst.parseVRT1(body, validate)
+		err = c.parseVRT1(body, validate)
 	default:
 		err = ErrStructuralCorrupt
 	}
 	if err != nil {
-		dst.resetMetadata()
+		c.resetMetadata()
 		return err
 	}
 	return nil
@@ -584,10 +588,13 @@ func parseRawOffsets(src []byte, rows int) (rawOffsetIndex, []byte, error) {
 		return rawOffsetIndex{}, nil, ErrStructuralCorrupt
 	}
 	src = src[1:]
-	blocks := (rows + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
+	if uint64(rows) > 1<<32-1 {
+		return rawOffsetIndex{}, nil, ErrStructuralCorrupt
+	}
+	blocks := (uint64(rows) + structuralOffsetBlockRows - 1) / structuralOffsetBlockRows
 	basesBytes := blocks * 4
-	lensBytes := rows * int(lenWidth)
-	if len(src) < basesBytes+lensBytes {
+	lensBytes := uint64(rows) * uint64(lenWidth)
+	if basesBytes+lensBytes > uint64(len(src)) {
 		return rawOffsetIndex{}, nil, ErrStructuralCorrupt
 	}
 	idx := rawOffsetIndex{

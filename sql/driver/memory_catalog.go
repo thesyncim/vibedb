@@ -53,8 +53,8 @@ func (tc *tempCatalog) snapshotMemoryCatalog(deps []string) *pgCatalogSnapshot {
 }
 
 func (tc *tempCatalog) snapshotMemoryRelations() *pgCatalogSnapshot {
-	sequences := make([]SequenceInfo, 0, len(tc.sequences))
-	for name, seq := range tc.sequences {
+	sequences := make([]SequenceInfo, 0, tc.sequences.len())
+	for name, seq := range tc.sequences.all {
 		m := seq.Position()
 		sequences = append(sequences, SequenceInfo{Name: name, DataType: m.DataType, Start: m.Start, MinValue: m.MinValue, MaxValue: m.MaxValue, Increment: m.Increment, Cycle: m.Cycle, Cache: m.Cache, HasLast: m.Called, LastValue: m.Last})
 	}
@@ -62,7 +62,7 @@ func (tc *tempCatalog) snapshotMemoryRelations() *pgCatalogSnapshot {
 	snap.propertyGraphs = pgPropertyGraphRows(tc.propertyGraphs, snap.oids)
 	for i := range snap.sequences {
 		seq := &snap.sequences[i]
-		seq.owner = tc.sequences[seq.name].role
+		seq.owner = tc.sequences.get(seq.name).role
 	}
 	return snap
 }

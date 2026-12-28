@@ -47,8 +47,8 @@ func TestTypedTupleRoundTripAndProjection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateTypedTuple(schema, encoded); err != nil {
-		t.Fatalf("ValidateTypedTuple: %v", err)
+	if err := schema.ValidateTuple(encoded); err != nil {
+		t.Fatalf("ValidateTuple: %v", err)
 	}
 	decoded, err := DecodeTypedTupleInto(nil, schema, encoded)
 	if err != nil {
@@ -120,42 +120,42 @@ func TestTypedTupleFailClosedValidation(t *testing.T) {
 	}
 
 	// Truncated
-	if err := ValidateTypedTuple(schema, encoded[:len(encoded)-1]); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(encoded[:len(encoded)-1]); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("truncated: %v", err)
 	}
 	// Trailing byte
 	trailing := append(append([]byte(nil), encoded...), 0)
-	if err := ValidateTypedTuple(schema, trailing); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(trailing); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("trailing: %v", err)
 	}
 	// Bad magic
 	badMagic := append([]byte(nil), encoded...)
 	badMagic[0] = 'X'
-	if err := ValidateTypedTuple(schema, badMagic); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(badMagic); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("bad magic: %v", err)
 	}
 	// Bad version
 	badVer := append([]byte(nil), encoded...)
 	badVer[4] = 9
-	if err := ValidateTypedTuple(schema, badVer); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(badVer); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("bad version: %v", err)
 	}
 	// Non-zero flags
 	badFlags := append([]byte(nil), encoded...)
 	badFlags[5] = 1
-	if err := ValidateTypedTuple(schema, badFlags); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(badFlags); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("bad flags: %v", err)
 	}
 	// Non-zero unused NULL bitmap bit (colCount=7 -> bit 7 unused)
 	badBmp := append([]byte(nil), encoded...)
 	badBmp[typedTupleHeaderBytes] |= 0x80
-	if err := ValidateTypedTuple(schema, badBmp); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(badBmp); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("bad bitmap: %v", err)
 	}
 	// Invalid bool byte
 	badBool := append([]byte(nil), encoded...)
 	badBool[schema.fixedStart+int(schema.cols[2].offset)] = 2
-	if err := ValidateTypedTuple(schema, badBool); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(badBool); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("bad bool: %v", err)
 	}
 	// Non-zero NULL fixed slot
@@ -169,13 +169,13 @@ func TestTypedTupleFailClosedValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	nullEnc[schema.fixedStart] = 1
-	if err := ValidateTypedTuple(schema, nullEnc); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(nullEnc); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("non-zero NULL slot: %v", err)
 	}
 	// Non-monotonic text offset
 	badOff := append([]byte(nil), encoded...)
 	badOff[schema.varOffStart] = 0xff
-	if err := ValidateTypedTuple(schema, badOff); !errors.Is(err, ErrTypedTupleCorrupt) {
+	if err := schema.ValidateTuple(badOff); !errors.Is(err, ErrTypedTupleCorrupt) {
 		t.Fatalf("bad text offset: %v", err)
 	}
 	// Type mismatch

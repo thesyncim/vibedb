@@ -268,7 +268,7 @@ func TestFusedSQLCursorShedCarriesPinnedWitness(t *testing.T) {
 		request := &ReplicatedRequest{Operation: ReplicatedQueryLeader, Fence: state.Fence}
 		step := &ShardRequest{SQL: c.sql, Cursor: SQLCursorRequest{Op: SQLCursorNext, ID: c.id, PageBytes: 4096}}
 		response := server.stepSQLCursor(t.Context(), request, step, ReplicatedMemberState{}, direct, nil)
-		reply, err := semanticReplyFromExecutedResponse(response)
+		reply, err := response.semanticReply()
 		if err != nil || ValidateReplicatedReply(reply) != nil || reply.SQL == nil {
 			t.Fatalf("direct=%v invalid shed response: %v", direct, err)
 		}
@@ -299,16 +299,16 @@ func TestFusedSQLCursorCloseAndLostWitness(t *testing.T) {
 	serve := func() *ReplicatedResponse {
 		return server.stepSQLCursor(t.Context(), request, step, ReplicatedMemberState{}, true, nil)
 	}
-	if response := serve(); !validReplicatedResponse(response) || response.State != state || owner.probeCalls.Load() != 0 {
+	if response := serve(); !response.valid() || response.State != state || owner.probeCalls.Load() != 0 {
 		t.Fatalf("close: %+v", response)
 	}
 	step.Cursor.Op, step.Cursor.PageBytes = SQLCursorNext, 4096
-	if response := serve(); !validReplicatedResponse(response) || response.sqlResult == nil ||
+	if response := serve(); !response.valid() || response.sqlResult == nil ||
 		response.sqlResult.ErrorKind != ErrorCursorLost || owner.probeCalls.Load() != 1 {
 		t.Fatalf("missing: %+v", response)
 	}
 	owner.state.Status.Term++
-	if response := serve(); !validReplicatedResponse(response) || response.HasState || response.Refusal != ReplicatedRefusalUnavailable {
+	if response := serve(); !response.valid() || response.HasState || response.Refusal != ReplicatedRefusalUnavailable {
 		t.Fatalf("changed fence: %+v", response)
 	}
 }

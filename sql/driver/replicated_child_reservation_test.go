@@ -21,7 +21,7 @@ func childReservationCatalogFixture(t testing.TB) (catalogFile, ReplicatedApplyI
 	binding := testReplicatedBinding(181)
 	meta := &tableMeta{PrimaryKey: "/id", Storage: strings.Repeat("1", storageIdentityBytes*2),
 		Materialized: true, SealedRecoveryJournalBytes: ReplicatedUserRecoveryJournalBytes}
-	options, err := durable.NormalizeOptions(durableOptions(&table{meta: meta}))
+	options, err := durable.NormalizeOptions((&table{meta: meta}).durableOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func childReservationCatalogFixture(t testing.TB) (catalogFile, ReplicatedApplyI
 		t.Fatal(err)
 	}
 	reservedMeta := replicatedApplyMetaFromIdentity(reserved)
-	catalog := catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{"docs": meta},
+	catalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{"docs": meta}),
 		ShardStore: &ShardStoreIdentity{Distribution: distribution.DistributionName(binding.Distribution),
 			Shard: distribution.ShardID(binding.Shard), AllocationGeneration: distribution.ShardAllocationGeneration(binding.AllocationGeneration), LogID: base.LogID},
 		ReplicatedShardStore: &base, ReplicatedChildApply: &reservedMeta}

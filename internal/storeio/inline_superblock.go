@@ -145,7 +145,7 @@ func (d *InlineFreeDelta) Append(records []FreeDelta, pageSize uint32, fileEnd u
 		}
 		encodeInlineFreeDeltaRecord(next.records[rank*FreeDeltaRecordSize:], delta)
 	}
-	if err := validateInlineFreeDeltaRecords(&next, pageSize, fileEnd); err != nil {
+	if err := next.validateRecords(pageSize, fileEnd); err != nil {
 		return err
 	}
 	*d = next
@@ -302,7 +302,7 @@ func decodeInlineFreeDelta(src []byte, root InlineSuperblock) (InlineFreeDelta, 
 		count:        uint16(count),
 	}
 	copy(delta.records[:], src[inlineFreeDeltaRecordsOffset:usedEnd])
-	if err := validateInlineFreeDelta(&delta, &root); err != nil {
+	if err := delta.validate(&root); err != nil {
 		return InlineFreeDelta{}, fmt.Errorf("%w: %v", ErrFreeLogCorrupt, err)
 	}
 	return delta, nil
@@ -316,7 +316,7 @@ func encodeInlineFreeDeltaRecord(dst []byte, delta FreeDelta) {
 	binary.LittleEndian.PutUint64(dst[24:32], delta.Extent.RetiredGeneration)
 }
 
-func validateInlineFreeDelta(delta *InlineFreeDelta, root *InlineSuperblock) error {
+func (delta *InlineFreeDelta) validate(root *InlineSuperblock) error {
 	if int(delta.count) > InlineFreeDeltaCapacity {
 		return fmt.Errorf("%w: inline free capacity", ErrInvalidWrite)
 	}
@@ -335,8 +335,8 @@ func validateInlineFreeDelta(delta *InlineFreeDelta, root *InlineSuperblock) err
 			delta.externalPrev.LogicalID == delta.indexHead.LogicalID) {
 		return fmt.Errorf("%w: duplicate inline free reference", ErrInvalidWrite)
 	}
-	if err := validateInlineFreeDeltaRecords(
-		delta, root.PageSize, root.FileEnd,
+	if err := delta.validateRecords(
+		root.PageSize, root.FileEnd,
 	); err != nil {
 		return err
 	}
@@ -403,8 +403,8 @@ func validateInlineFreeRef(ref PageRef, kind PageKind, root *InlineSuperblock) e
 	return nil
 }
 
-func validateInlineFreeDeltaRecords(
-	delta *InlineFreeDelta, pageSize uint32, fileEnd uint64,
+func (delta *InlineFreeDelta) validateRecords(
+	pageSize uint32, fileEnd uint64,
 ) error {
 	var previousOffset uint64
 	var previousSetEnd uint64
@@ -482,7 +482,7 @@ func validateInlineSuperblock(root InlineSuperblock) error {
 	if err := validateStateRoot(root.State, root.FileEnd); err != nil {
 		return err
 	}
-	if err := validateInlineFreeDelta(&root.FreeDelta, &root); err != nil {
+	if err := root.FreeDelta.validate(&root); err != nil {
 		return err
 	}
 	return nil

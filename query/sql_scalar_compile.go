@@ -656,7 +656,7 @@ func (r *statementScalar) buildColumns(s *Statement, args []any) error {
 		}
 		node.bound = classifyLiteral(literal)
 		if node.operand.Kind == sqlast.OperandParam && node.sqlType.IsInteger() {
-			if err := coerceIntegerParameter(node); err != nil {
+			if err := node.coerceIntegerParameter(); err != nil {
 				return err
 			}
 		}

@@ -196,7 +196,7 @@ func BenchmarkRootVectorMembershipReplacement(b *testing.B) {
 	v.Sequence = 3
 	b.ReportAllocs()
 	for b.Loop() {
-		rv, err = replaceExactRootVectorAtomic(log, rv, path, v)
+		rv, err = log.replaceExactRootVectorAtomic(rv, path, v)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -236,7 +236,7 @@ func TestRootVectorReplacementAfterTornSecondBank(t *testing.T) {
 		t.Fatal(err)
 	}
 	v.Sequence = old.Sequence + 1
-	rv, err = replaceExactRootVectorAtomic(log, rv, path, v)
+	rv, err = log.replaceExactRootVectorAtomic(rv, path, v)
 	if err != nil {
 		t.Fatal(err)
 	}

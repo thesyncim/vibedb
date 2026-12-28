@@ -208,7 +208,7 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 		if s, ok := snaps.lookup(name); ok {
 			return s, nil
 		}
-		pt := d.tables[name]
+		pt := d.tables.get(name)
 		if pt == nil || pt.collection == nil {
 			snaps.set(name, nil)
 			return nil, nil
@@ -231,11 +231,11 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 
 	for fkIdx := range childTable.meta.ForeignKeys {
 		fk := &childTable.meta.ForeignKeys[fkIdx]
-		parentTable := d.tables[fk.RefTable]
+		parentTable := d.tables.get(fk.RefTable)
 		if parentTable == nil || parentTable.meta == nil {
 			return fmt.Errorf("%w: referenced table %q does not exist", ErrForeignKeyViolation, fk.RefTable)
 		}
-		isPK, indexName, perm, ok := matchUniqueBacking(parentTable.meta, fk.RefColumns)
+		isPK, indexName, perm, ok := parentTable.meta.matchUniqueBacking(fk.RefColumns)
 		if !ok {
 			return fmt.Errorf("%w: referenced table %q has no matching unique constraint for %q", ErrForeignKeyViolation, fk.RefTable, fk.Name)
 		}
@@ -306,9 +306,9 @@ func (d *database) validateInsertForeignKeysAutocommitLocked(
 				}
 				var exists bool
 				if direct && parentTable.collection != nil {
-					exists, err = collectionContainsKeyForTable(parentTable, keyBytes)
+					exists, err = parentTable.collectionContainsKey(keyBytes)
 				} else if parentSnap != nil {
-					exists, err = snapshotContainsKeyForTable(parentTable, parentSnap, keyBytes)
+					exists, err = parentTable.snapshotContainsKey(parentSnap, keyBytes)
 				}
 				if err != nil {
 					return err
@@ -362,11 +362,11 @@ func (d *database) validateExistingRowsForForeignKeyLocked(
 	if childTable == nil || childTable.collection == nil {
 		return nil
 	}
-	parentTable := d.tables[fk.RefTable]
+	parentTable := d.tables.get(fk.RefTable)
 	if parentTable == nil || parentTable.meta == nil {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, fk.RefTable)
 	}
-	isPK, indexName, perm, ok := matchUniqueBacking(parentTable.meta, fk.RefColumns)
+	isPK, indexName, perm, ok := parentTable.meta.matchUniqueBacking(fk.RefColumns)
 	if !ok {
 		return fmt.Errorf("%w: referenced table %q has no matching unique constraint", ErrInvalidForeignKey, fk.RefTable)
 	}
@@ -397,7 +397,7 @@ func (d *database) validateExistingRowsForForeignKeyLocked(
 	defer workspace.Release()
 	var masks []store.Mask
 
-	return rangeTableSnapshotRaw(childTable, childSnap, childTable.collection.MaxKeyBytes(), func(_, doc []byte) error {
+	return childTable.rangeSnapshotRaw(childSnap, childTable.collection.MaxKeyBytes(), func(_, doc []byte) error {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
@@ -416,7 +416,7 @@ func (d *database) validateExistingRowsForForeignKeyLocked(
 			if !ok {
 				return fkViolationError(childName, fk.Name, fk.RefTable)
 			}
-			exists, err := snapshotContainsKeyForTable(parentTable, parentSnap, keyBytes)
+			exists, err := parentTable.snapshotContainsKey(parentSnap, keyBytes)
 			if err != nil {
 				return err
 			}

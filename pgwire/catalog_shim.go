@@ -125,18 +125,18 @@ func buildCatalogShapes() []catalogShape {
 		}
 	}
 	return []catalogShape{
-		shape(`\l`, psqlListDatabases, captureNone, respondListDatabases),
-		shape(`\dn`, psqlListSchemas, captureNone, respondListSchemas),
-		shape(`\dt`, psqlListTables, captureNone, respondListRelations),
-		shape(`\di`, psqlListIndexes, captureNone, respondListIndexes),
-		shape(`\d`, psqlListRelations, captureNone, respondListRelations),
-		shape(`\dv`, psqlListViews, captureNone, respondListViews),
+		shape(`\l`, psqlListDatabases, captureNone, (*catalogAnswer).listDatabases),
+		shape(`\dn`, psqlListSchemas, captureNone, (*catalogAnswer).listSchemas),
+		shape(`\dt`, psqlListTables, captureNone, (*catalogAnswer).listRelations),
+		shape(`\di`, psqlListIndexes, captureNone, (*catalogAnswer).listIndexes),
+		shape(`\d`, psqlListRelations, captureNone, (*catalogAnswer).listRelations),
+		shape(`\dv`, psqlListViews, captureNone, (*catalogAnswer).listViews),
 		shape(`\df`, psqlListFunctions, captureNone, respondListFunctions),
-		shape(`\du`, psqlListRoles, captureNone, respondListRoles),
-		shape(`\d name: resolve oid`, psqlResolveOid, captureRelName, respondResolveOid),
-		shape(`\d name: pg_class row`, psqlTableDetail, captureOID, respondTableDetail),
-		shape(`\d name: pg_attribute rows`, psqlTableColumns, captureOID, respondTableColumns),
-		shape(`\d name: index list`, psqlTableIndexes, captureOID, respondTableIndexes),
+		shape(`\du`, psqlListRoles, captureNone, (*catalogAnswer).listRoles),
+		shape(`\d name: resolve oid`, psqlResolveOid, captureRelName, (*catalogAnswer).resolveOID),
+		shape(`\d name: pg_class row`, psqlTableDetail, captureOID, (*catalogAnswer).tableDetail),
+		shape(`\d name: pg_attribute rows`, psqlTableColumns, captureOID, (*catalogAnswer).tableColumns),
+		shape(`\d name: index list`, psqlTableIndexes, captureOID, (*catalogAnswer).tableIndexes),
 		shape(`\d name: foreign keys`, psqlTableForeignKeys, captureOID, respondTableForeignKeys),
 		shape(`\d name: referencing foreign keys`, psqlTableReferencedBy, captureOID, respondTableReferencedBy),
 		shape(`\d name: row policies`, psqlTablePolicies, captureOID, respondTablePolicies),
@@ -144,7 +144,7 @@ func buildCatalogShapes() []catalogShape {
 		shape(`\d name: publications`, psqlTablePublications, captureOID, respondTablePublications),
 		shape(`\d name: inheritance parents`, psqlTableInheritanceParents, captureOID, respondTableInheritanceParents),
 		shape(`\d name: partition children`, psqlTablePartitionChildren, captureOID, respondTablePartitionChildren),
-		shape(`JDBC tables public`, jdbcPublicTables, captureNone, respondJDBCPublicTables),
+		shape(`JDBC tables public`, jdbcPublicTables, captureNone, (*catalogAnswer).jdbcPublicTables),
 	}
 }
 
@@ -435,7 +435,7 @@ func textCols(names ...string) []column {
 	return cols
 }
 
-func respondListDatabases(a *catalogAnswer, _ string) *fixedResult {
+func (a *catalogAnswer) listDatabases(_ string) *fixedResult {
 	// One database row: the catalog this server was opened over, presented
 	// under the name the session connected to. Encoding is genuinely UTF8 —
 	// the server refuses every other client_encoding — and the locale and ACL
@@ -452,7 +452,7 @@ func respondListDatabases(a *catalogAnswer, _ string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-func respondListSchemas(a *catalogAnswer, _ string) *fixedResult {
+func (a *catalogAnswer) listSchemas(_ string) *fixedResult {
 	cols := textCols("Name", "Owner")
 	b := newCatalogRowBuilder(len(cols), 1)
 	b.add("public")
@@ -460,9 +460,9 @@ func respondListSchemas(a *catalogAnswer, _ string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-// respondListRelations serves both \dt and \d with no pattern: this catalog
+// listRelations serves both \dt and \d with no pattern: this catalog
 // holds tables and nothing else, so the two relation lists are the same list.
-func respondListRelations(a *catalogAnswer, _ string) *fixedResult {
+func (a *catalogAnswer) listRelations(_ string) *fixedResult {
 	cols := textCols("Schema", "Name", "Type", "Owner")
 	b := newCatalogRowBuilder(len(cols), len(a.tables))
 	for i := range a.tables {
@@ -474,7 +474,7 @@ func respondListRelations(a *catalogAnswer, _ string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-func respondListViews(a *catalogAnswer, _ string) *fixedResult {
+func (a *catalogAnswer) listViews(_ string) *fixedResult {
 	cols := textCols("Schema", "Name", "Type", "Owner")
 	b := newCatalogRowBuilder(len(cols), len(a.views))
 	for i := range a.views {
@@ -495,7 +495,7 @@ func respondListFunctions(*catalogAnswer, string) *fixedResult {
 	)
 }
 
-func respondListRoles(a *catalogAnswer, _ string) *fixedResult {
+func (a *catalogAnswer) listRoles(_ string) *fixedResult {
 	cols := []column{
 		{name: "rolname", typ: typeText},
 		{name: "rolsuper", typ: typeBool},
@@ -530,7 +530,7 @@ func respondListRoles(a *catalogAnswer, _ string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-func respondListIndexes(a *catalogAnswer, _ string) *fixedResult {
+func (a *catalogAnswer) listIndexes(_ string) *fixedResult {
 	// Each table contributes its synthetic primary-key index plus its declared
 	// exact indexes. psql's query orders by (schema, name); the single schema
 	// makes that an order by index name.
@@ -560,7 +560,7 @@ func respondListIndexes(a *catalogAnswer, _ string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-func respondResolveOid(a *catalogAnswer, name string) *fixedResult {
+func (a *catalogAnswer) resolveOID(name string) *fixedResult {
 	cols := []column{
 		{name: "oid", typ: typeInt8},
 		{name: "nspname", typ: typeText},
@@ -584,7 +584,7 @@ func respondResolveOid(a *catalogAnswer, name string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-func respondTableDetail(a *catalogAnswer, capture string) *fixedResult {
+func (a *catalogAnswer) tableDetail(capture string) *fixedResult {
 	cols := []column{
 		{name: "relchecks", typ: typeInt8},
 		{name: "relkind", typ: typeText},
@@ -636,7 +636,7 @@ func respondTableDetail(a *catalogAnswer, capture string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-func respondTableColumns(a *catalogAnswer, capture string) *fixedResult {
+func (a *catalogAnswer) tableColumns(capture string) *fixedResult {
 	cols := []column{
 		{name: "attname", typ: typeText},
 		{name: "format_type", typ: typeText},
@@ -664,7 +664,7 @@ func respondTableColumns(a *catalogAnswer, capture string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-func respondTableIndexes(a *catalogAnswer, capture string) *fixedResult {
+func (a *catalogAnswer) tableIndexes(capture string) *fixedResult {
 	cols := []column{
 		{name: "relname", typ: typeText},
 		{name: "indisprimary", typ: typeBool},

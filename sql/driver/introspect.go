@@ -173,9 +173,9 @@ func (s *Session) Views(ctx context.Context) ([]ViewInfo, error) {
 	return catalogViewInfos(d.catalog.Views), nil
 }
 
-func catalogViewInfos(views map[string]*viewMeta) []ViewInfo {
-	out := make([]ViewInfo, 0, len(views))
-	for name, meta := range views {
+func catalogViewInfos(views *nameTable[*viewMeta]) []ViewInfo {
+	out := make([]ViewInfo, 0, views.len())
+	for name, meta := range views.all {
 		info := ViewInfo{
 			Name:    name,
 			Query:   meta.Query,
@@ -209,25 +209,25 @@ func (s *Session) Tables(ctx context.Context) ([]TableInfo, error) {
 	if s.conn.tx != nil && s.conn.tx.ddl != nil {
 		perm = s.conn.tx.shadowTablesInfoLocked()
 	} else {
-		perm = make([]TableInfo, 0, len(d.catalog.Tables))
-		for name, meta := range d.catalog.Tables {
+		perm = make([]TableInfo, 0, d.catalog.Tables.len())
+		for name, meta := range d.catalog.Tables.all {
 			perm = append(perm, tableInfoFromMeta(name, meta))
 		}
 	}
-	if s.conn.temps == nil || len(s.conn.temps.tables) == 0 {
+	if s.conn.temps == nil || s.conn.temps.tables.len() == 0 {
 		slices.SortFunc(perm, func(a, b TableInfo) int {
 			return strings.Compare(a.Name, b.Name)
 		})
 		return perm, nil
 	}
-	out := make([]TableInfo, 0, len(perm)+len(s.conn.temps.tables))
+	out := make([]TableInfo, 0, len(perm)+s.conn.temps.tables.len())
 	for _, info := range perm {
-		if s.conn.temps.tables[info.Name] != nil {
+		if s.conn.temps.tables.get(info.Name) != nil {
 			continue // shadowed by session temporary table
 		}
 		out = append(out, info)
 	}
-	for name, tbl := range s.conn.temps.tables {
+	for name, tbl := range s.conn.temps.tables.all {
 		out = append(out, tableInfoFromMeta(name, tbl.meta))
 	}
 	slices.SortFunc(out, func(a, b TableInfo) int {

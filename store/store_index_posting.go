@@ -24,7 +24,7 @@ type storeIndexPostingNode struct {
 	slots [1 << storeIndexTrieBits]storeIndexPostingSlot
 }
 
-func storeIndexPostingLookup(root *storeIndexPostingNode, hash uint64) (storeIndexMasks, bool) {
+func (root *storeIndexPostingNode) lookup(hash uint64) (storeIndexMasks, bool) {
 	for shift := uint(0); root != nil; shift += storeIndexTrieBits {
 		slot := root.slots[(hash>>shift)&storeIndexTrieMask]
 		if slot.leaf != nil {
@@ -38,25 +38,24 @@ func storeIndexPostingLookup(root *storeIndexPostingNode, hash uint64) (storeInd
 	return storeIndexMasks{}, false
 }
 
-func storeIndexPostingSetMask(root *storeIndexPostingNode, hash uint64, chunk uint32, change uint64, present bool) *storeIndexPostingNode {
-	masks, _ := storeIndexPostingLookup(root, hash)
+func (root *storeIndexPostingNode) setMask(hash uint64, chunk uint32, change uint64, present bool) *storeIndexPostingNode {
+	masks, _ := root.lookup(hash)
 	if present {
 		masks = masks.update(chunk, change, 0)
 	} else {
 		masks = masks.update(chunk, 0, change)
 	}
 	if masks.empty() {
-		return storeIndexPostingDelete(root, 0, hash)
+		return root.delete(0, hash)
 	}
-	return storeIndexPostingInsert(root, 0, &storeIndexPostingLeaf{hash: hash, masks: masks})
+	return root.insert(0, &storeIndexPostingLeaf{hash: hash, masks: masks})
 }
 
-// storeIndexPostingUpdatePair applies one delete/update on oldHash and one
+// updatePair applies one delete/update on oldHash and one
 // insert/update on nextHash (with oldHash != nextHash) in a single path-copy
 // pass, avoiding allocating and immediately discarding an intermediate root
 // node on every indexed column update.
-func storeIndexPostingUpdatePair(
-	root *storeIndexPostingNode,
+func (root *storeIndexPostingNode) updatePair(
 	shift uint,
 	oldHash uint64, oldLeaf *storeIndexPostingLeaf,
 	nextHash uint64, nextLeaf *storeIndexPostingLeaf,
@@ -68,33 +67,33 @@ func storeIndexPostingUpdatePair(
 		if root != nil {
 			out = *root
 		}
-		out.slots[i1] = storeIndexPostingApplySlot(out.slots[i1], shift+storeIndexTrieBits, oldHash, oldLeaf)
-		out.slots[i2] = storeIndexPostingApplySlot(out.slots[i2], shift+storeIndexTrieBits, nextHash, nextLeaf)
-		if oldLeaf == nil && nextLeaf == nil && storeIndexPostingNodeEmpty(&out) {
+		out.slots[i1] = out.slots[i1].apply(shift+storeIndexTrieBits, oldHash, oldLeaf)
+		out.slots[i2] = out.slots[i2].apply(shift+storeIndexTrieBits, nextHash, nextLeaf)
+		if oldLeaf == nil && nextLeaf == nil && out.empty() {
 			return nil
 		}
 		return &out
 	}
 	if oldLeaf == nil {
-		root = storeIndexPostingDelete(root, shift, oldHash)
+		root = root.delete(shift, oldHash)
 	} else {
-		root = storeIndexPostingInsert(root, shift, oldLeaf)
+		root = root.insert(shift, oldLeaf)
 	}
 	if nextLeaf == nil {
-		return storeIndexPostingDelete(root, shift, nextHash)
+		return root.delete(shift, nextHash)
 	}
-	return storeIndexPostingInsert(root, shift, nextLeaf)
+	return root.insert(shift, nextLeaf)
 }
 
-func storeIndexPostingApplySlot(slot storeIndexPostingSlot, nextShift uint, hash uint64, leaf *storeIndexPostingLeaf) storeIndexPostingSlot {
+func (slot storeIndexPostingSlot) apply(nextShift uint, hash uint64, leaf *storeIndexPostingLeaf) storeIndexPostingSlot {
 	if leaf == nil {
 		if slot.child != nil {
-			next := storeIndexPostingDelete(slot.child, nextShift, hash)
+			next := slot.child.delete(nextShift, hash)
 			if next == slot.child {
 				return slot
 			}
 			slot.child = next
-			if single, ok := storeIndexPostingSingleton(next); ok {
+			if single, ok := next.singleton(); ok {
 				return storeIndexPostingSlot{leaf: single}
 			}
 			return slot
@@ -105,7 +104,7 @@ func storeIndexPostingApplySlot(slot storeIndexPostingSlot, nextShift uint, hash
 		return slot
 	}
 	if slot.child != nil {
-		slot.child = storeIndexPostingInsert(slot.child, nextShift, leaf)
+		slot.child = slot.child.insert(nextShift, leaf)
 		return slot
 	}
 	if slot.leaf == nil || slot.leaf.hash == hash {
@@ -130,7 +129,7 @@ func storeIndexPostingSplit(shift uint, a, b *storeIndexPostingLeaf) *storeIndex
 	return node
 }
 
-func storeIndexPostingInsert(root *storeIndexPostingNode, shift uint, add *storeIndexPostingLeaf) *storeIndexPostingNode {
+func (root *storeIndexPostingNode) insert(shift uint, add *storeIndexPostingLeaf) *storeIndexPostingNode {
 	var out storeIndexPostingNode
 	if root != nil {
 		out = *root
@@ -138,7 +137,7 @@ func storeIndexPostingInsert(root *storeIndexPostingNode, shift uint, add *store
 	i := (add.hash >> shift) & storeIndexTrieMask
 	slot := out.slots[i]
 	if slot.child != nil {
-		slot.child = storeIndexPostingInsert(slot.child, shift+storeIndexTrieBits, add)
+		slot.child = slot.child.insert(shift+storeIndexTrieBits, add)
 		out.slots[i] = slot
 		return &out
 	}
@@ -151,19 +150,19 @@ func storeIndexPostingInsert(root *storeIndexPostingNode, shift uint, add *store
 	return &out
 }
 
-func storeIndexPostingDelete(root *storeIndexPostingNode, shift uint, hash uint64) *storeIndexPostingNode {
+func (root *storeIndexPostingNode) delete(shift uint, hash uint64) *storeIndexPostingNode {
 	if root == nil {
 		return nil
 	}
 	i := (hash >> shift) & storeIndexTrieMask
 	slot := root.slots[i]
 	if slot.child != nil {
-		next := storeIndexPostingDelete(slot.child, shift+storeIndexTrieBits, hash)
+		next := slot.child.delete(shift+storeIndexTrieBits, hash)
 		if next == slot.child {
 			return root
 		}
 		slot.child = next
-		if leaf, ok := storeIndexPostingSingleton(next); ok {
+		if leaf, ok := next.singleton(); ok {
 			slot = storeIndexPostingSlot{leaf: leaf}
 		}
 	} else {
@@ -174,13 +173,13 @@ func storeIndexPostingDelete(root *storeIndexPostingNode, shift uint, hash uint6
 	}
 	out := *root
 	out.slots[i] = slot
-	if storeIndexPostingNodeEmpty(&out) {
+	if out.empty() {
 		return nil
 	}
 	return &out
 }
 
-func storeIndexPostingNodeEmpty(node *storeIndexPostingNode) bool {
+func (node *storeIndexPostingNode) empty() bool {
 	for i := range node.slots {
 		if node.slots[i].child != nil || node.slots[i].leaf != nil {
 			return false
@@ -189,7 +188,7 @@ func storeIndexPostingNodeEmpty(node *storeIndexPostingNode) bool {
 	return true
 }
 
-func storeIndexPostingSingleton(node *storeIndexPostingNode) (*storeIndexPostingLeaf, bool) {
+func (node *storeIndexPostingNode) singleton() (*storeIndexPostingLeaf, bool) {
 	if node == nil {
 		return nil, false
 	}

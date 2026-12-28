@@ -67,8 +67,7 @@ func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) 
 	return node
 }
 
-func evalDistributedJoinStepWithSets(
-	out *joinStepEval,
+func (out *joinStepEval) evaluateWithSets(
 	left, right *JoinTreeNode,
 	leftSet, rightSet ColSet,
 	joinType JoinType,
@@ -88,11 +87,10 @@ func evalDistributedJoinStepWithSets(
 		}
 		incEval = &incVal
 	}
-	return evalDistributedJoinStepWithIncumbent(out, left, right, leftSet, rightSet, joinType, preds, relations, cfg, obj, incEval)
+	return out.evaluateWithIncumbent(left, right, leftSet, rightSet, joinType, preds, relations, cfg, obj, incEval)
 }
 
-func evalDistributedJoinStepWithIncumbent(
-	out *joinStepEval,
+func (out *joinStepEval) evaluateWithIncumbent(
 	left, right *JoinTreeNode,
 	leftSet, rightSet ColSet,
 	joinType JoinType,

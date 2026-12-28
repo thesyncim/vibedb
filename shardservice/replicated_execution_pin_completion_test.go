@@ -129,7 +129,7 @@ func TestExecutionPinCompletionNativeWireGrammar(t *testing.T) {
 			if err != nil || !validReplicatedCompletionResult(view) {
 				t.Fatalf("operation=%d code=%d valid proof rejected: %v", sample.proof.Operation, code, err)
 			}
-			state := replicatedStateAtApplied(replicatedWireState(testReplicatedServingState()), sample.applied)
+			state := replicatedWireState(testReplicatedServingState()).atApplied(sample.applied)
 			response := &ReplicatedResponse{Kind: ReplicatedCompletion, HasState: true, State: state,
 				RequestDigest: [32]byte{1}, Completion: envelope,
 				Outcome: raftserve.Outcome{Code: raftserve.OutcomeCompletion, AppliedIndex: sample.applied,

@@ -3,6 +3,7 @@ package storeio
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"math/bits"
 )
 
@@ -75,45 +76,42 @@ func (c *StructuralColumn) CountTimestampRange(lo, hi int64, loIncl, hiIncl bool
 	return countPackedRangeScalar(c.tsData, c.rows, c.tsWidth, loUnit, hiUnit), nil
 }
 
+// clampTimestampUnitBounds converts signed nanosecond bounds into unsigned
+// delta bounds relative to c.tsBase without int64 overflow even for
+// math.MinInt64 / math.MaxInt64 or negative/pre-1970 query endpoints.
 func (c *StructuralColumn) clampTimestampUnitBounds(lo, hi int64, loIncl, hiIncl bool) (uint64, uint64, bool) {
-	// Work in signed delta space relative to tsBase using floor/ceil division
-	// so non-aligned nanosecond bounds are exact.
-	scale := c.tsScale
-	var loDelta int64
+	scale := uint64(c.tsScale)
 	if !loIncl {
-		if lo == 1<<63-1 {
+		if lo == math.MaxInt64 {
 			return 0, 0, false
 		}
 		lo++
 	}
-	if lo <= c.tsBase {
-		loDelta = 0
-	} else {
-		diff := lo - c.tsBase
-		loDelta = (diff + scale - 1) / scale
-	}
-
 	if !hiIncl {
-		if hi == -1<<63 {
+		if hi == math.MinInt64 {
 			return 0, 0, false
 		}
 		hi--
 	}
-	if hi < c.tsBase {
+	if lo > hi || hi < c.tsBase {
 		return 0, 0, false
 	}
-	hiDelta := (hi - c.tsBase) / scale
-	if hiDelta < loDelta {
+	var loU uint64
+	if lo > c.tsBase {
+		diff := uint64(lo) - uint64(c.tsBase)
+		loU = (diff-1)/scale + 1
+		if loU > c.tsMaxDelta {
+			return 0, 0, false
+		}
+	}
+	hiU := (uint64(hi) - uint64(c.tsBase)) / scale
+	if hiU < loU {
 		return 0, 0, false
 	}
-	if uint64(loDelta) > c.tsMaxDelta {
-		return 0, 0, false
-	}
-	hiU := uint64(hiDelta)
 	if hiU > c.tsMaxDelta {
 		hiU = c.tsMaxDelta
 	}
-	return uint64(loDelta), hiU, true
+	return loU, hiU, true
 }
 
 // --- Timestamp encoder/decoder (FOR-delta bit-packed) ---

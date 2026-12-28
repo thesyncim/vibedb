@@ -121,11 +121,7 @@ func ValidatePrimaryExactLeafPageLoaded(
 func openPrimaryExactLeafPagePayload(
 	header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds,
 ) ([]byte, error) {
-	if header.StoreID != bounds.StoreID ||
-		header.Generation != expected.Generation ||
-		header.LogicalID != expected.LogicalID ||
-		header.PageSize != expected.Length ||
-		header.Kind != PagePrimaryExactLeaf ||
+	if !header.matches(bounds.StoreID, expected) ||
 		len(payload) < indexTermLeafHeaderBytes ||
 		len(payload) > IndexTermLeafMaxBytes {
 		return nil, primaryExactCorrupt("leaf envelope")
@@ -223,11 +219,7 @@ func ValidatePrimaryExactRootPageLoaded(
 func openPrimaryExactRootPagePayload(
 	header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds, detach bool,
 ) (PrimaryExactRootView, error) {
-	if header.StoreID != bounds.StoreID ||
-		header.Generation != expected.Generation ||
-		header.LogicalID != expected.LogicalID ||
-		header.PageSize != expected.Length ||
-		header.Kind != PagePrimaryExactRoot ||
+	if !header.matches(bounds.StoreID, expected) ||
 		len(payload) != primaryExactRootHeaderBytes+
 			int(bounds.IndexCount)*primaryExactRootEntryBytes ||
 		binary.LittleEndian.Uint32(payload[0:4]) != primaryExactVersion ||
@@ -474,11 +466,7 @@ func ValidatePrimaryExactCatalogPageLoaded(
 func openPrimaryExactCatalogPagePayload(
 	header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds,
 ) (PrimaryExactCatalogView, error) {
-	if header.StoreID != bounds.StoreID ||
-		header.Generation != expected.Generation ||
-		header.LogicalID != expected.LogicalID ||
-		header.PageSize != expected.Length ||
-		header.Kind != PagePrimaryExactCatalog ||
+	if !header.matches(bounds.StoreID, expected) ||
 		len(payload) < primaryExactCatalogHeaderBytes ||
 		binary.LittleEndian.Uint32(payload[0:4]) != primaryExactVersion ||
 		payload[4] > 1 || payload[5] > 1 || payload[6] > 1 || payload[4] != 0 && (payload[5] != 0 || payload[6] != 0) || payload[7] != 0 ||
@@ -599,10 +587,9 @@ func validPrimaryExactRef(
 		return false
 	}
 	layout, err := MutableStoreLayout(bounds.AllocationQuantum)
-	length := uint64(ref.Length)
 	return err == nil && ref.Offset >= layout.DataStart &&
 		ref.Offset%uint64(bounds.AllocationQuantum) == 0 &&
-		length <= bounds.FileEnd && ref.Offset <= bounds.FileEnd-length
+		ref.fitsIn(bounds.FileEnd)
 }
 
 func primaryExactCorrupt(what string) error {

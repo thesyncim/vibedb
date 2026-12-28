@@ -77,7 +77,7 @@ func (b *joinPairBudget) configure(limit int64) {
 
 func (b *joinPairBudget) begin(p *plan, join *planJoin) {
 	b.base = b.used
-	b.perPair = joinPairBytesPerRow(p, join)
+	b.perPair = p.joinPairBytesPerRow(join)
 	b.active = true
 }
 
@@ -177,7 +177,7 @@ func (b *joinPairBudget) admitText(bytes int) error {
 	return nil
 }
 
-func joinPairBytesPerRow(p *plan, join *planJoin) int64 {
+func (p *plan) joinPairBytesPerRow(join *planJoin) int64 {
 	// Fixed pair addresses, the identity selection, one scalar per value and
 	// numeric column, the borrowed RawValue columns used to classify late
 	// values, and the one reused numeric RawValue gather. Decoded escaped text

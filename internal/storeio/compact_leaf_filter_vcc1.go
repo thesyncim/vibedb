@@ -5,7 +5,7 @@ import (
 	"math/bits"
 )
 
-func vcc1HasFlag(v *CompactPrimaryStripeView) bool {
+func (v *CompactPrimaryStripeView) hasVCC1() bool {
 	return v != nil && len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
 }
 
@@ -165,7 +165,7 @@ func resolveVCC1DictIDAt(refs *[vccMaxRefHoles]compactStreamView, refCount, hole
 
 // decodeCrossDeltaValueAt decodes a CrossDelta stream st at row given validated
 // refs (handling both direct base references and multi-hop CrossDelta chains).
-func decodeCrossDeltaValueAt(st *compactStreamView, refs *[vccMaxRefHoles]compactStreamView, refCount, row int) (val int64, isDate, ok bool) {
+func (st *compactStreamView) decodeCrossDeltaValueAt(refs *[vccMaxRefHoles]compactStreamView, refCount, row int) (val int64, isDate, ok bool) {
 	if st.kind != compactStreamCrossDelta || len(st.data) < vccCrossDeltaHdrBytes {
 		return 0, false, false
 	}
@@ -179,7 +179,7 @@ func decodeCrossDeltaValueAt(st *compactStreamView, refs *[vccMaxRefHoles]compac
 
 // decodeCrossFDValueIDAt decodes a CrossFD stream st's dictionary ID at row
 // given validated refs.
-func decodeCrossFDValueIDAt(st *compactStreamView, refs *[vccMaxRefHoles]compactStreamView, refCount, row int) (int, bool) {
+func (st *compactStreamView) decodeCrossFDValueIDAt(refs *[vccMaxRefHoles]compactStreamView, refCount, row int) (int, bool) {
 	if st.kind != compactStreamCrossFD || len(st.data) < vccCrossFDHdrBytes {
 		return 0, false
 	}
@@ -199,7 +199,7 @@ func appendStreamValueVCC1(dst []byte, st *compactStreamView, row int, sc *LateM
 		if sc == nil || !sc.vccRefValid {
 			return dst, false
 		}
-		val, isDate, ok := decodeCrossDeltaValueAt(st, &sc.vccRefs, sc.vccRefCount, row)
+		val, isDate, ok := st.decodeCrossDeltaValueAt(&sc.vccRefs, sc.vccRefCount, row)
 		if !ok {
 			return dst, false
 		}
@@ -211,7 +211,7 @@ func appendStreamValueVCC1(dst []byte, st *compactStreamView, row int, sc *LateM
 		if sc == nil || !sc.vccRefValid {
 			return dst, false
 		}
-		bID, ok := decodeCrossFDValueIDAt(st, &sc.vccRefs, sc.vccRefCount, row)
+		bID, ok := st.decodeCrossFDValueIDAt(&sc.vccRefs, sc.vccRefCount, row)
 		if !ok {
 			return dst, false
 		}
@@ -266,8 +266,7 @@ func vcc1CrossDeltaExcSeek(excData []byte, excCount, targetRow int, curIdx *int)
 // translating the predicate's matching colB dictID bitmap through fdMap onto
 // refHole's packed dictionary IDs (zero string decoding per row, single
 // advancing exception cursor, 0 B/0 allocs warm).
-func evalCrossFDPredicateOnChunk(
-	st *compactStreamView,
+func (st *compactStreamView) evalCrossFDPredicateOnChunk(
 	p *LeafPredicate,
 	base, chunkRows int,
 	mask *leafSelMask,
@@ -294,7 +293,7 @@ func evalCrossFDPredicateOnChunk(
 			clear(sc.dictMatch[:])
 			for id := range st.dictCount {
 				entry, ok := st.dictionaryEntry(id)
-				if ok && evalPredicateOnValue(p, entry, true) {
+				if ok && p.matchesValue(entry, true) {
 					sc.dictMatch[id>>6] |= uint64(1) << uint(id&63)
 				}
 			}
@@ -413,7 +412,7 @@ func evalCrossFDPredicateOnChunk(
 				continue
 			}
 			sc.rawBuf = raw
-			if !evalPredicateOnValue(p, raw, true) {
+			if !p.matchesValue(raw, true) {
 				mask.clearBit(local)
 			}
 		}
@@ -424,8 +423,7 @@ func evalCrossFDPredicateOnChunk(
 // evalCrossDeltaPredicateOnChunk evaluates predicates over a CrossDelta column
 // directly in int64 arithmetic when !isDate (zero ASCII formatting, single
 // advancing exception cursor, 0 B/0 allocs warm).
-func evalCrossDeltaPredicateOnChunk(
-	st *compactStreamView,
+func (st *compactStreamView) evalCrossDeltaPredicateOnChunk(
 	p *LeafPredicate,
 	base, chunkRows int,
 	mask *leafSelMask,
@@ -542,7 +540,7 @@ func evalCrossDeltaPredicateOnChunk(
 				continue
 			}
 			sc.rawBuf = raw
-			if !evalPredicateOnValue(p, raw, true) {
+			if !p.matchesValue(raw, true) {
 				mask.clearBit(local)
 			}
 		}
@@ -550,9 +548,9 @@ func evalCrossDeltaPredicateOnChunk(
 	return true
 }
 
-// vcc1AggStreamRow aggregates one row of a CrossDelta or CrossFD stream with
+// aggVCC1Row aggregates one row of a CrossDelta or CrossFD stream with
 // zero JSON parsing and zero heap allocations warm.
-func vcc1AggStreamRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *LeafAggAcc, sc *LateMatScratch) bool {
+func (st *compactStreamView) aggVCC1Row(sp *LeafAggSpec, row int, acc *LeafAggAcc, sc *LateMatScratch) bool {
 	if sc == nil || !sc.vccRefValid {
 		return false
 	}
@@ -562,23 +560,23 @@ func vcc1AggStreamRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *Leaf
 			acc.Count++
 			return true
 		}
-		val, isDate, ok := decodeCrossDeltaValueAt(st, &sc.vccRefs, sc.vccRefCount, row)
+		val, isDate, ok := st.decodeCrossDeltaValueAt(&sc.vccRefs, sc.vccRefCount, row)
 		if !ok {
 			return false
 		}
 		if !isDate && (sp.Op == LeafAggSumInt || sp.Op == LeafAggMinInt || sp.Op == LeafAggMaxInt) {
-			return aggAddInt(acc, val, sp.Op)
+			return acc.addInt(val, sp.Op)
 		}
 		if isDate {
 			raw := appendCompactDate(sc.rawBuf[:0], int32(val))
 			sc.rawBuf = raw
-			return aggRawValue(sp, raw, acc)
+			return sp.aggregateRaw(raw, acc)
 		}
 		raw := AppendCanonicalInt(sc.rawBuf[:0], val)
 		sc.rawBuf = raw
-		return aggRawValue(sp, raw, acc)
+		return sp.aggregateRaw(raw, acc)
 	case compactStreamCrossFD:
-		bID, ok := decodeCrossFDValueIDAt(st, &sc.vccRefs, sc.vccRefCount, row)
+		bID, ok := st.decodeCrossFDValueIDAt(&sc.vccRefs, sc.vccRefCount, row)
 		if !ok {
 			return false
 		}
@@ -586,7 +584,7 @@ func vcc1AggStreamRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *Leaf
 		if !ok {
 			return false
 		}
-		return aggRawValue(sp, raw, acc)
+		return sp.aggregateRaw(raw, acc)
 	default:
 		return false
 	}
@@ -595,8 +593,7 @@ func vcc1AggStreamRow(st *compactStreamView, sp *LeafAggSpec, row int, acc *Leaf
 // aggCrossDeltaGroupOnChunk fuses COUNT/SUM/MIN/MAX over a CrossDelta integer
 // column in one pass with hoisted directFOR ref decode and a single advancing
 // exception cursor (zero per-row ref-chain walk or binary search).
-func aggCrossDeltaGroupOnChunk(
-	st *compactStreamView,
+func (st *compactStreamView) aggCrossDeltaGroupOnChunk(
 	specs []LeafAggSpec,
 	acc []LeafAggAcc,
 	groupMask uint32,
@@ -744,8 +741,7 @@ func aggCrossDeltaGroupOnChunk(
 // aggCrossFDGroupOnChunk fuses COUNT over a CrossFD dictionary column by
 // mapping non-null colB dictIDs through fdMap onto refHole's packed IDs
 // with an advancing exception cursor (zero string decoding per row).
-func aggCrossFDGroupOnChunk(
-	st *compactStreamView,
+func (st *compactStreamView) aggCrossFDGroupOnChunk(
 	specs []LeafAggSpec,
 	acc []LeafAggAcc,
 	groupMask uint32,

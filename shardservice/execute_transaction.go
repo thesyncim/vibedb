@@ -247,7 +247,7 @@ func (c *shardConn) stageManifestSegment(req *ShardRequest) *ShardResponse {
 		return transactionError(distributedtxn.ErrJournalConflict)
 	}
 	scratch := borrowTransactionManifestScratch()
-	defer releaseTransactionManifestScratch(scratch)
+	defer scratch.release()
 	if _, err := c.server.journal.StageManifestSegment(
 		tx.ID, tx.ManifestSegment, scratch.targets[:], scratch.identities[:],
 	); err != nil {
@@ -290,7 +290,7 @@ func (c *shardConn) stageManifestCoordinator(req *ShardRequest) *ShardResponse {
 		return transactionError(err)
 	}
 	scratch := borrowTransactionManifestScratch()
-	defer releaseTransactionManifestScratch(scratch)
+	defer scratch.release()
 	if status.CoordinatorState != distributedtxn.CoordinatorStaging {
 		page, pageErr := c.server.journal.ManifestPage(
 			record.ID, 0, scratch.targets[:], scratch.identities[:])
@@ -323,7 +323,7 @@ func (c *shardConn) readManifestSegment(id distributedtxn.ID, index uint32) *Sha
 		return transactionError(distributedtxn.ErrJournalNotFound)
 	}
 	scratch := borrowTransactionManifestScratch()
-	defer releaseTransactionManifestScratch(scratch)
+	defer scratch.release()
 	page, err := c.server.journal.ManifestPage(
 		id, index, scratch.targets[:], scratch.identities[:])
 	if err != nil {

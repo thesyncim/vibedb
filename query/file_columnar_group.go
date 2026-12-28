@@ -367,7 +367,7 @@ func (g *columnarGroupTable) mergeEntry(src *columnarGroupTable, se *columnarGro
 			if planCols[ci].agg == aggNone {
 				continue
 			}
-			if !mergeColumnarAggState(&dstAggs[ci], &srcAggs[ci]) {
+			if !dstAggs[ci].merge(&srcAggs[ci]) {
 				return false
 			}
 		}
@@ -575,7 +575,7 @@ func absUint64(v int64) uint64 {
 	return uint64(-(v + 1)) + 1
 }
 
-func applyGroupPostHeaders(r *Result, headers []string) {
+func (r *Result) applyGroupPostHeaders(headers []string) {
 	for ci := 0; ci < len(headers) && ci < len(r.Columns); ci++ {
 		r.Columns[ci].Header = headers[ci]
 	}
@@ -687,10 +687,10 @@ func (p *plan) materializeGroupPartsPostOrder(
 ) (bool, error) {
 	if p.groupPostHasLimit && p.groupPostLimit == 0 {
 		r := &e.Result
-		if err := prepareResult(r, p, 0); err != nil {
+		if err := r.prepare(p, 0); err != nil {
 			return true, err
 		}
-		applyGroupPostHeaders(r, p.groupPostHeaders)
+		r.applyGroupPostHeaders(p.groupPostHeaders)
 		r.RowCount = 0
 		e.Workspace.setColumnarGroupOrdered(p)
 		return true, nil
@@ -702,10 +702,10 @@ func (p *plan) materializeGroupPartsPostOrder(
 	}
 	if totalGroups == 0 {
 		r := &e.Result
-		if err := prepareResult(r, p, 0); err != nil {
+		if err := r.prepare(p, 0); err != nil {
 			return true, err
 		}
-		applyGroupPostHeaders(r, p.groupPostHeaders)
+		r.applyGroupPostHeaders(p.groupPostHeaders)
 		r.RowCount = 0
 		e.Workspace.setColumnarGroupOrdered(p)
 		return true, nil
@@ -809,10 +809,10 @@ func (p *plan) materializeGroupPartsPostOrder(
 	}
 	outRows := end - start
 	r := &e.Result
-	if err := prepareResult(r, p, outRows); err != nil {
+	if err := r.prepare(p, outRows); err != nil {
 		return true, err
 	}
-	applyGroupPostHeaders(r, p.groupPostHeaders)
+	r.applyGroupPostHeaders(p.groupPostHeaders)
 	for rowOut := 0; rowOut < outRows; rowOut++ {
 		ref := order[start+rowOut]
 		pt := &parts[int(ref>>32)]
@@ -820,9 +820,9 @@ func (p *plan) materializeGroupPartsPostOrder(
 		for ci, pc := range p.columns {
 			if pc.agg == aggNone && pc.slot >= 0 {
 				kv := &pt.keys[entry.keyStart+pc.slot]
-				r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(kv, pt.arena, r)
+				r.Columns[ci].Cells[rowOut] = kv.cell(pt.arena, r)
 			} else {
-				cell, err := finalizeColumnarAggCell(&pt.aggs[entry.aggStart+ci], &e.Workspace, r)
+				cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
 				if err != nil {
 					return true, err
 				}
@@ -856,7 +856,7 @@ func (p *plan) materializeGroupParts(
 		outRows = p.limit
 	}
 	r := &e.Result
-	if err := prepareResult(r, p, outRows); err != nil {
+	if err := r.prepare(p, outRows); err != nil {
 		return err
 	}
 	if outRows == 0 {
@@ -876,9 +876,9 @@ func (p *plan) materializeGroupParts(
 				for ci, pc := range p.columns {
 					if pc.agg == aggNone && pc.slot >= 0 {
 						kv := &pt.keys[entry.keyStart+pc.slot]
-						r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(kv, pt.arena, r)
+						r.Columns[ci].Cells[rowOut] = kv.cell(pt.arena, r)
 					} else {
-						cell, err := finalizeColumnarAggCell(&pt.aggs[entry.aggStart+ci], &e.Workspace, r)
+						cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
 						if err != nil {
 							return err
 						}
@@ -928,9 +928,9 @@ func (p *plan) materializeGroupParts(
 		for ci, pc := range p.columns {
 			if pc.agg == aggNone && pc.slot >= 0 {
 				kv := &pt.keys[entry.keyStart+pc.slot]
-				r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(kv, pt.arena, r)
+				r.Columns[ci].Cells[rowOut] = kv.cell(pt.arena, r)
 			} else {
-				cell, err := finalizeColumnarAggCell(&pt.aggs[entry.aggStart+ci], &e.Workspace, r)
+				cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
 				if err != nil {
 					return err
 				}
@@ -943,27 +943,73 @@ func (p *plan) materializeGroupParts(
 }
 
 func (p *plan) processColumnarGroupBatch(
-	sc *fileColumnarScratch,
-	b *columnbatch.Batch,
-	groups *columnarGroupTable,
-	pred *columnarPredScratch,
-	hashes *[]uint64,
-	aggOps *[]columnarAggOp,
+	sc *fileColumnarScratch, b *columnbatch.Batch, groups *columnarGroupTable,
+	where *compiledPredicate, pred *columnarPredScratch, sel []uint16,
+	hashes *[]uint64, aggOps *[]columnarAggOp,
 ) error {
-	var sel []uint16
-	filtered := false
-	if p.where != nil {
-		var ok bool
-		sel, ok = evalColumnarPredicate(p.where, b, sc.valToBatch, nil, pred)
-		if !ok {
-			return errColumnarNeedFallback
-		}
-		filtered = true
-		if len(sel) == 0 {
-			return nil
+	sel, active, err := where.filterColumnar(b, sc.valToBatch, sel, pred)
+	if err != nil || active == 0 {
+		return err
+	}
+	ops, opsOK := buildColumnarAggOps(*aggOps, p.columns, sc.valToBatch, sc.numToBatch, b)
+	*aggOps = ops
+	if !opsOK {
+		return errColumnarNeedFallback
+	}
+	if len(p.groupCols) == 1 {
+		gSlot := sc.valToBatch[p.groupCols[0]]
+		if gSlot >= 0 {
+			gCol := &b.Cols[gSlot]
+			if (gCol.Type == columnbatch.TypeInt64 || gCol.Type == columnbatch.TypeDecimal) && !gCol.HasNulls() {
+				i64 := gCol.I64
+				colType := gCol.Type
+				scale := gCol.Scale
+				for idx := 0; idx < active; idx++ {
+					row := idx
+					if sel != nil {
+						row = int(sel[idx])
+					}
+					gIdx := groups.findOrInsertInt64(i64[row], colType, scale, p.columns)
+					aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+					if !applyColumnarAggOps(aggs, ops, b, row) {
+						return errColumnarNeedFallback
+					}
+				}
+				return nil
+			}
 		}
 	}
-	return p.processColumnarGroupBatchPreFiltered(sc, b, groups, sel, filtered, hashes, aggOps)
+	h := *hashes
+	if cap(h) < active {
+		h = make([]uint64, active)
+	} else {
+		h = h[:active]
+	}
+	clear(h)
+	for _, vc := range p.groupCols {
+		slot := sc.valToBatch[vc]
+		if slot < 0 {
+			continue
+		}
+		col := &b.Cols[slot]
+		if col.Type == columnbatch.TypeDynamic {
+			return errColumnarNeedFallback
+		}
+		h = columnbatch.HashColumn64(col, sel, h)
+	}
+	*hashes = h
+	for idx := 0; idx < active; idx++ {
+		row := idx
+		if sel != nil {
+			row = int(sel[idx])
+		}
+		gIdx := groups.findOrInsert(h[idx], b, p.groupCols, sc.valToBatch, p.columns, row)
+		aggs := groups.aggs[groups.entries[gIdx].aggStart:]
+		if !applyColumnarAggOps(aggs, ops, b, row) {
+			return errColumnarNeedFallback
+		}
+	}
+	return nil
 }
 
 func (p *plan) materializeColumnarGroups(e *Exec, sc *fileColumnarScratch) (bool, error) {
@@ -1010,7 +1056,7 @@ func (p *plan) materializeColumnarGroups(e *Exec, sc *fileColumnarScratch) (bool
 		outRows = p.limit
 	}
 	r := &e.Result
-	if err := prepareResult(r, p, outRows); err != nil {
+	if err := r.prepare(p, outRows); err != nil {
 		return true, err
 	}
 	for rowOut := 0; rowOut < outRows; rowOut++ {
@@ -1018,9 +1064,9 @@ func (p *plan) materializeColumnarGroups(e *Exec, sc *fileColumnarScratch) (bool
 		for ci, pc := range p.columns {
 			if pc.agg == aggNone && pc.slot >= 0 {
 				kv := &sc.groups.keys[entry.keyStart+pc.slot]
-				r.Columns[ci].Cells[rowOut] = columnarGroupKeyCell(kv, sc.groups.arena, r)
+				r.Columns[ci].Cells[rowOut] = kv.cell(sc.groups.arena, r)
 			} else {
-				cell, err := finalizeColumnarAggCell(&sc.groups.aggs[entry.aggStart+ci], &e.Workspace, r)
+				cell, err := sc.groups.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
 				if err != nil {
 					return true, err
 				}
@@ -1130,10 +1176,10 @@ func (p *plan) runFileColumnarGroupedAgg(
 	var ws []fileColumnarWorker
 	if workers == 1 {
 		scanErr = snapshot.ScanColumnarInto(projCols, &sc.batch, func(b *columnbatch.Batch) error {
-			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &rowsScanned, &batches, &peakRows); !ok {
+			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &rowsScanned, &batches, &peakRows); !ok {
 				return err
 			}
-			return p.processColumnarGroupBatch(sc, b, &sc.groups, &sc.pred, &sc.hashes, &sc.aggOps)
+			return p.processColumnarGroupBatch(sc, b, &sc.groups, p.where, &sc.pred, nil, &sc.hashes, &sc.aggOps)
 		})
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return false, nil
@@ -1151,10 +1197,10 @@ func (p *plan) runFileColumnarGroupedAgg(
 		}
 		scanErr = snapshot.ScanColumnarParallel(workers, projCols, func(w int, b *columnbatch.Batch) error {
 			ww := &ws[w]
-			if ok, err := acceptColumnarBatch(&e.Workspace, b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+			if ok, err := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 				return err
 			}
-			return p.processColumnarGroupBatch(sc, b, &ww.groups, &ww.pred, &ww.hashes, &ww.aggOps)
+			return p.processColumnarGroupBatch(sc, b, &ww.groups, p.where, &ww.pred, nil, &ww.hashes, &ww.aggOps)
 		})
 		if errors.Is(scanErr, errColumnarNeedFallback) {
 			return false, nil
@@ -1185,7 +1231,7 @@ func (p *plan) runFileColumnarGroupedAgg(
 	return true, nil
 }
 
-func columnarGroupKeyCell(kv *columnarGroupKeyVal, arena []byte, r *Result) Cell {
+func (kv *columnarGroupKeyVal) cell(arena []byte, r *Result) Cell {
 	if kv.isNull {
 		return nullCell()
 	}

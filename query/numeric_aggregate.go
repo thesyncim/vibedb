@@ -50,7 +50,7 @@ func (d *sqlScalarDecimal) loadAggregateSum(
 		scale = sum.smallScale
 	default:
 		if !sum.scale.IsInt64() {
-			return budgetError(budget, math.MaxInt64)
+			return budget.budgetError(math.MaxInt64)
 		}
 		d.a.Set(&sum.coeff)
 		scale = sum.scale.Int64()
@@ -64,7 +64,7 @@ func (d *sqlScalarDecimal) loadAggregateSum(
 			return err
 		}
 		if err := d.mulPow10(&d.a, shift); err != nil {
-			return budgetError(budget, math.MaxInt64)
+			return budget.budgetError(math.MaxInt64)
 		}
 		scale = -int64(dscale)
 	}
@@ -172,10 +172,9 @@ func (d *sqlScalarDecimal) loadAcc(a *aggAcc, budget *aggregateBudget) error {
 	return d.loadAggregateSum(a.smallCoeff, a.smallScale, sum, a.dscale, &a.lease, budget)
 }
 
-// numericAggregateCell appends an accumulator's SUM or AVG to dst and returns
+// aggregateCell appends an accumulator's SUM or AVG to dst and returns
 // a cell viewing it. The arena growth is reserved on lease.
-func numericAggregateCell(
-	d *sqlScalarDecimal,
+func (d *sqlScalarDecimal) aggregateCell(
 	a *aggAcc,
 	average bool,
 	dst []byte,
@@ -200,7 +199,7 @@ func numericAggregateCell(
 			return dst, Cell{}, err
 		}
 		start := len(dst)
-		if out, ok := appendAverageInt64(dst, a.smallCoeff, int64(aggInputCount(a))); ok {
+		if out, ok := appendAverageInt64(dst, a.smallCoeff, int64(a.inputCount())); ok {
 			return out, Cell{kind: TypeNumber, flag: cellNumberRaw, raw: out[start:len(out):len(out)]}, nil
 		}
 	}
@@ -210,7 +209,7 @@ func numericAggregateCell(
 	coefficient, scale := &d.a, d.leftScale
 	if average {
 		var err error
-		if scale, err = d.average(aggInputCount(a), budget); err != nil {
+		if scale, err = d.average(a.inputCount(), budget); err != nil {
 			return dst, Cell{}, err
 		}
 		coefficient = &d.result
@@ -233,14 +232,14 @@ func numericAggregateCell(
 func (w *Workspace) exactSumCell(a *aggAcc) (Cell, error) {
 	var cell Cell
 	var err error
-	w.aggregateOut, cell, err = numericAggregateCell(w.decimal(), a, false, w.aggregateOut, &w.aggregateLease, &w.aggregateBudget)
+	w.aggregateOut, cell, err = w.decimal().aggregateCell(a, false, w.aggregateOut, &w.aggregateLease, &w.aggregateBudget)
 	return cell, err
 }
 
 func (w *Workspace) exactAverageCell(a *aggAcc) (Cell, error) {
 	var cell Cell
 	var err error
-	w.aggregateOut, cell, err = numericAggregateCell(w.decimal(), a, true, w.aggregateOut, &w.aggregateLease, &w.aggregateBudget)
+	w.aggregateOut, cell, err = w.decimal().aggregateCell(a, true, w.aggregateOut, &w.aggregateLease, &w.aggregateBudget)
 	return cell, err
 }
 
@@ -357,7 +356,7 @@ func AppendNumericAverage(dst, sum, count []byte, budget int64) ([]byte, error) 
 	}
 	width, fixed := d.aggregateNumberLen(&d.result, scale)
 	if width > budget {
-		return dst, budgetError(&b, width)
+		return dst, b.budgetError(width)
 	}
 	return d.appendAggregateNumber(dst, scale, fixed), nil
 }
@@ -429,8 +428,8 @@ func extremeValueType(arg sqlast.SQLType) ValueType {
 	return TypeNumber
 }
 
-// aggInputCount is the number of SUM or AVG inputs an accumulator holds.
-func aggInputCount(a *aggAcc) int {
+// inputCount is the number of SUM or AVG inputs an accumulator holds.
+func (a *aggAcc) inputCount() int {
 	if a.flags&aggFlagOverflow != 0 {
 		return a.num.n
 	}

@@ -153,7 +153,7 @@ type structuralExactSlabs struct {
 
 var structuralEpochs scratchlease.Pool[primaryExactEpoch]
 
-func structuralEpoch(base *primaryExactEpoch, cost exactDiffCost) *primaryExactEpoch {
+func (base *primaryExactEpoch) structuralEpoch(cost exactDiffCost) *primaryExactEpoch {
 	if base.overlayAllocated() || !base.overlayEmpty() {
 		return nil
 	}
@@ -186,7 +186,7 @@ func structuralEpoch(base *primaryExactEpoch, cost exactDiffCost) *primaryExactE
 	return e
 }
 
-func releaseStructuralEpoch(e *primaryExactEpoch) {
+func (e *primaryExactEpoch) releaseStructural() {
 	// Detach borrowed immutable leaves before reset clears owned slices.
 	e.exact = nil
 	e.reset()
@@ -257,11 +257,11 @@ func (c *Table) prepareStructuralExactDirtyLocked(
 		termRecordMark: epoch.termRecordN,
 		tileRecordMark: epoch.tileRecordN,
 	}
-	if !cost.fitsExactWindowRoom(exactWindowRoom(epoch)) {
+	if !cost.fitsExactWindowRoom(epoch.windowRoom()) {
 		return primaryExactPrepared{}, false, nil
 	}
-	if scratch := structuralEpoch(epoch, cost); scratch != nil {
-		defer releaseStructuralEpoch(scratch)
+	if scratch := epoch.structuralEpoch(cost); scratch != nil {
+		defer scratch.releaseStructural()
 		epoch = scratch
 	}
 	for _, bucket := range affected {
@@ -417,7 +417,7 @@ func getExactStageScratch() *exactStageScratch {
 	}
 }
 
-func putExactStageScratch(ws *exactStageScratch) {
+func (ws *exactStageScratch) release() {
 	clear(ws.live)
 	clear(ws.seen)
 	clear(ws.staged)
@@ -442,7 +442,7 @@ func (c *Table) stagePrimaryExactPagesLocked(
 	}
 
 	ws := getExactStageScratch()
-	defer putExactStageScratch(ws)
+	defer ws.release()
 
 	// Retire superseded packs against the currently installed epoch (the
 	// fold's input). A pack survives while any staged leaf still names it;

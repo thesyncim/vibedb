@@ -170,7 +170,7 @@ func globalIndexEntry(t *testing.T, session *Session, key []byte) ([]byte, bool)
 	if err := session.Begin(context.Background(), TxOptions{ReadOnly: true, Isolation: IsolationSnapshot}); err != nil {
 		t.Fatal(err)
 	}
-	state := session.conn.tx.tables["messages_by_email"]
+	state := session.conn.tx.tables.get("messages_by_email")
 	raw, found, err := state.appendRaw(nil, string(key))
 	if rollbackErr := session.Rollback(context.Background()); err == nil {
 		err = rollbackErr

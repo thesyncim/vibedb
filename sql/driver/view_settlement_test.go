@@ -64,10 +64,10 @@ func TestPreparedMutationSettlesBeforeViewAndTargetRevalidation(t *testing.T) {
 
 			core := session.conn.db
 			core.mu.Lock()
-			oldView := core.catalog.Views["settlement_view"]
+			oldView := core.catalog.Views.get("settlement_view")
 			newView := *oldView
-			targetTable := core.tables["settlement_target"]
-			targetMeta := core.catalog.Tables["settlement_target"]
+			targetTable := core.tables.get("settlement_target")
+			targetMeta := core.catalog.Tables.get("settlement_target")
 			settled := 0
 			core.catalogFencePending = true
 			core.syncDir = func(string) error {
@@ -75,10 +75,10 @@ func TestPreparedMutationSettlesBeforeViewAndTargetRevalidation(t *testing.T) {
 				// Model settlement adopting a newer authoritative generation and a
 				// target-kind replacement in one catalog cut. Generation validation
 				// must win over the later target-kind check in both execution paths.
-				core.catalog.Views["settlement_view"] = &newView
-				delete(core.tables, "settlement_target")
-				delete(core.catalog.Tables, "settlement_target")
-				core.catalog.Views["settlement_target"] = &newView
+				core.catalog.Views.set("settlement_view", &newView)
+				core.tables.remove("settlement_target")
+				core.catalog.Tables.remove("settlement_target")
+				core.catalog.Views.set("settlement_target", &newView)
 				return nil
 			}
 			core.mu.Unlock()
@@ -95,9 +95,9 @@ func TestPreparedMutationSettlesBeforeViewAndTargetRevalidation(t *testing.T) {
 
 			core.mu.Lock()
 			core.syncDir = nil
-			delete(core.catalog.Views, "settlement_target")
-			core.tables["settlement_target"] = targetTable
-			core.catalog.Tables["settlement_target"] = targetMeta
+			core.catalog.Views.remove("settlement_target")
+			core.tables.set("settlement_target", targetTable)
+			core.catalog.Tables.set("settlement_target", targetMeta)
 			core.mu.Unlock()
 
 			if settled != 1 {

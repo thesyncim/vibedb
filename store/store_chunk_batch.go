@@ -34,7 +34,7 @@ func buildStoreChunkMulti(
 
 	if options.ShapeTapes {
 		chunk := &Chunk{Live: live}
-		prepareStoreSegment(chunk, options, postings, old, replace)
+		chunk.prepareSegment(options, postings, old, replace)
 		if totalSrcBytes > 0 {
 			chunk.Docs.srcChunk = make([]byte, 0, totalSrcBytes)
 		}
@@ -49,11 +49,11 @@ func buildStoreChunkMulti(
 					return nil, err
 				}
 			} else {
-				ord = appendStoreDoc(&chunk.Docs, &old.Docs, int(old.Ord[slot]))
+				ord = chunk.Docs.appendDocFrom(&old.Docs, int(old.Ord[slot]))
 			}
 			chunk.Ord[slot] = uint8(ord)
 		}
-		populateChunkKeys(chunk, old, replace, "", stage, batch)
+		chunk.populateKeys(old, replace, "", stage, batch)
 		chunk.Docs.sealIngest()
 		return chunk, nil
 	}
@@ -127,7 +127,7 @@ func buildStoreChunkMulti(
 	}
 
 	chunk := &Chunk{Live: live}
-	initChunkSegment(&chunk.Docs, options, postings)
+	chunk.Docs.initForChunk(options, postings)
 	chunk.Docs.singleAppend = true
 	chunk.Docs.docs = make([]vibejson.Index, 0, bits.OnesCount64(live))
 	var entrySlab []vibejson.IndexEntry
@@ -150,12 +150,12 @@ func buildStoreChunkMulti(
 			entries := entrySlab[entryStart[slot]:entryEnd[slot]:entryEnd[slot]]
 			ord = chunk.Docs.commitDoc(vibejson.Index{Src: src, Entries: entries}, ShapeTapeRef{})
 		} else {
-			ord = appendStoreDoc(&chunk.Docs, &old.Docs, int(old.Ord[slot]))
+			ord = chunk.Docs.appendDocFrom(&old.Docs, int(old.Ord[slot]))
 		}
 		chunk.Ord[slot] = uint8(ord)
 		chunk.Count++
 	}
-	populateChunkKeys(chunk, old, replace, "", stage, batch)
+	chunk.populateKeys(old, replace, "", stage, batch)
 	chunk.Docs.sealIngest()
 	return chunk, nil
 }

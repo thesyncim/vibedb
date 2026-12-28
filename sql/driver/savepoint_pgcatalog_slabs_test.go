@@ -9,18 +9,18 @@ import (
 
 func TestSavepointFrameScratchAndLazyIndex(t *testing.T) {
 	var txState tx
-	txState.tables = make(map[string]*txTable, 12)
+	txState.tables = newNameTable[*txTable](12)
 	for i := range 12 {
 		name := fmt.Sprintf("tbl_%02d", i)
-		txState.tables[name] = &txTable{name: name}
+		txState.tables.set(name, &txTable{name: name})
 	}
 
 	// Narrow path (<= 4 tables) reuses txMarkScratch without allocating tableIdx.
 	var narrow tx
-	narrow.tables = make(map[string]*txTable, 4)
+	narrow.tables = newNameTable[*txTable](4)
 	for i := range 3 {
 		name := fmt.Sprintf("t%d", i)
-		narrow.tables[name] = &txTable{name: name}
+		narrow.tables.set(name, &txTable{name: name})
 	}
 	narrow.pushMark("sp1")
 	frame := &narrow.savepoints[0]
@@ -70,9 +70,9 @@ func TestSavepointUndoReuseZeroAlloc(t *testing.T) {
 	txState := tx{
 		native:    true,
 		isolation: IsolationReadCommitted,
-		tables:    map[string]*txTable{"docs": {name: "docs"}},
+		tables:    testNameTable(map[string]*txTable{"docs": {name: "docs"}}),
 	}
-	st := txState.tables["docs"]
+	st := txState.tables.get("docs")
 	st.writes.insertValue("k1", txMutation{bytes: []byte(`{"v":1}`), existed: true, conflictRevision: 1})
 	st.writes.insertValue("k2", txMutation{bytes: []byte(`{"v":2}`), existed: true, conflictRevision: 1})
 
@@ -167,9 +167,9 @@ func BenchmarkSavepointOverwriteRestore(b *testing.B) {
 	txState := tx{
 		native:    true,
 		isolation: IsolationReadCommitted,
-		tables:    map[string]*txTable{"docs": {name: "docs"}},
+		tables:    testNameTable(map[string]*txTable{"docs": {name: "docs"}}),
 	}
-	st := txState.tables["docs"]
+	st := txState.tables.get("docs")
 	keys := make([]string, 32)
 	for i := range keys {
 		keys[i] = fmt.Sprintf("pk-%04d", i)

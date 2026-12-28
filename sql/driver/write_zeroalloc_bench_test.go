@@ -40,7 +40,7 @@ func BenchmarkDriverDocumentKey(b *testing.B) {
 	b.Run("composite_string_number", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			if _, err := tableDocumentKey(tbl, doc, 256); err != nil {
+			if _, err := tbl.documentKey(doc, 256); err != nil {
 				b.Fatal(err)
 			}
 		}

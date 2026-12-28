@@ -403,7 +403,7 @@ func (c *PageCache) beginExtentLocked(index, reservedSpan int, key pageCacheKey,
 	// spin absorbs nanoseconds and always terminates (aborts take no locks).
 	for !c.drainFramePins(index, frame) {
 	}
-	storeFrameKey(frame, key)
+	frame.storeKey(key)
 	frame.dirty = 0
 	frame.hits.Store(0)
 	frame.payloadLength = 0
@@ -462,7 +462,7 @@ func (c *PageCache) resetExtentLocked(index int) bool {
 		c.dischargeDirtyLocked(index, frame.reservationSpan, frame.dirty)
 		c.removeDirtyFrameLocked(index)
 	}
-	storeFrameKey(frame, pageCacheKey{})
+	frame.storeKey(pageCacheKey{})
 	frame.dirty = 0
 	c.cacheHitsBase.Add(uint64(frame.hits.Load()))
 	frame.hits.Store(0)

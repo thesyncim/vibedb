@@ -50,7 +50,7 @@ func actionNumber(arg any) int64 {
 func TestTriggerActionBinding(t *testing.T) {
 	m := &tableMeta{Triggers: []TriggerInfo{testActionBinding(t, rewriteTestBody, false), testActionBinding(t, insertTestBody, true)}}
 	doc := []byte(`{"id":9007199254740993,"n":1}`)
-	got, err := rewriteTriggerRow(m, doc, false, 1024)
+	got, err := m.rewriteTriggerRow(doc, false, 1024)
 	if err != nil || string(got) != `{"id":9007199254740993,"n":2}` {
 		t.Fatal(string(got), err)
 	}
@@ -62,16 +62,16 @@ func TestTriggerActionBinding(t *testing.T) {
 		}
 		return nil
 	}
-	if err = fireAfterTriggers(m, got, false, emit); err != nil || count != 1 {
+	if err = m.fireAfterTriggers(got, false, emit); err != nil || count != 1 {
 		t.Fatal(err, count)
 	}
-	if err = fireAfterTriggers(m, got, true, emit); err != nil || count != 1 {
+	if err = m.fireAfterTriggers(got, true, emit); err != nil || count != 1 {
 		t.Fatal(err, count)
 	}
-	if out, e := rewriteTriggerRow(m, doc, true, 1024); e != nil || !bytes.Equal(out, doc) {
+	if out, e := m.rewriteTriggerRow(doc, true, 1024); e != nil || !bytes.Equal(out, doc) {
 		t.Fatal(string(out), e)
 	}
-	if _, e := rewriteTriggerRow(m, doc, false, 8); e == nil {
+	if _, e := m.rewriteTriggerRow(doc, false, 8); e == nil {
 		t.Fatal("oversized rewrite accepted")
 	}
 }
@@ -99,7 +99,7 @@ func BenchmarkTriggerAction(b *testing.B) {
 		}
 		b.ReportAllocs()
 		for b.Loop() {
-			if err := fireAfterTriggers(m, doc, false, emit); err != nil {
+			if err := m.fireAfterTriggers(doc, false, emit); err != nil {
 				b.Fatal(err)
 			}
 		}

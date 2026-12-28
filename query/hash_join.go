@@ -245,7 +245,7 @@ func (h *hashJoin) next(d *PageDriver, src PageSource) (Cursor, bool, error) {
 		}
 	}
 	for {
-		if err := cancellationError(d.exec.Options.Cancel); err != nil {
+		if err := d.exec.Options.Cancel.err(); err != nil {
 			return Cursor{}, false, err
 		}
 		var err error

@@ -28,7 +28,7 @@ func (server *ReplicatedServer) readLinearizableBarrier(
 		return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
 	}
 	result, err := owner.ReadLinearizableBarrier(ctx, raftservice.LinearizableBarrierRequest{
-		Fence:           replicatedServingFence(request.Fence),
+		Fence:           request.Fence.servingFence(),
 		Capability:      request.Capability,
 		Authorize:       authorize,
 		StaleReadDemand: request.Operation == ReplicatedReadBarrierStaleDemand,
@@ -42,10 +42,10 @@ func (server *ReplicatedServer) readLinearizableBarrier(
 		if wireState.Commit < result.MinimumApplied {
 			wireState.Commit = result.MinimumApplied
 		}
-		response := ensureReplicatedResponse(dst)
+		response := dst.ensure()
 		*response = ReplicatedResponse{Kind: ReplicatedReadBarrierResult, HasState: true,
 			State: wireState, ReadApplied: result.MinimumApplied}
-		if validReplicatedResponse(response) {
+		if response.valid() {
 			return response
 		}
 		return &ReplicatedResponse{Kind: ReplicatedRefusal,
@@ -54,7 +54,7 @@ func (server *ReplicatedServer) readLinearizableBarrier(
 	if refreshed, refreshErr := server.owner.Probe(ctx, request.Fence.Group); refreshErr == nil {
 		wireState = replicatedWireState(refreshed)
 	}
-	if !validReplicatedMemberState(wireState) {
+	if !wireState.valid() {
 		return &ReplicatedResponse{Kind: ReplicatedRefusal, Refusal: ReplicatedRefusalUnavailable}
 	}
 	switch {

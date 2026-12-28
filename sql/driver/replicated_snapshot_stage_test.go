@@ -37,7 +37,7 @@ func TestReplicatedSnapshotStageInstallsExactBaseAndRetriesActivation(t *testing
 	core.mu.RLock()
 	members := []durable.NamedTable{
 		{Name: replicatedstate.SystemTableName, Table: core.replicatedApplyTable},
-		{Name: "docs", Table: core.tables["docs"].collection},
+		{Name: "docs", Table: core.tables.get("docs").collection},
 		{Name: replicatedstate.TransitionCaptureTableName, Table: core.replicatedCaptureTable},
 	}
 	group := core.checkpointGroup
@@ -183,8 +183,8 @@ func TestReplicatedSnapshotStageInstallsCompleteRelationBundle(t *testing.T) {
 	activation = retried
 	core := target.connector.db
 	core.mu.RLock()
-	baseTable := core.tables["docs"].collection
-	globalTable := core.tables["email_claims"].collection
+	baseTable := core.tables.get("docs").collection
+	globalTable := core.tables.get("email_claims").collection
 	members, membersErr := replicatedApplyCheckpointMembers(targetIdentity, core)
 	group := core.checkpointGroup
 	core.mu.RUnlock()

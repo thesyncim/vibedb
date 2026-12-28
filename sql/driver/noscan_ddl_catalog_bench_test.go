@@ -230,12 +230,12 @@ func BenchmarkTxDDLStateInit(b *testing.B) {
 }
 
 func BenchmarkDependentViews(b *testing.B) {
-	views := make(map[string]*viewMeta, 32)
-	views["v_00"] = &viewMeta{TableDependencies: []string{"base"}}
+	views := newNameTable[*viewMeta](32)
+	views.set("v_00", &viewMeta{TableDependencies: []string{"base"}})
 	for i := 1; i < 32; i++ {
-		views[fmt.Sprintf("v_%02d", i)] = &viewMeta{
+		views.set(fmt.Sprintf("v_%02d", i), &viewMeta{
 			ViewDependencies: []string{fmt.Sprintf("v_%02d", i-1)},
-		}
+		})
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -249,7 +249,7 @@ func BenchmarkDependentViews(b *testing.B) {
 
 func BenchmarkSnapshotPGCatalogLocked(b *testing.B) {
 	d := &database{
-		tables: make(map[string]*table, 16),
+		tables: newNameTable[*table](16),
 	}
 	for i := range 16 {
 		name := fmt.Sprintf("tbl_%02d", i)
@@ -261,12 +261,12 @@ func BenchmarkSnapshotPGCatalogLocked(b *testing.B) {
 				Required: j == 0,
 			}
 		}
-		d.tables[name] = &table{
+		d.tables.set(name, &table{
 			meta: &tableMeta{
 				PrimaryKey: "/col_00",
 				Schema:     &schemaMeta{Fields: fields},
 			},
-		}
+		})
 	}
 	b.ReportAllocs()
 	b.ResetTimer()

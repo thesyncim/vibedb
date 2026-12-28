@@ -2,19 +2,18 @@
 
 [Documentation](../README.md) / [Benchmark recipes](README.md) · [Qualification workflows](../qualification/README.md)
 
-The Linux test `TestSeamlessScaleInOutProcessQualification` keeps SQL
-and native clients active while a cluster grows from three nodes to four
-and returns to three. It repeats that cycle three times, restarts the
-controller and target during migration and reuses operation IDs on retry.
+`TestSeamlessScaleInOutProcessQualification` is a Linux end-to-end test that
+keeps SQL and native clients active while a cluster scales from three nodes to
+four and back to three. It executes that cycle three times, restarting the
+controller and target during migration and reusing operation IDs across retries.
 
 ## Run on Linux
 
-The test file builds only on Linux, and it starts the real `vibedb` and
-`vibedb-shard` binaries. On other systems `go test` reports no tests to
-run. Without `VIBEDB_SEAMLESS_SCALE_E2E=1` it skips.
-
-Run it on an isolated host for the default `dedicated` profile.
-The test records its measurements in the TSV file you select.
+The test file compiles only on Linux and launches the real `vibedb` and
+`vibedb-shard` binaries; on other platforms `go test` reports no tests to run,
+and without `VIBEDB_SEAMLESS_SCALE_E2E=1` the test skips. Execute it on an
+isolated host for the default `dedicated` profile, writing measurements to a
+chosen TSV path:
 
 ```sh
 evidence=$(mktemp -d)
@@ -25,28 +24,29 @@ go test -v -count=1 -timeout=35m -run '^TestSeamlessScaleInOutProcessQualificati
 
 ## Workload and conservation
 
-Each of 16 workers holds a SQL session and a native mTLS connection.
-They schedule requests independently of completion time. Calibration
-tries 1,200, 1,000, 800, 600 and 400 requests per second in order. The
-first usable rate completes at least 97% of offered work, misses no
-arrivals and keeps p99 queue lag within 500 ms. The shared runner uses
-a fixed 400 requests per second.
+Sixteen workers each hold one SQL session and one native mTLS connection,
+scheduling requests on an open-loop clock independent of completion latency.
+Calibration probes 1,200, 1,000, 800, 600, and 400 requests per second in order
+and selects the first rate that completes at least 97% of offered work with no
+missed arrivals and p99 queue lag within 500 ms. The shared runner skips
+calibration and uses a fixed rate of 400 requests per second.
 
-Reject a run with any error, timeout or missed arrival. After shutdown,
-verify the digest of acknowledged `(table, key, version, value, request)`
-tuples. A connection on the retiring frontend must keep `safe_to_stop`
-false until drained. Check that `throttled_calls` and `throttled_bytes`
-both increased during migration.
+Any request error, timeout, or missed arrival invalidates the run. After
+shutdown, the test verifies the digest of all acknowledged `(table, key,
+version, value, request)` tuples, confirms that an active connection on the
+retiring frontend keeps `safe_to_stop` false until drained, and asserts that
+both `throttled_calls` and `throttled_bytes` increased during migration.
 
 ## Evidence format (schema 2 TSV)
 
-Count 10-second windows. Require at least five before migration, three
-during it and three after it, with at least 10,000 samples in each phase.
-Assign migration windows overlapping the first 10 seconds after an
-injected restart to `during_recovery`. Both pause and p99 have a 10-second
-ceiling there. Other migration windows belong to `during_steady`.
+Measurements are grouped into 10-second windows, requiring at least five
+windows before migration, three during migration, and three afterward, with at
+least 10,000 samples in each phase. Migration windows that overlap the first
+10 seconds following an injected restart are labeled `during_recovery` and
+carry a 10-second ceiling for both pause and p99 latency; all other migration
+windows are labeled `during_steady`.
 
-Every marker below must equal `1`.
+Every marker listed below must equal `1`.
 
 | Evidence | Markers |
 | --- | --- |
@@ -63,6 +63,6 @@ Every marker below must equal `1`.
 | `VIBEDB_SCALE_LATENCY_FLOOR_NS` / `...MAX_PAUSE_NS` | 100,000 / 100,000,000 |
 | `VIBEDB_SCALE_DURING_THROUGHPUT_PPM`, `...AFTER_THROUGHPUT_PPM` | 990,000 / 990,000 |
 
-Setting any `VIBEDB_SCALE_*` override marks the run non-strict diagnostic-only.
-See [seamless-scale profiles](../qualification/README.md#seamless-scale-profiles)
-for `shared-runner` CI thresholds.
+Setting any `VIBEDB_SCALE_*` override marks the run as non-strict and
+diagnostic-only. See [seamless-scale profiles](../qualification/README.md#seamless-scale-profiles)
+for the `shared-runner` CI thresholds.

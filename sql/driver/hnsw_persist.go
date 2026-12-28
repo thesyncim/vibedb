@@ -139,7 +139,7 @@ func (d *database) hnswRegistryLocked() (*hnswRegistry, error) {
 
 	catalogChanged := false
 	for _, meta := range file.Indexes {
-		t, exists := d.tables[meta.Table]
+		t, exists := d.tables.find(meta.Table)
 		if !exists {
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vhnsw"))
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vhnsw.map"))

@@ -78,14 +78,14 @@ var ransScratchPool = sync.Pool{
 	New: func() any { return new(RANSScratch) },
 }
 
-func acquireRANSScratch(sc *RANSScratch) (*RANSScratch, bool) {
+func (sc *RANSScratch) acquire() (*RANSScratch, bool) {
 	if sc != nil {
 		return sc, false
 	}
 	return ransScratchPool.Get().(*RANSScratch), true
 }
 
-func releaseRANSScratch(sc *RANSScratch, pooled bool) {
+func (sc *RANSScratch) release(pooled bool) {
 	if !pooled {
 		return
 	}
@@ -121,8 +121,8 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 		return appendRANSRaw(dst, src), RANSModeRaw, nil
 	}
 
-	sc, pooled := acquireRANSScratch(sc)
-	defer releaseRANSScratch(sc, pooled)
+	sc, pooled := sc.acquire()
+	defer sc.release(pooled)
 
 	bestMode := RANSModeRaw
 	bestLen := ransHeaderSize + n + ransCRCSize
@@ -131,7 +131,7 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 	// Candidate 1: direct rANS.
 	bestLen, bestMode = tryRANSCandidate(bestLen, bestMode, src, RANSModeRANS, n, sc)
 
-	work := ransWorkBuf(sc, n)
+	work := sc.workBuf(n)
 
 	// Candidate 2: order-1 byte delta + rANS.
 	fillRANSDelta(work, src)
@@ -147,7 +147,7 @@ func EncodeRANSInto(dst, src []byte, sc *RANSScratch) ([]byte, RANSMode, error) 
 	return append(dst, sc.trial[:bestLen]...), bestMode, nil
 }
 
-func ransWorkBuf(sc *RANSScratch, n int) []byte {
+func (sc *RANSScratch) workBuf(n int) []byte {
 	if cap(sc.work) < n {
 		sc.work = make([]byte, n)
 	}
@@ -166,7 +166,7 @@ func tryRANSCandidate(bestLen int, bestMode RANSMode, data []byte, mode RANSMode
 }
 
 func encodeRANSPrecondInto(dst, src []byte, mode RANSMode, fill func(dst, src []byte), sc *RANSScratch) []byte {
-	work := ransWorkBuf(sc, len(src))
+	work := sc.workBuf(len(src))
 	fill(work, src)
 	if out, ok := tryEncodeRANSMode(dst, work, mode, len(src), sc); ok {
 		return out
@@ -180,8 +180,8 @@ func EncodeRANSModeInto(dst, src []byte, mode RANSMode, sc *RANSScratch) ([]byte
 	if uint64(len(src)) > math.MaxUint32 {
 		return dst, ErrRANSInputLimit
 	}
-	sc, pooled := acquireRANSScratch(sc)
-	defer releaseRANSScratch(sc, pooled)
+	sc, pooled := sc.acquire()
+	defer sc.release(pooled)
 	n := len(src)
 	switch mode {
 	case RANSModeRaw:

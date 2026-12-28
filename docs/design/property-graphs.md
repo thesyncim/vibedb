@@ -1,17 +1,42 @@
-# How a table edit changes a graph
+# Property graphs over SQL tables
 
 [Documentation](../README.md) / [Design](README.md)
 
-A train service from Porto to Coimbra is one directed edge. Change its
-destination to Lisbon and a passenger can reach Lisbon in one hop.
-VibeDB answers the next route query from the same tables your application
-just edited. You can try this in memory, on disk or through a replicated
-SQL gateway.
+A live property graph reads directed edges directly from SQL tables through
+secondary indexes, governed by normal SQL transaction visibility. Embedded
+sessions observe their uncommitted local edits, whereas replicated traversals
+require strong autocommit reads. Fixed-generation workloads should use a
+[sealed graph](../api/corpus.md) or
+[export shards](../api/sql-graph.md#export-a-graph-to-shards).
 
-## Change a route
+## Data model and visibility
 
-Run `go run ./examples/rail` from the repository root. The [example](../../examples/rail/main.go)
-prints the hop count twice, then reports that the route is gone.
+Each graph is defined over one vertex table and one edge table, both with
+scalar primary keys, where two foreign keys identify the source and destination
+vertices and distinct edge primary keys permit parallel edges. Vertex IDs and
+endpoints must be non-null integers in `[0, 4,294,967,295]`; gaps in the ID
+space allocate no queue slots. String vertex IDs, labels, and multiple element
+tables are unsupported.
+
+| Operation or condition | Result |
+| --- | --- |
+| Insert an edge with a missing endpoint | The foreign key rejects the statement, including a multi-row insert. |
+| Delete a referenced vertex | The default constraint restricts deletion. Explicit cascade rules govern dependent rows. |
+| Change an edge weight without changing edge visibility | The hop count is unchanged. |
+| Update an endpoint in a local transaction and roll back to a savepoint | The transaction sees the edited edge before rollback and the original edge afterward. |
+| Query the distance from an isolated vertex to itself | Zero if the vertex exists. |
+| Query a missing or unreachable vertex | Distance is `NULL`. Reachability is false. |
+| Supply a `NULL` argument | The result is `NULL`. |
+| Lose an edge shard during traversal | The query fails. A failed traversal cannot establish that a path is absent. |
+
+## Prepared distance queries
+
+The [SQL example](../api/sql-graph.md#query-a-graph-over-tables) defines a
+graph over `cities` and `services`, and the [Go example](../../examples/rail/main.go)
+prepares `SELECT graph_distance('rail', ?, ?)` once and reuses it across an
+endpoint update and an edge deletion (adding a `minutes` column leaves the hop
+count unaffected). Running `go run ./examples/rail` from the repository root
+prints:
 
 ```text
 Porto to Lisbon via Coimbra: 2 hops
@@ -19,189 +44,150 @@ Service 1 now runs direct: 1 hop
 Service 1 is withdrawn: no route
 ```
 
-Run the [SQL walk-through](../api/sql-graph.md#query-a-graph-over-tables)
-to create the tables, declare the graph and reroute a service. Distance
-counts hops. Adding a `minutes` column does not change the answer.
-
-## Prepare once
-
-Prepare `SELECT graph_distance('rail', ?, ?)` and bind the two city IDs
-each time. Native TCP sends a statement ID and arguments. Only the
-distance needs to come back. Recreate the graph binding on reconnect.
-
-## Why this model
-
-A service has its own identity and two foreign keys. Morning and evening
-trains can connect the same cities. Ordinary SQL controls which edits
-commit. The next traversal reads the updated edges through an index.
-For a fixed generation, use a [sealed graph](../api/corpus.md) or
-[export shards](../api/sql-graph.md#export-a-graph-to-shards).
-
-## Semantics to test
-
-| Situation | Expected behavior |
-| --- | --- |
-| Insert a service with a missing city | The foreign key rejects the write, including a multi-row insert |
-| Delete a referenced city | The default constraint restricts deletion. Explicit cascade rules govern dependent rows. |
-| Change only the minutes | The number of hops stays the same |
-| Reroute inside a local transaction, then roll back to a savepoint | The transaction sees the edit and then the original route |
-| Ask for the distance from an isolated city to itself | Zero if the city exists |
-| Ask about an absent or unreachable city | Distance is null and reachability is false. Null arguments propagate. |
-| Lose an edge shard during the search | The query fails. An error is never evidence of a missing route. |
-
-A live session graph uses one vertex table and one edge table. Both
-have scalar primary keys. Vertex IDs and endpoints are integers from
-0 through 4,294,967,295. A gap in the ID sequence wastes no queue slots.
-String vertex IDs, labels and multiple element tables remain design work.
+Over native TCP, only the prepared statement ID and bound arguments cross the
+wire, and the reply carries only the distance. Session-local graph bindings
+must be recreated after reconnecting.
 
 ## Storage and execution
 
-A breadth-first search visits cities in increasing hop count. The
-[frontier](../../internal/graphwalk/frontier.go) keeps a queue of reached
-IDs and a hash table with two offsets per queue slot. One allocation
-holds both arrays. Budget 12 bytes per slot plus both arrays' old storage
-during growth. In memory, the search uses the outgoing foreign-key lookup.
-For a file, keep a single-column exact index on the source.
+Unweighted breadth-first search visits vertices in increasing hop order using a
+[frontier](../../internal/graphwalk/frontier.go) queue backed by a hash table
+with two offsets per queue slot in a single allocation (12 bytes per slot,
+plus previous arrays briefly during growth). Memory sessions traverse the
+outgoing foreign-key lookup directly, whereas file sessions require a
+single-column exact index on the source column.
 
-[`graph_path`, `graph_edges` and `graph_cost`](../api/sql-graph.md#find-the-fastest-route)
-use a [sparse Dijkstra search](../../internal/graphwalk/routes.go).
-Each reserved vertex slot costs 36 bytes including heap and hash offsets.
-Requesting edge IDs adds eight bytes per slot for the incoming service key.
-Growth temporarily retains the previous arrays. Reconstruct the path by
-following predecessors, then reuse the heap buffer for the output IDs.
-A matching cost projection can reuse that result until the next different
-route query or the end of the statement.
+Weighted queries—[`graph_path`, `graph_edges`, and `graph_cost`](../api/sql-graph.md#find-the-fastest-route)—run
+a [sparse Dijkstra search](../../internal/graphwalk/routes.go) costing 36 bytes
+per reserved vertex slot for heap and hash offsets (plus 8 bytes per slot for
+the incoming edge key when returning edge IDs, and the prior arrays temporarily
+during growth). Path reconstruction follows predecessor links and reuses the
+heap buffer for output IDs, letting a matching cost projection reuse the result
+until a different path query runs or the statement finishes.
 
-### Reuse a short route safely
+<a id="read-replicated-indexes-today"></a>
 
-A gateway session can remember up to four route answers at the same
-applied indexes. They share space for 32 stops, their edge IDs and
-192 bytes of route arguments across at most eight groups. When a new
-answer fits only by itself, it replaces the previous set. Larger routes
-and graphs with a declared predicate run a fresh search.
+### Replicated traversal
 
-Each statement checks the catalog and access rights, then contacts every
-previously visited group in parallel. Each group must confirm the same
-applied index with a fresh strong read. This proves the saved answers
-were valid when the statement began. Once the gateway knows both metro
-and ferry routes, switching between them takes three group barriers and
-no edge reads.
+The [gateway](../../gateway/live_graph.go) verifies read access to both tables
+before traversing; edge changes must be committed before the next traversal,
+and replicated apply updates each edge row and its local source index in one
+step.
 
-### Search with a different filter
-
-Suppose the previous route reached the airport by metro. A ferry search
-between the same stops still needs a new walk. The gateway asks each
-edge leader for its first page **during** the strong read. It checks the
-vertex group at the same time. A direct ferry can finish in that one
-round. For a longer trip, each settled stop needs another round of
-parallel edge reads at the confirmed indexes.
-
-The gateway waits for all replies and processes them in shard order.
-A changed index discards the pages and saved answers. A failed read
-stops the query. No read permit survives between statements.
-
-This shortcut requires a previous successful path, a weighted search
-and a confirmed index for every edge owner. Each owner gets a 2 KiB
-first page. These buffers and their request state must fit in half the
-page budget. The other half covers continuations. If the buffers would
-exceed that allowance, the gateway reads one owner at a time.
-
-### Read replicated indexes today
-
-The [replicated gateway](../../gateway/live_graph.go) needs a strong
-autocommit read, permission to read both tables, and a ready local index
-on the edge table's source column alone. Without that index the walk
-fails with `gateway: a replicated graph needs a ready local exact index
-on the source column`, whether or not an adjacency index exists. Outside
-a strong autocommit read it fails with `gateway: a live graph requires a
-strong autocommit read`. Commit the route change before asking for the
-next distance. The edge row and its local source index change in the same
-replicated apply step.
-
-1. Pin the catalog for this statement. Resolve endpoint checks by city ID.
-   Shards check the schema hash and use the column ordinals to select
-   compiled field accessors.
-2. Send up to 64 source IDs for distance or one settled vertex for
-   Dijkstra to each edge shard. Service ID determines
-   ownership, so a busy origin can have departures on every shard.
-   A [source-partitioned adjacency](../api/sql-graph.md#read-each-stops-services-from-one-owner)
-   replaces this fan-out with one read of the origin's owner. It is a
-   global covering index, `CREATE INDEX ... (origin) INCLUDE (destination,
-   ...)`, built online and backfilled before walks use it. The walk uses
-   it only when it can answer exactly: the graph has no edge predicate,
-   the route has no filter, and a weighted route's cost column is among
-   the `INCLUDE` columns. Otherwise the fan-out stays.
-3. Read packed destinations within a 64 KiB page budget. If the
-   reply is incomplete, its trailer identifies the completed sources and
-   the first unread edge key. Copy that key before reusing the reply.
-4. For unit costs, check for the destination before adding neighbors.
-   Wide batches use NEON or AVX2 only in a binary built with
-   `GOEXPERIMENT=simd` on Go 1.27, which the Makefile sets. A plain
-   `go build` runs the [scalar loop](../simd.md).
-   For weighted routes, skip blocks of eight
-   weights only if every edge exceeds the remaining cost bound. A direct connection can still cost more than a detour.
-5. Check the read point before returning. Every probe of a group,
-   including continuations, must observe the same applied index.
-   Without a revalidated cut, the first read of each group establishes
-   its index by quorum. Later probes reject any change. If the walk
-   needed a new group, recheck all groups except the last one added.
-   Its initial quorum read supplies the shared point in time.
-
-That last check establishes a point in time shared by all observations.
-An unrelated commit in one group can invalidate the result. Retry the
-whole statement on a serialization conflict. A missing index, failed
-owner or exhausted budget also stops the search. The gateway drops
-frontier buffers larger than 1 MiB after the statement.
-
-### Tests that pin what ships
-
-| Claim | Test |
+| Requirement | Error on violation |
 | --- | --- |
-| Distance, reachability and a reroute inside a savepoint on the embedded engine. | `TestRailGraph` in [property_graph_test.go](../../property_graph_test.go) |
-| An invalid graph definition is refused, and a prepared distance stops working after its edge table or index is dropped. | `TestSessionGraphInvalidation` |
-| A cluster walk finds distances over edges stored on two shards. | `TestLiveRF3Graph` in [live_graph_test.go](../../gateway/live_graph_test.go) |
-| A repeated route costs three group barriers and no edge reads. | `TestLiveRF3Route` |
-| An adjacency index is not used until its backfill finishes, and then returns what the fan-out returns. | `TestLiveRF3AdjacencyBackfillMatchesFanOut` in [live_graph_adjacency_ddl_test.go](../../gateway/live_graph_adjacency_ddl_test.go) |
+| Strong autocommit read | `gateway: a live graph requires a strong autocommit read` |
+| Ready local exact index on the source column alone, even with a global adjacency index | `gateway: a replicated graph needs a ready local exact index on the source column` |
 
-## Performance contract
+1. **Resolve the graph.** Pin the catalog for the statement, route endpoint
+   checks by vertex ID, and let shards validate the schema hash and pick
+   compiled field accessors by column ordinal.
+2. **Select owners.** When edges are placed by primary key, a vertex's outgoing
+   edges can span all edge shards, so the gateway sends up to 64 sources per
+   distance probe or one settled vertex per Dijkstra probe to each shard. A
+   qualifying [source-partitioned adjacency index](../api/sql-graph.md#read-each-stops-services-from-one-owner)
+   restricts each source to a single owner.
+3. **Read pages.** Packed destinations share a 64 KiB page budget. An
+   incomplete reply ends with the completed source count and the first unread
+   edge key, which must be copied before reusing the reply buffer.
+4. **Expand the frontier.** Unit-cost searches test for the destination before
+   enqueueing neighbors. Wide batches can use NEON or AVX2 under
+   `GOEXPERIMENT=simd` on Go 1.27 (enabled by the Makefile), while plain
+   `go build` runs the [scalar loop](../simd.md). Weighted searches skip an
+   eight-weight block only when every weight exceeds the remaining cost bound,
+   since a direct edge can cost more than a multi-edge path.
+5. **Validate the read.** Every probe to a group—including continuations—must
+   observe the same applied index. Without a revalidated read cut, each group's
+   first quorum read fixes its index and subsequent probes reject changes. If
+   the traversal brings in another group, it rechecks every previously visited
+   group before returning, letting the newly added group's initial quorum read
+   define the common point in time.
 
-The remaining sections describe **proposals** for more compact storage
-and distributed work. The byte bounds below are design targets. One part
-already ships in a different form: the cluster's
-[adjacency index](../api/sql-graph.md#read-each-stops-services-from-one-owner)
-is keyed by the origin alone, with the edge's primary key and the
-`INCLUDE` columns after it.
+An unrelated commit on any observed group can invalidate the traversal, which
+should be retried on a serialization conflict; missing indexes, unavailable
+owners, and exhausted budgets also fail the query. After the statement ends,
+the gateway releases frontier buffers exceeding 1 MiB.
 
-Keep lookups free of index construction, repair and background graph
-compaction. Charge each edit for the entries it changes. Count pages,
-bytes, edges and messages separately from scheduling, storage flushes
-and quorum waits. A bound on pages cannot guarantee a wall-clock deadline.
+### Adjacency index selection
 
-### Store one ordered adjacency index per requested direction
+The [global covering index](../api/sql-graph.md#read-each-stops-services-from-one-owner)
+uses `CREATE INDEX ... (origin) INCLUDE (destination, ...)`, placing entries
+solely by source key and storing the edge primary key followed by the
+`INCLUDE` columns in the locator. Traversal selects it only after online
+backfill completes, provided the graph declares no edge predicate, the query
+carries no text filter, and (for weighted paths) the cost column is included;
+otherwise execution falls back to per-shard fan-out.
 
-For outgoing services, try a covering index ordered by `(origin,
-destination, service_id)`. Reuse an equivalent index where possible.
-Make the reverse direction an explicit choice and require bounded checks
-for both foreign keys on deletes.
+<a id="reuse-a-short-route-safely"></a>
 
-Split large neighbor lists into fixed-size leaves. Give each leaf a
-restart key and groups that decode independently. Compare fixed-width
-values and packed deltas with a deterministic choice at page creation.
-Test the scalar and SIMD decoders on identical inputs and bounds.
+### Revalidation of cached paths
 
-### Bound foreground updates
+Each gateway session caches up to four path results tied to a single vector of
+applied indexes, sharing space for 32 vertex IDs, their edge IDs, and 192 bytes
+of path arguments across at most eight groups. A result that fits only alone
+evicts the prior set, while larger results and graphs with declared predicates
+always execute fresh searches. On each subsequent statement, the gateway checks
+the catalog and permissions, then issues parallel strong reads to every
+previously visited group to confirm its applied index has not moved—verifying
+that the cached result remained valid at statement start without retaining any
+read permit across statements.
 
-Consider a tree of height `H` pages with page size `P`. Copy the
-root-to-leaf path, allow one split per level and reserve one new root.
-One insertion would then write at most `(2H + 1) × P` bytes of new tree
-pages per index. At height three with 4 KiB pages that is 28 KiB.
-Rows, key translation, allocation records, journals and replication
-need separate reservations.
+### Filter changes
 
-Check both endpoints at the same transaction cut. Reserve space,
-participant work and log capacity before deciding to commit. Publish the
-row and affected roots together. Reject an edit that would exceed the
-height or reservation before publishing anything.
+An uncached filter value triggers a fresh search, though a weighted query can
+reuse the read cut from an earlier path between the same two distinct vertices
+when every edge owner has a confirmed index. In that case, the gateway fetches
+each edge leader's first page alongside its strong read while checking the
+vertex group concurrently. Each owner receives a 2 KiB first page; all first
+pages and request state must fit inside half the page budget (leaving the other
+half for continuations), falling back to sequential owner reads if they exceed
+it. Replies are awaited together and processed in shard order. Any index change
+invalidates both the pages and cached results, any failed read aborts the
+query, and direct paths can finish in one round while each additional settled
+vertex costs another parallel round of edge reads at the confirmed indexes.
+
+### Implementation tests
+
+| Behavior | Test |
+| --- | --- |
+| Embedded distance, reachability and endpoint changes within a savepoint | `TestRailGraph` in [property_graph_test.go](../../property_graph_test.go) |
+| Invalid definitions fail. Dropping the edge table or index invalidates a prepared distance query. | `TestSessionGraphInvalidation` |
+| Distance over edges on two shards | `TestLiveRF3Graph` in [live_graph_test.go](../../gateway/live_graph_test.go) |
+| Switching between cached filters in a three-group graph requires three group barriers and no edge reads. | `TestLiveRF3Route` |
+| Traversals use the adjacency index only after backfill. Results match fan-out. | `TestLiveRF3AdjacencyBackfillMatchesFanOut` in [live_graph_adjacency_ddl_test.go](../../gateway/live_graph_adjacency_ddl_test.go) |
+
+## Proposed storage and execution bounds
+
+**The bounds below are design targets.** Today's cluster index uses the source
+key and locator described above; this proposal restructures the index layout
+and pushes more traversal state onto shards.
+
+Lookups must perform no index construction, repair, or background compaction,
+and every edit is charged strictly for the entries it modifies. Page, byte,
+edge, and message counts are tracked separately from scheduling, storage
+flushes, and quorum waits, since page bounds alone cannot enforce wall-clock
+deadlines.
+
+### Ordered adjacency indexes
+
+Maintain one covering index per requested direction (for outgoing edges,
+`(origin, destination, service_id)`), reusing equivalent indexes where
+possible, requiring explicit opt-in for reverse direction, and bounding checks
+for both foreign keys on deletes. Large neighbor lists split into fixed-size
+leaves with restart keys and independently decodable groups, choosing
+deterministically at page creation between fixed-width values and packed
+deltas; scalar and SIMD decoders must pass identical inputs and bounds tests.
+
+### Foreground updates
+
+For a tree of height `H` and page size `P`, copying the root-to-leaf path with
+at most one split per level and one reserved new root bounds newly allocated
+tree pages per insertion per index to `(2H + 1) × P` bytes (28 KiB at height 3
+with 4 KiB pages), excluding separate reservations for rows, key translation,
+allocation records, journals, and replication. Edits validate both endpoints
+at the same transaction cut, reserve space, participant work, and log capacity
+before committing, publish the row and modified roots atomically, and reject
+overflows before publishing any change.
 
 | Event | Proposed rule |
 | --- | --- |
@@ -212,26 +198,23 @@ height or reservation before publishing anything.
 | Build or repack | Start on explicit request. Save progress in cancellable, page-limited steps. |
 | Concurrent edit or crash | Check the source version before publishing. Report a conflict on change. Recover committed roots and leave unfinished work available to resume or discard. |
 
-### Next steps for shard execution
+### Distributed execution
 
-Move the visited set to its owners. Batch each search level by shard and
-deduplicate arrivals there. Choose sparse IDs or bitmaps by encoded size.
-The gateway currently holds the predecessor map. Use `graph_edges` to
-distinguish parallel services.
-Multiple element tables would require qualified IDs.
+Because the gateway currently holds the predecessor map (and `graph_edges`
+tracks parallel edges, while multiple element tables would require qualified
+IDs), the proposal moves visited sets onto their owning shards, batching each
+search level per shard for local deduplication and encoding sets as sparse IDs
+or bitmaps by size. Prepared plans record required directions and indexes and
+revalidate on schema changes. Each execution pins one routing epoch and read
+cut, charges retries against the original edge, page, message, and frontier
+budgets, selects memory or file scratch up front (counting resident mapped pages
+against the working set), and fails explicitly on exhaustion. PageRank and
+component queries would require explicit result-row budgets as well.
 
-A prepared plan would record directions and required indexes and
-revalidate them on schema changes. Pin one routing epoch and read cut.
-Apply backpressure and charge retries against the same edge, page,
-message and frontier budgets. Pick memory or file scratch before starting,
-including mapped resident pages in the working set. Fail explicitly on
-exhaustion. PageRank and component queries would need similarly explicit
-budgets for their result rows.
+## Storage projections
 
-## A concrete space budget
-
-For 100 million directed edges between 10 million vertices, compare
-these projections before replication. Values use decimal units.
+The estimates below assume 100 million directed edges across 10 million
+vertices in decimal units, excluding replication:
 
 | Representation | Calculation | Size |
 | --- | --- | ---: |
@@ -239,33 +222,32 @@ these projections before replication. Values use decimal units.
 | Proposed outgoing-only arrays | 4 bytes per destination and 8 bytes per vertex offset | About 480 MB |
 | Same arrays with an edge ordinal | Add 4 bytes per edge | About 880 MB |
 
-Keeping both directions doubles the proposed arrays. Add source tables,
-key maps, properties, history, block metadata and alignment before
-comparing total disk use. A graph can exceed one host's RAM while all its
-IDs still fit 32 bits. Wider IDs also require new routing support.
-Check each block's range before narrowing an ordinal and widen or split
-on overflow.
+Storing both directions doubles the proposed arrays, and total disk usage also
+includes source tables, key maps, properties, history, block metadata, and
+alignment. Graphs with 32-bit IDs can already exceed one host's RAM; wider IDs
+require routing changes and block-range checks before narrowing ordinals.
 
-## What would justify shipping it?
+## Validation criteria for the proposal
 
-Start with [endpoint tests](../../memory_fk_test.go), [prepared route
-tests](../../property_graph_test.go), [replicated probes](../../gateway/live_graph_test.go)
-and the [SQL benchmarks](../benchmarks/README.md#sql-graph-distance-and-typed-inserts).
-Compare an ordinary covering index, packed leaves and the [existing
-graph kernels](../api/corpus.md#work-with-graphs-larger-than-ram) on the
-same committed snapshot.
+Validate against the [endpoint tests](../../memory_fk_test.go),
+[prepared path tests](../../property_graph_test.go),
+[replicated probes](../../gateway/live_graph_test.go), and
+[SQL benchmarks](../benchmarks/README.md#sql-graph-distance-and-typed-inserts)
+by comparing ordinary covering indexes, packed leaves, and the
+[existing graph kernels](../api/corpus.md#work-with-graphs-larger-than-ram) on
+the same committed snapshot:
 
-- Test a chain, a star, a skewed multigraph and a graph larger than one
-  host's RAM. Check cold and warm results against the reference.
-- Record p50 and p99 latency, inserts per second, bytes per update,
-  peak resident memory, scratch space, GC cycles, fractional allocations,
-  frontier bytes and requests per level. Separate index growth from total
-  disk use, including reverse indexes, journals and replicas.
-- Compare local prepared reads with the direct kernel and ordinary SQL.
-  Require zero steady-state allocations in bounded traversal loops.
-- Force splits at every level, churn, pinned snapshots, exhausted budgets
-  and stalled shards. Check p99.9 and maximum work against each bound.
-  Measure page occupancy and temporary repack space. Verify that idle
-  time performs no compaction and that an explicit repack can pause.
-- Interrupt a backfill, partition a node, replace a leader and replay the
-  log. Check that results preserve application keys across each change.
+- Exercise chains, stars, skewed multigraphs, and graphs exceeding one host's
+  RAM, checking cold and warm results against the reference.
+- Record p50 and p99 latency, inserts per second, bytes per update, peak RSS,
+  scratch usage, GC cycles, fractional allocations, frontier bytes, and
+  requests per level, separating index growth from total disk footprint
+  (including reverse indexes, journals, and replicas).
+- Compare local prepared reads with the direct kernel and ordinary SQL,
+  requiring zero steady-state allocations in bounded traversal loops.
+- Force splits at every level, churn, pinned snapshots, exhausted budgets, and
+  stalled shards, measuring p99.9 and maximum work against each bound alongside
+  page occupancy, temporary repack space, zero idle compaction, and pauseable
+  explicit repacks.
+- Interrupt backfill, partition a node, replace a leader, and replay the log,
+  confirming that application keys remain consistent across each transition.

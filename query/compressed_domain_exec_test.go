@@ -56,7 +56,7 @@ func TestCDERLEParityAndEdgeCases(t *testing.T) {
 	var rle CDERLEInt64
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := EncodeCDERLEInt64Into(&rle, tc.vals, tc.nulls); err != nil {
+			if err := rle.Encode(tc.vals, tc.nulls); err != nil {
 				t.Fatalf("encode: %v", err)
 			}
 			if err := rle.Validate(); err != nil {
@@ -82,14 +82,14 @@ func TestCDERLEParityAndEdgeCases(t *testing.T) {
 	}
 
 	// Overflow-checked SumInt64 must return ErrCDEOverflow on MaxInt64+MaxInt64.
-	if err := EncodeCDERLEInt64Into(&rle, []int64{math.MaxInt64, math.MaxInt64}, nil); err != nil {
+	if err := rle.Encode([]int64{math.MaxInt64, math.MaxInt64}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := rle.SumInt64(); err != ErrCDEOverflow {
 		t.Fatalf("SumInt64 overflow err = %v, want ErrCDEOverflow", err)
 	}
 	// Exact cancellation fits in int64.
-	if err := EncodeCDERLEInt64Into(&rle, []int64{math.MaxInt64, math.MaxInt64, math.MinInt64, math.MinInt64}, nil); err != nil {
+	if err := rle.Encode([]int64{math.MaxInt64, math.MaxInt64, math.MinInt64, math.MinInt64}, nil); err != nil {
 		t.Fatal(err)
 	}
 	s, cnt, hasVal, err := rle.SumInt64()
@@ -140,14 +140,14 @@ func TestCDERLEParityAndEdgeCases(t *testing.T) {
 		i += rl
 	}
 	var kr, vr CDERLEInt64
-	if err := EncodeCDERLEInt64Into(&kr, keys, kNulls); err != nil {
+	if err := kr.Encode(keys, kNulls); err != nil {
 		t.Fatal(err)
 	}
-	if err := EncodeCDERLEInt64Into(&vr, vals, vNulls); err != nil {
+	if err := vr.Encode(vals, vNulls); err != nil {
 		t.Fatal(err)
 	}
 	var gScratch CDERLEGroupScratch
-	entries, err := GroupByRLERLE(&kr, &vr, &gScratch)
+	entries, err := kr.GroupBy(&vr, &gScratch)
 	if err != nil {
 		t.Fatalf("GroupByRLERLE: %v", err)
 	}
@@ -245,7 +245,7 @@ func TestCDEDictParityFilterGroupByJoin(t *testing.T) {
 		}
 	}
 	var dc CDEDictColumn
-	if err := EncodeCDEDictColumnInto(&dc, rows, nulls); err != nil {
+	if err := dc.Encode(rows, nulls); err != nil {
 		t.Fatal(err)
 	}
 	if err := dc.Validate(); err != nil {
@@ -367,11 +367,11 @@ func TestCDEDictParityFilterGroupByJoin(t *testing.T) {
 		}
 	}
 	var rc CDEDictColumn
-	if err := EncodeCDEDictColumnInto(&rc, rightRows, rightNulls); err != nil {
+	if err := rc.Encode(rightRows, rightNulls); err != nil {
 		t.Fatal(err)
 	}
 	var jScratch CDEDictJoinScratch
-	gotJoinCnt, err := CDEDictJoinCount(&dc, &rc, &jScratch)
+	gotJoinCnt, err := dc.JoinCount(&rc, &jScratch)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -429,7 +429,7 @@ func TestCDEFSSTParityAndSymbolSpaceFilter(t *testing.T) {
 			hosts[rng.IntN(len(hosts))], paths[rng.IntN(len(paths))], i, i%4)
 	}
 	var fc CDEFSSTColumn
-	if err := EncodeCDEFSSTColumnInto(&fc, rows, nulls); err != nil {
+	if err := fc.Encode(rows, nulls); err != nil {
 		t.Fatal(err)
 	}
 	if err := fc.Validate(); err != nil {
@@ -582,7 +582,7 @@ func TestCDEFORAndFORDeltaParityAcrossAllBitWidths(t *testing.T) {
 				vals[i] = int64(uint64(base) + off)
 			}
 			// FOR (without nulls).
-			if err := EncodeCDEFORColumnInto(&forCol, vals, nil); err != nil {
+			if err := forCol.Encode(vals, nil); err != nil {
 				t.Fatalf("FOR bw=%d n=%d encode: %v", bw, n, err)
 			}
 			want := refSumI64(vals, nil)
@@ -591,7 +591,7 @@ func TestCDEFORAndFORDeltaParityAcrossAllBitWidths(t *testing.T) {
 				t.Fatalf("FOR bw=%d n=%d: got (%+v,%d,%v) want (%+v,%d)", bw, n, got, cnt, err, want.Sum, want.Count)
 			}
 			// FOR-Delta (without nulls).
-			if err := EncodeCDEFORDeltaColumnInto(&fdCol, vals); err != nil {
+			if err := fdCol.Encode(vals); err != nil {
 				t.Fatalf("FORDelta bw=%d n=%d encode: %v", bw, n, err)
 			}
 			gotD, cntD, err := fdCol.Sum()
@@ -613,7 +613,7 @@ func TestCDEFORAndFORDeltaParityAcrossAllBitWidths(t *testing.T) {
 			nullVals[i] = int64(i*7 - 300)
 		}
 	}
-	if err := EncodeCDEFORColumnInto(&forCol, nullVals, nullFlags); err != nil {
+	if err := forCol.Encode(nullVals, nullFlags); err != nil {
 		t.Fatal(err)
 	}
 	want := refSumI64(nullVals, nullFlags)
@@ -632,7 +632,7 @@ func TestCDEFORAndFORDeltaParityAcrossAllBitWidths(t *testing.T) {
 		{5000, 4990, 4980, 4970, 4960},       // negative constant step
 	}
 	for ci, vals := range edgeCases {
-		if err := EncodeCDEFORDeltaColumnInto(&fdCol, vals); err != nil {
+		if err := fdCol.Encode(vals); err != nil {
 			t.Fatal(err)
 		}
 		want := refSumI64(vals, nil)
@@ -660,21 +660,21 @@ func TestCDEZeroAllocsWarm(t *testing.T) {
 	}
 
 	var rle, rleKey CDERLEInt64
-	if err := EncodeCDERLEInt64Into(&rle, rleVals, nil); err != nil {
+	if err := rle.Encode(rleVals, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := EncodeCDERLEInt64Into(&rleKey, rleVals, nil); err != nil {
+	if err := rleKey.Encode(rleVals, nil); err != nil {
 		t.Fatal(err)
 	}
 	var rleGrp CDERLEGroupScratch
-	if _, err := GroupByRLERLE(&rleKey, &rle, &rleGrp); err != nil {
+	if _, err := rleKey.GroupBy(&rle, &rleGrp); err != nil {
 		t.Fatal(err)
 	}
 	var dc, rc CDEDictColumn
-	if err := EncodeCDEDictColumnInto(&dc, strRows, nil); err != nil {
+	if err := dc.Encode(strRows, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := EncodeCDEDictColumnInto(&rc, rightRows, nil); err != nil {
+	if err := rc.Encode(rightRows, nil); err != nil {
 		t.Fatal(err)
 	}
 	var df CDEDictFilterScratch
@@ -686,11 +686,11 @@ func TestCDEZeroAllocsWarm(t *testing.T) {
 	if err := dc.GroupBySumCount(vals, nil, &dg); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := CDEDictJoinCount(&dc, &rc, &dj); err != nil {
+	if _, err := dc.JoinCount(&rc, &dj); err != nil {
 		t.Fatal(err)
 	}
 	var fc CDEFSSTColumn
-	if err := EncodeCDEFSSTColumnInto(&fc, strRows, nil); err != nil {
+	if err := fc.Encode(strRows, nil); err != nil {
 		t.Fatal(err)
 	}
 	var ff CDEFSSTFilterScratch
@@ -699,10 +699,10 @@ func TestCDEZeroAllocsWarm(t *testing.T) {
 	}
 	var forCol CDEFORColumn
 	var fdCol CDEFORDeltaColumn
-	if err := EncodeCDEFORColumnInto(&forCol, vals, nil); err != nil {
+	if err := forCol.Encode(vals, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := EncodeCDEFORDeltaColumnInto(&fdCol, vals); err != nil {
+	if err := fdCol.Encode(vals); err != nil {
 		t.Fatal(err)
 	}
 
@@ -716,7 +716,7 @@ func TestCDEZeroAllocsWarm(t *testing.T) {
 			}
 		}},
 		{"rle_group_by_rle", func() {
-			if _, err := GroupByRLERLE(&rleKey, &rle, &rleGrp); err != nil {
+			if _, err := rleKey.GroupBy(&rle, &rleGrp); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -732,7 +732,7 @@ func TestCDEZeroAllocsWarm(t *testing.T) {
 			}
 		}},
 		{"dict_join_count", func() {
-			if _, err := CDEDictJoinCount(&dc, &rc, &dj); err != nil {
+			if _, err := dc.JoinCount(&rc, &dj); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -778,7 +778,7 @@ func BenchmarkCDE1M(b *testing.B) {
 		flatInts[i] = int64(i / 4096) // 245 runs over 1M rows
 	}
 	var rle CDERLEInt64
-	if err := EncodeCDERLEInt64Into(&rle, flatInts, nil); err != nil {
+	if err := rle.Encode(flatInts, nil); err != nil {
 		b.Fatal(err)
 	}
 	b.Run("RLE_SumCountMinMax_1M", func(b *testing.B) {
@@ -833,7 +833,7 @@ func BenchmarkCDE1M(b *testing.B) {
 		vals[i] = int64(i & 255)
 	}
 	var dc CDEDictColumn
-	if err := EncodeCDEDictColumnInto(&dc, rawStrs, nil); err != nil {
+	if err := dc.Encode(rawStrs, nil); err != nil {
 		b.Fatal(err)
 	}
 	var df CDEDictFilterScratch
@@ -894,7 +894,7 @@ func BenchmarkCDE1M(b *testing.B) {
 
 	// 3. FSST symbol-space prefix filter vs full decode + HasPrefix.
 	var fc CDEFSSTColumn
-	if err := EncodeCDEFSSTColumnInto(&fc, rawStrs, nil); err != nil {
+	if err := fc.Encode(rawStrs, nil); err != nil {
 		b.Fatal(err)
 	}
 	var ff CDEFSSTFilterScratch
@@ -941,13 +941,13 @@ func BenchmarkCDE1M(b *testing.B) {
 	}
 	var forCol CDEFORColumn
 	var fdCol, fdArith CDEFORDeltaColumn
-	if err := EncodeCDEFORColumnInto(&forCol, forVals, nil); err != nil {
+	if err := forCol.Encode(forVals, nil); err != nil {
 		b.Fatal(err)
 	}
-	if err := EncodeCDEFORDeltaColumnInto(&fdCol, forVals); err != nil {
+	if err := fdCol.Encode(forVals); err != nil {
 		b.Fatal(err)
 	}
-	if err := EncodeCDEFORDeltaColumnInto(&fdArith, arithVals); err != nil {
+	if err := fdArith.Encode(arithVals); err != nil {
 		b.Fatal(err)
 	}
 	b.Run("FOR_Sum_bw8_1M", func(b *testing.B) {

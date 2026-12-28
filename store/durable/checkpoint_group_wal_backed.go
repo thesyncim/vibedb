@@ -59,28 +59,21 @@ func (c *Table) walBackedCheckpointGroup() bool {
 	return group != nil && group.walBacked
 }
 
-func walBackedCheckpointLaneSupported(c *Table) bool {
-	return walBackedCheckpointLaneSupportedMode(c, false)
-}
-
-func walBackedCheckpointLaneSupportedMode(c *Table, adoptExisting bool) bool {
+func (c *Table) supportsWALBackedCheckpoint() bool {
 	if c == nil || !c.buffered() || c.options.RecoveryJournal || c.journalEnabled() {
 		return false
 	}
-	if !adoptExisting && (c.journalID != ([16]byte{}) || c.options.SealedRecoveryJournalBytes != 0) {
-		return false
-	}
-	return true
+	return c.journalID == ([16]byte{}) && c.options.SealedRecoveryJournalBytes == 0
 }
 
-func walBackedAdoptableMember(c *Table) bool {
+func (c *Table) canAdoptForWAL() bool {
 	if c == nil || c.closed || c.file == nil {
 		return false
 	}
-	return c.buffered() || databaseTxnLaneSupported(c)
+	return c.buffered() || c.supportsDatabaseTxn()
 }
 
-func adoptTableForWALBackedLocked(c *Table) error {
+func (c *Table) adoptForWALLocked() error {
 	if c.journal != nil {
 		if err := c.journal.Close(); err != nil {
 			return err
@@ -134,18 +127,10 @@ func compareWALBackedVectorMembers(left, right RootVectorMember) int {
 	return bytes.Compare(left.JournalID[:], right.JournalID[:])
 }
 
-func buildWALBackedRootVectorLocked(
-	members []checkpointGroupMember,
-	sequence uint64,
-	cut RootVectorCut,
-) (RootVector, error) {
-	return appendWALBackedRootsLocked(nil, members, sequence, cut)
-}
-
 func appendWALBackedRootsLocked(dst []RootVectorMember, members []checkpointGroupMember, sequence uint64, cut RootVectorCut) (RootVector, error) {
 	vectorMembers := slices.Grow(dst[:0], len(members))[:len(members)]
 	for i, member := range members {
-		image, err := exactRootImageLocked(member.collection)
+		image, err := member.collection.exactRootImageLocked()
 		if err != nil {
 			return RootVector{}, err
 		}
@@ -200,36 +185,6 @@ func checkpointGroupMemberLimit(walBacked bool) int {
 		return storeio.RootVectorMaxMembers
 	}
 	return checkpointGroupMaxMembers
-}
-
-func checkpointGroupMembersForWALBackedAdopt(
-	members []NamedTable,
-) ([]checkpointGroupMember, error) {
-	if len(members) == 0 || len(members) > storeio.RootVectorMaxMembers {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(members))
-	}
-	validated, err := validateTxnMembers(members)
-	if err != nil {
-		return nil, err
-	}
-	if len(validated) == 0 || len(validated) > storeio.RootVectorMaxMembers {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(validated))
-	}
-	slices.SortFunc(validated, func(a, b NamedTable) int {
-		return strings.Compare(a.Name, b.Name)
-	})
-	result := make([]checkpointGroupMember, len(validated))
-	for i := range validated {
-		c := validated[i].Table
-		if !walBackedAdoptableMember(c) {
-			return nil, fmt.Errorf("%w: member %q is not adoptable into WAL-backed checkpoint group", ErrDatabaseTransactionUnsupportedLane, validated[i].Name)
-		}
-		result[i] = checkpointGroupMember{
-			name: strings.Clone(validated[i].Name), nameDigest: sha256.Sum256([]byte(validated[i].Name)),
-			collection: c, storeID: c.storeID, journalID: c.journalID,
-		}
-	}
-	return result, nil
 }
 
 var walBackedRetentionDomain = []byte("vibedb/checkpoint-group/wal-backed-retention/v1\x00")
@@ -301,11 +256,24 @@ func walBackedCertFromRootVector(vector RootVector) checkpointGroupCertificate {
 	}
 }
 
-func checkpointGroupMembersForMode(
-	members []NamedTable,
-	walBacked bool,
-) ([]checkpointGroupMember, error) {
-	limit := checkpointGroupMemberLimit(walBacked)
+func (o CheckpointGroupOptions) checkMemberLane(name string, c *Table) error {
+	switch {
+	case !o.WALBacked:
+		if !c.supportsDatabaseTxn() || !c.journalEnabled() {
+			return fmt.Errorf("%w: member %q has no conditional journal", ErrDatabaseTransactionUnsupportedLane, name)
+		}
+	case o.WALBackedAdoptExisting:
+		if !c.canAdoptForWAL() {
+			return fmt.Errorf("%w: member %q is not adoptable into WAL-backed checkpoint group", ErrDatabaseTransactionUnsupportedLane, name)
+		}
+	case !c.supportsWALBackedCheckpoint():
+		return fmt.Errorf("%w: member %q is not a journal-less buffered table", ErrDatabaseTransactionUnsupportedLane, name)
+	}
+	return nil
+}
+
+func (o CheckpointGroupOptions) orderedMembers(members []NamedTable) ([]checkpointGroupMember, error) {
+	limit := checkpointGroupMemberLimit(o.WALBacked)
 	if len(members) == 0 || len(members) > limit {
 		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(members))
 	}
@@ -313,27 +281,17 @@ func checkpointGroupMembersForMode(
 	if err != nil {
 		return nil, err
 	}
-	if len(validated) == 0 || len(validated) > limit {
-		return nil, fmt.Errorf("%w: fixed membership size %d", ErrTxnTable, len(validated))
-	}
 	slices.SortFunc(validated, func(a, b NamedTable) int {
 		return strings.Compare(a.Name, b.Name)
 	})
 	result := make([]checkpointGroupMember, len(validated))
-	for i := range validated {
-		c := validated[i].Table
-		if walBacked {
-			if !walBackedCheckpointLaneSupported(c) {
-				return nil, fmt.Errorf("%w: member %q is not a journal-less buffered table", ErrDatabaseTransactionUnsupportedLane, validated[i].Name)
-			}
-		} else {
-			if !databaseTxnLaneSupported(c) || !c.journalEnabled() {
-				return nil, fmt.Errorf("%w: member %q has no conditional journal", ErrDatabaseTransactionUnsupportedLane, validated[i].Name)
-			}
+	for i, member := range validated {
+		if err := o.checkMemberLane(member.Name, member.Table); err != nil {
+			return nil, err
 		}
 		result[i] = checkpointGroupMember{
-			name: strings.Clone(validated[i].Name), nameDigest: sha256.Sum256([]byte(validated[i].Name)),
-			collection: c, storeID: c.storeID, journalID: c.journalID,
+			name: strings.Clone(member.Name), nameDigest: sha256.Sum256([]byte(member.Name)),
+			collection: member.Table, storeID: member.Table.storeID, journalID: member.Table.journalID,
 		}
 	}
 	return result, nil

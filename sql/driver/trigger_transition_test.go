@@ -130,7 +130,7 @@ func BenchmarkTriggerTransitionProjection(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := fireAfterImages(m, nil, old, ast.TriggerDelete, emit); err != nil {
+		if err := m.fireAfterImages(nil, old, ast.TriggerDelete, emit); err != nil {
 			b.Fatal(err)
 		}
 	}

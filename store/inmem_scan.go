@@ -66,7 +66,7 @@ func (snap *InMemSnapshot) FilterSumInt64(filterCol int, lo, hi int64, sumCol in
 		n := int(st.rows)
 		// Fast aligned path for 100% live & valid stripes (no per-row bitmap checks).
 		if st.allLiv && fc.allValid && sc.allValid {
-			count, sum = filterSumAlignedInt64(fc, sc, n, lo, hi, count, sum)
+			count, sum = fc.filterSumAligned(sc, n, lo, hi, count, sum)
 			continue
 		}
 		for r := range n {
@@ -87,24 +87,24 @@ func (snap *InMemSnapshot) FilterSumInt64(filterCol int, lo, hi int64, sumCol in
 	return count, sum
 }
 
-func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int64) (int64, int64) {
+func (st *inMemIntStripe) filterSumAligned(sc *inMemIntStripe, n int, lo, hi, count, sum int64) (int64, int64) {
 	if n <= 0 {
 		return count, sum
 	}
-	fBase := fc.base
+	fBase := st.base
 	sBase := sc.base
 	var loRel uint64
 	if lo > fBase {
 		loRel = uint64(lo) - uint64(fBase)
 	}
 	var hiRel uint64
-	if hi < fc.maxVal {
+	if hi < st.maxVal {
 		hiRel = uint64(hi) - uint64(fBase)
 	} else {
-		hiRel = uint64(fc.maxVal) - uint64(fBase)
+		hiRel = uint64(st.maxVal) - uint64(fBase)
 	}
 	// Fast branchless unsigned-range path: (v - loU) <= spanU cuts 2 compares to 1.
-	if fc.bitWidth == 8 {
+	if st.bitWidth == 8 {
 		if loRel > 255 || loRel > hiRel {
 			return count, sum
 		}
@@ -113,7 +113,7 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 		}
 		loU := uint8(loRel)
 		spanU := uint8(hiRel - loRel)
-		fv := fc.vals8[:n]
+		fv := st.vals8[:n]
 		_ = fv[n-1]
 		if sc.bitWidth == 16 {
 			sv := sc.vals16[:n]
@@ -179,7 +179,7 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 			return count + c, sum + dsum + c*sBase
 		}
 	}
-	if fc.bitWidth == 16 && sc.bitWidth == 16 {
+	if st.bitWidth == 16 && sc.bitWidth == 16 {
 		if loRel > 65535 || loRel > hiRel {
 			return count, sum
 		}
@@ -188,7 +188,7 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 		}
 		loU := uint16(loRel)
 		spanU := uint16(hiRel - loRel)
-		fv := fc.vals16[:n]
+		fv := st.vals16[:n]
 		sv := sc.vals16[:n]
 		_ = fv[n-1]
 		_ = sv[n-1]
@@ -203,7 +203,7 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 		}
 		return count + c, sum + dsum + c*sBase
 	}
-	if fc.bitWidth == 32 && sc.bitWidth == 32 {
+	if st.bitWidth == 32 && sc.bitWidth == 32 {
 		if loRel > math.MaxUint32 || loRel > hiRel {
 			return count, sum
 		}
@@ -212,7 +212,7 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 		}
 		loU := uint32(loRel)
 		spanU := uint32(hiRel - loRel)
-		fv := fc.vals32[:n]
+		fv := st.vals32[:n]
 		sv := sc.vals32[:n]
 		_ = fv[n-1]
 		_ = sv[n-1]
@@ -228,7 +228,7 @@ func filterSumAlignedInt64(fc, sc *inMemIntStripe, n int, lo, hi, count, sum int
 		return count + c, sum + dsum + c*sBase
 	}
 	for r := range n {
-		fv, _ := fc.get(r)
+		fv, _ := st.get(r)
 		if fv >= lo && fv <= hi {
 			sv, _ := sc.get(r)
 			count++

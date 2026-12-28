@@ -63,7 +63,7 @@ func TestOverlayFootprint(t *testing.T) {
 	runtime.ReadMemStats(&after)
 	var docLen, docCap, keyLen, keyChunk, pendingLen, orderCap int
 	if err := c.Raw(func(dc any) error {
-		state := dc.(*conn).tx.tables["t"]
+		state := dc.(*conn).tx.tables.get("t")
 		pendingLen, orderCap = len(state.writes.entries), cap(state.writes.keySpans)
 		for i := range state.writes.entries {
 			entry := &state.writes.entries[i]

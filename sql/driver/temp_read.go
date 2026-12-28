@@ -200,16 +200,12 @@ func (c *conn) snapshotTables(
 	tables := make([]query.NamedSnapshot, 0, len(deps))
 	var permDeps []physicalDependency
 	var virtualDeps []string
-	seen := make(map[string]struct{}, len(deps))
+	var seen inlineSeenStrings
 
 	for _, dep := range deps {
-		if dep.name == "" {
+		if dep.name == "" || !seen.add(dep.name) {
 			continue
 		}
-		if _, dup := seen[dep.name]; dup {
-			continue
-		}
-		seen[dep.name] = struct{}{}
 		tbl, _, explicitTemp := c.temps.lookup(dep.name)
 		if tbl != nil {
 			if tbl.meta.isUnpopulatedMatView() {
@@ -235,7 +231,7 @@ func (c *conn) snapshotTables(
 			if err := rlockContext(ctx, &c.db.mu); err != nil {
 				return nil, err
 			}
-			_, permExists := c.db.tables[dep.name]
+			_, permExists := c.db.tables.find(dep.name)
 			c.db.mu.RUnlock()
 			if !permExists {
 				virtualDeps = append(virtualDeps, dep.name)
@@ -318,7 +314,7 @@ func (c *conn) snapshotTables(
 			return nil, err
 		}
 		for _, dep := range permDeps {
-			state, ok := c.tx.tables[dep.name]
+			state, ok := c.tx.tables.find(dep.name)
 			if !ok {
 				return nil, missingTableDependency(dep.name, dep.pos, true)
 			}
@@ -334,7 +330,7 @@ func (c *conn) snapshotTables(
 				return nil, err
 			}
 			if state.snapshot != nil && !state.truncated {
-				if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
+				if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, doc []byte) error {
 					if shadowed := state.writes.has(string(key)); shadowed {
 						return nil
 					}
@@ -388,7 +384,7 @@ func (c *conn) snapshotTables(
 		return nil, err
 	}
 	for _, dep := range permDeps {
-		t, ok := c.db.tables[dep.name]
+		t, ok := c.db.tables.find(dep.name)
 		if !ok {
 			closeSnaps()
 			c.db.mu.RUnlock()
@@ -432,7 +428,7 @@ func (c *conn) snapshotTables(
 			return nil, err
 		}
 		if ps.snap != nil {
-			if err := rangeTableSnapshotRaw(ps.table, ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
+			if err := ps.table.rangeSnapshotRaw(ps.snap, ps.maxKeyBytes, func(key, doc []byte) error {
 				if err := checkRow(len(key), len(doc)); err != nil {
 					return err
 				}

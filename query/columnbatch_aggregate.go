@@ -73,7 +73,7 @@ func (p *plan) accumulateColumnBatch(
 			}
 			hasDense := col.value < len(denseCols) && denseCols[col.value].valid
 			if hasDense && (dense || strictlyAscending) {
-				count, ok, err := countNonNullColumnBatch(&denseCols[col.value], selected, dense, cbSel, cancel)
+				count, ok, err := denseCols[col.value].countNonNull(selected, dense, cbSel, cancel)
 				if err != nil {
 					return err
 				}
@@ -86,7 +86,7 @@ func (p *plan) accumulateColumnBatch(
 				d := &denseCols[col.value]
 				if dense {
 					for row := 0; row < rowCount; row++ {
-						if err := cancellationCheckpoint(cancel, row); err != nil {
+						if err := cancel.checkpoint(row); err != nil {
 							return err
 						}
 						if !d.isNull(row) {
@@ -95,7 +95,7 @@ func (p *plan) accumulateColumnBatch(
 					}
 				} else {
 					for i, row := range selected {
-						if err := cancellationCheckpoint(cancel, i); err != nil {
+						if err := cancel.checkpoint(i); err != nil {
 							return err
 						}
 						if !d.isNull(row) {
@@ -108,7 +108,7 @@ func (p *plan) accumulateColumnBatch(
 			vals := ctx.values[col.value]
 			if dense {
 				for row := 0; row < rowCount; row++ {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
+					if err := cancel.checkpoint(row); err != nil {
 						return err
 					}
 					if vals[row].kind != kindNull {
@@ -117,7 +117,7 @@ func (p *plan) accumulateColumnBatch(
 				}
 			} else {
 				for i, row := range selected {
-					if err := cancellationCheckpoint(cancel, i); err != nil {
+					if err := cancel.checkpoint(i); err != nil {
 						return err
 					}
 					if vals[row].kind != kindNull {
@@ -126,16 +126,29 @@ func (p *plan) accumulateColumnBatch(
 				}
 			}
 
-		case aggSum, aggAvg:
+		case aggSum, aggAvg, aggMin, aggMax:
+			extreme := col.agg == aggMin || col.agg == aggMax
+			if extreme && col.num < 0 {
+				if err := accs[c].foldTextExtremes(col, ctx, selected, dense, rowCount, budget, cancel); err != nil {
+					return err
+				}
+				continue
+			}
 			nc := &ctx.nums[col.num]
-			if col.argType.IsFloat() {
-				if err := sumFloatColumn(&accs[c], nc, selected, dense, rowCount, cancel); err != nil {
+			if !extreme && col.argType.IsFloat() {
+				if err := accs[c].sumFloatColumn(nc, selected, dense, rowCount, cancel); err != nil {
 					return err
 				}
 				continue
 			}
 			if nc.denseInt && (dense || strictlyAscending) {
-				ok, err := sumInt64ColumnBatch(&accs[c], nc, selected, dense, budget, cbSel, cancel)
+				var ok bool
+				var err error
+				if extreme {
+					ok, err = accs[c].minMaxInt64ColumnBatch(col.agg, nc, selected, dense, budget, cbSel, cancel)
+				} else {
+					ok, err = accs[c].sumInt64ColumnBatch(nc, selected, dense, budget, cbSel, cancel)
+				}
 				if err != nil {
 					return err
 				}
@@ -145,7 +158,7 @@ func (p *plan) accumulateColumnBatch(
 			}
 			if dense {
 				for row := 0; row < rowCount; row++ {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
+					if err := cancel.checkpoint(row); err != nil {
 						return err
 					}
 					value := nc.scalarAt(row)
@@ -158,52 +171,7 @@ func (p *plan) accumulateColumnBatch(
 				}
 			} else {
 				for i, row := range selected {
-					if err := cancellationCheckpoint(cancel, i); err != nil {
-						return err
-					}
-					value := nc.scalarAt(row)
-					if value.kind != kindNumber {
-						continue
-					}
-					if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
-						return err
-					}
-				}
-			}
-
-		case aggMin, aggMax:
-			if col.num < 0 {
-				if err := foldTextExtremes(&accs[c], col, ctx, selected, dense, rowCount, budget, cancel); err != nil {
-					return err
-				}
-				continue
-			}
-			nc := &ctx.nums[col.num]
-			if nc.denseInt && (dense || strictlyAscending) {
-				ok, err := minMaxInt64ColumnBatch(&accs[c], col.agg, nc, selected, dense, budget, cbSel, cancel)
-				if err != nil {
-					return err
-				}
-				if ok {
-					continue
-				}
-			}
-			if dense {
-				for row := 0; row < rowCount; row++ {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
-						return err
-					}
-					value := nc.scalarAt(row)
-					if value.kind != kindNumber {
-						continue
-					}
-					if err := accs[c].accumulateNumber(col.agg, value, budget); err != nil {
-						return err
-					}
-				}
-			} else {
-				for i, row := range selected {
-					if err := cancellationCheckpoint(cancel, i); err != nil {
+					if err := cancel.checkpoint(i); err != nil {
 						return err
 					}
 					value := nc.scalarAt(row)
@@ -217,13 +185,12 @@ func (p *plan) accumulateColumnBatch(
 			}
 		}
 	}
-	return w.checkCanceled()
+	return w.cancel.err()
 }
 
 // foldTextExtremes folds a typed text, date/time or interval MIN or MAX
 // over the batch's selected rows.
-func foldTextExtremes(
-	acc *aggAcc,
+func (acc *aggAcc) foldTextExtremes(
 	col planColumn,
 	ctx *execCtx,
 	selected []int,
@@ -241,7 +208,7 @@ func foldTextExtremes(
 	vals := ctx.values[col.value]
 	order := ExtremeOrderOf(col.argType)
 	fold := func(i, row int) error {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return err
 		}
 		if vals[row].kind != kindString {
@@ -265,8 +232,28 @@ func foldTextExtremes(
 	return nil
 }
 
-func countNonNullColumnBatch(
-	d *denseIntColumn,
+// takeBatchRows consumes the selected rows of [lo, hi). Callers skip empty
+// chunks first. A full chunk uses the kernels' nil (dense) selection.
+func takeBatchRows(selected []int, lo, hi int, scratch *[]uint16) (rows []uint16, rest []int, ok bool) {
+	rows = (*scratch)[:0]
+	for _, row := range selected {
+		if row >= hi {
+			break
+		}
+		if row < lo {
+			return nil, nil, false
+		}
+		rows = append(rows, uint16(row-lo))
+	}
+	*scratch = rows
+	rest = selected[len(rows):]
+	if len(rows) == hi-lo {
+		rows = nil
+	}
+	return rows, rest, true
+}
+
+func (d *denseIntColumn) countNonNull(
 	selected []int,
 	dense bool,
 	cbSel *[]uint16,
@@ -274,61 +261,34 @@ func countNonNullColumnBatch(
 ) (int, bool, error) {
 	var total int
 	var cbCol columnbatch.Column
-	if dense {
-		for lo := 0; lo < d.rows; lo += columnbatch.MaxBatchRows {
-			if err := cancellationError(cancel); err != nil {
-				return 0, true, err
-			}
-			hi := min(lo+columnbatch.MaxBatchRows, d.rows)
-			d.viewChunk(&cbCol, lo, hi)
-			total += int(columnbatch.CountNonNull(&cbCol, nil))
-		}
-		return total, true, nil
-	}
-	pos := 0
-	for lo := 0; lo < d.rows && pos < len(selected); lo += columnbatch.MaxBatchRows {
-		if err := cancellationError(cancel); err != nil {
+	for lo := 0; lo < d.rows && (dense || len(selected) != 0); lo += columnbatch.MaxBatchRows {
+		if err := cancel.err(); err != nil {
 			return 0, true, err
 		}
 		hi := min(lo+columnbatch.MaxBatchRows, d.rows)
-		if selected[pos] < lo {
-			return 0, false, nil
-		}
-		if selected[pos] >= hi {
-			continue
-		}
-		chunkSel := (*cbSel)[:0]
-		for pos < len(selected) {
-			r := selected[pos]
-			if r < lo {
+		var sel []uint16
+		if !dense {
+			if selected[0] >= hi {
+				continue
+			}
+			var ok bool
+			sel, selected, ok = takeBatchRows(selected, lo, hi, cbSel)
+			if !ok {
 				return 0, false, nil
 			}
-			if r >= hi {
-				break
-			}
-			chunkSel = append(chunkSel, uint16(r-lo))
-			pos++
 		}
-		*cbSel = chunkSel
 		d.viewChunk(&cbCol, lo, hi)
-		if len(chunkSel) == hi-lo {
-			total += int(columnbatch.CountNonNull(&cbCol, nil))
-		} else {
-			total += int(columnbatch.CountNonNull(&cbCol, chunkSel))
-		}
+		total += int(columnbatch.CountNonNull(&cbCol, sel))
 	}
-	if pos != len(selected) {
-		return 0, false, nil
-	}
-	return total, true, nil
+	return total, dense || len(selected) == 0, nil
 }
 
 // sumFloatColumn folds a float8 SUM or AVG over a batch in row order, in
 // double precision (aggAcc.accumulateFloat).
-func sumFloatColumn(acc *aggAcc, nc *numColumn, selected []int, dense bool, rowCount int, cancel *CancelFlag) error {
+func (acc *aggAcc) sumFloatColumn(nc *numColumn, selected []int, dense bool, rowCount int, cancel *CancelFlag) error {
 	if dense {
 		for row := 0; row < rowCount; row++ {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return err
 			}
 			if value := nc.scalarAt(row); value.kind == kindNumber {
@@ -340,7 +300,7 @@ func sumFloatColumn(acc *aggAcc, nc *numColumn, selected []int, dense bool, rowC
 		return nil
 	}
 	for i, row := range selected {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return err
 		}
 		if value := nc.scalarAt(row); value.kind == kindNumber {
@@ -352,8 +312,7 @@ func sumFloatColumn(acc *aggAcc, nc *numColumn, selected []int, dense bool, rowC
 	return nil
 }
 
-func sumInt64ColumnBatch(
-	acc *aggAcc,
+func (acc *aggAcc) sumInt64ColumnBatch(
 	nc *numColumn,
 	selected []int,
 	dense bool,
@@ -362,75 +321,35 @@ func sumInt64ColumnBatch(
 	cancel *CancelFlag,
 ) (bool, error) {
 	var cbCol columnbatch.Column
-	if dense {
-		for lo := 0; lo < nc.rows; lo += columnbatch.MaxBatchRows {
-			if err := cancellationError(cancel); err != nil {
-				return true, err
-			}
-			hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-			nc.viewChunk(&cbCol, lo, hi)
-			chunkSum, chunkCount, overflow := columnbatch.SumInt64(&cbCol, nil)
-			if !overflow {
-				if chunkCount > 0 {
-					if err := acc.addInt64Chunk(chunkSum, int(chunkCount), budget); err != nil {
-						return true, err
-					}
-				}
-				continue
-			}
-			if err := acc.accumulateInt64ChunkExact(&cbCol, nil, budget); err != nil {
-				return true, err
-			}
-		}
-		return true, nil
-	}
-	pos := 0
-	for lo := 0; lo < nc.rows && pos < len(selected); lo += columnbatch.MaxBatchRows {
-		if err := cancellationError(cancel); err != nil {
+	for lo := 0; lo < nc.rows && (dense || len(selected) != 0); lo += columnbatch.MaxBatchRows {
+		if err := cancel.err(); err != nil {
 			return true, err
 		}
 		hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-		if selected[pos] < lo {
-			return false, nil
-		}
-		if selected[pos] >= hi {
-			continue
-		}
-		chunkSel := (*cbSel)[:0]
-		for pos < len(selected) {
-			r := selected[pos]
-			if r < lo {
+		var sel []uint16
+		if !dense {
+			if selected[0] >= hi {
+				continue
+			}
+			var ok bool
+			sel, selected, ok = takeBatchRows(selected, lo, hi, cbSel)
+			if !ok {
 				return false, nil
 			}
-			if r >= hi {
-				break
-			}
-			chunkSel = append(chunkSel, uint16(r-lo))
-			pos++
 		}
-		*cbSel = chunkSel
 		nc.viewChunk(&cbCol, lo, hi)
-		var selArg []uint16
-		if len(chunkSel) != hi-lo {
-			selArg = chunkSel
-		}
-		chunkSum, chunkCount, overflow := columnbatch.SumInt64(&cbCol, selArg)
-		if !overflow {
-			if chunkCount > 0 {
-				if err := acc.addInt64Chunk(chunkSum, int(chunkCount), budget); err != nil {
-					return true, err
-				}
+		sum, count, overflow := columnbatch.SumInt64(&cbCol, sel)
+		if overflow {
+			if err := acc.accumulateInt64ChunkExact(&cbCol, sel, budget); err != nil {
+				return true, err
 			}
-			continue
-		}
-		if err := acc.accumulateInt64ChunkExact(&cbCol, selArg, budget); err != nil {
-			return true, err
+		} else if count > 0 {
+			if err := acc.addInt64Chunk(sum, int(count), budget); err != nil {
+				return true, err
+			}
 		}
 	}
-	if pos != len(selected) {
-		return false, nil
-	}
-	return true, nil
+	return dense || len(selected) == 0, nil
 }
 
 func (a *aggAcc) addInt64Chunk(chunkSum int64, chunkCount int, b *aggregateBudget) error {
@@ -529,8 +448,7 @@ func (a *aggAcc) accumulateInt64ChunkExact(
 	return nil
 }
 
-func minMaxInt64ColumnBatch(
-	acc *aggAcc,
+func (acc *aggAcc) minMaxInt64ColumnBatch(
 	kind aggKind,
 	nc *numColumn,
 	selected []int,
@@ -540,82 +458,42 @@ func minMaxInt64ColumnBatch(
 	cancel *CancelFlag,
 ) (bool, error) {
 	var cbCol columnbatch.Column
-	var found bool
 	var extreme int64
 	var totalCount int
-
-	if dense {
-		for lo := 0; lo < nc.rows; lo += columnbatch.MaxBatchRows {
-			if err := cancellationError(cancel); err != nil {
-				return true, err
-			}
-			hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-			nc.viewChunk(&cbCol, lo, hi)
-			cMin, cMax, cCount := columnbatch.MinMaxInt64(&cbCol, nil)
-			if cCount == 0 {
+	for lo := 0; lo < nc.rows && (dense || len(selected) != 0); lo += columnbatch.MaxBatchRows {
+		if err := cancel.err(); err != nil {
+			return true, err
+		}
+		hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
+		var sel []uint16
+		if !dense {
+			if selected[0] >= hi {
 				continue
 			}
-			cand := cMin
-			if kind == aggMax {
-				cand = cMax
-			}
-			if !found || (kind == aggMin && cand < extreme) || (kind == aggMax && cand > extreme) {
-				extreme = cand
-				found = true
-			}
-			totalCount += int(cCount)
-		}
-	} else {
-		pos := 0
-		for lo := 0; lo < nc.rows && pos < len(selected); lo += columnbatch.MaxBatchRows {
-			if err := cancellationError(cancel); err != nil {
-				return true, err
-			}
-			hi := min(lo+columnbatch.MaxBatchRows, nc.rows)
-			if selected[pos] < lo {
+			var ok bool
+			sel, selected, ok = takeBatchRows(selected, lo, hi, cbSel)
+			if !ok {
 				return false, nil
 			}
-			if selected[pos] >= hi {
-				continue
-			}
-			chunkSel := (*cbSel)[:0]
-			for pos < len(selected) {
-				r := selected[pos]
-				if r < lo {
-					return false, nil
-				}
-				if r >= hi {
-					break
-				}
-				chunkSel = append(chunkSel, uint16(r-lo))
-				pos++
-			}
-			*cbSel = chunkSel
-			nc.viewChunk(&cbCol, lo, hi)
-			var selArg []uint16
-			if len(chunkSel) != hi-lo {
-				selArg = chunkSel
-			}
-			cMin, cMax, cCount := columnbatch.MinMaxInt64(&cbCol, selArg)
-			if cCount == 0 {
-				continue
-			}
-			cand := cMin
-			if kind == aggMax {
-				cand = cMax
-			}
-			if !found || (kind == aggMin && cand < extreme) || (kind == aggMax && cand > extreme) {
-				extreme = cand
-				found = true
-			}
-			totalCount += int(cCount)
 		}
-		if pos != len(selected) {
-			return false, nil
+		nc.viewChunk(&cbCol, lo, hi)
+		cMin, cMax, count := columnbatch.MinMaxInt64(&cbCol, sel)
+		if count == 0 {
+			continue
 		}
+		if kind == aggMin {
+			if totalCount == 0 || cMin < extreme {
+				extreme = cMin
+			}
+		} else if totalCount == 0 || cMax > extreme {
+			extreme = cMax
+		}
+		totalCount += int(count)
 	}
-
-	if !found {
+	if !dense && len(selected) != 0 {
+		return false, nil
+	}
+	if totalCount == 0 {
 		return true, nil
 	}
 	if acc.flags&aggFlagOverflow == 0 {

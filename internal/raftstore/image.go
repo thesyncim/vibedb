@@ -34,7 +34,7 @@ func bootstrapImage(snapshot *pb.Snapshot) logImage {
 	index := snapshot.GetMetadata().GetIndex()
 	term := snapshot.GetMetadata().GetTerm()
 	return logImage{
-		hard:  &pb.HardState{Term: uint64Pointer(term), Vote: uint64Pointer(0), Commit: uint64Pointer(index)},
+		hard:  newHardState(term, 0, index),
 		first: index + 1, last: index, baseTerm: term,
 	}
 }

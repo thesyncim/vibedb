@@ -267,7 +267,7 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 		}
 		return candidatesFor(p.containPlan, snapshot, caps, paths, indexes, w, requireExact)
 	case predMatch:
-		return matchCandidateMasks(p, w)
+		return p.matchCandidateMasks(w)
 	case predAnd:
 		return andCandidatesFor(p, snapshot, caps, paths, indexes, w, requireExact)
 	case predOr:
@@ -369,7 +369,7 @@ func appendSingleIndexMasks[S store.IndexSource](
 	return snapshot.AppendIndexCandidateMasks(dst, indexName, w.needleScratch[:1]...)
 }
 
-func intersectInto(w *Workspace, acc []store.Mask, have bool, rows []store.Mask) ([]store.Mask, bool) {
+func (w *Workspace) intersectInto(acc []store.Mask, have bool, rows []store.Mask) ([]store.Mask, bool) {
 	if !have {
 		return rows, true
 	}
@@ -481,7 +481,7 @@ func probeCompoundOnce[S store.IndexSource](
 	}
 }
 
-func recordCoveredCompoundCols(w *Workspace, plan compoundPlan, skipPos int) {
+func (w *Workspace) recordCoveredCompoundCols(plan compoundPlan, skipPos int) {
 	if !w.storeTopLevelAnd || plan.index.Kind != store.IndexExact || plan.index.State != store.IndexReady {
 		return
 	}
@@ -536,7 +536,7 @@ func evalCompoundPlan[S store.IndexSource](
 				w.storeIndexProbes++
 				pp.fold(w, i, probe)
 			}
-			recordCoveredCompoundCols(w, plan, plan.inPos)
+			w.recordCoveredCompoundCols(plan, plan.inPos)
 			return pp.acc, true, plan.fullExact && requireExact, nil
 		}
 		probeNeedles[plan.inPos] = needles[0]
@@ -553,7 +553,7 @@ func evalCompoundPlan[S store.IndexSource](
 	}
 	w.storeIndexProbes++
 	w.keepStoreMasks(compoundMasks)
-	recordCoveredCompoundCols(w, plan, -1)
+	w.recordCoveredCompoundCols(plan, -1)
 	return compoundMasks, true, plan.fullExact && requireExact, nil
 }
 
@@ -587,7 +587,7 @@ func evalCompoundFallbackLeaves[S store.IndexSource](
 		if len(rows) == 0 {
 			return nil, true, true, nil
 		}
-		acc, have = intersectInto(w, acc, have, rows)
+		acc, have = w.intersectInto(acc, have, rows)
 		if maskRowCountUpTo(acc, 0) == 0 {
 			return nil, true, true, nil
 		}
@@ -609,7 +609,7 @@ func evalCompoundFallbackLeaves[S store.IndexSource](
 					w.storeIndexProbes++
 					w.keepStoreMasks(out)
 					allExact = false
-					acc, have = intersectInto(w, acc, have, out)
+					acc, have = w.intersectInto(acc, have, out)
 				}
 			}
 		}
@@ -640,8 +640,7 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 		})
 	}
 	hasUnbounded := false
-	tasks = collectAndTasks(
-		p, p, caps, paths, indexes, w, requireExact,
+	tasks = p.collectAndTasks(p, caps, paths, indexes, w, requireExact,
 		compound, haveCompoundPlan, tasks, &hasUnbounded,
 	)
 	if len(tasks) == 0 {
@@ -722,7 +721,7 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 		if len(rows) == 0 {
 			return nil, true, true, nil
 		}
-		acc, have = intersectInto(w, acc, have, rows)
+		acc, have = w.intersectInto(acc, have, rows)
 
 		// An empty intersection is exact regardless of remaining conjuncts
 		// (0 AND X = 0), even when requireExact is true.
@@ -805,8 +804,8 @@ func orCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps
 // scan's private workspace) declines to the full scan rather than
 // erroring: an index is an optimization, and the rechecked scan remains
 // exact.
-func matchCandidateMasks(
-	p *compiledPredicate, w *Workspace,
+func (p *compiledPredicate) matchCandidateMasks(
+	w *Workspace,
 ) ([]store.Mask, bool, bool, error) {
 	if p.slot < 0 || p.slot >= len(w.matchQueries) {
 		return nil, false, false, nil
@@ -838,12 +837,12 @@ func matchCandidateMasks(
 		} else {
 			ids = tinSegPool.Match(shards, q, w.matchDocIDs[:0])
 		}
-		return finishMatchMasks(w, ids)
+		return w.finishMatchMasks(ids)
 	}
 	if p.slot < len(w.matchIndexes) && w.matchIndexes[p.slot] != nil {
 		ix := w.matchIndexes[p.slot]
 		ids := ix.Match(w.matchQueries[p.slot], w.matchDocIDs[:0])
-		return finishMatchMasks(w, ids)
+		return w.finishMatchMasks(ids)
 	}
 	// Durable twin: the generation-pinned build maps the same Match
 	// ordinals to stable-slot masks through its live table. Every decline
@@ -876,7 +875,7 @@ func matchCandidateMasks(
 	return nil, false, false, nil
 }
 
-func finishMatchMasks(w *Workspace, ids []tin.DocID) ([]store.Mask, bool, bool, error) {
+func (w *Workspace) finishMatchMasks(ids []tin.DocID) ([]store.Mask, bool, bool, error) {
 	w.matchDocIDs = ids
 	if len(ids) == 0 {
 		return nil, true, false, nil

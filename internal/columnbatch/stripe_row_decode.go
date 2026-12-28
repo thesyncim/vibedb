@@ -4,8 +4,6 @@ import (
 	"encoding/binary"
 	"math"
 	"math/bits"
-
-	"github.com/pierrec/lz4/v4"
 )
 
 // DecodeRowProjectedInto decodes ONLY the single row at rowIdx for the
@@ -16,212 +14,14 @@ import (
 // and performs O(1) direct extraction for fixed-width, constant, FOR-bitpacked,
 // dictionary, and dynamic encodings without decoding unreferenced rows.
 func DecodeRowProjectedInto(dst *Batch, src []byte, rowIdx int, cols []int) error {
-	return decodeRowProjected(dst, src, rowIdx, cols, false)
+	return dst.decodeProjected(src, cols, &rowIdx, true)
 }
 
 // DecodeRowProjectedTrustedCRCInto is like DecodeRowProjectedInto for callers
 // whose enclosing storage page (e.g., storeio.PagePrimaryLeaf) has already
 // verified a full-page CRC32C checksum and admitted the stripe.
 func DecodeRowProjectedTrustedCRCInto(dst *Batch, src []byte, rowIdx int, cols []int) error {
-	return decodeRowProjected(dst, src, rowIdx, cols, true)
-}
-
-func decodeRowProjected(dst *Batch, src []byte, rowIdx int, cols []int, skipCRC bool) error {
-	if dst == nil {
-		return ErrInvalidBatch
-	}
-	if len(src) < stripeHeaderSize {
-		return ErrCorruptStream
-	}
-	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
-		return ErrBadMagic
-	}
-	if src[4] != StripeVersion {
-		return ErrBadVersion
-	}
-	if src[5] != 0 {
-		return ErrBadFlags
-	}
-	colsU16 := binary.LittleEndian.Uint16(src[6:8])
-	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
-	wantCRC := binary.LittleEndian.Uint32(src[12:16])
-
-	if int(colsU16) > MaxBatchCols || rowsU32 > MaxBatchRows {
-		return ErrBoundsExceeded
-	}
-	if !skipCRC {
-		if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
-			return ErrBadCRC
-		}
-	}
-
-	numCols := int(colsU16)
-	rows := int(rowsU32)
-	if rowIdx < 0 || rowIdx >= rows {
-		return ErrInvalidBatch
-	}
-
-	// Fast single-pass path when all columns are requested.
-	if cols == nil {
-		dst.Rows = 1
-		dst.ClearSel()
-		if cap(dst.Cols) >= numCols {
-			dst.Cols = dst.Cols[:numCols]
-		} else {
-			old := dst.Cols
-			dst.Cols = make([]Column, numCols)
-			copy(dst.Cols, old)
-		}
-		pos := stripeHeaderSize
-		for i := 0; i < numCols; i++ {
-			if pos+2 > len(src) {
-				dst.Reset()
-				return ErrCorruptStream
-			}
-			nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
-			pos += 2
-			if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
-				dst.Reset()
-				return ErrCorruptStream
-			}
-			nameBytes := src[pos : pos+nameLen]
-			pos += nameLen
-
-			colType := ColType(src[pos])
-			enc := Encoding(src[pos+1])
-			colFlags := src[pos+2]
-			scale := int8(src[pos+3])
-			payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
-			pos += 8
-
-			if !colType.Valid() {
-				dst.Reset()
-				return ErrInvalidColumn
-			}
-			if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
-				dst.Reset()
-				return ErrBadFlags
-			}
-			remaining := uint64(len(src) - pos)
-			if uint64(payloadLenU32) > remaining {
-				dst.Reset()
-				return ErrCorruptStream
-			}
-			payload := src[pos : pos+int(payloadLenU32)]
-			pos += int(payloadLenU32)
-
-			col := &dst.Cols[i]
-			if col.Name != string(nameBytes) {
-				col.Name = string(nameBytes)
-			}
-			col.Type = colType
-			col.Scale = scale
-			if err := decodeColumnRow(dst, col, enc, colFlags, rows, rowIdx, payload); err != nil {
-				dst.Reset()
-				return err
-			}
-		}
-		if pos != len(src) {
-			dst.Reset()
-			return ErrCorruptStream
-		}
-		return nil
-	}
-
-	// Validate requested column indices before touching dst.
-	for _, idx := range cols {
-		if idx < 0 || idx >= numCols {
-			return ErrBoundsExceeded
-		}
-	}
-
-	var stackSpans [64]stripeColSpan
-	var spans []stripeColSpan
-	if numCols <= len(stackSpans) {
-		spans = stackSpans[:numCols]
-	} else {
-		spans = make([]stripeColSpan, numCols)
-	}
-
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		if pos+2 > len(src) {
-			return ErrCorruptStream
-		}
-		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
-		pos += 2
-		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
-			return ErrCorruptStream
-		}
-		nameStart := pos
-		nameEnd := pos + nameLen
-		pos = nameEnd
-
-		colType := ColType(src[pos])
-		enc := Encoding(src[pos+1])
-		colFlags := src[pos+2]
-		scale := int8(src[pos+3])
-		payloadLenU32 := binary.LittleEndian.Uint32(src[pos+4 : pos+8])
-		pos += 8
-
-		if !colType.Valid() {
-			return ErrInvalidColumn
-		}
-		if enc < EncRaw || enc > EncTemplate {
-			return ErrInvalidEncoding
-		}
-		if colFlags&^colFlagKnown != 0 || colFlags == colFlagKnown {
-			return ErrBadFlags
-		}
-		remaining := uint64(len(src) - pos)
-		if uint64(payloadLenU32) > remaining {
-			return ErrCorruptStream
-		}
-		payloadStart := pos
-		payloadEnd := pos + int(payloadLenU32)
-		pos = payloadEnd
-
-		spans[i] = stripeColSpan{
-			nameStart:    nameStart,
-			nameEnd:      nameEnd,
-			colType:      colType,
-			enc:          enc,
-			colFlags:     colFlags,
-			scale:        scale,
-			payloadStart: payloadStart,
-			payloadEnd:   payloadEnd,
-		}
-	}
-	if pos != len(src) {
-		return ErrCorruptStream
-	}
-
-	outCols := len(cols)
-	dst.Rows = 1
-	dst.ClearSel()
-	if cap(dst.Cols) >= outCols {
-		dst.Cols = dst.Cols[:outCols]
-	} else {
-		old := dst.Cols
-		dst.Cols = make([]Column, outCols)
-		copy(dst.Cols, old)
-	}
-
-	for outIdx, srcIdx := range cols {
-		sp := &spans[srcIdx]
-		col := &dst.Cols[outIdx]
-		nameBytes := src[sp.nameStart:sp.nameEnd]
-		if col.Name != string(nameBytes) {
-			col.Name = string(nameBytes)
-		}
-		col.Type = sp.colType
-		col.Scale = sp.scale
-		if err := decodeColumnRow(dst, col, sp.enc, sp.colFlags, rows, rowIdx, src[sp.payloadStart:sp.payloadEnd]); err != nil {
-			dst.Reset()
-			return err
-		}
-	}
-	return nil
+	return dst.decodeProjected(src, cols, &rowIdx, false)
 }
 
 func validEncodingForColType(colType ColType, enc Encoding) bool {
@@ -244,7 +44,7 @@ func validEncodingForColType(colType ColType, enc Encoding) bool {
 	}
 }
 
-func decodeColumnRow(batch *Batch, col *Column, enc Encoding, colFlags uint8, rows, rowIdx int, payload []byte) error {
+func (batch *Batch) decodeColumnRow(col *Column, enc Encoding, colFlags uint8, rows, rowIdx int, payload []byte) error {
 	col.Reset()
 
 	data := payload
@@ -293,63 +93,56 @@ func decodeColumnRow(batch *Batch, col *Column, enc Encoding, colFlags uint8, ro
 	}
 
 	if enc == EncLZ4 {
-		if len(data) < 4 {
-			return ErrCorruptStream
+		var err error
+		data, err = batch.decompressColumn(data)
+		if err != nil {
+			return err
 		}
-		rawLenU32 := binary.LittleEndian.Uint32(data[:4])
-		if rawLenU32 == 0 || uint64(rawLenU32) > stripeMaxArenaSize {
-			return ErrBoundsExceeded
-		}
-		rawLen := int(rawLenU32)
-		if cap(batch.scratch) < rawLen {
-			batch.scratch = make([]byte, rawLen)
-		} else {
-			batch.scratch = batch.scratch[:rawLen]
-		}
-		n, err := lz4.UncompressBlock(data[4:], batch.scratch)
-		if err != nil || n != rawLen {
-			return ErrCorruptStream
-		}
-		return decodeRawColumnRow(col, rows, rowIdx, batch.scratch[:n])
+		enc = EncRaw
 	}
 
 	switch col.Type {
 	case TypeInt64, TypeDecimal:
-		return decodeInt64ColumnRow(col, enc, rows, rowIdx, data)
+		return col.decodeInt64Row(enc, rows, rowIdx, data)
 	case TypeFloat64:
-		return decodeFloat64ColumnRow(batch, col, enc, rows, rowIdx, data)
+		return batch.decodeFloat64Row(col, enc, rows, rowIdx, data)
 	case TypeBool:
-		return decodeBoolColumnRow(col, enc, rows, rowIdx, data)
+		return col.decodeBoolRow(enc, rows, rowIdx, data)
 	case TypeBytes:
-		return decodeBytesColumnRow(batch, col, enc, colFlags, payload, rows, rowIdx, data)
+		return batch.decodeBytesRow(col, enc, colFlags, payload, rows, rowIdx, data)
 	case TypeDynamic:
 		if enc != EncRaw {
 			return ErrInvalidEncoding
 		}
-		return decodeRawDynamicColumnRow(col, rows, rowIdx, data)
+		return col.decodeRawDynamicRow(rows, rowIdx, data)
 	default:
 		return ErrInvalidColumn
 	}
 }
 
-func decodeRawColumnRow(col *Column, rows, rowIdx int, data []byte) error {
-	switch col.Type {
-	case TypeInt64, TypeDecimal:
-		return decodeInt64ColumnRow(col, EncRaw, rows, rowIdx, data)
-	case TypeFloat64:
-		return decodeFloat64ColumnRow(nil, col, EncRaw, rows, rowIdx, data)
-	case TypeBool:
-		return decodeBoolColumnRow(col, EncRaw, rows, rowIdx, data)
-	case TypeBytes:
-		return decodeRawBytesColumnRow(col, rows, rowIdx, data)
-	case TypeDynamic:
-		return decodeRawDynamicColumnRow(col, rows, rowIdx, data)
-	default:
-		return ErrInvalidColumn
+// Validate the full run sequence even when the requested row occurs early.
+func numericRunAt(data []byte, rows, rowIdx int) (uint64, error) {
+	runs := numericRunCount(data, rows)
+	var value uint64
+	row := 0
+	for i := range runs {
+		off := 4 + 10*i
+		n := int(binary.LittleEndian.Uint16(data[off : off+2]))
+		if n == 0 || row+n > rows {
+			return 0, ErrCorruptStream
+		}
+		if row <= rowIdx && rowIdx < row+n {
+			value = binary.LittleEndian.Uint64(data[off+2 : off+10])
+		}
+		row += n
 	}
+	if row != rows || rowIdx < 0 || rowIdx >= rows {
+		return 0, ErrCorruptStream
+	}
+	return value, nil
 }
 
-func decodeInt64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []byte) error {
+func (col *Column) decodeInt64Row(enc Encoding, rows, rowIdx int, data []byte) error {
 	switch enc {
 	case EncRaw:
 		if len(data) != rows*8 {
@@ -366,40 +159,14 @@ func decodeInt64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 		return nil
 
 	case EncDict:
-		return decodeDictInt64Row(col, rows, rowIdx, data)
+		return col.decodeDictInt64Row(rows, rowIdx, data)
 
 	case EncRLE:
-		if len(data) < 4 {
-			return ErrCorruptStream
+		value, err := numericRunAt(data, rows, rowIdx)
+		if err != nil {
+			return err
 		}
-		runsU32 := binary.LittleEndian.Uint32(data[:4])
-		if runsU32 == 0 || runsU32 > uint32(rows) {
-			return ErrCorruptStream
-		}
-		runs := int(runsU32)
-		if len(data) != 4+runs*10 {
-			return ErrCorruptStream
-		}
-		curRow := 0
-		off := 4
-		var foundVal int64
-		found := false
-		for r := 0; r < runs; r++ {
-			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
-			if runLen == 0 || curRow+runLen > rows {
-				return ErrCorruptStream
-			}
-			if !found && rowIdx < curRow+runLen {
-				foundVal = int64(binary.LittleEndian.Uint64(data[off+2 : off+10]))
-				found = true
-			}
-			curRow += runLen
-			off += 10
-		}
-		if curRow != rows || !found {
-			return ErrCorruptStream
-		}
-		col.AppendInt64(foundVal)
+		col.AppendInt64(int64(value))
 		return nil
 
 	case EncDeltaFOR:
@@ -437,7 +204,7 @@ func decodeInt64ColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []by
 		}
 
 	case EncDoD:
-		return decodeDoDRow(col, rows, rowIdx, data)
+		return col.decodeDoDRow(rows, rowIdx, data)
 
 	default:
 		return ErrInvalidEncoding
@@ -564,7 +331,7 @@ func unpackDeltaInt64At(packed []byte, first, minDelta int64, bw, rowIdx int) in
 	return int64(baseSum + deltaSum)
 }
 
-func decodeFloat64ColumnRow(batch *Batch, col *Column, enc Encoding, rows, rowIdx int, data []byte) error {
+func (batch *Batch) decodeFloat64Row(col *Column, enc Encoding, rows, rowIdx int, data []byte) error {
 	switch enc {
 	case EncRaw:
 		if len(data) != rows*8 {
@@ -581,17 +348,8 @@ func decodeFloat64ColumnRow(batch *Batch, col *Column, enc Encoding, rows, rowId
 		return nil
 
 	case EncDict:
-		if len(data) < 3 {
-			return ErrCorruptStream
-		}
-		dictCount := int(binary.LittleEndian.Uint16(data[0:2]))
-		bw := int(data[2])
-		if dictCount == 0 || dictCount > maxScalarDictEntries || dictCount > rows || bw > 8 {
-			return ErrCorruptStream
-		}
-		valsEnd := 3 + dictCount*8
-		packedLen := packedByteLen(rows, bw)
-		if len(data) != valsEnd+packedLen {
+		dictCount, bw, valsEnd := floatDictionaryLayout(data, rows)
+		if dictCount == 0 {
 			return ErrCorruptStream
 		}
 		code := unpackBitWidthAt(data[valsEnd:], rowIdx, bw)
@@ -603,15 +361,8 @@ func decodeFloat64ColumnRow(batch *Batch, col *Column, enc Encoding, rows, rowId
 		return nil
 
 	case EncDeltaFOR:
-		if len(data) < 1 {
-			return ErrCorruptStream
-		}
-		tzBytes := int(data[0])
-		if tzBytes < 1 || tzBytes > 7 {
-			return ErrCorruptStream
-		}
-		keep := 8 - tzBytes
-		if len(data) != 1+rows*keep {
+		keep := floatDeltaWidth(data, rows)
+		if keep == 0 {
 			return ErrCorruptStream
 		}
 		p := data[1:]
@@ -625,52 +376,26 @@ func decodeFloat64ColumnRow(batch *Batch, col *Column, enc Encoding, rows, rowId
 		for k := 0; k < keep; k++ {
 			u |= uint64(p[off+k]) << uint(k*8)
 		}
-		col.AppendFloat64(math.Float64frombits(u << uint(tzBytes*8)))
+		col.AppendFloat64(math.Float64frombits(u << uint((8-keep)*8)))
 		return nil
 
 	case EncRLE:
-		if len(data) < 4 {
-			return ErrCorruptStream
+		value, err := numericRunAt(data, rows, rowIdx)
+		if err != nil {
+			return err
 		}
-		runsU32 := binary.LittleEndian.Uint32(data[:4])
-		if runsU32 == 0 || runsU32 > uint32(rows) {
-			return ErrCorruptStream
-		}
-		runs := int(runsU32)
-		if len(data) != 4+runs*10 {
-			return ErrCorruptStream
-		}
-		curRow := 0
-		off := 4
-		var foundBits uint64
-		found := false
-		for r := 0; r < runs; r++ {
-			runLen := int(binary.LittleEndian.Uint16(data[off : off+2]))
-			if runLen == 0 || curRow+runLen > rows {
-				return ErrCorruptStream
-			}
-			if !found && rowIdx < curRow+runLen {
-				foundBits = binary.LittleEndian.Uint64(data[off+2 : off+10])
-				found = true
-			}
-			curRow += runLen
-			off += 10
-		}
-		if curRow != rows || !found {
-			return ErrCorruptStream
-		}
-		col.AppendFloat64(math.Float64frombits(foundBits))
+		col.AppendFloat64(math.Float64frombits(value))
 		return nil
 
 	case EncALP:
-		return decodeALPRow(batch, col, rows, rowIdx, data)
+		return batch.decodeALPRow(col, rows, rowIdx, data)
 
 	default:
 		return ErrInvalidEncoding
 	}
 }
 
-func decodeBoolColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []byte) error {
+func (col *Column) decodeBoolRow(enc Encoding, rows, rowIdx int, data []byte) error {
 	switch enc {
 	case EncRaw:
 		nw := NullWords(rows)
@@ -736,10 +461,10 @@ func decodeBoolColumnRow(col *Column, enc Encoding, rows, rowIdx int, data []byt
 	}
 }
 
-func decodeBytesColumnRow(batch *Batch, col *Column, enc Encoding, colFlags uint8, fullPayload []byte, rows, rowIdx int, data []byte) error {
+func (batch *Batch) decodeBytesRow(col *Column, enc Encoding, colFlags uint8, fullPayload []byte, rows, rowIdx int, data []byte) error {
 	switch enc {
 	case EncRaw:
-		return decodeRawBytesColumnRow(col, rows, rowIdx, data)
+		return col.decodeRawBytesRow(rows, rowIdx, data)
 
 	case EncConst:
 		if len(data) < 4 {
@@ -818,20 +543,20 @@ func decodeBytesColumnRow(batch *Batch, col *Column, enc Encoding, colFlags uint
 		return nil
 
 	case EncDict:
-		return decodeDictBytesRow(batch, col, rows, rowIdx, data)
+		return batch.decodeDictBytesRow(col, rows, rowIdx, data)
 
 	case EncFSST:
-		return decodeFSSTRow(col, rows, rowIdx, data)
+		return col.decodeFSSTRow(rows, rowIdx, data)
 
 	case EncTemplate:
-		return decodeTemplateRow(col, colFlags, fullPayload, rows, rowIdx, data)
+		return col.decodeTemplateRow(colFlags, fullPayload, rows, rowIdx, data)
 
 	default:
 		return ErrInvalidEncoding
 	}
 }
 
-func decodeRawBytesColumnRow(col *Column, rows, rowIdx int, data []byte) error {
+func (col *Column) decodeRawBytesRow(rows, rowIdx int, data []byte) error {
 	if len(data) < 4 {
 		return ErrCorruptStream
 	}
@@ -863,7 +588,7 @@ func decodeRawBytesColumnRow(col *Column, rows, rowIdx int, data []byte) error {
 	return nil
 }
 
-func decodeRawDynamicColumnRow(col *Column, rows, rowIdx int, data []byte) error {
+func (col *Column) decodeRawDynamicRow(rows, rowIdx int, data []byte) error {
 	if len(data) < 4 {
 		return ErrCorruptStream
 	}

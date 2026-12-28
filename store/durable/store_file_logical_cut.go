@@ -100,48 +100,46 @@ func (c *Table) logicalViewOf(
 		return fileLogicalView{}, true
 	}
 	if !c.packedLogicalCutEnabled() {
-		return filePhysicalView(state), true
+		return state.physicalView(), true
 	}
-	return fileLogicalViewOfPacked(state, cut)
+	return state.logicalViewOfPacked(cut)
 }
 
-func filePhysicalView(state *fileStoreState) fileLogicalView {
-	if state == nil {
+func (s *fileStoreState) physicalView() fileLogicalView {
+	if s == nil {
 		return fileLogicalView{}
 	}
 	return fileLogicalView{
-		state: state, generation: state.root.Generation,
-		documentCount: state.root.DocumentCount,
+		state: s, generation: s.root.Generation,
+		documentCount: s.root.DocumentCount,
 	}
 }
 
-// fileLogicalViewOfPacked interprets cut after its caller has selected the
+// logicalViewOfPacked interprets cut after its caller has selected the
 // packed lane once. Keeping the active-certificate load outside this helper is
 // material on point reads; online-index disable is sticky and happens only
 // after publishing a physical state with an equal zero-delta cut, so a reader
 // that observed the former active value may safely finish this protocol.
-func fileLogicalViewOfPacked(
-	state *fileStoreState, cut uint64,
-) (fileLogicalView, bool) {
-	if state == nil {
+func (s *fileStoreState) logicalViewOfPacked(cut uint64) (fileLogicalView, bool) {
+	if s == nil {
 		return fileLogicalView{}, true
 	}
 	view := fileLogicalView{
-		state: state, cut: cut,
-		generation:    state.root.Generation,
-		documentCount: state.root.DocumentCount,
+		state: s, cut: cut,
+		generation:    s.root.Generation,
+		documentCount: s.root.DocumentCount,
 	}
 	cutGeneration := fileLogicalCutGeneration(cut)
 	// Physical publication wins while the reset Store is pending. Equality is
 	// the fold boundary: the old cut still carries a delta relative to the old
 	// physical state, but the new physical root already includes it. Greater-than
 	// covers structural publication's equally short old-cut window.
-	if state.root.Generation >= cutGeneration {
+	if s.root.Generation >= cutGeneration {
 		return view, true
 	}
 	delta := fileLogicalCutDelta(cut)
 	documentCount, ok := fileLogicalDocumentCount(
-		state.root.DocumentCount, delta,
+		s.root.DocumentCount, delta,
 	)
 	if !ok {
 		return fileLogicalView{}, false
@@ -163,7 +161,7 @@ func (c *Table) visibleLogicalView() (fileLogicalView, error) {
 			return fileLogicalView{}, err
 		}
 		if !c.packedLogicalCutEnabled() {
-			return filePhysicalView(state), nil
+			return state.physicalView(), nil
 		}
 		if fileLogicalViewAfterStateLoadHook != nil {
 			fileLogicalViewAfterStateLoadHook()
@@ -175,7 +173,7 @@ func (c *Table) visibleLogicalView() (fileLogicalView, error) {
 		if c.visibleState.Load() != state {
 			continue
 		}
-		view, ok := fileLogicalViewOfPacked(state, cut)
+		view, ok := state.logicalViewOfPacked(cut)
 		if !ok {
 			return fileLogicalView{}, storeio.ErrGenerationOrder
 		}
@@ -205,7 +203,7 @@ func (c *Table) observeLogicalView(guard bool) fileLogicalView {
 			return view
 		}
 		if !packed {
-			return filePhysicalView(state)
+			return state.physicalView()
 		}
 		if fileLogicalViewAfterStateLoadHook != nil {
 			fileLogicalViewAfterStateLoadHook()
@@ -217,7 +215,7 @@ func (c *Table) observeLogicalView(guard bool) fileLogicalView {
 		if c.visibleState.Load() != state {
 			continue
 		}
-		view, ok := fileLogicalViewOfPacked(state, cut)
+		view, ok := state.logicalViewOfPacked(cut)
 		if !ok {
 			return fileLogicalView{}
 		}
@@ -234,9 +232,9 @@ func (c *Table) writerLogicalView() (fileLogicalView, bool) {
 	}
 	state := c.state.Load()
 	if !c.packedLogicalCutEnabled() {
-		return filePhysicalView(state), true
+		return state.physicalView(), true
 	}
-	return fileLogicalViewOfPacked(state, c.writerCut.Load())
+	return state.logicalViewOfPacked(c.writerCut.Load())
 }
 
 func (c *Table) packedLogicalCutPending() bool {

@@ -271,7 +271,7 @@ func (r *statementScalar) evalPGFTSFunc(
 		if err := parseTSVectorOrTextInto(&sc.tsvA, tsvArg.Bytes); err != nil {
 			return statementScalarValue{}, err
 		}
-		if err := parseCachedTSQueryInto(sc, tsqArg.Bytes); err != nil {
+		if err := sc.parseCachedTSQuery(tsqArg.Bytes); err != nil {
 			return statementScalarValue{}, err
 		}
 		var score float32
@@ -320,7 +320,7 @@ func (r *statementScalar) evalPGFTSFunc(
 		}
 		docStr := byteview.String(scalarValueToExtArg(r.values[argIdx[docPos]]).Bytes)
 		tsqBytes := scalarValueToExtArg(r.values[argIdx[docPos+1]]).Bytes
-		if err := parseCachedTSQueryInto(sc, tsqBytes); err != nil {
+		if err := sc.parseCachedTSQuery(tsqBytes); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)
@@ -344,7 +344,7 @@ func parseTSVectorOrTextInto(dst *pgfts.TSVector, b []byte) error {
 	return nil
 }
 
-func parseCachedTSQueryInto(sc *pgftsEvalScratch, raw []byte) error {
+func (sc *pgftsEvalScratch) parseCachedTSQuery(raw []byte) error {
 	if sc.tsqValid && bytes.Equal(sc.tsqRaw, raw) {
 		return nil
 	}
@@ -407,7 +407,7 @@ func (r *statementScalar) evalTSMatch(left, right statementScalarValue) (stateme
 	if err := parseTSVectorOrTextInto(&sc.tsvA, lArg.Bytes); err != nil {
 		return statementScalarValue{}, err
 	}
-	if err := parseCachedTSQueryInto(sc, rArg.Bytes); err != nil {
+	if err := sc.parseCachedTSQuery(rArg.Bytes); err != nil {
 		return statementScalarValue{}, err
 	}
 	return statementScalarValue{value: scalar{kind: kindBool, bval: pgfts.Match(&sc.tsvA, &sc.tsq)}}, nil

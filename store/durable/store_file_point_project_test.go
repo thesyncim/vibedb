@@ -364,7 +364,7 @@ func TestPrimaryUnifiedOverlayDirectSlotParityAndRecycle(t *testing.T) {
 	if _, disp, _, _ := o.lookupWithWide(bkt, hash, key, 3); disp != primaryUnifiedOverlayMissing {
 		t.Fatalf("post-fold gen 3: disp=%d want missing", disp)
 	}
-	if _, disp, _, _ := o.lookupPendingWithWide(bkt, hash, key); disp != primaryUnifiedOverlayMissing {
+	if _, disp, _, _ := o.lookupPending(bkt, hash, key); disp != primaryUnifiedOverlayMissing {
 		t.Fatalf("post-fold pending: disp=%d want missing", disp)
 	}
 	// Full recycle and re-insert at gen 1 with v3: folds counter prevents stale reuse!
@@ -379,7 +379,7 @@ func TestPrimaryUnifiedOverlayDirectSlotParityAndRecycle(t *testing.T) {
 	if _, disp, _, _ := o.lookupWithWide(bkt, hash, key, 2); disp != primaryUnifiedOverlayDeleted {
 		t.Fatalf("delete gen 2: disp=%d want deleted", disp)
 	}
-	if _, disp, _, _ := o.lookupPendingWithWide(bkt, hash, key); disp != primaryUnifiedOverlayDeleted {
+	if _, disp, _, _ := o.lookupPending(bkt, hash, key); disp != primaryUnifiedOverlayDeleted {
 		t.Fatalf("delete pending: disp=%d want deleted", disp)
 	}
 }

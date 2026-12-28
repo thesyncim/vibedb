@@ -155,11 +155,12 @@ func appendRoleMeta(w vibejson.TrustedAppender, meta *roleMeta) vibejson.Trusted
 	return w.RawByteUnchecked('}')
 }
 
-func appendCatalogGrants(w vibejson.TrustedAppender, grants map[string]map[string]uint8) vibejson.TrustedAppender {
+func appendCatalogGrants(w vibejson.TrustedAppender, grants *nameTable[*nameTable[uint8]]) vibejson.TrustedAppender {
 	w = w.RawByteUnchecked('{')
-	roleNames := make([]string, 0, len(grants))
-	for role, tablePrivs := range grants {
-		if len(tablePrivs) != 0 {
+	var roles [linearNameLimit]string
+	roleNames := slices.Grow(roles[:0], grants.len())
+	for role, tablePrivs := range grants.all {
+		if tablePrivs.len() != 0 {
 			roleNames = append(roleNames, role)
 		}
 	}
@@ -169,9 +170,10 @@ func appendCatalogGrants(w vibejson.TrustedAppender, grants map[string]map[strin
 			w = w.RawByteUnchecked(',')
 		}
 		w = w.String(role).RawUnchecked(":{")
-		tablePrivs := grants[role]
-		tables := make([]string, 0, len(tablePrivs))
-		for tbl, mask := range tablePrivs {
+		tablePrivs := grants.get(role)
+		var objects [linearNameLimit]string
+		tables := slices.Grow(objects[:0], tablePrivs.len())
+		for tbl, mask := range tablePrivs.all {
 			if mask != 0 {
 				tables = append(tables, tbl)
 			}
@@ -181,7 +183,7 @@ func appendCatalogGrants(w vibejson.TrustedAppender, grants map[string]map[strin
 			if j != 0 {
 				w = w.RawByteUnchecked(',')
 			}
-			w = w.String(tbl).RawByteUnchecked(':').Uint(uint64(tablePrivs[tbl]))
+			w = w.String(tbl).RawByteUnchecked(':').Uint(uint64(tablePrivs.get(tbl)))
 		}
 		w = w.RawByteUnchecked('}')
 	}
@@ -265,11 +267,11 @@ func decodeRoleMetaVibe(c *vibejson.DecodeCursor, dst *roleMeta) error {
 	return nil
 }
 
-func decodeCatalogGrants(c *vibejson.DecodeCursor, dst *map[string]map[string]uint8) error {
+func decodeCatalogGrants(c *vibejson.DecodeCursor, dst **nameTable[*nameTable[uint8]]) error {
 	if err := c.BeginObject("SQL catalog grants"); err != nil {
 		return errors.New("vibedb: SQL catalog grants must be a JSON object")
 	}
-	decoded := make(map[string]map[string]uint8)
+	decoded := newNameTable[*nameTable[uint8]](0)
 	for first := true; ; first = false {
 		roleName, ok, err := c.NextField(first)
 		if err != nil {
@@ -278,20 +280,20 @@ func decodeCatalogGrants(c *vibejson.DecodeCursor, dst *map[string]map[string]ui
 		if !ok {
 			break
 		}
-		if _, duplicate := decoded[roleName]; duplicate {
+		if _, duplicate := decoded.find(roleName); duplicate {
 			return duplicateCatalogMember("grants", roleName)
 		}
 		if len(roleName) == 0 || len(roleName) > maxCatalogTableNameBytes {
 			return errors.New("vibedb: SQL catalog grant role name is invalid")
 		}
 		// Allow at most maxCatalogRoles + 1 (for PUBLIC).
-		if len(decoded)+1 > maxCatalogRoles+1 {
+		if decoded.len()+1 > maxCatalogRoles+1 {
 			return ErrTooManyRoles
 		}
 		if err := c.BeginObject("SQL catalog role grants"); err != nil {
 			return fmt.Errorf("vibedb: SQL catalog grants for role %q must be a JSON object", roleName)
 		}
-		tablePrivs := make(map[string]uint8)
+		tablePrivs := newNameTable[uint8](0)
 		for tFirst := true; ; tFirst = false {
 			tblName, tOk, tErr := c.NextField(tFirst)
 			if tErr != nil {
@@ -300,7 +302,7 @@ func decodeCatalogGrants(c *vibejson.DecodeCursor, dst *map[string]map[string]ui
 			if !tOk {
 				break
 			}
-			if _, dup := tablePrivs[tblName]; dup {
+			if _, dup := tablePrivs.find(tblName); dup {
 				return duplicateCatalogMember("grants."+roleName, tblName)
 			}
 			if len(tblName) == 0 || len(tblName) > maxCatalogTableNameBytes {
@@ -313,10 +315,10 @@ func decodeCatalogGrants(c *vibejson.DecodeCursor, dst *map[string]map[string]ui
 			if mask == 0 || mask > uint64(sqlast.PrivAllAny) {
 				return fmt.Errorf("vibedb: SQL catalog grant bitmask %d for role %q on %q is invalid", mask, roleName, tblName)
 			}
-			tablePrivs[strings.Clone(tblName)] = uint8(mask)
+			tablePrivs.set(strings.Clone(tblName), uint8(mask))
 		}
-		if len(tablePrivs) != 0 {
-			decoded[strings.Clone(roleName)] = tablePrivs
+		if tablePrivs.len() != 0 {
+			decoded.set(strings.Clone(roleName), tablePrivs)
 		}
 	}
 	*dst = decoded
@@ -333,11 +335,11 @@ func (d *database) loadRBACCatalogLocked() error {
 	return nil
 }
 
-func validateRBACCatalog(roles map[string]*roleMeta, grants map[string]map[string]uint8) error {
-	if err := checkCatalogRoleCount(len(roles)); err != nil {
+func validateRBACCatalog(roles *nameTable[*roleMeta], grants *nameTable[*nameTable[uint8]]) error {
+	if err := checkCatalogRoleCount(roles.len()); err != nil {
 		return err
 	}
-	for name, meta := range roles {
+	for name, meta := range roles.all {
 		if name == "" || strings.EqualFold(name, sqlast.PublicRole) {
 			return fmt.Errorf("vibedb: invalid SQL role name %q", name)
 		}
@@ -345,24 +347,24 @@ func validateRBACCatalog(roles map[string]*roleMeta, grants map[string]map[strin
 			return fmt.Errorf("vibedb: SQL role %q metadata is null", name)
 		}
 		for _, parent := range meta.InRoles {
-			if _, ok := roles[parent]; !ok {
+			if _, ok := roles.find(parent); !ok {
 				return fmt.Errorf("vibedb: SQL role %q references unknown parent role %q", name, parent)
 			}
 		}
 	}
 	// Verify acyclicity across all roles.
-	for name := range roles {
+	for name := range roles.all {
 		if roleHasAncestor(roles, name, name) {
 			return fmt.Errorf("%w: role %q is in a membership cycle", ErrRoleCycle, name)
 		}
 	}
-	for grantee, tablePrivs := range grants {
+	for grantee, tablePrivs := range grants.all {
 		if grantee != sqlast.PublicRole {
-			if _, ok := roles[grantee]; !ok {
+			if _, ok := roles.find(grantee); !ok {
 				return fmt.Errorf("vibedb: SQL catalog grant references unknown role %q", grantee)
 			}
 		}
-		for tbl, mask := range tablePrivs {
+		for tbl, mask := range tablePrivs.all {
 			if tbl == "" || mask == 0 || mask & ^uint8(sqlast.PrivAllAny) != 0 {
 				return fmt.Errorf("vibedb: invalid SQL privilege bitmask %d for role %q on %q", mask, grantee, tbl)
 			}
@@ -374,7 +376,7 @@ func validateRBACCatalog(roles map[string]*roleMeta, grants map[string]map[strin
 // roleHasAncestor reports whether start transitively inherits from target
 // (following InRoles edges). Used both for cycle detection on GRANT roleA TO roleB
 // (check if roleA already has ancestor roleB) and for catalog validation.
-func roleHasAncestor(roles map[string]*roleMeta, start, target string) bool {
+func roleHasAncestor(roles *nameTable[*roleMeta], start, target string) bool {
 	var visitedBuf [8]string
 	visited := visitedBuf[:0]
 	var overflow bytemap.Set
@@ -383,7 +385,7 @@ func roleHasAncestor(roles map[string]*roleMeta, start, target string) bool {
 	for len(stack) > 0 {
 		cur := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		meta := roles[cur]
+		meta := roles.get(cur)
 		if meta == nil {
 			continue
 		}
@@ -413,16 +415,16 @@ func roleHasAncestor(roles map[string]*roleMeta, start, target string) bool {
 	return false
 }
 
-func mergeRBACPrivs(dst *bytemap.Table[uint8], src map[string]uint8) {
+func mergeRBACPrivs(dst *bytemap.Table[uint8], src *nameTable[uint8]) {
 	if dst.Len() == 0 {
-		for tbl, mask := range src {
+		for tbl, mask := range src.all {
 			if mask != 0 {
 				dst.PutString(tbl, mask)
 			}
 		}
 		return
 	}
-	for tbl, mask := range src {
+	for tbl, mask := range src.all {
 		if mask == 0 {
 			continue
 		}
@@ -438,28 +440,28 @@ func mergeRBACPrivs(dst *bytemap.Table[uint8], src map[string]uint8) {
 // the current catalog roles and grants. Every role's privs map contains the
 // bitwise OR of its direct grants, all transitively inherited parent role
 // grants, and PUBLIC grants, enabling O(1), 0-alloc, lock-free checks.
-func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]uint8) *rbacSnapshot {
+func buildRBACSnapshot(roles *nameTable[*roleMeta], grants *nameTable[*nameTable[uint8]]) *rbacSnapshot {
 	snap := &rbacSnapshot{}
-	pub := grants[sqlast.PublicRole]
-	if len(pub) != 0 {
-		snap.publicPrivs.Reserve(len(pub))
-		for tbl, mask := range pub {
+	pub := grants.get(sqlast.PublicRole)
+	if pub.len() != 0 {
+		snap.publicPrivs.Reserve(pub.len())
+		for tbl, mask := range pub.all {
 			if mask != 0 {
 				snap.publicPrivs.PutString(tbl, mask)
 			}
 		}
 	}
-	if len(roles) == 0 {
+	if roles.len() == 0 {
 		return snap
 	}
-	snap.roleIndex.Reserve(len(roles))
-	snap.roles = make([]rbacRoleEntry, 0, len(roles))
+	snap.roleIndex.Reserve(roles.len())
+	snap.roles = make([]rbacRoleEntry, 0, roles.len())
 
 	var inherited bytemap.Set
 	defer inherited.Close()
 	var stack []string
 	var inheritedNames []string
-	for name, meta := range roles {
+	for name, meta := range roles.all {
 		entry := rbacRoleEntry{
 			superuser: meta.Superuser,
 		}
@@ -475,7 +477,7 @@ func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]
 			for len(stack) > 0 {
 				cur := stack[len(stack)-1]
 				stack = stack[:len(stack)-1]
-				if pMeta := roles[cur]; pMeta != nil {
+				if pMeta := roles.get(cur); pMeta != nil {
 					for _, gp := range pMeta.InRoles {
 						if entry.memberOf.AddString(gp) {
 							stack = append(stack, gp)
@@ -501,7 +503,7 @@ func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]
 				for len(stack) > 0 {
 					cur := stack[len(stack)-1]
 					stack = stack[:len(stack)-1]
-					if pMeta := roles[cur]; pMeta != nil && !pMeta.NoInherit {
+					if pMeta := roles.get(cur); pMeta != nil && !pMeta.NoInherit {
 						for _, gp := range pMeta.InRoles {
 							if inherited.AddString(gp) {
 								inheritedNames = append(inheritedNames, gp)
@@ -511,21 +513,21 @@ func buildRBACSnapshot(roles map[string]*roleMeta, grants map[string]map[string]
 					}
 				}
 			}
-			own := grants[name]
-			privCap := len(pub) + len(own)
+			own := grants.get(name)
+			privCap := pub.len() + own.len()
 			for _, parent := range inheritedNames {
-				privCap += len(grants[parent])
+				privCap += grants.get(parent).len()
 			}
 			if privCap > 0 {
 				entry.privs.Reserve(privCap)
-				if len(pub) != 0 {
+				if pub.len() != 0 {
 					mergeRBACPrivs(&entry.privs, pub)
 				}
-				if len(own) != 0 {
+				if own.len() != 0 {
 					mergeRBACPrivs(&entry.privs, own)
 				}
 				for _, parent := range inheritedNames {
-					if pg := grants[parent]; len(pg) != 0 {
+					if pg := grants.get(parent); pg.len() != 0 {
 						mergeRBACPrivs(&entry.privs, pg)
 					}
 				}
@@ -719,14 +721,14 @@ func (v *rbacSelectVisitor) visit(q *sqlast.SelectStmt) error {
 	return nil
 }
 
-// populateStatementRBAC computes the statement's privilege requirements from
+// populateRBAC computes the statement's privilege requirements from
 // the authored AST (before view expansion so GRANT SELECT ON view works).
 //
 // Every table that a query of the statement reads, in any clause, needs
 // SELECT. The one exception is the reference by which the statement's own
 // WHERE and RETURNING name the target: it needs SELECT only when the
 // statement reads a column of it, as in PostgreSQL.
-func populateStatementRBAC(s *stmt, tree *sqlast.Statement) {
+func (s *stmt) populateRBAC(tree *sqlast.Statement) {
 	if tree == nil {
 		return
 	}
@@ -908,13 +910,13 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 	if c.db.closed {
 		return sqldriver.ErrBadConn
 	}
-	if _, exists := c.db.catalog.Roles[s.Name]; exists {
+	if _, exists := c.db.catalog.Roles.find(s.Name); exists {
 		if s.IfNotExists {
 			return nil
 		}
 		return fmt.Errorf("%w: %q", ErrRoleExists, s.Name)
 	}
-	if err := checkCatalogRoleCount(len(c.db.catalog.Roles) + 1); err != nil {
+	if err := checkCatalogRoleCount(c.db.catalog.Roles.len() + 1); err != nil {
 		return err
 	}
 	var inRoles []string
@@ -926,7 +928,7 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 			if parent == s.Name {
 				return fmt.Errorf("%w: role %q cannot be a member of itself", ErrRoleCycle, s.Name)
 			}
-			if _, ok := c.db.catalog.Roles[parent]; !ok {
+			if _, ok := c.db.catalog.Roles.find(parent); !ok {
 				return fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
 			}
 			if seen.AddString(parent) {
@@ -954,14 +956,14 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 		}
 	}
 	if c.db.catalog.Roles == nil {
-		c.db.catalog.Roles = make(map[string]*roleMeta)
+		c.db.catalog.Roles = newNameTable[*roleMeta](0)
 	}
 	roleName := strings.Clone(s.Name)
 	connLimit := int32(-1)
 	if s.HasConnLimit {
 		connLimit = s.ConnLimit
 	}
-	c.db.catalog.Roles[roleName] = &roleMeta{
+	c.db.catalog.Roles.set(roleName, &roleMeta{
 		Superuser:    s.Superuser,
 		Login:        s.Login,
 		CreateDB:     s.CreateDB,
@@ -974,11 +976,11 @@ func (c *conn) execCreateRole(ctx context.Context, s *sqlast.CreateRoleStmt) err
 		PasswordHash: passwordHash,
 		ValidUntil:   validUntil,
 		InRoles:      inRoles,
-	}
+	})
 	published, err := c.db.persistCatalogLocked()
 	if err != nil {
 		if !published {
-			delete(c.db.catalog.Roles, roleName)
+			c.db.catalog.Roles.remove(roleName)
 		} else {
 			c.db.publishRBACSnapshotLocked()
 		}
@@ -1000,7 +1002,7 @@ func (c *conn) execAlterRole(ctx context.Context, s *sqlast.AlterRoleStmt) error
 	if c.db.closed {
 		return sqldriver.ErrBadConn
 	}
-	meta, exists := c.db.catalog.Roles[s.Name]
+	meta, exists := c.db.catalog.Roles.find(s.Name)
 	if !exists || meta == nil {
 		return fmt.Errorf("%w: %q", ErrRoleNotFound, s.Name)
 	}
@@ -1088,7 +1090,7 @@ func (c *conn) execDropRole(ctx context.Context, s *sqlast.DropRoleStmt) error {
 	if c.db.closed {
 		return sqldriver.ErrBadConn
 	}
-	oldMeta, exists := c.db.catalog.Roles[s.Name]
+	oldMeta, exists := c.db.catalog.Roles.find(s.Name)
 	if !exists {
 		if s.IfExists {
 			return nil
@@ -1096,8 +1098,8 @@ func (c *conn) execDropRole(ctx context.Context, s *sqlast.DropRoleStmt) error {
 		return fmt.Errorf("%w: %q", ErrRoleNotFound, s.Name)
 	}
 	// Refuse DROP ROLE if the role still holds object privileges (matching PostgreSQL).
-	if roleGrants := c.db.catalog.Grants[s.Name]; len(roleGrants) != 0 {
-		for tbl, mask := range roleGrants {
+	if roleGrants := c.db.catalog.Grants.get(s.Name); roleGrants.len() != 0 {
+		for tbl, mask := range roleGrants.all {
 			if mask != 0 {
 				return fmt.Errorf(
 					"%w: role %q cannot be dropped because privileges on %q depend on it",
@@ -1112,7 +1114,7 @@ func (c *conn) execDropRole(ctx context.Context, s *sqlast.DropRoleStmt) error {
 		inRoles []string
 	}
 	var modified []savedMembership
-	for otherName, otherMeta := range c.db.catalog.Roles {
+	for otherName, otherMeta := range c.db.catalog.Roles.all {
 		if otherName == s.Name || otherMeta == nil || len(otherMeta.InRoles) == 0 {
 			continue
 		}
@@ -1126,8 +1128,8 @@ func (c *conn) execDropRole(ctx context.Context, s *sqlast.DropRoleStmt) error {
 		})
 		otherMeta.InRoles = slices.Delete(otherMeta.InRoles, idx, idx+1)
 	}
-	delete(c.db.catalog.Roles, s.Name)
-	delete(c.db.catalog.Grants, s.Name)
+	c.db.catalog.Roles.remove(s.Name)
+	c.db.catalog.Grants.remove(s.Name)
 	oldSettings := c.db.catalog.Settings.Clone()
 	c.db.catalog.Settings.DropRole(s.Name)
 
@@ -1135,9 +1137,9 @@ func (c *conn) execDropRole(ctx context.Context, s *sqlast.DropRoleStmt) error {
 	if err != nil {
 		if !published {
 			c.db.catalog.Settings = oldSettings
-			c.db.catalog.Roles[s.Name] = oldMeta
+			c.db.catalog.Roles.set(s.Name, oldMeta)
 			for _, m := range modified {
-				c.db.catalog.Roles[m.role].InRoles = m.inRoles
+				c.db.catalog.Roles.get(m.role).InRoles = m.inRoles
 			}
 		} else {
 			c.db.publishRBACSnapshotLocked()
@@ -1173,12 +1175,12 @@ type savedRoleInRoles struct {
 
 func (d *database) validateRoleMembershipArgsLocked(parents, grantees []string) error {
 	for _, parent := range parents {
-		if _, ok := d.catalog.Roles[parent]; !ok {
+		if _, ok := d.catalog.Roles.find(parent); !ok {
 			return fmt.Errorf("%w: %q", ErrRoleNotFound, parent)
 		}
 	}
 	for _, grantee := range grantees {
-		if _, ok := d.catalog.Roles[grantee]; !ok {
+		if _, ok := d.catalog.Roles.find(grantee); !ok {
 			return fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
 		}
 	}
@@ -1187,7 +1189,7 @@ func (d *database) validateRoleMembershipArgsLocked(parents, grantees []string) 
 
 func (d *database) restoreRoleInRolesLocked(saved []savedRoleInRoles) {
 	for _, orig := range saved {
-		d.catalog.Roles[orig.role].InRoles = orig.prev
+		d.catalog.Roles.get(orig.role).InRoles = orig.prev
 	}
 }
 
@@ -1199,7 +1201,7 @@ func (d *database) validatePrivilegeTargetsLocked(objects, grantees []string) er
 	}
 	for _, grantee := range grantees {
 		if grantee != sqlast.PublicRole {
-			if _, ok := d.catalog.Roles[grantee]; !ok {
+			if _, ok := d.catalog.Roles.find(grantee); !ok {
 				return fmt.Errorf("%w: %q", ErrRoleNotFound, grantee)
 			}
 		}
@@ -1229,7 +1231,7 @@ func (c *conn) execGrantRolesLocked(s *sqlast.GrantStmt) error {
 	savedSeen.Reserve(len(s.Grantees))
 	changed := false
 	for _, grantee := range s.Grantees {
-		meta := c.db.catalog.Roles[grantee]
+		meta := c.db.catalog.Roles.get(grantee)
 		if savedSeen.AddString(grantee) {
 			saved = append(saved, savedRoleInRoles{role: grantee, prev: slices.Clone(meta.InRoles)})
 		}
@@ -1270,23 +1272,23 @@ func (c *conn) execGrantPrivilegesLocked(s *sqlast.GrantStmt) error {
 	}
 	savedGrants := cloneCatalogGrants(c.db.catalog.Grants)
 	if c.db.catalog.Grants == nil {
-		c.db.catalog.Grants = make(map[string]map[string]uint8)
+		c.db.catalog.Grants = newNameTable[*nameTable[uint8]](0)
 	}
 	changed := false
 	addMask := uint8(s.Privileges)
 	for _, grantee := range s.Grantees {
 		gKey := strings.Clone(grantee)
-		tablePrivs := c.db.catalog.Grants[gKey]
+		tablePrivs := c.db.catalog.Grants.get(gKey)
 		if tablePrivs == nil {
-			tablePrivs = make(map[string]uint8)
-			c.db.catalog.Grants[gKey] = tablePrivs
+			tablePrivs = newNameTable[uint8](0)
+			c.db.catalog.Grants.set(gKey, tablePrivs)
 		}
 		for _, obj := range s.Objects {
 			oKey := strings.Clone(obj)
-			prev := tablePrivs[oKey]
+			prev := tablePrivs.get(oKey)
 			next := prev | addMask
 			if next != prev {
-				tablePrivs[oKey] = next
+				tablePrivs.set(oKey, next)
 				changed = true
 			}
 		}
@@ -1334,7 +1336,7 @@ func (c *conn) execRevokeRolesLocked(s *sqlast.RevokeStmt) error {
 	savedSeen.Reserve(len(s.Grantees))
 	changed := false
 	for _, grantee := range s.Grantees {
-		meta := c.db.catalog.Roles[grantee]
+		meta := c.db.catalog.Roles.get(grantee)
 		if savedSeen.AddString(grantee) {
 			saved = append(saved, savedRoleInRoles{role: grantee, prev: slices.Clone(meta.InRoles)})
 		}
@@ -1369,12 +1371,12 @@ func (c *conn) execRevokePrivilegesLocked(s *sqlast.RevokeStmt) error {
 	changed := false
 	clearMask := uint8(s.Privileges)
 	for _, grantee := range s.Grantees {
-		tablePrivs := c.db.catalog.Grants[grantee]
-		if len(tablePrivs) == 0 {
+		tablePrivs := c.db.catalog.Grants.get(grantee)
+		if tablePrivs.len() == 0 {
 			continue
 		}
 		for _, obj := range s.Objects {
-			prev, ok := tablePrivs[obj]
+			prev, ok := tablePrivs.find(obj)
 			if !ok {
 				continue
 			}
@@ -1382,14 +1384,14 @@ func (c *conn) execRevokePrivilegesLocked(s *sqlast.RevokeStmt) error {
 			if next != prev {
 				changed = true
 				if next == 0 {
-					delete(tablePrivs, obj)
+					tablePrivs.remove(obj)
 				} else {
-					tablePrivs[obj] = next
+					tablePrivs.set(obj, next)
 				}
 			}
 		}
-		if len(tablePrivs) == 0 {
-			delete(c.db.catalog.Grants, grantee)
+		if tablePrivs.len() == 0 {
+			c.db.catalog.Grants.remove(grantee)
 		}
 	}
 	if !changed {
@@ -1409,10 +1411,10 @@ func (c *conn) execRevokePrivilegesLocked(s *sqlast.RevokeStmt) error {
 }
 
 func (d *database) relationExistsLocked(name string) bool {
-	if _, ok := d.tables[name]; ok {
+	if _, ok := d.tables.find(name); ok {
 		return true
 	}
-	if _, ok := d.catalog.Views[name]; ok {
+	if _, ok := d.catalog.Views.find(name); ok {
 		return true
 	}
 	return false
@@ -1420,20 +1422,16 @@ func (d *database) relationExistsLocked(name string) bool {
 
 // --- Automatic privilege cleanup on DROP TABLE / VIEW / MATVIEW --------------
 
-func cloneCatalogGrants(src map[string]map[string]uint8) map[string]map[string]uint8 {
-	if len(src) == 0 {
+func cloneCatalogGrants(src *nameTable[*nameTable[uint8]]) *nameTable[*nameTable[uint8]] {
+	if src.len() == 0 {
 		return nil
 	}
-	dst := make(map[string]map[string]uint8, len(src))
-	for role, tbls := range src {
-		if len(tbls) == 0 {
+	dst := newNameTable[*nameTable[uint8]](src.len())
+	for role, tbls := range src.all {
+		if tbls.len() == 0 {
 			continue
 		}
-		cp := make(map[string]uint8, len(tbls))
-		for tbl, mask := range tbls {
-			cp[tbl] = mask
-		}
-		dst[role] = cp
+		dst.set(role, tbls.clone())
 	}
 	return dst
 }
@@ -1442,16 +1440,16 @@ func cloneCatalogGrants(src map[string]map[string]uint8) map[string]map[string]u
 // d.catalog.Grants. Returns true if any grants were removed. Caller must hold
 // d.mu.Lock() and call d.publishRBACSnapshotLocked() once persisted.
 func (d *database) removeObjectGrantsLocked(name string) bool {
-	if len(d.catalog.Grants) == 0 {
+	if d.catalog.Grants.len() == 0 {
 		return false
 	}
 	changed := false
-	for role, tbls := range d.catalog.Grants {
-		if _, ok := tbls[name]; ok {
-			delete(tbls, name)
+	for role, tbls := range d.catalog.Grants.all {
+		if _, ok := tbls.find(name); ok {
+			tbls.remove(name)
 			changed = true
-			if len(tbls) == 0 {
-				delete(d.catalog.Grants, role)
+			if tbls.len() == 0 {
+				d.catalog.Grants.remove(role)
 			}
 		}
 	}
@@ -1462,14 +1460,14 @@ func (d *database) removeObjectGrantsLocked(name string) bool {
 // ALTER TABLE RENAME TO. Caller must hold d.mu.Lock() and call
 // d.publishRBACSnapshotLocked() once persisted.
 func (d *database) renameObjectGrantsLocked(oldName, newName string) bool {
-	if len(d.catalog.Grants) == 0 || oldName == newName {
+	if d.catalog.Grants.len() == 0 || oldName == newName {
 		return false
 	}
 	changed := false
-	for _, tbls := range d.catalog.Grants {
-		if mask, ok := tbls[oldName]; ok {
-			delete(tbls, oldName)
-			tbls[newName] = mask
+	for _, tbls := range d.catalog.Grants.all {
+		if mask, ok := tbls.find(oldName); ok {
+			tbls.remove(oldName)
+			tbls.set(newName, mask)
 			changed = true
 		}
 	}

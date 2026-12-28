@@ -298,7 +298,7 @@ func (ix *Index) scoreOrWandTopKImpl(sc *queryScratch, kids []Query, boost float
 	return append(out, h...), true
 }
 
-func wandOpenBlkEnd(p *postings, blk int) DocID {
+func (p *postings) wandBlockEnd(blk int) DocID {
 	b1 := (blk + 1) * sealedBlockRows
 	if b1 >= len(p.ids) {
 		return wandExhausted
@@ -306,7 +306,7 @@ func wandOpenBlkEnd(p *postings, blk int) DocID {
 	return p.ids[b1-1]
 }
 
-func wandSealedBlkEnd(s *sealedPostings, blk int) DocID {
+func (s *sealedPostings) wandBlockEnd(blk int) DocID {
 	if blk+1 >= len(s.blk) {
 		return wandExhausted
 	}
@@ -326,7 +326,7 @@ func (ix *Index) wandEnter(sc *queryScratch, c *wandCursor) {
 		}
 		c.doc = p.ids[0]
 		c.ub = ix.wandOpenBound(sc, c)
-		c.blkEnd = wandOpenBlkEnd(p, 0)
+		c.blkEnd = p.wandBlockEnd(0)
 		return
 	}
 	s := p.sealed
@@ -334,7 +334,7 @@ func (ix *Index) wandEnter(sc *queryScratch, c *wandCursor) {
 	if len(s.blk) > 0 {
 		c.doc = DocID(s.first[0])
 		c.ub = ix.wandSealedBound(c)
-		c.blkEnd = wandSealedBlkEnd(s, 0)
+		c.blkEnd = s.wandBlockEnd(0)
 		return
 	}
 	c.doc = wandExhausted
@@ -416,7 +416,7 @@ func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 		if nb := lo / sealedBlockRows; nb != c.blk {
 			c.blk = nb
 			c.ub = ix.wandOpenBound(sc, c)
-			c.blkEnd = wandOpenBlkEnd(p, nb)
+			c.blkEnd = p.wandBlockEnd(nb)
 		}
 		return
 	}
@@ -451,7 +451,7 @@ func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 		}
 		c.wrow = 0
 		c.ub = ix.wandSealedBound(c)
-		c.blkEnd = wandSealedBlkEnd(s, c.blk)
+		c.blkEnd = s.wandBlockEnd(c.blk)
 		if first := DocID(s.first[c.blk]); first == target {
 			c.doc = first
 			return
@@ -517,7 +517,7 @@ func (ix *Index) wandAdvance(sc *queryScratch, c *wandCursor, target DocID) {
 	}
 	c.doc = DocID(s.first[c.blk])
 	c.ub = ix.wandSealedBound(c)
-	c.blkEnd = wandSealedBlkEnd(s, c.blk)
+	c.blkEnd = s.wandBlockEnd(c.blk)
 }
 
 // wandFreq reads a cursor's frequency at its current document: the

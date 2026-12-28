@@ -104,13 +104,11 @@ func (b *primaryExactPackBuilder) flush() error {
 	return nil
 }
 
-func drainExactPackStaged(
-	builder *primaryExactPackBuilder, catalog *primaryExactCatalogStream,
-) error {
-	if builder == nil || catalog == nil {
+func (b *primaryExactPackBuilder) drainStaged(catalog *primaryExactCatalogStream) error {
+	if b == nil || catalog == nil {
 		return storeio.ErrInvalidWrite
 	}
-	for _, staged := range builder.staged {
+	for _, staged := range b.staged {
 		if err := catalog.Add(
 			staged.ref, staged.member, staged.firstKey, staged.firstTile,
 			staged.piece, staged.runCut,
@@ -118,9 +116,9 @@ func drainExactPackStaged(
 			return err
 		}
 	}
-	builder.staged = builder.staged[:0]
-	if len(builder.pending) == 0 {
-		builder.keyArena = builder.keyArena[:0]
+	b.staged = b.staged[:0]
+	if len(b.pending) == 0 {
+		b.keyArena = b.keyArena[:0]
 	}
 	return nil
 }

@@ -132,10 +132,10 @@ func TestPgStatActivityStateIsCurrentWhenReadyForQueryArrives(t *testing.T) {
 		{"simple failing statement", func() { worker.query(`SELECT * FROM no_such_table`) }, "idle in transaction (aborted)"},
 		{"simple ROLLBACK", func() { worker.query(`ROLLBACK`) }, "idle"},
 		{"simple autocommit SELECT", func() { worker.query(`SELECT 1`) }, "idle"},
-		{"extended BEGIN", func() { extendedRunSync(worker, `BEGIN`) }, "idle in transaction"},
-		{"extended failing statement", func() { extendedRunSync(worker, `SELECT * FROM no_such_table`) }, "idle in transaction (aborted)"},
-		{"extended ROLLBACK", func() { extendedRunSync(worker, `ROLLBACK`) }, "idle"},
-		{"extended autocommit SELECT", func() { extendedRunSync(worker, `SELECT 1`) }, "idle"},
+		{"extended BEGIN", func() { worker.extendedRunSync(`BEGIN`) }, "idle in transaction"},
+		{"extended failing statement", func() { worker.extendedRunSync(`SELECT * FROM no_such_table`) }, "idle in transaction (aborted)"},
+		{"extended ROLLBACK", func() { worker.extendedRunSync(`ROLLBACK`) }, "idle"},
+		{"extended autocommit SELECT", func() { worker.extendedRunSync(`SELECT 1`) }, "idle"},
 	}
 	for _, step := range steps {
 		step.run()
@@ -145,17 +145,6 @@ func TestPgStatActivityStateIsCurrentWhenReadyForQueryArrives(t *testing.T) {
 			t.Errorf("%s: pg_stat_activity state after ReadyForQuery = %q, want %q", step.name, got, step.want)
 		}
 	}
-}
-
-// extendedRunSync sends Parse/Bind/Execute/Sync for one unnamed statement and
-// reads through ReadyForQuery.
-func extendedRunSync(c *testClient, sql string) []backendMessage {
-	c.t.Helper()
-	c.send(msgParse, parseMsg("", sql))
-	c.send(msgBind, bindMsg("", "", nil, nil, nil))
-	c.send(msgExecute, executeMsg("", 0))
-	c.send(msgSync, nil)
-	return c.until(msgReadyForQuery)
 }
 
 func TestSchemaJobsAcrossConnections(t *testing.T) {

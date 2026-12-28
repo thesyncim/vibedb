@@ -23,15 +23,13 @@ func WalkScalars(root *SelectStmt, visit func(*ScalarExpr) error) error {
 
 func declaresType(t SQLType) bool { return t.IsInteger() || t == SQLTypeText }
 
-// declareParams gives the parameters of tree's expressions that the client
-// declared as integers or text their type, which makes the type of an expression over
-// them that of the same expression over literals.
-func declareParams(tree *Statement, params []SQLType) error {
+// declareParams assigns client-declared integer and text types to placeholders.
+func (s *Statement) declareParams(params []SQLType) error {
 	if !slices.ContainsFunc(params, declaresType) {
 		return nil
 	}
 	w := selectWalk{params: params}
-	return w.statement(tree)
+	return w.statement(s)
 }
 
 // EachSubquery visits the subqueries in the expressions that [EachExpr] visits
@@ -581,7 +579,7 @@ func AnyPath(s *SelectStmt, visit func(column int, path *PathExpr) bool) bool {
 // RETURNING column and the key ON CONFLICT names can each tell what a row
 // holds. A reference that cannot be told apart from one to the target counts.
 func ReadsTarget(tree *Statement) bool {
-	w := blockWalk{column: -1, path: inTarget, nested: nestedReadsTarget}
+	w := blockWalk{column: -1, path: inTarget, nested: (*SelectStmt).nestedReadsTarget}
 	return w.statement(tree)
 }
 
@@ -663,7 +661,7 @@ func (w *blockWalk) clause(s *SelectStmt) bool {
 	}
 	for i := range s.From {
 		ref := &s.From[i]
-		if ref.Kind > lastWalkedRelation || ref.Lateral != nil && (bindsFirst(ref.Lateral) || w.query(ref.Query)) ||
+		if ref.Kind > lastWalkedRelation || ref.Lateral != nil && (ref.Lateral.bindsFirst() || w.query(ref.Query)) ||
 			ref.Function != nil && slices.ContainsFunc(ref.Function.Args, w.scalar) ||
 			ref.On != nil && (ref.On.Expr == nil || w.expr(ref.On.Expr)) {
 			return true
@@ -676,18 +674,18 @@ func (w *blockWalk) clause(s *SelectStmt) bool {
 // a query around it. Which query that is does not matter: a reference to the
 // target must not be missed, and a nested query's own first relation is rarely
 // referred to from deeper still.
-func bindsFirst(c *CorrelationSpec) bool {
+func (c *CorrelationSpec) bindsFirst() bool {
 	return c != nil && slices.ContainsFunc(c.Bindings, func(b CorrelationBinding) bool { return b.Source <= 0 })
 }
 
 // nestedReadsTarget reports whether s, a query inside an expression, may refer
 // to the target of the statement around it.
-func nestedReadsTarget(s *SelectStmt) bool {
+func (s *SelectStmt) nestedReadsTarget() bool {
 	found := false
 	err := WalkSelectStatements(s, func(q *SelectStmt) error {
-		found = found || bindsFirst(q.Correlation)
+		found = found || q.Correlation.bindsFirst()
 		for i := range q.From {
-			found = found || bindsFirst(q.From[i].Lateral)
+			found = found || q.From[i].Lateral.bindsFirst()
 		}
 		return nil
 	})

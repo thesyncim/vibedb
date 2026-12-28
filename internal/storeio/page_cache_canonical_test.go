@@ -25,7 +25,7 @@ func canonicalCacheImages(
 		t.Fatal("canonical test images are equal")
 	}
 	header, _, err := OpenPage(after)
-	if err != nil || !canonicalPageHeaderMatchesRef(header, ref, header.StoreID) {
+	if err != nil || !header.matchesRef(ref) {
 		t.Fatalf("invalid after-image: %v", err)
 	}
 	return before, after

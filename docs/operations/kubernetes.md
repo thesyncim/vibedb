@@ -19,15 +19,9 @@ Choose the smallest test that answers your question.
 | `vibedb-gateway` | 1 | `1Gi` | Gateway + session journal |
 | Learner template | 0 | — | Static scaffold |
 
-The script checks that repeated renders match and validates the manifests.
-It resolves all ten Pods through cluster DNS, issues an authenticated
-sequenced write and measures 128 reads. The read thresholds are one
-second at p99 and five seconds maximum.
+The qualification script verifies that repeated renders produce identical output and validates the generated manifests. Against the running cluster, it resolves all ten Pods over cluster DNS, submits an authenticated sequenced write, and measures 128 reads against latency thresholds of 1 second at p99 and 5 seconds maximum.
 
-After rolling every StatefulSet, it replays the original write, verifies
-that PVC identities survived and checks process RSS, storage and WAL
-usage. Each replica here runs `serve-rf3`. Repeat your measurements
-separately for a multi-group `serve-node` deployment.
+After performing a rolling restart of every StatefulSet, the script replays the original write, confirms that PVC identities persist across restarts, and records process RSS, storage usage, and WAL consumption. Because each replica in this topology runs as a standalone `serve-rf3` process, repeat performance and sizing measurements separately for multi-group `serve-node` deployments.
 
 ## Run locally
 
@@ -70,19 +64,13 @@ gateway-node=<32 hex>
 client-node=<32 hex>
 ```
 
-Running it again with the same `-state-dir` prints the same identities:
-the state directory, not the command, owns them. `render` writes the
-topology: one Namespace, five StatefulSets, six Services and four
-PodDisruptionBudgets. `validate` prints nothing and exits with status 0
-when the manifest is one it could have rendered. Anything else gives
+Re-running `bootstrap` against the same `-state-dir` reproduces the same identities because the state directory owns them. `render` emits one Namespace, five StatefulSets, six Services, and four PodDisruptionBudgets. `validate` produces no output and exits with status `0` when the manifest matches what `render` can produce; otherwise it exits with status `2` and prints:
 
 ```text
 vibedb-operator: kubeoperator: invalid rendered manifest
 ```
 
-and exit status 2. A successful validation checks the rendered manifest
-only. The live test is what exercises DNS and storage. The work directory
-holds private keys, so delete it when finished.
+Validation checks manifest structure only; DNS resolution and persistent storage behavior are exercised by the live Kind test. Because the temporary work directory contains private keys, remove it once inspection is complete.
 
 ## Security and limitations
 

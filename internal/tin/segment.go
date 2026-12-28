@@ -103,34 +103,27 @@ const (
 	segmentWireVersion = 1
 )
 
-// MarshalSegment encodes a segment for shipment: header, vocabulary,
+// Marshal encodes a segment for shipment: header, vocabulary,
 // lengths, then each sealed list framed by its own length.
-func MarshalSegment(seg *Segment) ([]byte, error) {
+func (seg *Segment) Marshal() ([]byte, error) {
 	if seg == nil {
 		return nil, fmt.Errorf("tin segment: nothing to marshal")
 	}
 	out := make([]byte, 0, 1024)
 	out = append(out, segmentWireMagic...)
 	out = append(out, segmentWireVersion)
-	putU32 := func(v uint32) {
-		out = append(out, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
-	}
-	putU64 := func(v uint64) {
-		putU32(uint32(v))
-		putU32(uint32(v >> 32))
-	}
-	putU64(uint64(seg.NDocs))
-	putU64(seg.Tokens)
+	out = binary.LittleEndian.AppendUint64(out, uint64(seg.NDocs))
+	out = binary.LittleEndian.AppendUint64(out, seg.Tokens)
 	hashes := make([]uint64, 0, len(seg.Dict))
 	for h := range seg.Dict {
 		hashes = append(hashes, h)
 	}
 	slices.Sort(hashes)
-	putU32(uint32(len(hashes)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(hashes)))
 	for _, h := range hashes {
-		putU64(h)
+		out = binary.LittleEndian.AppendUint64(out, h)
 		spell := seg.Dict[h]
-		putU32(uint32(len(spell)))
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(spell)))
 		out = append(out, spell...)
 	}
 	ids := make([]DocID, 0, len(seg.Lens))
@@ -144,14 +137,14 @@ func MarshalSegment(seg *Segment) ([]byte, error) {
 		terms = append(terms, term)
 	}
 	slices.Sort(terms)
-	putU32(uint32(len(terms)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(terms)))
 	for _, term := range terms {
-		w, err := MarshalSealed(seg.Lists[term])
+		w, err := seg.Lists[term].marshal()
 		if err != nil {
 			return nil, err
 		}
-		putU64(term)
-		putU32(uint32(len(w)))
+		out = binary.LittleEndian.AppendUint64(out, term)
+		out = binary.LittleEndian.AppendUint32(out, uint32(len(w)))
 		out = append(out, w...)
 	}
 	return out, nil
@@ -165,14 +158,7 @@ func MarshalSegment(seg *Segment) ([]byte, error) {
 // case stores ~2-3 bytes per document instead of 12; sparse heaps fall
 // back to delta gaps, which stay compact while ids cluster.
 func appendLensSection(out []byte, ids []DocID, lens map[DocID]uint32) []byte {
-	putU32 := func(v uint32) {
-		out = append(out, byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
-	}
-	putU64 := func(v uint64) {
-		putU32(uint32(v))
-		putU32(uint32(v >> 32))
-	}
-	putU32(uint32(len(ids)))
+	out = binary.LittleEndian.AppendUint32(out, uint32(len(ids)))
 	if len(ids) == 0 {
 		return out
 	}
@@ -188,7 +174,7 @@ func appendLensSection(out []byte, ids []DocID, lens map[DocID]uint32) []byte {
 	} else {
 		out = append(out, 1)
 	}
-	putU64(uint64(ids[0]))
+	out = binary.LittleEndian.AppendUint64(out, uint64(ids[0]))
 	prev := uint64(ids[0])
 	for _, id := range ids[1:] {
 		if !contig {
@@ -205,7 +191,7 @@ func appendLensSection(out []byte, ids []DocID, lens map[DocID]uint32) []byte {
 // readLensSection decodes count lengths, failing closed on truncation,
 // bad modes, zero gaps, duplicate ids, or count mismatch. Decoded ids
 // feed a map sized exactly count, so corrupt values cannot over-allocate.
-func readLensSection(r *sealReader, count int) (map[DocID]uint32, error) {
+func (r *sealReader) readLensSection(count int) (map[DocID]uint32, error) {
 	lens := make(map[DocID]uint32, count)
 	if count == 0 {
 		return lens, nil
@@ -295,7 +281,7 @@ func UnmarshalSegment(b []byte) (*Segment, error) {
 	if r.err != nil || n != seg.NDocs {
 		return nil, fmt.Errorf("tin segment: %d lengths for %d docs", n, seg.NDocs)
 	}
-	lens, err := readLensSection(r, n)
+	lens, err := r.readLensSection(n)
 	if err != nil {
 		return nil, err
 	}

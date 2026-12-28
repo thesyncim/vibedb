@@ -48,7 +48,7 @@ func (j *joinTargets) end() {
 func (j *joinTargets) read(ctx context.Context, cursor *query.Cursor, table *table, width int, once bool, update *sqlast.UpdateStmt, maxKeyBytes, maxDocumentBytes int) error {
 	return j.readWithKey(ctx, cursor, once, update, maxDocumentBytes, func(cur *query.Cursor) (string, error) {
 		if width == 0 {
-			return joinedTargetKey(table, cur, 0, maxKeyBytes)
+			return table.joinedTargetKey(cur, 0, maxKeyBytes)
 		}
 		start := len(j.block)
 		block, err := appendJoinedKey(j.block, &j.cell, table, cur, width, maxKeyBytes)

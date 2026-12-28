@@ -31,20 +31,20 @@ func (d *database) createPartitionChildLockedContextJob(
 	if err := validateCatalogTableName(childName); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", childName, err)
 	}
-	if _, exists := d.tables[childName]; exists {
+	if _, exists := d.tables.find(childName); exists {
 		if ct.IfNotExists {
 			return result{}, nil
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableExists, childName)
 	}
-	parent, ok := d.tables[spec.Parent]
+	parent, ok := d.tables.find(spec.Parent)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, spec.Parent)
 	}
 	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
 		return nil, fmt.Errorf("vibedb: table %q is not a partitioned table", spec.Parent)
 	}
-	if err := checkCatalogTableCount(len(d.tables) + 1); err != nil {
+	if err := checkCatalogTableCount(d.tables.len() + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", childName, err)
 	}
 	pm := parent.meta.Partitioning
@@ -91,14 +91,14 @@ func (d *database) createPartitionChildLockedContextJob(
 	} else {
 		pm.Children = newChildren
 	}
-	d.catalog.Tables[childName] = childMeta
-	d.tables[childName] = child
+	d.catalog.Tables.set(childName, childMeta)
+	d.tables.set(childName, child)
 	if published, perr := d.persistCatalogJobLocked(jobID); perr != nil {
 		if !published {
 			pm.Children = oldChildren
 			pm.DefaultChild = oldDefault
-			delete(d.catalog.Tables, childName)
-			delete(d.tables, childName)
+			d.catalog.Tables.remove(childName)
+			d.tables.remove(childName)
 		} else {
 			d.advanceLayoutEpochLocked()
 		}
@@ -119,7 +119,7 @@ func (d *database) buildChildTableLocked(
 	if err != nil {
 		return nil, nil, err
 	}
-	childMeta := cloneTableMeta(parent.meta)
+	childMeta := parent.meta.clone()
 	childMeta.Storage = storage
 	childMeta.Columnar = columnar
 	childMeta.Materialized = false
@@ -152,7 +152,7 @@ func (d *database) buildChildTableLocked(
 	if err := child.initColumnarLayout(); err != nil {
 		return nil, nil, err
 	}
-	if err := durable.ValidateOptions(durableOptions(child)); err != nil {
+	if err := durable.ValidateOptions(child.durableOptions()); err != nil {
 		return nil, nil, fmt.Errorf("vibedb: partition %q cannot be represented durably: %w", childName, err)
 	}
 	return child, childMeta, nil
@@ -185,10 +185,10 @@ func (d *database) ensureAutoPartitionChildrenLocked(
 	for _, start := range bucketStarts {
 		end := start + pm.IntervalNS
 		childName := autoChildTableName(parentName, start)
-		if _, exists := d.tables[childName]; exists {
+		if _, exists := d.tables.find(childName); exists {
 			return fmt.Errorf("%w: auto partition %q already exists", ErrTableExists, childName)
 		}
-		if err := checkCatalogTableCount(len(d.tables) + len(created) + 1); err != nil {
+		if err := checkCatalogTableCount(d.tables.len() + len(created) + 1); err != nil {
 			return err
 		}
 		loStr := strconv.FormatInt(start, 10)
@@ -223,15 +223,15 @@ func (d *database) ensureAutoPartitionChildrenLocked(
 	}
 	pm.Children = working
 	for _, pc := range created {
-		d.catalog.Tables[pc.name] = pc.meta
-		d.tables[pc.name] = pc.tbl
+		d.catalog.Tables.set(pc.name, pc.meta)
+		d.tables.set(pc.name, pc.tbl)
 	}
 	if published, err := d.persistCatalogLocked(); err != nil {
 		if !published {
 			pm.Children = oldChildren
 			for _, pc := range created {
-				delete(d.catalog.Tables, pc.name)
-				delete(d.tables, pc.name)
+				d.catalog.Tables.remove(pc.name)
+				d.tables.remove(pc.name)
 			}
 		} else {
 			d.advanceLayoutEpochLocked()
@@ -245,14 +245,14 @@ func (d *database) ensureAutoPartitionChildrenLocked(
 func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterTableStmt) error {
 	parentName := alt.Table
 	childName := alt.PartitionChild
-	parent, ok := d.tables[parentName]
+	parent, ok := d.tables.find(parentName)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
 	}
 	if parent.meta == nil || !parent.meta.Partitioning.isParent() {
 		return fmt.Errorf("vibedb: table %q is not a partitioned table", parentName)
 	}
-	child, ok := d.tables[childName]
+	child, ok := d.tables.find(childName)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, childName)
 	}
@@ -322,7 +322,7 @@ func (d *database) attachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 func (d *database) detachPartitionLocked(ctx context.Context, alt *sqlast.AlterTableStmt) error {
 	parentName := alt.Table
 	childName := alt.PartitionChild
-	parent, ok := d.tables[parentName]
+	parent, ok := d.tables.find(parentName)
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, parentName)
 	}
@@ -348,7 +348,7 @@ func (d *database) detachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 	if !found {
 		return fmt.Errorf("vibedb: %q is not a partition of %q", childName, parentName)
 	}
-	child := d.tables[childName]
+	child := d.tables.get(childName)
 	var oldChildPart *tablePartitionMeta
 	if child != nil && child.meta != nil {
 		oldChildPart = child.meta.Partitioning
@@ -383,7 +383,7 @@ func (d *database) detachPartitionLocked(ctx context.Context, alt *sqlast.AlterT
 // commits without row-level delete write amplification.
 func (d *database) expirePartitionsLocked(ctx context.Context, alt *sqlast.AlterTableStmt) (int64, error) {
 	parentName := alt.Table
-	parent, ok := d.tables[parentName]
+	parent, ok := d.tables.find(parentName)
 	if !ok {
 		if alt.IfExists {
 			return 0, nil
@@ -481,11 +481,11 @@ func (d *database) dropPartitionBatchLocked(
 	}
 
 	for _, name := range batch {
-		t, exists := d.tables[name]
+		t, exists := d.tables.find(name)
 		if !exists {
 			continue
 		}
-		meta := d.catalog.Tables[name]
+		meta := d.catalog.Tables.get(name)
 		storagePath := d.tablePathForMeta(meta)
 		if t.collection != nil {
 			if d.txnLog == nil {
@@ -501,8 +501,8 @@ func (d *database) dropPartitionBatchLocked(
 			detached = append(detached, t.collection)
 		}
 		saved = append(saved, savedPartitionEntry{name: name, meta: meta, tbl: t})
-		delete(d.catalog.Tables, name)
-		delete(d.tables, name)
+		d.catalog.Tables.remove(name)
+		d.tables.remove(name)
 		if t.collection != nil || t.file != nil {
 			d.retired = append(d.retired, retiredTable{
 				name: name, path: storagePath,
@@ -518,8 +518,8 @@ func (d *database) dropPartitionBatchLocked(
 			pm.Children = oldChildren
 			pm.DefaultChild = oldDefault
 			for _, sv := range saved {
-				d.catalog.Tables[sv.name] = sv.meta
-				d.tables[sv.name] = sv.tbl
+				d.catalog.Tables.set(sv.name, sv.meta)
+				d.tables.set(sv.name, sv.tbl)
 			}
 			d.retired = d.retired[:retiredBefore]
 			d.catalogWritePending = previousPending
@@ -547,7 +547,7 @@ func (d *database) detachDroppedChildFromParentLocked(childName string, childMet
 	if childMeta == nil || !childMeta.Partitioning.isChild() {
 		return nil
 	}
-	parent := d.tables[childMeta.Partitioning.Parent]
+	parent := d.tables.get(childMeta.Partitioning.Parent)
 	if parent == nil || parent.meta == nil || parent.meta.Partitioning == nil {
 		return nil
 	}
@@ -594,14 +594,14 @@ func (d *database) sealTableStorageWithMeta(
 		pm := t.meta.Partitioning
 		for i := range pm.Children {
 			chName := pm.Children[i].Name
-			if ch := d.tables[chName]; ch != nil {
+			if ch := d.tables.get(chName); ch != nil {
 				if err := d.sealTableStorageWithMeta(ctx, chName, ch, pm.ClusterBy, pm.SkipColumns); err != nil {
 					return err
 				}
 			}
 		}
 		if pm.DefaultChild != "" {
-			if ch := d.tables[pm.DefaultChild]; ch != nil {
+			if ch := d.tables.get(pm.DefaultChild); ch != nil {
 				if err := d.sealTableStorageWithMeta(ctx, pm.DefaultChild, ch, pm.ClusterBy, pm.SkipColumns); err != nil {
 					return err
 				}
@@ -622,7 +622,7 @@ func (d *database) sealTableStorageWithMeta(
 			skipColNames = pm.SkipColumns
 		}
 		if pm.isChild() && (len(clusterByNames) == 0 || len(skipColNames) == 0) {
-			if parent := d.tables[pm.Parent]; parent != nil && parent.meta != nil && parent.meta.Partitioning != nil {
+			if parent := d.tables.get(pm.Parent); parent != nil && parent.meta != nil && parent.meta.Partitioning != nil {
 				if len(clusterByNames) == 0 {
 					clusterByNames = parent.meta.Partitioning.ClusterBy
 				}

@@ -152,14 +152,14 @@ func (m *RowLockManager) GateWrite(
 
 		var blockers []RowLockOwnerID
 		if proposerOwnerID != (RowLockOwnerID{}) {
-			blockers = collectBlockers(proposerOwnerID, conflictSlot, RowLockStrengthUpdate, blockersBuf[:0])
+			blockers = conflictSlot.collectBlockers(proposerOwnerID, RowLockStrengthUpdate, blockersBuf[:0])
 			if gt.wouldCycle(proposerOwnerID, blockers) {
 				gt.unlockShards(shardMask)
 				gt.retireOwnerLeases(retired)
 				return ErrRowLockDeadlock
 			}
 			if l := gt.lookupOwnerLease(proposerOwnerID); l != nil && l.state.Load() > 0 {
-				if waitDieMustAbortLocked(proposerOwnerID, l.ts.Load(), RowLockStrengthUpdate, conflictSlot) {
+				if conflictSlot.waitDieMustAbortLocked(proposerOwnerID, l.ts.Load(), RowLockStrengthUpdate) {
 					gt.unlockShards(shardMask)
 					gt.retireOwnerLeases(retired)
 					return ErrRowLockDeadlock
@@ -181,7 +181,7 @@ func (m *RowLockManager) GateWrite(
 			gt.setWaitingOn(proposerOwnerID, blockers)
 		}
 		ch := conflictSlot.ensureWaitCh()
-		earliestExpiry := earliestConflictExpiryLocked(proposerOwnerID, conflictSlot)
+		earliestExpiry := conflictSlot.earliestConflictExpiryLocked(proposerOwnerID)
 		gt.unlockShards(shardMask)
 		gt.retireOwnerLeases(retired)
 

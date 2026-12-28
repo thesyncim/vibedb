@@ -248,7 +248,7 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 	} else {
 		a.ldrHIdx(a64TmpA, rData, a64Row)
 	}
-	skipRow := emitARM64PackedPred(&a, pl, a64TmpA)
+	skipRow := a.emitPackedPred(pl, a64TmpA)
 	if pl.sink == SinkFilterIndices {
 		a.add(a64TmpB, rBase, a64Row)
 		a.strWIdx4(a64TmpB, rIdx, rCnt)
@@ -274,7 +274,7 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 	return a.finalize(VerifyARM64PackedCode, "packed")
 }
 
-func emitARM64PackedPred(a *a64Asm, pl packedPlan, rCode uint32) int {
+func (a *a64Asm) emitPackedPred(pl packedPlan, rCode uint32) int {
 	switch pl.kind {
 	case packedAlwaysTrue:
 		return -1

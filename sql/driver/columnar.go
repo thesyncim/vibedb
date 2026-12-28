@@ -113,14 +113,14 @@ func (t *table) isColumnar() bool {
 	return t != nil && t.meta != nil && t.meta.Columnar
 }
 
-func putSeedsAtomicForTable(t *table, seeds []seedDocument) error {
+func (t *table) putSeedsAtomic(seeds []seedDocument) error {
 	if t.isColumnar() {
-		return putColumnarSeeds(t, t.collection, seeds)
+		return t.putColumnarSeeds(t.collection, seeds)
 	}
 	return putSeedsAtomic(t.collection, seeds)
 }
 
-func deleteKeysAtomicForTable(t *table, keys []string) (int, error) {
+func (t *table) deleteKeysAtomic(keys []string) (int, error) {
 	if len(keys) == 0 {
 		return 0, nil
 	}
@@ -129,7 +129,7 @@ func deleteKeysAtomicForTable(t *table, keys []string) (int, error) {
 		for i, k := range keys {
 			keyBytes[i] = byteview.Bytes(k)
 		}
-		return deleteColumnarRows(t, keyBytes)
+		return t.deleteColumnarRows(keyBytes)
 	}
 	if len(keys) == 1 {
 		deleted, err := t.collection.Delete(byteview.Bytes(keys[0]))
@@ -155,8 +155,7 @@ func deleteKeysAtomicForTable(t *table, keys []string) (int, error) {
 	return len(keys), nil
 }
 
-func rangeTableSnapshotRaw(
-	t *table,
+func (t *table) rangeSnapshotRaw(
 	snapshot *durable.Snapshot,
 	maxKeyBytes int,
 	fn func(key, doc []byte) error,
@@ -180,7 +179,7 @@ func rangeTableSnapshotRaw(
 		})
 	}
 	return scanColumnarSnapshotDocs(snapshot, func(doc []byte) error {
-		key, err := tableDocumentKey(t, doc, maxKeyBytes)
+		key, err := t.documentKey(doc, maxKeyBytes)
 		if err != nil {
 			return err
 		}
@@ -188,21 +187,21 @@ func rangeTableSnapshotRaw(
 	})
 }
 
-func snapshotAppendRawForTable(t *table, snapshot *durable.Snapshot, dst []byte, key []byte) ([]byte, bool, error) {
+func (t *table) snapshotAppendRaw(snapshot *durable.Snapshot, dst []byte, key []byte) ([]byte, bool, error) {
 	if t.isColumnar() {
 		return getColumnarRowJSONFromSnapshot(dst, snapshot, key)
 	}
 	return snapshot.AppendDocument(dst, key)
 }
 
-func collectionContainsKeyForTable(t *table, key []byte) (bool, error) {
+func (t *table) collectionContainsKey(key []byte) (bool, error) {
 	if t.isColumnar() {
 		return hasColumnarKeyInTable(t.collection, key)
 	}
 	return t.collection.ContainsKey(key)
 }
 
-func snapshotContainsKeyForTable(t *table, snapshot *durable.Snapshot, key []byte) (bool, error) {
+func (t *table) snapshotContainsKey(snapshot *durable.Snapshot, key []byte) (bool, error) {
 	if t.isColumnar() {
 		return hasColumnarKeyInSnapshot(snapshot, key)
 	}
@@ -211,7 +210,7 @@ func snapshotContainsKeyForTable(t *table, snapshot *durable.Snapshot, key []byt
 
 // putColumnarSeeds writes a slice of seedDocuments into table using
 // PutColumnarBatch in bounded chunks.
-func putColumnarSeeds(t *table, collection *durable.Table, seeds []seedDocument) error {
+func (t *table) putColumnarSeeds(collection *durable.Table, seeds []seedDocument) error {
 	if len(seeds) == 0 {
 		return nil
 	}
@@ -221,17 +220,17 @@ func putColumnarSeeds(t *table, collection *durable.Table, seeds []seedDocument)
 		keys[i] = byteview.Bytes(seeds[i].key)
 		docs[i] = seeds[i].document
 	}
-	return putColumnarDocsToTable(t, collection, keys, docs)
+	return t.putColumnarDocsToStore(collection, keys, docs)
 }
 
 // putColumnarDocs encodes validated JSON documents into typed "VCSB" columnar
 // batches and writes them to t.table via PutColumnarBatch in bounded
 // chunks of at most columnbatch.MaxBatchRows.
-func putColumnarDocs(t *table, keys [][]byte, docs [][]byte) error {
-	return putColumnarDocsToTable(t, t.collection, keys, docs)
+func (t *table) putColumnarDocs(keys [][]byte, docs [][]byte) error {
+	return t.putColumnarDocsToStore(t.collection, keys, docs)
 }
 
-func putColumnarDocsToTable(t *table, collection *durable.Table, keys [][]byte, docs [][]byte) error {
+func (t *table) putColumnarDocsToStore(collection *durable.Table, keys [][]byte, docs [][]byte) error {
 	if len(keys) != len(docs) {
 		return fmt.Errorf("vibedb: columnar put keys=%d docs=%d mismatch", len(keys), len(docs))
 	}
@@ -298,7 +297,7 @@ func putColumnarDocsToTable(t *table, collection *durable.Table, keys [][]byte, 
 		}
 		batch.Rows = end - start
 	}
-	return writeColumnarRows(t, collection, keys, batches)
+	return t.writeColumnarRows(collection, keys, batches)
 }
 
 type rawBinaryKeys [][]byte
@@ -641,7 +640,7 @@ func (c *conn) tryInsertColumnarValuesDirect(
 	if t.columnarCursors.Load() != 0 && numRows > limits.MaxBatchDocuments {
 		err = c.db.stageColumnarInsertLocked(ctx, tree.Table, t, keys, batches)
 	} else {
-		err = writeColumnarRows(t, t.collection, keys, batches)
+		err = t.writeColumnarRows(t.collection, keys, batches)
 	}
 	if collectionMutationPublished(t.collection, beforeGeneration, err) {
 		if !t.conflicts.recordWriteIfNoActive() {
@@ -941,7 +940,7 @@ func materializeColumnarOverlayInto(seg *store.Segment, state *txTable) error {
 	seg.Reset()
 	if state.snapshot != nil && state.snapshot.Len() > 0 {
 		err := scanColumnarSnapshotDocs(state.snapshot, func(doc []byte) error {
-			key, keyErr := tableDocumentKey(state.incarnation, doc, state.limits.MaxKeyBytes)
+			key, keyErr := state.incarnation.documentKey(doc, state.limits.MaxKeyBytes)
 			if keyErr != nil {
 				return keyErr
 			}
@@ -966,7 +965,7 @@ func materializeColumnarOverlayInto(seg *store.Segment, state *txTable) error {
 	})
 }
 
-func commitColumnarTxTable(table *table, state *txTable) error {
+func (table *table) commitColumnarTx(state *txTable) error {
 	var putKeys [][]byte
 	var putDocs [][]byte
 	var delKeys [][]byte
@@ -987,12 +986,12 @@ func commitColumnarTxTable(table *table, state *txTable) error {
 		return state.applyWrites(table.collection)
 	}
 	if len(delKeys) > 0 {
-		if _, err := deleteColumnarRows(table, delKeys); err != nil {
+		if _, err := table.deleteColumnarRows(delKeys); err != nil {
 			return err
 		}
 	}
 	if len(putKeys) > 0 {
-		if err := putColumnarDocs(table, putKeys, putDocs); err != nil {
+		if err := table.putColumnarDocs(putKeys, putDocs); err != nil {
 			return err
 		}
 	}
@@ -1138,7 +1137,7 @@ var columnarJournalBuffers = sync.Pool{New: func() any { return new([512]byte) }
 // A physical cursor needs replayable redo. While one is active use the
 // existing journaled primary batch path, preserving columnar leaves. A
 // statement larger than one batch retains the original COW publication.
-func writeColumnarRows(t *table, dst *durable.Table, keys [][]byte, batches []*columnbatch.Batch) error {
+func (t *table) writeColumnarRows(dst *durable.Table, keys [][]byte, batches []*columnbatch.Batch) error {
 	if dst == t.collection && t.columnarCursors.Load() != 0 && len(keys) <= dst.MaxBatchDocuments() {
 		buf := columnarJournalBuffers.Get().(*[512]byte)
 		doc := buf[:0]
@@ -1161,7 +1160,7 @@ func writeColumnarRows(t *table, dst *durable.Table, keys [][]byte, batches []*c
 }
 
 // Callers have selected existing, distinct keys under the SQL write gate.
-func deleteColumnarRows(t *table, keys [][]byte) (int, error) {
+func (t *table) deleteColumnarRows(keys [][]byte) (int, error) {
 	if t.columnarCursors.Load() != 0 && len(keys) <= t.collection.MaxBatchDocuments() {
 		err := t.collection.Update(func(w *durable.WriteBatch) error {
 			for _, k := range keys {
@@ -1191,7 +1190,7 @@ var errColumnarStageEncoding = errors.New("columnar row exceeds journal encoding
 // already present in the journal when a process stopped.
 func (d *database) stageColumnarInsertLocked(ctx context.Context, name string, t *table, keys [][]byte, batches []*columnbatch.Batch) error {
 	path := d.stagedCommitPath()
-	err := writeStage(d, path, 32<<10, func(w *stagedWriter) error {
+	err := d.writeStage(path, 32<<10, func(w *stagedWriter) error {
 		w.table(name, t.meta.Storage)
 		var doc []byte
 		var builder storeio.ColumnarPrimaryLeafBuilder

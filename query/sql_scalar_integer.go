@@ -95,7 +95,7 @@ func parseExactInt64(raw []byte) (int64, bool) {
 // int2/int4/int8 operator semantics: / truncates toward zero, % takes the
 // dividend's sign, a zero divisor is 22012, and a bounded result outside the
 // static result type is 22003.
-func evalIntegerBinary(node *statementScalarNode, left, right scalar) (int64, error) {
+func (node *statementScalarNode) evalIntegerBinary(left, right scalar) (int64, error) {
 	a, okA := scalarInt64(left)
 	b, okB := scalarInt64(right)
 	if !okA || !okB {
@@ -131,26 +131,26 @@ func evalIntegerBinary(node *statementScalarNode, left, right scalar) (int64, er
 	if !ok {
 		return 0, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
 	}
-	return checkIntegerRange(node, v)
+	return node.checkIntegerRange(v)
 }
 
 // evalIntegerNegate is unary minus/plus over a bounded integer type.
-func evalIntegerNegate(node *statementScalarNode, operand scalar) (int64, error) {
+func (node *statementScalarNode) evalIntegerNegate(operand scalar) (int64, error) {
 	a, ok := scalarInt64(operand)
 	if !ok {
 		return 0, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
 	}
 	if node.op == sqlast.ScalarPositive {
-		return checkIntegerRange(node, a)
+		return node.checkIntegerRange(a)
 	}
 	v, ok := checkedSubInt64(0, a)
 	if !ok {
 		return 0, &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
 	}
-	return checkIntegerRange(node, v)
+	return node.checkIntegerRange(v)
 }
 
-func checkIntegerRange(node *statementScalarNode, v int64) (int64, error) {
+func (node *statementScalarNode) checkIntegerRange(v int64) (int64, error) {
 	if !node.sqlType.IsInteger() {
 		return v, nil
 	}
@@ -205,7 +205,7 @@ func (r *statementScalar) castScalarInteger(
 			Pos: node.pos, Operation: "cast to " + target.String(), Left: valueTypeOfScalar(left.value), Right: TypeAny,
 		}
 	}
-	v, err := checkIntegerRange(node, v)
+	v, err := node.checkIntegerRange(v)
 	if err != nil {
 		return statementScalarValue{}, err
 	}
@@ -289,7 +289,7 @@ func (r *statementScalar) inferParameterOperand(param, other int32) {
 // coerceIntegerParameter binds a parameter value to the integer type
 // inferred for it: text goes through PostgreSQL's integer input, a number
 // must be a whole number, and a bounded type must hold it.
-func coerceIntegerParameter(node *statementScalarNode) error {
+func (node *statementScalarNode) coerceIntegerParameter() error {
 	value := node.bound
 	switch value.kind {
 	case kindString:
@@ -317,7 +317,7 @@ func coerceIntegerParameter(node *statementScalarNode) error {
 			}
 			return &ScalarIntegerRangeError{Pos: node.pos, Type: node.sqlType}
 		}
-		if _, err := checkIntegerRange(node, n); err != nil {
+		if _, err := node.checkIntegerRange(n); err != nil {
 			return err
 		}
 		node.bound = scalar{kind: kindNumber, isInt: true, ival: n}

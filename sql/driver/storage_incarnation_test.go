@@ -99,7 +99,7 @@ func TestTruncateStorageIncarnationPreservesIndexesAndSnapshot(t *testing.T) {
 	)
 
 	database.mu.RLock()
-	oldTable := database.tables["docs"]
+	oldTable := database.tables.get("docs")
 	oldPath := database.tablePath("docs")
 	oldStorage := oldTable.meta.Storage
 	oldSnapshot, err := oldTable.collection.Snapshot()
@@ -110,7 +110,7 @@ func TestTruncateStorageIncarnationPreservesIndexesAndSnapshot(t *testing.T) {
 
 	database.mu.Lock()
 	err = database.truncateTableStorageLockedContext(context.Background(), "docs")
-	newTable := database.tables["docs"]
+	newTable := database.tables.get("docs")
 	newPath := database.tablePath("docs")
 	retired := len(database.retired)
 	database.mu.Unlock()
@@ -170,7 +170,7 @@ func TestTruncateStorageIncarnationPreservesIndexesAndSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.close()
-	snapshot, err := reopened.tables["docs"].collection.Snapshot()
+	snapshot, err := reopened.tables.get("docs").collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestDropIndexKeepsStorageAndReopens(t *testing.T) {
 		`CREATE INDEX by_zone ON docs (zone)`,
 	)
 	database.mu.RLock()
-	oldTable := database.tables["docs"]
+	oldTable := database.tables.get("docs")
 	oldPath := database.tablePath("docs")
 	oldSnapshot, err := oldTable.collection.Snapshot()
 	database.mu.RUnlock()
@@ -206,7 +206,7 @@ func TestDropIndexKeepsStorageAndReopens(t *testing.T) {
 	err = database.dropIndexStorageLockedContext(
 		context.Background(), "docs", "by_kind",
 	)
-	newTable := database.tables["docs"]
+	newTable := database.tables.get("docs")
 	newPath := database.tablePath("docs")
 	database.mu.Unlock()
 	if err != nil {
@@ -254,7 +254,7 @@ func TestDropIndexKeepsStorageAndReopens(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.close()
-	snapshot, err := reopened.tables["docs"].collection.Snapshot()
+	snapshot, err := reopened.tables.get("docs").collection.Snapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,10 +314,10 @@ func TestTableRebuildCommitsBoundedBatchNotPerRow(t *testing.T) {
 	_, err = database.materializeLocked("docs", seeds)
 	if err == nil {
 		err = database.replaceTableStorageLockedContext(
-			context.Background(), "docs", nil, database.tables["docs"].schema, true,
+			context.Background(), "docs", nil, database.tables.get("docs").schema, true,
 		)
 	}
-	rebuilt := database.tables["docs"].collection
+	rebuilt := database.tables.get("docs").collection
 	database.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -340,7 +340,7 @@ func TestReplacementCatalogFenceFailureKeepsPublishedIncarnation(t *testing.T) {
 	}
 	prepareIncarnationTable(t, database)
 	database.mu.RLock()
-	oldTable := database.tables["docs"]
+	oldTable := database.tables.get("docs")
 	oldStorage := oldTable.meta.Storage
 	oldSnapshot, err := oldTable.collection.Snapshot()
 	database.mu.RUnlock()
@@ -356,7 +356,7 @@ func TestReplacementCatalogFenceFailureKeepsPublishedIncarnation(t *testing.T) {
 	}
 	database.mu.Lock()
 	err = database.truncateTableStorageLockedContext(context.Background(), "docs")
-	newTable := database.tables["docs"]
+	newTable := database.tables.get("docs")
 	pending := database.catalogFencePending
 	database.mu.Unlock()
 	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, failure) {
@@ -388,7 +388,7 @@ func TestReplacementCatalogFenceFailureKeepsPublishedIncarnation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.close()
-	if reopened.tables["docs"].meta.Storage != newTable.meta.Storage {
+	if reopened.tables.get("docs").meta.Storage != newTable.meta.Storage {
 		t.Fatal("reopen did not retain the catalog-published incarnation")
 	}
 }
@@ -402,7 +402,7 @@ func TestReplacementFileFenceFailureLeavesOldCatalogAuthoritative(t *testing.T) 
 	defer database.close()
 	prepareIncarnationTable(t, database)
 	database.mu.RLock()
-	oldTable := database.tables["docs"]
+	oldTable := database.tables.get("docs")
 	oldStorage := oldTable.meta.Storage
 	database.mu.RUnlock()
 	failure := errors.New("injected replacement table fence failure")
@@ -414,7 +414,7 @@ func TestReplacementFileFenceFailureLeavesOldCatalogAuthoritative(t *testing.T) 
 	}
 	database.mu.Lock()
 	err = database.truncateTableStorageLockedContext(context.Background(), "docs")
-	current := database.tables["docs"]
+	current := database.tables.get("docs")
 	pending := database.tableDirFencePending
 	database.mu.Unlock()
 	if !errors.Is(err, durable.ErrCommitOutcomeUnknown) || !errors.Is(err, failure) {
@@ -458,7 +458,7 @@ func TestCatalogRejectsEmptyStorageIdentity(t *testing.T) {
 	if err := json.Unmarshal(raw, &catalog); err != nil {
 		t.Fatal(err)
 	}
-	catalog.Tables["docs"].Storage = ""
+	catalog.Tables.get("docs").Storage = ""
 	raw, err = json.MarshalIndent(catalog, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -544,7 +544,7 @@ func TestWriteTransactionConflictsWithStorageReplacement(t *testing.T) {
 		t.Fatalf("pre-replacement transaction commit = %v, want conflict", err)
 	}
 	database.mu.RLock()
-	current := database.tables["docs"]
+	current := database.tables.get("docs")
 	database.mu.RUnlock()
 	snapshot, err := current.collection.Snapshot()
 	if err != nil {
@@ -578,7 +578,7 @@ func TestStorageReplacementRejectsRetirementOverflow(t *testing.T) {
 	}
 	prepareIncarnationTable(t, database)
 	database.mu.Lock()
-	oldTable := database.tables["docs"]
+	oldTable := database.tables.get("docs")
 	for i := 0; i < maxRetiredTables; i++ {
 		database.retired = append(database.retired, retiredTable{
 			name: "leased", collection: new(durable.Table),
@@ -588,7 +588,7 @@ func TestStorageReplacementRejectsRetirementOverflow(t *testing.T) {
 		return storeio.ErrLeasesActive
 	}
 	err = database.truncateTableStorageLockedContext(context.Background(), "docs")
-	current := database.tables["docs"]
+	current := database.tables.get("docs")
 	database.retired = nil
 	database.closeTable = nil
 	database.mu.Unlock()
@@ -616,7 +616,7 @@ func TestOpenRejectsInvalidAndDuplicateStorageIdentities(t *testing.T) {
 				meta := boundedCatalogTableMeta(false)
 				meta.Storage = "not-hex"
 				return catalogFile{Version: catalogVersion,
-					Tables: map[string]*tableMeta{"docs": meta}}
+					Tables: testNameTable(map[string]*tableMeta{"docs": meta})}
 			},
 			want: "storage identity",
 		},
@@ -627,7 +627,7 @@ func TestOpenRejectsInvalidAndDuplicateStorageIdentities(t *testing.T) {
 				second := boundedCatalogTableMeta(false)
 				first.Storage, second.Storage = validIdentity, validIdentity
 				return catalogFile{Version: catalogVersion,
-					Tables: map[string]*tableMeta{"first": first, "second": second}}
+					Tables: testNameTable(map[string]*tableMeta{"first": first, "second": second})}
 			},
 			want: "share storage identity",
 		},

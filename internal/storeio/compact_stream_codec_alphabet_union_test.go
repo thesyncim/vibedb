@@ -257,8 +257,7 @@ func assertCompactEncodingEqual(t testing.TB, got, want compactStreamEncoding) {
 	}
 }
 
-func encodeCompactShapeBeforeAlphabetUnionReuse(
-	s *compactStreamScratch,
+func (s *compactStreamScratch) encodeShapeBeforeAlphabetUnionReuse(
 	values [][]byte,
 	ranks []uint16,
 	leafRows int,
@@ -358,7 +357,7 @@ func TestCompactStreamAlphabetUnionPreservesPlannerOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var optimized, reference compactStreamScratch
 			got := optimized.encodeShape(tc.values, nil, 0)
-			want := encodeCompactShapeBeforeAlphabetUnionReuse(&reference, tc.values, nil, 0, nil, nil)
+			want := reference.encodeShapeBeforeAlphabetUnionReuse(tc.values, nil, 0, nil, nil)
 			if tc.assertWinner && got.kind != tc.wantKind {
 				t.Fatalf("normal planner kind=%d want=%d", got.kind, tc.wantKind)
 			}
@@ -389,8 +388,8 @@ func TestCompactStreamAlphabetUnionPreservesPlannerOutput(t *testing.T) {
 	oldContext := &compactRankContext{shape: shape, shapeRows: shapeRows}
 	var optimized, reference compactStreamScratch
 	got := optimized.encodeShapeWithRankContext(rankedValues, nil, view.rows, newContext, &view)
-	want := encodeCompactShapeBeforeAlphabetUnionReuse(
-		&reference, rankedValues, nil, view.rows, oldContext, &view,
+	want := reference.encodeShapeBeforeAlphabetUnionReuse(
+		rankedValues, nil, view.rows, oldContext, &view,
 	)
 	if got.kind != compactStreamRankAffine {
 		t.Fatalf("rank-context fixture kind=%d want rank-affine", got.kind)
@@ -410,7 +409,7 @@ func TestCompactStreamAlphabetUnionScratchReuse(t *testing.T) {
 	for round := 0; round < 3; round++ {
 		for _, values := range cases {
 			gotEncoding := got.encode(values)
-			wantEncoding := encodeCompactShapeBeforeAlphabetUnionReuse(&want, values, nil, 0, nil, nil)
+			wantEncoding := want.encodeShapeBeforeAlphabetUnionReuse(values, nil, 0, nil, nil)
 			assertCompactEncodingEqual(t, gotEncoding, wantEncoding)
 		}
 	}

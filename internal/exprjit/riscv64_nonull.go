@@ -1,15 +1,10 @@
 package exprjit
 
-import (
-	"encoding/binary"
-	"fmt"
-)
-
 // EmitRISCV64NoNull compiles a verified Program assuming zero SQL NULLs across
 // all input columns using a 4x-unrolled main loop plus a 1x scalar tail loop.
 // Strictly uses caller-saved registers {T0..T6, A1..A7} with A0 immutable and
 // never touches callee-saved registers or Go's g register (X27).
-func EmitRISCV64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) EmitRISCV64NoNull() ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
@@ -21,17 +16,17 @@ func EmitRISCV64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			return nil, nil, ErrUnsupported
 		}
 	}
-	if w, raw, err := emitRISCV64NoNullMode(vp, len(vp.Program.Nodes) <= 16); err == nil {
+	if w, raw, err := vp.emitRISCV64NoNullMode(len(vp.Program.Nodes) <= 16); err == nil {
 		return w, raw, nil
 	} else if len(vp.Program.Nodes) <= 16 {
 		// Retry without 4x unroll if the B-type branch offset (±1023 insns) overflowed.
-		return emitRISCV64NoNullMode(vp, false)
+		return vp.emitRISCV64NoNullMode(false)
 	} else {
 		return nil, nil, err
 	}
 }
 
-func emitRISCV64NoNullMode(vp *VerifiedProgram, unroll bool) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) emitRISCV64NoNullMode(unroll bool) ([]uint32, []byte, error) {
 	p := &vp.Program
 	nodes := p.Nodes
 	var a rvAsm
@@ -417,12 +412,5 @@ func emitRISCV64NoNullMode(vp *VerifiedProgram, unroll bool) ([]uint32, []byte, 
 	if branchOverflow {
 		return nil, nil, ErrUnsupported
 	}
-	if err := VerifyRISCV64Code(a.w); err != nil {
-		return nil, nil, fmt.Errorf("%w (rv64-nonull, words=%d)", err, len(a.w))
-	}
-	raw := make([]byte, len(a.w)*4)
-	for i, w := range a.w {
-		binary.LittleEndian.PutUint32(raw[i*4:], w)
-	}
-	return a.w, raw, nil
+	return finalizeWords(a.w, VerifyRISCV64Code, "rv64-nonull")
 }

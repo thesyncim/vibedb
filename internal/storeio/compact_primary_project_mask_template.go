@@ -58,7 +58,7 @@ func (sc *MaskProjectScratch) resolveShapeTemplate(entry *compactPrimaryShapeVie
 	if idx < 0 {
 		idx = sc.cacheNext
 		sc.cacheNext = (sc.cacheNext + 1) % maxMaskCachedShapes
-		if !parseMaskTemplate(&sc.cache[idx], tpl) {
+		if !sc.cache[idx].parse(tpl) {
 			sc.cache[idx].valid = false
 			return -1
 		}
@@ -321,26 +321,10 @@ func resolveTemplateSubfield(static, ends []byte, m *maskProjectMember, subKey s
 	}
 }
 
-func compactStreamEncodedLen(src []byte) (int, bool) {
-	if len(src) < compactStreamHeader {
-		return 0, false
-	}
-	dictCount := int(binary.LittleEndian.Uint16(src[2:]))
-	dictBytes := int(binary.LittleEndian.Uint16(src[8:]))
-	dataBytes := int(binary.LittleEndian.Uint16(src[10:]))
-	total64 := uint64(compactStreamHeader) + uint64(2*dictCount) +
-		uint64(dictBytes) + uint64(dataBytes)
-	if total64 > uint64(len(src)) {
-		return 0, false
-	}
-	return int(total64), true
-}
-
-// parseMaskTemplate parses the top-level JSON object members of a compact
-// template purely from static + hole-end offsets without allocating a
-// vibejson.Index. Rejects escaped keys, duplicate keys, holes inside strings
-// or keys, or non-object roots.
-func parseMaskTemplate(dst *maskShapeTemplate, tpl *compactPrimaryTemplateView) bool {
+// parse reads top-level JSON members from static bytes and hole ends without
+// allocating an index. It rejects escaped or duplicate keys, holes inside
+// strings or keys, and non-object roots.
+func (dst *maskShapeTemplate) parse(tpl *compactPrimaryTemplateView) bool {
 	dst.valid = false
 	dst.projValid = false
 	if tpl.holes < 0 || len(tpl.static) == 0 || len(tpl.ends) < (tpl.holes+1)*4 {

@@ -92,7 +92,7 @@ func TestFileProjectionDeclinedReplacementPreservesFilterCharge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fileProjectionFilterBytesForRange(p, &span, true) >= oldBytes {
+	if p.fileProjectionFilterBytesForRange(&span, true) >= oldBytes {
 		t.Fatal("replacement must have a smaller filter charge")
 	}
 	s.p, s.ordered = p, true
@@ -162,7 +162,7 @@ func TestFileProjectionFilterEstimateCoversRetainedCapacity(t *testing.T) {
 			span := NewFileRangeSource(nil, nil, false)
 			span.BindPrimaryOrder("/id")
 			span.BindPrimaryPredicate("/id")
-			if estimate, actual := fileProjectionFilterBytesForRange(p, &span, true), ownedBytes(reflect.ValueOf(filter)); estimate < actual {
+			if estimate, actual := p.fileProjectionFilterBytesForRange(&span, true), ownedBytes(reflect.ValueOf(filter)); estimate < actual {
 				t.Fatalf("columns=%d path bytes=%d estimate=%d retained=%d", count, len(path), estimate, actual)
 			}
 		}

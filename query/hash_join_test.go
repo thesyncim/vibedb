@@ -69,7 +69,7 @@ func TestHashJoinMatchesWholeRelations(t *testing.T) {
 				if err != nil {
 					t.Fatal(text, err)
 				}
-				want, err := wholeRows(s, namedDocs(t, map[string][]string{"a": in.a, "b": in.b}))
+				want, err := s.wholeRows(namedDocs(t, map[string][]string{"a": in.a, "b": in.b}))
 				if err != nil {
 					t.Fatal(text, err)
 				}
@@ -141,7 +141,7 @@ func TestHashJoinKeyDomains(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, want := wholeRows(s, namedDocs(t, map[string][]string{"a": a, "b": b}))
+		_, want := s.wholeRows(namedDocs(t, map[string][]string{"a": a, "b": b}))
 		for _, memory := range []int64{0, 2 << 10} {
 			e := Exec{Options: ExecOptions{IntermediateBytes: memory}}
 			src := memoryPages{inputs: [][]string{a, b}}
@@ -193,7 +193,7 @@ func TestHashJoinSpillFailures(t *testing.T) {
 	}
 	src = memoryPages{inputs: [][]string{docs, docs}}
 	got, err := drainPages(t, s, &e, &src, nil)
-	want, wholeErr := wholeRows(s, namedDocs(t, map[string][]string{"a": docs, "b": docs}))
+	want, wholeErr := s.wholeRows(namedDocs(t, map[string][]string{"a": docs, "b": docs}))
 	if err != nil || wholeErr != nil || !maps.Equal(got, want) {
 		t.Fatal(len(got), len(want), err, wholeErr)
 	}

@@ -301,7 +301,7 @@ func (s *Snapshot) ExecuteLateMatAgg(
 		return DurableLateMatResult{Handled: false}, nil
 	}
 	if s.Len() >= LateMatParallelMinRows {
-		if w := resolveLateMatWorkers(s, 0); w > 1 {
+		if w := s.resolveLateMatWorkers(0); w > 1 {
 			return s.ExecuteLateMatAggWorkers(query, specs, acc, sc, w)
 		}
 	}
@@ -463,7 +463,7 @@ func (s *Snapshot) ExecuteLateMatGroupBy(
 		return nil, DurableLateMatResult{Handled: false}, nil
 	}
 	if s.Len() >= LateMatParallelMinRows {
-		if w := resolveLateMatWorkers(s, 0); w > 1 {
+		if w := s.resolveLateMatWorkers(0); w > 1 {
 			return s.ExecuteLateMatGroupByWorkers(query, group, specs, gs, w)
 		}
 	}

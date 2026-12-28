@@ -197,7 +197,7 @@ func (r *statementScalar) graphValue(name string, args []int32, arena *[]byte, i
 		if name == "graph_edges" {
 			width = 21
 		}
-		if err := reserveScalarArena(intermediate, charge, arena, width*int64(len(path))+1, "graph path"); err != nil {
+		if err := intermediate.reserveScalarArena(charge, arena, width*int64(len(path))+1, "graph path"); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)

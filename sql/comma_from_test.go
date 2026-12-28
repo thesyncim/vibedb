@@ -16,7 +16,7 @@ func TestCommaFromLowersExactlyToCrossJoin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := dumpStmt(comma), dumpStmt(explicit); got != want {
+	if got, want := comma.dump(), explicit.dump(); got != want {
 		t.Fatalf("comma FROM AST differs from explicit CROSS JOIN:\n got %s\nwant %s", got, want)
 	}
 	wantJoins := []JoinKind{JoinNone, JoinCross, JoinCross}
@@ -37,7 +37,7 @@ func TestCommaAfterJoinedTablePreservesPostgreSQLGrouping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := dumpStmt(comma), dumpStmt(explicit); got != want {
+	if got, want := comma.dump(), explicit.dump(); got != want {
 		t.Fatalf("joined-table comma AST differs from explicit tree:\n got %s\nwant %s", got, want)
 	}
 	wantJoins := []JoinKind{JoinNone, JoinInner, JoinCross}
@@ -61,7 +61,7 @@ func TestCommaLateralMatchesExplicitCrossJoinLateral(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := dumpStmt(comma), dumpStmt(explicit); got != want {
+	if got, want := comma.dump(), explicit.dump(); got != want {
 		t.Fatalf("comma LATERAL AST differs from explicit CROSS JOIN LATERAL:\n got %s\nwant %s", got, want)
 	}
 	ref := &comma.From[1]

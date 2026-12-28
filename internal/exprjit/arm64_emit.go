@@ -1,7 +1,6 @@
 package exprjit
 
 import (
-	"encoding/binary"
 	"fmt"
 	"math"
 )
@@ -102,14 +101,7 @@ func (a *a64Asm) finalize(verify func([]uint32) error, label string) ([]uint32, 
 	if a.err != nil {
 		return nil, nil, fmt.Errorf("%w (%s)", a.err, label)
 	}
-	if err := verify(a.words); err != nil {
-		return nil, nil, fmt.Errorf("%w (%s, words=%d)", err, label, len(a.words))
-	}
-	raw := make([]byte, len(a.words)*4)
-	for i, w := range a.words {
-		binary.LittleEndian.PutUint32(raw[i*4:], w)
-	}
-	return a.words, raw, nil
+	return finalizeWords(a.words, verify, label)
 }
 
 func (a *a64Asm) movZ(rd, imm16, hw uint32) {
@@ -363,7 +355,7 @@ func (a *a64Asm) setNull(nodeIdx int, src uint32) {
 
 // EmitARM64 compiles a statically verified Program into ARM64 machine code
 // words and verifies the emitted stream with VerifyARM64Code before returning.
-func EmitARM64(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) EmitARM64() ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}

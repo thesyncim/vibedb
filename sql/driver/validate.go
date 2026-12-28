@@ -203,7 +203,7 @@ func (c *conn) validateSurfaceContext(
 		}
 		return nil
 	}
-	if _, exists := c.db.tables[statement.Table()]; !exists {
+	if _, exists := c.db.tables.find(statement.Table()); !exists {
 		return fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
 	}
 	return nil
@@ -235,7 +235,7 @@ func (c *conn) mutationValidationTableLocked(name string) (*table, bool) {
 	if c == nil || c.db == nil {
 		return nil, false
 	}
-	relation, exists := c.db.tables[name]
+	relation, exists := c.db.tables.find(name)
 	return relation, exists
 }
 
@@ -354,7 +354,7 @@ func (c *conn) selectTableExists(name string) bool {
 		}
 	}
 	if c.db != nil {
-		if _, exists := c.db.tables[name]; exists {
+		if _, exists := c.db.tables.find(name); exists {
 			return true
 		}
 	}

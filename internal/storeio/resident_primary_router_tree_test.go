@@ -326,7 +326,7 @@ func TestResidentRouteSplitCopiesEditOnce(t *testing.T) {
 			want := append([]residentRouteEntry(nil), entries[:rank]...)
 			want = append(want, repl...)
 			want = append(want, entries[rank+1:]...)
-			tree := replaceResidentTreeRange(root, rank, 1, repl)
+			tree := root.replaceRange(rank, 1, repl)
 			clear(repl)
 			if tree.total != len(want) {
 				t.Fatalf("rank %d size %d: total %d", rank, size, tree.total)

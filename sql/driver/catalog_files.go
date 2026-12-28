@@ -27,8 +27,8 @@ func CatalogTableFiles(path string) (files map[string]string, found bool, err er
 		return nil, true, fmt.Errorf("vibedb: unsupported SQL catalog version %d", catalog.Version)
 	}
 	dir := path + ".tables"
-	files = make(map[string]string, len(catalog.Tables))
-	for name, meta := range catalog.Tables {
+	files = make(map[string]string, catalog.Tables.len())
+	for name, meta := range catalog.Tables.all {
 		if meta == nil || meta.Storage == "" {
 			return nil, true, fmt.Errorf("vibedb: SQL catalog %s: table %q has no storage identity", path, name)
 		}

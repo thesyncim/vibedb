@@ -5,11 +5,11 @@ import (
 	"math"
 )
 
-// VerifyCompiledAgainstOracle runs deterministic corner-case vectors through
+// VerifyAgainstOracle runs deterministic corner-case vectors through
 // cp and compares every output against EvalInterpreted. Any mismatch fails
 // closed so callers can fall back to the pure-Go interpreter instead of ever
 // publishing silently wrong native results.
-func VerifyCompiledAgainstOracle(cp *CompiledProgram, vp *VerifiedProgram) error {
+func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	if cp == nil || vp == nil {
 		return ErrInvalidIR
 	}

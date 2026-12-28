@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -48,14 +49,14 @@ type fkMutationPlan struct {
 	commitTables []*txTable
 	commitInline [8]*txTable
 	tables       []fkTablePlan
-	tableIdx     map[string]int // lazily created when len(tables) > fkTableIndexThreshold
+	tableIdx     *bytemap.Table[uint32] // lazily created when len(tables) > fkTableIndexThreshold
 	scratch      fkPlanScratch
 	insertTape   []vibejson.IndexEntry
 }
 
 func (p *fkMutationPlan) getTable(name string) (*table, error) {
 	if p.tx != nil {
-		if st, ok := p.tx.tables[name]; ok && st != nil {
+		if st, ok := p.tx.tables.find(name); ok && st != nil {
 			return st.incarnation, nil
 		}
 		layout, ok := p.tx.tableLayoutAtBegin(name)
@@ -65,7 +66,7 @@ func (p *fkMutationPlan) getTable(name string) (*table, error) {
 		if p.tx.isolation == IsolationReadCommitted {
 			// Read-only FK lookup (e.g. checkParents under db.mu.RLock):
 			// never mutate p.tx.tables or call conflicts.begin() without db.mu.Lock().
-			if cur := p.db.tables[name]; cur != nil && cur == layout.incarnation {
+			if cur := p.db.tables.get(name); cur != nil && cur == layout.incarnation {
 				return cur, nil
 			}
 			return nil, fmt.Errorf("%w: table %q was dropped or replaced during a READ COMMITTED transaction", ErrTransactionConflict, name)
@@ -73,7 +74,7 @@ func (p *fkMutationPlan) getTable(name string) (*table, error) {
 		if err := p.tx.materializeTable(context.Background(), name, layout, true); err != nil {
 			return nil, err
 		}
-		if st, ok := p.tx.tables[name]; ok && st != nil {
+		if st, ok := p.tx.tables.find(name); ok && st != nil {
 			if st.conflicts != nil {
 				st.conflictRevision = st.conflicts.begin()
 				st.statementRevision = st.conflictRevision
@@ -83,7 +84,7 @@ func (p *fkMutationPlan) getTable(name string) (*table, error) {
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
-	t, ok := p.db.tables[name]
+	t, ok := p.db.tables.find(name)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
@@ -104,7 +105,7 @@ func (p *fkMutationPlan) bindCommitTables(dirty []commitDirtyTable) {
 
 func (p *fkMutationPlan) txPending(tableName string) *txWriteSet {
 	if p.tx != nil {
-		if st := p.tx.tables[tableName]; st != nil {
+		if st := p.tx.tables.get(tableName); st != nil {
 			return &st.writes
 		}
 		return nil
@@ -154,7 +155,7 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 		}
 	}
 	if p.memory != nil {
-		doc := p.memory.tables[tableName].rows.get(key)
+		doc := p.memory.tables.get(tableName).rows.get(key)
 		return doc, doc != nil, nil
 	}
 	snap, err := p.getSnapshot(tableName)
@@ -165,7 +166,7 @@ func (p *fkMutationPlan) effectiveDoc(tableName, key string) ([]byte, bool, erro
 	if err != nil {
 		return nil, false, err
 	}
-	raw, found, err := snapshotAppendRawForTable(tbl, snap, nil, byteview.Bytes(key))
+	raw, found, err := tbl.snapshotAppendRaw(snap, nil, byteview.Bytes(key))
 	if err != nil || !found {
 		return nil, false, err
 	}
@@ -208,7 +209,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 	if err != nil {
 		return false, err
 	}
-	isPK, indexName, perm, ok := matchUniqueBacking(parentTable.meta, refCols)
+	isPK, indexName, perm, ok := parentTable.meta.matchUniqueBacking(refCols)
 	if !ok {
 		return false, fmt.Errorf("%w: referenced table %q has no matching unique constraint", ErrForeignKeyViolation, parentName)
 	}
@@ -220,7 +221,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 		}
 		keyStr := byteview.String(keyBytes)
 		if p.tx != nil && p.tx.isolation == IsolationSerializable {
-			if st := p.tx.tables[parentName]; st != nil {
+			if st := p.tx.tables.get(parentName); st != nil {
 				p.tx.trackSerializablePointRead(st, keyStr)
 			}
 		}
@@ -235,18 +236,18 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 			}
 		}
 		if p.memory != nil {
-			return p.memory.tables[parentName].rows.contains(keyStr), nil
+			return p.memory.tables.get(parentName).rows.contains(keyStr), nil
 		}
 		snap, err := p.getSnapshot(parentName)
 		if err != nil || snap == nil {
 			return false, err
 		}
-		return snapshotContainsKeyForTable(parentTable, snap, keyBytes)
+		return parentTable.snapshotContainsKey(snap, keyBytes)
 	}
 
 	// UNIQUE index backing.
 	if p.tx != nil && p.tx.isolation == IsolationSerializable {
-		if st := p.tx.tables[parentName]; st != nil {
+		if st := p.tx.tables.get(parentName); st != nil {
 			st.serialReadCoarse = true
 		}
 	}
@@ -307,7 +308,7 @@ func (p *fkMutationPlan) parentTupleExists(parentName string, refCols []string, 
 		}
 	}
 	if p.memory != nil {
-		parent := p.memory.tables[parentName]
+		parent := p.memory.tables.get(parentName)
 		for k, doc := range parent.rows.all {
 			if p.isKeyShadowed(parentName, k) {
 				continue
@@ -398,7 +399,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 		return nil, nil
 	}
 
-	isPK, indexName, perm, hasIdx := findChildLookupIndex(childTable.meta, fk.Columns)
+	isPK, indexName, perm, hasIdx := childTable.meta.findChildLookupIndex(fk.Columns)
 	if hasIdx && isPK {
 		var pkBuf [128]byte
 		pkBytes, ok := appendOrderedTupleFromRaw(pkBuf[:0], parentRawVals, perm)
@@ -407,7 +408,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 		}
 		pkStr := byteview.String(pkBytes)
 		if p.tx != nil && p.tx.isolation == IsolationSerializable {
-			if st := p.tx.tables[childName]; st != nil {
+			if st := p.tx.tables.get(childName); st != nil {
 				p.tx.trackSerializablePointRead(st, pkStr)
 			}
 		}
@@ -423,7 +424,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 		return p.scratch.children[start:len(p.scratch.children):len(p.scratch.children)], nil
 	}
 	if p.tx != nil && p.tx.isolation == IsolationSerializable {
-		if st := p.tx.tables[childName]; st != nil {
+		if st := p.tx.tables.get(childName); st != nil {
 			st.serialReadCoarse = true
 		}
 	}
@@ -508,7 +509,7 @@ func (p *fkMutationPlan) scanReferencingChildren(
 					return nil, err
 				}
 			}
-		} else if err := rangeTableSnapshotRaw(childTable, snap, 0, visitRow); err != nil {
+		} else if err := childTable.rangeSnapshotRaw(snap, 0, visitRow); err != nil {
 			return nil, err
 		}
 	}
@@ -624,12 +625,12 @@ func (p *fkMutationPlan) validateAllFinalUniqueConstraints(ctx context.Context) 
 		if err != nil {
 			return err
 		}
-		if !tableHasUniqueIndexes(t) {
+		if !t.hasUniqueIndexes() {
 			continue
 		}
 		tp := &p.tables[ti]
 		if p.tx != nil {
-			st := p.tx.tables[tableName]
+			st := p.tx.tables.get(tableName)
 			staged := stagedBuf[:0]
 			if len(tp.edits) > len(stagedBuf) {
 				staged = make([]stagedTxMutation, 0, len(tp.edits))
@@ -683,7 +684,7 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 	// db.mu.Lock() before validation or staging (callers hold db.mu.RLock()).
 	needsMat := false
 	for ti := range p.tables {
-		if len(p.tables[ti].edits) > 0 && p.tx.tables[p.tables[ti].name] == nil {
+		if len(p.tables[ti].edits) > 0 && p.tx.tables.get(p.tables[ti].name) == nil {
 			needsMat = true
 			break
 		}
@@ -698,7 +699,7 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 				continue
 			}
 			name := p.tables[ti].name
-			if p.tx.tables[name] != nil {
+			if p.tx.tables.get(name) != nil {
 				continue
 			}
 			layout, ok := p.tx.tableLayoutAtBegin(name)
@@ -710,7 +711,7 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 				matErr = err
 				break
 			}
-			if st := p.tx.tables[name]; st != nil {
+			if st := p.tx.tables.get(name); st != nil {
 				if st.conflicts != nil {
 					st.conflictRevision = st.conflicts.begin()
 					st.statementRevision = st.conflictRevision
@@ -747,7 +748,7 @@ func (p *fkMutationPlan) applyToTx(ctx context.Context) error {
 		if _, err := p.getTable(name); err != nil {
 			return err
 		}
-		st := p.tx.tables[name]
+		st := p.tx.tables.get(name)
 		tp := &p.tables[ti]
 		start := len(stagedAll)
 		for ei := range tp.edits {

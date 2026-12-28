@@ -289,7 +289,7 @@ func (s *Segment) shapeTapeCompact(index vibejson.Index) (vibejson.Index, ShapeT
 		return index, ShapeTapeRef{}
 	}
 	// Raw scratch Segments carry no cache until their first conforming
-	// document; table chunks arrive with one from initChunkSegment.
+	// document; table chunks arrive with one from initForChunk.
 	shape, ok := s.ensureShapeCache().Resolve(nodeFromEntries(index.Src, entries))
 	if !ok {
 		// Non-flat, too wide, or a layout the sighting gate has not yet

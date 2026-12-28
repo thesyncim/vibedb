@@ -16,7 +16,7 @@ func TestAlterTableAddColumnProtocol(t *testing.T) {
 		t.Fatalf("simple ALTER TABLE tag = %q, want ALTER TABLE", got)
 	}
 
-	extended := extendedSQL(c,
+	extended := c.extendedSQL(
 		`ALTER TABLE alter_wire_docs ADD COLUMN score INTEGER`, nil,
 	)
 	requireWireOK(t, extended)

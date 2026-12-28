@@ -106,7 +106,7 @@ func TestFrontendContinuationProbeScopeIsGroupBound(t *testing.T) {
 
 func mustReplicatedRequestFrameBytes(t *testing.T, request *ReplicatedRequest) int {
 	t.Helper()
-	bytes, err := ReplicatedRequestFrameBytes(request)
+	bytes, err := request.FrameBytes()
 	if err != nil {
 		t.Fatal(err)
 	}

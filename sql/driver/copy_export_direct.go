@@ -138,7 +138,7 @@ func (sc *copyExportScratch) ensureCols(n int) {
 	}
 }
 
-func releaseCopyExportScratch(sc *copyExportScratch) {
+func (sc *copyExportScratch) release() {
 	if sc == nil {
 		return
 	}
@@ -155,7 +155,7 @@ func appendInt64Fast(dst []byte, v int64) []byte {
 	return fastconv.AppendInt64(dst, v)
 }
 
-func resolveCopyExportColKind(f *schemaFieldMeta) (copyExportColKind, bool) {
+func (f *schemaFieldMeta) resolveCopyExportColKind() (copyExportColKind, bool) {
 	rawSQL := strings.ToUpper(strings.TrimSpace(f.SQLType))
 	switch rawSQL {
 	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
@@ -224,7 +224,7 @@ func appendLowerASCII(dst []byte, s string) []byte {
 	return dst
 }
 
-func resolveCopyExportCols(meta *tableMeta, requested []string) ([]copyExportCol, []string, bool) {
+func (meta *tableMeta) resolveCopyExportCols(requested []string) ([]copyExportCol, []string, bool) {
 	if meta == nil || meta.Schema == nil || len(meta.Schema.Fields) == 0 {
 		return nil, nil, false
 	}
@@ -295,7 +295,7 @@ func resolveCopyExportCols(meta *tableMeta, requested []string) ([]copyExportCol
 	paths := make([]string, len(idxs))
 	for i, idx := range idxs {
 		f := &meta.Schema.Fields[idx]
-		kind, ok := resolveCopyExportColKind(f)
+		kind, ok := f.resolveCopyExportColKind()
 		if !ok {
 			return nil, nil, false
 		}
@@ -331,10 +331,10 @@ func (s *Session) ExportCopyDirect(
 	tableKey := strings.ToLower(opts.Table)
 	// Temp tables (or :memory: DBs) take the direct memoryColumns fast path when eligible.
 	if c.temps != nil {
-		if tt := c.temps.tables[tableKey]; tt != nil {
+		if tt := c.temps.tables.get(tableKey); tt != nil {
 			return exportMemoryCopyDirect(ctx, tt, opts, begin, flushFrame)
 		}
-		if c.temps.views != nil && c.temps.views[tableKey] != nil {
+		if c.temps.views != nil && c.temps.views.get(tableKey) != nil {
 			return 0, false, nil
 		}
 	}
@@ -350,18 +350,18 @@ func (s *Session) ExportCopyDirect(
 		d.mu.RUnlock()
 		return 0, true, ErrDatabaseClosed
 	}
-	if d.catalog.Views != nil && d.catalog.Views[tableKey] != nil {
+	if d.catalog.Views != nil && d.catalog.Views.get(tableKey) != nil {
 		d.mu.RUnlock()
 		return 0, false, nil
 	}
-	t := d.tables[tableKey]
+	t := d.tables.get(tableKey)
 	if t == nil || t.collection == nil || t.meta == nil || t.isColumnar() ||
 		t.meta.MaterializedView != nil ||
-		len(t.meta.Triggers) != 0 || hasGeneratedColumns(t.meta) {
+		len(t.meta.Triggers) != 0 || t.meta.hasGeneratedColumns() {
 		d.mu.RUnlock()
 		return 0, false, nil
 	}
-	cols, paths, ok := resolveCopyExportCols(t.meta, opts.Columns)
+	cols, paths, ok := t.meta.resolveCopyExportCols(opts.Columns)
 	if !ok {
 		d.mu.RUnlock()
 		return 0, false, nil
@@ -384,7 +384,7 @@ func (s *Session) ExportCopyDirect(
 
 	sc := copyExportScratchPool.Get().(*copyExportScratch)
 	sc.ensureCols(len(cols))
-	defer releaseCopyExportScratch(sc)
+	defer sc.release()
 
 	exp := copyDirectEmitter{
 		cols:       cols,
@@ -430,11 +430,11 @@ func exportMemoryCopyDirect(
 	flushFrame func(frame []byte) error,
 ) (int64, bool, error) {
 	if tt == nil || tt.materialization != nil || tt.meta == nil ||
-		len(tt.meta.Triggers) != 0 || hasGeneratedColumns(tt.meta) ||
+		len(tt.meta.Triggers) != 0 || tt.meta.hasGeneratedColumns() ||
 		tt.rows.columns == nil {
 		return 0, false, nil
 	}
-	cols, _, ok := resolveCopyExportCols(tt.meta, opts.Columns)
+	cols, _, ok := tt.meta.resolveCopyExportCols(opts.Columns)
 	if !ok {
 		return 0, false, nil
 	}
@@ -456,7 +456,7 @@ func exportMemoryCopyDirect(
 
 	sc := copyExportScratchPool.Get().(*copyExportScratch)
 	sc.ensureCols(len(cols))
-	defer releaseCopyExportScratch(sc)
+	defer sc.release()
 
 	exp := copyDirectEmitter{
 		cols:       cols,

@@ -48,7 +48,7 @@ func (c *conn) prepareViewDDL(
 		}
 		if tree.CreateView.Materialized {
 			if tree.CreateView.IfNotExists {
-				if t, exists := catalogTables[tree.CreateView.Name]; exists && t.meta.isMaterializedView() {
+				if t, exists := catalogTables.find(tree.CreateView.Name); exists && t.meta.isMaterializedView() {
 					c.db.mu.RUnlock()
 					return prepared, nil
 				}
@@ -69,7 +69,7 @@ func (c *conn) prepareViewDDL(
 			return prepared, nil
 		}
 		if tree.CreateView.OrReplace {
-			if t, exists := catalogTables[tree.CreateView.Name]; exists {
+			if t, exists := catalogTables.find(tree.CreateView.Name); exists {
 				c.db.mu.RUnlock()
 				return nil, wrongCreateOrReplaceViewObjectType(
 					tree.CreateView.Name, tree.CreateView.Pos, t,
@@ -79,7 +79,7 @@ func (c *conn) prepareViewDDL(
 			if c.tx != nil && c.tx.ddl != nil {
 				effGraphs = c.tx.effectivePropertyGraphsLocked()
 			}
-			if _, isGraph := effGraphs[tree.CreateView.Name]; isGraph {
+			if _, isGraph := effGraphs.find(tree.CreateView.Name); isGraph {
 				c.db.mu.RUnlock()
 				return nil, wrongPropertyGraphObjectType("CREATE OR REPLACE VIEW", tree.CreateView.Name, tree.CreateView.Pos)
 			}
@@ -111,13 +111,13 @@ func (c *conn) prepareViewDDL(
 			catalogTables = c.tx.effectiveTablesLocked()
 			catalogViews = c.tx.views
 		}
-		_, viewExists := catalogViews[tree.DropView.Name]
-		tbl, tableExists := catalogTables[tree.DropView.Name]
+		_, viewExists := catalogViews.find(tree.DropView.Name)
+		tbl, tableExists := catalogTables.find(tree.DropView.Name)
 		effGraphs := c.db.catalog.PropertyGraphs
 		if c.tx != nil && c.tx.ddl != nil {
 			effGraphs = c.tx.effectivePropertyGraphsLocked()
 		}
-		_, graphExists := effGraphs[tree.DropView.Name]
+		_, graphExists := effGraphs.find(tree.DropView.Name)
 		c.db.mu.RUnlock()
 		if tree.DropView.Materialized {
 			if graphExists {
@@ -163,8 +163,8 @@ func (c *conn) prepareViewDDL(
 			catalogTables = c.tx.effectiveTablesLocked()
 			catalogViews = c.tx.views
 		}
-		_, viewExists := catalogViews[tree.RefreshMaterializedView.Name]
-		tbl, tableExists := catalogTables[tree.RefreshMaterializedView.Name]
+		_, viewExists := catalogViews.find(tree.RefreshMaterializedView.Name)
+		tbl, tableExists := catalogTables.find(tree.RefreshMaterializedView.Name)
 		c.db.mu.RUnlock()
 		if viewExists {
 			return nil, wrongRefreshMaterializedViewObjectType(
@@ -188,11 +188,11 @@ func (c *conn) prepareViewDDL(
 			if err := rlockContext(ctx, &c.db.mu); err != nil {
 				return nil, err
 			}
-			_, viewExists := c.db.catalog.Views[tree.AnalyzeStmt.Table]
-			tbl, tableExists := c.db.tables[tree.AnalyzeStmt.Table]
+			_, viewExists := c.db.catalog.Views.find(tree.AnalyzeStmt.Table)
+			tbl, tableExists := c.db.tables.find(tree.AnalyzeStmt.Table)
 			var metaCopy *tableMeta
 			if tableExists && tbl != nil {
-				metaCopy = cloneTableMeta(tbl.meta)
+				metaCopy = tbl.meta.clone()
 			}
 			c.db.mu.RUnlock()
 			if viewExists {
@@ -276,12 +276,12 @@ func (d *database) createViewLocked(
 		return nil, fmt.Errorf("vibedb: CREATE VIEW: %w", err)
 	}
 	if definition.OrReplace {
-		if t, exists := d.tables[name]; exists {
+		if t, exists := d.tables.find(name); exists {
 			return nil, wrongCreateOrReplaceViewObjectType(name, definition.Pos, t)
 		}
-		oldMeta, replacing := d.catalog.Views[name]
+		oldMeta, replacing := d.catalog.Views.find(name)
 		if !replacing {
-			if err := checkCatalogViewCount(len(d.catalog.Views) + 1); err != nil {
+			if err := checkCatalogViewCount(d.catalog.Views.len() + 1); err != nil {
 				return nil, fmt.Errorf("vibedb: CREATE OR REPLACE VIEW %q: %w", name, err)
 			}
 		}
@@ -293,7 +293,7 @@ func (d *database) createViewLocked(
 		if err != nil {
 			return nil, err
 		}
-		var updatedDependents []namedViewMeta
+		var updatedDependents []namedMetaEntry[*viewMeta]
 		if replacing {
 			updatedDependents, err = d.revalidateDependentViewsLocked(ctx, cancel, name, meta)
 			if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
@@ -304,27 +304,27 @@ func (d *database) createViewLocked(
 			return nil, err
 		}
 		previousPending := d.catalogWritePending
-		var savedStack [8]namedViewMeta
+		var savedStack [8]namedMetaEntry[*viewMeta]
 		saved := savedStack[:0]
 		if 1+len(updatedDependents) > len(savedStack) {
-			saved = make([]namedViewMeta, 0, 1+len(updatedDependents))
+			saved = make([]namedMetaEntry[*viewMeta], 0, 1+len(updatedDependents))
 		}
-		if oldMeta, existed := d.catalog.Views[name]; existed {
-			saved = append(saved, namedViewMeta{name: name, meta: oldMeta})
+		if oldMeta, existed := d.catalog.Views.find(name); existed {
+			saved = append(saved, namedMetaEntry[*viewMeta]{name: name, val: oldMeta})
 		}
-		d.catalog.Views[name] = meta
+		d.catalog.Views.set(name, meta)
 		for _, dep := range updatedDependents {
-			saved = append(saved, namedViewMeta{name: dep.name, meta: d.catalog.Views[dep.name]})
-			d.catalog.Views[dep.name] = dep.meta
+			saved = append(saved, namedMetaEntry[*viewMeta]{name: dep.name, val: d.catalog.Views.get(dep.name)})
+			d.catalog.Views.set(dep.name, dep.val)
 		}
 		published, err := d.persistCatalogLocked()
 		if err != nil {
 			if !published {
 				if !replacing {
-					delete(d.catalog.Views, name)
+					d.catalog.Views.remove(name)
 				}
 				for _, sv := range saved {
-					d.catalog.Views[sv.name] = sv.meta
+					d.catalog.Views.set(sv.name, sv.val)
 				}
 				d.catalogWritePending = previousPending
 			} else {
@@ -335,19 +335,19 @@ func (d *database) createViewLocked(
 		d.advanceLayoutEpochLocked()
 		return result{}, nil
 	}
-	if _, exists := d.tables[name]; exists {
+	if _, exists := d.tables.find(name); exists {
 		return nil, fmt.Errorf("%w: relation %q is a table", ErrViewExists, name)
 	}
-	if _, exists := d.catalog.PropertyGraphs[name]; exists {
+	if _, exists := d.catalog.PropertyGraphs.find(name); exists {
 		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
 	}
-	if _, exists := d.catalog.Views[name]; exists {
+	if _, exists := d.catalog.Views.find(name); exists {
 		if definition.IfNotExists {
 			return result{}, nil
 		}
 		return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
 	}
-	if err := checkCatalogViewCount(len(d.catalog.Views) + 1); err != nil {
+	if err := checkCatalogViewCount(d.catalog.Views.len() + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW %q: %w", name, err)
 	}
 	meta, err := buildViewMeta(
@@ -362,11 +362,11 @@ func (d *database) createViewLocked(
 		return nil, err
 	}
 	previousPending := d.catalogWritePending
-	d.catalog.Views[name] = meta
+	d.catalog.Views.set(name, meta)
 	published, err := d.persistCatalogLocked()
 	if err != nil {
 		if !published {
-			delete(d.catalog.Views, name)
+			d.catalog.Views.remove(name)
 			d.catalogWritePending = previousPending
 		} else {
 			d.advanceLayoutEpochLocked()
@@ -375,11 +375,6 @@ func (d *database) createViewLocked(
 	}
 	d.advanceLayoutEpochLocked()
 	return result{}, nil
-}
-
-type namedViewMeta struct {
-	name string
-	meta *viewMeta
 }
 
 type viewDepSortNode struct {
@@ -397,12 +392,12 @@ func (d *database) revalidateDependentViewsLocked(
 	cancel *query.CancelFlag,
 	replacedName string,
 	candidateMeta *viewMeta,
-) ([]namedViewMeta, error) {
+) ([]namedMetaEntry[*viewMeta], error) {
 	// Collect transitive dependents via fixed-point expansion.
 	// First pass finds direct dependents without allocating anything when none exist.
 	var affIdx bytemap.Table[uint32]
 	var nodes []viewDepSortNode
-	for candidate, meta := range d.catalog.Views {
+	for candidate, meta := range d.catalog.Views.all {
 		if candidate == replacedName || meta == nil {
 			continue
 		}
@@ -416,7 +411,7 @@ func (d *database) revalidateDependentViewsLocked(
 	}
 	for {
 		added := false
-		for candidate, meta := range d.catalog.Views {
+		for candidate, meta := range d.catalog.Views.all {
 			if candidate == replacedName || meta == nil || affIdx.HasString(candidate) {
 				continue
 			}
@@ -438,7 +433,7 @@ func (d *database) revalidateDependentViewsLocked(
 	// deterministic lexicographical tie-breaking.
 	nAffected := len(nodes)
 	for i := range nodes {
-		meta := d.catalog.Views[nodes[i].name]
+		meta := d.catalog.Views.get(nodes[i].name)
 		if meta == nil {
 			continue
 		}
@@ -495,15 +490,16 @@ func (d *database) revalidateDependentViewsLocked(
 // validate in name order so the first reported invalid view stays stable.
 func rebuildDependentViews[T *table | *tempTable](
 	ctx context.Context, cancel *query.CancelFlag, replacedName string, candidateMeta *viewMeta,
-	views map[string]*viewMeta, tables map[string]T, order []string,
-) ([]namedViewMeta, error) {
+	views *nameTable[*viewMeta], tables *nameTable[T], order []string,
+) ([]namedMetaEntry[*viewMeta], error) {
 	if len(order) == 0 {
 		return nil, nil
 	}
-	candidate := &viewOverlayResolver{base: views, overlay: make([]namedViewMeta, 0, len(order)+1)}
+	candidate := &viewOverlayResolver{base: views}
+	candidate.entries = make([]namedMetaEntry[*viewMeta], 0, len(order)+1)
 	candidate.set(replacedName, candidateMeta)
 	for _, name := range order {
-		old := views[name]
+		old := views.get(name)
 		rebuilt, err := buildViewMetaWithResolver(
 			ctx, cancel, name, old.Query, old.Columns,
 			candidate, candidate.lookup, tables, 0,
@@ -517,7 +513,7 @@ func rebuildDependentViews[T *table | *tempTable](
 		candidate.set(name, rebuilt)
 	}
 	// The caller already has the replacement in slot zero.
-	return candidate.overlay[1:], nil
+	return candidate.entries[1:], nil
 }
 
 func (d *database) dropViewLocked(
@@ -527,12 +523,12 @@ func (d *database) dropViewLocked(
 	if drop == nil {
 		return nil, fmt.Errorf("vibedb: missing DROP VIEW descriptor")
 	}
-	meta, exists := d.catalog.Views[drop.Name]
+	meta, exists := d.catalog.Views.find(drop.Name)
 	if !exists {
-		if _, isGraph := d.catalog.PropertyGraphs[drop.Name]; isGraph {
+		if _, isGraph := d.catalog.PropertyGraphs.find(drop.Name); isGraph {
 			return nil, wrongDropViewPropertyGraphObjectType(drop.Name, drop.Pos)
 		}
-		if tbl, tableExists := d.tables[drop.Name]; tableExists {
+		if tbl, tableExists := d.tables.find(drop.Name); tableExists {
 			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl)
 		}
 		if drop.IfExists {
@@ -552,14 +548,14 @@ func (d *database) dropViewLocked(
 	previousPending := d.catalogWritePending
 	savedGrants := cloneCatalogGrants(d.catalog.Grants)
 	grantsChanged := d.removeObjectGrantsLocked(drop.Name)
-	delete(d.catalog.Views, drop.Name)
+	d.catalog.Views.remove(drop.Name)
 	published, err := d.persistCatalogLocked()
 	if err != nil {
 		if !published {
 			if grantsChanged {
 				d.catalog.Grants = savedGrants
 			}
-			d.catalog.Views[drop.Name] = meta
+			d.catalog.Views.set(drop.Name, meta)
 			d.catalogWritePending = previousPending
 		} else {
 			if grantsChanged {
@@ -604,8 +600,8 @@ func validateReplaceViewColumns(viewName string, oldOutputs, newOutputs []string
 
 // appendDependentViews appends all ordinary views that transitively depend on
 // root to dst in sorted order and returns the extended slice.
-func appendDependentViews(dst []string, views map[string]*viewMeta, root string, rootIsView bool) []string {
-	if len(views) == 0 {
+func appendDependentViews(dst []string, views *nameTable[*viewMeta], root string, rootIsView bool) []string {
+	if views.len() == 0 {
 		return dst
 	}
 	start := len(dst)
@@ -621,7 +617,7 @@ func appendDependentViews(dst []string, views map[string]*viewMeta, root string,
 	// already found. A single pass can pick up an entire level of siblings.
 	for {
 		before := len(dst)
-		for candidate, meta := range views {
+		for candidate, meta := range views.all {
 			if candidate == root || meta == nil {
 				continue
 			}
@@ -646,7 +642,7 @@ func appendDependentViews(dst []string, views map[string]*viewMeta, root string,
 				}
 			}
 		}
-		if before == len(dst) || len(dst)-start == len(views) {
+		if before == len(dst) || len(dst)-start == views.len() {
 			break
 		}
 	}
@@ -655,13 +651,13 @@ func appendDependentViews(dst []string, views map[string]*viewMeta, root string,
 }
 
 // dependentViews returns all ordinary views that transitively depend on root.
-func dependentViews(views map[string]*viewMeta, root string, rootIsView bool) []string {
+func dependentViews(views *nameTable[*viewMeta], root string, rootIsView bool) []string {
 	return appendDependentViews(nil, views, root, rootIsView)
 }
 
-func firstDependentView(views map[string]*viewMeta, name string, isView bool) string {
+func firstDependentView(views *nameTable[*viewMeta], name string, isView bool) string {
 	var best string
-	for candidate, meta := range views {
+	for candidate, meta := range views.all {
 		if candidate == name || meta == nil {
 			continue
 		}

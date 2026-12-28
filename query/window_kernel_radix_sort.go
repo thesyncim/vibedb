@@ -2,9 +2,9 @@ package query
 
 import "math"
 
-// windowPlanEligibleForRadix reports whether plan has a supported single
+// eligibleForRadix reports whether plan has a supported single
 // partition and/or single order key shape for the LSD radix sort fast path.
-func windowPlanEligibleForRadix(plan *windowPlan) bool {
+func (plan *windowPlan) eligibleForRadix() bool {
 	if len(plan.partition) > 1 || len(plan.order) > 1 {
 		return false
 	}
@@ -32,7 +32,7 @@ func (e *windowExecutor) tryRadixSortRows(
 	plan *windowPlan,
 	cancel *CancelFlag,
 ) (bool, error) {
-	if !windowPlanEligibleForRadix(plan) {
+	if !plan.eligibleForRadix() {
 		return false, nil
 	}
 	rows := len(e.order)
@@ -93,7 +93,7 @@ func (e *windowExecutor) tryRadixSortRows(
 
 	// Fast O(N) ordered check over extracted integer keys.
 	if radixAlreadyOrdered(rows, hasPart, partKeys, partNull, partHasN, hasOrd, ordKeys, ordNull, ordHasN, ordNullsF) {
-		return true, cancellationError(cancel)
+		return true, cancel.err()
 	}
 
 	src, dst := e.order, e.sortScratch
@@ -118,7 +118,7 @@ func (e *windowExecutor) tryRadixSortRows(
 	if !inOrder {
 		copy(e.order, src)
 	}
-	return true, cancellationError(cancel)
+	return true, cancel.err()
 }
 
 func extractRadixColumnKeys(
@@ -144,7 +144,7 @@ func extractRadixColumnKeys(
 	resumeRow := 0
 
 	for row := range rows {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return false, false, 0, err
 		}
 		vc := cells[row]
@@ -203,7 +203,7 @@ func extractRadixColumnKeys(
 	}
 
 	for row := resumeRow; row < rows; row++ {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return false, false, 0, err
 		}
 		vc := cells[row]

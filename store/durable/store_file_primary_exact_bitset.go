@@ -37,7 +37,7 @@ func acquireExactRangeBitset() (*ExactPrefixBitsetScratch, int) {
 	return &ExactPrefixBitsetScratch{}, -1
 }
 
-func releaseExactRangeBitset(bs *ExactPrefixBitsetScratch, slot int) {
+func (bs *ExactPrefixBitsetScratch) releaseRangeBitset(slot int) {
 	if bs == nil {
 		return
 	}
@@ -302,8 +302,8 @@ func (s *Snapshot) AppendIndexPrefixCandidateMasksUnboundedInto(
 				if len(upper) != 0 && bytes.Compare(key, upper) >= 0 {
 					break
 				}
-				if primaryExactResidentHasTerm(resident, s.collection.storeID, key) ||
-					!primaryExactEntryVisible(epoch, entry, s.state.root.Generation) {
+				if resident.hasTerm(s.collection.storeID, key) ||
+					!epoch.entryVisible(entry, s.state.root.Generation) {
 					continue
 				}
 				bounded, err := addKey(key)

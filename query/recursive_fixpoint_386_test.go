@@ -9,8 +9,8 @@ import (
 )
 
 func TestRecursiveFixpoint386SizingRejectsIntOverflow(t *testing.T) {
-	if _, ok := checkedRecursiveAdd(math.MaxInt, 1); ok {
-		t.Fatal("checkedRecursiveAdd accepted a 32-bit integer overflow")
+	if _, ok := checkedSizeAdd(math.MaxInt, 1); ok {
+		t.Fatal("checkedSizeAdd accepted a 32-bit integer overflow")
 	}
 	if _, err := recursiveIdentityTableCapacity(math.MaxInt); !errors.Is(err, ErrRecursiveSize) {
 		t.Fatalf("identity capacity error = %v, want recursive size error", err)

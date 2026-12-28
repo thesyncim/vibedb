@@ -4,9 +4,9 @@ package driver
 
 import "fmt"
 
-// migrateCatalogFormatOnOpen validates c.FormatVersion for standalone norepl
+// migrateFormatOnOpen validates c.FormatVersion for standalone norepl
 // builds without linking internal/clusterversion or internal/buildgate.
-func migrateCatalogFormatOnOpen(c *catalogFile) (int, error) {
+func (c *catalogFile) migrateFormatOnOpen() (int, error) {
 	if c == nil {
 		return 0, fmt.Errorf("vibedb: nil catalog")
 	}

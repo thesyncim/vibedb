@@ -1,8 +1,6 @@
 package exprjit
 
 import (
-	"fmt"
-
 	"golang.org/x/sys/cpu"
 )
 
@@ -115,7 +113,7 @@ func (a *x64Asm) vpunpckhqdq128(xd, xn, xm uint8) {
 
 // EligibleForAMD64AVX2 reports whether vp can execute on the 4-wide AVX2
 // YMM0..YMM7 zero-spill fast path.
-func EligibleForAMD64AVX2(vp *VerifiedProgram) bool {
+func (vp *VerifiedProgram) EligibleForAMD64AVX2() bool {
 	if vp == nil {
 		return false
 	}
@@ -140,8 +138,8 @@ func EligibleForAMD64AVX2(vp *VerifiedProgram) bool {
 // 4-wide 64-bit AVX2 loop using strictly YMM0..YMM7 (YMM0..YMM4 = nodes,
 // YMM5 = scratch, YMM6 = vSum, YMM7 = vCnt) with a 1-row scalar tail and
 // mandatory VZEROUPPER before RET.
-func EmitAMD64AVX2(vp *VerifiedProgram) ([]byte, error) {
-	if !EligibleForAMD64AVX2(vp) {
+func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
+	if !vp.EligibleForAMD64AVX2() {
 		return nil, ErrUnsupported
 	}
 	p := &vp.Program
@@ -349,8 +347,5 @@ func EmitAMD64AVX2(vp *VerifiedProgram) ([]byte, error) {
 	a.vzeroupper()
 	a.emit(0xC3)
 
-	if err := VerifyAMD64Code(a.b); err != nil {
-		return nil, fmt.Errorf("%w (avx2, bytes=%d)", err, len(a.b))
-	}
-	return a.b, nil
+	return a.finalize(VerifyAMD64Code, "avx2")
 }

@@ -407,7 +407,7 @@ func (v compactStreamView) countSpellingEqual(
 			return 0, scratch, false
 		}
 		var col StructuralColumn
-		if err := openStructuralColumnInto(&col, v.data, false); err != nil || col.kind != StructuralTimestamp {
+		if err := col.open(v.data, false); err != nil || col.kind != StructuralTimestamp {
 			return 0, scratch, false
 		}
 		nanos, sep, frac, suffix, ok := parseTimestampStrict(needle[1 : len(needle)-1])

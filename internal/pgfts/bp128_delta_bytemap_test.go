@@ -36,7 +36,7 @@ func TestBP128DeltaOverlayBufferOverwriteSafe(t *testing.T) {
 
 	// Merge into an empty base and verify exact counts survive arena mutation.
 	base := NewBP128Builder(ConfigSimple).Build()
-	merged := MergeBP128Delta(base, d)
+	merged := base.MergeDelta(d)
 	var sc BP128Scratch
 	for _, term := range []string{"alpha", "bravo", "charlie", "delta", "quebec", "yankee", "zulu"} {
 		q := mustParseTSQuery(t, term)
@@ -99,7 +99,7 @@ func TestBP128PostingNodeOverflowRoundTrip(t *testing.T) {
 		t.Fatalf("expected 1 overflow posting, got %d", len(d.postOverflow))
 	}
 	base := NewBP128Builder(ConfigSimple).Build()
-	merged := MergeBP128Delta(base, d)
+	merged := base.MergeDelta(d)
 	if merged.DocLen(0) != uint32(len(highPos)) {
 		t.Fatalf("DocLen(0)=%d want %d", merged.DocLen(0), len(highPos))
 	}

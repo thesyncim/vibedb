@@ -231,7 +231,7 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	persist func(*database) (bool, error),
 ) (ReplicatedApplyIdentity, error) {
 	if d.catalog.ReplicatedApply != nil {
-		if !replicatedApplyMetaMatchesOptions(d.catalog.ReplicatedApply, expected, options) {
+		if !d.catalog.ReplicatedApply.matchesOptions(expected, options) {
 			return ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 		}
 		identity := d.catalog.ReplicatedApply.identity()
@@ -296,7 +296,7 @@ func (d *database) prepareReplicatedApplyStorageLocked(
 	}
 
 	reserved := d.catalog.ReplicatedChildApply
-	if reserved != nil && !replicatedApplyMetaMatchesOptions(reserved, expected, options) {
+	if reserved != nil && !reserved.matchesOptions(expected, options) {
 		return ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 	}
 	identity, err := d.createReplicatedApplyStorageLocked(expected, options, reserved)
@@ -380,8 +380,8 @@ func (d *database) createReplicatedApplyStorageLocked(
 	var storage, captureStorage string
 	if reserved != nil {
 		storage, captureStorage = reserved.Storage, reserved.CaptureStorage
-		if validateReplicatedApplyMeta(reserved, &base) != nil ||
-			!replicatedApplyMetaMatchesOptions(reserved, base, options) {
+		if reserved.validate(&base) != nil ||
+			!reserved.matchesOptions(base, options) {
 			return ReplicatedApplyIdentity{}, ErrReplicatedApplyMismatch
 		}
 	} else {

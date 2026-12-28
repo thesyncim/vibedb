@@ -9,24 +9,24 @@ import (
 // it reads once for all of them.
 func (w *ColumnBlockWorkspace) structuralSpans(scratch *columnBlockScratch, v *compactStreamView, first int, spans []ColumnSpan) bool {
 	src := v.data
-	if len(src) < structuralHdrLen || src[0] != structuralMagic0 || src[1] != structuralMagic1 || src[2] != structuralVersion {
+	if !hasStructuralHeader(src) {
 		return false
 	}
 	if StructuralKind(src[3]) == StructuralFSST {
-		rows := int(binary.LittleEndian.Uint32(src[4:8]))
-		if rows > structuralMaxRows || first+len(spans) > rows {
+		rows := binary.LittleEndian.Uint32(src[4:8])
+		if rows > structuralMaxRows || first < 0 || first > int(rows)-len(spans) {
 			return false
 		}
-		decoder, offsets, data, handled, err := lookupOrCacheFSSTDecoderInto(src[structuralHdrLen:], rows, &w.symbols)
+		decoder, offsets, data, handled, err := lookupOrCacheFSSTDecoderInto(src[structuralHdrLen:], int(rows), &w.symbols)
 		if err != nil {
 			return false
 		}
 		if handled {
-			return symbolSpans(scratch, &decoder.syms, &decoder.lens, offsets, data, first, spans)
+			return scratch.symbolSpans(&decoder.syms, &decoder.lens, offsets, data, first, spans)
 		}
 	}
 	var column StructuralColumn
-	if openStructuralColumnInto(&column, src, false) != nil {
+	if column.open(src, false) != nil {
 		return false
 	}
 	quoted := column.kind != StructuralALP && column.kind != StructuralVRT1
@@ -50,17 +50,18 @@ func (w *ColumnBlockWorkspace) structuralSpans(scratch *columnBlockScratch, v *c
 }
 
 // tableDictSpans is structuralSpans for a column coded with the table's symbols.
-func tableDictSpans(scratch *columnBlockScratch, v *compactStreamView, first int, spans []ColumnSpan) bool {
+func (scratch *columnBlockScratch) tableDictSpans(v *compactStreamView, first int, spans []ColumnSpan) bool {
 	var column TableDictFSSTColumn
-	if v.dict == nil || !v.dict.openFSSTColumnAdmitted(v.data, &column) || first+len(spans) > column.rows {
+	if v.dict == nil || !v.dict.openFSSTColumnAdmitted(v.data, &column) ||
+		first < 0 || first > column.rows-len(spans) {
 		return false
 	}
-	return symbolSpans(scratch, &column.dec.syms, &column.dec.lens, column.idx, column.data, first, spans)
+	return scratch.symbolSpans(&column.dec.syms, &column.dec.lens, column.idx, column.data, first, spans)
 }
 
 // symbolSpans expands consecutive rows of FSST codes as JSON strings.
-func symbolSpans(
-	scratch *columnBlockScratch, symbols *[256]uint64, lengths *[256]uint8,
+func (scratch *columnBlockScratch) symbolSpans(
+	symbols *[256]uint64, lengths *[256]uint8,
 	offsets rawOffsetIndex, data []byte, first int, spans []ColumnSpan,
 ) bool {
 	if len(spans) == 0 {

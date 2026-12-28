@@ -185,13 +185,6 @@ func fileBP128IsWordByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func fileBP128FoldASCII(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
-}
-
 func fileBP128IsWS(b byte) bool {
 	switch b {
 	case ' ', '\t', '\n', '\r', '\v', '\f':
@@ -283,7 +276,7 @@ func translateFileTINQLToPGFTS(dst *pgfts.TSQuery, raw string, termsOut *[]fileB
 			lexOff := uint32(len(dst.Arena))
 			h := fileBP128FNVOffset
 			for k := range len(w) {
-				lb := fileBP128FoldASCII(w[k])
+				lb := foldASCII(w[k])
 				dst.Arena = append(dst.Arena, lb)
 				h = (h ^ uint64(lb)) * fileBP128FNVPrime
 			}
@@ -480,7 +473,7 @@ func (p *plan) tryRunFileFTSBP128(
 	if !spec.set || spec.forJoin || spec.hasResidual || !spec.desc {
 		return false, nil
 	}
-	match := findPredMatchNode(p.where, spec.slot)
+	match := p.where.findMatchNode(spec.slot)
 	if match == nil || match.col < 0 || match.col >= len(p.valuePaths) {
 		return false, nil
 	}
@@ -490,12 +483,12 @@ func (p *plan) tryRunFileFTSBP128(
 		return false, nil
 	}
 	w := &e.Workspace
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return true, err
 	}
 
 	if spec.limit == 0 {
-		if err := prepareResult(&e.Result, p, 0); err != nil {
+		if err := e.Result.prepare(p, 0); err != nil {
 			return true, err
 		}
 		e.Result.tinScores = e.Result.tinScores[:0]
@@ -522,7 +515,7 @@ func (p *plan) tryRunFileFTSBP128(
 	if searchErr != nil || !ok {
 		return false, nil
 	}
-	if err := prepareResult(&e.Result, p, 0); err != nil {
+	if err := e.Result.prepare(p, 0); err != nil {
 		return true, err
 	}
 	e.Result.tinScores = e.Result.tinScores[:0]
@@ -575,7 +568,7 @@ func (p *plan) tryRunFileFTSBP128(
 	t.maxBytes = maxBatchBytes
 
 	for idx, hit := range window {
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			e.Result.abortResult()
 			return true, err
 		}

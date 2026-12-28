@@ -705,7 +705,7 @@ func FuzzBindTypedParameters(f *testing.F) {
 			params:       [][]byte{raw},
 			paramFormats: []int16{format},
 		}
-		reserved := paramDecodeReserve(m, stmt)
+		reserved := m.paramDecodeReserve(stmt)
 		decodeStore := make([]byte, 0, reserved)
 		var slot boundValueSlot
 		val, err := bindParameter(raw, format, oid, sqldriver.ParamScalar, sqldriver.ParamTypeUnspecified, &slot, &decodeStore)

@@ -119,7 +119,7 @@ func (p *Prepared) WriteMemoryDirectPGv3(
 	}
 
 	// Fast path 3: exact PK point lookup.
-	if sel.Where != nil && isMemoryPrimaryEq(d, sel.Where) {
+	if sel.Where != nil && d.isPrimaryEq(sel.Where) {
 		return p.writeMemoryDirectPoint(ctx, dst, baseLen, tbl, d, sel, colOIDs, formats, args)
 	}
 
@@ -158,7 +158,7 @@ func isAggSelect(sel *sqlast.SelectStmt) bool {
 	return false
 }
 
-func isMemoryPrimaryEq(d *memoryColumns, where *sqlast.Expr) bool {
+func (d *memoryColumns) isPrimaryEq(where *sqlast.Expr) bool {
 	if where == nil || where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq ||
 		where.Negated || where.Subquery != nil || where.RightPath != nil ||
 		where.Path == nil || len(where.Path.Segments) != 1 || where.Path.Segments[0].IsIndex {
@@ -167,14 +167,14 @@ func isMemoryPrimaryEq(d *memoryColumns, where *sqlast.Expr) bool {
 	return d.index(where.Path.Segments[0].Key) == d.primary
 }
 
-func memoryColSlot(d *memoryColumns, p *sqlast.PathExpr) int {
+func (d *memoryColumns) colSlot(p *sqlast.PathExpr) int {
 	if p == nil || len(p.Segments) != 1 || p.Segments[0].IsIndex {
 		return -1
 	}
 	return d.index(p.Segments[0].Key)
 }
 
-func isMemoryIntCol(d *memoryColumns, slot int) bool {
+func (d *memoryColumns) isIntCol(slot int) bool {
 	if slot < 0 || slot >= len(d.fields) {
 		return false
 	}
@@ -184,9 +184,9 @@ func isMemoryIntCol(d *memoryColumns, slot int) bool {
 	return d.fields[slot].text == nil
 }
 
-// compileMemoryFilterExpr lowers a simple WHERE predicate over integer columns
+// compileFilterExpr lowers a simple WHERE predicate over integer columns
 // of d into an exprjit DAG reusing e.wireProg / e.optNodes.
-func compileMemoryFilterExpr(d *memoryColumns, where *sqlast.Expr, args []any, e *MemoryFastExecutor) (int, int, bool) {
+func (d *memoryColumns) compileFilterExpr(where *sqlast.Expr, args []any, e *MemoryFastExecutor) (int, int, bool) {
 	if where == nil {
 		return -1, 0, true
 	}
@@ -194,7 +194,7 @@ func compileMemoryFilterExpr(d *memoryColumns, where *sqlast.Expr, args []any, e
 	var colMap [exprjit.MaxCols]int
 	numCols := 0
 	colNode := func(slot int) (int32, bool) {
-		if !isMemoryIntCol(d, slot) {
+		if !d.isIntCol(slot) {
 			return -1, false
 		}
 		for i := range numCols {
@@ -220,7 +220,7 @@ func compileMemoryFilterExpr(d *memoryColumns, where *sqlast.Expr, args []any, e
 		}
 		switch ex.Kind {
 		case sqlast.ExprCompare:
-			slot := memoryColSlot(d, ex.Path)
+			slot := d.colSlot(ex.Path)
 			lhs, ok := colNode(slot)
 			if !ok {
 				return -1, false
@@ -263,7 +263,7 @@ func compileMemoryFilterExpr(d *memoryColumns, where *sqlast.Expr, args []any, e
 			if len(ex.List) != 2 {
 				return -1, false
 			}
-			slot := memoryColSlot(d, ex.Path)
+			slot := d.colSlot(ex.Path)
 			lhs, ok := colNode(slot)
 			if !ok {
 				return -1, false
@@ -375,12 +375,12 @@ func (p *Prepared) writeMemoryDirectAgg(
 		col := &sel.Columns[i]
 		switch col.Agg {
 		case sqlast.AggCount:
-			if col.Path != nil && !isMemoryIntCol(d, memoryColSlot(d, col.Path)) {
+			if col.Path != nil && !d.isIntCol(d.colSlot(col.Path)) {
 				return dst[:baseLen], 0, false, nil
 			}
 		case sqlast.AggSum, sqlast.AggMin, sqlast.AggMax, sqlast.AggAvg:
-			s := memoryColSlot(d, col.Path)
-			if !isMemoryIntCol(d, s) {
+			s := d.colSlot(col.Path)
+			if !d.isIntCol(s) {
 				return dst[:baseLen], 0, false, nil
 			}
 			if valSlot < 0 {
@@ -393,7 +393,7 @@ func (p *Prepared) writeMemoryDirectAgg(
 		}
 	}
 
-	filtNode, numCols, ok := compileMemoryFilterExpr(d, sel.Where, args, exec)
+	filtNode, numCols, ok := d.compileFilterExpr(sel.Where, args, exec)
 	if !ok {
 		return dst[:baseLen], 0, false, nil
 	}
@@ -403,7 +403,7 @@ func (p *Prepared) writeMemoryDirectAgg(
 		sink = exprjit.SinkCount
 		if numCols == 0 {
 			exec.wireCols[0] = d.primary
-			if !isMemoryIntCol(d, d.primary) {
+			if !d.isIntCol(d.primary) {
 				return dst[:baseLen], 0, false, nil
 			}
 			numCols = 1
@@ -507,7 +507,7 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 	if err := contextCheckpoint(ctx); err != nil {
 		return dst[:baseLen], 0, true, p.fail(err)
 	}
-	keySlot := memoryColSlot(d, sel.GroupBy[0])
+	keySlot := d.colSlot(sel.GroupBy[0])
 	if keySlot < 0 || (keySlot == d.primary && d.keys != nil) {
 		return dst[:baseLen], 0, false, nil
 	}
@@ -516,16 +516,16 @@ func (p *Prepared) writeMemoryDirectGroupBy(
 		col := &sel.Columns[i]
 		switch col.Agg {
 		case sqlast.AggNone:
-			if memoryColSlot(d, col.Path) != keySlot {
+			if d.colSlot(col.Path) != keySlot {
 				return dst[:baseLen], 0, false, nil
 			}
 		case sqlast.AggCount:
-			if col.Path != nil && !isMemoryIntCol(d, memoryColSlot(d, col.Path)) {
+			if col.Path != nil && !d.isIntCol(d.colSlot(col.Path)) {
 				return dst[:baseLen], 0, false, nil
 			}
 		case sqlast.AggSum, sqlast.AggMin, sqlast.AggMax, sqlast.AggAvg:
-			s := memoryColSlot(d, col.Path)
-			if !isMemoryIntCol(d, s) {
+			s := d.colSlot(col.Path)
+			if !d.isIntCol(s) {
 				return dst[:baseLen], 0, false, nil
 			}
 			if valSlot < 0 {
@@ -633,7 +633,7 @@ func (p *Prepared) writeMemoryDirectPoint(
 		slots = make([]int, 0, width)
 	}
 	for i := range width {
-		s := memoryColSlot(d, sel.Columns[i].Path)
+		s := d.colSlot(sel.Columns[i].Path)
 		if s < 0 {
 			return dst[:baseLen], 0, false, nil
 		}
@@ -680,7 +680,7 @@ func (p *Prepared) writeMemoryDirectScan(
 		slots = make([]int, 0, width)
 	}
 	for i := range width {
-		s := memoryColSlot(d, sel.Columns[i].Path)
+		s := d.colSlot(sel.Columns[i].Path)
 		if s < 0 {
 			return dst[:baseLen], 0, false, nil
 		}
@@ -693,7 +693,7 @@ func (p *Prepared) writeMemoryDirectScan(
 		if exec == nil {
 			return dst[:baseLen], 0, false, nil
 		}
-		filtNode, numCols, ok := compileMemoryFilterExpr(d, sel.Where, args, exec)
+		filtNode, numCols, ok := d.compileFilterExpr(sel.Where, args, exec)
 		if !ok {
 			return dst[:baseLen], 0, false, nil
 		}

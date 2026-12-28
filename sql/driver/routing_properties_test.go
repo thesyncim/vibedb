@@ -79,7 +79,7 @@ func TestSingleShardRouteRejectsTargetedMulti(t *testing.T) {
 	where := inExpr("tenant_id", strOp(vals[0]), strOp(vals[1]))
 
 	// The underlying route is targeted (two of three shards), not a full scatter.
-	route, err := compileConstraintProgram(binding, where).Route(router, nil)
+	route, err := binding.compileConstraintProgram(where).Route(router, nil)
 	if err != nil {
 		t.Fatalf("Route: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestSingleShardRouteRejectsTargetedMulti(t *testing.T) {
 	}
 
 	// The write preflight refuses it before dispatch.
-	if _, err := singleShardRoute(compileConstraintProgram(binding, where), router, nil); !errors.Is(err, ErrScatterWrite) {
+	if _, err := binding.compileConstraintProgram(where).singleShardRoute(router, nil); !errors.Is(err, ErrScatterWrite) {
 		t.Fatalf("targeted multi-shard write error = %v, want ErrScatterWrite", err)
 	}
 }
@@ -109,7 +109,7 @@ func TestUnbindableMembershipNeverNarrows(t *testing.T) {
 	}
 
 	t.Run("subquery-only ordinal stays unknown and scatters", func(t *testing.T) {
-		prog := compileConstraintProgram(binding, subqueryIn("tenant_id"))
+		prog := binding.compileConstraintProgram(subqueryIn("tenant_id"))
 		cons, err := prog.Bind(nil)
 		if err != nil {
 			t.Fatalf("Bind: %v", err)
@@ -124,7 +124,7 @@ func TestUnbindableMembershipNeverNarrows(t *testing.T) {
 
 	t.Run("unbindable predicate suppresses a bound equality on the same ordinal", func(t *testing.T) {
 		// The bound equality alone pins exactly one shard.
-		single, err := compileConstraintProgram(binding, eqExpr("tenant_id", strOp("acme"))).Route(router, nil)
+		single, err := binding.compileConstraintProgram(eqExpr("tenant_id", strOp("acme"))).Route(router, nil)
 		if err != nil {
 			t.Fatalf("bound-only Route: %v", err)
 		}
@@ -134,8 +134,7 @@ func TestUnbindableMembershipNeverNarrows(t *testing.T) {
 		// Adding a deferred subquery set on that same ordinal must keep it unknown:
 		// the known value must not be allowed to narrow routing while another
 		// predicate over the ordinal is still unresolved.
-		mixed := compileConstraintProgram(binding,
-			andExpr(eqExpr("tenant_id", strOp("acme")), subqueryIn("tenant_id")))
+		mixed := binding.compileConstraintProgram(andExpr(eqExpr("tenant_id", strOp("acme")), subqueryIn("tenant_id")))
 		cons, err := mixed.Bind(nil)
 		if err != nil {
 			t.Fatalf("mixed Bind: %v", err)
@@ -158,11 +157,11 @@ func TestConstraintProgramPredicateOrderIndependent(t *testing.T) {
 	forward := andExpr(eqExpr("tenant_id", numOp("5")), inExpr("tenant_id", numOp("4"), numOp("5")))
 	reverse := andExpr(inExpr("tenant_id", numOp("4"), numOp("5")), eqExpr("tenant_id", numOp("5")))
 
-	fCons, err := compileConstraintProgram(binding, forward).Bind(nil)
+	fCons, err := binding.compileConstraintProgram(forward).Bind(nil)
 	if err != nil {
 		t.Fatalf("forward Bind: %v", err)
 	}
-	rCons, err := compileConstraintProgram(binding, reverse).Bind(nil)
+	rCons, err := binding.compileConstraintProgram(reverse).Bind(nil)
 	if err != nil {
 		t.Fatalf("reverse Bind: %v", err)
 	}
@@ -173,11 +172,11 @@ func TestConstraintProgramPredicateOrderIndependent(t *testing.T) {
 		t.Fatalf("reverse domain = %+v, want %+v", rCons[0], fCons[0])
 	}
 
-	fRoute, err := compileConstraintProgram(binding, forward).Route(router, nil)
+	fRoute, err := binding.compileConstraintProgram(forward).Route(router, nil)
 	if err != nil {
 		t.Fatalf("forward Route: %v", err)
 	}
-	rRoute, err := compileConstraintProgram(binding, reverse).Route(router, nil)
+	rRoute, err := binding.compileConstraintProgram(reverse).Route(router, nil)
 	if err != nil {
 		t.Fatalf("reverse Route: %v", err)
 	}

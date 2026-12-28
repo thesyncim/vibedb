@@ -12,12 +12,12 @@ import (
 func TestTinRCUZeroAllocs(t *testing.T) {
 	ix := tin.NewIndex()
 	paths := []tinDefSpec{{name: "body"}}
-	build := sealTinBuild(&tinSnapshotBuild{
+	build := (&tinSnapshotBuild{
 		paths:      paths,
 		pathIndex:  buildTinPathIndex(paths),
 		pathSlots:  []tinPathSlot{{index: ix}},
 		indexCount: 1,
-	}, nil)
+	}).seal(nil)
 	if got, err := build.ensureIndex("body"); err != nil || got != ix {
 		t.Fatalf("warm ensureIndex: got=%v err=%v", got, err)
 	}
@@ -50,7 +50,7 @@ func TestTinRCUZeroAllocs(t *testing.T) {
 }
 
 func TestTinSnapshotPin16GoroutineStress(t *testing.T) {
-	build := sealTinBuild(&tinSnapshotBuild{}, nil)
+	build := (&tinSnapshotBuild{}).seal(nil)
 	var pin tinSnapshotPin
 	pin.init(build)
 
@@ -122,7 +122,7 @@ func BenchmarkTinEnsureIndexParallel(b *testing.B) {
 }
 
 func BenchmarkTinSnapshotPinEnterReleaseParallel(b *testing.B) {
-	build := sealTinBuild(&tinSnapshotBuild{}, nil)
+	build := (&tinSnapshotBuild{}).seal(nil)
 	var pin tinSnapshotPin
 	pin.init(build)
 	b.ReportAllocs()

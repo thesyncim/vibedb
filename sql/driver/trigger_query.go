@@ -19,7 +19,7 @@ type transitionQueryBatch struct {
 	bytes      int64
 }
 
-func compileTransitionQuery(check *compiledCheckConstraint, a *triggerProgram) error {
+func (check *compiledCheckConstraint) compileTransitionQuery(a *triggerProgram) error {
 	fn := a.fn
 	q := fn.Query
 	if q == nil || q.Outputs <= 0 || (fn.Transition != "old" && fn.Transition != "new") || (q.Right != "" && (q.Right == fn.Transition || (q.Right != "old" && q.Right != "new"))) {
@@ -37,7 +37,7 @@ func compileTransitionQuery(check *compiledCheckConstraint, a *triggerProgram) e
 	if insert.Insert == nil || insert.Insert.Table != fn.InsertTable || len(insert.Insert.Columns) != q.Outputs || len(insert.Insert.Rows) != 1 {
 		return errTriggerShape
 	}
-	initCompiledStmtPool(&check.runner, q.SQL, nil)
+	check.runner.init(q.SQL, nil)
 	if check.runner.compileErr != nil {
 		return check.runner.compileErr
 	}

@@ -158,7 +158,7 @@ type postAndItem struct {
 	width int
 }
 
-func postingSelectivityRank(p *compiledPredicate) (rank uint8, width int, ok bool) {
+func (p *compiledPredicate) postingSelectivityRank() (rank uint8, width int, ok bool) {
 	if p == nil {
 		return 0, 0, false
 	}
@@ -204,7 +204,7 @@ func andCandidates(kids []*compiledPredicate, s *store.Segment, w *Workspace) ([
 	var stackItems [8]postAndItem
 	items := stackItems[:0]
 	for _, kid := range kids {
-		rank, width, ok := postingSelectivityRank(kid)
+		rank, width, ok := kid.postingSelectivityRank()
 		if !ok {
 			continue
 		}

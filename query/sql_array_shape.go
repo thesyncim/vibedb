@@ -23,7 +23,7 @@ func (a *sqlArrayShape) walk(raw []byte, depth int, cancel *CancelFlag, visit fu
 	var count int64
 	var opErr error
 	err := vibejson.EachArray(raw, func(i int, elem vibejson.RawValue) error {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			opErr = err
 			return err
 		}

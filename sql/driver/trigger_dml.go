@@ -169,7 +169,7 @@ func (c *conn) execTriggeredTempDependentMutation(
 // durableDependencies drops the connection's temporary tables from deps.
 // Without one it returns deps itself.
 func (c *conn) durableDependencies(deps []physicalDependency) []physicalDependency {
-	if c.temps == nil || len(c.temps.tables) == 0 {
+	if c.temps == nil || c.temps.tables.len() == 0 {
 		return deps
 	}
 	i := 0

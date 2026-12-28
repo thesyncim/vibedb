@@ -500,7 +500,7 @@ func (c *Table) tinBuildLocked(snap *Snapshot) (*tinSnapshotBuild, error) {
 		c.touchTinBuildLocked(build)
 		return build, nil
 	}
-	paths, err := compileSnapshotTinPaths(snap)
+	paths, err := snap.compileTinPaths()
 	if err != nil {
 		return nil, err
 	}
@@ -577,7 +577,7 @@ func (c *Table) tinBuildLocked(snap *Snapshot) (*tinSnapshotBuild, error) {
 			} else {
 				loaded = true
 				opened.baseEpoch = tinBaseEpoch(opened.generation)
-				if opened.generation == generation && tinLeafRefsMatchRouter(snap, opened.leafRefs) {
+				if opened.generation == generation && snap.tinLeafRefsMatchRouter(opened.leafRefs) {
 					build = opened
 					persistedOK = true
 				} else {
@@ -742,9 +742,9 @@ func (c *Table) releaseTinCacheLocked() {
 	c.tinBuilds = nil
 }
 
-func compileSnapshotTinPaths(snap *Snapshot) ([]tinDefSpec, error) {
+func (s *Snapshot) compileTinPaths() ([]tinDefSpec, error) {
 	var paths []tinDefSpec
-	for _, definition := range snap.indexDefinitions {
+	for _, definition := range s.indexDefinitions {
 		if definition.Kind != store.IndexTin || len(definition.Paths) != 1 {
 			continue
 		}
@@ -844,13 +844,13 @@ func (p *tinRowParser) nodeText(node vibejson.Node) (string, bool) {
 // range buffers can be reused while the build outlives the scan.
 func buildTinSnapshot(snap *Snapshot, paths []tinDefSpec) (*tinSnapshotBuild, error) {
 	pathSlots := make([]tinPathSlot, len(paths))
-	build := sealTinBuild(&tinSnapshotBuild{
+	build := (&tinSnapshotBuild{
 		generation: snap.Generation(),
 		pathIndex:  buildTinPathIndex(paths),
 		pathSlots:  pathSlots,
 		indexCount: len(paths),
 		paths:      paths,
-	}, nil)
+	}).seal(nil)
 	idxSlice := make([]*tin.Index, len(paths))
 	for i := range paths {
 		ix := tin.NewIndex()

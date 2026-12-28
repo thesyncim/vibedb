@@ -14,7 +14,7 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func tableMetaPrimaryKeys(meta *tableMeta) []string {
+func (meta *tableMeta) primaryKeyPaths() []string {
 	if meta == nil {
 		return nil
 	}
@@ -38,7 +38,7 @@ func cloneStringSlice(src []string) []string {
 	return dst
 }
 
-func layoutIdentityToken(epoch *catalogLayoutEpoch) *catalogLayoutIdentity {
+func (epoch *catalogLayoutEpoch) identityToken() *catalogLayoutIdentity {
 	if epoch == nil {
 		return nil
 	}
@@ -82,7 +82,7 @@ type schemaDDLTransform struct {
 	added             *addedColumn // local rewrites only
 }
 
-func prepareExpireTransform(transform *schemaDDLTransform, pm *tablePartitionMeta, expireBefore *sqlast.Operand) error {
+func (transform *schemaDDLTransform) prepareExpireTransform(pm *tablePartitionMeta, expireBefore *sqlast.Operand) error {
 	if pm == nil || pm.KeyColumn == "" {
 		return errors.New("vibedb: EXPIRE PARTITIONS requires a partitioned table")
 	}

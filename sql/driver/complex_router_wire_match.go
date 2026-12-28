@@ -161,7 +161,7 @@ func matchComplexRouterPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) {
 	}
 	p.outHeaders = []string{header}
 	if !p.hasParams {
-		populateComplexMemberKeys(&p)
+		p.populateMemberKeys()
 		if p.parentTerm != "" {
 			p.parentTSVKey = appendComplexPairKey(nil, p.scopeVal, p.parentTerm)
 		}
@@ -551,7 +551,7 @@ func matchMaterializedCTELateralPlan(sel *sqlast.SelectStmt) (complexRouterPlan,
 	p.kind = complexKindMaterializedCTELateral
 	p.outHeaders = []string{pkCol, mkCol}
 	if !p.hasParams {
-		populateComplexMemberKeys(&p)
+		p.populateMemberKeys()
 	}
 	p.eligible = true
 	return p, true

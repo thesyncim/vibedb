@@ -198,7 +198,7 @@ type State struct {
 	// mappedDocs pins the off-heap source block for the lifetime of every
 	// state, exactly like baseKeys. It must never be dropped early: a chunk
 	// rebuild carries surviving rows by reference out of the mapped block
-	// (appendStoreDoc copies nothing), and those borrowed pointers are
+	// (appendDocFrom copies nothing), and those borrowed pointers are
 	// invisible to the garbage collector, so this edge is the only thing
 	// standing between a rebuilt chunk and the block's finalizer munmap.
 	mappedDocs   *storeMappedDocs
@@ -316,7 +316,7 @@ func (c *Table) Put(key string, src []byte) (created bool, err error) {
 		return false, err
 	}
 	hash := maphash.String(state.seed, key)
-	old, loc, found := storeStateKeyLookupChunk(state, hash, key)
+	old, loc, found := state.lookupKeyChunk(hash, key)
 	if found {
 		key = old.Key(int(loc.Slot))
 	} else {
@@ -382,7 +382,7 @@ func (c *Table) Delete(key string) (deleted bool, err error) {
 		return false, err
 	}
 	hash := maphash.String(state.seed, key)
-	old, loc, found := storeStateKeyLookupChunk(state, hash, key)
+	old, loc, found := state.lookupKeyChunk(hash, key)
 	if !found {
 		return false, nil
 	}
@@ -561,7 +561,7 @@ func (s Snapshot) GetRaw(key string) (vibejson.RawValue, bool) {
 		}
 		return vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[loc.Slot]))}, true
 	}
-	chunk, loc, ok := storeStateKeyLookupChunk(s.state, hash, key)
+	chunk, loc, ok := s.state.lookupKeyChunk(hash, key)
 	if !ok {
 		return vibejson.RawValue{}, false
 	}
@@ -588,7 +588,7 @@ func (s Snapshot) Get(key string) (vibejson.Index, bool) {
 		}
 		return chunk.Docs.Doc(int(chunk.Ord[loc.Slot])), true
 	}
-	chunk, loc, ok := storeStateKeyLookupChunk(s.state, hash, key)
+	chunk, loc, ok := s.state.lookupKeyChunk(hash, key)
 	if !ok {
 		return vibejson.Index{}, false
 	}

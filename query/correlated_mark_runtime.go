@@ -1024,7 +1024,7 @@ func (p *plan) bindMarks(
 		return nil
 	}
 	for i := range p.marks {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		inner, _ := catalog.Table(p.marks[i].collection)
@@ -1074,7 +1074,7 @@ func (b *markBinding) collectHeap(inner store.Snapshot, work *heapWorkBudget) er
 	b.masks = inner.AppendLiveMasks(b.masks[:0])
 	b.rows = b.rows[:0]
 	for i, mask := range b.masks {
-		if err := cancellationCheckpoint(scan.cancel, i); err != nil {
+		if err := scan.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		for word := mask.Bits; word != 0; word &= word - 1 {
@@ -1090,7 +1090,7 @@ func (b *markBinding) collectHeap(inner store.Snapshot, work *heapWorkBudget) er
 		return err
 	}
 	scan.clearBorrowedViews()
-	return scan.checkCanceled()
+	return scan.cancel.err()
 }
 
 func (b *markBinding) drainHeap(inner store.Snapshot, work *heapWorkBudget) error {
@@ -1113,7 +1113,7 @@ func (b *markBinding) drainHeap(inner store.Snapshot, work *heapWorkBudget) erro
 		return err
 	}
 	for at, row := range selected {
-		if err := cancellationCheckpoint(scan.cancel, at); err != nil {
+		if err := scan.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		if err := b.addInnerRow(ctx.values, row, work); err != nil {
@@ -1158,7 +1158,7 @@ func (p *plan) bindFileMarks(
 		return nil
 	}
 	for i := range p.marks {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		inner, _ := catalog.Table(p.marks[i].collection)
@@ -1196,7 +1196,7 @@ func (b *markBinding) collectFile(inner *durable.Snapshot, work *heapWorkBudget)
 	vrtSchema := inner.TypedTupleSchema()
 	var vrtBuf []byte
 	appendRow := func(_ []byte, value []byte) error {
-		if err := scan.checkCanceled(); err != nil {
+		if err := scan.cancel.err(); err != nil {
 			return err
 		}
 		if vrtSchema != nil && durable.IsTypedTuple(value) {
@@ -1230,7 +1230,7 @@ func (b *markBinding) collectFile(inner *durable.Snapshot, work *heapWorkBudget)
 		return err
 	}
 	scan.clearBorrowedViews()
-	return scan.checkCanceled()
+	return scan.cancel.err()
 }
 
 func (b *markBinding) drainFile(work *heapWorkBudget) error {
@@ -1241,7 +1241,7 @@ func (b *markBinding) drainFile(work *heapWorkBudget) error {
 	b.file.docs.Reset()
 	start := 0
 	for row, end := range b.file.ends {
-		if err := cancellationCheckpoint(scan.cancel, row); err != nil {
+		if err := scan.cancel.checkpoint(row); err != nil {
 			return err
 		}
 		if _, err := b.file.docs.Append(b.file.data[start:end]); err != nil {
@@ -1263,7 +1263,7 @@ func (b *markBinding) drainFile(work *heapWorkBudget) error {
 		return err
 	}
 	for at, row := range selected {
-		if err := cancellationCheckpoint(scan.cancel, at); err != nil {
+		if err := scan.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		if err := b.addInnerRow(ctx.values, row, work); err != nil {

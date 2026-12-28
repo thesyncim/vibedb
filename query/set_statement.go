@@ -264,7 +264,7 @@ func (r *setStatementRuntime) runIntoFrame(
 	defer r.running.Store(false)
 
 	r.peak = 0
-	clearExecBorrowedViews(parent)
+	parent.clearBorrowedViews()
 	parent.Stats = ExecStats{}
 	if len(args) != r.desc.params {
 		return Cursor{}, fmt.Errorf(
@@ -272,7 +272,7 @@ func (r *setStatementRuntime) runIntoFrame(
 			r.desc.params, len(args),
 		)
 	}
-	if err := cancellationError(parent.Options.Cancel); err != nil {
+	if err := parent.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	if r.sqlOwner != nil {
@@ -289,7 +289,7 @@ func (r *setStatementRuntime) runIntoFrame(
 		r.args = nil
 		if err != nil {
 			r.peak = 0
-			clearExecBorrowedViews(parent)
+			parent.clearBorrowedViews()
 		}
 	}()
 	options := SetTreeOptions{Cancel: parent.Options.Cancel, MaxBytes: -1}
@@ -310,7 +310,7 @@ func (r *statementSetSQL) validateSetParameters(args []any, cancel *CancelFlag) 
 		if target == OutputJSON {
 			continue
 		}
-		if err := cancellationCheckpoint(cancel, parameter); err != nil {
+		if err := cancel.checkpoint(parameter); err != nil {
 			return err
 		}
 		kind, text, known, err := setSQLParameterInput(args[parameter])
@@ -485,7 +485,7 @@ func (r *setStatementRuntime) materializeSetTreeLeaf(
 	resultBytes := int64(0)
 	reserved := false
 	defer func() {
-		clearExecBorrowedViews(exec)
+		exec.clearBorrowedViews()
 		leaf.runner.releaseRelations(frame)
 		if reserved {
 			frame.intermediate.release(resultBytes)
@@ -506,7 +506,7 @@ func (r *setStatementRuntime) materializeSetTreeLeaf(
 	); err != nil {
 		return 0, 0, err
 	}
-	mergeSetStatementStats(&r.parent.Stats, exec.Stats)
+	r.parent.Stats.mergeSetStatement(exec.Stats)
 	resultBytes = exec.Result.resultBytesUsed
 	if err = frame.intermediate.reserve("set-expression leaf result", resultBytes); err != nil {
 		return 0, 0, err
@@ -541,7 +541,7 @@ func (r *setStatementRuntime) coerceSetStatementLeafResult(
 			coercion = coercions[column]
 		}
 		for row := range cells {
-			if err := cancellationCheckpoint(cancel, visited); err != nil {
+			if err := cancel.checkpoint(visited); err != nil {
 				return err
 			}
 			visited++
@@ -685,9 +685,7 @@ func (r *setStatementRuntime) consumeSetTreeResult(
 	if r.consumer != nil {
 		return r.consumer.consumePreparedSetResult(r, result, cancel)
 	}
-	return materializeSetStatementResult(
-		&r.parent.Result, result, r.desc.names, r.parent.Options, cancel,
-	)
+	return r.parent.Result.materializeSetStatement(result, r.desc.names, r.parent.Options, cancel)
 }
 
 func (r *setStatementRuntime) observeIntermediate(bytes int64) {
@@ -703,8 +701,7 @@ func (r *setStatementRuntime) PeakIntermediateBytes() int64 {
 	return r.peak
 }
 
-func materializeSetStatementResult(
-	dst *Result,
+func (dst *Result) materializeSetStatement(
 	source SetTreeResult,
 	names []string,
 	options ExecOptions,
@@ -725,11 +722,11 @@ func materializeSetStatementResult(
 	payload := int64(0)
 	ownedPayload := int64(0)
 	for row := 0; row < rows; row++ {
-		if err = cancellationCheckpoint(cancel, row); err != nil {
+		if err = cancel.checkpoint(row); err != nil {
 			return err
 		}
 		for column := 0; column < columns; column++ {
-			if err = cancellationCheckpoint(cancel, column); err != nil {
+			if err = cancel.checkpoint(column); err != nil {
 				return err
 			}
 			payload = saturatedBytes(
@@ -747,7 +744,7 @@ func materializeSetStatementResult(
 	if payload > int64(math.MaxInt) || ownedPayload > int64(math.MaxInt) {
 		return dst.resultByteBudgetError(rows, math.MaxInt64)
 	}
-	if err = cancellationError(cancel); err != nil {
+	if err = cancel.err(); err != nil {
 		return err
 	}
 
@@ -771,11 +768,11 @@ func materializeSetStatementResult(
 	dst.fileData.resetExact(int(ownedPayload))
 	dst.resultBytesUsed = required
 	for row := 0; row < rows; row++ {
-		if err = cancellationCheckpoint(cancel, row); err != nil {
+		if err = cancel.checkpoint(row); err != nil {
 			return err
 		}
 		for column := 0; column < columns; column++ {
-			if err = cancellationCheckpoint(cancel, column); err != nil {
+			if err = cancel.checkpoint(column); err != nil {
 				return err
 			}
 			dst.Columns[column].Cells[row] = dst.ownFileCell(source.Cell(row, column))
@@ -787,14 +784,14 @@ func materializeSetStatementResult(
 			dst.fileData.len(), ownedPayload, errRelationSpoolSizing,
 		)
 	}
-	if err = cancellationError(cancel); err != nil {
+	if err = cancel.err(); err != nil {
 		return err
 	}
 	dst.RowCount = rows
 	return nil
 }
 
-func mergeSetStatementStats(dst *ExecStats, src ExecStats) {
+func (dst *ExecStats) mergeSetStatement(src ExecStats) {
 	dst.Workers = max(dst.Workers, src.Workers)
 	dst.RowsTotal = saturatedSetStatementUint64(dst.RowsTotal, src.RowsTotal)
 	dst.RowsScanned = saturatedSetStatementUint64(dst.RowsScanned, src.RowsScanned)
@@ -807,29 +804,29 @@ func mergeSetStatementStats(dst *ExecStats, src ExecStats) {
 	dst.SpilledBytes = saturatedBytes(dst.SpilledBytes, src.SpilledBytes)
 	dst.PrimaryRangeBounded = dst.PrimaryRangeBounded || src.PrimaryRangeBounded
 	dst.IndexBounded = dst.IndexBounded || src.IndexBounded
-	dst.IndexLookups = saturatedSetStatementInt(dst.IndexLookups, src.IndexLookups)
-	dst.IndexPostingPages = saturatedSetStatementInt(dst.IndexPostingPages, src.IndexPostingPages)
+	dst.IndexLookups = saturatedIntAdd(dst.IndexLookups, src.IndexLookups)
+	dst.IndexPostingPages = saturatedIntAdd(dst.IndexPostingPages, src.IndexPostingPages)
 	dst.IndexCertificateRows = saturatedSetStatementUint64(
 		dst.IndexCertificateRows, src.IndexCertificateRows,
 	)
 	dst.IndexRecheckRows = saturatedSetStatementUint64(dst.IndexRecheckRows, src.IndexRecheckRows)
 	dst.CandidateRows = saturatedSetStatementUint64(dst.CandidateRows, src.CandidateRows)
-	dst.CandidateChunks = saturatedSetStatementInt(dst.CandidateChunks, src.CandidateChunks)
-	dst.CoveringColumns = saturatedSetStatementInt(dst.CoveringColumns, src.CoveringColumns)
+	dst.CandidateChunks = saturatedIntAdd(dst.CandidateChunks, src.CandidateChunks)
+	dst.CoveringColumns = saturatedIntAdd(dst.CoveringColumns, src.CoveringColumns)
 	dst.TokenFilterRows = saturatedSetStatementUint64(dst.TokenFilterRows, src.TokenFilterRows)
 	dst.TokenFilterFallbackRows = saturatedSetStatementUint64(
 		dst.TokenFilterFallbackRows, src.TokenFilterFallbackRows,
 	)
-	dst.JoinMemberships = saturatedSetStatementInt(dst.JoinMemberships, src.JoinMemberships)
-	dst.JoinLookups = saturatedSetStatementInt(dst.JoinLookups, src.JoinLookups)
+	dst.JoinMemberships = saturatedIntAdd(dst.JoinMemberships, src.JoinMemberships)
+	dst.JoinLookups = saturatedIntAdd(dst.JoinLookups, src.JoinLookups)
 	dst.JoinKeys = saturatedSetStatementUint64(dst.JoinKeys, src.JoinKeys)
 	dst.JoinProbes = saturatedSetStatementUint64(dst.JoinProbes, src.JoinProbes)
-	dst.JoinFilters = saturatedSetStatementInt(dst.JoinFilters, src.JoinFilters)
+	dst.JoinFilters = saturatedIntAdd(dst.JoinFilters, src.JoinFilters)
 	dst.JoinFilterKeys = saturatedSetStatementUint64(dst.JoinFilterKeys, src.JoinFilterKeys)
 	dst.JoinFilterRejected = saturatedSetStatementUint64(
 		dst.JoinFilterRejected, src.JoinFilterRejected,
 	)
-	dst.JoinBuilds = saturatedSetStatementInt(dst.JoinBuilds, src.JoinBuilds)
+	dst.JoinBuilds = saturatedIntAdd(dst.JoinBuilds, src.JoinBuilds)
 	dst.JoinBuildRows = saturatedSetStatementUint64(dst.JoinBuildRows, src.JoinBuildRows)
 	dst.JoinPairs = saturatedSetStatementUint64(dst.JoinPairs, src.JoinPairs)
 }
@@ -837,16 +834,6 @@ func mergeSetStatementStats(dst *ExecStats, src ExecStats) {
 func saturatedSetStatementUint64(left, right uint64) uint64 {
 	if left > math.MaxUint64-right {
 		return math.MaxUint64
-	}
-	return left + right
-}
-
-func saturatedSetStatementInt(left, right int) int {
-	if right > 0 && left > math.MaxInt-right {
-		return math.MaxInt
-	}
-	if right < 0 && left < math.MinInt-right {
-		return math.MinInt
 	}
 	return left + right
 }

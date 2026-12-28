@@ -201,7 +201,7 @@ func exerciseDirtyPlacement(t *testing.T, resident int64) {
 				generation = nextGeneration
 			}
 			before := cache.DirtyPlacement().FreeZones
-			open := dirtyZonesHaveOpenSlot(cache)
+			open := cache.dirtyZonesHaveOpenSlot()
 			byteRoom := cache.DirtyCapacityAvailable() >= uint64(length)
 			err := cache.AdmitBufferedDirty(ref, newPageCacheTestPage(t, storeID, ref, byte(step)), generation)
 			if err == nil && length == pageCacheTestPageSize && open &&
@@ -253,7 +253,7 @@ func exerciseDirtyPlacement(t *testing.T, resident int64) {
 // dirtyZonesHaveOpenSlot reports whether a zone that already holds dirty
 // frames (or the uncounted trailing zone) has a non-dirty slot. The tests hold
 // no leases, so every such slot is eligible.
-func dirtyZonesHaveOpenSlot(c *PageCache) bool {
+func (c *PageCache) dirtyZonesHaveOpenSlot() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, word := range c.dirtyOpenZones {
