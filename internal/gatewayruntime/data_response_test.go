@@ -171,7 +171,7 @@ func BenchmarkWriteNativeDataResponseDirect(b *testing.B) {
 
 // Keep the buffered writer as a wire-format reference for the direct writer.
 func writeNativeDataResponse(writer *vibejson.Writer, response *nativeDataWireResponse) error {
-	if writer == nil || !validNativeDataResponse(response) {
+	if writer == nil || !response.valid() {
 		return errInvalidNativeDataResponse
 	}
 	if err := writer.BeginObject(); err != nil {

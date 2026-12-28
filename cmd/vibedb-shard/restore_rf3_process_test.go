@@ -98,7 +98,10 @@ func TestRestoredRF3ExternalProcessServingAndFailover(t *testing.T) {
 	if err != nil || completion.ResultCode != replicatedstate.ResultSessionOpened {
 		t.Fatalf("restored data session: %+v %v", completion, err)
 	}
-	states[leader] = data.probe(t, leader)
+	states[leader], err = data.tryProbe(leader, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
 	command = data.command(states[leader], completion.ClientEpoch, 2, sha256.Sum256([]byte("acknowledged-after-restore")), []replication.Mutation{{Kind: replication.MutationPut, Key: rf3FaultKey(t, "acknowledged-after-restore"), Value: restoreRF3Document("acknowledged-after-restore")}})
 	command.Distribution, command.Shard = "items", "items-0"
 	newIndexKey, newLocator := restoreRF3IndexEntry(t, "new-email", "acknowledged-after-restore")

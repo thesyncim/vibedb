@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -135,7 +134,7 @@ func (factory *gatewayHotSplitFactory) registerSource(fragment *gateway.Snapshot
 		factory.sourceVersions = make(map[gatewayHotSplitSourceKey]gatewaySplitSource)
 	}
 	if existing, exists := factory.sourceVersions[key]; exists {
-		if !reflect.DeepEqual(existing, validatedSource) {
+		if !existing.equal(validatedSource) {
 			return errGatewayHotSplitSourceRegistration
 		}
 		return nil

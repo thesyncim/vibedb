@@ -90,12 +90,10 @@ func (a *rf3SchemaActivator) backupHistory(group raftmember.GroupKey) rf3BackupH
 	return nil
 }
 
-// rf3BackupClockReader reports a hosted group's replicated HLC commit clock
+// backupClockReader reports a hosted group's replicated HLC commit clock
 // and closed timestamp and arms its AS OF before-image window so subsequent
 // coordinated consistent exports at >= CommitClock have history coverage.
-func rf3BackupClockReader(
-	activator *rf3SchemaActivator,
-) func(context.Context, raftmember.GroupKey, raftservice.ServingState) (clusterbackup.ClockProbeResult, error) {
+func (activator *rf3SchemaActivator) backupClockReader() func(context.Context, raftmember.GroupKey, raftservice.ServingState) (clusterbackup.ClockProbeResult, error) {
 	return readRF3BackupClock(activator.backupHistory)
 }
 

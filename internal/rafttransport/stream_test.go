@@ -359,7 +359,11 @@ func TestWaitAndRawDialFailureCloseContracts(t *testing.T) {
 func TestFrameBufferPoolReslicesWithoutClearingAndDropsOversized(t *testing.T) {
 	pool := frameBufferPool{retain: DefaultRetainedFrameBytes}
 	buffer := &pooledFrameBuffer{
-		bytes: make([]byte, FrameHeaderBytes, DefaultRetainedFrameBytes),
+		bytes:  make([]byte, FrameHeaderBytes, DefaultRetainedFrameBytes),
+		record: []byte{1},
+		framed: true,
+		shard:  2,
+		next:   &pooledFrameBuffer{},
 	}
 	for index := range buffer.bytes {
 		buffer.bytes[index] = 0xff
@@ -368,6 +372,9 @@ func TestFrameBufferPoolReslicesWithoutClearingAndDropsOversized(t *testing.T) {
 	retained[len(retained)-1] = 0x7f
 	pool.put(buffer)
 
+	if buffer.record != nil || buffer.next != nil || buffer.framed || buffer.shard != 0 {
+		t.Fatal("returned buffer retained a record or queue state")
+	}
 	if len(buffer.bytes) != 0 || cap(buffer.bytes) != DefaultRetainedFrameBytes {
 		t.Fatalf("retained len=%d cap=%d, want 0/%d", len(buffer.bytes), cap(buffer.bytes), DefaultRetainedFrameBytes)
 	}

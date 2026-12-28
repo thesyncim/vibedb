@@ -115,9 +115,7 @@ func newGatewayServingSplitRuntime(
 	if err != nil {
 		return nil, err
 	}
-	terminal, err := splitcontroller.NewRF3TerminalRetirementCoordinator(
-		terminalClient, gatewaySplitAdmissionAttempts,
-	)
+	terminal, err := terminalClient.NewRF3Coordinator(gatewaySplitAdmissionAttempts)
 	if err != nil {
 		return nil, err
 	}
@@ -127,7 +125,7 @@ func newGatewayServingSplitRuntime(
 	if err != nil {
 		return nil, err
 	}
-	owners, err := splitcontroller.NewRF3SourceOwnerRestorer(ownerClient)
+	owners, err := ownerClient.NewRF3Restorer()
 	if err != nil {
 		return nil, err
 	}

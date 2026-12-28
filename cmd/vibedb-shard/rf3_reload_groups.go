@@ -6,33 +6,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
-
-// stripRF3RuntimeOps returns a shallow copy of m whose CLI-only Gateway
-// RuntimeOps (json:"-") are zeroed without mutating m.Gateway. SIGHUP reload
-// reads manifests from disk where RuntimeOps is always zero, so config
-// invariance checks must compare only the persisted manifest fields.
-func stripRF3RuntimeOps(m rf3Manifest) rf3Manifest {
-	if m.Gateway != nil {
-		gw := *m.Gateway
-		gw.RuntimeOps = rf3ServeNodeRuntimeOps{}
-		m.Gateway = &gw
-	}
-	m.PITR = nil
-	m.ResourceGuard = nil
-	m.MetricsHTTPListenAddress = ""
-	m.Observability = gatewayruntime.ObservabilityConfig{}
-	return m
-}
 
 // A reload may append new groups or retire an ordered subset. Neither
 // transition may replace a retained group or change process configuration.
@@ -42,10 +23,10 @@ func validateRF3GroupTransition(current, next rf3Manifest) error {
 		current.DevelopmentOnly || next.DevelopmentOnly {
 		return errInvalidRF3Manifest
 	}
-	if !rf3ReadAuthorityManifestEqual(current.ReadAuthority, next.ReadAuthority) {
+	if !current.ReadAuthority.equal(next.ReadAuthority) {
 		return fmt.Errorf("%w: reload changes read-authority policy", errInvalidRF3Manifest)
 	}
-	if err := validateRF3ReadAuthority(next.ReadAuthority, all, next.DevelopmentOnly); err != nil {
+	if err := next.ReadAuthority.validate(all, next.DevelopmentOnly); err != nil {
 		return err
 	}
 	if err := validateRF3GroupRosterUnion(all); err != nil {
@@ -56,11 +37,7 @@ func validateRF3GroupTransition(current, next rf3Manifest) error {
 			return err
 		}
 	}
-	a, b := stripRF3RuntimeOps(current.withGroup(old[0])), stripRF3RuntimeOps(next.withGroup(all[0]))
-	a.Digest, b.Digest = [32]byte{}, [32]byte{}
-	a.SplitControl.MaxOperations = a.SplitControl.operationLimit()
-	b.SplitControl.MaxOperations = b.SplitControl.operationLimit()
-	if !reflect.DeepEqual(a, b) {
+	if !current.sameProcessConfig(next, old[0], all[0]) {
 		return fmt.Errorf("%w: reload changes process configuration", errInvalidRF3Manifest)
 	}
 	oldByGroup := make(map[raftmember.GroupKey]int, len(old))
@@ -78,7 +55,7 @@ func validateRF3GroupTransition(current, next rf3Manifest) error {
 		}
 		groups[bundle.Route.Group] = true
 		if previous, found := oldByGroup[bundle.Route.Group]; found {
-			if !reflect.DeepEqual(old[previous], bundle) {
+			if !old[previous].equal(bundle) {
 				return fmt.Errorf("%w: reload replaces a retained group", errInvalidRF3Manifest)
 			}
 			retained++

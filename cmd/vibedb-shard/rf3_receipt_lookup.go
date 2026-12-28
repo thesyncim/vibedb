@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/gateway"
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -33,11 +34,15 @@ type receiptLookupBuffers struct {
 	interrupt   func()
 }
 
-var receiptBuffers = sync.Pool{New: func() any {
+var receiptBuffers = memlife.NewPool(func() *receiptLookupBuffers {
 	b := new(receiptLookupBuffers)
 	b.interrupt = func() { _ = b.conn.SetDeadline(time.Now()); b.interrupted.Done() }
 	return b
-}}
+}, func(b *receiptLookupBuffers) bool {
+	// The frame and proof are inline. Only the connection belongs to the caller.
+	b.conn = nil
+	return true
+})
 
 func (f *receiptLookupFrame) encode(group raftmember.GroupKey, q replicatedstate.SplitReceiptChallenge) {
 	copy(f[:8], receiptLookupMagic[:])
@@ -77,7 +82,7 @@ func (s receiptLookupService) Serve(ctx context.Context, conn rafttransport.Peer
 	if err := conn.SetDeadline(time.Now().Add(time.Second)); err != nil {
 		return err
 	}
-	buf := receiptBuffers.Get().(*receiptLookupBuffers)
+	buf := receiptBuffers.Get()
 	defer receiptBuffers.Put(buf)
 	if _, err := io.ReadFull(conn, buf.frame[:]); err != nil {
 		return err
@@ -156,11 +161,10 @@ func remoteReceiptQuery(ctx context.Context, tls *rafttransport.PeerTLS, open ga
 		conn.TrafficClass() != rafttransport.TrafficShardControl || conn.SetDeadline(until) != nil {
 		return 0, false
 	}
-	buf := receiptBuffers.Get().(*receiptLookupBuffers)
+	buf := receiptBuffers.Get()
 	defer receiptBuffers.Put(buf)
 	buf.frame.encode(group, q)
 	buf.conn = conn
-	defer func() { buf.conn = nil }()
 	if !buf.exchange(ctx) || ctx.Err() != nil {
 		return 0, false
 	}

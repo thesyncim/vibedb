@@ -156,7 +156,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	sessionState.SessionCount = 1
 	sessionState.SessionSlotCount = 1
 	observed.SourceState = sessionState
-	if action, reconcileErr := Reconcile(plan, observed); action != (Action{}) ||
+	if action, reconcileErr := plan.Reconcile(observed); action != (Action{}) ||
 		!errors.Is(reconcileErr, ErrSessionTransferRequired) {
 		t.Fatalf("seal with retained session action=%+v err=%v", action, reconcileErr)
 	}
@@ -222,7 +222,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	observed.Children[1] = child
 	for _, sessionFence := range []uint64{0, certificate.SourceCut().Applied - 1} {
 		child.ApplyProfile.SessionEpochHighWater = sessionFence
-		if action, reconcileErr := Reconcile(plan, observed); action != (Action{}) ||
+		if action, reconcileErr := plan.Reconcile(observed); action != (Action{}) ||
 			!errors.Is(reconcileErr, ErrTopologyConflict) {
 			t.Fatalf(
 				"activation with session fence %d action=%+v err=%v",
@@ -244,14 +244,14 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	sessionState.SessionCount = 1
 	sessionState.SessionSlotCount = 1
 	observed.SourceState = sessionState
-	if action, reconcileErr := Reconcile(plan, observed); action != (Action{}) ||
+	if action, reconcileErr := plan.Reconcile(observed); action != (Action{}) ||
 		!errors.Is(reconcileErr, ErrSessionTransferRequired) {
 		t.Fatalf("publication with retained session action=%+v err=%v", action, reconcileErr)
 	}
 	observed.SourceState = state
 	prematurePrune := observed
 	prematurePrune.Prune = &rangesplit.RetainedPruneCursor{}
-	if action, reconcileErr := Reconcile(plan, prematurePrune); action != (Action{}) ||
+	if action, reconcileErr := plan.Reconcile(prematurePrune); action != (Action{}) ||
 		!errors.Is(reconcileErr, ErrTopologyConflict) {
 		t.Fatalf("pre-publication prune action=%+v err=%v", action, reconcileErr)
 	}
@@ -279,7 +279,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	observed.OlderCatalogDrained = true
 	observed.RetainedPruneCertificate = testRetainedPruneCertificate(t, plan, next, certificate)
 	unobserved := observed
-	if action, reconcileErr := Reconcile(plan, unobserved); action != (Action{}) ||
+	if action, reconcileErr := plan.Reconcile(unobserved); action != (Action{}) ||
 		!errors.Is(reconcileErr, ErrTopologyConflict) {
 		t.Fatalf("post-publication step without source release rows action=%+v err=%v", action, reconcileErr)
 	}
@@ -304,36 +304,28 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	if !ok {
 		t.Fatal("published manifest absent")
 	}
-	authority, err := rangesplit.NewRetainedPruneAuthorityProof(
-		plan.partitioner, certificate, publishedManifest, next.Generation(), [32]byte(plan.OperationID()),
-	)
+	authority, err := plan.partitioner.NewRetainedPruneAuthorityProof(certificate, publishedManifest, next.Generation(), [32]byte(plan.OperationID()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	wrongOperation := [32]byte(plan.OperationID())
 	wrongOperation[0] ^= 0xff
-	wrongAuthority, err := rangesplit.NewRetainedPruneAuthorityProof(
-		plan.partitioner, certificate, publishedManifest, next.Generation(), wrongOperation,
-	)
+	wrongAuthority, err := plan.partitioner.NewRetainedPruneAuthorityProof(certificate, publishedManifest, next.Generation(), wrongOperation)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrongPruner, err := rangesplit.NewCertifiedRetainedPruner(
-		plan.partitioner, certificate, wrongAuthority, nil,
-	)
+	wrongPruner, err := plan.partitioner.NewCertifiedRetainedPruner(certificate, wrongAuthority, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wrongCursor := wrongPruner.Cursor()
 	wrongObserved := observed
 	wrongObserved.Prune = &wrongCursor
-	if action, reconcileErr := Reconcile(plan, wrongObserved); action != (Action{}) ||
+	if action, reconcileErr := plan.Reconcile(wrongObserved); action != (Action{}) ||
 		!errors.Is(reconcileErr, ErrTopologyConflict) {
 		t.Fatalf("cross-operation prune action=%+v err=%v", action, reconcileErr)
 	}
-	pruner, err := rangesplit.NewCertifiedRetainedPruner(
-		plan.partitioner, certificate, authority, nil,
-	)
+	pruner, err := plan.partitioner.NewCertifiedRetainedPruner(certificate, authority, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,9 +374,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	if remoteStepPredecessorDigest(progressPayload) == progressPayload.PredecessorDigest {
 		t.Fatal("prune cursor was not bound to the exact action predecessor")
 	}
-	pruner, err = rangesplit.NewCertifiedRetainedPruner(
-		plan.partitioner, certificate, authority, pruneRaw,
-	)
+	pruner, err = plan.partitioner.NewCertifiedRetainedPruner(certificate, authority, pruneRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -405,9 +395,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 		if verifyErr != nil || closeErr != nil || has {
 			t.Fatalf("verify has=%v err=%v close=%v", has, verifyErr, closeErr)
 		}
-		pruner, err = rangesplit.NewCertifiedRetainedPruner(
-			plan.partitioner, certificate, authority, pruneRaw,
-		)
+		pruner, err = plan.partitioner.NewCertifiedRetainedPruner(certificate, authority, pruneRaw)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -416,7 +404,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	observed.Prune = &prune
 	divergent := observed
 	divergent.SourceState.LastEntryDigest[0] ^= 0xff
-	if action, err := Reconcile(plan, divergent); action != (Action{}) ||
+	if action, err := plan.Reconcile(divergent); action != (Action{}) ||
 		!errors.Is(err, ErrTopologyConflict) {
 		t.Fatalf("divergent completion action=%+v err=%v", action, err)
 	}
@@ -428,7 +416,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	}
 	retiredAtCut := observed
 	retiredAtCut.Release = SourceRelease{Observed: true}
-	if action, reconcileErr := Reconcile(plan, retiredAtCut); action != (Action{}) ||
+	if action, reconcileErr := plan.Reconcile(retiredAtCut); action != (Action{}) ||
 		!errors.Is(reconcileErr, ErrTopologyConflict) {
 		t.Fatalf("capture retired without a retirement entry action=%+v err=%v", action, reconcileErr)
 	}
@@ -458,9 +446,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 	if err := lateCut.Close(); err != nil {
 		t.Fatal(err)
 	}
-	pruner, err = rangesplit.NewCertifiedRetainedPruner(
-		plan.partitioner, certificate, authority, pruneRaw,
-	)
+	pruner, err = plan.partitioner.NewCertifiedRetainedPruner(certificate, authority, pruneRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +469,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 		if err = runtimeStore.PersistRetainedPrune(1, prune); err != nil {
 			t.Fatal(err)
 		}
-		local, err := NewLocalSourceActions(runtimeStore, source.machine, source.capture)
+		local, err := runtimeStore.NewLocalSourceActions(source.machine, source.capture)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -523,7 +509,7 @@ func runRealProofFlow(t *testing.T, record func(*Plan, flowBoundary)) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		local, err = NewLocalSourceActions(runtimeStore, source.machine, source.capture)
+		local, err = runtimeStore.NewLocalSourceActions(source.machine, source.capture)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -695,7 +681,7 @@ func assertFlowAction(
 	want ActionKind,
 ) Action {
 	t.Helper()
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil || action.Kind != want {
 		t.Fatalf("action = %+v, want %v, err = %v", action, want, err)
 	}

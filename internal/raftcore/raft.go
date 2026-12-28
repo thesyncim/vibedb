@@ -294,7 +294,7 @@ func newRaft(c *Config) *raft {
 		traceLogger:                 c.TraceLogger,
 	}
 
-	traceInitState(r)
+	r.traceInitState()
 
 	lastID := r.raftLog.lastEntryID()
 	cfg, trk, err := confchange.Restore(confchange.Changer{

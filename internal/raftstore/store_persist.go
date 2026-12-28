@@ -81,8 +81,8 @@ func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
 		}
 		if !empty[index] {
 			payloadOffset += len(payloads[index])
-			volatileCommit[index] = isVolatileCommitOnly(&working, batch, deltas[index])
-			commitImageDelta(&working, deltas[index])
+			volatileCommit[index] = working.isVolatileCommitOnly(batch, deltas[index])
+			working.commitDelta(deltas[index])
 		}
 	}
 
@@ -113,7 +113,7 @@ func (store *Store) PersistGroup(batches []raftmodel.PersistBatch) error {
 		published := false
 		for index := range batches {
 			if volatileCommit[index] {
-				commitImageDelta(&store.image, deltas[index])
+				store.image.commitDelta(deltas[index])
 				published = true
 			}
 		}
@@ -263,8 +263,8 @@ func (store *Store) Persist(batch raftmodel.PersistBatch) error {
 		store.observedReadyDigest = semanticDigest
 		return nil
 	}
-	if isVolatileCommitOnly(&store.image, batch, delta) {
-		commitImageDelta(&store.image, delta)
+	if store.image.isVolatileCommitOnly(batch, delta) {
+		store.image.commitDelta(delta)
 		store.observedReadyID = batch.ReadyID
 		store.observedReadyDigest = semanticDigest
 		store.attemptedReady = retryKey{}
@@ -345,7 +345,7 @@ func (store *Store) settlePendingLocked() error {
 		}
 		for index := 0; index < pending.groupCount; index++ {
 			if pending.groupPublish[index] {
-				commitImageDelta(&store.image, pending.groupDeltas[index])
+				store.image.commitDelta(pending.groupDeltas[index])
 			}
 		}
 		store.completeReadyPendingLocked(pending)
@@ -365,7 +365,7 @@ func (store *Store) settlePendingLocked() error {
 			store.poisonNamespace(err, true)
 			return persistenceError("prove WAL after Ready sync", true, err)
 		}
-		commitImageDelta(&store.image, pending.delta)
+		store.image.commitDelta(pending.delta)
 		store.completeReadyPendingLocked(pending)
 		return nil
 	}
@@ -470,7 +470,7 @@ func (store *Store) prepareBatchLocked(batch raftmodel.PersistBatch) (bool, []by
 // no log bytes, and requires no barrier. The state machine's durable
 // publication certifies the final such notification across restart; the next
 // ordinary WAL record also folds it into persisted HardState.
-func isVolatileCommitOnly(image *logImage, batch raftmodel.PersistBatch, delta imageDelta) bool {
+func (image *logImage) isVolatileCommitOnly(batch raftmodel.PersistBatch, delta imageDelta) bool {
 	return image != nil && image.hard != nil && !batch.MustSync &&
 		len(batch.Entries) == 0 && canonicalEmptySnapshot(batch.Snapshot) &&
 		!isEmptyHardState(batch.HardState) && delta.hard != nil &&
@@ -501,7 +501,7 @@ func (store *Store) prepareBatchAgainstImageLocked(
 		hard: batch.HardState, entries: batch.Entries,
 		mustSync: batch.MustSync, owned: batch.TransferOwnership,
 	}
-	delta, err := planReadyPayload(image, payload, store.options)
+	delta, err := image.planReadyPayload(payload, store.options)
 	if err != nil {
 		return false, nil, [32]byte{}, imageDelta{}, err
 	}

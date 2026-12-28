@@ -244,7 +244,7 @@ func (runtime *Runtime) openReplicaControl() error {
 			return fmt.Errorf("open scaling controller: %w", scalingErr)
 		}
 		runtime.scalingController = scalingController
-		runtime.clusterControlBackend, scalingErr = NewScalingOperatorBackend(scalingController)
+		runtime.clusterControlBackend, scalingErr = scalingController.newOperatorBackend()
 		if scalingErr != nil {
 			return fmt.Errorf("open cluster control backend: %w", scalingErr)
 		}

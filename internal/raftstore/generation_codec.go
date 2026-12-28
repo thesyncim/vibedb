@@ -149,23 +149,23 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 		return generationSeal{}, fmt.Errorf("%w: generation seal flags", ErrCorrupt)
 	}
 	var seal generationSeal
-	if err := readGenerationFixed(&reader, seal.familyID[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.familyID[:]); err != nil {
 		return generationSeal{}, err
 	}
 	seal.generation, err = reader.u64()
 	if err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.parentBindingDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.parentBindingDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.identityDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.identityDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.sourceFileID[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.sourceFileID[:]); err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.sourceHeaderDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.sourceHeaderDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
 	seal.sourceCurrentGeneration, err = reader.u64()
@@ -180,7 +180,7 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 	if err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.sourceChainDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.sourceChainDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
 	seal.sourceCurrentIncarnation, err = reader.u64()
@@ -199,16 +199,16 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 	if err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.bootstrapDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.bootstrapDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.snapshotBaseDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.snapshotBaseDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.confDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.confDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.retentionCommitment[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.retentionCommitment[:]); err != nil {
 		return generationSeal{}, err
 	}
 	hardTerm, err := reader.u64()
@@ -252,7 +252,7 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 	if err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.suffixDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.suffixDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
 	seal.sourceFirst, err = reader.u64()
@@ -267,7 +267,7 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 	if err != nil {
 		return generationSeal{}, err
 	}
-	if err := readGenerationFixed(&reader, seal.bindingDigest[:]); err != nil {
+	if err := reader.readGenerationFixed(seal.bindingDigest[:]); err != nil {
 		return generationSeal{}, err
 	}
 	reserved, err := reader.u32()
@@ -286,7 +286,7 @@ func unmarshalGenerationSeal(data []byte) (generationSeal, error) {
 	return seal, nil
 }
 
-func readGenerationFixed(reader *decoder, destination []byte) error {
+func (reader *decoder) readGenerationFixed(destination []byte) error {
 	value, err := reader.take(len(destination))
 	if err != nil {
 		return err
@@ -700,8 +700,7 @@ func parseRetainedHeader(data []byte, options normalizedOptions) (decoder, uint3
 	return reader, count, wantDataBytes, nil
 }
 
-func readRetainedEntry(
-	reader *decoder,
+func (reader *decoder) readRetainedEntry(
 	options normalizedOptions,
 	dataBytes uint64,
 ) (pb.EntryType, uint64, uint64, []byte, error) {
@@ -737,11 +736,10 @@ func readRetainedEntry(
 	return pb.EntryType(entryType), term, index, payload, nil
 }
 
-// unmarshalRetainedEntryBatchInto decodes retained entries into dst without
+// unmarshal decodes retained entries into dst without
 // allocating entry pointer or entrySlab slices. When detach is false, dst.data
 // aliases data and no payload bytes are copied.
-func unmarshalRetainedEntryBatchInto(
-	dst *retainedEntryBatch,
+func (dst *retainedEntryBatch) unmarshal(
 	data []byte,
 	options normalizedOptions,
 	detach bool,
@@ -776,7 +774,7 @@ func unmarshalRetainedEntryBatchInto(
 	arenaOff := 0
 	for position := range n {
 		payloadOff := 8 + reader.offset + 32
-		entryType, term, index, payload, decodeErr := readRetainedEntry(&reader, options, dataBytes)
+		entryType, term, index, payload, decodeErr := reader.readRetainedEntry(options, dataBytes)
 		if decodeErr != nil {
 			dst.reset()
 			return decodeErr
@@ -848,7 +846,7 @@ func unmarshalRetainedEntriesMode(
 	var dataBytes uint64
 	arenaOff := 0
 	for position := range entries {
-		entryType, term, index, payload, decodeErr := readRetainedEntry(&reader, options, dataBytes)
+		entryType, term, index, payload, decodeErr := reader.readRetainedEntry(options, dataBytes)
 		if decodeErr != nil {
 			return nil, decodeErr
 		}

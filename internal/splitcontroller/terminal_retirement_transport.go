@@ -82,8 +82,8 @@ type LocalTerminalRetirer struct {
 	data   *DynamicSplitData
 }
 
-func NewLocalTerminalRetirer(
-	binder *BoundPlanAdmissionBinder, grants *DynamicShardActionGrants, data *DynamicSplitData,
+func (binder *BoundPlanAdmissionBinder) NewLocalTerminalRetirer(
+	grants *DynamicShardActionGrants, data *DynamicSplitData,
 ) (*LocalTerminalRetirer, error) {
 	if binder == nil || grants == nil || data == nil || binder.grants != grants {
 		return nil, ErrSplitOperationRetirement
@@ -191,8 +191,8 @@ type RF3TerminalRetirementCoordinator struct {
 	attempts int
 }
 
-func NewRF3TerminalRetirementCoordinator(
-	client *TerminalRetirementClient, attempts int,
+func (client *TerminalRetirementClient) NewRF3Coordinator(
+	attempts int,
 ) (*RF3TerminalRetirementCoordinator, error) {
 	if client == nil || attempts <= 0 || attempts > 16 {
 		return nil, ErrSplitOperationRetirement

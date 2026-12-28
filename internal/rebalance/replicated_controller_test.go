@@ -568,7 +568,7 @@ func TestReplicatedMoveControllerJournalsPostRemoveFenceRefresh(t *testing.T) {
 	record.Cursor[3] = replicaMoveCursorExecuting
 	record.Cursor[4]--
 	record.Proof = replicaMoveActionProof(plan.OperationID(), record.IntentDigest,
-		replicaMovePlanBaseDigest(bound), record.Cursor)
+		bound.boundBaseDigest(), record.Cursor)
 	journal.record = record
 	observer.cut.LeaderStatus.Term++
 	executor.calls = nil

@@ -37,7 +37,7 @@ type ScalingOperatorBackend struct {
 	moveFailure        func([32]byte) string
 }
 
-func NewScalingOperatorBackend(controller *ScalingController) (*ScalingOperatorBackend, error) {
+func (controller *ScalingController) newOperatorBackend() (*ScalingOperatorBackend, error) {
 	if controller == nil {
 		return nil, errClusterControlUnavailable
 	}

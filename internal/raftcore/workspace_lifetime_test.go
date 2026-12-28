@@ -28,9 +28,6 @@ func TestEntryCloneAtInlineBoundary(t *testing.T) {
 }
 
 func TestHeartbeatLifetime(t *testing.T) {
-	if StateTraceDeployed {
-		t.Skip("tracing disables reuse")
-	}
 	r := &raft{id: 1, Term: 3, recycle: true}
 	rn := &RawNode{raft: r}
 	var ctx [8]byte
@@ -53,9 +50,6 @@ func TestHeartbeatLifetime(t *testing.T) {
 }
 
 func TestEntryInlineSlabIndependenceAndHardStateSlots(t *testing.T) {
-	if StateTraceDeployed {
-		t.Skip("tracing disables reuse")
-	}
 	// Verify cloneEntryDirect with inline payload copies bytes cleanly and never
 	// aliases the caller buffer or exceeds its slice capacity.
 	srcData := []byte("alpha-beta-gamma-delta")

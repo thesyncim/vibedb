@@ -61,7 +61,7 @@ func newRF3GroupChildPreparer(
 		if err != nil {
 			return nil, err
 		}
-		result.preparers[index], err = newRF3ChildPreparer(registry, local, peer, native, control, snapshot)
+		result.preparers[index], err = registry.newChildPreparer(local, peer, native, control, snapshot)
 		if err != nil {
 			return nil, err
 		}
@@ -259,7 +259,7 @@ func (preparer *rf3GroupChildPreparer) newDynamicPreparer(template rf3ManifestSp
 	if err != nil {
 		return nil, err
 	}
-	return newRF3ChildPreparer(registry, preparer.local, preparer.peer, preparer.native, preparer.control, preparer.snapshot)
+	return registry.newChildPreparer(preparer.local, preparer.peer, preparer.native, preparer.control, preparer.snapshot)
 }
 
 func (preparer *rf3GroupChildPreparer) registryForChild(group int, operation [32]byte, child uint8) (rf3ManifestSplitChildRegistry, error) {

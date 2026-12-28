@@ -21,7 +21,7 @@ var errRetiredOutboundSource = errors.New("rafttransport: outbound source was re
 // keeps the stream: the sender may not have applied its removal yet.
 var ErrRetiredSourceResponse = errors.New("rafttransport: heartbeat response from a removed member")
 
-func retiredOutboundSource(view *authorityView, message *pb.Message) bool {
+func (view *authorityView) retiredOutboundSource(message *pb.Message) bool {
 	if view == nil || message == nil || !exactCompletedGrantCut(view.roles, view.grant) ||
 		view.grant.SourceMember == 0 || message.GetFrom() != view.grant.SourceMember {
 		return false
@@ -29,7 +29,7 @@ func retiredOutboundSource(view *authorityView, message *pb.Message) bool {
 	if _, stillMember := view.roles[message.GetFrom()]; stillMember {
 		return false
 	}
-	if _, err := validateAuthorizedConfiguration(view, message.GetEntries()); err != nil {
+	if _, err := view.validateAuthorizedConfiguration(message.GetEntries()); err != nil {
 		return false
 	}
 	to := view.roles[message.GetTo()]
@@ -49,7 +49,7 @@ func retiredOutboundSource(view *authorityView, message *pb.Message) bool {
 // The exact committed removal and current sender role are both mandatory;
 // an enrolled learner, unknown destination or unauthorized configuration is
 // not an expected stale message.
-func retiredOutboundDestination(view *authorityView, message *pb.Message) bool {
+func (view *authorityView) retiredOutboundDestination(message *pb.Message) bool {
 	if view == nil || message == nil || !exactCompletedGrantCut(view.roles, view.grant) ||
 		view.grant.SourceMember == 0 || message.GetTo() != view.grant.SourceMember {
 		return false
@@ -57,7 +57,7 @@ func retiredOutboundDestination(view *authorityView, message *pb.Message) bool {
 	if _, stillMember := view.roles[message.GetTo()]; stillMember {
 		return false
 	}
-	if _, err := validateAuthorizedConfiguration(view, message.GetEntries()); err != nil {
+	if _, err := view.validateAuthorizedConfiguration(message.GetEntries()); err != nil {
 		return false
 	}
 	from := view.roles[message.GetFrom()]

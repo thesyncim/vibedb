@@ -95,7 +95,7 @@ func appendRemoteStepRequest(
 		action.Kind > ActionComplete {
 		return shardcontrol.Request{}, ErrRemoteExecution
 	}
-	target, err := remoteActionTarget(plan, observed, action)
+	target, err := plan.remoteActionTarget(observed, action)
 	if err != nil {
 		return shardcontrol.Request{}, err
 	}
@@ -119,7 +119,7 @@ func appendRemoteStepRequestForTarget(
 		AdmissionRevision: observed.Catalog.Generation(),
 		Sequence:          remoteActionWitnessSequence(action), Target: target,
 	}
-	payload.SourceNode, err = remoteObservationSourceNode(plan, observed)
+	payload.SourceNode, err = plan.remoteObservationSourceNode(observed)
 	if err != nil {
 		return shardcontrol.Request{}, err
 	}
@@ -160,9 +160,7 @@ func appendRemoteStepRequestForTarget(
 	payload.PredecessorDigest = remoteStepPredecessorDigest(payload)
 	if action.Kind == ActionPruneRetained {
 		if !observed.OlderCatalogDrained || observed.Certificate == nil ||
-			!validRetainedPruneCertificate(
-				plan, observed.Catalog, *observed.Certificate, observed.RetainedPruneCertificate,
-			) {
+			!plan.validRetainedPruneCertificate(observed.Catalog, *observed.Certificate, observed.RetainedPruneCertificate) {
 			return shardcontrol.Request{}, ErrRemoteExecution
 		}
 		payload.RetainedPrune, err = gateway.AppendRetainedPruneCertificate(
@@ -248,7 +246,7 @@ func remoteStepPredecessorDigest(payload remoteStepPayload) [32]byte {
 	return result
 }
 
-func remoteObservationSourceNode(plan *Plan, observed Observation) (rafttransport.NodeID, error) {
+func (plan *Plan) remoteObservationSourceNode(observed Observation) (rafttransport.NodeID, error) {
 	if observed.SourceNode != (rafttransport.NodeID{}) {
 		return observed.SourceNode, nil
 	}

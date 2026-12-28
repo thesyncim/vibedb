@@ -27,8 +27,7 @@ type rf3ChildPreparer struct {
 	snapshot string
 }
 
-func newRF3ChildPreparer(
-	registry *rf3SplitChildPathRegistry,
+func (registry *rf3SplitChildPathRegistry) newChildPreparer(
 	local rafttransport.NodeID,
 	peer, native, control, snapshot net.Addr,
 ) (*rf3ChildPreparer, error) {

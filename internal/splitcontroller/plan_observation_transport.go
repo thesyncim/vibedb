@@ -138,7 +138,7 @@ func (service *PlanObservationService) Serve(
 		if response.Stage, err = appendOptionalStage(cut.Stage); err != nil {
 			return err
 		}
-		response.Runtime = appendWireChildObservation(cut.Runtime)
+		response.Runtime = cut.Runtime.wire()
 		if response.Runtime != nil {
 			response.Ready = make([]planObservationWireServingState, len(cut.Runtime.ReadyReplicas))
 			for index := range cut.Runtime.ReadyReplicas {
@@ -603,7 +603,7 @@ func sameChildObservationBase(left, right ChildObservation) bool {
 		left.WALBinding == right.WALBinding && left.RuntimeIdentity == right.RuntimeIdentity
 }
 
-func cloneChildPlanRuntime(runtime *ChildObservation) *ChildObservation {
+func (runtime *ChildObservation) clone() *ChildObservation {
 	if runtime == nil {
 		return nil
 	}

@@ -710,7 +710,7 @@ func validatePrepareRF3(input prepareRF3Manifest) (raftstore.Identity, sqldriver
 		}
 		var roster [rf3ManifestMembers]rf3ManifestMember
 		copy(roster[:], members)
-		if err := validateRF3ReadAuthority(input.ReadAuthority, []rf3ManifestGroup{{
+		if err := input.ReadAuthority.validate([]rf3ManifestGroup{{
 			Members: roster, MemberCount: uint8(len(members)),
 		}}, input.DevelopmentOnly); err != nil {
 			return bad()

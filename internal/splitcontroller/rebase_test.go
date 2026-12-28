@@ -414,12 +414,12 @@ func testRetainedPruneCertificateAt(
 	}
 	drain, err := coordinator.CertifyClusterCatalogDrain(
 		context.Background(),
-		clusterPlanCatalogDrainRequest(planCatalogDrainRequestAt(plan, published.Generation(), digest)),
+		clusterPlanCatalogDrainRequest(plan.catalogDrainRequestAt(published.Generation(), digest)),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certificate, err := deriveRetainedPruneCertificate(plan, published, cutover, drain)
+	certificate, err := plan.deriveRetainedPruneCertificate(published, cutover, drain)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +448,7 @@ func testSourceServingState(
 			ReplicaSetVersion:      state.ReplicaSetVersion,
 			ActivePolicyGeneration: binding.ActivePolicyGeneration, ProtectionEpoch: binding.ProtectionEpoch,
 			OwnershipEpoch: binding.OwnershipEpoch, SchemaGeneration: binding.SchemaGeneration,
-			RelationManifestDigest: planRelationManifestDigest(plan), RoutingVersion: binding.RoutingVersion,
+			RelationManifestDigest: plan.relationManifestDigest(), RoutingVersion: binding.RoutingVersion,
 			RouteGeneration: binding.RouteGeneration,
 		},
 		Status: raftmember.RuntimeStatus{

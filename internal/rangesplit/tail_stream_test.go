@@ -111,7 +111,7 @@ func TestTailBatchWireRejectsBoundsCorruptionAndTrailingBytes(t *testing.T) {
 		changed := bytes.Clone(raw)
 		changed[offset] ^= 1
 		workspace := &TailBatchCodecWorkspace{}
-		tailBatchWireDigest(workspace, changed[:len(changed)-32])
+		workspace.wireDigest(changed[:len(changed)-32])
 		copy(changed[len(changed)-32:], workspace.digest[:])
 		if _, openErr := OpenTailBatch(changed); !errors.Is(openErr, ErrTailBatchWire) {
 			t.Fatalf("semantic %s error=%v", name, openErr)

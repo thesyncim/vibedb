@@ -14,9 +14,8 @@ import (
 	pb "go.etcd.io/raft/v3/raftpb"
 )
 
-func stageSettlementLocked[Batch appliedBatchView](
+func (s batchSettlement[Batch]) stageLocked(
 	registry *Registry,
-	batch Batch,
 	ownerEpoch uint64,
 	work *settlementWorkspace,
 	filterPosition bool,
@@ -24,6 +23,7 @@ func stageSettlementLocked[Batch appliedBatchView](
 	shardMask uint64,
 	wantShard uint64,
 ) (attemptCount, entryCount, lookupCount int, err error) {
+	batch := s.batch
 	attempts := &work.attempts
 	entries := &work.entries
 	lookups := &work.lookups
@@ -181,12 +181,12 @@ func stageSettlementLocked[Batch appliedBatchView](
 	return attemptCount, entryCount, lookupCount, nil
 }
 
-func lookupSettlementBatch[Batch appliedBatchView](
+func (s batchSettlement[Batch]) lookup(
 	registry *Registry,
-	batch Batch,
 	work *settlementWorkspace,
 	lookupCount int,
 ) error {
+	batch := s.batch
 	attempts := &work.attempts
 	entries := &work.entries
 	lookups := &work.lookups

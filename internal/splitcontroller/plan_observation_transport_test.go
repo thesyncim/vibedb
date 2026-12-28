@@ -71,7 +71,7 @@ func (provider *planObservationTestProvider) ObserveSplitChild(
 		Kind: planObservationChild, TargetMember: member, Request: request,
 	})
 	serving := servingForPlanObservation(request, member, 41)
-	runtime := cloneChildPlanRuntime(provider.runtime)
+	runtime := provider.runtime.clone()
 	if runtime == nil {
 		return ChildPlanObservation{RequestDigest: request.RequestDigest}, nil
 	}

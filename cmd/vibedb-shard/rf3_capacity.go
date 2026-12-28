@@ -24,8 +24,7 @@ import (
 // control endpoint. The schema activator is the dynamic group authority, so a
 // reload cannot leave a startup-only source list behind. Cold groups are
 // included while their bootstrap control service still owns the target.
-func newRF3CapacitySourceDirectory(
-	schemas *rf3SchemaActivator,
+func (schemas *rf3SchemaActivator) newCapacitySourceDirectory(
 	cold []*preparedColdRF3Group,
 	node func(context.Context) (replicacontrol.NodeCapacity, error),
 	nodeWithSamples func(context.Context, replicacontrol.CapacityRequest, []replicacontrol.CapacitySourceSample) (replicacontrol.NodeCapacity, error),

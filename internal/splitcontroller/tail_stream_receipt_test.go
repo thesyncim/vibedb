@@ -89,7 +89,7 @@ func TestTailStreamResumesDurablePendingReceiptThroughRealChildActions(t *testin
 	if err != nil || !ok || !pending.ResumesTailBatch(before, batch) {
 		t.Fatalf("pending receipt: present=%v error=%v", ok, err)
 	}
-	resolved, err := ResolveLocalTailStreamTarget(plan, set, 1, actions)
+	resolved, err := plan.ResolveLocalTailStreamTarget(set, 1, actions)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -16,7 +16,7 @@ func TestShardControlServiceRejectsGatewayControllerTrigger(t *testing.T) {
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: snapshot, SourceState: state}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}

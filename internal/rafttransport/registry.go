@@ -581,7 +581,7 @@ func NewStaticRegistryWithDirectory(
 	registry.peerDigest = physicalPeerDigest(physical)
 	registry.directoryRevision = directoryRevision
 	registry.publishDynamic(&dynamicEnrollment{
-		physical:          clonePhysicalPeers(physical),
+		physical:          cloneEnrollmentTable(physical),
 		peerDigest:        registry.peerDigest,
 		directoryRevision: directoryRevision,
 	})
@@ -600,7 +600,7 @@ func NewNodeRegistryWithDirectory(local NodeID, members []Member, peers []Physic
 	if err != nil {
 		return nil, err
 	}
-	current := cloneDynamicEnrollment(registry.dynamic.Load())
+	current := registry.dynamic.Load().clone()
 	current.nodes, current.members = registry.nodes, registry.members
 	current.localMembers, current.digests, current.authorities = registry.localMembers, registry.digests, registry.authorities
 	current.memberCount = len(registry.nodes)

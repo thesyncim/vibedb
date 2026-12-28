@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
+	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/raftstore"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/rf3testfixture"
@@ -308,14 +309,14 @@ func TestServeRF3NodeLogThreeServersRestart(t *testing.T) {
 			serving.reloadPath = filepath.Join(inputs[i].Root, "serve-rf3.vibejson")
 			serving.reloadSignals = reloads[i]
 			go func() {
-				done <- servePreparedRF3WithListenAndDiagnostics(ctx, serving, func(network, address string) (net.Listener, error) {
+				done <- servePreparedRF3WithExecutionLanesAndGateway(ctx, serving, rf3DefaultExecutionLanes, func(network, address string) (net.Listener, error) {
 					listener := listeners[address]
 					if network != "tcp" || listener == nil {
 						return nil, errors.New("unexpected node listener")
 					}
 					delete(listeners, address)
 					return listener, nil
-				}, diagnostics[i])
+				}, nil, diagnostics[i])
 			}()
 		}
 		// Always drain the servers, including when leader qualification fails.
@@ -508,4 +509,26 @@ func TestPrepareRF3NodeCrossesInitialWaveBound(t *testing.T) {
 	if err := provisionRF3Node(input); !errors.Is(err, errPrepareRF3) {
 		t.Fatalf("existing root accepted: %v", err)
 	}
+}
+
+func rf3CommandFenceFromManifestGroup(t testing.TB, manifest rf3Manifest, index int) raftservice.CommandFence {
+	t.Helper()
+	bundles := manifest.groupBundles()
+	if index < 0 || index >= len(bundles) {
+		t.Fatalf("RF3 command fence group index %d is outside %d groups", index, len(bundles))
+	}
+	base, applyIdentity, err := loadRF3RetainedIdentities(manifest.withGroup(bundles[index]))
+	if err != nil {
+		t.Fatalf("load RF3 command fence identities for group %d: %v", index, err)
+	}
+	digest, err := sqldriver.ReplicatedSchemaManifest(base, applyIdentity.Placement, nil)
+	if err != nil {
+		t.Fatalf("derive RF3 command fence schema for group %d: %v", index, err)
+	}
+	command := commandFenceFromPublication(base.Binding.Authority,
+		raftmember.RuntimeIdentity{RelationManifestDigest: digest}, 1)
+	if !command.Valid() {
+		t.Fatalf("derived RF3 command fence for group %d is invalid: %+v", index, command)
+	}
+	return command
 }

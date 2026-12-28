@@ -114,12 +114,12 @@ func (p *RetainedPruner) confirmOrAdvancePending(
 			return ErrRetainedPrune
 		}
 		next := p.cursor
-		advanceRetainedCursorPublication(&next, entry)
+		next.advancePublication(entry)
 		return p.persistCursor(next, persist)
 	}
 	next := p.cursor
 	next.phase = RetainedPruneScan
-	advanceRetainedCursorPublication(&next, entry)
+	next.advancePublication(entry)
 	next.scanAfter = p.cursor.resumeAfter
 	next.resumeAfter = nil
 	next.pendingKeys = nil
@@ -205,7 +205,7 @@ func (cursor *RetainedPruneCursor) hasPendingRows() bool {
 		cursor.pendingCount != 0 && cursor.pendingCount <= replication.MaxMutations
 }
 
-func validPendingPruneKeys(cursor *RetainedPruneCursor) bool {
+func (cursor *RetainedPruneCursor) validPendingPruneKeys() bool {
 	if !cursor.hasPendingRows() {
 		return false
 	}
@@ -255,7 +255,7 @@ func (p *RetainedPruner) hashPruneBatchAt(
 	if len(keys) != len(documents) {
 		return [sha256.Size]byte{}
 	}
-	h := retainedPruneHasher(workspace)
+	h := workspace.resetHasher()
 	_, _ = h.Write(retainedPruneBatchDomain)
 	_, _ = h.Write(p.cursor.plan[:])
 	_, _ = h.Write(p.cursor.cutover[:])

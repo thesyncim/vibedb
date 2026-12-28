@@ -116,7 +116,7 @@ func newStagedSplitChildFixture(t *testing.T, salt byte) stagedSplitChildFixture
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = sourceStore.Close() })
-	actions, err := NewLocalSourceActions(sourceStore, source.machine, source.capture)
+	actions, err := sourceStore.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}

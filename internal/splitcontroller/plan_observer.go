@@ -234,7 +234,7 @@ func (observer *CoherentPlanObserver) observeCut(
 		}
 		request := requests[index]
 		if index == sourceIndex {
-			cut, chosen, leaderMember, ok := selectSourceCut(plan, results[index].source, selection)
+			cut, chosen, leaderMember, ok := plan.selectSourceCut(results[index].source, selection)
 			if !ok {
 				return Observation{}, 0, 0, false, fmt.Errorf("%w: no source member answered", ErrPlanObservation)
 			}
@@ -262,7 +262,7 @@ func (observer *CoherentPlanObserver) observeCut(
 			observed.Stages[request.Child] = &copy
 		}
 		if cut.Runtime != nil {
-			observed.Children[request.Child] = cloneChildPlanRuntime(cut.Runtime)
+			observed.Children[request.Child] = cut.Runtime.clone()
 		}
 	}
 
@@ -278,7 +278,7 @@ func (observer *CoherentPlanObserver) observeCut(
 		return Observation{}, 0, 0, true, fmt.Errorf("%w: catalog moved during observation", ErrPlanObservation)
 	}
 	if stage == catalogTarget {
-		drainRequest := planCatalogDrainRequestAt(plan, after.Generation(), catalogDigest)
+		drainRequest := plan.catalogDrainRequestAt(after.Generation(), catalogDigest)
 		proof, proofErr := observer.drain.ObservePlanCatalogDrain(ctx, drainRequest)
 		if proofErr != nil {
 			return Observation{}, 0, 0, false, proofErr
@@ -295,9 +295,7 @@ func (observer *CoherentPlanObserver) observeCut(
 		if observed.Certificate == nil {
 			return Observation{}, 0, 0, false, fmt.Errorf("%w: published catalog without source cutover certificate", ErrPlanObservation)
 		}
-		pruneCertificate, certificateErr := deriveRetainedPruneCertificate(
-			plan, catalog, *observed.Certificate, proof.Certificate,
-		)
+		pruneCertificate, certificateErr := plan.deriveRetainedPruneCertificate(catalog, *observed.Certificate, proof.Certificate)
 		if certificateErr != nil {
 			return Observation{}, 0, 0, false, errors.Join(ErrPlanObservation, certificateErr)
 		}
@@ -315,8 +313,8 @@ func (observer *CoherentPlanObserver) observeCut(
 // Resume finds it behind the cursor. Once the split has an evidence owner,
 // only the owner's cut is used; without it the leader's (or the first) cut
 // is returned and Resume finds the owner unreachable.
-func selectSourceCut(
-	plan *Plan, cuts []SourcePlanObservation, selection SourceSelection,
+func (plan *Plan) selectSourceCut(
+	cuts []SourcePlanObservation, selection SourceSelection,
 ) (SourcePlanObservation, uint64, uint64, bool) {
 	if len(cuts) == 0 {
 		return SourcePlanObservation{}, 0, 0, false
@@ -418,8 +416,7 @@ func (plan *Plan) observationRequests(
 	if !ok {
 		return nil, 0, fmt.Errorf("%w: source control endpoints", ErrPlanObservation)
 	}
-	requests = append(requests, newPlanObservationRequest(
-		plan, catalog, catalogDigest, plan.source.Distribution, plan.source.Shard,
+	requests = append(requests, plan.newObservationRequest(catalog, catalogDigest, plan.source.Distribution, plan.source.Shard,
 		plan.source.AllocationGeneration, plan.retained, sourceEndpoints,
 	))
 	if requests[0].Command.Valid() {
@@ -449,8 +446,7 @@ func (plan *Plan) observationRequests(
 		if !found || len(endpoints) != int(plan.leaderCounts[child]) {
 			return nil, 0, fmt.Errorf("%w: child %d control endpoints", ErrPlanObservation, child)
 		}
-		requests = append(requests, newPlanObservationRequest(
-			plan, catalog, catalogDigest, plan.source.Distribution, identity.Shard,
+		requests = append(requests, plan.newObservationRequest(catalog, catalogDigest, plan.source.Distribution, identity.Shard,
 			identity.AllocationGeneration, child, endpoints,
 		))
 	}
@@ -481,8 +477,8 @@ func manifestControlEndpoints(
 	return nil, false
 }
 
-func newPlanObservationRequest(
-	plan *Plan, catalog *gateway.Snapshot, catalogDigest [sha256.Size]byte,
+func (plan *Plan) newObservationRequest(
+	catalog *gateway.Snapshot, catalogDigest [sha256.Size]byte,
 	distributionName distribution.DistributionName, shard distribution.ShardID,
 	allocation distribution.ShardAllocationGeneration, child uint8,
 	endpoints []distribution.EndpointID,
@@ -552,14 +548,14 @@ func appendObservationString(dst []byte, value string) []byte {
 	return append(dst, value...)
 }
 
-func planCatalogDrainRequest(
-	plan *Plan, catalogDigest [sha256.Size]byte,
+func (plan *Plan) catalogDrainRequest(
+	catalogDigest [sha256.Size]byte,
 ) PlanCatalogDrainRequest {
-	return planCatalogDrainRequestAt(plan, plan.next, catalogDigest)
+	return plan.catalogDrainRequestAt(plan.next, catalogDigest)
 }
 
-func planCatalogDrainRequestAt(
-	plan *Plan, generation uint64, catalogDigest [sha256.Size]byte,
+func (plan *Plan) catalogDrainRequestAt(
+	generation uint64, catalogDigest [sha256.Size]byte,
 ) PlanCatalogDrainRequest {
 	request := PlanCatalogDrainRequest{
 		Operation: plan.operation, CurrentGeneration: plan.planSourceGeneration(),

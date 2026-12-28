@@ -20,7 +20,7 @@ import (
 	"sync"
 )
 
-func newRF3PreparationSource(schemas *rf3SchemaActivator, registry *rafttransport.StaticRegistry, policy *serviceauthz.Policy, root string, deadline rafttransport.DeadlineFunc) (*nodecontrol.PreparationSourceService, error) {
+func (schemas *rf3SchemaActivator) newPreparationSource(registry *rafttransport.StaticRegistry, policy *serviceauthz.Policy, root string, deadline rafttransport.DeadlineFunc) (*nodecontrol.PreparationSourceService, error) {
 	if schemas == nil || registry == nil || policy == nil || root == "" {
 		return nil, nodecontrol.ErrControl
 	}

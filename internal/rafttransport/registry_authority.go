@@ -131,7 +131,7 @@ func (registry *StaticRegistry) installTransitionGrant(grant, expected membershi
 				grant.InitialReplicaSetVersion != current.version || !exactInitialGrantCut(current.roles, grant) {
 				return ErrReplicaSet
 			}
-		} else if current.grant != (membershipgrant.Grant{}) || !grantFitsCommittedCut(current, grant) {
+		} else if current.grant != (membershipgrant.Grant{}) || !current.grantFitsCommittedCut(grant) {
 			return ErrReplicaSet
 		}
 		if commit != nil {
@@ -148,7 +148,7 @@ func (registry *StaticRegistry) installTransitionGrant(grant, expected membershi
 	}
 }
 
-func grantFitsCommittedCut(current *authorityView, grant membershipgrant.Grant) bool {
+func (current *authorityView) grantFitsCommittedCut(grant membershipgrant.Grant) bool {
 	if current == nil || current.version < grant.InitialReplicaSetVersion {
 		return false
 	}
@@ -240,7 +240,7 @@ func (registry *StaticRegistry) RevokeTransitionGrant(expected membershipgrant.G
 	for {
 		current := slot.view.Load()
 		untouched := current.version == expected.InitialReplicaSetVersion &&
-			grantFitsCommittedCut(current, expected)
+			current.grantFitsCommittedCut(expected)
 		completed := current.version > expected.InitialReplicaSetVersion &&
 			exactCompletedGrantCut(current.roles, expected)
 		if (!untouched && !completed) || current.promotion != nil {
@@ -311,7 +311,7 @@ func (registry *StaticRegistry) publishCommittedAuthority(
 	if err != nil {
 		return err
 	}
-	if version < current.version || !validAdjacentRoles(current, roles) {
+	if version < current.version || !current.validAdjacentRoles(roles) {
 		return ErrReplicaSet
 	}
 	if replay == nil {
@@ -326,7 +326,15 @@ func (registry *StaticRegistry) publishCommittedAuthority(
 // publication allocation-free, while accepting other implementations without
 // ever comparing an interface whose dynamic value is not comparable.
 func sameConfigurationReplay(left, right raftmember.CommittedConfigurationReplay) bool {
-	return right == nil || reflect.TypeOf(right).Comparable() && left == right
+	if right == nil {
+		return true
+	}
+	if reflect.TypeOf(right).Kind() == reflect.Pointer {
+		return left == right
+	}
+	// A comparable struct can embed an interface holding a slice. Check
+	// the concrete value before comparing the two replay capabilities.
+	return reflect.ValueOf(right).Comparable() && left == right
 }
 
 func confMatchesRoles(conf *pb.ConfState, roles map[uint64]MemberRole) bool {
@@ -451,7 +459,7 @@ func (registry *StaticRegistry) rolesFromConf(
 	return roles, nil
 }
 
-func validAdjacentRoles(current *authorityView, next map[uint64]MemberRole) bool {
+func (current *authorityView) validAdjacentRoles(next map[uint64]MemberRole) bool {
 	grant := current.grant
 	if grant == (membershipgrant.Grant{}) {
 		return false

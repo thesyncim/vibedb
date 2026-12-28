@@ -70,7 +70,7 @@ func newControllerLoopFixture(t testing.TB, plan *Plan, snapshot *gateway.Snapsh
 	state := testSourceState(plan)
 	state.ReplicaSetVersion = 1
 	observed := Observation{Catalog: snapshot, SourceState: state, SourceStatus: testLeaderStatus(state), SourceNode: rafttransport.NodeID{1}}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -238,7 +238,7 @@ func (opener *gatewayShardControlOpener) openControlEndpointUntil(ctx context.Co
 		case opener.slots <- struct{}{}:
 			key := gatewayShardControlPoolKey{node: endpoint.Node, address: address}
 			if idle, ok, closed := opener.popIdle(key); ok {
-				return borrowReceiptConnection(opener, key, idle), nil
+				return opener.borrowReceiptConnection(key, idle), nil
 			} else if closed {
 				<-opener.slots
 				return nil, net.ErrClosed
@@ -271,12 +271,12 @@ func (opener *gatewayShardControlOpener) openShardControlAt(
 		release()
 		return nil, net.ErrClosed
 	} else if ok {
-		return newGatewayPooledPeerConnection(opener, key, idle.conn, idle.tlsGen, true, release), nil
+		return opener.newPooledPeerConnection(key, idle.conn, idle.tlsGen, true, release), nil
 	}
 	connection, tlsGen, err := opener.dialFresh(ctx, node, address)
 	if err != nil {
 		release()
 		return nil, err
 	}
-	return newGatewayPooledPeerConnection(opener, key, connection, tlsGen, false, release), nil
+	return opener.newPooledPeerConnection(key, connection, tlsGen, false, release), nil
 }

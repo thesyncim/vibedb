@@ -426,7 +426,7 @@ func (c *SourceCapture) decodeEntry(
 		return sourceCaptureEntry{}, ErrSourceCapture
 	}
 	record.Transitions = workspace.transitions[:count:count]
-	if !validSourceCaptureEntry(record) || c.hashEntry(record, workspace) != record.Digest {
+	if !record.valid() || c.hashEntry(record, workspace) != record.Digest {
 		return sourceCaptureEntry{}, ErrSourceCapture
 	}
 	return *record, nil
@@ -457,7 +457,7 @@ func (c *SourceCapture) hashHeader(
 	state replicatedstate.State,
 	workspace *SourceCaptureWorkspace,
 ) [32]byte {
-	h := captureHasher(workspace)
+	h := workspace.resetHasher()
 	_, _ = h.Write(sourceCaptureHeaderDomain)
 	_, _ = h.Write(c.partitioner.digest[:])
 	_, _ = h.Write(c.placement[:])
@@ -481,7 +481,7 @@ func (c *SourceCapture) hashEntry(
 	record *sourceCaptureEntry,
 	workspace *SourceCaptureWorkspace,
 ) [32]byte {
-	h := captureHasher(workspace)
+	h := workspace.resetHasher()
 	_, _ = h.Write(sourceCaptureEntryDomain)
 	_, _ = h.Write(c.partitioner.digest[:])
 	_, _ = h.Write(c.placement[:])
@@ -575,7 +575,7 @@ func (c *SourceCapture) hashFinish(
 	publication sourceCapturePublication,
 	workspace *SourceCaptureWorkspace,
 ) [sha256.Size]byte {
-	h := captureHasher(workspace)
+	h := workspace.resetHasher()
 	_, _ = h.Write(sourceCaptureFinishDomain)
 	_, _ = h.Write(c.partitioner.digest[:])
 	_, _ = h.Write(c.placement[:])
@@ -605,7 +605,7 @@ func hashBeforeWitness(h hash.Hash, fixed *[144]byte, witness TailBeforeWitness)
 	_, _ = h.Write(fixed[:45])
 }
 
-func captureHasher(workspace *SourceCaptureWorkspace) hash.Hash {
+func (workspace *SourceCaptureWorkspace) resetHasher() hash.Hash {
 	if workspace.hasher == nil {
 		workspace.hasher = sha256.New()
 	}
@@ -624,7 +624,7 @@ func hashOptionalCaptureFrame(h hash.Hash, size *[8]byte, value []byte) {
 	hashTailFrame(h, size, value)
 }
 
-func validSourceCaptureEntry(record *sourceCaptureEntry) bool {
+func (record *sourceCaptureEntry) valid() bool {
 	return record.Applied != 0 && record.Applied != math.MaxUint64 &&
 		record.Term != 0 && record.Term != math.MaxUint64 &&
 		record.BeforeOwnershipEpoch != 0 && record.AfterOwnershipEpoch != 0 &&

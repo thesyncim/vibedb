@@ -1477,28 +1477,6 @@ func rf3CommandFenceFromApply(t testing.TB, apply *sqldriver.ReplicatedApply) ra
 	return command
 }
 
-func rf3CommandFenceFromManifestGroup(t testing.TB, manifest rf3Manifest, index int) raftservice.CommandFence {
-	t.Helper()
-	bundles := manifest.groupBundles()
-	if index < 0 || index >= len(bundles) {
-		t.Fatalf("RF3 command fence group index %d is outside %d groups", index, len(bundles))
-	}
-	base, applyIdentity, err := loadRF3RetainedIdentities(manifest.withGroup(bundles[index]))
-	if err != nil {
-		t.Fatalf("load RF3 command fence identities for group %d: %v", index, err)
-	}
-	digest, err := sqldriver.ReplicatedSchemaManifest(base, applyIdentity.Placement, nil)
-	if err != nil {
-		t.Fatalf("derive RF3 command fence schema for group %d: %v", index, err)
-	}
-	command := commandFenceFromPublication(base.Binding.Authority,
-		raftmember.RuntimeIdentity{RelationManifestDigest: digest}, 1)
-	if !command.Valid() {
-		t.Fatalf("derived RF3 command fence for group %d is invalid: %+v", index, command)
-	}
-	return command
-}
-
 // probeRF3CommandMemberAtContextDeadline is used only by failure diagnostics.
 // The ordinary probe above intentionally keeps its historical rolling socket
 // deadline; this variant makes the diagnostic's shared context deadline cover

@@ -74,7 +74,7 @@ func TestNewPlanBindsExactCatalogAndChildRuntimeIdentity(t *testing.T) {
 	split.ChildCount = 3
 	split.RetainedChild = 2
 	state := testSourceState(plan)
-	action, err := Reconcile(plan, Observation{
+	action, err := plan.Reconcile(Observation{
 		Catalog: plan.sourceSnapshotForTest(t), SourceState: state,
 		SourceStatus: testLeaderStatus(state),
 	})
@@ -243,7 +243,7 @@ func TestControlLoopStateIsFixedAndWarmAwaitAllocatesZero(t *testing.T) {
 	plan, snapshot, _, _ := testPlan(t)
 	observed := Observation{Catalog: snapshot, SourceState: testSourceState(plan)}
 	if allocations := testing.AllocsPerRun(1_000, func() {
-		action, err := Reconcile(plan, observed)
+		action, err := plan.Reconcile(observed)
 		if err != nil || action.Kind != ActionAwaitSourceLeader {
 			panic("unexpected reconcile result")
 		}
@@ -255,12 +255,12 @@ func TestControlLoopStateIsFixedAndWarmAwaitAllocatesZero(t *testing.T) {
 func TestReconcileStartsOnlyFromExactSourceLeader(t *testing.T) {
 	plan, snapshot, _, _ := testPlan(t)
 	state := testSourceState(plan)
-	action, err := Reconcile(plan, Observation{Catalog: snapshot, SourceState: state})
+	action, err := plan.Reconcile(Observation{Catalog: snapshot, SourceState: state})
 	if err != nil || action.Kind != ActionAwaitSourceLeader {
 		t.Fatalf("without leader action = %+v, err = %v", action, err)
 	}
 	status := testLeaderStatus(state)
-	action, err = Reconcile(plan, Observation{
+	action, err = plan.Reconcile(Observation{
 		Catalog: snapshot, SourceState: state, SourceStatus: status,
 	})
 	if err != nil || action.Kind != ActionStartCapture {
@@ -269,7 +269,7 @@ func TestReconcileStartsOnlyFromExactSourceLeader(t *testing.T) {
 
 	stale := state
 	stale.Binding.RouteGeneration--
-	if _, err := Reconcile(plan, Observation{
+	if _, err := plan.Reconcile(Observation{
 		Catalog: snapshot, SourceState: stale, SourceStatus: status,
 	}); !errors.Is(err, ErrTopologyConflict) {
 		t.Fatalf("stale source error = %v", err)
@@ -303,26 +303,26 @@ func TestReconcileBuildsThenStagesOnePassArtifacts(t *testing.T) {
 		Catalog: snapshot, SourceState: state, SourceStatus: testLeaderStatus(state),
 		Capture: capture,
 	}
-	action, err := Reconcile(plan, observed)
+	action, err := plan.Reconcile(observed)
 	if err != nil || action.Kind != ActionBuildArtifacts {
 		t.Fatalf("artifact action = %+v, err = %v", action, err)
 	}
 	set := testArtifactSet(t, plan, state)
 	observed.Artifacts = &set
-	action, err = Reconcile(plan, observed)
+	action, err = plan.Reconcile(observed)
 	if err != nil || action.Kind != ActionStageChild || action.Child != 1 {
 		t.Fatalf("stage action = %+v, err = %v", action, err)
 	}
 
 	set.Children[1].Descriptor.AllocationGeneration++
-	if _, err := Reconcile(plan, observed); !errors.Is(err, ErrTopologyConflict) {
+	if _, err := plan.Reconcile(observed); !errors.Is(err, ErrTopologyConflict) {
 		t.Fatalf("changed artifact allocation error = %v", err)
 	}
 	set = testArtifactSet(t, plan, state)
 	set.Partition.RouteGeneration++
 	set.Children[1].Source.RouteGeneration++
 	observed.Artifacts = &set
-	if _, err := Reconcile(plan, observed); !errors.Is(err, ErrTopologyConflict) {
+	if _, err := plan.Reconcile(observed); !errors.Is(err, ErrTopologyConflict) {
 		t.Fatalf("changed artifact route generation error = %v", err)
 	}
 }

@@ -26,6 +26,31 @@ func persistGatewaySplitPlacement(p sqldriver.ReplicatedPlacementProfile) persis
 	}
 }
 
+func TestGatewaySplitSourceRegistrationIdentity(t *testing.T) {
+	source := gatewaySplitSource{LocalIndexes: []store.IndexDefinition{{Name: "index", Paths: []string{"a"}}}}
+	source.Template.ShardKeys = []string{"key"}
+	other := source
+	other.LocalIndexes = []store.IndexDefinition{{Name: "index", Paths: []string{"a"}}}
+	other.Template.ShardKeys = slices.Clone(source.Template.ShardKeys)
+	if !source.equal(other) {
+		t.Fatal("identical provisioning data differed")
+	}
+	other.LocalIndexes[0].Paths[0] = "b"
+	if source.equal(other) {
+		t.Fatal("changed index path matched")
+	}
+	other.LocalIndexes[0].Paths[0] = "a"
+	other.Template.ShardKeys[0] = "second"
+	if source.equal(other) {
+		t.Fatal("changed template shard key matched")
+	}
+	other.Template = source.Template
+	other.Placement.ShardKeys = []string{}
+	if source.equal(other) {
+		t.Fatal("absent and explicitly empty placement keys matched")
+	}
+}
+
 func TestGatewaySplitSourceCanonicalBounds(t *testing.T) {
 	_, persisted := gatewayReplicaManifestFixture(t)
 	_, source, profile, _ := gatewayHotSplitFactoryFixture(t)

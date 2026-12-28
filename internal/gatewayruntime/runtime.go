@@ -57,6 +57,7 @@ type SemanticTransport = gateway.ReplicatedRoundTripper
 // durable authority explicitly. DevStaticCatalog and DevPlaintext are the only
 // exceptions and are restricted to loopback development serving.
 type Config struct {
+	// Node services and promotion.
 	AbortLookup func(ReceiptOpener, serviceauthz.Authority) gateway.SplitAbortLookup
 	LocalCommit func(ReceiptOpener) gateway.DirectCommitLookup
 	// GroupLeaders reports new leaders of the groups this node hosts, if any.
@@ -70,26 +71,17 @@ type Config struct {
 	Prepared                    chan<- struct{}
 	Activation                  <-chan struct{}
 
-	CatalogPath               string
-	CatalogRouteSeedPath      string
-	DevStaticCatalog          bool
-	DevPlaintext              bool
-	CatalogBootstrapIfMissing bool
-
-	CatalogRelation       replication.RelationID
-	CatalogAttempts       int
-	CatalogAttemptTimeout time.Duration
-	CatalogSessionLease   time.Duration
+	// Catalog recovery and request identity.
+	CatalogPath           string
+	CatalogRouteSeedPath  string
 	CatalogSessionJournal string
-	CatalogClientID       replication.ID128
-	CatalogRetryHome      replication.RetryHome
-
 	// DurableAckKeyPath names the cluster-shared ACK derivation key. AckKey can
 	// be supplied directly by a supervisor that already opened and validated the
 	// key file; exactly one of the two is required in replicated mode.
 	DurableAckKeyPath string
 	AckKey            gateway.DurableRequestAckDerivationKey
 
+	// Shard transport and frontend listeners.
 	// Transport is shared by all semantic RF3 calls made by this frontend. It
 	// may select the local physical node owner and authenticated remote nodes.
 	// It is deliberately a ReplicatedRoundTripper so catalog and durable
@@ -98,52 +90,32 @@ type Config struct {
 	// until Drain and Close return, then close its local server and remote pool.
 	// When Transport is nil, Open creates and owns the standalone authenticated
 	// network pool from TLSProfile and ShardPeers.
-	Transport SemanticTransport
-	// RequireServiceDirectoryBinding is set by an embedded production frontend
-	// whose transport owns a local native receiver. Such a frontend must expose
-	// BindServiceDirectoryGate; silently accepting a transport without that
-	// seam would leave local calls on the static delegate policy after the
-	// catalog cut has been installed.
-	RequireServiceDirectoryBinding bool
-	ShardDial                      gateway.DialFunc
-
-	ListenAddress string
-	Listener      net.Listener
-
-	TLSCertificate      string
-	TLSKey              string
-	TLSRoots            string
-	TLSIdentityOID      string
-	TLSHandshakeTimeout time.Duration
-	TLSProfile          *rafttransport.PeerTLS
+	Transport      SemanticTransport
+	ShardDial      gateway.DialFunc
+	ShardPeers     []servicetls.Endpoint
+	ListenAddress  string
+	Listener       net.Listener
+	TLSCertificate string
+	TLSKey         string
+	TLSRoots       string
+	TLSIdentityOID string
+	TLSProfile     *rafttransport.PeerTLS
 	// NodeTLSProfile is the colocated storage node's live profile, exported
 	// only as certificate-expiry metrics. It is nil for a standalone gateway.
 	NodeTLSProfile      *rafttransport.PeerTLS
 	AuthorizationPolicy string
-	InternalAuthority   serviceauthz.Authority
 	Authorization       *serviceauthz.Policy
-	MaxConnections      int
-	MaxHandshakes       int
-	MaxShardConnections int
-	MaxShardHandshakes  int
-	ShardPeers          []servicetls.Endpoint
-
-	MaxNativeReadConcurrency    int
-	MaxNativeReadBytes          uint64
-	MaxNativeScatterConcurrency int
+	InternalAuthority   serviceauthz.Authority
 
 	// Optional PostgreSQL frontend. Loopback-only with Trust auth when PGUsers
 	// is empty; non-loopback addresses require both PGTLSConfig and PGUsers
 	// (SCRAM-SHA-256 with explicit per-user SQL capability subsets). Its
 	// journals are derived from CatalogSessionJournal.
-	PGListenAddress                   string
-	PGDDLSocket                       string
-	PGTLSConfig                       *tls.Config
-	PGUsers                           []PGUserCredential
-	PGDatabase                        string
-	PGMaxConnections                  int
-	PGIdleInTransactionSessionTimeout time.Duration
-	PGStatementTimeout                time.Duration
+	PGListenAddress string
+	PGDDLSocket     string
+	PGTLSConfig     *tls.Config
+	PGUsers         []PGUserCredential
+	PGDatabase      string
 	// NotificationBus optionally overrides the cluster LISTEN/NOTIFY broker
 	// attached to the PostgreSQL endpoint. When nil, multi-gateway runtimes
 	// with authenticated gateway-control peers automatically attach a
@@ -155,6 +127,7 @@ type Config struct {
 	// (<CatalogSessionJournal>.rbac) is opened. A cluster gateway ignores
 	// it: roles live in the replicated catalog.
 	RBACStore sqldriver.RBACStore
+
 	// Optional HTTP observability endpoint serving /healthz, /readyz,
 	// Prometheus /metrics, /debug/v1/stat_statements, and /debug/v1/stat_activity.
 	// Loopback-only unless MetricsHTTPTLSConfig is set.
@@ -169,6 +142,20 @@ type Config struct {
 	// next to CatalogSessionJournal, falling back to an in-memory CAS store).
 	UpgradeCoordinator *UpgradeCoordinator
 	UpgradeStatePath   string
+	// Optional hard process memory and filesystem free-space admission guard.
+	// When set, Executor enforces watermarks on reads/writes and /metrics
+	// exports live resource gauges and rejection counters.
+	ResourceGuard *resourceguard.Guard
+	// Optional node-owned metric families appended to /metrics.
+	NodeMetrics func(*bytes.Buffer)
+	Logf        func(format string, args ...any)
+	// Clock is the process Hybrid Logical Clock of an embedded frontend: the
+	// same clock its co-located shard owners emit closed timestamps from, so a
+	// ReadStale cut and the watermarks it is compared with share one time
+	// base. Nil gives the replicated executor its own clock.
+	Clock *hlc.Clock
+
+	// Catalog and controller dependencies.
 	// Optional CAS-fenced controller lease elector. When set, its live
 	// leadership status and monotonic epoch are exposed on /metrics and the
 	// lease is gracefully released during BeginFrontendDrain.
@@ -176,32 +163,16 @@ type Config struct {
 	// LedgerSplits enrolls dedicated parent and successor sets. The gateway
 	// binds the catalog authority and owns these controllers until shutdown.
 	LedgerSplits []*gateway.RequestLedgerSplitController
-	// Optional hard process memory and filesystem free-space admission guard.
-	// When set, Executor enforces watermarks on reads/writes and /metrics
-	// exports live resource gauges and rejection counters.
-	ResourceGuard *resourceguard.Guard
-	// Optional node-owned metric families appended to /metrics.
-	NodeMetrics func(*bytes.Buffer)
-	// Optional slow-query threshold. When > 0, reads and writes taking at least
-	// this duration emit a structured slow_query log line via Logf.
-	SlowQueryThreshold time.Duration
-	// Clock is the process Hybrid Logical Clock of an embedded frontend: the
-	// same clock its co-located shard owners emit closed timestamps from, so a
-	// ReadStale cut and the watermarks it is compared with share one time
-	// base. Nil gives the replicated executor its own clock.
-	Clock *hlc.Clock
 	// A participant forwards DDL once to this exact authenticated gateway
 	// principal. The owner retains the only schema journal and recovery loop.
 	DDLOwnerAddress string
 	DDLOwnerNode    rafttransport.NodeID
-
-	TableCatalogs []string
+	TableCatalogs   []string
 	// TableCatalogsPath is a fixed manifest path whose canonical array of
 	// provisioned table fragments is read once at Open by the controller owner.
 	// Live provisioning can update that file without changing runtime config.
 	TableCatalogsPath          string
 	HotShardCapacityPath       string
-	HotShardInterval           time.Duration
 	ReplicaControlManifestPath string
 	// ControlDirectory is the authenticated catalog directory reader used to
 	// refresh shard-control and gateway-drain endpoints while this frontend is
@@ -229,30 +200,48 @@ type Config struct {
 	// transport, then validates a fresh authority cut against that source
 	// floor. There is no static gateway fallback.
 	CanonicalFrontendDrainRuntimeSource FrontendDrainRuntimeCutSource
+	// ScalingProvisioner and ScalingEnrollment are the authenticated physical
+	// target and public preparation-spec adapters. They are supplied by the
+	// node-control/bootstrap owner; a missing adapter leaves a durable operator
+	// blocker and never activates a learner from a guessed manifest.
+	ScalingProvisioner   gateway.NodeProvisioner
+	ScalingReadiness     ScalingNodeReadiness
+	ScalingEnrollment    ScalingEnrollmentBuilder
+	BackupRepositoryPath string
+	SchemaRolloutPlan    string
+
+	// Identity and admission limits.
 	// FrontendDrainIdentity binds admission-drain acknowledgements to the
 	// catalog gateway participant and its physical-node incarnation. A
 	// supervisor restoring a durable NodeDraining record should provide this
 	// identity; Open also discovers the lifecycle from ControlDirectory when
 	// one is available.
-	FrontendDrainIdentity    FrontendDrainIdentity
-	FrontendAdmissionDrained bool
-	// ControlParticipantOnly serves authenticated catalog drain requests for
-	// this admitting frontend without starting autonomous topology controllers.
-	// Every manifest must list the full roster of admitting gateway principals;
-	// only the designated controller frontend leaves this false.
-	ControlParticipantOnly bool
-	// ScalingProvisioner and ScalingEnrollment are the authenticated physical
-	// target and public preparation-spec adapters. They are supplied by the
-	// node-control/bootstrap owner; a missing adapter leaves a durable operator
-	// blocker and never activates a learner from a guessed manifest.
-	ScalingProvisioner        gateway.NodeProvisioner
-	ScalingReadiness          ScalingNodeReadiness
-	ScalingEnrollment         ScalingEnrollmentBuilder
-	BackupRepositoryPath      string
-	BackupMaxBackups          int
-	BackupMaxArtifacts        int
-	BackupMaxArtifactBytes    uint64
-	BackupMaxDiskBytes        uint64
+	FrontendDrainIdentity             FrontendDrainIdentity
+	CatalogClientID                   replication.ID128
+	CatalogRetryHome                  replication.RetryHome
+	CatalogAttempts                   int
+	CatalogAttemptTimeout             time.Duration
+	CatalogSessionLease               time.Duration
+	TLSHandshakeTimeout               time.Duration
+	MaxConnections                    int
+	MaxHandshakes                     int
+	MaxShardConnections               int
+	MaxShardHandshakes                int
+	MaxNativeReadConcurrency          int
+	MaxNativeReadBytes                uint64
+	MaxNativeScatterConcurrency       int
+	PGMaxConnections                  int
+	PGIdleInTransactionSessionTimeout time.Duration
+	PGStatementTimeout                time.Duration
+	BackupMaxBackups                  int
+	BackupMaxArtifacts                int
+	BackupMaxArtifactBytes            uint64
+	BackupMaxDiskBytes                uint64
+
+	// Optional slow-query threshold. When > 0, reads and writes taking at least
+	// this duration emit a structured slow_query log line via Logf.
+	SlowQueryThreshold        time.Duration
+	HotShardInterval          time.Duration
 	ControllerInterval        time.Duration
 	FrontendDrainGracePeriod  time.Duration
 	DistributedTxnIdleTimeout time.Duration
@@ -264,10 +253,25 @@ type Config struct {
 	// recovery passes that intent conflicts trigger on this gateway
 	// (gateway.DefaultInteractiveRecoveryInterval when zero).
 	DistributedTxnRecoveryInterval time.Duration
-	SchemaRolloutPlan              string
-	SchemaRolloutOnce              bool
 
-	Logf func(format string, args ...any)
+	// Catalog and serving modes.
+	CatalogRelation           replication.RelationID
+	DevStaticCatalog          bool
+	DevPlaintext              bool
+	CatalogBootstrapIfMissing bool
+	SchemaRolloutOnce         bool
+	FrontendAdmissionDrained  bool
+	// RequireServiceDirectoryBinding is set by an embedded production frontend
+	// whose transport owns a local native receiver. Such a frontend must expose
+	// BindServiceDirectoryGate; silently accepting a transport without that
+	// seam would leave local calls on the static delegate policy after the
+	// catalog cut has been installed.
+	RequireServiceDirectoryBinding bool
+	// ControlParticipantOnly serves authenticated catalog drain requests for
+	// this admitting frontend without starting autonomous topology controllers.
+	// Every manifest must list the full roster of admitting gateway principals;
+	// only the designated controller frontend leaves this false.
+	ControlParticipantOnly bool
 }
 
 // Runtime owns one complete gateway frontend and its durable recovery state.
@@ -278,14 +282,20 @@ type Config struct {
 type Runtime struct {
 	config Config
 
-	exec           *gateway.Executor
-	holder         *gateway.CatalogHolder
-	authority      *gateway.ReplicatedCatalogAuthority
-	replicated     *gateway.ReplicatedExecutor
-	replicatedPool *gateway.AuthenticatedReplicatedClient
-	data           *gateway.ReplicatedDataReader
-	durable        durableRequestService
+	// Catalog, execution and durable recovery.
+	exec             *gateway.Executor
+	holder           *gateway.CatalogHolder
+	authority        *gateway.ReplicatedCatalogAuthority
+	replicated       *gateway.ReplicatedExecutor
+	replicatedPool   *gateway.AuthenticatedReplicatedClient
+	data             *gateway.ReplicatedDataReader
+	durable          durableRequestService
+	routeSeedControl *gateway.ReplicatedCatalogRouteSeedControl
+	distDecisions    *gateway.ReplicatedDecisionStore
+	distCoord        *distributedtxn.InteractiveCoordinator
+	distParticipants *gateway.ReplicatedShardParticipantStore
 
+	// Frontend admission.
 	clientTLS   *gateway.ClientTLS
 	shardTLS    *servicetls.Client
 	tlsReloader *servicetls.CredentialReloader // nil unless open loaded TLSProfile from files
@@ -293,29 +303,38 @@ type Runtime struct {
 	frontend    *frontendAdmission
 	journalLock *os.File
 
-	routeSeedControl      *gateway.ReplicatedCatalogRouteSeedControl
-	pg                    interface{ Close() error }
-	notifyBus             atomic.Pointer[gateway.ClusterNotificationBus]
-	pgWriter              interface{ Close() error }
-	pgOptions             *PGEndpointOptions
-	pgPrepared            *pgwire.Server
-	pgPort                *promotionPort
-	pgWriterDone          <-chan struct{}
-	pgDDL                 func(context.Context, serviceauthz.Authority, string) error
-	pgDDLBatch            func(context.Context, serviceauthz.Authority, uint64, []string) error
-	pgRBACPublish         func(context.Context, serviceauthz.Authority, uint64, []byte) error
-	pgObjectPublish       func(context.Context, serviceauthz.Authority, string, []gateway.CatalogObjectChange) error
-	distDecisions         *gateway.ReplicatedDecisionStore
-	distCoord             *distributedtxn.InteractiveCoordinator
-	distParticipants      *gateway.ReplicatedShardParticipantStore
-	ddlForwardTLS         *servicetls.Client
-	ddlForwardOwner       *gatewayDDLForwardOwner
-	observabilityHTTP     *http.Server
-	observabilityListener net.Listener
-	observabilityDone     <-chan struct{}
-	liveObs               *LiveObservability
-	upgradeCoordinator    *UpgradeCoordinator
+	// PostgreSQL and DDL.
+	pg              interface{ Close() error }
+	notifyBus       atomic.Pointer[gateway.ClusterNotificationBus]
+	pgWriter        interface{ Close() error }
+	pgOptions       *PGEndpointOptions
+	pgPrepared      *pgwire.Server
+	pgPort          *promotionPort
+	pgWriterDone    <-chan struct{}
+	pgDDL           func(context.Context, serviceauthz.Authority, string) error
+	pgDDLBatch      func(context.Context, serviceauthz.Authority, uint64, []string) error
+	pgRBACPublish   func(context.Context, serviceauthz.Authority, uint64, []byte) error
+	pgObjectPublish func(context.Context, serviceauthz.Authority, string, []gateway.CatalogObjectChange) error
+	ddlForwardTLS   *servicetls.Client
+	ddlForwardOwner *gatewayDDLForwardOwner
+	schemaDDL       *gatewaySchemaDDLRuntime
+	// settleSchema finishes the open schema changes; on a node that is not
+	// the DDL owner it asks the owner to.
+	settleSchema   func(context.Context) error
+	schemaRecovery atomic.Pointer[schemaRecovery]
 
+	// Observability and backup.
+	observabilityHTTP             *http.Server
+	observabilityListener         net.Listener
+	observabilityDone             <-chan struct{}
+	liveObs                       *LiveObservability
+	upgradeCoordinator            *UpgradeCoordinator
+	distributedMetrics            *gateway.DistributedMetrics
+	distributedMetricsConcurrency int
+	backupOperator                gatewayBackupOperator
+	backupRepository              *clusterbackup.BackupRepository
+
+	// Control plane.
 	replicaControlManifest  *gatewayReplicaControlManifest
 	provisionedSplitSources []gatewayProvisionedSplitSource
 	provisioningCatalog     *gateway.Snapshot
@@ -332,47 +351,18 @@ type Runtime struct {
 	// preparedAckPhysicalOpener is an optional narrow seam for exercising the
 	// controller's physical prepared-ACK exchange without replacing the
 	// production shard-control opener. Production wiring leaves it nil and
-	// uses controlOpener below.
+	// uses controlOpener.
 	preparedAckPhysicalOpener frontendDrainPreparedAckPhysicalOpener
 	clusterControlOpener      *gatewayClusterControlOpener
 	drainCoordinator          *gateway.ClusterCatalogDrainCoordinator
-	controlDirectoryRefresh   controlRefreshGate
-	// Receivers that acknowledged frontendDrainAckedCut; owned by the refresh
-	// gate holder like the published digest below.
-	frontendDrainAckedCut           replication.Digest
-	frontendDrainAckedReceivers     map[frontendDrainAckedReceiver]struct{}
-	publishedFrontendDrainCutDigest replication.Digest
-	publishedFrontendDrainCutValid  bool
-	publishedFrontendDrainSource    publishedFrontendDrainSource
-	publishedFrontendDrainSourceOK  bool
-	controlRosterMu                 sync.Mutex
-	controlRoster                   atomic.Pointer[controlRosterSnapshot]
-	controlReadDeadline             rafttransport.DeadlineFunc
-	controlWriteDeadline            rafttransport.DeadlineFunc
-	controlHandshakeDeadline        rafttransport.DeadlineFunc
-	controlDone                     <-chan error
-	replicaControllersDone          <-chan struct{}
-	splitControllerDone             <-chan struct{}
-	ledgerControllerDone            <-chan struct{}
-	ledgerScheduler                 *gateway.RequestLedgerSplitScheduler
-	txnRecoveryDone                 <-chan struct{}
-	controllerLeaseDone             <-chan struct{}
-	jobMonitorDone                  <-chan struct{}
-	hotShardDone                    <-chan struct{}
-	metricsDone                     <-chan struct{}
-	routeSeedDone                   <-chan struct{}
-	controlDirectoryDone            chan struct{}
-	splitRuntime                    *gatewayServingSplitRuntime
-	hotShardRuntime                 *gatewayHotShardRuntime
-	backupOperator                  gatewayBackupOperator
-	backupRepository                *clusterbackup.BackupRepository
-	distributedMetrics              *gateway.DistributedMetrics
-	distributedMetricsConcurrency   int
-	schemaDDL                       *gatewaySchemaDDLRuntime
-	// settleSchema finishes the open schema changes; on a node that is not
-	// the DDL owner it asks the owner to.
-	settleSchema          func(context.Context) error
-	schemaRecovery        atomic.Pointer[schemaRecovery]
+	controlReadDeadline       rafttransport.DeadlineFunc
+	controlWriteDeadline      rafttransport.DeadlineFunc
+	controlHandshakeDeadline  rafttransport.DeadlineFunc
+
+	// Controllers.
+	ledgerScheduler       *gateway.RequestLedgerSplitScheduler
+	splitRuntime          *gatewayServingSplitRuntime
+	hotShardRuntime       *gatewayHotShardRuntime
 	controllerContext     context.Context
 	controllerMetrics     *gatewayControllerMetrics
 	healthController      *gatewayReplicaHealthController
@@ -380,26 +370,52 @@ type Runtime struct {
 	moveController        *rebalanceexec.Controller
 	scalingController     *ScalingController
 	clusterControlBackend *ScalingOperatorBackend
-	scalingDone           <-chan struct{}
-	servingContext        context.Context
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	// Background service completion.
+	controlDone            <-chan error
+	replicaControllersDone <-chan struct{}
+	splitControllerDone    <-chan struct{}
+	ledgerControllerDone   <-chan struct{}
+	txnRecoveryDone        <-chan struct{}
+	controllerLeaseDone    <-chan struct{}
+	jobMonitorDone         <-chan struct{}
+	hotShardDone           <-chan struct{}
+	metricsDone            <-chan struct{}
+	routeSeedDone          <-chan struct{}
+	controlDirectoryDone   chan struct{}
+	scalingDone            <-chan struct{}
 
-	serveOnce    sync.Once
-	ready        chan struct{}
-	serveDone    chan struct{}
-	serveErr     error
-	serveMu      sync.Mutex
+	// Serving lifecycle.
+	servingContext context.Context
+	ctx            context.Context
+	cancel         context.CancelFunc
+	ready          chan struct{}
+	serveDone      chan struct{}
+	serveErr       error
+	drainDone      chan struct{}
+	drainErr       error
+	closeErr       error
+
+	// Control directory publication.
+	controlRoster                atomic.Pointer[controlRosterSnapshot]
+	controlRosterMu              sync.Mutex
+	controlDirectoryRefresh      controlRefreshGate
+	publishedFrontendDrainSource publishedFrontendDrainSource
+	// Receivers that acknowledged frontendDrainAckedCut; owned by the refresh
+	// gate holder like the published digest below.
+	frontendDrainAckedCut           replication.Digest
+	frontendDrainAckedReceivers     map[frontendDrainAckedReceiver]struct{}
+	publishedFrontendDrainCutDigest replication.Digest
+	publishedFrontendDrainCutValid  bool
+	publishedFrontendDrainSourceOK  bool
+
 	serveStarted bool
 	drained      bool
-
-	drainOnce sync.Once
-	drainFin  sync.Once
-	drainDone chan struct{}
-	drainErr  error
-	closeOnce sync.Once
-	closeErr  error
+	serveMu      sync.Mutex
+	serveOnce    sync.Once
+	drainOnce    sync.Once
+	drainFin     sync.Once
+	closeOnce    sync.Once
 }
 
 var (

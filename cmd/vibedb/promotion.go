@@ -393,7 +393,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 		if err := ensureDevPhysicalTables(root, shard, &cluster, declarations, inventoryPath, inventory); err != nil {
 			return err
 		}
-		if err := verifyPromotion(&j, tables); err != nil {
+		if err := verifyPromotion(&j, func(name string) sqldriver.ImageTable { return tables[name] }); err != nil {
 			return err
 		}
 		verified = true
@@ -430,7 +430,7 @@ func seedPromotion(root, path, listen, shard string, schemas []string, hook func
 	return savePromotion(j)
 }
 
-func verifyPromotion(j *dbimage.Job, tables map[string]sqldriver.ImageTable) error {
+func verifyPromotion(j *dbimage.Job, source func(string) sqldriver.ImageTable) error {
 	raw, err := readDevFile(filepath.Join(j.Root, "tables.vibejson"), 4<<20)
 	if err != nil {
 		return err
@@ -447,11 +447,15 @@ func verifyPromotion(j *dbimage.Job, tables map[string]sqldriver.ImageTable) err
 		if !ok {
 			return fmt.Errorf("missing local table %q", table.Table)
 		}
+		var local sqldriver.ImageTable
+		if source != nil {
+			local = source(table.Table)
+		}
 		for _, member := range table.GroupRoots {
-			if e := verifyMember(tables[table.Table], table.Table, member, src, tables != nil); e != nil {
+			if e := verifyMember(local, table.Table, member, src, source != nil); e != nil {
 				return fmt.Errorf("seed %s: %w", member, e)
 			}
-			if tables == nil {
+			if source == nil {
 				continue
 			}
 			j.Completed++

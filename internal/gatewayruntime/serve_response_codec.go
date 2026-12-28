@@ -33,7 +33,7 @@ func writeNativeDataConnResponse(
 	return clearErr
 }
 
-func serveRequestCapability(request *serveRequest) serviceauthz.Capability {
+func (request *serveRequest) capability() serviceauthz.Capability {
 	if request == nil {
 		return 0
 	}
@@ -64,7 +64,7 @@ func writeServeResponse(w *vibejson.Writer, resp *serveResponse) error {
 	if hasTransaction != hasOutcome || resp.Committed && resp.OutcomeUnknown {
 		return errServeResponseTransactionState
 	}
-	if resp.DurableAck != nil && (!resp.Committed || !validDurableExecBatchAckRequest(resp.DurableAck)) {
+	if resp.DurableAck != nil && (!resp.Committed || !resp.DurableAck.valid()) {
 		return errServeResponseTransactionState
 	}
 	if err := w.BeginObject(); err != nil {

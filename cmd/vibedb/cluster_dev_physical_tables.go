@@ -31,7 +31,7 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, d
 	// A retained plan is the only authority for a new root. Reconcile plans
 	// before allocating another table, including a crash before cluster.json
 	// recorded the reserved ordinals. No directory enumeration chooses IDs.
-	if err := reserveDevPhysicalTablePlans(cluster, inventory); err != nil {
+	if err := cluster.reservePhysicalTablePlans(inventory); err != nil {
 		return fmt.Errorf("%w: physical table plan reconciliation: %v", errDevCluster, err)
 	}
 	// Plan the entire image before creating any member. A crash can leave
@@ -65,7 +65,7 @@ func ensureDevPhysicalTables(root, binary string, cluster *devClusterManifest, d
 	if len(inventory.Tables) != originalCount {
 		// Check relation ownership, roots, identity collisions and bounds
 		// before publishing the durable plan, including across declarations.
-		if err := reserveDevPhysicalTablePlans(cluster, inventory); err != nil {
+		if err := cluster.reservePhysicalTablePlans(inventory); err != nil {
 			return err
 		}
 		raw, err := marshalDevManifest(&inventory)
@@ -224,7 +224,7 @@ func planDevPhysicalTable(cluster devClusterManifest, declared devTableProvision
 	return table, err
 }
 
-func reserveDevPhysicalTablePlans(cluster *devClusterManifest, inventory devTableInventory) error {
+func (cluster *devClusterManifest) reservePhysicalTablePlans(inventory devTableInventory) error {
 	if inventory.NextPlacement > uint64(cluster.PhysicalNodes)*devPhysicalMaxGroups/devClusterRF3 {
 		return errDevCluster
 	}
@@ -372,7 +372,7 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 		if prepare.Root != base.GroupRoot || prepare.StoreID != base.Store || prepare.MemberID != base.Member {
 			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d base preparation identity", errDevCluster, table.Table, index+1)
 		}
-		if !devReadAuthorityEqual(prepare.ReadAuthority, cluster.ReadAuthority) ||
+		if !prepare.ReadAuthority.equal(cluster.ReadAuthority) ||
 			prepare.ReadAuthority != nil && !validDevReadAuthority(*prepare.ReadAuthority) {
 			return nil, raftmember.GroupKey{}, fmt.Errorf("%w: physical table %q member %d retained group read authority differs from cluster policy", errDevCluster, table.Table, index+1)
 		}
@@ -385,7 +385,7 @@ func prepareDevPhysicalTable(root, binary string, cluster devClusterManifest, ta
 		// home identity or key profile into an ordinary user table.
 		prepare.Apply = devPrepareApplyProfile(table.PrimaryKeys, replication.Digest{})
 		prepare.Members = make([]devPrepareMember, len(members))
-		prepare.ReadAuthority = cloneDevReadAuthority(cluster.ReadAuthority)
+		prepare.ReadAuthority = cluster.ReadAuthority.clone()
 		for peerIndex, peer := range members {
 			prepare.Members[peerIndex] = devPrepareMember{MemberID: peer.Member, NodeID: peer.Node, PeerAddress: peer.Peer}
 			if cluster.ReadAuthority != nil {

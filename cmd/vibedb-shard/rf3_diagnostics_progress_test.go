@@ -44,7 +44,7 @@ func TestRF3DiagnosticTransportFailuresProjectBoundedMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	owner := new(rf3NodeOwner)
-	bindRF3TransportFailureDiagnostics(owner, rf3DiagnosticTransportStatsStub{byNode: map[rafttransport.NodeID]rafttransport.PeerStats{
+	owner.bindTransportFailureDiagnostics(rf3DiagnosticTransportStatsStub{byNode: map[rafttransport.NodeID]rafttransport.PeerStats{
 		remote: {LastFailure: rafttransport.PeerFailure{
 			Node: remote, Phase: "write", Cause: "unexpected-eof", Group: group,
 			From: 11, To: 12, Version: 7, Kind: "ordinary", MessageType: 8,
@@ -86,7 +86,7 @@ func TestRF3DiagnosticCanaryCountersMapExactSnapshots(t *testing.T) {
 		RaftProposalEntriesPerReady:     make([]uint64, raftservice.ProposalEntryHistogramBuckets),
 		RaftProposalBytesPerReady:       make([]uint64, raftservice.ProposalBytesHistogramBuckets),
 	}
-	applyRF3DiagnosticProgress(&snapshot, raftservice.ProgressMetricsSnapshot{
+	snapshot.applyProgress(raftservice.ProgressMetricsSnapshot{
 		ProposalBatches:                 1,
 		ProposalCommands:                2,
 		ProposalBytes:                   3,
@@ -143,7 +143,7 @@ func TestRF3DiagnosticCanaryCountersMapExactSnapshots(t *testing.T) {
 		}
 	}
 
-	applyRF3DiagnosticSequencer(&snapshot, raftstore.NodeSubmissionSequencerStats{
+	snapshot.applySequencer(raftstore.NodeSubmissionSequencerStats{
 		ReadySubmissions:                11,
 		ReadyQueueWaitNanos:             12,
 		ReadyWavesAttempted:             13,
@@ -174,8 +174,8 @@ func TestRF3DiagnosticCanaryCountersMapExactSnapshots(t *testing.T) {
 		t.Fatalf("sequencer counters were not copied exactly: %+v", snapshot)
 	}
 
-	applyRF3DiagnosticProgress(nil, raftservice.ProgressMetricsSnapshot{})
-	applyRF3DiagnosticSequencer(nil, raftstore.NodeSubmissionSequencerStats{})
+	(*rf3DiagnosticSnapshot)(nil).applyProgress(raftservice.ProgressMetricsSnapshot{})
+	(*rf3DiagnosticSnapshot)(nil).applySequencer(raftstore.NodeSubmissionSequencerStats{})
 }
 
 func TestRF3DiagnosticAuthorityEvidencePreservesIdentityAndGateReasons(t *testing.T) {

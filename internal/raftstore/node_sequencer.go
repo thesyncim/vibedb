@@ -465,14 +465,14 @@ func submissionGroupSeen(items *[MaxPersistGroupBatches]*Submission, count int, 
 	return false
 }
 
-// submissionHintCandidate identifies the syntactic shape of the volatile
+// hintCandidate identifies the syntactic shape of the volatile
 // commit-only path. NodeStore still performs the authoritative term/vote,
 // cursor, span, namespace, and poisoned-engine checks under its mutex. The
 // sequencer uses this conservative shape only to keep an unrelated durable
 // Ready from holding a completion that can otherwise be published in memory.
 // Keeping the classification at a FIFO boundary preserves ticket order and
 // lets all required Readies after the boundary retain their normal batching.
-func submissionHintCandidate(s *Submission) bool {
+func (s *Submission) hintCandidate() bool {
 	if s == nil || s.kind != submissionReady {
 		return false
 	}
@@ -605,7 +605,7 @@ func (q *NodeSubmissionSequencer) run() {
 		var admission nodeWaveAdmission
 		for count < len(items) {
 			s, ok := q.peek()
-			if !ok && count > 0 && items[0].kind == submissionReady && !submissionHintCandidate(items[0]) {
+			if !ok && count > 0 && items[0].kind == submissionReady && !items[0].hintCandidate() {
 				if count == 1 && !yielded && concurrentUntil > 0 {
 					// A just-completed wave wakes multiple independent owners. Give their
 					// already-runnable work one scheduler turn before freezing a singleton
@@ -663,7 +663,7 @@ func (q *NodeSubmissionSequencer) run() {
 			}
 			if !ok || count > 0 && (items[0].kind != submissionReady || s.kind != submissionReady) ||
 				count > 0 && items[0].kind == submissionReady &&
-					submissionHintCandidate(items[0]) && !submissionHintCandidate(s) ||
+					items[0].hintCandidate() && !s.hintCandidate() ||
 				s.kind == submissionReady && submissionGroupSeen(&items, count, s.nodeReadyGroup()) {
 				break
 			}

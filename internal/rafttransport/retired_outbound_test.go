@@ -90,7 +90,7 @@ func TestTransportDiscardsOnlyCommittedRemovedSource(t *testing.T) {
 	view, _ := registry.currentAuthority(group)
 	withoutRemoval := *view
 	withoutRemoval.grant.SourceMember = 0
-	if retiredOutboundSource(&withoutRemoval, pending.Message) {
+	if withoutRemoval.retiredOutboundSource(pending.Message) {
 		t.Fatal("discarded a source without committed removal")
 	}
 }
@@ -185,14 +185,14 @@ func TestTransportDiscardsOnlyCommittedRemovedDestination(t *testing.T) {
 	view, _ := registry.currentAuthority(group)
 	copy := *view
 	copy.roles = map[uint64]MemberRole{2: MemberLearner, 3: MemberVoter, 4: MemberVoter}
-	if retiredOutboundDestination(&copy, pending.Message) {
+	if copy.retiredOutboundDestination(pending.Message) {
 		t.Fatal("learner originated leader traffic")
 	}
-	if retiredOutboundDestination(&copy, outbound(pb.MsgAppResp, 2, 1).Message) {
+	if copy.retiredOutboundDestination(outbound(pb.MsgAppResp, 2, 1).Message) {
 		t.Fatal("nonterminal roster was treated as a completed removal")
 	}
 	delete(copy.roles, 2)
-	if retiredOutboundDestination(&copy, outbound(pb.MsgAppResp, 2, 1).Message) {
+	if copy.retiredOutboundDestination(outbound(pb.MsgAppResp, 2, 1).Message) {
 		t.Fatal("removed source classified as stale destination")
 	}
 }

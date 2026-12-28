@@ -61,8 +61,8 @@ type rf3DynamicLearnerService struct {
 	installer   *rf3DynamicLearnerInstaller
 }
 
-func newRF3DynamicLearnerFactory(
-	runtime *rf3NodeRuntime, owner *rf3NodeOwner, manifest rf3Manifest,
+func (runtime *rf3NodeRuntime) newDynamicLearnerFactory(
+	owner *rf3NodeOwner, manifest rf3Manifest,
 	profile *rafttransport.PeerTLS, policy *serviceauthz.Policy, gate *serviceauthz.Gate,
 	budget *migrationbudget.Budget, deadline rafttransport.DeadlineFunc,
 ) (*rf3DynamicLearnerFactory, error) {

@@ -192,7 +192,7 @@ func (v *GroupView) CheckpointIndex() (uint64, error) {
 	if !ok {
 		return 0, raft.ErrUnavailable
 	}
-	if _, validDesc := descriptorForLogKeySnap(snap, v.group); !validDesc {
+	if _, validDesc := snap.descriptorForLogKey(v.group); !validDesc {
 		return 0, ErrCorrupt
 	}
 	if state.Checkpoint.ID == ([16]byte{}) {

@@ -118,7 +118,7 @@ func rf3DiagnosticRaftGroups(sources ...rf3RaftDiagnosticSource) []rf3Diagnostic
 			group := rf3DiagnosticRaftGroup{Identity: rf3DiagnosticAuthorityRuntimeIdentityJSON(identity)}
 			if source.observer != nil {
 				if observed, err := source.observer.ObserveRaftDiagnostics(ctx, identity.Group); err == nil {
-					applyRF3DiagnosticRaftGroup(&group, observed)
+					group.apply(observed)
 				}
 			}
 			groups = append(groups, group)
@@ -127,7 +127,7 @@ func rf3DiagnosticRaftGroups(sources ...rf3RaftDiagnosticSource) []rf3Diagnostic
 	return groups
 }
 
-func applyRF3DiagnosticRaftGroup(group *rf3DiagnosticRaftGroup, observed raftservice.RaftGroupDiagnostics) {
+func (group *rf3DiagnosticRaftGroup) apply(observed raftservice.RaftGroupDiagnostics) {
 	if observed.StatusAvailable {
 		status := observed.Status
 		group.StatusAvailable = true
@@ -173,8 +173,7 @@ func applyRF3DiagnosticRaftGroup(group *rf3DiagnosticRaftGroup, observed raftser
 	group.Progress = progress
 }
 
-func bindRF3TransportFailureDiagnostics(
-	owner *rf3NodeOwner,
+func (owner *rf3NodeOwner) bindTransportFailureDiagnostics(
 	provider rf3TransportStatsProvider,
 	registry *rafttransport.StaticRegistry,
 ) {

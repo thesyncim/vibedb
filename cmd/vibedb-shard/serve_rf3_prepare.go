@@ -60,7 +60,7 @@ type preparedRF3Set struct {
 // Only groups present in the immutable serving manifest use the shared node
 // log. Entries appended from the adopted inventory retain their own child WAL;
 // their provenance must remain explicit through runtime adoption.
-func rf3SelectedNodeOwner(nodeOwner *rf3NodeOwner, index, initialCount int) *rf3NodeOwner {
+func (nodeOwner *rf3NodeOwner) forInitialGroup(index, initialCount int) *rf3NodeOwner {
 	if nodeOwner == nil || index < 0 || index >= initialCount {
 		return nil
 	}
@@ -218,7 +218,7 @@ func prepareRF3GroupSetOnNodeWithRetirementsAndPeers(manifest rf3Manifest, profi
 		// are registered directly in the shared NodeStore WAL (no node-bootstrap.pb
 		// and no standalone 256 MiB child.wal); legacy file-backed children fall
 		// back to opening their standalone child.wal.
-		selectedOwner = rf3SelectedNodeOwner(nodeOwner, index, initialCount)
+		selectedOwner = nodeOwner.forInitialGroup(index, initialCount)
 		if selectedOwner != nil {
 			nodeLog, err = selectedOwner.ensurePreparedGroup(single, base, applyIdentity, opening)
 			log = nodeLog

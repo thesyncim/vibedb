@@ -200,7 +200,7 @@ func provisionRF3Node(input prepareRF3NodeManifest) (resultErr error) {
 				MaxOperations: prepared.SplitControl.ChildRegistry.MaxOperations,
 			}
 		} else if current != identity || group.Listeners != firstListeners || !group.TLS.equal(firstTLS) || group.AuthorizationPolicy != firstPolicy ||
-			!rf3ReadAuthorityManifestEqual(group.ReadAuthority, firstReadAuthority) ||
+			!group.ReadAuthority.equal(firstReadAuthority) ||
 			prepared.ReplicaControl.MaxActionRecords != firstReplica.MaxActionRecords ||
 			prepared.ReplicaControl.MaxSourceRecords != firstReplica.MaxSourceRecords ||
 			prepared.ReplicaControl.MaxSourceArtifacts != firstReplica.MaxSourceArtifacts ||

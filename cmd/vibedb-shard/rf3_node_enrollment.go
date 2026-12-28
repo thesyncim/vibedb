@@ -93,7 +93,7 @@ func newRF3NodeEnrollment(manifest rf3Manifest, profile *rafttransport.PeerTLS, 
 	if err != nil {
 		return nil, err
 	}
-	runtime.learner, err = newRF3DynamicLearnerFactory(runtime, owner, manifest, profile, policy, gate, budget, deadline)
+	runtime.learner, err = runtime.newDynamicLearnerFactory(owner, manifest, profile, policy, gate, budget, deadline)
 	if err != nil {
 		return nil, err
 	}

@@ -50,8 +50,8 @@ func TestRegistryRefusalSidecarLifecycleAndDelivery(t *testing.T) {
 		refusals:         [][]byte{rawRefusal},
 	}
 	batch.lookups[0].lookup = testCompletion(t, group, command, 10)
-	if err := settleAppliedBatch(registry, batch); err != nil {
-		t.Fatalf("settleAppliedBatch: %v", err)
+	if err := unownedBatch(batch).settle(registry); err != nil {
+		t.Fatalf("settle applied batch: %v", err)
 	}
 	if registry.refusalCount != 1 {
 		t.Fatalf("refusalCount = %d, want 1", registry.refusalCount)

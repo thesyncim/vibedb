@@ -103,7 +103,7 @@ func AppendTailBatchWithWorkspace(
 	if iterator.wireInvalid || at != len(frame)-sha256.Size {
 		return dst[:start], ErrTailBatchWire
 	}
-	tailBatchWireDigest(workspace, frame[:at])
+	workspace.wireDigest(frame[:at])
 	copy(frame[at:], workspace.digest[:])
 	return dst, nil
 }
@@ -127,7 +127,7 @@ func OpenTailBatchWithWorkspace(
 		!allChildArtifactZero(raw[17:24]) || !allChildArtifactZero(raw[436:440]) {
 		return TailBatch{}, ErrTailBatchWire
 	}
-	tailBatchWireDigest(workspace, raw[:len(raw)-sha256.Size])
+	workspace.wireDigest(raw[:len(raw)-sha256.Size])
 	if !bytes.Equal(workspace.digest[:], raw[len(raw)-sha256.Size:]) {
 		return TailBatch{}, ErrTailBatchWire
 	}
@@ -205,7 +205,7 @@ func measureTailBatchOperations(batch TailBatch) (int, error) {
 	return int(encoded), nil
 }
 
-func tailBatchWireDigest(workspace *TailBatchCodecWorkspace, raw []byte) {
+func (workspace *TailBatchCodecWorkspace) wireDigest(raw []byte) {
 	if workspace.hasher == nil {
 		workspace.hasher = sha256.New()
 	}

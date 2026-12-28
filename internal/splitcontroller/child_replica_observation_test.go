@@ -25,7 +25,7 @@ func TestChildReplicaObservationsBindIndependentStoresAndLifecycle(t *testing.T)
 		}}
 		var wire bytesBuffer
 		response := planObservationWireResponse{Format: planObservationWireFormat, Kind: planObservationChild,
-			RequestDigest: request.RequestDigest, Runtime: appendWireChildObservation(results[index].cut.Runtime)}
+			RequestDigest: request.RequestDigest, Runtime: results[index].cut.Runtime.wire()}
 		if err := writePlanObservationResponse(&wire, response, MaxPlanObservationResponseBytes); err != nil {
 			t.Fatalf("activated member response encoding: %v", err)
 		}
@@ -96,7 +96,7 @@ func TestChildReplicaObservationsBindIndependentStoresAndLifecycle(t *testing.T)
 		func(m *ChildReplicaObservation) { m.RuntimeIdentity.StoreID = target.Replicas[1].StoreID },
 		func(m *ChildReplicaObservation) { m.ApplyProfile.RelationManifestDigest[0]++ },
 	} {
-		forged := cloneChildPlanRuntime(valid)
+		forged := valid.clone()
 		mutate(&forged.Members[0])
 		if _, _, err := replicatedChildAction(target, *forged, rangesplit.CutoverCertificate{}); !errors.Is(err, ErrTopologyConflict) {
 			t.Fatalf("substituted member evidence accepted: %v", err)

@@ -156,7 +156,7 @@ func TestDurableExecBatchWireSinglePassIdentityAndStatements(t *testing.T) {
 	if err := decodeDurableExecBatchRequest(raw, &request, &scratch); err != nil {
 		t.Fatal(err)
 	}
-	identity, ok := structuredExecBatchIdentity(&request)
+	identity, ok := request.structuredExecBatchIdentity()
 	if !ok || identity != request.wireIdentity || len(request.Statements) != 1 ||
 		request.Statements[0].sqlText() != "DELETE FROM docs WHERE id = ?" ||
 		len(request.Statements[0].Params) != 1 {

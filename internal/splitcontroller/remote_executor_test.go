@@ -35,7 +35,7 @@ func (fn testShardControlRouterFunc) RouteShardControl(context.Context, Action, 
 // testOperationCursor is the row cursor of action in its phase, reading an
 // unsealed source for CatchUpTail.
 func testOperationCursor(action Action) [8]uint64 {
-	phase, ok := phaseOf(nil, action, Observation{})
+	phase, ok := (*Plan)(nil).phaseOf(action, Observation{})
 	if !ok {
 		phase = PhaseCapture
 	}
@@ -131,7 +131,7 @@ func TestRemoteExecutionPartialFanoutRecoversExactWaveBeforeAdvancing(t *testing
 	restarted := &memoryReplicatedOperationJournal{present: true, record: journal.record}
 	journal = restarted
 	observed.SourceState.Applied++
-	next, err := Reconcile(plan, observed)
+	next, err := plan.Reconcile(observed)
 	if err != nil || next == action {
 		t.Fatalf("fixture did not advance observation: action=%+v err=%v", next, err)
 	}

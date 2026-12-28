@@ -147,14 +147,14 @@ func TestReconcileHoldsCompleteUntilSourceReleased(t *testing.T) {
 	plan := steps.plan
 	expect := func(name string, observed Observation, want ActionKind) {
 		t.Helper()
-		action, err := Reconcile(plan, observed)
+		action, err := plan.Reconcile(observed)
 		if err != nil || action.Kind != want {
 			t.Fatalf("%s: action=%+v err=%v, want %d", name, action, err, want)
 		}
 	}
 	conflict := func(name string, observed Observation) {
 		t.Helper()
-		if action, err := Reconcile(plan, observed); action != (Action{}) || !errors.Is(err, ErrTopologyConflict) {
+		if action, err := plan.Reconcile(observed); action != (Action{}) || !errors.Is(err, ErrTopologyConflict) {
 			t.Fatalf("%s: action=%+v err=%v, want conflict", name, action, err)
 		}
 	}
@@ -277,7 +277,7 @@ func TestSplitReleaseSupersededActivationConverges(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer store.Close()
-		actions, err := NewLocalSourceActions(store, h.root.machine, h.root.capture)
+		actions, err := store.NewLocalSourceActions(h.root.machine, h.root.capture)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -317,7 +317,7 @@ func TestTerminalRetirementNeedsNoProposer(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer store.Close()
-		actions, err := NewLocalSourceActions(store, h.root.machine, h.root.capture)
+		actions, err := store.NewLocalSourceActions(h.root.machine, h.root.capture)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,7 +409,7 @@ func TestSourceTopologyAuthorityForwardsReleaseOnlyAfterPrune(t *testing.T) {
 		}
 		opened.Catalog = observed.Catalog
 		certificate, err := gateway.OpenRetainedPruneCertificate(payload.RetainedPrune)
-		if err != nil || !validSourceTopologyPruneCertificate(plan, payload, opened, certificate) {
+		if err != nil || !plan.validSourceTopologyPruneCertificate(payload, opened, certificate) {
 			t.Fatalf("witness prune certificate: %v", err)
 		}
 		return payload, opened
@@ -483,7 +483,7 @@ func TestSourceTopologyAuthorityForwardsReleaseOnlyAfterPrune(t *testing.T) {
 		t.Helper()
 		payload, opened := witness(observed)
 		for _, g := range grammars {
-			if got := validSourceTopologyCommand(plan, opened, payload, ActionPruneRetained, command(opened, g.kind, g.capture, g.body)); got != want {
+			if got := plan.validSourceTopologyCommand(opened, payload, ActionPruneRetained, command(opened, g.kind, g.capture, g.body)); got != want {
 				t.Fatalf("release=%+v %s admitted=%t, want %t", observed.Release, g.name, got, want)
 			}
 		}
@@ -499,10 +499,10 @@ func TestSourceTopologyAuthorityForwardsReleaseOnlyAfterPrune(t *testing.T) {
 	prune := steps.step(t, retainedStepPrune)
 	check(prune, releaseOnly, false)
 	payload, opened := witness(prune)
-	if !validSourceTopologyCommand(plan, opened, payload, ActionPruneRetained, command(opened, replication.CommandSessionOpen, false, nil)) {
+	if !plan.validSourceTopologyCommand(opened, payload, ActionPruneRetained, command(opened, replication.CommandSessionOpen, false, nil)) {
 		t.Fatal("prune step refused its own session open")
 	}
-	if !validSourceTopologyCommand(plan, opened, payload, ActionPruneRetained, command(opened, replication.CommandRetainedPrune, false, nil)) {
+	if !plan.validSourceTopologyCommand(opened, payload, ActionPruneRetained, command(opened, replication.CommandRetainedPrune, false, nil)) {
 		t.Fatal("prune step refused a retained prune batch")
 	}
 	for _, step := range []retainedStep{retainedStepRetire, retainedStepSettle} {
@@ -511,7 +511,7 @@ func TestSourceTopologyAuthorityForwardsReleaseOnlyAfterPrune(t *testing.T) {
 		check(observed, neverInRelease, false)
 		payload, opened := witness(observed)
 		batch := command(opened, replication.CommandRetainedPrune, false, nil)
-		if validSourceTopologyCommand(plan, opened, payload, ActionPruneRetained, batch) {
+		if plan.validSourceTopologyCommand(opened, payload, ActionPruneRetained, batch) {
 			t.Fatalf("step %d admitted a retained prune batch", step)
 		}
 	}
@@ -519,7 +519,7 @@ func TestSourceTopologyAuthorityForwardsReleaseOnlyAfterPrune(t *testing.T) {
 	unobserved := retire
 	unobserved.Release = SourceRelease{}
 	payload, opened = witness(unobserved)
-	if validSourceTopologyCommand(plan, opened, payload, ActionPruneRetained, command(opened, replication.CommandSplitCaptureRetire, false, retireBody)) {
+	if plan.validSourceTopologyCommand(opened, payload, ActionPruneRetained, command(opened, replication.CommandSplitCaptureRetire, false, retireBody)) {
 		t.Fatal("unobserved witness forwarded the capture retirement")
 	}
 }

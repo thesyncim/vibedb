@@ -46,7 +46,7 @@ func TestLocalAdmittedGrantFactoryBindsExactPreparedChildLease(t *testing.T) {
 	grants, err := factory.BuildAdmittedShardActionGrants(
 		t.Context(), catalog, plan, admission, []*RuntimeStoreLease{lease},
 	)
-	wantTarget, targetErr := remoteActionTargetForChildReplica(plan, target.Child, replica)
+	wantTarget, targetErr := plan.remoteActionTargetForChildReplica(target.Child, replica)
 	if targetErr != nil || err != nil || len(grants) != 1 || grants[0].Target != wantTarget ||
 		grants[0].Actions != childSplitActionMask() || len(grants[0].Leases) != 1 ||
 		grants[0].Leases[0] != lease {

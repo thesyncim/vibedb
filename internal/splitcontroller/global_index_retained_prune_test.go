@@ -104,10 +104,10 @@ func testGlobalIndexRetainedPruneAuthorityWithCertificate(
 	}
 
 	// Base-only plan (no indexRelations): accepts relation 1, rejects relation 2.
-	if !validSourceTopologyCommand(plan, observed, payload, ActionPruneRetained, buildPruneCmd(1)) {
+	if !plan.validSourceTopologyCommand(observed, payload, ActionPruneRetained, buildPruneCmd(1)) {
 		t.Fatal("base-only plan rejected relation 1 retained prune")
 	}
-	if validSourceTopologyCommand(plan, observed, payload, ActionPruneRetained, buildPruneCmd(2)) {
+	if plan.validSourceTopologyCommand(observed, payload, ActionPruneRetained, buildPruneCmd(2)) {
 		t.Fatal("base-only plan accepted unplanned relation 2 retained prune")
 	}
 
@@ -116,13 +116,13 @@ func testGlobalIndexRetainedPruneAuthorityWithCertificate(
 	indexedPlan.indexRelations = []sqldriver.ReplicatedShardRelationIdentity{
 		splitGlobalIndexRelation(true),
 	}
-	if !validSourceTopologyCommand(&indexedPlan, observed, payload, ActionPruneRetained, buildPruneCmd(1)) {
+	if !indexedPlan.validSourceTopologyCommand(observed, payload, ActionPruneRetained, buildPruneCmd(1)) {
 		t.Fatal("global-index plan rejected base relation 1 retained prune")
 	}
-	if !validSourceTopologyCommand(&indexedPlan, observed, payload, ActionPruneRetained, buildPruneCmd(2)) {
+	if !indexedPlan.validSourceTopologyCommand(observed, payload, ActionPruneRetained, buildPruneCmd(2)) {
 		t.Fatal("global-index plan rejected planned global index relation 2 retained prune")
 	}
-	if validSourceTopologyCommand(&indexedPlan, observed, payload, ActionPruneRetained, buildPruneCmd(3)) {
+	if indexedPlan.validSourceTopologyCommand(observed, payload, ActionPruneRetained, buildPruneCmd(3)) {
 		t.Fatal("global-index plan accepted out-of-range relation 3 retained prune")
 	}
 }

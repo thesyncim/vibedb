@@ -75,7 +75,7 @@ func TestReadyTailEveryOffsetTruncationVsInteriorAndPrefixCorruption(t *testing.
 		if _, err := store.file.WriteAt(rec1, r1Off); err != nil {
 			t.Fatal(err)
 		}
-		commitImageDelta(&store.image, delta1)
+		store.image.commitDelta(delta1)
 		r2Off := r1Off + int64(len(rec1))
 		r2Len := 0
 		if withSecond {

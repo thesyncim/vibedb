@@ -330,8 +330,7 @@ func (target LocalTailStreamTarget) ApplyTail(ctx context.Context, batch rangesp
 
 // ResolveLocalTailStreamTarget constructs a checked resolver result from the
 // retained plan/artifact authorities and existing child actions.
-func ResolveLocalTailStreamTarget(
-	plan *Plan,
+func (plan *Plan) ResolveLocalTailStreamTarget(
 	artifacts rangesplit.ChildArtifactSet,
 	child uint8,
 	actions *LocalChildActions,

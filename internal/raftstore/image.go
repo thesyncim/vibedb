@@ -42,7 +42,7 @@ func bootstrapImage(snapshot *pb.Snapshot) logImage {
 // planReadyPayload performs all validation and prepares only the new suffix.
 // It never copies the retained prefix or mutates image, keeping sequential
 // appends O(total appended entries), not O(total live entries per Ready).
-func planReadyPayload(image *logImage, payload readyPayload, options normalizedOptions) (imageDelta, error) {
+func (image *logImage) planReadyPayload(payload readyPayload, options normalizedOptions) (imageDelta, error) {
 	if image == nil || image.hard == nil || image.first == 0 || image.last == math.MaxUint64 || image.first-1 > image.last ||
 		uint64(len(image.entries)) != image.last-(image.first-1) {
 		return imageDelta{}, fmt.Errorf("%w: invalid durable image", ErrCorrupt)
@@ -143,7 +143,7 @@ func planReadyPayload(image *logImage, payload readyPayload, options normalizedO
 	return delta, nil
 }
 
-func commitImageDelta(image *logImage, delta imageDelta) {
+func (image *logImage) commitDelta(delta imageDelta) {
 	if delta.replace {
 		if delta.prefixLength < len(image.entries) {
 			// Entries exposes immutable borrowed slices to Raft. A conflicting
@@ -162,13 +162,13 @@ func commitImageDelta(image *logImage, delta imageDelta) {
 	image.hard = delta.hard
 }
 
-func applyReadyPayload(image *logImage, payload readyPayload, options normalizedOptions) error {
+func (image *logImage) applyReadyPayload(payload readyPayload, options normalizedOptions) error {
 	payload.owned = true
-	delta, err := planReadyPayload(image, payload, options)
+	delta, err := image.planReadyPayload(payload, options)
 	if err != nil {
 		return err
 	}
-	commitImageDelta(image, delta)
+	image.commitDelta(delta)
 	return nil
 }
 

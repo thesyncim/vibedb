@@ -101,8 +101,14 @@ func cloneEntryDirect(src *pb.Entry, term, index uint64) *pb.Entry {
 	return &s.entry
 }
 
+// Tracing can retain messages beyond Ready. With no logger installed the
+// normal workspace lifetime also applies in a tracing-enabled build.
+func (r *raft) tracing() bool {
+	return StateTraceDeployed && r.traceLogger != nil
+}
+
 func (r *raft) allocSyncMsgSlab() *msgSlab {
-	if !r.recycle && !StateTraceDeployed && r.syncMsgBusy != (1<<len(r.syncMsgSlots))-1 {
+	if !r.recycle && !r.tracing() && r.syncMsgBusy != (1<<len(r.syncMsgSlots))-1 {
 		for i := range r.syncMsgSlots {
 			bit := uint8(1) << i
 			if r.syncMsgBusy&bit == 0 {
@@ -175,7 +181,7 @@ type heartbeat struct {
 
 func (r *raft) emitHeartbeat(kind pb.MessageType, to, commit uint64, ctx []byte) {
 	var slot *heartbeat
-	if r.recycle && !StateTraceDeployed {
+	if r.recycle && !r.tracing() {
 		for i, h := range r.beats {
 			if h == nil {
 				h = new(heartbeat)
@@ -214,7 +220,7 @@ func (r *raft) emitHeartbeat(kind pb.MessageType, to, commit uint64, ctx []byte)
 		r.logger.Panicf("heartbeat to self")
 	}
 	r.msgs = append(r.msgs, &h.msg)
-	traceSendMessage(r, &h.msg)
+	r.traceSendMessage(&h.msg)
 }
 
 func (rn *RawNode) ReleaseHeartbeat(msg *pb.Message) {

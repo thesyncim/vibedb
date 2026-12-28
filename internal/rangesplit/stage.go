@@ -100,20 +100,6 @@ func NewChildStageWithOptions(
 	)
 }
 
-// NewChildStageBundle creates one multi-relation stage with the default
-// artifact replay bound. tables must match partitioner.RelationCount() in
-// dense relation order (Relation 1 at index 0, Relation 2 at index 1, ...).
-func NewChildStageBundle(
-	partitioner *Partitioner,
-	expected ChildArtifactManifest,
-	collections []*durable.Table,
-	persistedCursor []byte,
-) (*ChildStage, error) {
-	return NewChildStageBundleWithOptions(
-		partitioner, expected, collections, persistedCursor, ChildStageOptions{},
-	)
-}
-
 // NewChildStageBundleWithOptions creates one stage over one or more dense
 // relations with an explicit replay bound.
 func NewChildStageBundleWithOptions(
@@ -128,7 +114,7 @@ func NewChildStageBundleWithOptions(
 		checkpointBytes = DefaultChildStageCheckpointBytes
 	}
 	if checkpointBytes < MaxChildArtifactChunkBytes ||
-		validateExpectedChildArtifact(partitioner, expected) != nil ||
+		partitioner.validateExpectedChildArtifact(expected) != nil ||
 		len(collections) == 0 || len(collections) != partitioner.RelationCount() {
 		return nil, ErrChildStage
 	}
@@ -157,7 +143,7 @@ func NewChildStageBundleWithOptions(
 	var err error
 	if len(persistedCursor) != 0 {
 		cursor, err = OpenChildStageCursor(persistedCursor)
-		if err != nil || !childStageCursorMatchesExpected(partitioner, cursor, expected) {
+		if err != nil || !partitioner.childStageCursorMatchesExpected(cursor, expected) {
 			return nil, ErrChildStage
 		}
 	}
@@ -622,8 +608,7 @@ func (s *ChildStage) validateDestinationArtifact() error {
 	return nil
 }
 
-func validateExpectedChildArtifact(
-	p *Partitioner,
+func (p *Partitioner) validateExpectedChildArtifact(
 	expected ChildArtifactManifest,
 ) error {
 	if p == nil || !expected.Present || int(expected.Child) >= int(p.childCount) ||
@@ -640,9 +625,7 @@ func validateExpectedChildArtifact(
 	}
 	hasher := sha256.New()
 	var computed [sha256.Size]byte
-	header, headerDigest, err := makeChildArtifactHeader(
-		p, expected.Child, expected.Source, target, nil, hasher, &computed,
-	)
+	header, headerDigest, err := p.makeChildArtifactHeader(expected.Child, expected.Source, target, nil, hasher, &computed)
 	if err != nil || headerDigest != expected.HeaderDigest {
 		return ErrChildStage
 	}
@@ -686,15 +669,14 @@ func (p *Partitioner) ValidateChildStageCursor(
 	expected ChildArtifactManifest,
 	cursor ChildStageCursor,
 ) error {
-	if validateExpectedChildArtifact(p, expected) != nil ||
-		!childStageCursorMatchesExpected(p, &cursor, expected) {
+	if p.validateExpectedChildArtifact(expected) != nil ||
+		!p.childStageCursorMatchesExpected(&cursor, expected) {
 		return ErrChildStage
 	}
 	return nil
 }
 
-func childStageCursorMatchesExpected(
-	p *Partitioner,
+func (p *Partitioner) childStageCursorMatchesExpected(
 	cursor *ChildStageCursor,
 	expected ChildArtifactManifest,
 ) bool {

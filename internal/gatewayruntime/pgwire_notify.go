@@ -24,7 +24,7 @@ type gatewayControlNotifyTransport struct {
 
 var _ gateway.NotificationPeerTransport = (*gatewayControlNotifyTransport)(nil)
 
-func newGatewayControlNotifyTransport(runtime *Runtime) *gatewayControlNotifyTransport {
+func (runtime *Runtime) newControlNotifyTransport() *gatewayControlNotifyTransport {
 	if runtime == nil || runtime.clusterControlOpener == nil || runtime.replicaControlManifest == nil {
 		return nil
 	}
@@ -136,7 +136,7 @@ func (runtime *Runtime) openClusterNotificationBus(logf func(string, ...any)) pg
 	if runtime.config.NotificationBus != nil {
 		return runtime.config.NotificationBus
 	}
-	transport := newGatewayControlNotifyTransport(runtime)
+	transport := runtime.newControlNotifyTransport()
 	if transport == nil {
 		return nil
 	}

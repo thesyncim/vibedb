@@ -136,7 +136,7 @@ func newSealedFlowFixture(t *testing.T) *sealedFlowFixture {
 	if err = store.PersistTailCursor(1, tail); err != nil {
 		t.Fatal(err)
 	}
-	local, err := NewLocalSourceActions(store, source.machine, source.capture)
+	local, err := store.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +275,7 @@ func (f *sealedFlowFixture) driveToComplete(
 		if steps > 16 {
 			t.Fatal("retained prune, retirement and settlement did not complete")
 		}
-		action, err := Reconcile(f.plan, f.observed)
+		action, err := f.plan.Reconcile(f.observed)
 		if err != nil {
 			t.Fatalf("step %d release=%+v: %v", steps, f.observed.Release, err)
 		}
@@ -298,7 +298,7 @@ func (f *sealedFlowFixture) driveToComplete(
 			if err != nil || again != step {
 				t.Fatalf("%s: step %d became %d err=%v", point, step, again, err)
 			}
-			if action, err := Reconcile(f.plan, f.observed); err != nil || action.Kind != ActionPruneRetained {
+			if action, err := f.plan.Reconcile(f.observed); err != nil || action.Kind != ActionPruneRetained {
 				t.Fatalf("%s: action=%+v err=%v", point, action, err)
 			}
 		}
@@ -426,7 +426,7 @@ func TestReconcileRefusesDataEntryAfterSeal(t *testing.T) {
 	}
 	assertConflict := func(t *testing.T, plan *Plan, observed Observation) {
 		t.Helper()
-		if action, err := Reconcile(plan, observed); action != (Action{}) ||
+		if action, err := plan.Reconcile(observed); action != (Action{}) ||
 			!errors.Is(err, ErrTopologyConflict) {
 			t.Fatalf("data entry after seal action=%+v err=%v", action, err)
 		}
@@ -461,7 +461,7 @@ func TestSealReplayAfterAppliedSeal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	actions, err := NewLocalSourceActions(store, source.machine, source.capture)
+	actions, err := store.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -517,7 +517,7 @@ func TestSealReplayAfterAppliedSeal(t *testing.T) {
 	}
 	// A restarted executor has not opened the capture; the replay proves the
 	// witness from the capture attached to the source.
-	restarted, err := NewLocalSourceActions(store, source.machine, source.capture)
+	restarted, err := store.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +557,7 @@ func TestSealedTailCatchUpToleratesEmptyEntry(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer store.Close()
-		actions, err := NewLocalSourceActions(store, source.machine, source.capture)
+		actions, err := store.NewLocalSourceActions(source.machine, source.capture)
 		if err != nil {
 			t.Fatal(err)
 		}

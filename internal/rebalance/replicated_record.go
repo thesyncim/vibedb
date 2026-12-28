@@ -151,7 +151,7 @@ func replicaMoveCompletedRecordMatches(
 	cut ReplicatedMoveCut,
 ) bool {
 	base, ok := verifiedReplicaMoveBase(record, plan)
-	if !ok || base != replicaMovePlanBaseDigest(plan) {
+	if !ok || base != plan.boundBaseDigest() {
 		return false
 	}
 	cursor := replicaMoveActionCursor(Action{Kind: ActionComplete}, replicaMoveCursorApplied, plan, cut)
@@ -190,7 +190,7 @@ func verifiedReplicaMoveBase(
 	return zero, false
 }
 
-func replicaMovePlanBaseDigest(plan *Plan) [32]byte {
+func (plan *Plan) boundBaseDigest() [32]byte {
 	if plan != nil && plan.baseBound {
 		return plan.baseDigest
 	}
@@ -255,7 +255,7 @@ func replicaMoveActionWitness(
 	phase uint64,
 ) ([8]uint64, [32]byte) {
 	cursor := replicaMoveActionCursor(action, phase, plan, cut)
-	return cursor, replicaMoveActionProof(operation, intentDigest, replicaMovePlanBaseDigest(plan), cursor)
+	return cursor, replicaMoveActionProof(operation, intentDigest, plan.boundBaseDigest(), cursor)
 }
 
 // A pending submission or revision must resolve to the exact record before

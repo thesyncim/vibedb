@@ -161,7 +161,7 @@ func TestMultiRelationRetainedPrune(t *testing.T) {
 		_ = rIdx1F.Close()
 		_ = rIdx2F.Close()
 	})
-	stage, err := NewChildStageBundle(part, set.Children[1], []*durable.Table{rBase, rIdx1, rIdx2}, nil)
+	stage, err := part.newChildStageBundle(set.Children[1], []*durable.Table{rBase, rIdx1, rIdx2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +179,7 @@ func TestMultiRelationRetainedPrune(t *testing.T) {
 	}
 
 	op := sha256.Sum256([]byte("multi-relation-prune-crash-op"))
-	proof, err := NewRetainedPruneAuthorityProof(part, cert, splitPlan.Manifest(), cert.SourceCoordinates().RouteGeneration, op)
+	proof, err := part.NewRetainedPruneAuthorityProof(cert, splitPlan.Manifest(), cert.SourceCoordinates().RouteGeneration, op)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func TestMultiRelationRetainedPrune(t *testing.T) {
 		persisted = append(persisted[:0], raw...)
 		return nil
 	}
-	pruner, err := NewCertifiedRetainedPruner(part, cert, proof, nil)
+	pruner, err := part.NewCertifiedRetainedPruner(cert, proof, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -200,7 +200,7 @@ func TestMultiRelationRetainedPrune(t *testing.T) {
 	// crash/restart across Relation 1, Relation 2, Relation 3, and Verify!
 	for steps := 0; steps < 300; steps++ {
 		if len(persisted) != 0 {
-			pruner, err = NewCertifiedRetainedPruner(part, cert, proof, persisted)
+			pruner, err = part.NewCertifiedRetainedPruner(cert, proof, persisted)
 			if err != nil {
 				t.Fatalf("reopen pruner at step=%d: %v", steps, err)
 			}

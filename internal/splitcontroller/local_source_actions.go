@@ -207,21 +207,19 @@ func (runtime machineSplitSourceRuntime) RangeSplitCaptureHeaderDigest(
 	return digest, true, nil
 }
 
-func NewLocalSourceActions(
-	store *DurableRuntimeStore,
+func (store *DurableRuntimeStore) NewLocalSourceActions(
 	machine *replicatedstate.Machine,
 	capture *durable.Table,
 ) (*LocalSourceActions, error) {
 	if store == nil || machine == nil || capture == nil || !capture.HasOpaqueValues() {
 		return nil, ErrRuntimeStore
 	}
-	return NewLocalSourceRuntimeActions(store, machineSplitSourceRuntime{machine: machine, capture: capture})
+	return store.NewLocalSourceRuntimeActions(machineSplitSourceRuntime{machine: machine, capture: capture})
 }
 
 // NewLocalSourceRuntimeActions binds the shipped opaque ReplicatedApply split
 // capability without exposing its machine or private capture table.
-func NewLocalSourceRuntimeActions(
-	store *DurableRuntimeStore,
+func (store *DurableRuntimeStore) NewLocalSourceRuntimeActions(
 	runtime splitSourceRuntime,
 ) (*LocalSourceActions, error) {
 	if store == nil || runtime == nil {

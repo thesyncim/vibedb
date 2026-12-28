@@ -75,13 +75,13 @@ func TestReplicaMoveOperationIdentityStableAndExact(t *testing.T) {
 	request.Target = "another-target"
 	changed := *plan
 	changed.request = request
-	changed.operation = replicaMoveOperationID(&changed)
+	changed.operation = changed.computeOperationID()
 	if changed.OperationID() == plan.OperationID() || changed.OperationID() == (OperationID{}) {
 		t.Fatalf("request change did not produce an exact identity: %x", changed.OperationID())
 	}
 	donorChanged := *plan
 	donorChanged.request.SnapshotSourceMember = 4
-	donorChanged.operation = replicaMoveOperationID(&donorChanged)
+	donorChanged.operation = donorChanged.computeOperationID()
 	if donorChanged.OperationID() == plan.OperationID() {
 		t.Fatal("snapshot donor was omitted from operation identity")
 	}
@@ -93,9 +93,9 @@ func TestReplicaMoveOperationIdentityStableAndExact(t *testing.T) {
 	for index := range many.initialConf.Voters {
 		many.initialConf.Voters[index] = uint64(index + 1)
 	}
-	first := replicaMoveOperationID(&many)
+	first := many.computeOperationID()
 	many.initialConf.Voters[len(many.initialConf.Voters)-1]++
-	second := replicaMoveOperationID(&many)
+	second := many.computeOperationID()
 	if first == (OperationID{}) || second == (OperationID{}) || first == second {
 		t.Fatalf("full participant identity not retained: first=%x second=%x", first, second)
 	}

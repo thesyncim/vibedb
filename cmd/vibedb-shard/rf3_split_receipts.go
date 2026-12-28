@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/gateway"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -161,7 +162,20 @@ func (w *receiptArchiveWriter) Write(data []byte) (int, error) {
 	return w.out.Write(data)
 }
 
-var receiptArchiveWriters = sync.Pool{New: func() any { return &receiptArchiveWriter{out: bufio.NewWriterSize(io.Discard, 16<<10)} }}
+const receiptArchiveBufferBytes = 16 << 10
+
+var receiptArchiveWriters = memlife.NewPool(func() *receiptArchiveWriter {
+	return &receiptArchiveWriter{out: bufio.NewWriterSize(io.Discard, receiptArchiveBufferBytes)}
+}, (*receiptArchiveWriter).reset)
+
+func (w *receiptArchiveWriter) reset() bool {
+	// stage.close has detached the root and both files, even on failure.
+	w.out.Reset(io.Discard)
+	w.previous = [16]byte{}
+	w.partial = replicatedstate.SplitReceiptProof{}
+	w.used = 0
+	return w.out.Size() <= receiptArchiveBufferBytes
+}
 
 // Keep a single generation per parent. A later sealed cut supersedes the
 // previous one because direct lanes retain only their last sequence.
@@ -178,15 +192,11 @@ func (inv *rf3AdoptedGroupInventory) archiveReceiptFile(name string, r *receiptR
 	if root == nil {
 		return errRF3Serving
 	}
-	out := receiptArchiveWriters.Get().(*receiptArchiveWriter)
+	out := receiptArchiveWriters.Get()
 	defer func() {
-		out.out.Reset(io.Discard)
 		if cleanup := out.stage.close(); cleanup != nil {
 			err = errors.Join(err, cleanup)
 		}
-		out.previous = [16]byte{}
-		out.partial = replicatedstate.SplitReceiptProof{}
-		out.used = 0
 		receiptArchiveWriters.Put(out)
 	}()
 	if err := out.stage.open(root, name); err != nil {
@@ -319,7 +329,7 @@ func (inv *rf3AdoptedGroupInventory) splitCommitReceipt(group raftmember.GroupKe
 	if !ok {
 		return 0, false
 	}
-	buf := receiptBuffers.Get().(*receiptLookupBuffers)
+	buf := receiptBuffers.Get()
 	defer receiptBuffers.Put(buf)
 	return inv.lookupReceipt(group, q, &buf.proof)
 }
@@ -390,7 +400,7 @@ func ancestorIdentity(base splitartifact.Identity, key [32]byte) splitartifact.I
 	return base
 }
 
-var historyCopyBuffers = sync.Pool{New: func() any { return new([splitartifact.ReceiptChunkBytes]byte) }}
+var historyCopyBuffers memlife.Pool[[splitartifact.ReceiptChunkBytes]byte]
 
 func (inv *rf3AdoptedGroupInventory) receiptHistory(archives []gateway.SplitReceiptArchive) splitcontroller.ReceiptHistory {
 	if len(archives) == 0 {
@@ -416,13 +426,14 @@ func (inv *rf3AdoptedGroupInventory) exportArchive(ctx context.Context, a gatewa
 		return splitartifact.ErrSource
 	}
 	defer f.release()
-	buf := historyCopyBuffers.Get().(*[splitartifact.ReceiptChunkBytes]byte)
+	buf := historyCopyBuffers.Get()
 	defer historyCopyBuffers.Put(buf)
 	for offset := int64(0); offset < f.size; {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		p := buf[:min(f.size-offset, int64(len(buf)))]
+		size := min(f.size-offset, int64(len(buf)))
+		p := buf[:size:size]
 		if _, err := f.ReadAt(p, offset); err != nil {
 			return err
 		}

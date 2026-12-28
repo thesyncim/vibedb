@@ -14,6 +14,34 @@ import (
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 )
 
+func TestDynamicEnrollmentClonePreservesPublishedTables(t *testing.T) {
+	group, node := testGroup(1), testNode(1)
+	key := memberKey{group: group, memberID: 1}
+	peer := nodeKey{group: group, node: node}
+	slot := new(authoritySlot)
+	current := (*dynamicEnrollment)(nil).clone()
+	current.directoryRevision = 3
+	current.nodes[key] = memberRecord{node: node}
+	current.members[peer] = 1
+	current.authorities[group] = slot
+	current.retiredMembers[key] = struct{}{}
+	current.purgedPhysical[node] = struct{}{}
+
+	next := current.clone()
+	if next.authorities[group] != slot || next.directoryRevision != current.directoryRevision {
+		t.Fatal("clone lost the publication or its authority slot")
+	}
+	delete(next.authorities, group)
+	delete(next.nodes, key)
+	delete(next.members, peer)
+	delete(next.retiredMembers, key)
+	delete(next.purgedPhysical, node)
+	if current.authorities[group] != slot || current.nodes[key].node != node || current.members[peer] != 1 ||
+		len(current.retiredMembers) != 1 || len(current.purgedPhysical) != 1 {
+		t.Fatal("mutating an unpublished enrollment changed a published table")
+	}
+}
+
 func TestStaticRegistryRF1RF2RF3(t *testing.T) {
 	for _, test := range []struct {
 		name     string

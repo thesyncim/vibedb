@@ -147,8 +147,7 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 			if baseKnown {
 				historicalBaseTerm = image.baseTerm
 			}
-			scratch, err = newGenerationScratch(
-				stage, checkpointIndex, historicalBaseTerm, baseKnown,
+			scratch, err = stage.newGenerationScratch(checkpointIndex, historicalBaseTerm, baseKnown,
 				builder.current.currentIncarnation,
 			)
 			if err != nil {
@@ -167,11 +166,11 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 				return nil, headerState{}, fmt.Errorf("%w: retained source incarnation",
 					ErrGenerationSource)
 			}
-			if decodeErr := unmarshalRetainedEntryBatchInto(&retainedBatch, record.payload, builder.options, false); decodeErr != nil ||
+			if decodeErr := retainedBatch.unmarshal(record.payload, builder.options, false); decodeErr != nil ||
 				retainedBatch.len() == 0 || retainedBatch.entries[0].index != sourceLast+1 {
 				return nil, headerState{}, errors.Join(ErrGenerationSource, decodeErr)
 			}
-			if validateErr := validateGenerationBatch(&retainedBatch, builder.options.maxEntries); validateErr != nil {
+			if validateErr := retainedBatch.validateGeneration(builder.options.maxEntries); validateErr != nil {
 				return nil, headerState{}, errors.Join(ErrGenerationSource, validateErr)
 			}
 			if retainedBatch.entries[0].term < sourceLastTerm {
@@ -246,7 +245,7 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 				return nil, headerState{}, fmt.Errorf("%w: source Ready identity regression",
 					ErrGenerationSource)
 			}
-			payload, decodeErr := unmarshalReadyPayloadInto(&readyBatch, record.payload, builder.options)
+			payload, decodeErr := readyBatch.unmarshalReadyPayload(record.payload, builder.options)
 			if decodeErr != nil {
 				return nil, headerState{}, decodeErr
 			}
@@ -254,7 +253,7 @@ func (builder *GenerationBuilder) replaySourceIntoGeneration(
 				return nil, headerState{}, fmt.Errorf("%w: source Ready sync flag",
 					ErrGenerationSource)
 			}
-			if validateErr := validateGenerationBatch(&readyBatch, builder.options.maxEntries); validateErr != nil {
+			if validateErr := readyBatch.validateGeneration(builder.options.maxEntries); validateErr != nil {
 				return nil, headerState{}, fmt.Errorf("%w: source Ready %d: %w",
 					ErrGenerationSource, sequence, validateErr)
 			}

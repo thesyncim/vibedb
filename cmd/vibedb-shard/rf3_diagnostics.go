@@ -25,97 +25,95 @@ import (
 // and lets a trial prove real multi-group append waves from the process that
 // owns the shared node log.
 type rf3DiagnosticSnapshot struct {
-	UTC    string `json:"utc"`
-	Event  string `json:"event"`
+	// Process identity and detached diagnostic data.
+	UTC                             string                          `json:"utc"`
+	Event                           string                          `json:"event"`
+	NodeID                          string                          `json:"node_id"`
+	GoroutineStacks                 string                          `json:"goroutine_stacks,omitempty"`
+	ReadyWaveHistogram              []uint64                        `json:"ready_wave_group_histogram"`
+	ReadySeriesHistogram            []uint64                        `json:"ready_series_histogram"`
+	ReadyDurableHistogram           []uint64                        `json:"ready_durable_series_histogram"`
+	RaftTransportFailures           []rf3DiagnosticTransportFailure `json:"raft_transport_failures,omitempty"`
+	RaftPeerTransport               []rf3DiagnosticPeerTransport    `json:"raft_peer_transport,omitempty"`
+	RaftGroups                      []rf3DiagnosticRaftGroup        `json:"raft_groups,omitempty"`
+	MoveController                  any                             `json:"move_controller,omitempty"`
+	RaftProposalQueueDepthHistogram []uint64                        `json:"raft_proposal_queue_depth_histogram"`
+	RaftProposalEntriesPerReady     []uint64                        `json:"raft_proposal_entries_per_ready"`
+	RaftProposalBytesPerReady       []uint64                        `json:"raft_proposal_bytes_per_ready"`
+	ReadAuthorityEvidence           []rf3DiagnosticAuthorityGroup   `json:"read_authority_evidence,omitempty"`
+
 	Serial uint64 `json:"serial"`
 	PID    int    `json:"pid"`
-	NodeID string `json:"node_id"`
 	Groups int    `json:"groups"`
 
-	GoroutineStacks          string `json:"goroutine_stacks,omitempty"`
-	GoroutineStacksTruncated bool   `json:"goroutine_stacks_truncated,omitempty"`
+	// Ready waves and checkpoints.
+	ReadyWaves             uint64 `json:"ready_waves"`
+	ReadyDurableWaves      uint64 `json:"ready_durable_waves"`
+	ObservedAppendBarriers uint64 `json:"observed_append_barriers"`
+	MultiGroupWaves        uint64 `json:"multi_group_waves"`
+	ReadyQueueDepth        uint64 `json:"ready_queue_depth"`
+	ReadyQueueCapacity     uint64 `json:"ready_queue_capacity"`
+	ReadySubmissions       uint64 `json:"ready_submissions"`
+	ReadyQueueWaitNs       uint64 `json:"ready_queue_wait_ns"`
+	ReadyWavesAttempted    uint64 `json:"ready_waves_attempted"`
+	ReadyPersistAttempts   uint64 `json:"ready_persist_attempts"`
+	ReadyPersistSuccesses  uint64 `json:"ready_persist_successes"`
+	ReadyPersistFailures   uint64 `json:"ready_persist_failures"`
+	ReadyWavesFailed       uint64 `json:"ready_waves_failed"`
+	ReadyPersistDurationNs uint64 `json:"ready_persist_duration_ns"`
+	ReadyWaveDurationNs    uint64 `json:"ready_wave_duration_ns"`
+	ReadyLogicalBatches    uint64 `json:"ready_logical_batches"`
+	ReadySeriesSubmissions uint64 `json:"ready_series_submissions"`
+	ReadySingletonSeries   uint64 `json:"ready_singleton_series_submissions"`
+	ReadyMultiSeries       uint64 `json:"ready_multi_series_submissions"`
+	ReadyDurableLogical    uint64 `json:"ready_durable_logical_batches"`
+	ReadyDurableSeries     uint64 `json:"ready_durable_series_submissions"`
+	ActiveSubmitters       int64  `json:"active_submitters"`
+	FailedWaves            uint64 `json:"failed_waves"`
+	CheckpointQueue        uint64 `json:"checkpoint_queue_submissions"`
+	CheckpointRejected     uint64 `json:"checkpoint_queue_rejected"`
+	CheckpointQueueWaitNs  uint64 `json:"checkpoint_queue_wait_ns"`
+	CheckpointServiceNs    uint64 `json:"checkpoint_service_ns"`
 
-	ReadyWaves             uint64   `json:"ready_waves"`
-	ReadyDurableWaves      uint64   `json:"ready_durable_waves"`
-	ObservedAppendBarriers uint64   `json:"observed_append_barriers"`
-	MultiGroupWaves        uint64   `json:"multi_group_waves"`
-	ReadyWaveHistogram     []uint64 `json:"ready_wave_group_histogram"`
-	ReadyQueueDepth        uint64   `json:"ready_queue_depth"`
-	ReadyQueueCapacity     uint64   `json:"ready_queue_capacity"`
-	ReadySubmissions       uint64   `json:"ready_submissions"`
-	ReadyQueueWaitNs       uint64   `json:"ready_queue_wait_ns"`
-	ReadyWavesAttempted    uint64   `json:"ready_waves_attempted"`
-	ReadyPersistAttempts   uint64   `json:"ready_persist_attempts"`
-	ReadyPersistSuccesses  uint64   `json:"ready_persist_successes"`
-	ReadyPersistFailures   uint64   `json:"ready_persist_failures"`
-	ReadyWavesFailed       uint64   `json:"ready_waves_failed"`
-	ReadyPersistDurationNs uint64   `json:"ready_persist_duration_ns"`
-	ReadyWaveDurationNs    uint64   `json:"ready_wave_duration_ns"`
-	ReadyLogicalBatches    uint64   `json:"ready_logical_batches"`
-	ReadySeriesSubmissions uint64   `json:"ready_series_submissions"`
-	ReadySingletonSeries   uint64   `json:"ready_singleton_series_submissions"`
-	ReadyMultiSeries       uint64   `json:"ready_multi_series_submissions"`
-	ReadySeriesHistogram   []uint64 `json:"ready_series_histogram"`
-	ReadyDurableLogical    uint64   `json:"ready_durable_logical_batches"`
-	ReadyDurableSeries     uint64   `json:"ready_durable_series_submissions"`
-	ReadyDurableHistogram  []uint64 `json:"ready_durable_series_histogram"`
-	ActiveSubmitters       int64    `json:"active_submitters"`
-	FailedWaves            uint64   `json:"failed_waves"`
-	CheckpointQueue        uint64   `json:"checkpoint_queue_submissions"`
-	CheckpointRejected     uint64   `json:"checkpoint_queue_rejected"`
-	CheckpointQueueWaitNs  uint64   `json:"checkpoint_queue_wait_ns"`
-	CheckpointServiceNs    uint64   `json:"checkpoint_service_ns"`
+	// Native service and gateway transport.
+	NativeAccepted          uint64 `json:"native_accepted"`
+	NativeRejected          uint64 `json:"native_rejected"`
+	NativeFailed            uint64 `json:"native_failed"`
+	NativeActive            uint64 `json:"native_active"`
+	NativeDispatches        uint64 `json:"native_semantic_dispatches"`
+	NativeFrameBytes        int64  `json:"native_inflight_frame_bytes"`
+	GatewayLocalCalls       uint64 `json:"gateway_local_calls"`
+	GatewayRemoteCalls      uint64 `json:"gateway_remote_calls"`
+	GatewaySemanticSQL      uint64 `json:"gateway_semantic_sql_calls"`
+	GatewayLegacyCalls      uint64 `json:"gateway_legacy_calls"`
+	GatewaySQLRequestCount  uint64 `json:"gateway_sql_request_encodings"`
+	GatewaySQLRequestBytes  uint64 `json:"gateway_sql_request_encoded_bytes"`
+	RemoteDials             uint64 `json:"remote_dials"`
+	RemoteReuses            uint64 `json:"remote_reuses"`
+	RemotePoisoned          uint64 `json:"remote_poisoned"`
+	RemoteRejected          uint64 `json:"remote_rejected"`
+	RemoteHandshakeFailures uint64 `json:"remote_handshake_failures"`
+	RemoteConnections       int    `json:"remote_connections"`
+	RemoteIdle              int    `json:"remote_idle"`
+	RemoteWaiters           int    `json:"remote_waiters"`
 
-	NativeAvailable  bool   `json:"native_available"`
-	NativeAccepted   uint64 `json:"native_accepted"`
-	NativeRejected   uint64 `json:"native_rejected"`
-	NativeFailed     uint64 `json:"native_failed"`
-	NativeActive     uint64 `json:"native_active"`
-	NativeDispatches uint64 `json:"native_semantic_dispatches"`
-	NativeFrameBytes int64  `json:"native_inflight_frame_bytes"`
-
-	GatewayAvailable       bool   `json:"gateway_available"`
-	GatewayLocalCalls      uint64 `json:"gateway_local_calls"`
-	GatewayRemoteCalls     uint64 `json:"gateway_remote_calls"`
-	GatewaySemanticSQL     uint64 `json:"gateway_semantic_sql_calls"`
-	GatewayLegacyCalls     uint64 `json:"gateway_legacy_calls"`
-	GatewaySQLRequestCount uint64 `json:"gateway_sql_request_encodings"`
-	GatewaySQLRequestBytes uint64 `json:"gateway_sql_request_encoded_bytes"`
-
-	RemoteDials              uint64                          `json:"remote_dials"`
-	RemoteReuses             uint64                          `json:"remote_reuses"`
-	RemotePoisoned           uint64                          `json:"remote_poisoned"`
-	RemoteRejected           uint64                          `json:"remote_rejected"`
-	RemoteHandshakeFailures  uint64                          `json:"remote_handshake_failures"`
-	RemoteConnections        int                             `json:"remote_connections"`
-	RemoteIdle               int                             `json:"remote_idle"`
-	RemoteWaiters            int                             `json:"remote_waiters"`
-	RaftTransportFailures    []rf3DiagnosticTransportFailure `json:"raft_transport_failures,omitempty"`
-	RaftPeerTransport        []rf3DiagnosticPeerTransport    `json:"raft_peer_transport,omitempty"`
-	RaftPeerInboundAvailable bool                            `json:"raft_peer_inbound_available"`
-	RaftPeerInboundAccepted  uint64                          `json:"raft_peer_inbound_accepted"`
-	RaftPeerInboundRejected  uint64                          `json:"raft_peer_inbound_rejected"`
-	RaftPeerInboundFailed    uint64                          `json:"raft_peer_inbound_failed"`
-	RaftPeerInboundActive    uint64                          `json:"raft_peer_inbound_active"`
-	RaftGroups               []rf3DiagnosticRaftGroup        `json:"raft_groups,omitempty"`
-	MoveControllerAvailable  bool                            `json:"move_controller_available"`
-	MoveController           any                             `json:"move_controller,omitempty"`
-
-	RaftProposalBatches             uint64   `json:"raft_proposal_batches"`
-	RaftProposalCommands            uint64   `json:"raft_proposal_commands"`
-	RaftProposalBytes               uint64   `json:"raft_proposal_bytes"`
-	RaftApplyBatches                uint64   `json:"raft_apply_batches"`
-	RaftAppliedEntries              uint64   `json:"raft_applied_entries"`
-	RaftCommitAdvancements          uint64   `json:"raft_commit_advancements"`
-	RaftCommittedEntries            uint64   `json:"raft_committed_entries"`
-	RaftReadyPersisted              uint64   `json:"raft_ready_persisted"`
-	RaftProposalWindowQueued        uint64   `json:"raft_proposal_window_queued"`
-	RaftLateJoinUsed                uint64   `json:"raft_late_join_used"`
-	RaftLateJoinMissed              uint64   `json:"raft_late_join_missed"`
-	RaftLateJoinEntries             uint64   `json:"raft_late_join_entries"`
-	RaftProposalQueueDepthHistogram []uint64 `json:"raft_proposal_queue_depth_histogram"`
-	RaftProposalEntriesPerReady     []uint64 `json:"raft_proposal_entries_per_ready"`
-	RaftProposalBytesPerReady       []uint64 `json:"raft_proposal_bytes_per_ready"`
+	// Raft transport and proposal progress.
+	RaftPeerInboundAccepted  uint64 `json:"raft_peer_inbound_accepted"`
+	RaftPeerInboundRejected  uint64 `json:"raft_peer_inbound_rejected"`
+	RaftPeerInboundFailed    uint64 `json:"raft_peer_inbound_failed"`
+	RaftPeerInboundActive    uint64 `json:"raft_peer_inbound_active"`
+	RaftProposalBatches      uint64 `json:"raft_proposal_batches"`
+	RaftProposalCommands     uint64 `json:"raft_proposal_commands"`
+	RaftProposalBytes        uint64 `json:"raft_proposal_bytes"`
+	RaftApplyBatches         uint64 `json:"raft_apply_batches"`
+	RaftAppliedEntries       uint64 `json:"raft_applied_entries"`
+	RaftCommitAdvancements   uint64 `json:"raft_commit_advancements"`
+	RaftCommittedEntries     uint64 `json:"raft_committed_entries"`
+	RaftReadyPersisted       uint64 `json:"raft_ready_persisted"`
+	RaftProposalWindowQueued uint64 `json:"raft_proposal_window_queued"`
+	RaftLateJoinUsed         uint64 `json:"raft_late_join_used"`
+	RaftLateJoinMissed       uint64 `json:"raft_late_join_missed"`
+	RaftLateJoinEntries      uint64 `json:"raft_late_join_entries"`
 
 	// Owner-side authority counters prove that the SQL read actually used the
 	// fast path. They are separate from the Runtime's protocol-round counters.
@@ -130,16 +128,10 @@ type rf3DiagnosticSnapshot struct {
 	// per-read Ensure offer counter. RequestsCreated counts requests appended to
 	// the bounded outbound queue. GrantsAccepted includes the local self-grant
 	// and excludes duplicate or replayed grants.
-	ReadAuthorityRoundsStarted     uint64                        `json:"read_authority_rounds_started"`
-	ReadAuthorityRequestsCreated   uint64                        `json:"read_authority_requests_created"`
-	ReadAuthorityGrantsAccepted    uint64                        `json:"read_authority_grants_accepted"`
-	ReadAuthorityEvidenceAvailable bool                          `json:"read_authority_evidence_available"`
-	ReadAuthorityEvidence          []rf3DiagnosticAuthorityGroup `json:"read_authority_evidence,omitempty"`
+	ReadAuthorityRoundsStarted   uint64 `json:"read_authority_rounds_started"`
+	ReadAuthorityRequestsCreated uint64 `json:"read_authority_requests_created"`
+	ReadAuthorityGrantsAccepted  uint64 `json:"read_authority_grants_accepted"`
 
-	// Resource counters sum the currently open table generations. Schema
-	// replacement or group retirement can reset them within one process, so
-	// interval comparisons require an unchanged serving inventory/generation.
-	ResourceStatsAvailable                bool                                  `json:"resource_stats_available"`
 	ResourceStatsCoveredGroups            uint64                                `json:"resource_stats_covered_groups"`
 	ResourceStatsFailures                 uint64                                `json:"resource_stats_failures"`
 	PrimaryOverlayFolds                   uint64                                `json:"primary_overlay_folds"`
@@ -158,9 +150,21 @@ type rf3DiagnosticSnapshot struct {
 	PrimaryOverlayRetainedRecords         uint64                                `json:"primary_overlay_retained_records"`
 	PrimaryOverlayDirtyBuckets            uint64                                `json:"primary_overlay_dirty_buckets"`
 	PrimaryOverlayReservedFoldBytes       uint64                                `json:"primary_overlay_reserved_fold_bytes"`
+
+	// Coverage of optional sources.
+	GoroutineStacksTruncated       bool `json:"goroutine_stacks_truncated,omitempty"`
+	NativeAvailable                bool `json:"native_available"`
+	GatewayAvailable               bool `json:"gateway_available"`
+	RaftPeerInboundAvailable       bool `json:"raft_peer_inbound_available"`
+	MoveControllerAvailable        bool `json:"move_controller_available"`
+	ReadAuthorityEvidenceAvailable bool `json:"read_authority_evidence_available"`
+	// Resource counters sum the currently open table generations. Schema
+	// replacement or group retirement can reset them within one process, so
+	// interval comparisons require an unchanged serving inventory/generation.
+	ResourceStatsAvailable bool `json:"resource_stats_available"`
 }
 
-func applyRF3DiagnosticProgress(snapshot *rf3DiagnosticSnapshot, metrics raftservice.ProgressMetricsSnapshot) {
+func (snapshot *rf3DiagnosticSnapshot) applyProgress(metrics raftservice.ProgressMetricsSnapshot) {
 	if snapshot == nil {
 		return
 	}
@@ -187,7 +191,7 @@ func applyRF3DiagnosticProgress(snapshot *rf3DiagnosticSnapshot, metrics raftser
 	snapshot.AuthorityRoundAttempts = metrics.AuthorityRoundAttempts
 }
 
-func applyRF3DiagnosticSequencer(snapshot *rf3DiagnosticSnapshot, stats raftstore.NodeSubmissionSequencerStats) {
+func (snapshot *rf3DiagnosticSnapshot) applySequencer(stats raftstore.NodeSubmissionSequencerStats) {
 	if snapshot == nil {
 		return
 	}
@@ -308,7 +312,7 @@ func emitRF3DiagnosticSnapshotWithResources(
 		snapshot.NodeID = fmt.Sprintf("%x", node[:])
 	}
 	if nodeOwner != nil && nodeOwner.sequencer != nil {
-		applyRF3DiagnosticSequencer(&snapshot, nodeOwner.sequencer.Stats())
+		snapshot.applySequencer(nodeOwner.sequencer.Stats())
 	}
 	if nodeOwner != nil {
 		nodeOwner.controlMu.Lock()
@@ -332,7 +336,7 @@ func emitRF3DiagnosticSnapshotWithResources(
 		}
 	}
 	if progressMetrics != nil {
-		applyRF3DiagnosticProgress(&snapshot, progressMetrics.Snapshot())
+		snapshot.applyProgress(progressMetrics.Snapshot())
 	}
 	if embedded != nil && embedded.runtime != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)

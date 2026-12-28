@@ -18,10 +18,10 @@ func (p *RetainedPruner) advanceRetainedVerification(
 ) (RetainedPruneBatch, bool, error) {
 	collection, ok := snapshot.Relation(p.cursor.relation)
 	if !ok || collection == nil || !fenceMatchesRetainedCursor(snapshot.Fence(), &p.cursor) ||
-		!captureMatchesRetainedCursor(capture, &p.cursor) {
+		!capture.matchesRetainedCursor(&p.cursor) {
 		return RetainedPruneBatch{}, false, ErrRetainedPrune
 	}
-	h := retainedPruneHasher(workspace)
+	h := workspace.resetHasher()
 	_, _ = h.Write(retainedPruneProofDomain)
 	_, _ = h.Write(p.cursor.retainedDigest[:])
 	workspace.resume = append(workspace.resume[:0], p.cursor.scanAfter...)

@@ -85,7 +85,7 @@ func TestPositionShardedHotGroupStressAndBatchSettle(t *testing.T) {
 	for i := range batchN {
 		batch.lookups[i].lookup = testCompletion(t, group, cmds[i], uint64(50+i))
 	}
-	if err := settleAppliedBatchOwned(registry, batch, token); err != nil {
+	if err := ownedBatch(batch, token).settle(registry); err != nil {
 		t.Fatalf("settleAppliedBatchOwned: %v", err)
 	}
 	buf := make([]byte, 0, completionSlotBytes)
@@ -132,7 +132,7 @@ func TestPositionShardedHotGroupStressAndBatchSettle(t *testing.T) {
 				b.source.StoreID = owner.StoreID
 				b.source.NodeIncarnation = owner.NodeIncarnation
 				b.lookups[0].lookup = testCompletion(t, group, cmd, uint64(500+id*iters+j))
-				if err := settleAppliedBatchOwned(registry, b, token); err != nil {
+				if err := ownedBatch(b, token).settle(registry); err != nil {
 					errCh <- fmt.Errorf("w%d/%d settle: %w", id, j, err)
 					return
 				}

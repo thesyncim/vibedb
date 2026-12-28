@@ -211,7 +211,7 @@ func AppendChildStageCursorWithWorkspace(
 	cursor *ChildStageCursor,
 	workspace *ChildStageCursorWorkspace,
 ) ([]byte, error) {
-	if err := validateChildStageCursor(cursor); err != nil {
+	if err := cursor.validate(); err != nil {
 		return dst, err
 	}
 	if workspace == nil {
@@ -317,13 +317,13 @@ func decodeChildStageCursor(
 	copy(cursor.lastBatchDigest[:], src[352:384])
 	copy(cursor.imageDigest[:], src[384:416])
 	copy(cursor.pendingBatchDigest[:], src[416:448])
-	if err := validateChildStageCursor(&cursor); err != nil {
+	if err := cursor.validate(); err != nil {
 		return ChildStageCursor{}, err
 	}
 	return cursor, nil
 }
 
-func validateChildStageCursor(cursor *ChildStageCursor) error {
+func (cursor *ChildStageCursor) validate() error {
 	if cursor == nil || cursor.child >= autosplit.MaxSplitChildren ||
 		cursor.applied == 0 || cursor.applied == math.MaxUint64 ||
 		cursor.term == 0 || cursor.term == math.MaxUint64 ||

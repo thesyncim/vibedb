@@ -325,7 +325,7 @@ func newPlan(
 	if err := plan.bindRelationBundle(relationTemplate); err != nil {
 		return nil, err
 	}
-	plan.operation = splitOperationID(plan)
+	plan.operation = plan.computeOperationID()
 	return plan, nil
 }
 
@@ -338,7 +338,7 @@ func (p *Plan) OperationID() OperationID {
 	return p.operation
 }
 
-func splitOperationID(plan *Plan) OperationID {
+func (plan *Plan) computeOperationID() OperationID {
 	digestWriter := sha256.New()
 	_, _ = digestWriter.Write([]byte("vibedb/splitcontroller/operation\x00"))
 	digest := plan.partitioner.GeometryDigest()
@@ -364,8 +364,8 @@ func OperationIDForSplit(sourceGeneration uint64, split *autosplit.SplitPlan, pa
 	if err != nil || digest != partitioner.GeometryDigest() {
 		return OperationID{}, errors.Join(err, ErrInvalidPlan)
 	}
-	return splitOperationID(&Plan{partitioner: partitioner, current: sourceGeneration, next: sourceGeneration + 1,
-		childCount: split.ChildCount, retained: split.RetainedChild}), nil
+	return (&Plan{partitioner: partitioner, current: sourceGeneration, next: sourceGeneration + 1,
+		childCount: split.ChildCount, retained: split.RetainedChild}).computeOperationID(), nil
 }
 
 func writeSplitOperationUint64(target hash.Hash, value uint64) {

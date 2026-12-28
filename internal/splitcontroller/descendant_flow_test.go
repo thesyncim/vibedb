@@ -174,7 +174,7 @@ func runFullControllerSplit(
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = srcStore.Close() })
-	srcActions, err := NewLocalSourceActions(srcStore, source.machine, source.capture)
+	srcActions, err := srcStore.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,9 +204,9 @@ func runFullControllerSplit(
 	t.Cleanup(func() { _ = childStore.Close() })
 	var childActions *LocalChildActions
 	if len(childCols) > 1 {
-		childActions, err = NewLocalChildBundleActions(childStore, childCols, 0)
+		childActions, err = childStore.NewLocalChildBundleActions(childCols, 0)
 	} else {
-		childActions, err = NewLocalChildActions(childStore, childBase, 0)
+		childActions, err = childStore.NewLocalChildActions(childBase, 0)
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -311,7 +311,7 @@ func runFullControllerSplit(
 	var lastErr error
 	for step := 0; step < 2048; step++ {
 		obs := buildObservation()
-		action, err := Reconcile(plan, obs)
+		action, err := plan.Reconcile(obs)
 		lastAction, lastErr = action, err
 		if faults != nil && faults.observe != nil && olderDrained {
 			faults.observe(plan, obs, action, err)
@@ -339,7 +339,7 @@ func runFullControllerSplit(
 				if source.factoryCalls != beforeFactory+1 {
 					t.Fatalf("mid-split reopen did not invoke TransitionCaptureFactory: %d -> %d", beforeFactory, source.factoryCalls)
 				}
-				srcActions, err = NewLocalSourceActions(srcStore, source.machine, source.capture)
+				srcActions, err = srcStore.NewLocalSourceActions(source.machine, source.capture)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -505,7 +505,7 @@ func runFullControllerSplit(
 				if source.factoryCalls != beforeFactory+1 {
 					t.Fatalf("pre-prune reopen did not re-attach SourceCapture: %d -> %d", beforeFactory, source.factoryCalls)
 				}
-				srcActions, err = NewLocalSourceActions(srcStore, source.machine, source.capture)
+				srcActions, err = srcStore.NewLocalSourceActions(source.machine, source.capture)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -516,7 +516,7 @@ func runFullControllerSplit(
 				if step, stepErr := plan.retainedSourceStep(obs); stepErr == nil && step == retainedStepRetire {
 					// A fresh process holds no memory of the prune it ran.
 					faults.rebuilt = true
-					srcActions, err = NewLocalSourceActions(srcStore, source.machine, source.capture)
+					srcActions, err = srcStore.NewLocalSourceActions(source.machine, source.capture)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -529,7 +529,7 @@ func runFullControllerSplit(
 				}
 				if faults.reopen {
 					faults.reopen = false
-					srcActions, err = NewLocalSourceActions(srcStore, source.machine, source.capture)
+					srcActions, err = srcStore.NewLocalSourceActions(source.machine, source.capture)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -570,7 +570,7 @@ func runFullControllerSplit(
 						t.Fatalf("mid-reclaim reopen resurrected capture: factory %d->%d active=%v",
 							beforeFactory, source.factoryCalls, source.machine.ActiveTransitionCapture())
 					}
-					srcActions, err = NewLocalSourceActions(srcStore, source.machine, source.capture)
+					srcActions, err = srcStore.NewLocalSourceActions(source.machine, source.capture)
 					if err != nil {
 						t.Fatal(err)
 					}

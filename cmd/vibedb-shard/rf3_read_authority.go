@@ -45,13 +45,14 @@ func rf3NativePeerNodes(policy *serviceauthz.Policy) []rafttransport.NodeID {
 	return slices.Compact(nodes)
 }
 
-func rf3ReadAuthorityManifestEqual(left, right *rf3ManifestReadAuthority) bool {
+func (left *rf3ManifestReadAuthority) equal(right *rf3ManifestReadAuthority) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
-	leftRaw, leftErr := vibejson.Marshal(left)
-	rightRaw, rightErr := vibejson.Marshal(right)
-	return leftErr == nil && rightErr == nil && bytes.Equal(leftRaw, rightRaw)
+	return left.Enabled == right.Enabled && left.FeatureVersion == right.FeatureVersion &&
+		left.PolicyVersion == right.PolicyVersion && left.MaxGrantMillis == right.MaxGrantMillis &&
+		left.ClockRatePPM == right.ClockRatePPM && left.RoundingMarginMillis == right.RoundingMarginMillis &&
+		equalRF3List(left.Voters, right.Voters) && equalRF3List(left.Capabilities, right.Capabilities)
 }
 
 // rf3ReadAuthorityPolicy returns the core protocol policy only after the
@@ -95,8 +96,7 @@ func (config *rf3ManifestReadAuthority) rf3Policy() (raftauthority.ReadAuthority
 	return policy, nil
 }
 
-func validateRF3ReadAuthority(
-	config *rf3ManifestReadAuthority,
+func (config *rf3ManifestReadAuthority) validate(
 	groups []rf3ManifestGroup,
 	developmentOnly bool,
 ) error {
@@ -495,7 +495,7 @@ func configureRF3ReadAuthorities(
 		// identity and therefore keeps ReadIndex as its only read path.
 		return nil, nil, errRF3ReadAuthority
 	}
-	if err := validateRF3ReadAuthority(manifest.ReadAuthority, manifest.groupBundles(), manifest.DevelopmentOnly); err != nil {
+	if err := manifest.ReadAuthority.validate(manifest.groupBundles(), manifest.DevelopmentOnly); err != nil {
 		return nil, nil, err
 	}
 	configuredPrepared := make([]preparedRF3Group, 0, len(prepared))

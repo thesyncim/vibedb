@@ -63,7 +63,7 @@ func TestLocalChildActionsStageAuthenticatedRemoteArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sourceStore.Close()
-	sourceActions, err := NewLocalSourceActions(sourceStore, source.machine, source.capture)
+	sourceActions, err := sourceStore.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,9 +94,7 @@ func TestLocalChildActionsStageAuthenticatedRemoteArtifact(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer childStore.Close()
-	childActions, err := NewLocalChildActions(
-		childStore, childTable, rangesplit.MaxChildArtifactChunkBytes,
-	)
+	childActions, err := childStore.NewLocalChildActions(childTable, rangesplit.MaxChildArtifactChunkBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +142,7 @@ func TestLocalChildActionsStageRecoverAndRetryTailBeforeGlobalCursor(t *testing.
 		t.Fatal(err)
 	}
 	defer sourceStore.Close()
-	sourceActions, err := NewLocalSourceActions(sourceStore, source.machine, source.capture)
+	sourceActions, err := sourceStore.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -176,9 +174,7 @@ func TestLocalChildActionsStageRecoverAndRetryTailBeforeGlobalCursor(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	childActions, err := NewLocalChildActions(
-		childStore, childTable, rangesplit.MaxChildArtifactChunkBytes,
-	)
+	childActions, err := childStore.NewLocalChildActions(childTable, rangesplit.MaxChildArtifactChunkBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,9 +201,7 @@ func TestLocalChildActionsStageRecoverAndRetryTailBeforeGlobalCursor(t *testing.
 		t.Fatal(err)
 	}
 	defer childStore.Close()
-	childActions, err = NewLocalChildActions(
-		childStore, childTable, rangesplit.MaxChildArtifactChunkBytes,
-	)
+	childActions, err = childStore.NewLocalChildActions(childTable, rangesplit.MaxChildArtifactChunkBytes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +269,7 @@ func TestLocalChildActionsRejectWrongChildAndArtifactAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	actions, err := NewLocalChildActions(store, collection, 0)
+	actions, err := store.NewLocalChildActions(collection, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,22 +319,22 @@ func TestNewLocalChildBundleActionsValidation(t *testing.T) {
 	}
 	defer store.Close()
 
-	if _, err := NewLocalChildBundleActions(store, nil, 0); !errors.Is(err, ErrRuntimeStore) {
+	if _, err := store.NewLocalChildBundleActions(nil, 0); !errors.Is(err, ErrRuntimeStore) {
 		t.Fatalf("empty bundle accepted: %v", err)
 	}
-	if _, err := NewLocalChildBundleActions(store, []*durable.Table{opaqueCol, idxCol}, 0); !errors.Is(err, ErrRuntimeStore) {
+	if _, err := store.NewLocalChildBundleActions([]*durable.Table{opaqueCol, idxCol}, 0); !errors.Is(err, ErrRuntimeStore) {
 		t.Fatalf("opaque base relation accepted: %v", err)
 	}
-	if _, err := NewLocalChildBundleActions(store, []*durable.Table{baseCol, opaqueCol}, 0); !errors.Is(err, ErrRuntimeStore) {
+	if _, err := store.NewLocalChildBundleActions([]*durable.Table{baseCol, opaqueCol}, 0); !errors.Is(err, ErrRuntimeStore) {
 		t.Fatalf("opaque index relation accepted: %v", err)
 	}
-	if _, err := NewLocalChildBundleActions(store, []*durable.Table{baseCol, baseCol}, 0); !errors.Is(err, ErrRuntimeStore) {
+	if _, err := store.NewLocalChildBundleActions([]*durable.Table{baseCol, baseCol}, 0); !errors.Is(err, ErrRuntimeStore) {
 		t.Fatalf("duplicate collection accepted: %v", err)
 	}
-	if _, err := NewLocalChildBundleActions(store, []*durable.Table{baseCol, nil}, 0); !errors.Is(err, ErrRuntimeStore) {
+	if _, err := store.NewLocalChildBundleActions([]*durable.Table{baseCol, nil}, 0); !errors.Is(err, ErrRuntimeStore) {
 		t.Fatalf("nil relation collection accepted: %v", err)
 	}
-	actions, err := NewLocalChildBundleActions(store, []*durable.Table{baseCol, idxCol}, 0)
+	actions, err := store.NewLocalChildBundleActions([]*durable.Table{baseCol, idxCol}, 0)
 	if err != nil {
 		t.Fatalf("valid bundle rejected: %v", err)
 	}

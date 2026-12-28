@@ -134,7 +134,7 @@ func runServeRF3(args []string) int {
 	manifest.ResourceGuard = guard
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	stopReload := configureRF3ManifestReload(&manifest, *manifestPath, *reload)
+	stopReload := manifest.configureReload(*manifestPath, *reload)
 	defer stopReload()
 	manifest.credentialReload = true
 	err = servePreparedRF3WithExecutionLanes(ctx, manifest, *executionLanes, net.Listen)
@@ -145,11 +145,11 @@ func runServeRF3(args []string) int {
 	return 0
 }
 
-// configureRF3ManifestReload is shared by the standalone RF3 and physical
+// configureReload is shared by the standalone RF3 and physical
 // node commands. The reload channel remains attached to the loaded manifest,
 // so the serving loop can append prepared groups without changing process
 // configuration. Call the returned cleanup function when the command exits.
-func configureRF3ManifestReload(manifest *rf3Manifest, path string, enabled bool) func() {
+func (manifest *rf3Manifest) configureReload(path string, enabled bool) func() {
 	if manifest == nil || !enabled {
 		return func() {}
 	}
@@ -220,18 +220,6 @@ func servePreparedRF3WithListen(
 	return servePreparedRF3WithExecutionLanes(parent, manifest, rf3DefaultExecutionLanes, listen)
 }
 
-// servePreparedRF3WithListenAndDiagnostics is used by filesystem-backed
-// process qualification to exercise the same synchronous SIGUSR1 snapshot
-// path as serve-node while retaining the standalone frontend shape.
-func servePreparedRF3WithListenAndDiagnostics(
-	parent context.Context,
-	manifest rf3Manifest,
-	listen rf3ListenFunc,
-	diagnostics <-chan os.Signal,
-) error {
-	return servePreparedRF3WithExecutionLanesAndGateway(parent, manifest, rf3DefaultExecutionLanes, listen, nil, diagnostics)
-}
-
 func servePreparedRF3WithExecutionLanes(
 	parent context.Context,
 	manifest rf3Manifest,
@@ -239,15 +227,6 @@ func servePreparedRF3WithExecutionLanes(
 	listen rf3ListenFunc,
 ) (resultErr error) {
 	return servePreparedRF3WithExecutionLanesAndGateway(parent, manifest, executionLaneCount, listen, nil, nil)
-}
-
-func servePreparedRF3WithEmbeddedGateway(
-	parent context.Context,
-	manifest rf3Manifest,
-	executionLaneCount int,
-	listen rf3ListenFunc,
-) (resultErr error) {
-	return servePreparedRF3WithEmbeddedGatewayAndDiagnostics(parent, manifest, executionLaneCount, listen, nil)
 }
 
 // servePreparedRF3WithEmbeddedGatewayAndDiagnostics is the production

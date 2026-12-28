@@ -103,7 +103,7 @@ func (installer *PlanAdmissionInstaller) Install(
 		leases = append(leases, lease)
 	}
 	for _, lease := range leases {
-		if err = PersistPlanAdmission(lease, admission); err != nil {
+		if err = lease.PersistPlanAdmission(admission); err != nil {
 			return errors.Join(ErrPlanAdmission, err)
 		}
 	}

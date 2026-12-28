@@ -949,15 +949,6 @@ func (fixture *rf3FaultFixture) waitAllApplied(t testing.TB, applied uint64, tim
 	}
 }
 
-func (fixture *rf3FaultFixture) probe(t testing.TB, member int) shardservice.ReplicatedMemberState {
-	t.Helper()
-	state, err := fixture.tryProbe(member, 3*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return state
-}
-
 func (fixture *rf3FaultFixture) tryProbe(member int, timeout time.Duration) (shardservice.ReplicatedMemberState, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

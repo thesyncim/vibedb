@@ -137,7 +137,7 @@ type rf3DiagnosticInventorySnapshot struct {
 	usable       bool
 }
 
-func snapshotRF3DiagnosticInventory(inventory *rf3AdoptedGroupInventory) rf3DiagnosticInventorySnapshot {
+func (inventory *rf3AdoptedGroupInventory) diagnosticSnapshot() rf3DiagnosticInventorySnapshot {
 	if inventory == nil {
 		return rf3DiagnosticInventorySnapshot{usable: true}
 	}
@@ -165,7 +165,7 @@ func snapshotRF3DiagnosticInventory(inventory *rf3AdoptedGroupInventory) rf3Diag
 	return snapshot
 }
 
-func snapshotRF3DiagnosticSchemaProviders(schemas *rf3SchemaActivator) map[raftmember.GroupKey]rf3DiagnosticApply {
+func (schemas *rf3SchemaActivator) diagnosticProviders() map[raftmember.GroupKey]rf3DiagnosticApply {
 	providers := make(map[raftmember.GroupKey]rf3DiagnosticApply)
 	if schemas == nil {
 		return providers
@@ -215,14 +215,14 @@ func collectRF3DiagnosticResources(
 			addRF3DiagnosticResourceProvider(providers, group, prepared[index].apply)
 		}
 	}
-	inventorySnapshot := snapshotRF3DiagnosticInventory(inventory)
+	inventorySnapshot := inventory.diagnosticSnapshot()
 	for group := range inventorySnapshot.nativeGroups {
 		addRF3DiagnosticResourceGroup(expected, group)
 	}
 	for group, apply := range inventorySnapshot.providers {
 		addRF3DiagnosticResourceProvider(providers, group, apply)
 	}
-	for group, apply := range snapshotRF3DiagnosticSchemaProviders(schemas) {
+	for group, apply := range schemas.diagnosticProviders() {
 		setRF3DiagnosticResourceProvider(providers, group, apply)
 	}
 	return aggregateRF3DiagnosticResources(expected, providers, inventory != nil && !inventorySnapshot.usable)

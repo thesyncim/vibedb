@@ -27,7 +27,7 @@ func TestLocalSourceSealAndCutoverCertificateSurviveRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	actions, err := NewLocalSourceActions(store, source.machine, source.capture)
+	actions, err := store.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +60,7 @@ func TestLocalSourceSealAndCutoverCertificateSurviveRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer childStore.Close()
-	child, err := NewLocalChildActions(childStore, childTable, 0)
+	child, err := childStore.NewLocalChildActions(childTable, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

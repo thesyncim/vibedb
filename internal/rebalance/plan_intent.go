@@ -313,7 +313,7 @@ func recoverPersistedPlanIntent(
 		plan, err = recoverReplicaMoveCertificate(catalog, publication, request, *certificate)
 	}
 	if err == nil && len(intent.FailureAuthority) != 0 {
-		err = restoreFailedReplicaAuthorization(plan, intent.FailureAuthority)
+		err = plan.restoreFailedReplicaAuthorization(intent.FailureAuthority)
 	}
 	if err != nil || plan == nil {
 		return nil, fmt.Errorf("reconstruct source plan: %w", errors.Join(ErrPlanIntent, err))
@@ -324,7 +324,7 @@ func recoverPersistedPlanIntent(
 	if [32]byte(plan.OperationID()) != intent.Operation {
 		return nil, fmt.Errorf("%w: reconstructed operation identity differs", ErrPlanIntent)
 	}
-	if err = restoreTransitionIntent(plan, intent.Transition); err != nil {
+	if err = plan.restoreTransitionIntent(intent.Transition); err != nil {
 		return nil, fmt.Errorf("restore durable transition (present=%t reconstructed=%t): %w", len(intent.Transition) != 0, plan.transitionReady, err)
 	}
 	return plan, nil
@@ -361,7 +361,7 @@ func persistedTransition(catalog *gateway.Snapshot, plan *Plan) ([]byte, error) 
 	return encoded, nil
 }
 
-func restoreTransitionIntent(plan *Plan, raw []byte) error {
+func (plan *Plan) restoreTransitionIntent(raw []byte) error {
 	if plan == nil {
 		return ErrPlanIntent
 	}

@@ -217,7 +217,7 @@ func recoverRecords(file *os.File, header *headerState, current currentState, op
 				Commit: uint64Pointer(header.reference.index),
 			}
 			payload := readyPayload{hard: provisional, entries: entries}
-			if applyErr := applyReadyPayload(&image, payload, options); applyErr != nil {
+			if applyErr := image.applyReadyPayload(payload, options); applyErr != nil {
 				return logImage{}, generationRecovery{}, fmt.Errorf("%w: recover retained entries: %w", ErrCorrupt, applyErr)
 			}
 			for _, entry := range entries {
@@ -247,11 +247,11 @@ func recoverRecords(file *os.File, header *headerState, current currentState, op
 			); err != nil {
 				return logImage{}, generationRecovery{}, err
 			}
-			delta, planErr := planReadyPayload(&image, readyPayload{hard: seal.hard}, options)
+			delta, planErr := image.planReadyPayload(readyPayload{hard: seal.hard}, options)
 			if planErr != nil {
 				return logImage{}, generationRecovery{}, fmt.Errorf("%w: generation HardState: %w", ErrCorrupt, planErr)
 			}
-			commitImageDelta(&image, delta)
+			image.commitDelta(delta)
 			generation = generationRecovery{present: true, seal: seal}
 
 		case record.envelope.kind == recordKindReady:
@@ -273,7 +273,7 @@ func recoverRecords(file *os.File, header *headerState, current currentState, op
 			if bool(record.envelope.flags&1 != 0) != payload.mustSync {
 				return logImage{}, generationRecovery{}, fmt.Errorf("%w: Ready sync flag mismatch", ErrCorrupt)
 			}
-			if applyErr := applyReadyPayload(&image, payload, options); applyErr != nil {
+			if applyErr := image.applyReadyPayload(payload, options); applyErr != nil {
 				return logImage{}, generationRecovery{}, fmt.Errorf("%w: recover Ready %d: %v", ErrCorrupt, sequence, applyErr)
 			}
 			lastReady = retryKey{incarnation: record.envelope.incarnation, readyID: record.envelope.readyID}
@@ -444,11 +444,11 @@ func recoverReadyTail(
 			return currentState{}, logImage{}, errors.Join(ErrCorrupt, err,
 				errors.New("authenticated Ready tail payload is invalid"))
 		}
-		delta, err := planReadyPayload(&image, payload, options)
+		delta, err := image.planReadyPayload(payload, options)
 		if err != nil {
 			return currentState{}, logImage{}, fmt.Errorf("%w: apply authenticated Ready tail: %v", ErrCorrupt, err)
 		}
-		commitImageDelta(&image, delta)
+		image.commitDelta(delta)
 		current.walEnd = end
 		current.recordSequence = sequence
 		current.chainDigest = record.digest

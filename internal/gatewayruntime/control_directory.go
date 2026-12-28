@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"time"
 
@@ -140,7 +139,7 @@ type publishedFrontendDrainSource struct {
 func makePublishedFrontendDrainSource(
 	source gateway.FrontendDrainRuntimeCut, policyGeneration uint64,
 ) publishedFrontendDrainSource {
-	return publishedFrontendDrainSource{
+	cached := publishedFrontendDrainSource{
 		directoryRevision:        source.Nodes.Revision,
 		directoryDigest:          source.Nodes.Digest,
 		catalogGeneration:        source.Nodes.CatalogGeneration,
@@ -151,6 +150,24 @@ func makePublishedFrontendDrainSource(
 		continuationGrants:       slices.Clone(source.ContinuationGrants),
 		drainFences:              slices.Clone(source.DrainFences),
 	}
+	// A reader can reuse its cut for the next refresh. Keep the complete
+	// authorization evidence independent of that reader's buffers.
+	for i := range cached.drainRecords {
+		if grant := cached.drainRecords[i].ContinuationGrant; grant != nil {
+			owned := clonePublishedGrant(*grant)
+			cached.drainRecords[i].ContinuationGrant = &owned
+		}
+	}
+	for i, grant := range cached.continuationGrants {
+		cached.continuationGrants[i] = clonePublishedGrant(grant)
+	}
+	return cached
+}
+
+func clonePublishedGrant(grant serviceauthz.CommittedFrontendContinuationGrant) serviceauthz.CommittedFrontendContinuationGrant {
+	grant.AcceptedConnectionTokens = slices.Clone(grant.AcceptedConnectionTokens)
+	grant.AcceptedConnectionProtocols = slices.Clone(grant.AcceptedConnectionProtocols)
+	return grant
 }
 
 func (cached publishedFrontendDrainSource) matches(
@@ -170,9 +187,34 @@ func (cached publishedFrontendDrainSource) matches(
 	if len(cached.drainRecords) == 0 && len(cached.continuationGrants) == 0 && len(cached.drainFences) == 0 {
 		return true
 	}
-	return reflect.DeepEqual(cached.drainRecords, source.DrainRecords) &&
-		reflect.DeepEqual(cached.continuationGrants, source.ContinuationGrants) &&
-		reflect.DeepEqual(cached.drainFences, source.DrainFences)
+	return (cached.drainRecords == nil) == (source.DrainRecords == nil) &&
+		slices.EqualFunc(cached.drainRecords, source.DrainRecords, sameDrainRecord) &&
+		(cached.continuationGrants == nil) == (source.ContinuationGrants == nil) &&
+		slices.EqualFunc(cached.continuationGrants, source.ContinuationGrants, sameContinuationGrant) &&
+		equalPresentSlice(cached.drainFences, source.DrainFences)
+}
+
+// An absent list and an explicitly empty list have different representations.
+func equalPresentSlice[T comparable](a, b []T) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
+}
+
+func sameDrainRecord(a, b gateway.FrontendDrainRecord) bool {
+	left, right := a.ContinuationGrant, b.ContinuationGrant
+	a.ContinuationGrant, b.ContinuationGrant = nil, nil
+	return a == b && (left == right || left != nil && right != nil && sameContinuationGrant(*left, *right))
+}
+
+func sameContinuationGrant(a, b serviceauthz.CommittedFrontendContinuationGrant) bool {
+	return a.GrantDigest == b.GrantDigest && a.TrustDomain == b.TrustDomain &&
+		a.PhysicalNode == b.PhysicalNode && a.PhysicalIncarnation == b.PhysicalIncarnation &&
+		a.PeerKeyDigest == b.PeerKeyDigest && a.GatewayServiceID == b.GatewayServiceID &&
+		a.GatewaySessionID == b.GatewaySessionID && a.GatewaySessionRevision == b.GatewaySessionRevision &&
+		a.DrainID == b.DrainID && a.AdmissionEpoch == b.AdmissionEpoch &&
+		a.AdmissionClosedProofDigest == b.AdmissionClosedProofDigest &&
+		a.Revision == b.Revision && a.State == b.State &&
+		equalPresentSlice(a.AcceptedConnectionTokens, b.AcceptedConnectionTokens) &&
+		equalPresentSlice(a.AcceptedConnectionProtocols, b.AcceptedConnectionProtocols)
 }
 
 type liveControlDirectoryProjection struct {

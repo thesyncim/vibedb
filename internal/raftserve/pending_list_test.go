@@ -102,7 +102,7 @@ func TestRegistryPendingListUnlinksMiddleSettlementInConstantTime(t *testing.T) 
 
 	batch := newTestAppliedBatch(group, 300, 41, commands[1])
 	batch.lookups[0].lookup = testCompletion(t, group, commands[1], 300)
-	if err := settleAppliedBatch(registry, batch); err != nil {
+	if err := unownedBatch(batch).settle(registry); err != nil {
 		t.Fatal(err)
 	}
 	registry.mu.Lock()

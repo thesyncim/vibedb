@@ -20,7 +20,7 @@ type localObservationOwnerStub struct {
 type localChildObservationStub struct{ child ChildObservation }
 
 func (stub localChildObservationStub) ObserveLocalSplitChild(context.Context, PlanObservationRequest, uint64) (*ChildObservation, error) {
-	return cloneChildPlanRuntime(&stub.child), nil
+	return stub.child.clone(), nil
 }
 
 func TestLocalChildReadinessComesFromExactLiveOwnerCut(t *testing.T) {

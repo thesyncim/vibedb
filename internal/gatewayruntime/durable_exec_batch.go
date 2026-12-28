@@ -11,7 +11,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
 
-func structuredExecBatchIdentity(request *serveRequest) (durableExecBatchIdentity, bool) {
+func (request *serveRequest) structuredExecBatchIdentity() (durableExecBatchIdentity, bool) {
 	if request == nil || request.Op != "exec_batch" {
 		return durableExecBatchIdentity{}, false
 	}
@@ -81,7 +81,7 @@ func executeDurableExecBatch(
 	authority serviceauthz.Authority,
 	request serveRequest,
 ) *serveResponse {
-	identity, ok := structuredExecBatchIdentity(&request)
+	identity, ok := request.structuredExecBatchIdentity()
 	if service == nil || !authority.Valid() || !ok {
 		return &serveResponse{Error: errDurableExecBatchUnavailable.Error()}
 	}
@@ -93,7 +93,7 @@ func executeDurableExecBatch(
 	if err != nil {
 		return &serveResponse{Error: err.Error()}
 	}
-	if result.Result == nil || !result.Direct && !validDurableExecBatchAckRequest(&result.Ack) ||
+	if result.Result == nil || !result.Direct && !result.Ack.valid() ||
 		result.Direct && result.Ack != (durableExecBatchAckWireRequest{}) {
 		return &serveResponse{Error: errDurableExecBatchUnavailable.Error()}
 	}

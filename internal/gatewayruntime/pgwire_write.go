@@ -188,7 +188,7 @@ func openPostgresDurableWriter(path string, authority serviceauthz.Authority, se
 		if err = vibejson.Unmarshal(raw[sha256.Size:], &w.record); err != nil {
 			return fail(err)
 		}
-		if !validPostgresWriteJournalVersion(&w.record) || w.record.Authority != authority || w.record.Installation == (replication.ID128{}) || w.record.Sequence == 0 {
+		if !w.record.validJournalVersion() || w.record.Authority != authority || w.record.Installation == (replication.ID128{}) || w.record.Sequence == 0 {
 			return fail(errInvalidDurableRequestAdapter)
 		}
 		if _, modeAware := service.(postgresModeDurableService); w.record.Mode != gateway.DurableSQLLegacyAuto && !modeAware {
@@ -210,7 +210,7 @@ func openPostgresDurableWriter(path string, authority serviceauthz.Authority, se
 		} else if w.record.Ack != nil {
 			return fail(errInvalidDurableRequestAdapter)
 		}
-		if w.record.Ack != nil && (!validDurableExecBatchAckRequest((*durableExecBatchAckWireRequest)(w.record.Ack)) ||
+		if w.record.Ack != nil && (!(*durableExecBatchAckWireRequest)(w.record.Ack).valid() ||
 			w.record.Ack.Identity.RequestID != w.record.Identity.RequestID ||
 			w.record.Ack.Identity.Reference != w.record.Identity.Reference ||
 			w.record.Ack.Identity.IssuerSequence != w.record.Identity.IssuerSequence ||
@@ -250,7 +250,7 @@ func (w *postgresDurableWriter) save() (err error) {
 	if w.poison != nil {
 		return w.poison
 	}
-	version, versionErr := postgresWriteRecordVersion(&w.record)
+	version, versionErr := w.record.journalVersion()
 	if versionErr != nil {
 		return versionErr
 	}
@@ -431,7 +431,7 @@ func (w *postgresDurableWriter) resolve(ctx context.Context, fresh bool) (*gatew
 		result.Ack == (durableExecBatchAckWireRequest{})
 	if w.record.Mode == gateway.DurableSQLCoordinated && result.Direct && !noWrite ||
 		w.record.Mode == gateway.DurableSQLDirectOnly && !result.Direct ||
-		result.Result == nil || !result.Direct && !validDurableExecBatchAckRequest(&result.Ack) ||
+		result.Result == nil || !result.Direct && !result.Ack.valid() ||
 		result.Direct && result.Ack != (durableExecBatchAckWireRequest{}) {
 		return nil, errInvalidDurableRequestAdapter
 	}
@@ -846,7 +846,7 @@ func postgresWriteJournalVersion(query *gateway.Query) (uint32, error) {
 // Versions 3/4 fence two-domain recovery from older binaries. The query
 // encoding is unchanged from versions 1/2, respectively. Versions 5/6 also
 // retain an exact prepared direct recipe, which must never be replanned.
-func postgresWriteRecordVersion(record *postgresWriteRecord) (uint32, error) {
+func (record *postgresWriteRecord) journalVersion() (uint32, error) {
 	if record == nil || record.Mode > gateway.DurableSQLCoordinated {
 		return 0, errInvalidDurableRequestAdapter
 	}
@@ -888,11 +888,11 @@ func (w *postgresDurableWriter) pendingIssuerMatches() bool {
 		w.record.Identity.Reference == reference && w.record.Identity.IssuerSequence == sequence
 }
 
-func validPostgresWriteJournalVersion(record *postgresWriteRecord) bool {
+func (record *postgresWriteRecord) validJournalVersion() bool {
 	if record == nil {
 		return false
 	}
-	version, err := postgresWriteRecordVersion(record)
+	version, err := record.journalVersion()
 	if err != nil {
 		return false
 	}

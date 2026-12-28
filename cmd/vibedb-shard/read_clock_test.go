@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,7 +56,17 @@ func TestServeRF3ConstructionBindsReadClockOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindCalls := 0
-	var construction *ast.FuncDecl
+	// Check call order within each lifecycle step. Declaration order across
+	// files says nothing about when the server clock becomes available.
+	required := map[string][]string{
+		"servePreparedRF3WithExecutionLanesAndGateway": {"serve"},
+		"rf3Startup.serve":           {"prepareGroups"},
+		"rf3Startup.prepareGroups":   {"adopt"},
+		"rf3PreparedNode.adopt":      {"assemble", "run"},
+		"rf3Services.assemble":       {"openNative", "prepareGateway"},
+		"rf3Services.openNative":     {"NewReplicatedServer", "bindRF3ReadClock"},
+		"rf3Services.prepareGateway": {"prepareRF3EmbeddedGateway"},
+	}
 	var gatewayClock bool
 	for _, path := range paths {
 		if strings.HasSuffix(path, "_test.go") {
@@ -69,60 +80,74 @@ func TestServeRF3ConstructionBindsReadClockOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
+		for node := range ast.Preorder(file) {
 			switch node := node.(type) {
 			case *ast.CallExpr:
 				if ident, ok := node.Fun.(*ast.Ident); ok && ident.Name == "bindRF3ReadClock" {
 					bindCalls++
 				}
 			case *ast.FuncDecl:
-				if node.Name.Name == "servePreparedRF3WithExecutionLanesAndGateway" {
-					construction = node
+				name := node.Name.Name
+				if node.Recv != nil {
+					ptr, ok := node.Recv.List[0].Type.(*ast.StarExpr)
+					if !ok {
+						continue
+					}
+					recv, ok := ptr.X.(*ast.Ident)
+					if !ok {
+						continue
+					}
+					name = recv.Name + "." + name
 				}
-				if node.Name.Name == "prepareRF3EmbeddedGateway" {
-					ast.Inspect(node, func(inner ast.Node) bool {
-						if kv, ok := inner.(*ast.KeyValueExpr); ok {
-							if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Clock" {
-								call, ok := kv.Value.(*ast.CallExpr)
-								selector, selected := callSelector(call, ok)
-								gatewayClock = selected && selector == "server.HLCClock"
-							}
+				if want, ok := required[name]; ok {
+					if got := rf3ConstructionCalls(node, want); !slices.Equal(got, want) {
+						t.Errorf("%s calls %v, want %v in this order", name, got, want)
+					}
+					delete(required, name)
+				}
+				if name == "prepareRF3EmbeddedGateway" {
+					for child := range ast.Preorder(node.Body) {
+						kv, ok := child.(*ast.KeyValueExpr)
+						if !ok {
+							continue
 						}
-						return true
-					})
+						if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Clock" {
+							call, ok := kv.Value.(*ast.CallExpr)
+							selector, selected := callSelector(call, ok)
+							gatewayClock = selected && selector == "server.HLCClock"
+						}
+					}
 				}
 			}
-			return true
-		})
+		}
 	}
-	if bindCalls != 1 || construction == nil {
-		t.Fatalf("bindRF3ReadClock calls=%d construction found=%t, want exactly one in the shared path", bindCalls, construction != nil)
+	if bindCalls != 1 || len(required) != 0 {
+		t.Fatalf("bindRF3ReadClock calls=%d, missing construction steps %v", bindCalls, required)
 	}
-	position := map[string]token.Pos{}
-	ast.Inspect(construction, func(node ast.Node) bool {
+	if !gatewayClock {
+		t.Fatal("embedded gateway does not mint ReadStale cuts from the server's read clock")
+	}
+}
+
+func rf3ConstructionCalls(fn *ast.FuncDecl, want []string) []string {
+	var got []string
+	for node := range ast.Preorder(fn.Body) {
 		call, ok := node.(*ast.CallExpr)
 		if !ok {
-			return true
+			continue
 		}
-		name := ""
+		var name string
 		switch fun := call.Fun.(type) {
 		case *ast.Ident:
 			name = fun.Name
 		case *ast.SelectorExpr:
 			name = fun.Sel.Name
 		}
-		if _, seen := position[name]; !seen {
-			position[name] = call.Pos()
+		if slices.Contains(want, name) {
+			got = append(got, name)
 		}
-		return true
-	})
-	server, bind, embedded := position["NewReplicatedServer"], position["bindRF3ReadClock"], position["prepareRF3EmbeddedGateway"]
-	if !server.IsValid() || !bind.IsValid() || !embedded.IsValid() || !(server < bind && bind < embedded) {
-		t.Fatalf("construction order server=%v bind=%v embedded=%v, want server < bind < embedded gateway", server, bind, embedded)
 	}
-	if !gatewayClock {
-		t.Fatal("embedded gateway does not mint ReadStale cuts from the server's read clock")
-	}
+	return got
 }
 
 func callSelector(call *ast.CallExpr, ok bool) (string, bool) {

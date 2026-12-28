@@ -77,7 +77,7 @@ func recoverOwnedReplicaMove(intent persistedPlanIntent, request MoveRequest, cu
 	// hash before binding this same persisted transition through its strict API.
 	plan.transition, plan.transitionReady = transition, true
 	if certificate != nil {
-		plan, err = bindCertificate(plan, *certificate)
+		plan, err = plan.bindCertificate(*certificate)
 		if err != nil {
 			return nil, fmt.Errorf("bind owned snapshot for group %x at route generation %d: %w", request.Group.GroupID, certificate.Manifest.State.Binding.RouteGeneration, err)
 		}

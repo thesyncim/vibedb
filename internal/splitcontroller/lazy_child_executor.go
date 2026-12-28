@@ -145,7 +145,7 @@ func (executor *LazyReplicatedChildExecutor) ApplyTail(ctx context.Context, batc
 	executor.mu.Lock()
 	defer executor.mu.Unlock()
 	if executor.stage == nil {
-		artifacts, err := loadObservedArtifacts(executor.options.Lease)
+		artifacts, err := executor.options.Lease.loadObservedArtifacts()
 		if err != nil || artifacts == nil {
 			return errors.Join(ErrTailStreamControl, err)
 		}

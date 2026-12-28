@@ -463,7 +463,7 @@ func composeDevGroupManifest(paths []string) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		bundleRaw, err := devGroupBundle(&source, &split)
+		bundleRaw, err := source.groupBundle(&split)
 		if err != nil {
 			return nil, err
 		}

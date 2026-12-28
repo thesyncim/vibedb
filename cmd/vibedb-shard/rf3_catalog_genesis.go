@@ -61,7 +61,7 @@ type rf3CatalogGenesisInputs struct {
 
 const rf3CatalogGenesisRetryDelay = 100 * time.Millisecond
 
-func loadRF3CatalogGenesisInputs(config *rf3CatalogGenesisConfig) (rf3CatalogGenesisInputs, error) {
+func (config *rf3CatalogGenesisConfig) loadInputs() (rf3CatalogGenesisInputs, error) {
 	if config == nil || !validRF3CatalogGenesisConfig(*config) {
 		return rf3CatalogGenesisInputs{}, errRF3CatalogGenesis
 	}
@@ -557,7 +557,7 @@ func initializeRF3CatalogGenesisWithReaders(
 	return initializeRF3CatalogGenesisWithDependencies(
 		ctx, config, owners, localNode, identity, command,
 		probe, readRelation, readCut,
-		loadRF3CatalogGenesisInputs, initializeRF3CatalogGenesisSession,
+		(*rf3CatalogGenesisConfig).loadInputs, initializeRF3CatalogGenesisSession,
 	)
 }
 
@@ -657,7 +657,7 @@ func initializeRF3CatalogGenesisWithDependencies(
 		// its exact producer inputs before opening it; a nonempty relation never
 		// authorizes reconstructing a new mutation from current catalog bytes.
 		inputs, err := loadInputs(config)
-		if err != nil || !validRF3CatalogGenesisInputs(config, inputs, identity, state, localNode) {
+		if err != nil || !config.validInputs(inputs, identity, state, localNode) {
 			return errors.Join(errRF3CatalogGenesis, err)
 		}
 		inputs.Existing = true
@@ -679,15 +679,14 @@ func initializeRF3CatalogGenesisWithDependencies(
 	if err != nil {
 		return err
 	}
-	if !validRF3CatalogGenesisInputs(config, inputs, identity, state, localNode) {
+	if !config.validInputs(inputs, identity, state, localNode) {
 		return errRF3CatalogGenesis
 	}
 
 	return runSession(ctx, config, inputs, owners, localNode, identity, state)
 }
 
-func validRF3CatalogGenesisInputs(
-	config *rf3CatalogGenesisConfig,
+func (config *rf3CatalogGenesisConfig) validInputs(
 	inputs rf3CatalogGenesisInputs,
 	identity raftmember.RuntimeIdentity,
 	state raftservice.ServingState,

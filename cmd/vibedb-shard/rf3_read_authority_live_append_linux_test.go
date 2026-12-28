@@ -135,7 +135,7 @@ func TestServeRF3ReadAuthorityLiveAppendAndRetainedRestart(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := validateRF3ReadAuthority(manifests[member].ReadAuthority, manifests[member].groupBundles(), false); err != nil {
+		if err := manifests[member].ReadAuthority.validate(manifests[member].groupBundles(), false); err != nil {
 			t.Fatalf("member %d persisted read-authority manifest: %v (members=%+v)", member+1, err, manifests[member].Groups[0].Members)
 		}
 		profiles[member], err = servicetls.LoadProfile(

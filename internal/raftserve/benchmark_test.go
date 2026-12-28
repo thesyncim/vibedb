@@ -61,7 +61,7 @@ func (cycle *warmSettlementCycle) run() error {
 	if err != nil {
 		return err
 	}
-	if err := settleAppliedBatch(cycle.registry, cycle.batch); err != nil {
+	if err := unownedBatch(cycle.batch).settle(cycle.registry); err != nil {
 		return err
 	}
 	result, outcome, err := waiter.TakeCompletionInto(cycle.result[:0])

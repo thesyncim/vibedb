@@ -81,9 +81,9 @@ type rf3Execution struct {
 	pulse    chan struct{}
 }
 
-// newRF3Execution transfers runtimes to the lanes one at a time. On success
+// newExecution transfers runtimes to the lanes one at a time. On success
 // the peer must run even if a later service fails to open.
-func newRF3Execution(groups *rf3StartupGroups, executionLaneCount int,
+func (groups *rf3StartupGroups) newExecution(executionLaneCount int,
 	transportRegistry *rafttransport.StaticRegistry, profile *rafttransport.PeerTLS,
 	peerListener net.Listener, remoteNodes []rafttransport.NodeID, deadline rafttransport.DeadlineFunc,
 ) (rf3Execution, error) {

@@ -8,8 +8,9 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"sync"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 var (
@@ -19,6 +20,8 @@ var (
 )
 
 const (
+	streamReaderBytes = 4096
+
 	// StreamRecordHeaderBytes is the fixed unsigned frame-length prefix on one
 	// authenticated peer stream.
 	StreamRecordHeaderBytes = 4
@@ -206,7 +209,7 @@ type OrdinaryReceiver struct {
 	heartbeats       *heartbeatPool
 	onPeerDisconnect func(NodeID)
 	frames           frameBufferPool
-	readers          sync.Pool
+	readers          memlife.Pool[bufio.Reader]
 }
 
 // NewOrdinaryReceiver validates and detaches a receiver profile.
@@ -227,6 +230,12 @@ func NewOrdinaryReceiver(options OrdinaryReceiverOptions) (*OrdinaryReceiver, er
 		registry: options.Registry, readDeadline: options.ReadDeadline,
 		handle: options.Handle, onPeerDisconnect: options.OnPeerDisconnect,
 		frames: frameBufferPool{retain: retain},
+		readers: memlife.NewPool(func() *bufio.Reader {
+			return bufio.NewReaderSize(nil, streamReaderBytes)
+		}, func(reader *bufio.Reader) bool {
+			reader.Reset(nil)
+			return reader.Size() <= streamReaderBytes
+		}),
 	}, nil
 }
 
@@ -287,16 +296,9 @@ func (receiver *OrdinaryReceiver) Serve(
 	stopCancellation := context.AfterFunc(ctx, func() { _ = connection.Close() })
 	defer stopCancellation()
 
-	reader, ok := receiver.readers.Get().(*bufio.Reader)
-	if !ok || reader == nil {
-		reader = bufio.NewReaderSize(connection, 4096)
-	} else {
-		reader.Reset(connection)
-	}
-	defer func() {
-		reader.Reset(nil)
-		receiver.readers.Put(reader)
-	}()
+	reader := receiver.readers.Get()
+	reader.Reset(connection)
+	defer receiver.readers.Put(reader)
 
 	var header [StreamRecordHeaderBytes]byte
 	// The first frame of every stream is the sender's hello: a ping carrying
@@ -415,7 +417,7 @@ func (receiver *OrdinaryReceiver) Serve(
 
 type frameBufferPool struct {
 	retain int
-	pool   sync.Pool
+	pool   memlife.Pool[pooledFrameBuffer]
 }
 
 type pooledFrameBuffer struct {
@@ -440,12 +442,7 @@ func (pool *frameBufferPool) get(size int) *pooledFrameBuffer {
 	if size <= 0 {
 		return nil
 	}
-	var buffer *pooledFrameBuffer
-	if pooled := pool.pool.Get(); pooled != nil {
-		buffer = pooled.(*pooledFrameBuffer)
-	} else {
-		buffer = new(pooledFrameBuffer)
-	}
+	buffer := pool.pool.Get()
 	if cap(buffer.bytes) < size {
 		allocCap := size
 		if pool.retain > 0 && size <= pool.retain {
@@ -465,14 +462,9 @@ func (pool *frameBufferPool) put(buffer *pooledFrameBuffer) {
 	if pool == nil || buffer == nil {
 		return
 	}
-	if cap(buffer.bytes) > pool.retain {
-		buffer.bytes = nil
-	} else {
-		// Frame buffers are pure non-pointer []byte slices overwritten in full
-		// by io.ReadFull before decoding, so reslicing to [:0] avoids redundant
-		// full-payload memsets.
-		buffer.bytes = buffer.bytes[:0]
-	}
+	// ReadFull overwrites the entire payload before decoding. Retain only
+	// the bounded, pointer-free buffer and release any record or queue link.
+	*buffer = pooledFrameBuffer{bytes: memlife.ReuseCap(buffer.bytes, pool.retain)}
 	pool.pool.Put(buffer)
 }
 

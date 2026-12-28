@@ -550,7 +550,7 @@ func handleConnPolicyDurable(ctx context.Context, conn net.Conn, exec *gateway.E
 			response := nativeSQLBatchWireResponse{
 				Result: &result, Expected: len(batchRequest.Queries), Maximum: batchRequest.MaxResultBytes,
 			}
-			validationErr := validateNativeSQLBatchResponse(&response)
+			validationErr := response.validate()
 			if validationErr != nil {
 				result.Release()
 				encoded := nativeDataResponseForError(validationErr)
@@ -571,7 +571,7 @@ func handleConnPolicyDurable(ctx context.Context, conn net.Conn, exec *gateway.E
 			}
 			continue
 		}
-		if authorize != nil && !authorize(serveRequestCapability(&req)) {
+		if authorize != nil && !authorize(req.capability()) {
 			if err := writeServeResponse(writer, &serveResponse{Error: "authorization denied"}); err != nil {
 				return
 			}

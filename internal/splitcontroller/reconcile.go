@@ -148,7 +148,7 @@ func observationCaptureHead(observed Observation) (uint64, bool) {
 
 // Reconcile proves the one safe next step from independently durable state.
 // It performs no I/O, publication, proposal, allocation, or ownership change.
-func Reconcile(plan *Plan, observed Observation) (Action, error) {
+func (plan *Plan) Reconcile(observed Observation) (Action, error) {
 	if plan == nil || observed.Catalog == nil {
 		return Action{}, ErrInvalidPlan
 	}

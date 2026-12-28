@@ -106,7 +106,7 @@ func (executor *CompositeShardActionExecutor) ExecuteSplitAction(
 		executor.options.Actions&actionBit(action.Kind) == 0 {
 		return ErrRemoteExecution
 	}
-	want, err := Reconcile(plan, observed)
+	want, err := plan.Reconcile(observed)
 	if err != nil || want != action {
 		return errors.Join(ErrRemoteExecution, err)
 	}
@@ -200,7 +200,7 @@ func (executor *CompositeShardActionExecutor) ExecuteAuthorizedSplitAction(
 		if openErr != nil {
 			return openErr
 		}
-		stages, stageErr := orderedSplitStages(plan, observed)
+		stages, stageErr := plan.orderedStages(observed)
 		if stageErr != nil {
 			return stageErr
 		}
@@ -263,7 +263,7 @@ type AuthorizedShardActionExecutor interface {
 	ExecuteAuthorizedSplitAction(context.Context, *Plan, Observation, Action) error
 }
 
-func orderedSplitStages(plan *Plan, observed Observation) ([]rangesplit.ChildStageCursor, error) {
+func (plan *Plan) orderedStages(observed Observation) ([]rangesplit.ChildStageCursor, error) {
 	stages := make([]rangesplit.ChildStageCursor, 0, int(plan.childCount)-1)
 	for child := uint8(0); child < plan.childCount; child++ {
 		if child == plan.retained {

@@ -216,7 +216,7 @@ func (evidence sourceEvidence) String() string {
 // phaseOf is the phase an action belongs to. CatchUpTail spans three phases:
 // before the seal applies, after the sealed binding is observed, and once the
 // tail itself is sealed. AwaitSourceLeader has no phase: it is a barrier.
-func phaseOf(plan *Plan, action Action, observed Observation) (SplitPhase, bool) {
+func (plan *Plan) phaseOf(action Action, observed Observation) (SplitPhase, bool) {
 	switch action.Kind {
 	case ActionStartCapture:
 		return PhaseCapture, true
@@ -286,7 +286,7 @@ func rowAction(record gateway.ReplicatedOperationRecord) (Action, bool) {
 // carry the evidence the row's phase implies; a view that does not, or whose
 // derived action is in an earlier phase, is behind the cursor and the pass
 // waits for a member that is not.
-func Resume(plan *Plan, row gateway.ReplicatedOperationRecord, view SourceView) (Decision, error) {
+func (plan *Plan) Resume(row gateway.ReplicatedOperationRecord, view SourceView) (Decision, error) {
 	if plan == nil || view.Observed.Catalog == nil {
 		return Decision{}, ErrInvalidPlan
 	}
@@ -304,7 +304,7 @@ func Resume(plan *Plan, row gateway.ReplicatedOperationRecord, view SourceView) 
 			"cursor phase %d implies %v; member %d (leader %d) lacks %v",
 			rowPhase, impliedEvidence(rowPhase), view.Member, view.Leader, missing))
 	}
-	action, err := Reconcile(plan, view.Observed)
+	action, err := plan.Reconcile(view.Observed)
 	switch {
 	case errors.Is(err, ErrSessionTransferRequired):
 		return wait(BarrierSessionsHeld, err)
@@ -332,7 +332,7 @@ func Resume(plan *Plan, row gateway.ReplicatedOperationRecord, view SourceView) 
 			"source holds %d active transaction(s) at applied %d",
 			view.Observed.SourceState.ActiveTransactionCount, view.Observed.SourceState.Applied))
 	}
-	phase, ok := phaseOf(plan, action, view.Observed)
+	phase, ok := plan.phaseOf(action, view.Observed)
 	if !ok {
 		return Decision{}, ErrInvalidPlan
 	}

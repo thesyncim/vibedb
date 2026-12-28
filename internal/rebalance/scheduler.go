@@ -505,7 +505,7 @@ func (p *Planner) PlanInto(
 			hist, hasHist = p.rangeHistory[r.ID]
 		}
 		srcBefore := src.pressurePPM
-		srcAfter := projectedNodePressureAfterRemove(src, r)
+		srcAfter := src.pressureAfterRemove(r)
 
 		targetIdx, dstBefore, dstAfter, improvement, skipReason := p.selectTargetLocked(
 			r, cand.sourceNode, cand.reason, srcBefore, srcAfter, state.Tick, hist, hasHist,
@@ -525,7 +525,7 @@ func (p *Planner) PlanInto(
 		}
 
 		dst := &p.nodes[targetIdx]
-		applyProjectedMove(src, dst, r, p.policy)
+		src.moveTo(dst, r, p.policy)
 		p.movedRange[cand.rangeIdx] = true
 		totalMigrationBytes += cand.migrationBytes
 

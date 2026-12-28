@@ -92,7 +92,7 @@ type appliedBatchView interface {
 // published range. Replay entries without a local waiter are accepted. All
 // matched attempts become visible together after the complete range validates.
 func (registry *Registry) SettleAppliedBatch(batch raftmember.AppliedBatch) error {
-	return settleAppliedBatch(registry, batch)
+	return unownedBatch(batch).settle(registry)
 }
 
 func isControlEntry(data []byte) bool {
@@ -101,20 +101,31 @@ func isControlEntry(data []byte) bool {
 		replicatedstate.IsSchemaTransition(data)
 }
 
-func settleAppliedBatchPositionSharded[Batch appliedBatchView](
-	parent *Registry,
-	batch Batch,
-	token raftmember.AppliedSourceToken,
-	owned bool,
-) error {
+// A settlement carries its source fence through every touched shard. Keep
+// the concrete batch type so the hot path never boxes the applied range.
+type batchSettlement[Batch appliedBatchView] struct {
+	batch Batch
+	token raftmember.AppliedSourceToken
+	owned bool
+}
+
+func unownedBatch[Batch appliedBatchView](batch Batch) batchSettlement[Batch] {
+	return batchSettlement[Batch]{batch: batch}
+}
+
+func ownedBatch[Batch appliedBatchView](batch Batch, token raftmember.AppliedSourceToken) batchSettlement[Batch] {
+	return batchSettlement[Batch]{batch: batch, token: token, owned: true}
+}
+
+func (s batchSettlement[Batch]) settleByPosition(parent *Registry) error {
+	batch := s.batch
 	if batch.Len() == 1 {
 		entry, ok := batch.Entry(0)
 		if !ok {
 			return ErrSettlementRange
 		}
 		if isControlEntry(entry.Data) {
-			return settleAppliedBatchWithFilter(
-				&parent.shards[0].registry, batch, token, owned,
+			return s.settleShard(&parent.shards[0].registry,
 				false, parent.shardSeed, parent.shardMask, 0,
 			)
 		}
@@ -123,8 +134,7 @@ func settleAppliedBatchPositionSharded[Batch appliedBatchView](
 			return fmt.Errorf("%w: command: %v", ErrSettlementResult, err)
 		}
 		shardIdx := hashPosition(parent.shardSeed, identity.position, identity.tenant) & parent.shardMask
-		return settleAppliedBatchWithFilter(
-			&parent.shards[shardIdx].registry, batch, token, owned,
+		return s.settleShard(&parent.shards[shardIdx].registry,
 			true, parent.shardSeed, parent.shardMask, shardIdx,
 		)
 	}
@@ -153,8 +163,7 @@ func settleAppliedBatchPositionSharded[Batch appliedBatchView](
 		if !touched[shardIdx] {
 			continue
 		}
-		if err := settleAppliedBatchWithFilter(
-			&parent.shards[shardIdx].registry, batch, token, owned,
+		if err := s.settleShard(&parent.shards[shardIdx].registry,
 			true, parent.shardSeed, parent.shardMask, uint64(shardIdx),
 		); err != nil {
 			return err
@@ -171,41 +180,18 @@ func (registry *Registry) settleOwnedAppliedBatch(
 	if batch.Source().Owner() != owner {
 		return ErrSourceOwnerMismatch
 	}
-	return settleAppliedBatchOwned(registry, batch, token)
+	return ownedBatch(batch, token).settle(registry)
 }
 
-func settleAppliedBatch[Batch appliedBatchView](
-	registry *Registry,
-	batch Batch,
-) error {
-	return settleAppliedBatchWithOwner(registry, batch, raftmember.AppliedSourceToken{}, false)
-}
-
-func settleAppliedBatchOwned[Batch appliedBatchView](
-	registry *Registry,
-	batch Batch,
-	token raftmember.AppliedSourceToken,
-) error {
-	return settleAppliedBatchWithOwner(registry, batch, token, true)
-}
-
-func settleAppliedBatchWithOwner[Batch appliedBatchView](
-	registry *Registry,
-	batch Batch,
-	token raftmember.AppliedSourceToken,
-	owned bool,
-) error {
+func (s batchSettlement[Batch]) settle(registry *Registry) error {
 	if registry != nil && registry.shardByPosition {
-		return settleAppliedBatchPositionSharded(registry, batch, token, owned)
+		return s.settleByPosition(registry)
 	}
-	return settleAppliedBatchWithFilter(registry, batch, token, owned, false, maphash.Seed{}, 0, 0)
+	return s.settleShard(registry, false, maphash.Seed{}, 0, 0)
 }
 
-func settleAppliedBatchWithFilter[Batch appliedBatchView](
+func (s batchSettlement[Batch]) settleShard(
 	registry *Registry,
-	batch Batch,
-	token raftmember.AppliedSourceToken,
-	owned bool,
 	filterPosition bool,
 	shardSeed maphash.Seed,
 	shardMask uint64,
@@ -214,6 +200,7 @@ func settleAppliedBatchWithFilter[Batch appliedBatchView](
 	if registry == nil {
 		return ErrRegistryClosed
 	}
+	batch := s.batch
 	registry = registry.shardForGroup(batch.Group())
 	registry.settleMu.Lock()
 	defer registry.settleMu.Unlock()
@@ -257,12 +244,12 @@ func settleAppliedBatchWithFilter[Batch appliedBatchView](
 		return failure
 	}
 	ownerEpoch := uint64(0)
-	if owned {
-		if _, sourceErr := registry.validateSourceOwnerLocked(batch.Source().Owner(), token); sourceErr != nil {
+	if s.owned {
+		if _, sourceErr := registry.validateSourceOwnerLocked(batch.Source().Owner(), s.token); sourceErr != nil {
 			registry.mu.Unlock()
 			return sourceErr
 		}
-		ownerEpoch = token.OwnerEpoch
+		ownerEpoch = s.token.OwnerEpoch
 	} else if groupIndex, found, sourceErr := registry.findGroupLocked(batch.Group()); sourceErr != nil {
 		registry.mu.Unlock()
 		return sourceErr
@@ -271,13 +258,9 @@ func settleAppliedBatchWithFilter[Batch appliedBatchView](
 		return ErrSourceOwnerMismatch
 	}
 	var stageErr error
-	attemptCount, entryCount, lookupCount, stageErr = stageSettlementLocked(
-		registry, batch, ownerEpoch, work, filterPosition, shardSeed, shardMask, wantShard,
-	)
+	attemptCount, entryCount, lookupCount, stageErr = s.stageLocked(registry, ownerEpoch, work, filterPosition, shardSeed, shardMask, wantShard)
 	if stageErr != nil {
-		rollbackErr := rollbackSettlementLocked(
-			registry, &work.attempts, attemptCount, &work.entries, entryCount,
-		)
+		rollbackErr := registry.rollbackSettlementLocked(&work.attempts, attemptCount, &work.entries, entryCount)
 		if rollbackErr == nil && errors.Is(stageErr, ErrRegistryCorrupt) {
 			stageErr = registry.corruptLocked(stageErr)
 		}
@@ -293,15 +276,11 @@ func settleAppliedBatchWithFilter[Batch appliedBatchView](
 	}
 	registry.mu.Unlock()
 
-	lookupErr := lookupSettlementBatch(
-		registry, batch, work, lookupCount,
-	)
+	lookupErr := s.lookup(registry, work, lookupCount)
 
 	registry.mu.Lock()
 	if lookupErr != nil || registry.closed || registry.failure != nil {
-		rollbackErr := rollbackSettlementLocked(
-			registry, &work.attempts, attemptCount, &work.entries, entryCount,
-		)
+		rollbackErr := registry.rollbackSettlementLocked(&work.attempts, attemptCount, &work.entries, entryCount)
 		if lookupErr == nil {
 			switch {
 			case registry.failure != nil:
@@ -316,9 +295,7 @@ func settleAppliedBatchWithFilter[Batch appliedBatchView](
 		}
 		return lookupErr
 	}
-	commitErr := commitSettlementLocked(
-		registry, batch.Group(), &work.attempts, attemptCount, &work.entries, entryCount,
-	)
+	commitErr := registry.commitSettlementLocked(batch.Group(), &work.attempts, attemptCount, &work.entries, entryCount)
 	if commitErr == nil && work.refusalCount != 0 {
 		for index := 0; index < lookupCount; index++ {
 			if n := work.refusalLens[index]; n != 0 {
@@ -337,9 +314,7 @@ func settleAppliedBatchWithFilter[Batch appliedBatchView](
 		}
 	}
 	if commitErr != nil && registry.failure == nil {
-		rollbackErr := rollbackSettlementLocked(
-			registry, &work.attempts, attemptCount, &work.entries, entryCount,
-		)
+		rollbackErr := registry.rollbackSettlementLocked(&work.attempts, attemptCount, &work.entries, entryCount)
 		if rollbackErr != nil {
 			commitErr = rollbackErr
 		} else if errors.Is(commitErr, ErrRegistryCorrupt) {
@@ -350,8 +325,7 @@ func settleAppliedBatchWithFilter[Batch appliedBatchView](
 	return commitErr
 }
 
-func stagedAttemptFence(
-	registry *Registry,
+func (registry *Registry) stagedAttemptFence(
 	item settlementAttemptItem,
 ) (*attemptRecord, *entryRecord, bool) {
 	if int(item.attempt) >= len(registry.attempts) || int(item.entry) >= len(registry.entries) {
@@ -372,8 +346,7 @@ func stagedAttemptFence(
 	return attempt, entry, true
 }
 
-func rollbackSettlementLocked(
-	registry *Registry,
+func (registry *Registry) rollbackSettlementLocked(
 	attempts *[raftmodel.MaxNormalApplyBatchEntries]settlementAttemptItem,
 	attemptCount int,
 	entries *[raftmodel.MaxNormalApplyBatchEntries]settlementEntryItem,
@@ -390,7 +363,7 @@ func rollbackSettlementLocked(
 	}
 	for index := 0; index < attemptCount; index++ {
 		item := attempts[index]
-		attempt, _, ok := stagedAttemptFence(registry, item)
+		attempt, _, ok := registry.stagedAttemptFence(item)
 		if !ok {
 			return registry.corruptLocked(errors.New("settlement rollback lost its generation fence"))
 		}
@@ -423,8 +396,7 @@ func rollbackSettlementLocked(
 	return nil
 }
 
-func commitSettlementLocked(
-	registry *Registry,
+func (registry *Registry) commitSettlementLocked(
 	group raftmember.GroupKey,
 	attempts *[raftmodel.MaxNormalApplyBatchEntries]settlementAttemptItem,
 	attemptCount int,
@@ -438,7 +410,7 @@ func commitSettlementLocked(
 		if !item.observed {
 			return errors.Join(ErrRegistryCorrupt, errors.New("settlement staged an invalid attempt"))
 		}
-		attempt, _, ok := stagedAttemptFence(registry, item)
+		attempt, _, ok := registry.stagedAttemptFence(item)
 		if !ok {
 			return errors.Join(ErrRegistryCorrupt, errors.New("settlement staged attempt changed ownership"))
 		}

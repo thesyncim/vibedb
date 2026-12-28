@@ -15,7 +15,7 @@ func TestDevNestedManifestWireCompatibility(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := encodeDevNodePlan(&plan)
+		got, err := plan.encode()
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("nested node plan changed canonical bytes: %v", err)
 		}

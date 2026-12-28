@@ -15,16 +15,16 @@ func TestPlannerCapacityBounds(t *testing.T) {
 	node := projectedNode{diskUsed: 800, diskCap: 1000, loadUsed: math.MaxUint64}
 	r := RangeState{SizeBytes: 50, Load: 1}
 	// Load has no configured capacity. Only disk contributes to pressure.
-	if ppm, ok := projectedNodePressureAfterAdd(&node, &r, policy); !ok || ppm != policy.MaxTargetDiskPPM {
+	if ppm, ok := node.pressureAfterAdd(&r, policy); !ok || ppm != policy.MaxTargetDiskPPM {
 		t.Fatalf("at limit got %d ppm, eligible=%t", ppm, ok)
 	}
 	r.SizeBytes++
-	if _, ok := projectedNodePressureAfterAdd(&node, &r, policy); ok {
+	if _, ok := node.pressureAfterAdd(&r, policy); ok {
 		t.Fatal("accepted disk usage above the limit")
 	}
 	r.SizeBytes--
 	node.loadCap = math.MaxUint64
-	if _, ok := projectedNodePressureAfterAdd(&node, &r, policy); ok {
+	if _, ok := node.pressureAfterAdd(&r, policy); ok {
 		t.Fatal("accepted load overflow")
 	}
 }

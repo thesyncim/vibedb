@@ -151,7 +151,7 @@ func runClusterDoctorTo(args []string, stdout, stderr io.Writer) int {
 		opts.caCert = opts.roots
 	}
 
-	targets, err := resolveDoctorTargets(&opts)
+	targets, err := opts.resolveTargets()
 	if err != nil {
 		return usageError(stderr, "cluster doctor", "%v", err)
 	}

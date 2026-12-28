@@ -21,7 +21,7 @@ func TestSealWitnessBehindTheSourceIsStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	actions, err := NewLocalSourceActions(store, source.machine, source.capture)
+	actions, err := store.NewLocalSourceActions(source.machine, source.capture)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -84,6 +84,28 @@ type gatewaySplitSource struct {
 	NestedDescendants      bool
 }
 
+// Registrations for an existing version must match every provisioning
+// field, including replica order and the presence of optional lists.
+func (s *gatewaySplitSource) equal(other gatewaySplitSource) bool {
+	return s.Group == other.Group && s.SchemaGeneration == other.SchemaGeneration &&
+		s.RelationManifestDigest == other.RelationManifestDigest && s.LogicalSchemaDigest == other.LogicalSchemaDigest &&
+		s.Table == other.Table && s.Replicas == other.Replicas && s.NestedDescendants == other.NestedDescendants &&
+		s.SQL.Equal(other.SQL) && (s.SQL.UserPrimaryKeys == nil) == (other.SQL.UserPrimaryKeys == nil) &&
+		(s.SQL.Relations == nil) == (other.SQL.Relations == nil) && s.Placement.Equal(other.Placement) &&
+		(s.Placement.ShardKeys == nil) == (other.Placement.ShardKeys == nil) &&
+		s.Template.equal(other.Template) && (s.LocalIndexes == nil) == (other.LocalIndexes == nil) &&
+		slices.EqualFunc(s.LocalIndexes, other.LocalIndexes, func(a, b store.IndexDefinition) bool {
+			return a.Name == b.Name && a.Unique == b.Unique && a.Kind == b.Kind && equalPresentSlice(a.Paths, b.Paths)
+		})
+}
+
+func (t persistedGatewaySplitTemplate) equal(other persistedGatewaySplitTemplate) bool {
+	return t.MaxSessions == other.MaxSessions && t.RetryWindow == other.RetryWindow && t.TxnLimits == other.TxnLimits &&
+		t.Format == other.Format && equalPresentSlice(t.ShardKeys, other.ShardKeys) &&
+		t.MaxBatchDocuments == other.MaxBatchDocuments && t.MaxBatchBytes == other.MaxBatchBytes &&
+		t.TupleVersion == other.TupleVersion && t.MapperVersion == other.MapperVersion
+}
+
 type gatewaySplitReplica struct {
 	Node     rafttransport.NodeID
 	Root     string

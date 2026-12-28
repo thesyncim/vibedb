@@ -144,7 +144,7 @@ func AppendTailStreamRequestWithWorkspace(
 	}
 	binary.LittleEndian.PutUint32(frame[12:16], uint32(len(frame)+sha256.Size))
 	binary.LittleEndian.PutUint32(frame[24:28], uint32(batchBytes))
-	tailStreamDigest(workspace, tailStreamRequestDomain, frame)
+	workspace.computeDigest(tailStreamRequestDomain, frame)
 	frame = append(frame, workspace.digest[:]...)
 	if start == 0 {
 		return frame, nil
@@ -172,7 +172,7 @@ func OpenTailStreamRequestWithWorkspace(
 		!allChildArtifactZero(raw[28:32]) {
 		return TailStreamRequest{}, ErrTailStream
 	}
-	tailStreamDigest(workspace, tailStreamRequestDomain, raw[:len(raw)-sha256.Size])
+	workspace.computeDigest(tailStreamRequestDomain, raw[:len(raw)-sha256.Size])
 	if !bytes.Equal(workspace.digest[:], raw[len(raw)-sha256.Size:]) {
 		return TailStreamRequest{}, ErrTailStream
 	}
@@ -253,7 +253,7 @@ func AppendTailStreamResponseWithWorkspace(
 	if err != nil || len(encoded)+sha256.Size != len(frame) {
 		return dst[:start], errors.Join(ErrTailStream, err)
 	}
-	tailStreamDigest(workspace, tailStreamResponseDomain, encoded)
+	workspace.computeDigest(tailStreamResponseDomain, encoded)
 	copy(frame[len(frame)-sha256.Size:], workspace.digest[:])
 	return dst, nil
 }
@@ -276,7 +276,7 @@ func OpenTailStreamResponseWithWorkspace(
 		!allChildArtifactZero(raw[24:32]) {
 		return TailStreamResponse{}, ErrTailStream
 	}
-	tailStreamDigest(workspace, tailStreamResponseDomain, raw[:len(raw)-sha256.Size])
+	workspace.computeDigest(tailStreamResponseDomain, raw[:len(raw)-sha256.Size])
 	if !bytes.Equal(workspace.digest[:], raw[len(raw)-sha256.Size:]) {
 		return TailStreamResponse{}, ErrTailStream
 	}
@@ -403,7 +403,7 @@ func cursorMatchesTailStreamResult(
 		cut.BaseDigest == binding.Source.BaseDigest && cut.Applied >= binding.Source.Applied
 }
 
-func tailStreamDigest(workspace *TailStreamCodecWorkspace, domain, raw []byte) {
+func (workspace *TailStreamCodecWorkspace) computeDigest(domain, raw []byte) {
 	if workspace.hasher == nil {
 		workspace.hasher = sha256.New()
 	}

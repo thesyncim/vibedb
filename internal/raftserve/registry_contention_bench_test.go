@@ -67,8 +67,8 @@ func BenchmarkRegistryParallelHotGroup(b *testing.B) {
 			if err != nil {
 				b.Fatalf("Enqueue: %v", err)
 			}
-			if err := settleAppliedBatch(registry, batch); err != nil {
-				b.Fatalf("settleAppliedBatch: %v", err)
+			if err := unownedBatch(batch).settle(registry); err != nil {
+				b.Fatalf("settle applied batch: %v", err)
 			}
 			got, _, err := w.TakeCompletionInto(result[:0])
 			if err != nil {
@@ -115,8 +115,8 @@ func BenchmarkRegistryParallelMultiGroup(b *testing.B) {
 			if err != nil {
 				b.Fatalf("Enqueue: %v", err)
 			}
-			if err := settleAppliedBatch(registry, batch); err != nil {
-				b.Fatalf("settleAppliedBatch: %v", err)
+			if err := unownedBatch(batch).settle(registry); err != nil {
+				b.Fatalf("settle applied batch: %v", err)
 			}
 			got, _, err := w.TakeCompletionInto(result[:0])
 			if err != nil {

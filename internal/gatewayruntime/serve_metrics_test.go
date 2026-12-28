@@ -36,7 +36,7 @@ func testGatewayDistributedMetrics(t testing.TB) *gateway.DistributedMetrics {
 func TestGatewayMetricsRequestIsTopologyAuthorizedAndClosed(t *testing.T) {
 	request := serveRequest{Op: "metrics"}
 	if !validGatewayMetricsRequest(request) ||
-		serveRequestCapability(&request) != serviceauthz.CapabilityTopology {
+		request.capability() != serviceauthz.CapabilityTopology {
 		t.Fatal("metrics request did not require exact topology authority")
 	}
 	for _, mutate := range []func(*serveRequest){

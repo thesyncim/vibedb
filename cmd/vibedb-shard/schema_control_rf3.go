@@ -22,8 +22,7 @@ type rf3SchemaControlServices struct {
 	artifacts *schemainstall.DirectoryBackend
 }
 
-func newRF3SchemaControlServices(
-	activator *rf3SchemaActivator,
+func (activator *rf3SchemaActivator) newControlServices(
 	registry *rafttransport.StaticRegistry,
 	policy *serviceauthz.Policy,
 	root string,

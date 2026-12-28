@@ -185,7 +185,7 @@ func durableAdapterResult(identity durableExecBatchIdentity, key requestledger.R
 		ResultDigest:     result.ResultDigest,
 		AckToken:         requestledger.AckToken(result.AckToken),
 	}
-	if !validDurableExecBatchAckRequest(&ack) {
+	if !ack.valid() {
 		return durableExecBatchExecuteResult{}, errInvalidDurableRequestAdapter
 	}
 	return durableExecBatchExecuteResult{Result: result.Result, Ack: ack}, outcomeErr
@@ -197,7 +197,7 @@ func (service *replicatedDurableRequestService) AckExecBatch(
 	request durableExecBatchAckWireRequest,
 ) (durableExecBatchAckWireResponse, error) {
 	if service == nil || service.issuers == nil || service.sql == nil || ctx == nil ||
-		!authority.Valid() || !validDurableExecBatchAckRequest(&request) {
+		!authority.Valid() || !request.valid() {
 		return durableExecBatchAckWireResponse{}, errInvalidDurableRequestAdapter
 	}
 	requestKey, err := service.issuers.ValidateAcknowledge(ctx, authority,
@@ -220,7 +220,7 @@ func (service *replicatedDurableRequestService) AckExecBatch(
 		Applied:                        result.Applied,
 		CollectionRounds:               result.Rounds,
 	}
-	if !validDurableExecBatchAckResponse(&response) {
+	if !response.valid() {
 		return durableExecBatchAckWireResponse{}, errInvalidDurableRequestAdapter
 	}
 	return response, nil

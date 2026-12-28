@@ -104,13 +104,13 @@ func (r *raft) send(m *pb.Message) {
 		// we err on the side of safety and omit a `&& !m.Reject` condition
 		// above.
 		r.msgsAfterAppend = append(r.msgsAfterAppend, m)
-		traceSendMessage(r, m)
+		r.traceSendMessage(m)
 	} else {
 		if m.GetTo() == r.id {
 			r.logger.Panicf("message should not be self-addressed when sending %s", mt)
 		}
 		r.msgs = append(r.msgs, m)
-		traceSendMessage(r, m)
+		r.traceSendMessage(m)
 	}
 }
 
@@ -184,7 +184,7 @@ func (r *raft) maybeSendAppendWithProgress(to uint64, pr *tracker.Progress, send
 		r.logger.Panicf("message to self")
 	}
 	r.msgs = append(r.msgs, &s.msg)
-	traceSendMessage(r, &s.msg)
+	r.traceSendMessage(&s.msg)
 	pr.SentEntries(len(ents), uint64(payloadsSize(ents)))
 	pr.SentCommit(r.raftLog.committed)
 	return true
@@ -277,7 +277,7 @@ func (r *raft) bcastHeartbeatWithCtx(ctx []byte) {
 
 func (r *raft) appendSelfAck(li uint64) {
 	var s *msgSlab
-	if !r.recycle && !StateTraceDeployed {
+	if !r.recycle && !r.tracing() {
 		for i := range r.selfAckSlots {
 			if !r.selfAckSlots[i].busy {
 				s = &r.selfAckSlots[i]
@@ -295,7 +295,7 @@ func (r *raft) appendSelfAck(li uint64) {
 	s.term = r.Term
 	s.msg = pb.Message{From: &s.from, To: &s.to, Type: &ptrMsgAppResp, Index: &s.index, Term: &s.term}
 	r.msgsAfterAppend = append(r.msgsAfterAppend, &s.msg)
-	traceSendMessage(r, &s.msg)
+	r.traceSendMessage(&s.msg)
 }
 
 func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
@@ -318,7 +318,7 @@ func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 			c.Index = new(li + 1)
 		}
 		if StateTraceDeployed {
-			traceReplicate(r, c)
+			r.traceReplicate(c)
 		}
 		li = r.raftLog.appendOne(c)
 		r.appendSelfAck(li)
@@ -344,7 +344,7 @@ func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 		cloned[i].Index = new(li + 1 + uint64(i))
 	}
 
-	traceReplicate(r, cloned...)
+	r.traceReplicate(cloned...)
 
 	// use latest "last" index after truncate/append
 	li = r.raftLog.append(cloned...)

@@ -65,7 +65,7 @@ func TestLocalTerminalRetirementValidatesBeforeRevocationAndCollectsOnce(t *test
 	key := shardActionGrantKey{operation: operation, digest: planDigest, target: target}
 	grants.grants[key] = ShardActionGrant{Operation: operation, PlanDigest: planDigest, Target: target}
 	data, _ := NewDynamicSplitData(1)
-	retirer, err := NewLocalTerminalRetirer(binder, grants, data)
+	retirer, err := binder.NewLocalTerminalRetirer(grants, data)
 	if err != nil {
 		t.Fatal(err)
 	}

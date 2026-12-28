@@ -20,22 +20,22 @@ import (
 
 // Stat the descriptor we actually stream. Never follow a substituted credential
 // symlink or block on a FIFO. Avoid poll descriptors and finalizers per member.
-func writeVoterMember(t *voterSeedWriter, path, name string, buf []byte) error {
-	return writeVoterEntry(t, unix.AT_FDCWD, path, name, buf, false)
+func (t *voterSeedWriter) writeMember(path, name string, buf []byte) error {
+	return t.writeEntry(unix.AT_FDCWD, path, name, buf, false)
 }
 
-func writeVoterTree(t *voterSeedWriter, root, dir string, number int, buf []byte) error {
+func (t *voterSeedWriter) writeTree(root, dir string, number int, buf []byte) error {
 	name, err := filepath.Rel(root, dir)
 	if err != nil || number < 2 || number > 3 || name != "node-"+strconv.Itoa(number) {
 		return &os.PathError{Op: "seed", Path: dir, Err: os.ErrInvalid}
 	}
-	return writeVoterEntry(t, unix.AT_FDCWD, dir, name, buf, true)
+	return t.writeEntry(unix.AT_FDCWD, dir, name, buf, true)
 }
 
 // Pin each directory while consuming its sorted, single-component names.
 // Opening children relative to that descriptor prevents a renamed parent
 // from redirecting the rest of the seed into another tree.
-func writeVoterEntry(t *voterSeedWriter, parent int, path, name string, buf []byte, tree bool) error {
+func (t *voterSeedWriter) writeEntry(parent int, path, name string, buf []byte, tree bool) error {
 	flags := unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOFOLLOW
 	root := tree && parent == unix.AT_FDCWD
 	if root {
@@ -91,7 +91,7 @@ func writeVoterEntry(t *voterSeedWriter, parent int, path, name string, buf []by
 			if child == "" || child == "." || child == ".." || strings.IndexByte(child, '/') >= 0 {
 				return os.ErrInvalid
 			}
-			if err := writeVoterEntry(t, fd, child, name+"/"+child, buf, true); err != nil {
+			if err := t.writeEntry(fd, child, name+"/"+child, buf, true); err != nil {
 				return err
 			}
 		}

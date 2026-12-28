@@ -188,7 +188,7 @@ func TestShardedRegistryMultiGroupLifecycleAndClose(t *testing.T) {
 			batch.source.StoreID = owners[i].StoreID
 			batch.source.NodeIncarnation = owners[i].NodeIncarnation
 			batch.lookups[0].lookup = testCompletion(t, group, data, 10)
-			if settleErr := settleAppliedBatchOwned(registry.shardForGroup(group), batch, tokens[i]); settleErr != nil {
+			if settleErr := ownedBatch(batch, tokens[i]).settle(registry.shardForGroup(group)); settleErr != nil {
 				errCh <- fmt.Errorf("group %d settle: %w", i, settleErr)
 				return
 			}
@@ -306,7 +306,7 @@ func BenchmarkRegistryShardedMultiGroupParallel(b *testing.B) {
 						b.Error(enqErr)
 						return
 					}
-					if settleErr := settleAppliedBatchOwned(shard, fix.batch, fix.token); settleErr != nil {
+					if settleErr := ownedBatch(fix.batch, fix.token).settle(shard); settleErr != nil {
 						b.Error(settleErr)
 						return
 					}
