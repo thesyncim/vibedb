@@ -143,7 +143,7 @@ func TestSQLTinReopenStreamsEveryOperatorWithoutHydration(t *testing.T) {
 	if !ok {
 		t.Fatal("missing docs snapshot")
 	}
-	streaming, hydrated, cached := durable.TinBuildStateForTest(coll, snap, "body_tin")
+	streaming, hydrated, cached := coll.TinBuildStateForTest(snap, "body_tin")
 	if !cached || !streaming {
 		t.Fatalf("reopened build cached=%v streaming=%v, want a sidecar reader", cached, streaming)
 	}

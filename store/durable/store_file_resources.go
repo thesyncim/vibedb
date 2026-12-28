@@ -273,75 +273,92 @@ func newTableResources(
 		)
 	}
 	collection := &Table{
-		syncPointCuts: options.Durability == DurabilitySync &&
-			!options.OpaqueValues && len(options.ColumnarCols) == 0 &&
-			options.SealedRecoveryJournalBytes == 0,
-		file: file, options: options, storeID: storeID, committer: committer, cache: cache,
+		tableResources: tableResources{
+			syncPointCuts: options.Durability == DurabilitySync &&
+				!options.OpaqueValues && len(options.ColumnarCols) == 0 &&
+				options.SealedRecoveryJournalBytes == 0,
+			file:                      file,
+			options:                   options,
+			storeID:                   storeID,
+			committer:                 committer,
+			syncCounters:              syncCounters,
+			syncDeferral:              syncDeferral,
+			readFile:                  ownedRead,
+			writeFile:                 ownedWrite,
+			directRead:                directRead,
+			directWrite:               directWrite,
+			leases:                    leases,
+			readEpochs:                readEpochs,
+			reclaimer:                 reclaimer,
+			pageValidator:             pageValidator,
+			primaryConcurrentContexts: concurrentContexts,
+			primaryConcurrentStripes:  concurrentStripes,
+		},
+		cache:             cache,
 		holePunchDisabled: options.PhysicalCapacityBytes != 0,
-		syncCounters:      syncCounters,
-		syncDeferral:      syncDeferral,
-		readFile:          ownedRead, writeFile: ownedWrite,
-		directRead: directRead, directWrite: directWrite,
-		leases: leases, readEpochs: readEpochs, reclaimer: reclaimer,
-		// A fold retires the whole superseded chain on top of the commit's own
-		// retirements, so the scratch reserves both.
-		retireScratch:              retireScratch.empty(arena),
-		retireRefScratch:           retireRefScratch.empty(arena),
-		reusable:                   reusableArena[:0],
-		reuseJournal:               reuseJournal.empty(arena),
-		reusableBlock:              reusableBlock,
-		primaryLeafScratch:         leafStorage[:leafExtent:leafExtent],
-		primaryLeafMutationScratch: storeio.NewPrimaryLeafMutationScratchIn(leafStorage[leafExtent:]),
-		freeExtentMaxima:           freeExtentMaxima,
-		pageValidator:              pageValidator,
-
-		freeSegments:    freeSegments.empty(arena),
-		freeNewSegments: freeNewSegments.empty(arena),
-		freeIndexPages:  freeIndexPages.empty(arena),
-		freeNewIndex:    freeNewIndex.empty(arena),
-		freeDeltaPages:  freeDeltaPages.empty(arena),
-		freeNewDelta:    freeNewDelta.empty(arena),
-		freeDirty:       freeDirty.empty(arena),
-		freeNamed:       freeNamed.empty(arena),
-		freeResident:    freeResident.empty(arena),
-		freeReadBack:    freeReadBack.empty(arena),
-		freeNewResident: freeNewResident.empty(arena),
-		freeRetired:     freeRetired.empty(arena),
-		freeDirtyAll:    true,
-		// A normal reclaim pulse retains every possible coalescing edit until the
-		// commit selects a delta append or segmented fold. The separate delta
-		// scratch also holds the transaction's reuse journal and complete
-		// retirement set, so this decision allocates nothing on the Go heap.
-		freePending: freePending.empty(arena),
-		freeDeltas:  freeDeltas.empty(arena),
-		freeSpill:   freeSpill.empty(arena),
-		// A fold allocates at most its reserve of segment, index, and delta
-		// pages, and each allocation states at most a delete and a set.
-		freeFoldEdits:         freeFoldEdits.empty(arena),
-		freeFoldEditsNext:     freeFoldEditsNext.empty(arena),
-		freeNonResidentRanges: freeNonResidentRanges.empty(arena),
-		freeReclaimed:         freeReclaimed.empty(arena),
-		retirementAbsorbed:    retirementAbsorbed.empty(arena),
-		// The free-log fold arena (freeScratchBlock -> freeFenced,
-		// freeImageScratch, freeFoldRanges, freeFoldOrder) and freeAllocMark are
-		// materialized lazily on the first free-log fold, segment promotion,
-		// reuse-delta write, or hole-punch pass so idle tables keep zero
-		// fold-scratch RAM.
-		freeSetLimit:             freeSetLimit,
-		freeResidentBudget:       freeResidentBudget,
-		freeFoldLimit:            options.freeFoldLimit,
-		freeFencedCapacity:       freeFencedCapacity,
-		freeImageScratchCapacity: freeImageScratchCapacity,
-		freeMaxSegments:          maxFreeSegments,
-		freeDeltaPerPage:         deltaPerPage,
-		freeImagePerPage:         imagePerPage,
-		freeIndexPerPage:         indexPerPage,
-		pendingVisible:           make([]*fileStoreState, fileVisibilitySlots(options.QueueSlots)),
+		freeDirtyAll:      true,
+		pendingVisible:    make([]*fileStoreState, fileVisibilitySlots(options.QueueSlots)),
 		mutationCombiner: newPrimaryMutationCombiner(
 			options.QueueSlots, options.MaxBatchDocuments, options.MaxBatchBytes,
 		),
-		primaryConcurrentContexts: concurrentContexts,
-		primaryConcurrentStripes:  concurrentStripes,
+		tableRetirement: tableRetirement{
+			// A fold retires the whole superseded chain on top of the commit's own
+			// retirements, so the scratch reserves both.
+			retireScratch:      retireScratch.empty(arena),
+			retireRefScratch:   retireRefScratch.empty(arena),
+			reusable:           reusableArena[:0],
+			reuseJournal:       reuseJournal.empty(arena),
+			reusableBlock:      reusableBlock,
+			freeExtentMaxima:   freeExtentMaxima,
+			freeReclaimed:      freeReclaimed.empty(arena),
+			retirementAbsorbed: retirementAbsorbed.empty(arena),
+		},
+		tableLeafBuffers: tableLeafBuffers{
+			primaryLeafScratch:         leafStorage[:leafExtent:leafExtent],
+			primaryLeafMutationScratch: storeio.NewPrimaryLeafMutationScratchIn(leafStorage[leafExtent:]),
+		},
+		tableFreeSegments: tableFreeSegments{
+			freeSegments:    freeSegments.empty(arena),
+			freeNewSegments: freeNewSegments.empty(arena),
+			freeIndexPages:  freeIndexPages.empty(arena),
+			freeNewIndex:    freeNewIndex.empty(arena),
+			freeDeltaPages:  freeDeltaPages.empty(arena),
+			freeNewDelta:    freeNewDelta.empty(arena),
+			freeDirty:       freeDirty.empty(arena),
+			freeNamed:       freeNamed.empty(arena),
+			freeResident:    freeResident.empty(arena),
+			freeReadBack:    freeReadBack.empty(arena),
+			freeNewResident: freeNewResident.empty(arena),
+			freeRetired:     freeRetired.empty(arena),
+			// A normal reclaim pulse retains every possible coalescing edit until the
+			// commit selects a delta append or segmented fold. The separate delta
+			// scratch also holds the transaction's reuse journal and complete
+			// retirement set, so this decision allocates nothing on the Go heap.
+			freePending: freePending.empty(arena),
+			freeDeltas:  freeDeltas.empty(arena),
+			freeSpill:   freeSpill.empty(arena),
+			// A fold allocates at most its reserve of segment, index, and delta
+			// pages, and each allocation states at most a delete and a set.
+			freeFoldEdits:         freeFoldEdits.empty(arena),
+			freeFoldEditsNext:     freeFoldEditsNext.empty(arena),
+			freeNonResidentRanges: freeNonResidentRanges.empty(arena),
+		},
+		tableFreeLimits: tableFreeLimits{
+			// The free-log fold arena (freeScratchBlock -> freeFenced,
+			// freeImageScratch, freeFoldRanges, freeFoldOrder) and freeAllocMark are
+			// materialized lazily on the first free-log fold, segment promotion,
+			// reuse-delta write, or hole-punch pass so idle tables keep zero
+			// fold-scratch RAM.
+			freeSetLimit:             freeSetLimit,
+			freeResidentBudget:       freeResidentBudget,
+			freeFoldLimit:            options.freeFoldLimit,
+			freeFencedCapacity:       freeFencedCapacity,
+			freeImageScratchCapacity: freeImageScratchCapacity,
+			freeMaxSegments:          maxFreeSegments,
+			freeDeltaPerPage:         deltaPerPage,
+			freeImagePerPage:         imagePerPage,
+			freeIndexPerPage:         indexPerPage,
+		},
 	}
 	if options.pageCatalog != nil && !collection.isColumnar() {
 		if layout, ok := typedTupleSchemaFromCatalog(options.pageCatalog.Definition().Schema); ok {

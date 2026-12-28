@@ -40,7 +40,7 @@ func splitArchiveFixture(b testing.TB) (*Table, storeio.RecoveryPosition) {
 	}
 	live.Confirm(r, gen+1)
 	live.Close()
-	return &Table{file: f, journal: r}, p
+	return &Table{tableResources: tableResources{file: f}, journal: r}, p
 }
 
 func TestPublisherSplitArchiveRepair(t *testing.T) {
@@ -82,7 +82,7 @@ func TestPublisherSplitArchiveRepair(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		recovered := Table{file: f, journal: r}
+		recovered := Table{tableResources: tableResources{file: f}, journal: r}
 		if !recovered.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
 			t.Fatal("lost archive", i)
 		}
@@ -202,7 +202,7 @@ func TestPublisherSpilledArchive(t *testing.T) {
 	if b, q, ok := table.splitArchiveBase(j.Header()); !ok || b != p.Header.BaseGeneration || q != p.Header.BaseSequence {
 		t.Fatal("missing startup hint")
 	}
-	restored := Table{file: table.file, journal: j}
+	restored := Table{tableResources: tableResources{file: table.file}, journal: j}
 	if !restored.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
 		t.Fatal("missing history")
 	}
@@ -221,7 +221,7 @@ func TestPublisherSpilledArchive(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	damaged := Table{file: table.file, journal: j}
+	damaged := Table{tableResources: tableResources{file: table.file}, journal: j}
 	if _, _, ok := damaged.splitArchiveBase(j.Header()); ok || damaged.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
 		t.Fatal("corrupt archive accepted")
 	}
@@ -299,7 +299,7 @@ func TestPublisherSpilledArchiveRepair(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	next := Table{file: f, journal: r}
+	next := Table{tableResources: tableResources{file: f}, journal: r}
 	if !next.PreserveImageFold(key, p.Header.BaseGeneration, p.Header.BaseSequence, 0) {
 		t.Fatal("lost spill")
 	}

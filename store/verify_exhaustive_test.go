@@ -30,7 +30,7 @@ package store
 //  4. Containment versus an independent reference (TestExhaustiveContainsVsReference):
 //     for every ordered pair of documents in a smaller bound, Node.Contains
 //     and RawContains agree with a from-scratch inductive definition of
-//     PostgreSQL's jsonb @> operator written here as exhaustiveContains.
+//     PostgreSQL's jsonb @> operator written here as contains.
 //
 // A disagreement on any enumerated input is a real bug; each test reports the
 // minimal counterexample the enumeration reached. The alphabet and bounds are
@@ -272,10 +272,10 @@ func bexKeyAssignments(n int) [][]string {
 	return out
 }
 
-// bexEffectiveMembers returns each distinct object key mapped to its last
+// effectiveMembers returns each distinct object key mapped to its last
 // member value, the effective value jsonb keeps and Get resolves. Keys are
 // returned in first-seen order for deterministic reporting.
-func bexEffectiveMembers(o *exhaustiveValue) (order []string, last map[string]*exhaustiveValue) {
+func (o *exhaustiveValue) effectiveMembers() (order []string, last map[string]*exhaustiveValue) {
 	last = map[string]*exhaustiveValue{}
 	for i, k := range o.keys {
 		if _, seen := last[k]; !seen {
@@ -478,7 +478,7 @@ func bexCheckNode(t *testing.T, n vibejson.Node, a *exhaustiveValue, path string
 		if _, ok := n.Get("no-such-key"); ok {
 			t.Fatalf("%s: Get of absent key ok", path)
 		}
-		order, last := bexEffectiveMembers(a)
+		order, last := a.effectiveMembers()
 		for _, k := range order {
 			g, ok := n.Get(k)
 			if !ok {
@@ -656,7 +656,7 @@ func bexCheckPointers(t *testing.T, idx vibejson.Index, doc *exhaustiveValue, sr
 				walk(e, append(tokens, strconv.Itoa(i)))
 			}
 		case document.Object:
-			order, last := bexEffectiveMembers(a)
+			order, last := a.effectiveMembers()
 			for _, k := range order {
 				walk(last[k], append(tokens, k))
 			}
@@ -666,7 +666,7 @@ func bexCheckPointers(t *testing.T, idx vibejson.Index, doc *exhaustiveValue, sr
 
 	// Unreachable pointers resolve to absence without error.
 	for _, ptr := range []string{"/no-such-key", "/0/0/0", "/zz"} {
-		if _, ok, err := idx.Pointer(ptr); ok && err == nil && !bexPointerReachable(doc, ptr) {
+		if _, ok, err := idx.Pointer(ptr); ok && err == nil && !doc.pointerReachable(ptr) {
 			t.Fatalf("%s: Pointer(%q) unexpectedly present", src, ptr)
 		}
 	}
@@ -682,7 +682,7 @@ func bexCheckAppendPointer(t *testing.T, set *Segment, doc *exhaustiveValue, src
 	if doc.kind != document.Object {
 		return
 	}
-	order, last := bexEffectiveMembers(doc)
+	order, last := doc.effectiveMembers()
 	for _, k := range order {
 		cp, err := vibejson.CompilePointer(bexPointerString([]string{k}))
 		if err != nil {
@@ -716,10 +716,10 @@ func bexPointerString(tokens []string) string {
 	return b.String()
 }
 
-// bexPointerReachable reports whether a pointer string addresses a real node
+// pointerReachable reports whether a pointer string addresses a real node
 // of the AST, used to avoid a false alarm when a probe pointer happens to be
 // reachable in some document.
-func bexPointerReachable(a *exhaustiveValue, ptr string) bool {
+func (a *exhaustiveValue) pointerReachable(ptr string) bool {
 	if ptr == "" {
 		return true
 	}
@@ -728,7 +728,7 @@ func bexPointerReachable(a *exhaustiveValue, ptr string) bool {
 		tok = strings.NewReplacer("~1", "/", "~0", "~").Replace(tok)
 		switch cur.kind {
 		case document.Object:
-			_, last := bexEffectiveMembers(cur)
+			_, last := cur.effectiveMembers()
 			nv, ok := last[tok]
 			if !ok {
 				return false
@@ -804,7 +804,7 @@ func TestExhaustiveContainsVsReference(t *testing.T) {
 	for hi := range docs {
 		hRoot := idxs[hi].Root()
 		for ni := range docs {
-			want := exhaustiveContains(docs[hi], docs[ni], true)
+			want := docs[hi].contains(docs[ni], true)
 			got := hRoot.Contains(idxs[ni].Root())
 			if got != want {
 				t.Fatalf("Contains counterexample: haystack %s needle %s: Contains=%v oracle=%v",
@@ -831,16 +831,16 @@ func TestExhaustiveContainsVsReference(t *testing.T) {
 		depth, nodes, width, len(docs), pairs, trueCount)
 }
 
-// exhaustiveContains is the independent reference for PostgreSQL's jsonb
+// contains is the independent reference for PostgreSQL's jsonb
 // containment operator @>, written as a direct inductive definition over the
 // AST. It is deliberately not the library's evaluator: the differential check
 // is the two agreeing on every enumerated pair. topLevel carries the one
 // documented special case — a top-level array contains a scalar equal to some
 // element — which does not nest.
-func exhaustiveContains(h, n *exhaustiveValue, topLevel bool) bool {
+func (h *exhaustiveValue) contains(n *exhaustiveValue, topLevel bool) bool {
 	if topLevel && h.kind == document.Array && bexIsScalar(n.kind) {
 		for _, e := range h.elems {
-			if bexScalarEqual(e, n) {
+			if e.scalarEqual(n) {
 				return true
 			}
 		}
@@ -851,11 +851,11 @@ func exhaustiveContains(h, n *exhaustiveValue, topLevel bool) bool {
 		if h.kind != document.Object {
 			return false
 		}
-		order, nLast := bexEffectiveMembers(n)
-		_, hLast := bexEffectiveMembers(h)
+		order, nLast := n.effectiveMembers()
+		_, hLast := h.effectiveMembers()
 		for _, k := range order {
 			hv, ok := hLast[k]
-			if !ok || !exhaustiveContains(hv, nLast[k], false) {
+			if !ok || !hv.contains(nLast[k], false) {
 				return false
 			}
 		}
@@ -867,7 +867,7 @@ func exhaustiveContains(h, n *exhaustiveValue, topLevel bool) bool {
 		for _, e := range n.elems {
 			matched := false
 			for _, c := range h.elems {
-				if c.kind == e.kind && exhaustiveContains(c, e, false) {
+				if c.kind == e.kind && c.contains(e, false) {
 					matched = true
 					break
 				}
@@ -878,7 +878,7 @@ func exhaustiveContains(h, n *exhaustiveValue, topLevel bool) bool {
 		}
 		return true
 	default:
-		return bexScalarEqual(h, n)
+		return h.scalarEqual(n)
 	}
 }
 
@@ -887,10 +887,10 @@ func bexIsScalar(k document.Kind) bool {
 	return k == document.Null || k == document.Bool || k == document.Number || k == document.String
 }
 
-// bexScalarEqual is the oracle's scalar equality: same kind and same value,
+// scalarEqual is the oracle's scalar equality: same kind and same value,
 // with numbers compared by exact rational value and strings by decoded
 // content. Containers are never scalar-equal.
-func bexScalarEqual(a, b *exhaustiveValue) bool {
+func (a *exhaustiveValue) scalarEqual(b *exhaustiveValue) bool {
 	if a.kind != b.kind {
 		return false
 	}

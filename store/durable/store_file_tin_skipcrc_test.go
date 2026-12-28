@@ -199,7 +199,7 @@ func TestDurableTinCompactionAndInstallSidecarPassColdReopenAndVerify(t *testing
 		t.Fatal(err)
 	}
 	assertTinMatchesFresh(t, c1, "initial seed", "obsidian", "archive")
-	waitTinSidecarSaverIdle(c1)
+	c1.waitTinSidecarSaverIdle()
 	if err := db1.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestDurableTinCompactionAndInstallSidecarPassColdReopenAndVerify(t *testing
 		t.Fatalf("first reopen expected sidecar load: persisted=%d full=%d", c2.tinPersistedLoads, c2.tinFullBuilds)
 	}
 	// Hold background saver briefly so we can deterministically inspect layered -> compacted -> saved.
-	waitTinSidecarSaverIdle(c2)
+	c2.waitTinSidecarSaverIdle()
 	c2.tinSaver.mu.Lock()
 	c2.tinSaver.closed = true
 	c2.tinSaver.mu.Unlock()
@@ -312,7 +312,7 @@ func TestDurableTinCompactionAndInstallSidecarPassColdReopenAndVerify(t *testing
 		t.Fatal(err)
 	}
 	assertTinMatchesFresh(t, c2, "after live mutation", "celestial", "emerald", "obsidian")
-	waitTinSidecarSaverIdle(c2)
+	c2.waitTinSidecarSaverIdle()
 	if saves, errs, saveErr := c2.tinSidecarSaveStats(); saves == 0 || errs != 0 || saveErr != nil {
 		t.Fatalf("live saver stats: saves=%d errs=%d err=%v", saves, errs, saveErr)
 	}
@@ -321,7 +321,7 @@ func TestDurableTinCompactionAndInstallSidecarPassColdReopenAndVerify(t *testing
 	if err := db2.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if open, _, _, forced := tinBaseFileStats(c2); open != 0 || forced != 0 {
+	if open, _, _, forced := c2.tinBaseFileStats(); open != 0 || forced != 0 {
 		t.Fatalf("after db2.Close: open=%d forced=%d, want 0/0", open, forced)
 	}
 

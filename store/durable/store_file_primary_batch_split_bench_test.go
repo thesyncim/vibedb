@@ -96,8 +96,10 @@ func BenchmarkFilePrimaryBatchMergeRowsUnindexed(b *testing.B) {
 		}
 	}
 	tbl := &Table{
-		batchPrimaryMutations: muts,
-		batchOldRawArena:      make([]byte, 0, count*len(payload)),
+		tableLeafBuffers: tableLeafBuffers{
+			batchPrimaryMutations: muts,
+			batchOldRawArena:      make([]byte, 0, count*len(payload)),
+		},
 	}
 	leaf := &primaryBatchLeaf{mutationAt: 0, mutationEnd: count}
 	dst := make([]storeio.CommonPrimaryLeafRecord, 0, count*2)

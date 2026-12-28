@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -32,14 +34,16 @@ type walRingBatchWaiter struct {
 	nextWake *walRingBatchWaiter
 }
 
-var walRingBatchWaiterPool = sync.Pool{
-	New: func() any {
-		return &walRingBatchWaiter{
-			done:  make(chan struct{}, 1),
-			slots: make([]*walRingSlot, 0, 16),
-		}
-	},
-}
+var walRingBatchWaiterPool = memlife.NewPool[walRingBatchWaiter](func() *walRingBatchWaiter {
+	return &walRingBatchWaiter{
+		done:  make(chan struct{}, 1),
+		slots: make([]*walRingSlot, 0, 16),
+	}
+}, func(w *walRingBatchWaiter) bool {
+	w.slots = memlife.ResetSlice(w.slots, walRingMaxBatch)
+	w.nextWake = nil
+	return true
+})
 
 // TypedInsertEntry describes one caller-encoded typed insert executed inside
 // Table.SubmitTypedInsertBatch.
@@ -67,14 +71,12 @@ type walRingSlot struct {
 	poolIdx     int8 // >=0 belongs to walRing.slots[poolIdx], -1 came from walRingSlotPool
 }
 
-var walRingSlotPool = sync.Pool{
-	New: func() any {
-		return &walRingSlot{
-			done:    make(chan struct{}, 1),
-			poolIdx: -1,
-		}
-	},
-}
+var walRingSlotPool = memlife.NewPool[walRingSlot](func() *walRingSlot {
+	return &walRingSlot{
+		done:    make(chan struct{}, 1),
+		poolIdx: -1,
+	}
+}, nil)
 
 type walRing struct {
 	slots [walRingSize]walRingSlot
@@ -183,7 +185,7 @@ func (r *walRing) acquireSlot() *walRingSlot {
 	for {
 		m := r.freeMask.Load()
 		if m == 0 {
-			return walRingSlotPool.Get().(*walRingSlot)
+			return walRingSlotPool.Get()
 		}
 		idx := bits.TrailingZeros64(m)
 		if r.freeMask.CompareAndSwap(m, m&^(uint64(1)<<idx)) {
@@ -192,8 +194,9 @@ func (r *walRing) acquireSlot() *walRingSlot {
 	}
 }
 
-func (r *walRing) releaseSlot(s *walRingSlot) {
-	poolIdx := s.poolIdx
+// reset disconnects caller state before either the ring or the shared
+// pool can hand this fixed-size slot to another writer.
+func (s *walRingSlot) reset() {
 	if len(s.typedCols) > 0 {
 		clear(s.typedBuf[:len(s.typedCols)])
 	}
@@ -204,6 +207,12 @@ func (r *walRing) releaseSlot(s *walRingSlot) {
 	s.published = false
 	s.batchWaiter = nil
 	s.promoted = false
+	s.nextWake = nil
+}
+
+func (r *walRing) releaseSlot(s *walRingSlot) {
+	poolIdx := s.poolIdx
+	s.reset()
 	if poolIdx >= 0 {
 		r.freeMask.Or(uint64(1) << poolIdx)
 		return
@@ -239,7 +248,7 @@ func (r *walRing) acquireSlots(dst []*walRingSlot, n int) []*walRingSlot {
 		}
 	}
 	for got < n {
-		dst = append(dst, walRingSlotPool.Get().(*walRingSlot))
+		dst = append(dst, walRingSlotPool.Get())
 		got++
 	}
 	return dst
@@ -249,16 +258,7 @@ func (r *walRing) releaseSlots(slots []*walRingSlot) {
 	var mask uint64
 	for _, s := range slots {
 		poolIdx := s.poolIdx
-		if len(s.typedCols) > 0 {
-			clear(s.typedBuf[:len(s.typedCols)])
-		}
-		s.key = nil
-		s.doc = nil
-		s.typedCols = nil
-		s.err = nil
-		s.published = false
-		s.batchWaiter = nil
-		s.promoted = false
+		s.reset()
 		if poolIdx >= 0 {
 			mask |= uint64(1) << poolIdx
 		} else {
@@ -446,7 +446,7 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 		}
 	}
 
-	bw := walRingBatchWaiterPool.Get().(*walRingBatchWaiter)
+	bw := walRingBatchWaiterPool.Get()
 	slots := bw.slots[:0]
 	if cap(slots) < n {
 		slots = make([]*walRingSlot, 0, n)
@@ -489,12 +489,7 @@ func (c *Table) SubmitTypedInsertBatch(entries []TypedInsertEntry, outPublished 
 		outErr[i] = s.err
 	}
 	ring.releaseSlots(slots)
-	clear(slots)
-	if cap(slots) <= walRingMaxBatch {
-		bw.slots = slots[:0]
-	} else {
-		bw.slots = nil
-	}
+	bw.slots = slots
 	walRingBatchWaiterPool.Put(bw)
 }
 

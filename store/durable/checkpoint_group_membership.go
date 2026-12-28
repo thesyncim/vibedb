@@ -184,9 +184,7 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	}
 	order := checkpointMembershipLockOrder(ordered)
 	lockCheckpointMembershipTables(order)
-	fast, fastErr := buildCheckpointMembershipCertificate(
-		g, currentCert(), ordered, authorization,
-	)
+	fast, fastErr := g.buildMembershipCertificate(currentCert(), ordered, authorization)
 	if fastErr == nil {
 		if prior, openErr := g.log.openCheckpointMembershipCertificate(); openErr == nil &&
 			prior.source == fast.source && prior.target == fast.target &&
@@ -212,7 +210,7 @@ func (g *CheckpointGroup) PrepareMembershipTransition(
 	lockCheckpointMembershipTables(order)
 	defer unlockCheckpointMembershipTables(order)
 	cert := currentCert()
-	record, err := buildCheckpointMembershipCertificate(g, cert, ordered, authorization)
+	record, err := g.buildMembershipCertificate(cert, ordered, authorization)
 	if err != nil {
 		return CheckpointMembershipWitness{}, err
 	}
@@ -245,8 +243,7 @@ func unlockCheckpointMembershipTables(order []*Table) {
 	}
 }
 
-func buildCheckpointMembershipCertificate(
-	owner *CheckpointGroup,
+func (owner *CheckpointGroup) buildMembershipCertificate(
 	source checkpointGroupCertificate,
 	target []checkpointGroupMember,
 	authorization [sha256.Size]byte,

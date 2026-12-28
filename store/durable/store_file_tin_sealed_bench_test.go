@@ -108,7 +108,7 @@ func BenchmarkTinSearchSealedVsHeap(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			for _, input := range queries {
 				var err error
-				out, err = tinSearchInto(docs, snap, "/body", input, out[:0])
+				out, err = docs.tinSearchInto(snap, "/body", input, out[:0])
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -119,7 +119,7 @@ func BenchmarkTinSearchSealedVsHeap(b *testing.B) {
 
 // tinSearchInto is the TinSearch body appending into out for benchmarks.
 // The huge topK disables truncation so both sides retrieve every hit.
-func tinSearchInto(c *Table, snap *Snapshot, path, tinql string, out []TinHit) ([]TinHit, error) {
+func (c *Table) tinSearchInto(snap *Snapshot, path, tinql string, out []TinHit) ([]TinHit, error) {
 	hits, err := c.TinSearch(snap, path, tinql, 1000000)
 	if err != nil {
 		return out, err

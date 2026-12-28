@@ -263,9 +263,9 @@ func (s *Snapshot) RangeBoundsKeysBuffer(
 		return err
 	}
 	cursor.AdoptSpliceScratch(s.scanSpliceScratch)
-	bundle := acquireCompactPrimaryScanBundle()
+	bundle := compactPrimaryScanDecoderPool.Get()
 	err = cursor.VisitInlineKeys(&bundle.decoder, fn)
-	bundle.release()
+	compactPrimaryScanDecoderPool.Put(bundle)
 	s.scanSpliceScratch = cursor.ReleaseSpliceScratch()
 	cursor.Close()
 	return err
@@ -410,7 +410,7 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 	// to fn exactly like an inline value, then the drain is re-entered. Passing fn
 	// straight through (no wrapper closure) keeps an inline scan allocation-free.
 	var scanErr error
-	bundle := acquireCompactPrimaryScanBundle()
+	bundle := compactPrimaryScanDecoderPool.Get()
 	decoder := &bundle.decoder
 	for scanErr == nil {
 		key, ref, err := cursor.VisitInlineDecoded(decoder, fn)
@@ -433,7 +433,7 @@ func (s *Snapshot) rangePrimaryGraphBuffer(
 			break
 		}
 	}
-	bundle.release()
+	compactPrimaryScanDecoderPool.Put(bundle)
 	s.scanSpliceScratch = cursor.ReleaseSpliceScratch()
 	cursor.Close()
 	return scratch, scanErr

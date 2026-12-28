@@ -37,10 +37,10 @@ func (v storeIndexMaskVector) next(from uint64) (uint32, uint64, bool) {
 	if v.root == nil || from > uint64(^uint32(0)) || from >= storeIndexMaskCapacity(v.depth) {
 		return 0, 0, false
 	}
-	return storeIndexMaskBranchNext(v.root, v.depth, 0, from)
+	return v.root.next(v.depth, 0, from)
 }
 
-func storeIndexMaskLeafNext(leaf *storeIndexMaskLeaf, prefix, from uint64) (uint32, uint64, bool) {
+func (leaf *storeIndexMaskLeaf) next(prefix, from uint64) (uint32, uint64, bool) {
 	if leaf == nil {
 		return 0, 0, false
 	}
@@ -62,7 +62,7 @@ func storeIndexMaskLeafNext(leaf *storeIndexMaskLeaf, prefix, from uint64) (uint
 	return 0, 0, false
 }
 
-func storeIndexMaskBranchNext(node *storeIndexMaskBranch, level uint8, prefix, from uint64) (uint32, uint64, bool) {
+func (node *storeIndexMaskBranch) next(level uint8, prefix, from uint64) (uint32, uint64, bool) {
 	if node == nil {
 		return 0, 0, false
 	}
@@ -82,9 +82,9 @@ func storeIndexMaskBranchNext(node *storeIndexMaskBranch, level uint8, prefix, f
 		var mask uint64
 		var ok bool
 		if level == 1 {
-			id, mask, ok = storeIndexMaskLeafNext(node.leaves[i], childPrefix, childFrom)
+			id, mask, ok = node.leaves[i].next(childPrefix, childFrom)
 		} else {
-			id, mask, ok = storeIndexMaskBranchNext(node.children[i], level-1, childPrefix, childFrom)
+			id, mask, ok = node.children[i].next(level-1, childPrefix, childFrom)
 		}
 		if ok {
 			return id, mask, true
@@ -93,7 +93,7 @@ func storeIndexMaskBranchNext(node *storeIndexMaskBranch, level uint8, prefix, f
 	return 0, 0, false
 }
 
-func storeIndexPending(root *storeIndexPostingNode) map[uint64][]storeIndexChunkMask {
+func (root *storeIndexPostingNode) pending() map[uint64][]storeIndexChunkMask {
 	if root == nil {
 		return nil
 	}

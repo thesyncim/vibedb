@@ -239,7 +239,7 @@ func TestFileStoreBufferedVisibleCheckpointFailureIsSticky(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	checkpointErr := flushPhysicalForTest(collection)
+	checkpointErr := collection.flushPhysicalForTest()
 	if checkpointErr == nil {
 		t.Fatal("checkpoint on a closed device succeeded")
 	}
@@ -561,7 +561,7 @@ func TestFileStoreBufferedVisibleSupersedesExactRetiredPagesAndReopens(t *testin
 	// is the retirement table growing across the checkpoint, not a page-write
 	// counter that never moves on this layout.
 	beforeCheckpoint := collection.Stats()
-	if err := flushPhysicalForTest(collection); err != nil {
+	if err := collection.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	afterCheckpoint := collection.Stats()
@@ -683,7 +683,7 @@ func TestFileStoreBufferedVisibleNeverDurableReusePlateausAndReopens(t *testing.
 	if forced := collection.Stats().AutomaticCheckpoints; forced != 0 {
 		t.Fatalf("bounded snapshot churn forced %d checkpoints", forced)
 	}
-	if err := flushPhysicalForTest(collection); err != nil {
+	if err := collection.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	crash := openBufferedImage(
@@ -727,7 +727,7 @@ func TestFileStoreBufferedVisibleNeverDurableReusePlateausAndReopens(t *testing.
 	if _, err := reopened.Put(key, final); err != nil {
 		t.Fatal(err)
 	}
-	if err := flushPhysicalForTest(reopened); err != nil {
+	if err := reopened.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	if got, found, err := reopened.AppendRaw(nil, key); err != nil ||

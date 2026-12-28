@@ -54,7 +54,7 @@ func openDeltaTestTable(t *testing.T, baseRows int) (*Table, *TypedTupleSchema, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx, err := BuildTableVRS1FromSnapshot(snap, schema, 0)
+	idx, err := snap.BuildVRS1(schema, 0)
 	_ = snap.Close()
 	if err != nil {
 		t.Fatal(err)
@@ -66,8 +66,8 @@ func openDeltaTestTable(t *testing.T, baseRows int) (*Table, *TypedTupleSchema, 
 	return tbl, schema, idx
 }
 
-// deltaRowOf returns the live overlay row of pk, -1 when there is none.
-func deltaRowOf(d *VRS1DeltaOverlay, pk int64) int {
+// rowOf returns the live overlay row of pk, -1 when there is none.
+func (d *VRS1DeltaOverlay) rowOf(pk int64) int {
 	for r, have := range d.PKVals {
 		if have == pk && !d.RowDead(r) {
 			return r
@@ -129,16 +129,16 @@ func TestVRS1DeltaOverlayLifecycle(t *testing.T) {
 	if live := delta.RowCount - delta.deadRows; live != 2 { // id=10 updated + id=300 inserted
 		t.Fatalf("%d live overlay rows, want 2", live)
 	}
-	if dIdx := deltaRowOf(delta, 10); !delta.BaseDead(9) || dIdx < 0 || delta.Ints[2][dIdx] != 1234 || delta.Ints[1][dIdx] != 5 || string(delta.Texts[3][dIdx]) != "upd2" {
+	if dIdx := delta.rowOf(10); !delta.BaseDead(9) || dIdx < 0 || delta.Ints[2][dIdx] != 1234 || delta.Ints[1][dIdx] != 5 || string(delta.Texts[3][dIdx]) != "upd2" {
 		t.Fatalf("row 9 (id=10) patch mismatch: dIdx=%d", dIdx)
 	}
-	if !delta.BaseDead(19) || deltaRowOf(delta, 20) >= 0 {
+	if !delta.BaseDead(19) || delta.rowOf(20) >= 0 {
 		t.Fatal("row 19 (id=20) expected deleted")
 	}
-	if dIdx := deltaRowOf(delta, 300); dIdx < 0 || delta.Ints[2][dIdx] != 777 || string(delta.Texts[3][dIdx]) != "ins" {
+	if dIdx := delta.rowOf(300); dIdx < 0 || delta.Ints[2][dIdx] != 777 || string(delta.Texts[3][dIdx]) != "ins" {
 		t.Fatalf("inserted id=300 mismatch: dIdx=%d", dIdx)
 	}
-	if deltaRowOf(delta, 301) >= 0 {
+	if delta.rowOf(301) >= 0 {
 		t.Fatalf("ephemeral insert+delete id=301 must not appear")
 	}
 
@@ -154,7 +154,7 @@ func TestVRS1DeltaOverlayLifecycle(t *testing.T) {
 	if !ok || delta2 == nil {
 		t.Fatalf("expected delta2 ok")
 	}
-	if dIdx := deltaRowOf(delta2, 30); !delta2.BaseDead(29) || dIdx < 0 || delta2.Ints[2][dIdx] != 555 || string(delta2.Texts[3][dIdx]) != "reins" {
+	if dIdx := delta2.rowOf(30); !delta2.BaseDead(29) || dIdx < 0 || delta2.Ints[2][dIdx] != 555 || string(delta2.Texts[3][dIdx]) != "reins" {
 		t.Fatalf("row 29 (id=30) reinsert mismatch: dIdx=%d", dIdx)
 	}
 }
@@ -414,7 +414,7 @@ func TestVRS1DeltaKeepsHotRows(t *testing.T) {
 		if !ok || idx != base {
 			t.Fatalf("write %d: the columns stopped following the table", i)
 		}
-		if r := deltaRowOf(delta, int64(id)); r < 0 || delta.Ints[2][r] != int64(i) || string(delta.Texts[3][r]) != fmt.Sprintf("v%d", i) {
+		if r := delta.rowOf(int64(id)); r < 0 || delta.Ints[2][r] != int64(i) || string(delta.Texts[3][r]) != fmt.Sprintf("v%d", i) {
 			t.Fatalf("write %d is not in the columns", i)
 		}
 		if i == 100 {
@@ -422,7 +422,7 @@ func TestVRS1DeltaKeepsHotRows(t *testing.T) {
 		}
 	}
 	// A reader keeps the overlay it started with.
-	if r := deltaRowOf(old, 100%7+1); old.RowCount != 101 || old.Ints[2][r] != 100 {
+	if r := old.rowOf(100%7 + 1); old.RowCount != 101 || old.Ints[2][r] != 100 {
 		t.Fatalf("an old overlay changed: %d rows, value %d", old.RowCount, old.Ints[2][r])
 	}
 }

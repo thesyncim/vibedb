@@ -284,7 +284,7 @@ func NewCheckpointGroup(
 	members []NamedTable,
 	options CheckpointGroupOptions,
 ) (*CheckpointGroup, error) {
-	return newCheckpointGroup(log, members, options, nil)
+	return log.newCheckpointGroup(members, options, nil)
 }
 
 // NewSeededCheckpointGroup creates format 0 at certified cut zero around clean,
@@ -299,11 +299,10 @@ func NewSeededCheckpointGroup(
 	seed CheckpointGroupSeed,
 	options CheckpointGroupOptions,
 ) (*CheckpointGroup, error) {
-	return newCheckpointGroup(log, members, options, &seed)
+	return log.newCheckpointGroup(members, options, &seed)
 }
 
-func newCheckpointGroup(
-	log *TxnLog,
+func (log *TxnLog) newCheckpointGroup(
 	members []NamedTable,
 	options CheckpointGroupOptions,
 	seed *CheckpointGroupSeed,
@@ -313,7 +312,7 @@ func newCheckpointGroup(
 		return nil, err
 	}
 	if options.WALBacked {
-		return newWALBackedCheckpointGroup(log, members, options, seed)
+		return log.newWALBackedCheckpointGroup(members, options, seed)
 	}
 	ordered, err := options.orderedMembers(members)
 	if err != nil {

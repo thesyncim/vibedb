@@ -100,7 +100,7 @@ func openReopenedLayeredFixture(t *testing.T, dir string, n int) (*Database, *Ta
 		_ = db.Close()
 		// Every base file closes by its holders' releases; one Close had
 		// to force shut is a leaked reference.
-		if open, _, _, forced := tinBaseFileStats(c); open != 0 || forced != 0 {
+		if open, _, _, forced := c.tinBaseFileStats(); open != 0 || forced != 0 {
 			t.Errorf("after Close: %d base files open, %d force-closed", open, forced)
 		}
 	})
@@ -108,7 +108,7 @@ func openReopenedLayeredFixture(t *testing.T, dir string, n int) (*Database, *Ta
 }
 
 // waitTinCompactorIdle blocks until the compactor goroutine exits.
-func waitTinCompactorIdle(c *Table) {
+func (c *Table) waitTinCompactorIdle() {
 	s := &c.tinCompactor
 	s.mu.Lock()
 	for s.running {
@@ -188,7 +188,7 @@ func assertLayeredDurableParity(t *testing.T, c *Table, snap *Snapshot, label st
 	if err != nil {
 		t.Fatal(err)
 	}
-	fresh, err := buildTinSnapshot(snap, paths)
+	fresh, err := snap.buildTinSnapshot(paths)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func assertLayeredDurableParity(t *testing.T, c *Table, snap *Snapshot, label st
 				}
 			}
 		}
-		if streaming, hydrated, _ := TinBuildStateForTest(c, snap, p.name); disk && (!streaming || hydrated) {
+		if streaming, hydrated, _ := c.TinBuildStateForTest(snap, p.name); disk && (!streaming || hydrated) {
 			t.Fatalf("%s %s: streaming=%v hydrated=%v, want streaming and unhydrated", label, p.name, streaming, hydrated)
 		}
 	}
@@ -338,7 +338,7 @@ func TestDurableTinLayeredRandomizedParity(t *testing.T) {
 				snaps = append(snaps, snap)
 				assertLayeredDurableParity(t, c, snap, fmt.Sprintf("step %d", step))
 				if compact {
-					waitTinCompactorIdle(c)
+					c.waitTinCompactorIdle()
 				}
 			}
 			if c.tinFullBuilds != 0 {
@@ -390,7 +390,7 @@ func TestDurableTinLayeredReopenNoFullScan(t *testing.T) {
 			}
 		}
 		for _, name := range []string{"body_tin", "title_tin"} {
-			if streaming, hydrated, cached := TinBuildStateForTest(c, snap, name); !cached || !streaming || hydrated {
+			if streaming, hydrated, cached := c.TinBuildStateForTest(snap, name); !cached || !streaming || hydrated {
 				t.Fatalf("step %d %s: streaming=%v hydrated=%v cached=%v", step, name, streaming, hydrated, cached)
 			}
 		}
@@ -511,7 +511,7 @@ func TestDurableTinLayeredSaveCrashMatrix(t *testing.T) {
 	if err := c.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	waitTinSidecarSaverIdle(c)
+	c.waitTinSidecarSaverIdle()
 	setTinSidecarSaveHook(t, nil)
 	if saves, errs, err := c.tinSidecarSaveStats(); saves == 0 || errs != 0 {
 		t.Fatalf("saves=%d errs=%d err=%v", saves, errs, err)
@@ -629,7 +629,7 @@ func TestDurableTinLayeredCompactionCrashAndConcurrency(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	waitTinCompactorIdle(c)
+	c.waitTinCompactorIdle()
 	tinCompactHook = nil
 	if runs, cerrs, err := c.tinCompactStats(); runs == 0 || cerrs != 0 || c.tinCompactions == 0 {
 		t.Fatalf("compactions runs=%d errs=%d installed=%d err=%v", runs, cerrs, c.tinCompactions, err)
@@ -702,7 +702,7 @@ func TestDurableTinLayeredCloseAndDropLeaveNothing(t *testing.T) {
 		layeredMutation(t, c, &rng, &n, step)
 		_ = tinSearchKeys(t, c, "apple")
 	}
-	waitTinCompactorIdle(c)
+	c.waitTinCompactorIdle()
 	if c.tinCompactions == 0 {
 		t.Fatal("setup: no compaction ran")
 	}
@@ -759,7 +759,7 @@ func TestDurableTinLayeredHeapBuildCompacts(t *testing.T) {
 		mustPut(t, c, fmt.Sprintf("doc-%05d", i), layeredDoc(i, 0))
 	}
 	_ = tinSearchKeys(t, c, "apple")
-	waitTinCompactorIdle(c)
+	c.waitTinCompactorIdle()
 	if c.tinFullBuilds != 1 || c.tinCompactions != 1 {
 		t.Fatalf("full=%d compactions=%d, want 1/1", c.tinFullBuilds, c.tinCompactions)
 	}
@@ -772,7 +772,7 @@ func TestDurableTinLayeredHeapBuildCompacts(t *testing.T) {
 		}
 		assertLayeredDurableParity(t, c, snap, fmt.Sprintf("step %d", step))
 		_ = snap.Close()
-		waitTinCompactorIdle(c)
+		c.waitTinCompactorIdle()
 	}
 	if c.tinFullBuilds != 1 {
 		t.Fatalf("full builds %d, want 1", c.tinFullBuilds)

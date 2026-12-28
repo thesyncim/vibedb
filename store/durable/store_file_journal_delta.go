@@ -2,34 +2,19 @@ package durable
 
 import (
 	"errors"
-	"sync"
+	"slices"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
 const maxPooledJournalDeltaEntries = 4096
 
-var journalDeltaOverflowPool = sync.Pool{}
-
-func takeJournalDeltaEntries(n int) []storeio.RecoveryBatchEntry {
-	if p := journalDeltaOverflowPool.Get(); p != nil {
-		buf := *(p.(*[]storeio.RecoveryBatchEntry))
-		if cap(buf) >= n {
-			return buf[:0]
-		}
-	}
-	return make([]storeio.RecoveryBatchEntry, 0, n)
-}
-
-func putJournalDeltaEntries(entries []storeio.RecoveryBatchEntry) {
-	if entries == nil || cap(entries) > maxPooledJournalDeltaEntries {
-		return
-	}
-	clear(entries)
-	s := entries[:0]
-	journalDeltaOverflowPool.Put(&s)
-}
+var journalDeltaOverflowPool = memlife.NewPool(nil, func(entries *[]storeio.RecoveryBatchEntry) bool {
+	*entries = memlife.ResetSlice(*entries, maxPooledJournalDeltaEntries)
+	return *entries != nil
+})
 
 func (c *Table) bufferedJournalDeltaStagingCovered(
 	coveredGeneration uint64,
@@ -59,11 +44,6 @@ func (c *Table) bufferedJournalDeltaStateEligible(
 		len(c.batchPrimaryAdmitted) == 0
 }
 
-// appendBufferedJournalDeltaLocked appends exactly one complete consecutive
-// overlay interval without syncing it. Success advances only the appended
-// watermark; the durable watermark remains unchanged until an explicit Flush
-// fences the journal. complete=false is a conservative physical-fallback
-// signal, including a gap, structural staging, or bounded journal capacity.
 // preparedBufferedJournalDelta carries a prepared delta batch's pointer-free
 // arena descriptors plus an optional transient heap-materialized slice when
 // len(descs) > journalDeltaStackBatchCap so the prepare + append pair
@@ -71,7 +51,7 @@ func (c *Table) bufferedJournalDeltaStateEligible(
 // purely stack-allocated with zero heap allocations).
 type preparedBufferedJournalDelta struct {
 	descs           []journalDeltaDesc
-	overflowEntries []storeio.RecoveryBatchEntry
+	overflowEntries *[]storeio.RecoveryBatchEntry
 }
 
 func (c *Table) prepareBufferedJournalDeltaLocked(
@@ -110,25 +90,24 @@ func (c *Table) prepareBufferedJournalDeltaLocked(
 		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, nil
 	}
 	var entries []storeio.RecoveryBatchEntry
-	var overflowEntries []storeio.RecoveryBatchEntry
+	var overflowEntries *[]storeio.RecoveryBatchEntry
 	if len(descs) <= journalDeltaStackBatchCap {
 		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
 		entries = materializeJournalDeltaEntries(
 			stackEntries[:0], c.overlay().arena, descs,
 		)
 	} else {
-		overflowEntries = materializeJournalDeltaEntries(
-			takeJournalDeltaEntries(len(descs)), c.overlay().arena, descs,
-		)
-		entries = overflowEntries
+		overflowEntries = journalDeltaOverflowPool.Get()
+		*overflowEntries = materializeJournalDeltaEntries(slices.Grow(*overflowEntries, len(descs)), c.overlay().arena, descs)
+		entries = *overflowEntries
 	}
 	plan, planErr := c.journal.PrepareDeltaBatch(entries)
 	if planErr != nil {
-		putJournalDeltaEntries(overflowEntries)
+		journalDeltaOverflowPool.Put(overflowEntries)
 		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, planErr
 	}
 	if !c.journal.PreparedBatchFits(plan) {
-		putJournalDeltaEntries(overflowEntries)
+		journalDeltaOverflowPool.Put(overflowEntries)
 		return preparedBufferedJournalDelta{}, storeio.RecoveryBatchPlan{}, false, nil
 	}
 	return preparedBufferedJournalDelta{
@@ -141,9 +120,11 @@ func (c *Table) appendPreparedBufferedJournalDeltaLocked(
 	target uint64, prepared preparedBufferedJournalDelta,
 	plan storeio.RecoveryBatchPlan,
 ) (complete bool, err error) {
-	entries := prepared.overflowEntries
-	defer putJournalDeltaEntries(prepared.overflowEntries)
-	if entries == nil {
+	var entries []storeio.RecoveryBatchEntry
+	if prepared.overflowEntries != nil {
+		defer journalDeltaOverflowPool.Put(prepared.overflowEntries)
+		entries = *prepared.overflowEntries
+	} else {
 		var stackEntries [journalDeltaStackBatchCap]storeio.RecoveryBatchEntry
 		entries = materializeJournalDeltaEntries(
 			stackEntries[:0], c.overlay().arena, prepared.descs,
@@ -167,6 +148,11 @@ func (c *Table) appendPreparedBufferedJournalDeltaLocked(
 	return true, nil
 }
 
+// appendBufferedJournalDeltaLocked appends exactly one complete consecutive
+// overlay interval without syncing it. Success advances only the appended
+// watermark; the durable watermark remains unchanged until an explicit Flush
+// fences the journal. complete=false is a conservative physical-fallback
+// signal, including a gap, structural staging, or bounded journal capacity.
 func (c *Table) appendBufferedJournalDeltaLocked(
 	after, target uint64,
 ) (complete bool, err error) {
@@ -414,6 +400,8 @@ restart:
 			plan.PaddedSize(),
 		)
 		if reason != 0 {
+			// A drain discards the plan and may recycle the overlay it borrows.
+			journalDeltaOverflowPool.Put(entries.overflowEntries)
 			drained, drainErr := c.drainBufferedJournalDeltaResourcesLocked(
 				reason, resourceDrained,
 			)

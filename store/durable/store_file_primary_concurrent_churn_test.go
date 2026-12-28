@@ -21,7 +21,7 @@ func TestConcurrentPrimaryDeleteRestorePhysicalFoldReopens(t *testing.T) {
 		t.Fatalf("Delete = %v,%v", deleted, err)
 	}
 	deleteGeneration := baseGeneration + 1
-	if err := flushPhysicalForTest(coll); err != nil {
+	if err := coll.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	if got := coll.committer.DurableGeneration(); got != deleteGeneration {
@@ -49,7 +49,7 @@ func TestConcurrentPrimaryDeleteRestorePhysicalFoldReopens(t *testing.T) {
 	if got := coll.Generation(); got != target {
 		t.Fatalf("visible generation = %d, want %d", got, target)
 	}
-	if err := flushPhysicalForTest(coll); err != nil {
+	if err := coll.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	if got := coll.committer.DurableGeneration(); got != target {

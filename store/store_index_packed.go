@@ -10,6 +10,8 @@ import (
 	"slices"
 	"unsafe"
 
+	"github.com/thesyncim/vibejson"
+
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 )
@@ -29,6 +31,17 @@ type storePackedIndexRef struct {
 }
 
 const storePackedIndexRefBytes = 16
+
+// IndexStats charges the concrete in-memory layout on this architecture.
+const (
+	storeIndexSnapshotBytes    = uint64(unsafe.Sizeof(storeIndexSnapshot{}))
+	exactIndexBytes            = uint64(unsafe.Sizeof(ExactIndex{}))
+	compiledPointerTokenBytes  = uint64(unsafe.Sizeof(vibejson.CompiledPointerToken{}))
+	storeIndexPostingNodeBytes = uint64(unsafe.Sizeof(storeIndexPostingNode{}))
+	storeIndexPostingLeafBytes = uint64(unsafe.Sizeof(storeIndexPostingLeaf{}))
+	storeIndexMaskLeafBytes    = uint64(unsafe.Sizeof(storeIndexMaskLeaf{}))
+	storeIndexMaskBranchBytes  = uint64(unsafe.Sizeof(storeIndexMaskBranch{}))
+)
 
 var _ [storePackedIndexRefBytes - unsafe.Sizeof(storePackedIndexRef{})]byte
 var _ [unsafe.Sizeof(storePackedIndexRef{}) - storePackedIndexRefBytes]byte
@@ -156,10 +169,10 @@ func (node *storeIndexMaskBranch) appendMasks(level uint8, prefix uint32, dst *[
 	}
 }
 
-// newStorePackedIndexFromRoot folds a completed transient posting HAMT directly
+// packIndex folds a completed transient posting HAMT directly
 // into an immutable packed base using two pointer-free flat slices (spans and
 // chunk-mask arena), eliminating the intermediate map and per-stream slices.
-func newStorePackedIndexFromRoot(root *storeIndexPostingNode) (*storePackedIndex, error) {
+func (root *storeIndexPostingNode) packIndex() (*storePackedIndex, error) {
 	if root == nil {
 		return nil, nil
 	}
@@ -178,10 +191,10 @@ func newStorePackedIndexFromRoot(root *storeIndexPostingNode) (*storePackedIndex
 	return newStorePackedIndexFromSpans(spans, arena)
 }
 
-// newStorePackedIndexFromBulk builds an immutable packed base directly from
+// packIndex builds an immutable packed base directly from
 // an O(1)-grouped pointer-free backfill table, sorting only the distinct
 // tuple hashes and reusing the single span encoder.
-func newStorePackedIndexFromBulk(m *storeIndexBulkMap) (*storePackedIndex, error) {
+func (m *storeIndexBulkMap) packIndex() (*storePackedIndex, error) {
 	if m == nil || len(m.groups) == 0 {
 		return nil, nil
 	}

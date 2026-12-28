@@ -78,37 +78,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 		return storeio.ErrGenerationOrder
 	}
 	tabletID := path.tabletID()
-
-	txBase := state
-	txFileEnd := state.fileEnd
-	txNextLogicalID := state.root.NextLogicalID
-	// Memory-only leaves extend the visible file end past the last byte written.
-	// Allocating from the visible end would publish a root whose file end names
-	// space no write ever reaches, and that root is rejected at the next open.
-	if c.absorbOverlayStructuralPendingParent {
-		if base := c.primaryCheckpointBaseState(); base != nil {
-			txBase = base
-			txFileEnd = base.fileEnd
-		}
-	}
-	if err := c.refreshReusableFor(
-		txBase, c.options.maxTransactionPages, c.options.freeFoldLimit,
-	); err != nil {
-		return err
-	}
-	tx, err := c.beginWriteTransaction(
-		c.options.maxTransactionPages,
-		storeio.WriteTransactionOptions{
-			StoreID: c.storeID, Generation: generation,
-			PageSize:         uint32(c.options.PageSize),
-			FileEnd:          txFileEnd,
-			NextLogicalID:    txNextLogicalID,
-			Reusable:         c.reusable,
-			ReuseJournal:     c.reuseJournal,
-			ReusableIndex:    &c.freeExtentIndex,
-			ReusablePromoter: c.reusableExtentPromoter(),
-		},
-	)
+	tx, err := c.beginStructuralWrite(state, generation)
 	if err != nil {
 		return err
 	}
@@ -117,9 +87,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	defer func() {
 		if abort {
 			if retirementReserved {
-				_ = c.reclaimer.CancelRetiredGeneration(
-					state.root.Generation,
-				)
+				err = errors.Join(err, c.reclaimer.CancelRetiredGeneration(state.root.Generation))
 			}
 			err = errors.Join(err, tx.Abort())
 		}
@@ -134,444 +102,18 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	if err != nil {
 		return err
 	}
-	macro := (*primaryMacroTabletSplit)(nil)
+	r := structuralRouting{table: c, tx: tx, state: state, path: path, tabletID: tabletID,
+		generation: generation, leaves: finalLeaves, edits: edits}
 	if localized != nil {
-		macro = localized.macro
-	}
-	isLocalized := localized != nil && macro == nil
-	var nextRouter *storeio.ResidentPrimaryRouter
-	if !isLocalized && (len(finalLeaves) == 0 || len(finalLeaves[0].Fence) != 0) {
-		return storeio.ErrSegmentedTabletRouterCorrupt
-	}
-	var layout *storeio.TabletLayout
-	pageCount := 0
-	if !isLocalized {
-		if edits != nil {
-			layout = &edits.layout
-		} else {
-			planned, planErr := storeio.PlanTabletLayout(finalLeaves)
-			if planErr != nil {
-				return planErr
-			}
-			layout = &planned
-		}
-		pageCount = layout.PageCount()
-	}
-	if !isLocalized && (pageCount == 0 || pageCount > storeio.SegmentedTabletRouterMaxPages) {
-		c.primaryMacroSplitRequired.Add(1)
-		return ErrPrimaryMacroSplitRequired
-	}
-	var updates storeio.TabletUpdates
-	var stable, reuse, rotate bool
-	if !isLocalized && macro == nil && edits != nil {
-		updates, stable = edits.prepare(c.primaryRouter.Load(), tabletID, generation)
-		reuse = stable && (!c.anyActiveReaders() || c.columnarRoutesPrivate(tabletID))
-		if stable && !reuse && c.syncJournalLane() {
-			if previous := c.previousColumnarRouter(tabletID); previous != nil {
-				// The spare may be several rewrites behind. Validate and refresh
-				// every handle, even when this particular edit was sparse.
-				updates, rotate = previous.PrepareTabletUpdates(tabletID, finalLeaves, generation)
-				if rotate {
-					nextRouter = previous
-				}
-			}
+		r.macro = localized.macro
+		if r.macro == nil {
+			r.local = localized
 		}
 	}
-	if !isLocalized && !reuse && !rotate && part == nil {
-		tablets := []storeio.ResidentPrimaryTabletReplacement{{
-			TabletID: tabletID,
-			Leaves:   finalLeaves,
-		}}
-		if macro != nil {
-			tablets = append(tablets, storeio.ResidentPrimaryTabletReplacement{
-				TabletID: macro.tabletID,
-				Floor:    macro.floor,
-				Leaves:   macro.leaves,
-			})
-		}
-		nextRouter, err = c.primaryRouter.Load().ReplaceTablets(
-			tabletID, tablets, generation,
-		)
-		if err != nil {
-			return err
-		}
+	if err := r.stage(routerScratch, retiredLeaves, part); err != nil {
+		return err
 	}
 
-	var catalogResult primaryCatalogStructuralResult
-	var structuralRoutingStaged, structuralRoutingRetired uint64
-	if path.directLeaf {
-		if macro != nil || len(finalLeaves) == 0 {
-			return storeio.ErrSegmentedTabletRouterCorrupt
-		}
-		if len(finalLeaves) == 1 &&
-			finalLeaves[0].Ref.Length <= storeio.DirectPrimaryLeafMaxBytes {
-			if finalLeaves[0].LocalID != 0 ||
-				finalLeaves[0].Ref.Kind != storeio.PagePrimaryLeaf ||
-				finalLeaves[0].Ref.LogicalID != storeio.PrimaryLeafLogicalIDBase {
-				return storeio.ErrSegmentedTabletRouterCorrupt
-			}
-			catalogResult = primaryCatalogStructuralResult{
-				root: finalLeaves[0].Ref,
-			}
-		} else {
-			promotedRoot, promoteErr := storeio.PromotePrimaryLeavesToCatalog(
-				tx, finalLeaves,
-			)
-			if promoteErr != nil {
-				return promoteErr
-			}
-			catalogResult = primaryCatalogStructuralResult{
-				root:            promotedRoot,
-				allocatedLeaves: 1,
-			}
-		}
-		for _, ref := range retiredLeaves {
-			if err := c.appendPrimaryRetirement(state, ref); err != nil {
-				return err
-			}
-		}
-		goto stageStructuralExactAndState
-	}
-
-	{
-		oldLocator, ok := path.tablet.LocatorRef()
-		if !ok {
-			return storeio.ErrGlobalTabletCatalogCorrupt
-		}
-		locatorLogical, ok := storeio.GlobalTabletCatalogLocatorLogicalID(tabletID)
-		if !ok {
-			return storeio.ErrGlobalTabletCatalogCorrupt
-		}
-		locatorPage, err := tx.AllocateNear(
-			storeio.PagePrimaryLocator, storeio.GlobalTabletCatalogLocatorBytes,
-			locatorLogical, oldLocator.Offset,
-		)
-		if err != nil {
-			return err
-		}
-		tabletPage, err := tx.AllocateNear(
-			storeio.PageTabletRoute, storeio.GlobalTabletCatalogTabletBytes,
-			path.tabletRoute.Ref.LogicalID, path.tabletRoute.Ref.Offset,
-		)
-		if err != nil {
-			return err
-		}
-		// Whole-tablet rebuilds remain the fallback for batch topology and removing
-		// the only row in an anchor. Localized edits rewrite exactly the selected
-		// anchor (plus one new anchor only for the scalar split path when its exact
-		// encoded-byte capacity requires it), locator, and segmented root.
-		var oldAnchorRefs []storeio.PageRef
-		var singleOldAnchor [1]storeio.PageRef
-		var smallOldAnchors [4]storeio.PageRef
-		var rawRoot []byte
-		if isLocalized {
-			singleOldAnchor[0] = path.anchorRoute.Ref
-			oldAnchorRefs = singleOldAnchor[:]
-			leftLogical, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
-				tabletID, path.anchorRoute.PageID,
-			)
-			if !logicalOK {
-				return storeio.ErrGlobalTabletCatalogCorrupt
-			}
-			leftAnchor, allocErr := tx.AllocateNear(
-				storeio.PagePrimaryAnchor,
-				storeio.SegmentedTabletRouterAnchorPageBytes,
-				leftLogical, path.anchorRoute.Ref.Offset,
-			)
-			if allocErr != nil {
-				return allocErr
-			}
-			var rightAnchor storeio.TransactionPage
-			var rightPage []byte
-			needsNewAnchor := false
-			if localized.partition == nil && !localized.remove {
-				if localized.plan.RequiresTabletRebuild() {
-					return storeio.ErrSegmentedTabletRouterNoSpace
-				}
-				needsNewAnchor = localized.plan.NeedsNewAnchor()
-			}
-			if needsNewAnchor {
-				newPageID := uint8(path.tablet.AnchorCount())
-				rightLogical, rightOK := storeio.GlobalTabletCatalogAnchorLogicalID(
-					tabletID, newPageID,
-				)
-				if !rightOK {
-					c.primaryMacroSplitRequired.Add(1)
-					return ErrPrimaryMacroSplitRequired
-				}
-				rightAnchor, allocErr = tx.Allocate(
-					storeio.PagePrimaryAnchor,
-					storeio.SegmentedTabletRouterAnchorPageBytes,
-					rightLogical,
-				)
-				if allocErr != nil {
-					return allocErr
-				}
-			}
-			locatorLease, acquireErr := c.cache.Acquire(oldLocator)
-			if acquireErr != nil {
-				return acquireErr
-			}
-			bounds := storeio.GlobalTabletCatalogBounds{
-				StoreID: c.storeID, SelectedRootGeneration: state.root.Generation,
-				FileEnd: state.fileEnd, NextLogicalID: state.root.NextLogicalID,
-			}
-			locatorView, openErr := storeio.OpenGlobalTabletCatalogLocator(
-				locatorLease.Page(), oldLocator, bounds,
-			)
-			if openErr != nil {
-				locatorLease.Release()
-				return openErr
-			}
-			if len(c.primaryRootScratch) >= storeio.SegmentedTabletRouterRootBytes {
-				rawRoot = c.primaryRootScratch[:storeio.SegmentedTabletRouterRootBytes]
-			} else {
-				rawRoot = make([]byte, storeio.SegmentedTabletRouterRootBytes)
-			}
-			if localized.partition != nil {
-				_, err = path.tablet.InsertLeafPartition(
-					rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), generation,
-					localized.route, localized.partition.leaves, leftAnchor.Ref(),
-					&locatorView, &path.anchor,
-				)
-			} else if localized.remove {
-				_, err = path.tablet.RemoveLeaf(
-					rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), generation,
-					localized.route, leftAnchor.Ref(), &locatorView, &path.anchor,
-				)
-			} else {
-				var localizedResult storeio.SegmentedTabletRouterLeafSplitResult
-				localizedResult, err = path.tablet.InsertSplitLeaf(
-					rawRoot, locatorPage.Bytes(), leftAnchor.Bytes(), rightAnchor.Bytes(),
-					generation, localized.route, localized.leftRef,
-					localized.rightLocalID, localized.rightFence, localized.rightRef,
-					leftAnchor.Ref(), rightAnchor.Ref(), &locatorView, &path.anchor,
-				)
-				rightPage = localizedResult.RightPage
-			}
-			locatorLease.Release()
-			if err != nil {
-				return err
-			}
-			if err := leftAnchor.Stage(); err != nil {
-				return err
-			}
-			if len(rightPage) != 0 {
-				if err := rightAnchor.Stage(); err != nil {
-					return err
-				}
-			}
-			structuralRoutingStaged = uint64(
-				storeio.GlobalTabletCatalogLocatorBytes +
-					storeio.GlobalTabletCatalogTabletBytes +
-					storeio.SegmentedTabletRouterAnchorPageBytes,
-			)
-			if len(rightPage) != 0 {
-				structuralRoutingStaged += storeio.SegmentedTabletRouterAnchorPageBytes
-			}
-			structuralRoutingRetired = uint64(
-				oldLocator.Length + path.tabletRoute.Ref.Length + path.anchorRoute.Ref.Length,
-			)
-			if err := locatorPage.Stage(); err != nil {
-				return err
-			}
-			if localized.remove {
-				nextRouter, err = c.primaryRouter.Load().RemoveLeaf(
-					localized.resident, generation,
-				)
-			} else if localized.partition != nil {
-				nextRouter, err = c.primaryRouter.Load().SplitLeafPartition(
-					localized.resident, localized.partition.leaves, generation,
-				)
-			} else {
-				nextRouter, err = c.primaryRouter.Load().SplitLeaf(
-					localized.resident, localized.leftRef,
-					localized.rightBucket, localized.rightFence,
-					localized.rightRef, generation,
-				)
-			}
-			if err != nil {
-				return err
-			}
-		} else {
-			// Allocate every anchor page (COW copies of the live stable IDs, fresh
-			// for any trailing IDs), then encode the complete bounded tablet.
-			anchorCount := path.tablet.AnchorCount()
-			if anchorCount <= len(smallOldAnchors) {
-				oldAnchorRefs = smallOldAnchors[:anchorCount]
-			} else {
-				oldAnchorRefs = make([]storeio.PageRef, anchorCount)
-			}
-			for rank := 0; rank < anchorCount; rank++ {
-				route, routeOK := path.tablet.AnchorAt(rank)
-				if !routeOK || int(route.PageID) >= len(oldAnchorRefs) {
-					return storeio.ErrGlobalTabletCatalogCorrupt
-				}
-				oldAnchorRefs[route.PageID] = route.Ref
-			}
-			var smallPages [4]storeio.TransactionPage
-			anchorPages := smallPages[:]
-			if pageCount > len(anchorPages) {
-				anchorPages = make([]storeio.TransactionPage, pageCount)
-			}
-			var smallRefs [4]storeio.PageRef
-			anchorRefs := smallRefs[:]
-			if pageCount > len(anchorRefs) {
-				anchorRefs = make([]storeio.PageRef, pageCount)
-			} else {
-				anchorRefs = anchorRefs[:pageCount]
-			}
-			for pageID := 0; pageID < pageCount; pageID++ {
-				logicalID, logicalOK := storeio.GlobalTabletCatalogAnchorLogicalID(
-					tabletID, uint8(pageID),
-				)
-				if !logicalOK {
-					return storeio.ErrGlobalTabletCatalogCorrupt
-				}
-				var page storeio.TransactionPage
-				var allocErr error
-				if pageID < len(oldAnchorRefs) && oldAnchorRefs[pageID] != (storeio.PageRef{}) {
-					page, allocErr = tx.AllocateNear(
-						storeio.PagePrimaryAnchor,
-						storeio.SegmentedTabletRouterAnchorPageBytes,
-						logicalID, oldAnchorRefs[pageID].Offset,
-					)
-				} else {
-					page, allocErr = tx.Allocate(
-						storeio.PagePrimaryAnchor,
-						storeio.SegmentedTabletRouterAnchorPageBytes,
-						logicalID,
-					)
-				}
-				if allocErr != nil {
-					return allocErr
-				}
-				anchorPages[pageID] = page
-				anchorRefs[pageID] = page.Ref()
-			}
-			header := storeio.SegmentedTabletRouterHeader{
-				StoreID: c.storeID, TabletID: tabletID, Generation: generation,
-				AnchorKind: storeio.PagePrimaryAnchor, LeafKind: storeio.PagePrimaryLeaf,
-			}
-			// The leaf stager has copied every image into transaction pages.
-			// Reuse its encode buffer until the tablet root is sealed below.
-			const locatorEnd = storeio.SegmentedTabletRouterRootBytes + storeio.SegmentedTabletRouterLocatorBytes
-			n := locatorEnd + pageCount*storeio.SegmentedTabletRouterAnchorPageBytes
-			if len(routerScratch) < n {
-				if edits == nil && len(c.primaryLeafScratch) >= n {
-					routerScratch = c.primaryLeafScratch[:n]
-				} else {
-					routerScratch = make([]byte, n)
-				}
-			}
-			rawRoot = routerScratch[:storeio.SegmentedTabletRouterRootBytes:storeio.SegmentedTabletRouterRootBytes]
-			rawLocator := routerScratch[storeio.SegmentedTabletRouterRootBytes:locatorEnd:locatorEnd]
-			rawAnchors := routerScratch[locatorEnd:n:n]
-			if _, _, _, _, err := layout.Encode(
-				rawRoot, rawLocator, rawAnchors, header, anchorRefs,
-			); err != nil {
-				return err
-			}
-			for pageID := 0; pageID < pageCount; pageID++ {
-				offset := pageID * storeio.SegmentedTabletRouterAnchorPageBytes
-				copy(anchorPages[pageID].Bytes(), rawAnchors[offset:offset+storeio.SegmentedTabletRouterAnchorPageBytes])
-				if err := anchorPages[pageID].Stage(); err != nil {
-					return err
-				}
-			}
-			var entries [8]storeio.GlobalTabletCatalogLocatorEntry
-			locatorEntries, err := storeio.BuildGlobalTabletCatalogLocatorEntriesInto(
-				entries[:0], rawLocator, finalLeaves,
-			)
-			if err != nil {
-				return err
-			}
-			bounds := c.primaryMutationBounds(tx)
-			if _, err := storeio.EncodeGlobalTabletCatalogLocatorPage(
-				locatorPage.Bytes(), c.storeID, generation, tabletID,
-				generation, bounds, locatorEntries,
-			); err != nil {
-				return err
-			}
-			if err := locatorPage.Stage(); err != nil {
-				return err
-			}
-			structuralRoutingStaged = uint64(
-				storeio.GlobalTabletCatalogLocatorBytes + storeio.GlobalTabletCatalogTabletBytes +
-					pageCount*storeio.SegmentedTabletRouterAnchorPageBytes,
-			)
-			structuralRoutingRetired = uint64(oldLocator.Length + path.tabletRoute.Ref.Length)
-			for _, ref := range oldAnchorRefs {
-				structuralRoutingRetired += uint64(ref.Length)
-			}
-		}
-		bounds := c.primaryMutationBounds(tx)
-		if _, err := storeio.EncodeGlobalTabletCatalogTabletRoot(
-			tabletPage.Bytes(),
-			storeio.PageHeader{
-				StoreID: c.storeID, Generation: generation,
-				LogicalID: tabletPage.Ref().LogicalID,
-				PageSize:  storeio.GlobalTabletCatalogTabletBytes,
-				PayloadLength: storeio.GlobalTabletCatalogRootHeader +
-					storeio.SegmentedTabletRouterRootBytes,
-				Kind: storeio.PageTabletRoute,
-			},
-			bounds, locatorPage.Ref(), rawRoot,
-		); err != nil {
-			return err
-		}
-		if err := tabletPage.Stage(); err != nil {
-			return err
-		}
-		var macroTabletRef storeio.PageRef
-		if macro != nil {
-			var macroBytes uint64
-			macroTabletRef, macroBytes, err = c.stageNewPrimaryTablet(
-				tx, generation, macro.tabletID, macro.leaves,
-			)
-			if err != nil {
-				return err
-			}
-			structuralRoutingStaged += macroBytes
-		}
-
-		catalogResult, err = c.stagePrimaryStructuralCatalog(
-			tx, state, path, generation, tabletPage.Ref(), macro, macroTabletRef,
-		)
-		if err != nil {
-			return err
-		}
-
-		for _, ref := range retiredLeaves {
-			if err := c.appendPrimaryRetirement(state, ref); err != nil {
-				return err
-			}
-		}
-		for _, ref := range oldAnchorRefs {
-			if err := c.appendPrimaryRetirement(state, ref); err != nil {
-				return err
-			}
-		}
-		for _, ref := range [...]storeio.PageRef{
-			oldLocator, path.tabletRoute.Ref, path.catalogRef,
-		} {
-			if err := c.appendPrimaryRetirement(state, ref); err != nil {
-				return err
-			}
-		}
-		if path.hasBranch {
-			if err := c.appendPrimaryRetirement(state, path.branchRef); err != nil {
-				return err
-			}
-		}
-		if err := c.appendPrimaryRetirement(
-			state, state.root.PrimaryRoot,
-		); err != nil {
-			return err
-		}
-	}
-
-stageStructuralExactAndState:
 	// Rebuild the affected exact-index postings from the leaves this transaction
 	// re-encoded (captured in encodeStructuralLeaf) and the buckets it removed,
 	// and stage them as durable pages in this same transaction so the postings
@@ -598,40 +140,13 @@ stageStructuralExactAndState:
 			"vibedb: persist structural reusable extents: %w", err,
 		)
 	}
-	nextDocCount := state.root.DocumentCount
 	docCountDelta += c.structuralCountDelta
 	c.structuralCountDelta = 0
-	if docCountDelta > 0 {
-		nextDocCount += uint64(docCountDelta)
-	} else if docCountDelta < 0 {
-		dec := uint64(-docCountDelta)
-		if dec > nextDocCount {
-			nextDocCount = 0
-		} else {
-			nextDocCount -= dec
-		}
-	}
-	value, err := c.primaryStateValue(
-		tx, state, generation, catalogResult.root,
-		freeLog.head, freeLog.inline,
-		nextDocCount,
-	)
+	value, partCut, err := r.prepareState(freeLog, docCountDelta, part, preparedExact.active, exactRoot)
 	if err != nil {
 		return err
 	}
 	nextInline := *freeLog.inline
-	if preparedExact.active {
-		value.root.ExactIndexRoot = exactRoot
-	}
-	partCut := uint64(0)
-	if part != nil {
-		value.root.DocumentCount = part.storedRows
-		value.root.Options |= storeio.StateOptionPartialFold
-		var ok bool
-		if partCut, ok = packFileLogicalCut(part.visible.Generation, 0); !ok || generation > part.visible.Generation {
-			return storeio.ErrGenerationOrder
-		}
-	}
 	if err := c.reserveFileRetirements(); err != nil {
 		return fmt.Errorf(
 			"vibedb: reserve structural retirements: %w", err,
@@ -642,41 +157,131 @@ stageStructuralExactAndState:
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	retiring := !c.anyActiveReaders()
-	// A reader may have acquired the previous root during staging.
-	if (reuse && !retiring && !c.columnarRoutesPrivate(tabletID)) || (rotate && c.previousColumnarRouter(tabletID) != nextRouter) {
-		rotate = false
-		reuse = false
-		nextRouter, err = c.primaryRouter.Load().ReplaceTablets(tabletID, []storeio.ResidentPrimaryTabletReplacement{{TabletID: tabletID, Leaves: finalLeaves}}, generation)
-		if err != nil {
-			c.endReaderFence()
-			c.snapshotGate.Unlock()
-			return err
-		}
+	if err := r.recheck(retiring); err != nil {
+		c.endReaderFence()
+		c.snapshotGate.Unlock()
+		return err
 	}
-
 	absorbedStart := len(c.retirementAbsorbed)
-	if retiring {
-		absorbed := c.retirementAbsorbed
-		var extracted []storeio.FreeExtent
-		extracted, err = tx.PublishInlineRetiring(
-			value.root, nextInline,
-			c.retireRefScratch, c.retireScratch,
-			c.neverDurableRetirementOutput(),
-		)
-		c.retirementAbsorbed = absorbed[:len(extracted)]
-	} else {
-		err = tx.PublishInline(value.root, nextInline)
-	}
-	if err != nil {
-		clear(c.retirementAbsorbed[absorbedStart:])
-		c.retirementAbsorbed =
-			c.retirementAbsorbed[:absorbedStart]
+	if err := c.publishPrimaryMutationInline(tx, value.root, nextInline, retiring); err != nil {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
 		return err
 	}
 	abort = false
 	c.installPrimaryExactResidentLocked(preparedExact)
+	nextState := r.install(value, part, partCut, kind, docCountDelta, retiring)
+	if retiring {
+		c.cache.MarkUnreachable(c.retireRefScratch)
+		c.extractNeverDurableRetirements(absorbedStart)
+	}
+	c.endReaderFence()
+	c.snapshotGate.Unlock()
+	// A reader may still need the old version on disk. Drop only clean,
+	// unpinned cache entries after opening the gate. The retirement queue
+	// continues protecting the physical extents until the last reader exits.
+	if !retiring && edits != nil && c.syncJournalLane() && c.checkpointGroup.Load() == nil {
+		// The writer's path still pins the superseded leaf and its parents.
+		// All borrowed routes have been consumed. Other leases remain intact.
+		path.Release()
+		// Reusing the router already proved no lease holds this root.
+		c.trimColumnarFrames(!r.reuse && c.leases.Pins(state.retentionGeneration()))
+	}
+	c.finalizeReusable()
+	c.commitFreeLog(freeLog)
+	c.inlineFree = nextInline
+	r.account(kind)
+	c.recordStructuralLatency(kind, start)
+	if part != nil {
+		return nil // The caller flushes.
+	}
+	return c.finishStructuralCommit(nextState, kind, silent)
+}
+
+func (c *Table) beginStructuralWrite(state *fileStoreState, generation uint64) (*storeio.WriteTransaction, error) {
+	txBase := state
+	txFileEnd := state.fileEnd
+	txNextLogicalID := state.root.NextLogicalID
+	// Memory-only leaves extend the visible file end past the last byte written.
+	// Allocating from the visible end would publish a root whose file end names
+	// space no write ever reaches, and that root is rejected at the next open.
+	if c.absorbOverlayStructuralPendingParent {
+		if base := c.primaryCheckpointBaseState(); base != nil {
+			txBase = base
+			txFileEnd = base.fileEnd
+		}
+	}
+	if err := c.refreshReusableFor(
+		txBase, c.options.maxTransactionPages, c.options.freeFoldLimit,
+	); err != nil {
+		return nil, err
+	}
+	return c.beginWriteTransaction(
+		c.options.maxTransactionPages,
+		storeio.WriteTransactionOptions{
+			StoreID: c.storeID, Generation: generation,
+			PageSize:         uint32(c.options.PageSize),
+			FileEnd:          txFileEnd,
+			NextLogicalID:    txNextLogicalID,
+			Reusable:         c.reusable,
+			ReuseJournal:     c.reuseJournal,
+			ReusableIndex:    &c.freeExtentIndex,
+			ReusablePromoter: c.reusableExtentPromoter(),
+		},
+	)
+}
+
+// A structural part stores the row count in its leaves while readers
+// keep the count and generation of the logical cut.
+func (r *structuralRouting) prepareState(freeLog freeLogCommit, docCountDelta int64, part *structuralPart, exactActive bool, exactRoot storeio.PageRef) (value fileStoreState, partCut uint64, err error) {
+	c, tx, state, generation := r.table, r.tx, r.state, r.generation
+	nextDocCount := state.root.DocumentCount
+	if docCountDelta > 0 {
+		nextDocCount += uint64(docCountDelta)
+	} else if docCountDelta < 0 {
+		dec := uint64(-docCountDelta)
+		if dec > nextDocCount {
+			nextDocCount = 0
+		} else {
+			nextDocCount -= dec
+		}
+	}
+	value, err = c.primaryStateValue(
+		tx, state, generation, r.catalog.root,
+		freeLog.head, freeLog.inline,
+		nextDocCount,
+	)
+	if err != nil {
+		return fileStoreState{}, 0, err
+	}
+	if exactActive {
+		value.root.ExactIndexRoot = exactRoot
+	}
+
+	if part != nil {
+		value.root.DocumentCount = part.storedRows
+		value.root.Options |= storeio.StateOptionPartialFold
+		var ok bool
+		if partCut, ok = packFileLogicalCut(part.visible.Generation, 0); !ok || generation > part.visible.Generation {
+			return fileStoreState{}, 0, storeio.ErrGenerationOrder
+		}
+	}
+	return value, partCut, nil
+}
+
+func (r *structuralRouting) recheck(retiring bool) error {
+	c, tabletID := r.table, r.tabletID
+	// A reader may have acquired the previous root during staging.
+	if (r.reuse && !retiring && !c.columnarRoutesPrivate(tabletID)) || (r.rotate && c.previousColumnarRouter(tabletID) != r.nextRouter) {
+		r.rotate = false
+		r.reuse = false
+		return r.replaceTablets()
+	}
+	return nil
+}
+
+func (r *structuralRouting) install(value fileStoreState, part *structuralPart, partCut uint64, kind primaryStructuralKind, docCountDelta int64, retiring bool) *fileStoreState {
+	c, generation := r.table, r.generation
 	if c.absorbOverlayStructuralPendingParent {
 		c.primaryPendingParents = c.primaryPendingParents[:0]
 		c.primaryPendingParentsNonEmpty.Store(false)
@@ -699,7 +304,7 @@ stageStructuralExactAndState:
 		root := value.root
 		root.DocumentCount = part.visible.DocumentCount
 		nextState = c.nextFileState(root, value.fileEnd, value.freeHead)
-	} else if edits != nil && c.synchronous() && c.checkpointGroup.Load() == nil {
+	} else if r.edits != nil && c.synchronous() && c.checkpointGroup.Load() == nil {
 		c.visibilityMu.Lock()
 		nextState = c.columnarStateLocked(value, retiring)
 		c.visibilityMu.Unlock()
@@ -710,60 +315,45 @@ stageStructuralExactAndState:
 		c.publishStructuralPart(nextState, part, partCut)
 	} else {
 		c.pageValidator.update(nextState)
-		if reuse || rotate {
-			updates.Publish()
+		if r.reuse || r.rotate {
+			r.updates.Publish()
 		}
-		if nextRouter != nil {
-			if stable && c.syncJournalLane() {
-				nextRouter.RotateTabletRouter(c.primaryRouter.Load(), tabletID)
+		if r.nextRouter != nil {
+			if r.stable && c.syncJournalLane() {
+				r.nextRouter.RotateTabletRouter(c.primaryRouter.Load(), r.tabletID)
 			}
-			c.primaryRouter.Store(nextRouter)
+			c.primaryRouter.Store(r.nextRouter)
 		}
-		if kind != structuralIngest && edits == nil && docCountDelta == 0 {
+		if kind != structuralIngest && r.edits == nil && docCountDelta == 0 {
 			c.declareSameRows(generation)
 		}
 		c.publishFileState(nextState)
 	}
-	if retiring {
-		c.cache.MarkUnreachable(c.retireRefScratch)
-		c.extractNeverDurableRetirements(absorbedStart)
-	}
-	c.endReaderFence()
-	c.snapshotGate.Unlock()
-	// A reader may still need the old version on disk. Drop only clean,
-	// unpinned cache entries after opening the gate. The retirement queue
-	// continues protecting the physical extents until the last reader exits.
-	if !retiring && edits != nil && c.syncJournalLane() && c.checkpointGroup.Load() == nil {
-		// The writer's path still pins the superseded leaf and its parents.
-		// All borrowed routes have been consumed. Other leases remain intact.
-		path.Release()
-		// Reusing the router already proved no lease holds this root.
-		c.trimColumnarFrames(!reuse && c.leases.Pins(state.retentionGeneration()))
-	}
-	c.finalizeReusable()
-	c.commitFreeLog(freeLog)
-	c.inlineFree = nextInline
-	c.primaryStructuralRoutingStaged.Add(structuralRoutingStaged)
-	c.primaryStructuralRoutingRetired.Add(structuralRoutingRetired)
+	return nextState
+}
 
-	if macro != nil {
-		c.primaryNextTabletID = macro.tabletID + 1
+func (r *structuralRouting) account(kind primaryStructuralKind) {
+	c := r.table
+	c.primaryStructuralRoutingStaged.Add(r.staged)
+	c.primaryStructuralRoutingRetired.Add(r.retired)
+
+	if r.macro != nil {
+		c.primaryNextTabletID = r.macro.tabletID + 1
 	}
-	if catalogResult.allocatedLeaves != 0 {
-		c.primaryNextCatalogLeafID += catalogResult.allocatedLeaves
-		c.primaryCatalogLeafSplits.Add(uint64(catalogResult.allocatedLeaves))
+	if r.catalog.allocatedLeaves != 0 {
+		c.primaryNextCatalogLeafID += r.catalog.allocatedLeaves
+		c.primaryCatalogLeafSplits.Add(uint64(r.catalog.allocatedLeaves))
 	}
-	if catalogResult.allocatedBranches != 0 {
-		c.primaryNextCatalogBranchID += catalogResult.allocatedBranches
-		c.primaryCatalogBranchSplits.Add(uint64(catalogResult.allocatedBranches))
+	if r.catalog.allocatedBranches != 0 {
+		c.primaryNextCatalogBranchID += r.catalog.allocatedBranches
+		c.primaryCatalogBranchSplits.Add(uint64(r.catalog.allocatedBranches))
 	}
-	if kind == structuralSplit && !isLocalized && !path.directLeaf {
+	if kind == structuralSplit && r.local == nil && !r.path.directLeaf {
 		c.primaryTabletRoutingRebuilds.Add(1)
 	}
-	c.recordStructuralLatency(kind, start)
-	if part != nil {
-		return nil // The caller flushes.
-	}
+}
+
+func (c *Table) finishStructuralCommit(nextState *fileStoreState, kind primaryStructuralKind, silent bool) error {
 
 	// A deferred-canonical structural transaction is a checkpoint, not a volatile
 	// edit. Ordinary deferred-canonical mutations copy-on-write into memory-only

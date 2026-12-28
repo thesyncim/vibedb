@@ -105,7 +105,7 @@ func BuildSidecarBundle(s *Snapshot, opts SidecarBundleOptions) (*SidecarBundle,
 	}
 
 	if len(opts.ZoneCols) > 0 {
-		zIdx, err := BuildLeafZoneIndex(s, opts.ZoneCols, &cbSc)
+		zIdx, err := s.BuildLeafZoneIndex(opts.ZoneCols, &cbSc)
 		if err != nil {
 			return nil, err
 		}
@@ -126,7 +126,7 @@ func BuildSidecarBundle(s *Snapshot, opts SidecarBundleOptions) (*SidecarBundle,
 		sb.Dict = didx
 	}
 	if len(opts.DeltaPairs) > 0 || len(opts.FDPairs) > 0 {
-		vidx, err := BuildTableVCC1(s, opts.DeltaPairs, opts.FDPairs, opts.MaxCard, opts.MaxExcPct, &cbSc)
+		vidx, err := s.BuildVCC1(opts.DeltaPairs, opts.FDPairs, opts.MaxCard, opts.MaxExcPct, &cbSc)
 		if err != nil {
 			return nil, err
 		}

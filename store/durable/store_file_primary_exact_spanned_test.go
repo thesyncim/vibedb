@@ -45,12 +45,12 @@ func spannedTestOptions() Options {
 // the format's 64 KiB maximum; the next dirty fold simply chooses smaller,
 // fully valid leaf extents. Touching all low-cardinality terms below forces
 // their complete run set through this budget without a 250k-row fixture.
-func forceSpannedTestBudget(coll *Table) {
+func (coll *Table) forceSpannedTestBudget() {
 	coll.options.MaxPageSize = 4096
 }
 
 // spannedLeafShape summarizes one index's resident leaf set.
-func spannedLeafShape(r *primaryExactResident) (leaves, pieces int) {
+func (r *primaryExactResident) spannedLeafShape() (leaves, pieces int) {
 	for l := range r.leaves {
 		if r.leaves[l].piece {
 			pieces++
@@ -60,7 +60,7 @@ func spannedLeafShape(r *primaryExactResident) (leaves, pieces int) {
 }
 
 // spannedLeafRefs snapshots the durable page refs of one index's leaves.
-func spannedLeafRefs(r *primaryExactResident) []storeio.PageRef {
+func (r *primaryExactResident) spannedLeafRefs() []storeio.PageRef {
 	refs := make([]storeio.PageRef, len(r.leaves))
 	for l := range r.leaves {
 		refs[l] = r.leaves[l].ref
@@ -131,19 +131,15 @@ func TestFilePrimaryIndexedSpannedFoldIdentity(t *testing.T) {
 		kinds[key] = nextKind
 		groups[key] = nextGroup
 	}
-	forceSpannedTestBudget(coll)
-	if err := flushPhysicalForTest(coll); err != nil {
+	coll.forceSpannedTestBudget()
+	if err := coll.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 
 	kindID, _ := lookupIndexNameID(coll.options.indexNameIDs, "kind")
 	groupID, _ := lookupIndexNameID(coll.options.indexNameIDs, "group")
-	kindLeaves, kindPieces := spannedLeafShape(
-		&coll.primaryEpoch.exact[kindID],
-	)
-	groupLeaves, _ := spannedLeafShape(
-		&coll.primaryEpoch.exact[groupID],
-	)
+	kindLeaves, kindPieces := coll.primaryEpoch.exact[kindID].spannedLeafShape()
+	groupLeaves, _ := coll.primaryEpoch.exact[groupID].spannedLeafShape()
 	if kindPieces == 0 {
 		t.Fatalf("low-cardinality index emitted no stripe pieces (%d leaves); the giant-term path is uncovered", kindLeaves)
 	}
@@ -246,7 +242,7 @@ func TestFilePrimaryIndexedSpannedFoldIdentity(t *testing.T) {
 			len(midWindow), len(wantMid), missing)
 	}
 
-	if err := flushPhysicalForTest(coll); err != nil {
+	if err := coll.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	if !coll.primaryEpoch.overlayEmpty() {
@@ -257,15 +253,15 @@ func TestFilePrimaryIndexedSpannedFoldIdentity(t *testing.T) {
 
 	// Dirty-leaf page reuse: a single localized mutation folds by carrying
 	// almost every leaf's durable page and re-staging only the dirty ones.
-	beforeKind := spannedLeafRefs(&coll.primaryEpoch.exact[kindID])
-	beforeGroup := spannedLeafRefs(&coll.primaryEpoch.exact[groupID])
+	beforeKind := coll.primaryEpoch.exact[kindID].spannedLeafRefs()
+	beforeGroup := coll.primaryEpoch.exact[groupID].spannedLeafRefs()
 	put(spannedTestKey(42), 42, (kinds[spannedTestKey(42)]+1)%3, 41)
-	if err := flushPhysicalForTest(coll); err != nil {
+	if err := coll.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	assertFoldMatchesRebuild(t, coll, "post-localized-fold")
-	afterKind := spannedLeafRefs(&coll.primaryEpoch.exact[kindID])
-	afterGroup := spannedLeafRefs(&coll.primaryEpoch.exact[groupID])
+	afterKind := coll.primaryEpoch.exact[kindID].spannedLeafRefs()
+	afterGroup := coll.primaryEpoch.exact[groupID].spannedLeafRefs()
 	carried := func(before, after []storeio.PageRef) (kept, total int) {
 		seen := make(map[storeio.PageRef]bool, len(before))
 		for _, ref := range before {
@@ -343,16 +339,16 @@ func TestFilePrimaryIndexedSpannedStripePatch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	forceSpannedTestBudget(coll)
-	if err := flushPhysicalForTest(coll); err != nil {
+	coll.forceSpannedTestBudget()
+	if err := coll.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	resident := &coll.primaryEpoch.exact[0]
-	leaves, pieces := spannedLeafShape(resident)
+	leaves, pieces := resident.spannedLeafShape()
 	if pieces < 6 {
 		t.Fatalf("corpus produced %d pieces over %d leaves; stripe patch needs several stripes", pieces, leaves)
 	}
-	before := spannedLeafRefs(resident)
+	before := resident.spannedLeafRefs()
 	beforeBytes := make([][]byte, len(resident.leaves))
 	for l := range resident.leaves {
 		beforeBytes[l] = resident.leaves[l].encoded
@@ -368,7 +364,7 @@ func TestFilePrimaryIndexedSpannedStripePatch(t *testing.T) {
 	if _, err := coll.Put(key, doc); err != nil {
 		t.Fatal(err)
 	}
-	if err := flushPhysicalForTest(coll); err != nil {
+	if err := coll.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	assertFoldMatchesRebuild(t, coll, "post-stripe-patch")

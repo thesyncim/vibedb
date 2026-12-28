@@ -111,7 +111,7 @@ func checkStagingIndex(t *testing.T, table *Table, rows int) {
 	}
 }
 
-func targetIndexPackRefs(table *Table) []storeio.PageRef {
+func (table *Table) targetIndexPackRefs() []storeio.PageRef {
 	table.writer.Lock()
 	defer table.writer.Unlock()
 	epoch := table.primaryEpoch
@@ -184,7 +184,7 @@ func TestOnlineIndexStagingPublishesStagedPacks(t *testing.T) {
 			if !writes && table.Generation() != reserved+1 {
 				t.Fatalf("build published %d generations after its reservation, want one", table.Generation()-reserved)
 			}
-			refs := targetIndexPackRefs(table)
+			refs := table.targetIndexPackRefs()
 			inRegion := 0
 			var referenced uint64
 			for _, ref := range refs {

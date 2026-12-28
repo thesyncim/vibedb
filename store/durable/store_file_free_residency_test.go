@@ -57,7 +57,7 @@ func assertFreeOwnershipExclusive(t *testing.T, fs *Table, context string) {
 	if !fs.freeLoaded {
 		return
 	}
-	if err := flushPhysicalForTest(fs); err != nil {
+	if err := fs.flushPhysicalForTest(); err != nil {
 		t.Fatalf("%s: physical flush: %v", context, err)
 	}
 	type held struct {
@@ -231,10 +231,10 @@ func TestFreeLogNonResidentSegmentHoldsNothingInMemory(t *testing.T) {
 	for round := 0; round < 4; round++ {
 		rows := rowRange(fixture.rows)[round*100 : round*100+300]
 		for at := 0; at < len(rows); at += 20 {
-			if err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 60+round); err != nil {
+			if err := fs.rewriteRetireFixtureRows(want, rows[at:at+20], 60+round); err != nil {
 				t.Fatalf("round %d: %v", round, err)
 			}
-			if err := flushPhysicalForTest(fs); err != nil {
+			if err := fs.flushPhysicalForTest(); err != nil {
 				t.Fatalf("round %d: physical flush: %v", round, err)
 			}
 			assertFreeOwnershipExclusive(t, fs, "after write")
@@ -265,7 +265,7 @@ func TestFreeLogNonResidentSegmentHoldsNothingAbsorbed(t *testing.T) {
 		// The pages of a row live through a few folds before a new version
 		// replaces them, and segments leave memory in between.
 		at := step % 6 * 900
-		if err := rewriteRetireFixtureRows(fs, want, rowRange(fixture.rows)[at:at+20], 60+step); err != nil {
+		if err := fs.rewriteRetireFixtureRows(want, rowRange(fixture.rows)[at:at+20], 60+step); err != nil {
 			t.Fatalf("step %d: %v", step, err)
 		}
 		fs.writer.Lock()
@@ -337,7 +337,7 @@ func TestFreeLogResidencyDifferential(t *testing.T) {
 				switch op := (step + int(seed)) % 6; {
 				case op <= 2:
 					rows := random.Perm(fixture.rows)[:16+random.IntN(48)]
-					if err := rewriteRetireFixtureRows(fs, want, rows, 100+step); err != nil {
+					if err := fs.rewriteRetireFixtureRows(want, rows, 100+step); err != nil {
 						t.Fatalf("%s: rewrite: %v", label, err)
 					}
 				case op == 3:
@@ -438,7 +438,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 		for round := 0; round < 2; round++ {
 			rows := rowRange(fixture.rows)[round*100 : round*100+perRound]
 			for at := 0; at < len(rows); at += 20 {
-				if err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 70+round); err != nil {
+				if err := fs.rewriteRetireFixtureRows(want, rows[at:at+20], 70+round); err != nil {
 					return err
 				}
 				if err := fs.Flush(); err != nil {
@@ -495,7 +495,7 @@ func residencyCrashMatrix(t *testing.T, image storeImage, fixture retireFixture)
 				}
 				path := writeStoreImage(t, crashed)
 				file, fs := openWithResidency(t, path, fixture, 1)
-				if err := rewriteRetireFixtureRows(fs, map[string]string{}, rowRange(fixture.rows)[1000:1040], 90); err != nil {
+				if err := fs.rewriteRetireFixtureRows(map[string]string{}, rowRange(fixture.rows)[1000:1040], 90); err != nil {
 					t.Fatalf("%s: write after reopen: %v", label, err)
 				}
 				assertFreeOwnershipExclusive(t, fs, label)
@@ -522,12 +522,17 @@ func TestFreeLogResidencyBookkeepingAllocatesNothing(t *testing.T) {
 	segments := []storeio.FreeSegment{{FirstOffset: 16 * page}, {FirstOffset: 64 * page}}
 	reusable := make([]storeio.FreeExtent, 0, 8)
 	c := &Table{
-		freeSegments: segments, freeResident: []bool{true, false},
-		freeExtentMaxima:      make([]uint64, storeio.FreeExtentIndexCapacity(cap(reusable))),
-		freeNonResidentRanges: make([][2]uint64, 0, len(segments)),
-		freeFoldEdits: []storeio.FreeDelta{
-			{Op: storeio.FreeOpDelete, Extent: storeio.FreeExtent{Offset: 64 * page}},
-			{Op: storeio.FreeOpSet, Extent: storeio.FreeExtent{Offset: 65 * page, Length: page, RetiredGeneration: 1}},
+		tableFreeSegments: tableFreeSegments{
+			freeSegments:          segments,
+			freeResident:          []bool{true, false},
+			freeNonResidentRanges: make([][2]uint64, 0, len(segments)),
+			freeFoldEdits: []storeio.FreeDelta{
+				{Op: storeio.FreeOpDelete, Extent: storeio.FreeExtent{Offset: 64 * page}},
+				{Op: storeio.FreeOpSet, Extent: storeio.FreeExtent{Offset: 65 * page, Length: page, RetiredGeneration: 1}},
+			},
+		},
+		tableRetirement: tableRetirement{
+			freeExtentMaxima: make([]uint64, storeio.FreeExtentIndexCapacity(cap(reusable))),
 		},
 	}
 	loaded := make([]storeio.FreeExtent, 0, 4)
@@ -584,7 +589,7 @@ func restorePreFixHolders(t *testing.T, fs *Table) int {
 // open table can go on writing.
 func verifyLiveCopy(t *testing.T, fs *Table) VerifyReport {
 	t.Helper()
-	if err := flushPhysicalForTest(fs); err != nil {
+	if err := fs.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	path := writeStoreImage(t, captureStoreImage(t, fs.file.Name()))
@@ -619,9 +624,9 @@ func TestFreeLogStaleNonResidentPageNeverAdvertisesALivePage(t *testing.T) {
 			for round := 0; round < 6; round++ {
 				rows := rowRange(fixture.rows)[round*100 : round*100+200]
 				for at := 0; at < len(rows); at += 20 {
-					err := rewriteRetireFixtureRows(fs, want, rows[at:at+20], 80+round)
+					err := fs.rewriteRetireFixtureRows(want, rows[at:at+20], 80+round)
 					if err == nil {
-						err = flushPhysicalForTest(fs)
+						err = fs.flushPhysicalForTest()
 					}
 					if err != nil {
 						if preFix && restored > 0 && (errors.Is(err, storeio.ErrFreeLogCorrupt) || errors.Is(err, storeio.ErrInvalidWrite)) {

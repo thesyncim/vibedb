@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -30,11 +31,10 @@ type liveSnapshotCut struct {
 	splits   []ramSplitLeaf                 // leaves that no root names yet
 }
 
-var liveSnapshotCutPool = sync.Pool{New: func() any { return new(liveSnapshotCut) }}
+var liveSnapshotCutPool = memlife.NewPool[liveSnapshotCut](nil, func(cut *liveSnapshotCut) bool { *cut = liveSnapshotCut{}; return true })
 
 func (cut *liveSnapshotCut) release() {
 	cut.captured.release()
-	*cut = liveSnapshotCut{}
 	liveSnapshotCutPool.Put(cut)
 }
 
@@ -120,7 +120,7 @@ func (c *Table) captureLiveSnapshot(dst *Snapshot, held bool) (bool, error) {
 	if err != nil {
 		return false, publicReaderLeaseError(err)
 	}
-	cut := liveSnapshotCutPool.Get().(*liveSnapshotCut)
+	cut := liveSnapshotCutPool.Get()
 	cut.captured, err = overlay.captureForScan(cut.captured)
 	if err != nil {
 		lease.Release()

@@ -15,8 +15,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-func newWALBackedCheckpointGroup(
-	log *TxnLog,
+func (log *TxnLog) newWALBackedCheckpointGroup(
 	members []NamedTable,
 	options CheckpointGroupOptions,
 	seed *CheckpointGroupSeed,

@@ -117,11 +117,11 @@ func runIndexedSplitCrashPass(
 	seed, small := indexedSplitCrashOps()
 	ref := make(map[string]string)
 	for at, ids := range seed {
-		if err := putIndexedSplitBatch(collection, ids, ref); err != nil {
+		if err := collection.putIndexedSplitBatch(ids, ref); err != nil {
 			t.Fatalf("seed batch %d: %v", at, err)
 		}
 	}
-	if err := flushPhysicalForTest(collection); err != nil {
+	if err := collection.flushPhysicalForTest(); err != nil {
 		t.Fatalf("seed flush: %v", err)
 	}
 	if device.Faulted() {
@@ -143,7 +143,7 @@ func runIndexedSplitCrashPass(
 	}
 	record()
 	for at := 0; at < ops && at < len(small); at++ {
-		opErr := putIndexedSplitBatch(collection, small[at], ref)
+		opErr := collection.putIndexedSplitBatch(small[at], ref)
 		if device.Faulted() {
 			break
 		}
@@ -221,7 +221,7 @@ func verifyIndexedSplitCrashImage(
 			label, len(content))
 	}
 	assertIndexedSplitExact(t, collection, content, false, label)
-	if err := flushPhysicalForTest(collection); err != nil {
+	if err := collection.flushPhysicalForTest(); err != nil {
 		t.Fatalf("%s: physical flush: %v", label, err)
 	}
 	assertFoldMatchesRebuild(t, collection, label)
@@ -229,7 +229,7 @@ func verifyIndexedSplitCrashImage(
 	// The recovered store keeps accepting the batch path, including whatever
 	// split the crash interrupted.
 	next := []int{701, 702, 703, 704}
-	if err := putIndexedSplitBatch(collection, next, content); err != nil {
+	if err := collection.putIndexedSplitBatch(next, content); err != nil {
 		t.Fatalf("%s: Update after recovery: %v", label, err)
 	}
 	closed = true

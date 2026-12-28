@@ -60,8 +60,7 @@ func (x *randomIngestLeafIndex) refresh(
 
 // probeRows returns count new keys that sort strictly inside rows (each one
 // immediately after a non-final row), so they route to the same leaf.
-func randomIngestProbeRows(
-	h *randomIngestHarness, rows [][]byte, count int,
+func (h *randomIngestHarness) probeRows(rows [][]byte, count int,
 ) (keys, values [][]byte) {
 	if len(rows) < 2 {
 		return nil, nil
@@ -165,7 +164,7 @@ func TestPrimaryBatchTopologyBalancedSplitLeavesRoom(t *testing.T) {
 					t.Fatalf("op %d split into %d tracked output leaves", op, len(outputs))
 				}
 				for bucket, rows := range outputs {
-					keys, values := randomIngestProbeRows(h, rows, randomIngestRowsPerOp)
+					keys, values := h.probeRows(rows, randomIngestRowsPerOp)
 					if len(keys) == 0 {
 						continue
 					}

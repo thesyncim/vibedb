@@ -222,13 +222,13 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 		err         error
 	)
 	if baseState != nil {
-		ix, incremental, err = buildTinIndexIncremental(baseState, baseIx, state, tdef)
+		ix, incremental, err = baseState.buildTinIndexIncremental(baseIx, state, tdef)
 		if err != nil {
 			return nil, err
 		}
 	}
 	if !incremental {
-		ix, err = buildTinIndex(state, tdef)
+		ix, err = state.buildTinIndex(tdef)
 		if err != nil {
 			return nil, err
 		}
@@ -444,7 +444,7 @@ func (s Snapshot) TinSegmentsForPath(path string, n int) ([]*tin.Index, error) {
 
 // buildTinIndex scans every live slot of state, indexing string values found
 // at the definition's path. Non-string values are skipped: tin indexes text.
-func buildTinIndex(state *State, tdef tinDefinition) (*tin.Index, error) {
+func (state *State) buildTinIndex(tdef tinDefinition) (*tin.Index, error) {
 	ix := tin.NewIndex()
 	var err error
 	state.Chunks.Each(func(id uint32, chunk *Chunk) bool {
@@ -473,8 +473,7 @@ func sameRawSlice(a, b []byte) bool {
 // tokenizing; within a changed chunk, surviving rows that share the exact same
 // immutable source slice are skipped as well. When more than half of the
 // chunks changed, it declines so the caller performs a fresh full scan.
-func buildTinIndexIncremental(
-	prevState *State,
+func (prevState *State) buildTinIndexIncremental(
 	prevIx *tin.Index,
 	state *State,
 	tdef tinDefinition,

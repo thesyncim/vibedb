@@ -3,9 +3,9 @@ package durable
 import (
 	"encoding/binary"
 	"fmt"
-	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -19,19 +19,19 @@ type fileStorePageValidator struct {
 	generation        atomic.Uint64
 	pageSize          uint32
 	indexHighWater    atomic.Uint32
-	groupScratch      sync.Pool
-	exactPackDecoders sync.Pool
+	exactPackDecoders memlife.Pool[storeio.PrimaryExactPackDecoder]
 }
 
 func newFileStorePageValidator(pageSize, indexHighWater uint32) *fileStorePageValidator {
 	v := &fileStorePageValidator{
 		pageSize: pageSize,
+		exactPackDecoders: memlife.NewPool(nil, func(d *storeio.PrimaryExactPackDecoder) bool {
+			// Prepare bounds the workspace at the maximum decoded pack size.
+			d.Reset()
+			return true
+		}),
 	}
 	v.indexHighWater.Store(indexHighWater)
-	v.groupScratch.New = func() any {
-		scratch := make([]byte, 0, pageSize)
-		return &scratch
-	}
 	return v
 }
 
@@ -177,14 +177,8 @@ func (v *fileStorePageValidator) validateLoaded(header storeio.PageHeader, paylo
 		)
 	case storeio.PagePrimaryExactPack:
 		bounds := v.exactIndexBounds(header.StoreID, v.indexHighWater.Load())
-		decoder, _ := v.exactPackDecoders.Get().(*storeio.PrimaryExactPackDecoder)
-		if decoder == nil {
-			decoder = &storeio.PrimaryExactPackDecoder{}
-		}
-		defer func() {
-			decoder.Reset()
-			v.exactPackDecoders.Put(decoder)
-		}()
+		decoder := v.exactPackDecoders.Get()
+		defer v.exactPackDecoders.Put(decoder)
 		if err := decoder.Prepare(storeio.PrimaryExactPackMaxPayloadBytes - storeio.PrimaryExactPackHeaderBytes); err != nil {
 			return err
 		}

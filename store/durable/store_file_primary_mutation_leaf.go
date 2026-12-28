@@ -350,21 +350,25 @@ func (c *Table) primaryStateValue(
 
 func (c *Table) publishPrimaryMutationInline(
 	tx *storeio.WriteTransaction,
-	nextState *fileStoreState,
+	root storeio.StateRoot,
 	nextInline storeio.InlineFreeDelta,
 	retiring bool,
 ) error {
 	if retiring {
 		absorbed := c.retirementAbsorbed
 		extracted, err := tx.PublishInlineRetiring(
-			nextState.root, nextInline,
+			root, nextInline,
 			c.retireRefScratch, c.retireScratch,
 			c.neverDurableRetirementOutput(),
 		)
 		c.retirementAbsorbed = absorbed[:len(extracted)]
+		if err != nil {
+			clear(c.retirementAbsorbed[len(absorbed):])
+			c.retirementAbsorbed = absorbed
+		}
 		return err
 	}
-	return tx.PublishInline(nextState.root, nextInline)
+	return tx.PublishInline(root, nextInline)
 }
 
 func (c *Table) publishStagedPrimaryMutation(
@@ -378,7 +382,7 @@ func (c *Table) publishStagedPrimaryMutation(
 ) error {
 	absorbedStart := len(c.retirementAbsorbed)
 	if !c.buffered() {
-		if err := c.publishPrimaryMutationInline(tx, nextState, nextInline, false); err != nil {
+		if err := c.publishPrimaryMutationInline(tx, nextState.root, nextInline, false); err != nil {
 			return err
 		}
 		c.finalizeReusable()
@@ -398,10 +402,7 @@ func (c *Table) publishStagedPrimaryMutation(
 	c.snapshotGate.Lock()
 	c.beginReaderFence()
 	retiring := !c.anyActiveReaders()
-	if err := c.publishPrimaryMutationInline(tx, nextState, nextInline, retiring); err != nil {
-		clear(c.retirementAbsorbed[absorbedStart:])
-		c.retirementAbsorbed =
-			c.retirementAbsorbed[:absorbedStart]
+	if err := c.publishPrimaryMutationInline(tx, nextState.root, nextInline, retiring); err != nil {
 		c.endReaderFence()
 		c.snapshotGate.Unlock()
 		return err

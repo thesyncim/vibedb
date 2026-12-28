@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -275,7 +275,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	if err := c.prepareIngestLocked(false); err != nil {
 		return IngestStats{}, err
 	}
-	ws := getIngestWorkspace()
+	ws := ingestWorkspacePool.Get()
 	ws.reset(src)
 	root := c.state.Load().root
 	if primarySlotGeometryMaintained(root) {
@@ -289,7 +289,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 	}
 	if c.primaryExactActive() {
 		if err := c.ensurePrimaryExactHydratedLocked(); err != nil {
-			ws.release()
+			ingestWorkspacePool.Put(ws)
 			return IngestStats{}, err
 		}
 	}
@@ -298,7 +298,7 @@ func (c *Table) IngestSorted(src IngestSource) (stats IngestStats, err error) {
 			ws.crew.finish()
 			ws.crew = nil
 		}
-		ws.release()
+		ingestWorkspacePool.Put(ws)
 		if c.primaryUnifiedBuilder != nil {
 			c.primaryUnifiedBuilder.SetBulkFSSTHints(false)
 			c.primaryUnifiedBuilder.SetBulkCanonical(false)
@@ -416,64 +416,43 @@ func (c *Table) ingestRestore(ws *ingestWorkspace) error {
 	return c.ingestAdvance(ws, false)
 }
 
-var ingestWorkspacePool sync.Pool
+var ingestWorkspacePool = memlife.NewPool(nil, (*ingestWorkspace).recycle)
 
 const (
 	ingestPoolMaxArenaBytes = 256 << 10
 	ingestPoolMaxSpans      = 1024
 )
 
-func getIngestWorkspace() *ingestWorkspace {
-	if p, ok := ingestWorkspacePool.Get().(*ingestWorkspace); ok {
-		return p
+func (ws *ingestWorkspace) recycle() bool {
+	if ws.ahead.oversized() || cap(ws.arena) > ingestPoolMaxArenaBytes || cap(ws.savedArena) > ingestPoolMaxArenaBytes ||
+		cap(ws.spans) > ingestPoolMaxSpans || cap(ws.savedSpans) > ingestPoolMaxSpans {
+		return false
 	}
-	return &ingestWorkspace{}
-}
-
-func (ws *ingestWorkspace) release() {
-	if ws == nil {
-		return
-	}
-	if cap(ws.arena) > ingestPoolMaxArenaBytes ||
-		cap(ws.savedArena) > ingestPoolMaxArenaBytes ||
-		ws.ahead.oversized() ||
-		cap(ws.spans) > ingestPoolMaxSpans ||
-		cap(ws.savedSpans) > ingestPoolMaxSpans {
-		// Drop oversized workspaces so GC reclaims peak ingest buffers when idle.
-		return
-	}
-	ws.src = nil
 	ws.ahead.reset()
-	ws.state = nil
-	ws.tx = nil
-	ws.nextFence = nil
-	ws.siblingFlr = nil
-	ws.headKey = nil
-	ws.headValue = nil
-	ws.bulkSegLens = nil
-	ws.bulkHeadLens = nil
-	ws.bulkHoleSrc = nil
-	clear(ws.records)
-	ws.records = ws.records[:0]
-	clear(ws.final)
-	ws.final = ws.final[:0]
-	clear(ws.sibling)
-	ws.sibling = ws.sibling[:0]
-	clear(ws.retired)
-	ws.retired = ws.retired[:0]
-	clear(ws.overflow)
-	ws.overflow = ws.overflow[:0]
-	clear(ws.typedWin)
-	ws.typedWin = ws.typedWin[:0]
-	ws.spans = ws.spans[:0]
-	ws.savedSpans = ws.savedSpans[:0]
-	ws.arena = ws.arena[:0]
-	ws.savedArena = ws.savedArena[:0]
-	ws.spanHead, ws.arenaHead, ws.holeHead = 0, 0, 0
-	ws.fences = ws.fences[:0]
-	ws.bulkHoleLens = ws.bulkHoleLens[:0]
-	ws.savedBulkHoleLens = ws.savedBulkHoleLens[:0]
-	ingestWorkspacePool.Put(ws)
+	// Ahead leaves borrow router fences even after a shorter final round.
+	ws.ahead.leaves = memlife.ResetSlice(ws.ahead.leaves[:cap(ws.ahead.leaves)], ingestPoolMaxSpans)
+	*ws = ingestWorkspace{
+		ahead:             ws.ahead,
+		records:           memlife.ResetSlice(ws.records[:cap(ws.records)], ingestPoolMaxSpans),
+		final:             memlife.ResetSlice(ws.final[:cap(ws.final)], ingestPoolMaxSpans),
+		sibling:           memlife.ResetSlice(ws.sibling[:cap(ws.sibling)], ingestPoolMaxSpans),
+		retired:           memlife.ReuseCap(ws.retired, ingestPoolMaxSpans),
+		overflow:          memlife.ReuseCap(ws.overflow, ingestPoolMaxSpans),
+		typedWin:          memlife.ResetSlice(ws.typedWin[:cap(ws.typedWin)], MaxTypedTupleColumns),
+		changes:           memlife.ResetSlice(ws.changes[:cap(ws.changes)], ingestPoolMaxSpans),
+		spans:             memlife.ReuseCap(ws.spans, ingestPoolMaxSpans),
+		savedSpans:        memlife.ReuseCap(ws.savedSpans, ingestPoolMaxSpans),
+		arena:             memlife.ReuseBytes(ws.arena, ingestPoolMaxArenaBytes),
+		savedArena:        memlife.ReuseBytes(ws.savedArena, ingestPoolMaxArenaBytes),
+		lastKey:           memlife.ReuseBytes(ws.lastKey, storeio.CommonPrimaryLeafMaxKeyBytes),
+		savedLastKey:      memlife.ReuseBytes(ws.savedLastKey, storeio.CommonPrimaryLeafMaxKeyBytes),
+		prevMax:           memlife.ReuseBytes(ws.prevMax, storeio.CommonPrimaryLeafMaxKeyBytes),
+		maxKey:            memlife.ReuseBytes(ws.maxKey, storeio.CommonPrimaryLeafMaxKeyBytes),
+		fences:            memlife.ReuseBytes(ws.fences, ingestPoolMaxArenaBytes),
+		bulkHoleLens:      memlife.ReuseCap(ws.bulkHoleLens, ingestPoolMaxArenaBytes/2),
+		savedBulkHoleLens: memlife.ReuseCap(ws.savedBulkHoleLens, ingestPoolMaxArenaBytes/2),
+	}
+	return true
 }
 
 func (ws *ingestWorkspace) reset(src IngestSource) {

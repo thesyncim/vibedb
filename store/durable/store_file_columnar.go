@@ -26,7 +26,7 @@ var errColumnarChunkTooLarge = errors.New("vibedb: columnar chunk too large for 
 
 var errColumnarDetected = errors.New("columnar detected")
 
-func (c *Table) columnarCatalogBounds(state *fileStoreState) storeio.GlobalTabletCatalogBounds {
+func (c *Table) primaryCatalogBounds(state *fileStoreState) storeio.GlobalTabletCatalogBounds {
 	return storeio.GlobalTabletCatalogBounds{
 		StoreID:                c.storeID,
 		SelectedRootGeneration: state.root.Generation,
@@ -194,7 +194,7 @@ func (s *Snapshot) ScanColumnarParallel(
 	}
 	c := s.collection
 	state := s.state
-	catBounds := c.columnarCatalogBounds(state)
+	catBounds := c.primaryCatalogBounds(state)
 	var (
 		residentRoutes []storeio.ResidentPrimaryRoute
 		catalogRoutes  []storeio.SegmentedTabletRouterRoute
@@ -384,7 +384,7 @@ func (c *Table) scanColumnarAtState(
 	if gen := state.root.Generation; gen != 0 && c.nonColumnarGen.Load() == gen {
 		return ErrColumnarLeafMismatch
 	}
-	catBounds := c.columnarCatalogBounds(state)
+	catBounds := c.primaryCatalogBounds(state)
 	sawColumnar := false
 	if router := c.primaryRouter.Load(); router != nil && router.Generation() == state.root.Generation && router.Len() > 0 {
 		n := router.Len()
@@ -529,7 +529,7 @@ func (c *Table) getColumnarAtState(
 		}
 	}
 	if !routed {
-		catBounds := c.columnarCatalogBounds(state)
+		catBounds := c.primaryCatalogBounds(state)
 		route, err := c.routeKeyInPrimaryRoot(state.root.PrimaryRoot, catBounds, key)
 		if err != nil {
 			return false, err
@@ -649,7 +649,7 @@ func (c *Table) containsAnyColumnarKeyAtState(
 	state *fileStoreState,
 	keys [][]byte,
 ) ([]byte, bool, error) {
-	catBounds := c.columnarCatalogBounds(state)
+	catBounds := c.primaryCatalogBounds(state)
 	router := c.primaryRouter.Load()
 	// Fast path: find min(keys) and compare against the table's rightmost
 	// leaf's maximum key. For append-only bulk loads this rejects all keys in

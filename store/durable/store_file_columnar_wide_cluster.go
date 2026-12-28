@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 func compareWideColRows(col *columnbatch.Column, a, b int) int {
@@ -54,34 +54,30 @@ type bytesRankScratch struct {
 	remap         []uint32
 }
 
-var bytesRankScratchPool = sync.Pool{
-	New: func() any {
-		return &bytesRankScratch{
-			dict:        bytemap.NewTable[uint32](64),
-			distinctOff: make([]uint32, 0, 65),
-		}
-	},
-}
+var bytesRankScratchPool = memlife.NewPool[bytesRankScratch](func() *bytesRankScratch {
+	return &bytesRankScratch{
+		dict:        bytemap.NewTable[uint32](64),
+		distinctOff: make([]uint32, 0, 65),
+	}
+}, (*bytesRankScratch).reset)
 
 func acquireBytesRankScratch() *bytesRankScratch {
-	s := bytesRankScratchPool.Get().(*bytesRankScratch)
-	s.dict.Reset()
-	s.distinctArena = s.distinctArena[:0]
-	s.distinctOff = append(s.distinctOff[:0], 0)
-	s.perm = s.perm[:0]
-	s.remap = s.remap[:0]
+	s := bytesRankScratchPool.Get()
+	s.distinctOff = append(s.distinctOff, 0)
 	return s
 }
 
-func (s *bytesRankScratch) release() {
-	if s == nil {
-		return
-	}
-	if s.dict.Len() > 16384 || cap(s.distinctArena) > 1<<20 {
-		return
+func (s *bytesRankScratch) reset() bool {
+	const maxRanks = 16384
+	if s.dict.Len() > maxRanks || s.dict.SlotCount() > 4*maxRanks || s.dict.ArenaBytes() > 1<<20 {
+		return false
 	}
 	s.dict.Reset()
-	bytesRankScratchPool.Put(s)
+	s.distinctArena = memlife.ReuseBytes(s.distinctArena, 1<<20)
+	s.distinctOff = memlife.ReuseCap(s.distinctOff, 2*maxRanks)
+	s.perm = memlife.ReuseCap(s.perm, 2*maxRanks)
+	s.remap = memlife.ReuseCap(s.remap, 2*maxRanks)
+	return true
 }
 
 // encodeBytesColRanks assigns dense lexicographic integer ranks (0 = NULL,
@@ -93,7 +89,7 @@ func encodeBytesColRanks(col *columnbatch.Column, rows, maxCard int) ([]uint32, 
 		return nil, 0, false
 	}
 	s := acquireBytesRankScratch()
-	defer s.release()
+	defer bytesRankScratchPool.Put(s)
 	rawIDs := make([]uint32, rows)
 	for r := 0; r < rows; r++ {
 		if col.IsNull(r) {

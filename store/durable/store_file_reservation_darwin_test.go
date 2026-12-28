@@ -63,7 +63,7 @@ func TestFileCloseAPFSReservation(t *testing.T) {
 
 	// Exercise exclusions against the same real surplus, without changing
 	// the options or ownership of the live table.
-	protected := &Table{file: f}
+	protected := &Table{tableResources: tableResources{file: f}}
 	protected.options.PageSize = c.options.PageSize
 	checkKept := func() {
 		t.Helper()
@@ -179,7 +179,7 @@ func BenchmarkFileCloseReservation(b *testing.B) {
 			if string(fs.Fstypename[:5]) != "apfs\x00" {
 				b.Skip("requires APFS")
 			}
-			c := &Table{file: f}
+			c := &Table{tableResources: tableResources{file: f}}
 			c.options.PageSize = 4096
 			if err := f.Truncate(4096); err != nil {
 				b.Fatal(err)

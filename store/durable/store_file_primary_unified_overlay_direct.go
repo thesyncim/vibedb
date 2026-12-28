@@ -281,7 +281,7 @@ func (o *primaryUnifiedOverlay) lookupScalarDeltaFastWithHead(
 		if sc == nil {
 			return PointFieldValue{}, false, false
 		}
-		sb := overlayPointScratchBuffer(sc)
+		sb := overlayPointBuffers.buffer(sc)
 		if cap(sb.buf) < totalCopy {
 			sb.buf = make([]byte, totalCopy)
 		} else {

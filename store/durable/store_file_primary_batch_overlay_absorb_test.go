@@ -83,7 +83,7 @@ func TestPrimaryBatchOverlayAbsorbKeepsOverlayRows(t *testing.T) {
 			}
 			put(seed[:rows/2], func(id int) []byte { return doc(id, 5, 0) })
 			put(seed[rows/2:], func(id int) []byte { return doc(id, 5, 0) })
-			if err := flushPhysicalForTest(collection); err != nil {
+			if err := collection.flushPhysicalForTest(); err != nil {
 				t.Fatal(err)
 			}
 			router := collection.primaryRouter.Load()

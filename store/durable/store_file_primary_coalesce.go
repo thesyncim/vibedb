@@ -4,8 +4,8 @@ import (
 	"errors"
 	"math"
 	"slices"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -58,19 +58,16 @@ type primaryCoalesceScratch struct {
 	retired     [2]storeio.PageRef
 }
 
-var primaryCoalesceScratchPool = sync.Pool{
-	New: func() any { return new(primaryCoalesceScratch) },
-}
+var primaryCoalesceScratchPool = memlife.NewPool[primaryCoalesceScratch](nil, (*primaryCoalesceScratch).reset)
 
-func (s *primaryCoalesceScratch) reset() {
-	s.leftArena = s.leftArena[:0]
-	clear(s.mergedRows)
-	s.mergedRows = s.mergedRows[:0]
-	clear(s.finalLeaves)
-	s.finalLeaves = s.finalLeaves[:0]
-	s.keyBuf = s.keyBuf[:0]
-	s.skipped = s.skipped[:0]
+func (s *primaryCoalesceScratch) reset() bool {
+	s.leftArena = memlife.ReuseBytes(s.leftArena, 2*storeio.CommonPrimaryLeafMaxExtentBytes)
+	s.mergedRows = memlife.ResetSlice(s.mergedRows[:cap(s.mergedRows)], 2*storeio.CompactPrimaryStripeMaxRows)
+	s.finalLeaves = memlife.ResetSlice(s.finalLeaves[:cap(s.finalLeaves)], storeio.TabletLocalIdentityLocalCount)
+	s.keyBuf = memlife.ReuseBytes(s.keyBuf, storeio.CommonPrimaryLeafMaxExtentBytes)
+	s.skipped = memlife.ReuseCap(s.skipped, primaryCoalesceMaxSweepLimit)
 	s.retired = [2]storeio.PageRef{}
+	return true
 }
 
 func coalescePairID(a, b storeio.BucketID) uint64 {
@@ -155,11 +152,8 @@ func (c *Table) coalesceUnderfilledLocked(maxPairs int, flushPending bool) (Prim
 
 	// Probe resident router first so clean tables return immediately with zero
 	// pending flush and zero extra fsyncs.
-	sc := primaryCoalesceScratchPool.Get().(*primaryCoalesceScratch)
-	defer func() {
-		sc.reset()
-		primaryCoalesceScratchPool.Put(sc)
-	}()
+	sc := primaryCoalesceScratchPool.Get()
+	defer primaryCoalesceScratchPool.Put(sc)
 
 	cand, found := c.findNextCoalesceCandidateLocked(0, allowMerge, sc)
 	if !found {

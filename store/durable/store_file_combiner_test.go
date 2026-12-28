@@ -19,6 +19,8 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 	combiner.running = true
 	combiner.mu.Unlock()
 
+	key := []byte("zero-copy-key-01")
+	val := []byte(`{"writer":1,"ok":true}`)
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -44,7 +46,7 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 			group := coll.takePrimaryMutationGroup()
 			for i, r := range group {
 				group[i] = nil
-				if !r.borrowed {
+				if len(r.key) != len(key) || len(r.value) != len(val) || &r.key[0] != &key[0] || &r.value[0] != &val[0] {
 					t.Errorf("expected borrowed request")
 				}
 				r.created = true
@@ -53,8 +55,6 @@ func TestCombinerAndJournalGroupSOTA(t *testing.T) {
 		}
 	}()
 
-	key := []byte("zero-copy-key-01")
-	val := []byte(`{"writer":1,"ok":true}`)
 	wantVal := bytes.Clone(val)
 	if _, _, err := coll.submitPrimaryMutation(primaryMutationPut, key, val); err != nil {
 		t.Fatal(err)

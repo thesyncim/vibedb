@@ -28,7 +28,7 @@ func writeAbandonFixture(t *testing.T, path string, fixture retireFixture) map[s
 		for i := range keys {
 			keys[i] = fixture.rows + grow*len(keys) + i
 		}
-		if err := rewriteRetireFixtureRows(collection, want, keys, 1); err != nil {
+		if err := collection.rewriteRetireFixtureRows(want, keys, 1); err != nil {
 			t.Fatal(err)
 		}
 		if err := collection.Flush(); err != nil {

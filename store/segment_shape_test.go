@@ -219,7 +219,7 @@ func checkShapeTapeTwin(t *testing.T, classic, taped *Segment, queries []string,
 					label, q, i, got[i].Bytes(), want[i].Bytes())
 			}
 		}
-		wi, wiOK := refInt64Cells(&classicCache, classic, q)
+		wi, wiOK := classicCache.refInt64Cells(classic, q)
 		gi, giOK := tapedCache.AppendFieldInt64(nil, nil, taped, q)
 		for i := range wi {
 			if gi[i] != wi[i] || giOK[i] != wiOK[i] {
@@ -279,7 +279,7 @@ func checkShapeTapeTwin(t *testing.T, classic, taped *Segment, queries []string,
 // refInt64Cells is refFieldInt64 through the classic segment's own fused driver,
 // so twin comparisons exercise both sets' drivers rather than one driver
 // against Doc.
-func refInt64Cells(cache *ShapeCache, s *Segment, name string) ([]int64, []bool) {
+func (cache *ShapeCache) refInt64Cells(s *Segment, name string) ([]int64, []bool) {
 	return cache.AppendFieldInt64(nil, nil, s, name)
 }
 
@@ -293,7 +293,7 @@ func TestSegmentShapeTapesTwinDifferential(t *testing.T) {
 		for _, hashKeys := range []bool{false, true} {
 			classic := shapeColumnSegment(t, docs, hashKeys)
 			taped := shapeTapeSegment(t, docs, hashKeys)
-			queries := shapeColumnQueries(classic)
+			queries := classic.shapeColumnQueries()
 			queries = append(queries, "absent", "")
 			checkShapeTapeTwin(t, classic, taped, queries,
 				fmt.Sprintf("%s hashKeys=%v", label, hashKeys))
@@ -313,7 +313,7 @@ func TestSegmentShapeTapesReferenceDifferential(t *testing.T) {
 		for _, hashKeys := range []bool{false, true} {
 			seg := shapeTapeSegment(t, docs, hashKeys)
 			var cache ShapeCache
-			for _, q := range shapeColumnQueries(seg) {
+			for _, q := range seg.shapeColumnQueries() {
 				checkAppendField(t, &cache, seg, q,
 					fmt.Sprintf("taped %s hashKeys=%v", label, hashKeys))
 				checkTypedField(t, &cache, seg, q,
@@ -662,7 +662,7 @@ func TestGCCorruptionShapeTapes(t *testing.T) {
 			for _, rv := range cache.AppendField(nil, seg, name) {
 				w.raws = append(w.raws, append([]byte(nil), rv.Bytes()...))
 			}
-			w.ints, w.intOK = refFieldInt64(seg, name)
+			w.ints, w.intOK = seg.refFieldInt64(name)
 			reference[name] = w
 		}
 		for i := 0; i < seg.Len(); i++ {

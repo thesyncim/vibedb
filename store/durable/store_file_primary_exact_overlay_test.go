@@ -322,7 +322,7 @@ func TestFilePrimaryIndexedOverlayFoldIdentity(t *testing.T) {
 
 	// Fold and pin the identity anchor: resident fold output must equal the
 	// from-scratch rebuild of the final graph, byte for byte.
-	if err := flushPhysicalForTest(coll); err != nil {
+	if err := coll.flushPhysicalForTest(); err != nil {
 		t.Fatal(err)
 	}
 	if !coll.primaryEpoch.overlayEmpty() {

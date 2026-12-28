@@ -2,11 +2,10 @@ package durable
 
 import "github.com/thesyncim/vibedb/internal/storeio"
 
-// InstallTableJournalFaultForSessionLifecycleTest wraps one exact live
+// InstallJournalFaultForSessionLifecycleTest wraps one exact live
 // target instead of relying on the global journal-open hook (which cannot
 // distinguish system, user, and capture files). It is test-archive-only.
-func InstallTableJournalFaultForSessionLifecycleTest(
-	collection *Table,
+func (collection *Table) InstallJournalFaultForSessionLifecycleTest(
 	plan storeio.JournalFaultPlan,
 ) *storeio.FaultJournal {
 	if collection == nil || collection.journal == nil {
@@ -17,12 +16,11 @@ func InstallTableJournalFaultForSessionLifecycleTest(
 	return fault
 }
 
-// InstallTxnMarkerFaultForSessionLifecycleTest wraps an already-minted marker
+// InstallMarkerFaultForSessionLifecycleTest wraps an already-minted marker
 // for the external replicated-state crash test. The symbol exists only in the
 // durable package's test archive; production callers and binaries cannot see
 // it.
-func InstallTxnMarkerFaultForSessionLifecycleTest(
-	log *TxnLog,
+func (log *TxnLog) InstallMarkerFaultForSessionLifecycleTest(
 	plan storeio.TxnMarkerFaultPlan,
 ) *storeio.FaultTxnMarker {
 	if log == nil || log.marker == nil {

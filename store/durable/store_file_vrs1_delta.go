@@ -285,7 +285,7 @@ func (b *vrs1DeltaBuilder) update(c *Table, idx *TableVRS1Index) (*VRS1DeltaOver
 
 // apply extends previous by the waiting changes up to generation.
 func (b *vrs1DeltaBuilder) apply(idx *TableVRS1Index, previous *VRS1DeltaOverlay, generation uint64) (*VRS1DeltaOverlay, bool) {
-	d := newVRS1DeltaOverlay(idx, previous)
+	d := idx.newDeltaOverlay(previous)
 	if b.rowOf == nil {
 		b.rowOf = make(map[int64]int32)
 	}
@@ -316,8 +316,8 @@ func (b *vrs1DeltaBuilder) apply(idx *TableVRS1Index, previous *VRS1DeltaOverlay
 	return d, true
 }
 
-// newVRS1DeltaOverlay returns a private overlay that starts as previous.
-func newVRS1DeltaOverlay(idx *TableVRS1Index, previous *VRS1DeltaOverlay) *VRS1DeltaOverlay {
+// newDeltaOverlay returns a private overlay that starts as previous.
+func (idx *TableVRS1Index) newDeltaOverlay(previous *VRS1DeltaOverlay) *VRS1DeltaOverlay {
 	if previous != nil {
 		d := *previous
 		d.Ints = slices.Clone(d.Ints)
@@ -609,7 +609,7 @@ func (c *Table) BuildVRS1(schema *TypedTupleSchema, pkCol int) (*TableVRS1Index,
 	if err != nil {
 		return nil, nil, err
 	}
-	idx, err := BuildTableVRS1FromSnapshot(snapshot, schema, pkCol)
+	idx, err := snapshot.BuildVRS1(schema, pkCol)
 	_ = snapshot.Close()
 	if err != nil {
 		return nil, nil, err

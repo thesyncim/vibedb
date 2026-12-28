@@ -431,7 +431,7 @@ func batchContentOracle(n int) []map[string]string {
 	return contents
 }
 
-func applyCrashBatch(coll *Table, i int) error {
+func (coll *Table) applyCrashBatch(i int) error {
 	return coll.Update(func(b *WriteBatch) error {
 		if err := b.Put([]byte(batchCrashKey(i, 0)), journalValue(2*i)); err != nil {
 			return err
@@ -472,7 +472,7 @@ func TestFilePrimaryBatchCommitCrashMatrix(t *testing.T) {
 				fj := get()
 				fj.Program(storeio.JournalFaultPlan{Phase: ph.phase, AppendIndex: idx})
 				for i := 0; i < n; i++ {
-					err := applyCrashBatch(coll, i)
+					err := coll.applyCrashBatch(i)
 					if fj.Faulted() {
 						break
 					}
@@ -537,7 +537,7 @@ func TestFilePrimaryBatchSyncedUnpublishedRecovers(t *testing.T) {
 	defer func() { recoveryJournalPostSyncHook = prevHook }()
 
 	for i := 0; i < n; i++ {
-		if err := applyCrashBatch(coll, i); err != nil {
+		if err := coll.applyCrashBatch(i); err != nil {
 			t.Fatalf("batch %d: %v", i, err)
 		}
 	}

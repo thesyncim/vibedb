@@ -16,7 +16,7 @@ import (
 
 // stopTinSaver drains the saver and refuses later offers, so a test that
 // replaces bases by hand sees no sidecar install of its own.
-func stopTinSaver(c *Table) {
+func (c *Table) stopTinSaver() {
 	s := &c.tinSaver
 	s.mu.Lock()
 	s.closed = true
@@ -34,7 +34,7 @@ func stopTinSaver(c *Table) {
 }
 
 // tinOpenBases returns c's open base files.
-func tinOpenBases(c *Table) map[*tinBaseFile]struct{} {
+func (c *Table) tinOpenBases() map[*tinBaseFile]struct{} {
 	c.tinBases.mu.Lock()
 	defer c.tinBases.mu.Unlock()
 	open := make(map[*tinBaseFile]struct{}, len(c.tinBases.open))
@@ -49,7 +49,7 @@ func tinOpenBases(c *Table) map[*tinBaseFile]struct{} {
 // in seen has its handle closed and its bytes gone from the registry.
 func assertTinBasesOpen(t *testing.T, c *Table, label string, seen []*tinBaseFile, want map[*tinBaseFile]bool) {
 	t.Helper()
-	open := tinOpenBases(c)
+	open := c.tinOpenBases()
 	var wantBytes int64
 	for b := range want {
 		if _, ok := open[b]; !ok {
@@ -71,7 +71,7 @@ func assertTinBasesOpen(t *testing.T, c *Table, label string, seen []*tinBaseFil
 			t.Fatalf("%s: a released base's handle is still open (Stat: %v)", label, err)
 		}
 	}
-	if n, bytes, _, forced := tinBaseFileStats(c); n != len(want) || bytes != wantBytes || forced != 0 {
+	if n, bytes, _, forced := c.tinBaseFileStats(); n != len(want) || bytes != wantBytes || forced != 0 {
 		t.Fatalf("%s: registry open=%d bytes=%d forced=%d, want %d/%d/0", label, n, bytes, forced, len(want), wantBytes)
 	}
 }
@@ -86,7 +86,7 @@ func TestTinReplacedBaseClosesAtLastRelease(t *testing.T) {
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	setTinCompactRows(t, math.MaxInt/8)
 	_, c := openReopenedLayeredFixture(t, t.TempDir(), 1200)
-	stopTinSaver(c)
+	c.stopTinSaver()
 
 	const replacements = 6
 	var (
@@ -160,13 +160,13 @@ func TestTinReplacedBaseClosesAtLastRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range snaps {
-		_, beforeBytes, beforeCloses, _ := tinBaseFileStats(c)
+		_, beforeBytes, beforeCloses, _ := c.tinBaseFileStats()
 		if err := snaps[i].Close(); err != nil {
 			t.Fatal(err)
 		}
 		snaps[i] = nil
 		assertTinBasesOpen(t, c, fmt.Sprintf("snapshot %d closed", i), seen, want())
-		_, afterBytes, afterCloses, _ := tinBaseFileStats(c)
+		_, afterBytes, afterCloses, _ := c.tinBaseFileStats()
 		if afterCloses != beforeCloses+1 || afterBytes != beforeBytes-held[i].size {
 			t.Fatalf("snapshot %d: closes %d -> %d, bytes %d -> %d, want one file of %d bytes released",
 				i, beforeCloses, afterCloses, beforeBytes, afterBytes, held[i].size)
@@ -195,7 +195,7 @@ func TestTinReplacedBaseClosesAtLastRelease(t *testing.T) {
 	if _, err := first.TinBuildForPath("/body"); !errors.Is(err, ErrClosed) {
 		t.Fatalf("TinBuildForPath on a closed snapshot: %v, want ErrClosed", err)
 	}
-	if open, bytes, _, forced := tinBaseFileStats(c); open != 0 || bytes != 0 || forced != 0 {
+	if open, bytes, _, forced := c.tinBaseFileStats(); open != 0 || bytes != 0 || forced != 0 {
 		t.Fatalf("after every holder released: open=%d bytes=%d forced=%d", open, bytes, forced)
 	}
 }
@@ -392,14 +392,14 @@ func TestTinConcurrentSearchCompactionAndSnapshotClose(t *testing.T) {
 	for err := range errs {
 		t.Fatal(err)
 	}
-	waitTinCompactorIdle(c)
+	c.waitTinCompactorIdle()
 	if runs, _, _ := c.tinCompactStats(); runs == 0 {
 		t.Fatal("setup: no compaction ran")
 	}
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if open, bytes, closes, forced := tinBaseFileStats(c); open != 0 || bytes != 0 || forced != 0 || closes == 0 {
+	if open, bytes, closes, forced := c.tinBaseFileStats(); open != 0 || bytes != 0 || forced != 0 || closes == 0 {
 		t.Fatalf("after Close: open=%d bytes=%d closes=%d forced=%d", open, bytes, closes, forced)
 	}
 }

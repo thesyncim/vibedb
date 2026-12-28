@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -398,19 +398,11 @@ type compactPrimaryScanBundle struct {
 	fast    storeio.CompactPrimaryScanFast
 }
 
-var compactPrimaryScanDecoderPool = sync.Pool{
-	New: func() any { return new(compactPrimaryScanBundle) },
-}
-
-func acquireCompactPrimaryScanBundle() *compactPrimaryScanBundle {
-	return compactPrimaryScanDecoderPool.Get().(*compactPrimaryScanBundle)
-}
-
-func (b *compactPrimaryScanBundle) release() {
+var compactPrimaryScanDecoderPool = memlife.NewPool[compactPrimaryScanBundle](nil, func(b *compactPrimaryScanBundle) bool {
 	b.fast.ClearBorrowed()
 	b.decoder.ClearBorrowed()
-	compactPrimaryScanDecoderPool.Put(b)
-}
+	return true
+})
 
 // rangeRawCurrentAt visits the captured cut in key order. A non-empty seek
 // starts at the first key at or above it; every overlay record from there on is
@@ -437,8 +429,8 @@ func (c *Table) rangeRawCurrentAt(
 	}
 	bounds := c.primaryLeafBounds(state)
 	var cursor storeio.PrimaryGraphCursor
-	bundle := acquireCompactPrimaryScanBundle()
-	defer bundle.release()
+	bundle := compactPrimaryScanDecoderPool.Get()
+	defer compactPrimaryScanDecoderPool.Put(bundle)
 	decoder := &bundle.decoder
 	fast := &bundle.fast
 	var err error

@@ -159,7 +159,7 @@ func TestFilePrimaryChurnQualification(t *testing.T) {
 		sinceSample += ops
 
 		if sinceCheckpoint >= cfg.checkpointEvery {
-			if err := flushPhysicalForTest(collection); err != nil {
+			if err := collection.flushPhysicalForTest(); err != nil {
 				t.Fatalf("checkpoint at mutation %d: %v", applied, err)
 			}
 			sinceCheckpoint = 0
@@ -173,7 +173,7 @@ func TestFilePrimaryChurnQualification(t *testing.T) {
 	// A final sample captures the fully-churned steady state even if the budget
 	// did not land on a sample boundary.
 	if sinceSample != 0 {
-		if err := flushPhysicalForTest(collection); err != nil {
+		if err := collection.flushPhysicalForTest(); err != nil {
 			t.Fatal(err)
 		}
 		sample()
@@ -193,7 +193,7 @@ func TestFilePrimaryChurnQualification(t *testing.T) {
 			sinceCP++
 			sinceS++
 			if sinceCP >= cfg.checkpointEvery {
-				if err := flushPhysicalForTest(collection); err != nil {
+				if err := collection.flushPhysicalForTest(); err != nil {
 					t.Fatalf("%s checkpoint at mutation %d: %v", name, applied, err)
 				}
 				sinceCP = 0
@@ -203,7 +203,7 @@ func TestFilePrimaryChurnQualification(t *testing.T) {
 				sinceS = 0
 			}
 		}
-		if err := flushPhysicalForTest(collection); err != nil {
+		if err := collection.flushPhysicalForTest(); err != nil {
 			t.Fatal(err)
 		}
 		sample()
@@ -712,10 +712,10 @@ func primaryChurnCollectSample(
 	// Sample the durable, checkpointed graph: buffered mutations place leaves at
 	// memory-only virtual offsets beyond FileEnd, so physical locality is only
 	// meaningful after a checkpoint pins real file offsets.
-	if err := flushPhysicalForTest(collection); err != nil {
+	if err := collection.flushPhysicalForTest(); err != nil {
 		tb.Fatal(err)
 	}
-	leaves, nonLeafStructural, err := primaryChurnWalkGraph(collection)
+	leaves, nonLeafStructural, err := collection.walkChurnGraph()
 	if err != nil {
 		tb.Fatalf("graph walk at mutation %d: %v", mutations, err)
 	}
@@ -788,16 +788,14 @@ func primaryChurnCollectSample(
 	}
 }
 
-// primaryChurnWalkGraph walks the rooted ordered primary graph in bytewise
+// walkChurnGraph walks the rooted ordered primary graph in bytewise
 // lexical leaf order, mirroring the scan cursor's tablet/anchor/row descent. It
 // returns the leaf facts in adjacency order plus the summed structural framing
 // of every non-leaf page (catalog nodes, tablet roots, anchor pages, and one
 // locator per tablet). Leaf structural bytes are excluded here and computed by
 // the caller from CommonPrimaryLeafStructuralBytes, which omits live key/value
 // bytes and physical slack.
-func primaryChurnWalkGraph(
-	collection *Table,
-) (leaves []primaryChurnLeafFacts, nonLeafStructural int, err error) {
+func (collection *Table) walkChurnGraph() (leaves []primaryChurnLeafFacts, nonLeafStructural int, err error) {
 	state := collection.state.Load()
 	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
 		return nil, 0, fmt.Errorf("primary churn walk: no primary root")

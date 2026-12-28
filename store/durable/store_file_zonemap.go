@@ -274,8 +274,7 @@ func (c *zoneColState) commit(table *storeio.LeafZoneTable, col, leaf int) {
 // navigation fences and row counts. Any unparseable, escaped, mismatched, or
 // container value marks that column unprunable for that leaf so queries never
 // suffer false negatives.
-func BuildLeafZoneIndex(
-	s *Snapshot,
+func (s *Snapshot) BuildLeafZoneIndex(
 	cols []storeio.LeafZoneColSpec,
 	scratch *ColumnBlockScratch,
 ) (*LeafZoneIndex, error) {

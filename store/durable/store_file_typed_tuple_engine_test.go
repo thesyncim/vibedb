@@ -256,11 +256,11 @@ func TestPureVRT1TablePutPatchExactIndexReplayAndVRS1(t *testing.T) {
 		_ = tbl.Close()
 		t.Fatal(err)
 	}
-	vrs, err := BuildTableVRS1FromSnapshot(snap, schema, 0)
+	vrs, err := snap.BuildVRS1(schema, 0)
 	_ = snap.Close()
 	if err != nil {
 		_ = tbl.Close()
-		t.Fatalf("BuildTableVRS1FromSnapshot on pure VRT1: %v", err)
+		t.Fatalf("BuildVRS1 on pure VRT1: %v", err)
 	}
 	if vrs.Len() != rows {
 		_ = tbl.Close()
@@ -303,7 +303,7 @@ func TestPureVRT1TablePutPatchExactIndexReplayAndVRS1(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer snap2.Close()
-	vrs2, err := BuildTableVRS1FromSnapshot(snap2, schema, 0)
+	vrs2, err := snap2.BuildVRS1(schema, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

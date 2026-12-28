@@ -41,7 +41,7 @@ func prepareConditionalUnpublished(
 	defer coll.writer.Unlock()
 	batch := coll.fileWriteBatch()
 	defer coll.releaseFileWriteBatch(batch)
-	if err := phaseWorkload(batch); err != nil {
+	if err := batch.phaseWorkload(); err != nil {
 		t.Fatal(err)
 	}
 	staged, err := coll.stagePrimaryBatchConditionalLocked(batch)

@@ -57,8 +57,8 @@ func (s *Snapshot) RangeDataSkippingRawBuffer(
 		decoder    *storeio.CompactPrimaryScanDecoder
 	)
 	if !filter.alwaysFalse {
-		scanBundle = acquireCompactPrimaryScanBundle()
-		defer scanBundle.release()
+		scanBundle = compactPrimaryScanDecoderPool.Get()
+		defer compactPrimaryScanDecoderPool.Put(scanBundle)
 		decoder = &scanBundle.decoder
 	}
 	for {

@@ -116,15 +116,19 @@ func TestFreeFoldPlannerCoversMutationAndSelfRetirementClosure(t *testing.T) {
 	}
 	segments := hardLimit / 2
 	collection := &Table{
-		freeFoldLimit:    hardLimit,
-		freeImagePerPage: perPage,
-		freeIndexPerPage: storeio.FreeIndexRecordCapacity(4096),
-		freeSegments:     make([]storeio.FreeSegment, segments),
-		freeDirty:        make([]bool, segments),
-		freeReadBack:     make([]bool, segments),
-		freeResident:     make([]bool, segments),
-		freeFoldRanges:   make([][2]int, 0, hardLimit),
-		freeFoldOrder:    make([]freeFoldSlot, 0, hardLimit),
+		tableFreeLimits: tableFreeLimits{
+			freeFoldLimit:    hardLimit,
+			freeImagePerPage: perPage,
+			freeIndexPerPage: storeio.FreeIndexRecordCapacity(4096),
+		},
+		tableFreeSegments: tableFreeSegments{
+			freeSegments:   make([]storeio.FreeSegment, segments),
+			freeDirty:      make([]bool, segments),
+			freeReadBack:   make([]bool, segments),
+			freeResident:   make([]bool, segments),
+			freeFoldRanges: make([][2]int, 0, hardLimit),
+			freeFoldOrder:  make([]freeFoldSlot, 0, hardLimit),
+		},
 	}
 	live := make([]storeio.FreeExtent, 0, segments*(perPage+1))
 	for segment := range segments {
@@ -199,18 +203,26 @@ func TestPointFreeFoldSkewRepacksWholeImageBeforeRefusing(t *testing.T) {
 	}
 
 	collection := &Table{
-		reclaimer:        reclaimer,
-		freeFoldLimit:    hardLimit,
-		freeImagePerPage: perPage,
-		freeIndexPerPage: indexPerPage,
-		freeSegments:     make([]storeio.FreeSegment, hardLimit),
-		freeDirty:        make([]bool, hardLimit),
-		freeResident:     make([]bool, hardLimit),
-		freeReadBack:     make([]bool, hardLimit),
-		freeRetired:      make([]bool, hardLimit),
-		freeFoldRanges:   make([][2]int, 0, hardLimit),
-		freeFoldOrder:    make([]freeFoldSlot, 0, hardLimit),
-		retireScratch:    make([]storeio.FreeExtent, 0, 2*hardLimit),
+		tableResources: tableResources{
+			reclaimer: reclaimer,
+		},
+		tableFreeLimits: tableFreeLimits{
+			freeFoldLimit:    hardLimit,
+			freeImagePerPage: perPage,
+			freeIndexPerPage: indexPerPage,
+		},
+		tableFreeSegments: tableFreeSegments{
+			freeSegments:   make([]storeio.FreeSegment, hardLimit),
+			freeDirty:      make([]bool, hardLimit),
+			freeResident:   make([]bool, hardLimit),
+			freeReadBack:   make([]bool, hardLimit),
+			freeRetired:    make([]bool, hardLimit),
+			freeFoldRanges: make([][2]int, 0, hardLimit),
+			freeFoldOrder:  make([]freeFoldSlot, 0, hardLimit),
+		},
+		tableRetirement: tableRetirement{
+			retireScratch: make([]storeio.FreeExtent, 0, 2*hardLimit),
+		},
 	}
 	reusable := make([]storeio.FreeExtent, 0, dirtySegment*perPage+hardLimit-dirtySegment)
 	fenced := make([]storeio.FreeExtent, 0, dirtySegment)
@@ -328,18 +340,26 @@ func TestPointFreeFoldFailedRepackKeepsConservativeDirtyState(t *testing.T) {
 		t.Fatal(err)
 	}
 	collection := &Table{
-		reclaimer:        reclaimer,
-		freeFoldLimit:    storeio.FreeLogMaxFoldSegments,
-		freeImagePerPage: perPage,
-		freeIndexPerPage: storeio.FreeIndexRecordCapacity(pageSize),
-		freeSegments:     make([]storeio.FreeSegment, segments),
-		freeDirty:        make([]bool, segments),
-		freeResident:     make([]bool, segments),
-		freeReadBack:     make([]bool, segments),
-		freeRetired:      make([]bool, segments),
-		freeFoldRanges:   make([][2]int, 0, storeio.FreeLogMaxFoldSegments),
-		freeFoldOrder:    make([]freeFoldSlot, 0, storeio.FreeLogMaxFoldSegments),
-		retireScratch:    make([]storeio.FreeExtent, 0, 64),
+		tableResources: tableResources{
+			reclaimer: reclaimer,
+		},
+		tableFreeLimits: tableFreeLimits{
+			freeFoldLimit:    storeio.FreeLogMaxFoldSegments,
+			freeImagePerPage: perPage,
+			freeIndexPerPage: storeio.FreeIndexRecordCapacity(pageSize),
+		},
+		tableFreeSegments: tableFreeSegments{
+			freeSegments:   make([]storeio.FreeSegment, segments),
+			freeDirty:      make([]bool, segments),
+			freeResident:   make([]bool, segments),
+			freeReadBack:   make([]bool, segments),
+			freeRetired:    make([]bool, segments),
+			freeFoldRanges: make([][2]int, 0, storeio.FreeLogMaxFoldSegments),
+			freeFoldOrder:  make([]freeFoldSlot, 0, storeio.FreeLogMaxFoldSegments),
+		},
+		tableRetirement: tableRetirement{
+			retireScratch: make([]storeio.FreeExtent, 0, 64),
+		},
 	}
 	for segment := range segments {
 		first := uint64(segment+1) << 24

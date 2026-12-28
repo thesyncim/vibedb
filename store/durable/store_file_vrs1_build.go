@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -21,10 +21,6 @@ const (
 
 type vrs1TextSpan struct {
 	col, row, off, n uint32
-}
-
-type vrs1ByteBuf struct {
-	b []byte
 }
 
 type vrs1BuildScratch struct {
@@ -45,88 +41,38 @@ type vrs1BuildScratch struct {
 }
 
 var (
-	vrs1BuildScratchPool sync.Pool
-	vrs1PKNullBufPool    sync.Pool
+	vrs1BuildScratchPool = memlife.NewPool(nil, (*vrs1BuildScratch).reset)
+	vrs1PKNullBufPool    = memlife.NewBytePool(0, (vrs1PoolMaxRows+7)/8)
 )
 
-func getVRS1PKNullBuf(n int) *vrs1ByteBuf {
-	if p, ok := vrs1PKNullBufPool.Get().(*vrs1ByteBuf); ok {
-		if cap(p.b) < n {
-			p.b = make([]byte, n)
-		} else {
-			p.b = p.b[:n]
-			clear(p.b)
-		}
-		return p
-	}
-	return &vrs1ByteBuf{b: make([]byte, n)}
-}
-
-func (p *vrs1ByteBuf) release() {
-	if p == nil || cap(p.b) > (vrs1PoolMaxRows+7)/8 {
-		return
-	}
-	vrs1PKNullBufPool.Put(p)
-}
-
-func getVRS1BuildScratch() *vrs1BuildScratch {
-	if p, ok := vrs1BuildScratchPool.Get().(*vrs1BuildScratch); ok {
-		return p
-	}
-	return &vrs1BuildScratch{}
-}
-
-func (sc *vrs1BuildScratch) release() {
-	if sc == nil {
-		return
-	}
-	if cap(sc.textArena) > vrs1PoolMaxTextArena ||
-		cap(sc.textSpans) > vrs1PoolMaxTextSpans ||
-		cap(sc.unescBuf) > vrs1PoolMaxTextArena {
-		// Drop oversized build scratch (including embedded stripeScratch) so
-		// GC reclaims peak build buffers immediately after a large snapshot build.
-		return
+func (sc *vrs1BuildScratch) reset() bool {
+	if sc.nullStride > (vrs1PoolMaxRows+7)/8 || cap(sc.textArena) > vrs1PoolMaxTextArena ||
+		cap(sc.textSpans) > vrs1PoolMaxTextSpans || cap(sc.unescBuf) > vrs1PoolMaxTextArena {
+		return false
 	}
 	for i := range sc.texts {
-		if cap(sc.texts[i]) > vrs1PoolMaxRows {
-			return
-		}
-		clear(sc.texts[i])
-		sc.texts[i] = sc.texts[i][:0]
+		sc.texts[i] = memlife.ResetSlice(sc.texts[i][:cap(sc.texts[i])], vrs1PoolMaxRows)
 	}
 	for i := range sc.ints {
-		if cap(sc.ints[i]) > vrs1PoolMaxRows {
-			return
-		}
-		sc.ints[i] = sc.ints[i][:0]
+		sc.ints[i] = memlife.ReuseCap(sc.ints[i], vrs1PoolMaxRows)
 	}
 	for i := range sc.floats {
-		if cap(sc.floats[i]) > vrs1PoolMaxRows {
-			return
-		}
-		sc.floats[i] = sc.floats[i][:0]
+		sc.floats[i] = memlife.ReuseCap(sc.floats[i], vrs1PoolMaxRows)
 	}
 	for i := range sc.bools {
-		if cap(sc.bools[i]) > vrs1PoolMaxRows {
-			return
-		}
-		sc.bools[i] = sc.bools[i][:0]
+		sc.bools[i] = memlife.ReuseCap(sc.bools[i], vrs1PoolMaxRows)
 	}
-	if sc.nullStride > (vrs1PoolMaxRows+7)/8 {
-		return
-	}
-	sc.nullArena = sc.nullArena[:0]
-	sc.nullStride = 0
-	sc.ncols = 0
-	clear(sc.hasNull)
-	sc.hasNull = sc.hasNull[:0]
-	clear(sc.inputs)
-	sc.inputs = sc.inputs[:0]
-	sc.textArena = sc.textArena[:0]
-	sc.textSpans = sc.textSpans[:0]
-	sc.unescBuf = sc.unescBuf[:0]
-	sc.colIdx = sc.colIdx[:0]
-	vrs1BuildScratchPool.Put(sc)
+	sc.nullArena = memlife.ReuseBytes(sc.nullArena, MaxTypedTupleColumns*((vrs1PoolMaxRows+7)/8))
+	sc.nullStride, sc.ncols = 0, 0
+	sc.hasNull = memlife.ResetSlice(sc.hasNull, MaxTypedTupleColumns)
+	sc.inputs = memlife.ResetSlice(sc.inputs[:cap(sc.inputs)], MaxTypedTupleColumns)
+	sc.textArena = memlife.ReuseBytes(sc.textArena, vrs1PoolMaxTextArena)
+	sc.textSpans = memlife.ReuseCap(sc.textSpans, vrs1PoolMaxTextSpans)
+	sc.unescBuf = memlife.ReuseBytes(sc.unescBuf, vrs1PoolMaxTextArena)
+	sc.colIdx = memlife.ReuseCap(sc.colIdx, MaxTypedTupleColumns)
+	// The stripe encoder keeps views into the input columns.
+	sc.stripeScratch = storeio.VRT1StripeScratch{}
+	return true
 }
 
 func (sc *vrs1BuildScratch) prepare(ncols int) {
@@ -217,8 +163,11 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 	if pkCol >= 0 && pkCol < len(schema.cols) {
 		k := schema.cols[pkCol].kind
 		if (k == TypedColInt64 || k == TypedColTimestamp) && rowCount > 0 {
-			nullBuf := getVRS1PKNullBuf((rowCount + 7) / 8)
-			vals, nulls, pErr := stripe.ProjectInt64ColumnInto(make([]int64, rowCount), nullBuf.b, pkCol)
+			n := (rowCount + 7) / 8
+			nullBuf := vrs1PKNullBufPool.Get(n)
+			*nullBuf = (*nullBuf)[:n]
+			clear(*nullBuf)
+			vals, nulls, pErr := stripe.ProjectInt64ColumnInto(make([]int64, rowCount), *nullBuf, pkCol)
 			if pErr == nil && len(vals) == rowCount {
 				ok := true
 				for r := range rowCount {
@@ -243,7 +192,7 @@ func finalizeTableVRS1Index(id SnapshotIdentity, schema *TypedTupleSchema, pkCol
 					}
 				}
 			}
-			nullBuf.release()
+			vrs1PKNullBufPool.Put(nullBuf)
 		} else if (k == TypedColInt64 || k == TypedColTimestamp) && rowCount == 0 {
 			effectivePK = pkCol
 		}
@@ -282,11 +231,10 @@ func BuildTableVRS1FromTuples(
 	return finalizeTableVRS1Index(id, schema, pkCol, raw)
 }
 
-// BuildTableVRS1FromSnapshot builds a snapshot-pinned TableVRS1Index from s.
+// BuildVRS1 builds a snapshot-pinned TableVRS1Index from s.
 // Columnar VCSB tables transpose straight from columnbatch.Batch with zero JSON;
 // VCS1 document tables parse top-level fields with stack-backed vibejson index.
-func BuildTableVRS1FromSnapshot(
-	s *Snapshot,
+func (s *Snapshot) BuildVRS1(
 	schema *TypedTupleSchema,
 	pkCol int,
 ) (*TableVRS1Index, error) {
@@ -301,8 +249,8 @@ func BuildTableVRS1FromSnapshot(
 		estRows = 0
 	}
 	ncols := len(schema.cols)
-	sc := getVRS1BuildScratch()
-	defer sc.release()
+	sc := vrs1BuildScratchPool.Get()
+	defer vrs1BuildScratchPool.Put(sc)
 	sc.prepare(ncols)
 	estNullBytes := (estRows + 7) / 8
 	if estNullBytes > 0 {

@@ -224,7 +224,7 @@ func TestKeyInternerDecodedSpellings(t *testing.T) {
 // through the public iterators, decode every key with the same helper the
 // eager tree uses, and intern it with a fresh hash. Objects yield each key
 // before its value's subtree, so the emission order is exactly tape order.
-func refAppendKeyIDs(in *KeyInterner, dst []uint32, v vibejson.Node) []uint32 {
+func (in *KeyInterner) refAppendKeyIDs(dst []uint32, v vibejson.Node) []uint32 {
 	switch v.Kind() {
 	case document.Object:
 		iter, _ := v.ObjectIter()
@@ -234,7 +234,7 @@ func refAppendKeyIDs(in *KeyInterner, dst []uint32, v vibejson.Node) []uint32 {
 				return dst
 			}
 			dst = append(dst, in.InternString(nodeKeyString(key)))
-			dst = refAppendKeyIDs(in, dst, value)
+			dst = in.refAppendKeyIDs(dst, value)
 		}
 	case document.Array:
 		iter, _ := v.ArrayIter()
@@ -243,7 +243,7 @@ func refAppendKeyIDs(in *KeyInterner, dst []uint32, v vibejson.Node) []uint32 {
 			if !ok {
 				return dst
 			}
-			dst = refAppendKeyIDs(in, dst, element)
+			dst = in.refAppendKeyIDs(dst, element)
 		}
 	default:
 		return dst
@@ -297,7 +297,7 @@ func TestKeyInternerAppendKeyIDsDifferential(t *testing.T) {
 				t.Fatalf("%s: build declined %.60q", route.name, doc)
 			}
 			got = in.AppendKeyIDs(got, tape)
-			want = refAppendKeyIDs(&ref, want, tape.Root())
+			want = ref.refAppendKeyIDs(want, tape.Root())
 			if len(got) != len(want) {
 				t.Fatalf("%s %.60q: %d ids, reference %d", route.name, doc, len(got), len(want))
 			}

@@ -135,10 +135,7 @@ func (s *PAXSnapshot) hasKind(col int, kind paxblock.ColKind) bool {
 }
 
 func (s *PAXSnapshot) borrowScratch() *paxblock.QueryScratch {
-	if v := s.scratchP.Get(); v != nil {
-		return v.(*paxblock.QueryScratch)
-	}
-	return new(paxblock.QueryScratch)
+	return s.scratchP.Get()
 }
 
 func (s *PAXSnapshot) returnScratch(q *paxblock.QueryScratch) {

@@ -22,8 +22,8 @@ func newCanonicalBatch(t testing.TB, opaque bool) (*Table, *WriteBatch) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Table{options: normalized}
-	return c, newOwnedWriteBatch(c, options.MaxBatchDocuments)
+	c := &Table{tableResources: tableResources{options: normalized}}
+	return c, c.newOwnedWriteBatch(options.MaxBatchDocuments)
 }
 
 func canonicalBatchOracle(t testing.TB, raw []byte) []byte {

@@ -33,7 +33,7 @@ type exactMixedPackProjection struct {
 // exactMixedPackOrder interleaves leaves by ordinal across physical indexes.
 // This is the deterministic Stage 0 policy being sized: nearby frames contain
 // overlapping tuple fields without changing the canonical leaf images.
-func exactMixedPackOrder(collection *Table) []struct {
+func (collection *Table) exactMixedPackOrder() []struct {
 	index int
 	leaf  *primaryExactLeaf
 } {
@@ -58,7 +58,7 @@ func exactMixedPackOrder(collection *Table) []struct {
 	return ordered
 }
 
-func exactLocalPackOrder(collection *Table) []struct {
+func (collection *Table) exactLocalPackOrder() []struct {
 	index int
 	leaf  *primaryExactLeaf
 } {
@@ -85,9 +85,9 @@ func exactMixedPackProject(tb testing.TB, collection *Table, mixIndexes bool) ex
 	if err := collection.ensurePrimaryExactHydrated(); err != nil {
 		tb.Fatalf("hydrate mixed-pack projection: %v", err)
 	}
-	ordered := exactLocalPackOrder(collection)
+	ordered := collection.exactLocalPackOrder()
 	if mixIndexes {
-		ordered = exactMixedPackOrder(collection)
+		ordered = collection.exactMixedPackOrder()
 	}
 	var projection exactMixedPackProjection
 	compressor := new(lz4.Compressor)

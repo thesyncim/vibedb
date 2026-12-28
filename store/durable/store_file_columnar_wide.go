@@ -225,7 +225,7 @@ func (c *Table) writeWideBatch(
 	state := c.state.Load()
 	blockBase := uint64(1)
 	if appendExisting && len(clusterByCols) > 0 && state.root.PrimaryRoot != (storeio.PageRef{}) {
-		catBounds := c.columnarCatalogBounds(state)
+		catBounds := c.primaryCatalogBounds(state)
 		var lastKeyBuf []byte
 		if err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
 			lease, err := c.cache.Acquire(route.Ref)
@@ -332,7 +332,7 @@ func (c *Table) SealWideColumnar(clusterByCols []int, skipTextCols []int) (WideS
 	}
 
 	// Count input leaves and stream all existing rows (supports both legacy v1 and wide VCSB).
-	catBounds := c.columnarCatalogBounds(state)
+	catBounds := c.primaryCatalogBounds(state)
 	err := c.walkPrimaryCatalogLeaves(state.root.PrimaryRoot, catBounds, func(route storeio.SegmentedTabletRouterRoute) error {
 		inputLeaves++
 		lease, err := c.cache.Acquire(route.Ref)
@@ -420,7 +420,7 @@ func (c *Table) ExpireWideColumnarBefore(
 		action expireAction
 		rows   uint64
 	}
-	catBounds := c.columnarCatalogBounds(state)
+	catBounds := c.primaryCatalogBounds(state)
 	var plans []leafPlan
 	var needsMutation bool
 	var preKeptRows uint64

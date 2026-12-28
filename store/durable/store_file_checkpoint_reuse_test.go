@@ -73,7 +73,7 @@ func TestCheckpointReuseNeverOverwritesPublishedRoots(t *testing.T) {
 }
 
 func TestCheckpointReuseFreeEditBoundary(t *testing.T) {
-	c := Table{freeSetLimit: 65536, reusable: make([]storeio.FreeExtent, 64)}
+	c := Table{tableFreeLimits: tableFreeLimits{freeSetLimit: 65536}, tableRetirement: tableRetirement{reusable: make([]storeio.FreeExtent, 64)}}
 	check := func(last uint32) {
 		t.Helper()
 		edits := []storeio.ReuseEdit{
