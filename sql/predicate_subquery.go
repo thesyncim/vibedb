@@ -139,7 +139,7 @@ func (p *Parser) parseSubqueryScopedInternal(
 	}
 	sub.ParamBase = p.params
 	p.params += sub.Params
-	shiftSelectPositions(sub, start)
+	sub.shiftPositions(start)
 	p.advance() // consume the caller's ')'
 	return sub, nil
 }
@@ -198,8 +198,7 @@ func (p *Parser) validateScalarSubqueryColumns(sub *SelectStmt, openPos int) err
 		return p.errAt(openPos, "subquery must return only one column")
 	}
 	col := &sub.Columns[0]
-	if col.Agg == AggNone && col.Scalar == nil && col.Window == nil &&
-		col.Path != nil && len(col.Path.Segments) == 0 {
+	if col.Scalar == nil && col.Window == nil && col.isStar() {
 		return p.errAt(openPos, "subquery must return only one column")
 	}
 	return nil
@@ -223,7 +222,7 @@ func (p *Parser) resolveDeferredSelectSubqueries() error {
 			if err := ds.child.validate(); err != nil {
 				return p.rebaseSubqueryError(err, ds.start)
 			}
-			shiftSelectPositions(ds.sub, ds.start)
+			ds.sub.shiftPositions(ds.start)
 			ds.sub.Correlation = p.finishCorrelationCapture(capture, false, false)
 		} else {
 			// A set operation, like a nested subquery, resolves while it is
@@ -243,7 +242,7 @@ func (p *Parser) resolveDeferredSelectSubqueries() error {
 				return p.errfAt(ds.start, "set subquery placeholder count changed on resolution")
 			}
 			ds.sub.ParamBase = paramBase
-			shiftSelectPositions(ds.sub, ds.start)
+			ds.sub.shiftPositions(ds.start)
 			ds.sub.Correlation = p.finishCorrelationCapture(capture, false, false)
 		}
 		if ds.exists {
@@ -337,13 +336,18 @@ func (p *Parser) rebaseSubqueryError(err error, start int) error {
 	return err
 }
 
-func shiftSelectPositions(s *SelectStmt, delta int) {
-	if s.Correlation != nil {
-		s.Correlation.Pos += delta
-		for i := range s.Correlation.Bindings {
-			s.Correlation.Bindings[i].Pos += delta
-		}
+func (c *CorrelationSpec) shiftPositions(delta int) {
+	if c == nil {
+		return
 	}
+	c.Pos += delta
+	for i := range c.Bindings {
+		c.Bindings[i].Pos += delta
+	}
+}
+
+func (s *SelectStmt) shiftPositions(delta int) {
+	s.Correlation.shiftPositions(delta)
 	if s.With != nil {
 		s.With.Pos += delta
 		for i := range s.With.CTEs {
@@ -354,29 +358,24 @@ func shiftSelectPositions(s *SelectStmt, delta int) {
 			if s.With.CTEs[i].HintPos >= 0 {
 				s.With.CTEs[i].HintPos += delta
 			}
-			shiftSelectPositions(s.With.CTEs[i].Query, delta)
+			s.With.CTEs[i].Query.shiftPositions(delta)
 		}
 	}
 	for i := range s.Windows {
 		s.Windows[i].Pos += delta
-		shiftWindowSpecPositions(&s.Windows[i].Spec, delta)
+		s.Windows[i].Spec.shiftPositions(delta)
 	}
 	for i := range s.Columns {
 		s.Columns[i].Pos += delta
-		shiftPathPosition(s.Columns[i].Path, delta)
-		shiftWindowPositions(s.Columns[i].Window, delta)
-		shiftScalarPositions(s.Columns[i].Scalar, delta)
+		s.Columns[i].Path.shiftPosition(delta)
+		s.Columns[i].Window.shiftPositions(delta)
+		s.Columns[i].Scalar.shiftPositions(delta)
 	}
 	for i := range s.From {
 		s.From[i].Pos += delta
-		if s.From[i].Lateral != nil {
-			s.From[i].Lateral.Pos += delta
-			for binding := range s.From[i].Lateral.Bindings {
-				s.From[i].Lateral.Bindings[binding].Pos += delta
-			}
-		}
+		s.From[i].Lateral.shiftPositions(delta)
 		if s.From[i].Kind == RelationDerived && s.From[i].Query != nil {
-			shiftSelectPositions(s.From[i].Query, delta)
+			s.From[i].Query.shiftPositions(delta)
 		}
 		if s.From[i].UnresolvedCTE.Kind != CTEReferenceNone {
 			s.From[i].UnresolvedCTE.DefinitionPos += delta
@@ -387,24 +386,24 @@ func shiftSelectPositions(s *SelectStmt, delta int) {
 				s.From[i].On.Keys[k].Pos += delta
 			}
 			if s.From[i].On.Expr != nil {
-				shiftExprPositions(s.From[i].On.Expr, delta)
+				s.From[i].On.Expr.shiftPositions(delta)
 			} else {
 				for k := range s.From[i].On.Keys {
-					shiftPathPosition(s.From[i].On.Keys[k].Left, delta)
-					shiftPathPosition(s.From[i].On.Keys[k].Right, delta)
+					s.From[i].On.Keys[k].Left.shiftPosition(delta)
+					s.From[i].On.Keys[k].Right.shiftPosition(delta)
 				}
 			}
 		}
 	}
-	shiftExprPositions(s.Where, delta)
+	s.Where.shiftPositions(delta)
 	for _, path := range s.GroupBy {
-		shiftPathPosition(path, delta)
+		path.shiftPosition(delta)
 	}
-	shiftExprPositions(s.Having, delta)
+	s.Having.shiftPositions(delta)
 	for i := range s.OrderBy {
 		s.OrderBy[i].Pos += delta
-		shiftPathPosition(s.OrderBy[i].Path, delta)
-		shiftScalarPositions(s.OrderBy[i].Scalar, delta)
+		s.OrderBy[i].Path.shiftPosition(delta)
+		s.OrderBy[i].Scalar.shiftPositions(delta)
 	}
 	if s.Limit != nil {
 		s.Limit.Pos += delta
@@ -412,20 +411,16 @@ func shiftSelectPositions(s *SelectStmt, delta int) {
 	if s.Offset != nil {
 		s.Offset.Pos += delta
 	}
-	var mirroredFirst *SelectStmt
-	if s.Set != nil {
-		mirroredFirst = s.Set.First
-	}
-	shiftSetExpressionPositions(s.Set, delta, mirroredFirst)
+	s.Set.shiftPositions(delta)
 }
 
-func shiftWindowPositions(w *WindowExpr, delta int) {
+func (w *WindowExpr) shiftPositions(delta int) {
 	if w == nil {
 		return
 	}
 	w.Pos += delta
-	shiftPathPosition(w.Argument, delta)
-	shiftScalarPositions(w.ArgumentScalar, delta)
+	w.Argument.shiftPosition(delta)
+	w.ArgumentScalar.shiftPositions(delta)
 	if w.HasOffset {
 		w.Offset.Pos += delta
 	}
@@ -438,10 +433,10 @@ func shiftWindowPositions(w *WindowExpr, delta int) {
 	if w.HasDefault {
 		w.Default.Pos += delta
 	}
-	shiftWindowSpecPositions(&w.Spec, delta)
+	w.Spec.shiftPositions(delta)
 }
 
-func shiftWindowSpecPositions(spec *WindowSpec, delta int) {
+func (spec *WindowSpec) shiftPositions(delta int) {
 	if spec == nil {
 		return
 	}
@@ -457,17 +452,17 @@ func shiftWindowSpecPositions(spec *WindowSpec, delta int) {
 	}
 	if !spec.PartitionInherited {
 		for _, path := range spec.PartitionBy {
-			shiftPathPosition(path, delta)
+			path.shiftPosition(delta)
 		}
 		for _, sc := range spec.PartitionScalars {
-			shiftScalarPositions(sc, delta)
+			sc.shiftPositions(delta)
 		}
 	}
 	if !spec.OrderInherited {
 		for i := range spec.OrderBy {
 			spec.OrderBy[i].Pos += delta
-			shiftPathPosition(spec.OrderBy[i].Path, delta)
-			shiftScalarPositions(spec.OrderBy[i].Scalar, delta)
+			spec.OrderBy[i].Path.shiftPosition(delta)
+			spec.OrderBy[i].Scalar.shiftPositions(delta)
 		}
 	}
 	if spec.Frame.Explicit {
@@ -475,42 +470,41 @@ func shiftWindowSpecPositions(spec *WindowSpec, delta int) {
 		if spec.Frame.ExclusionExplicit {
 			spec.Frame.ExclusionPos += delta
 		}
-		spec.Frame.Start.Pos += delta
-		if spec.Frame.Start.Kind == WindowPreceding ||
-			spec.Frame.Start.Kind == WindowFollowing {
-			spec.Frame.Start.Offset.Pos += delta
-		}
-		spec.Frame.End.Pos += delta
-		if spec.Frame.End.Kind == WindowPreceding ||
-			spec.Frame.End.Kind == WindowFollowing {
-			spec.Frame.End.Offset.Pos += delta
-		}
+		spec.Frame.Start.shiftPositions(delta)
+		spec.Frame.End.shiftPositions(delta)
 	}
 }
 
-func shiftPathPosition(path *PathExpr, delta int) {
-	if path != nil {
-		path.Pos += delta
+func (b *WindowFrameBound) shiftPositions(delta int) {
+	b.Pos += delta
+	if b.Kind == WindowPreceding || b.Kind == WindowFollowing {
+		b.Offset.Pos += delta
 	}
 }
 
-func shiftExprPositions(e *Expr, delta int) {
+func (p *PathExpr) shiftPosition(delta int) {
+	if p != nil {
+		p.Pos += delta
+	}
+}
+
+func (e *Expr) shiftPositions(delta int) {
 	if e == nil {
 		return
 	}
 	e.Pos += delta
-	shiftPathPosition(e.Path, delta)
-	shiftPathPosition(e.RightPath, delta)
-	shiftScalarPositions(e.ScalarLeft, delta)
-	shiftScalarPositions(e.ScalarRight, delta)
+	e.Path.shiftPosition(delta)
+	e.RightPath.shiftPosition(delta)
+	e.ScalarLeft.shiftPositions(delta)
+	e.ScalarRight.shiftPositions(delta)
 	e.Value.Pos += delta
 	for i := range e.List {
 		e.List[i].Pos += delta
 	}
 	for _, kid := range e.Kids {
-		shiftExprPositions(kid, delta)
+		kid.shiftPositions(delta)
 	}
 	if e.Subquery != nil {
-		shiftSelectPositions(e.Subquery, delta)
+		e.Subquery.shiftPositions(delta)
 	}
 }

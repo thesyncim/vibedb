@@ -214,13 +214,13 @@ func TestSealedRequestCapabilityIgnoresCallerExecutionMode(t *testing.T) {
 		{ShardRequest{SQL: "DELETE FROM docs", Repartition: RepartitionRequest{Operation: exchange.ID{1}}}, serviceauthz.CapabilityDataRead | serviceauthz.CapabilityDataWrite},
 	}
 	for _, check := range checks {
-		got, ok := sealedRequestCapability(&check.request)
+		got, ok := check.request.sealedCapability()
 		if !ok || got != check.want {
 			t.Fatalf("request=%+v capability=%x present=%t want=%x", check.request, got, ok, check.want)
 		}
 	}
 	if allocations := alloctest.PerRun(1000, func() {
-		got, ok := sealedRequestCapability(&checks[1].request)
+		got, ok := checks[1].request.sealedCapability()
 		if !ok || got != serviceauthz.CapabilityDataWrite {
 			panic("classification changed")
 		}

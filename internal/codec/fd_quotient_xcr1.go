@@ -3,10 +3,8 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -34,9 +32,7 @@ const (
 	XCR1Magic   = "XCR1"
 	XCR1Version = uint8(1)
 
-	xcrHeaderLen  = 20
-	xcrTrailerLen = 4
-	xcrMinFrame   = xcrHeaderLen + xcrTrailerLen
+	xcrHeaderLen = 20
 
 	xcrNoParent     uint16 = 0xFFFF
 	xcrMaxDictCard         = 4096
@@ -90,8 +86,6 @@ var (
 	ErrXCR1Corrupt = errors.New("codec: corrupt XCR1 frame")
 	// ErrXCR1Input indicates invalid encoder input dimensions or column specs.
 	ErrXCR1Input = errors.New("codec: invalid XCR1 input")
-
-	xcrCRCTable = crc32c.Table
 )
 
 // XCR1Column describes one column in an XCR1 batch.
@@ -231,7 +225,7 @@ func unpackU32Width(dst []uint32, src []byte, n, wb int, maxVal uint32) ([]uint3
 	if uint64(n)*uint64(wb) != uint64(len(src)) {
 		return dst, ErrXCR1Corrupt
 	}
-	out := growUint32(dst, n)
+	out := resizeScratch(dst, n)
 	switch wb {
 	case 1:
 		for i := range n {
@@ -276,17 +270,7 @@ func zigzagDecode64(u uint64) int64 {
 // ParseXCR1Header validates magic, version, flags, exact frame length, dual
 // Castagnoli CRC32C checksums, and populates metas with column offsets.
 func ParseXCR1Header(frame []byte, metasDst []XCR1ColumnMeta) (rows, ncols int, metas []XCR1ColumnMeta, err error) {
-	if len(frame) < xcrMinFrame {
-		return 0, 0, metasDst, ErrXCR1Corrupt
-	}
-	if frame[0] != XCR1Magic[0] || frame[1] != XCR1Magic[1] || frame[2] != XCR1Magic[2] || frame[3] != XCR1Magic[3] {
-		return 0, 0, metasDst, ErrXCR1Corrupt
-	}
-	if frame[4] != XCR1Version || frame[5] != 0 {
-		return 0, 0, metasDst, ErrXCR1Corrupt
-	}
-	wantHdrCRC := binary.LittleEndian.Uint32(frame[16:20])
-	if crc32.Checksum(frame[0:16], xcrCRCTable) != wantHdrCRC {
+	if !validFrameHeader(frame, XCR1Magic, XCR1Version, xcrHeaderLen) || frame[5] != 0 {
 		return 0, 0, metasDst, ErrXCR1Corrupt
 	}
 	rowsU := binary.LittleEndian.Uint32(frame[6:10])
@@ -295,15 +279,11 @@ func ParseXCR1Header(frame []byte, metasDst []XCR1ColumnMeta) (rows, ncols int, 
 	if ncolsU == 0 || int(ncolsU) > xcrMaxCols {
 		return 0, 0, metasDst, ErrXCR1Corrupt
 	}
-	expectedTotal := uint64(xcrHeaderLen) + uint64(bodyLen) + uint64(xcrTrailerLen)
-	if uint64(len(frame)) != expectedTotal {
+	body, ok := checkedFrameBody(frame, xcrHeaderLen, bodyLen)
+	if !ok {
 		return 0, 0, metasDst, ErrXCR1Corrupt
 	}
-	bodyEnd := xcrHeaderLen + int(bodyLen)
-	wantBodyCRC := binary.LittleEndian.Uint32(frame[bodyEnd:])
-	if crc32.Checksum(frame[xcrHeaderLen:bodyEnd], xcrCRCTable) != wantBodyCRC {
-		return 0, 0, metasDst, ErrXCR1Corrupt
-	}
+	bodyEnd := xcrHeaderLen + len(body)
 
 	rows = int(rowsU)
 	ncols = int(ncolsU)

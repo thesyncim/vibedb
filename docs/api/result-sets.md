@@ -2,11 +2,7 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
-Run [the report procedure](../reference/procedures.md#returning-multiple-result-sets)
-inside an explicit transaction. Read the initial output row, then call
-`NextResultSet` for each exported cursor. An empty set still returns
-`true`. Advancing invalidates the previous set's borrowed rows and schema.
-Read the column names again because each result can have a different shape.
+Stored procedures that export refcursors return multiple result sets from a single `CALL` statement inside an explicit transaction. After consuming the procedure's initial output row, call `NextResultSet` to advance to each exported cursor in declaration order. An empty exported cursor still produces a `true` return value from `NextResultSet`. Advancing invalidates the previous result set's borrowed rows and column metadata, so callers should copy any values they retain and re-read column names for each set.
 
 ```go
 func readReport(ctx context.Context, db vibedb.DB, visit func(int, *vibedb.Cursor) error) error {
@@ -40,8 +36,7 @@ func readReport(ctx context.Context, db vibedb.DB, visit func(int, *vibedb.Curso
 }
 ```
 
-Call it with a `visit` that prints the set number and every cell as
-JSON, against the two invoices from the procedure page.
+The following call invokes `readReport` against the two-row fixture from [the report procedure reference](../reference/procedures.md#returning-multiple-result-sets), printing the set index followed by each cell formatted as JSON:
 
 ```go
 err := readReport(ctx, db, func(set int, rows *vibedb.Cursor) error {
@@ -62,20 +57,8 @@ set 2: 5
 set 2: 8
 ```
 
-Set 0 is the procedure's output row with the two cursor names. Sets 1
-and 2 are the exported cursors in declaration order.
+Set 0 contains the procedure's output row with the two exported cursor names, while sets 1 and 2 contain the rows of those cursors in declaration order.
 
-A procedure finishes building its cursor snapshot at `OPEN`. Eligible
-[local cursor queries](../reference/procedures.md#cursors-records-and-output-parameters)
-read their sources in pages. When both peers support it, the native TCP
-server includes up to 8 KiB of complete, consecutive result sets in the
-`CALL` reply. `NextResultSet` reads these locally. The next request tells
-the server how many sets the client advanced through. Closing early leaves
-the rest at their original positions. Starting with the first set that
-doesn't fit, each subsequent set uses a separate `FETCH`. Spilled results
-and explicit result quotas also use `FETCH`.
+A procedure fixes each cursor's snapshot at `OPEN`, and eligible [local cursor queries](../reference/procedures.md#cursors-records-and-output-parameters) read their underlying sources in pages. When both peers support inline batching, the native TCP server appends up to 8 KiB of complete, consecutive result sets directly to the `CALL` reply. `NextResultSet` consumes those buffered sets locally, and the client reports how many sets it advanced through on its next request; closing the cursor early leaves the remaining server-side cursors at their original positions. Starting with the first set that does not fit inline, each subsequent set is retrieved with a separate `FETCH`. Spilled results and queries configured with explicit result quotas also use `FETCH`.
 
-The Go SQL adapter provides `sql.Rows.NextResultSet()` and reports errors through
-`rows.Err()`. Closing the result early leaves unfetched cursors available
-until the transaction ends. For incremental reads within a single large
-set, close the initial result and use `FETCH FORWARD 100 FROM invoice_ids`.
+Through `database/sql`, the adapter implements `sql.Rows.NextResultSet()` and surfaces advancement failures via `rows.Err()`. Closing the result early leaves unfetched cursors available until the enclosing transaction ends. To read a single large cursor incrementally, close the initial result and issue statements such as `FETCH FORWARD 100 FROM invoice_ids`.

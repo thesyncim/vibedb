@@ -52,7 +52,7 @@ func (s *session) executeCopyToStdoutDirect(cmd *copyCommand) (bool, error) {
 		if isBinary {
 			wireFormat = byte(formatBinary)
 		}
-		s.w.copyOutResponse(wireFormat, numCols)
+		s.w.copyResponse(msgCopyOutResponse, wireFormat, numCols)
 		return s.w.flush()
 	}
 	flushFrame := func(frame []byte) error {

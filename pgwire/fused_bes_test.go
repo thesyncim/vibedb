@@ -15,7 +15,7 @@ import (
 )
 
 // fuse runs the Bind of the given body with the Execute and Sync after it.
-func fuse(s *session, body []byte) (bool, error) {
+func (s *session) fuse(body []byte) (bool, error) {
 	if handled, err := s.tryFusedBindExecuteSyncRaw(body); handled {
 		return true, err
 	}
@@ -23,27 +23,7 @@ func fuse(s *session, body []byte) (bool, error) {
 }
 
 func buildFusedBES(stmtName string, paramFormats []int16, params [][]byte, resultFormats []int16) []byte {
-	var body []byte
-	body = append(body, 0) // unnamed portal
-	body = append(body, stmtName...)
-	body = append(body, 0)
-	body = binary.BigEndian.AppendUint16(body, uint16(len(paramFormats)))
-	for _, pf := range paramFormats {
-		body = binary.BigEndian.AppendUint16(body, uint16(pf))
-	}
-	body = binary.BigEndian.AppendUint16(body, uint16(len(params)))
-	for _, p := range params {
-		if p == nil {
-			body = binary.BigEndian.AppendUint32(body, 0xffffffff)
-		} else {
-			body = binary.BigEndian.AppendUint32(body, uint32(len(p)))
-			body = append(body, p...)
-		}
-	}
-	body = binary.BigEndian.AppendUint16(body, uint16(len(resultFormats)))
-	for _, rf := range resultFormats {
-		body = binary.BigEndian.AppendUint16(body, uint16(rf))
-	}
+	body := bindMsg("", stmtName, paramFormats, params, resultFormats)
 	var out []byte
 	out = appendPGMsg(out, msgBind, body)
 	out = append(out, fusedExecuteSyncBytes[:]...)
@@ -588,7 +568,7 @@ func BenchmarkFusedBESvsUnfused(b *testing.B) {
 			if err != nil {
 				b.Fatal(err)
 			}
-			if h, herr := fuse(s, body); !h || herr != nil {
+			if h, herr := s.fuse(body); !h || herr != nil {
 				b.Fatalf("%s NOT fused! handled=%v err=%v", sh.name, h, herr)
 			}
 			s.r.discardPending()
@@ -698,11 +678,11 @@ func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h, herr := fuse(s, body); !h || herr != nil {
+	if h, herr := s.fuse(body); !h || herr != nil {
 		t.Fatalf("DML hit: handled=%v err=%v", h, herr)
 	}
 	s.r.discardPending()
-	wantHit := append(append([]byte{}, fusedBindCompleteBytes[:]...), fusedUpdate1Bytes[:]...)
+	wantHit := append(append([]byte{}, pipelineBindComplete[:]...), fusedUpdate1Bytes[:]...)
 	wantHit = append(wantHit, msgReadyForQuery, 0, 0, 0, 5, 'I')
 	if !bytes.Equal(sink.Bytes(), wantHit) {
 		t.Fatalf("hit wire mismatch:\ngot:  %x\nwant: %x", sink.Bytes(), wantHit)
@@ -716,11 +696,11 @@ func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h, herr := fuse(s, body); !h || herr != nil {
+	if h, herr := s.fuse(body); !h || herr != nil {
 		t.Fatalf("tryFusedBindExecuteSync DML miss: handled=%v err=%v", h, herr)
 	}
 	s.r.discardPending()
-	wantMiss := append(append([]byte{}, fusedBindCompleteBytes[:]...), fusedUpdate0Bytes[:]...)
+	wantMiss := append(append([]byte{}, pipelineBindComplete[:]...), fusedUpdate0Bytes[:]...)
 	wantMiss = append(wantMiss, msgReadyForQuery, 0, 0, 0, 5, 'I')
 	if !bytes.Equal(sink.Bytes(), wantMiss) {
 		t.Fatalf("miss wire mismatch:\ngot:  %x\nwant: %x", sink.Bytes(), wantMiss)
@@ -735,7 +715,7 @@ func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
 		if nerr != nil || tag != msgBind {
 			t.Fatalf("nextMessage = (%q, %v)", string(tag), nerr)
 		}
-		h, herr := fuse(s, body)
+		h, herr := s.fuse(body)
 		s.r.discardPending()
 		if !h || herr != nil {
 			t.Fatalf("raw fused DML: handled=%v err=%v", h, herr)

@@ -16,12 +16,12 @@ import (
 func TestReplicatedCommitTimestampRidesOnlyCommitOperations(t *testing.T) {
 	commit := hlc.Timestamp{WallTime: 1_900_000_000_000_000_000, Logical: 7}
 	for _, control := range []ReplicatedCommand{
-		fencedReplicatedTestCommand(ReplicatedCommand{Role: ReplicatedRoleCoordinator,
+		(ReplicatedCommand{Role: ReplicatedRoleCoordinator,
 			Operation: ReplicatedCommitCoordinator, ID: ID{0xc1}, ExpectedRevision: 3,
-			PayloadKind: ReplicatedPayloadNone, CommitTimestamp: commit}),
-		fencedReplicatedTestCommand(ReplicatedCommand{Role: ReplicatedRoleTarget,
+			PayloadKind: ReplicatedPayloadNone, CommitTimestamp: commit}).withTestFence(),
+		(ReplicatedCommand{Role: ReplicatedRoleTarget,
 			Operation: ReplicatedApplyReleaseTarget, ID: ID{0xc1}, ExpectedRevision: 2,
-			PayloadKind: ReplicatedPayloadNone, CommitTimestamp: commit}),
+			PayloadKind: ReplicatedPayloadNone, CommitTimestamp: commit}).withTestFence(),
 	} {
 		raw, err := AppendReplicatedCommand(nil, control)
 		if err != nil {
@@ -55,9 +55,9 @@ func TestReplicatedCommitTimestampRidesOnlyCommitOperations(t *testing.T) {
 			t.Fatal("nonzero bytes after the commit timestamp accepted")
 		}
 	}
-	abort := fencedReplicatedTestCommand(ReplicatedCommand{Role: ReplicatedRoleCoordinator,
+	abort := (ReplicatedCommand{Role: ReplicatedRoleCoordinator,
 		Operation: ReplicatedAbortCoordinator, ID: ID{0xc1}, ExpectedRevision: 3,
-		PayloadKind: ReplicatedPayloadNone, CommitTimestamp: commit})
+		PayloadKind: ReplicatedPayloadNone, CommitTimestamp: commit}).withTestFence()
 	if _, err := AppendReplicatedCommand(nil, abort); !errors.Is(err, ErrCorrupt) {
 		t.Fatalf("abort carrying a commit timestamp: %v", err)
 	}

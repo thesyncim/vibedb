@@ -9,6 +9,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/rowlock"
 )
 
 // AcquireRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
@@ -25,12 +26,9 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 	if len(req.Keys) == 0 {
 		return RowLockResult{OwnerActive: true}, nil
 	}
-	leaseTTL := req.LeaseTTL
-	if leaseTTL <= 0 {
-		leaseTTL = DefaultRowLockLeaseTTL
-	}
+	leaseTTL := rowlock.LeaseTTL(req.LeaseTTL)
 	g := s.getOrCreateGroup(groupID)
-	lt := s.getOrCreateLockTable(g)
+	lt := g.getOrCreateLockTable()
 
 	uniqueKeys := req.Keys
 	var shardMask uint16
@@ -51,7 +49,7 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 		OwnerActive:  true,
 		Term:         1,
 		KeyCount:     len(req.Keys),
-		AcquiredMask: make([]byte, (len(req.Keys)+7)/8),
+		AcquiredMask: make([]byte, rowlock.BitmapBytes(len(req.Keys))),
 	}
 	if req.WaitMode == RowLockWaitSkipLocked {
 		lt.lockShards(shardMask)
@@ -79,7 +77,7 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 		if len(uniqueKeys) > 1 {
 			for i, k := range req.Keys {
 				if acquired.Has(k) {
-					result.AcquiredMask[i>>3] |= 1 << (uint(i) & 7)
+					rowlock.SetAcquired(result.AcquiredMask, i)
 					result.AcquiredCount++
 				}
 			}
@@ -137,7 +135,7 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 
 func (r *RowLockResult) markAllAcquired() {
 	for i := range r.KeyCount {
-		r.AcquiredMask[i>>3] |= 1 << (uint(i) & 7)
+		rowlock.SetAcquired(r.AcquiredMask, i)
 	}
 	r.AcquiredCount = r.KeyCount
 }
@@ -153,7 +151,7 @@ func (s *MemoryParticipantStore) gateMemoryRowLocks(ctx context.Context, groupID
 	if g == nil {
 		return nil
 	}
-	lt := s.getLockTable(g)
+	lt := g.locks.Load()
 	if lt == nil || lt.active.Load() == 0 {
 		return nil
 	}

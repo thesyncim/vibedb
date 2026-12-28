@@ -78,7 +78,7 @@ func (p *Parser) numberContinues() bool {
 
 // orderConstant returns the spelling of an ORDER BY term that is a constant.
 // Only an integer can be valid; text is empty for the other types.
-func orderConstant(e *ScalarExpr) (text string, constant bool) {
+func (e *ScalarExpr) orderConstant() (text string, constant bool) {
 	sign := ""
 	if e.Kind == ScalarUnary && e.Op == ScalarNegative && e.Left != nil &&
 		e.Left.Kind == ScalarLiteral && e.Left.Value.Kind == OperandNumber {

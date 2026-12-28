@@ -64,7 +64,7 @@ func TestSQLSetValuesTableRootsSimpleExtendedAndPositionedRecovery(t *testing.T)
 
 	extended := `(VALUES ($1) ORDER BY column1) UNION ALL ` +
 		`SELECT n FROM set_a ORDER BY column1`
-	msgs = extendedSQL(c, extended,
+	msgs = c.extendedSQL(extended,
 		[][]byte{[]byte("0")},
 	)
 	fields := expectError(t, msgs, sqlstateDatatypeMismatch)
@@ -118,7 +118,7 @@ func TestSQLSetValuesIntermediateBudgetNoPartialAndRecovery(t *testing.T) {
 	c.startup(map[string]string{"user": "tester"})
 	for _, msgs := range [][]backendMessage{
 		c.query(`VALUES (1), (2) UNION ALL VALUES (3)`),
-		extendedSQL(c, `VALUES ($1), (2) UNION ALL VALUES (3)`, [][]byte{[]byte("1")}),
+		c.extendedSQL(`VALUES ($1), (2) UNION ALL VALUES (3)`, [][]byte{[]byte("1")}),
 	} {
 		expectError(t, msgs, sqlstateProgramLimitExceeded)
 		if has(msgs, msgDataRow) {
@@ -150,7 +150,7 @@ func TestSQLSetSimpleExtendedAndDuplicateRowDescription(t *testing.T) {
 		t.Fatalf("simple set rows = %q tags=%s", rows, tags(msgs))
 	}
 
-	msgs = extendedSQL(c, `
+	msgs = c.extendedSQL(`
 		SELECT id AS item FROM set_a WHERE n >= $1
 		UNION DISTINCT SELECT id FROM set_b WHERE n <= $2
 		ORDER BY item DESC LIMIT $3`,
@@ -199,7 +199,7 @@ func TestSQLSetIntermediateBudgetNoPartialRowsAndRecovery(t *testing.T) {
 	statement := `SELECT id FROM users UNION ALL SELECT id FROM users`
 	for _, msgs := range [][]backendMessage{
 		c.query(statement),
-		extendedSQL(c, statement, nil),
+		c.extendedSQL(statement, nil),
 	} {
 		expectError(t, msgs, sqlstateProgramLimitExceeded)
 		if has(msgs, msgDataRow) {

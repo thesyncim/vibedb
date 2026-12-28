@@ -852,26 +852,18 @@ func unmarshalRetainedEntriesMode(
 		if decodeErr != nil {
 			return nil, decodeErr
 		}
-		slab := &slabs[position]
-		slab.entryType = entryType
-		slab.term = term
-		slab.index = index
-		slab.entry.Type = &slab.entryType
-		slab.entry.Term = &slab.term
-		slab.entry.Index = &slab.index
+		entry := slabs[position].bind(term, index, entryType)
 		if detach {
 			if len(payload) > 0 {
 				if arenaOff+len(payload) > len(payloadArena) {
 					return nil, fmt.Errorf("%w: retained data length", ErrCorrupt)
 				}
-				n := copy(payloadArena[arenaOff:arenaOff+len(payload)], payload)
-				slab.entry.Data = payloadArena[arenaOff : arenaOff+n : arenaOff+n]
-				arenaOff += n
+				entry.Data = copyEntryPayload(payloadArena, &arenaOff, payload)
 			}
 		} else {
-			slab.entry.Data = payload
+			entry.Data = payload
 		}
-		entries[position] = &slab.entry
+		entries[position] = entry
 		dataBytes += uint64(len(payload))
 	}
 	if err := reader.done(); err != nil {

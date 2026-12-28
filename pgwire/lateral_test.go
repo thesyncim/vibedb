@@ -28,7 +28,7 @@ func TestPGWireCorrelatedLateralExecutesAndRemainingRefusalIsPositioned(t *testi
 	}
 	for _, msgs := range [][]backendMessage{
 		c.query(correlatedLateralWireSQL),
-		extendedSQL(c, correlatedLateralWireSQL, nil),
+		c.extendedSQL(correlatedLateralWireSQL, nil),
 	} {
 		rows := rowsOf(t, msgs)
 		if len(rows) != 1 || len(rows[0]) != 2 ||

@@ -177,8 +177,8 @@ func (p *printer) left(e *ScalarExpr) {
 
 func (p *printer) scalarComparison(e *Expr) {
 	lowered := *e
-	if !lowerConstantPathComparison(&lowered) {
-		lowerTextPathEquality(&lowered)
+	if !lowered.lowerConstantPathComparison() {
+		lowered.lowerTextPathEquality()
 	}
 	p.left(e.ScalarLeft)
 	p.comparison(e.Op)
@@ -219,7 +219,7 @@ func (p *printer) quantified(e *Expr) {
 // that the parser lowers to one.
 func (p *printer) truth(e *Expr) {
 	value := e.ScalarLeft
-	if tested, truth, ok := booleanTest(value); ok {
+	if tested, truth, ok := value.booleanTest(); ok {
 		p.left(tested)
 		p.word("IS")
 		p.not(e)
@@ -254,9 +254,9 @@ func (p *printer) truth(e *Expr) {
 
 // booleanTest recognises the CASE that scalarBooleanTest builds for IS TRUE and
 // IS FALSE.
-func booleanTest(e *ScalarExpr) (tested *ScalarExpr, truth, ok bool) {
+func (e *ScalarExpr) booleanTest() (tested *ScalarExpr, truth, ok bool) {
 	if e.Kind != ScalarCase || e.Left != nil || len(e.Whens) != 1 ||
-		!isBoolLiteral(e.Whens[0].Result, true) || !isBoolLiteral(e.Else, false) {
+		!e.Whens[0].Result.isBoolLiteral(true) || !e.Else.isBoolLiteral(false) {
 		return nil, false, false
 	}
 	test := e.Whens[0].Predicate
@@ -272,7 +272,7 @@ func booleanTest(e *ScalarExpr) (tested *ScalarExpr, truth, ok bool) {
 	return test.ScalarLeft, truth, test.Kind == ExprScalarTruth && !test.Negated
 }
 
-func isBoolLiteral(e *ScalarExpr, value bool) bool {
+func (e *ScalarExpr) isBoolLiteral(value bool) bool {
 	return e != nil && e.Kind == ScalarLiteral && e.Value.Kind == OperandBool && e.Value.Bool == value
 }
 
@@ -319,7 +319,7 @@ type sharedKey struct {
 
 // sharedNode identifies the left side that a lowered comparison shares with
 // its neighbours.
-func sharedNode(e *Expr) sharedKey {
+func (e *Expr) sharedNode() sharedKey {
 	switch {
 	case e.Kind == ExprCompare && e.Subquery == nil && e.Path != nil:
 		return sharedKey{path: e.Path}
@@ -333,12 +333,12 @@ func sharedNode(e *Expr) sharedKey {
 }
 
 func sharedLeftRun(kids []*Expr) int {
-	node := sharedNode(kids[0])
+	node := kids[0].sharedNode()
 	if node == (sharedKey{}) {
 		return 0
 	}
 	n := 1
-	for n < len(kids) && sharedNode(kids[n]) == node {
+	for n < len(kids) && kids[n].sharedNode() == node {
 		n++
 	}
 	return n

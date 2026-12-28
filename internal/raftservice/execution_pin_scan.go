@@ -70,50 +70,34 @@ func (owner *Owner) ScanExecutionPins(
 	if !ok {
 		return ExecutionPinScanResult{}, nil, ErrInvalidOwner
 	}
-	if err := owner.reservePendingRead(responseCharge); err != nil {
+	var read controlRead
+	defer read.finish(owner)
+	if err := read.begin(ctx, owner, requestReadExecutionPin, request.Fence,
+		request.MinimumApplied, request.Authorize, responseCharge); err != nil {
 		return ExecutionPinScanResult{}, nil, err
 	}
-	releaseReservation := true
-	defer func() {
-		if releaseReservation {
-			owner.releasePendingRead(responseCharge)
-		}
-	}()
-	delivery := owner.acquireReadDelivery()
-	reply, err := owner.enqueueRead(ctx, ownerRequest{
-		kind: requestReadExecutionPin, group: request.Fence.Group, reply: delivery.reply,
-		read: readRequest{
-			fence: request.Fence, minimumApplied: request.MinimumApplied, delivery: delivery,
-			authorize: request.Authorize,
-		},
-	}, delivery)
-	if err != nil {
-		return ExecutionPinScanResult{}, nil, err
-	}
-	defer reply.read.generation.release()
-	source, ok := reply.read.executionPin.(ExecutionPinScanSource)
+	source, ok := read.executionPin.(ExecutionPinScanSource)
 	if !ok {
 		return ExecutionPinScanResult{}, nil, ErrServingFence
 	}
 	group := executionpin.ID(request.Fence.Group.GroupID)
 	value, err := source.ScanActiveExecutionPins(
-		group, request.After, request.Limit, reply.read.minimumApplied,
+		group, request.After, request.Limit, read.minimumApplied,
 	)
 	if err != nil {
 		return ExecutionPinScanResult{}, nil, err
 	}
 	if !pointReadFenceMatches(value.Fence, request.Fence) ||
-		value.Fence.Applied < reply.read.minimumApplied ||
+		value.Fence.Applied < read.minimumApplied ||
 		!replicatedstate.ValidExecutionPinScanPage(
 			group, request.After, request.Limit, value.Records, value.Next,
 		) {
 		return ExecutionPinScanResult{}, nil, ErrServingFence
 	}
-	releaseReservation = false
 	return ExecutionPinScanResult{
 		Applied: value.Fence.Applied, Records: value.Records[:len(value.Records):len(value.Records)],
-		Next: value.Next, State: reply.read.state,
-	}, &pointReadLease{owner: owner, bytes: responseCharge}, nil
+		Next: value.Next, State: read.state,
+	}, read.lease(owner), nil
 }
 
 func (owners *ExecutionOwners) ScanExecutionPins(

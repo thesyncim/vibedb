@@ -33,7 +33,7 @@ func rebuildBucketTab(keys []int64, sz int) []uint64 {
 	return tab
 }
 
-func addBucketCount(sc *CompressedOpScratch, bucket int64, delta uint64) {
+func (sc *CompressedOpScratch) addBucketCount(bucket int64, delta uint64) {
 	if delta == 0 {
 		return
 	}
@@ -202,7 +202,7 @@ func AggregateEncodedTimeBuckets(
 			bMax := floorDivInt64(maxVal, bucketWidth)
 			if bMin == bMax {
 				// Entire mini-block maps to a single bucket: O(1) without decoding!
-				addBucketCount(sc, bMin, uint64(bits.OnesCount64(validMask)))
+				sc.addBucketCount(bMin, uint64(bits.OnesCount64(validMask)))
 				continue
 			}
 			if _, _, err := decodeDoDBlock(blockData, blockRows, nullWord, tmp[:blockRows]); err != nil {
@@ -210,17 +210,14 @@ func AggregateEncodedTimeBuckets(
 			}
 			for validMask != 0 {
 				bit := bits.TrailingZeros64(validMask)
-				addBucketCount(sc, floorDivInt64(tmp[bit], bucketWidth), 1)
+				sc.addBucketCount(floorDivInt64(tmp[bit], bucketWidth), 1)
 				validMask &= validMask - 1
 			}
 		}
 
 	case EncRLE:
-		if len(ci.data) < 4 {
-			return dst, false, ErrCorruptStream
-		}
-		runs := int(binary.LittleEndian.Uint32(ci.data[0:4]))
-		if runs <= 0 || runs > ci.rows || len(ci.data) != 4+runs*10 {
+		runs := numericRunCount(ci.data, ci.rows)
+		if runs == 0 {
 			return dst, false, ErrCorruptStream
 		}
 		row := 0
@@ -232,8 +229,8 @@ func AggregateEncodedTimeBuckets(
 			if runLen == 0 || row+runLen > ci.rows {
 				return dst, false, ErrCorruptStream
 			}
-			cnt := nonNullInRange(&ci, row, row+runLen)
-			addBucketCount(sc, floorDivInt64(v, bucketWidth), cnt)
+			cnt := ci.nonNullInRange(row, row+runLen)
+			sc.addBucketCount(floorDivInt64(v, bucketWidth), cnt)
 			row += runLen
 		}
 		if row != ci.rows {
@@ -244,12 +241,12 @@ func AggregateEncodedTimeBuckets(
 		vals := sc.ensureI64(ci.rows)
 		var col Column
 		col.I64 = vals
-		if err := decodeInt64Column(nil, &col, EncDeltaFOR, ci.rows, ci.data); err != nil {
+		if err := sc.wideBatch.decodeInt64Column(&col, EncDeltaFOR, ci.rows, ci.data); err != nil {
 			return dst, false, err
 		}
 		for i := 0; i < ci.rows; i++ {
 			if !ci.isNull(i) {
-				addBucketCount(sc, floorDivInt64(vals[i], bucketWidth), 1)
+				sc.addBucketCount(floorDivInt64(vals[i], bucketWidth), 1)
 			}
 		}
 
@@ -319,7 +316,7 @@ func GroupByEncodedDict(
 	groups := dictGroups{key: &gci}
 	dictCount := 1
 	if gci.enc != EncConst {
-		view, offs, ok, err := parseDictLikeMeta(&gci, sc.dictOffs)
+		view, offs, ok, err := gci.parseDictLikeMeta(sc.dictOffs)
 		sc.dictOffs = offs
 		if err != nil || !ok {
 			return dst, false, err
@@ -392,7 +389,7 @@ func GroupByEncodedDict(
 	ac := Column{Type: aci.colType, Rows: aci.rows}
 	if aci.colType == TypeFloat64 {
 		ac.F64 = sc.ensureF64(aci.rows)
-		if err := decodeFloat64Column(&sc.wideBatch, &ac, aci.enc, aci.rows, aci.data); err != nil {
+		if err := sc.wideBatch.decodeFloat64Column(&ac, aci.enc, aci.rows, aci.data); err != nil {
 			return dst, false, err
 		}
 		sc.grpF64 = growScratch(sc.grpF64, dictCount)
@@ -406,7 +403,7 @@ func GroupByEncodedDict(
 		}
 	} else {
 		ac.I64 = sc.ensureI64(aci.rows)
-		if err := decodeInt64Column(&sc.wideBatch, &ac, aci.enc, aci.rows, aci.data); err != nil {
+		if err := sc.wideBatch.decodeInt64Column(&ac, aci.enc, aci.rows, aci.data); err != nil {
 			return dst, false, err
 		}
 		sc.grpI64 = growScratch(sc.grpI64, dictCount)
@@ -433,7 +430,7 @@ func (g *dictGroups) count(values *stripeColInfo) error {
 	key := g.key
 	countRange := func(start, end int) uint64 {
 		if !values.hasNulls {
-			return nonNullInRange(key, start, end)
+			return key.nonNullInRange(start, end)
 		}
 		var n uint64
 		for i := start; i < end; i++ {

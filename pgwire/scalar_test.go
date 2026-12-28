@@ -72,7 +72,7 @@ func TestScalarSimpleExtendedRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 		t.Fatalf("simple scalar rows = %q", rows)
 	}
 
-	messages = extendedSQL(c, `SELECT id * $1 + $2 AS value FROM users WHERE id = 1`,
+	messages = c.extendedSQL(`SELECT id * $1 + $2 AS value FROM users WHERE id = 1`,
 		[][]byte{[]byte("3"), []byte("2")})
 	description = decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 	if len(description) != 1 || description[0].name != "value" || description[0].oid != oidNumeric {

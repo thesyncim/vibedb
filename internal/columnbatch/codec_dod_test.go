@@ -125,7 +125,7 @@ func TestEncDoDRoundTripAndEdgeCases(t *testing.T) {
 			dst.hasNulls = src.hasNulls
 			dst.Rows = tc.rows
 
-			if err := decodeDoDColumn(&dst, tc.rows, encoded); err != nil {
+			if err := dst.decodeDoD(tc.rows, encoded); err != nil {
 				t.Fatalf("decodeDoDColumn: %v", err)
 			}
 			for i := 0; i < tc.rows; i++ {
@@ -146,7 +146,7 @@ func TestEncDoDRoundTripAndEdgeCases(t *testing.T) {
 				if src.IsNull(idx) {
 					continue
 				}
-				if err := decodeDoDRow(&rowCol, tc.rows, idx, encoded); err != nil {
+				if err := rowCol.decodeDoDRow(tc.rows, idx, encoded); err != nil {
 					t.Fatalf("decodeDoDRow(%d): %v", idx, err)
 				}
 				if rowCol.I64[0] != src.I64[idx] {
@@ -255,7 +255,7 @@ func TestEncDoDFailClosed(t *testing.T) {
 			var dst Column
 			dst.Init(ColSpec{Name: "ts", Type: TypeInt64})
 			dst.resizeNulls(128)
-			if err := decodeDoDColumn(&dst, 128, tc.data); err == nil {
+			if err := dst.decodeDoD(128, tc.data); err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})

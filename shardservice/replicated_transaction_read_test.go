@@ -427,7 +427,7 @@ func TestReplicatedTransactionRecoveryValueRejectsMalformedEnvelopeAndScan(t *te
 func TestReplicatedTransactionRecoveryResponseBoundIncludesEnvelope(t *testing.T) {
 	request := replicatedRecoveryRequests(testReplicatedFence(),
 		serviceauthz.Authority{Node: rafttransport.NodeID{31}, Generation: 17})[2]
-	maximum, err := maximumReplicatedResponseBody(request)
+	maximum, err := request.maxResponseBody()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -483,7 +483,7 @@ func TestReplicatedServerServesCanonicalTransactionRecoveryRead(t *testing.T) {
 		serviceauthz.Authority{Node: rafttransport.NodeID{31}, Generation: 17})[3]
 	response := testReplicatedServer(owner).executeReplicated(context.Background(), request)
 	if response.Kind != ReplicatedTransactionReadResult || response.ReadApplied != 12 ||
-		!validReplicatedResponse(response) ||
+		!response.valid() ||
 		response.State.Fence != request.Fence || response.State.Applied != 12 ||
 		response.State.Commit != 12 || owner.probeCalls.Load() != 0 ||
 		owner.transactionRequest.Capability != serviceauthz.CapabilityTransactionRecovery ||
@@ -518,7 +518,7 @@ func TestReplicatedServerTransactionRecoveryTypedRefusals(t *testing.T) {
 			serviceauthz.Authority{Node: rafttransport.NodeID{31}, Generation: 17})[0]
 		response := testReplicatedServer(owner).executeReplicated(context.Background(), request)
 		if response.Kind != test.kind || response.Refusal != test.refusal ||
-			!validReplicatedResponse(response) || owner.probeCalls.Load() != 1 {
+			!response.valid() || owner.probeCalls.Load() != 1 {
 			t.Fatalf("error=%v response=%+v", test.err, response)
 		}
 	}

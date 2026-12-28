@@ -45,7 +45,7 @@ func TestScalarCastSQLStatesMetadataFormatsAndRecovery(t *testing.T) {
 		}
 	}
 
-	messages = extendedSQL(c, `SELECT $1::BOOLEAN FROM users WHERE id = 1`, [][]byte{[]byte("Tr")})
+	messages = c.extendedSQL(`SELECT $1::BOOLEAN FROM users WHERE id = 1`, [][]byte{[]byte("Tr")})
 	description = decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 	if len(description) != 1 || description[0].oid != oidBool {
 		t.Fatalf("extended CAST RowDescription = %+v", description)
@@ -126,7 +126,7 @@ func TestPostgreSQLTypedStringConstantsWireMetadataValuesAndErrors(t *testing.T)
 		t.Fatalf("typed VALUES rows = %q", valuesRows)
 	}
 
-	boundValues := extendedSQL(c,
+	boundValues := c.extendedSQL(
 		`VALUES (BOOL 't', TEXT 'x'), ($1, $2)`,
 		[][]byte{[]byte("off"), []byte("bound")},
 	)
@@ -141,7 +141,7 @@ func TestPostgreSQLTypedStringConstantsWireMetadataValuesAndErrors(t *testing.T)
 		string(boundRows[1][1]) != "bound" {
 		t.Fatalf("bound typed VALUES rows = %q", boundRows)
 	}
-	expectError(t, extendedSQL(c,
+	expectError(t, c.extendedSQL(
 		`VALUES (BOOL 't'), ($1)`, [][]byte{[]byte("o")},
 	), sqlstateInvalidTextRepresentation)
 
@@ -265,7 +265,7 @@ func TestPGInputIsValidWire(t *testing.T) {
 	if len(rows) != 1 || len(rows[0]) != 4 || string(rows[0][0]) != "f" || string(rows[0][1]) != "t" || rows[0][2] != nil || rows[0][3] != nil {
 		t.Fatalf("rows %q", rows)
 	}
-	bound := extendedSQL(c, `SELECT pg_input_is_valid($1,$2)`, [][]byte{[]byte("-32768"), []byte("SMALLINT")})
+	bound := c.extendedSQL(`SELECT pg_input_is_valid($1,$2)`, [][]byte{[]byte("-32768"), []byte("SMALLINT")})
 	rows = rowsOf(t, bound)
 	if len(rows) != 1 || string(rows[0][0]) != "t" {
 		t.Fatalf("bound rows %q", rows)
@@ -293,7 +293,7 @@ func TestPGNumericInputWire(t *testing.T) {
 			t.Fatalf("rows %q", rows)
 		}
 	}
-	bound := extendedSQL(c, "SELECT pg_input_is_valid($1,$2)", [][]byte{[]byte("-99500"), []byte("numeric(2,-3)")})
+	bound := c.extendedSQL("SELECT pg_input_is_valid($1,$2)", [][]byte{[]byte("-99500"), []byte("numeric(2,-3)")})
 	rows = rowsOf(t, bound)
 	if len(rows) != 1 || string(rows[0][0]) != "f" {
 		t.Fatalf("bound rows %q", rows)
@@ -317,7 +317,7 @@ func TestPGBinaryInputWire(t *testing.T) {
 	for _, tc := range []struct{ value, target, want string }{
 		{`\x00 FF`, "bytea", "t"}, {`\x0`, "bytea", "f"}, {`"\u0000"`, "jsonb", "f"}, {`"\ud800\udfff"`, "jsonb", "t"},
 	} {
-		rows := rowsOf(t, extendedSQL(c, "SELECT pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
+		rows := rowsOf(t, c.extendedSQL("SELECT pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
 		if len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != tc.want {
 			t.Fatalf("%+v rows %q", tc, rows)
 		}
@@ -332,7 +332,7 @@ func TestPGIdentifierInputWire(t *testing.T) {
 		{"(24,1)", "pg_catalog.tid", "t"}, {"(24,65536)", "tid", "f"},
 		{"16/B374D848", "pg_catalog.pg_lsn", "t"}, {"16/zz", "pg_lsn", "f"},
 	} {
-		rows := rowsOf(t, extendedSQL(c, "SELECT pg_catalog.pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
+		rows := rowsOf(t, c.extendedSQL("SELECT pg_catalog.pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
 		if len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != tc.want {
 			t.Fatalf("%+v rows %q", tc, rows)
 		}
@@ -348,7 +348,7 @@ func TestPGNetworkInputWire(t *testing.T) {
 		{"0xc00002/24", "pg_catalog.cidr", "t"}, {"2001:db8::/32", "cidr", "t"},
 		{"2001:db8::1/32", "pg_catalog.cidr", "f"}, {"::ffff:192.0.2.1", "pg_catalog.inet", "t"},
 	} {
-		rows := rowsOf(t, extendedSQL(c, "SELECT pg_catalog.pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
+		rows := rowsOf(t, c.extendedSQL("SELECT pg_catalog.pg_input_is_valid($1,$2)", [][]byte{[]byte(tc.value), []byte(tc.target)}))
 		if len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != tc.want {
 			t.Fatalf("%+v rows %q", tc, rows)
 		}

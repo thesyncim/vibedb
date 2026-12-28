@@ -1,22 +1,36 @@
 # Transactions
 
-[Documentation](README.md) / [Design](design/README.md) · [Stability](status.md)
+[VibeDB](../README.md) / [Documentation](README.md) / Transactions
 
-A transfer should either debit one account and credit the other, or leave
-both balances alone. A transaction gives the two statements one commit
-point. This page shows the helper that manages it, what happens when two
-transactions collide and what to do when a reply goes missing.
+A transaction commits its writes atomically. Multi-version concurrency
+control (MVCC) selects the row versions visible to each statement.
+The isolation level determines which conflicts abort the transaction.
+Durability depends on the [storage mode](#storage-guarantees).
 
-For a program you can run right now, try `go run ./examples/transaction`
-from the repository root. [It](../examples/transaction/main.go) rebooks a
-passenger across three rows, rolls back when the train is full and
-commits when a seat opens.
+[Commit and retry](#commit-and-retry) · [Savepoints](#savepoints) · [Graph visibility](#graph-visibility) · [Large file transactions](#large-transactions) · [Large RF3 transactions](#large-rf3-transactions)
 
-## Transfer a balance
+## Transaction boundaries in Go
 
-Assume a table `accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)`
-and amounts in whole cents. `vibedb.WithTx` begins the transaction and
-passes a session to your callback. Run every statement on that session.
+[`vibedb.WithTx`](../vibedb.go) calls `Begin` and invokes the callback
+once. It calls `Commit` only if the callback returns `nil`. On exit it
+attempts rollback if the session still has an active or failed
+transaction. It joins any rollback error with the returned error.
+
+Execute every statement on the callback's session. Close each cursor
+before the next statement. Let `WithTx` manage the transaction boundary.
+A successful callback alone does not establish that the transaction
+committed.
+
+Run `go run ./examples/transaction` from the repository root with Go 1.27.
+The [in-memory example](../examples/transaction/main.go) covers rollback
+on a failed precondition and commit across three rows.
+
+### Atomic transfer
+
+This Go fragment requires the `context`, `errors` and `vibedb` packages.
+It uses `accounts(id INTEGER PRIMARY KEY, balance INTEGER NOT NULL)`
+with balances in whole cents. The debit checks the available balance in
+the same statement that updates it. Each update must affect one row.
 
 ```go
 func transfer(ctx context.Context, db vibedb.DB, from, to, amount int64) error {
@@ -47,38 +61,42 @@ func transfer(ctx context.Context, db vibedb.DB, from, to, amount int64) error {
 }
 ```
 
-Start with 100 cents in account 1 and 20 in account 2.
+The following calls run in sequence. Account 1 starts with 100 cents.
+Account 2 starts with 20 cents. Account 3 is absent.
 
-| Call | Returns | Balances afterwards |
+| Call | Return value | Balances after the call |
 | --- | --- | --- |
 | `transfer(ctx, db, 1, 2, 30)` | `nil` | 70 and 50 |
-| `transfer(ctx, db, 1, 3, 30)` | `destination missing` | 70 and 50. The debit ran, then rolled back. |
+| `transfer(ctx, db, 1, 3, 30)` | `destination missing` | 70 and 50 after rollback of the debit |
 | `transfer(ctx, db, 1, 2, 500)` | `source missing or insufficient balance` | 70 and 50 |
 
-Two details carry the safety. The debit checks the balance in the same
-statement that changes it, so no other writer can slip in between. And
-the callback checks both row counts, so a missing account becomes an
-error instead of money that vanishes.
+## Isolation and conflicts
 
-[WithTx](../vibedb.go) calls `Begin`, invokes the callback once and calls
-`Commit` only if it returns nil. On the way out it rolls back if the
-session is still in a transaction or a failed transaction, and joins any
-rollback error to the one it returns. Let the helper own these
-boundaries. Close each cursor before the next statement on the session.
+| Isolation level | Read view | Commit validation |
+| --- | --- | --- |
+| Read committed | Fresh snapshot per statement | Conflicting writes |
+| Repeatable read | Snapshot at `BEGIN` | Conflicting writes. Write skew remains possible. |
+| Serializable | Snapshot at `BEGIN` | Conflicting writes and read dependencies |
 
-## When two transactions collide
+Check the [session's isolation support](api/sql.md#transactions-and-savepoints)
+before selecting a level. The gateway uses a
+[distributed coordinator](design/distributed-transactions.md) for
+cross-shard transactions.
 
-The first transaction to commit wins. The other one fails at `COMMIT`
-with `driver.ErrTransactionConflict`, and none of its changes apply.
-With two `database/sql` transactions on one file updating the same
-account, the second commit returned this error.
+When two file transactions update the same version of a row, the first
+commit succeeds. The conflicting commit returns
+`driver.ErrTransactionConflict` without applying its writes. This
+diagnostic comes from two `database/sql` transactions on one file.
 
 ```text
 vibedb: transaction conflict: table "accounts" key "00\x81\x01\v\x00" changed after BEGIN
 ```
 
-A conflict is safe to retry because nothing was written. Rerun the whole
-operation so it reads fresh values, and bound the number of attempts.
+PostgreSQL clients receive SQLSTATE `40001` for a serialization conflict.
+Retry the entire transaction with fresh reads and a bounded attempt count.
+This fragment uses the arguments to `transfer` above and an `err` variable
+of type `error`. Import `github.com/thesyncim/vibedb/sql/driver` for the
+error value.
 
 ```go
 for attempt := 0; attempt < 3; attempt++ {
@@ -90,58 +108,54 @@ for attempt := 0; attempt < 3; attempt++ {
 return err
 ```
 
-Import `github.com/thesyncim/vibedb/sql/driver` for the error value.
-PostgreSQL clients see the same condition as SQLSTATE `40001`.
-
-The isolation level decides what each statement reads and what commit
-checks. Read committed takes a fresh snapshot per statement. Repeatable
-read and serializable read the snapshot taken at `BEGIN`, and
-serializable also checks what the transaction read. See the
-[isolation table](api/sql.md#transactions-and-savepoints) and choose a
-level your deployment supports. A transfer across shards goes through the
-gateway's [distributed coordinator](design/distributed-transactions.md).
-
 ## Commit and retry
 
-Treat the return from `WithTx` as the result of the operation. Every
-statement in the callback can succeed and the commit can still fail.
+Use the return value of `WithTx` to determine the outcome. Keep
+irreversible external actions outside the callback.
 
-| Result | Next step |
+| Result | Application action |
 | --- | --- |
-| Success | Send confirmations. Keep irreversible external actions outside the callback. |
-| `driver.ErrTransactionConflict` | Nothing applied. Rerun the whole operation with fresh reads and a bounded retry count. |
-| An error from your callback | Nothing applied. Return it. Repeating the same inputs cannot create the missing account. |
-| Connection lost or unknown outcome during commit | The commit may have applied. Reconcile before retrying, or a second debit could succeed too. |
+| `nil` | Report success. |
+| `driver.ErrTransactionConflict` | Retry the entire transaction within the attempt limit. |
+| Callback rejects a precondition | Return the error. Correct the input or wait for the required state change. |
+| Connection loss or uncertain outcome during commit | Reconcile the original operation before retrying. The write may already be durable. |
 
-If the gateway running a cross-shard transaction is lost before its
-commit finishes, the transaction does not hold its keys forever. Its
-decision is kept in a replicated record, and it has a short lease (five
-seconds by default). The next transaction that meets one of its keys
-settles it after the lease expires: a decided commit is finished, and
-anything else is aborted. Until then the second transaction may fail
-with a conflict (`40001`), which the retry loop above covers. See
-[a lost gateway](design/distributed-transactions.md#a-lost-gateway).
+For a retryable transfer, insert a unique operation ID and the request
+details in the same transaction as the balance changes. After a lost
+reply, look up the ID and check the recorded details. Reuse the same ID
+on retry so the unique key rejects a duplicate. The transfer fragment
+omits this record. It is unsafe to repeat after an uncertain commit.
 
-A transaction can also meet a group's reclaim floor. The group uses the
-floor to refuse late commands from transactions it has already forgotten.
-A transaction that is still live passes it whatever its age:
-- An interactive transaction moves its begin past the floor and retries
-  the refused step.
-- A single-group commit retries at a later timestamp.
-- An autocommit statement is re-planned under a new request.
+### Gateway failure
 
-None of these shows up as an error. See
-[the reclaim floor](design/distributed-transactions.md#the-reclaim-floor).
+The lowest-numbered participant group stores the replicated decision
+for an interactive cross-group transaction. The record has a five-second
+lease by default. After [gateway loss](design/distributed-transactions.md#a-lost-gateway),
+a request that encounters an unresolved intent can return `40001` while
+the lease is valid.
 
-The last row is the dangerous one. To make a transfer safe to retry,
-store a unique transfer ID and its details in the same transaction. After
-a lost reply, look up that ID. If it is there, the transfer committed. If
-you retry, reuse the ID so its unique key rejects a duplicate. The short
-example above omits this step.
+After expiry, the next conflicting request completes the recorded
+decision or aborts an undecided transaction. Recovery releases the
+participants' intents. For coordinated `exec_batch` retries, preserve
+the [request identity and canonical bytes](design/exactly-once-writes.md).
 
-## Undo part of a transaction
+### Reclaim floor
 
-A savepoint marks a point you can return to without giving up the rest.
+Each group maintains a [reclaim floor](design/distributed-transactions.md#the-reclaim-floor)
+to reject late commands for retired transactions. The retry procedure
+depends on the operation.
+
+| Operation | Internal retry |
+| --- | --- |
+| Interactive transaction | Advance the transaction record's begin time past the floor and reissue the refused step. The read timestamp is unchanged. |
+| Single-group commit | Retry at a later commit timestamp. |
+| PostgreSQL autocommit | Replan the statement under a new request identity after the confirmed abort. |
+
+## Savepoints
+
+A savepoint identifies a rollback position within an active transaction.
+In this callback fragment, `tx` is the transaction session. `RollbackTo`
+undoes the update and retains statements executed before the savepoint.
 
 ```go
 if err := tx.Savepoint(ctx, "gift"); err != nil {
@@ -150,313 +164,303 @@ if err := tx.Savepoint(ctx, "gift"); err != nil {
 if _, err := tx.Exec(ctx, "UPDATE accounts SET balance = balance + 999 WHERE id = 2"); err != nil {
     return err
 }
-// Changed our mind about the gift. Earlier statements stay.
+// Undo the update after the savepoint.
 if err := tx.RollbackTo(ctx, "gift"); err != nil {
     return err
 }
 ```
 
-`ReleaseSavepoint` drops the marker and keeps the work. The outer commit
-still decides whether anything becomes durable. A transaction can hold
-up to 64 savepoints.
+`ReleaseSavepoint` removes the marker and retains subsequent writes.
+The outer transaction still controls commit. A transaction supports up
+to 64 savepoints.
 
-## Which graph does a transaction see?
+<a id="which-graph-does-a-transaction-see"></a>
 
-A [session graph](api/sql-graph.md#query-a-graph-over-tables) over local tables
-sees changes made inside that transaction. Roll back an edge update and
-the old path returns. `go run ./examples/tour` prints the route inside
-the transaction, after the rollback and after the commit. [Replicated graph reads](api/sql-graph.md#read-live-replicated-edges)
-run as strong autocommit statements against committed routes. Readers of
-an exported shard or sealed graph retain the published generation until
-the application switches them.
+## Graph visibility
+
+| Graph source | Visible data |
+| --- | --- |
+| [Local tables](api/sql-graph.md#query-a-graph-over-tables) | The statement snapshot includes the transaction's pending edits. Rollback restores the previous edges. |
+| [Replicated tables](api/sql-graph.md#read-live-replicated-edges) | Live traversals require strong autocommit reads of committed state. Explicit transactions cannot run a live traversal. |
+| Exported shards or [sealed graphs](api/sql-graph.md#query-a-sealed-graph) | Readers retain the published generation until the application switches snapshots. |
+
+Run `go run ./examples/tour` from the repository root to compare
+[traversal results](../README.md#try-it-in-a-minute) before rollback,
+after rollback and after commit.
 
 ## Large transactions
 
-A file-backed transaction can change any number of rows in any number
-of tables. So can an autocommit `INSERT`, `UPDATE` or `DELETE`, with or
-without `RETURNING`: when it outgrows one batch it reruns as an implicit
-transaction before anything is published, so it stays atomic. `UPDATE
-... FROM` and `DELETE ... USING` still hold their join in the 64 MiB
-query workspace.
+File-backed SQL has no general row or table count limit per transaction.
+Eligible autocommit `INSERT`, `UPDATE` and `DELETE` statements that exceed
+one batch rerun as implicit transactions before publication. This also
+applies to `RETURNING`. The join in `UPDATE ... FROM` or `DELETE ... USING`
+still uses the 64 MiB query workspace.
 
-Pending rows start in memory. Once a table's pending rows pass about
-64 MiB, they move to `app.vdb.txspill-<pid>-<n>` beside the catalog and
-stay there until the transaction ends. The file holds the rows, one
-fixed-width entry per key in first-write order, and an open-addressing
-hash index. Rows are written with `pwrite` and read through a read-only
-mapping whose resident pages are released as reads accumulate, so a
-transaction of any size runs in about the same memory as a small one:
+Commits with pending DDL, distributed targets, columnar tables or
+replicated tables retain their single-step limits. Direct columnar
+inserts with a journal cursor have a [separate path](#columnar-writes).
+See [transaction size limits](reference/limits.md#transaction-size).
 
-| One table, 200-byte rows (1M unless noted) | Spill file | Heap | Peak RSS before / after commit |
-| --- | --- | --- | --- |
-| heap write set | none | 354 MiB | 481 / 554 MiB |
-| spilled, 1M rows | 381 MiB | 0.8 MiB | 66 / 105 MiB |
-| spilled, 4M rows | 1533 MiB | 0.8 MiB | 78 / 109 MiB |
+### Write-set spill
 
-Sampled while rows are written, resident memory stays between 35 and
-40 MiB from 50k rows up to 4M rows. These measurements cover inserts into
-a table keyed only by its primary key. Unique-index, exclusion and
-foreign-key checks still scan every pending row of the table on each
-statement, and the unique check builds an in-memory image of those
-rows. A transaction that keeps writing a table with such constraints
-therefore slows down and grows in memory as it goes. Disk-backed
-constraint indexes are planned.
+Pending rows start on the Go heap. On Unix, [eligible tables](../sql/driver/tx_statement.go)
+spill when the estimated write set exceeds 64 MiB or a single durable
+batch limit. Other platforms keep up to 1 GiB per eligible table in
+memory.
 
-Tables in one transaction share the spill file. When an index grows,
-another table can reuse the old space. The driver clears recycled hash
-slots before use so lookups never follow another table's entries. It
-discards the file blocks where supported and otherwise clears them in
-64 KiB chunks.
+All tables in the transaction share `app.vdb.txspill-<pid>-<n>` beside
+the catalog. Each [spilled write set](../sql/driver/tx_spill.go) has
+three structures.
 
-A rewrite of a row that fits its previous slot is written in place. A
-`ROLLBACK TO SAVEPOINT` drops the keys first written after the savepoint
-and restores the rows it overwrote. If writing the spill file fails, for
-example because the disk is full, the failing statement and every later
-one return the error, `COMMIT` rolls the transaction back, and the file
-is removed. The file is also removed by `COMMIT` and `ROLLBACK`, and any
-left by a crash are removed the next time the database is opened.
-Platforms without `mmap` keep pending rows in memory, up to 1 GiB per
-table. DDL inside a savepoint after a table's pending rows have spilled
-fails with `ErrTransactionTooLarge`.
+| Structure | Contents |
+| --- | --- |
+| Data log | Key and document bytes. A rewrite that fits its previous slot updates it in place. |
+| Entry array | One fixed-width entry per distinct key in first-write order |
+| Hash index | Open-addressed slots containing key hashes and entry positions |
 
-Most commits publish in one atomic step per table. A larger commit
-writes its final rows to `app.vdb.txstage` beside the catalog. A commit
-record ends the file and becomes durable in the same sync. The rows are
-then copied into the tables in durable chunks, and the staging file is
-removed.
+The writer uses `pwrite` and reads through a read-only mapping. It trims
+resident pages as reads accumulate. Tables can reuse released index
+regions. The driver clears recycled hash slots by discarding file blocks
+where supported or by zeroing 64 KiB at a time.
 
-A transaction whose rows spilled never writes them a second time.
-Instead, its spill file becomes the staging file. `COMMIT` copies any
-in-memory tables of the transaction into the spill file and appends a
-small footer that describes where every table's rows are. It syncs the
-file, writes the commit record into the reserved first page, syncs again,
-and then renames the file to `app.vdb.txstage` and syncs the directory.
-The copy reads rows straight from the file. Every 1 GiB it records a
-durable fence, and once a fence is durable it gives back the disk space
-of the rows it covers. The staging file therefore usually shrinks while the
-tables grow. Each row carries a CRC-32C, and a damaged row stops recovery
-with an error instead of being applied.
+`ROLLBACK TO SAVEPOINT` removes keys first written after the savepoint
+and restores overwritten rows. DDL inside a savepoint after spill fails
+with `ErrTransactionTooLarge`.
 
-Before the commit record is written, `COMMIT` checks free disk space. The
-estimate is the space each new row takes in its table: twice its bytes
-plus a slot for a row stored inline, or whole pages for a document over
-the table's inline limit (3,964 bytes by default, what fits one 4 KiB page,
-so a 4,000-byte document takes two pages unless it compresses into one). It subtracts the space the copy gives back as it
-goes. If the space is not there, `COMMIT` returns an error wrapping
-`ENOSPC` and the transaction rolls back, with nothing written to any
-table.
+A spill I/O error invalidates the transaction. The failing statement
+and subsequent statements return the error. `COMMIT` rolls back.
+Transaction cleanup removes scratch files. The next open removes stale
+spill files after a crash.
 
-The copy does not sync each chunk. The staging file is already the redo
-for every row, so each table runs the copy in a redo-owned window of
-`store/durable`: chunks write no recovery-journal records and issue no
-journal syncs. Each table checkpoint still issues all of its barriers,
-and the staging file records a fence only after a checkpoint has made the
-chunks before it durable. A crash leaves each table at its newest
-checkpoint, never at a mixture of states, and reopening replays from the
-newest fence. On this development machine, under load, this makes the
-copy 3.3 times faster than syncing every 64-row chunk (`BenchmarkTxStageApply`).
+### Memory measurements
 
-A table with no secondary index and no unique index is copied bottom-up
-in key order instead of in 64-row chunks (`durable.Table.IngestSorted`).
-Before the commit record is written, `COMMIT` gives each such table an
-apply order. If every new key arrived above the previous one (a `COPY` or
-an `INSERT` of increasing keys), first-write order is already key order.
-Otherwise `COMMIT` sorts the rows inside the staging file: runs of up to
-one million 32-byte records (key prefix, row position) are sorted in one
-reused buffer, written to the file, and merged in one pass into an order
-region of 8 bytes per row. The runs are released after the merge. The
-order region is synced with the rest of the file, so fences count sorted
-positions and recovery resumes in the same order.
+These historical measurements cover inserts of 200-byte rows into a
+single table with only a primary key. The original measurements omit
+the build revision and host configuration.
 
-The copy then walks the table and the sorted rows together:
+| Write set | Rows | Spill file | Go heap | Peak RSS before / after commit |
+| --- | ---: | --- | --- | --- |
+| Heap | 1 million | None | 354 MiB | 481 / 554 MiB |
+| Spilled | 1 million | 381 MiB | 0.8 MiB | 66 / 105 MiB |
+| Spilled | 4 million | 1533 MiB | 0.8 MiB | 78 / 109 MiB |
 
-- A leaf whose key range no row touches is kept as it is, by reference.
-- Rows past the end of a full leaf become new leaves spliced in after it,
-  each encoded once.
-- A leaf that rows land inside is merged with them and re-encoded once,
-  and its old pages and overflow chains are retired.
-- A tablet that runs out of leaf identities moves its trailing leaves to
-  new right-sibling tablets by copying their pages, without re-encoding.
+Sampled RSS during writes ranged from 35 to 40 MiB between 50,000 and
+4 million rows. Constraint checks can consume additional memory.
+Unique, exclusion and foreign-key checks can scan pending rows on each
+statement. Uniqueness checks can build an in-memory image of those rows.
 
-Each step publishes one generation. Inside the copy's redo-owned window
-these generations are not synced one by one: the table checkpoint before
-each fence makes them durable together, and retired pages are reused only
-after that checkpoint. The table is in final form when `COMMIT` returns.
-No later compaction or vacuum is needed.
+### Staged commit and recovery
 
-A sorted table gives back its staging space later than a chunked one.
-When its keys arrived in ascending order, data regions are released as
-the copy passes them, as above. When `COMMIT` sorted the rows, rows are
-read from every data region until the table's last fence, so the staging
-file stays at full size, plus 8 bytes per row of order, until that table
-is copied. Peak disk use is then the staging file plus the table's growth,
-and the free-space check counts it that way. A cross-table transaction
-releases each finished table before copying the next.
+A write set that fits the batch limits normally publishes in one step
+per table. Larger eligible commits use `app.vdb.txstage` as redo.
+`COMMIT` holds the catalog lock throughout application. New statements
+wait. Open cursors retain their original snapshots.
 
-Tables with secondary or unique indexes, columnar tables, and tables in a
-checkpoint group still take the 64-row chunk path.
+| Format | Commit sequence |
+| --- | --- |
+| [0 · Record stream](../sql/driver/staged_commit.go) | Write final row images and a trailing commit record. Sync them together before modifying the tables. |
+| [1 · Spill file](../sql/driver/tx_stage.go) | Append remaining in-memory rows and a footer. Sync the file. Write the commit record in the reserved first page. Sync again. Rename the file to `app.vdb.txstage`. Sync the directory. |
+
+Before sealing a spill file, the driver estimates the disk space needed
+for row and index growth, temporary sort runs and application order.
+For an inline row it budgets twice the key and document bytes plus a
+slot. Overflow values consume whole pages. The estimate accounts for
+reclaimable regions where the filesystem supports deallocation.
+Insufficient measured space returns an error wrapping `ENOSPC` before
+any table changes.
+
+Format 1 verifies each row with CRC-32C. A damaged entry stops recovery.
+The driver records progress in alternating fence slots at approximately
+1 GiB intervals and at table boundaries. A fence covers only durable
+changes. After a fence becomes durable, the driver can release regions
+that later operations no longer need.
 
 | Crash point | Result on reopen |
 | --- | --- |
-| Before the commit record is durable | The staging file is discarded. No table changes. |
-| Before a spilled transaction's file is renamed | Open removes it as a stale spill file. No table changes, and the `COMMIT` never returned. |
-| After the commit record, during the copy | Open finishes the copy before serving anything. A spilled transaction resumes from its newest fence. |
-| After the copy, before the file is removed | Open copies the same final rows again, which changes nothing. |
+| Before a valid format 0 commit record | Discard the incomplete stage. No table changes. |
+| Before a format 1 spill file is renamed | Remove the stale spill file. No table changes. |
+| During application of a committed stage | Finish applying the stage before serving requests. Format 1 resumes at the newest valid fence. |
+| After application, before removal | Replay any remaining final row images. Reapplying them is idempotent. |
 
-`COMMIT` holds the catalog lock for the whole copy. New statements wait
-and never see part of the transaction. Open cursors keep the snapshot
-they started with. If the copy fails partway, `COMMIT` returns
-`ErrCommitOutcomeUnknown` and every later statement fails until the
-database is reopened. Reopening finishes the transaction.
+If applying a committed stage fails, `COMMIT` returns
+`ErrCommitOutcomeUnknown`. Subsequent statements fail until the catalog
+reopens. Preserve the [complete recovery unit](format.md#recovery-unit).
+Reopen the catalog to finish the transaction. Reconcile the operation ID
+before retrying.
 
-A table with a unique index is copied in two passes. First every
-existing row the transaction rewrites is removed, then the final rows
-are written. This way a transaction that swaps unique values never
-collides partway through. Commits with pending DDL, distributed targets,
-columnar tables or replicated tables keep their single-step bounds.
+[Record stream crash tests](../sql/driver/staged_commit_test.go) · [Spill stage crash tests](../sql/driver/tx_stage_test.go)
+
+### Applying a staged write set
+
+The driver selects a per-table application method. Both methods operate
+on validated final row images.
+
+- **Bounded batches.** The driver respects the table's row and byte
+  limits. The default row limit is 64. If a batch exceeds the available
+  reservation, the driver splits it. For a unique index, the first pass
+  removes existing rows affected by the transaction. The second pass
+  writes final rows. This permits exchanges of unique values.
+- **Sorted ingest.** Format 1 can use [`Table.IngestSorted`](../store/durable/store_file_primary_ingest.go)
+  for eligible tables with more than 256 entries. This path supports
+  exact secondary and unique indexes. Columnar tables, checkpoint group
+  members and tables with `TIN` indexes are ineligible.
+
+Large format 1 writes use the stage as redo. Table checkpoints make
+applied changes durable before the corresponding fence. This avoids
+per-chunk journal syncs. Small, non-unique row batches can still use the
+table journal. [`BenchmarkTxStageApply`](../sql/driver/tx_stage_test.go)
+measures sealing and application.
+
+Ascending keys already have the required order. For unordered input, the
+[external sort](../sql/driver/tx_stage_order.go) processes runs of up to
+1,048,576 records of 32 bytes each. A single merge produces an order
+array of 8 bytes per row. The driver syncs that array with the stage.
+Recovery resumes at the same sorted position.
+
+Sorted ingest retains untouched leaves by reference. Appends beyond a
+full leaf create new leaves. The writer merges affected leaves and
+encodes each output leaf once. If a tablet exhausts its leaf identities,
+trailing leaves move to sibling tablets without row re-encoding.
+Exact indexes change in the same generation. Retired pages become
+reusable only after a durable checkpoint releases them.
+
+Unordered input can retain data regions until the last fence for that
+table. Allow space for the stage, order array and table growth.
+[Indexed ingest tests](../sql/driver/tx_stage_order_test.go) cover
+unique-value exchanges and recovery at segment boundaries.
+
+### Columnar writes
 
 A durable transaction that changes a columnar table and another table
-uses a shared commit decision. This includes an autocommit foreign-key
-cascade. For example, deleting a parent in a row table and its children
-in a columnar table succeeds or fails together. Only tables receiving writes prepare
-batches. A distributed participant also writes its transaction record.
-An unrelated table needs no batch, but the decision log still protects
-the whole catalog.
+uses a shared commit decision. This includes autocommit foreign-key
+cascades. Only tables receiving writes prepare batches. A distributed
+participant also writes a transaction record. Deletes and puts in the
+same columnar table share a batch.
 
-For a parent delete or key change, the local SQL planner checks the
-action for that operation. With `RESTRICT` or `NO ACTION`, it stops the
-child search at the first visible match. A child already deleted in the
-transaction does not count. A cascade needs every matching child.
+For a parent delete or key update, `RESTRICT` and `NO ACTION` stop at
+the first visible child. A child already deleted in the transaction
+does not count. A cascade requires all matching children.
 
-A cascade can still scan the entire columnar child table. When a foreign
-key includes an integer column and the parent value is an exact integer
-literal, the scan skips rows with a null or different value before building
-a document. It checks the full key on each candidate. The plan retains
-matching rows until it applies the cascade, so memory grows with the
-number and size of matches.
+The planner may scan the entire columnar child table. For an integer
+foreign-key component and an exact integer literal, the scan skips
+null and unequal values before constructing documents. It checks the
+complete key on each candidate. Memory grows with the retained matches.
 
-A failure before the decision leaves both tables unchanged. If syncing
-the decision fails, the outcome is unknown and writes stop across the catalog.
-Reopen the database to recover the decision before retrying. A delete and a put in the same
-columnar table also share one batch.
+A failure before the decision leaves all tables unchanged. A decision
+sync error stops writes across the catalog. Reopen the catalog to
+resolve the decision.
 
-While a local journal cursor is open, a direct autocommit columnar
-`INSERT ... VALUES` with more rows than one journal batch uses a format
-0 staging file. Each chunk goes through the table journal. A reader
-can see the complete statement only after the last chunk. If apply
-stops early, reopen the database to finish the write before resuming
-promotion. This path requires explicit columns, a single primary key
-and directly encodable scalar values. It excludes `RETURNING`, conflict
-actions, secondary indexes, checks, triggers and foreign keys.
+With an open local journal cursor, a direct autocommit columnar
+`INSERT ... VALUES` larger than one journal batch uses a format 0 stage.
+Each chunk passes through the table journal. Readers see the statement
+only after the final chunk. After interrupted application, reopen the
+catalog before resuming [promotion](design/online-promotion.md).
+
+This path requires explicit columns, a single primary key and directly
+encodable scalar values. It excludes `RETURNING`, conflict actions,
+secondary indexes, checks, triggers and foreign keys.
 
 ### Large RF3 transactions
 
-An interactive transaction can touch more than 256 groups. The gateway
-indexes group IDs after the first 16 and retains metadata per group.
-An operator can still set a smaller admission limit. The replicated
-decision must fit one control command. The local coordinator journal
-encodes up to 4,096 participants.
+RF3 has no default per-shard transaction row limit. An interactive
+transaction can involve more than 256 groups. The gateway indexes group
+IDs after the first 16 and retains metadata per group. Operators can
+[set admission limits](reference/limits.md#limits-you-can-set).
+The replicated decision must fit one control command. The local
+coordinator journal encodes up to 4,096 participants.
 
-An RF3 transaction has no per-shard row limit. A Raft group whose share
-of the write set does not fit one replicated command stages it as
-[paged transaction targets](design/paged-transaction-targets.md): each
-page is one bounded command, the last page votes, and commit or abort
-releases the pages one by one, resuming from durable counters after a
-crash. An autocommit statement or default `COPY` too large for the
-one-request path reruns in its own interactive transaction. An
-interactive transaction tracks each distinct read and write. The gateway
-keeps the first 32,768 entries of each workspace structure and 16 MiB
-of keys and values on the heap. Each spills independently to the same
-scratch file. The gateway records undo for staged reads and writes only
-while a savepoint exists. At transaction end it closes the scratch file
-and releases its disk space. Across the process, one idle set of large
-write buffers can retain up to 4.25 MiB on 64-bit machines. One shared directory can also retain up to
-1,536 group slots with at most one write buffer per slot. Concurrent
-writers can each use their own workspace.
+A group stages a large write set as [paged transaction targets](design/paged-transaction-targets.md).
+Each page carries at most 256 distinct mutations per table and requires
+one consensus round. The last page records the vote. Commit or abort
+releases pages incrementally. After a crash, recovery resumes from
+durable page counters.
 
-A participant streams a large group's pages from a separate file
-and caches the state of up to 65,536 written or locked keys per group, evicting older
-ones. Reads and scans add no cached state. A snapshot older than a
-streamed commit restarts instead of reading history the gateway did
-not keep. Each page is one consensus round, so a large commit takes
-time in proportion to its size. Expiry follows progress, not age: the
-coordinator aborts a transaction only after it makes no progress for
-the idle timeout (five minutes by default). Only time with nothing in
-flight counts: a statement (DML, `MERGE`, or a query until its cursor
-is released), a read, scan or lock call, and a commit all hold the
-window open however long they run, even between transaction calls, and
-each restarts it when it ends. Renewing row-lock leases keeps the locks
-but does not restart the window. There is no total-lifetime limit.
+An autocommit statement or default `COPY` that exceeds the single-request
+limit reruns in an interactive transaction. Explicit [`COPY` chunking](api/pgwire.md#writes-on-the-cluster-endpoint)
+commits chunks independently.
 
-A row lock (`SELECT ... FOR UPDATE` or `SHARE`) has a lease of the idle
-timeout plus a quarter. With idle expiry off, the lease is 30 seconds
-plus a quarter. No timer renews it. The transaction renews it inline
-when a statement ends and when a read, scan or lock call starts, but
-only once what is left no longer covers a full idle window. That is at
-most one renewal per quarter window of activity, and none per
-statement. A lock therefore outlives its holder's idle window.
+#### Workspace and spill limits
 
-The shard names the holder when it refuses a lock, so a waiter does not
-wait out the lease of a holder that is gone:
-- A holder on the same gateway that sat idle past its timeout is aborted
-  by the waiter at once. A waiter already parked behind a live holder
-  parks only until that holder's idle window would end, then checks it
-  again.
-- A holder on another gateway that also wrote rows has a transaction
-  record. The waiter parks until the record's lease runs out, then
-  settles the record as recovery would and releases the holder's locks.
-- A holder that only locked rows and whose gateway is lost has no
-  record. Its waiters take the lock once the lock lease runs out.
+| Resource | Behavior |
+| --- | --- |
+| [Gateway workspace](../internal/distributedtxn/workspace_spill.go) | The gateway keeps up to 32,768 entries per structure and 16 MiB of keys and values on the heap. Each structure spills independently to a shared scratch file. |
+| Savepoints | The gateway retains undo records for staged reads and writes only while a savepoint exists. |
+| [Participant](../gateway/replicated_participant_stream.go) | Large groups stream pages from a separate file. Each group caches up to 65,536 written or locked key states. Older entries are evicted. Reads and scans add no cached key state. |
+| [Idle buffers](../internal/distributedtxn/workspace_reuse.go) | On 64-bit systems, one idle set of large write buffers can retain up to 4.25 MiB per process. One shared directory can retain up to 1,536 group slots with at most one write buffer per slot. |
 
-A waiter that already holds locks parks only until its own renewal
-is due. It then renews and parks again, so its own locks never lapse
-while it waits. None of these parks polls: each ends at a deadline the
-waiter already knows, or as soon as the holder releases. A lock can still be lost: its lease lapses, or a new
-leader drops the lock table. This is not reported at once. Commit checks
-each locked row's preimage by digest, so a row that another transaction
-changed meanwhile fails the commit with `40001`. With idle expiry off, a
-transaction that holds locks and stays idle for longer than the lease
-can therefore lose them to a waiter.
+Concurrent writers can each use a workspace. Transaction completion
+closes the scratch file and releases its disk space. A full scratch disk
+returns `53100`. Some [statement scans](design/distributed-transactions.md#statement-scans-and-the-write-fence)
+still materialize inputs in memory. A snapshot that requires unavailable
+history from before a streamed commit must restart.
 
-No background task enforces the timeout. The first operation that meets
-an expired transaction aborts it inline, releasing its row locks and
-any staged intents:
-- the transaction's own next statement, which then fails with SQLSTATE
-  `25P03`;
-- a later `BEGIN` on the same gateway. Each one checks the slot its new
-  transaction joins, and transaction IDs visit every slot in turn, so an
-  abandoned transaction does not hold back garbage collection;
-- another transaction on the same gateway that meets its intent or
-  waits on its row lock.
+#### Idle timeout
 
-Garbage collection of the gateway's cached MVCC history has no ticker
-either. Every commit prunes the history of the keys it wrote. The cutoff
-is the oldest read timestamp of an active transaction, refreshed on every
-1,024th operation on the group. A group that tracks more than 4,096 keys
-also sweeps all of them on that operation.
+The gateway's [default idle timeout](../internal/gatewayruntime/runtime_lifecycle.go)
+is five minutes. There is no total lifetime limit. Only time without
+an in-flight operation counts toward expiry. Statements, reads, scans,
+lock calls and commits restart the idle interval on completion. A query
+remains active until the caller releases its cursor. Row-lock renewal
+alone does not reset the interval.
 
-An expired transaction is not counted as active. An abandoned
-transaction of another gateway is settled by the replicated record's
-recovery instead.
+The coordinator [enforces expiry inline](../internal/distributedtxn/interactive_active.go).
+The first operation that detects expiry aborts the transaction and
+releases its locks and staged intents.
 
-See the staging formats ([records](../sql/driver/staged_commit.go),
-[spill stage](../sql/driver/tx_stage.go)) and their crash tests
-([records](../sql/driver/staged_commit_test.go),
-[spill stage](../sql/driver/tx_stage_test.go)).
+- The expired transaction's next statement fails with SQLSTATE `25P03`.
+- A later `BEGIN` on the same gateway checks the slot assigned to the
+  new transaction. Successive transaction IDs visit every slot.
+- A conflicting transaction on the same gateway can detect expiry
+  through a staged intent or a row lock.
+
+Another gateway resolves abandoned work through the
+[replicated transaction record](#gateway-failure).
+
+#### Row-lock leases
+
+A [row lock](../internal/distributedtxn/row_lock.go) acquired by
+`SELECT ... FOR UPDATE` or `FOR SHARE` has a lease of 1.25 times the
+idle timeout. With idle expiry disabled, the base interval is 30 seconds.
+The lease still includes the additional quarter interval.
+
+The transaction checks for renewal at statement completion and at the
+start of reads, scans and lock calls. It renews when the remaining lease
+can no longer cover a full base interval. No background timer renews
+locks.
+
+| Lock holder | Waiter behavior |
+| --- | --- |
+| Same gateway | Abort an idle-expired holder. For an active holder, wait for release or its idle deadline and recheck. |
+| Other gateway with a transaction record | Wait for the record lease to expire. Resolve the decision and release the locks. |
+| Lost gateway with locks but no writes | Acquire the lock after its lease expires. No transaction record exists. |
+
+A waiter holding locks wakes in time to renew its own leases. Waits end
+on release or a known deadline. A lease lapse or leader change can
+invalidate a lock without immediate notification. Commit validates each
+locked row's preimage by digest. A changed row causes `40001`. With idle
+expiry disabled, an idle transaction can outlive its locks.
+
+#### MVCC history
+
+Each commit prunes cached history for the keys it wrote. Every 1,024th
+operation on a group refreshes the cutoff from the oldest active read
+timestamp. Groups tracking more than 4,096 keys also sweep all keys on
+that operation. Expired transactions do not retain history.
 
 ## Storage guarantees
 
-In-memory writes disappear when their database closes. Local file commits
-use [recovery journals and a decision log](durability.md). The storage
-engine also exposes lower-level batch publication through `store.UpdateTables`
-and `durable.Database.Update`. See the [capability matrix](capabilities.md)
-for supported index and durability combinations.
+| Storage | Publication and recovery |
+| --- | --- |
+| Memory | Closing the database discards all writes. |
+| File catalog | [Redo journals and a decision log](durability.md) protect local commits. Staged commits use the recovery file described above. |
+| RF3 | [Raft majorities](design/replication.md) persist commands. A durable decision controls release of coordinated changes. |
 
-At the storage layer, `Table.Update` provides logical failure-atomic publication
-of rows and exact indexes. Preparing a split can publish a content-equivalent
-topology generation before a later step fails. `Generation` may advance
-even when the batch changes no rows.
+The storage layer exposes batch publication through `store.UpdateTables`
+and `durable.Database.Update`. The [capability matrix](capabilities.md)
+lists supported index and durability combinations.
 
-See [SQL isolation tests](../sql/driver/isolation_test.go),
-[storage crash tests](../store/durable/store_database_txn_crash_test.go)
-and [gateway sessions](../gateway/sql_session.go).
+`Table.Update` publishes rows and exact indexes atomically. A preparatory
+split can publish a different page layout without changing row contents.
+`Generation` can therefore advance even when a batch fails.
+
+[SQL isolation tests](../sql/driver/isolation_test.go) · [Storage crash tests](../store/durable/store_database_txn_crash_test.go) · [Gateway sessions](../gateway/sql_session.go)

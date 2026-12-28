@@ -351,22 +351,13 @@ func (m *alpMeta) unpackMantissas(dst []int64) {
 	}
 }
 
-func decodeALPColumn(batch *Batch, col *Column, rows int, data []byte) error {
+func (batch *Batch) decodeALPColumn(col *Column, rows int, data []byte) error {
 	m, err := parseALPMeta(data, rows)
 	if err != nil {
 		return err
 	}
-	var mantissas []int64
-	if batch != nil {
-		if cap(batch.auxI64) < rows {
-			batch.auxI64 = make([]int64, rows)
-		} else {
-			batch.auxI64 = batch.auxI64[:rows]
-		}
-		mantissas = batch.auxI64
-	} else {
-		mantissas = make([]int64, rows)
-	}
+	batch.auxI64 = growScratch(batch.auxI64, rows)
+	mantissas := batch.auxI64
 	m.unpackMantissas(mantissas)
 
 	col.resizeF64(rows)
@@ -384,7 +375,7 @@ func decodeALPColumn(batch *Batch, col *Column, rows int, data []byte) error {
 	return nil
 }
 
-func decodeALPRow(batch *Batch, col *Column, rows, rowIdx int, data []byte) error {
+func (batch *Batch) decodeALPRow(col *Column, rows, rowIdx int, data []byte) error {
 	m, err := parseALPMeta(data, rows)
 	if err != nil {
 		return err
@@ -415,17 +406,8 @@ func decodeALPRow(batch *Batch, col *Column, rows, rowIdx int, data []byte) erro
 		col.Rows = 1
 		return nil
 	}
-	var mantissas []int64
-	if batch != nil {
-		if cap(batch.auxI64) < rows {
-			batch.auxI64 = make([]int64, rows)
-		} else {
-			batch.auxI64 = batch.auxI64[:rows]
-		}
-		mantissas = batch.auxI64
-	} else {
-		mantissas = make([]int64, rows)
-	}
+	batch.auxI64 = growScratch(batch.auxI64, rows)
+	mantissas := batch.auxI64
 	m.unpackMantissas(mantissas)
 	col.F64[0] = alpDequantize(mantissas[rowIdx], m.exp, m.fac)
 	col.Rows = 1
@@ -437,7 +419,7 @@ func decodeALPRow(batch *Batch, col *Column, rows, rowIdx int, data []byte) erro
 // For mode 0 (FOR), each row is unpacked in O(1) bit extraction; for mode 1
 // (DeltaFOR), a streaming integer prefix sum stops at sel[len(sel)-1] with
 // zero full-column float64 conversions or allocations.
-func decodeALPSelectedRows(col *Column, rows int, sel []uint32, nullData []byte, hasNulls bool, data []byte) error {
+func (col *Column) decodeALPSelectedRows(rows int, sel []uint32, nullData []byte, hasNulls bool, data []byte) error {
 	m, err := parseALPMeta(data, rows)
 	if err != nil {
 		return err
@@ -445,7 +427,6 @@ func decodeALPSelectedRows(col *Column, rows int, sel []uint32, nullData []byte,
 	n := len(sel)
 	col.resizeF64(n)
 	col.resizeNulls(n)
-	clear(col.Nulls)
 	col.hasNulls = false
 	dst := col.F64
 	if n == 0 {

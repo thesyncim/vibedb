@@ -543,7 +543,7 @@ func (r *sqlCursorRegistry) refusedStep(request *ReplicatedRequest, inner *Shard
 			return
 		}
 		inner = acquirePooledShardRequest()
-		defer releasePooledShardRequest(inner)
+		defer inner.releaseToPool()
 		if decodeReplicatedSQLRequestInto(request.Query, inner) != nil {
 			return
 		}
@@ -717,10 +717,10 @@ func (server *ReplicatedServer) stepSQLCursor(
 	// Only a missing or busy cursor needs a status lookup.
 	if c != nil {
 		state = c.state
-	} else if !validReplicatedMemberState(state) {
+	} else if !state.valid() {
 		probed, probeErr := server.owner.Probe(ctx, request.Fence.Group)
-		if probeErr != nil || !replicatedSQLRequestMatchesState(request, inner, probed) {
-			return replicatedReadSourceGoneResponseInto(dst)
+		if probeErr != nil || !request.sqlMatchesState(inner, probed) {
+			return dst.readSourceGone()
 		}
 		state = replicatedWireState(probed)
 	}
@@ -728,14 +728,14 @@ func (server *ReplicatedServer) stepSQLCursor(
 		if c != nil {
 			server.cursors.finish(c, false)
 		}
-		return sqlCursorTerminal(state, &ShardResponse{Kind: ResponseRows}, semanticDirect, dst)
+		return state.sqlCursorTerminal(&ShardResponse{Kind: ResponseRows}, semanticDirect, dst)
 	}
 	if c == nil {
 		msg := "shardservice: SQL cursor is gone"
 		if err != nil {
 			msg = err.Error()
 		}
-		return sqlCursorTerminal(state, NewErrorResponse(ErrorCursorLost, msg), semanticDirect, dst)
+		return state.sqlCursorTerminal(NewErrorResponse(ErrorCursorLost, msg), semanticDirect, dst)
 	}
 	var response *ReplicatedResponse
 	var more bool
@@ -753,19 +753,19 @@ func (server *ReplicatedServer) stepSQLCursor(
 		err = c.memoryError(err)
 		server.cursors.finish(c, false)
 		if replicatedReadSourceGone(ctx, err) {
-			return replicatedReadSourceGoneResponseInto(dst)
+			return dst.readSourceGone()
 		}
-		return sqlCursorTerminal(state, classifyError(replicatedSQLContextError(ctx, err)), semanticDirect, dst)
+		return state.sqlCursorTerminal(classifyError(replicatedSQLContextError(ctx, err)), semanticDirect, dst)
 	}
 	server.cursors.finish(c, more)
 	return response
 }
 
-func sqlCursorTerminal(state ReplicatedMemberState, result *ShardResponse, semanticDirect bool, dst *ReplicatedResponse) *ReplicatedResponse {
-	if state.Applied == 0 || !validReplicatedMemberState(state) {
-		return replicatedReadSourceGoneResponseInto(dst)
+func (state ReplicatedMemberState) sqlCursorTerminal(result *ShardResponse, semanticDirect bool, dst *ReplicatedResponse) *ReplicatedResponse {
+	if state.Applied == 0 || !state.valid() {
+		return dst.readSourceGone()
 	}
-	response := ensureReplicatedResponse(dst)
+	response := dst.ensure()
 	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: state, ReadApplied: state.Applied}
 	if semanticDirect {
 		response.sqlResult, response.sqlOwned = result, true
@@ -840,7 +840,7 @@ fill:
 	if more {
 		cursorID = c.id
 	}
-	response := ensureReplicatedResponse(dst)
+	response := dst.ensure()
 	*response = ReplicatedResponse{Kind: ReplicatedQueryResult, HasState: true, State: c.state, ReadApplied: c.readApplied}
 	if semanticDirect {
 		result := &ShardResponse{Kind: ResponseRows, Columns: c.columns, Rows: page.rows, CursorID: cursorID}
@@ -939,7 +939,7 @@ func (r *ShardRequest) CursorEligible() bool {
 	}
 	probe := *r
 	probe.Cursor = SQLCursorRequest{Op: SQLCursorOpen, PageBytes: 1}
-	return validSQLCursorRequest(&probe)
+	return probe.validSQLCursor()
 }
 
 // SQLCursorPages reports the cursor pages served after first pages.

@@ -3,8 +3,6 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
-	"hash/crc32"
 	"math"
 	"math/bits"
 	"sync"
@@ -15,24 +13,17 @@ import (
 // and soft statistical correlations under a single deterministic, epoch-scoped
 // rank-arena representation protected by Castagnoli CRC32C.
 const (
-	cmdlMagic0 = 'C'
-	cmdlMagic1 = 'M'
-	cmdlMagic2 = 'D'
-	cmdlMagic3 = 'L'
-
+	cmdlMagic             = "CMDL"
 	cmdlVersion     uint8 = 1
 	cmdlMaxInDegree       = 2
 	cmdlMaxDepth          = 3
 	cmdlHeaderLen         = 24
-	cmdlTrailerLen        = 4
 	cmdlMaxCols           = 256
 	cmdlMaxArena          = 1 << 22
 	cmdlNoParent          = ^uint32(0)
 )
 
 var (
-	condCRCTable = crc32c.Table
-
 	// ErrCondCorrupt reports a corrupt or invalid conditional model or column frame.
 	ErrCondCorrupt = errors.New("codec: corrupt conditional code domain frame")
 	// ErrCondCycle reports a cycle in the conditional dependency DAG.
@@ -183,16 +174,16 @@ func copyU32Into(dst, src []uint32) []uint32 {
 // columns. All columns must have identical row length n.
 func LearnCondModel(cols [][]uint32, cards []uint32, opts CondLearnOptions) (*CondModel, error) {
 	model := &CondModel{}
-	if err := LearnCondModelInto(model, cols, cards, opts); err != nil {
+	if err := model.Learn(cols, cards, opts); err != nil {
 		return nil, err
 	}
 	return model, nil
 }
 
-// LearnCondModelInto learns a table-level MDL Bayes-net DAG into dst, reusing
+// Learn fits a table-level MDL Bayes-net DAG into dst, reusing
 // dst.Edges, dst.Depth, and edge RankOff/Arena backing arrays so warm calls
 // allocate zero heap bytes. All columns must have identical row length n.
-func LearnCondModelInto(dst *CondModel, cols [][]uint32, cards []uint32, opts CondLearnOptions) error {
+func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptions) error {
 	if dst == nil {
 		return ErrCondInvalid
 	}
@@ -314,7 +305,7 @@ func LearnCondModelInto(dst *CondModel, cols [][]uint32, cards []uint32, opts Co
 				if p0 == child || cards[p0] <= 1 {
 					continue
 				}
-				if cards[p0] > 4096 || wouldCreateCycleOrExceedDepth(model, child, p0, -1, opts.MaxDepth) {
+				if cards[p0] > 4096 || model.wouldCreateCycleOrExceedDepth(child, p0, -1, opts.MaxDepth) {
 					continue
 				}
 				cand, gain := evalCandidateEdge(cols, cards, child, p0, -1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits, sc)
@@ -344,7 +335,7 @@ func LearnCondModelInto(dst *CondModel, cols [][]uint32, cards []uint32, opts Co
 						if uint64(cards[p0])*uint64(cards[p1]) > 4096 {
 							continue
 						}
-						if wouldCreateCycleOrExceedDepth(model, child, p0, p1, opts.MaxDepth) {
+						if model.wouldCreateCycleOrExceedDepth(child, p0, p1, opts.MaxDepth) {
 							continue
 						}
 						cand, gain := evalCandidateEdge(cols, cards, child, p0, p1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits, sc)
@@ -368,7 +359,7 @@ func LearnCondModelInto(dst *CondModel, cols [][]uint32, cards []uint32, opts Co
 		bestEdge.RankOff = copyU32Into(model.Edges[bestChild].RankOff, sc.bestRankOff)
 		bestEdge.Arena = copyU32Into(model.Edges[bestChild].Arena, sc.bestArena)
 		model.Edges[bestChild] = bestEdge
-		recomputeDepths(model)
+		model.recomputeDepths()
 	}
 	return nil
 }
@@ -544,7 +535,7 @@ func sortedCodesByCountInto(dst, counts []uint32) []uint32 {
 	return dst
 }
 
-func wouldCreateCycleOrExceedDepth(m *CondModel, child, p0, p1, maxDepth int) bool {
+func (m *CondModel) wouldCreateCycleOrExceedDepth(child, p0, p1, maxDepth int) bool {
 	saved := m.Edges[child]
 	m.Edges[child].ParentCount = 1
 	m.Edges[child].Parent0 = uint32(p0)
@@ -625,7 +616,7 @@ func condValidateDFS(u int, edges []CondEdge, state []uint8, depth []int, maxDep
 	return d, nil
 }
 
-func recomputeDepths(m *CondModel) {
+func (m *CondModel) recomputeDepths() {
 	n := len(m.Edges)
 	if cap(m.Depth) < n {
 		m.Depth = make([]uint8, n)
@@ -662,7 +653,7 @@ func (m *CondModel) MarshalModelInto(dst []byte) ([]byte, error) {
 		return nil, err
 	}
 	start := len(dst)
-	dst = append(dst, cmdlMagic0, cmdlMagic1, cmdlMagic2, cmdlMagic3, cmdlVersion, 0, cmdlMaxInDegree, cmdlMaxDepth)
+	dst = append(dst, cmdlMagic[0], cmdlMagic[1], cmdlMagic[2], cmdlMagic[3], cmdlVersion, 0, cmdlMaxInDegree, cmdlMaxDepth)
 	dst = binary.LittleEndian.AppendUint64(dst, m.Epoch)
 	dst = binary.LittleEndian.AppendUint32(dst, m.Cols)
 	dst = binary.LittleEndian.AppendUint32(dst, 0)
@@ -685,35 +676,29 @@ func (m *CondModel) MarshalModelInto(dst []byte) ([]byte, error) {
 			dst = binary.LittleEndian.AppendUint32(dst, code)
 		}
 	}
-	crc := crc32.Checksum(dst[start:], condCRCTable)
-	dst = binary.LittleEndian.AppendUint32(dst, crc)
-	return dst, nil
+	return appendFrameCRC(dst, start), nil
 }
 
 // OpenCondModel validates a CMDL model frame (magic, version, CRC32C, cycles,
 // depth > 3, and out-of-bounds arena indices) and returns an immutable CondModel.
 func OpenCondModel(src []byte) (*CondModel, error) {
 	m := &CondModel{}
-	if err := OpenCondModelInto(m, src); err != nil {
+	if err := m.Open(src); err != nil {
 		return nil, err
 	}
 	return m, nil
 }
 
-// OpenCondModelInto validates a CMDL model frame and populates dst, reusing
+// Open validates a CMDL model frame and populates dst, reusing
 // dst.Edges and nested slices for 0 B/op, 0 allocs/op warm opens.
-func OpenCondModelInto(dst *CondModel, src []byte) error {
-	if dst == nil || len(src) < cmdlHeaderLen+cmdlTrailerLen {
+func (dst *CondModel) Open(src []byte) error {
+	if dst == nil || len(src) < cmdlHeaderLen+frameCRCLen {
 		return ErrCondCorrupt
 	}
-	if src[0] != cmdlMagic0 || src[1] != cmdlMagic1 || src[2] != cmdlMagic2 || src[3] != cmdlMagic3 {
+	if string(src[:4]) != cmdlMagic || src[4] != cmdlVersion || src[5] != 0 || src[6] != cmdlMaxInDegree || src[7] != cmdlMaxDepth {
 		return ErrCondCorrupt
 	}
-	if src[4] != cmdlVersion || src[5] != 0 || src[6] != cmdlMaxInDegree || src[7] != cmdlMaxDepth {
-		return ErrCondCorrupt
-	}
-	wantCRC := binary.LittleEndian.Uint32(src[len(src)-cmdlTrailerLen:])
-	if crc32.Checksum(src[:len(src)-cmdlTrailerLen], condCRCTable) != wantCRC {
+	if !validCRC(src) {
 		return ErrCondCorrupt
 	}
 	epoch := binary.LittleEndian.Uint64(src[8:])
@@ -722,7 +707,7 @@ func OpenCondModelInto(dst *CondModel, src []byte) error {
 	if nCols == 0 || nCols > cmdlMaxCols || reserved != 0 {
 		return ErrCondCorrupt
 	}
-	body := src[cmdlHeaderLen : len(src)-cmdlTrailerLen]
+	body := src[cmdlHeaderLen : len(src)-frameCRCLen]
 	pos := 0
 	edges := dst.Edges
 	if cap(edges) < int(nCols) {
@@ -807,6 +792,6 @@ func OpenCondModelInto(dst *CondModel, src []byte) error {
 	dst.Epoch = epoch
 	dst.Cols = nCols
 	dst.Edges = edges
-	recomputeDepths(dst)
+	dst.recomputeDepths()
 	return nil
 }

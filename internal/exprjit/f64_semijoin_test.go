@@ -226,7 +226,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		}
 
 		// ARM64 NEON
-		wN, _, err := EmitARM64F64NEON(vp)
+		wN, _, err := vp.EmitARM64F64NEON()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitARM64F64NEON: %v", iter, err)
 		}
@@ -243,7 +243,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		totalChecks++
 
 		// AMD64 AVX2
-		cA, err := EmitAMD64F64AVX2(vp)
+		cA, err := vp.EmitAMD64F64AVX2()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitAMD64F64AVX2: %v", iter, err)
 		}
@@ -260,7 +260,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		totalChecks++
 
 		// ARM64 scalar FP
-		wS, _, err := EmitARM64F64(vp)
+		wS, _, err := vp.EmitARM64F64()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -276,7 +276,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		totalChecks++
 
 		// AMD64 scalar FP
-		cS, err := EmitAMD64F64(vp)
+		cS, err := vp.EmitAMD64F64()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,7 +292,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		totalChecks++
 
 		// RV64D scalar FP
-		wR, _, err := EmitRISCV64F64(vp)
+		wR, _, err := vp.EmitRISCV64F64()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -372,7 +372,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		}
 
 		// ARM64 scalar FP emu
-		wA, _, err := EmitARM64F64(vp)
+		wA, _, err := vp.EmitARM64F64()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -390,7 +390,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		totalChecks++
 
 		// AMD64 scalar FP emu
-		cX, err := EmitAMD64F64(vp)
+		cX, err := vp.EmitAMD64F64()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -408,7 +408,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		totalChecks++
 
 		// RV64D scalar FP emu
-		wR, _, err := EmitRISCV64F64(vp)
+		wR, _, err := vp.EmitRISCV64F64()
 		if errors.Is(err, ErrUnsupported) {
 			continue
 		}

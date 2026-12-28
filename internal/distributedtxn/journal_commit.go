@@ -441,7 +441,7 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 			status: op.status,
 			stage:  bytes.Clone(op.raw),
 		}
-		renewRecoveryLocked(j.coordinators[op.id], journalNow())
+		j.coordinators[op.id].renewRecoveryLocked(journalNow())
 		j.controlReserve += op.reserve
 	case journalManifestSegment:
 		manifest := j.manifests[op.id]
@@ -459,24 +459,24 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 		manifest.segments = append(manifest.segments, bytes.Clone(op.raw))
 		j.manifestBytes += op.manifest
 		// A segment is its owner's progress.
-		renewRecoveryLocked(j.coordinators[op.id], journalNow())
+		j.coordinators[op.id].renewRecoveryLocked(journalNow())
 	case journalManifestCoordinatorStage:
 		j.coordinators[op.id] = &journalRecord{
 			status: op.status, stage: bytes.Clone(op.raw),
 			manifest: op.manifestDesc, hasManifest: true,
 		}
-		renewRecoveryLocked(j.coordinators[op.id], journalNow())
+		j.coordinators[op.id].renewRecoveryLocked(journalNow())
 		j.manifests[op.id] = &journalManifest{}
 		j.controlReserve += op.reserve
 	case journalManifestCoordinatorSeal:
 		record := j.coordinators[op.id]
 		j.replaceControlReserveLocked(
-			coordinatorStatusControlReserve(record.status, true),
-			coordinatorControlReserve(op.coordNext, true),
+			record.status.CoordinatorState.controlReserve(true),
+			op.coordNext.controlReserve(true),
 		)
 		record.status.Revision++
 		record.status.CoordinatorState = op.coordNext
-		renewRecoveryLocked(record, journalNow())
+		record.renewRecoveryLocked(journalNow())
 	case journalTargetStage:
 		j.targets[op.id] = &journalRecord{
 			status: op.status, stage: bytes.Clone(op.raw),
@@ -487,8 +487,8 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 	case journalCoordinatorTransition:
 		record := j.coordinators[op.id]
 		j.replaceControlReserveLocked(
-			coordinatorStatusControlReserve(record.status, record.hasManifest),
-			coordinatorControlReserve(op.coordNext, record.hasManifest),
+			record.status.CoordinatorState.controlReserve(record.hasManifest),
+			op.coordNext.controlReserve(record.hasManifest),
 		)
 		record.status.Revision++
 		record.status.CoordinatorState = op.coordNext
@@ -498,8 +498,8 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 	case journalTargetTransition:
 		record := j.targets[op.id]
 		j.replaceControlReserveLocked(
-			targetControlReserve(record.status.TargetState),
-			targetControlReserve(op.targetNext),
+			record.status.TargetState.controlReserve(),
+			op.targetNext.controlReserve(),
 		)
 		record.status.Revision++
 		record.status.TargetState = op.targetNext

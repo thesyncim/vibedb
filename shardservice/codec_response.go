@@ -21,7 +21,7 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 	}
 	e := newFrameEncoder(f.arena, len(resp.Exchange.Batch.Data))
 	defer func() { f.arena = keepFrameArena(e.b) }()
-	if err := appendShardResponse(&e, resp); err != nil {
+	if err := e.shardResponse(resp); err != nil {
 		return err
 	}
 	return writeEncodedFrame(w, tagResponse, e.b)
@@ -29,8 +29,8 @@ func (f *FrameEncoder) EncodeResponse(w io.Writer, resp *ShardResponse) error {
 
 var errNilResponse = errors.New("shardservice: a nil response cannot be encoded")
 
-// appendShardResponse appends the body of resp's frame.
-func appendShardResponse(e *encbuf, resp *ShardResponse) error {
+// shardResponse appends the body of resp's frame.
+func (e *encbuf) shardResponse(resp *ShardResponse) error {
 	if resp == nil {
 		return errNilResponse
 	}
@@ -40,7 +40,7 @@ func appendShardResponse(e *encbuf, resp *ShardResponse) error {
 	if resp.HasReadPosition && !resp.Kind.carriesReadPosition(resp.RowBatch.Final) {
 		return errUnexpectedReadPosition
 	}
-	if err := validateTransactionReply(resp.Transaction); err != nil {
+	if err := resp.Transaction.validate(); err != nil {
 		return err
 	}
 	if resp.Kind == ResponseRowBatch && resp.Transaction.Role != TransactionRoleNone {
@@ -67,14 +67,14 @@ func appendShardResponse(e *encbuf, resp *ShardResponse) error {
 	e.u8(uint8(resp.Kind))
 	switch resp.Kind {
 	case ResponseRows:
-		if err := appendResponseColumns(e, resp.Columns); err != nil {
+		if err := e.responseColumns(resp.Columns); err != nil {
 			return err
 		}
-		if err := appendResultRows(e, &resp.Rows, len(resp.Columns)); err != nil {
+		if err := e.resultRows(&resp.Rows, len(resp.Columns)); err != nil {
 			return err
 		}
 	case ResponseRecords:
-		if err := appendResponseColumns(e, resp.Columns); err != nil {
+		if err := e.responseColumns(resp.Columns); err != nil {
 			return err
 		}
 		if len(resp.Records) > maxRows {
@@ -120,7 +120,7 @@ func appendShardResponse(e *encbuf, resp *ShardResponse) error {
 			e.str(resp.Columns[i].Name)
 			e.u32(uint32(resp.Columns[i].TypeOID))
 		}
-		if err := appendResultRows(e, &resp.Rows, int(batch.ColumnCount)); err != nil {
+		if err := e.resultRows(&resp.Rows, int(batch.ColumnCount)); err != nil {
 			return err
 		}
 	case ResponseCompletion:
@@ -146,11 +146,11 @@ func appendShardResponse(e *encbuf, resp *ShardResponse) error {
 	}
 	if resp.Exchange.present() {
 		e.u8(exchangeMarker)
-		encodeExchangeReply(e, resp.Exchange)
+		e.exchangeReply(resp.Exchange)
 	}
 	if resp.Transaction.Role != TransactionRoleNone {
 		e.u8(transactionMarker)
-		encodeTransactionReply(e, resp.Transaction)
+		e.transactionReply(resp.Transaction)
 	}
 	if obs := resp.ObservedTimestamp(); !obs.IsEmpty() {
 		e.u8(observedTimestampMarker)
@@ -166,7 +166,7 @@ func appendShardResponse(e *encbuf, resp *ShardResponse) error {
 	return e.err
 }
 
-func appendResponseColumns(e *encbuf, columns []Column) error {
+func (e *encbuf) responseColumns(columns []Column) error {
 	if len(columns) > maxColumns {
 		return errFieldTooLarge
 	}
@@ -387,7 +387,7 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace, bounds res
 	}
 	if len(d.b) != 0 && d.b[0] == exchangeMarker {
 		d.u8()
-		resp.Exchange, err = decodeExchangeReply(&d)
+		resp.Exchange, err = d.exchangeReply()
 		if err != nil {
 			return nil, err
 		}
@@ -398,7 +398,7 @@ func decodeResponseBodyInto(body []byte, ws *ResponseDecodeWorkspace, bounds res
 	}
 	if len(d.b) != 0 && d.b[0] == transactionMarker {
 		d.u8()
-		resp.Transaction, err = decodeTransactionReply(&d)
+		resp.Transaction, err = d.transactionReply()
 		if err != nil {
 			return nil, err
 		}

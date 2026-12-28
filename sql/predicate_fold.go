@@ -16,7 +16,7 @@ func (p *Parser) compareWithScalarRight(
 	op CmpOp, agg AggKind, path *PathExpr, right *ScalarExpr, operatorPos, pos int,
 ) *Expr {
 	e := p.exprs.one()
-	if value, ok := directTypedConstantOperand(right); ok {
+	if value, ok := right.directTypedConstantOperand(); ok {
 		*e = Expr{Kind: ExprCompare, Op: op, Agg: agg, Column: -1, Path: path, Value: value, Pos: pos}
 		return e
 	}
@@ -27,7 +27,7 @@ func (p *Parser) compareWithScalarRight(
 	if right.Kind == ScalarCast && right.Cast == ScalarCastText && right.Left != nil &&
 		right.Left.Kind == ScalarLiteral && right.Left.Value.Kind == OperandString {
 		val := right.Left.Value
-		val.Type = castLiteralType(right)
+		val.Type = right.castLiteralType()
 		if op >= OpEq && op <= OpGe {
 			switch right.CastHint {
 			case ScalarCastHintTimestamptz:
@@ -56,52 +56,52 @@ func (p *Parser) compareWithScalarRight(
 // lowerConstantPathComparison keeps typed constants and reversed numeric
 // comparisons on the same path/literal plan as their forward forms. This
 // lets the join planner filter a table before building intermediate rows.
-func lowerConstantPathComparison(node *Expr) bool {
-	if node == nil || node.Kind != ExprScalarCompare {
+func (e *Expr) lowerConstantPathComparison() bool {
+	if e == nil || e.Kind != ExprScalarCompare {
 		return false
 	}
-	if path, ok := scalarPathExpression(node.ScalarLeft); ok {
-		if value, typed := directTypedConstantOperand(node.ScalarRight); typed {
-			*node = Expr{
-				Kind: ExprCompare, Op: node.Op, Column: -1,
-				Path: path, Value: value, Pos: node.Pos,
+	if path := e.ScalarLeft.asPath(); path != nil {
+		if value, typed := e.ScalarRight.directTypedConstantOperand(); typed {
+			*e = Expr{
+				Kind: ExprCompare, Op: e.Op, Column: -1,
+				Path: path, Value: value, Pos: e.Pos,
 			}
 			return true
 		}
 		return false
 	}
-	path, ok := scalarPathExpression(node.ScalarRight)
-	if !ok {
+	path := e.ScalarRight.asPath()
+	if path == nil {
 		return false
 	}
-	value, typed, ok := foldTypedConstantOperand(node.ScalarLeft)
+	value, typed, ok := e.ScalarLeft.foldTypedConstantOperand()
 	if !ok || (!typed && value.Kind != OperandNumber) {
 		return false
 	}
-	*node = Expr{
-		Kind: ExprCompare, Op: reverseComparisonOp(node.Op), Column: -1,
-		Path: path, Value: value, Pos: node.Pos,
+	*e = Expr{
+		Kind: ExprCompare, Op: reverseComparisonOp(e.Op), Column: -1,
+		Path: path, Value: value, Pos: e.Pos,
 	}
 	return true
 }
 
-func scalarPathExpression(expr *ScalarExpr) (*PathExpr, bool) {
-	if expr == nil || expr.Kind != ScalarPath || expr.Path == nil {
-		return nil, false
+func (e *ScalarExpr) asPath() *PathExpr {
+	if e == nil || e.Kind != ScalarPath {
+		return nil
 	}
-	return expr.Path, true
+	return e.Path
 }
 
-func directTypedConstantOperand(expr *ScalarExpr) (Operand, bool) {
-	value, typed, ok := foldTypedConstantOperand(expr)
+func (e *ScalarExpr) directTypedConstantOperand() (Operand, bool) {
+	value, typed, ok := e.foldTypedConstantOperand()
 	return value, typed && ok
 }
 
 // castLiteralType is the type a cast in the text domain gives a string
 // constant: text for a string type. Any other type is stored as text too, and
 // its constant takes the type of the column it is compared with.
-func castLiteralType(cast *ScalarExpr) SQLType {
-	if cast.CastHint == ScalarCastHintNone {
+func (e *ScalarExpr) castLiteralType() SQLType {
+	if e.CastHint == ScalarCastHintNone {
 		return SQLTypeText
 	}
 	return SQLTypeUnknown
@@ -111,44 +111,44 @@ func castLiteralType(cast *ScalarExpr) SQLType {
 // chains. Successful allocation-free conversions can retain the native
 // path/literal predicate lane. Bad input on a valid outer cast deliberately
 // returns ok=false so execution remains lazy, including in dead CASE arms.
-func foldTypedConstantOperand(expr *ScalarExpr) (Operand, bool, bool) {
-	if expr == nil {
+func (e *ScalarExpr) foldTypedConstantOperand() (Operand, bool, bool) {
+	if e == nil {
 		return Operand{}, false, false
 	}
-	if expr.Kind == ScalarLiteral {
-		if expr.Value.Kind == OperandParam {
+	if e.Kind == ScalarLiteral {
+		if e.Value.Kind == OperandParam {
 			return Operand{}, false, false
 		}
-		return expr.Value, false, true
+		return e.Value, false, true
 	}
-	if expr.Kind == ScalarCast && expr.TypedConstant && expr.Cast == ScalarCastNumeric && expr.Left != nil && expr.Left.Kind == ScalarLiteral && expr.Left.Value.Kind == OperandNumber {
-		return expr.Left.Value, true, true
+	if e.Kind == ScalarCast && e.TypedConstant && e.Cast == ScalarCastNumeric && e.Left != nil && e.Left.Kind == ScalarLiteral && e.Left.Value.Kind == OperandNumber {
+		return e.Left.Value, true, true
 	}
-	if expr.Kind != ScalarCast ||
-		(expr.Cast != ScalarCastText && expr.Cast != ScalarCastBoolean) {
+	if e.Kind != ScalarCast ||
+		(e.Cast != ScalarCastText && e.Cast != ScalarCastBoolean) {
 		return Operand{}, false, false
 	}
-	value, typed, ok := foldTypedConstantOperand(expr.Left)
+	value, typed, ok := e.Left.foldTypedConstantOperand()
 	if !ok {
 		return Operand{}, typed, false
 	}
-	typed = typed || expr.TypedConstant
+	typed = typed || e.TypedConstant
 	if !typed {
 		return value, false, true
 	}
-	if expr.Cast == ScalarCastText {
+	if e.Cast == ScalarCastText {
 		switch value.Kind {
 		case OperandString:
-			value.Type = castLiteralType(expr)
+			value.Type = e.castLiteralType()
 			return value, true, true
 		case OperandBool:
 			text := "false"
 			if value.Bool {
 				text = "true"
 			}
-			return Operand{Kind: OperandString, Text: text, Type: castLiteralType(expr), Pos: expr.Pos}, true, true
+			return Operand{Kind: OperandString, Text: text, Type: e.castLiteralType(), Pos: e.Pos}, true, true
 		case OperandNumber:
-			return Operand{Kind: OperandString, Text: value.Text, Type: castLiteralType(expr), Pos: expr.Pos}, true, true
+			return Operand{Kind: OperandString, Text: value.Text, Type: e.castLiteralType(), Pos: e.Pos}, true, true
 		default:
 			return Operand{}, true, false
 		}
@@ -161,7 +161,7 @@ func foldTypedConstantOperand(expr *ScalarExpr) (Operand, bool, bool) {
 		if !valid {
 			return Operand{}, true, false
 		}
-		return Operand{Kind: OperandBool, Bool: boolean, Pos: expr.Pos}, true, true
+		return Operand{Kind: OperandBool, Bool: boolean, Pos: e.Pos}, true, true
 	default:
 		return Operand{}, true, false
 	}
@@ -338,7 +338,7 @@ func (p *Parser) parseTypedOperandAfterHead(
 	if err != nil {
 		return Operand{}, err
 	}
-	if folded, ok := directTypedConstantOperand(expr); ok {
+	if folded, ok := expr.directTypedConstantOperand(); ok {
 		return folded, nil
 	}
 	return Operand{}, newFeatureNotSupportedError(

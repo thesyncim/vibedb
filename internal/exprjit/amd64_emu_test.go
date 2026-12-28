@@ -912,11 +912,11 @@ func TestAMD64EmulatorDifferentialFuzz20000(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d VerifyIR: %v", iter, err)
 		}
-		codeNull, err := EmitAMD64(vp)
+		codeNull, err := vp.EmitAMD64()
 		if err != nil {
 			t.Fatalf("iter %d EmitAMD64: %v", iter, err)
 		}
-		codeNoNull, err := EmitAMD64NoNull(vp)
+		codeNoNull, err := vp.EmitAMD64NoNull()
 		if err != nil {
 			t.Fatalf("iter %d EmitAMD64NoNull: %v", iter, err)
 		}

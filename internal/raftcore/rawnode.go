@@ -74,19 +74,13 @@ func NewRawNode(config *Config) (*RawNode, error) {
 }
 
 func (rn *RawNode) nextHardState(r *raft) *pb.HardState {
+	var slot *hardStateSlab
 	if rn.asyncStorageWrites || StateTraceDeployed {
-		return r.hardState()
+		slot = new(hardStateSlab)
+	} else {
+		slot = &rn.hardStateSlots[rn.hardStateIdx&1]
 	}
-	s := &rn.hardStateSlots[rn.hardStateIdx&1]
-	s.term = r.Term
-	s.vote = r.Vote
-	s.commit = r.raftLog.committed
-	s.hs = pb.HardState{
-		Term:   &s.term,
-		Vote:   &s.vote,
-		Commit: &s.commit,
-	}
-	return &s.hs
+	return r.hardStateInto(slot)
 }
 
 // Tick advances the internal logical clock by a single tick.

@@ -344,7 +344,7 @@ func parseSettingSelectCancelable(
 			return nil, 0, false, nil
 		}
 		for {
-			arg, dollar, q, ok := parseSettingArg(&s, &nextPositional)
+			arg, dollar, q, ok := s.parseSettingArg(&nextPositional)
 			if !ok {
 				return nil, 0, true, newError(sqlstateFeatureNotSupported,
 					call.alias+" arguments must be literals, NULL, TRUE, FALSE or bound parameters")
@@ -366,7 +366,7 @@ func parseSettingSelectCancelable(
 			return nil, 0, true, newError(sqlstateUndefinedFunction,
 				fmt.Sprintf("function %s with %d arguments does not exist", call.alias, len(call.args)))
 		}
-		if alias, ok := parseAlias(&s); ok {
+		if alias, ok := s.parseAlias(); ok {
 			call.alias = alias
 		}
 		calls = append(calls, call)
@@ -389,7 +389,7 @@ func parseSettingSelectCancelable(
 
 // parseSettingArg reads one argument: a string literal, NULL, TRUE, FALSE,
 // $n or ?, with an optional string cast.
-func parseSettingArg(s *scanner, nextPositional *int) (arg pgNotifyArg, dollar, q, ok bool) {
+func (s *scanner) parseSettingArg(nextPositional *int) (arg pgNotifyArg, dollar, q, ok bool) {
 	s.skip()
 	if s.cancelErr != nil || s.pos >= len(s.src) {
 		return pgNotifyArg{}, false, false, false
@@ -425,7 +425,7 @@ func parseSettingArg(s *scanner, nextPositional *int) (arg pgNotifyArg, dollar, 
 			return pgNotifyArg{}, false, false, false
 		}
 	}
-	if err := skipOptionalPGNotifyCast(s); err != nil {
+	if err := s.skipOptionalPGNotifyCast(); err != nil {
 		return pgNotifyArg{}, false, false, false
 	}
 	return arg, dollar, q, true

@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/rowlock"
 )
 
 var _ ParticipantRowLocker = (*MemoryParticipantStore)(nil)
@@ -213,7 +214,7 @@ func (t *memRowLockTable) liveSlotLocked(sh *memRowLockShard, key []byte, now ti
 	}
 	slot.holders = slot.holders[:n]
 	if removed {
-		t.wakeSlotWaitersLocked(slot)
+		slot.wakeWaitersLocked()
 	}
 	if len(slot.holders) == 0 && len(slot.waiters) == 0 {
 		sh.releaseSlotLocked(key, slot, &t.active)
@@ -222,7 +223,7 @@ func (t *memRowLockTable) liveSlotLocked(sh *memRowLockShard, key []byte, now ti
 	return slot
 }
 
-func (t *memRowLockTable) wakeSlotWaitersLocked(slot *memRowLockSlot) {
+func (slot *memRowLockSlot) wakeWaitersLocked() {
 	for _, w := range slot.waiters {
 		select {
 		case w <- struct{}{}:
@@ -348,7 +349,7 @@ func (t *memRowLockTable) unlockShards(mask uint16) {
 	}
 }
 
-func (s *MemoryParticipantStore) getOrCreateLockTable(g *memoryGroupStore) *memRowLockTable {
+func (g *memoryGroupStore) getOrCreateLockTable() *memRowLockTable {
 	if lt := g.locks.Load(); lt != nil {
 		return lt
 	}
@@ -362,17 +363,13 @@ func (s *MemoryParticipantStore) getOrCreateLockTable(g *memoryGroupStore) *memR
 	return lt
 }
 
-func (s *MemoryParticipantStore) getLockTable(g *memoryGroupStore) *memRowLockTable {
-	return g.locks.Load()
-}
-
 // ReleaseRowLocks implements ParticipantRowLocker on MemoryParticipantStore.
 func (s *MemoryParticipantStore) ReleaseRowLocks(_ context.Context, groupID uint64, txnID uint64, keys [][]byte) error {
 	g := s.getGroup(groupID)
 	if g == nil {
 		return nil
 	}
-	lt := s.getLockTable(g)
+	lt := g.locks.Load()
 	if lt == nil || lt.active.Load() == 0 {
 		return nil
 	}
@@ -419,7 +416,7 @@ func (t *memRowLockTable) removeHolderLocked(sh *memRowLockShard, txnID uint64, 
 			n++
 		}
 		slot.holders = slot.holders[:n]
-		t.wakeSlotWaitersLocked(slot)
+		slot.wakeWaitersLocked()
 		if len(slot.holders) == 0 && len(slot.waiters) == 0 {
 			sh.releaseSlotLocked(k, slot, &t.active)
 		}
@@ -453,15 +450,12 @@ func (s *MemoryParticipantStore) RenewRowLocks(_ context.Context, groupID uint64
 	if g == nil {
 		return false, nil
 	}
-	lt := s.getLockTable(g)
+	lt := g.locks.Load()
 	if lt == nil {
 		return false, nil
 	}
-	if leaseTTL <= 0 {
-		leaseTTL = DefaultRowLockLeaseTTL
-	}
 	now := time.Now()
-	expires := now.Add(leaseTTL)
+	expires := now.Add(rowlock.LeaseTTL(leaseTTL))
 	active := false
 	var keyBuf [64]byte
 	for i := range lt.shards {
@@ -511,7 +505,7 @@ func (s *MemoryParticipantStore) VerifyRowLocks(_ context.Context, groupID uint6
 	if g == nil {
 		return RowLockResult{KeyCount: len(keys)}, nil
 	}
-	lt := s.getLockTable(g)
+	lt := g.locks.Load()
 	if lt == nil {
 		return RowLockResult{KeyCount: len(keys)}, nil
 	}
@@ -521,7 +515,7 @@ func (s *MemoryParticipantStore) VerifyRowLocks(_ context.Context, groupID uint6
 	}
 	lt.lockShards(shardMask)
 	now := time.Now()
-	bitmap := make([]byte, (len(keys)+7)/8)
+	bitmap := make([]byte, rowlock.BitmapBytes(len(keys)))
 	count := 0
 	ownerActive := false
 	for i, k := range keys {
@@ -532,7 +526,7 @@ func (s *MemoryParticipantStore) VerifyRowLocks(_ context.Context, groupID uint6
 		}
 		for _, h := range slot.holders {
 			if h.txnID == txnID {
-				bitmap[i>>3] |= 1 << (uint(i) & 7)
+				rowlock.SetAcquired(bitmap, i)
 				count++
 				ownerActive = true
 				break

@@ -15,7 +15,7 @@ func TestScalarConditionalParseReuseAndBounds(t *testing.T) {
 		}
 		checkStatementInvariants(t, &stmt)
 		if stmt.Params != 1 || stmt.Columns[0].Alias != "coalesce" || stmt.Columns[1].Alias != "least" || stmt.Columns[2].Alias != "nullif" {
-			t.Fatalf("conditional AST = %s", dumpStmt(&stmt))
+			t.Fatalf("conditional AST = %s", stmt.dump())
 		}
 	}
 	for _, source := range []string{

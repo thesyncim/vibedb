@@ -165,11 +165,12 @@ func (store *Store) RemainingBytes() int64 {
 	return store.options.maxFileBytes - store.current.walEnd
 }
 
-type hardStateAlloc struct {
-	hs     pb.HardState
-	term   uint64
-	vote   uint64
-	commit uint64
+// Both storage implementations return a detached configuration alongside
+// the caller-owned HardState.
+func initialState(hard *pb.HardState, conf *pb.ConfState) (*pb.HardState, *pb.ConfState, error) {
+	detached := raftmodel.CloneConfState(conf)
+	normalizeStoredConfState(detached)
+	return hard, detached, nil
 }
 
 // InitialState implements raft.Storage.
@@ -179,9 +180,7 @@ func (store *Store) InitialState() (*pb.HardState, *pb.ConfState, error) {
 			if snap.usableErr != nil {
 				return nil, nil, snap.usableErr
 			}
-			alloc := &hardStateAlloc{term: snap.hardTerm, vote: snap.hardVote, commit: snap.hardCommit}
-			alloc.hs = pb.HardState{Term: &alloc.term, Vote: &alloc.vote, Commit: &alloc.commit}
-			return &alloc.hs, cloneConfState(snap.confState), nil
+			return initialState(newHardState(snap.hardTerm, snap.hardVote, snap.hardCommit), snap.confState)
 		}
 	}
 	store.mu.RLock()
@@ -189,7 +188,7 @@ func (store *Store) InitialState() (*pb.HardState, *pb.ConfState, error) {
 	if err := store.checkLocked(); err != nil {
 		return nil, nil, err
 	}
-	return cloneHardState(store.image.hard), cloneConfState(store.header.snapshot.GetMetadata().GetConfState()), nil
+	return initialState(cloneHardState(store.image.hard), store.header.snapshot.GetMetadata().GetConfState())
 }
 
 // DurableCommit returns the exact persisted HardState commit index without

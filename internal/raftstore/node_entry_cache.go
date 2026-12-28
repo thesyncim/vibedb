@@ -16,12 +16,6 @@ const (
 	nodeEntryCacheMaxPayloadBytes = 64 << 10
 )
 
-// cacheEntryPayloadLocked stages a private copy into the byte-packed circular
-// ring while coordinateMu is held. The monotonic logical cursor stored in
-// payloadGeneration (start+1) encodes both physical offset and wrap generation
-// without any per-slot metadata array. Staged references are not attached to a
-// serving cut until sync and namespace proof succeed. Evicting an older entry
-// early causes only a clean storage fallback.
 func ringOffset(cursor, arenaLen uint64) uint64 {
 	if arenaLen&(arenaLen-1) == 0 {
 		return cursor & (arenaLen - 1)
@@ -29,6 +23,12 @@ func ringOffset(cursor, arenaLen uint64) uint64 {
 	return cursor % arenaLen
 }
 
+// cacheEntryPayloadLocked stages a private copy into the byte-packed circular
+// ring while coordinateMu is held. The monotonic logical cursor stored in
+// payloadGeneration (start+1) encodes both physical offset and wrap generation
+// without any per-slot metadata array. Staged references are not attached to a
+// serving cut until sync and namespace proof succeed. Evicting an older entry
+// early causes only a clean storage fallback.
 func (s *NodeStore) cacheEntryPayloadLocked(entry *nodeTermCoordinate, data []byte) {
 	arenaLen := uint64(len(s.entryCacheArena))
 	n := uint64(len(data))
@@ -137,20 +137,13 @@ func (v *GroupView) cachedEntries(lo, hi, maxSize uint64) ([]*pb.Entry, bool, er
 	off := 0
 	for i := 0; i < count; i++ {
 		cached := cut.terms[(lo+uint64(i))%nodeRecentTerms]
-		slab := &slabs[i]
-		slab.term = cached.term
-		slab.index = cached.index
-		slab.entryType = cached.kind
-		slab.entry.Term = &slab.term
-		slab.entry.Index = &slab.index
-		slab.entry.Type = &slab.entryType
+		entry := slabs[i].bind(cached.term, cached.index, cached.kind)
 		if cached.payloadBytes > 0 {
 			offset := ringOffset(cached.payloadGeneration-1, arenaLen)
-			n := copy(payloadArena[off:off+int(cached.payloadBytes)], s.entryCacheArena[offset:offset+uint64(cached.payloadBytes)])
-			slab.entry.Data = payloadArena[off : off+n : off+n]
-			off += n
+			payload := s.entryCacheArena[offset : offset+uint64(cached.payloadBytes)]
+			entry.Data = copyEntryPayload(payloadArena, &off, payload)
 		}
-		result[i] = &slab.entry
+		result[i] = entry
 	}
 	return result, true, nil
 }

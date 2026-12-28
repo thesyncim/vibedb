@@ -2,6 +2,7 @@ package sql
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -131,11 +132,11 @@ func FuzzParseSQL(f *testing.F) {
 		// being cleared, or a scratch buffer that outlived its statement,
 		// changes the answer on the second pass and nothing else would catch
 		// it.
-		first := dumpStmt(&stmt)
+		first := stmt.dump()
 		if err := p.Parse(&stmt, src); err != nil {
 			t.Fatalf("reparse of an accepted statement failed: %v", err)
 		}
-		if second := dumpStmt(&stmt); second != first {
+		if second := stmt.dump(); second != first {
 			t.Fatalf("reparse differs:\nfirst  %s\nsecond %s", first, second)
 		}
 	})
@@ -190,7 +191,7 @@ func checkStatementInvariantsScoped(
 				}
 			}
 			if cte.ColumnArityDeferred {
-				if cteOutputArityKnown(cte.Query) {
+				if cte.Query.cteOutputArityKnown() {
 					t.Fatalf("WITH[%d] deferred a statically known output arity", i)
 				}
 			} else if len(cte.Columns) > len(cte.Query.Columns) {
@@ -267,7 +268,7 @@ func checkStatementInvariantsScoped(
 					}
 					binding := &ref.Lateral.Bindings[item.Binding]
 					if item.Path.Source != binding.Source ||
-						!sameSegments(item.Path.Segments, binding.Segments) {
+						!slices.Equal(item.Path.Segments, binding.Segments) {
 						t.Fatalf("From[%d] reference[%d] %+v disagrees with binding %+v",
 							i, reference, item, binding)
 					}
@@ -598,7 +599,7 @@ func checkCorrelationInvariants(t *testing.T, spec *CorrelationSpec) {
 		}
 		binding := &spec.Bindings[reference.Binding]
 		if reference.Path.Source != binding.Source ||
-			!sameSegments(reference.Path.Segments, binding.Segments) {
+			!slices.Equal(reference.Path.Segments, binding.Segments) {
 			t.Fatalf("correlation reference[%d] %+v disagrees with binding %+v",
 				i, reference, binding)
 		}
@@ -746,12 +747,12 @@ func checkPath(t *testing.T, s *SelectStmt, p *PathExpr, outer *LateralSpec) {
 	if p == nil {
 		t.Fatal("a required path is nil")
 	}
-	if bindingIndex, ok := lateralReferenceIndex(outer, p); ok {
+	if bindingIndex, ok := outer.referenceBinding(p); ok {
 		if bindingIndex < 0 || bindingIndex >= len(outer.Bindings) {
 			t.Fatalf("an outer path binds slot %d of %d", bindingIndex, len(outer.Bindings))
 		}
 		binding := &outer.Bindings[bindingIndex]
-		if p.Source != binding.Source || !sameSegments(p.Segments, binding.Segments) {
+		if p.Source != binding.Source || !slices.Equal(p.Segments, binding.Segments) {
 			t.Fatalf("outer path %+v disagrees with binding %+v", p, binding)
 		}
 	} else if p.Source == ConflictUnresolvedSource && len(s.From) == 2 &&
@@ -777,16 +778,4 @@ func checkPath(t *testing.T, s *SelectStmt, p *PathExpr, outer *LateralSpec) {
 			t.Fatalf("segment %d has a negative subscript", i)
 		}
 	}
-}
-
-func lateralReferenceIndex(spec *LateralSpec, path *PathExpr) (int, bool) {
-	if spec == nil || path == nil {
-		return 0, false
-	}
-	for i := range spec.References {
-		if spec.References[i].Path == path {
-			return spec.References[i].Binding, true
-		}
-	}
-	return 0, false
 }

@@ -103,7 +103,7 @@ func (s *dphypSolver) plan(hg *JoinHypergraph) (JoinTreePlan, bool) {
 
 	plan, ok := s.solve(s.binaryAdj)
 	if ok {
-		plan.Root = cloneJoinTreeOwned(plan.Root)
+		plan.Root = plan.Root.cloneOwned()
 	}
 	s.reset()
 	return plan, ok
@@ -266,7 +266,7 @@ func (s *dphypSolver) solve(binaryAdj []RelMask) (JoinTreePlan, bool) {
 		Algorithm:   "dphyp",
 		CsgCmpPairs: s.pairs,
 		Subplans:    s.subplans,
-		Reordered:   isReorderedTree(root),
+		Reordered:   root.isReordered(),
 	}, true
 }
 
@@ -408,7 +408,7 @@ func (s *dphypSolver) tryEmitCsgCmp(s1, s2 RelMask) {
 
 	for i := range s.hg.Edges {
 		e := &s.hg.Edges[i]
-		if !edgeConflictSatisfied(e, union) {
+		if !e.conflictSatisfied(union) {
 			continue
 		}
 		forward := e.Left.SubsetOf(s1) && e.Right.SubsetOf(s2)
@@ -448,8 +448,7 @@ func (s *dphypSolver) tryEmitCsgCmp(s1, s2 RelMask) {
 
 	prev := s.getDP(union)
 	var eval joinStepEval
-	if evalDistributedJoinStepWithSets(
-		&eval,
+	if eval.evaluateWithSets(
 		lNode, rNode,
 		ColSet{low: uint64(lNode.RelMask)},
 		ColSet{low: uint64(rNode.RelMask)},
@@ -459,7 +458,7 @@ func (s *dphypSolver) tryEmitCsgCmp(s1, s2 RelMask) {
 	}
 }
 
-func edgeConflictSatisfied(e *JoinHyperedge, union RelMask) bool {
+func (e *JoinHyperedge) conflictSatisfied(union RelMask) bool {
 	if !e.TES.SubsetOf(union) {
 		return false
 	}
@@ -515,8 +514,7 @@ func (s *dphypSolver) combineDisconnectedComponents(full RelMask) *JoinTreeNode 
 	cur := components[0]
 	for i := 1; i < len(components); i++ {
 		var eval joinStepEval
-		if evalDistributedJoinStepWithSets(
-			&eval,
+		if eval.evaluateWithSets(
 			cur, components[i],
 			ColSet{low: uint64(cur.RelMask)},
 			ColSet{low: uint64(components[i].RelMask)},

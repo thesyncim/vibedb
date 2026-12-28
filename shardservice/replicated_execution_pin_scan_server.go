@@ -38,7 +38,7 @@ func (server *ReplicatedServer) scanExecutionPins(
 	}
 	wireScan := request.ExecutionPinScan
 	result, readLease, readErr := owner.ScanExecutionPins(ctx, raftservice.ExecutionPinScanRequest{
-		Fence:      replicatedServingFence(request.Fence),
+		Fence:      request.Fence.servingFence(),
 		Capability: request.Capability, After: wireScan.After, Limit: int(wireScan.Limit),
 		MinimumApplied: wireScan.MinimumApplied, Authorize: authorize,
 	})
@@ -48,15 +48,15 @@ func (server *ReplicatedServer) scanExecutionPins(
 	}
 	if readErr == nil {
 		wireState = replicatedWireState(result.State)
-		wireState = replicatedReadState(wireState, request.Fence, result.Applied)
+		wireState = wireState.replicatedReadState(request.Fence, result.Applied)
 		value, encodeErr := AppendReplicatedExecutionPinScanValue(nil,
 			ReplicatedExecutionPinScanValue{Records: result.Records, Next: result.Next})
-		response := ensureReplicatedResponse(dst)
+		response := dst.ensure()
 		*response = ReplicatedResponse{
 			Kind: ReplicatedExecutionPinScanResult, HasState: true, State: wireState,
 			ReadApplied: result.Applied, Value: value, readLease: readLease,
 		}
-		return finishRecoveryRead(response, encodeErr == nil && result.Applied >= wireScan.MinimumApplied &&
+		return response.finishRecoveryRead(encodeErr == nil && result.Applied >= wireScan.MinimumApplied &&
 			len(result.Records) <= int(wireScan.Limit))
 	}
 	return server.recoveryReadFailure(ctx, request, wireState, readErr, dst)

@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/crc32"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
 )
@@ -25,10 +24,7 @@ const (
 	colFlagKnown    uint8 = colFlagAllValid | colFlagAllNull
 )
 
-var (
-	StripeMagic = [4]byte{'V', 'C', 'S', 'B'}
-	crc32cTable = crc32c.Table
-)
+var StripeMagic = [4]byte{'V', 'C', 'S', 'B'}
 
 // Encoding identifies the physical encoding of a column stripe.
 type Encoding uint8
@@ -106,8 +102,8 @@ type stripeColSpan struct {
 }
 
 func computeStripeCRC(buf []byte) uint32 {
-	h := crc32.Update(0, crc32cTable, buf[:12])
-	return crc32.Update(h, crc32cTable, buf[stripeHeaderSize:])
+	h := crc32c.Checksum(buf[:12])
+	return crc32c.Update(h, buf[stripeHeaderSize:])
 }
 
 // ValidateStripe validates a canonical VCSB stripe header, CRC32C checksum,
@@ -122,6 +118,17 @@ func ValidateWideStripe(src []byte) (numCols, numRows int, err error) {
 }
 
 func parseStripeHeader(src []byte, allowWide, verifyCRC bool) (numCols, numRows int, err error) {
+	numCols, numRows, err = stripeDimensions(src, allowWide)
+	if err != nil {
+		return 0, 0, err
+	}
+	if verifyCRC && computeStripeCRC(src) != binary.LittleEndian.Uint32(src[12:16]) {
+		return 0, 0, ErrBadCRC
+	}
+	return numCols, numRows, nil
+}
+
+func stripeDimensions(src []byte, allowWide bool) (numCols, numRows int, err error) {
 	if len(src) < stripeHeaderSize {
 		return 0, 0, ErrCorruptStream
 	}
@@ -136,7 +143,6 @@ func parseStripeHeader(src []byte, allowWide, verifyCRC bool) (numCols, numRows 
 	}
 	colsU16 := binary.LittleEndian.Uint16(src[6:8])
 	rowsU32 := binary.LittleEndian.Uint32(src[8:12])
-	wantCRC := binary.LittleEndian.Uint32(src[12:16])
 
 	maxRows := uint32(MaxBatchRows)
 	if allowWide {
@@ -145,21 +151,16 @@ func parseStripeHeader(src []byte, allowWide, verifyCRC bool) (numCols, numRows 
 	if int(colsU16) > MaxBatchCols || rowsU32 > maxRows {
 		return 0, 0, ErrBoundsExceeded
 	}
-	if verifyCRC {
-		if gotCRC := computeStripeCRC(src); gotCRC != wantCRC {
-			return 0, 0, ErrBadCRC
-		}
-	}
 	return int(colsU16), int(rowsU32), nil
 }
 
 func parseStripeColSpan(src []byte, pos int) (stripeColSpan, int, error) {
-	if pos+2 > len(src) {
+	if len(src)-pos < 2 {
 		return stripeColSpan{}, 0, ErrCorruptStream
 	}
 	nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
 	pos += 2
-	if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
+	if nameLen > stripeMaxColName || nameLen+8 > len(src)-pos {
 		return stripeColSpan{}, 0, ErrCorruptStream
 	}
 	nameStart := pos
@@ -205,58 +206,50 @@ func validateStripeHeaderAndCols(src []byte, allowWide bool) (numCols, numRows i
 	if err != nil {
 		return 0, 0, err
 	}
-	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		_, pos, err = parseStripeColSpan(src, pos)
-		if err != nil {
-			return 0, 0, err
-		}
-	}
-	if pos != len(src) {
-		return 0, 0, ErrCorruptStream
+	if err := parseStripeColSpans(src, numCols, nil); err != nil {
+		return 0, 0, err
 	}
 	return numCols, numRows, nil
+}
+
+// parseStripeColSpans validates the entire stripe after the header. A nil
+// spans slice requests validation only, without building a projection index.
+func parseStripeColSpans(src []byte, numCols int, spans []stripeColSpan) error {
+	pos := stripeHeaderSize
+	for i := range numCols {
+		sp, next, err := parseStripeColSpan(src, pos)
+		if err != nil {
+			return err
+		}
+		if spans != nil {
+			spans[i] = sp
+		}
+		pos = next
+	}
+	if pos != len(src) {
+		return ErrCorruptStream
+	}
+	return nil
 }
 
 // MatchesStripeSchema reports whether the encoded VCSB stripe in src has the
 // exact same column count, column types, and decimal scales as b, without
 // decoding any column payload (0 allocs/op).
 func MatchesStripeSchema(src []byte, b *Batch) bool {
-	if b == nil || len(src) < stripeHeaderSize {
+	if b == nil {
 		return false
 	}
-	if src[0] != StripeMagic[0] || src[1] != StripeMagic[1] || src[2] != StripeMagic[2] || src[3] != StripeMagic[3] {
-		return false
-	}
-	if src[4] != StripeVersion || src[5] != 0 {
-		return false
-	}
-	numCols := int(binary.LittleEndian.Uint16(src[6:8]))
-	if numCols != len(b.Cols) {
+	numCols, _, err := stripeDimensions(src, true)
+	if err != nil || numCols != len(b.Cols) {
 		return false
 	}
 	pos := stripeHeaderSize
-	for i := 0; i < numCols; i++ {
-		if pos+2 > len(src) {
+	for i := range numCols {
+		sp, next, err := parseStripeColSpan(src, pos)
+		if err != nil || sp.colType != b.Cols[i].Type || sp.scale != b.Cols[i].Scale {
 			return false
 		}
-		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
-		pos += 2
-		if nameLen > stripeMaxColName || pos+nameLen+8 > len(src) {
-			return false
-		}
-		pos += nameLen
-		colType := ColType(src[pos])
-		scale := int8(src[pos+3])
-		payloadLen := uint64(binary.LittleEndian.Uint32(src[pos+4 : pos+8]))
-		pos += 8
-		if colType != b.Cols[i].Type || scale != b.Cols[i].Scale {
-			return false
-		}
-		if payloadLen > uint64(len(src)-pos) {
-			return false
-		}
-		pos += int(payloadLen)
+		pos = next
 	}
 	return pos == len(src)
 }

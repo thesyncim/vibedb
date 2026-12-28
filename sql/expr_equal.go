@@ -13,7 +13,7 @@ func SameScalarExpr(a, b *ScalarExpr) bool {
 		a.CastHint != b.CastHint || a.TypedConstant != b.TypedConstant || a.Kind == ScalarSubquery {
 		return false
 	}
-	if !sameOperand(a.Value, b.Value) || !sameOptionalSpec(a.Path, b.Path) {
+	if !sameOperand(a.Value, b.Value) || !sameSpec(a.Path, b.Path) {
 		return false
 	}
 	if !SameScalarExpr(a.Left, b.Left) || !SameScalarExpr(a.Right, b.Right) || !SameScalarExpr(a.Else, b.Else) {
@@ -50,7 +50,7 @@ func SamePredicateExpr(a, b *Expr) bool {
 		len(a.List) != len(b.List) || len(a.Kids) != len(b.Kids) {
 		return false
 	}
-	if !sameOptionalSpec(a.Path, b.Path) || !sameOptionalSpec(a.RightPath, b.RightPath) ||
+	if !sameSpec(a.Path, b.Path) || !sameSpec(a.RightPath, b.RightPath) ||
 		!SameScalarExpr(a.ScalarLeft, b.ScalarLeft) || !SameScalarExpr(a.ScalarRight, b.ScalarRight) {
 		return false
 	}
@@ -69,11 +69,4 @@ func SamePredicateExpr(a, b *Expr) bool {
 
 func sameOperand(a, b Operand) bool {
 	return a.Kind == b.Kind && a.Text == b.Text && a.Bool == b.Bool && a.Ordinal == b.Ordinal
-}
-
-func sameOptionalSpec(a, b *PathExpr) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return sameSpec(a, b)
 }

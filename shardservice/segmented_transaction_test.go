@@ -318,7 +318,7 @@ func TestSegmentedTransactionCapabilitiesAreSealed(t *testing.T) {
 	}
 	for _, check := range checks {
 		request := &ShardRequest{Transaction: TransactionRequest{Operation: check.op}}
-		got, ok := sealedRequestCapability(request)
+		got, ok := request.sealedCapability()
 		if !ok || got != check.want {
 			t.Fatalf("operation %d capability = %x, %t; want %x", check.op, got, ok, check.want)
 		}

@@ -18,9 +18,7 @@ const (
 	replicatedTransactionReadValueHeaderBytes = ReplicatedTransactionReadValueHeaderBytes
 )
 
-func replicatedTransactionRecoveryRead(
-	request ReplicatedTransactionReadRequest,
-) (replicatedstate.TransactionRecoveryReadRequest, bool) {
+func (request ReplicatedTransactionReadRequest) recoveryRead() (replicatedstate.TransactionRecoveryReadRequest, bool) {
 	var kind replicatedstate.TransactionRecoveryReadKind
 	switch request.Kind {
 	case ReplicatedTransactionLookupCoordinator:

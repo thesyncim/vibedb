@@ -231,7 +231,7 @@ func TestPublicNamespaceReadWriteAndTransaction(t *testing.T) {
 			t.Fatalf("%s: %q %+v", q, rows, cols)
 		}
 	}
-	if tag := commandTagOf(t, extendedSQL(c, `DELETE FROM public.docs WHERE id=$1`, [][]byte{[]byte("a")})); tag != "DELETE 1" {
+	if tag := commandTagOf(t, c.extendedSQL(`DELETE FROM public.docs WHERE id=$1`, [][]byte{[]byte("a")})); tag != "DELETE 1" {
 		t.Fatal(tag)
 	}
 	expectError(t, c.query(`SELECT * FROM private.docs`), sqlstateSyntaxError)
@@ -314,7 +314,7 @@ func TestGoLandPreparedSchemaDiscovery(t *testing.T) {
 			args = append(args, nil)
 			q = strings.Replace(q, ":state", fmt.Sprintf("$%d", len(args)), 1)
 		}
-		msgs := extendedSQL(c, q, args)
+		msgs := c.extendedSQL(q, args)
 		if has(msgs, msgErrorResponse) {
 			t.Errorf("%s: %s", shape.Name, formatError(find(t, msgs, msgErrorResponse).body))
 		}

@@ -23,14 +23,14 @@ func TestReplicatedExecutionPinDelegationKeepsOriginalAuthorityAndCurrentPolicy(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !server.authorizeReplicated(peer, request) || !replicatedExecutionPinAuthorityMatches(request, command) {
+	if !server.authorizeReplicated(peer, request) || !request.executionPinAuthorityMatches(command) {
 		t.Fatal("existing delegate path rejected exact authorized original principal")
 	}
 	if server.authorizeReplicated(nondelegate, request) {
 		t.Fatal("execution-pin authority without Delegate forwarded another principal")
 	}
 	request.Authority.Node = peer
-	if replicatedExecutionPinAuthorityMatches(request, command) {
+	if request.executionPinAuthorityMatches(command) {
 		t.Fatal("current gateway identity substituted into retained command authority")
 	}
 	request.Authority.Node = original
@@ -47,7 +47,7 @@ func TestReplicatedExecutionPinDelegationKeepsOriginalAuthorityAndCurrentPolicy(
 		t.Fatal("retained command bypassed revoked policy generation")
 	}
 	request.Authority.Generation = 2
-	if replicatedExecutionPinAuthorityMatches(request, command) {
+	if request.executionPinAuthorityMatches(command) {
 		t.Fatal("retained command authority generation was rewritten")
 	}
 }

@@ -44,7 +44,7 @@ func FuzzSetExpressionAST(f *testing.F) {
 		}
 
 		checkStatementInvariants(t, &statement)
-		first := dumpStmt(&statement)
+		first := statement.dump()
 		wasSet := statement.Set != nil
 
 		if err := parser.Parse(&statement, `SELECT id FROM ordinary WHERE tenant = ?`); err != nil {
@@ -59,7 +59,7 @@ func FuzzSetExpressionAST(f *testing.F) {
 		if (statement.Set != nil) != wasSet {
 			t.Fatal("reparse changed whether the statement is a set expression")
 		}
-		if second := dumpStmt(&statement); second != first {
+		if second := statement.dump(); second != first {
 			t.Fatalf("set AST changed across arena reuse:\nfirst  %s\nsecond %s", first, second)
 		}
 	})

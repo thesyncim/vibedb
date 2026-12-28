@@ -887,11 +887,11 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 	}
 
 	w := newWriter(io.Discard, 1<<20)
-	if err := writeDataRow(w, cells, cols, formats); err != nil {
+	if err := w.writeDataRow(cells, cols, formats); err != nil {
 		t.Fatalf("warm writeDataRow: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if err := writeDataRow(w, cells, cols, formats); err != nil {
+		if err := w.writeDataRow(cells, cols, formats); err != nil {
 			panic(err)
 		}
 	}); allocs != 0 {
@@ -1299,7 +1299,7 @@ func BenchmarkBinaryTypedDataRow(b *testing.B) {
 				for i := range cols {
 					rowCells[i] = cur.Cell(i)
 				}
-				if err := writeDataRow(w, rowCells, cols, formats); err != nil {
+				if err := w.writeDataRow(rowCells, cols, formats); err != nil {
 					b.Fatal(err)
 				}
 			}

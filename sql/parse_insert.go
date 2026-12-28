@@ -229,7 +229,7 @@ func (p *Parser) parseInsertSource() error {
 		); err != nil {
 			return p.rebaseSubqueryError(err, start)
 		}
-		shiftSelectPositions(query, start)
+		query.shiftPositions(start)
 		p.ins.Source = query
 		p.ins.SourcePos = start
 		p.params = query.Params
@@ -520,7 +520,7 @@ func (p *Parser) parseInsertRow(first bool) (InsertRow, error) {
 			case ScalarNull:
 				values[i] = Operand{Kind: OperandNull, Pos: expr.Pos}
 			default:
-				if value, ok := directTypedConstantOperand(expr); ok {
+				if value, ok := expr.directTypedConstantOperand(); ok {
 					values[i] = value
 					continue
 				}

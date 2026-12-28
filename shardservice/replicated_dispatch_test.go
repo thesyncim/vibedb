@@ -192,7 +192,7 @@ func TestReplicatedRequestFrameBytesMatchesNativeEncoder(t *testing.T) {
 		RequestLedgerRead: testReplicatedRequestLedgerRead(),
 	})
 	for _, request := range requests {
-		want, err := ReplicatedRequestFrameBytes(request)
+		want, err := request.FrameBytes()
 		if err != nil {
 			t.Fatalf("operation %d checked size: %v", request.Operation, err)
 		}
@@ -220,11 +220,11 @@ func TestSemanticCallValidationRejectsOversizedSQLBeforeCopy(t *testing.T) {
 			AllocationGeneration: 5, RoutingVersion: 1, OwnershipEpoch: 1,
 		},
 	}
-	if _, err := ReplicatedCallFrameBytes(call); err != nil {
+	if _, err := call.FrameBytes(); err != nil {
 		t.Fatalf("valid semantic call rejected: %v", err)
 	}
 	call.SQL.SQL = string(bytes.Repeat([]byte{'x'}, MaxReplicatedSQLRequestBytes))
-	if _, err := ReplicatedCallFrameBytes(call); err == nil {
+	if _, err := call.FrameBytes(); err == nil {
 		t.Fatal("oversized SQL accepted by checked semantic size")
 	}
 	if err := ValidateReplicatedCall(call); err == nil {
@@ -288,7 +288,7 @@ func TestSemanticSQLFrameChargeMatchesWire(t *testing.T) {
 	if err := EncodeReplicatedRequest(&outer, &wire); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ReplicatedCallFrameBytes(&call)
+	got, err := call.FrameBytes()
 	if err != nil || got != outer.Len() {
 		t.Fatalf("semantic charge=%d wire=%d err=%v", got, outer.Len(), err)
 	}
@@ -530,7 +530,7 @@ func TestSemanticDispatchOwnsUnknownCommandAndCancelsOnRotationAndShutdown(t *te
 func TestSemanticDispatchRetainsSharedAdmissionUntilRelease(t *testing.T) {
 	fixture := bindSemanticServer(t, &fakeReplicatedOwner{state: testReplicatedServingState()}, time.Second)
 	call := fixture.probe()
-	size, err := ReplicatedCallFrameBytes(&call)
+	size, err := call.FrameBytes()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -582,7 +582,7 @@ func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	errorResult := cloneShardResponse(&ShardResponse{Kind: ResponseError, ErrorKind: ErrorMalformedRequest, ErrorMessage: unsafe.String(&message[0], len(message))})
+	errorResult := (&ShardResponse{Kind: ResponseError, ErrorKind: ErrorMalformedRequest, ErrorMessage: unsafe.String(&message[0], len(message))}).clone()
 	name[0], message[0], value[0] = 'X', 'X', 'X'
 	if detached.SQL.Columns[0].Name != "name" || errorResult.ErrorMessage != "message" || string(JSONRow(&detached.SQL.Rows, 0)[0].Bytes) != `"value"` {
 		t.Fatal("detached result aliases released storage")
@@ -592,13 +592,21 @@ func TestSemanticResultEncodingAndDetachmentCopiesBorrowedStrings(t *testing.T) 
 	}
 	invalid := *detached.SQL
 	invalid.Rows = colwire.RowsOf(nil, nil)
-	if replicatedSemanticSQLResultValid(&invalid) {
+	if invalid.validSemanticSQLResult() {
 		t.Fatal("rows without columns accepted")
 	}
 	invalid = ShardResponse{Kind: ResponseError, ErrorKind: ErrorKind(255), ErrorMessage: "invalid"}
-	if replicatedSemanticSQLResultValid(&invalid) {
+	if invalid.validSemanticSQLResult() {
 		t.Fatal("invalid SQL error enum accepted")
 	}
+}
+
+func (response *ReplicatedResponse) semanticReply() (*ReplicatedReply, error) {
+	reply := new(ReplicatedReply)
+	if err := reply.fillFromResponse(response); err != nil {
+		return nil, err
+	}
+	return reply, nil
 }
 
 func TestSemanticDispatchDecodesDirectSQLFrame(t *testing.T) {
@@ -618,7 +626,7 @@ func TestSemanticDispatchDecodesDirectSQLFrame(t *testing.T) {
 		ReadApplied: 1,
 		Value:       frame.Bytes(),
 	}
-	reply, err := semanticReplyFromExecutedResponse(response)
+	reply, err := response.semanticReply()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -634,7 +642,7 @@ func TestSemanticDispatchDecodesDirectSQLFrame(t *testing.T) {
 	bad := *response
 	bad.Value = append([]byte(nil), response.Value...)
 	bad.Value[len(bad.Value)-1] ^= 0xff
-	if _, err := semanticReplyFromExecutedResponse(&bad); !errors.Is(err, ErrReplicatedWire) {
+	if _, err := bad.semanticReply(); !errors.Is(err, ErrReplicatedWire) {
 		t.Fatalf("corrupt direct frame error = %v", err)
 	}
 }

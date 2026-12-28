@@ -218,17 +218,17 @@ func TestPrintMalformedASTNoPanic(t *testing.T) {
 	if _, _, _, ok := numberSeries([]SetValuesRow{{Values: nil}}); ok {
 		t.Fatal("numberSeries accepted empty row")
 	}
-	if _, _, ok := booleanTest(&ScalarExpr{
+	if _, _, ok := (&ScalarExpr{
 		Kind: ScalarCase,
 		Whens: []ScalarWhen{{
 			Predicate: &Expr{Kind: ExprNot},
 			Result:    &ScalarExpr{Kind: ScalarLiteral, Value: Operand{Kind: OperandBool, Bool: true}},
 		}},
 		Else: &ScalarExpr{Kind: ScalarLiteral, Value: Operand{Kind: OperandBool, Bool: false}},
-	}); ok {
+	}).booleanTest(); ok {
 		t.Fatal("booleanTest accepted malformed ExprNot")
 	}
-	if sharedNode(&Expr{Kind: ExprScalarCompare}) != (sharedKey{}) {
+	if (&Expr{Kind: ExprScalarCompare}).sharedNode() != (sharedKey{}) {
 		t.Fatal("sharedNode accepted nil ScalarLeft")
 	}
 	var buf [64]byte

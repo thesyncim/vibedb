@@ -235,6 +235,29 @@ func (c *testClient) query(sql string) []backendMessage {
 	return c.until(msgReadyForQuery)
 }
 
+// executePrepared binds the supplied parameters and reads through ReadyForQuery.
+func (c *testClient) executePrepared(statement, portal string, params [][]byte) []backendMessage {
+	c.t.Helper()
+	c.send(msgBind, bindMsg(portal, statement, nil, params, nil))
+	c.send(msgExecute, executeMsg(portal, 0))
+	c.send(msgSync, nil)
+	return c.until(msgReadyForQuery)
+}
+
+func (c *testClient) extendedSQL(statement string, params [][]byte) []backendMessage {
+	c.t.Helper()
+	c.send(msgParse, parseMsg("", statement))
+	c.send(msgDescribe, describeMsg(targetStatement, ""))
+	return c.executePrepared("", "", params)
+}
+
+// extendedRunSync runs an unnamed statement without a Describe message.
+func (c *testClient) extendedRunSync(sql string) []backendMessage {
+	c.t.Helper()
+	c.send(msgParse, parseMsg("", sql))
+	return c.executePrepared("", "", nil)
+}
+
 // terminate sends Terminate.
 func (c *testClient) terminate() { c.send(msgTerminate, nil) }
 

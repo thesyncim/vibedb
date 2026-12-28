@@ -12,20 +12,20 @@ const (
 // verified by VerifyARM64HashCode. Returns (words, bytes, fastNoNullBytes, err).
 // Uses HashCounts[slot] == 0 as the empty sentinel so every int64 key (including
 // 0, -1, MinInt64, MaxInt64) is supported with zero reserved key values.
-func EmitARM64Hash(vp *VerifiedProgram) ([]uint32, []byte, []byte, error) {
+func (vp *VerifiedProgram) EmitARM64Hash() ([]uint32, []byte, []byte, error) {
 	if vp == nil || vp.Program.Sink != SinkHashGroupSum {
 		return nil, nil, nil, ErrInvalidIR
 	}
 	if vp.UsesF64 {
 		return nil, nil, nil, ErrUnsupported
 	}
-	words, raw, err := emitARM64HashGeneral(vp)
+	words, raw, err := vp.emitARM64HashGeneral()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	var noNullRaw []byte
-	if eligibleARM64HashFast(vp) {
-		if _, fastRaw, ferr := emitARM64HashFast(vp); ferr == nil {
+	if vp.eligibleARM64HashFast() {
+		if _, fastRaw, ferr := vp.emitARM64HashFast(); ferr == nil {
 			noNullRaw = fastRaw
 		}
 	}
@@ -34,17 +34,17 @@ func EmitARM64Hash(vp *VerifiedProgram) ([]uint32, []byte, []byte, error) {
 
 // eligibleARM64HashFast reports whether vp is a direct un-filtered
 // SinkHashGroupSum over a single value column (no nulls fast path).
-func eligibleARM64HashFast(vp *VerifiedProgram) bool {
+func (vp *VerifiedProgram) eligibleARM64HashFast() bool {
 	p := &vp.Program
 	return p.FilterNode < 0 && p.ValueNode >= 0 && p.Nodes[p.ValueNode].Op == OpColRef && !vp.UsesBitset && vp.BitsetSlotMask == 0
 }
 
-func emitARM64SplitMix64(a *a64Asm, dst, src, tmpA, tmpB uint32) {
+func (a *a64Asm) emitSplitMix64(dst, src, tmpA, tmpB uint32) {
 	a.emitSplitMix64Regs(dst, src, tmpA, tmpB, -1, -1)
 }
 
-func emitARM64HashProbe(a *a64Asm, rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32) int {
-	emitARM64SplitMix64(a, rSlot, rKey, a64TmpA, a64TmpB)
+func (a *a64Asm) emitHashProbe(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32) int {
+	a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
 	a.and(rSlot, rSlot, rMask)
 	a.movZ(rStep, 0, 0)
 
@@ -96,7 +96,7 @@ func emitARM64HashProbe(a *a64Asm, rKey, rVal, rCap, rMask, rKeys, rSums, rCnts,
 // emitARM64HashFast hoists all column and hash-table pointers into X8..X13 for
 // zero-null unfiltered GROUP BY key SUM(val) with zero spills and zero args
 // reloads inside the outer loop.
-func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) emitARM64HashFast() ([]uint32, []byte, error) {
 	p := &vp.Program
 	gc := uint32(p.GroupCol)
 	vc := uint32(p.Nodes[p.ValueNode].Col)
@@ -135,7 +135,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 		a.ldrIdx8(rVal, a64TmpC, a64Row)
 	}
 
-	emitARM64SplitMix64(&a, rSlot, rKey, a64TmpA, a64TmpB)
+	a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
 	a.subImm(a64TmpC, rCap, 1) // rMask = rCap - 1 in parallel; frees X10 for rOutCnt!
 	a.and(rSlot, rSlot, a64TmpC)
 	a.movZ(rStep, 0, 0)
@@ -190,7 +190,7 @@ func emitARM64HashFast(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	return a.finalize(VerifyARM64HashCode, "hash-fast")
 }
 
-func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 	p := &vp.Program
 	nodes := p.Nodes
 	var a a64Asm
@@ -319,7 +319,7 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 			a.setNull(i, a64TmpA)
 		case OpHashMix64:
 			loadNode(a64TmpA, int(n.A))
-			emitARM64SplitMix64(&a, a64TmpA, a64TmpA, a64TmpB, a64TmpC)
+			a.emitSplitMix64(a64TmpA, a64TmpA, a64TmpB, a64TmpC)
 			storeNode(i, a64TmpA)
 			a.getNull(a64TmpA, int(n.A))
 			a.setNull(i, a64TmpA)
@@ -558,7 +558,7 @@ func emitARM64HashGeneral(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.ldrOff(a64TmpB, a64Args, offCols+gc*8)
 	a.ldrIdx8(a64NullLo, a64TmpB, a64Row)
 	loadNode(a64NullHi, p.ValueNode)
-	emitARM64HashProbe(&a, a64NullLo, a64NullHi, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt)
+	a.emitHashProbe(a64NullLo, a64NullHi, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt)
 
 	nextRow := a.pos()
 	if skipFiltNull >= 0 {

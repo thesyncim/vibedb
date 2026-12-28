@@ -108,7 +108,7 @@ func TestInteractiveIdleExpiryConfigValidationAndDisabledDefault(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Begin: %v", err)
 	}
-	if n := settleByTouch(coord); n != 0 {
+	if n := coord.settleByTouch(); n != 0 {
 		t.Fatalf("touch with disabled timeouts settled %d, want 0", n)
 	}
 	if coord.ActiveTxnCount() != 1 || coord.ReapedCount() != 0 {
@@ -177,7 +177,7 @@ func TestInteractiveIdleExpiryAdvancesSafeGCTimestamp(t *testing.T) {
 	// Advance by another 5s (T0+11s): tx2 is now idle 8s (>= 5s) -> reaped.
 	hlcWall.Add(int64(5 * time.Second))
 	wall.Advance(5 * time.Second)
-	if n := settleByTouch(coord); n != 1 {
+	if n := coord.settleByTouch(); n != 1 {
 		t.Fatalf("touch at T+11s = %d, want 1", n)
 	}
 	if coord.ActiveTxnCount() != 0 || coord.ReapedCount() != 2 {
@@ -223,13 +223,13 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 	if !tx.LastActivityAt().Equal(now) {
 		t.Fatalf("LastActivityAt = %v, want %v", tx.LastActivityAt(), now)
 	}
-	if n := settleByTouch(coord); n != 0 {
+	if n := coord.settleByTouch(); n != 0 {
 		t.Fatalf("touch at T+4s = %d, want 0", n)
 	}
 
 	// T+8s: Read keeps tx alive (idle 4s < 5s).
 	now = wall.Advance(4 * time.Second)
-	if n := settleByTouch(coord); n != 0 {
+	if n := coord.settleByTouch(); n != 0 {
 		t.Fatalf("touch at T+8s before Read = %d, want 0", n)
 	}
 	if _, _, err := tx.Read(ctx, 1, []byte("k1")); err != nil {
@@ -262,7 +262,7 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 	if !tx.LastActivityAt().Equal(now) {
 		t.Fatalf("LastActivityAt at T+11s = %v, want %v", tx.LastActivityAt(), now)
 	}
-	if n := settleByTouch(coord); n != 0 {
+	if n := coord.settleByTouch(); n != 0 {
 		t.Fatalf("touch at T+11s settled %d, want 0", n)
 	}
 
@@ -276,7 +276,7 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 	// the transaction never expires it, only inactivity does.
 	for i := 0; i < 900; i++ {
 		wall.Advance(4 * time.Second)
-		if n := settleByTouch(coord); n != 0 {
+		if n := coord.settleByTouch(); n != 0 {
 			t.Fatalf("touch at progress step %d = %d, want 0", i, n)
 		}
 		if _, _, err := tx.Read(ctx, 1, []byte("k1")); err != nil {
@@ -286,7 +286,7 @@ func TestInteractiveIdleExpiryExpiryFollowsProgressNotAge(t *testing.T) {
 
 	// Idle for the full timeout: now it is reaped.
 	wall.Advance(5 * time.Second)
-	if n := settleByTouch(coord); n != 1 {
+	if n := coord.settleByTouch(); n != 1 {
 		t.Fatalf("touch after idle timeout = %d, want 1", n)
 	}
 	if coord.ActiveTxnCount() != 0 || coord.ReapedCount() != 1 {
@@ -339,7 +339,7 @@ func TestInteractiveIdleExpiryLateOperationsReturnErrTransactionExpired(t *testi
 	}
 
 	wall.Advance(3 * time.Second)
-	if n := settleByTouch(coord); n != 1 {
+	if n := coord.settleByTouch(); n != 1 {
 		t.Fatalf("touch = %d, want 1", n)
 	}
 	if parts.PendingIntentCount(1) != 0 {
@@ -432,7 +432,7 @@ func TestInteractiveIdleExpirySkipsMidCommitTransaction(t *testing.T) {
 
 	// Advance time far past IdleTimeout while Commit is in-flight.
 	wall.Advance(10 * time.Minute)
-	if n := settleByTouch(coord); n != 0 {
+	if n := coord.settleByTouch(); n != 0 {
 		t.Fatalf("touch while mid-Commit = %d, want 0", n)
 	}
 	if coord.ReapedCount() != 0 {
@@ -600,7 +600,7 @@ func TestInteractiveIdleExpiryConcurrentRaceCommitPutReadRollback(t *testing.T) 
 	wg.Wait()
 
 	// A final touch settles whatever is left.
-	settleByTouch(coord)
+	coord.settleByTouch()
 	if coord.ActiveTxnCount() != 0 {
 		t.Fatalf("ActiveTxnCount after race = %d, want 0", coord.ActiveTxnCount())
 	}
@@ -735,7 +735,7 @@ func TestInteractiveIdleExpiryAndRollbackInvokeParticipantTxnCleaner(t *testing.
 	mu.Lock()
 	now = now.Add(6 * time.Second)
 	mu.Unlock()
-	if got := settleByTouch(coord); got != 1 {
+	if got := coord.settleByTouch(); got != 1 {
 		t.Fatalf("touch = %d, want 1", got)
 	}
 	if !txIdle.Expired(context.Background()) {
@@ -774,7 +774,7 @@ func TestInteractiveIdleExpiryNeverExpiresRunningStatement(t *testing.T) {
 	inner := tx.EnterStatement() // statements nest
 	for i := 0; i < 3; i++ {
 		wall.Advance(time.Hour)
-		if n := settleByTouch(coord); n != 0 {
+		if n := coord.settleByTouch(); n != 0 {
 			t.Fatalf("touch during running statement = %d, want 0", n)
 		}
 		// No other touch expires it mid-statement either.
@@ -786,7 +786,7 @@ func TestInteractiveIdleExpiryNeverExpiresRunningStatement(t *testing.T) {
 		}
 	}
 	tx.ExitStatement(inner)
-	if n := settleAfter(coord, wall, time.Hour); n != 0 {
+	if n := coord.settleAfter(wall, time.Hour); n != 0 {
 		t.Fatalf("touch with a nested statement still running = %d, want 0", n)
 	}
 	tx.ExitStatement(outer)
@@ -794,10 +794,10 @@ func TestInteractiveIdleExpiryNeverExpiresRunningStatement(t *testing.T) {
 
 	// Exiting restarts the idle window rather than counting the statement's
 	// duration as idle time.
-	if n := settleAfter(coord, wall, 4*time.Second); n != 0 {
+	if n := coord.settleAfter(wall, 4*time.Second); n != 0 {
 		t.Fatalf("touch 4s after the statement = %d, want 0", n)
 	}
-	if n := settleAfter(coord, wall, time.Second); n != 1 {
+	if n := coord.settleAfter(wall, time.Second); n != 1 {
 		t.Fatalf("touch after the idle timeout = %d, want 1", n)
 	}
 	if _, err := tx.Commit(ctx); !errors.Is(err, ErrTransactionExpired) {
@@ -807,16 +807,16 @@ func TestInteractiveIdleExpiryNeverExpiresRunningStatement(t *testing.T) {
 
 // settleByTouch touches the coordinator the way the MVCC GC does, settling
 // every idle-expired transaction inline, and returns how many it settled.
-func settleByTouch(c *InteractiveCoordinator) int {
+func (c *InteractiveCoordinator) settleByTouch() int {
 	before := c.ReapedCount()
 	c.SafeGCTimestamp(context.Background(), 0)
 	return int(c.ReapedCount() - before)
 }
 
 // settleAfter advances the wall clock by d, then touches the coordinator.
-func settleAfter(c *InteractiveCoordinator, wall *fakeWallClock, d time.Duration) int {
+func (c *InteractiveCoordinator) settleAfter(wall *fakeWallClock, d time.Duration) int {
 	wall.Advance(d)
-	return settleByTouch(c)
+	return c.settleByTouch()
 }
 
 // The owner checking Expired() (every gateway statement does) races the GC

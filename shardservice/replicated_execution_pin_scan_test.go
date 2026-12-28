@@ -66,7 +66,7 @@ func testExecutionPinScanRequest(fence ReplicatedFence) *ReplicatedRequest {
 
 func TestReplicatedExecutionPinScanRequestGoldenRoundTripAndBounds(t *testing.T) {
 	request := testExecutionPinScanRequest(testReplicatedFence())
-	if !validReplicatedRequest(request) {
+	if !request.valid() {
 		t.Fatal("scan fixture is not a valid request")
 	}
 	var frame bytes.Buffer
@@ -74,7 +74,7 @@ func TestReplicatedExecutionPinScanRequestGoldenRoundTripAndBounds(t *testing.T)
 		t.Fatal(err)
 	}
 	encoded := frame.Bytes()
-	if size, err := ReplicatedRequestFrameBytes(request); err != nil || size != len(encoded) ||
+	if size, err := request.FrameBytes(); err != nil || size != len(encoded) ||
 		len(encoded) != 5+replicatedExecutionPinScanRequestBodyBytes ||
 		encoded[0] != tagReplicatedExecutionPinScan ||
 		binary.BigEndian.Uint32(encoded[1:5]) != uint32(len(encoded)-1) {
@@ -91,7 +91,7 @@ func TestReplicatedExecutionPinScanRequestGoldenRoundTripAndBounds(t *testing.T)
 		decoded.Capability != request.Capability {
 		t.Fatalf("decoded=%+v err=%v", decoded, err)
 	}
-	if maximum, err := maximumReplicatedResponseBodyValidated(request); err != nil ||
+	if maximum, err := request.maxResponseBodyValidated(); err != nil ||
 		maximum != replicatedReadResponseFixedBodyBytes+ReplicatedExecutionPinScanValueHeaderBytes+
 			0x40*executionpin.RecordBytes {
 		t.Fatalf("maximum response body=%d err=%v", maximum, err)
@@ -117,7 +117,7 @@ func TestReplicatedExecutionPinScanRequestGoldenRoundTripAndBounds(t *testing.T)
 	} {
 		mutated := testExecutionPinScanRequest(testReplicatedFence())
 		mutate(mutated)
-		if validReplicatedRequest(mutated) {
+		if mutated.valid() {
 			t.Fatalf("%s: invalid scan request accepted", name)
 		}
 	}
@@ -223,7 +223,7 @@ func TestReplicatedServerExecutionPinScanIsLeaderOnlyAndAuthorized(t *testing.T)
 	}
 	response := testReplicatedServer(owner).executeReplicated(t.Context(), request)
 	if response.Kind != ReplicatedExecutionPinScanResult || response.ReadApplied != 12 ||
-		response.State.Fence != request.Fence || !validReplicatedResponse(response) ||
+		response.State.Fence != request.Fence || !response.valid() ||
 		owner.request.Capability != serviceauthz.CapabilityTransactionRecovery ||
 		owner.request.Limit != 2 || owner.request.MinimumApplied != 10 {
 		t.Fatalf("response=%+v request=%+v", response, owner.request)
@@ -247,7 +247,7 @@ func TestReplicatedServerExecutionPinScanIsLeaderOnlyAndAuthorized(t *testing.T)
 		owner.err, owner.result = test.err, raftservice.ExecutionPinScanResult{}
 		response = testReplicatedServer(owner).executeReplicated(t.Context(), request)
 		if response.Kind != test.kind || response.Refusal != test.refusal || len(response.Value) != 0 ||
-			!validReplicatedResponse(response) {
+			!response.valid() {
 			t.Fatalf("%s: response=%+v", test.name, response)
 		}
 	}
@@ -298,7 +298,7 @@ func TestReplicatedExecutionPinScanCrossesEveryNativeFraming(t *testing.T) {
 		decodedMux.request.Capability != request.Capability || decodedMux.request.Fence != request.Fence {
 		t.Fatalf("mux request=%+v err=%v", decodedMux.request, err)
 	}
-	if canUseReplicatedRouteHandle(request) {
+	if request.canUseRouteHandle() {
 		t.Fatal("scan admitted to the compact request grammar")
 	}
 
@@ -315,7 +315,7 @@ func TestReplicatedExecutionPinScanCrossesEveryNativeFraming(t *testing.T) {
 	if response.Kind != ReplicatedExecutionPinScanResult {
 		t.Fatalf("response=%+v", response)
 	}
-	maximum, err := maximumReplicatedResponseBodyValidated(request)
+	maximum, err := request.maxResponseBodyValidated()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestReplicatedExecutionPinScanAuthorizationUsesRecoveryCapability(t *testin
 	scope, ok := FrontendContinuationScopeForReplicatedRequest(request)
 	if !ok || scope.Action != serviceauthz.FrontendActionGatewayTransactionRecovery ||
 		scope.Operation != serviceauthz.ServiceOperationTransactionRecovery ||
-		!replicatedRequestRequiresServiceScope(request) {
+		!request.requiresServiceScope() {
 		t.Fatalf("scan service scope=%+v ok=%t", scope, ok)
 	}
 }

@@ -147,11 +147,11 @@ func TestLane30JWriterCommandCompleteZeroAlloc(t *testing.T) {
 func TestLane30JBindZeroCopyRejectsBadFormatCodes(t *testing.T) {
 	var view pgBindView
 	for _, code := range []uint16{2, 3, 0x8000, 0xffff} {
-		body := buildTestBindBody("", "s1", []int16{int16(code)}, [][]byte{[]byte("1")}, nil)
+		body := bindMsg("", "s1", []int16{int16(code)}, [][]byte{[]byte("1")}, nil)
 		if parseBindZeroCopy(body, &view) {
 			t.Fatalf("expected param format code %#x to be rejected", code)
 		}
-		body = buildTestBindBody("", "s1", nil, [][]byte{[]byte("1")}, []int16{int16(code)})
+		body = bindMsg("", "s1", nil, [][]byte{[]byte("1")}, []int16{int16(code)})
 		if parseBindZeroCopy(body, &view) {
 			t.Fatalf("expected result format code %#x to be rejected", code)
 		}

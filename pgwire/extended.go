@@ -287,7 +287,7 @@ func (s *session) handleParse() error {
 			"parse message declares %d parameter types, but the statement has %d wire parameters",
 			len(m.paramOIDs), stmt.wireParams))
 	}
-	derivedCharge := preparedDerivedCharge(stmt)
+	derivedCharge := stmt.derivedCharge()
 	if parked := s.statementBytes; retained > maxPreparedInputBytes-derivedCharge && s.dropParked() {
 		retained -= parked - s.statementBytes
 	}
@@ -308,7 +308,7 @@ func (s *session) handleParse() error {
 		stmt.paramOIDs = make([]int32, len(m.paramOIDs))
 		copy(stmt.paramOIDs, m.paramOIDs)
 	}
-	if err := validateDeclaredParamOIDs(stmt); err != nil {
+	if err := stmt.validateDeclaredParamOIDs(); err != nil {
 		stmt.release()
 		return err
 	}
@@ -402,7 +402,7 @@ const (
 	preparedPlanByteMultiplier = 128
 )
 
-// preparedDerivedCharge conservatively accounts client-shaped storage created
+// derivedCharge conservatively accounts client-shaped storage created
 // by parsing/lowering and by adapting PostgreSQL placeholders to the shared SQL
 // runtime.
 //
@@ -412,37 +412,37 @@ const (
 // therefore belong under the aggregate prepared-input bound rather than being
 // waved away as implementation metadata. Capacity, not length, is charged for
 // slices because that is what the garbage collector keeps reachable.
-func preparedDerivedCharge(stmt *prepared) int {
-	if stmt == nil {
+func (p *prepared) derivedCharge() int {
+	if p == nil {
 		return 0
 	}
 	charge := preparedPlanFixedBytes
-	if retained, ok := preparedBackendRetainedBytes(stmt); ok {
+	if retained, ok := p.backendRetainedBytes(); ok {
 		// A backend-owned statement can replace the generic SQL-derived
 		// estimate only when it accounts its complete reachable representation.
 		// Unknown or compiled shapes stay on the conservative multiplier path.
 		charge = preparedChargeAdd(charge, retained)
 	} else {
-		charge = preparedChargeMul(charge, len(stmt.sql), preparedPlanByteMultiplier)
-		if stmt.paramOrder != nil {
+		charge = preparedChargeMul(charge, len(p.sql), preparedPlanByteMultiplier)
+		if p.paramOrder != nil {
 			// rewriteNumberedParameters preserves byte length.
-			charge = preparedChargeAdd(charge, len(stmt.sql))
+			charge = preparedChargeAdd(charge, len(p.sql))
 		}
 	}
-	charge = preparedChargeMul(charge, cap(stmt.paramKinds), int(unsafe.Sizeof(sqldriver.ParamKind(0))))
-	charge = preparedChargeMul(charge, cap(stmt.paramTypes), int(unsafe.Sizeof(sqldriver.ParamType(0))))
-	charge = preparedChargeMul(charge, cap(stmt.paramTypePositions), int(unsafe.Sizeof(int(0))))
-	charge = preparedChargeMul(charge, cap(stmt.paramPositions), int(unsafe.Sizeof(int(0))))
-	charge = preparedChargeMul(charge, cap(stmt.paramOrder), int(unsafe.Sizeof(int(0))))
-	charge = preparedChargeMul(charge, cap(stmt.colParamOIDs), 4)
-	return preparedChargeMul(charge, cap(stmt.dmlValueParams), 1)
+	charge = preparedChargeMul(charge, cap(p.paramKinds), int(unsafe.Sizeof(sqldriver.ParamKind(0))))
+	charge = preparedChargeMul(charge, cap(p.paramTypes), int(unsafe.Sizeof(sqldriver.ParamType(0))))
+	charge = preparedChargeMul(charge, cap(p.paramTypePositions), int(unsafe.Sizeof(int(0))))
+	charge = preparedChargeMul(charge, cap(p.paramPositions), int(unsafe.Sizeof(int(0))))
+	charge = preparedChargeMul(charge, cap(p.paramOrder), int(unsafe.Sizeof(int(0))))
+	charge = preparedChargeMul(charge, cap(p.colParamOIDs), 4)
+	return preparedChargeMul(charge, cap(p.dmlValueParams), 1)
 }
 
-func preparedBackendRetainedBytes(stmt *prepared) (int, bool) {
-	if stmt == nil || stmt.runtime == nil {
+func (p *prepared) backendRetainedBytes() (int, bool) {
+	if p == nil || p.runtime == nil {
 		return 0, false
 	}
-	reporter, ok := stmt.runtime.(BackendStatementRetainedBytes)
+	reporter, ok := p.runtime.(BackendStatementRetainedBytes)
 	if !ok {
 		return 0, false
 	}
@@ -540,7 +540,7 @@ func (s *session) handleBind() error {
 			s.recyclePortal(p)
 		}
 	}()
-	p.retainedBytes = portalCharge(p, m, stmt)
+	p.retainedBytes = p.charge(m, stmt)
 	if p.retainedBytes > maxPortalBytes-s.portalBytes {
 		return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 			"bound portals on one connection may retain at most %d bytes",
@@ -638,7 +638,7 @@ func (s *session) bindInto(p *portal, m *frontendMessage, stmt *prepared) error 
 	// append may round a slice's capacity above the exact count charged before
 	// binding. Account the capacity that will really remain reachable, and fail
 	// closed if the allocator's growth crossed the bound.
-	p.retainedBytes = portalCapacityCharge(p)
+	p.retainedBytes = p.capacityCharge()
 	if p.retainedBytes > maxPortalBytes-s.portalBytes {
 		return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 			"bound portals on one connection may retain at most %d bytes",
@@ -647,7 +647,7 @@ func (s *session) bindInto(p *portal, m *frontendMessage, stmt *prepared) error 
 	return nil
 }
 
-// portalCharge conservatively accounts everything a bound portal retains.
+// charge conservatively accounts everything a bound portal retains.
 //
 // Each wire byte is copied once. Each placeholder additionally occupies one
 // interface slot in args, each wire parameter one in wireArgs and one
@@ -655,7 +655,7 @@ func (s *session) bindInto(p *portal, m *frontendMessage, stmt *prepared) error 
 // cache one machine word. These deliberately conservative sizes work on both
 // 32- and 64-bit targets without importing unsafe merely to reproduce one
 // toolchain's current layouts.
-func portalCharge(p *portal, m *frontendMessage, stmt *prepared) int {
+func (p *portal) charge(m *frontendMessage, stmt *prepared) int {
 	nameBytes := max(len(m.portal), len(p.name))
 	formatBytes := 2 * max(len(m.resultFormats), cap(p.formats))
 	storeBytes := cap(p.argStore)
@@ -664,7 +664,7 @@ func portalCharge(p *portal, m *frontendMessage, stmt *prepared) int {
 		rawBytes += len(raw)
 	}
 	storeBytes = max(storeBytes, rawBytes)
-	decodeBytes := max(cap(p.decodeStore), paramDecodeReserve(m, stmt))
+	decodeBytes := max(cap(p.decodeStore), m.paramDecodeReserve(stmt))
 	wireArgs := max(len(m.params), cap(p.wireArgs))
 	valueSlots := max(len(m.params), cap(p.valueSlots))
 	args := len(m.params)
@@ -677,7 +677,7 @@ func portalCharge(p *portal, m *frontendMessage, stmt *prepared) int {
 		64*valueSlots + 16*args + 8*charges
 }
 
-func portalCapacityCharge(p *portal) int {
+func (p *portal) capacityCharge() int {
 	return len(p.name) + cap(p.argStore) + cap(p.decodeStore) +
 		16*cap(p.wireArgs) + 64*cap(p.valueSlots) + 16*cap(p.args) +
 		8*cap(p.literalCharges) + 2*cap(p.formats)
@@ -828,7 +828,7 @@ func (s *session) handleDescribe() error {
 			return newError(sqlstateInvalidStatementName,
 				fmt.Sprintf("prepared statement %q does not exist", m.name))
 		}
-		if err := checkRowDescription(stmt.cols); err != nil {
+		if _, err := rowDescriptionSize(stmt.cols); err != nil {
 			return err
 		}
 		if len(s.directPending) > 0 {

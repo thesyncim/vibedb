@@ -317,7 +317,7 @@ func (p *Parser) parseScalarTypecasts(left *ScalarExpr, ctx scalarExprContext) (
 func (p *Parser) validateTypedConstantCast(
 	left *ScalarExpr, target ScalarCastTarget, targetPos int,
 ) error {
-	source, known := typedConstantCastType(left)
+	source, known := left.typedConstantCastType()
 	if !known || source == target || source == ScalarCastText || target == ScalarCastText {
 		return nil
 	}
@@ -331,8 +331,8 @@ func (p *Parser) validateTypedConstantCast(
 // scope, but its selected BOOL/TEXT domain is concrete to the expression that
 // contains it. Ordinary expressions retain their existing lazy runtime
 // behavior; the parser does not speculate about row values or types.
-func typedConstantCastType(expr *ScalarExpr) (ScalarCastTarget, bool) {
-	target, known, typed := scalarCaseExpressionResolution(expr)
+func (e *ScalarExpr) typedConstantCastType() (ScalarCastTarget, bool) {
+	target, known, typed := e.caseResolution()
 	return target, known && typed
 }
 

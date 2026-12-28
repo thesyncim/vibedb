@@ -216,11 +216,11 @@ func (o Ownership) Admit(req *ShardRequest) error {
 	return nil
 }
 
-// ShardClosedTimestampGroupID derives a deterministic, zero-allocation uint64
+// ClosedTimestampGroupID derives a deterministic, zero-allocation uint64
 // key for a single-shard Server's Ownership coordinates in a shared
 // hlc.ClosedTimestampTracker so distinct shards never collide on the same
 // AllocationGeneration.
-func ShardClosedTimestampGroupID(cfg Ownership) uint64 {
+func (cfg Ownership) ClosedTimestampGroupID() uint64 {
 	const (
 		offset64 = uint64(14695981039346656037)
 		prime64  = uint64(1099511628211)

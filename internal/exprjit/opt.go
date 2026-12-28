@@ -257,26 +257,29 @@ func foldBinaryConst(op Op, a, b int64) (int64, bool) {
 // CSE, and dead-code elimination without losing any SQL NULL semantics.
 // Returns a newly allocated optimized copy of p.
 func Optimize(p *Program) (*Program, error) {
-	if _, err := VerifyIR(p); err != nil {
+	if err := p.verify(nil, true); err != nil {
 		return nil, err
 	}
-	var outBuf [MaxOps]Node
-	out, _ := optimizeCore(p, nil, false, outBuf[:0])
-	nodes := make([]Node, len(out.Nodes))
-	copy(nodes, out.Nodes)
-	out.Nodes = nodes
-	return &out, nil
+	out, _ := p.optimizedCopy(nil, false)
+	return out, nil
+}
+
+func (p *Program) optimizedCopy(ranges []ColRange, useRanges bool) (*Program, BlockStatus) {
+	var buf [MaxOps]Node
+	out, status := p.optimizeCore(ranges, useRanges, buf[:0])
+	owned := out.clone()
+	return &owned, status
 }
 
 // OptimizeInto runs Optimize into caller-provided node storage with 0 allocs warm.
-func OptimizeInto(p *Program, dstNodes []Node) (Program, error) {
+func (p *Program) OptimizeInto(dstNodes []Node) (Program, error) {
 	if p == nil || len(p.Nodes) == 0 || len(p.Nodes) > MaxOps {
 		return Program{}, ErrInvalidIR
 	}
 	if cap(dstNodes) < MaxOps {
 		dstNodes = make([]Node, 0, MaxOps)
 	}
-	out, _ := optimizeCore(p, nil, false, dstNodes[:0])
+	out, _ := p.optimizeCore(nil, false, dstNodes[:0])
 	return out, nil
 }
 
@@ -284,16 +287,11 @@ func OptimizeInto(p *Program, dstNodes []Node) (Program, error) {
 // over vp. Returns BlockSkip when the filter is provably false-or-null for
 // every row, BlockAllMatch when the filter is provably true for every row
 // (and removes the filter node), or BlockPartial with a simplified program.
-func PartialEval(vp *VerifiedProgram, ranges []ColRange) (*Program, BlockStatus) {
+func (vp *VerifiedProgram) PartialEval(ranges []ColRange) (*Program, BlockStatus) {
 	if vp == nil {
 		return nil, BlockPartial
 	}
-	var outBuf [MaxOps]Node
-	out, status := optimizeCore(&vp.Program, ranges, true, outBuf[:0])
-	nodes := make([]Node, len(out.Nodes))
-	copy(nodes, out.Nodes)
-	out.Nodes = nodes
-	return &out, status
+	return vp.Program.optimizedCopy(ranges, true)
 }
 
 // PartialEvalInto executes PartialEval using caller-owned node storage with 0 allocs warm.
@@ -304,7 +302,7 @@ func PartialEvalInto(vp *VerifiedProgram, ranges []ColRange, dstNodes []Node) (P
 	if cap(dstNodes) < MaxOps {
 		dstNodes = make([]Node, 0, MaxOps)
 	}
-	return optimizeCore(&vp.Program, ranges, true, dstNodes[:0])
+	return vp.Program.optimizeCore(ranges, true, dstNodes[:0])
 }
 
 func hashNodeKey(n Node) uint32 {
@@ -319,7 +317,7 @@ func hashNodeKey(n Node) uint32 {
 	return uint32(h)
 }
 
-func optimizeCore(p *Program, ranges []ColRange, useRanges bool, dstNodes []Node) (Program, BlockStatus) {
+func (p *Program) optimizeCore(ranges []ColRange, useRanges bool, dstNodes []Node) (Program, BlockStatus) {
 	// Float64, semi-join bitmap probe, prefix, hash, and special NULL-semantics ops
 	// bypass integer-only algebraic rewrites cleanly (driven by opMeta.FPEligible).
 	for i := range p.Nodes {

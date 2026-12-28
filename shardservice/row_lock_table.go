@@ -10,6 +10,7 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
+	"github.com/thesyncim/vibedb/internal/rowlock"
 	"golang.org/x/sys/cpu"
 )
 
@@ -152,11 +153,11 @@ func (s *rowLockSlot) heldBy(owner RowLockOwnerID) bool {
 // the exclusive class (FOR NO KEY UPDATE and FOR UPDATE conflict with each
 // other) beside FOR KEY SHARE / FOR SHARE holders that are compatible with it.
 func (s *rowLockSlot) canAcquire(owner RowLockOwnerID, strength RowLockStrength) bool {
-	if s.exclusive != (RowLockOwnerID{}) && s.exclusive != owner && s.exclusiveStr.conflictsWith(strength) {
+	if blocks(s.exclusive, owner, s.exclusiveStr, strength) {
 		return false
 	}
 	for i := range s.shared {
-		if s.shared[i].owner != owner && s.shared[i].strength.conflictsWith(strength) {
+		if s.shared[i].owner != owner && s.shared[i].strength.ConflictsWith(strength) {
 			return false
 		}
 	}
@@ -166,7 +167,7 @@ func (s *rowLockSlot) canAcquire(owner RowLockOwnerID, strength RowLockStrength)
 // blocks reports whether holder h, holding held, blocks waiter's request
 // for strength.
 func blocks(h, waiter RowLockOwnerID, held, strength RowLockStrength) bool {
-	return h != (RowLockOwnerID{}) && h != waiter && held.conflictsWith(strength)
+	return h != (RowLockOwnerID{}) && h != waiter && held.ConflictsWith(strength)
 }
 
 func (s *rowLockSlot) conflictsWithWrite(proposer RowLockOwnerID) bool {
@@ -441,7 +442,7 @@ func (sh *rowLockShard) releaseKeyLocked(owner RowLockOwnerID, rel replication.R
 	if slot.exclusive == owner {
 		slot.exclusive = RowLockOwnerID{}
 		slot.exclusiveLease = nil
-		slot.exclusiveStr = RowLockStrengthNone
+		slot.exclusiveStr = rowlock.None
 	} else if !slot.removeShared(owner) {
 		return false, false
 	}
@@ -589,7 +590,7 @@ func (m *RowLockManager) grantKeyInShardLocked(
 		sh.active.Add(1)
 		gt.activeCount.Add(1)
 		m.totalActive.Add(1)
-		if strength.isExclusive() {
+		if strength.IsExclusive() {
 			slot.exclusive = lease.id
 			slot.exclusiveLease = lease
 			slot.exclusiveStr = strength
@@ -601,7 +602,7 @@ func (m *RowLockManager) grantKeyInShardLocked(
 		return
 	}
 	slot := &sh.slots[slotIdx]
-	if strength.isExclusive() {
+	if strength.IsExclusive() {
 		if slot.exclusive == lease.id {
 			if strength > slot.exclusiveStr {
 				slot.exclusiveStr = strength

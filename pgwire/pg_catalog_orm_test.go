@@ -172,7 +172,7 @@ func TestPGCatalogORMCompatibilityMatrix(t *testing.T) {
 			})
 
 			t.Run("pgx", func(t *testing.T) {
-				msgs := extendedSQL(c, `
+				msgs := c.extendedSQL(`
 					SELECT t.oid, t.typname, t.typtype
 					FROM pg_catalog.pg_type t
 					WHERE t.typname = $1
@@ -182,7 +182,7 @@ func TestPGCatalogORMCompatibilityMatrix(t *testing.T) {
 				if len(rows) != 1 || string(rows[0][1]) != "int4" {
 					t.Fatalf("pgx pg_type(int4) = %q", rows)
 				}
-				colMsgs := extendedSQL(c, `
+				colMsgs := c.extendedSQL(`
 					SELECT a.attname, a.atttypid, a.attnotnull
 					FROM pg_catalog.pg_attribute a
 					JOIN pg_catalog.pg_class c ON c.oid = a.attrelid

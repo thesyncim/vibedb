@@ -107,7 +107,7 @@ func TestPGWireCorrelatedValueSimpleExtendedAndNamedPrepared(t *testing.T) {
 	requireCorrelatedValueWireRows(t, c, c.query(directNotIn),
 		[]string{`"c_empty_null"`, `"d_known_no_match"`})
 
-	extended := extendedSQL(c, correlatedValueWirePreparedSQL, [][]byte{[]byte("true")})
+	extended := c.extendedSQL(correlatedValueWirePreparedSQL, [][]byte{[]byte("true")})
 	requireCorrelatedValueWireRows(t, c, extended,
 		[]string{`"a_match"`, `"e_text"`, `"f_decimal"`})
 
@@ -126,7 +126,7 @@ func TestPGWireCorrelatedValueSimpleExtendedAndNamedPrepared(t *testing.T) {
 		{"false", nil},
 		{"true", []string{`"a_match"`, `"e_text"`, `"f_decimal"`}},
 	} {
-		messages := executeCorrelatedExistsWirePrepared(c, "correlated-value",
+		messages := c.executePrepared("correlated-value",
 			"correlated-value-"+strconv.Itoa(i), [][]byte{[]byte(run.value)})
 		requireCorrelatedValueWireRows(t, c, messages, run.want)
 	}
@@ -205,7 +205,7 @@ func TestPGWireCorrelatedScalarCardinalityIsAtomicAndProtocolRecovers(t *testing
 
 	dupNull := strings.Replace(correlatedScalarWireByID, "$1", "'c_dup_null'", 1)
 	requireCorrelatedValueWireCardinalityFailure(t, c,
-		extendedSQL(c, dupNull, nil), statusIdle)
+		c.extendedSQL(dupNull, nil), statusIdle)
 
 	c.send(msgParse, parseMsg("correlated-scalar", correlatedScalarWireByID))
 	c.send(msgSync, nil)
@@ -215,16 +215,16 @@ func TestPGWireCorrelatedScalarCardinalityIsAtomicAndProtocolRecovers(t *testing
 		t.Fatalf("named scalar statement did not parse: %s", tags(parsed))
 	}
 	requireCorrelatedValueWireRows(t, c,
-		executeCorrelatedExistsWirePrepared(c, "correlated-scalar", "scalar-good-1",
+		c.executePrepared("correlated-scalar", "scalar-good-1",
 			[][]byte{[]byte("a_good")}),
 		[]string{`"a_good"`})
 	requireCorrelatedValueWireCardinalityFailure(t, c,
-		executeCorrelatedExistsWirePrepared(c, "correlated-scalar", "scalar-bad",
+		c.executePrepared("correlated-scalar", "scalar-bad",
 			[][]byte{[]byte("b_dup_equal")}), statusIdle)
 	// Parse survives an Execute-time failure and its reusable state must not
 	// retain the failed group's cardinality marker.
 	requireCorrelatedValueWireRows(t, c,
-		executeCorrelatedExistsWirePrepared(c, "correlated-scalar", "scalar-good-2",
+		c.executePrepared("correlated-scalar", "scalar-good-2",
 			[][]byte{[]byte("a_good")}),
 		[]string{`"a_good"`})
 
@@ -268,14 +268,14 @@ func TestPGWireCorrelatedValueCancellationPublishesNoProtocolResultAndRecovers(t
 		t.Fatalf("cancel fixture did not prepare: %s", tags(parsed))
 	}
 	cancel.Cancel()
-	failure := executeCorrelatedExistsWirePrepared(c, "cancel-correlated-value",
+	failure := c.executePrepared("cancel-correlated-value",
 		"cancel-correlated-value-portal", [][]byte{[]byte("true")})
 	requireCorrelatedExistsWireFailure(t, failure, sqlstateQueryCanceled, statusIdle)
 
 	// The session resets its own flag before each query.
 	cancel.Reset()
 	requireCorrelatedExistsWireSentinel(t, c, statusIdle)
-	recovered := executeCorrelatedExistsWirePrepared(c, "cancel-correlated-value",
+	recovered := c.executePrepared("cancel-correlated-value",
 		"recovered-correlated-value-portal", [][]byte{[]byte("true")})
 	requireCorrelatedValueWireRows(t, c, recovered,
 		[]string{`"a_match"`, `"e_text"`, `"f_decimal"`})

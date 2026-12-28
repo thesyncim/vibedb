@@ -74,7 +74,7 @@ func TestSetCommonTypeParameterDescriptionAndExecution(t *testing.T) {
 					got, oidBool)
 			}
 
-			executed := extendedSQL(c, test.source,
+			executed := c.extendedSQL(test.source,
 				[][]byte{[]byte(test.bound)})
 			if has(executed, msgErrorResponse) {
 				t.Fatalf("typed set Execute failed: %s",
@@ -410,20 +410,20 @@ func TestTypedTextParametersRejectNULBeforeTypeInput(t *testing.T) {
 		`VALUES (TEXT 'x'), ($1)`,
 	} {
 		c := connect(t)
-		expectError(t, extendedSQL(c, source,
+		expectError(t, c.extendedSQL(source,
 			[][]byte{{'t', 0}}), sqlstateCharacterNotInRepertoire)
 	}
 }
 
 func TestInferredBooleanParameterUsesPostgreSQLInputGrammar(t *testing.T) {
 	c := connect(t)
-	messages := extendedSQL(c,
+	messages := c.extendedSQL(
 		`VALUES (BOOL 'f'), ($1)`, [][]byte{[]byte("  Tr  ")})
 	rows := rowsOf(t, messages)
 	if len(rows) != 2 || string(rows[0][0]) != "f" || string(rows[1][0]) != "t" {
 		t.Fatalf("typed boolean rows = %q", rows)
 	}
-	expectError(t, extendedSQL(c,
+	expectError(t, c.extendedSQL(
 		`VALUES (BOOL 't'), ($1)`, [][]byte{[]byte("o")}),
 		sqlstateInvalidTextRepresentation)
 }

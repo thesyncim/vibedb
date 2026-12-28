@@ -181,37 +181,37 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 		}
 
 		// ARM64 scalar + nonull + NEON
-		a64S, _, err := EmitARM64(vp)
+		a64S, _, err := vp.EmitARM64()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitARM64: %v", iter, err)
 		}
-		a64NN, _, err := EmitARM64NoNull(vp)
+		a64NN, _, err := vp.EmitARM64NoNull()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitARM64NoNull: %v", iter, err)
 		}
-		a64NEON, _, err := EmitARM64NEON(vp)
+		a64NEON, _, err := vp.EmitARM64NEON()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitARM64NEON: %v", iter, err)
 		}
 		// AMD64 scalar + nonull + AVX2
-		x64S, err := EmitAMD64(vp)
+		x64S, err := vp.EmitAMD64()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitAMD64: %v", iter, err)
 		}
-		x64NN, err := EmitAMD64NoNull(vp)
+		x64NN, err := vp.EmitAMD64NoNull()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitAMD64NoNull: %v", iter, err)
 		}
-		x64AVX, err := EmitAMD64AVX2(vp)
+		x64AVX, err := vp.EmitAMD64AVX2()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitAMD64AVX2: %v", iter, err)
 		}
 		// RV64IM scalar + nonull 4x-unrolled
-		rvS, _, err := EmitRISCV64(vp)
+		rvS, _, err := vp.EmitRISCV64()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitRISCV64: %v", iter, err)
 		}
-		rvNN, _, err := EmitRISCV64NoNull(vp)
+		rvNN, _, err := vp.EmitRISCV64NoNull()
 		if err != nil {
 			t.Fatalf("simd iter %d EmitRISCV64NoNull: %v", iter, err)
 		}
@@ -260,7 +260,7 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 		rvNoNullExecs++
 
 		var gotFB EvalResult
-		if evalFallbackFastNoNull(p, &inB, &gotFB) {
+		if p.evalFallbackFastNoNull(&inB, &gotFB) {
 			checkParity("fallback_fast", p, rows, want, &inA, &inB, gotFB)
 			totalExecs++
 		}
@@ -282,7 +282,7 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 				t.Fatalf("gen iter %d pass %d interp: %v", iter, pass, err)
 			}
 			if withNulls {
-				wA, _, err := EmitARM64(vp)
+				wA, _, err := vp.EmitARM64()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -295,7 +295,7 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 				checkParity("arm64_null", p, rows, want, &inA, &inB, gotA)
 				totalExecs++
 
-				cX, err := EmitAMD64(vp)
+				cX, err := vp.EmitAMD64()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -313,7 +313,7 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 				checkParity("amd64_null", p, rows, want, &inA, &inB, gotX)
 				totalExecs++
 
-				wR, _, err := EmitRISCV64(vp)
+				wR, _, err := vp.EmitRISCV64()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -330,7 +330,7 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 				checkParity("rv64_null", p, rows, want, &inA, &inB, gotR)
 				totalExecs++
 			} else {
-				wA, _, err := EmitARM64NoNull(vp)
+				wA, _, err := vp.EmitARM64NoNull()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -343,7 +343,7 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 				checkParity("arm64_nn", p, rows, want, &inA, &inB, gotA)
 				totalExecs++
 
-				cX, err := EmitAMD64NoNull(vp)
+				cX, err := vp.EmitAMD64NoNull()
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -360,7 +360,7 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 				checkParity("amd64_nn", p, rows, want, &inA, &inB, gotX)
 				totalExecs++
 
-				wR, _, err := EmitRISCV64NoNull(vp)
+				wR, _, err := vp.EmitRISCV64NoNull()
 				if errors.Is(err, ErrUnsupported) {
 					continue
 				}
@@ -517,7 +517,7 @@ func TestUnsafeStrictlyIsolated(t *testing.T) {
 	}
 }
 
-// TestSelfCheckCatchesCorruption confirms VerifyCompiledAgainstOracle fails
+// TestSelfCheckCatchesCorruption confirms VerifyAgainstOracle fails
 // closed on any mismatch (here simulated by returning a mismatched program).
 func TestSelfCheckCatchesCorruption(t *testing.T) {
 	cache := NewCodeCache(0)
@@ -547,14 +547,14 @@ func TestSelfCheckCatchesCorruption(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyCompiledAgainstOracle(cp, vpAdd); err != nil {
+	if err := cp.VerifyAgainstOracle(vpAdd); err != nil {
 		t.Fatalf("valid compiled program failed oracle self-check: %v", err)
 	}
 	vpSub, err := VerifyIR(pSub)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyCompiledAgainstOracle(cp, vpSub); err == nil {
+	if err := cp.VerifyAgainstOracle(vpSub); err == nil {
 		t.Fatalf("expected oracle self-check to reject mismatched program, got nil")
 	}
 }
@@ -584,7 +584,7 @@ func TestFallbackFastNoNullParityAndZeroAlloc(t *testing.T) {
 			if err := EvalInterpreted(p, &inA, &want); err != nil {
 				t.Fatal(err)
 			}
-			if !evalFallbackFastNoNull(p, &inB, &got) {
+			if !p.evalFallbackFastNoNull(&inB, &got) {
 				t.Fatalf("expected fallback fast path eligible for sink=%d nodes=%+v", p.Sink, p.Nodes)
 			}
 			if got != want {
@@ -596,7 +596,7 @@ func TestFallbackFastNoNullParityAndZeroAlloc(t *testing.T) {
 		var res EvalResult
 		allocs := testing.AllocsPerRun(200, func() {
 			res = EvalResult{}
-			_ = evalFallbackFastNoNull(p, &in, &res)
+			_ = p.evalFallbackFastNoNull(&in, &res)
 		})
 		if allocs != 0 {
 			t.Fatalf("fallback fast path sink=%d allocated %.2f/run, want 0", p.Sink, allocs)
@@ -606,12 +606,12 @@ func TestFallbackFastNoNullParityAndZeroAlloc(t *testing.T) {
 	pFilt := &Program{NumCols: 2, Nodes: []Node{{Op: OpColRef, Col: 0}, {Op: OpColRef, Col: 1}, {Op: OpGt, A: 0, B: 1}}, FilterNode: 2, ValueNode: -1, Sink: SinkFilterIndices}
 	inFilt := EvalInput{RowCount: 4, Cols: cols, OutIndices: make([]uint32, 4)}
 	var res EvalResult
-	if evalFallbackFastNoNull(pFilt, &inFilt, &res) {
+	if pFilt.evalFallbackFastNoNull(&inFilt, &res) {
 		t.Fatalf("fallback fast path must decline SinkFilterIndices")
 	}
 	inNull := EvalInput{RowCount: 4, Cols: cols}
 	inNull.ColNulls[0] = []uint64{1}
-	if evalFallbackFastNoNull(progs[0], &inNull, &res) {
+	if progs[0].evalFallbackFastNoNull(&inNull, &res) {
 		t.Fatalf("fallback fast path must decline when ColNulls is non-empty")
 	}
 }

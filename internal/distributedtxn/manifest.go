@@ -156,7 +156,7 @@ func (b *ManifestBuilder) Append(target TransactionTargetRef) error {
 	if b.failed != nil {
 		return b.failed
 	}
-	if err := validateManifestTarget(target); err != nil {
+	if err := target.validate(); err != nil {
 		b.failed = err
 		return err
 	}
@@ -605,7 +605,7 @@ func openManifestSegment(
 		} else {
 			shardASCII = false
 		}
-		if validateManifestTargetFields(*p) != nil {
+		if p.validateFields() != nil {
 			return ManifestPage{}, ErrCorrupt
 		}
 		prior = *p
@@ -709,16 +709,18 @@ func openManifestDescriptor(src []byte) ManifestDescriptor {
 	return descriptor
 }
 
-func validateManifestTarget(p TransactionTargetRef) error {
-	if len(p.Distribution) == 0 || len(p.Distribution) > MaxShardIdentityBytes ||
-		!utf8.Valid(p.Distribution) || len(p.Shard) == 0 || len(p.Shard) > MaxShardIdentityBytes ||
-		!utf8.Valid(p.Shard) {
+func (p *TransactionTargetRef) validate() error {
+	if err := p.validateFields(); err != nil {
+		return err
+	}
+	if !utf8.Valid(p.Distribution) || !utf8.Valid(p.Shard) {
 		return ErrCorrupt
 	}
-	return validateManifestTargetFields(p)
+	return nil
 }
 
-func validateManifestTargetFields(p TransactionTargetRef) error {
+// The segment decoder already checked UTF-8 while reconstructing each identity.
+func (p *TransactionTargetRef) validateFields() error {
 	if len(p.Distribution) == 0 || len(p.Distribution) > MaxShardIdentityBytes ||
 		len(p.Shard) == 0 || len(p.Shard) > MaxShardIdentityBytes ||
 		p.RoutingVersion == 0 || p.AllocationGeneration == 0 ||

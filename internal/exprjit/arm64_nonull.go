@@ -120,7 +120,7 @@ func (a *a64Asm) mulConst(rd, rn uint32, v int64, tmp uint32) {
 // ARM64 loop with zero null-mask checks, hoisted column pointers, constant
 // folding, strength reduction, register-promoted sinks, branchless updates,
 // and an optional 4x unrolled main loop. Verified by VerifyARM64Code.
-func EmitARM64NoNull(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) EmitARM64NoNull() ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}

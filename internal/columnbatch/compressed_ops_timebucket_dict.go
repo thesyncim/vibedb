@@ -337,7 +337,7 @@ func AggregateEncodedTimeBucketDict(
 		} else {
 			var ok bool
 			var err error
-			dv, sc.dictOffs, ok, err = parseDictLikeMeta(&gci, sc.dictOffs)
+			dv, sc.dictOffs, ok, err = gci.parseDictLikeMeta(sc.dictOffs)
 			if err != nil {
 				return false, err
 			}
@@ -423,7 +423,7 @@ func AggregateEncodedTimeBucketDict(
 				sc.wideCol.Type = aci.colType
 				sc.wideCol.Scale = aci.scale
 				sc.wideCol.I64 = buf
-				if err := decodeInt64Column(&sc.wideBatch, &sc.wideCol, aci.enc, rows, aci.data); err != nil {
+				if err := sc.wideBatch.decodeInt64Column(&sc.wideCol, aci.enc, rows, aci.data); err != nil {
 					return false, err
 				}
 				dst.aggI64Bufs[i] = sc.wideCol.I64
@@ -464,7 +464,7 @@ func AggregateEncodedTimeBucketDict(
 				sc.wideCol.Reset()
 				sc.wideCol.Type = TypeFloat64
 				sc.wideCol.F64 = buf
-				if err := decodeFloat64Column(&sc.wideBatch, &sc.wideCol, aci.enc, rows, aci.data); err != nil {
+				if err := sc.wideBatch.decodeFloat64Column(&sc.wideCol, aci.enc, rows, aci.data); err != nil {
 					return false, err
 				}
 				dst.aggF64Bufs[i] = sc.wideCol.F64
@@ -829,7 +829,7 @@ func AggregateEncodedTimeBucketDict(
 		sc.wideCol.Reset()
 		sc.wideCol.Type = TypeInt64
 		sc.wideCol.I64 = vals
-		if err := decodeInt64Column(&sc.wideBatch, &sc.wideCol, tci.enc, rows, tci.data); err != nil {
+		if err := sc.wideBatch.decodeInt64Column(&sc.wideCol, tci.enc, rows, tci.data); err != nil {
 			return false, err
 		}
 		if hasSel {

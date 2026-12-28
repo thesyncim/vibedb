@@ -23,7 +23,7 @@ const (
 	maxStatementStatQueryBytes = 4096
 
 	// rawSQLCacheSize bounds the lock-free direct-mapped rawSQL -> queryID
-	// cache used to skip scanNormalizedSQL on repeated prepared statements.
+	// cache used to skip scan on repeated prepared statements.
 	rawSQLCacheSize = 64
 
 	// stmtStatsShards is the number of 128-byte cache-line-isolated stripes
@@ -464,7 +464,7 @@ func (s *sqlNormSink) writeString(str string) {
 // the exact same queryID as normalizeSQLForStats.
 func hashNormalizedSQL(raw string) (int64, bool) {
 	sink := sqlNormSink{h: fnvOffset64}
-	scanNormalizedSQL(&sink, raw)
+	sink.scan(raw)
 	if sink.trimCount == 0 {
 		return 0, false
 	}
@@ -496,7 +496,7 @@ func normalizeSQLForStatsCapped(dst []byte, raw string, maxCollect int) (int64, 
 		maxCollect: maxCollect,
 		h:          fnvOffset64,
 	}
-	scanNormalizedSQL(&sink, raw)
+	sink.scan(raw)
 	if sink.trimCount == 0 {
 		return 0, sink.buf[:baseLen]
 	}
@@ -510,7 +510,7 @@ func normalizeSQLForStatsCapped(dst []byte, raw string, maxCollect int) (int64, 
 	return id, sink.buf
 }
 
-func scanNormalizedSQL(sink *sqlNormSink, raw string) {
+func (sink *sqlNormSink) scan(raw string) {
 	n := len(raw)
 	i := 0
 	pendingSpace := false

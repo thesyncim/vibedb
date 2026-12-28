@@ -133,7 +133,7 @@ func (p *Parser) parseWithClause() error {
 				)
 			}
 		}
-		arityKnown := cteOutputArityKnown(query)
+		arityKnown := query.cteOutputArityKnown()
 		if arityKnown && len(columns) > len(query.Columns) {
 			return newCTEColumnAliasArityError(
 				p.lx.src, aliasPos[len(query.Columns)], name,
@@ -172,7 +172,7 @@ withDone:
 	// it only after all sibling names are known; catalog-aware binding can then
 	// prefer a real table and report self/forward use only when absent.
 	for i := range definitions {
-		markDeferredCTEReferences(definitions[i].Query, definitions[i:])
+		definitions[i].Query.markDeferredCTEReferences(definitions[i:])
 	}
 	if recursive {
 		if err := validateRecursiveCTEDefinitions(p.lx.src, definitions); err != nil {
@@ -184,19 +184,13 @@ withDone:
 
 // cteOutputArityKnown reports whether the SELECT-list cardinality is also the
 // result-schema cardinality. A whole-document wildcard is expanded by the
-// relation materializer, so len(query.Columns) is not an arity proof for it.
+// relation materializer, so the number of expressions alone does not determine it.
 // COUNT(*) has a nil path but is one scalar output and remains statically known.
-func cteOutputArityKnown(query *SelectStmt) bool {
-	if query.Set != nil {
-		return !query.Set.ArityDeferred
+func (s *SelectStmt) cteOutputArityKnown() bool {
+	if s.Set != nil {
+		return !s.Set.ArityDeferred
 	}
-	for i := range query.Columns {
-		column := &query.Columns[i]
-		if column.Agg == AggNone && column.Path != nil && len(column.Path.Segments) == 0 {
-			return false
-		}
-	}
-	return true
+	return !s.hasStar()
 }
 
 // skipBalancedParenBody advances past the tokens of a parenthesized DML CTE
@@ -288,8 +282,8 @@ func (p *Parser) parseCTEColumnAliases() ([]string, []int, error) {
 	}
 }
 
-func (p *Parser) lookupCTE(name string) *CommonTableExpr {
-	for scope := &p.activeCTEs; scope != nil; scope = scope.outer {
+func (scope *cteScope) lookup(name string) *CommonTableExpr {
+	for ; scope != nil; scope = scope.outer {
 		for i := len(scope.defs) - 1; i >= 0; i-- {
 			if scope.defs[i].Name == name {
 				return &scope.defs[i]
@@ -299,17 +293,17 @@ func (p *Parser) lookupCTE(name string) *CommonTableExpr {
 	return nil
 }
 
-func markDeferredCTEReferences(query *SelectStmt, candidates []CommonTableExpr) {
-	if query == nil {
+func (s *SelectStmt) markDeferredCTEReferences(candidates []CommonTableExpr) {
+	if s == nil {
 		return
 	}
-	if query.With != nil {
-		for i := range query.With.CTEs {
-			markDeferredCTEReferences(query.With.CTEs[i].Query, candidates)
+	if s.With != nil {
+		for i := range s.With.CTEs {
+			s.With.CTEs[i].Query.markDeferredCTEReferences(candidates)
 		}
 	}
-	for i := range query.From {
-		ref := &query.From[i]
+	for i := range s.From {
+		ref := &s.From[i]
 		switch ref.Kind {
 		case RelationTable:
 			if ref.UnresolvedCTE.Kind != CTEReferenceNone {
@@ -329,51 +323,44 @@ func markDeferredCTEReferences(query *SelectStmt, candidates []CommonTableExpr) 
 				break
 			}
 		case RelationDerived:
-			markDeferredCTEReferences(ref.Query, candidates)
+			ref.Query.markDeferredCTEReferences(candidates)
 		}
 	}
-	markDeferredCTEExpr(query.Where, candidates)
-	markDeferredCTEExpr(query.Having, candidates)
-	if query.Set != nil {
-		markDeferredCTESetExpr(query.Set.Root, query.Set.First, candidates)
+	s.Where.markDeferredCTEReferences(candidates)
+	s.Having.markDeferredCTEReferences(candidates)
+	if s.Set != nil {
+		s.Set.Root.markDeferredCTEReferences(s.Set.First, candidates)
 	}
 }
 
-func markDeferredCTESetExpr(
-	expr *SetExpr,
+func (e *SetExpr) markDeferredCTEReferences(
 	skip *SelectStmt,
 	candidates []CommonTableExpr,
 ) {
-	if expr == nil {
+	if e == nil {
 		return
 	}
-	switch expr.Kind {
-	case SetSelectExpr:
-		if expr.Select != skip {
-			markDeferredCTEReferences(expr.Select, candidates)
-		}
-	case SetValuesExpr:
-		return
-	case SetTableExpr:
-		if expr.Select != skip {
-			markDeferredCTEReferences(expr.Select, candidates)
+	switch e.Kind {
+	case SetSelectExpr, SetTableExpr:
+		if e.Select != skip {
+			e.Select.markDeferredCTEReferences(candidates)
 		}
 	case SetBinaryExpr:
-		markDeferredCTESetExpr(expr.Left, skip, candidates)
-		markDeferredCTESetExpr(expr.Right, skip, candidates)
+		e.Left.markDeferredCTEReferences(skip, candidates)
+		e.Right.markDeferredCTEReferences(skip, candidates)
 	case SetGroupExpr:
-		markDeferredCTESetExpr(expr.Child, skip, candidates)
+		e.Child.markDeferredCTEReferences(skip, candidates)
 	}
 }
 
-func markDeferredCTEExpr(expr *Expr, candidates []CommonTableExpr) {
-	if expr == nil {
+func (e *Expr) markDeferredCTEReferences(candidates []CommonTableExpr) {
+	if e == nil {
 		return
 	}
-	if expr.Subquery != nil {
-		markDeferredCTEReferences(expr.Subquery, candidates)
+	if e.Subquery != nil {
+		e.Subquery.markDeferredCTEReferences(candidates)
 	}
-	for _, child := range expr.Kids {
-		markDeferredCTEExpr(child, candidates)
+	for _, child := range e.Kids {
+		child.markDeferredCTEReferences(candidates)
 	}
 }

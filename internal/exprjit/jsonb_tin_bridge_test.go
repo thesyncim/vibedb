@@ -101,42 +101,42 @@ func TestOpBitsetSlotAllBackendsAndEmulators(t *testing.T) {
 			// Cross-architecture emission and formal verification.
 			switch {
 			case tc.p.Sink == SinkHashGroupSum:
-				if _, _, _, err := EmitARM64Hash(vp); err != nil {
+				if _, _, _, err := vp.EmitARM64Hash(); err != nil {
 					t.Fatalf("EmitARM64Hash: %v", err)
 				}
-				if _, err := EmitAMD64Hash(vp); err != nil {
+				if _, err := vp.EmitAMD64Hash(); err != nil {
 					t.Fatalf("EmitAMD64Hash: %v", err)
 				}
-				if _, _, err := EmitRISCV64Hash(vp); err != nil {
+				if _, _, err := vp.EmitRISCV64Hash(); err != nil {
 					t.Fatalf("EmitRISCV64Hash: %v", err)
 				}
 			case vp.UsesF64:
-				if _, _, err := EmitARM64F64(vp); err != nil {
+				if _, _, err := vp.EmitARM64F64(); err != nil {
 					t.Fatalf("EmitARM64F64: %v", err)
 				}
-				if _, err := EmitAMD64F64(vp); err != nil {
+				if _, err := vp.EmitAMD64F64(); err != nil {
 					t.Fatalf("EmitAMD64F64: %v", err)
 				}
-				if _, _, err := EmitRISCV64F64(vp); err != nil {
+				if _, _, err := vp.EmitRISCV64F64(); err != nil {
 					t.Fatalf("EmitRISCV64F64: %v", err)
 				}
 			default:
-				if _, _, err := EmitARM64(vp); err != nil {
+				if _, _, err := vp.EmitARM64(); err != nil {
 					t.Fatalf("EmitARM64: %v", err)
 				}
-				if _, _, err := EmitARM64NoNull(vp); err != nil {
+				if _, _, err := vp.EmitARM64NoNull(); err != nil {
 					t.Fatalf("EmitARM64NoNull: %v", err)
 				}
-				if _, err := EmitAMD64(vp); err != nil {
+				if _, err := vp.EmitAMD64(); err != nil {
 					t.Fatalf("EmitAMD64: %v", err)
 				}
-				if _, err := EmitAMD64NoNull(vp); err != nil {
+				if _, err := vp.EmitAMD64NoNull(); err != nil {
 					t.Fatalf("EmitAMD64NoNull: %v", err)
 				}
-				if _, _, err := EmitRISCV64(vp); err != nil {
+				if _, _, err := vp.EmitRISCV64(); err != nil {
 					t.Fatalf("EmitRISCV64: %v", err)
 				}
-				if _, _, err := EmitRISCV64NoNull(vp); err != nil {
+				if _, _, err := vp.EmitRISCV64NoNull(); err != nil {
 					t.Fatalf("EmitRISCV64NoNull: %v", err)
 				}
 			}
@@ -550,12 +550,12 @@ func TestIndexedJSONBAndBM25RejectionAttacks(t *testing.T) {
 	in.Cols[0] = make([]int64, 4)
 	in.F64Cols[1] = make([]float64, 4)
 	in.F64Cols[2] = make([]float64, 4)
-	if err := CheckBounds(goodBM, &in); err == nil {
+	if err := goodBM.CheckBounds(&in); err == nil {
 		t.Fatal("CheckBounds accepted short OutTopKIdx")
 	}
 	in.OutTopKIdx = make([]int32, 2)
 	in.BitsetSlotsBits[0] = 128 // len(Bitsets[0]) == 0
-	if err := CheckBounds(goodBM, &in); err == nil {
+	if err := goodBM.CheckBounds(&in); err == nil {
 		t.Fatal("CheckBounds accepted BitsetSlotsBits > len(Bitsets)*64")
 	}
 }
@@ -832,11 +832,11 @@ func TestShortCircuitConjunctsAndVerifierRejection(t *testing.T) {
 			if buildConjunctPlan(p) == nil {
 				t.Fatal("expected buildConjunctPlan to activate")
 			}
-			aw, _, err := EmitARM64NoNull(vp)
+			aw, _, err := vp.EmitARM64NoNull()
 			if err != nil {
 				t.Fatalf("EmitARM64NoNull: %v", err)
 			}
-			xb, err := EmitAMD64NoNull(vp)
+			xb, err := vp.EmitAMD64NoNull()
 			if err != nil {
 				t.Fatalf("EmitAMD64NoNull: %v", err)
 			}
@@ -927,11 +927,11 @@ func TestShortCircuitConjunctsAndVerifierRejection(t *testing.T) {
 		if cp != nil && cp.spineMask[2] {
 			t.Fatal("shared OpAnd node 2 was unsafely collapsed into spineMask")
 		}
-		if _, _, err := EmitARM64NoNull(vp); err != nil {
-			t.Fatalf("EmitARM64NoNull(shared): %v", err)
+		if _, _, err := vp.EmitARM64NoNull(); err != nil {
+			t.Fatalf("shared.EmitARM64NoNull(): %v", err)
 		}
-		if _, err := EmitAMD64NoNull(vp); err != nil {
-			t.Fatalf("EmitAMD64NoNull(shared): %v", err)
+		if _, err := vp.EmitAMD64NoNull(); err != nil {
+			t.Fatalf("shared.EmitAMD64NoNull(): %v", err)
 		}
 	}
 

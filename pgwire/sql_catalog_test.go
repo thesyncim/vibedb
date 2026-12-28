@@ -37,7 +37,7 @@ func TestSQLCatalogSimpleAndExtendedLifecycle(t *testing.T) {
 		t.Fatalf("CREATE INDEX IF NOT EXISTS tag = %q", got)
 	}
 
-	insert := extendedSQL(c, `INSERT INTO docs VALUES ($1)`,
+	insert := c.extendedSQL(`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"a","name":"Ada","kind":"person","n":7}`)})
 	if got := commandTagOf(t, insert); got != "INSERT 0 1" {
 		t.Fatalf("whole-document INSERT tag = %q", got)
@@ -47,7 +47,7 @@ func TestSQLCatalogSimpleAndExtendedLifecycle(t *testing.T) {
 		t.Fatalf("document ParameterDescription = %v, want [%d]", got, oidJSON)
 	}
 
-	flat := extendedSQL(c,
+	flat := c.extendedSQL(
 		`INSERT INTO docs (id, name, kind, n) VALUES ($1, $2, $3, $4)`,
 		[][]byte{[]byte("b"), []byte("Grace"), []byte("person"), []byte("9")})
 	if got := commandTagOf(t, flat); got != "INSERT 0 1" {
@@ -66,7 +66,7 @@ func TestSQLCatalogSimpleAndExtendedLifecycle(t *testing.T) {
 		t.Fatalf("indexed SELECT rows = %q", rows)
 	}
 
-	update := extendedSQL(c,
+	update := c.extendedSQL(
 		`UPDATE docs SET "$doc" = $1 WHERE id = $2`,
 		[][]byte{
 			[]byte(`{"id":"a","name":"Augusta","kind":"person","n":8}`),
@@ -80,7 +80,7 @@ func TestSQLCatalogSimpleAndExtendedLifecycle(t *testing.T) {
 		t.Fatalf("UPDATE ParameterDescription = %v, want [json text]", got)
 	}
 
-	remove := extendedSQL(c, `DELETE FROM docs WHERE id = $1`,
+	remove := c.extendedSQL(`DELETE FROM docs WHERE id = $1`,
 		[][]byte{[]byte("b")})
 	if got := commandTagOf(t, remove); got != "DELETE 1" {
 		t.Fatalf("DELETE tag = %q", got)
@@ -121,7 +121,7 @@ func TestSQLCatalogTruncateAndDropIndexProtocol(t *testing.T) {
 		t.Fatalf("recreated index tag = %q", got)
 	}
 
-	truncated := extendedSQL(c, `TRUNCATE TABLE docs`, nil)
+	truncated := c.extendedSQL(`TRUNCATE TABLE docs`, nil)
 	if got := commandTagOf(t, truncated); got != "TRUNCATE TABLE" {
 		t.Fatalf("extended TRUNCATE tag = %q", got)
 	}
@@ -130,7 +130,7 @@ func TestSQLCatalogTruncateAndDropIndexProtocol(t *testing.T) {
 		t.Fatalf("rows after TRUNCATE = %q, want [[0]]", rows)
 	}
 
-	dropped := extendedSQL(c, `DROP INDEX IF EXISTS by_kind ON docs`, nil)
+	dropped := c.extendedSQL(`DROP INDEX IF EXISTS by_kind ON docs`, nil)
 	if got := commandTagOf(t, dropped); got != "DROP INDEX" {
 		t.Fatalf("extended DROP INDEX tag = %q", got)
 	}
@@ -184,10 +184,10 @@ func TestSQLCatalogIndexedImplicitAndExplicitBatches(t *testing.T) {
 	// An explicit transaction is also the table's first write, exercising atomic
 	// indexed batch materialization rather than a different first-write fallback.
 	assertReadyStatus(t, c.query("BEGIN"), statusInTx)
-	requireOK("first indexed insert", extendedSQL(c,
+	requireOK("first indexed insert", c.extendedSQL(
 		`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"a","kind":"seed"}`)}))
-	requireOK("second indexed insert", extendedSQL(c,
+	requireOK("second indexed insert", c.extendedSQL(
 		`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"b","kind":"seed"}`)}))
 	commit := c.query("COMMIT")
@@ -207,15 +207,15 @@ func TestSQLCatalogIndexedImplicitAndExplicitBatches(t *testing.T) {
 	assertIDs("inserted", "c", "d")
 
 	assertReadyStatus(t, c.query("BEGIN"), statusInTx)
-	requireOK("indexed update", extendedSQL(c,
+	requireOK("indexed update", c.extendedSQL(
 		`UPDATE docs SET "$doc" = $1 WHERE id = $2`,
 		[][]byte{
 			[]byte(`{"id":"a","kind":"updated"}`),
 			[]byte("a"),
 		}))
-	requireOK("indexed delete", extendedSQL(c,
+	requireOK("indexed delete", c.extendedSQL(
 		`DELETE FROM docs WHERE id = $1`, [][]byte{[]byte("c")}))
-	requireOK("indexed multi-row insert", extendedSQL(c,
+	requireOK("indexed multi-row insert", c.extendedSQL(
 		`INSERT INTO docs VALUES ($1), ($2)`,
 		[][]byte{
 			[]byte(`{"id":"e","kind":"new"}`),
@@ -230,9 +230,9 @@ func TestSQLCatalogIndexedImplicitAndExplicitBatches(t *testing.T) {
 	assertIDs("new", "e", "f")
 
 	assertReadyStatus(t, c.query("BEGIN"), statusInTx)
-	requireOK("rollback indexed delete", extendedSQL(c,
+	requireOK("rollback indexed delete", c.extendedSQL(
 		`DELETE FROM docs WHERE id = $1`, [][]byte{[]byte("d")}))
-	requireOK("rollback indexed insert", extendedSQL(c,
+	requireOK("rollback indexed insert", c.extendedSQL(
 		`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"g","kind":"rolled-back"}`)}))
 	rollback := c.query("ROLLBACK")
@@ -262,12 +262,12 @@ func TestSQLCatalogSubqueryRows(t *testing.T) {
 		{`INSERT INTO customers VALUES ($1)`, `{"id":"c2","tier":"free"}`},
 	} {
 		if got := commandTagOf(t,
-			extendedSQL(c, insert.sql, [][]byte{[]byte(insert.doc)})); got != "INSERT 0 1" {
+			c.extendedSQL(insert.sql, [][]byte{[]byte(insert.doc)})); got != "INSERT 0 1" {
 			t.Fatalf("insert tag = %q", got)
 		}
 	}
 
-	rows := rowsOf(t, extendedSQL(c,
+	rows := rowsOf(t, c.extendedSQL(
 		`SELECT id FROM orders WHERE customer IN (`+
 			`SELECT id FROM customers WHERE tier = $1)`,
 		[][]byte{[]byte("pro")}))
@@ -284,7 +284,7 @@ func TestSQLCatalogInsertReturning(t *testing.T) {
 		t.Fatalf("CREATE TABLE tag = %q", got)
 	}
 
-	returned := extendedSQL(c,
+	returned := c.extendedSQL(
 		`INSERT INTO users VALUES ($1), ($2) RETURNING id, name AS display_name`,
 		[][]byte{
 			[]byte(`{"id":"a","name":"Ada"}`),
@@ -321,7 +321,7 @@ func TestSQLCatalogInsertReturning(t *testing.T) {
 		t.Fatalf("simple INSERT RETURNING tag = %q", got)
 	}
 
-	duplicate := extendedSQL(c,
+	duplicate := c.extendedSQL(
 		`INSERT INTO users VALUES ($1), ($2) RETURNING id`,
 		[][]byte{
 			[]byte(`{"id":"fresh","name":"Fresh"}`),
@@ -369,7 +369,7 @@ func TestSQLCatalogTransactionsAndFailedState(t *testing.T) {
 	c.query(`CREATE TABLE docs (id STRING PRIMARY KEY, name STRING NOT NULL)`)
 
 	assertReadyStatus(t, c.query("BEGIN"), statusInTx)
-	insert := extendedSQL(c, `INSERT INTO docs VALUES ($1)`,
+	insert := c.extendedSQL(`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"rolled","name":"visible"}`)})
 	assertReadyStatus(t, insert, statusInTx)
 	if rows := rowsOf(t, c.query(
@@ -382,10 +382,10 @@ func TestSQLCatalogTransactionsAndFailedState(t *testing.T) {
 		t.Fatalf("ROLLBACK left rows behind: %q", rows)
 	}
 
-	extendedSQL(c, `INSERT INTO docs VALUES ($1)`,
+	c.extendedSQL(`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"kept","name":"first"}`)})
 	assertReadyStatus(t, c.query("BEGIN"), statusInTx)
-	duplicate := extendedSQL(c, `INSERT INTO docs VALUES ($1)`,
+	duplicate := c.extendedSQL(`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"kept","name":"duplicate"}`)})
 	expectError(t, duplicate, sqlstateUniqueViolation)
 	assertReadyStatus(t, duplicate, statusFailedT)
@@ -407,7 +407,7 @@ func TestSQLCatalogTransactionsAndFailedState(t *testing.T) {
 	assertReadyStatus(t, commit, statusIdle)
 
 	assertReadyStatus(t, c.query("BEGIN READ ONLY"), statusInTx)
-	readOnlyWrite := extendedSQL(c, `INSERT INTO docs VALUES ($1)`,
+	readOnlyWrite := c.extendedSQL(`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"readonly","name":"no"}`)})
 	expectError(t, readOnlyWrite, sqlstateReadOnlyTransaction)
 	assertReadyStatus(t, readOnlyWrite, statusFailedT)
@@ -455,11 +455,11 @@ func TestSQLCatalogDocumentValidationAndParameterRoleConflict(t *testing.T) {
 	c := connectSQLCatalog(t)
 	c.query(`CREATE TABLE docs (id STRING PRIMARY KEY, name STRING NOT NULL)`)
 
-	invalid := extendedSQL(c, `INSERT INTO docs VALUES ($1)`,
+	invalid := c.extendedSQL(`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"broken"`)})
 	expectError(t, invalid, sqlstateInvalidParameterValue)
 
-	schema := extendedSQL(c, `INSERT INTO docs VALUES ($1)`,
+	schema := c.extendedSQL(`INSERT INTO docs VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"missing-name"}`)})
 	expectError(t, schema, sqlstateNotNullViolation)
 
@@ -835,7 +835,7 @@ func TestPreparedDerivedChargeIncludesRetainedCapacities(t *testing.T) {
 		int(unsafe.Sizeof(sqldriver.ParamType(0)))*4 +
 		int(unsafe.Sizeof(int(0)))*4 +
 		int(unsafe.Sizeof(int(0)))*8 + len(stmt.sql)
-	if got := preparedDerivedCharge(stmt); got != want {
+	if got := stmt.derivedCharge(); got != want {
 		t.Fatalf("prepared derived charge = %d, want %d", got, want)
 	}
 }
@@ -876,16 +876,6 @@ func connectSQLCatalogWithServer(t *testing.T) (*testClient, *Server) {
 	c := dial(t, server)
 	c.startup(map[string]string{"user": "tester", "database": "app"})
 	return c, server
-}
-
-func extendedSQL(c *testClient, statement string, params [][]byte) []backendMessage {
-	c.t.Helper()
-	c.send(msgParse, parseMsg("", statement))
-	c.send(msgDescribe, describeMsg(targetStatement, ""))
-	c.send(msgBind, bindMsg("", "", nil, params, nil))
-	c.send(msgExecute, executeMsg("", 0))
-	c.send(msgSync, nil)
-	return c.until(msgReadyForQuery)
 }
 
 func assertReadyStatus(t *testing.T, msgs []backendMessage, want byte) {

@@ -4,7 +4,7 @@ package exprjit
 // programs with a 4x-unrolled pure-Go loop (zero allocations, zero ColNulls
 // checks) for non-JIT targets (ppc64le/s390x/loong64/wasm/386/arm/-tags nojit).
 // Returns false when the program or input requires the full 3VL interpreter.
-func evalFallbackFastNoNull(p *Program, in *EvalInput, res *EvalResult) bool {
+func (p *Program) evalFallbackFastNoNull(in *EvalInput, res *EvalResult) bool {
 	if p == nil || in == nil || res == nil {
 		return false
 	}

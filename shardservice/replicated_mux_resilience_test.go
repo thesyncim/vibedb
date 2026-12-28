@@ -1042,7 +1042,7 @@ func TestDecodeReplicatedMuxRequestNilRouteTableCompactFrameNoPanic(t *testing.T
 	if _, ok := nilRoutes.lookup(7); ok {
 		t.Fatal("nil route table lookup returned ok=true")
 	}
-	if nilRoutes.register(7, routeKeyFromRequest(req)) {
+	if nilRoutes.register(7, req.routeKey()) {
 		t.Fatal("nil route table register returned true")
 	}
 	nilRoutes.evict(7)

@@ -75,10 +75,10 @@ func (s *spyBatchDMLStmt) ExecDirectPGv3Int64Batch(
 
 // repeatReply is the answer to n equal writes.
 func repeatReply(tag string, n int) []byte {
-	one := append([]byte(nil), fusedBindCompleteBytes[:]...)
+	one := append([]byte(nil), pipelineBindComplete[:]...)
 	one = append(one, msgCommandComplete, 0, 0, 0, byte(5+len(tag)))
 	one = append(append(one, tag...), 0)
-	return bytes.Repeat(append(one, fusedReadyIdle[:]...), n)
+	return bytes.Repeat(append(one, frameReadyIdle[:]...), n)
 }
 
 type spyIdleSession struct{}
@@ -199,9 +199,9 @@ func TestPipeDMLBatchPGv3ExactAndFailClosed(t *testing.T) {
 		got := runSessionBytes(t, s, conn, req)
 		var want []byte
 		for i := range 16 {
-			want = append(want, fusedBindCompleteBytes[:]...)
+			want = append(want, pipelineBindComplete[:]...)
 			want = appendFusedCommandCompleteDML(want, sqlast.KindUpdate, int64(i%4))
-			want = append(want, fusedReadyIdle[:]...)
+			want = append(want, frameReadyIdle[:]...)
 		}
 		if !bytes.Equal(got, want) {
 			t.Fatalf("mixed reply mismatch:\ngot:  %q\nwant: %q", got, want)
@@ -212,7 +212,7 @@ func TestPipeDMLBatchPGv3ExactAndFailClosed(t *testing.T) {
 		spy := &spyBatchDMLStmt{kind: sqlast.KindUpdate, err: errors.New("disk full")}
 		s, conn := newSpyPipeSession(t, spy)
 		got := runSessionBytes(t, s, conn, req)
-		if n := bytes.Count(got, []byte("disk full")); n != 16 || bytes.Count(got, fusedReadyIdle[:]) != 16 || bytes.Contains(got, []byte("UPDATE")) {
+		if n := bytes.Count(got, []byte("disk full")); n != 16 || bytes.Count(got, frameReadyIdle[:]) != 16 || bytes.Contains(got, []byte("UPDATE")) {
 			t.Fatalf("16 failed writes were answered with %d errors: %q", n, got)
 		}
 	})

@@ -1,7 +1,6 @@
 package exprjit
 
 import (
-	"encoding/binary"
 	"fmt"
 )
 
@@ -26,7 +25,7 @@ func EmitRISCV64Packed(pl packedPlan) ([]uint32, []byte, error) {
 		a.sd(rvA0, rvA3, offPOutCnt)
 		a.patchB(earlyRet, len(a.w))
 		a.emit(rvRET)
-		return finalizeRISCV64Packed(a.w)
+		return finalizeWords(a.w, VerifyRISCV64PackedCode, "")
 	}
 
 	loopHead := len(a.w)
@@ -113,18 +112,7 @@ func EmitRISCV64Packed(pl packedPlan) ([]uint32, []byte, error) {
 	}
 	a.patchB(earlyRet, len(a.w))
 	a.emit(rvRET)
-	return finalizeRISCV64Packed(a.w)
-}
-
-func finalizeRISCV64Packed(words []uint32) ([]uint32, []byte, error) {
-	if err := VerifyRISCV64PackedCode(words); err != nil {
-		return nil, nil, err
-	}
-	raw := make([]byte, len(words)*4)
-	for i, w := range words {
-		binary.LittleEndian.PutUint32(raw[i*4:], w)
-	}
-	return words, raw, nil
+	return finalizeWords(a.w, VerifyRISCV64PackedCode, "")
 }
 
 // VerifyRISCV64PackedCode statically validates packed RV64IM machine code.

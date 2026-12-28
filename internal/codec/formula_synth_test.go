@@ -253,7 +253,7 @@ func TestFRL1SynthesisParityAndFailClosed(t *testing.T) {
 	// Crafted DAG cycle (col 0 referencing col 1) with valid CRCs must fail closed.
 	badDAG := bytes.Clone(frame)
 	badDAG[frlHeaderLen+2] = 1 // col 0 colA = 1 (>= 0)
-	bodyEnd := len(badDAG) - frlCRCLen
+	bodyEnd := len(badDAG) - frameCRCLen
 	binary.LittleEndian.PutUint32(badDAG[bodyEnd:], storeio.PageChecksum(badDAG[frlHeaderLen:bodyEnd]))
 	if _, err := OpenFormulaFrame(badDAG); err == nil {
 		t.Fatal("DAG cycle unexpectedly accepted")
@@ -387,7 +387,7 @@ func TestFRL1NegativeOLSAndNestedConcatAndMDLGuard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	maxExpected := 3*rows*8 + frlHeaderLen + 3*frlDirLen + frlCRCLen
+	maxExpected := 3*rows*8 + frlHeaderLen + 3*frlDirLen + frameCRCLen
 	if len(rFrame) > maxExpected {
 		t.Fatalf("MDL guard violated: got %d > %d", len(rFrame), maxExpected)
 	}

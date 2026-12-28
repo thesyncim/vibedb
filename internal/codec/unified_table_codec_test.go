@@ -3,9 +3,10 @@ package codec
 import (
 	"bytes"
 	"encoding/binary"
-	"hash/crc32"
 	"math"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 func assertUnifiedEqual(t *testing.T, want []UnifiedColumn, got *UnifiedDecoded) {
@@ -97,7 +98,7 @@ func TestUnifiedTableCodecRacesCTR1AndXCR1(t *testing.T) {
 		t.Fatalf("expected both backends eligible: %+v", st)
 	}
 	wantMin := min(st.CTR1Bytes, st.XCR1Bytes, st.RawBytes)
-	if st.EncBytes != wantMin+uctHeaderLen+uctTrailerLen {
+	if st.EncBytes != wantMin+uctHeaderLen+frameCRCLen {
 		t.Fatalf("did not select smallest backend: got %+v", st)
 	}
 	var dec UnifiedDecoded
@@ -203,12 +204,12 @@ func TestUnifiedTableCodecRacesCTR1AndXCR1(t *testing.T) {
 
 	badFlags := bytes.Clone(frame)
 	badFlags[6] = 1
-	binary.LittleEndian.PutUint32(badFlags[16:20], crc32.Checksum(badFlags[0:16], uctCRCTable))
+	binary.LittleEndian.PutUint32(badFlags[16:20], crc32c.Checksum(badFlags[0:16]))
 	checkBad("bad flags", badFlags)
 
 	badBackend := bytes.Clone(frame)
 	badBackend[5] = 7
-	binary.LittleEndian.PutUint32(badBackend[16:20], crc32.Checksum(badBackend[0:16], uctCRCTable))
+	binary.LittleEndian.PutUint32(badBackend[16:20], crc32c.Checksum(badBackend[0:16]))
 	checkBad("bad backend", badBackend)
 
 	checkBad("truncated", frame[:len(frame)-1])

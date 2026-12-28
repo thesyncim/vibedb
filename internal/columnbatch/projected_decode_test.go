@@ -150,6 +150,15 @@ func TestValidateStripeRejectsInvalidEncoding(t *testing.T) {
 		if _, _, err := ValidateStripe(corrupt); !errors.Is(err, ErrInvalidEncoding) {
 			t.Fatalf("badEnc=%d: expected ErrInvalidEncoding, got %v", badEnc, err)
 		}
+		var dst Batch
+		for _, cols := range [][]int{nil, {}} {
+			if err := DecodeRowProjectedInto(&dst, corrupt, 0, cols); !errors.Is(err, ErrInvalidEncoding) {
+				t.Fatalf("row decode with encoding %d and projection %#v returned %v", badEnc, cols, err)
+			}
+			if err := DecodeSelectedRowsInto(&dst, corrupt, []uint32{0}, cols, nil); !errors.Is(err, ErrInvalidEncoding) {
+				t.Fatalf("selected decode with encoding %d and projection %#v returned %v", badEnc, cols, err)
+			}
+		}
 	}
 }
 

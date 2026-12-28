@@ -17,9 +17,9 @@ import (
 // The rendering is deliberately lossless for every field a lowering pass reads.
 // A field that does not appear here is a field the tests cannot see.
 
-func dumpStmt(s *SelectStmt) string {
+func (s *SelectStmt) dump() string {
 	if s.Set != nil {
-		return dumpSetStmt(s)
+		return s.dumpSet()
 	}
 	var b strings.Builder
 	if s.Correlation != nil {
@@ -51,7 +51,7 @@ func dumpStmt(s *SelectStmt) string {
 				b.WriteString(" arity-deferred")
 			}
 			b.WriteString("=(")
-			b.WriteString(dumpStmt(cte.Query))
+			b.WriteString(cte.Query.dump())
 			b.WriteByte(')')
 		}
 		b.WriteByte(' ')
@@ -346,7 +346,7 @@ func dumpTable(b *strings.Builder, t *TableRef) {
 		b.WriteString(t.Name)
 	case RelationDerived:
 		b.WriteString("derived(")
-		b.WriteString(dumpStmt(t.Query))
+		b.WriteString(t.Query.dump())
 		b.WriteByte(')')
 	case RelationCTE:
 		b.WriteString("cte(")
@@ -411,7 +411,7 @@ func dumpExpr(b *strings.Builder, e *Expr) {
 		dumpLeaf(b, e)
 		if e.Subquery != nil {
 			b.WriteString(" (")
-			b.WriteString(dumpStmt(e.Subquery))
+			b.WriteString(e.Subquery.dump())
 			b.WriteByte(')')
 		} else if e.RightPath != nil {
 			b.WriteByte(' ')
@@ -421,12 +421,12 @@ func dumpExpr(b *strings.Builder, e *Expr) {
 			dumpOperand(b, e.Value)
 		}
 	case ExprIn:
-		b.WriteString(negated(e, "in", "notin"))
+		b.WriteString(e.negated("in", "notin"))
 		b.WriteByte(' ')
 		dumpLeaf(b, e)
 		if e.Subquery != nil {
 			b.WriteString(" (")
-			b.WriteString(dumpStmt(e.Subquery))
+			b.WriteString(e.Subquery.dump())
 			b.WriteByte(')')
 		}
 		for _, value := range e.List {
@@ -435,7 +435,7 @@ func dumpExpr(b *strings.Builder, e *Expr) {
 		}
 	case ExprExists:
 		b.WriteString("exists (")
-		b.WriteString(dumpStmt(e.Subquery))
+		b.WriteString(e.Subquery.dump())
 		b.WriteByte(')')
 	case ExprConstant:
 		b.WriteString("constant ")
@@ -446,13 +446,13 @@ func dumpExpr(b *strings.Builder, e *Expr) {
 		b.WriteByte(' ')
 		dumpScalar(b, e.ScalarRight)
 	case ExprScalarIsNull:
-		b.WriteString(negated(e, "scalar-isnull ", "scalar-isnotnull "))
+		b.WriteString(e.negated("scalar-isnull ", "scalar-isnotnull "))
 		dumpScalar(b, e.ScalarLeft)
 	case ExprScalarTruth:
 		b.WriteString("scalar-truth ")
 		dumpScalar(b, e.ScalarLeft)
 	case ExprBetween:
-		b.WriteString(negated(e, "between", "notbetween"))
+		b.WriteString(e.negated("between", "notbetween"))
 		b.WriteByte(' ')
 		dumpLeaf(b, e)
 		for _, value := range e.List {
@@ -460,11 +460,11 @@ func dumpExpr(b *strings.Builder, e *Expr) {
 			dumpOperand(b, value)
 		}
 	case ExprIsNull:
-		b.WriteString(negated(e, "isnull", "isnotnull"))
+		b.WriteString(e.negated("isnull", "isnotnull"))
 		b.WriteByte(' ')
 		dumpLeaf(b, e)
 	case ExprIsMissing:
-		b.WriteString(negated(e, "ismissing", "isnotmissing"))
+		b.WriteString(e.negated("ismissing", "isnotmissing"))
 		b.WriteByte(' ')
 		dumpLeaf(b, e)
 	case ExprContains:
@@ -492,9 +492,9 @@ func dumpExpr(b *strings.Builder, e *Expr) {
 		}
 	case ExprLike:
 		if e.Insensitive {
-			b.WriteString(negated(e, "ilike", "notilike"))
+			b.WriteString(e.negated("ilike", "notilike"))
 		} else {
-			b.WriteString(negated(e, "like", "notlike"))
+			b.WriteString(e.negated("like", "notlike"))
 		}
 		b.WriteByte(' ')
 		dumpLeaf(b, e)
@@ -578,7 +578,7 @@ func dumpScalar(b *strings.Builder, e *ScalarExpr) {
 		} else {
 			b.WriteString("subquery(")
 		}
-		b.WriteString(dumpStmt(e.Subquery()))
+		b.WriteString(e.Subquery().dump())
 		b.WriteByte(')')
 	default:
 		fmt.Fprintf(b, "scalar-kind(%d)", e.Kind)
@@ -651,7 +651,7 @@ func dumpScalarCastTarget(target ScalarCastTarget) string {
 	}
 }
 
-func negated(e *Expr, plain, not string) string {
+func (e *Expr) negated(plain, not string) string {
 	if e.Negated {
 		return not
 	}

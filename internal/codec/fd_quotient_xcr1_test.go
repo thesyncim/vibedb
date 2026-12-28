@@ -6,12 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"hash/crc32"
 	"math/rand/v2"
 	"testing"
 	"time"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 func TestIntDictionaryReuse(t *testing.T) {
@@ -414,7 +414,7 @@ func TestXCR1FailClosedCorruption(t *testing.T) {
 	} {
 		bad := append([]byte(nil), frame...)
 		bad[tc.off] = tc.val
-		binary.LittleEndian.PutUint32(bad[16:20], crc32.Checksum(bad[0:16], xcrCRCTable))
+		binary.LittleEndian.PutUint32(bad[16:20], crc32c.Checksum(bad[0:16]))
 		if err := DecodeXCR1Into(&dec, bad, &sc); err == nil {
 			t.Fatalf("bad header byte at %d accepted", tc.off)
 		}
@@ -432,7 +432,7 @@ func TestXCR1FailClosedCorruption(t *testing.T) {
 	// Column 0 header starts at offset 20; parentCol is at offset 23..24.
 	binary.LittleEndian.PutUint16(badParent[23:25], 0)
 	bodyEnd := len(badParent) - 4
-	binary.LittleEndian.PutUint32(badParent[bodyEnd:], crc32.Checksum(badParent[20:bodyEnd], xcrCRCTable))
+	binary.LittleEndian.PutUint32(badParent[bodyEnd:], crc32c.Checksum(badParent[20:bodyEnd]))
 	if err := DecodeXCR1Into(&dec, badParent, &sc); err == nil {
 		t.Fatal("self-parent cycle accepted")
 	}

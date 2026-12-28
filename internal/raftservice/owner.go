@@ -458,10 +458,6 @@ type activeTickHost interface {
 	RequestTickActive() (int, int, error)
 }
 
-type idleQuiescenceHost interface {
-	IsIdleQuiescent(raftmember.GroupKey) (bool, error)
-}
-
 type wakeGroupHost interface {
 	WakeGroup(raftmember.GroupKey) error
 }

@@ -450,7 +450,7 @@ func (s *session) prepare(
 			"a PostgreSQL prepared statement may hold at most %d parameters",
 			maxParameters))
 	}
-	if err := configureRuntimeParams(p); err != nil {
+	if err := p.configureRuntimeParams(); err != nil {
 		p.release()
 		return nil, err
 	}
@@ -480,7 +480,7 @@ func (s *session) catalogEpochCurrent(p *prepared) bool {
 	return !ok || ep.CatalogEpoch() == p.catalogEpoch
 }
 
-func configureRuntimeParams(p *prepared) error {
+func (p *prepared) configureRuntimeParams() error {
 	if p == nil || p.runtime == nil || p.wireParams == 0 {
 		return nil
 	}
@@ -541,9 +541,7 @@ func configureRuntimeParams(p *prepared) error {
 				if p.paramOrder != nil {
 					wire = p.paramOrder[occurrence] - 1
 				}
-				if err := configureRuntimeParamType(
-					p, typer, positioner, hasTypePositions, occurrence, wire,
-				); err != nil {
+				if err := p.configureRuntimeParamType(typer, positioner, hasTypePositions, occurrence, wire); err != nil {
 					return err
 				}
 			}
@@ -560,8 +558,7 @@ func configureRuntimeParams(p *prepared) error {
 	return nil
 }
 
-func configureRuntimeParamType(
-	p *prepared,
+func (p *prepared) configureRuntimeParamType(
 	typer BackendStatementParamTyper,
 	positioner BackendStatementParamTypePositioner,
 	hasTypePositions bool,

@@ -126,7 +126,7 @@ func TestPostgreSQLTypedCaseParameterDescriptionAndExecution(t *testing.T) {
 		}
 	}
 
-	messages = extendedSQL(c, source, [][]byte{
+	messages = c.extendedSQL(source, [][]byte{
 		[]byte("yes"), []byte("off"), []byte("x"), []byte("unused"),
 	})
 	if has(messages, msgErrorResponse) {
@@ -140,7 +140,7 @@ func TestPostgreSQLTypedCaseParameterDescriptionAndExecution(t *testing.T) {
 		t.Fatalf("typed CASE parameter rows = %q", rows)
 	}
 
-	expectError(t, extendedSQL(c, source, [][]byte{
+	expectError(t, c.extendedSQL(source, [][]byte{
 		[]byte("o"), []byte("off"), []byte("x"), []byte("unused"),
 	}), sqlstateInvalidTextRepresentation)
 }

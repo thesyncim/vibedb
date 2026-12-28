@@ -1,10 +1,5 @@
 package exprjit
 
-import (
-	"encoding/binary"
-	"fmt"
-)
-
 // RV64D scalar floating-point opcodes (strictly caller-saved F0..F7 only).
 const (
 	rvOpFP uint32 = 0x53
@@ -26,7 +21,7 @@ func (a *rvAsm) fleD(rd, fs1, fs2 uint32)  { a.emit(rvR(rvOpFP, 0, 0x51, rd, fs1
 // EmitRISCV64F64 compiles any verified int64 + float64 + OpBitsetLookup program
 // using RV64D caller-saved FP registers (F0..F2 only) and caller-saved GPRs
 // ({T0..T6, A1..A7}, never X27/Go g) with exact IEEE-754 and 3VL semantics.
-func EmitRISCV64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) EmitRISCV64F64() ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
@@ -722,12 +717,5 @@ func EmitRISCV64F64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	if branchOverflow {
 		return nil, nil, ErrUnsupported
 	}
-	if err := VerifyRISCV64Code(a.w); err != nil {
-		return nil, nil, fmt.Errorf("%w (rv64d-f64, words=%d)", err, len(a.w))
-	}
-	raw := make([]byte, len(a.w)*4)
-	for i, w := range a.w {
-		binary.LittleEndian.PutUint32(raw[i*4:], w)
-	}
-	return a.w, raw, nil
+	return finalizeWords(a.w, VerifyRISCV64Code, "rv64d-f64")
 }

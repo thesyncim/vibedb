@@ -300,7 +300,7 @@ func TestRISCV64EmulatorDifferentialFuzz10000(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d VerifyIR: %v", iter, err)
 		}
-		words, _, err := EmitRISCV64(vp)
+		words, _, err := vp.EmitRISCV64()
 		if err != nil {
 			t.Fatalf("iter %d EmitRISCV64: %v", iter, err)
 		}
@@ -396,7 +396,7 @@ func TestRISCV64NoNullAllSinksAndTails(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s VerifyIR: %v", sc.name, err)
 		}
-		words, _, err := EmitRISCV64NoNull(vp)
+		words, _, err := vp.EmitRISCV64NoNull()
 		if err != nil {
 			t.Fatalf("%s EmitRISCV64NoNull: %v", sc.name, err)
 		}

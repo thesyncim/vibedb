@@ -20,7 +20,7 @@ func DecodeXCR1Into(dst *XCR1Decoded, frame []byte, sc *XCR1Scratch) error {
 	if err != nil {
 		return err
 	}
-	prepareDecoded(dst, rows, ncols)
+	dst.prepare(rows, ncols)
 	sc.ensureCols(ncols)
 	nullBytes := (rows + 7) >> 3
 
@@ -41,11 +41,11 @@ func DecodeXCR1Into(dst *XCR1Decoded, frame []byte, sc *XCR1Scratch) error {
 		}
 		pay := frame[m.PayloadOff : m.PayloadOff+m.PayloadLen]
 		if m.Kind == XCR1Bytes {
-			if err := decodeXCR1BytesCol(dst, ci, rows, m, pay, sc); err != nil {
+			if err := dst.decodeBytesCol(ci, rows, m, pay, sc); err != nil {
 				return err
 			}
 		} else {
-			if err := decodeXCR1Int64Col(dst, ci, rows, m, pay, sc); err != nil {
+			if err := dst.decodeInt64Col(ci, rows, m, pay, sc); err != nil {
 				return err
 			}
 		}
@@ -53,7 +53,7 @@ func DecodeXCR1Into(dst *XCR1Decoded, frame []byte, sc *XCR1Scratch) error {
 	return nil
 }
 
-func prepareDecoded(dst *XCR1Decoded, rows, ncols int) {
+func (dst *XCR1Decoded) prepare(rows, ncols int) {
 	dst.Rows = rows
 	dst.Cols = ncols
 	if cap(dst.Kinds) < ncols {
@@ -92,11 +92,11 @@ func decodeNullsInto(dst, enc []byte, want int, rsc *storeio.RANSScratch) ([]byt
 	return dst, ErrXCR1Corrupt
 }
 
-func decodeXCR1RawBytesInto(dst *XCR1Decoded, ci, rows int, raw []byte) error {
+func (dst *XCR1Decoded) decodeRawBytes(ci, rows int, raw []byte) error {
 	if len(raw) < 1 {
 		return ErrXCR1Corrupt
 	}
-	dst.BytesData[ci] = growByteSlices(dst.BytesData[ci], rows)
+	dst.BytesData[ci] = resizeScratch(dst.BytesData[ci], rows)
 	out := dst.BytesData[ci]
 	if raw[0] == xcrRawFixedLen {
 		if len(raw) < 5 {
@@ -175,7 +175,7 @@ func (sc *XCR1Scratch) decodeDictionary(ci, rows int, m XCR1ColumnMeta, pay []by
 		if len(raw) != int(card)*8 {
 			return nil, ErrXCR1Corrupt
 		}
-		sc.intVals = growInt64(sc.intVals, int(card))
+		sc.intVals = resizeScratch(sc.intVals, int(card))
 		for i := range sc.intVals {
 			sc.intVals[i] = int64(binary.LittleEndian.Uint64(raw[i*8:]))
 		}
@@ -244,7 +244,7 @@ func decodeFDCodes(dst []uint32, rows int, card uint32, parentCodes []uint32, re
 		return dst, err
 	}
 
-	out := growUint32(dst, rows)
+	out := resizeScratch(dst, rows)
 	if (fdFlags & xcrFDHasExc) == 0 {
 		if pos != len(rest) {
 			return out, ErrXCR1Corrupt
@@ -380,13 +380,13 @@ func decodeDictCodesStream(dst []uint32, rows int, card uint32, rest []byte, sc 
 	return unpackU32Width(dst, cRaw, rows, wb, card)
 }
 
-func materializeBytesFromDict(dst *XCR1Decoded, ci, rows int, codes []uint32, sc *XCR1Scratch) {
-	dst.BytesData[ci] = growByteSlices(dst.BytesData[ci], rows)
+func (dst *XCR1Decoded) materializeBytesFromDict(ci, rows int, codes []uint32, sc *XCR1Scratch) {
+	dst.BytesData[ci] = resizeScratch(dst.BytesData[ci], rows)
 	dictLen := sc.dictSlab.Len()
 	// Append each entry once and share it across rows with the same code.
 	base := len(dst.ByteArena)
 	dst.ByteArena = growBytes(dst.ByteArena, base+sc.dictSlab.Bytes())[:base]
-	sc.ptDict = growUint32(sc.ptDict, dictLen+1)
+	sc.ptDict = resizeScratch(sc.ptDict, dictLen+1)
 	for d := range dictLen {
 		sc.ptDict[d] = uint32(len(dst.ByteArena))
 		dst.ByteArena = append(dst.ByteArena, sc.dictSlab.Get(d)...)
@@ -400,31 +400,31 @@ func materializeBytesFromDict(dst *XCR1Decoded, ci, rows int, codes []uint32, sc
 	}
 }
 
-func decodeXCR1BytesCol(dst *XCR1Decoded, ci, rows int, m XCR1ColumnMeta, pay []byte, sc *XCR1Scratch) error {
+func (dst *XCR1Decoded) decodeBytesCol(ci, rows int, m XCR1ColumnMeta, pay []byte, sc *XCR1Scratch) error {
 	switch m.Mode {
 	case XCR1ModeRaw:
-		return decodeXCR1RawBytesInto(dst, ci, rows, pay)
+		return dst.decodeRawBytes(ci, rows, pay)
 	case XCR1ModeRANS:
 		raw, _, err := storeio.DecodeRANSInto(sc.decTmp[:0], pay, 1<<28, &sc.rans)
 		sc.decTmp = raw
 		if err != nil {
 			return ErrXCR1Corrupt
 		}
-		return decodeXCR1RawBytesInto(dst, ci, rows, raw)
+		return dst.decodeRawBytes(ci, rows, raw)
 	case XCR1ModeDict, XCR1ModeFDCat:
 		codes, err := sc.decodeDictionary(ci, rows, m, pay)
 		if err != nil {
 			return err
 		}
-		materializeBytesFromDict(dst, ci, rows, codes, sc)
+		dst.materializeBytesFromDict(ci, rows, codes, sc)
 		return nil
 	default:
 		return ErrXCR1Corrupt
 	}
 }
 
-func decodeXCR1Int64Col(dst *XCR1Decoded, ci, rows int, m XCR1ColumnMeta, pay []byte, sc *XCR1Scratch) error {
-	out := growInt64(dst.IntsData[ci], rows)
+func (dst *XCR1Decoded) decodeInt64Col(ci, rows int, m XCR1ColumnMeta, pay []byte, sc *XCR1Scratch) error {
+	out := resizeScratch(dst.IntsData[ci], rows)
 	dst.IntsData[ci] = out
 	switch m.Mode {
 	case XCR1ModeRaw:
@@ -532,7 +532,7 @@ func decodeXCR1Int64Col(dst *XCR1Decoded, ci, rows int, m XCR1ColumnMeta, pay []
 			return ErrXCR1Corrupt
 		}
 		cardX := len(mRaw) / 8
-		sc.modalInts = growInt64(sc.modalInts, cardX)
+		sc.modalInts = resizeScratch(sc.modalInts, cardX)
 		for x := range cardX {
 			sc.modalInts[x] = int64(binary.LittleEndian.Uint64(mRaw[x*8:]))
 		}
@@ -649,7 +649,7 @@ func DecodeXCR1RowAt(frame []byte, colIdx, rowIdx int, sc *XCR1Scratch) (b []byt
 		}
 	}
 
-	prepareDecoded(&sc.ptDec, rows, ncols)
+	sc.ptDec.prepare(rows, ncols)
 	sc.ensureCols(ncols)
 	for ci := 0; ci <= colIdx; ci++ {
 		if !need[ci] {
@@ -658,9 +658,9 @@ func DecodeXCR1RowAt(frame []byte, colIdx, rowIdx int, sc *XCR1Scratch) (b []byt
 		cm := metas[ci]
 		pay := frame[cm.PayloadOff : cm.PayloadOff+cm.PayloadLen]
 		if cm.Kind == XCR1Bytes {
-			err = decodeXCR1BytesCol(&sc.ptDec, ci, rows, cm, pay, sc)
+			err = sc.ptDec.decodeBytesCol(ci, rows, cm, pay, sc)
 		} else {
-			err = decodeXCR1Int64Col(&sc.ptDec, ci, rows, cm, pay, sc)
+			err = sc.ptDec.decodeInt64Col(ci, rows, cm, pay, sc)
 		}
 		if err != nil {
 			return nil, 0, false, err

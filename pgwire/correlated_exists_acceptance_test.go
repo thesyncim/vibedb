@@ -60,18 +60,6 @@ func correlatedExistsWireIDs(t *testing.T, messages []backendMessage) []string {
 	return ids
 }
 
-func executeCorrelatedExistsWirePrepared(
-	c *testClient,
-	statement, portal string,
-	params [][]byte,
-) []backendMessage {
-	c.t.Helper()
-	c.send(msgBind, bindMsg(portal, statement, nil, params, nil))
-	c.send(msgExecute, executeMsg(portal, 0))
-	c.send(msgSync, nil)
-	return c.until(msgReadyForQuery)
-}
-
 func requireCorrelatedExistsWireReady(
 	t *testing.T,
 	messages []backendMessage,
@@ -172,7 +160,7 @@ func TestPGWireCorrelatedExistsSimpleExtendedPreparedReuse(t *testing.T) {
 		{"false", []string{`"c_local_reject"`}},
 		{"true", []string{`"a_dup"`, `"b_filtered"`}},
 	} {
-		messages := executeCorrelatedExistsWirePrepared(c, "correlated-exists",
+		messages := c.executePrepared("correlated-exists",
 			"correlated-exists-portal-"+strconv.Itoa(i), [][]byte{[]byte(run.value)})
 		requireCorrelatedExistsWireCycle(t, c, messages, statusIdle)
 		if got := correlatedExistsWireIDs(t, messages); !slices.Equal(got, run.want) {
@@ -226,7 +214,7 @@ func TestPGWireCorrelatedNotExistsNullMissingDuplicatesAndEmpty(t *testing.T) {
 		})
 	}
 
-	extended := extendedSQL(c, `
+	extended := c.extendedSQL(`
 		SELECT o.id FROM ce_wire_outer AS o WHERE NOT EXISTS (
 			SELECT 1 FROM ce_wire_inner AS i
 			WHERE i.match_key = o.match_key AND i.active = $1
@@ -262,7 +250,7 @@ func TestPGWireCorrelatedExistsTransactionSnapshotAndReadYourWrites(t *testing.T
 	if got, want := correlatedExistsWireIDs(t, messages), []string{`"a_dup"`, `"b_filtered"`}; !slices.Equal(got, want) {
 		t.Fatalf("transaction snapshot rows = %q, want %q", got, want)
 	}
-	staged := extendedSQL(c, `INSERT INTO ce_wire_inner VALUES ($1)`,
+	staged := c.extendedSQL(`INSERT INTO ce_wire_inner VALUES ($1)`,
 		[][]byte{[]byte(`{"id":"pending","match_key":"none","active":true}`)})
 	requireCorrelatedExistsWireCycle(t, c, staged, statusInTx)
 	messages = c.query(query)
@@ -290,7 +278,7 @@ func TestPGWireCorrelatedExistsDroppedDependencyAndRefusalRecovery(t *testing.T)
 		c.send(msgParse, parseMsg("correlated-drop", dropSQL))
 		c.send(msgSync, nil)
 		requireCorrelatedExistsWireCycle(t, c, c.until(msgReadyForQuery), statusIdle)
-		initial := executeCorrelatedExistsWirePrepared(c, "correlated-drop", "before-drop",
+		initial := c.executePrepared("correlated-drop", "before-drop",
 			[][]byte{[]byte("true")})
 		requireCorrelatedExistsWireCycle(t, c, initial, statusIdle)
 		if got, want := correlatedExistsWireIDs(t, initial),
@@ -301,7 +289,7 @@ func TestPGWireCorrelatedExistsDroppedDependencyAndRefusalRecovery(t *testing.T)
 			t, c, c.query(`DROP TABLE ce_wire_inner`), statusIdle,
 		)
 
-		failure := executeCorrelatedExistsWirePrepared(c, "correlated-drop", "after-drop",
+		failure := c.executePrepared("correlated-drop", "after-drop",
 			[][]byte{[]byte("true")})
 		fields := requireCorrelatedExistsWireFailure(
 			t, failure, sqlstateUndefinedTable, statusIdle,
@@ -451,7 +439,7 @@ func TestPGWireCorrelatedExistsContainerKeysRejectUndefinedJSONEquality(t *testi
 	}
 	check(t, c.query(exists), exists)
 
-	check(t, extendedSQL(c, exists, nil), exists)
+	check(t, c.extendedSQL(exists, nil), exists)
 
 	anti := `SELECT o.id FROM ce_wire_value_outer AS o WHERE NOT EXISTS (` +
 		`SELECT 1 FROM ce_wire_value_inner AS i WHERE i.match_key = o.match_key) ORDER BY o.id`

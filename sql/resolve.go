@@ -1,6 +1,9 @@
 package sql
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // Path resolution and the semantic checks that keep an accepted statement
 // executable.
@@ -112,7 +115,7 @@ func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
 		return nil
 	}
 	col := sel.Columns[0]
-	if col.Path == nil || len(col.Path.Segments) != 0 || col.Agg != AggNone || col.Alias != "" {
+	if !col.isStar() || col.Alias != "" {
 		return nil
 	}
 	names, err := p.declaredColumns(sel.From[0].Name, col.Pos)
@@ -303,7 +306,7 @@ func (p *Parser) declaredOwner(from []TableRef, limit int, name string) (owner, 
 	for i := 0; i < limit && i < len(from); i++ {
 		ref := &from[i]
 		if ref.Kind == RelationFunction {
-			if tableFunctionHasColumn(ref.Function, name) {
+			if ref.Function.hasColumn(name) {
 				owner = i
 				declared++
 			}
@@ -441,7 +444,7 @@ func (p *Parser) uniqueColumnCandidate(path *PathExpr, from []TableRef, limit in
 	for i := 0; i < limit && i < len(from); i++ {
 		ref := &from[i]
 		if ref.Kind == RelationFunction {
-			if tableFunctionHasColumn(ref.Function, name) {
+			if ref.Function.hasColumn(name) {
 				fnFound = i
 				fnMatches++
 			}
@@ -469,7 +472,7 @@ func (p *Parser) uniqueColumnCandidate(path *PathExpr, from []TableRef, limit in
 	}
 }
 
-func tableFunctionHasColumn(fn *TableFunction, name string) bool {
+func (fn *TableFunction) hasColumn(name string) bool {
 	if fn == nil {
 		return false
 	}
@@ -531,7 +534,7 @@ func (p *Parser) bindCorrelationPath(path *PathExpr, depth, source int) {
 	if capture == nil || capture.owner == nil {
 		return
 	}
-	bindCorrelationCapture(capture, path, depth, source, true)
+	capture.bind(path, depth, source, true)
 	// A nested correlation may reach through its parent query to an ancestor of
 	// that parent. Propagate the dependency through every owning capture so no
 	// intermediate relation or predicate subquery is incorrectly treated as
@@ -545,12 +548,11 @@ func (p *Parser) bindCorrelationPath(path *PathExpr, depth, source int) {
 			break
 		}
 		depth--
-		bindCorrelationCapture(capture, path, depth, source, false)
+		capture.bind(path, depth, source, false)
 	}
 }
 
-func bindCorrelationCapture(
-	capture *correlationCapture,
+func (capture *correlationCapture) bind(
 	path *PathExpr,
 	depth, source int,
 	reference bool,
@@ -561,7 +563,7 @@ func bindCorrelationCapture(
 	for i := range bindings {
 		binding := &bindings[i].binding
 		if binding.Depth == depth && binding.Source == source &&
-			sameSegments(binding.Segments, path.Segments) {
+			slices.Equal(binding.Segments, path.Segments) {
 			bindingIndex = i
 			break
 		}
@@ -581,18 +583,6 @@ func bindCorrelationCapture(
 		})
 	}
 	return bindingIndex
-}
-
-func sameSegments(left, right []Segment) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func (p *Parser) isCorrelationReference(path *PathExpr) bool {

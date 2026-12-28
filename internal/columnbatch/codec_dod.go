@@ -481,7 +481,7 @@ func dodBlockSlice(data []byte, numBlocks, blocksStart, b int) ([]byte, error) {
 	return blockData, nil
 }
 
-func decodeDoDColumn(col *Column, rows int, data []byte) error {
+func (col *Column) decodeDoD(rows int, data []byte) error {
 	numBlocks, blocksStart, err := validateDoDHeader(data, rows)
 	if err != nil {
 		return err
@@ -508,7 +508,7 @@ func decodeDoDColumn(col *Column, rows int, data []byte) error {
 	return nil
 }
 
-func decodeDoDRow(col *Column, rows, rowIdx int, data []byte) error {
+func (col *Column) decodeDoDRow(rows, rowIdx int, data []byte) error {
 	numBlocks, blocksStart, err := validateDoDHeader(data, rows)
 	if err != nil {
 		return err

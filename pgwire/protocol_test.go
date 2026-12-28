@@ -50,6 +50,9 @@ func TestStartupReportsTheParametersClientsRead(t *testing.T) {
 			t.Errorf("the server did not report ParameterStatus for %q", name)
 		}
 	}
+	if _, reported := c.params["_vibedb_wire"]; reported {
+		t.Fatal("unexpected wire mode in ParameterStatus")
+	}
 	if c.params["client_encoding"] != "UTF8" {
 		t.Errorf("client_encoding is %q, want UTF8", c.params["client_encoding"])
 	}
@@ -59,6 +62,41 @@ func TestStartupReportsTheParametersClientsRead(t *testing.T) {
 	}
 	if c.pid == 0 && c.secret == 0 {
 		t.Error("the server sent no BackendKeyData")
+	}
+}
+
+func TestStartupWireMode(t *testing.T) {
+	srv := newTestServer(t, Options{})
+	for _, mode := range []string{"", "pgv3"} {
+		c := dial(t, srv)
+		c.startup(map[string]string{"user": "tester", "_vibedb_wire": mode})
+		if _, reported := c.params["_vibedb_wire"]; reported {
+			t.Fatalf("mode %q produced an unexpected ParameterStatus", mode)
+		}
+		if rows := rowsOf(t, c.query("SELECT 42")); len(rows) != 1 || len(rows[0]) != 1 || string(rows[0][0]) != "42" {
+			t.Fatalf("mode %q returned %q", mode, rows)
+		}
+	}
+	for _, mode := range []string{"bogus", "PGV3", "pgv3 "} {
+		c := dial(t, srv)
+		c.sendStartup(map[string]string{"user": "tester", "_vibedb_wire": mode})
+		fields := expectError(t, []backendMessage{c.recv()}, "0A000")
+		if fields['S'] != "FATAL" {
+			t.Fatalf("mode %q got severity %q, want FATAL", mode, fields['S'])
+		}
+	}
+}
+
+func TestPGv3StartupModeZeroAlloc(t *testing.T) {
+	var s session
+	for _, mode := range []string{"", "pgv3"} {
+		if n := testing.AllocsPerRun(100, func() {
+			if err := s.startupParameter(wireModeParam, mode); err != nil {
+				t.Fatal(err)
+			}
+		}); n != 0 {
+			t.Fatalf("mode %q allocated %v times", mode, n)
+		}
 	}
 }
 
@@ -80,7 +118,7 @@ func TestStartupRefusesSSLInTheClear(t *testing.T) {
 	c.startup(map[string]string{"user": "tester"})
 }
 
-func sendEncryptionRequest(c *testClient, code int32, extra []byte) {
+func (c *testClient) sendEncryptionRequest(code int32, extra []byte) {
 	packet := binary.BigEndian.AppendUint32(nil, uint32(8+len(extra)))
 	packet = binary.BigEndian.AppendUint32(packet, uint32(code))
 	packet = append(packet, extra...)
@@ -126,7 +164,7 @@ func TestStartupEncryptionNegotiationIsStrictAndFinite(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				c := dial(t, newTestServer(t, Options{}))
 				for _, code := range tc.codes {
-					sendEncryptionRequest(c, code, nil)
+					c.sendEncryptionRequest(code, nil)
 					expectEncryptionUnavailable(t, c)
 				}
 				c.startup(map[string]string{"user": "tester"})
@@ -142,9 +180,9 @@ func TestStartupEncryptionNegotiationIsStrictAndFinite(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				c := dial(t, newTestServer(t, Options{ReadTimeout: -1}))
-				sendEncryptionRequest(c, code, nil)
+				c.sendEncryptionRequest(code, nil)
 				expectEncryptionUnavailable(t, c)
-				sendEncryptionRequest(c, code, nil)
+				c.sendEncryptionRequest(code, nil)
 				expectStartupProtocolViolation(t, c)
 			})
 		}
@@ -153,7 +191,7 @@ func TestStartupEncryptionNegotiationIsStrictAndFinite(t *testing.T) {
 	t.Run("encryption requests are exactly eight bytes", func(t *testing.T) {
 		for _, code := range []int32{codeSSLRequest, codeGSSENCRequest} {
 			c := dial(t, newTestServer(t, Options{}))
-			sendEncryptionRequest(c, code, []byte{0})
+			c.sendEncryptionRequest(code, []byte{0})
 			expectStartupProtocolViolation(t, c)
 		}
 	})
@@ -1694,7 +1732,7 @@ func TestPreparedDerivedChargeUsesOwnedBackendBytes(t *testing.T) {
 		int(unsafe.Sizeof(sqldriver.ParamKind(0)))*4 +
 		int(unsafe.Sizeof(sqldriver.ParamType(0)))*4 +
 		int(unsafe.Sizeof(int(0)))*8
-	if got := preparedDerivedCharge(stmt); got != want {
+	if got := stmt.derivedCharge(); got != want {
 		t.Fatalf("owned backend derived charge = %d, want %d", got, want)
 	}
 	for _, test := range []struct {
@@ -1705,18 +1743,18 @@ func TestPreparedDerivedChargeUsesOwnedBackendBytes(t *testing.T) {
 		{name: "overflows", bytes: maxPreparedInputBytes},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if got := preparedDerivedCharge(&prepared{
+			if got := (&prepared{
 				sql:     largeSQL,
 				runtime: &retainedBytesBackendStatement{bytes: test.bytes, ok: true},
-			}); got != maxPreparedInputBytes+1 {
+			}).derivedCharge(); got != maxPreparedInputBytes+1 {
 				t.Fatalf("owned backend charge = %d, want over-budget sentinel", got)
 			}
 		})
 	}
-	if got := preparedDerivedCharge(&prepared{
+	if got := (&prepared{
 		sql:     stmt.sql,
 		runtime: &retainedBytesBackendStatement{bytes: 0, ok: false},
-	}); got <= maxPreparedInputBytes {
+	}).derivedCharge(); got <= maxPreparedInputBytes {
 		t.Fatalf("unknown backend shape charge = %d, want over %d", got, maxPreparedInputBytes)
 	}
 }
@@ -2977,14 +3015,14 @@ func TestAnOversizedBodyIsNotPinnedByTheDecodedMessage(t *testing.T) {
 	var m frontendMessage
 	big := make([]byte, retainedBuffer*2)
 	body := bindMsg("", "", nil, [][]byte{big}, nil)
-	if err := decodeFrontend(&m, msgBind, body); err != nil {
+	if err := m.decode(msgBind, body); err != nil {
 		t.Fatalf("decoding a large Bind: %v", err)
 	}
 	if len(m.params) != 1 || len(m.params[0]) != len(big) {
 		t.Fatalf("the large parameter did not decode: %d values", len(m.params))
 	}
 	// A later, small message must leave nothing pointing at the large body.
-	if err := decodeFrontend(&m, msgSync, nil); err != nil {
+	if err := m.decode(msgSync, nil); err != nil {
 		t.Fatalf("decoding Sync: %v", err)
 	}
 	for _, view := range m.params[:cap(m.params)] {
@@ -3001,11 +3039,11 @@ func TestWarmNamedBindDecodeIsAllocationFree(t *testing.T) {
 	body := bindMsg("portal", "statement", []int16{formatText},
 		[][]byte{[]byte("value")}, []int16{formatBinary})
 	var m frontendMessage
-	if err := decodeFrontend(&m, msgBind, body); err != nil {
+	if err := m.decode(msgBind, body); err != nil {
 		t.Fatalf("warm decode: %v", err)
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if err := decodeFrontend(&m, msgBind, body); err != nil {
+		if err := m.decode(msgBind, body); err != nil {
 			panic(err)
 		}
 	}); allocs != 0 {

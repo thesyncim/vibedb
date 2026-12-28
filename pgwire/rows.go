@@ -215,19 +215,13 @@ func columnsFor(dst []column, names []string, schema []query.OutputColumn) []col
 // client decodes without complaint and gets nonsense, so the formats are passed
 // in from the same slice the row encoder reads.
 func (w *writer) rowDescription(cols []column, formats []int16) error {
-	if err := checkRowDescription(cols); err != nil {
+	size, err := rowDescriptionSize(cols)
+	if err != nil {
 		return err
 	}
 	w.begin(msgRowDescription)
-	w.int16(len(cols))
-	for i, c := range cols {
-		w.str(c.name)
-		w.int32(int32(c.tableOID))
-		w.int16(int(c.attrNum))
-		w.int32(c.typ.oid)
-		w.int16(int(c.typ.size))
-		w.int32(-1) // type modifier
-		w.int16(int(formatFor(formats, i)))
+	if w.err == nil {
+		w.out = appendRowDescriptionBody(slices.Grow(w.out, size), cols, formats)
 	}
 	w.end()
 	return nil
@@ -289,7 +283,12 @@ func encodeRowDescriptionFrame(dst []byte, cols []column, formats []int16) ([]by
 	if cap(dst) < 5+size {
 		dst = make([]byte, 0, 5+size)
 	}
-	dst = append(dst[:0], msgRowDescription, 0, 0, 0, 0)
+	dst = append(dst[:0], msgRowDescription)
+	dst = binary.BigEndian.AppendUint32(dst, uint32(size+4))
+	return appendRowDescriptionBody(dst, cols, formats), nil
+}
+
+func appendRowDescriptionBody(dst []byte, cols []column, formats []int16) []byte {
 	dst = binary.BigEndian.AppendUint16(dst, uint16(len(cols)))
 	for i, c := range cols {
 		dst = append(dst, c.name...)
@@ -301,19 +300,13 @@ func encodeRowDescriptionFrame(dst []byte, cols []column, formats []int16) ([]by
 		dst = append(dst, 0xff, 0xff, 0xff, 0xff) // type modifier -1
 		dst = binary.BigEndian.AppendUint16(dst, uint16(formatFor(formats, i)))
 	}
-	binary.BigEndian.PutUint32(dst[1:5], uint32(len(dst)-1))
-	return dst, nil
+	return dst
 }
 
-// checkRowDescription admits the complete message before the writer touches
+// rowDescriptionSize admits the complete message before the writer touches
 // its buffer. A column name is SQL input, and repeating a large one is an
 // output-amplification path unless the sum is bounded independently of the
 // frontend message that produced it.
-func checkRowDescription(cols []column) error {
-	_, err := rowDescriptionSize(cols)
-	return err
-}
-
 func rowDescriptionSize(cols []column) (int, error) {
 	if len(cols) > maxResultColumns {
 		return 0, newError(sqlstateProgramLimitExceeded,
