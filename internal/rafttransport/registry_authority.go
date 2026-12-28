@@ -1,7 +1,7 @@
 package rafttransport
 
 import (
-	"reflect"
+	"runtime"
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -325,16 +325,20 @@ func (registry *StaticRegistry) publishCommittedAuthority(
 // Runtime capabilities are stable pointers. Keep their steady-state owner
 // publication allocation-free, while accepting other implementations without
 // ever comparing an interface whose dynamic value is not comparable.
-func sameConfigurationReplay(left, right raftmember.CommittedConfigurationReplay) bool {
+func sameConfigurationReplay(left, right raftmember.CommittedConfigurationReplay) (same bool) {
 	if right == nil {
 		return true
 	}
-	if reflect.TypeOf(right).Kind() == reflect.Pointer {
-		return left == right
-	}
-	// A comparable struct can embed an interface holding a slice. Check
-	// the concrete value before comparing the two replay capabilities.
-	return reflect.ValueOf(right).Comparable() && left == right
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(runtime.Error); ok {
+				same = false
+				return
+			}
+			panic(rec)
+		}
+	}()
+	return left == right
 }
 
 func confMatchesRoles(conf *pb.ConfState, roles map[uint64]MemberRole) bool {

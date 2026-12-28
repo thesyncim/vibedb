@@ -8,7 +8,6 @@ import (
 	"errors"
 	"math"
 	"math/bits"
-	"reflect"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
 )
@@ -72,40 +71,12 @@ type Table[V any] struct {
 	growthLeft int
 	deadBytes  int
 	groupMask  uint64
-	hasPtr     bool
-}
-
-func typeHasPointers(t reflect.Type) bool {
-	if t == nil {
-		return false
-	}
-	switch t.Kind() {
-	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128:
-		return false
-	case reflect.Array:
-		return t.Len() > 0 && typeHasPointers(t.Elem())
-	case reflect.Struct:
-		for i := range t.NumField() {
-			if typeHasPointers(t.Field(i).Type) {
-				return true
-			}
-		}
-		return false
-	default:
-		return true
-	}
-}
-
-func valueHasPointers[V any]() bool {
-	return typeHasPointers(reflect.TypeFor[V]())
 }
 
 // NewTable returns a Table pre-sized for hint entries (0 allocates lazily on
 // first Put).
 func NewTable[V any](hint int) *Table[V] {
-	t := &Table[V]{hasPtr: valueHasPointers[V]()}
+	t := &Table[V]{}
 	if hint > 0 {
 		t.init(groupsForHint(hint), arenaCapForHint(hint))
 	}
@@ -115,7 +86,7 @@ func NewTable[V any](hint int) *Table[V] {
 // NewTableWithBackend returns a Table whose key byte arena is allocated through
 // backend (charged to memlife.TagByteMap) and released deterministically by Close.
 func NewTableWithBackend[V any](hint int, b memlife.Backend) *Table[V] {
-	t := &Table[V]{backend: b, hasPtr: valueHasPointers[V]()}
+	t := &Table[V]{backend: b}
 	if hint > 0 {
 		t.init(groupsForHint(hint), arenaCapForHint(hint))
 	}
@@ -219,7 +190,6 @@ func (t *Table[V]) init(numGroups, arenaCap int) {
 	t.deadBytes = 0
 	t.growthLeft = maxLoad(capacity)
 	t.groupMask = uint64(numGroups - 1)
-	t.hasPtr = valueHasPointers[V]()
 }
 
 func fillEmptyGroups[V any](groups []group[V]) {
@@ -478,21 +448,16 @@ func matchEmptyOrDeleted(g uint64) uint64 {
 func (t *Table[V]) Len() int { return t.len }
 
 // Reset clears all entries while retaining groups and arena backing arrays so
-// subsequent warm puts perform zero allocations. When V is pointer-free,
-// clearing entries is skipped entirely.
+// subsequent warm puts perform zero allocations.
 func (t *Table[V]) Reset() {
 	if len(t.groups) == 0 {
 		return
 	}
 	capacity := len(t.groups) * groupWidth
 	if t.len > 0 || t.deadBytes > 0 || t.growthLeft != maxLoad(capacity) {
-		if t.hasPtr {
-			for i := range t.groups {
-				t.groups[i].ctrl = ctrlAllEmpty
-				clear(t.groups[i].entries[:])
-			}
-		} else {
-			fillEmptyGroups(t.groups)
+		for i := range t.groups {
+			t.groups[i].ctrl = ctrlAllEmpty
+			clear(t.groups[i].entries[:])
 		}
 		t.len = 0
 		t.deadBytes = 0
@@ -509,9 +474,7 @@ func (t *Table[V]) Close() error {
 		err = t.arenaReg.Close()
 		t.arenaReg = nil
 	}
-	if t.hasPtr {
-		clear(t.groups)
-	}
+	clear(t.groups)
 	t.groups = nil
 	t.arena = nil
 	t.len = 0
@@ -1084,10 +1047,8 @@ func (t *Table[V]) Delete(key []byte) (prev V, deleted bool) {
 			if int(e.len) == klen && eqArenaBytes(arena, e.off, key) {
 				prev = e.val
 				t.deadBytes += int(e.len)
-				if t.hasPtr {
-					var zero V
-					e.val = zero
-				}
+				var zero V
+				e.val = zero
 				if matchEmpty(g) != 0 {
 					setCtrlShift(&grp.ctrl, shift, ctrlEmpty)
 					t.growthLeft++
@@ -1227,10 +1188,8 @@ func (t *Table[V]) DeleteString(key string) (prev V, deleted bool) {
 			if int(e.len) == klen && eqArenaString(arena, e.off, key) {
 				prev = e.val
 				t.deadBytes += int(e.len)
-				if t.hasPtr {
-					var zero V
-					e.val = zero
-				}
+				var zero V
+				e.val = zero
 				if matchEmpty(g) != 0 {
 					setCtrlShift(&grp.ctrl, shift, ctrlEmpty)
 					t.growthLeft++

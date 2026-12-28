@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -47,7 +47,7 @@ func stagePortable(ctx context.Context, db vibedb.DB, path string) (err error) {
 	if err != nil {
 		return err
 	}
-	if !reflect.DeepEqual(tables, after) {
+	if !equalPortableTables(tables, after) {
 		return errors.New("schema changed during snapshot")
 	}
 	// All parents must be populated before the first FK is validated,
@@ -259,4 +259,76 @@ func portableSQLType(c driver.ColumnInfo) bool {
 		return c.Types&^sql.TypeNull == sql.TypeNumber
 	}
 	return false
+}
+
+func equalPortableTables(a, b []vibedb.TableInfo) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !equalPortableTable(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalPortableTable(a, b vibedb.TableInfo) bool {
+	return a.Name == b.Name &&
+		a.PrimaryKey == b.PrimaryKey &&
+		a.Columnar == b.Columnar &&
+		equalSlice(a.PrimaryKeys, b.PrimaryKeys) &&
+		equalSlice(a.Columns, b.Columns) &&
+		equalIndexes(a.Indexes, b.Indexes) &&
+		equalSlice(a.Checks, b.Checks) &&
+		equalSlice(a.Triggers, b.Triggers) &&
+		equalSlice(a.CheckNames, b.CheckNames) &&
+		equalForeignKeys(a.ForeignKeys, b.ForeignKeys) &&
+		equalMaterializedView(a.MaterializedView, b.MaterializedView)
+}
+
+func equalSlice[T comparable](a, b []T) bool {
+	return (a == nil) == (b == nil) && slices.Equal(a, b)
+}
+
+func equalIndexes(a, b []driver.IndexInfo) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].Unique != b[i].Unique ||
+			a[i].Method != b[i].Method ||
+			!equalSlice(a[i].Paths, b[i].Paths) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalForeignKeys(a, b []driver.ForeignKeyInfo) bool {
+	if (a == nil) != (b == nil) || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name ||
+			a[i].RefTable != b[i].RefTable ||
+			a[i].OnDelete != b[i].OnDelete ||
+			a[i].OnUpdate != b[i].OnUpdate ||
+			!equalSlice(a[i].Columns, b[i].Columns) ||
+			!equalSlice(a[i].RefColumns, b[i].RefColumns) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalMaterializedView(a, b *driver.MaterializedViewInfo) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Query == b.Query &&
+		a.Populated == b.Populated &&
+		equalSlice(a.Columns, b.Columns) &&
+		equalSlice(a.Outputs, b.Outputs)
 }

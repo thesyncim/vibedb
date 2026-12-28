@@ -5,7 +5,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 )
 
@@ -159,39 +158,4 @@ func MeasureFootprint(roots ...string) (Footprint, error) {
 		}
 	}
 	return footprint, nil
-}
-
-func allocatedFileBytes(info fs.FileInfo, fallback uint64) uint64 {
-	value := reflect.ValueOf(info.Sys())
-	if !value.IsValid() {
-		return fallback
-	}
-	if value.Kind() == reflect.Pointer {
-		if value.IsNil() {
-			return fallback
-		}
-		value = value.Elem()
-	}
-	if value.Kind() != reflect.Struct {
-		return fallback
-	}
-	blocks := value.FieldByName("Blocks")
-	if !blocks.IsValid() {
-		return fallback
-	}
-	var count uint64
-	switch blocks.Kind() {
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		if blocks.Int() < 0 {
-			return fallback
-		}
-		count = uint64(blocks.Int())
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		count = blocks.Uint()
-	default:
-		return fallback
-	}
-	// POSIX stat reports st_blocks in 512-byte units, independently of the
-	// filesystem's allocation unit or du display block size.
-	return count * 512
 }
