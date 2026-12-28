@@ -2,8 +2,8 @@ package query
 
 import (
 	"errors"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/store"
 )
 
@@ -111,7 +111,9 @@ type pageRun struct {
 	oversized bool
 }
 
-var orderPagePool = sync.Pool{New: func() any { return new(OrderedPages) }}
+// Close checks the byte cap and clears borrowed views in ResetForReuse.
+// A failed cleanup must reach the caller before a sort can be pooled.
+var orderPagePool = memlife.NewPool[OrderedPages](nil, nil)
 
 // Open binds one execution. Close is required on every path, also after Open
 // or a later call failed.
@@ -127,10 +129,10 @@ func (d *PageDriver) Open(s *Statement, e *Exec, args []any, limits PageLimits) 
 		d.mode = pageUnion
 	case s.canHashJoin() && !hashJoinDisabled:
 		d.mode = pageHashMode
-		d.hash = hashJoinPool.Get().(*hashJoin)
+		d.hash = hashJoinPool.Get()
 	case len(t.From) > 1:
 		d.mode = pageJoinMode
-		d.join = pageJoinPool.Get().(*pageJoin)
+		d.join = pageJoinPool.Get()
 	case s.CanPageWindow():
 		d.mode = pageWindow
 		if d.windows, err = s.OpenWindowPages(e, args); err == nil {
@@ -141,7 +143,7 @@ func (d *PageDriver) Open(s *Statement, e *Exec, args []any, limits PageLimits) 
 		d.groups.EnableGroupSpill()
 	case len(t.OrderBy) != 0:
 		d.mode = pageOrder
-		d.order = orderPagePool.Get().(*OrderedPages)
+		d.order = orderPagePool.Get()
 	default:
 		d.window, err = s.BindPageWindow(args)
 	}

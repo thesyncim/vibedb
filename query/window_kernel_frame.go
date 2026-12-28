@@ -8,6 +8,11 @@ import (
 	"github.com/thesyncim/vibedb/internal/filterterm"
 )
 
+// windowFrameSelection is one contiguous frame with at most one contiguous
+// exclusion. EXCLUDE TIES keeps the current row inside that excluded peer run.
+// This representation is sufficient for every SQL frame exclusion while
+// keeping row loops allocation-free and allowing sliding aggregates to retain
+// their contiguous base-frame state.
 type windowFrameSelection struct {
 	lo, hi         int
 	skipLo, skipHi int
@@ -783,8 +788,8 @@ func (e *windowExecutor) buildWindowGroups(
 		if err := cancel.checkpoint(position - start); err != nil {
 			return err
 		}
-		peer, err := windowPeers(
-			input, order, e.order[position-1], e.order[position], cancel,
+		peer, err := input.windowPeers(
+			order, e.order[position-1], e.order[position], cancel,
 		)
 		if err != nil {
 			return err

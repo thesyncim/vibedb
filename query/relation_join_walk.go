@@ -219,7 +219,7 @@ func (j *statementRelationJoin) walkStage(
 					}
 					if keyOK && pb != nil {
 						h := hashExactJoinInt64(pb.seed, probeKey)
-						if !pb.bloomOn || joinBloomTestBlock(&pb.bloom.blocks[uint32(h>>32)&pb.bloom.mask], uint32(h)) {
+						if !pb.bloomOn || pb.bloom.blocks[uint32(h>>32)&pb.bloom.mask].test(uint32(h)) {
 							for idx := pb.buckets[uint32(h)&pb.mask]; idx != joinBuildEmpty; idx = pb.next[idx] {
 								if pb.intKeys[idx] != probeKey {
 									continue
@@ -434,7 +434,7 @@ func (j *statementRelationJoin) walkStage(
 				}
 				if keyOK && pb != nil {
 					h := hashExactJoinInt64(pb.seed, probeKey)
-					if !pb.bloomOn || joinBloomTestBlock(&pb.bloom.blocks[uint32(h>>32)&pb.bloom.mask], uint32(h)) {
+					if !pb.bloomOn || pb.bloom.blocks[uint32(h>>32)&pb.bloom.mask].test(uint32(h)) {
 						for idx := pb.buckets[uint32(h)&pb.mask]; idx != joinBuildEmpty; idx = pb.next[idx] {
 							if pb.intKeys[idx] != probeKey {
 								continue

@@ -110,7 +110,7 @@ func TestPackCompactDecimalParity(t *testing.T) {
 	defer spool.release()
 	for i := range vals {
 		for j := range vals {
-			got := compareSpoolCells(&spool, spool.columns[0].cells[i], &spool, spool.columns[0].cells[j])
+			got := spool.compareCells(spool.columns[0].cells[i], &spool, spool.columns[0].cells[j])
 			want := compareScalar(spool.scalarAt(0, i), spool.scalarAt(0, j))
 			if got != want {
 				t.Fatalf("compare(%s, %s) = %d, want %d", vals[i], vals[j], got, want)

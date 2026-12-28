@@ -90,8 +90,8 @@ func (c *applyMemoCache) find(
 			equal := c.keyCols == 0
 			var err error
 			if !equal {
-				equal, err = recursiveRowsEqual(
-					&c.keys, entry.keyRow, key, 0, c.keyCols, cancel,
+				equal, err = c.keys.rowsEqual(
+					entry.keyRow, key, 0, c.keyCols, cancel,
 				)
 			}
 			if err != nil {

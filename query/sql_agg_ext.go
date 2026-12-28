@@ -318,9 +318,9 @@ func prepareExtendedAggregateStatement(
 			} else if col.Agg == sqlast.AggCount && col.Path == nil {
 				header = "count(*)"
 			} else if col.Path != nil {
-				header = strings.ToLower(col.Agg.String()) + "(" + string(col.Path.AppendSpec(nil)) + ")"
+				header = aggName(col.Agg) + "(" + string(col.Path.AppendSpec(nil)) + ")"
 			} else {
-				header = strings.ToLower(col.Agg.String())
+				header = aggName(col.Agg)
 			}
 		}
 		ext.names = append(ext.names, header)

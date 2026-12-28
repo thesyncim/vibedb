@@ -375,6 +375,10 @@ func parseFlexibleTimestamp(s string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("cannot parse timestamp %q", s)
 }
 
+// sqlValueFuncNow returns the transaction start for CURRENT_TIME,
+// CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP, rounded to the optional
+// precision the way PostgreSQL's AdjustTimestampForTypmod rounds: half away
+// from zero, with precisions above 6 reduced to microseconds.
 func (r *statementScalar) sqlValueFuncNow(name string, argIdx []int32) (time.Time, error) {
 	now := microsTime(r.clock.Transaction)
 	switch len(argIdx) {

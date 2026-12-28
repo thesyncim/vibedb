@@ -38,8 +38,6 @@ type fileSmallScan struct {
 	opts      normalizedFileOptions
 	batch     fileBatch
 	cells     []Cell
-	ordered   bool
-	covered   bool
 	payload   int64
 	vrtSchema *durable.TypedTupleSchema
 	vrtBuf    []byte
@@ -90,7 +88,6 @@ type fileSmallScan struct {
 	maskSpans        []maskProjectedSpan
 	maskNumSpans     []maskProjectedSpan
 	maskRows         int
-	maskFellBack     bool
 	maskBatchFn      func(sc *storeio.MaskProjectScratch) error
 	maskRawFn        func(key, value []byte) error
 	maskAggBatchFn   func(sc *storeio.MaskProjectScratch) error
@@ -100,7 +97,6 @@ type fileSmallScan struct {
 	maskTotals       maskAggTotals
 	maskProjCovered  [store.MaxIndexColumns]string
 	maskProjCoveredN int
-	maskProjMode     uint8 // 0=full, 1=singleRowAgg, 2=groupAgg
 
 	// Reusable scratch for ordered composite-index Top-K early-stop scans.
 	orderedTopK     *durable.OrderedTopKScratch
@@ -122,6 +118,10 @@ type fileSmallScan struct {
 	topKOrderCols   []int
 	topKPredNodes   []topKPredNode
 	topKPredRoot    int // -1 if none/unsupported, -2 if always true
+	ordered         bool
+	covered         bool
+	maskFellBack    bool
+	maskProjMode    uint8 // 0=full, 1=singleRowAgg, 2=groupAgg
 }
 
 func (s *fileSmallScan) maskProject() *storeio.MaskProjectScratch {

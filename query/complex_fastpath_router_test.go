@@ -118,7 +118,7 @@ func TestComplexFastPathRouterParityExplainAndFallback(t *testing.T) {
 	defer stmt.Release()
 
 	// 1. Live Statement.RunInto p2 fast path matches generic SQL executor identically.
-	router := NewComplexFastPathRouter(&ComplexFastPathBinding{
+	binding := &ComplexFastPathBinding{
 		Kind:        ComplexFastPathSemiJoinTopK,
 		Entities:    entities,
 		Memberships: memIdx,
@@ -132,7 +132,8 @@ func TestComplexFastPathRouterParityExplainAndFallback(t *testing.T) {
 			RequireNotDeleted:  true,
 			Limit:              30,
 		},
-	})
+	}
+	router := binding.NewRouter()
 	stmt.InstallComplexFastPath(router)
 
 	var eFast Exec
@@ -219,7 +220,7 @@ func TestComplexFastPathRouterZeroAllocsAndRace(t *testing.T) {
 	entities, memIdx, src, stmt, wantIDs := buildComplexRouterP2Fixture(t, 4096, 1024)
 	defer stmt.Release()
 
-	router := NewComplexFastPathRouter(&ComplexFastPathBinding{
+	binding := &ComplexFastPathBinding{
 		Kind:        ComplexFastPathSemiJoinTopK,
 		Entities:    entities,
 		Memberships: memIdx,
@@ -233,7 +234,8 @@ func TestComplexFastPathRouterZeroAllocsAndRace(t *testing.T) {
 			RequireNotDeleted:  true,
 			Limit:              30,
 		},
-	})
+	}
+	router := binding.NewRouter()
 	stmt.InstallComplexFastPath(router)
 
 	var e Exec
@@ -309,7 +311,7 @@ func BenchmarkComplexFastPathRouterLiveP2(b *testing.B) {
 	})
 
 	b.Run("routed_live_statement_runinto_p2", func(b *testing.B) {
-		router := NewComplexFastPathRouter(&ComplexFastPathBinding{
+		binding := &ComplexFastPathBinding{
 			Kind:        ComplexFastPathSemiJoinTopK,
 			Entities:    entities,
 			Memberships: memIdx,
@@ -323,7 +325,8 @@ func BenchmarkComplexFastPathRouterLiveP2(b *testing.B) {
 				RequireNotDeleted:  true,
 				Limit:              30,
 			},
-		})
+		}
+		router := binding.NewRouter()
 		stmt.InstallComplexFastPath(router)
 		var e Exec
 		cur, err := stmt.RunInto(&e, src, nil)

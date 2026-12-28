@@ -124,9 +124,9 @@ func nonASCIIFoldsToASCII(r rune) bool {
 	return false
 }
 
-// BuildCompressedLikeBlockIndex constructs per-block 256-bit bigram and trigram
+// BuildLikeBlockIndex constructs per-block 256-bit bigram and trigram
 // Bloom filters for col. Validates col fail-closed during construction.
-func BuildCompressedLikeBlockIndex(col *CDEFSSTColumn) (*CompressedLikeBlockIndex, error) {
+func (col *CDEFSSTColumn) BuildLikeBlockIndex() (*CompressedLikeBlockIndex, error) {
 	if col == nil {
 		return nil, ErrCDEInvalidInput
 	}

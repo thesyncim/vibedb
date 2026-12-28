@@ -7,9 +7,9 @@ import (
 	"simd/archsimd"
 )
 
-func joinBloomInsertBlock(block *joinBloomBlock, low uint32) {
+func (block *joinBloomBlock) insert(low uint32) {
 	if !archsimd.X86.AVX2() {
-		joinBloomInsertScalar(block, low)
+		block.insertScalar(low)
 		return
 	}
 	h := archsimd.BroadcastUint32x8(low)
@@ -148,7 +148,7 @@ func joinBloomTestSelectBatch(blocks []joinBloomBlock, mask uint32, hashes []uin
 	}
 	for ; i < n; i++ {
 		h := hashes[i]
-		if joinBloomTestBlock(&blocks[uint32(h>>32)&mask], uint32(h)) {
+		if blocks[uint32(h>>32)&mask].test(uint32(h)) {
 			dst[hits] = uint32(i)
 			hits++
 		}

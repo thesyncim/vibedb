@@ -257,7 +257,7 @@ func (k *tbGroupKey) computeHash(arena []byte, isBytes bool) uint64 {
 	return h
 }
 
-func tbKeysEqual(a, b *tbGroupKey, arena []byte, isBytes bool) bool {
+func (a *tbGroupKey) equal(b *tbGroupKey, arena []byte, isBytes bool) bool {
 	if a.bucketNull != b.bucketNull || a.groupNull != b.groupNull {
 		return false
 	}
@@ -382,7 +382,7 @@ func (ms *tbMergeScratch) findOrInsert(k tbGroupKey, isBytes bool, nSpecs int) (
 			return idx, true
 		}
 		cand := int(entry - 1)
-		if keys[cand].hash == k.hash && tbKeysEqual(&keys[cand], &k, ms.arena, isBytes) {
+		if keys[cand].hash == k.hash && keys[cand].equal(&k, ms.arena, isBytes) {
 			return cand, false
 		}
 		slot = (slot + 1) & mask

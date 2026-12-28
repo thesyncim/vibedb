@@ -187,7 +187,7 @@ func (b *groupBatch) prepare(dir string) error {
 
 func (b *groupBatch) stopWriting() {
 	if b.file.window != nil {
-		putPortalBlock(b.file.window)
+		b.file.window.put()
 		b.file.window = nil
 		b.file.first = nil
 		b.file.buf = nil

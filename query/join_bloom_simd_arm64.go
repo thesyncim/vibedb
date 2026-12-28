@@ -11,7 +11,7 @@ var joinBloomNEONRight = [4]int32{-27, -27, -27, -27}
 
 // Keep both halves in registers: materializing the signature on the stack
 // costs more than the eight-lane arithmetic. NEON is baseline on Go arm64.
-func joinBloomInsertBlock(block *joinBloomBlock, low uint32) {
+func (block *joinBloomBlock) insert(low uint32) {
 	h := archsimd.BroadcastUint32x4(low)
 	one := archsimd.LoadUint32x4Array(&joinBloomNEONOnes)
 	right := archsimd.LoadInt32x4Array(&joinBloomNEONRight)
@@ -208,7 +208,7 @@ func joinBloomTestSelectBatch(blocks []joinBloomBlock, mask uint32, hashes []uin
 	if i < n {
 		for ; i < n; i++ {
 			h := hashes[i]
-			if joinBloomTestBlock(&blocks[uint32(h>>32)&mask], uint32(h)) {
+			if blocks[uint32(h>>32)&mask].test(uint32(h)) {
 				dst[hits] = uint32(i)
 				hits++
 			}

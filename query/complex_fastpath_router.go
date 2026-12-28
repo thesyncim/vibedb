@@ -211,8 +211,8 @@ type ComplexFastPathRouter struct {
 	hasExplain bool
 }
 
-// NewComplexFastPathRouter constructs a router pinned to b (may be nil).
-func NewComplexFastPathRouter(b *ComplexFastPathBinding) *ComplexFastPathRouter {
+// NewRouter constructs a router pinned to b (may be nil).
+func (b *ComplexFastPathBinding) NewRouter() *ComplexFastPathRouter {
 	r := &ComplexFastPathRouter{}
 	if b != nil {
 		r.binding.Store(b)

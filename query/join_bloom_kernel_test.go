@@ -43,14 +43,14 @@ func TestJoinBloomKernelDifferential(t *testing.T) {
 			for lane := range block {
 				want = want && block[lane]&signature[lane] != 0
 			}
-			if got := joinBloomTestBlock(&block, low); got != want {
+			if got := block.test(low); got != want {
 				t.Fatalf("test low=%08x mode=%d got=%v want=%v", low, mode, got, want)
 			}
 			if mode == 3 {
 				for lane := range block {
 					without := block
 					without[lane] = 0
-					if joinBloomTestBlock(&without, low) {
+					if without.test(low) {
 						t.Fatalf("missing lane %d admitted", lane)
 					}
 				}
@@ -59,7 +59,7 @@ func TestJoinBloomKernelDifferential(t *testing.T) {
 			for lane := range block {
 				expected[lane] |= signature[lane]
 			}
-			joinBloomInsertBlock(&block, low)
+			block.insert(low)
 			if block != expected {
 				t.Fatalf("insert low=%08x mode=%d", low, mode)
 			}

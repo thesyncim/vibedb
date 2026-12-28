@@ -2,8 +2,8 @@ package query
 
 import (
 	"bytes"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pipe"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -22,18 +22,21 @@ type LocalCompressedScratch struct {
 	Mask      []uint64
 }
 
-var localDictMaskPool = sync.Pool{
-	New: func() any {
-		buf := make([]uint64, 16) // 1,024 dictionary entries
-		return &buf
-	},
-}
+const (
+	localMaskMaxWords = 16 << 10
+	localRLEMaxRuns   = 64 << 10
+)
 
-var localRLEScratchPool = sync.Pool{
-	New: func() any {
-		return &LocalCompressedScratch{}
-	},
-}
+var localDictMaskPool = memlife.NewPool(nil, func(mask *[]uint64) bool {
+	*mask = memlife.ReuseCap(*mask, localMaskMaxWords)
+	return *mask != nil
+})
+
+var localRLEScratchPool = memlife.NewPool(nil, func(sc *LocalCompressedScratch) bool {
+	// Only the runs are owned by this path.
+	*sc = LocalCompressedScratch{Runs: memlife.ReuseCap(sc.Runs, localRLEMaxRuns)}
+	return sc.Runs != nil
+})
 
 // EvalLocalRLEAgg computes COUNT, SUM, MIN, and MAX directly in O(runs) time
 // over run-length encoded values using exact 128-bit signed accumulation.
@@ -59,7 +62,7 @@ func EvalLocalRLEAggFromInts(vals []int64, sc *LocalCompressedScratch) pipe.RLEA
 		if n, ok := packIntRunsInto(vals, stackRuns[:]); ok {
 			return pipe.EvalRLEAgg(stackRuns[:n])
 		}
-		pooled := localRLEScratchPool.Get().(*LocalCompressedScratch)
+		pooled := localRLEScratchPool.Get()
 		res := EvalLocalRLEAggFromInts(vals, pooled)
 		localRLEScratchPool.Put(pooled)
 		return res
@@ -289,7 +292,7 @@ func EvalLocalColumnBlockDictFilterSum(
 	if needWords <= len(stackMask) {
 		mask = stackMask[:needWords]
 	} else {
-		pooled = localDictMaskPool.Get().(*[]uint64)
+		pooled = localDictMaskPool.Get()
 		buf := *pooled
 		if cap(buf) < needWords {
 			buf = make([]uint64, needWords)

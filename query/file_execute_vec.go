@@ -130,18 +130,18 @@ type fileVecTopKState struct {
 	orderCol    int
 	projCols    [8]int
 	numProj     int
-	hasFilter   bool
 	filterCol   int
-	filterOp    Op
 	filterVal   int64
 	k           int
-	desc        bool
 	cutKey      int64
-	full        bool
-	declined    bool
 	rowsScanned uint64
 	batches     uint64
 	peakRows    int
+	hasFilter   bool
+	filterOp    Op
+	desc        bool
+	full        bool
+	declined    bool
 }
 
 func (st *fileVecTopKState) consume(b *tableaccess.RowBatch) error {

@@ -4,6 +4,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -84,8 +85,27 @@ func (b *FileBP128Bundle) matchesSnapshot(s *durable.Snapshot, fieldPath string)
 		b.FieldPath == fieldPath
 }
 
-var fileBP128Pool = sync.Pool{
-	New: func() any { return &fileBP128Scratch{} },
+var fileBP128Pool = memlife.NewPool(nil, (*fileBP128Scratch).resetForPool)
+
+const (
+	fileBP128MaxHits  = 16 << 10
+	fileBP128MaxTerms = 256
+)
+
+func (sc *fileBP128Scratch) resetForPool() bool {
+	// Bound cursor arrays by the number of input terms. Hits borrow table keys.
+	if cap(sc.tsq.Nodes) > 2*fileBP128MaxTerms || cap(sc.tsq.Arena) > 64<<10 ||
+		cap(sc.terms) > fileBP128MaxTerms || cap(sc.hits) > fileBP128MaxHits {
+		return false
+	}
+	sc.tsq.Reset()
+	sc.terms = sc.terms[:0]
+	sc.hits = memlife.ResetSlice(sc.hits[:cap(sc.hits)], fileBP128MaxHits)
+	sc.bmwHits = memlife.ReuseCap(sc.bmwHits, fileBP128MaxHits)
+	sc.docBuf = memlife.ReuseBytes(sc.docBuf, 1<<20)
+	sc.jitIdx = memlife.ReuseCap(sc.jitIdx, fileBP128MaxHits)
+	sc.jitScore = memlife.ReuseCap(sc.jitScore, fileBP128MaxHits)
+	return true
 }
 
 type fileBP128Term struct {
@@ -505,8 +525,11 @@ func (p *plan) tryRunFileFTSBP128(
 		return false, nil
 	}
 
-	sc := fileBP128Pool.Get().(*fileBP128Scratch)
-	defer fileBP128Pool.Put(sc)
+	sc := fileBP128Pool.Get()
+	// A top-k heap can grow to need even if only a few hits are returned.
+	if need <= fileBP128MaxHits {
+		defer fileBP128Pool.Put(sc)
+	}
 
 	if !translateFileTINQLToPGFTS(&sc.tsq, match.pattern, &sc.terms) {
 		return false, nil

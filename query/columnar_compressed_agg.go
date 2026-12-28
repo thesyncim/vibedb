@@ -347,7 +347,7 @@ func (p *plan) runMultiColumnarTopN(
 		baseA := a * numOrder
 		baseB := b * numOrder
 		for i := 0; i < numOrder; i++ {
-			c := compareColumnarKeyVal(&h.orderVals[baseA+i], &h.orderVals[baseB+i], h.arena, h.arena, h.orderDirs[i])
+			c := h.orderVals[baseA+i].compare(&h.orderVals[baseB+i], h.arena, h.arena, h.orderDirs[i])
 			if c != 0 {
 				return c
 			}

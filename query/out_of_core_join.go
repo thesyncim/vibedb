@@ -202,7 +202,7 @@ func (store *OOCSpillStore) HashJoin(
 		mask := uint64(fanout - 1)
 		for i := range bKeys {
 			p := oocRadixHash(bKeys[i], 0) & mask
-			if err := bBufs[p].add(store, bKeys[i], bVals[i], partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
+			if err := bBufs[p].add(store, bKeys[i], bVals[i], partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 				return err
 			}
 		}
@@ -216,7 +216,7 @@ func (store *OOCSpillStore) HashJoin(
 		st.RowsIn++
 		if spilled {
 			p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
-			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); e != nil {
+			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 				spillErr = e
 				return false
 			}
@@ -228,7 +228,7 @@ func (store *OOCSpillStore) HashJoin(
 				return false
 			}
 			p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
-			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); e != nil {
+			if e := bBufs[p].add(store, row.Key, row.Val, partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 				spillErr = e
 				return false
 			}
@@ -242,7 +242,7 @@ func (store *OOCSpillStore) HashJoin(
 					return false
 				}
 				p := oocRadixHash(row.Key, 0) & uint64(fanout-1)
-				if e := bBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); e != nil {
+				if e := bBufs[p].add(store, row.Key, row.Val, partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 					spillErr = e
 					return false
 				}
@@ -300,7 +300,7 @@ spilledProbe:
 	// Flush remaining build partition buffers and reuse their slab for probe buffers.
 	buildParts = make([]*OOCSpillFile, fanout)
 	for i := range fanout {
-		if err := bBufs[i].flush(store, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
+		if err := bBufs[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 			budget.Release(partReserve)
 			return st, err
 		}
@@ -320,7 +320,7 @@ spilledProbe:
 		if buildParts[p] == nil {
 			return true // free prune: empty build partition!
 		}
-		if e := pBufs[p].add(store, row.Key, row.Val, partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); e != nil {
+		if e := pBufs[p].add(store, row.Key, row.Val, partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); e != nil {
 			pErr = e
 			return false
 		}
@@ -336,7 +336,7 @@ spilledProbe:
 	}
 	probeParts = make([]*OOCSpillFile, fanout)
 	for i := range fanout {
-		if err := pBufs[i].flush(store, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
+		if err := pBufs[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 			budget.Release(partReserve)
 			return st, err
 		}
@@ -404,7 +404,7 @@ func (store *OOCSpillStore) joinPartition(
 			return err
 		}
 		for {
-			cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
+			cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
 			if errors.Is(rerr, io.EOF) {
 				break
 			}
@@ -425,7 +425,7 @@ func (store *OOCSpillStore) joinPartition(
 			return err
 		}
 		for {
-			cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
+			cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
 			if errors.Is(rerr, io.EOF) {
 				break
 			}
@@ -487,7 +487,7 @@ func (store *OOCSpillStore) joinPartition(
 		return err
 	}
 	for {
-		cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
+		cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
@@ -501,14 +501,14 @@ func (store *OOCSpillStore) joinPartition(
 		}
 		for i := range jsc.tk {
 			p := oocRadixHash(jsc.tk[i], level) & mask
-			if err := subB[p].add(store, jsc.tk[i], jsc.tv[i], partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
+			if err := subB[p].add(store, jsc.tk[i], jsc.tv[i], partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 				budget.Release(partReserve)
 				return err
 			}
 		}
 	}
 	for i := range fanout {
-		if err := subB[i].flush(store, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
+		if err := subB[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 			budget.Release(partReserve)
 			return err
 		}
@@ -525,7 +525,7 @@ func (store *OOCSpillStore) joinPartition(
 		return err
 	}
 	for {
-		cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
+		cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}
@@ -542,14 +542,14 @@ func (store *OOCSpillStore) joinPartition(
 			if subB[p].file == nil {
 				continue
 			}
-			if err := subP[p].add(store, jsc.tk[i], jsc.tv[i], partRows, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
+			if err := subP[p].add(store, jsc.tk[i], jsc.tv[i], partRows, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 				budget.Release(partReserve)
 				return err
 			}
 		}
 	}
 	for i := range fanout {
-		if err := subP[i].flush(store, vsp1KindKV64, &jsc.raw, &jsc.ws); err != nil {
+		if err := subP[i].flush(store, vqs1KindKV64, &jsc.raw, &jsc.ws); err != nil {
 			budget.Release(partReserve)
 			return err
 		}
@@ -587,7 +587,7 @@ func (bf *OOCSpillFile) isSingleKey(jsc *oocJoinScratch) bool {
 	first := true
 	var key0 int64
 	for {
-		cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
+		cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
 		if errors.Is(rerr, io.EOF) {
 			return true
 		}
@@ -642,7 +642,7 @@ func (store *OOCSpillStore) blockNestedLoopJoin(
 			return perr
 		}
 		for {
-			pc, pdata, prerr := pRD.ReadNext(vsp1KindKV64)
+			pc, pdata, prerr := pRD.ReadNext(vqs1KindKV64)
 			if errors.Is(prerr, io.EOF) {
 				break
 			}
@@ -662,7 +662,7 @@ func (store *OOCSpillStore) blockNestedLoopJoin(
 	}
 
 	for {
-		cnt, data, rerr := jsc.rd.ReadNext(vsp1KindKV64)
+		cnt, data, rerr := jsc.rd.ReadNext(vqs1KindKV64)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}

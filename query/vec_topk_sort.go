@@ -542,7 +542,7 @@ func vecTopKSpool(
 		input.siftDown(keys, heap, i, k)
 	}
 	for i := k; i < n; i++ {
-		if compareSpoolTopK(input, keys, i, heap[0]) >= 0 {
+		if input.compareTopK(keys, i, heap[0]) >= 0 {
 			continue
 		}
 		heap[0] = i
@@ -559,11 +559,11 @@ func vecTopKSpool(
 	return dst
 }
 
-func compareSpoolTopK(input *relationSpool, keys []windowOrderKey, left, right int) int {
+func (input *relationSpool) compareTopK(keys []windowOrderKey, left, right int) int {
 	for _, key := range keys {
 		col := input.columns[key.column].cells
 		owner := input.colOwner(key.column)
-		if cmp := compareWindowOrderCells(owner, col[left], col[right], key); cmp != 0 {
+		if cmp := owner.compareWindowOrderCells(col[left], col[right], key); cmp != 0 {
 			return cmp
 		}
 	}
@@ -582,10 +582,10 @@ func (input *relationSpool) siftDown(keys []windowOrderKey, heap []int, root, n 
 		if child >= n {
 			return
 		}
-		if right := child + 1; right < n && compareSpoolTopK(input, keys, heap[right], heap[child]) > 0 {
+		if right := child + 1; right < n && input.compareTopK(keys, heap[right], heap[child]) > 0 {
 			child = right
 		}
-		if compareSpoolTopK(input, keys, heap[child], heap[root]) <= 0 {
+		if input.compareTopK(keys, heap[child], heap[root]) <= 0 {
 			return
 		}
 		heap[root], heap[child] = heap[child], heap[root]

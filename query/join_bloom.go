@@ -168,7 +168,7 @@ func joinBloomBlocks(keys int) int {
 // insert records one inner join key.
 func (b *joinBloom) insert(hash uint64) {
 	block := &b.blocks[uint32(hash>>32)&b.mask]
-	joinBloomInsertBlock(block, uint32(hash))
+	block.insert(uint32(hash))
 	b.inserted++
 }
 
@@ -190,7 +190,7 @@ func (b *joinBloom) insertBatch(hashes []uint64) {
 func (b *joinBloom) admits(hash uint64, pr *joinProbe) bool {
 	block := &b.blocks[uint32(hash>>32)&b.mask]
 	pr.tested++
-	if !joinBloomTestBlock(block, uint32(hash)) {
+	if !block.test(uint32(hash)) {
 		return false
 	}
 	pr.admitted++
@@ -233,11 +233,11 @@ func (b *joinBloom) selectAdmitted(hashes []uint64, dst []uint32, pr *joinProbe)
 
 func joinBloomInsertBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uint64) {
 	for _, hash := range hashes {
-		joinBloomInsertScalar(&blocks[uint32(hash>>32)&mask], uint32(hash))
+		blocks[uint32(hash>>32)&mask].insertScalar(uint32(hash))
 	}
 }
 
-func joinBloomTestBlockTail(block *joinBloomBlock, low uint32) bool {
+func (block *joinBloomBlock) testTail(low uint32) bool {
 	for i := 1; i < len(block); i++ {
 		if block[i]&(uint32(1)<<((low*joinBloomSalt[i])>>27)) == 0 {
 			return false
@@ -266,16 +266,16 @@ func joinBloomTestBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uin
 		ok2 := p2[0]&(uint32(1)<<((l2*s0)>>27)) != 0
 		ok3 := p3[0]&(uint32(1)<<((l3*s0)>>27)) != 0
 		if ok0 {
-			ok0 = joinBloomTestBlockTail(p0, l0)
+			ok0 = p0.testTail(l0)
 		}
 		if ok1 {
-			ok1 = joinBloomTestBlockTail(p1, l1)
+			ok1 = p1.testTail(l1)
 		}
 		if ok2 {
-			ok2 = joinBloomTestBlockTail(p2, l2)
+			ok2 = p2.testTail(l2)
 		}
 		if ok3 {
-			ok3 = joinBloomTestBlockTail(p3, l3)
+			ok3 = p3.testTail(l3)
 		}
 		admitted[i] = ok0
 		admitted[i+1] = ok1
@@ -296,7 +296,7 @@ func joinBloomTestBatchScalar(blocks []joinBloomBlock, mask uint32, hashes []uin
 	}
 	for ; i < n; i++ {
 		hash := hashes[i]
-		ok := joinBloomTestBlock(&blocks[uint32(hash>>32)&mask], uint32(hash))
+		ok := blocks[uint32(hash>>32)&mask].test(uint32(hash))
 		admitted[i] = ok
 		if ok {
 			hits++
@@ -321,26 +321,26 @@ func joinBloomTestSelectBatchScalar(blocks []joinBloomBlock, mask uint32, hashes
 		ok1 := p1[0]&(uint32(1)<<((l1*s0)>>27)) != 0
 		ok2 := p2[0]&(uint32(1)<<((l2*s0)>>27)) != 0
 		ok3 := p3[0]&(uint32(1)<<((l3*s0)>>27)) != 0
-		if ok0 && joinBloomTestBlockTail(p0, l0) {
+		if ok0 && p0.testTail(l0) {
 			dst[hits] = uint32(i)
 			hits++
 		}
-		if ok1 && joinBloomTestBlockTail(p1, l1) {
+		if ok1 && p1.testTail(l1) {
 			dst[hits] = uint32(i + 1)
 			hits++
 		}
-		if ok2 && joinBloomTestBlockTail(p2, l2) {
+		if ok2 && p2.testTail(l2) {
 			dst[hits] = uint32(i + 2)
 			hits++
 		}
-		if ok3 && joinBloomTestBlockTail(p3, l3) {
+		if ok3 && p3.testTail(l3) {
 			dst[hits] = uint32(i + 3)
 			hits++
 		}
 	}
 	for ; i < n; i++ {
 		hash := hashes[i]
-		if joinBloomTestBlock(&blocks[uint32(hash>>32)&mask], uint32(hash)) {
+		if blocks[uint32(hash>>32)&mask].test(uint32(hash)) {
 			dst[hits] = uint32(i)
 			hits++
 		}
@@ -362,7 +362,7 @@ func hashJoinKey(key string) uint64 {
 	return maphash.String(joinBloomSeed, key)
 }
 
-func joinBloomInsertScalar(block *joinBloomBlock, low uint32) {
+func (block *joinBloomBlock) insertScalar(low uint32) {
 	for i := range block {
 		block[i] |= uint32(1) << ((low * joinBloomSalt[i]) >> 27)
 	}
@@ -370,7 +370,7 @@ func joinBloomInsertScalar(block *joinBloomBlock, low uint32) {
 
 // Early exits beat evaluating all eight lanes for the selective joins this
 // filter targets. Keep this loop inlineable even when SIMD inserts are enabled.
-func joinBloomTestBlock(block *joinBloomBlock, low uint32) bool {
+func (block *joinBloomBlock) test(low uint32) bool {
 	for i := range block {
 		if block[i]&(uint32(1)<<((low*joinBloomSalt[i])>>27)) == 0 {
 			return false

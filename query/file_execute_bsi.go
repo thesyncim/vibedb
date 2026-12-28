@@ -5,8 +5,8 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -21,6 +21,10 @@ type FileBSIBundle struct {
 	Int  *durable.TableBSIIndex
 	Dict *durable.TableDictBSIIndex
 	VCC  *durable.TableVCC1Index
+
+	// Bitmap scratch can cache zero-copy views of this index. Keep it with
+	// the bundle so a different table or generation can never borrow it.
+	scratch memlife.Pool[fileBSIScratch]
 }
 
 // FileBSIBundleFromSidecar returns a zero-copy live FileBSIBundle backed by sb.
@@ -129,9 +133,9 @@ func lookupFileBSI(s *durable.Snapshot) *FileBSIBundle {
 // so sorting/DESC/LIMIT and writing into Result allocate 0 B warm.
 type fileBSIGroupRow struct {
 	key        []byte
-	isNull     bool
 	count      uint64
 	sum        int64
+	isNull     bool
 	sumNonNull bool
 }
 
@@ -149,7 +153,6 @@ type fileBSIScratch struct {
 	dictPreds []storeio.CompoundDictPred
 	intPreds  []storeio.CompoundIntPred
 	fdPreds   []fileBSIFDPred
-	usedVCCFD bool
 	inBuf     [][]byte
 	maskBuf   []byte
 	maskBuf2  []byte
@@ -160,10 +163,39 @@ type fileBSIScratch struct {
 	topKOut   []storeio.BSITopKEntry
 	grpRows   []fileBSIGroupRow
 	keySlab   []byte
+	usedVCCFD bool
 }
 
-var fileBSIScratchPool = sync.Pool{
-	New: func() any { return &fileBSIScratch{} },
+// Limit the row-dependent storage inside the index operators as well as
+// the query's own scratch. Very large scans still execute normally.
+func (b *FileBSIBundle) releaseScratch(sc *fileBSIScratch, rows uint64) {
+	const (
+		maxRows       = 1 << 20
+		maxBytes      = 1 << 20
+		maxPredicates = 1024
+		maxEntries    = 16 << 10
+	)
+	if rows > maxRows || cap(sc.inBuf) > maxEntries {
+		return
+	}
+	for _, pred := range sc.dictPreds {
+		if len(pred.Val) > maxBytes {
+			return
+		}
+	}
+	sc.dictPreds = memlife.ResetSlice(sc.dictPreds[:cap(sc.dictPreds)], maxPredicates)
+	sc.intPreds = memlife.ResetSlice(sc.intPreds[:cap(sc.intPreds)], maxPredicates)
+	sc.fdPreds = memlife.ResetSlice(sc.fdPreds[:cap(sc.fdPreds)], maxPredicates)
+	sc.inBuf = memlife.ResetSlice(sc.inBuf[:cap(sc.inBuf)], maxEntries)
+	sc.grpRows = memlife.ResetSlice(sc.grpRows[:cap(sc.grpRows)], maxEntries)
+	sc.topKOut = memlife.ReuseCap(sc.topKOut, maxEntries)
+	sc.maskView, sc.maskView2, sc.nullView = storeio.RoaringView{}, storeio.RoaringView{}, storeio.RoaringView{}
+	sc.maskBuf = memlife.ReuseBytes(sc.maskBuf, maxBytes)
+	sc.maskBuf2 = memlife.ReuseBytes(sc.maskBuf2, maxBytes)
+	sc.nullBuf = memlife.ReuseBytes(sc.nullBuf, maxBytes)
+	sc.keySlab = memlife.ReuseBytes(sc.keySlab, maxBytes)
+	sc.usedVCCFD = false
+	b.scratch.Put(sc)
 }
 
 func (s *fileBSIScratch) resetPreds() {
@@ -237,7 +269,7 @@ func (p *plan) collectBSIPreds(node *compiledPredicate, b *FileBSIBundle, sc *fi
 										sc.inBuf = append(sc.inBuf, dictA.EntryAt(ca))
 									}
 								}
-								sub := sc.inBuf[start:]
+								sub := sc.inBuf[start:len(sc.inBuf):len(sc.inBuf)]
 								if len(sub) > 0 {
 									sc.dictPreds = append(sc.dictPreds, storeio.CompoundDictPred{
 										View:   dictA,
@@ -330,7 +362,7 @@ func (p *plan) collectBSIPreds(node *compiledPredicate, b *FileBSIBundle, sc *fi
 			}
 			sc.inBuf = append(sc.inBuf, byteview.Bytes(node.lits[i].sval))
 		}
-		sub := sc.inBuf[start:]
+		sub := sc.inBuf[start:len(sc.inBuf):len(sc.inBuf)]
 		// Ensure non-decreasing lexicographical byte order (0 allocs).
 		sorted := true
 		for i := 1; i < len(sub); i++ {
@@ -549,486 +581,4 @@ func (sc *fileBSIScratch) shouldUse(stats ExecStats, shape bsiQueryShape, target
 		return false, bsiCostDeclineSmallEliasFano
 	}
 	return true, bsiCostAllowBitmap
-}
-
-// tryRunFileBSI dispatches supported single-table queries directly onto an
-// attached snapshot-pinned FileBSIBundle. Returns (false, nil) on any
-// unsupported query shape or stale/missing bundle so execution fails closed
-// to the standard query engine.
-func (p *plan) tryRunFileBSI(e *Exec, snapshot *durable.Snapshot, stats ExecStats) (bool, error) {
-	b := lookupFileBSI(snapshot)
-	if b == nil {
-		return false, nil
-	}
-	// Quick shape filter before acquiring scratch.
-	if p.runtimeSQLPaths || len(p.groupPostOrder) > 0 {
-		return false, nil
-	}
-	sc := fileBSIScratchPool.Get().(*fileBSIScratch)
-	defer fileBSIScratchPool.Put(sc)
-
-	if !p.compileBSIWhere(b, sc) {
-		return false, nil
-	}
-
-	// Shape 1: single-row aggregates (COUNT(*), SUM/MIN/MAX/AVG of BSI1 int col).
-	if p.singleRow && !p.grouped {
-		return p.runFileBSIScalarAgg(e, b, sc, stats)
-	}
-	// Shape 2: GROUP BY single VBD1 dict col with COUNT(*) and/or SUM(int col).
-	if p.grouped && len(p.groupCols) == 1 {
-		return p.runFileBSIGroupBy(e, b, sc, stats)
-	}
-	// Shape 3: SELECT int_col ORDER BY int_col ASC|DESC [NULLS FIRST|LAST] LIMIT K.
-	if !p.grouped && !p.hasAggregate && p.hasLimit && len(p.order) == 1 && len(p.columns) == 1 {
-		return p.runFileBSITopK(e, b, sc, stats)
-	}
-	return false, nil
-}
-
-func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, stats ExecStats) (bool, error) {
-	if p.hasLimit && p.limit == 0 {
-		e.Stats = stats
-		return true, e.Result.prepare(p, 0)
-	}
-	var sumView *storeio.BSIView
-	var costTarget *storeio.BSIView
-	needCount := false
-	needMinMax := false
-	for _, col := range p.columns {
-		switch col.agg {
-		case aggCount:
-			if col.value >= 0 {
-				return false, nil // COUNT(col) needs non-null mask; decline cleanly
-			}
-			needCount = true
-		case aggSum:
-			if col.argType.IsFloat() || col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
-				return false, nil
-			}
-			iv, ok := b.Int.Column(p.numPaths[col.num].indexPath())
-			if !ok {
-				return false, nil
-			}
-			if sumView != nil && sumView != iv {
-				return false, nil
-			}
-			sumView = iv
-			costTarget = iv
-		case aggMin, aggMax:
-			if col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
-				return false, nil
-			}
-			iv, ok := b.Int.Column(p.numPaths[col.num].indexPath())
-			if !ok {
-				return false, nil
-			}
-			if costTarget == nil {
-				costTarget = iv
-			}
-			needMinMax = true
-		default:
-			return false, nil
-		}
-	}
-	if ok, _ := sc.shouldUse(stats, bsiShapeScalarAgg, costTarget, nil); !ok {
-		return false, nil
-	}
-
-	var matchCnt uint64
-	var sumVal int64
-	var sumNN, sumOK bool = false, true
-	var maskV *storeio.RoaringView
-	if needMinMax || len(sc.fdPreds) > 0 {
-		var hasMask bool
-		var err error
-		maskV, hasMask, err = sc.buildMaskView(b)
-		if err != nil {
-			return true, err
-		}
-		if hasMask && maskV == nil {
-			matchCnt = 0
-		} else if sumView != nil {
-			sumVal, sumNN, sumOK, err = sumView.Sum(maskV, &sc.dict.BSI)
-			if err != nil {
-				return true, err
-			}
-			if !sumOK {
-				return false, nil // overflow -> exact decimal fallback
-			}
-			if maskV != nil {
-				matchCnt = maskV.Count()
-			} else {
-				matchCnt = uint64(sumView.Rows())
-			}
-		} else if maskV != nil {
-			matchCnt = maskV.Count()
-		} else if needCount {
-			matchCnt = stats.RowsTotal
-		}
-	} else {
-		// Ultra-fast chunk-fused path (zero VRP1 framing, zero CRC32C, dead-chunk skip)!
-		if len(sc.dictPreds) == 0 && len(sc.intPreds) == 0 {
-			matchCnt = stats.RowsTotal
-			if sumView != nil {
-				var err error
-				sumVal, sumNN, sumOK, err = sumView.Sum(nil, &sc.dict.BSI)
-				if err != nil {
-					return true, err
-				}
-				if !sumOK {
-					return false, nil
-				}
-			}
-		} else {
-			matchCnt, sumVal, sumNN, sumOK = storeio.CompoundCountSum(sc.dictPreds, sc.intPreds, sumView, &sc.topk)
-			if !sumOK {
-				return false, nil // overflow -> exact decimal fallback
-			}
-		}
-	}
-
-	if err := e.Result.prepare(p, 1); err != nil {
-		return true, err
-	}
-	for c, col := range p.columns {
-		var cell Cell
-		switch col.agg {
-		case aggCount:
-			cell = Cell{kind: TypeNumber, flag: cellInteger, word: matchCnt}
-		case aggSum:
-			if !sumNN {
-				cell = Cell{kind: TypeNull, raw: nullBytes}
-			} else {
-				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(sumVal)}
-			}
-		case aggMin:
-			iv, _ := b.Int.Column(p.numPaths[col.num].indexPath())
-			mv, ok, err := iv.Min(maskV, &sc.dict.BSI)
-			if err != nil {
-				return true, err
-			}
-			if !ok {
-				cell = Cell{kind: TypeNull, raw: nullBytes}
-			} else {
-				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(mv)}
-			}
-		case aggMax:
-			iv, _ := b.Int.Column(p.numPaths[col.num].indexPath())
-			mv, ok, err := iv.Max(maskV, &sc.dict.BSI)
-			if err != nil {
-				return true, err
-			}
-			if !ok {
-				cell = Cell{kind: TypeNull, raw: nullBytes}
-			} else {
-				cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(mv)}
-			}
-		}
-		if err := e.Result.admitResultCell(cell); err != nil {
-			return true, err
-		}
-		e.Result.Columns[c].Cells[0] = cell
-	}
-	if sc.usedVCCFD {
-		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
-	} else {
-		e.Options.EngineStats.SetEngine(ExplainEngineBSI1)
-	}
-	stats.Workers = 1
-	e.Stats = stats
-	return true, nil
-}
-
-func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, stats ExecStats) (bool, error) {
-	if b.Dict == nil {
-		return false, nil
-	}
-	gc := p.groupCols[0]
-	if gc < 0 || gc >= len(p.valuePaths) {
-		return false, nil
-	}
-	dv, ok := b.Dict.Column(p.valuePaths[gc].indexPath())
-	if !ok {
-		return false, nil
-	}
-	// Check ORDER BY: only empty or single ORDER BY groupCol ASC/DESC supported here.
-	descOrder := false
-	nullsFirst := false
-	if len(p.order) > 1 {
-		return false, nil
-	}
-	if len(p.order) == 1 {
-		if p.order[0].slot != 0 {
-			return false, nil
-		}
-		switch p.order[0].dir {
-		case Asc:
-			descOrder, nullsFirst = false, false
-		case AscNullsFirst:
-			descOrder, nullsFirst = false, true
-		case Desc:
-			descOrder, nullsFirst = true, true
-		case DescNullsLast:
-			descOrder, nullsFirst = true, false
-		default:
-			return false, nil
-		}
-	}
-
-	var aggView *storeio.BSIView
-	for _, col := range p.columns {
-		switch col.agg {
-		case aggNone:
-			if col.slot != 0 {
-				return false, nil
-			}
-		case aggCount:
-			if col.value >= 0 {
-				return false, nil
-			}
-		case aggSum:
-			if col.argType.IsFloat() || col.num < 0 || col.num >= len(p.numPaths) || b.Int == nil {
-				return false, nil
-			}
-			iv, ok := b.Int.Column(p.numPaths[col.num].indexPath())
-			if !ok {
-				return false, nil
-			}
-			if aggView != nil && aggView != iv {
-				return false, nil
-			}
-			aggView = iv
-		default:
-			return false, nil
-		}
-	}
-	if ok, _ := sc.shouldUse(stats, bsiShapeGroupBy, aggView, dv); !ok {
-		return false, nil
-	}
-
-	maskV, hasMask, err := sc.buildMaskView(b)
-	if err != nil {
-		return true, err
-	}
-	if hasMask && maskV == nil {
-		e.Stats = stats
-		return true, e.Result.prepare(p, 0)
-	}
-
-	overflow := false
-	nonNullRows := uint64(0)
-	err = dv.GroupByStringCountSum(maskV, aggView, &sc.dict, func(val []byte, count uint64, sum int64, sumNN, sumOK bool) bool {
-		if !sumOK {
-			overflow = true
-			return false
-		}
-		nonNullRows += count
-		// Copy key bytes into sc.keySlab (0 allocs warm) so Result writes safely.
-		off := len(sc.keySlab)
-		sc.keySlab = append(sc.keySlab, val...)
-		sc.grpRows = append(sc.grpRows, fileBSIGroupRow{
-			key:        sc.keySlab[off:],
-			count:      count,
-			sum:        sum,
-			sumNonNull: sumNN,
-		})
-		return true
-	})
-	if err != nil {
-		return true, err
-	}
-	if overflow {
-		return false, nil // exact decimal fallback
-	}
-
-	// Check NULL group if dv has any NULL rows matching maskV.
-	var totalMatched uint64
-	if maskV != nil {
-		totalMatched = maskV.Count()
-	} else {
-		totalMatched = uint64(dv.Rows())
-	}
-	if totalMatched > nonNullRows {
-		nullCnt := totalMatched - nonNullRows
-		var nSum int64
-		var nNN, nOK bool = false, true
-		if aggView != nil {
-			if maskV != nil {
-				sc.nullBuf, err = storeio.AndNotInto(sc.nullBuf[:0], maskV, dv.BSI().EBM(), &sc.rp)
-				if err != nil {
-					return true, err
-				}
-				if err := storeio.OpenVRP1Into(sc.nullBuf, &sc.nullView); err != nil {
-					return true, err
-				}
-				nSum, nNN, nOK, err = aggView.Sum(&sc.nullView, &sc.dict.BSI)
-			} else {
-				// Build complement of dv.BSI().EBM() via full-range minus EBM?
-				// Simpler: total sum minus non-null group sum (exact when no overflow!).
-				var tSum int64
-				var tNN, tOK bool
-				tSum, tNN, tOK, err = aggView.Sum(nil, &sc.dict.BSI)
-				if err == nil && tOK {
-					var nnSum int64
-					var nnNN, nnOK bool
-					nnSum, nnNN, nnOK, err = aggView.Sum(dv.BSI().EBM(), &sc.dict.BSI)
-					if err == nil && nnOK {
-						nOK = true
-						nNN = tNN && (!nnNN || aggView.NonNullCount() > 0)
-						nSum = tSum - nnSum
-						// Check if any NULL group row actually has a non-null agg value.
-						if aggView.NonNullCount() == storeio.CountAnd(aggView.EBM(), dv.BSI().EBM()) {
-							nNN, nSum = false, 0
-						}
-					} else {
-						nOK = nnOK
-					}
-				} else {
-					nOK = tOK
-				}
-			}
-			if err != nil {
-				return true, err
-			}
-			if !nOK {
-				return false, nil
-			}
-		}
-		sc.grpRows = append(sc.grpRows, fileBSIGroupRow{
-			isNull:     true,
-			count:      nullCnt,
-			sum:        nSum,
-			sumNonNull: nNN,
-		})
-	}
-
-	// Groups are ALREADY strictly sorted ascending by key; only reverse/place NULL if requested!
-	rows := sc.grpRows
-	hasNull := len(rows) > 0 && rows[len(rows)-1].isNull
-	if descOrder {
-		nonNull := rows
-		if hasNull {
-			nonNull = rows[:len(rows)-1]
-		}
-		slices.Reverse(nonNull)
-	}
-	if hasNull && nullsFirst {
-		nullRow := rows[len(rows)-1]
-		copy(rows[1:], rows[:len(rows)-1])
-		rows[0] = nullRow
-	}
-	if p.hasLimit && p.limit < len(rows) {
-		rows = rows[:p.limit]
-	}
-
-	if err := e.Result.prepare(p, len(rows)); err != nil {
-		return true, err
-	}
-	for r, gr := range rows {
-		for c, col := range p.columns {
-			var cell Cell
-			switch col.agg {
-			case aggNone:
-				if gr.isNull {
-					cell = Cell{kind: TypeNull, raw: nullBytes}
-				} else {
-					copied := e.Result.fileData.appendBytes(gr.key)
-					txt := byteview.String(copied)
-					rawJSON := e.Result.fileData.appendJSONString(txt)
-					cell = Cell{kind: TypeString, text: txt, raw: rawJSON}
-				}
-			case aggCount:
-				cell = Cell{kind: TypeNumber, flag: cellInteger, word: gr.count}
-			case aggSum:
-				if !gr.sumNonNull {
-					cell = Cell{kind: TypeNull, raw: nullBytes}
-				} else {
-					cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(gr.sum)}
-				}
-			}
-			if err := e.Result.admitResultCell(cell); err != nil {
-				return true, err
-			}
-			e.Result.Columns[c].Cells[r] = cell
-		}
-	}
-	if sc.usedVCCFD {
-		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
-	} else {
-		e.Options.EngineStats.SetEngine(ExplainEngineVBD1)
-	}
-	stats.Workers = 1
-	e.Stats = stats
-	return true, nil
-}
-
-func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, stats ExecStats) (bool, error) {
-	if b.Int == nil || p.limit < 0 {
-		return false, nil
-	}
-	ord := p.order[0]
-	if ord.value < 0 || ord.value >= len(p.valuePaths) {
-		return false, nil
-	}
-	col := p.columns[0]
-	if col.agg != aggNone || col.value != ord.value {
-		return false, nil
-	}
-	iv, ok := b.Int.Column(p.valuePaths[ord.value].indexPath())
-	if !ok {
-		return false, nil
-	}
-	var desc, nullsFirst bool
-	switch ord.dir {
-	case Asc:
-		desc, nullsFirst = false, false
-	case AscNullsFirst:
-		desc, nullsFirst = false, true
-	case Desc:
-		desc, nullsFirst = true, true
-	case DescNullsLast:
-		desc, nullsFirst = true, false
-	default:
-		return false, nil
-	}
-	if p.limit == 0 {
-		e.Stats = stats
-		return true, e.Result.prepare(p, 0)
-	}
-	if ok, _ := sc.shouldUse(stats, bsiShapeTopK, iv, nil); !ok {
-		return false, nil
-	}
-	maskV, hasMask, err := sc.buildMaskView(b)
-	if err != nil {
-		return true, err
-	}
-	if hasMask && maskV == nil {
-		e.Stats = stats
-		return true, e.Result.prepare(p, 0)
-	}
-	sc.topKOut = iv.TopKInto(sc.topKOut[:0], maskV, p.limit, desc, nullsFirst, &sc.topk)
-	if err := e.Result.prepare(p, len(sc.topKOut)); err != nil {
-		return true, err
-	}
-	for r, ent := range sc.topKOut {
-		var cell Cell
-		if ent.IsNull {
-			cell = Cell{kind: TypeNull, raw: nullBytes}
-		} else {
-			cell = Cell{kind: TypeNumber, flag: cellInteger, word: uint64(ent.Value)}
-		}
-		if err := e.Result.admitResultCell(cell); err != nil {
-			return true, err
-		}
-		e.Result.Columns[0].Cells[r] = cell
-	}
-	if sc.usedVCCFD {
-		e.Options.EngineStats.SetEngine(ExplainEngineVCC1)
-	} else {
-		e.Options.EngineStats.SetEngine(ExplainEngineBSI1)
-	}
-	stats.Workers = 1
-	e.Stats = stats
-	return true, nil
 }

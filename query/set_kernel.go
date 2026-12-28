@@ -185,7 +185,7 @@ func (e *setExecutor) execute(
 	if !op.valid() {
 		return 0, errSetMode
 	}
-	columns, err := validateSetInputs(left, right)
+	columns, err := left.validateSetInputs(right)
 	if err != nil {
 		return 0, err
 	}
@@ -256,7 +256,7 @@ func (e *setExecutor) execute(
 	return charge, nil
 }
 
-func validateSetInputs(left, right *relationSpool) (int, error) {
+func (left *relationSpool) validateSetInputs(right *relationSpool) (int, error) {
 	if left == nil || right == nil {
 		return 0, fmt.Errorf("%w: nil input", errSetInput)
 	}
@@ -554,8 +554,8 @@ func (w *setWorkspace) findOrInsert(
 				if entry.source == setRowRight {
 					candidate = right
 				}
-				equal, err := setRowsEqual(
-					candidate, entry.row, relation, row, columns, cancel,
+				equal, err := candidate.setRowsEqual(
+					entry.row, relation, row, columns, cancel,
 				)
 				if err != nil {
 					return nil, false, err
@@ -671,8 +671,8 @@ func (w *setWorkspace) find(
 				if entry.source == setRowRight {
 					candidate = right
 				}
-				equal, err := setRowsEqual(
-					candidate, entry.row, relation, row, columns, cancel,
+				equal, err := candidate.setRowsEqual(
+					entry.row, relation, row, columns, cancel,
 				)
 				if err != nil {
 					return nil, false, err
@@ -698,9 +698,9 @@ var swissEmptyCtrlGroup = [swissGroupWidth]byte{
 	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
 }
 
-func setRowsEqual(
-	left *relationSpool,
+func (left *relationSpool) setRowsEqual(
 	leftRow int,
+
 	right *relationSpool,
 	rightRow int,
 	columns int,
@@ -710,10 +710,10 @@ func setRowsEqual(
 		if err := cancel.checkpoint(column); err != nil {
 			return false, err
 		}
-		// compareSpoolCells' NULL equality is SQL IS NOT DISTINCT FROM semantics:
+		// compareCells' NULL equality is SQL IS NOT DISTINCT FROM semantics:
 		// explicit null and the engine's missing marker share one duplicate class.
-		if compareSpoolCells(
-			left.colOwner(column), left.columns[column].cells[leftRow],
+		if left.colOwner(column).compareCells(
+			left.columns[column].cells[leftRow],
 			right.colOwner(column), right.columns[column].cells[rightRow],
 		) != 0 {
 			return false, nil

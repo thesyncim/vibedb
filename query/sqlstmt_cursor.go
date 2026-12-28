@@ -2,7 +2,6 @@ package query
 
 import (
 	"fmt"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
@@ -306,7 +305,7 @@ func (s *Statement) columnName(col *sqlast.ResultColumn) string {
 	if col.Scalar != nil {
 		if col.Scalar.Kind == sqlast.ScalarAggregate {
 			// PostgreSQL names a bare aggregate call after its function.
-			return strings.ToLower(col.Scalar.Agg.String())
+			return aggName(col.Scalar.Agg)
 		}
 		return "?column?"
 	}
@@ -371,7 +370,18 @@ func aggName(a sqlast.AggKind) string {
 		return "avg"
 	case sqlast.AggMin:
 		return "min"
-	default:
+	case sqlast.AggMax:
 		return "max"
+	case sqlast.AggStringAgg:
+		return "string_agg"
+	case sqlast.AggArrayAgg:
+		return "array_agg"
+	case sqlast.AggJsonAgg:
+		return "json_agg"
+	case sqlast.AggBoolAnd:
+		return "bool_and"
+	case sqlast.AggBoolOr:
+		return "bool_or"
 	}
+	return ""
 }

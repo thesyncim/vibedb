@@ -293,16 +293,16 @@ func (c *compiler) readReuseBytes() (int64, bool) {
 	}
 	for _, n := range []int64{
 		readReuseStatementSliceBytes(c.tmp),
-		readReuseChunkBytes(&c.text),
-		readReuseChunkBytes(&c.tape),
-		readReuseChunkBytes(&c.nodes),
-		readReuseChunkBytes(&c.kids),
-		readReuseChunkBytes(&c.lits),
-		readReuseChunkBytes(&c.idxs),
-		readReuseChunkBytes(&c.boxes),
-		readReuseChunkBytes(&c.nums),
-		readReuseChunkBytes(&c.strs),
-		readReuseChunkBytes(&c.tree),
+		c.text.readReuseBytes(),
+		c.tape.readReuseBytes(),
+		c.nodes.readReuseBytes(),
+		c.kids.readReuseBytes(),
+		c.lits.readReuseBytes(),
+		c.idxs.readReuseBytes(),
+		c.boxes.readReuseBytes(),
+		c.nums.readReuseBytes(),
+		c.strs.readReuseBytes(),
+		c.tree.readReuseBytes(),
 		readReuseStatementSliceBytes(c.columns),
 		readReuseStatementSliceBytes(c.groupBy),
 		readReuseStatementSliceBytes(c.orderBy),
@@ -351,10 +351,10 @@ func (c *compiler) readReuseBytes() (int64, bool) {
 	return total, true
 }
 
-// readReuseChunkBytes accounts an arena's directory and every chunk's full
+// readReuseBytes accounts an arena's directory and every chunk's full
 // backing capacity. Keeping the unused tail is useful for the next compile,
 // but it must be charged even when no element in that tail was used.
-func readReuseChunkBytes[T any](arena *chunkArena[T]) int64 {
+func (arena *chunkArena[T]) readReuseBytes() int64 {
 	if arena == nil {
 		return 0
 	}

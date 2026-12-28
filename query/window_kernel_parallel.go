@@ -472,7 +472,7 @@ func (e *windowExecutor) sortRowsParallel(
 	// Fast check for already-ordered input (stops on first inversion).
 	ordered := true
 	for row := 1; row < rows; row++ {
-		comparison, err := compareWindowRows(input, plan, row-1, row, cancel)
+		comparison, err := input.compareWindowRows(plan, row-1, row, cancel)
 		if err != nil {
 			return err
 		}
@@ -654,7 +654,7 @@ func (input *relationSpool) mergeWindowRanges(
 		}
 		takeLeft := j == right
 		if !takeLeft && i < middle {
-			comparison, err := compareWindowRows(input, plan, src[i], src[j], cancel)
+			comparison, err := input.compareWindowRows(plan, src[i], src[j], cancel)
 			if err != nil {
 				return err
 			}
@@ -692,8 +692,8 @@ func (e *windowExecutor) walkParallel(
 	for start := 0; start < len(e.order); {
 		end := start + 1
 		for end < len(e.order) {
-			equal, err := windowPartitionEqual(
-				input, plan.partition, e.order[start], e.order[end], cancel,
+			equal, err := input.windowPartitionEqual(
+				plan.partition, e.order[start], e.order[end], cancel,
 			)
 			if err != nil {
 				return err

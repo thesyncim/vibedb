@@ -29,9 +29,11 @@ func (p *plan) fileCandidateMasksWithStats(snapshot *durable.Snapshot, index *du
 	// term leaves. It still offers no cheap live-row universe: constructing one
 	// would read every primary page, so durable declines NOT rather than hiding
 	// a full scan behind a metadata capability.
-	masks, _, err := snapshotCandidateMasks(
-		p, index, sourceCaps{ranges: index, prefixRanges: index, stats: stats}, w, false,
-	)
+	cp := candidatePlanner[*durable.IndexSession]{
+		snapshot: index, plan: p, work: w,
+		caps: sourceCaps{ranges: index, prefixRanges: index, stats: stats},
+	}
+	masks, _, err := cp.masks(false)
 	if err == nil {
 		err = w.cancel.err()
 	}
@@ -164,7 +166,8 @@ func (p *plan) fileExactCandidateMasksLoadedWithStats(
 	}
 	// This lane consumes masks as final answers, and durable has no live-mask
 	// source, so no capabilities are offered here at all.
-	masks, bounded, exact, err := candidatesFor(p.where, index, sourceCaps{stats: stats}, p.valuePaths, w.storeIndexes, w, true)
+	cp := candidatePlanner[*durable.IndexSession]{snapshot: index, plan: p, work: w, caps: sourceCaps{stats: stats}}
+	masks, bounded, exact, err := cp.candidatesFor(p.where, true)
 	metrics := index.Metrics()
 	rechecks := metrics.DocumentRecheckRows
 	certificates := metrics.CertificateRows

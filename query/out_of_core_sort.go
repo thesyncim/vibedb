@@ -198,7 +198,7 @@ func (lt *oocLoserTree) winner() int {
 
 // ExternalSortInt64 sorts an arbitrary-size stream of OOCRowKV ascending by
 // (Key, Val) strictly inside store.Budget(), using a zero-spill fast path for
-// single runs and multi-pass k-way loser-tree merge over VSP1 runs otherwise.
+// single runs and multi-pass k-way loser-tree merge over VQS1 runs otherwise.
 func (store *OOCSpillStore) ExternalSortInt64(
 	stream func(yield func(OOCRowKV) bool) error,
 	emit func(OOCRowKV),
@@ -280,7 +280,7 @@ func (store *OOCSpillStore) ExternalSortInt64(
 				runVS = append(runVS, buf[i].Val)
 			}
 			runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
-			if err := f.writeBlockScratch(vsp1KindSortI64, uint32(n), runRaw, &ws); err != nil {
+			if err := f.writeBlockScratch(vqs1KindSortI64, uint32(n), runRaw, &ws); err != nil {
 				_ = f.Remove()
 				return err
 			}
@@ -350,7 +350,7 @@ func (store *OOCSpillStore) ExternalSortInt64(
 			runVS = append(runVS, r.Val)
 			if len(runKS) >= blockRows {
 				runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
-				wErr = outFile.writeBlockScratch(vsp1KindSortI64, uint32(len(runKS)), runRaw, &ws)
+				wErr = outFile.writeBlockScratch(vqs1KindSortI64, uint32(len(runKS)), runRaw, &ws)
 				runKS = runKS[:0]
 				runVS = runVS[:0]
 			}
@@ -367,7 +367,7 @@ func (store *OOCSpillStore) ExternalSortInt64(
 		}
 		if len(runKS) > 0 {
 			runRaw = oocEncodeKVColumnar(runRaw[:0], runKS, runVS)
-			if err := outFile.writeBlockScratch(vsp1KindSortI64, uint32(len(runKS)), runRaw, &ws); err != nil {
+			if err := outFile.writeBlockScratch(vqs1KindSortI64, uint32(len(runKS)), runRaw, &ws); err != nil {
 				_ = outFile.Remove()
 				return st, err
 			}
@@ -414,7 +414,7 @@ func (store *OOCSpillStore) mergeKVRuns(runs []*OOCSpillFile, emit func(OOCRowKV
 	active := make([]bool, k)
 	refill := func(i int) error {
 		c := &cursors[i]
-		cnt, data, err := c.rd.ReadNext(vsp1KindSortI64)
+		cnt, data, err := c.rd.ReadNext(vqs1KindSortI64)
 		if errors.Is(err, io.EOF) {
 			c.done = true
 			active[i] = false
@@ -473,7 +473,7 @@ func (store *OOCSpillStore) mergeKVRuns(runs []*OOCSpillFile, emit func(OOCRowKV
 }
 
 // ExternalSortGermanStrings sorts an arbitrary-size stream of prefix-normalized
-// German strings strictly inside store.Budget(), using VSP1 runs and a k-way
+// German strings strictly inside store.Budget(), using VQS1 runs and a k-way
 // loser-tree streaming merge.
 func (store *OOCSpillStore) ExternalSortGermanStrings(
 	stream func(yield func(OOCGermanRow) bool) error,
@@ -531,7 +531,7 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 		for s := 0; s < len(buf); s += blockRows {
 			e := min(s+blockRows, len(buf))
 			runRaw = oocEncodeGStrColumnar(runRaw[:0], buf[s:e])
-			if err := f.writeBlockScratch(vsp1KindSortGStr, uint32(e-s), runRaw, &ws); err != nil {
+			if err := f.writeBlockScratch(vqs1KindSortGStr, uint32(e-s), runRaw, &ws); err != nil {
 				_ = f.Remove()
 				return err
 			}
@@ -599,7 +599,7 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 			chunk = append(chunk, r)
 			if len(chunk) >= 2048 {
 				runRaw = oocEncodeGStrColumnar(runRaw[:0], chunk)
-				wErr = outFile.writeBlockScratch(vsp1KindSortGStr, uint32(len(chunk)), runRaw, &ws)
+				wErr = outFile.writeBlockScratch(vqs1KindSortGStr, uint32(len(chunk)), runRaw, &ws)
 				chunk = chunk[:0]
 			}
 		})
@@ -615,7 +615,7 @@ func (store *OOCSpillStore) ExternalSortGermanStrings(
 		}
 		if len(chunk) > 0 {
 			runRaw = oocEncodeGStrColumnar(runRaw[:0], chunk)
-			if err := outFile.writeBlockScratch(vsp1KindSortGStr, uint32(len(chunk)), runRaw, &ws); err != nil {
+			if err := outFile.writeBlockScratch(vqs1KindSortGStr, uint32(len(chunk)), runRaw, &ws); err != nil {
 				_ = outFile.Remove()
 				return st, err
 			}
@@ -661,7 +661,7 @@ func (store *OOCSpillStore) mergeGStrRuns(runs []*OOCSpillFile, emit func(OOCGer
 	active := make([]bool, k)
 	refill := func(i int) error {
 		c := &cursors[i]
-		cnt, data, err := c.rd.ReadNext(vsp1KindSortGStr)
+		cnt, data, err := c.rd.ReadNext(vqs1KindSortGStr)
 		if errors.Is(err, io.EOF) {
 			c.done = true
 			active[i] = false

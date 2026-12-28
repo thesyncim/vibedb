@@ -616,8 +616,8 @@ func (i *recursiveIdentity) find(
 			if entry.working {
 				relation = working
 			}
-			equal, err := recursiveRowsEqual(
-				relation, entry.row, candidate, row, columns, cancel,
+			equal, err := relation.rowsEqual(
+				entry.row, candidate, row, columns, cancel,
 			)
 			if err != nil {
 				return nil, false, err
@@ -682,8 +682,7 @@ func (i *recursiveIdentity) promoteWorking(base int) {
 	}
 }
 
-func recursiveRowsEqual(
-	left *recursiveSpool,
+func (left *recursiveSpool) rowsEqual(
 	leftRow int,
 	right *recursiveSpool,
 	rightRow int,

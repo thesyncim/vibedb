@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestOOCSpillStoreVSP1CorruptionAndLeakFree(t *testing.T) {
+func TestOOCSpillStoreVQS1CorruptionAndLeakFree(t *testing.T) {
 	dir := t.TempDir()
 	budget := NewOOCMemoryBudget(4 << 20)
 	store, err := NewOOCSpillStore(dir, budget)
@@ -33,7 +33,7 @@ func TestOOCSpillStoreVSP1CorruptionAndLeakFree(t *testing.T) {
 		vals[i] = int64(1000 + (i % 8))
 	}
 	raw := oocEncodeKVColumnar(nil, keys, vals)
-	if err := f.WriteBlock(vsp1KindKV64, n, raw); err != nil {
+	if err := f.WriteBlock(vqs1KindKV64, n, raw); err != nil {
 		t.Fatal(err)
 	}
 	st := store.Stats()
@@ -46,17 +46,36 @@ func TestOOCSpillStoreVSP1CorruptionAndLeakFree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cnt, dec, err := rd.ReadNext(vsp1KindKV64)
+	cnt, dec, err := rd.ReadNext(vqs1KindKV64)
 	if err != nil || cnt != n || !bytes.Equal(dec, raw) {
 		t.Fatalf("roundtrip mismatch: cnt=%d err=%v", cnt, err)
 	}
-	if _, _, err := rd.ReadNext(vsp1KindKV64); !errors.Is(err, io.EOF) {
+	if _, _, err := rd.ReadNext(vqs1KindKV64); !errors.Is(err, io.EOF) {
 		t.Fatalf("expected EOF, got %v", err)
 	}
 
 	origBytes, err := os.ReadFile(f.Path())
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	if !bytes.HasPrefix(origBytes, []byte("VQS1")) {
+		t.Fatal("expected VQS1 spill header")
+	}
+
+	// A foreign magic must fail even with a valid header checksum.
+	foreign := bytes.Clone(origBytes)
+	foreign[1], foreign[2] = 'S', 'P'
+	binary.LittleEndian.PutUint32(foreign[20:24], crc32.Checksum(foreign[:vqs1HdrCRC], oocCRCTable))
+	if err := os.WriteFile(f.Path(), foreign, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rd, err = f.OpenReader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := rd.ReadNext(vqs1KindKV64); !errors.Is(err, ErrOOCSpillCorrupt) {
+		t.Fatalf("foreign magic got %v, want ErrOOCSpillCorrupt", err)
 	}
 
 	// 1. Header length bit-flip must fail closed BEFORE trusting rawLen/storedLen.
@@ -66,18 +85,18 @@ func TestOOCSpillStoreVSP1CorruptionAndLeakFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	rd, _ = f.OpenReader()
-	if _, _, err := rd.ReadNext(vsp1KindKV64); !errors.Is(err, ErrOOCSpillCorrupt) {
+	if _, _, err := rd.ReadNext(vqs1KindKV64); !errors.Is(err, ErrOOCSpillCorrupt) {
 		t.Fatalf("header flip got %v, want ErrOOCSpillCorrupt", err)
 	}
 
 	// 2. Payload bit-flip must fail closed via body CRC32C.
 	bodyFlip := append([]byte(nil), origBytes...)
-	bodyFlip[vsp1HdrLen+5] ^= 0x01
+	bodyFlip[vqs1HdrLen+5] ^= 0x01
 	if err := os.WriteFile(f.Path(), bodyFlip, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rd, _ = f.OpenReader()
-	if _, _, err := rd.ReadNext(vsp1KindKV64); !errors.Is(err, ErrOOCSpillCorrupt) {
+	if _, _, err := rd.ReadNext(vqs1KindKV64); !errors.Is(err, ErrOOCSpillCorrupt) {
 		t.Fatalf("body flip got %v, want ErrOOCSpillCorrupt", err)
 	}
 
@@ -86,24 +105,24 @@ func TestOOCSpillStoreVSP1CorruptionAndLeakFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	rd, _ = f.OpenReader()
-	if _, _, err := rd.ReadNext(vsp1KindKV64); !errors.Is(err, ErrOOCSpillTruncated) {
+	if _, _, err := rd.ReadNext(vqs1KindKV64); !errors.Is(err, ErrOOCSpillTruncated) {
 		t.Fatalf("truncation got %v, want ErrOOCSpillTruncated", err)
 	}
 
 	// 4. Oversized length overflow (even with valid hdrCRC) must fail closed.
-	overflow := make([]byte, vsp1HdrLen+vsp1CRCLen)
-	copy(overflow[0:4], "VSP1")
-	overflow[4] = vsp1Ver
-	overflow[5] = vsp1KindKV64
-	overflow[6] = vsp1CodecLZ4
+	overflow := make([]byte, vqs1HdrLen+vqs1CRCLen)
+	copy(overflow[0:4], "VQS1")
+	overflow[4] = vqs1Ver
+	overflow[5] = vqs1KindKV64
+	overflow[6] = vqs1CodecLZ4
 	binary.LittleEndian.PutUint32(overflow[12:16], 0x7FFFFFFF)
 	binary.LittleEndian.PutUint32(overflow[16:20], 0x7FFFFFFF)
-	binary.LittleEndian.PutUint32(overflow[20:24], crc32.Checksum(overflow[:vsp1HdrCRC], oocCRCTable)) // valid hdrCRC -> must still reject length overflow!
+	binary.LittleEndian.PutUint32(overflow[20:24], crc32.Checksum(overflow[:vqs1HdrCRC], oocCRCTable)) // valid hdrCRC -> must still reject length overflow!
 	if err := os.WriteFile(f.Path(), overflow, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rd, _ = f.OpenReader()
-	if _, _, err := rd.ReadNext(vsp1KindKV64); !errors.Is(err, ErrOOCSpillCorrupt) {
+	if _, _, err := rd.ReadNext(vqs1KindKV64); !errors.Is(err, ErrOOCSpillCorrupt) {
 		t.Fatalf("overflow got %v, want ErrOOCSpillCorrupt", err)
 	}
 

@@ -48,7 +48,7 @@ func TestCompressedLikeExhaustiveParity(t *testing.T) {
 	if err := col.Encode(rows, nulls); err != nil {
 		t.Fatal(err)
 	}
-	idx, err := BuildCompressedLikeBlockIndex(&col)
+	idx, err := col.BuildLikeBlockIndex()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestCompressedLikeFailClosedValidation(t *testing.T) {
 	bad := col
 	bad.Data = append(append([]byte(nil), col.Data...), cdeFSSTEscapeCode)
 	bad.Offsets = []uint32{0, col.Offsets[1], uint32(len(bad.Data))}
-	if _, err := BuildCompressedLikeBlockIndex(&bad); err == nil {
+	if _, err := bad.BuildLikeBlockIndex(); err == nil {
 		t.Fatal("expected error for truncated escape in block index build")
 	}
 	comp, err := bad.CompileLike("%nomatch%", false)
@@ -151,7 +151,7 @@ func TestCompressedLikeFailClosedValidation(t *testing.T) {
 	// Out-of-bounds offset.
 	badOff := col
 	badOff.Offsets = []uint32{0, 999999, uint32(len(col.Data))}
-	if _, err := BuildCompressedLikeBlockIndex(&badOff); err == nil {
+	if _, err := badOff.BuildLikeBlockIndex(); err == nil {
 		t.Fatal("expected error for corrupt offset")
 	}
 	if _, err := comp.Count(&badOff, nil, &sc); err == nil {
@@ -159,7 +159,7 @@ func TestCompressedLikeFailClosedValidation(t *testing.T) {
 	}
 
 	// Invalid rowCount mismatch between index and column.
-	idx, err := BuildCompressedLikeBlockIndex(&col)
+	idx, err := col.BuildLikeBlockIndex()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +182,7 @@ func makeCompressedLikeDataset(rows int) ([][]byte, *CDEFSSTColumn, *CompressedL
 	if err := col.Encode(data, nil); err != nil {
 		panic(err)
 	}
-	idx, err := BuildCompressedLikeBlockIndex(&col)
+	idx, err := col.BuildLikeBlockIndex()
 	if err != nil {
 		panic(err)
 	}

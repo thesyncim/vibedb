@@ -5,8 +5,8 @@ import (
 	"math/big"
 	"math/bits"
 	"strconv"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -328,7 +328,25 @@ func (d *sqlScalarDecimal) float64Value(coefficient *big.Int, scale int64) (floa
 	return f, nil
 }
 
-var numericAverageUnits = sync.Pool{New: func() any { return new(sqlScalarDecimal) }}
+var numericAverageUnits = memlife.NewPool(nil, (*sqlScalarDecimal).resetAverage)
+
+func (d *sqlScalarDecimal) resetAverage() bool {
+	const maxBytes = 256 << 10
+	total := int64(cap(d.digits)) + int64(cap(d.parse)) + readReuseStatementSliceBytes(d.chunks)
+	for _, v := range [...]*big.Int{&d.a, &d.b, &d.left, &d.right, &d.result, &d.den, &d.rem, &d.aux, &d.tmp, &d.pow, &d.chunk} {
+		total += readReuseStatementSliceBytes(v.Bits())
+		if total > maxBytes {
+			return false
+		}
+		v.SetInt64(0)
+	}
+	d.lease = aggregateLease{}
+	d.leftScale, d.rightScale = 0, 0
+	d.digits = memlife.ReuseBytes(d.digits, maxBytes)
+	d.parse = memlife.ReuseBytes(d.parse, maxBytes)
+	d.chunks = memlife.ReuseCap(d.chunks, maxBytes/8)
+	return true
+}
 
 // AppendNumericAverage appends PostgreSQL's avg(numeric) result for an exact
 // SUM spelling and a COUNT spelling: numeric_div of the sum, at the display
@@ -336,7 +354,7 @@ var numericAverageUnits = sync.Pool{New: func() any { return new(sqlScalarDecima
 // per-shard SUM and COUNT states print exactly what one node prints. budget
 // bounds the arithmetic's retained bytes.
 func AppendNumericAverage(dst, sum, count []byte, budget int64) ([]byte, error) {
-	d := numericAverageUnits.Get().(*sqlScalarDecimal)
+	d := numericAverageUnits.Get()
 	defer numericAverageUnits.Put(d)
 	var b aggregateBudget
 	b.begin(budget)

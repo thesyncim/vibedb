@@ -341,7 +341,7 @@ func compareScaledInt64(lm int64, ls int, rm int64, rs int) (int, bool) {
 	return 0, true
 }
 
-func compareSpoolCells(lo *relationSpool, lc spoolCell, ro *relationSpool, rc spoolCell) int {
+func (lo *relationSpool) compareCells(lc spoolCell, ro *relationSpool, rc spoolCell) int {
 	if (lc.flags|rc.flags)&spoolFlagExternal != 0 {
 		return compareScalar(lo.scalarOf(lc), ro.scalarOf(rc))
 	}

@@ -488,8 +488,8 @@ func (e *windowExecutor) walk(
 		for start := 0; start < len(e.order); {
 			end := start + 1
 			for end < len(e.order) {
-				equal, err := windowPartitionEqual(
-					input, plan.partition, e.order[start], e.order[end], cancel,
+				equal, err := input.windowPartitionEqual(
+					plan.partition, e.order[start], e.order[end], cancel,
 				)
 				if err != nil {
 					return err
@@ -553,8 +553,8 @@ func (e *windowExecutor) walkPartition(
 				return err
 			}
 			if position != 0 {
-				peer, err := windowPeers(
-					input, order, e.order[start+position-1], e.order[start+position], cancel,
+				peer, err := input.windowPeers(
+					order, e.order[start+position-1], e.order[start+position], cancel,
 				)
 				if err != nil {
 					return err
@@ -586,8 +586,8 @@ func (e *windowExecutor) walkPartition(
 		for groupStart := 0; groupStart < count; {
 			groupEnd := groupStart + 1
 			for groupEnd < count {
-				peer, err := windowPeers(
-					input, order, e.order[start+groupStart], e.order[start+groupEnd], cancel,
+				peer, err := input.windowPeers(
+					order, e.order[start+groupStart], e.order[start+groupEnd], cancel,
 				)
 				if err != nil {
 					return err
@@ -700,9 +700,3 @@ func windowFunctionUsesFrame(kind windowFunctionKind) bool {
 func windowFunctionIsAggregate(kind windowFunctionKind) bool {
 	return kind >= windowCount && kind <= windowMax
 }
-
-// windowFrameSelection is one contiguous frame with at most one contiguous
-// exclusion. EXCLUDE TIES keeps the current row inside that excluded peer run.
-// This representation is sufficient for every SQL frame exclusion while
-// keeping row loops allocation-free and allowing sliding aggregates to retain
-// their contiguous base-frame state.

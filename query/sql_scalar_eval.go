@@ -571,14 +571,14 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 				if len(raw) == 0 {
 					out = triFalse
 				} else {
-					tapes := getScalarJSONTapes()
+					tapes := scalarJSONTapePool.Get()
 					idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
 					if err != nil {
 						out = triFalse
 					} else {
 						out = evalArrayQuantTri(idx.Root(), left, Op(node.op), node.insensitive)
 					}
-					tapes.release()
+					scalarJSONTapePool.Put(tapes)
 				}
 			}
 		}

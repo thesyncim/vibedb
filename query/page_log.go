@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/spill"
 )
 
@@ -21,7 +21,7 @@ const (
 
 var errPageLogCorrupt = errors.New("query: invalid join input log")
 
-var pageLogPool = sync.Pool{New: func() any { return new([]byte) }}
+var pageLogPool = memlife.NewBytePool(0, pageLogRetain)
 
 // scratchBudget charges the scratch files of one statement against its
 // temporary file limit.
@@ -59,7 +59,7 @@ type pageLog struct {
 
 func (l *pageLog) append(doc []byte, rows int) error {
 	if l.memory == nil {
-		l.memory = pageLogPool.Get().(*[]byte)
+		l.memory = pageLogPool.Get(len(doc) + 4)
 	}
 	// A source that delivers more than it was asked for cannot pause, so
 	// even a log that is read once must spill.
@@ -118,10 +118,7 @@ func (l *pageLog) close() error {
 	if l.spilled {
 		err = l.file.Close()
 	}
-	if l.memory != nil && cap(*l.memory) <= pageLogRetain {
-		*l.memory = (*l.memory)[:0]
-		pageLogPool.Put(l.memory)
-	}
+	pageLogPool.Put(l.memory)
 	*l = pageLog{}
 	return err
 }
@@ -140,7 +137,7 @@ func (r *pageLogReader) next(l *pageLog) ([]byte, error) {
 		b := (*l.memory)[r.at-l.base:]
 		n := int64(binary.LittleEndian.Uint32(b))
 		r.at += 4 + n
-		return b[4 : 4+n], nil
+		return b[4 : 4+n : 4+n], nil
 	}
 	b, err := r.load(l, 4)
 	if err != nil {
@@ -154,7 +151,7 @@ func (r *pageLogReader) next(l *pageLog) ([]byte, error) {
 		return nil, err
 	}
 	r.at += 4 + int64(n)
-	return b[4 : 4+n], nil
+	return b[4 : 4+n : 4+n], nil
 }
 
 // load makes n bytes at the reader's offset available from the file.

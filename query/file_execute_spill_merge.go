@@ -17,7 +17,7 @@ type rowCursor struct {
 	p    *plan
 }
 
-func openRowCursor(p *plan, run spillRun) (*rowCursor, error) {
+func (p *plan) openRowCursor(run spillRun) (*rowCursor, error) {
 	f, err := os.Open(run.path)
 	if err != nil {
 		return nil, err
@@ -117,10 +117,10 @@ func (h *rowHeap) Pop() any {
 	return x
 }
 
-func openRowHeap(p *plan, runs []spillRun) (*rowHeap, error) {
+func (p *plan) openRowHeap(runs []spillRun) (*rowHeap, error) {
 	h := &rowHeap{p: p}
 	for _, run := range runs {
-		c, err := openRowCursor(p, run)
+		c, err := p.openRowCursor(run)
 		if errors.Is(err, io.EOF) {
 			continue
 		}
@@ -143,7 +143,7 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
-	h, err := openRowHeap(p, runs)
+	h, err := p.openRowHeap(runs)
 	if err != nil {
 		return spillRun{}, err
 	}
@@ -209,7 +209,7 @@ func (s *spillManager) readMergedRows(p *plan, result *Result, runs []spillRun, 
 	if err := result.prepare(p, n); err != nil {
 		return err
 	}
-	h, err := openRowHeap(p, runs)
+	h, err := p.openRowHeap(runs)
 	if err != nil {
 		return err
 	}
