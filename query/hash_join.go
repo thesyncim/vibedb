@@ -28,15 +28,23 @@ import (
 // condition, the WHERE clause and the projection, so a spilled join answers
 // like one in memory.
 type hashJoin struct {
-	batches [2]store.ScanBatch // by FROM position, like every [2] below
-	names   [2]NamedSnapshot
-	pages   [2]MultiOuterPage
-	matches joinRowMatches
-	masks   pageMasks
-	arena   []byte // documents of the chunk that is being read
-	ends    []int  // end of each document in the arena
-	key     []byte
-	pending []hashJoinPair
+	batches   [2]store.ScanBatch // by FROM position, like every [2] below
+	names     [2]NamedSnapshot
+	pages     [2]MultiOuterPage
+	matches   joinRowMatches
+	masks     pageMasks
+	arena     []byte // documents of the chunk that is being read
+	ends      []int  // end of each document in the arena
+	key       []byte
+	pending   []hashJoinPair
+	routes    []hashJoinRoute
+	routeSlab []byte
+	keys      [2][]vibejson.CompiledPointer
+	keyPaths  [2][]string
+	kinds     [2][]uint8 // value domains seen per key
+	spillFile spill.File
+	spillLog  spill.Log
+	spillArr  spill.Array
 	hashJoinRun
 }
 
@@ -80,9 +88,6 @@ type hashJoinRun struct {
 	file      *spill.File
 	log       *spill.Log
 	chain     *spill.Array
-	routes    []hashJoinRoute
-	keys      [2][]vibejson.CompiledPointer
-	kinds     [2][]uint8 // value domains seen per key
 	seeds     [hashJoinMaxDepth + 1]maphash.Seed
 	rec       [hashJoinChainRecord]byte // reusable chain record buffer (avoids escape in write)
 }
@@ -135,6 +140,20 @@ func (h *hashJoin) resetForPool() bool {
 	h.key = memlife.ReuseBytes(h.key, hashJoinRetainBytes)
 	h.ends = memlife.ReuseCap(h.ends, hashJoinRetainBytes/8)
 	h.pending = memlife.ReuseCap(h.pending, hashJoinFanout*hashJoinMaxDepth)
+	clear(h.routes)
+	h.routes = memlife.ReuseCap(h.routes, hashJoinFanout)
+	h.routeSlab = memlife.ReuseBytes(h.routeSlab, hashJoinRetainBytes)
+	for side := range h.keys {
+		totalPathBytes := 0
+		for _, p := range h.keyPaths[side] {
+			totalPathBytes += len(p)
+		}
+		if cap(h.keys[side]) > 64 || cap(h.keyPaths[side]) > 64 || totalPathBytes > 1024 {
+			h.keys[side] = nil
+			h.keyPaths[side] = nil
+		}
+		h.kinds[side] = memlife.ReuseCap(h.kinds[side], 64)
+	}
 	for side := range h.matches.bits {
 		h.matches.bits[side] = memlife.ReuseCap(h.matches.bits[side], hashJoinRetainBytes/8)
 	}
@@ -604,12 +623,19 @@ func (h *hashJoin) run(d *PageDriver) (Cursor, bool, error) {
 }
 
 func (h *hashJoin) close(s *Statement) error {
+	spilled := h.file != nil
 	if hashJoinClosed != nil {
-		hashJoinClosed(h.file != nil, h.splits)
+		hashJoinClosed(spilled, h.splits)
 	}
 	err := h.masks.close()
-	if h.file != nil {
-		err = errors.Join(err, h.file.Close())
+	if spilled {
+		h.spillLog.Reset(nil)
+		h.spillArr.Reset(nil, hashJoinChainRecord)
+		if cerr := h.file.Close(); cerr != nil {
+			err = errors.Join(err, cerr)
+		} else {
+			h.file, h.log, h.chain = nil, nil, nil
+		}
 	}
 	if h.outer != nil && h.outer != h.plan {
 		h.outer.Release()

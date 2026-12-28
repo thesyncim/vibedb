@@ -50,7 +50,13 @@ const (
 	// indexMinSlots is the initial Index size.
 	indexMinSlots = 1 << 12
 	slotBytes     = 16
+	// writeBufBytes is the target coalesced write buffer size for Log and Array.
+	// writeBufMaxBytes caps buffers retained by spillWritePool.
+	writeBufBytes    = 256 << 10
+	writeBufMaxBytes = 1 << 20
 )
+
+var spillWritePool = memlife.NewBytePool(writeBufBytes, writeBufMaxBytes)
 
 // Supported reports whether this platform can back a working set with a
 // file. Callers keep their heap representation elsewhere.
@@ -301,9 +307,12 @@ const MaxRecordBytes = math.MaxUint32
 
 // Log is append-only bytes in a File.
 type Log struct {
-	file    *File
-	regions []logRegion
-	bytes   uint64
+	file       *File
+	regions    []logRegion
+	bytes      uint64
+	wbuf       *[]byte
+	wbufRegion uint32
+	wbufOff    uint64
 }
 
 type logRegion struct {
@@ -317,23 +326,52 @@ func NewLog(f *File) *Log { return &Log{file: f} }
 
 // Reset starts a fresh log after all uses of the previous log have ended.
 // Its old regions remain owned by their original File until Close.
+// Any buffered bytes are discarded and the write buffer is returned to the pool.
 func (l *Log) Reset(f *File) {
+	if l.wbuf != nil {
+		spillWritePool.Put(l.wbuf)
+		l.wbuf = nil
+	}
 	*l = Log{file: f, regions: resetRegions(l.regions)}
+}
+
+// Flush writes any buffered bytes to the underlying File in a single transfer.
+func (l *Log) Flush() error {
+	if l.wbuf == nil || len(*l.wbuf) == 0 {
+		return l.file.Err()
+	}
+	if l.file == nil {
+		return os.ErrClosed
+	}
+	region := &l.regions[l.wbufRegion]
+	if err := l.file.writeAt(*l.wbuf, region.fileOff+l.wbufOff); err != nil {
+		return err
+	}
+	*l.wbuf = (*l.wbuf)[:0]
+	return nil
 }
 
 // Bytes reports the record bytes appended so far.
 func (l *Log) Bytes() uint64 { return l.bytes }
 
 // Append writes b and returns its Ref. An empty b needs no space.
+// Small appends are coalesced into a pooled contiguous write buffer and flushed
+// when full, on region rollover, on Flush, or before Get reads back data.
 func (l *Log) Append(b []byte) (Ref, error) {
+	if err := l.file.Err(); err != nil {
+		return Ref{}, err
+	}
 	if len(b) == 0 {
-		return Ref{}, l.file.Err()
+		return Ref{}, nil
 	}
 	if uint64(len(b)) > MaxRecordBytes {
 		return Ref{}, l.file.fail(fmt.Errorf("record of %d bytes", len(b)))
 	}
 	need := uint64(len(b))
 	if n := len(l.regions); n == 0 || uint64(len(l.regions[n-1].mem))-l.regions[n-1].used < need {
+		if err := l.Flush(); err != nil {
+			return Ref{}, err
+		}
 		size := uint64(logRegionMin)
 		if n != 0 {
 			size = min(uint64(len(l.regions[n-1].mem))*2, logRegionMax)
@@ -355,8 +393,27 @@ func (l *Log) Append(b []byte) (Ref, error) {
 	}
 	index := len(l.regions) - 1
 	region := &l.regions[index]
-	if err := l.file.writeAt(b, region.fileOff+region.used); err != nil {
-		return Ref{}, err
+	if need >= writeBufBytes {
+		if err := l.Flush(); err != nil {
+			return Ref{}, err
+		}
+		if err := l.file.writeAt(b, region.fileOff+region.used); err != nil {
+			return Ref{}, err
+		}
+	} else {
+		if l.wbuf == nil {
+			l.wbuf = spillWritePool.Get(writeBufBytes)
+		}
+		if len(*l.wbuf) > 0 && (l.wbufRegion != uint32(index) || len(*l.wbuf)+len(b) > writeBufBytes) {
+			if err := l.Flush(); err != nil {
+				return Ref{}, err
+			}
+		}
+		if len(*l.wbuf) == 0 {
+			l.wbufRegion = uint32(index)
+			l.wbufOff = region.used
+		}
+		*l.wbuf = append(*l.wbuf, b...)
 	}
 	ref := Ref{Region: uint32(index), Len: uint32(len(b)), Off: region.used}
 	region.used += need
@@ -370,6 +427,9 @@ func (l *Log) Get(ref Ref) []byte {
 	if ref.Len == 0 {
 		return nil
 	}
+	if l.wbuf != nil && len(*l.wbuf) > 0 {
+		_ = l.Flush()
+	}
 	l.file.touch(max(uint64(ref.Len), pageBytes))
 	mem := l.regions[ref.Region].mem
 	return mem[ref.Off : ref.Off+uint64(ref.Len) : ref.Off+uint64(ref.Len)]
@@ -377,10 +437,13 @@ func (l *Log) Get(ref Ref) []byte {
 
 // Array is fixed-width records in a File.
 type Array struct {
-	file    *File
-	width   uint64
-	regions []arrayRegion
-	len     uint64
+	file       *File
+	width      uint64
+	regions    []arrayRegion
+	len        uint64
+	wbuf       *[]byte
+	wbufRegion uint32
+	wbufOff    uint64
 }
 
 type arrayRegion struct {
@@ -398,34 +461,68 @@ func NewArray(f *File, width int) *Array {
 }
 
 // Reset starts an empty array after all uses of the previous array have ended.
+// Any buffered bytes are discarded and the write buffer is returned to the pool.
 func (a *Array) Reset(f *File, width int) {
 	if width <= 0 || width > align {
 		panic("spill: array record width out of range")
 	}
+	if a.wbuf != nil {
+		spillWritePool.Put(a.wbuf)
+		a.wbuf = nil
+	}
 	*a = Array{file: f, width: uint64(width), regions: resetRegions(a.regions)}
+}
+
+// Flush writes any buffered records to the underlying File in a single transfer.
+func (a *Array) Flush() error {
+	if a.wbuf == nil || len(*a.wbuf) == 0 {
+		return a.file.Err()
+	}
+	if a.file == nil {
+		return os.ErrClosed
+	}
+	region := &a.regions[a.wbufRegion]
+	if err := a.file.writeAt(*a.wbuf, region.fileOff+a.wbufOff); err != nil {
+		return err
+	}
+	*a.wbuf = (*a.wbuf)[:0]
+	return nil
 }
 
 // Len reports the record count.
 func (a *Array) Len() uint64 { return a.len }
 
-func (a *Array) locate(i uint64) (*arrayRegion, uint64) {
+func (a *Array) locateIndex(i uint64) (uint32, *arrayRegion, uint64) {
 	// Regions double, so a linear scan from the end touches few of them.
 	for r := len(a.regions) - 1; r >= 0; r-- {
 		region := &a.regions[r]
 		if i >= region.first {
-			return region, (i - region.first) * a.width
+			return uint32(r), region, (i - region.first) * a.width
 		}
 	}
 	panic("spill: array index out of range")
 }
 
+func (a *Array) locate(i uint64) (*arrayRegion, uint64) {
+	_, region, at := a.locateIndex(i)
+	return region, at
+}
+
 // Append adds rec (exactly the record width) and returns its index.
+// Records are coalesced into a pooled contiguous write buffer and flushed when
+// full, on region rollover, on Flush, or before Get/Set reads back data.
 func (a *Array) Append(rec []byte) (uint64, error) {
+	if err := a.file.Err(); err != nil {
+		return 0, err
+	}
 	if uint64(len(rec)) != a.width {
 		return 0, a.file.fail(fmt.Errorf("record of %d bytes, want %d", len(rec), a.width))
 	}
 	n := len(a.regions)
 	if n == 0 || a.len == a.regions[n-1].first+a.regions[n-1].count {
+		if err := a.Flush(); err != nil {
+			return 0, err
+		}
 		count := uint64(arrayRegionRecords)
 		if n != 0 {
 			count = a.regions[n-1].count * 2
@@ -443,9 +540,28 @@ func (a *Array) Append(rec []byte) (uint64, error) {
 		}
 		a.regions = append(a.regions, arrayRegion{fileOff: off, mem: mem, first: a.len, count: count})
 	}
-	region, at := a.locate(a.len)
-	if err := a.file.writeAt(rec, region.fileOff+at); err != nil {
-		return 0, err
+	index, region, at := a.locateIndex(a.len)
+	if a.width >= writeBufBytes {
+		if err := a.Flush(); err != nil {
+			return 0, err
+		}
+		if err := a.file.writeAt(rec, region.fileOff+at); err != nil {
+			return 0, err
+		}
+	} else {
+		if a.wbuf == nil {
+			a.wbuf = spillWritePool.Get(writeBufBytes)
+		}
+		if len(*a.wbuf) > 0 && (a.wbufRegion != index || len(*a.wbuf)+len(rec) > writeBufBytes) {
+			if err := a.Flush(); err != nil {
+				return 0, err
+			}
+		}
+		if len(*a.wbuf) == 0 {
+			a.wbufRegion = index
+			a.wbufOff = at
+		}
+		*a.wbuf = append(*a.wbuf, rec...)
 	}
 	a.len++
 	return a.len - 1, nil
@@ -456,6 +572,9 @@ func (a *Array) Append(rec []byte) (uint64, error) {
 func (a *Array) Get(i uint64) []byte {
 	if i >= a.len {
 		panic("spill: array index out of range")
+	}
+	if a.wbuf != nil && len(*a.wbuf) > 0 {
+		_ = a.Flush()
 	}
 	region, at := a.locate(i)
 	a.file.touch(max(a.width, pageBytes))
@@ -470,6 +589,9 @@ func (a *Array) Set(i uint64, rec []byte) error {
 	if uint64(len(rec)) != a.width {
 		return a.file.fail(fmt.Errorf("record of %d bytes, want %d", len(rec), a.width))
 	}
+	if err := a.Flush(); err != nil {
+		return err
+	}
 	region, at := a.locate(i)
 	return a.file.writeAt(rec, region.fileOff+at)
 }
@@ -477,6 +599,14 @@ func (a *Array) Set(i uint64, rec []byte) error {
 // Truncate drops every record at index n and above.
 func (a *Array) Truncate(n uint64) {
 	if n < a.len {
+		if a.wbuf != nil && len(*a.wbuf) > 0 {
+			firstBuffered := a.regions[a.wbufRegion].first + a.wbufOff/a.width
+			if n <= firstBuffered {
+				*a.wbuf = (*a.wbuf)[:0]
+			} else {
+				*a.wbuf = (*a.wbuf)[:(n-firstBuffered)*a.width]
+			}
+		}
 		a.len = n
 	}
 }

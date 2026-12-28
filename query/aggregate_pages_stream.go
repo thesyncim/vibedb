@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"container/heap"
 	"encoding/binary"
 	"errors"
@@ -134,19 +135,32 @@ func (r *groupPageStream) start(g *pageGroups) error {
 		return err
 	}
 	r.manager.phase = 1
+	spilledPhase1 := false
 
 	if err = r.manager.mergeGroups(runs, func(group fileGroup) error {
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], group.first)
-		key, err := g.arena.takeString(buf[:])
-		if err != nil {
-			return err
+		var key string
+		if spilledPhase1 {
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], group.first)
+			if key, err = g.arena.takeString(buf[:]); err != nil {
+				return err
+			}
 		}
 		if err = g.appendMerged(group, key, r.manager.columns); err != nil {
 			return err
 		}
 		g.bytes = saturatedBytes(g.bytes, group.bytes)
 		if g.bytes >= r.target || len(r.manager.columns) != 0 && r.manager.budget.used.Load() >= r.manager.budget.limit/2 {
+			if !spilledPhase1 {
+				spilledPhase1 = true
+				var buf [8]byte
+				for i := range g.groups {
+					binary.BigEndian.PutUint64(buf[:], g.groups[i].first)
+					if g.groups[i].key, err = g.arena.takeString(buf[:]); err != nil {
+						return err
+					}
+				}
+			}
 			return r.flush(g, nil)
 		}
 		return nil
@@ -157,6 +171,17 @@ func (r *groupPageStream) start(g *pageGroups) error {
 		if err = r.manager.remove(old); err != nil {
 			return err
 		}
+	}
+	if !spilledPhase1 {
+		g.slab.reset()
+		if r.order != nil {
+			slices.SortFunc(g.groups, r.order.compareFileGroups)
+		} else {
+			slices.SortFunc(g.groups, func(a, b fileGroup) int {
+				return cmp.Compare(a.first, b.first)
+			})
+		}
+		return nil
 	}
 	if err = r.flush(g, nil); err != nil {
 		return err

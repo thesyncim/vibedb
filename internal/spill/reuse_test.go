@@ -39,6 +39,9 @@ func TestReuseAfterClose(t *testing.T) {
 		if i == 0 {
 			writeHook = func(*fileHandle, []byte, int64) (int, error) { return 0, nil }
 			_, err := l.Append([]byte("x"))
+			if err == nil {
+				err = l.Flush()
+			}
 			writeHook = nil
 			if !errors.Is(err, io.ErrShortWrite) || f.Err() == nil {
 				t.Fatal(err)
