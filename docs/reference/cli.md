@@ -455,7 +455,7 @@ Runtime flags remain in effect across `SIGHUP` manifest reloads.
 | `-metrics-http-listen` | `""` | Loopback HTTP observability listener (`/healthz`, `/readyz`, `/metrics`) |
 | `-frontend-drain-grace-period` | `0` | Force-close lingering sessions after grace window (`0` waits indefinitely) |
 | `-max-memory-bytes` | unset | Defaults to 90% of a finite cgroup limit. Zero disables the watermark and [node memory plan](limits.md#process-memory-and-file-descriptors). |
-| `-disk-min-free-bytes` / `-disk-watermark-path` | `268435456` / manifest data and WAL roots | Refuse new work below this many free bytes on the sampled filesystem. Soft pressure starts at twice the floor. Zero disables the byte floor. `-min-free-disk-bytes` is a legacy alias. |
+| `-disk-min-free-bytes` / `-disk-watermark-path` | `268435456` / manifest data and WAL roots | Refuse new work below this many free bytes on the sampled filesystem. Soft pressure starts at twice the floor. Zero disables the byte floor. `-min-free-disk-bytes` is an alias. |
 | `-disk-soft-pressure-pct` / `-disk-hard-reserve-pct` | `85` / `92` | Filesystem use, in percent, that starts soft pressure and the hard reserve. Zero disables that check. |
 | `-distributed-txn-idle-timeout` | `5m` | Abort an interactive distributed transaction that has no statement, call or commit in flight for this long. Each one restarts the window when it ends; there is no total-lifetime limit. No background task enforces it: the first operation that meets the expired transaction aborts it. Zero disables. |
 | `-pg-statement-timeout` / `-pg-idle-in-transaction-timeout` | `0` / `0` | Defaults for new PostgreSQL sessions. Zero disables. |

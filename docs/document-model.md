@@ -38,6 +38,13 @@ Writes outside these bounds fail without modifying the table:
 | --- | --- |
 | Empty key, or a 257-byte key with the default bound | `vibedb: table key exceeds configured bound` |
 | Empty table name, or a 121-byte name | `vibedb: invalid durable table name` |
+| Value larger than `MaxDocumentBytes` | `vibedb: table document exceeds configured bound` |
+| Value that violates the table's schema | `vibedb: table schema violation` |
+
+Match these errors with `errors.Is` against `durable.ErrKeyTooLarge`,
+`durable.ErrTableName`, `durable.ErrDocumentTooLarge`, and
+`store.ErrSchemaViolation`, because the returned text can carry added
+context.
 
 At the store layer, a valid first write or index creation can
 materialize a table lazily. `Put` replaces an entire value atomically,

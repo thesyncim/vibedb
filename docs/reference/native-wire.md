@@ -84,7 +84,7 @@ bytes after the mandatory session-state byte in a response.
 
 | Code | Operation | Request body | Success after state |
 | ---: | --- | --- | --- |
-| 1 | Hello | Empty | Feature byte, absent on older servers |
+| 1 | Hello | Empty | Feature byte. Bit 0 advertises result previews, which a client must opt into on each request. |
 | 2 | Prepare | Raw SQL | Raw JSON descriptor |
 | 3 | Release | u32 statement ID | Empty |
 | 4 | Query | Execution | Rows and optional portal list |

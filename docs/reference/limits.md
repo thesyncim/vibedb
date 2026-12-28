@@ -167,7 +167,7 @@ sessions do not use a node memory plan.
   to `0` (disabled).
 - On `serve-node` and `serve-rf3`, the disk guard is enabled by default:
   starting at 85% used (`-disk-soft-pressure-pct`) it rejects bulk and
-  backup writes, and below 256 MiB free (`-disk-min-free-bytes`, legacy
+  backup writes, and below 256 MiB free (`-disk-min-free-bytes`, or its
   alias `-min-free-disk-bytes`) or starting at 92% used
   (`-disk-hard-reserve-pct`) it also rejects user writes. At the hard
   reserve, DDL that adds or rewrites data—`CREATE TABLE`, `CREATE INDEX`,

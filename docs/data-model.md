@@ -76,7 +76,8 @@ maintenance work when indexed values change.
 | Text matching and ranking | Use a [`tin` index](api/search.md#search-from-sql) on a string path, matching with `==>` and ranking with `SCORE()`. |
 | Nearest neighbors | Store a fixed dimension in a [`VECTOR` column](api/vectors.md) and query with an exact scan or a file-backed HNSW index. |
 | Graph traversal | Define a [property graph](design/property-graphs.md) over vertex and edge tables, or use a [sealed snapshot](api/sql-graph.md#query-a-sealed-graph) for a fixed generation. |
-| Time-range scans | [Partition by range](../sql/driver/partition_test.go) on the time key so predicates on that key can prune unrelated partitions. |
+| Time-range scans | [Partition by range](reference/sql.md#range-partitioned-tables) on the time key so predicates on that key can prune unrelated partitions. Check [where partitions work](reference/sql.md#where-partitions-work) before loading data. |
+| Analytical scans | Store the table with [`USING columnar`](reference/sql.md#columnar-tables) when queries read a few columns of many rows. |
 
 An [exact index](reference/sql.md#choose-an-index) covers one to eight
 scalar paths, indexing JSON nulls while skipping missing fields,

@@ -19,6 +19,7 @@ changing builds.
 | Operation | Reference |
 | --- | --- |
 | Define a table | [Column types](sql.md#column-types) · [Constraints](sql.md#constraints-and-generated-values) · [Index selection](sql.md#choose-an-index) |
+| Partition a table or store it by column | [Range partitions](sql.md#range-partitioned-tables) · [Columnar tables](sql.md#columnar-tables) |
 | Read modified values with `RETURNING` | [Update a row](sql.md#update-delete-and-merge) · [Return changed rows](sql.md#return-changed-rows) |
 | Check statement restrictions | [Procedure limits](procedures.md#check-the-limits-first) · [Trigger limits](triggers.md#check-the-limits-first) |
 | Stream large results | [RF3 streaming](sql.md#distributed-result-streaming) · [PostgreSQL bounds](limits.md#query-sql-and-pgwire) · [Native frame size](native-wire.md#frame-layout) |

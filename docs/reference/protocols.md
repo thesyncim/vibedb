@@ -138,8 +138,9 @@ them: optional marker `0xdc` carries keys and old documents, while marker
 
 ### Live graph probes
 
-Upgrade shard readers before transmitting RF3 SQL extensions. Field
-ordinals are one-based, with `0` omitting the field:
+RF3 SQL extensions carry optional markers, so the gateway and every shard
+must run matching builds. Field ordinals are one-based, with `0` omitting
+the field:
 
 | Marker | Fields in wire order |
 | --- | --- |
