@@ -609,7 +609,7 @@ func TestCoordinatorQuerySourceIndexBudgetAndParity(t *testing.T) {
 			if !ok {
 				t.Fatalf("bad idx %q", row[1].Bytes)
 			}
-			if _, err := cols[idx].Put(fmt.Sprintf("%d", ord), row[0].Bytes); err != nil {
+			if _, err := cols[idx].Put(fmt.Appendf(nil, "%d", ord), row[0].Bytes); err != nil {
 				t.Fatal(err)
 			}
 		}

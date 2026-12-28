@@ -16,12 +16,12 @@ func lateralPathComparisonHeap(t testing.TB) *store.Database {
 	db := new(store.Database)
 	outer := lateralCorrelationSlotsHeapTable(t, db, "lateral_path_outer")
 	inner := lateralCorrelationSlotsHeapTable(t, db, "lateral_path_inner")
-	if _, err := outer.Put("outer", []byte(
+	if _, err := outer.Put([]byte("outer"), []byte(
 		`{"id":"outer","n":1,"s":"1","nullv":null,"obj":{"x":1}}`,
 	)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := inner.Put("inner", []byte(
+	if _, err := inner.Put([]byte("inner"), []byte(
 		`{"id":"inner","owner":"outer","n":1,"s":"1","obj":{"x":1}}`,
 	)); err != nil {
 		t.Fatal(err)
@@ -206,10 +206,10 @@ func TestSQLLateralPathComparisonCannotBePrunedByExactIndex(t *testing.T) {
 	db := new(store.Database)
 	outer := lateralCorrelationSlotsHeapTable(t, db, "lateral_index_outer")
 	inner := lateralCorrelationSlotsHeapTable(t, db, "lateral_index_inner")
-	if _, err := outer.Put("outer", []byte(`{"id":"outer","k":1}`)); err != nil {
+	if _, err := outer.Put([]byte("outer"), []byte(`{"id":"outer","k":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := inner.Put("inner", []byte(`{"id":"inner","k":"1"}`)); err != nil {
+	if _, err := inner.Put([]byte("inner"), []byte(`{"id":"inner","k":"1"}`)); err != nil {
 		t.Fatal(err)
 	}
 	definition := store.IndexDefinition{Name: "by_k", Paths: []string{"/k"}}

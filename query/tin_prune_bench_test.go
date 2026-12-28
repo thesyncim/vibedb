@@ -26,7 +26,7 @@ func BenchmarkSQLMatchPrunedHeapScan(b *testing.B) {
 		if i%64 == 0 {
 			body = "luxury vintage watches " + body
 		}
-		if _, err := coll.Put(fmt.Sprintf("d%04d", i), []byte(`{"body":`+strconv.Quote(body)+`}`)); err != nil {
+		if _, err := coll.Put(fmt.Appendf(nil, "d%04d", i), []byte(`{"body":`+strconv.Quote(body)+`}`)); err != nil {
 			b.Fatal(err)
 		}
 	}

@@ -253,7 +253,7 @@ func TestHeapNonPrimarySemiJoinIsBoundedBeforeMembershipGrowth(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := outer.Put(
-		"outer-0",
+		[]byte("outer-0"),
 		[]byte(`{"id":"outer-0","join":"row-000000"}`),
 	); err != nil {
 		t.Fatal(err)
@@ -265,7 +265,7 @@ func TestHeapNonPrimarySemiJoinIsBoundedBeforeMembershipGrowth(t *testing.T) {
 			i,
 			i,
 		)
-		if _, err := inner.Put(fmt.Sprintf("inner-%06d", i), document); err != nil {
+		if _, err := inner.Put(fmt.Appendf(nil, "inner-%06d", i), document); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -310,7 +310,7 @@ func TestHeapSemiJoinMembershipPayloadIsAdmittedBeforeAppend(t *testing.T) {
 	}
 	first := "000000-" + strings.Repeat("x", 512)
 	if _, err := outer.Put(
-		"outer-0",
+		[]byte("outer-0"),
 		fmt.Appendf(nil, `{"id":"outer-0","join":%q}`, first),
 	); err != nil {
 		t.Fatal(err)
@@ -323,7 +323,7 @@ func TestHeapSemiJoinMembershipPayloadIsAdmittedBeforeAppend(t *testing.T) {
 			i,
 			value,
 		)
-		if _, err := inner.Put(fmt.Sprintf("inner-%06d", i), document); err != nil {
+		if _, err := inner.Put(fmt.Appendf(nil, "inner-%06d", i), document); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -469,14 +469,14 @@ func TestHeapPrimaryJoinFallsBackWhenMembershipExceedsBudget(t *testing.T) {
 	}
 	first := "000000-" + strings.Repeat("k", 512)
 	if _, err := outer.Put(
-		"outer-0",
+		[]byte("outer-0"),
 		fmt.Appendf(nil, `{"id":"outer-0","ref":%q}`, first),
 	); err != nil {
 		t.Fatal(err)
 	}
 	for i := range 64 {
 		key := fmt.Sprintf("%06d-%s", i, strings.Repeat("k", 512))
-		if _, err := inner.Put(key, []byte(`{"active":true}`)); err != nil {
+		if _, err := inner.Put([]byte(key), []byte(`{"active":true}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -608,15 +608,15 @@ func TestReusedExecClearsUnusedJoinBorrowedViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := outer.Put(
-		"outer-0",
+		[]byte("outer-0"),
 		[]byte(`{"id":"outer-0","a":"x","b":"y"}`),
 	); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.Put("first-0", []byte(`{"v":"x"}`)); err != nil {
+	if _, err := first.Put([]byte("first-0"), []byte(`{"v":"x"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.Put("second-0", []byte(`{"v":"y"}`)); err != nil {
+	if _, err := second.Put([]byte("second-0"), []byte(`{"v":"y"}`)); err != nil {
 		t.Fatal(err)
 	}
 	catalog := database.Snapshot()
@@ -702,13 +702,13 @@ func TestReusedExecClearsParkedWorkerJoinProbes(t *testing.T) {
 			i,
 			i%2,
 		)
-		if _, err := outer.Put(fmt.Sprintf("outer-%d", i), document); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "outer-%d", i), document); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := range 2 {
 		if _, err := inner.Put(
-			fmt.Sprintf("inner-%d", i),
+			fmt.Appendf(nil, "inner-%d", i),
 			[]byte(`{"keep":"yes"}`),
 		); err != nil {
 			t.Fatal(err)
@@ -822,7 +822,7 @@ func TestHeapSelectiveIndexChargesCandidateRowsNotUniverse(t *testing.T) {
 	}
 	for i := range 512 {
 		document := fmt.Appendf(nil, `{"id":"row-%06d","payload":%d}`, i, i)
-		if _, err := collection.Put(fmt.Sprintf("key-%06d", i), document); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "key-%06d", i), document); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -877,7 +877,7 @@ func TestHeapSelectiveInnerJoinFilterChargesSurvivors(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := outer.Put(
-		"outer-0",
+		[]byte("outer-0"),
 		[]byte(`{"id":"outer-0","join":"row-000000"}`),
 	); err != nil {
 		t.Fatal(err)
@@ -890,7 +890,7 @@ func TestHeapSelectiveInnerJoinFilterChargesSurvivors(t *testing.T) {
 			i,
 			i == 0,
 		)
-		if _, err := inner.Put(fmt.Sprintf("inner-%06d", i), document); err != nil {
+		if _, err := inner.Put(fmt.Appendf(nil, "inner-%06d", i), document); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -944,7 +944,7 @@ func heapWorkBudgetCorpus(t *testing.T, rows int) (*store.Segment, store.Snapsho
 		if _, err := segment.Append(document); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := collection.Put(fmt.Sprintf("key-%06d", i), document); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "key-%06d", i), document); err != nil {
 			t.Fatal(err)
 		}
 	}

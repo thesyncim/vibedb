@@ -49,7 +49,7 @@ func TestRecursiveSQLBridgePrecedingCTEsShareOwnerFrameAndSnapshot(t *testing.T)
 	edges := [][2]int{{0, 1}, {0, 2}, {1, 3}, {2, 3}, {3, 4}, {4, 5}}
 	liveEdges, snapshot := recursiveStatementDatabase(t, edges)
 	if _, err := liveEdges.Put(
-		"late", []byte(`{"src":5,"dst":7,"enabled":true}`),
+		[]byte("late"), []byte(`{"src":5,"dst":7,"enabled":true}`),
 	); err != nil {
 		t.Fatal(err)
 	}

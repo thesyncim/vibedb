@@ -18,7 +18,7 @@ func sqlUsingDatabase(t *testing.T) *store.Database {
 			t.Fatalf("CreateTable(%s): %v", name, err)
 		}
 		for i, doc := range docs {
-			if _, err := collection.Put(fmt.Sprintf("%s-%d", name, i), []byte(doc)); err != nil {
+			if _, err := collection.Put(fmt.Appendf(nil, "%s-%d", name, i), []byte(doc)); err != nil {
 				t.Fatalf("Put(%s, %d): %v", name, i, err)
 			}
 		}

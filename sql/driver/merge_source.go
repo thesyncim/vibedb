@@ -264,10 +264,10 @@ func (s *MergeSource) assign(cl *sqlast.MergeWhenClause, cp *mergeClausePlan, ol
 				return nil, err
 			}
 		}
-		if _, err := s.target.Put("0", old); err != nil {
+		if _, err := s.target.Put([]byte("0"), old); err != nil {
 			return nil, err
 		}
-		if _, err := s.source.Put("0", source); err != nil {
+		if _, err := s.source.Put([]byte("0"), source); err != nil {
 			return nil, err
 		}
 		cursor, err := s.project(cl, cp, query.FromDatabase(s.pair.Snapshot(), s.Plan.targetAlias))

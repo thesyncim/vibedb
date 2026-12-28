@@ -40,7 +40,7 @@ func lane30fBuildRangeTable(tb testing.TB, n int, skipIndexes []string) *Table {
 	tb.Cleanup(func() { _ = f.Close() })
 	src := &store.Table{}
 	for i := range n {
-		k := fmt.Sprintf("r%06d", i)
+		k := fmt.Appendf(nil, "r%06d", i)
 		doc := fmt.Appendf(nil, `{"id":%d,"group":%d,"score":%d,"msg":"item_%06d","version":0}`, i, i%20, (i*17)%10000, i)
 		if _, err := src.Put(k, doc); err != nil {
 			tb.Fatal(err)
@@ -144,7 +144,7 @@ func lane30fBuildIndexedTable(tb testing.TB, n int) *Table {
 	tb.Cleanup(func() { _ = f.Close() })
 	src := &store.Table{}
 	for i := range n {
-		k := fmt.Sprintf("r%06d", i)
+		k := fmt.Appendf(nil, "r%06d", i)
 		doc := fmt.Appendf(nil, `{"id":%d,"group":%d,"score":%d,"msg":"item_%06d","version":0}`, i, i%20, (i*17)%10000, i)
 		if _, err := src.Put(k, doc); err != nil {
 			tb.Fatal(err)

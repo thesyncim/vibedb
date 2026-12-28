@@ -53,7 +53,7 @@ func sqlJoinDatabase(t *testing.T) (*store.Database, []any, []any) {
 		}
 		out := make([]any, 0, len(docs))
 		for i, doc := range docs {
-			if _, err := collection.Put(fmt.Sprintf("%s%d", name, i), []byte(doc)); err != nil {
+			if _, err := collection.Put(fmt.Appendf(nil, "%s%d", name, i), []byte(doc)); err != nil {
 				t.Fatalf("Put: %v", err)
 			}
 			dec := json.NewDecoder(strings.NewReader(doc))
@@ -367,14 +367,14 @@ func TestSQLJoinAliasDoesNotShadowADrivingField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := driving.Put("d0", []byte(`{"k":"x","o":{"b":"driving"}}`)); err != nil {
+	if _, err := driving.Put([]byte("d0"), []byte(`{"k":"x","o":{"b":"driving"}}`)); err != nil {
 		t.Fatal(err)
 	}
 	joined, err := db.CreateTable("j", store.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := joined.Put("j0", []byte(`{"fk":"x","b":"joined"}`)); err != nil {
+	if _, err := joined.Put([]byte("j0"), []byte(`{"fk":"x","b":"joined"}`)); err != nil {
 		t.Fatal(err)
 	}
 	stmt, err := PrepareStatement(

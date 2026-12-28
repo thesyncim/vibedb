@@ -25,10 +25,10 @@ func TestUpdateTablesPublishesAllOrNothing(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := ob.Put("o1", []byte(`{"customer":"c1"}`)); err != nil {
+		if err := ob.Put([]byte("o1"), []byte(`{"customer":"c1"}`)); err != nil {
 			return err
 		}
-		return cb.Put("c1", []byte(`{"tier":"pro"}`))
+		return cb.Put([]byte("c1"), []byte(`{"tier":"pro"}`))
 	})
 	if err != nil {
 		t.Fatalf("UpdateTables: %v", err)
@@ -37,10 +37,10 @@ func TestUpdateTablesPublishesAllOrNothing(t *testing.T) {
 	snapshot := db.Snapshot()
 	ordersView, _ := snapshot.Table("orders")
 	customersView, _ := snapshot.Table("customers")
-	if raw, ok := ordersView.GetRaw("o1"); !ok || string(raw.Bytes()) != `{"customer":"c1"}` {
+	if raw, ok := ordersView.GetRaw([]byte("o1")); !ok || string(raw.Bytes()) != `{"customer":"c1"}` {
 		t.Fatalf("orders o1=%q,%v", raw.Bytes(), ok)
 	}
-	if raw, ok := customersView.GetRaw("c1"); !ok || string(raw.Bytes()) != `{"tier":"pro"}` {
+	if raw, ok := customersView.GetRaw([]byte("c1")); !ok || string(raw.Bytes()) != `{"tier":"pro"}` {
 		t.Fatalf("customers c1=%q,%v", raw.Bytes(), ok)
 	}
 }
@@ -54,8 +54,8 @@ func TestUpdateTablesRejectsFnErrorWithoutPublish(t *testing.T) {
 	err := UpdateTables([]*Table{orders, customers}, func(b *DatabaseBatch) error {
 		ob, _ := b.Table("orders")
 		cb, _ := b.Table("customers")
-		_ = ob.Put("o1", []byte(`{"n":1}`))
-		_ = cb.Put("c1", []byte(`{"n":1}`))
+		_ = ob.Put([]byte("o1"), []byte(`{"n":1}`))
+		_ = cb.Put([]byte("c1"), []byte(`{"n":1}`))
 		return sentinel
 	})
 	if !errors.Is(err, sentinel) {
@@ -70,7 +70,7 @@ func TestUpdateTablesRejectsMalformedJSONWithoutPublish(t *testing.T) {
 	var db Database
 	orders := mustTable(t, &db, "orders")
 	customers := mustTable(t, &db, "customers")
-	if _, err := orders.Put("keep", []byte(`{"ok":true}`)); err != nil {
+	if _, err := orders.Put([]byte("keep"), []byte(`{"ok":true}`)); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	before := orders.Generation()
@@ -78,10 +78,10 @@ func TestUpdateTablesRejectsMalformedJSONWithoutPublish(t *testing.T) {
 	err := UpdateTables([]*Table{orders, customers}, func(b *DatabaseBatch) error {
 		ob, _ := b.Table("orders")
 		cb, _ := b.Table("customers")
-		if err := ob.Put("o1", []byte(`{"n":1}`)); err != nil {
+		if err := ob.Put([]byte("o1"), []byte(`{"n":1}`)); err != nil {
 			return err
 		}
-		return cb.Put("bad", []byte(`{`))
+		return cb.Put([]byte("bad"), []byte(`{`))
 	})
 	if err == nil {
 		t.Fatal("expected malformed JSON error")
@@ -105,7 +105,7 @@ func TestUpdateTablesAdmissionBounds(t *testing.T) {
 			return err
 		}
 		for i := 0; i < defaultHeapMaxBatchDocuments+1; i++ {
-			if err := wb.Put(fmt.Sprintf("k%d", i), []byte(`{"n":1}`)); err != nil {
+			if err := wb.Put(fmt.Appendf(nil, "k%d", i), []byte(`{"n":1}`)); err != nil {
 				if !errors.Is(err, ErrBatchTooLarge) {
 					t.Fatalf("Put=%v want ErrBatchTooLarge", err)
 				}
@@ -157,7 +157,7 @@ func TestUpdateTablesLoneTargetCallerMutation(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		return wb.Put("k", []byte(`{"n":1}`))
+		return wb.Put([]byte("k"), []byte(`{"n":1}`))
 	})
 	if err != nil {
 		t.Fatalf("UpdateTables: %v", err)
@@ -177,11 +177,11 @@ func TestUpdateTablesBatchClosedAfterReturn(t *testing.T) {
 			return err
 		}
 		escaped = wb
-		return wb.Put("k", []byte(`{"n":1}`))
+		return wb.Put([]byte("k"), []byte(`{"n":1}`))
 	}); err != nil {
 		t.Fatalf("UpdateTables: %v", err)
 	}
-	if err := escaped.Put("k2", []byte(`{"n":2}`)); !errors.Is(err, ErrBatchClosed) {
+	if err := escaped.Put([]byte("k2"), []byte(`{"n":2}`)); !errors.Is(err, ErrBatchClosed) {
 		t.Fatalf("escaped Put=%v want ErrBatchClosed", err)
 	}
 }
@@ -199,10 +199,10 @@ func TestDatabaseUpdateConvenience(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if err := ob.Put("o1", []byte(`{"n":1}`)); err != nil {
+		if err := ob.Put([]byte("o1"), []byte(`{"n":1}`)); err != nil {
 			return err
 		}
-		return cb.Put("c1", []byte(`{"n":1}`))
+		return cb.Put([]byte("c1"), []byte(`{"n":1}`))
 	}); err != nil {
 		t.Fatalf("Database.Update: %v", err)
 	}
@@ -264,7 +264,7 @@ func TestUpdateTablesSnapshotCutAllOrNothing(t *testing.T) {
 		go func(w int) {
 			defer writersWG.Done()
 			for i := 0; i < commits; i++ {
-				key := fmt.Sprintf("w%d-%d", w, i)
+				key := fmt.Appendf(nil, "w%d-%d", w, i)
 				doc := fmt.Appendf(nil, `{"w":%d,"i":%d}`, w, i)
 				err := UpdateTables([]*Table{left, right}, func(b *DatabaseBatch) error {
 					lb, err := b.Table("left")
@@ -296,7 +296,7 @@ func TestUpdateTablesSnapshotCutAllOrNothing(t *testing.T) {
 				return
 			default:
 			}
-			if _, err := other.Put(fmt.Sprintf("p%d", i), []byte(`{"v":1}`)); err != nil {
+			if _, err := other.Put(fmt.Appendf(nil, "p%d", i), []byte(`{"v":1}`)); err != nil {
 				t.Errorf("Put: %v", err)
 				return
 			}
@@ -315,18 +315,18 @@ func TestUpdateTablesSnapshotCutAllOrNothing(t *testing.T) {
 			leftView, _ := snapshot.Table("left")
 			rightView, _ := snapshot.Table("right")
 			leftKeys := map[string]struct{}{}
-			leftView.Range(func(key string, _ vibejson.RawValue) bool {
-				leftKeys[key] = struct{}{}
+			leftView.Range(func(key []byte, _ vibejson.RawValue) bool {
+				leftKeys[string(key)] = struct{}{}
 				return true
 			})
 			torn := false
-			rightView.Range(func(key string, _ vibejson.RawValue) bool {
-				if _, ok := leftKeys[key]; !ok {
+			rightView.Range(func(key []byte, _ vibejson.RawValue) bool {
+				if _, ok := leftKeys[string(key)]; !ok {
 					t.Errorf("snapshot tear: right has %q, left does not", key)
 					torn = true
 					return false
 				}
-				delete(leftKeys, key)
+				delete(leftKeys, string(key))
 				return true
 			})
 			if torn || t.Failed() {
@@ -361,7 +361,7 @@ func TestUpdateTablesSingleTableReadersUnaffected(t *testing.T) {
 	var db Database
 	a := mustTable(t, &db, "a")
 	b := mustTable(t, &db, "b")
-	if _, err := a.Put("seed", []byte(`{"n":0}`)); err != nil {
+	if _, err := a.Put([]byte("seed"), []byte(`{"n":0}`)); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
 	snap, err := a.Snapshot()
@@ -378,15 +378,15 @@ func TestUpdateTablesSingleTableReadersUnaffected(t *testing.T) {
 				return
 			default:
 			}
-			if _, ok := a.GetRaw("seed"); !ok {
+			if _, ok := a.GetRaw([]byte("seed")); !ok {
 				t.Errorf("seed missing under concurrent multi-table writes")
 				return
 			}
-			if raw, ok := snap.GetRaw("seed"); !ok || string(raw.Bytes()) != `{"n":0}` {
+			if raw, ok := snap.GetRaw([]byte("seed")); !ok || string(raw.Bytes()) != `{"n":0}` {
 				t.Errorf("stable snapshot moved: %q,%v", raw.Bytes(), ok)
 				return
 			}
-			if _, err := a.Put("seed", []byte(`{"n":1}`)); err != nil {
+			if _, err := a.Put([]byte("seed"), []byte(`{"n":1}`)); err != nil {
 				t.Errorf("Put: %v", err)
 				return
 			}
@@ -394,7 +394,7 @@ func TestUpdateTablesSingleTableReadersUnaffected(t *testing.T) {
 	})
 
 	for i := 0; i < 100; i++ {
-		key := fmt.Sprintf("k%d", i)
+		key := fmt.Appendf(nil, "k%d", i)
 		if err := UpdateTables([]*Table{a, b}, func(batch *DatabaseBatch) error {
 			ab, _ := batch.Table("a")
 			bb, _ := batch.Table("b")
@@ -417,20 +417,20 @@ func TestMultiTableDeleteAndReplace(t *testing.T) {
 	if err := UpdateTables([]*Table{a, b}, func(batch *DatabaseBatch) error {
 		ab, _ := batch.Table("a")
 		bb, _ := batch.Table("b")
-		if err := ab.Put("k", []byte(`{"n":1}`)); err != nil {
+		if err := ab.Put([]byte("k"), []byte(`{"n":1}`)); err != nil {
 			return err
 		}
-		return bb.Put("k", []byte(`{"n":1}`))
+		return bb.Put([]byte("k"), []byte(`{"n":1}`))
 	}); err != nil {
 		t.Fatalf("seed txn: %v", err)
 	}
 	if err := UpdateTables([]*Table{a, b}, func(batch *DatabaseBatch) error {
 		ab, _ := batch.Table("a")
 		bb, _ := batch.Table("b")
-		if err := ab.Put("k", []byte(`{"n":2}`)); err != nil {
+		if err := ab.Put([]byte("k"), []byte(`{"n":2}`)); err != nil {
 			return err
 		}
-		return bb.Delete("k")
+		return bb.Delete([]byte("k"))
 	}); err != nil {
 		t.Fatalf("mutate txn: %v", err)
 	}
@@ -448,7 +448,7 @@ func mustSnapshotRaw(t *testing.T, c *Table, key string) ([]byte, bool) {
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	raw, ok := snap.GetRaw(key)
+	raw, ok := snap.GetRaw([]byte(key))
 	if !ok {
 		return nil, false
 	}
@@ -493,7 +493,7 @@ func TestUpdateTablesCoalescedMixedOpsAndRollback(t *testing.T) {
 			}
 			// Seed 6 rows across 2 chunks (chunk 0 full [k0..k3], chunk 1 partial [k4..k5]).
 			for i := range 6 {
-				if _, err := c1.Put(fmt.Sprintf("k%d", i), fmt.Appendf(nil, `{"tag":"t%d","v":%d}`, i%2, i)); err != nil {
+				if _, err := c1.Put(fmt.Appendf(nil, "k%d", i), fmt.Appendf(nil, `{"tag":"t%d","v":%d}`, i%2, i)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -511,19 +511,19 @@ func TestUpdateTablesCoalescedMixedOpsAndRollback(t *testing.T) {
 					return err
 				}
 				for _, k := range []string{"k0", "k1", "k4", "k5", "absent"} {
-					if err := ib.Delete(k); err != nil {
+					if err := ib.Delete([]byte(k)); err != nil {
 						return err
 					}
 				}
-				if err := ib.Put("k2", []byte(`{"tag":"updated","v":20}`)); err != nil {
+				if err := ib.Put([]byte("k2"), []byte(`{"tag":"updated","v":20}`)); err != nil {
 					return err
 				}
 				for i := range 5 {
-					if err := ib.Put(fmt.Sprintf("n%d", i), fmt.Appendf(nil, `{"tag":"new","v":%d}`, 100+i)); err != nil {
+					if err := ib.Put(fmt.Appendf(nil, "n%d", i), fmt.Appendf(nil, `{"tag":"new","v":%d}`, 100+i)); err != nil {
 						return err
 					}
 				}
-				return ab.Put("step", []byte(`{"ok":true}`))
+				return ab.Put([]byte("step"), []byte(`{"ok":true}`))
 			}); err != nil {
 				t.Fatalf("coalesced txn: %v", err)
 			}
@@ -533,7 +533,7 @@ func TestUpdateTablesCoalescedMixedOpsAndRollback(t *testing.T) {
 				t.Fatalf("c1.Len() = %d, want 7", c1.Len())
 			}
 			for _, gone := range []string{"k0", "k1", "k4", "k5"} {
-				if _, ok := c1.GetRaw(gone); ok {
+				if _, ok := c1.GetRaw([]byte(gone)); ok {
 					t.Fatalf("deleted key %q still present", gone)
 				}
 			}
@@ -559,10 +559,10 @@ func TestUpdateTablesCoalescedMixedOpsAndRollback(t *testing.T) {
 			err = UpdateTables([]*Table{c1, c2}, func(b *DatabaseBatch) error {
 				ib, _ := b.Table("items")
 				ab, _ := b.Table("audit")
-				_ = ib.Delete("k2")
-				_ = ib.Put("k3", []byte(`{"tag":"rollback","v":99}`))
-				_ = ib.Put("bad", []byte(`{"tag":"oops","v":"not-an-int"}`))
-				return ab.Put("step", []byte(`{"ok":false}`))
+				_ = ib.Delete([]byte("k2"))
+				_ = ib.Put([]byte("k3"), []byte(`{"tag":"rollback","v":99}`))
+				_ = ib.Put([]byte("bad"), []byte(`{"tag":"oops","v":"not-an-int"}`))
+				return ab.Put([]byte("step"), []byte(`{"ok":false}`))
 			})
 			if err == nil {
 				t.Fatal("expected schema violation error")
@@ -596,7 +596,7 @@ func TestUpdateTablesCoalescedMixedOpsAndRollback(t *testing.T) {
 					if err != nil {
 						return err
 					}
-					if err := wb.Put("k", []byte(`{"v":1}`)); err != nil {
+					if err := wb.Put([]byte("k"), []byte(`{"v":1}`)); err != nil {
 						return err
 					}
 				}

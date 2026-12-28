@@ -494,7 +494,7 @@ func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
 		return false
 	}
 	pr.probes++
-	raw, ok := b.snapshot.GetRaw(cell.sval)
+	raw, ok := b.snapshot.GetRaw(byteview.Bytes(cell.sval))
 	if err := b.scan.cancel.err(); err != nil {
 		if pr.err == nil {
 			pr.err = err

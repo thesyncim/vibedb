@@ -103,7 +103,7 @@ func TestSQLLateralCorrelationSlotsComparisonTruthTables(t *testing.T) {
 		`{"id":"null","k":null}`,
 		`{"id":"missing"}`,
 	} {
-		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := outer.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -115,7 +115,7 @@ func TestSQLLateralCorrelationSlotsComparisonTruthTables(t *testing.T) {
 		`{"id":"null","k":null}`,
 		`{"id":"missing"}`,
 	} {
-		if _, err := inner.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := inner.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -206,7 +206,7 @@ func TestSQLLateralCorrelationSlotsAuthoredPlaceholderRebinding(t *testing.T) {
 	db := &store.Database{}
 	outer := lateralCorrelationSlotsHeapTable(t, db, "slot_rebind_outer")
 	for i, doc := range []string{`{"id":"o1","k":1}`, `{"id":"o2","k":2}`} {
-		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := outer.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -216,7 +216,7 @@ func TestSQLLateralCorrelationSlotsAuthoredPlaceholderRebinding(t *testing.T) {
 		`{"id":"b","k":1,"score":20}`,
 		`{"id":"c","k":2,"score":15}`,
 	} {
-		if _, err := inner.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := inner.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -256,12 +256,12 @@ func TestSQLLateralCorrelationSlotsDuplicateTuplesExecutePerRow(t *testing.T) {
 	outer := lateralCorrelationSlotsHeapTable(t, db, "slot_dup_outer")
 	for i := 0; i < 17; i++ {
 		doc := fmt.Sprintf(`{"id":%d,"k":1}`, i)
-		if _, err := outer.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := outer.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	inner := lateralCorrelationSlotsHeapTable(t, db, "slot_dup_inner")
-	if _, err := inner.Put("match", []byte(`{"id":"match","k":1}`)); err != nil {
+	if _, err := inner.Put([]byte("match"), []byte(`{"id":"match","k":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	statement, err := PrepareStatement(`
@@ -555,10 +555,10 @@ func lateralCorrelationSlotsScaleHeap(
 	}
 	for i := 0; i < rows; i++ {
 		doc := []byte(fmt.Sprintf(`{"id":%d,"k":%d}`, i, i))
-		if _, err := outer.Put(fmt.Sprintf("o%d", i), doc); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%d", i), doc); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := inner.Put(fmt.Sprintf("i%d", i), doc); err != nil {
+		if _, err := inner.Put(fmt.Appendf(nil, "i%d", i), doc); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -719,12 +719,12 @@ func lateralCorrelationSlotsIndexSource(
 			}
 		}
 		for i, doc := range outerDocs {
-			if _, err := outer.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+			if _, err := outer.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 				t.Fatal(err)
 			}
 		}
 		for i, doc := range innerDocs {
-			if _, err := inner.Put(fmt.Sprintf("i%d", i), []byte(doc)); err != nil {
+			if _, err := inner.Put(fmt.Appendf(nil, "i%d", i), []byte(doc)); err != nil {
 				t.Fatal(err)
 			}
 		}

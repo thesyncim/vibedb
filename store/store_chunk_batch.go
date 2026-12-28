@@ -19,11 +19,11 @@ func buildStoreChunkMulti(
 		return nil, nil
 	}
 	if replace == 0 {
-		return buildStoreChunk(options, nil, postings, old, live, 0, "", nil, scratch)
+		return buildStoreChunk(options, nil, postings, old, live, 0, nil, nil, scratch)
 	}
 	if replace&(replace-1) == 0 {
 		entry := batch.entries[stage.slotEntry[bits.TrailingZeros64(replace)]]
-		return buildStoreChunk(options, schema, postings, old, live, replace, batch.keyView(entry), batch.value(entry), scratch)
+		return buildStoreChunk(options, schema, postings, old, live, replace, batch.keyBytes(entry), batch.value(entry), scratch)
 	}
 
 	totalSrcBytes := 0
@@ -53,7 +53,7 @@ func buildStoreChunkMulti(
 			}
 			chunk.Ord[slot] = uint8(ord)
 		}
-		chunk.populateKeys(old, replace, "", stage, batch)
+		chunk.populateKeys(old, replace, nil, stage, batch)
 		chunk.Docs.sealIngest()
 		return chunk, nil
 	}
@@ -155,7 +155,7 @@ func buildStoreChunkMulti(
 		chunk.Ord[slot] = uint8(ord)
 		chunk.Count++
 	}
-	chunk.populateKeys(old, replace, "", stage, batch)
+	chunk.populateKeys(old, replace, nil, stage, batch)
 	chunk.Docs.sealIngest()
 	return chunk, nil
 }

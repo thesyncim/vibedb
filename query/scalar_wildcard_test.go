@@ -18,7 +18,7 @@ func TestScalarRelationWildcardOrdinalsAndSortAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, document := range []string{`{"id":"a","n":3}`, `{"id":"b","n":null}`, `{"id":"c"}`} {
-		if _, err := collection.Put([]string{"a", "b", "c"}[i], []byte(document)); err != nil {
+		if _, err := collection.Put([]byte([]string{"a", "b", "c"}[i]), []byte(document)); err != nil {
 			t.Fatal(err)
 		}
 	}

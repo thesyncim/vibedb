@@ -893,7 +893,7 @@ func TestCoordinatorJoinOrderingAndFilterPropagation(t *testing.T) {
 			if !ok {
 				t.Fatalf("bad source idx %q", row[1].Bytes)
 			}
-			if _, err := cols[idx].Put(fmt.Sprintf("%d", ord), row[0].Bytes); err != nil {
+			if _, err := cols[idx].Put(fmt.Appendf(nil, "%d", ord), row[0].Bytes); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -1341,12 +1341,12 @@ func buildBenchNamedSnapshots(b *testing.B, tables []string, inputRows [][]shard
 	var keyBuf [24]byte
 	for ord, row := range inputRows {
 		idx, _ := sourceIndex(row[1], len(tables))
-		key := byteview.String(strconv.AppendInt(keyBuf[:0], int64(ord), 10))
+		keyBytes := strconv.AppendInt(keyBuf[:0], int64(ord), 10)
 		if bld := builders[idx]; bld != nil {
-			if err := bld.Append(key, row[0].Bytes); err != nil {
+			if err := bld.Append(byteview.String(keyBytes), row[0].Bytes); err != nil {
 				b.Fatal(err)
 			}
-		} else if _, err := collections[idx].Put(key, row[0].Bytes); err != nil {
+		} else if _, err := collections[idx].Put(keyBytes, row[0].Bytes); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -1628,13 +1628,13 @@ func evalCoordinatorRowsNoJoinOptBench(
 	var keyBuf [24]byte
 	for ord, row := range inputRows {
 		idx, _ := sourceIndex(row[1], len(tables))
-		key := byteview.String(strconv.AppendInt(keyBuf[:0], int64(ord), 10))
+		keyBytes := strconv.AppendInt(keyBuf[:0], int64(ord), 10)
 		if b := builders[idx]; b != nil {
-			if err := b.Append(key, row[0].Bytes); err != nil {
+			if err := b.Append(byteview.String(keyBytes), row[0].Bytes); err != nil {
 				return colwire.Rows{}, err
 			}
 		} else {
-			if _, err := collections[idx].Put(key, row[0].Bytes); err != nil {
+			if _, err := collections[idx].Put(keyBytes, row[0].Bytes); err != nil {
 				return colwire.Rows{}, err
 			}
 		}

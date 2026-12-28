@@ -35,7 +35,7 @@ func tinMatchDatabase(t testing.TB, indexed bool) *store.Database {
 		t.Fatal(err)
 	}
 	for _, doc := range tinMatchDocs {
-		if _, err := coll.Put(doc.key, []byte(doc.body)); err != nil {
+		if _, err := coll.Put([]byte(doc.key), []byte(doc.body)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -226,7 +226,7 @@ func TestSQLMatchPreparedReuseSeesNewSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatal("docs table missing")
 	}
-	if _, err := coll.Put("d009", []byte(`{"id":"d009","body":"luxury yachts"}`)); err != nil {
+	if _, err := coll.Put([]byte("d009"), []byte(`{"id":"d009","body":"luxury yachts"}`)); err != nil {
 		t.Fatal(err)
 	}
 	second := tinMatchStatementIDs(t, statement, FromDatabase(db.Snapshot(), "docs"), &exec)
@@ -288,7 +288,7 @@ func tinMatchNotesDatabase(t testing.TB) *store.Database {
 		{"n1", `{"id":"n1","doc":"d001","body":"luxury suite"}`},
 		{"n2", `{"id":"n2","doc":"d002","body":"plain room"}`},
 	} {
-		if _, err := notes.Put(doc.key, []byte(doc.body)); err != nil {
+		if _, err := notes.Put([]byte(doc.key), []byte(doc.body)); err != nil {
 			t.Fatal(err)
 		}
 	}

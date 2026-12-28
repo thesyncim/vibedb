@@ -113,7 +113,7 @@ func TestStorePackedIndexDeltaShadowsWholeChunk(t *testing.T) {
 	if !ok || baseIndex.base == nil || baseIndex.root != nil || baseIndex.dirty.root != nil {
 		t.Fatalf("backfill did not publish packed-only base: %+v", baseIndex)
 	}
-	if _, err := collection.Put("b", []byte(`{"v":2}`)); err != nil {
+	if _, err := collection.Put([]byte("b"), []byte(`{"v":2}`)); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := collection.Snapshot()
@@ -175,7 +175,7 @@ func TestStoreIndexMasksNextMatchesOrderedTraversal(t *testing.T) {
 func TestStoreOnlineBackfillFoldsPackedBase(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 2}}
 	for i := range 10 {
-		if _, err := collection.Put(string(rune('a'+i)), []byte(`{"nested":{"v":1}}`)); err != nil {
+		if _, err := collection.Put([]byte(string(rune('a'+i))), []byte(`{"nested":{"v":1}}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -195,7 +195,7 @@ func TestStoreOnlineBackfillFoldsPackedBase(t *testing.T) {
 	if keys, err := snap33.AppendIndexRawKeys(nil, "v", []byte(`1`)); err != nil || len(keys) != 10 {
 		t.Fatalf("packed online result = (%v,%v)", keys, err)
 	}
-	if _, err := collection.Put("a", []byte(`{"nested":{"v":2}}`)); err != nil {
+	if _, err := collection.Put([]byte("a"), []byte(`{"nested":{"v":2}}`)); err != nil {
 		t.Fatal(err)
 	}
 	snap32, _ := collection.Snapshot()

@@ -252,17 +252,17 @@ func TestCBOOptimizeJoinsFromVCS1LiveStatement(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 200 {
-		if _, err := big.Put(fmt.Sprintf("b%d", i), []byte(fmt.Sprintf(`{"id":%d,"mid_id":%d}`, i, i%20))); err != nil {
+		if _, err := big.Put(fmt.Appendf(nil, "b%d", i), []byte(fmt.Sprintf(`{"id":%d,"mid_id":%d}`, i, i%20))); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := range 20 {
-		if _, err := mid.Put(fmt.Sprintf("m%d", i), []byte(fmt.Sprintf(`{"id":%d,"tiny_id":%d}`, i, i%5))); err != nil {
+		if _, err := mid.Put(fmt.Appendf(nil, "m%d", i), []byte(fmt.Sprintf(`{"id":%d,"tiny_id":%d}`, i, i%5))); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := range 5 {
-		if _, err := tiny.Put(fmt.Sprintf("t%d", i), []byte(fmt.Sprintf(`{"id":%d,"tag":"k%d"}`, i, i))); err != nil {
+		if _, err := tiny.Put(fmt.Appendf(nil, "t%d", i), []byte(fmt.Sprintf(`{"id":%d,"tag":"k%d"}`, i, i))); err != nil {
 			t.Fatal(err)
 		}
 	}

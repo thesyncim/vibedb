@@ -31,7 +31,7 @@ func TestStoreExactCompoundIndexLifecycle(t *testing.T) {
 		{"c", `{"tenant":"other","status":"active","n":2}`},
 	} {
 		key, doc := row.key, row.doc
-		if _, err := collection.Put(key, []byte(doc)); err != nil {
+		if _, err := collection.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -63,10 +63,10 @@ func TestStoreExactCompoundIndexLifecycle(t *testing.T) {
 	}
 
 	before, _ := collection.Snapshot()
-	if _, err := collection.Put("a", []byte(`{"tenant":"acme","status":"idle","n":1}`)); err != nil {
+	if _, err := collection.Put([]byte("a"), []byte(`{"tenant":"acme","status":"idle","n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("d", []byte(`{"tenant":"acme","status":"active","n":3}`)); err != nil {
+	if _, err := collection.Put([]byte("d"), []byte(`{"tenant":"acme","status":"active","n":3}`)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -95,7 +95,7 @@ func TestStoreExactIndexPhysicalAliasDeduplication(t *testing.T) {
 		{"b", `{"tenant":"acme","status":"idle"}`},
 		{"c", `{"tenant":"other","status":"active"}`},
 	} {
-		if _, err := collection.Put(row.key, []byte(row.doc)); err != nil {
+		if _, err := collection.Put([]byte(row.key), []byte(row.doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -142,10 +142,10 @@ func TestStoreExactIndexPhysicalAliasDeduplication(t *testing.T) {
 	if _, err = collection.BackfillIndex("reverse", 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("a", []byte(`{"tenant":"acme","status":"idle"}`)); err != nil {
+	if _, err := collection.Put([]byte("a"), []byte(`{"tenant":"acme","status":"idle"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("d", []byte(`{"tenant":"acme","status":"active"}`)); err != nil {
+	if _, err := collection.Put([]byte("d"), []byte(`{"tenant":"acme","status":"active"}`)); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"primary", "alias"} {
@@ -239,7 +239,7 @@ func TestStoreExactIndexNestedFields(t *testing.T) {
 		`{"profile":{"geo":{}},"items":[]}`,
 	}
 	for i, doc := range docs {
-		if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(doc)); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -284,7 +284,7 @@ func TestStoreExactIndexMutationDifferential(t *testing.T) {
 			collection := &Table{Options: Options{ChunkDocuments: chunkDocuments, ShapeTapes: true}}
 			for i := range 97 {
 				doc := fmt.Sprintf(`{"tenant":"t%d","profile":{"bucket":%d},"seq":%d}`, i%7, i%11, i)
-				if _, err := collection.Put(fmt.Sprintf("k%03d", i), []byte(doc)); err != nil {
+				if _, err := collection.Put(fmt.Appendf(nil, "k%03d", i), []byte(doc)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -308,7 +308,7 @@ func TestStoreExactIndexMutationDifferential(t *testing.T) {
 				i := (step*37 + 13) % 131
 				key := fmt.Sprintf("k%03d", i)
 				doc := fmt.Sprintf(`{"tenant":"t%d","profile":{"bucket":%d},"seq":%d}`, (i+step)%7, (i*3+step)%11, step)
-				if _, err := collection.Put(key, []byte(doc)); err != nil {
+				if _, err := collection.Put([]byte(key), []byte(doc)); err != nil {
 					t.Fatal(err)
 				}
 				if step%17 == 0 {
@@ -333,7 +333,7 @@ func checkTableExactIndexDifferential(t testing.TB, snapshot Snapshot, name stri
 			want := make([]string, 0)
 			tenantNeedle := testScalarIndex(t, fmt.Sprintf(`"t%d"`, tenant)).Root().Raw()
 			bucketNeedle := testScalarIndex(t, fmt.Sprint(bucket)).Root().Raw()
-			snapshot.Range(func(key string, _ vibejson.RawValue) bool {
+			snapshot.Range(func(key []byte, _ vibejson.RawValue) bool {
 				doc, _ := snapshot.Get(key)
 				tenantNode, tenantOK, tenantErr := doc.PointerCompiled(tenantPath)
 				bucketNode, bucketOK, bucketErr := doc.PointerCompiled(bucketPath)
@@ -341,7 +341,7 @@ func checkTableExactIndexDifferential(t testing.TB, snapshot Snapshot, name stri
 					t.Fatalf("reference pointer: tenant=%v bucket=%v", tenantErr, bucketErr)
 				}
 				if tenantOK && bucketOK && storeIndexScalarEqual(tenantNode.Raw(), tenantNeedle) && storeIndexScalarEqual(bucketNode.Raw(), bucketNeedle) {
-					want = append(want, key)
+					want = append(want, string(key))
 				}
 				return true
 			})
@@ -367,7 +367,7 @@ func TestStoreExactIndexScalarSemantics(t *testing.T) {
 		`{}`,
 	}
 	for i, doc := range docs {
-		if _, err := collection.Put(string(rune('a'+i)), []byte(doc)); err != nil {
+		if _, err := collection.Put([]byte(string(rune('a'+i))), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -408,7 +408,7 @@ func TestStoreIndexCandidateMasksAreSoundSuperset(t *testing.T) {
 		`{"v":2e100000}`,
 		`{"v":3}`,
 	} {
-		if _, err := collection.Put(fmt.Sprintf("k%d", i), []byte(doc)); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -567,7 +567,7 @@ func TestStoreIndexMaskRadixFootprint(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 256 {
-		if _, err := collection.Put(strconv.Itoa(i), []byte(`{"v":`+strconv.Itoa(i%4)+`}`)); err != nil {
+		if _, err := collection.Put([]byte(strconv.Itoa(i)), []byte(`{"v":`+strconv.Itoa(i%4)+`}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -802,7 +802,7 @@ func TestStoreExactIndexSteadyLookupAllocs(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
 	for i := range 64 {
 		doc := []byte(`{"tenant":"acme","bucket":3}`)
-		if _, err := collection.Put(string(rune(i+1)), doc); err != nil {
+		if _, err := collection.Put([]byte(string(rune(i+1))), doc); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -851,7 +851,7 @@ func TestStoreExactIndexStats(t *testing.T) {
 	collection := &Table{Options: Options{ChunkDocuments: 2}}
 	for i := range 10 {
 		doc := fmt.Sprintf(`{"v":%d}`, i&1)
-		if _, err := collection.Put(fmt.Sprint(i), []byte(doc)); err != nil {
+		if _, err := collection.Put([]byte(fmt.Sprint(i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

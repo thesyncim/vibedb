@@ -49,7 +49,7 @@ func buildDecorrelateDB(t testing.TB, numOrders, linesPerOrder int) store.Databa
 		t.Fatal(err)
 	}
 	for o := 1; o <= numOrders; o++ {
-		if _, err := orders.Put(fmt.Sprintf("o%d", o), []byte(fmt.Sprintf(`{"id":%d,"tenant":%d,"budget":1000}`, o, o%3))); err != nil {
+		if _, err := orders.Put(fmt.Appendf(nil, "o%d", o), []byte(fmt.Sprintf(`{"id":%d,"tenant":%d,"budget":1000}`, o, o%3))); err != nil {
 			t.Fatal(err)
 		}
 		for l := 0; l < linesPerOrder; l++ {
@@ -62,7 +62,7 @@ func buildDecorrelateDB(t testing.TB, numOrders, linesPerOrder int) store.Databa
 			if l == 0 && o%7 == 0 {
 				amt = "null"
 			}
-			if _, err := lines.Put(fmt.Sprintf("l%d", idx), []byte(fmt.Sprintf(`{"id":%d,"order_id":%d,"tenant":%d,"status":%q,"amount":%s}`, idx, o, o%3, status, amt))); err != nil {
+			if _, err := lines.Put(fmt.Appendf(nil, "l%d", idx), []byte(fmt.Sprintf(`{"id":%d,"order_id":%d,"tenant":%d,"status":%q,"amount":%s}`, idx, o, o%3, status, amt))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -90,7 +90,7 @@ func TestDecorrelateScalarAggregateParityAndNulls(t *testing.T) {
 		"o3": `{"id":3,"tenant":20,"budget":25}`,
 		"o4": `{"id":null,"tenant":10,"budget":10}`,
 	} {
-		if _, err := orders.Put(k, []byte(doc)); err != nil {
+		if _, err := orders.Put([]byte(k), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -101,7 +101,7 @@ func TestDecorrelateScalarAggregateParityAndNulls(t *testing.T) {
 		"l4": `{"id":4,"order_id":2,"tenant":10,"status":"paid","amount":null}`,
 		"l5": `{"id":5,"order_id":null,"tenant":10,"status":"paid","amount":999}`,
 	} {
-		if _, err := lines.Put(k, []byte(doc)); err != nil {
+		if _, err := lines.Put([]byte(k), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -225,7 +225,7 @@ func TestDecorrelateExistsNotExistsInNotInNullLogic(t *testing.T) {
 			"o3": `{"id":"o3","cid":"c3","val":7}`,
 			"o4": `{"id":"o4","cid":null,"val":null}`,
 		} {
-			if _, err := ord.Put(k, []byte(doc)); err != nil {
+			if _, err := ord.Put([]byte(k), []byte(doc)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -234,7 +234,7 @@ func TestDecorrelateExistsNotExistsInNotInNullLogic(t *testing.T) {
 			"c2": `{"id":"c2","tier":"free","val":9}`,
 			"c3": `{"id":"c3","tier":"pro","val":null}`,
 		} {
-			if _, err := cust.Put(k, []byte(doc)); err != nil {
+			if _, err := cust.Put([]byte(k), []byte(doc)); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -31,7 +31,7 @@ func openHeap(t testing.TB, rows map[string]string) (func() Reader, Publisher, f
 		t.Fatal(err)
 	}
 	for k, v := range rows {
-		if _, err := table.Put(k, []byte(v)); err != nil {
+		if _, err := table.Put([]byte(k), []byte(v)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -397,14 +397,14 @@ func BenchmarkScanBaseline(b *testing.B) {
 	b.Run("heap", func(b *testing.B) {
 		table, _ := store.New(store.Options{})
 		for k, v := range rows {
-			_, _ = table.Put(k, []byte(v))
+			_, _ = table.Put([]byte(k), []byte(v))
 		}
 		snap, _ := table.Snapshot()
 		var n, bytes int
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			snap.Range(func(key string, value vibejson.RawValue) bool {
+			snap.Range(func(key []byte, value vibejson.RawValue) bool {
 				n++
 				bytes += len(key) + len(value.Src)
 				return true

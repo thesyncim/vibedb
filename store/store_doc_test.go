@@ -83,7 +83,7 @@ func TestStoreDocumentTemplateHashAndBuckets(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		layout := i % 160
 		key := fmt.Sprintf("k%d", i)
-		raw, ok := snap.GetRaw(key)
+		raw, ok := snap.GetRaw([]byte(key))
 		if !ok {
 			t.Fatalf("missing key %s", key)
 		}

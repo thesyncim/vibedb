@@ -1,11 +1,11 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"hash/maphash"
 	"math/bits"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -267,15 +267,22 @@ func (s *storeIDSet) remove(id uint32) {
 	}
 }
 
+// KeyBytes returns the document key stored at the given physical slot without
+// copying. The result borrows the chunk's owned key arena or underlying mapped
+// source and stays valid only while this chunk generation is reachable.
+func (c *Chunk) KeyBytes(slot int) []byte {
+	if c.keySpans != nil {
+		span := c.keySpans[slot]
+		return c.keyBytes[span.off : span.off+span.len]
+	}
+	return c.mappedKeys.keyBytesAt(c.mappedBase, c.Ord[slot])
+}
+
 // Key returns the document key stored at the given physical slot. The result
 // is borrowed: it aliases the chunk's owned key arena or the underlying mapped
 // source and stays valid only while this chunk generation is reachable.
 func (c *Chunk) Key(slot int) string {
-	if c.keySpans != nil {
-		span := c.keySpans[slot]
-		return byteview.String(c.keyBytes[span.off : span.off+span.len])
-	}
-	return c.mappedKeys.keyAt(c.mappedBase, c.Ord[slot])
+	return byteview.String(c.KeyBytes(slot))
 }
 
 func (c *Table) initLocked() (*State, error) {
@@ -308,17 +315,17 @@ func (c *Table) initLocked() (*State, error) {
 // snapshots that never see a partial edit, and deletes that leave no tombstone.
 // Loading a corpus through a loop of Put pays that factor on every row; use
 // [Builder], which does not rebuild at all.
-func (c *Table) Put(key string, src []byte) (created bool, err error) {
+func (c *Table) Put(key []byte, src []byte) (created bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state, err := c.initLocked()
 	if err != nil {
 		return false, err
 	}
-	hash := maphash.String(state.seed, key)
+	hash := maphash.Bytes(state.seed, key)
 	old, loc, found := state.lookupKeyChunk(hash, key)
 	if found {
-		key = old.Key(int(loc.Slot))
+		key = old.KeyBytes(int(loc.Slot))
 	} else {
 		if len(c.free.ids) == 0 && state.Chunks.Count == ^uint32(0) {
 			return false, ErrTooLarge
@@ -343,7 +350,7 @@ func (c *Table) Put(key string, src []byte) (created bool, err error) {
 	next.Generation++
 	if !found {
 		// Take directory ownership only after the document has passed validation.
-		next.keys = storekey.Insert(state.keys, hash, strings.Clone(key), loc)
+		next.keys = storekey.Insert(state.keys, hash, bytes.Clone(key), loc)
 		next.Count++
 		if old == nil {
 			next.ChunkCount++
@@ -374,21 +381,21 @@ func (c *Table) Put(key string, src []byte) (created bool, err error) {
 // Delete atomically removes key. It reports whether key was present. A miss is
 // a no-op and does not advance the generation. Existing snapshots retain the
 // removed row through their immutable chunk and key-directory roots.
-func (c *Table) Delete(key string) (deleted bool, err error) {
+func (c *Table) Delete(key []byte) (deleted bool, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	state, err := c.initLocked()
 	if err != nil {
 		return false, err
 	}
-	hash := maphash.String(state.seed, key)
+	hash := maphash.Bytes(state.seed, key)
 	old, loc, found := state.lookupKeyChunk(hash, key)
 	if !found {
 		return false, nil
 	}
 	bit := uint64(1) << loc.Slot
 	nextChunk, err := buildStoreChunk(state.StateOptions, nil, c.options.Postings,
-		old, old.Live&^bit, 0, "", nil, &c.putScratch)
+		old, old.Live&^bit, 0, nil, nil, &c.putScratch)
 	if err != nil {
 		return false, err
 	}
@@ -541,11 +548,11 @@ func (s Snapshot) Generation() uint64 {
 }
 
 // GetRaw returns key's exact JSON bytes as a read-only borrowed RawValue.
-func (s Snapshot) GetRaw(key string) (vibejson.RawValue, bool) {
+func (s Snapshot) GetRaw(key []byte) (vibejson.RawValue, bool) {
 	if s.state == nil {
 		return vibejson.RawValue{}, false
 	}
-	hash := maphash.String(s.state.seed, key)
+	hash := maphash.Bytes(s.state.seed, key)
 	// An untouched mapped directory has no heap overlay. Replacements keep a
 	// base key at its stable slot and deletes clear the live bit; inserting any
 	// non-base location creates the overlay. This dominant reopen/read path can
@@ -572,11 +579,11 @@ func (s Snapshot) GetRaw(key string) (vibejson.RawValue, bool) {
 // mutex and allocate once to memoize this document's equivalent classic tape,
 // exactly like Segment.Doc; GetRaw is the lock- and allocation-free path when
 // exact JSON bytes are sufficient.
-func (s Snapshot) Get(key string) (vibejson.Index, bool) {
+func (s Snapshot) Get(key []byte) (vibejson.Index, bool) {
 	if s.state == nil {
 		return vibejson.Index{}, false
 	}
-	hash := maphash.String(s.state.seed, key)
+	hash := maphash.Bytes(s.state.seed, key)
 	if s.state.baseKeys != nil && s.state.keys == nil {
 		loc, ok := s.state.baseKeys.lookup(hash, key)
 		if !ok {
@@ -596,15 +603,15 @@ func (s Snapshot) Get(key string) (vibejson.Index, bool) {
 }
 
 // Range visits live keys in stable chunk/slot order until fn returns false.
-// Values borrow the Snapshot. Range itself allocates nothing.
-func (s Snapshot) Range(fn func(key string, value vibejson.RawValue) bool) {
+// Keys and values borrow the Snapshot. Range itself allocates nothing.
+func (s Snapshot) Range(fn func(key []byte, value vibejson.RawValue) bool) {
 	if s.state == nil {
 		return
 	}
 	s.state.Chunks.Each(func(_ uint32, chunk *Chunk) bool {
 		for live := chunk.Live; live != 0; live &= live - 1 {
 			slot := bits.TrailingZeros64(live)
-			if !fn(chunk.Key(slot), vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[slot]))}) {
+			if !fn(chunk.KeyBytes(slot), vibejson.RawValue{Src: chunk.Docs.RawAt(int(chunk.Ord[slot]))}) {
 				return false
 			}
 		}
@@ -613,13 +620,13 @@ func (s Snapshot) Range(fn func(key string, value vibejson.RawValue) bool) {
 }
 
 // GetRaw is the current-snapshot convenience form of Snapshot.GetRaw.
-func (c *Table) GetRaw(key string) (vibejson.RawValue, bool) {
+func (c *Table) GetRaw(key []byte) (vibejson.RawValue, bool) {
 	snap, _ := c.Snapshot()
 	return snap.GetRaw(key)
 }
 
 // Get is the current-snapshot convenience form of Snapshot.Get.
-func (c *Table) Get(key string) (vibejson.Index, bool) {
+func (c *Table) Get(key []byte) (vibejson.Index, bool) {
 	snap, _ := c.Snapshot()
 	return snap.Get(key)
 }

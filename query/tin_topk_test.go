@@ -25,7 +25,7 @@ func tinTopKTieDatabase(t *testing.T) *store.Database {
 	put := func(key, body string) {
 		t.Helper()
 		doc := `{"id":` + strconv.Quote(key) + `,"body":` + body + `}`
-		if _, err := coll.Put(key, []byte(doc)); err != nil {
+		if _, err := coll.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -50,19 +50,19 @@ func tinTopKTieDatabase(t *testing.T) *store.Database {
 	for i := range 8 {
 		key := fmt.Sprintf("n%04d", i)
 		doc := `{"id":` + strconv.Quote(key) + `,"body":` + fmt.Sprintf("%d", i) + `}`
-		if _, err := coll.Put(key, []byte(doc)); err != nil {
+		if _, err := coll.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := coll.Put("m0000", []byte(`{"id":"m0000"}`)); err != nil {
+	if _, err := coll.Put([]byte("m0000"), []byte(`{"id":"m0000"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := coll.Put("l0000", []byte(`{"id":"l0000","body":null}`)); err != nil {
+	if _, err := coll.Put([]byte("l0000"), []byte(`{"id":"l0000","body":null}`)); err != nil {
 		t.Fatal(err)
 	}
 	// Holes across chunk boundaries: every 11th text row goes away.
 	for i := 0; i < 200; i += 11 {
-		if _, err := coll.Delete(fmt.Sprintf("t%04d", i)); err != nil {
+		if _, err := coll.Delete(fmt.Appendf(nil, "t%04d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -201,7 +201,7 @@ func TestSQLCTEPreservesExactValues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := docs.Put("a", []byte(
+	if _, err := docs.Put([]byte("a"), []byte(
 		`{"n":12345678901234567890.0100,"v":{"x":[1,2]},"z":null}`,
 	)); err != nil {
 		t.Fatal(err)

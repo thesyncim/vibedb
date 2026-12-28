@@ -27,7 +27,7 @@ func scanBenchSnapshot(tb testing.TB, n int) *durable.Snapshot {
 	tb.Cleanup(func() { _ = file.Close() })
 	source := &store.Table{}
 	for i := range n {
-		if _, err := source.Put(scanBenchKey(i), scanBenchDoc(i)); err != nil {
+		if _, err := source.Put([]byte(scanBenchKey(i)), scanBenchDoc(i)); err != nil {
 			tb.Fatal(err)
 		}
 	}

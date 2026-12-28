@@ -26,7 +26,7 @@ func subqueryDatabase(t testing.TB) store.DatabaseSnapshot {
 		"o3": `{"id":"o3","customer":"c3"}`,
 		"o4": `{"id":"o4","customer":null}`,
 	} {
-		if _, err := outer.Put(key, []byte(doc)); err != nil {
+		if _, err := outer.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -35,7 +35,7 @@ func subqueryDatabase(t testing.TB) store.DatabaseSnapshot {
 		"c2": `{"id":"c2","tier":"free","score":9}`,
 		"c3": `{"id":"c3","tier":"pro","score":null}`,
 	} {
-		if _, err := inner.Put(key, []byte(doc)); err != nil {
+		if _, err := inner.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

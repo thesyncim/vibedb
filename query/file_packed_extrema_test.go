@@ -41,7 +41,7 @@ func filePackedIntegerExtremaSnapshot(
 	tb.Cleanup(func() { _ = file.Close() })
 	source := &store.Table{}
 	for row := range rows {
-		if _, err := source.Put(fmt.Sprintf("row-%07d", row), document(row)); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "row-%07d", row), document(row)); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
@@ -88,7 +88,7 @@ func filePackedIntegerExtremaOverflowSnapshot(
 	}
 	source := &store.Table{}
 	for row := 0; row < rows-1; row++ {
-		if _, err := source.Put(fmt.Sprintf("row-%07d", row), document(row)); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "row-%07d", row), document(row)); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}
@@ -101,7 +101,7 @@ func filePackedIntegerExtremaOverflowSnapshot(
 	}
 	tb.Cleanup(func() { _ = collection.Close() })
 	last := document(rows - 1)
-	if _, err := source.Put(fmt.Sprintf("row-%07d", rows-1), last); err != nil {
+	if _, err := source.Put(fmt.Appendf(nil, "row-%07d", rows-1), last); err != nil {
 		tb.Fatalf("source overflow row: %v", err)
 	}
 	if _, err := collection.Put([]byte(fmt.Sprintf("row-%07d", rows-1)), last); err != nil {
@@ -203,7 +203,7 @@ func TestFilePackedIntegerExtremaAllAbsentAndMixedShapes(t *testing.T) {
 				value := int64(((row*73 + row*row*31) & 1023) - 512)
 				doc = fmt.Appendf(nil, `{"n":%d}`, value)
 			}
-			if _, err := source.Put(fmt.Sprintf("row-%03d", row), doc); err != nil {
+			if _, err := source.Put(fmt.Appendf(nil, "row-%03d", row), doc); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -407,7 +407,7 @@ func TestFilePackedIntegerExtremaSingleAggregateEmptyFallbackAndWarmAllocations(
 	t.Cleanup(func() { _ = emptyFile.Close() })
 	emptyOptions := durable.Options{Table: store.Options{ChunkDocuments: 64}}
 	emptySource := &store.Table{}
-	if _, err := emptySource.Put("seed", []byte(`{"n":1}`)); err != nil {
+	if _, err := emptySource.Put([]byte("seed"), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := durable.CreateFromPrimary(emptySource, emptyFile, emptyOptions); err != nil {

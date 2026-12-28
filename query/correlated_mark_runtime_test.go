@@ -48,7 +48,7 @@ func markHeapDatabase(t testing.TB, outerDocs, innerDocs []string) *store.Databa
 		t.Fatal(err)
 	}
 	for i, doc := range outerDocs {
-		if _, err := outer.Put(fmt.Sprintf("o%03d", i), []byte(doc)); err != nil {
+		if _, err := outer.Put(fmt.Appendf(nil, "o%03d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -57,7 +57,7 @@ func markHeapDatabase(t testing.TB, outerDocs, innerDocs []string) *store.Databa
 		t.Fatal(err)
 	}
 	for i, doc := range innerDocs {
-		if _, err := inner.Put(fmt.Sprintf("i%03d", i), []byte(doc)); err != nil {
+		if _, err := inner.Put(fmt.Appendf(nil, "i%03d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

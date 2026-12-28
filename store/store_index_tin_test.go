@@ -9,7 +9,7 @@ import (
 
 func putDoc(t *testing.T, c *Table, key, doc string) {
 	t.Helper()
-	if _, err := c.Put(key, []byte(doc)); err != nil {
+	if _, err := c.Put([]byte(key), []byte(doc)); err != nil {
 		t.Fatalf("Put(%s): %v", key, err)
 	}
 }
@@ -270,7 +270,7 @@ func TestTinSegmentsUnion(t *testing.T) {
 		putDoc(t, c, key, `{"title":`+body+`}`)
 	}
 	for i := 0; i < 200; i += 11 {
-		if _, err := c.Delete(fmt.Sprintf("k%04d", i)); err != nil {
+		if _, err := c.Delete(fmt.Appendf(nil, "k%04d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -399,7 +399,7 @@ func TestTinCacheEvictionAndEmptySegments(t *testing.T) {
 	// Backfill more states than the cache can retain.
 	snaps := make([]Snapshot, 0, maxTinCacheStates+2)
 	for i := range maxTinCacheStates + 2 {
-		if _, err := c.Put(fmt.Sprintf("k%d", i), []byte(`{"a":"alpha","b":"beta"}`)); err != nil {
+		if _, err := c.Put(fmt.Appendf(nil, "k%d", i), []byte(`{"a":"alpha","b":"beta"}`)); err != nil {
 			t.Fatal(err)
 		}
 		snap, err := c.Snapshot()

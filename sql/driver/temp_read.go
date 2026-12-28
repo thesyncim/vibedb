@@ -89,7 +89,7 @@ func (w heapWriter) add(key string, doc []byte) error {
 	if w.bulk != nil {
 		return w.bulk.Append(key, doc)
 	}
-	_, err := w.small.Put(key, doc)
+	_, err := w.small.Put([]byte(key), doc)
 	return err
 }
 

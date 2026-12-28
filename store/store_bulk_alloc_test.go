@@ -182,7 +182,7 @@ func TestStoreBuilderBulkLoadAllocation(t *testing.T) {
 func TestStoreTableReplaceAllocation(t *testing.T) {
 	collection := &Table{}
 	for i := range MaxChunkDocuments {
-		if _, err := collection.Put(fmt.Sprintf("k%02d", i), storeBulkDoc(i)); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%02d", i), storeBulkDoc(i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -191,9 +191,10 @@ func TestStoreTableReplaceAllocation(t *testing.T) {
 	for i := range bodies {
 		bodies[i] = storeBulkDoc(1_000 + i)
 	}
+	key := []byte("k07")
 	bytes, _ := storeBulkAllocated(func() {
 		for i := range bodies {
-			if _, err := collection.Put("k07", bodies[i]); err != nil {
+			if _, err := collection.Put(key, bodies[i]); err != nil {
 				panic(err)
 			}
 		}
@@ -220,7 +221,7 @@ func TestStoreTableReplaceReservationKeepsExactTapes(t *testing.T) {
 			for i := range MaxChunkDocuments {
 				key := fmt.Sprintf("k%02d", i)
 				body := storeBulkDoc(i)
-				if _, err := collection.Put(key, body); err != nil {
+				if _, err := collection.Put([]byte(key), body); err != nil {
 					t.Fatal(err)
 				}
 				want[key] = string(body)
@@ -250,7 +251,7 @@ func TestStoreTableReplaceReservationKeepsExactTapes(t *testing.T) {
 			case "degenerate":
 				replacement = []byte(`{}`)
 			}
-			created, err := collection.Put("k07", replacement)
+			created, err := collection.Put([]byte("k07"), replacement)
 			if err != nil || created {
 				t.Fatalf("Put replacement = (%v,%v), want (false,nil)", created, err)
 			}
@@ -279,7 +280,7 @@ func TestStoreTableReplaceReservationKeepsExactTapes(t *testing.T) {
 				t.Fatal(err)
 			}
 			for key, body := range want {
-				value, ok := snapshot.GetRaw(key)
+				value, ok := snapshot.GetRaw([]byte(key))
 				if !ok {
 					t.Fatalf("GetRaw(%q) missing", key)
 				}
@@ -344,7 +345,7 @@ func TestStoreBuilderPageReservationRoundTrips(t *testing.T) {
 				t.Fatalf("Len = %d, want %d", got, rows)
 			}
 			for key, body := range want {
-				value, ok := snapshot.GetRaw(key)
+				value, ok := snapshot.GetRaw([]byte(key))
 				if !ok {
 					t.Fatalf("GetRaw(%q) missing", key)
 				}

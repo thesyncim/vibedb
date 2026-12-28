@@ -449,7 +449,7 @@ func (p *postgresMergeStatement) QueryInto(ctx context.Context, args []any, rows
 		return err
 	}
 	for i, doc := range res.returningDocs {
-		if _, err := col.Put(formatReturningDocID(i), doc); err != nil {
+		if _, err := col.Put([]byte(formatReturningDocID(i)), doc); err != nil {
 			return err
 		}
 	}

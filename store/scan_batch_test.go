@@ -26,12 +26,12 @@ func TestScanBatch(t *testing.T) {
 		if s.Len() != n || s.Chunks() != (n+MaxChunkDocuments-1)/MaxChunkDocuments {
 			t.Fatal(n, s.Len(), s.Chunks())
 		}
-		if _, ok := s.GetRaw(""); ok {
+		if _, ok := s.GetRaw(nil); ok {
 			t.Fatal("unkeyed snapshot returned a key")
 		}
 		seen := 0
-		s.Range(func(key string, doc vibejson.RawValue) bool {
-			if key != "" || string(doc.Bytes()) != strconv.Itoa(seen) {
+		s.Range(func(key []byte, doc vibejson.RawValue) bool {
+			if len(key) != 0 || string(doc.Bytes()) != strconv.Itoa(seen) {
 				t.Fatalf("row %d: %s %s", seen, key, doc.Bytes())
 			}
 			seen++

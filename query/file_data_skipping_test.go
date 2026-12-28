@@ -27,7 +27,7 @@ func TestRunFileCompactDataSkippingReopenAndMutation(t *testing.T) {
 			`{"id":%d,"score":%d,"padding":%q}`,
 			row, row, padding,
 		)
-		if _, err := source.Put(fmt.Sprintf("key-%05d", row), raw); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "key-%05d", row), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -195,7 +195,7 @@ func dataSkippingIntegerSnapshot(
 			`{"id":%d,%q:%d,"padding":%q}`,
 			row, field, value(row), padding,
 		)
-		if _, err := source.Put(fmt.Sprintf("row-%07d", row), doc); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "row-%07d", row), doc); err != nil {
 			tb.Fatalf("source row %d: %v", row, err)
 		}
 	}

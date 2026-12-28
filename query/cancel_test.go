@@ -72,7 +72,7 @@ func TestCancelFlagStopsAndRecoversEveryScanBackend(t *testing.T) {
 	segment := buildSegment(t, documents, storageMode{"cancel", true, true})
 	collection := &store.Table{}
 	for i, document := range documents {
-		if _, err := collection.Put(fmt.Sprintf("k%d", i), document); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%d", i), document); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -391,13 +391,13 @@ func TestCanceledJoinSourcesReleaseBindingsAndRecover(t *testing.T) {
 		}
 		for i := range 32 {
 			key := fmt.Sprintf("c%06d", i)
-			if _, err := inner.Put(key, fmt.Appendf(nil, `{"tier":"pro","seat":%d}`, i)); err != nil {
+			if _, err := inner.Put([]byte(key), fmt.Appendf(nil, `{"tier":"pro","seat":%d}`, i)); err != nil {
 				t.Fatal(err)
 			}
 		}
 		for i := range 512 {
 			if _, err := outer.Put(
-				fmt.Sprintf("o%06d", i),
+				fmt.Appendf(nil, "o%06d", i),
 				fmt.Appendf(nil, `{"id":%d,"customer":"c%06d"}`, i, i%32),
 			); err != nil {
 				t.Fatal(err)

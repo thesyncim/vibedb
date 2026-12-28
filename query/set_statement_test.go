@@ -21,7 +21,7 @@ func setStatementDatabase(t testing.TB) *store.Database {
 		}
 		for row, doc := range docs {
 			if _, err := collection.Put(
-				fmt.Sprintf("%s-%02d", name, row), []byte(doc),
+				fmt.Appendf(nil, "%s-%02d", name, row), []byte(doc),
 			); err != nil {
 				t.Fatalf("Put(%q, %d): %v", name, row, err)
 			}
@@ -286,10 +286,10 @@ func TestSetStatementUsesOneSnapshotAndFreshPreparedArguments(t *testing.T) {
 	old := db.Snapshot()
 	leftTable, _ := db.Table("set_left")
 	rightTable, _ := db.Table("set_right")
-	if _, err := leftTable.Put("set_left-new", []byte(`{"v":8,"tag":"new-left"}`)); err != nil {
+	if _, err := leftTable.Put([]byte("set_left-new"), []byte(`{"v":8,"tag":"new-left"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rightTable.Put("set_right-new", []byte(`{"v":9,"tag":"new-right"}`)); err != nil {
+	if _, err := rightTable.Put([]byte("set_right-new"), []byte(`{"v":9,"tag":"new-right"}`)); err != nil {
 		t.Fatal(err)
 	}
 

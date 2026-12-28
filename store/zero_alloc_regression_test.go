@@ -150,7 +150,7 @@ func TestZeroAllocSnapshotReadsScansAndIndexes(t *testing.T) {
 		for i := range count {
 			doc := fmt.Appendf(nil, `{"id":%d,"tag":"t%d","score":%d.5,"active":%t,"meta":{"k":"v%d"}}`,
 				i, i%8, i, i%2 == 0, i%4)
-			if _, err := c.Put(fmt.Sprintf("k%04d", i), doc); err != nil {
+			if _, err := c.Put(fmt.Appendf(nil, "k%04d", i), doc); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -167,7 +167,7 @@ func TestZeroAllocSnapshotReadsScansAndIndexes(t *testing.T) {
 			}
 		}
 		// Mutate one row on heap fixture so delta+base merge path is also exercised.
-		if _, err := c.Put("k0000", []byte(`{"id":0,"tag":"t3","score":0.5,"active":true,"meta":{"k":"v0"}}`)); err != nil {
+		if _, err := c.Put([]byte("k0000"), []byte(`{"id":0,"tag":"t3","score":0.5,"active":true,"meta":{"k":"v0"}}`)); err != nil {
 			t.Fatal(err)
 		}
 		return c
@@ -193,8 +193,10 @@ func TestZeroAllocSnapshotReadsScansAndIndexes(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			compiledHit := snap.CompileKey("k0123")
-			compiledMiss := snap.CompileKey("missing")
+			hitKey := []byte("k0123")
+			missKey := []byte("missing")
+			compiledHit := snap.CompileKey(hitKey)
+			compiledMiss := snap.CompileKey(missKey)
 			var cache ShapeCache
 			rawDst := make([]vibejson.RawValue, 0, count)
 			floatDst := make([]float64, 0, count)
@@ -217,8 +219,8 @@ func TestZeroAllocSnapshotReadsScansAndIndexes(t *testing.T) {
 				name string
 				fn   func()
 			}{
-				{"GetRaw_hit", func() { _, _ = snap.GetRaw("k0123") }},
-				{"GetRaw_miss", func() { _, _ = snap.GetRaw("missing") }},
+				{"GetRaw_hit", func() { _, _ = snap.GetRaw(hitKey) }},
+				{"GetRaw_miss", func() { _, _ = snap.GetRaw(missKey) }},
 				{"GetRawKey_hit", func() { _, _ = snap.GetRawKey(compiledHit) }},
 				{"GetRawKey_miss", func() { _, _ = snap.GetRawKey(compiledMiss) }},
 				{"Chunks", func() { _ = snap.Chunks() }},
@@ -303,8 +305,10 @@ func BenchmarkStoreMappedKeyLookup(b *testing.B) {
 		b.Fatal(err)
 	}
 	keys := make([]string, count)
+	keyBytes := make([][]byte, count)
 	for i := range count {
 		keys[i] = fmt.Sprintf("user:%06d", i)
+		keyBytes[i] = []byte(keys[i])
 		if err := builder.Append(keys[i], fmt.Appendf(nil, `{"id":%d,"score":%d,"active":true}`, i, i*3)); err != nil {
 			b.Fatal(err)
 		}
@@ -321,7 +325,7 @@ func BenchmarkStoreMappedKeyLookup(b *testing.B) {
 	b.ResetTimer()
 	var sink int
 	for i := 0; i < b.N; i++ {
-		if raw, ok := snap.GetRaw(keys[i&(count-1)]); ok {
+		if raw, ok := snap.GetRaw(keyBytes[i&(count-1)]); ok {
 			sink += len(raw.Bytes())
 		}
 	}
@@ -453,7 +457,7 @@ func BenchmarkStoreTinIncrementalUpdate(b *testing.B) {
 	c := &Table{}
 	for i := range count {
 		doc := fmt.Appendf(nil, `{"body":"document %d alpha beta gamma delta epsilon zeta"}`, i)
-		if _, err := c.Put(fmt.Sprintf("d%04d", i), doc); err != nil {
+		if _, err := c.Put(fmt.Appendf(nil, "d%04d", i), doc); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -471,10 +475,11 @@ func BenchmarkStoreTinIncrementalUpdate(b *testing.B) {
 		[]byte(`{"body":"updated needle alpha beta"}`),
 		[]byte(`{"body":"revised target gamma delta"}`),
 	}
+	key := []byte("d0000")
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := c.Put("d0000", docs[i&1]); err != nil {
+		if _, err := c.Put(key, docs[i&1]); err != nil {
 			b.Fatal(err)
 		}
 		snap, err = c.Snapshot()

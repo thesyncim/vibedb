@@ -66,8 +66,8 @@ func checkHeapCopies(t *testing.T, s *Session, after string) (kept int) {
 			t.Fatalf("after %q: %s keeps a copy of %d rows, has %d", after, name, snapshot.Len(), table.rows.count)
 		}
 		var order []string
-		snapshot.Range(func(key string, value vibejson.RawValue) bool {
-			order = append(order, key+" "+string(value.Src))
+		snapshot.Range(func(key []byte, value vibejson.RawValue) bool {
+			order = append(order, string(key)+" "+string(value.Src))
 			return true
 		})
 		at := 0

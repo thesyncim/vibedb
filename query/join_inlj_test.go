@@ -164,7 +164,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 			doc = fmt.Sprintf(`{"id":%d,"fk":%d,"zone":"z1","tag":"hot","min_score":20}`, i, (i%10)+1)
 		}
 		raw := []byte(doc)
-		if _, err := outerColl.Put(fmt.Sprintf("o-%03d", i), raw); err != nil {
+		if _, err := outerColl.Put(fmt.Appendf(nil, "o-%03d", i), raw); err != nil {
 			t.Fatal(err)
 		}
 		pkMaps["outer_t"][fmt.Sprintf("N:%d", i)] = raw
@@ -179,7 +179,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 		doc := fmt.Sprintf(`{"id":%d,"fk":%d,"name":"pk_%03d","score":%d,"third_id":%d,"zone":"z%d"}`,
 			i, i, i, (i*17)%100, (i%15)+1, (i%2)+1)
 		raw := []byte(doc)
-		if _, err := innerPKColl.Put(fmt.Sprintf("p-%03d", i), raw); err != nil {
+		if _, err := innerPKColl.Put(fmt.Appendf(nil, "p-%03d", i), raw); err != nil {
 			t.Fatal(err)
 		}
 		pkMaps["inner_pk"][fmt.Sprintf("N:%d", i)] = raw
@@ -210,7 +210,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 		doc := fmt.Sprintf(`{"id":%d,"fk":%d,"zone":%q,"status":%q,"score":%d,"third_id":%d}`,
 			i, fk, zone, status, (i*13)%100, (i%15)+1)
 		raw := []byte(doc)
-		if _, err := innerIdxColl.Put(fmt.Sprintf("ix-%03d", i), raw); err != nil {
+		if _, err := innerIdxColl.Put(fmt.Appendf(nil, "ix-%03d", i), raw); err != nil {
 			t.Fatal(err)
 		}
 		pkMaps["inner_idx"][fmt.Sprintf("N:%d", i)] = raw
@@ -224,7 +224,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 	for i := 1; i <= 200; i++ {
 		doc := fmt.Sprintf(`{"id":%d,"label":"third_%03d","active":%t}`, i, i, i%2 == 1)
 		raw := []byte(doc)
-		if _, err := thirdColl.Put(fmt.Sprintf("t-%03d", i), raw); err != nil {
+		if _, err := thirdColl.Put(fmt.Appendf(nil, "t-%03d", i), raw); err != nil {
 			t.Fatal(err)
 		}
 		pkMaps["third_t"][fmt.Sprintf("N:%d", i)] = raw
@@ -240,7 +240,7 @@ func buildINLJDifferentialFixture(t testing.TB) (*store.Database, *testBackedInd
 		for _, z := range []string{"z1", "z2"} {
 			doc := fmt.Sprintf(`{"id":%d,"fk":%d,"zone":%q,"val":"c_%d_%s"}`, id, fk, z, fk, z)
 			raw := []byte(doc)
-			if _, err := compColl.Put(fmt.Sprintf("c-%03d", id), raw); err != nil {
+			if _, err := compColl.Put(fmt.Appendf(nil, "c-%03d", id), raw); err != nil {
 				t.Fatal(err)
 			}
 			pkMaps["comp_t"][fmt.Sprintf("N:%d\x00S:%s", fk, z)] = raw
@@ -513,13 +513,13 @@ func TestINLJLimitOffsetEarlyStopBoundsProbes(t *testing.T) {
 	innerPK := make(map[string][]byte, 600)
 	for i := 1; i <= 300; i++ {
 		raw := fmt.Appendf(nil, `{"id":%d,"fk":%d}`, i, i)
-		if _, err := outerColl.Put(fmt.Sprintf("o-%04d", i), raw); err != nil {
+		if _, err := outerColl.Put(fmt.Appendf(nil, "o-%04d", i), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 1; i <= 600; i++ {
 		raw := fmt.Appendf(nil, `{"id":%d,"v":%d}`, i, i*10)
-		if _, err := innerColl.Put(fmt.Sprintf("i-%04d", i), raw); err != nil {
+		if _, err := innerColl.Put(fmt.Appendf(nil, "i-%04d", i), raw); err != nil {
 			t.Fatal(err)
 		}
 		innerPK[fmt.Sprintf("N:%d", i)] = raw
@@ -722,12 +722,12 @@ func TestHashJoinFallbackAlwaysBuildsSmallerSide(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 1; i <= 5; i++ {
-		if _, err := small.Put(fmt.Sprintf("s-%d", i), fmt.Appendf(nil, `{"k":%d,"tag":"s%d"}`, i, i)); err != nil {
+		if _, err := small.Put(fmt.Appendf(nil, "s-%d", i), fmt.Appendf(nil, `{"k":%d,"tag":"s%d"}`, i, i)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := 1; i <= 300; i++ {
-		if _, err := huge.Put(fmt.Sprintf("h-%03d", i), fmt.Appendf(nil, `{"k":%d,"v":%d}`, (i%25)+1, i)); err != nil {
+		if _, err := huge.Put(fmt.Appendf(nil, "h-%03d", i), fmt.Appendf(nil, `{"k":%d,"v":%d}`, (i%25)+1, i)); err != nil {
 			t.Fatal(err)
 		}
 	}

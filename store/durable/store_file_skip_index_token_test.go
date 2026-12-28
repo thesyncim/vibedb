@@ -103,7 +103,7 @@ func TestDataSkippingZeroOLTPPenaltyAndSnapshotAttach(t *testing.T) {
 	}
 	defer fNoSkip.Close()
 	src := &store.Table{}
-	if _, err := src.Put("k1", []byte(`{"id":1,"msg":"hello world"}`)); err != nil {
+	if _, err := src.Put([]byte("k1"), []byte(`{"id":1,"msg":"hello world"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := CreateFromPrimary(src, fNoSkip, Options{Durability: DurabilityAsyncVisible}); err != nil {

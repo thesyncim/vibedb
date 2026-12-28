@@ -50,13 +50,13 @@ func TestStoreBuilderEquivalentAndMutable(t *testing.T) {
 			// transient point-lookup rows into one — and a snapshot retained across
 			// that Put keeps its original bytes.
 			before, _ := collection.Snapshot()
-			if _, err := collection.Put("key-003", []byte(`{"id":3,"profile":{"geo":{"country":"new"}}}`)); err != nil {
+			if _, err := collection.Put([]byte("key-003"), []byte(`{"id":3,"profile":{"geo":{"country":"new"}}}`)); err != nil {
 				t.Fatal(err)
 			}
-			if raw, ok := before.GetRaw("key-003"); !ok || string(raw.Bytes()) != want["key-003"] {
+			if raw, ok := before.GetRaw([]byte("key-003")); !ok || string(raw.Bytes()) != want["key-003"] {
 				t.Fatal("post-build mutation changed retained snapshot")
 			}
-			if raw, ok := collection.GetRaw("key-003"); !ok || string(raw.Bytes()) != `{"id":3,"profile":{"geo":{"country":"new"}}}` {
+			if raw, ok := collection.GetRaw([]byte("key-003")); !ok || string(raw.Bytes()) != `{"id":3,"profile":{"geo":{"country":"new"}}}` {
 				t.Fatalf("post-build Put not visible: (%q,%v)", raw.Bytes(), ok)
 			}
 		})
@@ -128,7 +128,7 @@ func TestStoreBuilderInternsNestedStructuralTemplates(t *testing.T) {
 	if err != nil || len(keys) != rows/4 {
 		t.Fatalf("template exact index = (%d,%v)", len(keys), err)
 	}
-	index, ok := collection.Get("k07")
+	index, ok := collection.Get([]byte("k07"))
 	if !ok {
 		t.Fatal("navigable template Get missed")
 	}
@@ -137,10 +137,10 @@ func TestStoreBuilderInternsNestedStructuralTemplates(t *testing.T) {
 		t.Fatalf("widened template pointer = (%q,%v,%v)", node.Raw().Bytes(), ok, err)
 	}
 	before, _ := collection.Snapshot()
-	if _, err := collection.Put("k07", []byte(`{"id":7,"profile":{"geo":{"country":"new"}},"active":false}`)); err != nil {
+	if _, err := collection.Put([]byte("k07"), []byte(`{"id":7,"profile":{"geo":{"country":"new"}},"active":false}`)); err != nil {
 		t.Fatal(err)
 	}
-	if raw, ok := before.GetRaw("k07"); !ok || !bytes.Contains(raw.Bytes(), []byte(`"c3"`)) {
+	if raw, ok := before.GetRaw([]byte("k07")); !ok || !bytes.Contains(raw.Bytes(), []byte(`"c3"`)) {
 		t.Fatalf("retained template snapshot = (%q,%v)", raw.Bytes(), ok)
 	}
 	snap8, _ := collection.Snapshot()
@@ -218,7 +218,7 @@ func TestStoreBuilderCompactsKeyDirectory(t *testing.T) {
 	for key, want := range map[string]string{
 		"": `0`, "alpha": `1`, "a-key-longer-than-the-first-arena-growth": `2`,
 	} {
-		if raw, ok := collection.GetRaw(key); !ok || string(raw.Bytes()) != want {
+		if raw, ok := collection.GetRaw([]byte(key)); !ok || string(raw.Bytes()) != want {
 			t.Fatalf("GetRaw(%q) = (%q,%v), want (%q,true)", key, raw.Bytes(), ok, want)
 		}
 	}
@@ -227,13 +227,13 @@ func TestStoreBuilderCompactsKeyDirectory(t *testing.T) {
 	}
 
 	before, _ := collection.Snapshot()
-	if created, err := collection.Put("later", []byte(`3`)); err != nil || !created {
+	if created, err := collection.Put([]byte("later"), []byte(`3`)); err != nil || !created {
 		t.Fatalf("Put(later) into compact base = (%v,%v)", created, err)
 	}
-	if raw, ok := before.GetRaw("alpha"); !ok || string(raw.Bytes()) != `1` {
+	if raw, ok := before.GetRaw([]byte("alpha")); !ok || string(raw.Bytes()) != `1` {
 		t.Fatalf("retained compact snapshot = (%q,%v)", raw.Bytes(), ok)
 	}
-	if raw, ok := collection.GetRaw("later"); !ok || string(raw.Bytes()) != `3` {
+	if raw, ok := collection.GetRaw([]byte("later")); !ok || string(raw.Bytes()) != `3` {
 		t.Fatalf("Put(later) into compact base not visible: (%q,%v)", raw.Bytes(), ok)
 	}
 }
@@ -258,7 +258,7 @@ func TestStoreBuilderCompactsNonPowerOfTwoKeyDirectory(t *testing.T) {
 	}
 	for row := range 7 {
 		key := fmt.Sprintf("key-%d", row)
-		if raw, ok := collection.GetRaw(key); !ok || string(raw.Bytes()) != fmt.Sprintf(`{"n":%d}`, row) {
+		if raw, ok := collection.GetRaw([]byte(key)); !ok || string(raw.Bytes()) != fmt.Sprintf(`{"n":%d}`, row) {
 			t.Fatalf("GetRaw(%q) = (%q, %v)", key, raw.Bytes(), ok)
 		}
 	}
@@ -407,7 +407,7 @@ func TestStoreBuilderErrorsAndEmptyStore(t *testing.T) {
 	if _, err := builder.Build(); !errors.Is(err, ErrBuilderClosed) {
 		t.Fatalf("second Build error = %v", err)
 	}
-	if raw, ok := collection.GetRaw("bad"); !ok || string(raw.Bytes()) != `{"valid":true}` {
+	if raw, ok := collection.GetRaw([]byte("bad")); !ok || string(raw.Bytes()) != `{"valid":true}` {
 		t.Fatalf("built value = (%q,%v)", raw.Bytes(), ok)
 	}
 
@@ -422,7 +422,7 @@ func TestStoreBuilderErrorsAndEmptyStore(t *testing.T) {
 	if empty.Len() != 0 || empty.Generation() != 0 {
 		t.Fatalf("empty Len/Generation = %d/%d", empty.Len(), empty.Generation())
 	}
-	if _, err := empty.Put("first", []byte(`1`)); err != nil {
+	if _, err := empty.Put([]byte("first"), []byte(`1`)); err != nil {
 		t.Fatal(err)
 	}
 }

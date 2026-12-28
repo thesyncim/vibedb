@@ -23,7 +23,7 @@ func TestFileDataSkippingLikeExtractionAndSafety(t *testing.T) {
 		if row == 17 {
 			msg = "svc=gateway status=err_504_timeout req=0017"
 		}
-		if _, err := source.Put(fmt.Sprintf("k-%04d", row), fmt.Appendf(nil, `{"id":%d,"msg":%q}`, row, msg)); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "k-%04d", row), fmt.Appendf(nil, `{"id":%d,"msg":%q}`, row, msg)); err != nil {
 			t.Fatal(err)
 		}
 	}

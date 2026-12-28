@@ -86,7 +86,7 @@ func TestSQLViewExpansionNestedAliasesExecuteDifferentially(t *testing.T) {
 		"c": `{"id":"c","score":3,"active":false}`,
 		"d": `{"id":"d","score":4,"active":true}`,
 	} {
-		if _, err := docs.Put(key, []byte(document)); err != nil {
+		if _, err := docs.Put([]byte(key), []byte(document)); err != nil {
 			t.Fatal(err)
 		}
 	}

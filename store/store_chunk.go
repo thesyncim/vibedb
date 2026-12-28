@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"math/bits"
 
 	"github.com/thesyncim/vibejson"
@@ -173,14 +174,14 @@ func (s *Segment) copyShapeTape(index vibejson.Index) (vibejson.Index, ShapeTape
 // populateKeys copies the live keys into one owned arena. Replacement
 // keys come from either a single write or the batch entries for this stage.
 // A value-only edit can borrow the entire immutable heap directory.
-func (c *Chunk) populateKeys(old *Chunk, replace uint64, key string, stage *heapChunkStage, batch *WriteBatch) {
+func (c *Chunk) populateKeys(old *Chunk, replace uint64, key []byte, stage *heapChunkStage, batch *WriteBatch) {
 	var oldLive uint64
 	if old != nil {
 		oldLive = old.Live
 		if old.keySpans != nil && c.Live == oldLive {
 			unchanged := stage != nil && !stage.keysChanged
 			if stage == nil {
-				unchanged = replace == 0 || old.Key(bits.TrailingZeros64(replace)) == key
+				unchanged = replace == 0 || bytes.Equal(old.KeyBytes(bits.TrailingZeros64(replace)), key)
 			}
 			if unchanged {
 				c.keySpans, c.keyBytes = old.keySpans, old.keyBytes
@@ -197,7 +198,7 @@ func (c *Chunk) populateKeys(old *Chunk, replace uint64, key string, stage *heap
 		}
 	}
 	for left := c.Live &^ replace; left != 0; left &= left - 1 {
-		total += len(old.Key(bits.TrailingZeros64(left)))
+		total += len(old.KeyBytes(bits.TrailingZeros64(left)))
 	}
 
 	// Spans are addressed by physical slot, including just-removed slots.
@@ -208,9 +209,9 @@ func (c *Chunk) populateKeys(old *Chunk, replace uint64, key string, stage *heap
 		slot := bits.TrailingZeros64(left)
 		k := key
 		if replace&(uint64(1)<<uint(slot)) == 0 {
-			k = old.Key(slot)
+			k = old.KeyBytes(slot)
 		} else if stage != nil {
-			k = batch.keyView(batch.entries[stage.slotEntry[slot]])
+			k = batch.keyBytes(batch.entries[stage.slotEntry[slot]])
 		}
 		spans[slot] = chunkKeySpan{off: uint32(pos), len: uint32(len(k))}
 		pos += copy(data[pos:], k)
@@ -222,7 +223,7 @@ func (c *Chunk) populateKeys(old *Chunk, replace uint64, key string, stage *heap
 // the post-edit mask. A zero replace mask carries every live row from old.
 func buildStoreChunk(
 	options StateOptions, schema *Schema, postings bool,
-	old *Chunk, live, replace uint64, key string, src []byte,
+	old *Chunk, live, replace uint64, key []byte, src []byte,
 	scratch *[]vibejson.IndexEntry,
 ) (*Chunk, error) {
 	if live == 0 {

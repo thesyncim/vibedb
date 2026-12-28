@@ -452,7 +452,7 @@ func (b *Builder) compactBaseKeys() (*storeMappedKeys, error) {
 	visitChunk := func(id uint32, chunk *Chunk) bool {
 		for live := chunk.Live; live != 0; live &= live - 1 {
 			slot := bits.TrailingZeros64(live)
-			key := chunk.Key(slot)
+			key := chunk.KeyBytes(slot)
 			start := position
 			position += copy(base.source[position:], key)
 			ref := refBase + uint64(chunk.Ord[slot])
@@ -462,7 +462,7 @@ func (b *Builder) compactBaseKeys() (*storeMappedKeys, error) {
 			}
 			base.setKeySpan(ref, uint64(start), uint32(len(key)))
 			base.setLocation(ref, Location{Chunk: id, Slot: uint8(slot)})
-			if !base.insert(maphash.String(b.seed, key), ref) {
+			if !base.insert(maphash.Bytes(b.seed, key), ref) {
 				valid = false
 				return false
 			}
@@ -529,8 +529,8 @@ func (t *storeBuilderKeyTable) contains(b *Builder, hash uint64, key string) boo
 		if packed>>storeBuilderKeyOrdinalBits != fingerprint {
 			continue
 		}
-		stored, ok := b.keyAt((packed & storeBuilderKeyOrdinalMask) - 1)
-		if ok && stored == key {
+		stored, ok := b.keyBytesAt((packed & storeBuilderKeyOrdinalMask) - 1)
+		if ok && string(stored) == key {
 			return true
 		}
 	}
@@ -557,11 +557,11 @@ func (t *storeBuilderKeyTable) reserve(b *Builder, entries int) {
 			continue
 		}
 		row := (packed & storeBuilderKeyOrdinalMask) - 1
-		key, ok := b.keyAt(row)
+		key, ok := b.keyBytesAt(row)
 		if !ok {
 			panic("vibedb: Builder key table ordinal invariant")
 		}
-		t.insert(maphash.String(b.seed, key), row)
+		t.insert(maphash.Bytes(b.seed, key), row)
 	}
 }
 
@@ -576,11 +576,11 @@ func (t *storeBuilderKeyTable) insert(hash, row uint64) {
 	}
 }
 
-func (b *Builder) keyAt(row uint64) (string, bool) {
+func (b *Builder) keyBytesAt(row uint64) ([]byte, bool) {
 	chunkDocuments := uint64(b.options.ChunkDocuments)
 	chunkID := row / chunkDocuments
 	if chunkID > uint64(^uint32(0)) {
-		return "", false
+		return nil, false
 	}
 	var chunk *Chunk
 	if uint32(chunkID) < b.chunks.Count {
@@ -590,7 +590,7 @@ func (b *Builder) keyAt(row uint64) (string, bool) {
 	}
 	slot := int(row % chunkDocuments)
 	if chunk == nil || slot >= int(chunk.Count) {
-		return "", false
+		return nil, false
 	}
-	return chunk.Key(slot), true
+	return chunk.KeyBytes(slot), true
 }

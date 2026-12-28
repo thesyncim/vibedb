@@ -166,14 +166,14 @@ func TestRelationJoinPinnedDimCacheParityAndInvalidation(t *testing.T) {
 	if !ok {
 		t.Fatal("missing tiny table")
 	}
-	if _, err := tinyTbl.Put("999", []byte(`{"id":999,"a":999,"b":"g0","label":"new-region"}`)); err != nil {
+	if _, err := tinyTbl.Put([]byte("999"), []byte(`{"id":999,"a":999,"b":"g0","label":"new-region"}`)); err != nil {
 		t.Fatal(err)
 	}
 	midTbl, ok := db.Table("mid")
 	if !ok {
 		t.Fatal("missing mid table")
 	}
-	if _, err := midTbl.Put("1", []byte(`{"id":1,"t_id":999,"tag":"updated-mid"}`)); err != nil {
+	if _, err := midTbl.Put([]byte("1"), []byte(`{"id":1,"t_id":999,"tag":"updated-mid"}`)); err != nil {
 		t.Fatal(err)
 	}
 	snap2 := db.Snapshot()

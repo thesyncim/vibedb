@@ -78,7 +78,7 @@ func TestCreateFromPrimaryHonorsDestinationMaxDepthBeforeWriting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := source.Put("too-deep", []byte(`[[]]`)); err != nil {
+	if _, err := source.Put([]byte("too-deep"), []byte(`[[]]`)); err != nil {
 		t.Fatalf("seed source: %v", err)
 	}
 	file, err := os.CreateTemp(t.TempDir(), "bulk-max-depth-*")

@@ -24,7 +24,7 @@ func joinSelectiveDatabaseFor(t testing.TB, outerRows, customers, matching int) 
 	}
 	for i := 0; i < outerRows; i++ {
 		doc := fmt.Sprintf(`{"id":%d,"customer":"c%d"}`, i, (i*7919)%customers)
-		if _, err := orders.Put(fmt.Sprintf("o%d", i), []byte(doc)); err != nil {
+		if _, err := orders.Put(fmt.Appendf(nil, "o%d", i), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -45,7 +45,7 @@ func joinSelectiveDatabaseFor(t testing.TB, outerRows, customers, matching int) 
 		}
 		// name repeats the key as a field, so the same join is expressible
 		// against the primary key and against an ordinary inner path.
-		if _, err := buyers.Put(fmt.Sprintf("c%d", i), []byte(
+		if _, err := buyers.Put(fmt.Appendf(nil, "c%d", i), []byte(
 			fmt.Sprintf(`{"tier":%q,"seat":%d,"name":"c%d"}`, tier, i, i))); err != nil {
 			t.Fatal(err)
 		}
@@ -275,7 +275,7 @@ func TestJoinBloomClusteredSelectivityDegradesGracefully(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < outerRows; i++ {
-		if _, err := orders.Put(fmt.Sprintf("o%d", i),
+		if _, err := orders.Put(fmt.Appendf(nil, "o%d", i),
 			[]byte(fmt.Sprintf(`{"id":%d,"customer":"c%d"}`, i, (i*7919)%customers))); err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +291,7 @@ func TestJoinBloomClusteredSelectivityDegradesGracefully(t *testing.T) {
 		if i < matching {
 			tier = "pro"
 		}
-		if _, err := buyers.Put(fmt.Sprintf("c%d", i),
+		if _, err := buyers.Put(fmt.Appendf(nil, "c%d", i),
 			[]byte(fmt.Sprintf(`{"tier":%q}`, tier))); err != nil {
 			t.Fatal(err)
 		}

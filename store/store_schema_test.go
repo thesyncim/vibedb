@@ -159,7 +159,7 @@ func TestStoreSchemaRejectsInvalidDefinitions(t *testing.T) {
 	}
 
 	collection := &Table{Options: Options{Schema: &Schema{}}}
-	if _, err := collection.Put("x", []byte(`{}`)); !errors.Is(
+	if _, err := collection.Put([]byte("x"), []byte(`{}`)); !errors.Is(
 		err, ErrSchemaDefinition,
 	) {
 		t.Fatalf("uncompiled table schema = %v", err)
@@ -178,19 +178,19 @@ func TestStoreSchemaMutationBuilderAndSnapshotAtomicity(t *testing.T) {
 	}
 	collection := &Table{Options: options}
 	oldDocument := `{"id":1,"profile":{"name":"old","age":20}}`
-	if created, err := collection.Put("key", []byte(oldDocument)); err != nil ||
+	if created, err := collection.Put([]byte("key"), []byte(oldDocument)); err != nil ||
 		!created {
 		t.Fatalf("initial Put = (%v,%v)", created, err)
 	}
 	old, _ := collection.Snapshot()
 	generation := collection.Generation()
 	if _, err := collection.Put(
-		"key", []byte(`{"id":1,"profile":{"name":9}}`),
+		[]byte("key"), []byte(`{"id":1,"profile":{"name":9}}`),
 	); !errors.Is(err, ErrSchemaViolation) {
 		t.Fatalf("invalid replacement = %v", err)
 	}
 	if _, err := collection.Put(
-		"new", []byte(`{"id":2,"profile":{}}`),
+		[]byte("new"), []byte(`{"id":2,"profile":{}}`),
 	); !errors.Is(err, ErrSchemaViolation) {
 		t.Fatalf("invalid insert = %v", err)
 	}
@@ -200,11 +200,11 @@ func TestStoreSchemaMutationBuilderAndSnapshotAtomicity(t *testing.T) {
 			collection.Generation(), collection.Len(),
 		)
 	}
-	if raw, ok := collection.GetRaw("key"); !ok ||
+	if raw, ok := collection.GetRaw([]byte("key")); !ok ||
 		string(raw.Bytes()) != oldDocument {
 		t.Fatalf("current value after reject = (%q,%v)", raw.Bytes(), ok)
 	}
-	if raw, ok := old.GetRaw("key"); !ok ||
+	if raw, ok := old.GetRaw([]byte("key")); !ok ||
 		string(raw.Bytes()) != oldDocument {
 		t.Fatalf("snapshot after reject = (%q,%v)", raw.Bytes(), ok)
 	}
@@ -251,14 +251,14 @@ func TestDatabaseTablesHaveIndependentHotPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := users.Put(
-		"same-key", []byte(`{"id":1,"profile":{"name":"Ada"}}`),
+		[]byte("same-key"), []byte(`{"id":1,"profile":{"name":"Ada"}}`),
 	); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := events.Put("same-key", []byte(`[]`)); err != nil {
+	if _, err := events.Put([]byte("same-key"), []byte(`[]`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := users.Put("bad", []byte(`[]`)); !errors.Is(
+	if _, err := users.Put([]byte("bad"), []byte(`[]`)); !errors.Is(
 		err, ErrSchemaViolation,
 	) {
 		t.Fatalf("users accepted invalid root: %v", err)
@@ -282,7 +282,7 @@ func TestDatabaseTablesHaveIndependentHotPaths(t *testing.T) {
 			"nested compound table index = (%v,%v)", keys, err,
 		)
 	}
-	if raw, ok := events.GetRaw("same-key"); !ok ||
+	if raw, ok := events.GetRaw([]byte("same-key")); !ok ||
 		string(raw.Bytes()) != `[]` {
 		t.Fatalf("independent event key = (%q,%v)", raw.Bytes(), ok)
 	}
@@ -303,7 +303,7 @@ func TestDatabaseTablesHaveIndependentHotPaths(t *testing.T) {
 		t.Fatal("dropped table remains cataloged")
 	}
 	// A catalog drop cannot revoke an already-held immutable graph or handle.
-	if raw, ok := users.GetRaw("same-key"); !ok || len(raw.Bytes()) == 0 {
+	if raw, ok := users.GetRaw([]byte("same-key")); !ok || len(raw.Bytes()) == 0 {
 		t.Fatal("drop invalidated an existing table handle")
 	}
 	replacement, err := database.CreateTable(

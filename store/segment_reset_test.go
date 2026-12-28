@@ -321,7 +321,7 @@ func TestSegmentResetRefusesPublishedSegments(t *testing.T) {
 	t.Run("table chunk", func(t *testing.T) {
 		collection := &Table{Options: Options{ChunkDocuments: 4}}
 		for i := range 6 {
-			if _, err := collection.Put(fmt.Sprintf("k%d", i),
+			if _, err := collection.Put(fmt.Appendf(nil, "k%d", i),
 				fmt.Appendf(nil, `{"id":%d,"v":"x"}`, i)); err != nil {
 				t.Fatal(err)
 			}

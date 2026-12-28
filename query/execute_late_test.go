@@ -223,7 +223,7 @@ func TestLateMaterializationSnapshot(t *testing.T) {
 	}
 	docs := lateCorpus(96)
 	for i, doc := range docs {
-		if _, err := collection.Put(fmt.Sprintf("k%03d", i), doc); err != nil {
+		if _, err := collection.Put(fmt.Appendf(nil, "k%03d", i), doc); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -236,7 +236,7 @@ func TestLateMaterializationSnapshot(t *testing.T) {
 	// own live order, which Range defines. Comparing against it checks the
 	// gathered values and their order at once.
 	var survivors [][]byte
-	snapshot.Range(func(_ string, value vibejson.RawValue) bool {
+	snapshot.Range(func(_ []byte, value vibejson.RawValue) bool {
 		survivors = append(survivors, append([]byte(nil), value.Bytes()...))
 		return true
 	})

@@ -23,7 +23,7 @@ func durableGroupedCorpus(tb testing.TB, n int) *durable.Snapshot {
 			`{"id":%d,"low":"grp-%02d","med":"grp-%04d","high":"grp-%05d","amount":%d}`,
 			i, i%16, i%512, i%10000, (i*17)%1000,
 		)
-		if _, err := source.Put(fmt.Sprintf("k-%07d", i), doc); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "k-%07d", i), doc); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -98,7 +98,7 @@ func durableIntegerGroupedCorpus(tb testing.TB, n int) *durable.Snapshot {
 			`{"id":%d,"low":%d,"med":%d,"high":%d,"amount":%d}`,
 			i, i%16, i%512, i%10000, (i*17)%1000,
 		)
-		if _, err := source.Put(fmt.Sprintf("k-%07d", i), doc); err != nil {
+		if _, err := source.Put(fmt.Appendf(nil, "k-%07d", i), doc); err != nil {
 			tb.Fatal(err)
 		}
 	}

@@ -23,7 +23,7 @@ func existsScalarDatabase(t testing.TB) *store.Database {
 			t.Fatal(err)
 		}
 		for i, doc := range docs {
-			if _, err := coll.Put(fmt.Sprintf("%s%03d", name, i), []byte(doc)); err != nil {
+			if _, err := coll.Put(fmt.Appendf(nil, "%s%03d", name, i), []byte(doc)); err != nil {
 				t.Fatal(err)
 			}
 		}

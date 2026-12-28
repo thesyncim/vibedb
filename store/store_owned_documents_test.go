@@ -146,11 +146,11 @@ func TestStoreBuilderCompactRefsRecoverTrimmedRoot(t *testing.T) {
 			if collection.state.Load().mappedDocs.compactRefs == nil {
 				t.Fatal("small publication did not select compact refs")
 			}
-			index, ok := collection.Get("k1")
+			index, ok := collection.Get([]byte("k1"))
 			if !ok || string(index.Root().Raw().Bytes()) != tc.root {
 				t.Fatalf("trimmed root = (%q, %v), want %q", index.Root().Raw().Bytes(), ok, tc.root)
 			}
-			if raw, ok := collection.GetRaw("k1"); !ok || string(raw.Bytes()) != tc.source {
+			if raw, ok := collection.GetRaw([]byte("k1")); !ok || string(raw.Bytes()) != tc.source {
 				t.Fatalf("exact source = (%q, %v), want %q", raw.Bytes(), ok, tc.source)
 			}
 			snap37, _ := collection.Snapshot()
@@ -190,10 +190,10 @@ func TestStorePutRetainsMappedDocumentOwner(t *testing.T) {
 	retained, _ := collection.Snapshot()
 	// One Put per chunk rebuilds every chunk; k1 and k3 are carried by
 	// reference out of the mapped block into the rebuilt chunks.
-	if _, err := collection.Put("k0", []byte(`{"n":10,"pad":"replacement-payload-0"}`)); err != nil {
+	if _, err := collection.Put([]byte("k0"), []byte(`{"n":10,"pad":"replacement-payload-0"}`)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := collection.Put("k2", []byte(`{"n":12,"pad":"replacement-payload-2"}`)); err != nil {
+	if _, err := collection.Put([]byte("k2"), []byte(`{"n":12,"pad":"replacement-payload-2"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if state := collection.state.Load(); state.mappedDocs == nil {
@@ -207,12 +207,12 @@ func TestStorePutRetainsMappedDocumentOwner(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	for _, key := range []string{"k1", "k3"} {
-		if raw, ok := collection.GetRaw(key); !ok || string(raw.Bytes()) != docs[key] {
+		if raw, ok := collection.GetRaw([]byte(key)); !ok || string(raw.Bytes()) != docs[key] {
 			t.Fatalf("carried row %s after GC = (%q, %v), want %q", key, raw.Bytes(), ok, docs[key])
 		}
 	}
 	for _, key := range []string{"k0", "k2"} {
-		if raw, ok := retained.GetRaw(key); !ok || string(raw.Bytes()) != docs[key] {
+		if raw, ok := retained.GetRaw([]byte(key)); !ok || string(raw.Bytes()) != docs[key] {
 			t.Fatalf("retained %s after GC = (%q, %v), want %q", key, raw.Bytes(), ok, docs[key])
 		}
 	}
@@ -238,7 +238,7 @@ func buildOwnedLayoutTable(t *testing.T, doc string, rows int) *Table {
 
 func assertOwnedTable(t *testing.T, collection *Table, key, want, pointer string) {
 	t.Helper()
-	index, ok := collection.Get(key)
+	index, ok := collection.Get([]byte(key))
 	if !ok || string(index.Root().Raw().Bytes()) != want {
 		t.Fatalf("Get(%q) = (%q, %v)", key, index.Root().Raw().Bytes(), ok)
 	}

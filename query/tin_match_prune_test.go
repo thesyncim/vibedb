@@ -235,7 +235,7 @@ func TestSQLMatchExactSkipCoversMutations(t *testing.T) {
 	put := func(key, body string) {
 		t.Helper()
 		doc := `{"id":"` + key + `","body":` + body + `}`
-		if _, err := coll.Put(key, []byte(doc)); err != nil {
+		if _, err := coll.Put([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -248,10 +248,10 @@ func TestSQLMatchExactSkipCoversMutations(t *testing.T) {
 	put("k7", `"alpha zeta"`)
 	put("k8", `"beta"`)
 	put("k8", `"alpha epsilon"`)
-	if _, err := coll.Delete("k7"); err != nil {
+	if _, err := coll.Delete([]byte("k7")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := coll.Put("k9", []byte(`{"id":"k9"}`)); err != nil {
+	if _, err := coll.Put([]byte("k9"), []byte(`{"id":"k9"}`)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := coll.CreateIndex(store.IndexDefinition{
@@ -337,7 +337,7 @@ func TestSQLMatchParseReuseAcrossSnapshots(t *testing.T) {
 	if n := alloctest.PerRun(20, func() { run(snap1) }); n > 1 {
 		t.Fatalf("repeat execution allocates %.1f times, want <= 1", n)
 	}
-	if _, err := coll.Put("d009", []byte(`{"id":"d009","body":"luxury yachts"}`)); err != nil {
+	if _, err := coll.Put([]byte("d009"), []byte(`{"id":"d009","body":"luxury yachts"}`)); err != nil {
 		t.Fatal(err)
 	}
 	snap2 := db.Snapshot()

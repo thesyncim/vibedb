@@ -765,7 +765,7 @@ func TestStoreShapeTapeHeaderSlabAllocOnlyWhenConforming(t *testing.T) {
 		t.Helper()
 		collection := &Table{Options: Options{ChunkDocuments: 8, ShapeTapes: true}}
 		for i := range 64 {
-			if _, err := collection.Put(fmt.Sprintf("k%02d", i), []byte(doc(i))); err != nil {
+			if _, err := collection.Put(fmt.Appendf(nil, "k%02d", i), []byte(doc(i))); err != nil {
 				t.Fatal(err)
 			}
 		}

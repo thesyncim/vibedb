@@ -281,7 +281,7 @@ func TestSQLRelationSpoolPreservesExactOwnedValuesAndMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := docs.Put("one", []byte(
+	if _, err := docs.Put([]byte("one"), []byte(
 		`{"explicit":null,"decimal":12345678901234567890.0100,`+
 			`"nested":{"a":[true,{"x":2}]},"escaped":"line\nend"}`,
 	)); err != nil {
