@@ -889,6 +889,23 @@ func TestSyncJournalShrinksBackToNominalAfterCheckpoint(t *testing.T) {
 			shrunkInfo.Size(), compactSize, grownInfo.Size())
 	}
 
+	// Normal adaptive growth within nominalMaxCapacity must not trigger a
+	// redundant second ShrinkCapacity back to compactCapacity on Flush.
+	inBandCap := min(nominalMaxCapacity, compactCapacity*4)
+	if err := collection.journal.GrowCapacity(inBandCap, collection.journalPowerSafe); err != nil {
+		t.Fatalf("in-band GrowCapacity: %v", err)
+	}
+	if _, err := collection.Put([]byte("in-band"), []byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("in-band Put: %v", err)
+	}
+	if err := collection.Flush(); err != nil {
+		t.Fatalf("in-band Flush: %v", err)
+	}
+	if got := collection.journal.Header().Capacity; got != inBandCap/2 && inBandCap > compactCapacity {
+		t.Fatalf("in-band post-recycle capacity = %d, want halved %d (not double-shrunk to %d)",
+			got, inBandCap/2, compactCapacity)
+	}
+
 	// Follow-up small write and reopen must succeed cleanly on the shrunk journal.
 	const followUp = `{"ok":true}`
 	if _, err := collection.Put([]byte("after-shrink"), []byte(followUp)); err != nil {

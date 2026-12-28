@@ -2,6 +2,8 @@ package storeio
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -182,6 +184,89 @@ func TestCompactPrimaryScanFastClearBorrowedAcrossShapes(t *testing.T) {
 	for i := range f.fixedOps {
 		if f.fixedOps[i].data != nil || f.extOps[i].data != nil {
 			t.Fatalf("stream %d retained borrowed data", i)
+		}
+	}
+}
+
+func TestCompactPrimaryScanFastSkipBaseRowAndCachedOrdinals(t *testing.T) {
+	// Include enough rows to cross a compactStreamRestart (64-row) boundary,
+	// with multiple shapes interleaved so ordinal caching must stay exact.
+	const n = 96
+	records := make([]CommonPrimaryLeafRecord, n)
+	for i := range n {
+		tags := `["a"]`
+		switch i % 3 {
+		case 1:
+			tags = `["a","b"]`
+		case 2:
+			tags = `["a","b","c"]`
+		}
+		doc := fmt.Sprintf(`{"country":"%c%c","id":%d,"score":%d,"tags":%s}`,
+			'A'+byte(i%10), 'A'+byte((i*3)%10), i, (i*37)%1000, tags)
+		records[i] = CommonPrimaryLeafRecord{
+			Key:   []byte(fmt.Sprintf("doc:%08d", i)),
+			Value: CommonPrimaryLeafValue{Inline: []byte(doc)},
+		}
+	}
+	_, view := buildCompactPrimaryTestStripeView(t, records, 1)
+	cursor := PrimaryGraphCursor{
+		leaf:       view,
+		leafBucket: 0,
+		shapeBlock: -1,
+	}
+	var dec CompactPrimaryScanDecoder
+	var fast CompactPrimaryScanFast
+
+	skip := map[int]bool{0: true, 3: true, 12: true, 63: true, 64: true, 65: true, 80: true}
+	var got [n]bool
+	visit := func(k, v []byte) error {
+		for i := range n {
+			if bytes.Equal(k, records[i].Key) {
+				if !bytes.Equal(v, records[i].Value.Inline) {
+					return fmt.Errorf("row %d value mismatch: got %q want %q", i, v, records[i].Value.Inline)
+				}
+				if got[i] {
+					return fmt.Errorf("row %d visited twice", i)
+				}
+				got[i] = true
+				return nil
+			}
+		}
+		return fmt.Errorf("unexpected key %q", k)
+	}
+
+	// Verify stale key fails closed without advancing cursor or decoder.
+	if err := cursor.ConsumeCurrentLeafBaseFast(&dec, &fast, []byte("doc:99999999")); !errors.Is(err, ErrCommonPrimaryLeafCorrupt) {
+		t.Fatalf("stale key err = %v, want ErrCommonPrimaryLeafCorrupt", err)
+	}
+	if cursor.row != 0 {
+		t.Fatalf("cursor advanced after stale key: row=%d", cursor.row)
+	}
+
+	for i := range n {
+		if !skip[i] {
+			continue
+		}
+		if _, _, err := cursor.VisitCurrentLeafInlineUntilFast(&dec, &fast, i, visit); err != nil {
+			t.Fatalf("drain until %d: %v", i, err)
+		}
+		if err := cursor.ConsumeCurrentLeafBaseFast(&dec, &fast, records[i].Key); err != nil {
+			t.Fatalf("skip row %d: %v", i, err)
+		}
+		if i == 12 || i == 64 {
+			wantBlock := i / compactStreamRestart
+			if cursor.shapeBlock != wantBlock || cursor.row != i+1 {
+				t.Fatalf("after skip %d: shapeBlock=%d row=%d (supported=%v keyArith=%v extSeq=%d maxRow=%d extMask=%#x keyNext=%d lastRow=%d shapes=%d), want %d, %d",
+					i, cursor.shapeBlock, cursor.row, dec.supported, fast.keyArith, fast.extSeqUsed, fast.maxRowBytes, fast.extMask, dec.keyState.next, dec.lastRow, view.shapeCount, wantBlock, i+1)
+			}
+		}
+	}
+	if _, _, err := cursor.VisitCurrentLeafInlineUntilFast(&dec, &fast, n, visit); err != nil {
+		t.Fatalf("drain tail: %v", err)
+	}
+	for i := range n {
+		if got[i] == skip[i] {
+			t.Fatalf("row %d visited=%v skipped=%v", i, got[i], skip[i])
 		}
 	}
 }

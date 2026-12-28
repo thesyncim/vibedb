@@ -1,16 +1,209 @@
 package storeio
 
-import "encoding/binary"
+import (
+	"bytes"
+	"encoding/binary"
+)
+
+func (v *CompactPrimaryStripeView) loadBlockOrdinals(
+	row int,
+	shapeBlock *int,
+	shapeSeen *[primaryGraphSequentialShapeSlots]uint8,
+	next []int,
+) bool {
+	if shapeBlock == nil || shapeSeen == nil || len(next) > len(shapeSeen) {
+		return false
+	}
+	block := row / compactStreamRestart
+	if *shapeBlock != block {
+		return false
+	}
+	off := block * v.shapeCount * 2
+	for s := range v.shapeCount {
+		next[s] = int(binary.LittleEndian.Uint16(v.rankTable[off+s*2:])) + int(shapeSeen[s])
+	}
+	return true
+}
+
+func (v *CompactPrimaryStripeView) saveBlockOrdinals(
+	row int,
+	shapeBlock *int,
+	shapeSeen *[primaryGraphSequentialShapeSlots]uint8,
+	next []int,
+) {
+	if shapeBlock == nil || shapeSeen == nil {
+		return
+	}
+	if len(next) <= 1 || len(next) > len(shapeSeen) || row >= v.rows {
+		*shapeBlock = -1
+		return
+	}
+	block := row / compactStreamRestart
+	if row%compactStreamRestart == 0 {
+		clear(shapeSeen[:v.shapeCount])
+		*shapeBlock = block
+		return
+	}
+	off := block * v.shapeCount * 2
+	for s := range v.shapeCount {
+		base := int(binary.LittleEndian.Uint16(v.rankTable[off+s*2:]))
+		diff := next[s] - base
+		if diff < 0 || diff > compactStreamRestart {
+			*shapeBlock = -1
+			return
+		}
+		shapeSeen[s] = uint8(diff)
+	}
+	*shapeBlock = block
+}
+
+// skipBaseRow validates expectedKey and advances sequential key and shape
+// ordinal state past one overwritten or deleted base row without decoding its
+// value. It returns handled=false when the leaf needs the general cursor path.
+func (f *CompactPrimaryScanFast) skipBaseRow(
+	d *CompactPrimaryScanDecoder,
+	v *CompactPrimaryStripeView,
+	bucket BucketID,
+	row int,
+	expectedKey []byte,
+	shapeBlock *int,
+	shapeSeen *[primaryGraphSequentialShapeSlots]uint8,
+) (bool, error) {
+	if f == nil || d == nil || v == nil {
+		return false, nil
+	}
+	if d.prepared && d.bucket == bucket &&
+		d.generation == v.header.Generation && row <= d.lastRow {
+		d.prepared = false
+		f.prepared = false
+		if shapeBlock != nil {
+			*shapeBlock = -1
+		}
+	}
+	d.prepare(v, bucket)
+	f.prepare(d, v, bucket)
+	if !d.supported || !f.keyArith || f.extSeqUsed != 0 ||
+		len(v.overflow) != 0 || row < 0 || row >= v.rows ||
+		row >= d.key.count || row != d.keyState.next ||
+		v.shapeCount > len(d.shapes) {
+		return false, nil
+	}
+	value := d.keyBase + int64(row)*d.keyStep
+	keyCap := int64(100_000_000)
+	if d.keyWidth == 9 {
+		keyCap = 1_000_000_000
+	}
+	if value < 0 || value >= keyCap {
+		return false, nil
+	}
+	kp, ks, kw := d.keyPrefix, d.keySuffix, int(d.keyWidth)
+	if len(expectedKey) != len(kp)+kw+len(ks) ||
+		!bytes.Equal(expectedKey[:len(kp)], kp) ||
+		(len(ks) != 0 && !bytes.Equal(expectedKey[len(kp)+kw:], ks)) {
+		return false, ErrCommonPrimaryLeafCorrupt
+	}
+	var digits [9]byte
+	if kw == 8 {
+		writeFixedUint8Fast(digits[:8], uint32(value))
+	} else {
+		writeFixedUint9Fast(digits[:9], uint32(value))
+	}
+	if !bytes.Equal(expectedKey[len(kp):len(kp)+kw], digits[:kw]) {
+		return false, ErrCommonPrimaryLeafCorrupt
+	}
+	shape := 0
+	if v.shapeCount != 1 {
+		shape = v.rowShape(row)
+		if shape < 0 || shape >= v.shapeCount {
+			return false, ErrCommonPrimaryLeafCorrupt
+		}
+	}
+	if d.shapeMaxRow[shape] == 0 && (shape >= 64 || f.extMask&(1<<uint(shape)) == 0) && !v.hasVCC1() {
+		return false, nil
+	}
+	block := row / compactStreamRestart
+	haveBlockCache := v.shapeCount > 1 && v.shapeCount <= len(shapeSeen) &&
+		shapeBlock != nil && shapeSeen != nil && *shapeBlock == block
+	ordinal := -1
+	if v.shapeCount == 1 {
+		ordinal = row
+	} else if haveBlockCache {
+		base := int(binary.LittleEndian.Uint16(v.rankTable[(block*v.shapeCount+shape)*2:]))
+		seen := shapeSeen[shape]
+		if seen == compactStreamRestart {
+			return false, ErrCommonPrimaryLeafCorrupt
+		}
+		ordinal = base + int(seen)
+		if ordinal >= int(d.shapeRows[shape]) {
+			return false, ErrCommonPrimaryLeafCorrupt
+		}
+	}
+	if d.shapeMaxRow[shape] != 0 {
+		if ordinal < 0 {
+			ordinal = v.shapeOrdinal(row, shape)
+			if ordinal < 0 {
+				return false, ErrCommonPrimaryLeafCorrupt
+			}
+		}
+		meta := &d.shapes[shape]
+		firstStream := int(meta.first)
+		holes := int(meta.holes)
+		for hole := range holes {
+			streamAt := firstStream + hole
+			fast := &d.streamFast[streamAt]
+			sv := &d.streamView[streamAt]
+			if fast.kind == scanHoleRankAffine {
+				if row >= sv.count {
+					return false, ErrCommonPrimaryLeafCorrupt
+				}
+				d.streams[streamAt].next = row + 1
+			} else {
+				if ordinal >= sv.count {
+					return false, ErrCommonPrimaryLeafCorrupt
+				}
+				d.streams[streamAt].next = ordinal + 1
+			}
+		}
+	}
+	d.keyState.value = value
+	d.keyState.next = row + 1
+	d.lastRow = row
+	if haveBlockCache {
+		shapeSeen[shape]++
+		if (row+1)%compactStreamRestart == 0 {
+			*shapeBlock = -1
+		}
+	} else if shapeBlock != nil && v.shapeCount > 1 {
+		*shapeBlock = -1
+	}
+	return true, nil
+}
 
 // drainLeaf drains [startRow, limit) of a zero-overflow compact leaf. On
 // fallback the first unhandled row is still pending. A callback error consumes
 // its row, so a caller can resume at the returned position in either case.
+// When shapeBlock and shapeSeen are non-nil, they are read and kept exact for
+// the returned row (or set to -1 on fallback/error) so mixed overlay scans do
+// not re-scan the restart block on every span.
 func (f *CompactPrimaryScanFast) drainLeaf(
 	d *CompactPrimaryScanDecoder,
 	dst []byte,
 	v *CompactPrimaryStripeView,
 	bucket BucketID,
 	startRow, limit int,
+	fn func(key, value []byte) error,
+) ([]byte, int, bool, error) {
+	return f.drainLeafWithBlock(d, dst, v, bucket, startRow, limit, nil, nil, fn)
+}
+
+func (f *CompactPrimaryScanFast) drainLeafWithBlock(
+	d *CompactPrimaryScanDecoder,
+	dst []byte,
+	v *CompactPrimaryStripeView,
+	bucket BucketID,
+	startRow, limit int,
+	shapeBlock *int,
+	shapeSeen *[primaryGraphSequentialShapeSlots]uint8,
 	fn func(key, value []byte) error,
 ) ([]byte, int, bool, error) {
 	if f == nil || d == nil || v == nil || startRow >= limit {
@@ -20,12 +213,18 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 		d.generation == v.header.Generation && startRow <= d.lastRow {
 		d.prepared = false
 		f.prepared = false
+		if shapeBlock != nil {
+			*shapeBlock = -1
+		}
 	}
 	d.prepare(v, bucket)
 	f.prepare(d, v, bucket)
 	if !d.supported || !f.keyArith || f.maxRowBytes == 0 ||
 		startRow != d.keyState.next || limit > d.key.count || limit > int(d.leafRows) ||
 		v.shapeCount > len(d.shapes) {
+		if shapeBlock != nil {
+			*shapeBlock = -1
+		}
 		return dst, startRow, false, nil
 	}
 	firstKey := d.keyBase + int64(startRow)*d.keyStep
@@ -35,10 +234,16 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 		keyCap = 1_000_000_000
 	}
 	if firstKey < 0 || lastKey < 0 || firstKey >= keyCap || lastKey >= keyCap {
+		if shapeBlock != nil {
+			*shapeBlock = -1
+		}
 		return dst, startRow, false, nil
 	}
 	for s := range v.shapeCount {
 		if d.shapeMaxRow[s] == 0 && f.extMask&(1<<uint(s)) == 0 {
+			if shapeBlock != nil {
+				*shapeBlock = -1
+			}
 			return dst, startRow, false, nil
 		}
 	}
@@ -48,17 +253,22 @@ func (f *CompactPrimaryScanFast) drainLeaf(
 	handled := true
 	var err error
 	if f.canDrainShape10(v, d.keyWidth) {
-		out, row, handled, err = f.drainShape10(d, v, out, keyEnd, row, limit, firstKey, fn)
+		out, row, handled, err = f.drainShape10(d, v, out, keyEnd, row, limit, firstKey, shapeBlock, shapeSeen, fn)
 	} else {
 		if v.shapeCount == 1 && f.fixedMask&1 == 0 && f.extCompiledMask&1 != 0 && limit <= int(d.shapeRows[0]) {
 			row, err = f.drainSingleCompiled(d, out, keyEnd, row, limit, firstKey, fn)
 		}
 		if err == nil && row < limit {
-			out, row, handled, err = f.drainRows(d, v, out, keyEnd, row, limit, fn)
+			out, row, handled, err = f.drainRows(d, v, out, keyEnd, row, limit, shapeBlock, shapeSeen, fn)
 		}
 	}
 	if handled {
 		d.keyState.value = d.keyBase + int64(row-1)*d.keyStep
+	} else if shapeBlock != nil {
+		*shapeBlock = -1
+	}
+	if err != nil && shapeBlock != nil {
+		*shapeBlock = -1
 	}
 	d.keyState.next = row
 	d.lastRow = row - 1
@@ -101,11 +311,19 @@ func (f *CompactPrimaryScanFast) drainSingleCompiled(
 	limit = min(limit, int(plan.safeOrd))
 	digits := out[len(d.keyPrefix):]
 	width, step := d.keyWidth, d.keyStep
+	pair := 100
+	pairDst := digits[width-2 : width]
 	for ; row < limit; row++ {
-		if width == 8 {
-			writeFixedUint8Fast(digits, uint32(key))
+		if step == 1 && pair < 100 {
+			binary.LittleEndian.PutUint16(pairDst, canonicalDecimalPairU16[pair])
+			pair++
 		} else {
-			writeFixedUint9Fast(digits, uint32(key))
+			if width == 8 {
+				writeFixedUint8Fast(digits, uint32(key))
+			} else {
+				writeFixedUint9Fast(digits, uint32(key))
+			}
+			pair = int(uint32(key)%100) + 1
 		}
 		pos, ok := f.emitCompiledRowFast(out, keyEnd, plan, row, row, f.dictOL[:], d.fragments[:], f.skelBuf[:])
 		if !ok {
@@ -154,7 +372,9 @@ func (v *CompactPrimaryStripeView) initDrainOrdinals(row int, next []int) bool {
 // the inner loop. Sequential keys usually need just the last two digits updated.
 func (f *CompactPrimaryScanFast) drainShape10(
 	d *CompactPrimaryScanDecoder, v *CompactPrimaryStripeView, out []byte,
-	keyEnd, row, limit int, key int64, fn func(key, value []byte) error,
+	keyEnd, row, limit int, key int64,
+	shapeBlock *int, shapeSeen *[primaryGraphSequentialShapeSlots]uint8,
+	fn func(key, value []byte) error,
 ) ([]byte, int, bool, error) {
 	var next, safe, rows [4]int
 	count, codes := v.shapeCount, v.shapeCodes
@@ -170,7 +390,10 @@ func (f *CompactPrimaryScanFast) drainShape10(
 	pairDst := out[prefix+6 : prefix+8]
 	keySlice, valSlice := out[:keyEnd:keyEnd], out[keyEnd:]
 	for row < limit {
-		if !v.initDrainOrdinals(row, next[:]) {
+		if !v.loadBlockOrdinals(row, shapeBlock, shapeSeen, next[:count]) && !v.initDrainOrdinals(row, next[:]) {
+			if shapeBlock != nil {
+				*shapeBlock = -1
+			}
 			return out, row, false, nil
 		}
 		end := min((row/compactStreamRestart+1)*compactStreamRestart, limit)
@@ -320,21 +543,29 @@ func (f *CompactPrimaryScanFast) drainShape10(
 			row++
 		}
 	}
+	v.saveBlockOrdinals(row, shapeBlock, shapeSeen, next[:count])
 	return out, row, true, nil
 }
 
 func (f *CompactPrimaryScanFast) drainRows(
 	d *CompactPrimaryScanDecoder, v *CompactPrimaryStripeView, out []byte,
-	keyEnd, row, limit int, fn func(key, value []byte) error,
+	keyEnd, row, limit int,
+	shapeBlock *int, shapeSeen *[primaryGraphSequentialShapeSlots]uint8,
+	fn func(key, value []byte) error,
 ) ([]byte, int, bool, error) {
 	key, step := d.keyBase+int64(row)*d.keyStep, d.keyStep
 	prefix, width := len(d.keyPrefix), d.keyWidth
 	count, codes, bits := v.shapeCount, v.shapeCodes, v.shapeWidth
 	dateLimit := int32(compactDaysBeforeYear(10_000))
+	pair := 100
+	pairDst := out[prefix+int(width)-2 : prefix+int(width)]
 	var next [compactPrimaryScanShapes]int
 	for row < limit {
 		end := min((row/compactStreamRestart+1)*compactStreamRestart, limit)
-		if count != 1 && !v.initDrainOrdinals(row, next[:]) {
+		if count != 1 && !v.loadBlockOrdinals(row, shapeBlock, shapeSeen, next[:count]) && !v.initDrainOrdinals(row, next[:]) {
+			if shapeBlock != nil {
+				*shapeBlock = -1
+			}
 			return out, row, false, nil
 		}
 		for ; row < end; row++ {
@@ -354,10 +585,16 @@ func (f *CompactPrimaryScanFast) drainRows(
 			if ordinal >= int(d.shapeRows[shape]) {
 				return out, row, false, nil
 			}
-			if width == 8 {
-				writeFixedUint8Fast(out[prefix:], uint32(key))
+			if step == 1 && pair < 100 {
+				binary.LittleEndian.PutUint16(pairDst, canonicalDecimalPairU16[pair])
+				pair++
 			} else {
-				writeFixedUint9Fast(out[prefix:], uint32(key))
+				if width == 8 {
+					writeFixedUint8Fast(out[prefix:], uint32(key))
+				} else {
+					writeFixedUint9Fast(out[prefix:], uint32(key))
+				}
+				pair = int(uint32(key)%100) + 1
 			}
 
 			var pos int
@@ -377,8 +614,10 @@ func (f *CompactPrimaryScanFast) drainRows(
 				}
 			case f.extMask&(1<<uint(shape)) != 0:
 				out, pos, ok = f.appendExtRow(d, out, keyEnd, shape, row, ordinal, f.dictOL[:], d.fragments[:], dateLimit)
+				pairDst = out[prefix+int(width)-2 : prefix+int(width)]
 			default:
 				out, pos, ok = f.emitFragmentRow(d, out, keyEnd, shape, row, ordinal, dateLimit)
+				pairDst = out[prefix+int(width)-2 : prefix+int(width)]
 			}
 			if !ok {
 				return out, row, false, nil
@@ -388,6 +627,11 @@ func (f *CompactPrimaryScanFast) drainRows(
 				return out, row + 1, true, err
 			}
 		}
+	}
+	if count > 1 {
+		v.saveBlockOrdinals(row, shapeBlock, shapeSeen, next[:count])
+	} else if shapeBlock != nil {
+		*shapeBlock = -1
 	}
 	return out, row, true, nil
 }
