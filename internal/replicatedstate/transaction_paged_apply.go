@@ -390,27 +390,13 @@ func (m *Machine) planTargetReleasePage(
 		}
 		existing.AffectedRows += affectedRows
 	}
-	var removedMutation, removedIntent uint64
 	var count int
 	for _, payload := range batches {
 		count += payload.Batch.MutationCount()
 	}
-	intents := plan.intentRows(count, len(batches))
-	for _, payload := range batches {
-		key, n, keyErr := payload.RowKey()
-		if keyErr != nil {
-			return transactionCommandPlan{}, keyErr
-		}
-		plan.rows = append(plan.rows, newTransactionDelete(key[:n]))
-		removedMutation += uint64(n + len(payload.Bytes()))
-		mutations := payload.Batch.Mutations()
-		for mutations.Next() {
-			n, err := intents.remove(&plan, payload.Relation, mutations.Mutation().Key)
-			if err != nil {
-				return transactionCommandPlan{}, err
-			}
-			removedIntent += n
-		}
+	removedMutation, removedIntent, err := removePayloadIntents(&plan, batches, count)
+	if err != nil {
+		return transactionCommandPlan{}, err
 	}
 	if removedMutation > existing.ResidentMutationBytes || removedIntent > existing.ResidentIntentBytes {
 		return transactionCommandPlan{}, fmt.Errorf("%w: paged release accounting", ErrTransactionStateCorrupt)
@@ -437,16 +423,9 @@ func (m *Machine) planTargetReleasePage(
 	// Leaving the staged state drops the page chain; the digest slot then
 	// holds the prepare command digest, which is zero for an unvoted target.
 	existing.PageChain = distributedtxn.Digest{}
-	existing.stampWitness(control, commandDigest, applied, ResultApplied)
-	encoded, err := AppendTransactionControl(nil, existing)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
 	plan.delta.payloadRows = -int64(len(batches))
 	plan.delta.residentByte = -int64(removedMutation + removedIntent)
-	plan.command.resultCode = ResultApplied
-	return plan, nil
+	return putWitnessedControl(plan, existing, control, commandDigest, applied, controlKey)
 }
 
 // loadTransactionPagePayloads reads one page's relation rows with one prefix

@@ -164,11 +164,13 @@ func (s *sessionImageScanner) observeSlot(state *State, key, value []byte) error
 		s.fenceRefs.set(fk, s.fenceRefs.getOrZero(fk, rsFenceKeyHash)+1, rsFenceKeyHash)
 	}
 	if err := validateSessionSlotAgainstHeader(SessionView{
-		Digest: view.SessionDigest, ClientEpoch: summary.epoch,
-		AuthorityClass: summary.authorityClass,
-		HighSequence:   summary.highSequence, RetryWindow: summary.retryWindow,
-		LeaseDeadlineUnixNano: summary.leaseDeadline,
-		PhysicalSlotCount:     summary.physicalSlots, Status: summary.status,
+		Digest: view.SessionDigest,
+		SessionRecord: SessionRecord{
+			ClientEpoch: summary.epoch, AuthorityClass: summary.authorityClass,
+			HighSequence: summary.highSequence, RetryWindow: summary.retryWindow,
+			LeaseDeadlineUnixNano: summary.leaseDeadline,
+			PhysicalSlotCount:     summary.physicalSlots, Status: summary.status,
+		},
 	}, view); err != nil {
 		return err
 	}

@@ -121,13 +121,8 @@ func AppendManifestTransition(dst []byte, t ManifestTransition) ([]byte, error) 
 	if total > MaxManifestTransitionBytes {
 		return dst, fmt.Errorf("%w: record bound", ErrManifestTransition)
 	}
-	start := len(dst)
-	dst = appendZeroBytes(dst, total)
-	frame := dst[start:]
-	copy(frame[:8], manifestTransitionMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], manifestTransitionFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], manifestTransitionHeaderBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
+	var frame []byte
+	dst, frame = initRecordFrame(dst, total, manifestTransitionMagic, manifestTransitionFormat, manifestTransitionHeaderBytes)
 	frame[16] = byte(t.Op)
 	frame[17] = kind
 	binary.LittleEndian.PutUint16(frame[18:20], uint16(t.Relation))
@@ -158,13 +153,9 @@ func AppendManifestTransition(dst []byte, t ManifestTransition) ([]byte, error) 
 
 // OpenManifestTransition validates data and returns a view borrowing it.
 func OpenManifestTransition(data []byte) (ManifestTransitionView, error) {
-	if len(data) < manifestTransitionHeaderBytes+recordChecksumLen ||
-		len(data) > MaxManifestTransitionBytes || !IsManifestTransition(data) ||
-		binary.LittleEndian.Uint16(data[8:10]) != manifestTransitionFormat ||
-		binary.LittleEndian.Uint16(data[10:12]) != manifestTransitionHeaderBytes ||
-		binary.LittleEndian.Uint32(data[12:16]) != uint32(len(data)) ||
-		!allZero(data[20:24]) || !allZero(data[236:manifestTransitionHeaderBytes]) ||
-		!verifyRecord(data, manifestTransitionChecksumDomain) {
+	if !validRecordEnvelope(data, manifestTransitionHeaderBytes+recordChecksumLen, MaxManifestTransitionBytes,
+		manifestTransitionMagic, manifestTransitionFormat, manifestTransitionHeaderBytes, manifestTransitionChecksumDomain) ||
+		!allZero(data[20:24]) || !allZero(data[236:manifestTransitionHeaderBytes]) {
 		return ManifestTransitionView{}, fmt.Errorf("%w: envelope", ErrManifestTransition)
 	}
 	view := ManifestTransitionView{raw: data}

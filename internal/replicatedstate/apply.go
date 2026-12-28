@@ -377,16 +377,13 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		defer m.releaseMutationPlan()
-		if err := m.checkUsable(); err != nil {
+		meta, err := m.prepareAdmissionLocked(ErrSchemaTransition)
+		if err != nil {
 			return err
-		}
-		if !m.initialized || m.state.Applied == math.MaxUint64-1 {
-			return ErrSchemaTransition
 		}
 		if _, err := m.schemaTransitionOutcome(transition); err != nil {
 			return err
 		}
-		meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
 		next := m.nextState(meta, RecordSchema, m.entryHasher.sum(meta, transition.Bytes()))
 		next.Binding = schemaTransitionBinding(transition)
 		next.ApplyContractDigest = transition.ToApplyContract
@@ -406,17 +403,14 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		defer m.releaseMutationPlan()
-		if err := m.checkUsable(); err != nil {
+		meta, err := m.prepareAdmissionLocked(ErrAdmissionBound)
+		if err != nil {
 			return err
-		}
-		if !m.initialized || m.state.Applied == math.MaxUint64-1 {
-			return ErrAdmissionBound
 		}
 		binding, err := m.ownershipTransitionBinding(transition)
 		if err != nil {
 			return err
 		}
-		meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
 		next := m.nextState(meta, RecordOwnership, m.entryHasher.sum(meta, transition.Bytes()))
 		next.Binding = binding
 		rows, err := archiveSessionFence(m.state, &next)
@@ -432,11 +426,9 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer m.releaseMutationPlan()
-	if err := m.checkUsable(); err != nil {
+	meta, err := m.prepareAdmissionLocked(ErrAdmissionBound)
+	if err != nil {
 		return err
-	}
-	if !m.initialized || m.state.Applied == math.MaxUint64-1 {
-		return ErrAdmissionBound
 	}
 	if !m.immutableBindingMatches(command) {
 		return ErrWrongBinding
@@ -444,7 +436,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 	systemBase, relationSnapshots := m.liveBundleApplyCutLocked()
 	if command.Kind() == replication.CommandRequestLedger {
 		ledgerPlan, planErr := m.planRequestLedgerCommand(
-			command, m.state.Applied+1, m.state.CommitClock, m.state, systemBase,
+			command, meta.Index, m.state.CommitClock, m.state, systemBase,
 		)
 		if planErr != nil {
 			if errors.Is(planErr, ErrAdmissionBound) {
@@ -452,13 +444,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 			}
 			return m.fail(planErr)
 		}
-		next := m.nextState(
-			raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal},
-			RecordNormal, m.entryHasher.sum(
-				raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal},
-				command.Bytes(),
-			),
-		)
+		next := m.nextState(meta, RecordNormal, m.entryHasher.sum(meta, command.Bytes()))
 		if stateErr := errors.Join(next.applyRequestLedgerDelta(ledgerPlan.delta), next.applyExecutionPinDelta(ledgerPlan.pinDelta), next.applyRequestLedgerSessionReclaim(ledgerPlan)); stateErr != nil {
 			return m.fail(stateErr)
 		}
@@ -545,56 +531,37 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 		return &RequestConflictError{Key: plan.sessionDigest}
 	case plan.refusal != nil:
 		return plan.refusal
-	case plan.exactDuplicate:
-		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
-	case plan.release:
+	case plan.exactDuplicate, plan.release:
 		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
 	case plan.resultCode == ResultStaleFence:
-		// A catalog write can lose admission to the membership change it is
-		// coordinating. Commit only its already-planned failure completion so
-		// an exact unknown retry can settle. The mutation plan remains empty;
-		// mutableBindingMatchesState still prevents stale data changes.
 		if m.catalogMutationCanSettleStale(command) {
 			return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
 		}
 		return ErrStaleCommand
-	case plan.resultCode == ResultSessionRetired:
-		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
-	case plan.resultCode == ResultSessionOpened:
-		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
-	case plan.resultCode == ResultSessionRenewed:
-		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
-	case plan.resultCode == ResultSessionRevoked:
-		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
-	case plan.resultCode == ResultIntentBusy:
-		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
-	case plan.resultCode == ResultRouteGate:
-		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
 	case plan.resultCode == ResultIndexConflict && command.Kind() == replication.CommandExecutionPin:
 		// The pin's state refuses the transition. It is never proposed, and
 		// it is named apart from a bound so the proposer re-reads the pin.
 		return ErrExecutionPinRefused
-	case plan.resultCode == ResultIndexConflict || ResultDataRefusal(plan.resultCode):
-		// A data refusal (an insert-only put of a present key, a unique,
-		// NOT NULL or type violation) is the same deterministic outcome
-		// against applied state as against an in-flight write, and every
-		// retry meets it again. Admit it so apply commits the refusal and the
-		// writer sees its SQLSTATE instead of a capacity bound.
-		//
-		// A conditional mutation (compare-and-swap, put-absent-or-equal, a unique
-		// global-index locator) that loses against applied state is a
-		// definite data outcome, not a capacity refusal. Admit it so apply
-		// commits the same IndexConflict completion it commits when the
-		// competing write is still in flight at admission: the proposer then
-		// sees one answer for one condition, reloads and retries its swap,
-		// and an exact retry of this request settles from the retained
-		// completion.
+	case plan.resultCode == ResultSessionRetired, plan.resultCode == ResultSessionOpened,
+		plan.resultCode == ResultSessionRenewed, plan.resultCode == ResultSessionRevoked,
+		plan.resultCode == ResultIntentBusy, plan.resultCode == ResultRouteGate,
+		plan.resultCode == ResultIndexConflict, ResultDataRefusal(plan.resultCode):
 		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), nil, plan)
 	case plan.resultCode != ResultApplied:
 		return ErrAdmissionBound
 	default:
 		return m.checkTransitionCapacity(m.hypotheticalState(command, plan), plan.changes, plan)
 	}
+}
+
+func (m *Machine) prepareAdmissionLocked(boundErr error) (raftmodel.ApplyMeta, error) {
+	if err := m.checkUsable(); err != nil {
+		return raftmodel.ApplyMeta{}, err
+	}
+	if !m.initialized || m.state.Applied == math.MaxUint64-1 {
+		return raftmodel.ApplyMeta{}, boundErr
+	}
+	return raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}, nil
 }
 
 func (m *Machine) hypotheticalTransactionState(

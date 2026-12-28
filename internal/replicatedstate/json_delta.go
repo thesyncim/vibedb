@@ -153,14 +153,7 @@ func (s *canonicalMutationScratch) applyJSONColumnPatch(
 			var rawKey []byte
 			rawKey, scratch = jsonDeltaKeyBytes(key, scratch)
 			for addedPos < len(addedOrder) && bytes.Compare(fields[addedOrder[addedPos]].column, rawKey) < 0 {
-				idx := addedOrder[addedPos]
-				if wrote != 0 {
-					updated = append(updated, ',')
-				}
-				updated = append(updated, fields[idx].addedKey...)
-				updated = append(updated, ':')
-				updated = append(updated, fields[idx].rawJSON...)
-				wrote++
+				updated, wrote = appendColumnPatchAdded(updated, fields[addedOrder[addedPos]], wrote)
 				addedPos++
 			}
 		}
@@ -183,17 +176,19 @@ func (s *canonicalMutationScratch) applyJSONColumnPatch(
 		wrote++
 	}
 	for ; addedPos < len(addedOrder); addedPos++ {
-		idx := addedOrder[addedPos]
-		if wrote != 0 {
-			updated = append(updated, ',')
-		}
-		updated = append(updated, fields[idx].addedKey...)
-		updated = append(updated, ':')
-		updated = append(updated, fields[idx].rawJSON...)
-		wrote++
+		updated, wrote = appendColumnPatchAdded(updated, fields[addedOrder[addedPos]], wrote)
 	}
 	updated = append(updated, '}')
 	return updated, ResultApplied
+}
+
+func appendColumnPatchAdded(dst []byte, field jsonColumnPatchField, wrote int) ([]byte, int) {
+	if wrote != 0 {
+		dst = append(dst, ',')
+	}
+	dst = append(dst, field.addedKey...)
+	dst = append(dst, ':')
+	return append(dst, field.rawJSON...), wrote + 1
 }
 
 type jsonInt64DeltaField struct {
@@ -457,9 +452,6 @@ func appendSigned128(dst []byte, neg bool, hi, lo uint64) []byte {
 }
 
 func appendBigJSONIntegerDelta(dst, current []byte, delta int64) ([]byte, bool) {
-	if !jsonIntegerSpelling(current) {
-		return nil, false
-	}
 	var value, term big.Int
 	if _, ok := value.SetString(byteview.String(current), 10); !ok {
 		return nil, false

@@ -44,25 +44,8 @@ func (m *Machine) appendExecutionPinCompletion(
 	if err != nil {
 		return dst, ErrExecutionPinStateCorrupt
 	}
-	resultDigest := replication.CompletionResultDigest(
-		slot.ResultCode, ResultFormatExecutionPin, resultBytes,
-	)
-	return replication.AppendCompletionBytes(dst, replication.CompletionBytes{
-		ClusterID: m.binding.ClusterID, ClusterIncarnation: m.binding.ClusterIncarnation,
-		TopologyRecoveryEpoch: m.binding.TopologyRecoveryEpoch,
-		Distribution:          m.distribution, Shard: m.shard,
-		AllocationGeneration: m.binding.AllocationGeneration,
-		ShardIncarnation:     m.binding.ShardIncarnation, GroupID: m.binding.GroupID,
-		ReplicaSetVersion:      slot.ReplicaSetVersion,
-		ActivePolicyGeneration: slot.ActivePolicyGeneration,
-		ProtectionEpoch:        slot.ProtectionEpoch,
-		RoutingVersion:         slot.RoutingVersion, RouteGeneration: slot.RouteGeneration,
-		Tenant: command.Tenant, ClientID: command.ClientID,
-		ClientEpoch: command.ClientEpoch, ClientSequence: command.ClientSequence,
-		Fingerprint: command.Fingerprint, RetryHome: command.RetryHome,
-		AppliedSequence: slot.AppliedSequence,
-		ResultCode:      slot.ResultCode, ResultFormat: ResultFormatExecutionPin,
-		Storage: replication.CompletionInline, ResultLength: executionpin.CompletionBytes,
-		ResultDigest: resultDigest, InlineResult: resultBytes,
-	})
+	return m.appendInlineCompletion(dst, command.Tenant, command.ClientID, command.ClientEpoch, command.ClientSequence,
+		command.Fingerprint, command.RetryHome, slot.ReplicaSetVersion, slot.ActivePolicyGeneration,
+		slot.ProtectionEpoch, slot.RoutingVersion, slot.RouteGeneration, slot.AppliedSequence,
+		slot.ResultCode, ResultFormatExecutionPin, resultBytes)
 }

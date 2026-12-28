@@ -532,42 +532,6 @@ func transactionStateOperationCompatible(
 	}
 }
 
-func transactionMutationValid(mutation replication.Mutation) bool {
-	if len(mutation.Key) == 0 || len(mutation.Key) > replication.MaxMutationKeyBytes {
-		return false
-	}
-	if mutation.Times != nil && (!mutation.Kind.StoresRow() || !mutation.Times.Valid()) {
-		return false
-	}
-	zeroExpected := mutation.ExpectedValueLength == 0 &&
-		mutation.ExpectedValueDigest == (replication.Digest{})
-	switch mutation.Kind {
-	case replication.MutationPutConflict:
-		_, _, ok := replication.OpenConflictValue(mutation.Value)
-		return ok && zeroExpected
-	case replication.MutationJSONInt64Delta:
-		ok := replication.ValidJSONInt64Delta(mutation.Value)
-		return ok && zeroExpected
-	case replication.MutationPut, replication.MutationPutAbsentOrEqual,
-		replication.MutationPutAbsent, replication.MutationPutPresent, replication.MutationPutIfAbsent:
-		return len(mutation.Value) > 0 && len(mutation.Value) <= replication.MaxMutationValueBytes &&
-			zeroExpected
-	case replication.MutationDelete, replication.MutationCheckAbsent:
-		return len(mutation.Value) == 0 && zeroExpected
-	case replication.MutationDeleteDigestEqual, replication.MutationCheckDigestEqual:
-		return len(mutation.Value) == 0 && mutation.ExpectedValueLength > 0 &&
-			mutation.ExpectedValueLength <= replication.MaxMutationValueBytes &&
-			mutation.ExpectedValueDigest != (replication.Digest{})
-	case replication.MutationPutDigestEqual:
-		return len(mutation.Value) > 0 && len(mutation.Value) <= replication.MaxMutationValueBytes &&
-			mutation.ExpectedValueLength > 0 &&
-			mutation.ExpectedValueLength <= replication.MaxMutationValueBytes &&
-			mutation.ExpectedValueDigest != (replication.Digest{})
-	default:
-		return false
-	}
-}
-
 type transactionManifestSegmentMeta struct {
 	Index       uint32
 	FirstTarget uint64

@@ -172,21 +172,16 @@ func (h *retiredTransactionHeap) swap(i, j int) {
 	h.entries[i], h.entries[j] = h.entries[j], h.entries[i]
 	if h.index != nil && len(h.index.slots) > 0 {
 		// Temporarily swap slot pointers matching the already-swapped keys.
-		ki, kj := h.entries[i].key, h.entries[j].key
 		mask := uint64(len(h.index.slots) - 1)
-		var pi, pj uint64
-		for p := rsTxControlKeyHash(ki) & mask; ; p = (p + 1) & mask {
-			if h.index.slots[p] == uint32(j+1) {
-				pi = p
-				break
+		find := func(k [transactionControlStorageKeyBytes]byte, want uint32) uint64 {
+			for p := rsTxControlKeyHash(k) & mask; ; p = (p + 1) & mask {
+				if h.index.slots[p] == want {
+					return p
+				}
 			}
 		}
-		for p := rsTxControlKeyHash(kj) & mask; ; p = (p + 1) & mask {
-			if h.index.slots[p] == uint32(i+1) {
-				pj = p
-				break
-			}
-		}
+		pi := find(h.entries[i].key, uint32(j+1))
+		pj := find(h.entries[j].key, uint32(i+1))
 		h.index.slots[pi] = uint32(i + 1)
 		h.index.slots[pj] = uint32(j + 1)
 	}
@@ -281,13 +276,13 @@ func (r *retiredTransactionControls) reset(entries []retiredTransactionEntry) {
 	}
 	cloned := slices.Clone(entries)
 	slices.SortFunc(cloned, func(a, b retiredTransactionEntry) int {
-		if a.lastApplied != b.lastApplied {
-			if a.lastApplied < b.lastApplied {
-				return -1
-			}
+		if retiredTransactionLess(a, b) {
+			return -1
+		}
+		if retiredTransactionLess(b, a) {
 			return 1
 		}
-		return bytes.Compare(a.key[:], b.key[:])
+		return 0
 	})
 	idx := new(retiredKeyIndex)
 	idx.grow(cloned, rsNextPow2(len(cloned)*2))

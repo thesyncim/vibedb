@@ -97,11 +97,7 @@ func buildSnapshotBaseFromCanonicalBootstrap(
 	if total > MaxSnapshotBaseCertificateBytes {
 		return nil, fmt.Errorf("%w: certificate bytes %d", ErrSnapshotBase, total)
 	}
-	result := make([]byte, total)
-	copy(result[0:8], snapshotBaseMagic[:])
-	binary.LittleEndian.PutUint16(result[8:10], snapshotBaseFormat)
-	binary.LittleEndian.PutUint16(result[10:12], snapshotBaseHeaderBytes)
-	binary.LittleEndian.PutUint32(result[12:16], uint32(total))
+	_, result := initRecordFrame(make([]byte, 0, total), total, snapshotBaseMagic, snapshotBaseFormat, snapshotBaseHeaderBytes)
 	binary.LittleEndian.PutUint32(result[16:20], uint32(len(stateBytes)))
 	binary.LittleEndian.PutUint32(result[20:24], uint32(len(bootstrapBytes)))
 	binary.LittleEndian.PutUint16(result[24:26], uint16(len(manifest.UserTable)))
@@ -137,14 +133,7 @@ func buildSnapshotBaseFromCanonicalBootstrap(
 		copy(result[cursor:cursor+sha256.Size], manifest.RelationManifestDigest[:])
 		cursor += sha256.Size
 		for i := range manifest.Relations {
-			relation := &manifest.Relations[i]
-			binary.LittleEndian.PutUint16(result[cursor:cursor+2], uint16(relation.Relation))
-			result[cursor+2] = byte(relation.Kind)
-			binary.LittleEndian.PutUint16(result[cursor+4:cursor+6], uint16(len(relation.Table)))
-			binary.LittleEndian.PutUint64(result[cursor+8:cursor+16], relation.Rows)
-			copy(result[cursor+16:cursor+48], relation.ImageDigest[:])
-			cursor += snapshotBaseRelationFixedBytes
-			cursor += copy(result[cursor:], relation.Table)
+			cursor = putSnapshotArtifactRelation48(result, cursor, &manifest.Relations[i])
 		}
 	}
 	if cursor != len(result)-recordChecksumLen {
@@ -155,6 +144,38 @@ func buildSnapshotBaseFromCanonicalBootstrap(
 	return &pb.Snapshot{Data: result, Metadata: &pb.SnapshotMetadata{
 		Index: &index, Term: &term, ConfState: cloneConfState(manifest.State.ConfState),
 	}}, nil
+}
+
+func putSnapshotArtifactRelation48(dst []byte, at int, r *SnapshotArtifactRelation) int {
+	binary.LittleEndian.PutUint16(dst[at:at+2], uint16(r.Relation))
+	dst[at+2] = byte(r.Kind)
+	binary.LittleEndian.PutUint16(dst[at+4:at+6], uint16(len(r.Table)))
+	binary.LittleEndian.PutUint64(dst[at+8:at+16], r.Rows)
+	copy(dst[at+16:at+48], r.ImageDigest[:])
+	at += snapshotBaseRelationFixedBytes
+	return at + copy(dst[at:], r.Table)
+}
+
+func openSnapshotArtifactRelation48(src []byte, at, end int) (SnapshotArtifactRelation, int, bool) {
+	if at > end-snapshotBaseRelationFixedBytes {
+		return SnapshotArtifactRelation{}, 0, false
+	}
+	fixed := src[at : at+snapshotBaseRelationFixedBytes]
+	nameBytes := int(binary.LittleEndian.Uint16(fixed[4:6]))
+	if fixed[3] != 0 || binary.LittleEndian.Uint16(fixed[6:8]) != 0 ||
+		nameBytes == 0 || nameBytes > replication.MaxIdentityBytes ||
+		at+snapshotBaseRelationFixedBytes > end-nameBytes {
+		return SnapshotArtifactRelation{}, 0, false
+	}
+	at += snapshotBaseRelationFixedBytes
+	r := SnapshotArtifactRelation{
+		Relation: replication.RelationID(binary.LittleEndian.Uint16(fixed[0:2])),
+		Kind:     RelationKind(fixed[2]),
+		Rows:     binary.LittleEndian.Uint64(fixed[8:16]),
+		Table:    bytes.Clone(src[at : at+nameBytes]),
+	}
+	copy(r.ImageDigest[:], fixed[16:48])
+	return r, at + nameBytes, true
 }
 
 func snapshotBaseRelationBodyBytes(manifest SnapshotArtifactManifest) (int, error) {
@@ -315,14 +336,9 @@ func OpenSnapshotBase(snapshot *pb.Snapshot) (SnapshotBaseCertificate, error) {
 		return SnapshotBaseCertificate{}, fmt.Errorf("%w: snapshot envelope", ErrSnapshotBase)
 	}
 	data := snapshot.GetData()
-	if len(data) < snapshotBaseHeaderBytes+recordChecksumLen ||
-		len(data) > MaxSnapshotBaseCertificateBytes ||
-		!bytes.Equal(data[0:8], snapshotBaseMagic[:]) ||
-		binary.LittleEndian.Uint16(data[8:10]) != snapshotBaseFormat ||
-		binary.LittleEndian.Uint16(data[10:12]) != snapshotBaseHeaderBytes ||
-		binary.LittleEndian.Uint32(data[12:16]) != uint32(len(data)) ||
-		binary.LittleEndian.Uint16(data[26:28])&^uint16(3) != 0 ||
-		!verifyRecord(data, snapshotBaseChecksumDomain) {
+	if !validRecordEnvelope(data, snapshotBaseHeaderBytes+recordChecksumLen, MaxSnapshotBaseCertificateBytes,
+		snapshotBaseMagic, snapshotBaseFormat, snapshotBaseHeaderBytes, snapshotBaseChecksumDomain) ||
+		binary.LittleEndian.Uint16(data[26:28])&^uint16(3) != 0 {
 		return SnapshotBaseCertificate{}, fmt.Errorf("%w: certificate envelope", ErrSnapshotBase)
 	}
 	stateBytes := uint64(binary.LittleEndian.Uint32(data[16:20]))
@@ -407,27 +423,12 @@ func OpenSnapshotBase(snapshot *pb.Snapshot) (SnapshotBaseCertificate, error) {
 		copy(manifest.RelationManifestDigest[:], data[cursor:cursor+sha256.Size])
 		cursor += sha256.Size
 		manifest.Relations = make([]SnapshotArtifactRelation, int(relationCount))
+		var ok bool
 		for i := range manifest.Relations {
-			if cursor > len(data)-recordChecksumLen-snapshotBaseRelationFixedBytes {
+			manifest.Relations[i], cursor, ok = openSnapshotArtifactRelation48(data, cursor, len(data)-recordChecksumLen)
+			if !ok {
 				return SnapshotBaseCertificate{}, fmt.Errorf("%w: relation descriptor", ErrSnapshotBase)
 			}
-			fixed := data[cursor : cursor+snapshotBaseRelationFixedBytes]
-			nameBytes := int(binary.LittleEndian.Uint16(fixed[4:6]))
-			if fixed[3] != 0 || binary.LittleEndian.Uint16(fixed[6:8]) != 0 ||
-				nameBytes == 0 || nameBytes > replication.MaxIdentityBytes {
-				return SnapshotBaseCertificate{}, fmt.Errorf("%w: relation descriptor", ErrSnapshotBase)
-			}
-			cursor += snapshotBaseRelationFixedBytes
-			if cursor > len(data)-recordChecksumLen-nameBytes {
-				return SnapshotBaseCertificate{}, fmt.Errorf("%w: relation name", ErrSnapshotBase)
-			}
-			relation := &manifest.Relations[i]
-			relation.Relation = replication.RelationID(binary.LittleEndian.Uint16(fixed[0:2]))
-			relation.Kind = RelationKind(fixed[2])
-			relation.Rows = binary.LittleEndian.Uint64(fixed[8:16])
-			copy(relation.ImageDigest[:], fixed[16:48])
-			relation.Table = bytes.Clone(data[cursor : cursor+nameBytes])
-			cursor += nameBytes
 		}
 		if cursor != len(data)-recordChecksumLen {
 			return SnapshotBaseCertificate{}, fmt.Errorf("%w: trailing relation manifest", ErrSnapshotBase)

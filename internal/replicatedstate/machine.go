@@ -272,12 +272,7 @@ func (m *Machine) CheckpointAppliedIndex() uint64 {
 	return m.state.Applied
 }
 
-// RelationManifestDigest returns the immutable, schema-generation-bound
-// logical relation manifest opened by this machine. It deliberately excludes
-// replica-local storage identities, so RF3 registration can reject replicas
-// that advertise the same schema generation but opened different relation
-// semantics. It grants no serving authority.
-func (m *Machine) RelationManifestDigest() ([sha256.Size]byte, error) {
+func (m *Machine) immutableDigest(pick func(*Machine) [sha256.Size]byte) ([sha256.Size]byte, error) {
 	if m == nil {
 		return [sha256.Size]byte{}, ErrApplyPoisoned
 	}
@@ -286,10 +281,20 @@ func (m *Machine) RelationManifestDigest() ([sha256.Size]byte, error) {
 	if err := m.checkUsable(); err != nil {
 		return [sha256.Size]byte{}, err
 	}
-	if m.manifestDigest == ([sha256.Size]byte{}) {
+	d := pick(m)
+	if d == ([sha256.Size]byte{}) {
 		return [sha256.Size]byte{}, ErrStateCorrupt
 	}
-	return m.manifestDigest, nil
+	return d, nil
+}
+
+// RelationManifestDigest returns the immutable, schema-generation-bound
+// logical relation manifest opened by this machine. It deliberately excludes
+// replica-local storage identities, so RF3 registration can reject replicas
+// that advertise the same schema generation but opened different relation
+// semantics. It grants no serving authority.
+func (m *Machine) RelationManifestDigest() ([sha256.Size]byte, error) {
+	return m.immutableDigest(func(m *Machine) [sha256.Size]byte { return m.manifestDigest })
 }
 
 // ApplyContractDigest returns the immutable command/result semantics opened
@@ -297,18 +302,7 @@ func (m *Machine) RelationManifestDigest() ([sha256.Size]byte, error) {
 // the exact old contract before proposing the ordered transition; a machine
 // already fenced by a committed transition fails closed.
 func (m *Machine) ApplyContractDigest() ([sha256.Size]byte, error) {
-	if m == nil {
-		return [sha256.Size]byte{}, ErrApplyPoisoned
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	if err := m.checkUsable(); err != nil {
-		return [sha256.Size]byte{}, err
-	}
-	if m.applyContract == ([sha256.Size]byte{}) {
-		return [sha256.Size]byte{}, ErrStateCorrupt
-	}
-	return m.applyContract, nil
+	return m.immutableDigest(func(m *Machine) [sha256.Size]byte { return m.applyContract })
 }
 
 // ObserveSchemaTransition proves that command is the exact final durable Raft

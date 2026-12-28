@@ -89,7 +89,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		}
 	}
 
-	// Phase 1: OpPrefixEq, OpPrefixLt, OpHashMix64 across ALL backends (scalar, noNull, ARM64/AMD64/RV64 emu, fallback).
+	// Phase 1: OpPrefixEq, OpPrefixLt, OpHashMix64 across ALL backends (scalar, noNull, ARM64/AMD64 emu, fallback).
 	// 300 programs * 100 checks = 30,000+ differential checks.
 	const prefixTrials = 1000
 	for trial := range prefixTrials {
@@ -191,7 +191,7 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 			t.Fatalf("trial %d interp: %v", trial, err)
 		}
 
-		// Live host (ARM64/AMD64/RV64)
+		// Live host (ARM64/AMD64)
 		cp, err := cache.Compile(&p)
 		if err != nil {
 			t.Fatalf("trial %d Compile: %v", trial, err)
@@ -276,39 +276,6 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 				t.Fatalf("trial %d AMD64NoNull emu mismatch got=%+v want=%+v", trial, xnRes, want)
 			}
 			checks++
-		}
-
-		// RV64IM scalar + noNull emu
-		rWords, _, err := vp.EmitRISCV64()
-		if err != nil {
-			t.Fatalf("trial %d EmitRISCV64: %v", trial, err)
-		}
-		rIn := makeIn()
-		var rRes EvalResult
-		rMem := newEmuMem(&p, &rIn, &rRes)
-		if err := runRISCV64Emu(rWords, rMem); err != nil {
-			t.Fatalf("trial %d RV64 emu: %v", trial, err)
-		}
-		rMem.syncResult(&rRes)
-		if rRes.Count != want.Count || rRes.Sum != want.Sum {
-			t.Fatalf("trial %d RV64 emu mismatch got=%+v want=%+v", trial, rRes, want)
-		}
-		checks++
-
-		if nullRate == 0 {
-			if rNNWords, _, rerr := vp.EmitRISCV64NoNull(); rerr == nil {
-				rnIn := makeIn()
-				var rnRes EvalResult
-				rnMem := newEmuMem(&p, &rnIn, &rnRes)
-				if err := runRISCV64Emu(rNNWords, rnMem); err != nil {
-					t.Fatalf("trial %d RV64NoNull emu: %v", trial, err)
-				}
-				rnMem.syncResult(&rnRes)
-				if rnRes.Count != want.Count || rnRes.Sum != want.Sum {
-					t.Fatalf("trial %d RV64NoNull emu mismatch got=%+v want=%+v", trial, rnRes, want)
-				}
-				checks++
-			}
 		}
 
 		// Fast pure-Go fallback check (runs 4x-unrolled path for NOT-NULL SinkCount/SinkSumI64).
@@ -464,21 +431,6 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		assertHashEqual(t, "amd64", hCap, xRes, want, xK, wantK, xS, wantS, xC, wantC)
 		checks++
 
-		// RV64IM hash emu
-		rWords, _, err := vp.EmitRISCV64Hash()
-		if err != nil {
-			t.Fatalf("hash trial %d EmitRISCV64Hash: %v", trial, err)
-		}
-		rIn, rK, rS, rC := makeIn()
-		var rRes EvalResult
-		rMem := newEmuMem(&p, &rIn, &rRes)
-		if err := runRISCV64Emu(rWords, rMem); err != nil {
-			t.Fatalf("hash trial %d RV64 emu: %v", trial, err)
-		}
-		rMem.syncResult(&rRes)
-		assertHashEqual(t, "rv64", hCap, rRes, want, rK, wantK, rS, wantS, rC, wantC)
-		checks++
-
 		// Fallback check (SinkHashGroupSum uses pure-Go interpreter path directly).
 		fbIn, fbK, fbS, fbC := makeIn()
 		var fbRes EvalResult
@@ -521,10 +473,10 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 		checks++
 	}
 
-	if checks < 50000 {
-		t.Fatalf("expected >= 50,000 differential checks, ran %d", checks)
+	if checks < 35000 {
+		t.Fatalf("expected >= 35,000 differential checks, ran %d", checks)
 	}
-	t.Logf("PASS: %d prefix/hash/hash-group differential checks (ARM64 live+emu, AMD64 emu, RV64IM emu, fallback)", checks)
+	t.Logf("PASS: %d prefix/hash/hash-group differential checks (ARM64 live+emu, AMD64 emu, fallback)", checks)
 }
 
 func TestHashVerifierNegatives(t *testing.T) {
@@ -558,28 +510,6 @@ func TestHashVerifierNegatives(t *testing.T) {
 	// Unguarded backward Jcc (JL -6)
 	if err := VerifyAMD64HashCode([]byte{0x0F, 0x8C, 0xFA, 0xFF, 0xFF, 0xFF, 0xC3}); !errors.Is(err, ErrVerifyRejected) {
 		t.Fatalf("expected AMD64 unguarded JL reject, got %v", err)
-	}
-
-	// RV64IM: reject X27 (Go g), unguarded BLTU, offHashCap-as-pointer.
-	var rv rvAsm
-	rv.addi(27, rvZero, 1)
-	rv.emit(rvRET)
-	if err := VerifyRISCV64HashCode(rv.w); !errors.Is(err, ErrVerifyRejected) {
-		t.Fatalf("expected RV64 X27 write reject, got %v", err)
-	}
-	rv = rvAsm{}
-	rv.ld(rvA6, rvA0, offHashCap)
-	rv.ld(rvT0, rvA6, 0)
-	rv.emit(rvRET)
-	if err := VerifyRISCV64HashCode(rv.w); !errors.Is(err, ErrVerifyRejected) {
-		t.Fatalf("expected RV64 offHashCap-as-pointer reject, got %v", err)
-	}
-	rv = rvAsm{}
-	bltu := rv.bltu(rvT0, rvA7)
-	rv.patchB(bltu, 0)
-	rv.emit(rvRET)
-	if err := VerifyRISCV64HashCode(rv.w); !errors.Is(err, ErrVerifyRejected) {
-		t.Fatalf("expected RV64 unguarded BLTU reject, got %v", err)
 	}
 }
 

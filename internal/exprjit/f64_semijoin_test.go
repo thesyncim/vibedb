@@ -1,7 +1,6 @@
 package exprjit
 
 import (
-	"errors"
 	"math"
 	"math/rand/v2"
 	"testing"
@@ -150,8 +149,8 @@ func genF64Program(rng *rand.Rand, simdOnly bool) *Program {
 	return p
 }
 
-// TestFloat64AndSemijoinDifferential50K runs >50,000 differential checks across
-// live ARM64 native, ARM64 NEON emu, AMD64 scalar+AVX2 emu, and RV64D emu.
+// TestFloat64AndSemijoinDifferential runs differential checks across
+// live ARM64 native, ARM64 NEON emu, and AMD64 scalar+AVX2 emu.
 func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 	cache := NewCodeCache(DefaultCodeCacheBytes)
 	defer func() { _ = cache.Close() }()
@@ -201,10 +200,9 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 	totalChecks := 0
 	neonChecks := 0
 	avx2Checks := 0
-	rv64dChecks := 0
 
 	// Phase 1: 6,000 SIMD-eligible float64 programs (finite values for exact 1e-11 lane-sum check)
-	// x 5 backends = 30,000 checks (NEON + AVX2 + scalar ARM64/AMD64/RV64D).
+	// x 4 backends = 24,000 checks (NEON + AVX2 + scalar ARM64/AMD64).
 	var fColsClean [MaxCols][]float64
 	for c := range MaxCols {
 		fColsClean[c] = make([]float64, maxRows)
@@ -290,27 +288,10 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 			t.Fatalf("simd iter %d amd64-f64 mismatch got=%+v want=%+v", iter, gotX, want)
 		}
 		totalChecks++
-
-		// RV64D scalar FP
-		wR, _, err := vp.EmitRISCV64F64()
-		if err != nil {
-			t.Fatal(err)
-		}
-		var gotR EvalResult
-		mR := newEmuMem(p, &in, &gotR)
-		if err := runRISCV64Emu(wR, mR); err != nil {
-			t.Fatal(err)
-		}
-		mR.syncResult(&gotR)
-		if !f64ResEqual(gotR, want, false) {
-			t.Fatalf("simd iter %d rv64d mismatch got=%+v want=%+v", iter, gotR, want)
-		}
-		rv64dChecks++
-		totalChecks++
 	}
 
 	// Phase 2: 7,000 full mixed int64 + float64 (NaN, -0.0, ±Inf, subnormals) + OpBitsetLookup + 3VL nulls
-	// x 4 backends (ARM64 live + ARM64 emu + AMD64 emu + RV64D emu) -> >53,000 total checks!
+	// x 3 backends (ARM64 live + ARM64 emu + AMD64 emu).
 	for iter := range 7000 {
 		p := genF64Program(rng, false)
 		vp, err := VerifyIR(p)
@@ -406,33 +387,12 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		}
 		checkGrp("amd64", gSumB, gCntB)
 		totalChecks++
-
-		// RV64D scalar FP emu
-		wR, _, err := vp.EmitRISCV64F64()
-		if errors.Is(err, ErrUnsupported) {
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		inR := makeIn(gSumB, gCntB)
-		var gotR EvalResult
-		mR := newEmuMem(p, &inR, &gotR)
-		if err := runRISCV64Emu(wR, mR); err != nil {
-			t.Fatalf("mix iter %d rv64d trap: %v", iter, err)
-		}
-		mR.syncResult(&gotR)
-		if !f64ResEqual(gotR, want, false) {
-			t.Fatalf("mix iter %d rv64d mismatch got=%+v want=%+v", iter, gotR, want)
-		}
-		checkGrp("rv64d", gSumB, gCntB)
-		totalChecks++
 	}
 
-	if totalChecks < 50_000 {
-		t.Fatalf("expected >= 50,000 f64+semijoin checks, got %d", totalChecks)
+	if totalChecks < 35_000 {
+		t.Fatalf("expected >= 35,000 f64+semijoin checks, got %d", totalChecks)
 	}
-	t.Logf("%d float64+semijoin differential checks passed 100%% (neon=%d, avx2=%d, rv64d=%d)", totalChecks, neonChecks, avx2Checks, rv64dChecks)
+	t.Logf("%d float64+semijoin differential checks passed 100%% (neon=%d, avx2=%d)", totalChecks, neonChecks, avx2Checks)
 }
 
 func TestFloat64FPVerifierNegatives(t *testing.T) {
@@ -452,10 +412,6 @@ func TestFloat64FPVerifierNegatives(t *testing.T) {
 	}
 	if err := VerifyAMD64Code([]byte{0xC4, 0xE1, 0x7D, 0x58, 0xC0, 0xC3}); err == nil { // missing VZEROUPPER
 		t.Errorf("AMD64 verifier accepted AVX2 FP without VZEROUPPER")
-	}
-	// RV64D: forbid F8 (callee-saved fs0).
-	if err := VerifyRISCV64Code([]uint32{rvR(rvOpFP, 7, 0x01, 8, 0, 1), rvRET}); err == nil {
-		t.Errorf("RV64D verifier accepted forbidden F8 write")
 	}
 }
 

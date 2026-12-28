@@ -253,7 +253,7 @@ func (b *dagBuilder) emitPredicate(pred JSONBPredicate, docIDCol uint8) (int32, 
 // BuildIndexedJSONBProgram compiles arbitrary multi-bitset JSONB containment/key
 // predicates (@>, ?, ?&, ?|), NOT, and fused shredded int64/float64/8-byte
 // string prefix filters into one verified Program ready for native ARM64, AMD64,
-// RV64, or fallback execution.
+// or fallback execution.
 func BuildIndexedJSONBProgram(spec IndexedJSONBSpec) (*Program, error) {
 	switch spec.Sink {
 	case SinkCount, SinkFilterIndices, SinkFilterBitmask, SinkSumI64, SinkHashGroupSum:

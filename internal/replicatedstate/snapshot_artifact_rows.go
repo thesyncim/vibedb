@@ -72,6 +72,13 @@ func (c *SnapshotArtifactCursor) consumeRows(
 	return nil
 }
 
+func checkStorageRowKey(key, want []byte, err, keyErr error, label string) error {
+	if err != nil || keyErr != nil || !bytes.Equal(key, want) {
+		return errors.Join(err, keyErr, fmt.Errorf("%w: %s", ErrSnapshotArtifact, label))
+	}
+	return nil
+}
+
 func (c *SnapshotArtifactCursor) validateSystemRow(
 	key, value []byte, transactionScratch *transactionManifestScratch,
 ) error {
@@ -80,31 +87,24 @@ func (c *SnapshotArtifactCursor) validateSystemRow(
 	case len(key) == 18 && bytes.Equal(key[:2], sessionFencePrefix[:]):
 		fence, err := openSessionFence(value)
 		want := sessionFenceKey(fence.routing, fence.generation)
-		if err != nil || !bytes.Equal(key, want[:]) {
-			return errors.Join(err,
-				fmt.Errorf("%w: historical session fence", ErrSnapshotArtifact))
+		if err = checkStorageRowKey(key, want[:], err, nil, "historical session fence"); err != nil {
+			return err
 		}
 	case isExecutionSessionLapseKey(key):
-		// The state counts lapse rows; the opened candidate matches
-		// each to its session header.
 		if _, _, _, err := openExecutionSessionLapseRow(key, value); err != nil {
-			return errors.Join(err,
-				fmt.Errorf("%w: execution-session lapse row", ErrSnapshotArtifact))
+			return errors.Join(err, fmt.Errorf("%w: execution-session lapse row", ErrSnapshotArtifact))
 		}
 	case len(key) == sha256.Size+1 && key[0] == 1, len(key) == sha256.Size+3 && key[0] == 2:
-		// Reopen checks the session and slot values against one another.
 		return nil
 	case len(key) == sha256.Size+1 && key[0] == 3:
 		view, err := OpenAuthorityBinding(value)
 		want := AuthorityBindingStorageKey(view.Digest)
-		if err != nil || !bytes.Equal(key, want[:]) {
-			return fmt.Errorf("%w: hidden authority binding: %v",
-				ErrSnapshotArtifact, err)
+		if err = checkStorageRowKey(key, want[:], err, nil, "hidden authority binding"); err != nil {
+			return err
 		}
 	case bytes.Equal(key, routeGateHeadKey):
 		if _, err := routegate.OpenHead(value); err != nil {
-			return errors.Join(err,
-				fmt.Errorf("%w: route-gate head", ErrSnapshotArtifact))
+			return errors.Join(err, fmt.Errorf("%w: route-gate head", ErrSnapshotArtifact))
 		}
 		extra = true
 	case len(key) == routeGatePinKeyBytes && key[0] == routeGatePinPrefix:
@@ -112,33 +112,29 @@ func (c *SnapshotArtifactCursor) validateSystemRow(
 		copy(identity[:], key[1:])
 		_, err := routegate.OpenStoredPin(identity, value)
 		want, keyErr := routeGatePinStorageKey(identity)
-		if err != nil || keyErr != nil || !bytes.Equal(key, want[:]) {
-			return errors.Join(err, keyErr,
-				fmt.Errorf("%w: route-gate pin", ErrSnapshotArtifact))
+		if err = checkStorageRowKey(key, want[:], err, keyErr, "route-gate pin"); err != nil {
+			return err
 		}
 		extra = true
 	case len(key) == routeGateResultKeyBytes && key[0] == routeGateResultPrefix:
 		view, err := openRouteGateResult(value)
 		want, keyErr := routeGateResultStorageKey(view.SessionDigest, view.Slot)
-		if err != nil || keyErr != nil || !bytes.Equal(key, want[:]) {
-			return errors.Join(err, keyErr,
-				fmt.Errorf("%w: route-gate result", ErrSnapshotArtifact))
+		if err = checkStorageRowKey(key, want[:], err, keyErr, "route-gate result"); err != nil {
+			return err
 		}
 		extra = true
 	case len(key) == transactionControlStorageKeyBytes && key[0] == transactionControlPrefix:
 		var scopes [distributedtxn.MaxIntentScopes]distributedtxn.IntentScope
 		view, err := OpenTransactionControlInto(value, scopes[:])
 		want, keyErr := view.StorageKey()
-		if err != nil || keyErr != nil || !bytes.Equal(key, want[:]) {
-			return errors.Join(err, keyErr,
-				fmt.Errorf("%w: transaction control", ErrSnapshotArtifact))
+		if err = checkStorageRowKey(key, want[:], err, keyErr, "transaction control"); err != nil {
+			return err
 		}
 	case len(key) == transactionPayloadStorageKeyBytes && key[0] == transactionPayloadPrefix:
 		view, err := OpenTransactionCoordinatorPayload(value)
 		want, keyErr := view.StorageKey()
-		if err != nil || keyErr != nil || !bytes.Equal(key, want[:]) {
-			return errors.Join(err, keyErr,
-				fmt.Errorf("%w: transaction payload", ErrSnapshotArtifact))
+		if err = checkStorageRowKey(key, want[:], err, keyErr, "transaction payload"); err != nil {
+			return err
 		}
 	case len(key) == transactionManifestKeyBytes && key[0] == transactionManifestPrefix:
 		if len(value) < transactionManifestHeaderBytes+recordChecksumLen {
@@ -154,23 +150,20 @@ func (c *SnapshotArtifactCursor) validateSystemRow(
 		transactionScratch.prepare()
 		view, err := OpenTransactionManifestPageInto(value, transactionScratch.targets, transactionScratch.identities)
 		want, keyErr := view.StorageKey()
-		if err != nil || keyErr != nil || !bytes.Equal(key, want[:]) {
-			return errors.Join(err, keyErr,
-				fmt.Errorf("%w: transaction manifest", ErrSnapshotArtifact))
+		if err = checkStorageRowKey(key, want[:], err, keyErr, "transaction manifest"); err != nil {
+			return err
 		}
 	case isTransactionMutationStorageKey(key):
 		view, err := OpenTransactionRelationPayload(value)
 		want, n, keyErr := view.RowKey()
-		if err != nil || keyErr != nil || !bytes.Equal(key, want[:n]) {
-			return errors.Join(err, keyErr,
-				fmt.Errorf("%w: transaction mutation", ErrSnapshotArtifact))
+		if err = checkStorageRowKey(key, want[:n], err, keyErr, "transaction mutation"); err != nil {
+			return err
 		}
 	case isTransactionIntentStorageKey(key):
 		view, err := OpenTransactionIntent(value)
 		want, keyErr := view.StorageKey()
-		if err != nil || keyErr != nil || !bytes.Equal(key, want[:]) {
-			return errors.Join(err, keyErr,
-				fmt.Errorf("%w: transaction intent", ErrSnapshotArtifact))
+		if err = checkStorageRowKey(key, want[:], err, keyErr, "transaction intent"); err != nil {
+			return err
 		}
 	case len(key) >= requestledger.FixedStorageKeyBytes && key[0] == requestledger.StoragePrefix:
 		if err := validateSnapshotRequestLedgerRow(key, value); err != nil {
@@ -246,6 +239,27 @@ func (c *SnapshotArtifactCursor) validateSystemRow(
 	return nil
 }
 
+func checkLedgerRowKey[T any](value []byte, open func([]byte) (T, error), keyOf func(T) requestledger.Digest, want requestledger.Digest) error {
+	record, err := open(value)
+	if err != nil || keyOf(record) != want {
+		return errors.Join(err, ErrStateCorrupt)
+	}
+	return nil
+}
+
+func checkLedgerKeyHome[T any](value []byte, open func([]byte) (T, error), keyOf func(T) (requestledger.RequestKey, requestledger.Digest), view requestledger.StorageKeyView) error {
+	record, err := open(value)
+	if err != nil {
+		return errors.Join(err, ErrStateCorrupt)
+	}
+	rawKey, keyDigest := keyOf(record)
+	home, homeErr := requestledger.Home(rawKey)
+	if keyDigest != view.Key || homeErr != nil || home != view.Home {
+		return errors.Join(homeErr, ErrStateCorrupt)
+	}
+	return nil
+}
+
 func validateSnapshotRequestLedgerRow(key, value []byte) error {
 	view, err := requestledger.OpenStorageKey(key)
 	if err != nil {
@@ -253,14 +267,9 @@ func validateSnapshotRequestLedgerRow(key, value []byte) error {
 	}
 	switch view.Kind {
 	case requestledger.StorageHead:
-		record, openErr := requestledger.OpenHead(value)
-		if openErr != nil || record.KeyDigest != view.Key {
-			return errors.Join(openErr, ErrStateCorrupt)
-		}
-		home, homeErr := requestledger.Home(record.Key)
-		if homeErr != nil || home != view.Home {
-			return errors.Join(homeErr, ErrStateCorrupt)
-		}
+		return checkLedgerKeyHome(value, requestledger.OpenHead, func(r requestledger.HeadRecord) (requestledger.RequestKey, requestledger.Digest) {
+			return r.Key, r.KeyDigest
+		}, view)
 	case requestledger.StoragePlanPage:
 		record, openErr := requestledger.OpenPlanPage(value)
 		if openErr != nil || record.KeyDigest != view.Key || record.Ordinal != view.Ordinal {
@@ -273,24 +282,13 @@ func validateSnapshotRequestLedgerRow(key, value []byte) error {
 			return errors.Join(openErr, ErrStateCorrupt)
 		}
 	case requestledger.StorageContinuation:
-		record, openErr := requestledger.OpenContinuation(value)
-		if openErr != nil || record.KeyDigest != view.Key {
-			return errors.Join(openErr, ErrStateCorrupt)
-		}
+		return checkLedgerRowKey(value, requestledger.OpenContinuation, func(r requestledger.ContinuationRecord) requestledger.Digest { return r.KeyDigest }, view.Key)
 	case requestledger.StorageTerminal:
-		record, openErr := requestledger.OpenTerminal(value)
-		if openErr != nil || record.KeyDigest != view.Key {
-			return errors.Join(openErr, ErrStateCorrupt)
-		}
+		return checkLedgerRowKey(value, requestledger.OpenTerminal, func(r requestledger.TerminalRecord) requestledger.Digest { return r.KeyDigest }, view.Key)
 	case requestledger.StorageAck:
-		record, openErr := requestledger.OpenAck(value)
-		if openErr != nil || record.KeyDigest != view.Key {
-			return errors.Join(openErr, ErrStateCorrupt)
-		}
-		home, homeErr := requestledger.Home(record.Key)
-		if homeErr != nil || home != view.Home {
-			return errors.Join(homeErr, ErrStateCorrupt)
-		}
+		return checkLedgerKeyHome(value, requestledger.OpenAck, func(r requestledger.AckRecord) (requestledger.RequestKey, requestledger.Digest) {
+			return r.Key, r.KeyDigest
+		}, view)
 	case requestledger.StoragePayloadChunk:
 		record, openErr := requestledger.OpenPayloadChunk(value)
 		if openErr != nil || record.KeyDigest != view.Key || record.ContentRoot != view.Content ||
@@ -298,20 +296,11 @@ func validateSnapshotRequestLedgerRow(key, value []byte) error {
 			return errors.Join(openErr, ErrStateCorrupt)
 		}
 	case requestledger.StoragePayloadBuild:
-		record, openErr := requestledger.OpenPayloadBuild(value)
-		if openErr != nil || record.KeyDigest != view.Key {
-			return errors.Join(openErr, ErrStateCorrupt)
-		}
+		return checkLedgerRowKey(value, requestledger.OpenPayloadBuild, func(r requestledger.PayloadBuildRecord) requestledger.Digest { return r.KeyDigest }, view.Key)
 	case requestledger.StoragePrepared:
-		record, openErr := requestledger.OpenPreparedTerminal(value)
-		if openErr != nil || record.KeyDigest != view.Key {
-			return errors.Join(openErr, ErrStateCorrupt)
-		}
+		return checkLedgerRowKey(value, requestledger.OpenPreparedTerminal, func(r requestledger.PreparedTerminalRecord) requestledger.Digest { return r.KeyDigest }, view.Key)
 	case requestledger.StorageSchemaPin:
-		record, openErr := requestledger.OpenSchemaPinRelease(value)
-		if openErr != nil || record.KeyDigest != view.Key {
-			return errors.Join(openErr, ErrStateCorrupt)
-		}
+		return checkLedgerRowKey(value, requestledger.OpenSchemaPinRelease, func(r requestledger.SchemaPinReleaseRecord) requestledger.Digest { return r.KeyDigest }, view.Key)
 	default:
 		return ErrStateCorrupt
 	}

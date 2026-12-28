@@ -3,6 +3,7 @@ package replicatedstate
 import (
 	"fmt"
 	"math"
+	"slices"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
@@ -82,20 +83,12 @@ func (workspace *normalBatchWorkspace) release() uint64 {
 }
 
 func (workspace *normalBatchWorkspace) ensureCommandScopes() []distributedtxn.IntentScope {
-	if cap(workspace.commandScopes) < distributedtxn.MaxIntentScopes {
-		workspace.commandScopes = make([]distributedtxn.IntentScope, distributedtxn.MaxIntentScopes)
-	} else {
-		workspace.commandScopes = workspace.commandScopes[:distributedtxn.MaxIntentScopes]
-	}
+	workspace.commandScopes = growSlice(workspace.commandScopes, distributedtxn.MaxIntentScopes)
 	return workspace.commandScopes
 }
 
 func (workspace *normalBatchWorkspace) ensureControlScopes() []distributedtxn.IntentScope {
-	if cap(workspace.controlScopes) < distributedtxn.MaxIntentScopes {
-		workspace.controlScopes = make([]distributedtxn.IntentScope, distributedtxn.MaxIntentScopes)
-	} else {
-		workspace.controlScopes = workspace.controlScopes[:distributedtxn.MaxIntentScopes]
-	}
+	workspace.controlScopes = growSlice(workspace.controlScopes, distributedtxn.MaxIntentScopes)
 	return workspace.controlScopes
 }
 
@@ -119,11 +112,10 @@ func (workspace *normalBatchWorkspace) retainedBytes() uintptr {
 		overlayBytes(&workspace.attempted)
 	relationBank := workspace.relationExtra[:cap(workspace.relationExtra)]
 	attemptedBank := workspace.attemptedExtra[:cap(workspace.attemptedExtra)]
-	for i := range relationBank {
-		retained += overlayBytes(&relationBank[i])
-	}
-	for i := range attemptedBank {
-		retained += overlayBytes(&attemptedBank[i])
+	for _, bank := range [2][]logicalOverlay{relationBank, attemptedBank} {
+		for i := range bank {
+			retained += overlayBytes(&bank[i])
+		}
 	}
 	return retained +
 		uintptr(cap(plan.sessionRead)+cap(plan.slotRead)+cap(plan.sessionRecord)+
@@ -147,33 +139,11 @@ func (workspace *normalBatchWorkspace) prepareRelationOverlays(
 		return false
 	}
 	extra := int(snapshots.count) - 1
-	if cap(workspace.relationExtra) < extra {
-		workspace.relationExtra = append(
-			workspace.relationExtra[:cap(workspace.relationExtra)],
-			make([]logicalOverlay, extra-cap(workspace.relationExtra))...,
-		)
-	} else {
-		workspace.relationExtra = workspace.relationExtra[:extra]
-	}
-	if cap(workspace.attemptedExtra) < extra {
-		workspace.attemptedExtra = append(
-			workspace.attemptedExtra[:cap(workspace.attemptedExtra)],
-			make([]logicalOverlay, extra-cap(workspace.attemptedExtra))...,
-		)
-	} else {
-		workspace.attemptedExtra = workspace.attemptedExtra[:extra]
-	}
+	workspace.relationExtra = growOverlayBank(workspace.relationExtra, extra)
+	workspace.attemptedExtra = growOverlayBank(workspace.attemptedExtra, extra)
 	count := int(snapshots.count)
-	if cap(workspace.relationMarks) < count {
-		workspace.relationMarks = make([]logicalOverlayMark, count)
-	} else {
-		workspace.relationMarks = workspace.relationMarks[:count]
-	}
-	if cap(workspace.attemptedMarks) < count {
-		workspace.attemptedMarks = make([]logicalOverlayMark, count)
-	} else {
-		workspace.attemptedMarks = workspace.attemptedMarks[:count]
-	}
+	workspace.relationMarks = growSlice(workspace.relationMarks, count)
+	workspace.attemptedMarks = growSlice(workspace.attemptedMarks, count)
 	workspace.user.resetPoint(snapshots.values[0])
 	workspace.attempted.reset(nil)
 	for i := range extra {
@@ -183,32 +153,45 @@ func (workspace *normalBatchWorkspace) prepareRelationOverlays(
 	return true
 }
 
-func (workspace *normalBatchWorkspace) relationOverlay(ordinal int) *logicalOverlay {
-	if workspace == nil || ordinal < 0 {
+func growOverlayBank(buf []logicalOverlay, n int) []logicalOverlay {
+	if cap(buf) < n {
+		return append(buf[:cap(buf)], make([]logicalOverlay, n-cap(buf))...)
+	}
+	return buf[:n]
+}
+
+func growSlice[T any](buf []T, n int) []T {
+	if cap(buf) < n {
+		return make([]T, n)
+	}
+	return buf[:n]
+}
+
+func overlayAt(primary *logicalOverlay, extra []logicalOverlay, ordinal int) *logicalOverlay {
+	if ordinal < 0 {
 		return nil
 	}
 	if ordinal == 0 {
-		return &workspace.user
+		return primary
 	}
-	ordinal--
-	if ordinal >= len(workspace.relationExtra) {
+	if ordinal--; ordinal >= len(extra) {
 		return nil
 	}
-	return &workspace.relationExtra[ordinal]
+	return &extra[ordinal]
+}
+
+func (workspace *normalBatchWorkspace) relationOverlay(ordinal int) *logicalOverlay {
+	if workspace == nil {
+		return nil
+	}
+	return overlayAt(&workspace.user, workspace.relationExtra, ordinal)
 }
 
 func (workspace *normalBatchWorkspace) attemptedOverlay(ordinal int) *logicalOverlay {
-	if workspace == nil || ordinal < 0 {
+	if workspace == nil {
 		return nil
 	}
-	if ordinal == 0 {
-		return &workspace.attempted
-	}
-	ordinal--
-	if ordinal >= len(workspace.attemptedExtra) {
-		return nil
-	}
-	return &workspace.attemptedExtra[ordinal]
+	return overlayAt(&workspace.attempted, workspace.attemptedExtra, ordinal)
 }
 
 // ApplyNormalBatch plans a bounded consecutive normal-entry run against one
@@ -419,14 +402,7 @@ func (m *Machine) applyNormalBatch(
 				transactionCommand = control
 			}
 			sessionDigest := sessionAuthorityIdentityKey(command.AuthorityClass, command.Tenant, command.ClientID)
-			seen := false
-			for selected := 0; selected < selectedSessions; selected++ {
-				if selectedSessionDigests[selected] == sessionDigest {
-					seen = true
-					break
-				}
-			}
-			if seen {
+			if slices.Contains(selectedSessionDigests[:selectedSessions], sessionDigest) {
 				break
 			}
 			selectedSessionDigests[selectedSessions] = sessionDigest
@@ -501,13 +477,16 @@ func (m *Machine) applyNormalBatch(
 			batch.relationMarks[ordinal] = batch.relationOverlay(ordinal).mark()
 			batch.attemptedMarks[ordinal] = batch.attemptedOverlay(ordinal).mark()
 		}
-		if deferredErr = m.recordBatchPlan(batch, plan); deferredErr != nil {
-			deferredErr = fmt.Errorf("%w: record normal batch entry %d", deferredErr, meta.Index)
+		rollbackEntry := func() {
 			batch.system.rollback(systemMark)
 			for ordinal := range m.relations {
 				batch.relationOverlay(ordinal).rollback(batch.relationMarks[ordinal])
 				batch.attemptedOverlay(ordinal).rollback(batch.attemptedMarks[ordinal])
 			}
+		}
+		if deferredErr = m.recordBatchPlan(batch, plan); deferredErr != nil {
+			deferredErr = fmt.Errorf("%w: record normal batch entry %d", deferredErr, meta.Index)
+			rollbackEntry()
 			break
 		}
 		for rowIndex := range transactionRows {
@@ -518,19 +497,11 @@ func (m *Machine) applyNormalBatch(
 			}
 		}
 		if deferredErr != nil {
-			batch.system.rollback(systemMark)
-			for ordinal := range m.relations {
-				batch.relationOverlay(ordinal).rollback(batch.relationMarks[ordinal])
-				batch.attemptedOverlay(ordinal).rollback(batch.attemptedMarks[ordinal])
-			}
+			rollbackEntry()
 			break
 		}
 		if !m.batchFits(batch, 1, len(stateKey)+nextEnvelopeBytes) {
-			batch.system.rollback(systemMark)
-			for ordinal := range m.relations {
-				batch.relationOverlay(ordinal).rollback(batch.relationMarks[ordinal])
-				batch.attemptedOverlay(ordinal).rollback(batch.attemptedMarks[ordinal])
-			}
+			rollbackEntry()
 			deferredErr = ErrAdmissionBound
 			break
 		}
@@ -541,11 +512,7 @@ func (m *Machine) applyNormalBatch(
 			pendingMark = len(staging.pending)
 			if deferredErr = staging.accept(m.relations, &plan, next.CommitClock, meta.Index); deferredErr != nil {
 				staging.truncate(pendingMark)
-				batch.system.rollback(systemMark)
-				for ordinal := range m.relations {
-					batch.relationOverlay(ordinal).rollback(batch.relationMarks[ordinal])
-					batch.attemptedOverlay(ordinal).rollback(batch.attemptedMarks[ordinal])
-				}
+				rollbackEntry()
 				break
 			}
 		}
@@ -554,11 +521,7 @@ func (m *Machine) applyNormalBatch(
 				if pendingMark >= 0 {
 					batch.plan.beforeImages.truncate(pendingMark)
 				}
-				batch.system.rollback(systemMark)
-				for ordinal := range m.relations {
-					batch.relationOverlay(ordinal).rollback(batch.relationMarks[ordinal])
-					batch.attemptedOverlay(ordinal).rollback(batch.attemptedMarks[ordinal])
-				}
+				rollbackEntry()
 				break
 			}
 		}

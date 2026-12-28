@@ -87,25 +87,9 @@ func AppendOwnershipTransition(dst []byte, transition OwnershipTransition) ([]by
 		byteStringOverlap(region, transition.From.Shard) {
 		return dst, ErrCodecAlias
 	}
-	start := len(dst)
-	dst = appendZeroBytes(dst, total)
-	frame := dst[start:]
-	copy(frame[0:8], ownershipTransitionMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], ownershipTransitionFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], ownershipTransitionHeaderBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
-	copy(frame[24:40], transition.From.ClusterID[:])
-	copy(frame[40:56], transition.From.ClusterIncarnation[:])
-	copy(frame[56:72], transition.From.ShardIncarnation[:])
-	copy(frame[72:88], transition.From.GroupID[:])
-	binary.LittleEndian.PutUint64(frame[88:96], transition.From.TopologyRecoveryEpoch)
-	binary.LittleEndian.PutUint64(frame[96:104], transition.From.AllocationGeneration)
-	binary.LittleEndian.PutUint64(frame[104:112], transition.From.ActivePolicyGeneration)
-	binary.LittleEndian.PutUint64(frame[112:120], transition.From.ProtectionEpoch)
-	binary.LittleEndian.PutUint64(frame[120:128], transition.From.OwnershipEpoch)
-	binary.LittleEndian.PutUint64(frame[128:136], transition.From.SchemaGeneration)
-	binary.LittleEndian.PutUint64(frame[136:144], transition.From.RoutingVersion)
-	binary.LittleEndian.PutUint64(frame[144:152], transition.From.RouteGeneration)
+	var frame []byte
+	dst, frame = initRecordFrame(dst, total, ownershipTransitionMagic, ownershipTransitionFormat, ownershipTransitionHeaderBytes)
+	writeBindingHeader(frame[24:152], transition.From)
 	binary.LittleEndian.PutUint64(frame[152:160], transition.ExpectedReplicaSetVersion)
 	binary.LittleEndian.PutUint64(frame[160:168], transition.SourceMember)
 	binary.LittleEndian.PutUint64(frame[168:176], transition.TargetMember)
@@ -136,15 +120,10 @@ func IsOwnershipTransition(data []byte) bool {
 
 // OpenOwnershipTransition validates and borrows one exact control envelope.
 func OpenOwnershipTransition(data []byte) (OwnershipTransitionView, error) {
-	if len(data) < ownershipTransitionHeaderBytes+recordChecksumLen ||
-		len(data) > MaxOwnershipTransitionBytes ||
-		!IsOwnershipTransition(data) ||
-		binary.LittleEndian.Uint16(data[8:10]) != ownershipTransitionFormat ||
-		binary.LittleEndian.Uint16(data[10:12]) != ownershipTransitionHeaderBytes ||
-		binary.LittleEndian.Uint32(data[12:16]) != uint32(len(data)) ||
+	if !validRecordEnvelope(data, ownershipTransitionHeaderBytes+recordChecksumLen, MaxOwnershipTransitionBytes,
+		ownershipTransitionMagic, ownershipTransitionFormat, ownershipTransitionHeaderBytes, ownershipTransitionChecksumDomain) ||
 		data[220] > 1 || data[237] > 1 ||
-		!allZero(data[16:24]) || !allZero(data[238:ownershipTransitionHeaderBytes]) ||
-		!verifyRecord(data, ownershipTransitionChecksumDomain) {
+		!allZero(data[16:24]) || !allZero(data[238:ownershipTransitionHeaderBytes]) {
 		return OwnershipTransitionView{}, fmt.Errorf("%w: ownership transition envelope", ErrOwnershipTransition)
 	}
 	distributionBytes := int(binary.LittleEndian.Uint16(data[200:202]))
@@ -155,31 +134,26 @@ func OpenOwnershipTransition(data []byte) (OwnershipTransitionView, error) {
 		return OwnershipTransitionView{}, fmt.Errorf("%w: ownership transition identity lengths", ErrOwnershipTransition)
 	}
 	cursor := ownershipTransitionHeaderBytes
+	b := readBindingHeader(data[24:152])
 	view := OwnershipTransitionView{
-		TopologyRecoveryEpoch:     binary.LittleEndian.Uint64(data[88:96]),
-		AllocationGeneration:      binary.LittleEndian.Uint64(data[96:104]),
-		ActivePolicyGeneration:    binary.LittleEndian.Uint64(data[104:112]),
-		ProtectionEpoch:           binary.LittleEndian.Uint64(data[112:120]),
-		OwnershipEpoch:            binary.LittleEndian.Uint64(data[120:128]),
-		SchemaGeneration:          binary.LittleEndian.Uint64(data[128:136]),
-		RoutingVersion:            binary.LittleEndian.Uint64(data[136:144]),
-		RouteGeneration:           binary.LittleEndian.Uint64(data[144:152]),
+		ClusterID: b.ClusterID, ClusterIncarnation: b.ClusterIncarnation,
+		TopologyRecoveryEpoch: b.TopologyRecoveryEpoch, AllocationGeneration: b.AllocationGeneration,
+		ShardIncarnation: b.ShardIncarnation, GroupID: b.GroupID,
+		ActivePolicyGeneration: b.ActivePolicyGeneration, ProtectionEpoch: b.ProtectionEpoch,
+		OwnershipEpoch: b.OwnershipEpoch, SchemaGeneration: b.SchemaGeneration,
+		RoutingVersion: b.RoutingVersion, RouteGeneration: b.RouteGeneration,
 		ExpectedReplicaSetVersion: binary.LittleEndian.Uint64(data[152:160]),
 		SourceMember:              binary.LittleEndian.Uint64(data[160:168]),
 		TargetMember:              binary.LittleEndian.Uint64(data[168:176]),
 		ToOwnershipEpoch:          binary.LittleEndian.Uint64(data[176:184]),
 		ToRoutingVersion:          binary.LittleEndian.Uint64(data[184:192]),
 		ToRouteGeneration:         binary.LittleEndian.Uint64(data[192:200]),
+		FromOwnedRange:            openOwnershipRange(data[204:221]),
+		ToOwnedRange:              openOwnershipRange(data[221:238]),
 		Distribution:              data[cursor : cursor+distributionBytes : cursor+distributionBytes],
 		Shard:                     data[cursor+distributionBytes : cursor+distributionBytes+shardBytes : cursor+distributionBytes+shardBytes],
 		raw:                       data,
 	}
-	view.FromOwnedRange = openOwnershipRange(data[204:221])
-	view.ToOwnedRange = openOwnershipRange(data[221:238])
-	copy(view.ClusterID[:], data[24:40])
-	copy(view.ClusterIncarnation[:], data[40:56])
-	copy(view.ShardIncarnation[:], data[56:72])
-	copy(view.GroupID[:], data[72:88])
 	if err := validateOwnershipTransitionView(view); err != nil {
 		return OwnershipTransitionView{}, err
 	}
@@ -231,6 +205,37 @@ func validateOwnershipTransitionView(view OwnershipTransitionView) error {
 		return fmt.Errorf("%w: ownership transition semantics", ErrOwnershipTransition)
 	}
 	return nil
+}
+
+func writeBindingHeader(dst []byte, b Binding) {
+	copy(dst[0:16], b.ClusterID[:])
+	copy(dst[16:32], b.ClusterIncarnation[:])
+	copy(dst[32:48], b.ShardIncarnation[:])
+	copy(dst[48:64], b.GroupID[:])
+	binary.LittleEndian.PutUint64(dst[64:72], b.TopologyRecoveryEpoch)
+	binary.LittleEndian.PutUint64(dst[72:80], b.AllocationGeneration)
+	binary.LittleEndian.PutUint64(dst[80:88], b.ActivePolicyGeneration)
+	binary.LittleEndian.PutUint64(dst[88:96], b.ProtectionEpoch)
+	binary.LittleEndian.PutUint64(dst[96:104], b.OwnershipEpoch)
+	binary.LittleEndian.PutUint64(dst[104:112], b.SchemaGeneration)
+	binary.LittleEndian.PutUint64(dst[112:120], b.RoutingVersion)
+	binary.LittleEndian.PutUint64(dst[120:128], b.RouteGeneration)
+}
+
+func readBindingHeader(src []byte) (b Binding) {
+	copy(b.ClusterID[:], src[0:16])
+	copy(b.ClusterIncarnation[:], src[16:32])
+	copy(b.ShardIncarnation[:], src[32:48])
+	copy(b.GroupID[:], src[48:64])
+	b.TopologyRecoveryEpoch = binary.LittleEndian.Uint64(src[64:72])
+	b.AllocationGeneration = binary.LittleEndian.Uint64(src[72:80])
+	b.ActivePolicyGeneration = binary.LittleEndian.Uint64(src[80:88])
+	b.ProtectionEpoch = binary.LittleEndian.Uint64(src[88:96])
+	b.OwnershipEpoch = binary.LittleEndian.Uint64(src[96:104])
+	b.SchemaGeneration = binary.LittleEndian.Uint64(src[104:112])
+	b.RoutingVersion = binary.LittleEndian.Uint64(src[112:120])
+	b.RouteGeneration = binary.LittleEndian.Uint64(src[120:128])
+	return b
 }
 
 func appendOwnershipRange(dst []byte, owned distribution.KeyRange) {

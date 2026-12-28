@@ -31,6 +31,26 @@ const (
 	stackRecordChecksumBytes          = 1024
 )
 
+func initRecordFrame(dst []byte, total int, magic [8]byte, format, header uint16) ([]byte, []byte) {
+	start := len(dst)
+	dst = appendZeroBytes(dst, total)
+	frame := dst[start:]
+	copy(frame[0:8], magic[:])
+	binary.LittleEndian.PutUint16(frame[8:10], format)
+	binary.LittleEndian.PutUint16(frame[10:12], header)
+	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
+	return dst, frame
+}
+
+func validRecordEnvelope(src []byte, minLen, maxLen int, magic [8]byte, format, header uint16, domain []byte) bool {
+	return len(src) >= minLen && len(src) <= maxLen &&
+		bytes.Equal(src[0:8], magic[:]) &&
+		binary.LittleEndian.Uint16(src[8:10]) == format &&
+		binary.LittleEndian.Uint16(src[10:12]) == header &&
+		binary.LittleEndian.Uint32(src[12:16]) == uint32(len(src)) &&
+		(domain == nil || verifyRecord(src, domain))
+}
+
 var (
 	stateMagic          = [8]byte{'V', 'D', 'B', 'R', 'S', 'M', 0, 0}
 	stateChecksumDomain = []byte("vibedb/replicated-state/state-checksum\x00")
@@ -155,12 +175,6 @@ type State struct {
 	ContentApplied uint64
 }
 
-type confStateInline4 struct {
-	conf      pb.ConfState
-	ids       [4]uint64
-	autoLeave bool
-}
-
 type confStateInline8 struct {
 	conf      pb.ConfState
 	ids       [8]uint64
@@ -212,20 +226,12 @@ func openConfStateCanonical(src []byte) (*pb.ConfState, error) {
 	total := nVoters + nLearners + nOutgoing + nNext
 	var conf *pb.ConfState
 	var slab []uint64
-	if total <= 4 {
-		box := new(confStateInline4)
+	if total <= 8 {
+		box := new(confStateInline8)
 		conf = &box.conf
 		if total > 0 {
 			slab = box.ids[:total]
 		}
-		if hasAutoLeave {
-			box.autoLeave = autoLeaveVal
-			conf.AutoLeave = &box.autoLeave
-		}
-	} else if total <= 8 {
-		box := new(confStateInline8)
-		conf = &box.conf
-		slab = box.ids[:total]
 		if hasAutoLeave {
 			box.autoLeave = autoLeaveVal
 			conf.AutoLeave = &box.autoLeave
@@ -277,21 +283,12 @@ func openConfStateCanonical(src []byte) (*pb.ConfState, error) {
 }
 
 func appendConfStateDeterministic(dst []byte, cs *pb.ConfState) []byte {
-	for _, v := range cs.Voters {
-		dst = protowire.AppendTag(dst, 1, protowire.VarintType)
-		dst = protowire.AppendVarint(dst, v)
-	}
-	for _, v := range cs.Learners {
-		dst = protowire.AppendTag(dst, 2, protowire.VarintType)
-		dst = protowire.AppendVarint(dst, v)
-	}
-	for _, v := range cs.VotersOutgoing {
-		dst = protowire.AppendTag(dst, 3, protowire.VarintType)
-		dst = protowire.AppendVarint(dst, v)
-	}
-	for _, v := range cs.LearnersNext {
-		dst = protowire.AppendTag(dst, 4, protowire.VarintType)
-		dst = protowire.AppendVarint(dst, v)
+	for i, ids := range [4][]uint64{cs.Voters, cs.Learners, cs.VotersOutgoing, cs.LearnersNext} {
+		tag := protowire.Number(i + 1)
+		for _, v := range ids {
+			dst = protowire.AppendTag(dst, tag, protowire.VarintType)
+			dst = protowire.AppendVarint(dst, v)
+		}
 	}
 	if cs.AutoLeave != nil {
 		dst = protowire.AppendTag(dst, 5, protowire.VarintType)
@@ -302,17 +299,10 @@ func appendConfStateDeterministic(dst []byte, cs *pb.ConfState) []byte {
 
 func sizeConfState(cs *pb.ConfState) int {
 	n := 0
-	for _, v := range cs.Voters {
-		n += 1 + protowire.SizeVarint(v)
-	}
-	for _, v := range cs.Learners {
-		n += 1 + protowire.SizeVarint(v)
-	}
-	for _, v := range cs.VotersOutgoing {
-		n += 1 + protowire.SizeVarint(v)
-	}
-	for _, v := range cs.LearnersNext {
-		n += 1 + protowire.SizeVarint(v)
+	for _, ids := range [4][]uint64{cs.Voters, cs.Learners, cs.VotersOutgoing, cs.LearnersNext} {
+		for _, v := range ids {
+			n += 1 + protowire.SizeVarint(v)
+		}
 	}
 	if cs.AutoLeave != nil {
 		n += 2
@@ -708,7 +698,7 @@ func validateStateRecord(state State) error {
 			state.LastEntryDigest != state.BootstrapDigest {
 			return fmt.Errorf("%w: invalid static snapshot state", ErrStateCorrupt)
 		}
-	case RecordNormal:
+	case RecordNormal, RecordOwnership, RecordSchema, RecordManifest:
 		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
 			state.ReplicaSetVersion >= state.Applied {
 			return fmt.Errorf("%w: normal entry type", ErrStateCorrupt)
@@ -724,21 +714,6 @@ func validateStateRecord(state State) error {
 		}, state.ConfState)
 		if err != nil || state.LastEntryDigest != want {
 			return fmt.Errorf("%w: configuration entry digest", ErrStateCorrupt)
-		}
-	case RecordOwnership:
-		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
-			state.ReplicaSetVersion >= state.Applied {
-			return fmt.Errorf("%w: ownership entry type", ErrStateCorrupt)
-		}
-	case RecordSchema:
-		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
-			state.ReplicaSetVersion >= state.Applied {
-			return fmt.Errorf("%w: schema entry type", ErrStateCorrupt)
-		}
-	case RecordManifest:
-		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
-			state.ReplicaSetVersion >= state.Applied {
-			return fmt.Errorf("%w: manifest entry type", ErrStateCorrupt)
 		}
 	case RecordTransitionRefused:
 		if state.LastEntryType != pb.EntryNormal || state.Applied <= 1 ||
@@ -827,44 +802,9 @@ func cloneState(state State) State {
 }
 
 func equalState(left, right State) bool {
-	return left.Binding == right.Binding && left.Applied == right.Applied &&
-		left.LastTerm == right.LastTerm && left.LastKind == right.LastKind &&
-		left.LastEntryType == right.LastEntryType &&
-		left.LastEntryDigest == right.LastEntryDigest &&
-		left.DataChainDigest == right.DataChainDigest &&
-		left.ApplyContractDigest == right.ApplyContractDigest &&
-		left.ReplicaSetVersion == right.ReplicaSetVersion &&
-		left.BootstrapDigest == right.BootstrapDigest &&
-		left.SnapshotBaseDigest == right.SnapshotBaseDigest &&
-		left.SessionCount == right.SessionCount &&
-		left.SessionSlotCount == right.SessionSlotCount &&
-		left.SessionEpochHighWater == right.SessionEpochHighWater &&
-		left.AuthorityBindingCount == right.AuthorityBindingCount &&
-		left.ExecutionSessionLapseCount == right.ExecutionSessionLapseCount &&
-		left.TransactionControlCount == right.TransactionControlCount &&
-		left.ActiveTransactionCount == right.ActiveTransactionCount &&
-		left.TransactionPayloadRows == right.TransactionPayloadRows &&
-		left.TransactionIntentRows == right.TransactionIntentRows &&
-		left.TransactionResidentBytes == right.TransactionResidentBytes &&
-		left.RequestLedgerRows == right.RequestLedgerRows &&
-		left.RequestLedgerResidentBytes == right.RequestLedgerResidentBytes &&
-		left.RequestLedgerReservedBytes == right.RequestLedgerReservedBytes &&
-		left.RequestLedgerAckRows == right.RequestLedgerAckRows &&
-		left.RequestLedgerAckBytes == right.RequestLedgerAckBytes &&
-		left.ExecutionPinRecordCount == right.ExecutionPinRecordCount &&
-		left.ActiveExecutionPinCount == right.ActiveExecutionPinCount &&
-		left.ExecutionPinResidentBytes == right.ExecutionPinResidentBytes &&
-		left.RelationPlacementDigest == right.RelationPlacementDigest &&
-		left.FenceOriginDigest == right.FenceOriginDigest &&
-		left.FenceApplied == right.FenceApplied &&
-		left.HistoricalFenceCount == right.HistoricalFenceCount &&
-		left.HistoricalFenceSlots == right.HistoricalFenceSlots &&
-		left.UnfencedSessionSlots == right.UnfencedSessionSlots &&
-		left.TransitionRefusal == right.TransitionRefusal &&
-		left.CommitClock == right.CommitClock &&
-		left.TransactionReclaimFloor == right.TransactionReclaimFloor &&
-		left.ContentApplied == right.ContentApplied &&
-		raftmodel.EqualConfState(left.ConfState, right.ConfState)
+	lc, rc := left.ConfState, right.ConfState
+	left.ConfState, right.ConfState = nil, nil
+	return left == right && raftmodel.EqualConfState(lc, rc)
 }
 
 func stateHasTransitionRefusal(state State) bool {

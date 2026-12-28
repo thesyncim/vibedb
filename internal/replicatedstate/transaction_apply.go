@@ -267,9 +267,7 @@ func (m *Machine) planTransactionCommand(
 		)
 	case distributedtxn.ReplicatedAbortReleaseTarget, distributedtxn.ReplicatedApplyReleaseTarget:
 		if control.Operation == distributedtxn.ReplicatedAbortReleaseTarget && control.ExpectedRevision == 0 {
-			planned, err = m.planTargetAbortFence(
-				plan, control, applied, commandDigest, storageKey,
-			)
+			planned, err = m.planTargetAbortFence(plan, control, applied, commandDigest, storageKey)
 		} else if control.Page.Paged {
 			planned, err = m.planTargetReleasePage(
 				plan, command, control, existing.TransactionControl, applied,
@@ -701,30 +699,11 @@ func newTransactionDelete(key []byte) transactionRowMutation {
 }
 
 func (next *State) applyTransactionDelta(delta transactionStateDelta) error {
-	if next == nil {
-		return ErrStateCorrupt
-	}
-	apply := func(value *uint64, change int64) bool {
-		if change < 0 {
-			amount := uint64(-change)
-			if *value < amount {
-				return false
-			}
-			*value -= amount
-			return true
-		}
-		amount := uint64(change)
-		if *value > math.MaxUint64-amount {
-			return false
-		}
-		*value += amount
-		return true
-	}
-	if !apply(&next.TransactionControlCount, delta.controls) ||
-		!apply(&next.ActiveTransactionCount, delta.active) ||
-		!apply(&next.TransactionPayloadRows, delta.payloadRows) ||
-		!apply(&next.TransactionIntentRows, delta.intentRows) ||
-		!apply(&next.TransactionResidentBytes, delta.residentByte) ||
+	if next == nil || !applySignedUint64(&next.TransactionControlCount, delta.controls) ||
+		!applySignedUint64(&next.ActiveTransactionCount, delta.active) ||
+		!applySignedUint64(&next.TransactionPayloadRows, delta.payloadRows) ||
+		!applySignedUint64(&next.TransactionIntentRows, delta.intentRows) ||
+		!applySignedUint64(&next.TransactionResidentBytes, delta.residentByte) ||
 		delta.reclaimFloor < 0 {
 		return fmt.Errorf("%w: transaction accounting", ErrStateCorrupt)
 	}

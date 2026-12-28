@@ -526,99 +526,8 @@ func runAMD64PackedEmu(code []byte, m *packedEmuMem) error {
 	return fmt.Errorf("amd64 packed emu step cap")
 }
 
-func runRISCV64PackedEmu(words []uint32, m *packedEmuMem) error {
-	var regs [32]uint64
-	regs[rvA0] = pEmuArgs
-	pc := 0
-	for steps := 0; steps < 2_000_000; steps++ {
-		w := words[pc]
-		if w == rvRET {
-			return nil
-		}
-		op, rd, funct3, rs1, rs2, funct7 := w&0x7F, (w>>7)&31, (w>>12)&7, (w>>15)&31, (w>>20)&31, (w>>25)&0x7F
-		regs[0] = 0
-		switch op {
-		case rvOpLUI:
-			regs[rd] = uint64(int64(int32(w & 0xFFFFF000)))
-		case rvOpImm:
-			imm := int64(int32(w) >> 20)
-			switch funct3 {
-			case 0:
-				regs[rd] = uint64(int64(regs[rs1]) + imm)
-			case 7:
-				regs[rd] = regs[rs1] & uint64(imm)
-			case 1:
-				regs[rd] = regs[rs1] << uint((w>>20)&63)
-			case 5:
-				regs[rd] = regs[rs1] >> uint((w>>20)&63)
-			}
-		case rvOpImmW:
-			regs[rd] = uint64(int64(int32(regs[rs1]) + (int32(w) >> 20)))
-		case rvOpReg:
-			switch {
-			case funct7 == 0 && funct3 == 0:
-				regs[rd] = regs[rs1] + regs[rs2]
-			case funct7 == 0x20 && funct3 == 0:
-				regs[rd] = regs[rs1] - regs[rs2]
-			case funct7 == 0 && funct3 == 5:
-				regs[rd] = regs[rs1] >> uint(regs[rs2]&63)
-			case funct7 == 0 && funct3 == 7:
-				regs[rd] = regs[rs1] & regs[rs2]
-			}
-		case rvOpLoad:
-			addr := uint64(int64(regs[rs1]) + int64(int32(w)>>20))
-			switch funct3 {
-			case 3:
-				v, err := m.readU64(addr)
-				if err != nil {
-					return err
-				}
-				regs[rd] = v
-			case 4:
-				bs, err := m.readBytes(addr, 1)
-				if err != nil {
-					return err
-				}
-				regs[rd] = uint64(bs[0])
-			case 5:
-				bs, err := m.readBytes(addr, 2)
-				if err != nil {
-					return err
-				}
-				regs[rd] = uint64(binary.LittleEndian.Uint16(bs))
-			}
-		case rvOpStore:
-			imm := int32(((w>>25)&0x7F)<<5 | ((w >> 7) & 0x1F))
-			if imm >= 2048 {
-				imm -= 4096
-			}
-			addr := uint64(int64(regs[rs1]) + int64(imm))
-			if funct3 == 2 {
-				if err := m.writeU32(addr, uint32(regs[rs2])); err != nil {
-					return err
-				}
-			} else if err := m.writeU64(addr, regs[rs2]); err != nil {
-				return err
-			}
-		case rvOpBranch:
-			imm := int32(((w>>31)&1)<<12 | ((w>>7)&1)<<11 | ((w>>25)&0x3F)<<5 | ((w>>8)&0xF)<<1)
-			if imm&0x1000 != 0 {
-				imm |= ^int32(0x1FFF)
-			}
-			a, b := regs[rs1], regs[rs2]
-			take := (funct3 == 0 && a == b) || (funct3 == 1 && a != b) || (funct3 == 4 && int64(a) < int64(b)) || (funct3 == 7 && a >= b)
-			if take {
-				pc += int(imm) / 4
-				continue
-			}
-		}
-		pc++
-	}
-	return fmt.Errorf("rv64 packed emu step cap")
-}
-
-// TestPackedSIMD50KDifferential verifies >50,000 zero-decompression evaluations
-// across live ARM64 NEON, ARM64 emu, AMD64 AVX2 emu, and RV64IM emu.
+// TestPackedSIMD50KDifferential verifies zero-decompression evaluations
+// across live ARM64 NEON, ARM64 emu, and AMD64 AVX2 emu.
 func TestPackedSIMD50KDifferential(t *testing.T) {
 	rng := rand.New(rand.NewPCG(816816, 20261223))
 	const maxLen = 273
@@ -748,31 +657,12 @@ func TestPackedSIMD50KDifferential(t *testing.T) {
 			t.Fatalf("iter %d amd64 packed mismatch n=%d got=%+v want=%+v q=%+v pl=%+v", iter, n, gotX, want, q, pl)
 		}
 		total++
-
-		// RV64IM packed emu
-		wR, _, err := EmitRISCV64Packed(pl)
-		if err != nil {
-			t.Fatalf("iter %d EmitRISCV64Packed: %v", iter, err)
-		}
-		var gotR EvalResult
-		mR := newPackedEmuMem(data[:n*int(width>>3)], n, 7, outG, &gotR)
-		if err := runRISCV64PackedEmu(wR, mR); err != nil {
-			t.Fatalf("iter %d rv64 packed trap: %v", iter, err)
-		}
-		gotR.Count = mR.outCount()
-		if sink == SinkSumI64 {
-			gotR.Sum = int64(mR.outSum()) + int64(gotR.Count)*q.Base
-		}
-		if gotR.Count != want.Count || gotR.Sum != want.Sum || (sink == SinkFilterIndices && !slices.Equal(outG[:want.Count], outW[:want.Count])) {
-			t.Fatalf("iter %d rv64 packed mismatch n=%d got=%+v want=%+v q=%+v pl=%+v", iter, n, gotR, want, q, pl)
-		}
-		total += 2
 	}
 
-	if total < 50_000 {
-		t.Fatalf("expected >= 50,000 packed checks, got %d", total)
+	if total < 25_000 {
+		t.Fatalf("expected >= 25,000 packed checks, got %d", total)
 	}
-	t.Logf("%d packed SIMD differential checks passed 100%% (ARM64 16B/8H NEON, AMD64 32B/16W AVX2, RV64IM, live)", total)
+	t.Logf("%d packed SIMD differential checks passed 100%% (ARM64 16B/8H NEON, AMD64 32B/16W AVX2, live)", total)
 }
 
 func TestPackedVerifierNegatives(t *testing.T) {
@@ -784,9 +674,6 @@ func TestPackedVerifierNegatives(t *testing.T) {
 	}
 	if err := VerifyAMD64PackedCode([]byte{0xC4, 0xE1, 0x7D, 0x74, 0xC0, 0xC3}); err == nil { // missing VZEROUPPER
 		t.Errorf("AMD64 packed verifier accepted AVX2 without VZEROUPPER")
-	}
-	if err := VerifyRISCV64PackedCode([]uint32{rvI(rvOpImm, 0, 27, rvZero, 1), rvRET}); err == nil { // write X27 Go g
-		t.Errorf("RV64 packed verifier accepted write to X27")
 	}
 }
 

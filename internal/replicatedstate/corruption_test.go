@@ -411,7 +411,7 @@ func TestOpenDetectsStateLogicalCountAndSessionCorruption(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		next := sessionRecord(header)
+		next := header.SessionRecord
 		next.Status = SessionRetired
 		next.AckThrough = next.HighSequence - 1
 		record, err := AppendSessionRecord(nil, next)

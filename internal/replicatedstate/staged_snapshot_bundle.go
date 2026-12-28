@@ -92,19 +92,9 @@ func PrepareStagedSnapshotBundle(
 	if !systemOK || systemSnapshot == nil {
 		return nil, ErrStagedSnapshot
 	}
-	var captureGeneration uint64
-	var captureDigest [sha256.Size]byte
-	if hasCapture {
-		captureSnapshot, captureOK := snapshots.Table(capture.Name)
-		if !captureOK || captureSnapshot == nil ||
-			captureSnapshot.Generation() == 0 || captureSnapshot.Len() != 0 {
-			return nil, ErrStagedSnapshot
-		}
-		captureGeneration = captureSnapshot.Generation()
-		captureDigest, err = snapshotArtifactOpaqueImageDigest(captureSnapshot)
-		if err != nil || captureDigest != snapshotArtifactEmptyCaptureImageDigest() {
-			return nil, errors.Join(ErrStagedSnapshot, err)
-		}
+	captureGeneration, captureDigest, err := prepareStagedCaptureSnapshot(&snapshots, capture)
+	if err != nil {
+		return nil, err
 	}
 
 	relationRows := make([]uint64, len(preparedRelations))
@@ -139,32 +129,10 @@ func PrepareStagedSnapshotBundle(
 		}
 	}
 	imageDigest := canonicalBundleImageDigest(manifestRelations)
-	dataChainDigest, err := dataChainSeedDigest(prepared.applyContract, imageDigest)
-	if err != nil {
-		return nil, err
-	}
-	state := State{
-		Binding: prepared.binding, Applied: cut.Applied, LastTerm: cut.Term,
-		LastKind: RecordImportedSnapshot, LastEntryType: pb.EntryNormal,
-		LastEntryDigest: cut.EntryDigest, DataChainDigest: dataChainDigest,
-		ApplyContractDigest: prepared.applyContract,
-		ConfState:           cloneConfState(bootstrap.GetMetadata().GetConfState()),
-		ReplicaSetVersion:   1, BootstrapDigest: prepared.bootstrapDigest,
-		SnapshotBaseDigest: prepared.bootstrapDigest, SessionEpochHighWater: cut.Applied,
-		CommitClock: cut.CommitClock, ContentApplied: cut.Applied,
-	}
-	state.RelationPlacementDigest = relationPlacementStateDigest(
-		binding.SchemaGeneration, manifestDigest, preparedRelations,
+	placementDigest := relationPlacementStateDigest(binding.SchemaGeneration, manifestDigest, preparedRelations)
+	state, stateEnvelope, present, err := anchorStagedSnapshotState(
+		prepared, bootstrap, systemSnapshot, &options, cut, imageDigest, placementDigest,
 	)
-	if err := validateState(state); err != nil {
-		return nil, errors.Join(ErrStagedSnapshot, err)
-	}
-	current, present, _, scanErr := scanSystemSnapshot(systemSnapshot, &options, routeGateRecordLimit(), nil)
-	if scanErr != nil || current.SessionCount != 0 ||
-		present && !equalState(current, state) {
-		return nil, errors.Join(ErrStagedSnapshot, scanErr)
-	}
-	stateEnvelope, err := AppendState(nil, state)
 	if err != nil {
 		return nil, err
 	}

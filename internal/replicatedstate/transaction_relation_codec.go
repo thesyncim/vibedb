@@ -177,13 +177,8 @@ func appendTransactionRelationPayload(
 	if byteSlicesOverlap(writableAppendRegion(dst, total), payload) {
 		return dst, ErrCodecAlias
 	}
-	start := len(dst)
-	dst = appendZeroBytes(dst, total)
-	frame := dst[start:]
-	copy(frame[:8], transactionRelationPayloadMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], transactionCodecSentinel)
-	binary.LittleEndian.PutUint16(frame[10:12], uint16(header))
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
+	var frame []byte
+	dst, frame = initRecordFrame(dst, total, transactionRelationPayloadMagic, transactionCodecSentinel, uint16(header))
 	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(payload)))
 	binary.LittleEndian.PutUint32(frame[20:24], count)
 	binary.LittleEndian.PutUint16(frame[24:26], uint16(batch.Relation))

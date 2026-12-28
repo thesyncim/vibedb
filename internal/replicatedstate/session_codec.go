@@ -193,19 +193,9 @@ type SessionRecord struct {
 // Bytes alias the OpenSessionRecord input, are capacity-clamped, and remain
 // valid only while that input remains immutable.
 type SessionView struct {
-	Digest                [sha256.Size]byte
-	Tenant                []byte
-	ClientID              replication.ID128
-	AuthorityClass        replication.CommandAuthorityClass
-	ClientEpoch           uint64
-	RetryHome             replication.RetryHome
-	AckThrough            uint64
-	HighSequence          uint64
-	LeaseDeadlineUnixNano int64
-	Status                SessionStatus
-	RetryWindow           uint16
-	PhysicalSlotCount     uint16
-	raw                   []byte
+	Digest [sha256.Size]byte
+	SessionRecord
+	raw []byte
 }
 
 // Bytes returns the exact validated envelope as a capacity-clamped borrowed
@@ -292,14 +282,8 @@ func AppendSessionRecord(dst []byte, record SessionRecord) ([]byte, error) {
 	if byteSlicesOverlap(region, record.Tenant) {
 		return dst, ErrCodecAlias
 	}
-	start := len(dst)
-	dst = appendZeroBytes(dst, total)
-	frame := dst[start:]
-
-	copy(frame[0:8], sessionRecordMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], sessionRecordCodecSentinel)
-	binary.LittleEndian.PutUint16(frame[10:12], sessionRecordHeaderBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
+	var frame []byte
+	dst, frame = initRecordFrame(dst, total, sessionRecordMagic, sessionRecordCodecSentinel, sessionRecordHeaderBytes)
 	binary.LittleEndian.PutUint32(frame[16:20], uint32(len(record.Tenant)))
 	frame[20] = byte(record.Status)
 	frame[21] = byte(record.AuthorityClass)
@@ -322,17 +306,10 @@ func AppendSessionRecord(dst []byte, record SessionRecord) ([]byte, error) {
 // OpenSessionRecord validates and borrows one complete raw session record. It
 // allocates nothing for valid input.
 func OpenSessionRecord(src []byte) (SessionView, error) {
-	if len(src) < sessionRecordHeaderBytes+1+recordChecksumLen ||
-		len(src) > MaxSessionRecordBytes {
-		return SessionView{}, fmt.Errorf("%w: session length", ErrSessionCorrupt)
-	}
-	if !bytes.Equal(src[0:8], sessionRecordMagic[:]) ||
-		binary.LittleEndian.Uint16(src[8:10]) != sessionRecordCodecSentinel ||
-		binary.LittleEndian.Uint16(src[10:12]) != sessionRecordHeaderBytes ||
-		binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
+	if !validRecordEnvelope(src, sessionRecordHeaderBytes+1+recordChecksumLen, MaxSessionRecordBytes,
+		sessionRecordMagic, sessionRecordCodecSentinel, sessionRecordHeaderBytes, sessionRecordChecksumDomain) ||
 		!allZero(src[28:32]) || src[120] != sessionLeaseMarker ||
-		!allZero(src[121:sessionRecordHeaderBytes]) ||
-		!verifyRecord(src, sessionRecordChecksumDomain) {
+		!allZero(src[121:sessionRecordHeaderBytes]) {
 		return SessionView{}, fmt.Errorf("%w: session envelope", ErrSessionCorrupt)
 	}
 	tenantBytes := int(binary.LittleEndian.Uint16(src[26:28]))
@@ -344,21 +321,23 @@ func OpenSessionRecord(src []byte) (SessionView, error) {
 	}
 
 	view := SessionView{
-		Tenant:                src[sessionRecordHeaderBytes : sessionRecordHeaderBytes+tenantBytes : sessionRecordHeaderBytes+tenantBytes],
-		ClientEpoch:           binary.LittleEndian.Uint64(src[80:88]),
-		AckThrough:            binary.LittleEndian.Uint64(src[88:96]),
-		HighSequence:          binary.LittleEndian.Uint64(src[96:104]),
-		LeaseDeadlineUnixNano: int64(binary.LittleEndian.Uint64(src[112:120])),
-		Status:                SessionStatus(src[20]),
-		AuthorityClass:        replication.CommandAuthorityClass(src[21]),
-		RetryWindow:           binary.LittleEndian.Uint16(src[22:24]),
-		PhysicalSlotCount:     binary.LittleEndian.Uint16(src[24:26]),
-		raw:                   src[:len(src):len(src)],
+		SessionRecord: SessionRecord{
+			Tenant:                src[sessionRecordHeaderBytes : sessionRecordHeaderBytes+tenantBytes : sessionRecordHeaderBytes+tenantBytes],
+			ClientEpoch:           binary.LittleEndian.Uint64(src[80:88]),
+			AckThrough:            binary.LittleEndian.Uint64(src[88:96]),
+			HighSequence:          binary.LittleEndian.Uint64(src[96:104]),
+			LeaseDeadlineUnixNano: int64(binary.LittleEndian.Uint64(src[112:120])),
+			Status:                SessionStatus(src[20]),
+			AuthorityClass:        replication.CommandAuthorityClass(src[21]),
+			RetryWindow:           binary.LittleEndian.Uint16(src[22:24]),
+			PhysicalSlotCount:     binary.LittleEndian.Uint16(src[24:26]),
+		},
+		raw: src[:len(src):len(src)],
 	}
 	copy(view.ClientID[:], src[32:48])
 	copy(view.Digest[:], src[48:80])
 	copy(view.RetryHome[:], src[104:112])
-	if err := validateSessionView(view, true); err != nil {
+	if err := validateSessionRecordFields(view.SessionRecord, view.Digest, true); err != nil {
 		return SessionView{}, err
 	}
 	return view, nil
@@ -366,54 +345,37 @@ func OpenSessionRecord(src []byte) (SessionView, error) {
 
 func validateSessionRecord(record SessionRecord) ([sha256.Size]byte, error) {
 	digest := SessionKey(record.AuthorityClass, record.Tenant, record.ClientID)
-	view := SessionView{
-		Digest:                digest,
-		Tenant:                record.Tenant,
-		ClientID:              record.ClientID,
-		AuthorityClass:        record.AuthorityClass,
-		ClientEpoch:           record.ClientEpoch,
-		RetryHome:             record.RetryHome,
-		AckThrough:            record.AckThrough,
-		HighSequence:          record.HighSequence,
-		LeaseDeadlineUnixNano: record.LeaseDeadlineUnixNano,
-		Status:                record.Status,
-		RetryWindow:           record.RetryWindow,
-		PhysicalSlotCount:     record.PhysicalSlotCount,
-	}
-	if err := validateSessionView(view, false); err != nil {
+	if err := validateSessionRecordFields(record, digest, false); err != nil {
 		return [sha256.Size]byte{}, err
 	}
 	return digest, nil
 }
 
-func validateSessionView(view SessionView, verifyDigest bool) error {
-	minimumSlots := uint64(view.RetryWindow)
-	if view.HighSequence < minimumSlots {
-		minimumSlots = view.HighSequence
-	}
-	if len(view.Tenant) == 0 || len(view.Tenant) > replication.MaxIdentityBytes ||
-		view.ClientID == (replication.ID128{}) || view.ClientEpoch == 0 ||
-		view.Digest == ([sha256.Size]byte{}) ||
-		view.HighSequence == 0 || view.AckThrough >= view.HighSequence ||
-		view.RetryWindow == 0 ||
-		view.RetryWindow > MaxSessionRetryWindow ||
-		view.PhysicalSlotCount == 0 || view.PhysicalSlotCount > view.RetryWindow ||
-		uint64(view.PhysicalSlotCount) != minimumSlots ||
-		(view.Status != SessionActive && view.Status != SessionRetired) ||
-		!validSessionAuthorityClass(view.AuthorityClass) {
+func validateSessionRecordFields(record SessionRecord, digest [sha256.Size]byte, verifyDigest bool) error {
+	minimumSlots := min(record.HighSequence, uint64(record.RetryWindow))
+	if len(record.Tenant) == 0 || len(record.Tenant) > replication.MaxIdentityBytes ||
+		record.ClientID == (replication.ID128{}) || record.ClientEpoch == 0 ||
+		digest == ([sha256.Size]byte{}) ||
+		record.HighSequence == 0 || record.AckThrough >= record.HighSequence ||
+		record.RetryWindow == 0 ||
+		record.RetryWindow > MaxSessionRetryWindow ||
+		record.PhysicalSlotCount == 0 || record.PhysicalSlotCount > record.RetryWindow ||
+		uint64(record.PhysicalSlotCount) != minimumSlots ||
+		(record.Status != SessionActive && record.Status != SessionRetired) ||
+		!validSessionAuthorityClass(record.AuthorityClass) {
 		return fmt.Errorf("%w: invalid session semantics", ErrSessionCorrupt)
 	}
-	if view.LeaseDeadlineUnixNano < 0 ||
-		view.Status == SessionActive && view.LeaseDeadlineUnixNano == 0 {
+	if record.LeaseDeadlineUnixNano < 0 ||
+		record.Status == SessionActive && record.LeaseDeadlineUnixNano == 0 {
 		return fmt.Errorf("%w: invalid session lease deadline", ErrSessionCorrupt)
 	}
-	if view.Status == SessionRetired && view.AckThrough != view.HighSequence-1 {
+	if record.Status == SessionRetired && record.AckThrough != record.HighSequence-1 {
 		return fmt.Errorf("%w: invalid session retirement seal", ErrSessionCorrupt)
 	}
-	if view.Status == SessionActive && view.HighSequence == math.MaxUint64 {
+	if record.Status == SessionActive && record.HighSequence == math.MaxUint64 {
 		return fmt.Errorf("%w: active session exhausted sequence space", ErrSessionCorrupt)
 	}
-	if verifyDigest && view.Digest != SessionKey(view.AuthorityClass, view.Tenant, view.ClientID) {
+	if verifyDigest && digest != SessionKey(record.AuthorityClass, record.Tenant, record.ClientID) {
 		return fmt.Errorf("%w: session identity digest", ErrSessionCorrupt)
 	}
 	return nil
@@ -443,22 +405,8 @@ type SessionSlot struct {
 // SessionSlotView is a strictly validated fixed-width slot. Bytes aliases the
 // decoder input and is capacity-clamped.
 type SessionSlotView struct {
-	Slot                   uint16
-	AuthorityClass         replication.CommandAuthorityClass
-	SessionDigest          [sha256.Size]byte
-	ClientEpoch            uint64
-	ClientSequence         uint64
-	AppliedSequence        uint64
-	Fingerprint            replication.Digest
-	LogicalCommandDigest   [sha256.Size]byte
-	ResultCode             uint32
-	AffectedRows           int64
-	ReplicaSetVersion      uint64
-	ActivePolicyGeneration uint64
-	ProtectionEpoch        uint64
-	RoutingVersion         uint64
-	RouteGeneration        uint64
-	raw                    []byte
+	SessionSlot
+	raw []byte
 }
 
 // Bytes returns the exact validated slot envelope as a borrowed view.
@@ -470,15 +418,8 @@ func AppendSessionSlot(dst []byte, slot SessionSlot) ([]byte, error) {
 	if err := validateSessionSlot(slot); err != nil {
 		return dst, err
 	}
-	const total = MaxSessionSlotRecordBytes
-	start := len(dst)
-	dst = appendZeroBytes(dst, total)
-	frame := dst[start:]
-
-	copy(frame[0:8], sessionSlotMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], sessionRecordCodecSentinel)
-	binary.LittleEndian.PutUint16(frame[10:12], sessionSlotHeaderBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
+	var frame []byte
+	dst, frame = initRecordFrame(dst, MaxSessionSlotRecordBytes, sessionSlotMagic, sessionRecordCodecSentinel, sessionSlotHeaderBytes)
 	binary.LittleEndian.PutUint16(frame[16:18], slot.Slot)
 	frame[18] = byte(slot.AuthorityClass)
 	copy(frame[20:52], slot.SessionDigest[:])
@@ -501,78 +442,54 @@ func AppendSessionSlot(dst []byte, slot SessionSlot) ([]byte, error) {
 // OpenSessionSlot validates and borrows one complete raw session slot. It
 // allocates nothing for valid input.
 func OpenSessionSlot(src []byte) (SessionSlotView, error) {
-	if len(src) != MaxSessionSlotRecordBytes {
-		return SessionSlotView{}, fmt.Errorf("%w: session slot length", ErrSessionCorrupt)
-	}
-	if !bytes.Equal(src[0:8], sessionSlotMagic[:]) ||
-		binary.LittleEndian.Uint16(src[8:10]) != sessionRecordCodecSentinel ||
-		binary.LittleEndian.Uint16(src[10:12]) != sessionSlotHeaderBytes ||
-		binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
-		src[19] != 0 ||
-		!verifyRecord(src, sessionSlotChecksumDomain) {
+	if !validRecordEnvelope(src, MaxSessionSlotRecordBytes, MaxSessionSlotRecordBytes,
+		sessionSlotMagic, sessionRecordCodecSentinel, sessionSlotHeaderBytes, sessionSlotChecksumDomain) ||
+		src[19] != 0 {
 		return SessionSlotView{}, fmt.Errorf("%w: session slot envelope", ErrSessionCorrupt)
 	}
 
 	view := SessionSlotView{
-		Slot:                   binary.LittleEndian.Uint16(src[16:18]),
-		AuthorityClass:         replication.CommandAuthorityClass(src[18]),
-		ClientEpoch:            binary.LittleEndian.Uint64(src[52:60]),
-		ClientSequence:         binary.LittleEndian.Uint64(src[60:68]),
-		AppliedSequence:        binary.LittleEndian.Uint64(src[68:76]),
-		ResultCode:             binary.LittleEndian.Uint32(src[140:144]),
-		ReplicaSetVersion:      binary.LittleEndian.Uint64(src[144:152]),
-		ActivePolicyGeneration: binary.LittleEndian.Uint64(src[152:160]),
-		ProtectionEpoch:        binary.LittleEndian.Uint64(src[160:168]),
-		RoutingVersion:         binary.LittleEndian.Uint64(src[168:176]),
-		RouteGeneration:        binary.LittleEndian.Uint64(src[176:184]),
-		AffectedRows:           int64(binary.LittleEndian.Uint64(src[184:192])),
-		raw:                    src[:len(src):len(src)],
+		SessionSlot: SessionSlot{
+			Slot:                   binary.LittleEndian.Uint16(src[16:18]),
+			AuthorityClass:         replication.CommandAuthorityClass(src[18]),
+			ClientEpoch:            binary.LittleEndian.Uint64(src[52:60]),
+			ClientSequence:         binary.LittleEndian.Uint64(src[60:68]),
+			AppliedSequence:        binary.LittleEndian.Uint64(src[68:76]),
+			ResultCode:             binary.LittleEndian.Uint32(src[140:144]),
+			ReplicaSetVersion:      binary.LittleEndian.Uint64(src[144:152]),
+			ActivePolicyGeneration: binary.LittleEndian.Uint64(src[152:160]),
+			ProtectionEpoch:        binary.LittleEndian.Uint64(src[160:168]),
+			RoutingVersion:         binary.LittleEndian.Uint64(src[168:176]),
+			RouteGeneration:        binary.LittleEndian.Uint64(src[176:184]),
+			AffectedRows:           int64(binary.LittleEndian.Uint64(src[184:192])),
+		},
+		raw: src[:len(src):len(src)],
 	}
 	copy(view.SessionDigest[:], src[20:52])
 	copy(view.Fingerprint[:], src[76:108])
 	copy(view.LogicalCommandDigest[:], src[108:140])
-	if err := validateSessionSlotView(view); err != nil {
+	if err := validateSessionSlot(view.SessionSlot); err != nil {
 		return SessionSlotView{}, err
 	}
 	return view, nil
 }
 
 func validateSessionSlot(slot SessionSlot) error {
-	return validateSessionSlotView(SessionSlotView{
-		Slot:                   slot.Slot,
-		AuthorityClass:         slot.AuthorityClass,
-		SessionDigest:          slot.SessionDigest,
-		ClientEpoch:            slot.ClientEpoch,
-		ClientSequence:         slot.ClientSequence,
-		AppliedSequence:        slot.AppliedSequence,
-		Fingerprint:            slot.Fingerprint,
-		LogicalCommandDigest:   slot.LogicalCommandDigest,
-		ResultCode:             slot.ResultCode,
-		AffectedRows:           slot.AffectedRows,
-		ReplicaSetVersion:      slot.ReplicaSetVersion,
-		ActivePolicyGeneration: slot.ActivePolicyGeneration,
-		ProtectionEpoch:        slot.ProtectionEpoch,
-		RoutingVersion:         slot.RoutingVersion,
-		RouteGeneration:        slot.RouteGeneration,
-	})
-}
-
-func validateSessionSlotView(view SessionSlotView) error {
-	if view.Slot >= MaxSessionRetryWindow ||
-		view.SessionDigest == ([sha256.Size]byte{}) || view.ClientEpoch == 0 ||
-		view.ClientSequence == 0 || view.AppliedSequence < 2 ||
-		view.Fingerprint == (replication.Digest{}) ||
-		view.LogicalCommandDigest == ([sha256.Size]byte{}) ||
-		!isSessionResultCode(view.ResultCode) ||
-		view.ReplicaSetVersion == 0 || view.ActivePolicyGeneration == 0 ||
-		view.ProtectionEpoch == 0 || view.RoutingVersion == 0 ||
-		view.RouteGeneration == 0 ||
-		view.AffectedRows < 0 || view.AffectedRows > MaxMutationAffectedRows ||
-		view.ResultCode != ResultApplied && view.AffectedRows != 0 ||
-		!validSessionAuthorityClass(view.AuthorityClass) ||
-		(view.ClientSequence == 1) != (view.ResultCode == ResultSessionOpened) ||
-		view.ResultCode == ResultSessionOpened && view.AppliedSequence != view.ClientEpoch ||
-		view.ResultCode != ResultSessionOpened && view.AppliedSequence <= view.ClientEpoch {
+	if slot.Slot >= MaxSessionRetryWindow ||
+		slot.SessionDigest == ([sha256.Size]byte{}) || slot.ClientEpoch == 0 ||
+		slot.ClientSequence == 0 || slot.AppliedSequence < 2 ||
+		slot.Fingerprint == (replication.Digest{}) ||
+		slot.LogicalCommandDigest == ([sha256.Size]byte{}) ||
+		!isSessionResultCode(slot.ResultCode) ||
+		slot.ReplicaSetVersion == 0 || slot.ActivePolicyGeneration == 0 ||
+		slot.ProtectionEpoch == 0 || slot.RoutingVersion == 0 ||
+		slot.RouteGeneration == 0 ||
+		slot.AffectedRows < 0 || slot.AffectedRows > MaxMutationAffectedRows ||
+		slot.ResultCode != ResultApplied && slot.AffectedRows != 0 ||
+		!validSessionAuthorityClass(slot.AuthorityClass) ||
+		(slot.ClientSequence == 1) != (slot.ResultCode == ResultSessionOpened) ||
+		slot.ResultCode == ResultSessionOpened && slot.AppliedSequence != slot.ClientEpoch ||
+		slot.ResultCode != ResultSessionOpened && slot.AppliedSequence <= slot.ClientEpoch {
 		return fmt.Errorf("%w: invalid session slot semantics", ErrSessionCorrupt)
 	}
 	return nil

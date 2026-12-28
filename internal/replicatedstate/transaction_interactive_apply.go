@@ -49,42 +49,14 @@ func (m *Machine) planInteractiveCoordinatorBegin(
 	if err := distributedtxn.SetInteractiveCoordinatorExpiry(stored, expiry); err != nil {
 		return transactionCommandPlan{}, errors.Join(err, ErrTransactionStateCorrupt)
 	}
-	payloadRecord, err := AppendTransactionCoordinatorPayload(nil, control.ID, control.PayloadKind, stored)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	payloadKey, _ := TransactionCoordinatorPayloadStorageKey(control.ID)
-	controlBytes, _ := TransactionControlResidentBytes(0)
-	payloadBytes, err := TransactionCoordinatorPayloadResidentBytes(len(stored))
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
 	digest := record.Digest()
 	durableControl := TransactionControl{
-		ID: control.ID, Role: control.Role, State: uint8(distributedtxn.CoordinatorStaging),
-		Revision: 1, PayloadKind: control.PayloadKind,
-		ControllerEpoch: control.ControllerEpoch, ExecutionPinDigest: control.ExecutionPinDigest,
-		BeginWall:     control.BeginWall,
-		PayloadDigest: digest, PayloadBytes: uint64(len(stored)),
-		PayloadCount:     uint64(record.ParticipantCount()),
-		CoordinatorGroup: command.GroupID, CoordinatorShardIncarnation: command.ShardIncarnation,
-		CoordinatorAllocation: command.AllocationGeneration, MutationDigest: digest,
-		PrepareResultCode:    ResultApplied,
-		ResidentControlBytes: controlBytes, ResidentPayloadBytes: payloadBytes,
+		Revision: 1, PayloadDigest: digest, PayloadBytes: uint64(len(stored)),
+		PayloadCount: uint64(record.ParticipantCount()), MutationDigest: digest,
+		PrepareResultCode: ResultApplied,
 	}
 	durableControl.stampWitness(control, commandDigest, applied, ResultApplied)
-	encodedControl, err := AppendTransactionControl(nil, durableControl)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(plan.rows,
-		newTransactionPut(controlKey[:], encodedControl),
-		newTransactionPut(payloadKey[:], payloadRecord),
-	)
-	plan.delta = transactionStateDelta{controls: 1, active: 1, payloadRows: 1,
-		residentByte: int64(controlBytes + payloadBytes)}
-	plan.command.resultCode = ResultApplied
-	return plan, nil
+	return finishCoordinatorStage(plan, command, control, controlKey, stored, durableControl, 0, 0)
 }
 
 // planInteractiveCoordinatorLease renews (heartbeat) or push-aborts a staging
@@ -129,14 +101,7 @@ func (m *Machine) planInteractiveCoordinatorLease(
 		existing.State = uint8(distributedtxn.CoordinatorAborted)
 		existing.CoordinatorDecision = distributedtxn.CoordinatorAborted
 		existing.Revision++
-		existing.stampWitness(control, commandDigest, applied, ResultApplied)
-		encoded, err := AppendTransactionControl(nil, existing)
-		if err != nil {
-			return transactionCommandPlan{}, err
-		}
-		plan.rows = append(plan.rows, newTransactionPut(controlKey[:], encoded))
-		plan.command.resultCode = ResultApplied
-		return plan, nil
+		return putWitnessedControl(plan, existing, control, commandDigest, applied, controlKey)
 	}
 	if renewed := distributedtxn.InteractiveCoordinatorExpiry(
 		plan.entryClock.WallTime, record.LeaseNanos(),
@@ -159,17 +124,8 @@ func (m *Machine) planInteractiveCoordinatorLease(
 	// the record was staging.
 	existing.BeginWall = max(existing.BeginWall, control.BeginWall)
 	existing.Revision++
-	existing.stampWitness(control, commandDigest, applied, ResultApplied)
-	encoded, err := AppendTransactionControl(nil, existing)
-	if err != nil {
-		return transactionCommandPlan{}, err
-	}
-	plan.rows = append(plan.rows,
-		newTransactionPut(controlKey[:], encoded),
-		newTransactionPut(payloadKey[:], payloadRecord),
-	)
-	plan.command.resultCode = ResultApplied
-	return plan, nil
+	plan.rows = append(plan.rows, newTransactionPut(payloadKey[:], payloadRecord))
+	return putWitnessedControl(plan, existing, control, commandDigest, applied, controlKey)
 }
 
 // transactionInteractiveCoordinatorPayloadValid checks a stored VTCI against

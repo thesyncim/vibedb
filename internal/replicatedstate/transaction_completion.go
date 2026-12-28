@@ -1,7 +1,6 @@
 package replicatedstate
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -540,22 +539,19 @@ func transactionPagedRetryExact(
 	case distributedtxn.ReplicatedStagePrepareTarget:
 		return control.PrepareCommandDigest == commandDigest &&
 			(control.PrepareResultCode == ResultApplied || refused), control.PrepareResultCode, nil
-	case distributedtxn.ReplicatedApplyReleaseTargetPage, distributedtxn.ReplicatedApplyReleaseTarget:
-		decided := state == distributedtxn.TargetReleasing &&
-			control.LastOperation == distributedtxn.ReplicatedApplyReleaseTargetPage ||
-			state == distributedtxn.TargetReleased &&
-				control.LastOperation == distributedtxn.ReplicatedApplyReleaseTarget
-		final := command.Operation == distributedtxn.ReplicatedApplyReleaseTarget
+	case distributedtxn.ReplicatedApplyReleaseTargetPage, distributedtxn.ReplicatedApplyReleaseTarget,
+		distributedtxn.ReplicatedAbortReleaseTargetPage, distributedtxn.ReplicatedAbortReleaseTarget:
+		var pageOp, finalOp distributedtxn.ReplicatedOperation
+		if command.Operation == distributedtxn.ReplicatedApplyReleaseTargetPage ||
+			command.Operation == distributedtxn.ReplicatedApplyReleaseTarget {
+			pageOp, finalOp = distributedtxn.ReplicatedApplyReleaseTargetPage, distributedtxn.ReplicatedApplyReleaseTarget
+		} else {
+			pageOp, finalOp = distributedtxn.ReplicatedAbortReleaseTargetPage, distributedtxn.ReplicatedAbortReleaseTarget
+		}
+		decided := state == distributedtxn.TargetReleasing && control.LastOperation == pageOp ||
+			state == distributedtxn.TargetReleased && control.LastOperation == finalOp
 		return decided && index < control.PagesReleased &&
-			final == (index+1 == control.PagesStaged), ResultApplied, nil
-	case distributedtxn.ReplicatedAbortReleaseTargetPage, distributedtxn.ReplicatedAbortReleaseTarget:
-		decided := state == distributedtxn.TargetReleasing &&
-			control.LastOperation == distributedtxn.ReplicatedAbortReleaseTargetPage ||
-			state == distributedtxn.TargetReleased &&
-				control.LastOperation == distributedtxn.ReplicatedAbortReleaseTarget
-		final := command.Operation == distributedtxn.ReplicatedAbortReleaseTarget
-		return decided && index < control.PagesReleased &&
-			final == (index+1 == control.PagesStaged), ResultApplied, nil
+			(command.Operation == finalOp) == (index+1 == control.PagesStaged), ResultApplied, nil
 	}
 	return false, 0, ErrTransactionStateCorrupt
 }
@@ -731,15 +727,10 @@ func transactionManifestPageRetryExact(
 func openTransactionManifestPageWitness(
 	src []byte,
 ) (distributedtxn.ID, transactionManifestSegmentMeta, []byte, error) {
-	if len(src) < transactionManifestHeaderBytes+1+recordChecksumLen ||
-		len(src) > MaxTransactionManifestPageRecordBytes ||
-		!bytes.Equal(src[0:8], transactionManifestMagic[:]) ||
-		binary.LittleEndian.Uint16(src[8:10]) != transactionCodecSentinel ||
-		binary.LittleEndian.Uint16(src[10:12]) != transactionManifestHeaderBytes ||
-		binary.LittleEndian.Uint32(src[12:16]) != uint32(len(src)) ||
+	if !validRecordEnvelope(src, transactionManifestHeaderBytes+1+recordChecksumLen, MaxTransactionManifestPageRecordBytes,
+		transactionManifestMagic, transactionCodecSentinel, transactionManifestHeaderBytes, transactionManifestChecksumDomain) ||
 		binary.LittleEndian.Uint32(src[36:40]) != 0 ||
-		!allZero(src[88:transactionManifestHeaderBytes]) ||
-		!verifyRecord(src, transactionManifestChecksumDomain) {
+		!allZero(src[88:transactionManifestHeaderBytes]) {
 		return distributedtxn.ID{}, transactionManifestSegmentMeta{}, nil, ErrTransactionStateCorrupt
 	}
 	rawBytes := uint64(binary.LittleEndian.Uint32(src[16:20]))
@@ -807,41 +798,12 @@ func (m *Machine) appendTransactionCompletion(
 			putTransactionTimestamp(result[24:36], control.CommitTimestamp)
 		}
 	}
-	resultDigest := replication.CompletionResultDigest(
-		resultCode, ResultFormatTransaction, result[:],
-	)
 	membership := m.state.ReplicaSetVersion
 	if command.AuthorityClass == replication.CommandAuthorityMembershipStableData {
-		// The exact retained request, not a later membership observation,
-		// owns its completion metadata. Keep legacy reconstruction unchanged.
 		membership = command.ReplicaSetVersion
 	}
-	return replication.AppendCompletionBytes(dst, replication.CompletionBytes{
-		ClusterID:              m.binding.ClusterID,
-		ClusterIncarnation:     m.binding.ClusterIncarnation,
-		TopologyRecoveryEpoch:  m.binding.TopologyRecoveryEpoch,
-		Distribution:           m.distribution,
-		Shard:                  m.shard,
-		AllocationGeneration:   m.binding.AllocationGeneration,
-		ShardIncarnation:       m.binding.ShardIncarnation,
-		GroupID:                m.binding.GroupID,
-		ReplicaSetVersion:      membership,
-		ActivePolicyGeneration: m.state.Binding.ActivePolicyGeneration,
-		ProtectionEpoch:        m.state.Binding.ProtectionEpoch,
-		RoutingVersion:         m.state.Binding.RoutingVersion,
-		RouteGeneration:        m.state.Binding.RouteGeneration,
-		Tenant:                 command.Tenant,
-		ClientID:               command.ClientID,
-		ClientEpoch:            command.ClientEpoch,
-		ClientSequence:         command.ClientSequence,
-		Fingerprint:            command.Fingerprint,
-		RetryHome:              command.RetryHome,
-		AppliedSequence:        control.LastAppliedIndex,
-		ResultCode:             resultCode,
-		ResultFormat:           ResultFormatTransaction,
-		Storage:                replication.CompletionInline,
-		ResultLength:           transactionCompletionResultBytes,
-		ResultDigest:           resultDigest,
-		InlineResult:           result[:],
-	})
+	return m.appendInlineCompletion(dst, command.Tenant, command.ClientID, command.ClientEpoch, command.ClientSequence,
+		command.Fingerprint, command.RetryHome, membership, m.state.Binding.ActivePolicyGeneration,
+		m.state.Binding.ProtectionEpoch, m.state.Binding.RoutingVersion, m.state.Binding.RouteGeneration, control.LastAppliedIndex,
+		resultCode, ResultFormatTransaction, result[:])
 }

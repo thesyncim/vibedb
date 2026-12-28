@@ -77,25 +77,9 @@ func AppendSchemaTransition(dst []byte, transition SchemaTransition) ([]byte, er
 		byteStringOverlap(region, transition.From.Shard) {
 		return dst, ErrCodecAlias
 	}
-	start := len(dst)
-	dst = appendZeroBytes(dst, total)
-	frame := dst[start:]
-	copy(frame[:8], schemaTransitionMagic[:])
-	binary.LittleEndian.PutUint16(frame[8:10], schemaTransitionFormat)
-	binary.LittleEndian.PutUint16(frame[10:12], schemaTransitionHeaderBytes)
-	binary.LittleEndian.PutUint32(frame[12:16], uint32(total))
-	copy(frame[24:40], transition.From.ClusterID[:])
-	copy(frame[40:56], transition.From.ClusterIncarnation[:])
-	copy(frame[56:72], transition.From.ShardIncarnation[:])
-	copy(frame[72:88], transition.From.GroupID[:])
-	binary.LittleEndian.PutUint64(frame[88:96], transition.From.TopologyRecoveryEpoch)
-	binary.LittleEndian.PutUint64(frame[96:104], transition.From.AllocationGeneration)
-	binary.LittleEndian.PutUint64(frame[104:112], transition.From.ActivePolicyGeneration)
-	binary.LittleEndian.PutUint64(frame[112:120], transition.From.ProtectionEpoch)
-	binary.LittleEndian.PutUint64(frame[120:128], transition.From.OwnershipEpoch)
-	binary.LittleEndian.PutUint64(frame[128:136], transition.From.SchemaGeneration)
-	binary.LittleEndian.PutUint64(frame[136:144], transition.From.RoutingVersion)
-	binary.LittleEndian.PutUint64(frame[144:152], transition.From.RouteGeneration)
+	var frame []byte
+	dst, frame = initRecordFrame(dst, total, schemaTransitionMagic, schemaTransitionFormat, schemaTransitionHeaderBytes)
+	writeBindingHeader(frame[24:152], transition.From)
 	binary.LittleEndian.PutUint64(frame[152:160], transition.ToSchemaGeneration)
 	binary.LittleEndian.PutUint64(frame[160:168], transition.ExpectedReplicaSetVersion)
 	binary.LittleEndian.PutUint64(frame[168:176], transition.MembershipSequence)
@@ -130,14 +114,10 @@ func IsSchemaTransition(data []byte) bool {
 }
 
 func OpenSchemaTransition(data []byte) (SchemaTransitionView, error) {
-	if len(data) < schemaTransitionHeaderBytes+recordChecksumLen ||
-		len(data) > MaxSchemaTransitionBytes || !IsSchemaTransition(data) ||
-		binary.LittleEndian.Uint16(data[8:10]) != schemaTransitionFormat ||
-		binary.LittleEndian.Uint16(data[10:12]) != schemaTransitionHeaderBytes ||
-		binary.LittleEndian.Uint32(data[12:16]) != uint32(len(data)) ||
+	if !validRecordEnvelope(data, schemaTransitionHeaderBytes+recordChecksumLen, MaxSchemaTransitionBytes,
+		schemaTransitionMagic, schemaTransitionFormat, schemaTransitionHeaderBytes, schemaTransitionChecksumDomain) ||
 		!allZero(data[16:24]) || data[484] > 1 ||
-		!allZero(data[485:488]) || !allZero(data[496:512]) ||
-		!verifyRecord(data, schemaTransitionChecksumDomain) {
+		!allZero(data[485:488]) || !allZero(data[496:512]) {
 		return SchemaTransitionView{}, fmt.Errorf("%w: schema transition envelope", ErrSchemaTransition)
 	}
 	distributionBytes := int(binary.LittleEndian.Uint16(data[464:466]))
@@ -150,18 +130,7 @@ func OpenSchemaTransition(data []byte) (SchemaTransitionView, error) {
 	cursor := schemaTransitionHeaderBytes
 	view := SchemaTransitionView{raw: data}
 	t := &view.SchemaTransition
-	copy(t.From.ClusterID[:], data[24:40])
-	copy(t.From.ClusterIncarnation[:], data[40:56])
-	copy(t.From.ShardIncarnation[:], data[56:72])
-	copy(t.From.GroupID[:], data[72:88])
-	t.From.TopologyRecoveryEpoch = binary.LittleEndian.Uint64(data[88:96])
-	t.From.AllocationGeneration = binary.LittleEndian.Uint64(data[96:104])
-	t.From.ActivePolicyGeneration = binary.LittleEndian.Uint64(data[104:112])
-	t.From.ProtectionEpoch = binary.LittleEndian.Uint64(data[112:120])
-	t.From.OwnershipEpoch = binary.LittleEndian.Uint64(data[120:128])
-	t.From.SchemaGeneration = binary.LittleEndian.Uint64(data[128:136])
-	t.From.RoutingVersion = binary.LittleEndian.Uint64(data[136:144])
-	t.From.RouteGeneration = binary.LittleEndian.Uint64(data[144:152])
+	t.From = readBindingHeader(data[24:152])
 	t.ToSchemaGeneration = binary.LittleEndian.Uint64(data[152:160])
 	t.ExpectedReplicaSetVersion = binary.LittleEndian.Uint64(data[160:168])
 	t.MembershipSequence = binary.LittleEndian.Uint64(data[168:176])
