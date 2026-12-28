@@ -67,8 +67,9 @@ func lowerASCIIIfNeeded(s string) string {
 			return strings.ToLower(s)
 		}
 		if c >= 'A' && c <= 'Z' {
-			out := make([]byte, len(s))
-			copy(out, s[:i])
+			var b strings.Builder
+			b.Grow(len(s))
+			b.WriteString(s[:i])
 			for j := i; j < len(s); j++ {
 				ch := s[j]
 				if ch >= 0x80 {
@@ -77,9 +78,9 @@ func lowerASCIIIfNeeded(s string) string {
 				if ch >= 'A' && ch <= 'Z' {
 					ch += 'a' - 'A'
 				}
-				out[j] = ch
+				b.WriteByte(ch)
 			}
-			return string(out)
+			return b.String()
 		}
 	}
 	return s

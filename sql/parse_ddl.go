@@ -212,7 +212,7 @@ func (p *Parser) parseAlter(dst *Statement) error {
 			p.advance() // ALL
 			return p.parseAlterRoleSetting(dst, "", pos)
 		} else if after := peek.next(); after.kind == tokIdent &&
-			(strings.EqualFold(after.text, "IN") || strings.EqualFold(after.text, "SET") || strings.EqualFold(after.text, "RESET")) {
+			(equalFoldASCII(after.text, "IN") || equalFoldASCII(after.text, "SET") || equalFoldASCII(after.text, "RESET")) {
 			p.advance() // ROLE
 			role, _, err := p.parseRoleName("a role name", false)
 			if err != nil {

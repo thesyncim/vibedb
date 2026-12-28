@@ -1,9 +1,6 @@
 package sql
 
-import (
-	"strconv"
-	"strings"
-)
+import "strconv"
 
 func (p *Parser) parseCreateSequence() error {
 	p.createSeq = CreateSequenceStmt{}
@@ -221,7 +218,7 @@ func (p *Parser) parseSequenceOptions(allowRestart bool, stopAtRParen bool) (Seq
 				return opts, err
 			}
 			if len(parts) == 3 {
-				if !strings.EqualFold(parts[0], "public") {
+				if !equalFoldASCII(parts[0], "public") {
 					return opts, p.errHere("OWNED BY schema prefix outside public is not supported")
 				}
 				opts.OwnedByTable = parts[1]

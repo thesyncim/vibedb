@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -247,39 +248,80 @@ func (m *GenerationManifest) validateBody() error {
 	const (
 		seenDeltaBit uint8 = 1 << iota
 		seenSidecarBit
+		inlineValidateLimit = 32
 	)
+	useMaps := len(m.Deltas) > inlineValidateLimit || len(m.Sidecars) > inlineValidateLimit
 	var seenNames bytemap.Table[uint8]
 	var lastSeqBySource bytemap.Table[uint64]
-	if n := max(len(m.Deltas), len(m.Sidecars)); n > 0 {
-		seenNames.Reserve(n)
+	type sourceSeq struct {
+		tag string
+		to  uint64
 	}
-	if len(m.Deltas) > 0 {
-		lastSeqBySource.Reserve(len(m.Deltas))
+	var seqBuf [inlineValidateLimit]sourceSeq
+	seqs := seqBuf[:0]
+	if useMaps {
+		if n := max(len(m.Deltas), len(m.Sidecars)); n > 0 {
+			seenNames.Reserve(n)
+		}
+		if len(m.Deltas) > 0 {
+			lastSeqBySource.Reserve(len(m.Deltas))
+		}
 	}
 	for i, d := range m.Deltas {
 		if err := d.Validate(); err != nil {
 			return fmt.Errorf("delta[%d]: %w", i, err)
 		}
-		if flags, _ := seenNames.GetString(d.ID); flags&seenDeltaBit != 0 {
-			return fmt.Errorf("%w: duplicate delta id %q", ErrInvalidManifest, d.ID)
+		if useMaps {
+			if flags, _ := seenNames.GetString(d.ID); flags&seenDeltaBit != 0 {
+				return fmt.Errorf("%w: duplicate delta id %q", ErrInvalidManifest, d.ID)
+			} else {
+				seenNames.PutString(d.ID, flags|seenDeltaBit)
+			}
+			if prevTo, seen := lastSeqBySource.GetString(d.SourceTag); seen && d.SeqFrom <= prevTo {
+				return fmt.Errorf("%w: source %q delta %q seq_from %d <= previous seq_to %d",
+					ErrInvalidDeltaOrder, d.SourceTag, d.ID, d.SeqFrom, prevTo)
+			}
+			lastSeqBySource.PutString(d.SourceTag, d.SeqTo)
 		} else {
-			seenNames.PutString(d.ID, flags|seenDeltaBit)
+			for j := range i {
+				if m.Deltas[j].ID == d.ID {
+					return fmt.Errorf("%w: duplicate delta id %q", ErrInvalidManifest, d.ID)
+				}
+			}
+			found := false
+			for j := range seqs {
+				if seqs[j].tag == d.SourceTag {
+					if d.SeqFrom <= seqs[j].to {
+						return fmt.Errorf("%w: source %q delta %q seq_from %d <= previous seq_to %d",
+							ErrInvalidDeltaOrder, d.SourceTag, d.ID, d.SeqFrom, seqs[j].to)
+					}
+					seqs[j].to = d.SeqTo
+					found = true
+					break
+				}
+			}
+			if !found {
+				seqs = append(seqs, sourceSeq{tag: d.SourceTag, to: d.SeqTo})
+			}
 		}
-		if prevTo, seen := lastSeqBySource.GetString(d.SourceTag); seen && d.SeqFrom <= prevTo {
-			return fmt.Errorf("%w: source %q delta %q seq_from %d <= previous seq_to %d",
-				ErrInvalidDeltaOrder, d.SourceTag, d.ID, d.SeqFrom, prevTo)
-		}
-		lastSeqBySource.PutString(d.SourceTag, d.SeqTo)
 	}
 
 	for i, sc := range m.Sidecars {
 		if err := sc.Validate(); err != nil {
 			return fmt.Errorf("sidecar[%d]: %w", i, err)
 		}
-		if flags, _ := seenNames.GetString(sc.Name); flags&seenSidecarBit != 0 {
-			return fmt.Errorf("%w: duplicate sidecar name %q", ErrInvalidManifest, sc.Name)
+		if useMaps {
+			if flags, _ := seenNames.GetString(sc.Name); flags&seenSidecarBit != 0 {
+				return fmt.Errorf("%w: duplicate sidecar name %q", ErrInvalidManifest, sc.Name)
+			} else {
+				seenNames.PutString(sc.Name, flags|seenSidecarBit)
+			}
 		} else {
-			seenNames.PutString(sc.Name, flags|seenSidecarBit)
+			for j := range i {
+				if m.Sidecars[j].Name == sc.Name {
+					return fmt.Errorf("%w: duplicate sidecar name %q", ErrInvalidManifest, sc.Name)
+				}
+			}
 		}
 	}
 
@@ -290,9 +332,9 @@ func (m *GenerationManifest) validateBody() error {
 	}
 
 	// Enforce internal path consistency and reject case-folding collisions within the manifest.
-	// A single table stores exact paths (tagged with pathExactBit) and folded
-	// aliases (without pathExactBit) so lowercase ASCII paths do one lookup and
-	// one insert without allocating role strings.
+	// Up to inlineValidateLimit refs are checked directly against the stack slice with zero heap
+	// allocations; larger manifests use a single bytemap storing exact paths (tagged with
+	// pathExactBit) and folded aliases (without pathExactBit).
 	const pathExactBit uint32 = 1 << 31
 	type pathMeta struct {
 		path      string
@@ -303,19 +345,57 @@ func (m *GenerationManifest) validateBody() error {
 	if m.ShadowBitmap != nil {
 		nRefs++
 	}
-	var metaBuf [32]pathMeta
+	var metaBuf [inlineValidateLimit]pathMeta
 	var metas []pathMeta
 	var pathTable bytemap.Table[uint32]
-	if nRefs <= len(metaBuf) {
+	usePathTable := nRefs > len(metaBuf)
+	if !usePathTable {
 		metas = metaBuf[:0]
 	} else {
 		metas = make([]pathMeta, 0, nRefs)
-	}
-	if nRefs > 0 {
 		pathTable.Reserve(nRefs)
 	}
 	var foldBuf [128]byte
+	var foldBufB [128]byte
 	checkPath := func(path, sha string, size int64) error {
+		if !usePathTable {
+			asciiPath := isASCIIString(path)
+			for i := range metas {
+				prev := metas[i]
+				if prev.path == path {
+					if prev.sizeBytes != size || prev.sha256 != sha {
+						return fmt.Errorf("%w: conflicting refs for path %q within generation %d",
+							ErrImmutableArtifactConflict, path, m.Gen)
+					}
+					continue
+				}
+				if asciiPath && isASCIIString(prev.path) {
+					if eqFoldASCII(prev.path, path) {
+						return fmt.Errorf("%w: case-folding path collision between %q and %q",
+							ErrInvalidManifest, prev.path, path)
+					}
+					continue
+				}
+				ab, as := foldPathKey(foldBuf[:], prev.path)
+				bb, bs := foldPathKey(foldBufB[:], path)
+				var eq bool
+				if as != "" && bs != "" {
+					eq = as == bs
+				} else if as != "" {
+					eq = as == string(bb)
+				} else if bs != "" {
+					eq = string(ab) == bs
+				} else {
+					eq = bytes.Equal(ab, bb)
+				}
+				if eq {
+					return fmt.Errorf("%w: case-folding path collision between %q and %q",
+						ErrInvalidManifest, prev.path, path)
+				}
+			}
+			metas = append(metas, pathMeta{path: path, sha256: sha, sizeBytes: size})
+			return nil
+		}
 		idx := uint32(len(metas))
 		metas = append(metas, pathMeta{path: path, sha256: sha, sizeBytes: size})
 		if prevVal, ok := pathTable.GetString(path); ok {
@@ -401,6 +481,15 @@ func (m *GenerationManifest) validateBody() error {
 		}
 	}
 	return nil
+}
+
+func isASCIIString(s string) bool {
+	for i := range len(s) {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
 
 func validateFileMeta(idField, id, relPath, digest string, size int64) error {

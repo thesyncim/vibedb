@@ -69,11 +69,15 @@ type WordScratch struct {
 	wordTrgms  []uint32 // ordered trigrams of text2
 	wordStarts []int    // trigram start index of each word in wordTrgms
 	wordEnds   []int    // trigram inclusive end index of each word in wordTrgms
-	sortedU2   []uint32 // unique sorted trigrams of text2
-	posToUID   []uint32 // maps position in wordTrgms -> index in sortedU2
-	inQuery    []bool   // whether sortedU2[uid] is in trgmsA
+	sortedU2   []uint32 // unique trigrams of text2 (unused by hash path; kept for Reset compatibility)
+	posToUID   []uint32 // maps position in wordTrgms -> unique ID
+	inQuery    []bool   // whether uid is in trgmsA
 	seenGen    []uint32 // generation stamp per uid
 	gen        uint32
+	uidKey     []uint32
+	uidVal     []uint32
+	uidGen     []uint32
+	uidEpoch   uint32
 }
 
 // Reset retains backing capacities while resetting lengths.
@@ -159,6 +163,18 @@ func NewSearchScratch() *SearchScratch {
 
 // sortUint32s sorts s in ascending order with zero allocations.
 func sortUint32s(s []uint32) {
+	if len(s) <= 24 {
+		for i := 1; i < len(s); i++ {
+			v := s[i]
+			j := i - 1
+			for j >= 0 && s[j] > v {
+				s[j+1] = s[j]
+				j--
+			}
+			s[j+1] = v
+		}
+		return
+	}
 	slices.Sort(s)
 }
 

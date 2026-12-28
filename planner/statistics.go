@@ -195,49 +195,11 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 	columnCount, commonCount, histogramCount, partitionCount := uint64(0), uint64(0), uint64(0), uint64(0)
 	for i := range ordered {
 		table := &ordered[i]
-		table.Columns = slices.Clone(table.Columns)
-		table.Partitions = slices.Clone(table.Partitions)
-		slices.SortFunc(table.Columns, func(a, b ColumnStatistics) int {
-			return strings.Compare(a.Path, b.Path)
-		})
-		if table.Table == "" || !utf8.ValidString(table.Table) {
-			return nil, statisticsError(table.Table, "table name is empty or invalid UTF-8")
-		}
-		if i != 0 && ordered[i-1].Table == table.Table {
-			return nil, statisticsError(table.Table, "duplicate table")
-		}
-		if err := validateEstimate(table.Rows, "row count"); err != nil {
-			return nil, statisticsError(table.Table, err.Error())
-		}
-		if err := validateEstimate(table.RowBytes, "row width"); err != nil {
-			return nil, statisticsError(table.Table, err.Error())
-		}
 		stringBytes += uint64(len(table.Table))
 		columnCount += uint64(len(table.Columns))
+		partitionCount += uint64(len(table.Partitions))
 		for j := range table.Columns {
 			column := &table.Columns[j]
-			column.MostCommon = slices.Clone(column.MostCommon)
-			column.Histogram = slices.Clone(column.Histogram)
-			for valueIndex := range column.MostCommon {
-				canonical, err := CanonicalScalarJSON(column.MostCommon[valueIndex].Value)
-				if err != nil {
-					return nil, statisticsError(table.Table, column.Path+": heavy hitter: "+err.Error())
-				}
-				column.MostCommon[valueIndex].Value = canonical
-			}
-			slices.SortFunc(column.MostCommon, func(a, b ValueFrequency) int {
-				return strings.Compare(a.Value, b.Value)
-			})
-			for bucketIndex := range column.Histogram {
-				canonical, err := CanonicalScalarJSON(column.Histogram[bucketIndex].Upper)
-				if err != nil {
-					return nil, statisticsError(table.Table, column.Path+": histogram: "+err.Error())
-				}
-				column.Histogram[bucketIndex].Upper = canonical
-			}
-			if err := validateColumnStatistic(table.Table, table.Columns, j); err != nil {
-				return nil, err
-			}
 			stringBytes += uint64(len(column.Path))
 			commonCount += uint64(len(column.MostCommon))
 			histogramCount += uint64(len(column.Histogram))
@@ -248,22 +210,8 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 				stringBytes += uint64(len(bucket.Upper))
 			}
 		}
-		slices.SortFunc(table.Partitions, func(a, b PartitionStatistics) int {
-			return strings.Compare(a.Partition, b.Partition)
-		})
-		partitionCount += uint64(len(table.Partitions))
 		for partitionIndex := range table.Partitions {
-			partition := &table.Partitions[partitionIndex]
-			if partition.Partition == "" || !utf8.ValidString(partition.Partition) {
-				return nil, statisticsError(table.Table, "partition name is empty or invalid UTF-8")
-			}
-			if partitionIndex != 0 && table.Partitions[partitionIndex-1].Partition == partition.Partition {
-				return nil, statisticsError(table.Table, "duplicate partition "+partition.Partition)
-			}
-			if err := validateEstimate(partition.Rows, "partition row count"); err != nil {
-				return nil, statisticsError(table.Table, partition.Partition+": "+err.Error())
-			}
-			stringBytes += uint64(len(partition.Partition))
+			stringBytes += uint64(len(table.Partitions[partitionIndex].Partition))
 		}
 	}
 	maxUint32 := uint64(^uint32(0))
@@ -328,43 +276,138 @@ func NewStatisticsCatalog(generation uint64, descriptors []TableStatistics) (*St
 			}
 		}
 	}
+
+	var (
+		colBuf  []ColumnStatistics
+		partBuf []PartitionStatistics
+		mcBuf   []ValueFrequency
+		histBuf []HistogramBucket
+	)
 	for i := range ordered {
 		table := &ordered[i]
+		if table.Table == "" || !utf8.ValidString(table.Table) {
+			return nil, statisticsError(table.Table, "table name is empty or invalid UTF-8")
+		}
+		if i != 0 && ordered[i-1].Table == table.Table {
+			return nil, statisticsError(table.Table, "duplicate table")
+		}
+		if err := validateEstimate(table.Rows, "row count"); err != nil {
+			return nil, statisticsError(table.Table, err.Error())
+		}
+		if err := validateEstimate(table.RowBytes, "row width"); err != nil {
+			return nil, statisticsError(table.Table, err.Error())
+		}
 		tableEntry := compactTableStatistic{
 			name: intern(table.Table), rows: newCompactEstimate(table.Rows, 1000),
 			rowBytes:   newCompactEstimate(table.RowBytes, 128),
 			columnBase: uint32(len(catalog.columns)), columnCount: uint32(len(table.Columns)),
 		}
-		for partitionIndex := range table.Partitions {
-			partition := &table.Partitions[partitionIndex]
-			catalog.partitions = append(catalog.partitions, compactPartitionStatistic{
-				table: tableEntry.name, partition: intern(partition.Partition),
-				rows: newCompactEstimate(partition.Rows, 0),
+		if nCols := len(table.Columns); nCols > 0 {
+			if cap(colBuf) < nCols {
+				colBuf = make([]ColumnStatistics, nCols)
+			} else {
+				colBuf = colBuf[:nCols]
+			}
+			copy(colBuf, table.Columns)
+			slices.SortFunc(colBuf, func(a, b ColumnStatistics) int {
+				return strings.Compare(a.Path, b.Path)
 			})
+			for j := range colBuf {
+				column := &colBuf[j]
+				if nMC := len(column.MostCommon); nMC > 0 {
+					if cap(mcBuf) < nMC {
+						mcBuf = make([]ValueFrequency, nMC)
+					} else {
+						mcBuf = mcBuf[:nMC]
+					}
+					copy(mcBuf, column.MostCommon)
+					for valueIndex := range mcBuf {
+						canonical, err := CanonicalScalarJSON(mcBuf[valueIndex].Value)
+						if err != nil {
+							return nil, statisticsError(table.Table, column.Path+": heavy hitter: "+err.Error())
+						}
+						mcBuf[valueIndex].Value = canonical
+					}
+					slices.SortFunc(mcBuf, func(a, b ValueFrequency) int {
+						return strings.Compare(a.Value, b.Value)
+					})
+					column.MostCommon = mcBuf
+				} else {
+					column.MostCommon = nil
+				}
+				if nHist := len(column.Histogram); nHist > 0 {
+					if cap(histBuf) < nHist {
+						histBuf = make([]HistogramBucket, nHist)
+					} else {
+						histBuf = histBuf[:nHist]
+					}
+					copy(histBuf, column.Histogram)
+					for bucketIndex := range histBuf {
+						canonical, err := CanonicalScalarJSON(histBuf[bucketIndex].Upper)
+						if err != nil {
+							return nil, statisticsError(table.Table, column.Path+": histogram: "+err.Error())
+						}
+						histBuf[bucketIndex].Upper = canonical
+					}
+					column.Histogram = histBuf
+				} else {
+					column.Histogram = nil
+				}
+				if err := validateColumnStatistic(table.Table, colBuf, j); err != nil {
+					return nil, err
+				}
+				entry := compactColumnStatistic{
+					path: intern(column.Path), distinct: newCompactEstimate(column.Distinct, 100),
+					nullFraction:  conservativeFloat32(column.NullFraction),
+					avgValueBytes: conservativeUpperFloat32(column.AvgValueBytes),
+					commonBase:    uint32(len(catalog.common)), commonCount: uint32(len(column.MostCommon)),
+					histBase: uint32(len(catalog.histogram)), histCount: uint32(len(column.Histogram)),
+					commonTotal: commonFrequencyTotal(column.MostCommon),
+				}
+				for _, value := range column.MostCommon {
+					catalog.common = append(catalog.common, compactValueFrequency{
+						value: intern(value.Value), frequency: value.Frequency,
+					})
+				}
+				for _, bucket := range column.Histogram {
+					catalog.histogram = append(catalog.histogram, compactHistogramBucket{
+						upper: intern(bucket.Upper), frequency: bucket.Frequency, distinct: bucket.Distinct,
+					})
+				}
+				catalog.columns = append(catalog.columns, entry)
+			}
 		}
-		for columnIndex := range table.Columns {
-			column := &table.Columns[columnIndex]
-			entry := compactColumnStatistic{
-				path: intern(column.Path), distinct: newCompactEstimate(column.Distinct, 100),
-				nullFraction:  conservativeFloat32(column.NullFraction),
-				avgValueBytes: conservativeUpperFloat32(column.AvgValueBytes),
-				commonBase:    uint32(len(catalog.common)), commonCount: uint32(len(column.MostCommon)),
-				histBase: uint32(len(catalog.histogram)), histCount: uint32(len(column.Histogram)),
-				commonTotal: commonFrequencyTotal(column.MostCommon),
+		if nParts := len(table.Partitions); nParts > 0 {
+			if cap(partBuf) < nParts {
+				partBuf = make([]PartitionStatistics, nParts)
+			} else {
+				partBuf = partBuf[:nParts]
 			}
-			for _, value := range column.MostCommon {
-				catalog.common = append(catalog.common, compactValueFrequency{
-					value: intern(value.Value), frequency: value.Frequency,
+			copy(partBuf, table.Partitions)
+			slices.SortFunc(partBuf, func(a, b PartitionStatistics) int {
+				return strings.Compare(a.Partition, b.Partition)
+			})
+			for partitionIndex := range partBuf {
+				partition := &partBuf[partitionIndex]
+				if partition.Partition == "" || !utf8.ValidString(partition.Partition) {
+					return nil, statisticsError(table.Table, "partition name is empty or invalid UTF-8")
+				}
+				if partitionIndex != 0 && partBuf[partitionIndex-1].Partition == partition.Partition {
+					return nil, statisticsError(table.Table, "duplicate partition "+partition.Partition)
+				}
+				if err := validateEstimate(partition.Rows, "partition row count"); err != nil {
+					return nil, statisticsError(table.Table, partition.Partition+": "+err.Error())
+				}
+				catalog.partitions = append(catalog.partitions, compactPartitionStatistic{
+					table: tableEntry.name, partition: intern(partition.Partition),
+					rows: newCompactEstimate(partition.Rows, 0),
 				})
 			}
-			for _, bucket := range column.Histogram {
-				catalog.histogram = append(catalog.histogram, compactHistogramBucket{
-					upper: intern(bucket.Upper), frequency: bucket.Frequency, distinct: bucket.Distinct,
-				})
-			}
-			catalog.columns = append(catalog.columns, entry)
 		}
 		catalog.tables = append(catalog.tables, tableEntry)
+	}
+	if uint64(len(arena)) > maxUint32 {
+		return nil, fmt.Errorf("%w: compact statistics capacity exceeded", ErrInvalidStatistics)
 	}
 	catalog.arena = string(arena)
 	if err := catalog.buildGroups(ordered); err != nil {

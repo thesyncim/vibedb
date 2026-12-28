@@ -117,6 +117,56 @@ func classifyLikePattern(pattern string) (kind likePatternKind, literal string, 
 	if pattern == "" {
 		return likePatternExact, "", 0
 	}
+	// Fast path without escapes: zero allocations for match-all, exact literal,
+	// pure prefix (`prefix%`), and general wildcard patterns.
+	if strings.IndexByte(pattern, '\\') < 0 {
+		firstPct := -1
+		sawUnderscore := false
+		sawNonWildAfterPercent := false
+		sawAnyLiteral := false
+		for i := 0; i < len(pattern); {
+			c := pattern[i]
+			if c < utf8.RuneSelf {
+				i++
+				if c == '%' {
+					if firstPct < 0 {
+						firstPct = i - 1
+					}
+					continue
+				}
+				if c == '_' {
+					sawUnderscore = true
+					if firstPct >= 0 {
+						sawNonWildAfterPercent = true
+					}
+					continue
+				}
+				sawAnyLiteral = true
+				litRunes++
+				if firstPct >= 0 {
+					sawNonWildAfterPercent = true
+				}
+				continue
+			}
+			_, w := utf8.DecodeRuneInString(pattern[i:])
+			i += w
+			sawAnyLiteral = true
+			litRunes++
+			if firstPct >= 0 {
+				sawNonWildAfterPercent = true
+			}
+		}
+		switch {
+		case !sawAnyLiteral && !sawUnderscore && firstPct >= 0:
+			return likePatternMatchAll, "", 0
+		case firstPct < 0 && !sawUnderscore:
+			return likePatternExact, pattern, litRunes
+		case firstPct > 0 && !sawUnderscore && !sawNonWildAfterPercent:
+			return likePatternPrefix, pattern[:firstPct], litRunes
+		default:
+			return likePatternGeneral, "", litRunes
+		}
+	}
 	var litBuf strings.Builder
 	sawPercent := false
 	sawUnderscore := false

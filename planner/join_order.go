@@ -622,19 +622,25 @@ func clampSelectivity(v, lo, hi float64) float64 {
 }
 
 // interpolateRangeFraction linearly interpolates val within [minJSON, maxJSON]
+func isJSONNumericStart(s string) bool {
+	return len(s) > 0 && (s[0] == '-' || (s[0] >= '0' && s[0] <= '9'))
+}
+
 // for numeric or ISO-date/string scalars, returning a fraction in [0, 1].
 func interpolateRangeFraction(minJSON, maxJSON, valJSON string) (float64, bool) {
-	if minF, err1 := strconv.ParseFloat(minJSON, 64); err1 == nil {
-		maxF, err2 := strconv.ParseFloat(maxJSON, 64)
-		valF, err3 := strconv.ParseFloat(valJSON, 64)
-		if err2 == nil && err3 == nil && !math.IsNaN(minF) && !math.IsNaN(maxF) && !math.IsNaN(valF) {
-			if maxF <= minF {
-				if valF < minF {
-					return 0, true
+	if isJSONNumericStart(minJSON) && isJSONNumericStart(maxJSON) && isJSONNumericStart(valJSON) {
+		if minF, err1 := strconv.ParseFloat(minJSON, 64); err1 == nil {
+			maxF, err2 := strconv.ParseFloat(maxJSON, 64)
+			valF, err3 := strconv.ParseFloat(valJSON, 64)
+			if err2 == nil && err3 == nil && !math.IsNaN(minF) && !math.IsNaN(maxF) && !math.IsNaN(valF) {
+				if maxF <= minF {
+					if valF < minF {
+						return 0, true
+					}
+					return 1, true
 				}
-				return 1, true
+				return clampSelectivity((valF-minF)/(maxF-minF), 0, 1), true
 			}
-			return clampSelectivity((valF-minF)/(maxF-minF), 0, 1), true
 		}
 	}
 	// JSON strings (e.g. ISO dates '1995-03-15'): map common prefix + next 8 bytes.

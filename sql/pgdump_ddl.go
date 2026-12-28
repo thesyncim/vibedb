@@ -1,7 +1,5 @@
 package sql
 
-import "strings"
-
 // CommentStmt is one parsed PostgreSQL COMMENT ON <object> IS <text|NULL> statement.
 type CommentStmt struct {
 	ObjectKind string // EXTENSION, TABLE, COLUMN, INDEX, FUNCTION, SEQUENCE, VIEW, MATERIALIZED VIEW, CONSTRAINT, SCHEMA, DATABASE, TYPE
@@ -279,7 +277,7 @@ func (p *Parser) parseAlterOwner(dst *Statement, objectKind string) error {
 	if err != nil {
 		return err
 	}
-	if len(parts) == 2 && !strings.EqualFold(parts[0], "public") {
+	if len(parts) == 2 && !equalFoldASCII(parts[0], "public") {
 		return p.errHere("qualified names outside public are not supported")
 	}
 	p.alterOwner.ObjectName = parts[len(parts)-1]
