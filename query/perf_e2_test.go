@@ -324,7 +324,7 @@ func TestBinarySpillCodecRoundTripAndCorruption(t *testing.T) {
 		info, _ := f.Stat()
 		_ = f.Close()
 
-		if _, err := openRowCursor(&plan{}, spillRun{path: path, size: info.Size()}); !errors.Is(err, ErrSpillCorrupt) {
+		if _, err := (&plan{}).openRowCursor(spillRun{path: path, size: info.Size()}); !errors.Is(err, ErrSpillCorrupt) {
 			t.Fatalf("trailing garbage error = %v, want ErrSpillCorrupt", err)
 		}
 	})
@@ -337,7 +337,7 @@ func TestBinarySpillCodecRoundTripAndCorruption(t *testing.T) {
 		if err := os.WriteFile(path, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := openRowCursor(&plan{}, spillRun{path: path, size: int64(len(raw))}); !errors.Is(err, ErrSpillCorrupt) {
+		if _, err := (&plan{}).openRowCursor(spillRun{path: path, size: int64(len(raw))}); !errors.Is(err, ErrSpillCorrupt) {
 			t.Fatalf("absurd frame len error = %v, want ErrSpillCorrupt", err)
 		}
 	})

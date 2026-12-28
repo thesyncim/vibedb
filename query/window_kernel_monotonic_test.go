@@ -435,7 +435,7 @@ func TestWindowKernelRadixSortParity(t *testing.T) {
 
 				// Compare against exact reference ordering (with rowIdx stability tie-break).
 				for i := 1; i < n; i++ {
-					cmp, err := compareWindowRows(&ds.spool, &pc.plan, got[i-1], got[i], nil)
+					cmp, err := ds.spool.compareWindowRows(&pc.plan, got[i-1], got[i], nil)
 					if err != nil {
 						t.Fatal(err)
 					}

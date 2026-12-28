@@ -2,10 +2,8 @@ package query
 
 import (
 	"bytes"
-	"cmp"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
@@ -13,16 +11,11 @@ import (
 )
 
 type joinDimBlock struct {
-	stripeOff  int
-	stripeLen  int
-	rows       int
-	hasSel     bool
-	selOff     int
-	selLen     int
-	decodedOff uint32
-	decodedLen uint32
-	joinOff    uint32
-	joinLen    uint32
+	stripeOff, stripeLen int
+	rows                 int
+	selOff               int // -1 when every build row is allowed
+	decodedOff           int
+	joinOff              int // -1 when the join key needs no separate batch
 }
 
 type joinGroupEntry struct {
@@ -47,9 +40,9 @@ type joinExecScratch struct {
 	mergedAggs   []columnarAggState
 	mergedTab    []uint32
 	mergedArena  []byte
-	headers      []string
-	rowCells     []Cell
-	rowSlices    [][]Cell
+
+	rowCells  []Cell
+	rowSlices [][]Cell
 	// Per-worker join buffers (reused across queries on fileColumnarWorker.cSc).
 	matched      []columnbatch.JoinPair
 	matchedDim   []uint32
@@ -67,7 +60,6 @@ type joinExecScratch struct {
 	dimBuildRows []uint32
 	probeSel     []uint32
 	pairs        uint64
-	declined     bool
 }
 
 func joinFindOrInsertGroup(
@@ -319,237 +311,6 @@ type CompressedJoinSpec struct {
 	Workers   int
 }
 
-func joinAggKindToQuery(k CompressedJoinAggKind) aggKind {
-	switch k {
-	case JoinOutputCountStar, JoinOutputCountCol:
-		return aggCount
-	case JoinOutputSum:
-		return aggSum
-	case JoinOutputAvg:
-		return aggAvg
-	case JoinOutputMin:
-		return aggMin
-	case JoinOutputMax:
-		return aggMax
-	default:
-		return aggNone
-	}
-}
-
-func (st *columnarAggState) accumulateJoinRow(kind CompressedJoinAggKind, col *columnbatch.Column, row int) bool {
-	switch kind {
-	case JoinOutputCountStar:
-		st.count++
-		return true
-	case JoinOutputCountCol:
-		if col != nil && !col.IsNull(row) {
-			st.count++
-		}
-		return true
-	}
-	if col == nil || col.IsNull(row) {
-		return true
-	}
-	switch col.Type {
-	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		st.colType = col.Type
-		st.scale = col.Scale
-		v := col.I64[row]
-		switch kind {
-		case JoinOutputSum, JoinOutputAvg:
-			total, ok := checkedAddInt64(st.sumI64, v)
-			if !ok {
-				return false
-			}
-			st.sumI64 = total
-			st.count++
-			return true
-		case JoinOutputMin, JoinOutputMax:
-			if !st.hasExtreme {
-				st.minI64 = v
-				st.maxI64 = v
-				st.hasExtreme = true
-			} else {
-				if v < st.minI64 {
-					st.minI64 = v
-				}
-				if v > st.maxI64 {
-					st.maxI64 = v
-				}
-			}
-			st.count++
-			return true
-		}
-	case columnbatch.TypeFloat64:
-		st.colType = columnbatch.TypeFloat64
-		v := col.F64[row]
-		switch kind {
-		case JoinOutputSum, JoinOutputAvg:
-			sum := st.sumF64 + v
-			if math.IsInf(sum, 0) && !math.IsInf(st.sumF64, 0) && !math.IsInf(v, 0) {
-				return false
-			}
-			st.sumF64 = sum
-			st.count++
-			return true
-		case JoinOutputMin, JoinOutputMax:
-			if !st.hasExtreme {
-				st.minF64 = v
-				st.maxF64 = v
-				st.hasExtreme = true
-			} else {
-				st.minF64 = float64MinPG(st.minF64, v)
-				st.maxF64 = float64MaxPG(st.maxF64, v)
-			}
-			st.count++
-			return true
-		}
-	default:
-		return false
-	}
-	return false
-}
-
-func cloneJoinKeyVal(col *columnbatch.Column, row int, arena *[]byte) (columnarGroupKeyVal, bool) {
-	if col == nil || col.IsNull(row) {
-		return columnarGroupKeyVal{isNull: true}, true
-	}
-	if col.Type == columnbatch.TypeDynamic {
-		return columnarGroupKeyVal{}, false
-	}
-	return extractBatchKeyVal(col, row, arena), true
-}
-
-func joinKeyEqual(a, b columnarGroupKeyVal, arenaA, arenaB []byte) bool {
-	if a.isNull != b.isNull {
-		return false
-	}
-	if a.isNull {
-		return true
-	}
-	if a.typ != b.typ {
-		return false
-	}
-	switch a.typ {
-	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		return a.i64 == b.i64 && a.scale == b.scale
-	case columnbatch.TypeFloat64:
-		if math.IsNaN(a.f64) && math.IsNaN(b.f64) {
-			return true
-		}
-		return a.f64 == b.f64
-	case columnbatch.TypeBool:
-		return a.bval == b.bval
-	case columnbatch.TypeBytes:
-		return bytes.Equal(arenaA[a.strOff:a.strOff+a.strLen], arenaB[b.strOff:b.strOff+b.strLen])
-	default:
-		return false
-	}
-}
-
-func canonicalJoinFloat64Bits(f float64) uint64 {
-	if math.IsNaN(f) {
-		return 0x7ff8000000000001
-	}
-	if f == 0 {
-		return 0
-	}
-	return math.Float64bits(f)
-}
-
-func hashJoinKeyVal(kv columnarGroupKeyVal, arena []byte) uint64 {
-	if kv.isNull {
-		return 0x9e3779b97f4a7c15
-	}
-	switch kv.typ {
-	case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-		return columnbatch.CanonicalHash64Int64(kv.i64)
-	case columnbatch.TypeFloat64:
-		return columnbatch.CanonicalHash64Int64(int64(canonicalJoinFloat64Bits(kv.f64)))
-	case columnbatch.TypeBool:
-		if kv.bval {
-			return columnbatch.CanonicalHash64Int64(2)
-		}
-		return columnbatch.CanonicalHash64Int64(1)
-	case columnbatch.TypeBytes:
-		return columnbatch.CanonicalHash64(arena[kv.strOff : kv.strOff+kv.strLen])
-	default:
-		return 0
-	}
-}
-
-func compareResultCells(a, b Cell, desc bool) int {
-	// SQL default ordering: NULLs sort LAST for ASC, FIRST for DESC.
-	aNull := a.kind == TypeNull
-	bNull := b.kind == TypeNull
-	if aNull || bNull {
-		if aNull == bNull {
-			return 0
-		}
-		if desc {
-			if aNull {
-				return -1
-			}
-			return 1
-		}
-		if aNull {
-			return 1
-		}
-		return -1
-	}
-	c := 0
-	switch a.kind {
-	case TypeNumber:
-		if b.kind == TypeNumber {
-			aInt := a.flag&cellInteger != 0
-			bInt := b.flag&cellInteger != 0
-			if aInt && bInt {
-				ai, bi := int64(a.word), int64(b.word)
-				if ai < bi {
-					c = -1
-				} else if ai > bi {
-					c = 1
-				}
-			} else {
-				af := math.Float64frombits(a.word)
-				if aInt {
-					af = float64(int64(a.word))
-				}
-				bf := math.Float64frombits(b.word)
-				if bInt {
-					bf = float64(int64(b.word))
-				}
-				switch {
-				case af < bf:
-					c = -1
-				case af > bf:
-					c = 1
-				case math.IsNaN(af) && !math.IsNaN(bf):
-					c = 1
-				case !math.IsNaN(af) && math.IsNaN(bf):
-					c = -1
-				}
-			}
-		}
-	case TypeBool:
-		ab := a.flag&cellTrue != 0
-		bb := b.flag&cellTrue != 0
-		if ab != bb {
-			if !ab {
-				c = -1
-			} else {
-				c = 1
-			}
-		}
-	case TypeString:
-		c = cmp.Compare(a.text, b.text)
-	}
-	if desc {
-		return -c
-	}
-	return c
-}
-
 // CompressedDictEquiJoinInto executes a zero-decompression inner equi-JOIN
 // between fact (probe) and dim (build) wide columnar snapshots using
 // BuildEncodedDictCodeMap + JoinEncodedDictStripes (all 9 combinations of
@@ -569,911 +330,226 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	sc := e.file.ensureColumnar()
 	sc.compressedStats = CompressedExecStats{}
 
-	nOut := len(spec.Outputs)
-	if nOut == 0 {
+	if len(spec.Outputs) == 0 {
 		return Cursor{}, false, nil
 	}
 
-	// Determine whether this is an aggregated query (single-row or GROUP BY).
-	isAgg := spec.Grouped
-	if !isAgg {
-		for i := range spec.Outputs {
-			if spec.Outputs[i].Kind != JoinOutputGroupKey {
-				isAgg = true
-				break
-			}
-		}
+	join := compressedJoin{spec: &spec, coord: &sc.cSc.join, cancel: e.Workspace.cancel}
+	join.planColumns()
+	defer join.coord.releaseDimensions()
+	if err := join.buildDimensions(&sc.cSc); err != nil {
+		return joinFailure(err)
+	}
+	if len(join.coord.dimBlocks) == 0 {
+		return e.finalizeEmptyJoinResult(sc, spec, join.aggregate)
 	}
 
-	// Build deduplicated decode column lists for dim and fact sides without map allocs.
-	jcs := &sc.cSc.join
-	dimCols := jcs.dimCols[:0]
-	factCols := jcs.factCols[:0]
-	if spec.Grouped {
-		if spec.GroupSide == 1 {
-			addJoinCol(&dimCols, spec.GroupCol)
-		} else {
-			addJoinCol(&factCols, spec.GroupCol)
-		}
+	join.prepareWorkers(sc)
+	stats, err := scanWideBlocksParallel(spec.FactSnaps, len(join.workers), spec.FactPreds, join.workers, join.probe)
+	if err != nil {
+		return joinFailure(err)
 	}
-	for i := range spec.Outputs {
-		o := &spec.Outputs[i]
-		if o.Kind == JoinOutputCountStar {
-			continue
-		}
-		if o.Side == 1 {
-			addJoinCol(&dimCols, o.Col)
-		} else {
-			addJoinCol(&factCols, o.Col)
-		}
+	if err := join.merge(e); err != nil {
+		return joinFailure(err)
 	}
-	for i := range spec.DimPreds {
-		addJoinCol(&dimCols, spec.DimPreds[i].Col)
-	}
-	// Remember how many fact columns are needed for outputs/group-key alone;
-	// fact predicate columns are only decoded when a block has residual preds!
-	factOutCount := len(factCols)
-	for i := range spec.FactPreds {
-		addJoinCol(&factCols, spec.FactPreds[i].Col)
-	}
-	jcs.dimCols = dimCols
-	jcs.factCols = factCols
-	factOutCols := factCols[:factOutCount]
-
-	// Materialize dim stripes (and decode ONLY needed dim columns once per block),
-	// reusing coordinator scratch buffers across queries.
-	dimBlocks := jcs.dimBlocks[:0]
-	jcs.dimArena = jcs.dimArena[:0]
-	jcs.dimSelMap = jcs.dimSelMap[:0]
-	jcs.dimDecoded = jcs.dimDecoded[:0]
-	jcs.dimJoinCols = jcs.dimJoinCols[:0]
-	releaseDimBlocks := func() {
-		for _, b := range jcs.dimDecoded {
-			columnbatch.PutBatch(b)
-		}
-		clear(jcs.dimDecoded)
-		jcs.dimDecoded = jcs.dimDecoded[:0]
-		for _, b := range jcs.dimJoinCols {
-			columnbatch.PutBatch(b)
-		}
-		clear(jcs.dimJoinCols)
-		jcs.dimJoinCols = jcs.dimJoinCols[:0]
-		jcs.dimBlocks = dimBlocks[:0]
-	}
-
-	for _, ds := range spec.DimSnaps {
-		if ds == nil || ds.Len() == 0 {
-			continue
-		}
-		err := ds.ScanColumnarRawStripesInto(&jcs.dimRawScan, func(v *durable.ColumnarRawBlockView) error {
-			if skip, _ := canSkipBlock(v.SkipMeta(), spec.DimPreds); skip {
-				return nil
-			}
-			s, merr := v.MaterializeStripeInto(jcs.dimStripeBuf)
-			if merr != nil {
-				return merr
-			}
-			if v.HasStripeOverflow() {
-				jcs.dimStripeBuf = s
-			}
-			var (
-				sel      []uint32
-				hasSel   bool
-				residual []CompressedPredicate
-			)
-			if len(spec.DimPreds) > 0 {
-				sel, hasSel, residual, merr = evalCompressedPreds(s, v.Rows(), spec.DimPreds, &sc.cSc)
-				if merr != nil {
-					return merr
-				}
-				if hasSel && len(sel) == 0 {
-					return nil
-				}
-			}
-			stripeOff := len(jcs.dimArena)
-			jcs.dimArena = append(jcs.dimArena, s...)
-			stripeSlice := jcs.dimArena[stripeOff:]
-			db := joinDimBlock{
-				stripeOff: stripeOff,
-				stripeLen: len(s),
-				rows:      v.Rows(),
-				hasSel:    hasSel,
-			}
-			if hasSel {
-				selOff := len(jcs.dimSelMap)
-				need := selOff + v.Rows()
-				if cap(jcs.dimSelMap) < need {
-					grown := make([]bool, need, max(cap(jcs.dimSelMap)*2, need))
-					copy(grown, jcs.dimSelMap)
-					jcs.dimSelMap = grown
-				} else {
-					jcs.dimSelMap = jcs.dimSelMap[:need]
-					clear(jcs.dimSelMap[selOff:need])
-				}
-				sm := jcs.dimSelMap[selOff:need]
-				for _, r := range sel {
-					if int(r) < len(sm) {
-						sm[r] = true
-					}
-				}
-				db.selOff = selOff
-				db.selLen = v.Rows()
-			}
-			db.decodedOff = uint32(len(jcs.dimDecoded))
-			if len(dimCols) > 0 {
-				for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
-					cr := min(columnbatch.MaxBatchRows, v.Rows()-start)
-					b := columnbatch.GetBatch()
-					if derr := columnbatch.DecodeWideStripeChunkWithScratchInto(b, stripeSlice, start, cr, dimCols, &sc.cSc.opScratch); derr != nil {
-						columnbatch.PutBatch(b)
-						return derr
-					}
-					jcs.dimDecoded = append(jcs.dimDecoded, b)
-				}
-			}
-			db.decodedLen = uint32(len(jcs.dimDecoded)) - db.decodedOff
-			if len(residual) > 0 {
-				if db.selLen == 0 {
-					db.hasSel = true
-					selOff := len(jcs.dimSelMap)
-					need := selOff + v.Rows()
-					if cap(jcs.dimSelMap) < need {
-						grown := make([]bool, need, max(cap(jcs.dimSelMap)*2, need))
-						copy(grown, jcs.dimSelMap)
-						jcs.dimSelMap = grown
-					} else {
-						jcs.dimSelMap = jcs.dimSelMap[:need]
-					}
-					sm := jcs.dimSelMap[selOff:need]
-					for r := range sm {
-						sm[r] = true
-					}
-					db.selOff = selOff
-					db.selLen = v.Rows()
-				}
-				sm := jcs.dimSelMap[db.selOff : db.selOff+db.selLen]
-				anyDim := false
-				for r := 0; r < v.Rows(); r++ {
-					if !sm[r] {
-						continue
-					}
-					b := jcs.dimDecoded[int(db.decodedOff)+r/columnbatch.MaxBatchRows]
-					lr := r % columnbatch.MaxBatchRows
-					if evalResidualRow(b, lr, dimCols, residual) {
-						anyDim = true
-					} else {
-						sm[r] = false
-					}
-				}
-				if !anyDim {
-					tail := jcs.dimDecoded[db.decodedOff:]
-					for _, b := range tail {
-						columnbatch.PutBatch(b)
-					}
-					clear(tail)
-					jcs.dimDecoded = jcs.dimDecoded[:db.decodedOff]
-					return nil
-				}
-			}
-			// If dim join column is not already in dimCols and block is small,
-			// decode join col once so unique-PK/name dimensions (encoded as EncPlain/EncFSST)
-			// can still probe compressed fact EncDict/EncRLE/EncConst stripes with zero
-			// fact string decompression.
-			db.joinOff = uint32(len(jcs.dimJoinCols))
-			if joinColPos(dimCols, spec.DimCol) < 0 && v.Rows() <= 256 {
-				jcs.singleColIdx[0] = spec.DimCol
-				for start := 0; start < v.Rows(); start += columnbatch.MaxBatchRows {
-					cr := min(columnbatch.MaxBatchRows, v.Rows()-start)
-					b := columnbatch.GetBatch()
-					if derr := columnbatch.DecodeWideStripeChunkWithScratchInto(b, stripeSlice, start, cr, jcs.singleColIdx[:], &sc.cSc.opScratch); derr != nil {
-						columnbatch.PutBatch(b)
-						return derr
-					}
-					jcs.dimJoinCols = append(jcs.dimJoinCols, b)
-				}
-			}
-			db.joinLen = uint32(len(jcs.dimJoinCols)) - db.joinOff
-			dimBlocks = append(dimBlocks, db)
-			return nil
-		})
-		if errors.Is(err, errColumnarNeedFallback) {
-			releaseDimBlocks()
-			return Cursor{}, false, nil
-		}
-		if err != nil {
-			releaseDimBlocks()
-			return Cursor{}, true, err
-		}
-	}
-	defer releaseDimBlocks()
-
-	// Empty dim => zero inner-join rows (single-row agg emits 1 row of COUNT=0 / NULL).
-	if len(dimBlocks) == 0 {
-		return e.finalizeEmptyJoinResult(sc, spec, isAgg)
-	}
-
-	dimValCol := func(db *joinDimBlock, colIdx int, row int) (*columnbatch.Column, int) {
-		slot := joinColPos(dimCols, colIdx)
-		chunk := row / columnbatch.MaxBatchRows
-		local := row % columnbatch.MaxBatchRows
-		return &jcs.dimDecoded[int(db.decodedOff)+chunk].Cols[slot], local
-	}
-	dimRowAllowed := func(db *joinDimBlock, br uint32) bool {
-		if !db.hasSel {
-			return true
-		}
-		if int(br) >= db.selLen {
-			return false
-		}
-		return jcs.dimSelMap[db.selOff+int(br)]
-	}
-	dimStripeOf := func(db *joinDimBlock) []byte {
-		return jcs.dimArena[db.stripeOff : db.stripeOff+db.stripeLen]
-	}
-
-	workers := spec.Workers
-	if workers < 1 || len(spec.FactSnaps) == 0 {
-		workers = 1
-	} else if len(spec.FactSnaps) > 1 && workers > len(spec.FactSnaps) {
-		workers = len(spec.FactSnaps)
-	}
-
-	// Reuse persistent per-worker CompressedExecScratch across queries!
-	cScs := sc.ensureCompressedWorkers(workers)
-	for w := 0; w < workers; w++ {
-		jw := &cScs[w].join
-		jw.pairs = 0
-		jw.declined = false
-		jw.arena = jw.arena[:0]
-		jw.projVals = jw.projVals[:0]
-		jw.groups = jw.groups[:0]
-		jw.groupAggs = jw.groupAggs[:0]
-		if len(jw.groupTab) > 0 {
-			clear(jw.groupTab)
-		}
-		if isAgg {
-			if cap(jw.single) < nOut {
-				jw.single = make([]columnarAggState, nOut)
-			} else {
-				jw.single = jw.single[:nOut]
-			}
-			for i := range spec.Outputs {
-				jw.single[i].reset(joinAggKindToQuery(spec.Outputs[i].Kind))
-			}
-		}
-	}
-
-	// Precompute if we need to materialize ANY fact columns.
-	isCountOnly := isAgg && !spec.Grouped
-	if isCountOnly {
-		for i := range spec.Outputs {
-			if spec.Outputs[i].Kind != JoinOutputCountStar {
-				isCountOnly = false
-				break
-			}
-		}
-	}
-	dimJoinSlot := joinColPos(dimCols, spec.DimCol)
-
-	cs, scanErr := scanWideBlocksParallel(spec.FactSnaps, workers, spec.FactPreds, cScs,
-		func(wIdx int, blockRows int, factStripe []byte, sel []uint32, hasSel bool, residual []CompressedPredicate) error {
-			wSc := cScs[wIdx]
-			jw := &wSc.join
-			hasResidual := len(residual) > 0
-			blockCountOnly := isCountOnly && !hasResidual
-			if err := e.Workspace.cancel.err(); err != nil {
-				return err
-			}
-
-			// Reuse per-worker matched pair slices across blocks and queries.
-			matched := jw.matched[:0]
-			matchedDim := jw.matchedDim[:0]
-			emitPair := func(di int, br, pr uint32) {
-				if blockCountOnly {
-					for ci := range spec.Outputs {
-						jw.single[ci].count++
-					}
-					jw.pairs++
-					return
-				}
-				matched = append(matched, columnbatch.JoinPair{BuildRow: br, ProbeRow: pr})
-				matchedDim = append(matchedDim, uint32(di))
-				if !hasResidual {
-					jw.pairs++
-				}
-			}
-			for di := range dimBlocks {
-				db := &dimBlocks[di]
-				dStripe := dimStripeOf(db)
-				ok, merr := columnbatch.BuildEncodedDictCodeMap(
-					dStripe, spec.DimCol, factStripe, spec.FactCol,
-					&wSc.codeMap, &wSc.opScratch,
-				)
-				if merr != nil {
-					return merr
-				}
-				if ok {
-					var (
-						pairs []columnbatch.JoinPair
-						jok   bool
-						jerr  error
-					)
-					if hasSel {
-						// Fused pre-filtered probe: intersect EncRLE runs directly
-						// with sel in O(runs + |sel|) and skip full-block expansion!
-						pairs, jok, jerr = columnbatch.ProbeEncodedDictSelected(
-							dStripe, spec.DimCol, factStripe, spec.FactCol,
-							sel, &wSc.codeMap, wSc.joinPairs, &wSc.opScratch,
-						)
-					} else {
-						pairs, jok, jerr = columnbatch.JoinEncodedDictStripes(
-							dStripe, spec.DimCol, factStripe, spec.FactCol,
-							columnbatch.JoinInner, &wSc.codeMap, wSc.joinPairs, &wSc.opScratch,
-						)
-					}
-					if jerr != nil {
-						return jerr
-					}
-					if !jok {
-						jw.declined = true
-						return errColumnarNeedFallback
-					}
-					wSc.joinPairs = pairs
-					for i := range pairs {
-						br := pairs[i].BuildRow
-						if !dimRowAllowed(db, br) {
-							continue
-						}
-						emitPair(di, br, pairs[i].ProbeRow)
-					}
-					continue
-				}
-
-				// Star-schema fast path: probe all allowed dim rows in ONE pass
-				// (1 CRC32C check, 1 dict/RLE meta parse, two-pointer EncRLE x sel,
-				// output strictly sorted by ProbeRow — zero per-dim-row rescans!).
-				if db.rows > 256 {
-					jw.declined = true
-					return errColumnarNeedFallback
-				}
-				if dimJoinSlot < 0 && db.joinLen == 0 {
-					jw.declined = true
-					return errColumnarNeedFallback
-				}
-				dimBuildRows := jw.dimBuildRows[:0]
-				dimKeysBytes := jw.dimKeysBytes[:0]
-				dimKeysI64 := jw.dimKeysI64[:0]
-				var keyType columnbatch.ColType
-				for br := 0; br < db.rows; br++ {
-					if !dimRowAllowed(db, uint32(br)) {
-						continue
-					}
-					var dc *columnbatch.Column
-					var dl int
-					if dimJoinSlot >= 0 {
-						dc = &jcs.dimDecoded[int(db.decodedOff)+br/columnbatch.MaxBatchRows].Cols[dimJoinSlot]
-						dl = br % columnbatch.MaxBatchRows
-					} else {
-						dc = &jcs.dimJoinCols[int(db.joinOff)+br/columnbatch.MaxBatchRows].Cols[0]
-						dl = br % columnbatch.MaxBatchRows
-					}
-					if dc.IsNull(dl) {
-						continue
-					}
-					keyType = dc.Type
-					switch dc.Type {
-					case columnbatch.TypeBytes:
-						dimKeysBytes = append(dimKeysBytes, dc.Bytes(dl))
-						dimBuildRows = append(dimBuildRows, uint32(br))
-					case columnbatch.TypeInt64, columnbatch.TypeDecimal:
-						dimKeysI64 = append(dimKeysI64, dc.I64[dl])
-						dimBuildRows = append(dimBuildRows, uint32(br))
-					default:
-						jw.declined = true
-						return errColumnarNeedFallback
-					}
-				}
-				jw.dimBuildRows = dimBuildRows
-				jw.dimKeysBytes = dimKeysBytes
-				jw.dimKeysI64 = dimKeysI64
-				if len(dimBuildRows) == 0 {
-					continue
-				}
-				var (
-					pairs   []columnbatch.JoinPair
-					handled bool
-					ferr    error
-				)
-				if keyType == columnbatch.TypeBytes {
-					pairs, handled, ferr = columnbatch.JoinSmallDimBytesToEncodedFact(
-						factStripe, spec.FactCol, dimKeysBytes, dimBuildRows, sel, hasSel, wSc.joinPairs, &wSc.opScratch,
-					)
-				} else {
-					pairs, handled, ferr = columnbatch.JoinSmallDimInt64ToEncodedFact(
-						factStripe, spec.FactCol, dimKeysI64, dimBuildRows, sel, hasSel, wSc.joinPairs, &wSc.opScratch,
-					)
-				}
-				if ferr != nil {
-					return ferr
-				}
-				if !handled {
-					jw.declined = true
-					return errColumnarNeedFallback
-				}
-				wSc.joinPairs = pairs
-				if blockCountOnly {
-					cnt := int64(len(pairs))
-					for ci := range spec.Outputs {
-						jw.single[ci].count += cnt
-					}
-					jw.pairs += uint64(cnt)
-					continue
-				}
-				for i := range pairs {
-					matched = append(matched, pairs[i])
-					matchedDim = append(matchedDim, uint32(di))
-				}
-				if !hasResidual {
-					jw.pairs += uint64(len(pairs))
-				}
-			}
-			jw.matched = matched
-			jw.matchedDim = matchedDim
-			if blockCountOnly || len(matched) == 0 {
-				return nil
-			}
-
-			// Sort matched pairs by ProbeRow only if out of order, reusing worker buffers.
-			decodeFactCols := factOutCols
-			if hasResidual {
-				decodeFactCols = factCols
-			}
-			if len(matched) > 1 && len(decodeFactCols) > 0 {
-				sorted := true
-				for i := 1; i < len(matched); i++ {
-					if matched[i].ProbeRow < matched[i-1].ProbeRow {
-						sorted = false
-						break
-					}
-				}
-				if !sorted {
-					nM := len(matched)
-					if cap(jw.sortIdx) < nM {
-						jw.sortIdx = make([]int, nM)
-					} else {
-						jw.sortIdx = jw.sortIdx[:nM]
-					}
-					for i := 0; i < nM; i++ {
-						jw.sortIdx[i] = i
-					}
-					idx := jw.sortIdx
-					slices.SortFunc(idx, func(a, b int) int {
-						return cmp.Compare(matched[a].ProbeRow, matched[b].ProbeRow)
-					})
-					if cap(jw.sortMatched) < nM {
-						jw.sortMatched = make([]columnbatch.JoinPair, nM)
-						jw.sortDim = make([]uint32, nM)
-					} else {
-						jw.sortMatched = jw.sortMatched[:nM]
-						jw.sortDim = jw.sortDim[:nM]
-					}
-					for i, orig := range idx {
-						jw.sortMatched[i] = matched[orig]
-						jw.sortDim[i] = matchedDim[orig]
-					}
-					copy(matched, jw.sortMatched)
-					copy(matchedDim, jw.sortDim)
-				}
-			}
-
-			// Sparse decode optimization: when no residual preds and <=25% of rows
-			// matched (e.g. status >= 500 -> ~3%), decode ONLY the matched fact rows
-			// (avoiding full-block EncALP float64 conversion & chunk inflation!).
-			var factBatch *columnbatch.Batch
-			useSparse := !hasResidual && len(decodeFactCols) > 0 && len(matched)*4 <= blockRows
-			var probeSel []uint32
-			probeIdx := 0
-			if useSparse {
-				probeSel = jw.probeSel[:0]
-				var prev uint32
-				for i := range matched {
-					pr := matched[i].ProbeRow
-					if i == 0 || pr != prev {
-						probeSel = append(probeSel, pr)
-						prev = pr
-					}
-				}
-				jw.probeSel = probeSel
-				factBatch = wSc.ensureDecodeBatch()
-				if derr := columnbatch.DecodeSelectedRowsInto(factBatch, factStripe, probeSel, decodeFactCols, &wSc.opScratch); derr != nil {
-					return derr
-				}
-			}
-			curChunkStart := -1
-			ensureFactChunk := func(probeRow int) (int, error) {
-				chunkStart := (probeRow / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
-				if chunkStart != curChunkStart {
-					chunkRows := min(columnbatch.MaxBatchRows, blockRows-chunkStart)
-					factBatch = wSc.ensureDecodeBatch()
-					if derr := columnbatch.DecodeWideStripeChunkWithScratchInto(factBatch, factStripe, chunkStart, chunkRows, decodeFactCols, &wSc.opScratch); derr != nil {
-						return 0, derr
-					}
-					curChunkStart = chunkStart
-				}
-				return probeRow - curChunkStart, nil
-			}
-			factValCol := func(colIdx int, probeRow int) (*columnbatch.Column, int, error) {
-				if useSparse {
-					prU32 := uint32(probeRow)
-					for probeIdx < len(probeSel) && probeSel[probeIdx] < prU32 {
-						probeIdx++
-					}
-					return &factBatch.Cols[joinColPos(decodeFactCols, colIdx)], probeIdx, nil
-				}
-				local, derr := ensureFactChunk(probeRow)
-				if derr != nil {
-					return nil, 0, derr
-				}
-				return &factBatch.Cols[joinColPos(decodeFactCols, colIdx)], local, nil
-			}
-
-			for i := range matched {
-				pair := matched[i]
-				db := &dimBlocks[matchedDim[i]]
-				pr := int(pair.ProbeRow)
-				br := int(pair.BuildRow)
-
-				if hasResidual {
-					local, derr := ensureFactChunk(pr)
-					if derr != nil {
-						return derr
-					}
-					if !evalResidualRow(factBatch, local, factCols, residual) {
-						continue
-					}
-					jw.pairs++
-				}
-
-				if !isAgg {
-					base := len(jw.projVals)
-					need := base + nOut
-					if cap(jw.projVals) < need {
-						grown := make([]columnarGroupKeyVal, need, max(cap(jw.projVals)*2, need))
-						copy(grown, jw.projVals)
-						jw.projVals = grown
-					} else {
-						jw.projVals = jw.projVals[:need]
-					}
-					rowVals := jw.projVals[base:need]
-					for ci := range spec.Outputs {
-						o := &spec.Outputs[ci]
-						var col *columnbatch.Column
-						var local int
-						var derr error
-						if o.Side == 1 {
-							col, local = dimValCol(db, o.Col, br)
-						} else {
-							col, local, derr = factValCol(o.Col, pr)
-							if derr != nil {
-								return derr
-							}
-						}
-						kv, ok := cloneJoinKeyVal(col, local, &jw.arena)
-						if !ok {
-							jw.declined = true
-							return errColumnarNeedFallback
-						}
-						rowVals[ci] = kv
-					}
-					continue
-				}
-
-				var aggs []columnarAggState
-				if spec.Grouped {
-					var gCol *columnbatch.Column
-					var gLocal int
-					var derr error
-					if spec.GroupSide == 1 {
-						gCol, gLocal = dimValCol(db, spec.GroupCol, br)
-					} else {
-						gCol, gLocal, derr = factValCol(spec.GroupCol, pr)
-						if derr != nil {
-							return derr
-						}
-					}
-					kv, ok := cloneJoinKeyVal(gCol, gLocal, &jw.arena)
-					if !ok {
-						jw.declined = true
-						return errColumnarNeedFallback
-					}
-					h := hashJoinKeyVal(kv, jw.arena)
-					gIdx, _ := joinFindOrInsertGroup(&jw.groups, &jw.groupAggs, &jw.groupTab, jw.arena, kv, h, spec.Outputs)
-					aggs = jw.groupAggs[jw.groups[gIdx].aggStart:]
-				} else {
-					aggs = jw.single
-				}
-
-				for ci := range spec.Outputs {
-					o := &spec.Outputs[ci]
-					if o.Kind == JoinOutputGroupKey {
-						continue
-					}
-					if o.Kind == JoinOutputCountStar {
-						aggs[ci].count++
-						continue
-					}
-					var col *columnbatch.Column
-					var local int
-					var derr error
-					if o.Side == 1 {
-						col, local = dimValCol(db, o.Col, br)
-					} else {
-						col, local, derr = factValCol(o.Col, pr)
-						if derr != nil {
-							return derr
-						}
-					}
-					if !aggs[ci].accumulateJoinRow(o.Kind, col, local) {
-						jw.declined = true
-						return errColumnarNeedFallback
-					}
-				}
-			}
-			return nil
-		})
-	if errors.Is(scanErr, errColumnarNeedFallback) {
-		return Cursor{}, false, nil
-	}
-	if scanErr != nil {
-		return Cursor{}, true, scanErr
-	}
-
-	// Merge worker states into final output rows.
-	var totalPairs uint64
-	for w := 0; w < workers; w++ {
-		jw := &cScs[w].join
-		if jw.declined {
-			return Cursor{}, false, nil
-		}
-		totalPairs += jw.pairs
-	}
-
-	r := &e.Result
-	if cap(jcs.headers) < nOut {
-		jcs.headers = make([]string, nOut)
-	} else {
-		jcs.headers = jcs.headers[:nOut]
-	}
-	headers := jcs.headers
-	for i := range spec.Outputs {
-		headers[i] = spec.Outputs[i].Header
-	}
-	var rows [][]Cell
-	if !isAgg {
-		totalRows := 0
-		for w := 0; w < workers; w++ {
-			totalRows += len(cScs[w].join.projVals) / nOut
-		}
-		if cap(jcs.rowCells) < totalRows*nOut {
-			jcs.rowCells = make([]Cell, totalRows*nOut)
-		} else {
-			jcs.rowCells = jcs.rowCells[:totalRows*nOut]
-		}
-		if cap(jcs.rowSlices) < totalRows {
-			jcs.rowSlices = make([][]Cell, totalRows)
-		} else {
-			jcs.rowSlices = jcs.rowSlices[:totalRows]
-		}
-		outIdx := 0
-		for w := 0; w < workers; w++ {
-			jw := &cScs[w].join
-			for base := 0; base < len(jw.projVals); base += nOut {
-				row := jcs.rowCells[outIdx*nOut : (outIdx+1)*nOut]
-				for ci := 0; ci < nOut; ci++ {
-					row[ci] = jw.projVals[base+ci].cell(jw.arena, r)
-				}
-				jcs.rowSlices[outIdx] = row
-				outIdx++
-			}
-		}
-		rows = jcs.rowSlices[:outIdx]
-	} else if !spec.Grouped {
-		if cap(jcs.mergedAggs) < nOut {
-			jcs.mergedAggs = make([]columnarAggState, nOut)
-		} else {
-			jcs.mergedAggs = jcs.mergedAggs[:nOut]
-		}
-		merged := jcs.mergedAggs
-		for i := range spec.Outputs {
-			merged[i].reset(joinAggKindToQuery(spec.Outputs[i].Kind))
-		}
-		for w := 0; w < workers; w++ {
-			jw := &cScs[w].join
-			for i := range spec.Outputs {
-				if !merged[i].merge(&jw.single[i]) {
-					return Cursor{}, false, nil
-				}
-			}
-		}
-		if cap(jcs.rowCells) < nOut {
-			jcs.rowCells = make([]Cell, nOut)
-		} else {
-			jcs.rowCells = jcs.rowCells[:nOut]
-		}
-		if cap(jcs.rowSlices) < 1 {
-			jcs.rowSlices = make([][]Cell, 1)
-		} else {
-			jcs.rowSlices = jcs.rowSlices[:1]
-		}
-		row := jcs.rowCells[:nOut]
-		for i := range spec.Outputs {
-			cell, err := merged[i].finalizeCell(&e.Workspace, r)
-			if err != nil {
-				return Cursor{}, true, err
-			}
-			row[i] = cell
-		}
-		jcs.rowSlices[0] = row
-		rows = jcs.rowSlices[:1]
-	} else {
-		jcs.mergedGroups = jcs.mergedGroups[:0]
-		jcs.mergedAggs = jcs.mergedAggs[:0]
-		jcs.mergedArena = jcs.mergedArena[:0]
-		if len(jcs.mergedTab) > 0 {
-			clear(jcs.mergedTab)
-		}
-		for w := 0; w < workers; w++ {
-			jw := &cScs[w].join
-			for gi := range jw.groups {
-				ge := &jw.groups[gi]
-				kv := ge.key
-				if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-					off := len(jcs.mergedArena)
-					jcs.mergedArena = append(jcs.mergedArena, jw.arena[kv.strOff:kv.strOff+kv.strLen]...)
-					kv.strOff = off
-				}
-				h := hashJoinKeyVal(kv, jcs.mergedArena)
-				found, inserted := joinFindOrInsertGroup(
-					&jcs.mergedGroups, &jcs.mergedAggs, &jcs.mergedTab,
-					jcs.mergedArena, kv, h, spec.Outputs,
-				)
-				dstAggs := jcs.mergedAggs[jcs.mergedGroups[found].aggStart:]
-				srcAggs := jw.groupAggs[ge.aggStart : ge.aggStart+nOut]
-				if inserted {
-					copy(dstAggs, srcAggs)
-				} else {
-					for i := range spec.Outputs {
-						if spec.Outputs[i].Kind == JoinOutputGroupKey {
-							continue
-						}
-						if !dstAggs[i].merge(&srcAggs[i]) {
-							return Cursor{}, false, nil
-						}
-					}
-				}
-			}
-		}
-		nG := len(jcs.mergedGroups)
-		if cap(jcs.rowCells) < nG*nOut {
-			jcs.rowCells = make([]Cell, nG*nOut)
-		} else {
-			jcs.rowCells = jcs.rowCells[:nG*nOut]
-		}
-		if cap(jcs.rowSlices) < nG {
-			jcs.rowSlices = make([][]Cell, nG)
-		} else {
-			jcs.rowSlices = jcs.rowSlices[:nG]
-		}
-		for gi := 0; gi < nG; gi++ {
-			ge := &jcs.mergedGroups[gi]
-			row := jcs.rowCells[gi*nOut : (gi+1)*nOut]
-			srcAggs := jcs.mergedAggs[ge.aggStart:]
-			for i := range spec.Outputs {
-				if spec.Outputs[i].Kind == JoinOutputGroupKey {
-					row[i] = ge.key.cell(jcs.mergedArena, r)
-				} else {
-					cell, err := srcAggs[i].finalizeCell(&e.Workspace, r)
-					if err != nil {
-						return Cursor{}, true, err
-					}
-					row[i] = cell
-				}
-			}
-			jcs.rowSlices[gi] = row
-		}
-		rows = jcs.rowSlices[:nG]
-	}
-
-	// Apply ORDER BY, OFFSET, LIMIT.
-	if len(spec.Order) > 0 && len(rows) > 1 {
-		slices.SortFunc(rows, func(a, b []Cell) int {
-			for _, ord := range spec.Order {
-				if ord.OutCol < 0 || ord.OutCol >= nOut {
-					continue
-				}
-				if c := compareResultCells(a[ord.OutCol], b[ord.OutCol], ord.Desc); c != 0 {
-					return c
-				}
-			}
-			return 0
-		})
-	}
-	if spec.Offset > 0 {
-		if spec.Offset >= len(rows) {
-			rows = nil
-		} else {
-			rows = rows[spec.Offset:]
-		}
-	}
-	if spec.HasLimit && spec.Limit >= 0 && spec.Limit < len(rows) {
-		rows = rows[:spec.Limit]
-	}
-
-	// Populate e.Result.
-	if cap(r.Columns) < nOut {
-		r.Columns = make([]ResultColumn, nOut)
-	} else {
-		r.Columns = r.Columns[:nOut]
-	}
-	for ci := 0; ci < nOut; ci++ {
-		r.Columns[ci].Header = headers[ci]
-		if cap(r.Columns[ci].Cells) < len(rows) {
-			r.Columns[ci].Cells = make([]Cell, len(rows))
-		} else {
-			r.Columns[ci].Cells = r.Columns[ci].Cells[:len(rows)]
-		}
-		for ri := range rows {
-			r.Columns[ci].Cells[ri] = rows[ri][ci]
-		}
-	}
-	r.RowCount = len(rows)
-
-	sc.compressedStats = cs
+	join.publish(&e.Result)
+	sc.compressedStats = stats
 	e.Stats = ExecStats{
-		Workers:            workers,
-		RowsTotal:          cs.RowsTotal,
-		RowsScanned:        cs.RowsScanned,
-		DataSkippedStripes: uint64(cs.BlocksSkippedMinMax + cs.BlocksSkippedVTT1),
-		DataSkippedRows:    cs.RowsSkipped,
+		Workers:            len(join.workers),
+		RowsTotal:          stats.RowsTotal,
+		RowsScanned:        stats.RowsScanned,
+		DataSkippedStripes: uint64(stats.BlocksSkippedMinMax + stats.BlocksSkippedVTT1),
+		DataSkippedRows:    stats.RowsSkipped,
 		ColumnarScan:       true,
-		JoinPairs:          totalPairs,
-		JoinBuilds:         len(dimBlocks),
-		JoinProbes:         cs.RowsScanned,
+		JoinBuilds:         len(join.coord.dimBlocks),
+		JoinProbes:         stats.RowsScanned,
 	}
-	cur, err := NewResultCursor(r)
+	for _, worker := range join.workers {
+		e.Stats.JoinPairs += worker.join.pairs
+	}
+	cur, err := NewResultCursor(&e.Result)
 	return cur, true, err
 }
 
-func (e *Exec) finalizeEmptyJoinResult(sc *fileColumnarScratch, spec CompressedJoinSpec, isAgg bool) (Cursor, bool, error) {
-	r := &e.Result
-	nOut := len(spec.Outputs)
-	if cap(r.Columns) < nOut {
-		r.Columns = make([]ResultColumn, nOut)
-	} else {
-		r.Columns = r.Columns[:nOut]
+func joinFailure(err error) (Cursor, bool, error) {
+	if errors.Is(err, errColumnarNeedFallback) {
+		return Cursor{}, false, nil
 	}
-	outRows := 0
-	if isAgg && !spec.Grouped && spec.Offset == 0 && (!spec.HasLimit || spec.Limit > 0) {
-		outRows = 1
+	return Cursor{}, true, err
+}
+
+// The coordinator owns the dimension batches until every worker has stopped.
+// During probing only the worker indexed by the scanner mutates its scratch.
+type compressedJoin struct {
+	spec        *CompressedJoinSpec
+	coord       *joinExecScratch
+	cancel      *CancelFlag
+	workers     []*CompressedExecScratch
+	factOutCols []int
+	dimJoinSlot int
+	aggregate   bool
+	countOnly   bool
+}
+
+func (j *compressedJoin) planColumns() {
+	spec, sc := j.spec, j.coord
+	sc.dimCols = sc.dimCols[:0]
+	sc.factCols = sc.factCols[:0]
+	j.aggregate = spec.Grouped
+	j.countOnly = !spec.Grouped
+	if spec.Grouped {
+		j.addColumn(spec.GroupSide, spec.GroupCol)
 	}
-	for ci := 0; ci < nOut; ci++ {
-		r.Columns[ci].Header = spec.Outputs[ci].Header
-		if cap(r.Columns[ci].Cells) < outRows {
-			r.Columns[ci].Cells = make([]Cell, outRows)
-		} else {
-			r.Columns[ci].Cells = r.Columns[ci].Cells[:outRows]
+	for _, out := range spec.Outputs {
+		j.aggregate = j.aggregate || out.Kind != JoinOutputGroupKey
+		if out.Kind != JoinOutputCountStar {
+			j.countOnly = false
+			j.addColumn(out.Side, out.Col)
 		}
-		if outRows == 1 {
-			if spec.Outputs[ci].Kind == JoinOutputCountStar || spec.Outputs[ci].Kind == JoinOutputCountCol {
-				r.Columns[ci].Cells[0] = Cell{kind: TypeNumber, flag: cellInteger, word: 0}
-			} else {
-				r.Columns[ci].Cells[0] = nullCell()
+	}
+	for i := range spec.DimPreds {
+		addJoinCol(&sc.dimCols, spec.DimPreds[i].Col)
+	}
+	// The predicate-only suffix is needed only for blocks with residuals.
+	n := len(sc.factCols)
+	for i := range spec.FactPreds {
+		addJoinCol(&sc.factCols, spec.FactPreds[i].Col)
+	}
+	j.factOutCols = sc.factCols[:n:n]
+	j.dimJoinSlot = joinColPos(sc.dimCols, spec.DimCol)
+}
+
+func (j *compressedJoin) addColumn(side uint8, col int) {
+	if side == 1 {
+		addJoinCol(&j.coord.dimCols, col)
+	} else {
+		addJoinCol(&j.coord.factCols, col)
+	}
+}
+
+func releaseJoinBatches(batches []*columnbatch.Batch) {
+	for _, b := range batches {
+		columnbatch.PutBatch(b)
+	}
+	clear(batches)
+}
+
+func (sc *joinExecScratch) releaseDimensions() {
+	releaseJoinBatches(sc.dimDecoded)
+	releaseJoinBatches(sc.dimJoinCols)
+	sc.dimDecoded = sc.dimDecoded[:0]
+	sc.dimJoinCols = sc.dimJoinCols[:0]
+	sc.dimBlocks = sc.dimBlocks[:0]
+	sc.dimArena = sc.dimArena[:0]
+	sc.dimSelMap = sc.dimSelMap[:0]
+}
+
+func (j *compressedJoin) buildDimensions(sc *CompressedExecScratch) error {
+	for _, snap := range j.spec.DimSnaps {
+		if snap == nil || snap.Len() == 0 {
+			continue
+		}
+		err := snap.ScanColumnarRawStripesInto(&j.coord.dimRawScan, func(v *durable.ColumnarRawBlockView) error {
+			return j.buildBlock(sc, v)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (j *compressedJoin) buildBlock(sc *CompressedExecScratch, v *durable.ColumnarRawBlockView) error {
+	preds, dim := j.spec.DimPreds, j.coord
+	if skip, _ := canSkipBlock(v.SkipMeta(), preds); skip {
+		return nil
+	}
+	stripe, err := v.MaterializeStripeInto(dim.dimStripeBuf)
+	if err != nil {
+		return err
+	}
+	if v.HasStripeOverflow() {
+		dim.dimStripeBuf = stripe
+	}
+	var sel []uint32
+	var hasSel bool
+	var residual []CompressedPredicate
+	if len(preds) > 0 {
+		sel, hasSel, residual, err = evalCompressedPreds(stripe, v.Rows(), preds, sc)
+		if err != nil || hasSel && len(sel) == 0 {
+			return err
+		}
+	}
+	db := joinDimBlock{
+		stripeOff: len(dim.dimArena), stripeLen: len(stripe), rows: v.Rows(),
+		selOff: -1, decodedOff: len(dim.dimDecoded), joinOff: -1,
+	}
+	dim.dimArena = append(dim.dimArena, stripe...)
+	stripe = dim.dimArena[db.stripeOff:len(dim.dimArena):len(dim.dimArena)]
+	if len(dim.dimCols) > 0 {
+		if err := sc.decodeDimension(&dim.dimDecoded, stripe, db.rows, dim.dimCols); err != nil {
+			return err
+		}
+	}
+	if hasSel || len(residual) > 0 {
+		db.selOff = len(dim.dimSelMap)
+		if !dim.selectDimension(db, sel, hasSel, residual) {
+			releaseJoinBatches(dim.dimDecoded[db.decodedOff:])
+			dim.dimDecoded = dim.dimDecoded[:db.decodedOff]
+			dim.dimArena = dim.dimArena[:db.stripeOff]
+			dim.dimSelMap = dim.dimSelMap[:db.selOff]
+			return nil
+		}
+	}
+	// Plain and FSST keys on a small dimension can probe encoded fact stripes.
+	if j.dimJoinSlot < 0 && db.rows <= smallJoinDimensionRows {
+		db.joinOff = len(dim.dimJoinCols)
+		dim.singleColIdx[0] = j.spec.DimCol
+		if err := sc.decodeDimension(&dim.dimJoinCols, stripe, db.rows, dim.singleColIdx[:]); err != nil {
+			return err
+		}
+	}
+	dim.dimBlocks = append(dim.dimBlocks, db)
+	return nil
+}
+
+const smallJoinDimensionRows = 256
+
+func (sc *CompressedExecScratch) decodeDimension(dst *[]*columnbatch.Batch, stripe []byte, rows int, cols []int) error {
+	for start := 0; start < rows; start += columnbatch.MaxBatchRows {
+		n := min(columnbatch.MaxBatchRows, rows-start)
+		b := columnbatch.GetBatch()
+		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(b, stripe, start, n, cols, &sc.opScratch); err != nil {
+			columnbatch.PutBatch(b)
+			return err
+		}
+		*dst = append(*dst, b)
+	}
+	return nil
+}
+
+func (sc *joinExecScratch) selectDimension(db joinDimBlock, sel []uint32, hasSel bool, residual []CompressedPredicate) bool {
+	sc.dimSelMap = resize(sc.dimSelMap, db.selOff+db.rows)
+	allowed := sc.dimSelMap[db.selOff:]
+	if hasSel {
+		clear(allowed)
+		for _, row := range sel {
+			if row < uint32(len(allowed)) {
+				allowed[row] = true
 			}
 		}
+		if len(residual) == 0 {
+			return true
+		}
 	}
-	r.RowCount = outRows
-	sc.compressedStats = CompressedExecStats{}
-	e.Stats = ExecStats{Workers: 1, ColumnarScan: true}
-	cur, err := NewResultCursor(r)
-	return cur, true, err
+	anyAllowed := false
+	for row := range allowed {
+		if hasSel && !allowed[row] {
+			continue
+		}
+		b := sc.dimDecoded[db.decodedOff+row/columnbatch.MaxBatchRows]
+		allowed[row] = evalResidualRow(b, row%columnbatch.MaxBatchRows, sc.dimCols, residual)
+		anyAllowed = anyAllowed || allowed[row]
+	}
+	return anyAllowed
 }

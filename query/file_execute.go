@@ -574,9 +574,14 @@ type ExecStats struct {
 	// tables, rather than a row at a time.
 	ColumnPlan bool
 
-	Workers     int
-	RowsTotal   uint64
-	RowsScanned uint64
+	PrimaryRangeBounded bool
+	IndexBounded        bool
+	// ColumnarScan is true when execution streamed directly from "VCSB"
+	// on-disk columnar leaves without JSON materialization.
+	ColumnarScan bool
+	Workers      int
+	RowsTotal    uint64
+	RowsScanned  uint64
 	// ProjectedRows counts rows delivered by the storage-native scalar
 	// projection lane. It is separate from RowsScanned so benchmark and
 	// diagnostic callers can tell a projected primary-range read from the raw
@@ -588,8 +593,6 @@ type ExecStats struct {
 	BufferedBytes        int64
 	SpillRuns            uint64
 	SpilledBytes         int64
-	PrimaryRangeBounded  bool
-	IndexBounded         bool
 	IndexLookups         int
 	IndexPostingPages    int
 	IndexCertificateRows uint64
@@ -597,10 +600,7 @@ type ExecStats struct {
 	CandidateRows        uint64
 	CandidateChunks      int
 	// CoveringColumns counts distinct typed columns reduced without admitting JSON.
-	CoveringColumns int
-	// ColumnarScan is true when execution streamed directly from "VCSB"
-	// on-disk columnar leaves without JSON materialization.
-	ColumnarScan          bool
+	CoveringColumns       int
 	ColumnarProjectedCols int
 	// DataSkippedRows/DataSkippedStripes are compact primary stripes rejected
 	// from persisted scalar min/max metadata before document reconstruction.

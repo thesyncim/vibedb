@@ -295,7 +295,7 @@ func (p *plan) bindFileOverlayMatches(
 	queries := w.matchQueries
 	var stagedByPath stagedOverlayTinSet
 	if hasPending {
-		stagedByPath = buildStagedOverlayTinIndexes(p.where, p, overlay)
+		stagedByPath = p.where.buildStagedOverlayTinIndexes(p, overlay)
 	}
 	if err := p.where.bindFileMatchesWithOverlay(p, fileTinResolver(snapshot), &stagedByPath, queries, w.matchTinBuilds); err != nil {
 		return err
@@ -387,7 +387,7 @@ func (s *stagedOverlayTinSet) lookup(path string) *tin.Index {
 // overlay documents for every ==> path referenced by pd so dictionary-expanded
 // queries (wildcard, fuzzy, range, regex) include terms introduced by pending
 // transaction writes.
-func buildStagedOverlayTinIndexes(pd *compiledPredicate, owner *plan, overlay FileOverlay) stagedOverlayTinSet {
+func (pd *compiledPredicate) buildStagedOverlayTinIndexes(owner *plan, overlay FileOverlay) stagedOverlayTinSet {
 	type target struct {
 		path string
 		ptr  vibejson.CompiledPointer

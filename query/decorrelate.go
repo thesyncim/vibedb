@@ -2,7 +2,6 @@ package query
 
 import (
 	"fmt"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -216,7 +215,7 @@ func (s *Statement) decorrelateScalarAggregateSubqueries() bool {
 		col.Scalar = rewrittenExpr
 		if col.Alias == "" {
 			if sub := tree.Columns[i].Scalar.Subquery(); sub != nil && len(sub.Columns) == 1 && sub.Columns[0].Agg != sqlast.AggNone {
-				col.Alias = strings.ToLower(sub.Columns[0].Agg.String())
+				col.Alias = aggName(sub.Columns[0].Agg)
 			}
 		}
 		newCols[i] = col

@@ -2,8 +2,8 @@ package query
 
 import (
 	"fmt"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
@@ -328,10 +328,10 @@ func (r *statementScalar) evalCasePredicate(
 			if len(raw) == 0 {
 				value = triFalse
 			} else {
-				tapes := getScalarJSONTapes()
+				tapes := scalarJSONTapePool.Get()
 				needle, err := buildPooledJSONIndex(&tapes.needle, needleRaw)
 				if err != nil {
-					tapes.release()
+					scalarJSONTapePool.Put(tapes)
 					return triFalse, fmt.Errorf("query: Contains literal: %w", err)
 				}
 				haystack, err := buildPooledJSONIndex(&tapes.haystack, raw)
@@ -340,7 +340,7 @@ func (r *statementScalar) evalCasePredicate(
 				} else {
 					value = boolTri(haystack.Root().Contains(needle.Root()))
 				}
-				tapes.release()
+				scalarJSONTapePool.Put(tapes)
 			}
 		}
 	case sqlast.ExprArrayQuant:
@@ -362,14 +362,14 @@ func (r *statementScalar) evalCasePredicate(
 				if len(raw) == 0 {
 					value = triFalse
 				} else {
-					tapes := getScalarJSONTapes()
+					tapes := scalarJSONTapePool.Get()
 					idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
 					if err != nil {
 						value = triFalse
 					} else {
 						value = evalArrayQuantTri(idx.Root(), left.value, Op(node.op), node.insensitive)
 					}
-					tapes.release()
+					scalarJSONTapePool.Put(tapes)
 				}
 			}
 		}
@@ -419,14 +419,14 @@ func (r *statementScalar) evalCasePredicate(
 			} else if len(raw) == 0 {
 				value = triFalse
 			} else {
-				tapes := getScalarJSONTapes()
+				tapes := scalarJSONTapePool.Get()
 				idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
 				if err != nil {
 					value = triFalse
 				} else {
 					value = boolTri(evalJSONKeyExists(idx.Root(), keys, node.insensitive))
 				}
-				tapes.release()
+				scalarJSONTapePool.Put(tapes)
 			}
 		}
 	case sqlast.ExprScalarTruth:
@@ -559,23 +559,12 @@ type scalarJSONTapes struct {
 	needle   []vibejson.IndexEntry
 }
 
-var scalarJSONTapePool = sync.Pool{
-	New: func() any { return new(scalarJSONTapes) },
-}
-
-func getScalarJSONTapes() *scalarJSONTapes {
-	return scalarJSONTapePool.Get().(*scalarJSONTapes)
-}
-
-func (t *scalarJSONTapes) release() {
-	if cap(t.haystack) > 4096 {
-		t.haystack = nil
-	}
-	if cap(t.needle) > 4096 {
-		t.needle = nil
-	}
-	scalarJSONTapePool.Put(t)
-}
+var scalarJSONTapePool = memlife.NewPool(nil, func(t *scalarJSONTapes) bool {
+	// Index entries are offsets into the input, with no borrowed pointers.
+	t.haystack = memlife.ReuseCap(t.haystack, 4096)
+	t.needle = memlife.ReuseCap(t.needle, 4096)
+	return true
+})
 
 func buildPooledJSONIndex(buf *[]vibejson.IndexEntry, src []byte) (vibejson.Index, error) {
 	need := max(len(src)/8+8, 1)

@@ -10,6 +10,7 @@ import (
 	"unsafe"
 	"weak"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -93,10 +94,11 @@ const (
 )
 
 var (
-	relationJoinExecBufPool        sync.Pool
-	relationJoinExecBufWrapperPool sync.Pool
-	relationJoinScratchPool        sync.Pool
-	relationJoinScratchWrapperPool sync.Pool
+	relationJoinExecBufPool = newRelationBufferPool((*relationJoinExecBufs).resetForPool)
+	relationJoinScratchPool = newRelationBufferPool((*relationJoinScratch).resetForPool)
+	// The wrapper pools receive only zero values after the arrays are detached.
+	relationJoinExecBufWrapperPool = memlife.NewPool[relationJoinExecBufs](nil, nil)
+	relationJoinScratchWrapperPool = memlife.NewPool[relationJoinScratch](nil, nil)
 )
 
 // relationJoinExecBufs holds reusable high-water slice storage detached from a
@@ -130,8 +132,8 @@ func (dst *Exec) acquireJoinBuffers() {
 		cap(dst.Workspace.raws) != 0 || cap(dst.Workspace.numRaws) != 0 {
 		return
 	}
-	b, ok := relationJoinExecBufPool.Get().(*relationJoinExecBufs)
-	if !ok || b == nil {
+	b := relationJoinExecBufPool.Get()
+	if b == nil {
 		return
 	}
 	dst.Result.Columns = b.columns
@@ -142,28 +144,25 @@ func (dst *Exec) acquireJoinBuffers() {
 	relationJoinExecBufWrapperPool.Put(b)
 }
 
-func (e *Exec) joinBuffersWithinPoolCap() bool {
-	var total int64
-	for i := range e.Result.Columns {
-		total += int64(cap(e.Result.Columns[i].Cells)) * int64(unsafe.Sizeof(Cell{}))
-		if total > relationJoinExecPoolMaxBytes {
-			return false
-		}
+func (b *relationJoinExecBufs) resetForPool() bool {
+	total := readReuseAdd(readReuseStatementSliceBytes(b.columns), readReuseStatementSliceBytes(b.numRaws))
+	total = readReuseAdd(total, readReuseColumnBytes(b.values))
+	total = readReuseAdd(total, readReuseColumnBytes(b.raws))
+	cols := b.columns[:cap(b.columns)]
+	for i := range cols {
+		total = readReuseAdd(total, readReuseStatementSliceBytes(cols[i].Cells))
 	}
-	for i := range e.Workspace.ctx.values {
-		total += int64(cap(e.Workspace.ctx.values[i])) * scalarStructBytes
-		if total > relationJoinExecPoolMaxBytes {
-			return false
-		}
+	if total <= 0 || total > relationJoinExecPoolMaxBytes {
+		return false
 	}
-	for i := range e.Workspace.raws {
-		total += int64(cap(e.Workspace.raws[i])) * int64(unsafe.Sizeof(vibejson.RawValue{}))
-		if total > relationJoinExecPoolMaxBytes {
-			return false
-		}
+	for i := range cols {
+		cols[i] = ResultColumn{Cells: scrubReadReuseSlice(cols[i].Cells)}
 	}
-	total += int64(cap(e.Workspace.numRaws)) * int64(unsafe.Sizeof(vibejson.RawValue{}))
-	return total <= relationJoinExecPoolMaxBytes
+	b.columns = cols[:0]
+	b.values = scrubReadReuseColumns(b.values)
+	b.raws = scrubReadReuseColumns(b.raws)
+	b.numRaws = scrubReadReuseSlice(b.numRaws)
+	return true
 }
 
 func (src *Exec) releaseJoinBuffers() {
@@ -171,42 +170,24 @@ func (src *Exec) releaseJoinBuffers() {
 		return
 	}
 	src.clearBorrowedViews()
-	var b relationJoinExecBufs
-	if src.joinBuffersWithinPoolCap() {
-		cols := src.Result.Columns
-		for i := range cols {
-			cells := cols[i].Cells
-			if len(cells) != 0 {
-				clear(cells)
-			}
-			cols[i] = ResultColumn{Cells: cells[:0]}
-		}
-		b.columns = cols[:0]
-		b.values = src.Workspace.ctx.values
-		b.raws = src.Workspace.raws
-		b.numRaws = src.Workspace.numRaws
-		src.Result.Columns = nil
-		src.Workspace.ctx.values = nil
-		src.Workspace.raws = nil
-		src.Workspace.numRaws = nil
+	var b *relationJoinExecBufs
+	if cap(src.Result.Columns) != 0 || cap(src.Workspace.ctx.values) != 0 ||
+		cap(src.Workspace.raws) != 0 || cap(src.Workspace.numRaws) != 0 {
+		b = relationJoinExecBufWrapperPool.Get()
+		b.columns, src.Result.Columns = src.Result.Columns, nil
+		b.values, src.Workspace.ctx.values = src.Workspace.ctx.values, nil
+		b.raws, src.Workspace.raws = src.Workspace.raws, nil
+		b.numRaws, src.Workspace.numRaws = src.Workspace.numRaws, nil
 	}
 	src.Release()
-	if cap(b.columns) == 0 && cap(b.values) == 0 && cap(b.raws) == 0 && cap(b.numRaws) == 0 {
-		return
-	}
-	w, _ := relationJoinExecBufWrapperPool.Get().(*relationJoinExecBufs)
-	if w == nil {
-		w = new(relationJoinExecBufs)
-	}
-	*w = b
-	relationJoinExecBufPool.Put(w)
+	relationJoinExecBufPool.Put(b)
 }
 
 func (j *statementRelationJoin) acquireScratch() {
 	if cap(j.buckets) != 0 || cap(j.next) != 0 || cap(j.pairLeft) != 0 || cap(j.pairRight) != 0 {
 		return
 	}
-	sc, _ := relationJoinScratchPool.Get().(*relationJoinScratch)
+	sc := relationJoinScratchPool.Get()
 	if sc == nil {
 		return
 	}
@@ -226,38 +207,44 @@ func (j *statementRelationJoin) acquireScratch() {
 	relationJoinScratchWrapperPool.Put(sc)
 }
 
+func (sc *relationJoinScratch) resetForPool() bool {
+	total := int64(cap(sc.buckets))*int32Bytes +
+		int64(cap(sc.next))*int32Bytes +
+		int64(cap(sc.hashes))*uint64Bytes +
+		int64(cap(sc.buildI64))*int64Bytes +
+		int64(cap(sc.swissCtrl)) +
+		int64(cap(sc.swissSlots))*int32Bytes +
+		int64(cap(sc.pairLeft))*int32Bytes +
+		int64(cap(sc.pairRight))*int32Bytes +
+		int64(cap(sc.probeText)) +
+		int64(cap(sc.leftText)) +
+		int64(cap(sc.rightText)) +
+		int64(cap(sc.literalText))
+	if total > relationJoinScratchPoolMaxBytes {
+		return false
+	}
+	sc.swissCtrl = memlife.ReuseBytes(sc.swissCtrl, relationJoinScratchPoolMaxBytes)
+	sc.probeText = memlife.ReuseBytes(sc.probeText, relationJoinScratchPoolMaxBytes)
+	sc.leftText = memlife.ReuseBytes(sc.leftText, relationJoinScratchPoolMaxBytes)
+	sc.rightText = memlife.ReuseBytes(sc.rightText, relationJoinScratchPoolMaxBytes)
+	sc.literalText = memlife.ReuseBytes(sc.literalText, relationJoinScratchPoolMaxBytes)
+	return true
+}
+
 func (j *statementRelationJoin) releaseScratch() {
-	total := int64(cap(j.buckets))*int32Bytes +
-		int64(cap(j.next))*int32Bytes +
-		int64(cap(j.hashes))*uint64Bytes +
-		int64(cap(j.buildI64))*int64Bytes +
-		int64(cap(j.swissCtrl)) +
-		int64(cap(j.swissSlots))*int32Bytes +
-		int64(cap(j.pairLeft))*int32Bytes +
-		int64(cap(j.pairRight))*int32Bytes +
-		int64(cap(j.probeText)) +
-		int64(cap(j.leftText)) +
-		int64(cap(j.rightText)) +
-		int64(cap(j.literalText))
-	if total == 0 || total > relationJoinScratchPoolMaxBytes {
-		return
-	}
-	sc, _ := relationJoinScratchWrapperPool.Get().(*relationJoinScratch)
-	if sc == nil {
-		sc = new(relationJoinScratch)
-	}
-	sc.buckets = j.buckets[:0]
-	sc.next = j.next[:0]
-	sc.hashes = j.hashes[:0]
-	sc.buildI64 = j.buildI64[:0]
-	sc.swissCtrl = j.swissCtrl[:0]
-	sc.swissSlots = j.swissSlots[:0]
-	sc.pairLeft = j.pairLeft[:0]
-	sc.pairRight = j.pairRight[:0]
-	sc.probeText = j.probeText[:0]
-	sc.leftText = j.leftText[:0]
-	sc.rightText = j.rightText[:0]
-	sc.literalText = j.literalText[:0]
+	sc := relationJoinScratchWrapperPool.Get()
+	sc.buckets, j.buckets = j.buckets[:0], nil
+	sc.next, j.next = j.next[:0], nil
+	sc.hashes, j.hashes = j.hashes[:0], nil
+	sc.buildI64, j.buildI64 = j.buildI64[:0], nil
+	sc.swissCtrl, j.swissCtrl = j.swissCtrl[:0], nil
+	sc.swissSlots, j.swissSlots = j.swissSlots[:0], nil
+	sc.pairLeft, j.pairLeft = j.pairLeft[:0], nil
+	sc.pairRight, j.pairRight = j.pairRight[:0], nil
+	sc.probeText, j.probeText = j.probeText[:0], nil
+	sc.leftText, j.leftText = j.leftText[:0], nil
+	sc.rightText, j.rightText = j.rightText[:0], nil
+	sc.literalText, j.literalText = j.literalText[:0], nil
 	relationJoinScratchPool.Put(sc)
 }
 

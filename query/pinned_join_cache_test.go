@@ -272,7 +272,7 @@ func TestPinnedDimTableParityAndExactNumbers(t *testing.T) {
 	for i := range absent {
 		h := hashExactJoinInt64(tbl.seed, int64(5_000_000+i))
 		blk := &tbl.bloom.blocks[uint32(h>>32)&tbl.bloom.mask]
-		if joinBloomTestBlock(blk, uint32(h)) {
+		if blk.test(uint32(h)) {
 			fp++
 		}
 	}

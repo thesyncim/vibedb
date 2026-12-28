@@ -442,7 +442,3 @@ func compareWindowExtreme(order ExtremeOrder, a, b scalar) int {
 	}
 	return compareScalar(a, b)
 }
-
-// windowScales counts the display scales of the values in a window frame,
-// sorted by scale, so the frame's largest scale is known after a value
-// leaves it, as PostgreSQL's numeric inverse transition tracks maxScale.

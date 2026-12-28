@@ -18,22 +18,22 @@ import (
 )
 
 const (
-	vsp1Magic0 = 'V'
-	vsp1Magic1 = 'S'
-	vsp1Magic2 = 'P'
-	vsp1Magic3 = '1'
-	vsp1Ver    = 1
-	vsp1HdrLen = 32
-	vsp1HdrCRC = 20 // Castagnoli CRC32C over bytes 0..19
-	vsp1CRCLen = 4
+	vqs1Magic0 = 'V'
+	vqs1Magic1 = 'Q'
+	vqs1Magic2 = 'S'
+	vqs1Magic3 = '1'
+	vqs1Ver    = 1
+	vqs1HdrLen = 32
+	vqs1HdrCRC = 20 // Castagnoli CRC32C over bytes 0..19
+	vqs1CRCLen = 4
 
-	vsp1CodecRaw uint8 = 0
-	vsp1CodecLZ4 uint8 = 1
+	vqs1CodecRaw uint8 = 0
+	vqs1CodecLZ4 uint8 = 1
 
-	vsp1KindKV64     uint8 = 1
-	vsp1KindAgg64    uint8 = 2
-	vsp1KindSortI64  uint8 = 3
-	vsp1KindSortGStr uint8 = 4
+	vqs1KindKV64     uint8 = 1
+	vqs1KindAgg64    uint8 = 2
+	vqs1KindSortI64  uint8 = 3
+	vqs1KindSortGStr uint8 = 4
 
 	// Cap single spill block size so corrupt headers can never trigger OOM
 	// (safe on both 64-bit and 32-bit linux/386).
@@ -48,11 +48,11 @@ var (
 
 	// ErrOOCBudgetExceeded is returned when a hard memory reservation is denied.
 	ErrOOCBudgetExceeded = errors.New("query: out-of-core memory budget exceeded")
-	// ErrOOCSpillCorrupt is returned when a VSP1 spill block fails magic, version,
+	// ErrOOCSpillCorrupt is returned when a VQS1 spill block fails magic, version,
 	// header CRC32C, body CRC32C, bounds, or LZ4 validation.
-	ErrOOCSpillCorrupt = errors.New("query: corrupt VSP1 spill block")
-	// ErrOOCSpillTruncated is returned when a VSP1 spill block ends prematurely.
-	ErrOOCSpillTruncated = errors.New("query: truncated VSP1 spill block")
+	ErrOOCSpillCorrupt = errors.New("query: corrupt VQS1 spill block")
+	// ErrOOCSpillTruncated is returned when a VQS1 spill block ends prematurely.
+	ErrOOCSpillTruncated = errors.New("query: truncated VQS1 spill block")
 	// ErrOOCClosed is returned on operations against a closed OOCSpillStore.
 	ErrOOCClosed = errors.New("query: out-of-core spill store closed")
 )
@@ -154,7 +154,7 @@ func (s OOCSpillStats) CompressionRatio() float64 {
 	return float64(s.RawBytes) / float64(s.StoredBytes)
 }
 
-// OOCSpillStore manages LZ4-compressed, Castagnoli CRC32C-authenticated VSP1
+// OOCSpillStore manages LZ4-compressed, Castagnoli CRC32C-authenticated VQS1
 // spill files with guaranteed zero temp-file leaks on Close or error.
 type OOCSpillStore struct {
 	rawBytes      atomic.Uint64
@@ -215,7 +215,7 @@ func (s *OOCSpillStore) Stats() OOCSpillStats {
 	}
 }
 
-// OOCSpillFile is one sequential VSP1 spill file tracked by OOCSpillStore.
+// OOCSpillFile is one sequential VQS1 spill file tracked by OOCSpillStore.
 type OOCSpillFile struct {
 	store  *OOCSpillStore
 	path   string
@@ -228,18 +228,18 @@ type OOCSpillFile struct {
 	removed bool
 	comp    *lz4.Compressor
 	compBuf []byte
-	hdrBuf  [vsp1HdrLen]byte
-	crcBuf  [vsp1CRCLen]byte
+	hdrBuf  [vqs1HdrLen]byte
+	crcBuf  [vqs1CRCLen]byte
 }
 
-// CreateFile creates and tracks a new unique VSP1 spill file.
+// CreateFile creates and tracks a new unique VQS1 spill file.
 func (s *OOCSpillStore) CreateFile() (*OOCSpillFile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, ErrOOCClosed
 	}
-	f, err := os.CreateTemp(s.dir, "ooc-spill-*.vsp1")
+	f, err := os.CreateTemp(s.dir, "ooc-spill-*.vqs1")
 	if err != nil {
 		return nil, err
 	}
@@ -259,7 +259,7 @@ func (f *OOCSpillFile) Path() string { return f.path }
 // Rows returns the total number of rows written to f.
 func (f *OOCSpillFile) Rows() uint64 { return f.rows }
 
-// Blocks returns the number of VSP1 blocks written to f.
+// Blocks returns the number of VQS1 blocks written to f.
 func (f *OOCSpillFile) Blocks() uint64 { return f.blocks }
 
 // SizeBytes returns the serialized byte size written to f.
@@ -270,7 +270,7 @@ type oocSpillWriteScratch struct {
 	compBuf []byte
 }
 
-// WriteBlock encodes raw as a VSP1 block (LZ4 if smaller, else raw) protected
+// WriteBlock encodes raw as a VQS1 block (LZ4 if smaller, else raw) protected
 // by header and body Castagnoli CRC32C checksums, and appends it to f.
 func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
 	if uint64(len(raw)) > oocMaxSpillBlockBytes {
@@ -282,7 +282,7 @@ func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
 		return ErrOOCClosed
 	}
 
-	codec := vsp1CodecRaw
+	codec := vqs1CodecRaw
 	payload := raw
 	if len(raw) >= 64 {
 		bound := lz4.CompressBlockBound(len(raw))
@@ -296,7 +296,7 @@ func (f *OOCSpillFile) WriteBlock(kind uint8, rows uint32, raw []byte) error {
 		}
 		n, err := f.comp.CompressBlock(raw, f.compBuf)
 		if err == nil && n > 0 && n < len(raw) {
-			codec = vsp1CodecLZ4
+			codec = vqs1CodecLZ4
 			payload = f.compBuf[:n]
 		}
 	}
@@ -316,7 +316,7 @@ func (f *OOCSpillFile) writeBlockScratch(kind uint8, rows uint32, raw []byte, ws
 		return ErrOOCClosed
 	}
 
-	codec := vsp1CodecRaw
+	codec := vqs1CodecRaw
 	payload := raw
 	if len(raw) >= 64 {
 		bound := lz4.CompressBlockBound(len(raw))
@@ -327,7 +327,7 @@ func (f *OOCSpillFile) writeBlockScratch(kind uint8, rows uint32, raw []byte, ws
 		}
 		n, err := ws.comp.CompressBlock(raw, ws.compBuf)
 		if err == nil && n > 0 && n < len(raw) {
-			codec = vsp1CodecLZ4
+			codec = vqs1CodecLZ4
 			payload = ws.compBuf[:n]
 		}
 	}
@@ -337,15 +337,15 @@ func (f *OOCSpillFile) writeBlockScratch(kind uint8, rows uint32, raw []byte, ws
 func (f *OOCSpillFile) writeBlockPayloadLocked(kind, codec uint8, rows, rawLen uint32, payload []byte) error {
 	hdr := &f.hdrBuf
 	clear(hdr[:])
-	hdr[0], hdr[1], hdr[2], hdr[3] = vsp1Magic0, vsp1Magic1, vsp1Magic2, vsp1Magic3
-	hdr[4] = vsp1Ver
+	hdr[0], hdr[1], hdr[2], hdr[3] = vqs1Magic0, vqs1Magic1, vqs1Magic2, vqs1Magic3
+	hdr[4] = vqs1Ver
 	hdr[5] = kind
 	hdr[6] = codec
 	hdr[7] = 0
 	binary.LittleEndian.PutUint32(hdr[8:12], rows)
 	binary.LittleEndian.PutUint32(hdr[12:16], rawLen)
 	binary.LittleEndian.PutUint32(hdr[16:20], uint32(len(payload)))
-	hdrCRC := crc32.Checksum(hdr[:vsp1HdrCRC], oocCRCTable)
+	hdrCRC := crc32.Checksum(hdr[:vqs1HdrCRC], oocCRCTable)
 	binary.LittleEndian.PutUint32(hdr[20:24], hdrCRC)
 
 	bodyCRC := crc32.Update(0, oocCRCTable, hdr[:])
@@ -362,7 +362,7 @@ func (f *OOCSpillFile) writeBlockPayloadLocked(kind, codec uint8, rows, rawLen u
 		return err
 	}
 
-	written := int64(vsp1HdrLen) + int64(len(payload)) + int64(vsp1CRCLen)
+	written := int64(vqs1HdrLen) + int64(len(payload)) + int64(vqs1CRCLen)
 	f.rows += uint64(rows)
 	f.blocks++
 	f.bytes += written
@@ -372,7 +372,7 @@ func (f *OOCSpillFile) writeBlockPayloadLocked(kind, codec uint8, rows, rawLen u
 	return nil
 }
 
-// OpenReader rewinds f and returns a sequential fail-closed VSP1 block reader.
+// OpenReader rewinds f and returns a sequential fail-closed VQS1 block reader.
 func (f *OOCSpillFile) OpenReader() (*oocBlockReader, error) {
 	var rd oocBlockReader
 	if err := f.resetReader(&rd); err != nil {
@@ -468,13 +468,13 @@ func (s *OOCSpillStore) Close() error {
 type oocBlockReader struct {
 	file   *os.File
 	store  *OOCSpillStore
-	hdrBuf [vsp1HdrLen]byte
-	crcBuf [vsp1CRCLen]byte
+	hdrBuf [vqs1HdrLen]byte
+	crcBuf [vqs1CRCLen]byte
 	rawBuf []byte
 	decBuf []byte
 }
 
-// ReadNext reads and strictly validates the next VSP1 block into a slice
+// ReadNext reads and strictly validates the next VQS1 block into a slice
 // aliasing the reader's reusable buffers. Returns io.EOF at clean end-of-file.
 func (r *oocBlockReader) ReadNext(expectedKind uint8) (rows uint32, data []byte, err error) {
 	_, err = io.ReadFull(r.file, r.hdrBuf[:])
@@ -488,19 +488,19 @@ func (r *oocBlockReader) ReadNext(expectedKind uint8) (rows uint32, data []byte,
 		return 0, nil, err
 	}
 	hdr := r.hdrBuf[:]
-	if hdr[0] != vsp1Magic0 || hdr[1] != vsp1Magic1 || hdr[2] != vsp1Magic2 || hdr[3] != vsp1Magic3 {
+	if hdr[0] != vqs1Magic0 || hdr[1] != vqs1Magic1 || hdr[2] != vqs1Magic2 || hdr[3] != vqs1Magic3 {
 		return 0, nil, ErrOOCSpillCorrupt
 	}
-	if hdr[4] != vsp1Ver || hdr[7] != 0 {
+	if hdr[4] != vqs1Ver || hdr[7] != 0 {
 		return 0, nil, ErrOOCSpillCorrupt
 	}
 	kind := hdr[5]
 	codec := hdr[6]
-	if (expectedKind != 0 && kind != expectedKind) || (codec != vsp1CodecRaw && codec != vsp1CodecLZ4) {
+	if (expectedKind != 0 && kind != expectedKind) || (codec != vqs1CodecRaw && codec != vqs1CodecLZ4) {
 		return 0, nil, ErrOOCSpillCorrupt
 	}
 	wantHdrCRC := binary.LittleEndian.Uint32(hdr[20:24])
-	if crc32.Checksum(hdr[:vsp1HdrCRC], oocCRCTable) != wantHdrCRC {
+	if crc32.Checksum(hdr[:vqs1HdrCRC], oocCRCTable) != wantHdrCRC {
 		return 0, nil, ErrOOCSpillCorrupt
 	}
 	if binary.LittleEndian.Uint64(hdr[24:32]) != 0 {
@@ -544,7 +544,7 @@ func (r *oocBlockReader) ReadNext(expectedKind uint8) (rows uint32, data []byte,
 	}
 	r.store.blocksRead.Add(1)
 
-	if codec == vsp1CodecRaw {
+	if codec == vqs1CodecRaw {
 		if storedLen != rawLen {
 			return 0, nil, ErrOOCSpillCorrupt
 		}
@@ -681,7 +681,7 @@ func oocChooseFanout(budgetLimit int64) (fanout int, partRows int) {
 	return fanout, partRows
 }
 
-// OOCRemainingTempFiles reports the number of remaining ooc-spill-*.vsp1 files in dir.
+// OOCRemainingTempFiles reports the number of remaining ooc-spill-*.vqs1 files in dir.
 func OOCRemainingTempFiles(dir string) (int, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -690,7 +690,7 @@ func OOCRemainingTempFiles(dir string) (int, error) {
 	count := 0
 	for _, e := range entries {
 		name := e.Name()
-		if filepath.Ext(name) == ".vsp1" && bytes.HasPrefix([]byte(name), []byte("ooc-spill-")) {
+		if filepath.Ext(name) == ".vqs1" && bytes.HasPrefix([]byte(name), []byte("ooc-spill-")) {
 			count++
 		}
 	}

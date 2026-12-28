@@ -48,7 +48,7 @@ func (f *futureWindow) peek(o *OrderedPages) ([]scalar, error) {
 		return o.rows[f.at].values, nil
 	}
 	if f.reader == nil {
-		c, err := openRowCursor(o.p, o.sortedRun)
+		c, err := o.p.openRowCursor(o.sortedRun)
 		if err != nil {
 			return nil, err
 		}

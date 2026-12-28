@@ -83,7 +83,7 @@ func TestSetKernelNullAndMissingShareHashAndEqualityClass(t *testing.T) {
 		t.Fatalf("explicit null hash %x differs from missing hash %x",
 			nullHash, missingHash)
 	}
-	equal, err := setRowsEqual(&explicitNull, 0, &missing, 0, 1, nil)
+	equal, err := explicitNull.setRowsEqual(0, &missing, 0, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

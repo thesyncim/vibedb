@@ -24,7 +24,7 @@ func (e *windowExecutor) sortRows(
 	// for its initial ordered run before entering the merge sort.
 	ordered := true
 	for row := 1; row < rows; row++ {
-		comparison, err := compareWindowRows(input, plan, row-1, row, cancel)
+		comparison, err := input.compareWindowRows(plan, row-1, row, cancel)
 		if err != nil {
 			return err
 		}
@@ -49,8 +49,8 @@ func (e *windowExecutor) sortRows(
 				}
 				takeLeft := j == right
 				if !takeLeft && i < middle {
-					comparison, err := compareWindowRows(
-						input, plan, src[i], src[j], cancel,
+					comparison, err := input.compareWindowRows(
+						plan, src[i], src[j], cancel,
 					)
 					if err != nil {
 						return err
@@ -89,9 +89,9 @@ func (e *windowExecutor) sortRows(
 	return cancel.err()
 }
 
-func compareWindowRows(
-	input *relationSpool,
+func (input *relationSpool) compareWindowRows(
 	plan *windowPlan,
+
 	left, right int,
 	cancel *CancelFlag,
 ) (int, error) {
@@ -101,8 +101,8 @@ func compareWindowRows(
 		}
 		col := input.columns[column].cells
 		owner := input.colOwner(column)
-		if comparison := compareSpoolCells(
-			owner, col[left], owner, col[right],
+		if comparison := owner.compareCells(
+			col[left], owner, col[right],
 		); comparison != 0 {
 			return comparison, nil
 		}
@@ -113,8 +113,8 @@ func compareWindowRows(
 		}
 		col := input.columns[key.column].cells
 		owner := input.colOwner(key.column)
-		if comparison := compareWindowOrderCells(
-			owner, col[left], col[right], key,
+		if comparison := owner.compareWindowOrderCells(
+			col[left], col[right], key,
 		); comparison != 0 {
 			return comparison, nil
 		}
@@ -122,7 +122,7 @@ func compareWindowRows(
 	return 0, cancel.err()
 }
 
-func compareWindowOrderCells(owner *relationSpool, left, right spoolCell, key windowOrderKey) int {
+func (owner *relationSpool) compareWindowOrderCells(left, right spoolCell, key windowOrderKey) int {
 	if (left.flags|right.flags)&spoolFlagExternal != 0 {
 		return compareWindowOrderValues(owner.scalarOf(left), owner.scalarOf(right), key)
 	}
@@ -136,7 +136,7 @@ func compareWindowOrderCells(owner *relationSpool, left, right spoolCell, key wi
 		}
 		return 1
 	}
-	comparison := compareSpoolCells(owner, left, owner, right)
+	comparison := owner.compareCells(left, owner, right)
 	if key.descending {
 		return -comparison
 	}
@@ -161,9 +161,9 @@ func compareWindowOrderValues(left, right scalar, key windowOrderKey) int {
 	return comparison
 }
 
-func windowPartitionEqual(
-	input *relationSpool,
+func (input *relationSpool) windowPartitionEqual(
 	columns []int,
+
 	left, right int,
 	cancel *CancelFlag,
 ) (bool, error) {
@@ -173,16 +173,16 @@ func windowPartitionEqual(
 		}
 		col := input.columns[column].cells
 		owner := input.colOwner(column)
-		if compareSpoolCells(owner, col[left], owner, col[right]) != 0 {
+		if owner.compareCells(col[left], owner, col[right]) != 0 {
 			return false, nil
 		}
 	}
 	return true, cancel.err()
 }
 
-func windowPeers(
-	input *relationSpool,
+func (input *relationSpool) windowPeers(
 	keys []windowOrderKey,
+
 	left, right int,
 	cancel *CancelFlag,
 ) (bool, error) {
@@ -192,7 +192,7 @@ func windowPeers(
 		}
 		col := input.columns[key.column].cells
 		owner := input.colOwner(key.column)
-		if compareWindowOrderCells(owner, col[left], col[right], key) != 0 {
+		if owner.compareWindowOrderCells(col[left], col[right], key) != 0 {
 			return false, nil
 		}
 	}

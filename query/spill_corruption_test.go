@@ -14,8 +14,8 @@ func TestCorruptSpillRowsFailClosed(t *testing.T) {
 		if err := os.WriteFile(path, []byte("not a spill stream"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := openRowCursor(
-			&plan{}, spillRun{path: path},
+		if _, err := (&plan{}).openRowCursor(
+			spillRun{path: path},
 		); !errors.Is(err, ErrSpillCorrupt) {
 			t.Fatalf("decoder error = %v, want ErrSpillCorrupt", err)
 		}
@@ -30,8 +30,8 @@ func TestCorruptSpillRowsFailClosed(t *testing.T) {
 		if err := os.WriteFile(path, raw, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := openRowCursor(
-			&plan{}, spillRun{path: path},
+		if _, err := (&plan{}).openRowCursor(
+			spillRun{path: path},
 		); !errors.Is(err, ErrSpillCorrupt) {
 			t.Fatalf("truncated frame error = %v, want ErrSpillCorrupt", err)
 		}
@@ -40,7 +40,7 @@ func TestCorruptSpillRowsFailClosed(t *testing.T) {
 	t.Run("shape", func(t *testing.T) {
 		run := writeTestSpillRow(t, fileRow{})
 		p := &plan{columns: make([]planColumn, 1)}
-		if _, err := openRowCursor(p, run); !errors.Is(err, ErrSpillCorrupt) {
+		if _, err := p.openRowCursor(run); !errors.Is(err, ErrSpillCorrupt) {
 			t.Fatalf("shape error = %v, want ErrSpillCorrupt", err)
 		}
 	})
@@ -50,7 +50,7 @@ func TestCorruptSpillRowsFailClosed(t *testing.T) {
 			values: []scalar{{kind: kindNumber, num: []byte("01")}},
 		})
 		p := &plan{columns: make([]planColumn, 1)}
-		if _, err := openRowCursor(p, run); !errors.Is(err, ErrSpillCorrupt) {
+		if _, err := p.openRowCursor(run); !errors.Is(err, ErrSpillCorrupt) {
 			t.Fatalf("number error = %v, want ErrSpillCorrupt", err)
 		}
 	})

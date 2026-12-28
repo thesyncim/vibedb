@@ -141,7 +141,7 @@ func (p *oocAggPartBuf) flush(store *OOCSpillStore, raw *[]byte, ws *oocSpillWri
 		p.file = f
 	}
 	*raw = oocEncodeAggColumnar((*raw)[:0], p.rows)
-	if err := p.file.writeBlockScratch(vsp1KindAgg64, uint32(len(p.rows)), *raw, ws); err != nil {
+	if err := p.file.writeBlockScratch(vqs1KindAgg64, uint32(len(p.rows)), *raw, ws); err != nil {
 		return err
 	}
 	p.rows = p.rows[:0]
@@ -405,7 +405,7 @@ func (store *OOCSpillStore) groupByPartition(
 		return err
 	}
 	for {
-		cnt, data, rerr := gsc.rd.ReadNext(vsp1KindAgg64)
+		cnt, data, rerr := gsc.rd.ReadNext(vqs1KindAgg64)
 		if errors.Is(rerr, io.EOF) {
 			break
 		}

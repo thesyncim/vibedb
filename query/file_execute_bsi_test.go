@@ -286,7 +286,7 @@ func TestFileBSIQueryZeroAllocs(t *testing.T) {
 		},
 	}
 	// Pin GOMAXPROCS(1) around both warm-up and AllocsPerRun so
-	// fileBSIScratchPool warms the same P that testing.AllocsPerRun measures.
+	// the bundle scratch pool warms the same P that testing.AllocsPerRun measures.
 	prev := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(prev)
 	for _, tc := range queries {
@@ -484,7 +484,7 @@ func TestFileBSIVCC1FDQueryParityAndZeroAllocs(t *testing.T) {
 	// an unattached scan triggers PromoteAndRefreshAutoSidecar's debounced
 	// background worker whose allocations would pollute process-wide
 	// testing.AllocsPerRun (MemStats.Mallocs). Pin GOMAXPROCS(1) around both
-	// the warm-up and AllocsPerRun so fileBSIScratchPool warms the same P that
+	// the warm-up and AllocsPerRun so the bundle scratch pool warms the same P that
 	// testing.AllocsPerRun measures (preventing a cold 850 KiB pool miss inside
 	// AllocsPerRun's warm-up from triggering an async GC mid-measurement).
 	var eBase, eVCC Exec

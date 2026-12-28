@@ -122,7 +122,7 @@ type portalDirectory [66]*portalCluster
 
 var portalDirectories scratchlease.Pool[portalDirectory]
 
-func putPortalBlock(b *portalBlock) {
+func (b *portalBlock) put() {
 	clear(b[:])
 	if b == &firstPortalWindow {
 		firstPortalWindowBusy.Store(false)
@@ -141,7 +141,7 @@ func getPortalCluster() *portalCluster {
 	}
 	return new(portalCluster)
 }
-func putPortalCluster(c *portalCluster) {
+func (c *portalCluster) put() {
 	clear(c[:])
 	for i := range firstPortalClusters {
 		if c == &firstPortalClusters[i] {
@@ -280,7 +280,7 @@ func (f *portalFile) startBlock() {
 
 func (f *portalFile) releaseBlocks() {
 	for _, c := range f.clusters {
-		putPortalCluster(c)
+		c.put()
 	}
 	clear(f.local[:])
 	if cap(f.clusters) == len(portalDirectory{}) {
@@ -294,7 +294,7 @@ func (f *portalFile) releaseBlocks() {
 func (f *portalFile) close() error {
 	f.releaseBlocks()
 	if f.first != nil {
-		putPortalBlock(f.first)
+		f.first.put()
 		f.window = nil
 		f.first = nil
 	}

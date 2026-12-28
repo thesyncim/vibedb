@@ -99,7 +99,7 @@ func (owner *Statement) installRecursiveDefinition(
 	params := owner.NumParams()
 	if !anchor.rangeFits(params) ||
 		!recursive.rangeFits(params) ||
-		recursiveStatementRangesOverlap(anchor, recursive) {
+		anchor.rangesOverlap(recursive) {
 		return nil, fmt.Errorf(
 			"query: recursive definition %q has invalid or overlapping term placeholder ranges inside %d owning parameters: %w",
 			descriptor.name, params, errStatementRecursiveDefinition,
@@ -147,8 +147,8 @@ func (term *RecursiveCTEStatementTerm) rangeFits(bound int) bool {
 	return term.statement.NumParams() <= bound-term.paramBase
 }
 
-func recursiveStatementRangesOverlap(
-	left, right *RecursiveCTEStatementTerm,
+func (left *RecursiveCTEStatementTerm) rangesOverlap(
+	right *RecursiveCTEStatementTerm,
 ) bool {
 	leftParams, rightParams := left.statement.NumParams(), right.statement.NumParams()
 	if leftParams == 0 || rightParams == 0 {

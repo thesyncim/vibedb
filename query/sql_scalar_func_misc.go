@@ -276,8 +276,14 @@ func (r *statementScalar) evalMiscFunc(
 		if err != nil {
 			return statementScalarValue{}, err
 		}
-		tblNorm := normalizePGIdentArg(tbl)
-		colNorm := normalizePGIdentArg(col)
+		tblNorm, err := normalizePGIdentArg(tbl, arena, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
+		colNorm, err := normalizePGIdentArg(col, arena, intermediate, intermediateCharge)
+		if err != nil {
+			return statementScalarValue{}, err
+		}
 		if tblNorm == "" || colNorm == "" {
 			return nullScalarValue(), nil
 		}
@@ -590,19 +596,36 @@ func requireOIDOrInt64Arg(name string, v statementScalarValue) (int64, error) {
 	return requireInt64Arg(name, v)
 }
 
-func normalizePGIdentArg(raw string) string {
+func normalizePGIdentArg(raw string, arena *[]byte, intermediate *intermediateBudget, charge *int64) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return ""
+		return "", nil
 	}
 	// Strip optional schema qualification (e.g. public.users or "public"."users").
 	if dot := strings.LastIndexByte(s, '.'); dot >= 0 {
 		s = strings.TrimSpace(s[dot+1:])
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		return strings.ReplaceAll(s[1:len(s)-1], `""`, `"`)
+		s = s[1 : len(s)-1]
+		if !strings.Contains(s, "\"\"") {
+			return s, nil
+		}
+		if err := intermediate.reserveScalarArena(charge, arena, int64(len(s)), "quoted identifier"); err != nil {
+			return "", err
+		}
+		start := len(*arena)
+		for {
+			before, after, found := strings.Cut(s, "\"\"")
+			*arena = append(*arena, before...)
+			if !found {
+				break
+			}
+			*arena = append(*arena, '"')
+			s = after
+		}
+		return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 	}
-	return strings.ToLower(s)
+	return appendLower(arena, s, intermediate, charge)
 }
 
 // formatPGTypeStatic returns the canonical PostgreSQL SQL type name when the
@@ -802,8 +825,3 @@ func formatPGType(oid, typmod int64) string {
 	var buf [64]byte
 	return string(appendFormatPGType(buf[:0], oid, typmod))
 }
-
-// sqlValueFuncNow returns the transaction start for CURRENT_TIME,
-// CURRENT_TIMESTAMP, LOCALTIME and LOCALTIMESTAMP, rounded to the optional
-// precision the way PostgreSQL's AdjustTimestampForTypmod rounds: half away
-// from zero, with precisions above 6 reduced to microseconds.

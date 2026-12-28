@@ -220,7 +220,11 @@ type plan struct {
 	// It sizes the Workspace's per-execution parsed-query binding.
 	matchCount int
 
-	grouped bool
+	hasAggregate      bool
+	singleRow         bool // aggregates without GROUP BY: one result row
+	hasLimit          bool
+	groupPostHasLimit bool
+	grouped           bool
 	// runtimeSQLPaths marks a SQL-only path-to-path comparison whose live
 	// domains are not known until rows are classified. It consumes existing
 	// alignment padding beside the plan booleans, so builder plans and the plan
@@ -229,12 +233,8 @@ type plan struct {
 	runtimeSQLPaths bool
 	groupCols       []int // value-column indices of GROUP BY paths
 
-	hasAggregate bool
-	singleRow    bool // aggregates without GROUP BY: one result row
-
-	order    []planOrder
-	limit    int
-	hasLimit bool
+	order []planOrder
+	limit int
 	// tinTopK carries an index-driven top-K row restriction for ORDER BY
 	// SCORE() ... LIMIT scalar statements, decided in bindScorePlan where
 	// the finished plan and the scalar program are both visible. The zero
@@ -247,11 +247,10 @@ type plan struct {
 	// SUM(x) DESC, k ASC LIMIT 20). Columnar grouped executors materialize only
 	// the ordered top-K slice and set Workspace.columnarGroupOrdered so the
 	// scalar stage skips full-result materialization and sorting.
-	groupPostOrder    []planGroupPostOrder
-	groupPostHeaders  []string
-	groupPostHasLimit bool
-	groupPostLimit    int
-	groupPostOffset   int
+	groupPostOrder   []planGroupPostOrder
+	groupPostHeaders []string
+	groupPostLimit   int
+	groupPostOffset  int
 }
 
 type planGroupPostOrder struct {

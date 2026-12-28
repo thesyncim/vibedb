@@ -59,7 +59,7 @@ func (r *statementSetSQL) explain(
 	if options.IndexCatalogKnown {
 		scope = "source-aware"
 	}
-	analyze := newExplainAnalyze(analysis)
+	analyze := analysis.explainAnalyze()
 	engine := ""
 	if analyze != nil {
 		engine = analyze.Engine

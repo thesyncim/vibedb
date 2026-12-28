@@ -138,7 +138,7 @@ func TestLane30IRadixSort11BitConstantAndFull64Parity(t *testing.T) {
 		t.Fatalf("handled=%v err=%v", handled, err)
 	}
 	for i := 1; i < n; i++ {
-		c, err := compareWindowRows(&spool, &plan, exec.order[i-1], exec.order[i], nil)
+		c, err := spool.compareWindowRows(&plan, exec.order[i-1], exec.order[i], nil)
 		if err != nil {
 			t.Fatal(err)
 		}

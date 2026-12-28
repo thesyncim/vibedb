@@ -11,7 +11,7 @@ import (
 // here rather than accepting an interface: boxing a Snapshot at this call
 // boundary would make execute.go's heap-snapshot callers pay an interface
 // conversion on every call, on top of what the generic dispatch inside
-// candidates_mask.go already costs. The instantiation `candidatesFor[store.Snapshot]`
+// candidates_mask.go already costs. The instantiation `candidatePlanner[store.Snapshot]`
 // is resolved once at compile time regardless of how this wrapper is spelled.
 func (p *plan) storeCandidateMasks(snapshot store.Snapshot, w *Workspace) ([]store.Mask, error) {
 	masks, _, err := p.storeCandidateMasksMode(snapshot, w, false)
@@ -29,6 +29,9 @@ func (p *plan) storeCandidateMasksModeWithStats(snapshot store.Snapshot, w *Work
 	// generic planner; see sourceCaps. The Snapshot travels by value: it is
 	// two words, and copying it into the concrete caps field allocates
 	// nothing, unlike boxing it into an interface.
-	return snapshotCandidateMasks(
-		p, snapshot, sourceCaps{live: snapshot, hasLive: true, stats: stats}, w, requireExact)
+	cp := candidatePlanner[store.Snapshot]{
+		snapshot: snapshot, plan: p, work: w,
+		caps: sourceCaps{live: snapshot, hasLive: true, stats: stats},
+	}
+	return cp.masks(requireExact)
 }

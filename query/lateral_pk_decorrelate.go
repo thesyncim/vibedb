@@ -3,7 +3,6 @@ package query
 import (
 	"math/bits"
 	"strconv"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -356,9 +355,9 @@ func lateralScalarHasFunc(e *sqlast.ScalarExpr) bool {
 	}
 	if e.Kind == sqlast.ScalarFunc {
 		// Conservatively decline any function call unless provably immutable.
-		switch strings.ToLower(e.Value.Text) {
-		case "abs", "lower", "upper", "coalesce":
-		default:
+		name := e.Value.Text
+		if !equalFoldASCII(name, "abs") && !equalFoldASCII(name, "lower") &&
+			!equalFoldASCII(name, "upper") && !equalFoldASCII(name, "coalesce") {
 			return true
 		}
 	}

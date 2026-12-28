@@ -247,6 +247,7 @@ func TestCompressedDictEquiJoinIntoMultiPartition(t *testing.T) {
 
 	// Build 4 fact partitions.
 	factSnaps := make([]*durable.Snapshot, 4)
+	var projectedIDs []int64
 	expectedTierCount := map[int64]int64{}
 	expectedTierSum := map[int64]float64{}
 	svcToTier := map[string]int64{"auth": 1, "billing": 1, "catalog": 2, "gateway": 3}
@@ -262,6 +263,9 @@ func TestCompressedDictEquiJoinIntoMultiPartition(t *testing.T) {
 				svc := string(wb.Cols[2].Bytes(r))
 				if tier, ok := svcToTier[svc]; ok {
 					expectedTierCount[tier]++
+					if tier >= 2 {
+						projectedIDs = append(projectedIDs, wb.Cols[0].I64[r])
+					}
 					expectedTierSum[tier] += wb.Cols[5].F64[r]
 				}
 			}
@@ -278,7 +282,8 @@ func TestCompressedDictEquiJoinIntoMultiPartition(t *testing.T) {
 	}
 
 	var exec Exec
-	cur, handled, err := CompressedDictEquiJoinInto(&exec, CompressedJoinSpec{
+	defer exec.Release()
+	spec := CompressedJoinSpec{
 		FactSnaps: factSnaps,
 		FactCol:   2,
 		FactPreds: []CompressedPredicate{
@@ -297,14 +302,14 @@ func TestCompressedDictEquiJoinIntoMultiPartition(t *testing.T) {
 		},
 		Order:   []CompressedJoinOrder{{OutCol: 0, Desc: false}},
 		Workers: 4,
-	})
-	if err != nil {
-		t.Fatalf("CompressedDictEquiJoinInto: %v", err)
 	}
-	if !handled {
-		t.Fatal("expected CompressedDictEquiJoinInto to handle dict join")
+	run := func() {
+		t.Helper()
+		if _, handled, err := CompressedDictEquiJoinInto(&exec, spec); err != nil || !handled {
+			t.Fatalf("join handled=%t err=%v", handled, err)
+		}
 	}
-	_ = cur
+	run()
 	if exec.ColumnarCompressedStats().BlocksSkippedMinMax != 1 {
 		t.Fatalf("expected 1 skipped fact block (p=0), got %+v", exec.ColumnarCompressedStats())
 	}
@@ -323,5 +328,41 @@ func TestCompressedDictEquiJoinIntoMultiPartition(t *testing.T) {
 		if math.Abs(avg-wantAvg) > 1e-9 {
 			t.Fatalf("tier %d avg = %v, want %v", tier, avg, wantAvg)
 		}
+	}
+
+	// Reuse the same workers for count-only, projection and empty builds.
+	spec.Grouped = false
+	spec.DimPreds = []CompressedPredicate{{Kind: PredInt64Range, Col: 1, LoI64: 2, HasLo: true}}
+	spec.Outputs = []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}}
+	run()
+	if got, ok := exec.Result.Columns[0].Cells[0].Int64(); !ok || got != int64(len(projectedIDs)) || exec.Stats.JoinPairs != uint64(len(projectedIDs)) {
+		t.Fatalf("count=%d pairs=%d want %d", got, exec.Stats.JoinPairs, len(projectedIDs))
+	}
+
+	// Repeated dimension partitions give each selected fact row two matches.
+	spec.DimSnaps = append(spec.DimSnaps, dimSnap)
+	spec.Outputs = []CompressedJoinOutput{
+		{Header: "id", Kind: JoinOutputGroupKey, Side: 0, Col: 0},
+		{Header: "tier", Kind: JoinOutputGroupKey, Side: 1, Col: 1},
+	}
+	spec.HasLimit, spec.Limit, spec.Offset = true, 9, 3
+	run()
+	if exec.Result.RowCount != spec.Limit || exec.Stats.JoinPairs != uint64(2*len(projectedIDs)) {
+		t.Fatalf("rows=%d pairs=%d want %d and %d", exec.Result.RowCount, exec.Stats.JoinPairs, spec.Limit, 2*len(projectedIDs))
+	}
+	for i, cell := range exec.Result.Columns[0].Cells {
+		if id, ok := cell.Int64(); !ok || id != projectedIDs[(spec.Offset+i)/2] {
+			t.Fatalf("row %d: unexpected fact id %d", i, id)
+		}
+		if tier, ok := exec.Result.Columns[1].Cells[i].Int64(); !ok || tier < 2 || tier > 3 {
+			t.Fatalf("row %d: unexpected tier %d", i, tier)
+		}
+	}
+	spec.DimPreds[0].LoI64 = 4
+	spec.Offset = 0
+	spec.Outputs = []CompressedJoinOutput{{Header: "cnt", Kind: JoinOutputCountStar}}
+	run()
+	if got, ok := exec.Result.Columns[0].Cells[0].Int64(); !ok || got != 0 || exec.Stats.JoinPairs != 0 {
+		t.Fatalf("empty dimension count=%d pairs=%d", got, exec.Stats.JoinPairs)
 	}
 }

@@ -149,7 +149,7 @@ func columnarCellAt(col *columnbatch.Column, row int, r *Result) Cell {
 
 // --- Columnar Ordered Comparison & Bounded Top-N Heap ---
 
-func compareColumnarKeyVal(a, b *columnarGroupKeyVal, arenaA, arenaB []byte, dir Direction) int {
+func (a *columnarGroupKeyVal) compare(b *columnarGroupKeyVal, arenaA, arenaB []byte, dir Direction) int {
 	if a.isNull || b.isNull {
 		return compareOrderedNulls(a.isNull, b.isNull, dir)
 	}
@@ -348,7 +348,7 @@ func (h *columnarTopNHeap) worse(slotA, slotB int) bool {
 	baseA := slotA * h.numOrder
 	baseB := slotB * h.numOrder
 	for i := 0; i < h.numOrder; i++ {
-		c := compareColumnarKeyVal(&h.orderVals[baseA+i], &h.orderVals[baseB+i], h.arena, h.arena, h.orderDirs[i])
+		c := h.orderVals[baseA+i].compare(&h.orderVals[baseB+i], h.arena, h.arena, h.orderDirs[i])
 		if c != 0 {
 			return c > 0
 		}
@@ -481,7 +481,7 @@ func (h *columnarTopNHeap) mergeFrom(src *columnarTopNHeap) {
 		wBase := worstSlot * h.numOrder
 		better := false
 		for i := 0; i < h.numOrder; i++ {
-			c := compareColumnarKeyVal(&src.orderVals[oSrc+i], &h.orderVals[wBase+i], src.arena, h.arena, h.orderDirs[i])
+			c := src.orderVals[oSrc+i].compare(&h.orderVals[wBase+i], src.arena, h.arena, h.orderDirs[i])
 			if c != 0 {
 				better = c < 0
 				break
@@ -750,7 +750,7 @@ func (p *plan) runFileColumnarTopN(
 		baseA := a * numOrder
 		baseB := b * numOrder
 		for i := 0; i < numOrder; i++ {
-			c := compareColumnarKeyVal(&sc.topN.orderVals[baseA+i], &sc.topN.orderVals[baseB+i], sc.topN.arena, sc.topN.arena, sc.topN.orderDirs[i])
+			c := sc.topN.orderVals[baseA+i].compare(&sc.topN.orderVals[baseB+i], sc.topN.arena, sc.topN.arena, sc.topN.orderDirs[i])
 			if c != 0 {
 				return c
 			}

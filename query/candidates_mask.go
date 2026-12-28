@@ -34,11 +34,6 @@ import (
 // slice through the generic call, instead of constructing one inside it,
 // keeps these calls at zero allocations.
 
-// snapshotCandidateMasks is the shared entry point: plan p's predicate
-// against snapshot's declared index catalog and return the resulting
-// stable-slot masks, or a nil, unbounded result when the catalog can't
-// answer it. requireExact selects between candidate masks (may still need a
-// document recheck) and exact masks (already collision-verified).
 // sourceCaps states optional [store.IndexSource] capabilities: a materializable
 // live-row universe for complementing NOT and ordered scalar ranges. Heap owns
 // the former; durable owns the latter. The planner must know which concrete
@@ -85,7 +80,20 @@ type sourceCaps struct {
 	stats        planner.TableStatistic
 }
 
-func snapshotCandidateMasks[S store.IndexSource](p *plan, snapshot S, caps sourceCaps, w *Workspace, requireExact bool) ([]store.Mask, bool, error) {
+// candidatePlanner keeps the concrete source type through recursive probes.
+// Sharing this call-local state avoids boxing a heap snapshot or passing the
+// catalog and capabilities separately down every branch.
+type candidatePlanner[S store.IndexSource] struct {
+	snapshot S
+	caps     sourceCaps
+	plan     *plan
+	work     *Workspace
+}
+
+// masks returns nil for an unbounded scan. requireExact excludes candidates
+// that still need a document recheck.
+func (cp *candidatePlanner[S]) masks(requireExact bool) ([]store.Mask, bool, error) {
+	p, w := cp.plan, cp.work
 	if p.where == nil {
 		return nil, false, nil
 	}
@@ -96,8 +104,8 @@ func snapshotCandidateMasks[S store.IndexSource](p *plan, snapshot S, caps sourc
 	if p.requiresSQLDomainScan() {
 		return nil, false, nil
 	}
-	w.storeIndexes = snapshot.AppendIndexes(w.storeIndexes[:0])
-	masks, bounded, exact, err := candidatesFor(p.where, snapshot, caps, p.valuePaths, w.storeIndexes, w, requireExact)
+	w.storeIndexes = cp.snapshot.AppendIndexes(w.storeIndexes[:0])
+	masks, bounded, exact, err := cp.candidatesFor(p.where, requireExact)
 	if err != nil {
 		return nil, false, err
 	}
@@ -112,7 +120,9 @@ func snapshotCandidateMasks[S store.IndexSource](p *plan, snapshot S, caps sourc
 
 // candidatesFor is the generic Cmp/Contains/And/Or/Not dispatch shared by
 // every store.IndexSource-satisfying backend.
-func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps sourceCaps, paths []compiledPath, indexes []store.IndexInfo, w *Workspace, requireExact bool) ([]store.Mask, bool, bool, error) {
+func (cp *candidatePlanner[S]) candidatesFor(p *compiledPredicate, requireExact bool) ([]store.Mask, bool, bool, error) {
+	w := cp.work
+	paths, indexes, caps := cp.plan.valuePaths, w.storeIndexes, cp.caps
 	switch p.kind {
 	case predCmp, predCmpBound:
 		needle, present, bindable := p.comparisonNeedle(w)
@@ -176,7 +186,7 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 		}
 		path := p.indexPath(paths)
 		if index, ok := singleColumnIndex(path, indexes); ok {
-			out, err := appendSingleIndexMasks(w.nextStoreMasks(), snapshot, index.Name, needle, w, requireExact)
+			out, err := appendSingleIndexMasks(w.nextStoreMasks(), cp.snapshot, index.Name, needle, w, requireExact)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -231,7 +241,7 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 		}
 		path := p.indexPath(paths)
 		if index, ok := singleColumnIndex(path, indexes); ok {
-			return probeMembershipSingle(snapshot, index.Name, needles, w, requireExact)
+			return probeMembershipSingle(cp.snapshot, index.Name, needles, w, requireExact)
 		}
 		if !requireExact && caps.prefixRanges != nil && len(needles) <= maxCompoundInProbes {
 			if index, ok := leadingCompoundIndex(path, indexes); ok {
@@ -255,7 +265,7 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 		if p.kind == predSQLAntiBound {
 			positive.kind = predSQLInBound
 		}
-		return complementCandidateMasks(&positive, snapshot, caps, paths, indexes, w)
+		return cp.complement(&positive)
 	case predExists, predIsNull:
 		// An exact index stores values, not the fact that a path is missing or
 		// explicitly null, so nothing in the catalog bounds these: they fall
@@ -265,11 +275,11 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 		if p.containPlan == nil {
 			return nil, false, false, nil
 		}
-		return candidatesFor(p.containPlan, snapshot, caps, paths, indexes, w, requireExact)
+		return cp.candidatesFor(p.containPlan, requireExact)
 	case predMatch:
 		return p.matchCandidateMasks(w)
 	case predAnd:
-		return andCandidatesFor(p, snapshot, caps, paths, indexes, w, requireExact)
+		return cp.intersect(p, requireExact)
 	case predOr:
 		for _, kid := range p.kids {
 			if !kid.canBoundWithRanges(
@@ -278,7 +288,7 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 				return nil, false, false, nil
 			}
 		}
-		return orCandidatesFor(p, snapshot, caps, paths, indexes, w, requireExact)
+		return cp.union(p, requireExact)
 	case predNot:
 		if len(p.kids) != 1 {
 			return nil, false, false, nil
@@ -297,28 +307,22 @@ func candidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps s
 		// Complementing a candidate superset is unsafe: a hash collision in the
 		// child could remove a real NOT match. Force exact leaf rechecks before
 		// subtracting from the live universe.
-		return complementCandidateMasks(p.kids[0], snapshot, caps, paths, indexes, w)
+		return cp.complement(p.kids[0])
 	default:
 		return nil, false, false, nil
 	}
 }
 
-func complementCandidateMasks[S store.IndexSource](
-	innerPred *compiledPredicate,
-	snapshot S,
-	caps sourceCaps,
-	paths []compiledPath,
-	indexes []store.IndexInfo,
-	w *Workspace,
-) ([]store.Mask, bool, bool, error) {
-	inner, bounded, exact, err := candidatesFor(innerPred, snapshot, caps, paths, indexes, w, true)
+func (cp *candidatePlanner[S]) complement(innerPred *compiledPredicate) ([]store.Mask, bool, bool, error) {
+	w := cp.work
+	inner, bounded, exact, err := cp.candidatesFor(innerPred, true)
 	if err != nil {
 		return nil, false, false, err
 	}
 	if !bounded || !exact {
 		return nil, false, false, nil
 	}
-	liveMasks := caps.live.AppendLiveMasks(w.nextStoreMasks())
+	liveMasks := cp.caps.live.AppendLiveMasks(w.nextStoreMasks())
 	w.keepStoreMasks(liveMasks)
 	out := andNotStoreMasks(w.nextStoreMasks(), liveMasks, inner)
 	w.keepStoreMasks(out)
@@ -330,7 +334,7 @@ type maskPingPong struct {
 	acc                           []store.Mask
 }
 
-func newMaskPingPong(w *Workspace) maskPingPong {
+func (w *Workspace) newMaskPingPong() maskPingPong {
 	return maskPingPong{
 		accSlot:   w.allocStoreMaskSlot(),
 		probeSlot: w.allocStoreMaskSlot(),
@@ -394,7 +398,7 @@ func probeMembershipSingle[S store.IndexSource](
 		w.keepStoreMasks(out)
 		return out, true, requireExact, nil
 	}
-	pp := newMaskPingPong(w)
+	pp := w.newMaskPingPong()
 	for i := range needles {
 		probe, err := appendSingleIndexMasks(w.storeMasks[pp.probeSlot][:0], snapshot, indexName, needles[i], w, requireExact)
 		if err != nil {
@@ -429,7 +433,7 @@ func probeMembershipPrefix(
 		w.keepStoreMasks(out)
 		return out, true, false, nil
 	}
-	pp := newMaskPingPong(w)
+	pp := w.newMaskPingPong()
 	for i := range needles {
 		w.needleScratch[0] = needles[i]
 		probe, bounded, err := prefixRanges.AppendIndexPrefixCandidateMasks(
@@ -493,14 +497,12 @@ func (w *Workspace) recordCoveredCompoundCols(plan compoundPlan, skipPos int) {
 	}
 }
 
-func evalCompoundPlan[S store.IndexSource](
+func (cp *candidatePlanner[S]) evalCompoundPlan(
 	plan compoundPlan,
 	values *[store.MaxIndexColumns]vibejson.Index,
-	snapshot S,
-	caps sourceCaps,
-	w *Workspace,
 	requireExact bool,
 ) ([]store.Mask, bool, bool, error) {
+	snapshot, caps, w := cp.snapshot, cp.caps, cp.work
 	var probeNeedles []vibejson.Index
 	if plan.prefixLen <= len(w.needleScratch) {
 		copy(w.needleScratch[:plan.prefixLen], values[:plan.prefixLen])
@@ -519,7 +521,7 @@ func evalCompoundPlan[S store.IndexSource](
 			return nil, false, false, nil
 		}
 		if len(needles) > 1 {
-			pp := newMaskPingPong(w)
+			pp := w.newMaskPingPong()
 			for i := range needles {
 				probeNeedles[plan.inPos] = needles[i]
 				probe, bounded, err := probeCompoundOnce(
@@ -557,25 +559,22 @@ func evalCompoundPlan[S store.IndexSource](
 	return compoundMasks, true, plan.fullExact && requireExact, nil
 }
 
-func evalCompoundFallbackLeaves[S store.IndexSource](
+func (cp *candidatePlanner[S]) fallbackLeaves(
 	root *compiledPredicate,
 	compound compoundPlan,
-	snapshot S,
-	caps sourceCaps,
-	paths []compiledPath,
-	indexes []store.IndexInfo,
-	w *Workspace,
 	requireExact bool,
 	acc []store.Mask,
 	have bool,
 	allExact bool,
 ) ([]store.Mask, bool, bool, error) {
+	w := cp.work
+	paths, indexes, caps := cp.plan.valuePaths, w.storeIndexes, cp.caps
 	for i := 0; i < compound.prefixLen; i++ {
 		leaf := compound.eqLeaves[i]
 		if leaf == nil {
 			continue
 		}
-		rows, bounded, exact, err := candidatesFor(leaf, snapshot, caps, paths, indexes, w, requireExact)
+		rows, bounded, exact, err := cp.candidatesFor(leaf, requireExact)
 		if err != nil {
 			return nil, false, false, err
 		}
@@ -617,7 +616,9 @@ func evalCompoundFallbackLeaves[S store.IndexSource](
 	return acc, have, allExact, nil
 }
 
-func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps sourceCaps, paths []compiledPath, indexes []store.IndexInfo, w *Workspace, requireExact bool) ([]store.Mask, bool, bool, error) {
+func (cp *candidatePlanner[S]) intersect(p *compiledPredicate, requireExact bool) ([]store.Mask, bool, bool, error) {
+	w := cp.work
+	paths, indexes, caps := cp.plan.valuePaths, w.storeIndexes, cp.caps
 	if p.hasEmptyConjunct(w) {
 		return nil, true, true, nil
 	}
@@ -672,9 +673,7 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 		var err error
 		switch task.kind {
 		case andTaskCompound:
-			rows, bounded, exact, err = evalCompoundPlan(
-				compound, &compoundValues, snapshot, caps, w, requireExact,
-			)
+			rows, bounded, exact, err = cp.evalCompoundPlan(compound, &compoundValues, requireExact)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -705,9 +704,7 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 			w.keepStoreMasks(out)
 			rows, exact = out, false
 		case andTaskLeaf:
-			rows, bounded, exact, err = candidatesFor(
-				task.pred, snapshot, caps, paths, indexes, w, requireExact,
-			)
+			rows, bounded, exact, err = cp.candidatesFor(task.pred, requireExact)
 			if err != nil {
 				return nil, false, false, err
 			}
@@ -746,8 +743,8 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 			allExact = false
 		} else {
 			var err error
-			acc, have, allExact, err = evalCompoundFallbackLeaves(
-				p, compound, snapshot, caps, paths, indexes, w, requireExact,
+			acc, have, allExact, err = cp.fallbackLeaves(
+				p, compound, requireExact,
 				acc, have, allExact,
 			)
 			if err != nil {
@@ -765,14 +762,15 @@ func andCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, cap
 	return acc, true, allExact, nil
 }
 
-func orCandidatesFor[S store.IndexSource](p *compiledPredicate, snapshot S, caps sourceCaps, paths []compiledPath, indexes []store.IndexInfo, w *Workspace, requireExact bool) ([]store.Mask, bool, bool, error) {
+func (cp *candidatePlanner[S]) union(p *compiledPredicate, requireExact bool) ([]store.Mask, bool, bool, error) {
+	w := cp.work
 	savedTop := w.storeTopLevelAnd
 	w.storeTopLevelAnd = false
 	defer func() { w.storeTopLevelAnd = savedTop }()
 	var acc []store.Mask
 	allExact := true
 	for i, kid := range p.kids {
-		rows, bounded, exact, err := candidatesFor(kid, snapshot, caps, paths, indexes, w, requireExact)
+		rows, bounded, exact, err := cp.candidatesFor(kid, requireExact)
 		if err != nil {
 			return nil, false, false, err
 		}

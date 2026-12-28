@@ -4,8 +4,8 @@ import (
 	"errors"
 	"math/bits"
 	"strconv"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 )
@@ -27,17 +27,18 @@ type pageJoin struct {
 }
 
 type pageJoinRun struct {
-	plan     *Statement
-	ownsPlan bool
-	budget   scratchBudget
-	open     bool
-	started  bool
-	swapped  bool // a two-table RIGHT join holds its right input fixed
-	rights   bool // some stage preserves its right input
-	empty    bool // the first input is empty and nothing else is preserved
-	stop     bool // an inner join met an empty input
-	largest  int
-	retain   int64
+	plan      *Statement
+	budget    scratchBudget
+	ownsPlan  bool
+	open      bool
+	started   bool
+	swapped   bool // a two-table RIGHT join holds its right input fixed
+	rights    bool // some stage preserves its right input
+	empty     bool // the first input is empty and nothing else is preserved
+	stop      bool // an inner join met an empty input
+	dropBatch bool // limits pool storage independently of the caller's page limit
+	largest   int
+	retain    int64
 }
 
 type pageJoinInput struct {
@@ -57,7 +58,29 @@ type pageJoinInput struct {
 	large   bool
 }
 
-var pageJoinPool = sync.Pool{New: func() any { return new(pageJoin) }}
+var pageJoinPool = memlife.NewPool(nil, (*pageJoin).resetForPool)
+
+func (j *pageJoin) resetForPool() bool {
+	if j.dropBatch || cap(j.inputs) > 8 || cap(j.names) > 8 || cap(j.pages) > 8 {
+		return false
+	}
+	for i := range j.inputs {
+		in := &j.inputs[i]
+		if in.large || cap(in.reader.window) > pageLogWindow {
+			return false
+		}
+		in.batch.Reset()
+		in.masks = pageMasks{words: memlife.ReuseCap(in.masks.words, 2*pageMaskWords)}
+		in.reader = pageLogReader{window: memlife.ReuseBytes(in.reader.window, pageLogWindow)}
+		in.sink = PageSink{}
+		in.width, in.ordinal, in.holder = 0, 0, 0
+		in.right, in.rewinds, in.active, in.direct, in.anti, in.large = false, false, false, false, false, false
+	}
+	j.names = memlife.ResetSlice(j.names[:cap(j.names)], 8)
+	j.pages = memlife.ResetSlice(j.pages[:cap(j.pages)], 8)
+	j.pageJoinRun = pageJoinRun{}
+	return true
+}
 
 func pageJoinPreserves(kind sqlast.JoinKind) (left, right bool) {
 	return kind == sqlast.JoinLeft || kind == sqlast.JoinFull, kind == sqlast.JoinRight || kind == sqlast.JoinFull
@@ -386,7 +409,7 @@ func (j *pageJoin) advance(src PageSource, cancel *CancelFlag, depth int) (bool,
 // load replaces the batch of input i with its next page of up to width rows,
 // starting over when no pass is active. Page boundaries depend only on the
 // rows, so a repeated pass sees the same pages.
-func (j *pageJoin) load(src PageSource, cancel *CancelFlag, i, width int) error {
+func (j *pageJoin) load(src PageSource, cancel *CancelFlag, i, width int) (err error) {
 	if err := cancel.err(); err != nil {
 		return err
 	}
@@ -394,13 +417,16 @@ func (j *pageJoin) load(src PageSource, cancel *CancelFlag, i, width int) error 
 	in.batch.Reset()
 	in.sink = PageSink{batch: &in.batch}
 	sink := &in.sink
+	defer func() {
+		in.large = in.large || sink.bytes > j.retain
+		j.dropBatch = j.dropBatch || err != nil || sink.bytes > pageLogRetain
+	}()
 	if in.rewinds {
 		if !in.active && !src.Rewind(i) {
 			return errors.New("query: join input cannot rewind")
 		}
 		more, err := src.ReadPage(i, width, sink)
 		in.active = more
-		in.large = in.large || sink.bytes > j.retain
 		return err
 	}
 	log := &j.inputs[in.holder].log
@@ -426,24 +452,14 @@ func (j *pageJoin) load(src PageSource, cancel *CancelFlag, i, width int) error 
 		}
 	}
 	in.active = in.reader.at != log.end || !log.ended
-	in.large = in.large || sink.bytes > j.retain
 	return nil
 }
 
 func (j *pageJoin) close(d *PageDriver) error {
 	var err error
-	reuse := len(j.inputs) <= 8
 	for i := range j.inputs {
 		in := &j.inputs[i]
 		err = errors.Join(err, in.log.close(), in.masks.close())
-		in.batch.Reset()
-		reuse = reuse && !in.large && cap(in.reader.window) <= pageLogWindow
-		words, window := in.masks.words, in.reader.window[:0]
-		in.masks = pageMasks{words: words}
-		in.reader = pageLogReader{window: window}
-		in.sink = PageSink{}
-		in.width, in.ordinal, in.holder = 0, 0, 0
-		in.right, in.rewinds, in.active, in.direct, in.anti, in.large = false, false, false, false, false, false
 	}
 	if j.ownsPlan && j.plan != nil {
 		if err == nil {
@@ -452,11 +468,7 @@ func (j *pageJoin) close(d *PageDriver) error {
 			j.plan.Release()
 		}
 	}
-	if reuse {
-		clear(j.names)
-		clear(j.pages)
-		j.pages = j.pages[:0]
-		j.pageJoinRun = pageJoinRun{}
+	if err == nil {
 		pageJoinPool.Put(j)
 	}
 	return err

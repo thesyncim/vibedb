@@ -830,6 +830,9 @@ func windowAverageInt64(negative bool, digits []byte, scale int64) (int64, bool)
 	return int64(value), true
 }
 
+// windowScales counts the display scales of the values in a window frame,
+// sorted by scale, so the frame's largest scale is known after a value
+// leaves it, as PostgreSQL's numeric inverse transition tracks maxScale.
 type windowScales struct {
 	counts []windowScaleCount
 }
