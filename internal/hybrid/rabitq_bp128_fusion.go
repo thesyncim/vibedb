@@ -129,6 +129,8 @@ const flatFilterMaxWords = 4096
 type FilteredFusionScratch struct {
 	rbqQuery      hnsw.RaBitQExQuery
 	rbqDists      []float32
+	rbqIDs        []int
+	rbqTopDists   []float32
 	rbqIVFScratch hnsw.IVFRaBitQExScratch
 	rbqIVFOut     []hnsw.SearchResult
 
@@ -157,7 +159,8 @@ type FilteredFusionScratch struct {
 // typical multi-signal filtered top-K queries.
 func NewFilteredFusionScratch() *FilteredFusionScratch {
 	sc := &FilteredFusionScratch{
-		rbqDists:      make([]float32, 0, 1024),
+		rbqIDs:        make([]int, 0, 128),
+		rbqTopDists:   make([]float32, 0, 128),
 		rbqIVFOut:     make([]hnsw.SearchResult, 0, 128),
 		bm25Hits:      make([]pgfts.BM25Hit, 0, 256),
 		sparseScratch: sparsevec.NewSearchScratch(),
@@ -325,6 +328,8 @@ func (sc *FilteredFusionScratch) resetForPool() bool {
 	sc.activeWords = nil
 	sc.hasFastWords = false
 	sc.rbqDists = memlife.ReuseCap(sc.rbqDists, maxPooledFusionDists)
+	sc.rbqIDs = memlife.ReuseCap(sc.rbqIDs, maxPooledFusionHits)
+	sc.rbqTopDists = memlife.ReuseCap(sc.rbqTopDists, maxPooledFusionHits)
 	sc.rbqIVFOut = memlife.ReuseCap(sc.rbqIVFOut, maxPooledFusionHits)
 	sc.bm25Hits = memlife.ReuseCap(sc.bm25Hits, maxPooledFusionHits)
 	sc.roaringIDs = memlife.ReuseCap(sc.roaringIDs, maxPooledFusionHits)
@@ -434,14 +439,45 @@ func (e *FilteredFusionEngine) SearchInto(q *FilteredFusionQuery, sc *FilteredFu
 			if err := e.RaBitQ.PrepareQueryInto(&sc.rbqQuery, q.Dense); err != nil {
 				return nil, err
 			}
-			dists := e.RaBitQ.BatchDistancesInto(sc.rbqDists, &sc.rbqQuery)
-			sc.rbqDists = dists
-			if sc.hasFastWords {
-				denseList, sc.roaringIDs = selectFilteredTopKFromDists(dists, DocFilter{DocBitset: sc.activeWords}, true, denseK, sc.denseHeap[:0], denseList, sc.roaringIDs[:0])
-			} else {
-				denseList, sc.roaringIDs = selectFilteredTopKFromDists(dists, q.Filter, hasFilter, denseK, sc.denseHeap[:0], denseList, sc.roaringIDs[:0])
+			var bitset []uint64
+			useDirectTopK := false
+			switch {
+			case sc.hasFastWords:
+				bitset = sc.activeWords
+				useDirectTopK = true
+			case q.Filter.FilterSet != nil && q.Filter.Roaring == nil && q.Filter.DocBitset == nil:
+				bitset = q.Filter.FilterSet.Words()
+				useDirectTopK = true
+			case q.Filter.DocBitset != nil && q.Filter.FilterSet == nil && q.Filter.Roaring == nil:
+				bitset = q.Filter.DocBitset
+				useDirectTopK = true
+			case !hasFilter:
+				useDirectTopK = true
 			}
-			sc.denseHeap = sc.denseHeap[:0]
+			if useDirectTopK {
+				var ids []int
+				var topDists []float32
+				if bitset != nil {
+					ids, topDists = e.RaBitQ.TopKBitsetInto(&sc.rbqQuery, bitset, denseK, sc.rbqIDs[:0], sc.rbqTopDists[:0])
+				} else {
+					ids, topDists = e.RaBitQ.TopKInto(&sc.rbqQuery, denseK, sc.rbqIDs[:0], sc.rbqTopDists[:0])
+				}
+				sc.rbqIDs = ids
+				sc.rbqTopDists = topDists
+				if cap(denseList) < len(ids) {
+					denseList = make([]Hit, len(ids))
+				} else {
+					denseList = denseList[:len(ids)]
+				}
+				for i, id := range ids {
+					denseList[i] = Hit{DocID: uint64(id), Score: -topDists[i]}
+				}
+			} else {
+				dists := e.RaBitQ.BatchDistancesInto(sc.rbqDists, &sc.rbqQuery)
+				sc.rbqDists = dists
+				denseList, sc.roaringIDs = selectFilteredTopKFromDists(dists, q.Filter, hasFilter, denseK, sc.denseHeap[:0], denseList, sc.roaringIDs[:0])
+				sc.denseHeap = sc.denseHeap[:0]
+			}
 		}
 		sc.listBufs[0] = denseList
 		if len(denseList) > 0 {

@@ -496,13 +496,14 @@ func (s *RaBitQExStore) BatchDistancesInto(dst []float32, q *RaBitQExQuery) []fl
 	blocks := s.blocks
 	out := &q.scanOut
 
-	for bi := range numBlocks {
-		blk := blocks[bi*blkSize : (bi+1)*blkSize]
-		rabitqLUTScan16Impl(blk, lut, byteGroups, out)
-		baseID := bi * rabitqExBlockVecs
-		limit := min(rabitqExBlockVecs, s.count-baseID)
-		switch s.metric {
-		case MetricL2:
+	switch s.metric {
+	case MetricL2:
+		for bi := range numBlocks {
+			blk := blocks[:blkSize]
+			blocks = blocks[blkSize:]
+			rabitqLUTScan16Impl(blk, lut, byteGroups, out)
+			baseID := bi * rabitqExBlockVecs
+			limit := min(rabitqExBlockVecs, s.count-baseID)
 			for lane := range limit {
 				id := baseID + lane
 				mOff := id * rabitqExMetaFloats
@@ -513,7 +514,14 @@ func (s *RaBitQExStore) BatchDistancesInto(dst []float32, q *RaBitQExQuery) []fl
 				}
 				dst[id] = d2
 			}
-		case MetricCosine:
+		}
+	case MetricCosine:
+		for bi := range numBlocks {
+			blk := blocks[:blkSize]
+			blocks = blocks[blkSize:]
+			rabitqLUTScan16Impl(blk, lut, byteGroups, out)
+			baseID := bi * rabitqExBlockVecs
+			limit := min(rabitqExBlockVecs, s.count-baseID)
 			for lane := range limit {
 				id := baseID + lane
 				mOff := id * rabitqExMetaFloats
@@ -525,7 +533,14 @@ func (s *RaBitQExStore) BatchDistancesInto(dst []float32, q *RaBitQExQuery) []fl
 					dst[id] = 1.0 - estDot/denom
 				}
 			}
-		default:
+		}
+	default:
+		for bi := range numBlocks {
+			blk := blocks[:blkSize]
+			blocks = blocks[blkSize:]
+			rabitqLUTScan16Impl(blk, lut, byteGroups, out)
+			baseID := bi * rabitqExBlockVecs
+			limit := min(rabitqExBlockVecs, s.count-baseID)
 			for lane := range limit {
 				id := baseID + lane
 				mOff := id * rabitqExMetaFloats

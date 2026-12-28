@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/idxutil/indexfile"
+	"hash"
 	"hash/crc32"
 	"io"
 	"math"
@@ -265,10 +266,10 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 
 	crcH := crc32.New(crc32cTable)
 	shaH := sha256.New()
-	hr := &indexfile.HashedReader{R: br, CRC: crcH, SHA: shaH}
+	hr := vspvHashReader{r: br, crc: crcH, sha: shaH}
 
 	var hdr [vspvHeaderSize]byte
-	if _, err := io.ReadFull(hr, hdr[:]); err != nil {
+	if err := hr.readFull(hdr[:]); err != nil {
 		return nil, fmt.Errorf("%w: truncated header: %v", ErrCorruptFile, err)
 	}
 	if !bytes.Equal(hdr[0:8], vspvHeaderMagic[:]) {
@@ -342,48 +343,64 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 	}
 	idx.hasNegative = (flags & vspvFlagHasNegative) != 0
 
-	// Section 1: docIDs (bulk read in 64 KiB chunks).
+	// Section 1: docIDs (bulk read directly through the buffered hash reader).
 	idx.docIDs = make([]uint64, numDocs)
-	var chunkBuf [64 << 10]byte
+	var b8 [8]byte
 	for i := 0; i < int(numDocs); {
-		batch := int(numDocs) - i
-		if maxBatch := len(chunkBuf) / 8; batch > maxBatch {
-			batch = maxBatch
+		avail := hr.end - hr.pos
+		if avail >= 8 {
+			batch := min(int(numDocs)-i, avail/8)
+			raw := hr.buf[hr.pos : hr.pos+batch*8]
+			for j := 0; j < batch; j++ {
+				idx.docIDs[i+j] = binary.LittleEndian.Uint64(raw[j*8:])
+			}
+			hr.pos += batch * 8
+			i += batch
+			continue
 		}
-		raw := chunkBuf[:batch*8]
-		if _, err := io.ReadFull(hr, raw); err != nil {
+		if err := hr.readFull(b8[:]); err != nil {
 			return nil, fmt.Errorf("%w: truncated docIDs: %v", ErrCorruptFile, err)
 		}
-		for j := 0; j < batch; j++ {
-			idx.docIDs[i+j] = binary.LittleEndian.Uint64(raw[j*8:])
-		}
-		i += batch
+		idx.docIDs[i] = binary.LittleEndian.Uint64(b8[:])
+		i++
 	}
 
-	// Section 2: tombstones (bulk read in 64 KiB chunks).
+	// Section 2: tombstones (bulk read directly through the buffered hash reader).
 	idx.deleted = make([]uint64, words)
 	var actualDeleted uint32
 	for i := 0; i < words; {
-		batch := words - i
-		if maxBatch := len(chunkBuf) / 8; batch > maxBatch {
-			batch = maxBatch
+		avail := hr.end - hr.pos
+		if avail >= 8 {
+			batch := min(words-i, avail/8)
+			raw := hr.buf[hr.pos : hr.pos+batch*8]
+			for j := 0; j < batch; j++ {
+				w := binary.LittleEndian.Uint64(raw[j*8:])
+				if i+j == words-1 && numDocs%64 != 0 {
+					validMask := (uint64(1) << (numDocs % 64)) - 1
+					if w&^validMask != 0 {
+						return nil, fmt.Errorf("%w: out-of-range tombstone bits set", ErrCorruptFile)
+					}
+				}
+				idx.deleted[i+j] = w
+				actualDeleted += uint32(bits.OnesCount64(w))
+			}
+			hr.pos += batch * 8
+			i += batch
+			continue
 		}
-		raw := chunkBuf[:batch*8]
-		if _, err := io.ReadFull(hr, raw); err != nil {
+		if err := hr.readFull(b8[:]); err != nil {
 			return nil, fmt.Errorf("%w: truncated tombstones: %v", ErrCorruptFile, err)
 		}
-		for j := 0; j < batch; j++ {
-			w := binary.LittleEndian.Uint64(raw[j*8:])
-			if i+j == words-1 && numDocs%64 != 0 {
-				validMask := (uint64(1) << (numDocs % 64)) - 1
-				if w&^validMask != 0 {
-					return nil, fmt.Errorf("%w: out-of-range tombstone bits set", ErrCorruptFile)
-				}
+		w := binary.LittleEndian.Uint64(b8[:])
+		if i == words-1 && numDocs%64 != 0 {
+			validMask := (uint64(1) << (numDocs % 64)) - 1
+			if w&^validMask != 0 {
+				return nil, fmt.Errorf("%w: out-of-range tombstone bits set", ErrCorruptFile)
 			}
-			idx.deleted[i+j] = w
-			actualDeleted += uint32(bits.OnesCount64(w))
 		}
-		i += batch
+		idx.deleted[i] = w
+		actualDeleted += uint32(bits.OnesCount64(w))
+		i++
 	}
 	if actualDeleted != deletedCount {
 		return nil, fmt.Errorf("%w: tombstone count %d != header %d", ErrCorruptFile, actualDeleted, deletedCount)
@@ -418,7 +435,7 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 	var curTerm uint64
 
 	for li := uint32(0); li < numLists; li++ {
-		termDelta, err := readUvarint(hr)
+		termDelta, err := hr.readUvarint()
 		if err != nil {
 			return nil, fmt.Errorf("%w: truncated term delta %d: %v", ErrCorruptFile, li, err)
 		}
@@ -435,7 +452,7 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 		}
 		termID := uint32(curTerm)
 
-		lenAndFlag, err := readUvarint(hr)
+		lenAndFlag, err := hr.readUvarint()
 		if err != nil {
 			return nil, fmt.Errorf("%w: truncated list len %d: %v", ErrCorruptFile, li, err)
 		}
@@ -473,7 +490,7 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 			}
 			remaining -= bLen
 
-			if _, err := io.ReadFull(hr, b4[:]); err != nil {
+			if err := hr.readFull(b4[:]); err != nil {
 				return nil, fmt.Errorf("%w: truncated block maxWeight: %v", ErrCorruptFile, err)
 			}
 			bMaxW := math.Float32frombits(binary.LittleEndian.Uint32(b4[:]))
@@ -485,7 +502,7 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 			}
 
 			var blkLastDoc uint32
-			firstDoc, err := readUvarint(hr)
+			firstDoc, err := hr.readUvarint()
 			if err != nil {
 				return nil, fmt.Errorf("%w: truncated block first docID: %v", ErrCorruptFile, err)
 			}
@@ -497,9 +514,12 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 			}
 			prevDoc = uint32(firstDoc)
 			blkLastDoc = prevDoc
-			arenaDocIDs = append(arenaDocIDs, prevDoc)
+			dOff := len(arenaDocIDs)
+			arenaDocIDs = arenaDocIDs[:dOff+bLen]
+			dstDocs := arenaDocIDs[dOff : dOff+bLen]
+			dstDocs[0] = prevDoc
 			if bLen > 1 {
-				widthByte, err := hr.ReadByte()
+				widthByte, err := hr.readByte()
 				if err != nil {
 					return nil, fmt.Errorf("%w: truncated BP128 width: %v", ErrCorruptFile, err)
 				}
@@ -509,7 +529,7 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 				}
 				nBytes := ((bLen-1)*width + 7) / 8
 				if nBytes > 0 {
-					if _, err := io.ReadFull(hr, bpBuf[:nBytes]); err != nil {
+					if err := hr.readFull(bpBuf[:nBytes]); err != nil {
 						return nil, fmt.Errorf("%w: truncated BP128 deltas: %v", ErrCorruptFile, err)
 					}
 				}
@@ -523,7 +543,7 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 					}
 					prevDoc = uint32(d)
 					blkLastDoc = prevDoc
-					arenaDocIDs = append(arenaDocIDs, prevDoc)
+					dstDocs[p+1] = prevDoc
 				}
 			}
 
@@ -531,7 +551,7 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 			if signedFlag == 1 {
 				scale = 1
 				raw := bpBuf[:bLen*4]
-				if _, err := io.ReadFull(hr, raw); err != nil {
+				if err := hr.readFull(raw); err != nil {
 					return nil, fmt.Errorf("%w: truncated f32 weights: %v", ErrCorruptFile, err)
 				}
 				for p := 0; p < bLen; p++ {
@@ -548,19 +568,20 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 				scale = float32(float64(bMaxW) / 255.0)
 				off := len(arenaW8)
 				arenaW8 = arenaW8[:off+bLen]
-				if _, err := io.ReadFull(hr, arenaW8[off:off+bLen]); err != nil {
+				if err := hr.readFull(arenaW8[off : off+bLen]); err != nil {
 					return nil, fmt.Errorf("%w: truncated u8 weights: %v", ErrCorruptFile, err)
 				}
 			} else {
 				scale = float32(float64(bMaxW) / 65535.0)
 				raw := bpBuf[:bLen*2]
-				if _, err := io.ReadFull(hr, raw); err != nil {
+				if err := hr.readFull(raw); err != nil {
 					return nil, fmt.Errorf("%w: truncated u16 weights: %v", ErrCorruptFile, err)
 				}
 				off := len(arenaW16)
 				arenaW16 = arenaW16[:off+bLen]
+				dstW := arenaW16[off : off+bLen]
 				for p := 0; p < bLen; p++ {
-					arenaW16[off+p] = binary.LittleEndian.Uint16(raw[p*2:])
+					dstW[p] = binary.LittleEndian.Uint16(raw[p*2:])
 				}
 			}
 
@@ -606,12 +627,13 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 	idx.arenaBlkScale = arenaBlkScale
 
 	// Verify footer (CRC32C + SHA-256 + footer magic + no trailing bytes).
+	hr.flushHash()
 	wantCRC := crcH.Sum32()
 	var wantSHA [32]byte
 	shaH.Sum(wantSHA[:0])
 
 	var footer [vspvFooterSize]byte
-	if _, err := io.ReadFull(br, footer[:]); err != nil {
+	if err := hr.readRawFull(footer[:]); err != nil {
 		return nil, fmt.Errorf("%w: truncated footer: %v", ErrCorruptFile, err)
 	}
 	if !bytes.Equal(footer[36:44], vspvFooterMagic[:]) {
@@ -625,14 +647,141 @@ func readFromWithMaxSize(r io.Reader, maxFileSize int64) (*SparseIndex, error) {
 	}
 
 	var extra [1]byte
-	if n, err := br.Read(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
+	if n, err := hr.readRaw(extra[:]); n > 0 || (err != nil && !errors.Is(err, io.EOF)) {
 		return nil, fmt.Errorf("%w: trailing bytes after footer", ErrCorruptFile)
 	}
 	return idx, nil
 }
 
-func readUvarint(r io.ByteReader) (uint64, error) {
-	return binary.ReadUvarint(r)
+// vspvHashReader batches CRC32C and SHA-256 updates per buffer refill instead
+// of hashing every 1-byte varint or 4-byte block header individually.
+type vspvHashReader struct {
+	r       *bufio.Reader
+	crc     hash.Hash32
+	sha     hash.Hash
+	buf     [64 << 10]byte
+	pos     int
+	end     int
+	hashPos int
+}
+
+func (h *vspvHashReader) flushHash() {
+	if h.pos > h.hashPos {
+		chunk := h.buf[h.hashPos:h.pos]
+		_, _ = h.crc.Write(chunk)
+		_, _ = h.sha.Write(chunk)
+		h.hashPos = h.pos
+	}
+}
+
+func (h *vspvHashReader) refill() error {
+	h.flushHash()
+	n, err := h.r.Read(h.buf[:])
+	h.pos = 0
+	h.hashPos = 0
+	h.end = n
+	if n > 0 {
+		return nil
+	}
+	if err == nil {
+		return io.ErrNoProgress
+	}
+	return err
+}
+
+func (h *vspvHashReader) readByte() (byte, error) {
+	if h.pos >= h.end {
+		if err := h.refill(); err != nil {
+			return 0, err
+		}
+	}
+	b := h.buf[h.pos]
+	h.pos++
+	return b, nil
+}
+
+func (h *vspvHashReader) readUvarint() (uint64, error) {
+	if h.pos < h.end {
+		b := h.buf[h.pos]
+		if b < 0x80 {
+			h.pos++
+			return uint64(b), nil
+		}
+	}
+	var x uint64
+	var s uint
+	for i := 0; i < binary.MaxVarintLen64; i++ {
+		b, err := h.readByte()
+		if err != nil {
+			if i > 0 && errors.Is(err, io.EOF) {
+				return x, io.ErrUnexpectedEOF
+			}
+			return x, err
+		}
+		if b < 0x80 {
+			if i == binary.MaxVarintLen64-1 && b > 1 {
+				return 0, errors.New("sparsevec: varint overflows uint64")
+			}
+			return x | uint64(b)<<s, nil
+		}
+		x |= uint64(b&0x7f) << s
+		s += 7
+	}
+	return 0, errors.New("sparsevec: varint overflows uint64")
+}
+
+func (h *vspvHashReader) readFull(dst []byte) error {
+	for len(dst) > 0 {
+		avail := h.end - h.pos
+		if avail == 0 {
+			if len(dst) >= len(h.buf) {
+				h.flushHash()
+				n, err := io.ReadFull(h.r, dst)
+				if n > 0 {
+					_, _ = h.crc.Write(dst[:n])
+					_, _ = h.sha.Write(dst[:n])
+				}
+				return err
+			}
+			if err := h.refill(); err != nil {
+				if errors.Is(err, io.EOF) {
+					return io.ErrUnexpectedEOF
+				}
+				return err
+			}
+			avail = h.end - h.pos
+		}
+		n := copy(dst, h.buf[h.pos:h.end])
+		h.pos += n
+		dst = dst[n:]
+	}
+	return nil
+}
+
+func (h *vspvHashReader) readRaw(dst []byte) (int, error) {
+	if h.pos < h.end {
+		n := copy(dst, h.buf[h.pos:h.end])
+		h.pos += n
+		return n, nil
+	}
+	return h.r.Read(dst)
+}
+
+func (h *vspvHashReader) readRawFull(dst []byte) error {
+	for len(dst) > 0 {
+		n, err := h.readRaw(dst)
+		dst = dst[n:]
+		if len(dst) == 0 {
+			return nil
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func packBP32(dst []byte, vals []uint32, width int) []byte {
