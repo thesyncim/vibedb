@@ -111,14 +111,13 @@ type SignedScratch struct {
 	// directly against CSREdge.Type (0..63).
 	TypeClass *[256]uint8
 
-	buckets        []uint32
+	buckets        []uint64 // packed: (uint64(nodePlusOne) << 32) | uint64(idx)
 	touchedBuckets []uint32
 	nodes          []uint32
 	parent         []uint32
 	rank           []uint8
 	rootCompID     []uint32
 	localCompID    []uint32
-	pathBuf        []uint32
 	edgeBuf        []CSREdge
 	pendingNeg     []pendingNegEdge
 
@@ -162,7 +161,7 @@ func (s *SignedScratch) PrepareWithEdgeCap(nodesCap, negEdgesCap int) {
 	edgeCap := max(256, negEdgesCap)
 	bCap := nextPow2Int(nodesCap * 3)
 	if len(s.buckets) < bCap {
-		s.buckets = make([]uint32, bCap)
+		s.buckets = make([]uint64, bCap)
 	}
 	if cap(s.touchedBuckets) < nodesCap {
 		s.touchedBuckets = make([]uint32, 0, nodesCap)
@@ -175,9 +174,6 @@ func (s *SignedScratch) PrepareWithEdgeCap(nodesCap, negEdgesCap int) {
 		s.rank = make([]uint8, nodesCap)
 		s.rootCompID = make([]uint32, nodesCap)
 		s.localCompID = make([]uint32, nodesCap)
-	}
-	if cap(s.pathBuf) < 64 {
-		s.pathBuf = make([]uint32, 0, 64)
 	}
 	if cap(s.edgeBuf) < edgeCap {
 		s.edgeBuf = make([]CSREdge, 0, edgeCap)
@@ -224,34 +220,28 @@ func (s *SignedScratch) clearBuckets() {
 func (s *SignedScratch) lookupNode(node uint32) (uint32, bool) {
 	buckets := s.buckets
 	mask := uint32(len(buckets) - 1)
+	key := uint64(node) + 1
 	h := idxutil.Mix32(node) & mask
 	for {
-		bi := buckets[h]
-		if bi == 0 {
+		b := buckets[h]
+		if b == 0 {
 			return 0, false
 		}
-		idx := bi - 1
-		if s.nodes[idx] == node {
-			return idx, true
+		if b>>32 == key {
+			return uint32(b), true
 		}
 		h = (h + 1) & mask
 	}
 }
 
-func (s *SignedScratch) find(x uint32) uint32 {
-	parent := s.parent
-	path := s.pathBuf[:0]
-	cur := x
-	for parent[cur] != cur {
-		path = append(path, cur)
-		cur = parent[cur]
+func signedFind(parent []uint32, x uint32) uint32 {
+	for parent[x] != x {
+		px := parent[x]
+		ppx := parent[px]
+		parent[x] = ppx
+		x = ppx
 	}
-	root := cur
-	for i := range path {
-		parent[path[i]] = root
-	}
-	s.pathBuf = path[:0]
-	return root
+	return x
 }
 
 // SignedComponentsInto computes the Davis clusterability decomposition over the
@@ -324,8 +314,7 @@ func (scratch *SignedScratch) componentsInto(
 			cap(scratch.nodes) < len(nodes) ||
 			cap(scratch.touchedBuckets) < len(nodes) ||
 			cap(scratch.outNodes) < len(nodes) ||
-			cap(scratch.outComps) < len(nodes) ||
-			cap(scratch.pathBuf) < 64 {
+			cap(scratch.outComps) < len(nodes) {
 			return SignedResult{}, fmt.Errorf("%w: need %d nodes, scratch capacity=%d",
 				ErrScratchTooSmall, len(nodes), scratch.Capacity())
 		}
@@ -369,7 +358,7 @@ func (scratch *SignedScratch) componentsInto(
 		for buckets[h] != 0 {
 			h = (h + 1) & mask
 		}
-		buckets[h] = uint32(i) + 1
+		buckets[h] = ((uint64(id) + 1) << 32) | uint64(i)
 		touched = append(touched, h)
 
 		parent[i] = uint32(i)
@@ -446,8 +435,8 @@ func (scratch *SignedScratch) componentsInto(
 						continue
 					}
 					if (posEdgeMask & bit) != 0 {
-						ru := scratch.find(ui)
-						rv := scratch.find(vi)
+						ru := signedFind(parent, ui)
+						rv := signedFind(parent, vi)
 						if ru != rv {
 							if rank[ru] < rank[rv] {
 								parent[ru] = rv
@@ -487,7 +476,7 @@ func (scratch *SignedScratch) componentsInto(
 	outComps := scratch.outComps[:0]
 	localCompID := scratch.localCompID
 	for i := uint32(0); i < uint32(m); i++ {
-		root := scratch.find(i)
+		root := signedFind(parent, i)
 		cid := rootCompID[root]
 		if cid == InvalidNodeID {
 			cid = uint32(len(outComps))

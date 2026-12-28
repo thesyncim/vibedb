@@ -1,7 +1,6 @@
 package graph
 
 import (
-	"bufio"
 	"context"
 	"encoding/binary"
 	"io"
@@ -11,6 +10,84 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/vgraph"
 )
+
+const shardBlockCap = 4096
+
+type shardWriteBuf struct {
+	index    [64 << 10]byte
+	data     [512 << 10]byte
+	ids      [shardBlockCap]uint32
+	row      []Edge
+	f        *os.File
+	ctx      context.Context
+	nodes    uint32
+	maxEdges uint64
+	count    uint64
+	dPos     int
+	dataOff  int64
+	emit     func([]uint32) error
+}
+
+func (wb *shardWriteBuf) flushData() error {
+	if wb.dPos == 0 {
+		return nil
+	}
+	if err := flushShardAt(wb.f, wb.data[:wb.dPos], wb.dataOff); err != nil {
+		return err
+	}
+	wb.dataOff += int64(wb.dPos)
+	wb.dPos = 0
+	return nil
+}
+
+func (wb *shardWriteBuf) emitBatch(batch []uint32) error {
+	if err := wb.ctx.Err(); err != nil {
+		return err
+	}
+	if len(batch) > shardBlockCap || uint64(len(batch)) > wb.maxEdges-wb.count {
+		return ErrAnalysisCapacity
+	}
+	if wb.dPos+len(batch)*16 > len(wb.data) {
+		if err := wb.flushData(); err != nil {
+			return err
+		}
+	}
+	data := wb.data[wb.dPos:]
+	nodes := wb.nodes
+	off := 0
+	for _, v := range batch {
+		if v >= nodes {
+			return ErrInvalidNodeID
+		}
+		d := data[off : off+16 : off+16]
+		binary.NativeEndian.PutUint32(d[0:4], v)
+		binary.NativeEndian.PutUint32(d[4:8], uint32(InvalidSpanID))
+		binary.NativeEndian.PutUint64(d[8:16], 0)
+		off += 16
+	}
+	wb.dPos += off
+	wb.count += uint64(len(batch))
+	return nil
+}
+
+func flushShardAt(f *os.File, buf []byte, off int64) error {
+	n, err := f.WriteAt(buf, off)
+	if err != nil {
+		return err
+	}
+	if n != len(buf) {
+		return io.ErrShortWrite
+	}
+	return nil
+}
+
+var shardWriteBufPool = sync.Pool{
+	New: func() any {
+		wb := new(shardWriteBuf)
+		wb.emit = wb.emitBatch
+		return wb
+	},
+}
 
 // FileTraversalShard owns a temporary, immutable adjacency mapping. It
 // supports the same operations as NewTraversalShard. Close releases disk
@@ -110,55 +187,36 @@ func buildFileShard(ctx context.Context, dir string, src TraversalSource, ids Ne
 }
 
 func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, ids NeighborSource, owned TraversalRange, nodes uint32, indexBytes uint64) (uint64, error) {
-	index := bufio.NewWriterSize(io.NewOffsetWriter(f, 0), 64<<10)
-	data := bufio.NewWriterSize(io.NewOffsetWriter(f, int64(indexBytes)), 512<<10)
-	var word [8]byte
-	if _, err := index.Write(word[:]); err != nil {
-		return 0, err
-	}
-	var count uint64
 	const stride = uint64(unsafe.Sizeof(vgraph.CSREdge{}))
-	maxEdges := (uint64(^uint(0)>>1) - indexBytes) / stride
+	wb := shardWriteBufPool.Get().(*shardWriteBuf)
+	wb.f = f
+	wb.ctx = ctx
+	wb.nodes = nodes
+	wb.maxEdges = (uint64(^uint(0)>>1) - indexBytes) / stride
+	wb.count = 0
+	wb.dPos = 0
+	wb.dataOff = int64(indexBytes)
+	defer func() {
+		wb.f = nil
+		wb.ctx = nil
+		shardWriteBufPool.Put(wb)
+	}()
+	clear(wb.index[:8])
+	iPos := 8
+	var indexOff int64
 	// An indexed source can encounter I/O or budget errors partway
 	// through a row. Never publish a truncated adjacency list.
 	fallible, _ := src.(interface{ Err() error })
-	var row []Edge
-	const blockCap = 4096
-	var enc [blockCap * int(stride)]byte
-	var buf []uint32
-	var emit func([]uint32) error
-	if ids != nil {
-		buf = make([]uint32, blockCap)
-		emit = func(batch []uint32) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if len(batch) > blockCap || uint64(len(batch)) > maxEdges-count {
-				return ErrAnalysisCapacity
-			}
-			off := 0
-			for _, v := range batch {
-				if v >= nodes {
-					return ErrInvalidNodeID
-				}
-				d := enc[off : off+16 : off+16]
-				binary.NativeEndian.PutUint32(d[0:4], v)
-				binary.NativeEndian.PutUint32(d[4:8], uint32(InvalidSpanID))
-				clear(d[8:16])
-				off += 16
-			}
-			count += uint64(len(batch))
-			_, err := data.Write(enc[:off])
-			return err
-		}
-	}
+	row := wb.row[:0]
 	for u := owned.Start; u < owned.End; u++ {
 		for side := range 2 {
 			if err := ctx.Err(); err != nil {
+				wb.row = row[:0]
 				return 0, err
 			}
 			if ids != nil {
-				if err := ids.VisitNeighborBatches(uint32(u), side != 0, buf, emit); err != nil {
+				if err := ids.VisitNeighborBatches(uint32(u), side != 0, wb.ids[:], wb.emit); err != nil {
+					wb.row = row[:0]
 					return 0, err
 				}
 			} else {
@@ -169,24 +227,35 @@ func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, ids Ne
 				}
 				if fallible != nil {
 					if err := fallible.Err(); err != nil {
+						wb.row = row[:0]
 						return 0, err
 					}
 				}
-				if uint64(len(row)) > maxEdges-count {
+				if uint64(len(row)) > wb.maxEdges-wb.count {
+					wb.row = row[:0]
 					return 0, ErrAnalysisCapacity
 				}
-				count += uint64(len(row))
-				for pos := 0; pos < len(row); pos += blockCap {
+				wb.count += uint64(len(row))
+				for pos := 0; pos < len(row); pos += shardBlockCap {
 					if err := ctx.Err(); err != nil {
+						wb.row = row[:0]
 						return 0, err
 					}
-					chunk := row[pos:][:min(blockCap, len(row)-pos)]
+					chunk := row[pos:][:min(shardBlockCap, len(row)-pos)]
+					if wb.dPos+len(chunk)*16 > len(wb.data) {
+						if err := wb.flushData(); err != nil {
+							wb.row = row[:0]
+							return 0, err
+						}
+					}
+					data := wb.data[wb.dPos:]
 					off := 0
 					for _, e := range chunk {
 						if uint32(e.Target) >= nodes {
+							wb.row = row[:0]
 							return 0, ErrInvalidNodeID
 						}
-						d := enc[off : off+16 : off+16]
+						d := data[off : off+16 : off+16]
 						binary.NativeEndian.PutUint32(d[0:4], uint32(e.Target))
 						binary.NativeEndian.PutUint32(d[4:8], uint32(e.Span))
 						binary.NativeEndian.PutUint32(d[8:12], uint32(e.FromDay))
@@ -195,24 +264,31 @@ func writeShardRows(ctx context.Context, f *os.File, src TraversalSource, ids Ne
 						binary.NativeEndian.PutUint16(d[14:16], e.Condition)
 						off += 16
 					}
-					if _, err := data.Write(enc[:off]); err != nil {
-						return 0, err
-					}
+					wb.dPos += off
 				}
 			}
-			binary.NativeEndian.PutUint64(word[:], count)
-			if _, err := index.Write(word[:]); err != nil {
-				return 0, err
+			if iPos+8 > len(wb.index) {
+				if err := flushShardAt(f, wb.index[:iPos], indexOff); err != nil {
+					wb.row = row[:0]
+					return 0, err
+				}
+				indexOff += int64(iPos)
+				iPos = 0
 			}
+			binary.NativeEndian.PutUint64(wb.index[iPos:iPos+8], wb.count)
+			iPos += 8
 		}
 	}
-	if err := index.Flush(); err != nil {
+	wb.row = row[:0]
+	if iPos > 0 {
+		if err := flushShardAt(f, wb.index[:iPos], indexOff); err != nil {
+			return 0, err
+		}
+	}
+	if err := wb.flushData(); err != nil {
 		return 0, err
 	}
-	if err := data.Flush(); err != nil {
-		return 0, err
-	}
-	return indexBytes + count*stride, nil
+	return indexBytes + wb.count*stride, nil
 }
 
 // Range reports the generation and ordinal interval, even after Close.

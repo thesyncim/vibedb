@@ -196,16 +196,44 @@ func TopPageRankInto(ctx context.Context, scores []float64, k int, dst []PageRan
 		return dst, ErrAnalysisCapacity
 	}
 	base := len(dst)
-	for i, score := range scores {
-		if i%4096 == 0 && ctx.Err() != nil {
+	fill := min(k, len(scores))
+	for i := range fill {
+		if i&4095 == 0 && ctx.Err() != nil {
 			return dst[:base], ctx.Err()
 		}
-		// Later IDs lose ties. Skip the heap call for scores below the
-		// current threshold, which is the common case when k is small.
-		if len(dst)-base == k && score <= dst[base].Score {
-			continue
+		dst = appendTopRank(dst, base, k, PageRankScore{NodeID(i), scores[i]}, globalRankOrder)
+	}
+	if fill < len(scores) {
+		h := dst[base:]
+		threshold := h[0].Score
+		for i := fill; i < len(scores); {
+			if ctx.Err() != nil {
+				return dst[:base], ctx.Err()
+			}
+			end := min(i+4096, len(scores))
+			for j := i; j < end; j++ {
+				s := scores[j]
+				if s <= threshold {
+					continue
+				}
+				e := PageRankScore{NodeID(j), s}
+				pos := 0
+				for pos < k/2 {
+					c := 2*pos + 1
+					if c+1 < k && (h[c].Score > h[c+1].Score || h[c].Score == h[c+1].Score && h[c].Node < h[c+1].Node) {
+						c++
+					}
+					if h[c].Score > s || h[c].Score == s && h[c].Node < e.Node {
+						break
+					}
+					h[pos] = h[c]
+					pos = c
+				}
+				h[pos] = e
+				threshold = h[0].Score
+			}
+			i = end
 		}
-		dst = appendTopRank(dst, base, k, PageRankScore{NodeID(i), score}, globalRankOrder)
 	}
 	slices.SortFunc(dst[base:], globalRankOrder)
 	return dst, nil

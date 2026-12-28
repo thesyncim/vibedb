@@ -1466,8 +1466,8 @@ func TestTypedWalkStickyDayTypeClassAndWalkLimits(t *testing.T) {
 
 	// Verify sparse bucket reset left zero dirty entries.
 	for i, v := range sc.buckets {
-		if v != 0 {
-			t.Fatalf("WalkScratch bucket[%d] = %d after query, want 0", i, v)
+		if v != (walkBucket{}) {
+			t.Fatalf("WalkScratch bucket[%d] = %+v after query, want zero", i, v)
 		}
 	}
 }

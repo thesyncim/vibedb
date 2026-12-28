@@ -22,12 +22,10 @@ const pathEpochStride = 3
 // A scratch is not safe for concurrent use; give each goroutine its own.
 type ShortestPathScratch struct {
 	epoch   uint32
-	fState  []uint32
-	bState  []uint32
+	fSH     []uint64 // low 32 = state, high 32 = hops
+	bSH     []uint64 // low 32 = state, high 32 = hops
 	fCost   []uint64
 	bCost   []uint64
-	fHops   []uint32
-	bHops   []uint32
 	fQueue  []uint32
 	bQueue  []uint32
 	fHeap   []pathHeapEntry
@@ -37,6 +35,10 @@ type ShortestPathScratch struct {
 	// scanned counts adjacency entries fetched by the last query (all phases),
 	// a load-independent work measure for tests and benchmarks.
 	scanned uint64
+}
+
+func packSH(state, hops uint32) uint64 {
+	return uint64(state) | (uint64(hops) << 32)
 }
 
 type pathHeapEntry struct {
@@ -69,14 +71,11 @@ func (s *ShortestPathScratch) Prepare(nodeCount uint32) {
 }
 
 func (s *ShortestPathScratch) grow(n int) {
-	if len(s.fState) >= n && len(s.bState) >= n &&
-		len(s.fHops) >= n && len(s.bHops) >= n && len(s.fQueue) >= n && len(s.bQueue) >= n {
+	if len(s.fSH) >= n && len(s.bSH) >= n && len(s.fQueue) >= n && len(s.bQueue) >= n {
 		return
 	}
-	s.fState = make([]uint32, n)
-	s.bState = make([]uint32, n)
-	s.fHops = make([]uint32, n)
-	s.bHops = make([]uint32, n)
+	s.fSH = make([]uint64, n)
+	s.bSH = make([]uint64, n)
 	s.fQueue = make([]uint32, n)
 	s.bQueue = make([]uint32, n)
 	// Fresh zeroed state arrays: every node is unlabeled for any epoch >= 1.
@@ -100,8 +99,8 @@ func (s *ShortestPathScratch) nextEpoch(n uint32) uint32 {
 	if s.epoch > math.MaxUint32-2*pathEpochStride {
 		// Clear the full slices (not just [:n]) so reuse across smaller then
 		// larger graphs cannot observe stale high epochs after wraparound.
-		clear(s.fState)
-		clear(s.bState)
+		clear(s.fSH)
+		clear(s.bSH)
 		s.epoch = 1
 		return 1
 	}
@@ -320,11 +319,12 @@ func pathHeapPop(h []pathHeapEntry) ([]pathHeapEntry, pathHeapEntry) {
 
 // pathHeapClean pops stale entries (settled nodes or superseded keys) so the
 // heap top is a live lower bound on every unsettled node's distance.
-func pathHeapClean(h []pathHeapEntry, state []uint32, cost []uint64, hops []uint32, settled uint32) []pathHeapEntry {
+func pathHeapClean(h []pathHeapEntry, sh, cost []uint64, settled uint32) []pathHeapEntry {
 	for len(h) > 0 {
 		t := h[0]
 		node := t.node()
-		if state[node] != settled && cost[node] == t.cost && hops[node] == t.hops() {
+		v := sh[node]
+		if uint32(v) != settled && cost[node] == t.cost && uint32(v>>32) == t.hops() {
 			return h
 		}
 		h, _ = pathHeapPop(h)
@@ -380,16 +380,13 @@ func (p *pathSearch) bfs(src, dst uint32, path []uint32) ([]uint32, uint64, bool
 	s := p.s
 	e := p.e
 	n := p.n
-	fState, bState := s.fState, s.bState
-	fHops, bHops := s.fHops, s.bHops
+	fSH, bSH := s.fSH, s.bSH
 	fq, bq := s.fQueue, s.bQueue
 
-	fState[src] = e
-	fHops[src] = 0
+	fSH[src] = uint64(e)
 	fq[0] = src
 	fHead, fTail := 0, 1
-	bState[dst] = e
-	bHops[dst] = 0
+	bSH[dst] = uint64(e)
 	bq[0] = dst
 	bHead, bTail := 0, 1
 
@@ -409,7 +406,8 @@ func (p *pathSearch) bfs(src, dst uint32, path []uint32) ([]uint32, uint64, bool
 			for fHead < levelEnd {
 				u := fq[fHead]
 				fHead++
-				nh := fHops[u] + 1
+				nh := uint32(fSH[u]>>32) + 1
+				nsh := packSH(e, nh)
 				for k := range 2 {
 					out, ok := p.fwdOrient(k)
 					if !ok {
@@ -421,15 +419,14 @@ func (p *pathSearch) bfs(src, dst uint32, path []uint32) ([]uint32, uint64, bool
 							continue
 						}
 						v := edges[i].Target
-						if v >= n || fState[v] >= e {
+						if v >= n || uint32(fSH[v]) >= e {
 							continue
 						}
-						fState[v] = e
-						fHops[v] = nh
+						fSH[v] = nsh
 						fq[fTail] = v
 						fTail++
-						if bState[v] >= e {
-							if c := uint64(nh) + uint64(bHops[v]); c < mu {
+						if bv := bSH[v]; uint32(bv) >= e {
+							if c := uint64(nh) + (bv >> 32); c < mu {
 								mu = c
 								found = true
 							}
@@ -443,7 +440,8 @@ func (p *pathSearch) bfs(src, dst uint32, path []uint32) ([]uint32, uint64, bool
 			for bHead < levelEnd {
 				u := bq[bHead]
 				bHead++
-				nh := bHops[u] + 1
+				nh := uint32(bSH[u]>>32) + 1
+				nsh := packSH(e, nh)
 				for k := range 2 {
 					out, ok := p.bwdOrient(k)
 					if !ok {
@@ -455,15 +453,14 @@ func (p *pathSearch) bfs(src, dst uint32, path []uint32) ([]uint32, uint64, bool
 							continue
 						}
 						v := edges[i].Target
-						if v >= n || bState[v] >= e {
+						if v >= n || uint32(bSH[v]) >= e {
 							continue
 						}
-						bState[v] = e
-						bHops[v] = nh
+						bSH[v] = nsh
 						bq[bTail] = v
 						bTail++
-						if fState[v] >= e {
-							if c := uint64(nh) + uint64(fHops[v]); c < mu {
+						if fv := fSH[v]; uint32(fv) >= e {
+							if c := uint64(nh) + (fv >> 32); c < mu {
 								mu = c
 								found = true
 							}
@@ -484,9 +481,9 @@ func (p *pathSearch) bfs(src, dst uint32, path []uint32) ([]uint32, uint64, bool
 	marked := e + 2
 	for i := bHead - 1; i >= 0; i-- {
 		y := bq[i]
-		hy := uint64(bHops[y])
-		if fState[y] >= e && uint64(fHops[y])+hy == mu {
-			bState[y] = marked
+		hy := bSH[y] >> 32
+		if fv := fSH[y]; uint32(fv) >= e && (fv>>32)+hy == mu {
+			bSH[y] = packSH(marked, uint32(hy))
 			continue
 		}
 	scan:
@@ -504,9 +501,11 @@ func (p *pathSearch) bfs(src, dst uint32, path []uint32) ([]uint32, uint64, bool
 				if u >= n {
 					continue
 				}
-				if (bState[u] == marked && uint64(bHops[u]) == hy+1) ||
-					(fState[u] >= e && uint64(fHops[u])+1+hy == mu) {
-					bState[y] = marked
+				bu := bSH[u]
+				fu := fSH[u]
+				if (uint32(bu) == marked && (bu>>32) == hy+1) ||
+					(uint32(fu) >= e && (fu>>32)+1+hy == mu) {
+					bSH[y] = packSH(marked, uint32(hy))
 					break scan
 				}
 			}
@@ -534,8 +533,10 @@ func (p *pathSearch) bfs(src, dst uint32, path []uint32) ([]uint32, uint64, bool
 				if u >= n || u >= best {
 					continue
 				}
-				if (fState[u] >= e && uint64(fHops[u])+1+g == mu) ||
-					(bState[u] == marked && uint64(bHops[u]) == g+1) {
+				fu := fSH[u]
+				bu := bSH[u]
+				if (uint32(fu) >= e && (fu>>32)+1+g == mu) ||
+					(uint32(bu) == marked && (bu>>32) == g+1) {
 					best = u
 				}
 			}
@@ -562,26 +563,23 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 	s.growCosts(int(n))
 	settled := e + 1
 	marked := e + 2
-	fState, bState := s.fState, s.bState
+	fSH, bSH := s.fSH, s.bSH
 	fCost, bCost := s.fCost, s.bCost
-	fHops, bHops := s.fHops, s.bHops
 	bSettled := s.bQueue
 	nb := 0
 
-	fState[src] = e
+	fSH[src] = uint64(e)
 	fCost[src] = 0
-	fHops[src] = 0
 	fHeap := pathHeapPush(s.fHeap[:0], makePathHeapEntry(0, 0, src))
-	bState[dst] = e
+	bSH[dst] = uint64(e)
 	bCost[dst] = 0
-	bHops[dst] = 0
 	bHeap := pathHeapPush(s.bHeap[:0], makePathHeapEntry(0, 0, dst))
 
 	found := false
 	var muC, muH uint64
 	for {
-		fHeap = pathHeapClean(fHeap, fState, fCost, fHops, settled)
-		bHeap = pathHeapClean(bHeap, bState, bCost, bHops, settled)
+		fHeap = pathHeapClean(fHeap, fSH, fCost, settled)
+		bHeap = pathHeapClean(bHeap, bSH, bCost, settled)
 		if len(fHeap) == 0 || len(bHeap) == 0 {
 			break
 		}
@@ -598,8 +596,9 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 			var top pathHeapEntry
 			fHeap, top = pathHeapPop(fHeap)
 			u := top.node()
-			fState[u] = settled
-			kc, kh := fCost[u], fHops[u]
+			kh := uint32(fSH[u] >> 32)
+			fSH[u] = packSH(settled, kh)
+			kc := fCost[u]
 			for k := range 2 {
 				out, ok := p.fwdOrient(k)
 				if !ok {
@@ -619,19 +618,19 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 						continue
 					}
 					nc, nh := kc+w, kh+1
-					if bState[v] >= e && bCost[v] < math.MaxUint64-nc {
-						cc, ch := nc+bCost[v], uint64(nh)+uint64(bHops[v])
+					if bv := bSH[v]; uint32(bv) >= e && bCost[v] < math.MaxUint64-nc {
+						cc, ch := nc+bCost[v], uint64(nh)+(bv>>32)
 						if !found || pathKeyLess(cc, ch, muC, muH) {
 							muC, muH, found = cc, ch, true
 						}
 					}
-					if fState[v] == settled {
+					fv := fSH[v]
+					if uint32(fv) == settled {
 						continue
 					}
-					if fState[v] < e || pathKeyLess(nc, uint64(nh), fCost[v], uint64(fHops[v])) {
-						fState[v] = e
+					if uint32(fv) < e || pathKeyLess(nc, uint64(nh), fCost[v], fv>>32) {
+						fSH[v] = packSH(e, nh)
 						fCost[v] = nc
-						fHops[v] = nh
 						fHeap = pathHeapPush(fHeap, makePathHeapEntry(nc, nh, v))
 					}
 				}
@@ -640,10 +639,11 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 			var top pathHeapEntry
 			bHeap, top = pathHeapPop(bHeap)
 			u := top.node()
-			bState[u] = settled
+			kh := uint32(bSH[u] >> 32)
+			bSH[u] = packSH(settled, kh)
 			bSettled[nb] = u
 			nb++
-			kc, kh := bCost[u], bHops[u]
+			kc := bCost[u]
 			for k := range 2 {
 				out, ok := p.bwdOrient(k)
 				if !ok {
@@ -663,19 +663,19 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 						continue
 					}
 					nc, nh := kc+w, kh+1
-					if fState[v] >= e && fCost[v] < math.MaxUint64-nc {
-						cc, ch := nc+fCost[v], uint64(nh)+uint64(fHops[v])
+					if fv := fSH[v]; uint32(fv) >= e && fCost[v] < math.MaxUint64-nc {
+						cc, ch := nc+fCost[v], uint64(nh)+(fv>>32)
 						if !found || pathKeyLess(cc, ch, muC, muH) {
 							muC, muH, found = cc, ch, true
 						}
 					}
-					if bState[v] == settled {
+					bv := bSH[v]
+					if uint32(bv) == settled {
 						continue
 					}
-					if bState[v] < e || pathKeyLess(nc, uint64(nh), bCost[v], uint64(bHops[v])) {
-						bState[v] = e
+					if uint32(bv) < e || pathKeyLess(nc, uint64(nh), bCost[v], bv>>32) {
+						bSH[v] = packSH(e, nh)
 						bCost[v] = nc
-						bHops[v] = nh
 						bHeap = pathHeapPush(bHeap, makePathHeapEntry(nc, nh, v))
 					}
 				}
@@ -697,9 +697,9 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 	// labels.
 	for i := nb - 1; i >= 0; i-- {
 		y := bSettled[i]
-		yc, yh := bCost[y], uint64(bHops[y])
-		if fState[y] >= e && sum3Eq(fCost[y], yc, 0, muC) && uint64(fHops[y])+yh == muH {
-			bState[y] = marked
+		yc, yh := bCost[y], bSH[y]>>32
+		if fy := fSH[y]; uint32(fy) >= e && sum3Eq(fCost[y], yc, 0, muC) && (fy>>32)+yh == muH {
+			bSH[y] = packSH(marked, uint32(yh))
 			continue
 		}
 	scan:
@@ -718,12 +718,12 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 					continue
 				}
 				w := p.stepWeight(edges[j], y)
-				if bState[u] == marked && uint64(bHops[u]) == yh+1 && sum3Eq(w, yc, 0, bCost[u]) {
-					bState[y] = marked
+				if bu := bSH[u]; uint32(bu) == marked && (bu>>32) == yh+1 && sum3Eq(w, yc, 0, bCost[u]) {
+					bSH[y] = packSH(marked, uint32(yh))
 					break scan
 				}
-				if fState[u] >= e && uint64(fHops[u])+1+yh == muH && sum3Eq(fCost[u], w, yc, muC) {
-					bState[y] = marked
+				if fu := fSH[u]; uint32(fu) >= e && (fu>>32)+1+yh == muH && sum3Eq(fCost[u], w, yc, muC) {
+					bSH[y] = packSH(marked, uint32(yh))
 					break scan
 				}
 			}
@@ -752,8 +752,10 @@ func (p *pathSearch) dijkstra(src, dst uint32, path []uint32) ([]uint32, uint64,
 					continue
 				}
 				w := p.stepWeight(edges[j], v)
-				if (fState[u] >= e && uint64(fHops[u])+1+gH == muH && sum3Eq(fCost[u], w, gC, muC)) ||
-					(bState[u] == marked && uint64(bHops[u]) == gH+1 && sum3Eq(w, gC, 0, bCost[u])) {
+				fu := fSH[u]
+				bu := bSH[u]
+				if (uint32(fu) >= e && (fu>>32)+1+gH == muH && sum3Eq(fCost[u], w, gC, muC)) ||
+					(uint32(bu) == marked && (bu>>32) == gH+1 && sum3Eq(w, gC, 0, bCost[u])) {
 					best = u
 					bestW = w
 				}

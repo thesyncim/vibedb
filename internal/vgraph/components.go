@@ -14,8 +14,10 @@ import (
 //
 // A scratch is not safe for concurrent use; give each goroutine its own.
 type ComponentScratch struct {
-	a      []uint32
-	b      []uint32
+	// ab packs two 32-bit per-node fields into one 64-bit word (same 8 B/node):
+	//   - SCC: low 32 = index, high 32 = lowlink
+	//   - WCC: low 32 = parent, high 32 = size (or output write cursor)
+	ab     []uint64
 	c      []uint32
 	frames []componentFrame
 }
@@ -34,14 +36,68 @@ func (s *ComponentScratch) Prepare(nodeCount uint32) {
 }
 
 func (s *ComponentScratch) grow(n int) {
-	if len(s.a) < n {
-		s.a = make([]uint32, n)
-	}
-	if len(s.b) < n {
-		s.b = make([]uint32, n)
+	if len(s.ab) < n {
+		s.ab = make([]uint64, n)
 	}
 	if len(s.c) < n {
 		s.c = make([]uint32, n)
+	}
+}
+
+func packCompPair(lo, hi uint32) uint64 {
+	return uint64(lo) | (uint64(hi) << 32)
+}
+
+func emitComponentMembers(ab []uint64, stack []uint32, sp int, root, n uint32, members []uint32) ([]uint32, int) {
+	start := len(members)
+	for {
+		sp--
+		w := stack[sp]
+		ab[w] = math.MaxUint32
+		members = append(members, w)
+		if w == root {
+			break
+		}
+	}
+	k := len(members) - start
+	if k == int(n) {
+		out := members[start:]
+		for i := range out {
+			out[i] = uint32(i)
+		}
+		return members, sp
+	}
+	const compMark = math.MaxUint32 - 1
+	if k >= 256 && uint64(k)*16 >= uint64(n) && n < compMark {
+		out := members[start:]
+		for _, w := range out {
+			ab[w] = compMark
+		}
+		pos := 0
+		for v := range n {
+			if uint32(ab[v]) == compMark {
+				ab[v] = math.MaxUint32
+				out[pos] = v
+				pos++
+			}
+		}
+		return members, sp
+	}
+	if k > 1 {
+		slices.Sort(members[start:])
+	}
+	return members, sp
+}
+
+func wccFind(ab []uint64, x uint32) uint32 {
+	for {
+		px := uint32(ab[x])
+		if px == x {
+			return x
+		}
+		ppx := uint32(ab[px])
+		ab[x] = (ab[x] &^ 0xffffffff) | uint64(ppx)
+		x = ppx
 	}
 }
 
@@ -160,12 +216,11 @@ func (base *Reader) stronglyConnectedComponentsInto(
 		scratch = &ComponentScratch{}
 	}
 	scratch.grow(int(n))
-	// index[v]: 0 = unvisited, MaxUint32 = assigned to a finished component,
-	// otherwise the DFS discovery index (1-based) of a node still on the stack.
-	index := scratch.a[:n]
-	low := scratch.b[:n]
+	// ab[v]: low 32 = index (0 unvisited, MaxUint32 finished, 1..n on stack),
+	// high 32 = lowlink.
+	ab := scratch.ab[:n]
 	stack := scratch.c[:n]
-	clear(index)
+	clear(ab)
 	sp := 0
 	frames := scratch.frames[:0]
 	filterZero := filter.IsZero()
@@ -179,11 +234,10 @@ func (base *Reader) stronglyConnectedComponentsInto(
 		typeOnly := !filterZero && filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0
 		ft := filter.Type
 		for root := range n {
-			if index[root] != 0 {
+			if uint32(ab[root]) != 0 {
 				continue
 			}
-			index[root] = next
-			low[root] = next
+			ab[root] = packCompPair(next, next)
 			next++
 			stack[sp] = root
 			sp++
@@ -196,7 +250,9 @@ func (base *Reader) stronglyConnectedComponentsInto(
 				top := len(frames) - 1
 				u := frames[top].node
 				cur := frames[top].cursor
-				lowU := low[u]
+				uInfo := ab[u]
+				indexU := uint32(uInfo)
+				lowU := uint32(uInfo >> 32)
 				pushed := false
 				if u < limit {
 					end := outOffsets[u+1]
@@ -207,12 +263,11 @@ func (base *Reader) stronglyConnectedComponentsInto(
 							if v >= n {
 								continue
 							}
-							iv := index[v]
+							iv := uint32(ab[v])
 							if iv == 0 {
-								low[u] = lowU
+								ab[u] = packCompPair(indexU, lowU)
 								frames[top].cursor = cur
-								index[v] = next
-								low[v] = next
+								ab[v] = packCompPair(next, next)
 								next++
 								stack[sp] = v
 								sp++
@@ -239,12 +294,11 @@ func (base *Reader) stronglyConnectedComponentsInto(
 							if v >= n {
 								continue
 							}
-							iv := index[v]
+							iv := uint32(ab[v])
 							if iv == 0 {
-								low[u] = lowU
+								ab[u] = packCompPair(indexU, lowU)
 								frames[top].cursor = cur
-								index[v] = next
-								low[v] = next
+								ab[v] = packCompPair(next, next)
 								next++
 								stack[sp] = v
 								sp++
@@ -271,12 +325,11 @@ func (base *Reader) stronglyConnectedComponentsInto(
 							if v >= n {
 								continue
 							}
-							iv := index[v]
+							iv := uint32(ab[v])
 							if iv == 0 {
-								low[u] = lowU
+								ab[u] = packCompPair(indexU, lowU)
 								frames[top].cursor = cur
-								index[v] = next
-								low[v] = next
+								ab[v] = packCompPair(next, next)
 								next++
 								stack[sp] = v
 								sp++
@@ -294,7 +347,7 @@ func (base *Reader) stronglyConnectedComponentsInto(
 						}
 					}
 					if !pushed {
-						low[u] = lowU
+						ab[u] = packCompPair(indexU, lowU)
 					}
 				}
 				if pushed {
@@ -302,24 +355,14 @@ func (base *Reader) stronglyConnectedComponentsInto(
 				}
 				frames = frames[:top]
 				if top > 0 {
-					if parent := frames[top-1].node; low[u] < low[parent] {
-						low[parent] = low[u]
+					parent := frames[top-1].node
+					pInfo := ab[parent]
+					if pLow := uint32(pInfo >> 32); lowU < pLow {
+						ab[parent] = packCompPair(uint32(pInfo), lowU)
 					}
 				}
-				if low[u] == index[u] {
-					start := len(members)
-					for {
-						sp--
-						w := stack[sp]
-						index[w] = math.MaxUint32
-						members = append(members, w)
-						if w == u {
-							break
-						}
-					}
-					if len(members)-start > 1 {
-						slices.Sort(members[start:])
-					}
+				if lowU == indexU {
+					members, sp = emitComponentMembers(ab, stack, sp, u, n, members)
 					offsets = append(offsets, uint32(len(members)-m0))
 				}
 			}
@@ -329,11 +372,10 @@ func (base *Reader) stronglyConnectedComponentsInto(
 	}
 
 	for root := range n {
-		if index[root] != 0 {
+		if uint32(ab[root]) != 0 {
 			continue
 		}
-		index[root] = next
-		low[root] = next
+		ab[root] = packCompPair(next, next)
 		next++
 		stack[sp] = root
 		sp++
@@ -342,7 +384,9 @@ func (base *Reader) stronglyConnectedComponentsInto(
 			top := len(frames) - 1
 			u := frames[top].node
 			cur := frames[top].cursor
-			lowU := low[u]
+			uInfo := ab[u]
+			indexU := uint32(uInfo)
+			lowU := uint32(uInfo >> 32)
 			pushed := false
 			oc := base.outCursor(delta, u)
 			total := oc.len()
@@ -356,12 +400,11 @@ func (base *Reader) stronglyConnectedComponentsInto(
 				if v >= n {
 					continue
 				}
-				iv := index[v]
+				iv := uint32(ab[v])
 				if iv == 0 {
-					low[u] = lowU
+					ab[u] = packCompPair(indexU, lowU)
 					frames[top].cursor = cur
-					index[v] = next
-					low[v] = next
+					ab[v] = packCompPair(next, next)
 					next++
 					stack[sp] = v
 					sp++
@@ -374,31 +417,21 @@ func (base *Reader) stronglyConnectedComponentsInto(
 				}
 			}
 			if !pushed {
-				low[u] = lowU
+				ab[u] = packCompPair(indexU, lowU)
 			}
 			if pushed {
 				continue
 			}
 			frames = frames[:top]
 			if top > 0 {
-				if parent := frames[top-1].node; low[u] < low[parent] {
-					low[parent] = low[u]
+				parent := frames[top-1].node
+				pInfo := ab[parent]
+				if pLow := uint32(pInfo >> 32); lowU < pLow {
+					ab[parent] = packCompPair(uint32(pInfo), lowU)
 				}
 			}
-			if low[u] == index[u] {
-				start := len(members)
-				for {
-					sp--
-					w := stack[sp]
-					index[w] = math.MaxUint32
-					members = append(members, w)
-					if w == u {
-						break
-					}
-				}
-				if len(members)-start > 1 {
-					slices.Sort(members[start:])
-				}
+			if lowU == indexU {
+				members, sp = emitComponentMembers(ab, stack, sp, u, n, members)
 				offsets = append(offsets, uint32(len(members)-m0))
 			}
 		}
@@ -423,18 +456,10 @@ func (base *Reader) weaklyConnectedComponentsInto(
 		scratch = &ComponentScratch{}
 	}
 	scratch.grow(int(n))
-	parent := scratch.a[:n]
-	size := scratch.b[:n]
+	// ab[x]: low 32 = parent, high 32 = size (or output write cursor in final pass).
+	ab := scratch.ab[:n]
 	for i := range n {
-		parent[i] = i
-		size[i] = 1
-	}
-	find := func(x uint32) uint32 {
-		for parent[x] != x {
-			parent[x] = parent[parent[x]]
-			x = parent[x]
-		}
-		return x
+		ab[i] = packCompPair(i, 1)
 	}
 	filterZero := filter.IsZero()
 	if delta == nil && base != nil && len(base.outOffsets) > 0 {
@@ -450,21 +475,25 @@ func (base *Reader) weaklyConnectedComponentsInto(
 				}
 				edges := outEdges[start:end]
 				start = end
-				ru := find(u)
+				ru := wccFind(ab, u)
+				ruSize := ab[ru] >> 32
 				for i := range edges {
 					v := edges[i].Target
-					if v >= n || v == u || parent[v] == ru {
+					if v >= n || v == u || uint32(ab[v]) == ru {
 						continue
 					}
-					rv := find(v)
+					rv := wccFind(ab, v)
 					if ru == rv {
 						continue
 					}
-					if size[ru] < size[rv] {
+					rvSize := ab[rv] >> 32
+					if ruSize < rvSize {
 						ru, rv = rv, ru
+						ruSize, rvSize = rvSize, ruSize
 					}
-					parent[rv] = ru
-					size[ru] += size[rv]
+					ruSize += rvSize
+					ab[rv] = uint64(ru)
+					ab[ru] = packCompPair(ru, uint32(ruSize))
 				}
 			}
 		} else if filter.HasType && !filter.HasMaxFromDay && filter.MinConfidence == 0 {
@@ -477,24 +506,37 @@ func (base *Reader) weaklyConnectedComponentsInto(
 				}
 				edges := outEdges[start:end]
 				start = end
-				ru := find(u)
+				var ru uint32
+				var ruSize uint64
+				haveRU := false
 				for i := range edges {
 					if edges[i].Type != ft {
 						continue
 					}
 					v := edges[i].Target
-					if v >= n || v == u || parent[v] == ru {
+					if v >= n || v == u {
 						continue
 					}
-					rv := find(v)
+					if !haveRU {
+						ru = wccFind(ab, u)
+						ruSize = ab[ru] >> 32
+						haveRU = true
+					}
+					if uint32(ab[v]) == ru {
+						continue
+					}
+					rv := wccFind(ab, v)
 					if ru == rv {
 						continue
 					}
-					if size[ru] < size[rv] {
+					rvSize := ab[rv] >> 32
+					if ruSize < rvSize {
 						ru, rv = rv, ru
+						ruSize, rvSize = rvSize, ruSize
 					}
-					parent[rv] = ru
-					size[ru] += size[rv]
+					ruSize += rvSize
+					ab[rv] = uint64(ru)
+					ab[ru] = packCompPair(ru, uint32(ruSize))
 				}
 			}
 		} else {
@@ -506,30 +548,44 @@ func (base *Reader) weaklyConnectedComponentsInto(
 				}
 				edges := outEdges[start:end]
 				start = end
-				ru := find(u)
+				var ru uint32
+				var ruSize uint64
+				haveRU := false
 				for i := range edges {
 					if !filter.Matches(edges[i]) {
 						continue
 					}
 					v := edges[i].Target
-					if v >= n || v == u || parent[v] == ru {
+					if v >= n || v == u {
 						continue
 					}
-					rv := find(v)
+					if !haveRU {
+						ru = wccFind(ab, u)
+						ruSize = ab[ru] >> 32
+						haveRU = true
+					}
+					if uint32(ab[v]) == ru {
+						continue
+					}
+					rv := wccFind(ab, v)
 					if ru == rv {
 						continue
 					}
-					if size[ru] < size[rv] {
+					rvSize := ab[rv] >> 32
+					if ruSize < rvSize {
 						ru, rv = rv, ru
+						ruSize, rvSize = rvSize, ruSize
 					}
-					parent[rv] = ru
-					size[ru] += size[rv]
+					ruSize += rvSize
+					ab[rv] = uint64(ru)
+					ab[ru] = packCompPair(ru, uint32(ruSize))
 				}
 			}
 		}
 	} else {
 		for u := range n {
-			ru := find(u)
+			ru := wccFind(ab, u)
+			ruSize := ab[ru] >> 32
 			oc := base.outCursor(delta, u)
 			total := oc.len()
 			for i := uint64(0); i < total; i++ {
@@ -541,41 +597,49 @@ func (base *Reader) weaklyConnectedComponentsInto(
 				if v >= n || v == u {
 					continue
 				}
-				rv := find(v)
+				rv := wccFind(ab, v)
 				if ru == rv {
 					continue
 				}
-				if size[ru] < size[rv] {
+				rvSize := ab[rv] >> 32
+				if ruSize < rvSize {
 					ru, rv = rv, ru
+					ruSize, rvSize = rvSize, ruSize
 				}
-				parent[rv] = ru
-				size[ru] += size[rv]
+				ruSize += rvSize
+				ab[rv] = uint64(ru)
+				ab[ru] = packCompPair(ru, uint32(ruSize))
 			}
 		}
 	}
 
 	// Scan nodes ascending: a component is first met at its smallest member.
-	// Mark its root with InvalidNodeID and reuse size[r] as the write cursor.
+	// Mark its root with InvalidNodeID and reuse the high 32 bits as write cursor.
 	members = slices.Grow(members, int(n))[:m0+int(n)]
 	out := members[m0:]
 	var cursor uint32
 	for i := range n {
 		r := i
-		for parent[r] != r && parent[r] != InvalidNodeID {
-			r = parent[r]
+		for {
+			pr := uint32(ab[r])
+			if pr == r || pr == InvalidNodeID {
+				break
+			}
+			r = pr
 		}
 		if r != i {
-			parent[i] = r
+			ab[i] = (ab[i] &^ 0xffffffff) | uint64(r)
 		}
-		if parent[r] == r {
-			parent[r] = InvalidNodeID
-			sz := size[r]
-			size[r] = cursor // size slot now holds the component's write cursor
+		rInfo := ab[r]
+		pos := uint32(rInfo >> 32)
+		if uint32(rInfo) == r {
+			sz := pos
+			pos = cursor
 			cursor += sz
 			offsets = append(offsets, cursor)
 		}
-		out[size[r]] = i
-		size[r]++
+		out[pos] = i
+		ab[r] = packCompPair(InvalidNodeID, pos+1)
 	}
 	return members, offsets
 }
