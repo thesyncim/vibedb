@@ -63,13 +63,15 @@ func stagePortable(ctx context.Context, db vibedb.DB, path string) (err error) {
 				return e
 			}
 			ddl := "ALTER TABLE " + ident(t.Name) + " ADD CONSTRAINT " + ident(fk.Name) + " FOREIGN KEY (" + cols + ") REFERENCES " + ident(fk.RefTable) + " (" + ref + ")"
-			for i, action := range []string{fk.OnDelete, fk.OnUpdate} {
+			actions := [2]string{fk.OnDelete, fk.OnUpdate}
+			clauses := [2]string{" ON DELETE ", " ON UPDATE "}
+			for i, action := range actions {
 				a := strings.ToUpper(strings.ReplaceAll(action, "_", " "))
 				switch a {
 				case "", "NO ACTION":
 					continue
 				case "CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT":
-					ddl += []string{" ON DELETE ", " ON UPDATE "}[i] + a
+					ddl += clauses[i] + a
 				default:
 					return fmt.Errorf("invalid referential action %q", action)
 				}

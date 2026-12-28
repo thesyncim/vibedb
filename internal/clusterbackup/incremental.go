@@ -8,6 +8,8 @@ import (
 	"os"
 	"slices"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // BackupPublishOptions configures content-addressed chunk deduplication,
@@ -149,7 +151,11 @@ func (r *BackupRepository) collectChunked(
 		r.mu.Unlock()
 		return Certificate{}, ErrRepository
 	}
-	for _, rec := range r.records {
+	for i := range r.records {
+		rec := &r.records[i]
+		if !rec.live {
+			continue
+		}
 		if rec.certificate.Operation == operation {
 			if rec.certificate.CatalogGeneration == authority.Generation &&
 				rec.certificate.CatalogDigest == authority.Digest &&
@@ -164,11 +170,11 @@ func (r *BackupRepository) collectChunked(
 			return Certificate{}, ErrCatalogCut
 		}
 	}
-	if _, busy := r.inFlightOps[operation]; busy {
+	if r.inFlightOps.Has(operation[:]) {
 		r.mu.Unlock()
 		return Certificate{}, ErrRepository
 	}
-	if len(r.records) >= r.limits.MaxBackups || len(sources) > r.limits.MaxArtifacts-r.artifacts {
+	if r.recordCountLocked() >= r.limits.MaxBackups || len(sources) > r.limits.MaxArtifacts-r.artifacts {
 		r.mu.Unlock()
 		return Certificate{}, ErrBound
 	}
@@ -179,7 +185,7 @@ func (r *BackupRepository) collectChunked(
 	}
 
 	// Load compatible resumable checkpoint if Resumable is enabled.
-	resumedByIdx := make(map[int]resumableGroupState)
+	var resumedByIdx []int
 	var resumeCP resumableCheckpoint
 	if opts.IO.Resumable {
 		resumeCP = resumableCheckpoint{
@@ -192,7 +198,7 @@ func (r *BackupRepository) collectChunked(
 			ChunkBytes:        uint32(chunkBytes),
 			CompressLZ4:       opts.CompressLZ4,
 		}
-		if existingCP, ok := r.resumes[operation]; ok &&
+		if existingCP, ok := r.resumeGetLocked(operation); ok &&
 			existingCP.ParentBackupID == opts.ParentBackupID &&
 			existingCP.CatalogGeneration == authority.Generation &&
 			existingCP.CatalogDigest == authority.Digest &&
@@ -201,13 +207,17 @@ func (r *BackupRepository) collectChunked(
 			existingCP.ChunkBytes == uint32(chunkBytes) &&
 			existingCP.CompressLZ4 == opts.CompressLZ4 {
 			resumeCP = existingCP
-			for _, item := range existingCP.Completed {
-				resumedByIdx[int(item.GroupIndex)] = item
+			resumedByIdx = make([]int, len(sources))
+			for i := range resumedByIdx {
+				resumedByIdx[i] = -1
+			}
+			for ci, item := range existingCP.Completed {
+				resumedByIdx[int(item.GroupIndex)] = ci
 			}
 		}
 	}
 
-	r.inFlightOps[operation] = struct{}{}
+	r.inFlightOps.Add(operation[:])
 	maxArtifactBytes := r.limits.MaxArtifactBytes
 	r.mu.Unlock()
 
@@ -229,21 +239,17 @@ func (r *BackupRepository) collectChunked(
 	defer func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		delete(r.inFlightOps, operation)
+		r.inFlightOps.Delete(operation[:])
 		stagedMu.Lock()
 		hashes := allStagedHashes
 		stagedMu.Unlock()
 		removedAny := false
 		for _, h := range hashes {
-			if r.stagingChunks[h] > 1 {
-				r.stagingChunks[h]--
-			} else {
-				delete(r.stagingChunks, h)
-			}
+			decChunkPin(&r.stagingChunks, h)
 			if !committed && !r.closed && !r.failed && r.root != nil {
-				if _, live := r.chunks[h]; !live &&
-					r.activeChunkPins[h] == 0 &&
-					r.stagingChunks[h] == 0 &&
+				if !r.chunks.Has(h[:]) &&
+					chunkPinCount(&r.activeChunkPins, h) == 0 &&
+					chunkPinCount(&r.stagingChunks, h) == 0 &&
 					!r.isChunkPinnedByResumeLocked(h) {
 					_ = r.root.Remove(chunkName(h))
 					removedAny = true
@@ -258,17 +264,19 @@ func (r *BackupRepository) collectChunked(
 	results := make([]groupChunkResult, len(sources))
 	limiter := NewRateLimiter(opts.IO.BytesPerSecond, opts.IO.BurstBytes)
 	var createdByOpMu sync.Mutex
-	createdByOp := make(map[[sha256.Size]byte]chunkMeta)
+	var createdByOp bytemap.Table[chunkMeta]
+	defer createdByOp.Close()
 	var resumeMu sync.Mutex
 
 	// Pre-populate resumed groups and unchanged known-cut parent-reusable groups.
 	pendingIndices := make([]int, 0, len(sources))
 	for i := range sources {
-		if resumed, ok := resumedByIdx[i]; ok {
+		if resumedByIdx != nil && resumedByIdx[i] >= 0 {
+			resumed := resumeCP.Completed[resumedByIdx[i]]
 			r.mu.Lock()
 			staged := make([][sha256.Size]byte, 0, len(resumed.Recipe.Chunks))
 			for _, entry := range resumed.Recipe.Chunks {
-				r.stagingChunks[entry.ChunkHash]++
+				incChunkPin(&r.stagingChunks, entry.ChunkHash)
 				staged = append(staged, entry.ChunkHash)
 			}
 			r.mu.Unlock()
@@ -371,7 +379,7 @@ func (r *BackupRepository) collectChunked(
 							compBuf:       sc.compBuf[:0],
 							lz4Comp:       &sc.comp,
 							codecScratch:  sc,
-							createdByOp:   createdByOp,
+							createdByOp:   &createdByOp,
 							createdByOpMu: &createdByOpMu,
 						}
 						defer func() {
@@ -499,41 +507,43 @@ func (r *BackupRepository) collectChunked(
 	if r.closed || r.failed {
 		return Certificate{}, ErrRepository
 	}
-	if _, exists := r.records[certificate.Digest]; exists {
+	if r.recordIdx.Has(certificate.Digest[:]) {
 		committed = true
 		return certificate, nil
 	}
 	if opts.ParentBackupID != ([sha256.Size]byte{}) {
-		if _, exists := r.records[opts.ParentBackupID]; !exists {
+		if !r.recordIdx.Has(opts.ParentBackupID[:]) {
 			return Certificate{}, ErrInvalidChain
 		}
 	}
-	if len(r.records) >= r.limits.MaxBackups || len(cuts) > r.limits.MaxArtifacts-r.artifacts {
+	if r.recordCountLocked() >= r.limits.MaxBackups || len(cuts) > r.limits.MaxArtifacts-r.artifacts {
 		return Certificate{}, ErrBound
 	}
 
 	// Compute exact net new chunk disk bytes needed for this backup.
-	newChunksToAdd := make(map[[sha256.Size]byte]chunkMeta)
-	refIncrements := make(map[[sha256.Size]byte]int)
+	var newChunksToAdd bytemap.Table[chunkMeta]
+	defer newChunksToAdd.Close()
+	var refIncrements bytemap.Table[int]
+	defer refIncrements.Close()
 	var addedChunkBytes uint64
 	for _, res := range results {
 		if res.recipe.HasParentRef {
 			continue
 		}
 		for _, entry := range res.recipe.Chunks {
-			if _, exists := r.chunks[entry.ChunkHash]; !exists {
-				if _, queued := newChunksToAdd[entry.ChunkHash]; !queued {
-					newChunksToAdd[entry.ChunkHash] = chunkMeta{
+			if !r.chunks.Has(entry.ChunkHash[:]) {
+				if !newChunksToAdd.Has(entry.ChunkHash[:]) {
+					newChunksToAdd.Put(entry.ChunkHash[:], chunkMeta{
 						storedBytes: uint64(entry.StoredBytes),
 						rawBytes:    entry.RawBytes,
-					}
+					})
 					if uint64(entry.StoredBytes) > r.limits.MaxDiskBytes-addedChunkBytes {
 						return Certificate{}, ErrBound
 					}
 					addedChunkBytes += uint64(entry.StoredBytes)
 				}
 			}
-			refIncrements[entry.ChunkHash]++
+			incChunkPin(&refIncrements, entry.ChunkHash)
 		}
 	}
 	usedDisk := r.diskBytes + r.stagedDiskBytes
@@ -604,31 +614,33 @@ func (r *BackupRepository) collectChunked(
 	}
 
 	// Clean up completed resumable checkpoint if one existed.
-	if _, hadResume := r.resumes[operation]; hadResume {
-		delete(r.resumes, operation)
+	if r.resumeIdx.Has(operation[:]) {
+		r.resumeDeleteLocked(operation)
 		_ = r.root.Remove(resumeName(operation))
 		_ = r.root.Remove(resumeTempName(operation))
 		_ = syncBackupRoot(r.root)
 	}
 
-	for h, meta := range newChunksToAdd {
-		r.chunks[h] = chunkMeta{storedBytes: meta.storedBytes, rawBytes: meta.rawBytes, refs: 0}
-	}
-	for h, inc := range refIncrements {
-		meta := r.chunks[h]
-		meta.refs += inc
-		r.chunks[h] = meta
-	}
-	recipesMap := make(map[int]ChunkRecipe, len(results))
+	newChunksToAdd.Iterate(func(key []byte, meta chunkMeta) bool {
+		r.chunks.Put(key, chunkMeta{storedBytes: meta.storedBytes, rawBytes: meta.rawBytes, refs: 0})
+		return true
+	})
+	refIncrements.Iterate(func(key []byte, inc int) bool {
+		if metaPtr, ok := r.chunks.GetPtr(key); ok {
+			metaPtr.refs += inc
+		}
+		return true
+	})
+	recipes := make([]ChunkRecipe, len(results))
 	for i, res := range results {
-		recipesMap[i] = res.recipe
+		recipes[i] = res.recipe
 	}
-	r.records[certificate.Digest] = backupRecord{
+	r.recordPutLocked(certificate.Digest, backupRecord{
 		certificate: certificate,
 		rawBytes:    ownBytes,
-		recipes:     recipesMap,
+		recipes:     recipes,
 		isChunked:   true,
-	}
+	})
 	r.artifacts += len(cuts)
 	r.chunkBytes += addedChunkBytes
 	r.diskBytes += ownBytes + addedChunkBytes

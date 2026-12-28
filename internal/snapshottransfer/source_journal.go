@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
 	"hash/crc32"
 	"io"
 	"io/fs"
@@ -13,6 +12,8 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/crc32c"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -35,7 +36,8 @@ type SourceFileJournal struct {
 	root       *os.Root
 	lock       *os.File
 	maxRecords int
-	records    map[[32]byte]SourceControlRecord
+	recordIdx  bytemap.Table[int]
+	records    []SourceControlRecord
 	closed     bool
 }
 
@@ -70,8 +72,9 @@ func OpenSourceFileJournal(path string, maxRecords int) (*SourceFileJournal, err
 	}
 	journal := &SourceFileJournal{
 		root: root, lock: lock, maxRecords: maxRecords,
-		records: make(map[[32]byte]SourceControlRecord, maxRecords),
+		records: make([]SourceControlRecord, 0, maxRecords),
 	}
+	journal.recordIdx.Reserve(maxRecords)
 	if err = journal.recover(); err != nil {
 		_ = journal.Close()
 		return nil, err
@@ -94,11 +97,11 @@ func (journal *SourceFileJournal) ReadSourceExport(
 	if journal.closed {
 		return SourceControlRecord{}, ErrSourceControl
 	}
-	record, found := journal.records[operation]
+	idx, found := journal.recordIdx.Get(operation[:])
 	if !found {
 		return SourceControlRecord{}, ErrSourceMissing
 	}
-	return record, nil
+	return journal.records[idx], nil
 }
 
 func (journal *SourceFileJournal) PublishSourceExport(
@@ -118,7 +121,11 @@ func (journal *SourceFileJournal) PublishSourceExport(
 		return ErrSourceControl
 	}
 	operation := record.Request.Operation
-	current, found := journal.records[operation]
+	idx, found := journal.recordIdx.Get(operation[:])
+	var current SourceControlRecord
+	if found {
+		current = journal.records[idx]
+	}
 	if expected == 0 && found || expected != 0 && (!found || current.Revision != expected) {
 		return ErrSourceConflict
 	}
@@ -140,7 +147,12 @@ func (journal *SourceFileJournal) PublishSourceExport(
 	if err = writeJournalRecordAtomic(journal.root, name, raw, ErrSourceControl, ErrSourceOutcomeUnknown); err != nil {
 		return err
 	}
-	journal.records[operation] = record
+	if found {
+		journal.records[idx] = record
+	} else {
+		journal.recordIdx.Put(operation[:], len(journal.records))
+		journal.records = append(journal.records, record)
+	}
 	if err = syncRoot(journal.root); err != nil {
 		return errors.Join(ErrSourceOutcomeUnknown, err)
 	}
@@ -166,6 +178,7 @@ func (journal *SourceFileJournal) Close() error {
 	}
 	journal.closed = true
 	err := errors.Join(storeio.UnlockWriter(journal.lock), journal.lock.Close(), journal.root.Close())
+	_ = journal.recordIdx.Close()
 	journal.lock, journal.root, journal.records = nil, nil, nil
 	return err
 }
@@ -216,10 +229,11 @@ func (journal *SourceFileJournal) recover() error {
 		if decodeErr != nil || record.Request.Operation != operation {
 			return errors.Join(ErrSourceControl, decodeErr)
 		}
-		if _, duplicate := journal.records[operation]; duplicate {
+		if journal.recordIdx.Has(operation[:]) {
 			return ErrSourceControl
 		}
-		journal.records[operation] = record
+		journal.recordIdx.Put(operation[:], len(journal.records))
+		journal.records = append(journal.records, record)
 	}
 	if removedTemporary {
 		return syncRoot(journal.root)

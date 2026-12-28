@@ -493,12 +493,12 @@ func TestExportStageCommitRejectsConcurrentFinishingRecord(t *testing.T) {
 	// Install a staged record marked finishing=true for the same ArtifactHash.
 	stageName, _, _, publishedName := artifactNames(descriptor.ArtifactHash)
 	plan.Repository.mu.Lock()
-	plan.Repository.records[descriptor.ArtifactHash] = &record{
+	plan.Repository.recordPutLocked(descriptor.ArtifactHash, &record{
 		descriptor: descriptor,
 		stage:      stageName,
 		published:  publishedName,
 		finishing:  true,
-	}
+	})
 	plan.Repository.mu.Unlock()
 
 	stage, err := plan.Repository.openExportStage()

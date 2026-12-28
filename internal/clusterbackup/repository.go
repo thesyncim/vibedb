@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -59,13 +60,21 @@ type chunkMeta struct {
 }
 
 type backupRecord struct {
+	live              bool
 	certificate       Certificate
 	rawBytes          uint64
 	sidecarBytes      uint64
 	consistent        bool
 	snapshotTimestamp hlc.Timestamp
-	recipes           map[int]ChunkRecipe
+	recipes           []ChunkRecipe
 	isChunked         bool
+}
+
+func (rec backupRecord) hasRecipe(index int) (ChunkRecipe, bool) {
+	if index < 0 || index >= len(rec.recipes) || rec.recipes[index].ArtifactBytes == 0 {
+		return ChunkRecipe{}, false
+	}
+	return rec.recipes[index], true
 }
 
 type BackupRepository struct {
@@ -74,12 +83,16 @@ type BackupRepository struct {
 	root            *os.Root
 	lock            *os.File
 	limits          RepositoryLimits
-	records         map[[sha256.Size]byte]backupRecord
-	chunks          map[[sha256.Size]byte]chunkMeta
-	resumes         map[[sha256.Size]byte]resumableCheckpoint
-	activeChunkPins map[[sha256.Size]byte]int
-	stagingChunks   map[[sha256.Size]byte]int
-	inFlightOps     map[[sha256.Size]byte]struct{}
+	recordIdx       bytemap.Table[int]
+	records         []backupRecord
+	recordFree      []int
+	chunks          bytemap.Table[chunkMeta]
+	resumeIdx       bytemap.Table[int]
+	resumes         []resumableCheckpoint
+	resumeFree      []int
+	activeChunkPins bytemap.Table[int]
+	stagingChunks   bytemap.Table[int]
+	inFlightOps     bytemap.Set
 	artifacts       int
 	diskBytes       uint64
 	chunkBytes      uint64
@@ -89,6 +102,102 @@ type BackupRepository struct {
 	closed          bool
 	failed          bool
 	fault           func(repositoryFault) error
+}
+
+func (r *BackupRepository) recordGetLocked(digest [sha256.Size]byte) (backupRecord, bool) {
+	idx, ok := r.recordIdx.Get(digest[:])
+	if !ok {
+		return backupRecord{}, false
+	}
+	return r.records[idx], true
+}
+
+func (r *BackupRepository) recordSlotLocked(digest [sha256.Size]byte) (int, bool) {
+	return r.recordIdx.Get(digest[:])
+}
+
+func (r *BackupRepository) recordPutLocked(digest [sha256.Size]byte, rec backupRecord) {
+	rec.live = true
+	if idx, ok := r.recordIdx.Get(digest[:]); ok {
+		r.records[idx] = rec
+		return
+	}
+	var idx int
+	if n := len(r.recordFree); n > 0 {
+		idx = r.recordFree[n-1]
+		r.recordFree = r.recordFree[:n-1]
+		r.records[idx] = rec
+	} else {
+		idx = len(r.records)
+		r.records = append(r.records, rec)
+	}
+	r.recordIdx.Put(digest[:], idx)
+}
+
+func (r *BackupRepository) recordDeleteLocked(digest [sha256.Size]byte) {
+	if idx, ok := r.recordIdx.Delete(digest[:]); ok {
+		r.records[idx] = backupRecord{}
+		r.recordFree = append(r.recordFree, idx)
+	}
+}
+
+func (r *BackupRepository) recordCountLocked() int {
+	return r.recordIdx.Len()
+}
+
+func (r *BackupRepository) resumeGetLocked(op [sha256.Size]byte) (resumableCheckpoint, bool) {
+	idx, ok := r.resumeIdx.Get(op[:])
+	if !ok {
+		return resumableCheckpoint{}, false
+	}
+	return r.resumes[idx], true
+}
+
+func (r *BackupRepository) resumePutLocked(op [sha256.Size]byte, cp resumableCheckpoint) {
+	if idx, ok := r.resumeIdx.Get(op[:]); ok {
+		r.resumes[idx] = cp
+		return
+	}
+	var idx int
+	if n := len(r.resumeFree); n > 0 {
+		idx = r.resumeFree[n-1]
+		r.resumeFree = r.resumeFree[:n-1]
+		r.resumes[idx] = cp
+	} else {
+		idx = len(r.resumes)
+		r.resumes = append(r.resumes, cp)
+	}
+	r.resumeIdx.Put(op[:], idx)
+}
+
+func (r *BackupRepository) resumeDeleteLocked(op [sha256.Size]byte) {
+	if idx, ok := r.resumeIdx.Delete(op[:]); ok {
+		r.resumes[idx] = resumableCheckpoint{}
+		r.resumeFree = append(r.resumeFree, idx)
+	}
+}
+
+func incChunkPin(tbl *bytemap.Table[int], hash [sha256.Size]byte) {
+	if p, ok := tbl.GetPtr(hash[:]); ok {
+		*p++
+		return
+	}
+	tbl.Put(hash[:], 1)
+}
+
+func decChunkPin(tbl *bytemap.Table[int], hash [sha256.Size]byte) {
+	if p, ok := tbl.GetPtr(hash[:]); ok {
+		if *p > 1 {
+			*p--
+			return
+		}
+		tbl.Delete(hash[:])
+	}
+}
+
+func chunkPinCount(tbl *bytemap.Table[int], hash [sha256.Size]byte) int {
+	n, _ := tbl.Get(hash[:])
+	return n
 }
 
 type repositoryFault uint8
@@ -171,18 +280,14 @@ func openBackupRepository(path string, limits RepositoryLimits, fault func(repos
 		return nil, errors.Join(ErrRepository, err)
 	}
 	r := &BackupRepository{
-		path:            path,
-		root:            root,
-		lock:            lock,
-		limits:          limits,
-		records:         make(map[[sha256.Size]byte]backupRecord, limits.MaxBackups),
-		chunks:          make(map[[sha256.Size]byte]chunkMeta),
-		resumes:         make(map[[sha256.Size]byte]resumableCheckpoint),
-		activeChunkPins: make(map[[sha256.Size]byte]int),
-		stagingChunks:   make(map[[sha256.Size]byte]int),
-		inFlightOps:     make(map[[sha256.Size]byte]struct{}),
-		fault:           fault,
+		path:    path,
+		root:    root,
+		lock:    lock,
+		limits:  limits,
+		records: make([]backupRecord, 0, limits.MaxBackups),
+		fault:   fault,
 	}
+	r.recordIdx.Reserve(limits.MaxBackups)
 	if err = r.recover(); err != nil {
 		_ = r.Close()
 		return nil, err
@@ -278,10 +383,10 @@ func (r *BackupRepository) Publish(certificate Certificate, artifacts ...Artifac
 		certificate.Digest != [sha256.Size]byte(raw[len(raw)-TrailerBytes:]) || len(artifacts) != len(certificate.Groups) {
 		return errors.Join(ErrCertificate, err)
 	}
-	if _, exists := r.records[certificate.Digest]; exists {
+	if r.recordIdx.Has(certificate.Digest[:]) {
 		return nil
 	}
-	if len(r.records) >= r.limits.MaxBackups || len(artifacts) > r.limits.MaxArtifacts-r.artifacts {
+	if r.recordCountLocked() >= r.limits.MaxBackups || len(artifacts) > r.limits.MaxArtifacts-r.artifacts {
 		return ErrBound
 	}
 	need := uint64(len(raw))
@@ -361,7 +466,7 @@ func (r *BackupRepository) Publish(certificate Certificate, artifacts ...Artifac
 		r.failed = true
 		return err
 	}
-	r.records[certificate.Digest] = backupRecord{certificate: cloneCertificate(certificate), rawBytes: need}
+	r.recordPutLocked(certificate.Digest, backupRecord{certificate: cloneCertificate(certificate), rawBytes: need})
 	r.artifacts += len(artifacts)
 	r.diskBytes += need
 	return nil
@@ -396,14 +501,15 @@ func (r *BackupRepository) PublishedDigest(operation [sha256.Size]byte) ([sha256
 		return digest, false, ErrRepository
 	}
 	found := false
-	for key, rec := range r.records {
-		if rec.certificate.Operation != operation {
+	for i := range r.records {
+		rec := &r.records[i]
+		if !rec.live || rec.certificate.Operation != operation {
 			continue
 		}
 		if found {
 			return [sha256.Size]byte{}, false, ErrCertificate
 		}
-		digest, found = key, true
+		digest, found = rec.certificate.Digest, true
 	}
 	return digest, found, nil
 }
@@ -414,7 +520,7 @@ func (r *BackupRepository) Certificate(digest [sha256.Size]byte) (Certificate, e
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	record, ok := r.records[digest]
+	record, ok := r.recordGetLocked(digest)
 	if r.closed || r.failed || !ok {
 		return Certificate{}, ErrNotFound
 	}
@@ -448,12 +554,16 @@ func (r *BackupRepository) List() ([]BackupSummary, error) {
 	if r.closed || r.failed {
 		return nil, ErrRepository
 	}
-	summaries := make([]BackupSummary, 0, len(r.records))
-	for digest, record := range r.records {
+	summaries := make([]BackupSummary, 0, r.recordCountLocked())
+	for i := range r.records {
+		record := &r.records[i]
+		if !record.live {
+			continue
+		}
 		c := record.certificate
 		summaries = append(summaries, BackupSummary{
 			Operation:         c.Operation,
-			Certificate:       digest,
+			Certificate:       c.Digest,
 			CatalogGeneration: c.CatalogGeneration,
 			Groups:            len(c.Groups),
 			Bytes:             record.rawBytes,
@@ -486,9 +596,10 @@ func (r *BackupRepository) ReleaseOperation(operation [sha256.Size]byte) ([sha25
 	r.mu.RLock()
 	var digest [sha256.Size]byte
 	matches := 0
-	for candidate, record := range r.records {
-		if record.certificate.Operation == operation {
-			digest = candidate
+	for i := range r.records {
+		record := &r.records[i]
+		if record.live && record.certificate.Operation == operation {
+			digest = record.certificate.Digest
 			matches++
 		}
 	}
@@ -515,7 +626,7 @@ func (r *BackupRepository) Release(digest [sha256.Size]byte) error {
 }
 
 func (r *BackupRepository) releaseLocked(digest [sha256.Size]byte) error {
-	record, ok := r.records[digest]
+	record, ok := r.recordGetLocked(digest)
 	if !ok {
 		return ErrNotFound
 	}
@@ -529,7 +640,7 @@ func (r *BackupRepository) releaseLocked(digest [sha256.Size]byte) error {
 		r.failed = true
 		return err
 	}
-	delete(r.records, digest)
+	r.recordDeleteLocked(digest)
 	if r.fault != nil {
 		if err := r.fault(faultAfterReleaseRename); err != nil {
 			r.failed = true
@@ -551,8 +662,9 @@ func (r *BackupRepository) releaseLocked(digest [sha256.Size]byte) error {
 }
 
 func (r *BackupRepository) hasDependentsLocked(digest [sha256.Size]byte) bool {
-	for candidateDigest, rec := range r.records {
-		if candidateDigest == digest {
+	for i := range r.records {
+		rec := &r.records[i]
+		if !rec.live || rec.certificate.Digest == digest {
 			continue
 		}
 		if rec.certificate.ParentBackupID == digest || rec.certificate.BaseBackupID == digest {
@@ -567,27 +679,29 @@ func (r *BackupRepository) hasDependentsLocked(digest [sha256.Size]byte) bool {
 	return false
 }
 
-func (r *BackupRepository) releaseRecipeChunksLocked(recipes map[int]ChunkRecipe) uint64 {
+func (r *BackupRepository) releaseRecipeChunksLocked(recipes []ChunkRecipe) uint64 {
 	var reclaimed uint64
 	removedAny := false
 	for _, recipe := range recipes {
+		if recipe.ArtifactBytes == 0 {
+			continue
+		}
 		for _, entry := range recipe.Chunks {
-			meta, ok := r.chunks[entry.ChunkHash]
+			metaPtr, ok := r.chunks.GetPtr(entry.ChunkHash[:])
 			if !ok {
 				continue
 			}
-			meta.refs--
-			if meta.refs <= 0 {
-				if r.activeChunkPins[entry.ChunkHash] == 0 &&
-					r.stagingChunks[entry.ChunkHash] == 0 &&
+			metaPtr.refs--
+			if metaPtr.refs <= 0 {
+				storedBytes := metaPtr.storedBytes
+				if chunkPinCount(&r.activeChunkPins, entry.ChunkHash) == 0 &&
+					chunkPinCount(&r.stagingChunks, entry.ChunkHash) == 0 &&
 					!r.isChunkPinnedByResumeLocked(entry.ChunkHash) {
 					_ = r.root.Remove(chunkName(entry.ChunkHash))
 					removedAny = true
 				}
-				delete(r.chunks, entry.ChunkHash)
-				reclaimed += meta.storedBytes
-			} else {
-				r.chunks[entry.ChunkHash] = meta
+				r.chunks.Delete(entry.ChunkHash[:])
+				reclaimed += storedBytes
 			}
 		}
 	}
@@ -598,7 +712,11 @@ func (r *BackupRepository) releaseRecipeChunksLocked(recipes map[int]ChunkRecipe
 }
 
 func (r *BackupRepository) isChunkPinnedByResumeLocked(hash [sha256.Size]byte) bool {
-	for _, cp := range r.resumes {
+	for i := range r.resumes {
+		cp := &r.resumes[i]
+		if cp.Operation == ([sha256.Size]byte{}) {
+			continue
+		}
 		for _, item := range cp.Completed {
 			for _, entry := range item.Recipe.Chunks {
 				if entry.ChunkHash == hash {
@@ -638,7 +756,7 @@ func (r *BackupRepository) finishDelete(digest [sha256.Size]byte) error {
 	if err := r.root.Remove(consistentSidecarName(digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := r.root.Remove(consistentSidecarName(digest) + ".tmp"); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := r.root.Remove(formatPrefixDigestSuffix("consistent-", digest, ".cert.tmp")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if err := r.root.Remove(deletingName(digest)); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -654,13 +772,13 @@ func (r *BackupRepository) Stats() RepositoryStats {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return RepositoryStats{
-		Backups:          len(r.records),
+		Backups:          r.recordCountLocked(),
 		Artifacts:        r.artifacts,
 		DiskBytes:        r.diskBytes,
 		BackupCapacity:   r.limits.MaxBackups,
 		ArtifactCapacity: r.limits.MaxArtifacts,
 		DiskCapacity:     r.limits.MaxDiskBytes,
-		UniqueChunks:     len(r.chunks),
+		UniqueChunks:     r.chunks.Len(),
 		ChunkDiskBytes:   r.chunkBytes,
 	}
 }
@@ -676,6 +794,12 @@ func (r *BackupRepository) Close() error {
 	}
 	r.closed = true
 	err := errors.Join(storeio.UnlockWriter(r.lock), r.lock.Close(), r.root.Close())
+	_ = r.recordIdx.Close()
+	_ = r.chunks.Close()
+	_ = r.resumeIdx.Close()
+	_ = r.activeChunkPins.Close()
+	_ = r.stagingChunks.Close()
+	_ = r.inFlightOps.Close()
 	r.lock, r.root = nil, nil
 	return err
 }

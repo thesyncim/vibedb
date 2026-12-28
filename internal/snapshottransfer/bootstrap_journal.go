@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -34,7 +35,8 @@ type BootstrapFileJournal struct {
 	root       *os.Root
 	lock       *os.File
 	maxRecords int
-	records    map[[32]byte]BootstrapRecord
+	recordIdx  bytemap.Table[int]
+	records    []BootstrapRecord
 	closed     bool
 }
 
@@ -68,8 +70,9 @@ func OpenBootstrapFileJournal(path string, maxRecords int) (*BootstrapFileJourna
 	}
 	journal := &BootstrapFileJournal{
 		root: root, lock: lock, maxRecords: maxRecords,
-		records: make(map[[32]byte]BootstrapRecord, maxRecords),
+		records: make([]BootstrapRecord, 0, maxRecords),
 	}
+	journal.recordIdx.Reserve(maxRecords)
 	if err = journal.recover(); err != nil {
 		_ = journal.Close()
 		return nil, err
@@ -92,11 +95,11 @@ func (journal *BootstrapFileJournal) ReadBootstrap(
 	if journal.closed {
 		return BootstrapRecord{}, ErrBootstrapControl
 	}
-	record, found := journal.records[operation]
+	idx, found := journal.recordIdx.Get(operation[:])
 	if !found {
 		return BootstrapRecord{}, ErrBootstrapMissing
 	}
-	return record, nil
+	return journal.records[idx], nil
 }
 
 func (journal *BootstrapFileJournal) PublishBootstrap(
@@ -116,7 +119,11 @@ func (journal *BootstrapFileJournal) PublishBootstrap(
 		return ErrBootstrapControl
 	}
 	operation := record.Request.Operation
-	current, found := journal.records[operation]
+	idx, found := journal.recordIdx.Get(operation[:])
+	var current BootstrapRecord
+	if found {
+		current = journal.records[idx]
+	}
 	if expected == 0 && found || expected != 0 && (!found || current.Revision != expected) {
 		return ErrBootstrapConflict
 	}
@@ -132,7 +139,12 @@ func (journal *BootstrapFileJournal) PublishBootstrap(
 	if err = writeJournalRecordAtomic(journal.root, name, encoded, ErrBootstrapControl, ErrBootstrapOutcomeUnknown); err != nil {
 		return err
 	}
-	journal.records[operation] = record
+	if found {
+		journal.records[idx] = record
+	} else {
+		journal.recordIdx.Put(operation[:], len(journal.records))
+		journal.records = append(journal.records, record)
+	}
 	if err = syncRoot(journal.root); err != nil {
 		return errors.Join(ErrBootstrapOutcomeUnknown, err)
 	}
@@ -151,6 +163,7 @@ func (journal *BootstrapFileJournal) Close() error {
 	journal.closed = true
 	err := errors.Join(storeio.UnlockWriter(journal.lock), journal.lock.Close(), journal.root.Close())
 	journal.lock, journal.root = nil, nil
+	_ = journal.recordIdx.Close()
 	journal.records = nil
 	return err
 }
@@ -198,10 +211,11 @@ func (journal *BootstrapFileJournal) recover() error {
 		if err != nil || record.Request.Operation != operation {
 			return errors.Join(ErrBootstrapControl, err)
 		}
-		if _, duplicate := journal.records[operation]; duplicate {
+		if journal.recordIdx.Has(operation[:]) {
 			return ErrBootstrapControl
 		}
-		journal.records[operation] = record
+		journal.recordIdx.Put(operation[:], len(journal.records))
+		journal.records = append(journal.records, record)
 	}
 	return nil
 }

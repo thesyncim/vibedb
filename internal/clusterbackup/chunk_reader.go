@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"sync"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // chunkedArtifactReader streams a chunked artifact with bounded O(chunkSize)
@@ -36,13 +38,14 @@ func (r *BackupRepository) openChunkedArtifactLocked(recipe ChunkRecipe) (*Publi
 		return nil, errors.Join(ErrRepository, err)
 	}
 	pinned := make([][sha256.Size]byte, 0, len(recipe.Chunks))
-	seen := make(map[[sha256.Size]byte]struct{}, len(recipe.Chunks))
+	var seen bytemap.Set
+	seen.Reserve(len(recipe.Chunks))
+	defer seen.Close()
 	for _, entry := range recipe.Chunks {
-		if _, dup := seen[entry.ChunkHash]; dup {
+		if !seen.Add(entry.ChunkHash[:]) {
 			continue
 		}
-		seen[entry.ChunkHash] = struct{}{}
-		r.activeChunkPins[entry.ChunkHash]++
+		incChunkPin(&r.activeChunkPins, entry.ChunkHash)
 		pinned = append(pinned, entry.ChunkHash)
 	}
 	var unpinOnce sync.Once
@@ -52,14 +55,14 @@ func (r *BackupRepository) openChunkedArtifactLocked(recipe ChunkRecipe) (*Publi
 			defer r.mu.Unlock()
 			removedAny := false
 			for _, hash := range pinned {
-				if r.activeChunkPins[hash] > 1 {
-					r.activeChunkPins[hash]--
+				if p, ok := r.activeChunkPins.GetPtr(hash[:]); ok && *p > 1 {
+					*p--
 					continue
 				}
-				delete(r.activeChunkPins, hash)
+				r.activeChunkPins.Delete(hash[:])
 				if !r.closed && !r.failed && r.root != nil {
-					if _, live := r.chunks[hash]; !live &&
-						r.stagingChunks[hash] == 0 &&
+					if !r.chunks.Has(hash[:]) &&
+						chunkPinCount(&r.stagingChunks, hash) == 0 &&
 						!r.isChunkPinnedByResumeLocked(hash) {
 						_ = r.root.Remove(chunkName(hash))
 						removedAny = true

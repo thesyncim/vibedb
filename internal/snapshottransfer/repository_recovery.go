@@ -110,7 +110,7 @@ func (r *Repository) recover() error {
 		if entry.Type()&fs.ModeType != 0 {
 			return ErrRepository
 		}
-		if existing := r.records[hash]; existing != nil {
+		if existing := r.recordGetLocked(hash); existing != nil {
 			if existing.complete && kind == 's' {
 				if err := r.root.Remove(entry.Name()); err != nil {
 					return err
@@ -121,7 +121,7 @@ func (r *Repository) recover() error {
 			}
 			return ErrRepository
 		}
-		if len(r.records) == r.limits.MaxArtifacts {
+		if r.recordCountLocked() == r.limits.MaxArtifacts {
 			return ErrBound
 		}
 		file, err := openRegular(r.root, entry.Name(), os.O_RDONLY, 0)
@@ -168,7 +168,7 @@ func (r *Repository) recover() error {
 			}
 			rec.stageBytes = rec.offset
 		}
-		r.records[hash] = rec
+		r.recordPutLocked(hash, rec)
 		owned := uint64(DescriptorBytes) + rec.stageBytes
 		if rec.complete {
 			owned = uint64(DescriptorBytes) + d.ArtifactBytes
@@ -187,7 +187,7 @@ func (r *Repository) recover() error {
 	for _, entry := range entries {
 		kind, hash, ok := parseArtifactName(entry.Name())
 		if ok && kind == 'c' {
-			rec := r.records[hash]
+			rec := r.recordGetLocked(hash)
 			if rec == nil || rec.complete {
 				if err := r.root.Remove(entry.Name()); err != nil {
 					return err
@@ -196,7 +196,7 @@ func (r *Repository) recover() error {
 		}
 	}
 	for _, rec := range r.records {
-		if !rec.complete && rec.offset == rec.descriptor.ArtifactBytes {
+		if rec != nil && !rec.complete && rec.offset == rec.descriptor.ArtifactBytes {
 			if err := r.finish(context.Background(), nil, rec); err != nil {
 				return err
 			}

@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -130,17 +130,17 @@ func (e *ConsistentRemoteError) Error() string {
 	switch e.Code {
 	case ConsistentErrorHistoryUnavailable:
 		if !e.AvailableFloor.IsEmpty() {
-			return fmt.Sprintf("%s (available floor %s)", ErrConsistentHistoryUnavailable, e.AvailableFloor)
+			return ErrConsistentHistoryUnavailable.Error() + " (available floor " + e.AvailableFloor.String() + ")"
 		}
 		return ErrConsistentHistoryUnavailable.Error()
 	case ConsistentErrorTimestampNotClosed:
 		return ErrConsistentTimestampNotClosed.Error()
 	case ConsistentErrorSnapshotUnavailable:
-		return fmt.Sprintf("%s: snapshot unavailable", ErrConsistentTimestamp)
+		return ErrConsistentTimestamp.Error() + ": snapshot unavailable"
 	case ConsistentErrorSourceBusy:
 		return ErrSourceBusy.Error()
 	default:
-		return fmt.Sprintf("%s: remote refusal code %d", ErrConsistentTimestamp, e.Code)
+		return ErrConsistentTimestamp.Error() + ": remote refusal code " + strconv.FormatUint(uint64(e.Code), 10)
 	}
 }
 
@@ -503,33 +503,38 @@ func (client LiveClient) ExportAt(
 	if !request.SnapshotTimestamp.IsEmpty() && ccut.CutTimestamp.Less(request.SnapshotTimestamp) {
 		return ConsistentGroupCut{}, ErrConsistentTimestamp
 	}
-	digest := sha256.New()
+	digest := acquireBackupSHA256()
 	var buffer [32 << 10]byte
 	remaining := ccut.Cut.ArtifactBytes
 	streamTerminal := false
 	for remaining != 0 {
 		if cause := context.Cause(ctx); cause != nil {
+			releaseBackupSHA256(digest)
 			return ConsistentGroupCut{}, cause
 		}
 		if err = connection.SetReadDeadline(client.ReadDeadline()); err != nil {
+			releaseBackupSHA256(digest)
 			return ConsistentGroupCut{}, err
 		}
 		chunk := buffer[:min(uint64(len(buffer)), remaining)]
 		n, readErr := io.ReadFull(connection, chunk)
 		if n > 0 {
 			if writeErr := writeFull(destination, chunk[:n]); writeErr != nil {
+				releaseBackupSHA256(digest)
 				return ConsistentGroupCut{}, writeErr
 			}
-			_, _ = digest.Write(chunk[:n])
+			_, _ = digest.h.Write(chunk[:n])
 			remaining -= uint64(n)
 		}
 		if readErr != nil && remaining != 0 {
+			releaseBackupSHA256(digest)
 			return ConsistentGroupCut{}, liveExchangeError(readErr)
 		}
 		streamTerminal = readErr != nil
 	}
 	var got [sha256.Size]byte
-	copy(got[:], digest.Sum(nil))
+	digest.h.Sum(got[:0])
+	releaseBackupSHA256(digest)
 	if got != ccut.Cut.ArtifactHash {
 		return ConsistentGroupCut{}, ErrLiveBackup
 	}

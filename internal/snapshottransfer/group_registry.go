@@ -2,14 +2,32 @@ package snapshottransfer
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 )
+
+func compareGroupKey(a, b raftmember.GroupKey) int {
+	if c := bytes.Compare(a.ClusterID[:], b.ClusterID[:]); c != 0 {
+		return c
+	}
+	if c := bytes.Compare(a.ClusterIncarnation[:], b.ClusterIncarnation[:]); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.TopologyRecoveryEpoch, b.TopologyRecoveryEpoch); c != 0 {
+		return c
+	}
+	if c := bytes.Compare(a.ShardIncarnation[:], b.ShardIncarnation[:]); c != 0 {
+		return c
+	}
+	return bytes.Compare(a.GroupID[:], b.GroupID[:])
+}
 
 const AbsoluteMaxGroupServices = 64
 
@@ -35,7 +53,7 @@ type GroupDataRegistryOptions struct {
 // budget; registering another group can never multiply the process ceiling.
 type GroupDataRegistry struct {
 	registry     *rafttransport.StaticRegistry
-	services     map[raftmember.GroupKey]*Service
+	services     []GroupDataService
 	resolve      func(raftmember.GroupKey) *Service
 	readDeadline rafttransport.DeadlineFunc
 	slots        chan struct{}
@@ -52,23 +70,41 @@ func NewGroupDataRegistry(options GroupDataRegistryOptions) (*GroupDataRegistry,
 		options.MaxInflightBytes > int64(AbsoluteMaxChunkBytes)*int64(options.MaxConnections) {
 		return nil, ErrBound
 	}
-	services := make(map[raftmember.GroupKey]*Service, len(options.Services))
-	for _, entry := range options.Services {
-		if entry.Service == nil || entry.Service.registry == nil ||
-			entry.Service.registry.TrustDomain() != options.Registry.TrustDomain() {
-			return nil, ErrBound
+	var services []GroupDataService
+	if len(options.Services) > 0 {
+		services = make([]GroupDataService, len(options.Services))
+		for i, entry := range options.Services {
+			if entry.Service == nil || entry.Service.registry == nil ||
+				entry.Service.registry.TrustDomain() != options.Registry.TrustDomain() {
+				return nil, ErrBound
+			}
+			if _, err := options.Registry.LocalMember(entry.Group); err != nil {
+				return nil, ErrStaleFence
+			}
+			services[i] = entry
 		}
-		if _, err := options.Registry.LocalMember(entry.Group); err != nil {
-			return nil, ErrStaleFence
+		slices.SortFunc(services, func(a, b GroupDataService) int {
+			return compareGroupKey(a.Group, b.Group)
+		})
+		for i := 1; i < len(services); i++ {
+			if compareGroupKey(services[i-1].Group, services[i].Group) == 0 {
+				return nil, ErrBound
+			}
 		}
-		if _, duplicate := services[entry.Group]; duplicate {
-			return nil, ErrBound
-		}
-		services[entry.Group] = entry.Service
 	}
 	return &GroupDataRegistry{registry: options.Registry, services: services, resolve: options.Resolve,
 		readDeadline: options.ReadDeadline, slots: make(chan struct{}, options.MaxConnections),
 		maxInflight: options.MaxInflightBytes}, nil
+}
+
+func (registry *GroupDataRegistry) lookupService(group raftmember.GroupKey) *Service {
+	idx, ok := slices.BinarySearchFunc(registry.services, group, func(e GroupDataService, key raftmember.GroupKey) int {
+		return compareGroupKey(e.Group, key)
+	})
+	if !ok {
+		return nil
+	}
+	return registry.services[idx].Service
 }
 
 // Serve routes exactly one chunk request. Like Service.Serve it ends the stream
@@ -122,7 +158,7 @@ func (registry *GroupDataRegistry) answer(
 	if member, err := registry.registry.LocalMember(descriptor.Group); err != nil || member != descriptor.SourceMember {
 		return nil, false, ErrStaleFence
 	}
-	service := registry.services[descriptor.Group]
+	service := registry.lookupService(descriptor.Group)
 	if registry.resolve != nil {
 		service = registry.resolve(descriptor.Group)
 	}
@@ -165,7 +201,7 @@ type GroupSourceControlRegistryOptions struct {
 // service independently authenticates source/target incarnation and policy.
 type GroupSourceControlRegistry struct {
 	registry     *rafttransport.StaticRegistry
-	services     map[raftmember.GroupKey]*SourceControlService
+	services     []GroupSourceControlService
 	resolve      func(raftmember.GroupKey) *SourceControlService
 	readDeadline rafttransport.DeadlineFunc
 	slots        chan struct{}
@@ -181,21 +217,39 @@ func NewGroupSourceControlRegistry(
 		options.MaxConnections > AbsoluteMaxSourceConcurrency {
 		return nil, ErrSourceControl
 	}
-	services := make(map[raftmember.GroupKey]*SourceControlService, len(options.Services))
-	for _, entry := range options.Services {
-		if entry.Service == nil {
-			return nil, ErrSourceControl
+	var services []GroupSourceControlService
+	if len(options.Services) > 0 {
+		services = make([]GroupSourceControlService, len(options.Services))
+		for i, entry := range options.Services {
+			if entry.Service == nil {
+				return nil, ErrSourceControl
+			}
+			if _, err := options.Registry.LocalMember(entry.Group); err != nil {
+				return nil, ErrSourceUnauthorized
+			}
+			services[i] = entry
 		}
-		if _, err := options.Registry.LocalMember(entry.Group); err != nil {
-			return nil, ErrSourceUnauthorized
+		slices.SortFunc(services, func(a, b GroupSourceControlService) int {
+			return compareGroupKey(a.Group, b.Group)
+		})
+		for i := 1; i < len(services); i++ {
+			if compareGroupKey(services[i-1].Group, services[i].Group) == 0 {
+				return nil, ErrSourceControl
+			}
 		}
-		if _, duplicate := services[entry.Group]; duplicate {
-			return nil, ErrSourceControl
-		}
-		services[entry.Group] = entry.Service
 	}
 	return &GroupSourceControlRegistry{registry: options.Registry, services: services, resolve: options.Resolve,
 		readDeadline: options.ReadDeadline, slots: make(chan struct{}, options.MaxConnections)}, nil
+}
+
+func (registry *GroupSourceControlRegistry) lookupService(group raftmember.GroupKey) *SourceControlService {
+	idx, ok := slices.BinarySearchFunc(registry.services, group, func(e GroupSourceControlService, key raftmember.GroupKey) int {
+		return compareGroupKey(e.Group, key)
+	})
+	if !ok {
+		return nil
+	}
+	return registry.services[idx].Service
 }
 
 func (registry *GroupSourceControlRegistry) Serve(
@@ -235,7 +289,7 @@ func (registry *GroupSourceControlRegistry) Serve(
 	if err != nil || localMember != request.SourceMember {
 		return ErrSourceUnauthorized
 	}
-	service := registry.services[request.Group]
+	service := registry.lookupService(request.Group)
 	if registry.resolve != nil {
 		service = registry.resolve(request.Group)
 	}

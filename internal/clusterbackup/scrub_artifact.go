@@ -3,27 +3,32 @@ package clusterbackup
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
 
 // One sequential scrub owns these buffers for the entire repository walk.
 // The flat buffer is borrowed. The chunk and snapshot buffers grow on demand.
 type artifactScrubber struct {
-	root       *os.Root
-	limiter    *RateLimiter
-	report     *ScrubReport
-	certs      map[[sha256.Size]byte]Certificate
-	flatFiles  map[[sha256.Size]byte]map[int]string
-	chunkFiles map[[sha256.Size]byte]string
+	root           *os.Root
+	limiter        *RateLimiter
+	report         *ScrubReport
+	certIdx        *bytemap.Table[int]
+	certs          []Certificate
+	flatFileIdx    *bytemap.Table[int]
+	flatFileLists  []indexedFileList
+	chunkFileIdx   *bytemap.Table[int]
+	chunkFileNames []string
 	// Presence records a reference, even to a corrupt chunk. The value
 	// records whether it has already contributed to the verified counts.
-	chunks                          map[[sha256.Size]byte]bool
+	chunks                          bytemap.Table[bool]
 	flat, encoded, decoded, payload []byte
 }
 
@@ -52,7 +57,7 @@ func (s *artifactScrubber) flatArtifact(
 			Backup:     backupHex,
 			File:       fileName,
 			GroupIndex: groupIndex,
-			Detail:     fmt.Sprintf("stat artifact: %v", statErr),
+			Detail:     "stat artifact: " + errText(statErr),
 		})
 		return false, nil
 	}
@@ -68,11 +73,12 @@ func (s *artifactScrubber) flatArtifact(
 			Backup:     backupHex,
 			File:       fileName,
 			GroupIndex: groupIndex,
-			Detail:     fmt.Sprintf("artifact size=%d expected=%d", info.Size(), cut.ArtifactBytes),
+			Detail:     "artifact size=" + strconv.FormatInt(info.Size(), 10) + " expected=" + strconv.FormatUint(cut.ArtifactBytes, 10),
 		})
 	}
 
-	h := sha256.New()
+	h := acquireBackupSHA256()
+	defer releaseBackupSHA256(h)
 	var (
 		total    uint64
 		magic    [8]byte
@@ -90,7 +96,7 @@ func (s *artifactScrubber) flatArtifact(
 			if magicLen < len(magic) {
 				magicLen += copy(magic[magicLen:], readBuf[:n])
 			}
-			_, _ = h.Write(readBuf[:n])
+			_, _ = h.h.Write(readBuf[:n])
 			total += uint64(n)
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -108,7 +114,7 @@ func (s *artifactScrubber) flatArtifact(
 		}
 	}
 	var gotHash [sha256.Size]byte
-	h.Sum(gotHash[:0])
+	h.h.Sum(gotHash[:0])
 	if gotHash != cut.ArtifactHash {
 		ok = false
 		report.Findings = append(report.Findings, ScrubFinding{
@@ -116,7 +122,7 @@ func (s *artifactScrubber) flatArtifact(
 			Backup:     backupHex,
 			File:       fileName,
 			GroupIndex: groupIndex,
-			Detail:     fmt.Sprintf("sha256=%x expected=%x", gotHash[:8], cut.ArtifactHash[:8]),
+			Detail:     "sha256=" + hex.EncodeToString(gotHash[:8]) + " expected=" + hex.EncodeToString(cut.ArtifactHash[:8]),
 		})
 	}
 
@@ -156,7 +162,7 @@ func (s *artifactScrubber) chunkedArtifact(
 			Backup:     backupHex,
 			File:       recName,
 			GroupIndex: groupIndex,
-			Detail:     fmt.Sprintf("invalid recipe size: err=%v", statErr),
+			Detail:     "invalid recipe size: err=" + errText(statErr),
 		})
 		return false, nil
 	}
@@ -169,7 +175,7 @@ func (s *artifactScrubber) chunkedArtifact(
 			Backup:     backupHex,
 			File:       recName,
 			GroupIndex: groupIndex,
-			Detail:     fmt.Sprintf("read recipe: %v", errors.Join(readErr, closeErr)),
+			Detail:     "read recipe: " + errText(errors.Join(readErr, closeErr)),
 		})
 		return false, nil
 	}
@@ -190,30 +196,33 @@ func (s *artifactScrubber) chunkedArtifact(
 			Backup:     backupHex,
 			File:       recName,
 			GroupIndex: groupIndex,
-			Detail:     fmt.Sprintf("recipe bytes=%d/hash=%x != cut bytes=%d/hash=%x", recipe.ArtifactBytes, recipe.ArtifactHash[:8], cut.ArtifactBytes, cut.ArtifactHash[:8]),
+			Detail: "recipe bytes=" + strconv.FormatUint(recipe.ArtifactBytes, 10) +
+				"/hash=" + hex.EncodeToString(recipe.ArtifactHash[:8]) +
+				" != cut bytes=" + strconv.FormatUint(cut.ArtifactBytes, 10) +
+				"/hash=" + hex.EncodeToString(cut.ArtifactHash[:8]),
 		})
 		return false, nil
 	}
 	if recipe.HasParentRef {
-		parentCert, exists := s.certs[recipe.ParentRefDigest]
-		if !exists || int(recipe.ParentRefGroupIndex) >= len(parentCert.Groups) {
+		pSlot, exists := s.certIdx.Get(recipe.ParentRefDigest[:])
+		if !exists || int(recipe.ParentRefGroupIndex) >= len(s.certs[pSlot].Groups) {
 			report.Findings = append(report.Findings, ScrubFinding{
 				Kind:       "missing_parent",
 				Backup:     backupHex,
 				File:       recName,
 				GroupIndex: groupIndex,
-				Detail:     fmt.Sprintf("recipe references missing parent %s group %d", digestText(recipe.ParentRefDigest), recipe.ParentRefGroupIndex),
+				Detail:     "recipe references missing parent " + digestText(recipe.ParentRefDigest) + " group " + strconv.FormatUint(uint64(recipe.ParentRefGroupIndex), 10),
 			})
 			return false, nil
 		}
-		parentFlatName, hasParentFlat := s.flatFiles[recipe.ParentRefDigest][int(recipe.ParentRefGroupIndex)]
+		parentFlatName, hasParentFlat := getDigestFiles(s.flatFileIdx, s.flatFileLists, recipe.ParentRefDigest).get(int(recipe.ParentRefGroupIndex))
 		if !hasParentFlat {
 			report.Findings = append(report.Findings, ScrubFinding{
 				Kind:       "missing_artifact",
 				Backup:     backupHex,
 				File:       recName,
 				GroupIndex: groupIndex,
-				Detail:     fmt.Sprintf("parent flat artifact for %s group %d missing", digestText(recipe.ParentRefDigest), recipe.ParentRefGroupIndex),
+				Detail:     "parent flat artifact for " + digestText(recipe.ParentRefDigest) + " group " + strconv.FormatUint(uint64(recipe.ParentRefGroupIndex), 10) + " missing",
 			})
 			return false, nil
 		}
@@ -222,7 +231,8 @@ func (s *artifactScrubber) chunkedArtifact(
 
 	// Stream through every chunk in recipe order using bounded single-chunk
 	// buffers, verifying chunk SHA-256 + LZ4 decompression + full artifact SHA-256.
-	artHasher := sha256.New()
+	artHasher := acquireBackupSHA256()
+	defer releaseBackupSHA256(artHasher)
 	var (
 		totalRaw uint64
 		magic    [8]byte
@@ -233,9 +243,9 @@ func (s *artifactScrubber) chunkedArtifact(
 		if cause := context.Cause(ctx); cause != nil {
 			return false, cause
 		}
-		counted, seen := s.chunks[entry.ChunkHash]
+		counted, seen := s.chunks.Get(entry.ChunkHash[:])
 		if !seen {
-			s.chunks[entry.ChunkHash] = false
+			s.chunks.Put(entry.ChunkHash[:], false)
 		}
 		addChunkFinding := func(kind, file, detail string) {
 			ok = false
@@ -249,10 +259,10 @@ func (s *artifactScrubber) chunkedArtifact(
 				Detail:     detail,
 			})
 		}
-		cName, exists := s.chunkFiles[entry.ChunkHash]
+		cName, exists := getDigestString(s.chunkFileIdx, s.chunkFileNames, entry.ChunkHash)
 		if !exists {
 			addChunkFinding("missing_chunk", chunkName(entry.ChunkHash),
-				fmt.Sprintf("missing chunk %s (group %d chunk %d)", digestText(entry.ChunkHash), groupIndex, chunkIdx))
+				"missing chunk "+digestText(entry.ChunkHash)+" (group "+strconv.Itoa(groupIndex)+" chunk "+strconv.Itoa(chunkIdx)+")")
 			continue
 		}
 
@@ -265,7 +275,7 @@ func (s *artifactScrubber) chunkedArtifact(
 		maxChunkFile := int64(chunkBlobHeaderBytes) + int64(MaxDedupChunkBytes) + int64(chunkBlobTrailerBytes)
 		if cStatErr != nil || cInfo.Size() <= 0 || cInfo.Size() > maxChunkFile {
 			_ = cf.Close()
-			addChunkFinding("chunk_truncated", cName, fmt.Sprintf("chunk file size invalid: err=%v", cStatErr))
+			addChunkFinding("chunk_truncated", cName, "chunk file size invalid: err="+errText(cStatErr))
 			continue
 		}
 		if uint64(cInfo.Size()) != uint64(entry.StoredBytes) {
@@ -274,14 +284,14 @@ func (s *artifactScrubber) chunkedArtifact(
 			if uint64(cInfo.Size()) < uint64(entry.StoredBytes) {
 				kind = "chunk_truncated"
 			}
-			addChunkFinding(kind, cName, fmt.Sprintf("chunk %s size=%d expected=%d", digestText(entry.ChunkHash), cInfo.Size(), entry.StoredBytes))
+			addChunkFinding(kind, cName, "chunk "+digestText(entry.ChunkHash)+" size="+strconv.FormatInt(cInfo.Size(), 10)+" expected="+strconv.FormatUint(uint64(entry.StoredBytes), 10))
 			continue
 		}
 		s.encoded = chunkReadBuffer(s.encoded, int(entry.StoredBytes))
 		_, cReadErr := io.ReadFull(cf, s.encoded)
 		cCloseErr := cf.Close()
 		if cReadErr != nil || cCloseErr != nil {
-			addChunkFinding("chunk_unreadable", cName, fmt.Sprintf("read chunk: %v", errors.Join(cReadErr, cCloseErr)))
+			addChunkFinding("chunk_unreadable", cName, "read chunk: "+errText(errors.Join(cReadErr, cCloseErr)))
 			continue
 		}
 		if err := s.limiter.WaitN(ctx, len(s.encoded)); err != nil {
@@ -307,11 +317,11 @@ func (s *artifactScrubber) chunkedArtifact(
 			s.decoded = rawChunk
 		}
 		if hdr.RawBytes != entry.RawBytes {
-			addChunkFinding("chunk_size_mismatch", cName, fmt.Sprintf("chunk raw bytes=%d expected=%d", hdr.RawBytes, entry.RawBytes))
+			addChunkFinding("chunk_size_mismatch", cName, "chunk raw bytes="+strconv.FormatUint(uint64(hdr.RawBytes), 10)+" expected="+strconv.FormatUint(uint64(entry.RawBytes), 10))
 			continue
 		}
 		if !counted {
-			s.chunks[entry.ChunkHash] = true
+			s.chunks.Put(entry.ChunkHash[:], true)
 			report.ChunksVerified++
 			if hdr.CompressedLZ4() {
 				report.ChunkLZ4Verified++
@@ -320,13 +330,13 @@ func (s *artifactScrubber) chunkedArtifact(
 		if magicLen < len(magic) {
 			magicLen += copy(magic[magicLen:], rawChunk)
 		}
-		_, _ = artHasher.Write(rawChunk)
+		_, _ = artHasher.h.Write(rawChunk)
 		totalRaw += uint64(len(rawChunk))
 	}
 
 	if ok {
 		var gotArtHash [sha256.Size]byte
-		artHasher.Sum(gotArtHash[:0])
+		artHasher.h.Sum(gotArtHash[:0])
 		if totalRaw != cut.ArtifactBytes {
 			ok = false
 			report.Findings = append(report.Findings, ScrubFinding{
@@ -334,7 +344,7 @@ func (s *artifactScrubber) chunkedArtifact(
 				Backup:     backupHex,
 				File:       recName,
 				GroupIndex: groupIndex,
-				Detail:     fmt.Sprintf("reconstructed artifact bytes=%d expected=%d", totalRaw, cut.ArtifactBytes),
+				Detail:     "reconstructed artifact bytes=" + strconv.FormatUint(totalRaw, 10) + " expected=" + strconv.FormatUint(cut.ArtifactBytes, 10),
 			})
 		} else if gotArtHash != cut.ArtifactHash {
 			ok = false
@@ -343,7 +353,7 @@ func (s *artifactScrubber) chunkedArtifact(
 				Backup:     backupHex,
 				File:       recName,
 				GroupIndex: groupIndex,
-				Detail:     fmt.Sprintf("reconstructed artifact sha256=%x expected=%x", gotArtHash[:8], cut.ArtifactHash[:8]),
+				Detail:     "reconstructed artifact sha256=" + hex.EncodeToString(gotArtHash[:8]) + " expected=" + hex.EncodeToString(cut.ArtifactHash[:8]),
 			})
 		}
 	}
@@ -379,14 +389,14 @@ func (s *artifactScrubber) verifySnapshot(
 			return false, cause
 		}
 		finding.Kind = "artifact_snapshot_corrupt"
-		finding.Detail = fmt.Sprintf("%ssnapshot artifact LZ4/chunk verification failed: %v", prefix, err)
+		finding.Detail = prefix + "snapshot artifact LZ4/chunk verification failed: " + err.Error()
 	} else {
 		derived, cutErr := GroupCutFromVerifiedArtifact(cut.SourceMember, manifest, digest, size)
 		if cutErr == nil && derived == cut {
 			return true, nil
 		}
 		finding.Kind = "artifact_snapshot_mismatch"
-		finding.Detail = fmt.Sprintf("%ssnapshot manifest cut mismatch: %v", prefix, cutErr)
+		finding.Detail = prefix + "snapshot manifest cut mismatch: " + errText(cutErr)
 	}
 	s.report.Findings = append(s.report.Findings, finding)
 	return false, nil

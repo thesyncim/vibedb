@@ -39,7 +39,7 @@ func (r *Repository) offsetContext(
 		r.mu.RUnlock()
 		return 0, false, ErrDescriptor
 	}
-	rec := r.records[d.ArtifactHash]
+	rec := r.recordGetLocked(d.ArtifactHash)
 	if rec == nil {
 		r.mu.RUnlock()
 		return 0, false, nil
@@ -128,7 +128,7 @@ func (r *Repository) appendVerifiedContext(
 			r.mu.RUnlock()
 			return 0, false, ErrChunk
 		}
-		rec := r.records[d.ArtifactHash]
+		rec := r.recordGetLocked(d.ArtifactHash)
 		r.mu.RUnlock()
 
 		if rec == nil {
@@ -156,7 +156,7 @@ func (r *Repository) appendVerifiedContext(
 			rec.appendMu.Unlock()
 			return 0, false, ErrChunk
 		}
-		if r.records[d.ArtifactHash] != rec {
+		if r.recordGetLocked(d.ArtifactHash) != rec {
 			// Record was retired while waiting on rec.appendMu; re-resolve.
 			r.mu.Unlock()
 			rec.appendMu.Unlock()
@@ -213,7 +213,7 @@ func (r *Repository) appendVerifiedContext(
 				var closeOpened *os.File
 				r.mu.Lock()
 				if opened != nil {
-					if rec.stageFile == nil && !r.closed && r.records[d.ArtifactHash] == rec && !rec.complete {
+					if rec.stageFile == nil && !r.closed && r.recordGetLocked(d.ArtifactHash) == rec && !rec.complete {
 						rec.stageFile = opened
 					} else {
 						closeOpened = opened
@@ -302,7 +302,7 @@ func (r *Repository) appendVerifiedContext(
 		var closeOpened *os.File
 		r.mu.Lock()
 		if opened != nil {
-			if rec.stageFile == nil && !r.closed && r.records[d.ArtifactHash] == rec && !rec.complete {
+			if rec.stageFile == nil && !r.closed && r.recordGetLocked(d.ArtifactHash) == rec && !rec.complete {
 				rec.stageFile = opened
 			} else {
 				closeOpened = opened
@@ -411,13 +411,13 @@ func fileBytesEqual(f *os.File, offset uint64, expected []byte) bool {
 }
 
 func (r *Repository) ensure(d Descriptor) (*record, error) {
-	if rec := r.records[d.ArtifactHash]; rec != nil {
+	if rec := r.recordGetLocked(d.ArtifactHash); rec != nil {
 		if rec.descriptor != d {
 			return nil, ErrStaleFence
 		}
 		return rec, nil
 	}
-	if len(r.records) == r.limits.MaxArtifacts ||
+	if r.recordCountLocked() == r.limits.MaxArtifacts ||
 		!r.canAddDisk(DescriptorBytes) {
 		return nil, ErrBound
 	}
@@ -443,7 +443,7 @@ func (r *Repository) ensure(d Descriptor) (*record, error) {
 		_ = r.root.Remove(stage)
 		return nil, ErrBound
 	}
-	r.records[d.ArtifactHash] = rec
+	r.recordPutLocked(d.ArtifactHash, rec)
 	if err = syncRoot(r.root); err != nil {
 		return rec, errors.Join(ErrOutcomeUnknown, err)
 	}
@@ -465,7 +465,7 @@ func (r *Repository) finish(ctx context.Context, lease *migrationbudget.Lease, r
 		r.mu.Unlock()
 		return nil
 	}
-	if r.records[rec.descriptor.ArtifactHash] != rec {
+	if r.recordGetLocked(rec.descriptor.ArtifactHash) != rec {
 		r.mu.Unlock()
 		return ErrStaleFence
 	}
@@ -522,7 +522,7 @@ func (r *Repository) finish(ctx context.Context, lease *migrationbudget.Lease, r
 	if r.closed || r.root == nil {
 		return finishLocked(ErrRepository)
 	}
-	if r.records[descriptor.ArtifactHash] != rec {
+	if r.recordGetLocked(descriptor.ArtifactHash) != rec {
 		return finishLocked(ErrStaleFence)
 	}
 	if rec.complete {

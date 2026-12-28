@@ -3,9 +3,11 @@ package clusterbackup
 import "testing"
 
 func BenchmarkPublishedDigest(b *testing.B) {
-	r := BackupRepository{records: make(map[[32]byte]backupRecord)}
+	var r BackupRepository
+	defer r.recordIdx.Close()
 	for i := byte(1); i <= 16; i++ {
-		r.records[[32]byte{i}] = backupRecord{certificate: Certificate{Operation: [32]byte{i}}}
+		d := [32]byte{i}
+		r.recordPutLocked(d, backupRecord{certificate: Certificate{Digest: d, Operation: d}})
 	}
 	b.ReportAllocs()
 	for b.Loop() {
@@ -17,12 +19,14 @@ func BenchmarkPublishedDigest(b *testing.B) {
 
 func TestPublishedDigestRequiresUniqueOperation(t *testing.T) {
 	id := [32]byte{1}
-	r := BackupRepository{records: make(map[[32]byte]backupRecord)}
+	var r BackupRepository
+	defer r.recordIdx.Close()
 	if _, found, err := r.PublishedDigest(id); found || err != nil {
 		t.Fatalf("absent operation: found=%t err=%v", found, err)
 	}
 	for i := byte(1); i < 3; i++ {
-		r.records[[32]byte{i}] = backupRecord{certificate: Certificate{Operation: id}}
+		d := [32]byte{i}
+		r.recordPutLocked(d, backupRecord{certificate: Certificate{Digest: d, Operation: id}})
 	}
 	if _, found, err := r.PublishedDigest(id); found || err != ErrCertificate {
 		t.Fatalf("ambiguous operation: found=%t err=%v", found, err)
