@@ -192,6 +192,20 @@ func DecodeDecisionRecordInto(src []byte, participantsBuf []uint64) (DecisionRec
 	if len(src) < decisionHeaderBytes+decisionTrailerSize {
 		return DecisionRecord{}, ErrCorrupt
 	}
+	bodyEnd := len(src) - decisionTrailerSize
+	wantCRC := binary.LittleEndian.Uint32(src[bodyEnd:])
+	if crc32.Checksum(src[:bodyEnd], castagnoli) != wantCRC {
+		return DecisionRecord{}, ErrCorrupt
+	}
+	return decodeDecisionRecordNoCRC(src, participantsBuf)
+}
+
+// decodeDecisionRecordNoCRC parses a DecisionRecord whose integrity is already
+// guaranteed by its caller (such as private in-memory DecisionShard storage).
+func decodeDecisionRecordNoCRC(src []byte, participantsBuf []uint64) (DecisionRecord, error) {
+	if len(src) < decisionHeaderBytes+decisionTrailerSize {
+		return DecisionRecord{}, ErrCorrupt
+	}
 	if !equal4(src[0:4], decisionMagic) {
 		return DecisionRecord{}, ErrCorrupt
 	}
@@ -222,10 +236,6 @@ func DecodeDecisionRecordInto(src []byte, participantsBuf []uint64) (DecisionRec
 		return DecisionRecord{}, ErrCorrupt
 	}
 	bodyEnd := len(src) - decisionTrailerSize
-	wantCRC := binary.LittleEndian.Uint32(src[bodyEnd:])
-	if crc32.Checksum(src[:bodyEnd], castagnoli) != wantCRC {
-		return DecisionRecord{}, ErrCorrupt
-	}
 
 	var participants []uint64
 	if count > 0 {

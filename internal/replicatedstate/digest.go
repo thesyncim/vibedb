@@ -142,6 +142,8 @@ type mutationValueDescriptor struct {
 
 type canonicalImageHasher struct {
 	frame     [9]byte
+	nameBuf   [64]byte
+	result    [sha256.Size]byte
 	h         hash.Hash
 	validator MutationValidator
 }
@@ -192,16 +194,41 @@ func newCanonicalImageHasher(
 	validationDigest [32]byte,
 	validator MutationValidator,
 ) (*canonicalImageHasher, error) {
+	dst := &canonicalImageHasher{}
+	if err := initCanonicalImageHasher(dst, sha256.New(), name, validation, validationDigest, validator); err != nil {
+		return nil, err
+	}
+	return dst, nil
+}
+
+func initCanonicalImageHasher(
+	dst *canonicalImageHasher,
+	h hash.Hash,
+	name string,
+	validation ValidationProfile,
+	validationDigest [32]byte,
+	validator MutationValidator,
+) error {
 	if validation != ValidationDeterministicMutation ||
 		validationDigest == ([32]byte{}) || validator == nil {
-		return nil, ErrInvalidTable
+		return ErrInvalidTable
 	}
-	h := sha256.New()
+	h.Reset()
+	dst.h = h
+	dst.validator = validator
+	dst.result = validationDigest
 	_, _ = h.Write(canonicalImageDigestDomain)
-	_, _ = h.Write([]byte{byte(validation)})
-	_, _ = h.Write(validationDigest[:])
-	writeHashFrame(h, []byte(name))
-	return &canonicalImageHasher{h: h, validator: validator}, nil
+	dst.frame[0] = byte(validation)
+	_, _ = h.Write(dst.frame[:1])
+	_, _ = h.Write(dst.result[:])
+	binary.LittleEndian.PutUint64(dst.frame[1:], uint64(len(name)))
+	_, _ = h.Write(dst.frame[1:])
+	for len(name) > 0 {
+		n := copy(dst.nameBuf[:], name)
+		_, _ = h.Write(dst.nameBuf[:n])
+		name = name[n:]
+	}
+	return nil
 }
 
 func (h *canonicalImageHasher) add(key, value []byte) error {
@@ -225,10 +252,10 @@ func (h *canonicalImageHasher) sum() [32]byte {
 	if h == nil || h.h == nil {
 		return [32]byte{}
 	}
-	_, _ = h.h.Write([]byte{0})
-	var result [32]byte
-	_ = h.h.Sum(result[:0])
-	return result
+	h.frame[0] = 0
+	_, _ = h.h.Write(h.frame[:1])
+	_ = h.h.Sum(h.result[:0])
+	return h.result
 }
 
 // canonicalImageDigest performs the intentionally cold, complete logical

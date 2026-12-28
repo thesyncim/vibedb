@@ -570,8 +570,14 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 	var w participantWindow
 	var cancel context.CancelFunc
 	if count > 1 {
-		ctx, cancel = context.WithCancel(sharedFanoutContext{Context: ctx})
-		defer cancel()
+		if ctx.Done() == nil {
+			pooled := acquirePooledFanoutCtx(ctx)
+			defer pooled.release()
+			ctx, cancel = pooled, pooled.cancel
+		} else {
+			ctx, cancel = context.WithCancel(sharedFanoutContext{Context: ctx})
+			defer cancel()
+		}
 	}
 	_, streams = t.coord.cfg.Participants.(WriteSetStager)
 	if !streams {

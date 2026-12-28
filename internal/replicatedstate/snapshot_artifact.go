@@ -367,6 +367,9 @@ func (m SnapshotArtifactManifest) Clone() SnapshotArtifactManifest {
 
 type snapshotSHA256Scratch struct {
 	h         hash.Hash
+	imageHash hash.Hash
+	image     canonicalImageHasher
+	writer    snapshotArtifactWriter
 	sum       [sha256.Size]byte
 	lenBuf    [8]byte
 	stateBuf  [256]byte
@@ -374,8 +377,13 @@ type snapshotSHA256Scratch struct {
 }
 
 var snapshotSHA256Pool = memlife.NewPool(func() *snapshotSHA256Scratch {
-	return &snapshotSHA256Scratch{h: sha256.New()}
-}, nil)
+	return &snapshotSHA256Scratch{h: sha256.New(), imageHash: sha256.New()}
+}, func(s *snapshotSHA256Scratch) bool {
+	s.image.validator = nil
+	s.image.h = nil
+	s.writer = snapshotArtifactWriter{rowFn: s.writer.rowFn}
+	return true
+})
 
 func (s *snapshotSHA256Scratch) digest(domain, body []byte) [sha256.Size]byte {
 	s.h.Reset()
@@ -449,6 +457,7 @@ type snapshotArtifactWriter struct {
 	relationRecord [snapshotArtifactRelationBytes]byte
 	image          *canonicalImageHasher
 	captureImage   [sha256.Size]byte
+	rowFn          func(key, value []byte) error
 }
 
 func cloneSnapshotArtifactManifest(manifest SnapshotArtifactManifest) SnapshotArtifactManifest {

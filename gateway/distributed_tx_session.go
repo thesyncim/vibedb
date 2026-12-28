@@ -857,24 +857,37 @@ func exprHasSubquery(expr *sqlast.Expr) bool {
 	return false
 }
 
+type searchCorpusScanState struct {
+	scratch distributedtxn.ScanScratch
+	cursor  distributedtxn.ScanCursor
+}
+
+var searchCorpusScanPool = memlife.NewPool(nil, func(st *searchCorpusScanState) bool {
+	st.scratch.Reset()
+	st.cursor.Reset()
+	return true
+})
+
 // loadSearchCorpus copies one MVCC page directly into the query-local table.
 // The scan buffers may be reused immediately after UpdateTables returns.
 // Avoid rebuilding a persistent tree and a chunk for every visible document.
 func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table string, shards []distributedShardTarget, col *store.Table, opts query.ExecOptions) error {
 	var prefixBuf [128]byte
 	prefix := AppendDistributedTablePrefix(prefixBuf[:0], table)
-	var scratch distributedtxn.ScanScratch
-	var cursor distributedtxn.ScanCursor
+	scanState := searchCorpusScanPool.Get()
+	defer searchCorpusScanPool.Put(scanState)
+	scratch := &scanState.scratch
+	cursor := &scanState.cursor
 	var charged, sourceBytes int64
 	for _, sh := range shards {
 		cursor.Reset()
 		for {
-			keys, done, err := s.txn.ScanPrefixPage(ctx, sh.groupID, prefix, &cursor, store.MaxChunkDocuments, &scratch)
+			keys, done, err := s.txn.ScanPrefixPage(ctx, sh.groupID, prefix, cursor, store.MaxChunkDocuments, scratch)
 			if err != nil {
 				return wrapDistributedTxError(err)
 			}
 			if len(keys) > 0 {
-				values, found, err := s.txn.ReadBatchInto(ctx, sh.groupID, keys, &scratch)
+				values, found, err := s.txn.ReadBatchInto(ctx, sh.groupID, keys, scratch)
 				if err != nil {
 					return wrapDistributedTxError(err)
 				}
