@@ -29,7 +29,7 @@ func BenchmarkTxnMarkerEntryCurrent(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			current, err := txnMarkerEntryCurrentWithDescriptorStat(marker)
+			current, err := marker.entryCurrentWithDescriptorStat()
 			if err != nil || !current {
 				b.Fatalf("descriptor-stat control = %t, %v", current, err)
 			}
@@ -37,7 +37,7 @@ func BenchmarkTxnMarkerEntryCurrent(b *testing.B) {
 	})
 }
 
-func txnMarkerEntryCurrentWithDescriptorStat(marker *TxnMarker) (bool, error) {
+func (marker *TxnMarker) entryCurrentWithDescriptorStat() (bool, error) {
 	if marker == nil || marker.file == nil || marker.root == nil {
 		return false, ErrInvalidWrite
 	}

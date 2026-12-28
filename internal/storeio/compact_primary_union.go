@@ -644,7 +644,7 @@ func (v *CompactPrimaryStripeView) valueLengthUnion(shape, ordinal int) (int, bo
 				length++
 			}
 			length += len(quoted) + 1
-			valLen, _, valid := compactProjectionValueLen(stream, denseOrd)
+			valLen, _, valid := stream.projectionValueLen(denseOrd)
 			if !valid {
 				return 0, false
 			}
@@ -668,8 +668,8 @@ func (v *CompactPrimaryStripeView) valueLengthUnion(shape, ordinal int) (int, bo
 			if wrote > 0 {
 				length++
 			}
-			kl, _, okK := compactProjectionValueLen(kv.keys, kvStart+j)
-			vl, _, okV := compactProjectionValueLen(kv.vals, kvStart+j)
+			kl, _, okK := kv.keys.projectionValueLen(kvStart + j)
+			vl, _, okV := kv.vals.projectionValueLen(kvStart + j)
 			if !okK || !okV {
 				return 0, false
 			}

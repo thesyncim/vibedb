@@ -87,15 +87,8 @@ func OpenCommonPrimaryUnifiedLeaf(
 			"%w: %w", ErrCommonPrimaryLeafCorrupt, err,
 		)
 	}
-	logicalID, _ := CommonPrimaryLeafLogicalID(bucket)
 	if len(payload) < commonPrimaryLeafPayloadHeader ||
-		payload[2]&0x7f != byte(CommonPrimaryLeafUnified) ||
-		len(src) < int(pageHeader.PageSize) ||
-		pageHeader.LogicalID != logicalID ||
-		pageHeader.LogicalID != expected.LogicalID ||
-		pageHeader.Generation != expected.Generation ||
-		pageHeader.PageSize != expected.Length ||
-		pageHeader.Kind != expected.Kind {
+		payload[2]&0x7f != byte(CommonPrimaryLeafUnified) || !pageHeader.matchesRef(expected) {
 		return CommonPrimaryUnifiedLeafView{}, fmt.Errorf(
 			"%w: common identity or unified header", ErrCommonPrimaryLeafCorrupt,
 		)
@@ -140,7 +133,7 @@ func OpenCommonPrimaryUnifiedLeaf(
 		payload: payload, count: uint16(count), stashCount: uint8(stashCount),
 		layout: layout, bounds: bounds,
 	}
-	if err := view.env.validate(logicalID); err != nil {
+	if err := view.env.validate(expected.LogicalID); err != nil {
 		return CommonPrimaryUnifiedLeafView{}, err
 	}
 	if err := view.validateSections(); err != nil {

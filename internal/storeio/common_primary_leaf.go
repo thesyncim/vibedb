@@ -548,11 +548,10 @@ func commonPrimaryLeafValidateOverflow(
 		return false
 	}
 	layout, _ := MutableStoreLayout(bounds.AllocationQuantum)
-	length := uint64(ref.Length)
 	return ref.Offset >= layout.DataStart &&
 		ref.Offset%uint64(bounds.AllocationQuantum) == 0 &&
 		ref.Offset <= maxSuperblockFileOffset &&
-		length <= bounds.FileEnd && ref.Offset <= bounds.FileEnd-length &&
+		ref.fitsIn(bounds.FileEnd) &&
 		ref.LogicalID >= CommonPrimaryLeafFirstDynamicLogicalID &&
 		ref.LogicalID < bounds.NextLogicalID && ref.LogicalID != leafLogicalID &&
 		ref.Generation != 0 && ref.Generation < uint64(1)<<48 &&
@@ -577,8 +576,7 @@ func commonPrimaryLeafValidateExpectedRef(
 	return ref.Offset != 0 &&
 		ref.Offset%uint64(bounds.AllocationQuantum) == 0 &&
 		ref.Offset <= maxSuperblockFileOffset &&
-		uint64(ref.Length) <= bounds.FileEnd &&
-		ref.Offset <= bounds.FileEnd-uint64(ref.Length) &&
+		ref.fitsIn(bounds.FileEnd) &&
 		ref.Length >= CommonPrimaryLeafNarrowBytes &&
 		ref.Length <= CommonPrimaryLeafMaxExtentBytes &&
 		validPageExtentSize(PagePrimaryLeaf, ref.Length) &&

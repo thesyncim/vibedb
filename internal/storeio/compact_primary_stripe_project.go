@@ -117,7 +117,7 @@ func (v *CompactPrimaryStripeView) valueLength(row int) (int, bool) {
 		if !admitted {
 			return 0, false
 		}
-		part, _, ok = compactProjectionValueLen(stream, stream.shapeCoordinate(row, ordinal))
+		part, _, ok = stream.projectionValueLen(stream.shapeCoordinate(row, ordinal))
 		if !ok || length > int(^uint(0)>>1)-part {
 			return 0, false
 		}
@@ -659,14 +659,14 @@ func (c *CompactScalarColumn) AppendValue(dst []byte, row int) ([]byte, bool) {
 		return c.stream.appendValue(dst, row)
 	}
 	if c.stream.kind == compactStreamCrossFD {
-		id, ok := decodeCrossFDValueIDAt(&c.stream, &c.refs.streams, c.refs.count, row)
+		id, ok := c.stream.decodeCrossFDValueIDAt(&c.refs.streams, c.refs.count, row)
 		if !ok {
 			return dst, false
 		}
 		value, ok := c.stream.dictionaryEntry(id)
 		return append(dst, value...), ok
 	}
-	value, isDate, ok := decodeCrossDeltaValueAt(&c.stream, &c.refs.streams, c.refs.count, row)
+	value, isDate, ok := c.stream.decodeCrossDeltaValueAt(&c.refs.streams, c.refs.count, row)
 	if !ok {
 		return dst, false
 	}

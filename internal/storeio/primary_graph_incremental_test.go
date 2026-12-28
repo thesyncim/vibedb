@@ -189,7 +189,7 @@ func TestPrimaryGraphLeafWindowPlannerStagesDirectly(t *testing.T) {
 	view, err := OpenCompactPrimaryStripe(
 		sink.pages[0], testStoreID, emission.Bucket, emission.Ref, 7,
 		CommonPrimaryLeafBounds{
-			FileEnd:           incrementalPrimaryFileEnd(sink),
+			FileEnd:           sink.fileEnd(),
 			NextLogicalID:     PrimaryFirstDynamicLogicalID,
 			AllocationQuantum: format0PageSize,
 		},
@@ -251,7 +251,7 @@ func TestStagePrimaryTabletWindowUsesBoundedLeafWitnesses(t *testing.T) {
 		routeImage, child.ref,
 		GlobalTabletCatalogBounds{
 			StoreID: testStoreID, SelectedRootGeneration: 7,
-			FileEnd:       incrementalPrimaryFileEnd(sink),
+			FileEnd:       sink.fileEnd(),
 			NextLogicalID: PrimaryFirstDynamicLogicalID,
 		},
 	)
@@ -742,6 +742,6 @@ func primaryBoundaryPayload(row, size int) []byte {
 	return payload
 }
 
-func incrementalPrimaryFileEnd(s *incrementalPrimaryTestSink) uint64 {
+func (s *incrementalPrimaryTestSink) fileEnd() uint64 {
 	return max(s.next, uint64(GlobalTabletCatalogRootBytes))
 }

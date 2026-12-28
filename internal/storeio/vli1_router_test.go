@@ -57,7 +57,7 @@ func buildTestRouterFromFences(t testing.TB, fences [][]byte) *ResidentPrimaryRo
 		)
 	}
 	tree := buildResidentRouteTree(entries)
-	buckets := denseRouteBuckets(tree)
+	buckets := tree.denseBuckets()
 	if buckets == nil {
 		var err error
 		buckets, err = residentBucketBuild(entries)
@@ -379,7 +379,7 @@ func FuzzVLI1SearchFloor(f *testing.F) {
 	})
 }
 
-func clearVLI1Recursive(n *residentRouteNode) {
+func (n *residentRouteNode) clearVLI1Recursive() {
 	if n == nil {
 		return
 	}
@@ -407,7 +407,7 @@ func clearVLI1Recursive(n *residentRouteNode) {
 	}
 	n.vli1 = vli1Model{}
 	for _, c := range n.children {
-		clearVLI1Recursive(c)
+		c.clearVLI1Recursive()
 	}
 }
 
@@ -530,7 +530,7 @@ func BenchmarkVLI1RouterLookup(b *testing.B) {
 				fences, _ := makeDistFences(dist, count)
 				routerVLI := buildTestRouterFromFences(b, fences)
 				routerBin := buildTestRouterFromFences(b, fences)
-				clearVLI1Recursive(routerBin.tree)
+				routerBin.tree.clearVLI1Recursive()
 				keys := make([][]byte, 1024)
 				ranks := make([]int, 1024)
 				rng := rand.New(rand.NewSource(42))

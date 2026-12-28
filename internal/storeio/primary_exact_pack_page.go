@@ -51,7 +51,8 @@ func ValidatePrimaryExactPackPageLoaded(header PageHeader, payload []byte, expec
 	if decoder == nil || expected.Length > PrimaryExactPackMaxDecodedBytes || !validPrimaryExactRef(expected, PagePrimaryExactPack, bounds) {
 		return primaryExactCorrupt("pack reference")
 	}
-	if header.StoreID != bounds.StoreID || header.Generation != expected.Generation || header.LogicalID != expected.LogicalID || header.PageSize != expected.Length || header.Kind != PagePrimaryExactPack || header.PayloadLength != uint32(len(payload)) {
+	if !header.matches(bounds.StoreID, expected) ||
+		header.PayloadLength != uint32(len(payload)) {
 		return primaryExactCorrupt("pack envelope")
 	}
 	if err := decoder.Open(payload); err != nil {
@@ -123,7 +124,10 @@ func ValidatePrimaryExactInventoryPageLoaded(header PageHeader, payload []byte, 
 }
 
 func openPrimaryExactInventoryPagePayload(header PageHeader, payload []byte, expected PageRef, bounds PrimaryExactIndexBounds) (PrimaryExactInventoryView, error) {
-	if header.StoreID != bounds.StoreID || header.Generation != expected.Generation || header.LogicalID != expected.LogicalID || header.PageSize != expected.Length || header.Kind != PagePrimaryExactInventory || len(payload) < primaryExactInventoryHeaderBytes || binary.LittleEndian.Uint32(payload) != primaryExactVersion || !allZero(payload[8+PageRefSize:primaryExactInventoryHeaderBytes]) {
+	if !header.matches(bounds.StoreID, expected) ||
+		len(payload) < primaryExactInventoryHeaderBytes ||
+		binary.LittleEndian.Uint32(payload) != primaryExactVersion ||
+		!allZero(payload[8+PageRefSize:primaryExactInventoryHeaderBytes]) {
 		return PrimaryExactInventoryView{}, primaryExactCorrupt("inventory envelope")
 	}
 	count := binary.LittleEndian.Uint32(payload[4:])

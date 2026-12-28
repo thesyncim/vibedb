@@ -231,7 +231,7 @@ func (c *PageCache) drainFramePinsToLimit(index int, frame *pageCacheFrame, targ
 }
 
 // loadKey requires the cache or frame lock while the identity is stable.
-// Lock-free readers must use matchFrameKey inside the pin protocol.
+// Lock-free readers must use matchKey inside the pin protocol.
 func (f *pageCacheFrame) loadKey() pageCacheKey {
 	packed := f.lengthKind.Load()
 	return pageCacheKey{
@@ -244,17 +244,17 @@ func (f *pageCacheFrame) length() uint32 { return uint32(f.lengthKind.Load() >> 
 func (f *pageCacheFrame) kind() PageKind { return PageKind(f.lengthKind.Load()) }
 
 // Mutators install or clear a key only while not ready and drained.
-func storeFrameKey(frame *pageCacheFrame, key pageCacheKey) {
+func (frame *pageCacheFrame) storeKey(key pageCacheKey) {
 	frame.offset.Store(key.offset)
 	frame.logicalID.Store(key.logicalID)
 	frame.generation.Store(key.generation)
 	frame.lengthKind.Store(uint64(key.length)<<8 | uint64(key.kind))
 }
 
-// matchFrameKey reports whether the frame names key. All loads are
+// matchKey reports whether the frame names key. All loads are
 // atomic; callers validate the epoch around the compare so a torn read can
 // only fail closed (mismatch) or be discarded by the epoch check.
-func matchFrameKey(frame *pageCacheFrame, key *pageCacheKey) bool {
+func (frame *pageCacheFrame) matchKey(key *pageCacheKey) bool {
 	return frame.offset.Load() == key.offset &&
 		frame.logicalID.Load() == key.logicalID &&
 		frame.generation.Load() == key.generation &&
@@ -306,7 +306,7 @@ func (c *PageCache) tryPinFrameReadyActive(
 		}
 	}
 	if c.closing.Load() || frame.epoch.Load() != epoch ||
-		frame.state.Load() != uint32(pageCacheReady) || !matchFrameKey(frame, &key) {
+		frame.state.Load() != uint32(pageCacheReady) || !frame.matchKey(&key) {
 		if usedSlot {
 			slot.frame.Store(0)
 			if pinSlot&pageCachePinSlotUnpooledBit == 0 {
@@ -330,7 +330,7 @@ func (c *PageCache) tryPinFrameReadyActive(
 	}
 	if flags := frame.flags.Load(); flags&(pageCacheFrameS3FreqMask|pageCacheFramePrefetched) != pageCacheFrameS3FreqMask {
 		if flags&pageCacheFrameS3FreqMask != pageCacheFrameS3FreqMask {
-			recordS3FrameHit(frame)
+			frame.recordS3Hit()
 			flags = frame.flags.Load()
 		}
 		if flags&pageCacheFramePrefetched != 0 {

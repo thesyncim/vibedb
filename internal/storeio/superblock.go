@@ -79,8 +79,7 @@ func readStateRootRefs(
 			return false, nil
 		}
 		header, _, openErr := OpenPage(buf)
-		if openErr != nil || header.StoreID != root.StoreID || header.PageSize != ref.Length ||
-			header.Kind != ref.Kind || header.LogicalID != ref.LogicalID || header.Generation != ref.Generation {
+		if openErr != nil || !header.matches(root.StoreID, ref) {
 			return false, nil
 		}
 	}

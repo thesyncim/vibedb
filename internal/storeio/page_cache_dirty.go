@@ -141,10 +141,7 @@ func (c *PageCache) sealDirtyFrame(
 	key, err := c.validateRef(ref)
 	if err != nil || index < 0 || index >= c.frameCount ||
 		len(page) != int(ref.Length) || cap(page) != int(ref.Length) ||
-		header.StoreID != c.options.StoreID ||
-		header.PageSize != ref.Length ||
-		header.LogicalID != ref.LogicalID ||
-		header.Generation != ref.Generation || header.Kind != ref.Kind {
+		!header.matches(c.options.StoreID, ref) {
 		return fmt.Errorf(
 			"%w: dirty page identity does not match reservation",
 			ErrPageCacheReference,
@@ -282,9 +279,7 @@ func (c *PageCache) admitDirtyValidated(
 	header PageHeader,
 	bufferedOwned bool,
 ) error {
-	if header.StoreID != c.options.StoreID || header.PageSize != ref.Length ||
-		header.LogicalID != ref.LogicalID || header.Generation != ref.Generation ||
-		header.Kind != ref.Kind {
+	if !header.matches(c.options.StoreID, ref) {
 		return fmt.Errorf("%w: dirty page identity does not match reference", ErrPageCacheReference)
 	}
 

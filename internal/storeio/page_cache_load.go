@@ -54,7 +54,7 @@ func (c *PageCache) load(ref PageRef, pin, prefetch bool) (PageLease, error) {
 				}
 				frame.pins.Add(1)
 				frame.referenced.Store(true)
-				recordS3FrameHit(frame)
+				frame.recordS3Hit()
 				c.recordFrameHit(frame)
 				if frame.flags.Load()&pageCacheFramePrefetched != 0 {
 					frame.flags.And(^uint32(pageCacheFramePrefetched))
@@ -169,9 +169,7 @@ func (c *PageCache) load(ref PageRef, pin, prefetch bool) (PageLease, error) {
 
 func (c *PageCache) validateLoadedPage(page []byte, ref PageRef) (PageHeader, error) {
 	header, payload, err := OpenPage(page)
-	if err == nil && (header.StoreID != c.options.StoreID || header.PageSize != ref.Length ||
-		header.LogicalID != ref.LogicalID || header.Generation != ref.Generation ||
-		header.Kind != ref.Kind) {
+	if err == nil && !header.matches(c.options.StoreID, ref) {
 		err = fmt.Errorf("%w: physical page identity does not match reference", ErrPageCacheReference)
 	}
 	if err == nil {

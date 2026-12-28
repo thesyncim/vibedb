@@ -258,7 +258,7 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 		if shapeCount == 1 && len(c.leaf.overflow) == 0 && fieldCount == 1 && match == nil && c.row < leafLimit {
 			meta := &shapeWork[0]
 			meta.prepared = true
-			meta.unsupported = !prepareUnifiedProjectionShape(&c.leaf, 0, f.resolvers, meta, streamWork[:1], valueScratch)
+			meta.unsupported = !c.leaf.prepareProjectionShape(0, f.resolvers, meta, streamWork[:1], valueScratch)
 			stream := &streamWork[0]
 			if !meta.unsupported && !meta.union && !meta.raw && stream.hole != UnifiedHoleAbsent && (stream.view.kind == compactStreamDeltaPack || batch != nil && stream.view.kind == compactStreamPrefixInt) &&
 				meta.rows == c.leaf.Len() && stream.view.count == meta.rows {
@@ -305,8 +305,8 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 					base := shape * fieldCount
 					if !meta.prepared {
 						meta.prepared = true
-						if !prepareUnifiedProjectionShape(
-							&c.leaf, shape, f.resolvers, meta,
+						if !c.leaf.prepareProjectionShape(
+							shape, f.resolvers, meta,
 							streamWork[base:base+fieldCount], valueScratch,
 						) {
 							meta.unsupported = true
@@ -343,12 +343,12 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 									fields[field] = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
 									continue
 								} else if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
-									valueScratch, fieldOK = compactProjectionVCCFieldAt(
-										&c.leaf, shape, &stream.view, stream.view.shapeCoordinate(row, rowOrdinal), &vcc, valueScratch, &fields[field],
+									valueScratch, fieldOK = c.leaf.projectionVCCFieldAt(
+										shape, &stream.view, stream.view.shapeCoordinate(row, rowOrdinal), &vcc, valueScratch, &fields[field],
 									)
 								} else {
-									valueScratch, fieldOK = compactProjectionFieldAt(
-										&stream.view, stream.view.shapeCoordinate(row, rowOrdinal), valueScratch,
+									valueScratch, fieldOK = stream.view.projectionFieldAt(
+										stream.view.shapeCoordinate(row, rowOrdinal), valueScratch,
 										&fields[field], &stream.state,
 									)
 								}
@@ -383,12 +383,12 @@ func (c *PrimaryGraphCursor) VisitProjectedMatchWithReserve(
 											fields[field] = UnifiedProjectionField{Kind: UnifiedProjectionFieldMissing}
 											continue
 										} else if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
-											valueScratch, fieldOK = compactProjectionVCCFieldAt(
-												&c.leaf, shape, &stream.view, stream.view.shapeCoordinate(row, rowOrdinal), &vcc, valueScratch, &fields[field],
+											valueScratch, fieldOK = c.leaf.projectionVCCFieldAt(
+												shape, &stream.view, stream.view.shapeCoordinate(row, rowOrdinal), &vcc, valueScratch, &fields[field],
 											)
 										} else {
-											valueScratch, fieldOK = compactProjectionFieldAt(
-												&stream.view, stream.view.shapeCoordinate(row, rowOrdinal), valueScratch,
+											valueScratch, fieldOK = stream.view.projectionFieldAt(
+												stream.view.shapeCoordinate(row, rowOrdinal), valueScratch,
 												&fields[field], &stream.state,
 											)
 										}
@@ -495,8 +495,8 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 		if !shapeWork[shape].prepared {
 			base := shape * len(resolvers)
 			shapeWork[shape].prepared = true
-			if !prepareUnifiedProjectionShape(
-				v, shape, resolvers, &shapeWork[shape],
+			if !v.prepareProjectionShape(
+				shape, resolvers, &shapeWork[shape],
 				streamWork[base:base+len(resolvers)], valueScratch,
 			) {
 				shapeWork[shape].unsupported = true
@@ -543,17 +543,17 @@ func (v *CompactPrimaryStripeView) visitResolvedProjectionRange(
 			var ok bool
 			coord := stream.view.shapeCoordinate(row, ordinal)
 			if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
-				valueScratch, ok = compactProjectionVCCFieldAt(
-					v, shape, &stream.view, coord, &vcc, valueScratch, &fields[field],
+				valueScratch, ok = v.projectionVCCFieldAt(
+					shape, &stream.view, coord, &vcc, valueScratch, &fields[field],
 				)
 			} else {
-				valueScratch, ok = compactProjectionFieldAt(
-					&stream.view, coord, valueScratch, &fields[field], &stream.state,
+				valueScratch, ok = stream.view.projectionFieldAt(
+					coord, valueScratch, &fields[field], &stream.state,
 				)
 			}
 			if !ok {
 				// Native and dictionary fields do not touch valueScratch. The
-				// remaining codecs are bounded by compactProjectionFieldAt and
+				// remaining codecs are bounded by projectionFieldAt and
 				// decline before appendValue can invalidate an earlier view.
 				return false, false, valueScratch, nil
 			}

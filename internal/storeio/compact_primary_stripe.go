@@ -107,10 +107,7 @@ func OpenCompactPrimaryStripeWithDict(
 	if err != nil {
 		return CompactPrimaryStripeView{}, fmt.Errorf("%w: %w", ErrCommonPrimaryLeafCorrupt, err)
 	}
-	logicalID, _ := CommonPrimaryLeafLogicalID(bucket)
-	if pageHeader.StoreID != storeID || pageHeader.LogicalID != logicalID ||
-		pageHeader.Generation != expected.Generation || pageHeader.PageSize != expected.Length ||
-		pageHeader.Kind != PagePrimaryLeaf || len(payload) < compactPrimaryHeaderBytes ||
+	if !pageHeader.matches(storeID, expected) || len(payload) < compactPrimaryHeaderBytes ||
 		string(payload[:4]) != compactPrimaryMagic {
 		return corrupt("identity or magic")
 	}
@@ -140,10 +137,7 @@ func ValidateCompactPrimaryStripeLoaded(
 		!commonPrimaryLeafValidateExpectedRef(expected, bucket, selectingGeneration, bounds) {
 		return corrupt("selector")
 	}
-	logicalID, _ := CommonPrimaryLeafLogicalID(bucket)
-	if pageHeader.StoreID != storeID || pageHeader.LogicalID != logicalID ||
-		pageHeader.Generation != expected.Generation || pageHeader.PageSize != expected.Length ||
-		pageHeader.Kind != PagePrimaryLeaf ||
+	if !pageHeader.matches(storeID, expected) ||
 		pageHeader.PayloadLength != uint32(len(payload)) ||
 		len(payload) < compactPrimaryHeaderBytes ||
 		string(payload[:4]) != compactPrimaryMagic {

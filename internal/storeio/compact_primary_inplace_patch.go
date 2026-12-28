@@ -152,12 +152,12 @@ func TryPatchCompactLeafInPlace(
 		var err error
 		var nextMinRank int
 		if dup != nil {
-			poolWrites, nextMinRank, ok, err = collectInplaceColumnWritesCached(
-				stripe, change.Key, change.Value.Inline, builder, &shapeCache, minRank, poolWrites, valueBuf[:0],
+			poolWrites, nextMinRank, ok, err = stripe.collectInplaceColumnWritesCached(
+				change.Key, change.Value.Inline, builder, &shapeCache, minRank, poolWrites, valueBuf[:0],
 			)
 		} else {
-			writes, nextMinRank, ok, err = collectInplaceColumnWritesCached(
-				stripe, change.Key, change.Value.Inline, builder, &shapeCache, minRank, writes, valueBuf[:0],
+			writes, nextMinRank, ok, err = stripe.collectInplaceColumnWritesCached(
+				change.Key, change.Value.Inline, builder, &shapeCache, minRank, writes, valueBuf[:0],
 			)
 		}
 		if err != nil || !ok {
@@ -207,7 +207,7 @@ type inplaceShapeCache struct {
 	holes    [inplaceCacheMaxHoles]inplaceHoleMeta
 }
 
-func loadInplaceShapeCache(stripe *CompactPrimaryStripeView, shape int, out *inplaceShapeCache) bool {
+func (stripe *CompactPrimaryStripeView) loadInplaceShapeCache(shape int, out *inplaceShapeCache) bool {
 	if out.loaded {
 		return out.valid
 	}
@@ -280,9 +280,9 @@ func loadInplaceShapeCache(stripe *CompactPrimaryStripeView, shape int, out *inp
 	return true
 }
 
-// findCompactKeyFrom locates key in [minRank, stripe.rows) when minRank > 0
+// findKeyFrom locates key in [minRank, stripe.rows) when minRank > 0
 // and falls back cleanly to stripe.FindKey when keys are unsorted.
-func findCompactKeyFrom(stripe *CompactPrimaryStripeView, key []byte, minRank int) (int, bool) {
+func (stripe *CompactPrimaryStripeView) findKeyFrom(key []byte, minRank int) (int, bool) {
 	if minRank <= 0 || stripe.key.kind == compactStreamFront || stripe.key.kind == compactStreamPrefixInt ||
 		stripe.key.kind == compactStreamAlphabet || stripe.key.kind == compactStreamDelta || stripe.key.kind == compactStreamDeltaPack {
 		return stripe.FindKey(key)
@@ -308,8 +308,7 @@ func findCompactKeyFrom(stripe *CompactPrimaryStripeView, key []byte, minRank in
 	return lo, ok && bytes.Equal(candidate, key)
 }
 
-func collectInplaceScalarPatchWrite(
-	stripe *CompactPrimaryStripeView,
+func (stripe *CompactPrimaryStripeView) collectInplaceScalarPatchWrite(
 	key, value []byte,
 	patch CommonPrimaryUnifiedScalarPatch,
 	cache *[inplaceCacheMaxShapes]inplaceShapeCache,
@@ -338,7 +337,7 @@ func collectInplaceScalarPatchWrite(
 		return writes, false, false
 	}
 	sc := &cache[shape]
-	if !loadInplaceShapeCache(stripe, shape, sc) || ordinal < 0 || ordinal >= sc.rows || hole >= sc.numHoles {
+	if !stripe.loadInplaceShapeCache(shape, sc) || ordinal < 0 || ordinal >= sc.rows || hole >= sc.numHoles {
 		return writes, false, false
 	}
 	hm := &sc.holes[hole]
@@ -346,8 +345,8 @@ func collectInplaceScalarPatchWrite(
 		return writes, false, false
 	}
 	coord := hm.stream.shapeCoordinate(rank, ordinal)
-	w, needsWrite, canPatch := computeInplaceColumnWrite(
-		&hm.stream, hm.dataOff, coord, value[start:end], valueBuf,
+	w, needsWrite, canPatch := hm.stream.computeInplaceColumnWrite(
+		hm.dataOff, coord, value[start:end], valueBuf,
 	)
 	if !canPatch {
 		return writes, true, false
@@ -427,12 +426,12 @@ func TryPatchCompactLeafInPlaceReplacements(
 		if rep.ScalarPatch.valid() {
 			var handled bool
 			if dup != nil {
-				poolWrites, handled, ok = collectInplaceScalarPatchWrite(
-					stripe, rep.Key, rep.Value, rep.ScalarPatch, &shapeCache, poolWrites, valueBuf[:0],
+				poolWrites, handled, ok = stripe.collectInplaceScalarPatchWrite(
+					rep.Key, rep.Value, rep.ScalarPatch, &shapeCache, poolWrites, valueBuf[:0],
 				)
 			} else {
-				writes, handled, ok = collectInplaceScalarPatchWrite(
-					stripe, rep.Key, rep.Value, rep.ScalarPatch, &shapeCache, writes, valueBuf[:0],
+				writes, handled, ok = stripe.collectInplaceScalarPatchWrite(
+					rep.Key, rep.Value, rep.ScalarPatch, &shapeCache, writes, valueBuf[:0],
 				)
 			}
 			if handled {
@@ -446,12 +445,12 @@ func TryPatchCompactLeafInPlaceReplacements(
 			}
 		}
 		if dup != nil {
-			poolWrites, _, ok, err = collectInplaceColumnWritesCached(
-				stripe, rep.Key, rep.Value, builder, &shapeCache, 0, poolWrites, valueBuf[:0],
+			poolWrites, _, ok, err = stripe.collectInplaceColumnWritesCached(
+				rep.Key, rep.Value, builder, &shapeCache, 0, poolWrites, valueBuf[:0],
 			)
 		} else {
-			writes, _, ok, err = collectInplaceColumnWritesCached(
-				stripe, rep.Key, rep.Value, builder, &shapeCache, 0, writes, valueBuf[:0],
+			writes, _, ok, err = stripe.collectInplaceColumnWritesCached(
+				rep.Key, rep.Value, builder, &shapeCache, 0, writes, valueBuf[:0],
 			)
 		}
 		if err != nil || !ok {
@@ -469,8 +468,7 @@ func TryPatchCompactLeafInPlaceReplacements(
 	return applyInplaceColumnWrites(dst, header.Generation, stripe, writes)
 }
 
-func recordVCCRef(
-	stream *compactStreamView,
+func (stream *compactStreamView) recordVCCRef(
 	hole, coord int,
 	refInt *[vccMaxRefHoles]int64,
 	refDict *[vccMaxRefHoles]uint32,
@@ -498,8 +496,7 @@ func recordVCCRef(
 	}
 }
 
-func checkVCCDepUnchanged(
-	stream *compactStreamView,
+func (stream *compactStreamView) checkVCCDepUnchanged(
 	refHole, coord int,
 	newValue, valueBuf []byte,
 	refInt *[vccMaxRefHoles]int64,
@@ -531,8 +528,7 @@ func checkVCCDepUnchanged(
 	}
 }
 
-func collectInplaceColumnWritesCached(
-	stripe *CompactPrimaryStripeView,
+func (stripe *CompactPrimaryStripeView) collectInplaceColumnWritesCached(
 	key, value []byte,
 	builder *UnifiedPrimaryLeafBuilder,
 	cache *[inplaceCacheMaxShapes]inplaceShapeCache,
@@ -540,18 +536,18 @@ func collectInplaceColumnWritesCached(
 	writes []inplaceColumnWrite,
 	valueBuf []byte,
 ) ([]inplaceColumnWrite, int, bool, error) {
-	rank, found := findCompactKeyFrom(stripe, key, minRank)
+	rank, found := stripe.findKeyFrom(key, minRank)
 	if !found || stripe.IsOverflow(rank) {
 		return writes, minRank, false, nil
 	}
 	shape := stripe.rowShape(rank)
 	ordinal := stripe.shapeOrdinal(rank, shape)
 	if shape < 0 || shape >= inplaceCacheMaxShapes {
-		out, ok, err := collectInplaceColumnWritesAt(stripe, rank, shape, ordinal, value, builder, writes, valueBuf)
+		out, ok, err := stripe.collectInplaceColumnWritesAt(rank, shape, ordinal, value, builder, writes, valueBuf)
 		return out, rank + 1, ok, err
 	}
 	sc := &cache[shape]
-	if !loadInplaceShapeCache(stripe, shape, sc) || ordinal < 0 || ordinal >= sc.rows {
+	if !stripe.loadInplaceShapeCache(shape, sc) || ordinal < 0 || ordinal >= sc.rows {
 		return writes, rank + 1, false, nil
 	}
 	canonical, canonOK, canonErr := builder.canonicalSpanIndex(value)
@@ -587,13 +583,13 @@ func collectInplaceColumnWritesCached(
 		stream := &hm.stream
 		coord := stream.shapeCoordinate(rank, ordinal)
 		newValue := canonical.canonical[span.Start:span.End]
-		if hm.isRef && !recordVCCRef(stream, hole, coord, &refInt, &refDict, &refIntMask, &refDictMask) {
+		if hm.isRef && !stream.recordVCCRef(hole, coord, &refInt, &refDict, &refIntMask, &refDictMask) {
 			return writes, rank + 1, false, nil
 		}
 		var w inplaceColumnWrite
 		var needsWrite, canPatch bool
 		if hm.isVCCDep {
-			if !hasVCC1Flag || !checkVCCDepUnchanged(stream, int(hm.refHole), coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
+			if !hasVCC1Flag || !stream.checkVCCDepUnchanged(int(hm.refHole), coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
 				return writes, rank + 1, false, nil
 			}
 			canPatch = true
@@ -601,8 +597,8 @@ func collectInplaceColumnWritesCached(
 			if !hm.ok {
 				return writes, rank + 1, false, nil
 			}
-			w, needsWrite, canPatch = computeInplaceColumnWrite(
-				stream, hm.dataOff, coord, newValue, valueBuf[:0],
+			w, needsWrite, canPatch = stream.computeInplaceColumnWrite(
+				hm.dataOff, coord, newValue, valueBuf[:0],
 			)
 		}
 		if !canPatch {
@@ -629,8 +625,7 @@ func collectInplaceColumnWritesCached(
 	return writes, rank + 1, true, nil
 }
 
-func collectInplaceColumnWritesAt(
-	stripe *CompactPrimaryStripeView,
+func (stripe *CompactPrimaryStripeView) collectInplaceColumnWritesAt(
 	rank, shape, ordinal int,
 	value []byte,
 	builder *UnifiedPrimaryLeafBuilder,
@@ -718,7 +713,7 @@ func collectInplaceColumnWritesAt(
 		coord := stream.shapeCoordinate(rank, ordinal)
 		newValue := canonical.canonical[span.Start:span.End]
 		isRefHole := hasVCC1Flag && hole < vccMaxRefHoles && refUsedMask&(1<<uint(hole)) != 0
-		if isRefHole && !recordVCCRef(&stream, hole, coord, &refInt, &refDict, &refIntMask, &refDictMask) {
+		if isRefHole && !stream.recordVCCRef(hole, coord, &refInt, &refDict, &refIntMask, &refDictMask) {
 			return writes, false, nil
 		}
 		var w inplaceColumnWrite
@@ -729,7 +724,7 @@ func collectInplaceColumnWritesAt(
 				return writes, false, nil
 			}
 			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-			if refHole >= hole || !checkVCCDepUnchanged(&stream, refHole, coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
+			if refHole >= hole || !stream.checkVCCDepUnchanged(refHole, coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
 				return writes, false, nil
 			}
 			canPatch = true
@@ -738,7 +733,7 @@ func collectInplaceColumnWritesAt(
 				return writes, false, nil
 			}
 			refHole := int(binary.LittleEndian.Uint16(stream.data[0:]))
-			if refHole >= hole || !checkVCCDepUnchanged(&stream, refHole, coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
+			if refHole >= hole || !stream.checkVCCDepUnchanged(refHole, coord, newValue, valueBuf, &refInt, &refDict, refIntMask, refDictMask) {
 				return writes, false, nil
 			}
 			canPatch = true
@@ -748,8 +743,8 @@ func collectInplaceColumnWritesAt(
 			if streamDataOff < 0 || streamDataOff+len(stream.data) > payloadLen {
 				return writes, false, nil
 			}
-			w, needsWrite, canPatch = computeInplaceColumnWrite(
-				&stream, streamDataOff, coord, newValue, valueBuf[:0],
+			w, needsWrite, canPatch = stream.computeInplaceColumnWrite(
+				streamDataOff, coord, newValue, valueBuf[:0],
 			)
 		}
 		if !canPatch {
@@ -939,8 +934,7 @@ func compactOverwriteBits(dst []byte, bit, width int, value uint64) {
 	}
 }
 
-func computeInplaceColumnWrite(
-	stream *compactStreamView,
+func (stream *compactStreamView) computeInplaceColumnWrite(
 	streamDataOff int,
 	coord int,
 	newValue []byte,
@@ -1033,7 +1027,7 @@ func computeInplaceColumnWrite(
 			entry, valid := stream.dictionaryEntry(0)
 			return inplaceColumnWrite{}, false, valid && bytes.Equal(entry, newValue)
 		}
-		id, found := findCompactDictionaryID(stream, newValue)
+		id, found := stream.findDictionaryID(newValue)
 		if !found {
 			return inplaceColumnWrite{}, false, false
 		}
@@ -1071,7 +1065,7 @@ func computeInplaceColumnWrite(
 	}
 }
 
-func findCompactDictionaryID(stream *compactStreamView, needle []byte) (int, bool) {
+func (stream *compactStreamView) findDictionaryID(needle []byte) (int, bool) {
 	n := stream.dictCount
 	if n <= 16 {
 		for id := 0; id < n; id++ {

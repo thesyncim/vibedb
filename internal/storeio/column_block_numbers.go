@@ -19,7 +19,7 @@ const (
 
 // alphabetDigits returns what each code of v means if v spells integers and
 // nulls only.
-func alphabetDigits(v *compactStreamView) (numbers alphabetNumbers, ok bool) {
+func (v *compactStreamView) alphabetDigits() (numbers alphabetNumbers, ok bool) {
 	if v.kind != compactStreamAlphabet || v.width == 0 || v.width > 4 {
 		return numbers, false
 	}
@@ -52,8 +52,8 @@ func alphabetDigits(v *compactStreamView) (numbers alphabetNumbers, ok bool) {
 
 // alphabetInts reads the rows of v from first on. ok is false for an integer
 // whose spelling is not canonical or has more than 18 digits.
-func alphabetInts(
-	v *compactStreamView, numbers *alphabetNumbers, first int, ints []int64, nulls []bool,
+func (v *compactStreamView) alphabetInts(
+	numbers *alphabetNumbers, first int, ints []int64, nulls []bool,
 ) (anyNull, ok bool) {
 	width := int(v.width)
 	letters, zeroes := uint8(0), uint8(0) // nulls, and spellings of -0

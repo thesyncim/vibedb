@@ -166,12 +166,11 @@ type GenerationMigrationReconcileStats struct {
 	ObservedGeneration                      uint64
 }
 
-// ReconcileGenerationMigration drains bounded dirty rounds outside the final
+// Reconcile drains bounded dirty rounds outside the final
 // writer fence. New publications observed during callbacks enter the next
 // round. Exhausting maxRounds is a typed starvation result; callers should
 // pause/back off before retrying rather than monopolizing foreground writes.
-func ReconcileGenerationMigration(
-	dirty *GenerationMigrationDirtySet,
+func (dirty *GenerationMigrationDirtySet) Reconcile(
 	maxRounds int,
 	scratch []uint64,
 	recopy func(id uint64) error,

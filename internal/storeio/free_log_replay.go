@@ -129,8 +129,8 @@ type FreeLogPages struct {
 // dst is appended to and must have room for limit extents; exceeding limit is
 // reported rather than grown, because the caller's arena is fixed and reusing a
 // larger Go-heap copy would silently move the free set onto the heap.
-func replayExternalFreeLog(
-	cache *PageCache, head PageRef, bounds FreeLogBounds, dst []FreeExtent, limit, segmentBudget int,
+func (cache *PageCache) replayExternalFreeLog(
+	head PageRef, bounds FreeLogBounds, dst []FreeExtent, limit, segmentBudget int,
 ) ([]FreeExtent, FreeLogPages, error) {
 	var pages FreeLogPages
 	if err := validateFreeLogReplayBounds(bounds, dst); err != nil {
@@ -142,12 +142,12 @@ func replayExternalFreeLog(
 	if cache == nil || limit < len(dst) {
 		return dst, pages, fmt.Errorf("%w: free log replay", ErrInvalidWrite)
 	}
-	records, indexHead, err := collectFreeLogDeltas(cache, head, bounds, &pages, nil)
+	records, indexHead, err := cache.collectFreeLogDeltas(head, bounds, &pages, nil)
 	if err != nil {
 		return dst, pages, err
 	}
-	return replayCollectedFreeLog(
-		cache, indexHead, bounds, dst, limit, segmentBudget, records, pages,
+	return cache.replayCollectedFreeLog(
+		indexHead, bounds, dst, limit, segmentBudget, records, pages,
 	)
 }
 
@@ -177,14 +177,14 @@ func ReplayInlineFreeLog(
 	indexHead := inline.IndexHead()
 	// Inline records are the newest. Append older records behind them so
 	// rank breaks ties correctly in a single canonicalization pass.
-	records, err := collectInlineFreeLogDeltas(inline)
+	records, err := inline.collectFreeLogDeltas()
 	if err != nil {
 		return dst, pages, err
 	}
 	if externalPrev := inline.ExternalPrev(); externalPrev != (PageRef{}) {
 		var externalIndex PageRef
-		records, externalIndex, err = collectFreeLogDeltas(
-			cache, externalPrev, bounds, &pages, records,
+		records, externalIndex, err = cache.collectFreeLogDeltas(
+			externalPrev, bounds, &pages, records,
 		)
 		if err != nil {
 			return dst, pages, err
@@ -198,21 +198,21 @@ func ReplayInlineFreeLog(
 			)
 		}
 	}
-	return replayCollectedFreeLog(
-		cache, indexHead, bounds, dst, limit, segmentBudget, records, pages,
+	return cache.replayCollectedFreeLog(
+		indexHead, bounds, dst, limit, segmentBudget, records, pages,
 	)
 }
 
-func replayCollectedFreeLog(
-	cache *PageCache, indexHead PageRef, bounds FreeLogBounds,
+func (cache *PageCache) replayCollectedFreeLog(
+	indexHead PageRef, bounds FreeLogBounds,
 	dst []FreeExtent, limit, segmentBudget int,
 	records []freeLogRecord, pages FreeLogPages,
 ) ([]FreeExtent, FreeLogPages, error) {
-	if err := collectFreeLogIndex(cache, indexHead, bounds, &pages); err != nil {
+	if err := cache.collectFreeLogIndex(indexHead, bounds, &pages); err != nil {
 		return dst, pages, err
 	}
 	pages.Resident = chooseFreeLogResidency(pages.Segments, records, segmentBudget, limit-len(dst))
-	image, err := collectFreeLogSegments(cache, bounds, pages.Segments, pages.Resident)
+	image, err := cache.collectFreeLogSegments(bounds, pages.Segments, pages.Resident)
 	if err != nil {
 		return dst, pages, err
 	}
@@ -233,8 +233,8 @@ type freeLogRecord struct {
 	delta FreeDelta
 }
 
-func collectFreeLogDeltas(
-	cache *PageCache, head PageRef, bounds FreeLogBounds, pages *FreeLogPages,
+func (cache *PageCache) collectFreeLogDeltas(
+	head PageRef, bounds FreeLogBounds, pages *FreeLogPages,
 	records []freeLogRecord,
 ) ([]freeLogRecord, PageRef, error) {
 	var indexHead PageRef
@@ -282,7 +282,7 @@ func collectFreeLogDeltas(
 }
 
 // The inline prefix must already be in strictly ascending offset order.
-func collectInlineFreeLogDeltas(inline *InlineFreeDelta) ([]freeLogRecord, error) {
+func (inline *InlineFreeDelta) collectFreeLogDeltas() ([]freeLogRecord, error) {
 	capacity := inline.Len()
 	if prev := inline.ExternalPrev(); prev != (PageRef{}) {
 		// One regular spill is common. Do not size scratch from an
@@ -324,8 +324,8 @@ func canonicalFreeLogRecords(records []freeLogRecord) []freeLogRecord {
 // pages.Segments in ascending FirstOffset. The chain is walked high-to-low
 // because that is the only direction a copy-on-write chain can be written in,
 // and reversed once at the end rather than traversed twice.
-func collectFreeLogIndex(
-	cache *PageCache, indexHead PageRef, bounds FreeLogBounds, pages *FreeLogPages,
+func (cache *PageCache) collectFreeLogIndex(
+	indexHead PageRef, bounds FreeLogBounds, pages *FreeLogPages,
 ) error {
 	if indexHead == (PageRef{}) {
 		return nil
@@ -466,8 +466,8 @@ func freeSegmentOwning(segments []FreeSegment, offset uint64) int {
 // collectFreeLogSegments reads the segments residency selected. A segment left
 // unread is not missing: its page still describes its own offset range in full,
 // and nothing may change that range until the store reads it.
-func collectFreeLogSegments(
-	cache *PageCache, bounds FreeLogBounds, segments []FreeSegment, resident []bool,
+func (cache *PageCache) collectFreeLogSegments(
+	bounds FreeLogBounds, segments []FreeSegment, resident []bool,
 ) ([]FreeExtent, error) {
 	if len(segments) == 0 {
 		return nil, nil

@@ -402,12 +402,11 @@ func BuildMaterializationTarget(
 		return MaterializationTarget{}, fmt.Errorf("%w: materialization image length", ErrInvalidWrite)
 	}
 	beforeHeader, _, err := OpenPage(before)
-	if err != nil || !materializationPageHeaderMatchesRef(beforeHeader, ref) {
+	if err != nil || !beforeHeader.matchesRef(ref) {
 		return MaterializationTarget{}, fmt.Errorf("%w: materialization before image", ErrInvalidWrite)
 	}
 	afterHeader, _, err := OpenPage(after)
-	if err != nil || afterHeader.StoreID != beforeHeader.StoreID ||
-		!materializationPageHeaderMatchesRef(afterHeader, ref) {
+	if err != nil || !afterHeader.matches(beforeHeader.StoreID, ref) {
 		return MaterializationTarget{}, fmt.Errorf("%w: materialization after image", ErrInvalidWrite)
 	}
 	if beforeHeader.StoreID != journal.StoreID {
@@ -566,8 +565,7 @@ func (v MaterializationJournalView) ValidateAfterImage(
 		return ErrMaterializationTargetDiverged
 	}
 	header, _, err := OpenPage(page)
-	if err != nil || header.StoreID != v.header.StoreID ||
-		!materializationPageHeaderMatchesRef(header, target.Ref) {
+	if err != nil || !header.matches(v.header.StoreID, target.Ref) {
 		return ErrMaterializationTargetDiverged
 	}
 	return nil
@@ -803,17 +801,9 @@ func decodeMaterializationTarget(src []byte, storeID [16]byte) MaterializationTa
 	return target
 }
 
-func materializationPageHeaderMatchesRef(header PageHeader, ref PageRef) bool {
-	return header.LogicalID == ref.LogicalID &&
-		header.Generation == ref.Generation &&
-		header.PageSize == ref.Length &&
-		header.Kind == ref.Kind
-}
-
 func (v MaterializationJournalView) validateRolledBackPage(ref PageRef, page []byte) error {
 	header, _, err := OpenPage(page)
-	if err != nil || header.StoreID != v.header.StoreID ||
-		!materializationPageHeaderMatchesRef(header, ref) {
+	if err != nil || !header.matches(v.header.StoreID, ref) {
 		return fmt.Errorf("%w: rolled-back page identity or envelope", ErrMaterializationJournalCorrupt)
 	}
 	return nil

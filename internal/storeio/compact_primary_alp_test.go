@@ -95,7 +95,7 @@ func TestCompactPrimaryALPRoundTripAndFlags(t *testing.T) {
 					}
 					if st.kind == compactStreamStructural {
 						var col StructuralColumn
-						if err := openStructuralColumnInto(&col, st.data, true); err != nil {
+						if err := col.open(st.data, true); err != nil {
 							t.Fatal(err)
 						}
 						if col.kind == StructuralALP {
@@ -103,7 +103,7 @@ func TestCompactPrimaryALPRoundTripAndFlags(t *testing.T) {
 							if col.alp.mode != wantMode[name] {
 								t.Logf("%s chose ALP mode=%d (want=%d)", name, col.alp.mode, wantMode[name])
 							}
-							// Check compactProjectionValueLen matches exact unquoted length.
+							// Check projectionValueLen matches exact unquoted length.
 							var valBuf []byte
 							for r := range col.rows {
 								valBuf, ok = st.appendValue(valBuf[:0], r)
@@ -113,9 +113,9 @@ func TestCompactPrimaryALPRoundTripAndFlags(t *testing.T) {
 								if len(valBuf) == 0 || valBuf[0] == '"' || valBuf[len(valBuf)-1] == '"' {
 									t.Fatalf("row %d unexpectedly quoted: %q", r, valBuf)
 								}
-								nLen, nPeak, ok := compactProjectionValueLen(st, r)
+								nLen, nPeak, ok := st.projectionValueLen(r)
 								if !ok || nLen != len(valBuf) || nPeak != len(valBuf) {
-									t.Fatalf("row %d compactProjectionValueLen=(%d,%d,%v) want=%d", r, nLen, nPeak, ok, len(valBuf))
+									t.Fatalf("row %d projectionValueLen=(%d,%d,%v) want=%d", r, nLen, nPeak, ok, len(valBuf))
 								}
 							}
 						}
@@ -303,7 +303,7 @@ func TestCompactPrimaryALPZeroAllocs(t *testing.T) {
 	var col StructuralColumn
 	var out [64]byte
 	decAllocs := testing.AllocsPerRun(100, func() {
-		if err := openStructuralColumnInto(&col, st.data, false); err != nil {
+		if err := col.open(st.data, false); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := col.DecodeRow(out[:0], 64); err != nil {
@@ -311,7 +311,7 @@ func TestCompactPrimaryALPZeroAllocs(t *testing.T) {
 		}
 	})
 	if decAllocs != 0 {
-		t.Fatalf("openStructuralColumnInto+DecodeRow allocs/run = %.2f, want 0", decAllocs)
+		t.Fatalf("open+DecodeRow allocs/run = %.2f, want 0", decAllocs)
 	}
 	viewAllocs := testing.AllocsPerRun(100, func() {
 		if _, ok := st.appendValue(out[:0], 64); !ok {
@@ -322,12 +322,12 @@ func TestCompactPrimaryALPZeroAllocs(t *testing.T) {
 		t.Fatalf("appendValue allocs/run = %.2f, want 0", viewAllocs)
 	}
 	projAllocs := testing.AllocsPerRun(100, func() {
-		if _, _, ok := compactProjectionValueLen(st, 64); !ok {
-			t.Fatal("compactProjectionValueLen failed")
+		if _, _, ok := st.projectionValueLen(64); !ok {
+			t.Fatal("projectionValueLen failed")
 		}
 	})
 	if projAllocs != 0 {
-		t.Fatalf("compactProjectionValueLen allocs/run = %.2f, want 0", projAllocs)
+		t.Fatalf("projectionValueLen allocs/run = %.2f, want 0", projAllocs)
 	}
 	// Delta mode decode & projection zero-alloc check too.
 	sensorRows := makeALPCorpora(128)["sensor_monotonic_3dp"].decimals
@@ -348,8 +348,8 @@ func TestCompactPrimaryALPZeroAllocs(t *testing.T) {
 		if _, ok := sSt.appendValue(out[:0], 64); !ok {
 			t.Fatal("sensor appendValue failed")
 		}
-		if _, _, ok := compactProjectionValueLen(sSt, 64); !ok {
-			t.Fatal("sensor compactProjectionValueLen failed")
+		if _, _, ok := sSt.projectionValueLen(64); !ok {
+			t.Fatal("sensor projectionValueLen failed")
 		}
 	})
 	if sAllocs != 0 {

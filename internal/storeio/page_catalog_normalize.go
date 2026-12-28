@@ -115,7 +115,7 @@ func normalizePageCatalogDefinition(
 		)
 	}
 
-	schema, err := normalizePageCatalogSchema(definition.Schema)
+	schema, err := definition.Schema.normalize()
 	if err != nil {
 		return PageCatalogDefinition{}, nil, nil, err
 	}
@@ -212,7 +212,7 @@ func normalizePageCatalogSkipPaths(paths []string) ([]string, error) {
 	return out, nil
 }
 
-func normalizePageCatalogSchema(schema *PageCatalogSchema) (*PageCatalogSchema, error) {
+func (schema *PageCatalogSchema) normalize() (*PageCatalogSchema, error) {
 	if schema == nil {
 		return nil, nil
 	}

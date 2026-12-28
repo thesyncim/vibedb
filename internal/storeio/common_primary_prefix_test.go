@@ -101,7 +101,7 @@ func TestUnifiedSplitPrefixWarmAllocations(t *testing.T) {
 	seed := unifiedTestStoreID()
 	builder := NewUnifiedPrimaryLeafBuilder()
 	if allocs := testing.AllocsPerRun(25, func() {
-		if _, _, err := planUnifiedLeaf(builder, seed, records); err != nil {
+		if _, _, err := builder.planLeaf(seed, records); err != nil {
 			t.Fatal(err)
 		}
 	}); allocs != 0 {

@@ -228,12 +228,12 @@ func NewS3FIFOCache(capacity, shards int) *S3FIFOCache {
 		shardMask: uint64(p - 1),
 	}
 	for i := range c.shards {
-		initS3FIFOShard(&c.shards[i], perShard)
+		c.shards[i].init(perShard)
 	}
 	return c
 }
 
-func initS3FIFOShard(sh *s3fifoShard, capSlots int) {
+func (sh *s3fifoShard) init(capSlots int) {
 	smallCap := max(1, capSlots/10)
 	mainCap := max(1, capSlots-smallCap)
 	totalCap := smallCap + mainCap

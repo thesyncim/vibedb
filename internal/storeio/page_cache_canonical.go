@@ -47,8 +47,8 @@ func (c *PageCache) ReplaceCanonicalDirty(
 	if err != nil {
 		return err
 	}
-	if !canonicalPageHeaderMatchesRef(beforeHeader, ref, c.options.StoreID) ||
-		!canonicalPageHeaderMatchesRef(afterHeader, ref, c.options.StoreID) {
+	if !beforeHeader.matches(c.options.StoreID, ref) ||
+		!afterHeader.matches(c.options.StoreID, ref) {
 		return fmt.Errorf("%w: canonical image identity does not match reference", ErrPageCacheReference)
 	}
 	if c.options.ValidateLoaded != nil {
@@ -126,11 +126,11 @@ func (c *PageCache) RestoreCanonicalDirty(
 	if err != nil {
 		return err
 	}
-	if !canonicalPageHeaderMatchesRef(header, ref, c.options.StoreID) {
+	if !header.matches(c.options.StoreID, ref) {
 		return fmt.Errorf("%w: canonical rollback identity does not match reference", ErrPageCacheReference)
 	}
 	afterHeader, _, err := OpenPage(after)
-	if err != nil || !canonicalPageHeaderMatchesRef(afterHeader, ref, c.options.StoreID) {
+	if err != nil || !afterHeader.matches(c.options.StoreID, ref) {
 		return fmt.Errorf("%w: canonical replacement identity does not match reference", ErrPageCacheReference)
 	}
 	if c.options.ValidateLoaded != nil {
@@ -178,11 +178,4 @@ func (c *PageCache) RestoreCanonicalDirty(
 	c.removeDirtyFrameLocked(index)
 	frame.state.Store(pageCacheReady)
 	return nil
-}
-
-func canonicalPageHeaderMatchesRef(header PageHeader, ref PageRef, storeID [16]byte) bool {
-	return header.StoreID == storeID &&
-		header.PageSize == ref.Length &&
-		header.LogicalID == ref.LogicalID &&
-		header.Generation == ref.Generation && header.Kind == ref.Kind
 }

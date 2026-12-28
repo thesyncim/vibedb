@@ -132,6 +132,13 @@ type PageRef struct {
 	Kind       PageKind
 }
 
+// fitsIn checks the physical range without overflowing Offset + Length.
+// Each page kind imposes its own alignment and size requirements.
+func (ref PageRef) fitsIn(fileEnd uint64) bool {
+	length := uint64(ref.Length)
+	return length <= fileEnd && ref.Offset <= fileEnd-length
+}
+
 // StateRoot is the compact, pointer-free graph root embedded in an InlineSuperblock.
 // PrimaryRoot selects the ordered document graph, ExactIndexRoot selects its
 // secondary indexes, and free-page state is carried by the inline root.
@@ -550,7 +557,6 @@ func validateStatePrimaryRoot(root StateRoot, fileEnd uint64) error {
 	if err != nil {
 		return err
 	}
-	length := uint64(ref.Length)
 	validKindAndShape := false
 	switch ref.Kind {
 	case PagePrimaryCatalog:
@@ -568,8 +574,7 @@ func validateStatePrimaryRoot(root StateRoot, fileEnd uint64) error {
 		root.NextLogicalID < PrimaryFirstDynamicLogicalID ||
 		ref.Offset < layout.DataStart ||
 		ref.Offset%uint64(root.PageSize) != 0 ||
-		length > fileEnd || ref.Offset > maxSuperblockFileOffset ||
-		ref.Offset > fileEnd-length {
+		ref.Offset > maxSuperblockFileOffset || !ref.fitsIn(fileEnd) {
 		return fmt.Errorf("%w: invalid ordered primary root", ErrInvalidWrite)
 	}
 	return nil

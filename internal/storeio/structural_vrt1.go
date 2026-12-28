@@ -475,25 +475,11 @@ func (c *StructuralColumn) parseVRT1(body []byte, validate bool) error {
 	tailBody := body[pos:]
 	if flags&vrt1FlagTailFSST != 0 {
 		m.tailFSST = true
-		if len(tailBody) < 1 {
+		if fsstSymbolHeaderSize(tailBody) <= 1 {
 			return ErrStructuralCorrupt
 		}
 		symCnt := int(tailBody[0])
-		if symCnt == 0 || symCnt > fsstMaxSymbols || len(tailBody) < 1+symCnt {
-			return ErrStructuralCorrupt
-		}
 		lens := tailBody[1 : 1+symCnt]
-		symBytes := 0
-		for i := range symCnt {
-			l := lens[i]
-			if l == 0 || l > fsstMaxSymLen {
-				return ErrStructuralCorrupt
-			}
-			symBytes += int(l)
-		}
-		if len(tailBody) < 1+symCnt+symBytes {
-			return ErrStructuralCorrupt
-		}
 		dec := &m.fsst
 		dec.symCnt = symCnt
 		off := 1 + symCnt

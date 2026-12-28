@@ -646,7 +646,7 @@ func resolveColumnPaths(
 	clear(paths)
 	if entries[0].Kind() != document.Object {
 		for i := range resolvers {
-			if paths[i], ok = columnPathAt(&resolvers[i], src, entries, 0, 0, 0, len(template.static), keyScratch); !ok {
+			if paths[i], ok = resolvers[i].columnPathAt(src, entries, 0, 0, 0, len(template.static), keyScratch); !ok {
 				return false
 			}
 		}
@@ -671,7 +671,7 @@ func resolveColumnPaths(
 			if entries[child].Flags()&document.TapeFlagEscaped == 0 {
 				free = keyScratch // key does not occupy it
 			}
-			if paths[i], ok = columnPathAt(&resolvers[i], src, entries, value, 1, hole, len(template.static), free); !ok {
+			if paths[i], ok = resolvers[i].columnPathAt(src, entries, value, 1, hole, len(template.static), free); !ok {
 				return false
 			}
 		}
@@ -693,8 +693,8 @@ func resolveColumnPaths(
 // entries[at], whose first hole is hole. A later duplicate member replaces an
 // earlier one, as in reading the document. It fails, leaving the shape's rows
 // to the document reader, where that would report an error.
-func columnPathAt(
-	r *UnifiedHoleResolver, src []byte, entries []vibejson.IndexEntry, at, seg, hole, static int, keyScratch []byte,
+func (r *UnifiedHoleResolver) columnPathAt(
+	src []byte, entries []vibejson.IndexEntry, at, seg, hole, static int, keyScratch []byte,
 ) (path columnPath, ok bool) {
 	e := &entries[at]
 	kind := e.Kind()
@@ -739,7 +739,7 @@ func columnPathAt(
 			return path, false
 		}
 		if match {
-			if path, ok = columnPathAt(r, src, entries, value, seg+1, hole, static, keyScratch); !ok {
+			if path, ok = r.columnPathAt(src, entries, value, seg+1, hole, static, keyScratch); !ok {
 				return path, false
 			}
 		}
@@ -755,7 +755,7 @@ func columnPathAt(
 }
 
 // columnBlockClass is the most specific kind that carries every row of v.
-func columnBlockClass(v *compactStreamView) ColumnBlockKind {
+func (v *compactStreamView) columnBlockClass() ColumnBlockKind {
 	switch v.kind {
 	case compactStreamFOR:
 		if v.width < 64 && len(v.data) >= 8 {
@@ -802,7 +802,7 @@ func columnBlockClass(v *compactStreamView) ColumnBlockKind {
 // than a dictionary has entries are judged by the entries they use.
 func (w *ColumnBlockWorkspace) classify(v *compactStreamView, first, count int) ColumnBlockKind {
 	if v.kind != compactStreamDictionary || count >= v.dictCount {
-		return columnBlockClass(v)
+		return v.columnBlockClass()
 	}
 	w.dictInts = columnGrow(w.dictInts, count)
 	if !w.dictionaryCodes(w.dictInts, v, first) {
@@ -875,9 +875,9 @@ func (w *ColumnBlockWorkspace) loadColumn(col, start, rows int) bool {
 		b.setAffixes(lead)
 	}
 	if w.NullInts && b.Kind == ColumnBlockJSON && carriers == 1 && lead != nil {
-		if digits, ok := alphabetDigits(lead); ok {
+		if digits, ok := lead.alphabetDigits(); ok {
 			scratch.ints, scratch.isNull = columnGrow(scratch.ints, b.Count), columnGrow(scratch.isNull, b.Count)
-			if anyNull, ok := alphabetInts(lead, &digits, w.counts[carrier].first, scratch.ints, scratch.isNull); ok {
+			if anyNull, ok := lead.alphabetInts(&digits, w.counts[carrier].first, scratch.ints, scratch.isNull); ok {
 				if b.Kind, b.Ints = ColumnBlockInts, scratch.ints; anyNull {
 					b.Kind, b.IsNull = ColumnBlockNullInts, scratch.isNull
 				}
@@ -1001,7 +1001,7 @@ func (w *ColumnBlockWorkspace) loadHole(view *compactStreamView, shapeViews []co
 	w.holesUsed++
 	scratch.entries, scratch.data = scratch.entries[:0], scratch.data[:0]
 	n := w.counts[shape].count
-	b := ColumnBlock{Kind: columnBlockClass(view), Count: n}
+	b := ColumnBlock{Kind: view.columnBlockClass(), Count: n}
 	ok := false
 	if b.Kind == ColumnBlockJSON {
 		scratch.spans = columnGrow(scratch.spans, n)
@@ -1079,12 +1079,12 @@ func (w *ColumnBlockWorkspace) loadInts(
 			}
 			out[i] = int64(bID)
 		}
-		return finishDictionaryLoad(w, scratch, kind, v, out)
+		return w.finishDictionaryLoad(scratch, kind, v, out)
 	case compactStreamDictionary:
 		if !w.dictionaryCodes(out, v, first) {
 			return false
 		}
-		return finishDictionaryLoad(w, scratch, kind, v, out)
+		return w.finishDictionaryLoad(scratch, kind, v, out)
 	case compactStreamFOR:
 		base := int64(binary.LittleEndian.Uint64(v.data))
 		if base > 0 && uint64(1)<<v.width-1 > uint64(1<<63-1)-uint64(base) {
@@ -1132,7 +1132,7 @@ func (w *ColumnBlockWorkspace) loadInts(
 	return false
 }
 
-func finishDictionaryLoad(w *ColumnBlockWorkspace, scratch *columnBlockScratch, kind ColumnBlockKind, v *compactStreamView, out []int64) bool {
+func (w *ColumnBlockWorkspace) finishDictionaryLoad(scratch *columnBlockScratch, kind ColumnBlockKind, v *compactStreamView, out []int64) bool {
 	if kind == ColumnBlockInts && len(out) < v.dictCount {
 		for i, code := range out {
 			entry, _ := v.dictionaryEntry(int(code))
@@ -1361,11 +1361,11 @@ func (w *ColumnBlockWorkspace) loadSpans(
 		}
 		return true
 	case compactStreamFront:
-		return frontSpans(scratch, v, first, spans)
+		return scratch.frontSpans(v, first, spans)
 	case compactStreamStructural:
 		return w.structuralSpans(scratch, v, first, spans)
 	case compactStreamDictFSST:
-		return tableDictSpans(scratch, v, first, spans)
+		return scratch.tableDictSpans(v, first, spans)
 	case compactStreamRankAffine:
 		for i := range spans {
 			r := i
@@ -1439,7 +1439,7 @@ func (w *ColumnBlockWorkspace) loadContainer(
 }
 
 // frontSpans expands a front-coded stream, each value from its predecessor.
-func frontSpans(scratch *columnBlockScratch, v *compactStreamView, first int, spans []ColumnSpan) bool {
+func (scratch *columnBlockScratch) frontSpans(v *compactStreamView, first int, spans []ColumnSpan) bool {
 	data := scratch.data
 	cursor, previous := 0, 0
 	k := 0

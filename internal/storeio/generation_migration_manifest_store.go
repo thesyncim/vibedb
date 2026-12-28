@@ -146,11 +146,11 @@ func (s *GenerationMigrationManifestStore) AdoptRetirementIntent() error {
 		return fmt.Errorf("%w: no retirement intent", ErrInvalidWrite)
 	}
 	m.RetirementCursor, m.RetirementOrdinal = m.RetirementIntentCursor, m.RetirementIntentOrdinal
-	clearRetirementIntent(&m)
+	m.clearRetirementIntent()
 	return s.Advance(m)
 }
 
-func clearRetirementIntent(m *GenerationMigrationManifest) {
+func (m *GenerationMigrationManifest) clearRetirementIntent() {
 	m.RetirementIntentGeneration = 0
 	m.RetirementIntentCursor = GenerationMigrationRetirementCursor{}
 	m.RetirementIntentOrdinal = 0
@@ -205,6 +205,6 @@ func (s *GenerationMigrationManifestStore) ResolveRetirementIntent(
 			rootGeneration, contained, len(batch),
 		)
 	}
-	clearRetirementIntent(&m)
+	m.clearRetirementIntent()
 	return s.Advance(m)
 }

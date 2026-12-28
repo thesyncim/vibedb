@@ -81,9 +81,6 @@ type UnifiedProjectionShapeWorkspace struct {
 	raw         bool
 }
 
-// UnifiedProjectionStreamWorkspace is one caller-owned slot for a shape's
-// selected scalar stream. It is exported as a storage-neutral type so query
-// execution can preallocate a flat stream arena without knowing its layout.
 type compactProjectionSequentialState struct {
 	next   int
 	cursor int
@@ -91,21 +88,15 @@ type compactProjectionSequentialState struct {
 	width  int
 }
 
+// UnifiedProjectionStreamWorkspace is one caller-owned slot for a shape's
+// selected scalar stream. It is exported as a storage-neutral type so query
+// execution can preallocate a flat stream arena without knowing its layout.
 type UnifiedProjectionStreamWorkspace struct {
 	hole  int
 	view  compactStreamView
 	state compactProjectionSequentialState
 }
 
-// UnifiedProjectionScratchBytes reports the fixed metadata bytes needed for a
-// projected scan. The value excludes page-backed stream data and the caller's
-// JSON value scratch, both of which are bounded independently by the caller.
-
-// compactProjectionValueLen computes the exact canonical spelling length
-// without appending to the caller's value scratch.  This is deliberately
-// separate from appendValue: a long dictionary/front/alphabet string must
-// decline before appendValue can grow a borrowed destination and invalidate a
-// previous field view in the same row.
 func compactProjectionSafeAdd2(a, b int) (int, bool) {
 	if a < 0 || b < 0 || a > math.MaxInt-b {
 		return 0, false
@@ -121,11 +112,10 @@ func compactProjectionSafeAdd3(a, b, c int) (int, bool) {
 	return compactProjectionSafeAdd2(n, c)
 }
 
-func compactProjectionValueLen(v compactStreamView, row int) (length, peak int, ok bool) {
-	return compactProjectionValueLenPtr(&v, row)
-}
-
-func compactProjectionValueLenPtr(v *compactStreamView, row int) (length, peak int, ok bool) {
+// projectionValueLen computes the final length and peak scratch demand.
+// Check both before appending so a large value cannot grow the borrowed
+// buffer and invalidate earlier fields in the same row.
+func (v *compactStreamView) projectionValueLen(row int) (length, peak int, ok bool) {
 	if row < 0 || row >= v.count {
 		return 0, 0, false
 	}
@@ -265,7 +255,7 @@ func compactProjectionValueLenPtr(v *compactStreamView, row int) (length, peak i
 		return lengthInt, lengthInt, ok
 	case compactStreamStructural:
 		var col StructuralColumn
-		if err := openStructuralColumnInto(&col, v.data, false); err != nil {
+		if err := col.open(v.data, false); err != nil {
 			return 0, 0, false
 		}
 		n, ok := col.rowLen(row)
@@ -294,12 +284,12 @@ func compactProjectionValueLenPtr(v *compactStreamView, row int) (length, peak i
 	return 0, 0, false
 }
 
-// compactProjectionDictionaryEntry returns the exact JSON bytes stored in one
+// projectionDictionaryEntry returns the exact JSON bytes stored in one
 // dictionary stream. The entry is page-backed and remains valid for the leaf
 // callback's lifetime, so callers can publish it without copying through the
 // projection value scratch.
-func compactProjectionDictionaryEntry(
-	v *compactStreamView, row int,
+func (v *compactStreamView) projectionDictionaryEntry(
+	row int,
 ) ([]byte, bool) {
 	if v == nil || v.kind != compactStreamDictionary || row < 0 || row >= v.count {
 		return nil, false
@@ -308,10 +298,7 @@ func compactProjectionDictionaryEntry(
 	return v.dictionaryEntry(id)
 }
 
-// compactProjectionSequentialIntegerState advances one restart-coded integer
-// stream in row order. The state is deliberately narrower than the general
-// scan decoder: projection needs only the next row, its packed cursor, the
-// current value, and the packed delta width.
+// seed initializes the projection cursor at the restart preceding row.
 func (s *compactProjectionSequentialState) seed(
 	v *compactStreamView, row int,
 ) bool {
@@ -473,12 +460,12 @@ func (s *compactProjectionSequentialState) integerAt(
 	return s.value, s.next == row
 }
 
-// compactProjectionIntegerValue recognizes only the integer streams whose
+// projectionIntegerValue recognizes only the integer streams whose
 // validated compact representation can be consumed as an int64 directly.
 // Width-64 FOR remains on the generic render path because its packed deltas
 // do not preserve signed ordering for this bounded lane.
-func compactProjectionIntegerValue(
-	v *compactStreamView, row int, state *compactProjectionSequentialState,
+func (v *compactStreamView) projectionIntegerValue(
+	row int, state *compactProjectionSequentialState,
 ) (int64, bool) {
 	if v == nil {
 		return 0, false
@@ -494,21 +481,19 @@ func compactProjectionIntegerValue(
 			return 0, false
 		}
 		return unifiedIntegerFORValue(*v, row)
-	case compactStreamDelta:
-		return state.integerAt(v, row)
-	case compactStreamDeltaPack:
+	case compactStreamDelta, compactStreamDeltaPack:
 		return state.integerAt(v, row)
 	default:
 		return 0, false
 	}
 }
 
-// compactProjectionPrefixFieldAt renders a PrefixInt row after its restart
+// projectionPrefixFieldAt renders a PrefixInt row after its restart
 // state has decoded the numeric component. Prefix and suffix bytes are copied
 // exactly once into bounded value scratch; the random value-length walk is no
 // longer repeated by appendValue.
-func compactProjectionPrefixFieldAt(
-	v *compactStreamView, row int, valueScratch []byte,
+func (v *compactStreamView) projectionPrefixFieldAt(
+	row int, valueScratch []byte,
 	field *UnifiedProjectionField, state *compactProjectionSequentialState,
 ) ([]byte, bool) {
 	var value int64
@@ -601,7 +586,7 @@ func (s *compactProjectionVCCState) ensure(v *CompactPrimaryStripeView, shape in
 	s.shape = shape
 	s.valid = false
 	s.count = 0
-	if !vcc1HasFlag(v) {
+	if !v.hasVCC1() {
 		return false
 	}
 	entry, ok := v.shapeEntry(shape)
@@ -612,8 +597,7 @@ func (s *compactProjectionVCCState) ensure(v *CompactPrimaryStripeView, shape in
 	return s.valid
 }
 
-func compactProjectionVCCFieldAt(
-	v *CompactPrimaryStripeView,
+func (v *CompactPrimaryStripeView) projectionVCCFieldAt(
 	shape int,
 	view *compactStreamView,
 	row int,
@@ -626,7 +610,7 @@ func compactProjectionVCCFieldAt(
 	}
 	switch view.kind {
 	case compactStreamCrossDelta:
-		val, isDate, ok := decodeCrossDeltaValueAt(view, &vcc.refs, vcc.count, row)
+		val, isDate, ok := view.decodeCrossDeltaValueAt(&vcc.refs, vcc.count, row)
 		if !ok {
 			return valueScratch, false
 		}
@@ -648,7 +632,7 @@ func compactProjectionVCCFieldAt(
 		}
 		return valueScratch, true
 	case compactStreamCrossFD:
-		bID, ok := decodeCrossFDValueIDAt(view, &vcc.refs, vcc.count, row)
+		bID, ok := view.decodeCrossFDValueIDAt(&vcc.refs, vcc.count, row)
 		if !ok {
 			return valueScratch, false
 		}
@@ -673,25 +657,25 @@ func compactProjectionVCCFieldAt(
 	}
 }
 
-// compactProjectionFieldAt resolves one selected stream row. Native integers
+// projectionFieldAt resolves one selected stream row. Native integers
 // and dictionary entries bypass both formatting and projection scratch. The
 // remaining codecs retain the existing bounded render path, including the
 // restart peak admission that protects earlier fields in the same callback.
-func compactProjectionFieldAt(
-	v *compactStreamView, row int, valueScratch []byte,
+func (v *compactStreamView) projectionFieldAt(
+	row int, valueScratch []byte,
 	field *UnifiedProjectionField, state *compactProjectionSequentialState,
 ) (scratch []byte, ok bool) {
 	if v == nil || field == nil || row < 0 || row >= v.count {
 		return valueScratch, false
 	}
-	if value, native := compactProjectionIntegerValue(v, row, state); native {
+	if value, native := v.projectionIntegerValue(row, state); native {
 		*field = UnifiedProjectionField{
 			Integer: value,
 			Kind:    UnifiedProjectionFieldInteger,
 		}
 		return valueScratch, true
 	}
-	if value, dictionary := compactProjectionDictionaryEntry(v, row); dictionary {
+	if value, dictionary := v.projectionDictionaryEntry(row); dictionary {
 		if integer, canonical := CanonicalIntValue(value); canonical {
 			*field = UnifiedProjectionField{
 				Integer: integer,
@@ -706,11 +690,11 @@ func compactProjectionFieldAt(
 		return valueScratch, true
 	}
 	if v.kind == compactStreamPrefixInt || v.kind == compactStreamRankAffine {
-		return compactProjectionPrefixFieldAt(
-			v, row, valueScratch, field, state,
+		return v.projectionPrefixFieldAt(
+			row, valueScratch, field, state,
 		)
 	}
-	required, peak, bounded := compactProjectionValueLenPtr(v, row)
+	required, peak, bounded := v.projectionValueLen(row)
 	if !bounded || peak > cap(valueScratch)-len(valueScratch) {
 		return valueScratch, false
 	}
@@ -752,13 +736,12 @@ func compactProjectionStreamAt(
 	return stream, true
 }
 
-// prepareUnifiedProjectionShape resolves all requested paths and records their
+// prepareProjectionShape resolves all requested paths and records their
 // compact streams before a row callback can publish a result. A path must name
 // exactly one scalar hole in every admitted shape. Container paths decline so
 // the generic executor remains authoritative for structure semantics; absent
 // paths are retained as explicit missing fields and require no stream.
-func prepareUnifiedProjectionShape(
-	v *CompactPrimaryStripeView,
+func (v *CompactPrimaryStripeView) prepareProjectionShape(
 	shape int,
 	resolvers []UnifiedHoleResolver,
 	meta *UnifiedProjectionShapeWorkspace,
@@ -852,7 +835,7 @@ func prepareUnifiedProjectionShape(
 // Projection admission must not grow the reusable filter when a later
 // snapshot contains a wider template. Use fixed stack arenas and the existing
 // path walker; shapes exceeding either arena use the generic reader.
-func resolveCompactProjectionTemplate(resolver *UnifiedHoleResolver, entry compactPrimaryTemplateView, keyScratch []byte) int {
+func (resolver *UnifiedHoleResolver) resolveProjectionTemplate(entry compactPrimaryTemplateView, keyScratch []byte) int {
 	var skeleton [1024]byte
 	var tape [128]vibejson.IndexEntry
 	filled, index, ok := compactProjectionTemplateIndex(
@@ -1085,8 +1068,8 @@ func (v *CompactPrimaryStripeView) VisitResolvedProjection(
 		if !sw.prepared {
 			base := shape * len(resolvers)
 			sw.prepared = true
-			if !prepareUnifiedProjectionShape(
-				v, shape, resolvers, sw,
+			if !v.prepareProjectionShape(
+				shape, resolvers, sw,
 				streamWork[base:base+len(resolvers)], valueScratch,
 			) {
 				sw.unsupported = true
@@ -1137,12 +1120,12 @@ func (v *CompactPrimaryStripeView) VisitResolvedProjection(
 			var ok bool
 			coord := stream.view.shapeCoordinate(row, ordinal)
 			if stream.view.kind == compactStreamCrossDelta || stream.view.kind == compactStreamCrossFD {
-				valueScratch, ok = compactProjectionVCCFieldAt(
-					v, shape, &stream.view, coord, &vcc, valueScratch, &fields[field],
+				valueScratch, ok = v.projectionVCCFieldAt(
+					shape, &stream.view, coord, &vcc, valueScratch, &fields[field],
 				)
 			} else {
-				valueScratch, ok = compactProjectionFieldAt(
-					&stream.view, coord, valueScratch, &fields[field], &stream.state,
+				valueScratch, ok = stream.view.projectionFieldAt(
+					coord, valueScratch, &fields[field], &stream.state,
 				)
 			}
 			if !ok {

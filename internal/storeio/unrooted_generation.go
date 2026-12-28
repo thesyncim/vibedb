@@ -29,7 +29,7 @@ func (w *UnrootedGenerationWriter) Append(ref PageRef, image []byte) error {
 		return fmt.Errorf("%w: unrooted append bounds", ErrInvalidWrite)
 	}
 	header, _, err := OpenPage(image)
-	if err != nil || header.StoreID != w.storeID || header.Generation != ref.Generation || header.LogicalID != ref.LogicalID || header.Kind != ref.Kind || header.PageSize != ref.Length {
+	if err != nil || !header.matches(w.storeID, ref) {
 		return errorsJoinInvalid(err, "unrooted append page")
 	}
 	for at := 0; at < len(image); {

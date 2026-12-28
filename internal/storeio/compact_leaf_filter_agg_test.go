@@ -67,10 +67,10 @@ func TestLateMatAggTableDictVFC1(t *testing.T) {
 			t.Fatal("AppendValue failed")
 		}
 		fields := parseTopLevelJSONFields(t, doc)
-		if !evalPredicateOnValue(&q.Preds[0], fields["url"], fields["url"] != nil) {
+		if !q.Preds[0].matchesValue(fields["url"], fields["url"] != nil) {
 			continue
 		}
-		if !evalPredicateOnValue(&q.Preds[1], fields["tenant"], fields["tenant"] != nil) {
+		if !q.Preds[1].matchesValue(fields["tenant"], fields["tenant"] != nil) {
 			continue
 		}
 		wantRows++

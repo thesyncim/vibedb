@@ -436,11 +436,7 @@ func OpenPageCatalogChain(
 			return nil, openErr
 		}
 		pageHeader, _ := decodePageHeader(chainPage.Page)
-		if pageHeader.StoreID != bounds.StoreID ||
-			pageHeader.Generation != chainPage.Ref.Generation ||
-			pageHeader.LogicalID != chainPage.Ref.LogicalID ||
-			pageHeader.PageSize != chainPage.Ref.Length ||
-			pageHeader.Kind != chainPage.Ref.Kind ||
+		if !pageHeader.matches(bounds.StoreID, chainPage.Ref) ||
 			view.header.Ordinal != uint16(i) ||
 			view.segmentCount != uint16(len(pages)) ||
 			view.totalBytes != first.totalBytes ||
@@ -554,7 +550,6 @@ func validatePageCatalogSegmentHeader(
 
 func validatePageCatalogRef(ref PageRef, bounds PageCatalogBounds) error {
 	pageSize, _, geometryOK := pageCatalogSegmentGeometry(bounds)
-	length := uint64(ref.Length)
 	if !geometryOK ||
 		bounds.FileEnd > maxSuperblockFileOffset ||
 		ref.Kind != PageCatalogSegment ||
@@ -565,8 +560,7 @@ func validatePageCatalogRef(ref PageRef, bounds PageCatalogBounds) error {
 		ref.Offset < bounds.DataStart ||
 		ref.Offset%uint64(pageSize) != 0 ||
 		ref.Offset > maxSuperblockFileOffset ||
-		length > bounds.FileEnd ||
-		ref.Offset > bounds.FileEnd-length {
+		!ref.fitsIn(bounds.FileEnd) {
 		return fmt.Errorf("%w: catalog page reference", ErrInvalidWrite)
 	}
 	return nil

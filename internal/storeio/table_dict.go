@@ -218,32 +218,7 @@ func (c *TableDictFSSTColumn) decodedLen(row int) (int, bool) {
 // openFSSTColumnAdmitted opens an already-validated VFD1/VFC1 column without
 // re-walking every code byte.
 func (d *TableDict) openFSSTColumnAdmitted(encoded []byte, out *TableDictFSSTColumn) bool {
-	if d == nil || out == nil || len(encoded) < tableDictFSSTColHeaderBytes {
-		return false
-	}
-	magic := string(encoded[:4])
-	canonical := magic == tableDictFSSTColCanonicalMagic
-	if !canonical && magic != tableDictFSSTColMagic {
-		return false
-	}
-	dictID := binary.LittleEndian.Uint16(encoded[4:6])
-	rows := int(binary.LittleEndian.Uint32(encoded[6:10]))
-	if rows < 0 || int(dictID) >= len(d.fsstDecs) {
-		return false
-	}
-	idx, data, err := parseRawOffsets(encoded[tableDictFSSTColHeaderBytes:], rows)
-	if err != nil {
-		return false
-	}
-	*out = TableDictFSSTColumn{
-		dictID:    dictID,
-		rows:      rows,
-		canonical: canonical,
-		dec:       &d.fsstDecs[dictID],
-		idx:       idx,
-		data:      data,
-	}
-	return true
+	return d.openFSSTColumn(encoded, out, false) == nil
 }
 
 // DecodeRowInto appends row's exact original bytes to dst using the shared
@@ -257,7 +232,7 @@ func (c *TableDictFSSTColumn) DecodeRowInto(dst []byte, row int) ([]byte, error)
 	if err != nil {
 		return dst, ErrTableDictCorrupt
 	}
-	return decodeFSSTBytesInto(dst, c.dec, c.data[s:e]), nil
+	return c.dec.decode(dst, c.data[s:e]), nil
 }
 
 // TableDictScratch holds caller-owned reusable scratch buffers for zero-alloc
@@ -305,10 +280,11 @@ func (d *TableDict) EncodeFSSTColumnInto(dst []byte, id uint16, rows [][]byte, s
 // OpenFSSTColumn validates and opens a column previously encoded by
 // EncodeFSSTColumnInto against d, filling out with zero allocations.
 func (d *TableDict) OpenFSSTColumn(encoded []byte, out *TableDictFSSTColumn) error {
-	if d == nil || out == nil {
-		return ErrTableDictCorrupt
-	}
-	if len(encoded) < tableDictFSSTColHeaderBytes {
+	return d.openFSSTColumn(encoded, out, true)
+}
+
+func (d *TableDict) openFSSTColumn(encoded []byte, out *TableDictFSSTColumn, validate bool) error {
+	if d == nil || out == nil || len(encoded) < tableDictFSSTColHeaderBytes {
 		return ErrTableDictCorrupt
 	}
 	magic := string(encoded[:4])
@@ -327,30 +303,8 @@ func (d *TableDict) OpenFSSTColumn(encoded []byte, out *TableDictFSSTColumn) err
 	if err != nil {
 		return ErrTableDictCorrupt
 	}
-	if err := idx.validate(len(data)); err != nil {
+	if validate && idx.validateFSST(data, dec.symCnt) != nil {
 		return ErrTableDictCorrupt
-	}
-	symCnt := dec.symCnt
-	for row := range rows {
-		s, e, err := idx.rowSpan(row, len(data))
-		if err != nil {
-			return ErrTableDictCorrupt
-		}
-		p := s
-		for p < e {
-			code := data[p]
-			if code == fsstEscapeCode {
-				if p+1 >= e {
-					return ErrTableDictCorrupt
-				}
-				p += 2
-				continue
-			}
-			if int(code) >= symCnt {
-				return ErrTableDictCorrupt
-			}
-			p++
-		}
 	}
 	*out = TableDictFSSTColumn{
 		dictID:    dictID,
@@ -361,12 +315,6 @@ func (d *TableDict) OpenFSSTColumn(encoded []byte, out *TableDictFSSTColumn) err
 		data:      data,
 	}
 	return nil
-}
-
-// decodeFSSTBytesInto appends the decoded bytes of src under dec to dst.
-// When dst has spare capacity, zero heap allocations occur.
-func decodeFSSTBytesInto(dst []byte, dec *fsstDecoder, src []byte) []byte {
-	return dec.decode(dst, src)
 }
 
 // TableDictBuilder incrementally builds an append-only, content-deduplicated
@@ -574,11 +522,11 @@ func appendTableDictEncoded(
 	return append(dst, u32[:]...)
 }
 
-// DecodeTableDictInto validates and decodes a VTD1 dictionary into dst,
+// Decode validates and decodes a VTD1 dictionary into dst,
 // reusing dst's backing slices (zero heap allocations when warm and
 // buildEncoders is false or dst.fsstEncs is already sized).
 // Template and FSST raw data slices alias encoded directly.
-func DecodeTableDictInto(dst *TableDict, encoded []byte, buildEncoders bool) (retErr error) {
+func (dst *TableDict) Decode(encoded []byte, buildEncoders bool) (retErr error) {
 	if dst == nil {
 		return ErrTableDictCorrupt
 	}
@@ -734,7 +682,7 @@ func DecodeTableDictInto(dst *TableDict, encoded []byte, buildEncoders bool) (re
 func DecodeTableDict(encoded []byte, buildEncoders bool) (*TableDict, error) {
 	owned := bytes.Clone(encoded)
 	var d TableDict
-	if err := DecodeTableDictInto(&d, owned, buildEncoders); err != nil {
+	if err := d.Decode(owned, buildEncoders); err != nil {
 		return nil, err
 	}
 	return &d, nil
@@ -756,37 +704,20 @@ func encodeFSSTTableCanonicalInto(dst []byte, tbl *fsstTable) []byte {
 }
 
 func parseFSSTTableBytes(raw []byte, enc *fsstTable) (fsstDecoder, error) {
-	if len(raw) < 1 {
+	if len(raw) <= 1 || fsstSymbolHeaderSize(raw) != len(raw) {
 		return fsstDecoder{}, ErrTableDictCorrupt
 	}
 	symCnt := int(raw[0])
-	if symCnt == 0 || symCnt > fsstMaxSymbols {
-		return fsstDecoder{}, ErrTableDictCorrupt
-	}
-	body := raw[1:]
-	if len(body) < symCnt {
-		return fsstDecoder{}, ErrTableDictCorrupt
-	}
-	lens := body[:symCnt]
-	body = body[symCnt:]
+	lens := raw[1 : 1+symCnt]
+	body := raw[1+symCnt:]
 	var dec fsstDecoder
 	dec.symCnt = symCnt
-	total := 0
-	for i, l := range lens {
-		if l == 0 || l > fsstMaxSymLen {
-			return fsstDecoder{}, ErrTableDictCorrupt
-		}
-		dec.lens[i] = l
-		total += int(l)
-	}
-	if len(body) != total {
-		return fsstDecoder{}, ErrTableDictCorrupt
-	}
 	if enc != nil {
 		enc.reset()
 	}
-	for i := range symCnt {
-		l := int(dec.lens[i])
+	for i, size := range lens {
+		dec.lens[i] = size
+		l := int(size)
 		var v uint64
 		for b := range l {
 			v |= uint64(body[b]) << (uint(b) * 8)

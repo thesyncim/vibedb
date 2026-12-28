@@ -5,6 +5,7 @@ import (
 	"compress/flate"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"math/rand"
 	"net/netip"
 	"testing"
@@ -121,6 +122,43 @@ func TestStructuralTimestampsRoundTripAndFilter(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStructuralTimestampRangeAtLastWholeSecond(t *testing.T) {
+	// Rounding this lower bound up by adding scale-1 would overflow int64.
+	const scale = 1_000_000_000
+	const last = math.MaxInt64 / scale * scale
+	const width = 34
+	src := appendStructuralHeader(nil, StructuralTimestamp, 2)
+	src = append(src, 'T', 0, 1, width, 'Z')
+	src = binary.LittleEndian.AppendUint64(src, 0)
+	src = binary.LittleEndian.AppendUint64(src, last/scale)
+	src = packTimestampDeltas(src, []int64{0, last}, 0, scale, width)
+	raw := RawStreamView{kind: RawStreamStructural, rows: 2}
+	if err := DecodeStructuralColumnInto(&raw.st, src); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []struct {
+		lo, hi    int64
+		inclusive bool
+		want      int
+	}{
+		{last, math.MaxInt64, true, 1},
+		{last - 1, math.MaxInt64, false, 1},
+		{last, math.MaxInt64, false, 0},
+		{math.MaxInt64, math.MaxInt64, false, 0},
+		{math.MinInt64, math.MinInt64, false, 0},
+		{math.MinInt64, math.MaxInt64, true, 2},
+	} {
+		got, err := raw.CountTimestampRange(q.lo, q.hi, q.inclusive, q.inclusive)
+		if err != nil || got != q.want {
+			t.Fatalf("count %+v = %d, %v", q, got, err)
+		}
+		rows, err := raw.FilterTimestampRangeInto(nil, q.lo, q.hi, q.inclusive, q.inclusive)
+		if err != nil || len(rows) != q.want || q.want == 1 && rows[0] != 1 {
+			t.Fatalf("filtered %+v = %v, %v", q, rows, err)
+		}
 	}
 }
 

@@ -1028,7 +1028,7 @@ func OpenSealedV2Region(region *MmapRegion, wantMagic [8]byte, opts SealedOpenOp
 	}
 	var container *SealedContainerV2
 	err := WithPanicOnFaultRegion(region, func() error {
-		c, openErr := parseAndVerifySealedContainer(region, wantMagic, opts)
+		c, openErr := region.parseAndVerifySealedContainer(wantMagic, opts)
 		if openErr != nil {
 			return openErr
 		}
@@ -1048,7 +1048,7 @@ func OpenSealedV2Region(region *MmapRegion, wantMagic [8]byte, opts SealedOpenOp
 	return container, nil
 }
 
-func parseAndVerifySealedContainer(region *MmapRegion, wantMagic [8]byte, opts SealedOpenOptions) (*SealedContainerV2, error) {
+func (region *MmapRegion) parseAndVerifySealedContainer(wantMagic [8]byte, opts SealedOpenOptions) (*SealedContainerV2, error) {
 	// Caller (WithPanicOnFaultRegion) holds a pin on region.
 	data := region.data
 	totalLen := uint64(len(data))

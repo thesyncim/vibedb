@@ -831,7 +831,7 @@ func (c *PageCache) closeWithPolicy(discard bool) error {
 		}
 		frame.lock.Lock()
 		c.cacheHitsBase.Add(uint64(frame.hits.Load()))
-		storeFrameKey(frame, pageCacheKey{})
+		frame.storeKey(pageCacheKey{})
 		frame.dirty = 0
 		frame.hits.Store(0)
 		frame.payloadLength = 0

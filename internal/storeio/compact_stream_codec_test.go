@@ -274,11 +274,10 @@ func TestCompactAlphabetSequentialZeroWidthMiddle(t *testing.T) {
 	}
 }
 
-// finishCompactAlphabetScalarReference freezes the pre-reservoir writer. Keep
+// finishAlphabetScalarReference freezes the pre-reservoir writer. Keep
 // this bit-at-a-time implementation in tests so optimized output is checked
 // byte-for-byte independently of the production loop.
-func finishCompactAlphabetScalarReference(
-	s *compactStreamScratch,
+func (s *compactStreamScratch) finishAlphabetScalarReference(
 	slot int,
 	values [][]byte,
 	plan compactAlphabetPlan,
@@ -406,7 +405,7 @@ func TestCompactAlphabetReservoirMatchesFrozenScalarReference(t *testing.T) {
 		// output storage, then emits the old scalar bit-at-a-time representation.
 		reference.alphabet[slot] = append(reference.alphabet[slot][:0], optimized.alphabet[slot]...)
 		got := optimized.finishAlphabet(slot, values, plan)
-		want := finishCompactAlphabetScalarReference(&reference, slot, values, plan)
+		want := reference.finishAlphabetScalarReference(slot, values, plan)
 		if !bytes.Equal(got.data, want.data) || len(got.dict) != len(want.dict) {
 			t.Fatalf("cardinality=%d width=%d data or dictionary size differs from scalar reference",
 				cardinality, wantWidth)

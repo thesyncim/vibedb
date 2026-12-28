@@ -38,35 +38,47 @@ type fsstScratch struct {
 	hintBody    []byte
 }
 
-func parseFSSTTableFromBody(t *fsstTable, src []byte) bool {
-	if len(src) < structuralHdrLen+1 ||
-		src[0] != structuralMagic0 ||
-		src[1] != structuralMagic1 ||
-		src[2] != structuralVersion ||
-		StructuralKind(src[3]) != StructuralFSST {
-		return false
+// fsstSymbolHeaderSize checks the count, length directory and symbol bytes.
+// Zero signals corruption. A valid empty table occupies one byte and can
+// represent rows consisting entirely of escapes.
+func fsstSymbolHeaderSize(body []byte) int {
+	if len(body) == 0 || int(body[0]) >= len(body) {
+		return 0
 	}
-	body := src[structuralHdrLen:]
-	symCnt := int(body[0])
-	if symCnt == 0 || symCnt > fsstMaxSymbols {
-		return false
-	}
-	body = body[1:]
-	if len(body) < symCnt {
-		return false
-	}
-	lens := body[:symCnt]
-	body = body[symCnt:]
-	totalSymBytes := 0
-	for _, l := range lens {
-		if l == 0 || l > fsstMaxSymLen {
-			return false
+	end := 1 + int(body[0])
+	for _, size := range body[1:end] {
+		if size == 0 || size > fsstMaxSymLen {
+			return 0
 		}
-		totalSymBytes += int(l)
+		end += int(size)
 	}
-	if len(body) < totalSymBytes {
+	if end > len(body) {
+		return 0
+	}
+	return end
+}
+
+// fsstSerializedHeader extracts a nonempty table for reuse by the encoder.
+func fsstSerializedHeader(src []byte) ([]byte, bool) {
+	if !hasStructuralHeader(src) || StructuralKind(src[3]) != StructuralFSST {
+		return nil, false
+	}
+	size := fsstSymbolHeaderSize(src[structuralHdrLen:])
+	if size <= 1 {
+		return nil, false
+	}
+	return src[:structuralHdrLen+size], true
+}
+
+func (t *fsstTable) parseFromBody(src []byte) bool {
+	header, ok := fsstSerializedHeader(src)
+	if !ok {
 		return false
 	}
+	body := header[structuralHdrLen:]
+	symCnt := int(body[0])
+	lens := body[1 : 1+symCnt]
+	body = body[1+symCnt:]
 	t.reset()
 	for i := range symCnt {
 		l := lens[i]
@@ -83,7 +95,7 @@ func tryEncodeFSST(dst []byte, rows [][]byte, sc *fsstScratch) ([]byte, bool) {
 	return tryEncodeFSSTBounded(dst, rows, int(^uint(0)>>1), sc)
 }
 
-func fsstTableHeaderBytes(t *fsstTable) int {
+func (t *fsstTable) headerBytes() int {
 	symBytes := 0
 	for i := range t.count {
 		symBytes += int(t.lens[i])
@@ -117,7 +129,7 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 
 	var table *fsstTable
 	usedHint := false
-	if len(sc.hintBody) > 0 && parseFSSTTableFromBody(&sc.table, sc.hintBody) {
+	if len(sc.hintBody) > 0 && sc.table.parseFromBody(sc.hintBody) {
 		table = &sc.table
 		usedHint = true
 	} else {
@@ -135,7 +147,7 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 	}
 	compLens := sc.compLens[:len(rows)]
 	compBuf := sc.compBuf[:0]
-	baseOverhead := structuralHdrLen + fsstTableHeaderBytes(table) + offsetFixed + len(rows)
+	baseOverhead := structuralHdrLen + table.headerBytes() + offsetFixed + len(rows)
 	aborted := false
 	for i, r := range rows {
 		if baseOverhead+len(compBuf) >= maxPayload {
@@ -153,7 +165,7 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 		if table.count == 0 {
 			return nil, false
 		}
-		baseOverhead = structuralHdrLen + fsstTableHeaderBytes(table) + offsetFixed + len(rows)
+		baseOverhead = structuralHdrLen + table.headerBytes() + offsetFixed + len(rows)
 		compBuf = compBuf[:0]
 		aborted = false
 		for i, r := range rows {
@@ -189,34 +201,17 @@ func tryEncodeFSSTBounded(dst []byte, rows [][]byte, maxPayload int, sc *fsstScr
 }
 
 func (c *StructuralColumn) parseFSSTMode(body []byte, validate bool) error {
-	if len(body) < 1 {
+	if fsstSymbolHeaderSize(body) == 0 {
 		return ErrStructuralCorrupt
 	}
 	symCnt := int(body[0])
-	if symCnt > fsstMaxSymbols {
-		return ErrStructuralCorrupt
-	}
-	body = body[1:]
-	if len(body) < symCnt {
-		return ErrStructuralCorrupt
-	}
-	lens := body[:symCnt]
-	body = body[symCnt:]
+	lens := body[1 : 1+symCnt]
+	body = body[1+symCnt:]
 	dec := &c.fsst
 	dec.symCnt = symCnt
-	totalSymBytes := 0
-	for i, l := range lens {
-		if l == 0 || l > fsstMaxSymLen {
-			return ErrStructuralCorrupt
-		}
-		totalSymBytes += int(l)
-		dec.lens[i] = l
-	}
-	if len(body) < totalSymBytes {
-		return ErrStructuralCorrupt
-	}
-	for i := range symCnt {
-		l := int(dec.lens[i])
+	for i, size := range lens {
+		dec.lens[i] = size
+		l := int(size)
 		if len(body) >= 8 {
 			dec.syms[i] = binary.LittleEndian.Uint64(body)
 		} else {
@@ -231,54 +226,63 @@ func (c *StructuralColumn) parseFSSTMode(body []byte, validate bool) error {
 		return err
 	}
 	if validate {
-		if err := idx.validate(len(data)); err != nil {
+		if err := idx.validateFSST(data, symCnt); err != nil {
 			return err
-		}
-		if symCnt == fsstMaxSymbols {
-			// Every code 0..254 is valid; only escape bytes (255) need a following byte.
-			for row := range c.rows {
-				s, e, err := idx.rowSpan(row, len(data))
-				if err != nil {
-					return err
-				}
-				p := s
-				for p < e {
-					esc := p + fsstNextEscapeImpl(data[p:e])
-					if esc >= e {
-						break
-					}
-					if esc+1 >= e {
-						return ErrStructuralCorrupt
-					}
-					p = esc + 2
-				}
-			}
-		} else {
-			for row := range c.rows {
-				s, e, err := idx.rowSpan(row, len(data))
-				if err != nil {
-					return err
-				}
-				p := s
-				for p < e {
-					code := data[p]
-					if code == fsstEscapeCode {
-						if p+1 >= e {
-							return ErrStructuralCorrupt
-						}
-						p += 2
-						continue
-					}
-					if int(code) >= symCnt {
-						return ErrStructuralCorrupt
-					}
-					p++
-				}
-			}
 		}
 	}
 	dec.offsets = idx
 	dec.data = data
+	return nil
+}
+
+// validateFSST checks the offset directory and verifies that every code and
+// escape is valid within its own row.
+func (idx rawOffsetIndex) validateFSST(data []byte, symCnt int) error {
+	if err := idx.validate(len(data)); err != nil {
+		return err
+	}
+	if symCnt == fsstMaxSymbols {
+		// Every code 0..254 is valid; only escape bytes (255) need a following byte.
+		for row := range idx.rows {
+			s, e, err := idx.rowSpan(row, len(data))
+			if err != nil {
+				return err
+			}
+			p := s
+			for p < e {
+				esc := p + fsstNextEscapeImpl(data[p:e])
+				if esc >= e {
+					break
+				}
+				if esc+1 >= e {
+					return ErrStructuralCorrupt
+				}
+				p = esc + 2
+			}
+		}
+	} else {
+		for row := range idx.rows {
+			s, e, err := idx.rowSpan(row, len(data))
+			if err != nil {
+				return err
+			}
+			p := s
+			for p < e {
+				code := data[p]
+				if code == fsstEscapeCode {
+					if p+1 >= e {
+						return ErrStructuralCorrupt
+					}
+					p += 2
+					continue
+				}
+				if int(code) >= symCnt {
+					return ErrStructuralCorrupt
+				}
+				p++
+			}
+		}
+	}
 	return nil
 }
 
@@ -424,7 +428,7 @@ func hashFSSTSymHeader(symHdr []byte, symCnt int) uint64 {
 	return h
 }
 
-func populateFSSTDecoder(dst *fsstCachedDecoder, symHdr, lens []byte, symCnt int, hdrHash uint64) {
+func (dst *fsstCachedDecoder) populate(symHdr, lens []byte, symCnt int, hdrHash uint64) {
 	dst.hdrLen = uint16(len(symHdr))
 	dst.symCnt = uint8(symCnt)
 	dst.hdrHash = hdrHash
@@ -443,25 +447,12 @@ func populateFSSTDecoder(dst *fsstCachedDecoder, symHdr, lens []byte, symCnt int
 }
 
 func parseFSSTDecoderHeader(body []byte, rowCount int) (symHdr, lens []byte, symCnt int, offsets rawOffsetIndex, data []byte, handled bool, err error) {
-	if len(body) < 1 {
+	hdrLen := fsstSymbolHeaderSize(body)
+	if hdrLen == 0 {
 		return nil, nil, 0, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
 	}
 	symCnt = int(body[0])
-	if symCnt > fsstMaxSymbols || len(body) < 1+symCnt {
-		return nil, nil, 0, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
-	}
 	lens = body[1 : 1+symCnt]
-	totalSymBytes := 0
-	for _, l := range lens {
-		if l == 0 || l > fsstMaxSymLen {
-			return nil, nil, 0, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
-		}
-		totalSymBytes += int(l)
-	}
-	hdrLen := 1 + symCnt + totalSymBytes
-	if len(body) < hdrLen {
-		return nil, nil, 0, rawOffsetIndex{}, nil, true, ErrStructuralCorrupt
-	}
 	offsets, data, err = parseRawOffsets(body[hdrLen:], rowCount)
 	if err != nil {
 		return nil, nil, 0, rawOffsetIndex{}, nil, true, err
@@ -489,34 +480,12 @@ func lookupOrCacheFSSTDecoderInto(body []byte, rowCount int, dst *fsstCachedDeco
 	}
 	if fsstDecRecent[idx].Swap(h) == h {
 		entry := &fsstCachedDecoder{}
-		populateFSSTDecoder(entry, symHdr, lens, symCnt, h)
+		entry.populate(symHdr, lens, symCnt, h)
 		slot.Store(entry)
 		return entry, offsets, data, true, nil
 	}
-	populateFSSTDecoder(dst, symHdr, lens, symCnt, h)
+	dst.populate(symHdr, lens, symCnt, h)
 	return dst, offsets, data, true, nil
-}
-
-// lookupOrCacheFSSTDecoder returns a verified immutable FSST symbol decoder
-// matching body's serialized symbol header, plus parsed row offsets and data.
-// Returns handled=false when the symbol header exceeds fsstDecCacheMaxHdr so
-// callers fall back to the stack-based openStructuralColumnInto path.
-func lookupOrCacheFSSTDecoder(body []byte, rowCount int) (dec *fsstCachedDecoder, offsets rawOffsetIndex, data []byte, handled bool, err error) {
-	symHdr, lens, symCnt, offsets, data, handled, err := parseFSSTDecoderHeader(body, rowCount)
-	if !handled || err != nil {
-		return nil, rawOffsetIndex{}, nil, handled, err
-	}
-	h := hashFSSTSymHeader(symHdr, symCnt)
-	idx := h & (fsstDecCacheSlots - 1)
-	slot := &fsstDecCache[idx]
-	hdrLen := len(symHdr)
-	if cached := slot.Load(); cached != nil && cached.hdrHash == h && int(cached.hdrLen) == hdrLen && bytes.Equal(cached.hdr[:hdrLen], symHdr) {
-		return cached, offsets, data, true, nil
-	}
-	entry := &fsstCachedDecoder{}
-	populateFSSTDecoder(entry, symHdr, lens, symCnt, h)
-	slot.Store(entry)
-	return entry, offsets, data, true, nil
 }
 
 // appendStructuralFSSTQuotedAdmitted decodes one row of an admitted
@@ -524,10 +493,7 @@ func lookupOrCacheFSSTDecoder(body []byte, rowCount int) (dec *fsstCachedDecoder
 // each symbol in the serialized table by the sum of the lengths before it, which
 // takes less time than looking the parsed table up and keeps nothing.
 func appendStructuralFSSTQuotedAdmitted(dst, src []byte, row int) (out []byte, handled bool, ok bool) {
-	if len(src) < structuralHdrLen ||
-		src[0] != structuralMagic0 || src[1] != structuralMagic1 ||
-		src[2] != structuralVersion ||
-		StructuralKind(src[3]) != StructuralFSST {
+	if !hasStructuralHeader(src) || StructuralKind(src[3]) != StructuralFSST {
 		return dst, false, false
 	}
 	rowCount := int(binary.LittleEndian.Uint32(src[4:8]))

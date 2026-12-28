@@ -490,44 +490,6 @@ func filterPackedDeltaRangeInto(dst []uint32, data []byte, count, prefix int, lo
 	return dst, nil
 }
 
-// clampTimestampUnitBoundsSafe converts signed nanosecond bounds into unsigned
-// delta bounds relative to c.tsBase without int64 overflow even for
-// math.MinInt64 / math.MaxInt64 or negative/pre-1970 query endpoints.
-func clampTimestampUnitBoundsSafe(c *StructuralColumn, lo, hi int64, loIncl, hiIncl bool) (uint64, uint64, bool) {
-	scale := uint64(c.tsScale)
-	if !loIncl {
-		if lo == math.MaxInt64 {
-			return 0, 0, false
-		}
-		lo++
-	}
-	if !hiIncl {
-		if hi == math.MinInt64 {
-			return 0, 0, false
-		}
-		hi--
-	}
-	if lo > hi || hi < c.tsBase {
-		return 0, 0, false
-	}
-	var loU uint64
-	if lo > c.tsBase {
-		diff := uint64(lo) - uint64(c.tsBase)
-		loU = (diff-1)/scale + 1
-		if loU > c.tsMaxDelta {
-			return 0, 0, false
-		}
-	}
-	hiU := (uint64(hi) - uint64(c.tsBase)) / scale
-	if hiU < loU {
-		return 0, 0, false
-	}
-	if hiU > c.tsMaxDelta {
-		hiU = c.tsMaxDelta
-	}
-	return loU, hiU, true
-}
-
 // CountTimestampRange counts rows in the specified nanosecond interval directly
 // over a compressed StructuralTimestamp stream using SIMD kernels when widths
 // match. Handles negative/pre-1970 and extreme int64 bounds without overflow.
@@ -535,41 +497,7 @@ func (r *RawStreamView) CountTimestampRange(loNanos, hiNanos int64, loIncl, hiIn
 	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralTimestamp {
 		return 0, ErrRawStreamInvalid
 	}
-	if r.rows == 0 {
-		return 0, nil
-	}
-	loU, hiU, ok := clampTimestampUnitBoundsSafe(&r.st, loNanos, hiNanos, loIncl, hiIncl)
-	if !ok {
-		return 0, nil
-	}
-	if r.st.tsWidth == 0 || (loU == 0 && hiU >= r.st.tsMaxDelta) {
-		return r.rows, nil
-	}
-	switch r.st.tsWidth {
-	case 7:
-		if loU == hiU {
-			return countCompactPacked7EqualImpl(r.st.tsData, r.rows, loU), nil
-		}
-		return countCompactPacked7BetweenImpl(r.st.tsData, r.rows, loU, hiU+1), nil
-	case 8:
-		if loU == hiU {
-			return countCompactPacked8EqualImpl(r.st.tsData, r.rows, loU), nil
-		}
-		return countCompactPacked8BetweenImpl(r.st.tsData, r.rows, loU, hiU+1), nil
-	case 10:
-		if loU == hiU {
-			return countCompactPacked10EqualImpl(r.st.tsData, r.rows, loU), nil
-		}
-		return countCompactPacked10BetweenImpl(r.st.tsData, r.rows, loU, hiU+1), nil
-	case 16:
-		if loU == hiU {
-			return countCompactPacked16EqualImpl(r.st.tsData, r.rows, loU), nil
-		}
-		return countCompactPacked16BetweenImpl(r.st.tsData, r.rows, loU, hiU+1), nil
-	case 32:
-		return countStructuralRangeU32Impl(r.st.tsData, r.rows, uint32(loU), uint32(hiU)), nil
-	}
-	return countPackedRangeScalar(r.st.tsData, r.rows, r.st.tsWidth, loU, hiU), nil
+	return r.st.CountTimestampRange(loNanos, hiNanos, loIncl, hiIncl)
 }
 
 // FilterTimestampRangeInto appends ascending row indices whose timestamp falls
@@ -583,7 +511,7 @@ func (r *RawStreamView) FilterTimestampRangeInto(dst []uint32, loNanos, hiNanos 
 	if r.rows == 0 {
 		return dst, nil
 	}
-	loU, hiU, ok := clampTimestampUnitBoundsSafe(&r.st, loNanos, hiNanos, loIncl, hiIncl)
+	loU, hiU, ok := r.st.clampTimestampUnitBounds(loNanos, hiNanos, loIncl, hiIncl)
 	if !ok {
 		return dst, nil
 	}
@@ -962,7 +890,7 @@ func (r *RawStreamView) CountALPDecimalRange(lo, hi ALPDecimal, loIncl, hiIncl b
 	if r == nil || r.kind != RawStreamStructural || r.st.kind != StructuralALP {
 		return 0, ErrRawStreamInvalid
 	}
-	return countALPDecimalRange(&r.st.alp, lo, hi, loIncl, hiIncl)
+	return r.st.alp.countDecimalRange(lo, hi, loIncl, hiIncl)
 }
 
 // FilterALPDecimalRangeInto appends ascending row indices whose exact JSON
@@ -975,7 +903,7 @@ func (r *RawStreamView) FilterALPDecimalRangeInto(dst []uint32, lo, hi ALPDecima
 	return r.st.alp.FilterALPDecimalRangeInto(dst, lo, hi, loIncl, hiIncl)
 }
 
-func countALPDecimalRange(v *ALPView, lo, hi ALPDecimal, loIncl, hiIncl bool) (int, error) {
+func (v *ALPView) countDecimalRange(lo, hi ALPDecimal, loIncl, hiIncl bool) (int, error) {
 	if v == nil || v.mode < ALPModeDecimalRaw {
 		return 0, ErrALPWrongMode
 	}

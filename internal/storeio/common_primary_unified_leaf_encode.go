@@ -310,7 +310,7 @@ var unifiedLeafExtents = [...]int{
 	16 << 10, 32 << 10, 64 << 10,
 }
 
-// planUnifiedLeaf runs the single packing planner over the front of
+// planLeaf runs the single packing planner over the front of
 // window: for each extent in {4..64 KiB}, binary-search the largest lexical
 // row prefix that encodes within the extent, places within the 256-slot wide
 // class, and holds ≤ 256 rows; choose the extent minimizing bytes per row.
@@ -321,8 +321,8 @@ var unifiedLeafExtents = [...]int{
 // locally shrink the image, but the search remains deterministic (its probe
 // path is a pure function of the memoized sizes) and the identity gates
 // compare like against like.
-func planUnifiedLeaf(
-	b *UnifiedPrimaryLeafBuilder, seed [16]byte, window []CommonPrimaryLeafRecord,
+func (b *UnifiedPrimaryLeafBuilder) planLeaf(
+	seed [16]byte, window []CommonPrimaryLeafRecord,
 ) (int, int, error) {
 	if err := b.extract(window); err != nil {
 		return 0, 0, err

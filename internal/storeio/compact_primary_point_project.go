@@ -131,7 +131,7 @@ func (v *CompactPrimaryStripeView) frontLowerBoundFast(key []byte, sc *CompactPo
 		firstOff := binary.LittleEndian.Uint32(data[0:])
 		lastOff := binary.LittleEndian.Uint32(data[(numBlocks-1)*4:])
 		if !sc.vkl1.matches(len(data), rows, firstOff, lastOff, uint8(compactStreamFront)) {
-			vkl1FitFront(&sc.vkl1, data, rows, numBlocks, firstOff, lastOff)
+			sc.vkl1.fitFront(data, rows, numBlocks, firstOff, lastOff)
 		}
 		if sc.vkl1.state == vkl1StateActive {
 			if pos, exact, ok := vkl1LocateFrontBlock(data, numBlocks, key, &sc.vkl1); ok {
@@ -474,7 +474,7 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 		firstOff := binary.LittleEndian.Uint32(data[0:])
 		lastOff := binary.LittleEndian.Uint32(data[(numBlocks-1)*4:])
 		if !sc.vkl1.matches(len(data), v.rows, firstOff, lastOff, uint8(compactStreamAlphabet)) {
-			vkl1FitAlpha(&sc.vkl1, data, dataBits, v.rows, numBlocks, symWidth, symMask, alphaLen, firstOff, lastOff)
+			sc.vkl1.fitAlpha(data, dataBits, v.rows, numBlocks, symWidth, symMask, alphaLen, firstOff, lastOff)
 		}
 		if sc.vkl1.state == vkl1StateActive && targetLen == int(sc.vkl1.digitLen) && alphaLen == sc.vkl1.alphaN {
 			if targetVal, ok := vkl1EncodeAlphabetKey(codes, alphaLen); ok {
@@ -966,7 +966,7 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 	// Walk compact column streams ONLY up to maxHole, decoding ONLY needed holes.
 	sc.valueBuf = sc.valueBuf[:0]
 	streamRaw := entry.streamRaw
-	hasVCC1 := len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
+	hasVCC1 := v.hasVCC1()
 	var vccRefs [vccMaxRefHoles]compactStreamView
 	for h := 0; h <= maxHole; h++ {
 		if sc.needed[h] == 0 && !(hasVCC1 && h < vccMaxRefHoles) {
@@ -1015,7 +1015,7 @@ func (v *CompactPrimaryStripeView) ProjectPointFields(
 
 // projectPointFieldsMultiShape handles multi-shape non-union leaves and
 // single-shape leaves containing static literal members (e.g. "deleted_at":null)
-// by reusing parseMaskTemplate and decoding only the holes required by whereKey
+// by reusing the parsed template and decoding only the holes needed by whereKey
 // and projKeys at the row's exact shape ordinal.
 func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 	rank int,
@@ -1060,7 +1060,7 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 	if idx < 0 {
 		idx = sc.multiCacheNext
 		sc.multiCacheNext = (sc.multiCacheNext + 1) % maxPointCachedShapes
-		if !parseMaskTemplate(&sc.multiCache[idx], tpl) {
+		if !sc.multiCache[idx].parse(tpl) {
 			sc.multiCache[idx].valid = false
 			return CompactPointValue{}, false, false
 		}
@@ -1154,7 +1154,7 @@ func (v *CompactPrimaryStripeView) projectPointFieldsMultiShape(
 	sc.valueBuf = sc.valueBuf[:0]
 	if maxHole >= 0 {
 		streamRaw := entry.streamRaw
-		hasVCC1 := len(v.payload) >= 12 && v.payload[11]&compactPrimaryHasVCC1 != 0
+		hasVCC1 := v.hasVCC1()
 		var rawRefs [vccMaxRefHoles][]byte
 		var vccRefs [vccMaxRefHoles]compactStreamView
 		var vccParsed uint32

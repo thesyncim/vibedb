@@ -173,7 +173,7 @@ func TestCutIndexTermLeavesComposition(t *testing.T) {
 			flush(i)
 		}
 		if IndexTermLeafGiant(
-			IndexTermLeafEstimateTermBytes(&terms[i]), budget,
+			terms[i].EstimateBytes(), budget,
 		) {
 			flush(i)
 			flush(i + 1)

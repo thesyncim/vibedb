@@ -106,32 +106,6 @@ func (b *UnifiedPrimaryLeafBuilder) SetBulkFSSTHints(enabled bool) {
 	}
 }
 
-func fsstSerializedHeader(data []byte) ([]byte, bool) {
-	if len(data) < structuralHdrLen+1 ||
-		data[0] != structuralMagic0 ||
-		data[1] != structuralMagic1 ||
-		data[2] != structuralVersion ||
-		StructuralKind(data[3]) != StructuralFSST {
-		return nil, false
-	}
-	symCnt := int(data[structuralHdrLen])
-	if symCnt == 0 || symCnt > fsstMaxSymbols || len(data) < structuralHdrLen+1+symCnt {
-		return nil, false
-	}
-	total := 0
-	for _, l := range data[structuralHdrLen+1 : structuralHdrLen+1+symCnt] {
-		if l == 0 || l > fsstMaxSymLen {
-			return nil, false
-		}
-		total += int(l)
-	}
-	end := structuralHdrLen + 1 + symCnt + total
-	if len(data) < end {
-		return nil, false
-	}
-	return data[:end], true
-}
-
 type compactPrimaryReplacementPatch struct {
 	shape   uint16
 	hole    uint16

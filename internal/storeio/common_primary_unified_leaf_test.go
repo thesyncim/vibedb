@@ -89,9 +89,9 @@ func encodeUnifiedTestLeaf(
 	storeID := unifiedTestStoreID()
 	bounds := unifiedTestBounds()
 	builder := NewUnifiedPrimaryLeafBuilder()
-	count, extent, err := planUnifiedLeaf(builder, storeID, records)
+	count, extent, err := builder.planLeaf(storeID, records)
 	if err != nil {
-		t.Fatalf("planUnifiedLeaf: %v", err)
+		t.Fatalf("planLeaf: %v", err)
 	}
 	dst := make([]byte, extent)
 	page, err := EncodeCommonPrimaryUnifiedLeaf(
@@ -147,7 +147,7 @@ func encodeBestUnifiedTestLeaf(
 	)
 }
 
-func unifiedTestTrivialRowCount(v *CommonPrimaryUnifiedLeafView) int {
+func (v *CommonPrimaryUnifiedLeafView) testTrivialRowCount() int {
 	n := 0
 	for rank := 0; rank < v.Len(); rank++ {
 		_, body, overflow, ok := v.RowRawAt(rank)
@@ -197,7 +197,7 @@ func TestUnifiedLeafRoundTrip(t *testing.T) {
 	if view.templateCount == 0 {
 		t.Fatal("expected at least one template")
 	}
-	if unifiedTestTrivialRowCount(&view) == 0 {
+	if view.testTrivialRowCount() == 0 {
 		t.Fatal("expected trivial rows for the unique shapes")
 	}
 	if view.dictionaryCount == 0 {
@@ -915,10 +915,10 @@ func TestUnifiedLeafPlanVariableWidthRejectsTrivialContentOverflow(t *testing.T)
 		t.Fatalf("encode fixture: %v", err)
 	}
 	view := openUnifiedTestLeaf(t, page)
-	if view.templateCount == 0 || unifiedTestTrivialRowCount(&view) != 0 {
+	if view.templateCount == 0 || view.testTrivialRowCount() != 0 {
 		t.Fatalf(
 			"fixture templates/trivial rows = %d/%d",
-			view.templateCount, unifiedTestTrivialRowCount(&view),
+			view.templateCount, view.testTrivialRowCount(),
 		)
 	}
 	if got := view.trivialBytes; got != maxTrivialContent ||
@@ -1239,7 +1239,7 @@ func BenchmarkUnifiedLeafPlanStableCheckpointFold(b *testing.B) {
 	storeID := unifiedTestStoreID()
 	bounds := unifiedTestBounds()
 	encodeBuilder := NewUnifiedPrimaryLeafBuilder()
-	count, extent, err := planUnifiedLeaf(encodeBuilder, storeID, records)
+	count, extent, err := encodeBuilder.planLeaf(storeID, records)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1438,9 +1438,9 @@ func TestUnifiedLeafSingleRow(t *testing.T) {
 	if !ok || string(got) != `{"a":1,"b":2}` {
 		t.Fatalf("render = %q ok=%v", got, ok)
 	}
-	if unifiedTestTrivialRowCount(&view) != 1 || view.templateCount != 0 {
+	if view.testTrivialRowCount() != 1 || view.templateCount != 0 {
 		t.Fatalf("singleton should be trivial: trivial=%d templates=%d",
-			unifiedTestTrivialRowCount(&view), view.templateCount)
+			view.testTrivialRowCount(), view.templateCount)
 	}
 }
 
@@ -1913,7 +1913,7 @@ func BenchmarkUnifiedAppendRawByKey(b *testing.B) {
 	}
 	storeID := unifiedTestStoreID()
 	builder := NewUnifiedPrimaryLeafBuilder()
-	count, extent, err := planUnifiedLeaf(builder, storeID, records)
+	count, extent, err := builder.planLeaf(storeID, records)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1988,13 +1988,13 @@ func BenchmarkUnifiedSplitPrefix(b *testing.B) {
 			records, _ := unifiedTestCorpus(n)
 			seed := unifiedTestStoreID()
 			builder := NewUnifiedPrimaryLeafBuilder()
-			count, extent, err := planUnifiedLeaf(builder, seed, records)
+			count, extent, err := builder.planLeaf(seed, records)
 			if err != nil {
 				b.Fatal(err)
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				got, size, err := planUnifiedLeaf(builder, seed, records)
+				got, size, err := builder.planLeaf(seed, records)
 				if err != nil || got != count || size != extent {
 					b.Fatalf("got %d/%d/%v want %d/%d", got, size, err, count, extent)
 				}

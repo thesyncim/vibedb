@@ -107,13 +107,13 @@ func IndexTermLeafStripe(tileID uint32) uint32 {
 	return tileID / IndexTermLeafStripeTiles
 }
 
-// IndexTermLeafEstimatePostingBytes upper-bounds one posting's encoded cost:
+// EstimateBytes upper-bounds one posting's encoded cost:
 // kind byte, worst-case five-byte tile delta, and the largest representation
 // the builder can select for it. A chunk-0 posting (the ordered primary
 // graph's whole universe) lands on a direct encoding of at most one
 // chunk+mask pair; a foreign posting is bounded by the two-mask direct form
 // or the inline adaptive header plus its full payload.
-func IndexTermLeafEstimatePostingBytes(p *IndexTermLeafPosting) int {
+func (p *IndexTermLeafPosting) EstimateBytes() int {
 	if p.Chunk0Only {
 		return 1 + 5 + 10 // kind + tile delta + DirectN(count=1, chunk+mask)
 	}
@@ -130,19 +130,19 @@ func IndexTermLeafEstimatePostingBytes(p *IndexTermLeafPosting) int {
 	return 1 + 5 + worst
 }
 
-// IndexTermLeafEstimateTermBytes upper-bounds one term's cost inside a leaf:
+// EstimateBytes upper-bounds one term's cost inside a leaf:
 // its descriptor, its full key (prefix compression only shrinks), and its
 // postings.
-func IndexTermLeafEstimateTermBytes(t *IndexTermLeafTerm) int {
+func (t *IndexTermLeafTerm) EstimateBytes() int {
 	n := indexTermLeafDescriptorBytes + len(t.Key.Canonical)
 	for i := range t.Postings {
-		n += IndexTermLeafEstimatePostingBytes(&t.Postings[i])
+		n += t.Postings[i].EstimateBytes()
 	}
 	return n
 }
 
 // indexTermLeafEstimateLeafBytes upper-bounds a whole leaf holding termCount
-// terms whose summed IndexTermLeafEstimateTermBytes is termBytes.
+// terms whose summed EstimateBytes is termBytes.
 func indexTermLeafEstimateLeafBytes(termCount, termBytes int) int {
 	return indexTermLeafHeaderBytes + indexTermLeafAlignPad +
 		2*indexTermLeafEqualitySlots(termCount) + termBytes
@@ -151,7 +151,7 @@ func indexTermLeafEstimateLeafBytes(termCount, termBytes int) int {
 // IndexTermLeafEstimateChunk0TermBytes is the term estimate for the ordered
 // primary graph's shape — keyLen canonical bytes and postings chunk-0-only
 // tile postings — computable without materializing the postings. It equals
-// IndexTermLeafEstimateTermBytes for that shape exactly, which is what lets
+// EstimateBytes for that shape exactly, which is what lets
 // the fold's dirty classification apply the same giant predicate the cutter
 // applies without resolving a term it may not re-encode.
 func IndexTermLeafEstimateChunk0TermBytes(keyLen, postings int) int {
@@ -198,7 +198,7 @@ func CutIndexTermLeaves(
 				return err
 			}
 		}
-		estimate := IndexTermLeafEstimateTermBytes(term)
+		estimate := term.EstimateBytes()
 		if IndexTermLeafGiant(estimate, budget) {
 			if err := flush(i); err != nil {
 				return err
@@ -206,8 +206,8 @@ func CutIndexTermLeaves(
 			if pieceBuf == nil {
 				pieceBuf = new([1]IndexTermLeafTerm)
 			}
-			if err := cutGiantIndexTerm(
-				term, budget, pieceBuf, emit,
+			if err := term.cutGiant(
+				budget, pieceBuf, emit,
 			); err != nil {
 				return err
 			}
@@ -243,15 +243,14 @@ func CutGiantIndexTerm(
 	emit func(leaf []IndexTermLeafTerm, piece bool) error,
 ) error {
 	var pieceBuf [1]IndexTermLeafTerm
-	return cutGiantIndexTerm(term, budget, &pieceBuf, emit)
+	return term.cutGiant(budget, &pieceBuf, emit)
 }
 
-// cutGiantIndexTerm emits one giant term as standalone piece leaves: postings
+// cutGiant emits one giant term as standalone piece leaves: postings
 // grouped by absolute stripe, each stripe sub-cut at the last posting that
 // fits (rule 3). Stripes are processed independently, so one stripe's pieces
 // are a pure function of that stripe's own postings.
-func cutGiantIndexTerm(
-	term *IndexTermLeafTerm,
+func (term *IndexTermLeafTerm) cutGiant(
 	budget int,
 	pieceBuf *[1]IndexTermLeafTerm,
 	emit func(leaf []IndexTermLeafTerm, piece bool) error,
@@ -260,7 +259,7 @@ func cutGiantIndexTerm(
 	fixed := indexTermLeafDescriptorBytes + len(term.Key.Canonical)
 	if len(postings) == 0 ||
 		indexTermLeafEstimateLeafBytes(
-			1, fixed+IndexTermLeafEstimatePostingBytes(&postings[0]),
+			1, fixed+postings[0].EstimateBytes(),
 		) > budget {
 		return fmt.Errorf(
 			"%w: exact term key and one posting exceed leaf budget",
@@ -277,9 +276,9 @@ func cutGiantIndexTerm(
 		for lo := at; lo < end; {
 			hi := lo + 1
 			pieceBytes := fixed +
-				IndexTermLeafEstimatePostingBytes(&postings[lo])
+				postings[lo].EstimateBytes()
 			for hi < end {
-				next := IndexTermLeafEstimatePostingBytes(&postings[hi])
+				next := postings[hi].EstimateBytes()
 				if indexTermLeafEstimateLeafBytes(
 					1, pieceBytes+next,
 				) > budget {

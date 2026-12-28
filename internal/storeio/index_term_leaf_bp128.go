@@ -23,7 +23,7 @@ func getBP128PackScratch() *bp128PackScratch {
 	return bp128PackScratchPool.Get().(*bp128PackScratch)
 }
 
-func putBP128PackScratch(sc *bp128PackScratch) {
+func (sc *bp128PackScratch) release() {
 	if sc == nil {
 		return
 	}
@@ -356,12 +356,12 @@ func bp128BitWidth(v uint32) uint8 {
 	return uint8(bits.Len32(v))
 }
 
-func bp128PostingRow(p *indexTermLeafDerivedPosting) uint16 {
+func (p *indexTermLeafDerivedPosting) bp128Row() uint16 {
 	return uint16(int(p.direct[0].Chunk)*64 + bits.TrailingZeros64(p.direct[0].Bits))
 }
 
 func bp128Direct1Stats(postings []indexTermLeafDerivedPosting) (tileBW, rowBW uint8, minRow uint16, contiguous bool) {
-	firstRow := bp128PostingRow(&postings[0])
+	firstRow := postings[0].bp128Row()
 	minR, maxR := firstRow, firstRow
 	var maxDelta uint32
 	for i := 1; i < len(postings); i++ {
@@ -369,7 +369,7 @@ func bp128Direct1Stats(postings []indexTermLeafDerivedPosting) (tileBW, rowBW ui
 		if delta > maxDelta {
 			maxDelta = delta
 		}
-		r := bp128PostingRow(&postings[i])
+		r := postings[i].bp128Row()
 		if r < minR {
 			minR = r
 		}
@@ -415,7 +415,7 @@ func bp128EquivalentUvarintBytes(postings []indexTermLeafDerivedPosting) int {
 		if i != 0 {
 			delta = uint64(postings[i].tileID - prev - 1)
 		}
-		total += indexTermLeafPostingBytes(&postings[i], delta)
+		total += postings[i].encodedBytes(delta)
 		prev = postings[i].tileID
 	}
 	return total
@@ -513,7 +513,7 @@ func appendIndexTermLeafBP128Block(dst []byte, position int, kind byte, postings
 		deltas = stackDeltas[:n-1]
 	} else {
 		sc = getBP128PackScratch()
-		defer putBP128PackScratch(sc)
+		defer sc.release()
 		if cap(sc.deltas) < n-1 {
 			sc.deltas = make([]uint32, n-1)
 		} else {
@@ -541,7 +541,7 @@ func appendIndexTermLeafBP128Block(dst []byte, position int, kind byte, postings
 			} else {
 				if sc == nil {
 					sc = getBP128PackScratch()
-					defer putBP128PackScratch(sc)
+					defer sc.release()
 				}
 				if cap(sc.rows) < n {
 					sc.rows = make([]uint32, n)
@@ -551,7 +551,7 @@ func appendIndexTermLeafBP128Block(dst []byte, position int, kind byte, postings
 				rows = sc.rows
 			}
 			for i := range n {
-				rows[i] = uint32(bp128PostingRow(&postings[i]) - minRow)
+				rows[i] = uint32(postings[i].bp128Row() - minRow)
 			}
 			position += bp128Pack(dst[position:], rows, rowBW)
 		}

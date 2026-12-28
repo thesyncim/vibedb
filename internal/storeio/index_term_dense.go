@@ -44,7 +44,7 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int,
 		if t.postings[0].direct[0].Chunk != 0 {
 			return dst, false
 		}
-		x := densePosition(t)
+		x := t.densePosition()
 		if i == 0 {
 			low, high = x, x
 		} else {
@@ -150,7 +150,7 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int,
 		case 9, 10, 11, 12, 13, 14, 15:
 			bit := i * stride
 			p := out[at+bit/8:]
-			x := uint32(densePosition(t)-low) << uint(bit&7)
+			x := uint32(t.densePosition()-low) << uint(bit&7)
 			p[0] |= byte(x)
 			p[1] = byte(x >> 8)
 			if (bit&7)+stride > 16 {
@@ -158,9 +158,9 @@ func appendDenseLeaf(dst []byte, terms []indexTermLeafDerivedTerm, keyBytes int,
 			}
 			continue
 		case 1:
-			out[at] = byte(densePosition(t) - low)
+			out[at] = byte(t.densePosition() - low)
 		case 2:
-			binary.LittleEndian.PutUint16(out[at:], uint16(densePosition(t)-low))
+			binary.LittleEndian.PutUint16(out[at:], uint16(t.densePosition()-low))
 		}
 		at += stride
 	}
@@ -303,7 +303,7 @@ func (v *IndexTermLeafView) denseLookup(key []byte) (int, bool) {
 	return 0, false
 }
 
-func densePosition(t *indexTermLeafDerivedTerm) uint64 {
+func (t *indexTermLeafDerivedTerm) densePosition() uint64 {
 	p := &t.postings[0]
 	return uint64(p.tileID)<<6 | uint64(bits.TrailingZeros64(p.direct[0].Bits))
 }
@@ -417,7 +417,7 @@ func denseSteps(terms []indexTermLeafDerivedTerm, steps *[4]uint16) bool {
 	count := 0
 	prev := uint64(0)
 	for i := range terms {
-		x := densePosition(&terms[i])
+		x := terms[i].densePosition()
 		if i%8 != 0 {
 			step := uint16(x - prev)
 			if !slices.Contains(steps[:count], step) {
@@ -438,12 +438,12 @@ func putDenseSteps(dst []byte, terms []indexTermLeafDerivedTerm, base uint64, st
 		binary.LittleEndian.PutUint16(dst[2*i:], d)
 	}
 	for at := 0; at < len(terms); at += 8 {
-		x := densePosition(&terms[at])
+		x := terms[at].densePosition()
 		block := dst[8+at/2:]
 		binary.LittleEndian.PutUint16(block, uint16(x-base))
 		var selectors uint16
 		for j := 1; j < 8 && at+j < len(terms); j++ {
-			y := densePosition(&terms[at+j])
+			y := terms[at+j].densePosition()
 			selectors |= uint16(slices.Index(steps[:], uint16(y-x))) << (2 * (j - 1))
 			x = y
 		}
