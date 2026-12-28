@@ -64,18 +64,13 @@ func (p *triggerParser) transitionAggregate(tr *Trigger, n int) {
 			tr.Aggregates = append(tr.Aggregates, TriggerAggregate{Input: column()})
 			continue
 		}
-		if p.tok.quoted {
-			p.err = p.expected("aggregate function")
-			return
-		}
-		op := strings.ToUpper(p.identifier())
-		switch op {
-		case "COUNT", "SUM", "MIN", "MAX", "AVG":
-		default:
+		op := p.tok.triggerAggregate()
+		if op == "" {
 			p.err = p.expected("COUNT, SUM, MIN, MAX or AVG")
 			return
 		}
-		p.advance()
+		p.advance() // function name
+		p.advance() // opening parenthesis (peeked above)
 		idx := -1
 		if op == "COUNT" && p.tok.kind == tokStar {
 			p.advance()
@@ -158,4 +153,8 @@ func (t *Trigger) bindAggregate(old bool) string {
 	}
 	b.WriteString("; RETURN NULL; END;")
 	return b.String()
+}
+
+func (t token) triggerAggregate() string {
+	return t.keyword("COUNT", "SUM", "AVG", "MIN", "MAX")
 }

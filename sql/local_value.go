@@ -22,9 +22,13 @@ func LocalValue(expr string) string {
 		case tok.kind == tokString && relativeTimeInput(tok.text):
 			name = "'" + tok.text + "'"
 		case tok.kind != tokIdent && tok.kind != tokQuotedIdent || prev.kind == tokDot:
-		case tok.kind == tokIdent && localKeyword(tok.text),
-			next.kind == tokLParen && localFunction(tok.text):
-			name = strings.ToLower(tok.text)
+		default:
+			if tok.kind == tokIdent {
+				name = localKeyword(tok.text)
+			}
+			if name == "" && next.kind == tokLParen {
+				name = localFunction(tok.text)
+			}
 		}
 		return name == ""
 	})
@@ -42,11 +46,15 @@ func CallsFunction(expr string) string {
 		if prev.kind == tokDoubleColon || prev.kind == tokIdent {
 			return true
 		}
-		switch strings.ToLower(tok.text) {
-		case "cast", "not", "case":
+		if matchASCII(tok.text, "cast", "not", "case") != "" {
 			return true
 		}
-		name = strings.ToLower(tok.text)
+		if builtin, ok := builtinScalarFuncName(tok); ok {
+			name = builtin
+		} else if name = localFunction(tok.text); name == "" {
+			// The caller retains the spelling of an arbitrary user function.
+			name = strings.ToLower(tok.text)
+		}
 		return false
 	})
 	return name
@@ -66,25 +74,17 @@ func scanExpression(expr string, visit func(prev, tok, next token) bool) {
 	}
 }
 
-func localKeyword(name string) bool {
-	switch strings.ToLower(name) {
-	case "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
-		"current_user", "session_user", "current_role", "current_catalog", "current_schema":
-		return true
-	}
-	return false
+func localKeyword(name string) string {
+	return matchASCII(name, "current_date", "current_time", "current_timestamp", "localtime", "localtimestamp",
+		"current_user", "session_user", "current_role", "current_catalog", "current_schema")
 }
 
-func localFunction(name string) bool {
-	switch strings.ToLower(name) {
-	case "now", "transaction_timestamp", "statement_timestamp", "clock_timestamp", "timeofday", "age",
+func localFunction(name string) string {
+	return matchASCII(name, "now", "transaction_timestamp", "statement_timestamp", "clock_timestamp", "timeofday", "age",
 		"current_database", "current_schemas", "current_setting", "pg_backend_pid", "txid_current",
 		"random", "random_normal", "setseed", "gen_random_uuid", "gen_random_bytes", "gen_salt", "uuidv4", "uuidv7",
 		"uuid_generate_v1", "uuid_generate_v1mc", "uuid_generate_v4",
-		"nextval", "currval", "lastval", "setval":
-		return true
-	}
-	return false
+		"nextval", "currval", "lastval", "setval")
 }
 
 // relativeTimeInput reports a date or time input that names a moment by the

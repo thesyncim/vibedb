@@ -263,9 +263,9 @@ func (s *session) virtualCatalogRows(q virtualCatalogQuery, describe bool) (*fix
 			table.addUint64(job.Progress)
 		}
 	case "pg_catalog.pg_stat_activity", "pg_stat_activity":
-		allCols, table = buildStatActivityTable(s.server)
+		allCols, table = s.server.buildStatActivityTable()
 	case "pg_catalog.pg_stat_statements", "pg_stat_statements":
-		allCols, table = buildStatStatementsTable(s.server)
+		allCols, table = s.server.buildStatStatementsTable()
 	case "pg_catalog.pg_settings", "pg_settings":
 		cols, rows := s.buildSettingsRows()
 		return filterSortProjectFixedRows(cols, rows, &q)
@@ -510,29 +510,36 @@ type virtualCatalogQuery struct {
 }
 
 func normalizeVirtualCatalogTable(tok string) string {
-	var stack [64]byte
-	if len(tok) <= len(stack) {
-		n := 0
-		changed := false
-		for i := 0; i < len(tok); i++ {
-			c := tok[i]
-			if c == '"' {
-				changed = true
-				continue
-			}
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-				changed = true
-			}
-			stack[n] = c
-			n++
+	// Only the listed names can reach a virtual table. Ignore quotes and
+	// compare directly to those literals without retaining a token copy.
+	var buf [64]byte
+	n := 0
+	for i := range len(tok) {
+		if tok[i] == '"' {
+			continue
 		}
-		if !changed {
-			return tok
+		if n == len(buf) {
+			return ""
 		}
-		return string(stack[:n])
+		buf[n] = tok[i]
+		n++
 	}
-	return strings.ToLower(strings.ReplaceAll(tok, `"`, ""))
+	return matchLower(string(buf[:n]), "information_schema.tables",
+		"information_schema.columns",
+		"information_schema.views",
+		"information_schema.sequences",
+		"information_schema.table_constraints",
+		"information_schema.key_column_usage",
+		"information_schema.referential_constraints",
+		"pg_catalog.pg_tables", "pg_tables",
+		"pg_catalog.pg_views", "pg_views",
+		"pg_catalog.pg_matviews", "pg_matviews",
+		"pg_catalog.pg_indexes", "pg_indexes",
+		"pg_catalog.pg_sequences", "pg_sequences",
+		"vibedb_jobs", "pg_catalog.pg_stat_activity", "pg_stat_activity",
+		"pg_catalog.pg_stat_statements", "pg_stat_statements",
+		"pg_catalog.pg_settings", "pg_settings",
+		"pg_catalog.pg_db_role_setting", "pg_db_role_setting")
 }
 
 func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
@@ -560,24 +567,7 @@ func parseVirtualCatalogQuery(raw string) (virtualCatalogQuery, bool) {
 		tail = strings.TrimSpace(rest[tableEnd:])
 	}
 	tableNorm := normalizeVirtualCatalogTable(tableTok)
-	switch tableNorm {
-	case "information_schema.tables",
-		"information_schema.columns",
-		"information_schema.views",
-		"information_schema.sequences",
-		"information_schema.table_constraints",
-		"information_schema.key_column_usage",
-		"information_schema.referential_constraints",
-		"pg_catalog.pg_tables", "pg_tables",
-		"pg_catalog.pg_views", "pg_views",
-		"pg_catalog.pg_matviews", "pg_matviews",
-		"pg_catalog.pg_indexes", "pg_indexes",
-		"pg_catalog.pg_sequences", "pg_sequences",
-		"vibedb_jobs", "pg_catalog.pg_stat_activity", "pg_stat_activity",
-		"pg_catalog.pg_stat_statements", "pg_stat_statements",
-		"pg_catalog.pg_settings", "pg_settings",
-		"pg_catalog.pg_db_role_setting", "pg_db_role_setting":
-	default:
+	if tableNorm == "" {
 		return virtualCatalogQuery{}, false
 	}
 
@@ -746,7 +736,7 @@ func splitTopLevelAND(s string) []string {
 	return out
 }
 
-func buildStatActivityTable(srv *Server) ([]column, catalogRowBuilder) {
+func (srv *Server) buildStatActivityTable() ([]column, catalogRowBuilder) {
 	cols := textCols("pid", "datname", "usename", "application_name", "client_addr", "backend_start", "state", "query")
 	if srv == nil {
 		return cols, newCatalogRowBuilder(len(cols), 0)
@@ -766,7 +756,7 @@ func buildStatActivityTable(srv *Server) ([]column, catalogRowBuilder) {
 	return cols, b
 }
 
-func buildStatStatementsTable(srv *Server) ([]column, catalogRowBuilder) {
+func (srv *Server) buildStatStatementsTable() ([]column, catalogRowBuilder) {
 	cols := textCols(
 		"queryid",
 		"datname",

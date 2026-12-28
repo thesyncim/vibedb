@@ -140,10 +140,7 @@ func (s *session) runFusedWrites(parse, body, rest []byte) (run writeRun, ok boo
 		return run, false
 	}
 	name := view.stmtName(body)
-	stmt := s.unnamedStmt
-	if len(name) != 0 {
-		stmt = s.statements[string(name)]
-	}
+	stmt, _ := s.statements.getBytes(name)
 	if stmt == nil || !stmt.writesDirectly(int(view.paramCount)) || !s.bindWrite(stmt, &view, body, 0) {
 		return run, false
 	}
@@ -564,7 +561,7 @@ func (s *session) execShapedWrite(stmt *prepared, text string, destroyUnnamed bo
 	if destroyUnnamed {
 		s.destroyUnnamed()
 	}
-	if len(s.portals) != 0 {
+	if s.portals.namedLen() != 0 {
 		s.invalidateRuntimePortals(p)
 	}
 	var execStart time.Time

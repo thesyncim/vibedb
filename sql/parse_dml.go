@@ -267,8 +267,8 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 			p.advance()
 		}
 		if tokenTextEqual(p.tok, "MERGE") {
-			dst.Kind, dst.Explain, dst.Analyze, dst.Merge = KindMerge, true, analyze, &p.merge
-			return p.parseMerge()
+			dst.Explain, dst.Analyze = true, analyze
+			return p.parseMerge(dst)
 		}
 		if !p.atKeyword(kwSelect) && !p.atKeyword(kwWith) &&
 			!p.atKeyword(kwValues) && !p.atKeyword(kwTable) &&
@@ -291,8 +291,7 @@ func (p *Parser) parseAnyStatement(dst *Statement) error {
 		dst.Kind, dst.Delete = KindDelete, &p.del
 		return p.parseDelete()
 	case tokenTextEqual(p.tok, "MERGE"):
-		dst.Kind, dst.Merge = KindMerge, &p.merge
-		return p.parseMerge()
+		return p.parseMerge(dst)
 	case p.atKeyword(kwCreate):
 		p.initCommand()
 		return p.parseCreate(dst)

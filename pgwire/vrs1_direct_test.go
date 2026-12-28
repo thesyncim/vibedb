@@ -320,25 +320,23 @@ func TestVRS1DirectWireZeroAllocsAndStats(t *testing.T) {
 
 	conn := &x5CountingConn{}
 	s := &session{
-		server:     srv,
-		sql:        sqlSess,
-		user:       "alice",
-		database:   "appdb",
-		statements: make(map[string]*prepared),
-		portals:    make(map[string]*portal),
+		server:   srv,
+		sql:      sqlSess,
+		user:     "alice",
+		database: "appdb",
 	}
 	s.setTransport(conn)
 	defer func() {
-		if p := s.unnamedPortal; p != nil {
+		if p := s.portals.unnamed; p != nil {
 			p.release()
 		}
-		for _, p := range s.portals {
+		for _, p := range s.portals.eachNamed {
 			p.release()
 		}
-		if st := s.unnamedStmt; st != nil {
+		if st := s.statements.unnamed; st != nil {
 			st.release()
 		}
-		for _, st := range s.statements {
+		for _, st := range s.statements.eachNamed {
 			st.release()
 		}
 	}()

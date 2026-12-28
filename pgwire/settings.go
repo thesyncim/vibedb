@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/thesyncim/vibedb/internal/textscan"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -104,22 +105,26 @@ func hasSuffixFoldASCIIUpper(s, upper string) bool {
 	return len(s) >= len(upper) && eqFoldASCIIUpper(s[len(s)-len(upper):], upper)
 }
 
-func asciiLowerIfUpper(s string) string {
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 'A' && s[i] <= 'Z' {
-			b := make([]byte, len(s))
-			copy(b, s[:i])
-			for ; i < len(s); i++ {
-				c := s[i]
-				if c >= 'A' && c <= 'Z' {
-					c += 'a' - 'A'
-				}
-				b[i] = c
-			}
-			return string(b)
+// matchLower returns a canonical ASCII literal, or "" when none matches.
+func matchLower(s string, names ...string) string {
+	for _, name := range names {
+		if eqFoldASCIILower(s, name) {
+			return name
 		}
 	}
-	return s
+	return ""
+}
+
+func asciiLowerIfUpper(s string) string {
+	if !hasASCIIUpper(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		b.WriteByte(textscan.Lower(s[i]))
+	}
+	return b.String()
 }
 
 func lookupPGParameterContext(name string) (pgParameterContext, bool) {

@@ -13,7 +13,7 @@ func SameScalarExpr(a, b *ScalarExpr) bool {
 		a.CastHint != b.CastHint || a.TypedConstant != b.TypedConstant || a.Kind == ScalarSubquery {
 		return false
 	}
-	if !sameOperand(a.Value, b.Value) || !sameSpec(a.Path, b.Path) {
+	if !sameOperand(a.Value, b.Value) || !a.Path.sameSpec(b.Path) {
 		return false
 	}
 	if !SameScalarExpr(a.Left, b.Left) || !SameScalarExpr(a.Right, b.Right) || !SameScalarExpr(a.Else, b.Else) {
@@ -26,18 +26,18 @@ func SameScalarExpr(a, b *ScalarExpr) bool {
 		if !SameScalarExpr(a.Whens[i].Match, b.Whens[i].Match) || !SameScalarExpr(a.Whens[i].Result, b.Whens[i].Result) {
 			return false
 		}
-		if !SamePredicateExpr(a.Whens[i].Predicate, b.Whens[i].Predicate) {
+		if !a.Whens[i].Predicate.SamePredicate(b.Whens[i].Predicate) {
 			return false
 		}
 	}
 	return true
 }
 
-// SamePredicateExpr reports whether two predicates are structurally the same
+// SamePredicate reports whether two predicates are structurally the same
 // expression, the predicate counterpart of SameScalarExpr. A subquery is
 // never the same as another node: two textually equal subqueries can
 // differ in correlation, so only the identical node compares equal.
-func SamePredicateExpr(a, b *Expr) bool {
+func (a *Expr) SamePredicate(b *Expr) bool {
 	if a == b {
 		return true
 	}
@@ -50,7 +50,7 @@ func SamePredicateExpr(a, b *Expr) bool {
 		len(a.List) != len(b.List) || len(a.Kids) != len(b.Kids) {
 		return false
 	}
-	if !sameSpec(a.Path, b.Path) || !sameSpec(a.RightPath, b.RightPath) ||
+	if !a.Path.sameSpec(b.Path) || !a.RightPath.sameSpec(b.RightPath) ||
 		!SameScalarExpr(a.ScalarLeft, b.ScalarLeft) || !SameScalarExpr(a.ScalarRight, b.ScalarRight) {
 		return false
 	}
@@ -60,7 +60,7 @@ func SamePredicateExpr(a, b *Expr) bool {
 		}
 	}
 	for i := range a.Kids {
-		if !SamePredicateExpr(a.Kids[i], b.Kids[i]) {
+		if !a.Kids[i].SamePredicate(b.Kids[i]) {
 			return false
 		}
 	}

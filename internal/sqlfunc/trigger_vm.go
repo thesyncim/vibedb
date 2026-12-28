@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // TriggerVM uses the bounded procedure VM for programs with locals and loops.
@@ -19,6 +20,20 @@ type TriggerInsert struct {
 }
 
 const triggerSlotPrefix = "__vdb_image_"
+
+func hasTriggerSlotPrefix(s string) bool {
+	i := 0
+	for _, r := range s {
+		if unicode.ToLower(r) != rune(triggerSlotPrefix[i]) {
+			return false
+		}
+		i++
+		if i == len(triggerSlotPrefix) {
+			return true
+		}
+	}
+	return false
+}
 
 func compileTriggerVM(body string) (*Trigger, error) {
 	p := triggerParser{lexer: lexer{src: body}}
@@ -52,7 +67,7 @@ func compileTriggerVM(body string) (*Trigger, error) {
 			tr.ReturnNull = true
 			continue
 		}
-		if p.tok.kind == tokParam || p.tok.kind == tokIdent && strings.HasPrefix(strings.ToLower(p.tok.lit), triggerSlotPrefix) {
+		if p.tok.kind == tokParam || p.tok.kind == tokIdent && hasTriggerSlotPrefix(p.tok.lit) {
 			return nil, p.expected("local variable or image field")
 		}
 		if !p.tok.isKeyword("NEW") && !p.tok.isKeyword("OLD") {

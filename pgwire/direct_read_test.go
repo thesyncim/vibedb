@@ -82,14 +82,14 @@ func TestReadByKeyMatchesExecutor(t *testing.T) {
 			{`SELECT count(*) FROM d WHERE id = $1`, 1, false},
 			{`SELECT val FROM items WHERE id = $1`, 1, true},
 		} {
-			delete(s.statements, "st")
+			s.statements.delete("st")
 			runSessionBytes(t, s, conn, appendPGMsg(appendPGMsg(nil, msgParse, []byte("st\x00"+test.query+"\x00\x00\x00")), msgSync, nil))
 			direct := 0
 			for _, id := range []int{-5, 0, 1, 2, 11, 20, 21, 22, 23, 24, 25, 500, 999, 1000} {
 				params := []string{strconv.Itoa(id)}[:test.params]
 				for _, formats := range [][]int16{nil, {1}} {
 					want := runSessionBytes(t, s, conn, bindFrames("p", formats, params...))
-					delete(s.portals, "p")
+					s.portals.delete("p")
 					frames := bindFrames("", formats, params...)
 					got, used := s.drainInlineFrames(frames, nil)
 					if used == 0 {
@@ -163,14 +163,14 @@ func TestReadKeyRangeMatchesExecutor(t *testing.T) {
 		{`SELECT count(*) FROM d WHERE id BETWEEN $1 AND $2`, false},
 		{`SELECT id, val FROM items WHERE id BETWEEN $1 AND $2 ORDER BY id`, true},
 	} {
-		delete(s.statements, "st")
+		s.statements.delete("st")
 		runSessionBytes(t, s, conn, appendPGMsg(appendPGMsg(nil, msgParse, []byte("st\x00"+test.query+"\x00\x00\x00")), msgSync, nil))
 		direct := 0
 		for _, b := range bounds {
 			params := []string{strconv.FormatInt(b[0], 10), strconv.FormatInt(b[1], 10)}
 			for _, formats := range [][]int16{nil, {1}} {
 				want := runSessionBytes(t, s, conn, bindFrames("p", formats, params...))
-				delete(s.portals, "p")
+				s.portals.delete("p")
 				frames := bindFrames("", formats, params...)
 				got, used := s.drainInlineFrames(frames, nil)
 				if used == 0 {

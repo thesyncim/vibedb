@@ -131,19 +131,19 @@ func buildCatalogShapes() []catalogShape {
 		shape(`\di`, psqlListIndexes, captureNone, (*catalogAnswer).listIndexes),
 		shape(`\d`, psqlListRelations, captureNone, (*catalogAnswer).listRelations),
 		shape(`\dv`, psqlListViews, captureNone, (*catalogAnswer).listViews),
-		shape(`\df`, psqlListFunctions, captureNone, respondListFunctions),
+		shape(`\df`, psqlListFunctions, captureNone, (*catalogAnswer).listFunctions),
 		shape(`\du`, psqlListRoles, captureNone, (*catalogAnswer).listRoles),
 		shape(`\d name: resolve oid`, psqlResolveOid, captureRelName, (*catalogAnswer).resolveOID),
 		shape(`\d name: pg_class row`, psqlTableDetail, captureOID, (*catalogAnswer).tableDetail),
 		shape(`\d name: pg_attribute rows`, psqlTableColumns, captureOID, (*catalogAnswer).tableColumns),
 		shape(`\d name: index list`, psqlTableIndexes, captureOID, (*catalogAnswer).tableIndexes),
-		shape(`\d name: foreign keys`, psqlTableForeignKeys, captureOID, respondTableForeignKeys),
-		shape(`\d name: referencing foreign keys`, psqlTableReferencedBy, captureOID, respondTableReferencedBy),
-		shape(`\d name: row policies`, psqlTablePolicies, captureOID, respondTablePolicies),
-		shape(`\d name: extended statistics`, psqlTableStatistics, captureOID, respondTableStatistics),
-		shape(`\d name: publications`, psqlTablePublications, captureOID, respondTablePublications),
-		shape(`\d name: inheritance parents`, psqlTableInheritanceParents, captureOID, respondTableInheritanceParents),
-		shape(`\d name: partition children`, psqlTablePartitionChildren, captureOID, respondTablePartitionChildren),
+		shape(`\d name: foreign keys`, psqlTableForeignKeys, captureOID, (*catalogAnswer).tableForeignKeys),
+		shape(`\d name: referencing foreign keys`, psqlTableReferencedBy, captureOID, (*catalogAnswer).tableReferencedBy),
+		shape(`\d name: row policies`, psqlTablePolicies, captureOID, (*catalogAnswer).tablePolicies),
+		shape(`\d name: extended statistics`, psqlTableStatistics, captureOID, (*catalogAnswer).tableStatistics),
+		shape(`\d name: publications`, psqlTablePublications, captureOID, (*catalogAnswer).tablePublications),
+		shape(`\d name: inheritance parents`, psqlTableInheritanceParents, captureOID, (*catalogAnswer).tableInheritanceParents),
+		shape(`\d name: partition children`, psqlTablePartitionChildren, captureOID, (*catalogAnswer).tablePartitionChildren),
 		shape(`JDBC tables public`, jdbcPublicTables, captureNone, (*catalogAnswer).jdbcPublicTables),
 	}
 }
@@ -486,7 +486,7 @@ func (a *catalogAnswer) listViews(_ string) *fixedResult {
 	return catalogResult(cols, b.materialize())
 }
 
-func respondListFunctions(*catalogAnswer, string) *fixedResult {
+func (*catalogAnswer) listFunctions(string) *fixedResult {
 	// There are no user-defined functions, and pretending the built-in shim
 	// expressions are cataloged functions would invent oids for them.
 	return catalogResult(
@@ -739,7 +739,7 @@ func (a *catalogAnswer) tableIndexes(capture string) *fixedResult {
 // the same result a bare PostgreSQL table produces — so psql prints nothing
 // rather than failing the whole \d.
 
-func respondTableForeignKeys(*catalogAnswer, string) *fixedResult {
+func (*catalogAnswer) tableForeignKeys(string) *fixedResult {
 	return catalogResult([]column{
 		{name: "sametable", typ: typeBool},
 		{name: "conname", typ: typeText},
@@ -748,11 +748,11 @@ func respondTableForeignKeys(*catalogAnswer, string) *fixedResult {
 	}, nil)
 }
 
-func respondTableReferencedBy(*catalogAnswer, string) *fixedResult {
+func (*catalogAnswer) tableReferencedBy(string) *fixedResult {
 	return catalogResult(textCols("conname", "ontable", "condef"), nil)
 }
 
-func respondTablePolicies(*catalogAnswer, string) *fixedResult {
+func (*catalogAnswer) tablePolicies(string) *fixedResult {
 	return catalogResult([]column{
 		{name: "polname", typ: typeText},
 		{name: "polpermissive", typ: typeBool},
@@ -763,7 +763,7 @@ func respondTablePolicies(*catalogAnswer, string) *fixedResult {
 	}, nil)
 }
 
-func respondTableStatistics(*catalogAnswer, string) *fixedResult {
+func (*catalogAnswer) tableStatistics(string) *fixedResult {
 	return catalogResult([]column{
 		{name: "oid", typ: typeInt8},
 		{name: "stxrelid", typ: typeText},
@@ -777,15 +777,15 @@ func respondTableStatistics(*catalogAnswer, string) *fixedResult {
 	}, nil)
 }
 
-func respondTablePublications(*catalogAnswer, string) *fixedResult {
+func (*catalogAnswer) tablePublications(string) *fixedResult {
 	return catalogResult(textCols("pubname", "rowfilter", "collist"), nil)
 }
 
-func respondTableInheritanceParents(*catalogAnswer, string) *fixedResult {
+func (*catalogAnswer) tableInheritanceParents(string) *fixedResult {
 	return catalogResult(textCols("inhparent"), nil)
 }
 
-func respondTablePartitionChildren(*catalogAnswer, string) *fixedResult {
+func (*catalogAnswer) tablePartitionChildren(string) *fixedResult {
 	return catalogResult([]column{
 		{name: "oid", typ: typeText},
 		{name: "relkind", typ: typeText},

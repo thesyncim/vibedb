@@ -82,8 +82,12 @@ func (m *MergeStmt) Events(visit func(TriggerEvent)) {
 	}
 }
 
-func (p *Parser) parseMerge() error {
-	p.merge = MergeStmt{Pos: p.tok.pos}
+func (p *Parser) parseMerge(dst *Statement) error {
+	if p.merge == nil {
+		p.merge = new(MergeStmt)
+	}
+	dst.Kind, dst.Merge = KindMerge, p.merge
+	*p.merge = MergeStmt{Pos: p.tok.pos}
 	p.advance() // MERGE
 	if err := p.expectKeyword(kwInto, "INTO after MERGE"); err != nil {
 		return err

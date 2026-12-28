@@ -158,7 +158,7 @@ func (p *Parser) bindUpdateReturning(update *UpdateStmt) {
 				}
 				src := PathExpr{Source: i + 1, JSONStep: path.JSONStep, Segments: path.Segments[1:], Pos: path.Pos}
 				for j := range update.ReturningSources {
-					if sameSpec(&src, &update.ReturningSources[j]) {
+					if src.sameSpec(&update.ReturningSources[j]) {
 						slot = j + 1
 						break
 					}

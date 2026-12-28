@@ -116,7 +116,7 @@ func BenchmarkRoutineSimpleWire(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer backend.Close()
-	s := &session{server: srv, sql: backend, user: "tester", w: newWriter(io.Discard, 4096), statements: make(map[string]*prepared), portals: make(map[string]*portal)}
+	s := &session{server: srv, sql: backend, user: "tester", w: newWriter(io.Discard, 4096)}
 	defer s.clearSimpleCache()
 	run := func(b *testing.B, q string) {
 		if err := s.runSimple(q); err != nil {

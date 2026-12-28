@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // CompileProcedure enables DML only in a void procedure. The owner
@@ -154,6 +156,11 @@ func (p *parser) parseSQLCommand(cursor bool) (stmtNode, error) {
 	}
 }
 
+func (c *compiler) lookupMutationLocal(name string) (localBinding, bool) {
+	var buf [128]byte
+	return c.lookupLocal(byteview.String(appendLowerUTF8(buf[:0], byteview.Bytes(name))))
+}
+
 // Only the statement shape reaches the SQL parser. Never interpolate a value
 // into the SQL text. INSERT VALUES has no target-row namespace, so local
 // names there are unambiguous. In row expressions use positional arguments
@@ -192,8 +199,9 @@ func (c *compiler) emitMutation(s *mutationStmt) error {
 			continue
 		default:
 			if (rowExpr || values) && i+2 < len(tokens) && tokens[i+1].kind == tokDot && tokens[i+2].kind == tokIdent {
-				if b, ok := c.lookupLocal(strings.ToLower(t.lit)); ok && b.record != nil {
-					c.loadRecordField(b, strings.ToLower(tokens[i+2].lit))
+				if b, ok := c.lookupMutationLocal(t.lit); ok && b.record != nil {
+					var names identifierBuffer
+					c.loadRecordField(b, names.lower(tokens[i+2].lit))
 					temp := c.allocLocal()
 					c.emit(opStoreLocal, temp, 0)
 					slot = int(temp) + 1
@@ -203,7 +211,7 @@ func (c *compiler) emitMutation(s *mutationStmt) error {
 				}
 			}
 			if (s.cursor || len(s.targets) > 0) && (rowExpr || values) && strings.EqualFold(t.lit, c.fn.spec.Name) && i+2 < len(tokens) && tokens[i+1].kind == tokDot && tokens[i+2].kind == tokIdent {
-				if local, ok := c.lookupLocal(strings.ToLower(tokens[i+2].lit)); ok {
+				if local, ok := c.lookupMutationLocal(tokens[i+2].lit); ok {
 					slot = int(local.slot) + 1
 					t.end = tokens[i+2].end
 					i += 2
@@ -214,7 +222,7 @@ func (c *compiler) emitMutation(s *mutationStmt) error {
 				i+1 < len(tokens) && (tokens[i+1].kind == tokDot || tokens[i+1].kind == tokLParen) {
 				continue
 			}
-			local, ok := c.lookupLocal(strings.ToLower(t.lit))
+			local, ok := c.lookupMutationLocal(t.lit)
 			if !ok {
 				continue
 			}
@@ -283,7 +291,7 @@ func (p *parser) parseStaticTargets(s *mutationStmt, span *token) error {
 		if t.kind != tokIdent {
 			return fmt.Errorf("%w: expected INTO variable", ErrCompile)
 		}
-		s.targets = append(s.targets, strings.ToLower(t.lit))
+		s.targets = append(s.targets, p.names.lower(t.lit))
 		span.kind = tokStaticInto
 		span.end = t.end
 		next, err := p.l.peek()

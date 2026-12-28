@@ -1,7 +1,5 @@
 package sql
 
-import "strings"
-
 // AlterSettingScope is the catalog scope an ALTER ... SET writes.
 type AlterSettingScope uint8
 
@@ -161,5 +159,5 @@ func (p *Parser) parseAlterSettingAction() error {
 		p.alterSetting.Name, p.alterSetting.Reset = name, true
 		return p.expectEnd()
 	}
-	return p.errfHere("expected SET or RESET after %s", strings.ToUpper(p.alterSetting.Tag()))
+	return p.errfHere("expected SET or RESET after %s", p.alterSetting.Tag())
 }

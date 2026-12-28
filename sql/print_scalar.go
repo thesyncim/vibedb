@@ -258,36 +258,12 @@ func (p *printer) typedConstant(target ScalarCastTarget, hint ScalarCastHint, va
 	p.str(text)
 }
 
-func aggregateName(agg AggKind) string {
-	switch agg {
-	case AggCount:
-		return "count("
-	case AggSum:
-		return "sum("
-	case AggAvg:
-		return "avg("
-	case AggMin:
-		return "min("
-	case AggMax:
-		return "max("
-	case AggStringAgg:
-		return "string_agg("
-	case AggArrayAgg:
-		return "array_agg("
-	case AggJsonAgg:
-		return "json_agg("
-	case AggBoolAnd:
-		return "bool_and("
-	default:
-		return "bool_or("
-	}
-}
-
 func (p *printer) aggregate(
 	agg AggKind, distinct bool, path *PathExpr, argument *ScalarExpr,
 	separator string, order []WindowOrderTerm, filter *Expr,
 ) {
-	p.word(aggregateName(agg))
+	p.word(agg.OutputName())
+	p.raw("(")
 	if distinct {
 		p.word("DISTINCT")
 	}
@@ -349,10 +325,8 @@ func (p *printer) scalarAggregate(e *ScalarExpr) {
 // --- windows --------------------------------------------------------------
 
 func (p *printer) window(w *WindowExpr) {
-	p.word([...]string{
-		"row_number(", "rank(", "dense_rank(", "lag(", "lead(", "count(", "sum(", "avg(", "min(", "max(",
-		"ntile(", "percent_rank(", "cume_dist(", "first_value(", "last_value(", "nth_value(",
-	}[w.Kind])
+	p.word(w.Kind.OutputName())
+	p.raw("(")
 	if w.Distinct {
 		p.word("DISTINCT")
 	}

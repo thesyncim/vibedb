@@ -692,8 +692,8 @@ func (s *SelectStmt) distinctOnKeyOf(term *OrderTerm, keys []*ScalarExpr) int {
 			return k
 		}
 		if key.Kind == ScalarPath && key.Path != nil {
-			if (path != nil && sameSpec(path, key.Path)) ||
-				(scalar != nil && scalar.Kind == ScalarPath && sameSpec(scalar.Path, key.Path)) {
+			if (path != nil && path.sameSpec(key.Path)) ||
+				(scalar != nil && scalar.Kind == ScalarPath && scalar.Path.sameSpec(key.Path)) {
 				return k
 			}
 		}
@@ -738,7 +738,7 @@ func (p *Parser) orderTermInSelectList(term *OrderTerm) bool {
 				column.AggFilter != nil || column.AggSeparator != "" || len(column.AggOrder) != 0 {
 				continue
 			}
-			if sameSpec(column.Path, term.Scalar.Path) {
+			if column.Path.sameSpec(term.Scalar.Path) {
 				return true
 			}
 		}
@@ -755,11 +755,11 @@ func (p *Parser) orderTermInSelectList(term *OrderTerm) bool {
 				return true
 			}
 		case term.Scalar != nil && term.Scalar.Kind == ScalarPath && column.Path != nil:
-			if sameSpec(term.Scalar.Path, column.Path) {
+			if term.Scalar.Path.sameSpec(column.Path) {
 				return true
 			}
 		case term.Path != nil && column.Path != nil:
-			if sameSpec(term.Path, column.Path) ||
+			if term.Path.sameSpec(column.Path) ||
 				len(column.Path.Segments) == 0 && column.Path.Source == term.Path.Source {
 				return true
 			}

@@ -1,7 +1,5 @@
 package sql
 
-import "strings"
-
 // Parsing catalog-removal statements. Physical removal is deliberately not
 // part of the SQL parser: an adapter owns catalog publication, durable object
 // lifecycle, and any deferred cleanup.
@@ -53,8 +51,10 @@ func (p *Parser) parseDrop(dst *Statement) error {
 		dst.Kind, dst.DropView = KindDropView, &p.dropView
 		return p.parseDropView(true)
 	default:
-		if p.tok.kind == tokIdent && recognizedDropObjectKind(p.tok.text) {
-			return p.parseUnsupportedDrop()
+		if p.tok.kind == tokIdent {
+			if kind := matchASCII(p.tok.text, "VIEW", "TYPE", "SCHEMA", "DOMAIN", "POLICY", "DATABASE", "PROCEDURE", "COLLATION", "MATERIALIZED"); kind != "" {
+				return p.parseUnsupportedDrop(kind)
+			}
 		}
 		return p.errHere("expected TABLE, INDEX, VIEW, or MATERIALIZED VIEW after DROP")
 	}
@@ -233,9 +233,8 @@ func (p *Parser) acceptDropBehavior() dropBehavior {
 // returning FeatureNotSupported. This distinction is observable over pgwire:
 // a valid unsupported DROP is 0A000, while a prefix missing its required name,
 // ON target, signature delimiter, or closing token remains 42601.
-func (p *Parser) parseUnsupportedDrop() error {
+func (p *Parser) parseUnsupportedDrop(kind string) error {
 	pos := p.tok.pos
-	kind := strings.ToUpper(p.tok.text)
 	p.advance()
 	if kind == "MATERIALIZED" {
 		if !tokenTextEqual(p.tok, "VIEW") {
@@ -381,21 +380,4 @@ func (p *Parser) consumeUnsupportedParenthesized() error {
 
 func tokenTextEqual(tok token, value string) bool {
 	return tok.kind == tokIdent && equalFoldASCII(tok.text, value)
-}
-
-func recognizedDropObjectKind(value string) bool {
-	switch len(value) {
-	case 4:
-		return equalFoldASCII(value, "VIEW") || equalFoldASCII(value, "TYPE")
-	case 6:
-		return equalFoldASCII(value, "SCHEMA") || equalFoldASCII(value, "DOMAIN") || equalFoldASCII(value, "POLICY")
-	case 8:
-		return equalFoldASCII(value, "DATABASE")
-	case 9:
-		return equalFoldASCII(value, "PROCEDURE") || equalFoldASCII(value, "COLLATION")
-	case 12:
-		return equalFoldASCII(value, "MATERIALIZED")
-	default:
-		return false
-	}
 }

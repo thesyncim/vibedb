@@ -171,7 +171,7 @@ func TestNextMessageIsAllocationFree(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close(); _ = server.Close() })
-	s := newSession(srv, server)
+	s := srv.newSession(server)
 	sync := []byte{msgSync, 0, 0, 0, 4}
 	go func() {
 		for {

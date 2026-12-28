@@ -942,7 +942,7 @@ func TestBinaryTypedDataRowZeroAlloc(t *testing.T) {
 func BenchmarkDirectPipelineResolveKey(b *testing.B) {
 	spec := analyzeDirectPipelineSpec(`INSERT INTO items (id, note) VALUES (?, ?)`)
 	sEmpty := &session{}
-	sDepth15 := &session{directPending: make([]pendingDirectExec, 0, directPipelineDepth)}
+	sDepth15 := &session{sessionPipeline: sessionPipeline{directPending: make([]pendingDirectExec, 0, directPipelineDepth)}}
 	for i := 1; i < directPipelineDepth; i++ {
 		sDepth15.directPending = append(sDepth15.directPending, pendingDirectExec{
 			kind:           pendingDirectExecResult,

@@ -230,8 +230,8 @@ func TestCoalescedPipelineFlushAndDeadlines(t *testing.T) {
 	wire = appendFramed(wire, msgTerminate, nil)
 	conn := &countingPipeConn{r: bytes.NewReader(wire)}
 
-	s := newSession(srv, conn)
-	s.setStmt("s1", &prepared{
+	s := srv.newSession(conn)
+	s.statements.set("s1", &prepared{
 		name: "s1",
 		kind: kindSelect,
 		fixed: &fixedResult{
@@ -358,7 +358,7 @@ func TestProtocolPipelineZeroAllocs(t *testing.T) {
 
 	t.Run("bind_recycle_unnamed_portal", func(t *testing.T) {
 		srv := &Server{opts: Options{MessageReadTimeout: time.Second, WriteTimeout: time.Second}}
-		s := newSession(srv, &countingPipeConn{r: bytes.NewReader(nil)})
+		s := srv.newSession(&countingPipeConn{r: bytes.NewReader(nil)})
 		s.w = newWriter(io.Discard, 16<<10)
 		stmt := &prepared{
 			name:       "s1",
@@ -366,7 +366,7 @@ func TestProtocolPipelineZeroAllocs(t *testing.T) {
 			paramOIDs:  []int32{oidInt8},
 			cols:       []column{{name: "n", typ: typeInt8}},
 		}
-		s.setStmt("s1", stmt)
+		s.statements.set("s1", stmt)
 		bindBody := buildBindBody("", "s1", nil, [][]byte{[]byte("42")}, []int16{formatBinary})
 		closeBody := buildDescribeBody(targetPortal, "")
 		run := func() {
@@ -521,10 +521,10 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 
 	b.Run("bind_close_unnamed/before_alloc", func(b *testing.B) {
 		srv := &Server{opts: Options{MessageReadTimeout: time.Second, WriteTimeout: time.Second}}
-		s := newSession(srv, &countingPipeConn{r: bytes.NewReader(nil)})
+		s := srv.newSession(&countingPipeConn{r: bytes.NewReader(nil)})
 		s.w = newWriter(io.Discard, 16<<10)
 		st := &prepared{name: "s1", wireParams: 1, paramOIDs: []int32{oidInt8}, cols: []column{{name: "n", typ: typeInt8}}}
-		s.setStmt("s1", st)
+		s.statements.set("s1", st)
 		bindBody := buildBindBody("", "s1", nil, [][]byte{[]byte("42")}, []int16{formatBinary})
 		closeBody := buildDescribeBody(targetPortal, "")
 		b.ReportAllocs()
@@ -551,10 +551,10 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 
 	b.Run("bind_close_unnamed/after_recycled", func(b *testing.B) {
 		srv := &Server{opts: Options{MessageReadTimeout: time.Second, WriteTimeout: time.Second}}
-		s := newSession(srv, &countingPipeConn{r: bytes.NewReader(nil)})
+		s := srv.newSession(&countingPipeConn{r: bytes.NewReader(nil)})
 		s.w = newWriter(io.Discard, 16<<10)
 		st := &prepared{name: "s1", wireParams: 1, paramOIDs: []int32{oidInt8}, cols: []column{{name: "n", typ: typeInt8}}}
-		s.setStmt("s1", st)
+		s.statements.set("s1", st)
 		bindBody := buildBindBody("", "s1", nil, [][]byte{[]byte("42")}, []int16{formatBinary})
 		closeBody := buildDescribeBody(targetPortal, "")
 		b.ReportAllocs()
@@ -582,7 +582,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 		wire := buildPipelineBytes(16)
 		wire = appendFramed(wire, msgTerminate, nil)
 		conn := &countingPipeConn{r: bytes.NewReader(wire)}
-		s := newSession(srv, conn)
+		s := srv.newSession(conn)
 		st := &prepared{
 			name: "s1",
 			kind: kindSelect,
@@ -593,7 +593,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 			},
 			cols: []column{{name: "n", typ: typeInt8}},
 		}
-		s.setStmt("s1", st)
+		s.statements.set("s1", st)
 		// Warm once.
 		if err := s.loop(); err != nil {
 			b.Fatal(err)

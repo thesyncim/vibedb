@@ -11,8 +11,8 @@ func (s *session) inferColumnParamOIDs(p *prepared, sqlText string) {
 	if s == nil || s.sql == nil || p == nil || p.wireParams == 0 || sqlText == "" {
 		return
 	}
-	parser := acquireRowDescParser()
-	defer releaseRowDescParser(parser, len(sqlText))
+	parser := rowDescParserPool.Get()
+	defer rowDescParserPool.Put(parser)
 	var stmt sqlast.Statement
 	if err := parser.ParseStatement(&stmt, sqlText); err != nil {
 		return

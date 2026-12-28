@@ -299,12 +299,12 @@ func (s *session) preflightSimpleQuery(src string) (bool, error) {
 
 func (s *session) destroyUnnamed() {
 	changed := false
-	if s.unnamedStmt != nil {
+	if s.statements.unnamed != nil {
 		s.replaceUnnamed(nil)
 		changed = true
 	}
-	if p := s.unnamedPortal; p != nil {
-		s.unnamedPortal = nil
+	if p := s.portals.unnamed; p != nil {
+		s.portals.unnamed = nil
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
 		changed = true
@@ -653,7 +653,7 @@ func (s *session) executeFixed(p *portal, limit int32) error {
 			if charge > maxPortalBytes-s.portalBytes {
 				return newError(sqlstateProgramLimitExceeded, "catalog discovery exceeds the session portal budget")
 			}
-			if cur, ok := s.getPortal(p.name); ok && cur == p {
+			if cur, ok := s.portals.get(p.name); ok && cur == p {
 				p.retainedBytes += charge
 				s.portalBytes += charge
 			}

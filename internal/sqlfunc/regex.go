@@ -143,7 +143,7 @@ func compilePGRegex(pattern, flags string, forceFoldCase bool) (*compiledRegex, 
 		foldCase:      foldCase,
 		numCap:        numCap,
 	}
-	initFastClassPlus(cre, reAST)
+	cre.initFastClassPlus(reAST)
 	return cre, nil
 }
 
@@ -151,7 +151,7 @@ func compilePGRegex(pattern, flags string, forceFoldCase bool) (*compiledRegex, 
 // `[0-9]+`) on the unsimplified AST and precomputes a 128-bit ASCII bitmap +
 // syntax.Inst fallback for non-ASCII runes so regexp_replace executes in a
 // single linear scan at ~20-40 ns and 0 allocs/op.
-func initFastClassPlus(cre *compiledRegex, ast *syntax.Regexp) {
+func (cre *compiledRegex) initFastClassPlus(ast *syntax.Regexp) {
 	if ast.Op != syntax.OpPlus || ast.Flags&syntax.NonGreedy != 0 || len(ast.Sub) != 1 {
 		return
 	}

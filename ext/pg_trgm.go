@@ -2,9 +2,10 @@ package ext
 
 import (
 	"slices"
-	"sync"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -46,6 +47,8 @@ func cmpRuneTrigram(a, b runeTrigram) int {
 	return 0
 }
 
+const trgmMaxPooledCap = 8192
+
 type trgmScratch struct {
 	a       []runeTrigram
 	b       []runeTrigram
@@ -54,14 +57,21 @@ type trgmScratch struct {
 	win     []runeTrigram
 }
 
-var trgmScratchPool = sync.Pool{
-	New: func() any {
-		return &trgmScratch{
-			a:    make([]runeTrigram, 0, 512),
-			b:    make([]runeTrigram, 0, 512),
-			word: make([]rune, 0, 64),
-		}
-	},
+var trgmScratchPool = memlife.NewPool(func() *trgmScratch {
+	return &trgmScratch{
+		a:    make([]runeTrigram, 0, 512),
+		b:    make([]runeTrigram, 0, 512),
+		word: make([]rune, 0, 64),
+	}
+}, (*trgmScratch).resetForPool)
+
+func (sc *trgmScratch) resetForPool() bool {
+	sc.a = memlife.ReuseCap(sc.a, trgmMaxPooledCap)
+	sc.b = memlife.ReuseCap(sc.b, trgmMaxPooledCap)
+	sc.word = memlife.ReuseCap(sc.word, trgmMaxPooledCap)
+	sc.matched = memlife.ReuseCap(sc.matched, trgmMaxPooledCap)
+	sc.win = memlife.ReuseCap(sc.win, trgmMaxPooledCap)
+	return true
 }
 
 func packASCIITrigram(b0, b1, b2 byte) uint32 {
@@ -236,7 +246,7 @@ func Similarity(a, b []byte) float64 {
 		return float64(inter) / float64(union)
 	}
 
-	sc := trgmScratchPool.Get().(*trgmScratch)
+	sc := trgmScratchPool.Get()
 	sc.a, sc.word = extractUnicodeTrigrams(sc.a[:0], sc.word[:0], a)
 	sc.b, sc.word = extractUnicodeTrigrams(sc.b[:0], sc.word[:0], b)
 	ta := sortAndDedupRuneTrigrams(sc.a)
@@ -369,7 +379,7 @@ func WordSimilarity(query, text []byte) float64 {
 	}
 
 	// General Unicode / long-string path using pooled scratch.
-	sc := trgmScratchPool.Get().(*trgmScratch)
+	sc := trgmScratchPool.Get()
 	sc.a, sc.word = extractUnicodeTrigrams(sc.a[:0], sc.word[:0], query)
 	tq := sortAndDedupRuneTrigrams(sc.a)
 	if len(tq) == 0 {
@@ -457,7 +467,7 @@ func AppendShowTrgm(dst, s []byte) []byte {
 		return append(dst, '}')
 	}
 
-	sc := trgmScratchPool.Get().(*trgmScratch)
+	sc := trgmScratchPool.Get()
 	sc.a, sc.word = extractUnicodeTrigrams(sc.a[:0], sc.word[:0], s)
 	ts := sortAndDedupRuneTrigrams(sc.a)
 	var enc [utf8.UTFMax]byte
@@ -514,7 +524,7 @@ func evalBatchSimilarity(rows int, inputs []BatchColumn, out *BatchOutput) error
 }
 
 func registerPgTrgm() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "pg_trgm",
 		Version:     "1.6",
 		Comment:     "text similarity measurement and index searching based on trigrams",

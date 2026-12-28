@@ -171,7 +171,7 @@ indexDone:
 	}
 	for i, path := range p.idx.Paths {
 		for j := 0; j < i; j++ {
-			if sameSpec(p.idx.Paths[j], path) {
+			if p.idx.Paths[j].sameSpec(path) {
 				return p.errfAt(path.Pos, "index path %q is named twice", path.Spec())
 			}
 		}

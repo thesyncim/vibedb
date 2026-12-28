@@ -486,33 +486,6 @@ const (
 	AggBoolOr
 )
 
-// String answers the aggregate's SQL spelling, or "" for AggNone.
-func (a AggKind) String() string {
-	switch a {
-	case AggCount:
-		return "COUNT"
-	case AggSum:
-		return "SUM"
-	case AggAvg:
-		return "AVG"
-	case AggMin:
-		return "MIN"
-	case AggMax:
-		return "MAX"
-	case AggStringAgg:
-		return "STRING_AGG"
-	case AggArrayAgg:
-		return "ARRAY_AGG"
-	case AggJsonAgg:
-		return "JSON_AGG"
-	case AggBoolAnd:
-		return "BOOL_AND"
-	case AggBoolOr:
-		return "BOOL_OR"
-	}
-	return ""
-}
-
 // A ResultColumn is one entry in the SELECT list.
 type ResultColumn struct {
 	// Agg is the reduction, or AggNone for a projection.
@@ -584,46 +557,6 @@ const (
 	WindowLastValue
 	WindowNthValue
 )
-
-// String answers the canonical SQL spelling of k.
-func (k WindowFunctionKind) String() string {
-	switch k {
-	case WindowRowNumber:
-		return "ROW_NUMBER"
-	case WindowRank:
-		return "RANK"
-	case WindowDenseRank:
-		return "DENSE_RANK"
-	case WindowLag:
-		return "LAG"
-	case WindowLead:
-		return "LEAD"
-	case WindowCount:
-		return "COUNT"
-	case WindowSum:
-		return "SUM"
-	case WindowAvg:
-		return "AVG"
-	case WindowMin:
-		return "MIN"
-	case WindowMax:
-		return "MAX"
-	case WindowNTile:
-		return "NTILE"
-	case WindowPercentRank:
-		return "PERCENT_RANK"
-	case WindowCumeDist:
-		return "CUME_DIST"
-	case WindowFirstValue:
-		return "FIRST_VALUE"
-	case WindowLastValue:
-		return "LAST_VALUE"
-	case WindowNthValue:
-		return "NTH_VALUE"
-	default:
-		return ""
-	}
-}
 
 // WindowNullOrder records an explicit NULLS modifier. Default preserves the
 // fact that the statement omitted one; lowering applies SQL's direction-based

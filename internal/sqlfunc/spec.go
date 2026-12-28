@@ -186,11 +186,13 @@ type FuncSpec struct {
 
 // QualifiedName returns "<schema>.<name>" using normalized lowercase names.
 func (s FuncSpec) QualifiedName() string {
-	schema := strings.ToLower(strings.TrimSpace(s.Schema))
+	schema := strings.TrimSpace(s.Schema)
 	if schema == "" {
 		schema = "public"
 	}
-	return schema + "." + strings.ToLower(strings.TrimSpace(s.Name))
+	name := strings.TrimSpace(s.Name)
+	b := make(identifierBuffer, 0, len(schema)+1+len(name))
+	return b.qualified(schema, name)
 }
 
 // MinArgs returns the minimum number of arguments required when invoking s.
@@ -229,32 +231,35 @@ func (s FuncSpec) Normalized() (FuncSpec, error) {
 	if name == "" {
 		return FuncSpec{}, fmt.Errorf("%w: empty function name", ErrInvalidSpec)
 	}
-	out.Schema = strings.ToLower(schema)
-	out.Name = strings.ToLower(name)
+	var names identifierBuffer
+	out.Schema = names.lower(schema)
+	out.Name = names.lower(name)
 
-	lang := strings.ToLower(strings.TrimSpace(out.Language))
-	if lang != "sql" && lang != "plpgsql" {
+	lang := matchWord(strings.TrimSpace(out.Language), "sql", "plpgsql")
+	if lang == "" {
 		return FuncSpec{}, fmt.Errorf("%w: unsupported language %q (want sql or plpgsql)", ErrInvalidSpec, out.Language)
 	}
 	out.Language = lang
 
-	switch Volatility(strings.ToUpper(strings.TrimSpace(string(out.Volatility)))) {
-	case "", VolatilityVolatile:
+	wordVolatility := strings.TrimSpace(string(out.Volatility))
+	switch {
+	case wordVolatility == "" || strings.EqualFold(wordVolatility, string(VolatilityVolatile)):
 		out.Volatility = VolatilityVolatile
-	case VolatilityImmutable:
+	case strings.EqualFold(wordVolatility, string(VolatilityImmutable)):
 		out.Volatility = VolatilityImmutable
-	case VolatilityStable:
+	case strings.EqualFold(wordVolatility, string(VolatilityStable)):
 		out.Volatility = VolatilityStable
 	default:
 		return FuncSpec{}, fmt.Errorf("%w: invalid volatility %q", ErrInvalidSpec, out.Volatility)
 	}
 
-	switch ParallelSafety(strings.ToUpper(strings.TrimSpace(string(out.Parallel)))) {
-	case "", ParallelUnsafe:
+	wordParallel := strings.TrimSpace(string(out.Parallel))
+	switch {
+	case wordParallel == "" || strings.EqualFold(wordParallel, string(ParallelUnsafe)):
 		out.Parallel = ParallelUnsafe
-	case ParallelSafe:
+	case strings.EqualFold(wordParallel, string(ParallelSafe)):
 		out.Parallel = ParallelSafe
-	case ParallelRestricted:
+	case strings.EqualFold(wordParallel, string(ParallelRestricted)):
 		out.Parallel = ParallelRestricted
 	default:
 		return FuncSpec{}, fmt.Errorf("%w: invalid parallel safety %q", ErrInvalidSpec, out.Parallel)
@@ -271,16 +276,19 @@ func (s FuncSpec) Normalized() (FuncSpec, error) {
 		seenDefault := false
 		for i, p := range s.Params {
 			np := ParamSpec{
-				Mode:       strings.ToUpper(strings.TrimSpace(p.Mode)),
-				Name:       strings.ToLower(unquoteIdent(strings.TrimSpace(p.Name))),
+				Mode:       strings.TrimSpace(p.Mode),
+				Name:       names.lower(unquoteIdent(strings.TrimSpace(p.Name))),
 				Type:       strings.TrimSpace(p.Type),
 				Default:    strings.TrimSpace(p.Default),
 				HasDefault: p.HasDefault || strings.TrimSpace(p.Default) != "",
 			}
-			switch np.Mode {
-			case "IN":
+			switch {
+			case np.Mode == "" || strings.EqualFold(np.Mode, "IN"):
 				np.Mode = ""
-			case "", "OUT", "INOUT":
+			case strings.EqualFold(np.Mode, "OUT"):
+				np.Mode = "OUT"
+			case strings.EqualFold(np.Mode, "INOUT"):
+				np.Mode = "INOUT"
 			default:
 				return FuncSpec{}, fmt.Errorf("%w: invalid parameter mode %q", ErrInvalidSpec, np.Mode)
 			}
@@ -464,7 +472,7 @@ func ParseCreateFunction(ddl string) (FuncSpec, error) {
 	if lparen.kind != tokLParen {
 		return FuncSpec{}, fmt.Errorf("%w: expected '(' after function name", ErrInvalidSpec)
 	}
-	params, err := parseDDLParamList(l)
+	params, err := l.parseDDLParamList()
 	if err != nil {
 		return FuncSpec{}, err
 	}
@@ -478,7 +486,7 @@ func ParseCreateFunction(ddl string) (FuncSpec, error) {
 	if !retKw.isKeyword("RETURNS") {
 		return FuncSpec{}, fmt.Errorf("%w: expected RETURNS, got %q", ErrInvalidSpec, retKw.lit)
 	}
-	retType, err := parseDDLTypeName(l)
+	retType, err := l.parseDDLTypeName()
 	if err != nil {
 		return FuncSpec{}, err
 	}
@@ -494,7 +502,7 @@ func ParseCreateFunction(ddl string) (FuncSpec, error) {
 		if tok.kind == tokEOF || tok.kind == tokSemi {
 			break
 		}
-		switch strings.ToUpper(tok.lit) {
+		switch ddlClause(tok.lit) {
 		case "LANGUAGE":
 			langTok, err := l.next()
 			if err != nil {
@@ -535,7 +543,7 @@ func ParseCreateFunction(ddl string) (FuncSpec, error) {
 			if err != nil {
 				return FuncSpec{}, err
 			}
-			spec.Parallel = ParallelSafety(strings.ToUpper(pTok.lit))
+			spec.Parallel = ParallelSafety(pTok.lit)
 		case "AS":
 			bodyTok, err := l.next()
 			if err != nil {
@@ -563,7 +571,7 @@ func ParseCreateFunction(ddl string) (FuncSpec, error) {
 				if err != nil {
 					return FuncSpec{}, err
 				}
-				if p.kind == tokEOF || p.kind == tokSemi || isDDLClauseKeyword(p.lit) {
+				if p.kind == tokEOF || p.kind == tokSemi || ddlClause(p.lit) != "" {
 					break
 				}
 				_, _ = l.next()
@@ -578,16 +586,11 @@ func ParseCreateFunction(ddl string) (FuncSpec, error) {
 	return spec.Normalized()
 }
 
-func isDDLClauseKeyword(s string) bool {
-	switch strings.ToUpper(s) {
-	case "LANGUAGE", "IMMUTABLE", "STABLE", "VOLATILE", "STRICT", "RETURNS", "CALLED", "PARALLEL", "AS", "SECURITY", "COST", "ROWS", "SET":
-		return true
-	default:
-		return false
-	}
+func ddlClause(s string) string {
+	return matchWord(s, "LANGUAGE", "IMMUTABLE", "STABLE", "VOLATILE", "STRICT", "RETURNS", "CALLED", "PARALLEL", "AS", "SECURITY", "COST", "ROWS", "SET")
 }
 
-func parseDDLParamList(l *lexer) ([]ParamSpec, error) {
+func (l *lexer) parseDDLParamList() ([]ParamSpec, error) {
 	p, err := l.peek()
 	if err != nil {
 		return nil, err
@@ -598,7 +601,7 @@ func parseDDLParamList(l *lexer) ([]ParamSpec, error) {
 	}
 	var params []ParamSpec
 	for {
-		param, err := parseDDLParam(l)
+		param, err := l.parseDDLParam()
 		if err != nil {
 			return nil, err
 		}
@@ -617,7 +620,7 @@ func parseDDLParamList(l *lexer) ([]ParamSpec, error) {
 	return params, nil
 }
 
-func parseDDLParam(l *lexer) (ParamSpec, error) {
+func (l *lexer) parseDDLParam() (ParamSpec, error) {
 	// Skip optional IN mode keyword.
 	p, err := l.peek()
 	if err != nil {
@@ -710,21 +713,18 @@ func isMultiWordTypeStart(toks []token) bool {
 	if len(toks) < 2 {
 		return false
 	}
-	t0 := strings.ToUpper(toks[0].lit)
-	t1 := strings.ToUpper(toks[1].lit)
+	t0, t1 := toks[0].lit, toks[1].lit
 	// Unnamed types with modifiers or brackets like `VARCHAR(255)` or `TEXT[]`
 	if toks[1].kind == tokLParen || toks[1].kind == tokLBracket {
 		return true
 	}
-	switch t0 {
-	case "DOUBLE":
-		return t1 == "PRECISION"
-	case "CHARACTER":
-		return t1 == "VARYING"
-	case "TIMESTAMP", "TIME":
-		return t1 == "WITH" || t1 == "WITHOUT"
-	case "BIT":
-		return t1 == "VARYING"
+	switch {
+	case strings.EqualFold(t0, "DOUBLE"):
+		return strings.EqualFold(t1, "PRECISION")
+	case strings.EqualFold(t0, "CHARACTER"), strings.EqualFold(t0, "BIT"):
+		return strings.EqualFold(t1, "VARYING")
+	case strings.EqualFold(t0, "TIMESTAMP"), strings.EqualFold(t0, "TIME"):
+		return strings.EqualFold(t1, "WITH") || strings.EqualFold(t1, "WITHOUT")
 	}
 	return false
 }
@@ -741,7 +741,7 @@ func joinTypeTokens(toks []token) string {
 	return b.String()
 }
 
-func parseDDLTypeName(l *lexer) (string, error) {
+func (l *lexer) parseDDLTypeName() (string, error) {
 	var toks []token
 	depth := 0
 	for {
@@ -750,7 +750,7 @@ func parseDDLTypeName(l *lexer) (string, error) {
 			return "", err
 		}
 		if depth == 0 {
-			if pk.kind == tokEOF || pk.kind == tokSemi || isDDLClauseKeyword(pk.lit) {
+			if pk.kind == tokEOF || pk.kind == tokSemi || ddlClause(pk.lit) != "" {
 				break
 			}
 		}

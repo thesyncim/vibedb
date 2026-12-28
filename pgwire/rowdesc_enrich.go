@@ -2,29 +2,16 @@ package pgwire
 
 import (
 	"strings"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-var rowDescParserPool = sync.Pool{
-	New: func() any { return new(sqlast.Parser) },
-}
-
-func acquireRowDescParser() *sqlast.Parser {
-	return rowDescParserPool.Get().(*sqlast.Parser)
-}
-
-func releaseRowDescParser(p *sqlast.Parser, sqlLen int) {
-	if p == nil {
-		return
-	}
-	if sqlLen > retainedBuffer {
-		p.Release()
-		return
-	}
-	rowDescParserPool.Put(p)
-}
+// The byte budget covers all retained arenas and scratch, including growth
+// caused by a short statement with many expressions.
+var rowDescParserPool = memlife.NewPool(nil, func(p *sqlast.Parser) bool {
+	return p.ResetForReuse(4 * retainedBuffer)
+})
 
 // enrichResultColumns populates RowDescription TableOID (pg_class.oid) and
 // AttrNum (1-based pg_attribute.attnum, or 0 for whole-row document "*") for
@@ -38,8 +25,8 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 	if s == nil || s.sql == nil || len(cols) == 0 || sqlText == "" {
 		return
 	}
-	parser := acquireRowDescParser()
-	defer releaseRowDescParser(parser, len(sqlText))
+	parser := rowDescParserPool.Get()
+	defer rowDescParserPool.Put(parser)
 	var stmt sqlast.Statement
 	if err := parser.ParseStatement(&stmt, sqlText); err != nil {
 		return

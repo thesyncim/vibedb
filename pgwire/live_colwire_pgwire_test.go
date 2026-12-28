@@ -190,7 +190,7 @@ func runLivePGWireQuery(t testing.TB, mode string, cols []column, formats []int1
 	req = appendLiveCWPGFramed(req, msgTerminate, nil)
 
 	conn := &captureConn{r: bytes.NewReader(req), w: &outBuf}
-	s := newSession(srv, conn)
+	s := srv.newSession(conn)
 	stmt := &prepared{
 		name:    "s1",
 		sql:     "SELECT 1",
@@ -198,7 +198,7 @@ func runLivePGWireQuery(t testing.TB, mode string, cols []column, formats []int1
 		cols:    cols,
 		runtime: &fakeColwireStmt{b: &fakeColwireBackend{mode: mode, cols: cols, wire: wire, chunks: chunks}},
 	}
-	s.setStmt("s1", stmt)
+	s.statements.set("s1", stmt)
 	if err := s.loop(); err != nil {
 		t.Fatalf("mode=%s loop: %v", mode, err)
 	}

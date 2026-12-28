@@ -318,7 +318,7 @@ func (s *scanner) parseCopyIdent() (string, error) {
 	if w == "" {
 		return "", newError(sqlstateSyntaxError, "expected identifier in COPY")
 	}
-	return strings.ToLower(w), nil
+	return asciiLowerIfUpper(w), nil
 }
 
 func (s *scanner) parseCopyStringLit() (string, error) {
@@ -374,11 +374,12 @@ func (s *scanner) parseCopyStringLit() (string, error) {
 }
 
 func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escapeSet *bool) error {
-	opt := strings.ToUpper(s.word())
-	switch opt {
+	var buf [32]byte
+	opt := appendASCIIUpper(buf[:0], s.word())
+	switch string(opt) {
 	case "FORMAT":
-		val := strings.ToUpper(s.word())
-		switch val {
+		val := appendASCIIUpper(buf[:0], s.word())
+		switch string(val) {
 		case "TEXT":
 			cmd.format = copyFormatText
 		case "CSV":
@@ -386,7 +387,7 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 		case "BINARY":
 			cmd.format = copyFormatBinary
 		default:
-			return newError(sqlstateSyntaxError, fmt.Sprintf("unrecognized COPY format %q", val))
+			return newError(sqlstateSyntaxError, fmt.Sprintf("unrecognized COPY format %q", string(val)))
 		}
 	case "CSV":
 		cmd.format = copyFormatCSV
@@ -475,12 +476,11 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 			return newError(sqlstateSyntaxError, "expected NOT NULL after FORCE in COPY")
 		}
 	case "HEADER":
-		next := strings.ToUpper(s.peekWord())
-		switch next {
-		case "TRUE", "ON", "1":
+		switch matchLower(s.peekWord(), "true", "on", "1", "false", "off", "0") {
+		case "true", "on", "1":
 			_ = s.word()
 			cmd.header = true
-		case "FALSE", "OFF", "0":
+		case "false", "off", "0":
 			_ = s.word()
 			cmd.header = false
 		default:
@@ -492,7 +492,7 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 			return err
 		}
 	default:
-		return newError(sqlstateSyntaxError, fmt.Sprintf("unrecognized COPY option %q", opt))
+		return newError(sqlstateSyntaxError, fmt.Sprintf("unrecognized COPY option %q", string(opt)))
 	}
 	return nil
 }

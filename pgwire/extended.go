@@ -238,7 +238,7 @@ func (s *session) finishExtendedBatch() error {
 
 func (s *session) handleParse() error {
 	m := &s.msg
-	old, _ := s.getStmt(m.name)
+	old, _ := s.statements.get(m.name)
 	if m.name != "" {
 		// The unnamed statement is replaceable by design; a named one is not,
 		// and silently replacing it would strand any portal built from it on a
@@ -247,7 +247,7 @@ func (s *session) handleParse() error {
 			return newError(sqlstateDuplicateStatement,
 				fmt.Sprintf("prepared statement %q already exists", m.name))
 		}
-		if len(s.statements) >= maxStatements {
+		if s.statements.namedLen() >= maxStatements {
 			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 				"this connection already holds %d prepared statements", maxStatements))
 		}
@@ -256,7 +256,7 @@ func (s *session) handleParse() error {
 		return s.answerOrDefer(s.canDeferPipeline(old), pendingDirectParseComplete, s.w.parseComplete)
 	}
 	if m.name == "" && s.unparkFor(m) {
-		return s.answerOrDefer(s.canDeferPipeline(s.unnamedStmt), pendingDirectParseComplete, s.w.parseComplete)
+		return s.answerOrDefer(s.canDeferPipeline(s.statements.unnamed), pendingDirectParseComplete, s.w.parseComplete)
 	}
 	charge := preparedInputCharge(m.name, m.query, len(m.paramOIDs))
 	if s.statementBytes+charge > maxPreparedInputBytes {
@@ -328,7 +328,7 @@ func (s *session) handleParse() error {
 		s.parkStatement(old)
 		_ = s.syncConnMem()
 	}
-	s.setStmt(ownedName, stmt)
+	s.statements.set(ownedName, stmt)
 	stmt.pipelineDeferred = directPipelineEligible(s.sql, stmt)
 	if stmt.pipelineDeferred {
 		stmt.pipelineSpec = analyzeDirectPipelineSpec(stmt.lowered)
@@ -416,7 +416,9 @@ func (p *prepared) derivedCharge() int {
 	if p == nil {
 		return 0
 	}
-	charge := preparedPlanFixedBytes
+	// The named protocol index copies the key when the plan is published.
+	// Charge it here, after the cancellable input copy and before publication.
+	charge := preparedChargeAdd(preparedPlanFixedBytes, len(p.name))
 	if retained, ok := p.backendRetainedBytes(); ok {
 		// A backend-owned statement can replace the generic SQL-derived
 		// estimate only when it accounts its complete reachable representation.
@@ -477,17 +479,17 @@ func (s *session) handleBind() error {
 		return asPGError(err)
 	}
 	m := &s.msg
-	stmt, ok := s.getStmt(m.name)
+	stmt, ok := s.statements.get(m.name)
 	if !ok {
 		return newError(sqlstateInvalidStatementName,
 			fmt.Sprintf("prepared statement %q does not exist", m.name))
 	}
 	if m.portal != "" {
-		if _, exists := s.portals[m.portal]; exists {
+		if _, exists := s.portals.get(m.portal); exists {
 			return newError(sqlstateDuplicateCursor,
 				fmt.Sprintf("portal %q already exists", m.portal))
 		}
-		if len(s.portals) >= maxPortals {
+		if s.portals.namedLen() >= maxPortals {
 			return newError(sqlstateProgramLimitExceeded, fmt.Sprintf(
 				"this connection already holds %d portals", maxPortals))
 		}
@@ -519,8 +521,8 @@ func (s *session) handleBind() error {
 	// new ones. That produced wrong rows rather than an error.
 	var p *portal
 	reused := false
-	if old, ok := s.getPortal(m.portal); ok {
-		s.deletePortal(m.portal)
+	if old, ok := s.portals.get(m.portal); ok {
+		s.portals.delete(m.portal)
 		s.portalBytes -= old.retainedBytes
 		old.resetForBind(m.portal, stmt)
 		p = old
@@ -571,7 +573,7 @@ func (s *session) handleBind() error {
 	if p.name != "" {
 		p.name = strings.Clone(p.name)
 	}
-	s.setPortal(p.name, p)
+	s.portals.set(p.name, p)
 	published = true
 	s.statementBindBytes += bindBytes - stmt.bindBytes
 	stmt.bindBytes = bindBytes
@@ -649,14 +651,14 @@ func (s *session) bindInto(p *portal, m *frontendMessage, stmt *prepared) error 
 
 // charge conservatively accounts everything a bound portal retains.
 //
-// Each wire byte is copied once. Each placeholder additionally occupies one
+// The portal and its index each own the name. Each placeholder occupies one
 // interface slot in args, each wire parameter one in wireArgs and one
 // 64-byte-conservative stable scalar slot, and the per-wire literal charge
 // cache one machine word. These deliberately conservative sizes work on both
 // 32- and 64-bit targets without importing unsafe merely to reproduce one
 // toolchain's current layouts.
 func (p *portal) charge(m *frontendMessage, stmt *prepared) int {
-	nameBytes := max(len(m.portal), len(p.name))
+	nameBytes := 2 * max(len(m.portal), len(p.name))
 	formatBytes := 2 * max(len(m.resultFormats), cap(p.formats))
 	storeBytes := cap(p.argStore)
 	rawBytes := 0
@@ -678,7 +680,7 @@ func (p *portal) charge(m *frontendMessage, stmt *prepared) int {
 }
 
 func (p *portal) capacityCharge() int {
-	return len(p.name) + cap(p.argStore) + cap(p.decodeStore) +
+	return 2*len(p.name) + cap(p.argStore) + cap(p.decodeStore) +
 		16*cap(p.wireArgs) + 64*cap(p.valueSlots) + 16*cap(p.args) +
 		8*cap(p.literalCharges) + 2*cap(p.formats)
 }
@@ -823,7 +825,7 @@ func checkFormats(what string, codes []int16, items int) error {
 func (s *session) handleDescribe() error {
 	m := &s.msg
 	if m.target == targetStatement {
-		stmt, ok := s.getStmt(m.name)
+		stmt, ok := s.statements.get(m.name)
 		if !ok {
 			return newError(sqlstateInvalidStatementName,
 				fmt.Sprintf("prepared statement %q does not exist", m.name))
@@ -844,7 +846,7 @@ func (s *session) handleDescribe() error {
 		s.w.parameterDesc(stmt)
 		return s.describeRows(stmt, nil)
 	}
-	p, ok := s.getPortal(m.portal)
+	p, ok := s.portals.get(m.portal)
 	if !ok {
 		return newError(sqlstateInvalidCursorName,
 			fmt.Sprintf("portal %q does not exist", m.portal))
@@ -874,7 +876,7 @@ func (s *session) handleExecute() error {
 	}
 
 	m := &s.msg
-	p, ok := s.getPortal(m.portal)
+	p, ok := s.portals.get(m.portal)
 	if !ok {
 		return newError(sqlstateInvalidCursorName,
 			fmt.Sprintf("portal %q does not exist", m.portal))
@@ -992,15 +994,15 @@ func (s *session) beforeExtendedExecute(stmt *prepared) error {
 func (s *session) handleClose() error {
 	m := &s.msg
 	if m.target == targetStatement {
-		if stmt, ok := s.getStmt(m.name); ok {
+		if stmt, ok := s.statements.get(m.name); ok {
 			s.closePortalsOf(stmt)
 			stmt.release()
-			s.deleteStmt(m.name)
+			s.statements.delete(m.name)
 			s.statementBytes -= stmt.retainedBytes
 			s.statementBindBytes -= stmt.bindBytes
 		}
-	} else if p, ok := s.getPortal(m.portal); ok {
-		s.deletePortal(m.portal)
+	} else if p, ok := s.portals.get(m.portal); ok {
+		s.portals.delete(m.portal)
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
 	}
@@ -1019,17 +1021,17 @@ func (s *session) handleClose() error {
 // destroys its plan, and a portal that outlived the plan it was bound to would
 // be a dangling pointer with a wire protocol in front of it.
 func (s *session) closePortalsOf(stmt *prepared) {
-	if p := s.unnamedPortal; p != nil && p.stmt == stmt {
-		s.unnamedPortal = nil
+	if p := s.portals.unnamed; p != nil && p.stmt == stmt {
+		s.portals.unnamed = nil
 		s.portalBytes -= p.retainedBytes
 		s.recyclePortal(p)
 	}
-	if len(s.portals) == 0 {
+	if s.portals.namedLen() == 0 {
 		return
 	}
-	for name, p := range s.portals {
+	for name, p := range s.portals.eachNamed {
 		if p.stmt == stmt {
-			delete(s.portals, name)
+			s.portals.deleteNamed(name)
 			s.portalBytes -= p.retainedBytes
 			s.recyclePortal(p)
 		}

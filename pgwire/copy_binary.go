@@ -50,7 +50,7 @@ const (
 )
 
 func resolveCopyBinaryKind(col sqldriver.ColumnInfo) copyBinaryKind {
-	rawSQL := strings.ToUpper(strings.TrimSpace(col.SQLType))
+	rawSQL := strings.TrimSpace(col.SQLType)
 	if rawSQL == "" {
 		switch sqldriver.ColumnSQLType(col) {
 		case sqlast.SQLTypeInt2:
@@ -81,7 +81,8 @@ func resolveCopyBinaryKind(col sqldriver.ColumnInfo) copyBinaryKind {
 			return copyBinJSONB
 		}
 	}
-	switch rawSQL {
+	var buf [32]byte
+	switch string(appendASCIIUpper(buf[:0], rawSQL)) {
 	case "SMALLINT", "INT2", "SMALLSERIAL", "SERIAL2":
 		return copyBinInt2
 	case "INTEGER", "INT", "INT4", "SERIAL", "SERIAL4":

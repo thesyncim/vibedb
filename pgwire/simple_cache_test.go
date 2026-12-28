@@ -103,7 +103,7 @@ func TestTypedResultsToggleNoStatementBytesOrShareConnectionsLeak(t *testing.T) 
 		}
 		for _, sess := range srv.sessions {
 			sum := 0
-			for _, st := range sess.statements {
+			for _, st := range sess.statements.eachNamed {
 				sum += st.retainedBytes
 			}
 			if sess.simpleCache != nil {

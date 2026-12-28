@@ -55,12 +55,14 @@ func TestUnnamedParseReusePreservesOwnershipAndAccounting(t *testing.T) {
 	}
 	oldPortal := &portal{name: "p", stmt: stmt, retainedBytes: 11}
 	s := &session{
-		unnamedStmt:        stmt,
-		portals:            map[string]*portal{"p": oldPortal},
-		statementBytes:     stmt.retainedBytes,
-		statementBindBytes: stmt.bindBytes,
-		portalBytes:        oldPortal.retainedBytes,
+		sessionObjects: sessionObjects{
+			statements:         protocolObjects[prepared]{unnamed: stmt},
+			statementBytes:     stmt.retainedBytes,
+			statementBindBytes: stmt.bindBytes,
+			portalBytes:        oldPortal.retainedBytes,
+		},
 	}
+	s.portals.set("p", oldPortal)
 	m := &frontendMessage{
 		query: stmt.sql, paramOIDs: []int32{oidText},
 	}
@@ -71,13 +73,13 @@ func TestUnnamedParseReusePreservesOwnershipAndAccounting(t *testing.T) {
 	if runtime.closeCalls != 0 || stmt.runtime != runtime {
 		t.Fatal("reuse closed or replaced the backend statement")
 	}
-	if s.unnamedPortal != nil || len(s.portals) != 0 || s.portalBytes != 0 {
+	if s.portals.unnamed != nil || s.portals.namedLen() != 0 || s.portalBytes != 0 {
 		t.Fatal("reuse retained a portal from the replaced statement")
 	}
 	if stmt.bindBytes != 0 || s.statementBindBytes != 0 {
 		t.Fatal("reuse retained the replaced statement's Bind charge")
 	}
-	if s.statementBytes != stmt.retainedBytes || s.unnamedStmt != stmt {
+	if s.statementBytes != stmt.retainedBytes || s.statements.unnamed != stmt {
 		t.Fatal("reuse changed prepared-statement ownership accounting")
 	}
 }
@@ -101,15 +103,18 @@ func TestUnnamedParseReuseRequiresExactOptedInContract(t *testing.T) {
 				runtime: test.runtime, paramOIDs: []int32{oidText}, bindBytes: 7,
 			}
 			s := &session{
-				unnamedStmt:        stmt,
-				unnamedPortal:      &portal{stmt: stmt, retainedBytes: 5},
-				statementBindBytes: 7, portalBytes: 5,
+				sessionObjects: sessionObjects{
+					statements:         protocolObjects[prepared]{unnamed: stmt},
+					portals:            protocolObjects[portal]{unnamed: &portal{stmt: stmt, retainedBytes: 5}},
+					statementBindBytes: 7,
+					portalBytes:        5,
+				},
 			}
 			m := &frontendMessage{query: test.query, paramOIDs: test.oids}
 			if s.reuseUnnamedParse(stmt, m) {
 				t.Fatal("non-reusable Parse contract hit")
 			}
-			if s.unnamedPortal == nil || s.portalBytes != 5 || stmt.bindBytes != 7 || s.statementBindBytes != 7 {
+			if s.portals.unnamed == nil || s.portalBytes != 5 || stmt.bindBytes != 7 || s.statementBindBytes != 7 {
 				t.Fatal("cache miss mutated statement or portal accounting")
 			}
 		})
@@ -123,16 +128,19 @@ func TestUnnamedParseReuseHonorsCancellation(t *testing.T) {
 		bindBytes: 7,
 	}
 	s := &session{
-		unnamedStmt:        stmt,
-		unnamedPortal:      &portal{stmt: stmt, retainedBytes: 5},
-		statementBindBytes: 7, portalBytes: 5,
-		cancelCheck: func() error { return errors.New("canceled") },
+		sessionObjects: sessionObjects{
+			statements:         protocolObjects[prepared]{unnamed: stmt},
+			portals:            protocolObjects[portal]{unnamed: &portal{stmt: stmt, retainedBytes: 5}},
+			statementBindBytes: 7,
+			portalBytes:        5,
+		},
+		sessionCancellation: sessionCancellation{cancelCheck: func() error { return errors.New("canceled") }},
 	}
 	m := &frontendMessage{query: stmt.sql, paramOIDs: []int32{oidText}}
 	if s.reuseUnnamedParse(stmt, m) {
 		t.Fatal("canceled Parse reused the prior statement")
 	}
-	if s.unnamedPortal == nil || stmt.bindBytes != 7 {
+	if s.portals.unnamed == nil || stmt.bindBytes != 7 {
 		t.Fatal("canceled reuse mutated the prior statement")
 	}
 }
@@ -157,7 +165,7 @@ func BenchmarkUnnamedParseFrontend(b *testing.B) {
 			name: "", sql: sql,
 			runtime: &parseReuseStatement{reusable: true}, paramOIDs: []int32{oidText},
 		}
-		s := &session{unnamedStmt: stmt, portals: map[string]*portal{}}
+		s := &session{sessionObjects: sessionObjects{statements: protocolObjects[prepared]{unnamed: stmt}}}
 		m := &frontendMessage{query: stmt.sql, paramOIDs: []int32{oidText}}
 		b.ReportAllocs()
 		for b.Loop() {

@@ -31,7 +31,7 @@ func newBenchSimpleSession(b *testing.B, query string) (*Server, *session) {
 	}
 	b.Cleanup(func() { _ = sqlSess.Close() })
 
-	s := newSession(srv, nil)
+	s := srv.newSession(nil)
 	s.sql = sqlSess
 	s.w = newWriter(io.Discard, 1<<20)
 	s.r = newReader(nil, 4<<10)
@@ -136,7 +136,7 @@ func BenchmarkSessionParamsOps(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			s := newSession(srv, nil)
+			s := srv.newSession(nil)
 			for _, e := range parameters {
 				name, p := e.canonical, e.p
 				initial := s.initialParam(name, p)
