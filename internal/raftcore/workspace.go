@@ -228,8 +228,7 @@ type localRead struct {
 	kind    pb.MessageType
 	entry   pb.Entry
 	entries [1]*pb.Entry
-	request readIndexRequest
-	queue   [1]*readIndexRequest
+	queue   [1]readIndexRequest
 }
 
 func (rn *RawNode) startLocalRead(ctx []byte) bool {

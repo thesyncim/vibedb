@@ -206,7 +206,7 @@ func TestVLI1RouterParityAcrossDistributionsAndSizes(t *testing.T) {
 					// Root (or single leaf) must activate VLI1 on linear distributions.
 					n := router.tree
 					for len(n.children) != 0 {
-						n = n.children[0]
+						n = &n.children[0]
 					}
 					if n.vli1.active != 1 {
 						t.Fatalf("expected VLI1 active on %s n=%d leaf (len=%d)", dist, count, len(n.leaves))
@@ -384,7 +384,7 @@ func (n *residentRouteNode) clearVLI1Recursive() {
 		return
 	}
 	if n.vli1.mode == vli1ModeASCIIDecimal {
-		skip := n.searchSkip
+		skip := len(n.searchPrefix)
 		if len(n.children) != 0 {
 			for i := range n.children {
 				f := n.children[i].first
@@ -406,8 +406,8 @@ func (n *residentRouteNode) clearVLI1Recursive() {
 		}
 	}
 	n.vli1 = vli1Model{}
-	for _, c := range n.children {
-		c.clearVLI1Recursive()
+	for i := range n.children {
+		n.children[i].clearVLI1Recursive()
 	}
 }
 
@@ -466,7 +466,7 @@ func TestVLI1ASCIIDecimalSWARAndEdges(t *testing.T) {
 				if n.vli1.active != 1 || n.vli1.mode != vli1ModeASCIIDecimal {
 					t.Fatalf("branch did not activate ASCII-decimal VLI1: %+v", n.vli1)
 				}
-				n = n.children[0]
+				n = &n.children[0]
 			}
 			if n.vli1.active != 1 || n.vli1.mode != vli1ModeASCIIDecimal || n.vli1.maxErr != 0 || n.vli1.slope != 0 {
 				t.Fatalf("leaf did not activate unit-slope ASCII-decimal VLI1: %+v", n.vli1)
