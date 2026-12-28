@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+
+	"github.com/thesyncim/vibedb/internal/coremesh"
 )
 
 func (c *PageCache) load(ref PageRef, pin, prefetch bool) (PageLease, error) {
@@ -206,7 +208,7 @@ func (c *PageCache) Prefetch(refs []PageRef) (int, error) {
 	if len(refs) != 0 && c.prefetch == nil {
 		// The close barrier shares mu. Every Add completes before Close
 		// can close the queue and wait, even if the first request races it.
-		c.prefetch = make(chan PageRef, c.options.PrefetchQueue)
+		c.initPrefetch()
 		c.workers.Add(c.options.ReadConcurrency)
 		for range c.options.ReadConcurrency {
 			go c.runPrefetch()
@@ -214,25 +216,80 @@ func (c *PageCache) Prefetch(refs []PageRef) (int, error) {
 	}
 	queued := 0
 	for _, ref := range refs {
-		select {
-		case c.prefetch <- ref:
-			queued++
-			c.prefetchQueued++
-		default:
+		if c.prefetch.Len() >= c.options.PrefetchQueue || !c.prefetch.TryPush(ref) {
 			c.prefetchDropped += uint64(len(refs) - queued)
+			if queued > 0 {
+				c.signalPrefetchWake()
+			}
 			return queued, nil
 		}
+		queued++
+		c.prefetchQueued++
+	}
+	if queued > 0 {
+		c.signalPrefetchWake()
 	}
 	return queued, nil
 }
 
-func (c *PageCache) runPrefetch() {
-	defer c.workers.Done()
-	c.runPortablePrefetch()
+func (c *PageCache) initPrefetch() {
+	c.prefetch = coremesh.NewMPSC[PageRef](c.options.PrefetchQueue)
+	c.prefetchWake = make(chan struct{}, 1)
+	c.prefetchStop = make(chan struct{})
 }
 
-func (c *PageCache) runPortablePrefetch() {
-	for ref := range c.prefetch {
+func (c *PageCache) signalPrefetchWake() {
+	if c.prefetchWake == nil {
+		return
+	}
+	select {
+	case c.prefetchWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *PageCache) tryPopPrefetch(multiConsumer bool) (PageRef, bool) {
+	if c.prefetch == nil {
+		return PageRef{}, false
+	}
+	if multiConsumer {
+		c.prefetchPopMu.Lock()
+		ref, ok := c.prefetch.TryPop()
+		c.prefetchPopMu.Unlock()
+		return ref, ok
+	}
+	return c.prefetch.TryPop()
+}
+
+func (c *PageCache) popPrefetch(multiConsumer bool) (PageRef, bool) {
+	for {
+		if ref, ok := c.tryPopPrefetch(multiConsumer); ok {
+			if multiConsumer && !c.prefetch.Empty() {
+				c.signalPrefetchWake()
+			}
+			return ref, true
+		}
+		if c.prefetchClosed.Load() {
+			return c.tryPopPrefetch(multiConsumer)
+		}
+		select {
+		case <-c.prefetchWake:
+		case <-c.prefetchStop:
+		}
+	}
+}
+
+func (c *PageCache) runPrefetch() {
+	defer c.workers.Done()
+	c.runPortablePrefetch(c.options.ReadConcurrency > 1)
+}
+
+func (c *PageCache) runPortablePrefetch(multiConsumer bool) {
+	for {
+		ref, ok := c.popPrefetch(multiConsumer)
+		if !ok {
+			return
+		}
 		_, _ = c.load(ref, false, true)
 	}
 }
@@ -268,13 +325,13 @@ func (c *PageCache) runRingPrefetch(initialized chan<- error) {
 		initialized <- err
 		return
 	}
-	c.prefetch = make(chan PageRef, c.options.PrefetchQueue)
+	c.initPrefetch()
 	c.readBackend.Store(uint32(BackendIOUring))
 	initialized <- nil
 
 	loads := make([]pageCacheRingLoad, c.options.ReadQueueDepth)
 	for {
-		ref, ok := <-c.prefetch
+		ref, ok := c.popPrefetch(false)
 		if !ok {
 			_ = ring.Close()
 			runtime.UnlockOSThread()
@@ -283,23 +340,13 @@ func (c *PageCache) runRingPrefetch(initialized chan<- error) {
 		count, prepareErr := c.prepareRingPrefetch(ring, loads, 0, ref)
 	drain:
 		for prepareErr == nil && count < len(loads) {
-			select {
-			case next, open := <-c.prefetch:
-				if !open {
-					ok = false
-					break drain
-				}
-				count, prepareErr = c.prepareRingPrefetch(ring, loads, count, next)
-			default:
+			next, open := c.tryPopPrefetch(false)
+			if !open {
 				break drain
 			}
+			count, prepareErr = c.prepareRingPrefetch(ring, loads, count, next)
 		}
 		if count == 0 {
-			if !ok {
-				_ = ring.Close()
-				runtime.UnlockOSThread()
-				return
-			}
 			continue
 		}
 		if prepareErr == nil {
@@ -322,15 +369,10 @@ func (c *PageCache) runRingPrefetch(initialized chan<- error) {
 			}
 			c.readBackend.Store(uint32(BackendPortable))
 			runtime.UnlockOSThread()
-			c.runPortablePrefetch()
+			c.runPortablePrefetch(false)
 			return
 		}
 		clear(loads[:count])
-		if !ok {
-			_ = ring.Close()
-			runtime.UnlockOSThread()
-			return
-		}
 	}
 }
 

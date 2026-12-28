@@ -7,6 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/coremesh"
 )
 
 const (
@@ -91,6 +93,16 @@ type CommitterOptions struct {
 	// prewriteGenerationWatermark preserves the caller's requested grouping
 	// pulse before manual checkpoints widen GroupLimit to the complete queue.
 	prewriteGenerationWatermark int
+	// PinCore optionally pins the committer worker's OS thread to the named
+	// CPU core on Linux via runtimeopt.PinCore. A nil pointer leaves thread
+	// affinity unchanged.
+	PinCore *int
+	// WakeByRingFD, when non-nil, is invoked with the worker's io_uring file
+	// descriptor to wake the committer ring without a channel lock. Returning
+	// a non-nil error falls back to the buffered wake channel. When the ring
+	// descriptor is unavailable (non-Linux or portable backend), RingFD
+	// returns -1 and WakeByRingFD is not called.
+	WakeByRingFD func(ringFD int) error
 }
 
 func (o CommitterOptions) normalized(bufferCount int) (CommitterOptions, error) {
@@ -345,8 +357,14 @@ type Committer struct {
 	observer     func(uint64, []byte) error
 	producerSeen []uint64
 
+	ingress     *coremesh.MPSC[*Batch]
+	peeked      *Batch
 	pending     []*Batch
 	pendingMask uint64
+	pendingCap  uint64
+	pinCore     int
+	pinCoreSet  bool
+	ringFD      atomic.Int64
 	// manualMu protects producer-side pending-page supersession against a
 	// concurrent checkpoint cut and worker release. Automatic durability never
 	// takes it.
@@ -479,8 +497,7 @@ func newCommitter(file *os.File, deviceOptions DeviceOptions, options CommitterO
 		freeBatches:     newIndexPool(normalizedCommitter.QueueSlots),
 		batches:         make([]Batch, normalizedCommitter.QueueSlots),
 		producerSeen:    make([]uint64, (arenaDevice.BufferCount+63)/64),
-		pending:         make([]*Batch, normalizedCommitter.QueueSlots),
-		pendingMask:     uint64(normalizedCommitter.QueueSlots - 1),
+		pendingCap:      uint64(normalizedCommitter.QueueSlots),
 		wake:            make(chan struct{}, 1),
 		stop:            make(chan struct{}),
 		done:            make(chan struct{}),
@@ -490,6 +507,17 @@ func newCommitter(file *os.File, deviceOptions DeviceOptions, options CommitterO
 		groupPageLimit:  normalizedDevice.BufferCount,
 	}
 	c.observer = normalizedCommitter.PublicationObserver
+	if normalizedCommitter.ManualCheckpoint {
+		c.pending = make([]*Batch, normalizedCommitter.QueueSlots)
+		c.pendingMask = uint64(normalizedCommitter.QueueSlots - 1)
+	} else {
+		c.ingress = coremesh.NewMPSC[*Batch](normalizedCommitter.QueueSlots)
+	}
+	if normalizedCommitter.PinCore != nil {
+		c.pinCore = *normalizedCommitter.PinCore
+		c.pinCoreSet = true
+	}
+	c.ringFD.Store(-1)
 	groupCapacity := normalizedCommitter.GroupLimit
 	if normalizedCommitter.ManualCheckpoint {
 		// A manual checkpoint is one exact root cut. Buffered alternate-root
@@ -591,6 +619,27 @@ func (c *Committer) settleFrameFence(cache *PageCache) error {
 	return nil
 }
 
+// RingFD returns the committer worker's underlying io_uring file descriptor
+// when backed by Linux io_uring, or -1 otherwise.
+func (c *Committer) RingFD() int {
+	if c == nil {
+		return -1
+	}
+	return int(c.ringFD.Load())
+}
+
+func (c *Committer) wakeWorker() {
+	if fd := c.RingFD(); fd >= 0 && c.options.WakeByRingFD != nil {
+		if err := c.options.WakeByRingFD(fd); err == nil {
+			return
+		}
+	}
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
 // QueueWindow reports the published generations awaiting persistence and the
 // fixed slot count that bounds them. A manual-checkpoint committer refuses a
 // publication once the window is full, so an owner that checkpoints at half
@@ -599,7 +648,7 @@ func (c *Committer) QueueWindow() (queued, slots uint64) {
 	if c == nil {
 		return 0, 0
 	}
-	return c.tail.Load() - c.head.Load(), uint64(len(c.pending))
+	return c.tail.Load() - c.head.Load(), c.pendingCap
 }
 
 // StagingCapacityBytes reports the remaining fixed Device arena. Transaction

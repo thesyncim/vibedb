@@ -3,11 +3,12 @@ package raftstore
 import (
 	"context"
 	"errors"
-	"runtime"
 	"runtime/trace"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 var (
@@ -611,7 +612,10 @@ func (q *NodeSubmissionSequencer) run() {
 					// already-runnable work one scheduler turn before freezing a singleton
 					// wave; never wait on a timer, missing group, or new arrival.
 					yielded = true
-					runtime.Gosched()
+					var backoff cpuwait.Backoff
+					for range 7 {
+						backoff.Spin()
+					}
 					continue
 				}
 				// Under active concurrent write load on a real disk-backed NodeStore,

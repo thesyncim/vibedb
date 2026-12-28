@@ -464,6 +464,68 @@ func (lane *ExecutionLane) PopOutbound() (raftmember.OutboundMessage, bool) {
 	return message, ok
 }
 
+func (lane *ExecutionLane) routeMesh(item laneMeshMessage) (bool, error) {
+	if lane == nil || lane.set == nil || lane.set.mesh == nil {
+		return false, ErrExecutionLane
+	}
+	toLane, err := lane.set.Lane(item.key)
+	if err != nil {
+		return false, err
+	}
+	if lane.set.state.Load() != executionLanesOpen {
+		return false, ErrHostClosed
+	}
+	return lane.set.mesh.Send(lane.index, toLane, item), nil
+}
+
+// RouteWake delivers a lock-free cross-lane wake signal for key through the
+// N×N coremesh.Mesh without acquiring the target lane's lock.
+func (lane *ExecutionLane) RouteWake(key raftmember.GroupKey) (bool, error) {
+	return lane.routeMesh(laneMeshMessage{kind: laneMeshMessageWake, key: key})
+}
+
+// RouteTick delivers a lock-free cross-lane tick request for key through the
+// N×N coremesh.Mesh without acquiring the target lane's lock.
+func (lane *ExecutionLane) RouteTick(key raftmember.GroupKey) (bool, error) {
+	return lane.routeMesh(laneMeshMessage{kind: laneMeshMessageTick, key: key})
+}
+
+// RouteCampaign delivers a lock-free cross-lane campaign request for key
+// through the N×N coremesh.Mesh without acquiring the target lane's lock.
+func (lane *ExecutionLane) RouteCampaign(key raftmember.GroupKey) (bool, error) {
+	return lane.routeMesh(laneMeshMessage{kind: laneMeshMessageCampaign, key: key})
+}
+
+// RouteMessage hands off a detached Raft message (and optional quiescence
+// marker) to key's owning lane through the N×N coremesh.Mesh without acquiring
+// the target lane's lock. Ownership transfers only when sent is true and err
+// is nil.
+func (lane *ExecutionLane) RouteMessage(
+	key raftmember.GroupKey, message *pb.Message, marker raftmember.QuiescenceMarker,
+) (bool, error) {
+	return lane.routeMesh(laneMeshMessage{
+		kind: laneMeshMessageRaft, key: key, msg: message, marker: marker,
+	})
+}
+
+// SetSleeping updates this lane's sleep hint in the cross-lane mesh so
+// cross-lane sends wake AsyncNotify only while this lane is parked. Callers
+// should re-check MeshPending() == 0 after SetSleeping(true).
+func (lane *ExecutionLane) SetSleeping(sleeping bool) {
+	if lane == nil || lane.set == nil || lane.set.mesh == nil {
+		return
+	}
+	lane.set.mesh.SetSleeping(lane.index, sleeping)
+}
+
+// MeshPending returns the count of cross-lane mesh messages awaiting this lane.
+func (lane *ExecutionLane) MeshPending() uint32 {
+	if lane == nil || lane.set == nil || lane.set.mesh == nil {
+		return 0
+	}
+	return lane.set.mesh.Pending(lane.index)
+}
+
 func (lane *ExecutionLane) Close() error {
 	if lane == nil || lane.set == nil {
 		return nil

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/cpuwait"
+	"github.com/thesyncim/vibedb/internal/runtimeopt"
 )
 
 const opportunisticPrewriteLimit = 16
@@ -34,15 +35,22 @@ func (c *Committer) stopAccepting() {
 }
 
 func (c *Committer) run(file *os.File, initialized chan<- committerInit, open deviceOpener) {
-	locked := c.deviceOptions.Backend != BackendPortable
-	if locked {
+	locked := false
+	var unlockThread func()
+	if c.pinCoreSet {
+		unlockThread, _, _ = runtimeopt.PinCore(c.pinCore)
+		locked = true
+		c.deviceOptions.SingleIssuer = true
+	} else if c.deviceOptions.Backend != BackendPortable {
 		runtime.LockOSThread()
+		unlockThread = runtime.UnlockOSThread
+		locked = true
 		c.deviceOptions.SingleIssuer = true
 	}
 	device, err := open(file, c.deviceOptions)
 	if err != nil {
 		if locked {
-			runtime.UnlockOSThread()
+			unlockThread()
 		}
 		c.setFailure(err)
 		c.notifyFailureDrained()
@@ -51,12 +59,16 @@ func (c *Committer) run(file *os.File, initialized chan<- committerInit, open de
 		c.broadcast()
 		return
 	}
-	if locked && device.Backend() != BackendIOUring {
-		runtime.UnlockOSThread()
+	if locked && !c.pinCoreSet && device.Backend() != BackendIOUring {
+		unlockThread()
 		locked = false
 	}
 	if locked {
-		defer runtime.UnlockOSThread()
+		defer unlockThread()
+	}
+	if rd, ok := device.(*ringDevice); ok && rd.ring != nil {
+		c.ringFD.Store(int64(rd.ring.FD()))
+		defer c.ringFD.Store(-1)
 	}
 	c.device = device
 	c.backend = device.Backend()
@@ -493,6 +505,16 @@ func (c *Committer) waitForCheckpointRequest() bool {
 				prewritePulsed = progress
 			}
 		}
+		var backoff cpuwait.Backoff
+		for range 6 {
+			if c.closing.Load() {
+				break
+			}
+			backoff.Spin()
+			if c.head.Load() != c.tail.Load() {
+				break
+			}
+		}
 		c.workerWait.Store(1)
 		head = c.head.Load()
 		if head != c.tail.Load() {
@@ -672,51 +694,94 @@ func (c *Committer) coalesceWorthwhile() bool {
 	return c.head.Load() != c.tail.Load() || c.waiters.Load() == 0
 }
 
+func (c *Committer) tryPopBatch() (*Batch, bool) {
+	if c.options.ManualCheckpoint {
+		c.manualMu.Lock()
+		head := c.head.Load()
+		if head == c.tail.Load() {
+			c.manualMu.Unlock()
+			return nil, false
+		}
+		batch := c.pending[head&c.pendingMask]
+		c.pending[head&c.pendingMask] = nil
+		c.head.Store(head + 1)
+		c.manualMu.Unlock()
+		return batch, true
+	}
+	if c.peeked != nil {
+		batch := c.peeked
+		c.peeked = nil
+		c.head.Add(1)
+		return batch, true
+	}
+	head := c.head.Load()
+	if head == c.tail.Load() {
+		return nil, false
+	}
+	batch, ok := c.ingress.TryPop()
+	if !ok {
+		return nil, false
+	}
+	c.head.Store(head + 1)
+	return batch, true
+}
+
 func (c *Committer) nextBatch(wait bool) (*Batch, bool) {
 	for {
-		if c.options.ManualCheckpoint {
-			c.manualMu.Lock()
-		}
-		head := c.head.Load()
-		if head != c.tail.Load() {
-			batch := c.pending[head&c.pendingMask]
-			c.pending[head&c.pendingMask] = nil
-			c.head.Store(head + 1)
-			if c.options.ManualCheckpoint {
-				c.manualMu.Unlock()
-			}
+		if batch, ok := c.tryPopBatch(); ok {
 			return batch, true
-		}
-		if c.options.ManualCheckpoint {
-			c.manualMu.Unlock()
 		}
 		if !wait {
 			return nil, false
 		}
+		var backoff cpuwait.Backoff
+		for range 6 {
+			if c.closing.Load() {
+				break
+			}
+			backoff.Spin()
+			if batch, ok := c.tryPopBatch(); ok {
+				return batch, true
+			}
+		}
 		c.workerWait.Store(1)
-		if c.head.Load() != c.tail.Load() {
+		if batch, ok := c.tryPopBatch(); ok {
 			c.workerWait.Store(0)
-			continue
+			return batch, true
 		}
 		select {
 		case <-c.wake:
 		case <-c.stop:
 			c.workerWait.Store(0)
-			if c.head.Load() == c.tail.Load() {
-				return nil, false
+			if batch, ok := c.tryPopBatch(); ok {
+				return batch, true
 			}
-			continue
+			return nil, false
 		}
 		c.workerWait.Store(0)
 	}
 }
 
 func (c *Committer) peekBatch() (*Batch, bool) {
-	head := c.head.Load()
-	if head == c.tail.Load() {
+	if c.options.ManualCheckpoint {
+		head := c.head.Load()
+		if head == c.tail.Load() {
+			return nil, false
+		}
+		return c.pending[head&c.pendingMask], true
+	}
+	if c.peeked != nil {
+		return c.peeked, true
+	}
+	if c.head.Load() == c.tail.Load() {
 		return nil, false
 	}
-	return c.pending[head&c.pendingMask], true
+	batch, ok := c.ingress.TryPop()
+	if !ok {
+		return nil, false
+	}
+	c.peeked = batch
+	return batch, true
 }
 
 func (c *Committer) drainFailed() {

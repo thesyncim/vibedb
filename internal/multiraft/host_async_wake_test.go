@@ -127,7 +127,7 @@ func TestHostConcurrentAppendCompletionDrain(t *testing.T) {
 			t.Fatalf("group %d lost final wake", i)
 		}
 	}
-	if host.asyncReady.Load() != nil {
+	if !host.asyncQueue.Empty() || host.asyncOverflow.Load() != nil {
 		t.Fatal("completion list retained after drain")
 	}
 }

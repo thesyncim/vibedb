@@ -7,6 +7,8 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibedb/internal/coremesh"
 )
 
 const defaultPrefetchQueue = 64
@@ -356,7 +358,11 @@ type PageCache struct {
 	closed            bool
 	activeLoads       int
 	prefetchCloseOnce sync.Once
-	prefetch          chan PageRef
+	prefetch          *coremesh.MPSC[PageRef]
+	prefetchWake      chan struct{}
+	prefetchStop      chan struct{}
+	prefetchClosed    atomic.Bool
+	prefetchPopMu     sync.Mutex
 	workers           sync.WaitGroup
 	readBackend       atomic.Uint32
 
@@ -658,6 +664,10 @@ func (c *PageCache) Stats() PageCacheStats {
 	for i := range c.pinSlots {
 		hits += c.pinSlots[i].hits.Load()
 	}
+	var queueDepth uint64
+	if c.prefetch != nil {
+		queueDepth = uint64(c.prefetch.Len())
+	}
 	stats := PageCacheStats{
 		CapacityBytes:    uint64(c.frameCount) * uint64(c.options.PageSize),
 		FrameSize:        uint32(c.options.MaxPageSize),
@@ -673,7 +683,7 @@ func (c *PageCache) Stats() PageCacheStats {
 		PrefetchQueued:   c.prefetchQueued,
 		PrefetchDropped:  c.prefetchDropped,
 		CrossClassTakes:  c.blocks.crossClassTakes,
-		QueueDepth:       uint64(len(c.prefetch)),
+		QueueDepth:       queueDepth,
 		ReadQueueDepth:   uint32(c.options.ReadQueueDepth),
 		ReadBackend:      c.ReadBackend(),
 		AsyncReadBatches: c.asyncReadBatches,
@@ -790,7 +800,12 @@ func (c *PageCache) closeWithPolicy(discard bool) error {
 		return nil
 	}
 	if c.prefetch != nil {
-		c.prefetchCloseOnce.Do(func() { close(c.prefetch) })
+		c.prefetchClosed.Store(true)
+		c.prefetchCloseOnce.Do(func() {
+			if c.prefetchStop != nil {
+				close(c.prefetchStop)
+			}
+		})
 	}
 	c.cond.Broadcast()
 	c.mu.Unlock()

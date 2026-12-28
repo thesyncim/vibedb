@@ -21,12 +21,7 @@ func AppendIndexTermLeaf(
 	storeID [16]byte,
 	terms []IndexTermLeafTerm,
 ) ([]byte, error) {
-	var scratch *IndexTermLeafBuilder
-	select {
-	case scratch = <-indexTermLeafBuilderCache:
-	default:
-		scratch = indexTermLeafBuilderPool.Get()
-	}
+	scratch := indexTermLeafBuilderPool.Get()
 	defer scratch.release()
 	return scratch.appendTermLeaf(dst, storeID, terms, nil)
 }
@@ -359,11 +354,12 @@ type indexTermLeafPayloadUse struct {
 
 const indexTermLeafMaxRetainedPostings = 1024
 
-var (
-	indexTermLeafBuilderPool = memlife.NewPool[IndexTermLeafBuilder](nil, nil)
-	// Small bounded cache keeps hot pointer-free derivedPostings slabs alive
-	// across GC cycles without retaining oversized buffers.
-	indexTermLeafBuilderCache = make(chan *IndexTermLeafBuilder, 4)
+var indexTermLeafBuilderPool = memlife.NewPool[IndexTermLeafBuilder](
+	nil,
+	func(s *IndexTermLeafBuilder) bool {
+		s.reset(indexTermLeafMaxRetainedPostings)
+		return true
+	},
 )
 
 func (s *IndexTermLeafBuilder) derivedTerms(
@@ -463,14 +459,9 @@ func (s *IndexTermLeafBuilder) reset(limit int) {
 	s.useTable = memlife.ReuseCap(s.useTable, 2*limit)
 }
 
-// release applies the same bounds to the channel cache and the pool.
+// release resets borrowed state and capacity bounds before returning s to the pool.
 func (s *IndexTermLeafBuilder) release() {
-	s.reset(indexTermLeafMaxRetainedPostings)
-	select {
-	case indexTermLeafBuilderCache <- s:
-	default:
-		indexTermLeafBuilderPool.Put(s)
-	}
+	indexTermLeafBuilderPool.Put(s)
 }
 
 func (p *indexTermLeafDerivedPosting) payload(terms []IndexTermLeafTerm) []byte {
