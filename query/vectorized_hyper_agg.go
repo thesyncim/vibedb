@@ -2,7 +2,6 @@ package query
 
 import (
 	"math/bits"
-	"sync"
 	"sync/atomic"
 )
 
@@ -111,6 +110,8 @@ func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64, disti
 	slots := t.slots
 	groups := t.groups
 	gMask := t.groupMask
+	_ = ctrls[gMask]
+	_ = slots[int(gMask)*hyperGroupWidth+hyperGroupWidth-1]
 
 	for i, k := range keys {
 		v := vals[i]
@@ -143,6 +144,8 @@ func (t *hyperAggTable) aggregate(keys []int64, vals []int64, seed uint64, disti
 					slots = t.slots
 					groups = t.groups
 					gMask = t.groupMask
+					_ = ctrls[gMask]
+					_ = slots[int(gMask)*hyperGroupWidth+hyperGroupWidth-1]
 					g = h & gMask
 					continue
 				}
@@ -176,6 +179,7 @@ type hyperAggSpan struct {
 type hyperAggWorker struct {
 	tbl    hyperAggTable
 	groups []HyperAggGroup
+	entry  func()
 }
 
 // HyperAggArena owns all reusable, 100% pointer-free (noscan) slabs for
@@ -190,6 +194,16 @@ type HyperAggArena struct {
 	partSpans [hyperMaxPartitions]hyperAggSpan
 	nextPart  atomic.Int32
 	directTbl hyperAggTable
+	phaseSync hyperPhaseSync
+
+	// Transient run inputs shared across the single worker wave (read-only after launch).
+	runKeys    []int64
+	runVals    []int64
+	runParts   int
+	runWorkers int
+	runShift   uint
+	runSeed    uint64
+	runYield   *CooperativeYield
 
 	LastRadixBits int
 	LastWorkers   int
@@ -202,6 +216,12 @@ func (a *HyperAggArena) ensureWorkers(w int) {
 		a.workers = next
 	} else {
 		a.workers = a.workers[:w]
+	}
+	for i := 1; i < w; i++ {
+		if a.workers[i].entry == nil {
+			idx := i
+			a.workers[i].entry = func() { hyperAggWorkerEntry(a, idx) }
+		}
 	}
 }
 
@@ -223,7 +243,9 @@ func (a *HyperAggArena) runAggWorker(w, parts int, seed uint64, yield *Cooperati
 		}
 		wk.tbl.aggregate(a.radix.keys[lo:hi], a.radix.auxI64[lo:hi], seed, estHint)
 		if got := len(wk.tbl.groups); got > 0 {
-			estHint = got + got>>2
+			if hint := got + got>>2; hint > estHint {
+				estHint = hint
+			}
 		}
 		start := len(wk.groups)
 		wk.groups = append(wk.groups, wk.tbl.groups...)
@@ -235,16 +257,15 @@ func (a *HyperAggArena) runAggWorker(w, parts int, seed uint64, yield *Cooperati
 	}
 }
 
-func (a *HyperAggArena) runAggParallel(parts, workers int, seed uint64, yield *CooperativeYield) {
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for w := range workers {
-		go func(w int) {
-			defer wg.Done()
-			a.runAggWorker(w, parts, seed, yield)
-		}(w)
-	}
-	wg.Wait()
+func hyperAggWorkerEntry(a *HyperAggArena, w int) {
+	a.radix.histRange(a.runKeys, w, a.runWorkers, a.runParts, a.runShift, a.runSeed)
+	a.phaseSync.doneCh <- struct{}{}
+	<-a.phaseSync.goCh[w-1]
+	a.radix.scatterAggRange(a.runKeys, a.runVals, w, a.runWorkers, a.runShift, a.runSeed)
+	a.phaseSync.doneCh <- struct{}{}
+	<-a.phaseSync.goCh[w-1]
+	a.runAggWorker(w, a.runParts, a.runSeed, a.runYield)
+	a.phaseSync.doneCh <- struct{}{}
 }
 
 // HyperExecAgg executes high-cardinality GROUP BY (COUNT, SUM, MIN, MAX) on
@@ -294,27 +315,94 @@ func (arena *HyperAggArena) runPartitioned(keys, vals []int64, radixBits, worker
 	// Every occurrence of a key lands in the exact same partition p, so each
 	// worker produces FINAL exact groups with zero global merge hash table.
 	parts := 1 << radixBits
+	shift := uint(64 - radixBits)
 	if workers > parts {
 		workers = parts
 	}
+	if workers > len(keys) {
+		workers = len(keys)
+	}
+	if workers < 1 {
+		workers = 1
+	}
 	arena.LastRadixBits = radixBits
 	arena.LastWorkers = workers
+	arena.radix.prepareAgg(len(keys), workers)
 
-	arena.radix.partitionAgg(keys, vals, radixBits, workers, seed, yield)
-	if yield != nil {
-		yield.Check()
+	if workers == 1 {
+		arena.radix.histRange(keys, 0, 1, parts, shift, seed)
+		if yield != nil {
+			yield.Check()
+		}
+		arena.radix.prefixSum(1, parts)
+		arena.radix.scatterAggRange(keys, vals, 0, 1, shift, seed)
+		if yield != nil {
+			yield.Check()
+		}
+		// Single-worker path writes finalized groups straight into arena.Groups.
+		estHint := 0
+		out := arena.Groups[:0]
+		tbl := &arena.directTbl
+		for p := range parts {
+			lo, hi := arena.radix.offsets[p], arena.radix.offsets[p+1]
+			if lo == hi {
+				continue
+			}
+			if yield != nil {
+				yield.Check()
+			}
+			tbl.aggregate(arena.radix.keys[lo:hi], arena.radix.auxI64[lo:hi], seed, estHint)
+			if got := len(tbl.groups); got > 0 {
+				if hint := got + got>>2; hint > estHint {
+					estHint = hint
+				}
+				out = append(out, tbl.groups...)
+			}
+		}
+		arena.Groups = out
+		return
 	}
+
+	sub := workers - 1
 	arena.ensureWorkers(workers)
 	for w := range workers {
 		arena.workers[w].groups = arena.workers[w].groups[:0]
 	}
+	arena.phaseSync.ensure(sub)
+	arena.runKeys = keys
+	arena.runVals = vals
+	arena.runParts = parts
+	arena.runWorkers = workers
+	arena.runShift = shift
+	arena.runSeed = seed
+	arena.runYield = yield
 
-	arena.nextPart.Store(0)
-	if workers == 1 {
-		arena.runAggWorker(0, parts, seed, yield)
-	} else {
-		arena.runAggParallel(parts, workers, seed, yield)
+	for w := 1; w < workers; w++ {
+		go arena.workers[w].entry()
 	}
+	arena.radix.histRange(keys, 0, workers, parts, shift, seed)
+	arena.phaseSync.await(sub)
+
+	if yield != nil {
+		yield.Check()
+	}
+	arena.radix.prefixSum(workers, parts)
+	arena.phaseSync.release(sub)
+
+	arena.radix.scatterAggRange(keys, vals, 0, workers, shift, seed)
+	arena.phaseSync.await(sub)
+
+	if yield != nil {
+		yield.Check()
+	}
+	arena.nextPart.Store(0)
+	arena.phaseSync.release(sub)
+
+	arena.runAggWorker(0, parts, seed, yield)
+	arena.phaseSync.await(sub)
+	arena.runKeys = nil
+	arena.runVals = nil
+	arena.runYield = nil
 	if yield != nil {
 		yield.Check()
 	}

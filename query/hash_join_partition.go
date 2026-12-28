@@ -23,7 +23,13 @@ func (h *hashJoin) createFile() error {
 	}
 	h.file, h.log, h.chain = f, spill.NewLog(f), spill.NewArray(f, hashJoinChainRecord)
 	h.routes = make([]hashJoinRoute, hashJoinFanout)
+	if cap(h.pending) < hashJoinFanout {
+		h.pending = make([]hashJoinPair, 0, hashJoinFanout)
+	}
+	routeSlab := make([]byte, hashJoinFanout*h.block)
 	for i := range h.routes {
+		off := i * h.block
+		h.routes[i].buf = routeSlab[off : off : off+h.block]
 		h.routes[i].heads = [2]uint64{hashJoinNoBlock, hashJoinNoBlock}
 	}
 	return nil
@@ -32,6 +38,13 @@ func (h *hashJoin) createFile() error {
 func (h *hashJoin) compileKeys() error {
 	for i := range h.seeds {
 		h.seeds[i] = maphash.MakeSeed()
+	}
+	nKeys := len(h.plan.tree.From[1].On.Keys)
+	if cap(h.keys[0]) < nKeys {
+		h.keys[0] = make([]vibejson.CompiledPointer, 0, nKeys)
+		h.keys[1] = make([]vibejson.CompiledPointer, 0, nKeys)
+		h.kinds[0] = make([]uint8, 0, nKeys)
+		h.kinds[1] = make([]uint8, 0, nKeys)
 	}
 	for _, key := range h.plan.tree.From[1].On.Keys {
 		for _, path := range [2]*sqlast.PathExpr{key.Left, key.Right} {
@@ -295,12 +308,11 @@ func (h *hashJoin) write(r *hashJoinRoute) error {
 	if err != nil {
 		return err
 	}
-	var rec [hashJoinChainRecord]byte
-	binary.LittleEndian.PutUint32(rec[0:], ref.Region)
-	binary.LittleEndian.PutUint32(rec[4:], ref.Len)
-	binary.LittleEndian.PutUint64(rec[8:], ref.Off)
-	binary.LittleEndian.PutUint64(rec[16:], r.heads[h.reading])
-	if r.heads[h.reading], err = h.chain.Append(rec[:]); err != nil {
+	binary.LittleEndian.PutUint32(h.rec[0:], ref.Region)
+	binary.LittleEndian.PutUint32(h.rec[4:], ref.Len)
+	binary.LittleEndian.PutUint64(h.rec[8:], ref.Off)
+	binary.LittleEndian.PutUint64(h.rec[16:], r.heads[h.reading])
+	if r.heads[h.reading], err = h.chain.Append(h.rec[:]); err != nil {
 		return err
 	}
 	if cap(r.buf) > 2*h.block {
