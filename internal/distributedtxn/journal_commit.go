@@ -5,9 +5,9 @@ import (
 	"errors"
 	"io"
 	"os"
-	"runtime"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -315,12 +315,13 @@ func (j *Journal) waitGroupCommitBurst(targetFollowers int) {
 		return
 	}
 	deadline := time.Now().Add(journalGroupCommitBurstWait)
+	var backoff cpuwait.Backoff
 	for spin := 0; ; spin++ {
 		if j.closingFlag.Load() || int(j.pendingLen.Load()) >= targetFollowers || !time.Now().Before(deadline) {
 			return
 		}
 		if spin < 32 {
-			runtime.Gosched()
+			backoff.Spin()
 		} else {
 			time.Sleep(20 * time.Microsecond)
 		}

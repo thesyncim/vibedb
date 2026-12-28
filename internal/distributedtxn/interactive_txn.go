@@ -3,11 +3,11 @@ package distributedtxn
 import (
 	"context"
 	"errors"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -268,6 +268,7 @@ func (t *InteractiveTxn) exitInFlight(token uint32) {
 }
 
 func (t *InteractiveTxn) tryLockForSettle() bool {
+	var backoff cpuwait.Backoff
 	for range 8 {
 		if txnLifecycleState(t.state.Load()) != txnActive {
 			return false
@@ -275,7 +276,7 @@ func (t *InteractiveTxn) tryLockForSettle() bool {
 		if t.mu.TryLock() {
 			return true
 		}
-		runtime.Gosched()
+		backoff.Spin()
 	}
 	return false
 }

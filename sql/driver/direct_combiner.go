@@ -3,12 +3,12 @@ package driver
 import (
 	"bytes"
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/pgfts"
@@ -260,6 +260,7 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int, ewmaNanos int64, f
 		deadline := now.Add(maxWait)
 		lastGrow := now
 		lastLen := queueLen.Load()
+		var backoff cpuwait.Backoff
 		for spin := 0; ; spin++ {
 			cur := queueLen.Load()
 			if int(cur) >= target {
@@ -269,7 +270,7 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int, ewmaNanos int64, f
 				lastLen = cur
 				lastGrow = time.Now()
 			} else if spin < 32 && spin&7 != 7 {
-				runtime.Gosched()
+				backoff.Spin()
 				continue
 			} else {
 				now = time.Now()
@@ -278,7 +279,7 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int, ewmaNanos int64, f
 				}
 			}
 			if spin < 32 {
-				runtime.Gosched()
+				backoff.Spin()
 				continue
 			}
 			remaining := deadline.Sub(time.Now())
@@ -286,7 +287,7 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int, ewmaNanos int64, f
 				return
 			}
 			if remaining <= 20*time.Microsecond {
-				runtime.Gosched()
+				backoff.Spin()
 			} else {
 				time.Sleep(20 * time.Microsecond)
 			}
@@ -301,6 +302,7 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int, ewmaNanos int64, f
 	lastGrow := now
 	lastLen := queueLen.Load()
 	const pollBatch = 16
+	var backoff cpuwait.Backoff
 	for {
 		grew := false
 		for range pollBatch {
@@ -314,7 +316,7 @@ func awaitDirectWriteWave(queueLen *atomic.Int32, target int, ewmaNanos int64, f
 				break
 			}
 			if !multiCore {
-				runtime.Gosched()
+				backoff.Spin()
 				break
 			}
 		}

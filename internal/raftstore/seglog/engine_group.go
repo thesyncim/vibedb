@@ -3,11 +3,12 @@ package seglog
 import (
 	"encoding/binary"
 	"errors"
-	"runtime"
 	"slices"
 	"sync/atomic"
 
 	pb "go.etcd.io/raft/v3/raftpb"
+
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 type engineGroup struct {
@@ -49,13 +50,14 @@ type engineGroupMetaWords struct {
 }
 
 func (m *engineGroupMetaWords) loadSummary() (GroupSummary, bool) {
+	var backoff cpuwait.Backoff
 	for {
 		s1 := m.seq.Load()
 		if s1 == 0 {
 			return GroupSummary{}, false
 		}
 		if s1&1 != 0 {
-			runtime.Gosched()
+			backoff.Spin()
 			continue
 		}
 		var digest [16]byte
@@ -74,13 +76,14 @@ func (m *engineGroupMetaWords) loadSummary() (GroupSummary, bool) {
 }
 
 func (m *engineGroupMetaWords) loadMetadata() (GroupMetadata, bool) {
+	var backoff cpuwait.Backoff
 	for {
 		s1 := m.seq.Load()
 		if s1 == 0 {
 			return GroupMetadata{}, false
 		}
 		if s1&1 != 0 {
-			runtime.Gosched()
+			backoff.Spin()
 			continue
 		}
 		var cpID [16]byte

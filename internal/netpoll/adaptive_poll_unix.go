@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"net"
-	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 const (
@@ -193,6 +193,7 @@ func (c *adaptivePollConn) spinRead(p []byte, startNS, lastWriteNS int64) (int, 
 	spinUntil := startNS + budget
 	c.readBuf = p
 	now := startNS
+	var backoff cpuwait.Backoff
 	for iters := 0; ; iters++ {
 		if c.closed.Load() {
 			c.readBuf = nil
@@ -239,7 +240,7 @@ func (c *adaptivePollConn) spinRead(p []byte, startNS, lastWriteNS int64) (int, 
 			return 0, nil, false
 		}
 		if iters >= adaptivePollTightIters {
-			runtime.Gosched()
+			backoff.Spin()
 		}
 	}
 }

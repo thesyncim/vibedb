@@ -4,12 +4,13 @@ package wasmext
 
 import (
 	"context"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/cpu"
+
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 // PoolConfig configures an InstancePool.
@@ -320,6 +321,7 @@ func (p *InstancePool) Release(inst *Instance) {
 		return
 	}
 
+	var backoff cpuwait.Backoff
 	p.mu.Lock()
 	for {
 		if p.closed.Load() {
@@ -338,7 +340,7 @@ func (p *InstancePool) Release(inst *Instance) {
 			return
 		}
 		p.mu.Unlock()
-		runtime.Gosched()
+		backoff.Spin()
 		p.mu.Lock()
 	}
 }

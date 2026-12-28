@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"slices"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 const opportunisticPrewriteLimit = 16
@@ -25,8 +27,9 @@ func (c *Committer) resetCommitWrites(count int) {
 
 func (c *Committer) stopAccepting() {
 	c.closing.Store(true)
+	var backoff cpuwait.Backoff
 	for c.publishers.Load() != 0 {
-		runtime.Gosched()
+		backoff.Spin()
 	}
 }
 
