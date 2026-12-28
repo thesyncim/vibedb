@@ -3,6 +3,7 @@
 package pginput
 
 import (
+	"encoding/binary"
 	"simd/archsimd"
 	"unsafe"
 
@@ -176,4 +177,76 @@ func findJSONBOutsideSpecialNEON(s string) int {
 		return i + tail
 	}
 	return -1
+}
+
+func foldHex(out []byte, s string) bool {
+	zero, ten := archsimd.BroadcastUint8x16('0'), archsimd.BroadcastUint8x16(10)
+	a, six := archsimd.BroadcastUint8x16('a'), archsimd.BroadcastUint8x16(6)
+	bit := archsimd.BroadcastUint8x16(0x20)
+	i := 0
+	// Combine four validity masks before crossing back to scalar code.
+	for len(s)-i >= 64 {
+		block := out[i : i+64 : i+64]
+		v0 := archsimd.LoadUint8x16Array(strPtr16(s, i+0))
+		f0 := v0.Or(bit)
+		m0 := v0.Sub(zero).Less(ten).Or(f0.Sub(a).Less(six))
+		v1 := archsimd.LoadUint8x16Array(strPtr16(s, i+16))
+		f1 := v1.Or(bit)
+		m1 := v1.Sub(zero).Less(ten).Or(f1.Sub(a).Less(six))
+		v2 := archsimd.LoadUint8x16Array(strPtr16(s, i+32))
+		f2 := v2.Or(bit)
+		m2 := v2.Sub(zero).Less(ten).Or(f2.Sub(a).Less(six))
+		v3 := archsimd.LoadUint8x16Array(strPtr16(s, i+48))
+		f3 := v3.Or(bit)
+		m3 := v3.Sub(zero).Less(ten).Or(f3.Sub(a).Less(six))
+		if m0.And(m1).And(m2.And(m3)).ToInt8x16().ToBits().ReduceMin() != 255 {
+			return false
+		}
+		f0.Store(block)
+		f1.Store(block[16:])
+		f2.Store(block[32:])
+		f3.Store(block[48:])
+		i += 64
+	}
+	for len(s)-i >= 16 {
+		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
+		folded := v.Or(bit)
+		if v.Sub(zero).Less(ten).Or(folded.Sub(a).Less(six)).ToInt8x16().ToBits().ReduceMin() != 255 {
+			return false
+		}
+		folded.Store(out[i:])
+		i += 16
+	}
+	return foldHexScalar(out[i:], s[i:])
+}
+
+// Only the prefix before a backslash is committed. The escape decoder
+// overwrites speculative digits in the remaining output space.
+func expandHex(out []byte, s string) (int, int) {
+	table := archsimd.LoadUint8x16Array(strPtr16(lowerHex, 0))
+	mask := archsimd.BroadcastUint8x16(15)
+	slash := archsimd.BroadcastUint8x16('\\')
+	i, j := 0, 0
+	for len(s)-i >= 16 && len(out)-j >= 32 {
+		v := archsimd.LoadUint8x16Array(strPtr16(s, i))
+		hi := table.LookupOrZero(v.ShiftAllRight(4))
+		lo := table.LookupOrZero(v.And(mask))
+		hi.InterleaveLo(lo).Store(out[j:])
+		hi.InterleaveHi(lo).Store(out[j+16:])
+		if p := textscan.MaskFirstByte(v.Equal(slash)); p >= 0 {
+			i += p
+			j += 2 * p
+			v, n := byteaEscape(s[i:])
+			if n == 0 {
+				break
+			}
+			binary.LittleEndian.PutUint16(out[j:], hexPairU16[v])
+			i += n
+			j += 2
+			continue
+		}
+		j += 32
+		i += 16
+	}
+	return i, j
 }
