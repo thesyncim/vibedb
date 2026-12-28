@@ -1,0 +1,177 @@
+# Set operations: UNION, UNION ALL, INTERSECT, INTERSECT ALL, EXCEPT, EXCEPT ALL,
+# bag multiplicity, NULL handling, empty inputs, multi-column sets, precedence,
+# and trailing ORDER BY / LIMIT.
+
+statement ok
+CREATE TABLE so_a (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+
+statement ok
+CREATE TABLE so_b (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+
+statement ok
+CREATE TABLE so_c (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+
+statement ok
+CREATE TABLE so_empty (id INTEGER PRIMARY KEY, k INTEGER, s TEXT)
+
+statement ok
+INSERT INTO so_a (id, k, s) VALUES
+    (1, 1, 'a'),
+    (2, 2, 'b'),
+    (3, 2, 'b'),
+    (4, 2, 'b'),
+    (5, 3, 'c'),
+    (6, NULL, 'n'),
+    (7, NULL, NULL)
+
+statement ok
+INSERT INTO so_b (id, k, s) VALUES
+    (1, 2, 'b'),
+    (2, 2, 'b'),
+    (3, 3, 'c'),
+    (4, 3, 'c'),
+    (5, 4, 'd'),
+    (6, NULL, 'n'),
+    (7, NULL, NULL)
+
+statement ok
+INSERT INTO so_c (id, k, s) VALUES
+    (1, 2, 'b'),
+    (2, 4, 'd'),
+    (3, 5, 'e')
+
+# 1. Multi-column UNION / UNION ALL
+query IT rowsort
+SELECT k, s FROM so_a UNION SELECT k, s FROM so_b
+----
+1	a
+2	b
+3	c
+4	d
+NULL	NULL
+NULL	n
+
+query I
+SELECT COUNT(*) FROM (SELECT k, s FROM so_a UNION ALL SELECT k, s FROM so_b) u
+----
+14
+
+# 2. Multi-column INTERSECT / INTERSECT ALL
+query IT rowsort
+SELECT k, s FROM so_a INTERSECT SELECT k, s FROM so_b
+----
+2	b
+3	c
+NULL	NULL
+NULL	n
+
+# (2,'b'): min(3,2)=2; (3,'c'): min(1,2)=1; (NULL,'n'): 1; (NULL,NULL): 1 -> total 5
+query IT rowsort
+SELECT k, s FROM so_a INTERSECT ALL SELECT k, s FROM so_b
+----
+2	b
+2	b
+3	c
+NULL	NULL
+NULL	n
+
+# 3. Multi-column EXCEPT / EXCEPT ALL
+query IT rowsort
+SELECT k, s FROM so_a EXCEPT SELECT k, s FROM so_b
+----
+1	a
+
+# (2,'b'): 3-2=1; (1,'a'): 1-0=1 -> total 2
+query IT rowsort
+SELECT k, s FROM so_a EXCEPT ALL SELECT k, s FROM so_b
+----
+1	a
+2	b
+
+# Reverse EXCEPT: (4,'d') only in B
+query IT rowsort
+SELECT k, s FROM so_b EXCEPT SELECT k, s FROM so_a
+----
+4	d
+
+# Reverse EXCEPT ALL: (4,'d'): 1; (3,'c'): 2-1=1 -> total 2
+query IT rowsort
+SELECT k, s FROM so_b EXCEPT ALL SELECT k, s FROM so_a
+----
+3	c
+4	d
+
+# 4. Empty-side identities
+query I rowsort
+SELECT k FROM so_a UNION SELECT k FROM so_empty
+----
+1
+2
+3
+NULL
+
+query I
+SELECT k FROM so_a INTERSECT SELECT k FROM so_empty
+----
+
+query I rowsort
+SELECT k FROM so_a EXCEPT SELECT k FROM so_empty
+----
+1
+2
+3
+NULL
+
+query I
+SELECT k FROM so_empty EXCEPT SELECT k FROM so_a
+----
+
+# 5. Precedence: INTERSECT binds tighter than UNION and EXCEPT!
+# A UNION (B INTERSECT C): A={1,2,3,NULL}, B∩C={2,4} => {1,2,3,4,NULL}
+query I rowsort
+SELECT k FROM so_a UNION SELECT k FROM so_b INTERSECT SELECT k FROM so_c
+----
+1
+2
+3
+4
+NULL
+
+# (A UNION B) INTERSECT C: A∪B={1,2,3,4,NULL}, ∩ C={2,4,5} => {2,4}
+query I rowsort
+(SELECT k FROM so_a UNION SELECT k FROM so_b) INTERSECT SELECT k FROM so_c
+----
+2
+4
+
+# A EXCEPT (B INTERSECT C): A={1,2,3,NULL} \ {2,4} => {1,3,NULL}
+query I rowsort
+SELECT k FROM so_a EXCEPT SELECT k FROM so_b INTERSECT SELECT k FROM so_c
+----
+1
+3
+NULL
+
+# 6. Chained left-associative EXCEPT: (A EXCEPT B) EXCEPT C
+# A\B = {1}, {1}\C = {1}
+query I rowsort
+SELECT k FROM so_a EXCEPT SELECT k FROM so_b EXCEPT SELECT k FROM so_c
+----
+1
+
+# 7. Set op with trailing ORDER BY and LIMIT
+query I
+SELECT k FROM so_a
+UNION
+SELECT k FROM so_c
+ORDER BY k ASC NULLS LAST
+LIMIT 4
+----
+1
+2
+3
+4
+
+# 8. Column count mismatch must error
+statement error
+SELECT k, s FROM so_a UNION SELECT k FROM so_b

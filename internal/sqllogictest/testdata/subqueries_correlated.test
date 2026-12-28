@@ -1,0 +1,195 @@
+# Correlated and uncorrelated subqueries: IN, NOT IN (with NULL trap),
+# EXISTS, NOT EXISTS, scalar subqueries, derived tables, nesting.
+
+statement ok
+CREATE TABLE sq_orders (
+    id INTEGER PRIMARY KEY,
+    cust_id INTEGER,
+    amount INTEGER
+)
+
+statement ok
+CREATE TABLE sq_cust (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    region TEXT
+)
+
+statement ok
+CREATE TABLE sq_blacklist (
+    id INTEGER PRIMARY KEY,
+    cust_id INTEGER
+)
+
+statement ok
+INSERT INTO sq_cust (id, name, region) VALUES
+    (1, 'alice', 'east'),
+    (2, 'bob', 'west'),
+    (3, 'carol', 'east'),
+    (4, 'dave', 'south')
+
+statement ok
+INSERT INTO sq_orders (id, cust_id, amount) VALUES
+    (10, 1, 100),
+    (11, 1, 250),
+    (12, 2, 50),
+    (13, 3, NULL),
+    (14, NULL, 999)
+
+statement ok
+INSERT INTO sq_blacklist (id, cust_id) VALUES
+    (1, 2),
+    (2, NULL)
+
+# 1. Uncorrelated IN subquery (excludes NULLs)
+query I rowsort
+SELECT id FROM sq_cust WHERE id IN (SELECT cust_id FROM sq_orders)
+----
+1
+2
+3
+
+# 2. Classic NOT IN NULL trap: if subquery returns ANY NULL, NOT IN yields ZERO rows!
+query I
+SELECT id FROM sq_cust WHERE id NOT IN (SELECT cust_id FROM sq_blacklist)
+----
+
+# 3. NOT IN without NULLs returns non-matching rows normally
+query I rowsort
+SELECT id FROM sq_cust WHERE id NOT IN (SELECT cust_id FROM sq_blacklist WHERE cust_id IS NOT NULL)
+----
+1
+3
+4
+
+# 4. EXISTS and NOT EXISTS (correlated) — immune to the NULL trap!
+query I rowsort
+SELECT id FROM sq_cust c WHERE EXISTS (SELECT 1 FROM sq_orders o WHERE o.cust_id = c.id)
+----
+1
+2
+3
+
+query I rowsort
+SELECT id FROM sq_cust c WHERE NOT EXISTS (SELECT 1 FROM sq_blacklist b WHERE b.cust_id = c.id)
+----
+1
+3
+4
+
+# 5. Uncorrelated EXISTS on empty vs non-empty subquery
+query I
+SELECT COUNT(*) FROM sq_cust WHERE EXISTS (SELECT 1 FROM sq_orders WHERE amount > 10000)
+----
+0
+
+query I
+SELECT COUNT(*) FROM sq_cust WHERE NOT EXISTS (SELECT 1 FROM sq_orders WHERE amount > 10000)
+----
+4
+
+# 6. Correlated scalar subquery in SELECT (including zero-match -> NULL)
+query ITI
+SELECT
+    c.id,
+    c.name,
+    (SELECT SUM(o.amount) FROM sq_orders o WHERE o.cust_id = c.id)
+FROM sq_cust c
+ORDER BY c.id
+----
+1	alice	350
+2	bob	50
+3	carol	NULL
+4	dave	NULL
+
+query II
+SELECT
+    c.id,
+    (SELECT COUNT(*) FROM sq_orders o WHERE o.cust_id = c.id)
+FROM sq_cust c
+ORDER BY c.id
+----
+1	2
+2	1
+3	1
+4	0
+
+# 7. Correlated scalar subquery in WHERE (orders strictly above customer average)
+# Known VibeDB planner gap: "a correlated aggregate projection changes empty-input
+# cardinality and needs an APPLY plan".
+skipif vibedb
+query II rowsort
+SELECT o.id, o.amount
+FROM sq_orders o
+WHERE o.amount > (SELECT AVG(o2.amount) FROM sq_orders o2 WHERE o2.cust_id = o.cust_id)
+----
+11	250
+
+# 8. Uncorrelated scalar subquery in WHERE and SELECT
+query II
+SELECT id, amount - (SELECT MIN(amount) FROM sq_orders)
+FROM sq_orders
+WHERE amount IS NOT NULL
+ORDER BY id
+----
+10	50
+11	200
+12	0
+14	949
+
+# 9. Empty-result scalar subquery yields NULL
+query I
+SELECT (SELECT MAX(amount) FROM sq_orders WHERE amount > 99999)
+----
+NULL
+
+query I
+SELECT COALESCE((SELECT amount FROM sq_orders WHERE id = 9999), -1)
+----
+-1
+
+# 10. Derived table (subquery in FROM) with aggregation and outer filter
+query TI rowsort
+SELECT sub.region, sub.cnt
+FROM (
+    SELECT c.region AS region, COUNT(o.id) AS cnt
+    FROM sq_cust c
+    LEFT JOIN sq_orders o ON c.id = o.cust_id
+    GROUP BY c.region
+) sub
+WHERE sub.cnt >= 1
+----
+east	3
+west	1
+
+# 11. Nested IN / EXISTS inside IN
+query T rowsort
+SELECT name
+FROM sq_cust
+WHERE id IN (
+    SELECT cust_id
+    FROM sq_orders
+    WHERE amount >= 100
+      AND cust_id IN (SELECT id FROM sq_cust WHERE region = 'east')
+)
+----
+alice
+
+# 12. Scalar subquery in CASE
+# Known VibeDB gap: "a SELECT subquery cannot stand alone as a condition; use EXISTS (SELECT ...)".
+skipif vibedb
+query IT
+SELECT
+    c.id,
+    CASE
+        WHEN (SELECT COUNT(*) FROM sq_orders o WHERE o.cust_id = c.id) >= 2 THEN 'multi'
+        WHEN (SELECT COUNT(*) FROM sq_orders o WHERE o.cust_id = c.id) = 1 THEN 'single'
+        ELSE 'none'
+    END
+FROM sq_cust c
+ORDER BY c.id
+----
+1	multi
+2	single
+3	single
+4	none

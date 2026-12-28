@@ -1,0 +1,287 @@
+# Index-vs-seq-scan equivalence checks using SQLLogicTest cross-query labels.
+# Every query runs BEFORE CREATE INDEX (seq scan) and records an exact result
+# and hash label, then runs AGAIN AFTER creating single-column, composite,
+# unique, and partial indexes + ANALYZE, verifying identical results.
+
+statement ok
+CREATE TABLE idx_t (
+    id INTEGER PRIMARY KEY,
+    k1 INTEGER,
+    k2 TEXT,
+    val INTEGER,
+    flag BOOLEAN
+)
+
+statement ok
+CREATE TABLE idx_lookup (
+    k1 INTEGER PRIMARY KEY,
+    tag TEXT
+)
+
+statement ok
+INSERT INTO idx_lookup (k1, tag) VALUES
+    (1, 'one'), (2, 'two'), (3, 'three'), (5, 'five')
+
+statement ok
+INSERT INTO idx_t (id, k1, k2, val, flag) VALUES
+    (1,  1,    'alpha',   100, true),
+    (2,  1,    'beta',    200, false),
+    (3,  2,    'alpha',   150, true),
+    (4,  2,    'gamma',   NULL, false),
+    (5,  3,    'beta',    300, true),
+    (6,  3,    'alphabet', 50, NULL),
+    (7,  4,    'delta',   250, true),
+    (8,  NULL, 'alpha',   400, false),
+    (9,  NULL, NULL,      NULL, NULL),
+    (10, 2,    'beta',    175, true),
+    (11, 1,    NULL,      125, false),
+    (12, 5,    'epsilon', 350, true)
+
+# --- Phase 1: Sequential scan ground truth ---
+
+query I rowsort idx_eq_point
+SELECT id FROM idx_t WHERE k1 = 2
+----
+3
+4
+10
+
+query I rowsort idx_eq_comp
+SELECT id FROM idx_t WHERE k1 = 2 AND k2 = 'beta'
+----
+10
+
+query I rowsort idx_eq_range
+SELECT id FROM idx_t WHERE val >= 150 AND val <= 300
+----
+2
+3
+5
+7
+10
+
+query I rowsort idx_eq_between
+SELECT id FROM idx_t WHERE k1 BETWEEN 2 AND 4
+----
+3
+4
+5
+6
+7
+10
+
+query I rowsort idx_eq_in
+SELECT id FROM idx_t WHERE k1 IN (1, 5)
+----
+1
+2
+11
+12
+
+query I rowsort idx_eq_isnull
+SELECT id FROM idx_t WHERE k1 IS NULL
+----
+8
+9
+
+query I rowsort idx_eq_isnotnull
+SELECT id FROM idx_t WHERE k2 IS NOT NULL AND flag = true
+----
+1
+3
+5
+7
+10
+12
+
+query I rowsort idx_eq_or
+SELECT id FROM idx_t WHERE k1 = 5 OR k2 = 'delta'
+----
+7
+12
+
+query I rowsort idx_eq_like
+SELECT id FROM idx_t WHERE k2 LIKE 'alpha%'
+----
+1
+3
+6
+8
+
+query I nosort idx_eq_order_asc
+SELECT id FROM idx_t ORDER BY val ASC NULLS LAST, id ASC
+----
+6
+1
+11
+3
+10
+2
+7
+5
+12
+8
+4
+9
+
+query I nosort idx_eq_order_desc
+SELECT id FROM idx_t ORDER BY val DESC NULLS FIRST, id ASC
+----
+4
+9
+8
+12
+5
+7
+2
+10
+3
+11
+1
+6
+
+query I rowsort idx_eq_partial
+SELECT id FROM idx_t WHERE flag = true AND val >= 200
+----
+5
+7
+12
+
+query IT rowsort idx_eq_join
+SELECT t.id, l.tag FROM idx_t t INNER JOIN idx_lookup l ON t.k1 = l.k1
+----
+1	one
+2	one
+3	two
+4	two
+5	three
+6	three
+10	two
+11	one
+12	five
+
+query III rowsort idx_eq_agg
+SELECT k1, COUNT(*), SUM(val) FROM idx_t GROUP BY k1
+----
+1	3	425
+2	3	325
+3	2	350
+4	1	250
+5	1	350
+NULL	2	400
+
+query T rowsort idx_eq_distinct
+SELECT DISTINCT k2 FROM idx_t
+----
+NULL
+alpha
+alphabet
+beta
+delta
+epsilon
+gamma
+
+# --- Create indexes (single, composite, partial) and ANALYZE ---
+
+statement ok
+CREATE INDEX idx_t_k1 ON idx_t (k1)
+
+statement ok
+CREATE INDEX idx_t_k2 ON idx_t (k2)
+
+statement ok
+CREATE INDEX idx_t_k1_k2 ON idx_t (k1, k2)
+
+statement ok
+CREATE INDEX idx_t_val ON idx_t (val)
+
+statement ok
+CREATE INDEX idx_t_flag_val ON idx_t (val) WHERE flag = true
+
+statement ok
+ANALYZE idx_t
+
+statement ok
+ANALYZE idx_lookup
+
+# --- Phase 2: Indexed scan must match Phase 1 labels identically ---
+
+query I rowsort idx_eq_point
+SELECT id FROM idx_t WHERE k1 = 2
+
+query I rowsort idx_eq_comp
+SELECT id FROM idx_t WHERE k1 = 2 AND k2 = 'beta'
+
+query I rowsort idx_eq_range
+SELECT id FROM idx_t WHERE val >= 150 AND val <= 300
+
+query I rowsort idx_eq_between
+SELECT id FROM idx_t WHERE k1 BETWEEN 2 AND 4
+
+query I rowsort idx_eq_in
+SELECT id FROM idx_t WHERE k1 IN (1, 5)
+
+query I rowsort idx_eq_isnull
+SELECT id FROM idx_t WHERE k1 IS NULL
+
+query I rowsort idx_eq_isnotnull
+SELECT id FROM idx_t WHERE k2 IS NOT NULL AND flag = true
+
+query I rowsort idx_eq_or
+SELECT id FROM idx_t WHERE k1 = 5 OR k2 = 'delta'
+
+query I rowsort idx_eq_like
+SELECT id FROM idx_t WHERE k2 LIKE 'alpha%'
+
+query I nosort idx_eq_order_asc
+SELECT id FROM idx_t ORDER BY val ASC NULLS LAST, id ASC
+
+query I nosort idx_eq_order_desc
+SELECT id FROM idx_t ORDER BY val DESC NULLS FIRST, id ASC
+
+query I rowsort idx_eq_partial
+SELECT id FROM idx_t WHERE flag = true AND val >= 200
+
+query IT rowsort idx_eq_join
+SELECT t.id, l.tag FROM idx_t t INNER JOIN idx_lookup l ON t.k1 = l.k1
+
+query III rowsort idx_eq_agg
+SELECT k1, COUNT(*), SUM(val) FROM idx_t GROUP BY k1
+
+query T rowsort idx_eq_distinct
+SELECT DISTINCT k2 FROM idx_t
+
+# --- Phase 3: DML mutations under active indexes keep equivalence intact ---
+
+statement ok
+UPDATE idx_t SET k1 = 5, val = 500 WHERE id = 4
+
+statement ok
+DELETE FROM idx_t WHERE id = 6
+
+statement ok
+INSERT INTO idx_t (id, k1, k2, val, flag) VALUES (13, 2, 'beta', 225, true)
+
+query I rowsort
+SELECT id FROM idx_t WHERE k1 = 2 AND k2 = 'beta'
+----
+10
+13
+
+query I rowsort
+SELECT id FROM idx_t WHERE k1 = 5
+----
+4
+12
+
+query I rowsort
+SELECT id FROM idx_t WHERE k2 LIKE 'alpha%'
+----
+1
+3
+8
+
+query I
+SELECT COUNT(*) FROM idx_t WHERE flag = true AND val >= 200
+----
+4

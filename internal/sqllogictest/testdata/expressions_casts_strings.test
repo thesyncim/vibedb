@@ -1,0 +1,203 @@
+# Expressions: CASE (including short-circuiting), COALESCE, NULLIF, CAST,
+# integer/float arithmetic, modulo, division by zero, and string/pattern ops.
+
+statement ok
+CREATE TABLE ex_t (
+    id INTEGER PRIMARY KEY,
+    a INTEGER,
+    b INTEGER,
+    r DOUBLE PRECISION,
+    s TEXT
+)
+
+statement ok
+INSERT INTO ex_t (id, a, b, r, s) VALUES
+    (1, 10, 3, 2.75, '  Hello World  '),
+    (2, -10, 3, -2.25, 'alpha_beta_gamma'),
+    (3, 0, 0, 0.0, '100% pure_gold'),
+    (4, 7, 2, 3.5, ''),
+    (5, NULL, 5, NULL, NULL)
+
+# 1. Integer arithmetic, precedence, and negative modulo
+query IIIII
+SELECT id, a + b * 2, (a + b) * 2, a - b, a % b
+FROM ex_t
+WHERE b <> 0 AND a IS NOT NULL
+ORDER BY id
+----
+1	16	26	7	1
+2	-4	-14	-13	-1
+4	11	18	5	1
+
+# 2. Integer division truncates toward zero in PostgreSQL
+query II
+SELECT id, a / b
+FROM ex_t
+WHERE b <> 0 AND a IS NOT NULL
+ORDER BY id
+----
+1	3
+2	-3
+4	3
+
+# 3. CASE short-circuits division by zero (and NULLIF prevents it)
+query II
+SELECT id, CASE WHEN b = 0 THEN -1 ELSE a / b END
+FROM ex_t
+ORDER BY id
+----
+1	3
+2	-3
+3	-1
+4	3
+5	NULL
+
+query II
+SELECT id, a / NULLIF(b, 0)
+FROM ex_t
+ORDER BY id
+----
+1	3
+2	-3
+3	NULL
+4	3
+5	NULL
+
+# 4. Direct division by zero errors
+statement error
+SELECT 1 / 0
+
+statement error
+SELECT 1 % 0
+
+# 5. Nested CASE expressions
+query IT
+SELECT
+    id,
+    CASE
+        WHEN a IS NULL THEN 'missing'
+        WHEN a = 0 THEN 'zero'
+        WHEN a > 0 THEN CASE WHEN a % 2 = 0 THEN 'pos-even' ELSE 'pos-odd' END
+        ELSE CASE WHEN a % 2 = 0 THEN 'neg-even' ELSE 'neg-odd' END
+    END
+FROM ex_t
+ORDER BY id
+----
+1	pos-even
+2	neg-even
+3	zero
+4	pos-odd
+5	missing
+
+# 6. CAST across INTEGER, BIGINT, DOUBLE PRECISION, TEXT, BOOLEAN
+query ITIR
+SELECT
+    CAST('42' AS INTEGER),
+    CAST(123 AS TEXT),
+    CAST(3.7 AS INTEGER),
+    CAST(7 AS DOUBLE PRECISION) / 2
+----
+42	123	4	3.500
+
+# Known VibeDB gap: integer-to-boolean CAST is rejected (PG 18.6 accepts 1/0).
+skipif vibedb
+query BB
+SELECT CAST(1 AS BOOLEAN), CAST(0 AS BOOLEAN)
+----
+true	false
+
+query BB
+SELECT CAST('true' AS BOOLEAN), CAST('false' AS BOOLEAN)
+----
+true	false
+
+query III
+SELECT CAST(NULL AS INTEGER), CAST(NULL AS TEXT), CAST(NULL AS BOOLEAN)
+----
+NULL	NULL	NULL
+
+# Invalid integer cast errors
+statement error
+SELECT CAST('not_a_number' AS INTEGER)
+
+# 7. String functions: ||, LENGTH, UPPER, LOWER, TRIM, LTRIM, RTRIM, SUBSTRING, REPLACE
+query TTTT
+SELECT
+    TRIM('  Hello World  '),
+    LTRIM('  Hello'),
+    RTRIM('Hello  '),
+    UPPER(LOWER('MiXeD'))
+----
+Hello World	Hello	Hello	MIXED
+
+# Known VibeDB gap: SQL-standard SUBSTRING(s FROM 2 FOR 3) syntax not supported.
+skipif vibedb
+query ITT
+SELECT
+    LENGTH('abcdef'),
+    SUBSTRING('abcdef' FROM 2 FOR 3),
+    REPLACE('a-b-c', '-', ':')
+----
+6	bcd	a:b:c
+
+query ITT
+SELECT
+    LENGTH('abcdef'),
+    SUBSTRING('abcdef', 2, 3),
+    REPLACE('a-b-c', '-', ':')
+----
+6	bcd	a:b:c
+
+query TT
+SELECT 'foo' || '_' || 'bar', COALESCE(NULL || 'x', 'null-prop')
+----
+foo_bar	null-prop
+
+# Known VibeDB gap: POSITION(sub IN str) function not supported.
+skipif vibedb
+query II
+SELECT POSITION('beta' IN 'alpha_beta_gamma'), POSITION('xyz' IN 'alpha_beta_gamma')
+----
+7	0
+
+# 8. LIKE / ILIKE with ESCAPE for literal '%' and '_'
+query I rowsort
+SELECT id FROM ex_t WHERE s LIKE '%\%%' ESCAPE '\'
+----
+3
+
+query I rowsort
+SELECT id FROM ex_t WHERE s LIKE '%\_%' ESCAPE '\'
+----
+2
+3
+
+query I rowsort
+SELECT id FROM ex_t WHERE s ILIKE '%hello%'
+----
+1
+
+query I rowsort
+SELECT id FROM ex_t WHERE s NOT LIKE '%a%'
+----
+1
+3
+4
+
+# 9. Regex operators ~, ~*, !~, !~*
+query I rowsort
+SELECT id FROM ex_t WHERE s ~ '^[0-9]+'
+----
+3
+
+query I rowsort
+SELECT id FROM ex_t WHERE s ~* 'world'
+----
+1
+
+query I rowsort
+SELECT id FROM ex_t WHERE s !~ '[0-9]'
+----
+1
+2
+4
