@@ -26,8 +26,41 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 
 	// Populate docs and docLens.
 	nDocs := len(sr.lenVals)
-	ix.docs = make(map[DocID]docMeta, nDocs)
-	docTerms := make(map[DocID][]uint64, nDocs)
+	ix.docs.Reserve(nDocs)
+	type docTermNode struct {
+		hash uint64
+		next int32
+	}
+	docTermHead := make([]int32, nDocs)
+	for i := range docTermHead {
+		docTermHead[i] = -1
+	}
+	docTermNodes := make([]docTermNode, 0, len(sr.termHashes))
+	docTermCounts := make([]uint32, nDocs)
+	docIndex := func(id DocID) (int, bool) {
+		if sr.lenContig {
+			u := uint64(id)
+			if u < sr.lenBase {
+				return 0, false
+			}
+			d := u - sr.lenBase
+			if d >= uint64(nDocs) {
+				return 0, false
+			}
+			return int(d), true
+		}
+		return slices.BinarySearch(sr.lenIDs, uint64(id))
+	}
+	appendDocTerm := func(id DocID, hash uint64) {
+		di, ok := docIndex(id)
+		if !ok {
+			return
+		}
+		nodeIdx := int32(len(docTermNodes))
+		docTermNodes = append(docTermNodes, docTermNode{hash: hash, next: docTermHead[di]})
+		docTermHead[di] = nodeIdx
+		docTermCounts[di]++
+	}
 	for i, length := range sr.lenVals {
 		var id DocID
 		if sr.lenContig {
@@ -36,19 +69,19 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 			id = DocID(sr.lenIDs[i])
 		}
 		ix.noteDocLength(id, length)
-		ix.docs[id] = docMeta{length: length}
+		ix.docs.Set(uint64(id), docMeta{length: length})
 	}
 
 	// Populate dict and sorted spellIdx backed by flat spellArena.
 	nDict := len(sr.dict.Hashes)
-	ix.dict = make(map[uint64]spellSpan, nDict)
+	ix.dict.Reserve(nDict)
 	ix.spellIdx = make([]spellEntry, nDict)
 	ix.spellArena = make([]byte, len(sr.dict.Arena))
 	copy(ix.spellArena, sr.dict.Arena)
 	for i, h := range sr.dict.Hashes {
 		off := sr.dict.Offsets[i]
 		length := sr.dict.Offsets[i+1] - off
-		ix.dict[h] = spellSpan{off: off, length: length}
+		ix.dict.Set(h, spellSpan{off: off, length: length})
 		ix.spellIdx[i] = spellEntry{off: off, length: length, hash: h}
 		if int(length) > ix.maxSpell {
 			ix.maxSpell = int(length)
@@ -65,7 +98,7 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 	sc := getSealedReadScratch()
 	defer sc.release(true)
 
-	ix.postIdx = make(map[uint64]uint32, len(sr.termHashes))
+	ix.postIdx.Reserve(len(sr.termHashes))
 	ix.postHdrs = make([]postings, 0, len(sr.termHashes))
 	var decIDs [sealedBlockRows]DocID
 	var decCnts [sealedBlockRows]uint32
@@ -89,7 +122,7 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 				}},
 				bases: []uint32{pos},
 			}
-			docTerms[doc] = append(docTerms[doc], entry.hash)
+			appendDocTerm(doc, entry.hash)
 			ix.putPostingsLocked(entry.hash, postings{sealed: s})
 			continue
 		}
@@ -193,7 +226,7 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 				s.occ += uint64(c)
 				posBits += uint64(c-1) * uint64(sb.posW)
 				id := decIDs[i]
-				docTerms[id] = append(docTerms[id], entry.hash)
+				appendDocTerm(id, entry.hash)
 			}
 			if posBits > uint64(bl.posWords)*32 {
 				return nil, fmt.Errorf("tin stream: materialize positional gaps truncated")
@@ -205,25 +238,35 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 		ix.putPostingsLocked(entry.hash, postings{sealed: s})
 	}
 
-	totalDocTerms := 0
-	for _, terms := range docTerms {
-		totalDocTerms += len(terms)
-	}
-	ix.docTerms = make([]uint64, 0, totalDocTerms)
-	for id, terms := range docTerms {
-		// Only the length table defines documents: a posting row whose
-		// document it lacks stays a posting (scored at length 0) and never
-		// becomes a document for `*`, phrases, or filters, exactly as the
-		// reader evaluates it.
-		meta, ok := ix.docs[id]
+	ix.docTerms = make([]uint64, len(docTermNodes))
+	cursor := 0
+	for i := 0; i < nDocs; i++ {
+		cnt := int(docTermCounts[i])
+		if cnt == 0 {
+			continue
+		}
+		var id DocID
+		if sr.lenContig {
+			id = DocID(sr.lenBase + uint64(i))
+		} else {
+			id = DocID(sr.lenIDs[i])
+		}
+		meta, ok := ix.docs.Get(uint64(id))
 		if !ok {
 			continue
 		}
-		meta.termOff = uint32(len(ix.docTerms))
-		meta.termLen = uint32(len(terms))
-		ix.docTerms = append(ix.docTerms, terms...)
-		ix.docs[id] = meta
+		start := cursor
+		cursor += cnt
+		writeAt := cursor
+		for ni := docTermHead[i]; ni >= 0; ni = docTermNodes[ni].next {
+			writeAt--
+			ix.docTerms[writeAt] = docTermNodes[ni].hash
+		}
+		meta.termOff = uint32(start)
+		meta.termLen = uint32(cnt)
+		ix.docs.Set(uint64(id), meta)
 	}
+	ix.docTerms = ix.docTerms[:cursor]
 	ix.sorted = true
 	return ix, nil
 }

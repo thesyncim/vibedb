@@ -300,7 +300,7 @@ func relateOne(op Op, a spanHit, b []spanHit) bool {
 // filterWindow resolves a FilterSpec to the inclusive-exclusive [lo, hi)
 // token window for doc. ok is false for an unknown document.
 func (ix *Index) filterWindow(f FilterSpec, doc DocID) (window [2]uint32, ok bool) {
-	meta, ok := ix.docs[doc]
+	meta, ok := ix.docs.Get(uint64(doc))
 	if !ok {
 		return window, false
 	}

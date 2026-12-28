@@ -19,7 +19,7 @@ func TestDocLengthDense(t *testing.T) {
 	for i := 0; i < 300; i++ {
 		zero.Add(DocID(i), "common filler")
 	}
-	if c := zero.docLens[0]; c == nil || len(c.arr) != 300 {
+	if c := zero.docLenChunkOf(0); c == nil || len(c.arr) != 300 {
 		t.Fatalf("0-based adds: dense array len %d, want 300", len(c.arr))
 	}
 	for i := 0; i < 300; i++ {
@@ -31,7 +31,7 @@ func TestDocLengthDense(t *testing.T) {
 	for i := 1; i <= 300; i++ {
 		one.Add(DocID(i), "common filler extra")
 	}
-	if c := one.docLens[0]; c == nil || len(c.arr) != 300 {
+	if c := one.docLenChunkOf(0); c == nil || len(c.arr) != 300 {
 		t.Fatalf("1-based adds: dense array len %d, want 300", len(c.arr))
 	}
 	if got := one.docLength(42); got != 3 {
@@ -48,7 +48,7 @@ func TestDocLengthDense(t *testing.T) {
 	if got := one.docLength(43); got != 0 {
 		t.Fatalf("removed doc 43 length = %d, want 0", got)
 	}
-	if one.docLens[0] == nil {
+	if one.docLenChunkOf(0) == nil {
 		t.Fatal("replace/remove dropped a dense run")
 	}
 	// Packed ids stay dense per chunk across chunk boundaries; removals
@@ -63,7 +63,7 @@ func TestDocLengthDense(t *testing.T) {
 		}
 	}
 	for chunk := uint32(0); chunk < 3; chunk++ {
-		if c := packed.docLens[chunk]; c == nil || len(c.arr) != 64 {
+		if c := packed.docLenChunkOf(chunk); c == nil || len(c.arr) != 64 {
 			t.Fatalf("chunk %d: dense run len %d, want 64", chunk, len(c.arr))
 		}
 		for slot := 0; slot < 64; slot++ {
@@ -81,7 +81,8 @@ func TestDocLengthDense(t *testing.T) {
 	sparse := NewIndex()
 	sparse.Add(1, "a")
 	sparse.Add(DocID(1)<<40, "b")
-	for _, c := range sparse.docLens {
+	for i := range sparse.docLenChunks {
+		c := &sparse.docLenChunks[i]
 		if len(c.arr) > 2 {
 			t.Fatalf("wide gap grew a dense run of len %d", len(c.arr))
 		}

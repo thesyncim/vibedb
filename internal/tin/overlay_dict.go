@@ -92,17 +92,16 @@ func mergeTermSets(a, b []uint64) []uint64 {
 		}
 		return out
 	}
-	seen := make(map[uint64]struct{}, total)
+	var seen u64Map[struct{}]
+	seen.Reserve(total)
 	out := make([]uint64, 0, total)
 	for _, h := range a {
-		if _, ok := seen[h]; !ok {
-			seen[h] = struct{}{}
+		if seen.Set(h, struct{}{}) {
 			out = append(out, h)
 		}
 	}
 	for _, h := range b {
-		if _, ok := seen[h]; !ok {
-			seen[h] = struct{}{}
+		if seen.Set(h, struct{}{}) {
 			out = append(out, h)
 		}
 	}

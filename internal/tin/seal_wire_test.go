@@ -12,10 +12,10 @@ import (
 func wireRoundTrip(t *testing.T, ix *Index) map[uint64][]byte {
 	t.Helper()
 	wires := map[uint64][]byte{}
-	for term, idx := range ix.postIdx {
+	ix.postIdx.ForEach(func(term uint64, idx uint32) {
 		p := &ix.postHdrs[idx]
 		if p.sealed == nil {
-			continue
+			return
 		}
 		w, err := p.sealed.marshal()
 		if err != nil {
@@ -36,7 +36,7 @@ func wireRoundTrip(t *testing.T, ix *Index) map[uint64][]byte {
 			t.Fatalf("term %d: remarshal unstable", term)
 		}
 		wires[term] = w
-	}
+	})
 	if len(wires) == 0 {
 		t.Fatal("no sealed lists to round-trip")
 	}
@@ -97,12 +97,12 @@ func TestSealSaturatedCheckpoint(t *testing.T) {
 	open, sealed := sealTwin(t, texts)
 	var term uint64
 	var s *sealedPostings
-	for h, idx := range sealed.postIdx {
+	sealed.postIdx.ForEach(func(h uint64, idx uint32) {
 		p := &sealed.postHdrs[idx]
 		if p.sealed != nil && p.sealed.n == docs {
 			term, s = h, p.sealed
 		}
-	}
+	})
 	if s == nil {
 		t.Fatal("zarg list did not seal")
 	}
@@ -172,14 +172,16 @@ func TestSealWireRejects(t *testing.T) {
 	ix.Seal()
 	var good []byte
 	nb := 0
-	for _, idx := range ix.postIdx {
+	ix.postIdx.ForEach(func(_ uint64, idx uint32) {
+		if good != nil {
+			return
+		}
 		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
 			good, _ = p.sealed.marshal()
 			nb = len(p.sealed.blk)
-			break
 		}
-	}
+	})
 	// Field offsets from the layout: header 21, first 8/block,
 	// directory 45/block (rows 1, widths 4, maxTF 4, minDocLen 4, offsets 16, ckpts 16).
 	blk0 := 21 + 8*nb
@@ -255,13 +257,13 @@ func BenchmarkSealWire(b *testing.B) {
 	ix := skewTopKIndex(b, true)
 	var lists []*sealedPostings
 	var total uint64
-	for _, idx := range ix.postIdx {
+	ix.postIdx.ForEach(func(_ uint64, idx uint32) {
 		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
 			lists = append(lists, p.sealed)
 			total += p.sealed.sealedBytes()
 		}
-	}
+	})
 	wires := make([][]byte, len(lists))
 	for i, s := range lists {
 		w, err := s.marshal()

@@ -66,8 +66,11 @@ func TestTINSOTAZeroAllocs(t *testing.T) {
 	}
 
 	// 4. Wait-free dfMemoSnap lookup.
-	m := map[uint64]dfEntry{h: {dead: 7}, 42: {dead: 19}, 99: {dead: 3, stale: true}}
-	snap := buildDFMemoSnap(m)
+	var m u64Map[dfEntry]
+	m.Set(h, dfEntry{dead: 7})
+	m.Set(42, dfEntry{dead: 19})
+	m.Set(99, dfEntry{dead: 3, stale: true})
+	snap := buildDFMemoSnap(&m)
 	if d, ok := snap.lookup(h); !ok || d != 7 {
 		t.Fatalf("snap.lookup(h) = (%d, %v), want (7, true)", d, ok)
 	}
@@ -229,11 +232,12 @@ func BenchmarkExpandFuzzyLargeVocab(b *testing.B) {
 }
 
 func BenchmarkDFMemoLookupWarm(b *testing.B) {
-	m := make(map[uint64]dfEntry, 64)
+	var m u64Map[dfEntry]
+	m.Reserve(64)
 	for i := uint64(1); i <= 64; i++ {
-		m[i*13] = dfEntry{dead: uint32(i)}
+		m.Set(i*13, dfEntry{dead: uint32(i)})
 	}
-	snap := buildDFMemoSnap(m)
+	snap := buildDFMemoSnap(&m)
 	b.Run("WaitFreeSnap", func(b *testing.B) {
 		b.ReportAllocs()
 		var sum uint32
@@ -250,7 +254,7 @@ func BenchmarkDFMemoLookupWarm(b *testing.B) {
 		var sum uint32
 		for i := 0; i < b.N; i++ {
 			memo.mu.RLock()
-			if e, ok := memo.m[uint64(1+(i&63))*13]; ok {
+			if e, ok := memo.m.Get(uint64(1+(i&63)) * 13); ok {
 				sum += e.dead
 			}
 			memo.mu.RUnlock()

@@ -143,17 +143,19 @@ func scanStringSpans(text string, emit func(span tokenByteSpan)) {
 	flush()
 }
 
-// highlightTermSet avoids allocating a map for typical queries (<= 8 positive
+// highlightTermSet avoids allocating a table for typical queries (<= 8 positive
 // terms stay inline on the stack).
 type highlightTermSet struct {
 	inline [8]uint64
 	n      int
-	m      map[uint64]struct{}
+	m      u64Map[struct{}]
 }
 
 func (s *highlightTermSet) add(h uint64) {
-	if s.m != nil {
-		s.m[h] = struct{}{}
+	if s.m.Len() > 0 {
+		if s.m.Set(h, struct{}{}) {
+			s.n++
+		}
 		return
 	}
 	for i := 0; i < s.n; i++ {
@@ -166,19 +168,18 @@ func (s *highlightTermSet) add(h uint64) {
 		s.n++
 		return
 	}
-	m := make(map[uint64]struct{}, len(s.inline)+4)
+	s.m.Reserve(len(s.inline) + 4)
 	for i := 0; i < s.n; i++ {
-		m[s.inline[i]] = struct{}{}
+		s.m.Set(s.inline[i], struct{}{})
 	}
-	m[h] = struct{}{}
-	s.m = m
-	s.n++
+	if s.m.Set(h, struct{}{}) {
+		s.n++
+	}
 }
 
 func (s *highlightTermSet) has(h uint64) bool {
-	if s.m != nil {
-		_, ok := s.m[h]
-		return ok
+	if s.m.Len() > 0 {
+		return s.m.Has(h)
 	}
 	for i := 0; i < s.n; i++ {
 		if s.inline[i] == h {

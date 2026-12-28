@@ -102,12 +102,12 @@ func sealTwin(t *testing.T, docs map[DocID]string) (*Index, *Index) {
 	// Rare terms may stay open when the directory would cost more than
 	// the rows (pinned in TestSealedSpace); callers assert their own
 	// must-seal terms.
-	for _, idx := range sealed.postIdx {
+	sealed.postIdx.ForEach(func(_ uint64, idx uint32) {
 		p := &sealed.postHdrs[idx]
 		if p.sealed != nil && (p.ids != nil || p.off != nil || p.pos != nil) {
 			t.Fatal("sealed list retains open arrays")
 		}
-	}
+	})
 	return open, sealed
 }
 
@@ -156,7 +156,7 @@ func TestSealedBlockBoundaries(t *testing.T) {
 		// Small lists stay open under the adoption policy; force-seal
 		// them so the boundary sizes prove the packed readers, not the
 		// open ones.
-		for hash, idx := range sealed.postIdx {
+		sealed.postIdx.ForEach(func(hash uint64, idx uint32) {
 			sp := &sealed.postHdrs[idx]
 			if sp.sealed == nil {
 				if s := open.postingsOf(hash).seal(nil); s != nil {
@@ -164,7 +164,7 @@ func TestSealedBlockBoundaries(t *testing.T) {
 					sp.ids, sp.off, sp.pos = nil, nil, nil
 				}
 			}
-		}
+		})
 		q := Query{Op: OpTerm, Term: mustHash(t, "shared")}
 		if got, want := sealed.matchString(q), open.matchString(q); got != want {
 			t.Fatalf("n=%d match:\n sealed %s\n open   %s", n, got, want)
@@ -180,7 +180,7 @@ func TestSealedBlockBoundaries(t *testing.T) {
 			t.Fatalf("n=%d phrase:\n sealed %s\n open   %s", n, got, want)
 		}
 		// Unseal restores the open rows exactly.
-		for hash, idx := range sealed.postIdx {
+		sealed.postIdx.ForEach(func(hash uint64, idx uint32) {
 			sp := &sealed.postHdrs[idx]
 			op := open.postingsOf(hash)
 			sp.openSealed()
@@ -189,7 +189,7 @@ func TestSealedBlockBoundaries(t *testing.T) {
 				fmt.Sprint(sp.pos) != fmt.Sprint(op.pos) {
 				t.Fatalf("n=%d term %x: unseal differs", n, hash)
 			}
-		}
+		})
 	}
 }
 
@@ -261,10 +261,10 @@ func TestSealedZeroAlloc(t *testing.T) {
 // 4 per offset boundary, 4 per position.
 func (ix *Index) openBytes() uint64 {
 	var total uint64
-	for _, idx := range ix.postIdx {
+	ix.postIdx.ForEach(func(_ uint64, idx uint32) {
 		p := &ix.postHdrs[idx]
 		total += p.openBytes()
-	}
+	})
 	return total
 }
 
@@ -455,16 +455,16 @@ func BenchmarkMatchPhraseSealed(b *testing.B) { benchmarkMatchPhrase(b, sealedBe
 
 func (ix *Index) sealedBytes() uint64 {
 	var total uint64
-	for _, idx := range ix.postIdx {
+	ix.postIdx.ForEach(func(_ uint64, idx uint32) {
 		p := &ix.postHdrs[idx]
 		// Open leftovers (rare terms the directory would bloat) count
 		// at open rates: the tally stays honest.
 		if p.sealed == nil {
 			total += p.openBytes()
-			continue
+			return
 		}
 		total += p.sealed.sealedBytes()
-	}
+	})
 	return total
 }
 
@@ -489,19 +489,19 @@ func TestSealedSpace(t *testing.T) {
 	}
 	// The adoption policy, pinned per list: sealed means smaller, open
 	// means the packed form was nil (unsealable gap) or no smaller.
-	for hash, idx := range sealed.postIdx {
+	sealed.postIdx.ForEach(func(hash uint64, idx uint32) {
 		sp := &sealed.postHdrs[idx]
 		openList := open.postingsOf(hash).openBytes()
 		if sp.sealed != nil {
 			if sb := sp.sealed.sealedBytes(); sb >= openList {
 				t.Fatalf("term %x: sealed %d bytes >= open %d", hash, sb, openList)
 			}
-			continue
+			return
 		}
 		if s := open.postingsOf(hash).seal(nil); s != nil && s.sealedBytes() < openList {
 			t.Fatalf("term %x: open at %d bytes but packed would cost %d", hash, openList, s.sealedBytes())
 		}
-	}
+	})
 	t.Logf("sealed %d bytes vs open %d (%.2fx)", gotSealed, wantOpen, float64(wantOpen)/float64(gotSealed))
 
 	// A 40-bit id gap cannot delta-code: the list stays open and exact.
@@ -526,11 +526,11 @@ func TestSealedBasesPacked(t *testing.T) {
 	_, sealed := sealTwin(t, sealedCorpusDocs())
 	var words, docs uint64
 	blocks := 0
-	for _, idx := range sealed.postIdx {
+	sealed.postIdx.ForEach(func(_ uint64, idx uint32) {
 		p := &sealed.postHdrs[idx]
 		s := p.sealed
 		if s == nil {
-			continue
+			return
 		}
 		words += uint64(len(s.bases))
 		docs += uint64(s.n)
@@ -547,7 +547,7 @@ func TestSealedBasesPacked(t *testing.T) {
 				t.Fatalf("block width %d != exact minimum %d for max base %d", bl.baseW, w, maxBase)
 			}
 		}
-	}
+	})
 	if blocks == 0 {
 		t.Fatal("no sealed blocks for bases packing")
 	}

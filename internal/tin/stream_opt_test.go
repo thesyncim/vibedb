@@ -199,12 +199,12 @@ func buildV1OutOfLineStream(t *testing.T, ix *Index) []byte {
 	ix.rlockSorted()
 	defer ix.mu.RUnlock()
 
-	termHashes := make([]uint64, 0, len(ix.postIdx))
-	for h, idx := range ix.postIdx {
+	termHashes := make([]uint64, 0, ix.postIdx.Len())
+	ix.postIdx.ForEach(func(h uint64, idx uint32) {
 		if ix.postHdrs[idx].docCount() > 0 {
 			termHashes = append(termHashes, h)
 		}
-	}
+	})
 	slices.Sort(termHashes)
 
 	var buf bytes.Buffer
@@ -218,24 +218,25 @@ func buildV1OutOfLineStream(t *testing.T, ix *Index) []byte {
 		}
 		entries[ti] = enc.writeTerm(sw, h, len(p.ids))
 	}
-	docIDs := make([]DocID, 0, len(ix.docs))
-	for id := range ix.docs {
-		docIDs = append(docIDs, id)
-	}
+	docIDs := make([]DocID, 0, ix.docs.Len())
+	ix.docs.ForEach(func(id uint64, _ docMeta) {
+		docIDs = append(docIDs, DocID(id))
+	})
 	slices.Sort(docIDs)
 	docLens := make([]uint32, len(docIDs))
 	for i, id := range docIDs {
-		docLens[i] = ix.docs[id].length
+		meta, _ := ix.docs.Get(uint64(id))
+		docLens[i] = meta.length
 	}
-	dictHashes := make([]uint64, 0, len(ix.dict))
-	for h := range ix.dict {
+	dictHashes := make([]uint64, 0, ix.dict.Len())
+	ix.dict.ForEach(func(h uint64, _ spellSpan) {
 		if ix.posted(h) {
 			dictHashes = append(dictHashes, h)
 		}
-	}
+	})
 	slices.Sort(dictHashes)
 	if _, err := sw.writeTail(&buf, entries, docIDs, docLens, dictHashes, func(h uint64) []byte {
-		sp := ix.dict[h]
+		sp, _ := ix.dict.Get(h)
 		return ix.spellArena[sp.off : sp.off+sp.length]
 	}, ix.minDocLen, uint64(ix.nDocs), ix.tokens); err != nil {
 		t.Fatalf("writeTail: %v", err)
@@ -468,12 +469,12 @@ func buildStreamWithExtraDictHash(t *testing.T) []byte {
 	ix.rlockSorted()
 	defer ix.mu.RUnlock()
 
-	termHashes := make([]uint64, 0, len(ix.postIdx))
-	for h, idx := range ix.postIdx {
+	termHashes := make([]uint64, 0, ix.postIdx.Len())
+	ix.postIdx.ForEach(func(h uint64, idx uint32) {
 		if ix.postHdrs[idx].docCount() > 0 {
 			termHashes = append(termHashes, h)
 		}
-	}
+	})
 	slices.Sort(termHashes)
 
 	var buf bytes.Buffer
@@ -499,7 +500,7 @@ func buildStreamWithExtraDictHash(t *testing.T) []byte {
 		if h == extraHash {
 			return []byte("unpostedghost")
 		}
-		sp := ix.dict[h]
+		sp, _ := ix.dict.Get(h)
 		return ix.spellArena[sp.off : sp.off+sp.length]
 	}, 1, 2, 3); err != nil {
 		t.Fatal(err)

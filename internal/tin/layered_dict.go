@@ -51,7 +51,7 @@ func (d *layeredDict) dictLookup(term uint64) (string, bool) {
 		return "", false
 	}
 	if dx := d.l.delta; dx != nil {
-		if sp, ok := dx.dict[term]; ok {
+		if sp, ok := dx.dict.Get(term); ok {
 			return string(dx.spellArena[sp.off : sp.off+sp.length]), true
 		}
 	}
