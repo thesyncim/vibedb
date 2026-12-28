@@ -693,7 +693,7 @@ func (td *tplDef) decodeSlots(batch *Batch, cols []Column) error {
 		slot, col := &td.slots[i], &cols[i]
 		col.Reset()
 		col.Type, col.Rows = slot.colType, td.rows
-		if err := decodeColumn(batch, col, slot.enc, colFlagAllValid, td.rows, slot.data); err != nil {
+		if err := batch.decodeColumn(col, slot.enc, colFlagAllValid, td.rows, slot.data); err != nil {
 			return err
 		}
 	}
@@ -717,7 +717,7 @@ func appendTemplateValue(dst []byte, col *Column, row int) ([]byte, error) {
 	return appendTemplateBytes(dst, col.Bytes(row))
 }
 
-func decodeTemplateColumn(batch *Batch, col *Column, rows int, data []byte) error {
+func (batch *Batch) decodeTemplateColumn(col *Column, rows int, data []byte) error {
 	// decodeColumn has validated the bitmap, including padding in the last
 	// word. The caller sets col.Rows only after a successful decode.
 	nonNull := rows
@@ -733,12 +733,7 @@ func decodeTemplateColumn(batch *Batch, col *Column, rows int, data []byte) erro
 	col.DictRefs = col.DictRefs[:0]
 	col.DictCodes = col.DictCodes[:0]
 
-	var ids []uint32
-	if batch != nil {
-		ids = batch.resizeDictIndices(rows)
-	} else {
-		ids = make([]uint32, rows)
-	}
+	ids := batch.resizeDictIndices(rows)
 	unpackUint32(ids, v.idsPacked, v.idBW)
 
 	var tplCols [tplMaxTemplates][tplMaxSlots]Column
@@ -750,7 +745,7 @@ func decodeTemplateColumn(batch *Batch, col *Column, rows int, data []byte) erro
 	}
 	resCol := Column{Type: TypeBytes, Rows: v.residualRows}
 	if v.residualRows > 0 {
-		if err := decodeColumn(&tmpBatch, &resCol, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
+		if err := tmpBatch.decodeColumn(&resCol, v.resEnc, colFlagAllValid, v.residualRows, v.resData); err != nil {
 			return err
 		}
 	}
@@ -820,7 +815,7 @@ func (v *tplView) appendRow(dst []byte, id, subIdx int, batch *Batch, col *Colum
 			return dst, ErrCorruptStream
 		}
 		col.Type = TypeBytes
-		if err := decodeColumnRow(batch, col, v.resEnc, colFlagAllValid, v.residualRows, subIdx, v.resData); err != nil {
+		if err := batch.decodeColumnRow(col, v.resEnc, colFlagAllValid, v.residualRows, subIdx, v.resData); err != nil {
 			return dst, err
 		}
 		return appendTemplateBytes(dst, col.Bytes(0))
@@ -837,7 +832,7 @@ func (v *tplView) appendRow(dst []byte, id, subIdx int, batch *Batch, col *Colum
 		}
 		slot := &td.slots[i]
 		col.Type = slot.colType
-		if err := decodeColumnRow(batch, col, slot.enc, colFlagAllValid, td.rows, subIdx, slot.data); err != nil {
+		if err := batch.decodeColumnRow(col, slot.enc, colFlagAllValid, td.rows, subIdx, slot.data); err != nil {
 			return dst, err
 		}
 		dst, err = appendTemplateValue(dst, col, 0)
@@ -848,12 +843,12 @@ func (v *tplView) appendRow(dst []byte, id, subIdx int, batch *Batch, col *Colum
 	return appendTemplateBytes(dst, td.parts[td.numSlots])
 }
 
-func decodeTemplateRow(col *Column, colFlags uint8, nullBytes []byte, rows, rowIdx int, data []byte) error {
+func (col *Column) decodeTemplateRow(colFlags uint8, nullBytes []byte, rows, rowIdx int, data []byte) error {
 	ci := stripeColInfo{hasNulls: colFlags == 0, nullData: nullBytes}
 	if ci.hasNulls && len(nullBytes) < NullWords(rows)*8 {
 		return ErrCorruptStream
 	}
-	v, err := parseTemplateMeta(data, rows, nonNullInRange(&ci, 0, rows))
+	v, err := parseTemplateMeta(data, rows, ci.nonNullInRange(0, rows))
 	if err != nil {
 		return err
 	}
@@ -891,8 +886,8 @@ func decodeTemplateRow(col *Column, colFlags uint8, nullBytes []byte, rows, rowI
 
 // decodeTemplateSelectedRows tracks a separate sub-stripe cursor per
 // template, plus one for residuals. Selection indexes must increase strictly.
-func decodeTemplateSelectedRows(col *Column, ci *stripeColInfo, sel []uint32, sc *CompressedOpScratch) error {
-	v, err := parseTemplateMeta(ci.data, ci.rows, nonNullInRange(ci, 0, ci.rows))
+func (col *Column) decodeTemplateSelectedRows(ci *stripeColInfo, sel []uint32, sc *CompressedOpScratch) error {
+	v, err := parseTemplateMeta(ci.data, ci.rows, ci.nonNullInRange(0, ci.rows))
 	if err != nil {
 		return err
 	}

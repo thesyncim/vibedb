@@ -767,7 +767,7 @@ func (v *fsstView) decodeRowInto(dst []byte, row int) ([]byte, error) {
 	return dst, nil
 }
 
-func decodeFSSTColumn(col *Column, rows int, data []byte) error {
+func (col *Column) decodeFSST(rows int, data []byte) error {
 	v, err := parseFSSTMeta(data, rows)
 	if err != nil {
 		return err
@@ -831,7 +831,7 @@ func decodeFSSTColumn(col *Column, rows int, data []byte) error {
 	return nil
 }
 
-func decodeFSSTRow(col *Column, rows, rowIdx int, data []byte) error {
+func (col *Column) decodeFSSTRow(rows, rowIdx int, data []byte) error {
 	v, err := parseFSSTMeta(data, rows)
 	if err != nil {
 		return err

@@ -3,7 +3,6 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
@@ -17,7 +16,6 @@ const (
 	TreeVersion uint8 = 1
 
 	ctrHdrLen = 24
-	ctrCRCLen = 4
 
 	treeMaxDictInt = 4096
 	treeMaxDictStr = 8192
@@ -204,7 +202,7 @@ func EncodeTreeInto(dst []byte, cols []TreeColumn) ([]byte, TreeStats, error) {
 func EncodeTreeWithScratchInto(dst []byte, cols []TreeColumn, sc *TreeEncodeScratch) ([]byte, TreeStats, error) {
 	nCols := len(cols)
 	if nCols == 0 {
-		out := growBytes(dst, ctrHdrLen+ctrCRCLen)
+		out := growBytes(dst, ctrHdrLen+frameCRCLen)
 		writeTreeHdr(out, 0, 0, 0)
 		return out, TreeStats{}, nil
 	}
@@ -278,7 +276,7 @@ func EncodeTreeWithScratchInto(dst []byte, cols []TreeColumn, sc *TreeEncodeScra
 	}
 	sc.body = body
 
-	out := growBytes(dst, ctrHdrLen+len(body)+ctrCRCLen)
+	out := growBytes(dst, ctrHdrLen+len(body)+frameCRCLen)
 	copy(out[ctrHdrLen:], body)
 	writeTreeHdr(out, uint32(nRows), uint32(nCols), uint32(len(body)))
 	stats.EncBytes = len(out)
@@ -302,40 +300,30 @@ func writeTreeHdr(out []byte, rows, cols, bodyLen uint32) {
 	binary.LittleEndian.PutUint32(out[8:12], rows)
 	binary.LittleEndian.PutUint32(out[12:16], cols)
 	binary.LittleEndian.PutUint32(out[16:20], bodyLen)
-	binary.LittleEndian.PutUint32(out[20:24], crc32.Checksum(out[:20], shredCRCTable))
-	binary.LittleEndian.PutUint32(out[ctrHdrLen+int(bodyLen):], crc32.Checksum(out[ctrHdrLen:ctrHdrLen+int(bodyLen)], shredCRCTable))
+	putFrameCRCs(out, ctrHdrLen)
 }
 
 // OpenTree strictly validates a CTR1 frame (magic, version, header/body CRC32C,
 // column bounds) and returns an immutable read view.
 func OpenTree(data []byte) (*TreeFrame, error) {
 	f := &TreeFrame{}
-	if err := OpenTreeInto(f, data); err != nil {
+	if err := f.Open(data); err != nil {
 		return nil, err
 	}
 	return f, nil
 }
 
-// OpenTreeInto strictly validates a CTR1 frame and populates dst, reusing
+// Open strictly validates a CTR1 frame and populates dst, reusing
 // dst.cols for 0 B/op, 0 allocs/op warm opens.
-func OpenTreeInto(dst *TreeFrame, data []byte) error {
-	if dst == nil || len(data) < ctrHdrLen+ctrCRCLen || string(data[:4]) != TreeMagic || data[4] != TreeVersion {
-		return ErrTreeCorrupt
-	}
-	if data[5] != 0 || data[6] != 0 || data[7] != 0 {
-		return ErrTreeCorrupt
-	}
-	if crc32.Checksum(data[:20], shredCRCTable) != binary.LittleEndian.Uint32(data[20:24]) {
+func (dst *TreeFrame) Open(data []byte) error {
+	if dst == nil || !validFrameHeader(data, TreeMagic, TreeVersion, ctrHdrLen) || data[5] != 0 || data[6] != 0 || data[7] != 0 {
 		return ErrTreeCorrupt
 	}
 	rows := binary.LittleEndian.Uint32(data[8:12])
 	nCols := binary.LittleEndian.Uint32(data[12:16])
 	bodyLen := binary.LittleEndian.Uint32(data[16:20])
-	if uint64(ctrHdrLen)+uint64(bodyLen)+uint64(ctrCRCLen) != uint64(len(data)) {
-		return ErrTreeCorrupt
-	}
-	body := data[ctrHdrLen : ctrHdrLen+int(bodyLen)]
-	if crc32.Checksum(body, shredCRCTable) != binary.LittleEndian.Uint32(data[ctrHdrLen+int(bodyLen):]) {
+	body, ok := checkedFrameBody(data, ctrHdrLen, bodyLen)
+	if !ok {
 		return ErrTreeCorrupt
 	}
 	metaBytes := uint64(nCols) * 12
@@ -384,7 +372,7 @@ func (f *TreeFrame) DecodeColumnInt64Into(dst []int64, colIdx int, sc *TreeDecod
 	m := f.cols[colIdx]
 	pay := f.body[m.payloadOff : m.payloadOff+m.payloadLen]
 	n := int(f.rowCount)
-	out := growInt64(dst, n)
+	out := resizeScratch(dst, n)
 	switch m.strategy {
 	case StratRaw:
 		if len(pay) != n*8 {
@@ -592,7 +580,7 @@ func (f *TreeFrame) DecodeColumnFloat64Into(dst []float64, colIdx int, sc *TreeD
 	m := f.cols[colIdx]
 	pay := f.body[m.payloadOff : m.payloadOff+m.payloadLen]
 	n := int(f.rowCount)
-	out := growFloat64(dst, n)
+	out := resizeScratch(dst, n)
 	switch m.strategy {
 	case StratRaw:
 		if len(pay) != n*8 {
@@ -613,7 +601,7 @@ func (f *TreeFrame) DecodeColumnFloat64Into(dst []float64, colIdx int, sc *TreeD
 		}
 		return out, nil
 	case StratDictRANS:
-		sc.p0Ints = growInt64(sc.p0Ints, n)
+		sc.p0Ints = resizeScratch(sc.p0Ints, n)
 		if err := decodeInt64DictRANSInto(sc.p0Ints, pay, n, sc); err != nil {
 			return out[:0], err
 		}
@@ -626,7 +614,7 @@ func (f *TreeFrame) DecodeColumnFloat64Into(dst []float64, colIdx int, sc *TreeD
 			return out[:0], ErrTreeCorrupt
 		}
 		scale := math.Float64frombits(binary.LittleEndian.Uint64(pay[0:8]))
-		sc.p0Ints = growInt64(sc.p0Ints, n)
+		sc.p0Ints = resizeScratch(sc.p0Ints, n)
 		if err := decodeFORInto(sc.p0Ints, pay[8:], n, sc); err != nil {
 			return out[:0], err
 		}
@@ -636,7 +624,7 @@ func (f *TreeFrame) DecodeColumnFloat64Into(dst []float64, colIdx int, sc *TreeD
 		return out, nil
 	case StratAFM1:
 		var af ALPFrame
-		if err := openALPFrameValue(&af, pay); err != nil || af.Count() != n {
+		if err := af.open(pay); err != nil || af.Count() != n {
 			return out[:0], ErrTreeCorrupt
 		}
 		return af.DecodeALPBatchInto(out, &sc.alp)
@@ -655,7 +643,7 @@ func (f *TreeFrame) DecodeColumnBytesInto(dst [][]byte, arena []byte, colIdx int
 	m := f.cols[colIdx]
 	pay := f.body[m.payloadOff : m.payloadOff+m.payloadLen]
 	n := int(f.rowCount)
-	out := growByteSlices(dst, n)
+	out := resizeScratch(dst, n)
 	ar := arena[:0]
 
 	switch m.strategy {
@@ -669,7 +657,7 @@ func (f *TreeFrame) DecodeColumnBytesInto(dst [][]byte, arena []byte, colIdx int
 		sc.tmp = raw
 		return decodeRawBytesInto(out, ar, raw, n)
 	case StratHexPack:
-		if err := OpenHexPackInto(&sc.hexFrame, pay); err != nil || sc.hexFrame.RowCount() != n {
+		if err := sc.hexFrame.Open(pay); err != nil || sc.hexFrame.RowCount() != n {
 			return out[:0], ar, ErrTreeCorrupt
 		}
 		rb := sc.hexTmp[:0]
@@ -688,17 +676,8 @@ func (f *TreeFrame) DecodeColumnBytesInto(dst [][]byte, arena []byte, colIdx int
 	case StratDotQuad:
 		return decodeDotQuadInto(out, ar, pay, n, sc)
 	case StratShredRANS:
-		raw := pay
-		if len(pay) >= 4 && string(pay[:4]) == "VRA1" {
-			var err error
-			raw, _, err = storeio.DecodeRANSInto(sc.tmp[:0], pay, 1<<28, &sc.rans)
-			if err != nil {
-				return out[:0], ar, ErrTreeCorrupt
-			}
-			sc.tmp = raw
-		}
-		if err := OpenShredFrameInto(&sc.shred, raw); err != nil || sc.shred.RowCount() != n {
-			return out[:0], ar, ErrTreeCorrupt
+		if err := sc.openShred(pay, n); err != nil {
+			return out[:0], ar, err
 		}
 		rb := sc.rowBuf
 		for i := range n {
@@ -715,43 +694,13 @@ func (f *TreeFrame) DecodeColumnBytesInto(dst [][]byte, arena []byte, colIdx int
 		sc.rowBuf = rb
 		return out, ar, nil
 	case StratDictRANS:
-		if len(pay) < 9 {
-			return out[:0], ar, ErrTreeCorrupt
+		dRaw, cRaw, dc, cw, err := sc.decodeByteDictionary(pay, n)
+		if err != nil {
+			return out[:0], ar, err
 		}
-		cw := int(pay[0])
-		dc := int(binary.LittleEndian.Uint32(pay[1:5]))
-		dcl := int(binary.LittleEndian.Uint32(pay[5:9]))
-		if (cw != 1 && cw != 2) || 9+dcl > len(pay) {
-			return out[:0], ar, ErrTreeCorrupt
-		}
-		dRaw := pay[9 : 9+dcl]
-		if len(dRaw) >= 4 && string(dRaw[:4]) == "VRA1" {
-			var err error
-			dRaw, _, err = storeio.DecodeRANSInto(sc.dictRaw[:0], dRaw, 1<<28, &sc.rans)
-			if err != nil {
-				return out[:0], ar, ErrTreeCorrupt
-			}
-			sc.dictRaw = dRaw
-		}
-		offsBytes := (dc + 1) * 4
-		if len(dRaw) < offsBytes {
-			return out[:0], ar, ErrTreeCorrupt
-		}
-		data := dRaw[offsBytes:]
+		data := dRaw[(dc+1)*4:]
 		base := len(ar)
 		ar = append(ar, data...)
-		cRaw := pay[9+dcl:]
-		if len(cRaw) >= 4 && string(cRaw[:4]) == "VRA1" {
-			var err error
-			cRaw, _, err = storeio.DecodeRANSInto(sc.tmp[:0], cRaw, n*cw, &sc.rans)
-			if err != nil {
-				return out[:0], ar, ErrTreeCorrupt
-			}
-			sc.tmp = cRaw
-		}
-		if len(cRaw) != n*cw {
-			return out[:0], ar, ErrTreeCorrupt
-		}
 		for i := range n {
 			c := int(cRaw[i])
 			if cw == 2 {
@@ -779,10 +728,10 @@ func (f *TreeFrame) DecodeColumnBytesInto(dst [][]byte, arena []byte, colIdx int
 		if 8+dLen+mLen > len(raw) {
 			return out[:0], ar, ErrTreeCorrupt
 		}
-		if err := OpenCondModelInto(&sc.condModel, raw[8+dLen:8+dLen+mLen]); err != nil || len(sc.condModel.Edges) < 2 {
+		if err := sc.condModel.Open(raw[8+dLen : 8+dLen+mLen]); err != nil || len(sc.condModel.Edges) < 2 {
 			return out[:0], ar, ErrTreeCorrupt
 		}
-		if err := OpenCondColumnInto(&sc.condCol, raw[8+dLen+mLen:], &sc.condModel.Edges[1]); err != nil || int(sc.condCol.Rows) != n {
+		if err := sc.condCol.Open(raw[8+dLen+mLen:], &sc.condModel.Edges[1]); err != nil || int(sc.condCol.Rows) != n {
 			return out[:0], ar, ErrTreeCorrupt
 		}
 		dRaw := raw[8 : 8+dLen]
@@ -801,7 +750,7 @@ func (f *TreeFrame) DecodeColumnBytesInto(dst [][]byte, arena []byte, colIdx int
 		}
 		sc.pArena, sc.pOffs, sc.pLens = pAr, pOffs, pLens
 		sc.condKeyIdx.Reset()
-		pCodes := growUint32(sc.codes, n)
+		pCodes := resizeScratch(sc.codes, n)
 		var nextCode uint32
 		for i := range n {
 			lo := pOffs[i]
@@ -849,8 +798,8 @@ func (f *TreeFrame) decodeColumnBytesFlatInto(ar []byte, offs, lens []uint32, co
 	pay := f.body[m.payloadOff : m.payloadOff+m.payloadLen]
 	n := int(f.rowCount)
 	ar = ar[:0]
-	offs = growUint32(offs, n)
-	lens = growUint32(lens, n)
+	offs = resizeScratch(offs, n)
+	lens = resizeScratch(lens, n)
 
 	switch m.strategy {
 	case StratRaw:
@@ -863,7 +812,7 @@ func (f *TreeFrame) decodeColumnBytesFlatInto(ar []byte, offs, lens []uint32, co
 		sc.tmp = raw
 		return decodeRawBytesFlatInto(ar, offs, lens, raw, n)
 	case StratHexPack:
-		if err := OpenHexPackInto(&sc.hexFrame, pay); err != nil || sc.hexFrame.RowCount() != n {
+		if err := sc.hexFrame.Open(pay); err != nil || sc.hexFrame.RowCount() != n {
 			return ar, offs[:0], lens[:0], ErrTreeCorrupt
 		}
 		rb := sc.hexTmp[:0]
@@ -882,17 +831,8 @@ func (f *TreeFrame) decodeColumnBytesFlatInto(ar []byte, offs, lens []uint32, co
 	case StratDotQuad:
 		return decodeDotQuadFlatInto(ar, offs, lens, pay, n, sc)
 	case StratShredRANS:
-		raw := pay
-		if len(pay) >= 4 && string(pay[:4]) == "VRA1" {
-			var err error
-			raw, _, err = storeio.DecodeRANSInto(sc.tmp[:0], pay, 1<<28, &sc.rans)
-			if err != nil {
-				return ar, offs[:0], lens[:0], ErrTreeCorrupt
-			}
-			sc.tmp = raw
-		}
-		if err := OpenShredFrameInto(&sc.shred, raw); err != nil || sc.shred.RowCount() != n {
-			return ar, offs[:0], lens[:0], ErrTreeCorrupt
+		if err := sc.openShred(pay, n); err != nil {
+			return ar, offs[:0], lens[:0], err
 		}
 		rb := sc.rowBuf
 		for i := range n {
@@ -909,43 +849,13 @@ func (f *TreeFrame) decodeColumnBytesFlatInto(ar []byte, offs, lens []uint32, co
 		sc.rowBuf = rb
 		return ar, offs, lens, nil
 	case StratDictRANS:
-		if len(pay) < 9 {
-			return ar, offs[:0], lens[:0], ErrTreeCorrupt
+		dRaw, cRaw, dc, cw, err := sc.decodeByteDictionary(pay, n)
+		if err != nil {
+			return ar, offs[:0], lens[:0], err
 		}
-		cw := int(pay[0])
-		dc := int(binary.LittleEndian.Uint32(pay[1:5]))
-		dcl := int(binary.LittleEndian.Uint32(pay[5:9]))
-		if (cw != 1 && cw != 2) || 9+dcl > len(pay) {
-			return ar, offs[:0], lens[:0], ErrTreeCorrupt
-		}
-		dRaw := pay[9 : 9+dcl]
-		if len(dRaw) >= 4 && string(dRaw[:4]) == "VRA1" {
-			var err error
-			dRaw, _, err = storeio.DecodeRANSInto(sc.dictRaw[:0], dRaw, 1<<28, &sc.rans)
-			if err != nil {
-				return ar, offs[:0], lens[:0], ErrTreeCorrupt
-			}
-			sc.dictRaw = dRaw
-		}
-		offsBytes := (dc + 1) * 4
-		if len(dRaw) < offsBytes {
-			return ar, offs[:0], lens[:0], ErrTreeCorrupt
-		}
-		data := dRaw[offsBytes:]
+		data := dRaw[(dc+1)*4:]
 		base := uint32(len(ar))
 		ar = append(ar, data...)
-		cRaw := pay[9+dcl:]
-		if len(cRaw) >= 4 && string(cRaw[:4]) == "VRA1" {
-			var err error
-			cRaw, _, err = storeio.DecodeRANSInto(sc.tmp[:0], cRaw, n*cw, &sc.rans)
-			if err != nil {
-				return ar, offs[:0], lens[:0], ErrTreeCorrupt
-			}
-			sc.tmp = cRaw
-		}
-		if len(cRaw) != n*cw {
-			return ar, offs[:0], lens[:0], ErrTreeCorrupt
-		}
 		for i := range n {
 			c := int(cRaw[i])
 			if cw == 2 {
@@ -982,6 +892,82 @@ func (f *TreeFrame) decodeColumnBytesFlatInto(ar []byte, offs, lens []uint32, co
 	return ar, offs[:0], lens[:0], ErrTreeCorrupt
 }
 
+// Both byte-slice and flat outputs read the same dictionary and code
+// streams. Validate their lengths before converting offsets to int.
+func (sc *TreeDecodeScratch) decodeByteDictionary(pay []byte, rows int) (dict, codes []byte, count, width int, err error) {
+	if len(pay) < 9 {
+		return nil, nil, 0, 0, ErrTreeCorrupt
+	}
+	width = int(pay[0])
+	card := binary.LittleEndian.Uint32(pay[1:5])
+	size := binary.LittleEndian.Uint32(pay[5:9])
+	if (width != 1 && width != 2) || uint64(size) > uint64(len(pay)-9) {
+		return nil, nil, 0, 0, ErrTreeCorrupt
+	}
+	dict, codes = pay[9:9+int(size)], pay[9+int(size):]
+	if len(dict) >= 4 && string(dict[:4]) == "VRA1" {
+		dict, _, err = storeio.DecodeRANSInto(sc.dictRaw[:0], dict, 1<<28, &sc.rans)
+		if err != nil {
+			return nil, nil, 0, 0, ErrTreeCorrupt
+		}
+		sc.dictRaw = dict
+	}
+	if (uint64(card)+1)*4 > uint64(len(dict)) {
+		return nil, nil, 0, 0, ErrTreeCorrupt
+	}
+	if len(codes) >= 4 && string(codes[:4]) == "VRA1" {
+		codes, _, err = storeio.DecodeRANSInto(sc.tmp[:0], codes, rows*width, &sc.rans)
+		if err != nil {
+			return nil, nil, 0, 0, ErrTreeCorrupt
+		}
+		sc.tmp = codes
+	}
+	if len(codes) != rows*width {
+		return nil, nil, 0, 0, ErrTreeCorrupt
+	}
+	return dict, codes, int(card), width, nil
+}
+
+func (sc *TreeDecodeScratch) openShred(pay []byte, n int) error {
+	raw := pay
+	if len(pay) >= 4 && string(pay[:4]) == "VRA1" {
+		var err error
+		raw, _, err = storeio.DecodeRANSInto(sc.tmp[:0], pay, 1<<28, &sc.rans)
+		if err != nil {
+			return ErrTreeCorrupt
+		}
+		sc.tmp = raw
+	}
+	if err := sc.shred.Open(raw); err != nil || sc.shred.RowCount() != n {
+		return ErrTreeCorrupt
+	}
+	return nil
+}
+
+func (sc *TreeDecodeScratch) decodeOctets(pay []byte, n int) error {
+	p := 0
+	for k := range 4 {
+		if p+4 > len(pay) {
+			return ErrTreeCorrupt
+		}
+		el := binary.LittleEndian.Uint32(pay[p:])
+		p += 4
+		if uint64(el) > uint64(len(pay)-p) {
+			return ErrTreeCorrupt
+		}
+		buf := resizeScratch(sc.oct[k], n)
+		if err := decodeFORInto(buf, pay[p:p+int(el)], n, sc); err != nil {
+			return err
+		}
+		sc.oct[k] = buf
+		p += int(el)
+	}
+	if p != len(pay) {
+		return ErrTreeCorrupt
+	}
+	return nil
+}
+
 func decodeRawBytesFlatInto(ar []byte, offs, lens []uint32, raw []byte, n int) ([]byte, []uint32, []uint32, error) {
 	offsBytes := (n + 1) * 4
 	if len(raw) < offsBytes {
@@ -1003,27 +989,8 @@ func decodeRawBytesFlatInto(ar []byte, offs, lens []uint32, raw []byte, n int) (
 }
 
 func decodeDotQuadFlatInto(ar []byte, offs, lens []uint32, pay []byte, n int, sc *TreeDecodeScratch) ([]byte, []uint32, []uint32, error) {
-	var oct [4][]int64
-	p := 0
-	for k := range 4 {
-		if p+4 > len(pay) {
-			return ar, offs[:0], lens[:0], ErrTreeCorrupt
-		}
-		el := int(binary.LittleEndian.Uint32(pay[p:]))
-		p += 4
-		if p+el > len(pay) {
-			return ar, offs[:0], lens[:0], ErrTreeCorrupt
-		}
-		buf := growInt64(sc.oct[k], n)
-		if err := decodeFORInto(buf, pay[p:p+el], n, sc); err != nil {
-			return ar, offs[:0], lens[:0], err
-		}
-		sc.oct[k] = buf
-		oct[k] = buf
-		p += el
-	}
-	if p != len(pay) {
-		return ar, offs[:0], lens[:0], ErrTreeCorrupt
+	if err := sc.decodeOctets(pay, n); err != nil {
+		return ar, offs[:0], lens[:0], err
 	}
 	for i := range n {
 		s := uint32(len(ar))
@@ -1031,7 +998,7 @@ func decodeDotQuadFlatInto(ar []byte, offs, lens []uint32, pay []byte, n int, sc
 			if k > 0 {
 				ar = append(ar, '.')
 			}
-			v := oct[k][i]
+			v := sc.oct[k][i]
 			if v < 0 || v > 255 {
 				return ar, offs[:0], lens[:0], ErrTreeCorrupt
 			}
@@ -1054,7 +1021,7 @@ func decodeRawBytesInto(dst [][]byte, ar []byte, raw []byte, n int) ([][]byte, [
 	if len(raw) < offsBytes {
 		return dst[:0], ar, ErrTreeCorrupt
 	}
-	out := growByteSlices(dst, n)
+	out := resizeScratch(dst, n)
 	data := raw[offsBytes:]
 	base := len(ar)
 	ar = append(ar, data...)
@@ -1069,56 +1036,9 @@ func decodeRawBytesInto(dst [][]byte, ar []byte, raw []byte, n int) ([][]byte, [
 	return out, ar, nil
 }
 
-func growInt64(s []int64, n int) []int64 {
-	if cap(s) < n {
-		return make([]int64, n)
-	}
-	return s[:n]
-}
-
-func growFloat64(s []float64, n int) []float64 {
-	if cap(s) < n {
-		return make([]float64, n)
-	}
-	return s[:n]
-}
-
-func growUint32(s []uint32, n int) []uint32 {
-	if cap(s) < n {
-		return make([]uint32, n)
-	}
-	return s[:n]
-}
-
-func growByteSlices(s [][]byte, n int) [][]byte {
-	if cap(s) < n {
-		return make([][]byte, n)
-	}
-	return s[:n]
-}
-
 func decodeDotQuadInto(out [][]byte, ar, pay []byte, n int, sc *TreeDecodeScratch) ([][]byte, []byte, error) {
-	var oct [4][]int64
-	p := 0
-	for k := range 4 {
-		if p+4 > len(pay) {
-			return out[:0], ar, ErrTreeCorrupt
-		}
-		el := int(binary.LittleEndian.Uint32(pay[p:]))
-		p += 4
-		if p+el > len(pay) {
-			return out[:0], ar, ErrTreeCorrupt
-		}
-		buf := growInt64(sc.oct[k], n)
-		if err := decodeFORInto(buf, pay[p:p+el], n, sc); err != nil {
-			return out[:0], ar, err
-		}
-		sc.oct[k] = buf
-		oct[k] = buf
-		p += el
-	}
-	if p != len(pay) {
-		return out[:0], ar, ErrTreeCorrupt
+	if err := sc.decodeOctets(pay, n); err != nil {
+		return out[:0], ar, err
 	}
 	for i := range n {
 		s := len(ar)
@@ -1126,7 +1046,7 @@ func decodeDotQuadInto(out [][]byte, ar, pay []byte, n int, sc *TreeDecodeScratc
 			if k > 0 {
 				ar = append(ar, '.')
 			}
-			v := oct[k][i]
+			v := sc.oct[k][i]
 			if v < 0 || v > 255 {
 				return out[:0], ar, ErrTreeCorrupt
 			}

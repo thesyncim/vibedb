@@ -1288,11 +1288,11 @@ func TestCompressedOpsNewFastPaths(t *testing.T) {
 	nullBuf[0] = 0b0000_0001
 	nullBuf[8] = 0b0000_0010 // row 65 null
 	ci := stripeColInfo{rows: len(vals), hasNulls: true, nullData: nullBuf[:]}
-	got := filterInt64SliceRange(&ci, vals, 0, len(vals), math.MinInt64, math.MaxInt64, true, true, nil)
+	got := ci.filterInt64SliceRange(vals, 0, len(vals), math.MinInt64, math.MaxInt64, true, true, nil)
 	if len(got) != len(vals)-2 {
 		t.Fatalf("full signed range got %d rows, want %d", len(got), len(vals)-2)
 	}
-	got = filterInt64SliceRange(&ci, vals, 0, len(vals), -10, 10, true, true, got[:0])
+	got = ci.filterInt64SliceRange(vals, 0, len(vals), -10, 10, true, true, got[:0])
 	var want []uint32
 	for i, v := range vals {
 		if !ci.isNull(i) && v >= -10 && v <= 10 {

@@ -443,7 +443,7 @@ func (p *Program) Fingerprint() uint64 {
 }
 
 // CheckBounds validates caller-owned slices against the program before execution.
-func CheckBounds(p *Program, in *EvalInput) error {
+func (p *Program) CheckBounds(in *EvalInput) error {
 	if p == nil || in == nil {
 		return ErrBounds
 	}

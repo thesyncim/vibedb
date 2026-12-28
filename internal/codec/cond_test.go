@@ -3,12 +3,13 @@ package codec
 import (
 	"encoding/binary"
 	"errors"
-	"hash/crc32"
 	"math/bits"
 	"math/rand/v2"
 	"runtime/debug"
 	"slices"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/crc32c"
 )
 
 func condRaceEnabled() bool {
@@ -34,7 +35,7 @@ func verifyCondRoundTrip(t *testing.T, model *CondModel, cols [][]uint32, edgeId
 	if e.ParentCount == 2 {
 		p1 = cols[e.Parent1]
 	}
-	cc, err := EncodeCondColumn(e, cols[edgeIdx], p0, p1)
+	cc, err := e.EncodeColumn(cols[edgeIdx], p0, p1)
 	if err != nil {
 		t.Fatalf("EncodeCondColumn(col %d): %v", edgeIdx, err)
 	}
@@ -271,7 +272,7 @@ func TestCondFailClosedCorruptionCyclesAndDepth(t *testing.T) {
 	// Valid CRC over bad version must fail closed.
 	copy(mut, raw)
 	mut[4] = 99
-	binary.LittleEndian.PutUint32(mut[len(mut)-4:], crc32.Checksum(mut[:len(mut)-4], condCRCTable))
+	binary.LittleEndian.PutUint32(mut[len(mut)-4:], crc32c.Checksum(mut[:len(mut)-4]))
 	if _, err := OpenCondModel(mut); err == nil {
 		t.Fatal("expected error for bad version with valid CRC")
 	}
@@ -349,7 +350,7 @@ func TestCondZeroAllocsWarmAndWholeTableReport(t *testing.T) {
 	if e.ParentCount == 2 {
 		p1 = cols[e.Parent1]
 	}
-	cc, err := EncodeCondColumn(e, cols[5], p0, p1)
+	cc, err := e.EncodeColumn(cols[5], p0, p1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,12 +384,12 @@ func BenchmarkCond64k(b *testing.B) {
 	if ePlan.ParentCount == 2 {
 		p1 = cols[ePlan.Parent1]
 	}
-	ccCond, err := EncodeCondColumn(ePlan, cols[5], p0, p1)
+	ccCond, err := ePlan.EncodeColumn(cols[5], p0, p1)
 	if err != nil {
 		b.Fatal(err)
 	}
 	eMarg := CondEdge{Child: 5, ChildCard: cards[5], BitWidth: uint8(bits.Len32(cards[5] - 1)), Parent0: cmdlNoParent, Parent1: cmdlNoParent}
-	ccMarg, err := EncodeCondColumn(&eMarg, cols[5], nil, nil)
+	ccMarg, err := eMarg.EncodeColumn(cols[5], nil, nil)
 	if err != nil {
 		b.Fatal(err)
 	}

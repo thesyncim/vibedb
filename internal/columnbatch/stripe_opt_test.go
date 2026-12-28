@@ -138,7 +138,7 @@ func TestStripeEncoderZeroAllocWarmAndPooled(t *testing.T) {
 		rawScratch: make([]byte, 0, stripeEncoderPoolMaxCap+1024),
 		lz4Scratch: make([]byte, 0, stripeEncoderPoolMaxCap+1024),
 	}
-	putStripeEncoder(oversized)
+	oversized.release()
 	if oversized.rawScratch != nil || oversized.lz4Scratch != nil {
 		t.Fatalf("expected oversized scratch buffers to be released on pool return")
 	}

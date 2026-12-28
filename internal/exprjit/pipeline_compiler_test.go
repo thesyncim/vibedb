@@ -37,7 +37,7 @@ func refBitsetHas(words []uint64, logicalBits uint64, id int64) bool {
 	return (words[u>>6] & (uint64(1) << (u & 63))) != 0
 }
 
-func refColNull(cols *PipelineCols, c, r int) bool {
+func (cols *PipelineCols) refNull(c, r int) bool {
 	n := cols.ColNulls[c]
 	return len(n) > 0 && (n[r>>6]&(uint64(1)<<(uint(r)&63))) != 0
 }
@@ -47,7 +47,7 @@ func refEvalRow(nodes []Node, cols *PipelineCols, bs *PipelineBitsets, r int, ou
 		switch n.Op {
 		case OpColRef:
 			c := int(n.Col)
-			if refColNull(cols, c, r) {
+			if cols.refNull(c, r) {
 				out[i] = refCell{isNull: true}
 			} else {
 				out[i] = refCell{kind: 1, i64: cols.Cols[c][r]}
@@ -56,7 +56,7 @@ func refEvalRow(nodes []Node, cols *PipelineCols, bs *PipelineBitsets, r int, ou
 			out[i] = refCell{kind: 1, i64: n.Imm}
 		case OpF64ColRef:
 			c := int(n.Col)
-			if refColNull(cols, c, r) {
+			if cols.refNull(c, r) {
 				out[i] = refCell{isNull: true}
 			} else {
 				out[i] = refCell{kind: 2, f64: cols.F64Cols[c][r]}
@@ -245,7 +245,7 @@ func refExecPipeline(spec PipelineSpec, cols *PipelineCols, bs *PipelineBitsets,
 			}
 		case PipelineSinkHashGroupSum:
 			v := cells[spec.ValueNode]
-			if !v.isNull && !refColNull(cols, spec.GroupCol, r) {
+			if !v.isNull && !cols.refNull(spec.GroupCol, r) {
 				k := cols.Cols[spec.GroupCol][r]
 				prev := res.groups[k]
 				prev[0] += v.i64
@@ -262,7 +262,7 @@ func refExecPipeline(spec PipelineSpec, cols *PipelineCols, bs *PipelineBitsets,
 		case PipelineSinkDirectPGv3:
 			res.count++
 			for i, wc := range spec.WireCols {
-				if refColNull(cols, wc.ColIdx, r) {
+				if cols.refNull(wc.ColIdx, r) {
 					rowCells[i] = refCell{isNull: true}
 					continue
 				}

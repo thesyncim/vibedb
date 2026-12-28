@@ -148,7 +148,7 @@ func TestARM64NEONExpandedBetweenAndProjections(t *testing.T) {
 		if !EligibleForARM64NEON(vp) {
 			t.Fatalf("%s expected EligibleForARM64NEON", tc.name)
 		}
-		wNeon, _, err := EmitARM64NEON(vp)
+		wNeon, _, err := vp.EmitARM64NEON()
 		if err != nil {
 			t.Fatalf("%s EmitARM64NEON: %v", tc.name, err)
 		}
@@ -195,10 +195,10 @@ func TestARM64NEONExpandedBetweenAndProjections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !EligibleForARM64F64NEON(vpSqrt) {
+	if !vpSqrt.EligibleForARM64F64NEON() {
 		t.Fatal("expected OpF64Sqrt SinkProjectF64 eligible for ARM64 F64 NEON")
 	}
-	wSqrt, _, err := EmitARM64F64NEON(vpSqrt)
+	wSqrt, _, err := vpSqrt.EmitARM64F64NEON()
 	if err != nil {
 		t.Fatalf("EmitARM64F64NEON sqrt: %v", err)
 	}
@@ -258,7 +258,7 @@ func TestARM64NoNullBitmaskBatchingAndSwappedConst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wBM, _, err := EmitARM64NoNull(vpBM)
+	wBM, _, err := vpBM.EmitARM64NoNull()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +299,7 @@ func TestARM64NoNullBitmaskBatchingAndSwappedConst(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wSwap, _, err := EmitARM64NoNull(vpSwap)
+	wSwap, _, err := vpSwap.EmitARM64NoNull()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -433,7 +433,7 @@ func TestARM64NEONMultiPredicateScalarHoistedConsts(t *testing.T) {
 		if !EligibleForARM64NEON(vp) {
 			t.Fatalf("%s expected EligibleForARM64NEON", tc.name)
 		}
-		wNeon, _, err := EmitARM64NEON(vp)
+		wNeon, _, err := vp.EmitARM64NEON()
 		if err != nil {
 			t.Fatalf("%s EmitARM64NEON: %v", tc.name, err)
 		}

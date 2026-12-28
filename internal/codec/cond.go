@@ -2,7 +2,6 @@ package codec
 
 import (
 	"encoding/binary"
-	"hash/crc32"
 	"sort"
 )
 
@@ -18,14 +17,9 @@ import (
 //   - Every serialized CNCD frame ends with a Castagnoli CRC32C trailer and
 //     validates exact lengths and bounds on open (fail-closed).
 const (
-	cncdMagic0 = 'C'
-	cncdMagic1 = 'N'
-	cncdMagic2 = 'C'
-	cncdMagic3 = 'D'
-
-	cncdVersion    uint8 = 1
-	cncdHeaderLen        = 28
-	cncdTrailerLen       = 4
+	cncdMagic           = "CNCD"
+	cncdVersion   uint8 = 1
+	cncdHeaderLen       = 28
 )
 
 // CondPatch records one exact exception row whose context-sorted rank did not
@@ -36,7 +30,7 @@ type CondPatch struct {
 }
 
 // CondColumn is an encoded conditioned column view. Immutable once created by
-// EncodeCondColumnInto or OpenCondColumn; safe for concurrent read-only use.
+// CondEdge.EncodeColumn or OpenCondColumn; safe for concurrent read-only use.
 type CondColumn struct {
 	Rows        uint32
 	CardY       uint32
@@ -66,10 +60,10 @@ func condMask(bw uint8) uint64 {
 	return (uint64(1) << bw) - 1
 }
 
-// EncodeCondColumn encodes childCodes under edge into a compact CondColumn.
+// EncodeColumn encodes childCodes under edge into a compact CondColumn.
 // When edge.ParentCount == 0, childCodes are stored directly as flat BitWidth
 // codes with zero patches.
-func EncodeCondColumn(edge *CondEdge, childCodes, p0Codes, p1Codes []uint32) (*CondColumn, error) {
+func (edge *CondEdge) EncodeColumn(childCodes, p0Codes, p1Codes []uint32) (*CondColumn, error) {
 	if edge == nil {
 		return nil, ErrCondInvalid
 	}
@@ -425,7 +419,7 @@ func (c *CondColumn) MarshalInto(dst []byte) ([]byte, error) {
 		return nil, ErrCondInvalid
 	}
 	start := len(dst)
-	dst = append(dst, cncdMagic0, cncdMagic1, cncdMagic2, cncdMagic3, cncdVersion, c.BitWidth, c.ParentCount, 0)
+	dst = append(dst, cncdMagic[0], cncdMagic[1], cncdMagic[2], cncdMagic[3], cncdVersion, c.BitWidth, c.ParentCount, 0)
 	dst = binary.LittleEndian.AppendUint32(dst, c.Rows)
 	dst = binary.LittleEndian.AppendUint32(dst, c.CardY)
 	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(c.PackedRanks)))
@@ -437,35 +431,29 @@ func (c *CondColumn) MarshalInto(dst []byte) ([]byte, error) {
 		dst = binary.LittleEndian.AppendUint32(dst, p.Row)
 		dst = binary.LittleEndian.AppendUint32(dst, p.Code)
 	}
-	crc := crc32.Checksum(dst[start:], condCRCTable)
-	dst = binary.LittleEndian.AppendUint32(dst, crc)
-	return dst, nil
+	return appendFrameCRC(dst, start), nil
 }
 
 // OpenCondColumn validates a CNCD frame (magic, version, CRC32C, exact lengths,
 // sorted patch rows, bounds) and binds it to edge.
 func OpenCondColumn(src []byte, edge *CondEdge) (*CondColumn, error) {
 	cc := &CondColumn{}
-	if err := OpenCondColumnInto(cc, src, edge); err != nil {
+	if err := cc.Open(src, edge); err != nil {
 		return nil, err
 	}
 	return cc, nil
 }
 
-// OpenCondColumnInto validates a CNCD frame and populates dst, reusing
+// Open validates a CNCD frame and populates dst, reusing
 // dst.Patches for 0 B/op, 0 allocs/op warm opens.
-func OpenCondColumnInto(dst *CondColumn, src []byte, edge *CondEdge) error {
-	if dst == nil || edge == nil || len(src) < cncdHeaderLen+cncdTrailerLen {
+func (dst *CondColumn) Open(src []byte, edge *CondEdge) error {
+	if dst == nil || edge == nil || len(src) < cncdHeaderLen+frameCRCLen {
 		return ErrCondCorrupt
 	}
-	if src[0] != cncdMagic0 || src[1] != cncdMagic1 || src[2] != cncdMagic2 || src[3] != cncdMagic3 {
+	if string(src[:4]) != cncdMagic || src[4] != cncdVersion || src[7] != 0 {
 		return ErrCondCorrupt
 	}
-	if src[4] != cncdVersion || src[7] != 0 {
-		return ErrCondCorrupt
-	}
-	wantCRC := binary.LittleEndian.Uint32(src[len(src)-cncdTrailerLen:])
-	if crc32.Checksum(src[:len(src)-cncdTrailerLen], condCRCTable) != wantCRC {
+	if !validCRC(src) {
 		return ErrCondCorrupt
 	}
 	bw := src[5]
@@ -488,7 +476,7 @@ func OpenCondColumnInto(dst *CondColumn, src []byte, edge *CondEdge) error {
 		return ErrCondCorrupt
 	}
 	bodyLen := uint64(packedLen) + uint64(bmLen) + uint64(patchCount)*8
-	if uint64(cncdHeaderLen)+bodyLen+uint64(cncdTrailerLen) != uint64(len(src)) {
+	if uint64(cncdHeaderLen)+bodyLen+uint64(frameCRCLen) != uint64(len(src)) {
 		return ErrCondCorrupt
 	}
 	off := cncdHeaderLen

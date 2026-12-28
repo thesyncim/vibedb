@@ -5,7 +5,6 @@ package exprjit
 import (
 	"math"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -23,20 +22,24 @@ import (
 
 func callJITCode(codePtr, argsPtr uintptr)
 
-// NativeJITSupported reports whether native W^X execution is compiled in.
-func NativeJITSupported() bool { return true }
+type execMapping struct {
+	base     uintptr
+	allocLen uintptr
+}
 
-type execEntry struct {
-	fp            uint64
-	vp            *VerifiedProgram
-	base          uintptr
-	allocLen      uintptr
-	trackID       uint64
-	codePtr       uintptr
-	codeNoNullPtr uintptr
-	native        bool
-	refs          atomic.Int64
-	lastUse       atomic.Uint64
+func (m *execMapping) size() int { return int(m.allocLen) }
+func nativePageSize() int        { return 4096 }
+
+func (e *execEntry) mapCode(code, noNullCode []byte, pageSize int) error {
+	var err error
+	e.base, e.allocLen, e.trackID, e.codePtr, e.codeNoNullPtr, err = mapWXWindowsPair(code, noNullCode, pageSize)
+	return err
+}
+
+func (cp *CompiledPacked) mapCode(code []byte) error {
+	var err error
+	cp.base, cp.allocLen, cp.trackID, _, _, err = mapWXWindowsPair(code, nil, nativePageSize())
+	return err
 }
 
 func (e *execEntry) release() {
@@ -53,40 +56,6 @@ func (e *execEntry) release() {
 	}
 }
 
-func (e *execEntry) dropRef() {
-	if e != nil && e.refs.Add(-1) == 0 {
-		e.release()
-	}
-}
-
-// CompiledProgram is an immutable handle to a verified native (or fallback
-// interpreted) expression program. Safe for concurrent Eval across goroutines.
-type CompiledProgram struct {
-	entry    *execEntry
-	vp       *VerifiedProgram
-	released atomic.Bool
-}
-
-// Release drops this handle's reference to the backing executable mapping.
-func (cp *CompiledProgram) Release() {
-	if cp != nil && cp.released.CompareAndSwap(false, true) {
-		runtime.SetFinalizer(cp, nil)
-		cp.entry.dropRef()
-	}
-}
-
-func newCompiledHandle(e *execEntry) *CompiledProgram {
-	e.refs.Add(1)
-	cp := &CompiledProgram{entry: e, vp: e.vp}
-	runtime.SetFinalizer(cp, func(c *CompiledProgram) { c.Release() })
-	return cp
-}
-
-// IsNative reports whether cp executes verified native machine code.
-func (cp *CompiledProgram) IsNative() bool {
-	return cp != nil && cp.entry != nil && cp.entry.native
-}
-
 // Eval executes cp in MorselRows chunks with 0 B/op and 0 allocs/op warm.
 func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if cp == nil || cp.vp == nil || res == nil {
@@ -98,12 +67,12 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	}
 	if !cp.IsNative() {
 		if cp.vp.Program.Sink == SinkTopKF64 {
-			return evalTopKF64Fast(&cp.vp.Program, in, res)
+			return cp.vp.Program.evalTopKF64Fast(in, res)
 		}
 		return EvalInterpreted(&cp.vp.Program, in, res)
 	}
 	p := &cp.vp.Program
-	if err := CheckBounds(p, in); err != nil {
+	if err := p.CheckBounds(in); err != nil {
 		return err
 	}
 	if in.RowCount == 0 {
@@ -246,236 +215,11 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	return nil
 }
 
-// CodeCache manages bounded W^X VirtualAlloc executable pages on Windows.
-type CodeCache struct {
-	mu       sync.Mutex
-	maxBytes int
-	used     int
-	clock    uint64
-	closed   bool
-	entries  map[uint64]*execEntry
-	pageSize int
-}
-
-// NewCodeCache creates a bounded W^X code cache (<= 0 selects DefaultCodeCacheBytes = 4 MiB).
-func NewCodeCache(maxBytes int) *CodeCache {
-	if maxBytes <= 0 {
-		maxBytes = DefaultCodeCacheBytes
-	}
-	return &CodeCache{
-		maxBytes: maxBytes,
-		entries:  make(map[uint64]*execEntry),
-		pageSize: 4096,
-	}
-}
-
-// EntryCount returns the number of cached programs.
-func (c *CodeCache) EntryCount() int {
-	c.mu.Lock()
-	n := len(c.entries)
-	c.mu.Unlock()
-	return n
-}
-
-// UsedBytes returns total executable mapping bytes currently retained.
-func (c *CodeCache) UsedBytes() int {
-	c.mu.Lock()
-	u := c.used
-	c.mu.Unlock()
-	return u
-}
-
-// Close releases all retained executable allocations.
-func (c *CodeCache) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return nil
-	}
-	c.closed = true
-	for k, e := range c.entries {
-		delete(c.entries, k)
-		e.dropRef()
-	}
-	c.used = 0
-	return nil
-}
-
-// Compile verifies p, emits native machine code, verifies it statically, maps
-// it W^X via VirtualAlloc(RW) -> VirtualProtect(RX) -> FlushInstructionCache,
-// runs the oracle self-check, and caches it by Fingerprint().
-func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
-	vp, err := VerifyIR(p)
-	if err != nil {
-		return nil, err
-	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return nil, ErrCacheClosed
-	}
-	if e, ok := c.entries[vp.FP]; ok {
-		c.clock++
-		e.lastUse.Store(c.clock)
-		cp := newCompiledHandle(e)
-		c.mu.Unlock()
-		return cp, nil
-	}
-	c.mu.Unlock()
-
-	if vp.Program.Sink == SinkTopKF64 {
-		e := &execEntry{fp: vp.FP, vp: vp, native: false}
-		return &CompiledProgram{entry: e, vp: vp}, nil
-	}
-	optP, optErr := Optimize(&vp.Program)
-	optVP := vp
-	if optErr == nil {
-		if ovp, verr := VerifyIR(optP); verr == nil {
-			optVP = ovp
-		}
-	}
-
-	raw, noNullRaw, err := emitAndVerifyHost(optVP)
-	if err != nil {
-		return nil, err
-	}
-	base, allocLen, trackID, codePtr, noNullPtr, err := mapWXWindowsPair(raw, noNullRaw, c.pageSize)
-	if err != nil {
-		e := &execEntry{fp: vp.FP, vp: vp, native: false}
-		return &CompiledProgram{entry: e, vp: vp}, nil
-	}
-
-	e := &execEntry{
-		fp:            vp.FP,
-		vp:            optVP,
-		base:          base,
-		allocLen:      allocLen,
-		trackID:       trackID,
-		codePtr:       codePtr,
-		codeNoNullPtr: noNullPtr,
-		native:        true,
-	}
-	e.refs.Store(1)
-	probe := &CompiledProgram{entry: e, vp: optVP}
-	// Self-check optimized native code directly against the UNOPTIMIZED oracle vp.
-	if err := VerifyCompiledAgainstOracle(probe, vp); err != nil {
-		e.dropRef()
-		fb := &execEntry{fp: vp.FP, vp: vp, native: false}
-		return &CompiledProgram{entry: fb, vp: vp}, nil
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		e.dropRef()
-		return nil, ErrCacheClosed
-	}
-	if existing, ok := c.entries[vp.FP]; ok {
-		e.dropRef()
-		c.clock++
-		existing.lastUse.Store(c.clock)
-		return newCompiledHandle(existing), nil
-	}
-	for c.used+int(allocLen) > c.maxBytes && len(c.entries) > 0 {
-		var victimKey uint64
-		var victimUse uint64 = ^uint64(0)
-		for k, ve := range c.entries {
-			if lu := ve.lastUse.Load(); lu < victimUse {
-				victimUse = lu
-				victimKey = k
-			}
-		}
-		v := c.entries[victimKey]
-		c.used -= int(v.allocLen)
-		delete(c.entries, victimKey)
-		v.dropRef()
-	}
-	c.clock++
-	e.lastUse.Store(c.clock)
-	c.entries[vp.FP] = e
-	c.used += int(allocLen)
-	return newCompiledHandle(e), nil
-}
-
-func emitAndVerifyHost(vp *VerifiedProgram) ([]byte, []byte, error) {
-	switch runtime.GOARCH {
-	case "arm64":
-		if vp.Program.Sink == SinkHashGroupSum {
-			_, raw, noNullRaw, err := EmitARM64Hash(vp)
-			return raw, noNullRaw, err
-		}
-		if vp.UsesF64 {
-			_, raw, err := EmitARM64F64(vp)
-			if err != nil {
-				return nil, nil, err
-			}
-			if EligibleForARM64F64NEON(vp) {
-				if _, neonRaw, nerr := EmitARM64F64NEON(vp); nerr == nil {
-					return raw, neonRaw, nil
-				}
-			}
-			return raw, nil, nil
-		}
-		_, raw, err := EmitARM64(vp)
-		if err != nil {
-			return nil, nil, err
-		}
-		if EligibleForARM64NEON(vp) {
-			if _, neonRaw, nerr := EmitARM64NEON(vp); nerr == nil {
-				return raw, neonRaw, nil
-			}
-		}
-		if _, noNullRaw, nerr := EmitARM64NoNull(vp); nerr == nil {
-			return raw, noNullRaw, nil
-		}
-		return raw, nil, nil
-	case "amd64":
-		if vp.Program.Sink == SinkHashGroupSum {
-			raw, err := EmitAMD64Hash(vp)
-			return raw, nil, err
-		}
-		if vp.UsesF64 {
-			raw, err := EmitAMD64F64(vp)
-			if err != nil {
-				return nil, nil, err
-			}
-			if hostHasAVX2() && EligibleForAMD64F64AVX2(vp) {
-				if avxRaw, aerr := EmitAMD64F64AVX2(vp); aerr == nil {
-					return raw, avxRaw, nil
-				}
-			}
-			return raw, nil, nil
-		}
-		raw, err := EmitAMD64(vp)
-		if err != nil {
-			return nil, nil, err
-		}
-		if hostHasAVX2() && EligibleForAMD64AVX2(vp) {
-			if avxRaw, aerr := EmitAMD64AVX2(vp); aerr == nil {
-				return raw, avxRaw, nil
-			}
-		}
-		if noNullRaw, nerr := EmitAMD64NoNull(vp); nerr == nil {
-			return raw, noNullRaw, nil
-		}
-		return raw, nil, nil
-	default:
-		return nil, nil, ErrUnsupported
-	}
-}
-
 var procRtlMoveMemory = windows.NewLazySystemDLL("kernel32.dll").NewProc("RtlMoveMemory")
 
 func mapWXWindowsPair(code, noNullCode []byte, pageSize int) (uintptr, uintptr, uint64, uintptr, uintptr, error) {
-	if pageSize <= 0 {
-		pageSize = 4096
-	}
-	noNullOff := (len(code) + 15) &^ 15
-	total := len(code)
-	if len(noNullCode) > 0 {
-		total = noNullOff + len(noNullCode)
-	}
-	allocLen := uintptr((total + pageSize - 1) &^ (pageSize - 1))
+	noNullOff, total, size := codeLayout(code, noNullCode, pageSize)
+	allocLen := uintptr(size)
 	if allocLen == 0 {
 		return 0, 0, 0, 0, 0, ErrVerifyRejected
 	}
@@ -537,44 +281,6 @@ func (cp *CompiledPacked) Release() {
 			cp.native = false
 		}
 	}
-}
-
-// CompilePacked builds, verifies, maps W^X, and self-checks a packed-column kernel.
-func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
-	pl, err := buildPackedPlan(q)
-	if err != nil {
-		return nil, err
-	}
-	if pl.kind == packedAlwaysFalse {
-		return &CompiledPacked{q: q, pl: pl, native: false}, nil
-	}
-	var raw []byte
-	switch runtime.GOARCH {
-	case "arm64":
-		_, raw, err = EmitARM64Packed(pl)
-	case "amd64":
-		if hostHasAVX2() {
-			raw, err = EmitAMD64Packed(pl)
-		} else {
-			return &CompiledPacked{q: q, pl: pl, native: false}, nil
-		}
-	default:
-		return &CompiledPacked{q: q, pl: pl, native: false}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	base, allocLen, trackID, _, _, merr := mapWXWindowsPair(raw, nil, 4096)
-	if merr != nil {
-		return &CompiledPacked{q: q, pl: pl, native: false}, nil
-	}
-	cp := &CompiledPacked{q: q, pl: pl, base: base, allocLen: allocLen, trackID: trackID, native: true}
-	if err := verifyPackedSelfCheck(q, cp.Eval); err != nil {
-		cp.Release()
-		return &CompiledPacked{q: q, pl: pl, native: false}, nil
-	}
-	runtime.SetFinalizer(cp, func(c *CompiledPacked) { c.Release() })
-	return cp, nil
 }
 
 // Eval evaluates q directly over compressed bytes with 0 B/op and 0 allocs/op warm.

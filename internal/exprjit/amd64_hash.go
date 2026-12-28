@@ -8,7 +8,7 @@ import (
 // EmitAMD64Hash compiles a verified SinkHashGroupSum program into AMD64 machine
 // code with a bounded linear-probing loop (step < hashCap), verified by
 // VerifyAMD64HashCode. Uses caller-saved registers {RAX, RCX, RDX, RSI, RDI, R8..R11}.
-func EmitAMD64Hash(vp *VerifiedProgram) ([]byte, error) {
+func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	if vp == nil || vp.Program.Sink != SinkHashGroupSum {
 		return nil, ErrInvalidIR
 	}
@@ -538,10 +538,7 @@ func EmitAMD64Hash(vp *VerifiedProgram) ([]byte, error) {
 	a.patchRel32(earlyRet, len(a.b))
 	a.emit(0xC3)
 
-	if err := VerifyAMD64HashCode(a.b); err != nil {
-		return nil, fmt.Errorf("%w: %v", err, len(a.b))
-	}
-	return a.b, nil
+	return a.finalize(VerifyAMD64HashCode, "amd64-hash")
 }
 
 // VerifyAMD64HashCode statically validates an AMD64 SinkHashGroupSum stream.

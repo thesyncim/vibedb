@@ -129,7 +129,7 @@ func TestEncDictBytesAndInt64RoundTrip(t *testing.T) {
 	iDst.hasNulls = iCol.hasNulls
 	iDst.Rows = 256
 	var b Batch
-	if err := decodeDictInt64Column(&b, &iDst, 256, dhInt); err != nil {
+	if err := b.decodeDictInt64Column(&iDst, 256, dhInt); err != nil {
 		t.Fatalf("decodeDictInt64Column: %v", err)
 	}
 	for i := 0; i < 256; i++ {

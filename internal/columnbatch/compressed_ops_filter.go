@@ -10,8 +10,7 @@ import (
 // [lo, hi] (respecting hasLo/hasHi) and is non-null in ci.
 // For bounded ranges, uses overflow-free unsigned subtraction plus 8-lane
 // branchless bitmask construction to eliminate branch mispredictions.
-func filterInt64SliceRange(
-	ci *stripeColInfo,
+func (ci *stripeColInfo) filterInt64SliceRange(
 	vals []int64,
 	start, end int,
 	lo, hi int64,
@@ -64,7 +63,7 @@ func filterInt64SliceRange(
 	}
 
 	if !hasLo && !hasHi {
-		return emitNonNullRange(ci, start, end, dst)
+		return ci.emitNonNullRange(start, end, dst)
 	}
 
 	// Single-sided range: lo <= v or v <= hi.
@@ -215,7 +214,7 @@ func filterInt64DenseBounded(vals []int64, start, end int, loU, span uint64, dst
 
 // filterCodesRangeU32 appends non-null row indices i in [0, rows) where loU <= codes[i] <= hiU,
 // returning ErrCorruptStream if any non-null code >= dictCount.
-func filterCodesRangeU32(ci *stripeColInfo, codes []uint32, rows, dictCount int, loU, hiU uint32, dst []uint32) ([]uint32, error) {
+func (ci *stripeColInfo) filterCodesRangeU32(codes []uint32, rows, dictCount int, loU, hiU uint32, dst []uint32) ([]uint32, error) {
 	dcU := uint32(dictCount)
 	span := hiU - loU
 	if ci == nil || !ci.hasNulls {
@@ -277,11 +276,10 @@ func FilterEncodedInt64Range(
 	if err != nil {
 		return dst, false, err
 	}
-	return filterEncodedInt64RangeCol(ci, lo, hi, hasLo, hasHi, dst, sc)
+	return ci.filterInt64Range(lo, hi, hasLo, hasHi, dst, sc)
 }
 
-func filterEncodedInt64RangeCol(
-	ci stripeColInfo,
+func (ci *stripeColInfo) filterInt64Range(
 	lo, hi int64,
 	hasLo, hasHi bool,
 	dst []uint32,
@@ -297,7 +295,7 @@ func filterEncodedInt64RangeCol(
 		return dst, true, nil
 	}
 	if !hasLo && !hasHi {
-		return emitAllNonNull(&ci, dst), true, nil
+		return ci.emitAllNonNull(dst), true, nil
 	}
 
 	switch ci.enc {
@@ -307,7 +305,7 @@ func filterEncodedInt64RangeCol(
 		}
 		v := int64(binary.LittleEndian.Uint64(ci.data))
 		if (!hasLo || v >= lo) && (!hasHi || v <= hi) {
-			return emitAllNonNull(&ci, dst), true, nil
+			return ci.emitAllNonNull(dst), true, nil
 		}
 		return dst, true, nil
 
@@ -416,9 +414,9 @@ func filterEncodedInt64RangeCol(
 			return dst, true, nil
 		}
 		if codeLo == 0 && codeHi == v.dictCount-1 {
-			return emitAllNonNull(&ci, dst), true, nil
+			return ci.emitAllNonNull(dst), true, nil
 		}
-		if swarDst, handled, err := swarFilterPacked(&ci, v.packed, ci.rows, v.bw, uint32(codeLo), uint32(codeHi), uint32(v.dictCount-1), dst); handled {
+		if swarDst, handled, err := ci.swarFilterPacked(v.packed, ci.rows, v.bw, uint32(codeLo), uint32(codeHi), uint32(v.dictCount-1), dst); handled {
 			return swarDst, true, err
 		}
 		var codes []uint32
@@ -428,7 +426,7 @@ func filterEncodedInt64RangeCol(
 			codes = make([]uint32, ci.rows)
 		}
 		unpackUint32(codes, v.packed, v.bw)
-		dst, err = filterCodesRangeU32(&ci, codes, ci.rows, v.dictCount, uint32(codeLo), uint32(codeHi), dst)
+		dst, err = ci.filterCodesRangeU32(codes, ci.rows, v.dictCount, uint32(codeLo), uint32(codeHi), dst)
 		return dst, true, err
 
 	case EncDeltaFOR:
@@ -450,7 +448,7 @@ func filterEncodedInt64RangeCol(
 			}
 			vals := sc.ensureI64(ci.rows)
 			unpackFORInt64(vals, packed, base, bw)
-			return filterInt64SliceRange(&ci, vals, 0, ci.rows, lo, hi, hasLo, hasHi, dst), true, nil
+			return ci.filterInt64SliceRange(vals, 0, ci.rows, lo, hi, hasLo, hasHi, dst), true, nil
 		}
 		maxU := uint64((1 << uint(bw)) - 1)
 		uLo := uint64(0)
@@ -475,17 +473,14 @@ func filterEncodedInt64RangeCol(
 			return dst, true, nil
 		}
 		if uLo == 0 && uHi == maxU {
-			return emitAllNonNull(&ci, dst), true, nil
+			return ci.emitAllNonNull(dst), true, nil
 		}
-		swarDst, handled, err := swarFilterPacked(&ci, packed, ci.rows, bw, uint32(uLo), uint32(uHi), uint32(maxU), dst)
+		swarDst, handled, err := ci.swarFilterPacked(packed, ci.rows, bw, uint32(uLo), uint32(uHi), uint32(maxU), dst)
 		return swarDst, handled, err
 
 	case EncRLE:
-		if len(ci.data) < 4 {
-			return dst, false, ErrCorruptStream
-		}
-		runs := int(binary.LittleEndian.Uint32(ci.data[0:4]))
-		if runs <= 0 || runs > ci.rows || len(ci.data) != 4+runs*10 {
+		runs := numericRunCount(ci.data, ci.rows)
+		if runs == 0 {
 			return dst, false, ErrCorruptStream
 		}
 		row := 0
@@ -498,7 +493,7 @@ func filterEncodedInt64RangeCol(
 				return dst, false, ErrCorruptStream
 			}
 			if (!hasLo || v >= lo) && (!hasHi || v <= hi) {
-				dst = emitNonNullRange(&ci, row, row+runLen, dst)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 		}
@@ -530,11 +525,10 @@ func FilterEncodedFloat64Range(
 	if err != nil {
 		return dst, false, err
 	}
-	return filterEncodedFloat64RangeCol(ci, lo, hi, hasLo, hasHi, dst, sc)
+	return ci.filterFloat64Range(lo, hi, hasLo, hasHi, dst, sc)
 }
 
-func filterEncodedFloat64RangeCol(
-	ci stripeColInfo,
+func (ci *stripeColInfo) filterFloat64Range(
 	lo, hi float64,
 	hasLo, hasHi bool,
 	dst []uint32,
@@ -573,16 +567,13 @@ func filterEncodedFloat64RangeCol(
 		}
 		v := math.Float64frombits(binary.LittleEndian.Uint64(ci.data))
 		if matchF64(v) {
-			return emitAllNonNull(&ci, dst), true, nil
+			return ci.emitAllNonNull(dst), true, nil
 		}
 		return dst, true, nil
 
 	case EncRLE:
-		if len(ci.data) < 4 {
-			return dst, false, ErrCorruptStream
-		}
-		runs := int(binary.LittleEndian.Uint32(ci.data[0:4]))
-		if runs <= 0 || runs > ci.rows || len(ci.data) != 4+runs*10 {
+		runs := numericRunCount(ci.data, ci.rows)
+		if runs == 0 {
 			return dst, false, ErrCorruptStream
 		}
 		row := 0
@@ -595,7 +586,7 @@ func filterEncodedFloat64RangeCol(
 				return dst, false, ErrCorruptStream
 			}
 			if matchF64(v) {
-				dst = emitNonNullRange(&ci, row, row+runLen, dst)
+				dst = ci.emitNonNullRange(row, row+runLen, dst)
 			}
 			row += runLen
 		}
@@ -675,7 +666,7 @@ func filterEncodedFloat64RangeCol(
 			segStart := 0
 			for k := 0; k < m.excCount; k++ {
 				exc := int(binary.LittleEndian.Uint32(m.excIdx[k*4 : k*4+4]))
-				dst = emitNonNullRange(&ci, segStart, exc, dst)
+				dst = ci.emitNonNullRange(segStart, exc, dst)
 				if !ci.isNull(exc) {
 					v := math.Float64frombits(binary.LittleEndian.Uint64(m.excBits[k*8 : k*8+8]))
 					if matchF64(v) {
@@ -684,7 +675,7 @@ func filterEncodedFloat64RangeCol(
 				}
 				segStart = exc + 1
 			}
-			return emitNonNullRange(&ci, segStart, ci.rows, dst), true, nil
+			return ci.emitNonNullRange(segStart, ci.rows, dst), true, nil
 		}
 
 		// Fast path 3: exception-free FOR with narrow bit-width -> pure-Go SWAR filter
@@ -709,7 +700,7 @@ func filterEncodedFloat64RangeCol(
 					uHi = diff
 				}
 			}
-			if swarDst, handled, err := swarFilterPacked(&ci, m.packed, ci.rows, m.bw, uint32(uLo), uint32(uHi), uint32(maxU), dst); handled {
+			if swarDst, handled, err := ci.swarFilterPacked(m.packed, ci.rows, m.bw, uint32(uLo), uint32(uHi), uint32(maxU), dst); handled {
 				return swarDst, true, err
 			}
 		}
@@ -726,7 +717,7 @@ func filterEncodedFloat64RangeCol(
 		segStart := 0
 		for k := 0; k < m.excCount; k++ {
 			exc := int(binary.LittleEndian.Uint32(m.excIdx[k*4 : k*4+4]))
-			dst = filterInt64SliceRange(&ci, mantissas, segStart, exc, mLo, mHi, mHasLo, mHasHi, dst)
+			dst = ci.filterInt64SliceRange(mantissas, segStart, exc, mLo, mHi, mHasLo, mHasHi, dst)
 			if !ci.isNull(exc) {
 				v := math.Float64frombits(binary.LittleEndian.Uint64(m.excBits[k*8 : k*8+8]))
 				if matchF64(v) {
@@ -735,7 +726,7 @@ func filterEncodedFloat64RangeCol(
 			}
 			segStart = exc + 1
 		}
-		dst = filterInt64SliceRange(&ci, mantissas, segStart, ci.rows, mLo, mHi, mHasLo, mHasHi, dst)
+		dst = ci.filterInt64SliceRange(mantissas, segStart, ci.rows, mLo, mHi, mHasLo, mHasHi, dst)
 		return dst, true, nil
 
 	default:

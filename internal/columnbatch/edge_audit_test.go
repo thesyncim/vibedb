@@ -216,6 +216,9 @@ func TestDecodeWideStripeChunkRowStartOverflow(t *testing.T) {
 	}
 	var dst Batch
 	var sc CompressedOpScratch
+	if err := DecodeWideStripeChunkInto(&dst, stripe, math.MaxInt, 1, nil); !errors.Is(err, ErrBoundsExceeded) {
+		t.Fatalf("without scratch, expected ErrBoundsExceeded for math.MaxInt rowStart, got %v", err)
+	}
 	if err := DecodeWideStripeChunkWithScratchInto(&dst, stripe, math.MaxInt, 1, nil, &sc); !errors.Is(err, ErrBoundsExceeded) {
 		t.Fatalf("expected ErrBoundsExceeded for math.MaxInt rowStart, got %v", err)
 	}
@@ -250,6 +253,7 @@ func TestAggregateEncodedTimeBucketDictRejectsInvalidSel(t *testing.T) {
 }
 
 func TestSWARFilterPackedBW1OversizedTail(t *testing.T) {
+	var noNulls *stripeColInfo
 	// 70 rows -> 9 bytes required; pass 16 extra trailing bytes filled with 0xFF.
 	packed := make([]byte, 25)
 	packed[0] = 0b00000101 // rows 0, 2 are 1
@@ -257,7 +261,7 @@ func TestSWARFilterPackedBW1OversizedTail(t *testing.T) {
 	for i := 9; i < len(packed); i++ {
 		packed[i] = 0xFF
 	}
-	got, handled, err := swarFilterPacked(nil, packed, 70, 1, 1, 1, 1, nil)
+	got, handled, err := noNulls.swarFilterPacked(packed, 70, 1, 1, 1, 1, nil)
 	if err != nil || !handled {
 		t.Fatalf("swarFilterPacked: handled=%v err=%v", handled, err)
 	}
@@ -275,7 +279,7 @@ func TestSWARFilterPackedBW1OversizedTail(t *testing.T) {
 	for i := 9; i < len(zeros); i++ {
 		zeros[i] = 0xFF
 	}
-	got0, handled, err := swarFilterPackedBitset(nil, zeros, 70, 1, []uint64{1}, 0, nil)
+	got0, handled, err := noNulls.swarFilterPackedBitset(zeros, 70, 1, []uint64{1}, 0, nil)
 	if err != nil || !handled || len(got0) != 70 {
 		t.Fatalf("swarFilterPackedBitset OOB: len=%d handled=%v err=%v", len(got0), handled, err)
 	}

@@ -1,7 +1,6 @@
 package exprjit
 
 import (
-	"fmt"
 	"math"
 )
 
@@ -233,7 +232,7 @@ func (a *rvAsm) loadImm64(rd uint32, v int64) {
 
 // EmitRISCV64 compiles a statically verified Program into verified RV64IM
 // machine code words (and their little-endian byte representation).
-func EmitRISCV64(vp *VerifiedProgram) ([]uint32, []byte, error) {
+func (vp *VerifiedProgram) EmitRISCV64() ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
@@ -836,15 +835,5 @@ func EmitRISCV64(vp *VerifiedProgram) ([]uint32, []byte, error) {
 	a.patchB(earlyRet, len(a.w))
 	a.emit(rvRET)
 
-	if err := VerifyRISCV64Code(a.w); err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", err, len(a.w))
-	}
-	raw := make([]byte, len(a.w)*4)
-	for i, w := range a.w {
-		raw[i*4] = byte(w)
-		raw[i*4+1] = byte(w >> 8)
-		raw[i*4+2] = byte(w >> 16)
-		raw[i*4+3] = byte(w >> 24)
-	}
-	return a.w, raw, nil
+	return finalizeWords(a.w, VerifyRISCV64Code, "rv64")
 }

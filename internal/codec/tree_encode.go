@@ -38,7 +38,7 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (Tr
 	consider(StratFORRANS, 0, 0, encodeFORBytes(vals, true, sc))
 	// 3. Delta + FOR + VRA1.
 	if n > 1 {
-		deltas := growInt64(sc.deltas, n)
+		deltas := resizeScratch(sc.deltas, n)
 		deltas[0] = vals[0]
 		for i := 1; i < n; i++ {
 			deltas[i] = vals[i] - vals[i-1]
@@ -51,7 +51,7 @@ func encodeBestInt64(vals []int64, prev []TreeColumn, sc *TreeEncodeScratch) (Tr
 		consider(StratDictRANS, 0, 0, dictCand)
 	}
 	// 5. Lossless inter-column predictors against earlier int64 columns.
-	res := growInt64(sc.res, n)
+	res := resizeScratch(sc.res, n)
 	sc.res = res
 	for pi := len(prev) - 1; pi >= 0; pi-- {
 		if prev[pi].Kind != TreeInt64 {
@@ -346,7 +346,7 @@ func encodeBestFloat64(vals []float64, sc *TreeEncodeScratch) (TreeStrategy, []b
 		consider(StratRANS, c)
 	}
 	// Exact float bit-dictionary + VRA1.
-	bitsArr := growInt64(sc.fltBits, n)
+	bitsArr := resizeScratch(sc.fltBits, n)
 	for i, v := range vals {
 		bitsArr[i] = int64(math.Float64bits(v))
 	}
@@ -355,7 +355,7 @@ func encodeBestFloat64(vals []float64, sc *TreeEncodeScratch) (TreeStrategy, []b
 		consider(StratDictRANS, dc)
 	}
 	// Exact decimal-scaled int64 (100% IEEE754 bit-exact roundtrip verified!).
-	scaled := growInt64(sc.fltScaled, n)
+	scaled := resizeScratch(sc.fltScaled, n)
 	sc.fltScaled = scaled
 	for _, scale := range [3]float64{100, 1000, 10000} {
 		exact := true
@@ -448,7 +448,7 @@ func encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32, sc *TreeE
 			prevColCodes := sc.prevStrCodesFlat[pi*nRows : (pi+1)*nRows]
 			sc.condCols[0], sc.condCols[1] = prevColCodes, codes
 			sc.condCards[0], sc.condCards[1] = prevCards[pi], card
-			if err := LearnCondModelInto(&sc.condModel, sc.condCols[:], sc.condCards[:], CondLearnOptions{}); err != nil || len(sc.condModel.Edges) < 2 {
+			if err := sc.condModel.Learn(sc.condCols[:], sc.condCards[:], CondLearnOptions{}); err != nil || len(sc.condModel.Edges) < 2 {
 				continue
 			}
 			m := &sc.condModel
@@ -456,7 +456,7 @@ func encodeBestBytes(rows [][]byte, ci, nRows int, prevCards []uint32, sc *TreeE
 			if edge.ParentCount != 1 {
 				continue
 			}
-			cc, err := EncodeCondColumn(&edge, codes, prevColCodes, nil)
+			cc, err := edge.EncodeColumn(codes, prevColCodes, nil)
 			if err != nil {
 				continue
 			}
@@ -581,7 +581,7 @@ func encodeDotQuadInto(rows [][]byte, sc *TreeEncodeScratch) ([]byte, bool) {
 		return nil, false
 	}
 	for k := range 4 {
-		sc.oct[k] = growInt64(sc.oct[k], n)
+		sc.oct[k] = resizeScratch(sc.oct[k], n)
 	}
 	for r, s := range rows {
 		if len(s) < 7 || len(s) > 15 {

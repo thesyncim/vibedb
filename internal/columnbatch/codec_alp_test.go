@@ -56,7 +56,7 @@ func TestEncALPRoundTripBitExact(t *testing.T) {
 	dst.Rows = rows
 
 	var batch Batch
-	if err := decodeALPColumn(&batch, &dst, rows, alpBytes); err != nil {
+	if err := batch.decodeALPColumn(&dst, rows, alpBytes); err != nil {
 		t.Fatalf("decodeALPColumn: %v", err)
 	}
 	for i := 0; i < rows; i++ {
@@ -77,7 +77,7 @@ func TestEncALPRoundTripBitExact(t *testing.T) {
 		if src.Cols[0].IsNull(idx) {
 			continue
 		}
-		if err := decodeALPRow(&batch, &rowCol, rows, idx, alpBytes); err != nil {
+		if err := batch.decodeALPRow(&rowCol, rows, idx, alpBytes); err != nil {
 			t.Fatalf("decodeALPRow(%d): %v", idx, err)
 		}
 		gotBits := math.Float64bits(rowCol.F64[0])
@@ -190,7 +190,7 @@ func TestEncALPFailClosed(t *testing.T) {
 			dst.Init(ColSpec{Name: "v", Type: TypeFloat64})
 			dst.resizeNulls(64)
 			var batch Batch
-			if err := decodeALPColumn(&batch, &dst, 64, tc.data); err == nil {
+			if err := batch.decodeALPColumn(&dst, 64, tc.data); err == nil {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})

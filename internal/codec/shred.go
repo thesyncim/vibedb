@@ -6,8 +6,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"github.com/thesyncim/vibedb/internal/crc32c"
-	"hash/crc32"
 	"math/bits"
 	"slices"
 	"strconv"
@@ -27,7 +25,6 @@ const (
 	shredModeShred uint8 = 1
 
 	shredHdrLen      = 28
-	shredCRCLen      = 4
 	shredFallbackTID = uint32(0xffffffff)
 
 	// SegKind identifies a template segment kind.
@@ -38,7 +35,6 @@ const (
 )
 
 var (
-	shredCRCTable = crc32c.Table
 	// ErrShredCorrupt reports any magic, version, CRC32C, or bounds failure.
 	ErrShredCorrupt = errors.New("codec: corrupt GSH1 shred frame")
 	// ErrShredRange reports an out-of-range row index on DecodeAtInto.
@@ -374,7 +370,7 @@ func MarshalShredWithScratchInto(dst []byte, rows [][]byte, sc *ShredEncodeScrat
 	if sc == nil {
 		sc = &ShredEncodeScratch{}
 	}
-	rawSize := uint64(shredHdrLen + shredCRCLen + (len(rows)+1)*4)
+	rawSize := uint64(shredHdrLen + frameCRCLen + (len(rows)+1)*4)
 	for _, r := range rows {
 		rawSize += uint64(len(r))
 	}
@@ -393,7 +389,7 @@ func encodeRawFrameInto(dst []byte, rows [][]byte) []byte {
 		dataLen += len(r)
 	}
 	bodyLen := (n+1)*4 + dataLen
-	total := shredHdrLen + bodyLen + shredCRCLen
+	total := shredHdrLen + bodyLen + frameCRCLen
 	out := growBytes(dst, total)
 	body := out[shredHdrLen : shredHdrLen+bodyLen]
 	off := 0
@@ -427,7 +423,7 @@ func encodeShredCandidate(rows [][]byte, sc *ShredEncodeScratch) []byte {
 		sig := templateSig(row, toks)
 		matched := -1
 		for tid := sc.sigHead[sig&mask]; tid >= 0; tid = sc.sigNext[tid] {
-			if sc.sigHash[tid] == sig && matchTemplate(&sc.templates[tid], sc.litArena, row, toks) {
+			if sc.sigHash[tid] == sig && sc.templates[tid].match(sc.litArena, row, toks) {
 				matched = int(tid)
 				break
 			}
@@ -691,14 +687,14 @@ func encodeShredCandidate(rows [][]byte, sc *ShredEncodeScratch) []byte {
 	}
 
 	sc.body = body
-	out := growBytes(sc.out, shredHdrLen+len(body)+shredCRCLen)
+	out := growBytes(sc.out, shredHdrLen+len(body)+frameCRCLen)
 	copy(out[shredHdrLen:], body)
 	writeShredHeaderAndCRCs(out, shredModeShred, tidBits, uint32(n), uint32(tplCount), uint32(len(fbRows)), uint32(len(body)))
 	sc.out = out
 	return out
 }
 
-func matchTemplate(bt *buildTemplate, litArena, row []byte, toks []rawTok) bool {
+func (bt *buildTemplate) match(litArena, row []byte, toks []rawTok) bool {
 	if len(bt.segs) != len(toks) {
 		return false
 	}
@@ -721,24 +717,17 @@ func matchTemplate(bt *buildTemplate, litArena, row []byte, toks []rawTok) bool 
 // Castagnoli CRC32C, template/segment/offset bounds) and returns a read-only view.
 func OpenShredFrame(data []byte) (*ShredFrame, error) {
 	f := new(ShredFrame)
-	if err := OpenShredFrameInto(f, data); err != nil {
+	if err := f.Open(data); err != nil {
 		return nil, err
 	}
 	return f, nil
 }
 
-// OpenShredFrameInto strictly validates a GSH1 frame and populates dst in place,
-// reusing dst's inline or previously grown slice backing arrays for 0 B/op,
+// Open strictly validates a GSH1 frame and populates f in place,
+// reusing f's inline or previously grown slice backing arrays for 0 B/op,
 // 0 allocs/op warm decode.
-func OpenShredFrameInto(f *ShredFrame, data []byte) error {
-	if f == nil || len(data) < shredHdrLen+shredCRCLen {
-		return ErrShredCorrupt
-	}
-	if string(data[:4]) != ShredMagic || data[4] != ShredVersion || data[7] != 0 {
-		return ErrShredCorrupt
-	}
-	wantHdrCRC := binary.LittleEndian.Uint32(data[24:28])
-	if crc32.Checksum(data[:24], shredCRCTable) != wantHdrCRC {
+func (f *ShredFrame) Open(data []byte) error {
+	if f == nil || !validFrameHeader(data, ShredMagic, ShredVersion, shredHdrLen) || data[7] != 0 {
 		return ErrShredCorrupt
 	}
 	mode := data[5]
@@ -747,12 +736,8 @@ func OpenShredFrameInto(f *ShredFrame, data []byte) error {
 	tplCount := binary.LittleEndian.Uint32(data[12:16])
 	fbCount := binary.LittleEndian.Uint32(data[16:20])
 	bodyLen := binary.LittleEndian.Uint32(data[20:24])
-	if uint64(shredHdrLen)+uint64(bodyLen)+uint64(shredCRCLen) != uint64(len(data)) {
-		return ErrShredCorrupt
-	}
-	body := data[shredHdrLen : shredHdrLen+int(bodyLen)]
-	wantBodyCRC := binary.LittleEndian.Uint32(data[shredHdrLen+int(bodyLen):])
-	if crc32.Checksum(body, shredCRCTable) != wantBodyCRC {
+	body, ok := checkedFrameBody(data, shredHdrLen, bodyLen)
+	if !ok {
 		return ErrShredCorrupt
 	}
 	f.raw = data
@@ -999,8 +984,7 @@ func writeShredHeaderAndCRCs(out []byte, mode, tidBits uint8, rows, tpls, fbs, b
 	binary.LittleEndian.PutUint32(out[12:16], tpls)
 	binary.LittleEndian.PutUint32(out[16:20], fbs)
 	binary.LittleEndian.PutUint32(out[20:24], bodyLen)
-	binary.LittleEndian.PutUint32(out[24:28], crc32.Checksum(out[:24], shredCRCTable))
-	binary.LittleEndian.PutUint32(out[shredHdrLen+int(bodyLen):], crc32.Checksum(out[shredHdrLen:shredHdrLen+int(bodyLen)], shredCRCTable))
+	putFrameCRCs(out, shredHdrLen)
 }
 
 func packedByteLen(n uint64, width uint8) uint64 {

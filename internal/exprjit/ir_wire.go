@@ -3,7 +3,6 @@ package exprjit
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 
 	"github.com/thesyncim/vibedb/internal/crc32c"
 )
@@ -42,33 +41,22 @@ func irZigZagDecode(u uint64) int64 {
 	return int64((u >> 1) ^ -(u & 1))
 }
 
-func irGrow(dst []byte, need int) []byte {
-	if cap(dst) < need {
-		grown := make([]byte, need, max(cap(dst)*2, need))
-		copy(grown, dst)
-		return grown
-	}
-	return dst[:need]
-}
-
 // EncodeIRFrame packs prog into a compact, Castagnoli CRC32C-authenticated EJI1
 // binary frame appended to dst[:0]. Typical 4–8 node DAGs encode to 32–96 bytes.
 //
 // Warm calls allocate 0 B/op, 0 allocs/op when dst has sufficient capacity.
 func EncodeIRFrame(dst []byte, prog *Program) ([]byte, error) {
-	if prog == nil {
-		return dst[:0], fmt.Errorf("%w: nil program", ErrInvalidIR)
-	}
-	if _, err := verifyIRNoAlloc(prog); err != nil {
+	if err := prog.verify(nil, false); err != nil {
 		return dst[:0], err
 	}
 	nodeCount := len(prog.Nodes)
-	if nodeCount == 0 || nodeCount > MaxOps {
-		return dst[:0], fmt.Errorf("%w: node count %d out of [1,%d]", ErrInvalidIR, nodeCount, MaxOps)
-	}
 
 	// Reserve header; append variable-length encoded nodes directly.
-	dst = irGrow(dst[:0], irWireHeaderLen)[:irWireHeaderLen]
+	if cap(dst) < irWireHeaderLen {
+		dst = make([]byte, irWireHeaderLen, max(2*cap(dst), irWireHeaderLen))
+	} else {
+		dst = dst[:irWireHeaderLen]
+	}
 	var tmp [binary.MaxVarintLen64]byte
 	for i := range nodeCount {
 		n := &prog.Nodes[i]
@@ -124,10 +112,7 @@ func EncodeIRFrame(dst []byte, prog *Program) ([]byte, error) {
 	}
 
 	bodyLen := len(dst) - irWireHeaderLen
-	dst[0] = IRWireMagic[0]
-	dst[1] = IRWireMagic[1]
-	dst[2] = IRWireMagic[2]
-	dst[3] = IRWireMagic[3]
+	copy(dst[:4], IRWireMagic)
 	dst[4] = IRWireVersion
 	dst[5] = 0
 	dst[6] = byte(prog.NumCols)
@@ -140,8 +125,7 @@ func EncodeIRFrame(dst []byte, prog *Program) ([]byte, error) {
 	binary.LittleEndian.PutUint32(dst[16:20], uint32(bodyLen))
 
 	sum := crc32c.Checksum(dst)
-	dst = append(dst, byte(sum), byte(sum>>8), byte(sum>>16), byte(sum>>24))
-	return dst, nil
+	return binary.LittleEndian.AppendUint32(dst, sum), nil
 }
 
 // DecodeIRFrameInto validates an EJI1 frame (magic, version, reserved flags,
@@ -156,7 +140,7 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 	if len(raw) < irWireHeaderLen+irWireCRCLen {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
-	if raw[0] != IRWireMagic[0] || raw[1] != IRWireMagic[1] || raw[2] != IRWireMagic[2] || raw[3] != IRWireMagic[3] {
+	if string(raw[:4]) != IRWireMagic {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
 	if raw[4] != IRWireVersion || raw[5] != 0 {
@@ -258,131 +242,11 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 		MaxGroups:  int(maxGroupsU),
 		Sink:       sink,
 	}
-	return verifyIRNoAlloc(&prog)
-}
-
-// verifyIRNoAlloc mirrors VerifyIR using the exact same LookupOpMeta and
-// LookupSinkMeta tables with a stack-allocated [MaxOps]ValueType array so
-// encode/decode warm paths perform zero heap allocations.
-func verifyIRNoAlloc(p *Program) (VerifiedProgram, error) {
-	if p == nil {
-		return VerifiedProgram{}, ErrInvalidIR
+	var vp VerifiedProgram
+	if err := prog.verify(&vp, false); err != nil {
+		return VerifiedProgram{}, err
 	}
-	if p.NumCols < 0 || p.NumCols > MaxCols {
-		return VerifiedProgram{}, ErrInvalidIR
-	}
-	if len(p.Nodes) == 0 || len(p.Nodes) > MaxOps {
-		return VerifiedProgram{}, ErrInvalidIR
-	}
-	sm, ok := LookupSinkMeta(p.Sink)
-	if !ok {
-		return VerifiedProgram{}, ErrInvalidIR
-	}
-
-	var types [MaxOps]ValueType
-	var usedCols uint8
-	var f64Cols uint8
-	usesF64 := sm.NeedsF64
-	usesBitset := false
-	var bitsetSlotMask uint8
-
-	checkRef := func(idx int32, limit int, want ValueType) bool {
-		if idx < 0 || int(idx) >= limit {
-			return false
-		}
-		if want != TypeInvalid && types[idx] != want {
-			return false
-		}
-		return true
-	}
-
-	for i := range p.Nodes {
-		n := &p.Nodes[i]
-		m, ok := LookupOpMeta(n.Op)
-		if !ok {
-			return VerifiedProgram{}, ErrInvalidIR
-		}
-		if m.FPEligible {
-			usesF64 = true
-		}
-		args := [3]int32{n.A, n.B, n.C}
-		for a := range int(m.Arity) {
-			if !checkRef(args[a], i, m.ArgTypes[a]) {
-				return VerifiedProgram{}, ErrInvalidIR
-			}
-		}
-		switch n.Op {
-		case OpColRef:
-			if int(n.Col) >= p.NumCols || (f64Cols&(1<<n.Col)) != 0 {
-				return VerifiedProgram{}, ErrInvalidIR
-			}
-			usedCols |= 1 << n.Col
-		case OpF64ColRef:
-			if int(n.Col) >= p.NumCols {
-				return VerifiedProgram{}, ErrInvalidIR
-			}
-			if (usedCols&(1<<n.Col)) != 0 && (f64Cols&(1<<n.Col)) == 0 {
-				return VerifiedProgram{}, ErrInvalidIR
-			}
-			usedCols |= 1 << n.Col
-			f64Cols |= 1 << n.Col
-		case OpSelect:
-			if !checkRef(n.C, i, types[n.B]) {
-				return VerifiedProgram{}, ErrInvalidIR
-			}
-			types[i] = types[n.B]
-			continue
-		case OpCoalesce:
-			if !checkRef(n.B, i, types[n.A]) {
-				return VerifiedProgram{}, ErrInvalidIR
-			}
-			types[i] = types[n.A]
-			continue
-		case OpDivConst, OpModConst:
-			if n.Imm == 0 {
-				return VerifiedProgram{}, ErrInvalidIR
-			}
-		case OpBitsetLookup:
-			usesBitset = true
-		case OpBitsetSlot:
-			if n.Imm < 0 || n.Imm >= MaxBitsets {
-				return VerifiedProgram{}, ErrInvalidIR
-			}
-			bitsetSlotMask |= 1 << uint8(n.Imm)
-		}
-		types[i] = m.RetType
-	}
-
-	if p.FilterNode != -1 && !checkRef(int32(p.FilterNode), len(p.Nodes), TypeBool) {
-		return VerifiedProgram{}, ErrInvalidIR
-	}
-	if !sm.NeedsValue {
-		if p.ValueNode != -1 {
-			return VerifiedProgram{}, ErrInvalidIR
-		}
-	} else if !checkRef(int32(p.ValueNode), len(p.Nodes), sm.ValueType) {
-		return VerifiedProgram{}, ErrInvalidIR
-	}
-	if sm.NeedsGroup {
-		if p.GroupCol < 0 || p.GroupCol >= p.NumCols {
-			return VerifiedProgram{}, ErrInvalidIR
-		}
-		if p.Sink != SinkHashGroupSum && (p.MaxGroups <= 0 || p.MaxGroups > MaxGroups) {
-			return VerifiedProgram{}, ErrInvalidIR
-		}
-		if (f64Cols & (1 << uint8(p.GroupCol))) != 0 {
-			return VerifiedProgram{}, ErrInvalidIR
-		}
-		usedCols |= 1 << uint8(p.GroupCol)
-	}
-
-	return VerifiedProgram{
-		Program:        *p,
-		UsedCol:        usedCols,
-		F64ColMask:     f64Cols,
-		UsesF64:        usesF64,
-		UsesBitset:     usesBitset,
-		BitsetSlotMask: bitsetSlotMask,
-		FP:             p.Fingerprint(),
-	}, nil
+	vp.Program = prog
+	vp.FP = prog.Fingerprint()
+	return vp, nil
 }

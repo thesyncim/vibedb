@@ -7,7 +7,7 @@ import "math"
 // unsupported arch/OS, or rejected IR) and the differential fuzz oracle.
 // Performs 0 B/op and 0 allocs/op warm.
 func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
-	if err := CheckBounds(p, in); err != nil {
+	if err := p.CheckBounds(in); err != nil {
 		return err
 	}
 	if res == nil {
@@ -610,7 +610,7 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 		case SinkTopKF64:
 			if !nulls[valIdx] && in.TopK > 0 {
 				score := math.Float64frombits(uint64(vals[valIdx]))
-				topKF64Insert(in, res, int32(rowBase+uint32(r)), score)
+				in.topKF64Insert(res, int32(rowBase+uint32(r)), score)
 			}
 		}
 	}
