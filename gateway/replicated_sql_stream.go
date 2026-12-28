@@ -77,7 +77,7 @@ type cursorStream struct {
 	cancel    context.CancelFunc
 	stop      func() bool
 	columns   []shardservice.Column
-	sources   []*cursorSource
+	sources   []cursorSource
 	order     []OrderKey
 	merger    query.ExchangeMerger
 	taken     bool // the row at the top of merger heap was returned
@@ -107,12 +107,13 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 	if pl.hasLimit {
 		s.remaining = pl.limit
 	}
-	s.sources = make([]*cursorSource, len(pl.calls))
+	s.sources = make([]cursorSource, len(pl.calls))
 	firsts := make([]*shardservice.ShardResponse, len(pl.calls))
 	errs := make([]error, len(pl.calls))
 	var wg sync.WaitGroup
 	for i := range pl.calls {
-		src := &cursorSource{
+		src := &s.sources[i]
+		*src = cursorSource{
 			ctx:     context.WithValue(streamCtx, sqlCursorPinKey{}, &sqlCursorPin{}),
 			address: pl.calls[i].address,
 			step:    *pl.calls[i].req,
@@ -121,7 +122,6 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 		// pl.inlineScopes backs single-target routes and is zeroed by release.
 		src.step.AccessScopes = slices.Clone(src.step.AccessScopes)
 		src.step.Cursor.Op, src.step.Cursor.PageBytes = shardservice.SQLCursorOpen, shardPageBytes
-		s.sources[i] = src
 		wg.Add(1)
 		go func(i int, src *cursorSource) {
 			defer wg.Done()
@@ -169,7 +169,7 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 		}
 	}
 	for i, first := range firsts {
-		src := s.sources[i]
+		src := &s.sources[i]
 		src.id, src.rows, src.pos = first.CursorID, first.Rows, 0
 		if n := src.rows.Len(); n > 0 {
 			src.cols = rowCols(&src.rows, len(s.columns), src.cols)
@@ -178,7 +178,8 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 	}
 	if len(s.order) != 0 {
 		s.merger.Reset(s.order, len(s.sources))
-		for i, src := range s.sources {
+		for i := range s.sources {
+			src := &s.sources[i]
 			ok, err := s.fill(src)
 			if err != nil {
 				_ = s.Close()
@@ -251,7 +252,7 @@ func (s *cursorStream) fill(src *cursorSource) (bool, error) {
 func (s *cursorStream) nextRows(limit int) (page *colwire.Rows, from, n int, err error) {
 	if len(s.order) == 0 {
 		for s.next < len(s.sources) {
-			src := s.sources[s.next]
+			src := &s.sources[s.next]
 			ok, err := s.fill(src)
 			if err != nil {
 				return nil, 0, 0, err
@@ -271,7 +272,7 @@ func (s *cursorStream) nextRows(limit int) (page *colwire.Rows, from, n int, err
 		// has copied the row.
 		s.taken = false
 		top := s.merger.PeekRun()
-		src := s.sources[top.ID]
+		src := &s.sources[top.ID]
 		src.pos = top.Pos
 		if src.pos >= src.rows.Len() {
 			ok, err := s.fill(src)
@@ -291,7 +292,7 @@ func (s *cursorStream) nextRows(limit int) (page *colwire.Rows, from, n int, err
 	if top == nil {
 		return nil, 0, 0, nil
 	}
-	src := s.sources[top.ID]
+	src := &s.sources[top.ID]
 	from = top.Pos
 	s.taken = true
 	if from+1 >= src.rows.Len() {
@@ -378,8 +379,9 @@ func (s *cursorStream) Close() error {
 		return nil
 	}
 	s.closed = true
-	for _, src := range s.sources {
-		if src != nil && src.id != 0 {
+	for i := range s.sources {
+		src := &s.sources[i]
+		if src.id != 0 {
 			s.transport.closeSQLCursor(src.ctx, src.address, &src.step, src.id)
 			src.id = 0
 		}
@@ -404,7 +406,7 @@ func newSingleCursorStream(
 		stop: context.AfterFunc(request.ctx, cancel), remaining: -1,
 		columns: first.Columns,
 	}
-	src := &cursorSource{
+	src := cursorSource{
 		ctx:     context.WithValue(streamCtx, sqlCursorPinKey{}, pin),
 		address: call.address, step: *call.req, id: first.CursorID,
 	}
@@ -412,7 +414,7 @@ func newSingleCursorStream(
 	// pl.inlineScopes backs single-target routes and is zeroed by release.
 	src.step.AccessScopes = slices.Clone(src.step.AccessScopes)
 	src.rows = first.Rows
-	s.sources = []*cursorSource{src}
+	s.sources = []cursorSource{src}
 	return &Result{Kind: shardservice.ResponseRows, ReadCut: call.req.ReadCut,
 		ObservedTimestamp: first.ObservedTimestamp(), Columns: first.Columns, stream: s}
 }

@@ -245,18 +245,41 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 		addEntryCol(e, key)
 	}
 
-	var walkSelect func(s *sqlast.SelectStmt, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec, inExists bool)
+	type projAncestor struct {
+		stmt *sqlast.SelectStmt
+		prev int
+	}
+	var ancBuf [8]projAncestor
+	ancNodes := ancBuf[:0]
+	lookupAncestor := func(head, depth int) (*sqlast.SelectStmt, bool) {
+		if depth <= 0 {
+			return nil, false
+		}
+		cur := head
+		for range depth - 1 {
+			if cur < 0 {
+				return nil, false
+			}
+			cur = ancNodes[cur].prev
+		}
+		if cur < 0 {
+			return nil, false
+		}
+		return ancNodes[cur].stmt, true
+	}
+
+	var walkSelect func(s *sqlast.SelectStmt, ancestors int, extraCorr *sqlast.CorrelationSpec, inExists bool)
 	var walkCTE func(cteQuery *sqlast.SelectStmt)
-	var walkSet func(e *sqlast.SetExpr, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec)
+	var walkSet func(e *sqlast.SetExpr, ancestors int, extraCorr *sqlast.CorrelationSpec)
 
 	walkCTE = func(cteQuery *sqlast.SelectStmt) {
 		if cteQuery == nil || failClosed || !markVisited(cteQuery, &visitedCTEFast, &visitedCTEN, &visitedCTEOver) {
 			return
 		}
-		walkSelect(cteQuery, nil, nil, false)
+		walkSelect(cteQuery, -1, nil, false)
 	}
 
-	walkSet = func(e *sqlast.SetExpr, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec) {
+	walkSet = func(e *sqlast.SetExpr, ancestors int, extraCorr *sqlast.CorrelationSpec) {
 		if e == nil || failClosed {
 			return
 		}
@@ -291,7 +314,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 		}
 	}
 
-	walkSelect = func(s *sqlast.SelectStmt, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec, inExists bool) {
+	walkSelect = func(s *sqlast.SelectStmt, ancestors int, extraCorr *sqlast.CorrelationSpec, inExists bool) {
 		if s == nil || failClosed {
 			return
 		}
@@ -353,11 +376,11 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 				return
 			}
 			for _, b := range spec.Bindings {
-				if b.Depth <= 0 || b.Depth > len(ancestors) {
+				anc, ok := lookupAncestor(ancestors, b.Depth)
+				if !ok {
 					failClosed = true
 					return
 				}
-				anc := ancestors[len(ancestors)-b.Depth]
 				recordColumn(anc, b.Source, b.Segments)
 			}
 			for _, r := range spec.References {
@@ -412,11 +435,12 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 			}
 			if corrN > 0 {
 				if b, ok := findCorr(p); ok {
-					if b.Depth <= 0 || b.Depth > len(ancestors) {
+					anc, ok := lookupAncestor(ancestors, b.Depth)
+					if !ok {
 						failClosed = true
 						return
 					}
-					markSourceTargetWildcard(ancestors[len(ancestors)-b.Depth], b.Source)
+					markSourceTargetWildcard(anc, b.Source)
 					return
 				}
 			}
@@ -427,7 +451,9 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 			markSourceTargetWildcard(s, p.Source)
 		}
 
-		childAncestors := append(ancestors, s)
+		childAncestors := len(ancNodes)
+		ancNodes = append(ancNodes, projAncestor{stmt: s, prev: ancestors})
+		defer func() { ancNodes = ancNodes[:childAncestors] }()
 		var walkExpr func(*sqlast.Expr)
 		var walkScalar func(*sqlast.ScalarExpr)
 		var walkWindowSpec func(sqlast.WindowSpec)
@@ -602,7 +628,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 		}
 	}
 
-	walkSelect(root, nil, nil, false)
+	walkSelect(root, -1, nil, false)
 	if failClosed || len(entries) == 0 {
 		return nil
 	}

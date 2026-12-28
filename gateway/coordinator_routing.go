@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -108,8 +107,7 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 		}
 	}
 	index(root, 0)
-	var active []*sqlast.SelectStmt
-	var visit func(*sqlast.SelectStmt, []coordinatorPredicate) error
+	var visit func(*sqlast.SelectStmt, []coordinatorPredicate, []*sqlast.SelectStmt) error
 	add := func(table string, predicates []coordinatorPredicate) error {
 		placement, _, _, ok := snap.plannerTableFor(table)
 		if !ok {
@@ -137,23 +135,24 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 		}
 		return nil
 	}
-	visit = func(s *sqlast.SelectStmt, inherited []coordinatorPredicate) error {
+	visit = func(s *sqlast.SelectStmt, inherited []coordinatorPredicate, active []*sqlast.SelectStmt) error {
 		if s == nil {
 			return nil
 		}
-		if slices.Contains(active, s) {
-			// Set leaves and recursive iterations can require different source sets.
-			// Keep their union complete until a leaf-specific lineage proof is present.
-			for _, table := range coordinatorPhysicalTables(s) {
-				if err := add(table, nil); err != nil {
-					return err
+		for _, prev := range active {
+			if prev == s {
+				// Set leaves and recursive iterations can require different source sets.
+				// Keep their union complete until a leaf-specific lineage proof is present.
+				for _, table := range coordinatorPhysicalTables(s) {
+					if err := add(table, nil); err != nil {
+						return err
+					}
 				}
+				return nil
 			}
-			return nil
 		}
+		nextActive := append(active, s)
 		if s.Set != nil {
-			active = append(active, s)
-			defer func() { active = active[:len(active)-1] }()
 			var walk func(*sqlast.SetExpr) error
 			walk = func(e *sqlast.SetExpr) error {
 				if e == nil {
@@ -162,21 +161,20 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 				if e.Select != nil {
 					sb, _ := lookupBase(s)
 					index(e.Select, sb+e.Select.ParamBase)
-					if err := visit(e.Select, nil); err != nil {
+					if err := visit(e.Select, nil, nextActive); err != nil {
 						return err
 					}
 				}
-				for _, child := range []*sqlast.SetExpr{e.Left, e.Right, e.Child} {
-					if err := walk(child); err != nil {
-						return err
-					}
+				if err := walk(e.Left); err != nil {
+					return err
 				}
-				return nil
+				if err := walk(e.Right); err != nil {
+					return err
+				}
+				return walk(e.Child)
 			}
 			return walk(s.Set.Root)
 		}
-		active = append(active, s)
-		defer func() { active = active[:len(active)-1] }()
 		sb, _ := lookupBase(s)
 		predicates := append([]coordinatorPredicate(nil), inherited...)
 		predicates = append(predicates, coordinatorPredicate{s.Where, sb})
@@ -219,7 +217,7 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 					}
 				}
 			}
-			if err := visit(ref.Query, pushed); err != nil {
+			if err := visit(ref.Query, pushed, nextActive); err != nil {
 				return err
 			}
 		}
@@ -228,10 +226,11 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 		// outer correlations remain unbound.
 		return sqlast.EachSubquery(s, func(q *sqlast.SelectStmt) error {
 			index(q, sb+q.ParamBase)
-			return visit(q, nil)
+			return visit(q, nil, nextActive)
 		})
 	}
-	if err := visit(root, nil); err != nil {
+	var activeBuf [8]*sqlast.SelectStmt
+	if err := visit(root, nil, activeBuf[:0]); err != nil {
 		return coordinatorConstraintTable{}, err
 	}
 	// A table that was not visited above is widened; missing proof must never
@@ -542,33 +541,38 @@ func coordinatorEquivalentPath(s *sqlast.SelectStmt, source int, path *sqlast.Pa
 	if path.Source == source {
 		return path
 	}
-	paths := []*sqlast.PathExpr{path}
+	var pathsBuf [4]*sqlast.PathExpr
+	paths := pathsBuf[:1]
+	paths[0] = path
+	tryCandidate := func(candidate *sqlast.PathExpr) *sqlast.PathExpr {
+		if candidate == nil {
+			return nil
+		}
+		if candidate.Source == source {
+			return candidate
+		}
+		for _, prior := range paths {
+			if samePlanPath(prior, candidate) {
+				return nil
+			}
+		}
+		paths = append(paths, candidate)
+		return nil
+	}
 	for next := 0; next < len(paths); next++ {
 		for _, ref := range s.From {
 			if ref.On == nil {
 				continue
 			}
 			for _, key := range ref.On.Keys {
-				var candidates []*sqlast.PathExpr
 				if (ref.Join == sqlast.JoinInner || ref.Join == sqlast.JoinLeft) && samePlanPath(paths[next], key.Left) {
-					candidates = append(candidates, key.Right)
+					if hit := tryCandidate(key.Right); hit != nil {
+						return hit
+					}
 				}
 				if (ref.Join == sqlast.JoinInner || ref.Join == sqlast.JoinRight) && samePlanPath(paths[next], key.Right) {
-					candidates = append(candidates, key.Left)
-				}
-				for _, candidate := range candidates {
-					if candidate == nil {
-						continue
-					}
-					if candidate.Source == source {
-						return candidate
-					}
-					seen := false
-					for _, prior := range paths {
-						seen = seen || samePlanPath(prior, candidate)
-					}
-					if !seen {
-						paths = append(paths, candidate)
+					if hit := tryCandidate(key.Left); hit != nil {
+						return hit
 					}
 				}
 			}

@@ -95,7 +95,7 @@ func TestElleStandalone(t *testing.T) {
 		{
 			iso: "REPEATABLE READ",
 			forbidden: []elle.AnomalyKind{
-				elle.AnomalyG0, elle.AnomalyG1a, elle.AnomalyG1b, elle.AnomalyG1c, elle.AnomalyGSingle,
+				elle.AnomalyG0, elle.AnomalyG1a, elle.AnomalyG1b, elle.AnomalyG1c, elle.AnomalyGSingle, elle.AnomalyGSIa,
 				elle.AnomalyDuplicateAppend, elle.AnomalyInternalRead, elle.AnomalyUnexplainedAppend,
 			},
 		},
@@ -196,7 +196,6 @@ func TestElleRF3MultiShard(t *testing.T) {
 			ReadOnlyRatio:   0.2,
 			CrossKeyForce:   true,
 			SkipCreateTable: true,
-			UnwrapJSONText:  true,
 			Timeout:         10 * time.Second,
 		})
 		if err != nil {
@@ -318,7 +317,6 @@ func TestElleRF3MultiShard(t *testing.T) {
 			ReadOnlyRatio:   0.2,
 			CrossKeyForce:   true,
 			SkipCreateTable: true,
-			UnwrapJSONText:  true,
 			AllowUnknown:    true,
 			Timeout:         10 * time.Second,
 			FaultInjectHook: func(fctx context.Context, committed *atomic.Int64) error {

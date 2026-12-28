@@ -29,9 +29,6 @@ type WorkloadConfig struct {
 	ReadOnlyRatio   float64
 	CrossKeyForce   bool // When true and len(Keys)>=2, every read-write txn touches at least Keys[0] and Keys[len-1].
 	SkipCreateTable bool // When true, assumes cfg.Table already exists (e.g., pre-created RF3 shard table).
-	// UnwrapJSONText decodes JSON-quoted TEXT cells returned by gateway.PostgreSQLBackend
-	// on the replicated cluster path (where DefaultTypedResults does not unquote TEXT).
-	UnwrapJSONText  bool
 	Timeout         time.Duration
 	FaultInjectHook func(ctx context.Context, committedSoFar *atomic.Int64) error
 	AllowUnknown    bool // When true (e.g., during leader failover), transport errors record OutcomeUnknown.
@@ -187,7 +184,7 @@ func RunListAppend(ctx context.Context, cfg WorkloadConfig) (WorkloadReport, err
 						Ops:       attemptOps,
 					}
 
-					errCode, transportErr := runOneListTxn(ctx, conn, cfg.Table, cfg.Isolation, &tx, cfg.Timeout, cfg.UnwrapJSONText)
+					errCode, transportErr := runOneListTxn(ctx, conn, cfg.Table, cfg.Isolation, &tx, cfg.Timeout)
 					tx.EndNS = time.Now().UnixNano()
 					tx.ErrCode = errCode
 
@@ -270,7 +267,7 @@ func RunListAppend(ctx context.Context, cfg WorkloadConfig) (WorkloadReport, err
 		return WorkloadReport{Target: cfg.Target.Name, Isolation: cfg.Isolation, Stats: stats}, fmt.Errorf("fault hook: %w", faultErr)
 	}
 
-	finalStates, err := readFinalStates(ctx, admin, cfg.Table, cfg.Keys, cfg.Timeout, cfg.UnwrapJSONText)
+	finalStates, err := readFinalStates(ctx, admin, cfg.Table, cfg.Keys, cfg.Timeout)
 	if err != nil {
 		return WorkloadReport{Target: cfg.Target.Name, Isolation: cfg.Isolation, Stats: stats}, fmt.Errorf("read final states: %w", err)
 	}
@@ -318,7 +315,6 @@ func runOneListTxn(
 	iso string,
 	tx *Txn,
 	timeout time.Duration,
-	unwrapJSON bool,
 ) (sqlState string, transportErr error) {
 	beginSQL := "BEGIN"
 	if iso != "" {
@@ -350,7 +346,7 @@ func runOneListTxn(
 				op.Observed = true
 				continue
 			}
-			parsed, perr := parseList(isolation.CellText(res, 0, 0), unwrapJSON)
+			parsed, perr := parseList(isolation.CellText(res, 0, 0))
 			if perr != nil {
 				_, _ = execTimeout(ctx, conn, timeout, "ROLLBACK")
 				return "", fmt.Errorf("parse list on key %d: %w", op.Key, perr)
@@ -373,7 +369,7 @@ func runOneListTxn(
 			}
 			cur := ""
 			if len(res.Rows) > 0 {
-				cur = decodeTextCell(isolation.CellText(res, 0, 0), unwrapJSON)
+				cur = decodeTextCell(isolation.CellText(res, 0, 0))
 			}
 			next := strconv.Itoa(op.Value)
 			if cur != "" && cur != "NULL" {
@@ -402,7 +398,7 @@ func runOneListTxn(
 	return "", nil
 }
 
-func readFinalStates(ctx context.Context, admin *pgdiff.Client, table string, keys []int, timeout time.Duration, unwrapJSON bool) (map[int][]int, error) {
+func readFinalStates(ctx context.Context, admin *pgdiff.Client, table string, keys []int, timeout time.Duration) (map[int][]int, error) {
 	out := make(map[int][]int, len(keys))
 	var lastErr error
 	for attempt := 0; attempt < 10; attempt++ {
@@ -427,7 +423,7 @@ func readFinalStates(ctx context.Context, admin *pgdiff.Client, table string, ke
 			if !row[1].Null {
 				vals = string(row[1].Raw)
 			}
-			parsed, err := parseList(vals, unwrapJSON)
+			parsed, err := parseList(vals)
 			if err != nil {
 				return nil, fmt.Errorf("parse final list for key %d: %w", id, err)
 			}
@@ -438,20 +434,15 @@ func readFinalStates(ctx context.Context, admin *pgdiff.Client, table string, ke
 	return nil, lastErr
 }
 
-func decodeTextCell(s string, unwrapJSON bool) string {
+func decodeTextCell(s string) string {
 	if s == "NULL" {
 		return ""
-	}
-	if unwrapJSON && len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
-		if u, err := strconv.Unquote(s); err == nil {
-			return u
-		}
 	}
 	return s
 }
 
-func parseList(s string, unwrapJSON bool) ([]int, error) {
-	s = strings.TrimSpace(decodeTextCell(strings.TrimSpace(s), unwrapJSON))
+func parseList(s string) ([]int, error) {
+	s = strings.TrimSpace(decodeTextCell(strings.TrimSpace(s)))
 	if s == "" || s == "NULL" {
 		return nil, nil
 	}

@@ -122,9 +122,10 @@ const (
 	AnomalyG1c AnomalyKind = "G1c"
 	// AnomalyGSingle: Single anti-dependency cycle — cycle with exactly one rw edge.
 	AnomalyGSingle AnomalyKind = "G-single"
-	// AnomalyGSIa: SI interference / write skew — either a 2-txn pure rw cycle
-	// (T1 -rw-> T2 -rw-> T1), or a cycle containing an rw edge T1 -rw-> T2 where
+	// AnomalyGSIa: SI interference — cycle containing an rw edge T1 -rw-> T2 where
 	// T2 committed strictly before T1 began (EndNS < StartNS).
+	// Concurrent 2-txn pure rw write skew (T1 -rw-> T2 -rw-> T1) is allowed under
+	// Snapshot Isolation (REPEATABLE READ) and is classified as AnomalyG2Item.
 	AnomalyGSIa AnomalyKind = "G-SIa"
 	// AnomalyGSIb: Mixed / read-only anti-dependency cycle (e.g., Fekete's
 	// anomaly) — cycle with at least two rw edges and at least one ww/wr edge.
@@ -620,10 +621,13 @@ func CheckListAppend(txns []Txn, finalStates map[int][]int) CheckResult {
 		case rw == 1:
 			// Already covered by G-single check above; skip duplicate.
 		case rw == 2 && ww == 0 && wr == 0 && len(c) == 2:
-			// Pure 2-transaction write skew (T1 -rw-> T2 -rw-> T1):
-			// tag both G-SIa (write skew per Hermitage) and G2-item (Adya).
-			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIa, all, c, "write skew (2-txn rw cycle)"))
-			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyG2Item, all, c, "anti-dependency cycle (2+ rw edges)"))
+			// Pure 2-transaction write skew (T1 -rw-> T2 -rw-> T1) is G2-item
+			// (allowed under Snapshot Isolation / REPEATABLE READ). Only also
+			// report G-SIa if an rw edge violates real-time order (EndNS < StartNS).
+			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyG2Item, all, c, "write skew (2-txn rw cycle)"))
+			if hasSIInterference(all, c) {
+				res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIa, all, c, "SI interference (committed before reader started)"))
+			}
 		case rw >= 2 && (ww > 0 || wr > 0):
 			// Mixed / read-only anti-dependency cycle (e.g., Fekete's read-only anomaly).
 			res.Anomalies = append(res.Anomalies, buildCycleWitness(AnomalyGSIb, all, c, "mixed/read-only anti-dependency cycle (rw + ww/wr)"))
