@@ -2,18 +2,13 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Choosing an index](../reference/sql.md#choose-an-index) · [Full-text search](search.md)
 
-Vector search ranks rows by the distance between a `VECTOR` column and
-a query vector. The application generates the vectors. Use the same
-model and dimension for stored vectors and queries.
+Vector search ranks rows by distance between a `VECTOR` column and a query vector. The application produces the embeddings and must use the same model and dimensionality for stored rows and queries.
 
-**HNSW requires a file catalog.** Memory sessions support vector storage
-and exact comparisons. HNSW builds a graph of nearby vectors for
-approximate nearest-neighbor search.
+**HNSW requires a file catalog.** Memory sessions support `VECTOR` storage and exact distance comparisons, but building an HNSW approximate nearest-neighbor index requires an on-disk catalog.
 
 ## Create a vector index
 
-Run these statements in order on a fresh file catalog. `VECTOR(3)`
-requires three coordinates per vector. Each coordinate uses `float4`.
+Run the following statements in order on a fresh file catalog. `VECTOR(3)` requires three `float4` coordinates per vector.
 
 ```sql
 CREATE EXTENSION vector;
@@ -26,15 +21,11 @@ CREATE INDEX similar_items ON items (embedding) USING hnsw
 
 ## Nearest-neighbor queries
 
-The `<=>` operator computes cosine distance. Nonzero vectors pointing
-in the same direction have distance zero. Sort in ascending order to
-return the nearest neighbors first.
+The `<=>` operator computes cosine distance, where nonzero vectors pointing in the same direction have distance zero. Sort in ascending order to return the nearest neighbors first.
 
-**Filter out zero and missing vectors for cosine queries.** Their
-distance is `NULL`, which sorts before numeric distances.
+**Filter out zero and missing vectors for cosine queries.** Their distance evaluates to `NULL`, which sorts before numeric distances.
 
-The following Go fragment uses the session `db` that created `items`
-and a `context.Context` named `ctx`. Bind the vector as bracketed text.
+The Go fragment below uses the open session `db` that created `items` and a `context.Context` named `ctx`, binding the query vector as bracketed text:
 
 ```go
 const nearest = "SELECT id FROM items ORDER BY embedding <=> ? LIMIT 1"
@@ -49,19 +40,16 @@ if rows.Next() {
 return rows.Close()
 ```
 
-The query prints `1 true`. The parameter `[0,0,1]` yields `3 true`.
-For repeated queries, prepare `nearest` once. Reuse the cursor only
-after a successful close.
+This prints `1 true`, while binding `[0,0,1]` prints `3 true`. For repeated lookups, prepare `nearest` once and reuse the cursor only after closing the previous result cleanly.
 
-Project the distance to inspect the ranking. A `WHERE` clause restricts
-the candidate rows.
+Project the distance expression alongside the row ID to inspect ranking, and add a `WHERE` clause to filter eligible candidates:
 
 ```sql
 SELECT id, embedding <=> '[1,0.1,0]' FROM items
 ORDER BY embedding <=> '[1,0.1,0]' LIMIT 3;
 ```
 
-`psql` returns these rows in unaligned mode.
+In unaligned mode, `psql` returns:
 
 ```text
 1|0.00496280993681486
@@ -71,7 +59,7 @@ ORDER BY embedding <=> '[1,0.1,0]' LIMIT 3;
 
 ## Distance operators and index options
 
-All three operators rank smaller values first.
+All three distance operators rank smaller values first:
 
 | Operator | Distance | Row 1 against `[1,0.1,0]` |
 | --- | --- | --- |
@@ -87,8 +75,7 @@ All three operators rank smaller values first.
 | `ef_construction` | Candidates kept while building | 100 |
 | `ef_search` | Candidates kept while searching | 64 |
 
-`SET hnsw.ef_search = 200` increases the search width for the current
-session. The valid range is 1 to 65,536.
+To widen the search beam for the current session, run `SET hnsw.ef_search = 200`; valid values range from 1 to 65,536.
 
 ## Statement errors
 
@@ -101,7 +88,7 @@ session. The valid range is 1 to 65,536.
 | `vibedb: unsupported HNSW quantization "pq" (expected 'sq8', 'sq4', or 'f32')` | Invalid `quantization` option. |
 | `vibedb: unsupported HNSW index option "nonsense"` | The `WITH` list names an unknown option. |
 
-Writes validate each vector against the column type.
+Writes validate each vector against the column definition:
 
 | Failure | SQLSTATE | Example or message |
 | --- | --- | --- |
@@ -111,12 +98,7 @@ Writes validate each vector against the column type.
 
 ## Index updates and persistence
 
-Run `go run ./examples/vectors` from the repository root.
-The [Go example](../../examples/vectors/main.go) builds an HNSW index
-on `stations.vibe` in a temporary file catalog. It queries with
-`[1, 1, 0]` and prints the two lowest cosine distances for each result
-set. The second query applies a filter. The final two queries show the
-same ranking after an insert and after reopening the catalog.
+Run `go run ./examples/vectors` from the repository root. The [Go example](../../examples/vectors/main.go) builds an HNSW index on `stations.vibe` in a temporary file catalog, queries with `[1, 1, 0]`, and prints the two lowest cosine distances for each step: an unfiltered lookup, a filtered lookup, a lookup after inserting a closer row, and the same lookup after reopening the catalog.
 
 ```text
 Food by the sea:  Harbor (0.07), Market (0.22)
@@ -127,21 +109,11 @@ After a restart:  Pier (0.00), Harbor (0.07)
 
 ## Recall and performance
 
-The three-row example verifies only sort order. Measure recall and
-index cost on a representative workload.
+A three-row dataset confirms only sort ordering; evaluate recall and index cost against a representative workload:
 
-1. For each query vector, compute the exact top ten by comparing it
-   with every eligible row.
-2. Run the indexed query with `LIMIT 10` and the same filters. Recall
-   at ten is the fraction of exact neighbors in the indexed result.
-   Eight matches out of ten give 80% recall for that query.
-3. Compare recall, latency, build time and file sizes across quantization
-   settings. Start with `f32` and compare `sq8` for smaller vectors.
-   Approximate search can miss neighbors even at full precision.
-4. Repeat after changing rows and reopening the catalog. Keep vector
-   index files with the rest of the [database backup](../operations/embedded-backup.md).
+1. For each query vector, compute the exact top ten by scoring every eligible row.
+2. Execute the indexed query with `LIMIT 10` and the same filters. Recall@10 is the fraction of exact neighbors returned by the index (for example, eight matches out of ten yields 80% recall).
+3. Compare recall, latency, build time, and on-disk size across quantization modes. Start with `f32` and evaluate `sq8` for compact storage; note that approximate search can miss neighbors even at full precision.
+4. Repeat the check after mutating rows and reopening the catalog, and include the vector index files in every [database backup](../operations/embedded-backup.md).
 
-The [SQL integration test](../../sql/driver/hnsw_index_test.go) checks
-128-dimensional vectors against exhaustive search, including filtered
-queries. The [corpus guide](corpus.md) covers combined text and vector
-ranking within a fixed generation.
+The [SQL integration test](../../sql/driver/hnsw_index_test.go) verifies 128-dimensional vectors against exhaustive search, including filtered queries. For combined text and vector ranking over a fixed generation, see the [corpus guide](corpus.md).

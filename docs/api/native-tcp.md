@@ -2,16 +2,11 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
-The [native wire protocol](../reference/native-wire.md) needs a
-dedicated connection. Both peers must support the same protocol version.
-Use the [PostgreSQL endpoint](pgwire.md) for clients that speak PostgreSQL.
+The [native wire protocol](../reference/native-wire.md) runs over a dedicated stream connection and requires both peers to support the same protocol version. For PostgreSQL-compatible clients and drivers, use the [PostgreSQL endpoint](pgwire.md) instead.
 
 ## Try it on loopback
 
-This program is both ends in one process. The server gives each accepted
-connection its own session. The client gets a `vibedb.DB`, the same
-interface an embedded session has. It prints the destination it stored
-and then the server's exit status.
+The program below runs both ends of a native TCP connection in a single process. The server assigns each accepted connection its own session, and the client obtains a `vibedb.DB` matching the embedded session interface. It inserts a row, queries it back, closes both ends, and prints the server's exit status.
 
 ```go
 package main
@@ -91,21 +86,13 @@ Lisbon
 server: <nil>
 ```
 
-Closing the client ends `ServeRemote` with a nil error. The loopback
-socket here has no TLS, which is acceptable only when both ends are one
-process.
+Closing the client terminates `ServeRemote` with a `nil` error. Plain TCP without TLS is acceptable only for single-process loopback tests like this one.
 
 ## Secure both ends
 
-**Authenticate before calling `ServeRemote`.** The protocol supplies
-neither encryption nor identity checks. Across hosts, require verified
-client certificates and verify the server name on the client. Derive
-the identity from the authenticated peer. Never accept a client’s own
-claim about its permissions.
+**Authenticate before calling `ServeRemote`.** The native wire protocol provides neither transport encryption nor peer authentication. Across hosts, require verified client certificates on the server and verify the server hostname on the client. Derive the session identity solely from the authenticated peer rather than trusting any claim sent by the client.
 
-On the server, give `ServeRemote` ownership of both the connection and
-the authorized session. The example uses a gateway. An embedded server
-can supply a dedicated `*vibedb.Session` instead.
+On the server side, `ServeRemote` takes ownership of both the connection and the authorized session. The snippet below opens a gateway session; an embedded server can pass a dedicated `*vibedb.Session` instead.
 
 ```go
 func serve(ctx context.Context, conn net.Conn, backend *gateway.PostgreSQLBackend,
@@ -119,8 +106,7 @@ func serve(ctx context.Context, conn net.Conn, backend *gateway.PostgreSQLBacken
 }
 ```
 
-On the client, use a TLS configuration that trusts the server and
-presents the correct client certificate.
+On the client side, dial with a TLS configuration that verifies the server certificate and presents the client's identity certificate:
 
 ```go
 func connect(ctx context.Context, address string, config *tls.Config) (vibedb.DB, error) {
@@ -137,14 +123,9 @@ func connect(ctx context.Context, address string, config *tls.Config) (vibedb.DB
 }
 ```
 
-`OpenRemote` owns the connection and closes it when the handshake fails.
-Return a plain `nil` on error as shown. Returning the `*vibedb.Remote`
-result directly would hand the caller a non-nil `vibedb.DB` that holds
-a nil pointer.
+`OpenRemote` takes ownership of `conn` and closes it if the handshake fails. Return an untyped `nil` on error as shown above; returning a typed `nil` `*vibedb.Remote` pointer directly would yield a non-nil `vibedb.DB` interface value.
 
-`Prepare` and `PrepareInsert` keep plans on the server until statement
-or session close. Each execution takes one round trip. A direct `Exec`
-or `QueryInto` sends SQL in one round trip. Prepare again after reconnecting.
+`Prepare` and `PrepareInsert` retain compiled plans on the server until the statement or session closes, executing in a single round trip per call. Direct `Exec` and `QueryInto` calls likewise send SQL in one round trip. Statements must be prepared again after reconnecting.
 
 | Per connection or request | Limit |
 | --- | ---: |
@@ -153,37 +134,16 @@ or `QueryInto` sends SQL in one round trip. Prepare again after reconnecting.
 | Frame payload | 16 MiB |
 | Cells per result | 1,048,576 |
 
-Results must fit both the frame and cell limits. Request bounded pages
-for large results. A graph can exceed these limits because traversal
-runs on the server and only the result crosses the wire.
+Returned results must satisfy both the frame payload limit and the cell count limit, so request bounded pages for large result sets. Graph traversals can inspect graphs larger than these limits because traversal executes on the server and only the final result crosses the wire.
 
 ## Handle a lost reply
 
-Cancellation before dispatch leaves the session usable. In-flight
-cancellation closes the connection. The server may finish a write
-before it detects the disconnect. If `errors.Is(err, vibedb.ErrRemoteOutcomeUnknown)`,
-reconnect and reconcile the write or commit before retrying. The client
-never reconnects or retries automatically. Cancel the server context
-to stop an idle session.
+Canceling a context before dispatch leaves the session usable, whereas canceling an in-flight request closes the underlying connection. Because the server may finish executing a write before it detects the disconnect, an error matching `errors.Is(err, vibedb.ErrRemoteOutcomeUnknown)` means the caller must reconnect and reconcile the write or commit outcome before retrying. The client never reconnects or retries automatically. Cancel the server context to terminate an idle session.
 
 ## Embed the gateway
 
-Inside a coordinator, call `backend.OpenSession(ctx, identity)` on a
-configured `*gateway.PostgreSQLBackend`. Authenticate the caller before
-creating its `pgwire.SessionIdentity`. The backend authorizes each session.
-Configure the executor for replicated reads, a write path for mutations
-and the distributed transaction coordinator for explicit multi-shard writes.
+Inside a coordinator process, call `backend.OpenSession(ctx, identity)` on a configured `*gateway.PostgreSQLBackend` after authenticating the caller and constructing its `pgwire.SessionIdentity`. The backend handles per-session authorization, while the executor configuration supplies replicated reads, a write path for mutations, and the distributed transaction coordinator for explicit multi-shard writes.
 
-When embedding the gateway, call
-[`BeginDistributedTx`](../../gateway/distributed_tx_handle.go) on the
-`*gateway.Executor` for managed storage. It returns a
-`gateway.DistributedTx` handle. Copies of the handle refer to one
-transaction, and a commit or rollback invalidates every copy. Calling
-`Txn()` on the handle exposes the raw transaction and stops its storage
-from being recycled.
+When embedding the gateway, call [`BeginDistributedTx`](../../gateway/distributed_tx_handle.go) on `*gateway.Executor` for managed transaction storage. It returns a `gateway.DistributedTx` handle whose copies all refer to the same transaction; committing or rolling back invalidates every copy. Calling `Txn()` exposes the raw transaction object and disables recycling of its backing storage.
 
-To control storage yourself, call
-[`BeginDistributedTxInto`](../../gateway/distributed_tx_session.go) with
-a separate `gateway.DistributedTxWorkspace` per active transaction.
-Never copy a workspace after its first use. Close cursors, commit or
-roll back and release all references before reusing it.
+To manage backing storage explicitly, call [`BeginDistributedTxInto`](../../gateway/distributed_tx_session.go) with a dedicated `gateway.DistributedTxWorkspace` per active transaction. Do not copy a workspace after its first use. Before reusing a workspace, close all cursors, commit or roll back the transaction, and drop every reference to it.

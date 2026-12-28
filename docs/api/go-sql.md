@@ -2,7 +2,7 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
-Import `github.com/thesyncim/vibedb/sql/driver` to open a `*sql.DB` pool.
+Import `github.com/thesyncim/vibedb/sql/driver` to open a `*sql.DB` connection pool backed by VibeDB.
 
 | Pool | Constructor | Connection policy |
 | --- | --- | --- |
@@ -10,14 +10,11 @@ Import `github.com/thesyncim/vibedb/sql/driver` to open a `*sql.DB` pool.
 | Private memory catalog | `driver.OpenMemory()` | The pool allows one connection. The catalog survives idle connection eviction. |
 | Memory catalog through `sql.Open` | `sql.Open("vibedb", ":memory:")` | Call `db.SetMaxOpenConns(1)` before concurrent use. |
 
-Close rows promptly. Close the pool when finished. The standard library
-allocates storage for rows and arguments.
+Close `sql.Rows` promptly and close the pool when the application exits. Because `database/sql` allocates storage for rows and arguments, use the [native session API](sql.md) when you want to avoid that overhead.
 
 ## `database/sql` quick start
 
-Run this program in a [Go module with VibeDB installed](../getting-started.md).
-Use a fresh catalog path. The program inserts a counter, increments it
-and prints `2`.
+Run the program below inside a [Go module with VibeDB installed](../getting-started.md), pointing `sql.Open` at a fresh catalog path. It creates a table, inserts a counter row, increments it, and prints `2`.
 
 ```go
 package main
@@ -61,29 +58,16 @@ func run() (err error) {
 }
 ```
 
-- Send one statement per call. Bind values with `?` or numbered
-  placeholders such as `$1`. Numbered placeholders can repeat.
-  A statement cannot mix the two styles.
-- Use `Query` or `QueryRow` for `RETURNING`. The driver rejects `LastInsertId`.
-- Start transactions with `db.BeginTx` or `driver.WithTx`. The driver
-  rejects `BEGIN` and `COMMIT` as statement text.
-- For a [cold backup](../operations/embedded-backup.md), close the catalog
-  and copy the entire catalog directory. Include `counters.vdb`,
-  `counters.vdb.lock`, `counters.vdb.tables/` and any companion files
-  such as `counters.vdb.jobs`.
+- Send one SQL statement per call. Bind parameters with `?` or numbered placeholders such as `$1` (which may repeat), but do not mix both styles in the same statement.
+- Use `Query` or `QueryRow` for statements with `RETURNING`. The driver rejects `LastInsertId`.
+- Start transactions with `db.BeginTx` or `driver.WithTx`. Sending `BEGIN` or `COMMIT` as SQL text is rejected.
+- For a [cold backup](../operations/embedded-backup.md), close the catalog and copy its full directory, including `counters.vdb`, `counters.vdb.lock`, `counters.vdb.tables/`, and companion files such as `counters.vdb.jobs`.
 
 ### Transaction callbacks
 
-Inside `driver.WithTx`, use the supplied `*sql.Tx` for every operation.
-Leave `Commit` and `Rollback` to the helper. It commits when the callback
-returns `nil` and rolls back on error or panic. Check `driver.WithTx`
-for commit errors.
+Inside `driver.WithTx`, execute every statement against the supplied `*sql.Tx` and leave `Commit` and `Rollback` to the helper. `WithTx` commits when the callback returns `nil`, rolls back on error or panic, and returns any commit error to the caller.
 
-Run `go run ./examples/databasesql` from the repository root.
-The [example](../../examples/databasesql/main.go) scans `trains` before
-and after two transactions. Each transaction inserts into `bookings`
-and conditionally updates `trains`. The second update affects zero rows.
-The callback returns an error, so the second insert rolls back.
+Run `go run ./examples/databasesql` from the repository root. The [example](../../examples/databasesql/main.go) queries `trains` before and after two transactions that each insert into `bookings` and conditionally update `trains`. When the second update affects zero rows, the callback returns an error and its insert rolls back.
 
 ```text
 Departures with free seats
@@ -98,8 +82,7 @@ Departures with free seats
 
 ### When a call fails
 
-Use `errors.Is` to match driver and standard library errors. Parse errors
-start with `sql:` followed by the offending token's line, column and byte offset.
+Use `errors.Is` to match driver and standard library sentinel errors. Parse errors begin with `sql:` followed by the offending token's line, column, and byte offset.
 
 | Cause | `errors.Is` target | Message or action |
 | --- | --- | --- |
@@ -116,8 +99,7 @@ start with `sql:` followed by the offending token's line, column and byte offset
 
 ## Bun ORM
 
-Use Bun's PostgreSQL dialect with a `database/sql` pool. Bun owns the
-pool. Close the Bun database when finished.
+Pair Bun's PostgreSQL dialect (`pgdialect.New()`) with a VibeDB `database/sql` pool. Bun takes ownership of the pool, so closing the Bun database closes the underlying pool as well.
 
 | Deployment | Configuration |
 | --- | --- |
@@ -125,47 +107,26 @@ pool. Close the Bun database when finished.
 | File | Pass the pool from `driver.OpenPool(path)` to `bun.NewDB` with `pgdialect.New()`. |
 | Cluster | Use the [pgdriver connector](pgwire.md#bun-connections). |
 
-Run the [uptrace/bun example](../../integration/pgclient/cmd/bun-example/main.go)
-from the repository root. It creates an in-memory table and inserts a row.
-The subsequent read uses the ID returned by the insert.
+Run the [uptrace/bun example](../../integration/pgclient/cmd/bun-example/main.go) to create an in-memory table, insert a row, and read it back by the returned ID:
 
 ```sh
 cd integration/pgclient
 go run ./cmd/bun-example
 ```
 
-Bun formats `?` placeholders in model queries. For repeated parameterized
-SQL, call `db.DB.PrepareContext(ctx, "SELECT title FROM books WHERE id = $1")`
-on the underlying pool. Close the statement after its last use.
+Bun formats `?` placeholders when building model queries. For repeated parameterized SQL, call `db.DB.PrepareContext(ctx, "SELECT title FROM books WHERE id = $1")` on the underlying pool and close the prepared statement after its last use.
 
-Bun writes a nil map to a `JSONB` field as the SQL string literal `'null'`.
-VibeDB interprets this literal as JSON null in declared `JSON` and `JSONB`
-columns. The value matches `IS NULL` and violates `NOT NULL`.
-A `TEXT` column preserves the string `null`. Typed string parameters and
-strings in whole documents also retain their string values.
+When serializing a nil map to a `JSONB` field, Bun emits the SQL string literal `'null'`. VibeDB interprets that literal as JSON `null` in declared `JSON` and `JSONB` columns, so it matches `IS NULL` and violates `NOT NULL`. A `TEXT` column keeps the literal string `null`, and typed string parameters or string values inside whole documents likewise retain their string type.
 
-The [integration tests](../../integration/pgclient/orm_bun_test.go) cover model
-queries, transactions, upserts, prepared reads, joined relations and soft deletes.
-Bun and `database/sql` both allocate per query. Run
-`go test -run '^$' -bench BunLookup -benchmem` in `integration/pgclient`
-to measure both paths.
+The [integration tests](../../integration/pgclient/orm_bun_test.go) cover model queries, transactions, upserts, prepared reads, joined relations, and soft deletes. Because both Bun and `database/sql` allocate per query, run `go test -run '^$' -bench BunLookup -benchmem` in `integration/pgclient` to measure both layers.
 
 ## Reuse a native statement on a pooled connection
 
-Check out an idle `*sql.Conn` from the VibeDB pool. Call
-`driver.WithPrepared` to prepare one native statement for the batch.
-Each write commits independently, even if a later call fails.
-Use `driver.WithTx` for atomic batches.
+To reuse a native statement in a tight loop, check out an idle `*sql.Conn` from the pool and pass it to `driver.WithPrepared`, which prepares one native statement for the duration of the callback. Each write commits independently even if a later call fails; use `driver.WithTx` when the batch must be atomic.
 
-**The callback holds the connection lock.** Calling methods on the
-connection from the callback can deadlock. Use only the supplied
-statement. Close each cursor before the next execution. Copy borrowed
-values before advancing or closing the cursor. The driver closes the
-statement and any open cursor when the callback returns. Never copy
-or retain the statement or its cursors.
+**The callback holds the connection lock.** Calling methods on the `*sql.Conn` from inside the callback can deadlock, so interact only with the supplied `*driver.Prepared` statement. Close each cursor before issuing the next execution, and copy borrowed values before advancing or closing the cursor. The driver closes both the statement and any open cursor when the callback returns; never copy or retain either handle beyond the callback.
 
-The following function deletes rows by integer primary key using native
-argument and result types.
+The helper below deletes rows by integer primary key using native argument binding:
 
 ```go
 func purge(ctx context.Context, db *sql.DB, ids []int64) error {
@@ -189,15 +150,9 @@ func purge(ctx context.Context, db *sql.DB, ids []int64) error {
 
 ## Typed runtime (`sql/driver`)
 
-A [native session](sql.md#prepare-a-statement) uses the driver's `Session`,
-`Prepared` and `Cursor` types. To manage several sessions directly, close
-the pool and open the catalog with `driver.Open(path)`. Create each
-session with `database.NewSession(ctx)`. Close all sessions before
-closing the database.
+A [native session](sql.md#prepare-a-statement) wraps the driver's `Session`, `Prepared`, and `Cursor` types. To manage multiple sessions against the same file catalog without a `database/sql` pool, close any existing pool, open the catalog with `driver.Open(path)`, and create sessions with `database.NewSession(ctx)`. Close all sessions before closing the database.
 
-Configure `SetResultLimits`, `SetIntermediateLimit` and `SetMemoryLimit`
-while the session is idle with no open cursor. A positive memory limit
-must be at least 64 KiB.
+Configure `SetResultLimits`, `SetIntermediateLimit`, and `SetMemoryLimit` only while the session is idle with no open cursor. Any positive memory limit must be at least 64 KiB.
 
 ## Values and limits
 
@@ -216,14 +171,11 @@ must be at least 64 KiB.
 | Clause items | 1,024 |
 | Default result and intermediate storage | Unlimited unless configured |
 
-Network clients must also observe [transport limits](../reference/limits.md).
+Network clients are additionally subject to [transport limits](../reference/limits.md).
 
 ### Direct statement reuse
 
-Outside a transaction, an embedded session can retain its last direct
-`SELECT`. Identical SQL binds fresh arguments. A change to the text
-requires parsing, validation and planning again. Simple reads can still
-reuse compiler buffers. Use `Prepare` to alternate between multiple plans.
+Outside a transaction, an embedded session retains its most recent direct `SELECT` plan so identical SQL text can bind fresh arguments without replanning. Changing the SQL text triggers parsing, validation, and planning again, although simple reads may still reuse compiler buffers. Use `Prepare` whenever a caller alternates between multiple statements.
 
 | Retained storage | Reuse threshold |
 | --- | ---: |
@@ -232,5 +184,4 @@ reuse compiler buffers. Use `Prepare` to alternate between multiple plans.
 | Parser storage | 64 KiB |
 | Compiler buffers | 64 KiB separately |
 
-`AppendSchema` prevents direct statement reuse. A valid query can
-exceed the reuse thresholds. See the [allocation measurements](../benchmarks/README.md#embedded-sql-allocations).
+Enabling `AppendSchema` disables direct statement reuse, and valid queries may exceed any of the reuse thresholds above. See the [allocation measurements](../benchmarks/README.md#embedded-sql-allocations) for benchmarks.

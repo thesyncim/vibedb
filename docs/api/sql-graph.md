@@ -2,6 +2,8 @@
 
 [Documentation](../README.md) / [API guides](README.md) · [Go sessions](sql.md)
 
+VibeDB supports SQL graph queries over three backing representations, trading live visibility against snapshot isolation and sharded scale:
+
 | Graph source | Visibility | Interface |
 | --- | --- | --- |
 | [Live tables](#query-a-graph-over-tables) | Edges visible to the statement | `CREATE PROPERTY GRAPH` or `CREATE TEMP PROPERTY GRAPH` |
@@ -10,16 +12,9 @@
 
 ## Query a graph over tables
 
-A live graph maps one vertex table and one edge table to a directed
-graph. Each table requires a scalar primary key. Both endpoints must
-reference the vertex key through foreign keys. Vertex IDs and endpoints
-must be non-null integers from 0 to 4,294,967,295. Local IDs can have
-gaps. Distinct edge keys allow parallel edges.
+A live property graph maps one vertex table and one edge table onto a directed graph. Both tables require scalar primary keys, and both edge endpoints must reference the vertex key via foreign keys. Vertex IDs and edge endpoints must be non-null integers in the range `0` to `4,294,967,295`; IDs may be sparse, and distinct edge primary keys permit parallel edges.
 
-The [Go example](../../examples/rail/main.go) creates a temporary graph
-with `cities` as vertices and `services` as edges. It reuses one prepared
-distance query after inserts, an update and a delete.
-Run `go run ./examples/rail` from the repository root.
+The [Go example](../../examples/rail/main.go) declares a temporary graph over `cities` and `services` and executes a single prepared distance query across inserts, an update, and a delete. Run `go run ./examples/rail` from the repository root:
 
 ```text
 Porto to Lisbon via Coimbra: 2 hops
@@ -27,8 +22,7 @@ Service 1 now runs direct: 1 hop
 Service 1 is withdrawn: no route
 ```
 
-The SQL example uses a persistent graph. Run each statement separately
-in a fresh memory or file session. Both return the indicated results.
+The equivalent SQL workflow below uses a persistent graph; execute each statement separately in a fresh memory or file session:
 
 ```sql
 CREATE TABLE cities (id INTEGER PRIMARY KEY, name STRING NOT NULL);
@@ -53,13 +47,7 @@ SELECT graph_distance('rail', 10, 30);  -- NULL
 DROP PROPERTY GRAPH rail;
 ```
 
-`graph_distance` counts outgoing hops. The initial path is
-`10 → 20 → 30`. Updating edge 1 reduces the distance to one hop.
-Deleting that edge leaves vertex 10 with no outgoing edges.
-A reverse traversal requires edges in the reverse direction.
-
-The distance from an existing vertex to itself is zero. A missing
-endpoint or an unreachable destination yields `NULL`.
+`graph_distance` counts minimum outgoing hops. Initially the only path is `10 → 20 → 30`; updating edge `1` creates a direct one-hop path, and deleting that edge removes all outgoing edges from vertex `10`. Traversing in the reverse direction requires corresponding reverse edges. The distance from an existing vertex to itself is `0`, while a missing endpoint or unreachable destination evaluates to `NULL`.
 
 ### Graph definitions and lifetime
 
@@ -69,32 +57,15 @@ endpoint or an unreachable destination yields `NULL`.
 | `CREATE TEMP PROPERTY GRAPH` | Binds the graph to the current session. A temporary binding shadows a persistent graph of the same name. |
 | `DROP PROPERTY GRAPH` | Removes the temporary binding if present, otherwise the persistent definition. Rows and indexes remain intact. |
 
-Create and drop temporary bindings outside transactions. Labels,
-`PROPERTIES`, vertex filters, `VALID FROM`, `WITH` options, composite
-vertex keys and multiple element tables are unsupported (SQLSTATE `0A000`).
+Create and drop temporary bindings outside transactions. Labels, `PROPERTIES`, vertex filters, `VALID FROM`, `WITH` options, composite vertex keys, and multiple element tables are not supported (SQLSTATE `0A000`).
 
 ### Local reads and limits
 
-Use a standalone scalar `SELECT` over one session graph. Specify the
-graph name as a string literal. Both vertex IDs can be parameters.
-A prepared query reads the statement snapshot, including pending local
-edits. Rolling back to a savepoint restores the prior edges.
+Invoke graph functions from a standalone scalar `SELECT` referencing one session graph, passing the graph name as a string literal (vertex IDs may be bound parameters). Prepared queries observe the statement snapshot including pending local edits, and rolling back to a savepoint restores the prior edge state.
 
-Memory sessions use the outgoing foreign-key lookup. File sessions
-require a single-column exact index on the edge source. Lookups fail
-if the index disappears. Traversals never build indexes.
+Memory sessions traverse via the outgoing foreign-key lookup, whereas file sessions require a single-column exact index on the edge source column; lookups fail if that index is dropped, and traversals never build indexes automatically.
 
-Breadth-first search stores reached IDs in a queue and lookup table.
-Together they use 12 bytes per slot plus temporary space during growth.
-File sessions also budget for exact-index lookups and output masks.
-Each expansion checks pending edges in the current transaction.
-
-Call `SetIntermediateLimit(bytes)` on `vibedb.Session` or
-`gateway.SQLSession` before traversal. Zero and `-1` leave the workspace
-unlimited. A positive `SetMemoryLimit` can further restrict an embedded
-session. Exceeding the workspace limit returns `driver.ErrGraphLimit`.
-An interrupted search cannot establish that a path is absent. Use a
-context deadline to bound elapsed time.
+Breadth-first search stores reached vertices in a queue and lookup table consuming 12 bytes per slot plus temporary growth overhead, and file sessions additionally budget for exact-index lookups and output masks. Each expansion checks pending edges from the current transaction. Call `SetIntermediateLimit(bytes)` on `vibedb.Session` or `gateway.SQLSession` before executing a traversal (`0` and `-1` disable the limit; positive `SetMemoryLimit` settings can further constrain embedded sessions). Exceeding the workspace budget returns `driver.ErrGraphLimit`. Because an interrupted search cannot prove unreachability, use a context deadline to bound elapsed time.
 
 ### Graph errors
 
@@ -109,14 +80,9 @@ context deadline to bound elapsed time.
 
 ## Weighted paths and edge IDs
 
-`graph_path`, `graph_edges` and `graph_cost` require a live table graph.
-For hop counts alone, `graph_distance` uses less workspace and can batch
-sources on replicated reads.
+`graph_path`, `graph_edges`, and `graph_cost` require a live table graph; when only hop counts are needed, `graph_distance` consumes less workspace and can batch source vertices on replicated reads.
 
-Run [`airport.sql`](../../examples/graph/airport.sql) one statement at
-a time on one connection with autocommit enabled. It defines four
-vertices in `stops` and four directed edges in `legs`. The following
-results use the initial rows, which the script restores after its updates.
+Run [`airport.sql`](../../examples/graph/airport.sql) statement by statement on a single autocommit connection. The script populates four vertices in `stops` and four directed edges in `legs`; the table below lists the results against the initial dataset, which the script restores after running its updates:
 
 | Projection | SQL expression | Result |
 | --- | --- | --- |
@@ -127,30 +93,16 @@ results use the initial rows, which the script restores after its updates.
 | Filtered hop count | `graph_cost('airport', 1, 4, 'mode', 'metro')` | `3` |
 | Filtered cost | `graph_cost('airport', 1, 4, 'minutes', 'mode', 'ferry')` | `25` |
 
-Project the path and cost together to share the search. Use string
-literals for graph and column names. Bind the same `mode` value to
-both placeholders.
+Project `graph_path` and `graph_cost` together in the same `SELECT` list so they share one search pass. Pass graph and column names as string literals and bind the same `mode` value to both placeholders:
 
 ```sql
 SELECT graph_path('airport', 1, 4, 'minutes', 'mode', ?) AS stops,
        graph_cost('airport', 1, 4, 'minutes', 'mode', ?) AS minutes;
 ```
 
-Each edge costs one by default. A weight column must contain nonnegative
-integers and disallow `NULL`. The optional filter tests a non-nullable
-text column for exact equality before reading the cost.
-The traversal rejects a negative weight when it reads that edge.
-It fails if the minimum cost exceeds the signed 64-bit range.
-Costs exclude transfer penalties and scheduling calculations.
+Edges carry a default cost of `1`. Weight columns must be non-nullable and hold nonnegative integers; negative weights fail when traversed, and total costs overflowing signed 64-bit integers fail the query. Optional filters test a non-nullable text column for exact equality prior to reading the weight. Costs do not model transfer penalties or schedules.
 
-`graph_path` returns a JSON array of vertex IDs. For equal costs, the
-search prefers fewer edges. Remaining ties favor the smaller predecessor
-ID working backward from the destination.
-
-`graph_edges` returns a JSON array of edge IDs for the same arguments.
-The edge table must have an integer primary key. Each ID identifies the
-edge between two consecutive vertices. Equal-cost parallel edges resolve
-to the smaller signed edge ID.
+`graph_path` returns a JSON array of vertex IDs, preferring fewer edges on equal total cost and breaking remaining ties by smaller predecessor ID walking backward from the destination. `graph_edges` returns the corresponding JSON array of edge IDs for the same arguments (requiring an integer primary key on the edge table) and breaks equal-cost parallel-edge ties by smaller signed edge ID.
 
 | Input | `graph_path` | `graph_edges` | `graph_cost` |
 | --- | --- | --- | --- |
@@ -159,9 +111,7 @@ to the smaller signed edge ID.
 
 ### Edge predicates
 
-Place a row predicate before `SOURCE KEY` to filter every traversal.
-This declaration appears near the end of `airport.sql`, after the
-script restores the initial rows.
+Attach a row predicate before `SOURCE KEY` to restrict every traversal over the graph. The declaration below appears near the end of `airport.sql` after restoring the initial rows:
 
 ```sql
 CREATE TEMP PROPERTY GRAPH short_legs
@@ -172,127 +122,66 @@ CREATE TEMP PROPERTY GRAPH short_legs
 SELECT graph_edges('short_legs', 1, 4, 'minutes');  -- [10,20,30]
 ```
 
-Only rows where the predicate evaluates to true participate.
-The predicate accepts scalar SQL expressions over the edge row.
-Parameters and subqueries are invalid in the declaration. A prepared
-query can still bind the additional exact text filter. In a cluster,
-each owner evaluates the predicate before sending neighbors to the gateway.
+Only rows where the predicate evaluates to `true` participate. Predicates accept scalar SQL expressions over edge columns but forbid parameters and subqueries, though prepared queries may still bind the optional exact text filter at execution time. On a cluster, each owning shard evaluates the predicate before returning neighbors to the gateway.
 
 ## Read live replicated edges
 
-The same graph declaration and prepared query work through a gateway
-with RF3 replicated SQL transport. Live traversals require **strong
-autocommit reads**. Explicit transactions, follower reads and historical
-reads cannot run a live traversal.
+The same graph declarations and prepared queries run through a gateway backed by RF3 replicated SQL transport, provided the query executes as a **strong autocommit read**. Explicit transactions, follower reads, and historical reads cannot run live replicated traversals.
 
-- Declare both tables, their keys and foreign keys in the catalog.
-- Maintain a ready local exact index on the edge source column alone.
-  A global adjacency index does not remove this requirement.
+- Declare both tables, their primary keys, and foreign keys in the catalog.
+- Maintain a ready local exact index on the edge source column alone (a global adjacency index does not waive this requirement).
 - Grant the session read access to both tables.
-- Commit writes before querying the changed graph.
-- With PostgreSQL's extended protocol, give each declaration, read or
-  drop its own `Sync`. Named prepared statements survive `Sync` points.
+- Commit writes before querying the updated graph.
+- When using the PostgreSQL extended query protocol, place each declaration, query, and drop in its own `Sync` cycle; named prepared statements remain valid across `Sync` points.
 
-The gateway routes endpoint checks by vertex ID. By default, the edge
-primary key determines placement. Outgoing edges for one vertex can
-span all edge shards. Hop-count queries batch up to 64 source IDs.
-Path queries expand one settled vertex at a time. Owners apply filters
-and return packed destination IDs with any requested weights or edge IDs.
+The gateway routes endpoint checks by vertex ID. By default, edges are partitioned by edge primary key, so a vertex's outgoing edges may span all edge shards. Hop-count queries batch up to 64 source IDs, whereas path queries expand one settled vertex at a time. Each shard evaluates filters and returns packed destination IDs along with any requested weights or edge IDs.
 
-Each page must match its group's confirmed applied index. Before returning
-a row, the gateway verifies that the observed versions overlap in time.
-A filter change can trigger [parallel revalidation](../design/property-graphs.md#reuse-a-short-route-safely)
-and a new search. An unrelated commit in the same group can cause a
-serialization conflict. **Retry the entire statement on conflict.**
-An unavailable shard, a schema change or a limit error fails the query.
+Every returned page must match its Raft group's confirmed applied index, and before emitting a result the gateway checks that all observed versions overlap in time. A filter change can trigger [parallel revalidation](../design/property-graphs.md#reuse-a-short-route-safely) and a fresh search, while an unrelated commit in the same group can raise a serialization conflict. **Retry the entire statement on conflict.** Unavailable shards, schema changes, or limit violations fail the query directly.
 
-The gateway budgets for shard routes, visited IDs and a reusable reply
-of up to 64 KiB. A high-degree vertex can require multiple pages. The
-serial traversal keeps one page at a time. Each continuation starts at
-the first unread edge key at the same applied index. Each shard's lookup
-must fit its own work budget.
-
-A full-range vertex count uses table metadata. A split range checks
-ownership while scanning physical rows.
+The gateway budgets for shard routes, visited IDs, and a reusable reply buffer of up to 64 KiB. High-degree vertices may span multiple pages; serial traversal holds one page at a time, resuming at the first unread edge key at the same applied index, and each shard lookup must stay within its own work budget. Full-range vertex counts read table metadata, while split ranges verify ownership during physical scans.
 
 <a id="read-each-stops-services-from-one-owner"></a>
 
 ### Source-partitioned adjacency index
 
-A global covering index on the edge source places all outgoing entries
-for each vertex on one owner. Include the destination and any weight
-columns used by path queries. The following cluster DDL assumes a
-`services` table with a `minutes` column in addition to the columns
-in the first example.
+A global covering index keyed on the edge source column colocates all outgoing entries for each vertex on a single owner. Include the destination column and any weight columns required by path queries; the cluster DDL example below assumes a `services` table carrying a `minutes` column alongside the columns from the first example:
 
 ```sql
 CREATE INDEX adjacency ON services (origin) INCLUDE (destination, minutes);
 ```
 
-On a cluster table, non-unique `CREATE INDEX` with `INCLUDE` builds a
-global index. The index key accepts one to four columns. The locator
-stores the primary key (`id`) followed by the included columns, up to
-eight columns in total. `WHERE`, `USING` and repeated columns return
-SQLSTATE `0A000`. Unknown columns return `42703`.
+On a cluster table, a non-unique `CREATE INDEX ... INCLUDE (...)` statement builds a global index supporting one to four key columns, with the locator storing the primary key (`id`) followed by the included columns (up to eight columns total). `WHERE`, `USING`, and duplicate columns return SQLSTATE `0A000`; unknown columns return `42703`.
 
-1. The index starts in the building state. Inserts, updates and deletes
-   maintain the index in the same distributed transaction as the row.
-2. Online backfill processes existing rows in pages while writes continue.
-   Traversals still query all edge shards.
-3. The index becomes ready after every shard completes backfill. A
-   failed backfill drops the index.
+1. The index starts in the building state, where inserts, updates, and deletes maintain it inside the same distributed transaction as the base row.
+2. Online backfill scans existing rows in pages while concurrent writes proceed; traversals continue fanning out across all edge shards during backfill.
+3. Once every shard completes backfill, the index transitions to ready (a failed backfill drops the index).
 
-`DROP INDEX adjacency` restores the per-shard fan-out. Recreating the
-index assigns a new identity. Online DDL places the index with the
-edge groups. A manually built catalog can place the index with the
-vertex groups to colocate each vertex with its outgoing entries.
+Running `DROP INDEX adjacency` reverts traversals to per-shard fan-out, and recreating the index assigns a fresh identity. Online DDL places the index alongside the edge groups, whereas a manually constructed catalog can colocate the index with the vertex groups to keep each vertex on the same owner as its outgoing adjacency entries.
 
-Hop counts group each batch of up to 64 sources by owner. Path queries
-read one owner per settled vertex. The owner decodes destinations,
-weights and edge IDs from the entry key. A declared edge predicate, a
-text filter or a weight outside the locator requires fan-out to all
-edge shards. Both access paths return the same results.
+With a ready adjacency index, hop-count queries group each batch of up to 64 sources by owner, and path queries read a single owner per settled vertex, decoding destinations, weights, and edge IDs directly from the entry key. Queries with a declared edge predicate, a text filter, or a weight column absent from the locator fall back to fanning out across all edge shards, producing identical results.
 
 ### Replicated traversal tests and measurements
 
-- [`TestLiveRF3AdjacencyMatchesFanOut`](../../gateway/live_graph_adjacency_test.go)
-  compares both access paths on random graphs with parallel edges and
-  equal costs. It covers placement on edge and vertex groups, autocommit
-  writes, an explicit transaction, rollback and upsert.
-- [`TestLiveRF3AdjacencyBackfillMatchesFanOut`](../../gateway/live_graph_adjacency_ddl_test.go)
-  runs the DDL over existing edges. Another session inserts, moves and
-  deletes edges during backfill. The test compares both access paths
-  and drops the index.
-- The [replicated graph test](../../gateway/live_graph_test.go) covers
-  an edge update, deletion, continuation over TLS, a concurrent write
-  and an unavailable owner.
+- [`TestLiveRF3AdjacencyMatchesFanOut`](../../gateway/live_graph_adjacency_test.go) compares both access paths over random graphs containing parallel edges and equal-cost routes across edge-group and vertex-group placement, autocommit writes, explicit transactions, rollbacks, and upserts.
+- [`TestLiveRF3AdjacencyBackfillMatchesFanOut`](../../gateway/live_graph_adjacency_ddl_test.go) executes the DDL against existing rows while another session inserts, moves, and deletes edges concurrently, comparing both access paths before dropping the index.
+- The [replicated graph test](../../gateway/live_graph_test.go) covers edge updates, deletions, TLS continuations, concurrent writes, and unavailable owners.
 
-[`BenchmarkLiveRF3Adjacency`](../../gateway/live_graph_adjacency_test.go)
-measured weighted routing with two edge shards. The median times cover
-five runs on a busy host.
+[`BenchmarkLiveRF3Adjacency`](../../gateway/live_graph_adjacency_test.go) measured weighted routing with two edge shards (median of five runs on a busy host):
 
 | Access path | Edge reads | Median time |
 | --- | ---: | ---: |
 | Source-partitioned index | 31 | 3.3 ms |
 | Per-shard fan-out | 62 | 7.3 ms |
 
-Owner selection and the owner's page read allocate no memory after warmup.
+Owner selection and the owner's page read perform zero allocations after warmup.
 
 ## Export a graph to shards
 
-Shard export requires dense vertex IDs starting at zero. File sessions
-also require a destination index, `CREATE INDEX incoming ON services(destination)`.
-Memory sessions already index both foreign keys.
+Exporting shards requires dense vertex IDs starting at zero. File sessions also require a destination index (`CREATE INDEX incoming ON services(destination)`); memory sessions index both foreign keys automatically.
 
-Export every half-open ID range in one read-only repeatable-read
-transaction. Assign the same generation to all ranges. Publish a
-complete set of routes only after every range succeeds. A missing
-vertex fails the export.
+Export all half-open ID ranges inside a single read-only repeatable-read transaction, assigning the same generation number to every range, and publish the route table only after all ranges succeed. Any missing vertex aborts the export.
 
-Import `github.com/thesyncim/vibedb/graph/sqlgraph`. The fragment
-exports the first 1,000 vertices of a larger graph. It uses a context
-`ctx`, a disk-backed directory `dir`, a `*driver.Session` named `db`
-with the `rail` graph defined and an authenticated `stream`.
+Import `github.com/thesyncim/vibedb/graph/sqlgraph`. The fragment below exports the first 1,000 vertices of a larger graph using context `ctx`, disk-backed directory `dir`, a `*driver.Session` named `db` defining the `rail` graph, and an authenticated `stream`:
 
 ```go
 owned := graph.TraversalRange{Generation: 7, Start: 0, End: 1000}
@@ -304,30 +193,15 @@ defer shard.Close()
 return shard.ServeTraversal(stream)
 ```
 
-The export writes both directions to a temporary mapping. It preserves
-parallel edges and exports unweighted topology. The writer receives at
-most 4,096 neighbor IDs per call. Each row, including its index masks,
-must fit the local traversal workspace. Closing the shard releases the
-temporary files.
+Export writes both edge directions to a temporary file mapping, preserving parallel edges and unweighted topology. The writer accepts at most 4,096 neighbor IDs per call, and each exported row (including its index masks) must fit inside the local traversal workspace. Closing the shard releases its temporary files.
 
-At the gateway, obtain `reader` from `traversal.DistanceReader()`.
-For authorized identities, return `query.NamedGraph{Name: "rail", GraphReader: reader}`
-from `GraphForSession`. Clients use the same named SQL functions.
-The [gateway test](../../gateway/sql_session_test.go) runs a prepared
-native query through three streams. Later SQL writes leave the published
-generation unchanged. Export again to include them.
+In a gateway, obtain `reader` from `traversal.DistanceReader()` and return `query.NamedGraph{Name: "rail", GraphReader: reader}` from `GraphForSession` for authorized identities so clients can invoke the same named SQL functions. The [gateway test](../../gateway/sql_session_test.go) runs a prepared native query across three streams. Later SQL writes leave the published generation unchanged until the graph is exported again.
 
 ## Query a sealed graph
 
-Run `go run ./examples/graph` from the repository root.
-The [Go example](../../examples/graph/main.go) compares shortest paths
-on a sealed image and an overlay. Edge type determines the weight in
-minutes. The total excludes waiting time.
+Run `go run ./examples/graph` from the repository root. The [Go example](../../examples/graph/main.go) compares shortest paths on a sealed base image and a delta overlay, using edge type to determine edge cost in minutes (excluding waiting time).
 
-`ShortestPathInto` appends vertex IDs to the supplied path buffer.
-Pass `nil` for the weight function to minimize hops. Pass a function
-that returns the cost of each edge to minimize total weight.
-SQL `graph_distance` counts hops only.
+`ShortestPathInto` appends vertex IDs to the caller's path buffer. Pass a `nil` weight function to minimize hops, or pass a weight function returning per-edge cost to minimize total weight; SQL `graph_distance` counts hops only.
 
 ```go
 var scratch graph.ShortestPathScratch
@@ -344,9 +218,7 @@ path, cost, found := weekday.ShortestPathInto(
 | Filtered overlay | Restrict the search to the edge type with cost 4. | `found` is false. The direct edge has a different type. |
 | Base after the edit | Original edges | Minimum cost 12. |
 
-The example prints each path before reusing its buffer. Copy the path
-before reuse to retain it. Give concurrent searches separate scratch
-and output buffers.
+Copy the returned path before reusing the buffer, and assign separate scratch and output buffers to concurrent searches.
 
 ### Editing a sealed image
 
@@ -355,30 +227,19 @@ and output buffers.
 | Add a node | `id, err := builder.AddNode(graph.NodeMeta{})` |
 | Connect two nodes | `builder.AddEdge(src, graph.Edge{Target: dst, Span: graph.InvalidSpanID})` |
 | Start an edit on a sealed image | `edit, err := graph.NewDeltaBuilder(base, nextGeneration)` |
-| Change node metadata | Read `base.NodeMeta(id)`, change the fields, then call `edit.AmendNode(id, meta)` |
+| Change node metadata | Read `base.NodeMeta(id)`, modify the fields, then call `edit.AmendNode(id, meta)` |
 | Replace a base edge | Check the result of `edit.TombstoneBaseEdgeMatching(src, old)`, then call `edit.AddEdge(src, replacement)` |
 | Remove an added edge | `edit.RemoveAddedEdgeMatching(src, edge)` |
 | Finish or abandon the edit | `edit.Build()` or `edit.Discard()` |
 | Continue from an edited snapshot | `graph.DeriveDeltaBuilder(previous, nextGeneration)` |
 
-Keep the IDs returned by `AddNode`. Edges point from `src` to `dst`.
-`InvalidSpanID` indicates no provenance. Zero identifies the first span.
-Removal compares all edge fields and removes one matching edge.
-Building an overlay preserves the original snapshot. It neither rewrites
-the base file nor replicates changes to other machines.
+Retain the node IDs returned by `AddNode`. Edges are directed from `src` to `dst`; `InvalidSpanID` denotes missing provenance, whereas `0` identifies the first span. Edge removal compares every edge field and removes one matching entry. Building a delta overlay leaves the base snapshot untouched, neither rewriting the base file nor replicating edits to other nodes.
 
 ### Binding a distance reader
 
-Use `reader := graph.NewDistanceReader(view)` for a local graph. For
-remote shards, call `reader := traversal.DistanceReader()` on a
-`*graph.DistributedTraversal`. Both readers access one immutable
-generation. The local reader traverses adjacency directly. The
-distributed reader fetches pages from the owning shards.
+Call `reader := graph.NewDistanceReader(view)` for a local graph or `reader := traversal.DistanceReader()` on a `*graph.DistributedTraversal` for remote shards. Both readers expose a single immutable generation—locally by traversing adjacency directly, and remotely by fetching pages from owning shards.
 
-**The session borrows the reader.** Detach it with `db.BindGraph(nil)`
-or close the session before closing the reader and its underlying view
-or streams. The following fragment binds `reader` to the open session
-`db` and queries it with context `ctx`.
+**The session borrows the reader.** Detach it with `db.BindGraph(nil)` or close the session before closing the reader, its underlying view, or its streams. The fragment below binds `reader` to an open session `db` and queries it with context `ctx`:
 
 ```go
 if err := db.BindGraph(reader); err != nil {
@@ -401,23 +262,11 @@ return rows.Close()
 | `graph_distance(src, dst)` | Minimum outgoing hops. Zero for an existing node to itself. `NULL` for absent or unreachable nodes. |
 | `graph_reachable(src, dst)` | True when a directed path exists, false for absent nodes |
 
-IDs are zero-based unsigned 32-bit ordinals. Out-of-range IDs raise an
-error. `NULL` arguments yield `NULL`. Each call searches independently.
-Embedded queries accept column arguments, as in
-`SELECT graph_distance(src, dst) FROM routes`.
+IDs are zero-based unsigned 32-bit ordinals; out-of-range values raise an error and `NULL` arguments return `NULL`. Each call runs independently, and embedded queries accept column arguments such as `SELECT graph_distance(src, dst) FROM routes`.
 
 ### Reader workspace and concurrency
 
-The heap reader reserves a visited bitmap and space for up to 1,024
-queued vertices. Its queue grows during traversal. Subsequent calls
-reuse the queue.
-
-Call `reader.UseFile(dir)` before the first traversal to reserve the
-full queue and bitmap in a mapped file. Use a disk-backed directory.
-Reserve four bytes per node for the queue and one bit per node for
-the bitmap, rounded up to a multiple of 64 bits. Allow additional RAM
-for page buffers and the OS page cache. A reader serializes searches
-that share its workspace. Use separate readers for parallel searches.
+By default, the heap reader allocates a visited bitmap and room for up to 1,024 queued vertices, growing the queue as needed and reusing it on subsequent calls. Calling `reader.UseFile(dir)` prior to the first traversal backs the full queue and bitmap in a mapped file inside a disk-backed directory, reserving four bytes per node for the queue plus one bit per node for the bitmap (rounded up to a multiple of 64 bits), aside from RAM used for page buffers and OS page cache. Each reader serializes searches that share its workspace; use separate readers for parallel execution.
 
 ### SQL adapters
 
@@ -427,9 +276,4 @@ that share its workspace. Use separate readers for parallel searches.
 | Embedded PostgreSQL server | `pgwire.Options.GraphForSession` |
 | Cluster PostgreSQL gateway | `gateway.PostgreSQLBackend.GraphForSession` |
 
-Return `nil` for identities without graph access. The gateway supports
-standalone graph `SELECT` statements. It cannot distribute graph
-expressions inside replicated SQL table scans. A reader installed through
-`GraphForSession` retains its own generation independently of SQL
-transactions. Use a [live session graph](#read-live-replicated-edges)
-to read subsequent commits.
+Return `nil` for identities without graph access. The gateway supports standalone graph `SELECT` statements only and does not distribute graph expressions inside replicated SQL table scans. Readers supplied through `GraphForSession` keep their own generation independently of SQL transactions; use a [live session graph](#read-live-replicated-edges) to observe subsequent commits.
