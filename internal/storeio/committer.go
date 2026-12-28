@@ -365,6 +365,11 @@ type Committer struct {
 	pinCore     int
 	pinCoreSet  bool
 	ringFD      atomic.Int64
+	wakeFDMu    sync.RWMutex
+	wakeFD      atomic.Int64
+	wakeOps     ringWakeOps
+	wakeRing    *ringDevice
+	stopClosed  atomic.Bool
 	// manualMu protects producer-side pending-page supersession against a
 	// concurrent checkpoint cut and worker release. Automatic durability never
 	// takes it.
@@ -518,6 +523,7 @@ func newCommitter(file *os.File, deviceOptions DeviceOptions, options CommitterO
 		c.pinCoreSet = true
 	}
 	c.ringFD.Store(-1)
+	c.wakeFD.Store(-1)
 	groupCapacity := normalizedCommitter.GroupLimit
 	if normalizedCommitter.ManualCheckpoint {
 		// A manual checkpoint is one exact root cut. Buffered alternate-root
@@ -619,6 +625,39 @@ func (c *Committer) settleFrameFence(cache *PageCache) error {
 	return nil
 }
 
+var defaultWakeByRingFD atomic.Pointer[func(ringFD int) error]
+
+// RegisterWakeByRingFD installs the process-default cross-ring wakeup
+// function used by WakeByRingFD when callers wire storeio committers to
+// thread-local io_uring reactor shards. Passing nil clears the hook.
+// It returns the previously registered function.
+func RegisterWakeByRingFD(fn func(ringFD int) error) func(ringFD int) error {
+	var next *func(ringFD int) error
+	if fn != nil {
+		f := fn
+		next = &f
+	}
+	prev := defaultWakeByRingFD.Swap(next)
+	if prev == nil {
+		return nil
+	}
+	return *prev
+}
+
+// WakeByRingFD dispatches a cross-ring wakeup to targetRingFD through the
+// registered hook (when present). Returns ErrUnavailable on non-Linux
+// platforms, portable rings, or when no hook is registered.
+func WakeByRingFD(ringFD int) error {
+	if ringFD < 0 {
+		return ErrUnavailable
+	}
+	fn := defaultWakeByRingFD.Load()
+	if fn == nil || *fn == nil {
+		return ErrUnavailable
+	}
+	return (*fn)(ringFD)
+}
+
 // RingFD returns the committer worker's underlying io_uring file descriptor
 // when backed by Linux io_uring, or -1 otherwise.
 func (c *Committer) RingFD() int {
@@ -629,15 +668,31 @@ func (c *Committer) RingFD() int {
 }
 
 func (c *Committer) wakeWorker() {
+	c.wakeFDMu.RLock()
 	if fd := c.RingFD(); fd >= 0 && c.options.WakeByRingFD != nil {
 		if err := c.options.WakeByRingFD(fd); err == nil {
+			c.wakeFDMu.RUnlock()
 			return
 		}
 	}
+	if wakeFD := c.wakeFD.Load(); wakeFD >= 0 && c.wakeOps != nil {
+		c.wakeOps.signalWakeEventFD(int(wakeFD))
+		c.wakeFDMu.RUnlock()
+		return
+	}
+	c.wakeFDMu.RUnlock()
 	select {
 	case c.wake <- struct{}{}:
 	default:
 	}
+}
+
+func (c *Committer) signalWakeEventFD() {
+	c.wakeFDMu.RLock()
+	if wakeFD := c.wakeFD.Load(); wakeFD >= 0 && c.wakeOps != nil {
+		c.wakeOps.signalWakeEventFD(int(wakeFD))
+	}
+	c.wakeFDMu.RUnlock()
 }
 
 // QueueWindow reports the published generations awaiting persistence and the
@@ -857,7 +912,9 @@ func (c *Committer) Close() error {
 	c.closeOnce.Do(func() {
 		c.stopAccepting()
 		c.requestCurrentCheckpoint()
+		c.stopClosed.Store(true)
 		close(c.stop)
+		c.signalWakeEventFD()
 	})
 	<-c.done
 	if failure := c.currentFailure(); failure != nil {

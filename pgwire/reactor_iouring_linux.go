@@ -5,6 +5,8 @@ package pgwire
 import (
 	"errors"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,10 +50,40 @@ type uringPendingArm struct {
 	arm  reactorArmState
 }
 
+type tidUringEntry struct {
+	tid int
+	u   *ioUringPoller
+}
+
+var (
+	tidUringMu      sync.Mutex
+	tidUringEntries atomic.Pointer[[]tidUringEntry]
+	tidUringCount   atomic.Int32
+	tidWakeHookOnce sync.Once
+)
+
+func wakeCommitterRingByTID(targetRingFD int) error {
+	if targetRingFD < 0 || tidUringCount.Load() == 0 {
+		return storeio.ErrUnavailable
+	}
+	entriesPtr := tidUringEntries.Load()
+	if entriesPtr == nil {
+		return storeio.ErrUnavailable
+	}
+	tid := unix.Gettid()
+	for _, entry := range *entriesPtr {
+		if entry.tid == tid {
+			return entry.u.sendMsgWakeTag(targetRingFD, storeio.MsgRingWakeUserData)
+		}
+	}
+	return storeio.ErrUnavailable
+}
+
 type ioUringPoller struct {
 	ring              uringRing
 	wakeFD            int
 	wakeArmed         bool
+	ownerTID          int
 	nextGen           uint64
 	activePoll        []uint64
 	activeArm         []reactorArmState
@@ -63,6 +95,53 @@ type ioUringPoller struct {
 	activeTimeouts    int
 	timeoutDeadlineNS int64
 	closing           bool
+}
+
+func (u *ioUringPoller) registerThreadLocal() {
+	tidWakeHookOnce.Do(func() {
+		storeio.RegisterWakeByRingFD(wakeCommitterRingByTID)
+	})
+	tid := unix.Gettid()
+	tidUringMu.Lock()
+	defer tidUringMu.Unlock()
+	if u.ownerTID != 0 {
+		return
+	}
+	var next []tidUringEntry
+	if cur := tidUringEntries.Load(); cur != nil {
+		next = make([]tidUringEntry, len(*cur)+1)
+		copy(next, *cur)
+		next[len(*cur)] = tidUringEntry{tid: tid, u: u}
+	} else {
+		next = []tidUringEntry{{tid: tid, u: u}}
+	}
+	u.ownerTID = tid
+	tidUringEntries.Store(&next)
+	tidUringCount.Add(1)
+}
+
+func (u *ioUringPoller) unregisterThreadLocal() {
+	tidUringMu.Lock()
+	defer tidUringMu.Unlock()
+	if u.ownerTID == 0 {
+		return
+	}
+	if cur := tidUringEntries.Load(); cur != nil {
+		old := *cur
+		next := make([]tidUringEntry, 0, len(old)-1)
+		for _, entry := range old {
+			if entry.u != u {
+				next = append(next, entry)
+			}
+		}
+		if len(next) == 0 {
+			tidUringEntries.Store(nil)
+		} else {
+			tidUringEntries.Store(&next)
+		}
+	}
+	u.ownerTID = 0
+	tidUringCount.Add(-1)
 }
 
 func ioUringSupportedPlatform() bool { return true }
@@ -126,6 +205,7 @@ func (p *reactorPoller) tryEnableIOUring(shardID int) bool {
 		activePoll: make([]uint64, reactorInitialFlatFD),
 		activeArm:  make([]reactorArmState, reactorInitialFlatFD),
 	}
+	u.registerThreadLocal()
 	p.uring = u
 	p.ringFD.Store(int32(ring.FD()))
 	if p.epfd >= 0 {
@@ -385,18 +465,22 @@ func (u *ioUringPoller) deleteSync(fd int, _ reactorArmState) {
 }
 
 func (u *ioUringPoller) sendMsgWake(targetRingFD int) bool {
-	if u.closing || targetRingFD < 0 {
-		return false
+	return u.sendMsgWakeTag(targetRingFD, uringMsgWakeUserData) == nil
+}
+
+func (u *ioUringPoller) sendMsgWakeTag(targetRingFD int, msg uint64) error {
+	if u == nil || u.closing || targetRingFD < 0 {
+		return storeio.ErrUnavailable
 	}
-	err := u.ring.PrepareMsgRing(targetRingFD, uringMsgWakeUserData, 0, uringMsgSendUserData)
+	err := u.ring.PrepareMsgRing(targetRingFD, msg, 0, uringMsgSendUserData)
 	if errors.Is(err, storeio.ErrQueueFull) {
 		_ = u.flushSQ()
-		err = u.ring.PrepareMsgRing(targetRingFD, uringMsgWakeUserData, 0, uringMsgSendUserData)
+		err = u.ring.PrepareMsgRing(targetRingFD, msg, 0, uringMsgSendUserData)
 	}
 	if err != nil {
-		return false
+		return err
 	}
-	return u.flushSQ() == nil
+	return u.flushSQ()
 }
 
 func (u *ioUringPoller) drainWake() {
@@ -550,6 +634,7 @@ func (u *ioUringPoller) close() error {
 		return nil
 	}
 	u.closing = true
+	u.unregisterThreadLocal()
 	clear(u.activePoll)
 	clear(u.activeArm)
 	clear(u.extraPoll)

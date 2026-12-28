@@ -3,9 +3,14 @@
 package pgwire
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"golang.org/x/sys/unix"
@@ -286,4 +291,99 @@ func TestIOUringPollerStaleMoreCancelAndChurn(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestIOUringThreadLocalMsgRingDispatchToCommitter(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	poller, err := newReactorPoller()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !poller.tryEnableIOUring(0) {
+		_ = poller.close()
+		t.Skip("io_uring reactor unavailable on this kernel")
+	}
+	defer func() {
+		if err := poller.close(); err != nil {
+			t.Errorf("poller.close: %v", err)
+		}
+	}()
+
+	file, err := os.OpenFile(filepath.Join(t.TempDir(), "committer.db"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+
+	pageSize := os.Getpagesize()
+	c, err := storeio.NewCommitter(file, storeio.DeviceOptions{
+		Backend:     storeio.BackendIOUring,
+		BufferCount: 8,
+		BufferSize:  pageSize,
+		QueueDepth:  8,
+	}, storeio.CommitterOptions{
+		QueueSlots:       4,
+		MaxPagesPerBatch: 1,
+		GroupLimit:       4,
+		WakeByRingFD:     storeio.WakeByRingFD,
+	})
+	if errors.Is(err, storeio.ErrUnavailable) || errors.Is(err, storeio.ErrUnsupported) {
+		t.Skip(err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		done := make(chan error, 1)
+		go func() { done <- c.Close() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("committer.Close: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("committer.Close hung")
+		}
+	}()
+
+	targetFD := c.RingFD()
+	if targetFD < 0 {
+		t.Fatalf("Committer.RingFD() = %d, want >= 0", targetFD)
+	}
+
+	// Off-thread callers must never touch this shard's SingleIssuer ring.
+	offThreadErr := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		offThreadErr <- storeio.WakeByRingFD(targetFD)
+	}()
+	if err := <-offThreadErr; !errors.Is(err, storeio.ErrUnavailable) {
+		t.Fatalf("off-thread WakeByRingFD err = %v, want %v", err, storeio.ErrUnavailable)
+	}
+
+	// On the shard's own pinned OS thread, WakeByRingFD delivers MSG_RING
+	// directly to the committer ring without tripping ErrOverflow.
+	if err := storeio.WakeByRingFD(targetFD); err != nil {
+		t.Fatalf("on-thread WakeByRingFD: %v", err)
+	}
+	if _, err := poller.uring.wait(100); err != nil {
+		t.Fatalf("poller.uring.wait after MSG_RING send: %v", err)
+	}
+	if err := c.Flush(); err != nil {
+		t.Fatalf("committer.Flush after MSG_RING wake: %v", err)
+	}
+	if err := c.Failure(); err != nil {
+		t.Fatalf("committer.Failure after MSG_RING wake: %v", err)
+	}
+	// Send one more MSG_RING wake right before Close to ensure unsolicited wake
+	// completions never break shutdown.
+	if err := storeio.WakeByRingFD(targetFD); err != nil {
+		t.Fatalf("second on-thread WakeByRingFD: %v", err)
+	}
+	if _, err := poller.uring.wait(100); err != nil {
+		t.Fatalf("second poller.uring.wait after MSG_RING send: %v", err)
+	}
 }

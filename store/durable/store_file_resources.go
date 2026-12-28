@@ -78,6 +78,7 @@ func newTableResources(
 		MaterializationDamageGranule: uint32(options.MaterializationDamageGranule),
 		ManualCheckpoint: options.Durability == DurabilityBufferedVisible ||
 			options.Durability == DurabilitySync && journalBacked,
+		WakeByRingFD: storeio.WakeByRingFD,
 	})
 	if err != nil {
 		return nil, err
