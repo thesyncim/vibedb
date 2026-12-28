@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
 	"hash/crc32"
 	"io"
 	"slices"
@@ -255,24 +256,9 @@ func (c *canonicalCursor) uvarint() (uint64, error) {
 func (c *canonicalCursor) empty() bool { return c.off == len(c.data) }
 
 func allZero(b []byte) bool {
-	i := 0
-	for ; i+32 <= len(b); i += 32 {
-		if (binary.LittleEndian.Uint64(b[i:]) |
-			binary.LittleEndian.Uint64(b[i+8:]) |
-			binary.LittleEndian.Uint64(b[i+16:]) |
-			binary.LittleEndian.Uint64(b[i+24:])) != 0 {
-			return false
-		}
+	// Keep fixed-width reserved fields on the single-load path.
+	if len(b) == 8 {
+		return binary.LittleEndian.Uint64(b) == 0
 	}
-	for ; i+8 <= len(b); i += 8 {
-		if binary.LittleEndian.Uint64(b[i:]) != 0 {
-			return false
-		}
-	}
-	for ; i < len(b); i++ {
-		if b[i] != 0 {
-			return false
-		}
-	}
-	return true
+	return zerospan.All(b)
 }

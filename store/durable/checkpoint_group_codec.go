@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
 	"hash"
 	"io"
 	"math"
@@ -274,15 +275,6 @@ func encodeCheckpointGroupCertificateInto(
 	return nil
 }
 
-func bytesAllZero(b []byte) bool {
-	for _, v := range b {
-		if v != 0 {
-			return false
-		}
-	}
-	return true
-}
-
 func decodeCheckpointGroupCertificate(buf []byte) (checkpointGroupCertificate, error) {
 	c, _, _, err := decodeCheckpointGroupCertificateInto(buf, nil)
 	return c, err
@@ -341,7 +333,7 @@ func decodeCheckpointGroupCertificateInto(
 	memberEnd := checkpointGroupHeaderBytes + count*checkpointGroupMemberBytes
 	if c.sequence == 0 || c.markerEpoch == 0 || c.markerID == ([16]byte{}) ||
 		c.txnBase > c.txnHighWater || !validCheckpointGroupSeedCertificate(c) ||
-		!bytesAllZero(buf[memberEnd:checkpointGroupRetentionAppliedOffset]) {
+		!zerospan.All(buf[memberEnd:checkpointGroupRetentionAppliedOffset]) {
 		return checkpointGroupCertificate{}, memberDst, checksum, ErrCheckpointGroupCorrupt
 	}
 	for i := range c.members {

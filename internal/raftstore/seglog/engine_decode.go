@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
 	"hash/crc32"
 	"io"
 
@@ -27,20 +28,6 @@ func isAllZeroBytes(data []byte) bool {
 	return len(data) > 0 && allZero(data)
 }
 
-func trailingZeroBytes(data []byte) int {
-	n := 0
-	i := len(data)
-	for i >= 8 && binary.LittleEndian.Uint64(data[i-8:i]) == 0 {
-		n += 8
-		i -= 8
-	}
-	for i > 0 && data[i-1] == 0 {
-		n++
-		i--
-	}
-	return n
-}
-
 // isTornWavePayload distinguishes an un-acked EOF wave whose inode size grew
 // before payload blocks hit disk (unwritten zero-filled digest/body/tail,
 // including 512-byte sector / 4 KiB block boundary tears leaving < 16 trailing
@@ -52,7 +39,7 @@ func isTornWavePayload(frame []byte, off uint64) bool {
 	if isAllZeroBytes(frame[recordHeaderBytes:72]) || isAllZeroBytes(frame[72:]) {
 		return true
 	}
-	tz := trailingZeroBytes(frame[recordHeaderBytes:])
+	tz := zerospan.Trailing(frame[recordHeaderBytes:])
 	if tz >= 16 {
 		return true
 	}

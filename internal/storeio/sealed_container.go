@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
 	"hash"
 	"hash/crc32"
 	"io"
@@ -367,7 +368,7 @@ func (region *MmapRegion) parseAndVerifySealedContainer(wantMagic [8]byte, opts 
 	if !ok {
 		return nil, fmt.Errorf("%w: header metadata exceeds 64 KiB header page", ErrSealedCorrupt)
 	}
-	if !isAllZero(data[metaEnd:SectionAlign]) {
+	if !zerospan.All(data[metaEnd:SectionAlign]) {
 		return nil, fmt.Errorf("%w: non-zero header page tail padding", ErrSealedCorrupt)
 	}
 
@@ -418,7 +419,7 @@ func (region *MmapRegion) parseAndVerifySealedContainer(wantMagic [8]byte, opts 
 		if gotCRC := CRC32C(secBytes); gotCRC != d.CRC32C {
 			return nil, fmt.Errorf("%w: section %d CRC32C got 0x%08x, want 0x%08x", ErrSealedChecksum, d.ID, gotCRC, d.CRC32C)
 		}
-		if !isAllZero(data[end:alignedEnd]) {
+		if !zerospan.All(data[end:alignedEnd]) {
 			return nil, fmt.Errorf("%w: section %d has non-zero alignment padding", ErrSealedCorrupt, d.ID)
 		}
 		expectedOff = alignedEnd
@@ -588,21 +589,6 @@ func computeFullFileSHA256(data []byte) [sha256.Size]byte {
 	var out [sha256.Size]byte
 	h.Sum(out[:0])
 	return out
-}
-
-func isAllZero(b []byte) bool {
-	i := 0
-	for ; i+8 <= len(b); i += 8 {
-		if binary.LittleEndian.Uint64(b[i:i+8]) != 0 {
-			return false
-		}
-	}
-	for ; i < len(b); i++ {
-		if b[i] != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 type sealedSectionWriter struct {

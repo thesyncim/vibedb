@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
 	"os"
 	"testing"
 )
@@ -49,7 +50,7 @@ func TestAllZeroAndTrailingZeroParity(t *testing.T) {
 		if !allZero(slice) {
 			t.Fatalf("allZero len=%d want true", n)
 		}
-		if got := trailingZeroBytes(slice); got != n {
+		if got := zerospan.Trailing(slice); got != n {
 			t.Fatalf("trailingZeroBytes len=%d got=%d", n, got)
 		}
 		if isAllZeroBytes(slice) != (n > 0) {
@@ -64,7 +65,7 @@ func TestAllZeroAndTrailingZeroParity(t *testing.T) {
 				t.Fatalf("isAllZeroBytes len=%d pos=%d want false", n, pos)
 			}
 			wantTZ := n - pos - 1
-			if got := trailingZeroBytes(slice); got != wantTZ {
+			if got := zerospan.Trailing(slice); got != wantTZ {
 				t.Fatalf("trailingZeroBytes len=%d pos=%d got=%d want=%d", n, pos, got, wantTZ)
 			}
 			slice[pos] = 0
@@ -243,7 +244,7 @@ func BenchmarkTrailingZero4K(b *testing.B) {
 	buf[0] = 1
 	b.ResetTimer()
 	for range b.N {
-		if trailingZeroBytes(buf) != 4095 {
+		if zerospan.Trailing(buf) != 4095 {
 			b.Fatal("bad tz")
 		}
 	}
