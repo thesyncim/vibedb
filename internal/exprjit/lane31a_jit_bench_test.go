@@ -545,3 +545,192 @@ func BenchmarkLane31ANEONAndFused(b *testing.B) {
 		b.ReportMetric(float64(n)*float64(b.N)/b.Elapsed().Seconds()/1e9, "Brows/s")
 	})
 }
+
+func TestWave51NEONAndNoNullExpandedOps(t *testing.T) {
+	const n = 259
+	var cols [MaxCols][]int64
+	edge := []int64{math.MinInt64, math.MinInt64 + 1, -100, -1, 0, 1, 7, 42, 100, math.MaxInt64 - 1, math.MaxInt64}
+	for c := range 4 {
+		cols[c] = make([]int64, n)
+		for r := range n {
+			if r < len(edge) {
+				cols[c][r] = edge[(r+c*3)%len(edge)]
+			} else {
+				cols[c][r] = int64((r*73+c*31)%500) - 250
+			}
+		}
+	}
+	cache := NewCodeCache(DefaultCodeCacheBytes)
+	defer func() { _ = cache.Close() }()
+
+	neonProgs := []struct {
+		name string
+		p    *Program
+	}{
+		{"distinct_count_inverted", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpIsDistinctFrom, 0, 1)}}},
+		{"ne_count_inverted", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpNe, 0, 1)}}},
+		{"distinct_sum", &Program{NumCols: 2, FilterNode: 2, ValueNode: 0, Sink: SinkSumI64, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpIsDistinctFrom, 0, 1)}}},
+		{"coalesce_sum", &Program{NumCols: 2, FilterNode: -1, ValueNode: 2, Sink: SinkSumI64, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpCoalesce, 0, 1)}}},
+		{"isnull_count", &Program{NumCols: 1, FilterNode: 1, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), Unary(OpIsNull, 0)}}},
+		{"isnotnull_count", &Program{NumCols: 1, FilterNode: 1, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), Unary(OpIsNotNull, 0)}}},
+		{"prefix_eq_count", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpPrefixEq, 0, 1)}}},
+		{"prefix_lt_count", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpPrefixLt, 0, 1)}}},
+		{"four_col_sum", &Program{NumCols: 4, FilterNode: -1, ValueNode: 6, Sink: SinkSumI64, Nodes: []Node{ColRef(0), ColRef(1), ColRef(2), ColRef(3), Binary(OpAdd, 0, 1), Binary(OpAdd, 2, 3), Binary(OpAdd, 4, 5)}}},
+	}
+
+	for _, tc := range neonProgs {
+		vp, err := VerifyIR(tc.p)
+		if err != nil {
+			t.Fatalf("%s VerifyIR: %v", tc.name, err)
+		}
+		if !EligibleForARM64NEON(vp) {
+			t.Fatalf("%s expected EligibleForARM64NEON", tc.name)
+		}
+		words, _, err := vp.EmitARM64NEON()
+		if err != nil {
+			t.Fatalf("%s EmitARM64NEON: %v", tc.name, err)
+		}
+		if err := VerifyARM64Code(words); err != nil {
+			t.Fatalf("%s VerifyARM64Code: %v", tc.name, err)
+		}
+		cp, err := cache.Compile(tc.p)
+		if err != nil {
+			t.Fatalf("%s Compile: %v", tc.name, err)
+		}
+		if !cp.IsNative() {
+			t.Fatalf("%s expected native JIT", tc.name)
+		}
+		for _, rows := range []int{0, 1, 2, 3, 4, 5, 7, 63, 64, 65, n} {
+			in := EvalInput{RowCount: rows, Cols: cols}
+			var rRef, rJIT EvalResult
+			if err := EvalInterpreted(tc.p, &in, &rRef); err != nil {
+				t.Fatalf("%s rows=%d interp: %v", tc.name, rows, err)
+			}
+			if err := cp.Eval(&in, &rJIT); err != nil {
+				t.Fatalf("%s rows=%d jit: %v", tc.name, rows, err)
+			}
+			if rRef != rJIT {
+				t.Fatalf("%s rows=%d mismatch: interp=%+v jit=%+v", tc.name, rows, rRef, rJIT)
+			}
+		}
+		cp.Release()
+	}
+
+	// Test hoisted GroupMins/GroupMaxs path and between lo==0 / lo==hi conjunct guards.
+	grpCols := cols
+	for r := range n {
+		if r%11 == 0 {
+			grpCols[2][r] = -1 // OOB
+		} else if r%13 == 0 {
+			grpCols[2][r] = 64 // OOB
+		} else {
+			grpCols[2][r] = int64(r % 16)
+		}
+	}
+	pGrpMM := &Program{
+		NumCols: 3, FilterNode: 3, ValueNode: 0, GroupCol: 2, MaxGroups: 64, Sink: SinkGroupMinMaxSumCount,
+		Nodes: []Node{ColRef(0), ColRef(1), ConstI64(0), Binary(OpGt, 1, 2)},
+	}
+	cpGrpMM, err := cache.Compile(pGrpMM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cpGrpMM.Release()
+	gSumA, gCntA, gMinA, gMaxA := make([]int64, 64), make([]uint64, 64), make([]int64, 64), make([]int64, 64)
+	gSumB, gCntB, gMinB, gMaxB := make([]int64, 64), make([]uint64, 64), make([]int64, 64), make([]int64, 64)
+	inA := EvalInput{RowCount: n, Cols: grpCols, GroupSums: gSumA, GroupCounts: gCntA, GroupMins: gMinA, GroupMaxs: gMaxA}
+	inB := EvalInput{RowCount: n, Cols: grpCols, GroupSums: gSumB, GroupCounts: gCntB, GroupMins: gMinB, GroupMaxs: gMaxB}
+	var resA, resB EvalResult
+	if err := EvalInterpreted(pGrpMM, &inA, &resA); err != nil {
+		t.Fatal(err)
+	}
+	if err := cpGrpMM.Eval(&inB, &resB); err != nil {
+		t.Fatal(err)
+	}
+	if resA != resB {
+		t.Fatalf("GroupMinMaxSumCount result mismatch: %+v vs %+v", resA, resB)
+	}
+	for g := range 64 {
+		if gCntA[g] != gCntB[g] || gSumA[g] != gSumB[g] || (gCntA[g] > 0 && (gMinA[g] != gMinB[g] || gMaxA[g] != gMaxB[g])) {
+			t.Fatalf("GroupMinMaxSumCount group %d mismatch", g)
+		}
+	}
+
+	betweenGuards := []struct {
+		name string
+		p    *Program
+	}{
+		{"between_lo_zero_and_eq", &Program{
+			NumCols: 2, FilterNode: 8, ValueNode: -1, Sink: SinkCount,
+			Nodes: []Node{
+				ColRef(0), ColRef(1),
+				ConstI64(0), ConstI64(50), Ternary(OpBetween, 0, 2, 3),
+				ConstI64(7), ConstI64(7), Ternary(OpBetween, 1, 5, 6),
+				Binary(OpAnd, 4, 7),
+			},
+		}},
+		{"between_neg_eq_and_lo_zero", &Program{
+			NumCols: 2, FilterNode: 9, ValueNode: -1, Sink: SinkCount,
+			Nodes: []Node{
+				ColRef(0), ColRef(1),
+				ConstI64(0), ConstI64(50), Ternary(OpBetween, 0, 2, 3),
+				ConstI64(7), ConstI64(7), Ternary(OpBetween, 1, 5, 6), Unary(OpNot, 7),
+				Binary(OpAnd, 4, 8),
+			},
+		}},
+	}
+	for _, tc := range betweenGuards {
+		vp, err := VerifyIR(tc.p)
+		if err != nil {
+			t.Fatalf("%s VerifyIR: %v", tc.name, err)
+		}
+		if _, _, err := vp.EmitARM64NoNull(); err != nil {
+			t.Fatalf("%s EmitARM64NoNull: %v", tc.name, err)
+		}
+		cp, err := cache.Compile(tc.p)
+		if err != nil {
+			t.Fatalf("%s Compile: %v", tc.name, err)
+		}
+		var rRef, rJIT EvalResult
+		in := EvalInput{RowCount: n, Cols: cols}
+		if err := EvalInterpreted(tc.p, &in, &rRef); err != nil {
+			t.Fatalf("%s interp: %v", tc.name, err)
+		}
+		if err := cp.Eval(&in, &rJIT); err != nil {
+			t.Fatalf("%s jit: %v", tc.name, err)
+		}
+		if rRef != rJIT {
+			t.Fatalf("%s mismatch: interp=%+v jit=%+v", tc.name, rRef, rJIT)
+		}
+		cp.Release()
+	}
+
+	// Verify u16 packed NEON with > 2x 65536-row outer chunks plus scalar tail.
+	const pn = 131_079
+	d16 := make([]byte, pn*2)
+	for i := range pn {
+		binary.LittleEndian.PutUint16(d16[i*2:], uint16((i*251)&0xFFFF))
+	}
+	col16 := PackedCol{Width: 16, Data: d16}
+	for _, pq := range []PackedQuery{
+		{Width: 16, Op: OpEq, C0: 1234, Sink: SinkCount},
+		{Width: 16, Op: OpNe, C0: 1234, Sink: SinkCount},
+		{Width: 16, Op: OpBetween, C0: 100, C1: 40000, Sink: SinkCount},
+	} {
+		cp, err := CompilePacked(pq)
+		if err != nil {
+			t.Fatalf("CompilePacked %+v: %v", pq, err)
+		}
+		var rRef, rJIT EvalResult
+		if err := EvalPackedFallback(pq, col16, pn, 0, nil, &rRef); err != nil {
+			t.Fatalf("packed fallback %+v: %v", pq, err)
+		}
+		if err := cp.Eval(col16, pn, 0, nil, &rJIT); err != nil {
+			t.Fatalf("packed jit %+v: %v", pq, err)
+		}
+		if rRef != rJIT {
+			t.Fatalf("packed %+v mismatch: want=%+v got=%+v", pq, rRef, rJIT)
+		}
+		cp.Release()
+	}
+}

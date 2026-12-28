@@ -33,10 +33,19 @@ type noNullPlan struct {
 	mixC2Reg      int8 // hoisted splitMix64C2 when OpHashMix64 is present
 	divMagicReg   int8 // hoisted magic multiplier for single OpDivConst/OpModConst
 	divMagicVal   int64
+	groupMinsReg  int8          // hoisted args.GroupMins for SinkGroupMinMaxSumCount
+	groupMaxsReg  int8          // hoisted args.GroupMaxs for SinkGroupMinMaxSumCount
+	rowPtrReg     [MaxCols]int8 // optional per-unroll-iter colBase + row*8 pointer
 	valBase       uint32
 	loc           []int8 // >= 0: valBase+loc; -1..-128: spill slot -(loc+1)
 	isConst       []bool
 	constVal      []int64
+	liveBuf       [MaxOps]bool
+	locBuf        [MaxOps]int8
+	isConstBuf    [MaxOps]bool
+	constValBuf   [MaxOps]int64
+	fusedKindBuf  [MaxOps]uint8
+	fusedSkipBuf  [MaxOps]bool
 }
 
 // Only the register assignment survives planning. Both straight-line and
@@ -151,7 +160,7 @@ func (pl *noNullPlan) markLive() [MaxCols]bool {
 		pl.live = pl.cp.live
 		return pl.cp.usedCols
 	}
-	pl.live = make([]bool, len(nodes))
+	pl.live = pl.liveBuf[:len(nodes)]
 	var mark func(idx int)
 	mark = func(idx int) {
 		if idx < 0 || idx >= len(nodes) || pl.live[idx] {
@@ -217,24 +226,26 @@ func (pl *noNullPlan) allocateSink() uint32 {
 
 func (p *Program) buildNoNullPlan() (noNullPlan, int) {
 	nodes := p.Nodes
-	pl := noNullPlan{
-		p:             p,
-		loc:           make([]int8, len(nodes)),
-		isConst:       make([]bool, len(nodes)),
-		constVal:      make([]int64, len(nodes)),
-		singlePtrReg:  -1,
-		singleBitsReg: -1,
-		mixC1Reg:      -1,
-		mixC2Reg:      -1,
-		divMagicReg:   -1,
-		cp:            p.buildConjunctPlan(),
-	}
+	var pl noNullPlan
+	pl.p = p
+	pl.loc = pl.locBuf[:len(nodes)]
+	pl.isConst = pl.isConstBuf[:len(nodes)]
+	pl.constVal = pl.constValBuf[:len(nodes)]
+	pl.singlePtrReg = -1
+	pl.singleBitsReg = -1
+	pl.mixC1Reg = -1
+	pl.mixC2Reg = -1
+	pl.divMagicReg = -1
+	pl.groupMinsReg = -1
+	pl.groupMaxsReg = -1
+	pl.cp = p.buildConjunctPlan()
 	for s := range MaxBitsets {
 		pl.slotPtrReg[s] = -1
 		pl.slotBitsReg[s] = -1
 	}
 	for c := range MaxCols {
 		pl.colReg[c] = -1
+		pl.rowPtrReg[c] = -1
 	}
 	for i := range nodes {
 		if nodes[i].Op == OpConstI64 {
@@ -250,8 +261,8 @@ func (p *Program) buildNoNullPlan() (noNullPlan, int) {
 		// Identify single-use comparison, OpBetween, and OpInBitset64 conjunct leaves
 		// so we fuse them directly into CMP/SUB+B.invCond without allocating a GPR or
 		// emitting CSET/CBZ.
-		pl.fusedKind = make([]uint8, len(pl.cp.conjuncts))
-		pl.fusedSkip = make([]bool, len(nodes))
+		pl.fusedKind = pl.fusedKindBuf[:len(pl.cp.conjuncts)]
+		pl.fusedSkip = pl.fusedSkipBuf[:len(nodes)]
 		for k, ct := range pl.cp.conjuncts {
 			if ct.bitset || ct.node < 0 || ct.node >= len(nodes) || pl.cp.refCount[ct.node] != 1 {
 				continue
@@ -360,7 +371,24 @@ func (pl *noNullPlan) hoistBitsetRegs(order []int) {
 			}
 		}
 	}
+	if pl.p.Sink == SinkGroupMinMaxSumCount && nextFree+2 <= 16 {
+		pl.groupMinsReg = int8(nextFree)
+		pl.groupMaxsReg = int8(nextFree + 1)
+		nextFree += 2
+	}
 	if pl.p.Sink == SinkFilterBitmask && pl.cp == nil && nextFree < 16 {
 		pl.regBitAcc = nextFree
+		nextFree++
+	}
+	// Reserve any remaining caller-saved registers for per-unroll-iteration
+	// row pointers (colBase + row*8), eliminating ADD X5, X1, #k on rows 1..3.
+	for c := range pl.p.NumCols {
+		if nextFree >= 16 {
+			break
+		}
+		if pl.colReg[c] >= 0 {
+			pl.rowPtrReg[c] = int8(nextFree)
+			nextFree++
+		}
 	}
 }

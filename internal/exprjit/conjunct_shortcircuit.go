@@ -13,13 +13,20 @@ type conjunctTest struct {
 // predicates. Every shared node is scheduled in the earliest phase that needs
 // it so linear execution with forward skip jumps preserves exact semantics.
 type conjunctPlan struct {
-	spineMask []bool         // true for collapsed OpAnd, single-use OpNot, and inline bitset nodes
-	conjuncts []conjunctTest // ordered left-to-right tests
-	phaseOf   []int          // phase index [0..len(conjuncts)] for each live non-spine node
-	sched     [][]int        // nodes emitted in each phase, strictly increasing DAG index
-	live      []bool
-	refCount  []int
-	usedCols  [MaxCols]bool
+	spineMask    []bool         // true for collapsed OpAnd, single-use OpNot, and inline bitset nodes
+	conjuncts    []conjunctTest // ordered left-to-right tests
+	phaseOf      []int          // phase index [0..len(conjuncts)] for each live non-spine node
+	sched        [][]int        // nodes emitted in each phase, strictly increasing DAG index
+	live         []bool
+	refCount     []int
+	usedCols     [MaxCols]bool
+	liveBuf      [MaxOps]bool
+	refCountBuf  [MaxOps]int
+	spineMaskBuf [MaxOps]bool
+	phaseOfBuf   [MaxOps]int
+	conjunctBuf  [MaxOps]conjunctTest
+	schedFlat    [MaxOps]int
+	schedBuf     [MaxOps + 1][]int
 }
 
 // buildConjunctPlan extracts a conjunctive short-circuit schedule for p when
@@ -40,13 +47,18 @@ func (p *Program) buildConjunctPlan() *conjunctPlan {
 	}
 
 	nodes := p.Nodes
-	live := make([]bool, len(nodes))
-	refCount := make([]int, len(nodes))
+	nNodes := len(nodes)
+	if nNodes > MaxOps {
+		return nil
+	}
+	cp := new(conjunctPlan)
+	live := cp.liveBuf[:nNodes]
+	refCount := cp.refCountBuf[:nNodes]
 	var usedCols [MaxCols]bool
 
 	var mark func(idx int)
 	mark = func(idx int) {
-		if idx < 0 || idx >= len(nodes) {
+		if idx < 0 || idx >= nNodes {
 			return
 		}
 		refCount[idx]++
@@ -80,11 +92,12 @@ func (p *Program) buildConjunctPlan() *conjunctPlan {
 		usedCols[p.GroupCol] = true
 	}
 
-	spineMask := make([]bool, len(nodes))
-	var rawLeaves []int
+	spineMask := cp.spineMaskBuf[:nNodes]
+	var rawBuf [MaxOps]int
+	rawLeaves := rawBuf[:0]
 	var flatten func(idx int, isRoot bool)
 	flatten = func(idx int, isRoot bool) {
-		if idx < 0 || idx >= len(nodes) {
+		if idx < 0 || idx >= nNodes {
 			return
 		}
 		if nodes[idx].Op == OpAnd && (isRoot || refCount[idx] == 1) {
@@ -100,7 +113,7 @@ func (p *Program) buildConjunctPlan() *conjunctPlan {
 		return nil
 	}
 
-	conjuncts := make([]conjunctTest, len(rawLeaves))
+	conjuncts := cp.conjunctBuf[:len(rawLeaves)]
 	for k, leaf := range rawLeaves {
 		ct := conjunctTest{node: leaf}
 		if nodes[leaf].Op == OpNot && refCount[leaf] == 1 {
@@ -119,14 +132,14 @@ func (p *Program) buildConjunctPlan() *conjunctPlan {
 	}
 
 	nPhases := len(conjuncts) + 1 // last phase holds ValueNode-only computation
-	phaseOf := make([]int, len(nodes))
+	phaseOf := cp.phaseOfBuf[:nNodes]
 	for i := range phaseOf {
 		phaseOf[i] = nPhases
 	}
 
 	var assignPhase func(idx, ph int)
 	assignPhase = func(idx, ph int) {
-		if idx < 0 || idx >= len(nodes) || spineMask[idx] {
+		if idx < 0 || idx >= nNodes || spineMask[idx] {
 			return
 		}
 		if phaseOf[idx] <= ph {
@@ -158,21 +171,33 @@ func (p *Program) buildConjunctPlan() *conjunctPlan {
 		assignPhase(p.ValueNode, len(conjuncts))
 	}
 
-	sched := make([][]int, nPhases)
-	for i := range nodes {
+	var counts [MaxOps + 1]int
+	for i := range nNodes {
 		if !live[i] || spineMask[i] || phaseOf[i] >= nPhases {
 			continue
 		}
-		sched[phaseOf[i]] = append(sched[phaseOf[i]], i)
+		counts[phaseOf[i]]++
+	}
+	sched := cp.schedBuf[:nPhases]
+	off := 0
+	for ph := range nPhases {
+		sched[ph] = cp.schedFlat[off : off : off+counts[ph]]
+		off += counts[ph]
+	}
+	for i := range nNodes {
+		if !live[i] || spineMask[i] || phaseOf[i] >= nPhases {
+			continue
+		}
+		ph := phaseOf[i]
+		sched[ph] = append(sched[ph], i)
 	}
 
-	return &conjunctPlan{
-		spineMask: spineMask,
-		conjuncts: conjuncts,
-		phaseOf:   phaseOf,
-		sched:     sched,
-		live:      live,
-		refCount:  refCount,
-		usedCols:  usedCols,
-	}
+	cp.spineMask = spineMask
+	cp.conjuncts = conjuncts
+	cp.phaseOf = phaseOf
+	cp.sched = sched
+	cp.live = live
+	cp.refCount = refCount
+	cp.usedCols = usedCols
+	return cp
 }

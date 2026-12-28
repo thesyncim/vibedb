@@ -996,3 +996,62 @@ func TestAMD64VerifierNegativeSecurity(t *testing.T) {
 		}
 	}
 }
+
+func TestAMD64AVX2ExpandedOps(t *testing.T) {
+	const maxRows = 69
+	var cols [MaxCols][]int64
+	edge := []int64{math.MinInt64, math.MinInt64 + 1, -100, -1, 0, 1, 42, math.MaxInt64 - 1, math.MaxInt64}
+	for c := range 2 {
+		cols[c] = make([]int64, maxRows)
+		for r := range maxRows {
+			if r < len(edge) {
+				cols[c][r] = edge[(r+c*3)%len(edge)]
+			} else {
+				cols[c][r] = int64((r*53+c*19)%200) - 100
+			}
+		}
+	}
+
+	progs := []struct {
+		name string
+		p    *Program
+	}{
+		{"neg_sum", &Program{NumCols: 1, FilterNode: -1, ValueNode: 1, Sink: SinkSumI64, Nodes: []Node{ColRef(0), Unary(OpNeg, 0)}}},
+		{"coalesce_sum", &Program{NumCols: 2, FilterNode: -1, ValueNode: 2, Sink: SinkSumI64, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpCoalesce, 0, 1)}}},
+		{"ne_count", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpNe, 0, 1)}}},
+		{"distinct_sum", &Program{NumCols: 2, FilterNode: 2, ValueNode: 0, Sink: SinkSumI64, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpIsDistinctFrom, 0, 1)}}},
+		{"lt_count", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpLt, 0, 1)}}},
+		{"le_sum", &Program{NumCols: 2, FilterNode: 2, ValueNode: 1, Sink: SinkSumI64, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpLe, 0, 1)}}},
+		{"ge_count", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpGe, 0, 1)}}},
+		{"not_eq_sum", &Program{NumCols: 2, FilterNode: 3, ValueNode: 0, Sink: SinkSumI64, Nodes: []Node{ColRef(0), ColRef(1), Binary(OpEq, 0, 1), Unary(OpNot, 2)}}},
+	}
+
+	for _, tc := range progs {
+		vp, err := VerifyIR(tc.p)
+		if err != nil {
+			t.Fatalf("%s VerifyIR: %v", tc.name, err)
+		}
+		if !vp.EligibleForAMD64AVX2() {
+			t.Fatalf("%s expected EligibleForAMD64AVX2", tc.name)
+		}
+		code, err := vp.EmitAMD64AVX2()
+		if err != nil {
+			t.Fatalf("%s EmitAMD64AVX2: %v", tc.name, err)
+		}
+		for _, rows := range []int{0, 1, 2, 3, 4, 5, 17, 65, maxRows} {
+			in := EvalInput{RowCount: rows, Cols: cols}
+			var want, got EvalResult
+			if err := EvalInterpreted(tc.p, &in, &want); err != nil {
+				t.Fatalf("%s rows=%d interp: %v", tc.name, rows, err)
+			}
+			mem := newEmuMem(tc.p, &in, &got)
+			if err := runAMD64Emu(code, mem); err != nil {
+				t.Fatalf("%s rows=%d emu: %v", tc.name, rows, err)
+			}
+			mem.syncResult(&got)
+			if got != want {
+				t.Fatalf("%s rows=%d mismatch: got=%+v want=%+v", tc.name, rows, got, want)
+			}
+		}
+	}
+}

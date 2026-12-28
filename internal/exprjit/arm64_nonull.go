@@ -216,6 +216,10 @@ func (a *a64NoNull) prologue() int {
 		a.ldrOff(pl.regGCnt, a64Args, offGroupCounts)
 		a.ldrOff(pl.regMaxGrp, a64Args, offMaxGroups)
 		a.ldrOff(pl.regOutCount, a64Args, offOutCount)
+		if pl.groupMinsReg >= 0 {
+			a.ldrOff(uint32(pl.groupMinsReg), a64Args, offGroupMins)
+			a.ldrOff(uint32(pl.groupMaxsReg), a64Args, offGroupMaxs)
+		}
 	}
 	return earlyRet
 }
@@ -237,6 +241,11 @@ func (a *a64NoNull) loops(spillCount int) {
 			a.movZ(pl.regBitAcc, 0, 0)
 		}
 		unrollHead := a.pos()
+		for c := range pl.p.NumCols {
+			if pl.rowPtrReg[c] >= 0 {
+				a.addLSL(uint32(pl.rowPtrReg[c]), uint32(pl.colReg[c]), a64Row, 3)
+			}
+		}
 		for k := range uint32(4) {
 			a.emitRowBody(k, true)
 		}
@@ -303,14 +312,14 @@ func (a *a64NoNull) epilogue(earlyRet int) {
 func (a *a64NoNull) emitRowBody(rowOff uint32, inUnroll bool) {
 	pl := &a.pl
 	if pl.cp != nil {
-		a.emitConjuncts(rowOff)
+		a.emitConjuncts(rowOff, inUnroll)
 		return
 	}
 	for i := range a.pl.p.Nodes {
 		if !pl.live[i] || pl.isConst[i] {
 			continue
 		}
-		a.emitNode(i, rowOff)
+		a.emitNode(i, rowOff, inUnroll)
 	}
 	a.emitSink(rowOff, inUnroll, pl.p.FilterNode)
 }
@@ -329,14 +338,14 @@ const (
 	skipCond
 )
 
-func (a *a64NoNull) emitConjuncts(rowOff uint32) {
+func (a *a64NoNull) emitConjuncts(rowOff uint32, inUnroll bool) {
 	pl := &a.pl
 	var local [16]a64SkipFixup
 	fixups := local[:0]
 	for k, ct := range pl.cp.conjuncts {
 		for _, i := range pl.cp.sched[k] {
 			if !pl.isConst[i] && !pl.fusedSkip[i] {
-				a.emitNode(i, rowOff)
+				a.emitNode(i, rowOff, inUnroll)
 			}
 		}
 		n := pl.p.Nodes[ct.node]
@@ -379,10 +388,10 @@ func (a *a64NoNull) emitConjuncts(rowOff uint32) {
 	// All conjuncts passed: emit ValueNode-only computation and sink unconditionally.
 	for _, i := range pl.cp.sched[len(pl.cp.conjuncts)] {
 		if !pl.isConst[i] {
-			a.emitNode(i, rowOff)
+			a.emitNode(i, rowOff, inUnroll)
 		}
 	}
-	a.emitSink(rowOff, false, -1)
+	a.emitSink(rowOff, inUnroll, -1)
 	skipTarget := a.pos()
 	for _, fx := range fixups {
 		switch fx.kind {
@@ -450,7 +459,18 @@ func (a *a64NoNull) emitBetweenGuard(fixups []a64SkipFixup, n Node, negate bool)
 	pl := &a.pl
 	if pl.isConst[n.B] && pl.isConst[n.C] {
 		lo, hi := pl.constVal[n.B], pl.constVal[n.C]
-		if lo <= hi {
+		if lo == hi {
+			ra := a.loadVal(int(n.A), a64TmpA)
+			a.cmpConst(ra, lo, a64TmpB)
+			cond := a64CondNE
+			if negate {
+				cond = a64CondEQ
+			}
+			fixups = append(fixups, a64SkipFixup{a.pos(), cond, skipCond})
+			a.bCond(cond, 0)
+			return fixups
+		}
+		if lo < hi {
 			a.compareSpan(n, lo, hi)
 			cond := a64CondHI // skip when > span
 			if negate {
@@ -560,7 +580,7 @@ func (a *a64NoNull) emitSink(rowOff uint32, inUnroll bool, filter int) {
 			a.addImm(pl.regOutCount, pl.regOutCount, 1)
 		}
 	case SinkGroupCodeSum, SinkGroupMinMaxSumCount:
-		a.emitGroup(rowOff, filter)
+		a.emitGroup(rowOff, inUnroll, filter)
 	}
 }
 
@@ -612,7 +632,7 @@ func (a *a64NoNull) emitBitmask(rowOff uint32, inUnroll bool, filter int) {
 	}
 }
 
-func (a *a64NoNull) emitGroup(rowOff uint32, filter int) {
+func (a *a64NoNull) emitGroup(rowOff uint32, inUnroll bool, filter int) {
 	p, pl := a.pl.p, &a.pl
 	skipF := -1
 	var rf uint32
@@ -621,7 +641,7 @@ func (a *a64NoNull) emitGroup(rowOff uint32, filter int) {
 		skipF = a.pos()
 		a.cbz(rf, 0)
 	}
-	a.loadColRow(uint32(p.GroupCol), rowOff, a64TmpB)
+	a.loadColRow(uint32(p.GroupCol), rowOff, a64TmpB, inUnroll)
 	a.cmp(a64TmpB, pl.regMaxGrp)
 	skipG := a.pos()
 	a.bCond(a64CondHS, 0)
@@ -630,34 +650,63 @@ func (a *a64NoNull) emitGroup(rowOff uint32, filter int) {
 	a.add(a64TmpC, a64TmpC, rv)
 	a.strIdx8(a64TmpC, pl.regGSum, a64TmpB)
 	a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
-	if p.Sink == SinkGroupMinMaxSumCount {
-		hasGI := a.pos()
-		a.cbnz(a64TmpC, 0)
-		a.ldrOff(a64TmpC, a64Args, offGroupMins)
-		a.strIdx8(rv, a64TmpC, a64TmpB)
-		a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
-		a.strIdx8(rv, a64TmpC, a64TmpB)
+	if p.Sink == SinkGroupMinMaxSumCount && pl.groupMinsReg >= 0 {
+		gMins := uint32(pl.groupMinsReg)
+		gMaxs := uint32(pl.groupMaxsReg)
+		initMM := a.pos()
+		a.cbz(a64TmpC, 0)
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+		a.ldrIdx8(a64TmpC, gMins, a64TmpB)
+		a.cmp(rv, a64TmpC)
+		skipMin := a.pos()
+		a.bCond(a64CondGE, 0)
+		a.strIdx8(rv, gMins, a64TmpB)
+		a.patchBCond(skipMin, a64CondGE, a.pos())
+		a.ldrIdx8(a64TmpC, gMaxs, a64TmpB)
+		a.cmp(rv, a64TmpC)
+		skipMax := a.pos()
+		a.bCond(a64CondLE, 0)
+		a.strIdx8(rv, gMaxs, a64TmpB)
+		a.patchBCond(skipMax, a64CondLE, a.pos())
 		doneGM := a.pos()
 		a.b(0)
-		a.patchCBNZ(hasGI, a64TmpC, a.pos())
-		a.ldrOff(a64TmpC, a64Args, offGroupMins)
-		a.ldrIdx8(a64TmpC, a64TmpC, a64TmpB)
-		a.cmp(rv, a64TmpC)
-		a.csel(a64TmpC, rv, a64TmpC, a64CondLT)
-		a.ldrOff(a64TmpA, a64Args, offGroupMins)
-		a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
-		rv = a.loadVal(p.ValueNode, a64TmpA)
-		a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
-		a.ldrIdx8(a64TmpC, a64TmpC, a64TmpB)
-		a.cmp(rv, a64TmpC)
-		a.csel(a64TmpC, rv, a64TmpC, a64CondGT)
-		a.ldrOff(a64TmpA, a64Args, offGroupMaxs)
-		a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
+		a.patchCBZ(initMM, a64TmpC, a.pos())
+		a.strIdx8(rv, gMins, a64TmpB)
+		a.strIdx8(rv, gMaxs, a64TmpB)
+		a.movZ(a64TmpC, 1, 0)
+		a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
 		a.patchB(doneGM, a.pos())
-		a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+	} else {
+		if p.Sink == SinkGroupMinMaxSumCount {
+			hasGI := a.pos()
+			a.cbnz(a64TmpC, 0)
+			a.ldrOff(a64TmpC, a64Args, offGroupMins)
+			a.strIdx8(rv, a64TmpC, a64TmpB)
+			a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
+			a.strIdx8(rv, a64TmpC, a64TmpB)
+			doneGM := a.pos()
+			a.b(0)
+			a.patchCBNZ(hasGI, a64TmpC, a.pos())
+			a.ldrOff(a64TmpC, a64Args, offGroupMins)
+			a.ldrIdx8(a64TmpC, a64TmpC, a64TmpB)
+			a.cmp(rv, a64TmpC)
+			a.csel(a64TmpC, rv, a64TmpC, a64CondLT)
+			a.ldrOff(a64TmpA, a64Args, offGroupMins)
+			a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
+			rv = a.loadVal(p.ValueNode, a64TmpA)
+			a.ldrOff(a64TmpC, a64Args, offGroupMaxs)
+			a.ldrIdx8(a64TmpC, a64TmpC, a64TmpB)
+			a.cmp(rv, a64TmpC)
+			a.csel(a64TmpC, rv, a64TmpC, a64CondGT)
+			a.ldrOff(a64TmpA, a64Args, offGroupMaxs)
+			a.strIdx8(a64TmpC, a64TmpA, a64TmpB)
+			a.patchB(doneGM, a.pos())
+			a.ldrIdx8(a64TmpC, pl.regGCnt, a64TmpB)
+		}
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
 	}
-	a.addImm(a64TmpC, a64TmpC, 1)
-	a.strIdx8(a64TmpC, pl.regGCnt, a64TmpB)
 	a.addImm(pl.regOutCount, pl.regOutCount, 1)
 	endG := a.pos()
 	if skipF >= 0 {

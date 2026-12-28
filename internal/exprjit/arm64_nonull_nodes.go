@@ -11,8 +11,12 @@ func (a *a64NoNull) loadVal(nodeIdx int, dst uint32) uint32 {
 	return a.loadLocation(pl.loc[nodeIdx], pl.valBase, dst)
 }
 
-func (a *a64NoNull) loadColRow(c uint32, rowOff uint32, dst uint32) {
+func (a *a64NoNull) loadColRow(c uint32, rowOff uint32, dst uint32, inUnroll bool) {
 	pl := &a.pl
+	if inUnroll && pl.rowPtrReg[c] >= 0 {
+		a.ldrOff(dst, uint32(pl.rowPtrReg[c]), rowOff*8)
+		return
+	}
 	var base uint32
 	if pl.colReg[c] >= 0 {
 		base = uint32(pl.colReg[c])
@@ -28,7 +32,7 @@ func (a *a64NoNull) loadColRow(c uint32, rowOff uint32, dst uint32) {
 	}
 }
 
-func (a *a64NoNull) emitNode(i int, rowOff uint32) {
+func (a *a64NoNull) emitNode(i int, rowOff uint32, inUnroll bool) {
 	pl := &a.pl
 	n := pl.p.Nodes[i]
 	dst := a64TmpA
@@ -37,7 +41,7 @@ func (a *a64NoNull) emitNode(i int, rowOff uint32) {
 	}
 	switch n.Op {
 	case OpColRef:
-		a.loadColRow(uint32(n.Col), rowOff, dst)
+		a.loadColRow(uint32(n.Col), rowOff, dst, inUnroll)
 	case OpNeg:
 		ra := a.loadVal(int(n.A), a64TmpA)
 		a.sub(dst, a64XZR, ra)
@@ -201,6 +205,11 @@ func (a *a64NoNull) compare(n Node) uint32 {
 func (a *a64NoNull) compareSpan(n Node, lo, hi int64) {
 	// Strength-reduce x BETWEEN lo AND hi to unsigned (x-lo) <= (hi-lo)
 	// for ANY constant lo <= hi (exact in two's complement even across 0).
+	if lo == 0 {
+		ra := a.loadVal(int(n.A), a64TmpA)
+		a.cmpConst(ra, hi, a64TmpB)
+		return
+	}
 	span := uint64(hi) - uint64(lo)
 	ra := a.loadVal(int(n.A), a64TmpA)
 	a.subConst(a64TmpA, ra, lo, a64TmpB)
