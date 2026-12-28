@@ -192,19 +192,7 @@ func (vp *VerifiedProgram) emitARM64HashFast() ([]uint32, []byte, error) {
 
 func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 	p := &vp.Program
-	nodes := p.Nodes
 	var a a64Asm
-
-	// All node values live in args.Spill so X8..X15 remain available for the
-	// hoisted hash-table probe loop without spilling live pointers per row.
-	loadNode := func(dst uint32, idx int) {
-		a.ldrOff(a64TmpC, a64Args, offSpill)
-		a.ldrOff(dst, a64TmpC, uint32(idx*8))
-	}
-	storeNode := func(idx int, src uint32) {
-		a.ldrOff(a64TmpC, a64Args, offSpill)
-		a.strOff(src, a64TmpC, uint32(idx*8))
-	}
 
 	const (
 		rOutCnt uint32 = 8
@@ -233,297 +221,12 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 	a.movZ(a64NullLo, 0, 0)
 	a.movZ(a64NullHi, 0, 0)
 
-	for i, n := range nodes {
-		switch n.Op {
-		case OpColRef:
-			c := uint32(n.Col)
-			a.ldrOff(a64TmpA, a64Args, offCols+c*8)
-			a.ldrIdx8(a64TmpA, a64TmpA, a64Row)
-			storeNode(i, a64TmpA)
-			a.ldrOff(a64TmpA, a64Args, offColNulls+c*8)
-			skipN := a.pos()
-			a.cbz(a64TmpA, 0)
-			a.lsrImm(a64TmpB, a64Row, 6)
-			a.ldrIdx8(a64TmpA, a64TmpA, a64TmpB)
-			a.lsrv(a64TmpA, a64TmpA, a64Row)
-			a.setNull(i, a64TmpA)
-			a.patchCBZ(skipN, a64TmpA, a.pos())
-		case OpConstI64:
-			a.loadImm64(a64TmpA, n.Imm)
-			storeNode(i, a64TmpA)
-		case OpNeg:
-			loadNode(a64TmpA, int(n.A))
-			a.sub(a64TmpA, a64XZR, a64TmpA)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.setNull(i, a64TmpA)
-		case OpAbs:
-			loadNode(a64TmpA, int(n.A))
-			a.cmp(a64TmpA, a64XZR)
-			a.cneg(a64TmpA, a64TmpA, a64CondLT)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.setNull(i, a64TmpA)
-		case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
-			loadNode(a64TmpA, int(n.A))
-			loadNode(a64TmpB, int(n.B))
-			switch n.Op {
-			case OpAdd:
-				a.add(a64TmpA, a64TmpA, a64TmpB)
-			case OpSub:
-				a.sub(a64TmpA, a64TmpA, a64TmpB)
-			case OpMul:
-				a.mul(a64TmpA, a64TmpA, a64TmpB)
-			case OpBitAnd:
-				a.and(a64TmpA, a64TmpA, a64TmpB)
-			case OpBitOr:
-				a.orr(a64TmpA, a64TmpA, a64TmpB)
-			case OpBitXor:
-				a.eor(a64TmpA, a64TmpA, a64TmpB)
-			case OpShl:
-				a.lslv(a64TmpA, a64TmpA, a64TmpB)
-			case OpShr:
-				a.asrv(a64TmpA, a64TmpA, a64TmpB)
-			}
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.setNull(i, a64TmpA)
-		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpPrefixEq, OpPrefixLt:
-			loadNode(a64TmpA, int(n.A))
-			loadNode(a64TmpB, int(n.B))
-			a.cmp(a64TmpA, a64TmpB)
-			cond := a64CondEQ
-			switch n.Op {
-			case OpEq, OpPrefixEq:
-				cond = a64CondEQ
-			case OpNe:
-				cond = a64CondNE
-			case OpLt:
-				cond = a64CondLT
-			case OpPrefixLt:
-				cond = a64CondCC
-			case OpLe:
-				cond = a64CondLE
-			case OpGt:
-				cond = a64CondGT
-			case OpGe:
-				cond = a64CondGE
-			}
-			a.cset(a64TmpA, cond)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.setNull(i, a64TmpA)
-		case OpHashMix64:
-			loadNode(a64TmpA, int(n.A))
-			a.emitSplitMix64(a64TmpA, a64TmpA, a64TmpB, a64TmpC)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.setNull(i, a64TmpA)
-		case OpNullIf:
-			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.orr(a64TmpC, a64TmpA, a64TmpB)
-			loadNode(a64TmpA, int(n.A))
-			loadNode(a64TmpB, int(n.B))
-			a.cmp(a64TmpA, a64TmpB)
-			a.cset(a64TmpB, a64CondEQ)
-			a.bic(a64TmpB, a64TmpB, a64TmpC)
-			a.cmp(a64TmpB, a64XZR)
-			a.csel(a64TmpA, a64XZR, a64TmpA, a64CondNE)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.setNull(i, a64TmpA)
-		case OpIsDistinctFrom:
-			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.cmp(a64TmpA, a64TmpB)
-			diffN := a.pos()
-			a.bCond(a64CondNE, 0)
-			bothN := a.pos()
-			a.cbnz(a64TmpA, 0)
-			loadNode(a64TmpA, int(n.A))
-			loadNode(a64TmpB, int(n.B))
-			a.cmp(a64TmpA, a64TmpB)
-			a.cset(a64TmpA, a64CondNE)
-			doneDF1 := a.pos()
-			a.b(0)
-			a.patchCBNZ(bothN, a64TmpA, a.pos())
-			a.movZ(a64TmpA, 0, 0)
-			doneDF2 := a.pos()
-			a.b(0)
-			a.patchBCond(diffN, a64CondNE, a.pos())
-			a.movZ(a64TmpA, 1, 0)
-			doneDF := a.pos()
-			a.patchB(doneDF1, doneDF)
-			a.patchB(doneDF2, doneDF)
-			storeNode(i, a64TmpA)
-			a.movZ(a64TmpA, 0, 0)
-			a.setNull(i, a64TmpA)
-		case OpBetween:
-			loadNode(a64TmpA, int(n.A))
-			loadNode(a64TmpB, int(n.B))
-			a.cmp(a64TmpA, a64TmpB)
-			a.cset(rSlot, a64CondGE)
-			loadNode(a64TmpB, int(n.C))
-			a.cmp(a64TmpA, a64TmpB)
-			a.cset(rStep, a64CondLE)
-			a.and(a64TmpA, rSlot, rStep)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.getNull(a64TmpB, int(n.C))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.setNull(i, a64TmpA)
-		case OpNot:
-			loadNode(a64TmpA, int(n.A))
-			a.movZ(a64TmpB, 1, 0)
-			a.eor(a64TmpA, a64TmpA, a64TmpB)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.setNull(i, a64TmpA)
-		case OpAnd:
-			a.getNull(a64TmpA, int(n.A))
-			loadNode(rSlot, int(n.A))
-			a.movZ(a64TmpB, 1, 0)
-			a.eor(rStep, rSlot, a64TmpB)
-			a.bic(rStep, rStep, a64TmpA)
-			loadNode(a64TmpB, int(n.B))
-			a.getNull(a64TmpC, int(n.B))
-			a.movZ(a64TmpA, 1, 0)
-			a.eor(a64TmpA, a64TmpB, a64TmpA)
-			a.bic(a64TmpA, a64TmpA, a64TmpC)
-			a.orr(rStep, rStep, a64TmpA)
-			// result val = A & B & !eitherFalse
-			a.and(rSlot, rSlot, a64TmpB)
-			a.bic(rSlot, rSlot, rStep)
-			storeNode(i, rSlot)
-			// result null = (nullA | nullB) & !eitherFalse
-			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.bic(a64TmpA, a64TmpA, rStep)
-			a.setNull(i, a64TmpA)
-		case OpOr:
-			a.getNull(a64TmpA, int(n.A))
-			loadNode(rSlot, int(n.A))
-			a.bic(rStep, rSlot, a64TmpA)
-			loadNode(a64TmpB, int(n.B))
-			a.getNull(a64TmpC, int(n.B))
-			a.bic(a64TmpA, a64TmpB, a64TmpC)
-			a.orr(rStep, rStep, a64TmpA)
-			a.orr(a64TmpA, a64XZR, rStep)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.bic(a64TmpA, a64TmpA, rStep)
-			a.setNull(i, a64TmpA)
-		case OpIsNull:
-			a.getNull(a64TmpA, int(n.A))
-			storeNode(i, a64TmpA)
-			a.movZ(a64TmpA, 0, 0)
-			a.setNull(i, a64TmpA)
-		case OpIsNotNull:
-			a.getNull(a64TmpA, int(n.A))
-			a.movZ(a64TmpB, 1, 0)
-			a.eor(a64TmpA, a64TmpA, a64TmpB)
-			storeNode(i, a64TmpA)
-			a.movZ(a64TmpA, 0, 0)
-			a.setNull(i, a64TmpA)
-		case OpSelect:
-			a.getNull(a64TmpA, int(n.A))
-			loadNode(a64TmpB, int(n.A))
-			a.bic(rSlot, a64TmpB, a64TmpA) // cond = !nullA && valA!=0
-			a.cmp(rSlot, a64XZR)
-			loadNode(a64TmpA, int(n.B))
-			loadNode(a64TmpB, int(n.C))
-			a.csel(a64TmpA, a64TmpA, a64TmpB, a64CondNE)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.B))
-			a.getNull(a64TmpB, int(n.C))
-			a.cmp(rSlot, a64XZR)
-			a.csel(a64TmpA, a64TmpA, a64TmpB, a64CondNE)
-			a.setNull(i, a64TmpA)
-		case OpCoalesce:
-			a.getNull(rSlot, int(n.A))
-			a.cmp(rSlot, a64XZR)
-			loadNode(a64TmpA, int(n.A))
-			loadNode(a64TmpB, int(n.B))
-			a.csel(a64TmpA, a64TmpA, a64TmpB, a64CondEQ)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpB, int(n.B))
-			a.cmp(rSlot, a64XZR)
-			a.csel(a64TmpA, a64XZR, a64TmpB, a64CondEQ)
-			a.setNull(i, a64TmpA)
-		case OpMin2, OpMax2:
-			loadNode(a64TmpA, int(n.A))
-			loadNode(a64TmpB, int(n.B))
-			a.cmp(a64TmpA, a64TmpB)
-			cond := a64CondLE
-			if n.Op == OpMax2 {
-				cond = a64CondGE
-			}
-			a.csel(a64TmpA, a64TmpA, a64TmpB, cond)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.setNull(i, a64TmpA)
-		case OpDivConst, OpModConst:
-			loadNode(a64TmpA, int(n.A))
-			a.emitMagicDivMod(a64TmpA, a64TmpA, n.Imm, n.Op == OpModConst)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.setNull(i, a64TmpA)
-		case OpInBitset64:
-			loadNode(a64TmpA, int(n.A))
-			a.loadImm64(a64TmpB, n.Imm)
-			a.sub(a64TmpA, a64TmpA, a64TmpB)
-			a.cmpImm(a64TmpA, 64)
-			a.loadImm64(a64TmpB, int64(n.Mask))
-			a.lsrv(a64TmpB, a64TmpB, a64TmpA)
-			a.movZ(a64TmpC, 1, 0)
-			a.and(a64TmpB, a64TmpB, a64TmpC)
-			a.csel(a64TmpA, a64TmpB, a64XZR, a64CondCC)
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.setNull(i, a64TmpA)
-		case OpBitsetLookup, OpBitsetSlot:
-			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
-			if n.Op == OpBitsetSlot {
-				slot := int(n.Imm)
-				if slot < 0 || slot >= MaxBitsets {
-					return nil, nil, ErrInvalidIR
-				}
-				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
-				bitsOff = uint32(offBitsetSlotsBits + slot*8)
-			}
-			loadNode(a64TmpA, int(n.A))
-			a.ldrOff(a64TmpB, a64Args, bitsOff)
-			a.cmp(a64TmpA, a64TmpB)
-			oob := a.pos()
-			a.bCond(a64CondHS, 0)
-			a.lsrImm(a64TmpB, a64TmpA, 6)
-			a.ldrOff(a64TmpC, a64Args, ptrOff)
-			a.ldrIdx8(a64TmpB, a64TmpC, a64TmpB)
-			a.lsrv(a64TmpB, a64TmpB, a64TmpA)
-			a.movZ(a64TmpC, 1, 0)
-			a.and(a64TmpA, a64TmpB, a64TmpC)
-			doneBL := a.pos()
-			a.b(0)
-			a.patchBCond(oob, a64CondHS, a.pos())
-			a.movZ(a64TmpA, 0, 0)
-			a.patchB(doneBL, a.pos())
-			storeNode(i, a64TmpA)
-			a.getNull(a64TmpA, int(n.A))
-			a.setNull(i, a64TmpA)
-		default:
+	for i, n := range p.Nodes {
+		ok, err := a.spillEmitIntNode(i, n)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
 			return nil, nil, ErrUnsupported
 		}
 	}
@@ -533,7 +236,7 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 		a.getNull(a64TmpA, p.FilterNode)
 		skipFiltNull = a.pos()
 		a.cbnz(a64TmpA, 0)
-		loadNode(a64TmpA, p.FilterNode)
+		a.spillLoadNode(a64TmpA, p.FilterNode)
 		skipFiltFalse = a.pos()
 		a.cbz(a64TmpA, 0)
 	}
@@ -542,22 +245,12 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 	a.cbnz(a64TmpA, 0)
 
 	gc := uint32(p.GroupCol)
-	a.ldrOff(a64TmpB, a64Args, offColNulls+gc*8)
-	noGNull := a.pos()
-	a.cbz(a64TmpB, 0)
-	a.lsrImm(a64TmpC, a64Row, 6)
-	a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
-	a.lsrv(a64TmpB, a64TmpB, a64Row)
-	a.movZ(a64TmpC, 1, 0)
-	a.and(a64TmpB, a64TmpB, a64TmpC)
-	skipGrpNull = a.pos()
-	a.cbnz(a64TmpB, 0)
-	a.patchCBZ(noGNull, a64TmpB, a.pos())
+	skipGrpNull = a.spillEmitGroupNullCheck(gc)
 
 	// Both null checks passed: X6 (rKey) and X7 (rVal) are free.
 	a.ldrOff(a64TmpB, a64Args, offCols+gc*8)
 	a.ldrIdx8(a64NullLo, a64TmpB, a64Row)
-	loadNode(a64NullHi, p.ValueNode)
+	a.spillLoadNode(a64NullHi, p.ValueNode)
 	a.emitHashProbe(a64NullLo, a64NullHi, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt)
 
 	nextRow := a.pos()
@@ -571,7 +264,7 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 		a.patchCBNZ(skipValNull, a64TmpA, nextRow)
 	}
 	if skipGrpNull >= 0 {
-		a.patchCBNZ(skipGrpNull, a64TmpB, nextRow)
+		a.patchCBNZ(skipGrpNull, a64TmpA, nextRow)
 	}
 
 	a.addImm(a64Row, a64Row, 1)

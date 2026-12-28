@@ -27,152 +27,7 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 	nodes := p.Nodes
 	var a x64Asm
 
-	// Constant propagation over the pure DAG for zero-overhead strength reduction.
-	isConst := make([]bool, len(nodes))
-	constVal := make([]int64, len(nodes))
-	for i, n := range nodes {
-		switch n.Op {
-		case OpConstI64:
-			isConst[i], constVal[i] = true, n.Imm
-		case OpNeg:
-			if isConst[n.A] {
-				isConst[i], constVal[i] = true, -constVal[n.A]
-			}
-		case OpAbs:
-			if isConst[n.A] {
-				v := constVal[n.A]
-				if v < 0 {
-					v = -v
-				}
-				isConst[i], constVal[i] = true, v
-			}
-		case OpAdd:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, constVal[n.A]+constVal[n.B]
-			}
-		case OpSub:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, constVal[n.A]-constVal[n.B]
-			}
-		case OpMul:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, constVal[n.A]*constVal[n.B]
-			}
-		case OpBitAnd:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, constVal[n.A]&constVal[n.B]
-			}
-		case OpBitOr:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, constVal[n.A]|constVal[n.B]
-			}
-		case OpBitXor:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, constVal[n.A]^constVal[n.B]
-			}
-		case OpShl:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, constVal[n.A]<<uint(constVal[n.B]&63)
-			}
-		case OpShr:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, constVal[n.A]>>uint(constVal[n.B]&63)
-			}
-		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
-			if isConst[n.A] && isConst[n.B] {
-				va, vb := constVal[n.A], constVal[n.B]
-				var r bool
-				switch n.Op {
-				case OpEq:
-					r = va == vb
-				case OpNe:
-					r = va != vb
-				case OpLt:
-					r = va < vb
-				case OpLe:
-					r = va <= vb
-				case OpGt:
-					r = va > vb
-				case OpGe:
-					r = va >= vb
-				}
-				isConst[i] = true
-				if r {
-					constVal[i] = 1
-				}
-			}
-		case OpBetween:
-			if isConst[n.A] && isConst[n.B] && isConst[n.C] {
-				isConst[i] = true
-				if constVal[n.A] >= constVal[n.B] && constVal[n.A] <= constVal[n.C] {
-					constVal[i] = 1
-				}
-			}
-		case OpNot:
-			if isConst[n.A] {
-				isConst[i] = true
-				if constVal[n.A] == 0 {
-					constVal[i] = 1
-				}
-			}
-		case OpAnd:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i] = true
-				if constVal[n.A] != 0 && constVal[n.B] != 0 {
-					constVal[i] = 1
-				}
-			}
-		case OpOr:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i] = true
-				if constVal[n.A] != 0 || constVal[n.B] != 0 {
-					constVal[i] = 1
-				}
-			}
-		case OpSelect:
-			if isConst[n.A] {
-				if constVal[n.A] != 0 && isConst[n.B] {
-					isConst[i], constVal[i] = true, constVal[n.B]
-				} else if constVal[n.A] == 0 && isConst[n.C] {
-					isConst[i], constVal[i] = true, constVal[n.C]
-				}
-			}
-		case OpCoalesce:
-			if isConst[n.A] {
-				isConst[i], constVal[i] = true, constVal[n.A]
-			}
-		case OpIsNull:
-			isConst[i], constVal[i] = true, 0
-		case OpIsNotNull:
-			isConst[i], constVal[i] = true, 1
-		case OpMin2:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, min(constVal[n.A], constVal[n.B])
-			}
-		case OpMax2:
-			if isConst[n.A] && isConst[n.B] {
-				isConst[i], constVal[i] = true, max(constVal[n.A], constVal[n.B])
-			}
-		case OpDivConst:
-			if isConst[n.A] {
-				isConst[i] = true
-				if n.Imm == -1 {
-					constVal[i] = -constVal[n.A]
-				} else {
-					constVal[i] = constVal[n.A] / n.Imm
-				}
-			}
-		case OpModConst:
-			if isConst[n.A] {
-				isConst[i] = true
-				if n.Imm == -1 {
-					constVal[i] = 0
-				} else {
-					constVal[i] = constVal[n.A] % n.Imm
-				}
-			}
-		}
-	}
+	isConst, constVal := foldNoNullConsts(nodes)
 
 	// Register plan:
 	//   RDI = argsPtr (immutable)
@@ -286,26 +141,11 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 				a.xorRR(x64RAX, x64RCX)
 			}
 			storeNode(i, x64RAX)
-		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpPrefixEq, OpPrefixLt:
 			loadNode(x64RAX, int(n.A))
 			loadNode(x64RCX, int(n.B))
 			a.cmpRR(x64RAX, x64RCX)
-			var cond uint8
-			switch n.Op {
-			case OpEq:
-				cond = x64CondE
-			case OpNe:
-				cond = x64CondNE
-			case OpLt:
-				cond = x64CondL
-			case OpLe:
-				cond = x64CondLE
-			case OpGt:
-				cond = x64CondG
-			case OpGe:
-				cond = x64CondGE
-			}
-			a.setCC(cond, x64RAX)
+			a.setCC(x64CondForCmp(n.Op), x64RAX)
 			storeNode(i, x64RAX)
 		case OpBetween:
 			// Strength-reduce BETWEEN lo AND hi with constant bounds to single
@@ -416,31 +256,9 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 			a.xorRR(x64RDX, x64RDX)
 			a.patchRel32(doneP, len(a.b))
 			storeNode(i, x64RDX)
-		case OpPrefixEq, OpPrefixLt:
-			loadNode(x64RAX, int(n.A))
-			loadNode(x64RCX, int(n.B))
-			a.cmpRR(x64RAX, x64RCX)
-			cond := x64CondE
-			if n.Op == OpPrefixLt {
-				cond = x64CondB
-			}
-			a.setCC(cond, x64RAX)
-			storeNode(i, x64RAX)
 		case OpHashMix64:
 			loadNode(x64RAX, int(n.A))
-			a.movRR(x64RCX, x64RAX)
-			a.shrImm(x64RCX, 30)
-			a.xorRR(x64RAX, x64RCX)
-			a.movImm64(x64RCX, -4658895280553007687) // 0xbf58476d1ce4e5b9
-			a.imulRR(x64RAX, x64RCX)
-			a.movRR(x64RCX, x64RAX)
-			a.shrImm(x64RCX, 27)
-			a.xorRR(x64RAX, x64RCX)
-			a.movImm64(x64RCX, -7723592293110705685) // 0x94d049bb133111eb
-			a.imulRR(x64RAX, x64RCX)
-			a.movRR(x64RCX, x64RAX)
-			a.shrImm(x64RCX, 31)
-			a.xorRR(x64RAX, x64RCX)
+			a.emitSplitMix64(x64RAX, x64RCX)
 			storeNode(i, x64RAX)
 		case OpIsDistinctFrom:
 			loadNode(x64RAX, int(n.A))
@@ -678,4 +496,106 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 	a.emit(0xC3) // RET
 
 	return a.finalize(VerifyAMD64Code, "amd64-nonull")
+}
+
+// foldNoNullConsts propagates constant values across a DAG assuming zero NULLs,
+// reusing foldBinaryConst from the optimizer.
+func foldNoNullConsts(nodes []Node) (isConst []bool, constVal []int64) {
+	isConst = make([]bool, len(nodes))
+	constVal = make([]int64, len(nodes))
+	for i, n := range nodes {
+		switch n.Op {
+		case OpConstI64:
+			isConst[i], constVal[i] = true, n.Imm
+		case OpNeg:
+			if isConst[n.A] {
+				isConst[i], constVal[i] = true, -constVal[n.A]
+			}
+		case OpAbs:
+			if isConst[n.A] {
+				v := constVal[n.A]
+				if v < 0 {
+					v = -v
+				}
+				isConst[i], constVal[i] = true, v
+			}
+		case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpMin2, OpMax2:
+			if isConst[n.A] && isConst[n.B] {
+				if fv, ok := foldBinaryConst(n.Op, constVal[n.A], constVal[n.B]); ok {
+					isConst[i], constVal[i] = true, fv
+				}
+			}
+		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+			if isConst[n.A] && isConst[n.B] {
+				va, vb := constVal[n.A], constVal[n.B]
+				if (n.Op == OpEq && va == vb) || (n.Op == OpNe && va != vb) ||
+					(n.Op == OpLt && va < vb) || (n.Op == OpLe && va <= vb) ||
+					(n.Op == OpGt && va > vb) || (n.Op == OpGe && va >= vb) {
+					constVal[i] = 1
+				}
+				isConst[i] = true
+			}
+		case OpBetween:
+			if isConst[n.A] && isConst[n.B] && isConst[n.C] {
+				if constVal[n.A] >= constVal[n.B] && constVal[n.A] <= constVal[n.C] {
+					constVal[i] = 1
+				}
+				isConst[i] = true
+			}
+		case OpNot:
+			if isConst[n.A] {
+				if constVal[n.A] == 0 {
+					constVal[i] = 1
+				}
+				isConst[i] = true
+			}
+		case OpAnd:
+			if isConst[n.A] && isConst[n.B] {
+				if constVal[n.A] != 0 && constVal[n.B] != 0 {
+					constVal[i] = 1
+				}
+				isConst[i] = true
+			}
+		case OpOr:
+			if isConst[n.A] && isConst[n.B] {
+				if constVal[n.A] != 0 || constVal[n.B] != 0 {
+					constVal[i] = 1
+				}
+				isConst[i] = true
+			}
+		case OpSelect:
+			if isConst[n.A] {
+				if constVal[n.A] != 0 && isConst[n.B] {
+					isConst[i], constVal[i] = true, constVal[n.B]
+				} else if constVal[n.A] == 0 && isConst[n.C] {
+					isConst[i], constVal[i] = true, constVal[n.C]
+				}
+			}
+		case OpCoalesce:
+			if isConst[n.A] {
+				isConst[i], constVal[i] = true, constVal[n.A]
+			}
+		case OpIsNull:
+			isConst[i], constVal[i] = true, 0
+		case OpIsNotNull:
+			isConst[i], constVal[i] = true, 1
+		case OpDivConst:
+			if isConst[n.A] {
+				isConst[i] = true
+				if n.Imm == -1 {
+					constVal[i] = -constVal[n.A]
+				} else {
+					constVal[i] = constVal[n.A] / n.Imm
+				}
+			}
+		case OpModConst:
+			if isConst[n.A] {
+				isConst[i] = true
+				if n.Imm != -1 {
+					constVal[i] = constVal[n.A] % n.Imm
+				}
+			}
+		}
+	}
+	return isConst, constVal
 }

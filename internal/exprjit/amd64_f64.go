@@ -137,42 +137,9 @@ func (vp *VerifiedProgram) EmitAMD64F64() ([]byte, error) {
 	return a.finalize(VerifyAMD64Code, "amd64-f64")
 }
 
-func (a *x64Asm) emitF64Projection(p *Program) {
-	outOff := uint32(offOutF64Ptr)
-	if p.Sink == SinkProjectI64 {
-		outOff = uint32(offOutI64Ptr)
-	}
-	a.loadNode(x64RAX, p.ValueNode)
-	a.loadDisp32(x64R9, x64RDI, outOff)
-	a.storeIdx8(x64R9, x64RSI, x64RAX)
-	a.getNull(x64RAX, p.ValueNode)
-	a.testRR(x64RAX, x64RAX)
-	isNull := a.jccRel32(x64CondNE)
-	a.loadDisp32(x64RAX, x64RDI, offOutCount)
-	a.addImm1(x64RAX)
-	a.storeDisp32(x64RDI, x64RAX, offOutCount)
-	doneProj := a.jmpRel32()
-	a.patchRel32(isNull, len(a.b))
-	a.loadDisp32(x64R9, x64RDI, offOutNullsPtr)
-	a.testRR(x64R9, x64R9)
-	noNulls := a.jccRel32(x64CondE)
-	a.movRR(x64RCX, x64RSI)
-	a.shrImm(x64RCX, 6)
-	a.loadIdx8(x64RAX, x64R9, x64RCX)
-	a.movImm64(x64RDX, 1)
-	a.movRR(x64RCX, x64RSI)
-	a.shlCL(x64RDX)
-	a.orRR(x64RAX, x64RDX)
-	a.movRR(x64RCX, x64RSI)
-	a.shrImm(x64RCX, 6)
-	a.storeIdx8(x64R9, x64RCX, x64RAX)
-	a.patchRel32(noNulls, len(a.b))
-	a.patchRel32(doneProj, len(a.b))
-}
-
 func (a *x64Asm) emitF64Sink(p *Program) error {
 	if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 {
-		a.emitF64Projection(p)
+		a.emitProjectionSink(p)
 		return nil
 	}
 	skipA, skipB, skipVal, skipGrpN, skipGrpR := -1, -1, -1, -1, -1
@@ -187,9 +154,7 @@ func (a *x64Asm) emitF64Sink(p *Program) error {
 
 	switch p.Sink {
 	case SinkCount:
-		a.loadDisp32(x64RAX, x64RDI, offOutCount)
-		a.addImm1(x64RAX)
-		a.storeDisp32(x64RDI, x64RAX, offOutCount)
+		a.emitIncOutCount()
 	case SinkSumI64:
 		a.getNull(x64RAX, p.ValueNode)
 		a.testRR(x64RAX, x64RAX)
@@ -198,32 +163,11 @@ func (a *x64Asm) emitF64Sink(p *Program) error {
 		a.loadDisp32(x64RCX, x64RDI, offOutSum)
 		a.addRR(x64RCX, x64RAX)
 		a.storeDisp32(x64RDI, x64RCX, offOutSum)
-		a.loadDisp32(x64RAX, x64RDI, offOutCount)
-		a.addImm1(x64RAX)
-		a.storeDisp32(x64RDI, x64RAX, offOutCount)
+		a.emitIncOutCount()
 	case SinkFilterIndices:
-		a.loadDisp32(x64RAX, x64RDI, offOutCount)
-		a.loadDisp32(x64R9, x64RDI, offOutIndices)
-		a.loadDisp32(x64RCX, x64RDI, offRowBase)
-		a.addRR(x64RCX, x64RSI)
-		a.storeWIdx4(x64R9, x64RAX, x64RCX)
-		a.addImm1(x64RAX)
-		a.storeDisp32(x64RDI, x64RAX, offOutCount)
+		a.emitFilterIndicesSink()
 	case SinkFilterBitmask:
-		a.loadDisp32(x64R9, x64RDI, offOutBitmaskPtr)
-		a.movRR(x64RCX, x64RSI)
-		a.shrImm(x64RCX, 6)
-		a.loadIdx8(x64RAX, x64R9, x64RCX)
-		a.movImm64(x64RDX, 1)
-		a.movRR(x64RCX, x64RSI)
-		a.shlCL(x64RDX)
-		a.orRR(x64RAX, x64RDX)
-		a.movRR(x64RCX, x64RSI)
-		a.shrImm(x64RCX, 6)
-		a.storeIdx8(x64R9, x64RCX, x64RAX)
-		a.loadDisp32(x64RAX, x64RDI, offOutCount)
-		a.addImm1(x64RAX)
-		a.storeDisp32(x64RDI, x64RAX, offOutCount)
+		a.emitFilterBitmaskSink()
 	case SinkSumF64, SinkMinMaxSumCountF64:
 		a.getNull(x64RAX, p.ValueNode)
 		a.testRR(x64RAX, x64RAX)
@@ -238,9 +182,7 @@ func (a *x64Asm) emitF64Sink(p *Program) error {
 		if p.Sink == SinkMinMaxSumCountF64 {
 			a.emitF64Extremes()
 		}
-		a.loadDisp32(x64RAX, x64RDI, offOutCount)
-		a.addImm1(x64RAX)
-		a.storeDisp32(x64RDI, x64RAX, offOutCount)
+		a.emitIncOutCount()
 	case SinkGroupCodeSumF64:
 		skipVal, skipGrpN, skipGrpR = a.emitF64Group(p)
 	default:
@@ -287,19 +229,7 @@ func (a *x64Asm) emitF64Group(p *Program) (skipVal, skipGrpN, skipGrpR int) {
 	a.testRR(x64RAX, x64RAX)
 	skipVal = a.jccRel32(x64CondNE)
 	gc := uint32(p.GroupCol)
-	a.loadDisp32(x64R9, x64RDI, offColNulls+gc*8)
-	a.testRR(x64R9, x64R9)
-	noGN := a.jccRel32(x64CondE)
-	a.movRR(x64RCX, x64RSI)
-	a.shrImm(x64RCX, 6)
-	a.loadIdx8(x64RAX, x64R9, x64RCX)
-	a.movRR(x64RCX, x64RSI)
-	a.shrCL(x64RAX)
-	a.movImm64(x64RCX, 1)
-	a.andRR(x64RAX, x64RCX)
-	a.testRR(x64RAX, x64RAX)
-	skipGrpN = a.jccRel32(x64CondNE)
-	a.patchRel32(noGN, len(a.b))
+	skipGrpN = a.emitGroupNullCheck(gc)
 	a.loadDisp32(x64R9, x64RDI, offCols+gc*8)
 	a.loadIdx8(x64RCX, x64R9, x64RSI)
 	a.loadDisp32(x64RDX, x64RDI, offMaxGroups)
@@ -317,9 +247,7 @@ func (a *x64Asm) emitF64Group(p *Program) (skipVal, skipGrpN, skipGrpR int) {
 	a.loadIdx8(x64RDX, x64R9, x64RCX)
 	a.addImm1(x64RDX)
 	a.storeIdx8(x64R9, x64RCX, x64RDX)
-	a.loadDisp32(x64RAX, x64RDI, offOutCount)
-	a.addImm1(x64RAX)
-	a.storeDisp32(x64RDI, x64RAX, offOutCount)
+	a.emitIncOutCount()
 	return skipVal, skipGrpN, skipGrpR
 }
 

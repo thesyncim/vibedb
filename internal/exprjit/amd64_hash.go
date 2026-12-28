@@ -16,41 +16,7 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 		return nil, ErrUnsupported
 	}
 	p := &vp.Program
-	nodes := p.Nodes
 	var a x64Asm
-
-	getNull := func(dst uint8, nodeIdx int) {
-		if nodeIdx < 64 {
-			a.movRR(dst, x64R10)
-			a.shrImm(dst, uint8(nodeIdx))
-		} else {
-			a.movRR(dst, x64R11)
-			a.shrImm(dst, uint8(nodeIdx-64))
-		}
-		a.movImm64(x64RDX, 1)
-		a.andRR(dst, x64RDX)
-	}
-	setNullBit := func(nodeIdx int, src uint8) {
-		a.movRR(x64RCX, src)
-		a.movImm64(x64RDX, 1)
-		a.andRR(x64RCX, x64RDX)
-		a.movRR(x64RDX, x64RCX)
-		a.movImm64(x64RCX, int64(nodeIdx&63))
-		a.shlCL(x64RDX)
-		if nodeIdx < 64 {
-			a.orRR(x64R10, x64RDX)
-		} else {
-			a.orRR(x64R11, x64RDX)
-		}
-	}
-	loadNode := func(dst uint8, idx int) {
-		a.loadDisp32(x64R9, x64RDI, offSpill)
-		a.loadDisp32(dst, x64R9, uint32(idx*8))
-	}
-	storeNode := func(idx int, src uint8) {
-		a.loadDisp32(x64R9, x64RDI, offSpill)
-		a.storeDisp32(x64R9, src, uint32(idx*8))
-	}
 
 	a.loadDisp32(x64R8, x64RDI, offRowCount)
 	a.testRR(x64R8, x64R8)
@@ -61,403 +27,38 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.xorRR(x64R10, x64R10)
 	a.xorRR(x64R11, x64R11)
 
-	for i, n := range nodes {
-		switch n.Op {
-		case OpColRef:
-			c := uint32(n.Col)
-			a.loadDisp32(x64R9, x64RDI, offCols+c*8)
-			a.loadIdx8(x64RAX, x64R9, x64RSI)
-			storeNode(i, x64RAX)
-			a.loadDisp32(x64R9, x64RDI, offColNulls+c*8)
-			a.testRR(x64R9, x64R9)
-			skipNull := a.jccRel32(x64CondE)
-			a.movRR(x64RCX, x64RSI)
-			a.shrImm(x64RCX, 6)
-			a.loadIdx8(x64RAX, x64R9, x64RCX)
-			a.movRR(x64RCX, x64RSI)
-			a.shrCL(x64RAX)
-			setNullBit(i, x64RAX)
-			a.patchRel32(skipNull, len(a.b))
-		case OpConstI64:
-			a.movImm64(x64RAX, n.Imm)
-			storeNode(i, x64RAX)
-		case OpNeg:
-			loadNode(x64RAX, int(n.A))
-			a.negR(x64RAX)
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			setNullBit(i, x64RAX)
-		case OpAbs:
-			loadNode(x64RAX, int(n.A))
-			a.movRR(x64RDX, x64RAX)
-			a.negR(x64RDX)
-			a.testRR(x64RAX, x64RAX)
-			a.cmovCC(x64CondL, x64RAX, x64RDX)
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			setNullBit(i, x64RAX)
-		case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
-			loadNode(x64RAX, int(n.A))
-			loadNode(x64RCX, int(n.B))
-			switch n.Op {
-			case OpAdd:
-				a.addRR(x64RAX, x64RCX)
-			case OpSub:
-				a.subRR(x64RAX, x64RCX)
-			case OpMul:
-				a.imulRR(x64RAX, x64RCX)
-			case OpBitAnd:
-				a.andRR(x64RAX, x64RCX)
-			case OpBitOr:
-				a.orRR(x64RAX, x64RCX)
-			case OpBitXor:
-				a.xorRR(x64RAX, x64RCX)
-			case OpShl:
-				a.shlCL(x64RAX)
-			case OpShr:
-				a.sarCL(x64RAX)
-			}
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			getNull(x64RCX, int(n.B))
-			a.orRR(x64RAX, x64RCX)
-			setNullBit(i, x64RAX)
-		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpPrefixEq, OpPrefixLt:
-			loadNode(x64RAX, int(n.A))
-			loadNode(x64RCX, int(n.B))
-			a.cmpRR(x64RAX, x64RCX)
-			cond := x64CondE
-			switch n.Op {
-			case OpEq, OpPrefixEq:
-				cond = x64CondE
-			case OpNe:
-				cond = x64CondNE
-			case OpLt:
-				cond = x64CondL
-			case OpPrefixLt:
-				cond = x64CondB
-			case OpLe:
-				cond = x64CondLE
-			case OpGt:
-				cond = x64CondG
-			case OpGe:
-				cond = x64CondGE
-			}
-			a.setCC(cond, x64RAX)
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			getNull(x64RCX, int(n.B))
-			a.orRR(x64RAX, x64RCX)
-			setNullBit(i, x64RAX)
-		case OpHashMix64:
-			loadNode(x64RAX, int(n.A))
-			a.movRR(x64RCX, x64RAX)
-			a.shrImm(x64RCX, 30)
-			a.xorRR(x64RAX, x64RCX)
-			a.movImm64(x64RCX, splitMix64C1)
-			a.imulRR(x64RAX, x64RCX)
-			a.movRR(x64RCX, x64RAX)
-			a.shrImm(x64RCX, 27)
-			a.xorRR(x64RAX, x64RCX)
-			a.movImm64(x64RCX, splitMix64C2)
-			a.imulRR(x64RAX, x64RCX)
-			a.movRR(x64RCX, x64RAX)
-			a.shrImm(x64RCX, 31)
-			a.xorRR(x64RAX, x64RCX)
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			setNullBit(i, x64RAX)
-		case OpNullIf:
-			getNull(x64RAX, int(n.A))
-			getNull(x64RCX, int(n.B))
-			a.orRR(x64RAX, x64RCX)
-			a.testRR(x64RAX, x64RAX)
-			eitherN := a.jccRel32(x64CondNE)
-			loadNode(x64RAX, int(n.A))
-			loadNode(x64RCX, int(n.B))
-			a.cmpRR(x64RAX, x64RCX)
-			notEq := a.jccRel32(x64CondNE)
-			a.xorRR(x64RAX, x64RAX)
-			storeNode(i, x64RAX)
-			a.movImm64(x64RAX, 1)
-			setNullBit(i, x64RAX)
-			doneNI := a.jmpRel32()
-			a.patchRel32(eitherN, len(a.b))
-			a.patchRel32(notEq, len(a.b))
-			loadNode(x64RAX, int(n.A))
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			setNullBit(i, x64RAX)
-			a.patchRel32(doneNI, len(a.b))
-		case OpIsDistinctFrom:
-			getNull(x64RAX, int(n.A))
-			getNull(x64RCX, int(n.B))
-			a.cmpRR(x64RAX, x64RCX)
-			diffN := a.jccRel32(x64CondNE)
-			a.testRR(x64RAX, x64RAX)
-			bothN := a.jccRel32(x64CondNE)
-			loadNode(x64RAX, int(n.A))
-			loadNode(x64RCX, int(n.B))
-			a.cmpRR(x64RAX, x64RCX)
-			a.setCC(x64CondNE, x64RAX)
-			doneDF1 := a.jmpRel32()
-			a.patchRel32(bothN, len(a.b))
-			a.xorRR(x64RAX, x64RAX)
-			doneDF2 := a.jmpRel32()
-			a.patchRel32(diffN, len(a.b))
-			a.movImm64(x64RAX, 1)
-			a.patchRel32(doneDF1, len(a.b))
-			a.patchRel32(doneDF2, len(a.b))
-			storeNode(i, x64RAX)
-		case OpBetween:
-			loadNode(x64RAX, int(n.A))
-			loadNode(x64RCX, int(n.B))
-			a.cmpRR(x64RAX, x64RCX)
-			a.setCC(x64CondGE, x64RDX)
-			loadNode(x64RCX, int(n.C))
-			a.cmpRR(x64RAX, x64RCX)
-			a.setCC(x64CondLE, x64RAX)
-			a.andRR(x64RAX, x64RDX)
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			getNull(x64RCX, int(n.B))
-			a.orRR(x64RAX, x64RCX)
-			getNull(x64RCX, int(n.C))
-			a.orRR(x64RAX, x64RCX)
-			setNullBit(i, x64RAX)
-		case OpNot:
-			loadNode(x64RAX, int(n.A))
-			a.movImm64(x64RCX, 1)
-			a.xorRR(x64RAX, x64RCX)
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			setNullBit(i, x64RAX)
-		case OpAnd:
-			// Short-circuit 3VL AND: false if either operand is non-null 0.
-			getNull(x64RAX, int(n.A))
-			a.testRR(x64RAX, x64RAX)
-			aNull := a.jccRel32(x64CondNE)
-			loadNode(x64RAX, int(n.A))
-			a.testRR(x64RAX, x64RAX)
-			aFalse := a.jccRel32(x64CondE)
-			// A is definitely true -> result equals B (value and nullness).
-			loadNode(x64RAX, int(n.B))
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.B))
-			setNullBit(i, x64RAX)
-			doneAnd1 := a.jmpRel32()
-			// A is NULL -> false if B is non-null 0, else NULL.
-			a.patchRel32(aNull, len(a.b))
-			getNull(x64RAX, int(n.B))
-			a.testRR(x64RAX, x64RAX)
-			bNullWhenANull := a.jccRel32(x64CondNE)
-			loadNode(x64RAX, int(n.B))
-			a.testRR(x64RAX, x64RAX)
-			bFalseWhenANull := a.jccRel32(x64CondE)
-			a.patchRel32(bNullWhenANull, len(a.b))
-			a.xorRR(x64RAX, x64RAX)
-			storeNode(i, x64RAX)
-			a.movImm64(x64RAX, 1)
-			setNullBit(i, x64RAX)
-			doneAnd2 := a.jmpRel32()
-			a.patchRel32(aFalse, len(a.b))
-			a.patchRel32(bFalseWhenANull, len(a.b))
-			a.xorRR(x64RAX, x64RAX)
-			storeNode(i, x64RAX)
-			a.patchRel32(doneAnd1, len(a.b))
-			a.patchRel32(doneAnd2, len(a.b))
-		case OpOr:
-			// Short-circuit 3VL OR: true if either operand is non-null non-zero.
-			getNull(x64RAX, int(n.A))
-			a.testRR(x64RAX, x64RAX)
-			aNull := a.jccRel32(x64CondNE)
-			loadNode(x64RAX, int(n.A))
-			a.testRR(x64RAX, x64RAX)
-			aTrue := a.jccRel32(x64CondNE)
-			// A is definitely false -> result equals B (value and nullness).
-			loadNode(x64RAX, int(n.B))
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.B))
-			setNullBit(i, x64RAX)
-			doneOr1 := a.jmpRel32()
-			// A is NULL -> true if B is non-null non-zero, else NULL.
-			a.patchRel32(aNull, len(a.b))
-			getNull(x64RAX, int(n.B))
-			a.testRR(x64RAX, x64RAX)
-			bNullWhenANull := a.jccRel32(x64CondNE)
-			loadNode(x64RAX, int(n.B))
-			a.testRR(x64RAX, x64RAX)
-			bTrueWhenANull := a.jccRel32(x64CondNE)
-			a.patchRel32(bNullWhenANull, len(a.b))
-			a.xorRR(x64RAX, x64RAX)
-			storeNode(i, x64RAX)
-			a.movImm64(x64RAX, 1)
-			setNullBit(i, x64RAX)
-			doneOr2 := a.jmpRel32()
-			a.patchRel32(aTrue, len(a.b))
-			a.patchRel32(bTrueWhenANull, len(a.b))
-			a.movImm64(x64RAX, 1)
-			storeNode(i, x64RAX)
-			a.patchRel32(doneOr1, len(a.b))
-			a.patchRel32(doneOr2, len(a.b))
-		case OpIsNull:
-			getNull(x64RAX, int(n.A))
-			storeNode(i, x64RAX)
-		case OpIsNotNull:
-			getNull(x64RAX, int(n.A))
-			a.movImm64(x64RCX, 1)
-			a.xorRR(x64RAX, x64RCX)
-			storeNode(i, x64RAX)
-		case OpSelect:
-			getNull(x64RAX, int(n.A))
-			a.testRR(x64RAX, x64RAX)
-			takeC1 := a.jccRel32(x64CondNE)
-			loadNode(x64RAX, int(n.A))
-			a.testRR(x64RAX, x64RAX)
-			takeC2 := a.jccRel32(x64CondE)
-			loadNode(x64RAX, int(n.B))
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.B))
-			setNullBit(i, x64RAX)
-			doneSel := a.jmpRel32()
-			a.patchRel32(takeC1, len(a.b))
-			a.patchRel32(takeC2, len(a.b))
-			loadNode(x64RAX, int(n.C))
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.C))
-			setNullBit(i, x64RAX)
-			a.patchRel32(doneSel, len(a.b))
-		case OpCoalesce:
-			getNull(x64RAX, int(n.A))
-			a.testRR(x64RAX, x64RAX)
-			takeB := a.jccRel32(x64CondNE)
-			loadNode(x64RAX, int(n.A))
-			storeNode(i, x64RAX)
-			doneCoal := a.jmpRel32()
-			a.patchRel32(takeB, len(a.b))
-			loadNode(x64RAX, int(n.B))
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.B))
-			setNullBit(i, x64RAX)
-			a.patchRel32(doneCoal, len(a.b))
-		case OpMin2, OpMax2:
-			loadNode(x64RAX, int(n.A))
-			loadNode(x64RCX, int(n.B))
-			a.cmpRR(x64RAX, x64RCX)
-			cond := x64CondG
-			if n.Op == OpMax2 {
-				cond = x64CondL
-			}
-			a.cmovCC(cond, x64RAX, x64RCX)
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			getNull(x64RCX, int(n.B))
-			a.orRR(x64RAX, x64RCX)
-			setNullBit(i, x64RAX)
-		case OpDivConst, OpModConst:
-			loadNode(x64RAX, int(n.A))
-			a.emitMagicDivMod(x64RAX, n.Imm, n.Op == OpModConst)
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			setNullBit(i, x64RAX)
-		case OpInBitset64:
-			loadNode(x64RAX, int(n.A))
-			a.movImm64(x64RCX, n.Imm)
-			a.subRR(x64RAX, x64RCX)
-			a.movImm64(x64RDX, 64)
-			a.cmpRR(x64RAX, x64RDX)
-			oob := a.jccRel32(x64CondAE)
-			a.movRR(x64RCX, x64RAX)
-			a.movImm64(x64RAX, int64(n.Mask))
-			a.shrCL(x64RAX)
-			a.movImm64(x64RDX, 1)
-			a.andRR(x64RAX, x64RDX)
-			doneIn := a.jmpRel32()
-			a.patchRel32(oob, len(a.b))
-			a.xorRR(x64RAX, x64RAX)
-			a.patchRel32(doneIn, len(a.b))
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			setNullBit(i, x64RAX)
-		case OpBitsetLookup, OpBitsetSlot:
-			ptrOff, bitsOff := uint32(offBitsetPtr), uint32(offBitsetBits)
-			if n.Op == OpBitsetSlot {
-				slot := int(n.Imm)
-				if slot < 0 || slot >= MaxBitsets {
-					return nil, ErrInvalidIR
-				}
-				ptrOff = uint32(offBitsetSlotsPtr + slot*8)
-				bitsOff = uint32(offBitsetSlotsBits + slot*8)
-			}
-			loadNode(x64RAX, int(n.A))
-			a.loadDisp32(x64RDX, x64RDI, bitsOff)
-			a.cmpRR(x64RAX, x64RDX)
-			oob := a.jccRel32(x64CondAE)
-			a.movRR(x64RCX, x64RAX)
-			a.shrImm(x64RAX, 6)
-			a.loadDisp32(x64R9, x64RDI, ptrOff)
-			a.loadIdx8(x64RAX, x64R9, x64RAX)
-			a.shrCL(x64RAX)
-			a.movImm64(x64RDX, 1)
-			a.andRR(x64RAX, x64RDX)
-			doneBL := a.jmpRel32()
-			a.patchRel32(oob, len(a.b))
-			a.xorRR(x64RAX, x64RAX)
-			a.patchRel32(doneBL, len(a.b))
-			storeNode(i, x64RAX)
-			getNull(x64RAX, int(n.A))
-			setNullBit(i, x64RAX)
-		default:
+	for i, n := range p.Nodes {
+		ok, err := a.emitIntScalarNode(i, n)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			return nil, ErrUnsupported
 		}
 	}
 
 	skipFiltN, skipFiltF, skipVal, skipGrpN := -1, -1, -1, -1
 	if p.FilterNode >= 0 {
-		getNull(x64RAX, p.FilterNode)
+		a.getNull(x64RAX, p.FilterNode)
 		a.testRR(x64RAX, x64RAX)
 		skipFiltN = a.jccRel32(x64CondNE)
-		loadNode(x64RAX, p.FilterNode)
+		a.loadNode(x64RAX, p.FilterNode)
 		a.testRR(x64RAX, x64RAX)
 		skipFiltF = a.jccRel32(x64CondE)
 	}
-	getNull(x64RAX, p.ValueNode)
+	a.getNull(x64RAX, p.ValueNode)
 	a.testRR(x64RAX, x64RAX)
 	skipVal = a.jccRel32(x64CondNE)
 
 	gc := uint32(p.GroupCol)
-	a.loadDisp32(x64R9, x64RDI, offColNulls+gc*8)
-	a.testRR(x64R9, x64R9)
-	noGN := a.jccRel32(x64CondE)
-	a.movRR(x64RCX, x64RSI)
-	a.shrImm(x64RCX, 6)
-	a.loadIdx8(x64RAX, x64R9, x64RCX)
-	a.movRR(x64RCX, x64RSI)
-	a.shrCL(x64RAX)
-	a.movImm64(x64RDX, 1)
-	a.andRR(x64RAX, x64RDX)
-	a.testRR(x64RAX, x64RAX)
-	skipGrpN = a.jccRel32(x64CondNE)
-	a.patchRel32(noGN, len(a.b))
+	skipGrpN = a.emitGroupNullCheck(gc)
 
 	// Both null checks passed: R10 (step) and R11 (slot) are free.
 	// Load key into RCX, compute SplitMix64(key) & (hashCap-1) into R11.
 	a.loadDisp32(x64R9, x64RDI, offCols+gc*8)
 	a.loadIdx8(x64RCX, x64R9, x64RSI)
 	a.movRR(x64RAX, x64RCX)
-	a.movRR(x64RDX, x64RAX)
-	a.shrImm(x64RDX, 30)
-	a.xorRR(x64RAX, x64RDX)
-	a.movImm64(x64RDX, splitMix64C1)
-	a.imulRR(x64RAX, x64RDX)
-	a.movRR(x64RDX, x64RAX)
-	a.shrImm(x64RDX, 27)
-	a.xorRR(x64RAX, x64RDX)
-	a.movImm64(x64RDX, splitMix64C2)
-	a.imulRR(x64RAX, x64RDX)
-	a.movRR(x64RDX, x64RAX)
-	a.shrImm(x64RDX, 31)
-	a.xorRR(x64RAX, x64RDX)
+	a.emitSplitMix64(x64RAX, x64RDX)
 	a.loadDisp32(x64RDX, x64RDI, offHashCap)
 	a.movImm64(x64R10, -1)
 	a.addRR(x64RDX, x64R10)
@@ -497,20 +98,18 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.patchRel32(emptyJmp, len(a.b))
 	a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
 	a.storeIdx8(x64R9, x64R11, x64RCX)
-	loadNode(x64RAX, p.ValueNode)
+	a.loadNode(x64RAX, p.ValueNode)
 	a.loadDisp32(x64R9, x64RDI, offHashSumsPtr)
 	a.storeIdx8(x64R9, x64R11, x64RAX)
 	a.movImm64(x64RAX, 1)
 	a.loadDisp32(x64R9, x64RDI, offHashCountsPtr)
 	a.storeIdx8(x64R9, x64R11, x64RAX)
-	a.loadDisp32(x64RAX, x64RDI, offOutCount)
-	a.addImm1(x64RAX)
-	a.storeDisp32(x64RDI, x64RAX, offOutCount)
+	a.emitIncOutCount()
 	jmpDone2 := a.jmpRel32()
 
 	// Match: HashSums[slot] += val; HashCounts[slot]++; OutCount++.
 	a.patchRel32(matchJmp, len(a.b))
-	loadNode(x64RAX, p.ValueNode)
+	a.loadNode(x64RAX, p.ValueNode)
 	a.loadDisp32(x64R9, x64RDI, offHashSumsPtr)
 	a.loadIdx8(x64RDX, x64R9, x64R11)
 	a.addRR(x64RDX, x64RAX)
@@ -519,9 +118,7 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.loadIdx8(x64RAX, x64R9, x64R11)
 	a.addImm1(x64RAX)
 	a.storeIdx8(x64R9, x64R11, x64RAX)
-	a.loadDisp32(x64RAX, x64RDI, offOutCount)
-	a.addImm1(x64RAX)
-	a.storeDisp32(x64RDI, x64RAX, offOutCount)
+	a.emitIncOutCount()
 
 	nextRow := len(a.b)
 	for _, j := range []int{skipFiltN, skipFiltF, skipVal, skipGrpN, jmpDone1, jmpDone2} {
