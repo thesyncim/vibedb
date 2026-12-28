@@ -52,8 +52,7 @@ func (p *plan) materializeGroupParts(
 				entry := &pt.entries[ei]
 				for ci, pc := range p.columns {
 					if pc.agg == aggNone && pc.slot >= 0 {
-						kv := &pt.keys[entry.keyStart+pc.slot]
-						r.Columns[ci].Cells[rowOut] = kv.cell(pt.arena, r)
+						r.Columns[ci].Cells[rowOut] = pt.keyCell(entry.keyStart+pc.slot, r)
 					} else {
 						cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
 						if err != nil {
@@ -88,9 +87,17 @@ func (p *plan) materializeGroupParts(
 			ea := &pa.entries[eaIdx]
 			eb := &pb.entries[ebIdx]
 			for _, o := range p.order {
-				ka := &pa.keys[ea.keyStart+o.slot]
-				kb := &pb.keys[eb.keyStart+o.slot]
-				if c := ka.compare(kb, pa.arena, pb.arena, o.dir); c != 0 {
+				idxA := ea.keyStart + o.slot
+				idxB := eb.keyStart + o.slot
+				ka := &pa.keys[idxA]
+				kb := &pb.keys[idxB]
+				var c int
+				if !ka.isNull && !kb.isNull && ka.typ == columnbatch.TypeBytes {
+					c = applyOrderDir(pa.keyStrs[idxA].Compare(pb.keyStrs[idxB], pa.arena, pb.arena), o.dir)
+				} else {
+					c = ka.compare(kb, pa.arena, pb.arena, o.dir)
+				}
+				if c != 0 {
 					return c
 				}
 			}
@@ -104,8 +111,7 @@ func (p *plan) materializeGroupParts(
 		entry := &pt.entries[int(uint32(ref))]
 		for ci, pc := range p.columns {
 			if pc.agg == aggNone && pc.slot >= 0 {
-				kv := &pt.keys[entry.keyStart+pc.slot]
-				r.Columns[ci].Cells[rowOut] = kv.cell(pt.arena, r)
+				r.Columns[ci].Cells[rowOut] = pt.keyCell(entry.keyStart+pc.slot, r)
 			} else {
 				cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
 				if err != nil {
@@ -180,7 +186,10 @@ func (p *plan) processColumnarGroupBatch(
 		if sel != nil {
 			row = int(sel[idx])
 		}
-		gIdx := groups.findOrInsert(h[idx], b, p.groupCols, sc.valToBatch, p.columns, row)
+		gIdx, ok := groups.findOrInsert(h[idx], b, p.groupCols, sc.valToBatch, p.columns, row)
+		if !ok {
+			return errColumnarNeedFallback
+		}
 		aggs := groups.aggs[groups.entries[gIdx].aggStart:]
 		if !applyColumnarAggOps(aggs, ops, b, row) {
 			return errColumnarNeedFallback
@@ -213,9 +222,17 @@ func (p *plan) materializeColumnarGroups(e *Exec, sc *fileColumnarScratch) (bool
 			ea := &sc.groups.entries[a]
 			eb := &sc.groups.entries[b]
 			for _, o := range p.order {
-				ka := &sc.groups.keys[ea.keyStart+o.slot]
-				kb := &sc.groups.keys[eb.keyStart+o.slot]
-				if c := ka.compare(kb, sc.groups.arena, sc.groups.arena, o.dir); c != 0 {
+				idxA := ea.keyStart + o.slot
+				idxB := eb.keyStart + o.slot
+				ka := &sc.groups.keys[idxA]
+				kb := &sc.groups.keys[idxB]
+				var c int
+				if !ka.isNull && !kb.isNull && ka.typ == columnbatch.TypeBytes {
+					c = applyOrderDir(sc.groups.keyStrs[idxA].CompareSameArena(sc.groups.keyStrs[idxB], sc.groups.arena), o.dir)
+				} else {
+					c = ka.compare(kb, sc.groups.arena, sc.groups.arena, o.dir)
+				}
+				if c != 0 {
 					return c
 				}
 			}
@@ -240,8 +257,7 @@ func (p *plan) materializeColumnarGroups(e *Exec, sc *fileColumnarScratch) (bool
 		entry := &sc.groups.entries[sc.groupOrder[rowOut]]
 		for ci, pc := range p.columns {
 			if pc.agg == aggNone && pc.slot >= 0 {
-				kv := &sc.groups.keys[entry.keyStart+pc.slot]
-				r.Columns[ci].Cells[rowOut] = kv.cell(sc.groups.arena, r)
+				r.Columns[ci].Cells[rowOut] = sc.groups.keyCell(entry.keyStart+pc.slot, r)
 			} else {
 				cell, err := sc.groups.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
 				if err != nil {
@@ -406,6 +422,21 @@ func (p *plan) runFileColumnarGroupedAgg(
 	}
 	finishStats()
 	return true, nil
+}
+
+func (g *columnarGroupTable) keyCell(idx int, r *Result) Cell {
+	kv := &g.keys[idx]
+	if !kv.isNull && kv.typ == columnbatch.TypeBytes {
+		gs := g.keyStrs[idx]
+		if gs.IsInline() {
+			buf := gs.inlineBytes()
+			copied := r.fileData.appendBytes(buf[:gs.length])
+			return Cell{kind: TypeString, text: byteview.String(copied)}
+		}
+		copied := r.fileData.appendBytes(gs.ArenaBytes(g.arena))
+		return Cell{kind: TypeString, text: byteview.String(copied)}
+	}
+	return kv.cell(g.arena, r)
 }
 
 func (kv *columnarGroupKeyVal) cell(arena []byte, r *Result) Cell {

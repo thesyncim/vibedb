@@ -16,6 +16,9 @@ func (e *colExpr) evalLines(rows int, x *colVec) *colVec {
 		e.verd[i] = miss
 	}
 	data, spans, anchor := x.lines.data, x.lines.spans, e.like.anchor
+	l := &e.like
+	exact := l.pattern == "" && len(l.parts) == 1 && len(anchor) > 0
+	prefix := l.pattern == "" && len(l.parts) == 2 && len(l.parts[1]) == 0 && len(anchor) > 0
 	for row, at := 0, int(spans[0].Start); ; row++ {
 		next := textIndex(data[at:], anchor)
 		if next < 0 {
@@ -23,8 +26,21 @@ func (e *colExpr) evalLines(rows int, x *colVec) *colVec {
 		}
 		for at += next; int(spans[row].End) <= at; row++ {
 		}
-		if e.like.contains || e.like.match(x.lines.text(row)) {
+		switch {
+		case l.contains:
 			e.verd[row] = hit
+		case prefix:
+			if at == int(spans[row].Start)+1 {
+				e.verd[row] = hit
+			}
+		case exact:
+			if at == int(spans[row].Start)+1 && at+len(anchor) == int(spans[row].End)-1 {
+				e.verd[row] = hit
+			}
+		default:
+			if likeMatchFast(l, x.lines.text(row)) {
+				e.verd[row] = hit
+			}
 		}
 		if at = int(spans[row].End); row == len(spans)-1 {
 			break
@@ -34,6 +50,44 @@ func (e *colExpr) evalLines(rows int, x *colVec) *colVec {
 		e.ints[r] = e.verd[code]
 	}
 	return e.finish(x, n)
+}
+
+// likeMatchFast matches a compiled LIKE pattern using 4-byte prefix/suffix
+// fast rejection before scanning middle segments.
+func likeMatchFast(l *colLike, s []byte) bool {
+	if l.pattern != "" {
+		return likeMatchBytes(l.pattern, s, false)
+	}
+	last := len(l.parts) - 1
+	if last == 0 {
+		return bytesEqual4(s, l.parts[0])
+	}
+	p0, pLast := l.parts[0], l.parts[last]
+	if last == 1 {
+		if len(pLast) == 0 {
+			return bytesHasPrefix4(s, p0)
+		}
+		if len(p0) == 0 {
+			return bytesHasSuffix4(s, pLast)
+		}
+		return len(s) >= len(p0)+len(pLast) && bytesHasPrefix4(s, p0) && bytesHasSuffix4(s[len(p0):], pLast)
+	}
+	if !bytesHasPrefix4(s, p0) {
+		return false
+	}
+	s = s[len(p0):]
+	if !bytesHasSuffix4(s, pLast) {
+		return false
+	}
+	s = s[:len(s)-len(pLast)]
+	for _, part := range l.parts[1:last] {
+		at := textIndex(s, part)
+		if at < 0 {
+			return false
+		}
+		s = s[at+len(part):]
+	}
+	return true
 }
 
 func (e *colExpr) foldOne(dictIdx int, s []byte, upper bool, grew *bool) colString {
