@@ -248,7 +248,7 @@ func (c *Committer) publishRetiring(
 		defer c.manualMu.Unlock()
 	}
 	tail := c.tail.Load()
-	if tail-c.head.Load() >= uint64(len(c.pending)) {
+	if tail-c.head.Load() >= c.pendingCap {
 		if c.options.ManualCheckpoint {
 			return superseded, ErrCheckpointRequired
 		}
@@ -297,7 +297,12 @@ func (c *Committer) publishRetiring(
 		}
 	} else {
 		batch.state.Store(batchPublished)
-		c.pending[tail&c.pendingMask] = batch
+		if c.options.ManualCheckpoint {
+			c.pending[tail&c.pendingMask] = batch
+		} else if !c.ingress.TryPush(batch) {
+			batch.state.Store(batchOwned)
+			return superseded, ErrQueueFull
+		}
 		if !batch.conditionalPublication {
 			c.published.Store(generation)
 		}
@@ -310,10 +315,7 @@ func (c *Committer) publishRetiring(
 		generation <= c.checkpointThrough.Load()
 	prewritePressure := c.prewritePressure()
 	if (authorized || prewritePressure) && c.workerWait.Load() != 0 {
-		select {
-		case c.wake <- struct{}{}:
-		default:
-		}
+		c.wakeWorker()
 	}
 	return superseded, nil
 }
@@ -335,10 +337,7 @@ func (c *Committer) requestCurrentCheckpoint() uint64 {
 		c.checkpointThrough.Store(generation)
 	}
 	c.manualMu.Unlock()
-	select {
-	case c.wake <- struct{}{}:
-	default:
-	}
+	c.wakeWorker()
 	return generation
 }
 

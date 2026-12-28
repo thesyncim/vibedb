@@ -210,18 +210,22 @@ func (queue *outboundQueue) clear() {
 	queue.head = 0
 }
 
-// signalAsync is the sole worker-side entry point. The intrusive MPSC list
-// retains at most one entry per Runtime and does not allocate on completion.
-// It never reads scheduler-owned group state, including retirement/close state.
+// signalAsync is the sole worker-side entry point. Each Runtime coalesces onto
+// at most one entry in the lock-free coremesh MPSC queue (falling back to the
+// intrusive overflow list only if retired group entries temporarily saturate
+// the bounded ring) without allocating on completion. It never reads
+// scheduler-owned group state, including retirement/close state.
 func (host *Host) signalAsync(group *groupState) {
 	if !group.asyncQueued.CompareAndSwap(false, true) {
 		return
 	}
-	for {
-		head := host.asyncReady.Load()
-		group.asyncNext = head
-		if host.asyncReady.CompareAndSwap(head, group) {
-			break
+	if !host.asyncQueue.TryPush(group) {
+		for {
+			head := host.asyncOverflow.Load()
+			group.asyncNext = head
+			if host.asyncOverflow.CompareAndSwap(head, group) {
+				break
+			}
 		}
 	}
 	select {
@@ -239,24 +243,31 @@ func (host *Host) AsyncNotify() <-chan struct{} {
 	return host.asyncNotify
 }
 
-// WakePipelined makes only signalled groups runnable. Detaching one finite list
-// bounds each owner turn even while append workers keep completing more work.
+// WakePipelined makes only signalled groups runnable. Draining one finite ring
+// window bounds each owner turn even while append workers keep completing work.
 func (host *Host) WakePipelined() {
 	if host == nil || host.closed {
 		return
 	}
-	for group := host.asyncReady.Swap(nil); group != nil; {
-		next := group.asyncNext
-		group.asyncNext = nil
-		// Read next before releasing producer ownership. A completion before
-		// this release is covered by the wake below; one after it queues a new
-		// edge, so a racing append completion cannot be lost.
+	wakeGroup := func(group *groupState) {
+		// Release producer ownership only after reading the entry from the
+		// queue. A completion before this release is covered by the wake
+		// below; one after it queues a new edge, so a racing completion cannot
+		// be lost.
 		group.asyncQueued.Store(false)
 		if group.runtime != nil && group.failure == nil && !group.retiring {
 			host.recordActivity(group)
 			host.wake(group)
 		}
-		group = next
+	}
+	host.asyncQueue.Drain(0, wakeGroup)
+	if host.asyncOverflow.Load() != nil {
+		for group := host.asyncOverflow.Swap(nil); group != nil; {
+			next := group.asyncNext
+			group.asyncNext = nil
+			wakeGroup(group)
+			group = next
+		}
 	}
 }
 

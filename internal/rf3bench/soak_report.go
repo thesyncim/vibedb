@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/cpuwait"
 )
 
 const SoakReportSchemaVersion = 2
@@ -160,7 +162,10 @@ func (tracker *workloadTracker) captureResourceSample(started time.Time, cluster
 	if forceGC {
 		runtime.GC()
 		// Allow brief scheduler yield for closing goroutines to exit cleanly.
-		runtime.Gosched()
+		var b cpuwait.Backoff
+		for range 7 {
+			b.Spin()
+		}
 		runtime.GC()
 	}
 	var ms runtime.MemStats

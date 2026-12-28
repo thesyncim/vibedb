@@ -7,6 +7,7 @@ import (
 
 	pb "go.etcd.io/raft/v3/raftpb"
 
+	"github.com/thesyncim/vibedb/internal/coremesh"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -52,6 +53,25 @@ type executionLane struct {
 	_                 [112]byte
 }
 
+const defaultLaneMeshCap = 16
+
+type laneMeshMessageKind uint8
+
+const (
+	laneMeshMessageNone laneMeshMessageKind = iota
+	laneMeshMessageWake
+	laneMeshMessageTick
+	laneMeshMessageCampaign
+	laneMeshMessageRaft
+)
+
+type laneMeshMessage struct {
+	kind   laneMeshMessageKind
+	key    raftmember.GroupKey
+	msg    *pb.Message
+	marker raftmember.QuiescenceMarker
+}
+
 // ExecutionLanes routes each group to one immutable single-owner Host lane.
 // Different lanes may execute concurrently; operations for one group remain
 // serialized by its lane and retain Host's exact Raft/Ready ordering. Limits
@@ -63,6 +83,7 @@ type ExecutionLanes struct {
 	closeMu sync.Mutex
 	state   atomic.Uint32
 	lanes   []executionLane
+	mesh    *coremesh.Mesh[laneMeshMessage]
 }
 
 // Count returns the immutable number of execution lanes.
@@ -140,6 +161,12 @@ func newExecutionLanes(count int, build func() (*Host, error)) (*ExecutionLanes,
 		set.lanes[index].syncSnapshotLocked()
 		set.lanes[index].syncReadAuthorityTableLocked()
 	}
+	set.mesh = coremesh.NewMesh[laneMeshMessage](count, defaultLaneMeshCap, func(toCore int) {
+		select {
+		case set.lanes[toCore].host.asyncNotify <- struct{}{}:
+		default:
+		}
+	})
 	return set, nil
 }
 
@@ -726,6 +753,29 @@ func (set *ExecutionLanes) DurablePromotion(
 	return result, found, err
 }
 
+func (set *ExecutionLanes) drainMeshLocked(index int) {
+	if set.mesh == nil || set.mesh.Pending(index) == 0 {
+		return
+	}
+	lane := &set.lanes[index]
+	set.mesh.Drain(index, func(_ int, item laneMeshMessage) {
+		var err error
+		switch item.kind {
+		case laneMeshMessageWake:
+			err = lane.host.WakeGroup(item.key)
+		case laneMeshMessageTick:
+			err = lane.host.RequestTick(item.key)
+		case laneMeshMessageCampaign:
+			err = lane.host.RequestCampaign(item.key)
+		case laneMeshMessageRaft:
+			err = lane.host.AdoptMarkedMessage(item.key, item.msg, item.marker)
+		}
+		if err != nil {
+			lane.counters.rejected.Add(1)
+		}
+	})
+}
+
 // RunOne executes one bounded Host turn on lane. Callers may dedicate one
 // goroutine per lane or invoke distinct lane indices concurrently.
 func (set *ExecutionLanes) RunOne(index int) (Progress, bool, error) {
@@ -740,6 +790,7 @@ func (set *ExecutionLanes) RunOne(index int) (Progress, bool, error) {
 		lane.counters.rejected.Add(1)
 		return Progress{}, false, ErrHostClosed
 	}
+	set.drainMeshLocked(index)
 	progress, done, err := lane.host.runOneForLane(lane)
 	if done {
 		lane.syncGroupEpochsLocked(progress.Group)
@@ -837,6 +888,9 @@ func (set *ExecutionLanes) Close() error {
 	}
 	var joined error
 	for index := range set.lanes {
+		if set.mesh != nil {
+			set.mesh.Drain(index, nil)
+		}
 		lane := &set.lanes[index]
 		lane.invalidateAllReadAuthorityLocked()
 		if lane.host != nil {

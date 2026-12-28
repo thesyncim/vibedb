@@ -13,6 +13,7 @@ package multiraft
 import (
 	"errors"
 	"fmt"
+	"github.com/thesyncim/vibedb/internal/coremesh"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftauthority"
 	"github.com/thesyncim/vibedb/internal/raftmember"
@@ -447,20 +448,21 @@ type Host struct {
 	quiesceEntries   atomic.Uint64
 	activeGroupCount atomic.Int32
 
-	queueItems  int
-	queueBytes  int64
-	outbox      outboundQueue
-	beats       [4]*raftmodel.HeartbeatSlot
-	outboxBytes int64
-	ready       raftmember.ReadyWorkspace
-	readyGroup  *groupState
-	readySend   func(raftmember.OutboundMessage) error
-	settle      raftmember.ResultSettlementSink
-	serving     ServingSinks
-	asyncNotify chan struct{}
-	asyncReady  atomic.Pointer[groupState]
-	snapshotRev uint64
-	closed      bool
+	queueItems    int
+	queueBytes    int64
+	outbox        outboundQueue
+	beats         [4]*raftmodel.HeartbeatSlot
+	outboxBytes   int64
+	ready         raftmember.ReadyWorkspace
+	readyGroup    *groupState
+	readySend     func(raftmember.OutboundMessage) error
+	settle        raftmember.ResultSettlementSink
+	serving       ServingSinks
+	asyncNotify   chan struct{}
+	asyncQueue    *coremesh.MPSC[*groupState]
+	asyncOverflow atomic.Pointer[groupState]
+	snapshotRev   uint64
+	closed        bool
 	// entryClock, when bound, stamps every entry a hosted Runtime appends as
 	// leader. It is the process time base shared with closed timestamps.
 	entryClock *hlc.Clock
@@ -551,6 +553,7 @@ func newHost(
 		incarnation:     limits.BootIncarnation,
 		settle:          settle, serving: serving,
 		asyncNotify: make(chan struct{}, 1),
+		asyncQueue:  coremesh.NewMPSC[*groupState](max(limits.MaxGroups, 2)),
 	}
 	if serving.Settle != nil {
 		host.settle = host.settleOwnedBatch
