@@ -251,18 +251,78 @@ type recencyTermRef struct {
 	id  uint32
 }
 
+const (
+	recencyPostChunkShift = 11
+	recencyPostChunkSize  = 1 << recencyPostChunkShift
+	recencyPostChunkMask  = recencyPostChunkSize - 1
+)
+
+type recencyPostNode struct {
+	doc  uint32
+	prev uint32
+}
+
 type recencyTermDict struct {
-	ids   bytemap.Table[uint32]
-	lists [][]uint32
+	ids      bytemap.Table[uint32]
+	heads    []uint32 // tail index + 1 into chunks (0 = empty)
+	counts   []uint32 // posting count per term
+	chunks   [][]recencyPostNode
+	chunkIdx int
+	slot     int
+	refs     []recencyTermRef
+	unsorted bool
+}
+
+func (d *recencyTermDict) reset() {
+	d.ids.Reset()
+	d.heads = d.heads[:0]
+	d.counts = d.counts[:0]
+	d.chunkIdx = 0
+	d.slot = 0
+	d.refs = d.refs[:0]
+	d.unsorted = false
+}
+
+func (d *recencyTermDict) appendNode(docID, prev uint32) uint32 {
+	if d.chunkIdx >= len(d.chunks) {
+		d.chunks = append(d.chunks, make([]recencyPostNode, recencyPostChunkSize))
+	}
+	c := d.chunks[d.chunkIdx]
+	c[d.slot] = recencyPostNode{doc: docID, prev: prev}
+	id := uint32(d.chunkIdx<<recencyPostChunkShift+d.slot) + 1
+	d.slot++
+	if d.slot == recencyPostChunkSize {
+		d.slot = 0
+		d.chunkIdx++
+	}
+	return id
+}
+
+func (d *recencyTermDict) nodeAt(id uint32) recencyPostNode {
+	idx := id - 1
+	return d.chunks[idx>>recencyPostChunkShift][idx&recencyPostChunkMask]
 }
 
 func (d *recencyTermDict) add(term []byte, docID uint32) {
-	id, inserted := d.ids.GetOrPut(term, uint32(len(d.lists)))
+	id, inserted := d.ids.GetOrPut(term, uint32(len(d.heads)))
 	if inserted {
-		d.lists = append(d.lists, []uint32{docID})
+		nid := d.appendNode(docID, 0)
+		d.heads = append(d.heads, nid)
+		d.counts = append(d.counts, 1)
 		return
 	}
-	d.lists[id] = append(d.lists[id], docID)
+	head := d.heads[id]
+	if head != 0 {
+		last := d.nodeAt(head).doc
+		if last == docID {
+			return
+		}
+		if docID < last {
+			d.unsorted = true
+		}
+	}
+	d.heads[id] = d.appendNode(docID, head)
+	d.counts[id]++
 }
 
 // buildIndex seals raw (term, docID) entries into a pointer-free
@@ -273,19 +333,23 @@ func (dict *recencyTermDict) buildIndex(rankOf []uint32) recencyTermIndex {
 	if dict == nil || dict.ids.Len() == 0 {
 		return recencyTermIndex{}
 	}
-	refs := make([]recencyTermRef, 0, dict.ids.Len())
+	if cap(dict.refs) < dict.ids.Len() {
+		dict.refs = make([]recencyTermRef, 0, dict.ids.Len())
+	}
+	refs := dict.refs[:0]
 	totalTermBytes := 0
 	totalPostings := 0
 	dict.ids.Iterate(func(key []byte, id uint32) bool {
-		list := dict.lists[id]
-		if len(list) == 0 {
+		cnt := int(dict.counts[id])
+		if cnt == 0 {
 			return true
 		}
 		refs = append(refs, recencyTermRef{key: key, id: id})
 		totalTermBytes += len(key)
-		totalPostings += len(list)
+		totalPostings += cnt
 		return true
 	})
+	dict.refs = refs
 	if len(refs) == 0 {
 		return recencyTermIndex{}
 	}
@@ -296,23 +360,35 @@ func (dict *recencyTermDict) buildIndex(rankOf []uint32) recencyTermIndex {
 	termOffs := make([]uint32, len(refs)+1)
 	termData := make([]byte, 0, totalTermBytes)
 	postOffs := make([]uint32, len(refs)+1)
-	postings := make([]uint32, 0, totalPostings)
+	postings := make([]uint32, totalPostings)
+	writePos := 0
 
 	for i, ref := range refs {
 		termOffs[i] = uint32(len(termData))
 		termData = append(termData, ref.key...)
-		list := dict.lists[ref.id]
-		// Always sort & dedup by docID first, then optionally re-order by rankOf.
-		slices.Sort(list)
-		u := 0
-		for j, id := range list {
-			if j == 0 || id != list[j-1] {
-				list[u] = id
-				u++
-			}
+		postOffs[i] = uint32(writePos)
+		cnt := int(dict.counts[ref.id])
+		start := writePos
+		end := start + cnt
+		head := dict.heads[ref.id]
+		for pos := end - 1; head != 0; pos-- {
+			node := dict.nodeAt(head)
+			postings[pos] = node.doc
+			head = node.prev
 		}
-		list = list[:u]
-		if rankOf != nil {
+		list := postings[start:end]
+		if dict.unsorted && len(list) > 1 {
+			slices.Sort(list)
+			u := 0
+			for j, id := range list {
+				if j == 0 || id != list[j-1] {
+					list[u] = id
+					u++
+				}
+			}
+			list = list[:u]
+		}
+		if rankOf != nil && len(list) > 1 {
 			slices.SortFunc(list, func(a, b uint32) int {
 				ra, rb := rankOf[a], rankOf[b]
 				if ra != rb {
@@ -321,16 +397,15 @@ func (dict *recencyTermDict) buildIndex(rankOf []uint32) recencyTermIndex {
 				return cmp.Compare(a, b)
 			})
 		}
-		postOffs[i] = uint32(len(postings))
-		postings = append(postings, list...)
+		writePos = start + len(list)
 	}
 	termOffs[len(refs)] = uint32(len(termData))
-	postOffs[len(refs)] = uint32(len(postings))
+	postOffs[len(refs)] = uint32(writePos)
 	return recencyTermIndex{
 		termOffs: termOffs,
 		termData: termData,
 		postOffs: postOffs,
-		postings: postings,
+		postings: postings[:writePos],
 	}
 }
 
@@ -386,7 +461,7 @@ func BuildDisjunctiveORTopKIndex(
 		residuals = make([]uint64, nEnt)
 	}
 	entityIDToRank := make(map[uint32]uint32, nEnt)
-	var titleDict recencyTermDict
+	var termDict recencyTermDict
 	var tsv pgfts.TSVector
 
 	for rank, orig := range order {
@@ -409,13 +484,15 @@ func BuildDisjunctiveORTopKIndex(
 			for i := range tsv.Entries {
 				ent := tsv.Entries[i]
 				term := tsv.Arena[ent.ArenaOff : ent.ArenaOff+ent.ArenaLen]
-				titleDict.add(term, uint32(rank))
+				termDict.add(term, uint32(rank))
 			}
 		}
 	}
+	// Seal Branch A now and reuse termDict's hash table and posting chunks for Branch B.
+	titleIdx := termDict.buildIndex(nil)
+	termDict.reset()
 
 	accountToProf := make(map[uint32]uint32, nProf)
-	var profileDict recencyTermDict
 	for pi, p := range profiles {
 		if _, dup := accountToProf[p.AccountID]; dup {
 			return nil, ErrDisjunctiveInvalidInput
@@ -426,7 +503,7 @@ func BuildDisjunctiveORTopKIndex(
 			for i := range tsv.Entries {
 				ent := tsv.Entries[i]
 				term := tsv.Arena[ent.ArenaOff : ent.ArenaOff+ent.ArenaLen]
-				profileDict.add(term, uint32(pi))
+				termDict.add(term, uint32(pi))
 			}
 		}
 	}
@@ -448,7 +525,7 @@ func BuildDisjunctiveORTopKIndex(
 	}
 	profileMemberOffs[nProf] = totalEdges
 	profileMembers := make([]uint32, totalEdges)
-	writePos := make([]uint32, nProf)
+	writePos := counts
 	copy(writePos, profileMemberOffs[:nProf])
 	for _, m := range memberships {
 		pi, okP := accountToProf[m.AccountID]
@@ -459,14 +536,15 @@ func BuildDisjunctiveORTopKIndex(
 			writePos[pi] = pos + 1
 		}
 	}
-	// Sort and deduplicate each profile's entity ranks ascending (newest first),
-	// and record its minimum reachable entityRank for exact posting-list early exit.
-	compact := make([]uint32, 0, totalEdges)
-	newOffs := make([]uint32, nProf+1)
+	// Sort and deduplicate each profile's entity ranks ascending (newest first)
+	// in place, and record its minimum reachable entityRank for exact early exit.
+	writeCursor := 0
 	profileMinRank := make([]uint32, nProf)
 	for pi := range nProf {
-		newOffs[pi] = uint32(len(compact))
-		s := profileMembers[profileMemberOffs[pi]:profileMemberOffs[pi+1]]
+		oldStart := int(profileMemberOffs[pi])
+		oldEnd := int(profileMemberOffs[pi+1])
+		profileMemberOffs[pi] = uint32(writeCursor)
+		s := profileMembers[oldStart:oldEnd]
 		if len(s) == 0 {
 			profileMinRank[pi] = math.MaxUint32
 			continue
@@ -477,13 +555,15 @@ func BuildDisjunctiveORTopKIndex(
 		prev := uint32(0)
 		for j, r := range s {
 			if j == 0 || r != prev {
-				compact = append(compact, r)
+				profileMembers[writeCursor] = r
+				writeCursor++
 				prev = r
 			}
 		}
-		profileMinRank[pi] = compact[newOffs[pi]]
+		profileMinRank[pi] = profileMembers[profileMemberOffs[pi]]
 	}
-	newOffs[nProf] = uint32(len(compact))
+	profileMemberOffs[nProf] = uint32(writeCursor)
+	profileMembers = profileMembers[:writeCursor]
 
 	return &DisjunctiveORTopKIndex{
 		cfg:               cfg,
@@ -495,10 +575,10 @@ func BuildDisjunctiveORTopKIndex(
 		residuals:         residuals,
 		numProfiles:       nProf,
 		profileMinRank:    profileMinRank,
-		profileMemberOffs: newOffs,
-		profileMembers:    compact,
-		titleIdx:          titleDict.buildIndex(nil),
-		profileIdx:        profileDict.buildIndex(profileMinRank),
+		profileMemberOffs: profileMemberOffs,
+		profileMembers:    profileMembers,
+		titleIdx:          titleIdx,
+		profileIdx:        termDict.buildIndex(profileMinRank),
 	}, nil
 }
 

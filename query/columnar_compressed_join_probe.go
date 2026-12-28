@@ -88,8 +88,12 @@ func (j *compressedJoin) probe(worker int, rows int, stripe []byte, sel []uint32
 			continue
 		}
 		w.matched = append(w.matched, pairs...)
-		for range pairs {
-			w.matchedDim = append(w.matchedDim, uint32(i))
+		start := len(w.matchedDim)
+		w.matchedDim = resize(w.matchedDim, start+len(pairs))
+		tail := w.matchedDim[start:]
+		dimIdx := uint32(i)
+		for k := range tail {
+			tail[k] = dimIdx
 		}
 	}
 	if len(w.matched) == 0 {
@@ -256,20 +260,21 @@ type joinInputRow struct {
 	factRow, buildRow int
 }
 
-func (r *joinInputRow) column(side uint8, col int) (*columnbatch.Column, int) {
+func (r *joinInputRow) columnSlot(side uint8, slot int) (*columnbatch.Column, int) {
 	if side == 1 {
 		dim := r.join.coord
 		b := dim.dimDecoded[r.block.decodedOff+r.buildRow/columnbatch.MaxBatchRows]
-		return &b.Cols[joinColPos(dim.dimCols, col)], r.buildRow % columnbatch.MaxBatchRows
+		return &b.Cols[slot], r.buildRow % columnbatch.MaxBatchRows
 	}
-	return &r.fact.batch.Cols[joinColPos(r.fact.cols, col)], r.factRow
+	return &r.fact.batch.Cols[slot], r.factRow
 }
 
 func (r *joinInputRow) emit(w *joinExecScratch) bool {
 	spec := r.join.spec
+	outSlots := r.join.outSlots
 	if !r.join.aggregate {
-		for _, out := range spec.Outputs {
-			col, local := r.column(out.Side, out.Col)
+		for i, out := range spec.Outputs {
+			col, local := r.columnSlot(out.Side, outSlots[i])
 			kv, ok := cloneJoinKeyVal(col, local, &w.arena)
 			if !ok {
 				return false
@@ -281,13 +286,13 @@ func (r *joinInputRow) emit(w *joinExecScratch) bool {
 
 	aggs := w.single
 	if spec.Grouped {
-		col, local := r.column(spec.GroupSide, spec.GroupCol)
+		col, local := r.columnSlot(spec.GroupSide, r.join.groupSlot)
 		kv, ok := cloneJoinKeyVal(col, local, &w.arena)
 		if !ok {
 			return false
 		}
 		h := hashJoinKeyVal(kv, w.arena)
-		idx, _ := joinFindOrInsertGroup(&w.groups, &w.groupAggs, &w.groupTab, w.arena, kv, h, spec.Outputs)
+		idx, _ := joinFindOrInsertGroup(&w.groups, &w.groupAggs, &w.groupTab, w.arena, nil, w.arena, kv, h, spec.Outputs)
 		aggs = w.groupAggs[w.groups[idx].aggStart:]
 	}
 	for i, out := range spec.Outputs {
@@ -296,7 +301,7 @@ func (r *joinInputRow) emit(w *joinExecScratch) bool {
 		case JoinOutputCountStar:
 			aggs[i].count++
 		default:
-			col, local := r.column(out.Side, out.Col)
+			col, local := r.columnSlot(out.Side, outSlots[i])
 			if !aggs[i].accumulateJoinRow(out.Kind, col, local) {
 				return false
 			}

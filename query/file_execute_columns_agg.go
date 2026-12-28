@@ -544,23 +544,22 @@ func (g *fastIntGroupTable) consumeHyper(keys, vals []int64) bool {
 		}
 		posSat := g.hyperPosSat
 		negSat := g.hyperNegSat
+		var sat uint64
 		for _, v := range vals {
 			mask := uint64(v >> 63) // 0 for v >= 0, ^0 for v < 0
 			uv := uint64(v)
 			posSat += uv &^ mask
 			negSat += (0 - uv) & mask // for MinInt64: 1<<63, setting sign bit
-			if int64(posSat|negSat) < 0 {
-				posSat = math.MaxUint64
-				negSat = math.MaxUint64
-				g.hyperOverflowRisk = true
-				break
-			}
+			sat |= posSat | negSat
+		}
+		if int64(sat) < 0 {
+			g.hyperPosSat = math.MaxUint64
+			g.hyperNegSat = math.MaxUint64
+			g.hyperOverflowRisk = true
+			return false
 		}
 		g.hyperPosSat = posSat
 		g.hyperNegSat = negSat
-		if g.hyperOverflowRisk {
-			return false
-		}
 		g.hyperZeroLen = 0
 		g.hyperVals = append(g.hyperVals, vals...)
 	}

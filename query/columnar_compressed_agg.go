@@ -17,6 +17,55 @@ func (p *plan) columnarResidual(hasUnhandled bool, residual []CompressedPredicat
 	return nil
 }
 
+// decodeSelectedWideChunksWithScratch decodes only <= 4096-row chunks containing
+// at least one row in sel (or all chunks when !hasSel) using opScratch so
+// steady-state chunk decodes allocate 0 B/op.
+func decodeSelectedWideChunksWithScratch(
+	dst *columnbatch.Batch,
+	stripe []byte,
+	totalRows int,
+	projCols []int,
+	sel []uint32,
+	hasSel bool,
+	sel16Buf []uint16,
+	opScratch *columnbatch.CompressedOpScratch,
+	fn func(b *columnbatch.Batch, sel16 []uint16) error,
+) ([]uint16, error) {
+	if !hasSel {
+		for start := 0; start < totalRows; start += columnbatch.MaxBatchRows {
+			chunkRows := min(columnbatch.MaxBatchRows, totalRows-start)
+			if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, start, chunkRows, projCols, opScratch); err != nil {
+				return sel16Buf, err
+			}
+			if err := fn(dst, nil); err != nil {
+				return sel16Buf, err
+			}
+		}
+		return sel16Buf, nil
+	}
+	si := 0
+	for si < len(sel) {
+		chunkStart := (int(sel[si]) / columnbatch.MaxBatchRows) * columnbatch.MaxBatchRows
+		chunkEnd := min(chunkStart+columnbatch.MaxBatchRows, totalRows)
+		chunkRows := chunkEnd - chunkStart
+		if err := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, chunkStart, chunkRows, projCols, opScratch); err != nil {
+			return sel16Buf, err
+		}
+		sel16Buf = sel16Buf[:0]
+		for si < len(sel) && int(sel[si]) < chunkEnd {
+			sel16Buf = append(sel16Buf, uint16(int(sel[si])-chunkStart))
+			si++
+		}
+		if len(sel16Buf) == 0 {
+			continue
+		}
+		if err := fn(dst, sel16Buf); err != nil {
+			return sel16Buf, err
+		}
+	}
+	return sel16Buf, nil
+}
+
 func (p *plan) runMultiColumnarSingleRowAgg(
 	e *Exec,
 	snaps []*durable.Snapshot,
@@ -88,8 +137,17 @@ func (p *plan) runMultiColumnarSingleRowAgg(
 			}
 			dst := ww.cSc.ensureDecodeBatch()
 			where := p.columnarResidual(hasUnhandled, residual)
+			if hasSel && len(sel) <= sparseDecodeThreshold && where == nil {
+				if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, sel, projCols, &ww.cSc.opScratch); derr != nil {
+					return derr
+				}
+				if ok, aerr := e.Workspace.acceptColumnarBatch(dst.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+					return aerr
+				}
+				return p.accumulateColumnarSingleRowBatch(sc, dst, ww.aggs, nil, &ww.pred, nil)
+			}
 			var err error
-			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, blockRows, projCols, sel, hasSel, ww.sel16Buf,
+			ww.sel16Buf, err = decodeSelectedWideChunksWithScratch(dst, stripe, blockRows, projCols, sel, hasSel, ww.sel16Buf, &ww.cSc.opScratch,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
 					if ok, aerr := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 						return aerr
@@ -161,8 +219,17 @@ func (p *plan) runMultiColumnarGroupedAgg(
 			}
 			dst := ww.cSc.ensureDecodeBatch()
 			where := p.columnarResidual(hasUnhandled, residual)
+			if hasSel && len(sel) <= sparseDecodeThreshold && where == nil {
+				if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, sel, projCols, &ww.cSc.opScratch); derr != nil {
+					return derr
+				}
+				if ok, aerr := e.Workspace.acceptColumnarBatch(dst.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
+					return aerr
+				}
+				return p.processColumnarGroupBatch(sc, dst, &ww.groups, nil, &ww.pred, nil, &ww.hashes, &ww.aggOps)
+			}
 			var err error
-			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), projCols, sel, hasSel, ww.sel16Buf,
+			ww.sel16Buf, err = decodeSelectedWideChunksWithScratch(dst, stripe, v.Rows(), projCols, sel, hasSel, ww.sel16Buf, &ww.cSc.opScratch,
 				func(b *columnbatch.Batch, sel16 []uint16) error {
 					if ok, aerr := e.Workspace.acceptColumnarBatch(b.Rows, &ww.rowsScanned, &ww.batches, &ww.peakRows); !ok {
 						return aerr
@@ -305,7 +372,7 @@ func (p *plan) runMultiColumnarTopN(
 				return processBatch(dst, nil)
 			}
 			var err error
-			ww.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, blockRows, projCols, sel, hasSel, ww.sel16Buf, processBatch)
+			ww.sel16Buf, err = decodeSelectedWideChunksWithScratch(dst, stripe, blockRows, projCols, sel, hasSel, ww.sel16Buf, &ww.cSc.opScratch, processBatch)
 			return err
 		})
 	if errors.Is(scanErr, errColumnarNeedFallback) {
@@ -421,8 +488,25 @@ func (p *plan) runMultiColumnarProjection(
 				}
 				return processBatch(dst, nil)
 			}
+			if !hasSel && limit >= 0 {
+				totalRows := v.Rows()
+				for start := 0; start < totalRows; start += columnbatch.MaxBatchRows {
+					rem := limit - r.RowCount
+					if rem <= 0 {
+						return errStopColumnarScan
+					}
+					chunkRows := min(columnbatch.MaxBatchRows, totalRows-start, rem)
+					if derr := columnbatch.DecodeWideStripeChunkWithScratchInto(dst, stripe, start, chunkRows, projCols, &cScs[0].opScratch); derr != nil {
+						return derr
+					}
+					if perr := processBatch(dst, nil); perr != nil {
+						return perr
+					}
+				}
+				return nil
+			}
 			var err error
-			sc.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), projCols, sel, hasSel, sc.sel16Buf, processBatch)
+			sc.sel16Buf, err = decodeSelectedWideChunksWithScratch(dst, stripe, v.Rows(), projCols, sel, hasSel, sc.sel16Buf, &cScs[0].opScratch, processBatch)
 			return err
 		})
 	if errors.Is(scanErr, errColumnarNeedFallback) {
@@ -474,30 +558,36 @@ func (p *plan) runMultiColumnarFallback(
 			if len(cols) == 0 {
 				cols = nil
 			}
+			appendBatch := func(b *columnbatch.Batch, sel16 []uint16) error {
+				batches++
+				if b.Rows > peakRows {
+					peakRows = b.Rows
+				}
+				if sel16 == nil {
+					for row := 0; row < b.Rows; row++ {
+						sc.rowJSON = appendColumnarRowJSON(sc.rowJSON[:0], b, row)
+						if _, aerr := sc.fallbackSeg.Append(sc.rowJSON); aerr != nil {
+							return aerr
+						}
+					}
+				} else {
+					for _, r := range sel16 {
+						sc.rowJSON = appendColumnarRowJSON(sc.rowJSON[:0], b, int(r))
+						if _, aerr := sc.fallbackSeg.Append(sc.rowJSON); aerr != nil {
+							return aerr
+						}
+					}
+				}
+				return nil
+			}
+			if hasSel && len(sel) <= sparseDecodeThreshold {
+				if derr := columnbatch.DecodeSelectedRowsInto(dst, stripe, sel, cols, &cScs[0].opScratch); derr != nil {
+					return derr
+				}
+				return appendBatch(dst, nil)
+			}
 			var err error
-			sc.sel16Buf, err = decodeSelectedWideChunks(dst, stripe, v.Rows(), cols, sel, hasSel, sc.sel16Buf,
-				func(b *columnbatch.Batch, sel16 []uint16) error {
-					batches++
-					if b.Rows > peakRows {
-						peakRows = b.Rows
-					}
-					if sel16 == nil {
-						for row := 0; row < b.Rows; row++ {
-							sc.rowJSON = appendColumnarRowJSON(sc.rowJSON[:0], b, row)
-							if _, aerr := sc.fallbackSeg.Append(sc.rowJSON); aerr != nil {
-								return aerr
-							}
-						}
-					} else {
-						for _, r := range sel16 {
-							sc.rowJSON = appendColumnarRowJSON(sc.rowJSON[:0], b, int(r))
-							if _, aerr := sc.fallbackSeg.Append(sc.rowJSON); aerr != nil {
-								return aerr
-							}
-						}
-					}
-					return nil
-				})
+			sc.sel16Buf, err = decodeSelectedWideChunksWithScratch(dst, stripe, v.Rows(), cols, sel, hasSel, sc.sel16Buf, &cScs[0].opScratch, appendBatch)
 			return err
 		})
 	if scanErr != nil {

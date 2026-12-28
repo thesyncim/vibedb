@@ -80,13 +80,15 @@ type antiJoinTenantSlot struct {
 // AntiJoinScratch owns reusable flat, pointer-free slabs so steady-state
 // EvalAntiJoinInto calls allocate 0 B/op, 0 allocs/op.
 type AntiJoinScratch struct {
-	epoch      uint32
-	bits       []uint64
-	bloom      storeio.SplitBlockBloom64
-	keySlots   []antiJoinKeySlot
-	slots      []antiJoinSlot
-	nullTid    []antiJoinTenantSlot
-	nullTidCap uint64
+	epoch          uint32
+	bits           []uint64
+	bloom          storeio.SplitBlockBloom64
+	keySlots       []antiJoinKeySlot
+	slots          []antiJoinSlot
+	nullTid        []antiJoinTenantSlot
+	nullTidCap     uint64
+	nonEmptyTid    []antiJoinTenantSlot
+	nonEmptyTidCap uint64
 }
 
 func (r *AntiJoinRelation) validate() error {
@@ -128,6 +130,7 @@ func (sc *AntiJoinScratch) nextEpoch() uint32 {
 		clear(sc.keySlots)
 		clear(sc.slots)
 		clear(sc.nullTid)
+		clear(sc.nonEmptyTid)
 	}
 	return sc.epoch
 }
@@ -189,6 +192,47 @@ func (sc *AntiJoinScratch) ensureNullTid(need int) uint64 {
 	}
 	sc.nullTidCap = uint64(len(sc.nullTid) - 1)
 	return sc.nullTidCap
+}
+
+func (sc *AntiJoinScratch) ensureNonEmptyTid(need int) uint64 {
+	size := antiJoinNextPow2(need * 2)
+	if len(sc.nonEmptyTid) < size {
+		sc.nonEmptyTid = make([]antiJoinTenantSlot, size)
+	}
+	sc.nonEmptyTidCap = uint64(len(sc.nonEmptyTid) - 1)
+	return sc.nonEmptyTidCap
+}
+
+func (sc *AntiJoinScratch) insertNonEmptyTid(epoch uint32, tid int64) {
+	mask := sc.nonEmptyTidCap
+	idx := antiJoinHash64(uint64(tid)) & mask
+	for {
+		s := &sc.nonEmptyTid[idx]
+		if s.epoch != epoch {
+			s.epoch = epoch
+			s.tid = tid
+			return
+		}
+		if s.tid == tid {
+			return
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (sc *AntiJoinScratch) hasNonEmptyTid(epoch uint32, tid int64) bool {
+	mask := sc.nonEmptyTidCap
+	idx := antiJoinHash64(uint64(tid)) & mask
+	for {
+		s := &sc.nonEmptyTid[idx]
+		if s.epoch != epoch {
+			return false
+		}
+		if s.tid == tid {
+			return true
+		}
+		idx = (idx + 1) & mask
+	}
 }
 
 func (sc *AntiJoinScratch) ensureBits(words int) []uint64 {
@@ -316,21 +360,22 @@ func EvalAntiJoinInto(
 		rhsAllValid := len(rhs.Valid) == 0
 		lhsAllValid := len(lhs.Valid) == 0
 
-		// Strict SQL 3VL NOT IN: any NULL in non-empty RHS forces 0 surviving rows.
-		if op == AntiJoinNotIn && !rhsAllValid {
-			for i := range rhsN {
-				if !rhs.Valid[i] {
+		// Single pass over RHS: enforce strict SQL 3VL NOT IN NULL short-circuit
+		// and compute [minK, maxK] for L1 bitmap eligibility, stopping early once
+		// span exceeds antiJoinDenseSpanMax when NULL checks are not required.
+		var minK, maxK int64
+		hasAny := false
+		checkDense := true
+		needNullScan := op == AntiJoinNotIn && !rhsAllValid
+		for i := range rhsN {
+			if !rhsAllValid && !rhs.Valid[i] {
+				if needNullScan {
 					stats.ShortCircuit = true
 					return dst, stats, nil
 				}
+				continue
 			}
-		}
-
-		// Check if RHS non-null keys fit inside a compact L1-resident bitmap.
-		var minK, maxK int64
-		hasAny := false
-		for i := range rhsN {
-			if !rhsAllValid && !rhs.Valid[i] {
+			if !checkDense {
 				continue
 			}
 			k := rhs.Keys[i]
@@ -339,8 +384,20 @@ func EvalAntiJoinInto(
 				hasAny = true
 			} else if k < minK {
 				minK = k
+				if uint64(maxK)-uint64(minK) >= antiJoinDenseSpanMax {
+					checkDense = false
+					if !needNullScan {
+						break
+					}
+				}
 			} else if k > maxK {
 				maxK = k
+				if uint64(maxK)-uint64(minK) >= antiJoinDenseSpanMax {
+					checkDense = false
+					if !needNullScan {
+						break
+					}
+				}
 			}
 		}
 		if !hasAny {
@@ -354,11 +411,12 @@ func EvalAntiJoinInto(
 		}
 
 		spanU := uint64(maxK) - uint64(minK)
-		if spanU < antiJoinDenseSpanMax {
+		if checkDense && spanU < antiJoinDenseSpanMax {
 			stats.UsedBitmap = true
 			span := spanU + 1
 			words := int((span + 63) >> 6)
 			bm := sc.ensureBits(words)
+			bmLen := uint64(len(bm))
 			minU := uint64(minK)
 			for i := range rhsN {
 				if !rhsAllValid && !rhs.Valid[i] {
@@ -376,41 +434,53 @@ func EvalAntiJoinInto(
 				keys := lhs.Keys
 				i := 0
 				for ; i+antiJoinBatchSize <= lhsN; i += antiJoinBatchSize {
+					chunk := keys[i : i+antiJoinBatchSize]
+					_ = chunk[antiJoinBatchSize-1]
 					for j := range antiJoinBatchSize {
-						r := i + j
-						off := uint64(keys[r]) - minU
-						out[w] = uint32(r)
-						if off >= span || (bm[off>>6]>>(off&63))&1 == 0 {
-							w++
+						off := uint64(chunk[j]) - minU
+						wIdx := off >> 6
+						var bit uint64
+						if wIdx < bmLen {
+							bit = (bm[wIdx] >> (off & 63)) & 1
+						}
+						out[w] = uint32(i + j)
+						w += int(bit ^ 1)
+					}
+				}
+				for ; i < lhsN; i++ {
+					off := uint64(keys[i]) - minU
+					wIdx := off >> 6
+					var bit uint64
+					if wIdx < bmLen {
+						bit = (bm[wIdx] >> (off & 63)) & 1
+					}
+					out[w] = uint32(i)
+					w += int(bit ^ 1)
+				}
+				dst = out[:w]
+			} else if lhsAllValid {
+				keys := lhs.Keys
+				i := 0
+				for ; i+antiJoinBatchSize <= lhsN; i += antiJoinBatchSize {
+					chunk := keys[i : i+antiJoinBatchSize]
+					_ = chunk[antiJoinBatchSize-1]
+					for j := range antiJoinBatchSize {
+						off := uint64(chunk[j]) - minU
+						wIdx := off >> 6
+						if wIdx >= bmLen || (bm[wIdx]>>(off&63))&1 == 0 {
+							dst = append(dst, uint32(i+j))
 						}
 					}
 				}
 				for ; i < lhsN; i++ {
 					off := uint64(keys[i]) - minU
-					out[w] = uint32(i)
-					if off >= span || (bm[off>>6]>>(off&63))&1 == 0 {
-						w++
-					}
-				}
-				dst = out[:w]
-			} else if lhsAllValid {
-				i := 0
-				for ; i+antiJoinBatchSize <= lhsN; i += antiJoinBatchSize {
-					for j := range antiJoinBatchSize {
-						r := i + j
-						off := uint64(lhs.Keys[r]) - minU
-						if off >= span || (bm[off>>6]>>(off&63))&1 == 0 {
-							dst = append(dst, uint32(r))
-						}
-					}
-				}
-				for ; i < lhsN; i++ {
-					off := uint64(lhs.Keys[i]) - minU
-					if off >= span || (bm[off>>6]>>(off&63))&1 == 0 {
+					wIdx := off >> 6
+					if wIdx >= bmLen || (bm[wIdx]>>(off&63))&1 == 0 {
 						dst = append(dst, uint32(i))
 					}
 				}
 			} else {
+				keys := lhs.Keys
 				for i := range lhsN {
 					if !lhs.Valid[i] {
 						if !excludeNullProbe {
@@ -418,8 +488,9 @@ func EvalAntiJoinInto(
 						}
 						continue
 					}
-					off := uint64(lhs.Keys[i]) - minU
-					if off >= span || (bm[off>>6]>>(off&63))&1 == 0 {
+					off := uint64(keys[i]) - minU
+					wIdx := off >> 6
+					if wIdx >= bmLen || (bm[wIdx]>>(off&63))&1 == 0 {
 						dst = append(dst, uint32(i))
 					}
 				}
@@ -470,10 +541,11 @@ func EvalAntiJoinInto(
 				}
 				hitMask := bloom.MayContainHashesMask(hBuf[:n])
 				if hitMask == 0 {
-					for j := range n {
-						out[w] = uint32(base + j)
-						w++
+					outChunk := out[w : w+n]
+					for j := range outChunk {
+						outChunk[j] = uint32(base + j)
 					}
+					w += n
 					continue
 				}
 				for j, k := range chunk {
@@ -484,23 +556,35 @@ func EvalAntiJoinInto(
 				}
 			}
 			dst = out[:w]
-		} else if lhsAllValid {
+		} else if lhsAllValid && useBloom {
+			keys := lhs.Keys
 			bloom := &sc.bloom
-			i := 0
-			for ; i+antiJoinBatchSize <= lhsN; i += antiJoinBatchSize {
-				for j := range antiJoinBatchSize {
-					r := i + j
-					k := lhs.Keys[r]
-					h := antiJoinHash64(uint64(k))
-					if (useBloom && !bloom.MayContainHash(h)) || !sc.containsUnscopedKeyHash(mask, epoch, h, k) {
-						dst = append(dst, uint32(r))
+			var hBuf [64]uint64
+			for base := 0; base < lhsN; base += 64 {
+				n := min(64, lhsN-base)
+				chunk := keys[base : base+n]
+				for j, k := range chunk {
+					hBuf[j] = antiJoinHash64(uint64(k))
+				}
+				hitMask := bloom.MayContainHashesMask(hBuf[:n])
+				if hitMask == 0 {
+					for j := range chunk {
+						dst = append(dst, uint32(base+j))
+					}
+					continue
+				}
+				for j, k := range chunk {
+					if (hitMask>>uint(j))&1 == 0 || !sc.containsUnscopedKeyHash(mask, epoch, hBuf[j], k) {
+						dst = append(dst, uint32(base+j))
 					}
 				}
 			}
-			for ; i < lhsN; i++ {
-				k := lhs.Keys[i]
+		} else if lhsAllValid {
+			keys := lhs.Keys
+			for i := range lhsN {
+				k := keys[i]
 				h := antiJoinHash64(uint64(k))
-				if (useBloom && !bloom.MayContainHash(h)) || !sc.containsUnscopedKeyHash(mask, epoch, h, k) {
+				if !sc.containsUnscopedKeyHash(mask, epoch, h, k) {
 					dst = append(dst, uint32(i))
 				}
 			}
@@ -535,9 +619,13 @@ func EvalAntiJoinInto(
 	mask := sc.ensureSlots(rhsN)
 	hasAnyNullTid := false
 	hasAnyTenantKey := false
+	trackNonEmptyTid := op == AntiJoinNotIn && !lhsAllValid
 	if op == AntiJoinNotIn {
 		// Track which tenant_ids have at least one NULL key, so per-tenant SQL 3VL NOT IN is exact.
 		sc.ensureNullTid(rhsN)
+		if trackNonEmptyTid {
+			sc.ensureNonEmptyTid(rhsN)
+		}
 	}
 	for i := range rhsN {
 		if !rhsAllTidValid && !rhs.TenantValid[i] {
@@ -552,6 +640,9 @@ func EvalAntiJoinInto(
 			continue
 		}
 		sc.insertKey(mask, epoch, tid, rhs.Keys[i])
+		if trackNonEmptyTid {
+			sc.insertNonEmptyTid(epoch, tid)
+		}
 		hasAnyTenantKey = true
 	}
 
@@ -562,10 +653,6 @@ func EvalAntiJoinInto(
 		//   - Non-null l.tenant_id with no NULL r.key and no non-null r.key (empty partition) -> survives!
 		//   - Non-null l.tenant_id with >=1 non-null r.key and no NULL r.key:
 		//       NULL l.key -> UNKNOWN (excluded); non-null l.key -> survives iff absent.
-		// Note: we track non-empty partitions using a tiny sentinel key check only when !lhsAllValid.
-		// To avoid allocating or doubling memory, store tenant existence in a separate epoch pass
-		// via sc.slots with special probe only if needed; here we keep exact partition tracking via
-		// a single reusable helper slice on sc when needed.
 		for i := range lhsN {
 			if !lhsAllTidValid && !lhs.TenantValid[i] {
 				dst = append(dst, uint32(i))
@@ -577,7 +664,7 @@ func EvalAntiJoinInto(
 			}
 			if !lhsAllValid && !lhs.Valid[i] {
 				// Survives only if tenant has zero RHS rows (since partition has no NULLs).
-				if !hasAnyTenantKey || !sc.tenantHasNonNullKey(mask, epoch, tid) {
+				if !hasAnyTenantKey || !sc.hasNonEmptyTid(epoch, tid) {
 					dst = append(dst, uint32(i))
 				}
 				continue
@@ -601,16 +688,4 @@ func EvalAntiJoinInto(
 	}
 	stats.OutputRows = uint64(len(dst))
 	return dst, stats, nil
-}
-
-// tenantHasNonNullKey reports whether any inserted non-null RHS key belongs to tid.
-// Only invoked on the rare correlated NOT IN + NULL probe key path.
-func (sc *AntiJoinScratch) tenantHasNonNullKey(mask uint64, epoch uint32, tid int64) bool {
-	for i := uint64(0); i <= mask; i++ {
-		s := &sc.slots[i]
-		if s.epoch == epoch && s.tid == tid {
-			return true
-		}
-	}
-	return false
 }

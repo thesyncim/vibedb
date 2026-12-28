@@ -2,8 +2,6 @@ package query
 
 import (
 	"slices"
-
-	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
 
 func (sc *joinExecScratch) prepareRows(n, width int) {
@@ -33,7 +31,58 @@ func (j *compressedJoin) merge(e *Exec) error {
 }
 
 func (j *compressedJoin) mergeProjection(result *Result) {
-	n := len(j.spec.Outputs)
+	spec := j.spec
+	n := len(spec.Outputs)
+	if len(spec.Order) == 0 {
+		totalRows := 0
+		for _, worker := range j.workers {
+			totalRows += len(worker.join.projVals) / n
+		}
+		startRow := max(spec.Offset, 0)
+		if startRow > totalRows {
+			startRow = totalRows
+		}
+		endRow := totalRows
+		if spec.HasLimit && spec.Limit >= 0 && startRow+spec.Limit < endRow {
+			endRow = startRow + spec.Limit
+		}
+		outRows := endRow - startRow
+		result.Columns = resize(result.Columns, n)
+		for ci := range spec.Outputs {
+			col := &result.Columns[ci]
+			col.Header = spec.Outputs[ci].Header
+			col.Cells = resizeFileProjection(col.Cells, outRows)
+		}
+		rowIdx := 0
+		outIdx := 0
+		for _, worker := range j.workers {
+			if outIdx >= outRows {
+				break
+			}
+			w := &worker.join
+			wRows := len(w.projVals) / n
+			if rowIdx+wRows <= startRow {
+				rowIdx += wRows
+				continue
+			}
+			localStart := 0
+			if rowIdx < startRow {
+				localStart = startRow - rowIdx
+			}
+			take := min(wRows-localStart, outRows-outIdx)
+			for k := 0; k < take; k++ {
+				base := (localStart + k) * n
+				for ci := 0; ci < n; ci++ {
+					result.Columns[ci].Cells[outIdx+k] = w.projVals[base+ci].cell(w.arena, result)
+				}
+			}
+			outIdx += take
+			rowIdx += wRows
+		}
+		result.RowCount = outRows
+		j.directPublished = true
+		return
+	}
 	rows := 0
 	for _, worker := range j.workers {
 		rows += len(worker.join.projVals) / n
@@ -78,14 +127,7 @@ func (j *compressedJoin) mergeGroups() bool {
 		w := &worker.join
 		for i := range w.groups {
 			group := &w.groups[i]
-			kv := group.key
-			if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-				off := len(sc.mergedArena)
-				sc.mergedArena = append(sc.mergedArena, w.arena[kv.strOff:kv.strOff+kv.strLen]...)
-				kv.strOff = off
-			}
-			h := hashJoinKeyVal(kv, sc.mergedArena)
-			idx, inserted := joinFindOrInsertGroup(&sc.mergedGroups, &sc.mergedAggs, &sc.mergedTab, sc.mergedArena, kv, h, outputs)
+			idx, inserted := joinFindOrInsertGroup(&sc.mergedGroups, &sc.mergedAggs, &sc.mergedTab, sc.mergedArena, &sc.mergedArena, w.arena, group.key, group.hash, outputs)
 			dst := sc.mergedAggs[sc.mergedGroups[idx].aggStart:]
 			src := w.groupAggs[group.aggStart : group.aggStart+len(outputs)]
 			if inserted {
