@@ -99,20 +99,17 @@ func newOrdinalRemapOwned(fromGen, toGen uint64, sorted []RemapEntry, oldEnd uin
 	}
 	n := len(sorted)
 	byNew := make([]uint32, n)
-	seenNew := make([]uint64, (n+63)>>6)
+	const unsetIndex = ^uint32(0)
+	for i := range byNew {
+		byNew[i] = unsetIndex
+	}
 	for i, e := range sorted {
 		if i > 0 && sorted[i-1].Old == e.Old {
 			return nil, fmt.Errorf("%w: old ordinal %d appears twice", ErrCorruptRemap, e.Old)
 		}
-		if uint64(e.New) >= uint64(n) {
+		if uint64(e.New) >= uint64(n) || byNew[e.New] != unsetIndex {
 			return nil, fmt.Errorf("%w: new ordinal %d is out of range or repeated", ErrCorruptRemap, e.New)
 		}
-		wIdx := e.New >> 6
-		bit := uint64(1) << (e.New & 63)
-		if seenNew[wIdx]&bit != 0 {
-			return nil, fmt.Errorf("%w: new ordinal %d is out of range or repeated", ErrCorruptRemap, e.New)
-		}
-		seenNew[wIdx] |= bit
 		byNew[e.New] = uint32(i)
 	}
 	for newOrd := 1; newOrd < n; newOrd++ {

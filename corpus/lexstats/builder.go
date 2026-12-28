@@ -109,8 +109,7 @@ func NewBuilder(cfg BuilderConfig) (*Builder, error) {
 		return nil, err
 	}
 	return &Builder{
-		cfg:     cfg,
-		seenIDs: make(map[uint32]struct{}),
+		cfg: cfg,
 	}, nil
 }
 
@@ -178,6 +177,9 @@ func (b *Builder) AddTermID(termID uint32, df uint64) error {
 	if err := b.checkAddCapacity(0); err != nil {
 		return err
 	}
+	if b.seenIDs == nil {
+		b.seenIDs = make(map[uint32]struct{})
+	}
 	b.mode = termModeNumericOnly
 	b.seenIDs[termID] = struct{}{}
 	b.entries = append(b.entries, builderEntry{termID: termID, df: df})
@@ -212,6 +214,9 @@ func (b *Builder) AddTermWithID(termID uint32, term string, df uint64) error {
 		return err
 	}
 	b.mode = termModeExplicitIDAndString
+	if b.seenIDs == nil {
+		b.seenIDs = make(map[uint32]struct{})
+	}
 	b.seenIDs[termID] = struct{}{}
 	b.seenTerms.AddString(term)
 	b.entries = append(b.entries, builderEntry{termID: termID, term: term, df: df})

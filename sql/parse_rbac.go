@@ -1,9 +1,6 @@
 package sql
 
-import (
-	"strconv"
-	"strings"
-)
+import "strconv"
 
 // parseRoleName parses a role identifier (unquoted or quoted).
 // When allowPublic is true, unquoted PUBLIC is canonicalized to PublicRole.
@@ -22,7 +19,7 @@ func (p *Parser) parseRoleName(what string, allowPublic bool) (string, int, erro
 			return "", pos, err
 		}
 	case tokQuotedIdent:
-		if !allowPublic && strings.EqualFold(p.tok.text, PublicRole) {
+		if !allowPublic && equalFoldASCII(p.tok.text, PublicRole) {
 			return "", pos, p.errHere("role name cannot be PUBLIC")
 		}
 	default:
@@ -546,7 +543,7 @@ func (p *Parser) parseSetRoleAfterKeyword(setPos int) error {
 			return p.errHere("role name may not be empty")
 		}
 		name := p.internToken(p.tok)
-		if strings.EqualFold(name, PublicRole) {
+		if equalFoldASCII(name, PublicRole) {
 			return p.errHere("cannot SET ROLE to PUBLIC")
 		}
 		p.setRole.Role = name

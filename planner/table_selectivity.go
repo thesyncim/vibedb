@@ -300,6 +300,8 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 	// collect equality constraints for TableStatistics.Groups.
 	var eqConstraintsBuf [MaxStatisticsGroupColumns]EqualityConstraint
 	eqConstraints := eqConstraintsBuf[:0]
+	var singleValsBuf [MaxStatisticsGroupColumns][1]string
+	singleValsUsed := 0
 	var factorsBuf [8]Estimate
 	factors := factorsBuf[:0]
 
@@ -324,7 +326,13 @@ func EstimateTableSelectivity(stats TableStatistic, filters []CatalogFilter) Est
 					st.excludedByNeq(v) || !st.matchesAllLikes(v) {
 					return ExactEstimate(0)
 				}
-				qVals = []string{v}
+				if singleValsUsed < len(singleValsBuf) {
+					singleValsBuf[singleValsUsed][0] = v
+					qVals = singleValsBuf[singleValsUsed][:]
+					singleValsUsed++
+				} else {
+					qVals = []string{v}
+				}
 			} else {
 				// Filter finite equality/IN domain against same-column range, NEQ, and LIKE.
 				filtered := st.eqVals[:0]

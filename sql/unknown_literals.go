@@ -170,24 +170,37 @@ func CoerceUnknown(t SQLType, text string, now time.Time) (Operand, error) {
 	return str(text)
 }
 
-func containsFoldASCIILower(s, lowerSub string) bool {
-	n := len(lowerSub)
-	if n == 0 {
-		return true
+func containsRelativeTimeWord(s string) bool {
+	n := len(s)
+	if n < 3 {
+		return false
 	}
-	for i := 0; i+n <= len(s); i++ {
-		j := 0
-		for ; j < n; j++ {
-			c := s[i+j]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
+	for i := 0; i <= n-3; i++ {
+		c := s[i] | 0x20
+		switch c {
+		case 'n':
+			if s[i+1]|0x20 == 'o' && s[i+2]|0x20 == 'w' {
+				return true
 			}
-			if c != lowerSub[j] {
-				break
+		case 't':
+			if i+5 <= n && s[i+1]|0x20 == 'o' {
+				c2 := s[i+2] | 0x20
+				if c2 == 'd' && s[i+3]|0x20 == 'a' && s[i+4]|0x20 == 'y' {
+					return true
+				}
+				if c2 == 'm' && i+8 <= n &&
+					s[i+3]|0x20 == 'o' && s[i+4]|0x20 == 'r' &&
+					s[i+5]|0x20 == 'r' && s[i+6]|0x20 == 'o' && s[i+7]|0x20 == 'w' {
+					return true
+				}
 			}
-		}
-		if j == n {
-			return true
+		case 'y':
+			if i+9 <= n &&
+				s[i+1]|0x20 == 'e' && s[i+2]|0x20 == 's' && s[i+3]|0x20 == 't' &&
+				s[i+4]|0x20 == 'e' && s[i+5]|0x20 == 'r' && s[i+6]|0x20 == 'd' &&
+				s[i+7]|0x20 == 'a' && s[i+8]|0x20 == 'y' {
+				return true
+			}
 		}
 	}
 	return false
@@ -198,10 +211,7 @@ func namesRelativeTime(t SQLType, text string) bool {
 	if !t.IsDateTime() {
 		return false
 	}
-	return containsFoldASCIILower(text, "now") ||
-		containsFoldASCIILower(text, "today") ||
-		containsFoldASCIILower(text, "tomorrow") ||
-		containsFoldASCIILower(text, "yesterday")
+	return containsRelativeTimeWord(text)
 }
 
 // nonFinite is NaN or an infinity. Columns store numbers as JSON, so none is

@@ -34,17 +34,29 @@ func (r *deltaReconcileResult) liveDF(term []byte, baseDF uint64) (uint64, error
 	if idx, ok := r.termTable.Get(term); ok {
 		st = r.termStats[idx]
 	}
+	return r.checkLiveDF(st, baseDF, string(term))
+}
+
+func (r *deltaReconcileResult) liveDFString(term string, baseDF uint64) (uint64, error) {
+	var st reconcileTermStat
+	if idx, ok := r.termTable.GetString(term); ok {
+		st = r.termStats[idx]
+	}
+	return r.checkLiveDF(st, baseDF, term)
+}
+
+func (r *deltaReconcileResult) checkLiveDF(st reconcileTermStat, baseDF uint64, term string) (uint64, error) {
 	if st.shadowedBaseDF > baseDF {
 		return 0, fmt.Errorf("%w: %w: shadowed df %d for term %q exceeds base df %d",
-			ErrInvalidStats, ErrCorruptStats, st.shadowedBaseDF, string(term), baseDF)
+			ErrInvalidStats, ErrCorruptStats, st.shadowedBaseDF, term, baseDF)
 	}
 	df, carry := bits.Add64(baseDF-st.shadowedBaseDF, uint64(st.deltaLiveDF), 0)
 	if carry != 0 {
-		return 0, fmt.Errorf("%w: live df for term %q overflows uint64", ErrTooLarge, string(term))
+		return 0, fmt.Errorf("%w: live df for term %q overflows uint64", ErrTooLarge, term)
 	}
 	if df > r.liveDocCount {
 		return 0, fmt.Errorf("%w: %w: live df %d for term %q exceeds live_doc_count %d",
-			ErrInvalidStats, ErrCorruptStats, df, string(term), r.liveDocCount)
+			ErrInvalidStats, ErrCorruptStats, df, term, r.liveDocCount)
 	}
 	return df, nil
 }
@@ -55,6 +67,17 @@ func internReconcileTerm(tbl *bytemap.Table[uint32], stats *[]reconcileTermStat,
 	if inserted {
 		*stats = append(*stats, reconcileTermStat{})
 	}
+	return &(*stats)[idx]
+}
+
+// The returned entry is borrowed until the next insertion into stats.
+func internReconcileTermString(tbl *bytemap.Table[uint32], stats *[]reconcileTermStat, term string) *reconcileTermStat {
+	if idx, ok := tbl.GetString(term); ok {
+		return &(*stats)[idx]
+	}
+	idx := uint32(len(*stats))
+	*stats = append(*stats, reconcileTermStat{})
+	tbl.PutString(term, idx)
 	return &(*stats)[idx]
 }
 
@@ -326,7 +349,7 @@ func computeDeltaReconciliation(
 						return false
 					}
 					if docTermSeen.AddString(term) {
-						internReconcileTerm(&termTable, &termStats, []byte(term)).shadowedBaseDF++
+						internReconcileTermString(&termTable, &termStats, term).shadowedBaseDF++
 					}
 					return true
 				})

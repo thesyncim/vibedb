@@ -183,17 +183,38 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 	}
 
 	// Build exact disjoint union of live base terms and delta-touched terms.
+	// Pack delta-only terms into one contiguous string arena so each term does
+	// not trigger its own heap allocation.
 	sortedTerms := make([]string, 0, len(baseEntries)+len(rec.touchedTerms))
 	for i := range base.Terms {
 		if base.Terms[i].DF > 0 {
 			sortedTerms = append(sortedTerms, base.Terms[i].Term)
 		}
 	}
+	freshBytes := 0
 	for _, tb := range rec.touchedTerms {
 		if idx, ok := baseTerms.Get(tb); ok && baseEntries[idx].df > 0 {
 			continue
 		}
-		sortedTerms = append(sortedTerms, string(tb))
+		freshBytes += len(tb)
+	}
+	if freshBytes > 0 {
+		arena := make([]byte, 0, freshBytes)
+		for _, tb := range rec.touchedTerms {
+			if idx, ok := baseTerms.Get(tb); ok && baseEntries[idx].df > 0 {
+				continue
+			}
+			arena = append(arena, tb...)
+		}
+		arenaStr := string(arena)
+		off := 0
+		for _, tb := range rec.touchedTerms {
+			if idx, ok := baseTerms.Get(tb); ok && baseEntries[idx].df > 0 {
+				continue
+			}
+			sortedTerms = append(sortedTerms, arenaStr[off:off+len(tb)])
+			off += len(tb)
+		}
 	}
 	slices.Sort(sortedTerms)
 	b.Reserve(len(sortedTerms))
@@ -209,7 +230,7 @@ func Reconcile(base BaseCorpusStats, stack *delta.DeltaStack) (*Builder, error) 
 		if existed {
 			bDF = baseEntries[baseIdx].df
 		}
-		liveDF, err := rec.liveDF([]byte(t), bDF)
+		liveDF, err := rec.liveDFString(t, bDF)
 		if err != nil {
 			return nil, err
 		}

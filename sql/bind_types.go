@@ -141,6 +141,9 @@ type typeBinder struct {
 	typeUsed      int
 	typeExtra     []SQLType
 	ptr           []byte
+	lastKey       string
+	lastPtr       string
+	ptrBuf        [64]byte
 }
 
 // starColumn is a column read through a query whose select list has a star.
@@ -423,9 +426,32 @@ func (b *typeBinder) columnType(table string, segments []Segment) SQLType {
 	if b.resolver != nil {
 		return b.resolver.ResolveColumnType(table, segments)
 	}
+	if len(segments) == 1 && !segments[0].IsIndex {
+		key := segments[0].Key
+		if key == b.lastKey && b.lastPtr != "" {
+			return b.column(table, b.lastPtr)
+		}
+		if len(key)+1 <= len(b.ptrBuf) && !segmentNeedsJSONPointerEscape(key) {
+			b.ptrBuf[0] = '/'
+			copy(b.ptrBuf[1:], key)
+			ptr := string(b.ptrBuf[:1+len(key)])
+			b.lastKey = key
+			b.lastPtr = ptr
+			return b.column(table, ptr)
+		}
+	}
 	tmp := PathExpr{Segments: segments}
 	b.ptr = tmp.AppendPointer(b.ptr[:0])
 	return b.column(table, string(b.ptr))
+}
+
+func segmentNeedsJSONPointerEscape(s string) bool {
+	for i := range len(s) {
+		if s[i] == '~' || s[i] == '/' {
+			return true
+		}
+	}
+	return false
 }
 
 // OutputColumnType is the static type of the output column called name in q,

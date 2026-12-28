@@ -203,23 +203,36 @@ func ExtractWithOptionsInto(dst []uint32, text string, opts ExtractOptions) []ui
 	}
 
 	i := 0
+	var pack uint32 // 0 when r0 or r1 >= 0x100 (or !inWord)
 	for i < n {
 		b := text[i]
 		if b < 0x80 {
 			i++
 			nb := asciiTab[b]
 			if nb != 0 {
-				r := rune(nb)
 				if !inWord {
-					dst = append(dst, PackTrigram(' ', ' ', r))
-					r0, r1 = ' ', r
+					pack = uint32(' ')<<16 | uint32(' ')<<8 | uint32(nb)
+					dst = append(dst, pack)
+					r0, r1 = ' ', rune(nb)
 					inWord = true
+				} else if pack != 0 {
+					pack = ((pack << 8) | uint32(nb)) & 0x00FFFFFF
+					dst = append(dst, pack)
+					r0, r1 = r1, rune(nb)
 				} else {
-					dst = append(dst, PackTrigram(r0, r1, r))
-					r0, r1 = r1, r
+					dst = append(dst, PackTrigram(r0, r1, rune(nb)))
+					r0, r1 = r1, rune(nb)
+					if r0 < 0x100 {
+						pack = uint32(r0)<<16 | uint32(r1)<<8 | uint32(nb)
+					}
 				}
 			} else if inWord {
-				dst = append(dst, PackTrigram(r0, r1, ' '))
+				if pack != 0 {
+					pack = ((pack << 8) | uint32(' ')) & 0x00FFFFFF
+					dst = append(dst, pack)
+				} else {
+					dst = append(dst, PackTrigram(r0, r1, ' '))
+				}
 				inWord = false
 			}
 			continue
@@ -230,20 +243,44 @@ func ExtractWithOptionsInto(dst []uint32, text string, opts ExtractOptions) []ui
 		nr := normalizeWordRune(r, opts)
 		if nr != 0 {
 			if !inWord {
-				dst = append(dst, PackTrigram(' ', ' ', nr))
+				if nr < 0x100 {
+					pack = uint32(' ')<<16 | uint32(' ')<<8 | uint32(nr)
+					dst = append(dst, pack)
+				} else {
+					pack = 0
+					dst = append(dst, PackTrigram(' ', ' ', nr))
+				}
 				r0, r1 = ' ', nr
 				inWord = true
 			} else {
-				dst = append(dst, PackTrigram(r0, r1, nr))
+				if (uint32(r0) | uint32(r1) | uint32(nr)) < 0x100 {
+					pack = uint32(r0)<<16 | uint32(r1)<<8 | uint32(nr)
+					dst = append(dst, pack)
+				} else {
+					pack = 0
+					dst = append(dst, PackTrigram(r0, r1, nr))
+				}
 				r0, r1 = r1, nr
 			}
 		} else if inWord {
-			dst = append(dst, PackTrigram(r0, r1, ' '))
+			if pack != 0 {
+				dst = append(dst, ((pack<<8)|uint32(' '))&0x00FFFFFF)
+			} else if (uint32(r0) | uint32(r1)) < 0x100 {
+				dst = append(dst, uint32(r0)<<16|uint32(r1)<<8|uint32(' '))
+			} else {
+				dst = append(dst, PackTrigram(r0, r1, ' '))
+			}
 			inWord = false
 		}
 	}
 	if inWord {
-		dst = append(dst, PackTrigram(r0, r1, ' '))
+		if pack != 0 {
+			dst = append(dst, ((pack<<8)|uint32(' '))&0x00FFFFFF)
+		} else if (uint32(r0) | uint32(r1)) < 0x100 {
+			dst = append(dst, uint32(r0)<<16|uint32(r1)<<8|uint32(' '))
+		} else {
+			dst = append(dst, PackTrigram(r0, r1, ' '))
+		}
 	}
 
 	if len(dst) <= 1 {
@@ -312,30 +349,63 @@ func ExtractPatternTrigramsWithOptionsInto(dst []uint32, pattern string, opts Ex
 		}
 	}
 
+	asciiTab := &asciiLowerWord
+	if opts.CaseSensitive {
+		asciiTab = &asciiCaseWord
+	}
+
 	i := 0
 	for i < n {
-		var raw rune
 		b := pattern[i]
 		if b < 0x80 {
-			raw = rune(b)
 			i++
-		} else {
-			var sz int
-			raw, sz = utf8.DecodeRuneInString(pattern[i:])
-			i += sz
+			if !escaped {
+				if b == '\\' {
+					escaped = true
+					continue
+				}
+				if b == '%' || b == '_' {
+					endWord(true)
+					leftIsWild = true
+					continue
+				}
+			}
+			escaped = false
+			if nb := asciiTab[b]; nb != 0 {
+				nr := rune(nb)
+				if !inWord {
+					inWord = true
+					if !leftIsWild {
+						r0, r1, have = ' ', ' ', 2
+					} else {
+						have = 0
+					}
+				}
+				switch have {
+				case 0:
+					r0 = nr
+					have = 1
+				case 1:
+					r1 = nr
+					have = 2
+				default:
+					if (uint32(r0) | uint32(r1) | uint32(nr)) < 0x100 {
+						dst = append(dst, uint32(r0)<<16|uint32(r1)<<8|uint32(nr))
+					} else {
+						dst = append(dst, PackTrigram(r0, r1, nr))
+					}
+					r0, r1 = r1, nr
+				}
+				leftIsWild = false
+			} else {
+				endWord(false)
+				leftIsWild = false
+			}
+			continue
 		}
 
-		if !escaped {
-			if raw == '\\' {
-				escaped = true
-				continue
-			}
-			if raw == '%' || raw == '_' {
-				endWord(true)
-				leftIsWild = true
-				continue
-			}
-		}
+		raw, sz := utf8.DecodeRuneInString(pattern[i:])
+		i += sz
 		escaped = false
 
 		nr := normalizeWordRune(raw, opts)
@@ -493,50 +563,78 @@ func calcWordSimilarity(query, text string, opts ExtractOptions, strict bool, sc
 		return 0
 	}
 
-	// Build sorted unique trigram dictionary for text2.
-	scratch.sortedU2 = append(scratch.sortedU2[:0], scratch.wordTrgms...)
-	sortUint32s(scratch.sortedU2)
-	scratch.sortedU2 = dedupSortedUint32s(scratch.sortedU2)
-	u2 := len(scratch.sortedU2)
-
-	// Mark which unique trigrams of text2 belong to query via linear merge.
-	if cap(scratch.inQuery) < u2 {
-		scratch.inQuery = make([]bool, u2)
+	// Assign compact unique IDs and query membership in one O(n2) pass using a
+	// generation-stamped open-addressing table, avoiding sorting and per-position
+	// binary searches over sortedU2.
+	tabCap := 16
+	for tabCap < n2*2 {
+		tabCap <<= 1
+	}
+	if cap(scratch.uidKey) < tabCap {
+		scratch.uidKey = make([]uint32, tabCap)
+		scratch.uidVal = make([]uint32, tabCap)
+		scratch.uidGen = make([]uint32, tabCap)
+		scratch.uidEpoch = 0
 	} else {
-		scratch.inQuery = scratch.inQuery[:u2]
+		scratch.uidKey = scratch.uidKey[:tabCap]
+		scratch.uidVal = scratch.uidVal[:tabCap]
+		scratch.uidGen = scratch.uidGen[:tabCap]
 	}
-	var totalPossibleMatched int64
-	ai, bi := 0, 0
-	trgmsA := scratch.trgmsA
-	sortedU2 := scratch.sortedU2
-	inQuery := scratch.inQuery
-	for bi < u2 {
-		v := sortedU2[bi]
-		for ai < len(trgmsA) && trgmsA[ai] < v {
-			ai++
-		}
-		if ai < len(trgmsA) && trgmsA[ai] == v {
-			inQuery[bi] = true
-			totalPossibleMatched++
-			ai++
-		} else {
-			inQuery[bi] = false
-		}
-		bi++
+	scratch.uidEpoch++
+	if scratch.uidEpoch == 0 {
+		clear(scratch.uidGen)
+		scratch.uidEpoch = 1
 	}
-	if totalPossibleMatched == 0 {
-		return 0
-	}
+	uidEpoch := scratch.uidEpoch
+	uidKey := scratch.uidKey
+	uidVal := scratch.uidVal
+	uidGen := scratch.uidGen
+	mask := uint32(tabCap - 1)
 
-	// Map each ordered trigram position -> unique ID in sortedU2.
 	if cap(scratch.posToUID) < n2 {
 		scratch.posToUID = make([]uint32, n2)
 	} else {
 		scratch.posToUID = scratch.posToUID[:n2]
 	}
+	if cap(scratch.inQuery) < n2 {
+		scratch.inQuery = make([]bool, n2)
+	} else {
+		scratch.inQuery = scratch.inQuery[:n2]
+	}
 	posToUID := scratch.posToUID
+	inQuery := scratch.inQuery
+	trgmsA := scratch.trgmsA
+
+	var totalPossibleMatched int64
+	u2 := 0
 	for p, t := range scratch.wordTrgms {
-		posToUID[p] = uint32(binarySearchUint32(sortedU2, t))
+		slot := ((t * 0x9E3779B1) >> 16) & mask
+		for {
+			if uidGen[slot] != uidEpoch {
+				uidGen[slot] = uidEpoch
+				uidKey[slot] = t
+				uid := uint32(u2)
+				uidVal[slot] = uid
+				posToUID[p] = uid
+				idx := binarySearchUint32(trgmsA, t)
+				matched := idx < len(trgmsA) && trgmsA[idx] == t
+				inQuery[u2] = matched
+				if matched {
+					totalPossibleMatched++
+				}
+				u2++
+				break
+			}
+			if uidKey[slot] == t {
+				posToUID[p] = uidVal[slot]
+				break
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	scratch.inQuery = inQuery[:u2]
+	if totalPossibleMatched == 0 {
+		return 0
 	}
 
 	// Ensure generation stamp array covers all u2 unique IDs.

@@ -203,13 +203,9 @@ func NewBuilder(baseGen, deltaSeq uint64, cfg BuilderConfig) (*Builder, error) {
 		return nil, err
 	}
 	return &Builder{
-		baseGen:         baseGen,
-		deltaSeq:        deltaSeq,
-		cfg:             cfg,
-		shadowBaseSet:   make(map[uint32]struct{}),
-		tombstoneExtSet: make(map[uint64]struct{}),
-		seenExtIDs:      make(map[uint64]struct{}),
-		seenOrdinals:    make(map[uint32]struct{}),
+		baseGen:  baseGen,
+		deltaSeq: deltaSeq,
+		cfg:      cfg,
 	}, nil
 }
 
@@ -228,6 +224,9 @@ func (b *Builder) ShadowBaseOrdinal(ord uint32) error {
 	}
 	if uint64(len(b.shadowBaseSet))+uint64(len(b.tombstoneExtSet)) >= math.MaxUint32 {
 		return fmt.Errorf("%w: tombstone count exceeds uint32", ErrTooLarge)
+	}
+	if b.shadowBaseSet == nil {
+		b.shadowBaseSet = make(map[uint32]struct{})
 	}
 	b.shadowBaseSet[ord] = struct{}{}
 	return nil
@@ -251,6 +250,9 @@ func (b *Builder) TombstoneExternalID(extHash uint64) error {
 	}
 	if uint64(len(b.shadowBaseSet))+uint64(len(b.tombstoneExtSet)) >= math.MaxUint32 {
 		return fmt.Errorf("%w: tombstone count exceeds uint32", ErrTooLarge)
+	}
+	if b.tombstoneExtSet == nil {
+		b.tombstoneExtSet = make(map[uint64]struct{})
 	}
 	b.tombstoneExtSet[extHash] = struct{}{}
 	return nil
@@ -425,7 +427,38 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	}
 
 	// Validate and merge document terms before mutating builder state.
-	if len(doc.Terms) > 0 {
+	const inlineDocTermsLimit = 16
+	var inlineTermsBuf [inlineDocTermsLimit]TermFreq
+	inlineTerms := inlineTermsBuf[:0]
+	useInlineTerms := len(doc.Terms) > 0 && len(doc.Terms) <= inlineDocTermsLimit
+	if useInlineTerms {
+		for i, tf := range doc.Terms {
+			if tf.Term == "" {
+				return fmt.Errorf("%w: term[%d] must be non-empty", ErrInvalidInput, i)
+			}
+			if !utf8.ValidString(tf.Term) {
+				return fmt.Errorf("%w: term[%d] contains invalid UTF-8", ErrInvalidInput, i)
+			}
+			if tf.TF == 0 {
+				return fmt.Errorf("%w: term %q must have tf >= 1", ErrInvalidInput, tf.Term)
+			}
+			merged := false
+			for j := range inlineTerms {
+				if inlineTerms[j].Term == tf.Term {
+					sum := uint64(inlineTerms[j].TF) + uint64(tf.TF)
+					if sum > math.MaxUint32 {
+						return fmt.Errorf("%w: term frequency overflow for %q", ErrTooLarge, tf.Term)
+					}
+					inlineTerms[j].TF = uint32(sum)
+					merged = true
+					break
+				}
+			}
+			if !merged {
+				inlineTerms = append(inlineTerms, tf)
+			}
+		}
+	} else if len(doc.Terms) > 0 {
 		b.docTerms.Reset()
 		b.docTerms.Reserve(len(doc.Terms))
 		for i, tf := range doc.Terms {
@@ -451,7 +484,11 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	}
 
 	// All validations passed; guard postingNodes int32 index range before mutating state.
-	if len(doc.Terms) > 0 && uint64(len(b.postingNodes))+uint64(b.docTerms.Len()) > math.MaxInt32 {
+	uniqueTerms := b.docTerms.Len()
+	if useInlineTerms {
+		uniqueTerms = len(inlineTerms)
+	}
+	if len(doc.Terms) > 0 && uint64(len(b.postingNodes))+uint64(uniqueTerms) > math.MaxInt32 {
 		return fmt.Errorf("%w: posting count exceeds int32", ErrTooLarge)
 	}
 
@@ -488,6 +525,12 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	}
 
 	b.ordinalMode = nextMode
+	if b.seenExtIDs == nil {
+		b.seenExtIDs = make(map[uint64]struct{})
+	}
+	if b.seenOrdinals == nil {
+		b.seenOrdinals = make(map[uint32]struct{})
+	}
 	b.seenExtIDs[doc.ExternalID] = struct{}{}
 	b.seenOrdinals[globalOrd] = struct{}{}
 	b.docs = append(b.docs, builderDoc{
@@ -501,7 +544,30 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	})
 	b.totalTokens = newTotalTokens
 
-	if len(doc.Terms) > 0 {
+	if useInlineTerms {
+		for _, tf := range inlineTerms {
+			nodeIdx := int32(len(b.postingNodes))
+			b.postingNodes = append(b.postingNodes, postingNode{
+				localOrd: localOrd,
+				tf:       tf.TF,
+				next:     -1,
+			})
+			if termID, ok := b.postings.GetString(tf.Term); ok {
+				pt := &b.postingTerms[termID]
+				b.postingNodes[pt.tail].next = nodeIdx
+				pt.tail = nodeIdx
+				pt.count++
+			} else {
+				termID := uint32(len(b.postingTerms))
+				b.postingTerms = append(b.postingTerms, postingTerm{
+					head:  nodeIdx,
+					tail:  nodeIdx,
+					count: 1,
+				})
+				b.postings.PutString(tf.Term, termID)
+			}
+		}
+	} else if len(doc.Terms) > 0 {
 		b.docTerms.Iterate(func(term []byte, tf uint32) bool {
 			nodeIdx := int32(len(b.postingNodes))
 			b.postingNodes = append(b.postingNodes, postingNode{
