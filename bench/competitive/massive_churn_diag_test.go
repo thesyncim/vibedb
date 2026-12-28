@@ -63,7 +63,7 @@ func TestMassiveChurnDiag(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range docs {
-		if err := builder.Append(docs[i].Key, docs[i].JSON); err != nil {
+		if err := builder.Append([]byte(docs[i].Key), docs[i].JSON); err != nil {
 			t.Fatal(err)
 		}
 	}

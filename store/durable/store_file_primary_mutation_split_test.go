@@ -20,7 +20,7 @@ func TestFilePrimaryLeafSplitSignal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("seed", []byte(`{"v":0}`)); err != nil {
+	if err := builder.Append([]byte("seed"), []byte(`{"v":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	built, err := builder.Build()
@@ -132,7 +132,7 @@ func TestFilePrimaryEmptyLeafAccounting(t *testing.T) {
 		t.Fatal(err)
 	}
 	value := []byte(`{"v":0}`)
-	if err := builder.Append("seed", value); err != nil {
+	if err := builder.Append([]byte("seed"), value); err != nil {
 		t.Fatal(err)
 	}
 	built, err := builder.Build()
@@ -295,7 +295,7 @@ func runPrimaryMutationDifferential(
 		value := []byte(fmt.Sprintf(`{"v":"%06d","p":"a"}`, at))
 		keys[at] = key
 		oracle[key] = canonical(value)
-		if err := builder.Append(key, value); err != nil {
+		if err := builder.Append([]byte(key), value); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -458,7 +458,7 @@ func TestFilePrimaryRoutedSplitDifferential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("seed", []byte(`{"v":0}`)); err != nil {
+	if err := builder.Append([]byte("seed"), []byte(`{"v":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	built, err := builder.Build()

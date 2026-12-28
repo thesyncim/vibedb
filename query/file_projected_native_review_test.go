@@ -67,7 +67,7 @@ func TestProjectedNativeReview(t *testing.T) {
 			`{"id":%q,"n":%d,"wide":%d,"negative":%d,"flag":%t,"text":%q,"decimal":1.000e+0,"monotone":%d,"unused":%q}`,
 			key, number, int64(9007199254740993)+int64(number), -int64(9007199254740993)-int64(number),
 			row%3 == 0, fmt.Sprintf("group-%d", row%7), row, strings.Repeat("unused payload ", 64))
-		if err := builder.Append(key, doc); err != nil {
+		if err := builder.Append([]byte(key), doc); err != nil {
 			t.Fatal(err)
 		}
 	}

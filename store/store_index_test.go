@@ -15,7 +15,7 @@ func buildBenchIndexTable(tb testing.TB, docs, chunkDocs, cardinality int) *Tabl
 	for i := range docs {
 		key := fmt.Sprintf("k%06d", i)
 		val := fmt.Sprintf(`{"v":%d,"body":"alpha beta gamma doc%d"}`, i%cardinality, i%cardinality)
-		if err := builder.Append(key, []byte(val)); err != nil {
+		if err := builder.Append([]byte(key), []byte(val)); err != nil {
 			tb.Fatal(err)
 		}
 	}

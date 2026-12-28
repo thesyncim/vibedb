@@ -54,7 +54,7 @@ func benchScanSnapshot(tb testing.TB) store.Snapshot {
 		tb.Fatal(err)
 	}
 	for i := 0; i < benchScanRows; i++ {
-		if err := builder.Append(fmt.Sprintf("k%08d", i), benchDoc(i)); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%08d", i)), benchDoc(i)); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -246,7 +246,7 @@ func BenchmarkSnapshotParallel(b *testing.B) {
 			b.Fatal(err)
 		}
 		for i := 0; i < rows; i++ {
-			if err := builder.Append(fmt.Sprintf("k%08d", i), benchDoc(i)); err != nil {
+			if err := builder.Append([]byte(fmt.Sprintf("k%08d", i)), benchDoc(i)); err != nil {
 				b.Fatal(err)
 			}
 		}

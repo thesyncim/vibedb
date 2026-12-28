@@ -78,7 +78,7 @@ func TestStoreBuilderKeyCompactionFailureLeavesPartialChunkIntact(t *testing.T) 
 	}
 
 	// Duplicate detection must still see both flushed and partial-chunk keys.
-	if err := builder.Append("gamma", []byte(`{"value":99}`)); !errors.Is(err, ErrDuplicateKey) {
+	if err := builder.Append([]byte("gamma"), []byte(`{"value":99}`)); !errors.Is(err, ErrDuplicateKey) {
 		t.Fatalf("duplicate gamma = %v, want ErrDuplicateKey", err)
 	}
 
@@ -87,7 +87,7 @@ func TestStoreBuilderKeyCompactionFailureLeavesPartialChunkIntact(t *testing.T) 
 	// broke keyAt's fixed chunkDocuments stride and panicked on reserve.
 	for i := range 20 {
 		key := string(rune('d'+i/10)) + string(rune('0'+i%10))
-		if err := builder.Append(key, []byte(`{"value":7}`)); err != nil {
+		if err := builder.Append([]byte(key), []byte(`{"value":7}`)); err != nil {
 			t.Fatalf("Append(%q) after failed Build: %v", key, err)
 		}
 	}
@@ -129,7 +129,7 @@ func newStoreBuilderFailureFixture(t *testing.T) *Builder {
 		{key: "beta", doc: `{"value":2}`},
 		{key: "gamma", doc: `{"value":1}`},
 	} {
-		if err := builder.Append(row.key, []byte(row.doc)); err != nil {
+		if err := builder.Append([]byte(row.key), []byte(row.doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -24,7 +24,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type inspectingShardTransport struct {
@@ -1343,7 +1342,7 @@ func buildBenchNamedSnapshots(b *testing.B, tables []string, inputRows [][]shard
 		idx, _ := sourceIndex(row[1], len(tables))
 		keyBytes := strconv.AppendInt(keyBuf[:0], int64(ord), 10)
 		if bld := builders[idx]; bld != nil {
-			if err := bld.Append(byteview.String(keyBytes), row[0].Bytes); err != nil {
+			if err := bld.Append(keyBytes, row[0].Bytes); err != nil {
 				b.Fatal(err)
 			}
 		} else if _, err := collections[idx].Put(keyBytes, row[0].Bytes); err != nil {
@@ -1630,7 +1629,7 @@ func evalCoordinatorRowsNoJoinOptBench(
 		idx, _ := sourceIndex(row[1], len(tables))
 		keyBytes := strconv.AppendInt(keyBuf[:0], int64(ord), 10)
 		if b := builders[idx]; b != nil {
-			if err := b.Append(byteview.String(keyBytes), row[0].Bytes); err != nil {
+			if err := b.Append(keyBytes, row[0].Bytes); err != nil {
 				return colwire.Rows{}, err
 			}
 		} else {

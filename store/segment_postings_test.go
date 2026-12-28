@@ -184,7 +184,7 @@ func TestStoreBuilderShapeCompactionKeepsExistencePostingsExact(t *testing.T) {
 		{"first", `{"present":1,"other":true}`},
 		{"second", `{"present":2,"other":false}`},
 	} {
-		if err := builder.Append(row.key, []byte(row.json)); err != nil {
+		if err := builder.Append([]byte(row.key), []byte(row.json)); err != nil {
 			t.Fatal(err)
 		}
 	}

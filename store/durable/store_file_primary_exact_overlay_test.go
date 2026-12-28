@@ -367,7 +367,7 @@ func TestSyncPrimaryIndexedOverlayCrashReplay(t *testing.T) {
 		order[templateHeavyOverlayKey(at)] = at
 	}
 	for _, key := range keys {
-		if err := builder.Append(key, templateHeavyOverlayDoc(order[key])); err != nil {
+		if err := builder.Append([]byte(key), templateHeavyOverlayDoc(order[key])); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -485,7 +485,7 @@ func TestFilePrimaryIndexedMutationAllocations(t *testing.T) {
 		}
 		for row := range 2000 {
 			raw := fmt.Appendf(nil, `{"country":"c%03d","row":%d}`, row%100, row)
-			if err := builder.Append(fmt.Sprintf("k%05d", row), raw); err != nil {
+			if err := builder.Append([]byte(fmt.Sprintf("k%05d", row)), raw); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -569,7 +569,7 @@ func BenchmarkPrimaryExactProbeMidWindow(b *testing.B) {
 	const documents = 10_000
 	for row := range documents {
 		raw := fmt.Appendf(nil, `{"country":"c%03d","row":%d}`, row%100, row)
-		if err := builder.Append(fmt.Sprintf("k%05d", row), raw); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%05d", row)), raw); err != nil {
 			b.Fatal(err)
 		}
 	}

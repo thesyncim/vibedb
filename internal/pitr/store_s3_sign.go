@@ -69,8 +69,9 @@ func (s *S3Store) newSignedRequest(ctx context.Context, method, objectKey string
 }
 
 type s3Header struct {
-	key  string
-	vals []string
+	keyOff int
+	keyLen int
+	vals   []string
 }
 
 func appendCollapsedHeaderVal(dst []byte, s string) []byte {
@@ -91,13 +92,15 @@ func appendCollapsedHeaderVal(dst []byte, s string) []byte {
 	return dst
 }
 
-func lowerHeaderKey(k string) string {
-	for i := range len(k) {
-		if k[i] >= 'A' && k[i] <= 'Z' {
-			return strings.ToLower(k)
+func appendLowerASCII(dst []byte, s string) []byte {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
+		dst = append(dst, c)
 	}
-	return k
+	return dst
 }
 
 func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey []byte, region string, now time.Time, dateStamp string) {
@@ -119,19 +122,24 @@ func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey 
 	canonicalQuery := canonicalQueryString(req.URL.Query())
 
 	var hdrBuf [8]s3Header
+	var lowerBuf [256]byte
+	lower := append(lowerBuf[:0], "host"...)
 	var hostVal [1]string
 	hostVal[0] = host
 	headers := hdrBuf[:0]
-	headers = append(headers, s3Header{key: "host", vals: hostVal[:]})
+	headers = append(headers, s3Header{keyOff: 0, keyLen: len("host"), vals: hostVal[:]})
 	for k, vals := range req.Header {
-		lk := lowerHeaderKey(k)
-		if lk == "authorization" || lk == "host" {
+		start := len(lower)
+		lower = appendLowerASCII(lower, k)
+		lk := lower[start:]
+		if string(lk) == "authorization" || string(lk) == "host" {
+			lower = lower[:start]
 			continue
 		}
-		headers = append(headers, s3Header{key: lk, vals: vals})
+		headers = append(headers, s3Header{keyOff: start, keyLen: len(lk), vals: vals})
 	}
 	slices.SortFunc(headers, func(a, b s3Header) int {
-		return strings.Compare(a.key, b.key)
+		return bytes.Compare(lower[a.keyOff:a.keyOff+a.keyLen], lower[b.keyOff:b.keyOff+b.keyLen])
 	})
 
 	var reqBuf [512]byte
@@ -144,11 +152,11 @@ func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey 
 	creq = append(creq, '\n')
 
 	for i := 0; i < len(headers); {
-		key := headers[i].key
+		key := lower[headers[i].keyOff : headers[i].keyOff+headers[i].keyLen]
 		creq = append(creq, key...)
 		creq = append(creq, ':')
 		first := true
-		for i < len(headers) && headers[i].key == key {
+		for i < len(headers) && bytes.Equal(lower[headers[i].keyOff:headers[i].keyOff+headers[i].keyLen], key) {
 			for _, v := range headers[i].vals {
 				if !first {
 					creq = append(creq, ',')
@@ -165,13 +173,13 @@ func signV4WithKey(req *http.Request, payloadHash, accessKey string, signingKey 
 	signedStart := len(creq)
 	firstKey := true
 	for i := 0; i < len(headers); {
-		key := headers[i].key
+		key := lower[headers[i].keyOff : headers[i].keyOff+headers[i].keyLen]
 		if !firstKey {
 			creq = append(creq, ';')
 		}
 		firstKey = false
 		creq = append(creq, key...)
-		for i < len(headers) && headers[i].key == key {
+		for i < len(headers) && bytes.Equal(lower[headers[i].keyOff:headers[i].keyOff+headers[i].keyLen], key) {
 			i++
 		}
 	}

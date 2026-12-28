@@ -97,7 +97,7 @@ func ProcedureName(schema, name string) (string, error) {
 	if schema != "" && !eqFoldASCII(schema, "public") {
 		return "", &wasmFuncError{"3F000", "only public procedures are supported"}
 	}
-	return strings.ToLower(name), nil
+	return lowerASCIIOwned(name), nil
 }
 
 // CompileProcedure validates the body and resolves parameter ordinals.

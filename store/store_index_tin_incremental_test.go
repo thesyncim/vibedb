@@ -115,7 +115,7 @@ func TestHeapTinIncrementalMaintenanceMatchesFullBuild(t *testing.T) {
 			for i := range got {
 				chunk := snap.state.Chunks.Get(uint32(wantScored[i].Doc >> 32))
 				slot := int(wantScored[i].Doc & 0xffffffff)
-				wantKey := chunk.Key(slot)
+				wantKey := string(chunk.KeyBytes(slot))
 				if got[i].Key != wantKey || got[i].Score != wantScored[i].Score {
 					t.Fatalf("snap%d query %q hit %d: got=%+v want={Key:%q Score:%v}",
 						idx+1, q, i, got[i], wantKey, wantScored[i].Score)

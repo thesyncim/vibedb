@@ -184,7 +184,7 @@ func TestFileProjectionPreservesWideIntegerSpelling(t *testing.T) {
 	for row := range 4 {
 		key := fmt.Sprintf("%05d", row)
 		doc := fmt.Appendf(nil, `{"id":%q,"wide":%s}`, key, wide)
-		if err := builder.Append(key, doc); err != nil {
+		if err := builder.Append([]byte(key), doc); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := docs.Append(doc); err != nil {
@@ -257,7 +257,7 @@ func TestFileProjectionFallsBackAfterLateUnsupportedShape(t *testing.T) {
 		} else {
 			doc = fmt.Appendf(nil, `{"id":%q,"wide":%d}`, key, row)
 		}
-		if err := builder.Append(key, doc); err != nil {
+		if err := builder.Append([]byte(key), doc); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := docs.Append(doc); err != nil {

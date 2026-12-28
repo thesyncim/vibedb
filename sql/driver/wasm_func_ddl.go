@@ -341,7 +341,7 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 			}
 			return result{}, nil
 		}
-		canon := strings.ToLower(strings.TrimSpace(stmt.Name))
+		canon := lowerASCIIOwned(strings.TrimSpace(stmt.Name))
 		if canon == "" {
 			return nil, fmt.Errorf("vibedb: function name may not be empty")
 		}
@@ -396,7 +396,7 @@ func (c *conn) execWASMFuncDDL(ctx context.Context, prepared *preparedWASMFuncDD
 		} else if dropped {
 			return result{}, nil
 		}
-		canon := strings.ToLower(strings.TrimSpace(stmt.Name))
+		canon := lowerASCIIOwned(strings.TrimSpace(stmt.Name))
 		oldSlot, oldFn := cur.findWASM(canon)
 		if oldSlot < 0 {
 			if stmt.IfExists {
@@ -456,7 +456,7 @@ func (d *database) wasmFuncRegistryLocked() (*wasmFuncRegistry, error) {
 					}
 					return nil, fmt.Errorf("vibedb: restore WASM function %q: %w", rec.Name, decErr)
 				}
-				rec.Name = strings.ToLower(rec.Name)
+				rec.Name = lowerASCIIOwned(rec.Name)
 				compiled, compErr := compileWASMFunc(context.Background(), rec, wasmBytes)
 				if compErr != nil {
 					for _, fn := range loaded {

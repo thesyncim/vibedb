@@ -105,7 +105,7 @@ func exactOverlapBuild(
 		tb.Fatal(err)
 	}
 	for i := range keys {
-		if err := builder.Append(keys[i], documents[i]); err != nil {
+		if err := builder.Append([]byte(keys[i]), documents[i]); err != nil {
 			tb.Fatal(err)
 		}
 	}

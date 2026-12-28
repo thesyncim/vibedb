@@ -25,7 +25,7 @@ func unifiedBenchSource(tb testing.TB, keys []string, docs [][]byte) *store.Tabl
 		tb.Fatal(err)
 	}
 	for i := range keys {
-		if err := builder.Append(keys[i], docs[i]); err != nil {
+		if err := builder.Append([]byte(keys[i]), docs[i]); err != nil {
 			tb.Fatal(err)
 		}
 	}

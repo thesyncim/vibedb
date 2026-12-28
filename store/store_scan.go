@@ -1,6 +1,9 @@
 package store
 
-import "github.com/thesyncim/vibejson"
+import (
+	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
+)
 
 // Snapshot column gathers used by the query engine. They preserve table scan
 // order while delegating JSON path resolution to each immutable Segment chunk,
@@ -191,7 +194,7 @@ func (s Snapshot) AppendRowKeys(dst []string, rows []Location) []string {
 		if chunk == nil || int(row.Slot) >= len(chunk.Ord) || chunk.Live&(uint64(1)<<row.Slot) == 0 {
 			panic("vibedb: Location is not live in Snapshot")
 		}
-		dst = append(dst, chunk.Key(int(row.Slot)))
+		dst = append(dst, byteview.String(chunk.KeyBytes(int(row.Slot))))
 	}
 	return dst
 }

@@ -338,7 +338,7 @@ func TestBufferedJournalDeltaStructuralSplitPhysicallyFolds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("seed", []byte(`{"v":0}`)); err != nil {
+	if err := builder.Append([]byte("seed"), []byte(`{"v":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	source, err := builder.Build()

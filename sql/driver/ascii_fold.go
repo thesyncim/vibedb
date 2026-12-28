@@ -94,3 +94,37 @@ func (b *foldBuffer) fold(s string, from byte) string {
 	}
 	return byteview.String(b[:len(s):len(s)])
 }
+
+func foldASCIIOwned(s string, from byte) string {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 0x80 {
+			if from == 'A' {
+				return strings.ToLower(s)
+			}
+			return strings.ToUpper(s)
+		}
+		if c-from < 26 {
+			out := make([]byte, len(s))
+			copy(out, s[:i])
+			for j := i; j < len(s); j++ {
+				ch := s[j]
+				if ch >= 0x80 {
+					if from == 'A' {
+						return strings.ToLower(s)
+					}
+					return strings.ToUpper(s)
+				}
+				if ch-from < 26 {
+					ch ^= 0x20
+				}
+				out[j] = ch
+			}
+			return string(out)
+		}
+	}
+	return s
+}
+
+func lowerASCIIOwned(s string) string { return foldASCIIOwned(s, 'A') }
+func upperASCIIOwned(s string) string { return foldASCIIOwned(s, 'a') }

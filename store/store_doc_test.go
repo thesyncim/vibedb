@@ -68,7 +68,7 @@ func TestStoreDocumentTemplateHashAndBuckets(t *testing.T) {
 		layout := i % 160
 		key := fmt.Sprintf("k%d", i)
 		doc := fmt.Sprintf(`{"nested_%d":{"id":%d,"name":"row-%d"},"ok":true}`, layout, i, i)
-		if err := b.Append(key, []byte(doc)); err != nil {
+		if err := b.Append([]byte(key), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -114,7 +114,7 @@ func TestStoreDocSOTAZeroAllocs(t *testing.T) {
 	}
 	for i := 0; i < 64; i++ {
 		doc := fmt.Sprintf(`{"user":{"id":%d,"name":"u%d"},"score":%d}`, i, i, i*10)
-		if err := b.Append(fmt.Sprintf("k-%03d", i), []byte(doc)); err != nil {
+		if err := b.Append([]byte(fmt.Sprintf("k-%03d", i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

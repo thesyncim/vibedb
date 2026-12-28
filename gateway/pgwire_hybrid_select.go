@@ -18,7 +18,6 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 type hybridPermBatchScratch struct {
@@ -639,7 +638,7 @@ func (s *postgresSession) buildPermanentTableSnapshotInto(ctx context.Context, t
 				if err := admitHybridDocBytes(&totalBytes, budget, len(doc)); err != nil {
 					return err
 				}
-				if err := builder.Append(byteview.String(b.Key(i)), doc); err != nil {
+				if err := builder.Append(b.Key(i), doc); err != nil {
 					return err
 				}
 			}
@@ -669,7 +668,7 @@ func (s *postgresSession) buildPermanentTableSnapshotInto(ctx context.Context, t
 					return store.Snapshot{}, scratch, err
 				}
 				rowIdx++
-				key := byteview.String(strconv.AppendUint(keyBuf[:0], rowIdx, 10))
+				key := strconv.AppendUint(keyBuf[:0], rowIdx, 10)
 				if err := builder.Append(key, scratch); err != nil {
 					return store.Snapshot{}, scratch, err
 				}

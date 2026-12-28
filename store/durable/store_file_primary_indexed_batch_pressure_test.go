@@ -292,7 +292,7 @@ func indexedBatchCrashSeed(t *testing.T, operations int) *store.Table {
 		t.Fatal(err)
 	}
 	if err := builder.Append(
-		"stable", []byte(`{"state":"base","kind":"stable"}`),
+		[]byte("stable"), []byte(`{"state":"base","kind":"stable"}`),
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func indexedBatchCrashSeed(t *testing.T, operations int) *store.Table {
 		document := []byte(fmt.Sprintf(
 			`{"state":"base","kind":"drop","n":%d}`, i,
 		))
-		if err := builder.Append(key, document); err != nil {
+		if err := builder.Append([]byte(key), document); err != nil {
 			t.Fatal(err)
 		}
 	}

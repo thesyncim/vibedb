@@ -31,7 +31,7 @@ func TestParallelFilterSteadyAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, doc := range docs {
-		if err := builder.Append(fmt.Sprintf("k%08d", i), doc); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%08d", i)), doc); err != nil {
 			t.Fatal(err)
 		}
 	}

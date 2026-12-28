@@ -23,7 +23,7 @@ func BenchmarkOnlineCreateIndex(b *testing.B) {
 				}
 				for row := range documents {
 					if err := builder.Append(
-						fmt.Sprintf("k%05d", row),
+						[]byte(fmt.Sprintf("k%05d", row)),
 						fmt.Appendf(
 							nil,
 							`{"id":%d,"group":"g%04d","active":%t}`,

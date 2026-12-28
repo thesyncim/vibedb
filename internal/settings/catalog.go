@@ -218,7 +218,7 @@ func isLowerSettingName(name string) bool {
 	for i := 0; i < len(name); i++ {
 		c := name[i]
 		if c >= 0x80 {
-			return name == strings.ToLower(name)
+			return false
 		}
 		if c >= 'A' && c <= 'Z' {
 			return false
@@ -308,7 +308,7 @@ func (c Catalog) Resolve(db, role string, dst []Applied) []Applied {
 func CheckAlter(t Target, name, raw string, reset, superuser bool) (string, string, error) {
 	s, ok := Lookup(name)
 	if !ok {
-		canonical := strings.ToLower(name)
+		canonical := lowerASCIIIfNeeded(name)
 		if !IsCustomName(canonical) {
 			return "", "", &Error{
 				Code:    SQLStateUndefinedObject,

@@ -30,7 +30,7 @@ func matchingReviewSnapshot(t *testing.T, rows int, options durable.Options, doc
 			overflowKeys = append(overflowKeys, key)
 			overflowDocs = append(overflowDocs, raw)
 		}
-		if err := builder.Append(key, initial); err != nil {
+		if err := builder.Append([]byte(key), initial); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := docs.Append(raw); err != nil {

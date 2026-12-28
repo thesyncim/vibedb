@@ -37,7 +37,7 @@ func createVerifyIndexFile(
 		t.Fatal(err)
 	}
 	for row := range verifyIndexRows {
-		if err := builder.Append(verifyIndexKey(row), []byte(docs(row))); err != nil {
+		if err := builder.Append([]byte(verifyIndexKey(row)), []byte(docs(row))); err != nil {
 			t.Fatal(err)
 		}
 	}

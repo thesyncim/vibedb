@@ -190,10 +190,10 @@ func TestStoreBuilderTableIndexesThroughCreateIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("one", []byte(`{"value":1,"other":2}`)); err != nil {
+	if err := builder.Append([]byte("one"), []byte(`{"value":1,"other":2}`)); err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("two", []byte(`{"value":1,"other":3}`)); err != nil {
+	if err := builder.Append([]byte("two"), []byte(`{"value":1,"other":3}`)); err != nil {
 		t.Fatal(err)
 	}
 	collection, err := builder.Build()

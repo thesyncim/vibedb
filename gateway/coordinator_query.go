@@ -18,7 +18,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -641,7 +640,7 @@ func evalCoordinatorRowsWithStats(
 				// returning, so reusing a stack-formatted key avoids per-row string allocs.
 				keyBytes := strconv.AppendInt(keyBuf[:0], int64(ordinal), 10)
 				if b := builders[index]; b != nil {
-					if err := b.Append(byteview.String(keyBytes), doc); err != nil {
+					if err := b.Append(keyBytes, doc); err != nil {
 						return colwire.Rows{}, err
 					}
 				} else {

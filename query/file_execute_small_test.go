@@ -56,7 +56,7 @@ func TestFileSmallIndexedPages(t *testing.T) {
 		key := fmt.Sprintf("%05d", i)
 		// Secondary ordering deliberately disagrees with physical key order.
 		raw := fmt.Appendf(nil, `{"id":%q,"score":%d,"active":%t,"text":%q}`, key, (i*7919)%count, i%7 == 0, strings.Repeat("a\"é", i%23))
-		if err := builder.Append(key, raw); err != nil {
+		if err := builder.Append([]byte(key), raw); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := docs.Append(raw); err != nil {
@@ -386,7 +386,7 @@ func TestPrimaryOrderedLimitSurvivesSpills(t *testing.T) {
 	}
 	for i := range 4096 {
 		key := fmt.Sprintf("%05d", i)
-		if err := builder.Append(key, fmt.Appendf(nil, `{"id":%q,"padding":%q}`, key, strings.Repeat("x", 256))); err != nil {
+		if err := builder.Append([]byte(key), fmt.Appendf(nil, `{"id":%q,"padding":%q}`, key, strings.Repeat("x", 256))); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -59,7 +59,7 @@ func TestTableDeleteMappedBaseAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("base", []byte(`{"v":1}`)); err != nil {
+	if err := builder.Append([]byte("base"), []byte(`{"v":1}`)); err != nil {
 		t.Fatal(err)
 	}
 	collection, err := builder.Build()

@@ -125,7 +125,7 @@ func TestVerifyIndexedPrimaryStoreVerifiesClean(t *testing.T) {
 	}
 	for row := range 4000 {
 		raw := fmt.Appendf(nil, `{"country":"c%03d","row":%d}`, row%100, row)
-		if err := builder.Append(fmt.Sprintf("k%05d", row), raw); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%05d", row)), raw); err != nil {
 			t.Fatal(err)
 		}
 	}

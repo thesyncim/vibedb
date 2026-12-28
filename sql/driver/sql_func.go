@@ -351,9 +351,9 @@ func (d *database) tryDropSQLFuncLocked(reg *wasmFuncRegistry, cur *wasmFuncSnap
 	if reg.sqlReg == nil || reg.sqlReg.Count() == 0 {
 		return false, nil
 	}
-	name := strings.ToLower(strings.TrimSpace(stmt.Name))
+	name := lowerASCIIOwned(strings.TrimSpace(stmt.Name))
 	if stmt.Schema != "" {
-		name = strings.ToLower(strings.TrimSpace(stmt.Schema)) + "." + name
+		name = lowerASCIIOwned(strings.TrimSpace(stmt.Schema)) + "." + name
 	}
 	arity := -1
 	if stmt.HasArity {

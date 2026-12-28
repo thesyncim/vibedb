@@ -26,7 +26,7 @@ func buildTrackBIndexedFile(
 			`{"country":"c%03d","active":%t,"region":"r%02d","row":%d,"pad":"0123456789abcdef"}`,
 			row%200, row&1 == 0, row%32, row,
 		)
-		if err := builder.Append(fmt.Sprintf("k%06d", row), raw); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%06d", row)), raw); err != nil {
 			tb.Fatal(err)
 		}
 	}
@@ -295,7 +295,7 @@ func BenchmarkRepack(b *testing.B) {
 		pad := strings.Repeat("x", padBytes)
 		for row := range docs {
 			raw := fmt.Appendf(nil, `{"id":%d,"pad":%q}`, row, pad)
-			if err := builder.Append(fmt.Sprintf("rk%06d", row), raw); err != nil {
+			if err := builder.Append([]byte(fmt.Sprintf("rk%06d", row)), raw); err != nil {
 				b.Fatal(err)
 			}
 		}

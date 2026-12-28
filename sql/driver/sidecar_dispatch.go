@@ -700,7 +700,7 @@ func (c *conn) prepareSidecarIndexDDL(kind sidecarIndexKind, tree *sqlast.Statem
 	}
 	opClass := ""
 	if len(ci.OpClasses) > 0 {
-		opClass = strings.ToLower(strings.TrimSpace(ci.OpClasses[0]))
+		opClass = lowerASCIIOwned(strings.TrimSpace(ci.OpClasses[0]))
 	}
 	var params []sqlast.IndexStorageParam
 	if len(ci.WithParams) > 0 {

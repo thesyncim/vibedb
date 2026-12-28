@@ -34,7 +34,7 @@ func buildPrimaryBufferedFixedCorpus(
 	keys := make([]string, count)
 	for at := range count {
 		keys[at] = fmt.Sprintf("primary-key-%09d", at)
-		if err := builder.Append(keys[at], primaryBufferedFixedValue(at, 0)); err != nil {
+		if err := builder.Append([]byte(keys[at]), primaryBufferedFixedValue(at, 0)); err != nil {
 			t.Fatal(err)
 		}
 	}

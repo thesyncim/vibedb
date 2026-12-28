@@ -50,7 +50,7 @@ func runFilePrimaryStructuralChurnAmplification(
 		key := fmt.Sprintf("row-%08d", index)
 		value := structuralAmplificationValue(index)
 		logicalBytes += uint64(len(key) + len(value))
-		if err = builder.Append(key, value); err != nil {
+		if err = builder.Append([]byte(key), value); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -31,7 +31,7 @@ func buildFilePrimaryCorpus(
 			`{"id":%d,"group":%d,"name":"primary row %d"}`,
 			at, at%997, at,
 		)
-		if err := builder.Append(keys[at], input); err != nil {
+		if err := builder.Append([]byte(keys[at]), input); err != nil {
 			t.Fatal(err)
 		}
 		values[at], err = vibejson.AppendCanonicalize(nil, input)
@@ -73,7 +73,7 @@ func buildRedundantPrimaryCorpus(
 	for at := range count {
 		keys[at] = fmt.Sprintf("primary-key-%09d", at)
 		input := redundantPrimaryDocument(at)
-		if err := builder.Append(keys[at], input); err != nil {
+		if err := builder.Append([]byte(keys[at]), input); err != nil {
 			t.Fatal(err)
 		}
 		values[at], err = vibejson.AppendCanonicalize(nil, input)
@@ -467,7 +467,7 @@ func TestCreateFromPrimaryLexicalCodecIteration1K(t *testing.T) {
 		key := fmt.Sprintf("unordered-primary-%04d", ordinal)
 		value := fmt.Appendf(nil, `{"ordinal":%d}`, ordinal)
 		expectedValues[key] = value
-		if err := builder.Append(key, value); err != nil {
+		if err := builder.Append([]byte(key), value); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -643,10 +643,10 @@ func TestPrimaryBulkDuplicateRuleMatchesBuilder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("duplicate", []byte(`{"n":1}`)); err != nil {
+	if err := builder.Append([]byte("duplicate"), []byte(`{"n":1}`)); err != nil {
 		t.Fatal(err)
 	}
-	builderErr := builder.Append("duplicate", []byte(`{"n":2}`))
+	builderErr := builder.Append([]byte("duplicate"), []byte(`{"n":2}`))
 	records := []storeio.PrimaryGraphRecord{
 		{Key: "z", Value: `{"n":0}`},
 		{Key: "duplicate", Value: `{"n":1}`},

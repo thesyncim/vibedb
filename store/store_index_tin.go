@@ -9,6 +9,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibejson"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Full-text (tin) indexes on in-memory tables.
@@ -702,7 +703,7 @@ func (c *Table) TinSearch(s Snapshot, path, tinql string, topK int) ([]TinHit, e
 			chunk.Live&(uint64(1)<<uint(slot)) == 0 {
 			continue
 		}
-		hits = append(hits, TinHit{Key: chunk.Key(slot), Score: hit.Score})
+		hits = append(hits, TinHit{Key: byteview.String(chunk.KeyBytes(slot)), Score: hit.Score})
 	}
 	return hits, nil
 }

@@ -162,7 +162,7 @@ func CompileClusterTableConstraints(createTableSQL string) (*ClusterTableConstra
 				include = true
 			}
 			if kind, _ := classifyTypedSQLType(trimmedSQLType); kind != typedNone {
-				f.SQLType = strings.ToUpper(strings.TrimSpace(vibesql.ClusterColumnSQLType(&col)))
+				f.SQLType = upperASCIIOwned(strings.TrimSpace(vibesql.ClusterColumnSQLType(&col)))
 				hasTypedCols = true
 				include = true
 			} else if trimmedSQLType == "" {

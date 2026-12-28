@@ -19,6 +19,18 @@ import (
 	"time"
 )
 
+func lowerASCIIInto(dst []byte, s string) []byte {
+	n := min(len(dst), len(s))
+	for i := range n {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst[i] = c
+	}
+	return dst[:n]
+}
+
 func isRetryableS3Status(code int) bool {
 	switch code {
 	case http.StatusTooManyRequests,
@@ -149,14 +161,14 @@ func (s *S3Store) doWithRetry(
 	opCtx, cancel := context.WithTimeout(ctx, s.requestTimeout)
 	defer cancel()
 
-	opLower := strings.ToLower(op)
 	for attempt := 0; attempt < s.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		req, err := s.newSignedRequest(opCtx, method, objectKey, query, body, payloadHash)
 		if err != nil {
-			return fmt.Errorf("pitr: s3 %s request: %w", opLower, err)
+			var opBuf [64]byte
+			return fmt.Errorf("pitr: s3 %s request: %w", lowerASCIIInto(opBuf[:], op), err)
 		}
 		resp, err := s.client.Do(req)
 		if err != nil {
@@ -166,14 +178,16 @@ func (s *S3Store) doWithRetry(
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
-					return fmt.Errorf("pitr: s3 %s %q: %w", opLower, key, err)
+					var opBuf [64]byte
+					return fmt.Errorf("pitr: s3 %s %q: %w", lowerASCIIInto(opBuf[:], op), key, err)
 				}
 				continue
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return fmt.Errorf("pitr: s3 %s %q: %w", opLower, key, err)
+			var opBuf [64]byte
+			return fmt.Errorf("pitr: s3 %s %q: %w", lowerASCIIInto(opBuf[:], op), key, err)
 		}
 
 		if isRetryableS3Status(resp.StatusCode) {
@@ -209,7 +223,8 @@ func (s *S3Store) doWithRetry(
 		}
 		return handleErr
 	}
-	return fmt.Errorf("pitr: s3 %s %q: exhausted %d attempts", opLower, key, s.maxAttempts)
+	var opBuf [64]byte
+	return fmt.Errorf("pitr: s3 %s %q: exhausted %d attempts", lowerASCIIInto(opBuf[:], op), key, s.maxAttempts)
 }
 
 type s3HTTPStatusError struct {

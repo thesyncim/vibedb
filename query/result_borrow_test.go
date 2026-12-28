@@ -27,7 +27,7 @@ func runOverDroppedSnapshot(t *testing.T, run func(*Exec, Source) (Cursor, error
 	}
 	for i := range borrowRows {
 		doc := fmt.Sprintf(`{"id":%d,"v":"row-%06d-%0200d"}`, i, i, i)
-		if err := builder.Append(fmt.Sprintf("k%08d", i), []byte(doc)); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%08d", i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

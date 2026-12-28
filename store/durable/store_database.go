@@ -14,6 +14,26 @@ import (
 	"github.com/thesyncim/vibedb/internal/tablename"
 )
 
+func hasSuffixFoldASCII(s, suffix string) bool {
+	if len(s) < len(suffix) {
+		return false
+	}
+	tail := s[len(s)-len(suffix):]
+	for i := range len(suffix) {
+		a, b := tail[i], suffix[i]
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
 // Multi-table durable reads.
 //
 // A durable Table publishes each new state through one atomic pointer
@@ -475,7 +495,7 @@ func validateDatabaseLayout(root *os.Root, items []fs.DirEntry) error {
 		_, primary := tablename.Decode(base)
 		_, journal := tablename.DecodeJournal(base)
 		if !primary && !journal {
-			if strings.HasSuffix(strings.ToLower(base), collectionFileSuffix) {
+			if hasSuffixFoldASCII(base, collectionFileSuffix) {
 				return fmt.Errorf(
 					"%w: %q; recreate the unreleased database",
 					ErrUnsupportedDatabaseLayout, base,

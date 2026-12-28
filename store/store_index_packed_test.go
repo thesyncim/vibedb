@@ -85,7 +85,7 @@ func TestStorePackedIndexDeltaShadowsWholeChunk(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 8 {
-		if err := builder.Append(string(rune('a'+i)), []byte(`{"v":1}`)); err != nil {
+		if err := builder.Append([]byte(string(rune('a'+i))), []byte(`{"v":1}`)); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -354,7 +354,7 @@ func TestRunSnapshotCategoricalGroupFastPath(t *testing.T) {
 		if _, err := set.Append([]byte(doc)); err != nil {
 			t.Fatal(err)
 		}
-		if err := builder.Append(fmt.Sprintf("k%d", i), []byte(doc)); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%d", i)), []byte(doc)); err != nil {
 			t.Fatal(err)
 		}
 	}

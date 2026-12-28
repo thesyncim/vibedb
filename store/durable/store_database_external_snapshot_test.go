@@ -112,7 +112,7 @@ func TestSnapshotTablesSealsDeferredPrimaryBeforeCapture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := builder.Append("k", []byte(`{"v":0}`)); err != nil {
+	if err := builder.Append([]byte("k"), []byte(`{"v":0}`)); err != nil {
 		t.Fatal(err)
 	}
 	built, err := builder.Build()

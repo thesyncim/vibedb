@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"strings"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -30,6 +29,17 @@ var (
 	// (SQLSTATE 40001).
 	ErrBusy = errors.New("vibedb: sequence is contended, retry")
 )
+
+func lowerASCIIBytes(dst []byte, s string) []byte {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
 
 // State is a sequence's definition and position. It is comparable, so a
 // store can hold a write to the exact state it was computed from.
@@ -109,7 +119,8 @@ func (s State) apply(opts sqlast.SequenceOptions, create bool) (State, error) {
 		s.MaxValue = -1
 	}
 	if s.MaxValue < low || s.MaxValue > high {
-		return State{}, fmt.Errorf("%w: MAXVALUE (%d) is out of range for sequence data type %s", ErrInvalid, s.MaxValue, strings.ToLower(s.DataType))
+		var buf [32]byte
+		return State{}, fmt.Errorf("%w: MAXVALUE (%d) is out of range for sequence data type %s", ErrInvalid, s.MaxValue, lowerASCIIBytes(buf[:0], s.DataType))
 	}
 	switch {
 	case opts.HasMinValue:
@@ -120,7 +131,8 @@ func (s State) apply(opts sqlast.SequenceOptions, create bool) (State, error) {
 		s.MinValue = 1
 	}
 	if s.MinValue < low || s.MinValue > high {
-		return State{}, fmt.Errorf("%w: MINVALUE (%d) is out of range for sequence data type %s", ErrInvalid, s.MinValue, strings.ToLower(s.DataType))
+		var buf [32]byte
+		return State{}, fmt.Errorf("%w: MINVALUE (%d) is out of range for sequence data type %s", ErrInvalid, s.MinValue, lowerASCIIBytes(buf[:0], s.DataType))
 	}
 	if s.MinValue >= s.MaxValue {
 		return State{}, fmt.Errorf("%w: MINVALUE (%d) must be less than MAXVALUE (%d)", ErrInvalid, s.MinValue, s.MaxValue)

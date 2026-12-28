@@ -60,7 +60,7 @@ func TestFilePrimaryChurnQualification(t *testing.T) {
 	// delete+reinsert draws from.
 	for id := 0; id < universe; id += 2 {
 		value := primaryChurnValue(nil, 0)
-		if err := builder.Append(primaryChurnKey(id), value); err != nil {
+		if err := builder.Append([]byte(primaryChurnKey(id)), value); err != nil {
 			t.Fatalf("append id %d: %v", id, err)
 		}
 		oracle[id] = value
@@ -304,7 +304,7 @@ func BenchmarkFilePrimaryChurn(b *testing.B) {
 	oracle := make(map[int][]byte, present)
 	for id := 0; id < universe; id += 2 {
 		value := primaryChurnValue(nil, 0)
-		if err := builder.Append(primaryChurnKey(id), value); err != nil {
+		if err := builder.Append([]byte(primaryChurnKey(id)), value); err != nil {
 			b.Fatal(err)
 		}
 		oracle[id] = value

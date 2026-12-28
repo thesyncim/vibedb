@@ -53,11 +53,36 @@ func CallsFunction(expr string) string {
 			name = builtin
 		} else if name = localFunction(tok.text); name == "" {
 			// The caller retains the spelling of an arbitrary user function.
-			name = strings.ToLower(tok.text)
+			name = lowerASCIIIfNeeded(tok.text)
 		}
 		return false
 	})
 	return name
+}
+
+func lowerASCIIIfNeeded(s string) string {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 0x80 {
+			return strings.ToLower(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			out := make([]byte, len(s))
+			copy(out, s[:i])
+			for j := i; j < len(s); j++ {
+				ch := s[j]
+				if ch >= 0x80 {
+					return strings.ToLower(s)
+				}
+				if ch >= 'A' && ch <= 'Z' {
+					ch += 'a' - 'A'
+				}
+				out[j] = ch
+			}
+			return string(out)
+		}
+	}
+	return s
 }
 
 // scanExpression calls visit with every token of expr and its neighbors until

@@ -214,7 +214,7 @@ func TestStoreSchemaMutationBuilderAndSnapshotAtomicity(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := builder.Append(
-		"bad", []byte(`{"id":1,"profile":{}}`),
+		[]byte("bad"), []byte(`{"id":1,"profile":{}}`),
 	); !errors.Is(err, ErrSchemaViolation) {
 		t.Fatalf("builder invalid Append = %v", err)
 	}
@@ -222,7 +222,7 @@ func TestStoreSchemaMutationBuilderAndSnapshotAtomicity(t *testing.T) {
 		t.Fatalf("builder consumed rejected row: %d", builder.Len())
 	}
 	if err := builder.Append(
-		"bad", []byte(`{"id":2,"profile":{"name":"ok"}}`),
+		[]byte("bad"), []byte(`{"id":2,"profile":{"name":"ok"}}`),
 	); err != nil {
 		t.Fatal(err)
 	}

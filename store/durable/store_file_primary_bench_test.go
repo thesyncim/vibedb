@@ -25,7 +25,7 @@ func openBenchPrimaryPutTable(
 	}
 	for at := range count {
 		if err := builder.Append(
-			benchReadKey(at), benchReadDocument(at),
+			[]byte(benchReadKey(at)), benchReadDocument(at),
 		); err != nil {
 			tb.Fatal(err)
 		}
@@ -224,7 +224,7 @@ func openBenchPrimaryReadTable(
 	}
 	for at := range count {
 		if err := builder.Append(
-			benchReadKey(at), benchReadDocument(at),
+			[]byte(benchReadKey(at)), benchReadDocument(at),
 		); err != nil {
 			tb.Fatal(err)
 		}

@@ -166,7 +166,7 @@ func openNativeCapabilityFixture(
 		t.Fatal(err)
 	}
 	for i, key := range []string{"a", "b", "c", "d"} {
-		if err := builder.Append(key, nativeCapabilityDoc("old", i)); err != nil {
+		if err := builder.Append([]byte(key), nativeCapabilityDoc("old", i)); err != nil {
 			t.Fatal(err)
 		}
 	}

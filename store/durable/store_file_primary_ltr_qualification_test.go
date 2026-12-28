@@ -200,7 +200,7 @@ func primaryLTRBuild(
 	document := make([]byte, 0, primaryLTRDocumentBytes)
 	for row := range records {
 		document = primaryLTRDocument(document[:0], row)
-		if err := builder.Append(primaryLTRKey(row), document); err != nil {
+		if err := builder.Append([]byte(primaryLTRKey(row)), document); err != nil {
 			t.Fatalf("append row %d: %v", row, err)
 		}
 	}

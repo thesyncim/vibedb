@@ -92,7 +92,7 @@ func buildWireShape(tb testing.TB, shape colwiretest.Shape, rows int) *store.Tab
 	}
 	for i, row := range colwiretest.Spelled(shape, rows, 7) {
 		key, doc := wireRow(i, row)
-		if err := builder.Append(key, doc); err != nil {
+		if err := builder.Append([]byte(key), doc); err != nil {
 			tb.Fatal(err)
 		}
 	}

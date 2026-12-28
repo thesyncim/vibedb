@@ -730,7 +730,7 @@ func TestStoreChunkRetainsNoIngestScratch(t *testing.T) {
 		want := make(map[string]string, 10)
 		for i := range 10 {
 			key := fmt.Sprintf("k%d", i)
-			if err := builder.Append(key, []byte(doc(i))); err != nil {
+			if err := builder.Append([]byte(key), []byte(doc(i))); err != nil {
 				t.Fatal(err)
 			}
 			want[key] = doc(i)

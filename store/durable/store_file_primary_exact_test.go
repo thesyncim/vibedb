@@ -28,7 +28,7 @@ func TestCreateFromPrimaryExactIndex(t *testing.T) {
 			nil, `{"country":"c%03d","active":%t,"row":%d}`,
 			row%100, row&1 == 0, row,
 		)
-		if err := builder.Append(fmt.Sprintf("k%05d", row), raw); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%05d", row)), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -148,7 +148,7 @@ func TestPrimaryExactIndexMutable(t *testing.T) {
 	}
 	for row := range 512 {
 		raw := fmt.Appendf(nil, `{"country":"c%02d","row":%d}`, row%20, row)
-		if err := builder.Append(fmt.Sprintf("k%04d", row), raw); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%04d", row)), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -256,7 +256,7 @@ func TestCreateFromPrimaryExactIndexDeterministic(t *testing.T) {
 			nil, `{"country":"c%03d","active":%t,"row":%d}`,
 			row%100, row&1 == 0, row,
 		)
-		if err := builder.Append(fmt.Sprintf("k%05d", row), raw); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%05d", row)), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -313,7 +313,7 @@ func TestPrimaryExactIndexUnifiedLeafFormat(t *testing.T) {
 				`"tier":"standard","region":"eu-west-1","name":"row %d"}`,
 			at, at%997, at%3 == 0, at)
 		if err := builder.Append(
-			fmt.Sprintf("primary-key-%09d", at), raw,
+			[]byte(fmt.Sprintf("primary-key-%09d", at)), raw,
 		); err != nil {
 			t.Fatal(err)
 		}
@@ -452,7 +452,7 @@ func BenchmarkPrimaryExactLookupIteration(b *testing.B) {
 	const documents = 10_000
 	for row := range documents {
 		raw := fmt.Appendf(nil, `{"country":"c%03d","row":%d}`, row%100, row)
-		if err := builder.Append(fmt.Sprintf("k%05d", row), raw); err != nil {
+		if err := builder.Append([]byte(fmt.Sprintf("k%05d", row)), raw); err != nil {
 			b.Fatal(err)
 		}
 	}

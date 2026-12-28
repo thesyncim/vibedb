@@ -239,12 +239,13 @@ var (
 	registry = func() bytemap.Table[uint32] {
 		var t bytemap.Table[uint32]
 		t.Reserve(len(definitions))
+		var buf [64]byte
 		for i := range definitions {
-			key := strings.ToLower(definitions[i].Name)
-			if t.HasString(key) {
+			key := appendLowerASCII(buf[:0], definitions[i].Name)
+			if t.Has(key) {
 				panic("settings: duplicate definition " + definitions[i].Name)
 			}
-			t.PutString(key, uint32(i))
+			t.Put(key, uint32(i))
 		}
 		return t
 	}()
@@ -254,11 +255,73 @@ var (
 			out[i] = &definitions[i]
 		}
 		slices.SortFunc(out, func(a, b *Setting) int {
-			return strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name))
+			return compareFoldASCII(a.Name, b.Name)
 		})
 		return out
 	}()
 )
+
+func lowerASCIIIfNeeded(s string) string {
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			var buf [64]byte
+			out := buf[:0]
+			if len(s) > len(buf) {
+				out = make([]byte, 0, len(s))
+			}
+			out = append(out, s[:i]...)
+			for j := i; j < len(s); j++ {
+				ch := s[j]
+				if ch >= 'A' && ch <= 'Z' {
+					ch += 'a' - 'A'
+				}
+				out = append(out, ch)
+			}
+			return string(out)
+		}
+	}
+	return s
+}
+
+func appendLowerASCII(dst []byte, s string) []byte {
+	dst = dst[:0]
+	for i := range len(s) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		dst = append(dst, c)
+	}
+	return dst
+}
+
+func compareFoldASCII(a, b string) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+	}
+	switch {
+	case len(a) < len(b):
+		return -1
+	case len(a) > len(b):
+		return 1
+	default:
+		return 0
+	}
+}
 
 // Lookup finds a registered setting by its case-insensitive name.
 func Lookup(name string) (*Setting, bool) {
@@ -285,9 +348,6 @@ func Lookup(name string) (*Setting, bool) {
 			}
 			return nil, false
 		}
-	}
-	if idx, ok := registry.GetString(strings.ToLower(name)); ok {
-		return &definitions[idx], true
 	}
 	return nil, false
 }

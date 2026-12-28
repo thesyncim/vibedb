@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -100,7 +101,7 @@ func (b *Builder) Len() int {
 // Append validates and copies one unique keyed document. The caller may reuse
 // key and src after return. A duplicate key, invalid JSON, closed builder, or
 // exhausted chunk address space changes no committed row.
-func (b *Builder) Append(key string, src []byte) error {
+func (b *Builder) Append(key, src []byte) error {
 	if b == nil || b.closed {
 		return ErrBuilderClosed
 	}
@@ -110,7 +111,7 @@ func (b *Builder) Append(key string, src []byte) error {
 	if b.current != nil && uint64(len(key)) > uint64(^uint32(0))-uint64(len(b.current.keyBytes)) {
 		return ErrCheckpointTooLarge
 	}
-	hash := maphash.String(b.seed, key)
+	hash := maphash.Bytes(b.seed, key)
 	if b.keyTable.contains(b, hash, key) {
 		return fmt.Errorf("%w %q", ErrDuplicateKey, key)
 	}
@@ -515,7 +516,7 @@ type storeBuilderKeyTable struct {
 	slots []uint64
 }
 
-func (t *storeBuilderKeyTable) contains(b *Builder, hash uint64, key string) bool {
+func (t *storeBuilderKeyTable) contains(b *Builder, hash uint64, key []byte) bool {
 	if len(t.slots) == 0 {
 		return false
 	}
@@ -530,7 +531,7 @@ func (t *storeBuilderKeyTable) contains(b *Builder, hash uint64, key string) boo
 			continue
 		}
 		stored, ok := b.keyBytesAt((packed & storeBuilderKeyOrdinalMask) - 1)
-		if ok && string(stored) == key {
+		if ok && bytes.Equal(stored, key) {
 			return true
 		}
 	}

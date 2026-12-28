@@ -11,6 +11,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
+	"github.com/thesyncim/vibejson/x/byteview"
 	"github.com/thesyncim/vibejson/x/jsoncmp"
 )
 
@@ -590,7 +591,7 @@ func (s Snapshot) AppendLiveMasks(dst []Mask) []Mask {
 // AppendIndexKeys is [Snapshot.AppendIndexRows] with key materialization.
 func (s Snapshot) AppendIndexKeys(dst []string, name string, values ...vibejson.Index) ([]string, error) {
 	err := s.visitIndexMatches(name, values, func(_ uint32, chunk *Chunk, slot int) {
-		dst = append(dst, chunk.Key(slot))
+		dst = append(dst, byteview.String(chunk.KeyBytes(slot)))
 	})
 	return dst, err
 }

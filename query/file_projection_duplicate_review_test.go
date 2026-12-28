@@ -36,7 +36,7 @@ func TestFileProjectionDuplicateReview(t *testing.T) {
 	}
 	for row, test := range cases {
 		key := fmt.Sprintf("%04d", row)
-		if err := builder.Append(key, fmt.Appendf(nil, `{"id":%q,%s}`, key, test.fields)); err != nil {
+		if err := builder.Append([]byte(key), fmt.Appendf(nil, `{"id":%q,%s}`, key, test.fields)); err != nil {
 			t.Fatal(err)
 		}
 	}
