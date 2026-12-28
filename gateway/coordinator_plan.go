@@ -32,16 +32,24 @@ type coordinatorSourcePlan struct {
 // planCoordinator is shared by execution and EXPLAIN. Every physical source is
 // routed from its complete consumer domain before any shard is contacted.
 func (e *Executor) planCoordinator(ctx context.Context, snap *Snapshot, q Query, prepared *PreparedPlan, profile Profile, args []any) (*coordinatorSourcePlan, error) {
-	return e.planCoordinatorSources(ctx, snap, q, prepared, profile, args, e.coordinatorSources(prepared.statement.Select))
+	sources, _ := e.coordinatorSources(prepared.statement.Select)
+	return e.planCoordinatorSources(ctx, snap, q, prepared, profile, args, sources)
 }
 
-// coordinatorSources decides how the shards send the tables of stmt.
-func (e *Executor) coordinatorSources(stmt *sqlast.SelectStmt) coordinatorSources {
-	var live []coordinatorLiveTable
+// coordinatorSources decides how the shards send the tables of stmt. The
+// second result is available only when every source projects known columns.
+func (e *Executor) coordinatorSources(stmt *sqlast.SelectStmt) (coordinatorSources, coordinatorLiveTables) {
+	var live coordinatorLiveTables
 	if !e.wholeDocuments {
 		live = coordinatorLiveColumns(stmt)
 	}
-	return newCoordinatorSources(coordinatorPhysicalTables(stmt), live)
+	sources := newCoordinatorSources(coordinatorPhysicalTables(stmt), live)
+	for _, cols := range sources.columns {
+		if cols == nil {
+			return sources, nil
+		}
+	}
+	return sources, live
 }
 
 func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q Query, prepared *PreparedPlan, profile Profile, args []any, sources coordinatorSources) (*coordinatorSourcePlan, error) {
@@ -86,7 +94,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 		g := findOrAddGroup(placement.Distribution)
 		g.indices = append(g.indices, i)
 	}
-	constraints, err := coordinatorConstraints(snap, prepared.statement.Select, args)
+	constraints, err := snap.coordinatorConstraints(prepared.statement.Select, args)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +114,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 	var descBuf [512]byte
 	desc := append(descBuf[:0], "CoordinatorQuery (shared SQL engine; bounded source materialization)"...)
 	var joinPlanPtr *queryplanner.JoinTreePlan
-	if jp, ok := optimizeCoordinatorJoinPlan(snap, prepared.statement.Select, profile); ok && jp.Root != nil {
+	if jp, ok := snap.optimizeCoordinatorJoinPlan(prepared.statement.Select, profile); ok && jp.Root != nil {
 		joinPlanPtr = &jp
 		leaves := jp.Root.Leaves()
 		desc = append(desc, "\n  JoinPlan algorithm="...)
@@ -135,7 +143,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 		desc = append(desc, ']')
 	}
 	var distJoinPlanPtr *DistributedPhysicalPlan
-	if dp, ok := planCoordinatorDistributedPhysicalJoin(snap, prepared.statement.Select, profile); ok && dp.Root >= 0 {
+	if dp, ok := snap.planCoordinatorDistributedPhysicalJoin(prepared.statement.Select, profile); ok && dp.Root >= 0 {
 		distJoinPlanPtr = &dp
 		for i := int16(0); i < dp.Len; i++ {
 			node := &dp.Nodes[i]
@@ -165,7 +173,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 		desc = strconv.AppendInt(desc, int64(len(twoStageSpec.Aggs)), 10)
 		desc = append(desc, " wire=XCB2"...)
 	}
-	winMode, hasWindow := planCoordinatorWindowMode(snap, prepared.statement.Select)
+	winMode, hasWindow := snap.planCoordinatorWindowMode(prepared.statement.Select)
 	if hasWindow {
 		if winMode == WindowModeAligned {
 			desc = append(desc, "\n  AlignedWindow mode="...)
@@ -324,7 +332,7 @@ func (e *Executor) planCoordinatorSources(ctx context.Context, snap *Snapshot, q
 				all.calls = append(all.calls, call)
 			}
 			routed.calls = nil
-			releasePlan(routed)
+			routed.release()
 		}
 	}
 

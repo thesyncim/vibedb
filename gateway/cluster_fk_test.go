@@ -38,7 +38,7 @@ func TestCreateTableSelfForeignKeyValidation(t *testing.T) {
 		if err := ValidateClusterCreateTableForeignKeys(nil, stmt.CreateTable); !errors.Is(err, tc.want) {
 			t.Errorf("catalog validation of %q returned %v, want %v", tc.definition, err, tc.want)
 		}
-		if err := validateShadowCreateTableForeignKeys(nil, stmt.CreateTable); !errors.Is(err, tc.want) {
+		if err := (*sessionDDLState)(nil).validateCreateTableForeignKeys(stmt.CreateTable); !errors.Is(err, tc.want) {
 			t.Errorf("transactional validation of %q returned %v, want %v", tc.definition, err, tc.want)
 		}
 	}

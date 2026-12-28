@@ -15,20 +15,17 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // Borrow immutable profile fields from the pinned snapshot.
-func distributedInsertMeta(snap *Snapshot, table string) ([]string, int) {
+func (snap *Snapshot) distributedInsertMeta(table string) ([]string, int) {
 	pointers, limit := fallbackPrimaryPointers, defaultDistributedMaxDocBytes
-	if entry, ok := snap.replicatedTableAtBytes(byteview.Bytes(table)); ok {
-		if p, ok := snap.replicatedTableProfileAt(entry); ok {
-			if len(p.PrimaryKeys) > 0 {
-				pointers = p.PrimaryKeys
-			}
-			if p.MaxDocumentBytes > 0 {
-				limit = int(p.MaxDocumentBytes)
-			}
+	if profile, ok := snap.replicatedTableProfile(table); ok {
+		if len(profile.PrimaryKeys) > 0 {
+			pointers = profile.PrimaryKeys
+		}
+		if profile.MaxDocumentBytes > 0 {
+			limit = int(profile.MaxDocumentBytes)
 		}
 	}
 	return pointers, limit
@@ -63,9 +60,9 @@ func (s *DistributedTxSession) execInsertRows(
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
-	pkPointers, maxDocBytes := distributedInsertMeta(snap, table)
+	pkPointers, maxDocBytes := snap.distributedInsertMeta(table)
 
-	globalIndexes, err := compileTableGlobalIndexes(snap, table)
+	globalIndexes, err := snap.compileTableGlobalIndexes(table)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}

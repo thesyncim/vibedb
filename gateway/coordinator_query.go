@@ -174,8 +174,8 @@ func (e *Executor) queryCoordinator(ctx context.Context, snap *Snapshot, q Query
 	if err != nil {
 		return nil, err
 	}
-	sources := e.coordinatorSources(prepared.statement.Select)
-	compiled, err := query.PrepareTableBatchJoin(q.SQL, prepared.statement.Select, types, sources.joinColumns())
+	sources, live := e.coordinatorSources(prepared.statement.Select)
+	compiled, err := live.prepareJoin(q.SQL, prepared.statement.Select, types)
 	if err != nil {
 		return nil, err
 	}
@@ -774,7 +774,7 @@ func optimizeCoordinatorStatementJoins(
 				hasActual = true
 			}
 		}
-		stats, ok := coordinatorJoinTableStats(snap, table, actualRows, hasActual)
+		stats, ok := snap.coordinatorJoinTableStats(table, actualRows, hasActual)
 		if !ok {
 			return queryplanner.JoinTableStats{}, false, false
 		}
@@ -782,8 +782,7 @@ func optimizeCoordinatorStatementJoins(
 	})
 }
 
-func coordinatorJoinTableStats(
-	snap *Snapshot,
+func (snap *Snapshot) coordinatorJoinTableStats(
 	table string,
 	actualRows int,
 	hasActual bool,

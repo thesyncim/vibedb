@@ -48,7 +48,7 @@ func (reader *ReplicatedDataReader) ReadSQLBatch(
 	ctx context.Context,
 	request ReplicatedSQLBatchReadRequest,
 ) (ReplicatedTableScatterReadResult, error) {
-	if err := validateReplicatedSQLBatchReadRequest(reader, ctx, request); err != nil {
+	if err := reader.validateSQLBatchRead(ctx, request); err != nil {
 		return ReplicatedTableScatterReadResult{}, err
 	}
 	result, generation, err := reader.readSQLBatchPinned(ctx, request)
@@ -83,8 +83,7 @@ func (reader *ReplicatedDataReader) ReadSQLBatch(
 	return result, err
 }
 
-func validateReplicatedSQLBatchReadRequest(
-	reader *ReplicatedDataReader,
+func (reader *ReplicatedDataReader) validateSQLBatchRead(
 	ctx context.Context,
 	request ReplicatedSQLBatchReadRequest,
 ) error {

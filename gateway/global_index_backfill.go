@@ -171,7 +171,7 @@ func (e *Executor) RunGlobalIndexBackfillTask(
 		program.baseManifest.Version() != task.BaseRoutingVersion {
 		return nil, ErrIndexBackfillTask
 	}
-	baseTarget, baseAddress, err := resolveBackfillBaseTarget(snapshot, program, task)
+	baseTarget, baseAddress, err := snapshot.resolveBackfillBaseTarget(program, task)
 	if err != nil {
 		return nil, err
 	}
@@ -214,8 +214,7 @@ func (e *Executor) RunGlobalIndexBackfillTask(
 	}, nil
 }
 
-func resolveBackfillBaseTarget(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) resolveBackfillBaseTarget(
 	program GlobalIndexProgram,
 	task GlobalIndexBackfillTask,
 ) (distribution.Target, string, error) {

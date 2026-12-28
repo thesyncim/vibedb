@@ -271,7 +271,7 @@ func newParticipantScriptFixture(t *testing.T, onPropose func(int, *shardservice
 
 func bumpSnapshotGeneration(t *testing.T, base *Snapshot) *Snapshot {
 	t.Helper()
-	state, err := initialCatalogState(base)
+	state, err := base.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +283,7 @@ func bumpSnapshotGeneration(t *testing.T, base *Snapshot) *Snapshot {
 	if err != nil {
 		t.Fatal(err)
 	}
-	advanced, err := advanceCatalogState(state, next)
+	advanced, err := state.advanceCatalogState(next)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestReplicatedBackfillRemoteChunkPropagatesCleanupError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, ok := snapshotReplicatedTableProfile(snapshot, "messages")
+	profile, ok := snapshot.replicatedTableProfile("messages")
 	if !ok {
 		t.Fatal("missing messages profile")
 	}

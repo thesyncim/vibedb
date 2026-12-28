@@ -260,7 +260,7 @@ func (session *NativeSession) persistAbandonedPending() error {
 	return nil
 }
 
-func sessionStateError(session *NativeSession) error {
+func (session *NativeSession) stateError() error {
 	if session != nil && session.pending {
 		return ErrNativeCommandPending
 	}

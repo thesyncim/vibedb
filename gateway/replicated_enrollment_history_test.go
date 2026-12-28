@@ -11,7 +11,7 @@ import (
 )
 
 func TestEnrollmentHistoryKeepsServingAndEnrolledBootstrapEvidence(t *testing.T) {
-	_, _, snapshot := newCatalogAuthorityFixtureWithDescriptor(t, testReplicatedCatalogEnrollTarget)
+	_, _, snapshot := newCatalogAuthorityFixtureWithDescriptor(t, (*ReplicatedShardDescriptor).enrollTestTarget)
 	descriptor := snapshot.ReplicatedShardDescriptors()[0]
 	serving := enrollmentHistoryTestIntent(t, 1, descriptor, descriptor.Replicas[0], EnrollmentComplete)
 	enrolled := enrollmentHistoryTestIntent(t, 2, descriptor, *descriptor.EnrolledTarget, EnrollmentComplete)
@@ -24,7 +24,7 @@ func TestEnrollmentHistoryKeepsServingAndEnrolledBootstrapEvidence(t *testing.T)
 	}
 	terminal := enrollmentHistoryTestIntent(t, 0, descriptor, *descriptor.EnrolledTarget, EnrollmentCancelled)
 	terminalRecord := enrollmentHistoryTestRecord(t, terminal)
-	plan, err := planEnrollmentHistory(snapshot, history, terminal, scalingDigest(terminalRecord.raw))
+	plan, err := snapshot.planEnrollmentHistory(history, terminal, scalingDigest(terminalRecord.raw))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestEnrollmentHistoryKeepsServingAndEnrolledBootstrapEvidence(t *testing.T)
 }
 
 func TestEnrollmentHistoryPinsOnlyTheExactCatalogTarget(t *testing.T) {
-	_, _, snapshot := newCatalogAuthorityFixtureWithDescriptor(t, testReplicatedCatalogEnrollTarget)
+	_, _, snapshot := newCatalogAuthorityFixtureWithDescriptor(t, (*ReplicatedShardDescriptor).enrollTestTarget)
 	descriptor := snapshot.ReplicatedShardDescriptors()[0]
 	for _, placement := range []struct {
 		name   string
@@ -75,7 +75,7 @@ func TestEnrollmentHistoryPinsOnlyTheExactCatalogTarget(t *testing.T) {
 			t.Run(placement.name+"/"+change.name, func(t *testing.T) {
 				candidate := enrollmentHistoryTestIntent(t, 1, descriptor, placement.target, EnrollmentComplete)
 				change.mutate(&candidate)
-				enrollmentHistoryTestProofs(&candidate)
+				candidate.historyTestProofs()
 				history := []enrollmentHistoryRecord{enrollmentHistoryTestRecord(t, candidate)}
 				for index := range maxEnrollmentHistory - 1 {
 					history = append(history, enrollmentHistoryTestRecord(t,
@@ -83,7 +83,7 @@ func TestEnrollmentHistoryPinsOnlyTheExactCatalogTarget(t *testing.T) {
 				}
 				terminal := enrollmentHistoryTestIntent(t, uint64(maxEnrollmentHistory+1), descriptor, placement.target, EnrollmentCancelled)
 				terminalRecord := enrollmentHistoryTestRecord(t, terminal)
-				plan, err := planEnrollmentHistory(snapshot, history, terminal, scalingDigest(terminalRecord.raw))
+				plan, err := snapshot.planEnrollmentHistory(history, terminal, scalingDigest(terminalRecord.raw))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -104,7 +104,7 @@ func TestEnrollmentHistoryRejectsDuplicateLiveBootstrapIdentity(t *testing.T) {
 	first := enrollmentHistoryTestIntent(t, 1, descriptor, descriptor.Replicas[0], EnrollmentComplete)
 	duplicate := enrollmentHistoryTestIntent(t, 2, descriptor, descriptor.Replicas[0], EnrollmentComplete)
 	duplicateRecord := enrollmentHistoryTestRecord(t, duplicate)
-	if _, err := planEnrollmentHistory(snapshot, []enrollmentHistoryRecord{enrollmentHistoryTestRecord(t, first)}, duplicate, scalingDigest(duplicateRecord.raw)); !errors.Is(err, ErrScalingIdentity) {
+	if _, err := snapshot.planEnrollmentHistory([]enrollmentHistoryRecord{enrollmentHistoryTestRecord(t, first)}, duplicate, scalingDigest(duplicateRecord.raw)); !errors.Is(err, ErrScalingIdentity) {
 		t.Fatalf("duplicate current bootstrap identity accepted: %v", err)
 	}
 }
@@ -140,7 +140,7 @@ func TestEnrollmentHistoryTableComparesCertifiedCatalogCut(t *testing.T) {
 		}
 	}
 	peer := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(current), 0xa8)
-	persisted := toPersisted(current)
+	persisted := current.toPersisted()
 	persisted.Generation++
 	if persisted.RequestLedger != nil {
 		persisted.RequestLedger.Generation = persisted.Generation
@@ -274,14 +274,14 @@ func enrollmentHistoryTestIntent(t testing.TB, sequence uint64, descriptor Repli
 	intent.Target = enrollmentHistoryTestIdentity(target)
 	intent.State = state
 	intent.Revision = 6
-	enrollmentHistoryTestProofs(&intent)
+	intent.historyTestProofs()
 	if !intent.Valid() {
 		t.Fatalf("invalid enrollment history fixture: %+v", intent)
 	}
 	return intent
 }
 
-func enrollmentHistoryTestProofs(intent *GroupEnrollmentIntent) {
+func (intent *GroupEnrollmentIntent) historyTestProofs() {
 	if intent.State == EnrollmentCancelled {
 		intent.Proof, intent.Receipt = nil, nil
 		intent.MoveOperationID = [32]byte{}

@@ -84,7 +84,7 @@ func TestDurableRequestRecoveryAutoAbortsDeterministicStuckStalls(t *testing.T) 
 			scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
 				mu.Lock()
 				defer mu.Unlock()
-				return recoveryEntriesIn(topology, identity, entries)
+				return topology.recoveryEntriesIn(identity, entries)
 			}}
 			recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{
 				Topology: topology, Requests: requests, Scanner: scanner, PageSize: 8,
@@ -139,7 +139,7 @@ func TestDurableRequestRecoveryExplicitAbortClearsStuckState(t *testing.T) {
 	scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
 		mu.Lock()
 		defer mu.Unlock()
-		return recoveryEntriesIn(topology, identity, entries)
+		return topology.recoveryEntriesIn(identity, entries)
 	}}
 	// Disable auto-abort first so it parks in state.stuck.
 	recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{
@@ -201,7 +201,7 @@ func TestDurableRequestRecoveryAbortStuckPreservesCommittedCoordinator(t *testin
 		},
 	}
 	scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
-		return recoveryEntriesIn(topology, identity, entries)
+		return topology.recoveryEntriesIn(identity, entries)
 	}}
 	recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{
 		Topology: topology, Requests: requests, Scanner: scanner, PageSize: 8,

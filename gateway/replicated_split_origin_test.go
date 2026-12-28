@@ -74,7 +74,7 @@ func TestReplicatedSplitCreationRoundTripMandatoryAndImmutable(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err = validateReplicatedCatalogTransition(current, next); err == nil {
+			if err = current.validateReplicatedCatalogTransition(next); err == nil {
 				t.Fatal("allocation creation checkpoint rewritten")
 			}
 		})
@@ -138,7 +138,7 @@ func TestReplicatedSplitOriginRoundTripDetachedAndImmutable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = validateReplicatedCatalogTransition(snapshot, next); err == nil {
+	if err = snapshot.validateReplicatedCatalogTransition(next); err == nil {
 		t.Fatal("existing allocation provenance rewritten")
 	}
 	for name, mutate := range map[string]func(*ReplicatedSplitOrigin){
@@ -190,7 +190,7 @@ func TestReplicatedCatalogNativeLeaderRetainsPeerAndRejectsCrossReplicaAlias(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = validateReplicatedCatalogTransition(snapshot, next); err == nil {
+	if err = snapshot.validateReplicatedCatalogTransition(next); err == nil {
 		t.Fatal("peer/native role swap accepted during reload")
 	}
 }

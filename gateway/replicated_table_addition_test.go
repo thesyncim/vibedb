@@ -257,7 +257,7 @@ func TestTableProvisionCanonicalEnvelope(t *testing.T) {
 	_, _, fragment := newTableRegistrationFixture(t)
 	legacy := struct {
 		TableProvision persistedCatalog `json:"table_provision"`
-	}{toPersisted(fragment)}
+	}{fragment.toPersisted()}
 	want, err := vibejson.Marshal(&legacy)
 	if err != nil {
 		t.Fatal(err)

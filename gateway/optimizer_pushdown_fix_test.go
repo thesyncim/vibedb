@@ -417,7 +417,7 @@ func TestRF3RepartitionGroupBySelectedAndExecuted(t *testing.T) {
 	if !pl.repartition {
 		t.Fatalf("expected pl.repartition == true on RF3 high-cardinality GROUP BY, physical plan:\n%s", pl.physical)
 	}
-	releasePlan(pl)
+	pl.release()
 
 	// Verify EXPLAIN selects repartition cleanly (previously failed with ErrNoPlan).
 	exp, err := exec.Explain(t.Context(), q)
@@ -676,7 +676,7 @@ func TestCoordinatorPathComparisonPruningEquivPropagationAndPreparedPushdown(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	constraints, err := coordinatorConstraints(snap, prepAndPath.statement.Select, nil)
+	constraints, err := snap.coordinatorConstraints(prepAndPath.statement.Select, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -696,7 +696,7 @@ func TestCoordinatorPathComparisonPruningEquivPropagationAndPreparedPushdown(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	orConstraints, err := coordinatorConstraints(snap, prepOrPath.statement.Select, nil)
+	orConstraints, err := snap.coordinatorConstraints(prepOrPath.statement.Select, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -864,7 +864,7 @@ func runFullMemoOptimizerForParity(
 	candidateRows int,
 ) (*queryplanner.Plan, queryplanner.OptimizerStatistics, error) {
 	const privateID queryplanner.PrivateID = 1
-	scanRows, scanBytes, outputRows, rowBytes := distributedEstimates(snap, bound, route)
+	scanRows, scanBytes, outputRows, rowBytes := snap.distributedEstimates(bound, route)
 	if indexLookup && candidateRows >= 0 {
 		scanRows = float64(candidateRows)
 		scanBytes = boundedProduct(scanRows, max(1, rowBytes))
@@ -1095,7 +1095,7 @@ func TestCoordinatorJoinPlanPopulatesUniqueKeysAndIndexes(t *testing.T) {
 
 	// Verify helper populates UniqueKeys and Indexes directly.
 	var custSpec queryplanner.JoinRelationSpec
-	populateCoordinatorJoinRelationMetadata(snap, "customers", &custSpec)
+	snap.populateCoordinatorJoinRelationMetadata("customers", &custSpec)
 	hasPK := false
 	hasEmailUK := false
 	for _, uk := range custSpec.UniqueKeys {
@@ -1129,7 +1129,7 @@ func TestCoordinatorJoinPlanPopulatesUniqueKeysAndIndexes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jp, ok := optimizeCoordinatorJoinPlan(snap, prepPK.statement.Select, DefaultProfiles()[ClassBatch])
+	jp, ok := snap.optimizeCoordinatorJoinPlan(prepPK.statement.Select, DefaultProfiles()[ClassBatch])
 	if !ok || jp.Root == nil {
 		t.Fatal("expected DPhyp JoinTreePlan")
 	}

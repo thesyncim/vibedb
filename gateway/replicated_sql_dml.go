@@ -127,8 +127,7 @@ func (p *PreparedPlan) bindGlobalIndexInsertDocuments(
 	return nil
 }
 
-func isReplicatedExactPKUpdate(
-	prepared *PreparedPlan,
+func (prepared *PreparedPlan) isReplicatedExactPKUpdate(
 	bound *BoundWritePlan,
 	primaryKeys []string,
 ) bool {
@@ -144,8 +143,7 @@ func isReplicatedExactPKUpdate(
 	return ok
 }
 
-func isReplicatedFinitePKDelete(
-	prepared *PreparedPlan,
+func (prepared *PreparedPlan) isReplicatedFinitePKDelete(
 	bound *BoundWritePlan,
 	primaryKeys []string,
 ) bool {

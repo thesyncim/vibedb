@@ -336,7 +336,7 @@ func consumeReducedPartition(
 				if vztView.ShouldSkipChunk() || vztView.RowCount == 0 {
 					continue
 				}
-				payloadBytes, err := decodeVZT1FrameToRows(&vztView, columns, &block, &vztCols, &vztArena)
+				payloadBytes, err := vztView.decodeRows(columns, &block, &vztCols, &vztArena)
 				if err != nil {
 					return errors.Join(ErrMergeSchema, err)
 				}
@@ -368,11 +368,10 @@ func consumeReducedPartition(
 	}
 }
 
-// decodeVZT1FrameToRows decodes selected rows of a validated VZT1FrameView into
+// decodeRows decodes selected rows of a validated VZT1FrameView into
 // dst using reusable column/byte buffers. String/float payloads are copied into
 // owned arena storage so dst remains valid after the wire buffer is recycled.
-func decodeVZT1FrameToRows(
-	view *VZT1FrameView,
+func (view *VZT1FrameView) decodeRows(
 	wantCols int,
 	dst *colwire.Rows,
 	colBufs *[][]query.Cell,

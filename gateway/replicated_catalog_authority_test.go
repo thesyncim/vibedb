@@ -418,7 +418,7 @@ func TestReplicatedCatalogRouteSeedTrackerCompletesLiveBindingHandoff(t *testing
 	client.state.LeaderID = nextRoute.Replicas[0].Member
 	client.state.Fence.Term++
 	client.mu.Unlock()
-	version, ok := replicaSetVersionForGroup(next, grant.Group)
+	version, ok := next.replicaSetVersionForGroup(grant.Group)
 	if !ok {
 		t.Fatal("first replacement fence missing")
 	}
@@ -461,8 +461,8 @@ func TestReplicatedCatalogRouteSeedTrackerCompletesLiveBindingHandoff(t *testing
 	secondGrant.CatalogGeneration = base.Generation()
 	secondGrant.InitialReplicaSetVersion = nextDescriptor.Command.ReplicaSetVersion
 	secondGrant.InitialVoters = [3]uint64{2, 3, 4}
-	secondGrant.InitialRosterDigest = replicatedCatalogInitialRosterDigest(base, 0)
-	secondGrant.InitialDescriptorDigest = replicatedCatalogInitialDescriptorDigest(base, 0)
+	secondGrant.InitialRosterDigest = base.replicatedCatalogInitialRosterDigest(0)
+	secondGrant.InitialDescriptorDigest = base.replicatedCatalogInitialDescriptorDigest(0)
 	secondGrant.SourceMember = 2
 	secondGrant.TargetMember = 5
 	secondGrant.TargetNode = [16]byte{5}
@@ -496,7 +496,7 @@ func TestReplicatedCatalogRouteSeedTrackerCompletesLiveBindingHandoff(t *testing
 		t.Fatal(err)
 	}
 	secondRoute := catalogRouteFromSnapshot(t, secondNext)
-	if !replicatedCatalogCertifiesInitialGrant(base, secondGrant) {
+	if !base.replicatedCatalogCertifiesInitialGrant(secondGrant) {
 		t.Fatalf("second grant is not certified by base snapshot: grant=%+v descriptor=%+v", secondGrant, nextDescriptor)
 	}
 	if err = authority.PublishMembershipGrant(context.Background(), secondGrant); err != nil {
@@ -682,8 +682,8 @@ func mustLoadReplicatedCatalogRouteSeedActive(
 func TestReplicatedMembershipGrantCatalogWitnessClosesStaleInterleaving(t *testing.T) {
 	authority, client, current := newCatalogAuthorityFixture(t)
 	grant := testReplicatedMembershipGrant(authority.route.Group)
-	grant.InitialRosterDigest = replicatedCatalogInitialRosterDigest(current, 0)
-	grant.InitialDescriptorDigest = replicatedCatalogInitialDescriptorDigest(current, 0)
+	grant.InitialRosterDigest = current.replicatedCatalogInitialRosterDigest(0)
+	grant.InitialDescriptorDigest = current.replicatedCatalogInitialDescriptorDigest(0)
 	config, endpoints, descriptor := testReplicatedCatalogInput(t)
 	next, err := NewSnapshotWithReplicatedMetadata(config, endpoints, current.Generation()+1,
 		nil, nil, []ReplicatedShardDescriptor{descriptor})
@@ -848,7 +848,7 @@ func TestPublishReplicaReplacementAtomicallySettlesCatalogGrantAndPage(t *testin
 		t.Fatalf("grant before source removal=%+v found=%v err=%v", grantResult, found, readErr)
 	}
 
-	publishedVersion, ok := replicaSetVersionForGroup(next, grant.Group)
+	publishedVersion, ok := next.replicaSetVersionForGroup(grant.Group)
 	if !ok {
 		t.Fatal("published replica-set fence is missing")
 	}
@@ -933,8 +933,8 @@ func TestPublishReplicaReplacementAtomicallySettlesCatalogGrantAndPage(t *testin
 	secondGrant.CatalogGeneration = postRemove.Generation()
 	secondGrant.InitialReplicaSetVersion = secondDescriptor.Command.ReplicaSetVersion
 	secondGrant.InitialVoters = [3]uint64{2, 3, 4}
-	secondGrant.InitialRosterDigest = replicatedCatalogInitialRosterDigest(postRemove, 0)
-	secondGrant.InitialDescriptorDigest = replicatedCatalogInitialDescriptorDigest(postRemove, 0)
+	secondGrant.InitialRosterDigest = postRemove.replicatedCatalogInitialRosterDigest(0)
+	secondGrant.InitialDescriptorDigest = postRemove.replicatedCatalogInitialDescriptorDigest(0)
 	secondGrant.SourceMember = 2
 	secondGrant.TargetMember = 5
 	secondGrant.TargetNode = [16]byte{5}
@@ -1026,7 +1026,7 @@ func TestReplicaReplacementCommittedHeadLetsConcurrentStaleGatewaysRefresh(t *te
 			t.Fatalf("gateway %d refresh=%v", index, refreshErr)
 		}
 	}
-	version, ok := replicaSetVersionForGroup(next, grant.Group)
+	version, ok := next.replicaSetVersionForGroup(grant.Group)
 	if !ok {
 		t.Fatal("replacement fence is missing")
 	}
@@ -1089,7 +1089,7 @@ func TestReplicaReplacementPostRemoveRejectsFenceDriftAndStaleObservation(t *tes
 	); err != nil {
 		t.Fatal(err)
 	}
-	version, ok := replicaSetVersionForGroup(next, grant.Group)
+	version, ok := next.replicaSetVersionForGroup(grant.Group)
 	if !ok {
 		t.Fatal("replacement fence is missing")
 	}
@@ -1149,7 +1149,7 @@ func TestReplicaReplacementRefreshRequiresExactCommittedCut(t *testing.T) {
 					t.Fatal(err)
 				}
 				if stage == "post-remove" {
-					version, _ := replicaSetVersionForGroup(next, grant.Group)
+					version, _ := next.replicaSetVersionForGroup(grant.Group)
 					post, err := BuildReplicaReplacementPostRemoveTransition(next, next.Generation()+1, grant, version+1)
 					if err != nil {
 						t.Fatal(err)
@@ -1217,7 +1217,7 @@ func TestReplicaReplacementReceiptIsCanonicalAndBounded(t *testing.T) {
 	if _, err = openReplicaReplacementReceipt(append(append([]byte(nil), raw...), ' ')); !errors.Is(err, ErrReplicatedCatalog) {
 		t.Fatalf("trailing receipt=%v", err)
 	}
-	version, ok := replicaSetVersionForGroup(next, grant.Group)
+	version, ok := next.replicaSetVersionForGroup(grant.Group)
 	if !ok {
 		t.Fatal("replacement fence is missing")
 	}
@@ -1270,8 +1270,8 @@ func TestReplicatedCatalogHeadWitnessCanonicalAndFailClosed(t *testing.T) {
 func TestReplicatedMembershipGrantCanonicalCASUnknownRetryAndRevoke(t *testing.T) {
 	authority, client, current := newCatalogAuthorityFixture(t)
 	grant := testReplicatedMembershipGrant(authority.route.Group)
-	grant.InitialRosterDigest = replicatedCatalogInitialRosterDigest(current, 0)
-	grant.InitialDescriptorDigest = replicatedCatalogInitialDescriptorDigest(current, 0)
+	grant.InitialRosterDigest = current.replicatedCatalogInitialRosterDigest(0)
+	grant.InitialDescriptorDigest = current.replicatedCatalogInitialDescriptorDigest(0)
 	raw, err := appendReplicatedMembershipGrant(nil, grant)
 	if err != nil {
 		t.Fatal(err)
@@ -1665,7 +1665,7 @@ func newRouteSeedCatalogAuthorityFixture(t *testing.T) (
 		config, endpoints, 1, nil, nil, []ReplicatedShardDescriptor{descriptor},
 	)
 	if err == nil {
-		genesis, err = initialCatalogState(genesis)
+		genesis, err = genesis.initialCatalogState()
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -1674,7 +1674,7 @@ func newRouteSeedCatalogAuthorityFixture(t *testing.T) (
 		config, endpoints, 5, nil, nil, []ReplicatedShardDescriptor{descriptor},
 	)
 	if err == nil {
-		current, err = initialCatalogState(current)
+		current, err = current.initialCatalogState()
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -1776,7 +1776,7 @@ func newLiveCatalogRolloverSession(
 	old := authority.session
 	binding, err := NativeSessionJournalBinding(
 		route, old.distribution, old.shard, old.tenant,
-		nativeSessionBaseRelation(old), old.proposalCapability,
+		old.baseRelation(), old.proposalCapability,
 	)
 	if err != nil {
 		t.Fatalf("compute rollover binding: %v", err)
@@ -1845,7 +1845,7 @@ func newCatalogAuthorityFixtureAtGeneration(t *testing.T, prepare func(*Replicat
 	if err != nil {
 		t.Fatal(err)
 	}
-	genesis, err = initialCatalogState(genesis)
+	genesis, err = genesis.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1855,7 +1855,7 @@ func newCatalogAuthorityFixtureAtGeneration(t *testing.T, prepare func(*Replicat
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1950,14 +1950,14 @@ func testCatalogAuthoritySnapshot(t testing.TB, generation uint64) *Snapshot {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err = initialCatalogState(snapshot)
+	snapshot, err = snapshot.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
 	return snapshot
 }
 
-func emptyCatalogAuthorityRows(client *catalogAuthorityClient) {
+func (client *catalogAuthorityClient) clearRows() {
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	for key := range client.rows {
@@ -2019,7 +2019,7 @@ func TestReplicatedCatalogGenesisProofIsCanonicalAndRequired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	divergent, err = initialCatalogState(divergent)
+	divergent, err = divergent.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2055,7 +2055,7 @@ func TestReplicatedCatalogGenesisProofIsCanonicalAndRequired(t *testing.T) {
 
 func TestReplicatedCatalogGenesisUnknownRetrySurvivesAdvanceAndRestart(t *testing.T) {
 	source, client, _ := newCatalogAuthorityFixture(t)
-	emptyCatalogAuthorityRows(client)
+	client.clearRows()
 	genesis := testCatalogAuthoritySnapshot(t, 1)
 	first := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x81)
 	if _, err := first.Read(context.Background()); !errors.Is(err, ErrReplicatedCatalogMissing) {
@@ -2114,7 +2114,7 @@ func TestReplicatedCatalogGenesisUnknownRetrySurvivesAdvanceAndRestart(t *testin
 func TestReplicatedCatalogGenesisConcurrentPublishersConvergeOrConflict(t *testing.T) {
 	t.Run("identical", func(t *testing.T) {
 		source, client, _ := newCatalogAuthorityFixture(t)
-		emptyCatalogAuthorityRows(client)
+		client.clearRows()
 		genesis := testCatalogAuthoritySnapshot(t, 1)
 		first := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x83)
 		second := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x84)
@@ -2143,7 +2143,7 @@ func TestReplicatedCatalogGenesisConcurrentPublishersConvergeOrConflict(t *testi
 
 	t.Run("conflicting", func(t *testing.T) {
 		source, client, _ := newCatalogAuthorityFixture(t)
-		emptyCatalogAuthorityRows(client)
+		client.clearRows()
 		firstGenesis := testCatalogAuthoritySnapshot(t, 1)
 		config, endpoints, descriptor := testReplicatedCatalogInput(t)
 		endpoints["ep-b"] = "127.0.0.1:7999"
@@ -2153,7 +2153,7 @@ func TestReplicatedCatalogGenesisConcurrentPublishersConvergeOrConflict(t *testi
 		if err != nil {
 			t.Fatal(err)
 		}
-		secondGenesis, err = initialCatalogState(secondGenesis)
+		secondGenesis, err = secondGenesis.initialCatalogState()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2184,7 +2184,7 @@ func TestReplicatedCatalogGenesisConcurrentPublishersConvergeOrConflict(t *testi
 
 func TestReplicatedCatalogGenesisPreventsDeletedHeadRecreation(t *testing.T) {
 	source, client, _ := newCatalogAuthorityFixture(t)
-	emptyCatalogAuthorityRows(client)
+	client.clearRows()
 	genesis := testCatalogAuthoritySnapshot(t, 1)
 	authority := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x87)
 	if err := authority.Publish(context.Background(), 0, genesis); err != nil {
@@ -2208,7 +2208,7 @@ func TestReplicatedCatalogGenesisPreventsDeletedHeadRecreation(t *testing.T) {
 
 func TestReplicatedCatalogGenesisReadConvergesAcrossAtomicBootstrap(t *testing.T) {
 	source, client, _ := newCatalogAuthorityFixture(t)
-	emptyCatalogAuthorityRows(client)
+	client.clearRows()
 	genesis := testCatalogAuthoritySnapshot(t, 1)
 	reader := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x88)
 	publisher := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x89)
@@ -2976,7 +2976,7 @@ func TestReplicatedCatalogCutOnceParallelStraddleEdgeCases(t *testing.T) {
 
 	t.Run("genesis_linearized_before_head_refreshes", func(t *testing.T) {
 		source, client, _ := newCatalogAuthorityFixture(t)
-		emptyCatalogAuthorityRows(client)
+		client.clearRows()
 		genesis := testCatalogAuthoritySnapshot(t, 1)
 		reader := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x93)
 		publisher := newCatalogAuthorityPeer(t, source, NewCatalogHolder(nil), 0x94)
@@ -3051,7 +3051,7 @@ func TestReplicatedCatalogPublishParallelStraddleEdgeCases(t *testing.T) {
 
 	t.Run("genesis_linearized_before_head_succeeds", func(t *testing.T) {
 		source, client, _ := newCatalogAuthorityFixture(t)
-		emptyCatalogAuthorityRows(client)
+		client.clearRows()
 		gen1 := testCatalogAuthoritySnapshot(t, 1)
 		gen2 := testCatalogAuthoritySnapshot(t, 2)
 		peerA := newCatalogAuthorityPeer(t, source, NewCatalogHolder(gen1), 0x97)

@@ -234,7 +234,7 @@ func (gw *liveRF3RecordGateway) stageBoth(
 	t *testing.T, h *liveRF3MultiShardHarness, txnID uint64, left, right []byte,
 ) (hlc.Timestamp, []uint64) {
 	t.Helper()
-	ctx, err := serviceauthzContext(h)
+	ctx, err := h.serviceauthzContext()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,7 +269,7 @@ func (gw *liveRF3RecordGateway) stageBoth(
 	return commitTS, participants
 }
 
-func serviceauthzContext(h *liveRF3MultiShardHarness) (context.Context, error) {
+func (h *liveRF3MultiShardHarness) serviceauthzContext() (context.Context, error) {
 	return serviceauthz.WithAuthority(context.Background(), h.userAuth)
 }
 
@@ -299,7 +299,7 @@ func TestLiveRF3ReplicatedRecordCommitSurvivesGatewayLoss(t *testing.T) {
 	h := newLiveRF3MultiShardHarness(t)
 	a := newLiveRF3RecordGateway(t, h, time.Second)
 	b := newLiveRF3RecordGateway(t, h, time.Second)
-	ctx, _ := serviceauthzContext(h)
+	ctx, _ := h.serviceauthzContext()
 
 	commitTS, participants := a.stageBoth(t, h, 1, liveRF3Row(h.leftKey, 11), liveRF3Row(h.rightKey, 12))
 	if err := a.decisions.PutDecision(ctx, distributedtxn.DecisionRecord{
@@ -339,7 +339,7 @@ func TestLiveRF3ReplicatedRecordPushAbortsStalledCommit(t *testing.T) {
 	const lease = time.Second
 	a := newLiveRF3RecordGateway(t, h, lease)
 	b := newLiveRF3RecordGateway(t, h, lease)
-	ctx, _ := serviceauthzContext(h)
+	ctx, _ := h.serviceauthzContext()
 
 	stalled := make(chan struct{})
 	resume := make(chan struct{})
@@ -421,7 +421,7 @@ func TestLiveRF3ReplicatedRecordAbortRecoveryResumesAcrossGateways(t *testing.T)
 	a := newLiveRF3RecordGateway(t, h, time.Second)
 	b := newLiveRF3RecordGateway(t, h, time.Second)
 	c := newLiveRF3RecordGateway(t, h, time.Second)
-	ctx, _ := serviceauthzContext(h)
+	ctx, _ := h.serviceauthzContext()
 
 	_, participants := a.stageBoth(t, h, 1, liveRF3Row(h.leftKey, 21), liveRF3Row(h.rightKey, 22))
 	if err := a.decisions.PutDecision(ctx, distributedtxn.DecisionRecord{
@@ -492,7 +492,7 @@ func TestLiveRF3IntentConflictSettlesOwnerDirectly(t *testing.T) {
 	const lease = time.Second
 	a := newLiveRF3RecordGateway(t, h, lease)
 	b := newLiveRF3RecordGateway(t, h, lease)
-	ctx, err := serviceauthzContext(h)
+	ctx, err := h.serviceauthzContext()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -541,7 +541,7 @@ func TestLiveRF3StageConflictSettlesOwnerDirectly(t *testing.T) {
 	const lease = time.Second
 	a := newLiveRF3RecordGateway(t, h, lease)
 	b := newLiveRF3RecordGateway(t, h, lease)
-	ctx, err := serviceauthzContext(h)
+	ctx, err := h.serviceauthzContext()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -585,7 +585,7 @@ func TestLiveRF3AnchorTouchSettlesLostRecord(t *testing.T) {
 	const lease = time.Second
 	a := newLiveRF3RecordGateway(t, h, lease)
 	b := newLiveRF3RecordGateway(t, h, lease)
-	ctx, err := serviceauthzContext(h)
+	ctx, err := h.serviceauthzContext()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -268,7 +268,7 @@ func (p *columnPagePayload) prepareSQL(table string, pkCols, liveCols []string, 
 	}
 }
 
-func bindParticipantColumnPage(p *columnPagePayload, after []byte, limit int) error {
+func (p *columnPagePayload) bind(after []byte, limit int) error {
 	p.req.Params = p.req.Params[:0]
 	p.raw = p.raw[:0]
 	if len(after) == 0 {
@@ -388,7 +388,7 @@ func (s *ReplicatedShardParticipantStore) ScanColumnPageInto(
 		pld.req.ReadPolicy = shardservice.ReadStrong
 		pld.req.MaxResultBytes = uint64(s.maxScanBytes)
 		pld.req.Deadline, _ = statementDeadline(ctx)
-		if err := bindParticipantColumnPage(pld, after, limit); err != nil {
+		if err := pld.bind(after, limit); err != nil {
 			return nil, err
 		}
 		var queryErr error

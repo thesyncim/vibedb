@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -38,7 +39,9 @@ type coordinatorLiveTable struct {
 	cols  []string
 }
 
-func lookupCoordinatorLiveTable(live []coordinatorLiveTable, table string) ([]string, bool) {
+type coordinatorLiveTables []coordinatorLiveTable
+
+func (live coordinatorLiveTables) lookup(table string) ([]string, bool) {
 	for i := range live {
 		if live[i].table == table {
 			return live[i].cols, true
@@ -47,12 +50,12 @@ func lookupCoordinatorLiveTable(live []coordinatorLiveTable, table string) ([]st
 	return nil, false
 }
 
-func newCoordinatorSources(tables []string, live []coordinatorLiveTable) coordinatorSources {
+func newCoordinatorSources(tables []string, live coordinatorLiveTables) coordinatorSources {
 	s := coordinatorSources{tables: tables, columns: make([][]string, len(tables))}
 	for i, table := range tables {
 		width := 1
-		if columns, ok := lookupCoordinatorLiveTable(live, table); ok && len(columns) <= coordinatorMaxProjectedColumns {
-			s.columns[i] = append([]string{}, columns...)
+		if columns, ok := live.lookup(table); ok && len(columns) <= coordinatorMaxProjectedColumns {
+			s.columns[i] = columns
 			width = len(columns)
 		}
 		s.width = max(s.width, width)
@@ -62,20 +65,17 @@ func newCoordinatorSources(tables []string, live []coordinatorLiveTable) coordin
 	return s
 }
 
-// joinColumns returns every table's live columns, or nil where the shards send
-// whole documents of a table. The map is built solely at the query package
-// call boundary (query.PrepareTableBatchJoin).
-func (s *coordinatorSources) joinColumns() map[string][]string {
-	for i := range s.tables {
-		if s.columns[i] == nil {
-			return nil
-		}
+// prepareJoin converts the projected fields only at the query API boundary.
+// A missing projection means that at least one source needs whole documents.
+func (live coordinatorLiveTables) prepareJoin(text string, tree *sqlast.SelectStmt, types []query.ParameterType) (*query.Statement, error) {
+	if len(live) == 0 {
+		return query.PrepareTableBatchJoin(text, tree, types, nil)
 	}
-	columns := make(map[string][]string, len(s.tables))
-	for i, table := range s.tables {
-		columns[table] = s.columns[i]
+	columns := make(map[string][]string, len(live))
+	for _, source := range live {
+		columns[source.table] = source.cols
 	}
-	return columns
+	return query.PrepareTableBatchJoin(text, tree, types, columns)
 }
 
 // resultColumns is the number of columns a shard returns.
@@ -132,7 +132,7 @@ func (s *coordinatorSources) fragment(table string, index int) string {
 // exactly those top-level columns (including []string{} when zero columns are
 // needed, e.g. SELECT COUNT(*)). Any table missing from the result
 // must fall back to the full document.
-func coordinatorLiveColumns(root *sqlast.SelectStmt) []coordinatorLiveTable {
+func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 	if root == nil {
 		return nil
 	}

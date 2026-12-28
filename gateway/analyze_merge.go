@@ -89,7 +89,7 @@ func mergeShardTableAnalyses(
 				}
 				localDistinct := ca.sketch.estimate(float64(max(nonNull, ca.scannedNonNull)))
 				if !sh.census && ca.scannedNonNull > 0 && nonNull > ca.scannedNonNull {
-					localDistinct = scaleSampledDistinct(localDistinct, float64(ca.scannedNonNull), float64(nonNull), countShardSingletons(ca))
+					localDistinct = scaleSampledDistinct(localDistinct, float64(ca.scannedNonNull), float64(nonNull), ca.countSingletons())
 				}
 				hasNulls := sh.exactRows > nonNull
 				if hasNulls {
@@ -342,7 +342,7 @@ func scaleSampledDistinct(sampleEst Estimate, sampledRows, totalRows, singletons
 	}.Normalize(est)
 }
 
-func countShardSingletons(ca *shardColumnAnalysis) float64 {
+func (ca *shardColumnAnalysis) countSingletons() float64 {
 	if ca == nil {
 		return 0
 	}

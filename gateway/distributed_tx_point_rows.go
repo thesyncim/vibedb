@@ -50,15 +50,15 @@ func (s *DistributedTxSession) tryPointRows(ctx context.Context, compiled *query
 		return true, ErrNoCatalog
 	}
 	table := tree.From[0].Name
-	pointers, _ := distributedInsertMeta(snap, table)
-	if len(pointers) != 1 || strings.Contains(pointers[0], "~") || !s.tableShardedByPrimaryKey(snap, table, pointers) {
+	pointers, _ := snap.distributedInsertMeta(table)
+	if len(pointers) != 1 || strings.Contains(pointers[0], "~") || !snap.tableShardedByPrimaryKey(table, pointers) {
 		return false, nil
 	}
 	scalar, _, ok := extractExactPKFromExpr(tree.Where, strings.TrimPrefix(pointers[0], "/"), args)
 	if !ok {
 		return false, nil
 	}
-	group, _, err := s.routeTableScalar(snap, table, scalar)
+	group, _, err := snap.routeTableScalar(table, scalar)
 	if err != nil {
 		return true, err
 	}

@@ -105,7 +105,7 @@ func (s *postgresSession) prepareDDL(text string, parsed *sqlast.Statement) (pgw
 	}
 	if parsed.Kind == sqlast.KindCreateTable && parsed.CreateTable != nil {
 		if s.txDDL != nil {
-			if err := validateShadowCreateTableForeignKeys(s.txDDL, parsed.CreateTable); err != nil {
+			if err := s.txDDL.validateCreateTableForeignKeys(parsed.CreateTable); err != nil {
 				return nil, err
 			}
 		} else {
@@ -273,7 +273,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 			// Freeze the declared projection now. A view expanded as a CTE
 			// must expose the same columns as its inlined form.
 			reg := s.backend.viewRegistry()
-			if nameSingleRelationStar(reg, s.backend.Executor.catalog.Current(), parsed.CreateView.Query) {
+			if reg.nameSingleRelationStar(s.backend.Executor.catalog.Current(), parsed.CreateView.Query) {
 				named, err := sqlast.AppendSelect(nil, parsed.CreateView.Query)
 				if err != nil {
 					return driver.Result{}, err
@@ -318,7 +318,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 		if err := parser.ParseStatement(&parsed, p.text); err != nil {
 			return driver.Result{}, err
 		}
-		if err := s.executeSequenceDDL(ctx, nil, &parsed); err != nil {
+		if err := s.ddl(nil).executeSequenceDDL(ctx, &parsed); err != nil {
 			return driver.Result{}, err
 		}
 		return driver.Result{}, nil
@@ -395,7 +395,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 					if s.backend.viewRegistry().hasRelation(newName) {
 						return driver.Result{}, fmt.Errorf("%w: relation %q already exists", driver.ErrTableExists, newName)
 					}
-					if s.sequenceExists(nil, newName) {
+					if s.ddl(nil).sequenceExists(newName) {
 						return driver.Result{}, fmt.Errorf("%w: relation %q already exists", driver.ErrTableExists, newName)
 					}
 				}
@@ -414,7 +414,7 @@ func (p *postgresDDLStatement) Exec(ctx context.Context, args []any) (res driver
 			s.endOldLeases()
 		}
 	}
-	return driver.Result{}, s.followTableDDL(ctx, nil, &ddlParsed)
+	return driver.Result{}, s.ddl(nil).followTableDDL(ctx, &ddlParsed)
 }
 
 func (s *postgresSession) validateDDLViewObjectType(parsed *sqlast.Statement) error {

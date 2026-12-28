@@ -16,7 +16,7 @@ import (
 	driver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-// commitTxDDL commits staged cluster DDL alongside any pre-DDL or post-DDL DML,
+// commit publishes staged cluster DDL alongside any pre-DDL or post-DDL DML,
 // strictly obeying the shard-level invariant:
 //
 //	schema-transition=refused-over-active-transaction
@@ -33,12 +33,12 @@ import (
 //     failure, issue compensating DROP TABLE IF EXISTS for every surviving newly
 //     created table so no half-created schema leaks.
 //  5. Commit shadow views and drop sequences.
-func (s *postgresSession) commitTxDDL(
+func (d sessionDDL) commit(
 	ctx context.Context,
-	st *sessionDDLState,
 	dtx *DistributedTxSession,
 	pendingWrites []Query,
 ) (resultErr error) {
+	s, st := d.session, d.state
 	if st == nil {
 		return nil
 	}
@@ -59,11 +59,9 @@ func (s *postgresSession) commitTxDDL(
 	}
 	// Collect catalog DDL SQL statements in execution order and coalesce trivial
 	// CREATE TABLE t; ...; DROP TABLE t; pairs into net no-ops.
-	var rawCatalogSQLs []string
-	for _, op := range st.ops {
-		if op.isCatalogDDL {
-			rawCatalogSQLs = append(rawCatalogSQLs, op.sql)
-		}
+	rawCatalogSQLs := make([]string, len(st.catalogOps))
+	for i := range st.catalogOps {
+		rawCatalogSQLs[i] = st.catalogOps[i].sql
 	}
 	effectiveSQLs, survivingCreatedTables, err := CoalesceClusterDDLBatch(rawCatalogSQLs)
 	if err != nil {
@@ -75,7 +73,7 @@ func (s *postgresSession) commitTxDDL(
 
 	// 1. Preflight catalog-generation CAS conflict check against current catalog.
 	if len(effectiveSQLs) > 0 {
-		if conflictErr := s.checkTxDDLCatalogConflicts(st); conflictErr != nil {
+		if conflictErr := st.checkCatalogConflicts(s.currentClusterSnapshot()); conflictErr != nil {
 			if dtx != nil {
 				_ = dtx.Rollback(context.WithoutCancel(ctx))
 			}
@@ -83,7 +81,7 @@ func (s *postgresSession) commitTxDDL(
 		}
 	}
 
-	undoSequences, err := s.commitSequences(ctx, st)
+	undoSequences, err := d.commitSequences(ctx)
 	rowsCommitted := false
 	defer func() {
 		// A stored row may hold a value drawn since, which must not come up again.
@@ -157,7 +155,7 @@ func (s *postgresSession) commitTxDDL(
 	}
 
 	// 4. Replay rows buffered in surviving newly created tables + deferred altered writes.
-	replayQueries := buildReplayQueriesForTxDDL(st, survivingCreatedTables)
+	replayQueries := st.replayQueries(survivingCreatedTables)
 	if len(replayQueries) > 0 {
 		if err := s.replayTxDDLWrites(ctx, replayQueries); err != nil {
 			if !isIndeterminateCommitError(err) {
@@ -172,7 +170,7 @@ func (s *postgresSession) commitTxDDL(
 
 	// 5. Apply shadow views and drop sequences.
 	if st.viewsTouched && s.backend != nil {
-		replaced, err := s.commitShadowViews(st)
+		replaced, err := st.commitShadowViews(s.backend.viewRegistry())
 		if err != nil {
 			return err
 		}
@@ -180,38 +178,18 @@ func (s *postgresSession) commitTxDDL(
 			s.endOldLeases()
 		}
 	}
-	return s.dropCommittedSequences(ctx, st)
+	return d.dropCommittedSequences(ctx)
 }
 
-func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error {
-	if s.backend == nil || s.backend.Executor == nil || s.backend.Executor.catalog == nil {
-		return nil
-	}
-	cur := s.backend.Executor.catalog.Current()
+func (st *sessionDDLState) checkCatalogConflicts(cur *Snapshot) error {
 	if cur == nil || cur.Generation() == st.baseCatalogGen {
 		return nil
 	}
-	// Catalog generation advanced concurrently: verify no table touched by this
-	// transaction changed existence, schema generation, or declaration!
-	profiles := cur.ReplicatedTableProfiles()
-	var profileIdx bytemap.Table[uint32]
-	if len(profiles) > 0 {
-		profileIdx.Reserve(len(profiles))
-		for i := range profiles {
-			profileIdx.PutString(profiles[i].Table, uint32(i))
-		}
-	}
-	decls := cur.ReplicatedTableDeclarations()
-	var declIdx bytemap.Table[uint32]
-	if len(decls) > 0 {
-		declIdx.Reserve(len(decls))
-		for i := range decls {
-			declIdx.PutString(decls[i].Table, uint32(i))
-		}
-	}
+	// The catalog advanced. Check only the touched tables against the
+	// same snapshot, including existence, generation and declaration.
 	var touched bytemap.Set
-	for _, op := range st.ops {
-		if !op.isCatalogDDL || op.table == "" {
+	for _, op := range st.catalogOps {
+		if op.table == "" {
 			continue
 		}
 		if !touched.AddString(op.table) {
@@ -220,7 +198,7 @@ func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error 
 		tbl := op.table
 		e, _ := st.tableEntry(tbl)
 		existed := e != nil && e.flags&ddlTblBaseExisted != 0
-		pIdx, curExists := profileIdx.GetString(tbl)
+		profile, curExists := cur.replicatedTableProfile(tbl)
 		if !existed {
 			if curExists {
 				return fmt.Errorf("%w: table %q was created concurrently", driver.ErrTransactionConflict, tbl)
@@ -231,17 +209,17 @@ func (s *postgresSession) checkTxDDLCatalogConflicts(st *sessionDDLState) error 
 			return fmt.Errorf("%w: table %q was dropped concurrently", driver.ErrTransactionConflict, tbl)
 		}
 		var curDecl string
-		if dIdx, ok := declIdx.GetString(tbl); ok {
-			curDecl = decls[dIdx].CreateTable
+		if decl := cur.tableDeclaration(tbl); decl != nil {
+			curDecl = decl.declaration.CreateTable
 		}
-		if profiles[pIdx].SchemaGeneration != e.baseSchemaGen || curDecl != e.baseDecl {
+		if profile.SchemaGeneration != e.baseSchemaGen || curDecl != e.baseDecl {
 			return fmt.Errorf("%w: table %q schema was modified concurrently", driver.ErrTransactionConflict, tbl)
 		}
 	}
 	return nil
 }
 
-func buildReplayQueriesForTxDDL(st *sessionDDLState, survivingCreated []string) []Query {
+func (st *sessionDDLState) replayQueries(survivingCreated []string) []Query {
 	var queries []Query
 	for _, tableName := range survivingCreated {
 		e, ok := st.tableEntry(tableName)
@@ -372,8 +350,7 @@ func (s *postgresSession) compensateDropCreatedTables(ctx context.Context, creat
 
 // commitShadowViews publishes a transaction's view changes. replaced reports
 // that one took away or changed a view that already existed.
-func (s *postgresSession) commitShadowViews(st *sessionDDLState) (replaced bool, err error) {
-	reg := s.backend.viewRegistry()
+func (st *sessionDDLState) commitShadowViews(reg *distributedViewRegistry) (replaced bool, err error) {
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
 	saved := reg.views.clone()

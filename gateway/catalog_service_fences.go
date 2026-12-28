@@ -54,7 +54,7 @@ func (authority *ReplicatedCatalogAuthority) catalogServiceFences(
 	if err != nil {
 		return nil, 0, err
 	}
-	return catalogServiceFencesForRoute(snapshot, route.Group, route.Command, authority.relation)
+	return snapshot.catalogServiceFencesForRoute(route.Group, route.Command, authority.relation)
 }
 
 // catalogServiceFencesForFrontendDrainRuntimeRoute projects the exact
@@ -62,17 +62,17 @@ func (authority *ReplicatedCatalogAuthority) catalogServiceFences(
 // pure counterpart to ReplicatedCatalogAuthority.catalogServiceFences and is
 // used before a gateway session exists; it performs no route discovery and no
 // mutation authorization.
-func catalogServiceFencesForFrontendDrainRuntimeRoute(
-	snapshot *Snapshot, route FrontendDrainRuntimeCatalogRoute,
+func (snapshot *Snapshot) catalogServiceFencesForFrontendDrainRuntimeRoute(
+	route FrontendDrainRuntimeCatalogRoute,
 ) ([]serviceauthz.ServiceFence, uint64, error) {
 	if !route.valid() {
 		return nil, 0, ErrReplicatedCatalogConflict
 	}
-	return catalogServiceFencesForRoute(snapshot, route.Group, route.Command, route.Relation)
+	return snapshot.catalogServiceFencesForRoute(route.Group, route.Command, route.Relation)
 }
 
-func catalogServiceFencesForRoute(
-	snapshot *Snapshot, group raftmember.GroupKey,
+func (snapshot *Snapshot) catalogServiceFencesForRoute(
+	group raftmember.GroupKey,
 	command raftservice.CommandFence, relationID replication.RelationID,
 ) ([]serviceauthz.ServiceFence, uint64, error) {
 	if snapshot == nil || group == (raftmember.GroupKey{}) || !command.Valid() ||

@@ -41,41 +41,29 @@ func columnToJSONPointer(col string) string {
 	return "/" + col
 }
 
-func resolveParentPrimaryKeyColumns(snap *Snapshot, refTable string) []string {
-	if info, ok := snap.declaredTableInfo(refTable); ok {
+func (snap *Snapshot) resolveParentPrimaryKeyColumns(refTable string) []string {
+	if info, ok := snap.lookupDeclaration(refTable); ok {
 		if len(info.PrimaryKeys) > 0 {
-			cols := make([]string, len(info.PrimaryKeys))
-			for i, pk := range info.PrimaryKeys {
-				cols[i] = unescapePointerColumn(pk)
-			}
-			return cols
+			return primaryKeyColumns(info.PrimaryKeys)
 		}
 		if info.PrimaryKey != "" {
 			return []string{unescapePointerColumn(info.PrimaryKey)}
 		}
 	}
-	for _, prof := range snap.replicatedTableProfiles() {
-		if prof.Table == refTable && len(prof.PrimaryKeys) > 0 {
-			cols := make([]string, len(prof.PrimaryKeys))
-			for i, pk := range prof.PrimaryKeys {
-				cols[i] = unescapePointerColumn(pk)
-			}
-			return cols
-		}
-	}
-	return []string{"id"}
+	pointers, _ := snap.distributedInsertMeta(refTable)
+	return primaryKeyColumns(pointers)
 }
 
-func resolveParentRefColumns(snap *Snapshot, refTable string, refCols []string) (parentPKCols []string, resolvedRefCols []string) {
-	parentPKCols = resolveParentPrimaryKeyColumns(snap, refTable)
+func (snap *Snapshot) resolveParentRefColumns(refTable string, refCols []string) (parentPKCols []string, resolvedRefCols []string) {
+	parentPKCols = snap.resolveParentPrimaryKeyColumns(refTable)
 	if len(refCols) == 0 {
 		return parentPKCols, parentPKCols
 	}
 	return parentPKCols, refCols
 }
 
-func childColumnRequired(snap *Snapshot, table, column string) bool {
-	info, ok := snap.declaredTableInfo(table)
+func (snap *Snapshot) childColumnRequired(table, column string) bool {
+	info, ok := snap.lookupDeclaration(table)
 	if !ok {
 		return false
 	}
@@ -222,7 +210,7 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 		}
 		targetPtrs := refPtrs
 		if len(targetPtrs) == 0 {
-			parentPKCols := resolveParentPrimaryKeyColumns(snap, refTable)
+			parentPKCols := snap.resolveParentPrimaryKeyColumns(refTable)
 			if len(childPtrs) != len(parentPKCols) {
 				return fmt.Errorf("%w: number of referencing (%d) and referenced (%d) columns do not match for table %q",
 					sqldriver.ErrInvalidForeignKey, len(childPtrs), len(parentPKCols), refTable)
@@ -232,7 +220,7 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 				targetPtrs[i] = columnToJSONPointer(col)
 			}
 		}
-		if !snapshotTableHasUniqueBacking(snap, refTable, targetPtrs) {
+		if !snap.tableHasUniqueBacking(refTable, targetPtrs) {
 			return fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q",
 				sqldriver.ErrInvalidForeignKey, refTable)
 		}
@@ -276,11 +264,11 @@ func ValidateClusterCreateTableForeignKeys(snap *Snapshot, create *sqlast.Create
 	return nil
 }
 
-func snapshotTableHasUniqueBacking(snap *Snapshot, table string, targetPtrs []string) bool {
+func (snap *Snapshot) tableHasUniqueBacking(table string, targetPtrs []string) bool {
 	if snap == nil || len(targetPtrs) == 0 {
 		return false
 	}
-	parentPKCols := resolveParentPrimaryKeyColumns(snap, table)
+	parentPKCols := snap.resolveParentPrimaryKeyColumns(table)
 	pkPtrs := make([]string, len(parentPKCols))
 	for i, col := range parentPKCols {
 		pkPtrs[i] = columnToJSONPointer(col)
@@ -308,7 +296,7 @@ func snapshotTableHasUniqueBacking(snap *Snapshot, table string, targetPtrs []st
 
 // checkReferencedTable refuses a TRUNCATE, or a DROP TABLE with drop set, of a
 // table that another table references. A self-reference does not count.
-func checkReferencedTable(snap *Snapshot, table string, drop bool) error {
+func (snap *Snapshot) checkReferencedTable(table string, drop bool) error {
 	for _, ref := range snap.referencingForeignKeys(table) {
 		if !eqFoldASCII(ref.childTable, table) {
 			return &sqldriver.ReferencedTableError{Table: table, Child: ref.childTable, Constraint: ref.fk.Name, Drop: drop}
@@ -319,7 +307,7 @@ func checkReferencedTable(snap *Snapshot, table string, drop bool) error {
 
 // checkReferencedTablesExist refuses a catalog where table's foreign keys name
 // a table that is gone, which a CREATE TABLE racing a DROP TABLE would publish.
-func checkReferencedTablesExist(snap *Snapshot, table string) error {
+func (snap *Snapshot) checkReferencedTablesExist(table string) error {
 	for _, fk := range snap.declaredTableConstraints(table).ForeignKeys() {
 		if _, found := snap.Placement(fk.RefTable); !found {
 			return fmt.Errorf("%w: %q", sqldriver.ErrTableNotFound, fk.RefTable)
@@ -338,8 +326,7 @@ func checkSingleTruncateTarget(sql string, truncate *sqlast.TruncateStmt) error 
 	return nil
 }
 
-func checkUniqueIndexDropForeignKeyDependency(
-	current *Snapshot,
+func (current *Snapshot) checkUniqueIndexDropForeignKeyDependency(
 	table string,
 	dropped IndexDescriptor,
 	remaining []IndexDescriptor,
@@ -351,13 +338,13 @@ func checkUniqueIndexDropForeignKeyDependency(
 	if len(refs) == 0 {
 		return nil
 	}
-	parentPKCols := resolveParentPrimaryKeyColumns(current, table)
+	parentPKCols := current.resolveParentPrimaryKeyColumns(table)
 	pkPtrs := make([]string, len(parentPKCols))
 	for i, col := range parentPKCols {
 		pkPtrs[i] = columnToJSONPointer(col)
 	}
 	for _, ref := range refs {
-		_, refCols := resolveParentRefColumns(current, table, ref.fk.RefColumns)
+		_, refCols := current.resolveParentRefColumns(table, ref.fk.RefColumns)
 		refPtrs := make([]string, len(refCols))
 		for i, col := range refCols {
 			refPtrs[i] = columnToJSONPointer(col)
@@ -384,8 +371,7 @@ func checkUniqueIndexDropForeignKeyDependency(
 	return nil
 }
 
-func findReadyUniqueGlobalIndexForColumns(
-	snap *Snapshot,
+func (snap *Snapshot) findReadyUniqueGlobalIndexForColumns(
 	table string,
 	refPtrs []string,
 ) (GlobalIndexProgram, [4]int, bool) {
@@ -501,7 +487,7 @@ func (e *Executor) validateClusterForeignKeysAutocommit(
 		return nil
 	}
 	for _, fk := range fks {
-		_, refCols := resolveParentRefColumns(snapshot, fk.RefTable, fk.RefColumns)
+		_, refCols := snapshot.resolveParentRefColumns(fk.RefTable, fk.RefColumns)
 		if len(fk.Pointers) == 0 || len(fk.Pointers) != len(refCols) {
 			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
 				sqldriver.ErrForeignKeyViolation, fk.Name, table)
@@ -648,7 +634,7 @@ func (e *Executor) validateClusterForeignKeysOnDeleteAutocommit(
 		return nil
 	}
 	for _, ref := range refs {
-		parentPKCols, refCols := resolveParentRefColumns(snapshot, parentTable, ref.fk.RefColumns)
+		parentPKCols, refCols := snapshot.resolveParentRefColumns(parentTable, ref.fk.RefColumns)
 		if len(ref.fk.Columns) == 0 || len(ref.fk.Columns) != len(refCols) {
 			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
 				sqldriver.ErrForeignKeyViolation, ref.fk.Name, ref.childTable)
@@ -776,7 +762,7 @@ func (e *Executor) validateClusterForeignKeysOnUpdateAutocommit(
 		return nil
 	}
 	for _, ref := range refs {
-		_, refCols := resolveParentRefColumns(snapshot, parentTable, ref.fk.RefColumns)
+		_, refCols := snapshot.resolveParentRefColumns(parentTable, ref.fk.RefColumns)
 		if len(ref.fk.Columns) == 0 || len(ref.fk.Columns) != len(refCols) {
 			return fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
 				sqldriver.ErrForeignKeyViolation, ref.fk.Name, ref.childTable)

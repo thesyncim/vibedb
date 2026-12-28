@@ -93,7 +93,7 @@ func graphColumn(t driver.TableInfo, path string) bool {
 	return false
 }
 
-func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64) (liveGraphPlan, error) {
+func (snap *Snapshot) planLiveGraph(d driver.SessionGraphDefinition, budget int64) (liveGraphPlan, error) {
 	var p liveGraphPlan
 	if snap == nil {
 		return p, ErrNoCatalog
@@ -152,7 +152,7 @@ func planLiveGraph(snap *Snapshot, d driver.SessionGraphDefinition, budget int64
 	if p.edge.specName != p.vertex.specName {
 		n += p.edge.manifest.ShardCount()
 	}
-	adj, adjPrep := planAdjacency(snap, e, d)
+	adj, adjPrep := snap.planAdjacency(e, d)
 	if adj.ready && adjPrep.specName != p.vertex.specName && adjPrep.specName != p.edge.specName {
 		n += adjPrep.manifest.ShardCount()
 	}
@@ -271,7 +271,7 @@ func (g *liveGraphCatalog) LookupGraph(ctx context.Context, name string) (query.
 			return nil, err
 		}
 		if g.plan.generation != snap.Generation() || g.plan.definition != d {
-			p, err := planLiveGraph(snap, d, g.s.graphBudget())
+			p, err := snap.planLiveGraph(d, g.s.graphBudget())
 			if err != nil {
 				g.lease.release()
 				g.lease = catalogLease{}

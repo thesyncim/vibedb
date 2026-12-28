@@ -72,7 +72,7 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	if err := rejectReplicatedUniqueIndex(sql, tree); err != nil {
 		return nil, nil, err
 	}
-	state, err := initialCatalogState(current)
+	state, err := current.initialCatalogState()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -80,11 +80,11 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	if !found {
 		return nil, nil, sqldriver.ErrTableNotFound
 	}
-	indexes, indexNoOp, err := schemaDDLPlanIndexesParsed(state, table, sql, statement)
+	indexes, indexNoOp, err := state.schemaDDLPlanIndexesParsed(table, sql, statement)
 	if err != nil {
 		return nil, nil, err
 	}
-	declarations, declarationNoOp, err := schemaDDLPlanDeclarationsParsed(state, table, sql, tree)
+	declarations, declarationNoOp, err := state.schemaDDLPlanDeclarationsParsed(table, sql, tree)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -156,7 +156,7 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 		} else if !sameSchemaDDLRelationTopology(finalRelations, description.Store.Relations) {
 			return nil, nil, ErrSchemaRollout
 		}
-		if err := validateSchemaDDLDescription(state, before, expectedProfile, build.Member, description, indexes, expected); err != nil {
+		if err := state.validateSchemaDDLDescription(before, expectedProfile, build.Member, description, indexes, expected); err != nil {
 			return nil, nil, err
 		}
 		descriptors[i].Command.SchemaGeneration = proof.Catalog.SchemaGeneration
@@ -166,9 +166,7 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	if noOp {
 		return current, nil, nil
 	}
-	config, profiles, err := applySchemaDDLGlobalIndexTopology(
-		state, placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles,
-	)
+	config, profiles, err := state.applySchemaDDLGlobalIndexTopology(placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -178,11 +176,11 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	if err != nil {
 		return nil, nil, err
 	}
-	target, err = advanceCatalogState(state, target)
+	target, err = state.advanceCatalogState(target)
 	if err != nil {
 		return nil, nil, err
 	}
-	changes, err := schemaRolloutChanges(state, target)
+	changes, err := state.schemaRolloutChanges(target)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -237,7 +235,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	if err := rejectReplicatedUniqueIndex(sql, tree); err != nil {
 		return nil, false, err
 	}
-	state, err := initialCatalogState(current)
+	state, err := current.initialCatalogState()
 	if err != nil {
 		return nil, false, err
 	}
@@ -260,7 +258,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 			return nil, false, nil
 		}
 	}
-	indexes, indexNoOp, err := schemaDDLPlanIndexesParsed(state, table, sql, statement)
+	indexes, indexNoOp, err := state.schemaDDLPlanIndexesParsed(table, sql, statement)
 	alreadyCataloged := errors.Is(err, sqldriver.ErrIndexExists)
 	if alreadyCataloged {
 		indexes = state.indexDescriptors()
@@ -269,7 +267,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	if err != nil {
 		return nil, true, err
 	}
-	declarations, declarationNoOp, err := schemaDDLPlanDeclarationsParsed(state, table, sql, tree)
+	declarations, declarationNoOp, err := state.schemaDDLPlanDeclarationsParsed(table, sql, tree)
 	if err != nil || indexNoOp || declarationNoOp {
 		return nil, true, errors.Join(err, ErrSchemaRolloutConflict)
 	}
@@ -326,7 +324,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 		sourceDescriptor := currentDescriptor
 		sourceDescriptor.Command.SchemaGeneration = r.FromSchemaGeneration
 		sourceDescriptor.Command.RelationManifestDigest = r.FromRelationManifestDigest
-		if err := validateSchemaDDLDescription(state, sourceDescriptor, expectedProfile, build.Member, description, indexes, expected); err != nil {
+		if err := state.validateSchemaDDLDescription(sourceDescriptor, expectedProfile, build.Member, description, indexes, expected); err != nil {
 			return nil, true, err
 		}
 	}
@@ -343,9 +341,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	if alreadyCataloged {
 		return current, true, nil
 	}
-	config, nextProfiles, err := reconcileSchemaDDLGlobalIndexTopology(
-		state, placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles,
-	)
+	config, nextProfiles, err := state.reconcileSchemaDDLGlobalIndexTopology(placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles)
 	if err != nil {
 		return nil, true, err
 	}
@@ -355,7 +351,7 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	if err != nil {
 		return nil, true, err
 	}
-	target, err = advanceCatalogState(state, target)
+	target, err = state.advanceCatalogState(target)
 	return target, true, err
 }
 
@@ -442,18 +438,18 @@ func ValidateReplicatedSchemaDDL(current *Snapshot, table, sql string) (bool, er
 	if err := rejectReplicatedUniqueIndex(sql, tree); err != nil {
 		return false, err
 	}
-	state, err := initialCatalogState(current)
+	state, err := current.initialCatalogState()
 	if err != nil {
 		return false, err
 	}
 	if _, found := state.Placement(table); !found {
 		return false, sqldriver.ErrTableNotFound
 	}
-	_, indexNoOp, err := schemaDDLPlanIndexesParsed(state, table, sql, statement)
+	_, indexNoOp, err := state.schemaDDLPlanIndexesParsed(table, sql, statement)
 	if err != nil {
 		return false, err
 	}
-	_, declarationNoOp, err := schemaDDLPlanDeclarationsParsed(state, table, sql, tree)
+	_, declarationNoOp, err := state.schemaDDLPlanDeclarationsParsed(table, sql, tree)
 	if err != nil {
 		return false, err
 	}
@@ -497,15 +493,15 @@ func FormatReplicatedSchemaDDLSQL(current *Snapshot, table, sql string) (formatt
 		if len(sql) > sqldriver.ReplicatedChildSchemaMaxBytes {
 			return "", "", ErrSchemaRollout
 		}
-		state, stateErr := initialCatalogState(current)
+		state, stateErr := current.initialCatalogState()
 		if stateErr != nil {
 			return "", "", stateErr
 		}
-		_, indexNoOp, err := schemaDDLPlanIndexesParsed(state, table, sql, statement)
+		_, indexNoOp, err := state.schemaDDLPlanIndexesParsed(table, sql, statement)
 		if err != nil {
 			return "", "", err
 		}
-		_, declarationNoOp, err := schemaDDLPlanDeclarationsParsed(state, table, sql, tree)
+		_, declarationNoOp, err := state.schemaDDLPlanDeclarationsParsed(table, sql, tree)
 		if err != nil {
 			return "", "", err
 		}
@@ -516,7 +512,7 @@ func FormatReplicatedSchemaDDLSQL(current *Snapshot, table, sql string) (formatt
 		if !ok {
 			return "", "", ErrSchemaRollout
 		}
-		relName, err := allocateUniqueGlobalIndexRelationName(current, table, tree.CreateIndex.Name)
+		relName, err := current.allocateUniqueGlobalIndexRelationName(table, tree.CreateIndex.Name)
 		if err != nil {
 			return "", "", err
 		}
@@ -591,7 +587,7 @@ func renameSchemaDDLStatistics(stats []TableStatistics, oldTable, newTable strin
 	return out
 }
 
-func validateSchemaDDLDescription(current *Snapshot, descriptor ReplicatedShardDescriptor, profile ReplicatedTableProfile, member uint64, d sqldriver.ReplicatedSchemaCatalogDescription, indexes []IndexDescriptor, declared sqldriver.TableInfo) error {
+func (current *Snapshot) validateSchemaDDLDescription(descriptor ReplicatedShardDescriptor, profile ReplicatedTableProfile, member uint64, d sqldriver.ReplicatedSchemaCatalogDescription, indexes []IndexDescriptor, declared sqldriver.TableInfo) error {
 	b := d.Store.Binding
 	want := descriptor.Command
 	if b.ClusterID != descriptor.Group.ClusterID || b.ClusterIncarnation != descriptor.Group.ClusterIncarnation ||

@@ -286,7 +286,7 @@ func BenchmarkPreparedDirect(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			benchSinkBool = preparedDirectEligibleWithSnapshot(snapshot, untypedQueries, targets)
+			benchSinkBool = snapshot.preparedDirectEligible(untypedQueries, targets)
 			if !benchSinkBool {
 				b.Fatal("expected eligible")
 			}
@@ -440,7 +440,7 @@ func BenchmarkParticipantStore(b *testing.B) {
 		var txnID uint64 = 1
 		// Warm txnReadLog pool.
 		g.recordTxnReadLocked(txnID, keys[0], true, val, nowNano)
-		releaseTxnReadLog(g.takeTxnReadsLocked(txnID))
+		g.takeTxnReadsLocked(txnID).release()
 
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -463,7 +463,7 @@ func BenchmarkParticipantStore(b *testing.B) {
 					b.Fatal("missing handed-off read")
 				}
 			}
-			releaseTxnReadLog(reads)
+			reads.release()
 		}
 	})
 

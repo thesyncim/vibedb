@@ -64,7 +64,7 @@ func (s *postgresSession) prepareAnalyze(
 		if err != nil {
 			return nil, err
 		}
-		if err := validateClusterAnalyzeColumns(snap, analyzeTarget, stmt.Columns); err != nil {
+		if err := snap.validateClusterAnalyzeColumns(analyzeTarget, stmt.Columns); err != nil {
 			return nil, err
 		}
 	}

@@ -17,7 +17,7 @@ func splitReceiptPathFixture(t testing.TB, depth byte) (ReplicatedRoute, replica
 		d.Group.GroupID[0]++
 		d.SplitOrigin = &link
 		d.RangeIdentity, d.LineageDigest, d.ForwardingRuleDigest = link.ChildAuthority(d.RangeIdentity, d.LineageDigest, d.ForwardingRuleDigest)
-		if !validReplicatedSplitOrigin(&link, d) {
+		if !link.valid(d) {
 			t.Fatalf("invalid link %d", i)
 		}
 	}
@@ -67,7 +67,7 @@ func TestSplitReceiptPath(t *testing.T) {
 			t.Fatal("foreign authority")
 		}
 	}
-	p := persistReplicatedSplitOrigin(o)
+	p := o.persist()
 	p.Receipts = p.Receipts[:len(p.Receipts)-1]
 	if openReplicatedSplitOrigin(p).receipts.valid() {
 		t.Fatal("truncated path")

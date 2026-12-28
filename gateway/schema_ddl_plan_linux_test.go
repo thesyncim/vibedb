@@ -154,7 +154,7 @@ func TestSchemaDDLPlanBuildsCompleteDistributedCatalog(t *testing.T) {
 	} {
 		t.Run(test.sql, func(t *testing.T) {
 			base, builds, keys := schemaDDLPlanFixture(t, test.sql, test.indexed)
-			before, err := schemaRolloutCatalogDocument(base)
+			before, err := base.schemaRolloutCatalogDocument()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -206,12 +206,12 @@ func TestSchemaDDLPlanBuildsCompleteDistributedCatalog(t *testing.T) {
 			// produce the same catalog and replica plan on recovery.
 			slices.Reverse(builds)
 			again, againPlans, err := BuildReplicatedSchemaDDLPlan(base, [32]byte{9}, "messages", test.sql, builds)
-			after, _ := schemaRolloutCatalogDocument(target)
-			againRaw, _ := schemaRolloutCatalogDocument(again)
+			after, _ := target.schemaRolloutCatalogDocument()
+			againRaw, _ := again.schemaRolloutCatalogDocument()
 			if err != nil || !bytes.Equal(after, againRaw) || !reflect.DeepEqual(plans, againPlans) {
 				t.Fatalf("unstable plan: %v", err)
 			}
-			unchanged, _ := schemaRolloutCatalogDocument(base)
+			unchanged, _ := base.schemaRolloutCatalogDocument()
 			if !bytes.Equal(before, unchanged) {
 				t.Fatal("mutated serving catalog")
 			}
@@ -273,7 +273,7 @@ func TestSchemaDDLPlanReconcilesAppliedDescriptorsWithMissingPortableMetadata(t 
 	if err != nil || !matched || already != reconciled {
 		t.Fatalf("exact recovered request was not idempotent: matched=%t same=%t err=%v", matched, already == reconciled, err)
 	}
-	tables := replicatedTableInfos(reconciled, reconciled.ReplicatedTableProfiles())
+	tables := reconciled.replicatedTableInfos(reconciled.ReplicatedTableProfiles())
 	if len(tables) != 1 || len(tables[0].Indexes) != 1 || tables[0].Indexes[0].Name != "by_city" ||
 		!reflect.DeepEqual(tables[0].Indexes[0].Paths, []string{"/city"}) {
 		t.Fatalf("PostgreSQL discovery lost recovered index: %+v", tables)

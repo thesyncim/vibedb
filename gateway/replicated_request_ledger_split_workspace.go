@@ -102,7 +102,7 @@ func encodeSplitPlan(p RequestLedgerSplit, t *ledgerTransfer, key [32]byte) [spl
 	return frame
 }
 
-func decodeSplitPlan(base *Snapshot, frame *[splitPlanBytes]byte, key [32]byte) (RequestLedgerSplit, error) {
+func (base *Snapshot) decodeSplitPlan(frame *[splitPlanBytes]byte, key [32]byte) (RequestLedgerSplit, error) {
 	var p RequestLedgerSplit
 	if base == nil || key == ([32]byte{}) {
 		return p, ErrReplicatedCatalog
@@ -232,7 +232,7 @@ func loadLedgerSplitPlan(root *os.Root, name string, base *Snapshot, key [32]byt
 	if err = errors.Join(err, f.Close()); err != nil {
 		return RequestLedgerSplit{}, err
 	}
-	return decodeSplitPlan(base, &raw, key)
+	return base.decodeSplitPlan(&raw, key)
 }
 
 func (w *ledgerWorkspace) open(ctx context.Context, ws *RequestLedgerSplitWorkspace, base *Snapshot, plan RequestLedgerSplit) (RequestLedgerSplit, error) {

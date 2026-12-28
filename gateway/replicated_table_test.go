@@ -252,7 +252,7 @@ func TestReplicatedTableProfileTransitionIsMonotonicAndCannotDisappear(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +263,7 @@ func TestReplicatedTableProfileTransitionIsMonotonicAndCannotDisappear(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := advanceCatalogState(current, without); !errors.Is(err, ErrInvalidCatalog) {
+	if _, err := current.advanceCatalogState(without); !errors.Is(err, ErrInvalidCatalog) {
 		t.Fatalf("removed profile = %v", err)
 	}
 
@@ -276,7 +276,7 @@ func TestReplicatedTableProfileTransitionIsMonotonicAndCannotDisappear(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := advanceCatalogState(current, changed); !errors.Is(err, ErrInvalidCatalog) {
+	if _, err := current.advanceCatalogState(changed); !errors.Is(err, ErrInvalidCatalog) {
 		t.Fatalf("changed limits = %v", err)
 	}
 
@@ -299,7 +299,7 @@ func TestReplicatedTableProfileTransitionIsMonotonicAndCannotDisappear(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := advanceCatalogState(current, advanced); err != nil {
+	if _, err := current.advanceCatalogState(advanced); err != nil {
 		t.Fatalf("advanced profile = %v", err)
 	}
 }

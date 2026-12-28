@@ -89,7 +89,7 @@ func cursorMemWireQuery(conn net.Conn, reader *bufio.Reader, sql string) (cursor
 	}
 }
 
-// Regression test for single-shard cursor streams: releasePlan zeroes
+// Regression test for single-shard cursor streams: release zeroes
 // plan.inlineScopes after Executor.single returns, so cursorStream must own
 // its AccessScopes slice. Otherwise every SQLCursorNext and SQLCursorClose
 // fails ValidateRequest and leaks the shard cursor and its node query share
@@ -271,7 +271,7 @@ func TestSingleShardCursorOwnsAccessScopesAndReleasesNodeMemory(t *testing.T) {
 		t.Fatalf("served %d continuation pages across %d queries; expected multi-page single-shard cursor", got, iterations)
 	}
 
-	// Verify early close sends a valid SQLCursorClose after releasePlan zeroes inlineScopes.
+	// Verify early close sends a valid SQLCursorClose after release zeroes inlineScopes.
 	ctx, err := serviceauthz.WithAuthority(t.Context(), userAuth)
 	if err != nil {
 		t.Fatal(err)

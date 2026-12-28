@@ -116,6 +116,14 @@ func (s *distGenKeySet) insert(k int64) {
 	}
 }
 
+func (s *distGenKeySet) insertNonNull(rows []DistRow) {
+	for i := range rows {
+		if !rows[i].NullKey {
+			s.insert(rows[i].Key)
+		}
+	}
+}
+
 func (s *distGenKeySet) contains(k int64) bool {
 	idx := distHashInt64(k) & s.mask
 	for {
@@ -137,8 +145,7 @@ type DistSemiAntiJoin struct {
 	keySet       distGenKeySet
 	leftBuckets  [][]DistRow
 	rightBuckets [][]DistRow
-	out          []DistRow
-	lastReport   DistExplainReport
+	distOutput
 }
 
 // NewDistSemiAntiJoin creates a reusable DistSemiAntiJoin operator.
@@ -157,7 +164,7 @@ func NewDistSemiAntiJoin(expectedRightKeys, numPartitions, outCap int) *DistSemi
 		keySet:       newDistGenKeySet(expectedRightKeys),
 		leftBuckets:  lb,
 		rightBuckets: rb,
-		out:          make([]DistRow, 0, outCap),
+		distOutput:   distOutput{out: make([]DistRow, 0, outCap)},
 	}
 }
 
@@ -176,15 +183,8 @@ func (j *DistSemiAntiJoin) Reset() {
 		j.leftBuckets[i] = j.leftBuckets[i][:0]
 		j.rightBuckets[i] = j.rightBuckets[i][:0]
 	}
-	j.out = j.out[:0]
-	j.lastReport = DistExplainReport{}
+	j.resetOutput()
 }
-
-// Explain implements DistExplain.
-func (j *DistSemiAntiJoin) Explain() DistExplainReport { return j.lastReport }
-
-// FormatExplainInto implements DistExplain.
-func (j *DistSemiAntiJoin) FormatExplainInto(dst []byte) []byte { return j.lastReport.FormatInto(dst) }
 
 // ExecutePlan implements DistPlan.
 func (j *DistSemiAntiJoin) ExecutePlan(input DistExecInput) ([]DistRow, DistExplainReport) {
@@ -196,24 +196,35 @@ func (j *DistSemiAntiJoin) ChooseStrategy(
 	leftShards, rightShards []DistShardRows,
 	params DistSemiJoinParams,
 ) DistJoinStrategy {
+	if strategy := params.fixedStrategy(len(leftShards), len(rightShards)); strategy != DistJoinAuto {
+		return strategy
+	}
+	return params.costStrategy(len(leftShards), distRowCount(leftShards), distRowCount(rightShards))
+}
+
+func distRowCount(shards []DistShardRows) (rows int64) {
+	for i := range shards {
+		rows += int64(len(shards[i].Rows))
+	}
+	return rows
+}
+
+func (params DistSemiJoinParams) fixedStrategy(left, right int) DistJoinStrategy {
 	if params.ForceStrategy != DistJoinAuto {
 		return params.ForceStrategy
 	}
-	if params.IsColocated && len(leftShards) > 0 && len(leftShards) == len(rightShards) {
+	if params.IsColocated && left > 0 && left == right {
 		return DistJoinCoLocated
 	}
-	var leftRows, rightRows int64
-	for i := range leftShards {
-		leftRows += int64(len(leftShards[i].Rows))
-	}
-	for i := range rightShards {
-		rightRows += int64(len(rightShards[i].Rows))
-	}
+	return DistJoinAuto
+}
+
+func (params DistSemiJoinParams) costStrategy(leftShards int, leftRows, rightRows int64) DistJoinStrategy {
 	thresh := params.BroadcastThresholdRows
 	if thresh <= 0 {
 		thresh = 4096
 	}
-	broadcastBytes := rightRows * distKeyWireBytes * int64(max(len(leftShards), 1))
+	broadcastBytes := rightRows * distKeyWireBytes * int64(max(leftShards, 1))
 	repartBytes := leftRows*distRowWireBytes + rightRows*distKeyWireBytes
 	if rightRows <= int64(thresh) || broadcastBytes <= repartBytes {
 		return DistJoinBroadcastBitmap
@@ -229,45 +240,43 @@ func (j *DistSemiAntiJoin) Execute(
 	params DistSemiJoinParams,
 ) ([]DistRow, DistExplainReport) {
 	start := time.Now()
-	strat := j.ChooseStrategy(leftShards, rightShards, params)
 	opName := "DistSemiJoin"
 	if params.Kind == DistJoinAnti {
 		opName = "DistAntiJoin"
 	}
 	rep := DistExplainReport{
 		Operator:    opName,
-		Strategy:    strat.String(),
 		ShardsTotal: len(leftShards) + len(rightShards),
 	}
 	j.out = j.out[:0]
 
-	var leftRows, rightRows int64
-	var rightHasNull bool
-	for i := range leftShards {
-		leftRows += int64(len(leftShards[i].Rows))
-	}
+	leftRows := distRowCount(leftShards)
+	var rightRows int64
 	for i := range rightShards {
 		rs := rightShards[i].Rows
 		rightRows += int64(len(rs))
 		for k := range rs {
 			if rs[k].NullKey {
-				rightHasNull = true
 				rep.NullsSeen++
 			}
 		}
 	}
+	strat := params.fixedStrategy(len(leftShards), len(rightShards))
+	if strat == DistJoinAuto {
+		strat = params.costStrategy(len(leftShards), leftRows, rightRows)
+	}
+	rep.Strategy = strat.String()
 	rep.InputRows = leftRows + rightRows
-	rep.BaselineWireBytes = leftRows*distRowWireBytes + rightRows*distRowWireBytes
+	rep.BaselineWireBytes = rep.InputRows * distRowWireBytes
 	rep.ShardsScanned = rep.ShardsTotal
 
 	// SQL 3VL NOT IN short-circuit: any NULL on the right yields the empty set.
-	if params.Kind == DistJoinAnti && params.NullSafeNotIn && rightHasNull {
+	if params.Kind == DistJoinAnti && params.NullSafeNotIn && rep.NullsSeen > 0 {
 		rep.ShardsPruned = len(leftShards)
 		rep.ShardsScanned = len(rightShards)
 		rep.ActualWireBytes = rightRows * distKeyWireBytes
 		rep.EarlyStops++
-		rep.finalize(start)
-		j.lastReport = rep
+		j.finish(start, &rep)
 		return j.out, rep
 	}
 
@@ -277,11 +286,7 @@ func (j *DistSemiAntiJoin) Execute(
 			j.keySet.reset()
 			rs := rightShards[s].Rows
 			j.keySet.ensureCap(len(rs))
-			for k := range rs {
-				if !rs[k].NullKey {
-					j.keySet.insert(rs[k].Key)
-				}
-			}
+			j.keySet.insertNonNull(rs)
 			j.probeRows(leftShards[s].Rows, params, &rep)
 		}
 		rep.ActualWireBytes = 0
@@ -290,12 +295,7 @@ func (j *DistSemiAntiJoin) Execute(
 		j.keySet.reset()
 		j.keySet.ensureCap(int(rightRows))
 		for s := range rightShards {
-			rs := rightShards[s].Rows
-			for k := range rs {
-				if !rs[k].NullKey {
-					j.keySet.insert(rs[k].Key)
-				}
-			}
+			j.keySet.insertNonNull(rightShards[s].Rows)
 		}
 		for s := range leftShards {
 			j.probeRows(leftShards[s].Rows, params, &rep)
@@ -339,27 +339,25 @@ func (j *DistSemiAntiJoin) Execute(
 		rep.ActualWireBytes = leftRows*distRowWireBytes + rightRows*distKeyWireBytes
 	}
 
-	rep.OutputRows = int64(len(j.out))
-	rep.finalize(start)
-	j.lastReport = rep
+	j.finish(start, &rep)
 	return j.out, rep
 }
 
 func (j *DistSemiAntiJoin) probeRows(rows []DistRow, params DistSemiJoinParams, rep *DistExplainReport) {
 	for i := range rows {
-		r := rows[i]
+		r := &rows[i]
 		if r.NullKey {
 			rep.NullsSeen++
 			// SQL 3VL: NULL matches nothing in IN/EXISTS and is dropped in NOT IN,
 			// but kept in NOT EXISTS because no matching right row exists.
 			if params.Kind == DistJoinAnti && !params.NullSafeNotIn {
-				j.out = append(j.out, r)
+				j.out = append(j.out, *r)
 			}
 			continue
 		}
 		matched := j.keySet.contains(r.Key)
 		if (params.Kind == DistJoinSemi && matched) || (params.Kind == DistJoinAnti && !matched) {
-			j.out = append(j.out, r)
+			j.out = append(j.out, *r)
 		}
 	}
 }
@@ -378,13 +376,10 @@ type DistPartitionTopN struct {
 	buckets    []distPartBucket
 	mask       uint64
 	gen        uint32
-	partKeys   []int64
 	partCounts []int
 	partRows   []DistRow // flat [slot * topN + i]
-	partCap    int
 	localBuf   []DistRow
-	out        []DistRow
-	lastReport DistExplainReport
+	distOutput
 }
 
 // NewDistPartitionTopN constructs a reusable DistPartitionTopN operator.
@@ -399,12 +394,10 @@ func NewDistPartitionTopN(expectedPartitions, topN int) *DistPartitionTopN {
 		buckets:    make([]distPartBucket, sz),
 		mask:       uint64(sz - 1),
 		gen:        1,
-		partKeys:   make([]int64, 0, expectedPartitions),
 		partCounts: make([]int, 0, expectedPartitions),
 		partRows:   make([]DistRow, 0, expectedPartitions*topN),
-		partCap:    topN,
 		localBuf:   make([]DistRow, 0, expectedPartitions*topN),
-		out:        make([]DistRow, 0, expectedPartitions*topN),
+		distOutput: distOutput{out: make([]DistRow, 0, expectedPartitions*topN)},
 	}
 }
 
@@ -413,25 +406,17 @@ func (p *DistPartitionTopN) Name() string { return "DistPartitionTopN" }
 
 // Reset implements DistPlan.
 func (p *DistPartitionTopN) Reset() {
-	p.resetTable(max(p.partCap, 1))
+	p.resetTable()
 	p.localBuf = p.localBuf[:0]
-	p.out = p.out[:0]
-	p.lastReport = DistExplainReport{}
+	p.resetOutput()
 }
-
-// Explain implements DistExplain.
-func (p *DistPartitionTopN) Explain() DistExplainReport { return p.lastReport }
-
-// FormatExplainInto implements DistExplain.
-func (p *DistPartitionTopN) FormatExplainInto(dst []byte) []byte { return p.lastReport.FormatInto(dst) }
 
 // ExecutePlan implements DistPlan.
 func (p *DistPartitionTopN) ExecutePlan(input DistExecInput) ([]DistRow, DistExplainReport) {
 	return p.Execute(input.Shards, input.TopN, input.Desc)
 }
 
-func (p *DistPartitionTopN) resetTable(topN int) {
-	p.partCap = topN
+func (p *DistPartitionTopN) resetTable() {
 	p.gen++
 	if p.gen == 0 {
 		for i := range p.buckets {
@@ -439,7 +424,6 @@ func (p *DistPartitionTopN) resetTable(topN int) {
 		}
 		p.gen = 1
 	}
-	p.partKeys = p.partKeys[:0]
 	p.partCounts = p.partCounts[:0]
 	p.partRows = p.partRows[:0]
 }
@@ -461,8 +445,8 @@ func (p *DistPartitionTopN) growTable() {
 	}
 }
 
-func (p *DistPartitionTopN) insertRow(r DistRow, topN int, desc bool) {
-	if (len(p.partKeys)+1)*2 >= len(p.buckets) {
+func (p *DistPartitionTopN) insertRow(r *DistRow, topN int, desc bool) {
+	if (len(p.partCounts)+1)*2 >= len(p.buckets) {
 		p.growTable()
 	}
 	idx := distHashInt64(r.PartitionKey) & p.mask
@@ -470,8 +454,7 @@ func (p *DistPartitionTopN) insertRow(r DistRow, topN int, desc bool) {
 	for {
 		b := &p.buckets[idx]
 		if b.gen != p.gen {
-			slot = len(p.partKeys)
-			p.partKeys = append(p.partKeys, r.PartitionKey)
+			slot = len(p.partCounts)
 			p.partCounts = append(p.partCounts, 0)
 			need := (slot + 1) * topN
 			if cap(p.partRows) < need {
@@ -495,7 +478,7 @@ func (p *DistPartitionTopN) insertRow(r DistRow, topN int, desc bool) {
 
 	base := slot * topN
 	cnt := p.partCounts[slot]
-	if cnt == topN && !distSortBefore(r, p.partRows[base+cnt-1], desc) {
+	if cnt == topN && !distSortBefore(r, &p.partRows[base+cnt-1], desc) {
 		return
 	}
 	pos := cnt
@@ -504,15 +487,15 @@ func (p *DistPartitionTopN) insertRow(r DistRow, topN int, desc bool) {
 	} else {
 		p.partCounts[slot] = cnt + 1
 	}
-	for pos > 0 && distSortBefore(r, p.partRows[base+pos-1], desc) {
+	for pos > 0 && distSortBefore(r, &p.partRows[base+pos-1], desc) {
 		p.partRows[base+pos] = p.partRows[base+pos-1]
 		pos--
 	}
-	p.partRows[base+pos] = r
+	p.partRows[base+pos] = *r
 }
 
 func (p *DistPartitionTopN) flushPartitions(dst []DistRow, topN int) []DistRow {
-	for slot := range len(p.partKeys) {
+	for slot := range len(p.partCounts) {
 		base := slot * topN
 		dst = append(dst, p.partRows[base:base+p.partCounts[slot]]...)
 	}
@@ -532,8 +515,7 @@ func (p *DistPartitionTopN) Execute(shards []DistShardRows, topN int, desc bool)
 	}
 	p.out = p.out[:0]
 	if len(shards) == 0 || topN <= 0 {
-		rep.finalize(start)
-		p.lastReport = rep
+		p.finish(start, &rep)
 		return p.out, rep
 	}
 
@@ -548,12 +530,12 @@ func (p *DistPartitionTopN) Execute(shards []DistShardRows, topN int, desc bool)
 		}
 		rep.ShardsScanned++
 		totalInput += int64(len(rows))
-		p.resetTable(topN)
+		p.resetTable()
 		for i := range rows {
 			if rows[i].NullSort {
 				rep.NullsSeen++
 			}
-			p.insertRow(rows[i], topN, desc)
+			p.insertRow(&rows[i], topN, desc)
 		}
 		p.localBuf = p.flushPartitions(p.localBuf, topN)
 	}
@@ -562,17 +544,15 @@ func (p *DistPartitionTopN) Execute(shards []DistShardRows, topN int, desc bool)
 	rep.ActualWireBytes = int64(len(p.localBuf)) * distRowWireBytes
 
 	// Phase 2: coordinator merge across pushed-down shard winners.
-	p.resetTable(topN)
+	p.resetTable()
 	for i := range p.localBuf {
-		p.insertRow(p.localBuf[i], topN, desc)
+		p.insertRow(&p.localBuf[i], topN, desc)
 	}
 	p.out = p.flushPartitions(p.out, topN)
 	slices.SortFunc(p.out, func(a, b DistRow) int {
 		return distComparePartitionRows(a, b, desc)
 	})
 
-	rep.OutputRows = int64(len(p.out))
-	rep.finalize(start)
-	p.lastReport = rep
+	p.finish(start, &rep)
 	return p.out, rep
 }

@@ -158,7 +158,7 @@ func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef
 	} else if s.durableRequestLedgerTopology != nil {
 		// The request-ledger topology is stamped with the generation that
 		// carries it; the ranges themselves are unchanged.
-		topology := cloneDurableRequestLedgerTopology(s.durableRequestLedgerTopology)
+		topology := s.durableRequestLedgerTopology.clone()
 		topology.Generation = generation
 		out.durableRequestLedgerTopology = topology
 	}
@@ -168,7 +168,7 @@ func (s *Snapshot) withCatalogState(set *catalogExtensions, rbac *catalogRBACRef
 // inheritCatalogDocuments gives next its predecessor's extension set,
 // role catalog reference, property graph set and object list when next
 // was assembled without them.
-func inheritCatalogDocuments(current, next *Snapshot) *Snapshot {
+func (current *Snapshot) inheritCatalogDocuments(next *Snapshot) *Snapshot {
 	if next == nil || current == nil {
 		return next
 	}

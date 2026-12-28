@@ -838,7 +838,7 @@ func newLiveRF3ParityHarness(t *testing.T) *liveRF3ParityHarness {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, shard, err := dtx.routeTableScalar(snapshot, "users", numScalar)
+		_, shard, err := snapshot.routeTableScalar("users", numScalar)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -850,7 +850,7 @@ func newLiveRF3ParityHarness(t *testing.T) *liveRF3ParityHarness {
 	}
 	for i := 1; len(h.leftEmails) < 12 || len(h.rightEmails) < 12; i++ {
 		email := fmt.Sprintf("u%03d@example.com", i)
-		_, shard, err := dtx.routeTableScalar(snapshot, "users__users_email_key", distribution.NewString(email))
+		_, shard, err := snapshot.routeTableScalar("users__users_email_key", distribution.NewString(email))
 		if err != nil {
 			t.Fatal(err)
 		}

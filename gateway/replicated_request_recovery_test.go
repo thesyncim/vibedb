@@ -402,8 +402,7 @@ func recoveryTestEntries(t *testing.T, targets []ReplicatedTransactionTarget, co
 	return entries
 }
 
-func recoveryEntriesIn(
-	topology *DurableRequestLedgerTopologyHolder,
+func (topology *DurableRequestLedgerTopologyHolder) recoveryEntriesIn(
 	identity requestledger.Digest,
 	entries []requestledger.OpenRequest,
 ) []requestledger.OpenRequest {
@@ -435,7 +434,7 @@ func TestDurableRequestRecoveryStuckRequestIsClassifiedOnce(t *testing.T) {
 		},
 	}
 	scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
-		return recoveryEntriesIn(topology, identity, entries)
+		return topology.recoveryEntriesIn(identity, entries)
 	}}
 	var routing atomic.Uint64
 	routing.Store(1)
@@ -506,7 +505,7 @@ func TestDurableRequestRecoveryPagesBoundedAndResumable(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		var open []requestledger.OpenRequest
-		for _, entry := range recoveryEntriesIn(topology, identity, entries) {
+		for _, entry := range topology.recoveryEntriesIn(identity, entries) {
 			if !resolved[entry.Key] {
 				open = append(open, entry)
 			}
@@ -594,7 +593,7 @@ func TestDurableRequestRecoveryNeverAttemptsALiveRequest(t *testing.T) {
 				moved[index].Revision = revision
 				moved[index].PlanningLeaseExpiryIndex = 1
 			}
-			return recoveryEntriesIn(topology, identity, moved)
+			return topology.recoveryEntriesIn(identity, moved)
 		},
 		applied: func() uint64 { return 1 << 30 },
 	}
@@ -651,7 +650,7 @@ func TestDurableRequestRecoveryWaitsForTheExecutionPinFence(t *testing.T) {
 		},
 	}
 	scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
-		return recoveryEntriesIn(topology, identity, entries)
+		return topology.recoveryEntriesIn(identity, entries)
 	}}
 	// A real active pin record: the one the typed fixtures acquire.
 	execution := typedExecutionFixture(t)
@@ -814,7 +813,7 @@ func (requests *runnerRecoveryRequests) scanner(topology *DurableRequestLedgerTo
 		if requests.done {
 			return nil
 		}
-		return recoveryEntriesIn(topology, identity, []requestledger.OpenRequest{{
+		return topology.recoveryEntriesIn(identity, []requestledger.OpenRequest{{
 			Key: requests.key.RequestKey, RequestDigest: requestledger.Digest(requests.key.Digest),
 			Phase: requestledger.PhaseSealed, Revision: requests.ledger.head.Revision,
 			PinDigest:       requestledger.Digest{0x5b},

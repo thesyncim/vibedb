@@ -95,7 +95,7 @@ func newDistributedPGWireTimeoutHarness(
 	var leftKeys, rightKeys []string
 	for i := 0; i < 200 && (len(leftKeys) < 2 || len(rightKeys) < 2); i++ {
 		k := fmt.Sprintf("k%03d", i)
-		gid, shard, routeErr := dtx.routeTableScalar(snap, "messages", distribution.NewString(k))
+		gid, shard, routeErr := snap.routeTableScalar("messages", distribution.NewString(k))
 		if routeErr != nil {
 			t.Fatalf("routeTableScalar(%s): %v", k, routeErr)
 		}

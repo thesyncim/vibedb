@@ -204,8 +204,8 @@ func (replicatedTableCatalogMissError) Is(target error) bool {
 	return target == ErrReplicatedTableRoute || target == errReplicatedTableCatalogMiss
 }
 
-func replicatedTableRouteError(snapshot *Snapshot, table, key []byte) error {
-	if replicatedTableAbsent(snapshot, table, key) {
+func (snapshot *Snapshot) replicatedTableRouteError(table, key []byte) error {
+	if snapshot.replicatedTableAbsent(table, key) {
 		return replicatedTableCatalogMissError{}
 	}
 	return ErrReplicatedTableRoute
@@ -216,7 +216,7 @@ func replicatedTableRouteError(snapshot *Snapshot, table, key []byte) error {
 // eligible for this native API, so it must not cause a catalog refresh. Key
 // validation is intentionally cold-path: the successful resolver already does
 // the same canonical check without allocating.
-func replicatedTableAbsent(snapshot *Snapshot, table, key []byte) bool {
+func (snapshot *Snapshot) replicatedTableAbsent(table, key []byte) bool {
 	if snapshot == nil || len(table) == 0 {
 		return false
 	}
@@ -269,8 +269,7 @@ func replicatedCanonicalOrderedScalarKey(key []byte) bool {
 // an absent point cannot turn a mixed request into a coherent batch by itself.
 // This runs only after a route miss and therefore does not add work to the hot
 // path.
-func replicatedTableBatchCatalogMissEligible(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) replicatedTableBatchCatalogMissEligible(
 	points []ReplicatedTableBatchPoint,
 	sameGroup bool,
 ) bool {

@@ -105,7 +105,7 @@ func BenchmarkExactWriteAccessScopes(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		benchmarkIntentBits, benchmarkIntentScopes = writeAccessScopes(bound, targets[0])
+		benchmarkIntentBits, benchmarkIntentScopes = bound.accessScopes(targets[0])
 	}
 }
 

@@ -207,7 +207,7 @@ func TestDurableRequestRecoveryAttemptsEveryCandidateDespiteSlowEntries(t *testi
 	// Three requests that share one ledger range, in index order.
 	var entries []requestledger.OpenRequest
 	for _, identity := range topology.Current().Ranges {
-		if selected := recoveryEntriesIn(topology, requestledger.Digest(identity.Identity), all); len(selected) >= 3 {
+		if selected := topology.recoveryEntriesIn(requestledger.Digest(identity.Identity), all); len(selected) >= 3 {
 			slices.SortFunc(selected, func(left, right requestledger.OpenRequest) int {
 				order, _ := requestledger.CompareOpenRequestKeys(left.Key, right.Key)
 				return order
@@ -234,7 +234,7 @@ func TestDurableRequestRecoveryAttemptsEveryCandidateDespiteSlowEntries(t *testi
 		},
 	}
 	scanner := &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
-		return recoveryEntriesIn(topology, identity, entries)
+		return topology.recoveryEntriesIn(identity, entries)
 	}}
 	blocking := &blockingSlowRequests{staticRecoveryRequests: requests, slow: slow}
 	recovery, err := NewDurableRequestRecovery(DurableRequestRecoveryOptions{
@@ -325,7 +325,7 @@ func TestDurableRequestRecoveryHonoursDemandOnBusyRange(t *testing.T) {
 	}
 	scanner := &gatedScanner{
 		recoveryListScanner: &recoveryListScanner{list: func(identity requestledger.Digest) []requestledger.OpenRequest {
-			return recoveryEntriesIn(topology, identity, entries)
+			return topology.recoveryEntriesIn(identity, entries)
 		}},
 		entered: make(chan struct{}), release: make(chan struct{}),
 	}

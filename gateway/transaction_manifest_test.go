@@ -149,7 +149,7 @@ func TestHugeSameShardPlanningRetainsOnlyAdmittedBytes(t *testing.T) {
 	}
 	plan := func() ([]transactionTarget, error) {
 		targets := make([]transactionTarget, 0,
-			transactionTargetCapacity(nil, 1_000_000, profile))
+			(*Snapshot)(nil).transactionTargetCapacity(1_000_000, profile))
 		budget := transactionPlanBudget{profile: profile}
 		for range 1_000_000 {
 			var err error

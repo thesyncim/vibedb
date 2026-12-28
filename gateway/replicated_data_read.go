@@ -325,7 +325,7 @@ func (reader *ReplicatedDataReader) ReadBatch(
 	ctx context.Context,
 	request ReplicatedTableBatchReadRequest,
 ) (ReplicatedTableBatchReadResult, error) {
-	if err := validateReplicatedTableBatchReadRequest(reader, ctx, request); err != nil {
+	if err := reader.validateTableBatchRead(ctx, request); err != nil {
 		return ReplicatedTableBatchReadResult{}, err
 	}
 	result, generation, err := reader.readBatchPinned(ctx, request)
@@ -360,8 +360,7 @@ func (reader *ReplicatedDataReader) ReadBatch(
 	return result, err
 }
 
-func validateReplicatedTableBatchReadRequest(
-	reader *ReplicatedDataReader,
+func (reader *ReplicatedDataReader) validateTableBatchRead(
 	ctx context.Context,
 	request ReplicatedTableBatchReadRequest,
 ) error {
@@ -393,16 +392,13 @@ func validateReplicatedTableBatchReadRequest(
 // replicatedTableBatchRouteError maps one point's resolve failure to the
 // refreshable catalog-miss error when the batch is eligible, and to
 // ErrReplicatedTableRoute otherwise. Cold path: runs only after a miss.
-func replicatedTableBatchRouteError(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) replicatedTableBatchRouteError(
 	request ReplicatedTableBatchReadRequest,
 	index int,
 ) error {
-	routeErr := replicatedTableRouteError(
-		snapshot, request.Points[index].Table, request.Points[index].Key,
-	)
+	routeErr := snapshot.replicatedTableRouteError(request.Points[index].Table, request.Points[index].Key)
 	if errors.Is(routeErr, errReplicatedTableCatalogMiss) &&
-		!replicatedTableBatchCatalogMissEligible(snapshot, request.Points, true) {
+		!snapshot.replicatedTableBatchCatalogMissEligible(request.Points, true) {
 		routeErr = ErrReplicatedTableRoute
 	}
 	return routeErr
@@ -460,7 +456,7 @@ func (reader *ReplicatedDataReader) readBatchPinned(
 	head, ok := lease.snapshot.replicatedTableResolvePrepFor(request.Points[0].Table)
 	if !ok {
 		return ReplicatedTableBatchReadResult{}, lease.generation,
-			replicatedTableBatchRouteError(lease.snapshot, request, 0)
+			lease.snapshot.replicatedTableBatchRouteError(request, 0)
 	}
 	prep = head
 	headResolved, ok := lease.snapshot.resolveReplicatedTableKeyPrepared(
@@ -469,7 +465,7 @@ func (reader *ReplicatedDataReader) readBatchPinned(
 	)
 	if !ok {
 		return ReplicatedTableBatchReadResult{}, lease.generation,
-			replicatedTableBatchRouteError(lease.snapshot, request, 0)
+			lease.snapshot.replicatedTableBatchRouteError(request, 0)
 	}
 	route, routeID = headResolved.Route, headResolved.RouteID
 	routeAuthority = replicatedRouteAuthority(route)
@@ -487,7 +483,7 @@ func (reader *ReplicatedDataReader) readBatchPinned(
 			fresh, ok := lease.snapshot.replicatedTableResolvePrepFor(table)
 			if !ok {
 				return ReplicatedTableBatchReadResult{}, lease.generation,
-					replicatedTableBatchRouteError(lease.snapshot, request, index)
+					lease.snapshot.replicatedTableBatchRouteError(request, index)
 			}
 			prep, haveReuse = fresh, false
 		}
@@ -501,7 +497,7 @@ func (reader *ReplicatedDataReader) readBatchPinned(
 		)
 		if !ok {
 			return ReplicatedTableBatchReadResult{}, lease.generation,
-				replicatedTableBatchRouteError(lease.snapshot, request, index)
+				lease.snapshot.replicatedTableBatchRouteError(request, index)
 		}
 		if replicatedRouteAuthority(resolved.Route) != routeAuthority {
 			return ReplicatedTableBatchReadResult{}, lease.generation, ErrReplicatedTableRoute
@@ -522,7 +518,7 @@ func (reader *ReplicatedDataReader) readBatchPinned(
 		return ReplicatedTableBatchReadResult{}, lease.generation, err
 	}
 	reader.observeReplicatedPressure(
-		replicatedDataPressureSource(lease.snapshot, route), pressurePoints,
+		lease.snapshot.replicatedDataPressureSource(route), pressurePoints,
 	)
 	result, err := reader.executor.ReadPointBatch(ctx, route, ReplicatedBatchRead{
 		Points: points, MinimumApplied: 1, MaxResultBytes: uint32(maximum),
@@ -568,7 +564,7 @@ func (reader *ReplicatedDataReader) readPinned(
 		request.Table, request.Key, scalarScratch[:0], replicas[:0],
 	)
 	if !ok {
-		routeErr := replicatedTableRouteError(lease.snapshot, request.Table, request.Key)
+		routeErr := lease.snapshot.replicatedTableRouteError(request.Table, request.Key)
 		return ReplicatedTableReadResult{}, lease.generation,
 			routeErr
 	}
@@ -583,7 +579,7 @@ func (reader *ReplicatedDataReader) readPinned(
 		return ReplicatedTableReadResult{}, lease.generation, err
 	}
 	reader.observeReplicatedPressure(
-		replicatedDataPressureSource(lease.snapshot, resolved.Route), []distribution.KeyspacePoint{resolved.Point},
+		lease.snapshot.replicatedDataPressureSource(resolved.Route), []distribution.KeyspacePoint{resolved.Point},
 	)
 
 	result, err := reader.executor.ReadPoint(ctx, resolved.Route, ReplicatedPointRead{
@@ -620,7 +616,7 @@ func (reader *ReplicatedDataReader) observeReplicatedPressure(
 	}
 }
 
-func replicatedDataPressureSource(snapshot *Snapshot, route ReplicatedRoute) autosplit.SourceIdentity {
+func (snapshot *Snapshot) replicatedDataPressureSource(route ReplicatedRoute) autosplit.SourceIdentity {
 	if snapshot == nil || route.Distribution == "" || route.Shard == "" ||
 		route.AllocationGeneration == 0 {
 		return autosplit.SourceIdentity{}

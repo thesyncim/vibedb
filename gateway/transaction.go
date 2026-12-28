@@ -173,7 +173,7 @@ func (e *Executor) planTransaction(
 	profile Profile,
 	plans []*BoundWritePlan,
 ) ([]transactionTarget, error) {
-	capacity := transactionTargetCapacity(snapshot, len(queries), profile)
+	capacity := snapshot.transactionTargetCapacity(len(queries), profile)
 	targets := make([]transactionTarget, 0, capacity)
 	// Preserve the allocation-minimal inline lane: at most 64 statements use
 	// the original tiny linear grouping. Potentially wide plans promote lazily
@@ -211,7 +211,7 @@ func (e *Executor) planTransaction(
 		if call == nil {
 			continue
 		}
-		if err := rejectReplicatedGlobalIndexSQLTargets(snapshot, bound); err != nil {
+		if err := snapshot.rejectReplicatedGlobalIndexSQLTargets(bound); err != nil {
 			return nil, err
 		}
 		if len(prepared.writeGlobalIndexes) != 0 &&
@@ -219,7 +219,7 @@ func (e *Executor) planTransaction(
 			if err := e.captureIndexedMutation(ctx, prepared, bound, *call, profile); err != nil {
 				return nil, err
 			}
-			if err := rejectReplicatedGlobalIndexSQLTargets(snapshot, bound); err != nil {
+			if err := snapshot.rejectReplicatedGlobalIndexSQLTargets(bound); err != nil {
 				return nil, err
 			}
 		}
@@ -244,7 +244,7 @@ func (e *Executor) planTransaction(
 // transactionTargetCapacity keeps the common inline lane compact even
 // when a caller supplies a huge same-shard batch. It is only an allocation
 // hint: the target slice and exact-key index still grow for wide catalogs.
-func transactionTargetCapacity(snapshot *Snapshot, queries int, profile Profile) int {
+func (snapshot *Snapshot) transactionTargetCapacity(queries int, profile Profile) int {
 	if queries <= 0 {
 		return 0
 	}
@@ -352,8 +352,7 @@ func transactionStatementBytes(statement *shardservice.MutationStatement) (uint6
 	return total, true
 }
 
-func rejectReplicatedGlobalIndexSQLTargets(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) rejectReplicatedGlobalIndexSQLTargets(
 	bound *BoundWritePlan,
 ) error {
 	if snapshot == nil || bound == nil {
@@ -548,7 +547,7 @@ func appendTransactionStatementBudgeted(
 	}
 	target := &targets[targetIndex]
 	if len(target.statements) != 0 {
-		mergeTargetScopes(target, call.req.BucketBits, call.req.AccessScopes)
+		target.mergeScopes(call.req.BucketBits, call.req.AccessScopes)
 	}
 	target.statements = append(target.statements, statement)
 	return targets, nil
@@ -598,8 +597,7 @@ func transactionStatementRank(kind shardservice.MutationKind) int {
 	}
 }
 
-func mergeTargetScopes(
-	target *transactionTarget,
+func (target *transactionTarget) mergeScopes(
 	bucketBits uint8,
 	scopes []distributedtxn.IntentScope,
 ) {

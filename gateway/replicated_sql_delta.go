@@ -20,8 +20,7 @@ import (
 // already established the stricter exact-primary-key/no-global-index direct
 // candidate. A missing table declaration or any expression outside this closed
 // shape falls back to the existing materialized, digest-guarded path.
-func preparedDirectInt64Delta(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) preparedDirectInt64Delta(
 	statement *replicatedSQLBoundStatement,
 	profile ReplicatedTableProfile,
 ) ([]byte, bool) {

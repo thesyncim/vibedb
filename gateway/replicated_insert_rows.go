@@ -93,7 +93,7 @@ func (executor *Executor) prepareReplicatedInsertRows(
 			tape = &ws.insertTape
 		} else {
 			scratch := acquireReplicatedSQLDocumentWorkspace()
-			defer releaseReplicatedSQLDocumentWorkspace(scratch)
+			defer scratch.releaseSQLDocument()
 			tape = &scratch.entries
 		}
 	}

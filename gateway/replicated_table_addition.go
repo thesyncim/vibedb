@@ -25,8 +25,8 @@ func AppendReplicatedTableProvision(dst []byte, fragment *Snapshot) ([]byte, err
 	if fragment == nil {
 		return nil, ErrInvalidCatalog
 	}
-	pc := toPersisted(fragment)
-	raw, err := marshalPersistedCatalog(&pc)
+	pc := fragment.toPersisted()
+	raw, err := pc.marshal()
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +51,7 @@ func OpenReplicatedTableProvision(raw []byte) (*Snapshot, error) {
 	if err := vibejson.Unmarshal(raw, &pc); err != nil {
 		return nil, err
 	}
-	canonical, err := marshalPersistedCatalog(&pc)
+	canonical, err := pc.marshal()
 	if err != nil || !bytes.Equal(canonical, raw) {
 		return nil, ErrInvalidCatalog
 	}
@@ -88,12 +88,12 @@ func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error
 		return nil, &CatalogError{Reason: "table addition requires one independent provisioned RF3 table"}
 	}
 	profiles := addition.replicatedTableProfiles()
-	profile, placement, err := replicatedProvisionBase(addition, profiles)
+	profile, placement, err := addition.replicatedProvisionBase(profiles)
 	if err != nil {
 		return nil, err
 	}
 	indexes := addition.indexDescriptors()
-	if err := validateReplicatedProvisionRelations(addition, profile, profiles, indexes); err != nil {
+	if err := addition.validateReplicatedProvisionRelations(profile, profiles, indexes); err != nil {
 		return nil, err
 	}
 	if current.tableRetirement != nil && (current.tableRetirement.Table == profile.Table ||
@@ -115,7 +115,7 @@ func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error
 		// Resume proves every provisioned relation, not only the base: a
 		// colocated global relation is part of the same immutable proof.
 		for _, origin := range profiles {
-			if !replicatedProvisionRelationRetained(current, addition, currentProfiles, origin) {
+			if !current.replicatedProvisionRelationRetained(addition, currentProfiles, origin) {
 				return nil, &CatalogError{Reason: "table addition conflicts with an existing table"}
 			}
 		}
@@ -164,7 +164,7 @@ func BuildReplicatedTableAddition(current, addition *Snapshot) (*Snapshot, error
 	if err != nil {
 		return nil, err
 	}
-	return advanceCatalogState(current, next)
+	return current.advanceCatalogState(next)
 }
 
 // BuildReplicatedTableAdditionBatch merges one or more explicitly provisioned
@@ -198,12 +198,12 @@ func BuildReplicatedTableAdditionBatch(current *Snapshot, additions []*Snapshot)
 			return nil, &CatalogError{Reason: "table addition batch requires independent provisioned RF3 tables"}
 		}
 		profiles := addition.replicatedTableProfiles()
-		profile, placement, err := replicatedProvisionBase(addition, profiles)
+		profile, placement, err := addition.replicatedProvisionBase(profiles)
 		if err != nil {
 			return nil, err
 		}
 		indexes := addition.indexDescriptors()
-		if err := validateReplicatedProvisionRelations(addition, profile, profiles, indexes); err != nil {
+		if err := addition.validateReplicatedProvisionRelations(profile, profiles, indexes); err != nil {
 			return nil, err
 		}
 		if current.tableRetirement != nil && (current.tableRetirement.Table == profile.Table ||
@@ -247,12 +247,12 @@ func BuildReplicatedTableAdditionBatch(current *Snapshot, additions []*Snapshot)
 	if err != nil {
 		return nil, err
 	}
-	return advanceCatalogState(current, next)
+	return current.advanceCatalogState(next)
 }
 
 // replicatedProvisionBase selects the single base relation of a provisioning
 // fragment. Selection never depends on profile order.
-func replicatedProvisionBase(addition *Snapshot, profiles []ReplicatedTableProfile) (ReplicatedTableProfile, distribution.TablePlacement, error) {
+func (addition *Snapshot) replicatedProvisionBase(profiles []ReplicatedTableProfile) (ReplicatedTableProfile, distribution.TablePlacement, error) {
 	var base ReplicatedTableProfile
 	found := 0
 	for _, candidate := range profiles {
@@ -271,7 +271,7 @@ func replicatedProvisionBase(addition *Snapshot, profiles []ReplicatedTableProfi
 // Every non-base relation must be the hidden relation of exactly one global
 // index on the base table, and every index must describe that base table. A
 // fragment therefore cannot smuggle a second user table into a shared group.
-func validateReplicatedProvisionRelations(addition *Snapshot, base ReplicatedTableProfile,
+func (addition *Snapshot) validateReplicatedProvisionRelations(base ReplicatedTableProfile,
 	profiles []ReplicatedTableProfile, indexes []IndexDescriptor,
 ) error {
 	var ownerIdx bytemap.Table[uint32]
@@ -316,7 +316,7 @@ func validateReplicatedProvisionRelations(addition *Snapshot, base ReplicatedTab
 	return nil
 }
 
-func replicatedProvisionRelationRetained(current, addition *Snapshot, currentProfiles []ReplicatedTableProfile,
+func (current *Snapshot) replicatedProvisionRelationRetained(addition *Snapshot, currentProfiles []ReplicatedTableProfile,
 	origin ReplicatedTableProfile,
 ) bool {
 	added, _ := addition.Placement(origin.Table)
@@ -406,7 +406,7 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTable(ctx contex
 	if next == current {
 		return nil
 	}
-	if err := checkAddedReferences(next, addition); err != nil {
+	if err := next.checkAddedReferences(addition); err != nil {
 		return err
 	}
 	authorized, err := authority.authorizedContext(ctx)
@@ -418,7 +418,7 @@ func (authority *ReplicatedCatalogAuthority) RegisterProvisionedTable(ctx contex
 	if !ok {
 		return ErrReplicatedRoute
 	}
-	base, _, err := replicatedProvisionBase(addition, addition.replicatedTableProfiles())
+	base, _, err := addition.replicatedProvisionBase(addition.replicatedTableProfiles())
 	if err != nil {
 		return err
 	}
@@ -503,7 +503,7 @@ func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
 			return err
 		}
 		if next != current {
-			if err := checkAddedReferences(next, additions...); err != nil {
+			if err := next.checkAddedReferences(additions...); err != nil {
 				return err
 			}
 		}
@@ -533,7 +533,7 @@ func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
 		if !ok {
 			return ErrReplicatedRoute
 		}
-		base, _, err := replicatedProvisionBase(addition, addition.replicatedTableProfiles())
+		base, _, err := addition.replicatedProvisionBase(addition.replicatedTableProfiles())
 		if err != nil {
 			return err
 		}
@@ -570,7 +570,7 @@ func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
 		return errors.Join(ErrReplicatedCatalogPending, err)
 	}
 	for _, addition := range additions {
-		base, _, bErr := replicatedProvisionBase(addition, addition.replicatedTableProfiles())
+		base, _, bErr := addition.replicatedProvisionBase(addition.replicatedTableProfiles())
 		if bErr != nil {
 			return errors.Join(ErrReplicatedCatalogConflict, bErr)
 		}
@@ -581,10 +581,10 @@ func (authority *ReplicatedCatalogAuthority) registerProvisionedTableBatch(
 	return nil
 }
 
-func checkAddedReferences(next *Snapshot, additions ...*Snapshot) error {
+func (next *Snapshot) checkAddedReferences(additions ...*Snapshot) error {
 	for _, addition := range additions {
 		for _, declaration := range addition.ReplicatedTableDeclarations() {
-			if err := checkReferencedTablesExist(next, declaration.Table); err != nil {
+			if err := next.checkReferencedTablesExist(declaration.Table); err != nil {
 				return err
 			}
 		}

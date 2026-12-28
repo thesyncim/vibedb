@@ -20,7 +20,7 @@ import (
 func TestRecoveryCatalogCallsNeverSendLegacyRPCToRF3(t *testing.T) {
 	fixture := newScatterCatalogFixture(t, 2, 5)
 	profile := DefaultProfiles()[ClassAdmin].withDefaults()
-	calls, err := transactionCatalogCalls(fixture.snapshot, profile)
+	calls, err := fixture.snapshot.transactionCatalogCalls(profile)
 	if err != nil || len(calls) != 0 {
 		t.Fatalf("RF3-only catalog produced %d legacy recovery calls: %v", len(calls), err)
 	}
@@ -29,7 +29,7 @@ func TestRecoveryCatalogCallsNeverSendLegacyRPCToRF3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	calls, err = transactionCatalogCalls(mixed, profile)
+	calls, err = mixed.transactionCatalogCalls(profile)
 	if err != nil || len(calls) != 1 || calls[0].req.Distribution != fixture.config.Distributions[1].Name {
 		t.Fatalf("mixed catalog legacy recovery calls=%+v err=%v", calls, err)
 	}

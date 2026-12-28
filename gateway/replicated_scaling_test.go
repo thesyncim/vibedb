@@ -605,8 +605,8 @@ func TestReplicatedScalingPublishEnrollmentReceiptPersistsCatalogCut(t *testing.
 		},
 		SnapshotSourceMember:     sourceDescriptor.Member,
 		Target:                   ReplicaIdentity{Member: 4, Node: target.NodeID, StoreID: [16]byte{14}, NodeIncarnation: 1, Endpoint: "enrolled-new-node", NativeEndpoint: "enrolled-new-node-native", ControlEndpoint: "enrolled-new-node-control"},
-		ExpectedRosterDigest:     replication.Digest(replicatedCatalogInitialRosterDigest(current, 0)),
-		ExpectedDescriptorDigest: replication.Digest(replicatedCatalogInitialDescriptorDigest(current, 0)),
+		ExpectedRosterDigest:     replication.Digest(current.replicatedCatalogInitialRosterDigest(0)),
+		ExpectedDescriptorDigest: replication.Digest(current.replicatedCatalogInitialDescriptorDigest(0)),
 		ExpectedManifestDigest:   replication.Digest{0xc3},
 		ExpectedCommand:          descriptor.Command,
 		TargetNodeRevision:       active.Revision,
@@ -683,7 +683,7 @@ func TestReplicatedScalingPublishEnrollmentReceiptPersistsCatalogCut(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := enrollmentCatalogWithTarget(conflicting, prepared, active); !errors.Is(err, ErrReplicatedCatalogConflict) {
+	if _, _, err := conflicting.enrollmentCatalogWithTarget(prepared, active); !errors.Is(err, ErrReplicatedCatalogConflict) {
 		t.Fatalf("conflicting endpoint accepted: %v", err)
 	}
 	publishedDescriptor := published.ReplicatedShardDescriptors()[0]
@@ -755,8 +755,8 @@ func TestReplicatedScalingEnrollmentRejectsUnsettledPriorGrant(t *testing.T) {
 		Target: ReplicaIdentity{Member: 5, Node: targetNode.NodeID, StoreID: [16]byte{15},
 			NodeIncarnation: targetNode.Incarnation, Endpoint: targetNode.DataEndpoint,
 			NativeEndpoint: targetNode.NativeEndpoint, ControlEndpoint: targetNode.ControlEndpoint},
-		ExpectedRosterDigest:     replication.Digest(replicatedCatalogInitialRosterDigest(current, 0)),
-		ExpectedDescriptorDigest: replication.Digest(replicatedCatalogInitialDescriptorDigest(current, 0)),
+		ExpectedRosterDigest:     replication.Digest(current.replicatedCatalogInitialRosterDigest(0)),
+		ExpectedDescriptorDigest: replication.Digest(current.replicatedCatalogInitialDescriptorDigest(0)),
 		ExpectedManifestDigest:   replication.Digest(currentDescriptor.Command.RelationManifestDigest),
 		ExpectedCommand:          currentDescriptor.Command, TargetNodeRevision: targetNode.Revision,
 		State: EnrollmentReserved, Revision: 1,

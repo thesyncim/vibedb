@@ -294,7 +294,7 @@ func TestSchemaRolloutRejectsMixedOldAndNewShards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,7 +307,7 @@ func TestSchemaRolloutRejectsMixedOldAndNewShards(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = schemaRolloutChanges(current, target); !errors.Is(err, ErrSchemaRollout) {
+	if _, err = current.schemaRolloutChanges(target); !errors.Is(err, ErrSchemaRollout) {
 		t.Fatalf("mixed old/new target err=%v", err)
 	}
 }

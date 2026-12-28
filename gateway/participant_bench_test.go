@@ -25,7 +25,7 @@ func BenchmarkTxnReadLogRecordLookup(b *testing.B) {
 			for i := range keys {
 				warm.record(keys[i], true, val, int64(i))
 			}
-			releaseTxnReadLog(warm)
+			warm.release()
 			b.ReportAllocs()
 			b.ResetTimer()
 			for b.Loop() {
@@ -38,7 +38,7 @@ func BenchmarkTxnReadLogRecordLookup(b *testing.B) {
 						b.Fatalf("missing key %d", i)
 					}
 				}
-				releaseTxnReadLog(log)
+				log.release()
 			}
 		})
 	}
@@ -48,17 +48,17 @@ func BenchmarkTxnReadLogClonePooled(b *testing.B) {
 	val := []byte(`{"id":1,"status":"paid","total":42}`)
 	keys := makeBenchReadKeys(64)
 	src := acquireTxnReadLog()
-	defer releaseTxnReadLog(src)
+	defer src.release()
 	for i := range keys {
 		src.record(keys[i], true, val, int64(i))
 	}
 	warm := src.clonePooled()
-	releaseTxnReadLog(warm)
+	warm.release()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
 		dst := src.clonePooled()
-		releaseTxnReadLog(dst)
+		dst.release()
 	}
 }
 
@@ -106,6 +106,6 @@ func BenchmarkTxnReadLogGCPause(b *testing.B) {
 	b.ReportMetric(float64(minD.Microseconds()), "gc_min_us")
 	b.ReportMetric(float64(maxD.Microseconds()), "gc_max_us")
 	for _, l := range logs {
-		releaseTxnReadLog(l)
+		l.release()
 	}
 }

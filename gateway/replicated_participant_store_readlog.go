@@ -99,7 +99,7 @@ func acquireTxnReadLog() *txnReadLog {
 	return log
 }
 
-func releaseTxnReadLog(log *txnReadLog) {
+func (log *txnReadLog) release() {
 	if log == nil || log.borrowed {
 		return
 	}
@@ -334,7 +334,7 @@ func (g *replicatedParticipantGroup) txnReadLocked(txnID uint64, key []byte) (ob
 
 // takeTxnReadsLocked detaches and hands off txnID's pooled read log directly
 // without cloning. Caller owns the returned *txnReadLog and must release it
-// via releaseTxnReadLog.
+// via release.
 func (g *replicatedParticipantGroup) takeTxnReadsLocked(txnID uint64) *txnReadLog {
 	if txnID == 0 || g.txnReads == nil {
 		return nil
@@ -345,7 +345,7 @@ func (g *replicatedParticipantGroup) takeTxnReadsLocked(txnID uint64) *txnReadLo
 	}
 	delete(g.txnReads, txnID)
 	if reads.len() == 0 {
-		releaseTxnReadLog(reads)
+		reads.release()
 		return nil
 	}
 	return reads
@@ -369,7 +369,7 @@ func (g *replicatedParticipantGroup) restoreTxnReadsLocked(txnID uint64, reads *
 		g.txnReads = make(map[uint64]*txnReadLog)
 	}
 	if prior, ok := g.txnReads[txnID]; ok && prior != reads {
-		releaseTxnReadLog(prior)
+		prior.release()
 	}
 	g.txnReads[txnID] = reads
 }
@@ -380,7 +380,7 @@ func (g *replicatedParticipantGroup) clearTxnReadsLocked(txnID uint64) {
 	}
 	if reads, ok := g.txnReads[txnID]; ok {
 		delete(g.txnReads, txnID)
-		releaseTxnReadLog(reads)
+		reads.release()
 	}
 }
 
@@ -395,7 +395,7 @@ func (g *replicatedParticipantGroup) sweepStaleTxnReadsLocked(cutoffNano int64) 
 		}
 		if reads == nil || reads.lastAccess <= cutoffNano {
 			delete(g.txnReads, txnID)
-			releaseTxnReadLog(reads)
+			reads.release()
 			swept++
 		}
 	}

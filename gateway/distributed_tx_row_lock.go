@@ -137,7 +137,7 @@ func appendLowerIdent(dst []byte, s string) []byte {
 	return dst
 }
 
-func resolveLockedTableRefs(snap *Snapshot, s *DistributedTxSession, tree *sqlast.SelectStmt) ([]lockedTableRef, error) {
+func (snap *Snapshot) resolveLockedTableRefs(tree *sqlast.SelectStmt) ([]lockedTableRef, error) {
 	if tree == nil || len(tree.From) == 0 {
 		return nil, sqlast.NewFeatureNotSupportedError("", 0, "FOR UPDATE/SHARE is not allowed without a FROM table")
 	}
@@ -181,7 +181,7 @@ func resolveLockedTableRefs(snap *Snapshot, s *DistributedTxSession, tree *sqlas
 			}
 			continue
 		}
-		pkPointers, pkCols, _ := s.tableMeta(snap, ref.Name)
+		pkPointers, pkCols, _ := snap.tableMeta(ref.Name)
 		refs = append(refs, lockedTableRef{
 			fromIdx:    i,
 			tableName:  ref.Name,
@@ -294,7 +294,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		waitMode = distributedtxn.RowLockWaitSkipLocked
 	}
 
-	lockedRefs, err := resolveLockedTableRefs(snap, s, tree)
+	lockedRefs, err := snap.resolveLockedTableRefs(tree)
 	if err != nil {
 		return query.Cursor{}, nil, distributedTxQueryStats{}, err
 	}
@@ -351,12 +351,12 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		rowStore := &scannedRows[i]
 		rowStore.locked = lockedTableSet.HasString(table)
 
-		pkPointers, pkCols, _ := s.tableMeta(snap, table)
+		pkPointers, pkCols, _ := snap.tableMeta(table)
 		if len(tables) == 1 && tree.With == nil && tree.Set == nil &&
 			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable &&
-			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
+			!dmlExprHasSubquery(tree.Where) && snap.tableShardedByPrimaryKey(table, pkPointers) {
 			if orderedKey, ok := exactPrimaryKeyFromExpr(tree.Where, pkCols, args); ok {
-				groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
+				groupID, _, routeErr := snap.routeTableKey(table, orderedKey)
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
@@ -381,7 +381,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 			}
 		}
 
-		shards, shardErr := s.tableShards(snap, table)
+		shards, shardErr := snap.tableShardsInto(table, nil)
 		if shardErr != nil {
 			return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
 		}
@@ -477,7 +477,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					preDoc = row.doc
 				} else {
 					var routeErr error
-					groupID, _, routeErr = s.routeTableKey(snap, lr.tableName, orderedKey)
+					groupID, _, routeErr = snap.routeTableKey(lr.tableName, orderedKey)
 					if routeErr != nil {
 						return nil, routeErr
 					}

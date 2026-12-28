@@ -103,7 +103,7 @@ func TestReplicatedCatalogFreezesLogicalRangeAuthorityWithinAllocation(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +127,7 @@ func TestReplicatedCatalogFreezesLogicalRangeAuthorityWithinAllocation(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := advanceCatalogState(current, next); err == nil {
+			if _, err := current.advanceCatalogState(next); err == nil {
 				t.Fatal("catalog accepted changed logical range authority within one allocation")
 			}
 		})
@@ -252,7 +252,7 @@ func TestReplicatedMembershipRouteRetainsCertifiedRetiringSource(t *testing.T) {
 
 func TestBuildReplicaReplacementMembershipGrantBindsCompleteEnrolledIdentity(t *testing.T) {
 	config, endpoints, descriptor := testReplicatedCatalogInput(t)
-	testReplicatedCatalogEnrollTarget(&descriptor)
+	descriptor.enrollTestTarget()
 	snapshot, err := NewSnapshotWithReplicatedMetadata(
 		config, endpoints, 5, nil, nil, []ReplicatedShardDescriptor{descriptor},
 	)
@@ -266,7 +266,7 @@ func TestBuildReplicaReplacementMembershipGrantBindsCompleteEnrolledIdentity(t *
 	if err != nil || !grant.Valid() || grant.CatalogGeneration != snapshot.Generation() ||
 		grant.InitialReplicaSetVersion != descriptor.Command.ReplicaSetVersion ||
 		grant.TargetNode != [16]byte(descriptor.EnrolledTarget.Node) ||
-		!replicatedCatalogCertifiesInitialGrant(snapshot, grant) {
+		!snapshot.replicatedCatalogCertifiesInitialGrant(grant) {
 		t.Fatalf("grant=%+v err=%v", grant, err)
 	}
 	changed := descriptor
@@ -284,7 +284,7 @@ func TestBuildReplicaReplacementMembershipGrantBindsCompleteEnrolledIdentity(t *
 		grant.SourceMember, grant.TargetMember,
 	)
 	if err != nil || changedGrant.InitialDescriptorDigest == grant.InitialDescriptorDigest ||
-		replicatedCatalogCertifiesInitialGrant(changedSnapshot, grant) {
+		changedSnapshot.replicatedCatalogCertifiesInitialGrant(grant) {
 		t.Fatalf("target identity was not bound: original=%x changed=%x err=%v",
 			grant.InitialDescriptorDigest, changedGrant.InitialDescriptorDigest, err)
 	}
@@ -306,11 +306,11 @@ func TestReplicatedCatalogRejectsGroupChangeWithinAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := advanceCatalogState(current, next); err == nil {
+	if _, err := current.advanceCatalogState(next); err == nil {
 		t.Fatal("catalog accepted a different Raft group inside one allocation")
 	}
 }
@@ -323,7 +323,7 @@ func TestReplicatedCatalogServingFenceMonotonicAndRosterFrozen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -337,7 +337,7 @@ func TestReplicatedCatalogServingFenceMonotonicAndRosterFrozen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := advanceCatalogState(current, next); err != nil {
+	if _, err := current.advanceCatalogState(next); err != nil {
 		t.Fatalf("monotonic schema fence: %v", err)
 	}
 
@@ -349,7 +349,7 @@ func TestReplicatedCatalogServingFenceMonotonicAndRosterFrozen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := advanceCatalogState(current, next); err == nil {
+	if _, err := current.advanceCatalogState(next); err == nil {
 		t.Fatal("catalog implied an unsupported membership transition")
 	}
 
@@ -372,7 +372,7 @@ func TestReplicatedCatalogServingFenceMonotonicAndRosterFrozen(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := advanceCatalogState(current, next); err == nil {
+			if _, err := current.advanceCatalogState(next); err == nil {
 				t.Fatal("catalog changed authenticated endpoint identity within one allocation")
 			}
 		})
@@ -464,7 +464,7 @@ func TestBuildReplicaReplacementTransitionRequiresExactCertifiedRF3Successor(t *
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -549,10 +549,10 @@ func TestBuildReplicaReplacementTransitionRequiresExactCertifiedRF3Successor(t *
 	if err != nil {
 		t.Fatalf("construct forged retiring-source fixture: %v", err)
 	}
-	if err = validateCertifiedReplicaReplacement(current, forged, grant); err == nil {
+	if err = current.validateCertifiedReplicaReplacement(forged, grant); err == nil {
 		t.Fatal("certified replacement accepted a retiring source that did not match the displaced voter")
 	}
-	if _, err = advanceCatalogState(current, next); err == nil {
+	if _, err = current.advanceCatalogState(next); err == nil {
 		t.Fatal("ordinary catalog transition accepted a certified roster change without its grant")
 	}
 
@@ -582,8 +582,8 @@ func testCertifiedReplicaReplacement(
 	grant := testReplicatedMembershipGrant(descriptor.Group)
 	grant.CatalogGeneration = current.Generation()
 	grant.InitialReplicaSetVersion = descriptor.Command.ReplicaSetVersion
-	grant.InitialRosterDigest = replicatedCatalogInitialRosterDigest(current, 0)
-	grant.InitialDescriptorDigest = replicatedCatalogInitialDescriptorDigest(current, 0)
+	grant.InitialRosterDigest = current.replicatedCatalogInitialRosterDigest(0)
+	grant.InitialDescriptorDigest = current.replicatedCatalogInitialDescriptorDigest(0)
 	manifest, ok := current.Manifest(descriptor.Distribution)
 	if !ok {
 		t.Fatal("replacement manifest missing")
@@ -706,7 +706,7 @@ func testReplicatedCatalogInput(
 	return config, endpoints, descriptor
 }
 
-func testReplicatedCatalogEnrollTarget(descriptor *ReplicatedShardDescriptor) {
+func (descriptor *ReplicatedShardDescriptor) enrollTestTarget() {
 	if descriptor == nil {
 		return
 	}

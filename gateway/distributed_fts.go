@@ -92,7 +92,7 @@ func getFTSMergeScratch(shards int) *ftsMergeScratch {
 	return sc
 }
 
-func putFTSMergeScratch(sc *ftsMergeScratch) {
+func (sc *ftsMergeScratch) release() {
 	for i := range sc.shardResults {
 		sc.shardResults[i].Hits = nil
 	}
@@ -677,7 +677,7 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 	workers := min(max(1, p.MaxConcurrency), nShards)
 
 	scratch := getFTSMergeScratch(nShards)
-	defer putFTSMergeScratch(scratch)
+	defer scratch.release()
 
 	// --- Phase 1: Parallel ShardStats gather ---
 	if err := e.fanoutFTSStats(opctx, cancel, pl, p, workers, scratch); err != nil {
@@ -844,9 +844,7 @@ func (e *Executor) fanoutFTS(ctx context.Context, pl *plan, p Profile) (*Result,
 
 	var rows colwire.Rows
 	if pl.fts.orderByScoreOnly && !pl.fts.scoreAsc {
-		rows, err = mergeFTSTopK(
-			scratch, results, int(pl.fts.mergeScoreCol), pl.offset, pl.limit, pl.hasLimit,
-		)
+		rows, err = scratch.mergeTopK(results, int(pl.fts.mergeScoreCol), pl.offset, pl.limit, pl.hasLimit)
 	} else {
 		total := 0
 		for _, resp := range results {
@@ -967,12 +965,11 @@ func (e *Executor) fanoutFTSStats(
 	return opctx.Err()
 }
 
-// mergeFTSTopK k-way merges already-sorted per-shard global-BM25 runs using
+// mergeTopK k-way merges already-sorted per-shard global-BM25 runs using
 // tin.DistributedTopKMerger with deterministic tie-breaking
 // (Score DESC, ShardID ASC, RowIndex ASC) and zero heap allocations in the
 // merger hot path when scratch is warm.
-func mergeFTSTopK(
-	scratch *ftsMergeScratch,
+func (scratch *ftsMergeScratch) mergeTopK(
 	results []*shardservice.ShardResponse,
 	scoreCol int,
 	offset int,
@@ -1096,7 +1093,7 @@ func acquireBP128MergeScratch(shards int) *bp128MergeScratch {
 	return sc
 }
 
-func releaseBP128MergeScratch(sc *bp128MergeScratch) {
+func (sc *bp128MergeScratch) release() {
 	for i := range sc.shardResults {
 		sc.shardResults[i].Hits = nil
 	}
@@ -1144,7 +1141,7 @@ func SearchDistributedBP128TopKInto(
 		ownScratch = true
 		defer func() {
 			if ownScratch {
-				releaseBP128MergeScratch(sc)
+				sc.release()
 			}
 		}()
 	}
@@ -1284,7 +1281,7 @@ func SearchDistributedBP128BMWTopKInto(
 		ownScratch = true
 		defer func() {
 			if ownScratch {
-				releaseBP128MergeScratch(sc)
+				sc.release()
 			}
 		}()
 	}

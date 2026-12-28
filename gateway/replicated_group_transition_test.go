@@ -41,7 +41,7 @@ func testGroupTransitionIntent(t *testing.T, current *Snapshot, source Replicate
 func TestBuildGroupOwnedShardTransitionReplacesNonFirstRouteLeader(t *testing.T) {
 	_, _, current := newCatalogAuthorityFixtureWithDescriptor(t, func(source *ReplicatedShardDescriptor) {
 		source.LogicalSchemaDigest = [32]byte{0x93}
-		testReplicatedCatalogEnrollTarget(source)
+		source.enrollTestTarget()
 	})
 	source := current.ReplicatedShardDescriptors()[0]
 	_, _, target, command := testCertifiedReplicaReplacement(t, current, source)
@@ -95,7 +95,7 @@ func TestBuildGroupOwnedShardTransitionReplacesNonFirstRouteLeader(t *testing.T)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			candidate := snapshotWithCatalogLineage(next, next.indexIDHighWater, next.shardGenerationHighWaters)
+			candidate := next.withCatalogLineage(next.indexIDHighWater, next.shardGenerationHighWaters)
 			candidate.replicatedShards = append([]replicatedCatalogShard(nil), next.replicatedShards...)
 			candidate.replicatedReplicas = append([]ReplicatedEndpoint(nil), next.replicatedReplicas...)
 			mutate(candidate)
@@ -122,12 +122,12 @@ func TestBuildGroupOwnedShardTransitionReplacesNativeNamedRouteLeader(t *testing
 	}
 	config.Manifests[0] = manifest
 	source.LogicalSchemaDigest = [32]byte{0x93}
-	testReplicatedCatalogEnrollTarget(&source)
+	source.enrollTestTarget()
 	current, err := NewSnapshotWithReplicatedMetadata(config, endpoints, 5, nil, nil, []ReplicatedShardDescriptor{source})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if current, err = initialCatalogState(current); err != nil {
+	if current, err = current.initialCatalogState(); err != nil {
 		t.Fatal(err)
 	}
 	source = current.ReplicatedShardDescriptors()[0]
@@ -159,7 +159,7 @@ func TestBuildGroupOwnedShardTransitionReplacesNativeNamedRouteLeader(t *testing
 func TestGroupTransitionReceiptAtomicRecoveryAndOwnerFence(t *testing.T) {
 	authority, client, current := newCatalogAuthorityFixtureWithDescriptor(t, func(source *ReplicatedShardDescriptor) {
 		source.LogicalSchemaDigest = [32]byte{0x93}
-		testReplicatedCatalogEnrollTarget(source)
+		source.enrollTestTarget()
 	})
 	observer := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(current), 0x92)
 	lagging := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(current), 0x94)
@@ -294,7 +294,7 @@ func advanceUnrelatedGroupTestHead(t *testing.T, authority *ReplicatedCatalogAut
 func TestMoveAdmittedAfterUnrelatedHeadUsesExactExistingGrant(t *testing.T) {
 	authority, client, current := newCatalogAuthorityFixtureWithDescriptor(t, func(source *ReplicatedShardDescriptor) {
 		source.LogicalSchemaDigest = [32]byte{0x93}
-		testReplicatedCatalogEnrollTarget(source)
+		source.enrollTestTarget()
 	})
 	source := current.ReplicatedShardDescriptors()[0]
 	grant, _, target, command := testCertifiedReplicaReplacement(t, current, source)
@@ -351,7 +351,7 @@ func TestMoveGrantRetainsGroupFencesAcrossUnrelatedHead(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			authority, _, current := newCatalogAuthorityFixtureWithDescriptor(t, func(source *ReplicatedShardDescriptor) {
 				source.LogicalSchemaDigest = [32]byte{0x93}
-				testReplicatedCatalogEnrollTarget(source)
+				source.enrollTestTarget()
 			})
 			grant, _, _, _ := testCertifiedReplicaReplacement(t, current, current.ReplicatedShardDescriptors()[0])
 			if err := authority.PublishMembershipGrant(t.Context(), grant); err != nil {
@@ -374,7 +374,7 @@ func TestMoveGrantRetainsGroupFencesAcrossUnrelatedHead(t *testing.T) {
 func TestOwnedGroupPublicationSurvivesUnrelatedCatalogHead(t *testing.T) {
 	authority, _, current := newCatalogAuthorityFixtureWithDescriptor(t, func(source *ReplicatedShardDescriptor) {
 		source.LogicalSchemaDigest = [32]byte{0x93}
-		testReplicatedCatalogEnrollTarget(source)
+		source.enrollTestTarget()
 	})
 	lagging := newCatalogAuthorityPeer(t, authority, NewCatalogHolder(current), 0x95)
 	source := current.ReplicatedShardDescriptors()[0]

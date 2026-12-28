@@ -736,7 +736,7 @@ func (executor *DurableSQLRequestExecutor) observeMutationPressure(
 	}
 	for index := range targets {
 		target := &targets[index]
-		source := replicatedDataPressureSource(snapshot, target.Route)
+		source := snapshot.replicatedDataPressureSource(target.Route)
 		if source == (autosplit.SourceIdentity{}) {
 			continue
 		}

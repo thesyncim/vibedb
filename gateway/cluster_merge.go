@@ -53,7 +53,7 @@ func (s *DistributedTxSession) runMerge(
 	if err != nil {
 		return stats, err
 	}
-	pkPointers, _, maxDocBytes := tableMetaFromSnapshot(snap, table)
+	pkPointers, maxDocBytes := snap.distributedInsertMeta(table)
 	keys, err := borrowRowKey(pkPointers)
 	if err != nil {
 		return stats, err

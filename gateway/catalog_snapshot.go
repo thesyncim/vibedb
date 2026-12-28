@@ -256,7 +256,7 @@ func (s *Snapshot) Validate() error {
 	if err := s.config.Validate(); err != nil {
 		return err
 	}
-	return validateDurableRequestLedgerCatalogPresence(s)
+	return s.validateDurableRequestLedgerCatalogPresence()
 }
 
 // plannerTableFor resolves a logical table to its placement, distribution spec,

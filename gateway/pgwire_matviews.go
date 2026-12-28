@@ -160,7 +160,7 @@ func (r *distributedViewRegistry) firstDependentOrdinaryViewLocked(target string
 // nameSingleRelationStar names the columns of `SELECT *` or `SELECT alias.*`
 // over one materialized view, or one table with declared top-level columns,
 // and reports whether it did.
-func nameSingleRelationStar(reg *distributedViewRegistry, snap *Snapshot, sel *sqlast.SelectStmt) bool {
+func (reg *distributedViewRegistry) nameSingleRelationStar(snap *Snapshot, sel *sqlast.SelectStmt) bool {
 	if sel == nil || sel.With != nil || sel.Set != nil ||
 		len(sel.From) != 1 || sel.From[0].Kind != sqlast.RelationTable ||
 		len(sel.Columns) != 1 || !isStarColumn(&sel.Columns[0]) {
@@ -219,7 +219,7 @@ func (s *postgresSession) resolveMatViewDefinition(
 	if s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 		snap = s.backend.Executor.catalog.Current()
 	}
-	if nameSingleRelationStar(reg, snap, parsed.Select) {
+	if reg.nameSingleRelationStar(snap, parsed.Select) {
 		named, err := sqlast.AppendSelect(nil, parsed.Select)
 		if err != nil {
 			return "", nil, err
@@ -408,7 +408,7 @@ func (p *postgresDDLStatement) execCreateMaterializedView(
 	if s.hasUserClusterTable(name) {
 		return driver.Result{}, fmt.Errorf("%w: relation %q is a table", driver.ErrMaterializedViewExists, name)
 	}
-	if s.sequenceExists(s.txDDL, name) {
+	if s.ddl(s.txDDL).sequenceExists(name) {
 		return driver.Result{}, fmt.Errorf("%w: relation %q is a sequence", driver.ErrMaterializedViewExists, name)
 	}
 

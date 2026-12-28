@@ -227,7 +227,7 @@ func (s *postgresSession) prepareWrite(
 		if s.backend.DistributedTxn != nil {
 			tableName := parsed.Table()
 			constraints := snapshot.declaredTableConstraints(tableName)
-			foreignKeyTx = writesForeignKeys(snapshot, parsed)
+			foreignKeyTx = snapshot.writesForeignKeys(parsed)
 			if parsed.Kind == sqlast.KindInsert && parsed.Insert != nil {
 				if parsed.Insert.HasConflictAction() && snapshot.tableHasGlobalIndex(tableName) {
 					requireDistributedTx = true
@@ -269,7 +269,7 @@ func (s *postgresSession) prepareWrite(
 				}
 			}
 			if parsed.Kind == sqlast.KindInsert && parsed.Insert.OnConflictUpdate != nil {
-				primary, _ := distributedInsertMeta(snapshot, tableName)
+				primary, _ := snapshot.distributedInsertMeta(tableName)
 				if validateConflictShardKeyAssignments(parsed.Insert.OnConflictUpdate, primary) != nil {
 					requireDistributedTx = true
 				}

@@ -678,7 +678,7 @@ func newLiveRF3MultiShardHarness(t testing.TB) *liveRF3MultiShardHarness {
 	var leftKeys, rightKeys []string
 	for i := 0; i < 200 && (len(leftKeys) < 2 || len(rightKeys) < 2); i++ {
 		k := fmt.Sprintf("live-%03d", i)
-		gid, shard, routeErr := dtx.routeTableScalar(snapshot, "messages", distribution.NewString(k))
+		gid, shard, routeErr := snapshot.routeTableScalar("messages", distribution.NewString(k))
 		if routeErr != nil {
 			t.Fatalf("routeTableScalar(%s): %v", k, routeErr)
 		}

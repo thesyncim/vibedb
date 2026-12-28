@@ -133,11 +133,11 @@ func BuildReplicaReplacementTransition(
 	if err != nil {
 		return nil, err
 	}
-	state, err := initialCatalogState(current)
+	state, err := current.initialCatalogState()
 	if err != nil {
 		return nil, err
 	}
-	return advanceCatalogStateReplicaReplacement(state, next, grant)
+	return state.advanceCatalogStateReplicaReplacement(next, grant)
 }
 
 func buildManifestTransitions(
@@ -196,11 +196,11 @@ func buildManifestTransitions(
 	if err != nil {
 		return nil, err
 	}
-	currentState, err := initialCatalogState(current)
+	currentState, err := current.initialCatalogState()
 	if err != nil {
 		return nil, err
 	}
-	if _, err := advanceCatalogState(currentState, next); err != nil {
+	if _, err := currentState.advanceCatalogState(next); err != nil {
 		return nil, err
 	}
 	return next, nil
@@ -397,64 +397,77 @@ func compareShardLineageRefsInConfig(
 // independently loaded snapshot. New in-memory snapshots have no lineage yet;
 // their active records establish the initial high-waters. Persisted snapshots
 // carry explicit lineage and must not contradict their active records.
-func initialCatalogState(snapshot *Snapshot) (*Snapshot, error) {
+func (snapshot *Snapshot) initialCatalogState() (*Snapshot, error) {
 	if snapshot == nil {
 		return nil, nil
 	}
-	indexHighWater, shardHighWaters, err := normalizeCatalogLineage(snapshot)
+	indexHighWater, shardHighWaters, err := snapshot.normalizeCatalogLineage()
 	if err != nil {
 		return nil, err
 	}
-	return snapshotWithCatalogLineage(snapshot, indexHighWater, shardHighWaters), nil
+	return snapshot.withCatalogLineage(indexHighWater, shardHighWaters), nil
 }
 
 // advanceCatalogState validates every cross-generation routing, index, and
 // ownership fence and returns the immutable snapshot to publish. Lineage is
 // inherited even when the caller skipped intermediate catalog generations.
-func advanceCatalogState(current, next *Snapshot) (*Snapshot, error) {
-	state, err := advanceCatalogRouting(current, next)
+func (current *Snapshot) advanceCatalogState(next *Snapshot) (*Snapshot, error) {
+	state, err := current.advanceCatalogRouting(next)
 	if err != nil {
 		return nil, err
 	}
-	return inheritCatalogDocuments(current, state), nil
+	return current.inheritCatalogDocuments(state), nil
 }
 
-func advanceCatalogRouting(current, next *Snapshot) (*Snapshot, error) {
+func (current *Snapshot) advanceCatalogRouting(next *Snapshot) (*Snapshot, error) {
 	if next == nil {
 		return nil, &CatalogError{Reason: "next catalog snapshot is nil"}
 	}
 	if current == nil {
-		return initialCatalogState(next)
+		return next.initialCatalogState()
 	}
 	if next.tableRetirement != nil {
-		return advanceCatalogStateTableRetirement(current, next)
+		return current.advanceCatalogStateTableRetirement(next)
 	}
 	if current.tableRetirement != nil {
-		return advanceCatalogStateTableRetirementCleanup(current, next)
+		return current.advanceCatalogStateTableRetirementCleanup(next)
 	}
-	if err := validateRoutingTransition(current, next); err != nil {
+	if err := current.validateRoutingTransition(next); err != nil {
 		return nil, err
 	}
-	if err := validateReplicatedCatalogTransition(current, next); err != nil {
+	if err := current.validateReplicatedCatalogTransition(next); err != nil {
 		return nil, err
 	}
-	indexHighWater, err := advanceIndexIDHighWater(current, next)
-	if err != nil {
-		return nil, err
-	}
-	shardHighWaters, err := advanceShardGenerationHighWaters(current, next)
-	if err != nil {
-		return nil, err
-	}
-	return snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters), nil
+	return current.advanceCatalogLineage(next)
 }
 
-// snapshotWithCatalogLineage copies immutable headers without copying the
+// advanceCatalogLineage applies both high-water checks after the caller
+// has validated the transition specific to its publication path.
+func (current *Snapshot) advanceCatalogLineage(next *Snapshot) (*Snapshot, error) {
+	indexHighWater, err := current.advanceIndexIDHighWater(next)
+	if err != nil {
+		return nil, err
+	}
+	shardHighWaters, err := current.advanceShardGenerationHighWaters(next)
+	if err != nil {
+		return nil, err
+	}
+	return next.withCatalogLineage(indexHighWater, shardHighWaters), nil
+}
+
+func (current *Snapshot) finishCatalogTransition(next *Snapshot) (*Snapshot, error) {
+	state, err := current.advanceCatalogLineage(next)
+	if err != nil {
+		return nil, err
+	}
+	return current.inheritCatalogDocuments(state), nil
+}
+
+// withCatalogLineage copies immutable headers without copying the
 // atomic plan-cache field. Active routing/index arrays remain shared and
 // immutable. The only lineage allocation is one uint64-equivalent epoch per
 // distribution, independent of index/shard churn.
-func snapshotWithCatalogLineage(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) withCatalogLineage(
 	indexHighWater uint64,
 	shardHighWaters []distribution.ShardAllocationGeneration,
 ) *Snapshot {
@@ -494,9 +507,7 @@ func snapshotWithCatalogLineage(
 	return out
 }
 
-func normalizeCatalogLineage(
-	snapshot *Snapshot,
-) (uint64, []distribution.ShardAllocationGeneration, error) {
+func (snapshot *Snapshot) normalizeCatalogLineage() (uint64, []distribution.ShardAllocationGeneration, error) {
 	activeIndexHighWater := uint64(0)
 	for i := range snapshot.plannerIndexes {
 		activeIndexHighWater = max(activeIndexHighWater, snapshot.plannerIndexes[i].indexID)
@@ -540,11 +551,11 @@ func normalizeCatalogLineage(
 	return snapshot.indexIDHighWater, slices.Clone(snapshot.shardGenerationHighWaters), nil
 }
 
-func advanceIndexIDHighWater(current, next *Snapshot) (uint64, error) {
+func (current *Snapshot) advanceIndexIDHighWater(next *Snapshot) (uint64, error) {
 	if next.catalogLineagePresent && next.indexIDHighWater < current.indexIDHighWater {
 		return 0, &CatalogError{Reason: "index id high-water regressed"}
 	}
-	renameOld, renameNew, _ := detectReplicatedTableRename(current, next)
+	renameOld, renameNew, _ := current.detectReplicatedTableRename(next)
 	highWater := current.indexIDHighWater
 	if next.catalogLineagePresent {
 		highWater = max(highWater, next.indexIDHighWater)
@@ -593,8 +604,8 @@ func advanceIndexIDHighWater(current, next *Snapshot) (uint64, error) {
 	return highWater, nil
 }
 
-func advanceShardGenerationHighWaters(
-	current, next *Snapshot,
+func (current *Snapshot) advanceShardGenerationHighWaters(
+	next *Snapshot,
 ) ([]distribution.ShardAllocationGeneration, error) {
 	if next.catalogLineagePresent && len(next.shardGenerationHighWaters) != len(next.config.Distributions) {
 		return nil, &CatalogError{Reason: "shard allocation high-water directory has the wrong length"}
@@ -692,7 +703,7 @@ func advanceShardGenerationHighWaters(
 // validateRoutingTransition is O(distributions + placements + manifests).
 // Planner tables are already sorted by table, so surviving placements are
 // compared with a merge walk rather than repeated linear catalog lookups.
-func validateRoutingTransition(current, next *Snapshot) error {
+func (current *Snapshot) validateRoutingTransition(next *Snapshot) error {
 	nextSpecs := make(map[distribution.DistributionName]distribution.DistributionSpec, len(next.config.Distributions))
 	for i := range next.config.Distributions {
 		nextSpecs[next.config.Distributions[i].Name] = next.config.Distributions[i]
@@ -712,7 +723,7 @@ func validateRoutingTransition(current, next *Snapshot) error {
 		}
 	}
 
-	renameOld, _, hasRename := detectReplicatedTableRename(current, next)
+	renameOld, _, hasRename := current.detectReplicatedTableRename(next)
 	nextOrdinal := 0
 	for _, oldEntry := range current.planner {
 		old := current.config.Placements[oldEntry.placement]
@@ -724,7 +735,7 @@ func validateRoutingTransition(current, next *Snapshot) error {
 			nextOrdinal++
 		}
 		if nextOrdinal == len(next.planner) {
-			if isDroppedGlobalIndexRelation(current, next, old.Table) ||
+			if current.isDroppedGlobalIndexRelation(next, old.Table) ||
 				(hasRename && old.Table == renameOld) {
 				continue
 			}
@@ -733,7 +744,7 @@ func validateRoutingTransition(current, next *Snapshot) error {
 		}
 		candidate := next.config.Placements[next.planner[nextOrdinal].placement]
 		if candidate.Table != old.Table {
-			if isDroppedGlobalIndexRelation(current, next, old.Table) ||
+			if current.isDroppedGlobalIndexRelation(next, old.Table) ||
 				(hasRename && old.Table == renameOld) {
 				continue
 			}
@@ -775,7 +786,7 @@ func validateRoutingTransition(current, next *Snapshot) error {
 // isDroppedGlobalIndexRelation reports whether table is a hidden global-index
 // relation owned exclusively by a global IndexDescriptor present in current
 // and removed in next. Base user tables are never matched.
-func isDroppedGlobalIndexRelation(current, next *Snapshot, table string) bool {
+func (current *Snapshot) isDroppedGlobalIndexRelation(next *Snapshot, table string) bool {
 	if current == nil || next == nil || table == "" {
 		return false
 	}
@@ -803,7 +814,7 @@ func isDroppedGlobalIndexRelation(current, next *Snapshot, table string) bool {
 // detectReplicatedTableRename reports whether (current, next) performs one
 // atomic base-table rename (ALTER TABLE old RENAME TO new) within the exact
 // same distribution and routing contract while advancing SchemaGeneration by 1.
-func detectReplicatedTableRename(current, next *Snapshot) (string, string, bool) {
+func (current *Snapshot) detectReplicatedTableRename(next *Snapshot) (string, string, bool) {
 	if current == nil || next == nil ||
 		len(current.replicatedTables) == 0 || len(next.replicatedTables) == 0 {
 		return "", "", false

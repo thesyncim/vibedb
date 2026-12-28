@@ -786,7 +786,7 @@ func (s *postgresSession) queryDistributedTxInto(ctx context.Context, p *postgre
 			})
 		}
 		if explainErr == nil && exp != nil && snap != nil {
-			return false, s.materializeGatewayResult(formatExplainResult(snap, exp, &analyzed), rows)
+			return false, s.materializeGatewayResult(snap.formatExplainResult(exp, &analyzed), rows)
 		}
 		accessPath := "distributed-tx-scan"
 		if pointLookup {

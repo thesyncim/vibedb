@@ -314,7 +314,7 @@ func optimizeDistributedAccessPlan(
 	candidateRows int,
 ) (*queryplanner.Plan, queryplanner.OptimizerStatistics, error) {
 	const privateID queryplanner.PrivateID = 1
-	scanRows, scanBytes, outputRows, rowBytes := distributedEstimates(snap, bound, route)
+	scanRows, scanBytes, outputRows, rowBytes := snap.distributedEstimates(bound, route)
 	if indexLookup && candidateRows >= 0 {
 		scanRows = float64(candidateRows)
 		scanBytes = boundedProduct(scanRows, max(1, rowBytes))
@@ -342,7 +342,7 @@ func optimizeDistributedAccessPlan(
 	}
 	metadata.finalRows = metadata.outputRows
 	if len(bound.groupKeys) != 0 {
-		metadata.outputRows, metadata.finalRows, _, _ = distributedGroupEstimates(snap, bound, route, outputRows)
+		metadata.outputRows, metadata.finalRows, _, _ = snap.distributedGroupEstimates(bound, route, outputRows)
 		metadata.reducerGroups = hashPartitionGroupUpper(metadata.finalRows, max(1, metadata.targets))
 		// Homogeneous RF3 distributions execute OpRepartition through
 		// fanoutReplicatedRepartitionGrouped; keep exchange disabled only if a
@@ -367,7 +367,7 @@ func optimizeDistributedAccessPlan(
 	if isAggregateShape && snap != nil {
 		effProfile := profile.withDefaults()
 		aggCacheKey = distributedPlanCacheKey{
-			catalogDigest:           snapshotCatalogDigest(snap, route),
+			catalogDigest:           snap.catalogDigest(route),
 			generation:              snap.Generation(),
 			table:                   bound.table,
 			tablesDigest:            tablesDigest(bound.tables),
@@ -377,7 +377,7 @@ func optimizeDistributedAccessPlan(
 			maxAggregateRows:        effProfile.MaxAggregateRows,
 			maxAggregateBytes:       effProfile.MaxAggregateBytes,
 			maxWorkerAggregateBytes: effProfile.MaxWorkerAggregateBytes,
-			statDigest:              distributedMetadataDigest(bound, metadata),
+			statDigest:              bound.distributedMetadataDigest(metadata),
 			logicalAccess:           logicalAccess,
 			physicalAccess:          physicalAccess,
 			indexLookup:             indexLookup,
@@ -624,9 +624,9 @@ func optimizeSingleGroupAccessFastPath(
 	return plan, stats, nil, true
 }
 
-func distributedMetadataDigest(bound *BoundPlan, m distributedPrivate) uint64 {
+func (bound *BoundPlan) distributedMetadataDigest(m distributedPrivate) uint64 {
 	const prime64 = 1099511628211
-	h := boundPlanStatDigest(bound)
+	h := bound.statDigest()
 	mix := func(v uint64) { h = (h ^ v) * prime64 }
 	mix(math.Float64bits(m.scanRows))
 	mix(math.Float64bits(m.scanBytes))
@@ -645,8 +645,7 @@ func distributedMetadataDigest(bound *BoundPlan, m distributedPrivate) uint64 {
 // SELECT statement using Snapshot placements, shard counts, global indexes,
 // and StatisticsCatalog metadata, then runs DPhyp (or GOO fallback for >16
 // tables) to produce a costed bushy distributed join plan.
-func optimizeCoordinatorJoinPlan(
-	snap *Snapshot,
+func (snap *Snapshot) optimizeCoordinatorJoinPlan(
 	stmt *bootstrap.SelectStmt,
 	profile Profile,
 ) (queryplanner.JoinTreePlan, bool) {
@@ -703,7 +702,7 @@ func optimizeCoordinatorJoinPlan(
 		}
 		// Populate primary-key / unique-key constraints and ready indexes so
 		// DPhyp recognizes PK-FK cardinality bounds and index nested-loop joins.
-		populateCoordinatorJoinRelationMetadata(snap, ref.Name, &spec)
+		snap.populateCoordinatorJoinRelationMetadata(ref.Name, &spec)
 		// Attach local single-table filter hints from WHERE for cardinality estimation.
 		spec.Filters = extractCoordinatorFilterHints(stmt.Where, i)
 		rels[i] = spec
@@ -776,8 +775,7 @@ var sharedDistCBOPlannerPool = sync.Pool{
 // PlanDistributedPhysicalJoin over a multi-table SELECT statement using catalog
 // placements, shard counts, and statistics to select Colocated, BroadcastCSB2,
 // RepartitionXCB2(+DBLM1), or CoordinatorGather(+DBLM1) physical join modes.
-func planCoordinatorDistributedPhysicalJoin(
-	snap *Snapshot,
+func (snap *Snapshot) planCoordinatorDistributedPhysicalJoin(
 	stmt *bootstrap.SelectStmt,
 	profile Profile,
 ) (DistributedPhysicalPlan, bool) {
@@ -1036,7 +1034,7 @@ func planCoordinatorTwoStageAgg(stmt *bootstrap.SelectStmt) (PartialAggSpec, boo
 // WindowModeAligned (zero-shuffle) or WindowModeRepartition (XCB2 shuffle)
 // using SD2's PlanDistributedWindowModeFromSQL against the driving table's
 // shard distribution key pointers.
-func planCoordinatorWindowMode(snap *Snapshot, stmt *bootstrap.SelectStmt) (DistributedWindowMode, bool) {
+func (snap *Snapshot) planCoordinatorWindowMode(stmt *bootstrap.SelectStmt) (DistributedWindowMode, bool) {
 	if snap == nil || stmt == nil || stmt.Set != nil || len(stmt.From) == 0 {
 		return 0, false
 	}
@@ -1067,7 +1065,7 @@ func pointerTopLevelColumn(pointer string) (string, bool) {
 	return col, col != ""
 }
 
-func populateCoordinatorJoinRelationMetadata(snap *Snapshot, table string, spec *queryplanner.JoinRelationSpec) {
+func (snap *Snapshot) populateCoordinatorJoinRelationMetadata(table string, spec *queryplanner.JoinRelationSpec) {
 	if snap == nil || spec == nil || table == "" {
 		return
 	}
@@ -1296,8 +1294,7 @@ func extractCoordinatorJoinEdgesForSource(expr *bootstrap.Expr, rightSource int)
 	return nil
 }
 
-func distributedEstimates(
-	snap *Snapshot,
+func (snap *Snapshot) distributedEstimates(
 	bound *BoundPlan,
 	route distribution.Route,
 ) (scanRows, scanBytes, outputRows, rowBytes float64) {
@@ -1318,7 +1315,7 @@ func distributedEstimates(
 			table = bound.tables[tableIndex]
 		}
 		selectedRows, tableRows, width, statistics, hasStatistics :=
-			routedTableEstimates(snap, table, route)
+			snap.routedTableEstimates(table, route)
 		scanRows = boundedAdd(scanRows, selectedRows)
 		scanBytes = boundedAdd(scanBytes, boundedProduct(selectedRows, width))
 		rowBytes = boundedAdd(rowBytes, width)
@@ -1398,8 +1395,7 @@ func distributedEstimates(
 	return scanRows, scanBytes, outputRows, rowBytes
 }
 
-func routedTableEstimates(
-	snap *Snapshot,
+func (snap *Snapshot) routedTableEstimates(
 	table string,
 	route distribution.Route,
 ) (selectedRows, tableRows, rowBytes float64, statistics TableStatistic, ok bool) {

@@ -139,9 +139,9 @@ func (s *DistributedTxSession) forEachDMLTarget(
 		return filter.Done()
 	}
 
-	if where != nil && !exprHasSubquery(where.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
+	if where != nil && !exprHasSubquery(where.Where) && snap.tableShardedByPrimaryKey(table, pkPointers) {
 		if orderedKey, ok := exactPrimaryKeyFromExpr(where.Where, pkCols, args); ok {
-			groupID, _, err := s.routeTableKey(snap, table, orderedKey)
+			groupID, _, err := snap.routeTableKey(table, orderedKey)
 			if err != nil {
 				return err
 			}

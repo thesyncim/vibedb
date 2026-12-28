@@ -176,7 +176,7 @@ type readPolicyLegs struct {
 	queries  []followerReadQuery
 }
 
-func takeReadPolicyLegs(client *followerReadTestTransport) readPolicyLegs {
+func (client *followerReadTestTransport) takeReadLegs() readPolicyLegs {
 	client.mu.Lock()
 	defer client.mu.Unlock()
 	groups := map[raftmember.GroupKey]bool{}
@@ -190,7 +190,7 @@ func takeReadPolicyLegs(client *followerReadTestTransport) readPolicyLegs {
 
 func expectFollowerLegs(t *testing.T, client *followerReadTestTransport, what string, targets int) {
 	t.Helper()
-	legs := takeReadPolicyLegs(client)
+	legs := client.takeReadLegs()
 	if legs.barriers != targets || legs.groups != targets || len(legs.queries) != targets {
 		t.Fatalf("%s: barriers=%d groups=%d queries=%+v, want one barrier and one follower leg per %d groups",
 			what, legs.barriers, legs.groups, legs.queries, targets)
@@ -206,7 +206,7 @@ func expectFollowerLegs(t *testing.T, client *followerReadTestTransport, what st
 // ReadStrong with no barrier. reads is the minimum number of data reads.
 func expectStrongLegs(t *testing.T, client *followerReadTestTransport, what string, reads int) {
 	t.Helper()
-	legs := takeReadPolicyLegs(client)
+	legs := client.takeReadLegs()
 	if legs.barriers != 0 || len(legs.queries) < reads {
 		t.Fatalf("%s: barriers=%d queries=%+v, want at least %d strong leader reads and no barrier",
 			what, legs.barriers, legs.queries, reads)
@@ -275,7 +275,7 @@ func readPolicyParse(t *testing.T, session sqlDiagnosticWireSession, statement, 
 func TestPostgreSQLReadPolicyFollowerServesSelectsThroughBarrier(t *testing.T) {
 	server, executor, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
 	session := openSQLDiagnosticWireSession(t, server)
-	takeReadPolicyLegs(client)
+	client.takeReadLegs()
 
 	strong := map[string][]string{}
 	for sql, targets := range map[string]int{readPolicyPointSQL: 1, readPolicyScatterSQL: 2} {
@@ -303,7 +303,7 @@ func TestPostgreSQLReadPolicyFollowerServesSelectsThroughBarrier(t *testing.T) {
 		if got := readPolicyRows(t, session, readPolicyPointSQL); !equalStrings(got, strong[readPolicyPointSQL]) {
 			t.Fatalf("fallback mode %d rows=%v, strong rows=%v", mode, got, strong[readPolicyPointSQL])
 		}
-		legs := takeReadPolicyLegs(client)
+		legs := client.takeReadLegs()
 		if legs.barriers != 1 || len(legs.queries) != 2 || legs.queries[0].policy != shardservice.ReadFollower ||
 			legs.queries[1].policy != shardservice.ReadStrong || legs.queries[1].member != client.leader {
 			t.Fatalf("fallback mode %d: barriers=%d queries=%+v, want a follower leg then a strong leader read",
@@ -365,7 +365,7 @@ func TestPostgreSQLReadPolicyPreparedStatementFollowsSession(t *testing.T) {
 	server, _, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
 	session := openSQLDiagnosticWireSession(t, server)
 	readPolicyParse(t, session, "scatter", readPolicyScatterSQL)
-	takeReadPolicyLegs(client)
+	client.takeReadLegs()
 
 	before := readPolicyExecute(t, session, "scatter")
 	expectStrongLegs(t, client, "prepared before SET", 2)
@@ -394,7 +394,7 @@ func TestPostgreSQLReadPolicyIsPerSession(t *testing.T) {
 	follower := openSQLDiagnosticWireSession(t, server)
 	strong := openSQLDiagnosticWireSession(t, server)
 	readPolicyCommand(t, follower, `SET vibedb.read_policy = 'follower'`)
-	takeReadPolicyLegs(client)
+	client.takeReadLegs()
 	for range 2 {
 		readPolicyRows(t, strong, readPolicyScatterSQL)
 		expectStrongLegs(t, client, "the other session", 2)
@@ -429,10 +429,10 @@ func testReadPolicyKeepsWritesOnTheLeader(t *testing.T, policy string, profiles 
 	writes := &readPolicyWrites{generalize: map[string]bool{}}
 	coord := newTransactionLegs(t, executor, client)
 	server := newReadPolicyBackendServer(t, executor, writes, coord)
-	wall := fixStaleReadClock(executor)
+	wall := executor.fixStaleReadClock()
 	session := openSQLDiagnosticWireSession(t, server)
 	readPolicyCommand(t, session, `SET vibedb.read_policy = '`+policy+`'`)
-	takeReadPolicyLegs(client)
+	client.takeReadLegs()
 	for _, test := range []struct {
 		sql   string
 		reads int
@@ -492,7 +492,7 @@ func testReadPolicyKeepsWritesOnTheLeader(t *testing.T, policy string, profiles 
 // cut a ReadStale read mints is exactly wall - staleness.
 type staleReadWall struct{ nanos atomic.Int64 }
 
-func fixStaleReadClock(executor *Executor) *staleReadWall {
+func (executor *Executor) fixStaleReadClock() *staleReadWall {
 	wall := &staleReadWall{}
 	wall.nanos.Store(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC).UnixNano())
 	executor.clock.Store(hlc.NewClock(wall.nanos.Load, hlc.DefaultMaxOffset))
@@ -511,7 +511,7 @@ func (w *staleReadWall) cut(staleness time.Duration) hlc.Timestamp {
 // carrying cut, with no barrier.
 func expectStaleLegs(t *testing.T, client *followerReadTestTransport, what string, targets int, cut hlc.Timestamp) {
 	t.Helper()
-	legs := takeReadPolicyLegs(client)
+	legs := client.takeReadLegs()
 	if legs.barriers != 0 || len(legs.queries) != targets {
 		t.Fatalf("%s: barriers=%d queries=%+v, want %d stale follower legs and no barrier",
 			what, legs.barriers, legs.queries, targets)
@@ -529,12 +529,12 @@ func TestPostgreSQLReadPolicyStaleMintsTheSessionCut(t *testing.T) {
 			pgwire.DefaultReadStaleness, DefaultReadStaleness)
 	}
 	server, executor, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
-	wall := fixStaleReadClock(executor)
+	wall := executor.fixStaleReadClock()
 	session := openSQLDiagnosticWireSession(t, server)
 	if rows := readPolicyRows(t, session, `SHOW vibedb.read_staleness`); !equalStrings(rows, []string{"3s"}) {
 		t.Fatalf("fresh SHOW vibedb.read_staleness = %v", rows)
 	}
-	takeReadPolicyLegs(client)
+	client.takeReadLegs()
 	targets := map[string]int{readPolicyPointSQL: 1, readPolicyScatterSQL: 2}
 	strong := map[string][]string{}
 	for sql, n := range targets {
@@ -579,7 +579,7 @@ func TestPostgreSQLReadPolicyStaleMintsTheSessionCut(t *testing.T) {
 		if got := readPolicyRows(t, session, sql); !equalStrings(got, strong[sql]) {
 			t.Fatalf("not-closed %s rows=%v, strong rows=%v", sql, got, strong[sql])
 		}
-		legs := takeReadPolicyLegs(client)
+		legs := client.takeReadLegs()
 		if legs.barriers != n || legs.groups != n {
 			t.Fatalf("not-closed %s: barriers=%d groups=%d, want one barrier per %d groups", sql, legs.barriers, legs.groups, n)
 		}
@@ -629,10 +629,10 @@ func TestPostgreSQLReadPolicyStaleMintsTheSessionCut(t *testing.T) {
 
 func TestPostgreSQLReadPolicyStalePreparedStatementFollowsSession(t *testing.T) {
 	server, executor, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
-	wall := fixStaleReadClock(executor)
+	wall := executor.fixStaleReadClock()
 	session := openSQLDiagnosticWireSession(t, server)
 	readPolicyParse(t, session, "scatter", readPolicyScatterSQL)
-	takeReadPolicyLegs(client)
+	client.takeReadLegs()
 
 	before := readPolicyExecute(t, session, "scatter")
 	expectStrongLegs(t, client, "prepared before SET", 2)
@@ -671,14 +671,14 @@ func TestPostgreSQLReadPolicyStalePreparedStatementFollowsSession(t *testing.T) 
 
 func TestPostgreSQLReadPolicyStaleIsPerSession(t *testing.T) {
 	server, executor, client, _ := newReadPolicyPGServer(t, DefaultProfiles())
-	wall := fixStaleReadClock(executor)
+	wall := executor.fixStaleReadClock()
 	stale := openSQLDiagnosticWireSession(t, server)
 	staleDefault := openSQLDiagnosticWireSession(t, server)
 	strong := openSQLDiagnosticWireSession(t, server)
 	readPolicyCommand(t, stale, `SET vibedb.read_policy = 'stale'`)
 	readPolicyCommand(t, stale, `SET vibedb.read_staleness = '10s'`)
 	readPolicyCommand(t, staleDefault, `SET vibedb.read_policy = 'stale'`)
-	takeReadPolicyLegs(client)
+	client.takeReadLegs()
 	for range 2 {
 		wall.advance()
 		readPolicyRows(t, strong, readPolicyScatterSQL)

@@ -646,6 +646,77 @@ func TestTxDDLClusterViewsAndSequencesCommitRollbackAndSavepoint(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0][0] != "100" {
 		t.Fatalf("committed nextval = (%v, %v), want [[100]]", rows, err)
 	}
+
+	// A replacement masks the committed sequence for both lookup and listing.
+	// Restoring the savepoint must discard the replacement and the added name.
+	if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Savepoint(ctx, "before_replace"); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		"CREATE SEQUENCE added_seq START 1",
+		"DROP SEQUENCE tx_seq",
+		"CREATE SEQUENCE tx_seq START 7",
+	} {
+		if _, err := execPGStmt(t, ctx, s, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seqs, err := ps.Sequences(ctx); err != nil || len(seqs) != 2 || seqs[0].Name != "added_seq" ||
+		seqs[1].Name != "tx_seq" || seqs[1].Start != 7 {
+		t.Fatalf("staged sequences = %v, %v", seqs, err)
+	}
+	if err := s.RollbackTo(ctx, "before_replace"); err != nil {
+		t.Fatal(err)
+	}
+	if seqs, err := ps.Sequences(ctx); err != nil || len(seqs) != 1 || seqs[0].Name != "tx_seq" || seqs[0].Start != 100 {
+		t.Fatalf("restored sequences = %v, %v", seqs, err)
+	}
+	if err := s.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTxDDLStatementLimitIncludesViewsAndSequences(t *testing.T) {
+	ctx := t.Context()
+	executor, _ := newSQLRF3TestExecutor(t)
+	authority := serviceauthz.Authority{Generation: 1}
+	authority.Node[0] = 1
+	backend := &PostgreSQLBackend{
+		Executor: executor, ViewStore: &memoryViews{}, ProcedureStore: new(procedureTestStore),
+		Authorize: func(pgwire.SessionIdentity) (serviceauthz.Authority, error) { return authority, nil },
+		DDLBatch:  func(context.Context, serviceauthz.Authority, uint64, []string) error { return nil },
+	}
+	s, err := backend.NewSession(ctx, pgwire.SessionIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Begin(ctx, driver.TxOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxClusterTxDDLStatements {
+		stmt := "ALTER SEQUENCE seq_limit RESTART WITH 10"
+		switch i {
+		case 0:
+			stmt = "CREATE TABLE limit_t (id BIGINT PRIMARY KEY)"
+		case 1:
+			stmt = "CREATE VIEW limit_v AS SELECT id FROM limit_t"
+		case 2:
+			stmt = "CREATE SEQUENCE seq_limit"
+		}
+		if _, err := execPGStmt(t, ctx, s, stmt); err != nil {
+			t.Fatalf("statement %d: %v", i+1, err)
+		}
+	}
+	if _, err := execPGStmt(t, ctx, s, "DROP VIEW limit_v"); !errors.Is(err, driver.ErrTransactionTooLarge) {
+		t.Fatalf("over limit: %v", err)
+	}
+	if err := s.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestTxDDLClusterActiveTransactionInvariantAndCompensatingRollback(t *testing.T) {

@@ -167,7 +167,7 @@ func (snapshot *Snapshot) attachReplicatedMetadata(
 			descriptor.RangeIdentity == (replication.Digest{}) ||
 			descriptor.LineageDigest == (replication.Digest{}) ||
 			descriptor.ForwardingRuleDigest == (replication.Digest{}) ||
-			len(descriptor.Replicas) != ServingReplicaCount || !validReplicatedSplitOrigin(descriptor.SplitOrigin, descriptor) {
+			len(descriptor.Replicas) != ServingReplicaCount || !descriptor.SplitOrigin.valid(descriptor) {
 			return &CatalogError{Reason: "replicated shard has an invalid RF3 identity"}
 		}
 		manifestOrdinal, manifest := snapshot.manifestOrdinal(descriptor.Distribution)
@@ -341,7 +341,7 @@ func (snapshot *Snapshot) attachReplicatedMetadata(
 			replicaCount:      uint8(len(entry.descriptor.Replicas)),
 			hasEnrolledTarget: entry.descriptor.EnrolledTarget != nil,
 			hasRetiringSource: entry.descriptor.RetiringSource != nil,
-			splitOrigin:       cloneReplicatedSplitOrigin(entry.descriptor.SplitOrigin),
+			splitOrigin:       entry.descriptor.SplitOrigin.clone(),
 		}
 	}
 	snapshot.replicatedShards = shards
@@ -567,7 +567,7 @@ func (snapshot *Snapshot) replicatedDescriptors() []ReplicatedShardDescriptor {
 			Command: entry.command, LogicalSchemaDigest: entry.logicalSchema, RangeIdentity: entry.rangeIdentity,
 			LineageDigest: entry.lineageDigest, ForwardingRuleDigest: entry.forwardingDigest,
 			Replicas:    make([]ReplicatedReplicaDescriptor, entry.replicaCount),
-			SplitOrigin: cloneReplicatedSplitOrigin(entry.splitOrigin),
+			SplitOrigin: entry.splitOrigin.clone(),
 		}
 		for replicaOrdinal := range descriptor.Replicas {
 			descriptor.Replicas[replicaOrdinal] = ReplicatedReplicaDescriptor{
@@ -641,11 +641,11 @@ func (snapshot *Snapshot) ReplicatedShardDescriptors() []ReplicatedShardDescript
 	return snapshot.replicatedDescriptors()
 }
 
-func validateReplicatedCatalogTransition(current, next *Snapshot) error {
-	if err := validateReplicatedTableTransition(current, next); err != nil {
+func (current *Snapshot) validateReplicatedCatalogTransition(next *Snapshot) error {
+	if err := current.validateReplicatedTableTransition(next); err != nil {
 		return err
 	}
-	if err := validateDurableRequestLedgerCatalogTransition(current, next); err != nil {
+	if err := current.validateDurableRequestLedgerCatalogTransition(next); err != nil {
 		return err
 	}
 	if current == nil || len(current.replicatedShards) == 0 {
@@ -721,40 +721,32 @@ func sameCatalogRetiringSource(current *Snapshot, old replicatedCatalogShard, ne
 		current.replicatedReplicas[oldIndex] == next.replicatedReplicas[newIndex]
 }
 
-func advanceCatalogStateReplicaReplacement(
-	current, next *Snapshot, grant membershipgrant.Grant,
+func (current *Snapshot) advanceCatalogStateReplicaReplacement(
+	next *Snapshot, grant membershipgrant.Grant,
 ) (*Snapshot, error) {
 	if current == nil || next == nil || !grant.Valid() ||
 		grant.CatalogGeneration != current.Generation() ||
 		next.Generation() != current.Generation()+1 {
 		return nil, &CatalogError{Reason: "invalid certified replica replacement cut"}
 	}
-	if err := validateRoutingTransition(current, next); err != nil {
+	if err := current.validateRoutingTransition(next); err != nil {
 		return nil, err
 	}
-	if err := validateCertifiedReplicaReplacement(current, next, grant); err != nil {
+	if err := current.validateCertifiedReplicaReplacement(next, grant); err != nil {
 		return nil, err
 	}
-	indexHighWater, err := advanceIndexIDHighWater(current, next)
-	if err != nil {
-		return nil, err
-	}
-	shardHighWaters, err := advanceShardGenerationHighWaters(current, next)
-	if err != nil {
-		return nil, err
-	}
-	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters)), nil
+	return current.finishCatalogTransition(next)
 }
 
-func validateCertifiedReplicaReplacement(
-	current, next *Snapshot, grant membershipgrant.Grant,
+func (current *Snapshot) validateCertifiedReplicaReplacement(
+	next *Snapshot, grant membershipgrant.Grant,
 ) error {
-	if err := validateReplicatedTableTransition(current, next); err != nil {
+	if err := current.validateReplicatedTableTransition(next); err != nil {
 		return err
 	}
 	if current == nil || next == nil || !grant.Valid() ||
 		len(current.replicatedShards) != len(next.replicatedShards) ||
-		!replicatedCatalogCertifiesInitialGrant(current, grant) {
+		!current.replicatedCatalogCertifiesInitialGrant(grant) {
 		return &CatalogError{Reason: "membership grant does not certify the current RF3 catalog"}
 	}
 	replaced := false
@@ -776,7 +768,7 @@ func validateCertifiedReplicaReplacement(
 		if replaced {
 			return &CatalogError{Reason: "replica replacement contains more than one certified group"}
 		}
-		if err := exactCertifiedReplicaReplacement(current, old, next, candidate, grant); err != nil {
+		if err := current.exactCertifiedReplicaReplacement(old, next, candidate, grant); err != nil {
 			return err
 		}
 		replaced = true
@@ -787,8 +779,7 @@ func validateCertifiedReplicaReplacement(
 	return nil
 }
 
-func exactCertifiedReplicaReplacement(
-	current *Snapshot,
+func (current *Snapshot) exactCertifiedReplicaReplacement(
 	old replicatedCatalogShard,
 	next *Snapshot,
 	candidate replicatedCatalogShard,
@@ -968,7 +959,7 @@ func persistedReplicatedDescriptors(
 			RoutingVersion:       descriptor.Command.RoutingVersion,
 			RouteGeneration:      descriptor.Command.RouteGeneration,
 			Replicas:             make([]persistedReplicatedReplica, len(descriptor.Replicas)),
-			SplitOrigin:          persistReplicatedSplitOrigin(descriptor.SplitOrigin),
+			SplitOrigin:          descriptor.SplitOrigin.persist(),
 		}
 		for replicaOrdinal, replica := range descriptor.Replicas {
 			entry.Replicas[replicaOrdinal] = persistReplicatedReplica(replica)

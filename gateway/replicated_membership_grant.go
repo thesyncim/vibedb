@@ -74,7 +74,7 @@ func (authority *ReplicatedCatalogAuthority) catalogAuthorizesMembershipGrant(
 		return false, nil
 	}
 	if current.Generation() == grant.CatalogGeneration {
-		return replicatedCatalogCertifiesInitialGrant(current, grant), nil
+		return current.replicatedCatalogCertifiesInitialGrant(grant), nil
 	}
 	if authorized, err := authority.ownedMembershipGrantAuthorization(ctx, current, grant); authorized || err != nil {
 		return authorized, err
@@ -102,7 +102,7 @@ func (authority *ReplicatedCatalogAuthority) catalogAuthorizesMembershipGrant(
 	if receipt.Grant != grant {
 		return false, nil
 	}
-	version, found := replicaSetVersionForGroup(current, grant.Group)
+	version, found := current.replicaSetVersionForGroup(grant.Group)
 	if !found {
 		return false, nil
 	}
@@ -131,7 +131,7 @@ func (authority *ReplicatedCatalogAuthority) PublishMembershipGrant(ctx context.
 	}
 	currentCatalog := cut.snapshot
 	if currentCatalog == nil || grant.CatalogGeneration != currentCatalog.Generation() ||
-		!replicatedCatalogCertifiesInitialGrant(currentCatalog, grant) {
+		!currentCatalog.replicatedCatalogCertifiesInitialGrant(grant) {
 		return ErrReplicatedCatalogConflict
 	}
 	ctx, err = authority.authorizedContext(ctx)
@@ -204,10 +204,10 @@ func (authority *ReplicatedCatalogAuthority) PublishMembershipGrant(ctx context.
 			ExpectedValueLength: uint64(len(page.Value)), ExpectedValueDigest: replication.Digest(digest)})
 	}
 	native, err := authority.session.MutateBatch(ctx, mutations)
-	return finishReplicatedMembershipGrantMutation(authority, native, err)
+	return authority.finishMembershipGrantMutation(native, err)
 }
 
-func replicatedCatalogCertifiesInitialGrant(snapshot *Snapshot, grant membershipgrant.Grant) bool {
+func (snapshot *Snapshot) replicatedCatalogCertifiesInitialGrant(grant membershipgrant.Grant) bool {
 	if snapshot == nil || !grant.Valid() {
 		return false
 	}
@@ -230,8 +230,8 @@ func replicatedCatalogCertifiesInitialGrant(snapshot *Snapshot, grant membership
 		}
 		sort.Slice(voters[:], func(left, right int) bool { return voters[left] < voters[right] })
 		return voters == grant.InitialVoters &&
-			replicatedCatalogInitialRosterDigest(snapshot, index) == grant.InitialRosterDigest &&
-			replicatedCatalogInitialDescriptorDigest(snapshot, index) == grant.InitialDescriptorDigest
+			snapshot.replicatedCatalogInitialRosterDigest(index) == grant.InitialRosterDigest &&
+			snapshot.replicatedCatalogInitialDescriptorDigest(index) == grant.InitialDescriptorDigest
 	}
 	return false
 }
@@ -287,17 +287,17 @@ func BuildReplicaReplacementMembershipGrant(
 	grant := membershipgrant.Grant{
 		Group: group, TransitionID: transition, MetadataEpoch: metadataEpoch,
 		CatalogGeneration: snapshot.Generation(), InitialReplicaSetVersion: entry.command.ReplicaSetVersion,
-		InitialVoters: voters, InitialRosterDigest: replicatedCatalogInitialRosterDigest(snapshot, matched),
-		InitialDescriptorDigest: replicatedCatalogInitialDescriptorDigest(snapshot, matched),
+		InitialVoters: voters, InitialRosterDigest: snapshot.replicatedCatalogInitialRosterDigest(matched),
+		InitialDescriptorDigest: snapshot.replicatedCatalogInitialDescriptorDigest(matched),
 		SourceMember:            sourceMember, TargetMember: targetMember, TargetNode: [16]byte(target.Node),
 	}
-	if !grant.Valid() || !replicatedCatalogCertifiesInitialGrant(snapshot, grant) {
+	if !grant.Valid() || !snapshot.replicatedCatalogCertifiesInitialGrant(grant) {
 		return membershipgrant.Grant{}, ErrReplicatedCatalogConflict
 	}
 	return grant, nil
 }
 
-func replicatedCatalogInitialRosterDigest(snapshot *Snapshot, shardIndex int) [sha256.Size]byte {
+func (snapshot *Snapshot) replicatedCatalogInitialRosterDigest(shardIndex int) [sha256.Size]byte {
 	if snapshot == nil || shardIndex < 0 || shardIndex >= len(snapshot.replicatedShards) {
 		return [sha256.Size]byte{}
 	}
@@ -315,7 +315,7 @@ func replicatedCatalogInitialRosterDigest(snapshot *Snapshot, shardIndex int) [s
 	return membershipgrant.CertifiedRosterDigest(entry.group, entry.command.ReplicaSetVersion, voters)
 }
 
-func replicatedCatalogInitialDescriptorDigest(snapshot *Snapshot, shardIndex int) [sha256.Size]byte {
+func (snapshot *Snapshot) replicatedCatalogInitialDescriptorDigest(shardIndex int) [sha256.Size]byte {
 	if snapshot == nil || shardIndex < 0 || shardIndex >= len(snapshot.replicatedShards) {
 		return [sha256.Size]byte{}
 	}
@@ -455,19 +455,11 @@ func buildReplicaReplacementPostRemoveTransition(
 	if err != nil {
 		return nil, err
 	}
-	indexHighWater, err := advanceIndexIDHighWater(current, next)
-	if err != nil {
-		return nil, err
-	}
-	shardHighWaters, err := advanceShardGenerationHighWaters(current, next)
-	if err != nil {
-		return nil, err
-	}
-	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters)), nil
+	return current.finishCatalogTransition(next)
 }
 
-func validateReplicaReplacementPostRemoveTransition(
-	current, next *Snapshot,
+func (current *Snapshot) validateReplicaReplacementPostRemoveTransition(
+	next *Snapshot,
 	grant membershipgrant.Grant,
 	observedReplicaSetVersion uint64,
 ) error {
@@ -491,7 +483,7 @@ func validateReplicaReplacementPostRemoveTransition(
 	return nil
 }
 
-func replicaSetVersionForGroup(snapshot *Snapshot, group raftmember.GroupKey) (uint64, bool) {
+func (snapshot *Snapshot) replicaSetVersionForGroup(group raftmember.GroupKey) (uint64, bool) {
 	if snapshot == nil {
 		return 0, false
 	}
@@ -566,11 +558,11 @@ func (authority *ReplicatedCatalogAuthority) publishReplicaReplacement(ctx conte
 		next.Generation() != expectedGeneration+1 {
 		return ErrCatalogGenerationMismatch
 	}
-	current, err := initialCatalogState(cut.snapshot)
+	current, err := cut.snapshot.initialCatalogState()
 	if err != nil {
 		return err
 	}
-	certified, err := advanceCatalogStateReplicaReplacement(current, next, expected)
+	certified, err := current.advanceCatalogStateReplicaReplacement(next, expected)
 	if err != nil {
 		return err
 	}
@@ -667,7 +659,7 @@ func (authority *ReplicatedCatalogAuthority) publishReplicaReplacement(ctx conte
 	if err != nil {
 		return err
 	}
-	publishedReplicaSetVersion, found := replicaSetVersionForGroup(certified, expected.Group)
+	publishedReplicaSetVersion, found := certified.replicaSetVersionForGroup(expected.Group)
 	if !found {
 		return ErrReplicatedCatalogConflict
 	}
@@ -791,14 +783,10 @@ func (authority *ReplicatedCatalogAuthority) publishReplicaReplacementPostRemove
 	if cut.snapshot.Generation() != expectedGeneration {
 		return ErrCatalogGenerationMismatch
 	}
-	if err = validateReplicaReplacementPostRemoveTransition(
-		cut.snapshot, next, expected, observedReplicaSetVersion,
-	); err != nil {
+	if err = cut.snapshot.validateReplicaReplacementPostRemoveTransition(next, expected, observedReplicaSetVersion); err != nil {
 		return err
 	}
-	publishedReplicaSetVersion, found := replicaSetVersionForGroup(
-		cut.snapshot, expected.Group,
-	)
+	publishedReplicaSetVersion, found := cut.snapshot.replicaSetVersionForGroup(expected.Group)
 	if !found || observedReplicaSetVersion <= publishedReplicaSetVersion {
 		return ErrReplicatedCatalogConflict
 	}
@@ -940,7 +928,7 @@ func (authority *ReplicatedCatalogAuthority) validateReplicaGrantSettlement(
 	if ownedErr != nil {
 		return ownedErr
 	}
-	if ownedRaw.Found && owned.Grant == expected && owned.Receipt.Phase == TransitionPhasePostRemove && ownedReceiptMatchesCurrent(cut.snapshot, owned) {
+	if ownedRaw.Found && owned.Grant == expected && owned.Receipt.Phase == TransitionPhasePostRemove && cut.snapshot.matchesOwnedReceipt(owned) {
 		authorized, err := authority.ownedMembershipGrantAuthorization(ctx, cut.snapshot, expected)
 		if err != nil || !authorized {
 			return errors.Join(err, ErrGroupTransition)
@@ -962,7 +950,7 @@ func (authority *ReplicatedCatalogAuthority) validateReplicaGrantSettlement(
 		return ErrReplicatedCatalogConflict
 	}
 	receipt, err := openReplicaReplacementReceipt(receiptResult.Value)
-	postVersion, found := replicaSetVersionForGroup(cut.snapshot, expected.Group)
+	postVersion, found := cut.snapshot.replicaSetVersionForGroup(expected.Group)
 	if err != nil || !found || receipt.Grant != expected ||
 		receipt.PostRemoveGeneration != cut.snapshot.Generation() ||
 		receipt.PostRemoveReplicaSetVersion != postVersion ||
@@ -1034,11 +1022,10 @@ func (authority *ReplicatedCatalogAuthority) finalizeReplicaGrantAtCut(ctx conte
 			ExpectedValueDigest: replication.Digest(pageDigest)})
 	}
 	native, err := authority.session.MutateBatch(ctx, mutations)
-	return finishReplicatedMembershipGrantMutation(authority, native, err)
+	return authority.finishMembershipGrantMutation(native, err)
 }
 
-func finishReplicatedMembershipGrantMutation(authority *ReplicatedCatalogAuthority,
-	result NativeResult, err error) error {
+func (authority *ReplicatedCatalogAuthority) finishMembershipGrantMutation(result NativeResult, err error) error {
 	if err != nil {
 		if authority.session.Status().Pending {
 			return errors.Join(ErrReplicatedCatalogPending, err)

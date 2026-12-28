@@ -70,7 +70,7 @@ func (holder *DurableRequestLedgerTopologyHolder) RefreshFromCatalog() error {
 			holder.mu.Unlock()
 			return ErrDurableRequestUnavailable
 		}
-		next := cloneDurableRequestLedgerTopology(snapshot.durableRequestLedgerTopology)
+		next := snapshot.durableRequestLedgerTopology.clone()
 		if holder.catalog.Current() != snapshot {
 			holder.mu.Unlock()
 			continue

@@ -93,7 +93,7 @@ func EnrollmentMoveMatchesSnapshotWithReceipt(
 		route.Serving.AllocationGeneration != uint64(intent.AllocationGeneration) {
 		return false
 	}
-	descriptor, descriptorFound := enrollmentMoveDescriptor(snapshot, intent.Group)
+	descriptor, descriptorFound := snapshot.enrollmentMoveDescriptor(intent.Group)
 	if !descriptorFound {
 		return false
 	}
@@ -150,7 +150,7 @@ func EnrollmentMoveMatchesSnapshotWithReceipt(
 	return false
 }
 
-func enrollmentMoveDescriptor(snapshot *Snapshot, group raftmember.GroupKey) (ReplicatedShardDescriptor, bool) {
+func (snapshot *Snapshot) enrollmentMoveDescriptor(group raftmember.GroupKey) (ReplicatedShardDescriptor, bool) {
 	if snapshot == nil {
 		return ReplicatedShardDescriptor{}, false
 	}
@@ -232,8 +232,8 @@ func ReplicatedInitialMembershipDigests(
 		if entry.group != group || int(entry.replicaCount) != ServingReplicaCount {
 			continue
 		}
-		roster = replication.Digest(replicatedCatalogInitialRosterDigest(snapshot, index))
-		descriptor = replication.Digest(replicatedCatalogInitialDescriptorDigest(snapshot, index))
+		roster = replication.Digest(snapshot.replicatedCatalogInitialRosterDigest(index))
+		descriptor = replication.Digest(snapshot.replicatedCatalogInitialDescriptorDigest(index))
 		if roster == (replication.Digest{}) || descriptor == (replication.Digest{}) {
 			return replication.Digest{}, replication.Digest{}, false
 		}

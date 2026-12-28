@@ -118,7 +118,7 @@ func (e *Executor) openCursorStream(ctx context.Context, pl *plan, p Profile) (*
 			step:    *pl.calls[i].req,
 		}
 		src.step.Params = cloneParams(src.step.Params)
-		// pl.inlineScopes backs single-target routes and is zeroed by releasePlan.
+		// pl.inlineScopes backs single-target routes and is zeroed by release.
 		src.step.AccessScopes = slices.Clone(src.step.AccessScopes)
 		src.step.Cursor.Op, src.step.Cursor.PageBytes = shardservice.SQLCursorOpen, shardPageBytes
 		s.sources[i] = src
@@ -409,7 +409,7 @@ func newSingleCursorStream(
 		address: call.address, step: *call.req, id: first.CursorID,
 	}
 	src.step.Params = cloneParams(src.step.Params)
-	// pl.inlineScopes backs single-target routes and is zeroed by releasePlan.
+	// pl.inlineScopes backs single-target routes and is zeroed by release.
 	src.step.AccessScopes = slices.Clone(src.step.AccessScopes)
 	src.rows = first.Rows
 	s.sources = []*cursorSource{src}

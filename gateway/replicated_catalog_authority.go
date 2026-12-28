@@ -165,7 +165,7 @@ func NewReplicatedCatalogAuthority(options ReplicatedCatalogAuthorityOptions) (*
 		options.Session.bundle.maxMutations < 3 ||
 		options.Session.proposalCapability != serviceauthz.CapabilityTopology ||
 		!sameReplicatedCatalogRoute(options.Session.route, options.Route) ||
-		nativeSessionBaseRelation(options.Session) != options.Relation {
+		options.Session.baseRelation() != options.Relation {
 		return nil, ErrReplicatedCatalog
 	}
 	route := options.Route
@@ -211,7 +211,7 @@ func (authority *ReplicatedCatalogAuthority) requireRouteSeedServingLocked() err
 	return nil
 }
 
-func nativeSessionBaseRelation(session *NativeSession) replication.RelationID {
+func (session *NativeSession) baseRelation() replication.RelationID {
 	if session == nil {
 		return 0
 	}
@@ -836,7 +836,7 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHeadWith(ctx context.
 		if openErr != nil {
 			return openErr
 		}
-		next = inheritCatalogDocuments(head, next)
+		next = head.inheritCatalogDocuments(next)
 	}
 	authority.scratch = authority.scratch[:0]
 	authority.scratch, err = appendReplicatedCatalogDocument(
@@ -906,7 +906,7 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHeadWith(ctx context.
 		if current.Generation() != expectedGeneration || next.Generation() <= expectedGeneration {
 			return ErrCatalogGenerationMismatch
 		}
-		state, stateErr := initialCatalogState(current)
+		state, stateErr := current.initialCatalogState()
 		if stateErr != nil {
 			return stateErr
 		}
@@ -914,7 +914,7 @@ func (authority *ReplicatedCatalogAuthority) publishCatalogHeadWith(ctx context.
 			if equal, err := equalCatalogSnapshots(current, splitBase); err != nil || !equal {
 				return errors.Join(err, ErrReplicatedCatalogConflict)
 			}
-		} else if _, stateErr = advanceCatalogState(state, next); stateErr != nil {
+		} else if _, stateErr = state.advanceCatalogState(next); stateErr != nil {
 			return stateErr
 		}
 		if !currentWitness.Found || validateReplicatedCatalogHeadWitness(

@@ -129,7 +129,7 @@ func TestRequestLedgerTopologyPersistedFieldsFailClosed(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			persisted := toPersisted(snapshot)
+			persisted := snapshot.toPersisted()
 			mutate(&persisted)
 			raw, err := vibejson.Marshal(&persisted)
 			if err != nil {

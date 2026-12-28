@@ -42,7 +42,7 @@ func TestReplicatedFailureAuthorityRequiresQuorumWindowAndSurvivesRestart(t *tes
 	for number := uint64(1); number <= FailureConfirmationRevisions; number++ {
 		revision.Revision = number
 		revision.CommitIndex = 40 + number
-		synchronizeReplicaHealthAttestations(&revision)
+		revision.synchronizeAttestations()
 		if err := authority.PublishReplicaHealthRevision(context.Background(), revision); err != nil {
 			t.Fatalf("publish revision %d: %v", number, err)
 		}
@@ -119,7 +119,7 @@ func TestReplicatedFailureAuthorityTermChangeRestartsWindowAndExactGC(t *testing
 	for number := uint64(1); number <= 2; number++ {
 		revision.Revision = number
 		revision.CommitIndex += number
-		synchronizeReplicaHealthAttestations(&revision)
+		revision.synchronizeAttestations()
 		if err := authority.PublishReplicaHealthRevision(context.Background(), revision); err != nil {
 			t.Fatal(err)
 		}
@@ -127,7 +127,7 @@ func TestReplicatedFailureAuthorityTermChangeRestartsWindowAndExactGC(t *testing
 	revision.Revision = 3
 	revision.LeaderTerm++
 	revision.CommitIndex++
-	synchronizeReplicaHealthAttestations(&revision)
+	revision.synchronizeAttestations()
 	if err := authority.PublishReplicaHealthRevision(context.Background(), revision); err != nil {
 		t.Fatal(err)
 	}
@@ -171,11 +171,11 @@ func testReplicaHealthRevision(descriptor ReplicatedShardDescriptor, generation 
 		LeaderMember: descriptor.Replicas[0].Member, LeaderTerm: 7, CommitIndex: 40,
 		SuspectMember: suspect.Member, SuspectNode: suspect.Node,
 		SuspectIncarnation: suspect.NodeIncarnation, Attestations: attestations}
-	synchronizeReplicaHealthAttestations(&revision)
+	revision.synchronizeAttestations()
 	return revision
 }
 
-func synchronizeReplicaHealthAttestations(revision *ReplicaHealthRevision) {
+func (revision *ReplicaHealthRevision) synchronizeAttestations() {
 	for index := range revision.Attestations {
 		revision.Attestations[index].CatalogGeneration = revision.CatalogGeneration
 		revision.Attestations[index].ReplicaSetVersion = revision.ReplicaSetVersion
@@ -222,7 +222,7 @@ func TestReplicatedFailureAuthorityAcceptsFullAgreementLeaderClear(t *testing.T)
 			Member: replica.Member, Node: replica.Node, NodeIncarnation: replica.NodeIncarnation,
 		})
 	}
-	synchronizeReplicaHealthAttestations(&revision)
+	revision.synchronizeAttestations()
 	if err := authority.PublishReplicaHealthRevision(context.Background(), revision); err != nil {
 		t.Fatal(err)
 	}

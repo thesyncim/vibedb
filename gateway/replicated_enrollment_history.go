@@ -37,7 +37,7 @@ type enrollmentRecoveryOwner struct {
 	target       ReplicaIdentity
 }
 
-func enrollmentRecoveryInventory(snapshot *Snapshot) (map[enrollmentRecoveryOwner]struct{}, error) {
+func (snapshot *Snapshot) enrollmentRecoveryInventory() (map[enrollmentRecoveryOwner]struct{}, error) {
 	if snapshot == nil || snapshot.Generation() == 0 {
 		return nil, ErrReplicatedCatalogConflict
 	}
@@ -83,12 +83,12 @@ func enrollmentRecoveryInventory(snapshot *Snapshot) (map[enrollmentRecoveryOwne
 	return owners, nil
 }
 
-func planEnrollmentHistory(snapshot *Snapshot, history []enrollmentHistoryRecord, terminal GroupEnrollmentIntent, digest replication.Digest) (enrollmentHistoryPlan, error) {
+func (snapshot *Snapshot) planEnrollmentHistory(history []enrollmentHistoryRecord, terminal GroupEnrollmentIntent, digest replication.Digest) (enrollmentHistoryPlan, error) {
 	if !terminal.Valid() || terminal.State < EnrollmentComplete || digest == (replication.Digest{}) ||
 		len(history) > maxEnrollmentRecoveryHistoryEntries {
 		return enrollmentHistoryPlan{}, ErrInvalidScalingMetadata
 	}
-	owners, err := enrollmentRecoveryInventory(snapshot)
+	owners, err := snapshot.enrollmentRecoveryInventory()
 	if err != nil {
 		return enrollmentHistoryPlan{}, err
 	}
@@ -183,7 +183,7 @@ func (authority *ReplicatedCatalogAuthority) enrollmentHistoryMutations(ctx cont
 			}
 			history = append(history, enrollmentHistoryRecord{entry: entry, intent: record, raw: raw.Value})
 		}
-		plan, err := planEnrollmentHistory(cut.snapshot, history, intent, recordDigest)
+		plan, err := cut.snapshot.planEnrollmentHistory(history, intent, recordDigest)
 		if err != nil {
 			return nil, err
 		}

@@ -48,7 +48,7 @@ func (s *postgresSession) ensureLiveGraphs() *liveGraphCatalog {
 func (s *postgresSession) executePropertyGraphDDL(ctx context.Context, text string, parsed *sqlast.Statement) error {
 	b := s.backend
 	if create := parsed.CreatePropertyGraph; create != nil {
-		if b.viewRegistry().hasRelation(create.Name) || s.sequenceExists(nil, create.Name) {
+		if b.viewRegistry().hasRelation(create.Name) || s.ddl(nil).sequenceExists(create.Name) {
 			return fmt.Errorf("%w: relation %q already exists", driver.ErrPropertyGraphExists, create.Name)
 		}
 	} else if drop := parsed.DropPropertyGraph; drop != nil {
@@ -59,7 +59,7 @@ func (s *postgresSession) executePropertyGraphDDL(ctx context.Context, text stri
 			}
 			return fmt.Errorf("%w: DROP PROPERTY GRAPH requires a property graph; relation %q is a %s", driver.ErrWrongObjectType, drop.Name, actual)
 		}
-		if s.sequenceExists(nil, drop.Name) {
+		if s.ddl(nil).sequenceExists(drop.Name) {
 			return fmt.Errorf("%w: DROP PROPERTY GRAPH requires a property graph; relation %q is a sequence", driver.ErrWrongObjectType, drop.Name)
 		}
 	}

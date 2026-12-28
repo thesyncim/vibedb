@@ -382,6 +382,14 @@ func TestDistPlanUnifiedInterfaceAndZeroAlloc(t *testing.T) {
 		if allocs != 0 {
 			t.Fatalf("%s: ExecutePlan warm allocs=%.2f, want 0", tc.plan.Name(), allocs)
 		}
+		rows, rep = tc.plan.ExecutePlan(DistExecInput{})
+		if len(rows) != 0 || rep.InputRows != 0 || rep.OutputRows != 0 || tc.exp.Explain() != rep {
+			t.Fatalf("%s: stale output after empty input: %+v", tc.plan.Name(), rep)
+		}
+		tc.plan.Reset()
+		if tc.exp.Explain() != (DistExplainReport{}) {
+			t.Fatalf("%s: Reset retained a report", tc.plan.Name())
+		}
 	}
 }
 

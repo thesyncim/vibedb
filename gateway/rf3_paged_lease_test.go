@@ -20,7 +20,7 @@ func TestLiveRF3PagedStageRenewsLeaseFromItsPages(t *testing.T) {
 	const lease = time.Second
 	a := newLiveRF3RecordGateway(t, h, lease)
 	b := newLiveRF3RecordGateway(t, h, lease)
-	ctx, err := serviceauthzContext(h)
+	ctx, err := h.serviceauthzContext()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -28,7 +28,7 @@ type globalIndexExecution struct {
 	candidateRows int
 }
 
-func useGlobalIndexRead(bound *BoundPlan) bool {
+func (bound *BoundPlan) useGlobalIndexRead() bool {
 	if bound == nil || bound.globalEmpty {
 		return bound != nil && bound.globalEmpty
 	}
@@ -38,8 +38,7 @@ func useGlobalIndexRead(bound *BoundPlan) bool {
 	return !boundConstraintsSinglePoint(bound.constraints, bound.spec.Arity)
 }
 
-func globalIndexExplainRoute(
-	bound *BoundPlan,
+func (bound *BoundPlan) globalIndexExplainRoute(
 	profile Profile,
 ) (distribution.Route, int, int, error) {
 	route := distribution.Route{
@@ -49,7 +48,7 @@ func globalIndexExplainRoute(
 	if bound.globalEmpty || bound.globalIndex == nil {
 		return route, 0, 0, nil
 	}
-	indexCalls, keyCount, err := planGlobalIndexShardCalls(bound.globalIndex, profile)
+	indexCalls, keyCount, err := bound.globalIndex.planShardCalls(profile)
 	if err != nil {
 		return distribution.Route{}, 0, 0, err
 	}
@@ -139,7 +138,7 @@ func (e *Executor) queryGlobalIndex(
 		plan := &plan{aggregates: bound.aggregates, extremeOrders: bound.extremeOrders, groupKeys: bound.groupKeys,
 			aggHeaders: bound.aggHeaders}
 		if len(bound.aggregates) != 0 {
-			return globalIndexExecution{result: emptyAggregateResult(plan)}, nil
+			return globalIndexExecution{result: plan.emptyAggregateResult()}, nil
 		}
 		return globalIndexExecution{result: &Result{Kind: shardservice.ResponseRows}}, nil
 	}
@@ -150,7 +149,7 @@ func (e *Executor) queryGlobalIndex(
 		}
 	}
 
-	indexCalls, _, err := planGlobalIndexShardCalls(bound.globalIndex, profile)
+	indexCalls, _, err := bound.globalIndex.planShardCalls(profile)
 	if err != nil {
 		return globalIndexExecution{}, err
 	}
@@ -252,7 +251,7 @@ func (e *Executor) queryGlobalIndex(
 				aggHeaders: bound.aggHeaders}
 			result := &Result{Kind: shardservice.ResponseRows}
 			if len(bound.aggregates) != 0 {
-				result = emptyAggregateResult(plan)
+				result = plan.emptyAggregateResult()
 			}
 			return globalIndexExecution{
 				result: result, shardsFanned: len(indexCalls), routeKind: indexKind,
@@ -356,7 +355,7 @@ func (e *Executor) queryGlobalIndexReplicated(
 			aggHeaders: bound.aggHeaders}
 		result := &Result{Kind: shardservice.ResponseRows}
 		if len(bound.aggregates) != 0 {
-			result = emptyAggregateResult(pl)
+			result = pl.emptyAggregateResult()
 		}
 		return globalIndexExecution{
 			result: result, shardsFanned: len(indexCalls), routeKind: indexKind,
@@ -411,12 +410,11 @@ type globalIndexLookupGroup struct {
 	ends    []int
 }
 
-// planGlobalIndexShardCalls expands one fully finite index-key domain under
+// planShardCalls expands one fully finite index-key domain under
 // the route candidate bound, then groups its locator keys by independently
 // sharded index owner. Each owner receives one sorted batch and one shared
 // relation snapshot instead of one request per key.
-func planGlobalIndexShardCalls(
-	bound *boundGlobalIndexRead,
+func (bound *boundGlobalIndexRead) planShardCalls(
 	profile Profile,
 ) ([]shardCall, int, error) {
 	if bound == nil || bound.program.snapshot == nil || len(bound.constraints) == 0 ||

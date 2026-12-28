@@ -68,7 +68,7 @@ func indexedTableAdditionCurrent(t *testing.T, indexes []IndexDescriptor) *Snaps
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -150,7 +150,7 @@ func (k *clusterForeignKeys) key(child string, fk *driver.ClusterForeignKey) (*c
 			return key, nil
 		}
 	}
-	_, parentColumns := resolveParentRefColumns(k.snap, fk.RefTable, fk.RefColumns)
+	_, parentColumns := k.snap.resolveParentRefColumns(fk.RefTable, fk.RefColumns)
 	if len(fk.Pointers) == 0 || len(fk.Pointers) != len(parentColumns) {
 		return nil, fmt.Errorf("%w: invalid foreign key column mapping on constraint %q of table %q",
 			driver.ErrForeignKeyViolation, fk.Name, child)
@@ -272,13 +272,13 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 	clear(exist)
 	sc.exist = exist
 	s := k.session
-	pkColumns := resolveParentPrimaryKeyColumns(k.snap, key.Parent)
+	pkColumns := k.snap.resolveParentPrimaryKeyColumns(key.Parent)
 	pkPaths := make([]string, len(pkColumns))
 	for i, col := range pkColumns {
 		pkPaths[i] = columnToJSONPointer(col)
 	}
 	scalars := make([]distribution.Scalar, len(key.ParentColumns))
-	if matchPointerSets(key.ParentColumns, pkColumns) && s.tableShardedByPrimaryKey(k.snap, key.Parent, pkPaths) {
+	if matchPointerSets(key.ParentColumns, pkColumns) && k.snap.tableShardedByPrimaryKey(key.Parent, pkPaths) {
 		if len(tuples) == 1 {
 			for i, col := range pkColumns {
 				scalars[i] = tuples[0][slices.Index(key.ParentColumns, col)]
@@ -287,7 +287,7 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 			if !ok {
 				return nil, fmt.Errorf("%w: constraint %q on table %q: invalid key value", driver.ErrForeignKeyViolation, key.Name, key.Child)
 			}
-			group, _, err := s.routeTableKey(k.snap, key.Parent, ordered)
+			group, _, err := k.snap.routeTableKey(key.Parent, ordered)
 			if err != nil {
 				return nil, fmt.Errorf("%w: referenced table %q: %v", driver.ErrForeignKeyViolation, key.Parent, err)
 			}
@@ -317,7 +317,7 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 			if !ok {
 				return nil, fmt.Errorf("%w: constraint %q on table %q: invalid key value", driver.ErrForeignKeyViolation, key.Name, key.Child)
 			}
-			group, _, err := s.routeTableKey(k.snap, key.Parent, ps.ordered)
+			group, _, err := k.snap.routeTableKey(key.Parent, ps.ordered)
 			if err != nil {
 				return nil, fmt.Errorf("%w: referenced table %q: %v", driver.ErrForeignKeyViolation, key.Parent, err)
 			}
@@ -334,7 +334,7 @@ func (k *clusterForeignKeys) parentsExist(ctx context.Context, key *clusterForei
 		}
 		return key.parents.requireBatch(ctx, ps, ps.groups, ps.keys, tuples)
 	}
-	if index, order, ok := findReadyUniqueGlobalIndexForColumns(k.snap, key.Parent, key.ParentPaths); ok {
+	if index, order, ok := k.snap.findReadyUniqueGlobalIndexForColumns(key.Parent, key.ParentPaths); ok {
 		var ws GlobalIndexWorkspace
 		if len(tuples) == 1 {
 			for i := range scalars {
@@ -490,7 +490,7 @@ func (k *clusterForeignKeys) Cascaded(ctx context.Context, table string, event s
 	if err != nil {
 		return nil, false, err
 	}
-	paths, maxBytes := distributedInsertMeta(k.snap, table)
+	paths, maxBytes := k.snap.distributedInsertMeta(table)
 	keys, err := borrowRowKey(paths)
 	if err != nil {
 		return nil, false, err
@@ -617,7 +617,7 @@ func (t *cascadedTable) assigned(ctx context.Context, fk *stmt.ForeignKey, actio
 				return nil, fmt.Errorf("%w: unsupported cascaded foreign key value on %q.%q", driver.ErrForeignKeyViolation, fk.Child, col)
 			}
 		}
-		if value.Kind == sqlast.OperandNull && childColumnRequired(t.snap, fk.Child, col) {
+		if value.Kind == sqlast.OperandNull && t.snap.childColumnRequired(fk.Child, col) {
 			return nil, &store.SchemaViolationError{Path: columnToJSONPointer(col), Actual: jsondoc.Null}
 		}
 		t.assign = append(t.assign, sqlast.UpdateAssignment{Column: col, Value: value})

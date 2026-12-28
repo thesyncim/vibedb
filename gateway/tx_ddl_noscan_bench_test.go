@@ -13,8 +13,7 @@ func BenchmarkSessionDDLStateLifecycle(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for b.Loop() {
-			s.txDDL = nil
-			st := s.ensureTxDDLState()
+			st := s.newTxDDLState()
 			if st == nil {
 				b.Fatal("nil state")
 			}
@@ -44,7 +43,7 @@ func BenchmarkSessionDDLStateLifecycle(b *testing.B) {
 			st := &sessionDDLState{epoch: 1}
 			for _, name := range names {
 				e := st.ensureTableEntry(name)
-				e.flags |= ddlTblShadow | ddlTblCreated | ddlTblBaseRecorded
+				e.flags |= ddlTblShadow | ddlTblCreated
 				e.shadowInfo = driver.TableInfo{Name: name, PrimaryKey: "/id"}
 			}
 			cp := st.clone()

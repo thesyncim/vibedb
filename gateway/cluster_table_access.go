@@ -95,7 +95,7 @@ var (
 
 // newClusterTable opens table in session's transaction.
 func newClusterTable(session *DistributedTxSession, snap *Snapshot, table string) (*clusterTable, error) {
-	indexes, err := compileTableGlobalIndexes(snap, table)
+	indexes, err := snap.compileTableGlobalIndexes(table)
 	if err != nil {
 		return nil, err
 	}
@@ -483,7 +483,7 @@ func (s *DistributedTxSession) scanTable(
 	fn func(group uint64, shard int, b *tableaccess.RowBatch) error,
 ) error {
 	t := scanTablePool.Get().(*clusterTable)
-	shards, err := tableShardsInto(snap, table, t.shards[:0])
+	shards, err := snap.tableShardsInto(table, t.shards[:0])
 	if err != nil {
 		return err
 	}

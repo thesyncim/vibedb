@@ -22,7 +22,7 @@ func TestLiveRF3StagesCarryRaisedRecordBegin(t *testing.T) {
 	h := newLiveRF3MultiShardHarness(t)
 	const lease = time.Second
 	gw := newLiveRF3RecordGateway(t, h, lease)
-	ctx, err := serviceauthzContext(h)
+	ctx, err := h.serviceauthzContext()
 	if err != nil {
 		t.Fatal(err)
 	}

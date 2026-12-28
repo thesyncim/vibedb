@@ -101,7 +101,7 @@ func BenchmarkRequestLedgerSplitPlanRecovery(b *testing.B) {
 	frame := encodeSplitPlan(p, &t, key)
 	b.ReportAllocs()
 	for b.Loop() {
-		if _, err = decodeSplitPlan(base, &frame, key); err != nil {
+		if _, err = base.decodeSplitPlan(&frame, key); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -138,7 +138,7 @@ func TestRequestLedgerSplitWorkspaceInterruptedProvision(t *testing.T) {
 	}
 	for i := range raw {
 		raw[i] ^= 1
-		if _, err = decodeSplitPlan(base, &raw, ws.Key); err == nil {
+		if _, err = base.decodeSplitPlan(&raw, ws.Key); err == nil {
 			t.Fatal("accepted altered plan", i)
 		}
 		raw[i] ^= 1

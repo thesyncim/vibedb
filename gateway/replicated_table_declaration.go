@@ -49,15 +49,7 @@ func (s *Snapshot) attachReplicatedTableDeclarations(inputs []ReplicatedTableDec
 		if err != nil {
 			return err
 		}
-		var profile ReplicatedTableProfile
-		found := false
-		for _, candidate := range s.replicatedTables {
-			p, ok := s.replicatedTableProfileAt(candidate)
-			if ok && p.Table == input.Table {
-				profile, found = p, true
-				break
-			}
-		}
+		profile, found := s.replicatedTableProfile(input.Table)
 		if !found || len(tree.CreateTable.PrimaryKey) != len(profile.PrimaryKeys) {
 			return &CatalogError{Reason: "replicated table declaration has no matching routing profile"}
 		}
@@ -222,13 +214,25 @@ func collectTableValidators(info *driver.TableInfo, ct *sqlast.CreateTableStmt, 
 	return nil
 }
 
-// lookupDeclaration borrows immutable metadata for the lifetime of s.
-func (s *Snapshot) lookupDeclaration(table string) (driver.TableInfo, bool) {
-	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int { return strings.Compare(a.declaration.Table, b) })
-	if !found {
-		return driver.TableInfo{}, false
+// tableDeclaration borrows immutable metadata for the lifetime of s.
+func (s *Snapshot) tableDeclaration(table string) *replicatedTableDeclaration {
+	if s == nil || len(s.replicatedTableDeclarations) == 0 {
+		return nil
 	}
-	return s.replicatedTableDeclarations[i].info, true
+	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int {
+		return strings.Compare(a.declaration.Table, b)
+	})
+	if !found {
+		return nil
+	}
+	return &s.replicatedTableDeclarations[i]
+}
+
+func (s *Snapshot) lookupDeclaration(table string) (driver.TableInfo, bool) {
+	if d := s.tableDeclaration(table); d != nil {
+		return d.info, true
+	}
+	return driver.TableInfo{}, false
 }
 
 func (s *Snapshot) declaredTableInfo(table string) (driver.TableInfo, bool) {
@@ -246,25 +250,17 @@ func (s *Snapshot) declaredTableInfo(table string) (driver.TableInfo, bool) {
 }
 
 func (s *Snapshot) declaredTableConstraints(table string) *driver.ClusterTableConstraints {
-	if s == nil || len(s.replicatedTableDeclarations) == 0 {
-		return nil
+	if d := s.tableDeclaration(table); d != nil {
+		return d.constraints
 	}
-	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int { return strings.Compare(a.declaration.Table, b) })
-	if !found {
-		return nil
-	}
-	return s.replicatedTableDeclarations[i].constraints
+	return nil
 }
 
 func (s *Snapshot) declaredTableSchema(table string) *store.Schema {
-	if s == nil || len(s.replicatedTableDeclarations) == 0 {
-		return nil
+	if d := s.tableDeclaration(table); d != nil {
+		return d.schema
 	}
-	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int { return strings.Compare(a.declaration.Table, b) })
-	if !found {
-		return nil
-	}
-	return s.replicatedTableDeclarations[i].schema
+	return nil
 }
 
 // TableRowSchema returns the layout of the binary rows a local table declared
@@ -274,14 +270,10 @@ func (s *Snapshot) TableRowSchema(table string) *durable.TypedTupleSchema {
 }
 
 func (s *Snapshot) declaredTableUniqueConstraints(table string) [][]string {
-	if s == nil || len(s.replicatedTableDeclarations) == 0 {
-		return nil
+	if d := s.tableDeclaration(table); d != nil {
+		return d.uniqueConstraints
 	}
-	i, found := slices.BinarySearchFunc(s.replicatedTableDeclarations, table, func(a replicatedTableDeclaration, b string) int { return strings.Compare(a.declaration.Table, b) })
-	if !found {
-		return nil
-	}
-	return s.replicatedTableDeclarations[i].uniqueConstraints
+	return nil
 }
 
 type referencingClusterFK struct {
