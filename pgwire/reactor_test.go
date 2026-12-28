@@ -17,6 +17,7 @@ import (
 	"time"
 
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
+	"golang.org/x/sys/unix"
 )
 
 func TestReactorRingWraparoundAndDrain(t *testing.T) {
@@ -97,23 +98,25 @@ func readPGUntilReady(tb testing.TB, conn net.Conn, buf []byte) int {
 	tb.Helper()
 	total := 0
 	for {
-		var hdr [5]byte
-		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		if total+5 > len(buf) {
+			tb.Fatalf("reply buffer too small: need %d have %d", total+5, len(buf))
+		}
+		if _, err := io.ReadFull(conn, buf[total:total+5]); err != nil {
 			tb.Fatalf("read hdr: %v", err)
 		}
-		mlen := int(binary.BigEndian.Uint32(hdr[1:5])) - 4
-		if total+5+mlen > len(buf) {
-			tb.Fatalf("reply buffer too small: need %d have %d", total+5+mlen, len(buf))
-		}
-		copy(buf[total:], hdr[:])
+		tag := buf[total]
+		mlen := int(binary.BigEndian.Uint32(buf[total+1:total+5])) - 4
 		total += 5
+		if mlen < 0 || total+mlen > len(buf) {
+			tb.Fatalf("reply buffer too small: need %d have %d", total+mlen, len(buf))
+		}
 		if mlen > 0 {
 			if _, err := io.ReadFull(conn, buf[total:total+mlen]); err != nil {
 				tb.Fatalf("read body: %v", err)
 			}
 			total += mlen
 		}
-		if hdr[0] == msgReadyForQuery {
+		if tag == msgReadyForQuery {
 			return total
 		}
 	}
@@ -441,16 +444,20 @@ func BenchmarkReactor16cUnixAndPipelined(b *testing.B) {
 					}
 				}()
 
+				brs := make([]*bufio.Reader, clients)
+				for i := range clients {
+					brs[i] = bufio.NewReaderSize(conns[i], 8<<10)
+				}
 				perClient := max(b.N/clients, 1)
 				start := make(chan struct{})
-				var wg sync.WaitGroup
+				var ready, wg sync.WaitGroup
+				ready.Add(clients)
 				wg.Add(clients)
-				b.ResetTimer()
 				for i := range clients {
-					go func(c net.Conn) {
+					go func(c net.Conn, br *bufio.Reader) {
 						defer wg.Done()
-						br := bufio.NewReaderSize(c, 8<<10)
 						var hdr [5]byte
+						ready.Done()
 						<-start
 						for range perClient {
 							if _, err := c.Write(req); err != nil {
@@ -476,8 +483,10 @@ func BenchmarkReactor16cUnixAndPipelined(b *testing.B) {
 								}
 							}
 						}
-					}(conns[i])
+					}(conns[i], brs[i])
 				}
+				ready.Wait()
+				b.ResetTimer()
 				close(start)
 				wg.Wait()
 				totalQueries := float64(clients * perClient * pipeN)
@@ -674,5 +683,113 @@ func TestReactorReadAfterWriteReturnsInline(t *testing.T) {
 	if rc.sess.r.received > int64(setupAllowance+len(updReq)) {
 		t.Fatalf("selects after write fell back to slow reader path: r.received=%d, want <= %d",
 			rc.sess.r.received, setupAllowance+len(updReq))
+	}
+}
+
+func TestReactorZeroAllocStickyAndPartialRead(t *testing.T) {
+	_, srv := setupReactorTestDB(t)
+	s, conn := newFusedTestSession(t, srv, true)
+
+	var pb []byte
+	pb = append(pb, "pt"...)
+	pb = append(pb, 0)
+	pb = append(pb, `SELECT id, val FROM items WHERE id = $1`...)
+	pb = append(pb, 0)
+	pb = binary.BigEndian.AppendUint16(pb, 0)
+	_ = runSessionBytes(t, s, conn, append(appendPGMsg(nil, msgParse, pb), appendPGMsg(nil, msgSync, nil)...))
+	req := buildFusedBES("pt", nil, [][]byte{[]byte("42")}, nil)
+	_ = runSessionBytes(t, s, conn, req)
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatalf("socketpair: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = unix.Close(fds[0])
+		_ = unix.Close(fds[1])
+	})
+	if err := unix.SetNonblock(fds[0], true); err != nil {
+		t.Fatalf("setnonblock: %v", err)
+	}
+
+	poller, err := newReactorPoller()
+	if err != nil {
+		t.Fatalf("newReactorPoller: %v", err)
+	}
+	defer poller.close()
+	sh := &reactorShard{
+		poller:    poller,
+		connsByFD: make([]*reactorConn, 8),
+		maxFD:     -1,
+	}
+	if err := sh.initSlab(); err != nil {
+		t.Fatalf("initSlab: %v", err)
+	}
+	defer sh.closeSlab()
+
+	rc := &reactorConn{
+		fd:     fds[0],
+		shard:  sh,
+		sess:   s,
+		armed:  reactorArmRead,
+		rxRing: new(reactorRing),
+	}
+
+	mid := len(req) / 2
+	var rb [256]byte
+	drainReply := func() {
+		n, rerr := unix.Read(fds[1], rb[:])
+		if rerr != nil || n == 0 || rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("420")) {
+			t.Fatalf("unexpected reply: n=%d err=%v data=%q", n, rerr, rb[:max(n, 0)])
+		}
+	}
+
+	// Warm partial-frame path (rxRing + socket read directly into rxSlab).
+	rc.rxRing.Write(req[:mid])
+	if _, err := unix.Write(fds[1], req[mid:]); err != nil {
+		t.Fatalf("write tail: %v", err)
+	}
+	if !sh.handleRead(rc) || !rc.rxRing.IsEmpty() {
+		t.Fatal("expected inline hit after assembling split frame")
+	}
+	drainReply()
+
+	allocs := testing.AllocsPerRun(100, func() {
+		rc.rxRing.Write(req[:mid])
+		if _, err := unix.Write(fds[1], req[mid:]); err != nil {
+			t.Fatal(err)
+		}
+		if !sh.handleRead(rc) || !rc.rxRing.IsEmpty() {
+			t.Fatal("expected inline hit on split frame")
+		}
+		drainReply()
+	})
+	if allocs != 0 {
+		t.Fatalf("handleRead split-frame warm allocs = %.2f, want 0", allocs)
+	}
+
+	// EAGAIN with a complete frame already sitting in rxRing.
+	rc.rxRing.Write(req)
+	if !sh.handleRead(rc) || !rc.rxRing.IsEmpty() {
+		t.Fatal("expected inline hit on EAGAIN with complete buffered frame")
+	}
+	drainReply()
+
+	// Warm tryStickyReadInline path must allocate zero bytes using pooled tx scratch.
+	toReactor, alive, hit := rc.tryStickyReadInline(s, req)
+	if !toReactor || !alive || !hit {
+		t.Fatalf("warmup tryStickyReadInline = (%v, %v, %v), want (true, true, true)", toReactor, alive, hit)
+	}
+	drainReply()
+
+	stickyAllocs := testing.AllocsPerRun(100, func() {
+		toReactor, alive, hit := rc.tryStickyReadInline(s, req)
+		if !toReactor || !alive || !hit {
+			t.Fatalf("tryStickyReadInline = (%v, %v, %v)", toReactor, alive, hit)
+		}
+		drainReply()
+	})
+	if stickyAllocs != 0 {
+		t.Fatalf("tryStickyReadInline warm allocs = %.2f, want 0", stickyAllocs)
 	}
 }
