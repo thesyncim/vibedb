@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"net"
+	"runtime"
 	"time"
 
 	"github.com/thesyncim/vibedb/gateway"
@@ -163,6 +164,8 @@ func preparePGServer(
 		StatementTimeout:                opts.StatementTimeout,
 		MaxResultRows:                   pgwire.UnlimitedResults,
 		MaxResultBytes:                  pgwire.UnlimitedResults,
+		UseIOUringReactor:               true,
+		PinReactorCores:                 runtime.GOMAXPROCS(0) >= 2,
 	}
 	if opts.TLSConfig != nil {
 		pgOpts.TLSConfig = opts.TLSConfig.Clone()
@@ -245,33 +248,60 @@ func servePGServer(ctx context.Context, server *pgwire.Server, opts PGEndpointOp
 	if database == "" {
 		database = defaultPGDatabase
 	}
-	var listener net.Listener
+	var lns []net.Listener
 	var err error
 	if reserved != nil {
-		listener, err = reserved.listen()
+		ln, listenErr := reserved.listen()
+		if listenErr == nil {
+			lns = []net.Listener{ln}
+		}
+		err = listenErr
 	} else {
-		listener, err = net.Listen("tcp", opts.Address)
+		if _, port, splitErr := net.SplitHostPort(opts.Address); splitErr == nil && port != "0" {
+			if shards := server.ReactorShardCount(); shards > 0 {
+				lns, err = pgwire.ListenReusePort("tcp", opts.Address, shards)
+				if err != nil {
+					lns = nil
+				}
+			}
+		}
+		if len(lns) == 0 {
+			var ln net.Listener
+			ln, err = net.Listen("tcp", opts.Address)
+			if err == nil {
+				lns = []net.Listener{ln}
+			}
+		}
 	}
 	if err != nil {
 		_ = server.Close()
 		return nil, err
 	}
 	if frontend != nil {
-		listener = &frontendPGAdmissionListener{Listener: listener, frontend: frontend}
+		for i, ln := range lns {
+			lns[i] = &frontendPGAdmissionListener{Listener: ln, frontend: frontend}
+		}
 	}
+	listenAddr := lns[0].Addr()
 	go func() { <-ctx.Done(); _ = server.Close() }()
 	go func() {
-		if err := server.Serve(listener); err != nil && ctx.Err() == nil &&
-			!errors.Is(err, pgwire.ErrServerDraining) {
-			logf("gateway: PostgreSQL stopped: %v", err)
+		var serveErr error
+		if len(lns) > 1 {
+			serveErr = server.ServeListeners(lns)
+		} else {
+			serveErr = server.Serve(lns[0])
+		}
+		if serveErr != nil && ctx.Err() == nil &&
+			!errors.Is(serveErr, pgwire.ErrServerDraining) {
+			logf("gateway: PostgreSQL stopped: %v", serveErr)
 		}
 	}()
 	if len(opts.Users) > 0 {
 		logf("gateway: authenticated PostgreSQL RF3 endpoint %s (tls=%v, scram_users=%d, database=%s)",
-			listener.Addr(), opts.TLSConfig != nil, len(opts.Users), database)
+			listenAddr, opts.TLSConfig != nil, len(opts.Users), database)
 	} else {
 		logf("gateway: local PostgreSQL RF3 endpoint %s (user local, database %s; durable auto-commit writes)",
-			listener.Addr(), database)
+			listenAddr, database)
 	}
 	return server, nil
 }

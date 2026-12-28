@@ -4,6 +4,7 @@ package pgwire
 
 import (
 	"errors"
+	"slices"
 	"syscall"
 	"time"
 
@@ -28,8 +29,27 @@ type uringEvent struct {
 	kind reactorEventKind
 }
 
+type uringRing interface {
+	Features() storeio.Features
+	FD() int
+	PendingCompletions() uint32
+	PreparePollAdd(fd int, pollMask uint32, multishot bool, userData uint64) error
+	PreparePollRemove(targetUserData uint64, userData uint64) error
+	PrepareMsgRing(targetRingFD int, msg uint64, lenField uint32, userData uint64) error
+	PrepareTimeout(timeoutNS int64, userData uint64) error
+	SubmitAndWait(min uint32) error
+	PopBatch(max uint32) ([]storeio.Completion, error)
+	Close() error
+}
+
+type uringPendingArm struct {
+	fd   int
+	mask uint32
+	arm  reactorArmState
+}
+
 type ioUringPoller struct {
-	ring              *storeio.Ring
+	ring              uringRing
 	wakeFD            int
 	wakeArmed         bool
 	nextGen           uint64
@@ -37,6 +57,8 @@ type ioUringPoller struct {
 	activeArm         []reactorArmState
 	extraPoll         map[int]uint64
 	extraArm          map[int]reactorArmState
+	pendingCancels    []uint64
+	pendingArms       []uringPendingArm
 	events            [uringPollEventBatchSize]uringEvent
 	activeTimeouts    int
 	timeoutDeadlineNS int64
@@ -192,6 +214,34 @@ func (u *ioUringPoller) flushSQ() error {
 	return u.ring.SubmitAndWait(0)
 }
 
+func (u *ioUringPoller) enqueuePendingCancel(id uint64) {
+	if id == 0 || slices.Contains(u.pendingCancels, id) {
+		return
+	}
+	u.pendingCancels = append(u.pendingCancels, id)
+}
+
+func (u *ioUringPoller) enqueuePendingArm(fd int, mask uint32, arm reactorArmState) {
+	for i := range u.pendingArms {
+		if u.pendingArms[i].fd == fd {
+			u.pendingArms[i] = uringPendingArm{fd: fd, mask: mask, arm: arm}
+			return
+		}
+	}
+	u.pendingArms = append(u.pendingArms, uringPendingArm{fd: fd, mask: mask, arm: arm})
+}
+
+func (u *ioUringPoller) removePendingArm(fd int) {
+	for i := range u.pendingArms {
+		if u.pendingArms[i].fd == fd {
+			last := len(u.pendingArms) - 1
+			u.pendingArms[i] = u.pendingArms[last]
+			u.pendingArms = u.pendingArms[:last]
+			return
+		}
+	}
+}
+
 func (u *ioUringPoller) cancelPoll(id uint64) {
 	if id == 0 {
 		return
@@ -204,11 +254,18 @@ func (u *ioUringPoller) cancelPoll(id uint64) {
 	if err == nil || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EALREADY) {
 		return
 	}
+	if errors.Is(err, storeio.ErrQueueFull) && !u.closing {
+		u.enqueuePendingCancel(id)
+	}
 }
 
 func (u *ioUringPoller) armPoll(fd int, mask uint32, arm reactorArmState) {
+	if u.closing {
+		return
+	}
 	if curID, curArm := u.getActive(fd); curID != 0 {
 		if curArm == arm {
+			u.removePendingArm(fd)
 			return
 		}
 		u.cancelPoll(curID)
@@ -221,9 +278,73 @@ func (u *ioUringPoller) armPoll(fd int, mask uint32, arm reactorArmState) {
 		err = u.ring.PreparePollAdd(fd, mask, true, id)
 	}
 	if err != nil {
+		if errors.Is(err, storeio.ErrQueueFull) {
+			u.enqueuePendingArm(fd, mask, arm)
+		}
 		return
 	}
+	u.removePendingArm(fd)
 	u.setActive(fd, id, arm)
+}
+
+func (u *ioUringPoller) flushPending() {
+	if u.closing {
+		u.pendingCancels = u.pendingCancels[:0]
+		u.pendingArms = u.pendingArms[:0]
+		return
+	}
+	// Drain deferred cancellations first so freed poll slots become available
+	// before re-attempting deferred arms.
+	if len(u.pendingCancels) > 0 {
+		remaining := 0
+		for i, id := range u.pendingCancels {
+			err := u.ring.PreparePollRemove(id, uringRemoveUserData)
+			if errors.Is(err, storeio.ErrQueueFull) {
+				_ = u.flushSQ()
+				err = u.ring.PreparePollRemove(id, uringRemoveUserData)
+			}
+			if err == nil || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.EALREADY) {
+				continue
+			}
+			if errors.Is(err, storeio.ErrQueueFull) {
+				remaining = copy(u.pendingCancels, u.pendingCancels[i:])
+				break
+			}
+		}
+		u.pendingCancels = u.pendingCancels[:remaining]
+	}
+	if len(u.pendingCancels) > 0 || len(u.pendingArms) == 0 {
+		return
+	}
+	remaining := 0
+	for i, pa := range u.pendingArms {
+		if curID, curArm := u.getActive(pa.fd); curID != 0 {
+			if curArm == pa.arm {
+				continue
+			}
+			u.cancelPoll(curID)
+			u.setActive(pa.fd, 0, reactorArmNone)
+			if len(u.pendingCancels) > 0 {
+				remaining = copy(u.pendingArms, u.pendingArms[i:])
+				break
+			}
+		}
+		id := u.nextPollID(pa.fd)
+		err := u.ring.PreparePollAdd(pa.fd, pa.mask, true, id)
+		if errors.Is(err, storeio.ErrQueueFull) {
+			_ = u.flushSQ()
+			err = u.ring.PreparePollAdd(pa.fd, pa.mask, true, id)
+		}
+		if err == nil {
+			u.setActive(pa.fd, id, pa.arm)
+			continue
+		}
+		if errors.Is(err, storeio.ErrQueueFull) {
+			remaining = copy(u.pendingArms, u.pendingArms[i:])
+			break
+		}
+	}
+	u.pendingArms = u.pendingArms[:remaining]
 }
 
 func (u *ioUringPoller) queueRead(fd int) {
@@ -253,6 +374,7 @@ func (u *ioUringPoller) transitionToRead(fd int, prev reactorArmState) {
 }
 
 func (u *ioUringPoller) deleteSync(fd int, _ reactorArmState) {
+	u.removePendingArm(fd)
 	curID, _ := u.getActive(fd)
 	if curID == 0 {
 		return
@@ -327,6 +449,7 @@ func (u *ioUringPoller) maybeArmTimeout(timeoutMS int) {
 }
 
 func (u *ioUringPoller) wait(timeoutMS int) (int, error) {
+	u.flushPending()
 	u.ensureWakePoll()
 	var minWait uint32
 	if u.ring.PendingCompletions() == 0 && timeoutMS != 0 {
@@ -375,6 +498,9 @@ func (u *ioUringPoller) wait(timeoutMS int) (int, error) {
 		fd := int(uint32(c.UserData))
 		curID, curArm := u.getActive(fd)
 		if curID == 0 || curID != c.UserData {
+			if c.Flags&storeio.CQEFlagMore != 0 && !u.closing {
+				u.cancelPoll(c.UserData)
+			}
 			continue
 		}
 		more := c.Flags&storeio.CQEFlagMore != 0
@@ -382,7 +508,7 @@ func (u *ioUringPoller) wait(timeoutMS int) (int, error) {
 			u.setActive(fd, 0, reactorArmNone)
 		}
 		if c.Result < 0 {
-			if c.Result == -int32(unix.ECANCELED) {
+			if c.Result == -int32(unix.ECANCELED) || c.Result == -int32(unix.EALREADY) {
 				continue
 			}
 			u.events[out] = uringEvent{fd: fd, kind: reactorEventClose}
@@ -410,6 +536,7 @@ func (u *ioUringPoller) wait(timeoutMS int) (int, error) {
 		u.events[out] = uringEvent{fd: fd, kind: kind}
 		out++
 	}
+	u.flushPending()
 	return out, nil
 }
 
@@ -427,6 +554,8 @@ func (u *ioUringPoller) close() error {
 	clear(u.activeArm)
 	clear(u.extraPoll)
 	clear(u.extraArm)
+	u.pendingCancels = nil
+	u.pendingArms = nil
 	u.wakeArmed = false
 	u.activeTimeouts = 0
 	u.timeoutDeadlineNS = 0

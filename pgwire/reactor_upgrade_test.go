@@ -490,3 +490,183 @@ func BenchmarkReactorRoundTrip(b *testing.B) {
 		})
 	}
 }
+
+func TestServeListenersAndReactorShardCount(t *testing.T) {
+	_, srv := setupReactorUpgradeDB(t, Options{
+		Auth:                Trust(),
+		DefaultTypedResults: true,
+		PinReactorCores:     true,
+		UseIOUringReactor:   true,
+	})
+	if got := srv.ReactorShardCount(); got <= 0 {
+		t.Fatalf("ReactorShardCount() = %d, want > 0", got)
+	}
+	if err := srv.ServeListeners(nil); !errors.Is(err, errNilListener) {
+		t.Fatalf("ServeListeners(nil) = %v, want errNilListener", err)
+	}
+	lnProbe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("probe listen: %v", err)
+	}
+	if err := srv.ServeListeners([]net.Listener{lnProbe, nil}); !errors.Is(err, errNilListener) {
+		t.Fatalf("ServeListeners([ln, nil]) = %v, want errNilListener", err)
+	}
+
+	lns, err := ListenReusePort("tcp", "127.0.0.1:0", 2)
+	if err != nil {
+		t.Fatalf("ListenReusePort: %v", err)
+	}
+	addr := lns[0].Addr().String()
+	serveErrCh := make(chan error, 1)
+	go func() {
+		serveErrCh <- srv.ServeListeners(lns)
+	}()
+
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	pgTrustHandshake(t, conn)
+	parseTestStmt(t, conn, "pt", `SELECT id, val FROM items WHERE id = $1`)
+	var rb [4096]byte
+	req := buildFusedBES("pt", nil, [][]byte{[]byte("5")}, nil)
+	if _, err := conn.Write(req); err != nil {
+		_ = conn.Close()
+		t.Fatalf("write select: %v", err)
+	}
+	n := readPGUntilReady(t, conn, rb[:])
+	if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("50")) {
+		_ = conn.Close()
+		t.Fatalf("select reply = %q, want 50", rb[:n])
+	}
+
+	srv.BeginDrain()
+	select {
+	case err := <-serveErrCh:
+		if !errors.Is(err, ErrServerDraining) {
+			_ = conn.Close()
+			t.Fatalf("ServeListeners err = %v, want ErrServerDraining", err)
+		}
+	case <-time.After(3 * time.Second):
+		_ = conn.Close()
+		t.Fatal("ServeListeners did not exit after BeginDrain")
+	}
+	_ = conn.Close()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Single-listener ServeListeners path uses round-robin handoff.
+	_, singleSrv := setupReactorUpgradeDB(t, Options{
+		Auth:                Trust(),
+		DefaultTypedResults: true,
+		UseIOUringReactor:   true,
+	})
+	singleLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("single listen: %v", err)
+	}
+	singleErrCh := make(chan error, 1)
+	go func() {
+		singleErrCh <- singleSrv.ServeListeners([]net.Listener{singleLn})
+	}()
+	c2, err := net.DialTimeout("tcp", singleLn.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("single dial: %v", err)
+	}
+	_ = c2.SetDeadline(time.Now().Add(5 * time.Second))
+	pgTrustHandshake(t, c2)
+	parseTestStmt(t, c2, "pt", `SELECT id, val FROM items WHERE id = $1`)
+	if _, err := c2.Write(req); err != nil {
+		_ = c2.Close()
+		t.Fatalf("single write select: %v", err)
+	}
+	n = readPGUntilReady(t, c2, rb[:])
+	if rb[0] != msgBindComplete || !bytes.Contains(rb[:n], []byte("50")) {
+		_ = c2.Close()
+		t.Fatalf("single select reply = %q, want 50", rb[:n])
+	}
+	_ = c2.Close()
+	if err := singleSrv.Close(); err != nil {
+		t.Fatalf("single Close: %v", err)
+	}
+	select {
+	case err := <-singleErrCh:
+		if !errors.Is(err, ErrServerClosed) {
+			t.Fatalf("single ServeListeners err = %v, want ErrServerClosed", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("single ServeListeners did not exit after Close")
+	}
+}
+
+func TestReactorHighChurnArmRearmDelete(t *testing.T) {
+	_, srv := setupReactorUpgradeDB(t, Options{
+		Auth:                Trust(),
+		DefaultTypedResults: true,
+		UseIOUringReactor:   true,
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+	go func() { _ = srv.Serve(ln) }()
+
+	const workers = 4
+	const connsPerWorker = 16
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for w := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			var rb [4096]byte
+			rowID := (id % 20) + 1
+			selReq := buildFusedBES("pt", nil, [][]byte{[]byte(fmt.Sprintf("%d", rowID))}, nil)
+			for i := range connsPerWorker {
+				conn, err := net.Dial("tcp", ln.Addr().String())
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d conn %d dial: %w", id, i, err)
+					return
+				}
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				pgTrustHandshake(t, conn)
+				parseTestStmt(t, conn, "pt", `SELECT id, val FROM items WHERE id = $1`)
+				// Alternate read hits (reactor) and DML misses (detach/re-arm/requeue).
+				for j := range 2 {
+					if _, err := conn.Write(selReq); err != nil {
+						_ = conn.Close()
+						errCh <- fmt.Errorf("worker %d conn %d sel %d: %w", id, i, j, err)
+						return
+					}
+					_ = readPGUntilReady(t, conn, rb[:])
+					upd := appendPGMsg(nil, msgQuery, append([]byte(fmt.Sprintf(`UPDATE items SET val = %d WHERE id = %d`, rowID*10+j, rowID)), 0))
+					if _, err := conn.Write(upd); err != nil {
+						_ = conn.Close()
+						errCh <- fmt.Errorf("worker %d conn %d upd %d: %w", id, i, j, err)
+						return
+					}
+					_ = readPGUntilReady(t, conn, rb[:])
+				}
+				_ = conn.Close()
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for srv.reactors.activeConns.Load() != 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := srv.reactors.activeConns.Load(); got != 0 {
+		t.Fatalf("activeConns after churn = %d, want 0", got)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}
