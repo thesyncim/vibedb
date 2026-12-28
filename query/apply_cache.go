@@ -60,7 +60,7 @@ func (c *applyMemoCache) release() {
 
 func (c *applyMemoCache) hashKey(key *recursiveSpool, cancel *CancelFlag) (uint64, error) {
 	if c.keyCols == 0 {
-		return applyEmptyKeyHash, cancellationError(cancel)
+		return applyEmptyKeyHash, cancel.err()
 	}
 	if key == nil || key.rows != 1 || key.columns != c.keyCols {
 		return 0, ErrApplySize
@@ -74,11 +74,11 @@ func (c *applyMemoCache) find(
 	cancel *CancelFlag,
 ) (*applyMemoEntry, bool, error) {
 	if len(c.slots) == 0 {
-		return nil, false, cancellationError(cancel)
+		return nil, false, cancel.err()
 	}
 	mask := uint64(len(c.slots) - 1)
 	for slot, probes := hash&mask, 0; probes < len(c.slots); probes++ {
-		if err := cancellationCheckpoint(cancel, probes); err != nil {
+		if err := cancel.checkpoint(probes); err != nil {
 			return nil, false, err
 		}
 		stored := c.slots[slot]
@@ -107,7 +107,7 @@ func (c *applyMemoCache) find(
 }
 
 func (c *applyMemoCache) admitEntry(options applyOptions) error {
-	entries, ok := checkedRecursiveAdd(len(c.entries), 1)
+	entries, ok := checkedSizeAdd(len(c.entries), 1)
 	if !ok || uint64(entries) >= uint64(math.MaxUint32) {
 		return ErrApplySize
 	}
@@ -125,7 +125,7 @@ func (c *applyMemoCache) store(
 	key, values *recursiveSpool,
 	options applyOptions,
 ) error {
-	entries, ok := checkedRecursiveAdd(len(c.entries), 1)
+	entries, ok := checkedSizeAdd(len(c.entries), 1)
 	if !ok || uint64(entries) >= uint64(math.MaxUint32) {
 		return ErrApplySize
 	}
@@ -192,12 +192,12 @@ func (c *applyMemoCache) store(
 	c.entries = append(c.entries, entry)
 	mask := uint64(len(c.slots) - 1)
 	for slot, probes := hash&mask, 0; probes < len(c.slots); probes++ {
-		if err := cancellationCheckpoint(options.cancel, probes); err != nil {
+		if err := options.cancel.checkpoint(probes); err != nil {
 			return err
 		}
 		if c.slots[slot] == 0 {
 			c.slots[slot] = uint32(entryIndex + 1)
-			return cancellationError(options.cancel)
+			return options.cancel.err()
 		}
 		slot = (slot + 1) & mask
 	}

@@ -27,7 +27,7 @@ func buildExtAggBenchSegment(tb testing.TB, rows, groups, tags int) *store.Segme
 	return seg
 }
 
-func countCursorRows(cur *Cursor) int {
+func (cur *Cursor) countRows() int {
 	n := 0
 	for cur.Next() {
 		n++
@@ -64,7 +64,7 @@ func BenchmarkExtAggGroupedCountDistinctSumFilter(b *testing.B) {
 	if err != nil {
 		b.Fatalf("warmup RunInto: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 20 {
+	if n := cur.countRows(); n != 20 {
 		b.Fatalf("unexpected row count: got %d, want 20", n)
 	}
 
@@ -75,7 +75,7 @@ func BenchmarkExtAggGroupedCountDistinctSumFilter(b *testing.B) {
 		if err != nil {
 			b.Fatalf("RunInto: %v", err)
 		}
-		if n := countCursorRows(&cur); n != 20 {
+		if n := cur.countRows(); n != 20 {
 			b.Fatalf("unexpected row count: %d", n)
 		}
 	}
@@ -107,7 +107,7 @@ func BenchmarkExtAggStringArrayJsonBoolAgg(b *testing.B) {
 	if err != nil {
 		b.Fatalf("warmup RunInto: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 50 {
+	if n := cur.countRows(); n != 50 {
 		b.Fatalf("unexpected row count: got %d, want 50", n)
 	}
 
@@ -118,7 +118,7 @@ func BenchmarkExtAggStringArrayJsonBoolAgg(b *testing.B) {
 		if err != nil {
 			b.Fatalf("RunInto: %v", err)
 		}
-		if n := countCursorRows(&cur); n != 50 {
+		if n := cur.countRows(); n != 50 {
 			b.Fatalf("unexpected row count: %d", n)
 		}
 	}
@@ -145,7 +145,7 @@ func BenchmarkExtAggUngroupedCountDistinct(b *testing.B) {
 	if err != nil {
 		b.Fatalf("warmup RunInto: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 1 {
+	if n := cur.countRows(); n != 1 {
 		b.Fatalf("unexpected row count: got %d, want 1", n)
 	}
 
@@ -156,7 +156,7 @@ func BenchmarkExtAggUngroupedCountDistinct(b *testing.B) {
 		if err != nil {
 			b.Fatalf("RunInto: %v", err)
 		}
-		if n := countCursorRows(&cur); n != 1 {
+		if n := cur.countRows(); n != 1 {
 			b.Fatalf("unexpected row count: %d", n)
 		}
 	}
@@ -182,7 +182,7 @@ func BenchmarkDistinctOnWarm(b *testing.B) {
 	if err != nil {
 		b.Fatalf("warmup RunInto: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 50 {
+	if n := cur.countRows(); n != 50 {
 		b.Fatalf("unexpected row count: got %d, want 50", n)
 	}
 
@@ -193,7 +193,7 @@ func BenchmarkDistinctOnWarm(b *testing.B) {
 		if err != nil {
 			b.Fatalf("RunInto: %v", err)
 		}
-		if n := countCursorRows(&cur); n != 50 {
+		if n := cur.countRows(); n != 50 {
 			b.Fatalf("unexpected row count: %d", n)
 		}
 	}

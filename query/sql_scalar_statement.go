@@ -259,7 +259,7 @@ type statementScalar struct {
 // spec to p when the statement's scalar stage is a pure pass-through over p's
 // grouped columns (no WHERE/HAVING scalar predicates, no computed SELECT outputs,
 // no SCORE(), and every ORDER BY term directly references a dependency column).
-func bindColumnarGroupPostOrder(s *Statement, p *plan) {
+func (s *Statement) bindColumnarGroupPostOrder(p *plan) {
 	if p != nil {
 		p.groupPostOrder = nil
 		p.groupPostHeaders = nil

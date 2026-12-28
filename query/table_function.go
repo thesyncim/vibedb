@@ -63,8 +63,7 @@ func (e *TableFunctionArgumentError) Position() int {
 // prepareTableFunction compiles ref's argument expressions. join is nil when
 // the function is the statement's only FROM item; otherwise every argument
 // dependency is prepared as a path into the accumulated left relation.
-func prepareTableFunction(
-	owner *Statement,
+func (owner *Statement) prepareTableFunction(
 	join *statementRelationJoin,
 	ref *sqlast.TableRef,
 ) (*statementTableFunction, error) {
@@ -155,7 +154,7 @@ func (t *statementTableFunction) evalRow(
 	p.evalArena = p.evalArena[:0]
 	p.aggBudget = aggregateBudget{}
 	for i := range p.deps {
-		val, err := relationJoinPathScalar(left, lrow, p.deps[i].prepared, &p.depText)
+		val, err := left.joinPathScalar(lrow, p.deps[i].prepared, &p.depText)
 		if err != nil {
 			return 0, err
 		}
@@ -191,7 +190,7 @@ func (t *statementTableFunction) evalRow(
 			continue
 		}
 		for n := 0; ; n++ {
-			if err := cancellationCheckpoint(cancel, n); err != nil {
+			if err := cancel.checkpoint(n); err != nil {
 				return 0, err
 			}
 			el, more := it.NextRaw()
@@ -485,7 +484,7 @@ func (t *statementTableFunction) walkStage(
 	right := &t.elems
 	pairs := 0
 	for lrow := 0; lrow < left.rows; lrow++ {
-		if err := cancellationCheckpoint(cancel, lrow); err != nil {
+		if err := cancel.checkpoint(lrow); err != nil {
 			return pairs, err
 		}
 		found := false
@@ -513,7 +512,7 @@ func (t *statementTableFunction) walkStage(
 					return pairs, err
 				}
 			} else if payload != nil {
-				if err := lateralPairPayload(join, stage, left, right, lrow, rrow, payload); err != nil {
+				if err := join.lateralPairPayload(stage, left, right, lrow, rrow, payload); err != nil {
 					return pairs, err
 				}
 			}
@@ -529,12 +528,12 @@ func (t *statementTableFunction) walkStage(
 					return pairs, err
 				}
 			} else if payload != nil {
-				if err := lateralPairPayload(join, stage, left, right, lrow, -1, payload); err != nil {
+				if err := join.lateralPairPayload(stage, left, right, lrow, -1, payload); err != nil {
 					return pairs, err
 				}
 			}
 			pairs = next
 		}
 	}
-	return pairs, cancellationError(cancel)
+	return pairs, cancel.err()
 }

@@ -9,11 +9,9 @@ import (
 )
 
 const (
-	maskGroupMaxKeys  = 4
-	maskGroupMaxCols  = 8
-	maskGroupMaxPreds = 8
-	maskGroupMaxIn    = 64
-	maskGroupMaxRows  = 8192
+	maskGroupMaxKeys = 4
+	maskGroupMaxIn   = 64
+	maskGroupMaxRows = 8192
 )
 
 type maskGroupInSet struct {
@@ -24,18 +22,16 @@ type maskGroupInSet struct {
 	svals [maskGroupMaxIn]string
 }
 
-type maskGroupAggPlan struct {
-	predCount int
-	preds     [maskGroupMaxPreds]maskAggPred
-	inCount   int
-	inSets    [2]maskGroupInSet
+type maskGroupInSets struct {
+	n    int
+	sets [2]maskGroupInSet
+}
 
+type maskGroupAggPlan struct {
+	in maskGroupInSets
+	maskAggPlan
 	keyCount int
 	keyCols  [maskGroupMaxKeys]int // index into MaskProjectScratch columns
-
-	colCount int
-	aggKind  [maskGroupMaxCols]aggKind
-	aggCol   [maskGroupMaxCols]int // projected col idx for SUM/COUNT(col), group key idx for aggNone, -1 for COUNT(*)
 }
 
 type maskGroupKeyKind uint8
@@ -57,12 +53,10 @@ type maskGroupKeyVal struct {
 }
 
 type maskGroupEntry struct {
-	hash   uint64
-	first  int
-	keys   [maskGroupMaxKeys]maskGroupKeyVal
-	counts [maskGroupMaxCols]int
-	sums   [maskGroupMaxCols]int64
-	numN   [maskGroupMaxCols]int
+	hash  uint64
+	first int
+	keys  [maskGroupMaxKeys]maskGroupKeyVal
+	maskAggTotals
 }
 
 type maskGroupAggState struct {
@@ -106,16 +100,14 @@ func (g *maskGroupAggState) growBuckets() {
 	}
 }
 
-func compileMaskGroupAgg(
-	p *plan,
+func (p *plan) compileMaskGroupAgg(
 	valMap []int,
 	numMap []int,
 	coveredEq []string,
 ) (maskGroupAggPlan, bool) {
 	var out maskGroupAggPlan
 	if !p.grouped || p.singleRow ||
-		len(p.groupCols) == 0 || len(p.groupCols) > maskGroupMaxKeys ||
-		len(p.columns) == 0 || len(p.columns) > maskGroupMaxCols {
+		len(p.groupCols) == 0 || len(p.groupCols) > maskGroupMaxKeys {
 		return out, false
 	}
 	for k, gc := range p.groupCols {
@@ -125,67 +117,20 @@ func compileMaskGroupAgg(
 		out.keyCols[k] = valMap[gc]
 	}
 	out.keyCount = len(p.groupCols)
-	for c, col := range p.columns {
-		switch col.agg {
-		case aggNone:
-			// Must match one of p.groupCols directly.
-			matched := -1
-			for k, gc := range p.groupCols {
-				if col.value == gc {
-					matched = k
-					break
-				}
-			}
-			if matched < 0 {
-				return out, false
-			}
-			out.aggKind[c] = aggNone
-			out.aggCol[c] = matched
-		case aggCount:
-			if col.value >= 0 {
-				if col.value >= len(valMap) {
-					return out, false
-				}
-				out.aggCol[c] = valMap[col.value]
-			} else {
-				out.aggCol[c] = -1
-			}
-			out.aggKind[c] = aggCount
-		case aggSum:
-			if col.argType.IsFloat() || col.num < 0 || col.num >= len(numMap) {
-				return out, false
-			}
-			out.aggKind[c] = aggSum
-			out.aggCol[c] = numMap[col.num]
-		default:
-			return out, false
-		}
+	if !out.compileColumns(p.columns, p.groupCols, valMap, numMap) {
+		return out, false
 	}
-	out.colCount = len(p.columns)
 	// Require ORDER BY terms to reference output columns directly (slot in [0, colCount)).
 	for _, o := range p.order {
 		if o.slot < 0 || o.slot >= out.colCount {
 			return out, false
 		}
 	}
-	if p.where != nil {
-		if !appendMaskGroupPreds(&out, p.where, p.valuePaths, valMap, coveredEq) {
-			return out, false
-		}
-	}
-	return out, true
+	ok := out.appendPredicates(p.where, p.valuePaths, valMap, coveredEq, &out.in)
+	return out, ok
 }
 
-func isCoveredEqCol(path string, coveredEq []string) bool {
-	for _, c := range coveredEq {
-		if c == path {
-			return true
-		}
-	}
-	return false
-}
-
-func predOnlySafeEqOnCol(root *compiledPredicate, vpIdx int) bool {
+func (root *compiledPredicate) onlySafeEqOnCol(vpIdx int) bool {
 	if root == nil {
 		return false
 	}
@@ -243,108 +188,32 @@ func isSafeCoveredLiteral(lit scalar) bool {
 	}
 }
 
-func appendMaskGroupPreds(
-	out *maskGroupAggPlan,
-	node *compiledPredicate,
-	valuePaths []compiledPath,
-	valMap []int,
-	coveredEq []string,
-) bool {
-	if node == nil {
-		return true
-	}
-	switch node.kind {
-	case predAnd:
-		for _, kid := range node.kids {
-			if !appendMaskGroupPreds(out, kid, valuePaths, valMap, coveredEq) {
-				return false
-			}
-		}
-		return true
-	case predCmp:
-		if node.col < 0 || node.col >= len(valMap) {
-			return false
-		}
-		if node.op == Eq && isSafeCoveredLiteral(node.lit) &&
-			isCoveredEqCol(valuePaths[node.col].indexPath(), coveredEq) {
-			return true
-		}
-		if out.predCount >= len(out.preds) {
-			return false
-		}
-		col := valMap[node.col]
-		switch node.lit.kind {
-		case kindNumber:
-			if !node.lit.isInt {
-				return false
-			}
-			out.preds[out.predCount] = maskAggPred{col: col, kind: maskAggPredInt, op: node.op, ival: node.lit.ival}
-		case kindString:
-			out.preds[out.predCount] = maskAggPred{col: col, kind: maskAggPredStr, op: node.op, sval: node.lit.sval}
-		case kindBool:
-			out.preds[out.predCount] = maskAggPred{col: col, kind: maskAggPredBool, op: node.op, bval: node.lit.bval}
-		default:
-			return false
-		}
-		out.predCount++
-		return true
-	case predIn:
-		if out.inCount >= len(out.inSets) || node.col < 0 || node.col >= len(valMap) ||
-			len(node.lits) == 0 || len(node.lits) > maskGroupMaxIn {
-			return false
-		}
-		set := &out.inSets[out.inCount]
-		set.col = valMap[node.col]
-		set.n = len(node.lits)
-		switch node.lits[0].kind {
-		case kindString:
-			set.isStr = true
-			for i, l := range node.lits {
-				if l.kind != kindString {
-					return false
-				}
-				set.svals[i] = l.sval
-			}
-		case kindNumber:
-			if !node.lits[0].isInt {
-				return false
-			}
-			set.isStr = false
-			for i, l := range node.lits {
-				if l.kind != kindNumber || !l.isInt {
-					return false
-				}
-				set.ivals[i] = l.ival
-			}
-		default:
-			return false
-		}
-		out.inCount++
-		return true
-	case predIsNull:
-		if out.predCount >= len(out.preds) || node.col < 0 || node.col >= len(valMap) {
-			return false
-		}
-		out.preds[out.predCount] = maskAggPred{col: valMap[node.col], kind: maskAggPredIsNull}
-		out.predCount++
-		return true
-	case predNot:
-		if len(node.kids) == 1 && node.kids[0] != nil && node.kids[0].kind == predIsNull {
-			k := node.kids[0]
-			if out.predCount >= len(out.preds) || k.col < 0 || k.col >= len(valMap) {
-				return false
-			}
-			out.preds[out.predCount] = maskAggPred{col: valMap[k.col], kind: maskAggPredIsNotNull}
-			out.predCount++
-			return true
-		}
-		return false
-	default:
+func (in *maskGroupInSets) add(col int, lits []scalar) bool {
+	if in.n >= len(in.sets) || len(lits) == 0 || len(lits) > maskGroupMaxIn {
 		return false
 	}
+	set := &in.sets[in.n]
+	set.col = col
+	set.n = len(lits)
+	set.isStr = lits[0].kind == kindString
+	for i, lit := range lits {
+		if set.isStr {
+			if lit.kind != kindString {
+				return false
+			}
+			set.svals[i] = lit.sval
+		} else {
+			if lit.kind != kindNumber || !lit.isInt {
+				return false
+			}
+			set.ivals[i] = lit.ival
+		}
+	}
+	in.n++
+	return true
 }
 
-func evalMaskGroupInSet(set *maskGroupInSet, cv storeio.CompactPointValue) (bool, bool) {
+func (set *maskGroupInSet) eval(cv storeio.CompactPointValue) (bool, bool) {
 	if set.isStr {
 		if cv.Kind != storeio.CompactPointString {
 			if cv.Kind == storeio.CompactPointNull || cv.Kind == storeio.CompactPointMissing ||
@@ -416,7 +285,7 @@ func hashMaskGroupKeys(seed uint64, sc *storeio.MaskProjectScratch, plan *maskGr
 	return h, true
 }
 
-func maskGroupEntryMatches(entry *maskGroupEntry, text []byte, sc *storeio.MaskProjectScratch, plan *maskGroupAggPlan, ri int) bool {
+func (entry *maskGroupEntry) matches(text []byte, sc *storeio.MaskProjectScratch, plan *maskGroupAggPlan, ri int) bool {
 	for k := range plan.keyCount {
 		cv := sc.Col(plan.keyCols[k], ri)
 		ek := &entry.keys[k]
@@ -449,7 +318,7 @@ func maskGroupEntryMatches(entry *maskGroupEntry, text []byte, sc *storeio.MaskP
 }
 
 func (s *fileSmallScan) onMaskProjectedGroupAggBatch(sc *storeio.MaskProjectScratch) error {
-	if err := s.work.checkCanceled(); err != nil {
+	if err := s.work.cancel.err(); err != nil {
 		return err
 	}
 	nRows := sc.RowCount()
@@ -469,7 +338,7 @@ func (s *fileSmallScan) onMaskProjectedGroupAggBatch(sc *storeio.MaskProjectScra
 		}
 		matched := true
 		for pi := range plan.predCount {
-			m, ok := evalMaskAggPred(&plan.preds[pi], sc.Col(plan.preds[pi].col, ri))
+			m, ok := plan.preds[pi].eval(sc.Col(plan.preds[pi].col, ri))
 			if !ok {
 				s.maskFellBack = true
 				return errFileSmallDeclined
@@ -482,8 +351,8 @@ func (s *fileSmallScan) onMaskProjectedGroupAggBatch(sc *storeio.MaskProjectScra
 		if !matched {
 			continue
 		}
-		for ii := range plan.inCount {
-			m, ok := evalMaskGroupInSet(&plan.inSets[ii], sc.Col(plan.inSets[ii].col, ri))
+		for ii := range plan.in.n {
+			m, ok := plan.in.sets[ii].eval(sc.Col(plan.in.sets[ii].col, ri))
 			if !ok {
 				s.maskFellBack = true
 				return errFileSmallDeclined
@@ -510,7 +379,7 @@ func (s *fileSmallScan) onMaskProjectedGroupAggBatch(sc *storeio.MaskProjectScra
 			if cand < 0 {
 				break
 			}
-			if g.entries[cand].hash == h && maskGroupEntryMatches(&g.entries[cand], g.text, sc, plan, ri) {
+			if g.entries[cand].hash == h && g.entries[cand].matches(g.text, sc, plan, ri) {
 				ei = int(cand)
 				break
 			}
@@ -572,21 +441,9 @@ func (s *fileSmallScan) onMaskProjectedGroupAggBatch(sc *storeio.MaskProjectScra
 					cv.Kind == storeio.CompactPointString || cv.Kind == storeio.CompactPointBool {
 					continue
 				}
-				if cv.Kind != storeio.CompactPointInt64 {
+				if cv.Kind != storeio.CompactPointInt64 || !entry.addInt(c, cv.IntVal) {
 					s.maskFellBack = true
 					return errFileSmallDeclined
-				}
-				if entry.numN[c] == 0 {
-					entry.sums[c] = cv.IntVal
-					entry.numN[c] = 1
-				} else {
-					sum, ok := checkedAddInt64(entry.sums[c], cv.IntVal)
-					if !ok {
-						s.maskFellBack = true
-						return errFileSmallDeclined
-					}
-					entry.sums[c] = sum
-					entry.numN[c]++
 				}
 			}
 		}
@@ -620,7 +477,7 @@ func (g *maskGroupAggState) entryScalar(ei, col int) scalar {
 	case aggCount:
 		return scalar{kind: kindNumber, isInt: true, ival: int64(entry.counts[col])}
 	case aggSum:
-		if entry.numN[col] == 0 {
+		if entry.counts[col] == 0 {
 			return scalar{kind: kindNull, raw: nullBytes}
 		}
 		return scalar{kind: kindNumber, isInt: true, ival: entry.sums[col]}
@@ -652,11 +509,11 @@ func (p *plan) fillMaskGroupResult(dst *Result, g *maskGroupAggState, cancel *Ca
 	if p.hasLimit && p.limit < limit {
 		limit = p.limit
 	}
-	if err := prepareResult(dst, p, limit); err != nil {
+	if err := dst.prepare(p, limit); err != nil {
 		return err
 	}
 	for row := range limit {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
 		ei := g.order[row]

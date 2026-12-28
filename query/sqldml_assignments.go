@@ -389,7 +389,7 @@ func (d *DMLStatement) EvaluateUpdateExpressions(
 	}
 	// The preceding filter or assignment result may still borrow the retained
 	// source. End that lifetime before Reset reuses its backing storage.
-	clearExecBorrowedViews(e)
+	e.clearBorrowedViews()
 	e.Stats = ExecStats{}
 	if maxDocumentBytes <= 0 || len(document) > maxDocumentBytes {
 		return Cursor{}, fmt.Errorf(
@@ -397,7 +397,7 @@ func (d *DMLStatement) EvaluateUpdateExpressions(
 			len(document), maxDocumentBytes,
 		)
 	}
-	if err := cancellationError(e.Options.Cancel); err != nil {
+	if err := e.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	projection := d.assignmentExpressions
@@ -407,10 +407,10 @@ func (d *DMLStatement) EvaluateUpdateExpressions(
 			"query: append UPDATE expression source document: %w", err,
 		)
 	}
-	if err := cancellationError(e.Options.Cancel); err != nil {
+	if err := e.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
-	return evaluateAssignmentProjection(e, projection, args, "UPDATE", false)
+	return e.evaluateAssignmentProjection(projection, args, "UPDATE", false)
 }
 
 // EvaluateConflictUpdateExpressions filters the row through the conflict WHERE
@@ -444,7 +444,7 @@ func (d *DMLStatement) EvaluateConflictUpdateExpressions(
 	}
 	// A prior conflict projection may still lend cells backed by source. End
 	// that lifetime before either Reset or envelope reuse can invalidate it.
-	clearExecBorrowedViews(e)
+	e.clearBorrowedViews()
 	e.Stats = ExecStats{}
 	if maxDocumentBytes <= 0 || len(current) > maxDocumentBytes {
 		return Cursor{}, fmt.Errorf(
@@ -458,7 +458,7 @@ func (d *DMLStatement) EvaluateConflictUpdateExpressions(
 			len(excluded), maxDocumentBytes,
 		)
 	}
-	if err := cancellationError(e.Options.Cancel); err != nil {
+	if err := e.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	// Validate the two namespaces independently before concatenation. Validating
@@ -475,7 +475,7 @@ func (d *DMLStatement) EvaluateConflictUpdateExpressions(
 			"query: invalid ON CONFLICT EXCLUDED document: %w", err,
 		)
 	}
-	if err := cancellationError(e.Options.Cancel); err != nil {
+	if err := e.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
 	const envelopeSyntaxBytes = 3 // '[', ',', ']'
@@ -498,7 +498,7 @@ func (d *DMLStatement) EvaluateConflictUpdateExpressions(
 	projection.envelope = append(projection.envelope, ',')
 	projection.envelope = append(projection.envelope, excluded...)
 	projection.envelope = append(projection.envelope, ']')
-	if err := cancellationError(e.Options.Cancel); err != nil {
+	if err := e.Options.Cancel.err(); err != nil {
 		projection.envelope = projection.envelope[:0]
 		return Cursor{}, err
 	}
@@ -508,14 +508,13 @@ func (d *DMLStatement) EvaluateConflictUpdateExpressions(
 			"query: append ON CONFLICT expression source envelope: %w", err,
 		)
 	}
-	if err := cancellationError(e.Options.Cancel); err != nil {
+	if err := e.Options.Cancel.err(); err != nil {
 		return Cursor{}, err
 	}
-	return evaluateAssignmentProjection(e, projection, args, "ON CONFLICT", d.tree.Insert.OnConflictUpdate.Where != nil)
+	return e.evaluateAssignmentProjection(projection, args, "ON CONFLICT", d.tree.Insert.OnConflictUpdate.Where != nil)
 }
 
-func evaluateAssignmentProjection(
-	e *Exec,
+func (e *Exec) evaluateAssignmentProjection(
 	projection *assignmentProjection,
 	args []any,
 	clause string,
@@ -528,7 +527,7 @@ func evaluateAssignmentProjection(
 		return Cursor{}, err
 	}
 	if (e.Result.RowCount != 1 && !(allowEmpty && e.Result.RowCount == 0)) || len(e.Result.Columns) != len(projection.columns) {
-		clearExecBorrowedViews(e)
+		e.clearBorrowedViews()
 		return Cursor{}, fmt.Errorf(
 			"query: %s assignment projection produced %d row(s) and %d column(s), want 1 row and %d columns: %w",
 			clause, e.Result.RowCount, len(e.Result.Columns),
@@ -538,7 +537,7 @@ func evaluateAssignmentProjection(
 	for i := range e.Result.Columns {
 		if len(e.Result.Columns[i].Cells) != e.Result.RowCount {
 			rows, cells := e.Result.RowCount, len(e.Result.Columns[i].Cells)
-			clearExecBorrowedViews(e)
+			e.clearBorrowedViews()
 			return Cursor{}, &ScalarResultShapeError{
 				Dependency: i, Rows: rows, Cells: cells,
 			}

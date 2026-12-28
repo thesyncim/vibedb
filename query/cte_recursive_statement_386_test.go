@@ -14,8 +14,7 @@ func TestRecursiveCTEStatementParamBaseOverflow386(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer statement.Release()
-	_, err = PrepareRecursiveCTEStatementTerm(
-		statement,
+	_, err = statement.PrepareRecursiveCTETerm(
 		RecursiveCTEStatementTermOptions{ParamBase: math.MaxInt},
 	)
 	var parameter *RecursiveCTEStatementParameterError

@@ -397,8 +397,7 @@ func attrPairsContain(offs []uint32, data []AttrPair, row uint32, required []Att
 // ONLY the final Limit winning rows after Offset.
 //
 // With a pre-warmed caller-owned scratch, this runs at 0 B/op, 0 allocs/op.
-func LateMatSemiJoinTopK(
-	entities *EntityColumns,
+func (entities *EntityColumns) LateMatSemiJoinTopK(
 	candidateEntityRows []uint32,
 	q SemiJoinTopKQuery,
 	sc *SemiJoinTopKScratch,
@@ -569,8 +568,7 @@ func LateMatSemiJoinTopK(
 
 // LookupAndLateMatSemiJoinTopK probes MembershipIndex for (tenant_id, account_id)
 // and executes LateMatSemiJoinTopK in one zero-alloc call.
-func LookupAndLateMatSemiJoinTopK(
-	entities *EntityColumns,
+func (entities *EntityColumns) LookupAndLateMatSemiJoinTopK(
 	memberships *MembershipIndex,
 	accountID uint64,
 	q SemiJoinTopKQuery,
@@ -580,7 +578,7 @@ func LookupAndLateMatSemiJoinTopK(
 	if len(rows) == 0 {
 		return nil
 	}
-	return LateMatSemiJoinTopK(entities, rows, q, sc)
+	return entities.LateMatSemiJoinTopK(rows, q, sc)
 }
 
 // EntityColumnsBytes reports the compact hot-column footprint (excluding Payload).

@@ -47,8 +47,7 @@ func naiveOptInt64(valid []uint64, vals []int64, row uint32) *int64 {
 	return &v
 }
 
-func naiveFullRowJoinFilterSort(
-	entities *EntityColumns,
+func (entities *EntityColumns) naiveFullRowJoinFilterSort(
 	candidateRows []uint32,
 	q SemiJoinTopKQuery,
 ) []MaterializedEntity {
@@ -405,8 +404,8 @@ func TestLateMatSemiJoinTopKParityAndEdgeCases(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		want := naiveFullRowJoinFilterSort(entities, tc.rows, tc.q)
-		got := LateMatSemiJoinTopK(entities, tc.rows, tc.q, &sc)
+		want := entities.naiveFullRowJoinFilterSort(tc.rows, tc.q)
+		got := entities.LateMatSemiJoinTopK(tc.rows, tc.q, &sc)
 		assertMaterializedEntitiesEqual(t, tc.name, got, want)
 	}
 
@@ -435,8 +434,8 @@ func TestLateMatSemiJoinTopKParityAndEdgeCases(t *testing.T) {
 		if q.Deduplicate && subLen > 10 {
 			rows = append(slices.Clone(rows), rows[:10]...)
 		}
-		want := naiveFullRowJoinFilterSort(entities, rows, q)
-		got := LateMatSemiJoinTopK(entities, rows, q, &sc)
+		want := entities.naiveFullRowJoinFilterSort(rows, q)
+		got := entities.LateMatSemiJoinTopK(rows, q, &sc)
 		assertMaterializedEntitiesEqual(t, fmt.Sprintf("rand_%d", i), got, want)
 	}
 }
@@ -456,9 +455,9 @@ func TestLateMatSemiJoinTopKZeroAllocs(t *testing.T) {
 		Limit:              30,
 	}
 	// Warm scratch.
-	_ = LookupAndLateMatSemiJoinTopK(entities, idx, 42, qNoDup, &sc)
+	_ = entities.LookupAndLateMatSemiJoinTopK(idx, 42, qNoDup, &sc)
 	allocs := alloctest.PerRun(200, func() {
-		res := LookupAndLateMatSemiJoinTopK(entities, idx, 42, qNoDup, &sc)
+		res := entities.LookupAndLateMatSemiJoinTopK(idx, 42, qNoDup, &sc)
 		if len(res) != 30 {
 			t.Fatalf("unexpected len %d", len(res))
 		}
@@ -471,9 +470,9 @@ func TestLateMatSemiJoinTopKZeroAllocs(t *testing.T) {
 	qDedup.Deduplicate = true
 	qDedup.RequiredAttrPairs = []AttrPair{{Key: 1, Val: 1}}
 	qDedup.Offset = 5
-	_ = LookupAndLateMatSemiJoinTopK(entities, idx, 42, qDedup, &sc)
+	_ = entities.LookupAndLateMatSemiJoinTopK(idx, 42, qDedup, &sc)
 	allocsDedup := alloctest.PerRun(200, func() {
-		_ = LookupAndLateMatSemiJoinTopK(entities, idx, 42, qDedup, &sc)
+		_ = entities.LookupAndLateMatSemiJoinTopK(idx, 42, qDedup, &sc)
 	})
 	if allocsDedup != 0 {
 		t.Fatalf("expected 0 allocs/run warm (dedup+pairs+offset), got %.2f", allocsDedup)
@@ -500,11 +499,11 @@ func BenchmarkLateMatSemiJoinTopK(b *testing.B) {
 
 	b.Run("latemat_50k_of_500k_limit30", func(b *testing.B) {
 		var sc SemiJoinTopKScratch
-		_ = LookupAndLateMatSemiJoinTopK(entities, idx, 42, q, &sc)
+		_ = entities.LookupAndLateMatSemiJoinTopK(idx, 42, q, &sc)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			res := LookupAndLateMatSemiJoinTopK(entities, idx, 42, q, &sc)
+			res := entities.LookupAndLateMatSemiJoinTopK(idx, 42, q, &sc)
 			if len(res) != 30 {
 				b.Fatalf("len=%d", len(res))
 			}
@@ -516,11 +515,11 @@ func BenchmarkLateMatSemiJoinTopK(b *testing.B) {
 		qd.Deduplicate = true
 		qd.RequiredAttrPairs = []AttrPair{{Key: 1, Val: 1}}
 		var sc SemiJoinTopKScratch
-		_ = LookupAndLateMatSemiJoinTopK(entities, idx, 42, qd, &sc)
+		_ = entities.LookupAndLateMatSemiJoinTopK(idx, 42, qd, &sc)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			res := LookupAndLateMatSemiJoinTopK(entities, idx, 42, qd, &sc)
+			res := entities.LookupAndLateMatSemiJoinTopK(idx, 42, qd, &sc)
 			if len(res) != 30 {
 				b.Fatalf("len=%d", len(res))
 			}
@@ -531,7 +530,7 @@ func BenchmarkLateMatSemiJoinTopK(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			res := naiveFullRowJoinFilterSort(entities, cand, q)
+			res := entities.naiveFullRowJoinFilterSort(cand, q)
 			if len(res) != 30 {
 				b.Fatalf("len=%d", len(res))
 			}
@@ -541,11 +540,11 @@ func BenchmarkLateMatSemiJoinTopK(b *testing.B) {
 	b.Run("latemat_selective_100_of_500k_limit30", func(b *testing.B) {
 		var sc SemiJoinTopKScratch
 		sub := cand[:100]
-		_ = LateMatSemiJoinTopK(entities, sub, q, &sc)
+		_ = entities.LateMatSemiJoinTopK(sub, q, &sc)
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			_ = LateMatSemiJoinTopK(entities, sub, q, &sc)
+			_ = entities.LateMatSemiJoinTopK(sub, q, &sc)
 		}
 	})
 }

@@ -31,7 +31,7 @@ func (p *plan) runFileInto(
 	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
 	e.Workspace.tinTopKPlan = nil
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
 	n, err := normalizeFileOptions(e.Options)
@@ -129,7 +129,7 @@ func (p *plan) runFileInto(
 		stats.CandidateChunks = directIndex.chunks
 		e.Stats = stats
 		if directErr == nil {
-			directErr = e.Workspace.checkCanceled()
+			directErr = e.Workspace.cancel.err()
 		}
 		return directErr
 	}
@@ -138,14 +138,14 @@ func (p *plan) runFileInto(
 		stats.CoveringColumns = coveringColumns
 		e.Stats = stats
 		if directErr == nil {
-			directErr = e.Workspace.checkCanceled()
+			directErr = e.Workspace.cancel.err()
 		}
 		return directErr
 	}
 	if packedStats, handled, directErr := p.tryRunFastColumnFilterPacked(snapshot, e, stats); handled {
 		e.Stats = packedStats
 		if directErr == nil {
-			directErr = e.Workspace.checkCanceled()
+			directErr = e.Workspace.cancel.err()
 		}
 		return directErr
 	}
@@ -163,7 +163,7 @@ func (p *plan) runFileOverlayInto(e *Exec, snapshot *durable.Snapshot, overlay F
 	e.Result.fileData.reset()
 	e.Stats = ExecStats{}
 	e.Workspace.tinTopKPlan = nil
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
 	n, err := normalizeFileOptions(e.Options)
@@ -231,7 +231,7 @@ func (p *plan) runFileSnapshotBatched(
 		// credit ring still bounds speculative work when filters reject rows.
 		n.batchRows = min(n.batchRows, p.limit)
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return result, stats, err
 	}
 	work := &e.Workspace.heapWorkBudget
@@ -252,7 +252,7 @@ func (p *plan) runFileSnapshotBatched(
 	if err != nil {
 		return result, stats, err
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return result, stats, err
 	}
 	if plannerBytes != 0 {
@@ -592,7 +592,7 @@ func (p *plan) runFileSnapshotBatched(
 	stats.PeakBatchBytes = max(scan.peakBytes, m.peakBytes)
 	firstErr = fileExecutionError(firstErr, scan.err)
 	if firstErr == nil {
-		firstErr = cancellationError(e.Options.Cancel)
+		firstErr = e.Options.Cancel.err()
 	}
 	if firstErr != nil {
 		clear(rows)
@@ -644,7 +644,7 @@ func (p *plan) runFileSnapshotBatched(
 		if p.hasLimit && p.limit == 0 {
 			resultRows = 0
 		}
-		if err := prepareResult(&result, p, resultRows); err != nil {
+		if err := result.prepare(p, resultRows); err != nil {
 			return result, stats, err
 		}
 		if resultRows != 0 {

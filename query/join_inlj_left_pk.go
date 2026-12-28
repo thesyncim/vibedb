@@ -131,7 +131,7 @@ func reverseCmpOp(op sqlast.CmpOp) (sqlast.CmpOp, bool) {
 	}
 }
 
-func compileFastLocalExprs(j *statementRelationJoin, exprs []*sqlast.Expr, args []any, dst *[8]inljFastLocalPred) (int, bool) {
+func (j *statementRelationJoin) compileFastLocalExprs(exprs []*sqlast.Expr, args []any, dst *[8]inljFastLocalPred) (int, bool) {
 	if len(exprs) > len(dst) {
 		return 0, false
 	}
@@ -268,7 +268,7 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 		return Source{}, false, nil
 	}
 	st.indexesBuf = bProber.AppendJoinIndexes(st.indexesBuf[:0])
-	matchB, matchedB := matchStageJoinIndex(stage0, st.indexesBuf, st.operandFilters[bOpIdx].eqs)
+	matchB, matchedB := stage0.matchJoinIndex(st.indexesBuf, st.operandFilters[bOpIdx].eqs)
 	if !matchedB || !matchB.index.Primary || !matchB.fullMatch {
 		return Source{}, false, nil
 	}
@@ -277,7 +277,7 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	if !sp1.planned || !matchC.index.Primary || !matchC.fullMatch {
 		st.indexesBuf = cProber.AppendJoinIndexes(st.indexesBuf[:0])
 		var matchedC bool
-		matchC, matchedC = matchStageJoinIndex(stage1, st.indexesBuf, nil)
+		matchC, matchedC = stage1.matchJoinIndex(st.indexesBuf, nil)
 		if !matchedC || !matchC.index.Primary || !matchC.fullMatch {
 			return Source{}, false, nil
 		}
@@ -425,11 +425,11 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	plan.limit = limitVal
 
 	var ok bool
-	plan.aFastPredCount, ok = compileFastLocalExprs(j, st.operandFilters[aOpIdx].exprs, args, &plan.aFastPreds)
+	plan.aFastPredCount, ok = j.compileFastLocalExprs(st.operandFilters[aOpIdx].exprs, args, &plan.aFastPreds)
 	if !ok {
 		return Source{}, false, nil
 	}
-	plan.bFastPredCount, ok = compileFastLocalExprs(j, st.operandFilters[bOpIdx].exprs, args, &plan.bFastPreds)
+	plan.bFastPredCount, ok = j.compileFastLocalExprs(st.operandFilters[bOpIdx].exprs, args, &plan.bFastPreds)
 	if !ok {
 		return Source{}, false, nil
 	}
@@ -583,9 +583,9 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	fs.aProjKeysBuf = aProjKeys
 	fs.bProjKeysBuf = bProjKeys
 
-	aOut, okAO := collectLeftPKOperandKeys(owner, j, aOpIdx, fs.aOutKeysBuf[:0])
-	bOut, okBO := collectLeftPKOperandKeys(owner, j, bOpIdx, fs.bOutKeysBuf[:0])
-	cOut, okCO := collectLeftPKOperandKeys(owner, j, cOpIdx, fs.cOutKeysBuf[:0])
+	aOut, okAO := owner.collectLeftPKOperandKeys(j, aOpIdx, fs.aOutKeysBuf[:0])
+	bOut, okBO := owner.collectLeftPKOperandKeys(j, bOpIdx, fs.bOutKeysBuf[:0])
+	cOut, okCO := owner.collectLeftPKOperandKeys(j, cOpIdx, fs.cOutKeysBuf[:0])
 	fs.aOutKeysBuf = aOut
 	fs.bOutKeysBuf = bOut
 	fs.cOutKeysBuf = cOut
@@ -805,7 +805,7 @@ func (j *statementRelationJoin) tryRunFused3WayLeftPK(
 	j.lastProbes[1] = 0
 	j.final = out
 	j.publishStats(out)
-	return fromRelationSpool(out), true, nil
+	return out.source(), true, nil
 }
 
 type leftPKKeyCollector struct {
@@ -874,8 +874,7 @@ func (c *leftPKKeyCollector) walkExpr(e *sqlast.Expr) bool {
 
 // collectLeftPKOperandKeys mirrors collectOperandProjectedKeys(..., stageIdx=-1)
 // while reusing dst to avoid per-execution slice allocations.
-func collectLeftPKOperandKeys(
-	owner *Statement,
+func (owner *Statement) collectLeftPKOperandKeys(
 	j *statementRelationJoin,
 	opIdx int,
 	dst []string,

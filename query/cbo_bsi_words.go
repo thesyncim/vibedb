@@ -7,7 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
-func allLiveBSIWords(tbl *BSITableIndex, preds []CBOPredicate, colCount int, colIdx []int) bool {
+func (tbl *BSITableIndex) allLiveBSIWords(preds []CBOPredicate, colCount int, colIdx []int) bool {
 	if colCount == 0 {
 		return false
 	}
@@ -266,8 +266,7 @@ func bsiChunkFilterWordsEq(dst, sWords []uint64, bsi *storeio.BSIView, key uint1
 	return true
 }
 
-func evalLiveBSIWordPopCount(
-	tbl *BSITableIndex,
+func (tbl *BSITableIndex) evalLiveBSIWordPopCount(
 	preds []CBOPredicate,
 	bmCount int,
 	bms *[sotaMaxBMSlots]*storeio.RoaringView,

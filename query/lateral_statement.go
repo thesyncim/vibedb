@@ -118,7 +118,7 @@ func (l *statementLateral) gatesPass(
 	cancel *CancelFlag,
 ) (bool, error) {
 	for i := range l.gates {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return false, err
 		}
 		value, err := l.evalGate(join, &l.gates[i], cancel)
@@ -129,7 +129,7 @@ func (l *statementLateral) gatesPass(
 			return false, nil
 		}
 	}
-	return true, cancellationError(cancel)
+	return true, cancel.err()
 }
 
 func (l *statementLateral) evalGate(
@@ -141,7 +141,7 @@ func (l *statementLateral) evalGate(
 	case sqlast.ExprAnd:
 		out := triTrue
 		for i := range gate.kids {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			value, err := l.evalGate(join, &gate.kids[i], cancel)
@@ -159,7 +159,7 @@ func (l *statementLateral) evalGate(
 	case sqlast.ExprOr:
 		out := triFalse
 		for i := range gate.kids {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			value, err := l.evalGate(join, &gate.kids[i], cancel)
@@ -233,7 +233,7 @@ func (l *statementLateral) evalGate(
 		}
 		value = triFalse
 		for i := range gate.list {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			literal, known, err := join.joinOperand(gate.list[i], l.args)
@@ -309,7 +309,7 @@ func (l *statementLateral) evalGate(
 	if gate.negated {
 		value = notTri(value)
 	}
-	return value, cancellationError(cancel)
+	return value, cancel.err()
 }
 
 func (l *statementLateral) bindArguments(rootArgs []any, base int) error {
@@ -384,7 +384,7 @@ func (l *statementLateral) bindingScalar(
 	}
 	root := left.scalarAt(path.column, row)
 	if path.root {
-		return root, cancellationError(cancel)
+		return root, cancel.err()
 	}
 	raw := root.raw
 	if len(raw) == 0 {
@@ -396,12 +396,12 @@ func (l *statementLateral) bindingScalar(
 	}
 	if resolved.Kind() != document.String {
 		slot.lookup = slot.lookup[:0]
-		return classifyRawInto(resolved, &slot.lookup), cancellationError(cancel)
+		return classifyRawInto(resolved, &slot.lookup), cancel.err()
 	}
 	if content, clean := resolved.StringBytes(); clean {
 		return scalar{
 			kind: kindString, sval: byteview.String(content), raw: resolved.Bytes(),
-		}, cancellationError(cancel)
+		}, cancel.err()
 	}
 	bytes, err := lateralDecodedJSONStringBytes(resolved.Bytes(), cancel)
 	if err != nil {
@@ -438,7 +438,7 @@ func lateralDecodedJSONStringBytes(raw []byte, cancel *CancelFlag) (int, error) 
 	}
 	bytes := 0
 	for i := 1; i < len(raw)-1; {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return 0, err
 		}
 		if raw[i] != '\\' {
@@ -481,7 +481,7 @@ func lateralDecodedJSONStringBytes(raw []byte, cancel *CancelFlag) (int, error) 
 			return 0, fmt.Errorf("query: invalid captured JSON string escape")
 		}
 	}
-	return bytes, cancellationError(cancel)
+	return bytes, cancel.err()
 }
 
 func lateralAppendDecodedJSONString(
@@ -490,7 +490,7 @@ func lateralAppendDecodedJSONString(
 	cancel *CancelFlag,
 ) ([]byte, error) {
 	for i := 1; i < len(raw)-1; {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return nil, err
 		}
 		if raw[i] != '\\' {
@@ -537,7 +537,7 @@ func lateralAppendDecodedJSONString(
 			return nil, fmt.Errorf("query: invalid captured JSON string escape")
 		}
 	}
-	return dst, cancellationError(cancel)
+	return dst, cancel.err()
 }
 
 func lateralHexRune(raw []byte, start int) (uint16, bool) {
@@ -641,7 +641,7 @@ func (l *statementLateral) materializeRights(
 	l.workspace = workspace
 	l.resize(left.rows)
 	for row := 0; row < left.rows; row++ {
-		if err := cancellationCheckpoint(parent.Options.Cancel, row); err != nil {
+		if err := parent.Options.Cancel.checkpoint(row); err != nil {
 			return err
 		}
 		err := l.bind(left, row, parent, frame, parent.Options.Cancel)
@@ -677,14 +677,14 @@ func (l *statementLateral) materializeRights(
 		}
 		l.evaluations++
 		if op.stmt.outputs != l.localOutputs {
-			clearExecBorrowedViews(&op.exec)
+			op.exec.clearBorrowedViews()
 			op.stmt.releaseRelations(frame)
 			l.releaseBinding(frame)
 			return &ApplyRightArityError{Columns: l.localOutputs, Got: op.stmt.outputs}
 		}
 		resultBytes := op.exec.Result.resultBytesUsed
 		if err := frame.intermediate.reserve("LATERAL child result", resultBytes); err != nil {
-			clearExecBorrowedViews(&op.exec)
+			op.exec.clearBorrowedViews()
 			op.stmt.releaseRelations(frame)
 			l.releaseBinding(frame)
 			return err
@@ -693,7 +693,7 @@ func (l *statementLateral) materializeRights(
 			join, cursor, &l.rights[row], frame, parent.Options.Cancel,
 		)
 		frame.intermediate.release(resultBytes)
-		clearExecBorrowedViews(&op.exec)
+		op.exec.clearBorrowedViews()
 		op.stmt.releaseRelations(frame)
 		l.releaseBinding(frame)
 		if materializeErr != nil {
@@ -726,7 +726,7 @@ func (l *statementLateral) materializeRight(
 	if err := frame.intermediate.reserve("LATERAL right relation", charge); err != nil {
 		return 0, err
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		frame.intermediate.release(charge)
 		return 0, err
 	}
@@ -748,7 +748,7 @@ func (l *statementLateral) measureRight(
 	cancel *CancelFlag,
 ) (rows int, payload int64, err error) {
 	for {
-		next, nextErr := cursor.nextWithCancel(cancel)
+		next, nextErr := cursor.NextWithCancel(cancel)
 		if nextErr != nil {
 			return 0, 0, nextErr
 		}
@@ -767,7 +767,7 @@ func (l *statementLateral) measureRight(
 		}
 		rows++
 		for column := range l.outputs {
-			if err := cancellationCheckpoint(cancel, column); err != nil {
+			if err := cancel.checkpoint(column); err != nil {
 				return 0, 0, err
 			}
 			cell, err := l.outputCell(&cursor, column, cancel)
@@ -792,7 +792,7 @@ func (l *statementLateral) fillRight(
 ) error {
 	row := 0
 	for {
-		next, err := cursor.nextWithCancel(cancel)
+		next, err := cursor.NextWithCancel(cancel)
 		if err != nil {
 			return err
 		}
@@ -813,7 +813,7 @@ func (l *statementLateral) fillRight(
 			return fmt.Errorf("query: LATERAL right relation grew during publication")
 		}
 		for column := range l.outputs {
-			if err := cancellationCheckpoint(cancel, column); err != nil {
+			if err := cancel.checkpoint(column); err != nil {
 				return err
 			}
 			cell, err := l.outputCell(&cursor, column, cancel)
@@ -925,7 +925,7 @@ func (l *statementLateral) runStage(
 	if err := frame.intermediate.reserve("LATERAL APPLY relation", charge); err != nil {
 		return 0, 0, err
 	}
-	if err := cancellationError(parent.Options.Cancel); err != nil {
+	if err := parent.Options.Cancel.err(); err != nil {
 		frame.intermediate.release(charge)
 		return 0, 0, err
 	}
@@ -959,7 +959,7 @@ func (l *statementLateral) walkStage(
 ) (int, error) {
 	pairs := 0
 	for lrow := 0; lrow < left.rows; lrow++ {
-		if err := cancellationCheckpoint(cancel, lrow); err != nil {
+		if err := cancel.checkpoint(lrow); err != nil {
 			return pairs, err
 		}
 		right := &l.rights[lrow]
@@ -1003,7 +1003,7 @@ func (l *statementLateral) walkStage(
 					return pairs, err
 				}
 			} else if payload != nil {
-				if err := lateralPairPayload(join, stage, left, right, lrow, rrow, payload); err != nil {
+				if err := join.lateralPairPayload(stage, left, right, lrow, rrow, payload); err != nil {
 					return pairs, err
 				}
 			}
@@ -1026,18 +1026,17 @@ func (l *statementLateral) walkStage(
 					return pairs, err
 				}
 			} else if payload != nil {
-				if err := lateralPairPayload(join, stage, left, right, lrow, -1, payload); err != nil {
+				if err := join.lateralPairPayload(stage, left, right, lrow, -1, payload); err != nil {
 					return pairs, err
 				}
 			}
 			pairs = next
 		}
 	}
-	return pairs, cancellationError(cancel)
+	return pairs, cancel.err()
 }
 
-func lateralPairPayload(
-	join *statementRelationJoin,
+func (join *statementRelationJoin) lateralPairPayload(
 	stage *relationJoinStage,
 	left, right *relationSpool,
 	lrow, rrow int,

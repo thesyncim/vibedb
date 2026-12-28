@@ -120,7 +120,7 @@ func (j *statementRelationJoin) runStage(
 	if err := frame.intermediate.reserve("generalized join relation", charge); err != nil {
 		return 0, 0, buildRows, buildRight, hashed, err
 	}
-	if err := cancellationError(options.Cancel); err != nil {
+	if err := options.Cancel.err(); err != nil {
 		frame.intermediate.release(charge)
 		return 0, 0, buildRows, buildRight, hashed, err
 	}
@@ -139,7 +139,7 @@ func (j *statementRelationJoin) runStage(
 		return charge, pairs, buildRows, buildRight, hashed, nil
 	}
 	for row := 0; row < pairs; row++ {
-		if err := cancellationCheckpoint(options.Cancel, row); err != nil {
+		if err := options.Cancel.checkpoint(row); err != nil {
 			out.reset()
 			frame.intermediate.release(charge)
 			return 0, 0, buildRows, buildRight, hashed, err
@@ -256,7 +256,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 									j.epoch = 1
 								}
 							}
-							return base, cancellationError(cancel)
+							return base, cancel.err()
 						}
 					}
 				}
@@ -273,12 +273,12 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 			}
 			for row := 0; row < buildRows; row++ {
 				if cancel != nil {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
+					if err := cancel.checkpoint(row); err != nil {
 						return 0, err
 					}
 				}
 				if !useRoot && buildPath.singleKeyOK {
-					k, isNull, fastOK, fb, err := relationJoinPathInt64Fast(buildSpool, row, buildPath, &j.rightText)
+					k, isNull, fastOK, fb, err := buildSpool.joinPathInt64Fast(row, buildPath, &j.rightText)
 					if err != nil {
 						return 0, err
 					}
@@ -317,7 +317,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				} else {
 					j.rightText = j.rightText[:0]
 					var err error
-					val, err = relationJoinPathScalar(buildSpool, row, buildPath, &j.rightText)
+					val, err = buildSpool.joinPathScalar(row, buildPath, &j.rightText)
 					if err != nil {
 						return 0, err
 					}
@@ -420,7 +420,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 					j.hashes[prev] = h * 0x9ddfea08eb382d69
 				}
 				for row := bailAt; row < buildRows; row++ {
-					if err := cancellationCheckpoint(cancel, row); err != nil {
+					if err := cancel.checkpoint(row); err != nil {
 						return 0, err
 					}
 					hash, known, err := j.hashStageRow(
@@ -453,7 +453,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 			j.ensureBuckets(bucketCount)
 			j.hashes = resize(j.hashes, buildRows)
 			for row := 0; row < buildRows; row++ {
-				if err := cancellationCheckpoint(cancel, row); err != nil {
+				if err := cancel.checkpoint(row); err != nil {
 					return 0, err
 				}
 				hash, known, err := j.hashStageRow(
@@ -501,7 +501,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 			j.epoch = 1
 		}
 	}
-	return base, cancellationError(cancel)
+	return base, cancel.err()
 }
 
 // validateStageComparisonDomains resolves every authored path-to-path ON
@@ -523,7 +523,7 @@ func (j *statementRelationJoin) validateStageComparisonDomains(
 ) error {
 	skipKeyCovered := len(stage.keys) != 0
 	for at := range stage.comparisons {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return err
 		}
 		comparison := &stage.comparisons[at]
@@ -549,7 +549,7 @@ func (j *statementRelationJoin) validateStageComparisonDomains(
 			return err
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (j *statementRelationJoin) validateSingleStageComparison(
@@ -602,12 +602,12 @@ func (j *statementRelationJoin) validateLateralStageComparisonDomains(
 	cancel *CancelFlag,
 ) error {
 	for at := range stage.comparisons {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return err
 		}
 		comparison := &stage.comparisons[at]
 		for lrow := 0; lrow < left.rows; lrow++ {
-			if err := cancellationCheckpoint(cancel, lrow); err != nil {
+			if err := cancel.checkpoint(lrow); err != nil {
 				return err
 			}
 			if lrow >= len(rights) {
@@ -639,7 +639,7 @@ func (j *statementRelationJoin) validateLateralStageComparisonDomains(
 			}
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (j *statementRelationJoin) stagePathKinds(
@@ -672,7 +672,7 @@ func (j *statementRelationJoin) stagePathKinds(
 		col := spool.columns[prepared.column].cells
 		owner := spool.colOwner(prepared.column)
 		for row := lo; row < hi; row++ {
-			if err := cancellationCheckpoint(cancel, row-lo); err != nil {
+			if err := cancel.checkpoint(row - lo); err != nil {
 				return kinds, count, err
 			}
 			c := col[row]
@@ -690,16 +690,14 @@ func (j *statementRelationJoin) stagePathKinds(
 				count++
 			}
 		}
-		return kinds, count, cancellationError(cancel)
+		return kinds, count, cancel.err()
 	}
 	for row := lo; row < hi; row++ {
-		if err := cancellationCheckpoint(cancel, row-lo); err != nil {
+		if err := cancel.checkpoint(row - lo); err != nil {
 			return kinds, count, err
 		}
 		j.leftText = j.leftText[:0]
-		value, err := relationJoinPathScalar(
-			spool, row, prepared, &j.leftText,
-		)
+		value, err := spool.joinPathScalar(row, prepared, &j.leftText)
 		if err != nil {
 			return kinds, count, err
 		}
@@ -713,7 +711,7 @@ func (j *statementRelationJoin) stagePathKinds(
 			count++
 		}
 	}
-	return kinds, count, cancellationError(cancel)
+	return kinds, count, cancel.err()
 }
 
 func (j *statementRelationJoin) hashStageRow(
@@ -733,7 +731,7 @@ func (j *statementRelationJoin) hashStageRow(
 			spool = left
 		}
 		j.rightText = j.rightText[:0]
-		value, err := relationJoinPathScalar(spool, row, path, &j.rightText)
+		value, err := spool.joinPathScalar(row, path, &j.rightText)
 		if err != nil {
 			return 0, false, err
 		}

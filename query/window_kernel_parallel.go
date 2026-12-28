@@ -6,6 +6,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -170,7 +172,7 @@ func (b *windowLocalBuf) put(s *relationSpool, column, row int, cell Cell, cance
 				dOff := uint32(len(b.payload))
 				b.payload = growByteSlice(b.payload, len(text))
 				decoded := b.payload[dOff : dOff+uint32(len(text))]
-				if err := copyStringCancelable(decoded, text, cancel); err != nil {
+				if err := copyBytesCancelable(decoded, byteview.Bytes(text), cancel); err != nil {
 					return err
 				}
 				patch.flags |= windowLocalPatchHasExt
@@ -228,7 +230,7 @@ func (b *windowLocalBuf) put(s *relationSpool, column, row int, cell Cell, cance
 			dOff := uint32(len(b.payload))
 			b.payload = growByteSlice(b.payload, len(text))
 			decoded := b.payload[dOff : dOff+uint32(len(text))]
-			if err := copyStringCancelable(decoded, text, cancel); err != nil {
+			if err := copyBytesCancelable(decoded, byteview.Bytes(text), cancel); err != nil {
 				return err
 			}
 			patch.flags |= windowLocalPatchHasExt
@@ -367,10 +369,10 @@ func (e *windowExecutor) executeParallel(
 	resultWasEmpty := cap(e.result.columns) == 0 && e.result.dataCapacity() == 0
 	e.result.reset()
 	e.resetTransient()
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return 0, err
 	}
-	shape, err := measureWindowExecution(input, plan, cancel)
+	shape, err := input.measureWindowExecution(plan, cancel)
 	if err != nil {
 		return 0, err
 	}
@@ -438,7 +440,7 @@ func (e *windowExecutor) executeParallel(
 	if charge == math.MaxInt64 || charge != baseReserved+writer.reservedPayload {
 		return 0, errWindowSize
 	}
-	if err = cancellationError(cancel); err != nil {
+	if err = cancel.err(); err != nil {
 		return 0, err
 	}
 	e.result.rows = shape.rows
@@ -462,7 +464,7 @@ func (e *windowExecutor) sortRowsParallel(
 		return e.sortRows(input, plan, cancel)
 	}
 	for row := range e.order {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
 		e.order[row] = row
@@ -480,7 +482,7 @@ func (e *windowExecutor) sortRowsParallel(
 		}
 	}
 	if ordered {
-		return cancellationError(cancel)
+		return cancel.err()
 	}
 	if workers > rows/256 {
 		workers = max(1, rows/256)
@@ -510,7 +512,7 @@ func (e *windowExecutor) sortRowsParallel(
 	// e.order and e.sortScratch.
 	sortChunk := func(idx int) {
 		sp := spans[idx]
-		errs[idx] = mergeSortWindowRange(input, plan, e.order[sp.lo:sp.hi], e.sortScratch[sp.lo:sp.hi], cancel)
+		errs[idx] = input.mergeSortWindowRange(plan, e.order[sp.lo:sp.hi], e.sortScratch[sp.lo:sp.hi], cancel)
 	}
 	if workers > chunks {
 		workers = chunks
@@ -555,7 +557,7 @@ func (e *windowExecutor) sortRowsParallel(
 		mergeOne := func(p int) {
 			left := cur[p*2]
 			right := cur[p*2+1]
-			pairErrs[p] = mergeWindowRanges(input, plan, src, dst, left.lo, left.hi, right.hi, cancel)
+			pairErrs[p] = input.mergeWindowRanges(plan, src, dst, left.lo, left.hi, right.hi, cancel)
 		}
 		if mergeWorkers > 1 {
 			wg.Add(mergeWorkers - 1)
@@ -601,25 +603,24 @@ func (e *windowExecutor) sortRowsParallel(
 	if len(src) != 0 && unsafe.SliceData(src) != unsafe.SliceData(e.order) {
 		copy(e.order, src)
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
-func mergeSortWindowRange(
-	input *relationSpool,
+func (input *relationSpool) mergeSortWindowRange(
 	plan *windowPlan,
 	order, scratch []int,
 	cancel *CancelFlag,
 ) error {
 	rows := len(order)
 	if rows < 2 {
-		return cancellationError(cancel)
+		return cancel.err()
 	}
 	src, dst := order, scratch
 	for width := 1; width < rows; {
 		for left := 0; left < rows; {
 			middle := left + min(width, rows-left)
 			right := middle + min(width, rows-middle)
-			if err := mergeWindowRanges(input, plan, src, dst, left, middle, right, cancel); err != nil {
+			if err := input.mergeWindowRanges(plan, src, dst, left, middle, right, cancel); err != nil {
 				return err
 			}
 			if right == rows {
@@ -637,11 +638,10 @@ func mergeSortWindowRange(
 	if unsafe.SliceData(src) != unsafe.SliceData(order) {
 		copy(order, src)
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
-func mergeWindowRanges(
-	input *relationSpool,
+func (input *relationSpool) mergeWindowRanges(
 	plan *windowPlan,
 	src, dst []int,
 	left, middle, right int,
@@ -649,7 +649,7 @@ func mergeWindowRanges(
 ) error {
 	i, j := left, middle
 	for out := left; out < right; out++ {
-		if err := cancellationCheckpoint(cancel, out); err != nil {
+		if err := cancel.checkpoint(out); err != nil {
 			return err
 		}
 		takeLeft := j == right
@@ -845,7 +845,7 @@ func (e *windowExecutor) walkParallel(
 			dst.columns[p.column].cells[p.row] = sc
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 // preparePartitionScratch allocates only the per-partition working buffers on a
@@ -912,7 +912,7 @@ func (e *windowExecutor) preparePartitionScratch(shape windowExecutionShape, can
 			fillSwissCtrlEmpty(e.distinctCtrl)
 		} else {
 			for i := 0; i < ctrlLen; i += 4096 {
-				if err := cancellationCheckpoint(cancel, i); err != nil {
+				if err := cancel.checkpoint(i); err != nil {
 					return err
 				}
 				fillSwissCtrlEmpty(e.distinctCtrl[i:min(i+4096, ctrlLen)])

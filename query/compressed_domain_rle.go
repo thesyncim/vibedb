@@ -11,10 +11,10 @@ type CDERLEInt64 struct {
 	TotalRows uint64
 }
 
-// EncodeCDERLEInt64Into encodes vals (and optional nulls bitset or byte slice
+// Encode encodes vals (and optional nulls bitset or byte slice
 // where nulls[i]!=0 marks NULL) into dst, reusing backing slices for 0 allocs
 // warm.
-func EncodeCDERLEInt64Into(dst *CDERLEInt64, vals []int64, nulls []uint8) error {
+func (dst *CDERLEInt64) Encode(vals []int64, nulls []uint8) error {
 	if len(nulls) != 0 && len(nulls) != len(vals) {
 		return ErrCDEInvalidInput
 	}
@@ -333,7 +333,7 @@ func (s *CDERLEGroupScratch) getOrCreate(key int64, isNull bool) *CDERLEGroupEnt
 
 // GroupByRLE performs GROUP BY key aggregating SUM/COUNT/MIN/MAX directly over
 // two aligned RLE columns via lockstep run intersection — O(runs(keys)+runs(vals)).
-func GroupByRLERLE(keys, vals *CDERLEInt64, scratch *CDERLEGroupScratch) ([]CDERLEGroupEntry, error) {
+func (keys *CDERLEInt64) GroupBy(vals *CDERLEInt64, scratch *CDERLEGroupScratch) ([]CDERLEGroupEntry, error) {
 	if keys == nil || vals == nil || scratch == nil {
 		return nil, ErrCDEInvalidInput
 	}

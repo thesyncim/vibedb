@@ -10,6 +10,36 @@ import (
 	"github.com/thesyncim/vibedb/internal/columnbatch"
 )
 
+func TestColumnarResidualSelectionZeroAlloc(t *testing.T) {
+	b := columnbatch.Batch{Rows: 4, Cols: make([]columnbatch.Column, 1)}
+	b.Cols[0].ViewInt64([]int64{10, 20, 30, 40}, nil, false)
+	p := plan{columns: []planColumn{{agg: aggCount, value: -1}, {agg: aggSum, num: 0}}}
+	sc := fileColumnarScratch{valToBatch: []int{0}, numToBatch: []int{0}}
+	pred := &compiledPredicate{kind: predCmp, op: Gt, lit: scalar{kind: kindNumber, isInt: true, ival: 20}}
+	aggs := p.resetColumnarAggs(nil)
+	check := func(where *compiledPredicate, sel []uint16, count, sum int64) {
+		aggs = p.resetColumnarAggs(aggs)
+		if err := p.accumulateColumnarSingleRowBatch(&sc, &b, aggs, where, &sc.pred, sel); err != nil {
+			t.Fatal(err)
+		}
+		if aggs[0].count != count || aggs[1].count != count || aggs[1].sumI64 != sum {
+			t.Fatalf("got count %d and sum %d over %d rows, want %d and %d", aggs[0].count, aggs[1].sumI64, aggs[1].count, count, sum)
+		}
+	}
+	partial, rejected := []uint16{0, 2}, []uint16{0, 1}
+	run := func() {
+		check(nil, nil, 4, 100)
+		check(nil, partial, 2, 40)
+		check(pred, nil, 2, 70)
+		check(pred, partial, 1, 30)
+		check(pred, rejected, 0, 0)
+	}
+	run()
+	if allocs := alloctest.PerRun(100, run); allocs != 0 {
+		t.Fatalf("warmed residual filter allocated %.2f/run", allocs)
+	}
+}
+
 func scalarFilterBoolColRef(col *columnbatch.Column, want bool, selIn []uint16) []uint16 {
 	var out []uint16
 	if selIn == nil {

@@ -54,7 +54,7 @@ func (p *plan) filtersTopLevelFields() bool {
 func (p *plan) selectsRow(e *Exec, raw []byte) (selected, complete bool, err error) {
 	w := &e.Workspace
 	w.cancel = e.Options.Cancel
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return false, true, err
 	}
 	memory, err := normalizeHeapMemoryBytes(e.Options)

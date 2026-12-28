@@ -185,21 +185,21 @@ func (p *plan) compileBSIWhere(b *FileBSIBundle, sc *fileBSIScratch) (ok bool) {
 	if p.where == nil {
 		return true
 	}
-	if !collectBSIPreds(p, p.where, b, sc) {
+	if !p.collectBSIPreds(p.where, b, sc) {
 		return false
 	}
 	// Verify every intPred has Lo <= Hi? Empty range (Lo > Hi) is valid (matches 0 rows).
 	return true
 }
 
-func collectBSIPreds(p *plan, node *compiledPredicate, b *FileBSIBundle, sc *fileBSIScratch) bool {
+func (p *plan) collectBSIPreds(node *compiledPredicate, b *FileBSIBundle, sc *fileBSIScratch) bool {
 	if node == nil {
 		return true
 	}
 	switch node.kind {
 	case predAnd:
 		for _, k := range node.kids {
-			if !collectBSIPreds(p, k, b, sc) {
+			if !p.collectBSIPreds(k, b, sc) {
 				return false
 			}
 		}
@@ -291,7 +291,7 @@ func collectBSIPreds(p *plan, node *compiledPredicate, b *FileBSIBundle, sc *fil
 			default:
 				return false
 			}
-			mergeBSIIntPred(sc, iv, lo, hi)
+			sc.mergeIntPred(iv, lo, hi)
 			return true
 		}
 		return false
@@ -354,7 +354,7 @@ func collectBSIPreds(p *plan, node *compiledPredicate, b *FileBSIBundle, sc *fil
 	}
 }
 
-func mergeBSIIntPred(sc *fileBSIScratch, v *storeio.BSIView, lo, hi int64) {
+func (sc *fileBSIScratch) mergeIntPred(v *storeio.BSIView, lo, hi int64) {
 	for i := range sc.intPreds {
 		if sc.intPreds[i].View == v {
 			if lo > sc.intPreds[i].Lo {
@@ -515,9 +515,9 @@ func accumulateBSICostStats(v *storeio.BSIView, efSlices, totalSlices *int, anyN
 	}
 }
 
-// shouldUseFileBSI is a zero-alloc O(1) cost gate deciding whether BSI1/VBD1
+// shouldUse is a zero-alloc O(1) cost gate deciding whether BSI1/VBD1
 // beats the standard LateMat / columnar scan path for the compiled query.
-func shouldUseFileBSI(sc *fileBSIScratch, stats ExecStats, shape bsiQueryShape, targetInt *storeio.BSIView, groupDict *storeio.DictBSIView) (bool, bsiCostReason) {
+func (sc *fileBSIScratch) shouldUse(stats ExecStats, shape bsiQueryShape, targetInt *storeio.BSIView, groupDict *storeio.DictBSIView) (bool, bsiCostReason) {
 	if stats.RowsTotal >= bsiLargeTableRows {
 		return true, bsiCostAllowLarge
 	}
@@ -589,7 +589,7 @@ func (p *plan) tryRunFileBSI(e *Exec, snapshot *durable.Snapshot, stats ExecStat
 func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, stats ExecStats) (bool, error) {
 	if p.hasLimit && p.limit == 0 {
 		e.Stats = stats
-		return true, prepareResult(&e.Result, p, 0)
+		return true, e.Result.prepare(p, 0)
 	}
 	var sumView *storeio.BSIView
 	var costTarget *storeio.BSIView
@@ -631,7 +631,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 			return false, nil
 		}
 	}
-	if ok, _ := shouldUseFileBSI(sc, stats, bsiShapeScalarAgg, costTarget, nil); !ok {
+	if ok, _ := sc.shouldUse(stats, bsiShapeScalarAgg, costTarget, nil); !ok {
 		return false, nil
 	}
 
@@ -688,7 +688,7 @@ func (p *plan) runFileBSIScalarAgg(e *Exec, b *FileBSIBundle, sc *fileBSIScratch
 		}
 	}
 
-	if err := prepareResult(&e.Result, p, 1); err != nil {
+	if err := e.Result.prepare(p, 1); err != nil {
 		return true, err
 	}
 	for c, col := range p.columns {
@@ -803,7 +803,7 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 			return false, nil
 		}
 	}
-	if ok, _ := shouldUseFileBSI(sc, stats, bsiShapeGroupBy, aggView, dv); !ok {
+	if ok, _ := sc.shouldUse(stats, bsiShapeGroupBy, aggView, dv); !ok {
 		return false, nil
 	}
 
@@ -813,7 +813,7 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 	}
 	if hasMask && maskV == nil {
 		e.Stats = stats
-		return true, prepareResult(&e.Result, p, 0)
+		return true, e.Result.prepare(p, 0)
 	}
 
 	overflow := false
@@ -922,7 +922,7 @@ func (p *plan) runFileBSIGroupBy(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, 
 		rows = rows[:p.limit]
 	}
 
-	if err := prepareResult(&e.Result, p, len(rows)); err != nil {
+	if err := e.Result.prepare(p, len(rows)); err != nil {
 		return true, err
 	}
 	for r, gr := range rows {
@@ -994,9 +994,9 @@ func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, sta
 	}
 	if p.limit == 0 {
 		e.Stats = stats
-		return true, prepareResult(&e.Result, p, 0)
+		return true, e.Result.prepare(p, 0)
 	}
-	if ok, _ := shouldUseFileBSI(sc, stats, bsiShapeTopK, iv, nil); !ok {
+	if ok, _ := sc.shouldUse(stats, bsiShapeTopK, iv, nil); !ok {
 		return false, nil
 	}
 	maskV, hasMask, err := sc.buildMaskView(b)
@@ -1005,10 +1005,10 @@ func (p *plan) runFileBSITopK(e *Exec, b *FileBSIBundle, sc *fileBSIScratch, sta
 	}
 	if hasMask && maskV == nil {
 		e.Stats = stats
-		return true, prepareResult(&e.Result, p, 0)
+		return true, e.Result.prepare(p, 0)
 	}
 	sc.topKOut = iv.TopKInto(sc.topKOut[:0], maskV, p.limit, desc, nullsFirst, &sc.topk)
-	if err := prepareResult(&e.Result, p, len(sc.topKOut)); err != nil {
+	if err := e.Result.prepare(p, len(sc.topKOut)); err != nil {
 		return true, err
 	}
 	for r, ent := range sc.topKOut {

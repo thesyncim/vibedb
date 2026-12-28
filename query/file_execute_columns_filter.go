@@ -31,7 +31,7 @@ func (p *plan) runDirectFileIndexedCount(
 	e *Exec,
 	memoryBytes int64,
 ) (directFileIndexStats, bool, error) {
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return directFileIndexStats{}, true, err
 	}
 	if p.where == nil || p.grouped || !p.singleRow || p.requiresSQLDomainScan() {
@@ -43,7 +43,7 @@ func (p *plan) runDirectFileIndexedCount(
 		}
 	}
 	if p.hasLimit && p.limit == 0 {
-		return directFileIndexStats{}, true, prepareResult(&e.Result, p, 0)
+		return directFileIndexStats{}, true, e.Result.prepare(p, 0)
 	}
 	masks, rechecks, certificates, postingPages, exact, err :=
 		p.fileExactCandidateMasksBoundedWithStats(
@@ -56,7 +56,7 @@ func (p *plan) runDirectFileIndexedCount(
 			postingPages: postingPages, bounded: true,
 		}, true, err
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return directFileIndexStats{
 			rechecks: rechecks, certificates: certificates,
 			postingPages: postingPages, bounded: true,
@@ -68,7 +68,7 @@ func (p *plan) runDirectFileIndexedCount(
 	var rows uint64
 	chunks := 0
 	for i, mask := range masks {
-		if err := cancellationCheckpoint(e.Options.Cancel, i); err != nil {
+		if err := e.Options.Cancel.checkpoint(i); err != nil {
 			return directFileIndexStats{
 				rows: rows, rechecks: rechecks, certificates: certificates,
 				lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
@@ -94,7 +94,7 @@ func (p *plan) runDirectFileIndexedCount(
 	for i := range e.file.accs {
 		e.file.accs[i].count = int(rows)
 	}
-	if err := prepareResult(&e.Result, p, 1); err != nil {
+	if err := e.Result.prepare(p, 1); err != nil {
 		return directFileIndexStats{
 			rows: rows, rechecks: rechecks, certificates: certificates,
 			lookups: e.Workspace.storeIndexProbes, postingPages: postingPages,
@@ -120,14 +120,14 @@ func (p *plan) runDirectFileAggregate(
 	snapshot *durable.Snapshot,
 	e *Exec,
 ) (coveringColumns int, handled bool, err error) {
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return 0, true, err
 	}
 	if p.where != nil || p.grouped || !p.singleRow {
 		return 0, false, nil
 	}
 	if p.hasLimit && p.limit == 0 {
-		return 0, true, prepareResult(&e.Result, p, 0)
+		return 0, true, e.Result.prepare(p, 0)
 	}
 	for _, column := range p.columns {
 		if column.agg != aggCount || column.value >= 0 {
@@ -142,7 +142,7 @@ func (p *plan) runDirectFileAggregate(
 	for resultColumn := range p.columns {
 		e.file.accs[resultColumn].count = int(snapshot.Len())
 	}
-	if err := prepareResult(&e.Result, p, 1); err != nil {
+	if err := e.Result.prepare(p, 1); err != nil {
 		return 0, true, err
 	}
 	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
@@ -193,7 +193,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 	if snapshot.TypedTupleSchema() != nil {
 		return stats, false, nil
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return stats, true, err
 	}
 	if e.Options.Cancel != nil || p.grouped || !p.singleRow {
@@ -201,7 +201,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 	}
 	if path, ok := p.scalarIntegerExtremaPath(); ok {
 		if p.hasLimit && p.limit == 0 {
-			return stats, true, prepareResult(&e.Result, p, 0)
+			return stats, true, e.Result.prepare(p, 0)
 		}
 		if snapshot.Len() > uint64(^uint(0)>>1) {
 			return stats, true, store.ErrTooLarge
@@ -242,7 +242,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 			e.file.accs[i].smallCoeff = v
 			e.file.accs[i].numN = 1
 		}
-		if err := prepareResult(&e.Result, p, 1); err != nil {
+		if err := e.Result.prepare(p, 1); err != nil {
 			return stats, true, err
 		}
 		if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
@@ -259,7 +259,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 			return stats, false, nil
 		}
 		if p.hasLimit && p.limit == 0 {
-			return stats, true, prepareResult(&e.Result, p, 0)
+			return stats, true, e.Result.prepare(p, 0)
 		}
 		if snapshot.Len() > uint64(^uint(0)>>1) {
 			return stats, true, store.ErrTooLarge
@@ -297,7 +297,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 			return stats, false, nil
 		}
 		if p.hasLimit && p.limit == 0 {
-			return stats, true, prepareResult(&e.Result, p, 0)
+			return stats, true, e.Result.prepare(p, 0)
 		}
 		if snapshot.Len() > uint64(^uint(0)>>1) {
 			return stats, true, store.ErrTooLarge
@@ -326,7 +326,7 @@ func (p *plan) tryRunFastColumnFilterPacked(
 	if path, lit, ok := p.scalarCountEqualityPath(); ok &&
 		(lit.kind == kindString || lit.kind == kindBool || lit.kind == kindNumber) {
 		if p.hasLimit && p.limit == 0 {
-			return stats, true, prepareResult(&e.Result, p, 0)
+			return stats, true, e.Result.prepare(p, 0)
 		}
 		if snapshot.Len() > uint64(^uint(0)>>1) {
 			return stats, true, store.ErrTooLarge
@@ -362,7 +362,7 @@ func (p *plan) finishPackedCount(e *Exec, stats ExecStats, res tableaccess.Packe
 	for i := range e.file.accs {
 		e.file.accs[i].count = res.Matched
 	}
-	if err := prepareResult(&e.Result, p, 1); err != nil {
+	if err := e.Result.prepare(p, 1); err != nil {
 		return stats, true, err
 	}
 	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {
@@ -736,7 +736,7 @@ func (p *plan) tryRunFastColumnFilter(
 	if f.declined {
 		return Result{}, ExecStats{}, false, nil
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	e.file.accs = resize(e.file.accs, len(p.columns))
@@ -763,7 +763,7 @@ func (p *plan) tryRunFastColumnFilter(
 			e.file.accs[i].count = int(f.matched)
 		}
 	}
-	if err := prepareResult(&e.Result, p, 1); err != nil {
+	if err := e.Result.prepare(p, 1); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	if err := p.fillAggregateCells(&e.Result, 0, e.file.accs, nil, &e.Workspace); err != nil {

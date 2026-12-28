@@ -497,7 +497,7 @@ type segSlice struct {
 }
 
 // flattenSegments materializes s's descending upper-bound envelope into dst.
-func flattenSegments(s *SafeBoundColStats, dst []segSlice) []segSlice {
+func (s *SafeBoundColStats) flattenSegments(dst []segSlice) []segSlice {
 	dst = dst[:0]
 	c := newSegCursor(s)
 	var rank uint64
@@ -534,7 +534,7 @@ func starDriverBound(cols []SafeBoundColStats, driver int) uint64 {
 		if cols[i].NDV < minNDV {
 			minNDV = cols[i].NDV
 		}
-		sl := flattenSegments(&cols[i], segs[i][:0])
+		sl := cols[i].flattenSegments(segs[i][:0])
 		segLen[i] = len(sl)
 	}
 	var rank uint64
@@ -706,7 +706,7 @@ type SafeBoundQuery struct {
 // For cyclic triangles whose relations all carry SetSemantics=true, the exact
 // AGM bound sqrt(|R|*|S|*|T|) is also considered alongside bag-sound degree
 // sequence bounds.
-func EstimateMultiWayJoinBound(q *SafeBoundQuery) uint64 {
+func (q *SafeBoundQuery) EstimateMultiWayJoinBound() uint64 {
 	if q == nil || q.RelCount == 0 {
 		return 0
 	}
@@ -982,7 +982,7 @@ func findEdgeAttrExcluding2(edges []SafeBoundEdge, rA, rB int, excl1, excl2 uint
 }
 
 // subQueryBound computes the SafeBound upper bound for the subset bitmask.
-func subQueryBound(q *SafeBoundQuery, mask uint8) uint64 {
+func (q *SafeBoundQuery) subQueryBound(mask uint8) uint64 {
 	var sub SafeBoundQuery
 	var remap [SafeBoundMaxRels]int8
 	for i := range SafeBoundMaxRels {
@@ -1020,14 +1020,14 @@ func subQueryBound(q *SafeBoundQuery, mask uint8) uint64 {
 			sub.EdgeCount++
 		}
 	}
-	return EstimateMultiWayJoinBound(&sub)
+	return sub.EstimateMultiWayJoinBound()
 }
 
-// ChooseJoinOrderSafeBound computes the optimal left-deep join order over
+// ChooseJoinOrder computes the optimal left-deep join order over
 // q (1..6 relations) minimizing cumulative SafeBound worst-case intermediate
 // cardinalities via exact subset DP on the stack (0 B/op, 0 allocs/op).
 // Returns the chosen order slice (reusing orderOut[:n]) and total DP cost.
-func ChooseJoinOrderSafeBound(q *SafeBoundQuery, orderOut []uint8) ([]uint8, uint64) {
+func (q *SafeBoundQuery) ChooseJoinOrder(orderOut []uint8) ([]uint8, uint64) {
 	if q == nil || q.RelCount == 0 {
 		return orderOut[:0], 0
 	}
@@ -1109,7 +1109,7 @@ func ChooseJoinOrderSafeBound(q *SafeBoundQuery, orderOut []uint8) ([]uint8, uin
 				}
 			}
 			nextMask := mask | bit
-			card := subQueryBound(q, uint8(nextMask))
+			card := q.subQueryBound(uint8(nextMask))
 			cost := safeBoundAddUint64Sat(dpCost[mask], card)
 			if cost < dpCost[nextMask] || (cost == dpCost[nextMask] && card < dpCard[nextMask]) {
 				dpCost[nextMask] = cost

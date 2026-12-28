@@ -1,6 +1,10 @@
 package query
 
-import "math"
+import (
+	"math"
+
+	"github.com/thesyncim/vibejson/x/byteview"
+)
 
 const windowPayloadReserveQuantum int64 = 64 << 10
 
@@ -153,7 +157,7 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 			}
 			if len(text) != 0 {
 				dSlab, dOff, decoded := w.allocSpan(len(text))
-				if err := copyStringCancelable(decoded, text, w.cancel); err != nil {
+				if err := copyBytesCancelable(decoded, byteview.Bytes(text), w.cancel); err != nil {
 					return err
 				}
 				sc.ival = s.addExtString(dSlab, dOff, uint32(len(decoded)))
@@ -196,7 +200,7 @@ func (w *windowOutputWriter) put(column, row int, cell Cell) error {
 		}
 		if len(text) != 0 {
 			dSlab, dOff, decoded := w.allocSpan(len(text))
-			if err := copyStringCancelable(decoded, text, w.cancel); err != nil {
+			if err := copyBytesCancelable(decoded, byteview.Bytes(text), w.cancel); err != nil {
 				return err
 			}
 			sc.ival = s.addExtString(dSlab, dOff, uint32(len(decoded)))

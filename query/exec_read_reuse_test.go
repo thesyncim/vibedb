@@ -28,7 +28,7 @@ func TestExecReadReuseScrubsCapacityAndBoundsRetention(t *testing.T) {
 	s.work.cancel = &CancelFlag{}
 	e := Exec{file: fileWorkspace{small: s}}
 	s.e = &e
-	want := smallReadReuseBytes(s)
+	want := s.readReuseBytes()
 	e.ResetReadForReuse(want)
 	if e.file.small != s || e.ReadReuseCapacityBytes() != want {
 		t.Fatal("bounded reset dropped or miscounted scratch")
@@ -83,7 +83,7 @@ func TestExecReadReuseRawFallbackAndChangingBindings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		actual := cursorKey(statement, got)
+		actual := statement.cursorKey(got)
 		fresh, err := PrepareStatement(sql)
 		if err != nil {
 			t.Fatal(err)
@@ -93,7 +93,7 @@ func TestExecReadReuseRawFallbackAndChangingBindings(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if expected := cursorKey(fresh, want); actual != expected {
+		if expected := fresh.cursorKey(want); actual != expected {
 			t.Fatalf("%s: got %q, want %q", doc, actual, expected)
 		}
 		reference.Release()

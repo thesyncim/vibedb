@@ -91,7 +91,7 @@ func (e *Exec) portalRows(headers []string, cells []Cell, spill *PortalSpool, fi
 		r.Columns[i].Cells = r.Columns[i].Cells[:0]
 	}
 	for i := 0; i < n; i++ {
-		if err := cancellationCheckpoint(e.Options.Cancel, i); err != nil {
+		if err := e.Options.Cancel.checkpoint(i); err != nil {
 			return Cursor{}, err
 		}
 		row := first + i*step

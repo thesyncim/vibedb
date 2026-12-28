@@ -55,7 +55,7 @@ func (t *colInterner) id(s colString) int64 {
 	for at := h & mask; ; at = (at + 1) & mask {
 		i := t.table[at]
 		if i == 0 {
-			t.dict = append(t.dict, colCopyString(&t.arena, s))
+			t.dict = append(t.dict, t.arena.copyColString(s))
 			t.hashes = append(t.hashes, h)
 			t.table[at] = int32(len(t.dict))
 			return int64(len(t.dict) - 1)
@@ -180,7 +180,7 @@ func (t *colInterner) intern(v *colVec, n int, ids, ints *[]int64) {
 	v.ints, v.dict, v.interned, v.lines = out, t.dict, true, nil
 }
 
-func colCopyString(arena *byteSlabArena, s colString) colString {
+func (arena *byteSlabArena) copyColString(s colString) colString {
 	if s.raw == nil {
 		return colString{text: arena.appendBytes(s.text)}
 	}
@@ -744,15 +744,15 @@ func (s *colScan) visitBlocks(rows int, blocks []storeio.ColumnBlock) error {
 
 func (s *colScan) visitRow(raw []byte) error {
 	var err error
-	if s.single, err = colBlocksOf(&s.run.tape, raw, s.pointers, s.single); err != nil {
+	if s.single, err = s.run.tape.colBlocksOf(raw, s.pointers, s.single); err != nil {
 		return err
 	}
 	return s.visitBlocks(1, s.single)
 }
 
 // colBlocksOf returns one document's values at pointers as blocks of one row.
-func colBlocksOf(
-	tape *evalScratch, raw []byte, pointers []vibejson.CompiledPointer, blocks []storeio.ColumnBlock,
+func (tape *evalScratch) colBlocksOf(
+	raw []byte, pointers []vibejson.CompiledPointer, blocks []storeio.ColumnBlock,
 ) ([]storeio.ColumnBlock, error) {
 	document, err := tape.containsTapeFrom(raw, 16)
 	if err != nil {

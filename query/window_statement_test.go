@@ -222,7 +222,7 @@ func TestSQLWindowRangeOffsetBindRecoveryAndExactness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := cursorKey(statement, cursor); !strings.Contains(got, `4:"a"|3:30|`) ||
+	if got := statement.cursorKey(cursor); !strings.Contains(got, `4:"a"|3:30|`) ||
 		!strings.Contains(got, `4:"c"|3:5|`) {
 		t.Fatalf("exact RANGE result:\n%s", got)
 	}
@@ -350,7 +350,7 @@ func TestSQLWindowAdvancedFunctionsPreparedReuse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return cursorKey(statement, cursor)
+		return statement.cursorKey(cursor)
 	}
 	first := run()
 	if second := run(); second != first {

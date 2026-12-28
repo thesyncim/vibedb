@@ -154,7 +154,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if !c.prepare(p) {
 		return false, nil
 	}
-	clearExecBorrowedViews(e)
+	e.clearBorrowedViews()
 	e.Result.RowCount = 0
 	e.Stats = ExecStats{Workers: 1, RowsTotal: src.file.Len(), PrimaryRangeBounded: span != nil}
 	c.sink, c.exec, c.plan, c.rows, c.rowLimit, c.byteLimit = sink, e, p, 0, resultRows, resultBytes
@@ -176,7 +176,7 @@ func (s *Statement) StreamColumns(e *Exec, src Source, args []any, sink ColumnSi
 	if span != nil {
 		lower, upper, exclusive = span.lower, span.upper, span.lowerExclusive
 	}
-	if err := cancellationError(e.Options.Cancel); err != nil {
+	if err := e.Options.Cancel.err(); err != nil {
 		return true, err
 	}
 	needLeafFilter := scalarWhere || (p.where != nil && (span == nil || span.predicatePath == "" || span.predicatePath != span.orderedPath))
@@ -326,7 +326,7 @@ func (c *columnStream) prepare(p *plan) bool {
 }
 
 func (c *columnStream) admit(rows int) error {
-	if err := cancellationError(c.exec.Options.Cancel); err != nil {
+	if err := c.exec.Options.Cancel.err(); err != nil {
 		return err
 	}
 	if rows > math.MaxInt-c.rows || c.rowLimit >= 0 && c.rows+rows > c.rowLimit {

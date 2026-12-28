@@ -125,7 +125,7 @@ func openRowHeap(p *plan, runs []spillRun) (*rowHeap, error) {
 			continue
 		}
 		if err != nil {
-			closeRowHeap(h)
+			h.close()
 			return nil, err
 		}
 		heap.Push(h, c)
@@ -133,21 +133,21 @@ func openRowHeap(p *plan, runs []spillRun) (*rowHeap, error) {
 	return h, nil
 }
 
-func closeRowHeap(h *rowHeap) {
+func (h *rowHeap) close() {
 	for _, c := range h.items {
 		_ = c.file.Close()
 	}
 }
 
 func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
 	h, err := openRowHeap(p, runs)
 	if err != nil {
 		return spillRun{}, err
 	}
-	defer closeRowHeap(h)
+	defer h.close()
 	f, err := s.create("vibejson-query-rowmerge-*")
 	if err != nil {
 		return spillRun{}, err
@@ -159,7 +159,7 @@ func (s *spillManager) mergeRowRuns(p *plan, runs []spillRun) (spillRun, error) 
 	}
 	at := 0
 	for h.Len() != 0 {
-		if err := cancellationCheckpoint(s.cancel, at); err != nil {
+		if err := s.cancel.checkpoint(at); err != nil {
 			_ = f.Close()
 			return spillRun{}, err
 		}
@@ -199,23 +199,23 @@ func (s *spillManager) reduceRowRuns(p *plan, runs []spillRun) ([]spillRun, erro
 // Own each projected cell before advancing the input. The row count
 // comes from the source batches, never from untrusted spill bytes.
 func (s *spillManager) readMergedRows(p *plan, result *Result, runs []spillRun, count int) error {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return err
 	}
 	n := count
 	if p.hasLimit {
 		n = min(n, p.limit)
 	}
-	if err := prepareResult(result, p, n); err != nil {
+	if err := result.prepare(p, n); err != nil {
 		return err
 	}
 	h, err := openRowHeap(p, runs)
 	if err != nil {
 		return err
 	}
-	defer closeRowHeap(h)
+	defer h.close()
 	for i := 0; i < n; i++ {
-		if err := cancellationCheckpoint(s.cancel, i); err != nil {
+		if err := s.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		if h.Len() == 0 {
@@ -337,7 +337,7 @@ func openGroupHeap(
 			continue
 		}
 		if err != nil {
-			closeGroupHeap(h)
+			h.close()
 			return nil, err
 		}
 		heap.Push(h, c)
@@ -345,7 +345,7 @@ func openGroupHeap(
 	return h, nil
 }
 
-func closeGroupHeap(h *groupHeap) {
+func (h *groupHeap) close() {
 	for _, c := range h.items {
 		c.close()
 	}
@@ -354,7 +354,7 @@ func closeGroupHeap(h *groupHeap) {
 // mergeGroups lends each group to emit until the callback returns.
 // Synchronous writers and page builders consume or copy the group there.
 func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) error {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return err
 	}
 	h, err := openGroupHeap(
@@ -363,7 +363,7 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 	if err != nil {
 		return err
 	}
-	defer closeGroupHeap(h)
+	defer h.close()
 	var current fileGroup
 	var carry []byte
 	if len(runs) > 0 && runs[0].section != nil {
@@ -374,7 +374,7 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 	have := false
 	at := 0
 	for h.Len() != 0 {
-		if err := cancellationCheckpoint(s.cancel, at); err != nil {
+		if err := s.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		at++
@@ -399,7 +399,7 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 				return err
 			}
 			if s.budget != nil {
-				releasePageGroup(s.budget, g)
+				s.budget.releasePageGroup(g)
 			}
 			if g.first < current.first {
 				current.first = g.first
@@ -422,7 +422,7 @@ func (s *spillManager) mergeGroups(runs []spillRun, emit func(fileGroup) error) 
 }
 
 func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return spillRun{}, err
 	}
 	f, err := s.create("vibejson-query-groupmerge-*")
@@ -439,7 +439,7 @@ func (s *spillManager) mergeGroupRuns(runs []spillRun) (spillRun, error) {
 	err = s.mergeGroups(runs, func(g fileGroup) error {
 		buf = appendSpillGroup(buf[:4], g, &numScratch)
 		if s.budget != nil {
-			releasePageGroup(s.budget, g)
+			s.budget.releasePageGroup(g)
 		}
 		return writeSpillFrame(w, buf)
 	})
@@ -463,7 +463,7 @@ func (s *spillManager) reduceRuns(runs []spillRun, merge func([]spillRun) (spill
 	for len(runs) > maxSpillFanIn {
 		next := runs[:0]
 		for start := 0; start < len(runs); start += maxSpillFanIn {
-			if err := cancellationError(s.cancel); err != nil {
+			if err := s.cancel.err(); err != nil {
 				return nil, err
 			}
 			batch := runs[start:min(start+maxSpillFanIn, len(runs))]
@@ -529,7 +529,7 @@ func (s *spillManager) readMergedGroups(
 	runs []spillRun,
 	memoryBytes int64,
 ) ([]fileGroup, error) {
-	if err := cancellationError(s.cancel); err != nil {
+	if err := s.cancel.err(); err != nil {
 		return groups, err
 	}
 	h := resultGroupHeap{p: p, groups: groups}
@@ -565,7 +565,7 @@ func (s *spillManager) readMergedGroups(
 	var retained int64
 	var storage spillResultStorage
 	err := s.mergeGroups(runs, func(group fileGroup) error {
-		if cancelErr := cancellationCheckpoint(s.cancel, total); cancelErr != nil {
+		if cancelErr := s.cancel.checkpoint(total); cancelErr != nil {
 			return cancelErr
 		}
 		total++
@@ -576,7 +576,7 @@ func (s *spillManager) readMergedGroups(
 		}
 		if keep == 0 {
 			if s.budget != nil {
-				releasePageGroup(s.budget, group)
+				s.budget.releasePageGroup(group)
 			}
 			return nil
 		}
@@ -609,13 +609,13 @@ func (s *spillManager) readMergedGroups(
 			}
 			retained = next
 			if s.budget != nil {
-				releasePageGroup(s.budget, h.groups[0])
+				s.budget.releasePageGroup(h.groups[0])
 			}
 			h.groups[0] = storage.ownGroup(group, s.columns)
 			heap.Fix(&h, 0)
 		default:
 			if s.budget != nil {
-				releasePageGroup(s.budget, group)
+				s.budget.releasePageGroup(group)
 			}
 		}
 		return nil

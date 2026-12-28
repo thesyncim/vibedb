@@ -59,7 +59,7 @@ func BenchmarkAverageInt64Cell(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		var err error
-		if dst, _, err = numericAggregateCell(&d, &a, true, dst[:0], &a.lease, &budget); err != nil {
+		if dst, _, err = d.aggregateCell(&a, true, dst[:0], &a.lease, &budget); err != nil {
 			b.Fatal(err)
 		}
 	}

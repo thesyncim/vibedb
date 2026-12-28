@@ -125,7 +125,7 @@ type relationJoinScratch struct {
 	literalText []byte
 }
 
-func acquireJoinExecInto(dst *Exec) {
+func (dst *Exec) acquireJoinBuffers() {
 	if dst == nil || cap(dst.Result.Columns) != 0 || cap(dst.Workspace.ctx.values) != 0 ||
 		cap(dst.Workspace.raws) != 0 || cap(dst.Workspace.numRaws) != 0 {
 		return
@@ -142,7 +142,7 @@ func acquireJoinExecInto(dst *Exec) {
 	relationJoinExecBufWrapperPool.Put(b)
 }
 
-func joinExecWithinPoolCap(e *Exec) bool {
+func (e *Exec) joinBuffersWithinPoolCap() bool {
 	var total int64
 	for i := range e.Result.Columns {
 		total += int64(cap(e.Result.Columns[i].Cells)) * int64(unsafe.Sizeof(Cell{}))
@@ -166,13 +166,13 @@ func joinExecWithinPoolCap(e *Exec) bool {
 	return total <= relationJoinExecPoolMaxBytes
 }
 
-func releaseJoinExecFrom(src *Exec) {
+func (src *Exec) releaseJoinBuffers() {
 	if src == nil {
 		return
 	}
-	clearExecBorrowedViews(src)
+	src.clearBorrowedViews()
 	var b relationJoinExecBufs
-	if joinExecWithinPoolCap(src) {
+	if src.joinBuffersWithinPoolCap() {
 		cols := src.Result.Columns
 		for i := range cols {
 			cells := cols[i].Cells
@@ -470,9 +470,7 @@ func (s *Statement) prepareRelationJoin(argBase int, correlation *lateralPrepare
 			var child *Statement
 			var err error
 			if ref.Lateral != nil && !ref.Lateral.Decorrelated {
-				op.lateral, child, err = prepareStatementLateral(
-					s, j, ref, i, argBase, correlation,
-				)
+				op.lateral, child, err = s.prepareLateral(j, ref, i, argBase, correlation)
 			} else {
 				child, err = prepareTreeInContext(
 					s.text, ref.Query, 0, s.cteCatalog(),
@@ -513,7 +511,7 @@ func (s *Statement) prepareRelationJoin(argBase int, correlation *lateralPrepare
 		case sqlast.RelationFunction:
 			// Columns are named before the arguments are compiled so an
 			// argument may resolve earlier sources through this binding table.
-			fn, err := prepareTableFunction(s, j, ref)
+			fn, err := s.prepareTableFunction(j, ref)
 			if err != nil {
 				return err
 			}

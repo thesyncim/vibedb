@@ -167,7 +167,7 @@ var joinProbeScratchPool = sync.Pool{
 	New: func() any { return new(joinProbeScratch) },
 }
 
-func acquireJoinProbeScratch(arena *joinProbeArena) (*joinProbeScratch, bool) {
+func (arena *joinProbeArena) acquireScratch() (*joinProbeScratch, bool) {
 	if arena != nil && cap(arena.workers) > 0 {
 		if len(arena.workers) == 0 {
 			arena.workers = arena.workers[:1]
@@ -788,7 +788,7 @@ func (b *joinBuild) probePairsBatch(
 	workers, morselSize := opts.normalize(n)
 	useBloom := !opts.DisableBloom
 	if workers == 1 {
-		local, pooledScratch := acquireJoinProbeScratch(arena)
+		local, pooledScratch := arena.acquireScratch()
 		dst = b.probePairsMorsel(dst, keys, 0, n, kind, useBloom, local)
 		stats := local.stats
 		if pooledScratch {
@@ -891,7 +891,7 @@ func (b *joinBuild) probeRowsBatch(
 	workers, morselSize := opts.normalize(n)
 	useBloom := !opts.DisableBloom
 	if workers == 1 {
-		local, pooledScratch := acquireJoinProbeScratch(arena)
+		local, pooledScratch := arena.acquireScratch()
 		dst = b.probeRowsMorsel(dst, keys, 0, n, kind, useBloom, local)
 		stats := local.stats
 		if pooledScratch {
@@ -996,7 +996,7 @@ func (b *joinBuild) probeInt64PairsBatch(
 	workers, morselSize := opts.normalize(n)
 	useBloom := !opts.DisableBloom
 	if workers == 1 {
-		local, pooledScratch := acquireJoinProbeScratch(arena)
+		local, pooledScratch := arena.acquireScratch()
 		dst = b.probeInt64PairsMorsel(dst, keys, 0, n, kind, useBloom, local)
 		stats := local.stats
 		if pooledScratch {
@@ -1099,7 +1099,7 @@ func (b *joinBuild) probeInt64RowsBatch(
 	workers, morselSize := opts.normalize(n)
 	useBloom := !opts.DisableBloom
 	if workers == 1 {
-		local, pooledScratch := acquireJoinProbeScratch(arena)
+		local, pooledScratch := arena.acquireScratch()
 		dst = b.probeInt64RowsMorsel(dst, keys, 0, n, kind, useBloom, local)
 		stats := local.stats
 		if pooledScratch {

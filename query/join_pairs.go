@@ -27,7 +27,7 @@ func (s *relationSpool) columnInto(dst []scalar, c int, w *Workspace) ([]scalar,
 		owner := s.colOwner(c)
 		out := resize(dst, len(col.cells))
 		for row, cell := range col.cells {
-			if err := cancellationCheckpoint(w.cancel, row); err != nil {
+			if err := w.cancel.checkpoint(row); err != nil {
 				return nil, err
 			}
 			out[row] = owner.scalarOf(cell)
@@ -41,7 +41,7 @@ func (s *relationSpool) columnInto(dst []scalar, c int, w *Workspace) ([]scalar,
 	cells := resize(s.columns[c].cells, s.rows)
 	out := resize(dst, s.rows)
 	for row, at := range from.rows {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return nil, err
 		}
 		if at < 0 {

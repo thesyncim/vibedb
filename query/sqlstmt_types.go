@@ -440,7 +440,7 @@ func (s *Statement) applyDirectRelationSchema(outputs []OutputColumn) {
 				if output >= len(outputs) {
 					return
 				}
-				applyDirectRelationColumnSchema(&outputs[output], binding.schema, ordinal)
+				outputs[output].applyDirectRelationSchema(binding.schema, ordinal)
 				output++
 			}
 			continue
@@ -450,17 +450,14 @@ func (s *Statement) applyDirectRelationSchema(outputs []OutputColumn) {
 				path.Source, path.Segments[0].Key,
 			)
 			if err == nil {
-				applyDirectRelationColumnSchema(
-					&outputs[output], binding.schema, ordinal-binding.offset,
-				)
+				outputs[output].applyDirectRelationSchema(binding.schema, ordinal-binding.offset)
 			}
 		}
 		output++
 	}
 }
 
-func applyDirectRelationColumnSchema(
-	output *OutputColumn,
+func (output *OutputColumn) applyDirectRelationSchema(
 	schema []OutputColumn,
 	ordinal int,
 ) {

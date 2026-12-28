@@ -196,7 +196,7 @@ func (s *inljFused3WayLeftPKState) OnIndexProjectedBatch(sc *storeio.MaskProject
 
 	for ri := 0; ri < nRows; ri++ {
 		if s.cancel != nil {
-			if err := cancellationCheckpoint(s.cancel, ri); err != nil {
+			if err := s.cancel.checkpoint(ri); err != nil {
 				return err
 			}
 		}
@@ -311,7 +311,7 @@ func (s *inljFused3WayLeftPKState) joinBatch() error {
 	s.order = s.order[:0]
 	for i := range s.rows {
 		if s.cancel != nil {
-			if err := cancellationCheckpoint(s.cancel, i); err != nil {
+			if err := s.cancel.checkpoint(i); err != nil {
 				return err
 			}
 		}

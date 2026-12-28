@@ -141,7 +141,7 @@ func TestOOCInRAMZeroSpillAndParityWithSkew(t *testing.T) {
 		probe[i] = OOCRowKV{Key: int64(i % 500), Val: int64(i * 10)}
 	}
 	var gotMatches, gotSum uint64
-	jst, err := OOCHashJoin(store,
+	jst, err := store.HashJoin(
 		func(y func(OOCRowKV) bool) error {
 			for _, r := range build {
 				if !y(r) {
@@ -194,7 +194,7 @@ func TestOOCInRAMZeroSpillAndParityWithSkew(t *testing.T) {
 	const skewB = 5000
 	const skewP = 20
 	var sHits, sSum uint64
-	sst, err := OOCHashJoin(tinyStore,
+	sst, err := tinyStore.HashJoin(
 		func(y func(OOCRowKV) bool) error {
 			for i := range skewB {
 				if !y(OOCRowKV{Key: 42, Val: int64(i)}) {
@@ -237,7 +237,7 @@ func TestOOCHardMemoryCap2MRowsParity(t *testing.T) {
 	const cap4MiB = 4 << 20
 	const cap8MiB = 8 << 20
 
-	// 1. OOCGroupBy: 2,000,000 rows across 400,000 distinct keys (exceeds 4 MiB HT by >5x).
+	// 1. OOCSpillStore.GroupBy: 2,000,000 rows across 400,000 distinct keys (exceeds 4 MiB HT by >5x).
 	t.Run("groupby_2M_4MiB", func(t *testing.T) {
 		dir := t.TempDir()
 		budget := NewOOCMemoryBudget(cap4MiB)
@@ -249,7 +249,7 @@ func TestOOCHardMemoryCap2MRowsParity(t *testing.T) {
 
 		const distinctKeys = 400_000
 		var gotGroups, gotCountSum, gotValSum uint64
-		st, err := OOCGroupBy(store, func(yield func(OOCRowKV) bool) error {
+		st, err := store.GroupBy(func(yield func(OOCRowKV) bool) error {
 			for i := range totalRows {
 				k := int64(i % distinctKeys)
 				v := int64((i * 7) & 0xFF)
@@ -288,7 +288,7 @@ func TestOOCHardMemoryCap2MRowsParity(t *testing.T) {
 			float64(st.SpillBytesDisk)/(1<<20), store.Stats().CompressionRatio(), st.MaxDepth)
 	})
 
-	// 2. OOCHashJoin: 1M build x 1M probe = 2M input rows inside 4 MiB hard cap.
+	// 2. OOCSpillStore.HashJoin: 1M build x 1M probe = 2M input rows inside 4 MiB hard cap.
 	t.Run("hashjoin_2M_4MiB", func(t *testing.T) {
 		dir := t.TempDir()
 		budget := NewOOCMemoryBudget(cap4MiB)
@@ -300,7 +300,7 @@ func TestOOCHardMemoryCap2MRowsParity(t *testing.T) {
 
 		const half = 1_000_000
 		var gotMatches, gotSum uint64
-		st, err := OOCHashJoin(store,
+		st, err := store.HashJoin(
 			func(yield func(OOCRowKV) bool) error {
 				for i := range half {
 					if !yield(OOCRowKV{Key: int64(i), Val: int64(i & 0xFF)}) {
@@ -350,7 +350,7 @@ func TestOOCHardMemoryCap2MRowsParity(t *testing.T) {
 			float64(st.SpillBytesDisk)/(1<<20), store.Stats().CompressionRatio(), st.MaxDepth)
 	})
 
-	// 3. OOCExternalSortInt64: 2,000,000 rows sorted strictly inside 8 MiB budget.
+	// 3. OOCSpillStore.ExternalSortInt64: 2,000,000 rows sorted strictly inside 8 MiB budget.
 	t.Run("sort_int64_2M_8MiB", func(t *testing.T) {
 		dir := t.TempDir()
 		budget := NewOOCMemoryBudget(cap8MiB)
@@ -364,7 +364,7 @@ func TestOOCHardMemoryCap2MRowsParity(t *testing.T) {
 		var prev int64
 		hasPrev := false
 		var xorSum uint64
-		st, err := OOCExternalSortInt64(store, func(yield func(OOCRowKV) bool) error {
+		st, err := store.ExternalSortInt64(func(yield func(OOCRowKV) bool) error {
 			// Deterministic pseudo-random permutation via LCG mod 2M (coprime).
 			x := uint64(1234567)
 			for i := range totalRows {
@@ -428,7 +428,7 @@ func TestOOCExternalSortGermanStringsParity(t *testing.T) {
 	slices.SortFunc(want, compareOOCGermanRow)
 
 	var got []OOCGermanRow
-	st, err := OOCExternalSortGermanStrings(store, func(yield func(OOCGermanRow) bool) error {
+	st, err := store.ExternalSortGermanStrings(func(yield func(OOCGermanRow) bool) error {
 		for _, r := range input {
 			if !yield(r) {
 				return nil
@@ -469,7 +469,7 @@ func BenchmarkOOC_SpillJoinGroupBySort(b *testing.B) {
 				b.Fatal(err)
 			}
 			var hits uint64
-			st, err := OOCHashJoin(store,
+			st, err := store.HashJoin(
 				func(y func(OOCRowKV) bool) error {
 					for r := range half {
 						if !y(OOCRowKV{Key: int64(r), Val: int64(r & 0xFF)}) {
@@ -511,7 +511,7 @@ func BenchmarkOOC_SpillJoinGroupBySort(b *testing.B) {
 				b.Fatal(err)
 			}
 			var groups uint64
-			st, err := OOCGroupBy(store,
+			st, err := store.GroupBy(
 				func(y func(OOCRowKV) bool) error {
 					for r := range n {
 						if !y(OOCRowKV{Key: int64(r % 200_000), Val: int64(r & 0xFF)}) {
@@ -545,7 +545,7 @@ func BenchmarkOOC_SpillJoinGroupBySort(b *testing.B) {
 				b.Fatal(err)
 			}
 			var out uint64
-			st, err := OOCExternalSortInt64(store,
+			st, err := store.ExternalSortInt64(
 				func(y func(OOCRowKV) bool) error {
 					x := uint64(42)
 					for r := range n {

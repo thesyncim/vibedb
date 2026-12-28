@@ -31,7 +31,7 @@ type directPointProgram struct {
 	projHeaders [maxDirectPointColumns]string
 }
 
-func compileDirectPointProgram(s *Statement, dst *directPointProgram) bool {
+func (s *Statement) compileDirectPointProgram(dst *directPointProgram) bool {
 	if s == nil || s.tree == nil || s.nested != nil || s.distinctOn != nil || s.extAgg != nil || s.tablePlan != nil {
 		return false
 	}
@@ -193,7 +193,7 @@ func (s *Statement) FillDirectPointValues(
 		}
 	}
 
-	clearExecBorrowedViews(e)
+	e.clearBorrowedViews()
 	res := &e.Result
 	res.borrowed = resultBorrow{}
 	res.beginResultBudget(resultRows, resultBytes)
@@ -249,7 +249,7 @@ func (s *Statement) RunDirectPointRaw(e *Exec, raw []byte, args []any, src Sourc
 	if s == nil || !s.hasDirectPoint || e == nil || len(raw) == 0 {
 		return Cursor{}, false, nil
 	}
-	clearExecBorrowedViews(e)
+	e.clearBorrowedViews()
 	e.Result.borrow(src)
 	e.Stats = ExecStats{}
 	return s.tryRunDirectPointRaw(e, raw, args)

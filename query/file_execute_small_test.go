@@ -3,6 +3,7 @@ package query
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -12,6 +13,37 @@ import (
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 )
+
+func TestMaskAggregatePlansAndOverflow(t *testing.T) {
+	p := plan{
+		singleRow: true,
+		columns:   []planColumn{{agg: aggCount, value: -1}, {agg: aggCount, value: 0}, {agg: aggSum, num: 0}},
+		where:     &compiledPredicate{kind: predNot, kids: []*compiledPredicate{{kind: predIsNull, col: 0}}},
+	}
+	vals, nums := []int{2}, []int{3}
+	single, ok := p.compileMaskSingleRowAgg(vals, nums, nil)
+	if !ok || single.predCount != 1 || single.preds[0].kind != maskAggPredIsNotNull ||
+		single.preds[0].col != 2 || single.aggCol[0] != -1 || single.aggCol[1] != 2 || single.aggCol[2] != 3 {
+		t.Fatal("single-row mask lost a column or predicate")
+	}
+	in := &compiledPredicate{kind: predIn, col: 0, lits: []scalar{{kind: kindString, sval: "a"}}}
+	p.where = &compiledPredicate{kind: predAnd, kids: []*compiledPredicate{p.where, in}}
+	if _, ok := p.compileMaskSingleRowAgg(vals, nums, nil); ok {
+		t.Fatal("single-row mask accepted a grouped IN predicate")
+	}
+	p.singleRow, p.grouped, p.groupCols = false, true, []int{0}
+	p.columns = append(p.columns, planColumn{agg: aggNone, value: 0})
+	group, ok := p.compileMaskGroupAgg(vals, nums, nil)
+	if !ok || group.aggCol[3] != 0 || group.preds[0] != single.preds[0] ||
+		group.in.n != 1 || group.in.sets[0].col != 2 || group.in.sets[0].svals[0] != "a" {
+		t.Fatal("grouped mask lost a key or predicate")
+	}
+	var totals maskAggTotals
+	if !totals.addInt(2, 0) || !totals.addInt(2, math.MaxInt64) || totals.addInt(2, 1) ||
+		totals.counts[2] != 2 || totals.sums[2] != math.MaxInt64 {
+		t.Fatal("SUM overflow must decline without counting the overflowing input")
+	}
+}
 
 func TestFileSmallIndexedPages(t *testing.T) {
 	const count = 4096
@@ -417,13 +449,13 @@ func TestFindRangeBoundsNoAllocParityAndZeroAllocs(t *testing.T) {
 	}
 	var w Workspace
 	want, wantOK := p.where.findRangeBounds("/created_at", p.valuePaths, &w)
-	got, gotOK := findRangeBoundsNoAlloc(p.where, "/created_at", p.valuePaths, &w)
+	got, gotOK := p.where.findRangeBoundsNoAlloc("/created_at", p.valuePaths, &w)
 	if wantOK != gotOK || want.HasLower != got.HasLower || want.HasUpper != got.HasUpper ||
 		want.LowerInclusive != got.LowerInclusive || want.UpperInclusive != got.UpperInclusive {
 		t.Fatalf("bounds mismatch: want=(%+v,%v) got=(%+v,%v)", want, wantOK, got, gotOK)
 	}
 	if allocs := testing.AllocsPerRun(500, func() {
-		sp, ok := findRangeBoundsNoAlloc(p.where, "/created_at", p.valuePaths, &w)
+		sp, ok := p.where.findRangeBoundsNoAlloc("/created_at", p.valuePaths, &w)
 		if !ok || !sp.HasUpper {
 			t.Fatal("expected upper bound")
 		}

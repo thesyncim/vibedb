@@ -333,8 +333,8 @@ func (s *Statement) tryRunComplexFastPath(e *Exec, src Source, args []any) (Curs
 		})
 		return Cursor{}, false, nil
 	}
-	if e.Workspace.checkCanceled() != nil {
-		return Cursor{}, false, e.Workspace.checkCanceled()
+	if e.Workspace.cancel.err() != nil {
+		return Cursor{}, false, e.Workspace.cancel.err()
 	}
 
 	sc := r.acquireScratch()
@@ -424,7 +424,7 @@ func (s *Statement) dispatchSemiJoinTopK(e *Exec, b *ComplexFastPathBinding, sc 
 		return 0, false, nil
 	}
 	cands := b.Memberships.Lookup(b.SemiJoinQuery.TenantID, b.AccountID)
-	res := LateMatSemiJoinTopK(b.Entities, cands, b.SemiJoinQuery, &sc.semiJoinSc)
+	res := b.Entities.LateMatSemiJoinTopK(cands, b.SemiJoinQuery, &sc.semiJoinSc)
 	s.prepareRouterResult(&e.Result, len(res))
 	cols := len(e.Result.Columns)
 	for i, rw := range res {
@@ -461,8 +461,7 @@ func (s *Statement) dispatchLateralPK(e *Exec, b *ComplexFastPathBinding, sc *co
 	}
 	lim := int(b.LateralPlan.OuterCTELimit)
 	if !b.LateralLeft {
-		out := ExecuteDecorrelatedLateralPK(
-			b.LateralTable, b.LateralTenant, b.LateralOuter,
+		out := b.LateralTable.ExecuteInner(b.LateralTenant, b.LateralOuter,
 			b.LateralPlan.FilterSoftDelete, lim, &sc.lateralSc,
 		)
 		s.prepareRouterResult(&e.Result, len(out))

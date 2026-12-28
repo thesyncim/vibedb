@@ -161,7 +161,7 @@ type joinBinding struct {
 // keys all point into the previous execution's inner snapshot, and leaving them
 // reachable through the retained capacity would pin that whole table's
 // byte arena for the Workspace's lifetime. This is the discipline
-// runGroupedInto already applies to stale groups and prepareResult to stale
+// runGroupedInto already applies to stale groups and Result.prepare to stale
 // cells; a join has three more places to apply it because it borrows from a
 // second table.
 func (b *joinBinding) reset() {
@@ -226,7 +226,7 @@ func (p *plan) bindJoins(
 	workBudget *heapWorkBudget,
 	stats *ExecStats,
 ) error {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	if len(p.joins) == 0 {
@@ -250,7 +250,7 @@ func (p *plan) bindJoins(
 	defer func() { w.eval.bindTo(w.joins[:len(p.joins)]) }()
 	w.storeIndexes = outer.AppendIndexes(w.storeIndexes[:0])
 	for i := range p.joins {
-		if err := cancellationCheckpoint(w.cancel, i); err != nil {
+		if err := w.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		j := &p.joins[i]
@@ -298,7 +298,7 @@ func (j *planJoin) bind(
 	// outer binding: bindMatches already parsed its ==> nodes against this
 	// same inner snapshot. Installed after reset, which clears the scan.
 	b.scan.eval.bindMatches(matches)
-	if err := b.scan.checkCanceled(); err != nil {
+	if err := b.scan.cancel.err(); err != nil {
 		return err
 	}
 	inner, ok := catalog.Table(j.collection)
@@ -306,7 +306,7 @@ func (j *planJoin) bind(
 		return fmt.Errorf(
 			"query: join: table %q is not in the database snapshot", j.collection)
 	}
-	if runtimeSQLJoinComparison(j) && j.innerPath == joinPrimaryKey {
+	if j.runtimeSQLJoinComparison() && j.innerPath == joinPrimaryKey {
 		// Table keys are a declared text domain even when the inner WHERE
 		// has no survivor (or the table is empty).
 		b.sqlInnerKinds |= 1 << uint(kindString-1)
@@ -361,7 +361,7 @@ func (j *planJoin) bind(
 	b.plan = j.inner
 	j.installStrategy(b, overflowed, stats)
 	j.recordSQLInnerKinds(b)
-	return b.scan.checkCanceled()
+	return b.scan.cancel.err()
 }
 
 // discardJoinAttempt makes an adaptive primary-key build's storage unreachable

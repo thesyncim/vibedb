@@ -79,7 +79,7 @@ func (a *AggregatePages) Close() error {
 	}
 	if r := a.reader; r != nil {
 		if r.heap != nil {
-			closeGroupHeap(r.heap)
+			r.heap.close()
 			r.heap = nil
 		}
 		if _, err := r.manager.cleanup(); err != nil {
@@ -127,7 +127,7 @@ func (a *AggregatePages) Close() error {
 				clear(g.arena.heads[:cap(g.arena.heads)])
 				clear(g.arena.accs[:cap(g.arena.accs)])
 				clear(g.groups[:cap(g.groups)])
-				putPageGroups(g)
+				g.release()
 				g = nil
 			}
 		}
@@ -143,13 +143,13 @@ func resetPageAccs(accs []aggAcc) {
 	for i := range accs {
 		accs[i].lease = aggregateLease{}
 		n := accs[i].num
-		if n != nil && (i >= 16 || cap(n.owned) > 128 || !smallPageSum(&n.sum) || !smallPageSum(&n.average)) {
+		if n != nil && (i >= 16 || cap(n.owned) > 128 || !n.sum.fitsPagePool() || !n.average.fitsPagePool()) {
 			accs[i].num = nil
 		}
 	}
 }
 
-func smallPageSum(s *decimalSum) bool {
+func (s *decimalSum) fitsPagePool() bool {
 	words := cap(s.coeff.Bits()) + cap(s.scale.Bits()) + cap(s.termCoeff.Bits()) +
 		cap(s.termScale.Bits()) + cap(s.pow.Bits()) + cap(s.tmp.Bits()) +
 		cap(s.rem.Bits()) + cap(s.aux.Bits()) + cap(s.exp.Bits())
@@ -218,7 +218,7 @@ func (a *AggregatePages) Finish(s *Statement, e *Exec, segment *store.Segment, a
 			a.grouped.materializeAll()
 		}
 		e.Result, err = p.fileGroupResultInto(e.Result, a.grouped.groups, &e.Workspace)
-	} else if err = prepareResult(&e.Result, p, 1); err == nil {
+	} else if err = e.Result.prepare(p, 1); err == nil {
 		err = p.fillAggregateCells(&e.Result, 0, a.accs, nil, &e.Workspace)
 	}
 	if err != nil {
@@ -232,7 +232,7 @@ func (a *AggregatePages) reduce(p *plan, docs *store.Segment, e *Exec) error {
 	if !p.grouped && (!p.singleRow || !p.hasAggregate) {
 		return fmt.Errorf("query: unsupported aggregate plan")
 	}
-	if err := rejectTinMatch(p, "a bare segment"); err != nil {
+	if err := p.rejectTinMatch("a bare segment"); err != nil {
 		return err
 	}
 	w := &e.Workspace
@@ -561,7 +561,7 @@ func (s *noscanGroupSlab) reset() {
 	s.order = s.order[:0]
 	for i, n := range s.overflow {
 		s.overflow[i] = nil
-		if n != nil && len(s.overflowFree) < 16 && cap(n.owned) <= 128 && smallPageSum(&n.sum) && smallPageSum(&n.average) {
+		if n != nil && len(s.overflowFree) < 16 && cap(n.owned) <= 128 && n.sum.fitsPagePool() && n.average.fitsPagePool() {
 			n.reset()
 			s.overflowFree = append(s.overflowFree, n)
 		}
@@ -794,7 +794,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 			g.scratchAccs = g.scratchAccs[:accStride]
 		}
 	}
-	fixed, copies := heapGroupFixedBytes(p, 1), int64(2)
+	fixed, copies := p.heapGroupFixedBytes(1), int64(2)
 	if !p.hasAggregate {
 		// Unlike the heap executor, the paged reducer packs scalar headers
 		// into one growing arena. Charge for retained generations of the
@@ -803,7 +803,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 		copies = 4
 	}
 	for at, row := range rows {
-		if err := cancellationCheckpoint(w.cancel, at); err != nil {
+		if err := w.cancel.checkpoint(at); err != nil {
 			return err
 		}
 		if err := budget.admitGroupKeyScratch(p.groupKeyUpperBound(ctx, row)); err != nil {

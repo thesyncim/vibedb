@@ -89,10 +89,10 @@ func tableBatchResult(t *testing.T, s *Statement, src Source, args []any) string
 	if err != nil {
 		return "error: " + err.Error()
 	}
-	return tableBatchText(s, &cursor)
+	return s.tableBatchText(&cursor)
 }
 
-func tableBatchText(s *Statement, cursor *Cursor) string {
+func (s *Statement) tableBatchText(cursor *Cursor) string {
 	var out strings.Builder
 	for cursor.Next() {
 		for c := range s.Columns() {
@@ -313,7 +313,7 @@ func TestTableBatchPagedOuterJoin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got += tableBatchText(s, &cursor)
+		got += s.tableBatchText(&cursor)
 	}
 	run(int64Batch("t", 1, 7))
 	run(int64Batch("t", 3))

@@ -93,7 +93,7 @@ func (l *aggregateLease) reserve(b *aggregateBudget, need int64) error {
 	if need < 0 {
 		// A negative need is an upstream size overflow. Do not turn a
 		// MaxInt64 budget into MinInt64 with limit+1 and accidentally admit it.
-		return budgetError(b, math.MaxInt64)
+		return b.budgetError(math.MaxInt64)
 	}
 	if l.epoch != b.epoch {
 		l.epoch = b.epoch
@@ -197,7 +197,7 @@ type numberAcc struct {
 	sum     decimalSum
 	average decimalSum
 	// extreme is the MIN or MAX so far. Its bytes live in owned, never in
-	// the batch or spill page it came from (see copyAggregateExtreme).
+	// the batch or spill page it came from (see numberAcc.copyExtreme).
 	extreme scalar
 	owned   []byte
 	// key caches the parsed ordering key of a timetz or interval extreme.
@@ -716,14 +716,14 @@ func (s *decimalSum) addBigTerm(lease *aggregateLease, budget *aggregateBudget) 
 		var ok bool
 		shift, ok = boundedBigShift(&s.tmp, budget.limit)
 		if !ok {
-			return budgetError(budget, math.MaxInt64)
+			return budget.budgetError(math.MaxInt64)
 		}
 	case cmp < 0:
 		s.tmp.Sub(&s.termScale, &s.scale)
 		var ok bool
 		shift, ok = boundedBigShift(&s.tmp, budget.limit)
 		if !ok {
-			return budgetError(budget, math.MaxInt64)
+			return budget.budgetError(math.MaxInt64)
 		}
 	}
 
@@ -758,7 +758,7 @@ func boundedBigShift(v *big.Int, limit int64) (int64, bool) {
 	return n, n >= 0 && n <= limit
 }
 
-func budgetError(b *aggregateBudget, need int64) error {
+func (b *aggregateBudget) budgetError(need int64) error {
 	used := b.used.Load()
 	requested := int64(1)
 	if need > used {

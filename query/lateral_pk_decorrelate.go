@@ -334,7 +334,7 @@ func lateralSimpleCol(p *sqlast.PathExpr) (string, bool) {
 	return p.Segments[0].Key, true
 }
 
-func lateralLookupOuterBinding(spec *sqlast.LateralSpec, rp *sqlast.PathExpr) (string, bool) {
+func lateralLookupOuterBinding(spec *sqlast.CorrelationSpec, rp *sqlast.PathExpr) (string, bool) {
 	if spec == nil || rp == nil {
 		return "", false
 	}
@@ -509,7 +509,7 @@ func (t *LateralPKTable) Lookup(tenantID uint64, id int64) (uint32, bool) {
 }
 
 // LateralPKScratch holds caller-owned reusable buffers and execution counters
-// so ExecuteDecorrelatedLateralPK runs with 0 B/op, 0 allocs/op warm.
+// so LateralPKTable.ExecuteInner runs with 0 B/op, 0 allocs/op warm.
 type LateralPKScratch struct {
 	Out            []LateralPKOutputRow
 	Hits           uint64
@@ -518,15 +518,14 @@ type LateralPKScratch struct {
 	DeletedSkipped uint64
 }
 
-// ExecuteDecorrelatedLateralPK evaluates the decorrelated inner JOIN LATERAL
+// ExecuteInner evaluates the decorrelated inner JOIN LATERAL
 // primary-key lookup in exact outer row order without ROW_NUMBER()
 // materialization or ORDER BY _row_order sorting.
 //
 // Missing and soft-deleted entities (when filterSoftDelete is true) are dropped
 // to match inner JOIN LATERAL semantics. Duplicate outer keys preserve their
 // exact outer order. Allocates 0 B/op, 0 allocs/op when sc.Out has capacity.
-func ExecuteDecorrelatedLateralPK(
-	table *LateralPKTable,
+func (table *LateralPKTable) ExecuteInner(
 	tenantID uint64,
 	outer []LateralPKOuterRow,
 	filterSoftDelete bool,

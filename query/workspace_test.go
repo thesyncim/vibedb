@@ -111,7 +111,7 @@ func TestRunIntoSteadyAllocs(t *testing.T) {
 			if err := q.RunInto(&e, FromSegment(set)); err != nil {
 				t.Fatal(err)
 			}
-			if diff := compareResults(e.Result, referenceRun(t, q, decoded)); diff != "" {
+			if diff := compareResults(e.Result, q.referenceRun(decoded, nil)); diff != "" {
 				t.Fatal(diff)
 			}
 

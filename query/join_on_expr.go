@@ -239,9 +239,9 @@ func (j *statementRelationJoin) evalJoinOnScalarExpr(
 		var err error
 		if dep.ast.MergedUsing == 0 && prepared.source == stage.index {
 			prepared.column -= stage.rightOffset
-			val, err = relationJoinPathScalar(right, rrow, prepared, &prog.depText)
+			val, err = right.joinPathScalar(rrow, prepared, &prog.depText)
 		} else {
-			val, err = relationJoinPathScalar(left, lrow, prepared, &prog.depText)
+			val, err = left.joinPathScalar(lrow, prepared, &prog.depText)
 		}
 		if err != nil {
 			return true, triFalse, err

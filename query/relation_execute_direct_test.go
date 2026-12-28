@@ -189,7 +189,7 @@ func BenchmarkRelationExecuteDirect(b *testing.B) {
 	b.Run("4cols_10k/extractRelationFlatGroup_1pass", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if err := extractRelationFlatGroup(&itemSpool, 0, keys, dsts, metas, grpIdx, nil); err != nil {
+			if err := itemSpool.extractFlatGroup(0, keys, dsts, metas, grpIdx, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

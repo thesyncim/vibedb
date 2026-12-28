@@ -59,7 +59,7 @@ func topNFuncCancelable[T any](
 	if cancel == nil {
 		return topNFunc(items, k, cmp), nil
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return nil, err
 	}
 	n := len(items)
@@ -71,7 +71,7 @@ func topNFuncCancelable[T any](
 	}
 	if k >= n || n <= 32 || k > n/4 {
 		slices.SortFunc(items, cmp)
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			return nil, err
 		}
 		if k < n {
@@ -82,13 +82,13 @@ func topNFuncCancelable[T any](
 
 	heap := items[:k]
 	for i := k/2 - 1; i >= 0; i-- {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return nil, err
 		}
 		topNSiftDown(heap, i, cmp)
 	}
 	for i := k; i < n; i++ {
-		if err := cancellationCheckpoint(cancel, i); err != nil {
+		if err := cancel.checkpoint(i); err != nil {
 			return nil, err
 		}
 		if cmp(items[i], heap[0]) < 0 {
@@ -97,13 +97,13 @@ func topNFuncCancelable[T any](
 		}
 	}
 	for end := k - 1; end > 0; end-- {
-		if err := cancellationCheckpoint(cancel, end); err != nil {
+		if err := cancel.checkpoint(end); err != nil {
 			return nil, err
 		}
 		heap[0], heap[end] = heap[end], heap[0]
 		topNSiftDown(heap[:end], 0, cmp)
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return nil, err
 	}
 	return heap, nil

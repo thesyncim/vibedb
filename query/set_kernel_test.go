@@ -204,8 +204,8 @@ func TestSetKernelAliasRejectionPreservesAliasedResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	frame.intermediate.release(charge)
-	want := setTestRows(&executor.result)
-	wantCapacities := setExecutorCapacities(&executor)
+	want := executor.result.testRows()
+	wantCapacities := executor.testCapacities()
 	wantPlanned := executor.result.plannedData
 
 	for _, inputs := range [][2]*relationSpool{
@@ -217,10 +217,10 @@ func TestSetKernelAliasRejectionPreservesAliasedResult(t *testing.T) {
 		); !errors.Is(err, errSetAlias) {
 			t.Fatalf("alias error = %v, want %v", err, errSetAlias)
 		}
-		if got := setTestRows(&executor.result); !equalSetTestRows(got, want) {
+		if got := executor.result.testRows(); !equalSetTestRows(got, want) {
 			t.Fatalf("alias rejection mutated result: got %v, want %v", got, want)
 		}
-		if got := setExecutorCapacities(&executor); got != wantCapacities {
+		if got := executor.testCapacities(); got != wantCapacities {
 			t.Fatalf("alias rejection changed capacities: got %+v, want %+v",
 				got, wantCapacities)
 		}
@@ -299,7 +299,7 @@ func TestSetKernelIntermediateBudgetFailsBeforeGrowthAndIsShared(t *testing.T) {
 		t.Fatal(err)
 	}
 	var executor setExecutor
-	before := setExecutorCapacities(&executor)
+	before := executor.testCapacities()
 	var frame statementFrame
 	if err := frame.begin(ExecOptions{IntermediateBytes: shape.totalCharge - 1}); err != nil {
 		t.Fatal(err)
@@ -309,7 +309,7 @@ func TestSetKernelIntermediateBudgetFailsBeforeGrowthAndIsShared(t *testing.T) {
 	); !errors.Is(err, ErrIntermediateBudget) {
 		t.Fatalf("budget error = %v, want %v", err, ErrIntermediateBudget)
 	}
-	if after := setExecutorCapacities(&executor); after != before {
+	if after := executor.testCapacities(); after != before {
 		t.Fatalf("failed admission grew executor from %+v to %+v", before, after)
 	}
 	if executor.result.rows != 0 || frame.intermediate.used != 0 {
@@ -414,7 +414,7 @@ func TestSetKernelCancellationPublishesNothingAndRecovers(t *testing.T) {
 	}
 	var cancel CancelFlag
 	cancel.Cancel()
-	before := setExecutorCapacities(&executor)
+	before := executor.testCapacities()
 	if _, err := executor.execute(
 		setUnionDistinct, &left, &right, &frame, &cancel,
 	); !errors.Is(err, ErrCanceled) {
@@ -424,7 +424,7 @@ func TestSetKernelCancellationPublishesNothingAndRecovers(t *testing.T) {
 		t.Fatalf("cancellation published rows/bytes = %d/%d",
 			executor.result.rows, frame.intermediate.used)
 	}
-	if after := setExecutorCapacities(&executor); after != before {
+	if after := executor.testCapacities(); after != before {
 		t.Fatalf("pre-cancellation grew executor from %+v to %+v", before, after)
 	}
 	cancel.Reset()
@@ -486,12 +486,12 @@ func TestSetKernelReleaseDropsHighWaterStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	frame.intermediate.release(charge)
-	if capacities := setExecutorCapacities(&executor); capacities == (setTestCapacities{}) {
+	if capacities := executor.testCapacities(); capacities == (setTestCapacities{}) {
 		t.Fatal("test did not establish retained high-water storage")
 	}
 	executor.release()
 	executor.release()
-	if capacities := setExecutorCapacities(&executor); capacities != (setTestCapacities{}) {
+	if capacities := executor.testCapacities(); capacities != (setTestCapacities{}) {
 		t.Fatalf("Release retained capacities: %+v", capacities)
 	}
 	if executor.relation() == nil || executor.relation().rows != 0 {
@@ -530,7 +530,7 @@ func TestSetKernelDifferentialRandomMultisets(t *testing.T) {
 			frame.intermediate.release(charge)
 			wantRefs := referenceSetRows(op, &left, &right)
 			want := rowsForSetRefs(wantRefs, &left, &right)
-			if got := setTestRows(&executor.result); !equalSetTestRows(got, want) {
+			if got := executor.result.testRows(); !equalSetTestRows(got, want) {
 				t.Fatalf("iteration %d op %d\nleft=%v\nright=%v\ngot=%v\nwant=%v",
 					iteration, op, leftRows, rightRows, got, want)
 			}
@@ -614,7 +614,7 @@ type setTestCapacities struct {
 	columns, data                  int
 }
 
-func setExecutorCapacities(e *setExecutor) setTestCapacities {
+func (e *setExecutor) testCapacities() setTestCapacities {
 	return setTestCapacities{
 		ctrl: cap(e.workspace.ctrl), slots: cap(e.workspace.slots),
 		entries: cap(e.workspace.entries), selected: cap(e.workspace.selected),
@@ -697,7 +697,7 @@ func setTestCell(src string) Cell {
 	))
 }
 
-func setTestRows(spool *relationSpool) [][]string {
+func (spool *relationSpool) testRows() [][]string {
 	rows := make([][]string, spool.rows)
 	for row := 0; row < spool.rows; row++ {
 		rows[row] = make([]string, len(spool.columns))
@@ -715,7 +715,7 @@ func setTestRows(spool *relationSpool) [][]string {
 
 func assertSetRows(t testing.TB, spool *relationSpool, want [][]string) {
 	t.Helper()
-	got := setTestRows(spool)
+	got := spool.testRows()
 	if !equalSetTestRows(got, want) {
 		t.Fatalf("set rows = %v, want %v", got, want)
 	}
@@ -839,13 +839,13 @@ func rowsForSetRefs(
 		if ref.side == setRowRight {
 			relation = right
 		}
-		row := setTestRowsAt(relation, ref.row)
+		row := relation.testRow(ref.row)
 		rows[at] = row
 	}
 	return rows
 }
 
-func setTestRowsAt(spool *relationSpool, row int) []string {
+func (spool *relationSpool) testRow(row int) []string {
 	result := make([]string, len(spool.columns))
 	for column := range spool.columns {
 		value := spool.scalarAt(column, row)

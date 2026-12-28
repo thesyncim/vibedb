@@ -62,7 +62,7 @@ func TestVecBatchPointerFreeAndParity(t *testing.T) {
 	}
 
 	// Int64 arithmetic parity against scalar reference.
-	VecAddInt64(&dst, &a, &b)
+	dst.Add(&a, &b)
 	vecAddInt64Scalar(ref.Vals[:a.Len], a.Vals[:a.Len], b.Vals[:a.Len])
 	for i := 0; i < a.Len; i++ {
 		if dst.IsValid(i) != (a.IsValid(i) && b.IsValid(i)) {
@@ -72,20 +72,20 @@ func TestVecBatchPointerFreeAndParity(t *testing.T) {
 			t.Fatalf("add mismatch at %d: %d vs %d", i, dst.Vals[i], ref.Vals[i])
 		}
 	}
-	VecSubInt64(&dst, &a, &b)
+	dst.Sub(&a, &b)
 	vecSubInt64Scalar(ref.Vals[:a.Len], a.Vals[:a.Len], b.Vals[:a.Len])
 	for i := 0; i < a.Len; i++ {
 		if dst.IsValid(i) && dst.Vals[i] != ref.Vals[i] {
 			t.Fatalf("sub mismatch at %d: %d vs %d", i, dst.Vals[i], ref.Vals[i])
 		}
 	}
-	VecMulInt64(&dst, &a, &b)
+	dst.Mul(&a, &b)
 	for i := 0; i < a.Len; i++ {
 		if dst.IsValid(i) && dst.Vals[i] != a.Vals[i]*b.Vals[i] {
 			t.Fatalf("mul mismatch at %d", i)
 		}
 	}
-	VecDivInt64(&dst, &a, &b)
+	dst.Div(&a, &b)
 	if dst.IsValid(5) {
 		t.Fatal("expected MinInt64/-1 to clear validity bit")
 	}
@@ -96,16 +96,16 @@ func TestVecBatchPointerFreeAndParity(t *testing.T) {
 	}
 
 	// Float64 arithmetic parity.
-	VecAddFloat64(&fdst, &fa, &fb)
+	fdst.Add(&fa, &fb)
 	vecAddFloat64Scalar(fref.Vals[:fa.Len], fa.Vals[:fa.Len], fb.Vals[:fa.Len])
 	for i := 0; i < fa.Len; i++ {
 		if fdst.IsValid(i) && fdst.Vals[i] != fref.Vals[i] {
 			t.Fatalf("fadd mismatch at %d", i)
 		}
 	}
-	VecSubFloat64(&fdst, &fa, &fb)
-	VecMulFloat64(&fdst, &fa, &fb)
-	VecDivFloat64(&fdst, &fa, &fb)
+	fdst.Sub(&fa, &fb)
+	fdst.Mul(&fa, &fb)
+	fdst.Div(&fa, &fb)
 	for i := 0; i < fa.Len; i++ {
 		if fdst.IsValid(i) && math.Abs(fdst.Vals[i]-fa.Vals[i]/fb.Vals[i]) > 1e-12 {
 			t.Fatalf("fdiv mismatch at %d", i)
@@ -114,7 +114,7 @@ func TestVecBatchPointerFreeAndParity(t *testing.T) {
 
 	// Filter parity across all ops including tail-length batches (973 rows).
 	for _, op := range []VecCmpOp{VecCmpEQ, VecCmpNE, VecCmpLT, VecCmpLE, VecCmpGT, VecCmpGE} {
-		VecFilterInt64(&a, op, 0, &sel)
+		a.Filter(op, 0, &sel)
 		selRef.Clear()
 		for i := 0; i < a.Len; i++ {
 			if !a.IsValid(i) {
@@ -143,7 +143,7 @@ func TestVecBatchPointerFreeAndParity(t *testing.T) {
 			t.Fatalf("filter op %d mask mismatch", op)
 		}
 	}
-	VecFilterFloat64(&fa, VecCmpGT, 100.0, &sel)
+	fa.Filter(VecCmpGT, 100.0, &sel)
 	wantFCnt := 0
 	for i := 0; i < fa.Len; i++ {
 		if fa.IsValid(i) && fa.Vals[i] > 100.0 {
@@ -153,7 +153,7 @@ func TestVecBatchPointerFreeAndParity(t *testing.T) {
 	if sel.PopCount() != wantFCnt {
 		t.Fatalf("float filter count = %d, want %d", sel.PopCount(), wantFCnt)
 	}
-	VecFilterStringEq(&sc, []byte("target"), &sel)
+	sc.FilterEq([]byte("target"), &sel)
 	wantSCnt := 0
 	for i := 0; i < sc.Len; i++ {
 		if sc.IsValid(i) && string(sc.At(i)) == "target" {
@@ -177,10 +177,10 @@ func TestVecBatchPointerFreeAndParity(t *testing.T) {
 		wantI += int64(i - 500)
 		wantF += float64(i) * 0.5
 	}
-	if got, cnt := VecSumInt64(&fullI, nil); got != wantI || cnt != VecBatchSize {
+	if got, cnt := fullI.Sum(nil); got != wantI || cnt != VecBatchSize {
 		t.Fatalf("VecSumInt64(all) = (%d, %d), want (%d, %d)", got, cnt, wantI, VecBatchSize)
 	}
-	if got, cnt := VecSumFloat64(&fullF, nil); math.Abs(got-wantF) > 1e-9 || cnt != VecBatchSize {
+	if got, cnt := fullF.Sum(nil); math.Abs(got-wantF) > 1e-9 || cnt != VecBatchSize {
 		t.Fatalf("VecSumFloat64(all) = (%v, %d), want (%v, %d)", got, cnt, wantF, VecBatchSize)
 	}
 
@@ -287,13 +287,13 @@ func TestVecBatchWarmZeroAllocs(t *testing.T) {
 			t.Fatalf("%s allocs/run = %.2f, want 0", name, allocs)
 		}
 	}
-	check("VecAddInt64", func() { VecAddInt64(&dst, &a, &b) })
-	check("VecSubInt64", func() { VecSubInt64(&dst, &a, &b) })
-	check("VecMulFloat64", func() { VecMulFloat64(&fdst, &fa, &fb) })
-	check("VecFilterInt64", func() { VecFilterInt64(&a, VecCmpGT, 512, &sel) })
-	check("VecFilterFloat64", func() { VecFilterFloat64(&fa, VecCmpGT, 512, &sel) })
-	check("VecSumInt64", func() { _, _ = VecSumInt64(&a, nil) })
-	check("VecSumFloat64", func() { _, _ = VecSumFloat64(&fa, nil) })
+	check("VecAddInt64", func() { dst.Add(&a, &b) })
+	check("VecSubInt64", func() { dst.Sub(&a, &b) })
+	check("VecMulFloat64", func() { fdst.Mul(&fa, &fb) })
+	check("VecFilterInt64", func() { a.Filter(VecCmpGT, 512, &sel) })
+	check("VecFilterFloat64", func() { fa.Filter(VecCmpGT, 512, &sel) })
+	check("VecSumInt64", func() { _, _ = a.Sum(nil) })
+	check("VecSumFloat64", func() { _, _ = fa.Sum(nil) })
 	check("VecHashAgg", func() { agg.Reset(); _ = agg.AddSum(&b, &a, nil) })
 	probe.Reset()
 	_ = probe.Build(&b)
@@ -324,9 +324,9 @@ func BenchmarkVecBatchFilterAndArith1024(b *testing.B) {
 		b.ReportAllocs()
 		var sink int64
 		for range b.N {
-			VecFilterInt64(&a, VecCmpGT, 256, &sel)
-			VecAddInt64(&dst, &a, &c)
-			s, _ := VecSumInt64(&dst, &sel)
+			a.Filter(VecCmpGT, 256, &sel)
+			dst.Add(&a, &c)
+			s, _ := dst.Sum(&sel)
 			sink += s
 		}
 		if sink == 0 {
@@ -360,9 +360,9 @@ func BenchmarkVecBatchFilterAndArith1024(b *testing.B) {
 		b.ReportAllocs()
 		var sink float64
 		for range b.N {
-			VecMulFloat64(&fdst, &fa, &fc)
-			VecAddFloat64(&fdst, &fdst, &fa)
-			s, _ := VecSumFloat64(&fdst, nil)
+			fdst.Mul(&fa, &fc)
+			fdst.Add(&fdst, &fa)
+			s, _ := fdst.Sum(nil)
 			sink += s
 		}
 		if sink == 0 {

@@ -189,7 +189,7 @@ func (e *setExecutor) execute(
 	if err != nil {
 		return 0, err
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return 0, err
 	}
 
@@ -237,15 +237,13 @@ func (e *setExecutor) execute(
 	); err != nil {
 		return 0, err
 	}
-	if err = publishSetOutput(
-		&e.result, e.workspace.selected, left, right, columns, cancel,
-	); err != nil {
+	if err = e.result.publishSetOutput(e.workspace.selected, left, right, columns, cancel); err != nil {
 		return 0, err
 	}
 	if e.result.dataBytes() != e.result.plannedData {
 		return 0, e.result.sizingError(0)
 	}
-	if err = cancellationError(cancel); err != nil {
+	if err = cancel.err(); err != nil {
 		return 0, err
 	}
 
@@ -301,7 +299,7 @@ func measureSetExecution(
 	columns int,
 ) (setExecutionShape, error) {
 	leftRows, rightRows := left.rows, right.rows
-	rowsSum, ok := checkedSetAdd(leftRows, rightRows)
+	rowsSum, ok := checkedSizeAdd(leftRows, rightRows)
 	if !ok {
 		return setExecutionShape{}, errSetSize
 	}
@@ -342,13 +340,6 @@ func measureSetExecution(
 		return setExecutionShape{}, errSetSize
 	}
 	return shape, nil
-}
-
-func checkedSetAdd(left, right int) (int, bool) {
-	if left < 0 || right < 0 || left > math.MaxInt-right {
-		return 0, false
-	}
-	return left + right, true
 }
 
 func setTableCapacity(entries int) (int, error) {
@@ -445,29 +436,29 @@ func (w *setWorkspace) plan(
 ) error {
 	if op == setUnionAll {
 		for row := 0; row < left.rows; row++ {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return err
 			}
 			w.selected = append(w.selected, setRowRef{row: row, side: setRowLeft})
 		}
 		for row := 0; row < right.rows; row++ {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return err
 			}
 			w.selected = append(w.selected, setRowRef{row: row, side: setRowRight})
 		}
-		return cancellationError(cancel)
+		return cancel.err()
 	}
 	if op == setUnionDistinct {
 		if err := w.appendUnionDistinct(left, right, columns, cancel); err != nil {
 			return err
 		}
-		return cancellationError(cancel)
+		return cancel.err()
 	}
 	if len(w.slots) == 0 {
 		if op == setExceptAll {
 			for row := 0; row < left.rows; row++ {
-				if err := cancellationCheckpoint(cancel, row); err != nil {
+				if err := cancel.checkpoint(row); err != nil {
 					return err
 				}
 				w.selected = append(
@@ -475,14 +466,14 @@ func (w *setWorkspace) plan(
 				)
 			}
 		}
-		return cancellationError(cancel)
+		return cancel.err()
 	}
 
 	if err := w.countRightRows(left, right, columns, cancel); err != nil {
 		return err
 	}
 	for row := 0; row < left.rows; row++ {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
 		hash, hashErr := hashSetRow(w.seed, left, row, columns, cancel)
@@ -530,7 +521,7 @@ func (w *setWorkspace) plan(
 			return errSetMode
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (w *setWorkspace) findOrInsert(
@@ -550,7 +541,7 @@ func (w *setWorkspace) findOrInsert(
 	numGroups := int(w.groupMask + 1)
 	step := uint64(1)
 	for probes := 0; probes < numGroups; probes++ {
-		if err := cancellationCheckpoint(cancel, probes); err != nil {
+		if err := cancel.checkpoint(probes); err != nil {
 			return nil, false, err
 		}
 		base := int(g * swissGroupWidth)
@@ -604,7 +595,7 @@ func (w *setWorkspace) appendUnionDistinct(
 			relation = right
 		}
 		for row := 0; row < relation.rows; row++ {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return err
 			}
 			hash, err := hashSetRow(w.seed, relation, row, columns, cancel)
@@ -630,7 +621,7 @@ func (w *setWorkspace) countRightRows(
 	cancel *CancelFlag,
 ) error {
 	for row := 0; row < right.rows; row++ {
-		if err := cancellationCheckpoint(cancel, row); err != nil {
+		if err := cancel.checkpoint(row); err != nil {
 			return err
 		}
 		hash, err := hashSetRow(w.seed, right, row, columns, cancel)
@@ -648,7 +639,7 @@ func (w *setWorkspace) countRightRows(
 		}
 		entry.count++
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 func (w *setWorkspace) find(
@@ -660,14 +651,14 @@ func (w *setWorkspace) find(
 	cancel *CancelFlag,
 ) (*setHashEntry, bool, error) {
 	if len(w.slots) == 0 {
-		return nil, false, cancellationError(cancel)
+		return nil, false, cancel.err()
 	}
 	h2 := byte(hash & 0x7f)
 	g := (hash >> 7) & w.groupMask
 	numGroups := int(w.groupMask + 1)
 	step := uint64(1)
 	for probes := 0; probes < numGroups; probes++ {
-		if err := cancellationCheckpoint(cancel, probes); err != nil {
+		if err := cancel.checkpoint(probes); err != nil {
 			return nil, false, err
 		}
 		base := int(g * swissGroupWidth)
@@ -716,7 +707,7 @@ func setRowsEqual(
 	cancel *CancelFlag,
 ) (bool, error) {
 	for column := 0; column < columns; column++ {
-		if err := cancellationCheckpoint(cancel, column); err != nil {
+		if err := cancel.checkpoint(column); err != nil {
 			return false, err
 		}
 		// compareSpoolCells' NULL equality is SQL IS NOT DISTINCT FROM semantics:
@@ -728,7 +719,7 @@ func setRowsEqual(
 			return false, nil
 		}
 	}
-	return true, cancellationError(cancel)
+	return true, cancel.err()
 }
 
 func hashSetRow(
@@ -739,7 +730,7 @@ func hashSetRow(
 ) (uint64, error) {
 	hash := uint64(0x243f6a8885a308d3) ^ uint64(columns)
 	for column := 0; column < columns; column++ {
-		if err := cancellationCheckpoint(cancel, column); err != nil {
+		if err := cancel.checkpoint(column); err != nil {
 			return 0, err
 		}
 		c := relation.columns[column].cells[row]
@@ -793,7 +784,7 @@ func hashSetRow(
 	hash *= 0xbf58476d1ce4e5b9
 	hash ^= hash >> 27
 	hash *= 0x94d049bb133111eb
-	return hash ^ (hash >> 31), cancellationError(cancel)
+	return hash ^ (hash >> 31), cancel.err()
 }
 
 func measureSetOutputPayload(
@@ -804,7 +795,7 @@ func measureSetOutputPayload(
 ) (int64, error) {
 	payload := int64(0)
 	for at, ref := range selected {
-		if err := cancellationCheckpoint(cancel, at); err != nil {
+		if err := cancel.checkpoint(at); err != nil {
 			return 0, err
 		}
 		relation := left
@@ -822,18 +813,17 @@ func measureSetOutputPayload(
 			}
 		}
 	}
-	return payload, cancellationError(cancel)
+	return payload, cancel.err()
 }
 
-func publishSetOutput(
-	dst *relationSpool,
+func (dst *relationSpool) publishSetOutput(
 	selected []setRowRef,
 	left, right *relationSpool,
 	columns int,
 	cancel *CancelFlag,
 ) error {
 	for outputRow, ref := range selected {
-		if err := cancellationCheckpoint(cancel, outputRow); err != nil {
+		if err := cancel.checkpoint(outputRow); err != nil {
 			return err
 		}
 		relation := left
@@ -841,7 +831,7 @@ func publishSetOutput(
 			relation = right
 		}
 		for column := 0; column < columns; column++ {
-			if err := cancellationCheckpoint(cancel, column); err != nil {
+			if err := cancel.checkpoint(column); err != nil {
 				return err
 			}
 			owned, err := dst.copySpoolCell(relation, column, ref.row, cancel)
@@ -851,5 +841,5 @@ func publishSetOutput(
 			dst.columns[column].cells[outputRow] = owned
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }

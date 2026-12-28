@@ -115,7 +115,7 @@ func TestExtAggAndDistinctOnWarmedZeroAlloc(t *testing.T) {
 				if err != nil {
 					panic(err)
 				}
-				if got := countCursorRows(&cur); got != tc.wantRows {
+				if got := cur.countRows(); got != tc.wantRows {
 					panic(fmt.Sprintf("got %d rows, want %d", got, tc.wantRows))
 				}
 			}
@@ -409,7 +409,7 @@ func TestExtAggEmptyInputAndReuseAcrossDatasets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunInto empty grouped: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 0 {
+	if n := cur.countRows(); n != 0 {
 		t.Fatalf("empty grouped got %d rows, want 0", n)
 	}
 }
@@ -468,7 +468,7 @@ func TestDistinctOnMultiKeyOffsetLimitAndEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunInto empty: %v", err)
 	}
-	if n := countCursorRows(&cur); n != 0 {
+	if n := cur.countRows(); n != 0 {
 		t.Fatalf("empty DISTINCT ON got %d rows, want 0", n)
 	}
 }

@@ -95,9 +95,7 @@ func (r *statementSetSQL) explainExpr(
 		}
 		return &explainSQLSetNode{
 			Kind: "scan", Table: leaf.Table(), Output: leaf.Columns(),
-			AccessPath: explainAccessPath(
-				plan.where, plan.valuePaths, len(plan.joins), options,
-			),
+			AccessPath: plan.where.explainAccessPath(plan.valuePaths, len(plan.joins), options),
 		}, nil
 
 	case sqlast.SetValuesExpr:
@@ -121,9 +119,7 @@ func (r *statementSetSQL) explainExpr(
 		}
 		return &explainSQLSetNode{
 			Kind: "table", Table: leaf.Table(), Output: leaf.Columns(),
-			AccessPath: explainAccessPath(
-				plan.where, plan.valuePaths, len(plan.joins), options,
-			),
+			AccessPath: plan.where.explainAccessPath(plan.valuePaths, len(plan.joins), options),
 		}, nil
 
 	case sqlast.SetBinaryExpr:

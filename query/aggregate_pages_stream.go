@@ -25,7 +25,7 @@ type groupPageStream struct {
 	budget  PageBudget
 }
 
-func releasePageGroup(b *aggregateBudget, g fileGroup) {
+func (b *aggregateBudget) releasePageGroup(g fileGroup) {
 	var released int64
 	for i := range g.accs {
 		l := g.accs[i].lease
@@ -54,7 +54,7 @@ func (r *groupPageStream) flush(g *pageGroups, b *heapWorkBudget) error {
 		return err
 	}
 	for _, group := range g.groups {
-		releasePageGroup(r.manager.budget, group)
+		r.manager.budget.releasePageGroup(group)
 	}
 	clear(g.groups)
 	g.groups = g.groups[:0]
@@ -183,7 +183,7 @@ func (r *groupPageStream) page(g *pageGroups, n int) ([]fileGroup, error) {
 		return groups, nil
 	}
 	for _, group := range g.groups {
-		releasePageGroup(r.manager.budget, group)
+		r.manager.budget.releasePageGroup(group)
 	}
 	clear(g.groups)
 	g.groups = g.groups[:0]
@@ -228,7 +228,7 @@ func (a *AggregatePages) Next(s *Statement, e *Exec, seg *store.Segment, args []
 	}
 	// Computed DISTINCT runs its projection on a private Exec. The
 	// parent's workspace may still refer to the previous execution.
-	if err := cancellationError(e.Options.Cancel); err != nil {
+	if err := e.Options.Cancel.err(); err != nil {
 		return Cursor{}, false, err
 	}
 	r := a.reader

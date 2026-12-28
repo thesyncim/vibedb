@@ -211,7 +211,7 @@ func (b *joinBinding) buildNeedles(
 	}
 	var payloadBytes int64
 	for i, lit := range b.lits {
-		if err := cancellationCheckpoint(b.scan.cancel, i); err != nil {
+		if err := b.scan.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		var bytes int
@@ -252,7 +252,7 @@ func (b *joinBinding) buildNeedles(
 	b.needleText = b.needleText[:0]
 	starts := b.starts[:0]
 	for i, lit := range b.lits {
-		if err := cancellationCheckpoint(b.scan.cancel, i); err != nil {
+		if err := b.scan.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		starts = append(starts, len(b.needleText))
@@ -273,7 +273,7 @@ func (b *joinBinding) buildNeedles(
 	b.starts = starts
 	b.entries = resize(b.entries, len(b.lits))
 	for i := range b.lits {
-		if err := cancellationCheckpoint(b.scan.cancel, i); err != nil {
+		if err := b.scan.cancel.checkpoint(i); err != nil {
 			return err
 		}
 		src := b.needleText[starts[i]:starts[i+1]:starts[i+1]]
@@ -475,7 +475,7 @@ func (b *joinBinding) sqlComparisonError(
 // shape most worth revisiting if this ever becomes the bottleneck; the common
 // single-field filter pays exactly one scan either way.
 func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
-	if err := cancellationError(b.scan.cancel); err != nil {
+	if err := b.scan.cancel.err(); err != nil {
 		if pr.err == nil {
 			pr.err = err
 		}
@@ -495,7 +495,7 @@ func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
 	}
 	pr.probes++
 	raw, ok := b.snapshot.GetRaw(cell.sval)
-	if err := cancellationError(b.scan.cancel); err != nil {
+	if err := b.scan.cancel.err(); err != nil {
 		if pr.err == nil {
 			pr.err = err
 		}
@@ -510,7 +510,7 @@ func (b *joinBinding) probe(cell scalar, pr *joinProbe) bool {
 	cols := pr.sized(len(b.plan.valuePaths))
 	pr.inner.text = pr.inner.text[:0]
 	for i := range b.plan.valuePaths {
-		if err := cancellationCheckpoint(b.scan.cancel, i); err != nil {
+		if err := b.scan.cancel.checkpoint(i); err != nil {
 			if pr.err == nil {
 				pr.err = err
 			}

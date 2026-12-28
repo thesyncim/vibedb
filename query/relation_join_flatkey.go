@@ -182,8 +182,7 @@ func parseFastJSONInt64(raw []byte) (int64, bool) {
 	return v, true
 }
 
-func relationJoinPathInt64Fast(
-	spool *relationSpool,
+func (spool *relationSpool) joinPathInt64Fast(
 	row int,
 	path relationJoinPath,
 	text *[]byte,
@@ -236,8 +235,7 @@ func relationJoinPathInt64Fast(
 	return 0, false, false, s, nil
 }
 
-func relationJoinPathScalar(
-	spool *relationSpool,
+func (spool *relationSpool) joinPathScalar(
 	row int,
 	path relationJoinPath,
 	text *[]byte,
@@ -311,7 +309,7 @@ func (j *statementRelationJoin) probeHashInto(
 			value = spool.scalarAt(path.column, row)
 		} else {
 			var err error
-			value, err = relationJoinPathScalar(spool, row, path, &j.probeText)
+			value, err = spool.joinPathScalar(row, path, &j.probeText)
 			if err != nil {
 				return 0, false, err
 			}
@@ -354,7 +352,7 @@ func (j *statementRelationJoin) keysMatchCachedProbe(
 		} else {
 			j.rightText = j.rightText[:0]
 			var err error
-			bv, err = relationJoinPathScalar(buildSpool, buildRow, buildPath, &j.rightText)
+			bv, err = buildSpool.joinPathScalar(buildRow, buildPath, &j.rightText)
 			if err != nil {
 				return false, err
 			}

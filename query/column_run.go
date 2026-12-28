@@ -71,7 +71,7 @@ func (r *colRun) charge(mark *int64, bytes int64) error {
 	return nil
 }
 
-func (r *colRun) canceled() error { return cancellationError(r.exec.Options.Cancel) }
+func (r *colRun) canceled() error { return r.exec.Options.Cancel.err() }
 
 func (r *colRun) snapshot(table string) (*durable.Snapshot, bool) {
 	var snap *durable.Snapshot
@@ -298,7 +298,7 @@ func (s *Statement) runColumnPlan(e *Exec, src Source, args []any) (Cursor, bool
 	}
 	if err != nil {
 		if errors.Is(err, errColumnPlan) {
-			clearExecBorrowedViews(e)
+			e.clearBorrowedViews()
 			return Cursor{}, false, nil
 		}
 		return Cursor{}, false, err
@@ -678,7 +678,7 @@ func (s *colSource) each(emit func(*colBatch) error) error {
 				typ:      q.slots[slot].typ,
 				key:      q.slots[slot].key,
 				unlisted: !q.slots[slot].listed && len(q.sources) == 1,
-				eqExpr:   exclusiveTextEqConst(s, slot),
+				eqExpr:   s.exclusiveTextEqConst(slot),
 			})
 		}
 		if len(paths) == 0 {
@@ -950,7 +950,7 @@ func (run *colRun) cell(r *Result, typ colType, v *colVec, row int32) (cell Cell
 	case colAvg:
 		a := &run.average
 		a.flags, a.smallCoeff, a.numN = aggFlagInlineSum, x, int(v.aux[row])
-		if run.digits, cell, err = numericAggregateCell(&run.decimal, a, true, run.digits[:0], &a.lease, &run.budget); err != nil {
+		if run.digits, cell, err = run.decimal.aggregateCell(a, true, run.digits[:0], &a.lease, &run.budget); err != nil {
 			return cell, 0, errColumnPlan
 		}
 		cell = r.ownFileCell(cell)

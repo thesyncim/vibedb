@@ -29,7 +29,7 @@ func TestCDEDictBitsetEdgeCases(t *testing.T) {
 			vals[i] = int64((i%200)-100) * 17
 		}
 		var dc CDEDictColumn
-		if err := EncodeCDEDictColumnInto(&dc, raw, nulls); err != nil {
+		if err := dc.Encode(raw, nulls); err != nil {
 			t.Fatal(err)
 		}
 		var sc CDEDictFilterScratch
@@ -123,13 +123,13 @@ func TestCompiledFSSTLikeSymHasPatBytePartialOverlap(t *testing.T) {
 		[]byte("aaaaaaaaab"),
 	}
 	var col CDEFSSTColumn
-	if err := EncodeCDEFSSTColumnInto(&col, rows, nil); err != nil {
+	if err := col.Encode(rows, nil); err != nil {
 		t.Fatal(err)
 	}
 	var sc CompressedLikeScratch
 	for _, pat := range []string{"%aaab%", "%abab%", "%zzzab%", "%aaac%", "%AAAAAB%"} {
 		for _, ins := range []bool{false, true} {
-			comp, err := CompileFSSTLike(&col, pat, ins)
+			comp, err := col.CompileLike(pat, ins)
 			if err != nil {
 				t.Fatal(err)
 			}

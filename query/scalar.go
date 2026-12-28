@@ -183,13 +183,8 @@ func compareScalar(a, b scalar) int {
 			return 0
 		}
 	default:
-		return bytesCompare(a.raw, b.raw)
+		return bytes.Compare(a.raw, b.raw)
 	}
-}
-
-// bytesCompare delegates to bytes.Compare so Go's SIMD assembly path runs.
-func bytesCompare(a, b []byte) int {
-	return bytes.Compare(a, b)
 }
 
 // float64OfNumber returns a number cell's float64 value for aggregation, and

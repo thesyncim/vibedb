@@ -146,9 +146,9 @@ type cdeFSSTCand struct {
 	gain uint64
 }
 
-// EncodeCDEFSSTColumnInto trains an FSST symbol table over rows (up to 16 KiB
+// Encode trains an FSST symbol table over rows (up to 16 KiB
 // sample, 5 generations of greedy gain selection) and encodes all rows into dst.
-func EncodeCDEFSSTColumnInto(dst *CDEFSSTColumn, rows [][]byte, nulls []uint8) error {
+func (dst *CDEFSSTColumn) Encode(rows [][]byte, nulls []uint8) error {
 	if len(nulls) != 0 && len(nulls) != len(rows) {
 		return ErrCDEInvalidInput
 	}

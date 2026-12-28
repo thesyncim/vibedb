@@ -295,14 +295,14 @@ func (c *compiler) compileJoins(q *Query, p *plan, values *pathRegistry) ([]*com
 // leaf of its own, so the plan's cold join metadata is the authoritative test.
 func (p *plan) hasSQLJoinComparison() bool {
 	for i := range p.joins {
-		if runtimeSQLJoinComparison(&p.joins[i]) {
+		if p.joins[i].runtimeSQLJoinComparison() {
 			return true
 		}
 	}
 	return false
 }
 
-func runtimeSQLJoinComparison(join *planJoin) bool {
+func (join *planJoin) runtimeSQLJoinComparison() bool {
 	if join == nil {
 		return false
 	}
@@ -329,12 +329,12 @@ func (p *plan) validateSQLJoinOuterDomains(
 		return nil
 	}
 	for row := lo; row < hi; row++ {
-		if err := cancellationCheckpoint(cancel, row-lo); err != nil {
+		if err := cancel.checkpoint(row - lo); err != nil {
 			return err
 		}
 		for i := range p.joins {
 			join := &p.joins[i]
-			if !runtimeSQLJoinComparison(join) {
+			if !join.runtimeSQLJoinComparison() {
 				continue
 			}
 			if err := binds[join.slot].sqlComparisonError(
@@ -345,7 +345,7 @@ func (p *plan) validateSQLJoinOuterDomains(
 			}
 		}
 	}
-	return cancellationError(cancel)
+	return cancel.err()
 }
 
 // conjoin ANDs the join leaves onto an existing WHERE, collapsing the two

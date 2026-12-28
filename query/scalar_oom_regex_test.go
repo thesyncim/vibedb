@@ -414,7 +414,7 @@ func TestRegexpCountSubstrReplaceParity(t *testing.T) {
 		re := cr.re
 		for _, src := range inputs {
 			// 1. regexp_count parity against len(re.FindAllStringIndex(src, -1))
-			gotCount, err := regexpCount(cr, src, nil)
+			gotCount, err := cr.count(src, nil)
 			if err != nil {
 				t.Fatalf("regexpCount(%q, %q, %q): %v", p.pat, p.flags, src, err)
 			}

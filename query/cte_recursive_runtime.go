@@ -134,7 +134,7 @@ func (d RecursiveCTEDelta) Source() Source {
 	if d.relation == nil {
 		return Source{}
 	}
-	return fromRelationSpool(d.relation)
+	return d.relation.source()
 }
 
 // RecursiveCTEPreparedTerm is an immutable, separately compiled Query term.
@@ -153,7 +153,7 @@ type RecursiveCTEPreparedTerm struct {
 // PrepareRecursiveCTETerm compiles query and snapshots its output schema. This
 // is deliberately independent of SQL parsing: future WITH RECURSIVE lowering
 // can build the two Query plans and install the recursive ordinal binding.
-func PrepareRecursiveCTETerm(query *Query) (*RecursiveCTEPreparedTerm, error) {
+func (query *Query) PrepareRecursiveCTETerm() (*RecursiveCTEPreparedTerm, error) {
 	if query == nil {
 		return nil, fmt.Errorf("query: recursive CTE term is nil: %w", ErrRecursiveCTEConfig)
 	}
@@ -525,7 +525,7 @@ func (r *RecursiveCTERuntime) execute(
 		)
 	}
 	if r.state == recursiveCTEReady && descriptor.materialize == RecursiveCTEShared {
-		if err := cancellationError(options.Cancel); err != nil {
+		if err := options.Cancel.err(); err != nil {
 			return RecursiveCTEResult{}, err
 		}
 		return r.currentResult(), nil
@@ -639,10 +639,10 @@ func (p *recursiveCTEProgram) runTerm(
 	input RecursiveCTETermInput,
 	out *RecursiveAppender,
 ) (err error) {
-	if err := cancellationError(p.options.Cancel); err != nil {
+	if err := p.options.Cancel.err(); err != nil {
 		return err
 	}
-	clearExecBorrowedViews(exec)
+	exec.clearBorrowedViews()
 	exec.Options = p.options
 	exec.Options.ResultRows = -1
 	remaining := p.frame.intermediate.remaining()
@@ -665,20 +665,18 @@ func (p *recursiveCTEProgram) runTerm(
 		}
 		return err
 	}
-	resultBytes, validateErr := validateRecursiveCTETermResult(
-		exec, len(p.descriptor.columns), p.descriptor.name, p.options.Cancel,
-	)
+	resultBytes, validateErr := exec.validateRecursiveCTETermResult(len(p.descriptor.columns), p.descriptor.name, p.options.Cancel)
 	if validateErr != nil {
-		clearExecBorrowedViews(exec)
+		exec.clearBorrowedViews()
 		return validateErr
 	}
 	if err := p.frame.intermediate.reserve("recursive CTE term result", resultBytes); err != nil {
-		clearExecBorrowedViews(exec)
+		exec.clearBorrowedViews()
 		return err
 	}
 	defer func() {
 		p.frame.intermediate.release(resultBytes)
-		clearExecBorrowedViews(exec)
+		exec.clearBorrowedViews()
 	}()
 
 	columns := len(p.descriptor.columns)
@@ -689,7 +687,7 @@ func (p *recursiveCTEProgram) runTerm(
 	}
 	p.installByteLimit()
 	for row := 0; row < exec.Result.RowCount; row++ {
-		if err := cancellationCheckpoint(p.options.Cancel, row); err != nil {
+		if err := p.options.Cancel.checkpoint(row); err != nil {
 			return err
 		}
 		for column := 0; column < columns; column++ {
@@ -708,8 +706,7 @@ func (p *recursiveCTEProgram) runTerm(
 	return p.runtime.syncFixpointCharge(p.frame)
 }
 
-func validateRecursiveCTETermResult(
-	exec *Exec,
+func (exec *Exec) validateRecursiveCTETermResult(
 	columns int,
 	name string,
 	cancel *CancelFlag,
@@ -736,7 +733,7 @@ func validateRecursiveCTETermResult(
 			}
 		}
 		for row := range cells {
-			if err := cancellationCheckpoint(cancel, row); err != nil {
+			if err := cancel.checkpoint(row); err != nil {
 				return 0, err
 			}
 			if cells[row].kind < TypeNull || cells[row].kind > TypeJSON {
@@ -763,11 +760,11 @@ func validateRecursiveCTETermResult(
 			name, exec.Result.resultBytesUsed, required, ErrRecursiveCTEConfig,
 		)
 	}
-	return required, cancellationError(cancel)
+	return required, cancel.err()
 }
 
 func (p *recursiveCTEProgram) installByteLimit() {
-	current := recursiveCTEFixpointBytes(&p.runtime.fixpoint)
+	current := p.runtime.fixpoint.retainedBytes()
 	available := p.configuredMax
 	if remaining := p.frame.intermediate.remaining(); remaining >= 0 {
 		frameMax := saturatedBytes(current, remaining)
@@ -780,7 +777,7 @@ func (p *recursiveCTEProgram) installByteLimit() {
 	p.runtime.fixpoint.options.maxBytes = available
 }
 
-func recursiveCTEFixpointBytes(f *RecursiveFixpoint) int64 {
+func (f *RecursiveFixpoint) retainedBytes() int64 {
 	if f == nil {
 		return 0
 	}
@@ -791,7 +788,7 @@ func recursiveCTEFixpointBytes(f *RecursiveFixpoint) int64 {
 }
 
 func (r *RecursiveCTERuntime) syncFixpointCharge(frame *statementFrame) error {
-	current := recursiveCTEFixpointBytes(&r.fixpoint)
+	current := r.fixpoint.retainedBytes()
 	if current == math.MaxInt64 {
 		return ErrRecursiveSize
 	}
@@ -848,13 +845,13 @@ func (r *RecursiveCTERuntime) bindRecursiveView(
 	}
 	for column := 0; column < columns; column++ {
 		for row := 0; row < view.rows; row++ {
-			if err = cancellationCheckpoint(cancel, row); err != nil {
+			if err = cancel.checkpoint(row); err != nil {
 				return 0, err
 			}
 			destination.columns[column].cells[row] = destination.cellFromOwnedScalar(view.spool.scalar(view.start+row, column))
 		}
 	}
-	return charge, cancellationError(cancel)
+	return charge, cancel.err()
 }
 
 func (r *RecursiveCTERuntime) publishSnapshot(
@@ -884,8 +881,8 @@ func (r *RecursiveCTERuntime) resetExecution(frame *statementFrame) {
 	if r == nil {
 		return
 	}
-	clearExecBorrowedViews(&r.anchorExec)
-	clearExecBorrowedViews(&r.recursiveExec)
+	r.anchorExec.clearBorrowedViews()
+	r.recursiveExec.clearBorrowedViews()
 	r.snapshot.reset()
 	frame.intermediate.release(r.snapshotBytes)
 	r.snapshotBytes = 0
@@ -909,8 +906,8 @@ func (r *RecursiveCTERuntime) abortExecution(frame *statementFrame) {
 	if r == nil {
 		return
 	}
-	clearExecBorrowedViews(&r.anchorExec)
-	clearExecBorrowedViews(&r.recursiveExec)
+	r.anchorExec.clearBorrowedViews()
+	r.recursiveExec.clearBorrowedViews()
 	r.delta.reset()
 	r.snapshot.reset()
 	frame.intermediate.release(r.snapshotBytes)

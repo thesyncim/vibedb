@@ -33,7 +33,7 @@ func (r *statementScalar) evalStringNonStrictFunc(
 			sep = first.value.sval
 		} else {
 			sepLen := scalarDisplayLen(first)
-			if err := reserveScalarArena(intermediate, intermediateCharge, arena, sepLen, "scalar concat_ws workspace"); err != nil {
+			if err := intermediate.reserveScalarArena(intermediateCharge, arena, sepLen, "scalar concat_ws workspace"); err != nil {
 				return statementScalarValue{}, err
 			}
 			growScalarArena(arena, int(sepLen))
@@ -54,7 +54,7 @@ func (r *statementScalar) evalStringNonStrictFunc(
 			need = saturatedBytes(need, scalarDisplayLen(a))
 			nonNull++
 		}
-		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar concat_ws workspace"); err != nil {
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar concat_ws workspace"); err != nil {
 			return statementScalarValue{}, err
 		}
 		growScalarArena(arena, int(need))
@@ -294,7 +294,7 @@ func (r *statementScalar) evalStringFunc(
 			return statementScalarValue{value: scalar{kind: kindString, sval: ""}}, nil
 		}
 		total := saturatedProduct(int64(n), int64(len(s)))
-		if err := reserveScalarArena(intermediate, intermediateCharge, arena, total, "scalar repeat workspace"); err != nil {
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, total, "scalar repeat workspace"); err != nil {
 			return statementScalarValue{}, err
 		}
 		need := int(total)
@@ -451,7 +451,7 @@ func (r *statementScalar) evalStringFunc(
 		case "regexp_like":
 			return statementScalarValue{value: scalar{kind: kindBool, bval: cr.re.MatchString(src)}}, nil
 		case "regexp_count":
-			count, err := regexpCount(cr, src, cancel)
+			count, err := cr.count(src, cancel)
 			if err != nil {
 				return statementScalarValue{}, err
 			}
@@ -488,7 +488,7 @@ func (r *statementScalar) evalStringFunc(
 			}
 		}
 		need := int64(len(pat))*4 + 16
-		if err := reserveScalarArena(intermediate, intermediateCharge, arena, need, "scalar similar_to_escape workspace"); err != nil {
+		if err := intermediate.reserveScalarArena(intermediateCharge, arena, need, "scalar similar_to_escape workspace"); err != nil {
 			return statementScalarValue{}, err
 		}
 		start := len(*arena)

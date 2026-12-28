@@ -336,7 +336,7 @@ func joinAggKindToQuery(k CompressedJoinAggKind) aggKind {
 	}
 }
 
-func accumulateJoinRowAgg(st *columnarAggState, kind CompressedJoinAggKind, col *columnbatch.Column, row int) bool {
+func (st *columnarAggState) accumulateJoinRow(kind CompressedJoinAggKind, col *columnbatch.Column, row int) bool {
 	switch kind {
 	case JoinOutputCountStar:
 		st.count++
@@ -789,7 +789,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 
 	// Empty dim => zero inner-join rows (single-row agg emits 1 row of COUNT=0 / NULL).
 	if len(dimBlocks) == 0 {
-		return finalizeEmptyJoinResult(e, sc, spec, isAgg)
+		return e.finalizeEmptyJoinResult(sc, spec, isAgg)
 	}
 
 	dimValCol := func(db *joinDimBlock, colIdx int, row int) (*columnbatch.Column, int) {
@@ -861,7 +861,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			jw := &wSc.join
 			hasResidual := len(residual) > 0
 			blockCountOnly := isCountOnly && !hasResidual
-			if err := e.Workspace.checkCanceled(); err != nil {
+			if err := e.Workspace.cancel.err(); err != nil {
 				return err
 			}
 
@@ -1213,7 +1213,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 							return derr
 						}
 					}
-					if !accumulateJoinRowAgg(&aggs[ci], o.Kind, col, local) {
+					if !aggs[ci].accumulateJoinRow(o.Kind, col, local) {
 						jw.declined = true
 						return errColumnarNeedFallback
 					}
@@ -1270,7 +1270,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			for base := 0; base < len(jw.projVals); base += nOut {
 				row := jcs.rowCells[outIdx*nOut : (outIdx+1)*nOut]
 				for ci := 0; ci < nOut; ci++ {
-					row[ci] = columnarGroupKeyCell(&jw.projVals[base+ci], jw.arena, r)
+					row[ci] = jw.projVals[base+ci].cell(jw.arena, r)
 				}
 				jcs.rowSlices[outIdx] = row
 				outIdx++
@@ -1290,7 +1290,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		for w := 0; w < workers; w++ {
 			jw := &cScs[w].join
 			for i := range spec.Outputs {
-				if !mergeColumnarAggState(&merged[i], &jw.single[i]) {
+				if !merged[i].merge(&jw.single[i]) {
 					return Cursor{}, false, nil
 				}
 			}
@@ -1307,7 +1307,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 		}
 		row := jcs.rowCells[:nOut]
 		for i := range spec.Outputs {
-			cell, err := finalizeColumnarAggCell(&merged[i], &e.Workspace, r)
+			cell, err := merged[i].finalizeCell(&e.Workspace, r)
 			if err != nil {
 				return Cursor{}, true, err
 			}
@@ -1346,7 +1346,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 						if spec.Outputs[i].Kind == JoinOutputGroupKey {
 							continue
 						}
-						if !mergeColumnarAggState(&dstAggs[i], &srcAggs[i]) {
+						if !dstAggs[i].merge(&srcAggs[i]) {
 							return Cursor{}, false, nil
 						}
 					}
@@ -1370,9 +1370,9 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 			srcAggs := jcs.mergedAggs[ge.aggStart:]
 			for i := range spec.Outputs {
 				if spec.Outputs[i].Kind == JoinOutputGroupKey {
-					row[i] = columnarGroupKeyCell(&ge.key, jcs.mergedArena, r)
+					row[i] = ge.key.cell(jcs.mergedArena, r)
 				} else {
-					cell, err := finalizeColumnarAggCell(&srcAggs[i], &e.Workspace, r)
+					cell, err := srcAggs[i].finalizeCell(&e.Workspace, r)
 					if err != nil {
 						return Cursor{}, true, err
 					}
@@ -1444,7 +1444,7 @@ func CompressedDictEquiJoinInto(e *Exec, spec CompressedJoinSpec) (Cursor, bool,
 	return cur, true, err
 }
 
-func finalizeEmptyJoinResult(e *Exec, sc *fileColumnarScratch, spec CompressedJoinSpec, isAgg bool) (Cursor, bool, error) {
+func (e *Exec) finalizeEmptyJoinResult(sc *fileColumnarScratch, spec CompressedJoinSpec, isAgg bool) (Cursor, bool, error) {
 	r := &e.Result
 	nOut := len(spec.Outputs)
 	if cap(r.Columns) < nOut {

@@ -196,11 +196,10 @@ func (lt *oocLoserTree) winner() int {
 	return lt.tree[0]
 }
 
-// OOCExternalSortInt64 sorts an arbitrary-size stream of OOCRowKV ascending by
+// ExternalSortInt64 sorts an arbitrary-size stream of OOCRowKV ascending by
 // (Key, Val) strictly inside store.Budget(), using a zero-spill fast path for
 // single runs and multi-pass k-way loser-tree merge over VSP1 runs otherwise.
-func OOCExternalSortInt64(
-	store *OOCSpillStore,
+func (store *OOCSpillStore) ExternalSortInt64(
 	stream func(yield func(OOCRowKV) bool) error,
 	emit func(OOCRowKV),
 ) (st OOCExecStats, err error) {
@@ -343,7 +342,7 @@ func OOCExternalSortInt64(
 		runKS = runKS[:0]
 		runVS = runVS[:0]
 		var wErr error
-		mErr := oocMergeKVRuns(store, group, func(r OOCRowKV) {
+		mErr := store.mergeKVRuns(group, func(r OOCRowKV) {
 			if wErr != nil {
 				return
 			}
@@ -377,7 +376,7 @@ func OOCExternalSortInt64(
 	}
 
 	st.MergePasses++
-	mErr := oocMergeKVRuns(store, runs, func(r OOCRowKV) {
+	mErr := store.mergeKVRuns(runs, func(r OOCRowKV) {
 		emit(r)
 		st.RowsOut++
 	})
@@ -390,7 +389,7 @@ func OOCExternalSortInt64(
 	return st, mErr
 }
 
-func oocMergeKVRuns(store *OOCSpillStore, runs []*OOCSpillFile, emit func(OOCRowKV)) error {
+func (store *OOCSpillStore) mergeKVRuns(runs []*OOCSpillFile, emit func(OOCRowKV)) error {
 	k := len(runs)
 	if k == 0 {
 		return nil
@@ -473,11 +472,10 @@ func oocMergeKVRuns(store *OOCSpillStore, runs []*OOCSpillFile, emit func(OOCRow
 	}
 }
 
-// OOCExternalSortGermanStrings sorts an arbitrary-size stream of prefix-normalized
+// ExternalSortGermanStrings sorts an arbitrary-size stream of prefix-normalized
 // German strings strictly inside store.Budget(), using VSP1 runs and a k-way
 // loser-tree streaming merge.
-func OOCExternalSortGermanStrings(
-	store *OOCSpillStore,
+func (store *OOCSpillStore) ExternalSortGermanStrings(
 	stream func(yield func(OOCGermanRow) bool) error,
 	emit func(OOCGermanRow),
 ) (st OOCExecStats, err error) {
@@ -594,7 +592,7 @@ func OOCExternalSortGermanStrings(
 		}
 		var chunk []OOCGermanRow
 		var wErr error
-		mErr := oocMergeGStrRuns(store, group, func(r OOCGermanRow) {
+		mErr := store.mergeGStrRuns(group, func(r OOCGermanRow) {
 			if wErr != nil {
 				return
 			}
@@ -626,7 +624,7 @@ func OOCExternalSortGermanStrings(
 	}
 
 	st.MergePasses++
-	mErr := oocMergeGStrRuns(store, runs, func(r OOCGermanRow) {
+	mErr := store.mergeGStrRuns(runs, func(r OOCGermanRow) {
 		emit(r)
 		st.RowsOut++
 	})
@@ -639,7 +637,7 @@ func OOCExternalSortGermanStrings(
 	return st, mErr
 }
 
-func oocMergeGStrRuns(store *OOCSpillStore, runs []*OOCSpillFile, emit func(OOCGermanRow)) error {
+func (store *OOCSpillStore) mergeGStrRuns(runs []*OOCSpillFile, emit func(OOCGermanRow)) error {
 	k := len(runs)
 	if k == 0 {
 		return nil

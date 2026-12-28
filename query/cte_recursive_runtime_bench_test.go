@@ -22,7 +22,7 @@ func TestRecursiveCTEWarmedExecutionZeroAlloc(t *testing.T) {
 			panic(err)
 		}
 		result, err := runtime.execute(
-			descriptor, fromRelationSpool(&input), &frame, options,
+			descriptor, input.source(), &frame, options,
 		)
 		if err != nil {
 			panic(err)
@@ -69,7 +69,7 @@ func TestRecursiveCTEBaseDeltaWarmedExecutionZeroAlloc(t *testing.T) {
 			panic(err)
 		}
 		result, err := runtime.execute(
-			descriptor, fromRelationSpool(&base), &frame, options,
+			descriptor, base.source(), &frame, options,
 		)
 		if err != nil {
 			panic(err)
@@ -102,7 +102,7 @@ func BenchmarkRecursiveCTEWarmedExecution(b *testing.B) {
 			b.Fatal(err)
 		}
 		result, err := runtime.execute(
-			descriptor, fromRelationSpool(&input), &frame, options,
+			descriptor, input.source(), &frame, options,
 		)
 		if err != nil {
 			b.Fatal(err)

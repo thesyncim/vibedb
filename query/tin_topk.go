@@ -60,7 +60,7 @@ type tinTopKSpec struct {
 // bindScorePlan, where the finished plan, the scalar program, and the numbered
 // ==> slot are all visible; match is the bound slot's predicate, and
 // scoreDepOnly is the p.columns index used exclusively by SCORE() (or -1).
-func decideTinTopK(s *Statement, p *plan, r *statementScalar, match *compiledPredicate, scoreDepOnly int) tinTopKSpec {
+func (s *Statement) decideTinTopK(p *plan, r *statementScalar, match *compiledPredicate, scoreDepOnly int) tinTopKSpec {
 	if r == nil || r.ordered == nil || r.ordered.having != nil || len(r.ordered.order) != 1 {
 		return tinTopKSpec{}
 	}
@@ -99,7 +99,7 @@ func decideTinTopK(s *Statement, p *plan, r *statementScalar, match *compiledPre
 	if p.where == nil || match == nil || match.slot < 0 {
 		return tinTopKSpec{}
 	}
-	foundMatch, hasResidual := classifyTinWhere(p.where, match, forJoin)
+	foundMatch, hasResidual := p.where.classifyTinWhere(match, forJoin)
 	if !foundMatch {
 		return tinTopKSpec{}
 	}
@@ -108,7 +108,7 @@ func decideTinTopK(s *Statement, p *plan, r *statementScalar, match *compiledPre
 	}
 	skipCol, skipVal := -1, -1
 	if scoreDepOnly >= 0 && scoreDepOnly < len(p.columns) && p.columns[scoreDepOnly].value == match.col &&
-		canSkipTinScoreValue(p, match, scoreDepOnly, forJoin) {
+		p.canSkipTinScoreValue(match, scoreDepOnly, forJoin) {
 		skipCol, skipVal = scoreDepOnly, match.col
 	}
 	return tinTopKSpec{
@@ -128,7 +128,7 @@ func decideTinTopK(s *Statement, p *plan, r *statementScalar, match *compiledPre
 // is a required top-level conjunct (never inside OR or NOT) and reports whether
 // any additional local driving-side residual predicates exist. Join membership
 // leaves (predInBound / predSQLInBound) are excluded when allowJoinBound is set.
-func classifyTinWhere(pd, match *compiledPredicate, allowJoinBound bool) (foundMatch, hasResidual bool) {
+func (pd *compiledPredicate) classifyTinWhere(match *compiledPredicate, allowJoinBound bool) (foundMatch, hasResidual bool) {
 	if pd == nil {
 		return false, false
 	}
@@ -137,7 +137,7 @@ func classifyTinWhere(pd, match *compiledPredicate, allowJoinBound bool) (foundM
 	}
 	if pd.kind == predAnd {
 		for _, kid := range pd.kids {
-			fm, hr := classifyTinWhere(kid, match, allowJoinBound)
+			fm, hr := kid.classifyTinWhere(match, allowJoinBound)
 			if fm {
 				foundMatch = true
 			}
@@ -156,7 +156,7 @@ func classifyTinWhere(pd, match *compiledPredicate, allowJoinBound bool) (foundM
 // canSkipTinScoreValue reports whether match.col is referenced exclusively by
 // match and the single hidden SCORE() column at skipCol, allowing durable
 // pre-scored Top-K paths to skip decoding/copying the full text column.
-func canSkipTinScoreValue(p *plan, match *compiledPredicate, skipCol int, forJoin bool) bool {
+func (p *plan) canSkipTinScoreValue(match *compiledPredicate, skipCol int, forJoin bool) bool {
 	if forJoin && p.joins[0].outerPath == match.col {
 		return false
 	}
@@ -168,10 +168,10 @@ func canSkipTinScoreValue(p *plan, match *compiledPredicate, skipCol int, forJoi
 			return false
 		}
 	}
-	return !predUsesValueColOtherThan(p.where, match, match.col)
+	return !p.where.usesValueColOtherThan(match, match.col)
 }
 
-func predUsesValueColOtherThan(pd, skip *compiledPredicate, col int) bool {
+func (pd *compiledPredicate) usesValueColOtherThan(skip *compiledPredicate, col int) bool {
 	if pd == nil || pd == skip {
 		return false
 	}
@@ -187,7 +187,7 @@ func predUsesValueColOtherThan(pd, skip *compiledPredicate, col int) bool {
 		}
 	}
 	for _, kid := range pd.kids {
-		if predUsesValueColOtherThan(kid, skip, col) {
+		if kid.usesValueColOtherThan(skip, col) {
 			return true
 		}
 	}
@@ -201,7 +201,7 @@ func predUsesValueColOtherThan(pd, skip *compiledPredicate, col int) bool {
 // reusing it on that path. The tin build is pinned to the executing
 // snapshot's own state, so the ranking describes exactly the rows the scan
 // would visit; the downstream ==> recheck still verdicts every survivor.
-func applyTinTopK(w *Workspace, spec tinTopKSpec) bool {
+func (w *Workspace) applyTinTopK(spec tinTopKSpec) bool {
 	if spec.hasResidual || spec.forJoin {
 		return false
 	}

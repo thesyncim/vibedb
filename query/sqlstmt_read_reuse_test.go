@@ -38,7 +38,7 @@ func TestReadReuseKeepsOwnedPathsAndDropsErrors(t *testing.T) {
 			t.Fatal("path cache tail retained state")
 		}
 	}
-	count, ok := readReuseCompilerBytes(&c)
+	count, ok := c.readReuseBytes()
 	if !ok || count <= int64(unsafe.Sizeof(c))+readReuseStatementSliceBytes(c.paths.entries) {
 		t.Fatal("path backing omitted from retained bytes")
 	}
@@ -80,7 +80,7 @@ func TestStatementResetReadBindingsForReuseRebindsLikeFresh(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reused bind %d: %v", id, err)
 		}
-		reused := cursorKey(statement, reusedCursor)
+		reused := statement.cursorKey(reusedCursor)
 
 		fresh, err := PrepareStatement(source)
 		if err != nil {
@@ -92,7 +92,7 @@ func TestStatementResetReadBindingsForReuseRebindsLikeFresh(t *testing.T) {
 			fresh.Release()
 			t.Fatalf("fresh bind %d: %v", id, err)
 		}
-		want := cursorKey(fresh, freshCursor)
+		want := fresh.cursorKey(freshCursor)
 		fresh.Release()
 		if reused != want {
 			t.Fatalf("bind %d reused result %q, fresh result %q", id, reused, want)
@@ -143,7 +143,7 @@ func TestStatementReadReuseAlternatesNullTypesLimitsAndErrors(t *testing.T) {
 				if fmt.Sprint(gotErr) != fmt.Sprint(wantErr) {
 					t.Fatalf("args=%v reused error=%v fresh error=%v", args, gotErr, wantErr)
 				}
-				if gotErr == nil && cursorKey(statement, got) != cursorKey(fresh, want) {
+				if gotErr == nil && statement.cursorKey(got) != fresh.cursorKey(want) {
 					t.Fatalf("args=%v reused result differs", args)
 				}
 				fresh.Release()
@@ -252,7 +252,7 @@ func TestStatementReadReuseSmallLargeSmallRecovery(t *testing.T) {
 			exec.Release()
 			t.Fatalf("bind %v: %v", value, err)
 		}
-		got := cursorKey(statement, cursor)
+		got := statement.cursorKey(cursor)
 		exec.Release()
 		if _, ok := statement.ResetReadBindingsForReuse(); !ok {
 			t.Fatalf("reset after %v declined", value)

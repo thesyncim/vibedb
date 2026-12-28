@@ -155,7 +155,7 @@ func BenchmarkLane31JBytesCompare(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		if bytesCompare(a, c) >= 0 {
+		if bytes.Compare(a, c) >= 0 {
 			b.Fatal("unexpected")
 		}
 	}

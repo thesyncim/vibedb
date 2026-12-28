@@ -840,7 +840,7 @@ func (p *plan) tryRunFastIntGroups(
 			g.groups[i] = fastIntGroupEntry{key: hg.Key, count: int(hg.Count), sum: hg.Sum}
 		}
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 
@@ -861,7 +861,7 @@ func (p *plan) tryRunFastIntGroups(
 			return Result{}, ExecStats{}, true, err
 		}
 	}
-	if err := prepareResult(&e.Result, p, outRows); err != nil {
+	if err := e.Result.prepare(p, outRows); err != nil {
 		return Result{}, ExecStats{}, true, err
 	}
 	for colIdx, col := range p.columns {

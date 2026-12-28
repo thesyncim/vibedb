@@ -539,18 +539,18 @@ func vecTopKSpool(
 		heap[i] = i
 	}
 	for i := k/2 - 1; i >= 0; i-- {
-		siftDownSpool(input, keys, heap, i, k)
+		input.siftDown(keys, heap, i, k)
 	}
 	for i := k; i < n; i++ {
 		if compareSpoolTopK(input, keys, i, heap[0]) >= 0 {
 			continue
 		}
 		heap[0] = i
-		siftDownSpool(input, keys, heap, 0, k)
+		input.siftDown(keys, heap, 0, k)
 	}
 	for end := k - 1; end > 0; end-- {
 		heap[0], heap[end] = heap[end], heap[0]
-		siftDownSpool(input, keys, heap, 0, end)
+		input.siftDown(keys, heap, 0, end)
 	}
 	dst = append(dst, heap...)
 	if sc != nil {
@@ -576,7 +576,7 @@ func compareSpoolTopK(input *relationSpool, keys []windowOrderKey, left, right i
 	return 0
 }
 
-func siftDownSpool(input *relationSpool, keys []windowOrderKey, heap []int, root, n int) {
+func (input *relationSpool) siftDown(keys []windowOrderKey, heap []int, root, n int) {
 	for {
 		child := root*2 + 1
 		if child >= n {
@@ -684,7 +684,7 @@ func vecTopKSelectScalars(
 		return selected, false, nil
 	}
 	if cancel != nil {
-		if err := cancellationError(cancel); err != nil {
+		if err := cancel.err(); err != nil {
 			return nil, true, err
 		}
 	}
@@ -709,7 +709,7 @@ func vecTopKSelectScalars(
 		// Stop early if k nulls already fill the output.
 		for i := range n {
 			if cancel != nil && i&4095 == 0 {
-				if err := cancellationCheckpoint(cancel, i); err != nil {
+				if err := cancel.checkpoint(i); err != nil {
 					return nil, true, err
 				}
 			}
@@ -789,7 +789,7 @@ func vecTopKSelectScalars(
 		heap = heap[:0]
 		for i := range n {
 			if cancel != nil && i&4095 == 0 {
-				if err := cancellationCheckpoint(cancel, i); err != nil {
+				if err := cancel.checkpoint(i); err != nil {
 					return nil, true, err
 				}
 			}
@@ -847,7 +847,7 @@ func vecTopKSelectScalars(
 	hasFullNulls := false
 	for i := range n {
 		if cancel != nil && i&4095 == 0 {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return nil, true, err
 			}
 		}

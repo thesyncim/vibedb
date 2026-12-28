@@ -171,7 +171,7 @@ func TestPredicateSelectSpanAndCancelableMultiSpan(t *testing.T) {
 
 	var scratch evalScratch
 	var cancel CancelFlag
-	got, err := selectSpanCancelable(pred, nil, cols, 0, numRows, &scratch, &cancel)
+	got, err := pred.selectSpanCancelable(nil, cols, 0, numRows, &scratch, &cancel)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestPredicateSelectSpanAndCancelableMultiSpan(t *testing.T) {
 
 	// Armed CancelFlag must abort immediately.
 	cancel.Cancel()
-	if _, err := selectSpanCancelable(pred, nil, cols, 0, numRows, &scratch, &cancel); err == nil {
+	if _, err := pred.selectSpanCancelable(nil, cols, 0, numRows, &scratch, &cancel); err == nil {
 		t.Fatal("expected cancellation error")
 	}
 }

@@ -308,7 +308,7 @@ func (pool *filePool) work(at int) {
 		if batch.docs == nil && batch.span == nil {
 			return
 		}
-		if err := cancellationError(job.cancel); err != nil {
+		if err := job.cancel.err(); err != nil {
 			pool.stopped.Store(true)
 			pool.partials <- filePartial{seq: batch.seq, err: err}
 			continue
@@ -366,7 +366,7 @@ func (c *scanContext) Done() <-chan struct{}       { return nil }
 func (c *scanContext) Value(any) any               { return nil }
 
 func (c *scanContext) Err() error {
-	if err := cancellationError(c.job.cancel); err != nil {
+	if err := c.job.cancel.err(); err != nil {
 		c.stopped.Store(true)
 		return err
 	}
@@ -447,7 +447,7 @@ func (pool *filePool) scanRows(sink tableaccess.Sink) {
 	ctx := (*scanContext)(pool)
 	err := reader.Scan(ctx, span, nil, job.opts.batchRows, sink)
 	if err == nil {
-		err = cancellationError(job.cancel)
+		err = job.cancel.err()
 	}
 	st.out.err = err
 

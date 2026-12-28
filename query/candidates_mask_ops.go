@@ -783,10 +783,10 @@ func (p *compiledPredicate) collectRangeBounds(
 			}
 		}
 		if hasLo && orLo != nil {
-			mergeTighterLower(orLo, orLoVal, orLoInc, lower, lowerValue, lowerInc)
+			orLo.mergeTighterLower(orLoVal, orLoInc, lower, lowerValue, lowerInc)
 		}
 		if hasHi && orHi != nil {
-			mergeTighterUpper(orHi, orHiVal, orHiInc, upper, upperValue, upperInc)
+			orHi.mergeTighterUpper(orHiVal, orHiInc, upper, upperValue, upperInc)
 		}
 		return
 	case predCmp, predCmpBound:
@@ -806,18 +806,17 @@ func (p *compiledPredicate) collectRangeBounds(
 		}
 		switch p.op {
 		case Gt, Ge:
-			mergeTighterLower(p, value, p.op == Ge, lower, lowerValue, lowerInc)
+			p.mergeTighterLower(value, p.op == Ge, lower, lowerValue, lowerInc)
 		case Lt, Le:
-			mergeTighterUpper(p, value, p.op == Le, upper, upperValue, upperInc)
+			p.mergeTighterUpper(value, p.op == Le, upper, upperValue, upperInc)
 		case Eq:
-			mergeTighterLower(p, value, true, lower, lowerValue, lowerInc)
-			mergeTighterUpper(p, value, true, upper, upperValue, upperInc)
+			p.mergeTighterLower(value, true, lower, lowerValue, lowerInc)
+			p.mergeTighterUpper(value, true, upper, upperValue, upperInc)
 		}
 	}
 }
 
-func mergeTighterLower(
-	cand *compiledPredicate,
+func (cand *compiledPredicate) mergeTighterLower(
 	candVal scalar,
 	candInc bool,
 	lower **compiledPredicate,
@@ -834,8 +833,7 @@ func mergeTighterLower(
 	}
 }
 
-func mergeTighterUpper(
-	cand *compiledPredicate,
+func (cand *compiledPredicate) mergeTighterUpper(
 	candVal scalar,
 	candInc bool,
 	upper **compiledPredicate,

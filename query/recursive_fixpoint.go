@@ -272,7 +272,7 @@ func (f *RecursiveFixpoint) Run(
 			result = RecursiveResult{}
 		}
 	}()
-	if err = cancellationError(f.options.cancel); err != nil {
+	if err = f.options.cancel.err(); err != nil {
 		return RecursiveResult{}, err
 	}
 
@@ -289,7 +289,7 @@ func (f *RecursiveFixpoint) Run(
 
 	iterations := 0
 	for delta.view.rows != 0 {
-		if err = cancellationError(f.options.cancel); err != nil {
+		if err = f.options.cancel.err(); err != nil {
 			return RecursiveResult{}, err
 		}
 		if f.options.maxIterations >= 0 && iterations >= f.options.maxIterations {
@@ -312,7 +312,7 @@ func (f *RecursiveFixpoint) Run(
 			return RecursiveResult{}, err
 		}
 	}
-	if err = cancellationError(f.options.cancel); err != nil {
+	if err = f.options.cancel.err(); err != nil {
 		return RecursiveResult{}, err
 	}
 	return RecursiveResult{
@@ -323,7 +323,7 @@ func (f *RecursiveFixpoint) Run(
 
 func (f *RecursiveFixpoint) publishWorking(iteration int) (RecursiveDelta, error) {
 	if f.working.rows == 0 {
-		return RecursiveDelta{}, cancellationError(f.options.cancel)
+		return RecursiveDelta{}, f.options.cancel.err()
 	}
 	start := f.result.rows
 	rows := f.working.rows
@@ -336,7 +336,7 @@ func (f *RecursiveFixpoint) publishWorking(iteration int) (RecursiveDelta, error
 	f.working.reset()
 	return RecursiveDelta{view: recursiveView{
 		spool: &f.result, start: start, rows: rows,
-	}, iteration: iteration}, cancellationError(f.options.cancel)
+	}, iteration: iteration}, f.options.cancel.err()
 }
 
 // Release drops every high-water allocation retained by f. A later Run starts
@@ -405,7 +405,7 @@ func (a *RecursiveAppender) Checkpoint() error {
 	if a.err != nil {
 		return a.err
 	}
-	a.err = cancellationError(a.fixpoint.options.cancel)
+	a.err = a.fixpoint.options.cancel.err()
 	return a.err
 }
 
@@ -425,7 +425,7 @@ func (a *RecursiveAppender) AppendRow(row []Cell) error {
 }
 
 func (f *RecursiveFixpoint) appendRow(row []Cell, iteration int) error {
-	if err := cancellationError(f.options.cancel); err != nil {
+	if err := f.options.cancel.err(); err != nil {
 		return err
 	}
 	if len(row) != f.options.columns {
@@ -502,11 +502,11 @@ func (f *RecursiveFixpoint) admitIterationAndRows(iteration, additional int) err
 		return &RecursiveDepthError{Iteration: iteration, Limit: f.options.maxIterations}
 	}
 	if f.options.maxRows >= 0 {
-		working, ok := checkedRecursiveAdd(f.working.rows, additional)
+		working, ok := checkedSizeAdd(f.working.rows, additional)
 		if !ok {
 			return ErrRecursiveSize
 		}
-		rows, ok := checkedRecursiveAdd(f.result.rows, working)
+		rows, ok := checkedSizeAdd(f.result.rows, working)
 		if !ok {
 			return ErrRecursiveSize
 		}

@@ -400,7 +400,7 @@ func (l *statementLateral) keepRightRow(
 		}
 	}
 	if g.having == nil {
-		return true, cancellationError(cancel)
+		return true, cancel.err()
 	}
 	value, err := l.evalHaving(join, cursor, g.having, cancel)
 	return value == triTrue, err
@@ -416,7 +416,7 @@ func (l *statementLateral) evalHaving(
 	case sqlast.ExprAnd:
 		out := triTrue
 		for i := range node.kids {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			value, err := l.evalHaving(join, cursor, &node.kids[i], cancel)
@@ -431,7 +431,7 @@ func (l *statementLateral) evalHaving(
 	case sqlast.ExprOr:
 		out := triFalse
 		for i := range node.kids {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			value, err := l.evalHaving(join, cursor, &node.kids[i], cancel)
@@ -485,7 +485,7 @@ func (l *statementLateral) evalHaving(
 		}
 		out = triFalse
 		for i := range node.list {
-			if err := cancellationCheckpoint(cancel, i); err != nil {
+			if err := cancel.checkpoint(i); err != nil {
 				return triFalse, err
 			}
 			literal, known, err := join.joinOperand(node.list[i], l.args)
@@ -509,7 +509,7 @@ func (l *statementLateral) evalHaving(
 	if node.negated {
 		out = notTri(out)
 	}
-	return out, cancellationError(cancel)
+	return out, cancel.err()
 }
 
 func (l *statementLateral) havingScalar(
@@ -587,7 +587,7 @@ func (l *statementLateral) aggregateOutputCell(
 		if count == 0 || !output.order.accepts(value.kind) {
 			return nullCell(), nil
 		}
-		return cellFromScalar(value), cancellationError(cancel)
+		return cellFromScalar(value), cancel.err()
 	case sqlast.AggSum, sqlast.AggAvg:
 		if count == 0 || value.kind != kindNumber {
 			return nullCell(), nil
@@ -607,7 +607,7 @@ func (g *lateralGroupProgram) repeatNumber(
 	kind sqlast.AggKind,
 	cancel *CancelFlag,
 ) (Cell, error) {
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return Cell{}, err
 	}
 	if g.acc.num != nil {
@@ -624,13 +624,11 @@ func (g *lateralGroupProgram) repeatNumber(
 	number.n = count
 	g.acc.dscale = scalarDisplayScale(value)
 	if count > 1 {
-		if err := lateralMultiplyDecimal(
-			&number.sum, count, &g.acc.lease, &g.exact.aggregateBudget,
-		); err != nil {
+		if err := number.sum.multiplyLateralCount(count, &g.acc.lease, &g.exact.aggregateBudget); err != nil {
 			return Cell{}, err
 		}
 	}
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return Cell{}, err
 	}
 	g.exact.aggregateOut = g.exact.aggregateOut[:0]
@@ -640,8 +638,7 @@ func (g *lateralGroupProgram) repeatNumber(
 	return g.exact.exactSumCell(&g.acc)
 }
 
-func lateralMultiplyDecimal(
-	sum *decimalSum,
+func (sum *decimalSum) multiplyLateralCount(
 	count int,
 	lease *aggregateLease,
 	budget *aggregateBudget,

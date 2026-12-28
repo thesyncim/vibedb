@@ -53,8 +53,7 @@ func (ext *statementExtAgg) appendZeroStates(
 	budget *intermediateBudget,
 	charged *int64,
 ) error {
-	if err := reserveExtIntermediate(
-		budget, charged, "extended aggregate state",
+	if err := budget.reserveExt(charged, "extended aggregate state",
 		saturatedProduct(int64(n), extAggStateBytes),
 	); err != nil {
 		return err
@@ -106,7 +105,7 @@ func (s *Statement) runExtAggIntoFrame(
 		return Cursor{}, 0, err
 	}
 	cancel := e.Options.Cancel
-	if err := cancellationError(cancel); err != nil {
+	if err := cancel.err(); err != nil {
 		return Cursor{}, 0, err
 	}
 	if cur, handled, retained, herr := s.tryRunMultiColumnarTimeBucketInto(e, src, args, frame, rootIntermediate, resRows, resBytes); handled {
@@ -117,7 +116,7 @@ func (s *Statement) runExtAggIntoFrame(
 	var charged int64
 	var inputCharged int64
 	releaseAll := func() {
-		clearExecBorrowedViews(&ext.inExec)
+		ext.inExec.clearBorrowedViews()
 		ext.input.releaseRelations(frame)
 		if inputCharged > 0 {
 			budget.release(inputCharged)
@@ -222,7 +221,7 @@ func (s *Statement) runExtAggIntoFrame(
 				for _, colIdx := range ext.groupCols {
 					keyBytes = saturatedBytes(keyBytes, ownCellPayloadBytes(cursor.Cell(colIdx)))
 				}
-				if err := reserveExtIntermediate(budget, &charged, "extended aggregate group keys", keyBytes); err != nil {
+				if err := budget.reserveExt(&charged, "extended aggregate group keys", keyBytes); err != nil {
 					releaseAll()
 					return Cursor{}, 0, err
 				}
@@ -317,7 +316,7 @@ func (s *Statement) runExtAggIntoFrame(
 				}
 			case sqlast.AggMin:
 				if !st.hasMin || extExtremeReplaces(sqlast.AggMin, ExtremeOrderOf(sp.argType), cell, st.minCell) {
-					if err := reserveExtIntermediate(budget, &charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
+					if err := budget.reserveExt(&charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
 						releaseAll()
 						return Cursor{}, 0, err
 					}
@@ -326,7 +325,7 @@ func (s *Statement) runExtAggIntoFrame(
 				}
 			case sqlast.AggMax:
 				if !st.hasMax || extExtremeReplaces(sqlast.AggMax, ExtremeOrderOf(sp.argType), cell, st.maxCell) {
-					if err := reserveExtIntermediate(budget, &charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
+					if err := budget.reserveExt(&charged, "extended aggregate extrema", ownCellPayloadBytes(cell)); err != nil {
 						releaseAll()
 						return Cursor{}, 0, err
 					}
@@ -340,8 +339,7 @@ func (s *Statement) runExtAggIntoFrame(
 				} else {
 					segBytes = resultCellPayloadBytes(cell)
 				}
-				if err := reserveExtIntermediate(
-					budget, &charged, "extended aggregate string_agg",
+				if err := budget.reserveExt(&charged, "extended aggregate string_agg",
 					saturatedBytes(extAggStrNodeBytes, segBytes),
 				); err != nil {
 					releaseAll()
@@ -369,8 +367,7 @@ func (s *Statement) runExtAggIntoFrame(
 				}
 				st.strTail = nodeID
 			case sqlast.AggArrayAgg, sqlast.AggJsonAgg:
-				if err := reserveExtIntermediate(
-					budget, &charged, "extended aggregate table",
+				if err := budget.reserveExt(&charged, "extended aggregate table",
 					saturatedBytes(extAggElemNodeBytes, ownCellPayloadBytes(cell)),
 				); err != nil {
 					releaseAll()
@@ -420,7 +417,7 @@ func (s *Statement) runExtAggIntoFrame(
 
 	// Input cursor is fully consumed; release input buffers and intermediate charge
 	// before materializing finalized group rows.
-	clearExecBorrowedViews(&ext.inExec)
+	ext.inExec.clearBorrowedViews()
 	ext.input.releaseRelations(frame)
 	if inputCharged > 0 {
 		budget.release(inputCharged)
@@ -442,7 +439,7 @@ func (s *Statement) runExtAggIntoFrame(
 		saturatedProduct(int64(totalFinal), resultCellBytes),
 		saturatedProduct(int64(numGroups), int32Bytes),
 	)
-	if err := reserveExtIntermediate(budget, &charged, "extended aggregate output staging", finalBytes); err != nil {
+	if err := budget.reserveExt(&charged, "extended aggregate output staging", finalBytes); err != nil {
 		releaseAll()
 		return Cursor{}, 0, err
 	}
@@ -453,7 +450,7 @@ func (s *Statement) runExtAggIntoFrame(
 	}
 
 	for g := range numGroups {
-		if err := cancellationCheckpoint(cancel, g); err != nil {
+		if err := cancel.checkpoint(g); err != nil {
 			releaseAll()
 			return Cursor{}, 0, err
 		}
@@ -478,7 +475,7 @@ func (s *Statement) runExtAggIntoFrame(
 				return Cursor{}, 0, err
 			}
 			if added := int64(len(ext.valArena) - beforeArena); added > 0 {
-				if err := reserveExtIntermediate(budget, &charged, "extended aggregate finalized values", added); err != nil {
+				if err := budget.reserveExt(&charged, "extended aggregate finalized values", added); err != nil {
 					releaseAll()
 					return Cursor{}, 0, err
 				}
@@ -559,12 +556,12 @@ func (s *Statement) runExtAggIntoFrame(
 				return Cursor{}, 0, err
 			}
 		} else {
-			if err := cancellationError(cancel); err != nil {
+			if err := cancel.err(); err != nil {
 				releaseAll()
 				return Cursor{}, 0, err
 			}
 			slices.SortStableFunc(surviving, cmpGroup)
-			if err := cancellationError(cancel); err != nil {
+			if err := cancel.err(); err != nil {
 				releaseAll()
 				return Cursor{}, 0, err
 			}

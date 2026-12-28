@@ -93,7 +93,7 @@ func (s *colStore) add(vec func(i int) *colVec, n int) {
 					continue
 				}
 				out[r] = int64(len(c.dict))
-				c.dict = append(c.dict, colCopyString(&s.arena, v.dict[code]))
+				c.dict = append(c.dict, s.arena.copyColString(v.dict[code]))
 			}
 			continue
 		}
@@ -108,7 +108,7 @@ func (s *colStore) add(vec func(i int) *colVec, n int) {
 			}
 			if c.known[code] < 0 {
 				c.known[code] = int64(len(c.dict))
-				c.dict = append(c.dict, colCopyString(&s.arena, v.dict[code]))
+				c.dict = append(c.dict, s.arena.copyColString(v.dict[code]))
 			}
 			out[r] = c.known[code]
 		}

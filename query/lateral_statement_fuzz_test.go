@@ -21,7 +21,7 @@ func FuzzLateralComparisonReversal(f *testing.F) {
 		got := acceptSign(compareScalar(
 			joinNumberScalar([]byte(fmt.Sprint(right))),
 			joinNumberScalar([]byte(fmt.Sprint(left))),
-		), Op(lateralReverseComparison(op)))
+		), Op(reverseSQLCmpOp(op)))
 		want := acceptSign(compareScalar(
 			joinNumberScalar([]byte(fmt.Sprint(left))),
 			joinNumberScalar([]byte(fmt.Sprint(right))),

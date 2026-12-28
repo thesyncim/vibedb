@@ -74,7 +74,7 @@ func resultKey(r Result) string {
 // after HAVING, OFFSET, and a cursor-applied LIMIT. It deliberately reads
 // through Cursor.Cell rather than the Result, so a hidden HAVING column would
 // show up as a difference rather than being quietly skipped by the comparison.
-func cursorKey(s *Statement, c Cursor) string {
+func (s *Statement) cursorKey(c Cursor) string {
 	var b strings.Builder
 	for _, name := range s.Columns() {
 		b.WriteByte('|')
@@ -98,7 +98,7 @@ func runStatement(t testing.TB, s *Statement, src Source, args ...any) string {
 	if err != nil {
 		t.Fatalf("RunInto(%q): %v", s.SQL(), err)
 	}
-	return cursorKey(s, cursor)
+	return s.cursorKey(cursor)
 }
 
 // TestSQLMatchesBuilder is the lowering differential: a prepared statement must

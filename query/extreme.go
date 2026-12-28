@@ -196,7 +196,7 @@ func (a *aggAcc) replaceExtreme(n *numberAcc, value scalar, count int, b *aggreg
 	if err := a.lease.reserve(b, aggregateAccBaseBytes+int64(size)); err != nil {
 		return err
 	}
-	copyAggregateExtreme(n, value)
+	n.copyExtreme(value)
 	n.n += count
 	return nil
 }
@@ -238,8 +238,8 @@ func (a *aggAcc) mergeExtreme(kind aggKind, o ExtremeOrder, src *aggAcc, b *aggr
 	return a.foldExtreme(kind, o, value, count, b)
 }
 
-// copyAggregateExtreme makes src the accumulator's owned extreme.
-func copyAggregateExtreme(dst *numberAcc, src scalar) {
+// copyExtreme makes src the accumulator's owned extreme.
+func (dst *numberAcc) copyExtreme(src scalar) {
 	dst.keyOK = false
 	if src.kind == kindString {
 		dst.owned = append(dst.owned[:0], src.sval...)

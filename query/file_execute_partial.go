@@ -102,7 +102,7 @@ func (p *plan) makeFilePartial(
 	mode filePartialMode,
 ) filePartial {
 	part := filePartial{seq: batch.seq}
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		part.err = err
 		return part
 	}
@@ -149,7 +149,7 @@ func (p *plan) makeFilePartial(
 		w.text = w.text[:0]
 		count := 0
 		for row, raw := range raws {
-			if err := cancellationCheckpoint(w.cancel, row); err != nil {
+			if err := w.cancel.checkpoint(row); err != nil {
 				part.err = err
 				return part
 			}
@@ -176,7 +176,7 @@ func (p *plan) makeFilePartial(
 // index points ctx at rows, parsed into docs.
 func (ctx *execCtx) index(rows *tableaccess.RowBatch, docs *store.Segment, w *Workspace) error {
 	for row := range rows.Len() {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			return err
 		}
 		if _, err := docs.Append(rows.Doc(row)); err != nil {
@@ -201,7 +201,7 @@ func (p *plan) reduceFilePartial(
 	mode filePartialMode,
 ) filePartial {
 	ctx := &w.ctx
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		part.err = err
 		return part
 	}
@@ -235,7 +235,7 @@ func (p *plan) reduceFilePartial(
 		prev := slot.groups
 		groups := prev[:len(part.groups)]
 		for at, row := range selected {
-			if err := cancellationCheckpoint(w.cancel, at); err != nil {
+			if err := w.cancel.checkpoint(at); err != nil {
 				part.err = err
 				return part
 			}
@@ -258,9 +258,7 @@ func (p *plan) reduceFilePartial(
 					return part
 				}
 				g := fileGroup{key: key, first: batch.base + uint64(row)}
-				g.scalars, g.bytes, arenaErr = ownScalars(
-					arena, ctx, row, nil, nil, p.groupCols,
-				)
+				g.scalars, g.bytes, arenaErr = arena.ownScalars(ctx, row, nil, nil, p.groupCols)
 				if arenaErr != nil {
 					part.err = arenaErr
 					return part
@@ -323,7 +321,7 @@ func (p *plan) makeFileRawScalarPartial(
 	w.text = w.text[:0]
 	count := 0
 	for row := range batch.docs.Len() {
-		if err := cancellationCheckpoint(w.cancel, row); err != nil {
+		if err := w.cancel.checkpoint(row); err != nil {
 			part.err = err
 			return part, true
 		}

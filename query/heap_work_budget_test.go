@@ -212,8 +212,8 @@ func TestHeapRowAdmissionTracksRequiredBytesAcrossWorkerWidths(t *testing.T) {
 		t.Fatal(err)
 	}
 	const rows = 1024
-	oneWorker := heapRowFixedBytes(compiled, rows, heapWorkSnapshot, 1)
-	fourWorkers := heapRowFixedBytes(compiled, rows, heapWorkSnapshot, 4)
+	oneWorker := compiled.heapRowFixedBytes(rows, heapWorkSnapshot, 1)
+	fourWorkers := compiled.heapRowFixedBytes(rows, heapWorkSnapshot, 4)
 	if fourWorkers <= oneWorker {
 		t.Fatalf(
 			"fixture worker workspace did not grow: one=%d four=%d",

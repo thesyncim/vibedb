@@ -319,7 +319,7 @@ func (a *WindowPages) Next(e *Exec, n int) (Cursor, bool, error) {
 	}
 	e.Workspace.aggregateOut = e.Workspace.aggregateOut[:0]
 	for i := 0; i < rows; i++ {
-		if err := cancellationCheckpoint(e.Options.Cancel, i); err != nil {
+		if err := e.Options.Cancel.checkpoint(i); err != nil {
 			return Cursor{}, false, err
 		}
 		if err := a.write(e, in, i); err != nil {

@@ -554,7 +554,7 @@ func (d *spillDecoder) readAgg(kind aggKind, budget *aggregateBudget) (aggAcc, e
 		out.num = &numberAcc{n: int(numN)}
 		if kind == aggMin || kind == aggMax {
 			// The decoded extreme borrows the spill frame; the state owns a copy.
-			copyAggregateExtreme(out.num, extreme)
+			out.num.copyExtreme(extreme)
 		}
 		if !sumSet {
 			return out, nil

@@ -259,10 +259,6 @@ func (w *Workspace) activeHeapWorkBudget() *heapWorkBudget {
 	return &w.heapWorkBudget
 }
 
-func (w *Workspace) checkCanceled() error {
-	return cancellationError(w.cancel)
-}
-
 func (w *Workspace) admitDecodedText(bytes int) error {
 	if w.heapWorkParent == nil {
 		return w.heapWorkBudget.admitDecodedText(bytes)
@@ -635,18 +631,18 @@ func (p *plan) runInto(dst *Result, s *store.Segment, w *Workspace, workers int)
 // plan's ==> slots, as a primary-key point source does against its table's
 // durable snapshot.
 func (p *plan) runSegmentInto(dst *Result, s *store.Segment, w *Workspace, workers int, matchesBound bool) error {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	// A bare segment carries no index catalog, so ==> has nothing to parse
 	// against here unless the caller bound it from a snapshot.
 	if !matchesBound {
-		if err := rejectTinMatch(p, "a bare segment"); err != nil {
+		if err := p.rejectTinMatch("a bare segment"); err != nil {
 			return err
 		}
 	}
 	if p.hasLimit && p.limit == 0 && !p.requiresSQLDomainScan() {
-		return prepareResult(dst, p, 0)
+		return dst.prepare(p, 0)
 	}
 	if err := w.activeHeapWorkBudget().admitPlanner(
 		p, s.Len(), heapWorkSegment, s.Postings, 0,
@@ -661,7 +657,7 @@ func (p *plan) runSegmentInto(dst *Result, s *store.Segment, w *Workspace, worke
 	w.interner.Reset()
 
 	candidates := p.candidateRows(s, w)
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	if candidates == nil {
@@ -754,7 +750,7 @@ func (p *plan) runSegmentInto(dst *Result, s *store.Segment, w *Workspace, worke
 
 // emit reduces the selection to the result, whichever shape the plan has.
 func (p *plan) emit(dst *Result, ctx *execCtx, selected []int, w *Workspace) error {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	switch {
@@ -796,7 +792,7 @@ func (p *plan) filterSegmentRows(ctx *execCtx, w *Workspace, candidates, sourceR
 // named a single table; it is what a join clause resolves its inner
 // table out of, and a plan carrying one never reaches here without it.
 func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCatalog) error {
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
 	// An empty physical input cannot contribute a projected row. Binding has
@@ -805,7 +801,7 @@ func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCat
 	if snapshot.Len() == 0 && !p.grouped && !p.hasAggregate && len(p.joins) == 0 &&
 		len(p.marks) == 0 && !p.requiresSQLDomainScan() {
 		e.Stats = ExecStats{}
-		return prepareResult(&e.Result, p, 0)
+		return e.Result.prepare(p, 0)
 	}
 	e.Workspace.joinPairBudget.configure(-1)
 	if p.fanOutJoin >= 0 {
@@ -836,7 +832,7 @@ func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCat
 			return err
 		}
 		e.Stats = ExecStats{}
-		return prepareResult(&e.Result, p, 0)
+		return e.Result.prepare(p, 0)
 	}
 	if e.Workspace.liveComplex != nil {
 		if handled, err := p.tryRunLiveComplexSnapshot(e, snapshot, catalog); err != nil {
@@ -863,7 +859,7 @@ func (p *plan) runSnapshotInto(e *Exec, snapshot store.Snapshot, catalog heapCat
 	); err != nil {
 		return err
 	}
-	if err := e.Workspace.checkCanceled(); err != nil {
+	if err := e.Workspace.cancel.err(); err != nil {
 		return err
 	}
 	err := p.runSnapshotRowsWithStats(&e.Result, snapshot, catalog, &e.Workspace, e.Options.Workers, e.Options.TableStats)
@@ -876,7 +872,7 @@ func (p *plan) runSnapshotRows(dst *Result, snapshot store.Snapshot, catalog hea
 }
 
 func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, catalog heapCatalog, w *Workspace, workers int, tableStats planner.TableStatistic) error {
-	if err := w.checkCanceled(); err != nil {
+	if err := w.cancel.err(); err != nil {
 		return err
 	}
 	w.candidateUsed = 0
@@ -936,7 +932,7 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 	// the ranked survivors arrive in score order, so no candidate
 	// enumeration runs at all. Any decline falls through to the ordinary
 	// mask scan below, which resets the row list first.
-	topK := p.tinTopK.set && applyTinTopK(w, p.tinTopK)
+	topK := p.tinTopK.set && w.applyTinTopK(p.tinTopK)
 	if topK {
 		w.tinTopKPlan = p
 	}
@@ -950,12 +946,12 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 		if err != nil {
 			return err
 		}
-		if err := w.checkCanceled(); err != nil {
+		if err := w.cancel.err(); err != nil {
 			return err
 		}
 		candidateCount := 0
 		for i, mask := range masks {
-			if err := cancellationCheckpoint(w.cancel, i); err != nil {
+			if err := w.cancel.checkpoint(i); err != nil {
 				return err
 			}
 			candidateCount += bits.OnesCount64(mask.Bits)
@@ -985,7 +981,7 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 		w.storeRows = w.storeRows[:0]
 		if compact {
 			for i, mask := range masks {
-				if err := cancellationCheckpoint(w.cancel, i); err != nil {
+				if err := w.cancel.checkpoint(i); err != nil {
 					return err
 				}
 				for word := mask.Bits; word != 0; word &= word - 1 {
@@ -1064,7 +1060,7 @@ func (p *plan) runSnapshotRowsWithStats(dst *Result, snapshot store.Snapshot, ca
 		if err := ctx.extractSnapshotValues(p, snapshot, p.filterCols, w.storeRows, compact, &w.text, w); err != nil {
 			return err
 		}
-		if err := cancellationCheckpoint(w.cancel, ctx.rows); err != nil {
+		if err := w.cancel.checkpoint(ctx.rows); err != nil {
 			return err
 		}
 		selected = resize(w.selected[:0], ctx.rows)

@@ -803,15 +803,8 @@ func TestSQLScalarCaseUnsupportedPredicateAndDerivedResolutionArePositioned(t *t
 	_, err = PrepareStatement(undefined)
 	var column *RelationColumnError
 	if !errors.As(err, &column) || column.Pos != strings.Index(undefined, "missing") {
-		t.Fatalf("undefined CASE relation path = %T %v at %d", err, err, relationCasePos(column))
+		t.Fatalf("undefined CASE relation path = %T %v at %d", err, err, column.Position())
 	}
-}
-
-func relationCasePos(err *RelationColumnError) int {
-	if err == nil {
-		return -1
-	}
-	return err.Pos
 }
 
 func TestSQLScalarCasePreparedWarmZeroAllocAndBudgetRelease(t *testing.T) {
@@ -897,8 +890,13 @@ func TestSQLScalarCaseGroupedConstantCardinalityHeapAndDurable(t *testing.T) {
 		if runErr != nil {
 			t.Fatal(runErr)
 		}
-		if !cursor.Next() || !cursor.Next() || cursor.Next() {
-			t.Fatal("warmed grouped constant cardinality changed")
+		for row := range 2 {
+			if !cursor.Next() {
+				t.Fatalf("warmed grouped constant missing row %d", row)
+			}
+		}
+		if cursor.Next() {
+			t.Fatal("warmed grouped constant returned extra rows")
 		}
 	}
 	run()
@@ -985,7 +983,7 @@ func TestSQLScalarCaseClearsBorrowedLazySlotsOnEveryBoundary(t *testing.T) {
 		if !cursor.Next() || len(cursor.Cell(0).JSON()) != size+2 || cursor.Next() {
 			t.Fatal("warmed branch-switch result changed")
 		}
-		if scalarCaseSlotsRetainValues(runtime) {
+		if runtime.caseSlotsRetainValues() {
 			t.Fatal("warmed CASE retained a borrowed scalar slot")
 		}
 	}
@@ -997,12 +995,12 @@ func TestSQLScalarCaseClearsBorrowedLazySlotsOnEveryBoundary(t *testing.T) {
 
 func assertScalarCaseSlotsCleared(t testing.TB, runtime *statementScalar) {
 	t.Helper()
-	if scalarCaseSlotsRetainValues(runtime) {
+	if runtime.caseSlotsRetainValues() {
 		t.Fatal("CASE runtime retained a borrowed scalar value after execution")
 	}
 }
 
-func scalarCaseSlotsRetainValues(runtime *statementScalar) bool {
+func (runtime *statementScalar) caseSlotsRetainValues() bool {
 	retains := func(values []statementScalarValue) bool {
 		for i := range values {
 			value := &values[i]
