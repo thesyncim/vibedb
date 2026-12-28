@@ -16,13 +16,15 @@ import (
 	jsondoc "github.com/thesyncim/vibejson/document"
 )
 
+var updateRowKey = []byte("row")
+
 // distributedCandidateRow is a row a statement selected. Its stored key is
 // the table's prefix and the primary key's ordered tuple, so stored keys of
 // one table sort in primary-key order.
 type distributedCandidateRow struct {
 	groupID uint64
 	key     []byte
-	pk      string
+	pk      []byte
 	doc     []byte
 }
 
@@ -142,7 +144,7 @@ func (s *DistributedTxSession) execUpdateRows(
 					return docErr
 				}
 			}
-			newOrderedKey, newPK, pkErr := extractDistributedPrimaryKey(newDoc, pkPointers)
+			newOrderedKey, _, pkErr := extractDistributedPrimaryKey(newDoc, pkPointers)
 			if pkErr != nil {
 				return pkErr
 			}
@@ -156,14 +158,15 @@ func (s *DistributedTxSession) execUpdateRows(
 					return chkErr
 				}
 			}
-			if newPK != row.pk {
+			samePK := len(row.pk) == len(newOrderedKey)+1 && row.pk[0] == 0 && bytes.Equal(row.pk[1:], newOrderedKey)
+			if !samePK {
 				if len(update.Assignments) == 0 {
 					// A whole-document replacement names no key column.
 					return driver.ErrUpdatePrimaryKey
 				}
 			}
-			if ordered || newPK != row.pk {
-				if newPK == row.pk {
+			if ordered || !samePK {
+				if samePK {
 					newOrderedKey = nil
 				}
 				if !ordered {
@@ -289,7 +292,7 @@ func filterDistributedCandidates(
 		byPK.Reserve(len(candidates))
 	}
 	for i := range candidates {
-		byPK.PutString(candidates[i].pk, uint32(i))
+		byPK.Put(candidates[i].pk, uint32(i))
 	}
 	exec := &query.Exec{Options: query.ExecOptions{Clock: clock}}
 	defer exec.Release()
@@ -304,7 +307,7 @@ func filterDistributedCandidates(
 		return nil, err
 	}
 	for _, c := range candidates {
-		if err := f.Add([]byte(c.pk), c.doc); err != nil {
+		if err := f.Add(c.pk, c.doc); err != nil {
 			return nil, err
 		}
 	}
@@ -344,9 +347,8 @@ func selectDistributedCandidates(
 	exec := &query.Exec{Options: query.ExecOptions{Clock: clock}}
 	defer exec.Release()
 	matched := make([]distributedCandidateRow, 0, len(candidates))
-	rowKey := []byte("row")
 	for i := range candidates {
-		if _, err := col.Put(rowKey, candidates[i].doc); err != nil {
+		if _, err := col.Put(updateRowKey, candidates[i].doc); err != nil {
 			return nil, err
 		}
 		cursor, err := rows.RunInto(exec, query.FromDatabase(db.Snapshot(), rows.Table()), args)
@@ -499,7 +501,7 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 		rows = append(rows, distributedCandidateRow{
 			groupID: groupID,
 			key:     distKey,
-			pk:      pkKey,
+			pk:      distKey[len(table)+1:],
 			doc:     doc,
 		})
 	}
@@ -631,7 +633,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 			row: distributedCandidateRow{
 				groupID: groupID,
 				key:     distKey,
-				pk:      pkKey,
+				pk:      distKey[len(table)+1:],
 				doc:     oldDoc,
 			},
 			newDoc:        newDoc,

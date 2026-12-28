@@ -228,14 +228,15 @@ func (s *MemoryParticipantStore) ReadMVCC(ctx context.Context, groupID uint64, k
 	g := s.getOrCreateGroup(groupID)
 
 	g.mu.Lock()
-	result := g.readMVCCLocked(key, cut, readerTxnID)
+	result := g.readMVCCLocked(key, cut, readerTxnID, nil)
 	g.mu.Unlock()
 	return result, nil
 }
 
 // readMVCCLocked updates the timestamp cache and detaches visible values
-// while the caller still owns the group lock.
-func (g *memoryGroupStore) readMVCCLocked(key []byte, cut hlc.ReadCut, readerTxnID uint64) ParticipantReadResult {
+// while the caller still owns the group lock. When scratch is non-nil, visible
+// bytes are appended directly into scratch.valueArena with a single copy.
+func (g *memoryGroupStore) readMVCCLocked(key []byte, cut hlc.ReadCut, readerTxnID uint64, scratch *ScanScratch) ParticipantReadResult {
 	ks, _ := g.keys.Get(key)
 	if ks == nil {
 		if g.absentReadTS.Less(cut.ReadTS) {
@@ -249,7 +250,7 @@ func (g *memoryGroupStore) readMVCCLocked(key []byte, cut hlc.ReadCut, readerTxn
 	}
 	var valCopy []byte
 	if res.Found && len(res.Entry.Value) > 0 {
-		valCopy = bytes.Clone(res.Entry.Value)
+		valCopy = scratch.AppendValue(res.Entry.Value)
 	}
 
 	return ParticipantReadResult{
@@ -265,6 +266,12 @@ func (g *memoryGroupStore) readMVCCLocked(key []byte, cut hlc.ReadCut, readerTxn
 // ReadMVCCBatch implements ParticipantBatchReader, acquiring the group lock
 // once for the entire batch instead of once per key.
 func (s *MemoryParticipantStore) ReadMVCCBatch(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64) ([]ParticipantReadResult, error) {
+	return s.ReadMVCCBatchInto(ctx, groupID, keys, cut, readerTxnID, nil)
+}
+
+// ReadMVCCBatchInto implements ParticipantBatchScratchReader, acquiring the
+// group lock once and writing visible values directly into scratch.
+func (s *MemoryParticipantStore) ReadMVCCBatchInto(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64, scratch *ScanScratch) ([]ParticipantReadResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -272,11 +279,16 @@ func (s *MemoryParticipantStore) ReadMVCCBatch(ctx context.Context, groupID uint
 		return nil, nil
 	}
 	g := s.getOrCreateGroup(groupID)
-	out := make([]ParticipantReadResult, len(keys))
+	var out []ParticipantReadResult
+	if scratch != nil {
+		out = scratch.AllocBatchResults(len(keys))
+	} else {
+		out = make([]ParticipantReadResult, len(keys))
+	}
 
 	g.mu.Lock()
 	for i, key := range keys {
-		out[i] = g.readMVCCLocked(key, cut, readerTxnID)
+		out[i] = g.readMVCCLocked(key, cut, readerTxnID, scratch)
 	}
 	g.mu.Unlock()
 	return out, nil

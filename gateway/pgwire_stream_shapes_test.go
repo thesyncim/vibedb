@@ -27,6 +27,11 @@ func (c *requestCountingParticipants) ReadMVCCBatch(ctx context.Context, group u
 	return c.MemoryParticipantStore.ReadMVCCBatch(ctx, group, keys, cut, reader)
 }
 
+func (c *requestCountingParticipants) ReadMVCCBatchInto(ctx context.Context, group uint64, keys [][]byte, cut hlc.ReadCut, reader uint64, s *distributedtxn.ScanScratch) ([]distributedtxn.ParticipantReadResult, error) {
+	c.valuePages++
+	return c.MemoryParticipantStore.ReadMVCCBatchInto(ctx, group, keys, cut, reader, s)
+}
+
 // countedStreamSession commits rows whose n runs from 0 and whose g repeats
 // four times, then opens a transaction so that reads stream from the shards.
 func countedStreamSession(b testing.TB, rows int) (*postgresSession, *requestCountingParticipants) {

@@ -383,3 +383,59 @@ func TestMergeReaderAllocs(t *testing.T) {
 		closeFn()
 	}
 }
+
+type lendingBaseReader struct{ Reader }
+
+func (lendingBaseReader) lends() bool { return true }
+
+func TestMergeReaderGetBorrowedAllocsAndBound(t *testing.T) {
+	open, _, closeFn := openDurable(t, seedRows(4))
+	defer closeFn()
+	ws := &WriteSet{log: &writeLog{}}
+	keys := [][]byte{[]byte("k0000"), []byte("k0001"), []byte("k0002")}
+	ws.stage(keys[0], []byte(`{"n":10}`), false)
+	ws.stage(keys[2], []byte(`{"n":20}`), false)
+	r := new(MergeReader)
+	r.Reset(lendingBaseReader{open()}, &stagedAt{ws, len(ws.log.versions)})
+	if !r.lends() {
+		t.Fatal("expected base reader to lend batches")
+	}
+	var dst RowBatch
+	found := make([]bool, len(keys))
+	ctx := context.Background()
+	run := func() {
+		dst.Reset()
+		clear(found)
+		if err := r.Get(ctx, keys, &dst, found); err != nil {
+			t.Fatal(err)
+		}
+		if dst.Len() != 3 || !found[0] || !found[1] || !found[2] {
+			t.Fatalf("len=%d found=%v", dst.Len(), found)
+		}
+	}
+	for range 3 {
+		run()
+	}
+	if allocs := testing.AllocsPerRun(50, run); allocs != 0 {
+		t.Fatalf("MergeReader.Get warm allocs = %.1f, want 0", allocs)
+	}
+	// Verify oversized outlier arena is dropped on next Get entry.
+	bigKey := []byte("k0003")
+	bigDoc := make([]byte, maxMergeGetArenaBytes+1024)
+	ws.stage(bigKey, bigDoc, false)
+	r.Reset(lendingBaseReader{open()}, &stagedAt{ws, len(ws.log.versions)})
+	dst.Reset()
+	if err := r.Get(ctx, [][]byte{bigKey}, &dst, found[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if cap(r.getArena) <= maxMergeGetArenaBytes {
+		t.Fatalf("expected arena growth past %d, got %d", maxMergeGetArenaBytes, cap(r.getArena))
+	}
+	dst.Reset()
+	if err := r.Get(ctx, keys[:1], &dst, found[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if cap(r.getArena) > maxMergeGetArenaBytes {
+		t.Fatalf("oversized getArena was retained: cap=%d", cap(r.getArena))
+	}
+}

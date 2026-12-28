@@ -334,7 +334,7 @@ const (
 	maxRetainedPostgresWriteParamPayload   = 4 << 10
 )
 
-func formatReturningDocID(i int) string {
+func appendReturningDocID(dst []byte, i int) []byte {
 	if i >= 0 && i < 100_000_000 {
 		var buf [8]byte
 		v := i
@@ -342,9 +342,9 @@ func formatReturningDocID(i int) string {
 			buf[pos] = byte('0' + v%10)
 			v /= 10
 		}
-		return string(buf[:])
+		return append(dst, buf[:]...)
 	}
-	return fmt.Sprintf("%08d", i)
+	return fmt.Appendf(dst, "%08d", i)
 }
 
 func postgresWriteParam(value any, document bool) (shardservice.Param, error) {

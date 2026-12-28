@@ -287,6 +287,7 @@ type ScanScratch struct {
 	// write set, reused so a warmed batched read does not allocate them.
 	remoteIdx  []int
 	remoteKeys [][]byte
+	batchRes   []ParticipantReadResult
 }
 
 // pageOf reports whether keys is (a prefix of) the scratch's current page.
@@ -297,15 +298,20 @@ func (s *ScanScratch) pageOf(groupID uint64, keys [][]byte) bool {
 
 // Reset drops oversized backing stores and all borrowed key references.
 func (s *ScanScratch) Reset() {
-	if cap(s.keys) > 1024 || cap(s.values) > 256 || cap(s.keyArena)+cap(s.valueArena) > 64<<10 {
+	if cap(s.keys) > 1024 || cap(s.values) > 256 || cap(s.batchRes) > 256 || cap(s.keyArena)+cap(s.valueArena) > 64<<10 {
 		*s = ScanScratch{}
 		return
 	}
 	clear(s.keys)
 	clear(s.values)
+	clear(s.remoteKeys)
+	clear(s.batchRes)
 	s.paged, s.covered = false, false
 	s.keys = s.keys[:0]
 	s.values = s.values[:0]
+	s.remoteKeys = s.remoteKeys[:0]
+	s.remoteIdx = s.remoteIdx[:0]
+	s.batchRes = s.batchRes[:0]
 	s.keyArena = s.keyArena[:0]
 	s.valueArena = s.valueArena[:0]
 }
@@ -317,6 +323,7 @@ func (s *ScanScratch) ResetBounded(maxBytes int) {
 	clear(s.keys)
 	clear(s.values)
 	clear(s.remoteKeys)
+	clear(s.batchRes)
 	s.paged, s.covered = false, false
 	s.pageGroup, s.fence = 0, 0
 	if maxBytes <= 0 {
@@ -338,6 +345,11 @@ func (s *ScanScratch) ResetBounded(maxBytes int) {
 		s.remoteKeys = nil
 	} else {
 		s.remoteKeys = s.remoteKeys[:0]
+	}
+	if cap(s.batchRes) > maxBytes/64 {
+		s.batchRes = nil
+	} else {
+		s.batchRes = s.batchRes[:0]
 	}
 	if cap(s.remoteIdx) > maxBytes/8 {
 		s.remoteIdx = nil
@@ -368,19 +380,53 @@ func (s *ScanScratch) Clear() {
 	clear(s.keys)
 	clear(s.values)
 	clear(s.remoteKeys)
+	clear(s.batchRes)
 	s.paged, s.covered = false, false
 	s.keys, s.values, s.remoteKeys = s.keys[:0], s.values[:0], s.remoteKeys[:0]
+	s.remoteIdx = s.remoteIdx[:0]
+	s.batchRes = s.batchRes[:0]
 	s.keyArena, s.valueArena = s.keyArena[:0], s.valueArena[:0]
 }
 
-func (s *ScanScratch) copyValue(value []byte) []byte {
-	if s == nil || len(value) == 0 {
-		return bytes.Clone(value)
+// AllocBatchResults returns a cleared slice of length n backed by s.batchRes,
+// growing only when capacity is insufficient.
+func (s *ScanScratch) AllocBatchResults(n int) []ParticipantReadResult {
+	clear(s.batchRes)
+	s.batchRes = slices.Grow(s.batchRes[:0], n)[:n]
+	return s.batchRes
+}
+
+// AppendValue copies v into s.valueArena and returns the exact subslice
+// [start:end:end]. If s is nil or len(v) == 0, it falls back to bytes.Clone.
+func (s *ScanScratch) AppendValue(v []byte) []byte {
+	if s == nil || len(v) == 0 {
+		return bytes.Clone(v)
 	}
 	start := len(s.valueArena)
-	s.valueArena = append(s.valueArena, value...)
+	s.valueArena = append(s.valueArena, v...)
 	end := len(s.valueArena)
 	return s.valueArena[start:end:end]
+}
+
+// ValueArenaMark returns the current write offset of s.valueArena.
+func (s *ScanScratch) ValueArenaMark() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.valueArena)
+}
+
+// RewindValueArena truncates s.valueArena back to mark, preserving bytes
+// appended prior to mark.
+func (s *ScanScratch) RewindValueArena(mark int) {
+	if s == nil || mark < 0 || mark > len(s.valueArena) {
+		return
+	}
+	s.valueArena = s.valueArena[:mark]
+}
+
+func (s *ScanScratch) copyValue(value []byte) []byte {
+	return s.AppendValue(value)
 }
 
 // ReadBatchInto shares the snapshot, conflict and intent checks of ReadBatch.
@@ -433,7 +479,9 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		remoteIdx, remoteKeys = scratch.remoteIdx[:0], scratch.remoteKeys[:0]
 		defer func() {
 			clear(remoteKeys)
+			clear(scratch.batchRes)
 			scratch.remoteIdx, scratch.remoteKeys = remoteIdx[:0], remoteKeys[:0]
+			scratch.batchRes = scratch.batchRes[:0]
 		}()
 	}
 	var g *txnGroupState
@@ -456,6 +504,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		remoteKeys = append(remoteKeys, key)
 	}
 	batchReader := t.coord.batchReader
+	batchScratchReader := t.coord.batchScratchReader
 	cut := t.readCut
 	txnID := t.id
 	t.mu.Unlock()
@@ -463,7 +512,7 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 	if len(remoteKeys) == 0 {
 		return vals, founds, nil
 	}
-	if batchReader == nil || len(remoteKeys) == 1 {
+	if (batchScratchReader == nil && batchReader == nil) || len(remoteKeys) == 1 {
 		for j, idx := range remoteIdx {
 			val, found, err := t.readInto(ctx, groupID, remoteKeys[j], nil, covered, fence)
 			if err != nil {
@@ -475,9 +524,19 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 		return vals, founds, nil
 	}
 
+	useScratch := scratch != nil && batchScratchReader != nil
+	remoteArenaMark := scratch.ValueArenaMark()
 	uncertaintyRestarts := 0
 	for {
-		batchRes, err := batchReader.ReadMVCCBatch(ctx, groupID, remoteKeys, cut, txnID)
+		var (
+			batchRes []ParticipantReadResult
+			err      error
+		)
+		if useScratch {
+			batchRes, err = batchScratchReader.ReadMVCCBatchInto(ctx, groupID, remoteKeys, cut, txnID, scratch)
+		} else {
+			batchRes, err = batchReader.ReadMVCCBatch(ctx, groupID, remoteKeys, cut, txnID)
+		}
 		if err != nil || len(batchRes) != len(remoteKeys) {
 			if err != nil {
 				return nil, nil, err
@@ -523,6 +582,9 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 					t.coord.updateActiveReadTS(t.id, t.readCut.ReadTS)
 					cut = nextCut
 					uncertaintyRestarts++
+					if useScratch {
+						scratch.RewindValueArena(remoteArenaMark)
+					}
 					t.mu.Unlock()
 					continue
 				}
@@ -541,7 +603,11 @@ func (t *InteractiveTxn) ReadBatchInto(ctx context.Context, groupID uint64, keys
 				}
 			}
 			if res.Found {
-				vals[idx] = scratch.copyValue(res.Value)
+				if useScratch {
+					vals[idx] = res.Value
+				} else {
+					vals[idx] = scratch.copyValue(res.Value)
+				}
 				founds[idx] = true
 			}
 		}

@@ -54,6 +54,21 @@ func (c *countingParticipants) ReadMVCCBatch(ctx context.Context, groupID uint64
 	return out, nil
 }
 
+func (c *countingParticipants) ReadMVCCBatchInto(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, txnID uint64, scratch *distributedtxn.ScanScratch) ([]distributedtxn.ParticipantReadResult, error) {
+	c.batches.Add(1)
+	c.wait()
+	out, err := c.ShardParticipantAdapter.ReadMVCCBatchInto(ctx, groupID, keys, cut, txnID, scratch)
+	if err != nil {
+		return nil, err
+	}
+	n := 0
+	for i := range out {
+		n += len(out[i].Value) + 1
+	}
+	c.wireBytes.Add(int64(n))
+	return out, nil
+}
+
 func (c *countingParticipants) ScanKeyPageInto(ctx context.Context, groupID uint64, prefix, after []byte, limit int, scratch *distributedtxn.ScanScratch) ([][]byte, []byte, error) {
 	c.pages.Add(1)
 	c.wait()

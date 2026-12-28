@@ -130,6 +130,15 @@ func (p *colScanTestParticipant) ReadMVCCBatch(ctx context.Context, groupID uint
 	return res, err
 }
 
+func (p *colScanTestParticipant) ReadMVCCBatchInto(ctx context.Context, groupID uint64, keys [][]byte, cut hlc.ReadCut, readerTxnID uint64, s *distributedtxn.ScanScratch) ([]distributedtxn.ParticipantReadResult, error) {
+	p.batchRPCs.Add(1)
+	res, err := p.MemoryParticipantStore.ReadMVCCBatchInto(ctx, groupID, keys, cut, readerTxnID, s)
+	for _, r := range res {
+		p.wireBytes.Add(int64(len(r.Value)))
+	}
+	return res, err
+}
+
 func (p *colScanTestParticipant) ScanKeyPageInto(ctx context.Context, groupID uint64, prefix, after []byte, limit int, s *distributedtxn.ScanScratch) ([][]byte, []byte, error) {
 	p.keyRPCs.Add(1)
 	return p.MemoryParticipantStore.ScanKeyPageInto(ctx, groupID, prefix, after, limit, s)

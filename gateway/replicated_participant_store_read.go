@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/shardservice"
 	vibejson "github.com/thesyncim/vibejson"
@@ -193,6 +195,25 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	}, nil
 }
 
+const replicatedPointReadMaxBatch = 64
+
+type replicatedBatchReadScratch struct {
+	queries  []replicatedPointBatchQuery
+	queryIdx []int
+	answers  []ReplicatedPointResult
+	points   [replicatedPointReadMaxBatch]ReplicatedBatchPointRead
+}
+
+func (sc *replicatedBatchReadScratch) resetForPool() bool {
+	clear(sc.points[:])
+	sc.queries = memlife.ResetSlice(sc.queries, 1024)
+	sc.queryIdx = memlife.ReuseCap(sc.queryIdx, 1024)
+	sc.answers = memlife.ResetSlice(sc.answers, 1024)
+	return true
+}
+
+var replicatedBatchReadScratchPool = memlife.NewPool(nil, (*replicatedBatchReadScratch).resetForPool)
+
 // ReadMVCCBatch implements distributedtxn.ParticipantBatchReader by batching
 // multiple keys in one group through ReadPointBatch instead of N+1 point RPCs.
 func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
@@ -201,6 +222,19 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 	keys [][]byte,
 	cut hlc.ReadCut,
 	readerTxnID uint64,
+) ([]distributedtxn.ParticipantReadResult, error) {
+	return s.ReadMVCCBatchInto(ctx, groupID, keys, cut, readerTxnID, nil)
+}
+
+// ReadMVCCBatchInto implements distributedtxn.ParticipantBatchScratchReader,
+// reusing pooled query buffers and copying each visible value once into scratch.
+func (s *ReplicatedShardParticipantStore) ReadMVCCBatchInto(
+	ctx context.Context,
+	groupID uint64,
+	keys [][]byte,
+	cut hlc.ReadCut,
+	readerTxnID uint64,
+	scratch *distributedtxn.ScanScratch,
 ) ([]distributedtxn.ParticipantReadResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -213,18 +247,35 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 		if err != nil {
 			return nil, err
 		}
-		return []distributedtxn.ParticipantReadResult{res}, nil
+		if scratch == nil {
+			return []distributedtxn.ParticipantReadResult{res}, nil
+		}
+		out := scratch.AllocBatchResults(1)
+		if res.Found && len(res.Value) > 0 {
+			res.Value = scratch.AppendValue(res.Value)
+		}
+		out[0] = res
+		return out, nil
 	}
 	g := s.getOrCreateGroup(groupID)
-	results := make([]distributedtxn.ParticipantReadResult, len(keys))
-	queries := make([]replicatedPointBatchQuery, 0, len(keys))
-	queryIdx := make([]int, 0, len(keys))
+	var results []distributedtxn.ParticipantReadResult
+	if scratch != nil {
+		results = scratch.AllocBatchResults(len(keys))
+	} else {
+		results = make([]distributedtxn.ParticipantReadResult, len(keys))
+	}
+	poolScratch := replicatedBatchReadScratchPool.Get()
+	defer replicatedBatchReadScratchPool.Put(poolScratch)
+	queries := slices.Grow(poolScratch.queries[:0], len(keys))[:0]
+	queryIdx := slices.Grow(poolScratch.queryIdx[:0], len(keys))[:0]
 
 	g.mu.RLock()
 	for i, key := range keys {
 		table, orderedKey, ok := splitDistributedKey(key)
 		if !ok && !isDistributedGlobalIndexKey(key) {
 			g.mu.RUnlock()
+			poolScratch.queries = queries
+			poolScratch.queryIdx = queryIdx
 			return nil, fmt.Errorf("gateway: invalid distributed key %q", key)
 		}
 		if ks := g.lookupKey(key); ks != nil {
@@ -242,12 +293,15 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 		queryIdx = append(queryIdx, i)
 	}
 	g.mu.RUnlock()
+	poolScratch.queries = queries
+	poolScratch.queryIdx = queryIdx
 
 	if len(queries) == 0 {
 		return results, nil
 	}
-	answers, err := s.readPointsBatchFromShard(ctx, groupID, queries)
-	if err != nil {
+	answers := slices.Grow(poolScratch.answers[:0], len(queries))[:len(queries)]
+	poolScratch.answers = answers
+	if err := s.readPointsBatchRawInto(ctx, groupID, queries, answers, poolScratch.points[:]); err != nil {
 		if errors.Is(err, ErrReplicatedReadIntentActive) {
 			s.settleIntentConflict(ctx, groupID, err)
 			// Signal intent conflict on unresolved keys so caller falls back per-key.
@@ -313,7 +367,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 				results[idx] = distributedtxn.ParticipantReadResult{
 					Decision:  hlc.ReadVisible,
 					Found:     true,
-					Value:     bytes.Clone(res.Entry.Value),
+					Value:     scratch.AppendValue(res.Entry.Value),
 					VersionTS: res.Entry.TS,
 				}
 				continue
@@ -331,7 +385,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatch(
 		results[idx] = distributedtxn.ParticipantReadResult{
 			Decision: hlc.ReadVisible,
 			Found:    true,
-			Value:    bytes.Clone(ans.Value),
+			Value:    scratch.AppendValue(ans.Value),
 		}
 	}
 	return results, nil
@@ -469,52 +523,56 @@ func decodeJSONPrimaryKeyCell(raw []byte) (text string, number bool, err error) 
 	}
 }
 
-func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
+// readPointsBatchRawInto fills answers with slices aliasing each RPC's reply
+// buffer without cloning values. Callers must copy visible values before
+// returning them to callers that may retain or mutate them.
+func (s *ReplicatedShardParticipantStore) readPointsBatchRawInto(
 	ctx context.Context,
 	groupID uint64,
 	queries []replicatedPointBatchQuery,
-) ([]ReplicatedPointResult, error) {
+	answers []ReplicatedPointResult,
+	pointsBuf []ReplicatedBatchPointRead,
+) error {
 	if len(queries) == 0 {
-		return nil, nil
+		return nil
 	}
 	if len(queries) == 1 {
 		pt, err := s.readPointQuery(ctx, groupID, queries[0])
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return []ReplicatedPointResult{pt}, nil
+		answers[0] = pt
+		return nil
 	}
 	authCtx, err := s.withAuthority(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	snap := s.catalog.Current()
 	if snap == nil {
-		return nil, ErrNoCatalog
+		return ErrNoCatalog
 	}
-	answers := make([]ReplicatedPointResult, len(queries))
-	const maxBatchPoints = 64
-	for offset := 0; offset < len(queries); offset += maxBatchPoints {
-		end := min(offset+maxBatchPoints, len(queries))
+	for offset := 0; offset < len(queries); offset += replicatedPointReadMaxBatch {
+		end := min(offset+replicatedPointReadMaxBatch, len(queries))
 		chunk := queries[offset:end]
 		for attempt := 0; ; attempt++ {
 			route, routeErr := s.resolveRoute(snap, groupID)
 			if routeErr != nil {
-				return nil, routeErr
+				return routeErr
 			}
-			points := make([]ReplicatedBatchPointRead, len(chunk))
+			points := pointsBuf[:len(chunk)]
 			for i, q := range chunk {
 				if isDistributedGlobalIndexKey(q.key) {
 					_, profile, _, entryKey, relErr := s.resolveGlobalIndexRelation(snap, q.key)
 					if relErr != nil {
-						return nil, relErr
+						return relErr
 					}
 					points[i] = ReplicatedBatchPointRead{Relation: profile.Relation, Key: entryKey}
 					continue
 				}
 				profile, _, _, profErr := s.resolveTableProfile(snap, q.table)
 				if profErr != nil {
-					return nil, profErr
+					return profErr
 				}
 				points[i] = ReplicatedBatchPointRead{Relation: profile.Relation, Key: q.orderedKey}
 			}
@@ -530,19 +588,44 @@ func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
 						continue
 					}
 				}
-				return nil, batchErr
+				return batchErr
 			}
 			for i := range chunk {
 				val, found, ok := res.Lookup(i)
 				if !ok {
-					return nil, ErrReplicatedRoute
+					return ErrReplicatedRoute
 				}
-				answers[offset+i] = ReplicatedPointResult{Found: found, Applied: res.Applied}
-				if found {
-					answers[offset+i].Value = bytes.Clone(val)
-				}
+				answers[offset+i] = ReplicatedPointResult{Found: found, Applied: res.Applied, Value: val}
 			}
 			break
+		}
+	}
+	return nil
+}
+
+func (s *ReplicatedShardParticipantStore) readPointsBatchFromShard(
+	ctx context.Context,
+	groupID uint64,
+	queries []replicatedPointBatchQuery,
+) ([]ReplicatedPointResult, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+	if len(queries) == 1 {
+		pt, err := s.readPointQuery(ctx, groupID, queries[0])
+		if err != nil {
+			return nil, err
+		}
+		return []ReplicatedPointResult{pt}, nil
+	}
+	answers := make([]ReplicatedPointResult, len(queries))
+	var pointsBuf [replicatedPointReadMaxBatch]ReplicatedBatchPointRead
+	if err := s.readPointsBatchRawInto(ctx, groupID, queries, answers, pointsBuf[:]); err != nil {
+		return nil, err
+	}
+	for i := range answers {
+		if answers[i].Found {
+			answers[i].Value = bytes.Clone(answers[i].Value)
 		}
 	}
 	return answers, nil

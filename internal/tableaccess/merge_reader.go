@@ -26,22 +26,32 @@ type MergeReader struct {
 	MaxBytes int
 
 	// Scan state, reused so a warmed Scan allocates nothing.
-	ctx     context.Context
-	span    Span
-	push    *Pushdown
-	rows    int
-	sink    Sink
-	seen    uint
-	stopped bool
-	out     RowBatch // rows not delivered yet
-	pushed  int      // how many rows of out have been through push
-	eval    PushEval
-	drop    Sink
-	add     func(key, doc []byte) error
+	ctx      context.Context
+	span     Span
+	push     *Pushdown
+	rows     int
+	sink     Sink
+	seen     uint
+	stopped  bool
+	out      RowBatch // rows not delivered yet
+	pushed   int      // how many rows of out have been through push
+	eval     PushEval
+	drop     Sink
+	add      func(key, doc []byte) error
+	getArena []byte // reused for borrowed staged rows in Get
 }
 
+const maxMergeGetArenaBytes = 64 << 10
+
 // Reset points the reader at another table and keeps its buffers.
-func (r *MergeReader) Reset(base Reader, staged Staged) { r.base, r.staged = base, staged }
+func (r *MergeReader) Reset(base Reader, staged Staged) {
+	r.base, r.staged = base, staged
+	if cap(r.getArena) > maxMergeGetArenaBytes {
+		r.getArena = nil
+	} else {
+		r.getArena = r.getArena[:0]
+	}
+}
 
 // Ordered is false: the stored rows follow the base rows.
 func (r *MergeReader) Ordered() bool { return false }
@@ -52,6 +62,11 @@ func (r *MergeReader) lends() bool {
 }
 
 func (r *MergeReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, found []bool) error {
+	if cap(r.getArena) > maxMergeGetArenaBytes {
+		r.getArena = nil
+	} else {
+		r.getArena = r.getArena[:0]
+	}
 	lends := r.lends()
 	runStart := -1
 	for i, key := range keys {
@@ -74,7 +89,16 @@ func (r *MergeReader) Get(ctx context.Context, keys [][]byte, dst *RowBatch, fou
 		case lends:
 			// A batch is lent or owned as a whole, and doc is only ours for
 			// the call.
-			dst.appendBorrowed(key, append([]byte(nil), doc...))
+			var copied []byte
+			if len(doc) > 0 {
+				start := len(r.getArena)
+				r.getArena = append(r.getArena, doc...)
+				end := len(r.getArena)
+				copied = r.getArena[start:end:end]
+			} else if doc != nil {
+				copied = []byte{}
+			}
+			dst.appendBorrowed(key, copied)
 		default:
 			dst.Append(key, doc)
 		}

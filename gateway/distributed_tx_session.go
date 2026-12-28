@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -674,7 +675,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				addGroup(groupID)
 				pointLookup = true
 				var keyBuf [replication.MaxMutationKeyBytes + 128]byte
-				key, pkKey, keyErr := appendTableDistributedKey(keyBuf[:0], table, orderedKey)
+				key, _, keyErr := appendTableDistributedKey(keyBuf[:0], table, orderedKey)
 				if keyErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, keyErr
 				}
@@ -686,7 +687,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 					if !compiled.RequiresCatalog() && compiled.NumJoins() == 0 {
 						return runPointRead(compiled, doc, args, execOpts)
 					}
-					rows = append(rows, distributedCandidateRow{pk: strings.Clone(pkKey), doc: doc})
+					rows = append(rows, distributedCandidateRow{pk: bytes.Clone(key[len(table)+1:]), doc: doc})
 				}
 			}
 		}
@@ -708,7 +709,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				// The general executor reads an in-memory table; pages go
 				// straight into it, with no second copy of the rows.
 				err = s.forEachTableRow(ctx, snap, table, func(r distributedCandidateRow) error {
-					_, putErr := col.Put([]byte(r.pk), r.doc)
+					_, putErr := col.Put(r.pk, r.doc)
 					return putErr
 				})
 			}
@@ -717,7 +718,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 			}
 		}
 		for _, r := range rows {
-			if _, putErr := col.Put([]byte(r.pk), r.doc); putErr != nil {
+			if _, putErr := col.Put(r.pk, r.doc); putErr != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, putErr
 			}
 		}

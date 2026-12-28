@@ -188,12 +188,13 @@ type InteractiveCoordinator struct {
 	colPager    ParticipantColumnPager
 	pageSupport interface{ SupportsKeyPages() bool }
 	// spans reports that the participant validates read spans.
-	spans         bool
-	batchReader   ParticipantBatchReader
-	cfg           InteractiveConfig
-	nextTxnID     atomic.Uint64
-	reapedCount   atomic.Uint64
-	backoffJitter atomic.Uint64
+	spans              bool
+	batchReader        ParticipantBatchReader
+	batchScratchReader ParticipantBatchScratchReader
+	cfg                InteractiveConfig
+	nextTxnID          atomic.Uint64
+	reapedCount        atomic.Uint64
+	backoffJitter      atomic.Uint64
 
 	_ [coordCacheLinePad]byte
 
@@ -247,6 +248,7 @@ func NewInteractiveCoordinator(cfg InteractiveConfig) (*InteractiveCoordinator, 
 		}
 	}
 	coord.batchReader, _ = cfg.Participants.(ParticipantBatchReader)
+	coord.batchScratchReader, _ = cfg.Participants.(ParticipantBatchScratchReader)
 	coord.backoffJitter.Store(0x9e3779b97f4a7c15)
 	if maxProvider, ok := cfg.Decisions.(interface{ MaxDecisionTxnID() uint64 }); ok {
 		if maxID := maxProvider.MaxDecisionTxnID(); maxID > 0 {
