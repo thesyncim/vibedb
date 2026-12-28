@@ -575,20 +575,17 @@ func evalCoordinatorRowsWithStats(
 		}
 
 		var buildersBuf [8]*store.Builder
-		var collectionsBuf [8]*store.Table
 		var namedBuf [8]query.NamedSnapshot
 		var builders []*store.Builder
-		var collections []*store.Table
 		var named []query.NamedSnapshot
 		if len(tables) <= len(buildersBuf) {
 			builders = buildersBuf[:len(tables)]
-			collections = collectionsBuf[:len(tables)]
 			named = namedBuf[:len(tables)]
 		} else {
 			builders = make([]*store.Builder, len(tables))
-			collections = make([]*store.Table, len(tables))
 			named = make([]query.NamedSnapshot, len(tables))
 		}
+		needCollections := false
 		for i := range tables {
 			if tableCounts[i] > coordinatorBuilderThreshold {
 				var err error
@@ -597,8 +594,12 @@ func evalCoordinatorRowsWithStats(
 					return colwire.Rows{}, err
 				}
 			} else {
-				collections[i] = &store.Table{}
+				needCollections = true
 			}
+		}
+		var collections []store.Table
+		if needCollections {
+			collections = make([]store.Table, len(tables))
 		}
 
 		var keyBuf [24]byte
@@ -644,13 +645,15 @@ func evalCoordinatorRowsWithStats(
 		}
 
 		for i, table := range tables {
-			col := collections[i]
+			var col *store.Table
 			if builders[i] != nil {
 				var err error
 				col, err = builders[i].Build()
 				if err != nil {
 					return colwire.Rows{}, err
 				}
+			} else {
+				col = &collections[i]
 			}
 			snap, err := col.Snapshot()
 			if err != nil {

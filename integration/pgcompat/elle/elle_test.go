@@ -128,16 +128,18 @@ func TestCheckListAppendSyntheticAnomalies(t *testing.T) {
 		}
 	})
 
-	t.Run("G_SIa_write_skew_and_G2_item", func(t *testing.T) {
+	t.Run("G2_item_write_skew_not_G_SIa", func(t *testing.T) {
 		// T1 reads k2=[], appends k1=1. T2 reads k1=[], appends k2=2.
 		// Cycle: T1 -rw(k2)-> T2 -rw(k1)-> T1.
+		// Concurrent 2-txn write skew is G2-item (allowed under SI / REPEATABLE READ),
+		// NOT G-SIa interference (which requires EndNS < StartNS on an rw edge).
 		txns := []Txn{
 			{ID: 1, Outcome: OutcomeOK, Ops: []Op{rd(2), app(1, 1)}},
 			{ID: 2, Outcome: OutcomeOK, Ops: []Op{rd(1), app(2, 2)}},
 		}
 		res := CheckListAppend(txns, map[int][]int{1: {1}, 2: {2}})
-		if !res.HasAnomaly(AnomalyGSIa) {
-			t.Fatalf("expected G-SIa anomaly, got:\n%s", res.FormatAnomalies())
+		if res.HasAnomaly(AnomalyGSIa) {
+			t.Fatalf("concurrent 2-txn write skew must not be labeled G-SIa, got:\n%s", res.FormatAnomalies())
 		}
 		if !res.HasAnomaly(AnomalyG2Item) {
 			t.Fatalf("expected G2-item anomaly, got:\n%s", res.FormatAnomalies())

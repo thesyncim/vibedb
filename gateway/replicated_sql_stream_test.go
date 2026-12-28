@@ -9,8 +9,8 @@ import (
 
 // Without ORDER BY a batch is a shard's page itself, cut by OFFSET and LIMIT.
 func TestCursorStreamLendsUnorderedPages(t *testing.T) {
-	page := func(from, to int) *cursorSource {
-		src := &cursorSource{}
+	page := func(from, to int) cursorSource {
+		var src cursorSource
 		cells := make([][]shardservice.Cell, 0, to-from)
 		for i := from; i < to; i++ {
 			cells = append(cells, []shardservice.Cell{{Bytes: strconv.AppendInt(nil, int64(i), 10)}})
@@ -32,7 +32,7 @@ func TestCursorStreamLendsUnorderedPages(t *testing.T) {
 	} {
 		s := &cursorStream{
 			columns: []shardservice.Column{{Name: "n"}},
-			sources: []*cursorSource{page(0, 3000), page(3000, 3000), page(3000, 3005)},
+			sources: []cursorSource{page(0, 3000), page(3000, 3000), page(3000, 3005)},
 			offset:  tc.offset, remaining: tc.limit,
 		}
 		for i := 0; ; i++ {

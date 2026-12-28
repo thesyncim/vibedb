@@ -156,6 +156,10 @@ func newRF3ClusterHarness(t *testing.T) *rf3ClusterHarness {
 		cfg, endpoints, 5, nil, nil,
 		[]gateway.ReplicatedShardDescriptor{left.descriptor, right.descriptor},
 		[]gateway.ReplicatedTableProfile{left.profile},
+		[]gateway.ReplicatedTableDeclaration{{
+			Table:       "elle_kv",
+			CreateTable: `CREATE TABLE elle_kv (id INTEGER PRIMARY KEY, vals TEXT NOT NULL)`,
+		}},
 	)
 	if err != nil {
 		t.Fatalf("NewSnapshotWithReplicatedTableMetadata: %v", err)
