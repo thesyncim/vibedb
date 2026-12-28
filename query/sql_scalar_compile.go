@@ -403,6 +403,7 @@ func (r *statementScalar) compileDependency(
 
 func (r *statementScalar) compileDependencySpec(path *sqlast.PathExpr, agg sqlast.AggKind, spec string, pos int) int32 {
 	var pathType sqlast.SQLType
+	jsonStep := path != nil && path.JSONStep
 	if path != nil {
 		pathType = path.Type
 	}
@@ -415,7 +416,7 @@ func (r *statementScalar) compileDependencySpec(path *sqlast.PathExpr, agg sqlas
 		if dep.agg == agg && dep.spec == spec {
 			r.nodes = append(r.nodes, statementScalarNode{
 				kind: statementScalarDependency, dependency: int32(i), right: -1, pos: pos,
-				sqlType: sqlType,
+				sqlType: sqlType, jsonStep: jsonStep,
 			})
 			return int32(len(r.nodes) - 1)
 		}
@@ -426,7 +427,7 @@ func (r *statementScalar) compileDependencySpec(path *sqlast.PathExpr, agg sqlas
 	}
 	r.nodes = append(r.nodes, statementScalarNode{
 		kind: statementScalarDependency, dependency: int32(len(r.deps) - 1), right: -1, pos: pos,
-		sqlType: sqlType,
+		sqlType: sqlType, jsonStep: jsonStep,
 	})
 	return int32(len(r.nodes) - 1)
 }

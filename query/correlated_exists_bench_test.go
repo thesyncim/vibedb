@@ -4,7 +4,7 @@ import "testing"
 
 func BenchmarkSQLCorrelatedExistsDecorrelated(b *testing.B) {
 	db := correlatedExistsHeapDatabase(
-		b, correlatedExistsOuterDocs, correlatedExistsInnerDocs, true,
+		b, correlatedExistsNumberOuterDocs, correlatedExistsNumberInnerDocs, true,
 	)
 	statement, err := PrepareStatement(correlatedExistsSQL(false, true))
 	if err != nil {
@@ -34,7 +34,7 @@ func BenchmarkSQLCorrelatedExistsDecorrelated(b *testing.B) {
 
 func BenchmarkSQLCorrelatedNotExistsDecorrelated(b *testing.B) {
 	db := correlatedExistsHeapDatabase(
-		b, correlatedExistsOuterDocs, correlatedExistsInnerDocs, true,
+		b, correlatedExistsNumberOuterDocs, correlatedExistsNumberInnerDocs, true,
 	)
 	statement, err := PrepareStatement(correlatedExistsSQL(true, false))
 	if err != nil {

@@ -307,7 +307,7 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 			return err
 		}
 		def.stmt = child
-		def.names = append(def.names, child.Columns()...)
+		def.names = appendCTEOutputNames(def.names, child)
 		def.schema = child.AppendSchema(def.schema[:0])
 		if len(definition.Columns) > len(def.names) {
 			position := definition.Pos
@@ -331,6 +331,29 @@ func (s *Statement) prepareCTEDefinitions(argBase int) error {
 		}
 	}
 	return nil
+}
+
+// appendCTEOutputNames exposes PostgreSQL-unqualified output column names for
+// joined CTE definitions (e.g. "gs.cnt" -> "cnt") while keeping legacy join
+// display headers intact on top-level statements.
+func appendCTEOutputNames(dst []string, child *Statement) []string {
+	cols := child.Columns()
+	if child.relationJoin() == nil || child.tree == nil || len(child.tree.Columns) != len(cols) {
+		return append(dst, cols...)
+	}
+	for i, name := range cols {
+		col := &child.tree.Columns[i]
+		if col.Alias == "" && col.Scalar == nil && col.Agg == sqlast.AggNone &&
+			col.Path != nil && col.Path.MergedUsing == 0 &&
+			col.Path.Source > 0 && col.Path.Source < len(child.tree.From) {
+			if spec := col.Path.Spec(); spec != "" {
+				dst = append(dst, spec)
+				continue
+			}
+		}
+		dst = append(dst, name)
+	}
+	return dst
 }
 
 func (s *Statement) prepareCTEReference() error {

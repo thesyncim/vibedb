@@ -501,7 +501,7 @@ func scalarJSONBytesBounded(
 
 func (v statementScalarValue) isNull() bool {
 	if v.direct {
-		return v.cell.IsNull()
+		return v.cell.IsNull() && !v.exact
 	}
 	return v.value.kind == kindNull && !v.exact
 }

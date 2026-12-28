@@ -188,12 +188,17 @@ func (d *statementRecursiveDefinition) materializeInto(
 		destination.reset()
 		return 0, err
 	}
-	base, err := source.subquerySource(
-		consumer.Table(), d.baseTable,
-	)
-	if err != nil {
-		destination.reset()
-		return 0, err
+	var base Source
+	if d.baseTable == "" {
+		base = source
+	} else {
+		base, err = source.subquerySource(
+			consumer.Table(), d.baseTable,
+		)
+		if err != nil {
+			destination.reset()
+			return 0, err
+		}
 	}
 	// A prior interrupted owner must never leave its retained runtime charges
 	// attached to this sidecar. Normal executions take this path with frame nil.

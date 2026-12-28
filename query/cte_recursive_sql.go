@@ -202,12 +202,6 @@ func planRecursiveSQLDefinitions(
 				"recursive CTE metadata is incomplete or was not produced by the SQL parser",
 			)
 		}
-		if len(recursive.Anchor.From) == 0 {
-			return nil, sqlast.NewFeatureNotSupportedError(
-				src, recursiveSQLSelectPos(recursive.Anchor),
-				"a recursive anchor must have a row source",
-			)
-		}
 		if ref := unsupportedRecursiveSQLTermReference(
 			recursive.Anchor, definition.Name, recursive.Anchor,
 			tree.With.CTEs, i,

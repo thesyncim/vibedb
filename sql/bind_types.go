@@ -1,6 +1,9 @@
 package sql
 
-import "time"
+import (
+	"strconv"
+	"time"
+)
 
 // ColumnTypeFunc answers the declared static type of one column of a physical
 // table, or SQLTypeUnknown when the table is schemaless or the column is not
@@ -200,6 +203,16 @@ func (b *typeBinder) statement(s *SelectStmt) {
 	b.predicate(s, s.Having)
 	for i := range s.Columns {
 		col := &s.Columns[i]
+		if col.Scalar == nil && col.Path != nil && col.Agg == AggNone {
+			if sub := b.arraySubscriptScalar(s, col.Path); sub != nil {
+				if col.Alias == "" {
+					col.Alias = col.Path.Segments[0].Key
+				}
+				col.Scalar = sub
+				col.Path = nil
+				continue
+			}
+		}
 		b.path(s, col.Path)
 		b.checkAggregate(col.Agg, col.Path)
 		b.scalar(s, col.Scalar)
@@ -279,6 +292,36 @@ func (b *typeBinder) predicate(owner *SelectStmt, e *Expr) {
 		return
 	}
 	b.subquery(owner, e.Subquery)
+	if e.Agg == AggNone && e.Path != nil {
+		if e.Kind == ExprIsNull {
+			if sub := b.arraySubscriptScalar(owner, e.Path); sub != nil {
+				e.Kind = ExprScalarIsNull
+				e.ScalarLeft = sub
+				e.Path = nil
+				return
+			}
+		} else if e.Kind == ExprCompare && e.ScalarLeft == nil {
+			if sub := b.arraySubscriptScalar(owner, e.Path); sub != nil {
+				e.Kind = ExprScalarCompare
+				e.ScalarLeft = sub
+				e.Path = nil
+				if e.RightPath != nil {
+					if rsub := b.arraySubscriptScalar(owner, e.RightPath); rsub != nil {
+						e.ScalarRight = rsub
+					} else {
+						e.ScalarRight = &ScalarExpr{Kind: ScalarPath, Path: e.RightPath, Pos: e.RightPath.Pos}
+						b.path(owner, e.RightPath)
+					}
+					e.RightPath = nil
+				} else if e.ScalarRight == nil {
+					e.ScalarRight = &ScalarExpr{Kind: ScalarLiteral, Value: e.Value, Pos: e.Value.Pos}
+				} else {
+					b.scalar(owner, e.ScalarRight)
+				}
+				return
+			}
+		}
+	}
 	b.path(owner, e.Path)
 	b.checkAggregate(e.Agg, e.Path)
 	b.path(owner, e.RightPath)
@@ -295,6 +338,10 @@ func (b *typeBinder) scalar(owner *SelectStmt, e *ScalarExpr) {
 	}
 	switch e.Kind {
 	case ScalarPath:
+		if sub := b.arraySubscriptScalar(owner, e.Path); sub != nil {
+			*e = *sub
+			return
+		}
 		b.path(owner, e.Path)
 	case ScalarAggregate:
 		b.path(owner, e.Path)
@@ -361,6 +408,70 @@ func (b *typeBinder) pathType(owner *SelectStmt, source int, segments []Segment,
 		return jsonStepType(b.relationPath(owner, source, segments[:1]))
 	}
 	return t
+}
+
+// arraySubscriptScalar rewrites PostgreSQL 1-based bracket subscripting on a
+// declared SQL array column (e.g. tags[1], matrix[1][2]) into ScalarSubscript
+// nodes so evaluation uses 1-based indexing and returns NULL out of bounds.
+// Untyped JSON paths and json/jsonb columns stay untouched (0-based).
+func (b *typeBinder) arraySubscriptScalar(owner *SelectStmt, p *PathExpr) *ScalarExpr {
+	if p == nil || len(p.Segments) < 2 || p.Segments[0].IsIndex {
+		return nil
+	}
+	firstIdx := -1
+	for i := 1; i < len(p.Segments); i++ {
+		if p.Segments[i].IsIndex {
+			firstIdx = i
+			break
+		}
+	}
+	if firstIdx < 0 {
+		return nil
+	}
+	for i := firstIdx; i < len(p.Segments); i++ {
+		if !p.Segments[i].IsIndex {
+			return nil
+		}
+	}
+	var rootType SQLType
+	if owner == nil {
+		if b.fallbackTable == "" {
+			return nil
+		}
+		rootType = b.columnType(b.fallbackTable, p.Segments[:firstIdx])
+	} else {
+		rootType = b.relationPath(owner, p.Source, p.Segments[:firstIdx])
+	}
+	if rootType != SQLTypeArray {
+		return nil
+	}
+	root := &PathExpr{
+		Source:      p.Source,
+		MergedUsing: p.MergedUsing,
+		Type:        SQLTypeArray,
+		Segments:    p.Segments[:firstIdx],
+		Pos:         p.Pos,
+	}
+	expr := &ScalarExpr{Kind: ScalarPath, Path: root, Pos: p.Pos}
+	for i := firstIdx; i < len(p.Segments); i++ {
+		lit := &ScalarExpr{
+			Kind: ScalarLiteral,
+			Value: Operand{
+				Kind: OperandNumber,
+				Text: strconv.Itoa(p.Segments[i].Index),
+				Pos:  p.Pos,
+			},
+			Pos: p.Pos,
+		}
+		expr = &ScalarExpr{
+			Kind:  ScalarBinary,
+			Op:    ScalarSubscript,
+			Left:  expr,
+			Right: lit,
+			Pos:   p.Pos,
+		}
+	}
+	return expr
 }
 
 func jsonStepType(column SQLType) SQLType {

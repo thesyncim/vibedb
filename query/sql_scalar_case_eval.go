@@ -173,7 +173,7 @@ func (r *statementScalar) evalCasePredicate(
 	var value tri
 	switch node.kind {
 	case sqlast.ExprIsNull, sqlast.ExprScalarIsNull:
-		value = boolTri(left.value.kind == kindNull)
+		value = boolTri(left.isNull())
 	case sqlast.ExprIsMissing:
 		value = boolTri(left.direct && left.cell.flag == cellMissing)
 	case sqlast.ExprIn:

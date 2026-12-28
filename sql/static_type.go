@@ -38,6 +38,7 @@ const (
 	SQLTypeBytea
 	SQLTypeJSON
 	SQLTypeJSONB
+	SQLTypeArray
 )
 
 // HasExtremes reports whether PostgreSQL 16 defines min and max over the
@@ -111,6 +112,8 @@ func (t SQLType) String() string {
 		return "json"
 	case SQLTypeJSONB:
 		return "jsonb"
+	case SQLTypeArray:
+		return "array"
 	default:
 		return "unknown"
 	}

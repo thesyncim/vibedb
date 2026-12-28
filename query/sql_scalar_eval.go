@@ -34,7 +34,11 @@ func (r *statementScalar) evalNodes(
 		switch node.kind {
 		case statementScalarDependency:
 			cell := result.Columns[node.dependency].Cells[row]
-			value = statementScalarValue{cell: cell, direct: true}
+			value = statementScalarValue{
+				cell:   cell,
+				direct: true,
+				exact:  node.jsonStep && cell.kind == TypeNull && cell.flag&cellMissing == 0,
+			}
 			value.value = scalarFromResultCell(cell, arena)
 		case statementScalarScore:
 			var err error
@@ -543,7 +547,7 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 	case sqlast.ExprNot:
 		out = notTri(r.evalPredicate(node.kids[0]))
 	case sqlast.ExprScalarIsNull:
-		out = boolTri(r.values[node.left].value.kind == kindNull)
+		out = boolTri(r.values[node.left].isNull())
 	case sqlast.ExprScalarTruth:
 		value := r.values[node.left].value
 		if value.kind == kindNull {

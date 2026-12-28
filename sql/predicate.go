@@ -156,7 +156,19 @@ func (p *Parser) parseNot(ctx exprContext) (*Expr, error) {
 // follows the closing parenthesis, that scalar is the left operand of the
 // condition that continues here. Any other group is returned unchanged.
 func (p *Parser) finishParenScalarOperand(ctx exprContext, inner *Expr, openPos int) (*Expr, error) {
-	if inner == nil || inner.Kind != ExprScalarTruth || inner.Negated || inner.ScalarLeft == nil {
+	if inner == nil {
+		return inner, nil
+	}
+	if p.atKeyword(kwIs) {
+		var left *ScalarExpr
+		if inner.Kind == ExprScalarTruth && !inner.Negated && inner.ScalarLeft != nil {
+			left = inner.ScalarLeft
+		} else {
+			left = p.newScalarPredicate(inner, openPos)
+		}
+		return p.parseScalarCondition(ctx, left, openPos)
+	}
+	if inner.Kind != ExprScalarTruth || inner.Negated || inner.ScalarLeft == nil {
 		return inner, nil
 	}
 	if p.atKeyword(kwAnd) || p.atKeyword(kwOr) || !scalarContinues(p.tok) && !p.booleanContinues() {
