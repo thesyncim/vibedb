@@ -331,7 +331,6 @@ type conn struct {
 	// columns, set for one execution, takes the rows of a plain projection of
 	// stored rows as columns instead of result cells; streamed reports it did.
 	columns      query.ColumnSink
-	streamed     bool
 	matchKeys    []string
 	insertSeeds  []seedDocument
 	fileUpsert   *fileUpsert
@@ -345,17 +344,16 @@ type conn struct {
 	ingestSort   ingestSorter
 	// returningStream is a streamed statement's RETURNING remainder, handed
 	// to the rows that the statement's caller builds next.
-	returningStream  *insertReturning
-	insertPages      *localCursorPages
-	implicitTx       *tx
-	insertTape       []vibejson.IndexEntry
-	flatInsertBuf    []byte
-	simpleInserts    simpleInsertCache
-	argsRawValidated bool
-	joinCatalog      []durable.NamedTable
-	joinSnapshot     durable.DatabaseSnapshot
-	joinIndexSource  *driverJoinIndexSource
-	insertSnapshot   durable.Snapshot
+	returningStream *insertReturning
+	insertPages     *localCursorPages
+	implicitTx      *tx
+	insertTape      []vibejson.IndexEntry
+	flatInsertBuf   []byte
+	simpleInserts   simpleInsertCache
+	joinCatalog     []durable.NamedTable
+	joinSnapshot    durable.DatabaseSnapshot
+	joinIndexSource *driverJoinIndexSource
+	insertSnapshot  durable.Snapshot
 	// tableSpare retains transaction table shells across transactions on
 	// this connection, each carrying its closed snapshot objects. Each
 	// begin resets and rebinds them instead of allocating; the list is
@@ -368,36 +366,38 @@ type conn struct {
 	// begin and never retained, so scope resolution allocates nothing.
 	pinnedNames []string
 	rowset      rows
-	open        bool
 	tx          *tx
-	closed      bool
 	owner       *dbConnector
+	// routing is the per-connection Router used by the cluster facade's write
+	// preflight. It is created on first placed write and stays nil for the
+	// default single-store path.
+	routing      *distribution.Router
+	sequences    sequence.Session
+	temps        *tempCatalog
+	activeRole   string
+	jobOwner     string
+	columnarSnap durable.Snapshot
+	querySnap    durable.Snapshot
+	colKeys      [][]byte
+	colDocs      [][]byte
+	hnswEfSearch int
+	hnswQueryVec []float32
+	hnswResults  hnswSearchResults
+	hnswSnap     durable.Snapshot
+	hnswFilter   *hnswFilterEval
+	sidecars     *connSidecarState
+
+	streamed         bool
+	argsRawValidated bool
+	open             bool
+	closed           bool
 	// directWritesFenced is immutable for this connection. Bind holds the
 	// connector lock and requires refs==0, so Connect either precedes bind and
 	// makes it return Busy, or observes the durable replicated binding here.
 	directWritesFenced bool
 	// retainReadPreparation is enabled only during private cache preparation.
 	retainReadPreparation bool
-	// routing is the per-connection Router used by the cluster facade's write
-	// preflight. It is created on first placed write and stays nil for the
-	// default single-store path.
-	routing        *distribution.Router
-	sequences      sequence.Session
-	temps          *tempCatalog
-	activeRole     string
-	jobOwner       string
-	columnarSnap   durable.Snapshot
-	querySnap      durable.Snapshot
-	querySnapInUse bool
-	colKeys        [][]byte
-	colDocs        [][]byte
-	hnswEfSearch   int
-	hnswQueryVec   []float32
-	hnswResults    hnswSearchResults
-	hnswSnap       durable.Snapshot
-	hnswFilter     hnswFilterEval
-	hnswFilterFn   func(uint64) bool
-	sidecars       *connSidecarState
+	querySnapInUse        bool
 }
 
 var (

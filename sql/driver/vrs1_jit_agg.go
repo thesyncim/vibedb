@@ -234,8 +234,8 @@ func (r *vrs1Rows) execVRS1UngroupedAggJIT(
 		if !cached {
 			defer pipeCP.Release()
 		}
-		sc := getVRS1PipelineScratch()
-		defer putVRS1PipelineScratch(sc)
+		sc := vrs1PipelineScratchPool.Get()
+		defer vrs1PipelineScratchPool.Put(sc)
 		pCols := exprjit.PipelineCols{
 			RowCount: in.RowCount,
 			Cols:     in.Cols,
@@ -473,8 +473,8 @@ func (r *vrs1Rows) execVRS1GroupByAggJIT(
 		defer pipeCP.Release()
 	}
 
-	sc := getVRS1PipelineScratch()
-	defer putVRS1PipelineScratch(sc)
+	sc := vrs1PipelineScratchPool.Get()
+	defer vrs1PipelineScratchPool.Put(sc)
 
 	hashCap := vrs1JITHashMinCap
 	pCols := exprjit.PipelineCols{

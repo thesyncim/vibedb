@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -180,7 +181,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			derr    error
 		)
 		if tbl.directCombiner.shouldQueue(tbl) {
-			req := directWriteReqPool.Get().(*directWriteReq)
+			req := directWriteReqPool.Get()
 			req.kind = directWriteUpdate
 			req.tableName = entry.table
 			req.epoch = epoch
@@ -266,11 +267,8 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		ops     []durable.FieldDeltaBatchOp
 	)
 	if k <= inlineCap {
-		scratch = fastIntUpdateBatchPool.Get().(*fastIntUpdateBatchScratch)
-		defer func() {
-			clear(scratch.ops[:k])
-			fastIntUpdateBatchPool.Put(scratch)
-		}()
+		scratch = fastIntUpdateBatchPool.Get()
+		defer fastIntUpdateBatchPool.Put(scratch)
 		ops = scratch.ops[:k]
 	} else {
 		ops = make([]durable.FieldDeltaBatchOp, k)
@@ -387,9 +385,10 @@ type fastIntUpdateBatchScratch struct {
 	keys [16][32]byte
 }
 
-var fastIntUpdateBatchPool = sync.Pool{
-	New: func() any { return new(fastIntUpdateBatchScratch) },
-}
+var fastIntUpdateBatchPool = memlife.NewPool[fastIntUpdateBatchScratch](nil, func(s *fastIntUpdateBatchScratch) bool {
+	clear(s.ops[:])
+	return true
+})
 
 func validateFastIntUpdateCol(
 	tableName, col string,
@@ -417,7 +416,7 @@ func validateFastIntUpdateCol(
 	var pkOK bool
 	bits := 0
 	canonicalCol := col
-	colLower := strings.ToLower(col)
+	var fold foldBuffer
 	for fi := range meta.Schema.Fields {
 		f := &meta.Schema.Fields[fi]
 		if f.Path == pkPath {
@@ -433,10 +432,9 @@ func validateFastIntUpdateCol(
 			}
 			bits = fastIntBits(f.SQLType)
 			canonicalCol = f.Path[1:]
-			colLower = strings.ToLower(canonicalCol)
 			continue
 		}
-		if f.GeneratedExpr != "" && exprMentionsIdentFold(f.GeneratedExpr, colLower) {
+		if f.GeneratedExpr != "" && exprMentionsIdentFold(f.GeneratedExpr, fold.lower(canonicalCol)) {
 			return fastIntUpdateColEntry{}, false
 		}
 	}
@@ -556,7 +554,8 @@ func matchFastIntUpdateOperands(
 
 // fastIntBits is the width of an integer type, or 0 for any other type.
 func fastIntBits(sqlType string) int {
-	switch strings.ToLower(strings.TrimSpace(sqlType)) {
+	var fold foldBuffer
+	switch fold.lower(strings.TrimSpace(sqlType)) {
 	case "bigint", "int8":
 		return 64
 	case "int", "integer", "int4":
@@ -567,7 +566,7 @@ func fastIntBits(sqlType string) int {
 	return 0
 }
 
-func exprMentionsIdentFold(expr, targetLower string) bool {
+func exprMentionsIdentFold(expr, target string) bool {
 	n := len(expr)
 	for i := 0; i < n; {
 		if !isSimpleIdentStart(expr[i]) {
@@ -579,7 +578,7 @@ func exprMentionsIdentFold(expr, targetLower string) bool {
 		for i < n && isSimpleIdentPart(expr[i]) {
 			i++
 		}
-		if strings.EqualFold(expr[start:i], targetLower) {
+		if strings.EqualFold(expr[start:i], target) {
 			return true
 		}
 	}

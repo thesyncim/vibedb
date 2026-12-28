@@ -259,7 +259,7 @@ func (m *tableMeta) replicatedDigest() [sha256.Size]byte {
 	if len(m.Triggers) == 0 {
 		return base
 	}
-	h := relationDigestPool.Get().(*relationDigestScratch)
+	h := relationDigestPool.Get()
 	h.writeName("vibedb/sql/trigger-schema/v1")
 	// Do not pass a stack array to hash.Hash.Write. That would move
 	// base to the heap even on the no-trigger read path.

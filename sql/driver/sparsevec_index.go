@@ -163,7 +163,7 @@ func (d *database) persistSparseCatalogLocked() error {
 }
 
 func parseSparseQuant(s string) sparsevec.Quantization {
-	if sota5EqFoldASCII(strings.TrimSpace(s), "u8") {
+	if eqFoldASCII(strings.TrimSpace(s), "u8") {
 		return sparsevec.QuantU8
 	}
 	return sparsevec.QuantU16
@@ -381,12 +381,12 @@ func (c *conn) execSparseIndexDDL(ctx context.Context, ddl *preparedSidecarIndex
 	quant := "u16"
 	for _, p := range ddl.withParams {
 		switch {
-		case sota5EqFoldASCII(p.Name, "dim") || sota5EqFoldASCII(p.Name, "dimensions"):
+		case eqFoldASCII(p.Name, "dim") || eqFoldASCII(p.Name, "dimensions"):
 			if v, pErr := strconv.Atoi(strings.TrimSpace(p.Value)); pErr == nil && v > 0 {
 				dim = uint32(v)
 			}
-		case sota5EqFoldASCII(p.Name, "quantization"):
-			if sota5EqFoldASCII(strings.TrimSpace(p.Value), "u8") {
+		case eqFoldASCII(p.Name, "quantization"):
+			if eqFoldASCII(strings.TrimSpace(p.Value), "u8") {
 				quant = "u8"
 			}
 		}

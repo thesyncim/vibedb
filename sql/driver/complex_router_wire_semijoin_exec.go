@@ -379,7 +379,7 @@ func collectSemiJoinKeys(
 func (h *semiJoinHeap) finalize(driver string, cands uint64) *semiJoinFTSResult {
 	sj := h.sj
 	slices.SortFunc(h.items, func(a, b semiJoinCand) int {
-		return semiJoinCandCompare(&a, &b, sj)
+		return sj.compareCandidates(&a, &b)
 	})
 	start := min(sj.offset, len(h.items))
 	kept := h.items[start:]
@@ -543,7 +543,7 @@ func execSemiJoinFTSFromBP128Keys(
 	keySet *semiJoinKeySet,
 	keys []string,
 ) (*semiJoinFTSResult, bool) {
-	h := newSemiJoinHeap(sj)
+	h := sj.newHeap()
 	var docBuf []byte
 	var sc semiJoinEvalScratch
 	var cands uint64
@@ -578,7 +578,7 @@ func execSemiJoinFTSFromParentIndex(
 	strKeys []string,
 	intKeys []int64,
 ) (*semiJoinFTSResult, bool) {
-	h := newSemiJoinHeap(sj)
+	h := sj.newHeap()
 	var ws durable.IndexWorkspace
 	var masks []store.Mask
 	var scanScratch []byte
@@ -687,7 +687,7 @@ func execSemiJoinFTSFromScan(
 	sj *semiJoinFTSPlan,
 	keySet *semiJoinKeySet,
 ) (*semiJoinFTSResult, bool) {
-	h := newSemiJoinHeap(sj)
+	h := sj.newHeap()
 	var scanScratch []byte
 	var sc semiJoinEvalScratch
 	var cands uint64

@@ -835,7 +835,8 @@ func matchRangeExpr(tableName string, e *sqlast.Expr) *rangeQueryPlan {
 		}
 		if sc.Kind == sqlast.ScalarFunc && len(sc.Whens) == 2 {
 			var op rangeQueryOp
-			switch strings.ToLower(sc.Value.Text) {
+			var fold foldBuffer
+			switch fold.lower(sc.Value.Text) {
 			case "daterange_contains_date", "daterange_contains_range":
 				op = rangeOpContains
 			case "daterange_overlaps":

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/cores"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -172,34 +173,14 @@ func (r *directWriteReq) signal() {
 	r.done <- struct{}{}
 }
 
-func (r *directWriteReq) reset() {
-	r.kind = 0
-	r.tableName = ""
-	r.epoch = nil
-	r.key = nil
-	r.fieldKey = nil
-	r.op = 0
-	r.operand = 0
-	r.doc = nil
-	r.typedCols = nil
-	r.hasGen = false
-	r.genColPath = ""
-	r.tsv = nil
-	r.handled = false
-	r.updated = false
-	r.retry = false
-	r.promoted = false
-	r.err = nil
-	r.next = nil
-}
-
-var directWriteReqPool = sync.Pool{
-	New: func() any {
-		return &directWriteReq{
-			done: make(chan struct{}, 1),
-		}
-	},
-}
+var directWriteReqPool = memlife.NewPool[directWriteReq](func() *directWriteReq {
+	return &directWriteReq{
+		done: make(chan struct{}, 1),
+	}
+}, func(r *directWriteReq) bool {
+	*r = directWriteReq{done: r.done}
+	return true
+})
 
 type directWriteWaveScratch struct {
 	ops     [directWriteMaxBatch]durable.FieldDeltaBatchOp
@@ -211,9 +192,10 @@ type directWriteWaveScratch struct {
 	found   [directWriteMaxBatch]bool
 }
 
-var directWriteWaveScratchPool = sync.Pool{
-	New: func() any { return new(directWriteWaveScratch) },
-}
+var directWriteWaveScratchPool = memlife.NewPool[directWriteWaveScratch](nil, func(s *directWriteWaveScratch) bool {
+	*s = directWriteWaveScratch{}
+	return true
+})
 
 // directWriteCombiner coalesces concurrent single-row direct UPDATEs and
 // literal INSERTs on one table into one claimTable acquisition, one
@@ -371,7 +353,6 @@ func (d *database) submitDirectWrite(t *table, req *directWriteReq) (handled, up
 		}
 	}
 	handled, updated, retry, err = req.handled, req.updated, req.retry, req.err
-	req.reset()
 	directWriteReqPool.Put(req)
 	return handled, updated, retry, err
 }
@@ -464,7 +445,7 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 		if eligible == 1 && !self.retry {
 			drainNow = d.applySingleDirectWriteLocked(t, self)
 		} else {
-			scratch := directWriteWaveScratchPool.Get().(*directWriteWaveScratch)
+			scratch := directWriteWaveScratchPool.Get()
 			// Execute contiguous runs of identical kind to preserve strict FIFO
 			// ordering for mixed concurrent INSERT+UPDATE on the same row.
 			i := 0
@@ -493,11 +474,6 @@ func (d *database) runDirectWriteLeader(t *table, dc *directWriteCombiner, self 
 				}
 				i = j
 			}
-			clear(scratch.reqs[:])
-			clear(scratch.keys[:])
-			clear(scratch.ops[:])
-			clear(scratch.entries[:])
-			clear(scratch.errs[:])
 			directWriteWaveScratchPool.Put(scratch)
 		}
 		ack = t.releaseTable()

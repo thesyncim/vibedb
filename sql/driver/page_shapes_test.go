@@ -73,7 +73,7 @@ func pagedShapeRunner(t testing.TB, s *Session, name, sql string) func() {
 // table of 4,096 rows for a join.
 func TestPagedShapesDoNotAllocate(t *testing.T) {
 	if raceDetectorEnabled() {
-		t.Skip("sync.Pool drops buffers at random under the race detector")
+		t.Skip("pooled buffers can be dropped at random under the race detector")
 	}
 	for _, mode := range []string{"memory", "durable"} {
 		for _, n := range []int{1, 4096} {

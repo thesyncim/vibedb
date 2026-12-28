@@ -497,7 +497,7 @@ func (t *tx) checkParents(ctx context.Context, state *txTable, mark *savepointTa
 	}
 	c.db.mu.RLock()
 	defer c.db.mu.RUnlock()
-	plan := newFKMutationPlan(c.db, t, c.exprEnv())
+	plan := c.exprEnv().newFKMutationPlan(c.db, t)
 	defer plan.close()
 	return validateForeignKeyRun(ctx, plan, state.name, meta, &state.writes, mark, &c.ingestSort, c.exec.Options.SpillBytes)
 }

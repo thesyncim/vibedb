@@ -17,6 +17,7 @@ import (
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hnsw"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibejson"
@@ -69,11 +70,11 @@ type hnswIndexEntry struct {
 	idx            *hnsw.Index
 	rbqEx          *hnsw.IVFRaBitQEx
 	rbqDirty       bool
-	rbqScratchPool sync.Pool
+	rbqScratchPool memlife.Pool[rbqEntryScratch]
 	vvr1           *hnsw.VamanaRaBitQ
 	vvr1DocIDs     []uint64
 	vvr1Dirty      bool
-	vvr1Pool       sync.Pool
+	vvr1Pool       memlife.Pool[vvr1EntryScratch]
 	nextDocID      uint64
 	docIDToKey     []string // dense 1-based docID -> storage key (slot 0 unused)
 	keyToDocID     *bytemap.Table[uint64]
@@ -215,11 +216,11 @@ func (e *hnswIndexEntry) hnswConfig(dim, initialCap int) hnsw.Config {
 func parseHNSWMetricName(s string) (hnsw.Metric, string, error) {
 	trimmed := strings.TrimSpace(s)
 	switch {
-	case trimmed == "" || sota5EqFoldASCII(trimmed, "cosine") || sota5EqFoldASCII(trimmed, "cos") || sota5EqFoldASCII(trimmed, "vector_cosine_ops"):
+	case trimmed == "" || eqFoldASCII(trimmed, "cosine") || eqFoldASCII(trimmed, "cos") || eqFoldASCII(trimmed, "vector_cosine_ops"):
 		return hnsw.MetricCosine, "cosine", nil
-	case sota5EqFoldASCII(trimmed, "l2") || sota5EqFoldASCII(trimmed, "euclidean") || sota5EqFoldASCII(trimmed, "vector_l2_ops"):
+	case eqFoldASCII(trimmed, "l2") || eqFoldASCII(trimmed, "euclidean") || eqFoldASCII(trimmed, "vector_l2_ops"):
 		return hnsw.MetricL2, "l2", nil
-	case sota5EqFoldASCII(trimmed, "ip") || sota5EqFoldASCII(trimmed, "inner_product") || sota5EqFoldASCII(trimmed, "dot") || sota5EqFoldASCII(trimmed, "vector_ip_ops"):
+	case eqFoldASCII(trimmed, "ip") || eqFoldASCII(trimmed, "inner_product") || eqFoldASCII(trimmed, "dot") || eqFoldASCII(trimmed, "vector_ip_ops"):
 		return hnsw.MetricInnerProduct, "ip", nil
 	default:
 		return 0, "", fmt.Errorf("vibedb: unsupported HNSW metric %q (expected 'cosine', 'l2', or 'ip')", s)
@@ -239,19 +240,19 @@ func parseHNSWQuantAndRBQ(s string) (hnsw.Quantization, int, string, error) {
 func parseHNSWQuantOptions(s string) (hnsw.Quantization, int, bool, string, error) {
 	trimmed := strings.TrimSpace(s)
 	switch {
-	case trimmed == "" || sota5EqFoldASCII(trimmed, "sq8"):
+	case trimmed == "" || eqFoldASCII(trimmed, "sq8"):
 		return hnsw.QuantSQ8, 0, false, "sq8", nil
-	case sota5EqFoldASCII(trimmed, "sq4"):
+	case eqFoldASCII(trimmed, "sq4"):
 		return hnsw.QuantSQ4, 0, false, "sq4", nil
-	case sota5EqFoldASCII(trimmed, "f32") || sota5EqFoldASCII(trimmed, "float32") || sota5EqFoldASCII(trimmed, "none"):
+	case eqFoldASCII(trimmed, "f32") || eqFoldASCII(trimmed, "float32") || eqFoldASCII(trimmed, "none"):
 		return hnsw.QuantNone, 0, false, "f32", nil
-	case sota5EqFoldASCII(trimmed, "rabitq2") || sota5EqFoldASCII(trimmed, "rbq2"):
+	case eqFoldASCII(trimmed, "rabitq2") || eqFoldASCII(trimmed, "rbq2"):
 		return hnsw.QuantSQ4, 2, false, "rabitq2", nil
-	case sota5EqFoldASCII(trimmed, "rabitq4") || sota5EqFoldASCII(trimmed, "rbq4") || sota5EqFoldASCII(trimmed, "rabitq"):
+	case eqFoldASCII(trimmed, "rabitq4") || eqFoldASCII(trimmed, "rbq4") || eqFoldASCII(trimmed, "rabitq"):
 		return hnsw.QuantSQ4, 4, false, "rabitq4", nil
-	case sota5EqFoldASCII(trimmed, "vamana2") || sota5EqFoldASCII(trimmed, "vvr2"):
+	case eqFoldASCII(trimmed, "vamana2") || eqFoldASCII(trimmed, "vvr2"):
 		return hnsw.QuantSQ4, 2, true, "vamana2", nil
-	case sota5EqFoldASCII(trimmed, "vamana") || sota5EqFoldASCII(trimmed, "vamana4") || sota5EqFoldASCII(trimmed, "vvr1") || sota5EqFoldASCII(trimmed, "vvr4"):
+	case eqFoldASCII(trimmed, "vamana") || eqFoldASCII(trimmed, "vamana4") || eqFoldASCII(trimmed, "vvr1") || eqFoldASCII(trimmed, "vvr4"):
 		return hnsw.QuantSQ4, 4, true, "vamana4", nil
 	default:
 		return 0, 0, false, "", fmt.Errorf("vibedb: unsupported HNSW quantization %q (expected 'sq8', 'sq4', 'f32', 'rabitq2', 'rabitq4', 'vamana2', or 'vamana4')", s)
@@ -313,7 +314,8 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 		}
 	}
 	for _, opt := range spec.WithParams {
-		key := sota5ToLowerASCIIFast(strings.TrimSpace(opt.Name))
+		var fold foldBuffer
+		key := fold.lower(strings.TrimSpace(opt.Name))
 		val := strings.TrimSpace(opt.Value)
 		switch key {
 		case "m":
@@ -343,7 +345,7 @@ func (c *conn) execHNSWIndexDDL(ctx context.Context, ddl *preparedHNSWIndexDDL) 
 			meta.RaBitQBits = rbqBits
 			meta.UseVVR1 = useVVR1
 		case "keep_float32":
-			b, err := strconv.ParseBool(sota5ToLowerASCIIFast(val))
+			b, err := strconv.ParseBool(fold.lower(val))
 			if err != nil {
 				return nil, fmt.Errorf("vibedb: HNSW option keep_float32=%q must be boolean", val)
 			}
@@ -750,7 +752,8 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 	if stmt == nil {
 		return nil, errors.New("vibedb: missing SET configuration descriptor")
 	}
-	switch sota5ToLowerASCIIFast(stmt.Name) {
+	var fold foldBuffer
+	switch fold.lower(stmt.Name) {
 	case "hnsw.ef_search":
 		local := c.txLocalSettings()
 		if stmt.Reset {
@@ -803,7 +806,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 	case "client_encoding":
 		if !stmt.Reset {
 			v := strings.TrimSpace(stmt.Value)
-			if v != "" && !sota5EqFoldASCII(v, "UTF8") && !sota5EqFoldASCII(v, "UTF-8") && !sota5EqFoldASCII(v, "UNICODE") && !sota5EqFoldASCII(v, "DEFAULT") {
+			if v != "" && !eqFoldASCII(v, "UTF8") && !eqFoldASCII(v, "UTF-8") && !eqFoldASCII(v, "UNICODE") && !eqFoldASCII(v, "DEFAULT") {
 				return nil, fmt.Errorf("vibedb: unsupported client_encoding %q (expected UTF8)", stmt.Value)
 			}
 		}
@@ -811,7 +814,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 	case "standard_conforming_strings":
 		if !stmt.Reset {
 			v := strings.TrimSpace(stmt.Value)
-			if v != "" && !sota5EqFoldASCII(v, "on") && !sota5EqFoldASCII(v, "true") && v != "1" && !sota5EqFoldASCII(v, "yes") && !sota5EqFoldASCII(v, "default") {
+			if v != "" && !eqFoldASCII(v, "on") && !eqFoldASCII(v, "true") && v != "1" && !eqFoldASCII(v, "yes") && !eqFoldASCII(v, "default") {
 				return nil, fmt.Errorf("vibedb: standard_conforming_strings must be on (got %q)", stmt.Value)
 			}
 		}
@@ -820,7 +823,7 @@ func (c *conn) execSetConfig(stmt *sqlast.SetConfigStmt) (sqldriver.Result, erro
 		if !stmt.Reset {
 			for _, part := range strings.Split(stmt.Value, ",") {
 				p := strings.Trim(strings.TrimSpace(part), `"`)
-				if p == "" || sota5EqFoldASCII(p, "public") || sota5EqFoldASCII(p, "pg_catalog") || sota5EqFoldASCII(p, "$user") || sota5EqFoldASCII(p, "default") {
+				if p == "" || eqFoldASCII(p, "public") || eqFoldASCII(p, "pg_catalog") || eqFoldASCII(p, "$user") || eqFoldASCII(p, "default") {
 					continue
 				}
 				return nil, fmt.Errorf("vibedb: unsupported search_path schema %q", p)

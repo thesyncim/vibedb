@@ -4,9 +4,9 @@ import (
 	"context"
 	sqldriver "database/sql/driver"
 	"math"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -151,7 +151,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	if plan.shape == vrs1ShapeCountAll {
 		if n := col.Len(); n <= uint64(math.MaxInt64) {
 			clear(args)
-			r := vrs1RowsPool.Get().(*vrs1Rows)
+			r := vrs1RowsPool.Get()
 			r.reset(c, s, idx, plan, 0, 1)
 			r.countVal = int64(n)
 			c.open = true
@@ -176,7 +176,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	switch plan.shape {
 	case vrs1ShapeCountAll:
 		clear(args)
-		r := vrs1RowsPool.Get().(*vrs1Rows)
+		r := vrs1RowsPool.Get()
 		r.reset(c, s, idx, plan, 0, 1)
 		if delta != nil {
 			r.countVal = int64(delta.EffectiveRowCount)
@@ -190,7 +190,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		pkVal, ok := extractVRS1Int64Operand(plan.pkOp1, args)
 		if vrs1OperandIsNull(plan.pkOp1, args) {
 			clear(args)
-			r := vrs1RowsPool.Get().(*vrs1Rows)
+			r := vrs1RowsPool.Get()
 			r.reset(c, s, idx, plan, 0, 0)
 			c.open = true
 			return r, true, nil
@@ -215,7 +215,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			}
 		}
 		clear(args)
-		r := vrs1RowsPool.Get().(*vrs1Rows)
+		r := vrs1RowsPool.Get()
 		if !found {
 			r.reset(c, s, idx, plan, 0, 0)
 			c.open = true
@@ -238,7 +238,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 	case vrs1ShapeRangePK:
 		if vrs1OperandIsNull(plan.pkOp1, args) || vrs1OperandIsNull(plan.pkOp2, args) {
 			clear(args)
-			r := vrs1RowsPool.Get().(*vrs1Rows)
+			r := vrs1RowsPool.Get()
 			r.reset(c, s, idx, plan, 0, 0)
 			c.open = true
 			return r, true, nil
@@ -259,7 +259,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 			}
 		}
 		clear(args)
-		r := vrs1RowsPool.Get().(*vrs1Rows)
+		r := vrs1RowsPool.Get()
 		if delta != nil {
 			r.reset(c, s, idx, plan, 0, 0)
 			if err := r.prepareRangeDelta(idx, delta, lo, hi, loVal, hiVal, plan.hasOrder && plan.orderDesc); err != nil {
@@ -291,7 +291,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		if plan.hasLimit {
 			if vrs1OperandIsNull(plan.limitOp, args) {
 				clear(args)
-				r := vrs1RowsPool.Get().(*vrs1Rows)
+				r := vrs1RowsPool.Get()
 				r.reset(c, s, idx, plan, 0, 0)
 				c.open = true
 				return r, true, nil
@@ -304,7 +304,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		}
 		clear(args)
 		if delta != nil {
-			r := vrs1RowsPool.Get().(*vrs1Rows)
+			r := vrs1RowsPool.Get()
 			r.reset(c, s, idx, plan, 0, 0)
 			if err := r.prepareScanDelta(idx, delta, plan.hasLimit, limit); err != nil {
 				r.releaseToPool()
@@ -317,7 +317,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		if plan.hasLimit && limit < int64(end) {
 			end = int(limit)
 		}
-		r := vrs1RowsPool.Get().(*vrs1Rows)
+		r := vrs1RowsPool.Get()
 		r.reset(c, s, idx, plan, 0, end)
 		if end > 0 {
 			if vc.ensureFactCache(idx) == nil {
@@ -339,7 +339,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 		if plan.hasLimit {
 			if vrs1OperandIsNull(plan.limitOp, args) {
 				clear(args)
-				r := vrs1RowsPool.Get().(*vrs1Rows)
+				r := vrs1RowsPool.Get()
 				r.reset(c, s, idx, plan, 0, 0)
 				c.open = true
 				return r, true, nil
@@ -350,7 +350,7 @@ func (s *stmt) tryExecVRS1Query(ctx context.Context, args []any) (sqldriver.Rows
 				return nil, false, nil
 			}
 		}
-		r := vrs1RowsPool.Get().(*vrs1Rows)
+		r := vrs1RowsPool.Get()
 		r.reset(c, s, idx, plan, 0, 0)
 		var stackPreds [vrs1MaxInlinePreds]vrs1BoundPred
 		var predsBuf []vrs1BoundPred
@@ -381,7 +381,7 @@ func errCursorOpen() error {
 	return ErrCursorOpen
 }
 
-var vrs1RowsPool = sync.Pool{New: func() any { return new(vrs1Rows) }}
+var vrs1RowsPool = memlife.NewPool[vrs1Rows](nil, (*vrs1Rows).resetForPool)
 
 type vrs1ColBuf struct {
 	kind   durable.TypedColumnKind
@@ -537,10 +537,6 @@ func (r *vrs1Rows) releaseToPool() {
 	if r.conn != nil {
 		r.conn.open = false
 	}
-	r.conn = nil
-	r.stmt = nil
-	r.idx = nil
-	r.clearBorrowed()
 	vrs1RowsPool.Put(r)
 }
 

@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/ext"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -24,13 +24,21 @@ type sqlFuncScratch struct {
 	extBuf  []byte
 }
 
-var sqlFuncScratchPool = sync.Pool{
-	New: func() any {
-		return &sqlFuncScratch{
-			eval:   sqlfunc.NewEvalScratch(),
-			extBuf: make([]byte, 0, 128),
-		}
-	},
+var sqlFuncScratchPool = memlife.NewPool[sqlFuncScratch](func() *sqlFuncScratch {
+	return &sqlFuncScratch{
+		eval:   sqlfunc.NewEvalScratch(),
+		extBuf: make([]byte, 0, 128),
+	}
+}, (*sqlFuncScratch).resetForPool)
+
+func (s *sqlFuncScratch) resetForPool() bool {
+	clear(s.sfArgs[:])
+	s.sfSlice = memlife.ResetSlice(s.sfSlice[:cap(s.sfSlice)], 256)
+	s.extBuf = memlife.ReuseBytes(s.extBuf, 64<<10)
+	s.eval.ReleaseFrame()
+	s.eval.Reset()
+	s.eval.SetExtLookup(nil)
+	return true
 }
 
 // compiledSQLFunc adapts one or more overloads of a compiled LANGUAGE sql or
@@ -55,7 +63,7 @@ func (f *compiledSQLFunc) ReturnKind() ext.Kind { return f.retKind }
 func (f *compiledSQLFunc) Strict() bool { return false }
 
 func (f *compiledSQLFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, ext.Kind, bool, error) {
-	sc := sqlFuncScratchPool.Get().(*sqlFuncScratch)
+	sc := sqlFuncScratchPool.Get()
 	defer sqlFuncScratchPool.Put(sc)
 
 	var fn *sqlfunc.CompiledFunc
@@ -136,7 +144,8 @@ func sqlFuncValueToExtResult(dst []byte, val sqlfunc.Value) ([]byte, ext.Kind, b
 }
 
 func sqlFuncReturnExtKind(retType string) ext.Kind {
-	t := strings.ToUpper(strings.TrimSpace(retType))
+	var fold foldBuffer
+	t := fold.upper(strings.TrimSpace(retType))
 	if strings.HasSuffix(t, "[]") {
 		return ext.KindText
 	}
@@ -159,7 +168,8 @@ func sqlFuncReturnExtKind(retType string) ext.Kind {
 // ext.Manager with 0 B/op, 0 allocs/op on warm calls.
 func makeSQLFuncExtLookup(extMgr *ext.Manager) sqlfunc.ExtLookupFunc {
 	return func(name string, args []sqlfunc.Value, scratch *sqlfunc.EvalScratch) (sqlfunc.Value, bool, error) {
-		bare := stripFunctionSchemaPrefix(name)
+		var fold foldBuffer
+		bare := fold.lower(stripFunctionSchemaPrefix(name))
 		var def *ext.ScalarFuncDef
 		var ok bool
 		if extMgr != nil {
@@ -262,7 +272,7 @@ func stripFunctionSchemaPrefix(name string) string {
 	if dot >= 0 {
 		name = name[dot+1:]
 	}
-	return strings.ToLower(strings.TrimSpace(name))
+	return strings.TrimSpace(name)
 }
 
 func (d *database) sqlFuncsFilePath() string {
@@ -298,7 +308,7 @@ func rebuildSQLFuncSlice(sqlReg *sqlfunc.Registry) []*compiledSQLFunc {
 				entry.singleMin = sp.MinArgs()
 				entry.singleMax = len(sp.Params)
 				for k, p := range sp.Params {
-					if k < len(entry.singleIsArr) && strings.HasSuffix(strings.ToUpper(strings.TrimSpace(p.Type)), "[]") {
+					if k < len(entry.singleIsArr) && strings.HasSuffix(strings.TrimSpace(p.Type), "[]") {
 						entry.singleIsArr[k] = true
 					}
 				}

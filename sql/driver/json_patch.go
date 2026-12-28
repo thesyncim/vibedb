@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"sync"
 	"unicode/utf8"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	vibejson "github.com/thesyncim/vibejson"
 	jsondoc "github.com/thesyncim/vibejson/document"
 	vibejsonsimd "github.com/thesyncim/vibejson/simd"
@@ -255,19 +255,19 @@ const (
 	jsonIndexPoolMaxCap     = 4096
 )
 
-var jsonIndexPool = sync.Pool{
-	New: func() any {
-		buf := make([]vibejson.IndexEntry, jsonIndexPoolDefaultCap)
-		return &buf
-	},
-}
+var jsonIndexPool = memlife.NewPool[[]vibejson.IndexEntry](func() *[]vibejson.IndexEntry {
+	buf := make([]vibejson.IndexEntry, jsonIndexPoolDefaultCap)
+	return &buf
+}, func(buf *[]vibejson.IndexEntry) bool {
+	return cap(*buf) <= jsonIndexPoolMaxCap
+})
 
 // buildPooledJSONIndex validates and indexes document using a pooled entry
 // buffer so steady-state callers perform zero heap allocations for indexing.
 // Callers must pass the returned pool handle to releasePooledJSONIndex before
 // returning, and must not retain references to the returned Index after release.
 func buildPooledJSONIndex(document []byte) (vibejson.Index, *[]vibejson.IndexEntry, error) {
-	bufPtr := jsonIndexPool.Get().(*[]vibejson.IndexEntry)
+	bufPtr := jsonIndexPool.Get()
 	idx, err := vibejson.BuildIndex(document, *bufPtr)
 	if err == nil {
 		return idx, bufPtr, nil
@@ -300,9 +300,7 @@ func buildPooledJSONIndex(document []byte) (vibejson.Index, *[]vibejson.IndexEnt
 }
 
 func releasePooledJSONIndex(bufPtr *[]vibejson.IndexEntry) {
-	if bufPtr != nil && cap(*bufPtr) <= jsonIndexPoolMaxCap {
-		jsonIndexPool.Put(bufPtr)
-	}
+	jsonIndexPool.Put(bufPtr)
 }
 
 func patchJSONObject(document []byte, patches []jsonObjectPatch, maxDocumentBytes int) ([]byte, error) {

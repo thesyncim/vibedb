@@ -736,7 +736,7 @@ func runVRS1GeneralModeTest(
 		}
 		dimTables[i] = dt
 	}
-	r := vrs1JoinRowsPool.Get().(*vrs1JoinRows)
+	r := vrs1JoinRowsPool.Get()
 	r.reset(s.conn, s, jc.plan)
 	r.factCache = getOrBuildVRS1FactCache(idxs[0])
 	r.boundPreds = r.boundPreds[:0]
@@ -889,7 +889,7 @@ func BenchmarkVRS1AdaptiveMorselJoin(b *testing.B) {
 		b.Run(name+"/direct_hash", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				r := vrs1JoinRowsPool.Get().(*vrs1JoinRows)
+				r := vrs1JoinRowsPool.Get()
 				r.reset(c, s, jc.plan)
 				r.factCache = factCache
 				r.boundPreds = r.boundPreds[:0]
@@ -903,7 +903,7 @@ func BenchmarkVRS1AdaptiveMorselJoin(b *testing.B) {
 		b.Run(name+"/adaptive_morsel", func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				r := vrs1JoinRowsPool.Get().(*vrs1JoinRows)
+				r := vrs1JoinRowsPool.Get()
 				r.reset(c, s, jc.plan)
 				r.factCache = factCache
 				r.boundPreds = r.boundPreds[:0]

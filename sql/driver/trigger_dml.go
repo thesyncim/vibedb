@@ -43,16 +43,16 @@ type dmlTriggers struct {
 	beforeStatement, afterStatement, afterRows bool
 }
 
-func newDMLTriggers(owner *stmt, meta *tableMeta, event ast.TriggerEvent, upsert bool) dmlTriggers {
+func (owner *stmt) dmlTriggers(meta *tableMeta, event ast.TriggerEvent, upsert bool) dmlTriggers {
 	if upsert {
-		return newEventTriggers(owner, meta, event, ast.TriggerUpdate)
+		return owner.eventTriggers(meta, event, ast.TriggerUpdate)
 	}
-	return newEventTriggers(owner, meta, event)
+	return owner.eventTriggers(meta, event)
 }
 
-// newEventTriggers selects the trigger work of a statement that performs
+// eventTriggers selects the trigger work of a statement that performs
 // events, in INSERT, UPDATE, DELETE order.
-func newEventTriggers(owner *stmt, meta *tableMeta, events ...ast.TriggerEvent) dmlTriggers {
+func (owner *stmt) eventTriggers(meta *tableMeta, events ...ast.TriggerEvent) dmlTriggers {
 	d := dmlTriggers{owner: owner, meta: meta}
 	d.Table = meta
 	// The parent's transition program starts and ends the statement triggers

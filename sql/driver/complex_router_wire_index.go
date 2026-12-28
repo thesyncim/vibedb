@@ -444,9 +444,7 @@ func (d *complexMemberRowDecoder) UnmarshalVibeJSON(c vibejson.DecodeCursor) (vi
 	return c, nil
 }
 
-func buildComplexSnapIndex(
-	plan *complexRouterPlan,
-	pMeta, mMeta, aMeta *tableMeta,
+func (plan *complexRouterPlan) buildSnapIndex(pMeta, mMeta, aMeta *tableMeta,
 	pTok, mTok, aTok complexTableToken,
 	pSnap, mSnap, aSnap *durable.Snapshot,
 ) (*complexSnapIndex, error) {
@@ -471,8 +469,8 @@ func buildComplexSnapIndex(
 	var boolNames []string
 	if pMeta != nil && pMeta.Schema != nil {
 		for _, f := range pMeta.Schema.Fields {
-			if f.Types == sqlFieldBool || strings.Contains(strings.ToLower(f.Path), "disabled") ||
-				strings.Contains(strings.ToLower(f.Path), "hidden") || f.Path == "/"+plan.publicBoolCol {
+			if f.Types == sqlFieldBool || containsFoldASCII(f.Path, "disabled") ||
+				containsFoldASCII(f.Path, "hidden") || f.Path == "/"+plan.publicBoolCol {
 				name := strings.TrimPrefix(f.Path, "/")
 				if !strings.Contains(name, "/") && !slices.Contains(boolNames, name) {
 					boolNames = append(boolNames, name)

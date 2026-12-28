@@ -1,8 +1,7 @@
 package driver
 
 import (
-	"sync"
-
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/query"
 )
@@ -54,20 +53,13 @@ func (c *compiledCheckConstraint) triggerCondition(doc, old []byte, paired bool)
 
 // Alternate between caller storage and a single scratch row for repeated
 // assignments. The pooled image is never returned to the caller.
-var triggerRowPool = sync.Pool{New: func() any { return new([]byte) }}
-
-func releaseTriggerRow(row *[]byte) {
-	if cap(*row) > 64<<10 {
-		*row = nil
-	}
-	triggerRowPool.Put(row)
-}
+var triggerRowPool = memlife.NewBytePool(0, 64<<10)
 
 func (b *compiledTriggerBlock) run(dst, doc, old []byte, maxBytes int, emit triggerEmitter) ([]byte, error) {
 	var scratch *[]byte
 	if b.rewrites > 1 {
-		scratch = triggerRowPool.Get().(*[]byte)
-		defer releaseTriggerRow(scratch)
+		scratch = triggerRowPool.Get(0)
+		defer triggerRowPool.Put(scratch)
 	}
 	var rewritten, inScratch bool
 	for pc := 0; pc < len(b.code); {

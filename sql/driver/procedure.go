@@ -77,9 +77,12 @@ func (r *procedureCatalog) lookup(name string) (*Procedure, uint64, bool) {
 	return nil, 0, false
 }
 
+// ImageProcedures holds validated definitions at the checkpoint boundary.
+type ImageProcedures map[string]sqlfunc.FuncSpec
+
 type procedureFile struct {
 	Version    int
-	Procedures map[string]sqlfunc.FuncSpec
+	Procedures ImageProcedures
 }
 
 func (c *conn) procedureRegistry() (*procedureCatalog, string) {
@@ -91,10 +94,10 @@ func (c *conn) procedureRegistry() (*procedureCatalog, string) {
 
 // ProcedureName returns the canonical catalog key.
 func ProcedureName(schema, name string) (string, error) {
-	if schema != "" && !sota5EqFoldASCII(schema, "public") {
+	if schema != "" && !eqFoldASCII(schema, "public") {
 		return "", &wasmFuncError{"3F000", "only public procedures are supported"}
 	}
-	return sota5ToLowerASCIIFast(name), nil
+	return strings.ToLower(name), nil
 }
 
 // CompileProcedure validates the body and resolves parameter ordinals.
@@ -109,7 +112,7 @@ func CompileProcedure(spec sqlfunc.FuncSpec) (*Procedure, error) {
 			return nil, &wasmFuncError{"0A000", "unsupported procedure input type " + x.Type}
 		}
 		for _, prev := range spec.Params[:i] {
-			if x.Name != "" && sota5EqFoldASCII(x.Name, prev.Name) {
+			if x.Name != "" && eqFoldASCII(x.Name, prev.Name) {
 				return nil, &wasmFuncError{"42P13", "duplicate procedure argument"}
 			}
 		}
@@ -232,12 +235,16 @@ func (r *procedureCatalog) load(path string) error {
 	return nil
 }
 
-func marshalProcedures(procs []*Procedure) ([]byte, error) {
-	doc := procedureFile{1, make(map[string]sqlfunc.FuncSpec, len(procs))}
+func newImageProcedures(procs []*Procedure) ImageProcedures {
+	definitions := make(ImageProcedures, len(procs))
 	for _, proc := range procs {
-		doc.Procedures[proc.spec.Name] = proc.spec
+		definitions[proc.spec.Name] = proc.spec
 	}
-	return json.Marshal(doc)
+	return definitions
+}
+
+func marshalProcedures(procs []*Procedure) ([]byte, error) {
+	return json.Marshal(procedureFile{Version: 1, Procedures: newImageProcedures(procs)})
 }
 
 func (c *conn) changeProcedure(ctx context.Context, tree *ast.Statement) (driver.Result, error) {
@@ -731,13 +738,13 @@ func (p *Procedure) runBlock(ctx context.Context, values *[8]any, executor sqlfu
 		if b := cursors.Registry.buffers; b != nil && b.frame != nil {
 			sc, b.frame = b.frame, nil
 			defer func() { b.frame = sc }()
+			defer sc.eval.ReleaseFrame()
 		}
 	}
 	if sc == nil {
-		sc = sqlFuncScratchPool.Get().(*sqlFuncScratch)
+		sc = sqlFuncScratchPool.Get()
 		defer sqlFuncScratchPool.Put(sc)
 	}
-	defer sc.eval.ReleaseFrame()
 	buf := sc.extBuf[:0]
 	var inputs [8]sqlfunc.Value
 	for i, v := range values[:len(p.spec.Params)] {

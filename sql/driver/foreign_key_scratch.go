@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -91,22 +91,9 @@ func (tp *fkTablePlan) resetBuffers() {
 			tp.editIdx.Reset()
 		}
 	}
-	if cap(tp.edits) > 128 {
-		tp.edits = nil
-	} else {
-		clear(tp.edits)
-		tp.edits = tp.edits[:0]
-	}
-	if cap(tp.keySpans) > 128 {
-		tp.keySpans = nil
-	} else {
-		tp.keySpans = tp.keySpans[:0]
-	}
-	if cap(tp.keyArena) > 4096 {
-		tp.keyArena = nil
-	} else {
-		tp.keyArena = tp.keyArena[:0]
-	}
+	tp.edits = memlife.ResetSlice(tp.edits, 128)
+	tp.keySpans = memlife.ReuseCap(tp.keySpans, 128)
+	tp.keyArena = memlife.ReuseBytes(tp.keyArena, 4096)
 }
 
 func (tp *fkTablePlan) upsertEdit(key []byte, oldDoc, newDoc []byte, remove, existed, stored bool) {
@@ -145,11 +132,11 @@ func (tp *fkTablePlan) upsertEdit(key []byte, oldDoc, newDoc []byte, remove, exi
 // A pool entry belongs to a single statement, including all its cascade
 // levels. Nested statements acquire independent plans. Retain only small
 // containers and compiled path vectors, never documents or live schemas.
-var fkPlans = sync.Pool{New: func() any {
+var fkPlans = memlife.NewPool[fkMutationPlan](func() *fkMutationPlan {
 	p := &fkMutationPlan{}
 	p.tables = p.scratch.tablesInline[:0]
 	return p
-}}
+}, (*fkMutationPlan).resetForPool)
 
 type fkPathScratch struct {
 	paths []string
@@ -173,8 +160,8 @@ type fkPlanScratch struct {
 	seen      fkTupleSet
 }
 
-func newFKMutationPlan(db *database, transaction *tx, env ExprEnv) *fkMutationPlan {
-	p := fkPlans.Get().(*fkMutationPlan)
+func (env ExprEnv) newFKMutationPlan(db *database, transaction *tx) *fkMutationPlan {
+	p := fkPlans.Get()
 	p.db, p.tx, p.env = db, transaction, env
 	return p
 }
@@ -338,13 +325,20 @@ func (p *fkMutationPlan) getSnapshot(name string) (*durable.Snapshot, error) {
 
 func (p *fkMutationPlan) close() {
 	p.closeSnapshots()
+	fkPlans.Put(p)
+}
+
+func (p *fkMutationPlan) resetForPool() bool {
 	p.privatePoint = false
 	s := &p.scratch
-	if len(p.tables) > 16 || len(s.wrappers) > 16 || cap(s.children) > 128 || cap(s.matchKeys) > 4096 || cap(s.actions.rows) > 128 || cap(s.actions.statements) > 16 {
-		return
+	if len(p.tables) > 16 || len(s.wrappers) > 16 || cap(s.children) > 128 || cap(s.matchKeys) > 4096 || cap(s.actions.rows) > 128 || cap(s.actions.statements) > 16 || cap(s.wrappers) > 32 {
+		return false
 	}
 	for i := range p.tables {
 		p.tables[i].resetBuffers()
+	}
+	if cap(p.tables) > len(s.tablesInline) {
+		clear(s.tablesInline[:])
 	}
 	if cap(p.tables) > 16 {
 		p.tables = s.tablesInline[:0]
@@ -355,24 +349,16 @@ func (p *fkMutationPlan) close() {
 		p.tableIdx.Reset()
 	}
 	clear(s.single[:])
-	clear(s.children)
-	s.children = s.children[:0]
-	s.matchKeys = s.matchKeys[:0]
-	clear(s.actions.rows)
-	clear(s.actions.statements)
-	s.actions.rows = s.actions.rows[:0]
-	s.actions.statements = s.actions.statements[:0]
+	s.children = memlife.ResetSlice(s.children[:cap(s.children)], 128)
+	s.matchKeys = memlife.ReuseBytes(s.matchKeys, 4096)
+	s.actions.rows = memlife.ResetSlice(s.actions.rows[:cap(s.actions.rows)], 128)
+	s.actions.statements = memlife.ResetSlice(s.actions.statements[:cap(s.actions.statements)], 16)
+	s.seen = fkTupleSet{}
 	for i := range s.docs[:s.ndocs] {
 		d := &s.docs[i]
-		if cap(d.old) > 4096 {
-			d.old = nil
-		}
-		if cap(d.patch) > 4096 {
-			d.patch = nil
-		}
-		if cap(d.rewrite) > 4096 {
-			d.rewrite = nil
-		}
+		d.old = memlife.ReuseBytes(d.old, 4096)
+		d.patch = memlife.ReuseBytes(d.patch, 4096)
+		d.rewrite = memlife.ReuseBytes(d.rewrite, 4096)
 	}
 	s.ndocs = 0
 	if p.memory != nil {
@@ -389,7 +375,7 @@ func (p *fkMutationPlan) close() {
 	clear(p.commitInline[:])
 	p.commitTables = nil
 	p.db, p.tx, p.env = nil, nil, ExprEnv{}
-	fkPlans.Put(p)
+	return true
 }
 
 func (p *fkMutationPlan) bindMemorySchema(tc *tempCatalog) {

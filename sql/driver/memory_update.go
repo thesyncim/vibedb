@@ -624,7 +624,7 @@ func (c *conn) changeRowsMemory(
 	var triggers dmlTriggers
 	if actions {
 		c.temps.beforeWrite()
-		triggers = newDMLTriggers(s, tbl.meta, event, false)
+		triggers = s.dmlTriggers(tbl.meta, event, false)
 		if (triggers.afterRows || triggers.afterStatement || triggers.beforeStatement) && c.triggerDepth == 0 {
 			mark, err := s.beginMemoryTrigger(ctx, tbl)
 			if err != nil {

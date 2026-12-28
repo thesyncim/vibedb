@@ -69,7 +69,7 @@ func TestSota6ZeroAllocs(t *testing.T) {
 		t.Fatalf("mutationPrefix allocs = %v, want 0", allocs)
 	}
 
-	p := newFKMutationPlan(nil, nil, ExprEnv{})
+	p := ExprEnv{}.newFKMutationPlan(nil, nil)
 	defer p.close()
 	tbl := &tempTable{
 		name: "u",
@@ -112,7 +112,7 @@ func TestSota6MutationPrefixParity(t *testing.T) {
 }
 
 func TestFKTablePlanThresholdsAndReuse(t *testing.T) {
-	p := newFKMutationPlan(nil, nil, ExprEnv{})
+	p := ExprEnv{}.newFKMutationPlan(nil, nil)
 	// Cross the 4-table index threshold (6 tables) and the 8-edit bytemap threshold (12 edits on t0).
 	tables := []string{"t0", "t1", "t2", "t3", "t4", "t5"}
 	for _, name := range tables {
@@ -143,7 +143,7 @@ func TestFKTablePlanThresholdsAndReuse(t *testing.T) {
 	// Ensure reset clears all state cleanly for pool reuse.
 	p.close()
 
-	p2 := newFKMutationPlan(nil, nil, ExprEnv{})
+	p2 := ExprEnv{}.newFKMutationPlan(nil, nil)
 	defer p2.close()
 	indexLen := 0
 	if p2.tableIdx != nil {
@@ -161,7 +161,7 @@ func TestFKCommitTableLookup(t *testing.T) {
 		dirty[i] = commitDirtyTable{name: name, state: &txTable{name: name}}
 	}
 	for _, count := range []int{0, 1, 4, 5, 8, 9, len(dirty)} {
-		plan := newFKMutationPlan(nil, nil, ExprEnv{})
+		plan := ExprEnv{}.newFKMutationPlan(nil, nil)
 		plan.bindCommitTables(dirty[:count])
 		for i, table := range dirty {
 			var want *txWriteSet
@@ -177,7 +177,7 @@ func TestFKCommitTableLookup(t *testing.T) {
 		}
 		plan.close()
 	}
-	plan := newFKMutationPlan(nil, nil, ExprEnv{})
+	plan := ExprEnv{}.newFKMutationPlan(nil, nil)
 	defer plan.close()
 	if n := testing.AllocsPerRun(100, func() {
 		plan.bindCommitTables(dirty[:8])

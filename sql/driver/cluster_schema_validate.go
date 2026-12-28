@@ -76,7 +76,7 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 		}
 		if create.AccessMethod != "" {
 			switch {
-			case sota5EqFoldASCII(create.AccessMethod, "columnar"):
+			case eqFoldASCII(create.AccessMethod, "columnar"):
 				if len(create.Columns) == 0 {
 					return refuse(create.Pos, "CREATE TABLE ... USING columnar requires declared typed columns")
 				}
@@ -86,9 +86,9 @@ func ValidateClusterSchemaStatement(text string, statement *vibesql.Statement, p
 						return refuse(col.Pos, "CREATE TABLE ... USING columnar requires top-level columns")
 					}
 				}
-			case sota5EqFoldASCII(create.AccessMethod, "row") ||
-				sota5EqFoldASCII(create.AccessMethod, "heap") ||
-				sota5EqFoldASCII(create.AccessMethod, "document"):
+			case eqFoldASCII(create.AccessMethod, "row") ||
+				eqFoldASCII(create.AccessMethod, "heap") ||
+				eqFoldASCII(create.AccessMethod, "document"):
 			default:
 				return refuse(create.Pos, "CREATE TABLE ... USING "+create.AccessMethod+" is not supported on the cluster endpoint")
 			}
@@ -328,10 +328,10 @@ func clusterColumnRefusal(text string, column *vibesql.ColumnDef, added bool) er
 		if added {
 			return refuse("a GENERATED ALWAYS AS (...) STORED column on ALTER TABLE ADD COLUMN")
 		}
-		if sota5ContainsFoldASCII(column.GeneratedSQL, "nextval(") ||
-			sota5ContainsFoldASCII(column.GeneratedSQL, "currval(") ||
-			sota5ContainsFoldASCII(column.GeneratedSQL, "lastval(") ||
-			sota5ContainsFoldASCII(column.GeneratedSQL, "setval(") {
+		if containsFoldASCII(column.GeneratedSQL, "nextval(") ||
+			containsFoldASCII(column.GeneratedSQL, "currval(") ||
+			containsFoldASCII(column.GeneratedSQL, "lastval(") ||
+			containsFoldASCII(column.GeneratedSQL, "setval(") {
 			return refuse("sequence-backed GENERATED column")
 		}
 	}

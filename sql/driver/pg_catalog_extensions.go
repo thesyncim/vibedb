@@ -97,7 +97,8 @@ func ExpandVirtualPGExtensionStar(text string, tree *sqlast.SelectStmt) (string,
 		return text, false
 	}
 	var cols []string
-	switch sota5ToLowerASCIIFast(tree.From[0].Name) {
+	var fold foldBuffer
+	switch fold.lower(tree.From[0].Name) {
 	case "pg_extension", "pg_catalog.pg_extension":
 		cols = pgExtensionColumns
 	case "pg_available_extensions", "pg_catalog.pg_available_extensions":
@@ -161,5 +162,5 @@ func BuildVirtualPGCatalogWithExtensionsAndGraphs(
 	if err != nil {
 		return nil, nil, err
 	}
-	return db, newPGCatalogFuncProvider(snap, snap.catalogName(), user), nil
+	return db, snap.funcProvider(snap.catalogName(), user), nil
 }

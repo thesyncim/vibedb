@@ -2,8 +2,8 @@ package driver
 
 import (
 	sqldriver "database/sql/driver"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -19,9 +19,7 @@ type fastQueryResult struct {
 	textBuf []byte
 }
 
-var fastQueryResultPool = sync.Pool{
-	New: func() any { return new(fastQueryResult) },
-}
+var fastQueryResultPool = memlife.NewPool[fastQueryResult](nil, (*fastQueryResult).resetForPool)
 
 func (fr *fastQueryResult) reset(headers []string, numRows int) {
 	numCols := len(headers)
@@ -48,7 +46,7 @@ func (fr *fastQueryResult) reset(headers []string, numRows int) {
 			start := i * numRows
 			fr.cols[i] = query.ResultColumn{
 				Header: headers[i],
-				Cells:  fr.cells[start : start+numRows],
+				Cells:  fr.cells[start : start+numRows : start+numRows],
 			}
 		}
 	}
@@ -94,31 +92,21 @@ func (fr *fastQueryResult) appendTextCell(raw []byte) (query.Cell, error) {
 	return cell, err
 }
 
+func (fr *fastQueryResult) resetForPool() bool {
+	fr.res = query.Result{}
+	fr.cells = memlife.ResetSlice(fr.cells, 16384)
+	fr.cols = memlife.ResetSlice(fr.cols, 1024)
+	fr.rawBuf = memlife.ReuseBytes(fr.rawBuf, 1<<20)
+	fr.textBuf = memlife.ReuseBytes(fr.textBuf, 1<<20)
+	return true
+}
+
 func (fr *fastQueryResult) release() {
-	clear(fr.cells)
-	fr.cells = fr.cells[:0]
-	clear(fr.cols)
-	fr.cols = fr.cols[:0]
-	fr.res.Columns = nil
-	fr.res.RowCount = 0
-	if cap(fr.rawBuf) > 1<<20 {
-		fr.rawBuf = nil
-	} else {
-		fr.rawBuf = fr.rawBuf[:0]
-	}
-	if cap(fr.textBuf) > 1<<20 {
-		fr.textBuf = nil
-	} else {
-		fr.textBuf = fr.textBuf[:0]
-	}
-	if cap(fr.cells) > 16384 {
-		fr.cells = nil
-	}
 	fastQueryResultPool.Put(fr)
 }
 
 func (p *Prepared) finishFastJoinRows(op *preparedCall, dst *Cursor, src sqldriver.Rows) error {
-	fr := fastQueryResultPool.Get().(*fastQueryResult)
+	fr := fastQueryResultPool.Get()
 	jr := src.(*vrs1JoinRows)
 	cur, err := jr.materializeIntoResult(fr)
 	jr.releaseToPool()
@@ -263,7 +251,7 @@ func (r *vrs1JoinRows) materializeIntoResult(fr *fastQueryResult) (query.Cursor,
 }
 
 func (p *Prepared) finishComplexRouterRows(op *preparedCall, dst *Cursor, src sqldriver.Rows) error {
-	fr := fastQueryResultPool.Get().(*fastQueryResult)
+	fr := fastQueryResultPool.Get()
 	cr := src.(*complexRouterRows)
 	cur, err := cr.materializeIntoResult(fr)
 	_ = cr.Close()
@@ -284,7 +272,7 @@ func (p *Prepared) finishComplexRouterRows(op *preparedCall, dst *Cursor, src sq
 }
 
 func (p *Prepared) finishFastRows(op *preparedCall, dst *Cursor, src sqldriver.Rows, isVRS1 bool) error {
-	fr := fastQueryResultPool.Get().(*fastQueryResult)
+	fr := fastQueryResultPool.Get()
 	var cur query.Cursor
 	var err error
 	if isVRS1 {

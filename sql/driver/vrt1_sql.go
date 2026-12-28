@@ -4,8 +4,8 @@ import (
 	"errors"
 	"slices"
 	"strings"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/orderedkey"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -32,7 +32,8 @@ func (meta *tableMeta) compileSQLTypedTupleSchema() (*durable.TypedTupleSchema, 
 		if f.ExactNumeric {
 			return nil, false
 		}
-		sqlTypeUpper := strings.ToUpper(strings.TrimSpace(f.SQLType))
+		var fold foldBuffer
+		sqlTypeUpper := fold.upper(strings.TrimSpace(f.SQLType))
 		if sqlTypeUpper == "JSON" || sqlTypeUpper == "JSONB" {
 			return nil, false
 		}
@@ -99,18 +100,19 @@ type typedSeed struct {
 	start, end int
 }
 
-var typedRowEncoders = sync.Pool{New: func() any {
+var typedRowEncoders = memlife.NewPool[typedRowEncoder](func() *typedRowEncoder {
 	return &typedRowEncoder{entries: make([]vibejson.IndexEntry, 64)}
-}}
+}, (*typedRowEncoder).resetForPool)
 
-// release returns e to the pool without the rows it encoded.
+func (e *typedRowEncoder) resetForPool() bool {
+	e.vals = memlife.ResetSlice(e.vals[:cap(e.vals)], 1024)
+	e.seeds = memlife.ResetSlice(e.seeds[:cap(e.seeds)], maxRetainedInsertSeeds)
+	e.rows = memlife.ReuseBytes(e.rows, maxRetainedFlatInsertBuf)
+	e.text = memlife.ReuseBytes(e.text, maxRetainedFlatInsertBuf)
+	return cap(e.entries) <= jsonIndexPoolMaxCap
+}
+
 func (e *typedRowEncoder) release() {
-	clear(e.vals[:cap(e.vals)])
-	clear(e.seeds[:cap(e.seeds)])
-	if cap(e.rows) > maxRetainedFlatInsertBuf || cap(e.text) > maxRetainedFlatInsertBuf ||
-		cap(e.seeds) > maxRetainedInsertSeeds {
-		return
-	}
 	typedRowEncoders.Put(e)
 }
 

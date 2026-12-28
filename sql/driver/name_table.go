@@ -164,7 +164,7 @@ func (t *nameTable[V]) snapshot() []namedMetaEntry[V] {
 
 // Only temporary catalogs reuse a table on restore. Transaction views may
 // still refer to the immutable layout epoch.
-func restoreNamedMeta[V any](dst *nameTable[V], src []namedMetaEntry[V], makeIfEmpty bool) *nameTable[V] {
+func (dst *nameTable[V]) restore(src []namedMetaEntry[V], makeIfEmpty bool) *nameTable[V] {
 	if dst != nil {
 		dst.reset()
 	} else if len(src) != 0 || makeIfEmpty {

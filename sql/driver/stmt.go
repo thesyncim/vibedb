@@ -25,48 +25,35 @@ type stmt struct {
 	// parser owns the arenas backing tree. Keeping it beside the AST makes the
 	// retained preparation lifetime explicit; the reuse lane can account every
 	// parser chunk before parking a statement.
-	parser             *sqlast.Parser
-	tree               *sqlast.Statement
-	query              *query.Statement
-	joinScan           *primarySelfScan
-	mutation           *query.DMLStatement
-	insertSource       *insertSelectPlan
-	views              *preparedViewState
-	seqDDL             *preparedSequenceDDL
-	extDDL             *preparedExtensionDDL
-	funcDDL            *preparedWASMFuncDDL
-	hnswDDL            *preparedHNSWIndexDDL
-	hnswPlan           *hnswQueryPlan
-	sidecar            *stmtSidecarState
-	pointPredicate     *sqlast.Expr
-	projection         *columnProjection
-	pointPath          string
-	pointCandidate     bool
-	rowKeys            rowKeys
-	pointProjSc        *durable.PointFieldScratch
-	pointProjVals      [8]durable.PointFieldValue
-	vrs1Cache          *stmtVRS1Cache
-	direct             *directRead
-	vrs1JoinCache      *stmtVRS1JoinCache
-	complexPlan        *complexRouterPlan
-	primaryRange       *primaryRangeProgram
-	primaryPoint       bool
-	serialPointSafe    bool
-	indexLookup        bool // reads the rows of one index key
-	rowQuery           bool // reads one table and aggregates nothing
-	serialMutationSafe bool
-	catalogJoin        bool
-	virtualCatalog     bool
-	mutationCTE        bool
-	returningCTE       *stmt
-	returningEpoch     uint64
-	tempOp             bool
-	hasTempDep         bool
-	referencesGraph    bool
-	params             int
-	paramOrder         []int
-	paramInputs        int
-	paramKinds         []ParamKind
+	parser         *sqlast.Parser
+	tree           *sqlast.Statement
+	query          *query.Statement
+	joinScan       *primarySelfScan
+	mutation       *query.DMLStatement
+	insertSource   *insertSelectPlan
+	views          *preparedViewState
+	seqDDL         *preparedSequenceDDL
+	extDDL         *preparedExtensionDDL
+	funcDDL        *preparedWASMFuncDDL
+	hnswDDL        *preparedHNSWIndexDDL
+	hnswPlan       *hnswQueryPlan
+	sidecar        *stmtSidecarState
+	pointPredicate *sqlast.Expr
+	projection     *columnProjection
+	pointPath      string
+	rowKeys        rowKeys
+	pointProjSc    *durable.PointFieldScratch
+	vrs1Cache      *stmtVRS1Cache
+	direct         *directRead
+	vrs1JoinCache  *stmtVRS1JoinCache
+	complexPlan    *complexRouterPlan
+	primaryRange   *primaryRangeProgram
+	returningCTE   *stmt
+	returningEpoch uint64
+	params         int
+	paramOrder     []int
+	paramInputs    int
+	paramKinds     []ParamKind
 	// inputParam* slices store per-$n-input metadata mapped through paramOrder
 	// for Prepared inspection APIs; they remain nil for positional '?' queries.
 	inputParamKinds              []ParamKind
@@ -88,24 +75,37 @@ type stmt struct {
 	paramTypeTargetDefaults []bool
 	// paramPositions stores authored byte positions plus one for document
 	// placeholders only. It remains nil for the scalar-only path.
-	paramPositions        []int
-	paramColumnTypes      []sqlast.SQLType
-	computed              *computedArgs
-	timestampCols         []sqlast.TimestampTypeKind
-	mutCTECols            []string
-	mutCTESchema          []query.OutputColumn
-	dependencies          []physicalDependency
-	rbacChecks            []rbacRequirement
-	rbacSuperuser         bool
-	rbacAction            string
-	explain               bool
-	analyze               bool
-	closed                bool
-	primaryRangePathOwned bool
+	paramPositions   []int
+	paramColumnTypes []sqlast.SQLType
+	computed         *computedArgs
+	timestampCols    []sqlast.TimestampTypeKind
+	mutCTECols       []string
+	mutCTESchema     []query.OutputColumn
+	dependencies     []physicalDependency
+	rbacChecks       []rbacRequirement
+	rbacAction       string
 	// reuseRetainedBytes is populated when the binding-specific query state is
 	// detached. It lets the cache account the query helper once without
 	// rebuilding or mutating it a second time while measuring the slot.
 	reuseRetainedBytes int64
+
+	pointCandidate        bool
+	primaryPoint          bool
+	serialPointSafe       bool
+	indexLookup           bool // reads the rows of one index key
+	rowQuery              bool // reads one table and aggregates nothing
+	serialMutationSafe    bool
+	catalogJoin           bool
+	virtualCatalog        bool
+	mutationCTE           bool
+	tempOp                bool
+	hasTempDep            bool
+	referencesGraph       bool
+	rbacSuperuser         bool
+	explain               bool
+	analyze               bool
+	closed                bool
+	primaryRangePathOwned bool
 }
 
 var (

@@ -4,11 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"github.com/thesyncim/vibedb/internal/fastconv"
 	"math"
 	"strconv"
-	"sync"
 	"time"
+
+	"github.com/thesyncim/vibedb/internal/fastconv"
+	"github.com/thesyncim/vibedb/internal/memlife"
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/pginput"
@@ -265,40 +266,30 @@ type coerceTypedScratch struct {
 	docBuf     []byte
 }
 
-var coerceTypedScratchPool = sync.Pool{
-	New: func() any {
-		return &coerceTypedScratch{
-			patches:    make([]jsonObjectPatch, 0, 8),
-			patchArena: make([]byte, 0, 256),
-			docBuf:     make([]byte, 0, 256),
-		}
-	},
-}
+var coerceTypedScratchPool = memlife.NewPool[coerceTypedScratch](func() *coerceTypedScratch {
+	return &coerceTypedScratch{
+		patches:    make([]jsonObjectPatch, 0, 8),
+		patchArena: make([]byte, 0, 256),
+		docBuf:     make([]byte, 0, 256),
+	}
+}, (*coerceTypedScratch).resetForPool)
 
 const coerceTypedScratchMaxBytes = 64 << 10
 
+func (s *coerceTypedScratch) resetForPool() bool {
+	s.patches = memlife.ResetSlice(s.patches, 1024)
+	s.patchArena = memlife.ReuseBytes(s.patchArena, coerceTypedScratchMaxBytes)
+	s.docBuf = memlife.ReuseBytes(s.docBuf, coerceTypedScratchMaxBytes)
+	return true
+}
+
 func (s *coerceTypedScratch) release() {
-	if s == nil {
-		return
-	}
-	clear(s.patches)
-	s.patches = s.patches[:0]
-	if cap(s.patchArena) <= coerceTypedScratchMaxBytes {
-		s.patchArena = s.patchArena[:0]
-	} else {
-		s.patchArena = make([]byte, 0, 256)
-	}
-	if cap(s.docBuf) <= coerceTypedScratchMaxBytes {
-		s.docBuf = s.docBuf[:0]
-	} else {
-		s.docBuf = make([]byte, 0, 256)
-	}
 	coerceTypedScratchPool.Put(s)
 }
 
 func (scratch *coerceTypedScratch) appendPatch(colKey string, raw []byte, asJSONString bool) *coerceTypedScratch {
 	if scratch == nil {
-		scratch = coerceTypedScratchPool.Get().(*coerceTypedScratch)
+		scratch = coerceTypedScratchPool.Get()
 	}
 	start := len(scratch.patchArena)
 	if asJSONString {

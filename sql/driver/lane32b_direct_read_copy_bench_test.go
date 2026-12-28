@@ -186,9 +186,9 @@ func BenchmarkLane32BCopyExportDirectLeaf(b *testing.B) {
 				opts.Delim = ','
 				opts.NullStr = ""
 			}
-			sc := copyExportScratchPool.Get().(*copyExportScratch)
+			sc := copyExportScratchPool.Get()
 			sc.ensureCols(len(cols))
-			defer sc.release()
+			defer copyExportScratchPool.Put(sc)
 			exp := copyDirectEmitter{
 				cols:       cols,
 				opts:       opts,

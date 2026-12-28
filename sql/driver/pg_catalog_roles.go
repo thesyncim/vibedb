@@ -289,7 +289,8 @@ func ExpandVirtualPGRolesStar(text string, tree *sqlast.SelectStmt) (string, boo
 		return text, false
 	}
 	var cols []string
-	switch sota5ToLowerASCIIFast(tree.From[0].Name) {
+	var fold foldBuffer
+	switch fold.lower(tree.From[0].Name) {
 	case "pg_roles", "pg_catalog.pg_roles":
 		cols = pgRolesColumns
 	case "pg_auth_members", "pg_catalog.pg_auth_members":

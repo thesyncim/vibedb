@@ -2,9 +2,9 @@ package driver
 
 import (
 	"context"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/exprjit"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -14,9 +14,7 @@ type vrs1WireBuildBuf struct {
 	wireCols [exprjit.MaxCols]exprjit.PipelineWireCol
 }
 
-var vrs1WireBuildPool = sync.Pool{
-	New: func() any { return new(vrs1WireBuildBuf) },
-}
+var vrs1WireBuildPool = memlife.NewPool[vrs1WireBuildBuf](nil, nil)
 
 // bindVRS1SimplePreds binds ExprCompare, ExprBetween, and ExprIsNull predicates
 // over int64/timestamp/float64 columns without touching vrs1RowsPool.
@@ -154,7 +152,7 @@ func (p *Prepared) tryWriteDirectPGv3Pipeline(
 		return dst, 0, true, nil
 	}
 
-	wb := vrs1WireBuildPool.Get().(*vrs1WireBuildBuf)
+	wb := vrs1WireBuildPool.Get()
 	defer vrs1WireBuildPool.Put(wb)
 
 	var colSlotMap [exprjit.MaxCols]int
@@ -258,8 +256,8 @@ func (p *Prepared) tryWriteDirectPGv3Pipeline(
 		defer pipeCP.Release()
 	}
 
-	sc := getVRS1PipelineScratch()
-	defer putVRS1PipelineScratch(sc)
+	sc := vrs1PipelineScratchPool.Get()
+	defer vrs1PipelineScratchPool.Put(sc)
 
 	baseLen := len(dst)
 	if flush == nil || idx.RowCount <= 1024 {

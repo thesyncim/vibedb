@@ -187,9 +187,9 @@ func populatePGAttribute(col *store.Table, snap *pgCatalogSnapshot) error {
 			seq++
 			attIdent := ""
 			switch {
-			case sota5EqFoldASCII(c.identity, "ALWAYS"):
+			case eqFoldASCII(c.identity, "ALWAYS"):
 				attIdent = "a"
-			case sota5EqFoldASCII(c.identity, "BY DEFAULT") || sota5EqFoldASCII(c.identity, "BY_DEFAULT"):
+			case eqFoldASCII(c.identity, "BY DEFAULT") || eqFoldASCII(c.identity, "BY_DEFAULT"):
 				attIdent = "d"
 			}
 			attGen := ""
@@ -291,13 +291,13 @@ func populatePGIndex(col *store.Table, snap *pgCatalogSnapshot) error {
 func pgFKActionCode(action string) string {
 	trimmed := strings.TrimSpace(action)
 	switch {
-	case sota5EqFoldASCII(trimmed, "RESTRICT"):
+	case eqFoldASCII(trimmed, "RESTRICT"):
 		return "r"
-	case sota5EqFoldASCII(trimmed, "CASCADE"):
+	case eqFoldASCII(trimmed, "CASCADE"):
 		return "c"
-	case sota5EqFoldASCII(trimmed, "SET NULL") || sota5EqFoldASCII(trimmed, "SET_NULL"):
+	case eqFoldASCII(trimmed, "SET NULL") || eqFoldASCII(trimmed, "SET_NULL"):
 		return "n"
-	case sota5EqFoldASCII(trimmed, "SET DEFAULT") || sota5EqFoldASCII(trimmed, "SET_DEFAULT"):
+	case eqFoldASCII(trimmed, "SET DEFAULT") || eqFoldASCII(trimmed, "SET_DEFAULT"):
 		return "d"
 	default:
 		return "a" // NO ACTION
@@ -453,7 +453,8 @@ func populatePGAttrdef(col *store.Table, snap *pgCatalogSnapshot) error {
 func populatePGSequences(col *store.Table, snap *pgCatalogSnapshot) error {
 	var buf []byte
 	for i, s := range snap.sequences {
-		dataType := sota5ToLowerASCIIFast(s.meta.DataType)
+		var fold foldBuffer
+		dataType := fold.lower(s.meta.DataType)
 		if dataType == "" {
 			dataType = "bigint"
 		}

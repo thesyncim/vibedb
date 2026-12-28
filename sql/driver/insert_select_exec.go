@@ -422,7 +422,7 @@ func (c *conn) insertSelectLocked(
 	if err := c.routeInsertSeedsWithBinding(placement, seeds); err != nil {
 		return nil, err
 	}
-	if err := checkTableUnique(ctx, t, seeds); err != nil {
+	if err := t.checkUnique(ctx, seeds); err != nil {
 		return nil, err
 	}
 	if err := c.db.validateExcludeConstraintsLocked(tree.Table, seeds, nil, false); err != nil {

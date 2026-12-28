@@ -15,7 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/dbjob"
 	"github.com/thesyncim/vibedb/internal/imageblock"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/sqlfunc"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
@@ -42,9 +41,6 @@ func (t ImageTable) Columnar() bool { return t.meta.Columnar }
 
 // Triggers returns the frozen bindings for RF3 schema provisioning.
 func (t ImageTable) Triggers() []TriggerInfo { return slices.Clone(t.meta.Triggers) }
-
-// ImageProcedures holds validated definitions at the checkpoint boundary.
-type ImageProcedures map[string]sqlfunc.FuncSpec
 
 // WithLocalImage holds the ordinary writer lock through recovery, checkpoint,
 // staging and optional cutover. Pass an empty job for a read-only copy.
@@ -99,15 +95,13 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 		return errors.Join(errors.New("promotion cannot migrate persistent property graphs: save the CREATE PROPERTY GRAPH statements and remove the bindings before promotion"), d.closeTerminal())
 	}
 	tables, err := d.imageTables(op)
-	var triggers map[string]string
+	var functions *nameTable[string]
 	if err == nil {
-		var functions *nameTable[string]
 		functions, _, err = (&conn{db: d}).triggerFunctionCatalog()
 		if err == nil {
-			triggers = newTriggerFunctionFile(functions).Functions
 			for _, t := range tables {
 				for _, tr := range t.meta.Triggers {
-					if triggers[tr.Function] == "" {
+					if functions.get(tr.Function) == "" {
 						err = fmt.Errorf("missing trigger function %q", tr.Function)
 					}
 				}
@@ -119,10 +113,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 		r, path := (&conn{db: d}).procedureRegistry()
 		if err = r.load(path); err == nil {
 			if snap := r.snap.Load(); snap != nil && len(snap.procs) > 0 {
-				procedures = make(ImageProcedures, len(snap.procs))
-				for _, p := range snap.procs {
-					procedures[p.spec.Name] = p.spec
-				}
+				procedures = newImageProcedures(snap.procs)
 			}
 		}
 	}
@@ -162,7 +153,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 			return err
 		}
 	}
-	if err = stage(tables, procedures, triggers); err != nil || job == "" {
+	if err = stage(tables, procedures, newTriggerFunctionFile(functions).Functions); err != nil || job == "" {
 		return err
 	}
 	return atomicWriteFile(path, append([]byte(prefix), raw...), syncDirectory)

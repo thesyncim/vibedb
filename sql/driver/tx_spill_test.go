@@ -52,7 +52,7 @@ func TestTxSpillSetMatchesModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sp.close()
-	set, err := newTxSpillSet(sp)
+	set, err := sp.newSet()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,7 +501,7 @@ func TestTxSpillRecycledHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sp.close()
-	first, err := newTxSpillSet(sp)
+	first, err := sp.newSet()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -538,7 +538,7 @@ func TestTxSpillPooledBufferGrowthAndRelease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set, err := newTxSpillSet(sp)
+	set, err := sp.newSet()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -588,7 +588,7 @@ func BenchmarkTxSpillInsertUndo(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer sp.close()
-	set, err := newTxSpillSet(sp)
+	set, err := sp.newSet()
 	if err != nil {
 		b.Fatal(err)
 	}

@@ -53,7 +53,8 @@ func (meta *tableMeta) compileVRS1Schema() (schema *durable.TypedTupleSchema, pk
 		if f.ExactNumeric {
 			return nil, -1, nil, false
 		}
-		sqlTypeUpper := strings.ToUpper(strings.TrimSpace(f.SQLType))
+		var fold foldBuffer
+		sqlTypeUpper := fold.upper(strings.TrimSpace(f.SQLType))
 		if sqlTypeUpper == "JSON" || sqlTypeUpper == "JSONB" {
 			return nil, -1, nil, false
 		}
@@ -95,7 +96,8 @@ func (meta *tableMeta) vrs1ColumnIsTemporal(col int) bool {
 	if meta == nil || meta.Schema == nil || col < 0 || col >= len(meta.Schema.Fields) {
 		return false
 	}
-	t := strings.ToUpper(strings.TrimSpace(meta.Schema.Fields[col].SQLType))
+	var fold foldBuffer
+	t := fold.upper(strings.TrimSpace(meta.Schema.Fields[col].SQLType))
 	return strings.HasPrefix(t, "TIMESTAMP") || t == "DATE" || strings.HasPrefix(t, "TIME")
 }
 

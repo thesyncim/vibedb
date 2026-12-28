@@ -89,20 +89,22 @@ func parsePartitionDuration(raw string) (int64, error) {
 	if s == "" {
 		return 0, errors.New("vibedb: empty duration literal")
 	}
-	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
-		if n <= 0 {
-			return 0, fmt.Errorf("vibedb: partition duration must be positive, got %q", raw)
+	last := lowerASCIIByte(s[len(s)-1])
+	if last >= '0' && last <= '9' {
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if n <= 0 {
+				return 0, fmt.Errorf("vibedb: partition duration must be positive, got %q", raw)
+			}
+			return n, nil
 		}
-		return n, nil
 	}
-	lower := strings.ToLower(s)
-	// Support 'd' (days) and 'w' (weeks) which time.ParseDuration does not accept.
-	if strings.HasSuffix(lower, "d") || strings.HasSuffix(lower, "w") {
+	// time.ParseDuration does not support days or weeks.
+	if last == 'd' || last == 'w' {
 		unit := int64(24 * time.Hour)
-		if strings.HasSuffix(lower, "w") {
-			unit = 7 * 24 * int64(time.Hour)
+		if last == 'w' {
+			unit *= 7
 		}
-		numStr := strings.TrimSpace(lower[:len(lower)-1])
+		numStr := strings.TrimSpace(s[:len(s)-1])
 		n, err := strconv.ParseInt(numStr, 10, 64)
 		if err != nil || n <= 0 {
 			return 0, fmt.Errorf("vibedb: invalid partition duration %q", raw)
@@ -112,7 +114,9 @@ func parsePartitionDuration(raw string) (int64, error) {
 		}
 		return n * unit, nil
 	}
-	d, err := time.ParseDuration(lower)
+	fold := parserFoldBuffers.Get()
+	defer parserFoldBuffers.Put(fold)
+	d, err := time.ParseDuration(fold.lower(s))
 	if err != nil || d <= 0 {
 		return 0, fmt.Errorf("vibedb: invalid partition duration %q", raw)
 	}
@@ -133,7 +137,8 @@ func parsePartitionOptionList(raw string) []string {
 
 func parsePartitionOptions(opts []sqlast.TableOption) (retentionNS, intervalNS int64, clusterBy, skipCols []string, err error) {
 	for _, opt := range opts {
-		switch strings.ToLower(opt.Name) {
+		var fold foldBuffer
+		switch fold.lower(opt.Name) {
 		case "retention":
 			retentionNS, err = parsePartitionDuration(opt.Value)
 			if err != nil {
@@ -158,7 +163,8 @@ func parsePartitionOptions(opts []sqlast.TableOption) (retentionNS, intervalNS i
 // --- Key Normalization & Comparison -----------------------------------------
 
 func isTemporalPartitionType(keyType string) bool {
-	switch strings.ToUpper(keyType) {
+	var fold foldBuffer
+	switch fold.upper(keyType) {
 	case "TIMESTAMP", "TIMESTAMPTZ", "DATE":
 		return true
 	default:
@@ -167,7 +173,8 @@ func isTemporalPartitionType(keyType string) bool {
 }
 
 func isNumericPartitionType(keyType string) bool {
-	switch strings.ToUpper(keyType) {
+	var fold foldBuffer
+	switch fold.upper(keyType) {
 	case "BIGINT", "INTEGER", "SMALLINT", "INT", "INT2", "INT4", "INT8", "OID", "NUMBER", "NUMERIC", "DOUBLE PRECISION", "TINYINT":
 		return true
 	default:
@@ -409,12 +416,12 @@ func parsePartitionCutoff(op *sqlast.Operand, p *tablePartitionMeta) (cutoffNum 
 		return cutoff, time.Unix(0, cutoff).UTC().Format(time.RFC3339Nano), true, nil
 	}
 	if op.Kind == sqlast.OperandString {
-		upper := strings.ToUpper(strings.TrimSpace(op.Text))
-		if upper == "NOW()" {
+		value := strings.TrimSpace(op.Text)
+		if eqFoldASCII(value, "NOW()") {
 			now := time.Now().UTC().UnixNano()
 			return now, time.Unix(0, now).UTC().Format(time.RFC3339Nano), true, nil
 		}
-		if strings.HasPrefix(upper, "NOW()-") {
+		if hasPrefixFoldASCII(value, "NOW()-") {
 			dur, derr := parsePartitionDuration(op.Text[len("NOW()-"):])
 			if derr != nil {
 				return 0, "", false, derr
@@ -422,7 +429,7 @@ func parsePartitionCutoff(op *sqlast.Operand, p *tablePartitionMeta) (cutoffNum 
 			cutoff := time.Now().UTC().UnixNano() - dur
 			return cutoff, time.Unix(0, cutoff).UTC().Format(time.RFC3339Nano), true, nil
 		}
-		if strings.HasPrefix(upper, "NOW()+") {
+		if hasPrefixFoldASCII(value, "NOW()+") {
 			dur, derr := parsePartitionDuration(op.Text[len("NOW()+"):])
 			if derr != nil {
 				return 0, "", false, derr

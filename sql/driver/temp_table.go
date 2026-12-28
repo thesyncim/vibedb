@@ -215,8 +215,8 @@ func (tc *tempCatalog) snapshot() tempCatalogSnapshot {
 func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	tc.readSet = nil
 	tc.extensions = snap.extensions
-	tc.views = restoreNamedMeta(tc.views, snap.views, false)
-	tc.propertyGraphs = restoreNamedMeta(tc.propertyGraphs, snap.propertyGraphs, false)
+	tc.views = tc.views.restore(snap.views, false)
+	tc.propertyGraphs = tc.propertyGraphs.restore(snap.propertyGraphs, false)
 	if tc.tables == nil {
 		tc.tables = newNameTable[*tempTable](len(snap.tables))
 	} else {
@@ -225,7 +225,7 @@ func (tc *tempCatalog) restore(snap tempCatalogSnapshot) {
 	for i := range snap.tables {
 		tc.tables.set(snap.tables[i].name, snap.tables[i].val.clone())
 	}
-	tc.sequences = restoreNamedMeta(tc.sequences, snap.sequences, true)
+	tc.sequences = tc.sequences.restore(snap.sequences, true)
 	tc.epoch++
 }
 

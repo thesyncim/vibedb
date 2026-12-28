@@ -54,7 +54,7 @@ func TestCopyExportDirectEmitLeafZeroAllocs(t *testing.T) {
 			opts.Delim = ','
 			opts.NullStr = ""
 		}
-		sc := copyExportScratchPool.Get().(*copyExportScratch)
+		sc := copyExportScratchPool.Get()
 		sc.ensureCols(len(cols))
 		exp := copyDirectEmitter{
 			cols:       cols,
@@ -70,7 +70,7 @@ func TestCopyExportDirectEmitLeafZeroAllocs(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
-		sc.release()
+		copyExportScratchPool.Put(sc)
 		if allocs != 0 {
 			t.Fatalf("fm=%d emitLeaf warm allocs=%v, want 0", fm, allocs)
 		}

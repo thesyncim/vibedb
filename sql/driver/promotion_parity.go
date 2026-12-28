@@ -134,9 +134,11 @@ func (s *schemaMeta) columnRules() columnRuleTable {
 	for _, f := range s.Fields {
 		r := declaredColumnRule{defaultSQL: strings.TrimSpace(f.DefaultSQL), generated: strings.TrimSpace(f.GeneratedExpr),
 			identity: f.Identity, sequence: f.IdentitySequence != ""}
-		switch t := strings.ToUpper(strings.TrimSpace(f.SQLType)); {
-		case t == "JSON" || t == "JSONB":
-			r.coercion = t
+		switch t := strings.TrimSpace(f.SQLType); {
+		case eqFoldASCII(t, "JSON"):
+			r.coercion = "JSON"
+		case eqFoldASCII(t, "JSONB"):
+			r.coercion = "JSONB"
 		default:
 			switch vibesql.ClassifyTimestampSQLType(f.SQLType) {
 			case vibesql.TimestampTypeWithTZ:

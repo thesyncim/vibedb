@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/sequence"
 	"github.com/thesyncim/vibedb/query"
 	"github.com/thesyncim/vibedb/store"
@@ -60,7 +60,7 @@ func (m *ddlRecordMap[R]) reset() {
 		m.rows = m.rows[:0]
 	}
 	if m.idx != nil {
-		if m.idx.Len() > 64 {
+		if m.idx.SlotCount() > 128 || m.idx.ArenaBytes() > 64<<10 {
 			m.idx = nil
 		} else {
 			m.idx.Reset()
@@ -239,20 +239,13 @@ type txSavepointDDLBackup struct {
 	tables []txTableDDLSnapshotEntry
 }
 
-var txDDLStatePool = sync.Pool{
-	New: func() any {
-		return new(txDDLState)
-	},
-}
+var txDDLStatePool = memlife.NewPool[txDDLState](nil, (*txDDLState).resetForPool)
 
 func newTxDDLState() *txDDLState {
-	return txDDLStatePool.Get().(*txDDLState)
+	return txDDLStatePool.Get()
 }
 
-func (ddl *txDDLState) release() {
-	if ddl == nil {
-		return
-	}
+func (ddl *txDDLState) resetForPool() bool {
 	ddl.opCount = 0
 	ddl.tables.reset()
 	ddl.views.reset()
@@ -260,12 +253,11 @@ func (ddl *txDDLState) release() {
 	ddl.seqs.reset()
 	ddl.viewsCloned = false
 	ddl.propertyGraphsCloned = false
-	if cap(ddl.retainedSnapshots) > 16 {
-		ddl.retainedSnapshots = nil
-	} else if len(ddl.retainedSnapshots) > 0 {
-		clear(ddl.retainedSnapshots)
-		ddl.retainedSnapshots = ddl.retainedSnapshots[:0]
-	}
+	ddl.retainedSnapshots = memlife.ResetSlice(ddl.retainedSnapshots, 16)
+	return true
+}
+
+func (ddl *txDDLState) release() {
 	txDDLStatePool.Put(ddl)
 }
 
@@ -768,8 +760,10 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	ddl.propertyGraphsCloned = backup.propertyGraphsCloned
 	ddl.retainedSnapshots = retained
 	t.ddl = ddl
-	t.views = restoreNamedMeta(nil, backup.views, false)
-	t.propertyGraphs = restoreNamedMeta(nil, backup.propertyGraphs, false)
+	// Restore into fresh tables. The current views may belong to a shared epoch.
+	t.views, t.propertyGraphs = nil, nil
+	t.views = t.views.restore(backup.views, false)
+	t.propertyGraphs = t.propertyGraphs.restore(backup.propertyGraphs, false)
 
 	restoredTables := newNameTable[*txTable](len(backup.tables))
 	for i := range backup.tables {

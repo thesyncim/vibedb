@@ -6,9 +6,8 @@ import (
 	"errors"
 	"io"
 	"slices"
-	"strings"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/pgfts"
 	"github.com/thesyncim/vibedb/internal/tin"
 	"github.com/thesyncim/vibedb/query"
@@ -42,16 +41,27 @@ type pgftsQueryPlan struct {
 	constExactBP128 bool
 }
 
+const (
+	maxPooledFTSNodes = 1024
+	maxPooledFTSBytes = 64 << 10
+	maxPooledFTSHits  = 64 << 10
+)
+
 type pgftsBP128Worker struct {
 	bpScratch  pgfts.BP128Scratch
 	bmwScratch pgfts.BP128BMWScratch
 	hits       []pgfts.BM25Hit
 	query      pgfts.TSQuery
+	// Private parser, cursor and heap storage scales with input size, even
+	// when parsing fails or the result has few hits.
+	oversized bool
 }
 
-var pgftsBP128Pool = sync.Pool{
-	New: func() any { return &pgftsBP128Worker{} },
-}
+var pgftsBP128Pool = memlife.NewPool[pgftsBP128Worker](nil, func(w *pgftsBP128Worker) bool {
+	w.hits = memlife.ReuseCap(w.hits, maxPooledFTSHits)
+	w.query.Reset()
+	return !w.oversized && cap(w.query.Nodes) <= maxPooledFTSNodes && cap(w.query.Arena) <= maxPooledFTSBytes
+})
 
 type pgftsCountRows struct {
 	cols   []string
@@ -60,9 +70,10 @@ type pgftsCountRows struct {
 	closed bool
 }
 
-var pgftsCountRowsPool = sync.Pool{
-	New: func() any { return &pgftsCountRows{} },
-}
+var pgftsCountRowsPool = memlife.NewPool[pgftsCountRows](nil, func(r *pgftsCountRows) bool {
+	*r = pgftsCountRows{closed: true, done: true}
+	return true
+})
 
 func (r *pgftsCountRows) Columns() []string { return r.cols }
 
@@ -70,10 +81,6 @@ func (r *pgftsCountRows) Close() error {
 	if r.closed {
 		return nil
 	}
-	r.closed = true
-	r.cols = nil
-	r.val = 0
-	r.done = true
 	pgftsCountRowsPool.Put(r)
 	return nil
 }
@@ -288,7 +295,8 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 			c.db.mu.RUnlock()
 			return nil, false, nil
 		}
-		w = pgftsBP128Pool.Get().(*pgftsBP128Worker)
+		w = pgftsBP128Pool.Get()
+		w.oversized = len(qBytes) > maxPooledFTSBytes
 		if !buildPGFTSQueryInto(&w.query, plan.builder, plan.cfg, byteview.String(qBytes)) {
 			pgftsBP128Pool.Put(w)
 			c.db.mu.RUnlock()
@@ -334,18 +342,9 @@ func (s *stmt) tryExecPGFTSCount(ctx context.Context, args []any) (sqldriver.Row
 		return s.newPGFTSCountRows(0), true, nil
 	}
 	if w == nil {
-		w = pgftsBP128Pool.Get().(*pgftsBP128Worker)
+		w = pgftsBP128Pool.Get()
 	}
-	var count int64
-	var handled bool
-	var bpErr error
-	if delta != nil && !delta.IsEmpty() {
-		count, handled, bpErr = pgfts.CountExactWithDeltaInto(bp, delta, q, &w.bpScratch)
-	} else if !entry.bp128HasDead {
-		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, nil)
-	} else {
-		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, entry.bp128IsDeadLocked)
-	}
+	count, handled, bpErr := entry.countBP128Locked(q, w)
 	if bpErr != nil || !handled {
 		entry.mu.RUnlock()
 		pgftsBP128Pool.Put(w)
@@ -364,7 +363,7 @@ func (s *stmt) newPGFTSCountRows(count int64) *pgftsCountRows {
 	if len(cols) != 1 {
 		cols = pgftsDefaultCountCols
 	}
-	r := pgftsCountRowsPool.Get().(*pgftsCountRows)
+	r := pgftsCountRowsPool.Get()
 	r.cols = cols
 	r.val = count
 	r.done = false
@@ -404,7 +403,8 @@ func parseTSQueryExprPlan(tableName, colPath string, qExpr *sqlast.ScalarExpr) *
 		return nil
 	}
 	var bKind pgftsQueryBuilderKind
-	switch strings.ToLower(qExpr.Value.Text) {
+	var fold foldBuffer
+	switch fold.lower(qExpr.Value.Text) {
 	case "to_tsquery":
 		bKind = pgftsBuildToTSQuery
 	case "plainto_tsquery":
@@ -456,6 +456,17 @@ func parseTSQueryExprPlan(tableName, colPath string, qExpr *sqlast.ScalarExpr) *
 	return p
 }
 
+func (e *pgftsIndexEntry) countBP128Locked(q *pgfts.TSQuery, w *pgftsBP128Worker) (int64, bool, error) {
+	w.oversized = w.oversized || len(q.Nodes) > maxPooledFTSNodes
+	if delta := e.bp128Delta; delta != nil && !delta.IsEmpty() {
+		return pgfts.CountExactWithDeltaInto(e.bp128, delta, q, &w.bpScratch)
+	}
+	if e.bp128HasDead {
+		return e.bp128.CountExactInto(q, &w.bpScratch, e.bp128IsDeadLocked)
+	}
+	return e.bp128.CountExactInto(q, &w.bpScratch, nil)
+}
+
 // countBP128Exact returns the exact live count of documents matching q using
 // BP128Index and any active BP128DeltaOverlay without reviving tin.Index.
 // Caller must hold db.mu.RLock() so entry remains consistent with table snapshots.
@@ -475,17 +486,8 @@ func (e *pgftsIndexEntry) countBP128Exact(t *table, q *pgfts.TSQuery) (int64, bo
 		e.mu.RUnlock()
 		return 0, true
 	}
-	w := pgftsBP128Pool.Get().(*pgftsBP128Worker)
-	var count int64
-	var handled bool
-	var bpErr error
-	if delta != nil && !delta.IsEmpty() {
-		count, handled, bpErr = pgfts.CountExactWithDeltaInto(bp, delta, q, &w.bpScratch)
-	} else if !e.bp128HasDead {
-		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, nil)
-	} else {
-		count, handled, bpErr = bp.CountExactInto(q, &w.bpScratch, e.bp128IsDeadLocked)
-	}
+	w := pgftsBP128Pool.Get()
+	count, handled, bpErr := e.countBP128Locked(q, w)
 	pgftsBP128Pool.Put(w)
 	e.mu.RUnlock()
 	if bpErr != nil || !handled {
@@ -513,7 +515,7 @@ func (e *pgftsIndexEntry) collectBP128MatchKeys(t *table, q *pgfts.TSQuery, dst 
 		e.mu.RUnlock()
 		return dst[:0], true
 	}
-	w := pgftsBP128Pool.Get().(*pgftsBP128Worker)
+	w := pgftsBP128Pool.Get()
 	hits, handled, _, bpErr := e.searchTopKBM25Locked(q, bp.NumDocs()+delta.DeltaDocs(), w.hits[:0], w)
 	w.hits = hits
 	if bpErr != nil || !handled {
@@ -565,9 +567,11 @@ func (e *pgftsIndexEntry) searchTopKBM25Locked(
 	if bp == nil || e.bp128Stale || k <= 0 {
 		return dst[:0], false, false, nil
 	}
+	w.oversized = q != nil && len(q.Nodes) > maxPooledFTSNodes
 	delta := e.bp128Delta
 	hasDelta := delta != nil && !delta.IsEmpty()
 	if !hasDelta && len(e.bp128Dead) == 0 && e.bp128BMW != nil {
+		w.oversized = w.oversized || min(k, bp.NumDocs()) > maxPooledFTSHits
 		hits, handled, err = e.bp128BMW.SearchTSQueryBMWInto(q, k, dst, &w.bmwScratch)
 		if err != nil {
 			return dst[:0], false, false, err
@@ -636,7 +640,7 @@ func (c *conn) pgftsQuerySource(
 			entry.mu.RUnlock()
 			return query.FromSnapshot(store.Snapshot{}), true, nil
 		}
-		w := pgftsBP128Pool.Get().(*pgftsBP128Worker)
+		w := pgftsBP128Pool.Get()
 		var hits []pgfts.BM25Hit
 		var handled bool
 		var bpErr error

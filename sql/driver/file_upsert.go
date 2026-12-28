@@ -308,7 +308,7 @@ func (a *fileChanges) Commit(ctx context.Context) error {
 // commitUpdates stores the changes with what the ON UPDATE rules of foreign
 // keys do to other rows, as one batch over all their tables.
 func (a *fileChanges) commitUpdates(ctx context.Context) error {
-	plan := newFKMutationPlan(a.c.db, nil, a.c.exprEnv())
+	plan := a.c.exprEnv().newFKMutationPlan(a.c.db, nil)
 	defer plan.close()
 	snapshot, err := plan.getSnapshot(a.name)
 	if err != nil {

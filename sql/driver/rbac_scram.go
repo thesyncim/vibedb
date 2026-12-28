@@ -111,7 +111,7 @@ func scramHMACSHA256(key []byte, msg string) []byte {
 // "infinity" (case-insensitive) clears expiration and returns (nil, nil).
 func ParseValidUntil(raw string) (*time.Time, error) {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || sota5EqFoldASCII(trimmed, "infinity") {
+	if trimmed == "" || eqFoldASCII(trimmed, "infinity") {
 		return nil, nil
 	}
 	layouts := []string{

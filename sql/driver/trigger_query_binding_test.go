@@ -53,7 +53,7 @@ func TestTransitionQueryBinding(t *testing.T) {
 func TestTransitionQueryDigest(t *testing.T) {
 	tr := TriggerInfo{Name: "rollup", Function: "summarize", Body: strings.Repeat("x", 257), Statement: true, After: true, Transition: true, Events: uint8(ast.TriggerUpdate)}
 	m := &tableMeta{Triggers: []TriggerInfo{tr}}
-	h := relationDigestPool.Get().(*relationDigestScratch)
+	h := relationDigestPool.Get()
 	h.writeName("vibedb/sql/trigger-schema/v1")
 	base := m.Schema.replicatedDigest()
 	_, _ = h.Write(base[:])

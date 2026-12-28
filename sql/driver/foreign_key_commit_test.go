@@ -7,7 +7,7 @@ func TestFKSnapshotOwnership(t *testing.T) {
 	db := s.conn.db
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	p := newFKMutationPlan(db, nil, ExprEnv{})
+	p := ExprEnv{}.newFKMutationPlan(db, nil)
 	defer p.close()
 	first, err := p.getSnapshot("cursor_input")
 	if err != nil || first == nil || first.Len() != 1 {
@@ -34,7 +34,7 @@ func TestFKSnapshotOwnership(t *testing.T) {
 }
 
 func TestFKWriteOrder(t *testing.T) {
-	p := newFKMutationPlan(nil, nil, ExprEnv{})
+	p := ExprEnv{}.newFKMutationPlan(nil, nil)
 	defer p.close()
 	p.recordEdit("a", "cancelled", nil, []byte("temp"), false, false)
 	p.recordEdit("a", "cancelled", nil, nil, true, false)

@@ -10,10 +10,6 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// queryRows is the typed query primitive shared by database/sql and the public
-// runtime. args must be connection-owned storage: it is cleared on return so an
-// idle session never pins caller values. Runtime callers copy interface headers
-// into conn.args before arriving here.
 func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, bool, error) {
 	if err := s.checkPositionalArgumentCount(len(args)); err != nil {
 		return nil, true, err
@@ -22,16 +18,7 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 	if err != nil {
 		return nil, true, err
 	}
-	if err := s.conn.usable(ctx); err != nil {
-		return nil, true, err
-	}
-	if s.conn.open {
-		return nil, true, errors.New("vibedb: close the current rows before querying again on this connection")
-	}
-	if err := s.checkRBAC(); err != nil {
-		return nil, true, err
-	}
-	if err := contextCheckpoint(ctx); err != nil {
+	if err := s.checkQueryReady(ctx); err != nil {
 		return nil, true, err
 	}
 	c := s.conn
@@ -57,16 +44,17 @@ func (s *stmt) tryFastDirectPointQuery(ctx context.Context, args []any) (*rows, 
 		return nil, false, nil
 	}
 	if !t.isColumnar() {
-		if whereKey, _, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= len(s.pointProjVals) {
+		var values [8]durable.PointFieldValue
+		if whereKey, _, projKeys, specOK := s.query.DirectPointSpec(); specOK && len(projKeys) <= len(values) {
 			if s.pointProjSc == nil {
 				s.pointProjSc = new(durable.PointFieldScratch)
 			}
 			whereVal, pFound, pSupported, pErr := t.collection.ProjectPointFields(
-				byteview.Bytes(keys[0]), whereKey, projKeys, s.pointProjVals[:len(projKeys)], s.pointProjSc,
+				byteview.Bytes(keys[0]), whereKey, projKeys, values[:len(projKeys)], s.pointProjSc,
 			)
 			c.db.mu.RUnlock()
 			if pErr == nil && pSupported && pFound {
-				cur, filled, fillErr := s.query.FillDirectPointValues(&c.exec, whereVal, s.pointProjVals[:len(projKeys)], args)
+				cur, filled, fillErr := s.query.FillDirectPointValues(&c.exec, whereVal, values[:len(projKeys)], args)
 				if filled {
 					if fillErr != nil {
 						return nil, true, fillErr
