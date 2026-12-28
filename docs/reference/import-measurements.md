@@ -48,10 +48,10 @@ averages ranged from 60 to 100.
 
 In standard `pg_dump` order, the gap between the end of `COPY` and the start
 of post-data replay is spent rewriting the populated table to install its
-primary key; loading schema first eliminates that rewrite. Before this
-change, schema-first loading also maintained every secondary index during
-`COPY`. Most of the remaining replay time is consumed by the serial `hnsw`
-index build.
+primary key; loading schema first eliminates that rewrite. The "earlier
+build" row for schema-first loading is slower because that build also
+maintained every secondary index during `COPY`. Most of the remaining replay
+time is consumed by the serial `hnsw` index build.
 
 ## Synthetic dump and small-schema costs
 

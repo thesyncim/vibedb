@@ -1,31 +1,56 @@
-# Which embedded writes commit together?
+<a id="which-embedded-writes-commit-together"></a>
+
+# Embedded write atomicity
 
 [Documentation](README.md) / [Compatibility](status.md) / Embedded writes
 
-Suppose you debit one account and credit another. If the second write
-fails, should the debit stand? Two separate storage calls can leave the
-debit in place. To commit both changes together, choose the transaction
-boundary before you issue the first write.
+This page lists which embedded write operations commit as one unit, which
+commit separately, and which are refused. Two calls that are not grouped
+in a transaction are two commits: if the second fails, the first remains
+visible and durable. Choose the transaction boundary before issuing the
+first write.
 
 | Interface | How to group changes | Test cases |
 | --- | --- | --- |
-| Go application | Run both writes in [`vibedb.WithTx`](api/sql.md#one-api-for-three-deployments). | [SQL transaction rules](transactions.md) |
-| Low-level storage | Use `Table.Update` for one table or `durable.Database.Update` for several. Check that the selected journal mode accepts the batch. | [Native storage](#native) |
+| Go application | Run every write inside one [`vibedb.WithTx`](api/sql.md#one-api-for-three-deployments) callback. | [SQL transaction rules](transactions.md) |
+| Storage packages | Use `Table.Update` for one table or `durable.Database.Update` for several. The table's durability mode determines whether each is accepted. | [Native storage](#native) |
 | Go `database/sql` | Begin a transaction and use the same `sql.Tx` for every statement. | [Go SQL adapter](#databasesql) |
 | Embedded PostgreSQL endpoint | Use `BEGIN` and `COMMIT` across messages. One simple-query message can also carry an implicit transaction. | [PostgreSQL wire protocol](#pgwire) |
 
-For a replicated deployment, check the [distributed feature ledger](distributed-feature-state.md).
-For read behavior, see [query execution](design/query-execution.md) and [search](api/search.md).
+The matrix covers embedded deployments. For a replicated deployment, see
+the [distributed feature ledger](distributed-feature-state.md). For read
+behavior, see [query execution](design/query-execution.md) and
+[search](api/search.md).
 
 ## Read the matrix
 
-Each case links to the full settings and expected result. **Atomic** means
-the changes commit together. Separate commits can succeed independently.
-An error name means the operation must fail without changing logical content.
+Each case links to its full settings and expected result.
 
-Native point calls publish independently. For a batch, check the selected
-journal mode in its case. SQL uses a synchronous journal and power-safe
-acknowledgement. See [durability](durability.md) for what survives a crash.
+| Result | Meaning |
+| --- | --- |
+| Atomic | All changes in the operation become visible and durable together, or none do. |
+| Separate commits | Each call commits on its own. An earlier call survives a later failure. |
+| An error name or SQLSTATE | The operation fails with that error and leaves the logical content unchanged. |
+
+Atomicity does not depend on when a commit becomes durable. SQL sessions
+use one fixed mode: a synchronous journal with power-safe acknowledgement.
+Native tables select a mode at creation, and that mode decides which
+grouped writes the storage engine accepts:
+
+| Native durability mode | `Table.Update` | `durable.Database.Update` |
+| --- | --- | --- |
+| Synchronous journal | Atomic | Atomic |
+| Buffered, with journal | Atomic | Atomic |
+| Buffered, without journal | Atomic | `durable.ErrDatabaseTransactionUnsupportedLane` |
+| Asynchronous copy-on-write | `durable.ErrPrimaryBatchUnsupportedLane` | `durable.ErrDatabaseTransactionUnsupportedLane` |
+| Synchronous, without journal | `durable.ErrPrimaryBatchUnsupportedLane` | `durable.ErrDatabaseTransactionUnsupportedLane` |
+
+A refused batch stages nothing. See [durability](durability.md) for what
+each mode preserves after a process or power failure.
+
+The cases use unpartitioned tables. An autocommit statement that touches
+several partitions of a [range-partitioned table](reference/sql.md#range-partitioned-tables)
+commits once per partition.
 
 <!-- capability-matrix:start -->
 ### native
@@ -89,13 +114,16 @@ a different physical layout may advance `Generation` even if the operation
 later fails. The logical rows and index entries must still agree.
 
 SQL cases also check cancellation, transaction state and conflicts
-between writers where applicable. If two transactions write the same
-data, the first to commit wins.
+between writers where applicable. When two transactions write the same
+row, the first to commit wins and the other fails with SQLSTATE `40001`.
+Retry the failed transaction from its first statement.
 
-Crash testing is separate. Journal and root tests inject failures at
-append, sync, data write, barrier, root write and final sync. They also
-exercise torn roots and storage capacity limits. Check those tests against
-the hardware and filesystem you plan to use.
+The matrix does not cover crash recovery. Separate
+[recovery journal](../internal/storeio/recovery_journal_test.go) and
+[checkpoint ordering](../internal/storeio/device_test.go) tests inject
+sync failures and torn records. They do not
+qualify a particular disk: check power-loss behavior on the hardware and
+filesystem you plan to use.
 
 ## Regenerate
 
@@ -110,5 +138,7 @@ go test ./internal/conformance
 ## Source map
 
 [Manifest checks](../internal/conformance/capability_matrix_test.go) keep
-the generated cases in sync with the [storage](../store/durable/),
-[SQL adapter](../sql/driver/) and [PostgreSQL](../pgwire/) test suites.
+the table in sync with the manifest. Each layer then executes the cases it
+owns: [storage](../store/durable/store_file_capability_matrix_test.go),
+[SQL adapter](../sql/driver/capability_matrix_test.go) and
+[PostgreSQL endpoint](../pgwire/capability_matrix_test.go).

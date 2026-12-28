@@ -33,7 +33,7 @@ go run ./examples/tour
 | Area | Documentation |
 | --- | --- |
 | [Client APIs](api/README.md) | [Prepared updates](../README.md#1-sell-the-last-seat) · [Result sets](api/result-sets.md) · [Jobs](api/jobs.md) · [Corpus snapshots](api/corpus.md) |
-| [SQL](reference/sql.md) | [Data model](data-model.md) · [Procedures](reference/procedures.md) · [Triggers](reference/triggers.md) |
+| [SQL](reference/sql.md) | [Data model](data-model.md) · [Procedures](reference/procedures.md) · [Triggers](reference/triggers.md) · [Partitions](reference/sql.md#range-partitioned-tables) · [Columnar tables](reference/sql.md#columnar-tables) |
 | Search and traversal | [BM25](api/search.md) · [Vectors](api/vectors.md) · [Property graphs](api/sql-graph.md) |
 | [Transactions](transactions.md) | [Multi-row example](../examples/transaction/main.go) · [Commit and retry](transactions.md#commit-and-retry) · [Durability](durability.md) |
 | [Operations](operations/README.md) | [Deployment checklist](operations/production-readiness.md) · [Embedded backup](operations/embedded-backup.md) · [Cluster restore](operations/backup-restore.md) · [Promotion](design/local-promotion.md) |

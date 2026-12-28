@@ -122,6 +122,13 @@ sold out
 The predicate check and decrement execute atomically, so an empty
 result confirms that the statement modified no rows.
 
+Each statement here commits on its own. The storage engine makes the
+change durable, normally by syncing the table's redo journal, before
+`QueryInto` returns, so a count that the program prints survives a process
+crash.
+Surviving a power failure also requires a disk that
+[honors sync requests](durability.md).
+
 <a id="4-look-at-the-files"></a>
 
 ## 4. Inspect the catalog files
@@ -142,7 +149,7 @@ rail.vdb.tables
 | Path | Contents |
 | --- | --- |
 | `rail.vdb` | SQL catalog mapping table names to storage files |
-| `rail.vdb.tables/` | Table files (`.vjc`) and their redo journals (`.vjc.rjournal`) |
+| `rail.vdb.tables/` | Table files (`.vjc`) and their redo journals (`.vjc.rjournal`), plus the shared decision log (`txn.vtm`) for transactions that span tables |
 | `rail.vdb.jobs` | [Schema job journal](api/jobs.md), including table creation records |
 | `rail.vdb.lock` | Writer coordination lock file |
 

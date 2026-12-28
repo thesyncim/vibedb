@@ -55,6 +55,33 @@ cover specific PostgreSQL cases, and SQLite comparisons cover shared
 | [Live graphs](api/sql-graph.md) | Each graph binds one vertex table and one edge table. `CREATE PROPERTY GRAPH` persists the definition while `TEMP` bindings last for one session; file sessions require an exact index on the edge source column. |
 | [Graph traversal](api/sql-graph.md#read-live-replicated-edges) | Edge filters use row predicates, weights must be nonnegative integers, and returning edge IDs requires an integer primary key. RF3 traversals require strong autocommit. |
 
+### Range partitions
+
+[Partitioned tables](reference/sql.md#range-partitioned-tables) are a
+file-catalog feature with sharp limits. **Writes to a partitioned parent
+inside `BEGIN` are stored where later queries do not find them**, a
+multi-partition statement commits once per partition, and keys are unique
+only within a partition. Check
+[where partitions work](reference/sql.md#where-partitions-work) before
+loading data, and
+[give an explicit cutoff](reference/sql.md#range-partitioned-tables) when
+expiring partitions by an integer key.
+
+### Concurrent updates
+
+The [isolation suite](../integration/pgcompat/isolation/locking_test.go)
+records these differences from PostgreSQL on a file catalog:
+
+| Situation | PostgreSQL | File catalog |
+| --- | --- | --- |
+| Two transactions update the same row | The second waits for the first to finish | Neither waits. The second to commit fails with `40001`. |
+| The conflict occurs under repeatable read or serializable | Fails at the `UPDATE` | Fails at `COMMIT` |
+| `SELECT ... FOR UPDATE` on a row with an uncommitted update | Waits, then rereads the row | Does not wait for the update |
+| Two transactions update two rows in opposite order | Detects the deadlock and aborts one | Cannot deadlock, because updates do not block |
+
+Handle `40001` at `COMMIT` as well as at each statement, and
+[retry the whole transaction](transactions.md#commit-and-retry).
+
 ### Large transactions
 
 | Deployment | Limits and spill behavior |
@@ -79,9 +106,9 @@ execution limits still apply:
 | [RF3 streaming](reference/sql.md#distributed-result-streaming) | Eligible plans stream without a total result row or byte cap. Single-table scalar `DISTINCT` can spill and paginate when ordered by a projected output. |
 | **Known RF3 autocommit defect** | A `SELECT` with a duplicate-eliminating set operation, predicate subquery, or recursive CTE cannot stream; results above 4 MiB fail with `54000`. |
 
-Earlier read-write scans could fail with `54000` above 65,536 keys,
-whereas the coordinator now spills larger read sets to disk. Each scan
-records a [read span](design/distributed-transactions.md#read-spans-and-phantoms)
+A read-write transaction on RF3 has no fixed bound on the keys it scans,
+because the coordinator spills large read sets to disk. Each scan records a
+[read span](design/distributed-transactions.md#read-spans-and-phantoms)
 for its range that RF3 validates on the shard: in a serializable
 transaction, an insert inside the scanned range conflicts at commit,
 while writes outside the span do not.
@@ -118,9 +145,10 @@ reuse the same format number; the
 [Internals Manual](formats/README.md) records the revision for each
 layout.
 
-To migrate legacy keyed JSON directories, export them with the
-original build, load the rows into a fresh SQL catalog, and verify
-counts, keys, and values before retiring the old directory.
+VibeDB does not convert data between incompatible formats. If a new build
+refuses a catalog, export the rows with the original build, load them into
+a fresh catalog, and verify counts, keys, and values before retiring the
+original files.
 
 ## Platform support
 
@@ -142,6 +170,8 @@ review the [deployment checklist](operations/production-readiness.md).
 | Scope | Evidence |
 | --- | --- |
 | Embedded write atomicity | [Embedded write matrix](capabilities.md) built from executable cases |
+| Transaction isolation | [Hermitage anomaly cases](../integration/pgcompat/isolation/hermitage_test.go) at read committed, repeatable read, and serializable, plus [locking and savepoint cases](../integration/pgcompat/isolation/locking_test.go). They run on a file catalog through `pgwire`, and against PostgreSQL 18.6 when a reference server is configured. Known differences are recorded, not failed. |
+| Query results | A [differential tester](../integration/pgcompat/README.md#seeded) replays generated sessions on VibeDB and PostgreSQL 18.6. Its [ternary logic partitioning](../integration/pgcompat/pgdiff/tlp.go) mode, the technique used by SQLancer, checks that splitting a query by a predicate preserves its result. The nightly run reports mismatches from that mode without failing. |
 | Cluster features | [Distributed feature ledger](distributed-feature-state.md) with commands and fault tests; partial coverage applies only to the linked conditions. |
 | Process and failure scenarios | [Qualification workflows](qualification/README.md) |
 | Workload performance | [Benchmark procedures](performance.md) for the target data and concurrency |

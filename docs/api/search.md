@@ -90,7 +90,7 @@ lounge               -> Airport (0.37), Market (0.35), Central (0.35)
 
 Inside an explicit `BEGIN` block, full-text search must reflect uncommitted writes. To do so, the gateway reads all transaction-visible rows from every participating shard and constructs temporary postings for the indexed column; even a primary-key filter requires the full corpus to compute `SCORE()`.
 
-Because memory usage scales with the visible corpus and postings—and `LIMIT` bounds only the returned rows—prefer autocommit for large corpora so shards can query their persistent indexes directly. Ensure indexes are created through a gateway that records the `tin` method; older catalog entries lacking a method are ambiguous and must be recreated before running transactional searches.
+Because memory usage scales with the visible corpus and postings—and `LIMIT` bounds only the returned rows—prefer autocommit for large corpora so shards can query their persistent indexes directly. The searched column needs a `tin` index that has finished building; the gateway skips indexes that are not ready.
 
 ## Text analysis and TINQL
 

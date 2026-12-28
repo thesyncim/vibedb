@@ -131,9 +131,12 @@ Multiple statements within a single Simple Query message outside an explicit blo
 | `statement_timeout` | One statement | Cancellation, `57014` |
 | `lock_timeout` | A pessimistic row-lock wait | Lock unavailable, `55P03` |
 | `idle_in_transaction_session_timeout` | Idle connection with an open transaction | Rollback and disconnect, `25P03` |
+| `transaction_timeout` | Total time of one transaction, running or idle | Rollback and disconnect, `25P04` |
 | `idle_session_timeout` | Idle connection outside a transaction | Disconnect, `57P05` |
 
-All four timers default to zero (disabled). Running `SET statement_timeout = '5s'`, for instance, caps individual statement execution time; `RESET` restores the session default. Embedded servers can configure initial defaults via `StatementTimeout`, `IdleInTransactionSessionTimeout`, and `IdleSessionTimeout`, while the gateway leaves `idle_session_timeout` at zero. TCP keepalive probes begin after 15 seconds of inactivity and send nine probes spaced 15 seconds apart, so detecting a silent peer takes roughly 150 seconds.
+`transaction_timeout` covers an explicit block and also the implicit transaction of a single statement. When it is set with `statement_timeout`, the shorter remaining time applies.
+
+All five timers default to zero (disabled). Running `SET statement_timeout = '5s'`, for instance, caps individual statement execution time; `RESET` restores the session default. Embedded servers can configure initial defaults via `StatementTimeout`, `IdleInTransactionSessionTimeout`, and `IdleSessionTimeout`, while the gateway leaves `idle_session_timeout` at zero. TCP keepalive probes begin after 15 seconds of inactivity and send nine probes spaced 15 seconds apart, so detecting a silent peer takes roughly 150 seconds.
 
 ### Inspect a slow request
 
@@ -163,9 +166,10 @@ Inspect options with `SHOW`, modify them with `SET`, and issue `RESET` or `DISCA
 | `hnsw.ef_search`, `ivfflat.probes` | Search width and probe count for approximate vector searches |
 | `pg_trgm.similarity_threshold`, `pg_trgm.word_similarity_threshold` | Trigram match thresholds |
 | `application_name`, `DateStyle`, `IntervalStyle`, `TimeZone`, `extra_float_digits`, `bytea_output`, `client_min_messages` | Compatibility values and labels. Do not rely on these to change query results. |
-| `synchronous_commit`, `work_mem` | Reporting these values does not change durable commit or query memory limits. |
+| `work_mem` | Once set, bounds the memory one statement uses for intermediate results before sorts, groups, and joins spill or fail. See [limits you can set](../reference/limits.md#limits-you-can-set). |
+| `synchronous_commit` | Accepted and reported only. Every commit keeps the server's configured durability, so `off` does not make writes faster or less durable. |
 
-The `pg_dump` preamble settings `check_function_bodies`, `xmloption`, `row_security`, `default_tablespace`, `default_table_access_method`, and `transaction_timeout` are accepted as no-ops. Validation rules for every setting live in the [parameter table](../../pgwire/command.go). Unimplemented PostgreSQL parameters return `0A000` on `SET` rather than being silently ignored, session-immutable PostgreSQL parameters such as `shared_buffers` and `server_version` return `55P02`, and unknown parameter names return `42704`. `SHOW server_version` and `SHOW server_version_num` match `version()`.
+The `pg_dump` preamble settings `check_function_bodies`, `xmloption`, `row_security`, `default_tablespace`, and `default_table_access_method` are accepted as no-ops. Validation rules for every setting live in the [parameter table](../../pgwire/command_params.go). Unimplemented PostgreSQL parameters return `0A000` on `SET` rather than being silently ignored, session-immutable PostgreSQL parameters such as `shared_buffers` and `server_version` return `55P02`, and unknown parameter names return `42704`. `SHOW server_version` and `SHOW server_version_num` match `version()`.
 
 Custom dotted parameters work as in PostgreSQL—for example, `SET app.tenant = 'acme'`, read via `SHOW app.tenant` or `current_setting('app.tenant')`, and written via `set_config('app.tenant', 'acme', is_local)`. `SET` reverts on `ROLLBACK`, `SET LOCAL` reverts when the transaction ends, and `DISCARD ALL` clears custom parameters alongside `RESET ALL`. Calling `current_setting` on an unset name returns `42704` (or `NULL` when the optional second argument is `true`). Malformed names and names under reserved prefixes (`vibedb`, `hnsw`, `pg_trgm`, `ivfflat`, `sparsevec`) return `42602`. The wire server evaluates `current_setting` and `set_config` only when they form the entire `SELECT` list with literal or bound arguments; other argument expressions return `0A000`, and inside other queries `current_setting` does not inspect session parameters.
 
@@ -184,7 +188,7 @@ On a replicated catalog, each standalone SQL statement commits atomically, while
 
 Outside an explicit transaction, setting `vibedb.copy_chunk_rows` to a positive integer splits a large `COPY FROM STDIN` import into separately committed chunks. If a later chunk fails, earlier chunks remain committed, so inspect imported keys before resuming.
 
-Explicit transactions impose no fixed per-table, per-shard, key, or byte limit: writes exceeding a single Raft command commit as paged targets, and the gateway keeps a bounded slice of read and write sets on the heap while spilling the remainder to an unlinked scratch file beside the session journal (a full disk returns `53100`). By default, the coordinator permits five minutes idle and thirty minutes total per transaction, returning `25P03` upon expiry. Without a replicated catalog, the gateway rejects multi-statement write transactions and `COPY FROM`.
+Explicit transactions impose no fixed per-table, per-shard, key, or byte limit: writes exceeding a single Raft command commit as paged targets, and the gateway keeps a bounded slice of read and write sets on the heap while spilling the remainder to an unlinked scratch file beside the session journal (a full disk returns `53100`). By default, a transaction with no statement in flight for five minutes expires, and its next statement aborts it and returns `25P03`. The gateway flag [`-distributed-txn-idle-timeout`](../reference/cli.md) changes that window. There is no limit on total lifetime unless the session sets `transaction_timeout`. Without a replicated catalog, the gateway rejects multi-statement write transactions and `COPY FROM`.
 
 ### Cluster schema changes
 

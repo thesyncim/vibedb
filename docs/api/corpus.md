@@ -238,7 +238,7 @@ A single `DistributedTraversal` can be shared across queries as long as each wor
 
 Pass a `graph.ReadScratch` to `NodeMeta`, `OutEdgesInto`, `InEdgesInto`, `HyperByContextInto`, `ColdRecordInto`, `ForEachOutWithPayload`, and `ForEachInWithPayload`. Payload slices are borrowed only for the duration of the callback, and nested calls require separate scratch buffers. An error on a later page cannot undo callbacks that have already executed.
 
-`Generation()` and `NodeCount()` are answered from the routing table, while the first shard answers generation-wide `EdgeCount`, `LookupByHash`, `Span`, and `PayloadWidth` calls. Every complete view must agree on node ordinals, provenance IDs, edge order, and payload widths; upgrade both ends of each connection before invoking metadata operations.
+`Generation()` and `NodeCount()` are answered from the routing table, while the first shard answers generation-wide `EdgeCount`, `LookupByHash`, `Span`, and `PayloadWidth` calls. Every complete view must agree on node ordinals, provenance IDs, edge order, and payload widths. Run the same build at both ends of each connection.
 
 When a partition exposes only adjacency data, construct it with `NewTraversalShard` using both incoming and outgoing edges expressed in global node IDs. That constructor copies the adjacency rows without retaining their source and supports edge reads, BFS, shortest paths, all three PageRank variants, signed and unsigned components, and typed walks without active span filters. Requests requiring unavailable metadata return `graph.ErrMissingView` while leaving the stream usable.
 
@@ -264,7 +264,7 @@ Calling `scores, stats, err := d.PageRank(ctx, graph.PageRankConfig{}, scratch)`
 
 ### Choose a network page size
 
-Upgrade all shards before enabling larger page sizes, which trade higher per-connection memory for fewer round trips:
+Larger pages trade higher per-connection memory for fewer round trips. Every shard must run a build that supports the chosen page size:
 
 | Access pattern | Setting | Words per page | Slots per worker |
 | --- | --- | ---: | ---: |
