@@ -157,45 +157,40 @@ func (c *Table) ContainsKey(key []byte) (bool, error) {
 	return c.containsKeyLeased(key)
 }
 
-// appendRawLeased is the pre-epoch read entry, retained as the slow path every
-// declined or diverted epoch entry falls back to. A writer fence points new
-// readers here exactly because this path blocks on the snapshot gate until the
-// writer's decision window closes.
-func (c *Table) appendRawLeased(
-	dst []byte, key []byte, admission ReadAdmission,
-) ([]byte, bool, error) {
+func (c *Table) acquireVisibleReadLease() (fileLogicalView, storeio.GenerationLease, error) {
+	view, stateErr := c.visibleLogicalView()
+	if stateErr != nil {
+		if c.leases.Closing() {
+			return fileLogicalView{}, storeio.GenerationLease{}, ErrClosed
+		}
+		return fileLogicalView{}, storeio.GenerationLease{}, stateErr
+	}
+	lease, err := c.leases.Acquire(view.retentionGeneration())
+	if err != nil {
+		return fileLogicalView{}, storeio.GenerationLease{}, publicReaderLeaseError(err)
+	}
+	return view, lease, nil
+}
+
+func (c *Table) withLeasedReadView(
+	fn func(view fileLogicalView) (superseded bool, err error),
+) error {
 	for attempt := range liveReadSupersededRetries {
 		c.snapshotGate.RLock()
-		view, stateErr := c.visibleLogicalView()
-		if stateErr != nil {
-			c.snapshotGate.RUnlock()
-			if c.leases.Closing() {
-				return dst, false, ErrClosed
-			}
-			return dst, false, stateErr
-		}
-		lease, err := c.leases.Acquire(view.retentionGeneration())
+		view, lease, err := c.acquireVisibleReadLease()
 		c.snapshotGate.RUnlock()
 		if err != nil {
-			return dst, false, publicReaderLeaseError(err)
+			return err
 		}
 		if liveReadLeasedPinnedHook != nil {
 			liveReadLeasedPinnedHook(attempt)
 		}
-		out, ok, superseded, err := c.resolvePrimaryGraphLive(
-			dst, view.state, view.generation, key, admission,
-		)
+		superseded, err := fn(view)
 		lease.Release()
 		if !superseded {
-			return out, ok, err
+			return err
 		}
 	}
-	// Terminal, guaranteed-progress resolve: take writer exclusively, the one
-	// fence every publication obeys. Packed overlay publishers intentionally do
-	// not take snapshotGate, so that gate alone cannot close a fifth router-ahead
-	// race after the bounded optimistic retries. The writer hold makes the view
-	// and routed resolve one stable cut; snapshotGate still protects failure-state
-	// selection and lease acquisition from the persistence callback.
 	if liveReadLeasedPinnedHook != nil {
 		liveReadLeasedPinnedHook(liveReadSupersededRetries)
 	}
@@ -205,87 +200,46 @@ func (c *Table) appendRawLeased(
 	c.journalGroup.mu.Lock()
 	defer c.journalGroup.mu.Unlock()
 	c.snapshotGate.RLock()
-	view, stateErr := c.visibleLogicalView()
-	if stateErr != nil {
-		c.snapshotGate.RUnlock()
-		if c.leases.Closing() {
-			return dst, false, ErrClosed
-		}
-		return dst, false, stateErr
-	}
-	lease, err := c.leases.Acquire(view.retentionGeneration())
+	view, lease, err := c.acquireVisibleReadLease()
 	if err != nil {
 		c.snapshotGate.RUnlock()
-		return dst, false, publicReaderLeaseError(err)
+		return err
 	}
-	out, ok, superseded, err := c.resolvePrimaryGraphLive(
-		dst, view.state, view.generation, key, admission,
-	)
+	superseded, err := fn(view)
 	c.snapshotGate.RUnlock()
 	lease.Release()
 	if superseded && err == nil {
 		err = storeio.ErrSegmentedTabletRouterCorrupt
 	}
+	return err
+}
+
+func (c *Table) appendRawLeased(
+	dst []byte, key []byte, admission ReadAdmission,
+) ([]byte, bool, error) {
+	out := dst
+	var ok bool
+	err := c.withLeasedReadView(func(view fileLogicalView) (bool, error) {
+		var superseded bool
+		var rErr error
+		out, ok, superseded, rErr = c.resolvePrimaryGraphLive(
+			dst, view.state, view.generation, key, admission,
+		)
+		return superseded, rErr
+	})
 	return out, ok, err
 }
 
 func (c *Table) containsKeyLeased(key []byte) (bool, error) {
-	for attempt := range liveReadSupersededRetries {
-		c.snapshotGate.RLock()
-		view, stateErr := c.visibleLogicalView()
-		if stateErr != nil {
-			c.snapshotGate.RUnlock()
-			if c.leases.Closing() {
-				return false, ErrClosed
-			}
-			return false, stateErr
-		}
-		lease, err := c.leases.Acquire(view.retentionGeneration())
-		c.snapshotGate.RUnlock()
-		if err != nil {
-			return false, publicReaderLeaseError(err)
-		}
-		if liveReadLeasedPinnedHook != nil {
-			liveReadLeasedPinnedHook(attempt)
-		}
-		found, superseded, err := c.containsPrimaryGraphLive(
+	var found bool
+	err := c.withLeasedReadView(func(view fileLogicalView) (bool, error) {
+		var superseded bool
+		var rErr error
+		found, superseded, rErr = c.containsPrimaryGraphLive(
 			view.state, view.generation, key,
 		)
-		lease.Release()
-		if !superseded {
-			return found, err
-		}
-	}
-	if liveReadLeasedPinnedHook != nil {
-		liveReadLeasedPinnedHook(liveReadSupersededRetries)
-	}
-	c.writer.Lock()
-	defer c.writer.Unlock()
-	// The sync of held writes shows them without writer.
-	c.journalGroup.mu.Lock()
-	defer c.journalGroup.mu.Unlock()
-	c.snapshotGate.RLock()
-	view, stateErr := c.visibleLogicalView()
-	if stateErr != nil {
-		c.snapshotGate.RUnlock()
-		if c.leases.Closing() {
-			return false, ErrClosed
-		}
-		return false, stateErr
-	}
-	lease, err := c.leases.Acquire(view.retentionGeneration())
-	if err != nil {
-		c.snapshotGate.RUnlock()
-		return false, publicReaderLeaseError(err)
-	}
-	found, superseded, err := c.containsPrimaryGraphLive(
-		view.state, view.generation, key,
-	)
-	c.snapshotGate.RUnlock()
-	lease.Release()
-	if superseded && err == nil {
-		err = storeio.ErrSegmentedTabletRouterCorrupt
-	}
+		return superseded, rErr
+	})
 	return found, err
 }
 

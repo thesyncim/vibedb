@@ -167,64 +167,9 @@ func BuildTableBSIIndex(s *Snapshot, cols []string, scratch *ColumnBlockScratch)
 			if !supported[c] {
 				continue
 			}
-			cb := &columns[c]
-			switch cb.Kind {
-			case storeio.ColumnBlockMissing:
-				for range rows {
-					vals[c] = append(vals[c], 0)
-					valid[c] = append(valid[c], false)
-				}
-			case storeio.ColumnBlockInts:
-				vi := 0
-				for r := range rows {
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						vals[c] = append(vals[c], 0)
-						valid[c] = append(valid[c], false)
-						continue
-					}
-					vals[c] = append(vals[c], cb.Ints[vi])
-					valid[c] = append(valid[c], true)
-					vi++
-				}
-			case storeio.ColumnBlockDict:
-				vi := 0
-				for r := range rows {
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						vals[c] = append(vals[c], 0)
-						valid[c] = append(valid[c], false)
-						continue
-					}
-					entry := cb.Entries[cb.Codes[vi]]
-					vi++
-					v, ok, isNull := parseStrictCanonicalInt64(entry)
-					if !ok {
-						supported[c] = false
-						vals[c], valid[c] = nil, nil
-						break
-					}
-					vals[c] = append(vals[c], v)
-					valid[c] = append(valid[c], !isNull)
-				}
-			case storeio.ColumnBlockJSON:
-				vi := 0
-				for r := range rows {
-					if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-						vals[c] = append(vals[c], 0)
-						valid[c] = append(valid[c], false)
-						continue
-					}
-					sp := cb.Spans[vi]
-					vi++
-					v, ok, isNull := parseStrictCanonicalInt64(cb.Data[sp.Start:sp.End])
-					if !ok {
-						supported[c] = false
-						vals[c], valid[c] = nil, nil
-						break
-					}
-					vals[c] = append(vals[c], v)
-					valid[c] = append(valid[c], !isNull)
-				}
-			default:
+			var ok bool
+			vals[c], valid[c], ok = appendSidecarIntBlock(vals[c], valid[c], &columns[c], rows)
+			if !ok {
 				supported[c] = false
 				vals[c], valid[c] = nil, nil
 			}
@@ -321,117 +266,238 @@ func parseStrictCanonicalInt64(raw []byte) (val int64, ok, isNull bool) {
 	return n, true, false
 }
 
+// appendSidecarIdentityHeader writes the common sidecar envelope header:
+// [0:4] magic, [4] ver, [5] 0, [6:8] count1, optional [8:10] count2 + [10:12] 0,
+// followed by SnapshotIdentity and RowCount.
+func appendSidecarIdentityHeader(
+	dst []byte,
+	magic [4]byte,
+	ver byte,
+	count1 uint16,
+	hasCount2 bool,
+	count2 uint16,
+	id SnapshotIdentity,
+	rowCount uint64,
+) []byte {
+	var hdr [84]byte
+	hdr[0], hdr[1], hdr[2], hdr[3] = magic[0], magic[1], magic[2], magic[3]
+	hdr[4] = ver
+	binary.LittleEndian.PutUint16(hdr[6:8], count1)
+	off := 8
+	if hasCount2 {
+		binary.LittleEndian.PutUint16(hdr[8:10], count2)
+		off = 12
+	}
+	copy(hdr[off:off+16], id.StoreID[:])
+	binary.LittleEndian.PutUint64(hdr[off+16:off+24], id.Generation)
+	binary.LittleEndian.PutUint64(hdr[off+24:off+32], id.PrimaryRoot.Offset)
+	binary.LittleEndian.PutUint64(hdr[off+32:off+40], id.PrimaryRoot.LogicalID)
+	binary.LittleEndian.PutUint64(hdr[off+40:off+48], id.PrimaryRoot.Generation)
+	binary.LittleEndian.PutUint32(hdr[off+48:off+52], id.PrimaryRoot.Length)
+	hdr[off+52] = byte(id.PrimaryRoot.Kind)
+	binary.LittleEndian.PutUint64(hdr[off+56:off+64], id.FileEnd)
+	binary.LittleEndian.PutUint64(hdr[off+64:off+72], rowCount)
+	return append(dst, hdr[:off+72]...)
+}
+
+func decodeSidecarIdentityHeader(
+	src []byte,
+	magic [4]byte,
+	ver byte,
+	hasCount2 bool,
+	corrupt error,
+) (count1, count2 uint16, id SnapshotIdentity, rowCount uint64, pos, end int, err error) {
+	hdrLen := 80
+	off := 8
+	if hasCount2 {
+		hdrLen = 84
+		off = 12
+	}
+	if len(src) < hdrLen+4 {
+		return 0, 0, id, 0, 0, 0, corrupt
+	}
+	end = len(src) - 4
+	if storeio.PageChecksum(src[:end]) != binary.LittleEndian.Uint32(src[end:]) {
+		return 0, 0, id, 0, 0, 0, corrupt
+	}
+	if src[0] != magic[0] || src[1] != magic[1] || src[2] != magic[2] || src[3] != magic[3] ||
+		src[4] != ver || src[5] != 0 ||
+		src[off+53] != 0 || src[off+54] != 0 || src[off+55] != 0 {
+		return 0, 0, id, 0, 0, 0, corrupt
+	}
+	if hasCount2 && (src[10] != 0 || src[11] != 0) {
+		return 0, 0, id, 0, 0, 0, corrupt
+	}
+	count1 = binary.LittleEndian.Uint16(src[6:8])
+	if hasCount2 {
+		count2 = binary.LittleEndian.Uint16(src[8:10])
+	}
+	copy(id.StoreID[:], src[off:off+16])
+	id.Generation = binary.LittleEndian.Uint64(src[off+16 : off+24])
+	id.PrimaryRoot = storeio.PageRef{
+		Offset:     binary.LittleEndian.Uint64(src[off+24 : off+32]),
+		LogicalID:  binary.LittleEndian.Uint64(src[off+32 : off+40]),
+		Generation: binary.LittleEndian.Uint64(src[off+40 : off+48]),
+		Length:     binary.LittleEndian.Uint32(src[off+48 : off+52]),
+		Kind:       storeio.PageKind(src[off+52]),
+	}
+	id.FileEnd = binary.LittleEndian.Uint64(src[off+56 : off+64])
+	rowCount = binary.LittleEndian.Uint64(src[off+64 : off+72])
+	return count1, count2, id, rowCount, hdrLen, end, nil
+}
+
+func appendSidecarStr(dst []byte, s string) []byte {
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(s)))
+	return append(dst, s...)
+}
+
+func decodeSidecarStr(src []byte, pos, end int) (string, int, bool) {
+	if end-pos < 2 {
+		return "", pos, false
+	}
+	n := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
+	pos += 2
+	if end-pos < n {
+		return "", pos, false
+	}
+	return string(src[pos : pos+n]), pos + n, true
+}
+
+func appendSidecarOptionalBlob(dst []byte, supported bool, raw []byte) []byte {
+	if supported {
+		dst = append(dst, 1)
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(raw)))
+		return append(dst, raw...)
+	}
+	dst = append(dst, 0)
+	return binary.LittleEndian.AppendUint32(dst, 0)
+}
+
+func decodeSidecarBlob(src []byte, pos, end int) ([]byte, int, bool) {
+	if end-pos < 4 {
+		return nil, pos, false
+	}
+	n := uint64(binary.LittleEndian.Uint32(src[pos : pos+4]))
+	pos += 4
+	if n > uint64(end-pos) {
+		return nil, pos, false
+	}
+	return src[pos : pos+int(n)], pos + int(n), true
+}
+
+func appendSidecarIntBlock(vals []int64, valid []bool, cb *storeio.ColumnBlock, rows int) ([]int64, []bool, bool) {
+	switch cb.Kind {
+	case storeio.ColumnBlockMissing:
+		for range rows {
+			vals = append(vals, 0)
+			valid = append(valid, false)
+		}
+		return vals, valid, true
+	case storeio.ColumnBlockInts:
+		vi := 0
+		for r := range rows {
+			if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+				vals = append(vals, 0)
+				valid = append(valid, false)
+				continue
+			}
+			vals = append(vals, cb.Ints[vi])
+			valid = append(valid, true)
+			vi++
+		}
+		return vals, valid, true
+	case storeio.ColumnBlockDict, storeio.ColumnBlockJSON:
+		vi := 0
+		for r := range rows {
+			if cb.Nulls != nil && (cb.Nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+				vals = append(vals, 0)
+				valid = append(valid, false)
+				continue
+			}
+			var raw []byte
+			if cb.Kind == storeio.ColumnBlockDict {
+				raw = cb.Entries[cb.Codes[vi]]
+			} else {
+				sp := cb.Spans[vi]
+				raw = cb.Data[sp.Start:sp.End]
+			}
+			vi++
+			v, ok, isNull := parseStrictCanonicalInt64(raw)
+			if !ok {
+				return nil, nil, false
+			}
+			vals = append(vals, v)
+			valid = append(valid, !isNull)
+		}
+		return vals, valid, true
+	default:
+		return nil, nil, false
+	}
+}
+
 // AppendTableBSIInto serializes idx as a self-describing, CRC32C-checked TBI1 block.
 func AppendTableBSIInto(dst []byte, idx *TableBSIIndex) []byte {
 	if idx == nil {
 		return dst
 	}
 	start := len(dst)
-	var hdr [tableBSIHdrLen]byte
-	hdr[0], hdr[1], hdr[2], hdr[3] = tableBSIMagic0, tableBSIMagic1, tableBSIMagic2, tableBSIMagic3
-	hdr[4] = tableBSIVer
-	hdr[5] = 0
-	binary.LittleEndian.PutUint16(hdr[6:8], uint16(len(idx.Cols)))
-	copy(hdr[8:24], idx.Identity.StoreID[:])
-	binary.LittleEndian.PutUint64(hdr[24:32], idx.Identity.Generation)
-	binary.LittleEndian.PutUint64(hdr[32:40], idx.Identity.PrimaryRoot.Offset)
-	binary.LittleEndian.PutUint64(hdr[40:48], idx.Identity.PrimaryRoot.LogicalID)
-	binary.LittleEndian.PutUint64(hdr[48:56], idx.Identity.PrimaryRoot.Generation)
-	binary.LittleEndian.PutUint32(hdr[56:60], idx.Identity.PrimaryRoot.Length)
-	hdr[60] = byte(idx.Identity.PrimaryRoot.Kind)
-	binary.LittleEndian.PutUint64(hdr[64:72], idx.Identity.FileEnd)
-	binary.LittleEndian.PutUint64(hdr[72:80], idx.RowCount)
-	dst = append(dst, hdr[:]...)
-
+	dst = appendSidecarIdentityHeader(
+		dst, [4]byte{tableBSIMagic0, tableBSIMagic1, tableBSIMagic2, tableBSIMagic3},
+		tableBSIVer, uint16(len(idx.Cols)), false, 0, idx.Identity, idx.RowCount,
+	)
 	for i := range idx.Cols {
 		c := &idx.Cols[i]
-		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(c.Name)))
-		dst = append(dst, c.Name...)
-		if c.Supported {
-			dst = append(dst, 1)
-			dst = binary.LittleEndian.AppendUint32(dst, uint32(len(c.raw)))
-			dst = append(dst, c.raw...)
-		} else {
-			dst = append(dst, 0)
-			dst = binary.LittleEndian.AppendUint32(dst, 0)
-		}
+		dst = appendSidecarStr(dst, c.Name)
+		dst = appendSidecarOptionalBlob(dst, c.Supported, c.raw)
 	}
-	crc := storeio.PageChecksum(dst[start:])
-	return binary.LittleEndian.AppendUint32(dst, crc)
+	return binary.LittleEndian.AppendUint32(dst, storeio.PageChecksum(dst[start:]))
 }
 
 // DecodeTableBSIInto strictly validates CRC32C, header, trailing bytes, and every
 // inner BSI1 column (fail-closed), populating dst with zero-copy raw views.
 func DecodeTableBSIInto(src []byte, dst *TableBSIIndex) error {
-	if dst == nil || len(src) < tableBSIHdrLen+tableBSICRCLen {
+	if dst == nil {
 		return ErrTableBSICorrupt
 	}
-	payloadEnd := len(src) - tableBSICRCLen
-	if storeio.PageChecksum(src[:payloadEnd]) != binary.LittleEndian.Uint32(src[payloadEnd:]) {
-		return ErrTableBSICorrupt
+	colCount16, _, id, rowCount, pos, payloadEnd, err := decodeSidecarIdentityHeader(
+		src, [4]byte{tableBSIMagic0, tableBSIMagic1, tableBSIMagic2, tableBSIMagic3},
+		tableBSIVer, false, ErrTableBSICorrupt,
+	)
+	if err != nil {
+		return err
 	}
-	if src[0] != tableBSIMagic0 || src[1] != tableBSIMagic1 || src[2] != tableBSIMagic2 || src[3] != tableBSIMagic3 ||
-		src[4] != tableBSIVer || src[5] != 0 || src[61] != 0 || src[62] != 0 || src[63] != 0 {
-		return ErrTableBSICorrupt
-	}
-	colCount := int(binary.LittleEndian.Uint16(src[6:8]))
-	var id SnapshotIdentity
-	copy(id.StoreID[:], src[8:24])
-	id.Generation = binary.LittleEndian.Uint64(src[24:32])
-	id.PrimaryRoot = storeio.PageRef{
-		Offset:     binary.LittleEndian.Uint64(src[32:40]),
-		LogicalID:  binary.LittleEndian.Uint64(src[40:48]),
-		Generation: binary.LittleEndian.Uint64(src[48:56]),
-		Length:     binary.LittleEndian.Uint32(src[56:60]),
-		Kind:       storeio.PageKind(src[60]),
-	}
-	id.FileEnd = binary.LittleEndian.Uint64(src[64:72])
-	rowCount := binary.LittleEndian.Uint64(src[72:80])
-
+	colCount := int(colCount16)
 	if cap(dst.Cols) < colCount {
 		dst.Cols = make([]TableBSIColumn, colCount)
 	} else {
 		dst.Cols = dst.Cols[:colCount]
 	}
-	pos := tableBSIHdrLen
 	for i := range colCount {
-		if payloadEnd-pos < 2 {
+		name, nextPos, ok := decodeSidecarStr(src, pos, payloadEnd)
+		if !ok || payloadEnd-nextPos < 1 {
 			return ErrTableBSICorrupt
 		}
-		nameLen := int(binary.LittleEndian.Uint16(src[pos : pos+2]))
-		pos += 2
-		if payloadEnd-pos < nameLen+5 {
+		sup := src[nextPos]
+		raw, nextPos, ok := decodeSidecarBlob(src, nextPos+1, payloadEnd)
+		if !ok || sup > 1 {
 			return ErrTableBSICorrupt
 		}
-		name := string(src[pos : pos+nameLen])
-		pos += nameLen
-		sup := src[pos]
-		pos++
-		if sup > 1 {
-			return ErrTableBSICorrupt
-		}
-		bsiLen := uint64(binary.LittleEndian.Uint32(src[pos : pos+4]))
-		pos += 4
-		if bsiLen > uint64(payloadEnd-pos) {
-			return ErrTableBSICorrupt
-		}
+		pos = nextPos
 		c := &dst.Cols[i]
 		c.Name = name
 		if sup == 1 {
-			raw := src[pos : pos+int(bsiLen)]
 			if err := storeio.OpenBSIInto(raw, &c.view); err != nil {
 				return ErrTableBSICorrupt
 			}
 			c.raw = raw
 			c.Supported = true
 		} else {
-			if bsiLen != 0 {
+			if len(raw) != 0 {
 				return ErrTableBSICorrupt
 			}
 			c.raw = nil
 			c.Supported = false
 		}
-		pos += int(bsiLen)
 	}
 	if pos != payloadEnd {
 		return ErrTableBSICorrupt

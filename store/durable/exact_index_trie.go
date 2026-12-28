@@ -200,17 +200,6 @@ func (p *ExactIndexPlan) DAGNodeCount() int {
 	return len(p.dagNodes) - 1
 }
 
-// IndexColMask returns the 64-bit column dependency mask for indexID.
-func (p *ExactIndexPlan) IndexColMask(indexID int) uint64 {
-	return p.indexes[indexID].colMask
-}
-
-// IndexTouched reports whether any column referenced by indexID changed.
-// Executes in a single bitwise AND instruction.
-func (p *ExactIndexPlan) IndexTouched(indexID int, changedMask uint64) bool {
-	return (changedMask & p.indexes[indexID].colMask) != 0
-}
-
 type trieBuildNode struct {
 	leafCol int8
 	edges   []trieBuildEdge

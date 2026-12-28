@@ -9,7 +9,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/colview"
@@ -244,19 +243,6 @@ func (idx *TableVRS1Index) LookupInt64Range(minPK, maxPK int64) (int, int, error
 	return lo, hi, nil
 }
 
-// HasPGMIndex reports whether idx currently serves PK lookups via VLI2 PGM-Index.
-func (idx *TableVRS1Index) HasPGMIndex() bool {
-	return idx != nil && idx.hasPGM
-}
-
-// PGMBytes returns the serialized size of the attached VLI2 PGM-Index (0 if fallback).
-func (idx *TableVRS1Index) PGMBytes() int {
-	if idx == nil || !idx.hasPGM {
-		return 0
-	}
-	return len(idx.pgmRaw)
-}
-
 // ReadRowInt64 reads one int64/timestamp cell directly from the VRS1 stripe.
 func (idx *TableVRS1Index) ReadRowInt64(col, row int) (int64, bool, error) {
 	if idx == nil {
@@ -469,82 +455,4 @@ func LoadTableVRS1File(path string, schema *TypedTupleSchema, pkCol int) (*Table
 		return nil, err
 	}
 	return &idx, nil
-}
-
-// FormatRowJSONInto encodes row from idx into dst as compact JSON.
-// Used when upper layers require raw JSON representation.
-func (idx *TableVRS1Index) FormatRowJSONInto(dst []byte, row int, scratch *storeio.VRT1StripeScratch) ([]byte, error) {
-	if idx == nil || row < 0 || row >= idx.RowCount {
-		return dst, ErrTableVRS1Corrupt
-	}
-	var txtBuf [64]byte
-	dst = append(dst, '{')
-	for ci, c := range idx.schema.cols {
-		if ci > 0 {
-			dst = append(dst, ',')
-		}
-		dst = append(dst, '"')
-		dst = append(dst, idx.schema.names[ci]...)
-		dst = append(dst, '"', ':')
-		switch c.kind {
-		case TypedColInt64, TypedColTimestamp:
-			v, isNull, err := idx.ReadRowInt64(ci, row)
-			if err != nil {
-				return dst, err
-			}
-			if isNull {
-				dst = append(dst, "null"...)
-			} else {
-				dst = strconv.AppendInt(dst, v, 10)
-			}
-		case TypedColFloat64:
-			vals, nulls, err := idx.stripe.ProjectFloat64ColumnInto(nil, nil, ci, scratch)
-			if err != nil {
-				return dst, err
-			}
-			if len(nulls) != 0 && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
-				dst = append(dst, "null"...)
-			} else if math.IsNaN(vals[row]) || math.IsInf(vals[row], 0) {
-				dst = append(dst, "null"...)
-			} else {
-				dst = strconv.AppendFloat(dst, vals[row], 'g', -1, 64)
-			}
-		case TypedColBool:
-			vals, nulls, err := idx.stripe.ProjectBoolColumnInto(nil, nil, ci)
-			if err != nil {
-				return dst, err
-			}
-			if len(nulls) != 0 && (nulls[row>>3]&(1<<(uint(row)&7))) != 0 {
-				dst = append(dst, "null"...)
-			} else if vals[row] {
-				dst = append(dst, "true"...)
-			} else {
-				dst = append(dst, "false"...)
-			}
-		case TypedColText:
-			raw, isNull, err := idx.stripe.ReadRowText(txtBuf[:0], ci, row, scratch)
-			if err != nil {
-				return dst, err
-			}
-			if isNull {
-				dst = append(dst, "null"...)
-			} else {
-				dst = append(dst, '"')
-				for _, b := range raw {
-					if b == '"' || b == '\\' {
-						dst = append(dst, '\\', b)
-					} else if b < 0x20 {
-						const hex = "0123456789abcdef"
-						dst = append(dst, '\\', 'u', '0', '0', hex[b>>4], hex[b&0xf])
-					} else {
-						dst = append(dst, b)
-					}
-				}
-				dst = append(dst, '"')
-			}
-		default:
-			return dst, ErrTableVRS1Schema
-		}
-	}
-	return append(dst, '}'), nil
 }

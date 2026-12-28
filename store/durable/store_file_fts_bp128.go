@@ -339,17 +339,6 @@ func (t *BP128TableIndex) SearchBP128TopKInto(
 	return t.searchInto(q, k, nil, dst, sc)
 }
 
-// SearchBP128GlobalTopKInto runs exact cluster-wide BM25 top-K scoring against t.
-func (t *BP128TableIndex) SearchBP128GlobalTopKInto(
-	q *pgfts.TSQuery,
-	k int,
-	global *pgfts.BP128GlobalParams,
-	dst []BP128TableHit,
-	sc *BP128TableScratch,
-) ([]BP128TableHit, bool, error) {
-	return t.searchInto(q, k, global, dst, sc)
-}
-
 func (t *BP128TableIndex) searchInto(
 	q *pgfts.TSQuery,
 	k int,

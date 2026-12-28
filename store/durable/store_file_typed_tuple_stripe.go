@@ -12,14 +12,6 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-// StripeSchema returns the compiled internal/storeio VRS1 schema backing s.
-func (s *TypedTupleSchema) StripeSchema() *storeio.VRT1Schema {
-	if s == nil {
-		return nil
-	}
-	return s.stripe
-}
-
 // TypedTupleStripeScratch owns reusable column-transpose and codec buffers so
 // bridging a batch of VRT1 tuples into a compressed VRS1 columnar stripe
 // allocates zero bytes warm.

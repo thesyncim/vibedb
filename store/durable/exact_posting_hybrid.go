@@ -329,109 +329,80 @@ func AndInto(dst, a, b *ExactPostingSet) {
 	}
 }
 
+func (dst *ExactPostingSet) finishArrayChunk(key uint16, off uint32) {
+	n := uint32(len(dst.arrPool)) - off
+	if n > 0 {
+		dst.keys = append(dst.keys, key)
+		dst.chunks = append(dst.chunks, postingChunk{kind: postingKindArray, card: n, off: off, n: n})
+		dst.totalCard += uint64(n)
+	}
+}
+
+func (dst *ExactPostingSet) finishBitsetChunk(key uint16, idx, card uint32) {
+	if card == 0 {
+		dst.bitsets = dst.bitsets[:idx]
+		return
+	}
+	dst.keys = append(dst.keys, key)
+	dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
+	dst.totalCard += uint64(card)
+}
+
+func (dst *ExactPostingSet) finishRunChunk(key uint16, off, card uint32) {
+	n := uint32(len(dst.runPool)) - off
+	if n > 0 {
+		dst.keys = append(dst.keys, key)
+		dst.chunks = append(dst.chunks, postingChunk{kind: postingKindRun, card: card, off: off, n: n})
+		dst.totalCard += uint64(card)
+	}
+}
+
 func writeChunkAnd(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca postingChunk, b *ExactPostingSet, cb postingChunk) {
 	switch ca.kind {
 	case postingKindArray:
 		aa := a.chunkArray(ca)
+		off := uint32(len(dst.arrPool))
 		switch cb.kind {
 		case postingKindArray:
-			off := uint32(len(dst.arrPool))
 			dst.arrPool = arrayAndArrayAppend(dst.arrPool, aa, b.chunkArray(cb))
-			n := uint32(len(dst.arrPool)) - off
-			if n > 0 {
-				dst.keys = append(dst.keys, key)
-				dst.chunks = append(dst.chunks, postingChunk{kind: postingKindArray, card: n, off: off, n: n})
-				dst.totalCard += uint64(n)
-			}
 		case postingKindBitset:
-			off := uint32(len(dst.arrPool))
 			dst.arrPool = arrayAndBitsetAppend(dst.arrPool, aa, b.chunkBitset(cb))
-			n := uint32(len(dst.arrPool)) - off
-			if n > 0 {
-				dst.keys = append(dst.keys, key)
-				dst.chunks = append(dst.chunks, postingChunk{kind: postingKindArray, card: n, off: off, n: n})
-				dst.totalCard += uint64(n)
-			}
 		case postingKindRun:
-			off := uint32(len(dst.arrPool))
 			dst.arrPool = arrayAndRunAppend(dst.arrPool, aa, b.chunkRuns(cb))
-			n := uint32(len(dst.arrPool)) - off
-			if n > 0 {
-				dst.keys = append(dst.keys, key)
-				dst.chunks = append(dst.chunks, postingChunk{kind: postingKindArray, card: n, off: off, n: n})
-				dst.totalCard += uint64(n)
-			}
 		}
-
+		dst.finishArrayChunk(key, off)
 	case postingKindBitset:
 		ab := a.chunkBitset(ca)
 		switch cb.kind {
 		case postingKindArray:
 			off := uint32(len(dst.arrPool))
 			dst.arrPool = arrayAndBitsetAppend(dst.arrPool, b.chunkArray(cb), ab)
-			n := uint32(len(dst.arrPool)) - off
-			if n > 0 {
-				dst.keys = append(dst.keys, key)
-				dst.chunks = append(dst.chunks, postingChunk{kind: postingKindArray, card: n, off: off, n: n})
-				dst.totalCard += uint64(n)
-			}
+			dst.finishArrayChunk(key, off)
 		case postingKindBitset:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, [postingBitsetWords]uint64{})
-			card := bitsetAndBitsetInto(&dst.bitsets[idx], ab, b.chunkBitset(cb))
-			if card == 0 {
-				dst.bitsets = dst.bitsets[:idx]
-				return
-			}
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetAndBitsetInto(&dst.bitsets[idx], ab, b.chunkBitset(cb)))
 		case postingKindRun:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, [postingBitsetWords]uint64{})
-			card := bitsetAndRunInto(&dst.bitsets[idx], ab, b.chunkRuns(cb))
-			if card == 0 {
-				dst.bitsets = dst.bitsets[:idx]
-				return
-			}
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetAndRunInto(&dst.bitsets[idx], ab, b.chunkRuns(cb)))
 		}
-
 	case postingKindRun:
 		ar := a.chunkRuns(ca)
 		switch cb.kind {
 		case postingKindArray:
 			off := uint32(len(dst.arrPool))
 			dst.arrPool = arrayAndRunAppend(dst.arrPool, b.chunkArray(cb), ar)
-			n := uint32(len(dst.arrPool)) - off
-			if n > 0 {
-				dst.keys = append(dst.keys, key)
-				dst.chunks = append(dst.chunks, postingChunk{kind: postingKindArray, card: n, off: off, n: n})
-				dst.totalCard += uint64(n)
-			}
+			dst.finishArrayChunk(key, off)
 		case postingKindBitset:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, [postingBitsetWords]uint64{})
-			card := bitsetAndRunInto(&dst.bitsets[idx], b.chunkBitset(cb), ar)
-			if card == 0 {
-				dst.bitsets = dst.bitsets[:idx]
-				return
-			}
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetAndRunInto(&dst.bitsets[idx], b.chunkBitset(cb), ar))
 		case postingKindRun:
 			off := uint32(len(dst.runPool))
 			var card uint32
 			dst.runPool, card = runAndRunAppend(dst.runPool, ar, b.chunkRuns(cb))
-			n := uint32(len(dst.runPool)) - off
-			if n > 0 {
-				dst.keys = append(dst.keys, key)
-				dst.chunks = append(dst.chunks, postingChunk{kind: postingKindRun, card: card, off: off, n: n})
-				dst.totalCard += uint64(card)
-			}
+			dst.finishRunChunk(key, off, card)
 		}
 	}
 }
@@ -447,12 +418,10 @@ func cloneChunkInto(dst *ExactPostingSet, key uint16, src *ExactPostingSet, c po
 	}
 }
 
-// OrInto writes (a ∪ b) into dst (reusing dst's arena storage for 0 allocs/op
-// warm). dst must not alias a or b.
-func OrInto(dst, a, b *ExactPostingSet) {
+func mergePostingSets(dst, a, b *ExactPostingSet, keepB bool, onBoth func(*ExactPostingSet, uint16, *ExactPostingSet, postingChunk, *ExactPostingSet, postingChunk)) {
 	dst.Reset()
 	if a == nil || a.totalCard == 0 {
-		if b != nil {
+		if keepB && b != nil {
 			for i, c := range b.chunks {
 				cloneChunkInto(dst, b.keys[i], b, c)
 			}
@@ -474,20 +443,30 @@ func OrInto(dst, a, b *ExactPostingSet) {
 			continue
 		}
 		if ka > kb {
-			cloneChunkInto(dst, kb, b, b.chunks[j])
+			if keepB {
+				cloneChunkInto(dst, kb, b, b.chunks[j])
+			}
 			j++
 			continue
 		}
-		writeChunkOr(dst, ka, a, a.chunks[i], b, b.chunks[j])
+		onBoth(dst, ka, a, a.chunks[i], b, b.chunks[j])
 		i++
 		j++
 	}
 	for ; i < len(a.keys); i++ {
 		cloneChunkInto(dst, a.keys[i], a, a.chunks[i])
 	}
-	for ; j < len(b.keys); j++ {
-		cloneChunkInto(dst, b.keys[j], b, b.chunks[j])
+	if keepB {
+		for ; j < len(b.keys); j++ {
+			cloneChunkInto(dst, b.keys[j], b, b.chunks[j])
+		}
 	}
+}
+
+// OrInto writes (a ∪ b) into dst (reusing dst's arena storage for 0 allocs/op
+// warm). dst must not alias a or b.
+func OrInto(dst, a, b *ExactPostingSet) {
+	mergePostingSets(dst, a, b, true, writeChunkOr)
 }
 
 func writeChunkOr(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca postingChunk, b *ExactPostingSet, cb postingChunk) {
@@ -500,10 +479,7 @@ func writeChunkOr(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca posti
 			if ca.card+cb.card <= postingMaxArrayCard {
 				off := uint32(len(dst.arrPool))
 				dst.arrPool = arrayOrArrayAppend(dst.arrPool, aa, ba)
-				n := uint32(len(dst.arrPool)) - off
-				dst.keys = append(dst.keys, key)
-				dst.chunks = append(dst.chunks, postingChunk{kind: postingKindArray, card: n, off: off, n: n})
-				dst.totalCard += uint64(n)
+				dst.finishArrayChunk(key, off)
 				return
 			}
 			idx := uint32(len(dst.bitsets))
@@ -512,62 +488,34 @@ func writeChunkOr(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca posti
 			for _, v := range aa {
 				bs[v>>6] |= uint64(1) << uint(v&63)
 			}
-			card := ca.card
-			for _, v := range ba {
-				w := v >> 6
-				m := uint64(1) << uint(v&63)
-				if bs[w]&m == 0 {
-					bs[w] |= m
-					card++
-				}
-			}
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetOrArray(bs, ca.card, ba))
 		case postingKindBitset:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, *b.chunkBitset(cb))
-			card := bitsetOrArray(&dst.bitsets[idx], cb.card, aa)
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetOrArray(&dst.bitsets[idx], cb.card, aa))
 		case postingKindRun:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, [postingBitsetWords]uint64{})
 			bs := &dst.bitsets[idx]
 			bitsetFromRuns(bs, b.chunkRuns(cb))
-			card := bitsetOrArray(bs, cb.card, aa)
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetOrArray(bs, cb.card, aa))
 		}
-
 	case postingKindBitset:
 		ab := a.chunkBitset(ca)
 		switch cb.kind {
 		case postingKindArray:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, *ab)
-			card := bitsetOrArray(&dst.bitsets[idx], ca.card, b.chunkArray(cb))
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetOrArray(&dst.bitsets[idx], ca.card, b.chunkArray(cb)))
 		case postingKindBitset:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, [postingBitsetWords]uint64{})
-			card := bitsetOrBitsetInto(&dst.bitsets[idx], ab, b.chunkBitset(cb))
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetOrBitsetInto(&dst.bitsets[idx], ab, b.chunkBitset(cb)))
 		case postingKindRun:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, *ab)
-			card := ca.card + bitsetOrRuns(&dst.bitsets[idx], b.chunkRuns(cb))
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, ca.card+bitsetOrRuns(&dst.bitsets[idx], b.chunkRuns(cb)))
 		}
-
 	case postingKindRun:
 		ar := a.chunkRuns(ca)
 		switch cb.kind {
@@ -576,25 +524,16 @@ func writeChunkOr(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca posti
 			dst.bitsets = append(dst.bitsets, [postingBitsetWords]uint64{})
 			bs := &dst.bitsets[idx]
 			bitsetFromRuns(bs, ar)
-			card := bitsetOrArray(bs, ca.card, b.chunkArray(cb))
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetOrArray(bs, ca.card, b.chunkArray(cb)))
 		case postingKindBitset:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, *b.chunkBitset(cb))
-			card := cb.card + bitsetOrRuns(&dst.bitsets[idx], ar)
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, cb.card+bitsetOrRuns(&dst.bitsets[idx], ar))
 		case postingKindRun:
 			off := uint32(len(dst.runPool))
 			var card uint32
 			dst.runPool, card = runOrRunAppend(dst.runPool, ar, b.chunkRuns(cb))
-			n := uint32(len(dst.runPool)) - off
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindRun, card: card, off: off, n: n})
-			dst.totalCard += uint64(card)
+			dst.finishRunChunk(key, off, card)
 		}
 	}
 }
@@ -602,35 +541,7 @@ func writeChunkOr(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca posti
 // AndNotInto writes (a \ b) into dst (reusing dst's arena storage for 0 allocs/op
 // warm). dst must not alias a or b.
 func AndNotInto(dst, a, b *ExactPostingSet) {
-	dst.Reset()
-	if a == nil || a.totalCard == 0 {
-		return
-	}
-	if b == nil || b.totalCard == 0 {
-		for i, c := range a.chunks {
-			cloneChunkInto(dst, a.keys[i], a, c)
-		}
-		return
-	}
-	i, j := 0, 0
-	for i < len(a.keys) && j < len(b.keys) {
-		ka, kb := a.keys[i], b.keys[j]
-		if ka < kb {
-			cloneChunkInto(dst, ka, a, a.chunks[i])
-			i++
-			continue
-		}
-		if ka > kb {
-			j++
-			continue
-		}
-		writeChunkAndNot(dst, ka, a, a.chunks[i], b, b.chunks[j])
-		i++
-		j++
-	}
-	for ; i < len(a.keys); i++ {
-		cloneChunkInto(dst, a.keys[i], a, a.chunks[i])
-	}
+	mergePostingSets(dst, a, b, false, writeChunkAndNot)
 }
 
 func writeChunkAndNot(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca postingChunk, b *ExactPostingSet, cb postingChunk) {
@@ -646,13 +557,7 @@ func writeChunkAndNot(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca p
 		case postingKindRun:
 			dst.arrPool = arrayAndNotRunAppend(dst.arrPool, aa, b.chunkRuns(cb))
 		}
-		n := uint32(len(dst.arrPool)) - off
-		if n > 0 {
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindArray, card: n, off: off, n: n})
-			dst.totalCard += uint64(n)
-		}
-
+		dst.finishArrayChunk(key, off)
 	case postingKindBitset:
 		ab := a.chunkBitset(ca)
 		idx := uint32(len(dst.bitsets))
@@ -667,14 +572,7 @@ func writeChunkAndNot(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca p
 		case postingKindRun:
 			card = ca.card - bitsetAndNotRuns(bs, b.chunkRuns(cb))
 		}
-		if card == 0 {
-			dst.bitsets = dst.bitsets[:idx]
-			return
-		}
-		dst.keys = append(dst.keys, key)
-		dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-		dst.totalCard += uint64(card)
-
+		dst.finishBitsetChunk(key, idx, card)
 	case postingKindRun:
 		ar := a.chunkRuns(ca)
 		switch cb.kind {
@@ -683,35 +581,16 @@ func writeChunkAndNot(dst *ExactPostingSet, key uint16, a *ExactPostingSet, ca p
 			dst.bitsets = append(dst.bitsets, [postingBitsetWords]uint64{})
 			bs := &dst.bitsets[idx]
 			bitsetFromRuns(bs, ar)
-			card := bitsetAndNotArray(bs, ca.card, b.chunkArray(cb))
-			if card == 0 {
-				dst.bitsets = dst.bitsets[:idx]
-				return
-			}
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetAndNotArray(bs, ca.card, b.chunkArray(cb)))
 		case postingKindBitset:
 			idx := uint32(len(dst.bitsets))
 			dst.bitsets = append(dst.bitsets, [postingBitsetWords]uint64{})
-			card := bitsetAndNotRunInto(&dst.bitsets[idx], ar, b.chunkBitset(cb))
-			if card == 0 {
-				dst.bitsets = dst.bitsets[:idx]
-				return
-			}
-			dst.keys = append(dst.keys, key)
-			dst.chunks = append(dst.chunks, postingChunk{kind: postingKindBitset, card: card, off: idx})
-			dst.totalCard += uint64(card)
+			dst.finishBitsetChunk(key, idx, bitsetAndNotRunInto(&dst.bitsets[idx], ar, b.chunkBitset(cb)))
 		case postingKindRun:
 			off := uint32(len(dst.runPool))
 			var card uint32
 			dst.runPool, card = runAndNotRunAppend(dst.runPool, ar, b.chunkRuns(cb))
-			n := uint32(len(dst.runPool)) - off
-			if n > 0 {
-				dst.keys = append(dst.keys, key)
-				dst.chunks = append(dst.chunks, postingChunk{kind: postingKindRun, card: card, off: off, n: n})
-				dst.totalCard += uint64(card)
-			}
+			dst.finishRunChunk(key, off, card)
 		}
 	}
 }

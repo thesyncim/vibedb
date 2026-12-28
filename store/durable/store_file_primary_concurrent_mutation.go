@@ -8,6 +8,106 @@ import (
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
+func (c *Table) concurrentPrimaryOverlayAllowed() (bool, error) {
+	if c.closed {
+		return false, ErrClosed
+	}
+	if failure := c.PersistenceError(); failure != nil {
+		return false, failure
+	}
+	if c.options.OpaqueValues || !c.buffered() || c.options.RecoveryJournal ||
+		c.options.Table.Schema != nil ||
+		len(c.options.indexes) != 0 || c.primaryEpoch != nil ||
+		c.onlineIndexBuild.Load() || c.journalReplaying ||
+		c.overlay() == nil {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (c *Table) acquireConcurrentCompactLeaf(
+	key []byte,
+) (
+	route storeio.ResidentPrimaryRoute,
+	lease storeio.PageLease,
+	leaf storeio.CompactPrimaryStripeView,
+	ok bool,
+	err error,
+) {
+	state := c.state.Load()
+	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
+		return route, lease, leaf, false, ErrClosed
+	}
+	router := c.primaryRouter.Load()
+	if router == nil {
+		return route, lease, leaf, false, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	route, ok = router.Route(key)
+	if !ok || route.Ref == (storeio.PageRef{}) {
+		return route, lease, leaf, false, storeio.ErrSegmentedTabletRouterCorrupt
+	}
+	logicalView, logicalOK := c.writerLogicalView()
+	if !logicalOK || logicalView.state == nil {
+		return route, lease, leaf, false, ErrClosed
+	}
+	lease, err = router.AcquireLeaf(c.cache, route)
+	if err != nil {
+		return route, lease, leaf, false, err
+	}
+	if storeio.PrimaryLeafClass(lease.Page()) != storeio.CommonPrimaryLeafCompact {
+		lease.Release()
+		return route, storeio.PageLease{}, leaf, false, nil
+	}
+	leaf, ok = storeio.AdmittedCachedCompactPrimaryStripe(
+		lease.Header(), lease.Payload(), c.storeID, route.Bucket,
+	)
+	if !ok {
+		lease.Release()
+		return route, storeio.PageLease{}, leaf, false, storeio.ErrCommonPrimaryLeafCorrupt
+	}
+	return route, lease, leaf, true, nil
+}
+
+func (c *Table) lockConcurrentPrimaryStripe(bucket storeio.BucketID) *primaryConcurrentStripe {
+	stripe := &c.primaryConcurrentStripes[primaryConcurrentStripeIndex(bucket)]
+	if !stripe.mu.TryLock() {
+		if concurrentPrimaryStripeContendedHook != nil {
+			concurrentPrimaryStripeContendedHook(bucket)
+		}
+		started := time.Now()
+		stripe.mu.Lock()
+		c.concurrentPrimaryStripeWaitNS.observe(uint64(time.Since(started)))
+	}
+	return stripe
+}
+
+func (c *Table) submitConcurrentPrimaryOverlayRequest(
+	request *primaryConcurrentPublishRequest,
+	key, canonical []byte,
+	route storeio.ResidentPrimaryRoute,
+	scalarPatch storeio.CommonPrimaryUnifiedScalarPatch,
+	rawDelta, countDelta int,
+	kind uint8,
+	stableSlot uint8,
+	fixedExtent, fillsEmpty, previousWide bool,
+) (bool, error) {
+	request.key = key
+	request.canonical = canonical
+	request.route = route
+	request.scalarPatch = scalarPatch
+	request.rawDelta = rawDelta
+	request.countDelta = countDelta
+	request.kind = kind
+	request.stableSlot = stableSlot
+	request.fixedExtent = fixedExtent
+	request.fillsEmpty = fillsEmpty
+	request.previousWide = previousWide
+	request.previousWideKnown = true
+	handled, publishErr := c.primaryOverlayPublish.submit(c, request)
+	*request = primaryConcurrentPublishRequest{signal: request.signal}
+	return handled, publishErr
+}
+
 // tryConcurrentPrimaryPut applies every Put whose fallible work is leaf-local:
 // an inline replacement, a resurrection, or an insert that can claim one free
 // stable envelope slot and still satisfy the leaf's exact trivial-content
@@ -75,18 +175,9 @@ func (c *Table) tryConcurrentPrimaryPut(
 
 	c.writer.RLock()
 	defer c.writer.RUnlock()
-	if c.closed {
-		return false, false, ErrClosed
-	}
-	if failure := c.PersistenceError(); failure != nil {
-		return false, false, failure
-	}
-	if c.options.OpaqueValues || !c.buffered() || c.options.RecoveryJournal ||
-		c.options.Table.Schema != nil ||
-		len(c.options.indexes) != 0 || c.primaryEpoch != nil ||
-		c.onlineIndexBuild.Load() || c.journalReplaying ||
-		c.overlay() == nil {
-		return false, false, nil
+	allowed, err := c.concurrentPrimaryOverlayAllowed()
+	if !allowed || err != nil {
+		return false, false, err
 	}
 	if preflightErr != nil {
 		return false, false, preflightErr
@@ -94,60 +185,12 @@ func (c *Table) tryConcurrentPrimaryPut(
 	if !eligible {
 		return false, false, nil
 	}
-	// Readers do not veto append-only overlay publication: they filter immutable
-	// records by generation, and the publisher fences router/state advancement.
-	// The only destructive optimization, arena reuse, independently raises a
-	// reader fence and declines while either a Snapshot lease or direct epoch is
-	// active. A long-lived Snapshot may therefore consume the bounded append
-	// window, but pressure still falls back through the established fenced fold.
 	if len(key)+len(canonical) > c.overlay().capacityBytes() {
 		return false, false, nil
 	}
-
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return false, false, ErrClosed
-	}
-	router := c.primaryRouter.Load()
-	if router == nil {
-		return false, false, storeio.ErrSegmentedTabletRouterCorrupt
-	}
-	route, ok := router.Route(key)
-	if !ok || route.Ref == (storeio.PageRef{}) {
-		return false, false, storeio.ErrSegmentedTabletRouterCorrupt
-	}
-
-	// Acquire the immutable compact leaf and locate the base key BEFORE taking
-	// the per-bucket stripe lock. Because c.writer.RLock() is held throughout,
-	// router and leaf contents cannot change; keeping this read-only work
-	// outside stripe.mu sharply reduces same-leaf lock hold time under 32–64
-	// concurrent writers.
-	logicalView, logicalOK := c.writerLogicalView()
-	state = logicalView.state
-	if !logicalOK || state == nil {
-		return false, false, ErrClosed
-	}
-	leafLease, err := router.AcquireLeaf(c.cache, route)
-	if err != nil {
+	route, leafLease, leaf, leafOK, err := c.acquireConcurrentCompactLeaf(key)
+	if !leafOK || err != nil {
 		return false, false, err
-	}
-	page := leafLease.Page()
-	if storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
-		leafLease.Release()
-		return false, false, nil
-	}
-	// AcquireLeaf returned a checksum- and identity-admitted cache lease. Recheck
-	// the compact grammar against that immutable lease without hashing the whole
-	// stripe again on every replacement.
-	leaf, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		leafLease.Header(), leafLease.Payload(), c.storeID, route.Bucket,
-	)
-	if !ok {
-		leafLease.Release()
-		return false, false, fmt.Errorf(
-			"concurrent put admit compact bucket=%d: %w",
-			route.Bucket, storeio.ErrCommonPrimaryLeafCorrupt,
-		)
 	}
 	baseRank, baseFound := leaf.FindKey(key)
 	largeUnindexed := leaf.Len() > storeio.CommonPrimaryLeafWideSlots ||
@@ -163,24 +206,12 @@ func (c *Table) tryConcurrentPrimaryPut(
 			route.Bucket, baseRank, storeio.ErrCommonPrimaryLeafCorrupt,
 		)
 	}
-
-	stripe := &c.primaryConcurrentStripes[primaryConcurrentStripeIndex(route.Bucket)]
-	if !stripe.mu.TryLock() {
-		// Wait only for this bounded leaf stripe. Falling back to the exclusive
-		// writer here makes Go's RWMutex writer preference convoy every unrelated
-		// shared writer behind a single same-leaf collision.
-		if concurrentPrimaryStripeContendedHook != nil {
-			concurrentPrimaryStripeContendedHook(route.Bucket)
-		}
-		started := time.Now()
-		stripe.mu.Lock()
-		c.concurrentPrimaryStripeWaitNS.observe(uint64(time.Since(started)))
-	}
+	stripe := c.lockConcurrentPrimaryStripe(route.Bucket)
 	defer stripe.mu.Unlock()
 
 	// Reload logical generation after acquiring stripe.mu; state/router
 	// remain pinned by c.writer.RLock().
-	logicalView, logicalOK = c.writerLogicalView()
+	logicalView, logicalOK := c.writerLogicalView()
 	if !logicalOK || logicalView.state == nil {
 		leafLease.Release()
 		return false, false, ErrClosed
@@ -337,32 +368,11 @@ func (c *Table) tryConcurrentPrimaryPut(
 		concurrentPrimaryReplaceStagedHook(route.Bucket)
 	}
 
-	request := &context.publish
-	request.key = key
-	request.canonical = canonical
-	request.route = route
-	request.scalarPatch = scalarPatch
-	request.rawDelta = rawDelta
-	request.countDelta = countDelta
-	request.kind = primaryUnifiedOverlayPut
-	request.stableSlot = stableSlot
-	request.fixedExtent = fixedExtent
-	request.fillsEmpty = created && leafWasEmpty
-	request.previousWide = previousWide
-	request.previousWideKnown = true
-	handled, publishErr := c.primaryOverlayPublish.submit(c, request)
-	request.key = nil
-	request.canonical = nil
-	request.route = storeio.ResidentPrimaryRoute{}
-	request.scalarPatch = storeio.CommonPrimaryUnifiedScalarPatch{}
-	request.rawDelta = 0
-	request.countDelta = 0
-	request.kind = 0
-	request.stableSlot = 0
-	request.fixedExtent = false
-	request.fillsEmpty = false
-	request.previousWide = false
-	request.previousWideKnown = false
+	handled, publishErr := c.submitConcurrentPrimaryOverlayRequest(
+		&context.publish, key, canonical, route, scalarPatch,
+		rawDelta, countDelta, primaryUnifiedOverlayPut, stableSlot,
+		fixedExtent, created && leafWasEmpty, previousWide,
+	)
 	if handled && scalarPatchAccepted {
 		c.concurrentPrimaryScalarPatches.Add(1)
 	}
@@ -398,21 +408,10 @@ func (c *Table) tryConcurrentPrimaryDelete(
 
 	c.writer.RLock()
 	defer c.writer.RUnlock()
-	if c.closed {
-		return false, false, ErrClosed
+	allowed, err := c.concurrentPrimaryOverlayAllowed()
+	if !allowed || err != nil {
+		return false, false, err
 	}
-	if failure := c.PersistenceError(); failure != nil {
-		return false, false, failure
-	}
-	if c.options.OpaqueValues || !c.buffered() || c.options.RecoveryJournal ||
-		c.options.Table.Schema != nil ||
-		len(c.options.indexes) != 0 || c.primaryEpoch != nil ||
-		c.onlineIndexBuild.Load() || c.journalReplaying ||
-		c.overlay() == nil {
-		return false, false, nil
-	}
-	// See tryConcurrentPrimaryPut: immutable tombstones may overlap both direct
-	// point-read epochs and long-lived Snapshot leases.
 	if len(key) == 0 || len(key) > c.options.MaxKeyBytes ||
 		len(key) > storeio.CommonPrimaryLeafMaxKeyBytes {
 		return false, false, ErrKeyTooLarge
@@ -420,44 +419,9 @@ func (c *Table) tryConcurrentPrimaryDelete(
 	if len(key) > c.overlay().capacityBytes() {
 		return false, false, nil
 	}
-
-	state := c.state.Load()
-	if state == nil || state.root.PrimaryRoot == (storeio.PageRef{}) {
-		return false, false, ErrClosed
-	}
-	router := c.primaryRouter.Load()
-	if router == nil {
-		return false, false, storeio.ErrSegmentedTabletRouterCorrupt
-	}
-	route, ok := router.Route(key)
-	if !ok || route.Ref == (storeio.PageRef{}) {
-		return false, false, storeio.ErrSegmentedTabletRouterCorrupt
-	}
-
-	// Acquire the immutable compact leaf and locate the base key BEFORE taking
-	// the per-bucket stripe lock (safe because c.writer.RLock() is held).
-	logicalView, logicalOK := c.writerLogicalView()
-	state = logicalView.state
-	if !logicalOK || state == nil {
-		return false, false, ErrClosed
-	}
-	leafLease, err := router.AcquireLeaf(c.cache, route)
-	if err != nil {
+	route, leafLease, leaf, leafOK, err := c.acquireConcurrentCompactLeaf(key)
+	if !leafOK || err != nil {
 		return false, false, err
-	}
-	page := leafLease.Page()
-	if storeio.PrimaryLeafClass(page) != storeio.CommonPrimaryLeafCompact {
-		leafLease.Release()
-		return false, false, nil
-	}
-	// The cache lease already authenticated the complete page; repeat only the
-	// compact grammar and logical-identity checks needed by this mutation.
-	leaf, ok := storeio.AdmittedCachedCompactPrimaryStripe(
-		leafLease.Header(), leafLease.Payload(), c.storeID, route.Bucket,
-	)
-	if !ok {
-		leafLease.Release()
-		return false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
 	largeUnindexed := leaf.Len() > storeio.CommonPrimaryLeafWideSlots
 	baseRank, baseFound := leaf.FindKey(key)
@@ -469,19 +433,10 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		leafLease.Release()
 		return false, false, storeio.ErrCommonPrimaryLeafCorrupt
 	}
-
-	stripe := &c.primaryConcurrentStripes[primaryConcurrentStripeIndex(route.Bucket)]
-	if !stripe.mu.TryLock() {
-		if concurrentPrimaryStripeContendedHook != nil {
-			concurrentPrimaryStripeContendedHook(route.Bucket)
-		}
-		started := time.Now()
-		stripe.mu.Lock()
-		c.concurrentPrimaryStripeWaitNS.observe(uint64(time.Since(started)))
-	}
+	stripe := c.lockConcurrentPrimaryStripe(route.Bucket)
 	defer stripe.mu.Unlock()
 
-	logicalView, logicalOK = c.writerLogicalView()
+	logicalView, logicalOK := c.writerLogicalView()
 	if !logicalOK || logicalView.state == nil {
 		leafLease.Release()
 		return false, false, ErrClosed
@@ -554,31 +509,10 @@ func (c *Table) tryConcurrentPrimaryDelete(
 		concurrentPrimaryReplaceStagedHook(route.Bucket)
 	}
 
-	request := &context.publish
-	request.key = key
-	request.canonical = nil
-	request.route = route
-	request.scalarPatch = storeio.CommonPrimaryUnifiedScalarPatch{}
-	request.rawDelta = rawDelta
-	request.countDelta = -1
-	request.kind = primaryUnifiedOverlayDelete
-	request.stableSlot = stableSlot
-	request.fixedExtent = false
-	request.fillsEmpty = false
-	request.previousWide = previousWide
-	request.previousWideKnown = true
-	handled, publishErr := c.primaryOverlayPublish.submit(c, request)
-	request.key = nil
-	request.canonical = nil
-	request.route = storeio.ResidentPrimaryRoute{}
-	request.scalarPatch = storeio.CommonPrimaryUnifiedScalarPatch{}
-	request.rawDelta = 0
-	request.countDelta = 0
-	request.kind = 0
-	request.stableSlot = 0
-	request.fixedExtent = false
-	request.fillsEmpty = false
-	request.previousWide = false
-	request.previousWideKnown = false
+	handled, publishErr := c.submitConcurrentPrimaryOverlayRequest(
+		&context.publish, key, nil, route, storeio.CommonPrimaryUnifiedScalarPatch{},
+		rawDelta, -1, primaryUnifiedOverlayDelete, stableSlot,
+		false, false, previousWide,
+	)
 	return handled, handled, publishErr
 }

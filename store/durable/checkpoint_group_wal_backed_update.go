@@ -12,23 +12,8 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 	limits TxnLimits,
 	fn func(*DatabaseBatch) error,
 ) error {
-	if update.consecutive {
-		if g.applied == math.MaxUint64 || update.firstApplied != g.applied+1 ||
-			update.lastApplied < update.firstApplied ||
-			update.lastApplied == math.MaxUint64 ||
-			update.lastApplied-update.firstApplied >= MaxCheckpointGroupUpdateEntries {
-			return fmt.Errorf(
-				"%w: have %d, consecutive range [%d,%d]",
-				ErrCheckpointGroupSequence, g.applied,
-				update.firstApplied, update.lastApplied,
-			)
-		}
-	} else if update.lastApplied < g.applied ||
-		update.lastApplied > g.applied+1 || update.lastApplied == math.MaxUint64 {
-		return fmt.Errorf(
-			"%w: have %d, transition %d",
-			ErrCheckpointGroupSequence, g.applied, update.lastApplied,
-		)
+	if err := g.validateCheckpointGroupUpdateSequence(update); err != nil {
+		return err
 	}
 	batch, err := g.batch.prepare(members)
 	if err != nil {
@@ -38,16 +23,8 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		return fmt.Errorf("%w: transition has no durable mutation", ErrCheckpointGroupSequence)
 	}
 	defer g.batch.release()
-	for i, member := range members {
-		if i < len(g.members) && g.members[i].name == member.Name && g.members[i].collection == member.Table {
-			continue
-		}
-		if owned := g.memberByName(member.Name); owned == nil || owned != member.Table {
-			return fmt.Errorf(
-				"%w: member %q is outside the fixed group",
-				ErrCheckpointGroupOwned, member.Name,
-			)
-		}
+	if err := g.validateCheckpointGroupMembers(members, true); err != nil {
+		return err
 	}
 	if g.txn >= math.MaxUint64-1 || g.rootVectorSequence > math.MaxUint64-2 {
 		return ErrCheckpointGroupSequence
@@ -76,23 +53,8 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		return err
 	}
 
-	dirty := g.batch.dirty[:0]
-	totalDocs := 0
-	var totalBytes int64
-	for i, member := range members {
-		wb := batch.batches[i]
-		if wb.Len() == 0 {
-			continue
-		}
-		dirty = append(dirty, member)
-		totalDocs += wb.Len()
-		totalBytes += int64(len(wb.keys) + len(wb.values))
-	}
-	g.batch.dirty = dirty
-	if len(dirty) == 0 {
-		return fmt.Errorf("%w: transition has no durable mutation", ErrCheckpointGroupSequence)
-	}
-	if err := checkTxnLimits(limits, len(dirty), totalDocs, totalBytes); err != nil {
+	dirty, totalBytes, err := g.collectCheckpointGroupDirty(members, batch, limits)
+	if err != nil {
 		return err
 	}
 
@@ -125,18 +87,7 @@ func (g *CheckpointGroup) updateWALBackedLocked(
 		}
 		if !errors.Is(err, ErrCheckpointGroupPressure) {
 			if err == nil {
-				if update.consecutive {
-					span := update.lastApplied - update.firstApplied + 1
-					if span > 1 && uint8(span) > g.maxApplySpan {
-						g.maxApplySpan = uint8(span)
-						g.maxSpanTxn = g.txn + 1
-						g.maxSpanFirst = update.firstApplied
-						g.maxSpanLast = update.lastApplied
-					}
-				}
-				g.txn++
-				g.applied = update.lastApplied
-				g.updates.Add(1)
+				g.recordCheckpointGroupApplied(update)
 				g.walBackedLogicalBytes += uint64(totalBytes)
 				for _, member := range dirty {
 					member.Table.noteWALBackedUpdateSuperseded()
@@ -176,24 +127,8 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 		return fmt.Errorf("%w: %w", ErrTxnLogPoisoned, log.poison)
 	}
 
-	if cap(g.batch.order) < len(dirty) {
-		g.batch.order = make([]NamedTable, len(dirty))
-	} else {
-		g.batch.order = g.batch.order[:len(dirty)]
-	}
-	order := g.batch.order
-	copy(order, dirty)
-	sortNamedTableSnapshotOrder(order)
-	for i := range order {
-		order[i].Table.writer.Lock()
-	}
-	defer func() {
-		for i := len(order) - 1; i >= 0; i-- {
-			order[i].Table.writer.Unlock()
-		}
-		clear(order)
-		g.batch.order = g.batch.order[:0]
-	}()
+	order := g.lockCheckpointGroupOrder(dirty)
+	defer g.unlockCheckpointGroupOrder(order)
 
 	for i := range order {
 		c := order[i].Table
@@ -201,55 +136,17 @@ func (g *CheckpointGroup) commitTransitionWALBackedLocked(
 			return ErrCheckpointGroupOwned
 		}
 	}
-	if err := canonicalizePrimaryTransactionBatches(dirty, batches, limits); err != nil {
-		return err
-	}
-	if cap(g.batch.staged) < len(order) {
-		g.batch.staged = make([]stagedPrimaryBatch, len(order))
-	} else {
-		g.batch.staged = g.batch.staged[:len(order)]
-		clear(g.batch.staged)
-	}
-	staged := g.batch.staged
-	stagedLive := 0
+	staged, stagedLive, err := g.stageCheckpointGroupOrder(order, dirty, batches, limits)
 	defer func() {
-		if err != nil {
-			for i := stagedLive - 1; i >= 0; i-- {
-				order[i].Table.unwindStagedPrimaryBatch(&staged[i])
-			}
-		}
-		clear(staged)
-		g.batch.staged = g.batch.staged[:0]
+		g.releaseCheckpointGroupStaged(order, staged, stagedLive, err != nil)
 	}()
-	for i := range order {
-		c := order[i].Table
-		st, stageErr := c.stagePrimaryBatchConditionalLocked(batches.get(order[i].Name))
-		if stageErr != nil {
-			return stageErr
-		}
-		if !st.live {
-			return fmt.Errorf("%w: staged empty member %q", ErrTxnTable, order[i].Name)
-		}
-		staged[i] = st
-		stagedLive = i + 1
+	if err != nil {
+		return err
 	}
 
 	// Publish all dirty members atomically in RAM. Durability is guaranteed by
 	// the external Raft WAL up to the next exact-root-vector checkpoint.
-	for i := range order {
-		order[i].Table.snapshotGate.Lock()
-	}
-	for i := range order {
-		c := order[i].Table
-		c.batchPrimaryAdmitted = c.batchPrimaryAdmitted[:0]
-		c.publishPrimaryBatchGateHeld(staged[i])
-		staged[i].live = false
-	}
-	g.visibleTxn.Store(txnID)
-	g.visibleApplied.Store(applied)
-	for i := len(order) - 1; i >= 0; i-- {
-		order[i].Table.snapshotGate.Unlock()
-	}
+	g.publishCheckpointGroupStagedGateHeld(order, staged, txnID, applied)
 	stagedLive = 0
 	// The transition is published. Remove the leaves it emptied and merge the
 	// ones it left underfilled now, while their routes are hot, instead of at

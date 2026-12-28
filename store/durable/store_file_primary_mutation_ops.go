@@ -19,8 +19,36 @@ func (c *Table) putPrimary(
 	return c.putPrimaryTyped(key, src, nil, true)
 }
 
-// putPrimaryTyped stores one row. Without mayFold it returns
-// errPrimaryPutPressure where a table that splits its leaves in RAM would fold.
+func (c *Table) finishPrimaryMutationWait(generation, journalTarget uint64, err error) error {
+	syncWait := generation != 0 && c.synchronous()
+	groupWait := journalTarget != 0
+	if syncWait || groupWait {
+		c.durabilityWait.Add(1)
+	}
+	c.writer.Unlock()
+	if syncWait {
+		err = errors.Join(err, c.waitPublished(generation))
+	} else if groupWait {
+		err = errors.Join(err, c.journalGroupAwait(journalTarget))
+	}
+	if syncWait || groupWait {
+		c.durabilityWait.Done()
+	}
+	return err
+}
+
+func (c *Table) primaryMutationRouteAt(keyBytes []byte) (*fileStoreState, storeio.ResidentPrimaryRoute, error) {
+	state := c.state.Load()
+	if state == nil {
+		return nil, storeio.ResidentPrimaryRoute{}, ErrClosed
+	}
+	resident, err := c.currentPrimaryResidentRoute(state, keyBytes)
+	if err != nil {
+		return nil, storeio.ResidentPrimaryRoute{}, err
+	}
+	return state, resident, nil
+}
+
 func (c *Table) putPrimaryTyped(
 	key []byte,
 	src []byte,
@@ -28,27 +56,10 @@ func (c *Table) putPrimaryTyped(
 	mayFold bool,
 ) (created bool, err error) {
 	c.writer.Lock()
-	var generation uint64
-	var journalTarget uint64
+	var generation, journalTarget uint64
 	var canonicalCapacityEnsured bool
 	defer func() {
-		syncWait := generation != 0 && c.synchronous()
-		// The buffered-journal lane deposited its redo record under the writer and
-		// now shares one journal sync across concurrent callers: release the writer
-		// first, then block on the group fence (phase 1 group commit).
-		groupWait := journalTarget != 0
-		if syncWait || groupWait {
-			c.durabilityWait.Add(1)
-		}
-		c.writer.Unlock()
-		if syncWait {
-			err = errors.Join(err, c.waitPublished(generation))
-		} else if groupWait {
-			err = errors.Join(err, c.journalGroupAwait(journalTarget))
-		}
-		if syncWait || groupWait {
-			c.durabilityWait.Done()
-		}
+		err = c.finishPrimaryMutationWait(generation, journalTarget, err)
 	}()
 	if len(typedCols) > 0 {
 		sc := c.exactTermScratch()
@@ -177,13 +188,7 @@ retryAfterUnifiedFold:
 		journalCheckpointed = true
 	}
 	if journalCheckpointed {
-		state = c.state.Load()
-		if state == nil {
-			return false, ErrClosed
-		}
-		resident, err = c.currentPrimaryResidentRoute(
-			state, keyBytes,
-		)
+		state, resident, err = c.primaryMutationRouteAt(keyBytes)
 		if err != nil {
 			return false, err
 		}
@@ -354,11 +359,7 @@ transactionalPrimaryPut:
 			return false, err
 		}
 		c.automaticCheckpoints.Add(1)
-		state = c.state.Load()
-		if state == nil {
-			return false, ErrClosed
-		}
-		resident, err = c.currentPrimaryResidentRoute(state, keyBytes)
+		state, resident, err = c.primaryMutationRouteAt(keyBytes)
 		if err != nil {
 			return false, err
 		}
@@ -367,13 +368,7 @@ transactionalPrimaryPut:
 		if err := c.materializePrimaryParentsLocked(primaryMaterializationBarrier); err != nil {
 			return false, err
 		}
-		state = c.state.Load()
-		if state == nil {
-			return false, ErrClosed
-		}
-		resident, err = c.currentPrimaryResidentRoute(
-			state, keyBytes,
-		)
+		state, resident, err = c.primaryMutationRouteAt(keyBytes)
 		if err != nil {
 			return false, err
 		}
@@ -441,23 +436,9 @@ func (c *Table) deletePrimary(
 	key []byte,
 ) (deleted bool, err error) {
 	c.writer.Lock()
-	var generation uint64
-	var journalTarget uint64
+	var generation, journalTarget uint64
 	defer func() {
-		syncWait := generation != 0 && c.synchronous()
-		groupWait := journalTarget != 0
-		if syncWait || groupWait {
-			c.durabilityWait.Add(1)
-		}
-		c.writer.Unlock()
-		if syncWait {
-			err = errors.Join(err, c.waitPublished(generation))
-		} else if groupWait {
-			err = errors.Join(err, c.journalGroupAwait(journalTarget))
-		}
-		if syncWait || groupWait {
-			c.durabilityWait.Done()
-		}
+		err = c.finishPrimaryMutationWait(generation, journalTarget, err)
 	}()
 	if ownerErr := c.rejectCheckpointGroupOwner(); ownerErr != nil {
 		return false, ownerErr
@@ -517,11 +498,7 @@ retryAfterUnifiedDeleteFold:
 			return false, roomErr
 		}
 		if checkpointed {
-			state = c.state.Load()
-			if state == nil {
-				return false, ErrClosed
-			}
-			resident, err = c.currentPrimaryResidentRoute(state, keyBytes)
+			state, resident, err = c.primaryMutationRouteAt(keyBytes)
 			if err != nil {
 				return false, err
 			}
@@ -575,13 +552,7 @@ retryAfterUnifiedDeleteFold:
 		); err != nil {
 			return false, err
 		}
-		state = c.state.Load()
-		if state == nil {
-			return false, ErrClosed
-		}
-		resident, err = c.currentPrimaryResidentRoute(
-			state, keyBytes,
-		)
+		state, resident, err = c.primaryMutationRouteAt(keyBytes)
 		if err != nil {
 			return false, err
 		}
@@ -662,13 +633,7 @@ retryAfterUnifiedDeleteFold:
 				"materialize before transactional delete: %w", err,
 			)
 		}
-		state = c.state.Load()
-		if state == nil {
-			return false, ErrClosed
-		}
-		resident, err = c.currentPrimaryResidentRoute(
-			state, keyBytes,
-		)
+		state, resident, err = c.primaryMutationRouteAt(keyBytes)
 		if err != nil {
 			return false, err
 		}

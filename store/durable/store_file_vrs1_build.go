@@ -75,41 +75,31 @@ func (sc *vrs1BuildScratch) reset() bool {
 	return true
 }
 
+func growSliceLen[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	return s[:n]
+}
+
+func growSliceClear[T any](s []T, n int) []T {
+	if cap(s) < n {
+		return make([]T, n)
+	}
+	s = s[:n]
+	clear(s)
+	return s
+}
+
 func (sc *vrs1BuildScratch) prepare(ncols int) {
 	sc.ncols = ncols
 	sc.nullStride = 0
-	if cap(sc.hasNull) < ncols {
-		sc.hasNull = make([]bool, ncols)
-	} else {
-		sc.hasNull = sc.hasNull[:ncols]
-		clear(sc.hasNull)
-	}
-	if cap(sc.ints) < ncols {
-		sc.ints = make([][]int64, ncols)
-	} else {
-		sc.ints = sc.ints[:ncols]
-	}
-	if cap(sc.floats) < ncols {
-		sc.floats = make([][]float64, ncols)
-	} else {
-		sc.floats = sc.floats[:ncols]
-	}
-	if cap(sc.bools) < ncols {
-		sc.bools = make([][]bool, ncols)
-	} else {
-		sc.bools = sc.bools[:ncols]
-	}
-	if cap(sc.texts) < ncols {
-		sc.texts = make([][][]byte, ncols)
-	} else {
-		sc.texts = sc.texts[:ncols]
-	}
-	if cap(sc.inputs) < ncols {
-		sc.inputs = make([]storeio.VRT1ColumnInput, ncols)
-	} else {
-		sc.inputs = sc.inputs[:ncols]
-		clear(sc.inputs)
-	}
+	sc.hasNull = growSliceClear(sc.hasNull, ncols)
+	sc.ints = growSliceLen(sc.ints, ncols)
+	sc.floats = growSliceLen(sc.floats, ncols)
+	sc.bools = growSliceLen(sc.bools, ncols)
+	sc.texts = growSliceLen(sc.texts, ncols)
+	sc.inputs = growSliceClear(sc.inputs, ncols)
 }
 
 func (sc *vrs1BuildScratch) ensureNullStride(need int) {

@@ -594,24 +594,6 @@ func (c *Table) RefreshAutoSidecar() (*SidecarBundle, error) {
 	return c.refreshAutoSidecarWithSnapshotReturn(&snap, nil)
 }
 
-// BuildAndPersistAutoSidecar builds a VSB1 bundle using explicit opts,
-// atomically persists it alongside c's primary file, mmap-reopens it, and
-// wait-free RCU-publishes it on c.
-func (c *Table) BuildAndPersistAutoSidecar(opts SidecarBundleOptions) (*SidecarBundle, error) {
-	if c == nil {
-		return nil, ErrClosed
-	}
-	var snap Snapshot
-	if err := c.SnapshotInto(&snap); err != nil {
-		return nil, err
-	}
-	defer snap.Close()
-	if !snap.HasDocumentLeaves() {
-		return nil, errors.New("vibedb: snapshot has no document leaves")
-	}
-	return c.refreshAutoSidecarWithSnapshotReturn(&snap, &opts)
-}
-
 func (c *Table) refreshAutoSidecarWithSnapshot(snap *Snapshot, explicit *SidecarBundleOptions) error {
 	_, err := c.refreshAutoSidecarWithSnapshotReturn(snap, explicit)
 	return err

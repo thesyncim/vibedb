@@ -237,78 +237,63 @@ func (s *Snapshot) FilterEqCount(f *EqFilter) (FilterEqResult, error) {
 	}
 }
 
-// FilterIntegerOrderCount scans a snapshot using the strict compact integer
-// ordering lane.
-// It never renders or falls back per row: unsupported compact leaves decline
-// atomically, allowing the query executor to run the original predicate.
-func (s *Snapshot) FilterIntegerOrderCount(
-	f *IntegerOrderFilter,
-) (FilterIntegerOrderResult, error) {
+func (s *Snapshot) runUnifiedIntegerCount(
+	path string,
+	run func(*storeio.PrimaryGraphCursor, *storeio.UnifiedFilterProgress, bool) (bool, error),
+) (matched, scanned int, supported bool, err error) {
 	if s == nil || s.collection == nil || s.state == nil {
-		return FilterIntegerOrderResult{}, ErrClosed
+		return 0, 0, false, ErrClosed
 	}
 	if s.live != nil {
-		return FilterIntegerOrderResult{}, ErrLiveSnapshot
-	}
-	if f == nil || f.inner == nil {
-		return FilterIntegerOrderResult{}, fmt.Errorf("vibedb: nil unified integer filter")
+		return 0, 0, false, ErrLiveSnapshot
 	}
 	var cursor storeio.PrimaryGraphCursor
 	if _, err := s.initUnifiedCursor(&cursor); err != nil {
-		return FilterIntegerOrderResult{}, err
+		return 0, 0, false, err
 	}
 	defer cursor.Close()
 	var progress storeio.UnifiedFilterProgress
-	allowPrefix := !s.hasDataSkippingPath(f.path)
-	supported, err := cursor.FilterCountIntegerOrdered(
-		f.inner, &progress, allowPrefix,
-	)
-	if err != nil {
-		return FilterIntegerOrderResult{}, err
+	supported, err = run(&cursor, &progress, !s.hasDataSkippingPath(path))
+	if err != nil || !supported {
+		return 0, 0, false, err
 	}
-	if !supported {
-		return FilterIntegerOrderResult{}, nil
+	return progress.Matched, progress.Scanned, true, nil
+}
+
+// FilterIntegerOrderCount scans a snapshot using the strict compact integer
+// ordering lane.
+func (s *Snapshot) FilterIntegerOrderCount(f *IntegerOrderFilter) (FilterIntegerOrderResult, error) {
+	if f == nil || f.inner == nil {
+		if s == nil || s.collection == nil || s.state == nil {
+			return FilterIntegerOrderResult{}, ErrClosed
+		}
+		if s.live != nil {
+			return FilterIntegerOrderResult{}, ErrLiveSnapshot
+		}
+		return FilterIntegerOrderResult{}, fmt.Errorf("vibedb: nil unified integer filter")
 	}
-	return FilterIntegerOrderResult{
-		Matched: progress.Matched, Scanned: progress.Scanned, Supported: true,
-	}, nil
+	m, sc, ok, err := s.runUnifiedIntegerCount(f.path, func(c *storeio.PrimaryGraphCursor, p *storeio.UnifiedFilterProgress, allow bool) (bool, error) {
+		return c.FilterCountIntegerOrdered(f.inner, p, allow)
+	})
+	return FilterIntegerOrderResult{Matched: m, Scanned: sc, Supported: ok}, err
 }
 
 // FilterIntegerIntervalCount scans a snapshot using the strict compact
-// integer interval lane. It never renders or falls back per row: unsupported
-// compact leaves decline atomically, allowing the query executor to run the
-// original predicate.
-func (s *Snapshot) FilterIntegerIntervalCount(
-	f *IntegerIntervalFilter,
-) (FilterIntegerIntervalResult, error) {
-	if s == nil || s.collection == nil || s.state == nil {
-		return FilterIntegerIntervalResult{}, ErrClosed
-	}
-	if s.live != nil {
-		return FilterIntegerIntervalResult{}, ErrLiveSnapshot
-	}
+// integer interval lane.
+func (s *Snapshot) FilterIntegerIntervalCount(f *IntegerIntervalFilter) (FilterIntegerIntervalResult, error) {
 	if f == nil || f.inner == nil {
+		if s == nil || s.collection == nil || s.state == nil {
+			return FilterIntegerIntervalResult{}, ErrClosed
+		}
+		if s.live != nil {
+			return FilterIntegerIntervalResult{}, ErrLiveSnapshot
+		}
 		return FilterIntegerIntervalResult{}, fmt.Errorf("vibedb: nil unified integer interval filter")
 	}
-	var cursor storeio.PrimaryGraphCursor
-	if _, err := s.initUnifiedCursor(&cursor); err != nil {
-		return FilterIntegerIntervalResult{}, err
-	}
-	defer cursor.Close()
-	var progress storeio.UnifiedFilterProgress
-	allowPrefix := !s.hasDataSkippingPath(f.path)
-	supported, err := cursor.FilterCountIntegerInterval(
-		f.inner, &progress, allowPrefix,
-	)
-	if err != nil {
-		return FilterIntegerIntervalResult{}, err
-	}
-	if !supported {
-		return FilterIntegerIntervalResult{}, nil
-	}
-	return FilterIntegerIntervalResult{
-		Matched: progress.Matched, Scanned: progress.Scanned, Supported: true,
-	}, nil
+	m, sc, ok, err := s.runUnifiedIntegerCount(f.path, func(c *storeio.PrimaryGraphCursor, p *storeio.UnifiedFilterProgress, allow bool) (bool, error) {
+		return c.FilterCountIntegerInterval(f.inner, p, allow)
+	})
+	return FilterIntegerIntervalResult{Matched: m, Scanned: sc, Supported: ok}, err
 }
 
 // FilterIntegerExtrema scans a snapshot using the strict compact integer

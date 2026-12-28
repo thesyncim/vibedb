@@ -322,12 +322,32 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 		useBitset = false
 	}
 
+	saveWorkLimit := func() ([]store.Mask, bool, error) {
+		workspace.rangeProbe = probe
+		workspace.rangeAcc = acc
+		workspace.rangeMerge = merge
+		workspace.rangeLast = last
+		workspace.lastProbe = IndexProbeStats{}
+		releaseBS()
+		return dst, false, nil
+	}
+	mergeProbeIntoAcc := func() bool {
+		remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
+		if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+			return false
+		}
+		mergeWork += len(acc) + len(probe)
+		if len(acc) == 0 {
+			acc, probe = probe, acc[:0]
+		} else {
+			merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
+			acc, merge = merge, acc[:0]
+		}
+		return true
+	}
+
 	noOverlay := epoch.termRecordCount.Load() == 0 && epoch.tileRecordCount.Load() == 0
 	if noOverlay {
-		// Post-fold fast path: visit masks directly across [startIdx, endIdx)
-		// without reconstructing interior keys or copying the 460-byte
-		// IndexTermLeafAggregateIterator per term. Concurrent overlay
-		// publications strictly carry gen > atGen and remain invisible here.
 		fallbackAt := -1
 		for at := start; at < len(resident.leaves); at++ {
 			leaf := &resident.leaves[at]
@@ -348,20 +368,10 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				newTerms--
 			}
 			if newTerms > primaryExactRangeMaxTerms-terms {
-				workspace.rangeProbe = probe
-				workspace.rangeAcc = acc
-				workspace.rangeMerge = merge
-				workspace.rangeLast = last
-				workspace.lastProbe = IndexProbeStats{}
-				releaseBS()
-				return dst, false, nil
+				return saveWorkLimit()
 			}
 			terms += newTerms
-			var (
-				corrupt    bool
-				workLimit  bool
-				bitsetFull bool
-			)
+			var corrupt, workLimit, bitsetFull bool
 			leaf.view.VisitRangeMasks(startIdx, endIdx, func(tileID uint32, chunk uint8, bits uint64) bool {
 				if chunk != 0 || bits == 0 || bits&^epoch.live.word(tileID) != 0 {
 					corrupt = true
@@ -383,13 +393,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				return dst, false, storeio.ErrPrimaryExactIndexCorrupt
 			}
 			if workLimit {
-				workspace.rangeProbe = probe
-				workspace.rangeAcc = acc
-				workspace.rangeMerge = merge
-				workspace.rangeLast = last
-				workspace.lastProbe = IndexProbeStats{}
-				releaseBS()
-				return dst, false, nil
+				return saveWorkLimit()
 			}
 			if bitsetFull {
 				terms = prevTerms
@@ -397,8 +401,6 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				fallbackAt = at
 				break
 			}
-			// Only reconstruct the leaf's trailing key when another leaf in
-			// range could repeat it (spanned giant term split across leaves).
 			if at+1 < len(resident.leaves) &&
 				(len(upper) == 0 || bytes.Compare(resident.leaves[at+1].firstKey, upper) < 0) {
 				last, _ = leaf.view.AppendKeyAt(endIdx-1, last[:0])
@@ -426,13 +428,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 					lastInLeaf = key
 					if !firstInLeaf || !bytes.Equal(last, key) {
 						if terms == primaryExactRangeMaxTerms {
-							workspace.rangeProbe = probe
-							workspace.rangeAcc = acc
-							workspace.rangeMerge = merge
-							workspace.rangeLast = last
-							workspace.lastProbe = IndexProbeStats{}
-							releaseBS()
-							return dst, false, nil
+							return saveWorkLimit()
 						}
 						terms++
 					}
@@ -454,22 +450,8 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 					if len(probe) == 0 {
 						continue
 					}
-					remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-					if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
-						workspace.rangeProbe = probe
-						workspace.rangeAcc = acc
-						workspace.rangeMerge = merge
-						workspace.rangeLast = last
-						workspace.lastProbe = IndexProbeStats{}
-						releaseBS()
-						return dst, false, nil
-					}
-					mergeWork += len(acc) + len(probe)
-					if len(acc) == 0 {
-						acc, probe = probe, acc[:0]
-					} else {
-						merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-						acc, merge = merge, acc[:0]
+					if !mergeProbeIntoAcc() {
+						return saveWorkLimit()
 					}
 				}
 				if leafHit {
@@ -504,16 +486,8 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 					mergeWork++
 					if !bs.add(m.Chunk, m.Bits) {
 						flushBitset()
-						remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-						if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+						if !mergeProbeIntoAcc() {
 							return false, nil
-						}
-						mergeWork += len(acc) + len(probe)
-						if len(acc) == 0 {
-							acc, probe = probe, acc[:0]
-						} else {
-							merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-							acc, merge = merge, acc[:0]
 						}
 						break
 					}
@@ -521,17 +495,8 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 				terms++
 				return true, nil
 			}
-			remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-			if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
+			if !mergeProbeIntoAcc() {
 				return false, nil
-			}
-			stepWork := len(acc) + len(probe)
-			mergeWork += stepWork
-			if len(acc) == 0 {
-				acc, probe = probe, acc[:0]
-			} else {
-				merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-				acc, merge = merge, acc[:0]
 			}
 			terms++
 			return true, nil
@@ -554,19 +519,11 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 					return dst, false, err
 				}
 				if !bounded {
-					workspace.rangeProbe = probe
-					workspace.rangeAcc = acc
-					workspace.rangeMerge = merge
-					workspace.rangeLast = last
-					workspace.lastProbe = IndexProbeStats{}
-					return dst, false, nil
+					return saveWorkLimit()
 				}
 			}
 		}
 
-		// A term created after the fold base is absent from the resident leaf
-		// walk, and the window keeps its terms in order. Base-backed entries were already resolved
-		// above and are skipped to avoid duplicate physical work.
 		if epoch.termRecordCount.Load() != 0 {
 			for id := epoch.firstTerm(indexID, lower); id != primaryExactNilIdx; id = epoch.nextTerm(id) {
 				entry := epoch.termEntries.at(id)
@@ -584,12 +541,7 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 					return dst, false, err
 				}
 				if !bounded {
-					workspace.rangeProbe = probe
-					workspace.rangeAcc = acc
-					workspace.rangeMerge = merge
-					workspace.rangeLast = last
-					workspace.lastProbe = IndexProbeStats{}
-					return dst, false, nil
+					return saveWorkLimit()
 				}
 			}
 		}
@@ -620,64 +572,25 @@ func (s *Snapshot) appendPrimaryExactPrefixRangeMasks(
 			}
 			if len(probe) != 0 {
 				if terms == primaryExactRangeMaxTerms {
-					workspace.rangeProbe = probe
-					workspace.rangeAcc = acc
-					workspace.rangeMerge = merge
-					workspace.rangeLast = last
-					workspace.lastProbe = IndexProbeStats{}
-					return dst, false, nil
+					return saveWorkLimit()
 				}
 				postingPages += workspace.lastProbe.PostingPages
 				if useBitset {
 					for _, m := range probe {
 						if mergeWork >= primaryExactRangeMaxMaskMergeWork {
-							workspace.rangeProbe = probe
-							workspace.rangeAcc = acc
-							workspace.rangeMerge = merge
-							workspace.rangeLast = last
-							workspace.lastProbe = IndexProbeStats{}
-							return dst, false, nil
+							return saveWorkLimit()
 						}
 						mergeWork++
 						if !bs.add(m.Chunk, m.Bits) {
 							flushBitset()
-							remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-							if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
-								workspace.rangeProbe = probe
-								workspace.rangeAcc = acc
-								workspace.rangeMerge = merge
-								workspace.rangeLast = last
-								workspace.lastProbe = IndexProbeStats{}
-								return dst, false, nil
-							}
-							mergeWork += len(acc) + len(probe)
-							if len(acc) == 0 {
-								acc, probe = probe, acc[:0]
-							} else {
-								merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-								acc, merge = merge, acc[:0]
+							if !mergeProbeIntoAcc() {
+								return saveWorkLimit()
 							}
 							break
 						}
 					}
-				} else {
-					remainingWork := primaryExactRangeMaxMaskMergeWork - mergeWork
-					if len(acc) > remainingWork || len(probe) > remainingWork-len(acc) {
-						workspace.rangeProbe = probe
-						workspace.rangeAcc = acc
-						workspace.rangeMerge = merge
-						workspace.rangeLast = last
-						workspace.lastProbe = IndexProbeStats{}
-						releaseBS()
-						return dst, false, nil
-					}
-					mergeWork += len(acc) + len(probe)
-					if len(acc) == 0 {
-						acc, probe = probe, acc[:0]
-					} else {
-						merge = unionPrimaryExactRangeMasks(merge[:0], acc, probe)
-						acc, merge = merge, acc[:0]
-					}
+				} else if !mergeProbeIntoAcc() {
+					return saveWorkLimit()
 				}
 				terms++
 			}
