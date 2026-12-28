@@ -73,11 +73,8 @@ func (b *DeltaBuilder) validateEdgeAndPayload(src uint32, e CSREdge, payload []b
 	return cp[:want:want], nil
 }
 
-func setPayloadSlot(m *map[uint32][][]byte, id uint32, idx, total int, cp []byte) {
-	if *m == nil {
-		*m = make(map[uint32][][]byte)
-	}
-	ps := (*m)[id]
+func setPayloadSlot(m *u32SliceMap[[]byte], id uint32, idx, total int, cp []byte) {
+	ps := m.get(id)
 	if cap(ps) < total {
 		newCap := max(total, len(ps)*2)
 		padded := make([][]byte, total, newCap)
@@ -88,31 +85,33 @@ func setPayloadSlot(m *map[uint32][][]byte, id uint32, idx, total int, cp []byte
 		ps = ps[:total]
 	}
 	ps[idx] = cp
-	(*m)[id] = ps
+	m.set(id, ps)
 }
 
 func (b *DeltaBuilder) appendOverlayEdge(src uint32, e CSREdge, cp []byte) {
-	outIdx := len(b.addedOut[src])
-	inIdx := len(b.addedIn[e.Target])
-	b.addedOut[src] = append(b.addedOut[src], e)
+	out := b.addedOut.get(src)
+	in := b.addedIn.get(e.Target)
+	outIdx := len(out)
+	inIdx := len(in)
+	b.addedOut.set(src, append(out, e))
 	rev := e
 	rev.Target = src
-	b.addedIn[e.Target] = append(b.addedIn[e.Target], rev)
+	b.addedIn.set(e.Target, append(in, rev))
 	if len(cp) > 0 {
 		setPayloadSlot(&b.addedOutPayloads, src, outIdx, outIdx+1, cp)
 		setPayloadSlot(&b.addedInPayloads, e.Target, inIdx, inIdx+1, cp)
 	} else {
-		if b.addedOutPayloads != nil && b.addedOutPayloads[src] != nil {
-			b.addedOutPayloads[src] = append(b.addedOutPayloads[src], nil)
+		if ps := b.addedOutPayloads.get(src); ps != nil {
+			b.addedOutPayloads.set(src, append(ps, nil))
 		}
-		if b.addedInPayloads != nil && b.addedInPayloads[e.Target] != nil {
-			b.addedInPayloads[e.Target] = append(b.addedInPayloads[e.Target], nil)
+		if ps := b.addedInPayloads.get(e.Target); ps != nil {
+			b.addedInPayloads.set(e.Target, append(ps, nil))
 		}
 	}
 	b.addedEdgeTypeSeen[e.Type] = true
 	b.addedEdgeCnt++
-	b.deltaNodes[src] = struct{}{}
-	b.deltaNodes[e.Target] = struct{}{}
+	b.deltaNodes.add(src)
+	b.deltaNodes.add(e.Target)
 }
 
 // AddEdgeWithPayload records a directed edge (src -> e.Target) along with its
@@ -141,14 +140,14 @@ func (b *DeltaBuilder) UpsertEdgeWithPayload(src uint32, e CSREdge, payload []by
 	if err != nil {
 		return err
 	}
-	out := b.addedOut[src]
+	out := b.addedOut.get(src)
 	for outIdx := range out {
 		if out[outIdx] != e {
 			continue
 		}
 		revWant := e
 		revWant.Target = src
-		in := b.addedIn[e.Target]
+		in := b.addedIn.get(e.Target)
 		inIdx := -1
 		for j := range in {
 			if in[j] == revWant {
@@ -163,8 +162,8 @@ func (b *DeltaBuilder) UpsertEdgeWithPayload(src uint32, e CSREdge, payload []by
 			setPayloadSlot(&b.addedOutPayloads, src, outIdx, len(out), cp)
 			setPayloadSlot(&b.addedInPayloads, e.Target, inIdx, len(in), cp)
 		}
-		b.deltaNodes[src] = struct{}{}
-		b.deltaNodes[e.Target] = struct{}{}
+		b.deltaNodes.add(src)
+		b.deltaNodes.add(e.Target)
 		return nil
 	}
 
@@ -202,7 +201,7 @@ func (b *DeltaBuilder) RemoveAddedEdgeMatching(src uint32, e CSREdge) (bool, err
 	if src >= n || e.Target >= n {
 		return false, fmt.Errorf("%w: edge (%d -> %d) nodes=%d", ErrInvalidNodeID, src, e.Target, n)
 	}
-	out := b.addedOut[src]
+	out := b.addedOut.get(src)
 	outIdx := -1
 	for i := range out {
 		if out[i] == e {
@@ -215,7 +214,7 @@ func (b *DeltaBuilder) RemoveAddedEdgeMatching(src uint32, e CSREdge) (bool, err
 	}
 	revWant := e
 	revWant.Target = src
-	in := b.addedIn[e.Target]
+	in := b.addedIn.get(e.Target)
 	inIdx := -1
 	for i := range in {
 		if in[i] == revWant {
@@ -228,28 +227,28 @@ func (b *DeltaBuilder) RemoveAddedEdgeMatching(src uint32, e CSREdge) (bool, err
 	}
 	// Non-aliasing removal (belt-and-suspenders on top of DeriveBuilder's deep copy).
 	if len(out) == 1 {
-		delete(b.addedOut, src)
-		delete(b.addedOutPayloads, src)
+		b.addedOut.del(src)
+		b.addedOutPayloads.del(src)
 	} else {
-		b.addedOut[src] = slices.Concat(out[:outIdx], out[outIdx+1:])
-		if ps := b.addedOutPayloads[src]; outIdx < len(ps) {
-			b.addedOutPayloads[src] = slices.Concat(ps[:outIdx], ps[outIdx+1:])
+		b.addedOut.set(src, slices.Concat(out[:outIdx], out[outIdx+1:]))
+		if ps := b.addedOutPayloads.get(src); outIdx < len(ps) {
+			b.addedOutPayloads.set(src, slices.Concat(ps[:outIdx], ps[outIdx+1:]))
 		}
 	}
 	if len(in) == 1 {
-		delete(b.addedIn, e.Target)
-		delete(b.addedInPayloads, e.Target)
+		b.addedIn.del(e.Target)
+		b.addedInPayloads.del(e.Target)
 	} else {
-		b.addedIn[e.Target] = slices.Concat(in[:inIdx], in[inIdx+1:])
-		if ps := b.addedInPayloads[e.Target]; inIdx < len(ps) {
-			b.addedInPayloads[e.Target] = slices.Concat(ps[:inIdx], ps[inIdx+1:])
+		b.addedIn.set(e.Target, slices.Concat(in[:inIdx], in[inIdx+1:]))
+		if ps := b.addedInPayloads.get(e.Target); inIdx < len(ps) {
+			b.addedInPayloads.set(e.Target, slices.Concat(ps[:inIdx], ps[inIdx+1:]))
 		}
 	}
 	if b.addedEdgeCnt > 0 {
 		b.addedEdgeCnt--
 	}
-	b.deltaNodes[src] = struct{}{}
-	b.deltaNodes[e.Target] = struct{}{}
+	b.deltaNodes.add(src)
+	b.deltaNodes.add(e.Target)
 	return true, nil
 }
 
@@ -318,8 +317,8 @@ func (b *DeltaBuilder) TombstoneBaseEdge(src uint32, baseOutPos uint64) error {
 	b.outTombstones.Set(baseOutPos)
 	b.inTombstones.Set(matchedIn)
 	b.tombOutCount.inc(src)
-	b.deltaNodes[src] = struct{}{}
-	b.deltaNodes[target] = struct{}{}
+	b.deltaNodes.add(src)
+	b.deltaNodes.add(target)
 	return nil
 }
 
@@ -357,8 +356,8 @@ func (b *DeltaBuilder) AddHyper(h HyperTuple) error {
 	if h.Span != InvalidSpanID && h.Span >= b.totalSpans() {
 		return fmt.Errorf("%w: hyper span %d >= %d", ErrInvalidSpanID, h.Span, b.totalSpans())
 	}
-	b.addedHypers[h.Context] = append(b.addedHypers[h.Context], h)
-	b.deltaNodes[h.Context] = struct{}{}
+	b.addedHypers.set(h.Context, append(b.addedHypers.get(h.Context), h))
+	b.deltaNodes.add(h.Context)
 	return nil
 }
 
@@ -367,8 +366,7 @@ func (d *DeltaOverlay) AddedOutEdges(id uint32) []CSREdge {
 	if d == nil {
 		return nil
 	}
-	s := d.addedOut[id]
-	return s[:len(s):len(s)]
+	return d.addedOutSlice(id)
 }
 
 // AddedInEdges returns the read-only slice of overlay-added incoming edges for id.
@@ -376,8 +374,7 @@ func (d *DeltaOverlay) AddedInEdges(id uint32) []CSREdge {
 	if d == nil {
 		return nil
 	}
-	s := d.addedIn[id]
-	return s[:len(s):len(s)]
+	return d.addedInSlice(id)
 }
 
 // AddedOutEdgePayloads returns the read-only slice of overlay-added outgoing
@@ -387,8 +384,7 @@ func (d *DeltaOverlay) AddedOutEdgePayloads(id uint32) [][]byte {
 	if d == nil {
 		return nil
 	}
-	s := d.addedOutPayloads[id]
-	return s[:len(s):len(s)]
+	return d.addedOutPayloadSlice(id)
 }
 
 // AddedInEdgePayloads returns the read-only slice of overlay-added incoming
@@ -398,8 +394,7 @@ func (d *DeltaOverlay) AddedInEdgePayloads(id uint32) [][]byte {
 	if d == nil {
 		return nil
 	}
-	s := d.addedInPayloads[id]
-	return s[:len(s):len(s)]
+	return d.addedInPayloadSlice(id)
 }
 
 // PayloadWidth returns the fixed opaque payload byte width configured for
@@ -552,7 +547,7 @@ func (d *DeltaOverlay) ForEachOutWithPayload(node uint32, mask EdgeTypeMask, asO
 			}
 		}
 	}
-	forEachOverlayAddedWithPayload(d.addedOut[node], d.addedOutPayloads[node], mask, asOfDay, fn)
+	forEachOverlayAddedWithPayload(d.addedOutSlice(node), d.addedOutPayloadSlice(node), mask, asOfDay, fn)
 }
 
 // ForEachInWithPayload invokes fn for each live incoming edge targeting node
@@ -601,7 +596,7 @@ func (d *DeltaOverlay) ForEachInWithPayload(node uint32, mask EdgeTypeMask, asOf
 			}
 		}
 	}
-	forEachOverlayAddedWithPayload(d.addedIn[node], d.addedInPayloads[node], mask, asOfDay, fn)
+	forEachOverlayAddedWithPayload(d.addedInSlice(node), d.addedInPayloadSlice(node), mask, asOfDay, fn)
 }
 
 func (d *DeltaOverlay) outEdgesIntoUnpinned(id uint32, filter EdgeFilter, dst []CSREdge) []CSREdge {
@@ -638,7 +633,7 @@ func (d *DeltaOverlay) outEdgesIntoUnpinned(id uint32, filter EdgeFilter, dst []
 			}
 		}
 	}
-	if added := d.addedOut[id]; len(added) > 0 {
+	if added := d.addedOutSlice(id); len(added) > 0 {
 		if filterZero {
 			dst = append(dst, added...)
 		} else {
@@ -686,7 +681,7 @@ func (d *DeltaOverlay) inEdgesIntoUnpinned(id uint32, filter EdgeFilter, dst []C
 			}
 		}
 	}
-	if added := d.addedIn[id]; len(added) > 0 {
+	if added := d.addedInSlice(id); len(added) > 0 {
 		if filterZero {
 			dst = append(dst, added...)
 		} else {

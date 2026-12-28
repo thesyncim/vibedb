@@ -56,6 +56,19 @@ func (cp *CompiledProgram) IsNative() bool {
 	return cp != nil && cp.entry != nil
 }
 
+type execCacheSlot struct {
+	key   uint64
+	entry *execEntry
+}
+
+func mixExecFP(k uint64) uint64 {
+	k ^= k >> 33
+	k *= 0xff51afd7ed558ccd
+	k ^= k >> 33
+	k *= 0xc4ceb9fe1a85ec53
+	return k ^ (k >> 33)
+}
+
 // CodeCache manages bounded W^X executable mappings for verified expression DAGs.
 // Safe for concurrent Compile, lookup, eviction, and Close calls.
 type CodeCache struct {
@@ -64,7 +77,8 @@ type CodeCache struct {
 	used     int
 	clock    uint64
 	closed   bool
-	entries  map[uint64]*execEntry
+	entries  []execCacheSlot
+	count    int
 	pageSize int
 }
 
@@ -75,15 +89,93 @@ func NewCodeCache(maxBytes int) *CodeCache {
 	}
 	return &CodeCache{
 		maxBytes: maxBytes,
-		entries:  make(map[uint64]*execEntry),
 		pageSize: nativePageSize(),
+	}
+}
+
+func (c *CodeCache) lookupLocked(key uint64) *execEntry {
+	if c.count == 0 {
+		return nil
+	}
+	mask := uint64(len(c.entries) - 1)
+	i := mixExecFP(key) & mask
+	for {
+		sl := c.entries[i]
+		if sl.entry == nil {
+			return nil
+		}
+		if sl.key == key {
+			return sl.entry
+		}
+		i = (i + 1) & mask
+	}
+}
+
+func (c *CodeCache) growLocked(newCap int) {
+	if newCap < 16 {
+		newCap = 16
+	}
+	old := c.entries
+	c.entries = make([]execCacheSlot, newCap)
+	mask := uint64(newCap - 1)
+	for _, sl := range old {
+		if sl.entry == nil {
+			continue
+		}
+		i := mixExecFP(sl.key) & mask
+		for c.entries[i].entry != nil {
+			i = (i + 1) & mask
+		}
+		c.entries[i] = sl
+	}
+}
+
+func (c *CodeCache) insertLocked(key uint64, e *execEntry) {
+	if len(c.entries) == 0 {
+		c.growLocked(16)
+	} else if (c.count+1)*5 > len(c.entries)*4 {
+		c.growLocked(len(c.entries) << 1)
+	}
+	mask := uint64(len(c.entries) - 1)
+	i := mixExecFP(key) & mask
+	for {
+		sl := c.entries[i]
+		if sl.entry == nil {
+			c.entries[i] = execCacheSlot{key: key, entry: e}
+			c.count++
+			return
+		}
+		if sl.key == key {
+			c.entries[i].entry = e
+			return
+		}
+		i = (i + 1) & mask
+	}
+}
+
+func (c *CodeCache) deleteSlotLocked(hole uint64) {
+	mask := uint64(len(c.entries) - 1)
+	c.count--
+	i := hole
+	for {
+		i = (i + 1) & mask
+		sl := c.entries[i]
+		if sl.entry == nil {
+			c.entries[hole] = execCacheSlot{}
+			return
+		}
+		home := mixExecFP(sl.key) & mask
+		if (i-home)&mask >= (i-hole)&mask {
+			c.entries[hole] = sl
+			hole = i
+		}
 	}
 }
 
 // EntryCount returns the number of cached programs.
 func (c *CodeCache) EntryCount() int {
 	c.mu.Lock()
-	n := len(c.entries)
+	n := c.count
 	c.mu.Unlock()
 	return n
 }
@@ -104,10 +196,13 @@ func (c *CodeCache) Close() error {
 		return nil
 	}
 	c.closed = true
-	for k, e := range c.entries {
-		delete(c.entries, k)
-		e.dropRef()
+	for i := range c.entries {
+		if e := c.entries[i].entry; e != nil {
+			c.entries[i] = execCacheSlot{}
+			e.dropRef()
+		}
 	}
+	c.count = 0
 	c.used = 0
 	return nil
 }
@@ -126,7 +221,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		c.mu.Unlock()
 		return nil, ErrCacheClosed
 	}
-	if e, ok := c.entries[vp.FP]; ok {
+	if e := c.lookupLocked(vp.FP); e != nil {
 		c.clock++
 		e.lastUse.Store(c.clock)
 		cp := e.newHandle()
@@ -174,30 +269,33 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		probeEntry.dropRef()
 		return nil, ErrCacheClosed
 	}
-	if existing, ok := c.entries[vp.FP]; ok {
+	if existing := c.lookupLocked(vp.FP); existing != nil {
 		probeEntry.dropRef()
 		c.clock++
 		existing.lastUse.Store(c.clock)
 		return existing.newHandle(), nil
 	}
 	// Evict least-recently-used entries if exceeding maxBytes.
-	for c.used+probeEntry.size() > c.maxBytes && len(c.entries) > 0 {
-		var victimKey uint64
+	for c.used+probeEntry.size() > c.maxBytes && c.count > 0 {
+		var victimIdx int
 		var victimUse uint64 = ^uint64(0)
-		for k, e := range c.entries {
-			if lu := e.lastUse.Load(); lu < victimUse {
+		for i, sl := range c.entries {
+			if sl.entry == nil {
+				continue
+			}
+			if lu := sl.entry.lastUse.Load(); lu < victimUse {
 				victimUse = lu
-				victimKey = k
+				victimIdx = i
 			}
 		}
-		v := c.entries[victimKey]
+		v := c.entries[victimIdx].entry
 		c.used -= v.size()
-		delete(c.entries, victimKey)
+		c.deleteSlotLocked(uint64(victimIdx))
 		v.dropRef()
 	}
 	c.clock++
 	probeEntry.lastUse.Store(c.clock)
-	c.entries[vp.FP] = probeEntry
+	c.insertLocked(vp.FP, probeEntry)
 	c.used += probeEntry.size()
 	return probeEntry.newHandle(), nil
 }

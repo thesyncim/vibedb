@@ -42,22 +42,47 @@ func (f ActivityProviderFunc) ActivitySnapshot(ctx context.Context) ([]ActivityE
 	return f(ctx)
 }
 
+type activitySlot struct {
+	pid      int64
+	occupied bool
+	entry    ActivityEntry
+}
+
 // ActivityTracker is a thread-safe in-memory tracker for live sessions on a
 // gateway node, implementing ActivityProvider.
 type ActivityTracker struct {
 	node  string
 	clock func() time.Time
 
-	mu       sync.RWMutex
-	sessions map[int64]ActivityEntry
+	mu         sync.RWMutex
+	sessions   []activitySlot
+	sessionLen int
 }
 
 // NewActivityTracker creates a new ActivityTracker bound to node.
 func NewActivityTracker(node string) *ActivityTracker {
 	return &ActivityTracker{
-		node:     node,
-		clock:    time.Now,
-		sessions: make(map[int64]ActivityEntry),
+		node:  node,
+		clock: time.Now,
+	}
+}
+
+func (t *ActivityTracker) growLocked(newCap int) {
+	if newCap < 16 {
+		newCap = 16
+	}
+	old := t.sessions
+	t.sessions = make([]activitySlot, newCap)
+	mask := uint64(newCap - 1)
+	for _, sl := range old {
+		if !sl.occupied {
+			continue
+		}
+		i := mixStatHash(uint64(sl.pid)) & mask
+		for t.sessions[i].occupied {
+			i = (i + 1) & mask
+		}
+		t.sessions[i] = sl
 	}
 }
 
@@ -70,8 +95,28 @@ func (t *ActivityTracker) Upsert(entry ActivityEntry) {
 		entry.Node = t.node
 	}
 	t.mu.Lock()
-	t.sessions[entry.PID] = entry
-	t.mu.Unlock()
+	if len(t.sessions) == 0 {
+		t.growLocked(16)
+	} else if (t.sessionLen+1)*5 > len(t.sessions)*4 {
+		t.growLocked(len(t.sessions) << 1)
+	}
+	mask := uint64(len(t.sessions) - 1)
+	i := mixStatHash(uint64(entry.PID)) & mask
+	for {
+		sl := t.sessions[i]
+		if !sl.occupied {
+			t.sessions[i] = activitySlot{pid: entry.PID, occupied: true, entry: entry}
+			t.sessionLen++
+			t.mu.Unlock()
+			return
+		}
+		if sl.pid == entry.PID {
+			t.sessions[i].entry = entry
+			t.mu.Unlock()
+			return
+		}
+		i = (i + 1) & mask
+	}
 }
 
 // Remove removes a disconnected session by PID.
@@ -80,8 +125,39 @@ func (t *ActivityTracker) Remove(pid int64) {
 		return
 	}
 	t.mu.Lock()
-	delete(t.sessions, pid)
-	t.mu.Unlock()
+	if t.sessionLen == 0 {
+		t.mu.Unlock()
+		return
+	}
+	mask := uint64(len(t.sessions) - 1)
+	hole := mixStatHash(uint64(pid)) & mask
+	for {
+		sl := t.sessions[hole]
+		if !sl.occupied {
+			t.mu.Unlock()
+			return
+		}
+		if sl.pid == pid {
+			break
+		}
+		hole = (hole + 1) & mask
+	}
+	t.sessionLen--
+	i := hole
+	for {
+		i = (i + 1) & mask
+		sl := t.sessions[i]
+		if !sl.occupied {
+			t.sessions[hole] = activitySlot{}
+			t.mu.Unlock()
+			return
+		}
+		home := mixStatHash(uint64(sl.pid)) & mask
+		if (i-home)&mask >= (i-hole)&mask {
+			t.sessions[hole] = sl
+			hole = i
+		}
+	}
 }
 
 // ActivitySnapshot returns all tracked sessions with live TxAgeMs/QueryAgeMs
@@ -92,8 +168,12 @@ func (t *ActivityTracker) ActivitySnapshot(ctx context.Context) ([]ActivityEntry
 	}
 	now := t.clock()
 	t.mu.RLock()
-	out := make([]ActivityEntry, 0, len(t.sessions))
-	for _, e := range t.sessions {
+	out := make([]ActivityEntry, 0, t.sessionLen)
+	for _, sl := range t.sessions {
+		if !sl.occupied {
+			continue
+		}
+		e := sl.entry
 		if e.Node == "" {
 			e.Node = t.node
 		}

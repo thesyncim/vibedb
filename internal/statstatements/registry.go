@@ -230,9 +230,51 @@ func (e *statEntry) snapshot() StatementStat {
 	return st
 }
 
+type statSnapSlot struct {
+	hash  uint64
+	entry *statEntry
+}
+
+type statSnapTable struct {
+	slots []statSnapSlot
+	mask  uint64
+}
+
+func mixStatHash(k uint64) uint64 {
+	k ^= k >> 33
+	k *= 0xff51afd7ed558ccd
+	k ^= k >> 33
+	k *= 0xc4ceb9fe1a85ec53
+	return k ^ (k >> 33)
+}
+
+func statTableSize(capI int) int {
+	n := 16
+	target := capI*2 + 4
+	for n < target {
+		n <<= 1
+	}
+	return n
+}
+
+func (t *statSnapTable) lookup(key statKey) *statEntry {
+	mask := t.mask
+	i := mixStatHash(key.queryID) & mask
+	for {
+		s := t.slots[i]
+		if s.entry == nil {
+			return nil
+		}
+		if s.hash == key.queryID && s.entry.key == key {
+			return s.entry
+		}
+		i = (i + 1) & mask
+	}
+}
+
 type statShard struct {
 	_               cpu.CacheLinePad
-	snap            atomic.Pointer[map[statKey]*statEntry]
+	snap            atomic.Pointer[statSnapTable]
 	_               cpu.CacheLinePad
 	callsTotal      atomic.Uint64
 	errorsTotal     atomic.Uint64
@@ -247,7 +289,8 @@ type statShard struct {
 	mu       sync.Mutex
 	clock    uint64
 	capacity int
-	entries  map[statKey]*statEntry
+	entries  []statSnapSlot
+	entryLen int
 	_        cpu.CacheLinePad
 }
 
@@ -264,31 +307,80 @@ func (s *statShard) observeLatency(us uint64) {
 	s.latencyBuckets[bucket].Add(1)
 }
 
-func (s *statShard) publishLocked() {
-	cp := make(map[statKey]*statEntry, len(s.entries))
-	for k, v := range s.entries {
-		cp[k] = v
+func (s *statShard) lookupLocked(key statKey) *statEntry {
+	mask := uint64(len(s.entries) - 1)
+	i := mixStatHash(key.queryID) & mask
+	for {
+		sl := s.entries[i]
+		if sl.entry == nil {
+			return nil
+		}
+		if sl.hash == key.queryID && sl.entry.key == key {
+			return sl.entry
+		}
+		i = (i + 1) & mask
 	}
-	s.snap.Store(&cp)
+}
+
+func (s *statShard) insertLocked(entry *statEntry) {
+	mask := uint64(len(s.entries) - 1)
+	i := mixStatHash(entry.key.queryID) & mask
+	for s.entries[i].entry != nil {
+		i = (i + 1) & mask
+	}
+	s.entries[i] = statSnapSlot{hash: entry.key.queryID, entry: entry}
+	s.entryLen++
+}
+
+func (s *statShard) deleteSlotLocked(hole uint64) {
+	mask := uint64(len(s.entries) - 1)
+	s.entryLen--
+	i := hole
+	for {
+		i = (i + 1) & mask
+		sl := s.entries[i]
+		if sl.entry == nil {
+			s.entries[hole] = statSnapSlot{}
+			return
+		}
+		home := mixStatHash(sl.hash) & mask
+		if (i-home)&mask >= (i-hole)&mask {
+			s.entries[hole] = sl
+			hole = i
+		}
+	}
+}
+
+func (s *statShard) publishLocked() {
+	cp := make([]statSnapSlot, len(s.entries))
+	copy(cp, s.entries)
+	s.snap.Store(&statSnapTable{
+		slots: cp,
+		mask:  uint64(len(cp) - 1),
+	})
 }
 
 func (s *statShard) evictSecondChanceLocked() bool {
-	if len(s.entries) == 0 {
+	if s.entryLen == 0 {
 		return false
 	}
 	var (
-		victimKey statKey
+		victimIdx int
 		victimTS  uint64
 		found     bool
 	)
-	for k, e := range s.entries {
+	for i, sl := range s.entries {
+		e := sl.entry
+		if e == nil {
+			continue
+		}
 		if e.ref.Swap(false) {
 			s.clock++
 			e.lastAccess.Store(s.clock)
 		}
 		ts := e.lastAccess.Load()
 		if !found || ts < victimTS {
-			victimKey = k
+			victimIdx = i
 			victimTS = ts
 			found = true
 		}
@@ -296,7 +388,7 @@ func (s *statShard) evictSecondChanceLocked() bool {
 	if !found {
 		return false
 	}
-	delete(s.entries, victimKey)
+	s.deleteSlotLocked(uint64(victimIdx))
 	return true
 }
 
@@ -324,7 +416,7 @@ func NewRegistry(maxStatements int) *Registry {
 		// Exact global LRU for small capacities (commonly used in tests).
 		r.activeShards = 1
 		r.shards[0].capacity = maxStatements
-		r.shards[0].entries = make(map[statKey]*statEntry, maxStatements)
+		r.shards[0].entries = make([]statSnapSlot, statTableSize(maxStatements))
 	} else {
 		r.activeShards = NumShards
 		base := maxStatements / NumShards
@@ -335,7 +427,7 @@ func NewRegistry(maxStatements int) *Registry {
 				capI++
 			}
 			r.shards[i].capacity = capI
-			r.shards[i].entries = make(map[statKey]*statEntry, min(capI, 64))
+			r.shards[i].entries = make([]statSnapSlot, statTableSize(capI))
 		}
 	}
 	return r
@@ -391,7 +483,7 @@ func (r *Registry) Record(obs Observation) uint64 {
 
 	// Wait-free RCU fast path: zero shard locks, zero heap allocations.
 	if snap := shard.snap.Load(); snap != nil {
-		if entry := (*snap)[key]; entry != nil {
+		if entry := snap.lookup(key); entry != nil {
 			entry.update(obs, ts)
 			entry.touch()
 			return qid
@@ -399,7 +491,7 @@ func (r *Registry) Record(obs Observation) uint64 {
 	}
 
 	shard.mu.Lock()
-	if entry, ok := shard.entries[key]; ok {
+	if entry := shard.lookupLocked(key); entry != nil {
 		shard.mu.Unlock()
 		entry.update(obs, ts)
 		entry.touch()
@@ -407,14 +499,14 @@ func (r *Registry) Record(obs Observation) uint64 {
 	}
 
 	var evicted bool
-	if len(shard.entries) >= shard.capacity {
+	if shard.entryLen >= shard.capacity {
 		evicted = shard.evictSecondChanceLocked()
 	}
 	entry := newStatEntry(key, string(norm))
 	shard.clock++
 	entry.lastAccess.Store(shard.clock)
 	entry.update(obs, ts)
-	shard.entries[key] = entry
+	shard.insertLocked(entry)
 	shard.publishLocked()
 	shard.mu.Unlock()
 
@@ -454,7 +546,11 @@ func (r *Registry) Snapshot(opts SnapshotOptions) []StatementStat {
 		if snap == nil {
 			continue
 		}
-		for _, e := range *snap {
+		for _, sl := range snap.slots {
+			e := sl.entry
+			if e == nil {
+				continue
+			}
 			if opts.DBName != "" && e.key.dbName != opts.DBName {
 				continue
 			}
@@ -499,6 +595,7 @@ func (r *Registry) Reset() {
 		shard := &r.shards[i]
 		shard.mu.Lock()
 		clear(shard.entries)
+		shard.entryLen = 0
 		shard.clock = 0
 		shard.snap.Store(nil)
 		shard.tracked.Store(0)

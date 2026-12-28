@@ -28,22 +28,22 @@ type DeltaBuilder struct {
 	tombOutCount  u32U64Map
 
 	addedNodes        []NodeMeta
-	amendedNodes      map[uint32]NodeMeta
-	addedBaseAnc      map[uint32]uint32
-	hashEntries       map[uint64]uint32 // KeyHash -> NodeID (or InvalidNodeID for tombstone)
-	addedOut          map[uint32][]CSREdge
-	addedIn           map[uint32][]CSREdge
+	amendedNodes      u32NodeMetaMap
+	addedBaseAnc      u32U32Map
+	hashEntries       u64U32Map // KeyHash -> NodeID (or InvalidNodeID for tombstone)
+	addedOut          u32SliceMap[CSREdge]
+	addedIn           u32SliceMap[CSREdge]
 	addedEdgeCnt      uint64
 	payloadWidths     [256]uint8
 	addedEdgeTypeSeen [256]bool
-	addedOutPayloads  map[uint32][][]byte
-	addedInPayloads   map[uint32][][]byte
+	addedOutPayloads  u32SliceMap[[]byte]
+	addedInPayloads   u32SliceMap[[]byte]
 	addedSpans        []ProvenanceSpan
-	addedHypers       map[uint32][]HyperTuple
-	extraDocSpans     map[uint32][]DocSpanRange
+	addedHypers       u32SliceMap[HyperTuple]
+	extraDocSpans     u32SliceMap[DocSpanRange]
 	overlayOrds       []uint32
-	coldOverrides     map[uint32][]byte
-	deltaNodes        map[uint32]struct{}
+	coldOverrides     u32SliceMap[byte]
+	deltaNodes        u32Set
 }
 
 // NewDeltaBuilder pins base, ensures base's full BaseContentSHA256 digest is
@@ -84,17 +84,7 @@ func (base *Reader) newDeltaBuilderPinned(sha [32]byte, generation uint64) *Delt
 		basePinned:    true,
 		outTombstones: (&Tombstones{}).Derive(),
 		inTombstones:  (&Tombstones{}).Derive(),
-		tombOutCount:  u32U64Map{},
-		amendedNodes:  make(map[uint32]NodeMeta),
-		addedBaseAnc:  make(map[uint32]uint32),
-		hashEntries:   make(map[uint64]uint32),
-		addedOut:      make(map[uint32][]CSREdge),
-		addedIn:       make(map[uint32][]CSREdge),
 		payloadWidths: base.payloadWidths,
-		addedHypers:   make(map[uint32][]HyperTuple),
-		extraDocSpans: make(map[uint32][]DocSpanRange),
-		coldOverrides: make(map[uint32][]byte),
-		deltaNodes:    make(map[uint32]struct{}),
 	}
 }
 
@@ -132,78 +122,84 @@ func (parent *DeltaOverlay) DeriveBuilder(generation uint64) (*DeltaBuilder, err
 		inTombstones:  parent.inTombstones.Derive(),
 		tombOutCount:  newU32U64Map(parent.tombOutCount.len()),
 		addedNodes:    append([]NodeMeta(nil), parent.addedNodes...),
-		amendedNodes:  make(map[uint32]NodeMeta, len(parent.amendedNodes)),
-		addedBaseAnc:  make(map[uint32]uint32, len(parent.addedBaseAncExplicit)),
-		hashEntries:   make(map[uint64]uint32, len(parent.hashDelta)),
-		addedOut:      make(map[uint32][]CSREdge, len(parent.addedOut)),
-		addedIn:       make(map[uint32][]CSREdge, len(parent.addedIn)),
+		amendedNodes:  newU32NodeMetaMap(parent.amendedNodes.len()),
+		addedBaseAnc:  newU32U32Map(parent.addedBaseAncExplicit.len()),
+		hashEntries:   newU64U32Map(len(parent.hashDelta)),
+		addedOut:      newU32SliceMap[CSREdge](parent.addedOutIdx.count),
+		addedIn:       newU32SliceMap[CSREdge](parent.addedInIdx.count),
 		payloadWidths: parent.payloadWidths,
 		addedSpans:    append([]ProvenanceSpan(nil), parent.addedSpans...),
-		addedHypers:   make(map[uint32][]HyperTuple, len(parent.addedHypers)),
-		extraDocSpans: make(map[uint32][]DocSpanRange, len(parent.extraDocSpans)),
+		addedHypers:   newU32SliceMap[HyperTuple](parent.addedHypersIdx.count),
+		extraDocSpans: newU32SliceMap[DocSpanRange](parent.extraDocSpansIdx.count),
 		overlayOrds:   append([]uint32(nil), parent.overlayDocOrds...),
-		coldOverrides: make(map[uint32][]byte, len(parent.coldOverrides)),
-		deltaNodes:    make(map[uint32]struct{}),
+		coldOverrides: newU32SliceMap[byte](parent.coldOverridesIdx.count),
 	}
 
 	parent.tombOutCount.forEach(func(id uint32, cnt uint64) {
 		b.tombOutCount.set(id, cnt)
 	})
-	for id, m := range parent.amendedNodes {
-		b.amendedNodes[id] = m
-		b.deltaNodes[id] = struct{}{}
-	}
+	parent.amendedNodes.forEach(func(id uint32, m NodeMeta) {
+		b.amendedNodes.set(id, m)
+		b.deltaNodes.add(id)
+	})
 	for i := range parent.addedNodes {
-		b.deltaNodes[parent.baseNodeCount+uint32(i)] = struct{}{}
+		b.deltaNodes.add(parent.baseNodeCount + uint32(i))
 	}
-	for id, anc := range parent.addedBaseAncExplicit {
-		b.addedBaseAnc[id] = anc
-	}
+	parent.addedBaseAncExplicit.forEach(func(id, anc uint32) {
+		b.addedBaseAnc.set(id, anc)
+	})
 	for _, sl := range parent.hashDelta {
 		if sl.KeyHash != 0 {
-			b.hashEntries[sl.KeyHash] = sl.NodeID
+			b.hashEntries.set(sl.KeyHash, sl.NodeID)
 		}
 	}
-	for id, edges := range parent.addedOut {
-		b.addedOut[id] = append([]CSREdge(nil), edges...)
+	parent.addedOutIdx.forEach(func(id uint32, off uint64, ln uint32) {
+		edges := append([]CSREdge(nil), parent.addedOutData[off:off+uint64(ln)]...)
+		b.addedOut.set(id, edges)
 		b.addedEdgeCnt += uint64(len(edges))
-		b.deltaNodes[id] = struct{}{}
+		b.deltaNodes.add(id)
 		for _, e := range edges {
 			b.addedEdgeTypeSeen[e.Type] = true
 		}
+	})
+	parent.addedInIdx.forEach(func(id uint32, off uint64, ln uint32) {
+		edges := append([]CSREdge(nil), parent.addedInData[off:off+uint64(ln)]...)
+		b.addedIn.set(id, edges)
+		b.deltaNodes.add(id)
+	})
+	if parent.addedOutPayloadsIdx.count > 0 {
+		b.addedOutPayloads = newU32SliceMap[[]byte](parent.addedOutPayloadsIdx.count)
+		parent.addedOutPayloadsIdx.forEach(func(id uint32, off uint64, ln uint32) {
+			b.addedOutPayloads.set(id, append([][]byte(nil), parent.addedOutPayloadsData[off:off+uint64(ln)]...))
+		})
 	}
-	for id, edges := range parent.addedIn {
-		b.addedIn[id] = append([]CSREdge(nil), edges...)
-		b.deltaNodes[id] = struct{}{}
+	if parent.addedInPayloadsIdx.count > 0 {
+		b.addedInPayloads = newU32SliceMap[[]byte](parent.addedInPayloadsIdx.count)
+		parent.addedInPayloadsIdx.forEach(func(id uint32, off uint64, ln uint32) {
+			b.addedInPayloads.set(id, append([][]byte(nil), parent.addedInPayloadsData[off:off+uint64(ln)]...))
+		})
 	}
-	if len(parent.addedOutPayloads) > 0 {
-		b.addedOutPayloads = make(map[uint32][][]byte, len(parent.addedOutPayloads))
-		for id, ps := range parent.addedOutPayloads {
-			b.addedOutPayloads[id] = append([][]byte(nil), ps...)
+	parent.addedHypersIdx.forEach(func(id uint32, off uint64, ln uint32) {
+		b.addedHypers.set(id, append([]HyperTuple(nil), parent.addedHypersData[off:off+uint64(ln)]...))
+		b.deltaNodes.add(id)
+	})
+	parent.extraDocSpansIdx.forEach(func(id uint32, off uint64, ln uint32) {
+		b.extraDocSpans.set(id, append([]DocSpanRange(nil), parent.extraDocSpansData[off:off+uint64(ln)]...))
+		b.deltaNodes.add(id)
+	})
+	parent.coldOverridesIdx.forEach(func(id uint32, off uint64, ln uint32) {
+		var blob []byte
+		if ln > 0 {
+			end := off + uint64(ln)
+			blob = parent.coldOverridesData[off:end:end]
 		}
-	}
-	if len(parent.addedInPayloads) > 0 {
-		b.addedInPayloads = make(map[uint32][][]byte, len(parent.addedInPayloads))
-		for id, ps := range parent.addedInPayloads {
-			b.addedInPayloads[id] = append([][]byte(nil), ps...)
-		}
-	}
-	for id, hypers := range parent.addedHypers {
-		b.addedHypers[id] = append([]HyperTuple(nil), hypers...)
-		b.deltaNodes[id] = struct{}{}
-	}
-	for id, sps := range parent.extraDocSpans {
-		b.extraDocSpans[id] = append([]DocSpanRange(nil), sps...)
-		b.deltaNodes[id] = struct{}{}
-	}
-	for id, blob := range parent.coldOverrides {
-		b.coldOverrides[id] = blob
-		b.deltaNodes[id] = struct{}{}
-	}
+		b.coldOverrides.set(id, blob)
+		b.deltaNodes.add(id)
+	})
 	for w, word := range parent.hasDelta {
 		for word != 0 {
 			bit := uint32(bits.TrailingZeros64(word))
-			b.deltaNodes[uint32(w)<<6|bit] = struct{}{}
+			b.deltaNodes.add(uint32(w)<<6 | bit)
 			word &= word - 1
 		}
 	}
@@ -245,7 +241,7 @@ func (b *DeltaBuilder) currentNodeMeta(id uint32) (NodeMeta, bool) {
 	if id >= baseN {
 		return b.addedNodes[id-baseN], true
 	}
-	if m, ok := b.amendedNodes[id]; ok {
+	if m, ok := b.amendedNodes.get(id); ok {
 		return m, true
 	}
 	// b owns a live pin on b.base while active.
@@ -265,7 +261,7 @@ func (b *DeltaBuilder) activeHashOwner(keyHash uint64) (uint32, bool) {
 	if keyHash == 0 {
 		return InvalidNodeID, false
 	}
-	if id, ok := b.hashEntries[keyHash]; ok {
+	if id, ok := b.hashEntries.get(keyHash); ok {
 		if id == InvalidNodeID {
 			return InvalidNodeID, false
 		}
@@ -297,14 +293,14 @@ func (b *DeltaBuilder) AddNode(meta NodeMeta) (uint32, error) {
 		if owner, exists := b.activeHashOwner(meta.KeyHash); exists {
 			return InvalidNodeID, fmt.Errorf("%w: 0x%x already owned by node %d", ErrDuplicateKeyHash, meta.KeyHash, owner)
 		}
-		b.hashEntries[meta.KeyHash] = id
+		b.hashEntries.set(meta.KeyHash, id)
 	}
 	meta.ID = id
 	if meta.Tree == (TreeLink{}) {
 		meta.Tree = TreeLink{Parent: InvalidNodeID, SubtreeEnd: id}
 	}
 	b.addedNodes = append(b.addedNodes, meta)
-	b.deltaNodes[id] = struct{}{}
+	b.deltaNodes.add(id)
 	return id, nil
 }
 
@@ -335,7 +331,7 @@ func (b *DeltaBuilder) SetAddedNodeBaseAncestor(addedID, ancestorID uint32) erro
 			ErrInvalidNodeID, addedID, baseN, totalN)
 	}
 	if ancestorID == InvalidNodeID {
-		delete(b.addedBaseAnc, addedID)
+		b.addedBaseAnc.del(addedID)
 		return nil
 	}
 	if ancestorID >= totalN {
@@ -345,8 +341,8 @@ func (b *DeltaBuilder) SetAddedNodeBaseAncestor(addedID, ancestorID uint32) erro
 	if ancestorID == addedID {
 		return fmt.Errorf("%w: added node %d cannot be its own ancestor", ErrInvalidTree, addedID)
 	}
-	b.addedBaseAnc[addedID] = ancestorID
-	b.deltaNodes[addedID] = struct{}{}
+	b.addedBaseAnc.set(addedID, ancestorID)
+	b.deltaNodes.add(addedID)
 	return nil
 }
 
@@ -366,10 +362,10 @@ func (b *DeltaBuilder) AmendNode(id uint32, meta NodeMeta) error {
 		}
 	}
 	if old.KeyHash != 0 && old.KeyHash != meta.KeyHash {
-		b.hashEntries[old.KeyHash] = InvalidNodeID
+		b.hashEntries.set(old.KeyHash, InvalidNodeID)
 	}
 	if meta.KeyHash != 0 {
-		b.hashEntries[meta.KeyHash] = id
+		b.hashEntries.set(meta.KeyHash, id)
 	}
 	meta.ID = id
 	if meta.Tree == (TreeLink{}) {
@@ -379,9 +375,9 @@ func (b *DeltaBuilder) AmendNode(id uint32, meta NodeMeta) error {
 	if id >= baseN {
 		b.addedNodes[id-baseN] = meta
 	} else {
-		b.amendedNodes[id] = meta
+		b.amendedNodes.set(id, meta)
 	}
-	b.deltaNodes[id] = struct{}{}
+	b.deltaNodes.add(id)
 	return nil
 }
 
@@ -399,8 +395,8 @@ func (b *DeltaBuilder) SetColdRecord(id uint32, payload []byte) error {
 		copy(cp, payload)
 		cp = cp[:len(cp):len(cp)]
 	}
-	b.coldOverrides[id] = cp
-	b.deltaNodes[id] = struct{}{}
+	b.coldOverrides.set(id, cp)
+	b.deltaNodes.add(id)
 	return nil
 }
 
@@ -454,8 +450,8 @@ func (b *DeltaBuilder) AppendDocSpan(id uint32, span DocSpanRange) error {
 	if err := b.validateDocSpanRange(id, span); err != nil {
 		return err
 	}
-	b.extraDocSpans[id] = append(b.extraDocSpans[id], span)
-	b.deltaNodes[id] = struct{}{}
+	b.extraDocSpans.set(id, append(b.extraDocSpans.get(id), span))
+	b.deltaNodes.add(id)
 	return nil
 }
 
@@ -476,12 +472,12 @@ func (b *DeltaBuilder) AppendDocOrds(id uint32, docOrds []uint32) error {
 		return ErrTooLarge
 	}
 	b.overlayOrds = append(b.overlayOrds, docOrds...)
-	b.extraDocSpans[id] = append(b.extraDocSpans[id], DocSpanRange{
+	b.extraDocSpans.set(id, append(b.extraDocSpans.get(id), DocSpanRange{
 		Start:  uint32(start),
 		Count:  uint32(len(docOrds)),
 		Source: DocSpanSourceOverlayTable,
-	})
-	b.deltaNodes[id] = struct{}{}
+	}))
+	b.deltaNodes.add(id)
 	return nil
 }
 
@@ -509,17 +505,25 @@ func (b *DeltaBuilder) validateOverlayTreesAndDocSpans() error {
 	baseDocLen := uint64(b.base.header.DocSpanCount)
 
 	baseHierarchyChanged := false
-	for id, m := range b.amendedNodes {
+	var valErr error
+	b.amendedNodes.forEach(func(id uint32, m NodeMeta) {
+		if valErr != nil {
+			return
+		}
 		if id >= baseN {
-			return fmt.Errorf("%w: amended node %d >= base %d", ErrInvalidNodeID, id, baseN)
+			valErr = fmt.Errorf("%w: amended node %d >= base %d", ErrInvalidNodeID, id, baseN)
+			return
 		}
 		orig := b.base.treeLinks[id]
 		if m.Tree.Parent != orig.Parent || m.Tree.SubtreeEnd != orig.SubtreeEnd {
 			baseHierarchyChanged = true
 		}
 		if err := validateTreeDocSpan(id, m.Tree, baseDocLen); err != nil {
-			return err
+			valErr = err
 		}
+	})
+	if valErr != nil {
+		return valErr
 	}
 
 	if baseHierarchyChanged {
@@ -527,7 +531,7 @@ func (b *DeltaBuilder) validateOverlayTreesAndDocSpans() error {
 			if i >= baseN {
 				return b.addedNodes[i-baseN].Tree
 			}
-			if m, ok := b.amendedNodes[i]; ok {
+			if m, ok := b.amendedNodes.get(i); ok {
 				return m.Tree
 			}
 			return b.base.treeLinks[i]
@@ -542,28 +546,44 @@ func (b *DeltaBuilder) validateOverlayTreesAndDocSpans() error {
 		}
 	}
 
-	for id, spans := range b.extraDocSpans {
+	b.extraDocSpans.forEach(func(id uint32, spans []DocSpanRange) {
+		if valErr != nil {
+			return
+		}
 		if id >= totalN {
-			return fmt.Errorf("%w: doc spans on invalid node %d", ErrInvalidNodeID, id)
+			valErr = fmt.Errorf("%w: doc spans on invalid node %d", ErrInvalidNodeID, id)
+			return
 		}
 		for _, sp := range spans {
 			if err := b.validateDocSpanRange(id, sp); err != nil {
-				return err
+				valErr = err
+				return
 			}
 		}
+	})
+	if valErr != nil {
+		return valErr
 	}
-	for addedID, ancID := range b.addedBaseAnc {
+	b.addedBaseAnc.forEach(func(addedID, ancID uint32) {
+		if valErr != nil {
+			return
+		}
 		if addedID < baseN || addedID >= totalN {
-			return fmt.Errorf("%w: added node %d outside overlay range [%d, %d)",
+			valErr = fmt.Errorf("%w: added node %d outside overlay range [%d, %d)",
 				ErrInvalidNodeID, addedID, baseN, totalN)
+			return
 		}
 		if ancID >= totalN {
-			return fmt.Errorf("%w: ancestor %d outside node range [0, %d)",
+			valErr = fmt.Errorf("%w: ancestor %d outside node range [0, %d)",
 				ErrInvalidNodeID, ancID, totalN)
+			return
 		}
 		if ancID == addedID {
-			return fmt.Errorf("%w: added node %d cannot be its own ancestor", ErrInvalidTree, addedID)
+			valErr = fmt.Errorf("%w: added node %d cannot be its own ancestor", ErrInvalidTree, addedID)
 		}
+	})
+	if valErr != nil {
+		return valErr
 	}
 	return nil
 }
@@ -587,11 +607,11 @@ func (b *DeltaBuilder) resolveAddedAncestors() (baseAnc []uint32, parentArr []ui
 	for i := range resolvedArr {
 		resolvedArr[i] = InvalidNodeID
 	}
-	if len(b.addedBaseAnc) > 0 {
+	if b.addedBaseAnc.len() > 0 {
 		parentArr = make([]uint32, numAdded)
 		for i := range numAdded {
 			id := baseN + uint32(i)
-			if p, ok := b.addedBaseAnc[id]; ok {
+			if p, ok := b.addedBaseAnc.get(id); ok {
 				parentArr[i] = p
 			} else {
 				parentArr[i] = b.addedNodes[i].Tree.Parent
@@ -621,7 +641,7 @@ func (b *DeltaBuilder) resolveAddedAncestors() (baseAnc []uint32, parentArr []ui
 			state[idx] = 1
 			chain = append(chain, idx)
 
-			parent, hasExplicit := b.addedBaseAnc[cur]
+			parent, hasExplicit := b.addedBaseAnc.get(cur)
 			if hasExplicit {
 				mustReachBase = true
 			} else {
@@ -695,13 +715,13 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 	totalN := b.totalNodes()
 	var hasDelta []uint64
 	var liveOutDeg u32U64Map
-	if len(b.deltaNodes) > 0 && totalN > 0 {
+	if b.deltaNodes.len() > 0 && totalN > 0 {
 		words := (uint64(totalN) + 63) >> 6
 		hasDelta = make([]uint64, words)
-		liveOutDeg = newU32U64Map(len(b.deltaNodes))
-		for id := range b.deltaNodes {
+		liveOutDeg = newU32U64Map(b.deltaNodes.len())
+		b.deltaNodes.forEach(func(id uint32) {
 			if id >= totalN {
-				continue
+				return
 			}
 			hasDelta[id>>6] |= uint64(1) << (id & 63)
 			var deg uint64
@@ -712,34 +732,35 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 					deg = baseDeg - dead
 				}
 			}
-			deg += uint64(len(b.addedOut[id]))
+			deg += uint64(len(b.addedOut.get(id)))
 			liveOutDeg.set(id, deg)
-		}
+		})
 	}
 
 	var hashDelta []HashSlot
 	var hashDeltaMask uint64
-	if len(b.hashEntries) > 0 {
-		capU32, err := computeHashCap(len(b.hashEntries))
+	if b.hashEntries.len() > 0 {
+		capU32, err := computeHashCap(b.hashEntries.len())
 		if err != nil {
 			return nil, err
 		}
 		hashDelta = make([]HashSlot, capU32)
 		hashDeltaMask = uint64(capU32 - 1)
-		keys := make([]uint64, 0, len(b.hashEntries))
-		for k := range b.hashEntries {
+		keys := make([]uint64, 0, b.hashEntries.len())
+		b.hashEntries.forEach(func(k uint64, _ uint32) {
 			keys = append(keys, k)
-		}
+		})
 		slices.Sort(keys)
 		seed := b.base.HashSeed()
 		for _, k := range keys {
+			v, _ := b.hashEntries.get(k)
 			idx := hashSlotStart(seed, k, hashDeltaMask)
 			for hashDelta[idx].KeyHash != 0 {
 				idx = (idx + 1) & hashDeltaMask
 			}
 			hashDelta[idx] = HashSlot{
 				KeyHash: k,
-				NodeID:  b.hashEntries[k],
+				NodeID:  v,
 			}
 		}
 	}
@@ -755,7 +776,7 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 
 	var (
 		addedByBaseAnc       []addedAncestorEntry
-		addedBaseAncExplicit map[uint32]uint32
+		addedBaseAncExplicit u32U32Map
 	)
 	if hasBaseAnc {
 		for i, anc := range addedNodeBaseAnc {
@@ -787,9 +808,17 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 			})
 		}
 	}
-	if len(b.addedBaseAnc) > 0 {
+	if b.addedBaseAnc.len() > 0 {
 		addedBaseAncExplicit = b.addedBaseAnc
 	}
+
+	addedOutIdx, addedOutData := flattenSliceMap(&b.addedOut)
+	addedInIdx, addedInData := flattenSliceMap(&b.addedIn)
+	addedOutPayloadsIdx, addedOutPayloadsData := flattenSliceMap(&b.addedOutPayloads)
+	addedInPayloadsIdx, addedInPayloadsData := flattenSliceMap(&b.addedInPayloads)
+	addedHypersIdx, addedHypersData := flattenSliceMap(&b.addedHypers)
+	extraDocSpansIdx, extraDocSpansData := flattenSliceMap(&b.extraDocSpans)
+	coldOverridesIdx, coldOverridesData := flattenSliceMap(&b.coldOverrides)
 
 	// Atomically transfer ownership of b's base pin to the returned DeltaOverlay.
 	committed = true
@@ -816,15 +845,22 @@ func (b *DeltaBuilder) Build() (*DeltaOverlay, error) {
 		addedNodeParent:      addedNodeParent,
 		addedByBaseAnc:       addedByBaseAnc,
 		addedBaseAncExplicit: addedBaseAncExplicit,
-		addedOut:             b.addedOut,
-		addedIn:              b.addedIn,
+		addedOutIdx:          addedOutIdx,
+		addedOutData:         addedOutData,
+		addedInIdx:           addedInIdx,
+		addedInData:          addedInData,
 		payloadWidths:        b.payloadWidths,
-		addedOutPayloads:     b.addedOutPayloads,
-		addedInPayloads:      b.addedInPayloads,
+		addedOutPayloadsIdx:  addedOutPayloadsIdx,
+		addedOutPayloadsData: addedOutPayloadsData,
+		addedInPayloadsIdx:   addedInPayloadsIdx,
+		addedInPayloadsData:  addedInPayloadsData,
 		addedSpans:           b.addedSpans,
-		addedHypers:          b.addedHypers,
-		extraDocSpans:        b.extraDocSpans,
+		addedHypersIdx:       addedHypersIdx,
+		addedHypersData:      addedHypersData,
+		extraDocSpansIdx:     extraDocSpansIdx,
+		extraDocSpansData:    extraDocSpansData,
 		overlayDocOrds:       b.overlayOrds,
-		coldOverrides:        b.coldOverrides,
+		coldOverridesIdx:     coldOverridesIdx,
+		coldOverridesData:    coldOverridesData,
 	}, nil
 }
