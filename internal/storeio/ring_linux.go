@@ -1434,7 +1434,21 @@ func (r *Ring) Close() error {
 		return nil
 	}
 	var result error
-	if r.outstanding != 0 {
+	if r.reactor && r.buffers == 0 && r.files == 0 && len(r.readArena) == 0 {
+		// Reactor rings hold no file DMA or registered staging buffers;
+		// active multishot POLL_ADD requests can stay armed indefinitely
+		// (or return -EALREADY to POLL_REMOVE under DEFER_TASKRUN), so close
+		// the ring fd first to let the kernel synchronously cancel them.
+		if r.fd >= 0 {
+			if err := syscall.Close(r.fd); err != nil {
+				return err
+			}
+			r.fd = -1
+			r.outstanding = 0
+			r.pending = 0
+			r.activeMultishot = 0
+		}
+	} else if r.outstanding != 0 {
 		if err := r.SubmitAndWait(r.outstanding); err != nil {
 			result = errors.Join(result, err)
 		} else {

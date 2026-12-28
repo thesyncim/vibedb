@@ -423,40 +423,12 @@ func (u *ioUringPoller) close() error {
 		return nil
 	}
 	u.closing = true
-	for fd, id := range u.activePoll {
-		if id != 0 {
-			u.cancelPoll(id)
-			u.activePoll[fd] = 0
-			u.activeArm[fd] = reactorArmNone
-		}
-	}
-	for fd, id := range u.extraPoll {
-		if id != 0 {
-			u.cancelPoll(id)
-		}
-		delete(u.extraPoll, fd)
-		delete(u.extraArm, fd)
-	}
-	if u.wakeArmed {
-		u.cancelPoll(uringWakeUserData)
-		u.wakeArmed = false
-	}
-	// Drain all cancelled polls and any in-flight timeouts (capped at
-	// reactorMaxIdleTickMS) before closing the ring.
-	_ = u.ring.SubmitAndWait(0)
-	for {
-		comps, err := u.ring.PopBatch(uringPollEventBatchSize)
-		if err != nil {
-			break
-		}
-		for _, c := range comps {
-			if c.UserData == uringTimeoutUserData && u.activeTimeouts > 0 {
-				u.activeTimeouts--
-			}
-		}
-		if len(comps) == 0 {
-			break
-		}
-	}
+	clear(u.activePoll)
+	clear(u.activeArm)
+	clear(u.extraPoll)
+	clear(u.extraArm)
+	u.wakeArmed = false
+	u.activeTimeouts = 0
+	u.timeoutDeadlineNS = 0
 	return u.ring.Close()
 }
