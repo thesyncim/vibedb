@@ -24,7 +24,7 @@ func TestVSB1RoundTripMmapAndCorruption(t *testing.T) {
 		TBI1: []byte("tbi1-payload-bytes"),
 		TDI1: []byte("tdi1-payload-bytes-extra"),
 		TVC1: []byte("tvc1-payload"),
-		VCS1: []byte("vcs1-payload-stats"),
+		VCS1: []byte("vst1-payload-stats"),
 	}
 	raw, err := AppendVSB1Into(nil, id, sec)
 	if err != nil {

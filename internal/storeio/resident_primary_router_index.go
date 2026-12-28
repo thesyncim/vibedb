@@ -64,7 +64,7 @@ func (d *residentDenseBuckets) seed(batch *residentBucketBatch) *residentBucketB
 	parent := &residentBucketBranch{owner: batch}
 	image.spine[5].child[0] = parent
 	for i := 0; i < len(d.entries); i += 16 {
-		node := newResidentBucketTerminal(nil)
+		node := newResidentBucketTerminal()
 		node.owner = batch
 		n := copy(node.leaf.entry[:], d.entries[i:])
 		node.leaf.present = ^uint16(0) >> (16 - n)
@@ -387,21 +387,26 @@ func (index *residentBucketIndex) len() int {
 }
 
 // A terminal branch and its leaf always have the same lifetime.
-func newResidentBucketTerminal(node *residentBucketBranch) *residentBucketBranch {
+func newResidentBucketTerminal() *residentBucketBranch {
 	pair := new(struct {
 		branch residentBucketBranch
 		leaf   residentBucketLeaf
 	})
-	if node != nil && node.leaf != nil {
-		pair.leaf = *node.leaf
-	}
 	pair.branch.leaf = &pair.leaf
 	return &pair.branch
 }
 
+func (node *residentBucketBranch) cloneTerminal() *residentBucketBranch {
+	next := newResidentBucketTerminal()
+	if node != nil && node.leaf != nil {
+		*next.leaf = *node.leaf
+	}
+	return next
+}
+
 func (node *residentBucketBranch) set(bucket BucketID, entry residentRouteEntry, depth uint8) *residentBucketBranch {
 	if depth == 7 {
-		next := newResidentBucketTerminal(node)
+		next := node.cloneTerminal()
 		slot := residentBucketNibble(bucket, 7)
 		next.leaf.present |= uint16(1) << slot
 		next.leaf.entry[slot] = entry

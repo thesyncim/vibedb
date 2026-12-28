@@ -5,7 +5,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/bits"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 // AppendIndexTermLeaf appends one deterministic exact-term leaf. Keys are
@@ -24,19 +25,10 @@ func AppendIndexTermLeaf(
 	select {
 	case scratch = <-indexTermLeafBuilderCache:
 	default:
-		scratch = indexTermLeafBuilderPool.Get().(*IndexTermLeafBuilder)
+		scratch = indexTermLeafBuilderPool.Get()
 	}
-	defer func() {
-		if cap(scratch.postings) <= indexTermLeafMaxRetainedPostings {
-			select {
-			case indexTermLeafBuilderCache <- scratch:
-				return
-			default:
-			}
-		}
-		indexTermLeafBuilderPool.Put(scratch)
-	}()
-	return scratch.Append(dst, storeID, terms)
+	defer scratch.release()
+	return scratch.appendTermLeaf(dst, storeID, terms, nil)
 }
 
 // Append uses the caller's workspace. The output only borrows dst, so the
@@ -44,6 +36,7 @@ func AppendIndexTermLeaf(
 func (scratch *IndexTermLeafBuilder) Append(
 	dst []byte, storeID [16]byte, terms []IndexTermLeafTerm,
 ) ([]byte, error) {
+	defer scratch.reset(-1)
 	return scratch.appendTermLeaf(dst, storeID, terms, nil)
 }
 
@@ -51,23 +44,24 @@ func (scratch *IndexTermLeafBuilder) Append(
 // dense encoding size is known. Unused buffers remain available for the
 // rest of this fold. The caller supplies only disjoint writable images.
 func (scratch *IndexTermLeafBuilder) AppendReusing(spares *[][]byte, storeID [16]byte, terms []IndexTermLeafTerm) ([]byte, error) {
+	defer scratch.reset(-1)
 	return scratch.appendTermLeaf(nil, storeID, terms, spares)
 }
 
-func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte, terms []IndexTermLeafTerm, spares *[][]byte) ([]byte, error) {
-	original := dst
+// deriveTerms validates the input, sizes the shared posting slab and
+// counts repeated dictionary candidates. It returns the compressed key size.
+func (scratch *IndexTermLeafBuilder) deriveTerms(storeID [16]byte, terms []IndexTermLeafTerm) (int, error) {
 	if len(terms) == 0 || len(terms) > int(^uint16(0)) {
-		return original, fmt.Errorf("%w: exact-term leaf term count", ErrInvalidWrite)
+		return 0, fmt.Errorf("%w: exact-term leaf term count", ErrInvalidWrite)
 	}
 
 	totalPostings := 0
 	for i := range terms {
 		if totalPostings > int(^uint16(0))-len(terms[i].Postings) {
-			return original, fmt.Errorf("%w: exact-term leaf posting count", ErrInvalidWrite)
+			return 0, fmt.Errorf("%w: exact-term leaf posting count", ErrInvalidWrite)
 		}
 		totalPostings += len(terms[i].Postings)
 	}
-	defer scratch.reset()
 	derived := scratch.derivedTerms(len(terms))
 	postingSlab := scratch.derivedPostings(totalPostings)
 	haveDictionaryCandidates := false
@@ -81,7 +75,7 @@ func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte
 			term.Key.RouteHash != IndexTermRouteHash(storeID, key) ||
 			i != 0 && bytes.Compare(terms[i-1].Key.Canonical, key) >= 0 ||
 			len(term.Postings) == 0 {
-			return original, fmt.Errorf("%w: exact-term leaf key or order", ErrInvalidWrite)
+			return 0, fmt.Errorf("%w: exact-term leaf key or order", ErrInvalidWrite)
 		}
 		shared := 0
 		if i%IndexTermLeafRestartInterval != 0 {
@@ -103,7 +97,7 @@ func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte
 			if input.Live == nil ||
 				j != 0 && input.Posting.TileID <= previousTile ||
 				input.Posting.Rows == 0 {
-				return original, fmt.Errorf("%w: exact-term leaf posting order", ErrInvalidWrite)
+				return 0, fmt.Errorf("%w: exact-term leaf posting order", ErrInvalidWrite)
 			}
 			if input.Chunk0Only {
 				// The caller derived this record from a single chunk-0 mask
@@ -117,7 +111,7 @@ func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte
 				// per-posting 512-byte mask-array zeroing, which was a
 				// measured slice of the checkpoint fold at the 10k shape.
 				if input.Posting.Rows != uint16(bits.OnesCount64(input.Chunk0Bits)) {
-					return original, fmt.Errorf("%w: exact-term leaf posting masks", ErrInvalidWrite)
+					return 0, fmt.Errorf("%w: exact-term leaf posting masks", ErrInvalidWrite)
 				}
 				derived[i].postings[j] = deriveChunk0IndexTermLeafPosting(
 					input.Posting.TileID, input.Posting.Rows, input.Chunk0Bits,
@@ -126,10 +120,10 @@ func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte
 				var masks [TermPostingTileChunks]uint64
 				view, err := OpenTermPosting(input.Posting, input.Component, input.Live)
 				if err != nil {
-					return original, fmt.Errorf("%w: exact-term leaf posting: %v", ErrInvalidWrite, err)
+					return 0, fmt.Errorf("%w: exact-term leaf posting: %v", ErrInvalidWrite, err)
 				}
 				if !view.MasksInto(&masks) {
-					return original, fmt.Errorf("%w: exact-term leaf posting masks", ErrInvalidWrite)
+					return 0, fmt.Errorf("%w: exact-term leaf posting masks", ErrInvalidWrite)
 				}
 				posting := &derived[i].postings[j]
 				*posting = input.derive(&masks)
@@ -151,6 +145,17 @@ func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte
 			derived[i].postings,
 		)
 	}
+	return keyBytes, nil
+}
+
+func (scratch *IndexTermLeafBuilder) appendTermLeaf(dst []byte, storeID [16]byte, terms []IndexTermLeafTerm, spares *[][]byte) ([]byte, error) {
+	original := dst
+	keyBytes, err := scratch.deriveTerms(storeID, terms)
+	if err != nil {
+		return original, err
+	}
+	derived := scratch.derived
+	totalPostings := len(scratch.postings)
 	globalDirect := selectIndexTermLeafGlobalDirect(derived)
 	if globalDirect == indexTermLeafNoDirectBlock {
 		if out, ok := appendDenseLeaf(dst, derived, keyBytes, spares); ok {
@@ -355,9 +360,7 @@ type indexTermLeafPayloadUse struct {
 const indexTermLeafMaxRetainedPostings = 1024
 
 var (
-	indexTermLeafBuilderPool = sync.Pool{
-		New: func() any { return &IndexTermLeafBuilder{} },
-	}
+	indexTermLeafBuilderPool = memlife.NewPool[IndexTermLeafBuilder](nil, nil)
 	// Small bounded cache keeps hot pointer-free derivedPostings slabs alive
 	// across GC cycles without retaining oversized buffers.
 	indexTermLeafBuilderCache = make(chan *IndexTermLeafBuilder, 4)
@@ -450,10 +453,24 @@ func (s *IndexTermLeafBuilder) lookupUse(
 	}
 }
 
-func (s *IndexTermLeafBuilder) reset() {
-	clear(s.derived[:cap(s.derived)])
-	clear(s.dictionaries[:cap(s.dictionaries)])
-	s.dictionaries = s.dictionaries[:0]
+// reset clears borrowed keys, posting slices and dictionary payloads even
+// on partial failure. Caller-owned workspaces keep their own capacity.
+func (s *IndexTermLeafBuilder) reset(limit int) {
+	s.derived = memlife.ResetSlice(s.derived[:cap(s.derived)], limit)
+	s.dictionaries = memlife.ResetSlice(s.dictionaries[:cap(s.dictionaries)], limit)
+	s.postings = memlife.ReuseCap(s.postings, limit)
+	s.uses = memlife.ReuseCap(s.uses, limit)
+	s.useTable = memlife.ReuseCap(s.useTable, 2*limit)
+}
+
+// release applies the same bounds to the channel cache and the pool.
+func (s *IndexTermLeafBuilder) release() {
+	s.reset(indexTermLeafMaxRetainedPostings)
+	select {
+	case indexTermLeafBuilderCache <- s:
+	default:
+		indexTermLeafBuilderPool.Put(s)
+	}
 }
 
 func (p *indexTermLeafDerivedPosting) payload(terms []IndexTermLeafTerm) []byte {

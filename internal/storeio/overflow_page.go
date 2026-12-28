@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -30,7 +30,7 @@ const (
 	overflowLZ4MinBytes = 32
 
 	// overflowLZ4MaxPooledScratchBytes caps retained per-entry scratch capacity
-	// in overflowLZ4Pool so multi-megabyte outliers do not pin large slabs while
+	// in overflowLZ4Bytes so multi-megabyte outliers do not pin large slabs while
 	// keeping warm 2 KiB..1 MiB overflow workloads at 0 allocs/op.
 	overflowLZ4MaxPooledScratchBytes = (1 << 20) + (64 << 10)
 )
@@ -39,36 +39,12 @@ const (
 // value extent.
 var ErrOverflowPageCorrupt = errors.New("vibedb: corrupt Store overflow page")
 
-type overflowLZ4Scratch struct {
-	comp lz4.Compressor
-	buf  []byte
-}
-
-var overflowLZ4Pool = sync.Pool{
-	New: func() any { return &overflowLZ4Scratch{} },
-}
-
-func acquireOverflowLZ4Scratch(minBuf int) (*overflowLZ4Scratch, []byte) {
-	s := overflowLZ4Pool.Get().(*overflowLZ4Scratch)
-	if minBuf <= 0 {
-		return s, nil
-	}
-	if cap(s.buf) >= minBuf {
-		return s, s.buf[:minBuf]
-	}
-	if minBuf <= overflowLZ4MaxPooledScratchBytes {
-		s.buf = make([]byte, minBuf)
-		return s, s.buf
-	}
-	return s, make([]byte, minBuf)
-}
-
-func (s *overflowLZ4Scratch) release() {
-	if cap(s.buf) > overflowLZ4MaxPooledScratchBytes {
-		s.buf = nil
-	}
-	overflowLZ4Pool.Put(s)
-}
+// Validation only needs bytes. Preparation with caller-owned output only
+// needs a compressor. Neither pool keeps a reference to the other.
+var (
+	overflowLZ4Pool  = memlife.NewPool[lz4.Compressor](nil, nil)
+	overflowLZ4Bytes = memlife.NewBytePool(0, overflowLZ4MaxPooledScratchBytes)
+)
 
 // overflowLZ4SavesSpace reports whether storing compressedLen bytes saves at
 // least 12.5% compared to raw uncompressedLen bytes (compressedLen <= 7/8 *
@@ -199,9 +175,9 @@ func PrepareOverflowPiece(scratch, data []byte, allocationQuantum uint32) (Overf
 			} else {
 				compDst = make([]byte, bound)
 			}
-			s, _ := acquireOverflowLZ4Scratch(0)
-			n, err := s.comp.CompressBlock(data, compDst)
-			s.release()
+			comp := overflowLZ4Pool.Get()
+			n, err := comp.CompressBlock(data, compDst)
+			overflowLZ4Pool.Put(comp)
 			if err == nil && overflowLZ4SavesSpace(n, len(data)) {
 				stored = compDst[:n:n]
 				flags = OverflowFlagLZ4
@@ -232,9 +208,11 @@ func OverflowPageCompressedExtentSize(data []byte, allocationQuantum uint32) (ex
 	if len(data) >= overflowLZ4MinBytes {
 		bound := lz4.CompressBlockBound(len(data))
 		if bound > 0 && bound <= maxIntValue {
-			s, workBuf := acquireOverflowLZ4Scratch(bound)
-			n, compErr := s.comp.CompressBlock(data, workBuf)
-			s.release()
+			work := overflowLZ4Bytes.Get(bound)
+			comp := overflowLZ4Pool.Get()
+			n, compErr := comp.CompressBlock(data, (*work)[:bound])
+			overflowLZ4Pool.Put(comp)
+			overflowLZ4Bytes.Put(work)
 			if compErr == nil && overflowLZ4SavesSpace(n, len(data)) {
 				storedLen = n
 				compressed = true
@@ -266,26 +244,25 @@ func EncodeOverflowPage(dst []byte, header OverflowPageHeader, data []byte, file
 		return nil, fmt.Errorf("%w: overflow identity, bounds, or location", ErrInvalidWrite)
 	}
 	var (
-		s       *overflowLZ4Scratch
-		workBuf []byte
-		stored  = data
-		flags   uint32
+		work   *[]byte
+		stored = data
+		flags  uint32
 	)
 	if len(data) >= overflowLZ4MinBytes {
 		bound := lz4.CompressBlockBound(len(data))
 		if bound > 0 && bound <= maxIntValue {
-			s, workBuf = acquireOverflowLZ4Scratch(bound)
-			n, err := s.comp.CompressBlock(data, workBuf)
+			work = overflowLZ4Bytes.Get(bound)
+			comp := overflowLZ4Pool.Get()
+			n, err := comp.CompressBlock(data, (*work)[:bound])
+			overflowLZ4Pool.Put(comp)
 			if err == nil && overflowLZ4SavesSpace(n, len(data)) {
-				stored = workBuf[:n]
+				stored = (*work)[:n:n]
 				flags = OverflowFlagLZ4
 			}
 		}
 	}
 	page, err := encodeOverflowPageStored(dst, header, stored, len(data), flags, fileEnd, nextLogicalID, allocationQuantum)
-	if s != nil {
-		s.release()
-	}
+	overflowLZ4Bytes.Put(work)
 	return page, err
 }
 
@@ -548,9 +525,9 @@ func validateOverflowLZ4Payload(stored []byte, uncompressedLen int) error {
 	if !overflowLZ4LengthPlausible(len(stored), uint64(uncompressedLen)) {
 		return fmt.Errorf("%w: lz4 length bounds", ErrOverflowPageCorrupt)
 	}
-	s, workBuf := acquireOverflowLZ4Scratch(uncompressedLen)
-	n, err := lz4.UncompressBlock(stored, workBuf)
-	s.release()
+	work := overflowLZ4Bytes.Get(uncompressedLen)
+	n, err := lz4.UncompressBlock(stored, (*work)[:uncompressedLen])
+	overflowLZ4Bytes.Put(work)
 	if err != nil || n != uncompressedLen {
 		return fmt.Errorf("%w: lz4 decode", ErrOverflowPageCorrupt)
 	}

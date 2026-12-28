@@ -197,6 +197,9 @@ func TestVCC1FuncDepParityAndExceptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildFuncDepInto: %v", err)
 	}
+	if got := string(rawFD[:4]); got != "VDF1" {
+		t.Fatalf("functional dependency magic = %q, want VDF1", got)
+	}
 	var fd FuncDepView
 	if err := OpenVFD1Into(rawFD, &fd); err != nil {
 		t.Fatalf("OpenVFD1Into: %v", err)
@@ -261,14 +264,20 @@ func TestVCC1FuncDepParityAndExceptions(t *testing.T) {
 	for _, cut := range []int{0, 4, vfdHdrLen, len(rawFD) - 1} {
 		var tmp FuncDepView
 		if err := OpenVFD1Into(rawFD[:cut], &tmp); !errors.Is(err, ErrVCC1Corrupt) {
-			t.Fatalf("vfd trunc %d: %v", cut, err)
+			t.Fatalf("VDF1 trunc %d: %v", cut, err)
 		}
 	}
 	bad := append([]byte(nil), rawFD...)
 	bad[len(bad)-1] ^= 0x80
 	var tmp FuncDepView
 	if err := OpenVFD1Into(bad, &tmp); !errors.Is(err, ErrVCC1Corrupt) {
-		t.Fatalf("vfd bad crc: %v", err)
+		t.Fatalf("VDF1 bad crc: %v", err)
+	}
+	copy(bad[:4], tableDictFSSTColMagic)
+	end := len(bad) - vfdCRCLen
+	binary.LittleEndian.PutUint32(bad[end:], PageChecksum(bad[:end]))
+	if err := OpenVFD1Into(bad, &tmp); !errors.Is(err, ErrVCC1Corrupt) {
+		t.Fatalf("functional dependency with FSST magic: %v", err)
 	}
 }
 
@@ -398,6 +407,7 @@ func TestVCC1ZeroAllocs(t *testing.T) {
 }
 
 func FuzzVCC1Correlation(f *testing.F) {
+	f.Add([]byte("VDF1"), uint8(0))
 	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, uint8(0x55))
 	f.Add([]byte{0, 255, 128, 127, 0, 0, 1, 2}, uint8(0xff))
 	f.Fuzz(func(t *testing.T, data []byte, mask uint8) {

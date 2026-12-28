@@ -87,37 +87,37 @@ const compactPrimaryScanExtras = 16
 // bounded random-rank decoding. The on-disk representation and point-read
 // restart bound are unchanged.
 type CompactPrimaryScanDecoder struct {
-	bucket        BucketID
 	generation    uint64
 	lastRow       int
+	bucket        BucketID
+	leafRows      int32
 	prepared      bool
 	supported     bool
 	hasRankAffine bool
-	shapes        [compactPrimaryScanShapes]compactPrimaryScanShape
-	shapeMaxRow   [compactPrimaryScanShapes]uint32
-	shapeRows     [compactPrimaryScanShapes]int32
-	leafRows      int32
-	streamView    [compactPrimaryScanStreams]compactStreamView
-	streamPlan    [compactPrimaryScanStreams]compactPrimaryScanStream
-	streamFast    [compactPrimaryScanStreams]compactPrimaryScanFast
-	holeOps       [compactPrimaryScanStreams]compactScanHoleOp
-	extras        [compactPrimaryScanExtras]compactPrimaryScanExtra
-	streams       [compactPrimaryScanStreams]compactStreamSequentialState
-	dictionary    [compactPrimaryScanDictionaryBounds]uint16
-	fragments     [compactPrimaryScanDictionaryFragmentBytes]byte
-	key           compactStreamView
-	keyState      compactStreamSequentialState
-	keyPrior      [CommonPrimaryLeafMaxKeyBytes]byte
-	shapesUsed    uint8
-	streamsUsed   uint8
-	extrasUsed    uint8
 	keyArith      bool
 	keyPad        bool
 	keyWidth      uint8
+	shapesUsed    uint8
+	streamsUsed   uint8
+	extrasUsed    uint8
 	keyBase       int64
 	keyStep       int64
 	keyPrefix     []byte
 	keySuffix     []byte
+	key           compactStreamView
+	keyState      compactStreamSequentialState
+	shapes        [compactPrimaryScanShapes]compactPrimaryScanShape
+	shapeMaxRow   [compactPrimaryScanShapes]uint32
+	shapeRows     [compactPrimaryScanShapes]int32
+	streamView    [compactPrimaryScanStreams]compactStreamView
+	holeOps       [compactPrimaryScanStreams]compactScanHoleOp
+	extras        [compactPrimaryScanExtras]compactPrimaryScanExtra
+	streamPlan    [compactPrimaryScanStreams]compactPrimaryScanStream
+	streamFast    [compactPrimaryScanStreams]compactPrimaryScanFast
+	streams       [compactPrimaryScanStreams]compactStreamSequentialState
+	dictionary    [compactPrimaryScanDictionaryBounds]uint16
+	fragments     [compactPrimaryScanDictionaryFragmentBytes]byte
+	keyPrior      [CommonPrimaryLeafMaxKeyBytes]byte
 }
 
 // ClearBorrowed drops every borrowed slice view into a leaf page lease and

@@ -11,10 +11,9 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 	dateLimit int32,
 ) ([]byte, int, bool) {
 	meta := &d.shapes[shape]
-	holes := int(f.extHoles[shape])
-	opsBase := shape * scanSkeletonMaxHoles
-	eOps := f.extOps[opsBase : opsBase+holes]
+	holes := int(meta.holes)
 	firstStream := int(meta.first)
+	eOps := f.extOps[firstStream : firstStream+holes]
 	refNeed := f.extRefNeed[shape]
 	hasDyn := shape < 64 && f.extDynMask&(1<<uint(shape)) != 0
 	for i := range eOps {
