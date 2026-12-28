@@ -30,15 +30,25 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 	fs := flag.NewFlagSet("vibedb-pgdiff", flag.ContinueOnError)
 	vibedbDSN := fs.String("vibedb-dsn", os.Getenv("VIBEDB_PGDIFF_VIBEDB_DSN"), "VibeDB PostgreSQL-wire DSN (or VIBEDB_PGDIFF_VIBEDB_DSN)")
 	postgresDSN := fs.String("postgres-dsn", os.Getenv("VIBEDB_PGDIFF_PG_DSN"), "PostgreSQL 18.6 DSN (or VIBEDB_PGDIFF_PG_DSN)")
+	profile := fs.String("profile", pgdiff.ProfileCore, "SQL generator profile: core or extended")
 	seeds := fs.Int("seeds", 5, "number of deterministic sessions to execute")
 	queries := fs.Int("queries", 40, "number of mixed DML/SELECT statements per session")
 	seedFlag := fs.String("seed", "", "single explicit seed (0x... hex or decimal) for instant 1-line replay")
 	baseSeedFlag := fs.String("base-seed", fmt.Sprintf("0x%016x", pgdiff.DefaultBaseSeed), "base seed for multi-seed runs")
 	timeout := fs.Duration("timeout", 10*time.Second, "per-query timeout")
 	stopOnMismatch := fs.Bool("stop-on-mismatch", true, "stop after the first mismatch")
+	enableTLP := fs.Bool("tlp", false, "run SQLancer Ternary Logic Partitioning (extended profile)")
+	tlpPreds := fs.Int("tlp-predicates", 10, "number of TLP predicates per seed")
+	enableDQP := fs.Bool("dqp", false, "run Differential Query Plan checks on the reference engine")
+	minimize := fs.Bool("minimize", false, "apply delta-debugging minimizer to diverging histories")
 	jsonReportPath := fs.String("json-report", "", "optional path to write a JSON summary report")
 
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *profile != pgdiff.ProfileCore && *profile != pgdiff.ProfileExtended {
+		fmt.Fprintf(os.Stderr, "vibedb-pgdiff: invalid --profile %q (want core or extended)\n", *profile)
 		return 2
 	}
 
@@ -67,12 +77,17 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 	cfg := pgdiff.Config{
 		VibeDBDSN:           *vibedbDSN,
 		PostgresDSN:         *postgresDSN,
+		Profile:             *profile,
 		Seeds:               *seeds,
 		QueriesPerSeed:      *queries,
 		ExplicitSeed:        explicitSeed,
 		BaseSeed:            baseSeed,
 		QueryTimeout:        *timeout,
 		StopOnFirstMismatch: *stopOnMismatch,
+		EnableTLP:           *enableTLP,
+		TLPPredicates:       *tlpPreds,
+		EnableDQP:           *enableDQP,
+		Minimize:            *minimize,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -91,7 +106,8 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 	}
 
 	fmt.Printf(
-		"pgdiff: seeds=%d statements=%d (ok=%d both_err=%d ddl=%d dml=%d queries=%d) mismatches=%d duration=%dms\n",
+		"pgdiff: profile=%s seeds=%d statements=%d (ok=%d both_err=%d ddl=%d dml=%d queries=%d) mismatches=%d duration=%dms\n",
+		report.Profile,
 		report.SeedsRun,
 		report.StatementsExecuted,
 		report.StatementsSucceeded,
@@ -102,10 +118,30 @@ func runWith(args []string, compare func(context.Context, pgdiff.Config) (*pgdif
 		report.MismatchCount,
 		report.DurationMS,
 	)
+	if report.TLP != nil {
+		fmt.Printf(
+			"pgdiff-tlp: checks=%d passed=%d both_err=%d violations=%d\n",
+			report.TLP.ChecksRun, report.TLP.ChecksPassed, report.TLP.ChecksErrored, report.TLP.ViolationCount,
+		)
+	}
+	if report.DQP != nil {
+		fmt.Printf(
+			"pgdiff-dqp: checks=%d passed=%d skipped_knobs=%v violations=%d\n",
+			report.DQP.ChecksRun, report.DQP.ChecksPassed, report.DQP.KnobsSkipped, report.DQP.ViolationCount,
+		)
+	}
 
-	if report.MismatchCount > 0 {
+	failed := report.MismatchCount > 0 ||
+		(report.TLP != nil && report.TLP.ViolationCount > 0) ||
+		(report.DQP != nil && report.DQP.ViolationCount > 0)
+	if failed {
 		for _, m := range report.Mismatches {
 			fmt.Fprint(os.Stderr, m.FormatReproducer())
+		}
+		if report.TLP != nil {
+			for _, v := range report.TLP.Violations {
+				fmt.Fprint(os.Stderr, v.Format())
+			}
 		}
 		return 1
 	}

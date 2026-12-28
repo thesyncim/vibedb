@@ -140,6 +140,28 @@ jobs:
             --seeds 10 \
             --queries 50 \
             --json-report "${out_dir}/pgdiff-report.json"
+
+          "${work_dir}/vibedb-pgdiff" \
+            --postgres-dsn "postgres://postgres:pgdiff-ci-password@127.0.0.1:5432/postgres?sslmode=disable" \
+            --vibedb-dsn "postgres://regress@${vibe_addr}/regression?sslmode=disable" \
+            --profile extended \
+            --tlp \
+            --tlp-predicates 15 \
+            --dqp \
+            --minimize \
+            --seeds 3 \
+            --queries 30 \
+            --stop-on-mismatch=false \
+            --json-report "${out_dir}/pgdiff-extended-report.json" || \
+            echo "NOTE: extended pgdiff/TLP reported divergences (see pgdiff-extended-report.json)"
+      - name: Run Hermitage isolation, locking, EPQ, savepoint, and deadlock suite
+        env:
+          VIBEDB_PGDIFF_PG_DSN: "postgres://postgres:pgdiff-ci-password@127.0.0.1:5432/postgres?sslmode=disable"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd integration/pgcompat
+          go test -race -v -count=1 ./isolation
       - name: Upload pgdiff evidence
         if: always()
         uses: actions/upload-artifact@v4

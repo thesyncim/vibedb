@@ -20,15 +20,23 @@ type EndpointDialer func(ctx context.Context) (*Client, error)
 type Config struct {
 	VibeDBDSN           string
 	PostgresDSN         string
+	Profile             string
 	Seeds               int
 	QueriesPerSeed      int
 	ExplicitSeed        *uint64
 	BaseSeed            uint64
 	QueryTimeout        time.Duration
 	StopOnFirstMismatch bool
+	EnableTLP           bool
+	TLPPredicates       int
+	EnableDQP           bool
+	Minimize            bool
 }
 
 func (c *Config) normalize() {
+	if c.Profile == "" {
+		c.Profile = ProfileCore
+	}
 	if c.Seeds <= 0 {
 		c.Seeds = 5
 	}
@@ -40,6 +48,9 @@ func (c *Config) normalize() {
 	}
 	if c.QueryTimeout <= 0 {
 		c.QueryTimeout = 10 * time.Second
+	}
+	if c.TLPPredicates <= 0 {
+		c.TLPPredicates = 10
 	}
 }
 
@@ -98,6 +109,7 @@ type Mismatch struct {
 	Ordered        bool          `json:"ordered"`
 	SQL            string        `json:"sql"`
 	History        []string      `json:"history"`
+	Minimized      bool          `json:"minimized,omitempty"`
 	Postgres       ResultSummary `json:"postgres"`
 	VibeDB         ResultSummary `json:"vibedb"`
 }
@@ -150,6 +162,7 @@ func writeResultSummary(b *strings.Builder, s ResultSummary) {
 
 // Report aggregates statistics and any mismatches across a differential run.
 type Report struct {
+	Profile               string     `json:"profile,omitempty"`
 	SeedsRun              int        `json:"seeds_run"`
 	StatementsExecuted    int        `json:"statements_executed"`
 	StatementsSucceeded   int        `json:"statements_succeeded"`
@@ -159,6 +172,8 @@ type Report struct {
 	QueryCount            int        `json:"query_count"`
 	MismatchCount         int        `json:"mismatch_count"`
 	Mismatches            []Mismatch `json:"mismatches,omitempty"`
+	TLP                   *TLPReport `json:"tlp,omitempty"`
+	DQP                   *DQPReport `json:"dqp,omitempty"`
 	DurationMS            int64      `json:"duration_ms"`
 }
 
@@ -198,7 +213,13 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 func RunWithDialers(ctx context.Context, cfg Config, pgDialer, vibeDialer EndpointDialer) (*Report, error) {
 	cfg.normalize()
 	start := time.Now()
-	report := &Report{}
+	report := &Report{Profile: cfg.Profile}
+	if cfg.EnableTLP {
+		report.TLP = &TLPReport{}
+	}
+	if cfg.EnableDQP {
+		report.DQP = &DQPReport{}
+	}
 
 	var seeds []uint64
 	if cfg.ExplicitSeed != nil {
@@ -215,7 +236,12 @@ func RunWithDialers(ctx context.Context, cfg Config, pgDialer, vibeDialer Endpoi
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		plan := GenerateSession(seed, cfg.QueriesPerSeed)
+		var plan SessionPlan
+		if cfg.Profile == ProfileExtended {
+			plan = GenerateExtendedSession(seed, cfg.QueriesPerSeed)
+		} else {
+			plan = GenerateSession(seed, cfg.QueriesPerSeed)
+		}
 		mismatch, err := runSession(ctx, cfg, plan, pgDialer, vibeDialer, report)
 		if err != nil {
 			report.DurationMS = time.Since(start).Milliseconds()
@@ -223,6 +249,9 @@ func RunWithDialers(ctx context.Context, cfg Config, pgDialer, vibeDialer Endpoi
 		}
 		report.SeedsRun++
 		if mismatch != nil {
+			if cfg.Minimize {
+				mismatch = minimizeMismatch(ctx, cfg, plan.Cleanup, *mismatch, pgDialer, vibeDialer)
+			}
 			report.Mismatches = append(report.Mismatches, *mismatch)
 			report.MismatchCount = len(report.Mismatches)
 			if cfg.StopOnFirstMismatch {
@@ -333,7 +362,97 @@ func runSession(
 		}
 	}
 
+	if cfg.EnableTLP && cfg.Profile == ProfileExtended {
+		preds := GenerateTLPPredicates(plan.Seed, cfg.TLPPredicates)
+		pTable := plan.Prefix + "_p"
+		tlpCols := "id, grp, val, amt, active, label"
+		tlpRes, err := RunTLP(ctx, vibeClient, "vibedb", plan.Seed, pTable, tlpCols, preds, cfg.QueryTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("tlp vibedb: %w", err)
+		}
+		report.TLP.ChecksRun += tlpRes.ChecksRun
+		report.TLP.ChecksPassed += tlpRes.ChecksPassed
+		report.TLP.ChecksErrored += tlpRes.ChecksErrored
+		report.TLP.Violations = append(report.TLP.Violations, tlpRes.Violations...)
+		report.TLP.ViolationCount = len(report.TLP.Violations)
+	}
+
+	if cfg.EnableDQP {
+		dqpQueries := plan.Queries
+		if len(dqpQueries) > 10 {
+			dqpQueries = dqpQueries[:10]
+		}
+		dqpRes, err := RunDQP(ctx, pgClient, "postgres", dqpQueries, nil, cfg.QueryTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("dqp postgres: %w", err)
+		}
+		report.DQP.ChecksRun += dqpRes.ChecksRun
+		report.DQP.ChecksPassed += dqpRes.ChecksPassed
+		if len(report.DQP.KnobsSkipped) == 0 && len(dqpRes.KnobsSkipped) > 0 {
+			report.DQP.KnobsSkipped = dqpRes.KnobsSkipped
+		}
+		report.DQP.Violations = append(report.DQP.Violations, dqpRes.Violations...)
+		report.DQP.ViolationCount = len(report.DQP.Violations)
+	}
+
 	return nil, nil
+}
+
+func minimizeMismatch(
+	ctx context.Context,
+	cfg Config,
+	cleanup []Statement,
+	m Mismatch,
+	pgDialer, vibeDialer EndpointDialer,
+) *Mismatch {
+	reproduces := func(history []string) bool {
+		pgClient, err := dialWithTimeout(ctx, cfg.QueryTimeout, pgDialer)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = pgClient.Close() }()
+		vibeClient, err := dialWithTimeout(ctx, cfg.QueryTimeout, vibeDialer)
+		if err != nil {
+			return false
+		}
+		defer func() { _ = vibeClient.Close() }()
+
+		runClean := func() {
+			cctx, cancel := context.WithTimeout(context.Background(), cfg.QueryTimeout)
+			defer cancel()
+			for _, st := range cleanup {
+				_, _ = pgClient.Exec(cctx, st.SQL)
+				_, _ = vibeClient.Exec(cctx, st.SQL)
+			}
+		}
+		runClean()
+		defer runClean()
+
+		for _, sql := range history {
+			if _, err := execWithTimeout(ctx, cfg.QueryTimeout, pgClient, sql); err != nil {
+				return false
+			}
+			if _, err := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, sql); err != nil {
+				return false
+			}
+		}
+		pgRes, err := execWithTimeout(ctx, cfg.QueryTimeout, pgClient, m.SQL)
+		if err != nil {
+			return false
+		}
+		vibeRes, err := execWithTimeout(ctx, cfg.QueryTimeout, vibeClient, m.SQL)
+		if err != nil {
+			return false
+		}
+		comp := CompareResults(pgRes, vibeRes, m.Ordered)
+		return !comp.Match && comp.Kind == m.Kind
+	}
+
+	if len(m.History) > 0 {
+		m.History = MinimizeHistory(m.History, reproduces)
+		m.Minimized = true
+	}
+	return &m
 }
 
 func splitMix64(x uint64) uint64 {
