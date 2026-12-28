@@ -120,7 +120,7 @@ func discoverTwoShardIntKeys(t *testing.T, exec *Executor, coord *distributedtxn
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, shard, err := dtx.routeTableScalar(snap, table, sc)
+		_, shard, err := snap.routeTableScalar(table, sc)
 		if err != nil {
 			t.Fatalf("routeTableScalar(%s, %d): %v", table, i, err)
 		}

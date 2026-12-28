@@ -798,7 +798,7 @@ func (s *postgresSession) Tables(ctx context.Context) ([]driver.TableInfo, error
 		return nil, ErrNoCatalog
 	}
 	profiles := snapshot.ReplicatedTableProfiles()
-	perm := s.attachMatViewTableInfos(snapshot, replicatedTableInfos(snapshot, profiles))
+	perm := s.attachMatViewTableInfos(snapshot, snapshot.replicatedTableInfos(profiles))
 	return s.mergeTempTableInfos(ctx, perm), nil
 }
 
@@ -827,8 +827,8 @@ func (s *postgresSession) CatalogEpoch() uint64 {
 	return epoch
 }
 
-func replicatedTableInfos(snapshot *Snapshot, profiles []ReplicatedTableProfile) []driver.TableInfo {
-	profiles = filterGlobalIndexShadowProfiles(snapshot, profiles)
+func (snapshot *Snapshot) replicatedTableInfos(profiles []ReplicatedTableProfile) []driver.TableInfo {
+	profiles = snapshot.filterGlobalIndexShadowProfiles(profiles)
 	tables := make([]driver.TableInfo, len(profiles))
 	for i, p := range profiles {
 		pk := ""

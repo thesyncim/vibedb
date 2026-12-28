@@ -19,8 +19,7 @@ import (
 	"github.com/thesyncim/vibedb/shardservice"
 )
 
-func reserveLocalIntents(
-	snap *Snapshot,
+func (snap *Snapshot) reserveLocalIntents(
 	g *replicatedParticipantGroup,
 	groupID uint64,
 	txnID uint64,
@@ -45,7 +44,7 @@ func reserveLocalIntents(
 				return distributedtxn.ErrSerializationFailure
 			}
 			if !ks.latestCommitted.IsEmpty() && readTS.Less(ks.latestCommitted) {
-				if uqErr := checkLocalUniqueGlobalIndexConflictForIntents(snap, g, ks, txnID, rk, intents); uqErr != nil {
+				if uqErr := snap.checkLocalUniqueGlobalIndexConflictForIntents(g, ks, txnID, rk, intents); uqErr != nil {
 					return uqErr
 				}
 				return distributedtxn.ErrSerializationFailure
@@ -63,7 +62,7 @@ func reserveLocalIntents(
 				}
 			}
 			if !ks.latestCommitted.IsEmpty() && readTS.Less(ks.latestCommitted) {
-				if uqErr := checkLocalUniqueGlobalIndexConflict(snap, g, ks, txnID, intent); uqErr != nil {
+				if uqErr := snap.checkLocalUniqueGlobalIndexConflict(g, ks, txnID, intent); uqErr != nil {
 					return uqErr
 				}
 				return &distributedtxn.WriteConflictError{
@@ -83,7 +82,7 @@ func reserveLocalIntents(
 	return nil
 }
 
-func releaseLocalIntents(g *replicatedParticipantGroup, txnID uint64, intents []distributedtxn.WriteIntent) {
+func (g *replicatedParticipantGroup) releaseLocalIntents(txnID uint64, intents []distributedtxn.WriteIntent) {
 	g.mu.Lock()
 	for _, intent := range intents {
 		if ks := g.lookupKey(intent.Key); ks != nil && ks.activeIntentTxn == txnID {
@@ -121,7 +120,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 
 	// Atomically validate local MVCC write-write conflicts and reserve local
 	// in-flight intents before network round-trips to eliminate TOCTOU races.
-	if err := reserveLocalIntents(snap, g, groupID, txnID, readTS, commitTS, nil, intents); err != nil {
+	if err := snap.reserveLocalIntents(g, groupID, txnID, readTS, commitTS, nil, intents); err != nil {
 		g.mu.Lock()
 		g.stagedTxns[txnID] = &replicatedStagedTxn{txnID: txnID, stagedRPC: false}
 		g.mu.Unlock()
@@ -129,7 +128,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	}
 
 	abortLocalStage := func() {
-		releaseLocalIntents(g, txnID, intents)
+		g.releaseLocalIntents(txnID, intents)
 		g.mu.Lock()
 		g.stagedTxns[txnID] = &replicatedStagedTxn{txnID: txnID, stagedRPC: false}
 		g.mu.Unlock()
@@ -147,7 +146,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			if pre, hasPre := preImages.get(intent.Key); hasPre && !obs.matches(pre.found, pre.value) {
 				g.mu.RUnlock()
 				abortLocalStage()
-				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
+				if uqErr := snap.checkPreImageUniqueGlobalIndexConflict(intent, obs, pre); uqErr != nil {
 					return uqErr
 				}
 				return &distributedtxn.WriteConflictError{
@@ -160,7 +159,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	}
 	txnReads := g.cloneTxnReadsLocked(txnID)
 	g.mu.RUnlock()
-	defer releaseTxnReadLog(txnReads)
+	defer txnReads.release()
 	g.mu.Lock()
 	g.markTxnWritesLocked(txnID, intents)
 	g.mu.Unlock()
@@ -479,7 +478,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 	readsTaken := false
 	defer func() {
 		if readsTaken {
-			releaseTxnReadLog(txnReads)
+			txnReads.release()
 			return
 		}
 		g.mu.Lock()
@@ -764,7 +763,7 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 	// creation of the transaction carried: the staged or decided commit
 	// timestamp, or the record's begin when a reclaim floor raised it.
 	id := s.deriveTxnID(txnID)
-	fenceBegin := max(cmp.Or(stagedCommitTS(staged), commitTS).WallTime, s.txnCreationBegin(id, hlc.Timestamp{}))
+	fenceBegin := max(cmp.Or(staged.effectiveCommitTS(), commitTS).WallTime, s.txnCreationBegin(id, hlc.Timestamp{}))
 	return s.resolveTarget(authCtx, g, groupID, txnID, true, staged, id, commitTS, commit, fenceBegin)
 }
 
@@ -888,7 +887,7 @@ func (s *ReplicatedShardParticipantStore) resolveTargetOnce(
 		if raiseFloor && commit {
 			// No per-key state was kept for this target.
 			g.mu.Lock()
-			g.raiseCommitFloorLocked(cmp.Or(commitTS, stagedCommitTS(staged)))
+			g.raiseCommitFloorLocked(cmp.Or(commitTS, staged.effectiveCommitTS()))
 			g.mu.Unlock()
 		}
 		if local {
@@ -1024,7 +1023,7 @@ func (s *ReplicatedShardParticipantStore) coldCommitReleased(
 	}
 }
 
-func stagedCommitTS(staged *replicatedStagedTxn) hlc.Timestamp {
+func (staged *replicatedStagedTxn) effectiveCommitTS() hlc.Timestamp {
 	if staged == nil {
 		return hlc.Timestamp{}
 	}
@@ -1130,7 +1129,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 
 	// Atomically validate local MVCC conflicts and reserve local in-flight
 	// intents before network round-trips to eliminate TOCTOU lost-update races.
-	if err := reserveLocalIntents(snap, g, groupID, txnID, readTS, commitTS, readKeys, intents); err != nil {
+	if err := snap.reserveLocalIntents(g, groupID, txnID, readTS, commitTS, readKeys, intents); err != nil {
 		return err
 	}
 	committed := false
@@ -1139,7 +1138,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 	readsTaken := false
 	defer func() {
 		if !committed {
-			releaseLocalIntents(g, txnID, intents)
+			g.releaseLocalIntents(txnID, intents)
 		}
 		if handOff {
 			// The two-phase path validates the same reads.
@@ -1149,7 +1148,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 			return
 		}
 		if readsTaken {
-			releaseTxnReadLog(txnReads)
+			txnReads.release()
 			return
 		}
 		g.mu.Lock()
@@ -1165,7 +1164,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 	for _, intent := range intents {
 		if obs, hasObs := txnReads.lookup(intent.Key); hasObs {
 			if pre, hasPre := preImages.get(intent.Key); hasPre && !obs.matches(pre.found, pre.value) {
-				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
+				if uqErr := snap.checkPreImageUniqueGlobalIndexConflict(intent, obs, pre); uqErr != nil {
 					return uqErr
 				}
 				if len(readKeys) > 0 {

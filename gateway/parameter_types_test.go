@@ -146,25 +146,25 @@ func TestPreparedQueryParameterValidationUsesRetainedArity(t *testing.T) {
 		Params:     []shardservice.Param{shardservice.NullParam()},
 		ParamTypes: []sqldriver.ParamType{sqldriver.ParamTypeText},
 	}
-	if err := validatePreparedQueryParameters(&valid, 1); err != nil {
+	if err := valid.validatePreparedParameters(1); err != nil {
 		t.Fatalf("prepared parameters = %v", err)
 	}
 
 	wrongArity := valid
 	wrongArity.Params = nil
-	if err := validatePreparedQueryParameters(&wrongArity, 1); !errors.Is(err, ErrPlanParameters) {
+	if err := wrongArity.validatePreparedParameters(1); !errors.Is(err, ErrPlanParameters) {
 		t.Fatalf("wrong arity error = %v, want ErrPlanParameters", err)
 	}
 
 	invalidPayload := valid
 	invalidPayload.Params = []shardservice.Param{{Kind: shardservice.ParamKind(255)}}
-	if err := validatePreparedQueryParameters(&invalidPayload, 1); !errors.Is(err, ErrPlanParameters) {
+	if err := invalidPayload.validatePreparedParameters(1); !errors.Is(err, ErrPlanParameters) {
 		t.Fatalf("invalid payload error = %v, want ErrPlanParameters", err)
 	}
 
 	invalidTypes := valid
 	invalidTypes.ParamTypes = []sqldriver.ParamType{sqldriver.ParamTypeInvalid}
-	if err := validatePreparedQueryParameters(&invalidTypes, 1); !errors.Is(err, ErrPlanParameters) {
+	if err := invalidTypes.validatePreparedParameters(1); !errors.Is(err, ErrPlanParameters) {
 		t.Fatalf("invalid type error = %v, want ErrPlanParameters", err)
 	}
 }

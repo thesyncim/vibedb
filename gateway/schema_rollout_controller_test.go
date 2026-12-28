@@ -124,7 +124,7 @@ func schemaControllerPlans(
 	t testing.TB, id [32]byte, base, target *Snapshot,
 ) []SchemaRolloutReplicaPlan {
 	t.Helper()
-	changes, err := schemaRolloutChanges(base, target)
+	changes, err := base.schemaRolloutChanges(target)
 	if err != nil {
 		t.Fatal(err)
 	}

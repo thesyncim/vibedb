@@ -124,29 +124,25 @@ func (s *postgresSession) prepareHybridSelect(
 		permColBuf  [][][]query.Cell
 		err         error
 	)
-	if live := coordinatorLiveColumns(tree); live != nil && allHybridTablesInLive(tempRefs, permRefs, live) {
-		liveMap := make(map[string][]string, len(live))
-		for i := range live {
-			liveMap[live[i].table] = live[i].cols
-		}
-		compiled, err = query.PrepareTableBatchJoin(text, tree, queryParameterTypes, liveMap)
+	live := coordinatorLiveColumns(tree)
+	if len(live) > 0 && live.orderPrefix(tempRefs) && live[len(tempRefs):].orderPrefix(permRefs) {
+		compiled, err = live.prepareJoin(text, tree, queryParameterTypes)
 		if err != nil {
 			return nil, err
 		}
 		if compiled.ReadsTableBatches() {
-			tempCols = make([][]string, len(tempRefs))
-			for i, ref := range tempRefs {
-				tempCols[i] = liveMap[ref]
+			columns := make([][]string, len(tempRefs)+len(permRefs))
+			for i := range columns {
+				columns[i] = live[i].cols
 			}
-			permCols = make([][]string, len(permRefs))
+			tempCols = columns[:len(tempRefs):len(tempRefs)]
+			permCols = columns[len(tempRefs):]
 			tempScratch = make([]driver.TempTableBatchScratch, len(tempRefs))
 			permBatches = make([]hybridPermBatchScratch, len(permRefs))
 			permColBuf = make([][][]query.Cell, len(permRefs))
 			permSQL = make([]string, len(permRefs))
 			for i, permRef := range permRefs {
-				cols := liveMap[permRef]
-				permCols[i] = cols
-				permSQL[i] = buildHybridPermSelectSQL(permRef, cols)
+				permSQL[i] = buildHybridPermSelectSQL(permRef, permCols[i])
 			}
 		}
 	}
@@ -188,16 +184,18 @@ func (s *postgresSession) prepareHybridSelect(
 	return st, nil
 }
 
-func allHybridTablesInLive(tempRefs, permRefs []string, live []coordinatorLiveTable) bool {
-	for _, name := range tempRefs {
-		if _, ok := lookupCoordinatorLiveTable(live, name); !ok {
+// orderPrefix puts each distinct physical table in reference order so the
+// statement can retain just the columns without a second name lookup.
+func (live coordinatorLiveTables) orderPrefix(refs []string) bool {
+	for i, ref := range refs {
+		j := i
+		for j < len(live) && live[j].table != ref {
+			j++
+		}
+		if j == len(live) {
 			return false
 		}
-	}
-	for _, name := range permRefs {
-		if _, ok := lookupCoordinatorLiveTable(live, name); !ok {
-			return false
-		}
+		live[i], live[j] = live[j], live[i]
 	}
 	return true
 }

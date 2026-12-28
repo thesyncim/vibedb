@@ -53,7 +53,11 @@ func (e *Executor) Analyze(ctx context.Context, table string, columns []string) 
 
 		if analyzeErr == nil {
 			if len(results) > 0 {
-				if pubErr := e.catalog.updateTableStatisticsPartial(results, partialTable, nil); pubErr != nil {
+				var partialTables []string
+				if partialTable != "" {
+					partialTables = []string{partialTable}
+				}
+				if pubErr := e.catalog.UpdateTableStatistics(results, partialTables); pubErr != nil {
 					return nil, pubErr
 				}
 				e.InvalidatePlanCache()
@@ -91,13 +95,13 @@ func (e *Executor) analyzePinned(
 		if _, _, _, placed := snap.plannerTableFor(table); !placed {
 			return nil, "", fmt.Errorf("%w: %q", driver.ErrTableNotFound, table)
 		}
-		if err := validateClusterAnalyzeColumns(snap, table, columns); err != nil {
+		if err := snap.validateClusterAnalyzeColumns(table, columns); err != nil {
 			return nil, "", err
 		}
 		targetTables = []string{table}
 		requested = dedupeStrings(columns)
 	} else {
-		targetTables = analyzeUserTables(snap)
+		targetTables = snap.analyzeUserTables()
 	}
 	if len(targetTables) == 0 {
 		return nil, "", nil
@@ -122,7 +126,7 @@ func (e *Executor) analyzePinned(
 	return results, partialTable, nil
 }
 
-func analyzeUserTables(snap *Snapshot) []string {
+func (snap *Snapshot) analyzeUserTables() []string {
 	if snap == nil {
 		return nil
 	}
@@ -165,7 +169,7 @@ func analyzeUserTables(snap *Snapshot) []string {
 	return slices.Compact(names)
 }
 
-func declaredTopLevelColumns(snap *Snapshot, table string) ([]string, bool) {
+func (snap *Snapshot) declaredTopLevelColumns(table string) ([]string, bool) {
 	if snap == nil {
 		return nil, false
 	}
@@ -182,11 +186,11 @@ func declaredTopLevelColumns(snap *Snapshot, table string) ([]string, bool) {
 	return cols, len(cols) > 0
 }
 
-func validateClusterAnalyzeColumns(snap *Snapshot, table string, columns []string) error {
+func (snap *Snapshot) validateClusterAnalyzeColumns(table string, columns []string) error {
 	if len(columns) == 0 {
 		return nil
 	}
-	declared, hasDecl := declaredTopLevelColumns(snap, table)
+	declared, hasDecl := snap.declaredTopLevelColumns(table)
 	if !hasDecl {
 		return nil
 	}
@@ -202,11 +206,11 @@ func validateClusterAnalyzeColumns(snap *Snapshot, table string, columns []strin
 	return nil
 }
 
-func tableAnalyzeColumnList(snap *Snapshot, table string, placementColumns, requested []string) (cols []string, explicit, hasDeclared bool) {
+func (snap *Snapshot) tableAnalyzeColumnList(table string, placementColumns, requested []string) (cols []string, explicit, hasDeclared bool) {
 	if len(requested) > 0 {
 		return requested, true, true
 	}
-	cols, hasDeclared = declaredTopLevelColumns(snap, table)
+	cols, hasDeclared = snap.declaredTopLevelColumns(table)
 	// attachReplicatedTableProfiles verifies that the primary keys of a
 	// replicated table exactly match its placement columns.
 	for _, ptr := range placementColumns {
@@ -243,7 +247,7 @@ func (e *Executor) analyzeSingleTable(
 		return TableStatistics{}, &CatalogError{Reason: fmt.Sprintf("table %q has no active shards", table)}
 	}
 
-	targetCols, explicitCols, hasDeclared := tableAnalyzeColumnList(snap, table, placement.Columns, requestedCols)
+	targetCols, explicitCols, hasDeclared := snap.tableAnalyzeColumnList(table, placement.Columns, requestedCols)
 
 	// Attach pinned snapshot context so ReplicatedSQLTransport resolves routes
 	// strictly from this exact catalog generation.

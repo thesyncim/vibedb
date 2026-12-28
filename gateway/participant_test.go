@@ -12,7 +12,7 @@ func TestTxnReadLogNoscanAndOperations(t *testing.T) {
 	keys := makeBenchReadKeys(128)
 
 	log := acquireTxnReadLog()
-	defer releaseTxnReadLog(log)
+	defer log.release()
 	for i := range keys {
 		log.record(keys[i], true, val, int64(i))
 	}
@@ -56,7 +56,7 @@ func TestTxnReadLogNoscanAndOperations(t *testing.T) {
 	}
 	// Verify clonePooled preserves every key and index.
 	cloned := log.clonePooled()
-	defer releaseTxnReadLog(cloned)
+	defer cloned.release()
 	if cloned.len() != log.len() {
 		t.Fatalf("cloned len=%d, want %d", cloned.len(), log.len())
 	}
@@ -81,7 +81,7 @@ func TestTxnReadLogNoscanAndOperations(t *testing.T) {
 	var after runtime.MemStats
 	runtime.ReadMemStats(&after)
 	for _, l := range logs {
-		releaseTxnReadLog(l)
+		l.release()
 	}
 	var delta int64 = int64(after.HeapObjects) - int64(before.HeapObjects)
 	t.Logf("1000x64 txnReadLog: HeapObjects %d -> %d (%+d, %.2f/log)",
@@ -103,7 +103,7 @@ func TestTxnReadLogZeroAllocsWarm(t *testing.T) {
 			for i := range sub {
 				warm.record(sub[i], true, val, int64(i))
 			}
-			releaseTxnReadLog(warm)
+			warm.release()
 			allocs := testing.AllocsPerRun(200, func() {
 				l := acquireTxnReadLog()
 				for i := range sub {
@@ -114,7 +114,7 @@ func TestTxnReadLogZeroAllocsWarm(t *testing.T) {
 						t.Fatalf("missing key %d", i)
 					}
 				}
-				releaseTxnReadLog(l)
+				l.release()
 			})
 			if allocs != 0 {
 				t.Fatalf("allocs=%v, want 0", allocs)
@@ -123,15 +123,15 @@ func TestTxnReadLogZeroAllocsWarm(t *testing.T) {
 	}
 	t.Run("clone_pooled_64", func(t *testing.T) {
 		src := acquireTxnReadLog()
-		defer releaseTxnReadLog(src)
+		defer src.release()
 		for i := range 64 {
 			src.record(keys[i], true, val, int64(i))
 		}
 		warm := src.clonePooled()
-		releaseTxnReadLog(warm)
+		warm.release()
 		allocs := testing.AllocsPerRun(200, func() {
 			dst := src.clonePooled()
-			releaseTxnReadLog(dst)
+			dst.release()
 		})
 		if allocs != 0 {
 			t.Fatalf("allocs=%v, want 0", allocs)

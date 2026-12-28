@@ -56,8 +56,8 @@ func TestPublishEnrollmentReceiptUsesAnExactPreparedRowAndAllowsUnrelatedHead(t 
 			Endpoint: descriptor.Replicas[0].Endpoint, NativeEndpoint: descriptor.Replicas[0].NativeEndpoint,
 			ControlEndpoint: descriptor.Replicas[0].ControlEndpoint},
 		SnapshotSourceMember: descriptor.Replicas[0].Member, Target: target,
-		ExpectedRosterDigest:     replication.Digest(replicatedCatalogInitialRosterDigest(current, 0)),
-		ExpectedDescriptorDigest: replication.Digest(replicatedCatalogInitialDescriptorDigest(current, 0)),
+		ExpectedRosterDigest:     replication.Digest(current.replicatedCatalogInitialRosterDigest(0)),
+		ExpectedDescriptorDigest: replication.Digest(current.replicatedCatalogInitialDescriptorDigest(0)),
 		ExpectedManifestDigest:   replication.Digest(descriptor.Command.RelationManifestDigest),
 		ExpectedCommand:          descriptor.Command, TargetNodeRevision: targetNode.Revision,
 		State: EnrollmentReserved, Revision: 1,
@@ -135,7 +135,7 @@ func TestPublishEnrollmentReceiptUsesAnExactPreparedRowAndAllowsUnrelatedHead(t 
 	if !EnrollmentReceiptMatchesSnapshot(enrolled, latest) || EnrollmentReceiptMatchesSnapshot(enrolled, current) {
 		t.Fatal("receipt must match its published group and reject the pre-enrollment cut")
 	}
-	persisted := toPersisted(latest)
+	persisted := latest.toPersisted()
 	persisted.Generation++
 	if persisted.RequestLedger != nil {
 		persisted.RequestLedger.Generation = persisted.Generation

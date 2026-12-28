@@ -141,7 +141,7 @@ func TestLiveRF3AdjacencyBackfillMatchesFanOut(t *testing.T) {
 	probe := "SELECT graph_distance('rail',0,7),graph_path('rail',0,7,'minutes'),graph_edges('rail',3,9,'minutes')"
 	db.session.liveGraphs.answer = graphAnswer{}
 	with := liveQueryRow(t, db, probe)
-	indexes, noOp, err := schemaDDLPlanIndexes(holder.Current(), "services", "DROP INDEX adjacency")
+	indexes, noOp, err := holder.Current().schemaDDLPlanIndexes("services", "DROP INDEX adjacency")
 	if err != nil || noOp || slices.ContainsFunc(indexes, func(d IndexDescriptor) bool { return d.Name == "adjacency" }) {
 		t.Fatalf("plan drop: %v noOp=%t err=%v", indexes, noOp, err)
 	}
@@ -161,7 +161,7 @@ const adjacencyDDL = "CREATE INDEX adjacency ON services (origin) INCLUDE (desti
 // as planned from adjacencyDDL against snap.
 func adjacencyDescriptor(t *testing.T, snap *Snapshot, lifecycle IndexLifecycle) IndexDescriptor {
 	t.Helper()
-	indexes, noOp, err := schemaDDLPlanIndexes(snap, "services", adjacencyDDL)
+	indexes, noOp, err := snap.schemaDDLPlanIndexes("services", adjacencyDDL)
 	if err != nil || noOp {
 		t.Fatalf("plan %s: noOp=%t err=%v", adjacencyDDL, noOp, err)
 	}

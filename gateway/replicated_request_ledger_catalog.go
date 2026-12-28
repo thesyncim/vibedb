@@ -114,7 +114,7 @@ func (snapshot *Snapshot) DurableRequestLedgerTopology() (*DurableRequestLedgerT
 	if snapshot == nil || snapshot.durableRequestLedgerTopology == nil {
 		return nil, false
 	}
-	return cloneDurableRequestLedgerTopology(snapshot.durableRequestLedgerTopology), true
+	return snapshot.durableRequestLedgerTopology.clone(), true
 }
 
 func (snapshot *Snapshot) attachDurableRequestLedgerTopology(
@@ -169,9 +169,7 @@ func (snapshot *Snapshot) attachDurableRequestLedgerTopology(
 	return nil
 }
 
-func cloneDurableRequestLedgerTopology(
-	topology *DurableRequestLedgerTopology,
-) *DurableRequestLedgerTopology {
+func (topology *DurableRequestLedgerTopology) clone() *DurableRequestLedgerTopology {
 	if topology == nil {
 		return nil
 	}
@@ -186,9 +184,7 @@ func cloneDurableRequestLedgerTopology(
 	return cloned
 }
 
-func persistedDurableRequestLedgerTopologyFromSnapshot(
-	snapshot *Snapshot,
-) *persistedDurableRequestLedgerTopology {
+func (snapshot *Snapshot) persistedLedgerTopology() *persistedDurableRequestLedgerTopology {
 	if snapshot == nil || snapshot.durableRequestLedgerTopology == nil {
 		return nil
 	}
@@ -300,7 +296,7 @@ func decodeDigestHex(raw string, destination *replication.Digest) error {
 	return nil
 }
 
-func validateDurableRequestLedgerCatalogTransition(current, next *Snapshot) error {
+func (current *Snapshot) validateDurableRequestLedgerCatalogTransition(next *Snapshot) error {
 	if next == nil {
 		return &CatalogError{Reason: "next request-ledger catalog is nil"}
 	}
@@ -330,7 +326,7 @@ func validateDurableRequestLedgerCatalogTransition(current, next *Snapshot) erro
 	return nil
 }
 
-func validateDurableRequestLedgerCatalogPresence(snapshot *Snapshot) error {
+func (snapshot *Snapshot) validateDurableRequestLedgerCatalogPresence() error {
 	if snapshot == nil {
 		return nil
 	}

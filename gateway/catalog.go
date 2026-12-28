@@ -259,7 +259,7 @@ func NewCatalogHolder(initial *Snapshot) *CatalogHolder {
 		leaseChanged: make(chan struct{}),
 	}
 	if initial != nil {
-		snapshot, err := initialCatalogState(initial)
+		snapshot, err := initial.initialCatalogState()
 		if err == nil {
 			h.installSnapshotLocked(snapshot)
 		}
@@ -268,7 +268,7 @@ func NewCatalogHolder(initial *Snapshot) *CatalogHolder {
 }
 
 func (h *CatalogHolder) installSnapshotLocked(s *Snapshot) {
-	installed := snapshotWithLiveStatistics(s, &h.liveStats, &h.statsEpoch)
+	installed := s.withLiveStatistics(&h.liveStats, &h.statsEpoch)
 	slot := &catalogGenerationSlot{
 		snapshot:   installed,
 		generation: installed.Generation(),
@@ -282,10 +282,9 @@ func (h *CatalogHolder) installSnapshotLocked(s *Snapshot) {
 	}
 }
 
-// snapshotWithLiveStatistics returns a shallow Snapshot copy bound to one
+// withLiveStatistics returns a shallow Snapshot copy bound to one
 // CatalogHolder's live statistics overlay without mutating the caller's copy.
-func snapshotWithLiveStatistics(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) withLiveStatistics(
 	liveStats *atomic.Pointer[queryplanner.StatisticsCatalog],
 	statsEpoch *atomic.Uint64,
 ) *Snapshot {
@@ -373,7 +372,7 @@ func (h *CatalogHolder) PublishAfter(expectedGeneration uint64, s *Snapshot) err
 			ErrCatalogGenerationNotNewer, s.generation, currentGeneration,
 		)
 	}
-	next, err := advanceCatalogState(cur, s)
+	next, err := cur.advanceCatalogState(s)
 	if err != nil {
 		return err
 	}
@@ -404,7 +403,7 @@ func (h *CatalogHolder) publishReplicaReplacementAfter(
 			ErrCatalogGenerationMismatch, expectedGeneration, currentGeneration,
 		)
 	}
-	next, err := advanceCatalogStateReplicaReplacement(current, s, grant)
+	next, err := current.advanceCatalogStateReplicaReplacement(s, grant)
 	if err != nil {
 		return err
 	}
@@ -436,9 +435,7 @@ func (h *CatalogHolder) publishReplicaReplacementPostRemoveAfter(
 			ErrCatalogGenerationMismatch, expectedGeneration, currentGeneration,
 		)
 	}
-	if err := validateReplicaReplacementPostRemoveTransition(
-		current, s, grant, observedReplicaSetVersion,
-	); err != nil {
+	if err := current.validateReplicaReplacementPostRemoveTransition(s, grant, observedReplicaSetVersion); err != nil {
 		return err
 	}
 	h.installSnapshotLocked(s)
@@ -464,7 +461,7 @@ func (h *CatalogHolder) publishNewerChecked(s *Snapshot) error {
 			ErrCatalogGenerationNotNewer, s.generation, cur.generation,
 		)
 	}
-	next, err := advanceCatalogState(cur, s)
+	next, err := cur.advanceCatalogState(s)
 	if err != nil {
 		return err
 	}
@@ -807,16 +804,16 @@ type persistedCatalog struct {
 
 //go:generate go run ../internal/manifestwire/manifestgen catalog
 
-func marshalPersistedCatalog(pc *persistedCatalog) ([]byte, error) {
+func (pc *persistedCatalog) marshal() ([]byte, error) {
 	// Provisioning produces generation one once per cluster or table. Later
 	// catalog changes reuse the normal compiled plan, including statistics.
 	if pc.Generation != 1 || len(pc.Statistics) != 0 {
 		return vibejson.Marshal(pc)
 	}
-	return marshalBootstrapCatalog(pc)
+	return pc.marshalBootstrap()
 }
 
-func marshalBootstrapCatalog(pc *persistedCatalog) ([]byte, error) {
+func (pc *persistedCatalog) marshalBootstrap() ([]byte, error) {
 	// Size the initial buffer from catalog structure so common single-replica
 	// and RF3 bootstrap catalogs fit without regrowth while huge catalogs grow
 	// normally.

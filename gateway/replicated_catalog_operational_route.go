@@ -155,7 +155,7 @@ func (executor *ReplicatedExecutor) catalogOperationalRouteOnce(ctx context.Cont
 			}
 		}
 		route.Replicas[index] = endpoint
-		if !clearPromotedCatalogDiscoveryHint(&route) {
+		if !route.clearPromotedCatalogDiscoveryHint() {
 			return ReplicatedRoute{}, ErrReplicatedRoute
 		}
 		executor.leaderHints.publish(route, endpoint, state)
@@ -231,7 +231,7 @@ func (executor *ReplicatedExecutor) catalogOperationalRouteOnce(ctx context.Cont
 		} else {
 			route.Replicas[index] = observed
 		}
-		if !clearPromotedCatalogDiscoveryHint(&route) {
+		if !route.clearPromotedCatalogDiscoveryHint() {
 			return ReplicatedRoute{}, ErrReplicatedRoute
 		}
 		executor.leaderHints.publish(route, observed, response.State)
@@ -243,7 +243,7 @@ func (executor *ReplicatedExecutor) catalogOperationalRouteOnce(ctx context.Cont
 	return ReplicatedRoute{}, errors.Join(ErrReplicatedLeader, joined)
 }
 
-func clearPromotedCatalogDiscoveryHint(route *ReplicatedRoute) bool {
+func (route *ReplicatedRoute) clearPromotedCatalogDiscoveryHint() bool {
 	if route == nil || !route.hasDiscoveryReplica {
 		return true
 	}

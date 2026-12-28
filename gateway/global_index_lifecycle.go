@@ -46,7 +46,7 @@ func BuildGlobalIndexLifecycleTransition(
 		nextLifecycle > IndexDraining {
 		return nil, &CatalogError{Reason: "invalid global index lifecycle transition request"}
 	}
-	state, err := initialCatalogState(current)
+	state, err := current.initialCatalogState()
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +82,7 @@ func BuildGlobalIndexLifecycleTransition(
 	if err != nil {
 		return nil, err
 	}
-	return advanceCatalogState(state, next)
+	return state.advanceCatalogState(next)
 }
 
 // BuildGlobalIndexAbortTransition constructs an unpublished catalog generation
@@ -97,7 +97,7 @@ func BuildGlobalIndexAbortTransition(
 	if current == nil || current.Generation() == math.MaxUint64 || table == "" || index == "" {
 		return nil, &CatalogError{Reason: "invalid global index abort transition request"}
 	}
-	state, err := initialCatalogState(current)
+	state, err := current.initialCatalogState()
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +135,7 @@ func BuildGlobalIndexAbortTransition(
 	if err != nil {
 		return nil, err
 	}
-	return advanceCatalogState(state, next)
+	return state.advanceCatalogState(next)
 }
 
 // ExecuteOnlineUniqueIndexBackfill runs the distributed Stage-2 backfill for a
@@ -296,11 +296,11 @@ func ExecuteReplicatedGlobalIndexBackfill(
 		program.metadata.Lifecycle != IndexCatchingUp {
 		return ErrIndexBackfillLifecycle
 	}
-	baseProfile, ok := snapshotReplicatedTableProfile(snapshot, table)
+	baseProfile, ok := snapshot.replicatedTableProfile(table)
 	if !ok || baseProfile.Relation == 0 {
 		return ErrReplicatedSQLWriteUnavailable
 	}
-	indexProfile, ok := snapshotReplicatedTableProfile(snapshot, program.metadata.Relation)
+	indexProfile, ok := snapshot.replicatedTableProfile(program.metadata.Relation)
 	if !ok || indexProfile.Relation == 0 {
 		return ErrReplicatedSQLWriteUnavailable
 	}
@@ -491,18 +491,6 @@ func ExecuteReplicatedGlobalIndexBackfill(
 		}
 	}
 	return nil
-}
-
-func snapshotReplicatedTableProfile(snapshot *Snapshot, table string) (ReplicatedTableProfile, bool) {
-	if snapshot == nil || table == "" {
-		return ReplicatedTableProfile{}, false
-	}
-	for _, profile := range snapshot.ReplicatedTableProfiles() {
-		if profile.Table == table {
-			return profile, true
-		}
-	}
-	return ReplicatedTableProfile{}, false
 }
 
 func backfillCursorParam(cellBytes []byte) (shardservice.Param, error) {
@@ -770,7 +758,7 @@ func commitReplicatedBackfillRemoteChunk(
 	var staleScopes []distributedtxn.IntentScope
 	for i := range chunk {
 		e := &chunk[i]
-		currentDoc, found, readErr := readReplicatedSQLDocument(replicatedExec, ctx, baseRoute, baseProfile, e.basePK)
+		currentDoc, found, readErr := replicatedExec.readSQLDocument(ctx, baseRoute, baseProfile, e.basePK, replicatedSQLLinearizablePreimage)
 		if readErr != nil {
 			return readErr
 		}

@@ -11,31 +11,19 @@ import (
 // UpdateTableStatistics merges updated TableStatistics entries into the
 // CatalogHolder's lock-free live statistics overlay, increments the monotonic
 // statistics epoch, and invalidates the current snapshot's prepared plan cache.
-// When partialColumns[table] is true, existing column/group statistics for
-// unmentioned columns of that table are preserved.
-func (h *CatalogHolder) UpdateTableStatistics(
-	updates []TableStatistics,
-	partialColumns map[string]bool,
-) error {
-	if len(partialColumns) == 0 {
-		return h.updateTableStatisticsPartial(updates, "", nil)
-	}
-	set := bytemap.NewSet(len(partialColumns))
-	for table, partial := range partialColumns {
-		if partial {
-			set.AddString(table)
-		}
-	}
-	return h.updateTableStatisticsPartial(updates, "", set)
-}
-
-func (h *CatalogHolder) updateTableStatisticsPartial(
-	updates []TableStatistics,
-	partialTable string,
-	partialColumns *bytemap.Set,
-) error {
+// For tables in partialTables, existing statistics for unmentioned columns
+// and groups are preserved.
+func (h *CatalogHolder) UpdateTableStatistics(updates []TableStatistics, partialTables []string) error {
 	if h == nil {
 		return ErrNoCatalog
+	}
+	// ANALYZE names at most one partially updated table.
+	var partial bytemap.Set
+	if len(partialTables) > 1 {
+		partial.Reserve(len(partialTables))
+		for _, table := range partialTables {
+			partial.AddString(table)
+		}
 	}
 	h.liveStatsMu.Lock()
 	defer h.liveStatsMu.Unlock()
@@ -64,7 +52,7 @@ func (h *CatalogHolder) updateTableStatisticsPartial(
 			continue
 		}
 		if idx, exists := byTableIdx.GetString(upd.Table); exists {
-			if (partialTable != "" && upd.Table == partialTable) || (partialColumns != nil && partialColumns.HasString(upd.Table)) {
+			if (len(partialTables) == 1 && upd.Table == partialTables[0]) || (len(partialTables) > 1 && partial.HasString(upd.Table)) {
 				upd = mergePartialTableStatistics(byTable[idx], upd)
 			}
 			byTable[idx] = upd

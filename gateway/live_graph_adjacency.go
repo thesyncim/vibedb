@@ -43,7 +43,7 @@ func locatorOrdinal(m IndexMetadata, path string) uint16 {
 
 // planAdjacency selects the first eligible adjacency index of the edge table.
 // A missing or unusable index leaves the row lane in place.
-func planAdjacency(snap *Snapshot, e driver.TableInfo, d driver.SessionGraphDefinition) (graphAdjacency, replicatedTableResolvePrep) {
+func (snap *Snapshot) planAdjacency(e driver.TableInfo, d driver.SessionGraphDefinition) (graphAdjacency, replicatedTableResolvePrep) {
 	if d.Predicate != "" {
 		return graphAdjacency{}, replicatedTableResolvePrep{}
 	}

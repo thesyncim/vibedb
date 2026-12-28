@@ -131,7 +131,7 @@ func provesCatalogBehind(err error) bool {
 // replica applied, or to another group or allocation (a split child, a
 // replacement), or not at all. Planning against such a snapshot cannot repeat
 // the same refusal.
-func catalogCoversObservation(snapshot *Snapshot, observation *ReplicatedStaleRouteError) bool {
+func (snapshot *Snapshot) catalogCoversObservation(observation *ReplicatedStaleRouteError) bool {
 	if snapshot == nil {
 		return false
 	}
@@ -180,7 +180,7 @@ func awaitReplicatedRouteConvergence(
 	}
 	covered := func(snapshot *Snapshot) bool {
 		for _, observation := range observations {
-			if !catalogCoversObservation(snapshot, observation) {
+			if !snapshot.catalogCoversObservation(observation) {
 				return false
 			}
 		}

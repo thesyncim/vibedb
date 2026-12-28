@@ -41,12 +41,12 @@ func TestCatalogExtensionsPersistAndInherit(t *testing.T) {
 
 	// A snapshot built from parts (nil set) inherits the predecessor's set.
 	assembled := base.withCatalogExtensions(nil, base.Generation())
-	if inherited := inheritCatalogDocuments(opened, assembled); !inherited.ExtensionManager().IsEnabled("vector") {
+	if inherited := opened.inheritCatalogDocuments(assembled); !inherited.ExtensionManager().IsEnabled("vector") {
 		t.Fatal("assembled snapshot did not inherit the extension set")
 	}
 	// An explicit empty set (DROP EXTENSION) is not overridden.
 	dropped := base.withCatalogExtensions(noCatalogExtensions, base.Generation())
-	if inherited := inheritCatalogDocuments(opened, dropped); inherited.ExtensionManager().IsEnabled("vector") {
+	if inherited := opened.inheritCatalogDocuments(dropped); inherited.ExtensionManager().IsEnabled("vector") {
 		t.Fatal("explicit empty set was overridden")
 	}
 

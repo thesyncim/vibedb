@@ -14,7 +14,7 @@ import (
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
-func allocateUniqueGlobalIndexRelationName(current *Snapshot, table, indexName string) (string, error) {
+func (current *Snapshot) allocateUniqueGlobalIndexRelationName(table, indexName string) (string, error) {
 	base := sqldriver.UniqueGlobalIndexRelationName(table, indexName)
 	if _, exists := current.Placement(base); !exists {
 		return base, nil
@@ -93,8 +93,7 @@ func validateNewGlobalIndexRelation(
 	return rel, nil
 }
 
-func applySchemaDDLGlobalIndexTopology(
-	state *Snapshot,
+func (state *Snapshot) applySchemaDDLGlobalIndexTopology(
 	placement distribution.TablePlacement,
 	sourceProfile ReplicatedTableProfile,
 	targetTable string,
@@ -163,8 +162,7 @@ func applySchemaDDLGlobalIndexTopology(
 	return config, profiles, nil
 }
 
-func reconcileSchemaDDLGlobalIndexTopology(
-	state *Snapshot,
+func (state *Snapshot) reconcileSchemaDDLGlobalIndexTopology(
 	placement distribution.TablePlacement,
 	sourceProfile ReplicatedTableProfile,
 	targetTable string,
@@ -230,16 +228,16 @@ func reconcileSchemaDDLGlobalIndexTopology(
 	return config, profiles, nil
 }
 
-func schemaDDLPlanIndexes(current *Snapshot, table, sql string) ([]IndexDescriptor, bool, error) {
+func (current *Snapshot) schemaDDLPlanIndexes(table, sql string) ([]IndexDescriptor, bool, error) {
 	statement, err := query.PrepareDML(sql)
 	if err != nil {
 		return nil, false, err
 	}
 	defer statement.Release()
-	return schemaDDLPlanIndexesParsed(current, table, sql, statement)
+	return current.schemaDDLPlanIndexesParsed(table, sql, statement)
 }
 
-func schemaDDLPlanIndexesParsed(current *Snapshot, table, sql string, statement *query.DMLStatement) ([]IndexDescriptor, bool, error) {
+func (current *Snapshot) schemaDDLPlanIndexesParsed(table, sql string, statement *query.DMLStatement) ([]IndexDescriptor, bool, error) {
 	indexes := current.indexDescriptors()
 	tree := statement.Tree()
 	find := func(name string) int {
@@ -318,7 +316,7 @@ func schemaDDLPlanIndexesParsed(current *Snapshot, table, sql string, statement 
 					return nil, false, ErrSchemaRollout
 				}
 				var allocErr error
-				relName, allocErr = allocateUniqueGlobalIndexRelationName(current, table, index.Definition.Name)
+				relName, allocErr = current.allocateUniqueGlobalIndexRelationName(table, index.Definition.Name)
 				if allocErr != nil {
 					return nil, false, allocErr
 				}
@@ -332,7 +330,7 @@ func schemaDDLPlanIndexesParsed(current *Snapshot, table, sql string, statement 
 			}
 			locator, flags := slices.Clone(placement.Columns), IndexGlobal|IndexUnique|IndexOrdered
 			if !index.Unique {
-				if err := checkCoveringIndexColumns(current, table, index.Definition.Paths, index.Include); err != nil {
+				if err := current.checkCoveringIndexColumns(table, index.Definition.Paths, index.Include); err != nil {
 					return nil, false, err
 				}
 				var ok bool
@@ -383,7 +381,7 @@ func schemaDDLPlanIndexesParsed(current *Snapshot, table, sql string, statement 
 		dropped := indexes[i]
 		indexes = slices.Delete(indexes, i, i+1)
 		if dropped.Flags&IndexUnique != 0 && dropped.Lifecycle == IndexReady {
-			if err := checkUniqueIndexDropForeignKeyDependency(current, table, dropped, indexes); err != nil {
+			if err := current.checkUniqueIndexDropForeignKeyDependency(table, dropped, indexes); err != nil {
 				return nil, false, err
 			}
 		}
@@ -408,7 +406,7 @@ func schemaDDLPlanIndexesParsed(current *Snapshot, table, sql string, statement 
 		if tree.Truncate.Table != table {
 			return nil, false, ErrSchemaRollout
 		}
-		if err := checkReferencedTable(current, table, false); err != nil {
+		if err := current.checkReferencedTable(table, false); err != nil {
 			return nil, false, err
 		}
 	default:
@@ -434,7 +432,7 @@ func schemaDDLPlanIndexesParsed(current *Snapshot, table, sql string, statement 
 
 // checkCoveringIndexColumns refuses key or INCLUDE paths the table does not
 // declare. A missing column would give every entry a null locator field.
-func checkCoveringIndexColumns(current *Snapshot, table string, paths ...[]string) error {
+func (current *Snapshot) checkCoveringIndexColumns(table string, paths ...[]string) error {
 	var declared []sqldriver.ColumnInfo
 	if profile, ok := findReplicatedTableProfile(current.replicatedTableProfiles(), table); ok {
 		info, ok := declaredTableInfoFromDeclarations(current.ReplicatedTableDeclarations(), table, profile.PrimaryKeys)

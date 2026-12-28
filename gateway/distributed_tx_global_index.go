@@ -89,7 +89,7 @@ func uniqueGlobalIndexViolationError(table, indexName string) error {
 	return driver.ErrUniqueConstraint
 }
 
-func compileTableGlobalIndexes(snap *Snapshot, table string) ([]GlobalIndexProgram, error) {
+func (snap *Snapshot) compileTableGlobalIndexes(table string) ([]GlobalIndexProgram, error) {
 	if snap == nil || table == "" {
 		return nil, nil
 	}
@@ -282,7 +282,7 @@ type indexEntryObs struct {
 }
 
 // stagedIndexDelta describes one changed global index entry for one row.
-// Keys live in the borrowed clusterTable's rowArena until releaseReadTable.
+// Keys live in the borrowed clusterTable's rowArena until releaseRead.
 type stagedIndexDelta struct {
 	prog     int
 	oldHas   bool
@@ -312,7 +312,7 @@ func (s *DistributedTxSession) borrowReadTable() *clusterTable {
 	return t
 }
 
-func releaseReadTable(t *clusterTable) {
+func (t *clusterTable) releaseRead() {
 	t.txn = nil
 	t.prefix = t.prefix[:0]
 	t.name = ""
@@ -355,7 +355,7 @@ func (s *DistributedTxSession) stageGlobalIndexDeletesBatch(
 	}
 	t := s.borrowReadTable()
 	t.name = table
-	defer releaseReadTable(t)
+	defer t.releaseRead()
 	groups := make([]uint64, 0, len(rows)*len(programs))
 	for r := range rows {
 		for i := range programs {
@@ -401,7 +401,7 @@ func (s *DistributedTxSession) batchReadAndStageUpdates(
 	}
 	t := s.borrowReadTable()
 	t.name = table
-	defer releaseReadTable(t)
+	defer t.releaseRead()
 
 	var ws GlobalIndexWorkspace
 	var movedBuf [4]int
@@ -424,7 +424,7 @@ func (s *DistributedTxSession) batchReadAndStageUpdates(
 			hasMoves = true
 		}
 		var err error
-		if u.newGroupID, _, err = s.routeTableKey(snap, table, u.newOrderedKey); err != nil {
+		if u.newGroupID, _, err = snap.routeTableKey(table, u.newOrderedKey); err != nil {
 			return err
 		}
 		if u.newKey, _, err = encodeTableDistributedKey(table, u.newOrderedKey); err != nil {
@@ -864,8 +864,7 @@ func (s *ReplicatedShardParticipantStore) buildGlobalIndexReadCheckMutation(
 // UNIQUE global index write collision (SQLSTATE 23505) from a read-only SSI
 // conflict (SQLSTATE 40001) when a transaction both read and staged a Put on
 // the same unique global index key.
-func checkLocalUniqueGlobalIndexConflictForIntents(
-	snap *Snapshot,
+func (snap *Snapshot) checkLocalUniqueGlobalIndexConflictForIntents(
 	g *replicatedParticipantGroup,
 	ks *replicatedMVCCKeyState,
 	txnID uint64,
@@ -877,7 +876,7 @@ func checkLocalUniqueGlobalIndexConflictForIntents(
 	}
 	for _, intent := range intents {
 		if intent.Op == distributedtxn.WriteOpPut && bytes.Equal(intent.Key, readKey) {
-			return checkLocalUniqueGlobalIndexConflict(snap, g, ks, txnID, intent)
+			return snap.checkLocalUniqueGlobalIndexConflict(g, ks, txnID, intent)
 		}
 	}
 	return nil
@@ -887,8 +886,7 @@ func checkLocalUniqueGlobalIndexConflictForIntents(
 // on a UNIQUE global index key as SQLSTATE 23505 when another committed
 // transaction already owns the same unique index entry under a different
 // locator and this transaction did not observe that prior owner.
-func checkLocalUniqueGlobalIndexConflict(
-	snap *Snapshot,
+func (snap *Snapshot) checkLocalUniqueGlobalIndexConflict(
 	g *replicatedParticipantGroup,
 	ks *replicatedMVCCKeyState,
 	txnID uint64,
@@ -923,8 +921,7 @@ func checkLocalUniqueGlobalIndexConflict(
 // checkPreImageUniqueGlobalIndexConflict classifies an externally committed
 // collision on a UNIQUE global index key (e.g. from another gateway or an
 // autocommit write) as SQLSTATE 23505 instead of a generic 40001 conflict.
-func checkPreImageUniqueGlobalIndexConflict(
-	snap *Snapshot,
+func (snap *Snapshot) checkPreImageUniqueGlobalIndexConflict(
 	intent distributedtxn.WriteIntent,
 	obs observedKeySnapshot,
 	pre replicatedPreImage,

@@ -94,7 +94,7 @@ func planCacheHashString(s string) uint64 {
 	return h
 }
 
-func boundPlanStatDigest(bound *BoundPlan) uint64 {
+func (bound *BoundPlan) statDigest() uint64 {
 	if bound == nil {
 		return 0
 	}
@@ -252,7 +252,7 @@ func (e *Executor) publishPhysical(
 	hasAggs := len(bound.aggregates) != 0 || len(bound.groupKeys) != 0
 	var statDigest uint64
 	if hasAggs {
-		statDigest = boundPlanStatDigest(bound)
+		statDigest = bound.statDigest()
 	}
 
 	// Lock-free fast path: on a warm hit the atomic slot already carries this
@@ -442,10 +442,10 @@ func (k distributedPlanCacheKey) hash() uint64 {
 	return h
 }
 
-// snapshotCatalogDigest derives an immutable, allocation-free cluster and
+// catalogDigest derives an immutable, allocation-free cluster and
 // distribution identity digest without retaining *Snapshot pointers in the
 // process-global aggregate plan cache.
-func snapshotCatalogDigest(snap *Snapshot, route distribution.Route) uint64 {
+func (snap *Snapshot) catalogDigest(route distribution.Route) uint64 {
 	const (
 		offset64 = 14695981039346656037
 		prime64  = 1099511628211

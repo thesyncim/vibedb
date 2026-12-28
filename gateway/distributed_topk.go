@@ -136,7 +136,7 @@ func acquireDistributedTopKScratch() *DistributedTopKScratch {
 	return distributedTopKPool.Get().(*DistributedTopKScratch)
 }
 
-func releaseDistributedTopKScratch(sc *DistributedTopKScratch) {
+func (sc *DistributedTopKScratch) returnToPool() {
 	if sc == nil {
 		return
 	}
@@ -260,7 +260,7 @@ func MergeDistributedTopKInto(
 
 	if sc == nil {
 		sc = acquireDistributedTopKScratch()
-		defer releaseDistributedTopKScratch(sc)
+		defer sc.returnToPool()
 	}
 
 	k := len(results)

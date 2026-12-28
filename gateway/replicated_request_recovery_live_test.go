@@ -115,7 +115,7 @@ func liveRaceWait(t *testing.T, signal <-chan struct{}, what string) {
 	}
 }
 
-func liveRaceTerminal(ledger *recoveryTypedLedger, key requestledger.RequestKey) requestledger.TerminalRecord {
+func (ledger *recoveryTypedLedger) raceTerminal(key requestledger.RequestKey) requestledger.TerminalRecord {
 	digest, _ := requestledger.KeyDigest(key)
 	ledger.mu.Lock()
 	defer ledger.mu.Unlock()
@@ -171,7 +171,7 @@ func TestDurableRequestRecoveryNeverAttemptsALocallyDrivenRequest(t *testing.T) 
 	}
 	close(pins.resume)
 	result := <-client
-	terminal := liveRaceTerminal(ledger, request.Key.RequestKey)
+	terminal := ledger.raceTerminal(request.Key.RequestKey)
 	if result.err != nil || !liveRaceOutcomeIs(result.outcome, terminal) || executions.Load() != 1 {
 		t.Fatalf("client outcome=%+v err=%v terminal=%+v executions=%d",
 			result.outcome, result.err, terminal, executions.Load())
@@ -242,7 +242,7 @@ func TestDurableRequestClientFollowsAnotherGatewaysRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		cancel()
-		terminal := liveRaceTerminal(ledger, request.Key.RequestKey)
+		terminal := ledger.raceTerminal(request.Key.RequestKey)
 		if result.err != nil || errors.Is(result.err, ErrDurableRequestUnresolved) ||
 			!liveRaceOutcomeIs(result.outcome, terminal) {
 			t.Fatalf("iteration %d: A outcome=%+v err=%v terminal=%+v", iteration, result.outcome, result.err, terminal)

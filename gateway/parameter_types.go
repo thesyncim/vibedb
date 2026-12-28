@@ -124,11 +124,11 @@ func validateTypedQueriesSemantic(ctx context.Context, queries []Query) error {
 	return nil
 }
 
-// validatePreparedQueryParameters checks the mutable execution inputs for a
+// validatePreparedParameters checks the mutable execution inputs for a
 // statement whose SQL and parameter domains were already semantically prepared
 // by the pgwire session. The retained compiled statement supplies the trusted
 // arity; transport values and type metadata remain untrusted on every bind.
-func validatePreparedQueryParameters(candidate *Query, preparedParams int) error {
+func (candidate *Query) validatePreparedParameters(preparedParams int) error {
 	if candidate == nil || preparedParams < 0 || len(candidate.Params) != preparedParams {
 		actual := 0
 		if candidate != nil {

@@ -390,7 +390,7 @@ func groundQueryRows(t testing.TB, db *sqldriver.Database, sqlText string, param
 	return cols, out
 }
 
-func distResultStrings(res *Result) ([]string, []string) {
+func (res *Result) distStrings() ([]string, []string) {
 	cols := make([]string, len(res.Columns))
 	for i, c := range res.Columns {
 		cols[i] = c.Name
@@ -650,7 +650,7 @@ func TestDistributedLimitOffsetPushdownParityAndRowReduction(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Query: %v", err)
 			}
-			gotCols, gotRows := distResultStrings(res)
+			gotCols, gotRows := res.distStrings()
 			if !reflect.DeepEqual(gotCols, wantCols) {
 				t.Fatalf("columns = %v, want %v", gotCols, wantCols)
 			}
@@ -743,7 +743,7 @@ func TestDistributedLimitOffsetPushdownParityAndRowReduction(t *testing.T) {
 		if err != nil {
 			t.Fatalf("tight Query: %v", err)
 		}
-		gotCols, gotRows := distResultStrings(res)
+		gotCols, gotRows := res.distStrings()
 		if !reflect.DeepEqual(gotCols, wantCols) || !reflect.DeepEqual(gotRows, wantRows) {
 			t.Fatalf("tight fallback parity mismatch:\ngot=%v/%v\nwant=%v/%v", gotCols, gotRows, wantCols, wantRows)
 		}
@@ -937,7 +937,7 @@ func TestDistributedAVGPushdownParityAndRewrite(t *testing.T) {
 			if res.ShardsFanned != tc.wantShards {
 				t.Fatalf("ShardsFanned = %d, want %d", res.ShardsFanned, tc.wantShards)
 			}
-			gotCols, gotRows := distResultStrings(res)
+			gotCols, gotRows := res.distStrings()
 			if !reflect.DeepEqual(gotCols, wantCols) {
 				t.Fatalf("columns = %v, want %v", gotCols, wantCols)
 			}
@@ -984,7 +984,7 @@ func TestDistributedAVGPushdownParityAndRewrite(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Query(%q): %v", sqlText, err)
 			}
-			_, lines := distResultStrings(res)
+			_, lines := res.distStrings()
 			joined := strings.Join(lines, "\n")
 			if strings.Contains(joined, "CoordinatorQuery") {
 				t.Fatalf("Query(%q) unexpectedly used CoordinatorQuery:\n%s", sqlText, joined)
@@ -1008,7 +1008,7 @@ func TestDistributedAVGPushdownParityAndRewrite(t *testing.T) {
 		if err != nil {
 			t.Fatalf("single-shard AVG Query: %v", err)
 		}
-		gotCols, gotRows := distResultStrings(res)
+		gotCols, gotRows := res.distStrings()
 		if !reflect.DeepEqual(gotCols, wantCols) || !reflect.DeepEqual(gotRows, wantRows) {
 			t.Fatalf("single-shard AVG mismatch: got=%v/%v want=%v/%v", gotCols, gotRows, wantCols, wantRows)
 		}
@@ -1060,7 +1060,7 @@ func TestDistributedAVGWithWorkerRepartitionExchange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Query repartition AVG: %v", err)
 	}
-	gotCols, gotRows := distResultStrings(res)
+	gotCols, gotRows := res.distStrings()
 	if !reflect.DeepEqual(gotCols, wantCols) || !reflect.DeepEqual(gotRows, wantRows) {
 		t.Fatalf("repartition AVG mismatch:\ngot:  %v %v\nwant: %v %v", gotCols, gotRows, wantCols, wantRows)
 	}

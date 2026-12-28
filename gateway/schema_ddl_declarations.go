@@ -104,15 +104,15 @@ func declaredTableInfoFromDeclarations(declarations []ReplicatedTableDeclaration
 	return sqldriver.TableInfo{}, false
 }
 
-func schemaDDLPlanDeclarations(current *Snapshot, table, text string) ([]ReplicatedTableDeclaration, bool, error) {
+func (current *Snapshot) schemaDDLPlanDeclarations(table, text string) ([]ReplicatedTableDeclaration, bool, error) {
 	statement, err := sqlast.ParseStatement(text)
 	if err != nil {
 		return nil, false, err
 	}
-	return schemaDDLPlanDeclarationsParsed(current, table, text, statement)
+	return current.schemaDDLPlanDeclarationsParsed(table, text, statement)
 }
 
-func schemaDDLPlanDeclarationsParsed(current *Snapshot, table, text string, statement *sqlast.Statement) ([]ReplicatedTableDeclaration, bool, error) {
+func (current *Snapshot) schemaDDLPlanDeclarationsParsed(table, text string, statement *sqlast.Statement) ([]ReplicatedTableDeclaration, bool, error) {
 	declarations := current.ReplicatedTableDeclarations()
 	if statement.Kind != sqlast.KindAlterTable {
 		return declarations, false, nil
@@ -165,17 +165,17 @@ func schemaDDLPlanDeclarationsParsed(current *Snapshot, table, text string, stat
 			}
 			ct.Columns = append(ct.Columns, alt.Column)
 		case sqlast.AlterRenameTable:
-			return alterDDLDeclarationRenameTable(current, declarations, i, table, text, alt, ct)
+			return current.alterDDLDeclarationRenameTable(declarations, i, table, text, alt, ct)
 		case sqlast.AlterDropColumn:
-			noOp, err = alterDDLDeclarationDropColumn(current, declarations, table, alt, ct, pkPaths, findCol)
+			noOp, err = current.alterDDLDeclarationDropColumn(declarations, table, alt, ct, pkPaths, findCol)
 		case sqlast.AlterRenameColumn:
-			err = alterDDLDeclarationRenameColumn(current, declarations, table, text, alt, ct, pkPaths, findCol)
+			err = current.alterDDLDeclarationRenameColumn(declarations, table, text, alt, ct, pkPaths, findCol)
 		case sqlast.AlterSetNotNull:
 			noOp, err = alterDDLDeclarationNullability(alt, ct, pkPaths, findCol, true)
 		case sqlast.AlterDropNotNull:
 			noOp, err = alterDDLDeclarationNullability(alt, ct, pkPaths, findCol, false)
 		case sqlast.AlterSetType:
-			err = alterDDLDeclarationSetType(current, declarations, table, text, alt, ct, pkPaths, findCol)
+			err = current.alterDDLDeclarationSetType(declarations, table, text, alt, ct, pkPaths, findCol)
 		case sqlast.AlterSetDefault:
 			err = alterDDLDeclarationSetDefault(alt, ct, findCol)
 		case sqlast.AlterDropDefault:
@@ -215,7 +215,7 @@ func schemaDDLPlanDeclarationsParsed(current *Snapshot, table, text string, stat
 		if current.HasPropertyGraphs() {
 			switch alt.Action {
 			case sqlast.AlterDropColumn, sqlast.AlterRenameColumn, sqlast.AlterSetType, sqlast.AlterDropNotNull, sqlast.AlterDropConstraint:
-				if err := checkClusterPropertyGraphsForAlter(current, table, alt, ct, declarations); err != nil {
+				if err := current.checkClusterPropertyGraphsForAlter(table, alt, ct, declarations); err != nil {
 					return nil, false, err
 				}
 			}
@@ -278,8 +278,7 @@ func checkDDLColumnFKDependency(
 	return nil
 }
 
-func alterDDLDeclarationRenameTable(
-	current *Snapshot,
+func (current *Snapshot) alterDDLDeclarationRenameTable(
 	declarations []ReplicatedTableDeclaration,
 	declIdx int,
 	table, text string,
@@ -330,8 +329,7 @@ func alterDDLDeclarationRenameTable(
 	return declarations, false, nil
 }
 
-func alterDDLDeclarationDropColumn(
-	current *Snapshot,
+func (current *Snapshot) alterDDLDeclarationDropColumn(
 	declarations []ReplicatedTableDeclaration,
 	table string,
 	alt *sqlast.AlterTableStmt,
@@ -436,8 +434,7 @@ func alterDDLDeclarationDropColumn(
 	return false, nil
 }
 
-func alterDDLDeclarationRenameColumn(
-	current *Snapshot,
+func (current *Snapshot) alterDDLDeclarationRenameColumn(
 	declarations []ReplicatedTableDeclaration,
 	table, text string,
 	alt *sqlast.AlterTableStmt,
@@ -521,8 +518,7 @@ func alterDDLDeclarationNullability(
 	return false, nil
 }
 
-func alterDDLDeclarationSetType(
-	current *Snapshot,
+func (current *Snapshot) alterDDLDeclarationSetType(
 	declarations []ReplicatedTableDeclaration,
 	table, text string,
 	alt *sqlast.AlterTableStmt,

@@ -162,7 +162,7 @@ func TestRangeChecksStreamInBoundedMemory(t *testing.T) {
 	const n = 120_000
 	reads := acquireTxnReadLog()
 	reads.scratchDir = s.scratchDir
-	defer releaseTxnReadLog(reads)
+	defer reads.release()
 	rows := make(map[string][]byte, n)
 	written := make(map[string]bool)
 	rng := rand.New(rand.NewPCG(1, 2))
@@ -240,7 +240,7 @@ func TestRangeChecksPackByWorkNotCount(t *testing.T) {
 	g := &replicatedParticipantGroup{}
 	reads := acquireTxnReadLog()
 	reads.scratchDir = s.scratchDir
-	defer releaseTxnReadLog(reads)
+	defer reads.release()
 	rows := map[string][]byte{}
 	var spans testReadSpans
 	prefix := EncodeDistributedTablePrefix(table)

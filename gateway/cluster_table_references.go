@@ -122,7 +122,7 @@ func (s *ReplicatedShardParticipantStore) referencingKeys(ctx context.Context, k
 }
 
 func (s *ReplicatedShardParticipantStore) referencingKeysAt(ctx context.Context, snap *Snapshot, keys *referencedKeys, txn uint64, visit func(group uint64, key []byte) error) error {
-	shards, err := tableShardsInto(snap, keys.table, nil)
+	shards, err := snap.tableShardsInto(keys.table, nil)
 	if err != nil {
 		return err
 	}
@@ -360,7 +360,7 @@ func (s *DistributedTxSession) referencingRows(ctx context.Context, snap *Snapsh
 	}
 
 	// The transaction's own writes replace the committed rows below.
-	shards, err := tableShardsInto(snap, fk.Child, nil)
+	shards, err := snap.tableShardsInto(fk.Child, nil)
 	if err != nil {
 		return nil, err
 	}

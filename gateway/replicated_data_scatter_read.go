@@ -98,7 +98,7 @@ func (reader *ReplicatedDataReader) ReadScatterBatch(
 	ctx context.Context,
 	request ReplicatedTableBatchReadRequest,
 ) (ReplicatedTableScatterReadResult, error) {
-	if err := validateReplicatedTableBatchReadRequest(reader, ctx, request); err != nil {
+	if err := reader.validateTableBatchRead(ctx, request); err != nil {
 		return ReplicatedTableScatterReadResult{}, err
 	}
 	result, generation, err := reader.readScatterBatchPinned(ctx, request)
@@ -319,9 +319,9 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 	// authorities instead of a map. The digest is a pure function of the
 	// authority, so the scan rejects exactly the same mismatches.
 	routeError := func(table, key []byte) error {
-		routeErr := replicatedTableRouteError(snapshot, table, key)
+		routeErr := snapshot.replicatedTableRouteError(table, key)
 		if errors.Is(routeErr, errReplicatedTableCatalogMiss) &&
-			!replicatedTableBatchCatalogMissEligible(snapshot, request.Points, false) {
+			!snapshot.replicatedTableBatchCatalogMissEligible(request.Points, false) {
 			routeErr = ErrReplicatedTableRoute
 		}
 		return routeErr
@@ -398,7 +398,7 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 				g.route = route
 				g.routeID = replicatedRouteAuthorityDigest(route)
 				g.authority = authority
-				g.source = replicatedDataPressureSource(snapshot, route)
+				g.source = snapshot.replicatedDataPressureSource(route)
 				g.points = g.points[:0]
 				g.pressurePoints = g.pressurePoints[:0]
 				g.ordinals = g.ordinals[:0]
@@ -406,7 +406,7 @@ func (reader *ReplicatedDataReader) readScatterBatchSnapshot(
 				groups = append(groups, replicatedScatterGroup{
 					route: route, routeID: replicatedRouteAuthorityDigest(route),
 					authority: authority,
-					source:    replicatedDataPressureSource(snapshot, route),
+					source:    snapshot.replicatedDataPressureSource(route),
 				})
 			}
 		}

@@ -586,7 +586,7 @@ func TestDurableRequestLifecycleReopenMapsEveryStorageKind(t *testing.T) {
 			}
 			row := DurableRequestLifecycleRow{Found: true, Kind: test.kind, Raw: raw}
 			steps := make([]requestledger.StepRef, requestledger.MaxPendingWaveSteps)
-			if err := openDurableRequestLifecycleRow(&row, steps); err != nil || !test.ok(row) {
+			if err := row.decode(steps); err != nil || !test.ok(row) {
 				t.Fatalf("mapped=%+v err=%v", row, err)
 			}
 		})

@@ -92,18 +92,10 @@ func BuildReplicaReplacementSetTransition(current *Snapshot, changes []ReplicaRe
 	if err != nil {
 		return nil, err
 	}
-	indexes, err := advanceIndexIDHighWater(current, next)
-	if err != nil {
-		return nil, err
-	}
-	shards, err := advanceShardGenerationHighWaters(current, next)
-	if err != nil {
-		return nil, err
-	}
-	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(next, indexes, shards)), nil
+	return current.finishCatalogTransition(next)
 }
 
-func validateReplicaReplacementSet(current, next *Snapshot, grants []membershipgrant.Grant, postRemove bool) (*Snapshot, error) {
+func (current *Snapshot) validateReplicaReplacementSet(next *Snapshot, grants []membershipgrant.Grant, postRemove bool) (*Snapshot, error) {
 	if current == nil || next == nil || next.Generation() != current.Generation()+1 {
 		return nil, ErrReplicatedCatalogConflict
 	}
@@ -151,7 +143,7 @@ func (h *CatalogHolder) publishReplicaReplacementSetAfter(expected uint64, next 
 	if current == nil || current.Generation() != expected {
 		return ErrCatalogGenerationMismatch
 	}
-	certified, err := validateReplicaReplacementSet(current, next, grants, postRemove)
+	certified, err := current.validateReplicaReplacementSet(next, grants, postRemove)
 	if err != nil {
 		return err
 	}
@@ -199,7 +191,7 @@ func (authority *ReplicatedCatalogAuthority) PublishReplicaReplacementSet(ctx co
 	if cut.snapshot.Generation() != expectedGeneration {
 		return ErrCatalogGenerationMismatch
 	}
-	certified, err := validateReplicaReplacementSet(cut.snapshot, next, ordered, postRemove)
+	certified, err := cut.snapshot.validateReplicaReplacementSet(next, ordered, postRemove)
 	if err != nil {
 		return err
 	}
@@ -239,14 +231,14 @@ func (authority *ReplicatedCatalogAuthority) PublishReplicaReplacementSet(ctx co
 		if err != nil {
 			return err
 		}
-		version, found := replicaSetVersionForGroup(next, grant.Group)
+		version, found := next.replicaSetVersionForGroup(grant.Group)
 		if !found {
 			return ErrReplicatedCatalogConflict
 		}
 		var receipt []byte
 		if postRemove {
 			old, err := openReplicaReplacementReceipt(prior.Value)
-			previousVersion, found := replicaSetVersionForGroup(cut.snapshot, grant.Group)
+			previousVersion, found := cut.snapshot.replicaSetVersionForGroup(grant.Group)
 			if err != nil || !prior.Found || old.Grant != grant || old.NewGeneration != expectedGeneration || old.PostRemoveGeneration != 0 ||
 				old.NewHeadBytes != uint64(len(cut.head)) || old.NewHeadDigest != sha256.Sum256(cut.head) || !found || old.PublishedReplicaSetVersion != previousVersion {
 				return errors.Join(err, ErrReplicatedCatalogConflict)

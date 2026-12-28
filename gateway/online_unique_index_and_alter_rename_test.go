@@ -691,28 +691,28 @@ func TestClusterAlterTableRenameConstraintAndRenameColumnPlan(t *testing.T) {
 		}
 
 		// Rename table CHECK chk_max -> chk_upper.
-		decls, noOp, err := schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages RENAME CONSTRAINT chk_max TO chk_upper`)
+		decls, noOp, err := snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages RENAME CONSTRAINT chk_max TO chk_upper`)
 		if err != nil || noOp {
 			t.Fatalf("rename chk_max: noOp=%t err=%v", noOp, err)
 		}
 		snap = makeSnap(t, findMessagesDecl(t, decls))
 
 		// Rename inline CHECK chk_inline -> chk_nonneg.
-		decls, noOp, err = schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages RENAME CONSTRAINT chk_inline TO chk_nonneg`)
+		decls, noOp, err = snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages RENAME CONSTRAINT chk_inline TO chk_nonneg`)
 		if err != nil || noOp {
 			t.Fatalf("rename chk_inline: noOp=%t err=%v", noOp, err)
 		}
 		snap = makeSnap(t, findMessagesDecl(t, decls))
 
 		// Rename inline REFERENCES FK (unified name messages_parent_id_fkey) -> fk_parent.
-		decls, noOp, err = schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages RENAME CONSTRAINT messages_parent_id_fkey TO fk_parent`)
+		decls, noOp, err = snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages RENAME CONSTRAINT messages_parent_id_fkey TO fk_parent`)
 		if err != nil || noOp {
 			t.Fatalf("rename inline FK: noOp=%t err=%v", noOp, err)
 		}
 		snap = makeSnap(t, findMessagesDecl(t, decls))
 
 		// Rename table-level FK fk_owner -> fk_owner_v2.
-		decls, noOp, err = schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages RENAME CONSTRAINT fk_owner TO fk_owner_v2`)
+		decls, noOp, err = snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages RENAME CONSTRAINT fk_owner TO fk_owner_v2`)
 		if err != nil || noOp {
 			t.Fatalf("rename table FK: noOp=%t err=%v", noOp, err)
 		}
@@ -720,7 +720,7 @@ func TestClusterAlterTableRenameConstraintAndRenameColumnPlan(t *testing.T) {
 
 		// Subsequent DROP CONSTRAINT on every renamed constraint succeeds cleanly!
 		for _, dropName := range []string{"chk_upper", "chk_nonneg", "fk_parent", "fk_owner_v2"} {
-			decls, noOp, err = schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages DROP CONSTRAINT `+dropName)
+			decls, noOp, err = snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages DROP CONSTRAINT `+dropName)
 			if err != nil || noOp {
 				t.Fatalf("DROP CONSTRAINT %s after rename: noOp=%t err=%v", dropName, noOp, err)
 			}
@@ -754,7 +754,7 @@ func TestClusterAlterTableRenameConstraintAndRenameColumnPlan(t *testing.T) {
 		}
 
 		// Valid rename of ordinary column with NOT NULL, DEFAULT, inline CHECK, and table CHECK!
-		decls, noOp, err := schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages RENAME COLUMN val TO amount`)
+		decls, noOp, err := snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages RENAME COLUMN val TO amount`)
 		if err != nil || noOp {
 			t.Fatalf("RENAME COLUMN val TO amount: noOp=%t err=%v", noOp, err)
 		}

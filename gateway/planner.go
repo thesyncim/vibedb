@@ -288,7 +288,7 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 		if err := s.prepareWrite(plan, sqlText); err != nil {
 			return nil, err
 		}
-		plan.preparedDirectUpdateExactPK = computePreparedDirectUpdateExactPK(s, &plan.statement)
+		plan.preparedDirectUpdateExactPK = s.computePreparedDirectUpdateExactPK(&plan.statement)
 		plan.directMutationDisallowedInsert = plan.statement.Kind == sqlast.KindInsert &&
 			plan.statement.Insert != nil &&
 			(plan.statement.Insert.Source != nil ||
@@ -300,7 +300,7 @@ func (s *Snapshot) Prepare(ctx context.Context, sqlText string) (*PreparedPlan, 
 	}
 	selectStmt := plan.statement.Select
 	plan.params = plan.statement.Params()
-	if err := validatePlanPhysicalTables(s, selectStmt); err != nil {
+	if err := s.validatePlanPhysicalTables(selectStmt); err != nil {
 		return nil, err
 	}
 	if err := sqldriver.ValidateSQLPathComparisonDomains(sqlText, selectStmt, s.declaredSQLPathDomain); err != nil {
@@ -1113,7 +1113,7 @@ func selectHasPhysicalPredicateSubquery(stmt *sqlast.SelectStmt) bool {
 // Even a dormant CTE or a predicate made unreachable by contradictory shard
 // constraints must still report an unknown table, matching ordinary SQL name
 // resolution rather than letting route pruning erase a semantic error.
-func validatePlanPhysicalTables(snap *Snapshot, stmt *sqlast.SelectStmt) error {
+func (snap *Snapshot) validatePlanPhysicalTables(stmt *sqlast.SelectStmt) error {
 	return sqlast.WalkSelectStatements(stmt, func(s *sqlast.SelectStmt) error {
 		for i := range s.From {
 			ref := &s.From[i]

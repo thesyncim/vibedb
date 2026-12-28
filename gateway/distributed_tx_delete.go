@@ -25,9 +25,9 @@ func (s *DistributedTxSession) execDeleteRows(
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
-	pkPointers, pkCols, maxDocBytes := s.tableMeta(snap, table)
+	pkPointers, pkCols, maxDocBytes := snap.tableMeta(table)
 
-	globalIndexes, err := compileTableGlobalIndexes(snap, table)
+	globalIndexes, err := snap.compileTableGlobalIndexes(table)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}

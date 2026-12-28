@@ -169,7 +169,7 @@ type shardScan struct {
 }
 
 func (c *shardScan) open(snap *Snapshot, table string, input int) error {
-	shards, err := tableShardsInto(snap, table, c.targets)
+	shards, err := snap.tableShardsInto(table, c.targets)
 	if err != nil {
 		return err
 	}

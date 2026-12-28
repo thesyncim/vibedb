@@ -169,11 +169,11 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 		}
 
 		// Plan declarations + indexes for ALTER TABLE messages RENAME TO articles.
-		decls, noOp, err := schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages RENAME TO articles`)
+		decls, noOp, err := snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages RENAME TO articles`)
 		if err != nil || noOp {
 			t.Fatalf("schemaDDLPlanDeclarations(RENAME TO): noOp=%t err=%v", noOp, err)
 		}
-		nextIndexes, idxNoOp, err := schemaDDLPlanIndexes(snap, "messages", `ALTER TABLE messages RENAME TO articles`)
+		nextIndexes, idxNoOp, err := snap.schemaDDLPlanIndexes("messages", `ALTER TABLE messages RENAME TO articles`)
 		if err != nil || idxNoOp {
 			t.Fatalf("schemaDDLPlanIndexes(RENAME TO): noOp=%t err=%v", idxNoOp, err)
 		}
@@ -242,11 +242,11 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewSnapshotWithReplicatedTableMetadata(renamed): %v", err)
 		}
-		baseState, err := initialCatalogState(snap)
+		baseState, err := snap.initialCatalogState()
 		if err != nil {
 			t.Fatal(err)
 		}
-		advanced, err := advanceCatalogState(baseState, nextSnap)
+		advanced, err := baseState.advanceCatalogState(nextSnap)
 		if err != nil {
 			t.Fatalf("advanceCatalogState(RENAME TO): %v", err)
 		}
@@ -284,7 +284,7 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := advanceCatalogState(baseState, tamperedSnap); err == nil {
+		if _, err := baseState.advanceCatalogState(tamperedSnap); err == nil {
 			t.Fatal("advanceCatalogState accepted non-FK mutation on unchanged-generation table during rename")
 		}
 	})
@@ -350,7 +350,7 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 			}
 		}
 		// Dropping "legacy" succeeds and drops its single-column CHECK chk_leg while keeping chk_score and chk_multi!
-		decls, noOp, err := schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages DROP COLUMN legacy`)
+		decls, noOp, err := snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages DROP COLUMN legacy`)
 		if err != nil || noOp {
 			t.Fatalf("DROP COLUMN legacy: noOp=%t err=%v", noOp, err)
 		}
@@ -437,7 +437,7 @@ func TestClusterAlterTableFullParityPlanAndGuards(t *testing.T) {
 			t.Fatalf("existing text default '5' incompatible with INTEGER err = %v, want ErrScalarType (42804)", err)
 		}
 		// Valid: nullable column without default (legacy TEXT -> INTEGER) succeeds!
-		decls, noOp, err := schemaDDLPlanDeclarations(snap, "messages", `ALTER TABLE messages ALTER COLUMN legacy TYPE INTEGER`)
+		decls, noOp, err := snap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages ALTER COLUMN legacy TYPE INTEGER`)
 		if err != nil || noOp {
 			t.Fatalf("legacy TEXT -> INTEGER: noOp=%t err=%v", noOp, err)
 		}

@@ -94,7 +94,25 @@ type DistExplainReport struct {
 	DurationNs        int64
 }
 
-func (r *DistExplainReport) finalize(start time.Time) {
+// distOutput owns the reusable rows and the report for the last execution.
+type distOutput struct {
+	out        []DistRow
+	lastReport DistExplainReport
+}
+
+func (o *distOutput) resetOutput() {
+	o.out = o.out[:0]
+	o.lastReport = DistExplainReport{}
+}
+
+func (o *distOutput) Explain() DistExplainReport { return o.lastReport }
+
+func (o *distOutput) FormatExplainInto(dst []byte) []byte {
+	return o.lastReport.FormatInto(dst)
+}
+
+func (o *distOutput) finish(start time.Time, r *DistExplainReport) {
+	r.OutputRows = int64(len(o.out))
 	r.DurationNs = time.Since(start).Nanoseconds()
 	if r.BaselineWireBytes > r.ActualWireBytes {
 		r.WireBytesSaved = r.BaselineWireBytes - r.ActualWireBytes
@@ -103,6 +121,7 @@ func (r *DistExplainReport) finalize(start time.Time) {
 		r.WireBytesSaved = 0
 		r.WireSavedPct = 0
 	}
+	o.lastReport = *r
 }
 
 // FormatInto appends a compact PostgreSQL-style EXPLAIN (ANALYZE, BUFFERS)
@@ -136,7 +155,7 @@ func (r *DistExplainReport) FormatInto(dst []byte) []byte {
 }
 
 // distSortBefore reports whether a strictly precedes b under (desc, Key ASC, NULLS LAST).
-func distSortBefore(a, b DistRow, desc bool) bool {
+func distSortBefore(a, b *DistRow, desc bool) bool {
 	if a.NullSort != b.NullSort {
 		return !a.NullSort
 	}
@@ -150,10 +169,10 @@ func distSortBefore(a, b DistRow, desc bool) bool {
 }
 
 func distCompareRows(a, b DistRow, desc bool) int {
-	if distSortBefore(a, b, desc) {
+	if distSortBefore(&a, &b, desc) {
 		return -1
 	}
-	if distSortBefore(b, a, desc) {
+	if distSortBefore(&b, &a, desc) {
 		return 1
 	}
 	return 0
@@ -204,7 +223,7 @@ func mergeDistributedTopKOwned(
 	// them safely under concurrent execution while all tree state stays pooled.
 	clear(sc.outCols)
 	sc.outCols = sc.outCols[:0]
-	releaseDistributedTopKScratch(sc)
+	sc.returnToPool()
 	return cols, out, err
 }
 
@@ -259,8 +278,7 @@ type DistTopKMerge struct {
 	tree       []int
 	curRow     []DistRow
 	exhausted  []bool
-	out        []DistRow
-	lastReport DistExplainReport
+	distOutput
 }
 
 // NewDistTopKMerge constructs a reusable DistTopKMerge operator pre-sized for
@@ -275,7 +293,7 @@ func NewDistTopKMerge(maxShards, limit int) *DistTopKMerge {
 		tree:       make([]int, 0, maxShards),
 		curRow:     make([]DistRow, 0, maxShards),
 		exhausted:  make([]bool, 0, maxShards),
-		out:        make([]DistRow, 0, limit),
+		distOutput: distOutput{out: make([]DistRow, 0, limit)},
 	}
 }
 
@@ -285,15 +303,8 @@ func (m *DistTopKMerge) Name() string { return "DistTopKMerge" }
 // Reset implements DistPlan by clearing per-run state while retaining buffers.
 func (m *DistTopKMerge) Reset() {
 	m.activeIdx = m.activeIdx[:0]
-	m.out = m.out[:0]
-	m.lastReport = DistExplainReport{}
+	m.resetOutput()
 }
-
-// Explain implements DistExplain.
-func (m *DistTopKMerge) Explain() DistExplainReport { return m.lastReport }
-
-// FormatExplainInto implements DistExplain.
-func (m *DistTopKMerge) FormatExplainInto(dst []byte) []byte { return m.lastReport.FormatInto(dst) }
 
 // ExecutePlan implements DistPlan.
 func (m *DistTopKMerge) ExecutePlan(input DistExecInput) ([]DistRow, DistExplainReport) {
@@ -330,37 +341,30 @@ func (m *DistTopKMerge) Execute(shards []DistShardRows, limit int, desc bool) ([
 		m.out = m.out[:0]
 	}
 	if len(shards) == 0 || limit <= 0 {
-		rep.finalize(start)
-		m.lastReport = rep
+		m.finish(start, &rep)
 		return m.out, rep
 	}
 
 	nShards := len(shards)
 	m.ensureShardCap(nShards)
 
-	var totalInput int64
+	// Insert each shard in bound order while counting its input rows.
 	for i := range nShards {
-		m.shardOrder[i] = i
-		totalInput += int64(len(shards[i].Rows))
-	}
-	rep.InputRows = totalInput
-	rep.BaselineWireBytes = totalInput * distRowWireBytes
-
-	for i := 1; i < nShards; i++ {
-		cur := m.shardOrder[i]
-		j := i - 1
-		for j >= 0 && shardBoundBetter(shards[cur].Zone, shards[m.shardOrder[j]].Zone, desc) {
-			m.shardOrder[j+1] = m.shardOrder[j]
+		rep.InputRows += int64(len(shards[i].Rows))
+		j := i
+		for j > 0 && shardBoundBetter(shards[i].Zone, shards[m.shardOrder[j-1]].Zone, desc) {
+			m.shardOrder[j] = m.shardOrder[j-1]
 			j--
 		}
-		m.shardOrder[j+1] = cur
+		m.shardOrder[j] = i
 	}
+	rep.BaselineWireBytes = rep.InputRows * distRowWireBytes
 
 	hasWatermark := false
-	var watermark DistRow
+	var watermark int64
 	if first := &shards[m.shardOrder[0]]; len(first.Rows) >= limit {
 		if cand := first.Rows[limit-1]; !cand.NullSort {
-			watermark = cand
+			watermark = cand.SortKey
 			hasWatermark = true
 		}
 	}
@@ -387,8 +391,7 @@ func (m *DistTopKMerge) Execute(shards []DistShardRows, limit int, desc bool) ([
 	k := len(m.activeIdx)
 	if k == 0 {
 		rep.ActualWireBytes = wireRows * distRowWireBytes
-		rep.finalize(start)
-		m.lastReport = rep
+		m.finish(start, &rep)
 		return m.out, rep
 	}
 
@@ -399,10 +402,8 @@ func (m *DistTopKMerge) Execute(shards []DistShardRows, limit int, desc bool) ([
 		if take < len(rows) {
 			rep.EarlyStops++
 		}
-		rep.OutputRows = int64(len(m.out))
 		rep.ActualWireBytes = int64(take) * distRowWireBytes
-		rep.finalize(start)
-		m.lastReport = rep
+		m.finish(start, &rep)
 		return m.out, rep
 	}
 
@@ -436,10 +437,8 @@ func (m *DistTopKMerge) Execute(shards []DistShardRows, limit int, desc bool) ([
 		}
 	}
 
-	rep.OutputRows = int64(len(m.out))
 	rep.ActualWireBytes = wireRows * distRowWireBytes
-	rep.finalize(start)
-	m.lastReport = rep
+	m.finish(start, &rep)
 	return m.out, rep
 }
 
@@ -456,14 +455,14 @@ func shardBoundBetter(a, b DistShardZoneMap, desc bool) bool {
 	return a.MinSort < b.MinSort
 }
 
-func shardCanPrune(z DistShardZoneMap, watermark DistRow, desc bool) bool {
+func shardCanPrune(z DistShardZoneMap, watermark int64, desc bool) bool {
 	if z.HasNullSort && z.RowCount == 0 {
 		return true
 	}
 	if desc {
-		return z.MaxSort < watermark.SortKey
+		return z.MaxSort < watermark
 	}
-	return z.MinSort > watermark.SortKey
+	return z.MinSort > watermark
 }
 
 func (m *DistTopKMerge) slotWins(a, b int, desc bool) bool {
@@ -474,7 +473,7 @@ func (m *DistTopKMerge) slotWins(a, b int, desc bool) bool {
 	if ea {
 		return a < b
 	}
-	return distSortBefore(m.curRow[a], m.curRow[b], desc)
+	return distSortBefore(&m.curRow[a], &m.curRow[b], desc)
 }
 
 func (m *DistTopKMerge) buildLoserTree(k int, desc bool) {

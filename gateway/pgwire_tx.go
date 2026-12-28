@@ -101,7 +101,7 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 			s.endStatement()
 		}()
 		if txDDL != nil {
-			err = s.commitTxDDL(stmtCtx, txDDL, dtx, nil)
+			err = s.ddl(txDDL).commit(stmtCtx, dtx, nil)
 			if err != nil {
 				s.rollbackTempTx(ctx)
 			} else {
@@ -145,7 +145,7 @@ func (s *postgresSession) Commit(ctx context.Context) (err error) {
 		s.endStatement()
 	}()
 	if txDDL != nil {
-		err = s.commitTxDDL(stmtCtx, txDDL, nil, pending)
+		err = s.ddl(txDDL).commit(stmtCtx, nil, pending)
 		if err != nil {
 			s.rollbackTempTx(ctx)
 		} else {

@@ -22,12 +22,21 @@ const (
 	defaultClusterEphemeralDocBytes = 1 << 20
 )
 
-type stagedClusterDDL struct {
-	kind         sqlast.Kind
-	sql          string
-	table        string
-	isCatalogDDL bool
-	isViewDDL    bool
+// sessionDDL binds one operation to the catalog it must see. A nil state
+// uses the committed catalog. Staging and commit can each use a state that
+// differs from session.txDDL, including during savepoint recovery.
+type sessionDDL struct {
+	session *postgresSession
+	state   *sessionDDLState
+}
+
+func (s *postgresSession) ddl(state *sessionDDLState) sessionDDL {
+	return sessionDDL{session: s, state: state}
+}
+
+type stagedCatalogDDL struct {
+	sql   string
+	table string
 }
 
 type deferredClusterWrite struct {
@@ -246,8 +255,7 @@ func cloneTableInfo(in driver.TableInfo) driver.TableInfo {
 type ddlTableFlags uint16
 
 const (
-	ddlTblBaseRecorded ddlTableFlags = 1 << iota
-	ddlTblBaseExisted
+	ddlTblBaseExisted ddlTableFlags = 1 << iota
 	ddlTblShadow
 	ddlTblCreated
 	ddlTblDropped
@@ -263,7 +271,6 @@ type ddlTableEntry struct {
 	shadowInfo     driver.TableInfo
 	shadowDecl     string
 	constraints    *driver.ClusterTableConstraints
-	indexes        []driver.IndexInfo
 	renamedFrom    string
 	newTable       *ephemeralClusterTable
 	alteredOverlay *ephemeralClusterTable
@@ -292,7 +299,8 @@ type ddlSeqEntry struct {
 type sessionDDLState struct {
 	baseCatalogGen uint64
 	epoch          uint64
-	ops            []stagedClusterDDL
+	catalogOps     []stagedCatalogDDL
+	otherOps       uint8 // sequence and view statements count toward the same limit
 	viewsTouched   bool
 
 	tables       *bytemap.Table[uint32]
@@ -500,21 +508,6 @@ func (st *sessionDDLState) dependentOrdinaryShadowViews(target string) ([]string
 	return out, matDep
 }
 
-func cloneIndexSlice(list []driver.IndexInfo) []driver.IndexInfo {
-	if len(list) == 0 {
-		return nil
-	}
-	copied := make([]driver.IndexInfo, len(list))
-	for i := range list {
-		copied[i] = driver.IndexInfo{
-			Name:   list[i].Name,
-			Unique: list[i].Unique,
-			Paths:  slices.Clone(list[i].Paths),
-		}
-	}
-	return copied
-}
-
 func (st *sessionDDLState) clone() *sessionDDLState {
 	if st == nil {
 		return nil
@@ -522,7 +515,8 @@ func (st *sessionDDLState) clone() *sessionDDLState {
 	out := &sessionDDLState{
 		baseCatalogGen:        st.baseCatalogGen,
 		epoch:                 st.epoch,
-		ops:                   slices.Clone(st.ops),
+		catalogOps:            slices.Clone(st.catalogOps),
+		otherOps:              st.otherOps,
 		viewsTouched:          st.viewsTouched,
 		tables:                cloneUint32Bytemap(st.tables),
 		views:                 cloneUint32Bytemap(st.views),
@@ -541,7 +535,6 @@ func (st *sessionDDLState) clone() *sessionDDLState {
 				baseDecl:       src.baseDecl,
 				shadowDecl:     src.shadowDecl,
 				constraints:    src.constraints,
-				indexes:        cloneIndexSlice(src.indexes),
 				renamedFrom:    src.renamedFrom,
 				newTable:       src.newTable.clone(),
 				alteredOverlay: src.alteredOverlay.clone(),
@@ -684,25 +677,21 @@ func CoalesceClusterDDLBatch(statements []string) (effective []string, createdTa
 	return effective, createdTables, nil
 }
 
-// ensureTxDDLState lazily seeds s.txDDL from the current committed catalog,
-// view registry, and sequence manager on the first DDL inside BEGIN.
-func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
-	if s.txDDL != nil {
-		return s.txDDL
-	}
+// newTxDDLState seeds a private candidate. Only a successful statement
+// publishes it to the session.
+func (s *postgresSession) newTxDDLState() *sessionDDLState {
 	st := &sessionDDLState{epoch: 1}
 	if s.backend != nil && s.backend.Executor != nil && s.backend.Executor.catalog != nil {
 		if snap := s.backend.Executor.catalog.Current(); snap != nil {
 			st.baseCatalogGen = snap.Generation()
 			profiles := snap.ReplicatedTableProfiles()
-			infos := replicatedTableInfos(snap, profiles)
+			infos := snap.replicatedTableInfos(profiles)
 			for _, info := range infos {
 				if strings.HasPrefix(info.Name, clusterMatViewBackingPrefix) {
 					continue
 				}
 				e := st.ensureTableEntry(info.Name)
 				e.shadowInfo = cloneTableInfo(info)
-				e.indexes = slices.Clone(info.Indexes)
 				e.flags |= ddlTblShadow
 				if c := snap.declaredTableConstraints(info.Name); c != nil {
 					e.constraints = c
@@ -713,7 +702,7 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 					continue
 				}
 				e := st.ensureTableEntry(p.Table)
-				e.flags |= ddlTblBaseRecorded | ddlTblBaseExisted
+				e.flags |= ddlTblBaseExisted
 				e.baseSchemaGen = p.SchemaGeneration
 			}
 			for _, decl := range snap.ReplicatedTableDeclarations() {
@@ -742,8 +731,8 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 						info = driver.TableInfo{Name: pl.Table, PrimaryKey: pk, PrimaryKeys: pks}
 					}
 					e := st.ensureTableEntry(pl.Table)
-					e.shadowInfo = info
-					e.flags |= ddlTblShadow | ddlTblBaseRecorded | ddlTblBaseExisted
+					e.shadowInfo = cloneTableInfo(info)
+					e.flags |= ddlTblShadow | ddlTblBaseExisted
 				}
 			}
 		}
@@ -759,7 +748,6 @@ func (s *postgresSession) ensureTxDDLState() *sessionDDLState {
 		}
 		reg.mu.RUnlock()
 	}
-	s.txDDL = st
 	return st
 }
 
@@ -770,9 +758,7 @@ func (st *sessionDDLState) tableInfos() []driver.TableInfo {
 		if e.flags&ddlTblShadow == 0 {
 			continue
 		}
-		cp := cloneTableInfo(e.shadowInfo)
-		cp.Indexes = slices.Clone(e.indexes)
-		out = append(out, cp)
+		out = append(out, cloneTableInfo(e.shadowInfo))
 	}
 	slices.SortFunc(out, func(a, b driver.TableInfo) int {
 		return strings.Compare(a.Name, b.Name)
@@ -796,25 +782,23 @@ func (st *sessionDDLState) viewInfos() []driver.ViewInfo {
 }
 
 func (st *sessionDDLState) hasRelation(name string) bool {
-	if st == nil {
-		return false
-	}
-	if _, ok := st.shadowTable(name); ok {
+	if e, ok := st.tableEntry(name); ok && e.flags&ddlTblShadow != 0 {
 		return true
 	}
-	if _, ok := st.shadowView(name); ok {
-		return true
-	}
-	return false
+	e, ok := st.viewEntry(name)
+	return ok && e.flags&ddlViewShadow != 0
+}
+
+func (st *sessionDDLState) stageCatalogDDL(table, text string) {
+	st.catalogOps = append(st.catalogOps, stagedCatalogDDL{table: table, sql: strings.Clone(text)})
 }
 
 // buildShadowTableInfoAndConstraints compiles a canonical CREATE TABLE SQL
 // string into TableInfo, ClusterTableConstraints, and secondary unique constraints.
 func buildShadowTableInfoAndConstraints(
-	createSQL string,
+	canonicalSQL string,
 	ct *sqlast.CreateTableStmt,
 ) (driver.TableInfo, *driver.ClusterTableConstraints, [][]string, error) {
-	canonicalSQL := renderReplicatedCreateTable(ct)
 	constraints, err := driver.CompileClusterTableConstraints(canonicalSQL)
 	if err != nil {
 		return driver.TableInfo{}, nil, nil, err

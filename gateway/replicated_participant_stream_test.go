@@ -102,7 +102,7 @@ func TestTxnReadLogSpillsPastItsBound(t *testing.T) {
 		t.Fatalf("locked = %v", locked)
 	}
 	clone := log.clonePooled()
-	releaseTxnReadLog(clone)
+	clone.release()
 	if _, ok := log.lookup([]byte("key-0000001")); !ok {
 		t.Fatal("releasing a borrowed clone closed the log")
 	}
@@ -115,7 +115,7 @@ func TestTxnReadLogSpillsPastItsBound(t *testing.T) {
 	if err := log.err(); err != nil {
 		t.Fatal(err)
 	}
-	releaseTxnReadLog(log)
+	log.release()
 }
 
 // TestParticipantKeyStatesStayBounded tracks more keys than the bound and

@@ -29,7 +29,7 @@ func TestSchemaRolloutAcceptsDistinctShardMachineManifests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	changes, err := schemaRolloutChanges(base, target)
+	changes, err := base.schemaRolloutChanges(target)
 	if err != nil || len(changes) != 2 {
 		t.Fatalf("distributed rollout: %v changes=%d", err, len(changes))
 	}
@@ -73,7 +73,7 @@ func TestSchemaRolloutRejectsMixedDistributionSchemasWithoutTableProfiles(t *tes
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := schemaRolloutChanges(base, target); err == nil {
+		if _, err := base.schemaRolloutChanges(target); err == nil {
 			t.Fatalf("accepted %s rollout", change)
 		}
 	}

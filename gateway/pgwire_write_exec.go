@@ -29,7 +29,7 @@ func (p *postgresWriteStatement) Exec(ctx context.Context, args []any) (driver.R
 	return result, err
 }
 
-func writeCompletion(result *Result, err error) (driver.Result, [][]byte, error) {
+func (result *Result) writeCompletion(err error) (driver.Result, [][]byte, error) {
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
@@ -54,7 +54,8 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 		if s.backend.Executor.catalog.Current().declaredTableConstraints(p.table).HasRowActions() {
 			return driver.Result{}, nil, errTriggerNeedsInteractive
 		}
-		return writeCompletion(s.execTxDDLWrite(ctx, p, args))
+		result, err := s.execTxDDLWrite(ctx, p, args)
+		return result.writeCompletion(err)
 	}
 	// Inside an explicit transaction every write is staged in the interactive
 	// transaction or refused there. Nothing falls back to the autocommit path:
@@ -124,7 +125,7 @@ func (p *postgresWriteStatement) execWrite(ctx context.Context, args []any, imag
 	if s.backend != nil && s.backend.DistributedTxn != nil && (p.autocommitNeedsTransaction(err) || p.refusedUnexplained(err)) {
 		return p.execDistributedWrite(ctx, args, image)
 	}
-	return writeCompletion(result, err)
+	return result.writeCompletion(err)
 }
 
 // autocommitNeedsTransaction reports a one-request refusal that proves nothing
@@ -215,7 +216,7 @@ func (p *postgresWriteStatement) needsForeignKeyTransaction() bool {
 // writesForeignKeys reports whether a statement can add a reference to a parent
 // row, or remove or change a row that others reference. An UPDATE that assigns
 // no referencing and no referenced column does neither.
-func writesForeignKeys(snap *Snapshot, parsed *sqlast.Statement) bool {
+func (snap *Snapshot) writesForeignKeys(parsed *sqlast.Statement) bool {
 	table := parsed.Table()
 	constraints := snap.declaredTableConstraints(table)
 	switch parsed.Kind {
@@ -240,7 +241,7 @@ func writesForeignKeys(snap *Snapshot, parsed *sqlast.Statement) bool {
 			}
 		}
 		for _, ref := range snap.referencingForeignKeys(table) {
-			if _, columns := resolveParentRefColumns(snap, table, ref.fk.RefColumns); assigned(columns) {
+			if _, columns := snap.resolveParentRefColumns(table, ref.fk.RefColumns); assigned(columns) {
 				return true
 			}
 		}
@@ -489,7 +490,7 @@ func (s *postgresSession) execTriggerAwareWrite(ctx context.Context, tx *Distrib
 // updateAssignsPrimaryKey reports whether an UPDATE assigns a primary-key
 // column of table, or replaces whole documents (which may change the key).
 func updateAssignsPrimaryKey(update *sqlast.UpdateStmt, snap *Snapshot, table string) bool {
-	_, pkColumns, _ := tableMetaFromSnapshot(snap, table)
+	_, pkColumns, _ := snap.tableMeta(table)
 	for i := range update.Assignments {
 		for _, col := range pkColumns {
 			if strings.EqualFold(update.Assignments[i].Column, col) {

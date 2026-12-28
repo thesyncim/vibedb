@@ -267,7 +267,7 @@ func TestLiveRF3MultiColumnUniqueConstraintOnConflictAndIndexedRead(t *testing.T
 	}
 	for id := 1; len(leftIDs) < 8 || len(rightIDs) < 8; id++ {
 		numScalar, _ := distribution.NewNumber(strconv.Itoa(id))
-		_, shard, err := dtx.routeTableScalar(snapshot, "accounts", numScalar)
+		_, shard, err := snapshot.routeTableScalar("accounts", numScalar)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -535,7 +535,7 @@ func TestLiveRF3OnlineCreateMultiColumnUniqueIndexBackfillAndRollback(t *testing
 		}
 		for id := 1; len(leftIDs) < 6 || len(rightIDs) < 6; id++ {
 			numScalar, _ := distribution.NewNumber(strconv.Itoa(id))
-			_, shard, err := dtx.routeTableScalar(preSnap, "items", numScalar)
+			_, shard, err := preSnap.routeTableScalar("items", numScalar)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -809,12 +809,12 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 			fmt.Sprintf(`ALTER TABLE messages DROP COLUMN %s`, col),
 			fmt.Sprintf(`ALTER TABLE messages ALTER COLUMN %s TYPE INTEGER`, col),
 		} {
-			if _, _, err := schemaDDLPlanDeclarations(readySnap, "messages", ddl); !errors.Is(err, sqldriver.ErrDependentObjects) {
+			if _, _, err := readySnap.schemaDDLPlanDeclarations("messages", ddl); !errors.Is(err, sqldriver.ErrDependentObjects) {
 				t.Fatalf("%q err = %v, want ErrDependentObjects (2BP01)", ddl, err)
 			}
 		}
 	}
-	if _, _, err := schemaDDLPlanDeclarations(readySnap, "messages", `ALTER TABLE messages RENAME COLUMN extra TO extra2`); err != nil {
+	if _, _, err := readySnap.schemaDDLPlanDeclarations("messages", `ALTER TABLE messages RENAME COLUMN extra TO extra2`); err != nil {
 		t.Fatalf("RENAME unindexed column err = %v", err)
 	}
 
@@ -880,7 +880,7 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := schemaDDLPlanIndexes(withFKSnap, "messages", `DROP INDEX uq_ab ON messages`); !errors.Is(err, sqldriver.ErrDependentObjects) {
+	if _, _, err := withFKSnap.schemaDDLPlanIndexes("messages", `DROP INDEX uq_ab ON messages`); !errors.Is(err, sqldriver.ErrDependentObjects) {
 		t.Fatalf("DROP INDEX uq_ab with referencing FK err = %v, want ErrDependentObjects (2BP01)", err)
 	}
 	if _, err := ValidateReplicatedSchemaDDL(withFKSnap, "messages", `TRUNCATE messages CASCADE`); !errors.Is(err, sqldriver.ErrDependentObjects) {
@@ -889,16 +889,16 @@ func TestMultiColumnUniqueOnlineDDLPlanBuildAlterAndDropDependencies(t *testing.
 	if _, err := ValidateReplicatedSchemaDDL(withFKSnap, "child_fk", `TRUNCATE child_fk`); err != nil {
 		t.Fatalf("TRUNCATE of the referencing table: %v", err)
 	}
-	if err := checkReferencedTable(withFKSnap, "messages", true); !errors.Is(err, sqldriver.ErrDependentObjects) {
+	if err := withFKSnap.checkReferencedTable("messages", true); !errors.Is(err, sqldriver.ErrDependentObjects) {
 		t.Fatalf("DROP TABLE of a referenced table: %v, want ErrDependentObjects", err)
 	}
-	if err := checkReferencedTablesExist(withFKSnap, "child_fk"); err != nil {
+	if err := withFKSnap.checkReferencedTablesExist("child_fk"); err != nil {
 		t.Fatal(err)
 	}
 	// noParent places no table, as a catalog whose parent was dropped while the
 	// child was being created.
 	noParent := &Snapshot{replicatedTables: withFKSnap.replicatedTables, replicatedTableDeclarations: withFKSnap.replicatedTableDeclarations}
-	if err := checkReferencedTablesExist(noParent, "child_fk"); !errors.Is(err, sqldriver.ErrTableNotFound) {
+	if err := noParent.checkReferencedTablesExist("child_fk"); !errors.Is(err, sqldriver.ErrTableNotFound) {
 		t.Fatalf("child of a dropped parent = %v, want ErrTableNotFound", err)
 	}
 }

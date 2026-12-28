@@ -88,18 +88,18 @@ func benchmarkCatalogTransition(
 	b.Helper()
 	currentRaw := benchmarkCatalogSnapshot(b, 1, scale)
 	next := benchmarkCatalogSnapshot(b, 2, scale)
-	current, err := initialCatalogState(currentRaw)
+	current, err := currentRaw.initialCatalogState()
 	if err != nil {
 		b.Fatal(err)
 	}
-	probe, err := advanceCatalogState(current, next)
+	probe, err := current.advanceCatalogState(next)
 	if err != nil {
 		b.Fatal(err)
 	}
 	if got := len(probe.shardGenerationHighWaters); got != 1 {
 		b.Fatalf("shard high-water records = %d, want 1", got)
 	}
-	if got := catalogLineagePayloadBytes(probe); got != 16 {
+	if got := probe.catalogLineagePayloadBytes(); got != 16 {
 		b.Fatalf("lineage payload = %d bytes, want 16", got)
 	}
 	wantTransitionBytes := uint64(16 + 4*scale.indexes + 8*scale.shards)
@@ -113,7 +113,7 @@ func benchmarkCatalogTransition(
 
 	if !publish {
 		for range b.N {
-			published, err := advanceCatalogState(current, next)
+			published, err := current.advanceCatalogState(next)
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -137,12 +137,12 @@ func benchmarkCatalogTransition(
 
 func reportCatalogTransitionMetrics(b *testing.B, snapshot *Snapshot, records int) {
 	b.ReportMetric(float64(records), "records/op")
-	b.ReportMetric(float64(catalogLineagePayloadBytes(snapshot)), "lineage-payload-B")
+	b.ReportMetric(float64(snapshot.catalogLineagePayloadBytes()), "lineage-payload-B")
 	b.ReportMetric(float64(snapshot.CatalogTransitionMetadataBytes()), "transition-metadata-B")
 	b.ReportMetric(float64(len(snapshot.shardGenerationHighWaters)), "shard-water-records")
 }
 
-func catalogLineagePayloadBytes(snapshot *Snapshot) uintptr {
+func (snapshot *Snapshot) catalogLineagePayloadBytes() uintptr {
 	if snapshot == nil {
 		return 0
 	}

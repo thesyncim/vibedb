@@ -21,7 +21,7 @@ import (
 
 // toPersisted renders s in the on-disk form with every collection in a
 // deterministic order.
-func toPersisted(s *Snapshot) persistedCatalog {
+func (s *Snapshot) toPersisted() persistedCatalog {
 	pc := persistedCatalog{
 		Version:        catalogVersion,
 		Generation:     s.generation,
@@ -82,7 +82,7 @@ func toPersisted(s *Snapshot) persistedCatalog {
 	pc.Statistics = s.statistics.Descriptors()
 	pc.ReplicatedShards = persistedReplicatedDescriptors(s.replicatedDescriptors())
 	pc.ReplicatedTables = persistedReplicatedTableProfiles(s.replicatedTableProfiles())
-	pc.TableRetirement = persistedReplicatedTableRetirementFromSnapshot(s)
+	pc.TableRetirement = s.persistedTableRetirement()
 	if len(pc.ReplicatedTables) > 0 && len(s.replicatedTableDeclarations) > 0 {
 		if len(s.replicatedTableDeclarations) > 8 {
 			var declByTable bytemap.Table[string]
@@ -105,7 +105,7 @@ func toPersisted(s *Snapshot) persistedCatalog {
 			}
 		}
 	}
-	pc.RequestLedger = persistedDurableRequestLedgerTopologyFromSnapshot(s)
+	pc.RequestLedger = s.persistedLedgerTopology()
 	for _, m := range s.config.Manifests {
 		pm := persistedManifest{
 			Distribution: string(m.Distribution()),
@@ -180,7 +180,7 @@ func SaveSnapshotAfterWithReceipt(path string, expectedGeneration uint64, s *Sna
 }
 
 func saveSnapshot(path string, s *Snapshot, expectedGeneration *uint64, receipt *DurableCatalogPublication) (err error) {
-	if err := validateDurableRequestLedgerCatalogPresence(s); err != nil {
+	if err := s.validateDurableRequestLedgerCatalogPresence(); err != nil {
 		return err
 	}
 	if s == nil {
@@ -271,11 +271,11 @@ func saveSnapshotAtRootAfter(
 				ErrCatalogGenerationNotNewer, s.generation, current.generation,
 			)
 		}
-		currentState, stateErr := initialCatalogState(current)
+		currentState, stateErr := current.initialCatalogState()
 		if stateErr != nil {
 			return stateErr
 		}
-		nextState, err = advanceCatalogState(currentState, s)
+		nextState, err = currentState.advanceCatalogState(s)
 		if err != nil {
 			return err
 		}
@@ -288,14 +288,14 @@ func saveSnapshotAtRootAfter(
 				ErrCatalogGenerationMismatch, *expectedGeneration,
 			)
 		}
-		nextState, err = initialCatalogState(s)
+		nextState, err = s.initialCatalogState()
 		if err != nil {
 			return err
 		}
 	}
 
-	persisted := toPersisted(nextState)
-	compact, err := marshalPersistedCatalog(&persisted)
+	persisted := nextState.toPersisted()
+	compact, err := persisted.marshal()
 	if err != nil {
 		return err
 	}
@@ -406,18 +406,18 @@ func appendSnapshotDocumentBounded(
 	if snapshot == nil {
 		return dst, ErrInvalidCatalog
 	}
-	if err := validateDurableRequestLedgerCatalogPresence(snapshot); err != nil {
+	if err := snapshot.validateDurableRequestLedgerCatalogPresence(); err != nil {
 		return dst, err
 	}
 	if maximum <= 0 || maximum > maxCatalogBytes {
 		return dst, ErrCatalogTooLarge
 	}
-	state, err := initialCatalogState(snapshot)
+	state, err := snapshot.initialCatalogState()
 	if err != nil {
 		return dst, err
 	}
-	persisted := toPersisted(state)
-	compact, err := marshalPersistedCatalog(&persisted)
+	persisted := state.toPersisted()
+	compact, err := persisted.marshal()
 	if err != nil {
 		return dst, err
 	}
@@ -508,7 +508,7 @@ func decodeSnapshotBytes(raw []byte) (*Snapshot, error) {
 	if err := snapshot.attachPersistedDurableRequestLedgerTopology(pc.RequestLedger); err != nil {
 		return nil, err
 	}
-	if err := validateDurableRequestLedgerCatalogPresence(snapshot); err != nil {
+	if err := snapshot.validateDurableRequestLedgerCatalogPresence(); err != nil {
 		return nil, err
 	}
 	if pc.Lineage == nil {
@@ -536,7 +536,7 @@ func decodeSnapshotBytes(raw []byte) (*Snapshot, error) {
 			pc.Lineage.ShardGenerationHighWaters[i],
 		)
 	}
-	state, err := initialCatalogState(snapshot)
+	state, err := snapshot.initialCatalogState()
 	if err != nil {
 		return nil, err
 	}

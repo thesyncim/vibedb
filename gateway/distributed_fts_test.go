@@ -679,10 +679,10 @@ func TestGatewayDistributedFTSMergeZeroAlloc(t *testing.T) {
 	}
 
 	scratch := getFTSMergeScratch(nShards)
-	defer putFTSMergeScratch(scratch)
+	defer scratch.release()
 
 	// Warm up buffers.
-	_, err := mergeFTSTopK(scratch, results, 1, 0, 10, true)
+	_, err := scratch.mergeTopK(results, 1, 0, 10, true)
 	if err != nil {
 		t.Fatalf("warmup mergeFTSTopK: %v", err)
 	}
@@ -798,7 +798,7 @@ func TestSearchDistributedBP128TopKParityAndZeroAllocs(t *testing.T) {
 
 	var singleSc pgfts.BP128Scratch
 	sc := acquireBP128MergeScratch(numShards)
-	defer releaseBP128MergeScratch(sc)
+	defer sc.release()
 	dst := make([]tin.ShardHit, 0, 15)
 
 	for _, expr := range []string{
@@ -896,7 +896,7 @@ func BenchmarkSearchDistributedBP128TopK(b *testing.B) {
 	var q pgfts.TSQuery
 	_ = pgfts.ToTSQueryInto(&q, pgfts.ConfigEnglish, "quantum & lattice")
 	sc := acquireBP128MergeScratch(numShards)
-	defer releaseBP128MergeScratch(sc)
+	defer sc.release()
 	dst := make([]tin.ShardHit, 0, 10)
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -935,7 +935,7 @@ func TestSearchDistributedBP128BMWParityAndZeroAllocs(t *testing.T) {
 		bmwShards[s] = pgfts.BuildBP128BMW(rawShards[s])
 	}
 	sc := acquireBP128MergeScratch(numShards)
-	defer releaseBP128MergeScratch(sc)
+	defer sc.release()
 	var dstBMW, dstRaw []tin.ShardHit
 
 	// 1. Multi-shard bit-exact parity vs SearchDistributedBP128TopKInto.
@@ -1040,7 +1040,7 @@ func BenchmarkSearchDistributedBP128BMWVsExhaustive(b *testing.B) {
 	rawOne := []*pgfts.BP128Index{raw}
 	bmwOne := []*pgfts.BP128BMWIndex{bmw}
 	sc := acquireBP128MergeScratch(1)
-	defer releaseBP128MergeScratch(sc)
+	defer sc.release()
 	dst := make([]tin.ShardHit, 0, 10)
 	for _, expr := range []string{"quantum", "quantum | lattice", "quantum & lattice"} {
 		var q pgfts.TSQuery

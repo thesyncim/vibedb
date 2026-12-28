@@ -37,7 +37,7 @@ func TestDistributedTxnSearch(t *testing.T) {
 func installSearchIndex(t testing.TB, e *Executor) {
 	t.Helper()
 	snap := e.catalog.Current()
-	indexes, _, err := schemaDDLPlanIndexes(snap, "messages", "CREATE INDEX msg_tin ON messages(n) USING tin")
+	indexes, _, err := snap.schemaDDLPlanIndexes("messages", "CREATE INDEX msg_tin ON messages(n) USING tin")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func TestDistributedTxnSearchCatalog(t *testing.T) {
 		t.Fatalf("restored index %+v", idx)
 	}
 	var spec queryplanner.JoinRelationSpec
-	populateCoordinatorJoinRelationMetadata(restored, "messages", &spec)
+	restored.populateCoordinatorJoinRelationMetadata("messages", &spec)
 	for _, idx := range spec.Indexes {
 		if idx.Name == "msg_tin" {
 			t.Fatal("TIN offered for equality join")

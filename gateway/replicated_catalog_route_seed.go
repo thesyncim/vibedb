@@ -480,7 +480,7 @@ func (authority *ReplicatedCatalogAuthority) observeCatalogReceiptLocked(
 		nextSession.phase != nativeSessionActive || nextSession.pending ||
 		!nextSession.catalogControl ||
 		nextSession.proposalCapability != serviceauthz.CapabilityTopology ||
-		nativeSessionBaseRelation(nextSession) != nativeSessionBaseRelation(authority.session) ||
+		nextSession.baseRelation() != authority.session.baseRelation() ||
 		!bytes.Equal(nextSession.tenant, authority.session.tenant) ||
 		!sameReplicatedCatalogRoute(nextSession.route, nextRoute) {
 		return errors.Join(err, ErrNativeSession)
@@ -498,7 +498,7 @@ func (authority *ReplicatedCatalogAuthority) observeCatalogReceiptLocked(
 	}
 	binding, bindingErr := NativeSessionJournalBinding(
 		nextRoute, nextSession.distribution, nextSession.shard, nextSession.tenant,
-		nativeSessionBaseRelation(nextSession), nextSession.proposalCapability,
+		nextSession.baseRelation(), nextSession.proposalCapability,
 	)
 	if bindingErr != nil || nextSession.journal == nil || nextSession.journal.binding != binding {
 		return errors.Join(bindingErr, ErrNativeSession)
@@ -725,7 +725,7 @@ func (authority *ReplicatedCatalogAuthority) StageReplicatedCatalogRouteSeedAfte
 	// One valid caller snapshot may omit derived lineage/high-water scalars.
 	// Certify it once at this durability boundary and use that exact state for
 	// every byte/digest comparison and for the persisted candidate.
-	certified, err := initialCatalogState(receipt.snapshot)
+	certified, err := receipt.snapshot.initialCatalogState()
 	if err != nil {
 		return errors.Join(err, ErrReplicatedCatalogConflict)
 	}
@@ -760,7 +760,7 @@ func (authority *ReplicatedCatalogAuthority) StageReplicatedCatalogRouteSeedAfte
 		ExpectedGeneration: expectedGeneration,
 		HeadBytes:          receipt.headBytes, HeadDigest: receipt.headDigest,
 		SnapshotBytes: uint64(len(canonical)), SnapshotDigest: sha256.Sum256(canonical),
-		Snapshot: toPersisted(certified),
+		Snapshot: certified.toPersisted(),
 	}
 	raw, err := appendReplicatedCatalogRouteSeedCandidate(nil, &persisted)
 	if err != nil {
@@ -1192,11 +1192,11 @@ func appendDurableCatalogSnapshot(dst []byte, snapshot *Snapshot) ([]byte, error
 	if snapshot == nil {
 		return dst, ErrInvalidCatalog
 	}
-	state, err := initialCatalogState(snapshot)
+	state, err := snapshot.initialCatalogState()
 	if err != nil {
 		return dst, err
 	}
-	persisted := toPersisted(state)
+	persisted := state.toPersisted()
 	compact, err := vibejson.Marshal(&persisted)
 	if err != nil {
 		return dst, err

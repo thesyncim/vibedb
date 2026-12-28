@@ -172,8 +172,8 @@ func validateReplicatedAlterTypeData(
 	// Compile any CHECK constraints on the target schema so converted rows are
 	// also validated against existing table CHECK constraints.
 	var targetConstraints *sqldriver.ClusterTableConstraints
-	if state, stateErr := initialCatalogState(snapshot); stateErr == nil {
-		if decls, _, declErr := schemaDDLPlanDeclarations(state, table, sql); declErr == nil {
+	if state, stateErr := snapshot.initialCatalogState(); stateErr == nil {
+		if decls, _, declErr := state.schemaDDLPlanDeclarations(table, sql); declErr == nil {
 			for _, d := range decls {
 				if d.Table == table {
 					if compiled, cErr := sqldriver.CompileClusterTableConstraints(d.CreateTable); cErr == nil && compiled.HasChecks() {
@@ -185,7 +185,7 @@ func validateReplicatedAlterTypeData(
 		}
 	}
 
-	baseProfile, ok := snapshotReplicatedTableProfile(snapshot, table)
+	baseProfile, ok := snapshot.replicatedTableProfile(table)
 	if !ok || baseProfile.Relation == 0 {
 		return ErrReplicatedSQLWriteUnavailable
 	}

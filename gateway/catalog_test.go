@@ -281,11 +281,11 @@ func TestShardLineageDirectoryIsIdentitySortedIndependentlyOfRanges(t *testing.T
 }
 
 func TestLoadSnapshotRejectsMissingOrContradictoryLineage(t *testing.T) {
-	normalized, err := initialCatalogState(testSnapshot(t, 5))
+	normalized, err := testSnapshot(t, 5).initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := toPersisted(normalized)
+	base := normalized.toPersisted()
 	tests := []struct {
 		name   string
 		mutate func(*persistedCatalog)

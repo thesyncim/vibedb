@@ -164,7 +164,7 @@ func openSchemaRolloutIntent(raw []byte) (schemaRolloutIntent, error) {
 	return intent, nil
 }
 
-func schemaRolloutCatalogDocument(snapshot *Snapshot) ([]byte, error) {
+func (snapshot *Snapshot) schemaRolloutCatalogDocument() ([]byte, error) {
 	return appendReplicatedCatalogDocument(nil, snapshot, maxReplicatedCatalogBytes)
 }
 
@@ -195,18 +195,18 @@ func sameSchemaRolloutDescriptorIdentity(
 	return *left.EnrolledTarget == *right.EnrolledTarget
 }
 
-func schemaRolloutChanges(base, target *Snapshot) ([]schemaRolloutChange, error) {
+func (base *Snapshot) schemaRolloutChanges(target *Snapshot) ([]schemaRolloutChange, error) {
 	if base == nil || target == nil || target.Generation() <= base.Generation() {
 		return nil, ErrSchemaRollout
 	}
 	// Public plan constructors also accept newly built snapshots, before a
 	// holder has initialized their lineage. Preserve persisted high-waters;
 	// never index an absent per-distribution lineage directory.
-	state, err := initialCatalogState(base)
+	state, err := base.initialCatalogState()
 	if err != nil {
 		return nil, errors.Join(err, ErrSchemaRollout)
 	}
-	if _, err := advanceCatalogState(state, target); err != nil {
+	if _, err := state.advanceCatalogState(target); err != nil {
 		return nil, errors.Join(err, ErrSchemaRollout)
 	}
 	baseDescriptors := base.replicatedDescriptors()
@@ -390,11 +390,11 @@ func (authority *ReplicatedCatalogAuthority) PrepareSchemaRollout(
 	if err != nil {
 		return ReplicatedOperationRecord{}, err
 	}
-	targetRaw, err := schemaRolloutCatalogDocument(target)
+	targetRaw, err := target.schemaRolloutCatalogDocument()
 	if err != nil {
 		return ReplicatedOperationRecord{}, errors.Join(err, ErrSchemaRollout)
 	}
-	changes, err := schemaRolloutChanges(cut.snapshot, target)
+	changes, err := cut.snapshot.schemaRolloutChanges(target)
 	if err != nil {
 		return ReplicatedOperationRecord{}, err
 	}
@@ -426,7 +426,7 @@ func validateSchemaRolloutTarget(
 	if base == nil {
 		return nil
 	}
-	changes, err := schemaRolloutChanges(base, target)
+	changes, err := base.schemaRolloutChanges(target)
 	if err != nil || uint64(len(changes)) != intent.PreparedGroupCount {
 		return errors.Join(err, ErrSchemaRolloutConflict)
 	}
@@ -456,7 +456,7 @@ func (authority *ReplicatedCatalogAuthority) AuthorizeSchemaRollout(
 	if record.State == ReplicatedOperationCancelled {
 		return ReplicatedOperationRecord{}, ErrSchemaRolloutConflict
 	}
-	targetRaw, err := schemaRolloutCatalogDocument(target)
+	targetRaw, err := target.schemaRolloutCatalogDocument()
 	if err != nil {
 		return ReplicatedOperationRecord{}, errors.Join(err, ErrSchemaRollout)
 	}
@@ -522,7 +522,7 @@ func (authority *ReplicatedCatalogAuthority) CommitSchemaRollout(
 	if record.State == ReplicatedOperationCancelled || record.State == ReplicatedOperationPlanned {
 		return ReplicatedOperationRecord{}, ErrSchemaRolloutConflict
 	}
-	targetRaw, err := schemaRolloutCatalogDocument(target)
+	targetRaw, err := target.schemaRolloutCatalogDocument()
 	if err != nil {
 		return ReplicatedOperationRecord{}, errors.Join(err, ErrSchemaRollout)
 	}

@@ -166,7 +166,7 @@ func (s *ReplicatedShardParticipantStore) ValidateReadSpans(
 	}
 	reads := g.cloneTxnReadsLocked(txnID)
 	g.mu.Unlock()
-	defer releaseTxnReadLog(reads)
+	defer reads.release()
 
 	authCtx, err := s.withAuthority(ctx)
 	if err != nil {

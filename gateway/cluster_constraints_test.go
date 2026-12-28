@@ -168,7 +168,7 @@ func TestAlterTableNamedCheckAndInlineFKDropConstraintPlan(t *testing.T) {
 	}, true)
 
 	// 1. ALTER TABLE ADD CONSTRAINT chk_pos CHECK (amount > 0) preserves constraint name.
-	decls, noOp, err := schemaDDLPlanDeclarations(snap, "orders", `ALTER TABLE orders ADD CONSTRAINT chk_pos CHECK (amount > 0)`)
+	decls, noOp, err := snap.schemaDDLPlanDeclarations("orders", `ALTER TABLE orders ADD CONSTRAINT chk_pos CHECK (amount > 0)`)
 	if err != nil || noOp {
 		t.Fatalf("ADD CONSTRAINT chk_pos err=%v noOp=%v", err, noOp)
 	}
@@ -197,7 +197,7 @@ func TestAlterTableNamedCheckAndInlineFKDropConstraintPlan(t *testing.T) {
 	}
 
 	// 2. ALTER TABLE DROP CONSTRAINT chk_pos drops the named CHECK!
-	declsAfterCheckDrop, noOp, err := schemaDDLPlanDeclarations(snap2, "orders", `ALTER TABLE orders DROP CONSTRAINT chk_pos`)
+	declsAfterCheckDrop, noOp, err := snap2.schemaDDLPlanDeclarations("orders", `ALTER TABLE orders DROP CONSTRAINT chk_pos`)
 	if err != nil || noOp {
 		t.Fatalf("DROP CONSTRAINT chk_pos err=%v noOp=%v", err, noOp)
 	}
@@ -208,7 +208,7 @@ func TestAlterTableNamedCheckAndInlineFKDropConstraintPlan(t *testing.T) {
 	}
 
 	// 3. ALTER TABLE DROP CONSTRAINT orders_user_id_fkey drops the inline REFERENCES FK!
-	declsAfterFKDrop, noOp, err := schemaDDLPlanDeclarations(snap2, "orders", `ALTER TABLE orders DROP CONSTRAINT orders_user_id_fkey`)
+	declsAfterFKDrop, noOp, err := snap2.schemaDDLPlanDeclarations("orders", `ALTER TABLE orders DROP CONSTRAINT orders_user_id_fkey`)
 	if err != nil || noOp {
 		t.Fatalf("DROP CONSTRAINT orders_user_id_fkey err=%v noOp=%v", err, noOp)
 	}

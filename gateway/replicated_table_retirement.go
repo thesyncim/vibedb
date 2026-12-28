@@ -59,7 +59,7 @@ type persistedReplicatedTableRetirement struct {
 	Distribution     string `json:"distribution"`
 }
 
-func persistedReplicatedTableRetirementFromSnapshot(s *Snapshot) *persistedReplicatedTableRetirement {
+func (s *Snapshot) persistedTableRetirement() *persistedReplicatedTableRetirement {
 	if s == nil || s.tableRetirement == nil {
 		return nil
 	}
@@ -192,8 +192,8 @@ func buildReplicatedTableRetirementTarget(current *Snapshot, retirement replicat
 // highest ones (a dropped index or a truncated shard leaves its high water
 // above every live descriptor). The proposer and the certifier both build it
 // here, so the two byte images cannot diverge.
-func certifiedTableRetirementTarget(current *Snapshot, retirement replicatedTableRetirement) (*Snapshot, error) {
-	state, err := initialCatalogState(current)
+func (current *Snapshot) certifiedTableRetirementTarget(retirement replicatedTableRetirement) (*Snapshot, error) {
+	state, err := current.initialCatalogState()
 	if err != nil {
 		return nil, err
 	}
@@ -201,22 +201,18 @@ func certifiedTableRetirementTarget(current *Snapshot, retirement replicatedTabl
 	if err != nil {
 		return nil, err
 	}
-	indexHighWater, err := advanceIndexIDHighWater(state, expected)
+	expected, err = state.advanceCatalogLineage(expected)
 	if err != nil {
 		return nil, err
 	}
-	shardHighWaters, err := advanceShardGenerationHighWaters(state, expected)
-	if err != nil {
-		return nil, err
-	}
-	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(expected, indexHighWater, shardHighWaters)), nil
+	return current.inheritCatalogDocuments(expected), nil
 }
 
-func advanceCatalogStateTableRetirement(current, next *Snapshot) (*Snapshot, error) {
+func (current *Snapshot) advanceCatalogStateTableRetirement(next *Snapshot) (*Snapshot, error) {
 	if current == nil || next == nil || next.tableRetirement == nil {
 		return nil, ErrInvalidCatalog
 	}
-	expected, err := certifiedTableRetirementTarget(current, *next.tableRetirement)
+	expected, err := current.certifiedTableRetirementTarget(*next.tableRetirement)
 	if err != nil {
 		return nil, err
 	}
@@ -243,10 +239,10 @@ func buildReplicatedTableRetirementCleanupTarget(current *Snapshot) (*Snapshot, 
 	if err != nil {
 		return nil, err
 	}
-	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(target, current.indexIDHighWater, current.shardGenerationHighWaters)), nil
+	return current.inheritCatalogDocuments(target.withCatalogLineage(current.indexIDHighWater, current.shardGenerationHighWaters)), nil
 }
 
-func advanceCatalogStateTableRetirementCleanup(current, next *Snapshot) (*Snapshot, error) {
+func (current *Snapshot) advanceCatalogStateTableRetirementCleanup(next *Snapshot) (*Snapshot, error) {
 	expected, err := buildReplicatedTableRetirementCleanupTarget(current)
 	if err != nil {
 		return nil, err
@@ -282,7 +278,7 @@ func (authority *ReplicatedCatalogAuthority) RetireProvisionedTable(
 	}
 	// The publish below is conditional on this generation, so no foreign key
 	// to the table can appear after the check.
-	if err := checkReferencedTable(current, table, true); err != nil {
+	if err := current.checkReferencedTable(table, true); err != nil {
 		return err
 	}
 	type observation struct {
@@ -344,7 +340,7 @@ func (authority *ReplicatedCatalogAuthority) RetireProvisionedTable(
 	retirement := replicatedTableRetirement{Operation: operation, SourceGeneration: current.Generation(),
 		Table: table, Distribution: placement.Distribution}
 	h.Sum(retirement.Proof[:0])
-	next, err := certifiedTableRetirementTarget(current, retirement)
+	next, err := current.certifiedTableRetirementTarget(retirement)
 	if err != nil {
 		return err
 	}

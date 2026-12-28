@@ -40,25 +40,19 @@ func (s *postgresSession) execTransactionalDDL(
 		return driver.Result{}, err
 	}
 
-	// Clone or lazily initialize shadow state on a candidate copy so ANY
-	// validation failure leaves s.txDDL 100% unmodified!
-	var work *sessionDDLState
-	if s.txDDL == nil {
-		work = s.ensureTxDDLState().clone()
-		// ensureTxDDLState attached an empty snapshot; reset s.txDDL if validation fails.
-		s.txDDL = nil
-	} else {
-		work = s.txDDL.clone()
-	}
-
-	if len(work.ops) >= maxClusterTxDDLStatements {
+	if st := s.txDDL; st != nil && len(st.catalogOps)+int(st.otherOps) >= maxClusterTxDDLStatements {
 		s.MarkFailed()
 		return driver.Result{}, fmt.Errorf("%w: transaction exceeds %d staged DDL statements", driver.ErrTransactionTooLarge, maxClusterTxDDLStatements)
 	}
 
-	res, err := s.applyStagedDDLToWork(ctx, work, p.text, &parsed)
+	work := s.txDDL.clone()
+	if work == nil {
+		work = s.newTxDDLState()
+	}
+	ddl := s.ddl(work)
+	res, err := ddl.stage(ctx, p.text, &parsed)
 	if err == nil {
-		err = s.followTableDDL(ctx, work, &parsed)
+		err = ddl.followTableDDL(ctx, &parsed)
 	}
 	if err != nil {
 		s.MarkFailed()
@@ -69,46 +63,45 @@ func (s *postgresSession) execTransactionalDDL(
 	return res, nil
 }
 
-func (s *postgresSession) applyStagedDDLToWork(
+func (d sessionDDL) stage(
 	ctx context.Context,
-	work *sessionDDLState,
 	text string,
 	parsed *sqlast.Statement,
 ) (driver.Result, error) {
+	work := d.state
 	switch parsed.Kind {
 	case sqlast.KindCreateTable:
-		return s.stageClusterCreateTable(ctx, work, text, parsed.CreateTable)
+		return d.stageCreateTable(text, parsed.CreateTable)
 	case sqlast.KindDropTable:
-		return s.stageClusterDropTable(work, text, parsed.DropTable)
+		return work.stageDropTable(text, parsed.DropTable)
 	case sqlast.KindAlterTable:
-		return s.stageClusterAlterTable(work, text, parsed.AlterTable)
+		return d.stageAlterTable(text, parsed.AlterTable)
 	case sqlast.KindCreateIndex:
-		return s.stageClusterCreateIndex(work, text, parsed.CreateIndex)
+		return work.stageCreateIndex(text, parsed.CreateIndex)
 	case sqlast.KindDropIndex:
-		return s.stageClusterDropIndex(work, text, parsed.DropIndex)
+		return work.stageDropIndex(text, parsed.DropIndex)
 	case sqlast.KindTruncate:
-		return s.stageClusterTruncate(work, text, parsed.Truncate)
+		return work.stageTruncate(text, parsed.Truncate)
 	case sqlast.KindCreateView:
-		return s.stageClusterCreateView(work, text, parsed.CreateView)
+		return work.stageCreateView(text, parsed.CreateView)
 	case sqlast.KindDropView:
-		return s.stageClusterDropView(work, parsed.DropView)
+		return work.stageDropView(parsed.DropView)
 	case sqlast.KindCreateSequence, sqlast.KindAlterSequence, sqlast.KindDropSequence:
-		if err := s.executeSequenceDDL(ctx, work, parsed); err != nil {
+		if err := d.executeSequenceDDL(ctx, parsed); err != nil {
 			return driver.Result{}, err
 		}
-		work.ops = append(work.ops, stagedClusterDDL{kind: parsed.Kind, sql: strings.Clone(text)})
+		work.otherOps++
 		return driver.Result{}, nil
 	default:
 		return driver.Result{}, sqlast.NewFeatureNotSupportedError(text, 0, "statement is not supported inside a cluster DDL transaction")
 	}
 }
 
-func (s *postgresSession) stageClusterCreateTable(
-	ctx context.Context,
-	work *sessionDDLState,
+func (d sessionDDL) stageCreateTable(
 	text string,
 	ct *sqlast.CreateTableStmt,
 ) (driver.Result, error) {
+	work := d.state
 	if ct == nil {
 		return driver.Result{}, ErrMalformedRequest
 	}
@@ -119,43 +112,27 @@ func (s *postgresSession) stageClusterCreateTable(
 	if err := driver.ValidateReplicatedUserTableName(name); err != nil {
 		return driver.Result{}, err
 	}
-	if _, exists := work.shadowTable(name); exists {
-		if ct.IfNotExists {
-			return driver.Result{}, nil
-		}
-		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, name)
-	}
-	if _, exists := work.shadowView(name); exists {
-		if ct.IfNotExists {
-			return driver.Result{}, nil
-		}
-		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, name)
-	}
-	if s.sequenceExists(work, name) {
+	if work.hasRelation(name) || d.sequenceExists(name) {
 		if ct.IfNotExists {
 			return driver.Result{}, nil
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, name)
 	}
 	// Validate FKs against the shadow catalog (including tables created earlier in this tx).
-	if err := validateShadowCreateTableForeignKeys(work, ct); err != nil {
+	if err := work.validateCreateTableForeignKeys(ct); err != nil {
 		return driver.Result{}, err
 	}
 	e := work.ensureTableEntry(name)
-	if e.flags&ddlTblBaseRecorded == 0 {
-		e.flags |= ddlTblBaseRecorded
-	}
 	canonicalCT := *ct
 	canonicalCT.IfNotExists = false
-	info, constraints, uniqueConstraints, err := buildShadowTableInfoAndConstraints(text, &canonicalCT)
+	canonicalSQL := renderReplicatedCreateTable(&canonicalCT)
+	info, constraints, uniqueConstraints, err := buildShadowTableInfoAndConstraints(canonicalSQL, &canonicalCT)
 	if err != nil {
 		return driver.Result{}, err
 	}
-	canonicalSQL := renderReplicatedCreateTable(&canonicalCT)
 	e.shadowInfo = info
 	e.shadowDecl = canonicalSQL
 	e.constraints = constraints
-	e.indexes = nil
 	e.flags &^= ddlTblDropped
 	e.flags |= ddlTblShadow | ddlTblCreated
 	e.newTable = &ephemeralClusterTable{
@@ -166,12 +143,7 @@ func (s *postgresSession) stageClusterCreateTable(
 		constraints:       constraints,
 		uniqueConstraints: uniqueConstraints,
 	}
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:         sqlast.KindCreateTable,
-		sql:          strings.Clone(text),
-		table:        name,
-		isCatalogDDL: true,
-	})
+	work.stageCatalogDDL(name, text)
 	return driver.Result{}, nil
 }
 
@@ -185,7 +157,7 @@ func tableInfoPrimaryKeys(info driver.TableInfo) []string {
 	return nil
 }
 
-func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.CreateTableStmt) error {
+func (work *sessionDDLState) validateCreateTableForeignKeys(create *sqlast.CreateTableStmt) error {
 	if create == nil {
 		return nil
 	}
@@ -214,7 +186,7 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 		if len(parentPKs) > 0 && matchPointerSets(parentPKs, targetPtrs) {
 			return nil
 		}
-		for _, idx := range parentEntry.indexes {
+		for _, idx := range parentEntry.shadowInfo.Indexes {
 			if idx.Unique && matchPointerSets(idx.Paths, targetPtrs) {
 				return nil
 			}
@@ -248,7 +220,7 @@ func validateShadowCreateTableForeignKeys(work *sessionDDLState, create *sqlast.
 	return nil
 }
 
-// checkReferencedTable is checkReferencedTable over the transaction's tables.
+// checkReferencedTable checks foreign keys in the transaction's shadow catalog.
 func (work *sessionDDLState) checkReferencedTable(table string, drop bool) error {
 	for i := range work.tableEntries {
 		e := &work.tableEntries[i]
@@ -264,8 +236,7 @@ func (work *sessionDDLState) checkReferencedTable(table string, drop bool) error
 	return nil
 }
 
-func (s *postgresSession) stageClusterDropTable(
-	work *sessionDDLState,
+func (work *sessionDDLState) stageDropTable(
 	text string,
 	drop *sqlast.DropTableStmt,
 ) (driver.Result, error) {
@@ -315,23 +286,17 @@ func (s *postgresSession) stageClusterDropTable(
 	tblEntry.shadowInfo = driver.TableInfo{}
 	tblEntry.shadowDecl = ""
 	tblEntry.constraints = nil
-	tblEntry.indexes = nil
 	tblEntry.newTable = nil
 	tblEntry.alteredOverlay = nil
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:         sqlast.KindDropTable,
-		sql:          strings.Clone(text),
-		table:        name,
-		isCatalogDDL: true,
-	})
+	work.stageCatalogDDL(name, text)
 	return driver.Result{}, nil
 }
 
-func (s *postgresSession) stageClusterAlterTable(
-	work *sessionDDLState,
+func (d sessionDDL) stageAlterTable(
 	text string,
 	alt *sqlast.AlterTableStmt,
 ) (driver.Result, error) {
+	work := d.state
 	if alt == nil {
 		return driver.Result{}, ErrMalformedRequest
 	}
@@ -407,7 +372,7 @@ func (s *postgresSession) stageClusterAlterTable(
 			}
 			return driver.Result{}, fmt.Errorf("%w: %q", query.ErrUndefinedColumn, ptr)
 		}
-		for _, index := range tblEntry.indexes {
+		for _, index := range tblEntry.shadowInfo.Indexes {
 			if slices.Contains(index.Paths, ptr) {
 				return driver.Result{}, fmt.Errorf("%w: cannot drop indexed column %q of table %q", driver.ErrDependentObjects, colName, table)
 			}
@@ -578,7 +543,7 @@ func (s *postgresSession) stageClusterAlterTable(
 		if findCol(newPtr) >= 0 {
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrColumnExists, newPtr)
 		}
-		for _, index := range tblEntry.indexes {
+		for _, index := range tblEntry.shadowInfo.Indexes {
 			if slices.Contains(index.Paths, oldPtr) {
 				return driver.Result{}, fmt.Errorf("%w: cannot rename indexed column %q of table %q", driver.ErrDependentObjects, oldCol, table)
 			}
@@ -590,39 +555,35 @@ func (s *postgresSession) stageClusterAlterTable(
 		if err := driver.ValidateReplicatedUserTableName(newName); err != nil {
 			return driver.Result{}, err
 		}
-		if newName == table || work.hasRelation(newName) {
-			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, newName)
-		}
-		if s.sequenceExists(work, newName) {
+		if newName == table || work.hasRelation(newName) || d.sequenceExists(newName) {
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableExists, newName)
 		}
 		ct.Table = newName
-		info, constraints, uqs, err := buildShadowTableInfoAndConstraints(text, ct)
+		canonicalSQL := renderReplicatedCreateTable(ct)
+		info, constraints, uqs, err := buildShadowTableInfoAndConstraints(canonicalSQL, ct)
 		if err != nil {
 			return driver.Result{}, err
 		}
 		oldEntry := work.ensureTableEntry(table)
-		oldIdx := oldEntry.indexes
+		oldIdx := oldEntry.shadowInfo.Indexes
 		oldFlags := oldEntry.flags
 		oldRenamed := oldEntry.renamedFrom
 		oldNT := oldEntry.newTable
 		oldOV := oldEntry.alteredOverlay
-		info.Indexes = slices.Clone(oldIdx)
+		info.Indexes = oldIdx
 		oldEntry.flags &^= ddlTblShadow | ddlTblCreated | ddlTblAltered | ddlTblTruncated
 		oldEntry.flags |= ddlTblDropped
 		oldEntry.shadowInfo = driver.TableInfo{}
 		oldEntry.shadowDecl = ""
 		oldEntry.constraints = nil
-		oldEntry.indexes = nil
 		oldEntry.renamedFrom = ""
 		oldEntry.newTable = nil
 		oldEntry.alteredOverlay = nil
 
 		newEntry := work.ensureTableEntry(newName)
 		newEntry.shadowInfo = info
-		newEntry.shadowDecl = renderReplicatedCreateTable(ct)
+		newEntry.shadowDecl = canonicalSQL
 		newEntry.constraints = constraints
-		newEntry.indexes = oldIdx
 		newEntry.flags &^= ddlTblDropped
 		newEntry.flags |= ddlTblShadow
 		if oldFlags&ddlTblCreated != 0 {
@@ -646,23 +607,19 @@ func (s *postgresSession) stageClusterAlterTable(
 				newEntry.alteredOverlay = oldOV
 			}
 		}
-		work.ops = append(work.ops, stagedClusterDDL{
-			kind:         sqlast.KindAlterTable,
-			sql:          strings.Clone(text),
-			table:        newName,
-			isCatalogDDL: true,
-		})
+		work.stageCatalogDDL(newName, text)
 		return driver.Result{}, nil
 
 	default:
 		return driver.Result{}, sqlast.NewFeatureNotSupportedError(text, 0, "unsupported ALTER TABLE action in transaction")
 	}
 
-	info, constraints, uqs, err := buildShadowTableInfoAndConstraints(text, ct)
+	canonicalSQL := renderReplicatedCreateTable(ct)
+	info, constraints, uqs, err := buildShadowTableInfoAndConstraints(canonicalSQL, ct)
 	if err != nil {
 		return driver.Result{}, err
 	}
-	info.Indexes = slices.Clone(tblEntry.indexes)
+	info.Indexes = tblEntry.shadowInfo.Indexes
 
 	// If table was created inside this tx, validate existing ephemeral rows against new constraints.
 	if nt := tblEntry.newTable; nt != nil {
@@ -670,7 +627,7 @@ func (s *postgresSession) stageClusterAlterTable(
 		for _, idx := range nt.order {
 			doc := nt.docAtEntry(idx)
 			if backfillDefault {
-				updated, err := constraints.ApplyDefaultsWithIdentity(doc, defaultClusterEphemeralDocBytes, sqlast.InsertOverridingNone, driver.ExprEnv{Clock: s.clock.current})
+				updated, err := constraints.ApplyDefaultsWithIdentity(doc, defaultClusterEphemeralDocBytes, sqlast.InsertOverridingNone, driver.ExprEnv{Clock: d.session.clock.current})
 				if err != nil {
 					return driver.Result{}, err
 				}
@@ -683,12 +640,12 @@ func (s *postgresSession) stageClusterAlterTable(
 				}
 			}
 			if constraints.HasChecks() {
-				if err := constraints.ValidateCheck(doc, s.clock.current); err != nil {
+				if err := constraints.ValidateCheck(doc, d.session.clock.current); err != nil {
 					return driver.Result{}, err
 				}
 			}
 		}
-		nt.createSQL = renderReplicatedCreateTable(ct)
+		nt.createSQL = canonicalSQL
 		nt.info = cloneTableInfo(info)
 		nt.constraints = constraints
 		nt.uniqueConstraints = uqs
@@ -697,14 +654,9 @@ func (s *postgresSession) stageClusterAlterTable(
 	}
 
 	tblEntry.shadowInfo = info
-	tblEntry.shadowDecl = renderReplicatedCreateTable(ct)
+	tblEntry.shadowDecl = canonicalSQL
 	tblEntry.constraints = constraints
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:         sqlast.KindAlterTable,
-		sql:          strings.Clone(text),
-		table:        table,
-		isCatalogDDL: true,
-	})
+	work.stageCatalogDDL(table, text)
 	return driver.Result{}, nil
 }
 
@@ -789,8 +741,7 @@ func columnSQLTypeFromInfo(col driver.ColumnInfo) string {
 	}
 }
 
-func (s *postgresSession) stageClusterCreateIndex(
-	work *sessionDDLState,
+func (work *sessionDDLState) stageCreateIndex(
 	text string,
 	ci *sqlast.CreateIndexStmt,
 ) (driver.Result, error) {
@@ -805,7 +756,7 @@ func (s *postgresSession) stageClusterCreateIndex(
 	if !exists || tblEntry.flags&ddlTblShadow == 0 {
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableNotFound, table)
 	}
-	for _, existing := range tblEntry.indexes {
+	for _, existing := range tblEntry.shadowInfo.Indexes {
 		if existing.Name == ci.Name {
 			if ci.IfNotExists {
 				return driver.Result{}, nil
@@ -833,22 +784,15 @@ func (s *postgresSession) stageClusterCreateIndex(
 		Unique: ci.Unique,
 		Paths:  paths,
 	}
-	tblEntry.indexes = append(tblEntry.indexes, idxInfo)
-	tblEntry.shadowInfo.Indexes = slices.Clone(tblEntry.indexes)
+	tblEntry.shadowInfo.Indexes = append(tblEntry.shadowInfo.Indexes, idxInfo)
 	if tblEntry.flags&ddlTblCreated == 0 {
 		tblEntry.flags |= ddlTblAltered
 	}
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:         sqlast.KindCreateIndex,
-		sql:          strings.Clone(text),
-		table:        table,
-		isCatalogDDL: true,
-	})
+	work.stageCatalogDDL(table, text)
 	return driver.Result{}, nil
 }
 
-func (s *postgresSession) stageClusterDropIndex(
-	work *sessionDDLState,
+func (work *sessionDDLState) stageDropIndex(
 	text string,
 	di *sqlast.DropIndexStmt,
 ) (driver.Result, error) {
@@ -869,7 +813,7 @@ func (s *postgresSession) stageClusterDropIndex(
 			return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrTableNotFound, di.Table)
 		}
 		targetEntry = e
-		for _, idx := range e.indexes {
+		for _, idx := range e.shadowInfo.Indexes {
 			if idx.Name == di.Name {
 				found = true
 				break
@@ -881,7 +825,7 @@ func (s *postgresSession) stageClusterDropIndex(
 			if e.flags&ddlTblShadow == 0 {
 				continue
 			}
-			for _, idx := range e.indexes {
+			for _, idx := range e.shadowInfo.Indexes {
 				if idx.Name == di.Name {
 					if found {
 						return driver.Result{}, fmt.Errorf("%w: %q exists on multiple tables; specify ON table", driver.ErrIndexAmbiguous, di.Name)
@@ -898,28 +842,21 @@ func (s *postgresSession) stageClusterDropIndex(
 		}
 		return driver.Result{}, fmt.Errorf("%w: %q", driver.ErrIndexNotFound, di.Name)
 	}
-	nextIdxs := make([]driver.IndexInfo, 0, len(targetEntry.indexes)-1)
-	for _, idx := range targetEntry.indexes {
+	nextIdxs := make([]driver.IndexInfo, 0, len(targetEntry.shadowInfo.Indexes)-1)
+	for _, idx := range targetEntry.shadowInfo.Indexes {
 		if idx.Name != di.Name {
 			nextIdxs = append(nextIdxs, idx)
 		}
 	}
-	targetEntry.indexes = nextIdxs
-	targetEntry.shadowInfo.Indexes = slices.Clone(nextIdxs)
+	targetEntry.shadowInfo.Indexes = nextIdxs
 	if targetEntry.flags&ddlTblCreated == 0 {
 		targetEntry.flags |= ddlTblAltered
 	}
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:         sqlast.KindDropIndex,
-		sql:          strings.Clone(text),
-		table:        targetEntry.name,
-		isCatalogDDL: true,
-	})
+	work.stageCatalogDDL(targetEntry.name, text)
 	return driver.Result{}, nil
 }
 
-func (s *postgresSession) stageClusterTruncate(
-	work *sessionDDLState,
+func (work *sessionDDLState) stageTruncate(
 	text string,
 	tr *sqlast.TruncateStmt,
 ) (driver.Result, error) {
@@ -966,17 +903,11 @@ func (s *postgresSession) stageClusterTruncate(
 	if len(tables) == 1 {
 		target = tables[0]
 	}
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:         sqlast.KindTruncate,
-		sql:          strings.Clone(text),
-		table:        target,
-		isCatalogDDL: true,
-	})
+	work.stageCatalogDDL(target, text)
 	return driver.Result{}, nil
 }
 
-func (s *postgresSession) stageClusterCreateView(
-	work *sessionDDLState,
+func (work *sessionDDLState) stageCreateView(
 	text string,
 	cv *sqlast.CreateViewStmt,
 ) (driver.Result, error) {
@@ -1032,17 +963,11 @@ func (s *postgresSession) stageClusterCreateView(
 	ve.flags &^= ddlViewDropped
 	ve.flags |= ddlViewShadow | ddlViewCreated
 	work.viewsTouched = true
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:      sqlast.KindCreateView,
-		sql:       strings.Clone(text),
-		table:     name,
-		isViewDDL: true,
-	})
+	work.otherOps++
 	return driver.Result{}, nil
 }
 
-func (s *postgresSession) stageClusterDropView(
-	work *sessionDDLState,
+func (work *sessionDDLState) stageDropView(
 	dv *sqlast.DropViewStmt,
 ) (driver.Result, error) {
 	if dv == nil {
@@ -1077,10 +1002,6 @@ func (s *postgresSession) stageClusterDropView(
 	ve.flags |= ddlViewDropped
 	ve.info = driver.ViewInfo{}
 	work.viewsTouched = true
-	work.ops = append(work.ops, stagedClusterDDL{
-		kind:      sqlast.KindDropView,
-		table:     name,
-		isViewDDL: true,
-	})
+	work.otherOps++
 	return driver.Result{}, nil
 }

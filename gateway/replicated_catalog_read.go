@@ -22,7 +22,7 @@ func (authority *ReplicatedCatalogAuthority) prepareReadCatalogCut(
 	if err := context.Cause(ctx); err != nil {
 		return nil, nil, err
 	}
-	certified, err := initialCatalogState(snapshot)
+	certified, err := snapshot.initialCatalogState()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -42,7 +42,7 @@ func (authority *ReplicatedCatalogAuthority) prepareReadCatalogCut(
 			}
 			return current, func() error { return nil }, nil
 		}
-		if err := validateCommittedCatalogAdvance(current, certified); err != nil {
+		if err := current.validateCommittedCatalogAdvance(certified); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -63,7 +63,7 @@ func (authority *ReplicatedCatalogAuthority) prepareReadCatalogCut(
 				}
 				return nil
 			}
-			if err := validateCommittedCatalogAdvance(installed, certified); err != nil {
+			if err := installed.validateCommittedCatalogAdvance(certified); err != nil {
 				return err
 			}
 		}
@@ -77,12 +77,12 @@ func (authority *ReplicatedCatalogAuthority) prepareReadCatalogCut(
 // miss whole table lifecycles or several membership transitions. The current
 // persisted lineage and complete snapshot remain authoritative, while known
 // surviving identities must never regress or fork at an unchanged fence.
-func validateCommittedCatalogAdvance(current, next *Snapshot) error {
-	current, err := initialCatalogState(current)
+func (current *Snapshot) validateCommittedCatalogAdvance(next *Snapshot) error {
+	current, err := current.initialCatalogState()
 	if err != nil {
 		return err
 	}
-	if _, err = advanceIndexIDHighWater(current, next); err != nil {
+	if _, err = current.advanceIndexIDHighWater(next); err != nil {
 		return err
 	}
 	for i, old := range current.config.Distributions {

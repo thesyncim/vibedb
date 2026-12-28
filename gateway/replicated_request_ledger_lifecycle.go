@@ -433,7 +433,7 @@ func (ledger *DurableRequestLedgerRF3) ReadRow(
 	// plan page here otherwise adds a full page allocation and memory copy to
 	// every recovery read.
 	row.Raw = result.Value
-	if err := openDurableRequestLifecycleRow(&row, read.PendingSteps); err != nil {
+	if err := row.decode(read.PendingSteps); err != nil {
 		observation.Failed = true
 		if ledger.readCollector != nil {
 			ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
@@ -653,8 +653,7 @@ func (ledger *DurableRequestLedgerRF3) observeRequestLedgerRead(
 	ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
 }
 
-func openDurableRequestLifecycleRow(
-	row *DurableRequestLifecycleRow,
+func (row *DurableRequestLifecycleRow) decode(
 	pendingSteps []requestledger.StepRef,
 ) (err error) {
 	if row == nil || !row.Found || len(row.Raw) == 0 {

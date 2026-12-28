@@ -52,7 +52,7 @@ func NewSchemaRolloutReplicaPlan(
 		len(bundle) > schemainstall.AbsoluteMaxBundleBytes {
 		return SchemaRolloutReplicaPlan{}, ErrSchemaRollout
 	}
-	changes, err := schemaRolloutChanges(base, target)
+	changes, err := base.schemaRolloutChanges(target)
 	if err != nil {
 		return SchemaRolloutReplicaPlan{}, err
 	}
@@ -352,12 +352,12 @@ func (controller *SchemaRolloutController) Execute(
 		if readErr != nil {
 			return SchemaRolloutResult{}, readErr
 		}
-		changes, err = schemaRolloutChanges(current, target)
+		changes, err = current.schemaRolloutChanges(target)
 	} else if operationErr != nil {
 		return SchemaRolloutResult{}, operationErr
 	} else {
 		intent, openErr := openSchemaRolloutOperation(existing)
-		targetRaw, targetErr := schemaRolloutCatalogDocument(target)
+		targetRaw, targetErr := target.schemaRolloutCatalogDocument()
 		if openErr != nil || targetErr != nil || !schemaRolloutHeadMatches(
 			intent.TargetCatalogGeneration, intent.TargetHeadBytes,
 			intent.TargetHeadDigest, target, targetRaw,

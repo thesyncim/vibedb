@@ -41,7 +41,7 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 					return err
 				}},
 				{"index plan", func() error {
-					_, _, err := schemaDDLPlanIndexes(snapshot, "messages", tc.sql)
+					_, _, err := snapshot.schemaDDLPlanIndexes("messages", tc.sql)
 					return err
 				}},
 			}
@@ -78,7 +78,7 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 	if err != nil {
 		t.Fatal(err)
 	}
-	planned, noOp, err := schemaDDLPlanIndexes(rf3Snap, "messages", singleCol)
+	planned, noOp, err := rf3Snap.schemaDDLPlanIndexes("messages", singleCol)
 	if err != nil || noOp || len(planned) != 1 {
 		t.Fatalf("schemaDDLPlanIndexes(single-column unique) = %+v noOp=%t err=%v", planned, noOp, err)
 	}
@@ -87,7 +87,7 @@ func TestDistributedSchemaDDLRejectsUnsupportedUniqueIndexAtEveryAdmissionBounda
 		idx.Flags != (IndexGlobal|IndexUnique|IndexOrdered) || idx.Lifecycle != IndexBuilding {
 		t.Fatalf("planned unique index = %+v, want global unique ordered IndexBuilding", idx)
 	}
-	plannedMulti, noOp, err := schemaDDLPlanIndexes(rf3Snap, "messages", multiCol)
+	plannedMulti, noOp, err := rf3Snap.schemaDDLPlanIndexes("messages", multiCol)
 	if err != nil || noOp || len(plannedMulti) != 1 {
 		t.Fatalf("schemaDDLPlanIndexes(multi-column unique) = %+v noOp=%t err=%v", plannedMulti, noOp, err)
 	}
@@ -121,7 +121,7 @@ func TestReplicatedChildSchemaRejectsLocalUniqueIndexButKeepsGlobalUniqueDescrip
 	if err != nil {
 		t.Fatal(err)
 	}
-	tables := replicatedTableInfos(snapshot, []ReplicatedTableProfile{{
+	tables := snapshot.replicatedTableInfos([]ReplicatedTableProfile{{
 		Table: "messages", PrimaryKeys: []string{"/tenant_id"},
 	}})
 	if len(tables) != 1 || len(tables[0].Indexes) != 1 ||
@@ -178,7 +178,7 @@ func TestCoveringIndexDDLPlanAndDrop(t *testing.T) {
 	if err != nil || name != "" || !strings.Contains(drop, "relation=messages__by_sender") {
 		t.Fatalf("format drop = %q %q err=%v", drop, name, err)
 	}
-	indexes, noOp, err := schemaDDLPlanIndexes(ready, "messages", drop)
+	indexes, noOp, err := ready.schemaDDLPlanIndexes("messages", drop)
 	if err != nil || noOp || len(indexes) != 0 {
 		t.Fatalf("plan drop = %+v noOp=%t err=%v", indexes, noOp, err)
 	}

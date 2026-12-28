@@ -71,7 +71,7 @@ func TestDurableSQLMutationPressureCoversSingleBatchAndMultiTable(t *testing.T) 
 			}
 			for index := range targets {
 				observation := observer.observations[index]
-				wantSource := replicatedDataPressureSource(snapshot, targets[index].Route)
+				wantSource := snapshot.replicatedDataPressureSource(targets[index].Route)
 				if !observation.Write || observation.Source != wantSource ||
 					len(observation.AccessScopes) != len(targets[index].IntentScopes) {
 					t.Fatalf("observation[%d]=%+v participant=%+v", index, observation, targets[index])

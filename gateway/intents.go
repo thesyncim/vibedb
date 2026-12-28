@@ -7,8 +7,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 )
 
-func writeAccessScopes(
-	bound *BoundWritePlan,
+func (bound *BoundWritePlan) accessScopes(
 	target distribution.Target,
 ) (uint8, []distributedtxn.IntentScope) {
 	if bound == nil {
@@ -37,8 +36,7 @@ func writeAccessScopes(
 	return bits, scopes
 }
 
-func readAccessScopesInto(
-	bound *BoundPlan,
+func (bound *BoundPlan) accessScopesInto(
 	target distribution.Target,
 	dst []distributedtxn.IntentScope,
 ) (uint8, []distributedtxn.IntentScope) {

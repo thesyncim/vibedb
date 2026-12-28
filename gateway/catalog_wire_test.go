@@ -30,7 +30,7 @@ func TestCatalogWireCompatibility(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got, err := marshalBootstrapCatalog(&pc)
+		got, err := pc.marshalBootstrap()
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("catalog bytes changed (%v)\ngot %s\nwant %s", err, got, want)
 		}
@@ -45,7 +45,7 @@ func BenchmarkCatalogWire(b *testing.B) {
 	for _, tc := range []struct {
 		name   string
 		encode func(*persistedCatalog) ([]byte, error)
-	}{{"reflect", vibejson.Marshal[persistedCatalog]}, {"generated", marshalPersistedCatalog}} {
+	}{{"reflect", vibejson.Marshal[persistedCatalog]}, {"generated", (*persistedCatalog).marshal}} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {

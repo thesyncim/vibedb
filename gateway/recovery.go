@@ -67,7 +67,7 @@ func (e *Executor) findRecoveryCoordinator(
 	id distributedtxn.ID,
 	profile Profile,
 ) (recoveryCoordinator, error) {
-	calls, err := transactionCatalogCalls(snapshot, profile)
+	calls, err := snapshot.transactionCatalogCalls(profile)
 	if err != nil {
 		return recoveryCoordinator{}, err
 	}
@@ -123,7 +123,7 @@ func (e *Executor) findRecoveryCoordinator(
 	return coordinator, nil
 }
 
-func transactionCatalogCalls(snapshot *Snapshot, profile Profile) ([]shardCall, error) {
+func (snapshot *Snapshot) transactionCatalogCalls(profile Profile) ([]shardCall, error) {
 	if snapshot == nil {
 		return nil, ErrNoCatalog
 	}
@@ -191,7 +191,7 @@ func (e *Executor) recoverInlineCoordinator(
 	if err != nil || record.ID != reply.ID {
 		return RecoveryResult{}, errors.Join(ErrTransactionConflict, err)
 	}
-	targets, err := resolveRecoveryTargets(snapshot, record.Targets, profile)
+	targets, err := snapshot.resolveRecoveryTargets(record.Targets, profile)
 	if err != nil {
 		return RecoveryResult{}, err
 	}
@@ -894,8 +894,7 @@ func (e *Executor) abortRecoveryManifestTarget(
 	return err
 }
 
-func resolveRecoveryTargets(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) resolveRecoveryTargets(
 	refs []distributedtxn.TransactionTargetRef, profile Profile,
 ) ([]transactionTarget, error) {
 	targets := make([]transactionTarget, len(refs))
@@ -1012,7 +1011,7 @@ func (e *Executor) RecoverAll(ctx context.Context) ([]RecoveryResult, error) {
 		return nil, err
 	}
 	defer lease.release()
-	calls, err := transactionCatalogCalls(snapshot, profile)
+	calls, err := snapshot.transactionCatalogCalls(profile)
 	if err != nil {
 		return nil, err
 	}

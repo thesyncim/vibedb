@@ -182,7 +182,7 @@ func TestCatalogRequestLedgerTopologyAbsentFailsClosed(t *testing.T) {
 // topology-holder unit tests.
 func installCatalogRefreshTestSnapshot(t testing.TB, catalog *CatalogHolder, snapshot *Snapshot) {
 	t.Helper()
-	state, err := initialCatalogState(snapshot)
+	state, err := snapshot.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -399,7 +399,7 @@ func (e *Executor) queryWithProfileValidation(
 		return nil, err
 	}
 	if preparedParams >= 0 {
-		if err := validatePreparedQueryParameters(&q, preparedParams); err != nil {
+		if err := q.validatePreparedParameters(preparedParams); err != nil {
 			return nil, err
 		}
 	} else {
@@ -553,7 +553,7 @@ func (e *Executor) queryWithProfileValidation(
 				cache.planning = entry.planning
 			}
 		}
-		if useGlobalIndexRead(bound) {
+		if bound.useGlobalIndexRead() {
 			giBound := bound
 			if bound.requiresShardSQLRewrite() {
 				copyBound := *bound
@@ -678,10 +678,10 @@ func (e *Executor) queryWithProfileValidation(
 			res.ScatterReason = pl.scatter
 			res.PlanFingerprint = pl.physical.Fingerprint()
 			res.Planning = pl.planning
-			releasePlan(pl)
+			pl.release()
 			return res, nil
 		}
-		releasePlan(pl)
+		pl.release()
 		if (isStaleErr(err) || errors.Is(err, ErrStaleGeneration) || errors.Is(err, raftservice.ErrServingFence)) && attempt < e.maxRetry {
 			staleGen = snap.Generation()
 			if errors.Is(err, raftservice.ErrServingFence) {
@@ -813,7 +813,7 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := rejectReplicatedGlobalIndexSQLTargets(snap, bound); err != nil {
+		if err := snap.rejectReplicatedGlobalIndexSQLTargets(bound); err != nil {
 			return nil, err
 		}
 		if call != nil && len(prepared.writeGlobalIndexes) != 0 &&
@@ -828,7 +828,7 @@ func (e *Executor) Exec(ctx context.Context, q Query) (res *Result, err error) {
 				}
 				return nil, err
 			}
-			if err := rejectReplicatedGlobalIndexSQLTargets(snap, bound); err != nil {
+			if err := snap.rejectReplicatedGlobalIndexSQLTargets(bound); err != nil {
 				return nil, err
 			}
 		}
@@ -944,7 +944,7 @@ func (e *Executor) routeWrite(snap *Snapshot, q *Query, bound *BoundWritePlan, p
 	if err != nil {
 		return nil, kind, ScatterNone, err
 	}
-	bucketBits, accessScopes := writeAccessScopes(bound, targets[0])
+	bucketBits, accessScopes := bound.accessScopes(targets[0])
 	call := &shardCall{
 		target: targets[0], pressureSource: pressureSourceForTarget(
 			bound.manifest, bound.spec.EffectiveBucketBits(), targets[0],

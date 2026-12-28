@@ -144,7 +144,7 @@ func (client *catalogEndpointLeaderClient) probedMembers() []uint64 {
 func TestCatalogAuthorityStartupDiscoversAuthenticatedEnrolledTarget(t *testing.T) {
 	authority, client, _, current, descriptor := newRouteSeedCatalogAuthorityFixture(t)
 	targetDescriptor := descriptor
-	testReplicatedCatalogEnrollTarget(&targetDescriptor)
+	targetDescriptor.enrollTestTarget()
 	bootstrap, err := NewSnapshotWithReplicatedMetadata(
 		current.config, current.endpoints, current.Generation(), nil, nil,
 		[]ReplicatedShardDescriptor{targetDescriptor},
@@ -152,7 +152,7 @@ func TestCatalogAuthorityStartupDiscoversAuthenticatedEnrolledTarget(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	bootstrap, err = initialCatalogState(bootstrap)
+	bootstrap, err = bootstrap.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestCatalogOperationalRoutePromotesEnrolledLeaderWithoutDuplicateHint(t *te
 		t.Run(name, func(t *testing.T) {
 			authority, client, _, current, descriptor := newRouteSeedCatalogAuthorityFixture(t)
 			targetDescriptor := descriptor
-			testReplicatedCatalogEnrollTarget(&targetDescriptor)
+			targetDescriptor.enrollTestTarget()
 			bootstrap, err := NewSnapshotWithReplicatedMetadata(
 				current.config, current.endpoints, current.Generation(), nil, nil,
 				[]ReplicatedShardDescriptor{targetDescriptor},
@@ -205,7 +205,7 @@ func TestCatalogOperationalRoutePromotesEnrolledLeaderWithoutDuplicateHint(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
-			bootstrap, err = initialCatalogState(bootstrap)
+			bootstrap, err = bootstrap.initialCatalogState()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -271,7 +271,7 @@ func TestCatalogOperationalRouteClearsOlderHintAlreadyServingAfterNextMove(t *te
 
 			// The route seed retained T1 as the first move's discovery hint.
 			seedDescriptor := descriptor
-			testReplicatedCatalogEnrollTarget(&seedDescriptor)
+			seedDescriptor.enrollTestTarget()
 			bootstrap := testCatalogMembershipSnapshot(t, current, seedDescriptor)
 			var scratch [ServingReplicaCount]ReplicatedEndpoint
 			bootstrapRoute, ok := bootstrap.ResolveReplicatedRoute(
@@ -389,7 +389,7 @@ func TestClearPromotedCatalogDiscoveryHintUsesTheWholeEphemeralRoster(t *testing
 		candidate.discoveryReplica = route.Replicas[1]
 		candidate.discoveryReplica.NodeIncarnation++
 		candidate.hasDiscoveryReplica = true
-		if !clearPromotedCatalogDiscoveryHint(&candidate) || candidate.hasDiscoveryReplica ||
+		if !candidate.clearPromotedCatalogDiscoveryHint() || candidate.hasDiscoveryReplica ||
 			!validReplicatedRoute(candidate) {
 			t.Fatalf("exact served hint was not cleared: %+v", candidate)
 		}
@@ -403,7 +403,7 @@ func TestClearPromotedCatalogDiscoveryHintUsesTheWholeEphemeralRoster(t *testing
 			ControlEndpoint: "control-9", ControlAddress: "control-addr-9",
 		}
 		candidate.hasDiscoveryReplica = true
-		if !clearPromotedCatalogDiscoveryHint(&candidate) || !candidate.hasDiscoveryReplica ||
+		if !candidate.clearPromotedCatalogDiscoveryHint() || !candidate.hasDiscoveryReplica ||
 			!validReplicatedRoute(candidate) {
 			t.Fatalf("distinct control hint was discarded or invalid: %+v", candidate)
 		}
@@ -417,7 +417,7 @@ func TestClearPromotedCatalogDiscoveryHintUsesTheWholeEphemeralRoster(t *testing
 		candidate.discoveryReplica.Member = 77
 		candidate.discoveryReplica.NodeIncarnation++
 		candidate.hasDiscoveryReplica = true
-		if !clearPromotedCatalogDiscoveryHint(&candidate) || candidate.hasDiscoveryReplica ||
+		if !candidate.clearPromotedCatalogDiscoveryHint() || candidate.hasDiscoveryReplica ||
 			!validReplicatedRoute(candidate) {
 			t.Fatalf("retired hint on a reused node invalidated the route: %+v", candidate)
 		}
@@ -428,7 +428,7 @@ func TestClearPromotedCatalogDiscoveryHintUsesTheWholeEphemeralRoster(t *testing
 		candidate.discoveryReplica = route.Replicas[1]
 		candidate.discoveryReplica.Node = [16]byte{99}
 		candidate.hasDiscoveryReplica = true
-		if clearPromotedCatalogDiscoveryHint(&candidate) || !candidate.hasDiscoveryReplica {
+		if candidate.clearPromotedCatalogDiscoveryHint() || !candidate.hasDiscoveryReplica {
 			t.Fatalf("mismatched same-member hint was accepted: %+v", candidate)
 		}
 	})
@@ -472,7 +472,7 @@ func testCatalogMembershipSnapshot(
 	if err != nil {
 		t.Fatal(err)
 	}
-	snapshot, err = initialCatalogState(snapshot)
+	snapshot, err = snapshot.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}

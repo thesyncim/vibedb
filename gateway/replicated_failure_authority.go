@@ -206,7 +206,7 @@ func (authority *ReplicatedCatalogAuthority) PublishReplicaHealthRevision(
 		return ErrReplicatedFailureAuthority
 	}
 	catalog, err := authority.Read(ctx)
-	if err != nil || !validReplicaHealthRevision(catalog, revision) {
+	if err != nil || !catalog.validReplicaHealthRevision(revision) {
 		return errors.Join(err, ErrReplicatedFailureAuthority)
 	}
 	ctx, err = authority.authorizedContext(ctx)
@@ -334,7 +334,7 @@ func (authority *ReplicatedCatalogAuthority) VisitReplicaFailureCertificates(
 			if err != nil {
 				return err
 			}
-			certificate, ok := recordFailureCertificate(catalog, descriptor, suspect, record)
+			certificate, ok := catalog.recordFailureCertificate(descriptor, suspect, record)
 			if ok {
 				if err = visit(certificate); err != nil {
 					return err
@@ -415,7 +415,7 @@ func (authority *ReplicatedCatalogAuthority) DeleteReplicaHealthRecord(
 	return nil
 }
 
-func validReplicaHealthRevision(catalog *Snapshot, revision ReplicaHealthRevision) bool {
+func (catalog *Snapshot) validReplicaHealthRevision(revision ReplicaHealthRevision) bool {
 	if catalog == nil || revision.CatalogGeneration != catalog.Generation() || revision.Revision == 0 ||
 		revision.ReplicaSetVersion == 0 || revision.LeaderMember == 0 || revision.LeaderTerm == 0 ||
 		revision.CommitIndex == 0 || revision.SuspectMember == 0 || revision.SuspectIncarnation == 0 ||
@@ -496,7 +496,7 @@ func makeReplicatedFailureRecord(revision ReplicaHealthRevision, prior replicate
 	return record
 }
 
-func recordFailureCertificate(catalog *Snapshot, descriptor ReplicatedShardDescriptor, suspect ReplicatedReplicaDescriptor, record replicatedFailureRecord) (ReplicatedFailureCertificate, bool) {
+func (catalog *Snapshot) recordFailureCertificate(descriptor ReplicatedShardDescriptor, suspect ReplicatedReplicaDescriptor, record replicatedFailureRecord) (ReplicatedFailureCertificate, bool) {
 	if record.CatalogGeneration != catalog.Generation() || openPersistedMembershipGrantGroup(record.Group) != descriptor.Group ||
 		record.ReplicaSetVersion != descriptor.Command.ReplicaSetVersion || record.SuspectMember != suspect.Member ||
 		record.SuspectNode != suspect.Node || record.SuspectIncarnation != suspect.NodeIncarnation || record.FirstRevision == 0 ||

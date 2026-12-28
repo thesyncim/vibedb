@@ -189,6 +189,15 @@ func (snapshot *Snapshot) attachReplicatedTableProfiles(
 	return nil
 }
 
+// replicatedTableProfile borrows the primary key paths from the pinned snapshot.
+func (snapshot *Snapshot) replicatedTableProfile(table string) (ReplicatedTableProfile, bool) {
+	entry, ok := snapshot.replicatedTableAtBytes(byteview.Bytes(table))
+	if !ok {
+		return ReplicatedTableProfile{}, false
+	}
+	return snapshot.replicatedTableProfileAt(entry)
+}
+
 func (snapshot *Snapshot) replicatedTableProfileAt(
 	entry replicatedCatalogTable,
 ) (ReplicatedTableProfile, bool) {
@@ -471,11 +480,11 @@ func (snapshot *Snapshot) ReplicatedTableProfiles() []ReplicatedTableProfile {
 	return snapshot.replicatedTableProfiles()
 }
 
-func validateReplicatedTableTransition(current, next *Snapshot) error {
+func (current *Snapshot) validateReplicatedTableTransition(next *Snapshot) error {
 	if current == nil || len(current.replicatedTables) == 0 {
 		return nil
 	}
-	renameOld, renameNew, hasRename := detectReplicatedTableRename(current, next)
+	renameOld, renameNew, hasRename := current.detectReplicatedTableRename(next)
 	nextOrdinal := 0
 	for _, oldEntry := range current.replicatedTables {
 		old, ok := current.replicatedTableProfileAt(oldEntry)
@@ -493,7 +502,7 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 			nextOrdinal++
 		}
 		if nextOrdinal == len(next.replicatedTables) {
-			if (old.Relation > 1 && isDroppedGlobalIndexRelation(current, next, old.Table)) ||
+			if (old.Relation > 1 && current.isDroppedGlobalIndexRelation(next, old.Table)) ||
 				(hasRename && old.Table == renameOld) {
 				continue
 			}
@@ -503,7 +512,7 @@ func validateReplicatedTableTransition(current, next *Snapshot) error {
 		}
 		candidate, _ := next.replicatedTableProfileAt(next.replicatedTables[nextOrdinal])
 		if candidate.Table != old.Table {
-			if (old.Relation > 1 && isDroppedGlobalIndexRelation(current, next, old.Table)) ||
+			if (old.Relation > 1 && current.isDroppedGlobalIndexRelation(next, old.Table)) ||
 				(hasRename && old.Table == renameOld) {
 				continue
 			}

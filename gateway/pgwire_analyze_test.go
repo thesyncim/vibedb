@@ -695,13 +695,11 @@ func TestClusterAnalyzeUpdatesCoordinatorPlanAndExplain(t *testing.T) {
 	}
 
 	// Verify range filter uses ANALYZE histogram / min-max bounds in coordinator JoinPlan!
-	unfilteredJoinPlan, ok1 := optimizeCoordinatorJoinPlan(
-		c.holder.Current(),
+	unfilteredJoinPlan, ok1 := c.holder.Current().optimizeCoordinatorJoinPlan(
 		mustParseSelectForAnalyzeTest(t, `SELECT fact_orders.id FROM fact_orders JOIN dim_status ON fact_orders.dim_code = dim_status.code`),
 		c.executor.profileFor(ClassBatch),
 	)
-	filteredJoinPlan, ok2 := optimizeCoordinatorJoinPlan(
-		c.holder.Current(),
+	filteredJoinPlan, ok2 := c.holder.Current().optimizeCoordinatorJoinPlan(
 		mustParseSelectForAnalyzeTest(t, `SELECT fact_orders.id FROM fact_orders JOIN dim_status ON fact_orders.dim_code = dim_status.code WHERE fact_orders.amount < 100`),
 		c.executor.profileFor(ClassBatch),
 	)

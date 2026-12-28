@@ -90,7 +90,7 @@ func NewReplicatedRestoreCatalog(options ReplicatedRestoreCatalogOptions) (*Repl
 		session.distribution != string(ReplicatedCatalogDistribution) ||
 		session.shard != string(ReplicatedCatalogShard) ||
 		!sameReplicatedCatalogRoute(session.route, catalog.route) ||
-		nativeSessionBaseRelation(session) != catalog.relation ||
+		session.baseRelation() != catalog.relation ||
 		session.clientID == catalog.session.clientID {
 		return nil, ErrReplicatedRestoreCatalog
 	}

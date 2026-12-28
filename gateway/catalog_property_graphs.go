@@ -203,7 +203,7 @@ func (s *Snapshot) cachedLiveGraphPlan(name string, budget int64) (liveGraphPlan
 		return p, true, nil
 	}
 	def := s.propertyGraphs.defs[idx]
-	built, err := planLiveGraph(s, def, -1)
+	built, err := s.planLiveGraph(def, -1)
 	if err != nil {
 		return zero, true, err
 	}
@@ -274,14 +274,14 @@ func (s *Snapshot) withCatalogPropertyGraphs(set *catalogPropertyGraphs, generat
 		out.planCache.Store(s.planCache.Load())
 		out.graphPlans.Store(s.graphPlans.Load())
 	} else if s.durableRequestLedgerTopology != nil {
-		topology := cloneDurableRequestLedgerTopology(s.durableRequestLedgerTopology)
+		topology := s.durableRequestLedgerTopology.clone()
 		topology.Generation = generation
 		out.durableRequestLedgerTopology = topology
 	}
 	return out
 }
 
-func inheritCatalogPropertyGraphs(current, next *Snapshot) *Snapshot {
+func (current *Snapshot) inheritCatalogPropertyGraphs(next *Snapshot) *Snapshot {
 	if next == nil || next.propertyGraphs != nil || current == nil || current.propertyGraphs.empty() {
 		return next
 	}
@@ -320,7 +320,7 @@ func ApplyPropertyGraphDDL(ctx context.Context, authority *ReplicatedCatalogAuth
 			if err := driver.ValidatePropertyGraphPredicate(def.Predicate); err != nil {
 				return err
 			}
-			if _, err := planLiveGraph(current, def, -1); err != nil {
+			if _, err := current.planLiveGraph(def, -1); err != nil {
 				return err
 			}
 			rec := defToPersistedGraph(def)
@@ -402,8 +402,7 @@ func DropPropertyGraphsForTable(ctx context.Context, authority *ReplicatedCatalo
 	}
 }
 
-func checkClusterPropertyGraphsForAlter(
-	current *Snapshot,
+func (current *Snapshot) checkClusterPropertyGraphsForAlter(
 	table string,
 	alt *sqlast.AlterTableStmt,
 	ct *sqlast.CreateTableStmt,

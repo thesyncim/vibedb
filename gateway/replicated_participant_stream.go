@@ -345,8 +345,7 @@ func (r *refusalSample) add(w distributedtxn.WriteIntent) {
 // checkLocalWritesLocked is the lookup half of reserveLocalIntents: a
 // streamed target keeps no per-key local state, so it only checks the keys
 // this gateway already tracks and the group's commit floor.
-func checkLocalWritesLocked(
-	snap *Snapshot,
+func (snap *Snapshot) checkLocalWritesLocked(
 	g *replicatedParticipantGroup,
 	groupID, txnID uint64,
 	readTS hlc.Timestamp,
@@ -369,7 +368,7 @@ func checkLocalWritesLocked(
 			}
 		}
 		if !ks.latestCommitted.IsEmpty() && readTS.Less(ks.latestCommitted) {
-			if uqErr := checkLocalUniqueGlobalIndexConflict(snap, g, ks, txnID, intent); uqErr != nil {
+			if uqErr := snap.checkLocalUniqueGlobalIndexConflict(g, ks, txnID, intent); uqErr != nil {
 				return uqErr
 			}
 			return &distributedtxn.WriteConflictError{
@@ -457,7 +456,7 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 		// sent; renew the lease from it too.
 		s.RenewTxnRecordIfDue(ctx, id)
 		g.mu.Lock()
-		err := checkLocalWritesLocked(snap, g, groupID, txnID, readTS, intents)
+		err := snap.checkLocalWritesLocked(g, groupID, txnID, readTS, intents)
 		g.markTxnWritesLocked(txnID, intents)
 		if reads != nil {
 			// A long stage must not look idle to the stale-read sweeper.
@@ -476,7 +475,7 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 			}
 			if pre, hasPre := preImages.get(intent.Key); hasPre && !obs.matches(pre.found, pre.value) {
 				g.mu.RUnlock()
-				if uqErr := checkPreImageUniqueGlobalIndexConflict(snap, intent, obs, pre); uqErr != nil {
+				if uqErr := snap.checkPreImageUniqueGlobalIndexConflict(intent, obs, pre); uqErr != nil {
 					return uqErr
 				}
 				return &distributedtxn.WriteConflictError{

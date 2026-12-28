@@ -94,7 +94,7 @@ type persistedReplicatedSplitOrigin struct {
 	Receipts               []byte                           `json:"receipt_path,omitempty"`
 }
 
-func persistReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *persistedReplicatedSplitOrigin {
+func (origin *ReplicatedSplitOrigin) persist() *persistedReplicatedSplitOrigin {
 	if origin == nil {
 		return nil
 	}
@@ -118,7 +118,7 @@ func openReplicatedSplitOrigin(origin *persistedReplicatedSplitOrigin) *Replicat
 		Creation: openReplicatedSplitCreation(origin.Creation), receipts: receipts}
 }
 
-func cloneReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *ReplicatedSplitOrigin {
+func (origin *ReplicatedSplitOrigin) clone() *ReplicatedSplitOrigin {
 	if origin == nil {
 		return nil
 	}
@@ -126,7 +126,7 @@ func cloneReplicatedSplitOrigin(origin *ReplicatedSplitOrigin) *ReplicatedSplitO
 	return &copy
 }
 
-func validReplicatedSplitOrigin(origin *ReplicatedSplitOrigin, descriptor ReplicatedShardDescriptor) bool {
+func (origin *ReplicatedSplitOrigin) valid(descriptor ReplicatedShardDescriptor) bool {
 	if origin == nil {
 		return true
 	}
@@ -139,12 +139,12 @@ func validReplicatedSplitOrigin(origin *ReplicatedSplitOrigin, descriptor Replic
 		origin.Operation != ([32]byte{}) && origin.PlanDigest != ([32]byte{}) && origin.CutoverDigest != ([32]byte{}) &&
 		origin.SchemaGeneration != 0 && origin.SchemaGeneration <= descriptor.Command.SchemaGeneration &&
 		origin.RelationManifestDigest != ([32]byte{}) && origin.Child < 3 &&
-		validReplicatedSplitCreation(origin, descriptor) && origin.receipts.valid()
+		origin.validCreation(descriptor) && origin.receipts.valid()
 }
 
 // A creation checkpoint is the child's own first Command, so it carries the
 // origin's schema generation and can only lag, never lead, the live fence.
-func validReplicatedSplitCreation(origin *ReplicatedSplitOrigin, descriptor ReplicatedShardDescriptor) bool {
+func (origin *ReplicatedSplitOrigin) validCreation(descriptor ReplicatedShardDescriptor) bool {
 	creation := origin.Creation
 	return creation.Range.Valid() && creation.Member != 0 && creation.Fence.Valid() &&
 		creation.Fence.SchemaGeneration == origin.SchemaGeneration &&

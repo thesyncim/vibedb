@@ -26,8 +26,7 @@ func replicatedSQLConflictActionPosition(insert *sqlast.InsertStmt) int {
 	return 0
 }
 
-func replicatedSQLMutationInputCount(
-	statement *replicatedSQLBoundStatement,
+func (statement *replicatedSQLBoundStatement) mutationInputCount(
 	allowReturning bool,
 ) (int, error) {
 	if statement == nil || statement.prepared == nil || statement.bound == nil ||
@@ -111,8 +110,7 @@ func replicatedSQLMutationInputCount(
 	}
 }
 
-func replicatedSQLMutationInput(
-	statement *replicatedSQLBoundStatement,
+func (statement *replicatedSQLBoundStatement) mutationInput(
 	ordinal int,
 ) (replicatedSQLKeyTuple, []byte, replication.MutationKind, error) {
 	arity := len(statement.profile.PrimaryKeys)
@@ -178,14 +176,13 @@ func replicatedSQLMutationInput(
 	}
 }
 
-// replicatedSQLGlobalIndexRange selects only the index mutations derived from
+// globalIndexRange selects only the index mutations derived from
 // one VALUES row. bindGlobalIndexInserts / bindGlobalIndexInsertDocuments emit
 // mutations in non-decreasing rowOrdinal order (omitting rows whose key is
 // NULL), so binary search finds the contiguous subrange without allocating.
 // UPDATE/DELETE capture appends a single statement-wide vector and therefore
 // keeps the full range.
-func replicatedSQLGlobalIndexRange(
-	statement *replicatedSQLBoundStatement,
+func (statement *replicatedSQLBoundStatement) globalIndexRange(
 	ordinal int,
 ) (int, int) {
 	if statement == nil || statement.bound == nil {
@@ -225,14 +222,13 @@ func sameReplicatedSQLGlobalIndexTarget(
 		left.scope == right.scope
 }
 
-func readReplicatedSQLIndexedDocument(
-	data *ReplicatedExecutor,
+func (data *ReplicatedExecutor) readSQLIndexedDocument(
 	ctx context.Context,
 	route ReplicatedRoute,
 	profile ReplicatedTableProfile,
 	key []byte,
 ) ([]byte, error) {
-	value, found, err := readReplicatedSQLDocument(data, ctx, route, profile, key)
+	value, found, err := data.readSQLDocument(ctx, route, profile, key, replicatedSQLLinearizablePreimage)
 	if err != nil {
 		return nil, err
 	}
@@ -242,57 +238,30 @@ func readReplicatedSQLIndexedDocument(
 	return value, nil
 }
 
-func readReplicatedSQLDocument(
-	data *ReplicatedExecutor,
+func (data *ReplicatedExecutor) readSQLDocument(
 	ctx context.Context,
 	route ReplicatedRoute,
 	profile ReplicatedTableProfile,
 	key []byte,
+	mode replicatedSQLPreimageMode,
 ) ([]byte, bool, error) {
-	if data == nil || profile.Relation == 0 ||
-		profile.MaxDocumentBytes == 0 {
+	if data == nil || profile.Relation == 0 || profile.MaxDocumentBytes == 0 {
 		return nil, false, ErrReplicatedSQLTransactionUnsupported
 	}
-	result, err := data.ReadPoint(
-		ctx, route, ReplicatedPointRead{
-			Relation: profile.Relation, Key: key, MinimumApplied: 1,
-			MaxValueBytes: profile.MaxDocumentBytes, Linearizable: true,
-		},
-	)
-	if err != nil {
+	read := ReplicatedPointRead{
+		Relation: profile.Relation, Key: key, MinimumApplied: 1,
+		MaxValueBytes: profile.MaxDocumentBytes,
+	}
+	var result ReplicatedPointResult
+	var err error
+	if mode == replicatedSQLCommittedLeaderPreimage {
+		result, err = data.readCommittedPoint(ctx, route, read, serviceauthz.CapabilityDataRead)
+	} else {
+		read.Linearizable = true
+		result, err = data.ReadPoint(ctx, route, read)
+	}
+	if err != nil || !result.Found {
 		return nil, false, err
-	}
-	if !result.Found {
-		return nil, false, nil
-	}
-	if len(result.Value) == 0 {
-		return nil, false, ErrReplicatedRoute
-	}
-	return result.Value, true, nil
-}
-
-func readReplicatedSQLDocumentCommitted(
-	data *ReplicatedExecutor,
-	ctx context.Context,
-	route ReplicatedRoute,
-	profile ReplicatedTableProfile,
-	key []byte,
-) ([]byte, bool, error) {
-	if data == nil || profile.Relation == 0 ||
-		profile.MaxDocumentBytes == 0 {
-		return nil, false, ErrReplicatedSQLTransactionUnsupported
-	}
-	result, err := data.readCommittedPoint(
-		ctx, route, ReplicatedPointRead{
-			Relation: profile.Relation, Key: key, MinimumApplied: 1,
-			MaxValueBytes: profile.MaxDocumentBytes,
-		}, serviceauthz.CapabilityDataRead,
-	)
-	if err != nil {
-		return nil, false, err
-	}
-	if !result.Found {
-		return nil, false, nil
 	}
 	if len(result.Value) == 0 {
 		return nil, false, ErrReplicatedRoute
@@ -515,7 +484,7 @@ func acquireReplicatedSQLDocumentWorkspace() *GlobalIndexWorkspace {
 	return replicatedSQLDocumentWorkspacePool.Get().(*GlobalIndexWorkspace)
 }
 
-func releaseReplicatedSQLDocumentWorkspace(workspace *GlobalIndexWorkspace) {
+func (workspace *GlobalIndexWorkspace) releaseSQLDocument() {
 	if workspace == nil {
 		return
 	}

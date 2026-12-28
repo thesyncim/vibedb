@@ -23,7 +23,7 @@ func TestLiveRF3ParticipantKeyPage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shards, err := new(DistributedTxSession).tableShards(c.holder.Current(), "orders")
+	shards, err := c.holder.Current().tableShardsInto("orders", nil)
 	if err != nil || len(shards) != 1 {
 		t.Fatalf("%v %v", shards, err)
 	}
@@ -165,14 +165,14 @@ func TestParticipantPageIntentOrder(t *testing.T) {
 	} {
 		g := historyFixture(0)
 		writes := []distributedtxn.WriteIntent{{Key: tc.encode("t", "2")}, {Key: tc.encode("t", "10")}}
-		if err := reserveLocalIntents(nil, g, 1, 1, hlc.Timestamp{}, hlc.Timestamp{WallTime: 1}, nil, writes); err != nil {
+		if err := (*Snapshot)(nil).reserveLocalIntents(g, 1, 1, hlc.Timestamp{}, hlc.Timestamp{WallTime: 1}, nil, writes); err != nil {
 			t.Fatal(err)
 		}
 		rows, err := g.mergePageHistory(t.Context(), nil, "t\x00", nil, 3)
 		if err != nil || len(rows) != 2 || string(rows[0].key) != string(tc.encode("t", tc.first)) {
 			t.Fatalf("expected %q first, got %v %v", tc.first, rows, err)
 		}
-		releaseLocalIntents(g, 1, writes)
+		g.releaseLocalIntents(1, writes)
 		if g.historyRoot != 0 {
 			t.Fatal("aborted writes remained indexed")
 		}
@@ -211,7 +211,7 @@ func TestLiveRF3ScanAndReadsTrackNoKeyStates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shards, err := new(DistributedTxSession).tableShards(c.holder.Current(), "orders")
+	shards, err := c.holder.Current().tableShardsInto("orders", nil)
 	if err != nil || len(shards) != 1 {
 		t.Fatalf("%v %v", shards, err)
 	}
@@ -319,7 +319,7 @@ func TestLiveRF3ParticipantPageOutlivesTheAttemptTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	shards, err := new(DistributedTxSession).tableShards(c.holder.Current(), "orders")
+	shards, err := c.holder.Current().tableShardsInto("orders", nil)
 	if err != nil || len(shards) != 1 {
 		t.Fatalf("%v %v", shards, err)
 	}

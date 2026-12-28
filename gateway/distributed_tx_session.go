@@ -412,46 +412,31 @@ func (s *DistributedTxSession) execParsedWithReturning(
 
 var fallbackPrimaryPointers = []string{"/id"}
 
-func (s *DistributedTxSession) tableMeta(snap *Snapshot, table string) (pkPointers []string, pkColumns []string, maxDocBytes int) {
-	pkPointers, maxDocBytes = distributedInsertMeta(snap, table)
-	pkColumns = make([]string, len(pkPointers))
-	for i, ptr := range pkPointers {
-		col := strings.TrimPrefix(ptr, "/")
-		if strings.Contains(col, "~") {
-			col = strings.ReplaceAll(strings.ReplaceAll(col, "~1", "/"), "~0", "~")
-		}
-		pkColumns[i] = col
+func (snap *Snapshot) tableMeta(table string) (pkPointers []string, pkColumns []string, maxDocBytes int) {
+	pkPointers, maxDocBytes = snap.distributedInsertMeta(table)
+	return pkPointers, primaryKeyColumns(pkPointers), maxDocBytes
+}
+
+func primaryKeyColumns(pointers []string) []string {
+	columns := make([]string, len(pointers))
+	for i, ptr := range pointers {
+		columns[i] = unescapePointerColumn(ptr)
 	}
-	return pkPointers, pkColumns, maxDocBytes
+	return columns
 }
 
-func (s *DistributedTxSession) routeTableScalar(
-	snap *Snapshot,
-	table string,
-	scalar distribution.Scalar,
-) (uint64, distribution.ShardID, error) {
-	var tuple [1]distribution.Scalar
-	tuple[0] = scalar
-	return s.routeTableTuple(snap, table, tuple[:])
-}
-
-func (s *DistributedTxSession) routeTableTuple(
-	snap *Snapshot,
-	table string,
-	scalars []distribution.Scalar,
-) (uint64, distribution.ShardID, error) {
+func (snap *Snapshot) routeTableScalar(table string, scalar distribution.Scalar) (uint64, distribution.ShardID, error) {
 	var buf [128]byte
-	key, ok := appendReplicatedSQLTupleKey(buf[:0], scalars)
+	key, ok := appendReplicatedSQLTupleKey(buf[:0], []distribution.Scalar{scalar})
 	if !ok {
 		return 0, "", ErrReplicatedTransaction
 	}
-	return s.routeTableKey(snap, table, key)
+	return snap.routeTableKey(table, key)
 }
 
 // routeTableKey routes a row by its orderedkey tuple. The tuple is the
 // placement mapper's canonical encoding, so this hashes the key in place.
-func (s *DistributedTxSession) routeTableKey(
-	snap *Snapshot,
+func (snap *Snapshot) routeTableKey(
 	table string,
 	orderedKey []byte,
 ) (uint64, distribution.ShardID, error) {
@@ -475,11 +460,7 @@ type distributedShardTarget struct {
 	shard   distribution.ShardID
 }
 
-func (s *DistributedTxSession) tableShards(snap *Snapshot, table string) ([]distributedShardTarget, error) {
-	return tableShardsInto(snap, table, nil)
-}
-
-func tableShardsInto(snap *Snapshot, table string, shards []distributedShardTarget) ([]distributedShardTarget, error) {
+func (snap *Snapshot) tableShardsInto(table string, shards []distributedShardTarget) ([]distributedShardTarget, error) {
 	placement, _, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil {
 		return nil, &PlanError{Table: table, Reason: "no placement in pinned catalog generation", cause: ErrTableNotPlaced}
@@ -502,7 +483,7 @@ func tableShardsInto(snap *Snapshot, table string, shards []distributedShardTarg
 	return shards, nil
 }
 
-func (s *DistributedTxSession) tableShardedByPrimaryKey(snap *Snapshot, table string, pkPointers []string) bool {
+func (snap *Snapshot) tableShardedByPrimaryKey(table string, pkPointers []string) bool {
 	placement, spec, manifest, ok := snap.plannerTableFor(table)
 	if !ok || manifest == nil || len(pkPointers) == 0 || spec.Arity != len(pkPointers) {
 		return false
@@ -683,14 +664,14 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		if i == 0 {
 			primaryTable = table
 		}
-		pkPointers, pkCols, _ := s.tableMeta(snap, table)
+		pkPointers, pkCols, _ := snap.tableMeta(table)
 		var rows []distributedCandidateRow
 		if !fullText && len(tables) == 1 && tree != nil && tree.With == nil && tree.Set == nil &&
 			len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable &&
-			!dmlExprHasSubquery(tree.Where) && s.tableShardedByPrimaryKey(snap, table, pkPointers) {
+			!dmlExprHasSubquery(tree.Where) && snap.tableShardedByPrimaryKey(table, pkPointers) {
 			var ordBuf [replication.MaxMutationKeyBytes]byte
 			if orderedKey, ok := appendExactPrimaryKeyFromExpr(ordBuf[:0], tree.Where, pkCols, args); ok {
-				groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
+				groupID, _, routeErr := snap.routeTableKey(table, orderedKey)
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
@@ -718,7 +699,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 			return query.Cursor{}, nil, distributedTxQueryStats{}, err
 		}
 		if !pointLookup {
-			shards, shardErr := s.tableShards(snap, table)
+			shards, shardErr := snap.tableShardsInto(table, nil)
 			if shardErr != nil {
 				return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
 			}

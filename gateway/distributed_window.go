@@ -305,7 +305,7 @@ func ExecuteDistributedWindow(
 		if numDests == 1 {
 			clear(sc.places)
 		} else {
-			computePartitionPlaces(sc, sc.inCols, plan.PartitionCols, n, uint32(numDests))
+			sc.computePartitionPlaces(sc.inCols, plan.PartitionCols, n, uint32(numDests))
 		}
 
 		// Counting-sort row indices by destination partition (0 allocs warm).
@@ -385,7 +385,7 @@ func ExecuteDistributedWindow(
 				srcCol := sc.decTmp.Column(c)
 				dstCol := sc.partColBufs[d][c]
 				for i := range srcCol {
-					dstCol = append(dstCol, ownCellIfBorrowed(&sc.ownArena, srcCol[i]))
+					dstCol = append(dstCol, sc.ownArena.ownIfBorrowed(srcCol[i]))
 				}
 				sc.partColBufs[d][c] = dstCol
 			}
@@ -417,10 +417,10 @@ func ensureColMatrix(m [][][]query.Cell, rows, cols int) [][][]query.Cell {
 	return m
 }
 
-// ownCellIfBorrowed copies variable-length payloads out of BlockDecoder's
+// ownIfBorrowed copies variable-length payloads out of BlockDecoder's
 // transient arena into the reusable chunked arena so subsequent decodes never
 // alias earlier rows. Fast-path int64/bool/null cells pass through unchanged.
-func ownCellIfBorrowed(arena *aggCellArena, c query.Cell) query.Cell {
+func (arena *aggCellArena) ownIfBorrowed(c query.Cell) query.Cell {
 	if c.Payload() == nil {
 		return c
 	}
@@ -431,8 +431,7 @@ func ownCellIfBorrowed(arena *aggCellArena, c query.Cell) query.Cell {
 // matching GROUP BY identity (1 == 1.0, NULL hashes to a single bucket) with
 // 0 B/op, 0 allocs/op warm. Hashes are strictly identical across shards even
 // when one shard holds only int64 and another mixes int64 and float 1.0.
-func computePartitionPlaces(
-	sc *WindowExecScratch,
+func (sc *WindowExecScratch) computePartitionPlaces(
 	cols [][]query.Cell,
 	partCols []int,
 	n int,
@@ -571,7 +570,7 @@ func evalLocalPartitionedWindow(
 
 	// Zero-alloc iterative stable merge sort on (PARTITION BY..., ORDER BY...).
 	if len(plan.PartitionCols) > 0 || len(plan.OrderKeys) > 0 {
-		stableSortWindowIdx(sc, plan.PartitionCols, plan.OrderKeys)
+		sc.stableSortIndices(plan.PartitionCols, plan.OrderKeys)
 	}
 
 	// Identify contiguous partition spans inside sc.orderIdx.
@@ -581,7 +580,7 @@ func evalLocalPartitionedWindow(
 	} else {
 		pStart := 0
 		for i := 1; i < n; i++ {
-			if cmpWindowPartition(sc, plan.PartitionCols, int(sc.orderIdx[i-1]), int(sc.orderIdx[i])) != 0 {
+			if sc.comparePartition(plan.PartitionCols, int(sc.orderIdx[i-1]), int(sc.orderIdx[i])) != 0 {
 				sc.partBounds = append(sc.partBounds, int32(pStart), int32(i))
 				pStart = i
 			}
@@ -610,7 +609,7 @@ func evalLocalPartitionedWindow(
 		pLo := int(sc.partBounds[bi])
 		pHi := int(sc.partBounds[bi+1])
 		for fi, spec := range plan.Funcs {
-			evalWindowFuncPartition(sc, spec, plan.OrderKeys, ordIdx[pLo:pHi], outCols[inWidth+fi])
+			sc.evalPartition(spec, plan.OrderKeys, ordIdx[pLo:pHi], outCols[inWidth+fi])
 		}
 	}
 
@@ -620,7 +619,7 @@ func evalLocalPartitionedWindow(
 	return nil
 }
 
-func cmpWindowPartition(sc *WindowExecScratch, partCols []int, a, b int) int {
+func (sc *WindowExecScratch) comparePartition(partCols []int, a, b int) int {
 	if sc.fastPartI64 {
 		na, nb := sc.keyNull[a], sc.keyNull[b]
 		if na != nb {
@@ -649,7 +648,7 @@ func cmpWindowPartition(sc *WindowExecScratch, partCols []int, a, b int) int {
 	return 0
 }
 
-func cmpWindowOrder(sc *WindowExecScratch, orderKeys []OrderKey, a, b int) int {
+func (sc *WindowExecScratch) compareOrder(orderKeys []OrderKey, a, b int) int {
 	if sc.fastOrdI64 {
 		na, nb := sc.ordNull[a], sc.ordNull[b]
 		if na != nb {
@@ -693,21 +692,21 @@ func cmpWindowOrder(sc *WindowExecScratch, orderKeys []OrderKey, a, b int) int {
 	return 0
 }
 
-// stableSortWindowIdx performs a zero-alloc iterative bottom-up stable merge
+// stableSortIndices performs a zero-alloc iterative bottom-up stable merge
 // sort over sc.orderIdx comparing (PARTITION BY..., ORDER BY...).
-func stableSortWindowIdx(sc *WindowExecScratch, partCols []int, orderKeys []OrderKey) {
+func (sc *WindowExecScratch) stableSortIndices(partCols []int, orderKeys []OrderKey) {
 	n := len(sc.orderIdx)
 	if n < 2 {
 		return
 	}
 	less := func(a, b int) bool {
 		if len(partCols) > 0 {
-			if c := cmpWindowPartition(sc, partCols, a, b); c != 0 {
+			if c := sc.comparePartition(partCols, a, b); c != 0 {
 				return c < 0
 			}
 		}
 		if len(orderKeys) > 0 {
-			if c := cmpWindowOrder(sc, orderKeys, a, b); c != 0 {
+			if c := sc.compareOrder(orderKeys, a, b); c != 0 {
 				return c < 0
 			}
 		}
@@ -770,8 +769,7 @@ func stableSortWindowIdx(sc *WindowExecScratch, partCols []int, orderKeys []Orde
 	}
 }
 
-func evalWindowFuncPartition(
-	sc *WindowExecScratch,
+func (sc *WindowExecScratch) evalPartition(
 	spec WindowFuncSpec,
 	orderKeys []OrderKey,
 	part []int32,
@@ -786,7 +784,7 @@ func evalWindowFuncPartition(
 	case WinRank:
 		rank := int64(1)
 		for i, r := range part {
-			if i > 0 && len(orderKeys) > 0 && cmpWindowOrder(sc, orderKeys, int(part[i-1]), int(r)) != 0 {
+			if i > 0 && len(orderKeys) > 0 && sc.compareOrder(orderKeys, int(part[i-1]), int(r)) != 0 {
 				rank = int64(i + 1)
 			}
 			out[r] = query.Int64Cell(rank)
@@ -794,7 +792,7 @@ func evalWindowFuncPartition(
 	case WinDenseRank:
 		rank := int64(1)
 		for i, r := range part {
-			if i > 0 && len(orderKeys) > 0 && cmpWindowOrder(sc, orderKeys, int(part[i-1]), int(r)) != 0 {
+			if i > 0 && len(orderKeys) > 0 && sc.compareOrder(orderKeys, int(part[i-1]), int(r)) != 0 {
 				rank++
 			}
 			out[r] = query.Int64Cell(rank)
@@ -873,7 +871,7 @@ func evalWindowFuncPartition(
 			if !hasVal {
 				out[r] = query.NullCell()
 			} else if isFloat {
-				out[r] = spellWindowFloat(sc, sumF)
+				out[r] = sc.spellFloat(sumF)
 			} else {
 				out[r] = query.Int64Cell(sumI)
 			}
@@ -910,7 +908,7 @@ func evalWindowFuncPartition(
 		if !hasVal {
 			cell = query.NullCell()
 		} else if isFloat {
-			cell = spellWindowFloat(sc, sumF)
+			cell = sc.spellFloat(sumF)
 		} else {
 			cell = query.Int64Cell(sumI)
 		}
@@ -932,7 +930,7 @@ func evalWindowFuncPartition(
 			if cnt == 0 {
 				out[r] = query.NullCell()
 			} else {
-				out[r] = spellWindowFloat(sc, sum/float64(cnt))
+				out[r] = sc.spellFloat(sum / float64(cnt))
 			}
 		}
 	case WinMin, WinMax:
@@ -974,7 +972,7 @@ func evalWindowFuncPartition(
 	}
 }
 
-func spellWindowFloat(sc *WindowExecScratch, v float64) query.Cell {
+func (sc *WindowExecScratch) spellFloat(v float64) query.Cell {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return query.NullCell()
 	}

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
@@ -36,7 +37,7 @@ func TestUpdateTableStatisticsRepeatedBatch(t *testing.T) {
 	second.Columns[0].Path = "/user"
 	second.Partitions = append(second.Partitions, PartitionStatistics{Partition: "retired"})
 	updates := []TableStatistics{first, {Table: "unknown"}, second}
-	if err := holder.UpdateTableStatistics(updates, map[string]bool{"messages": true}); err != nil {
+	if err := holder.UpdateTableStatistics(updates, []string{"messages"}); err != nil {
 		t.Fatal(err)
 	}
 	got := holder.LiveStatisticsDescriptors()
@@ -44,7 +45,13 @@ func TestUpdateTableStatisticsRepeatedBatch(t *testing.T) {
 		len(got[0].Columns) != 2 || got[0].Columns[0].Path != "/tenant_id" || got[0].Columns[1].Path != "/user" {
 		t.Fatalf("partial update = %+v", got)
 	}
-	if err := holder.UpdateTableStatistics(updates[:1], map[string]bool{"messages": false}); err != nil {
+	if err := holder.UpdateTableStatistics(updates[:1], []string{"another", "messages"}); err != nil {
+		t.Fatal(err)
+	}
+	if got = holder.LiveStatisticsDescriptors(); len(got) != 1 || len(got[0].Columns) != 2 {
+		t.Fatalf("partial table set = %+v", got)
+	}
+	if err := holder.UpdateTableStatistics(updates[:1], nil); err != nil {
 		t.Fatal(err)
 	}
 	got = holder.LiveStatisticsDescriptors()
@@ -139,7 +146,7 @@ func TestSnapshotStatisticsPersistAndPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	route := routeBoundPlan(t, bound)
-	scanRows, scanBytes, outputRows, width := distributedEstimates(snapshot, bound, route)
+	scanRows, scanBytes, outputRows, width := snapshot.distributedEstimates(bound, route)
 	wantScan := 0.0
 	for _, target := range route.Targets {
 		partition, ok := stats.PartitionRows(string(target.Shard))
@@ -164,7 +171,7 @@ func TestSnapshotStatisticsPersistAndPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	emptyRoute := routeBoundPlan(t, emptyBound)
-	if scan, bytes, output, _ := distributedEstimates(snapshot, emptyBound, emptyRoute); scan != 0 || bytes != 0 || output != 0 {
+	if scan, bytes, output, _ := snapshot.distributedEstimates(emptyBound, emptyRoute); scan != 0 || bytes != 0 || output != 0 {
 		t.Fatalf("empty-route estimates = scan=%v bytes=%v output=%v, want zero", scan, bytes, output)
 	}
 
@@ -221,7 +228,7 @@ func TestDistributedEstimatesAccountForEveryColocatedJoinTable(t *testing.T) {
 	if err := bound.ValidateRoute(route); err != nil {
 		t.Fatal(err)
 	}
-	scanRows, scanBytes, outputRows, width := distributedEstimates(snapshot, bound, route)
+	scanRows, scanBytes, outputRows, width := snapshot.distributedEstimates(bound, route)
 	const (
 		wantScanRows   = 14_000.0
 		wantScanBytes  = 12_000.0*256 + 2_000.0*64
@@ -284,7 +291,7 @@ func BenchmarkDistributedEstimatesSkewedPointRoute(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		_, _, _, _ = distributedEstimates(snapshot, bound, route)
+		_, _, _, _ = snapshot.distributedEstimates(bound, route)
 	}
 }
 
@@ -341,7 +348,10 @@ func TestGatewayVCS1BridgeRoundTripAndUnifiedSelectivity(t *testing.T) {
 			},
 		},
 	}
-	colIDs := map[string]uint32{"/city": 1, "/country": 2, "/age": 3, "/active": 4}
+	colIDs := bytemap.NewTable[uint32](4)
+	for i, path := range []string{"/city", "/country", "/age", "/active"} {
+		colIDs.PutString(path, uint32(i+1))
+	}
 	colNames := map[uint32]string{1: "/city", 2: "/country", 3: "/age", 4: "/active"}
 	corrs := []storeio.VCS1CorrEntry{
 		{ColA: 2, ColB: 1, CorrMilli: 980, FDABMilli: 0, FDBAMilli: 1000, Flags: storeio.VCS1CorrFlagVFD1, JointNDV: 100},
@@ -423,7 +433,20 @@ func TestGatewayVCS1BridgeRoundTripAndUnifiedSelectivity(t *testing.T) {
 	if _, err := TableStatisticsFromVCS1("x", nil, nil); !errors.Is(err, ErrInvalidVCS1Bridge) {
 		t.Fatalf("expected ErrInvalidVCS1Bridge on nil view, got %v", err)
 	}
-	badIDs := map[string]uint32{"/city": 1, "/country": 1}
+	// An explicit directory omits unlisted paths.
+	subset := bytemap.NewTable[uint32](1)
+	subset.PutString("/age", 3)
+	raw, err = EncodeVCS1FromTableStatisticsInto(nil, ts, subset, nil, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := storeio.OpenVCS1Into(raw, &view); err != nil || view.ColCount != 1 {
+		t.Fatalf("subset column count = %d, err = %v", view.ColCount, err)
+	}
+
+	badIDs := bytemap.NewTable[uint32](2)
+	badIDs.PutString("/city", 1)
+	badIDs.PutString("/country", 1)
 	if _, err := EncodeVCS1FromTableStatisticsInto(nil, ts, badIDs, nil, 1); !errors.Is(err, ErrInvalidVCS1Bridge) {
 		t.Fatalf("expected ErrInvalidVCS1Bridge on duplicate colID, got %v", err)
 	}
@@ -441,7 +464,7 @@ func BenchmarkGatewayUnifiedCBOSelectivity(b *testing.B) {
 			{Path: "/country", Distinct: queryplanner.ExactEstimate(10), MostCommon: []ValueFrequency{{Value: `"fr"`, Frequency: 0.10}}},
 		},
 	}
-	raw, err := EncodeVCS1FromTableStatisticsInto(nil, ts, map[string]uint32{"/city": 1, "/country": 2}, nil, 1)
+	raw, err := EncodeVCS1FromTableStatisticsInto(nil, ts, nil, nil, 1)
 	if err != nil {
 		b.Fatal(err)
 	}

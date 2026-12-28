@@ -40,12 +40,12 @@ func (s *DistributedTxSession) execUpdateRows(
 		return driver.Result{}, nil, ErrPlanParameters
 	}
 	table := parsed.Table()
-	pkPointers, pkCols, maxDocBytes := s.tableMeta(snap, table)
+	pkPointers, pkCols, maxDocBytes := snap.tableMeta(table)
 
 	if err := constraints.ValidateUpdateAssignments(update.Assignments); err != nil {
 		return driver.Result{}, nil, err
 	}
-	globalIndexes, err := compileTableGlobalIndexes(snap, table)
+	globalIndexes, err := snap.compileTableGlobalIndexes(table)
 	if err != nil {
 		return driver.Result{}, nil, err
 	}
@@ -487,7 +487,7 @@ func (s *DistributedTxSession) selectDistributedMutationCandidates(
 			continue
 		}
 		doc := bytes.Clone(rawDoc)
-		groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
+		groupID, _, routeErr := snap.routeTableKey(table, orderedKey)
 		if routeErr != nil {
 			return nil, routeErr
 		}
@@ -618,7 +618,7 @@ func (s *DistributedTxSession) evalDistributedUpdateFromJoin(
 				return nil, checkErr
 			}
 		}
-		groupID, _, routeErr := s.routeTableKey(snap, table, orderedKey)
+		groupID, _, routeErr := snap.routeTableKey(table, orderedKey)
 		if routeErr != nil {
 			return nil, routeErr
 		}

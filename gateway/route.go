@@ -86,7 +86,7 @@ type plan struct {
 
 var planPool = sync.Pool{New: func() any { return &plan{} }}
 
-func releasePlan(pl *plan) {
+func (pl *plan) release() {
 	if pl == nil {
 		return
 	}
@@ -245,7 +245,7 @@ func (e *Executor) routeContextCached(
 		if len(route.Targets) == 1 {
 			scopeDst = pl.inlineScopes[:0]
 		}
-		bucketBits, accessScopes := readAccessScopesInto(bound, t, scopeDst)
+		bucketBits, accessScopes := bound.accessScopesInto(t, scopeDst)
 		addr, err := snap.Address(t.Endpoint)
 		if err != nil {
 			return nil, err
@@ -285,7 +285,7 @@ func (e *Executor) routeContextCached(
 			req:     req,
 		}
 	}
-	populateReplicatedPrimaryKeyRead(snap, bound, route, mapper, calls)
+	snap.populateReplicatedPrimaryKeyRead(bound, route, mapper, calls)
 
 	var physical *queryplanner.Plan
 	var planning queryplanner.OptimizerStatistics
@@ -349,8 +349,7 @@ func (e *Executor) routeContextCached(
 // when the pinned catalog and bound route prove one exact RF3 base relation and
 // one physical destination. The original SQL remains on the request so the
 // shard still evaluates every residual predicate and projection.
-func populateReplicatedPrimaryKeyRead(
-	snap *Snapshot,
+func (snap *Snapshot) populateReplicatedPrimaryKeyRead(
 	bound *BoundPlan,
 	route distribution.Route,
 	mapper *distribution.NativeMapper,

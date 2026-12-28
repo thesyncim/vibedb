@@ -437,11 +437,7 @@ func tablePrimaryKeyColumn(pkPointer string) string {
 	if pkPointer == "" {
 		return "id"
 	}
-	col := strings.TrimPrefix(pkPointer, "/")
-	if strings.Contains(col, "~") {
-		col = strings.ReplaceAll(strings.ReplaceAll(col, "~1", "/"), "~0", "~")
-	}
-	return col
+	return unescapePointerColumn(pkPointer)
 }
 
 // decodeJSONPrimaryKeyCell returns a primary key cell's text and whether

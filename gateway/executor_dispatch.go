@@ -23,7 +23,7 @@ func (e *Executor) dispatch(ctx context.Context, pl *plan, p Profile) (*Result, 
 	switch len(pl.calls) {
 	case 0:
 		if len(pl.aggregates) != 0 {
-			return emptyAggregateResult(pl), nil
+			return pl.emptyAggregateResult(), nil
 		}
 		return &Result{Kind: shardservice.ResponseRows}, nil
 	case 1:
@@ -638,7 +638,7 @@ func sameColumns(a, b []shardservice.Column) bool {
 	return true
 }
 
-func emptyAggregateResult(pl *plan) *Result {
+func (pl *plan) emptyAggregateResult() *Result {
 	const oidJSON int32 = 114
 	kinds := pl.aggregates
 	headers := pl.aggHeaders

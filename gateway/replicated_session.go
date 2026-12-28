@@ -311,7 +311,7 @@ func NativeSessionMatchesControlBinding(
 		fence.StoreID == ([16]byte{}) || fence.NodeIncarnation == 0 || fence.Term == 0 ||
 		session.clientID != clientID || !bytes.Equal(session.tenant, tenant) ||
 		session.proposalCapability != capability ||
-		nativeSessionBaseRelation(session) != relation ||
+		session.baseRelation() != relation ||
 		session.route.Group != fence.Group ||
 		session.route.AllocationGeneration != fence.AllocationGeneration ||
 		session.route.Command != fence.Command {
@@ -340,7 +340,7 @@ func NativeSessionSupportsMutationBound(
 	if session == nil || relation == 0 || relation > replication.MaxRelationID ||
 		maxKeys <= 0 || maxKeys > session.bundle.maxMutations ||
 		maxKeyBytes <= 0 || maxKeyBytes > replication.MaxCommandBytes ||
-		nativeSessionBaseRelation(session) != relation {
+		session.baseRelation() != relation {
 		return false
 	}
 	count := maxKeys
@@ -389,7 +389,7 @@ func NativeSessionSupportsExactRelations(
 	base replication.RelationID,
 	relations []replication.RelationID,
 ) bool {
-	if session == nil || nativeSessionBaseRelation(session) != base {
+	if session == nil || session.baseRelation() != base {
 		return false
 	}
 	if len(relations)+1 > session.bundle.maxRelations {
@@ -560,7 +560,7 @@ func (session *NativeSession) Open(
 ) (NativeResult, error) {
 	if session == nil || session.phase != nativeSessionNew || session.pending ||
 		nextDeadlineUnixNano <= 0 {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	command := session.commandHeader(replication.CommandSessionOpen, 0, 1, 0)
 	command.NextDeadlineUnixNano = nextDeadlineUnixNano
@@ -652,7 +652,7 @@ func (session *NativeSession) RetainedPruneBatch(
 ) (NativeResult, error) {
 	if session == nil || session.proposalCapability != serviceauthz.CapabilityTopology ||
 		!proof.Valid() {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	return session.mutateBatch(ctx, mutations, proof.BatchDigest, true, &proof)
 }
@@ -667,7 +667,7 @@ func (session *NativeSession) mutateBatch(
 	if session == nil || ctx == nil || session.phase != nativeSessionActive || session.pending ||
 		session.proposalCapability == serviceauthz.CapabilityExecutionPin ||
 		session.nextSequence == 0 || session.nextSequence == math.MaxUint64 {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	if len(mutations) == 0 || len(mutations) > session.bundle.maxMutations {
 		return NativeResult{}, ErrNativeBundleBound
@@ -714,7 +714,7 @@ func (session *NativeSession) ExecutionPin(
 	if session == nil || ctx == nil || session.phase != nativeSessionActive || session.pending ||
 		session.proposalCapability != serviceauthz.CapabilityExecutionPin ||
 		session.nextSequence == 0 || session.nextSequence == math.MaxUint64 {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	var storage [executionpin.CommandBytes]byte
 	nested, err := executionpin.AppendCommand(storage[:0], transition)
@@ -747,7 +747,7 @@ func (session *NativeSession) RouteGate(ctx context.Context, transition routegat
 func (session *NativeSession) prepareRouteGate(transition routegate.Command) error {
 	if session == nil || session.phase != nativeSessionActive || session.pending ||
 		session.nextSequence == 0 || session.nextSequence == math.MaxUint64 {
-		return sessionStateError(session)
+		return session.stateError()
 	}
 	switch transition.Operation {
 	case routegate.OperationBeginExclusive, routegate.OperationReleaseExclusive, routegate.OperationCompactReleased:
@@ -777,7 +777,7 @@ func (session *NativeSession) SplitCaptureActivate(
 		session.proposalCapability != serviceauthz.CapabilityTopology ||
 		session.nextSequence == 0 || session.nextSequence == math.MaxUint64 ||
 		len(activation) == 0 || len(activation) > replication.MaxCommandBytes {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	command := session.commandHeader(
 		replication.CommandSplitCaptureActivate,
@@ -798,7 +798,7 @@ func (session *NativeSession) SplitCaptureRetire(
 		session.proposalCapability != serviceauthz.CapabilityTopology ||
 		session.nextSequence == 0 || session.nextSequence == math.MaxUint64 ||
 		len(retire) == 0 || len(retire) > replication.MaxCommandBytes {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	command := session.commandHeader(
 		replication.CommandSplitCaptureRetire,
@@ -879,7 +879,7 @@ func (session *NativeSession) Renew(
 	if session == nil || session.phase != nativeSessionActive || session.pending ||
 		expectedDeadlineUnixNano != session.leaseDeadline || expectedDeadlineUnixNano <= 0 ||
 		nextDeadlineUnixNano <= expectedDeadlineUnixNano || session.nextSequence == math.MaxUint64 {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	command := session.commandHeader(
 		replication.CommandSessionRenew, session.epoch, session.nextSequence, session.ackThrough,
@@ -896,7 +896,7 @@ func (session *NativeSession) Revoke(
 	if session == nil || session.phase != nativeSessionActive || session.pending ||
 		expectedDeadlineUnixNano != session.leaseDeadline || expectedDeadlineUnixNano <= 0 ||
 		session.nextSequence == 0 {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	command := session.commandHeader(
 		replication.CommandSessionRevoke, session.epoch, session.nextSequence, session.ackThrough,
@@ -908,7 +908,7 @@ func (session *NativeSession) Revoke(
 func (session *NativeSession) Retire(ctx context.Context) (NativeResult, error) {
 	if session == nil || session.phase != nativeSessionActive || session.pending ||
 		session.nextSequence == 0 {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	command := session.commandHeader(
 		replication.CommandSessionRetire, session.epoch, session.nextSequence,
@@ -920,7 +920,7 @@ func (session *NativeSession) Retire(ctx context.Context) (NativeResult, error) 
 func (session *NativeSession) Release(ctx context.Context) (NativeResult, error) {
 	if session == nil || session.phase != nativeSessionRetired || session.pending ||
 		session.terminalSequence == 0 || session.terminalFingerprint == (replication.Digest{}) {
-		return NativeResult{}, sessionStateError(session)
+		return NativeResult{}, session.stateError()
 	}
 	command := session.commandHeader(
 		replication.CommandSessionRelease, session.epoch, session.terminalSequence,

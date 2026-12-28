@@ -36,7 +36,7 @@ func discoverRoutedKeys(t testing.TB, h *liveRF3MultiShardHarness, shard distrib
 	keys := make([]string, 0, count)
 	for i := 0; len(keys) < count && i < count*20; i++ {
 		k := fmt.Sprintf("%s-%04d", name, i)
-		_, got, err := dtx.routeTableScalar(snap, "messages", distribution.NewString(k))
+		_, got, err := snap.routeTableScalar("messages", distribution.NewString(k))
 		if err != nil {
 			t.Fatal(err)
 		}

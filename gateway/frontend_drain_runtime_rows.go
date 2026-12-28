@@ -478,7 +478,7 @@ func ReadFrontendDrainRuntimeCutFromRows(
 		// head generation on the effective aggregate cut while retaining each
 		// raw row's generation for its own history and digest checks.
 		nodes.CatalogGeneration = catalog.Generation()
-		fences, generation, err := catalogServiceFencesForFrontendDrainRuntimeRoute(catalog, route)
+		fences, generation, err := catalog.catalogServiceFencesForFrontendDrainRuntimeRoute(route)
 		if err != nil {
 			return FrontendDrainRuntimeCut{}, fmt.Errorf("canonical rows service fences attempt %d route=%+v: %w", attempt+1, route, err)
 		}

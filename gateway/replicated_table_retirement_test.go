@@ -34,7 +34,7 @@ func tableRetirementFixture(t *testing.T) (*Snapshot, replicatedTableRetirement)
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func TestReplicatedTableRetirementIsExactBoundedCatalogTransition(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	certified, err := advanceCatalogState(current, target)
+	certified, err := current.advanceCatalogState(target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestReplicatedTableRetirementIsExactBoundedCatalogTransition(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	clean, err := advanceCatalogState(opened, cleanup)
+	clean, err := opened.advanceCatalogState(cleanup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestReplicatedTableRetirementRejectsUncertifiedOrDivergentRemoval(t *testin
 		t.Fatal(err)
 	}
 	target.tableRetirement = nil
-	if _, err := advanceCatalogState(current, target); !errors.Is(err, ErrInvalidCatalog) {
+	if _, err := current.advanceCatalogState(target); !errors.Is(err, ErrInvalidCatalog) {
 		t.Fatalf("uncertified removal err=%v", err)
 	}
 	target, err = buildReplicatedTableRetirementTarget(current, retirement)
@@ -108,7 +108,7 @@ func TestReplicatedTableRetirementRejectsUncertifiedOrDivergentRemoval(t *testin
 		t.Fatal(err)
 	}
 	target.tableRetirement.SourceGeneration++
-	if _, err := advanceCatalogState(current, target); !errors.Is(err, ErrInvalidCatalog) {
+	if _, err := current.advanceCatalogState(target); !errors.Is(err, ErrInvalidCatalog) {
 		t.Fatalf("divergent proof err=%v", err)
 	}
 }
@@ -119,7 +119,7 @@ func TestReplicatedTableRetirementBlocksUnrelatedCatalogChangeUntilCleanup(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	retired, err = advanceCatalogState(current, retired)
+	retired, err = current.advanceCatalogState(retired)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestReplicatedTableRetirementBlocksUnrelatedCatalogChangeUntilCleanup(t *te
 		t.Fatal(err)
 	}
 	unrelated.config.Distributions[0].Arity++
-	if _, err = advanceCatalogState(retired, unrelated); err == nil {
+	if _, err = retired.advanceCatalogState(unrelated); err == nil {
 		t.Fatal("pending retirement admitted unrelated catalog mutation")
 	}
 }
@@ -143,7 +143,7 @@ func TestReplicatedTableRetirementTreatsStaleProvisionRegistrationAsRetired(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
-	retired, err = advanceCatalogState(current, retired)
+	retired, err = current.advanceCatalogState(retired)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,12 +168,12 @@ func TestReplicatedTableRetirementTreatsStaleProvisionRegistrationAsRetired(t *t
 // proposer's target and the certifier's agree byte for byte.
 func TestReplicatedTableRetirementCarriesLineageAboveLiveDescriptors(t *testing.T) {
 	current, retirement := tableRetirementFixture(t)
-	current = snapshotWithCatalogLineage(current, current.indexIDHighWater+7, current.shardGenerationHighWaters)
-	target, err := certifiedTableRetirementTarget(current, retirement)
+	current = current.withCatalogLineage(current.indexIDHighWater+7, current.shardGenerationHighWaters)
+	target, err := current.certifiedTableRetirementTarget(retirement)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certified, err := advanceCatalogState(current, target)
+	certified, err := current.advanceCatalogState(target)
 	if err != nil {
 		t.Fatalf("certify retirement after a dropped index: %v", err)
 	}

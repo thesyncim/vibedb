@@ -53,12 +53,12 @@ func TestCatalogPropertyGraphsPersistAndInherit(t *testing.T) {
 
 	// A snapshot built from parts (nil set) inherits the predecessor's set.
 	assembled := base.withCatalogPropertyGraphs(nil, base.Generation())
-	if inherited := inheritCatalogPropertyGraphs(opened, assembled); !inherited.HasPropertyGraphs() {
+	if inherited := opened.inheritCatalogPropertyGraphs(assembled); !inherited.HasPropertyGraphs() {
 		t.Fatal("assembled snapshot did not inherit property graphs")
 	}
 	// An explicit empty set (DROP PROPERTY GRAPH) is not overridden.
 	dropped := base.withCatalogPropertyGraphs(noCatalogPropertyGraphs, base.Generation())
-	if inherited := inheritCatalogPropertyGraphs(opened, dropped); inherited.HasPropertyGraphs() {
+	if inherited := opened.inheritCatalogPropertyGraphs(dropped); inherited.HasPropertyGraphs() {
 		t.Fatal("explicit empty set was overridden")
 	}
 
@@ -101,8 +101,8 @@ func TestCatalogPropertyGraphsPersistAndInherit(t *testing.T) {
 	if _, ok := opened1.PropertyGraph("rail"); !ok {
 		t.Fatal("bootstrap canonical document dropped property graph")
 	}
-	pc := toPersisted(gen1)
-	wireBytes, err := marshalBootstrapCatalog(&pc)
+	pc := gen1.toPersisted()
+	wireBytes, err := pc.marshalBootstrap()
 	if err != nil {
 		t.Fatalf("marshalBootstrapCatalog: %v", err)
 	}

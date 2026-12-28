@@ -39,7 +39,7 @@ func splitLedgerFixture(t testing.TB) (*Snapshot, RequestLedgerSplit) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, err = initialCatalogState(base)
+	base, err = base.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +64,7 @@ func TestRequestLedgerSplitCatalogProofRequired(t *testing.T) {
 	if tr.next.Generation() != 6 || len(base.durableRequestLedgerTopology.Ranges) != 1 {
 		t.Fatal("base changed")
 	}
-	if _, err = advanceCatalogState(base, tr.next); err == nil {
+	if _, err = base.advanceCatalogState(tr.next); err == nil {
 		t.Fatal("unwitnessed split accepted")
 	}
 	if tr.verifyRoots(p, nil) == nil || tr.verifyRoots(p, &RequestLedgerSplitRoots{}) == nil {
@@ -78,7 +78,7 @@ func TestRequestLedgerSplitCatalogProofRequired(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = validateCommittedCatalogAdvance(base, reopened); err != nil {
+	if err = base.validateCommittedCatalogAdvance(reopened); err != nil {
 		t.Fatal(err)
 	}
 	ranges := reopened.durableRequestLedgerTopology.Ranges

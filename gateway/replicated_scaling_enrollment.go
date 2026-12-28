@@ -472,7 +472,7 @@ func enrollmentReplicaMatchesCatalog(identity ReplicaIdentity, replica Replicate
 // exact target outside the serving RF3.  Rebuilding through the persisted
 // catalog image retains tables, schemas, request-ledger topology, and lineage
 // metadata instead of silently dropping unrelated control-plane state.
-func enrollmentCatalogWithTarget(current *Snapshot, intent GroupEnrollmentIntent, node NodeRecord) (*Snapshot, int, error) {
+func (current *Snapshot) enrollmentCatalogWithTarget(intent GroupEnrollmentIntent, node NodeRecord) (*Snapshot, int, error) {
 	if current == nil || !intent.Valid() || current.Generation() == ^uint64(0) {
 		return nil, -1, ErrReplicatedCatalogConflict
 	}
@@ -485,8 +485,8 @@ func enrollmentCatalogWithTarget(current *Snapshot, intent GroupEnrollmentIntent
 		}
 		if matched >= 0 || descriptor.AllocationGeneration != intent.AllocationGeneration ||
 			descriptor.Command != intent.ExpectedCommand || descriptor.EnrolledTarget != nil ||
-			replicatedCatalogInitialRosterDigest(current, index) != intent.ExpectedRosterDigest ||
-			replicatedCatalogInitialDescriptorDigest(current, index) != intent.ExpectedDescriptorDigest {
+			current.replicatedCatalogInitialRosterDigest(index) != intent.ExpectedRosterDigest ||
+			current.replicatedCatalogInitialDescriptorDigest(index) != intent.ExpectedDescriptorDigest {
 			return nil, -1, ErrReplicatedCatalogConflict
 		}
 		if int(intent.ReplicaOrdinal) >= len(descriptor.Replicas) ||
@@ -544,7 +544,7 @@ func enrollmentCatalogWithTarget(current *Snapshot, intent GroupEnrollmentIntent
 	} else if err = next.attachDurableRequestLedgerRangesFromDescriptors(nextDescriptors); err != nil {
 		return nil, -1, err
 	}
-	certified, err := advanceCatalogState(current, next)
+	certified, err := current.advanceCatalogState(next)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -568,7 +568,7 @@ func enrollmentReceiptMatchesCatalog(intent GroupEnrollmentIntent, cut replicate
 			descriptor.EnrolledTarget == nil || !enrollmentReplicaMatchesCatalog(intent.Target, *descriptor.EnrolledTarget) {
 			continue
 		}
-		return replicatedCatalogInitialDescriptorDigest(cut.snapshot, index) == receipt.EnrolledDescriptorDigest
+		return cut.snapshot.replicatedCatalogInitialDescriptorDigest(index) == receipt.EnrolledDescriptorDigest
 	}
 	return false
 }
@@ -631,7 +631,7 @@ func (authority *ReplicatedCatalogAuthority) PublishEnrollmentReceipt(ctx contex
 	if err != nil || (target.Lifecycle != NodeActive && target.Lifecycle != NodeDraining) {
 		return GroupEnrollmentIntent{}, errors.Join(err, ErrScalingIdentity)
 	}
-	certified, shardIndex, err := enrollmentCatalogWithTarget(cut.snapshot, intent, target)
+	certified, shardIndex, err := cut.snapshot.enrollmentCatalogWithTarget(intent, target)
 	if err != nil {
 		return GroupEnrollmentIntent{}, err
 	}
@@ -643,7 +643,7 @@ func (authority *ReplicatedCatalogAuthority) PublishEnrollmentReceipt(ctx contex
 	if err != nil {
 		return GroupEnrollmentIntent{}, err
 	}
-	nextDescriptorDigest := replication.Digest(replicatedCatalogInitialDescriptorDigest(certified, shardIndex))
+	nextDescriptorDigest := replication.Digest(certified.replicatedCatalogInitialDescriptorDigest(shardIndex))
 	if nextDescriptorDigest == (replication.Digest{}) {
 		return GroupEnrollmentIntent{}, ErrReplicatedCatalogConflict
 	}

@@ -47,7 +47,7 @@ func (t *coordinatorConstraintTable) set(table string, c distribution.BoundConst
 // consumer therefore prevents pruning that table. Inherited predicates cross
 // only plain path projections, never LIMIT, window, aggregate, or recursive
 // boundaries that would change which rows the inner statement selects.
-func coordinatorConstraints(snap *Snapshot, root *sqlast.SelectStmt, args []any) (coordinatorConstraintTable, error) {
+func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any) (coordinatorConstraintTable, error) {
 	var result coordinatorConstraintTable
 	bases := make(map[*sqlast.SelectStmt]int)
 	aliases := make(map[*sqlast.SelectStmt][]string)

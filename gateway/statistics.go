@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	queryplanner "github.com/thesyncim/vibedb/planner"
 	"github.com/thesyncim/vibedb/query"
@@ -45,11 +46,12 @@ const (
 // EncodeVCS1FromTableStatisticsInto encodes gateway/planner TableStatistics into
 // a CRC32C-verified storeio.VCS1 block appended to dst so local query.CBOSelectivity
 // and distributed gateway costing share one canonical statistics representation.
-// Zero unsafe.
+// A nil colIDs assigns IDs in column order starting at one. Otherwise only
+// paths present in colIDs are encoded.
 func EncodeVCS1FromTableStatisticsInto(
 	dst []byte,
 	stats TableStatistics,
-	colIDs map[string]uint32,
+	colIDs *bytemap.Table[uint32],
 	corrs []storeio.VCS1CorrEntry,
 	generation uint64,
 ) ([]byte, error) {
@@ -67,7 +69,7 @@ func EncodeVCS1FromTableStatisticsInto(
 		var id uint32
 		if colIDs != nil {
 			var ok bool
-			id, ok = colIDs[c.Path]
+			id, ok = colIDs.GetString(c.Path)
 			if !ok {
 				continue
 			}
@@ -353,7 +355,7 @@ func EncodeVCS1FromTableStatisticsInto(
 func EncodeVCS1FromTableStatisticInto(
 	dst []byte,
 	stat TableStatistic,
-	colIDs map[string]uint32,
+	colIDs *bytemap.Table[uint32],
 	corrs []storeio.VCS1CorrEntry,
 	generation uint64,
 ) ([]byte, error) {

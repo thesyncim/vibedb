@@ -519,7 +519,7 @@ func TestCompactIndexDirectory(t *testing.T) {
 			if got := snapshot.PlannerIndexMetadataBytes(); got != wantBytes {
 				t.Fatalf("metadata bytes = %d, want exact %d (%0.2f/index)", got, wantBytes, float64(got)/float64(count))
 			}
-			normalized, err := initialCatalogState(snapshot)
+			normalized, err := snapshot.initialCatalogState()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -683,7 +683,7 @@ func TestPersistedIndexesAreDeterministicallyOrdered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	persisted := toPersisted(snapshot)
+	persisted := snapshot.toPersisted()
 	var names []string
 	for _, index := range persisted.Indexes {
 		names = append(names, index.Name)

@@ -55,7 +55,7 @@ func newCatalogGateways(t *testing.T, count int) []*catalogGateway {
 		left.RequestLedgerRanges = []DurableRequestLedgerRangeDescriptor{{Identity: replication.Digest{0x91}}}
 		right.RequestLedgerRanges = nil
 	})
-	head, err := initialCatalogState(seed.catalog.Current())
+	head, err := seed.catalog.Current().initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}

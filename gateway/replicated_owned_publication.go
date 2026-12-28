@@ -18,10 +18,10 @@ func validOwnedTransitionRecord(record groupTransitionRecord) bool {
 		(record.Previous == nil || record.Previous.ValidateSuccessor(record.Intent, nil) == nil)
 }
 
-// ownedReceiptMatchesCurrent accepts unrelated head advances only while the
+// matchesOwnedReceipt accepts unrelated head advances only while the
 // entire owned group, roster, route, command and distribution version remain
 // byte-identical to the durable publication. It is not a legacy grant fallback.
-func ownedReceiptMatchesCurrent(current *Snapshot, record groupTransitionRecord) bool {
+func (current *Snapshot) matchesOwnedReceipt(record groupTransitionRecord) bool {
 	if current == nil || !validOwnedTransitionRecord(record) || current.Generation() < record.Receipt.CommittedHeadGeneration {
 		return false
 	}
@@ -65,14 +65,14 @@ func (authority *ReplicatedCatalogAuthority) ownedMembershipGrantAuthorization(c
 			return false, nil
 		}
 		if owner.Key.SourceDescriptorDigest == DigestReplicatedShardDescriptor(descriptor) &&
-			owner.Key.SourceCommandFenceDigest == DigestCommandFence(descriptor.Command) && replicatedCatalogCertifiesInitialGrant(current, grant) {
+			owner.Key.SourceCommandFenceDigest == DigestCommandFence(descriptor.Command) && current.replicatedCatalogCertifiesInitialGrant(grant) {
 			return true, nil
 		}
 		record, result, err := authority.readTransitionRecord(ctx, owner.Key)
 		if err != nil || !result.Found {
 			return false, err
 		}
-		return record.Intent.Key == owner.Key && record.Grant == grant && ownedReceiptMatchesCurrent(current, record), nil
+		return record.Intent.Key == owner.Key && record.Grant == grant && current.matchesOwnedReceipt(record), nil
 	}
 	return false, nil
 }
@@ -80,7 +80,7 @@ func (authority *ReplicatedCatalogAuthority) ownedMembershipGrantAuthorization(c
 // certifyOwnedPublication validates the same certified roster change as the
 // legacy publisher, but requires a separate durable group receipt and keeps
 // its original source head distinct from the actual CAS predecessor head.
-func certifyOwnedPublication(current, next *Snapshot, record groupTransitionRecord) (*Snapshot, error) {
+func (current *Snapshot) certifyOwnedPublication(next *Snapshot, record groupTransitionRecord) (*Snapshot, error) {
 	if current == nil || next == nil || !validOwnedTransitionRecord(record) ||
 		record.Receipt.ValidateSuccessor(record.Intent, record.Previous) != nil ||
 		record.Receipt.PredecessorHeadGeneration != current.Generation() || record.Receipt.CommittedHeadGeneration != next.Generation() {
@@ -91,14 +91,14 @@ func certifyOwnedPublication(current, next *Snapshot, record groupTransitionReco
 		return nil, errors.Join(err, ErrGroupTransition)
 	}
 	nextDigest, err := CatalogSnapshotDigest(next)
-	if err != nil || nextDigest != record.Receipt.CommittedHeadDigest || !ownedReceiptMatchesCurrent(next, record) {
+	if err != nil || nextDigest != record.Receipt.CommittedHeadDigest || !next.matchesOwnedReceipt(record) {
 		return nil, errors.Join(err, ErrGroupTransition)
 	}
 	if record.Receipt.Phase == TransitionPhasePreRemove {
-		if err = validateRoutingTransition(current, next); err != nil {
+		if err = current.validateRoutingTransition(next); err != nil {
 			return nil, err
 		}
-		if err = validateCertifiedReplicaReplacement(current, next, record.Grant); err != nil {
+		if err = current.validateCertifiedReplicaReplacement(next, record.Grant); err != nil {
 			return nil, err
 		}
 	} else {
@@ -113,7 +113,7 @@ func certifyOwnedPublication(current, next *Snapshot, record groupTransitionReco
 				prior.Command = descriptor.Command
 			}
 		}
-		if !ownedReceiptMatchesCurrent(current, prior) {
+		if !current.matchesOwnedReceipt(prior) {
 			return nil, ErrGroupTransition
 		}
 		var before, after ReplicatedShardDescriptor
@@ -150,15 +150,7 @@ func certifyOwnedPublication(current, next *Snapshot, record groupTransitionReco
 	if err != nil || expectedDigest != nextDigest {
 		return nil, errors.Join(err, ErrGroupTransition)
 	}
-	indexHighWater, err := advanceIndexIDHighWater(current, next)
-	if err != nil {
-		return nil, err
-	}
-	shardHighWaters, err := advanceShardGenerationHighWaters(current, next)
-	if err != nil {
-		return nil, err
-	}
-	return inheritCatalogDocuments(current, snapshotWithCatalogLineage(next, indexHighWater, shardHighWaters)), nil
+	return current.finishCatalogTransition(next)
 }
 
 func (authority *ReplicatedCatalogAuthority) publishOwnedGroupTransition(ctx context.Context, publication *groupTransitionPublication, next *Snapshot, grant membershipgrant.Grant) error {
@@ -197,7 +189,7 @@ func (authority *ReplicatedCatalogAuthority) publishOwnedGroupTransition(ctx con
 	if err = decodeTransitionDocument(extra[1].Value, id, &record, maxGroupTransitionRecordBytes); err != nil {
 		return err
 	}
-	certified, err := certifyOwnedPublication(cut.snapshot, next, record)
+	certified, err := cut.snapshot.certifyOwnedPublication(next, record)
 	if err != nil {
 		return err
 	}

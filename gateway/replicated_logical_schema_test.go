@@ -69,7 +69,7 @@ func TestReplicatedLogicalSchemaFencesAttachTransitionAndHotRoute(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if validateReplicatedCatalogTransition(snapshot, next) == nil {
+	if snapshot.validateReplicatedCatalogTransition(next) == nil {
 		t.Fatal("same-generation logical schema changed")
 	}
 	changed = descriptor
@@ -78,7 +78,7 @@ func TestReplicatedLogicalSchemaFencesAttachTransitionAndHotRoute(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if validateReplicatedCatalogTransition(snapshot, next) == nil {
+	if snapshot.validateReplicatedCatalogTransition(next) == nil {
 		t.Fatal("same-generation machine schema changed")
 	}
 	// Hot routing independently checks the compact logical field. Mutation here

@@ -90,7 +90,7 @@ func boundJointSelectivity(stats TableStatistic, paths []string, domains distrib
 // groups (exchange traffic), global groups (final output), and the busiest
 // source's partial groups. Summing shard NDVs estimates partials, never global
 // NDV: the same group can appear on every source shard.
-func distributedGroupEstimates(snap *Snapshot, bound *BoundPlan, route distribution.Route, inputRows float64) (partial, final, maxPartial float64, known bool) {
+func (snap *Snapshot) distributedGroupEstimates(bound *BoundPlan, route distribution.Route, inputRows float64) (partial, final, maxPartial float64, known bool) {
 	final = inputRows
 	if len(route.Targets) == 0 {
 		return 0, 0, 0, true

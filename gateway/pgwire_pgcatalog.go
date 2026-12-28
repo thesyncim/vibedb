@@ -130,7 +130,7 @@ func virtualPGCatalogDeps(tree *sqlast.SelectStmt) ([]string, bool) {
 // relations (such as <table>__uq_<col>) from the user-visible table list so
 // pg_class, pg_tables, and information_schema.* expose only declared user
 // tables.
-func filterGlobalIndexShadowProfiles(snapshot *Snapshot, profiles []ReplicatedTableProfile) []ReplicatedTableProfile {
+func (snapshot *Snapshot) filterGlobalIndexShadowProfiles(profiles []ReplicatedTableProfile) []ReplicatedTableProfile {
 	if snapshot == nil || len(profiles) == 0 {
 		return profiles
 	}

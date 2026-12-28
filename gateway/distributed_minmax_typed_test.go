@@ -60,7 +60,7 @@ func TestDistributedTypedMinMaxParity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Query(%q): %v", sqlText, err)
 		}
-		gotCols, gotRows := distResultStrings(res)
+		gotCols, gotRows := res.distStrings()
 		if !reflect.DeepEqual(gotCols, wantCols) || !reflect.DeepEqual(gotRows, wantRows) {
 			t.Fatalf("%q:\ngot  %v %v\nwant %v %v", sqlText, gotCols, gotRows, wantCols, wantRows)
 		}

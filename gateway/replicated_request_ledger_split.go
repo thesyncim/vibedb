@@ -21,7 +21,7 @@ func ledgerStateRange(r DurableRequestLedgerRange) replicatedstate.RequestLedger
 	return replicatedstate.RequestLedgerRange{Start: r.Start, End: r.End, Identity: requestledger.Digest(r.Identity)}
 }
 
-func ledgerBinding(s *Snapshot, r ReplicatedRoute) (replicatedstate.Binding, error) {
+func (s *Snapshot) ledgerBinding(r ReplicatedRoute) (replicatedstate.Binding, error) {
 	manifest, ok := s.Manifest(r.Distribution)
 	if !ok {
 		return replicatedstate.Binding{}, ErrReplicatedCatalog
@@ -72,7 +72,7 @@ func (p RequestLedgerSplit) prepare(base *Snapshot) (ledgerTransfer, error) {
 	}
 	// Construct the only permitted change here. No caller-supplied catalog
 	// document can use this path to bypass another transition check.
-	next := snapshotWithCatalogLineage(base, base.indexIDHighWater, base.shardGenerationHighWaters)
+	next := base.withCatalogLineage(base.indexIDHighWater, base.shardGenerationHighWaters)
 	next.generation++
 	next.planCache.Store(nil)
 	updated := make([]DurableRequestLedgerRange, 0, len(ranges)+1)
@@ -83,7 +83,7 @@ func (p RequestLedgerSplit) prepare(base *Snapshot) (ledgerTransfer, error) {
 		return t, err
 	}
 	for i, r := range [...]ReplicatedRoute{t.parent.Route, p.Left.Route, p.Right.Route} {
-		b, err := ledgerBinding(base, r)
+		b, err := base.ledgerBinding(r)
 		if err != nil || b.ClusterID != t.parent.Route.Group.ClusterID ||
 			b.ClusterIncarnation != t.parent.Route.Group.ClusterIncarnation || b.TopologyRecoveryEpoch != t.parent.Route.Group.TopologyRecoveryEpoch {
 			return t, ErrReplicatedCatalog
@@ -98,7 +98,7 @@ func (p RequestLedgerSplit) prepare(base *Snapshot) (ledgerTransfer, error) {
 	if err != nil {
 		return t, err
 	}
-	if err = validateCommittedCatalogAdvance(base, next); err != nil {
+	if err = base.validateCommittedCatalogAdvance(next); err != nil {
 		return t, err
 	}
 	t.next, t.freeze = next, cmd

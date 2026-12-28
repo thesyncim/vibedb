@@ -33,7 +33,7 @@ func TestDistributedGroupCountsSeparatePartialAndFinal(t *testing.T) {
 		t.Fatal(err)
 	}
 	route := routeBoundPlan(t, bound)
-	partial, final, busiest, known := distributedGroupEstimates(snapshot, bound, route, 12000)
+	partial, final, busiest, known := snapshot.distributedGroupEstimates(bound, route, 12000)
 	if !known || partial != 20 || final != 10 || busiest != 10 {
 		t.Fatalf("groups=%v/%v/%v known=%v", partial, final, busiest, known)
 	}
@@ -70,7 +70,7 @@ func TestDistributedFiltersUseNonRoutingStatistics(t *testing.T) {
 			t.Fatal(err)
 		}
 		route := routeBoundPlan(t, bound)
-		_, _, rows, _ := distributedEstimates(snapshot, bound, route)
+		_, _, rows, _ := snapshot.distributedEstimates(bound, route)
 		if math.Abs(rows-tc.want) > .001 {
 			t.Fatalf("%s: rows=%v want %v", tc.sql, rows, tc.want)
 		}

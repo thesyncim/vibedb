@@ -112,7 +112,7 @@ func (executor *DurableSQLRequestExecutor) PrepareDirect(ctx context.Context, ke
 	if err != nil {
 		return nil, err
 	}
-	if !handled || !preparedDirectEligibleWithPlan(lease.snapshot, singlePrepared, queries, targets) {
+	if !handled || !lease.snapshot.preparedDirectEligibleWithPlan(singlePrepared, queries, targets) {
 		return nil, ErrDurableSQLDirectIneligible
 	}
 	if contextErr := context.Cause(opctx); contextErr != nil {
@@ -122,10 +122,10 @@ func (executor *DurableSQLRequestExecutor) PrepareDirect(ctx context.Context, ke
 }
 
 func preparedDirectEligible(queries []Query, targets []ReplicatedTransactionTarget) bool {
-	return preparedDirectEligibleWithSnapshot(nil, queries, targets)
+	return (*Snapshot)(nil).preparedDirectEligible(queries, targets)
 }
 
-func computePreparedDirectUpdateExactPK(snapshot *Snapshot, statement *sqlast.Statement) bool {
+func (snapshot *Snapshot) computePreparedDirectUpdateExactPK(statement *sqlast.Statement) bool {
 	if statement == nil || statement.Kind != sqlast.KindUpdate || statement.Update == nil ||
 		statement.Update.Returning != nil || len(statement.Update.OrderBy) != 0 ||
 		statement.Update.Limit != nil {
@@ -145,8 +145,7 @@ func computePreparedDirectUpdateExactPK(snapshot *Snapshot, statement *sqlast.St
 	return replicatedSQLExactPrimaryFilter(statement.Update.Filter, profile.PrimaryKeys)
 }
 
-func directSQLMutationEligibleWithPlan(
-	snapshot *Snapshot,
+func (snapshot *Snapshot) directSQLMutationEligibleWithPlan(
 	prepared *PreparedPlan,
 	queries []Query,
 	targets []ReplicatedTransactionTarget,
@@ -181,12 +180,12 @@ func directSQLMutationEligibleWithPlan(
 	return directSQLMutationEligible(queries, targets)
 }
 
-func preparedDirectEligibleWithSnapshot(snapshot *Snapshot, queries []Query, targets []ReplicatedTransactionTarget) bool {
-	return preparedDirectEligibleWithPlan(snapshot, nil, queries, targets)
+func (snapshot *Snapshot) preparedDirectEligible(queries []Query, targets []ReplicatedTransactionTarget) bool {
+	return snapshot.preparedDirectEligibleWithPlan(nil, queries, targets)
 }
 
-func preparedDirectEligibleWithPlan(snapshot *Snapshot, prepared *PreparedPlan, queries []Query, targets []ReplicatedTransactionTarget) bool {
-	if directSQLMutationEligibleWithPlan(snapshot, prepared, queries, targets) {
+func (snapshot *Snapshot) preparedDirectEligibleWithPlan(prepared *PreparedPlan, queries []Query, targets []ReplicatedTransactionTarget) bool {
+	if snapshot.directSQLMutationEligibleWithPlan(prepared, queries, targets) {
 		return true
 	}
 	// Only an exact primary-key equality UPDATE (no scan, ORDER BY, LIMIT, or
@@ -211,7 +210,7 @@ func preparedDirectEligibleWithPlan(snapshot *Snapshot, prepared *PreparedPlan, 
 	if err != nil {
 		return false
 	}
-	return computePreparedDirectUpdateExactPK(snapshot, statement)
+	return snapshot.computePreparedDirectUpdateExactPK(statement)
 }
 
 func preparedDirectFullRowGuard(targets []ReplicatedTransactionTarget) bool {
@@ -244,7 +243,7 @@ func (executor *DurableSQLRequestExecutor) ExecutePreparedDirect(
 		return DurableSQLRequestResult{}, ErrDurableSQLRequest
 	}
 	singleTarget := [1]ReplicatedTransactionTarget{plan.Target}
-	if !preparedDirectEligibleWithSnapshot(snap, queries, singleTarget[:]) {
+	if !snap.preparedDirectEligible(queries, singleTarget[:]) {
 		return DurableSQLRequestResult{}, ErrDurableSQLRequest
 	}
 	profile, err := executor.profile(queries)

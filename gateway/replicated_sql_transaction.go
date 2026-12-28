@@ -475,10 +475,10 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 		}
 		statements[index].profile = tableProfile
 		if prepared.statement.Kind == sqlast.KindUpdate &&
-			!isReplicatedExactPKUpdate(prepared, bound, tableProfile.PrimaryKeys) {
+			!prepared.isReplicatedExactPKUpdate(bound, tableProfile.PrimaryKeys) {
 			return nil, true, ErrReplicatedSQLTransactionUnsupported
 		} else if prepared.statement.Kind == sqlast.KindDelete &&
-			!isReplicatedFinitePKDelete(prepared, bound, tableProfile.PrimaryKeys) {
+			!prepared.isReplicatedFinitePKDelete(bound, tableProfile.PrimaryKeys) {
 			return nil, true, ErrReplicatedSQLTransactionUnsupported
 		}
 		if preimageMode == replicatedSQLCommittedLeaderPreimage &&
@@ -492,9 +492,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			preimageMode = replicatedSQLLinearizablePreimage
 		}
 		if preimageMode == replicatedSQLCommittedLeaderPreimage {
-			statements[index].int64Delta, _ = preparedDirectInt64Delta(
-				snapshot, &statements[index], tableProfile,
-			)
+			statements[index].int64Delta, _ = snapshot.preparedDirectInt64Delta(&statements[index], tableProfile)
 		}
 		var conflictParameterTypes []query.ParameterType
 		if (hasComputedUpdateAssignments(&prepared.statement) && len(statements[index].int64Delta) == 0) ||
@@ -579,7 +577,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	returning := len(queries) == 1 && statements[0].prepared != nil && statements[0].prepared.statement.ReturnsRows()
 	baseMutationCount := 0
 	for statementIndex := range statements {
-		count, countErr := replicatedSQLMutationInputCount(&statements[statementIndex], returning)
+		count, countErr := statements[statementIndex].mutationInputCount(returning)
 		if countErr != nil {
 			return nil, true, countErr
 		}
@@ -630,7 +628,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 	needsReturnDocs := false
 	for statementIndex := range statements {
 		statement := &statements[statementIndex]
-		inputCount, err := replicatedSQLMutationInputCount(statement, returning)
+		inputCount, err := statement.mutationInputCount(returning)
 		if err != nil {
 			return nil, true, err
 		}
@@ -647,7 +645,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			deletedDocs   [][]byte
 		)
 		for inputOrdinal := 0; inputOrdinal < inputCount; inputOrdinal++ {
-			tuple, document, kind, inputErr := replicatedSQLMutationInput(statement, inputOrdinal)
+			tuple, document, kind, inputErr := statement.mutationInput(inputOrdinal)
 			if inputErr != nil {
 				return nil, true, inputErr
 			}
@@ -720,15 +718,9 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			missingPartial := false
 			if kind == replication.MutationPutPresent && len(statement.bound.updateAssignments) != 0 {
 				var found bool
+				oldDocument, found, err = data.readSQLDocument(ctx, resolved.Route, statement.profile, ownedKey, preimageMode)
 				if preimageMode == replicatedSQLCommittedLeaderPreimage {
-					oldDocument, found, err = readReplicatedSQLDocumentCommitted(
-						data, ctx, resolved.Route, statement.profile, ownedKey,
-					)
 					committedPreimageRead = err == nil
-				} else {
-					oldDocument, found, err = readReplicatedSQLDocument(
-						data, ctx, resolved.Route, statement.profile, ownedKey,
-					)
 				}
 				if err != nil {
 					return nil, true, err
@@ -802,9 +794,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 					return nil, true, ErrReplicatedSQLTransactionUnsupported
 				}
 				var found bool
-				oldDocument, found, err = readReplicatedSQLDocument(
-					data, ctx, resolved.Route, statement.profile, ownedKey,
-				)
+				oldDocument, found, err = data.readSQLDocument(ctx, resolved.Route, statement.profile, ownedKey, replicatedSQLLinearizablePreimage)
 				if err != nil {
 					return nil, true, err
 				}
@@ -847,9 +837,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 				(statement.bound.kind == sqlast.KindUpdate || statement.bound.kind == sqlast.KindDelete) {
 				if oldDocument == nil {
 					var readErr error
-					oldDocument, readErr = readReplicatedSQLIndexedDocument(
-						data, ctx, resolved.Route, statement.profile, ownedKey,
-					)
+					oldDocument, readErr = data.readSQLIndexedDocument(ctx, resolved.Route, statement.profile, ownedKey)
 					if readErr != nil {
 						return nil, true, readErr
 					}
@@ -900,9 +888,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 							return nil, true, ErrReplicatedSQLTransactionUnsupported
 						}
 						var found bool
-						oldDocument, found, err = readReplicatedSQLDocument(
-							data, ctx, resolved.Route, statement.profile, ownedKey,
-						)
+						oldDocument, found, err = data.readSQLDocument(ctx, resolved.Route, statement.profile, ownedKey, replicatedSQLLinearizablePreimage)
 						if err != nil {
 							return nil, true, err
 						}
@@ -934,9 +920,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 							return nil, true, ErrReplicatedSQLTransactionUnsupported
 						}
 						var found bool
-						oldDocument, found, err = readReplicatedSQLDocument(
-							data, ctx, resolved.Route, statement.profile, ownedKey,
-						)
+						oldDocument, found, err = data.readSQLDocument(ctx, resolved.Route, statement.profile, ownedKey, replicatedSQLLinearizablePreimage)
 						if err != nil {
 							return nil, true, err
 						}
@@ -953,7 +937,7 @@ func (executor *Executor) planReplicatedSQLTransactionPrepared(
 			}
 			indexEnd = len(statement.bound.globalIndexes)
 			if statement.bound.kind == sqlast.KindInsert {
-				indexStart, indexEnd = replicatedSQLGlobalIndexRange(statement, inputOrdinal)
+				indexStart, indexEnd = statement.globalIndexRange(inputOrdinal)
 			}
 			if baseMutation.Kind.StoresRow() {
 				rules := snapshot.declaredTableConstraints(statement.bound.table)

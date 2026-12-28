@@ -237,11 +237,11 @@ func TestZ9DistCBOPlannerWarmZeroAllocs(t *testing.T) {
 		t.Fatal(err)
 	}
 	stmt := prep.statement.Select
-	if _, ok := planCoordinatorDistributedPhysicalJoin(snap, stmt, profile); !ok {
+	if _, ok := snap.planCoordinatorDistributedPhysicalJoin(stmt, profile); !ok {
 		t.Fatal("expected valid plan")
 	}
 	allocs := testing.AllocsPerRun(100, func() {
-		p, ok := planCoordinatorDistributedPhysicalJoin(snap, stmt, profile)
+		p, ok := snap.planCoordinatorDistributedPhysicalJoin(stmt, profile)
 		if !ok || p.Root < 0 {
 			t.Fatal("plan failed")
 		}
@@ -266,7 +266,7 @@ func BenchmarkZ9PlanCoordinatorDistributed(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			p, ok := planCoordinatorDistributedPhysicalJoin(snap, stmt, profile)
+			p, ok := snap.planCoordinatorDistributedPhysicalJoin(stmt, profile)
 			if !ok || p.Root < 0 {
 				b.Fatal("plan failed")
 			}

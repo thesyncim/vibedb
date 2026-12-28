@@ -85,7 +85,7 @@ func (e *Executor) explainPrepared(ctx context.Context, snap *Snapshot, q Query,
 		return nil, err
 	}
 	bound := &boundPlan
-	if useGlobalIndexRead(bound) {
+	if bound.useGlobalIndexRead() {
 		giBound := bound
 		if bound.requiresShardSQLRewrite() {
 			copyBound := *bound
@@ -105,7 +105,7 @@ func (e *Executor) explainPrepared(ctx context.Context, snap *Snapshot, q Query,
 				cause: ErrDistributedPlanUnsupported,
 			}
 		}
-		route, shards, indexKeys, routeErr := globalIndexExplainRoute(giBound, profile)
+		route, shards, indexKeys, routeErr := giBound.globalIndexExplainRoute(profile)
 		if routeErr != nil {
 			return nil, routeErr
 		}
@@ -185,10 +185,10 @@ func (e *Executor) executeExplain(ctx context.Context, snap *Snapshot, q Query, 
 			ShardsFanned: res.ShardsFanned,
 		}
 	}
-	return formatExplainResult(snap, exp, analyzed), nil
+	return snap.formatExplainResult(exp, analyzed), nil
 }
 
-func formatExplainResult(snap *Snapshot, exp *Explanation, analyzed *explainAnalyzeStats) *Result {
+func (snap *Snapshot) formatExplainResult(exp *Explanation, analyzed *explainAnalyzeStats) *Result {
 	var b strings.Builder
 	if exp.PhysicalPlan != "" {
 		b.WriteString(exp.PhysicalPlan)

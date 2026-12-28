@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +27,8 @@ const (
 	sequenceDirectoryName  = "\x00sequence-directory"
 	maxSequenceDirectoryOp = 64
 )
+
+var errSequenceCatalogRequired error = sqlStateError{"0A000", "sequences need a replicated catalog, which this gateway does not have"}
 
 type clusterSequenceSnap struct {
 	index bytemap.Table[uint32]
@@ -112,7 +115,7 @@ func (c *clusterSequences) Swap(ctx context.Context, name string, prior, next se
 // the bytes the next write must replace.
 func (c *clusterSequences) load(ctx context.Context, name string) (sequence.State, []byte, error) {
 	if c.catalog == nil {
-		return sequence.State{}, nil, sqlStateError{"0A000", "sequences need a replicated catalog, which this gateway does not have"}
+		return sequence.State{}, nil, errSequenceCatalogRequired
 	}
 	raw, err := c.catalog.LoadProcedure(ctx, sequenceStorePrefix+name)
 	if err != nil || raw == nil {
@@ -478,7 +481,7 @@ func (q *sessionSequences) Sequence(name string, write bool) (*sequence.Sequence
 		}
 	}
 	name = normalizeClusterSequenceName(name)
-	staged, seq, err := s.findSequence(context.Background(), s.txDDL, name)
+	staged, seq, err := s.ddl(s.txDDL).findSequence(context.Background(), name)
 	if err != nil {
 		return nil, err
 	}
@@ -502,28 +505,23 @@ type stagedSequence struct {
 	restarted bool
 }
 
-// findSequence returns the sequence name as st's transaction sees it, st
-// being nil outside one.
-func (s *postgresSession) findSequence(ctx context.Context, st *sessionDDLState, name string) (*stagedSequence, *sequence.Sequence, error) {
-	if st != nil {
-		if e, ok := st.seqEntry(name); ok {
-			if e.staged != nil {
-				return e.staged, nil, nil
-			}
-			if e.droppedID != 0 {
-				return nil, nil, nil
-			}
+// findSequence respects a staged replacement even if the old sequence
+// of the same name was dropped in this transaction.
+func (d sessionDDL) findSequence(ctx context.Context, name string) (*stagedSequence, *sequence.Sequence, error) {
+	if e, ok := d.state.seqEntry(name); ok {
+		if e.staged != nil || e.droppedID != 0 {
+			return e.staged, nil, nil
 		}
 	}
-	if s.backend == nil {
+	if d.session.backend == nil {
 		return nil, nil, nil
 	}
-	seq, err := s.backend.clusterSequences().find(ctx, name)
+	seq, err := d.session.backend.clusterSequences().find(ctx, name)
 	return nil, seq, err
 }
 
-func (s *postgresSession) sequenceExists(st *sessionDDLState, name string) bool {
-	staged, seq, _ := s.findSequence(context.Background(), st, name)
+func (d sessionDDL) sequenceExists(name string) bool {
+	staged, seq, _ := d.findSequence(context.Background(), name)
 	return staged != nil || seq != nil
 }
 
@@ -533,40 +531,34 @@ type sequenceStateEntry struct {
 	deleted bool
 }
 
-// sequenceStates returns every sequence st's transaction sees.
-func (s *postgresSession) sequenceStates(ctx context.Context, st *sessionDDLState) ([]sequenceStateEntry, error) {
-	var (
-		entries []sequenceStateEntry
-		index   bytemap.Table[uint32]
-	)
-	if s.backend != nil {
-		if err := s.backend.clusterSequences().all(ctx, func(name string, state sequence.State) {
-			idx := uint32(len(entries))
+// sequenceStates overlays staged changes on the sorted catalog directory.
+// Keep committed entries in directory order and new names in staging order
+// so table DDL visits owned sequences in a stable order.
+func (d sessionDDL) sequenceStates(ctx context.Context) ([]sequenceStateEntry, error) {
+	var entries []sequenceStateEntry
+	if b := d.session.backend; b != nil {
+		if err := b.clusterSequences().all(ctx, func(name string, state sequence.State) {
 			entries = append(entries, sequenceStateEntry{name: name, state: state})
-			index.PutString(name, idx)
 		}); err != nil {
 			return nil, err
 		}
 	}
-	if st != nil {
-		for i := range st.seqEntries {
-			e := &st.seqEntries[i]
-			if e.droppedID != 0 {
-				if idx, ok := index.GetString(e.name); ok {
-					entries[idx].deleted = true
-				}
-			}
+	if d.state == nil {
+		return entries, nil
+	}
+	committed := len(entries)
+	for i := range d.state.seqEntries {
+		e := &d.state.seqEntries[i]
+		// Each staged name occurs once. Only the committed prefix is sorted.
+		idx := sort.Search(committed, func(j int) bool { return entries[j].name > e.name }) - 1
+		if idx >= 0 && entries[idx].name == e.name {
 			if e.staged != nil {
-				pos := e.staged.Position()
-				if idx, ok := index.GetString(e.name); ok {
-					entries[idx].state = pos
-					entries[idx].deleted = false
-				} else {
-					idx = uint32(len(entries))
-					entries = append(entries, sequenceStateEntry{name: e.name, state: pos})
-					index.PutString(e.name, idx)
-				}
+				entries[idx].state = e.staged.Position()
+			} else if e.droppedID != 0 {
+				entries[idx].deleted = true
 			}
+		} else if e.staged != nil {
+			entries = append(entries, sequenceStateEntry{name: e.name, state: e.staged.Position()})
 		}
 	}
 	return entries, nil
@@ -574,7 +566,7 @@ func (s *postgresSession) sequenceStates(ctx context.Context, st *sessionDDLStat
 
 // Sequences lists the sequences for the PostgreSQL catalogs.
 func (s *postgresSession) Sequences(ctx context.Context) ([]driver.SequenceInfo, error) {
-	states, err := s.sequenceStates(ctx, s.txDDL)
+	states, err := s.ddl(s.txDDL).sequenceStates(ctx)
 	if err != nil || len(states) == 0 {
 		return nil, err
 	}
@@ -594,24 +586,23 @@ func (s *postgresSession) Sequences(ctx context.Context) ([]driver.SequenceInfo,
 	return out, nil
 }
 
-// changeSequence alters name, in st's transaction if st is not nil. restart
-// says that change sets the position.
-func (s *postgresSession) changeSequence(ctx context.Context, st *sessionDDLState, name string, restart bool, change func(sequence.State) (sequence.State, error)) error {
-	staged, seq, err := s.findSequence(ctx, st, name)
+// changeSequence stages a replacement in a transaction. A restart also sets the position.
+func (d sessionDDL) changeSequence(ctx context.Context, name string, restart bool, change func(sequence.State) (sequence.State, error)) error {
+	staged, seq, err := d.findSequence(ctx, name)
 	if err != nil {
 		return err
 	}
 	if staged == nil && seq == nil {
 		return fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
 	}
-	if st == nil {
+	if d.state == nil {
 		return seq.Change(ctx, change)
 	}
 	next := stagedSequence{live: seq}
 	if staged != nil {
 		next = *staged
 		seq = staged.Sequence
-	} else if stored, _, err := s.backend.clusterSequences().load(ctx, name); err != nil {
+	} else if stored, _, err := d.session.backend.clusterSequences().load(ctx, name); err != nil {
 		return err
 	} else if stored.ID != 0 {
 		// Start from where other gateways left it.
@@ -626,19 +617,19 @@ func (s *postgresSession) changeSequence(ctx context.Context, st *sessionDDLStat
 	}
 	next.Sequence = sequence.New(name, state, nil)
 	next.restarted = next.restarted || restart
-	st.ensureSeqEntry(name).staged = &next
+	d.state.ensureSeqEntry(name).staged = &next
 	return nil
 }
 
-func (s *postgresSession) dropSequence(ctx context.Context, st *sessionDDLState, name string) (found bool, err error) {
-	if st == nil {
-		return s.backend.clusterSequences().drop(ctx, name, 0)
+func (d sessionDDL) dropSequence(ctx context.Context, name string) (found bool, err error) {
+	if d.state == nil {
+		return d.session.backend.clusterSequences().drop(ctx, name, 0)
 	}
-	staged, seq, err := s.findSequence(ctx, st, name)
+	staged, seq, err := d.findSequence(ctx, name)
 	if err != nil || staged == nil && seq == nil {
 		return false, err
 	}
-	e := st.ensureSeqEntry(name)
+	e := d.state.ensureSeqEntry(name)
 	e.staged = nil
 	switch {
 	case seq != nil:
@@ -651,19 +642,18 @@ func (s *postgresSession) dropSequence(ctx context.Context, st *sessionDDLState,
 	return true, nil
 }
 
-// executeSequenceDDL runs one CREATE, ALTER or DROP SEQUENCE, in st's
-// transaction if st is not nil.
-func (s *postgresSession) executeSequenceDDL(ctx context.Context, st *sessionDDLState, parsed *sqlast.Statement) error {
+// executeSequenceDDL runs one CREATE, ALTER or DROP SEQUENCE.
+func (d sessionDDL) executeSequenceDDL(ctx context.Context, parsed *sqlast.Statement) error {
 	switch {
 	case parsed.CreateSequence != nil:
-		return s.createSequence(ctx, st, parsed.CreateSequence)
+		return d.createSequence(ctx, parsed.CreateSequence)
 	case parsed.AlterSequence != nil:
 		alter := parsed.AlterSequence
 		name := normalizeClusterSequenceName(alter.Name)
-		if err := s.checkSequenceOwner(st, alter.Options); err != nil {
+		if err := d.checkSequenceOwner(alter.Options); err != nil {
 			return err
 		}
-		err := s.changeSequence(ctx, st, name, alter.Options.HasRestart, func(state sequence.State) (sequence.State, error) {
+		err := d.changeSequence(ctx, name, alter.Options.HasRestart, func(state sequence.State) (sequence.State, error) {
 			if alter.HasOwnerTo {
 				return state, nil
 			}
@@ -676,9 +666,9 @@ func (s *postgresSession) executeSequenceDDL(ctx context.Context, st *sessionDDL
 	case parsed.DropSequence != nil:
 		drop := parsed.DropSequence
 		name := normalizeClusterSequenceName(drop.Name)
-		if st != nil {
-			for i := range st.tableEntries {
-				e := &st.tableEntries[i]
+		if d.state != nil {
+			for i := range d.state.tableEntries {
+				e := &d.state.tableEntries[i]
 				if e.flags&ddlTblShadow == 0 {
 					continue
 				}
@@ -686,14 +676,14 @@ func (s *postgresSession) executeSequenceDDL(ctx context.Context, st *sessionDDL
 					return err
 				}
 			}
-		} else if snap := s.currentClusterSnapshot(); snap != nil {
+		} else if snap := d.session.currentClusterSnapshot(); snap != nil {
 			for _, profile := range snap.ReplicatedTableProfiles() {
 				if err := snap.declaredTableConstraints(profile.Table).CheckSequenceUnused(name, profile.Table); err != nil {
 					return err
 				}
 			}
 		}
-		found, err := s.dropSequence(ctx, st, name)
+		found, err := d.dropSequence(ctx, name)
 		if err == nil && !found && !drop.IfExists {
 			return fmt.Errorf("%w: %q", driver.ErrSequenceNotFound, name)
 		}
@@ -702,22 +692,18 @@ func (s *postgresSession) executeSequenceDDL(ctx context.Context, st *sessionDDL
 	return ErrMalformedRequest
 }
 
-func (s *postgresSession) createSequence(ctx context.Context, st *sessionDDLState, create *sqlast.CreateSequenceStmt) error {
+func (d sessionDDL) createSequence(ctx context.Context, create *sqlast.CreateSequenceStmt) error {
 	name := normalizeClusterSequenceName(create.Name)
 	if name == "" || strings.IndexByte(name, 0) >= 0 {
 		return fmt.Errorf("%w: invalid sequence name", driver.ErrInvalidSequenceDefinition)
 	}
-	relation := s.hasClusterRelation(name)
-	if st != nil {
-		relation = st.hasRelation(name)
-	}
-	if relation {
+	if (d.state != nil && d.state.hasRelation(name)) || (d.state == nil && d.session.hasClusterRelation(name)) {
 		if create.IfNotExists {
 			return nil
 		}
 		return fmt.Errorf("%w: relation %q already exists", driver.ErrSequenceExists, name)
 	}
-	if err := s.checkSequenceOwner(st, create.Options); err != nil {
+	if err := d.checkSequenceOwner(create.Options); err != nil {
 		return err
 	}
 	state, err := sequence.Create(create.Options, "BIGINT")
@@ -725,16 +711,15 @@ func (s *postgresSession) createSequence(ctx context.Context, st *sessionDDLStat
 		return err
 	}
 	var taken bool
-	if st == nil {
-		taken, err = s.backend.clusterSequences().create(ctx, name, state, 0)
+	if d.state == nil {
+		taken, err = d.session.backend.clusterSequences().create(ctx, name, state, 0)
 	} else {
-		staged, seq, findErr := s.findSequence(ctx, st, name)
+		staged, seq, findErr := d.findSequence(ctx, name)
 		if taken, err = staged != nil || seq != nil, findErr; err == nil && !taken {
-			if s.backend == nil || s.backend.clusterSequences().catalog == nil {
-				_, _, err = newClusterSequences(nil).load(ctx, name)
-				return err
+			if d.session.backend == nil || d.session.backend.clusterSequences().catalog == nil {
+				return errSequenceCatalogRequired
 			}
-			e := st.ensureSeqEntry(name)
+			e := d.state.ensureSeqEntry(name)
 			e.staged = &stagedSequence{Sequence: sequence.New(name, state, nil), over: e.droppedID}
 		}
 	}
@@ -752,29 +737,19 @@ func (s *postgresSession) currentClusterSnapshot() *Snapshot {
 }
 
 // checkSequenceOwner reports whether the column OWNED BY names exists.
-func (s *postgresSession) checkSequenceOwner(st *sessionDDLState, opts sqlast.SequenceOptions) error {
+func (d sessionDDL) checkSequenceOwner(opts sqlast.SequenceOptions) error {
 	if !opts.HasOwnedBy || opts.OwnedByNone {
 		return nil
 	}
-	if st != nil {
-		e, ok := st.tableEntry(opts.OwnedByTable)
+	if d.state != nil {
+		e, ok := d.state.tableEntry(opts.OwnedByTable)
 		if !ok || e.flags&ddlTblShadow == 0 {
 			return fmt.Errorf("%w: %q", driver.ErrTableNotFound, opts.OwnedByTable)
 		}
 		return e.constraints.CheckSequenceOwner(opts)
 	}
-	snap := s.currentClusterSnapshot()
-	if snap == nil {
-		return fmt.Errorf("%w: %q", driver.ErrTableNotFound, opts.OwnedByTable)
-	}
-	found := false
-	for _, profile := range snap.ReplicatedTableProfiles() {
-		if profile.Table == opts.OwnedByTable {
-			found = true
-			break
-		}
-	}
-	if !found {
+	snap := d.session.currentClusterSnapshot()
+	if _, ok := snap.replicatedTableProfile(opts.OwnedByTable); !ok {
 		return fmt.Errorf("%w: %q", driver.ErrTableNotFound, opts.OwnedByTable)
 	}
 	return snap.declaredTableConstraints(opts.OwnedByTable).CheckSequenceOwner(opts)
@@ -782,12 +757,12 @@ func (s *postgresSession) checkSequenceOwner(st *sessionDDLState, opts sqlast.Se
 
 // followTableDDL applies a table statement to the sequences its columns
 // own: they are dropped, renamed and restarted with their table.
-func (s *postgresSession) followTableDDL(ctx context.Context, st *sessionDDLState, parsed *sqlast.Statement) error {
+func (d sessionDDL) followTableDDL(ctx context.Context, parsed *sqlast.Statement) error {
 	switch {
 	case parsed.DropTable != nil:
-		return s.changeOwnedSequences(ctx, st, []string{parsed.DropTable.Table}, "", false, nil)
+		return d.changeOwnedSequences(ctx, []string{parsed.DropTable.Table}, "", false, nil)
 	case parsed.Truncate != nil && parsed.Truncate.RestartIdentity:
-		return s.changeOwnedSequences(ctx, st, parsed.Truncate.Tables, "", true, func(state sequence.State) (sequence.State, error) {
+		return d.changeOwnedSequences(ctx, parsed.Truncate.Tables, "", true, func(state sequence.State) (sequence.State, error) {
 			return state.Alter(sqlast.SequenceOptions{HasRestart: true})
 		})
 	case parsed.AlterTable != nil:
@@ -796,14 +771,14 @@ func (s *postgresSession) followTableDDL(ctx context.Context, st *sessionDDLStat
 			var err error
 			switch op := &parsed.AlterTable.Actions[i]; op.Action {
 			case sqlast.AlterDropColumn:
-				err = s.changeOwnedSequences(ctx, st, []string{table}, topLevelColumn(op.Column.Path), false, nil)
+				err = d.changeOwnedSequences(ctx, []string{table}, topLevelColumn(op.Column.Path), false, nil)
 			case sqlast.AlterRenameColumn:
-				err = s.changeOwnedSequences(ctx, st, []string{table}, topLevelColumn(op.Column.Path), false, func(state sequence.State) (sequence.State, error) {
+				err = d.changeOwnedSequences(ctx, []string{table}, topLevelColumn(op.Column.Path), false, func(state sequence.State) (sequence.State, error) {
 					state.OwnerColumn = op.NewName
 					return state, nil
 				})
 			case sqlast.AlterRenameTable:
-				err = s.changeOwnedSequences(ctx, st, []string{table}, "", false, func(state sequence.State) (sequence.State, error) {
+				err = d.changeOwnedSequences(ctx, []string{table}, "", false, func(state sequence.State) (sequence.State, error) {
 					state.OwnerTable = op.NewName
 					return state, nil
 				})
@@ -818,8 +793,8 @@ func (s *postgresSession) followTableDDL(ctx context.Context, st *sessionDDLStat
 
 // changeOwnedSequences alters the sequences that column of one of tables
 // owns, any column if it is empty. It drops them if change is nil.
-func (s *postgresSession) changeOwnedSequences(ctx context.Context, st *sessionDDLState, tables []string, column string, restart bool, change func(sequence.State) (sequence.State, error)) error {
-	states, err := s.sequenceStates(ctx, st)
+func (d sessionDDL) changeOwnedSequences(ctx context.Context, tables []string, column string, restart bool, change func(sequence.State) (sequence.State, error)) error {
+	states, err := d.sequenceStates(ctx)
 	if err != nil {
 		return err
 	}
@@ -832,9 +807,9 @@ func (s *postgresSession) changeOwnedSequences(ctx context.Context, st *sessionD
 			continue
 		}
 		if change == nil {
-			_, err = s.dropSequence(ctx, st, name)
+			_, err = d.dropSequence(ctx, name)
 		} else {
-			err = s.changeSequence(ctx, st, name, restart, change)
+			err = d.changeSequence(ctx, name, restart, change)
 		}
 		if err != nil {
 			return err
@@ -854,8 +829,8 @@ func topLevelColumn(path *sqlast.PathExpr) string {
 // the cluster's, before its rows and tables are stored: values it drew must
 // not come up again once a row may hold them. undo takes the changes back
 // when the rest of the commit fails.
-func (s *postgresSession) commitSequences(ctx context.Context, st *sessionDDLState) (undo func(), err error) {
-	c := s.backend.clusterSequences()
+func (d sessionDDL) commitSequences(ctx context.Context) (undo func(), err error) {
+	c := d.session.backend.clusterSequences()
 	var undos []func(context.Context)
 	undo = func() {
 		ctx := context.WithoutCancel(ctx)
@@ -863,8 +838,8 @@ func (s *postgresSession) commitSequences(ctx context.Context, st *sessionDDLSta
 			undos[i](ctx)
 		}
 	}
-	for i := range st.seqEntries {
-		e := &st.seqEntries[i]
+	for i := range d.state.seqEntries {
+		e := &d.state.seqEntries[i]
 		if e.staged == nil {
 			continue
 		}
@@ -908,11 +883,11 @@ func (s *postgresSession) commitSequences(ctx context.Context, st *sessionDDLSta
 
 // dropCommittedSequences removes the sequences a committed transaction
 // dropped.
-func (s *postgresSession) dropCommittedSequences(ctx context.Context, st *sessionDDLState) error {
-	for i := range st.seqEntries {
-		e := &st.seqEntries[i]
+func (d sessionDDL) dropCommittedSequences(ctx context.Context) error {
+	for i := range d.state.seqEntries {
+		e := &d.state.seqEntries[i]
 		if e.droppedID != 0 && e.staged == nil {
-			if _, err := s.backend.clusterSequences().drop(ctx, e.name, e.droppedID); err != nil {
+			if _, err := d.session.backend.clusterSequences().drop(ctx, e.name, e.droppedID); err != nil {
 				return err
 			}
 		}
@@ -921,47 +896,10 @@ func (s *postgresSession) dropCommittedSequences(ctx context.Context, st *sessio
 }
 
 func (s *postgresSession) hasClusterRelation(name string) bool {
-	if s.backend == nil {
-		return false
-	}
-	if s.backend.Executor != nil && s.backend.Executor.catalog != nil {
-		if snap := s.backend.Executor.catalog.Current(); snap != nil {
-			for _, prof := range snap.ReplicatedTableProfiles() {
-				if prof.Table == name {
-					return true
-				}
-			}
-		}
-	}
-	if s.backend.viewRegistry().hasRelation(name) {
+	if _, ok := s.currentClusterSnapshot().replicatedTableProfile(name); ok {
 		return true
 	}
-	return false
-}
-
-func seqEqFoldASCII(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		ca, cb := a[i], b[i]
-		if ca == cb {
-			continue
-		}
-		if ca|cb >= 0x80 {
-			return strings.EqualFold(a, b)
-		}
-		if ca >= 'A' && ca <= 'Z' {
-			ca += 'a' - 'A'
-		}
-		if cb >= 'A' && cb <= 'Z' {
-			cb += 'a' - 'A'
-		}
-		if ca != cb {
-			return false
-		}
-	}
-	return true
+	return s.backend != nil && s.backend.viewRegistry().hasRelation(name)
 }
 
 func normalizeClusterSequenceName(raw string) string {
@@ -971,7 +909,7 @@ func normalizeClusterSequenceName(raw string) string {
 	}
 	if idx := strings.IndexByte(s, '.'); idx > 0 {
 		schema := unquoteSequenceIdent(strings.TrimSpace(s[:idx]))
-		if seqEqFoldASCII(schema, "public") {
+		if eqFoldASCII(schema, "public") {
 			s = strings.TrimSpace(s[idx+1:])
 		}
 	}
@@ -1097,7 +1035,7 @@ func rewriteInfoSchemaSequencesSQL(sql string) (string, bool) {
 				i++
 				continue
 			}
-			if seqEqFoldASCII(schema, "information_schema") {
+			if eqFoldASCII(schema, "information_schema") {
 				j := afterSchema
 				for j < n && (sql[j] == ' ' || sql[j] == '\t' || sql[j] == '\n' || sql[j] == '\r') {
 					j++
@@ -1108,7 +1046,7 @@ func rewriteInfoSchemaSequencesSQL(sql string) (string, bool) {
 						j++
 					}
 					rel, afterRel, relOK := readIdentToken(j)
-					if relOK && seqEqFoldASCII(rel, "sequences") && (afterRel >= n || !isIdentByte(sql[afterRel])) {
+					if relOK && eqFoldASCII(rel, "sequences") && (afterRel >= n || !isIdentByte(sql[afterRel])) {
 						if !changed {
 							b.Grow(len(sql) + 16)
 							changed = true

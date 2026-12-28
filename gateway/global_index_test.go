@@ -328,9 +328,7 @@ func TestGlobalIndexFiniteDomainsBatchOneLookupPerIndexShard(t *testing.T) {
 	if bound.globalIndex == nil {
 		t.Fatal("finite global-index domain was not selected")
 	}
-	calls, keyCount, err := planGlobalIndexShardCalls(
-		bound.globalIndex, DefaultProfiles()[ClassBatch],
-	)
+	calls, keyCount, err := bound.globalIndex.planShardCalls(DefaultProfiles()[ClassBatch])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +359,7 @@ func TestGlobalIndexFiniteDomainsBatchOneLookupPerIndexShard(t *testing.T) {
 
 	profile := DefaultProfiles()[ClassBatch]
 	profile.Policy.Limits.MaxCandidateMappings = 2
-	if _, _, err := planGlobalIndexShardCalls(bound.globalIndex, profile); !errors.Is(
+	if _, _, err := bound.globalIndex.planShardCalls(profile); !errors.Is(
 		err, distribution.ErrRouteExpansionLimit,
 	) {
 		t.Fatalf("finite-domain overflow err = %v", err)
@@ -423,7 +421,7 @@ func TestPreparedReadSelectsGlobalIndexOnlyWhenBaseIsNotPointRoutable(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bound.globalIndex == nil || !useGlobalIndexRead(bound) ||
+	if bound.globalIndex == nil || !bound.useGlobalIndexRead() ||
 		bound.globalIndex.program.metadata.Name != "by_email" {
 		t.Fatalf("global index bound plan = %+v", bound.globalIndex)
 	}
@@ -438,7 +436,7 @@ func TestPreparedReadSelectsGlobalIndexOnlyWhenBaseIsNotPointRoutable(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bound.globalIndex != nil || useGlobalIndexRead(bound) {
+	if bound.globalIndex != nil || bound.useGlobalIndexRead() {
 		t.Fatalf("base point route did not retain direct fast path: %+v", bound)
 	}
 }

@@ -368,26 +368,26 @@ func TestPreparedDirectEligibleUsesPreparedPlanZeroAlloc(t *testing.T) {
 		Class:  ClassInteractive,
 	}}
 
-	if !preparedDirectEligibleWithSnapshot(snapshot, exactPKUpdate, guardTargets) {
+	if !snapshot.preparedDirectEligible(exactPKUpdate, guardTargets) {
 		t.Fatal("exact PK UPDATE should be preparedDirectEligible")
 	}
-	if preparedDirectEligibleWithSnapshot(snapshot, nonPKUpdate, guardTargets) {
+	if snapshot.preparedDirectEligible(nonPKUpdate, guardTargets) {
 		t.Fatal("non-PK UPDATE must not be preparedDirectEligible")
 	}
-	if preparedDirectEligibleWithSnapshot(snapshot, returningUpdate, guardTargets) {
+	if snapshot.preparedDirectEligible(returningUpdate, guardTargets) {
 		t.Fatal("RETURNING UPDATE must not be preparedDirectEligible")
 	}
 
 	if !raceDetectorEnabled {
 		if allocs := testing.AllocsPerRun(500, func() {
-			if !preparedDirectEligibleWithSnapshot(snapshot, exactPKUpdate, guardTargets) {
+			if !snapshot.preparedDirectEligible(exactPKUpdate, guardTargets) {
 				panic("expected eligible")
 			}
 		}); allocs != 0 {
 			t.Fatalf("preparedDirectEligibleWithSnapshot(exactPK) allocs = %.1f, want 0", allocs)
 		}
 		if allocs := testing.AllocsPerRun(500, func() {
-			if preparedDirectEligibleWithSnapshot(snapshot, nonPKUpdate, guardTargets) {
+			if snapshot.preparedDirectEligible(nonPKUpdate, guardTargets) {
 				panic("expected ineligible")
 			}
 		}); allocs != 0 {
@@ -425,7 +425,7 @@ func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 	if _, stillThere := g.txnReadLocked(7, keys[0]); stillThere {
 		t.Fatal("takeTxnReadsLocked left txnID in g.txnReads")
 	}
-	releaseTxnReadLog(taken)
+	taken.release()
 
 	// Verify large transaction (> txnReadLogLinearThreshold) promotes to O(1) index,
 	// supports pooled clone independence, and drops oversized buffers on release.
@@ -456,12 +456,12 @@ func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 	if _, found := cloned.lookup(EncodeDistributedKey("messages", "large-0")); !found {
 		t.Fatal("cloned txnReadLog invalidated after clearTxnReadsLocked")
 	}
-	releaseTxnReadLog(cloned)
+	cloned.release()
 
 	if !raceDetectorEnabled {
 		// Warm pool.
 		g.recordTxnReadLocked(1, keys[0], true, val1, now)
-		releaseTxnReadLog(g.takeTxnReadsLocked(1))
+		g.takeTxnReadsLocked(1).release()
 
 		var txnID uint64 = 1000
 		allocs := testing.AllocsPerRun(500, func() {
@@ -480,7 +480,7 @@ func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 					panic("missing handed-off read")
 				}
 			}
-			releaseTxnReadLog(reads)
+			reads.release()
 		})
 		if allocs != 0 {
 			t.Fatalf("txnReadLog small OLTP cycle allocs = %.1f, want 0", allocs)

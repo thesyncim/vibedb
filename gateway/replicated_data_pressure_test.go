@@ -54,7 +54,7 @@ func TestReplicatedDataReaderBatchesPreserveEveryPointPlacement(t *testing.T) {
 				t.Fatalf("samples=%d want=%d", len(observer.observations), len(fixture.routes))
 			}
 			for _, resolved := range fixture.routes {
-				source := replicatedDataPressureSource(fixture.snapshot, resolved.Route)
+				source := fixture.snapshot.replicatedDataPressureSource(resolved.Route)
 				matches := 0
 				for _, sample := range observer.observations {
 					if sample.Source == source && sample.Point == resolved.Point && sample.HasPoint &&
@@ -85,7 +85,7 @@ func TestReplicatedDataReaderNativeReadPublishesBoundedPressure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := replicatedDataPressureSource(reader.catalog.Current(), resolved.Route)
+	want := reader.catalog.Current().replicatedDataPressureSource(resolved.Route)
 	if observer.calls != 1 || observer.last.Source != want || observer.last.Write ||
 		len(observer.last.AccessScopes) != 0 || !observer.last.HasPoint || observer.last.Point != resolved.Point {
 		t.Fatalf("native pressure calls=%d observation=%+v want_source=%+v",
@@ -144,16 +144,16 @@ func TestReplicatedDataPressureSourceSurvivesALaterManifestVersion(t *testing.T)
 		}
 		return route
 	}
-	want := replicatedDataPressureSource(current, resolve(current))
+	want := current.replicatedDataPressureSource(resolve(current))
 	if want == (autosplit.SourceIdentity{}) || want.RoutingVersion != manifest.Version() {
 		t.Fatalf("current source=%+v", want)
 	}
-	if got := replicatedDataPressureSource(lagged, resolve(lagged)); got != want {
+	if got := lagged.replicatedDataPressureSource(resolve(lagged)); got != want {
 		t.Fatalf("trailing fence source=%+v want=%+v", got, want)
 	}
 	ahead := resolve(current)
 	ahead.Command.RoutingVersion++
-	if got := replicatedDataPressureSource(current, ahead); got != (autosplit.SourceIdentity{}) {
+	if got := current.replicatedDataPressureSource(ahead); got != (autosplit.SourceIdentity{}) {
 		t.Fatalf("a route ahead of the manifest was attributed: %+v", got)
 	}
 }

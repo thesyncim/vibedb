@@ -84,7 +84,7 @@ func TestBindParticipantColumnPageZeroAllocs(t *testing.T) {
 	if !ok {
 		t.Fatal("failed to encode after key")
 	}
-	if err := bindParticipantColumnPage(&pld, after, 1024); err != nil {
+	if err := pld.bind(after, 1024); err != nil {
 		t.Fatal(err)
 	}
 	wantSQL := `SELECT "id", "status", "amount" FROM "orders" WHERE ("id" > ?) ORDER BY "id" LIMIT 1024`
@@ -93,7 +93,7 @@ func TestBindParticipantColumnPageZeroAllocs(t *testing.T) {
 	}
 	allocs := testing.AllocsPerRun(100, func() {
 		pld.prepareSQL("orders", []string{"id"}, []string{"id", "status", "amount"}, 1024)
-		if err := bindParticipantColumnPage(&pld, after, 1024); err != nil {
+		if err := pld.bind(after, 1024); err != nil {
 			t.Fatal(err)
 		}
 	})

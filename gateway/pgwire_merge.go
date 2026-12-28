@@ -13,7 +13,6 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	driver "github.com/thesyncim/vibedb/sql/driver"
 	"github.com/thesyncim/vibedb/store"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // preparedMergePlan is a MERGE compiled for the cluster: how to read its
@@ -196,7 +195,7 @@ func compileClusterMergePlan(
 				}
 			}
 			if len(m.SourceColumns) != 0 {
-				for _, column := range mergeTable(snap, m.SourceTable).Columns {
+				for _, column := range snap.mergeTable(m.SourceTable).Columns {
 					plan.sourceColumns = append(plan.sourceColumns, column.Name)
 				}
 				if len(plan.sourceColumns) != len(m.SourceColumns) {
@@ -266,7 +265,7 @@ func compileClusterMergePlan(
 	types := driver.RelationTypes{{Name: targetAlias, Table: m.TargetTable, Columns: columns}, srcResolver}
 
 	var err error
-	if plan.shared, err = driver.CompileMerge(m, mergeTable(snap, m.TargetTable), types, columnTypes, parameterTypes, now); err != nil {
+	if plan.shared, err = driver.CompileMerge(m, snap.mergeTable(m.TargetTable), types, columnTypes, parameterTypes, now); err != nil {
 		return nil, err
 	}
 
@@ -686,7 +685,7 @@ func (s *DistributedTxSession) execPreparedMerge(
 }
 
 // mergeTable describes a declared table's columns to the shared plan.
-func mergeTable(snap *Snapshot, table string) (t driver.MergeTable) {
+func (snap *Snapshot) mergeTable(table string) (t driver.MergeTable) {
 	info, _ := snap.declaredTableInfo(table)
 	for i := range info.Columns {
 		if name := strings.TrimPrefix(info.Columns[i].Path, "/"); name != "" && !strings.Contains(name, "/") {
@@ -694,28 +693,6 @@ func mergeTable(snap *Snapshot, table string) (t driver.MergeTable) {
 		}
 	}
 	return t
-}
-
-func tableMetaFromSnapshot(snap *Snapshot, table string) (pkPointers []string, pkColumns []string, maxDocBytes int) {
-	pkPointers = []string{"/id"}
-	maxDocBytes = defaultDistributedMaxDocBytes
-	if snap != nil {
-		if entry, ok := snap.replicatedTableAtBytes(byteview.Bytes(table)); ok {
-			if profile, ok := snap.replicatedTableProfileAt(entry); ok {
-				if len(profile.PrimaryKeys) > 0 {
-					pkPointers = profile.PrimaryKeys
-				}
-				if profile.MaxDocumentBytes > 0 {
-					maxDocBytes = int(profile.MaxDocumentBytes)
-				}
-			}
-		}
-	}
-	pkColumns = make([]string, len(pkPointers))
-	for i, ptr := range pkPointers {
-		pkColumns[i] = unescapePointerColumn(ptr)
-	}
-	return pkPointers, pkColumns, maxDocBytes
 }
 
 func sliceMergeArgs(args []any, base, count int) []any {

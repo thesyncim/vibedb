@@ -39,7 +39,7 @@ func BenchmarkFilterGlobalIndexShadowProfiles(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		out := filterGlobalIndexShadowProfiles(snap, profiles)
+		out := snap.filterGlobalIndexShadowProfiles(profiles)
 		if len(out) != len(profiles) {
 			b.Fatalf("len=%d", len(out))
 		}

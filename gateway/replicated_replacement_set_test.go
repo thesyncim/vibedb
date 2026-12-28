@@ -37,7 +37,7 @@ func newReplacementSetFixture(t *testing.T) (*ReplicatedCatalogAuthority, *catal
 	if err != nil {
 		t.Fatal(err)
 	}
-	current, err = initialCatalogState(current)
+	current, err = current.initialCatalogState()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,8 +60,8 @@ func newReplacementSetFixture(t *testing.T) (*ReplicatedCatalogAuthority, *catal
 		grant, nextManifest, target, command := testCertifiedReplicaReplacement(t, current, descriptor)
 		for i, shard := range current.replicatedShards {
 			if shard.group == grant.Group {
-				grant.InitialRosterDigest = replicatedCatalogInitialRosterDigest(current, i)
-				grant.InitialDescriptorDigest = replicatedCatalogInitialDescriptorDigest(current, i)
+				grant.InitialRosterDigest = current.replicatedCatalogInitialRosterDigest(i)
+				grant.InitialDescriptorDigest = current.replicatedCatalogInitialDescriptorDigest(i)
 			}
 		}
 		if err := authority.PublishMembershipGrant(t.Context(), grant); err != nil {

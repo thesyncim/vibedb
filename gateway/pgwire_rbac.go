@@ -683,7 +683,7 @@ func (p *postgresRBACControlStatement) Exec(ctx context.Context, args []any) (re
 	validator := driver.RBACObjectValidator{
 		RelationExists: s.hasClusterRelation,
 		SequenceExists: func(name string) bool {
-			return s.sequenceExists(nil, name)
+			return s.ddl(nil).sequenceExists(name)
 		},
 		SchemaExists: func(name string) bool {
 			return strings.EqualFold(name, "public")
