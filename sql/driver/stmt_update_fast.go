@@ -118,6 +118,85 @@ func (p *Prepared) validateFastIntUpdate(
 	return upd, &upd.Assignments[0], c, c.db, true
 }
 
+type fastIntUpdatePlan struct {
+	entry       fastIntUpdateColEntry
+	op          durable.FieldDeltaOp
+	rawOp       durable.FieldDeltaOp
+	pkParamIdx  int
+	valParamIdx int // -1 when operand is literal
+	literal     int64
+	paramCount  int
+	eligible    bool
+}
+
+func (pl *fastIntUpdatePlan) operand(params [2]int64) int64 {
+	if pl.valParamIdx >= 0 {
+		return params[pl.valParamIdx]
+	}
+	return pl.literal
+}
+
+func resolveFastIntUpdatePlan(
+	s *stmt,
+	upd *sqlast.UpdateStmt,
+	assign *sqlast.UpdateAssignment,
+	tableName, targetCol string,
+	db *database,
+	tbl *table,
+	epoch *catalogLayoutEpoch,
+	paramCount int,
+) *fastIntUpdatePlan {
+	if db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName) {
+		return nil
+	}
+	pl := s.fastUpd
+	if pl != nil && pl.entry.meta == tbl.meta && pl.entry.epoch == epoch &&
+		pl.entry.tbl == tbl && pl.paramCount == paramCount && pl.entry.table == tableName {
+		if !pl.eligible {
+			return nil
+		}
+		return pl
+	}
+	if pl == nil {
+		pl = new(fastIntUpdatePlan)
+		s.fastUpd = pl
+	}
+	*pl = fastIntUpdatePlan{
+		entry: fastIntUpdateColEntry{
+			table: tableName,
+			meta:  tbl.meta,
+			epoch: epoch,
+			tbl:   tbl,
+		},
+		valParamIdx: -1,
+		paramCount:  paramCount,
+	}
+	if db.hasReferencingForeignKeysLocked(tableName) {
+		return nil
+	}
+	entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
+	if !cached {
+		var ok bool
+		entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
+		if !ok {
+			return nil
+		}
+		fastIntUpdateCache.store(entry)
+	}
+	rawOp, pkParamIdx, valParamIdx, literal, ok := compileFastIntUpdateOperands(upd, assign, entry, paramCount)
+	if !ok {
+		return nil
+	}
+	pl.entry = entry
+	pl.rawOp = rawOp
+	pl.op = rawOp.Within(entry.bits)
+	pl.pkParamIdx = pkParamIdx
+	pl.valParamIdx = valParamIdx
+	pl.literal = literal
+	pl.eligible = true
+	return pl
+}
+
 // ExecDirectPGv3Int64 executes an eligible single-PK UPDATE of one unindexed
 // top-level NOT NULL integer column (`SET col = col + $k`, `SET col = col + lit`,
 // `SET col = col - lit`, `SET col = $v`, or `SET col = lit WHERE pk = $p`)
@@ -134,6 +213,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 	if !ok {
 		return 0, false, nil
 	}
+	s := p.statement
 	tableName := upd.Table
 	targetCol := assign.Column
 	for {
@@ -147,29 +227,14 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			db.mu.RUnlock()
 			return 0, false, nil
 		}
-		if db.hasReferencingForeignKeysLocked(tableName) ||
-			(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
-			db.mu.RUnlock()
-			return 0, false, nil
-		}
 		epoch := db.layoutEpoch.Load()
-		entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
-		if !cached {
-			var ok bool
-			entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
-			if !ok {
-				db.mu.RUnlock()
-				return 0, false, nil
-			}
-			fastIntUpdateCache.store(entry)
-		}
-		op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params, paramCount)
-		if !ok {
+		pl := resolveFastIntUpdatePlan(s, upd, assign, tableName, targetCol, db, tbl, epoch, paramCount)
+		if pl == nil {
 			db.mu.RUnlock()
 			return 0, false, nil
 		}
-		op = op.Within(entry.bits)
-		pkKey := orderedkey.AppendInt64Ascending(c.pointKeyRaw[:0], params[pkParamIdx])
+		operand := pl.operand(params)
+		pkKey := orderedkey.AppendInt64Ascending(c.pointKeyRaw[:0], params[pl.pkParamIdx])
 		c.pointKeyRaw = pkKey
 		if len(pkKey) == 0 {
 			db.mu.RUnlock()
@@ -183,11 +248,11 @@ func (p *Prepared) ExecDirectPGv3Int64(
 		if tbl.directCombiner.shouldQueue(tbl) {
 			req := directWriteReqPool.Get()
 			req.kind = directWriteUpdate
-			req.tableName = entry.table
+			req.tableName = pl.entry.table
 			req.epoch = epoch
 			req.key = pkKey
-			req.fieldKey = entry.fieldKey
-			req.op = op
+			req.fieldKey = pl.entry.fieldKey
+			req.op = pl.op
 			req.operand = operand
 			var retry bool
 			h, updated, retry, derr = db.submitDirectWrite(tbl, req)
@@ -199,7 +264,7 @@ func (p *Prepared) ExecDirectPGv3Int64(
 			db.mu.list(tbl.collection)
 			tbl.collection.HoldAcks()
 			before := tbl.collection.LatestGeneration()
-			h, updated, derr = tbl.collection.UpdateJSONIntFieldDirect(pkKey, entry.fieldKey, op, operand)
+			h, updated, derr = tbl.collection.UpdateJSONIntFieldDirect(pkKey, pl.entry.fieldKey, pl.op, operand)
 			drainNow := h && ((updated && derr == nil) || (derr != nil && collectionMutationPublished(tbl.collection, before, derr))) &&
 				!tbl.conflicts.recordWriteNoActiveAtomic() && db.enqueuePendingConflict(tbl, pkKey, nil, 0)
 			ack := tbl.releaseTable()
@@ -285,37 +350,28 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		db.mu.RUnlock()
 		return false
 	}
-	if db.hasReferencingForeignKeysLocked(tableName) ||
-		(db.rangeIdx != nil && db.rangeIdx.hasExcludes(tableName)) {
+	epoch := db.layoutEpoch.Load()
+	pl := resolveFastIntUpdatePlan(p.statement, upd, assign, tableName, targetCol, db, tbl, epoch, paramCount)
+	if pl == nil {
 		db.mu.RUnlock()
 		return false
 	}
-	epoch := db.layoutEpoch.Load()
-	entry, cached := fastIntUpdateCache.lookup(tableName, targetCol, tbl.meta, epoch, tbl)
-	if !cached {
-		var ok bool
-		entry, ok = validateFastIntUpdateCol(tableName, targetCol, tbl, epoch)
-		if !ok {
-			db.mu.RUnlock()
-			return false
-		}
-		fastIntUpdateCache.store(entry)
-	}
+	spare := 64 - pl.entry.bits
 	for i := range k {
-		op, pkParamIdx, operand, ok := matchFastIntUpdateOperands(upd, assign, entry, params[i], paramCount)
-		if spare := 64 - entry.bits; !ok || op == durable.FieldDeltaSetInt64 && operand<<spare>>spare != operand {
+		operand := pl.operand(params[i])
+		if pl.rawOp == durable.FieldDeltaSetInt64 && operand<<spare>>spare != operand {
 			db.mu.RUnlock()
 			return false
 		}
 		var pkKey []byte
 		if i < inlineCap {
-			pkKey = orderedkey.AppendInt64Ascending(scratch.keys[i][:0], params[i][pkParamIdx])
+			pkKey = orderedkey.AppendInt64Ascending(scratch.keys[i][:0], params[i][pl.pkParamIdx])
 		} else {
 			if extraKeySlab == nil {
 				extraKeySlab = make([]byte, (k-inlineCap)*32)
 			}
 			off := (i - inlineCap) * 32
-			pkKey = orderedkey.AppendInt64Ascending(extraKeySlab[off:off:off+32], params[i][pkParamIdx])
+			pkKey = orderedkey.AppendInt64Ascending(extraKeySlab[off:off:off+32], params[i][pl.pkParamIdx])
 		}
 		if len(pkKey) == 0 {
 			db.mu.RUnlock()
@@ -323,8 +379,8 @@ func (p *Prepared) ExecDirectPGv3Int64Batch(
 		}
 		ops[i] = durable.FieldDeltaBatchOp{
 			Key:      pkKey,
-			FieldKey: entry.fieldKey,
-			Op:       op.Within(entry.bits),
+			FieldKey: pl.entry.fieldKey,
+			Op:       pl.op,
 			Operand:  operand,
 		}
 	}
@@ -464,91 +520,90 @@ func validateFastIntUpdateCol(
 	}, true
 }
 
-func matchFastIntUpdateOperands(
+func compileFastIntUpdateOperands(
 	upd *sqlast.UpdateStmt,
 	assign *sqlast.UpdateAssignment,
 	entry fastIntUpdateColEntry,
-	params [2]int64,
 	paramCount int,
-) (op durable.FieldDeltaOp, pkParamIdx int, operand int64, ok bool) {
+) (op durable.FieldDeltaOp, pkParamIdx int, valParamIdx int, literal int64, ok bool) {
 	where := upd.Filter.Where
 	if where.Kind != sqlast.ExprCompare || where.Op != sqlast.OpEq ||
 		where.Subquery != nil || where.Path == nil || where.RightPath != nil {
-		return 0, 0, 0, false
+		return 0, 0, -1, 0, false
 	}
 	var pbuf [128]byte
 	if string(where.Path.AppendPointer(pbuf[:0])) != entry.pkPath {
-		return 0, 0, 0, false
+		return 0, 0, -1, 0, false
 	}
 	if where.Value.Kind != sqlast.OperandParam || where.Value.Ordinal < 0 || where.Value.Ordinal >= paramCount {
-		return 0, 0, 0, false
+		return 0, 0, -1, 0, false
 	}
 	pkParamIdx = where.Value.Ordinal
 
 	switch assign.Value.Kind {
 	case sqlast.OperandParam:
 		if assign.Value.Ordinal < 0 || assign.Value.Ordinal >= paramCount {
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
 		if max(pkParamIdx, assign.Value.Ordinal)+1 != paramCount {
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
-		return durable.FieldDeltaSetInt64, pkParamIdx, params[assign.Value.Ordinal], true
+		return durable.FieldDeltaSetInt64, pkParamIdx, assign.Value.Ordinal, 0, true
 	case sqlast.OperandNumber:
 		if pkParamIdx+1 != paramCount {
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
 		v, err := strconv.ParseInt(assign.Value.Text, 10, 64)
 		if err != nil {
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
-		return durable.FieldDeltaSetInt64, pkParamIdx, v, true
+		return durable.FieldDeltaSetInt64, pkParamIdx, -1, v, true
 	case sqlast.OperandExpression:
 		expr := assign.Expr
 		if expr == nil || expr.Kind != sqlast.ScalarBinary ||
 			(expr.Op != sqlast.ScalarAdd && expr.Op != sqlast.ScalarSubtract) {
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
 		if expr.Left == nil || expr.Left.Kind != sqlast.ScalarPath || expr.Left.Path == nil {
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
 		var lpbuf [128]byte
 		if string(expr.Left.Path.AppendPointer(lpbuf[:0])) != entry.colPath {
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
 		if expr.Right == nil || expr.Right.Kind != sqlast.ScalarLiteral {
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
 		rhs := expr.Right.Value
 		switch rhs.Kind {
 		case sqlast.OperandNumber:
 			if pkParamIdx+1 != paramCount {
-				return 0, 0, 0, false
+				return 0, 0, -1, 0, false
 			}
 			delta, err := strconv.ParseInt(rhs.Text, 10, 64)
 			if err != nil {
-				return 0, 0, 0, false
+				return 0, 0, -1, 0, false
 			}
 			if expr.Op == sqlast.ScalarSubtract {
 				if delta == math.MinInt64 {
-					return 0, 0, 0, false
+					return 0, 0, -1, 0, false
 				}
 				delta = -delta
 			}
-			return durable.FieldDeltaAddInt64, pkParamIdx, delta, true
+			return durable.FieldDeltaAddInt64, pkParamIdx, -1, delta, true
 		case sqlast.OperandParam:
 			if expr.Op != sqlast.ScalarAdd || rhs.Ordinal < 0 || rhs.Ordinal >= paramCount {
-				return 0, 0, 0, false
+				return 0, 0, -1, 0, false
 			}
 			if max(pkParamIdx, rhs.Ordinal)+1 != paramCount {
-				return 0, 0, 0, false
+				return 0, 0, -1, 0, false
 			}
-			return durable.FieldDeltaAddInt64, pkParamIdx, params[rhs.Ordinal], true
+			return durable.FieldDeltaAddInt64, pkParamIdx, rhs.Ordinal, 0, true
 		default:
-			return 0, 0, 0, false
+			return 0, 0, -1, 0, false
 		}
 	default:
-		return 0, 0, 0, false
+		return 0, 0, -1, 0, false
 	}
 }
 

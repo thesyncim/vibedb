@@ -312,6 +312,104 @@ func TestExecDirectPGv3Int64Batch(t *testing.T) {
 	}
 }
 
+func TestFastIntUpdateStmtPlanCacheAndFKInvalidation(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "upd_plan_cache.db")
+	db, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sess, err := db.NewSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	for _, q := range []string{
+		`CREATE TABLE parent (id INT PRIMARY KEY, val INT2 NOT NULL)`,
+		`INSERT INTO parent (id, val) VALUES (1, 10)`,
+	} {
+		if _, err := sess.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	updAdd, err := sess.Prepare(ctx, `UPDATE parent SET val = val + 1 WHERE id = $1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updAdd.Close()
+	updSet, err := sess.Prepare(ctx, `UPDATE parent SET val = $1 WHERE id = $2`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer updSet.Close()
+
+	aff, ok, err := updAdd.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
+	if err != nil || !ok || aff != 1 {
+		t.Fatalf("first updAdd = (%d, %v, %v), want (1, true, nil)", aff, ok, err)
+	}
+	pl1 := updAdd.statement.fastUpd
+	if pl1 == nil || !pl1.eligible {
+		t.Fatalf("expected eligible cached plan on stmt, got %+v", pl1)
+	}
+	epoch1 := pl1.entry.epoch
+
+	// Repeated call reuses the same cached plan pointer with 0 allocs.
+	allocs := testing.AllocsPerRun(10, func() {
+		a, h, e := updAdd.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
+		if e != nil || !h || a != 1 {
+			t.Fatalf("warm updAdd = (%d, %v, %v)", a, h, e)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("warm updAdd allocs = %.2f, want 0", allocs)
+	}
+	if updAdd.statement.fastUpd != pl1 {
+		t.Fatal("expected stmt.fastUpd pointer reuse across calls in same epoch")
+	}
+
+	// Batch INT2 SET overflow must still decline via rawOp check.
+	out := make([]int64, 2)
+	errs := make([]error, 2)
+	if handled := updSet.ExecDirectPGv3Int64Batch(ctx, [][2]int64{{100, 1}, {40000, 1}}, 2, out, errs); handled {
+		t.Fatal("expected INT2 SET batch overflow to decline")
+	}
+
+	// Adding a referencing FK bumps layoutEpoch and invalidates cached plan.
+	if _, err := sess.Exec(ctx, `CREATE TABLE child (id INT PRIMARY KEY, pid INT REFERENCES parent(id))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := updAdd.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1); err != nil || ok {
+		t.Fatalf("updAdd with referencing FK = (%v, %v), want (false, nil)", ok, err)
+	}
+	if updAdd.statement.fastUpd == nil || updAdd.statement.fastUpd.eligible || updAdd.statement.fastUpd.entry.epoch == epoch1 {
+		t.Fatalf("expected ineligible refreshed plan after FK add, got %+v", updAdd.statement.fastUpd)
+	}
+
+	// Dropping the child table re-enables the direct plan on the next epoch.
+	if _, err := sess.Exec(ctx, `DROP TABLE child`); err != nil {
+		t.Fatal(err)
+	}
+	aff, ok, err = updAdd.ExecDirectPGv3Int64(ctx, [2]int64{1, 0}, 1)
+	if err != nil || !ok || aff != 1 {
+		t.Fatalf("updAdd after FK drop = (%d, %v, %v), want (1, true, nil)", aff, ok, err)
+	}
+	if !updAdd.statement.fastUpd.eligible {
+		t.Fatal("expected eligible plan after FK drop")
+	}
+
+	// Close must clear the cached plan so closed statements retain nothing.
+	st := updAdd.statement
+	if err := updAdd.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if st.fastUpd != nil {
+		t.Fatal("expected stmt.fastUpd cleared on Close")
+	}
+}
+
 func BenchmarkExecDirectPGv3Int64(b *testing.B) {
 	prev := pageio.EffectiveWALSyncMethod()
 	if err := pageio.SetDefaultWALSyncMethod(pageio.WALSyncFsync); err != nil {
