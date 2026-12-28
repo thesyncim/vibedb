@@ -28,7 +28,7 @@ func (r *Repository) Capacity(ctx context.Context, descriptor Descriptor) (Artif
 	if r.closed {
 		return ArtifactCapacity{}, ErrRepository
 	}
-	record := r.records[descriptor.ArtifactHash]
+	record := r.recordGetLocked(descriptor.ArtifactHash)
 	if record == nil || record.descriptor != descriptor {
 		return ArtifactCapacity{}, ErrStaleFence
 	}

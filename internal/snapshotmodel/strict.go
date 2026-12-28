@@ -138,10 +138,7 @@ func (s *sim) observerWait() int64 {
 }
 
 func (s *sim) pairCut(a, b int) bool {
-	if a > b {
-		a, b = b, a
-	}
-	return s.cuts[[2]int{a, b}]
+	return s.cuts[s.cutIndex(a, b)]
 }
 
 // sendPair delivers a clock-protocol message from node a to node b, or
@@ -375,7 +372,8 @@ func (s *sim) strictConfirm(from int, c hlc.Timestamp, done func()) {
 		})
 		return
 	}
-	got := make(map[int]bool)
+	got := make([]bool, len(s.nodes))
+	gotCount := 0
 	finished := false
 	start := s.now
 	confirm := func(q int) {
@@ -383,7 +381,8 @@ func (s *sim) strictConfirm(from int, c hlc.Timestamp, done func()) {
 			return
 		}
 		got[q] = true
-		if 2*len(got) > len(s.nodes) {
+		gotCount++
+		if 2*gotCount > len(s.nodes) {
 			finished = true
 			s.confirmWaits = append(s.confirmWaits, s.now-start)
 			done()

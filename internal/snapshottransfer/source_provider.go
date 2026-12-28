@@ -55,6 +55,16 @@ type sourceExportWorkspace struct {
 
 const maxFailedExportPinTombstones = 128
 
+type exportPinEntry struct {
+	req SourceControlRequest
+	pin *retainedExportPin
+}
+
+type failedExportPin struct {
+	req SourceControlRequest
+	err error
+}
+
 // RetainedSourceExportProvider binds source export to one retained local RF3
 // member and one enrolled target. It owns the bounded artifact repository and
 // a fixed workspace pool; the hot export path does not allocate chunk buffers.
@@ -70,12 +80,11 @@ type RetainedSourceExportProvider struct {
 	// pins keeps one active cut per exact export request. A short RPC deadline
 	// must not mint a newer applied index and abandon the bytes already written.
 	// Only live pins count against options.MaxConcurrent.
-	pins map[SourceControlRequest]*retainedExportPin
-	// failedPins keeps a bounded FIFO ring of permanent export failure tombstones
-	// so exact retries return their terminal error without consuming live
-	// MaxConcurrent slots.
-	failedPins      map[SourceControlRequest]error
-	failedPinRing   []SourceControlRequest
+	pins []exportPinEntry
+	// failedPinRing keeps a bounded FIFO ring of permanent export failure
+	// tombstones so exact retries return their terminal error without consuming
+	// live MaxConcurrent slots.
+	failedPinRing   []failedExportPin
 	failedPinCursor int
 }
 
@@ -466,6 +475,31 @@ func (provider *RetainedSourceExportProvider) retainPlan() (*Repository, *migrat
 // checkoutExportPin reserves the exact request before creating a new cut.
 // This makes same-request exclusion atomic and bounds retained cuts even when
 // every export is canceled before its first repository write.
+func (provider *RetainedSourceExportProvider) findPinLocked(request SourceControlRequest) (*retainedExportPin, int) {
+	for i := range provider.pins {
+		if provider.pins[i].req == request {
+			return provider.pins[i].pin, i
+		}
+	}
+	return nil, -1
+}
+
+func (provider *RetainedSourceExportProvider) deletePinAtLocked(idx int) {
+	last := len(provider.pins) - 1
+	provider.pins[idx] = provider.pins[last]
+	provider.pins[last] = exportPinEntry{}
+	provider.pins = provider.pins[:last]
+}
+
+func (provider *RetainedSourceExportProvider) failedPinErrLocked(request SourceControlRequest) error {
+	for i := range provider.failedPinRing {
+		if provider.failedPinRing[i].req == request {
+			return provider.failedPinRing[i].err
+		}
+	}
+	return nil
+}
+
 func (provider *RetainedSourceExportProvider) checkoutExportPin(
 	request SourceControlRequest,
 ) (*retainedExportPin, bool, error) {
@@ -474,10 +508,10 @@ func (provider *RetainedSourceExportProvider) checkoutExportPin(
 	if provider.closed || provider.repository == nil {
 		return nil, false, ErrSourceControl
 	}
-	if terminalErr := provider.failedPins[request]; terminalErr != nil {
+	if terminalErr := provider.failedPinErrLocked(request); terminalErr != nil {
 		return nil, false, terminalErr
 	}
-	if pin := provider.pins[request]; pin != nil {
+	if pin, _ := provider.findPinLocked(request); pin != nil {
 		if pin.busy || pin.snapshot == nil {
 			return nil, false, ErrBound
 		}
@@ -487,11 +521,8 @@ func (provider *RetainedSourceExportProvider) checkoutExportPin(
 	if len(provider.pins) >= provider.options.MaxConcurrent {
 		return nil, false, ErrBound
 	}
-	if provider.pins == nil {
-		provider.pins = make(map[SourceControlRequest]*retainedExportPin, provider.options.MaxConcurrent)
-	}
 	pin := &retainedExportPin{busy: true}
-	provider.pins[request] = pin
+	provider.pins = append(provider.pins, exportPinEntry{req: request, pin: pin})
 	return pin, false, nil
 }
 
@@ -505,7 +536,7 @@ func (provider *RetainedSourceExportProvider) failExportPin(
 	terminalErr error,
 ) error {
 	provider.mu.Lock()
-	pin := provider.pins[request]
+	pin, idx := provider.findPinLocked(request)
 	if pin == nil || pin != expected {
 		provider.mu.Unlock()
 		return nil
@@ -517,7 +548,7 @@ func (provider *RetainedSourceExportProvider) failExportPin(
 	snapshot := pin.snapshot
 	pin.snapshot = nil
 	pin.busy = false
-	delete(provider.pins, request)
+	provider.deletePinAtLocked(idx)
 	if terminalErr != nil {
 		provider.recordFailedPinLocked(request, terminalErr)
 	}
@@ -532,23 +563,21 @@ func (provider *RetainedSourceExportProvider) recordFailedPinLocked(
 	request SourceControlRequest,
 	terminalErr error,
 ) {
-	if provider.failedPins == nil {
-		provider.failedPins = make(map[SourceControlRequest]error)
-		provider.failedPinRing = make([]SourceControlRequest, 0, maxFailedExportPinTombstones)
+	if provider.failedPinRing == nil {
+		provider.failedPinRing = make([]failedExportPin, 0, maxFailedExportPinTombstones)
 	}
-	if _, exists := provider.failedPins[request]; exists {
-		provider.failedPins[request] = terminalErr
-		return
+	for i := range provider.failedPinRing {
+		if provider.failedPinRing[i].req == request {
+			provider.failedPinRing[i].err = terminalErr
+			return
+		}
 	}
 	if len(provider.failedPinRing) < maxFailedExportPinTombstones {
-		provider.failedPinRing = append(provider.failedPinRing, request)
+		provider.failedPinRing = append(provider.failedPinRing, failedExportPin{req: request, err: terminalErr})
 	} else {
-		evicted := provider.failedPinRing[provider.failedPinCursor]
-		delete(provider.failedPins, evicted)
-		provider.failedPinRing[provider.failedPinCursor] = request
+		provider.failedPinRing[provider.failedPinCursor] = failedExportPin{req: request, err: terminalErr}
 		provider.failedPinCursor = (provider.failedPinCursor + 1) % maxFailedExportPinTombstones
 	}
-	provider.failedPins[request] = terminalErr
 }
 
 func permanentSourceExportFailure(err error) bool {
@@ -567,7 +596,8 @@ func (provider *RetainedSourceExportProvider) publishExportPin(
 ) bool {
 	provider.mu.Lock()
 	defer provider.mu.Unlock()
-	if provider.closed || provider.pins[request] != pin || !pin.busy || pin.snapshot != nil {
+	cur, _ := provider.findPinLocked(request)
+	if provider.closed || cur != pin || !pin.busy || pin.snapshot != nil {
 		return false
 	}
 	pin.snapshot = snapshot
@@ -582,8 +612,8 @@ func (provider *RetainedSourceExportProvider) dropExportPin(
 		return
 	}
 	provider.mu.Lock()
-	if provider.pins[request] == pin {
-		delete(provider.pins, request)
+	if cur, idx := provider.findPinLocked(request); cur == pin {
+		provider.deletePinAtLocked(idx)
 	}
 	provider.mu.Unlock()
 }
@@ -596,7 +626,7 @@ func (provider *RetainedSourceExportProvider) idleExportPin(
 		return
 	}
 	provider.mu.Lock()
-	if provider.pins[request] == pin {
+	if cur, _ := provider.findPinLocked(request); cur == pin {
 		pin.busy = false
 	}
 	provider.mu.Unlock()
@@ -610,7 +640,7 @@ func (provider *RetainedSourceExportProvider) claimIdleExportPin(
 	if provider.closed || provider.repository == nil {
 		return nil, ErrSourceControl
 	}
-	pin := provider.pins[request]
+	pin, _ := provider.findPinLocked(request)
 	if pin != nil {
 		if pin.busy {
 			return nil, ErrBound
@@ -629,7 +659,7 @@ func (provider *RetainedSourceExportProvider) finishExportPin(
 	allowBusy bool,
 ) error {
 	provider.mu.Lock()
-	pin := provider.pins[request]
+	pin, idx := provider.findPinLocked(request)
 	if pin == nil || expected != nil && pin != expected {
 		provider.mu.Unlock()
 		return nil
@@ -638,7 +668,7 @@ func (provider *RetainedSourceExportProvider) finishExportPin(
 		provider.mu.Unlock()
 		return ErrBound
 	}
-	delete(provider.pins, request)
+	provider.deletePinAtLocked(idx)
 	provider.mu.Unlock()
 	if pin.snapshot != nil {
 		return pin.snapshot.Close()
@@ -706,14 +736,13 @@ func (provider *RetainedSourceExportProvider) Close() error {
 	repository := provider.repository
 	pins := provider.pins
 	provider.pins = nil
-	provider.failedPins = nil
 	provider.failedPinRing = nil
 	provider.failedPinCursor = 0
 	provider.mu.Unlock()
 	var closeErr error
-	for _, pin := range pins {
-		if pin.snapshot != nil {
-			closeErr = errors.Join(closeErr, pin.snapshot.Close())
+	for _, entry := range pins {
+		if entry.pin.snapshot != nil {
+			closeErr = errors.Join(closeErr, entry.pin.snapshot.Close())
 		}
 	}
 	if repository != nil {
@@ -735,7 +764,7 @@ func (repository *Repository) findPublishedSource(
 	}
 	var found Descriptor
 	for _, record := range repository.records {
-		if !record.complete || !descriptorMatchesSourceRequest(record.descriptor, request) {
+		if record == nil || !record.complete || !descriptorMatchesSourceRequest(record.descriptor, request) {
 			continue
 		}
 		if found != (Descriptor{}) && found != record.descriptor {

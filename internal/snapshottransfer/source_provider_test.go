@@ -449,7 +449,7 @@ func TestRetainedSourceProviderRejectsWrongIdentityAndStaleMembership(t *testing
 		if !errors.Is(err, ErrSourceNotCaughtUp) || errors.Is(err, ErrStaleFence) {
 			t.Fatalf("behind replica-set version attempt %d err=%v", attempt, err)
 		}
-		if pin := provider.pins[request]; pin != nil {
+		if pin, _ := provider.findPinLocked(request); pin != nil {
 			t.Fatalf("behind cut was retained as a pin: %+v", pin)
 		}
 		if source.calls != attempt {
@@ -493,10 +493,10 @@ func TestRetainedSourceProviderTerminalizesPermanentExportFailure(t *testing.T) 
 	if _, err = exporter.ExportReplicaMoveSnapshot(context.Background(), request); !errors.Is(err, ErrStaleFence) {
 		t.Fatalf("permanent export error=%v, want ErrStaleFence", err)
 	}
-	if pin := provider.pins[request]; pin != nil || len(provider.pins) != 0 {
+	if pin, _ := provider.findPinLocked(request); pin != nil || len(provider.pins) != 0 {
 		t.Fatalf("permanent failure retained live pin slot: pin=%+v len=%d", pin, len(provider.pins))
 	}
-	if terminalErr := provider.failedPins[request]; !errors.Is(terminalErr, ErrStaleFence) {
+	if terminalErr := provider.failedPinErrLocked(request); !errors.Is(terminalErr, ErrStaleFence) {
 		t.Fatalf("permanent failure did not record terminal tombstone: %v", terminalErr)
 	}
 	if metrics := budget.Metrics(); metrics.Active != 0 || metrics.BufferUsedBytes != 0 {
@@ -703,17 +703,17 @@ func TestRetainedSourceProviderFailedPinTombstoneRingIsBounded(t *testing.T) {
 		if len(provider.pins) != 0 {
 			t.Fatalf("request %d leaked live pin: len=%d", i, len(provider.pins))
 		}
-		if len(provider.failedPins) > maxFailedExportPinTombstones {
-			t.Fatalf("failedPins exceeded bound: %d > %d", len(provider.failedPins), maxFailedExportPinTombstones)
+		if len(provider.failedPinRing) > maxFailedExportPinTombstones {
+			t.Fatalf("failedPinRing exceeded bound: %d > %d", len(provider.failedPinRing), maxFailedExportPinTombstones)
 		}
 		requests = append(requests, req)
 	}
-	if len(provider.failedPins) != maxFailedExportPinTombstones {
-		t.Fatalf("failedPins len=%d, want %d", len(provider.failedPins), maxFailedExportPinTombstones)
+	if len(provider.failedPinRing) != maxFailedExportPinTombstones {
+		t.Fatalf("failedPinRing len=%d, want %d", len(provider.failedPinRing), maxFailedExportPinTombstones)
 	}
 	// Oldest `extra` entries were evicted in FIFO order.
 	for i := range extra {
-		if _, exists := provider.failedPins[requests[i]]; exists {
+		if provider.failedPinErrLocked(requests[i]) != nil {
 			t.Fatalf("oldest tombstone %d was not evicted", i)
 		}
 	}

@@ -113,7 +113,7 @@ func (s *exportStage) commit(
 		return ErrRepository
 	}
 	var rec *record
-	if existing := r.records[d.ArtifactHash]; existing != nil {
+	if existing := r.recordGetLocked(d.ArtifactHash); existing != nil {
 		if existing.descriptor != d {
 			r.mu.Unlock()
 			return ErrStaleFence
@@ -158,7 +158,7 @@ func (s *exportStage) commit(
 		}
 		rec = existing
 	} else {
-		if len(r.records) == r.limits.MaxArtifacts {
+		if r.recordCountLocked() == r.limits.MaxArtifacts {
 			r.mu.Unlock()
 			return ErrBound
 		}
@@ -178,7 +178,7 @@ func (s *exportStage) commit(
 			offset: d.ArtifactBytes, stageBytes: d.ArtifactBytes,
 		}
 		r.addDisk(needed)
-		r.records[d.ArtifactHash] = rec
+		r.recordPutLocked(d.ArtifactHash, rec)
 		if err := syncRoot(r.root); err != nil {
 			r.mu.Unlock()
 			return errors.Join(ErrOutcomeUnknown, err)

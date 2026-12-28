@@ -232,16 +232,16 @@ func (r *BackupRepository) OpenArtifact(digest [sha256.Size]byte, index int) (*P
 		return nil, ErrRepository
 	}
 	r.mu.RLock()
-	record, ok := r.records[digest]
+	record, ok := r.recordGetLocked(digest)
 	if r.closed || r.failed || !ok || index < 0 || index >= len(record.certificate.Groups) {
 		r.mu.RUnlock()
 		return nil, ErrNotFound
 	}
-	if _, hasRecipe := record.recipes[index]; hasRecipe {
+	if _, hasRecipe := record.hasRecipe(index); hasRecipe {
 		r.mu.RUnlock()
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		record, ok = r.records[digest]
+		record, ok = r.recordGetLocked(digest)
 		if r.closed || r.failed || !ok || index < 0 || index >= len(record.certificate.Groups) {
 			return nil, ErrNotFound
 		}
@@ -257,9 +257,9 @@ func (r *BackupRepository) OpenArtifact(digest [sha256.Size]byte, index int) (*P
 }
 
 func (r *BackupRepository) openArtifactLocked(digest [sha256.Size]byte, record backupRecord, index int) (*PublishedArtifact, error) {
-	if recipe, ok := record.recipes[index]; ok {
+	if recipe, ok := record.hasRecipe(index); ok {
 		if recipe.HasParentRef {
-			parentRec, exists := r.records[recipe.ParentRefDigest]
+			parentRec, exists := r.recordGetLocked(recipe.ParentRefDigest)
 			if !exists || int(recipe.ParentRefGroupIndex) >= len(parentRec.certificate.Groups) {
 				return nil, ErrRepository
 			}
@@ -303,14 +303,16 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 		return nil, ErrRepository
 	}
 	var digest [sha256.Size]byte
+	var record backupRecord
 	index, matches := 0, 0
-	for candidateDigest, record := range r.records {
-		if record.certificate.Operation != operation {
+	for i := range r.records {
+		rec := &r.records[i]
+		if !rec.live || rec.certificate.Operation != operation {
 			continue
 		}
-		for ordinal, cut := range record.certificate.Groups {
+		for ordinal, cut := range rec.certificate.Groups {
 			if cut.Group == group {
-				digest, index = candidateDigest, ordinal
+				digest, record, index = rec.certificate.Digest, *rec, ordinal
 				matches++
 			}
 		}
@@ -319,9 +321,8 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 		r.mu.RUnlock()
 		return nil, ErrNotFound
 	}
-	record := r.records[digest]
 	cut := record.certificate.Groups[index]
-	_, hasRecipe := record.recipes[index]
+	_, hasRecipe := record.hasRecipe(index)
 	sidecarFile, sidecarMissing, sidecarOpenErr := openBackupSidecarOptional(r.root, consistentSidecarName(digest))
 	var file *os.File
 	var openErr error
@@ -341,7 +342,7 @@ func (r *BackupRepository) OpenBackupArtifact(ctx context.Context, operation [sh
 	if hasRecipe {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		rec, ok := r.records[digest]
+		rec, ok := r.recordGetLocked(digest)
 		if r.closed || r.failed || !ok || index < 0 || index >= len(rec.certificate.Groups) {
 			return nil, ErrNotFound
 		}

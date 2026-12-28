@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 func verifyChunkBlobFile(root *os.Root, chunkHash [sha256.Size]byte, expectedRawBytes, expectedStoredBytes uint32) (chunkMeta, error) {
@@ -41,8 +43,8 @@ func verifyChunkBlobFile(root *os.Root, chunkHash [sha256.Size]byte, expectedRaw
 
 func (r *BackupRepository) loadAndValidateResumeCheckpointLocked(
 	op [sha256.Size]byte,
-	diskChunks map[[sha256.Size]byte]struct{},
-	verifiedChunks map[[sha256.Size]byte]chunkMeta,
+	diskChunks *bytemap.Set,
+	verifiedChunks *bytemap.Table[chunkMeta],
 ) (resumableCheckpoint, bool) {
 	f, err := openBackupRegular(r.root, resumeName(op), os.O_RDONLY, 0)
 	if err != nil {
@@ -67,36 +69,36 @@ func (r *BackupRepository) loadAndValidateResumeCheckpointLocked(
 		return resumableCheckpoint{}, false
 	}
 	// If already committed as a live backup, checkpoint is stale.
-	for _, rec := range r.records {
-		if rec.certificate.Operation == op {
+	for i := range r.records {
+		if r.records[i].live && r.records[i].certificate.Operation == op {
 			return resumableCheckpoint{}, false
 		}
 	}
 	if cp.ParentBackupID != ([sha256.Size]byte{}) {
-		if _, exists := r.records[cp.ParentBackupID]; !exists {
+		if !r.recordIdx.Has(cp.ParentBackupID[:]) {
 			return resumableCheckpoint{}, false
 		}
 	}
 	for _, item := range cp.Completed {
 		if item.Recipe.HasParentRef {
-			parentRec, ok := r.records[item.Recipe.ParentRefDigest]
+			parentRec, ok := r.recordGetLocked(item.Recipe.ParentRefDigest)
 			if !ok || int(item.Recipe.ParentRefGroupIndex) >= len(parentRec.certificate.Groups) {
 				return resumableCheckpoint{}, false
 			}
 			continue
 		}
 		for _, entry := range item.Recipe.Chunks {
-			if _, ok := diskChunks[entry.ChunkHash]; !ok {
+			if !diskChunks.Has(entry.ChunkHash[:]) {
 				return resumableCheckpoint{}, false
 			}
-			meta, alreadyVerified := verifiedChunks[entry.ChunkHash]
+			meta, alreadyVerified := verifiedChunks.Get(entry.ChunkHash[:])
 			if !alreadyVerified {
 				vMeta, vErr := verifyChunkBlobFile(r.root, entry.ChunkHash, entry.RawBytes, entry.StoredBytes)
 				if vErr != nil {
 					return resumableCheckpoint{}, false
 				}
 				meta = vMeta
-				verifiedChunks[entry.ChunkHash] = meta
+				verifiedChunks.Put(entry.ChunkHash[:], meta)
 			}
 			if meta.rawBytes != entry.RawBytes || meta.storedBytes != uint64(entry.StoredBytes) {
 				return resumableCheckpoint{}, false
@@ -132,7 +134,7 @@ func (r *BackupRepository) writeResumeCheckpointLocked(cp resumableCheckpoint) e
 	if err := syncBackupRoot(r.root); err != nil {
 		return err
 	}
-	r.resumes[cp.Operation] = cp
+	r.resumePutLocked(cp.Operation, cp)
 	return nil
 }
 
@@ -148,21 +150,21 @@ func (r *BackupRepository) AbortResumableOperation(operation [sha256.Size]byte) 
 	if r.closed || r.failed {
 		return ErrRepository
 	}
-	if _, busy := r.inFlightOps[operation]; busy {
+	if r.inFlightOps.Has(operation[:]) {
 		return ErrRepository
 	}
-	cp, exists := r.resumes[operation]
+	cp, exists := r.resumeGetLocked(operation)
 	if !exists {
 		return nil
 	}
-	delete(r.resumes, operation)
+	r.resumeDeleteLocked(operation)
 	_ = r.root.Remove(resumeName(operation))
 	_ = r.root.Remove(resumeTempName(operation))
 	for _, item := range cp.Completed {
 		for _, entry := range item.Recipe.Chunks {
-			if _, live := r.chunks[entry.ChunkHash]; !live &&
-				r.activeChunkPins[entry.ChunkHash] == 0 &&
-				r.stagingChunks[entry.ChunkHash] == 0 &&
+			if !r.chunks.Has(entry.ChunkHash[:]) &&
+				chunkPinCount(&r.activeChunkPins, entry.ChunkHash) == 0 &&
+				chunkPinCount(&r.stagingChunks, entry.ChunkHash) == 0 &&
 				!r.isChunkPinnedByResumeLocked(entry.ChunkHash) {
 				_ = r.root.Remove(chunkName(entry.ChunkHash))
 			}

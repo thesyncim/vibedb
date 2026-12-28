@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/migrationbudget"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/storeio"
@@ -100,19 +101,21 @@ func (a *PublishedArtifact) Close() error {
 
 // Repository owns resumable artifact bytes but never activates them.
 type Repository struct {
-	mu        sync.RWMutex
-	root      *os.Root
-	lock      *os.File
-	limits    Limits
-	records   map[[sha256.Size]byte]*record
-	diskBytes uint64
-	closed    bool
-	verify    func(*os.File, Descriptor) error
-	budget    *migrationbudget.Budget
-	budgeted  bool
-	fault     func(repositoryFault) error
-	inflight  sync.WaitGroup
-	exportSeq atomic.Uint64
+	mu         sync.RWMutex
+	root       *os.Root
+	lock       *os.File
+	limits     Limits
+	recordIdx  bytemap.Table[int]
+	records    []*record
+	recordFree []int
+	diskBytes  uint64
+	closed     bool
+	verify     func(*os.File, Descriptor) error
+	budget     *migrationbudget.Budget
+	budgeted   bool
+	fault      func(repositoryFault) error
+	inflight   sync.WaitGroup
+	exportSeq  atomic.Uint64
 }
 
 func OpenRepository(path string, limits Limits) (*Repository, error) {
@@ -179,8 +182,9 @@ func openRepositoryWithBudget(
 		return nil, errors.Join(ErrRepository, err)
 	}
 	r := &Repository{root: root, lock: lock, limits: limits,
-		records: make(map[[sha256.Size]byte]*record, limits.MaxArtifacts),
+		records: make([]*record, 0, limits.MaxArtifacts),
 		verify:  verify, budget: limits.Budget, budgeted: budgeted}
+	r.recordIdx.Reserve(limits.MaxArtifacts)
 	if err := r.recover(); err != nil {
 		_ = r.Close()
 		return nil, err
@@ -268,9 +272,45 @@ func (r *Repository) ReadChunkLimited(
 	return r.readChunk(d, offset, limit, dst)
 }
 
+func (r *Repository) recordGetLocked(hash [sha256.Size]byte) *record {
+	idx, ok := r.recordIdx.Get(hash[:])
+	if !ok {
+		return nil
+	}
+	return r.records[idx]
+}
+
+func (r *Repository) recordPutLocked(hash [sha256.Size]byte, rec *record) {
+	if idx, ok := r.recordIdx.Get(hash[:]); ok {
+		r.records[idx] = rec
+		return
+	}
+	var idx int
+	if n := len(r.recordFree); n > 0 {
+		idx = r.recordFree[n-1]
+		r.recordFree = r.recordFree[:n-1]
+		r.records[idx] = rec
+	} else {
+		idx = len(r.records)
+		r.records = append(r.records, rec)
+	}
+	r.recordIdx.Put(hash[:], idx)
+}
+
+func (r *Repository) recordDeleteLocked(hash [sha256.Size]byte) {
+	if idx, ok := r.recordIdx.Delete(hash[:]); ok {
+		r.records[idx] = nil
+		r.recordFree = append(r.recordFree, idx)
+	}
+}
+
+func (r *Repository) recordCountLocked() int {
+	return r.recordIdx.Len()
+}
+
 func (r *Repository) readChunk(d Descriptor, offset uint64, limit uint32, dst []byte) ([]byte, bool, error) {
 	r.mu.RLock()
-	rec := r.records[d.ArtifactHash]
+	rec := r.recordGetLocked(d.ArtifactHash)
 	if r.closed || rec == nil || !rec.complete || rec.descriptor != d {
 		r.mu.RUnlock()
 		return dst[:0], false, ErrStaleFence
@@ -319,7 +359,7 @@ func (r *Repository) OpenPublished(d Descriptor, offset uint64) (*PublishedArtif
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	rec := r.records[d.ArtifactHash]
+	rec := r.recordGetLocked(d.ArtifactHash)
 	if r.closed || rec == nil || !rec.complete || rec.descriptor != d {
 		return nil, ErrStaleFence
 	}
@@ -336,7 +376,7 @@ func (r *Repository) OpenPublished(d Descriptor, offset uint64) (*PublishedArtif
 func (r *Repository) releaseReader(hash [sha256.Size]byte) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if rec := r.records[hash]; rec != nil {
+	if rec := r.recordGetLocked(hash); rec != nil {
 		rec.readers.Add(^uint32(0))
 	}
 }
@@ -394,6 +434,9 @@ func (r *Repository) Close() error {
 	r.mu.Lock()
 	var fileErr error
 	for _, rec := range r.records {
+		if rec == nil {
+			continue
+		}
 		if rec.file != nil {
 			fileErr = errors.Join(fileErr, rec.file.Close())
 			rec.file = nil
@@ -403,6 +446,7 @@ func (r *Repository) Close() error {
 			rec.stageFile = nil
 		}
 	}
+	_ = r.recordIdx.Close()
 	r.lock, r.root = nil, nil
 	r.mu.Unlock()
 	return errors.Join(fileErr, storeio.UnlockWriter(lock), lock.Close(), root.Close())
@@ -414,9 +458,12 @@ func (r *Repository) Stats() RepositoryStats {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	stats := RepositoryStats{Artifacts: len(r.records), DiskBytes: r.diskBytes,
+	stats := RepositoryStats{Artifacts: r.recordCountLocked(), DiskBytes: r.diskBytes,
 		ArtifactCapacity: r.limits.MaxArtifacts, DiskCapacity: r.limits.MaxDiskBytes}
 	for _, rec := range r.records {
+		if rec == nil {
+			continue
+		}
 		if rec.complete {
 			stats.Published++
 		} else {

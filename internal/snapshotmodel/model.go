@@ -4,6 +4,7 @@ import (
 	"container/heap"
 	"fmt"
 	"math/rand"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/histcheck"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -197,8 +198,10 @@ type Stall struct {
 }
 
 func (s Stall) String() string {
-	return fmt.Sprintf("closure-stall: read %d at T=%s never closed on group %d (closed %s)",
-		s.Op, s.T, s.Group, s.Closed)
+	return "closure-stall: read " + strconv.FormatUint(s.Op, 10) +
+		" at T=" + s.T.String() +
+		" never closed on group " + strconv.Itoa(s.Group) +
+		" (closed " + s.Closed.String() + ")"
 }
 
 // Stats counts what a run exercised, so a passing sweep is not vacuous.
@@ -327,11 +330,10 @@ type sim struct {
 	sessions []*session
 	nextID   uint64
 	nextTxn  uint64
-	txns     map[uint64]*txn
 
 	stalls       []Stall
 	strict       []*strictNode
-	cuts         map[[2]int]bool
+	cuts         []bool
 	confirmWaits []int64
 	latencies    []int64
 	invariants   []string
@@ -378,7 +380,7 @@ func (s *sim) update(c *clockNode, t hlc.Timestamp) {
 }
 
 func (s *sim) invariant(format string, args ...any) {
-	s.invariants = append(s.invariants, fmt.Sprintf("t=%d: ", s.now)+fmt.Sprintf(format, args...))
+	s.invariants = append(s.invariants, "t="+strconv.FormatInt(s.now, 10)+": "+fmt.Sprintf(format, args...))
 }
 
 func (s *sim) record(op histcheck.Op) { s.hist.Ops = append(s.hist.Ops, op) }
@@ -386,8 +388,7 @@ func (s *sim) record(op histcheck.Op) { s.hist.Ops = append(s.hist.Ops, op) }
 // Run simulates one seeded configuration to completion. It is
 // deterministic: equal configs produce equal results.
 func Run(cfg Config) Result {
-	s := &sim{cfg: cfg, rng: rand.New(rand.NewSource(cfg.Seed)), mut: cfg.Mutations,
-		txns: make(map[uint64]*txn)}
+	s := &sim{cfg: cfg, rng: rand.New(rand.NewSource(cfg.Seed)), mut: cfg.Mutations}
 	s.now = 1_000_000_000 // positive wall times even under negative skew
 	for range cfg.Nodes {
 		s.nodes = append(s.nodes, &node{clockNode: s.newClockNode(), up: true})
@@ -402,7 +403,7 @@ func Run(cfg Config) Result {
 		s.groups = append(s.groups, s.newGroup(g))
 	}
 	for i := range cfg.Gateways {
-		gw := &gateway{clockNode: s.newClockNode(), name: fmt.Sprintf("gw%d", i)}
+		gw := &gateway{clockNode: s.newClockNode(), name: "gw" + strconv.Itoa(i)}
 		if cfg.GatewaysExact {
 			gw.skew = 0
 		}
@@ -412,11 +413,11 @@ func Run(cfg Config) Result {
 	s.cfg.Workload += start
 	s.cfg.Drain += s.cfg.Workload
 	for i := range cfg.Sessions {
-		sess := &session{name: fmt.Sprintf("c%d", i)}
+		sess := &session{name: "c" + strconv.Itoa(i)}
 		s.sessions = append(s.sessions, sess)
 		s.after(s.rng.Int63n(5_000_000), func() { s.nextOp(sess) })
 	}
-	s.cuts = make(map[[2]int]bool)
+	s.cuts = make([]bool, cfg.Nodes*cfg.Nodes)
 	if cfg.StrictOrder {
 		s.strictInit()
 	}
@@ -466,34 +467,35 @@ func (s *sim) scheduleFaults() {
 			if a == b {
 				return
 			}
-			key := [2]int{min(a, b), max(a, b)}
-			s.cuts[key] = true
+			idx := s.cutIndex(a, b)
+			s.cuts[idx] = true
 			s.stats.PairCuts++
-			s.after(100*ms+s.rng.Int63n(400*ms), func() { delete(s.cuts, key) })
+			s.after(100*ms+s.rng.Int63n(400*ms), func() { s.cuts[idx] = false })
 		})
 	}
 	for range s.cfg.Isolations {
 		s.after(s.rng.Int63n(span), func() {
 			n := s.pickNode(s.cfg.TargetNode)
-			var keys [][2]int
+			var indices []int
 			for p := range s.nodes {
 				if p != n {
-					key := [2]int{min(n, p), max(n, p)}
-					s.cuts[key] = true
-					keys = append(keys, key)
+					idx := s.cutIndex(n, p)
+					s.cuts[idx] = true
+					indices = append(indices, idx)
 				}
 			}
-			s.stats.PairCuts += len(keys)
+			s.stats.PairCuts += len(indices)
 			s.after(100*ms+s.rng.Int63n(400*ms), func() {
-				for _, key := range keys {
-					delete(s.cuts, key)
+				for _, idx := range indices {
+					s.cuts[idx] = false
 				}
 			})
 		})
 	}
 	if s.cfg.PinnedCut {
-		s.cuts[[2]int{0, 1}] = true
-		s.after(span, func() { delete(s.cuts, [2]int{0, 1}) })
+		idx := s.cutIndex(0, 1)
+		s.cuts[idx] = true
+		s.after(span, func() { s.cuts[idx] = false })
 	}
 	if s.cfg.KillNodeAt != 0 {
 		s.after(s.cfg.KillNodeAt, func() {
@@ -509,6 +511,13 @@ func (s *sim) scheduleFaults() {
 			s.propose(g, entry{kind: entryTransition}, func(applyResult) { s.stats.Transitions++ })
 		})
 	}
+}
+
+func (s *sim) cutIndex(a, b int) int {
+	if a > b {
+		a, b = b, a
+	}
+	return a*len(s.nodes) + b
 }
 
 func (s *sim) pickNode(target int) int {

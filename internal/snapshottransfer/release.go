@@ -50,7 +50,7 @@ func (r *Repository) ReleasePublished(q ArtifactReleaseRequest) error {
 		return ErrRepository
 	}
 	d := q.Descriptor
-	rec := r.records[d.ArtifactHash]
+	rec := r.recordGetLocked(d.ArtifactHash)
 	deleting := deletingArtifactName(d.ArtifactHash)
 	if rec == nil {
 		// An exact retry after recovery observes no live namespace.
@@ -114,7 +114,7 @@ func (r *Repository) finishRelease(rec *record, d Descriptor, deleting string) e
 	}
 	if rec != nil {
 		r.subtractDisk(uint64(DescriptorBytes) + d.ArtifactBytes)
-		delete(r.records, d.ArtifactHash)
+		r.recordDeleteLocked(d.ArtifactHash)
 	}
 	return nil
 }
@@ -133,7 +133,7 @@ func (r *Repository) AbandonArtifact(w ArtifactAbandonmentWitness) (uint64, erro
 		return 0, ErrRepository
 	}
 	d := w.Descriptor
-	rec := r.records[w.Artifact]
+	rec := r.recordGetLocked(w.Artifact)
 	abandoning := abandoningArtifactName(w.Artifact)
 	if rec == nil {
 		if _, err := r.root.Lstat(abandoning); err == nil {
@@ -236,7 +236,7 @@ func (r *Repository) finishAbandon(rec *record, d Descriptor, abandoning string,
 	}
 	if rec != nil {
 		r.subtractDisk(owned)
-		delete(r.records, d.ArtifactHash)
+		r.recordDeleteLocked(d.ArtifactHash)
 	}
 	return nil
 }

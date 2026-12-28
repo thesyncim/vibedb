@@ -133,7 +133,11 @@ func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [s
 		r.mu.Unlock()
 		return Certificate{}, ErrRepository
 	}
-	for _, record := range r.records {
+	for i := range r.records {
+		record := r.records[i]
+		if !record.live {
+			continue
+		}
 		if record.certificate.Operation == operation {
 			if record.certificate.CatalogGeneration == authority.Generation &&
 				record.certificate.CatalogDigest == authority.Digest &&
@@ -158,7 +162,7 @@ func (r *BackupRepository) collectLiveInternal(ctx context.Context, operation [s
 			return Certificate{}, ErrCatalogCut
 		}
 	}
-	if len(r.records) >= r.limits.MaxBackups || len(sources) > r.limits.MaxArtifacts-r.artifacts {
+	if r.recordCountLocked() >= r.limits.MaxBackups || len(sources) > r.limits.MaxArtifacts-r.artifacts {
 		r.mu.Unlock()
 		return Certificate{}, ErrBound
 	}
@@ -391,7 +395,11 @@ func (r *BackupRepository) commitLiveTable(
 	if r.closed || r.failed {
 		return Certificate{}, false, ErrRepository
 	}
-	for _, record := range r.records {
+	for i := range r.records {
+		record := r.records[i]
+		if !record.live {
+			continue
+		}
 		if record.certificate.Operation == operation {
 			if record.certificate.CatalogGeneration == authority.Generation &&
 				record.certificate.CatalogDigest == authority.Digest &&
@@ -406,11 +414,11 @@ func (r *BackupRepository) commitLiveTable(
 			return Certificate{}, false, ErrCatalogCut
 		}
 	}
-	if _, exists := r.records[certificate.Digest]; exists {
+	if r.recordIdx.Has(certificate.Digest[:]) {
 		return Certificate{}, false, ErrRepository
 	}
 	groupCount := len(certificate.Groups)
-	if len(r.records) >= r.limits.MaxBackups || groupCount > r.limits.MaxArtifacts-r.artifacts {
+	if r.recordCountLocked() >= r.limits.MaxBackups || groupCount > r.limits.MaxArtifacts-r.artifacts {
 		return Certificate{}, false, ErrBound
 	}
 	totalBytes := artifactBytes + uint64(len(raw)) + uint64(len(sidecarRaw))
@@ -428,7 +436,7 @@ func (r *BackupRepository) commitLiveTable(
 			}
 			if len(sidecarRaw) != 0 {
 				sidecarName := consistentSidecarName(committedDigest)
-				_ = r.root.Remove(sidecarName + ".tmp")
+				_ = r.root.Remove(formatPrefixDigestSuffix("consistent-", committedDigest, ".cert.tmp"))
 				_ = r.root.Remove(sidecarName)
 			}
 			_ = r.root.Remove(certificateTempName(committedDigest))
@@ -499,13 +507,13 @@ func (r *BackupRepository) commitLiveTable(
 		return Certificate{}, true, err
 	}
 	stored := cloneCertificate(certificate)
-	r.records[certificate.Digest] = backupRecord{
+	r.recordPutLocked(certificate.Digest, backupRecord{
 		certificate:       stored,
 		rawBytes:          totalBytes,
 		sidecarBytes:      uint64(len(sidecarRaw)),
 		consistent:        len(sidecarRaw) != 0,
 		snapshotTimestamp: sidecarSnapshotTS,
-	}
+	})
 	r.artifacts += groupCount
 	r.diskBytes += totalBytes
 	return cloneCertificate(stored), true, nil

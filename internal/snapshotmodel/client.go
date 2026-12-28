@@ -1,8 +1,8 @@
 package snapshotmodel
 
 import (
-	"fmt"
 	"sort"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/histcheck"
 	"github.com/thesyncim/vibedb/internal/hlc"
@@ -95,9 +95,9 @@ func (o *op) ackWrite(ts hlc.Timestamp) {
 	o.finish(histcheck.OK)
 }
 
-func (s *sim) key(g, k int) string { return fmt.Sprintf("g%dk%d", g, k) }
+func (s *sim) key(g, k int) string { return "g" + strconv.Itoa(g) + "k" + strconv.Itoa(k) }
 
-func groupName(g int) string { return fmt.Sprintf("g%d", g) }
+func groupName(g int) string { return "g" + strconv.Itoa(g) }
 
 func (s *sim) nextOp(sess *session) {
 	if s.now >= s.cfg.Workload {
@@ -148,7 +148,7 @@ func (s *sim) toLeader(g *group, carried hlc.Timestamp, fn func(leads bool)) {
 func (s *sim) singleWrite(sess *session) {
 	o := s.begin(sess, histcheck.KindWrite)
 	g := s.groups[s.rng.Intn(len(s.groups))]
-	m := mutation{key: s.key(g.id, s.rng.Intn(s.cfg.Keys)), value: fmt.Sprintf("v%d", o.rec.ID)}
+	m := mutation{key: s.key(g.id, s.rng.Intn(s.cfg.Keys)), value: "v" + strconv.FormatUint(o.rec.ID, 10)}
 	if s.rng.Float64() < 0.1 {
 		m = mutation{key: m.key, delete: true}
 	}
@@ -214,24 +214,36 @@ func (s *sim) singleWrite(sess *session) {
 }
 
 type txn struct {
-	id        uint64
-	o         *op
-	groups    []int
-	muts      map[int][]mutation
-	prepareTS map[int]hlc.Timestamp
-	deciding  bool
-	dead      bool
-	dieAfter  int // prepares sent before the coordinator dies; -1 never
-	resolved  map[int]bool
+	id            uint64
+	o             *op
+	groups        []int
+	muts          [][]mutation
+	prepareTS     []hlc.Timestamp
+	hasPrepare    []bool
+	prepareCount  int
+	deciding      bool
+	dead          bool
+	dieAfter      int // prepares sent before the coordinator dies; -1 never
+	resolved      []bool
+	resolvedCount int
 	// StrictOrder: the confirmation round for s started, and finished.
 	confirming, confirmed bool
 	commitTS              hlc.Timestamp
 }
 
+func (t *txn) groupSlot(g int) int {
+	for i, id := range t.groups {
+		if id == g {
+			return i
+		}
+	}
+	return -1
+}
+
 // maybeAck acknowledges a committed transaction once every participant
 // applied it and, in StrictOrder mode, a majority confirmed s.
 func (s *sim) maybeAck(t *txn) {
-	if t.o.done || t.dead || len(t.resolved) < len(t.groups) || t.commitTS.IsEmpty() {
+	if t.o.done || t.dead || t.resolvedCount < len(t.groups) || t.commitTS.IsEmpty() {
 		return
 	}
 	if s.cfg.StrictOrder && !t.confirmed {
@@ -243,22 +255,35 @@ func (s *sim) maybeAck(t *txn) {
 func (s *sim) txnWrite(sess *session) {
 	o := s.begin(sess, histcheck.KindWrite)
 	s.nextTxn++
-	t := &txn{id: s.nextTxn, o: o, muts: map[int][]mutation{}, prepareTS: map[int]hlc.Timestamp{},
-		resolved: map[int]bool{}, dieAfter: -1}
-	for _, g := range s.pickGroups(2 + s.rng.Intn(2)) {
-		m := mutation{key: s.key(g, s.rng.Intn(s.cfg.Keys)), value: fmt.Sprintf("v%d", o.rec.ID)}
+	picked := s.pickGroups(2 + s.rng.Intn(2))
+	rawMuts := make([]mutation, len(picked))
+	val := "v" + strconv.FormatUint(o.rec.ID, 10)
+	for i, g := range picked {
+		m := mutation{key: s.key(g, s.rng.Intn(s.cfg.Keys)), value: val}
 		if s.rng.Float64() < 0.1 {
 			m = mutation{key: m.key, delete: true}
 		}
-		t.groups = append(t.groups, g)
-		t.muts[g] = []mutation{m}
+		rawMuts[i] = m
 		o.rec.Writes = append(o.rec.Writes, histcheck.Mutation{Key: m.key, Value: m.value, Delete: m.delete})
 	}
-	sort.Ints(t.groups)
+	groups := append([]int(nil), picked...)
+	sort.Ints(groups)
+	t := &txn{
+		id:         s.nextTxn,
+		o:          o,
+		groups:     groups,
+		muts:       make([][]mutation, len(groups)),
+		prepareTS:  make([]hlc.Timestamp, len(groups)),
+		hasPrepare: make([]bool, len(groups)),
+		resolved:   make([]bool, len(groups)),
+		dieAfter:   -1,
+	}
+	for i, g := range picked {
+		t.muts[t.groupSlot(g)] = []mutation{rawMuts[i]}
+	}
 	for _, g := range t.groups {
 		o.rec.Groups = append(o.rec.Groups, groupName(g))
 	}
-	s.txns[t.id] = t
 	s.stats.Writes++
 	s.stats.TxnWrites++
 	if s.faulty() && s.rng.Float64() < s.cfg.CoordinatorDeath {
@@ -297,11 +322,12 @@ func (s *sim) prepare(t *txn, g int, deadline int64) {
 	}
 	grp := s.groups[g]
 	answered := false
+	slot := t.groupSlot(g)
 	s.toLeader(grp, t.o.carried, func(leads bool) {
 		if !leads {
 			return
 		}
-		s.propose(grp, entry{kind: entryPrepare, txn: t.id, muts: t.muts[g]}, func(res applyResult) {
+		s.propose(grp, entry{kind: entryPrepare, txn: t.id, muts: t.muts[slot]}, func(res applyResult) {
 			s.send(func() {
 				if answered || t.dead || t.deciding {
 					return
@@ -311,9 +337,13 @@ func (s *sim) prepare(t *txn, g int, deadline int64) {
 					s.decide(t, false, hlc.Timestamp{})
 					return
 				}
-				t.prepareTS[g] = res.ts
-				if len(t.prepareTS) == len(t.groups) {
-					s.decide(t, true, s.commitTS(t.prepareTS))
+				if !t.hasPrepare[slot] {
+					t.hasPrepare[slot] = true
+					t.prepareCount++
+				}
+				t.prepareTS[slot] = res.ts
+				if t.prepareCount == len(t.groups) {
+					s.decide(t, true, s.commitTS(t.prepareTS, t.hasPrepare))
 				}
 			})
 		})
@@ -326,25 +356,18 @@ func (s *sim) prepare(t *txn, g int, deadline int64) {
 }
 
 // commitTS is the maximum of the participants' prepare timestamps.
-func (s *sim) commitTS(prepares map[int]hlc.Timestamp) hlc.Timestamp {
+func (s *sim) commitTS(prepares []hlc.Timestamp, present []bool) hlc.Timestamp {
 	var out hlc.Timestamp
 	first := true
-	for _, g := range sortedInts(prepares) {
-		p := prepares[g]
+	for i, p := range prepares {
+		if !present[i] {
+			continue
+		}
 		if first || (s.has(MutCommitAtMin) && p.Less(out)) || (!s.has(MutCommitAtMin) && out.Less(p)) {
 			out = p
 		}
 		first = false
 	}
-	return out
-}
-
-func sortedInts[V any](m map[int]V) []int {
-	out := make([]int, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Ints(out)
 	return out
 }
 
@@ -419,7 +442,8 @@ func (s *sim) resolve(t *txn, d decision) {
 }
 
 func (s *sim) resolveOne(t *txn, g int, d decision) {
-	if t.resolved[g] {
+	slot := t.groupSlot(g)
+	if t.resolved[slot] {
 		return
 	}
 	grp := s.groups[g]
@@ -437,10 +461,11 @@ func (s *sim) resolveOne(t *txn, g int, d decision) {
 		}
 		s.propose(grp, e, func(res applyResult) {
 			s.send(func() {
-				if t.resolved[g] {
+				if t.resolved[slot] {
 					return
 				}
-				t.resolved[g] = true
+				t.resolved[slot] = true
+				t.resolvedCount++
 				if d.commit {
 					t.commitTS = d.s
 					s.maybeAck(t)
@@ -459,22 +484,32 @@ func (s *sim) resolveOne(t *txn, g int, d decision) {
 // a late prepare fail.
 func (s *sim) recover(t *txn) {
 	s.stats.Recoveries++
-	rec := &txn{id: t.id, groups: t.groups, muts: t.muts, prepareTS: map[int]hlc.Timestamp{},
-		resolved: map[int]bool{}, dieAfter: -1, o: &op{done: true}}
+	rec := &txn{
+		id:         t.id,
+		groups:     t.groups,
+		muts:       t.muts,
+		prepareTS:  make([]hlc.Timestamp, len(t.groups)),
+		hasPrepare: make([]bool, len(t.groups)),
+		resolved:   make([]bool, len(t.groups)),
+		dieAfter:   -1,
+		o:          &op{done: true},
+	}
 	var query func()
 	query = func() {
 		replies := 0
-		prepared := map[int]hlc.Timestamp{}
+		prepared := make([]hlc.Timestamp, len(t.groups))
+		hasPrepared := make([]bool, len(t.groups))
 		missing := false
 		finished := false
-		for _, g := range t.groups {
+		for slot, g := range t.groups {
+			slot := slot
 			grp := s.groups[g]
 			s.toLeader(grp, hlc.Timestamp{}, func(leads bool) {
 				if !leads {
 					return
 				}
-				p, ok := grp.leaderReplica().prepared[t.id]
-				committed := grp.leaderReplica().committed[t.id]
+				p, ok := grp.leaderReplica().prepared.get(t.id)
+				committed := grp.leaderReplica().committed.has(t.id)
 				s.send(func() {
 					if finished {
 						return
@@ -482,7 +517,8 @@ func (s *sim) recover(t *txn) {
 					replies++
 					switch {
 					case ok:
-						prepared[g] = p.ts
+						prepared[slot] = p.ts
+						hasPrepared[slot] = true
 					case !committed:
 						missing = true
 					}
@@ -496,7 +532,7 @@ func (s *sim) recover(t *txn) {
 					}
 					// Every participant is prepared or already committed; a
 					// recorded decision wins over this proposal anyway.
-					s.proposeDecision(rec, true, s.commitTS(prepared), func(d decision) { s.resolve(rec, d) })
+					s.proposeDecision(rec, true, s.commitTS(prepared, hasPrepared), func(d decision) { s.resolve(rec, d) })
 				})
 			})
 		}
@@ -566,9 +602,11 @@ func (s *sim) strongRead(sess *session, groups []int) {
 		s.readAsOf(o, groups, T)
 		return
 	}
-	clocks := map[int]hlc.Timestamp{}
-	var barrier func(g int)
-	barrier = func(g int) {
+	clocks := make([]hlc.Timestamp, len(groups))
+	hasClock := make([]bool, len(groups))
+	clockCount := 0
+	var barrier func(slot, g int)
+	barrier = func(slot, g int) {
 		if o.done {
 			return
 		}
@@ -588,13 +626,19 @@ func (s *sim) strongRead(sess *session, groups []int) {
 					return
 				}
 				answered = true
-				clocks[g] = c
-				if len(clocks) < len(groups) {
+				if !hasClock[slot] {
+					hasClock[slot] = true
+					clockCount++
+				}
+				clocks[slot] = c
+				if clockCount < len(groups) {
 					return
 				}
 				T, first := hlc.Timestamp{}, true
-				for _, g := range sortedInts(clocks) {
-					c := clocks[g]
+				for i, c := range clocks {
+					if !hasClock[i] {
+						continue
+					}
 					if first || (s.has(MutStrongReadMin) && c.Less(T)) || (!s.has(MutStrongReadMin) && T.Less(c)) {
 						T = c
 					}
@@ -608,12 +652,12 @@ func (s *sim) strongRead(sess *session, groups []int) {
 		})
 		s.after(attemptTimeout, func() {
 			if !answered {
-				barrier(g)
+				barrier(slot, g)
 			}
 		})
 	}
-	for _, g := range groups {
-		barrier(g)
+	for i, g := range groups {
+		barrier(i, g)
 	}
 }
 
@@ -642,17 +686,15 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 	o.rec.TS, o.rec.HasTS = T, true
 	keys := make([]string, len(groups))
 	results := make([]kvReadResult, len(groups))
-	slotByGroup := make(map[int]int, len(groups))
+	pending := make([]bool, len(groups))
+	pendingCount := len(groups)
+	notClosed := make([]hlc.Timestamp, len(groups))
+	hasNotClosed := make([]bool, len(groups))
 	for i, g := range groups {
 		k := s.key(g, s.rng.Intn(s.cfg.Keys))
 		keys[i] = k
-		slotByGroup[g] = i
+		pending[i] = true
 		o.rec.Reads = append(o.rec.Reads, histcheck.Observation{Key: k, Absent: true})
-	}
-	pending := map[int]bool{}
-	notClosed := map[int]hlc.Timestamp{}
-	for _, g := range groups {
-		pending[g] = true
 	}
 	ignoreClosure := o.rec.Kind == histcheck.KindStrongRead && s.has(MutStrongReadNoClose)
 	complete := func() {
@@ -663,19 +705,18 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 		}
 		o.finish(histcheck.OK)
 	}
-	var leg func(g int)
-	leg = func(g int) {
-		if o.done || !pending[g] {
+	var leg func(slot, g int)
+	leg = func(slot, g int) {
+		if o.done || !pending[slot] {
 			return
 		}
 		if s.now-o.rec.Invoke > s.cfg.StallBound {
-			if c, ok := notClosed[g]; ok {
-				s.stalls = append(s.stalls, Stall{Op: o.rec.ID, Group: g, T: T, Closed: c})
+			if hasNotClosed[slot] {
+				s.stalls = append(s.stalls, Stall{Op: o.rec.ID, Group: g, T: T, Closed: notClosed[slot]})
 			}
 			o.finish(histcheck.Unknown)
 			return
 		}
-		slot := slotByGroup[g]
 		k := keys[slot]
 		grp := s.groups[g]
 		r := grp.replicas[s.rng.Intn(len(grp.replicas))]
@@ -693,12 +734,15 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 				*attempt = true
 				switch status {
 				case readOK:
-					delete(notClosed, g)
-					delete(pending, g)
+					hasNotClosed[slot] = false
+					if pending[slot] {
+						pending[slot] = false
+						pendingCount--
+					}
 					if present {
 						results[slot] = kvReadResult{key: k, value: val, present: true}
 					}
-					if len(pending) == 0 {
+					if pendingCount == 0 {
 						complete()
 					}
 				case readHistoryUnavailable:
@@ -706,24 +750,25 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 					o.finish(histcheck.Refused)
 				case readNotClosed:
 					s.stats.NotClosedRetries++
-					notClosed[g] = closed
+					notClosed[slot] = closed
+					hasNotClosed[slot] = true
 					s.toLeader(grp, hlc.Timestamp{}, func(leads bool) {
 						if leads {
 							s.tick(grp, T)
 						}
 					})
-					s.after(retryInterval, func() { leg(g) })
+					s.after(retryInterval, func() { leg(slot, g) })
 				}
 			})
 		})
 		s.after(attemptTimeout, func() {
 			if !*attempt {
 				*attempt = true
-				leg(g)
+				leg(slot, g)
 			}
 		})
 	}
-	for _, g := range groups {
-		leg(g)
+	for i, g := range groups {
+		leg(i, g)
 	}
 }

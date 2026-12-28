@@ -354,7 +354,7 @@ func TestCursorTempAndCommittedCursorAreBothDiskCharged(t *testing.T) {
 	r.fault = func(phase repositoryFault) error {
 		if phase == faultAfterCursorTempSync && !observed {
 			observed = true
-			rec := r.records[d.ArtifactHash]
+			rec := r.recordGetLocked(d.ArtifactHash)
 			wantPeak := uint64(DescriptorBytes + len(payload) + 2*cursorBytes)
 			if !rec.cursorLive || !rec.tempLive || r.diskBytes != wantPeak {
 				t.Fatalf("cursor peak rec=%+v disk=%d want=%d", rec, r.diskBytes, wantPeak)

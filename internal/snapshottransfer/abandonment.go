@@ -146,20 +146,31 @@ func (journal *SourceFileJournal) ScanSourceExports(
 	if journal.closed {
 		return dst[:0], cursor, ErrSourceControl
 	}
-	keys := make([][sha256.Size]byte, 0, len(journal.records))
-	for operation := range journal.records {
-		if bytes.Compare(operation[:], cursor.AfterOperation[:]) > 0 {
-			keys = append(keys, operation)
+	count := 0
+	for _, rec := range journal.records {
+		if bytes.Compare(rec.Request.Operation[:], cursor.AfterOperation[:]) > 0 {
+			count++
 		}
 	}
-	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i][:], keys[j][:]) < 0 })
-	count := min(len(keys), cap(dst))
-	dst = dst[:count]
-	for i := 0; i < count; i++ {
-		dst[i] = journal.records[keys[i]]
-		cursor.AfterOperation = keys[i]
+	var matching []SourceControlRecord
+	if count > 0 {
+		matching = make([]SourceControlRecord, 0, count)
+		for _, rec := range journal.records {
+			if bytes.Compare(rec.Request.Operation[:], cursor.AfterOperation[:]) > 0 {
+				matching = append(matching, rec)
+			}
+		}
+		sort.Slice(matching, func(i, j int) bool {
+			return bytes.Compare(matching[i].Request.Operation[:], matching[j].Request.Operation[:]) < 0
+		})
 	}
-	cursor.Done = count == len(keys)
+	n := min(len(matching), cap(dst))
+	dst = dst[:n]
+	for i := range n {
+		dst[i] = matching[i]
+		cursor.AfterOperation = matching[i].Request.Operation
+	}
+	cursor.Done = n == len(matching)
 	return dst, cursor, nil
 }
 
@@ -274,7 +285,7 @@ func (r *Repository) AbandonedArtifactBytes(w ArtifactAbandonmentWitness) (uint6
 	if r.closed {
 		return 0, ErrRepository
 	}
-	rec := r.records[w.Artifact]
+	rec := r.recordGetLocked(w.Artifact)
 	if rec == nil {
 		return 0, nil
 	}

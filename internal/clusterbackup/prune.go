@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
 
@@ -94,25 +95,41 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 		policy.MinCatalogGeneration > 0 ||
 		policy.PITRWindowStartHLC != (hlc.Timestamp{})
 
-	directRetain := make(map[[sha256.Size]byte]struct{}, len(r.records))
-	pinnedByPITR := make(map[[sha256.Size]byte]struct{})
+	numSlots := len(r.records)
+	numLive := r.recordCountLocked()
+	var directRetain, pinnedByPITR bytemap.Set
+	directRetain.Reserve(numLive)
+	defer directRetain.Close()
+	defer pinnedByPITR.Close()
 
 	// Build child adjacency graph across ParentBackupID, BaseBackupID, and flat
-	// ParentRefDigest so dependency checks are complete.
-	childrenOf := make(map[[sha256.Size]byte][][sha256.Size]byte, len(r.records))
-	depsOf := make(map[[sha256.Size]byte][][sha256.Size]byte, len(r.records))
-	for digest, rec := range r.records {
-		seenDep := make(map[[sha256.Size]byte]struct{})
+	// ParentRefDigest indexed by record slot so dependency checks avoid maps.
+	childrenOf := make([][]int, numSlots)
+	depsOf := make([][]int, numSlots)
+	var seenDep []int
+	for slot := range r.records {
+		rec := &r.records[slot]
+		if !rec.live {
+			continue
+		}
+		digest := rec.certificate.Digest
+		seenDep = seenDep[:0]
 		addDep := func(dep [sha256.Size]byte) {
 			if dep == ([sha256.Size]byte{}) || dep == digest {
 				return
 			}
-			if _, ok := seenDep[dep]; ok {
+			depSlot, ok := r.recordSlotLocked(dep)
+			if !ok {
 				return
 			}
-			seenDep[dep] = struct{}{}
-			depsOf[digest] = append(depsOf[digest], dep)
-			childrenOf[dep] = append(childrenOf[dep], digest)
+			for _, prev := range seenDep {
+				if prev == depSlot {
+					return
+				}
+			}
+			seenDep = append(seenDep, depSlot)
+			depsOf[slot] = append(depsOf[slot], depSlot)
+			childrenOf[depSlot] = append(childrenOf[depSlot], slot)
 		}
 		if rec.certificate.ParentBackupID != ([sha256.Size]byte{}) {
 			addDep(rec.certificate.ParentBackupID)
@@ -130,76 +147,97 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 	if len(policy.DeleteDigests) > 0 {
 		// Explicit deletion mode: start by retaining everything not requested
 		// for deletion (plus any explicit retention rules).
-		deleteReq := make(map[[sha256.Size]byte]struct{}, len(policy.DeleteDigests))
+		var deleteReq bytemap.Set
+		deleteReq.Reserve(len(policy.DeleteDigests))
+		defer deleteReq.Close()
+		var queue []int
 		for _, d := range policy.DeleteDigests {
-			if _, ok := r.records[d]; !ok {
+			slot, ok := r.recordSlotLocked(d)
+			if !ok {
 				return PruneReport{}, fmt.Errorf("%w: backup %x", ErrNotFound, d[:8])
 			}
-			deleteReq[d] = struct{}{}
+			if deleteReq.Add(d[:]) && policy.AllowCascadeChainDelete {
+				queue = append(queue, slot)
+			}
 		}
 		if policy.AllowCascadeChainDelete {
 			// Expand deleteReq transitively to all descendants.
-			queue := make([][sha256.Size]byte, 0, len(deleteReq))
-			for d := range deleteReq {
-				queue = append(queue, d)
-			}
-			for len(queue) > 0 {
-				cur := queue[0]
-				queue = queue[1:]
-				for _, child := range childrenOf[cur] {
-					if _, already := deleteReq[child]; !already {
-						deleteReq[child] = struct{}{}
-						queue = append(queue, child)
+			for head := 0; head < len(queue); head++ {
+				curSlot := queue[head]
+				for _, childSlot := range childrenOf[curSlot] {
+					childDigest := r.records[childSlot].certificate.Digest
+					if deleteReq.Add(childDigest[:]) {
+						queue = append(queue, childSlot)
 					}
 				}
 			}
 		}
-		for digest := range r.records {
-			if _, del := deleteReq[digest]; !del {
-				directRetain[digest] = struct{}{}
+		for i := range r.records {
+			if !r.records[i].live {
+				continue
+			}
+			digest := r.records[i].certificate.Digest
+			if !deleteReq.Has(digest[:]) {
+				directRetain.Add(digest[:])
 			}
 		}
 		// Apply any explicit RetainDigests / PITR pins on top.
 		for _, d := range policy.RetainDigests {
-			if _, ok := r.records[d]; ok {
-				directRetain[d] = struct{}{}
+			if r.recordIdx.Has(d[:]) {
+				directRetain.Add(d[:])
 			}
 		}
 		if policy.PITRWindowStartHLC != (hlc.Timestamp{}) {
-			pitrSet := r.selectPITRWindowBackupsLocked(policy.PITRWindowStartHLC)
-			for d := range pitrSet {
-				directRetain[d] = struct{}{}
-				pinnedByPITR[d] = struct{}{}
-			}
+			r.selectPITRWindowBackupsLocked(policy.PITRWindowStartHLC, &pinnedByPITR)
+			pinnedByPITR.Iterate(func(key []byte) bool {
+				directRetain.Add(key)
+				return true
+			})
 		}
 		// Verify no requested deletion is still required by any retained backup.
-		for d := range deleteReq {
-			if _, kept := directRetain[d]; kept {
-				return PruneReport{}, fmt.Errorf("%w: backup %x is pinned by retention or PITR window", ErrBackupHasDependents, d[:8])
+		var depErr error
+		deleteReq.Iterate(func(key []byte) bool {
+			d := [sha256.Size]byte(key)
+			if directRetain.Has(key) {
+				depErr = fmt.Errorf("%w: backup %x is pinned by retention or PITR window", ErrBackupHasDependents, d[:8])
+				return false
 			}
-			for _, child := range childrenOf[d] {
-				if _, childKept := directRetain[child]; childKept {
-					return PruneReport{}, fmt.Errorf("%w: backup %x is referenced by retained incremental %x", ErrBackupHasDependents, d[:8], child[:8])
+			slot, ok := r.recordSlotLocked(d)
+			if !ok {
+				return true
+			}
+			for _, childSlot := range childrenOf[slot] {
+				childDigest := r.records[childSlot].certificate.Digest
+				if directRetain.Has(childDigest[:]) {
+					depErr = fmt.Errorf("%w: backup %x is referenced by retained incremental %x", ErrBackupHasDependents, d[:8], childDigest[:8])
+					return false
 				}
 			}
+			return true
+		})
+		if depErr != nil {
+			return PruneReport{}, depErr
 		}
 	} else if !hasRetentionRule {
 		// No deletion or retention cutoff specified: retain all live backups
 		// (useful when caller only wants SweepOrphans).
-		for digest := range r.records {
-			directRetain[digest] = struct{}{}
+		for i := range r.records {
+			if r.records[i].live {
+				directRetain.Add(r.records[i].certificate.Digest[:])
+			}
 		}
 	} else {
 		// Policy-based retention selection.
 		for _, d := range policy.RetainDigests {
-			if _, ok := r.records[d]; ok {
-				directRetain[d] = struct{}{}
+			if r.recordIdx.Has(d[:]) {
+				directRetain.Add(d[:])
 			}
 		}
 		if policy.MinCatalogGeneration > 0 {
-			for digest, rec := range r.records {
-				if rec.certificate.CatalogGeneration >= policy.MinCatalogGeneration {
-					directRetain[digest] = struct{}{}
+			for i := range r.records {
+				rec := &r.records[i]
+				if rec.live && rec.certificate.CatalogGeneration >= policy.MinCatalogGeneration {
+					directRetain.Add(rec.certificate.Digest[:])
 				}
 			}
 		}
@@ -207,18 +245,21 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 			all := r.sortedBackupDigestsDescLocked()
 			limit := min(policy.RetainLastBackups, len(all))
 			for _, d := range all[:limit] {
-				directRetain[d] = struct{}{}
+				directRetain.Add(d[:])
 			}
 		}
 		if policy.RetainLastFullChains > 0 {
 			roots := make([][sha256.Size]byte, 0)
-			for digest, rec := range r.records {
-				if rec.certificate.ChainDepth == 0 {
-					roots = append(roots, digest)
+			for i := range r.records {
+				rec := &r.records[i]
+				if rec.live && rec.certificate.ChainDepth == 0 {
+					roots = append(roots, rec.certificate.Digest)
 				}
 			}
 			slices.SortFunc(roots, func(a, b [sha256.Size]byte) int {
-				ra, rb := r.records[a].certificate, r.records[b].certificate
+				raRec, _ := r.recordGetLocked(a)
+				rbRec, _ := r.recordGetLocked(b)
+				ra, rb := raRec.certificate, rbRec.certificate
 				if ra.CatalogGeneration != rb.CatalogGeneration {
 					if ra.CatalogGeneration > rb.CatalogGeneration {
 						return -1
@@ -228,62 +269,70 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 				return bytes.Compare(b[:], a[:])
 			})
 			limit := min(policy.RetainLastFullChains, len(roots))
-			keptRoots := make(map[[sha256.Size]byte]struct{}, limit)
+			var keptRoots bytemap.Set
+			keptRoots.Reserve(limit)
+			defer keptRoots.Close()
 			for _, root := range roots[:limit] {
-				keptRoots[root] = struct{}{}
-				directRetain[root] = struct{}{}
+				keptRoots.Add(root[:])
+				directRetain.Add(root[:])
 			}
-			for digest, rec := range r.records {
-				if rec.certificate.ChainDepth > 0 {
-					if _, ok := keptRoots[rec.certificate.BaseBackupID]; ok {
-						directRetain[digest] = struct{}{}
-					}
+			for i := range r.records {
+				rec := &r.records[i]
+				if rec.live && rec.certificate.ChainDepth > 0 && keptRoots.Has(rec.certificate.BaseBackupID[:]) {
+					directRetain.Add(rec.certificate.Digest[:])
 				}
 			}
 		}
 		if policy.PITRWindowStartHLC != (hlc.Timestamp{}) {
-			pitrSet := r.selectPITRWindowBackupsLocked(policy.PITRWindowStartHLC)
-			for d := range pitrSet {
-				directRetain[d] = struct{}{}
-				pinnedByPITR[d] = struct{}{}
-			}
+			r.selectPITRWindowBackupsLocked(policy.PITRWindowStartHLC, &pinnedByPITR)
+			pinnedByPITR.Iterate(func(key []byte) bool {
+				directRetain.Add(key)
+				return true
+			})
 		}
 	}
 
 	// Compute transitive ancestor closure: every ancestor required by any
 	// retained incremental backup is pinned automatically.
-	retained := make(map[[sha256.Size]byte]struct{}, len(directRetain))
-	pinnedByDep := make(map[[sha256.Size]byte]struct{})
-	queue := make([][sha256.Size]byte, 0, len(directRetain))
-	for d := range directRetain {
-		retained[d] = struct{}{}
-		queue = append(queue, d)
-	}
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		for _, dep := range depsOf[cur] {
-			if _, exists := r.records[dep]; !exists {
-				continue
-			}
-			if _, already := retained[dep]; !already {
-				retained[dep] = struct{}{}
-				pinnedByDep[dep] = struct{}{}
-				queue = append(queue, dep)
+	var retained, pinnedByDep bytemap.Set
+	retained.Reserve(directRetain.Len())
+	defer retained.Close()
+	defer pinnedByDep.Close()
+	queue := make([]int, 0, directRetain.Len())
+	directRetain.Iterate(func(key []byte) bool {
+		retained.Add(key)
+		if slot, ok := r.recordIdx.Get(key); ok {
+			queue = append(queue, slot)
+		}
+		return true
+	})
+	for head := 0; head < len(queue); head++ {
+		curSlot := queue[head]
+		for _, depSlot := range depsOf[curSlot] {
+			depDigest := r.records[depSlot].certificate.Digest
+			if retained.Add(depDigest[:]) {
+				pinnedByDep.Add(depDigest[:])
+				queue = append(queue, depSlot)
 			}
 		}
 	}
 
 	toDelete := make([][sha256.Size]byte, 0)
-	for digest := range r.records {
-		if _, kept := retained[digest]; !kept {
+	for i := range r.records {
+		if !r.records[i].live {
+			continue
+		}
+		digest := r.records[i].certificate.Digest
+		if !retained.Has(digest[:]) {
 			toDelete = append(toDelete, digest)
 		}
 	}
 	// Delete strictly in leaf-to-root order (highest ChainDepth first) so even a
 	// crash mid-prune never leaves a live incremental with a missing parent.
 	slices.SortFunc(toDelete, func(a, b [sha256.Size]byte) int {
-		da, db := r.records[a].certificate.ChainDepth, r.records[b].certificate.ChainDepth
+		ra, _ := r.recordGetLocked(a)
+		rb, _ := r.recordGetLocked(b)
+		da, db := ra.certificate.ChainDepth, rb.certificate.ChainDepth
 		if da != db {
 			if da > db {
 				return -1
@@ -294,43 +343,61 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 	})
 
 	// Compute retained live chunk set for dry-run and orphan sweep accounting.
-	retainedChunkSet := make(map[[sha256.Size]byte]struct{})
-	for digest := range retained {
-		for _, recipe := range r.records[digest].recipes {
+	var retainedChunkSet bytemap.Set
+	defer retainedChunkSet.Close()
+	retained.Iterate(func(key []byte) bool {
+		slot, ok := r.recordIdx.Get(key)
+		if !ok {
+			return true
+		}
+		for _, recipe := range r.records[slot].recipes {
+			if recipe.ArtifactBytes == 0 {
+				continue
+			}
 			for _, entry := range recipe.Chunks {
-				retainedChunkSet[entry.ChunkHash] = struct{}{}
+				retainedChunkSet.Add(entry.ChunkHash[:])
 			}
 		}
-	}
+		return true
+	})
 
 	report := PruneReport{
-		RetainedBackups:    sortedDigests(retained),
+		RetainedBackups:    sortedDigests(&retained),
 		DeletedBackups:     append([][sha256.Size]byte(nil), toDelete...),
-		PinnedByDependency: sortedDigests(pinnedByDep),
-		PinnedByPITRWindow: sortedDigests(pinnedByPITR),
-		LiveChunks:         len(retainedChunkSet),
+		PinnedByDependency: sortedDigests(&pinnedByDep),
+		PinnedByPITRWindow: sortedDigests(&pinnedByPITR),
+		LiveChunks:         retainedChunkSet.Len(),
 	}
 
 	if policy.DryRun {
 		for _, d := range toDelete {
-			report.ReclaimedBytes += r.records[d].rawBytes
+			if rec, ok := r.recordGetLocked(d); ok {
+				report.ReclaimedBytes += rec.rawBytes
+			}
 		}
-		for h, meta := range r.chunks {
-			if _, kept := retainedChunkSet[h]; !kept {
+		r.chunks.Iterate(func(key []byte, meta chunkMeta) bool {
+			if !retainedChunkSet.Has(key) {
 				report.DeletedChunks++
 				report.ReclaimedBytes += meta.storedBytes
 			}
-		}
+			return true
+		})
 		if policy.SweepOrphans {
-			allLiveCerts := make(map[[sha256.Size]byte]struct{}, len(r.records))
-			for d := range r.records {
-				allLiveCerts[d] = struct{}{}
+			var allLiveCerts, allLiveChunks bytemap.Set
+			allLiveCerts.Reserve(numLive)
+			allLiveChunks.Reserve(r.chunks.Len())
+			defer allLiveCerts.Close()
+			defer allLiveChunks.Close()
+			for i := range r.records {
+				if r.records[i].live {
+					allLiveCerts.Add(r.records[i].certificate.Digest[:])
+				}
 			}
-			allLiveChunks := make(map[[sha256.Size]byte]struct{}, len(r.chunks))
-			for h := range r.chunks {
-				allLiveChunks[h] = struct{}{}
-			}
-			orphans, orphanBytes := r.scanOrphansLocked(allLiveCerts, allLiveChunks, policy.PreserveResumableCheckpoints)
+			r.chunks.Iterate(func(key []byte, _ chunkMeta) bool {
+				allLiveChunks.Add(key)
+				return true
+			})
+			orphans, orphanBytes := r.scanOrphansLocked(&allLiveCerts, &allLiveChunks, policy.PreserveResumableCheckpoints)
 			for _, name := range orphans {
 				if _, isChunk := parseDigestName(name, "k-"); isChunk {
 					report.DeletedChunks++
@@ -345,7 +412,7 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 	// Execute leaf-to-root deletions.
 	deletedActual := make([][sha256.Size]byte, 0, len(toDelete))
 	var reclaimedBytes uint64
-	chunksBefore := len(r.chunks)
+	chunksBefore := r.chunks.Len()
 	for _, digest := range toDelete {
 		if cause := context.Cause(ctx); cause != nil {
 			report.DeletedBackups = deletedActual
@@ -361,7 +428,7 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 			reclaimedBytes += beforeDisk - r.diskBytes
 		}
 	}
-	chunksAfter := len(r.chunks)
+	chunksAfter := r.chunks.Len()
 	if chunksBefore > chunksAfter {
 		report.DeletedChunks += chunksBefore - chunksAfter
 	}
@@ -372,14 +439,18 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 	// unreferenced chunk files on disk.
 	if policy.SweepOrphans {
 		if !policy.PreserveResumableCheckpoints {
-			for op := range r.resumes {
-				if _, busy := r.inFlightOps[op]; busy {
+			for i := range r.resumes {
+				op := r.resumes[i].Operation
+				if op == ([sha256.Size]byte{}) {
 					continue
 				}
-				delete(r.resumes, op)
+				if r.inFlightOps.Has(op[:]) {
+					continue
+				}
+				r.resumeDeleteLocked(op)
 			}
 		}
-		orphans, orphanBytes := r.scanOrphansLocked(retained, retainedChunkSet, policy.PreserveResumableCheckpoints)
+		orphans, orphanBytes := r.scanOrphansLocked(&retained, &retainedChunkSet, policy.PreserveResumableCheckpoints)
 		removedAny := false
 		for _, name := range orphans {
 			if cause := context.Cause(ctx); cause != nil {
@@ -402,17 +473,21 @@ func (r *BackupRepository) PruneRepository(ctx context.Context, policy PrunePoli
 		}
 	}
 
-	report.LiveChunks = len(r.chunks)
+	report.LiveChunks = r.chunks.Len()
 	return report, nil
 }
 
-func (r *BackupRepository) selectPITRWindowBackupsLocked(windowStart hlc.Timestamp) map[[sha256.Size]byte]struct{} {
-	selected := make(map[[sha256.Size]byte]struct{})
+func (r *BackupRepository) selectPITRWindowBackupsLocked(windowStart hlc.Timestamp, selected *bytemap.Set) {
 	var anchorDigest [sha256.Size]byte
 	var anchorTS hlc.Timestamp
 	hasAnchor := false
 
-	for digest, rec := range r.records {
+	for i := range r.records {
+		rec := &r.records[i]
+		if !rec.live {
+			continue
+		}
+		digest := rec.certificate.Digest
 		f, err := openBackupRegular(r.root, consistentSidecarName(digest), os.O_RDONLY, 0)
 		if err != nil {
 			continue
@@ -427,7 +502,7 @@ func (r *BackupRepository) selectPITRWindowBackupsLocked(windowStart hlc.Timesta
 			continue
 		}
 		if !cc.SnapshotTimestamp.Less(windowStart) {
-			selected[digest] = struct{}{}
+			selected.Add(digest[:])
 		} else {
 			if !hasAnchor || anchorTS.Less(cc.SnapshotTimestamp) {
 				anchorTS = cc.SnapshotTimestamp
@@ -437,34 +512,39 @@ func (r *BackupRepository) selectPITRWindowBackupsLocked(windowStart hlc.Timesta
 		}
 	}
 	if hasAnchor {
-		selected[anchorDigest] = struct{}{}
+		selected.Add(anchorDigest[:])
 	}
-	return selected
 }
 
 func (r *BackupRepository) scanOrphansLocked(
-	liveCerts map[[sha256.Size]byte]struct{},
-	liveChunks map[[sha256.Size]byte]struct{},
+	liveCerts *bytemap.Set,
+	liveChunks *bytemap.Set,
 	preserveResumes bool,
 ) ([]string, uint64) {
 	entries, err := fs.ReadDir(r.root.FS(), ".")
 	if err != nil {
 		return nil, 0
 	}
-	resumePinnedChunks := make(map[[sha256.Size]byte]struct{})
-	for op, cp := range r.resumes {
-		_, busy := r.inFlightOps[op]
+	var resumePinnedChunks bytemap.Set
+	defer resumePinnedChunks.Close()
+	for i := range r.resumes {
+		cp := &r.resumes[i]
+		if cp.Operation == ([sha256.Size]byte{}) {
+			continue
+		}
+		busy := r.inFlightOps.Has(cp.Operation[:])
 		if !preserveResumes && !busy {
 			continue
 		}
 		for _, item := range cp.Completed {
 			for _, entry := range item.Recipe.Chunks {
-				resumePinnedChunks[entry.ChunkHash] = struct{}{}
+				resumePinnedChunks.Add(entry.ChunkHash[:])
 			}
 		}
 	}
 	var orphans []string
 	var totalBytes uint64
+	noInFlight := r.inFlightOps.Len() == 0
 	for _, entry := range entries {
 		name := entry.Name()
 		if name == "repository.lock" || entry.Type()&fs.ModeType != 0 {
@@ -473,20 +553,19 @@ func (r *BackupRepository) scanOrphansLocked(
 		isOrphan := false
 		switch {
 		case func() bool { _, ok := parseDigestName(name, "tc-"); return ok }():
-			isOrphan = len(r.inFlightOps) == 0
+			isOrphan = noInFlight
 		case func() bool { _, _, ok := parseArtifactName(name, "ta-"); return ok }():
-			isOrphan = len(r.inFlightOps) == 0
+			isOrphan = noInFlight
 		case func() bool { _, _, ok := parseArtifactName(name, "tm-"); return ok }():
-			isOrphan = len(r.inFlightOps) == 0
+			isOrphan = noInFlight
 		case func() bool { _, ok := parseChunkTempName(name); return ok }():
-			isOrphan = len(r.inFlightOps) == 0
+			isOrphan = noInFlight
 		case func() bool {
 			op, _, ok := parseArtifactName(name, "lb-")
 			if !ok {
 				return false
 			}
-			_, busy := r.inFlightOps[op]
-			return !busy
+			return !r.inFlightOps.Has(op[:])
 		}():
 			isOrphan = true
 		case func() bool {
@@ -494,7 +573,7 @@ func (r *BackupRepository) scanOrphansLocked(
 			if !ok {
 				return false
 			}
-			if _, busy := r.inFlightOps[op]; busy {
+			if r.inFlightOps.Has(op[:]) {
 				return false
 			}
 			if isTemp {
@@ -509,10 +588,9 @@ func (r *BackupRepository) scanOrphansLocked(
 				return false
 			}
 			if isTemp {
-				return len(r.inFlightOps) == 0
+				return noInFlight
 			}
-			_, live := liveCerts[d]
-			return !live
+			return !liveCerts.Has(d[:])
 		}():
 			isOrphan = true
 		case func() bool {
@@ -520,11 +598,10 @@ func (r *BackupRepository) scanOrphansLocked(
 			if !ok {
 				return false
 			}
-			_, live := liveCerts[d]
-			if !live {
+			if !liveCerts.Has(d[:]) {
 				return true
 			}
-			rec, ok := r.records[d]
+			rec, ok := r.recordGetLocked(d)
 			return ok && idx >= len(rec.certificate.Groups)
 		}():
 			isOrphan = true
@@ -533,11 +610,10 @@ func (r *BackupRepository) scanOrphansLocked(
 			if !ok {
 				return false
 			}
-			_, live := liveCerts[d]
-			if !live {
+			if !liveCerts.Has(d[:]) {
 				return true
 			}
-			rec, ok := r.records[d]
+			rec, ok := r.recordGetLocked(d)
 			return ok && idx >= len(rec.certificate.Groups)
 		}():
 			isOrphan = true
@@ -546,13 +622,10 @@ func (r *BackupRepository) scanOrphansLocked(
 			if !ok {
 				return false
 			}
-			if _, live := liveChunks[h]; live {
+			if liveChunks.Has(h[:]) || resumePinnedChunks.Has(h[:]) {
 				return false
 			}
-			if _, rPinned := resumePinnedChunks[h]; rPinned {
-				return false
-			}
-			if r.activeChunkPins[h] > 0 || r.stagingChunks[h] > 0 {
+			if chunkPinCount(&r.activeChunkPins, h) > 0 || chunkPinCount(&r.stagingChunks, h) > 0 {
 				return false
 			}
 			return true
@@ -571,12 +644,16 @@ func (r *BackupRepository) scanOrphansLocked(
 }
 
 func (r *BackupRepository) sortedBackupDigestsDescLocked() [][sha256.Size]byte {
-	out := make([][sha256.Size]byte, 0, len(r.records))
-	for d := range r.records {
-		out = append(out, d)
+	out := make([][sha256.Size]byte, 0, r.recordCountLocked())
+	for i := range r.records {
+		if r.records[i].live {
+			out = append(out, r.records[i].certificate.Digest)
+		}
 	}
 	slices.SortFunc(out, func(a, b [sha256.Size]byte) int {
-		ca, cb := r.records[a].certificate, r.records[b].certificate
+		ra, _ := r.recordGetLocked(a)
+		rb, _ := r.recordGetLocked(b)
+		ca, cb := ra.certificate, rb.certificate
 		if ca.CatalogGeneration != cb.CatalogGeneration {
 			if ca.CatalogGeneration > cb.CatalogGeneration {
 				return -1
@@ -594,11 +671,15 @@ func (r *BackupRepository) sortedBackupDigestsDescLocked() [][sha256.Size]byte {
 	return out
 }
 
-func sortedDigests(set map[[sha256.Size]byte]struct{}) [][sha256.Size]byte {
-	out := make([][sha256.Size]byte, 0, len(set))
-	for d := range set {
-		out = append(out, d)
+func sortedDigests(set *bytemap.Set) [][sha256.Size]byte {
+	if set.Len() == 0 {
+		return nil
 	}
+	out := make([][sha256.Size]byte, 0, set.Len())
+	set.Iterate(func(key []byte) bool {
+		out = append(out, [sha256.Size]byte(key))
+		return true
+	})
 	slices.SortFunc(out, func(a, b [sha256.Size]byte) int {
 		return bytes.Compare(a[:], b[:])
 	})

@@ -432,8 +432,9 @@ func (r *BackupRepository) findPublishedConsistent(
 		sidecarMissing bool
 		sidecarOpenErr error
 	)
-	for _, record := range r.records {
-		if record.certificate.Operation != operation {
+	for i := range r.records {
+		record := r.records[i]
+		if !record.live || record.certificate.Operation != operation {
 			continue
 		}
 		if record.certificate.CatalogGeneration != authority.Generation ||
@@ -484,7 +485,7 @@ func (r *BackupRepository) VerifyConsistentSidecarIfPresent(base Certificate) (C
 		r.mu.RUnlock()
 		return ConsistentCertificate{}, false, ErrRepository
 	}
-	record, exists := r.records[base.Digest]
+	record, exists := r.recordGetLocked(base.Digest)
 	if !exists {
 		r.mu.RUnlock()
 		return ConsistentCertificate{}, false, ErrNotFound
@@ -606,7 +607,7 @@ func (r *BackupRepository) CollectConsistentIncrementalLive(
 	if r.closed || r.failed {
 		return ConsistentCertificate{}, ErrRepository
 	}
-	rec, ok := r.records[cert.Digest]
+	rec, ok := r.recordGetLocked(cert.Digest)
 	if !ok {
 		return ConsistentCertificate{}, ErrRepository
 	}
@@ -640,7 +641,7 @@ func (r *BackupRepository) CollectConsistentIncrementalLive(
 	rec.rawBytes += sidecarLen
 	rec.consistent = true
 	rec.snapshotTimestamp = snapshotTimestamp
-	r.records[cert.Digest] = rec
+	r.recordPutLocked(cert.Digest, rec)
 	r.diskBytes += sidecarLen
 	return cc, nil
 }

@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
 // groupChunkResult captures one group's deduplicated chunk recipe and savings.
@@ -42,7 +43,7 @@ type chunkStreamWriter struct {
 	newChunks      uint64
 	savedBytes     uint64
 	stagedHashes   [][sha256.Size]byte
-	createdByOp    map[[sha256.Size]byte]chunkMeta
+	createdByOp    *bytemap.Table[chunkMeta]
 	createdByOpMu  *sync.Mutex
 	onFirstFailErr error
 }
@@ -122,12 +123,12 @@ func (w *chunkStreamWriter) flushChunk() error {
 		w.repo.mu.Unlock()
 		return ErrRepository
 	}
-	if meta, exists := w.repo.chunks[chunkHash]; exists {
+	if meta, exists := w.repo.chunks.Get(chunkHash[:]); exists {
 		if meta.rawBytes != rawLen {
 			w.repo.mu.Unlock()
 			return ErrChunkCorrupt
 		}
-		w.repo.stagingChunks[chunkHash]++
+		incChunkPin(&w.repo.stagingChunks, chunkHash)
 		w.repo.mu.Unlock()
 		w.recordReusedChunk(chunkHash, rawLen, uint32(meta.storedBytes))
 		return nil
@@ -136,14 +137,14 @@ func (w *chunkStreamWriter) flushChunk() error {
 
 	if w.createdByOpMu != nil {
 		w.createdByOpMu.Lock()
-		if meta, exists := w.createdByOp[chunkHash]; exists {
+		if meta, exists := w.createdByOp.Get(chunkHash[:]); exists {
 			w.createdByOpMu.Unlock()
 			w.repo.mu.Lock()
 			if w.repo.closed || w.repo.failed {
 				w.repo.mu.Unlock()
 				return ErrRepository
 			}
-			w.repo.stagingChunks[chunkHash]++
+			incChunkPin(&w.repo.stagingChunks, chunkHash)
 			w.repo.mu.Unlock()
 			w.recordReusedChunk(chunkHash, rawLen, uint32(meta.storedBytes))
 			return nil
@@ -174,7 +175,7 @@ func (w *chunkStreamWriter) flushChunk() error {
 	w.stagedHashes = append(w.stagedHashes, chunkHash)
 	if w.createdByOpMu != nil {
 		w.createdByOpMu.Lock()
-		w.createdByOp[chunkHash] = chunkMeta{storedBytes: storedBytes, rawBytes: rawLen}
+		w.createdByOp.Put(chunkHash[:], chunkMeta{storedBytes: storedBytes, rawBytes: rawLen})
 		w.createdByOpMu.Unlock()
 	}
 	w.entries = append(w.entries, ChunkRecipeEntry{
@@ -239,12 +240,12 @@ func (r *BackupRepository) writeContentAddressedChunk(
 		_ = root.Remove(tmpName)
 		return 0, false, ErrRepository
 	}
-	if meta, exists := r.chunks[chunkHash]; exists {
+	if meta, exists := r.chunks.Get(chunkHash[:]); exists {
 		_ = root.Remove(tmpName)
 		if meta.rawBytes != rawLen {
 			return 0, false, ErrChunkCorrupt
 		}
-		r.stagingChunks[chunkHash]++
+		incChunkPin(&r.stagingChunks, chunkHash)
 		return meta.storedBytes, true, nil
 	}
 	if err := replaceBackupEntry(r.root, tmpName, finalName); err != nil {
@@ -255,9 +256,9 @@ func (r *BackupRepository) writeContentAddressedChunk(
 		if verifyErr != nil {
 			return 0, false, errors.Join(err, verifyErr)
 		}
-		r.stagingChunks[chunkHash]++
+		incChunkPin(&r.stagingChunks, chunkHash)
 		return meta.storedBytes, true, nil
 	}
-	r.stagingChunks[chunkHash]++
+	incChunkPin(&r.stagingChunks, chunkHash)
 	return uint64(len(encoded)), false, nil
 }

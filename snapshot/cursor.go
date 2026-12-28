@@ -31,7 +31,7 @@ type Cursor struct {
 	private       bool // a promotion mirror may have skipped an applied prefix
 	stopped       bool
 	cancel        context.CancelFunc
-	watchers      map[chan struct{}]struct{}
+	watchers      []chan struct{}
 	onError       func(error)
 	root          string
 	unlock        func()
@@ -409,11 +409,20 @@ func (c *Cursor) Handler(token string) http.Handler {
 		var wake chan struct{}
 		if q.Get("follow") == "1" {
 			wake = make(chan struct{}, 1)
-			if c.watchers == nil {
-				c.watchers = make(map[chan struct{}]struct{})
-			}
-			c.watchers[wake] = struct{}{}
-			defer func() { c.mu.Lock(); delete(c.watchers, wake); c.mu.Unlock() }()
+			c.watchers = append(c.watchers, wake)
+			defer func() {
+				c.mu.Lock()
+				for i, w := range c.watchers {
+					if w == wake {
+						last := len(c.watchers) - 1
+						c.watchers[i] = c.watchers[last]
+						c.watchers[last] = nil
+						c.watchers = c.watchers[:last]
+						break
+					}
+				}
+				c.mu.Unlock()
+			}()
 		}
 		c.mu.Unlock()
 		if closed {
@@ -509,7 +518,7 @@ func (c *Cursor) publish(stop bool) {
 	snap := c.pos
 	c.posSnap.Store(&snap)
 	c.stopped = c.stopped || stop
-	for wake := range c.watchers {
+	for _, wake := range c.watchers {
 		select {
 		case wake <- struct{}{}:
 		default:

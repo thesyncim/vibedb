@@ -122,7 +122,7 @@ func BenchmarkRepositoryVerifyArtifactFile(b *testing.B) {
 		b.Fatal(err)
 	}
 	appendAll(b, repo, descriptor, payload, 0)
-	rec := repo.records[descriptor.ArtifactHash]
+	rec := repo.recordGetLocked(descriptor.ArtifactHash)
 	f := rec.file
 	defer repo.Close()
 

@@ -285,14 +285,14 @@ func TestRepositoryFinishRejectsRetiredReplacementRecord(t *testing.T) {
 	if _, _, err := repository.Append(descriptor, 0, first, sha256.Sum256(first)); err != nil {
 		t.Fatal(err)
 	}
-	retired := repository.records[descriptor.ArtifactHash]
+	retired := repository.recordGetLocked(descriptor.ArtifactHash)
 	if _, err := repository.AbandonArtifact(testAbandonmentWitness(request, descriptor)); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := repository.Append(descriptor, 0, first, sha256.Sum256(first)); err != nil {
 		t.Fatal(err)
 	}
-	if repository.records[descriptor.ArtifactHash] == retired {
+	if repository.recordGetLocked(descriptor.ArtifactHash) == retired {
 		t.Fatal("replacement append reused retired record")
 	}
 	if err := repository.finish(context.Background(), nil, retired); !errors.Is(err, ErrStaleFence) {

@@ -3,6 +3,7 @@ package snapshottransfer
 import (
 	"context"
 	"io"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
@@ -27,7 +28,7 @@ type GroupBootstrapControlRegistryOptions struct {
 // this registry contributes a process-wide connection ceiling.
 type GroupBootstrapControlRegistry struct {
 	trustDomain  rafttransport.TrustDomain
-	services     map[raftmember.GroupKey]*BootstrapControlService
+	services     []GroupBootstrapControlService
 	readDeadline rafttransport.DeadlineFunc
 	slots        chan struct{}
 	complete     func(raftmember.GroupKey)
@@ -41,8 +42,8 @@ func NewGroupBootstrapControlRegistry(
 		options.MaxConnections <= 0 || options.MaxConnections > AbsoluteMaxBootstrapConcurrency {
 		return nil, ErrBootstrapControl
 	}
-	services := make(map[raftmember.GroupKey]*BootstrapControlService, len(options.Services))
-	for _, entry := range options.Services {
+	services := make([]GroupBootstrapControlService, len(options.Services))
+	for i, entry := range options.Services {
 		if entry.Group == (raftmember.GroupKey{}) || entry.Service == nil {
 			return nil, ErrBootstrapControl
 		}
@@ -51,14 +52,29 @@ func NewGroupBootstrapControlRegistry(
 		if want != options.TrustDomain {
 			return nil, ErrBootstrapUnauthorized
 		}
-		if _, duplicate := services[entry.Group]; duplicate {
+		services[i] = entry
+	}
+	slices.SortFunc(services, func(a, b GroupBootstrapControlService) int {
+		return compareGroupKey(a.Group, b.Group)
+	})
+	for i := 1; i < len(services); i++ {
+		if compareGroupKey(services[i-1].Group, services[i].Group) == 0 {
 			return nil, ErrBootstrapControl
 		}
-		services[entry.Group] = entry.Service
 	}
 	return &GroupBootstrapControlRegistry{trustDomain: options.TrustDomain,
 		services: services, readDeadline: options.ReadDeadline,
 		slots: make(chan struct{}, options.MaxConnections), complete: options.Complete}, nil
+}
+
+func (registry *GroupBootstrapControlRegistry) lookupService(group raftmember.GroupKey) *BootstrapControlService {
+	idx, ok := slices.BinarySearchFunc(registry.services, group, func(e GroupBootstrapControlService, key raftmember.GroupKey) int {
+		return compareGroupKey(e.Group, key)
+	})
+	if !ok {
+		return nil
+	}
+	return registry.services[idx].Service
 }
 
 func (registry *GroupBootstrapControlRegistry) Serve(
@@ -94,7 +110,7 @@ func (registry *GroupBootstrapControlRegistry) Serve(
 	if err != nil {
 		return err
 	}
-	service := registry.services[request.Descriptor.Group]
+	service := registry.lookupService(request.Descriptor.Group)
 	if service == nil {
 		return ErrBootstrapUnauthorized
 	}

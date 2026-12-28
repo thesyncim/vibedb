@@ -1,6 +1,8 @@
 package snapshotmodel
 
 import (
+	"slices"
+
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
@@ -131,6 +133,147 @@ func (t *strTable[V]) clone() strTable[V] {
 	return out
 }
 
+type preparedEntry struct {
+	id uint64
+	p  prepared
+}
+
+type preparedList []preparedEntry
+
+func (l preparedList) get(id uint64) (prepared, bool) {
+	for _, e := range l {
+		if e.id == id {
+			return e.p, true
+		}
+	}
+	return prepared{}, false
+}
+
+func (l *preparedList) set(id uint64, p prepared) {
+	s := *l
+	for i := range s {
+		if s[i].id == id {
+			s[i].p = p
+			return
+		}
+	}
+	*l = append(s, preparedEntry{id: id, p: p})
+}
+
+func (l *preparedList) del(id uint64) {
+	s := *l
+	for i := range s {
+		if s[i].id == id {
+			last := len(s) - 1
+			s[i] = s[last]
+			s[last] = preparedEntry{}
+			*l = s[:last]
+			return
+		}
+	}
+}
+
+func (l preparedList) clone() preparedList {
+	if len(l) == 0 {
+		return nil
+	}
+	return append(preparedList(nil), l...)
+}
+
+type u64Set []uint64
+
+func (s u64Set) has(id uint64) bool {
+	if n := len(s); n == 0 || id > s[n-1] {
+		return false
+	} else if id == s[n-1] {
+		return true
+	}
+	_, ok := slices.BinarySearch(s, id)
+	return ok
+}
+
+func (s *u64Set) add(id uint64) {
+	cur := *s
+	if n := len(cur); n == 0 || id > cur[n-1] {
+		*s = append(cur, id)
+		return
+	} else if id == cur[n-1] {
+		return
+	}
+	i, ok := slices.BinarySearch(cur, id)
+	if ok {
+		return
+	}
+	*s = slices.Insert(cur, i, id)
+}
+
+func (s u64Set) clone() u64Set {
+	if len(s) == 0 {
+		return nil
+	}
+	return append(u64Set(nil), s...)
+}
+
+type decisionEntry struct {
+	id uint64
+	d  decision
+}
+
+type decisionList []decisionEntry
+
+func (l decisionList) get(id uint64) (decision, bool) {
+	if n := len(l); n == 0 || id > l[n-1].id {
+		return decision{}, false
+	} else if id == l[n-1].id {
+		return l[n-1].d, true
+	}
+	lo, hi := 0, len(l)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if l[mid].id < id {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(l) && l[lo].id == id {
+		return l[lo].d, true
+	}
+	return decision{}, false
+}
+
+func (l *decisionList) set(id uint64, d decision) {
+	cur := *l
+	if n := len(cur); n == 0 || id > cur[n-1].id {
+		*l = append(cur, decisionEntry{id: id, d: d})
+		return
+	} else if id == cur[n-1].id {
+		cur[n-1].d = d
+		return
+	}
+	lo, hi := 0, len(cur)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if cur[mid].id < id {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(cur) && cur[lo].id == id {
+		cur[lo].d = d
+		return
+	}
+	*l = slices.Insert(cur, lo, decisionEntry{id: id, d: d})
+}
+
+func (l decisionList) clone() decisionList {
+	if len(l) == 0 {
+		return nil
+	}
+	return append(decisionList(nil), l...)
+}
+
 // replica is one member's replicated state machine plus its in-memory
 // before-image window.
 type replica struct {
@@ -141,11 +284,11 @@ type replica struct {
 
 	values      strTable[string]
 	commitClock hlc.Timestamp
-	prepared    map[uint64]prepared
+	prepared    preparedList
 	intents     strTable[uint64]
-	aborted     map[uint64]bool
-	committed   map[uint64]bool
-	decisions   map[uint64]decision
+	aborted     u64Set
+	committed   u64Set
+	decisions   decisionList
 
 	undo  []undoRecord
 	floor hlc.Timestamp
@@ -182,9 +325,7 @@ func (s *sim) newGroup(id int) *group {
 	// stamps until a leader moves to it: the case the clock handoff covers.
 	g := &group{id: id, leader: id % max(1, len(s.nodes)-1)}
 	for n := range s.nodes {
-		g.replicas = append(g.replicas, &replica{group: id, node: n,
-			prepared: map[uint64]prepared{},
-			aborted:  map[uint64]bool{}, committed: map[uint64]bool{}, decisions: map[uint64]decision{}})
+		g.replicas = append(g.replicas, &replica{group: id, node: n})
 	}
 	return g
 }
@@ -199,8 +340,8 @@ func (s *sim) closed(r *replica) hlc.Timestamp {
 	if s.has(MutClosureIgnoresPrepared) {
 		return c
 	}
-	for _, p := range r.prepared {
-		if prev := p.ts.Prev(); prev.Less(c) {
+	for _, entry := range r.prepared {
+		if prev := entry.p.ts.Prev(); prev.Less(c) {
 			c = prev
 		}
 	}
@@ -353,10 +494,10 @@ func (s *sim) apply(g *group, r *replica, e entry) applyResult {
 		}
 		return applyResult{ok: true, ts: e.stamp}
 	case entryPrepare:
-		if p, ok := r.prepared[e.txn]; ok {
+		if p, ok := r.prepared.get(e.txn); ok {
 			return applyResult{ok: true, ts: p.ts}
 		}
-		if r.aborted[e.txn] || r.committed[e.txn] {
+		if r.aborted.has(e.txn) || r.committed.has(e.txn) {
 			return applyResult{}
 		}
 		for _, m := range e.muts {
@@ -367,20 +508,20 @@ func (s *sim) apply(g *group, r *replica, e entry) applyResult {
 		for _, m := range e.muts {
 			r.intents.set(m.key, e.txn)
 		}
-		r.prepared[e.txn] = prepared{ts: e.stamp, muts: e.muts}
+		r.prepared.set(e.txn, prepared{ts: e.stamp, muts: e.muts})
 		return applyResult{ok: true, ts: e.stamp}
 	case entryDecide:
-		d, ok := r.decisions[e.txn]
+		d, ok := r.decisions.get(e.txn)
 		if !ok {
 			d = decision{commit: e.commit, s: e.s}
-			r.decisions[e.txn] = d
+			r.decisions.set(e.txn, d)
 		}
 		return applyResult{ok: true, decision: d}
 	case entryCommit:
-		if r.committed[e.txn] {
+		if r.committed.has(e.txn) {
 			return applyResult{ok: true}
 		}
-		p, ok := r.prepared[e.txn]
+		p, ok := r.prepared.get(e.txn)
 		if !ok {
 			s.invariant("group %d replica %d: commit of unprepared txn %d", g.id, r.node, e.txn)
 			return applyResult{}
@@ -400,20 +541,20 @@ func (s *sim) apply(g *group, r *replica, e entry) applyResult {
 			r.intents.del(m.key)
 			s.version(r, m, vts)
 		}
-		delete(r.prepared, e.txn)
-		r.committed[e.txn] = true
+		r.prepared.del(e.txn)
+		r.committed.add(e.txn)
 		return applyResult{ok: true}
 	case entryAbort:
-		if p, ok := r.prepared[e.txn]; ok {
+		if p, ok := r.prepared.get(e.txn); ok {
 			for _, m := range p.muts {
 				r.intents.del(m.key)
 				if s.has(MutAbortAppliesWrites) {
 					s.version(r, m, e.stamp)
 				}
 			}
-			delete(r.prepared, e.txn)
+			r.prepared.del(e.txn)
 		}
-		r.aborted[e.txn] = true
+		r.aborted.add(e.txn)
 		return applyResult{ok: true}
 	case entryTick:
 		return applyResult{ok: true}
@@ -529,22 +670,14 @@ func (s *sim) installSnapshot(r, from *replica) {
 	r.commitClock = from.commitClock
 	r.values = from.values.clone()
 	r.intents = from.intents.clone()
-	r.prepared = cloneMap(from.prepared)
-	r.aborted = cloneMap(from.aborted)
-	r.committed = cloneMap(from.committed)
-	r.decisions = cloneMap(from.decisions)
+	r.prepared = from.prepared.clone()
+	r.aborted = from.aborted.clone()
+	r.committed = from.committed.clone()
+	r.decisions = from.decisions.clone()
 	r.undo = nil
 	if !s.has(MutFloorNotResetOnSnapshot) {
 		r.floor = r.commitClock
 	}
-}
-
-func cloneMap[K comparable, V any](m map[K]V) map[K]V {
-	out := make(map[K]V, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
-	return out
 }
 
 func (s *sim) heal(g *group, r *replica) {

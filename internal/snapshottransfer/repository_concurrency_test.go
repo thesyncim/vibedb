@@ -632,7 +632,7 @@ func TestRepositoryCachedStageFileCrashRecoveryAndConcurrentClose(t *testing.T) 
 		t.Fatal(err)
 	}
 	repo.mu.RLock()
-	sf0 := repo.records[desc.ArtifactHash].stageFile
+	sf0 := repo.recordGetLocked(desc.ArtifactHash).stageFile
 	repo.mu.RUnlock()
 	if sf0 == nil {
 		t.Fatal("expected rec.stageFile to remain cached after chunk 0")
@@ -643,7 +643,7 @@ func TestRepositoryCachedStageFileCrashRecoveryAndConcurrentClose(t *testing.T) 
 		t.Fatal(err)
 	}
 	repo.mu.RLock()
-	sf1 := repo.records[desc.ArtifactHash].stageFile
+	sf1 := repo.recordGetLocked(desc.ArtifactHash).stageFile
 	repo.mu.RUnlock()
 	if sf1 != sf0 {
 		t.Fatalf("rec.stageFile was reopened instead of cached: %p vs %p", sf1, sf0)
@@ -675,7 +675,7 @@ func TestRepositoryCachedStageFileCrashRecoveryAndConcurrentClose(t *testing.T) 
 	}
 	appendAll(t, reopened, desc, payload, off)
 	reopened.mu.RLock()
-	rec := reopened.records[desc.ArtifactHash]
+	rec := reopened.recordGetLocked(desc.ArtifactHash)
 	stageAfterFinish := rec.stageFile
 	completeAfterFinish := rec.complete
 	fileAfterFinish := rec.file
