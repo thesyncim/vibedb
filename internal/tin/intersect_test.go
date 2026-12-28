@@ -57,7 +57,7 @@ func TestIntersectIntoMatchesScalar(t *testing.T) {
 // referenceMerge intersects term kids the old way: decode every list fully,
 // then merge pairwise. matchTermsInto must equal it exactly while skipping
 // the long lists' decodes.
-func referenceMerge(ix *Index, kids []Query) []DocID {
+func (ix *Index) referenceMerge(kids []Query) []DocID {
 	var acc []DocID
 	for i, k := range kids {
 		p := ix.postingsOf(k.Term)
@@ -126,7 +126,7 @@ func TestMatchTermsIntoAgrees(t *testing.T) {
 					kids = append(kids, Query{Op: OpTerm, Term: mustHash(t, term)})
 				}
 				q := Query{Op: OpAnd, Kids: kids}
-				want := referenceMerge(ix, kids)
+				want := ix.referenceMerge(kids)
 				if got := ix.matchTermsInto(kids, nil); fmt.Sprint(got) != fmt.Sprint(want) {
 					t.Fatalf("%s/%s %q: termsInto %v, want %v", name, layout, terms, got, want)
 				}

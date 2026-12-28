@@ -14,8 +14,8 @@ func (l *Layered) ParseTINQL(input string) (Query, error) {
 	if l.plain() {
 		return l.base.ParseTINQL(input)
 	}
-	rs, pooled := borrowScratch(nil)
-	defer releaseScratch(rs, pooled)
+	rs := getSealedReadScratch()
+	defer rs.release(true)
 	d := layeredDict{l: l, rs: rs}
 	q, err := parseTINQLWithDict(&d, input)
 	if err == nil {

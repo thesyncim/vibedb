@@ -141,8 +141,8 @@ func TestToTSVectorConfigsAndPositions(t *testing.T) {
 	if got := v.String(); got != "'a':1,6,10 'and':8 'ate':9 'cat':3 'fat':2,11 'mat':7 'on':5 'rat':12 'sat':4" {
 		t.Fatalf("ConfigSimple = %q", got)
 	}
-	if Length(&v) != 9 {
-		t.Fatalf("Length = %d, want 9", Length(&v))
+	if v.Len() != 9 {
+		t.Fatalf("Len = %d, want 9", v.Len())
 	}
 
 	// English: drops stopwords ('a', 'on', 'and') while preserving original positions!
@@ -176,8 +176,8 @@ func TestToTSVectorConfigsAndPositions(t *testing.T) {
 
 	// Empty / punctuation-only input.
 	ToTSVectorInto(&v, ConfigPortuguese, "   --- !!! ")
-	if Length(&v) != 0 || v.String() != "" {
-		t.Fatalf("empty input = %q (len %d)", v.String(), Length(&v))
+	if v.Len() != 0 || v.String() != "" {
+		t.Fatalf("empty input = %q (len %d)", v.String(), v.Len())
 	}
 }
 

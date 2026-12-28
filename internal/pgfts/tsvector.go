@@ -2,16 +2,6 @@ package pgfts
 
 import "bytes"
 
-// --- TSVector Operations (SetWeight, Concat, Strip, Length, Lookup) ----------
-
-// Length returns the number of distinct lexemes in v (PostgreSQL length(tsvector)).
-func Length(v *TSVector) int {
-	if v == nil {
-		return 0
-	}
-	return len(v.Entries)
-}
-
 // SetWeightInto copies src into dst with every positional entry assigned weight w
 // (PostgreSQL setweight(tsvector, weight)). Positionless (stripped) lexemes stay
 // positionless. Safe when dst == src. Warm calls execute with 0 allocs/op.
@@ -69,23 +59,23 @@ func StripInto(dst *TSVector, src *TSVector) *TSVector {
 	return dst
 }
 
-// copyTSVectorInto copies src into dst without allocating on warm dst.
-func copyTSVectorInto(dst, src *TSVector) *TSVector {
-	if dst == src {
-		return dst
+// copyFrom copies src into v, reusing its buffers.
+func (v *TSVector) copyFrom(src *TSVector) *TSVector {
+	if v == src {
+		return v
 	}
 	if src == nil || len(src.Entries) == 0 {
-		dst.Reset()
-		return dst
+		v.Reset()
+		return v
 	}
-	dst.Entries = append(dst.Entries[:0], src.Entries...)
-	dst.Positions = append(dst.Positions[:0], src.Positions...)
-	dst.Arena = append(dst.Arena[:0], src.Arena...)
-	return dst
+	v.Entries = append(v.Entries[:0], src.Entries...)
+	v.Positions = append(v.Positions[:0], src.Positions...)
+	v.Arena = append(v.Arena[:0], src.Arena...)
+	return v
 }
 
-// maxPosOf returns the largest 1-based position in v, or 0 if v has no positions.
-func maxPosOf(v *TSVector) uint16 {
+// maxPos returns the largest 1-based position in v, or 0 if v has no positions.
+func (v *TSVector) maxPos() uint16 {
 	var m uint16
 	for _, p := range v.Positions {
 		if pos := p.Pos(); pos > m {
@@ -105,10 +95,10 @@ func ConcatInto(dst *TSVector, a, b *TSVector) *TSVector {
 		dst = &TSVector{}
 	}
 	if a == nil || len(a.Entries) == 0 {
-		return copyTSVectorInto(dst, b)
+		return dst.copyFrom(b)
 	}
 	if b == nil || len(b.Entries) == 0 {
-		return copyTSVectorInto(dst, a)
+		return dst.copyFrom(a)
 	}
 
 	alias := dst == a || dst == b
@@ -125,7 +115,7 @@ func ConcatInto(dst *TSVector, a, b *TSVector) *TSVector {
 		outArena = dst.Arena[:0]
 	}
 
-	shift := uint32(maxPosOf(a))
+	shift := uint32(a.maxPos())
 
 	appendShifted := func(dstPos []PosEntry, posOff int, srcPos []PosEntry) []PosEntry {
 		for _, p := range srcPos {

@@ -124,10 +124,7 @@ func TestDecodeRejectsInvalidUTF8StringContent(t *testing.T) {
 	for _, content := range [][]byte{
 		{0xfa}, {0xff}, {0x80}, {'a', 0xc3}, {0xc3, 0x28}, {0xed, 0xa0, 0x80},
 	} {
-		key := []byte{tagString}
-		for _, b := range content {
-			key = appendStringByte(key, b)
-		}
+		key := append([]byte{tagString}, content...)
 		key = append(key, 0, 0)
 		if _, _, _, err := DecodeComponent(nil, key, 0); err == nil {
 			t.Fatalf("accepted invalid UTF-8 content %x", content)
@@ -224,7 +221,7 @@ func TestDecodeRejectsMalformedWideExponent(t *testing.T) {
 func TestDecodeRejectsNonCanonicalDigits(t *testing.T) {
 	build := func(pairs ...byte) []byte {
 		key := []byte{tagNumber, tagNumberPositive}
-		key = appendExponent(key, int64(len(pairs)*2), false)
+		key = appendExponentMasked(key, int64(len(pairs)*2), 0)
 		key = append(key, pairs...)
 		return append(key, 0)
 	}

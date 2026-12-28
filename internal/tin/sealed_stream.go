@@ -285,14 +285,20 @@ type SealedReader struct {
 	lenVals   []uint32
 }
 
-func borrowScratch(scratch *SealedReadScratch) (*SealedReadScratch, bool) {
+func getSealedReadScratch() *SealedReadScratch {
+	return sealedReadScratchPool.Get().(*SealedReadScratch)
+}
+
+// borrow uses the caller's scratch when available. Only a nil receiver
+// borrows a buffer that release must return to the pool.
+func (scratch *SealedReadScratch) borrow() (*SealedReadScratch, bool) {
 	if scratch != nil {
 		return scratch, false
 	}
-	return sealedReadScratchPool.Get().(*SealedReadScratch), true
+	return getSealedReadScratch(), true
 }
 
-func releaseScratch(scratch *SealedReadScratch, pooled bool) {
+func (scratch *SealedReadScratch) release(pooled bool) {
 	if pooled && scratch != nil {
 		sealedReadScratchPool.Put(scratch)
 	}

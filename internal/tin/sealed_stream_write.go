@@ -234,7 +234,7 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 		}
 	}
 	slices.Sort(dictHashes)
-	return writeStreamTail(sw, w, entries, docIDs, docLens, dictHashes, func(h uint64) []byte {
+	return sw.writeTail(w, entries, docIDs, docLens, dictHashes, func(h uint64) []byte {
 		sp := ix.dict[h]
 		return ix.spellArena[sp.off : sp.off+sp.length]
 	}, ix.minDocLen, uint64(ix.nDocs), ix.tokens)
@@ -405,12 +405,11 @@ func (e *streamTermEncoder) writeTerm(sw *streamWriter, h uint64, n int) streamT
 	return entry
 }
 
-// writeStreamTail writes the term directory, the doc-length table (docIDs
+// writeTail writes the term directory, the doc-length table (docIDs
 // ascending with their lengths), the dictionary (dictHashes ascending,
 // spelling resolving each), and the footer with its file CRC, returning the
 // stream's total size.
-func writeStreamTail(
-	sw *streamWriter,
+func (sw *streamWriter) writeTail(
 	w io.Writer,
 	entries []streamTermEntry,
 	docIDs []DocID,

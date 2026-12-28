@@ -88,6 +88,30 @@ func TestCompileToTINQLIntoShapesAndExactness(t *testing.T) {
 			wantExact: false,
 		},
 		{
+			name:      "weighted_adjacent_phrase",
+			build:     func(q *TSQuery) { _ = ToTSQueryInto(q, ConfigSimple, "red <-> fox:A <-> cub") },
+			wantTINQL: `"red fox cub"`,
+			wantExact: false,
+		},
+		{
+			name:      "negated_weighted_adjacent_phrase",
+			build:     func(q *TSQuery) { _ = ToTSQueryInto(q, ConfigSimple, "!(red <-> fox:A <-> cub)") },
+			wantTINQL: "*",
+			wantExact: false,
+		},
+		{
+			name:      "negated_phrase_with_document_and",
+			build:     func(q *TSQuery) { _ = ToTSQueryInto(q, ConfigSimple, "!((red & grey) <-> fox)") },
+			wantTINQL: "*",
+			wantExact: false,
+		},
+		{
+			name:      "phrase_with_disjunction",
+			build:     func(q *TSQuery) { _ = ToTSQueryInto(q, ConfigSimple, "(red | grey) <-> fox") },
+			wantTINQL: "(red OR grey) THEN/0 fox",
+			wantExact: true,
+		},
+		{
 			name:      "prefix_in_adjacent_phrase_exact",
 			build:     func(q *TSQuery) { _ = ToTSQueryInto(q, ConfigPortuguese, "arrend:* <-> urbano") },
 			wantTINQL: "arrend* THEN/0 urbano",

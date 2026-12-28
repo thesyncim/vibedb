@@ -50,7 +50,7 @@ func shipRoundTrip(t *testing.T, sender *Index) (*Index, []byte) {
 	if len(seg.Lists) == 0 {
 		t.Fatal("nothing sealed to ship")
 	}
-	wire, err := MarshalSegment(seg)
+	wire, err := seg.Marshal()
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -62,7 +62,7 @@ func shipRoundTrip(t *testing.T, sender *Index) (*Index, []byte) {
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
-	wire2, err := MarshalSegment(got)
+	wire2, err := got.Marshal()
 	if err != nil || !bytes.Equal(wire, wire2) {
 		t.Fatal("remarshal unstable")
 	}
@@ -178,7 +178,7 @@ func TestSegmentSparseShipAndQuery(t *testing.T) {
 func TestSegmentRejects(t *testing.T) {
 	sender := segmentCorpus(t, 300)
 	seg := sender.ExportSegment()
-	wire, err := MarshalSegment(seg)
+	wire, err := seg.Marshal()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func TestSegmentRejects(t *testing.T) {
 	if _, err := OpenSegment(nil); err == nil {
 		t.Fatal("nil segment accepted")
 	}
-	if _, err := MarshalSegment(nil); err == nil {
+	if _, err := (*Segment)(nil).Marshal(); err == nil {
 		t.Fatal("nil marshal accepted")
 	}
 }
@@ -250,7 +250,7 @@ func TestLensSection(t *testing.T) {
 		if n != len(c.ids) {
 			t.Fatalf("%s: count %d, want %d", c.name, n, len(c.ids))
 		}
-		got, err := readLensSection(r, n)
+		got, err := r.readLensSection(n)
 		if err != nil {
 			t.Fatalf("%s: decode: %v", c.name, err)
 		}
@@ -266,7 +266,7 @@ func TestLensSection(t *testing.T) {
 			if r.err != nil {
 				continue
 			}
-			if _, err := readLensSection(r, n); err == nil {
+			if _, err := r.readLensSection(n); err == nil {
 				t.Fatalf("%s: prefix %d accepted", c.name, i)
 			}
 		}
@@ -277,7 +277,7 @@ func TestLensSection(t *testing.T) {
 	bad[4] = 2
 	r := &sealReader{b: bad}
 	_ = r.u32()
-	if _, err := readLensSection(r, 2); err == nil {
+	if _, err := r.readLensSection(2); err == nil {
 		t.Fatal("bad mode accepted")
 	}
 	// Zero gap (gapped ids 10, 20: mode at 4, base at 5..13, gap at 13).
@@ -286,7 +286,7 @@ func TestLensSection(t *testing.T) {
 	bad[13] = 0
 	r = &sealReader{b: bad}
 	_ = r.u32()
-	if _, err := readLensSection(r, 3); err == nil {
+	if _, err := r.readLensSection(3); err == nil {
 		t.Fatal("zero gap accepted")
 	}
 	// Wraparound duplicate: base 0, gaps 2^63, 2^63 wrap back to 0.
@@ -301,7 +301,7 @@ func TestLensSection(t *testing.T) {
 	wrap = binary.AppendUvarint(wrap, 1)
 	r = &sealReader{b: wrap}
 	_ = r.u32()
-	if _, err := readLensSection(r, 3); err == nil {
+	if _, err := r.readLensSection(3); err == nil {
 		t.Fatal("wraparound duplicate accepted")
 	}
 }
@@ -316,7 +316,7 @@ func BenchmarkSegmentShip(b *testing.B) {
 		}
 	}
 	seg := sender.ExportSegment()
-	wire, err := MarshalSegment(seg)
+	wire, err := seg.Marshal()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -331,7 +331,7 @@ func BenchmarkSegmentShip(b *testing.B) {
 		b.SetBytes(int64(len(wire)))
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
-			_, _ = MarshalSegment(seg)
+			_, _ = seg.Marshal()
 		}
 	})
 	b.Run("Unmarshal", func(b *testing.B) {

@@ -175,8 +175,8 @@ func (sr *SealedReader) TopKTermWithStats(
 	scratch *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
-	sc, pooled := borrowScratch(scratch)
-	defer releaseScratch(sc, pooled)
+	sc, pooled := scratch.borrow()
+	defer sc.release(pooled)
 	return sr.topKTermStats(term, idfV, avg, boost, topK, nil, nil, nil, sc, out)
 }
 
@@ -265,7 +265,7 @@ func (sr *SealedReader) topKTermStats(
 		stats.BlocksRead++
 		stats.BytesRead += nRead
 
-		rows := compactLiveFiltered(dead, fs, res, sc.ids[:], sc.cnts[:], int(bl.rows))
+		rows := dead.compactLive(fs, res, sc.ids[:], sc.cnts[:], int(bl.rows))
 		if rows == 0 {
 			continue
 		}
@@ -325,8 +325,8 @@ func (sr *SealedReader) TopKOrWANDWithStats(
 	scratch *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
-	sc, pooled := borrowScratch(scratch)
-	defer releaseScratch(sc, pooled)
+	sc, pooled := scratch.borrow()
+	defer sc.release(pooled)
 	return sr.topKOrWAND(kids, outerBoost, topK, nDocs, avg, sc.fillKidDF(kids, df), nil, nil, nil, sc, out)
 }
 
@@ -635,8 +635,8 @@ func (sr *SealedReader) TopKAndWithStats(
 	scratch *SealedReadScratch,
 	out []Scored,
 ) ([]Scored, StreamStats, error) {
-	sc, pooled := borrowScratch(scratch)
-	defer releaseScratch(sc, pooled)
+	sc, pooled := scratch.borrow()
+	defer sc.release(pooled)
 	return sr.topKAnd(kids, outerBoost, topK, nDocs, avg, sc.fillKidDF(kids, df), nil, nil, nil, sc, out)
 }
 

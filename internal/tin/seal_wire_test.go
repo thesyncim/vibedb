@@ -17,12 +17,12 @@ func wireRoundTrip(t *testing.T, ix *Index) map[uint64][]byte {
 		if p.sealed == nil {
 			continue
 		}
-		w, err := MarshalSealed(p.sealed)
+		w, err := p.sealed.marshal()
 		if err != nil {
 			t.Fatalf("term %d: marshal: %v", term, err)
 		}
-		if len(w) != sealWireLen(p.sealed) {
-			t.Fatalf("term %d: wire %d != predicted %d", term, len(w), sealWireLen(p.sealed))
+		if len(w) != p.sealed.wireLen() {
+			t.Fatalf("term %d: wire %d != predicted %d", term, len(w), p.sealed.wireLen())
 		}
 		rt, err := UnmarshalSealed(w)
 		if err != nil {
@@ -31,7 +31,7 @@ func wireRoundTrip(t *testing.T, ix *Index) map[uint64][]byte {
 		if !reflect.DeepEqual(rt, p.sealed) {
 			t.Fatalf("term %d: round trip changed structure", term)
 		}
-		w2, err := MarshalSealed(rt)
+		w2, err := rt.marshal()
 		if err != nil || !bytes.Equal(w, w2) {
 			t.Fatalf("term %d: remarshal unstable", term)
 		}
@@ -115,7 +115,7 @@ func TestSealSaturatedCheckpoint(t *testing.T) {
 	if !saturated {
 		t.Fatal("no checkpoint saturated, test is vacuous")
 	}
-	w, err := MarshalSealed(s)
+	w, err := s.marshal()
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
@@ -126,7 +126,7 @@ func TestSealSaturatedCheckpoint(t *testing.T) {
 	if !reflect.DeepEqual(rt, s) {
 		t.Fatal("round trip changed saturated structure")
 	}
-	w2, err := MarshalSealed(rt)
+	w2, err := rt.marshal()
 	if err != nil || !bytes.Equal(w, w2) {
 		t.Fatal("remarshal unstable")
 	}
@@ -158,10 +158,10 @@ func TestSealSaturatedCheckpoint(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open parse %q: %v", input, err)
 		}
-		if got, want := matchString(sealed, qs), matchString(open, qo); got != want {
+		if got, want := sealed.matchString(qs), open.matchString(qo); got != want {
 			t.Fatalf("%q match differs", input)
 		}
-		if got, want := scoreString(sealed, qs), scoreString(open, qo); got != want {
+		if got, want := sealed.scoreString(qs), open.scoreString(qo); got != want {
 			t.Fatalf("%q score differs", input)
 		}
 	}
@@ -175,7 +175,7 @@ func TestSealWireRejects(t *testing.T) {
 	for _, idx := range ix.postIdx {
 		p := &ix.postHdrs[idx]
 		if p.sealed != nil {
-			good, _ = MarshalSealed(p.sealed)
+			good, _ = p.sealed.marshal()
 			nb = len(p.sealed.blk)
 			break
 		}
@@ -246,7 +246,7 @@ func TestSealWireRejects(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "bad ids length") {
 		t.Fatalf("huge stream length failed as %v", err)
 	}
-	if _, err := MarshalSealed(nil); err == nil {
+	if _, err := (*sealedPostings)(nil).marshal(); err == nil {
 		t.Fatal("nil marshal accepted")
 	}
 }
@@ -264,7 +264,7 @@ func BenchmarkSealWire(b *testing.B) {
 	}
 	wires := make([][]byte, len(lists))
 	for i, s := range lists {
-		w, err := MarshalSealed(s)
+		w, err := s.marshal()
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -280,7 +280,7 @@ func BenchmarkSealWire(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
 			for _, s := range lists {
-				_, _ = MarshalSealed(s)
+				_, _ = s.marshal()
 			}
 		}
 	})

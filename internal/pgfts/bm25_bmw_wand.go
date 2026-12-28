@@ -391,14 +391,14 @@ func (m *BP128BMWIndex) SearchTSQueryBMWInto(
 		return dst[:0], true, nil
 	}
 	mode := BMWModeOR
-	if !pureBP128Node(q, q.Root, OpOr) {
-		if !pureBP128Node(q, q.Root, OpAnd) {
+	if !q.pureBP128Node(q.Root, OpOr) {
+		if !q.pureBP128Node(q.Root, OpAnd) {
 			return dst[:0], false, nil
 		}
 		mode = BMWModeAND
 	}
 	var stack [16][]byte
-	terms := collectQueryTermsSlice(q, q.Root, stack[:0])
+	terms := q.appendTerms(q.Root, stack[:0])
 	hits, err := m.SearchTopKBMWInto(terms, mode, k, dst, sc)
 	return hits, true, err
 }

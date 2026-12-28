@@ -139,7 +139,7 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 		}
 	}
 
-	finalizeTSVector(dst)
+	dst.finalize()
 	return nil
 }
 

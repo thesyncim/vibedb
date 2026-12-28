@@ -238,8 +238,8 @@ func (sr *SealedReader) TopKPhrase(
 	if !sr.hasPositions {
 		return out, stats, errNoPositions
 	}
-	sc, pooled := borrowScratch(scratch)
-	defer releaseScratch(sc, pooled)
+	sc, pooled := scratch.borrow()
+	defer sc.release(pooled)
 	matched, tf, dl, err := sr.phraseCollect(ph, slop, nil, sc, &stats)
 	if err != nil {
 		return out, stats, err
@@ -537,13 +537,13 @@ func (sr *SealedReader) ScoreFilteredWithResolver(
 		if !ok || entry.docFreq == 0 {
 			return out, StreamStats{}, nil
 		}
-		sc, pooled := borrowScratch(scratch)
-		defer releaseScratch(sc, pooled)
+		sc, pooled := scratch.borrow()
+		defer sc.release(pooled)
 		return sr.topKTermStats(q.Term, idf(int(sr.nDocs), int(entry.docFreq)), sr.AvgDocLen(), q.boostOf(), topK, nil, fs, res, sc, out)
 	case OpOr, OpAnd:
 		if len(q.Kids) > 0 && allTerms(q.Kids) {
-			sc, pooled := borrowScratch(scratch)
-			defer releaseScratch(sc, pooled)
+			sc, pooled := scratch.borrow()
+			defer sc.release(pooled)
 			dfs := sc.kidDF[:0]
 			for _, k := range q.Kids {
 				dfs = append(dfs, int(sr.DocFreq(k.Term)))
@@ -562,8 +562,8 @@ func (sr *SealedReader) ScoreFilteredWithResolver(
 		if !sr.hasPositions {
 			return out, stats, errNoPositions
 		}
-		sc, pooled := borrowScratch(scratch)
-		defer releaseScratch(sc, pooled)
+		sc, pooled := scratch.borrow()
+		defer sc.release(pooled)
 		matched, tf, dl, err := sr.phraseCollect(q.Phrase, q.Slop, nil, sc, &stats)
 		if err != nil {
 			return out, stats, err

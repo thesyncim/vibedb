@@ -557,7 +557,7 @@ func (ix *Index) appendLocked(id DocID, hash uint64, pos uint32) {
 	p := ix.postingsOf(hash)
 	if p == nil {
 		// off holds one boundary per entry plus the initial zero, so
-		// positionsOf(row) is always pos[off[row]:off[row+1]].
+		// positions(row) is always pos[off[row]:off[row+1]].
 		p = ix.allocOpenPostingsLocked(hash)
 	}
 	// Mutating a sealed list decodes it in place first; Seal is a
@@ -665,9 +665,13 @@ func (ix *Index) compactDocTermsLocked() {
 	ix.deadDocTerms = 0
 }
 
-// ensureSorted orders every posting list by document and the vocabulary by
-// spelling. Adds append in document-id order only by luck, so the first
-// Match or Score after a batch of Adds pays one amortized sort.
+type postingSortScratch struct {
+	ord []int
+	ids []DocID
+	pos []uint32
+	off []uint32
+}
+
 var (
 	postingSortScratchHot  atomic.Pointer[postingSortScratch]
 	postingSortScratchPool sync.Pool
@@ -685,50 +689,41 @@ func getPostingSortScratch() *postingSortScratch {
 	return &postingSortScratch{}
 }
 
-func putPostingSortScratch(s *postingSortScratch) {
-	if s == nil {
-		return
+func resetSortBuffer[T any](buf []T) []T {
+	if cap(buf) > postingSortScratchMaxCap {
+		return nil
 	}
-	if cap(s.ord) > postingSortScratchMaxCap {
-		s.ord = nil
-	} else {
-		s.ord = s.ord[:0]
-	}
-	if cap(s.ids) > postingSortScratchMaxCap {
-		s.ids = nil
-	} else {
-		s.ids = s.ids[:0]
-	}
-	if cap(s.pos) > postingSortScratchMaxCap {
-		s.pos = nil
-	} else {
-		s.pos = s.pos[:0]
-	}
-	if cap(s.off) > postingSortScratchMaxCap {
-		s.off = nil
-	} else {
-		s.off = s.off[:0]
-	}
+	return buf[:0]
+}
+
+func (s *postingSortScratch) release() {
+	s.ord = resetSortBuffer(s.ord)
+	s.ids = resetSortBuffer(s.ids)
+	s.pos = resetSortBuffer(s.pos)
+	s.off = resetSortBuffer(s.off)
 	if postingSortScratchHot.CompareAndSwap(nil, s) {
 		return
 	}
 	postingSortScratchPool.Put(s)
 }
 
+// ensureSorted orders every posting list by document and the vocabulary by
+// spelling. Adds append in document-id order only by luck, so the first
+// Match or Score after a batch of Adds pays one amortized sort.
 func (ix *Index) ensureSorted() {
 	ix.orderVocabulary()
 	if ix.sorted {
 		return
 	}
 	scratch := getPostingSortScratch()
-	defer putPostingSortScratch(scratch)
+	defer scratch.release()
 	for _, idx := range ix.postIdx {
 		p := &ix.postHdrs[idx]
 		// Sealed lists are sorted by construction; mutators unseal.
 		if p.sealed != nil || len(p.ids) < 2 {
 			continue
 		}
-		sortPostingsWithScratch(p, scratch)
+		p.sort(scratch)
 	}
 	ix.sorted = true
 }
@@ -750,7 +745,7 @@ func (ix *Index) Seal() {
 		// Adopt the packed form only when it shrinks: the block
 		// directory costs ~52 bytes, so rare-term lists stay open.
 		// Compression never regresses space, by construction.
-		if s := sealPostingsWithLens(p, ix); s != nil && s.sealedBytes() < openBytesOf(p) {
+		if s := p.seal(ix); s != nil && s.sealedBytes() < p.openBytes() {
 			p.sealed = s
 			p.ids, p.off, p.pos = nil, nil, nil
 		}
@@ -787,30 +782,17 @@ func (ix *Index) Seal() {
 	ix.sorted = true
 }
 
-// openBytesOf tallies one open list: 8 bytes per id, 4 per offset
+// openBytes tallies one open list: 8 bytes per id, 4 per offset
 // boundary, 4 per position.
-func openBytesOf(p *postings) uint64 {
+func (p *postings) openBytes() uint64 {
 	return 8*uint64(len(p.ids)) + 4*uint64(len(p.off)) + 4*uint64(len(p.pos))
 }
 
-type postingSortScratch struct {
-	ord []int
-	ids []DocID
-	pos []uint32
-	off []uint32
-}
-
-// sortPostings orders one posting list by ascending DocID. Already-sorted lists
+// sort orders one posting list by ascending DocID. Already-sorted lists
 // return in O(n) with zero allocations; unsorted lists use O(n log n) sorting
 // with a caller-owned scratch buffer to avoid quadratic worst-case stalls on
 // multi-tier or out-of-order bulk ingestion.
-func sortPostings(p *postings, ordBuf []int) []int {
-	s := postingSortScratch{ord: ordBuf}
-	sortPostingsWithScratch(p, &s)
-	return s.ord
-}
-
-func sortPostingsWithScratch(p *postings, s *postingSortScratch) {
+func (p *postings) sort(s *postingSortScratch) {
 	n := len(p.ids)
 	if n <= 1 {
 		return

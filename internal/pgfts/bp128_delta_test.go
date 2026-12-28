@@ -175,8 +175,8 @@ func TestBP128DeltaExactParityAndMerge(t *testing.T) {
 		t.Fatalf("pure negation BM25: got handled=%v err=%v, want false/nil", handled, err)
 	}
 
-	// Verify MergeBP128Delta + PGB1 round-trip preserves exact counts.
-	merged := MergeBP128Delta(base, delta)
+	// Verify MergeDelta + PGB1 round-trip preserves exact counts.
+	merged := base.MergeDelta(delta)
 	raw := merged.MarshalAppend(nil)
 	roundTrip, err := UnmarshalBP128Index(raw)
 	if err != nil {
@@ -210,7 +210,7 @@ func TestBP128DeltaEmptyBaseAndOverflowMerge(t *testing.T) {
 			live--
 		}
 		if delta.ShouldMerge(DefaultBP128DeltaMaxDocs) {
-			base = MergeBP128Delta(base, delta)
+			base = base.MergeDelta(delta)
 			delta.Reset(base.NumDocs())
 		}
 	}
@@ -608,10 +608,10 @@ func TestBP128DeltaNonReuseLeavesBaseImmutable(t *testing.T) {
 	ToTSVectorBytesInto(&tsv, ConfigSimple, []byte("alpha newword"))
 	delta.AddTSVector(&tsv)
 
-	merged := MergeBP128Delta(base, delta)
+	merged := base.MergeDelta(delta)
 	afterRaw := base.MarshalAppend(nil)
 	if !slices.Equal(beforeRaw, afterRaw) {
-		t.Fatalf("MergeBP128Delta mutated base index")
+		t.Fatalf("MergeDelta mutated base index")
 	}
 	var sc BP128Scratch
 	if got, _, _ := merged.CountExactInto(mustParseTSQuery(t, "newword"), &sc, nil); got != 1 {
@@ -644,7 +644,7 @@ func TestBP128DeltaFullBlockWithDeletedDeltaDoc(t *testing.T) {
 			merged, bmw = MergeBP128DeltaReuse(base, delta, BuildBP128BMW(base), &BP128MergeScratch{})
 			assertBMWStrictlyConservative(t, "full block", merged, bmw)
 		} else {
-			merged = MergeBP128Delta(base, delta)
+			merged = base.MergeDelta(delta)
 		}
 		hits, err := merged.SearchBM25Into(q, bp128BlockDocs+2, nil, nil)
 		if err != nil || len(hits) != bp128BlockDocs+1 || hits[0].DocID != live {
