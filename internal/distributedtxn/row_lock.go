@@ -90,6 +90,9 @@ type RowLockResult struct {
 
 // Acquired reports whether request key index i was acquired or verified.
 func (r RowLockResult) Acquired(i int) bool {
+	if r.AcquiredMask == nil && r.AcquiredCount == r.KeyCount {
+		return i >= 0 && i < r.KeyCount
+	}
 	return rowlock.Acquired(r.AcquiredMask, r.KeyCount, i)
 }
 

@@ -46,10 +46,9 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 	}
 
 	result := RowLockResult{
-		OwnerActive:  true,
-		Term:         1,
-		KeyCount:     len(req.Keys),
-		AcquiredMask: make([]byte, rowlock.BitmapBytes(len(req.Keys))),
+		OwnerActive: true,
+		Term:        1,
+		KeyCount:    len(req.Keys),
 	}
 	if req.WaitMode == RowLockWaitSkipLocked {
 		lt.lockShards(shardMask)
@@ -75,11 +74,24 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 		}
 		lt.unlockShards(shardMask)
 		if len(uniqueKeys) > 1 {
-			for i, k := range req.Keys {
+			count := 0
+			for _, k := range req.Keys {
 				if acquired.Has(k) {
-					rowlock.SetAcquired(result.AcquiredMask, i)
-					result.AcquiredCount++
+					count++
 				}
+			}
+			if count == len(req.Keys) {
+				result.AcquiredCount = count
+				return result, nil
+			}
+			if count > 0 {
+				result.AcquiredMask = make([]byte, rowlock.BitmapBytes(len(req.Keys)))
+				for i, k := range req.Keys {
+					if acquired.Has(k) {
+						rowlock.SetAcquired(result.AcquiredMask, i)
+					}
+				}
+				result.AcquiredCount = count
 			}
 		}
 		return result, nil
@@ -134,9 +146,7 @@ func (s *MemoryParticipantStore) AcquireRowLocks(
 }
 
 func (r *RowLockResult) markAllAcquired() {
-	for i := range r.KeyCount {
-		rowlock.SetAcquired(r.AcquiredMask, i)
-	}
+	r.AcquiredMask = nil
 	r.AcquiredCount = r.KeyCount
 }
 

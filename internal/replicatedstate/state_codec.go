@@ -155,10 +155,23 @@ type State struct {
 	ContentApplied uint64
 }
 
+type confStateInline4 struct {
+	conf      pb.ConfState
+	ids       [4]uint64
+	autoLeave bool
+}
+
+type confStateInline8 struct {
+	conf      pb.ConfState
+	ids       [8]uint64
+	autoLeave bool
+}
+
 // openConfStateCanonical decodes a deterministic pb.ConfState wire payload
 // matching appendConfStateDeterministic (fields 1..4 repeated non-packed
 // varint uint64 in order, field 5 optional bool varint 0 or 1, minimal
-// varints, no unknown fields) with a single uint64 slab and zero reflection.
+// varints, no unknown fields) with a single allocation when total <= 8 and
+// zero reflection.
 func openConfStateCanonical(src []byte) (*pb.ConfState, error) {
 	if len(src) == 0 {
 		return nil, ErrStateCorrupt
@@ -197,10 +210,33 @@ func openConfStateCanonical(src []byte) (*pb.ConfState, error) {
 		}
 	}
 	total := nVoters + nLearners + nOutgoing + nNext
-	conf := new(pb.ConfState)
+	var conf *pb.ConfState
 	var slab []uint64
-	if total > 0 {
+	if total <= 4 {
+		box := new(confStateInline4)
+		conf = &box.conf
+		if total > 0 {
+			slab = box.ids[:total]
+		}
+		if hasAutoLeave {
+			box.autoLeave = autoLeaveVal
+			conf.AutoLeave = &box.autoLeave
+		}
+	} else if total <= 8 {
+		box := new(confStateInline8)
+		conf = &box.conf
+		slab = box.ids[:total]
+		if hasAutoLeave {
+			box.autoLeave = autoLeaveVal
+			conf.AutoLeave = &box.autoLeave
+		}
+	} else {
+		conf = new(pb.ConfState)
 		slab = make([]uint64, total)
+		if hasAutoLeave {
+			b := autoLeaveVal
+			conf.AutoLeave = &b
+		}
 	}
 	oV, oL, oO, oN := 0, nVoters, nVoters+nLearners, nVoters+nLearners+nOutgoing
 	if nVoters > 0 {
@@ -214,10 +250,6 @@ func openConfStateCanonical(src []byte) (*pb.ConfState, error) {
 	}
 	if nNext > 0 {
 		conf.LearnersNext = slab[oN:total:total]
-	}
-	if hasAutoLeave {
-		b := autoLeaveVal
-		conf.AutoLeave = &b
 	}
 	rem = src
 	iV, iL, iO, iN := 0, 0, 0, 0
@@ -558,10 +590,10 @@ func OpenState(src []byte) (State, error) {
 		}
 	}
 	cursor := headerBytes
-	state.Binding.Distribution = string(src[cursor : cursor+distributionLen])
-	cursor += distributionLen
-	state.Binding.Shard = string(src[cursor : cursor+shardLen])
-	cursor += shardLen
+	ident := string(src[cursor : cursor+distributionLen+shardLen])
+	state.Binding.Distribution = ident[:distributionLen]
+	state.Binding.Shard = ident[distributionLen:]
+	cursor += distributionLen + shardLen
 	confBytes := src[cursor : cursor+confLen]
 	conf, err := openConfStateCanonical(confBytes)
 	if err != nil {

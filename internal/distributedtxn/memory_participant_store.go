@@ -33,9 +33,37 @@ type memoryGroupStore struct {
 	scanKeyArena []byte
 	scanID       uint64
 	txnIntents   map[uint64][]stagedIntentRef
+	refsPool     [][]stagedIntentRef
 	absentReadTS hlc.Timestamp
 	locks        atomic.Pointer[memRowLockTable]
 	valSlab      []byte
+}
+
+const (
+	memIntentRefsPoolMax = 128
+	memIntentRefsCapMax  = 64
+)
+
+func (g *memoryGroupStore) acquireRefsLocked(hint int) []stagedIntentRef {
+	var refs []stagedIntentRef
+	if n := len(g.refsPool); n > 0 {
+		refs = g.refsPool[n-1]
+		g.refsPool[n-1] = nil
+		g.refsPool = g.refsPool[:n-1]
+		refs = refs[:0]
+	}
+	if cap(refs) < hint {
+		refs = slices.Grow(refs, hint)
+	}
+	return refs
+}
+
+func (g *memoryGroupStore) releaseRefsLocked(refs []stagedIntentRef) {
+	if cap(refs) == 0 || cap(refs) > memIntentRefsCapMax || len(g.refsPool) >= memIntentRefsPoolMax {
+		return
+	}
+	clear(refs)
+	g.refsPool = append(g.refsPool, refs[:0])
 }
 
 const (
@@ -387,9 +415,13 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 
 	// Phase 2: Stage intents atomically on this group.
 	refs := g.txnIntents[txnID]
+	if len(refs) == 0 {
+		refs = g.acquireRefsLocked(len(intents))
+	}
 	for i := range intents {
 		ks := cachedKS.keyLocked(g, i, intents[i].Key)
-		if ks.activeIntentTxn == txnID {
+		wasActiveOnTxn := ks.activeIntentTxn == txnID
+		if wasActiveOnTxn {
 			// Idempotent retry: replace existing intent if timestamp differs.
 			if !ks.activeIntentTS.Equal(commitTS) {
 				ks.chain.ResolveIntent(ks.activeIntentTS, txnID, false)
@@ -401,16 +433,23 @@ func (s *MemoryParticipantStore) StageIntents(ctx context.Context, groupID uint6
 		case WriteOpDelete:
 			ks.chain.DeleteIntent(commitTS, txnID)
 		default:
+			if len(refs) == 0 {
+				g.releaseRefsLocked(refs)
+			} else {
+				g.txnIntents[txnID] = refs
+			}
 			return ErrInvalidState
 		}
 		ks.activeIntentTxn = txnID
 		ks.activeIntentTS = commitTS
 		updated := false
-		for j := range refs {
-			if bytes.Equal(refs[j].key, intents[i].Key) {
-				refs[j].ts = commitTS
-				updated = true
-				break
+		if wasActiveOnTxn {
+			for j := range refs {
+				if bytes.Equal(refs[j].key, intents[i].Key) {
+					refs[j].ts = commitTS
+					updated = true
+					break
+				}
 			}
 		}
 		if !updated {
@@ -515,6 +554,7 @@ func (s *MemoryParticipantStore) ResolveIntent(ctx context.Context, groupID uint
 		}
 	}
 	delete(g.txnIntents, txnID)
+	g.releaseRefsLocked(refs)
 	return nil
 }
 

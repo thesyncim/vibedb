@@ -86,6 +86,7 @@ type intentPlanner struct {
 	index     intentIndex
 	tail      []byte
 	left      int
+	chunkCap  int
 }
 
 // Page and whole-command transitions own the same row format. Bound the
@@ -139,17 +140,28 @@ func (p *intentPlanner) reserve(rows []transactionRowMutation, relation replicat
 // distinct keys as they arrive, without scanning large command values.
 func (p *intentPlanner) take(n int) []byte {
 	if len(p.tail) < n {
-		size := max(n, min(p.left, 256)*min(n, 256))
-		if w := p.workspace; w != nil && size <= 64<<10 {
+		const maxChunk = 64 << 10
+		rowEst := min(n, 256)
+		base := min(p.left, 256) * rowEst
+		if p.chunkCap == 0 {
+			p.chunkCap = base
+		} else if p.chunkCap < maxChunk {
+			p.chunkCap = min(p.chunkCap*2, maxChunk)
+		}
+		need := max(n, min(p.chunkCap, p.left*rowEst))
+		if need > maxChunk && n <= maxChunk {
+			need = maxChunk
+		}
+		if w := p.workspace; w != nil && need <= maxChunk {
 			// A release may reuse a larger preparation buffer, but another
 			// chunk must never overwrite rows already emitted by this plan.
-			if cap(w.data) < size {
-				w.data = make([]byte, size)
+			if cap(w.data) < need {
+				w.data = make([]byte, need)
 			}
 			p.tail = w.data
 			p.workspace = nil
 		} else {
-			p.tail = make([]byte, size)
+			p.tail = make([]byte, need)
 		}
 	}
 	row := p.tail[:n:n]

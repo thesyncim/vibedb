@@ -40,13 +40,6 @@ type decisionShard struct {
 	_             cpu.CacheLinePad
 }
 
-func (sh *decisionShard) rawBytesLocked(id uint64, entry *memoryDecisionEntry) []byte {
-	if entry.rawLen > 0 {
-		return entry.inline[:entry.rawLen]
-	}
-	return sh.overflow[id]
-}
-
 // MemoryDecisionStore is a thread-safe, sharded in-memory DecisionStore backed
 // by the compact binary DecisionRecord codec to enforce strict durable
 // invariants while keeping resolved-decision memory strictly bounded and
@@ -197,8 +190,15 @@ func (s *MemoryDecisionStore) GetDecision(ctx context.Context, txnID uint64) (De
 		sh.mu.RUnlock()
 		return DecisionRecord{}, false, nil
 	}
-	src := sh.rawBytesLocked(txnID, &entry)
-	rec, err := DecodeDecisionRecord(src)
+	var (
+		rec DecisionRecord
+		err error
+	)
+	if entry.rawLen > 0 {
+		rec, err = decodeDecisionRecordNoCRC(entry.inline[:entry.rawLen], nil)
+	} else {
+		rec, err = DecodeDecisionRecord(sh.overflow[txnID])
+	}
 	sh.mu.RUnlock()
 	if err != nil {
 		return DecisionRecord{}, false, err
@@ -342,7 +342,15 @@ func (s *MemoryDecisionStore) ListDecisions(ctx context.Context) ([]DecisionReco
 		if len(sh.records) > 0 {
 			out = slices.Grow(out, len(sh.records))
 			for id, entry := range sh.records {
-				rec, err := DecodeDecisionRecord(sh.rawBytesLocked(id, &entry))
+				var (
+					rec DecisionRecord
+					err error
+				)
+				if entry.rawLen > 0 {
+					rec, err = decodeDecisionRecordNoCRC(entry.inline[:entry.rawLen], nil)
+				} else {
+					rec, err = DecodeDecisionRecord(sh.overflow[id])
+				}
 				if err != nil {
 					sh.mu.RUnlock()
 					return nil, err
@@ -370,7 +378,15 @@ func (s *MemoryDecisionStore) ListUnresolvedDecisions(ctx context.Context) ([]De
 			out = slices.Grow(out, len(sh.unresolved))
 			for id := range sh.unresolved {
 				if entry, ok := sh.records[id]; ok && !entry.resolved {
-					rec, err := DecodeDecisionRecord(sh.rawBytesLocked(id, &entry))
+					var (
+						rec DecisionRecord
+						err error
+					)
+					if entry.rawLen > 0 {
+						rec, err = decodeDecisionRecordNoCRC(entry.inline[:entry.rawLen], nil)
+					} else {
+						rec, err = DecodeDecisionRecord(sh.overflow[id])
+					}
 					if err != nil {
 						sh.mu.RUnlock()
 						return nil, err

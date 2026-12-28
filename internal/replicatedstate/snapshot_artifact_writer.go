@@ -88,11 +88,17 @@ func WriteSnapshotArtifact(
 		uct1Scratch = snapshotUCT1Pool.Get()
 		defer snapshotUCT1Pool.Put(uct1Scratch)
 	}
-	writer := snapshotArtifactWriter{
+	writer := &hashScratch.writer
+	rowFn := writer.rowFn
+	*writer = snapshotArtifactWriter{
 		w: w, target: target, payload: payload,
 		lz4Scratch: lz4Scratch, uct1Scratch: uct1Scratch, hashScratch: hashScratch,
 		encodedBytes:   uint64(len(header)),
 		previousDigest: headerDigest, bundle: bundle,
+		rowFn: rowFn,
+	}
+	if writer.rowFn == nil {
+		writer.rowFn = writer.visitRow
 	}
 	writer.captureImage = snapshotArtifactEmptyCaptureImageDigest()
 	if err := writer.writeTable(SnapshotArtifactSystem, snapshot.RangeSystem); err != nil {
@@ -111,13 +117,14 @@ func WriteSnapshotArtifact(
 		}
 		writer.relationKind = relation.kind
 		writer.locatorCount = relation.globalIndex.LocatorCount
-		writer.image, err = newCanonicalImageHasher(
+		if err := initCanonicalImageHasher(
+			&hashScratch.image, hashScratch.imageHash,
 			relation.name, relation.target.Validation,
 			relation.target.ValidationDigest, relation.target.Validator,
-		)
-		if err != nil {
+		); err != nil {
 			return SnapshotArtifactManifest{}, err
 		}
+		writer.image = &hashScratch.image
 		before := writer.userRows
 		rows := user.RangeDocuments
 		if options.AsOf != nil {
@@ -186,45 +193,46 @@ func (w *snapshotArtifactWriter) writeTable(
 		return err
 	}
 	w.collection = collection
-	err := rangeRows(func(key, value []byte) error {
-		if collection == SnapshotArtifactUser {
-			if w.relationKind == RelationGlobalIndex &&
-				!validGlobalIndexLocator(value, w.locatorCount) {
-				return ErrSchemaProfile
-			}
-			if err := w.image.add(key, value); err != nil {
-				return err
-			}
-		}
-		if collection == SnapshotArtifactCapture {
-			w.captureImage = snapshotArtifactCaptureImageNext(w.captureImage, key, value)
-		}
-		rowBytes, ok := snapshotArtifactRowBytes(collection, key, value)
-		if !ok {
-			return fmt.Errorf("%w: row", ErrSnapshotArtifactBound)
-		}
-		if len(w.payload) != 0 && rowBytes > w.target-len(w.payload) {
-			if err := w.flush(); err != nil {
-				return err
-			}
-		}
-		if rowBytes > w.target {
-			return w.writeExceptionalRow(key, value, rowBytes)
-		}
-		w.payload = binary.LittleEndian.AppendUint32(w.payload, uint32(len(key)))
-		w.payload = binary.LittleEndian.AppendUint32(w.payload, uint32(len(value)))
-		w.payload = append(w.payload, key...)
-		w.payload = append(w.payload, value...)
-		if w.chunkRows == math.MaxUint32 {
-			return fmt.Errorf("%w: rows per chunk", ErrSnapshotArtifactBound)
-		}
-		w.chunkRows++
-		return nil
-	})
-	if err != nil {
+	if err := rangeRows(w.rowFn); err != nil {
 		return err
 	}
 	return w.flush()
+}
+
+func (w *snapshotArtifactWriter) visitRow(key, value []byte) error {
+	if w.collection == SnapshotArtifactUser {
+		if w.relationKind == RelationGlobalIndex &&
+			!validGlobalIndexLocator(value, w.locatorCount) {
+			return ErrSchemaProfile
+		}
+		if err := w.image.add(key, value); err != nil {
+			return err
+		}
+	}
+	if w.collection == SnapshotArtifactCapture {
+		w.captureImage = w.hashScratch.captureNext(w.captureImage, key, value)
+	}
+	rowBytes, ok := snapshotArtifactRowBytes(w.collection, key, value)
+	if !ok {
+		return fmt.Errorf("%w: row", ErrSnapshotArtifactBound)
+	}
+	if len(w.payload) != 0 && rowBytes > w.target-len(w.payload) {
+		if err := w.flush(); err != nil {
+			return err
+		}
+	}
+	if rowBytes > w.target {
+		return w.writeExceptionalRow(key, value, rowBytes)
+	}
+	w.payload = binary.LittleEndian.AppendUint32(w.payload, uint32(len(key)))
+	w.payload = binary.LittleEndian.AppendUint32(w.payload, uint32(len(value)))
+	w.payload = append(w.payload, key...)
+	w.payload = append(w.payload, value...)
+	if w.chunkRows == math.MaxUint32 {
+		return fmt.Errorf("%w: rows per chunk", ErrSnapshotArtifactBound)
+	}
+	w.chunkRows++
+	return nil
 }
 
 func snapshotArtifactRowBytes(collection SnapshotArtifactTable, key, value []byte) (int, bool) {

@@ -19,7 +19,9 @@ func encodeStringStream(dst []byte, cv *VCRColumnView, n int, scratch *VCRScratc
 	var firstStr []byte
 	haveFirst := false
 	allSame := true
+	dictInit := false
 	var prevStr []byte
+	var prevCode uint32
 	runs := 0
 	rlePayloadBytes := 0
 	rawBytes := 0
@@ -45,22 +47,34 @@ func encodeStringStream(dst []byte, cv *VCRColumnView, n int, scratch *VCRScratc
 			haveFirst = true
 			runs = 1
 			rlePayloadBytes = 8 + len(s)
-		} else {
-			if !bytes.Equal(s, firstStr) {
-				allSame = false
-			}
-			if !bytes.Equal(s, prevStr) {
-				runs++
-				rlePayloadBytes += 8 + len(s)
-				prevStr = s
+			scratch.codes[r] = 0
+			prevCode = 0
+			continue
+		}
+		if bytes.Equal(s, prevStr) {
+			scratch.codes[r] = prevCode
+			continue
+		}
+		if allSame {
+			allSame = false
+			// Lazily insert firstStr as dict entry 0 once a second value appears.
+			if _, ok := scratch.dictLookupInsert(cv, 0, firstStr); ok {
+				dictInit = true
+				dictPayloadBytes += len(firstStr)
+			} else {
+				dictOK = false
 			}
 		}
-		if dictOK {
+		runs++
+		rlePayloadBytes += 8 + len(s)
+		prevStr = s
+		if dictOK && dictInit {
 			code, ok := scratch.dictLookupInsert(cv, r, s)
 			if !ok {
 				dictOK = false
 			} else {
 				scratch.codes[r] = code
+				prevCode = code
 				if int(code) == len(scratch.dictSpans)-1 {
 					dictPayloadBytes += len(s)
 				}
@@ -388,13 +402,24 @@ func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, sc
 
 func vcrFNV1a(b []byte) uint64 {
 	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
+		seed  = 0x9e3779b97f4a7c15
+		prime = 0xbf58476d1ce4e5b9
 	)
-	h := uint64(offset64)
+	h := uint64(seed) ^ uint64(len(b))*prime
+	for len(b) >= 8 {
+		h ^= binary.LittleEndian.Uint64(b)
+		h *= prime
+		h ^= h >> 31
+		b = b[8:]
+	}
+	if len(b) >= 4 {
+		h ^= uint64(binary.LittleEndian.Uint32(b))
+		h *= prime
+		b = b[4:]
+	}
 	for _, c := range b {
 		h ^= uint64(c)
-		h *= prime64
+		h *= prime
 	}
-	return h
+	return h ^ (h >> 32)
 }
