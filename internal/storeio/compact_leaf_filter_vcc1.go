@@ -262,6 +262,29 @@ func vcc1CrossDeltaExcSeek(excData []byte, excCount, targetRow int, curIdx *int)
 	return 0, false
 }
 
+func vcc1MapDictMatch(dst, src *[4]uint64, mapData []byte, refDictCount, colDictCount, mapWidth int) {
+	clear(dst[:])
+	for a := range refDictCount {
+		bID := readCrossFDMapID(mapData, a, mapWidth)
+		if bID < colDictCount && src[bID>>6]&(uint64(1)<<uint(bID&63)) != 0 {
+			dst[a>>6] |= uint64(1) << uint(a&63)
+		}
+	}
+}
+
+func vcc1ExcLowerBound(excData []byte, excCount, stride, base int) int {
+	lo, hi := 0, excCount
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if int(binary.LittleEndian.Uint16(excData[mid*stride:])) < base {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
+}
+
 // evalCrossFDPredicateOnChunk evaluates predicates over a CrossFD column by
 // translating the predicate's matching colB dictID bitmap through fdMap onto
 // refHole's packed dictionary IDs (zero string decoding per row, single
@@ -301,24 +324,7 @@ func (st *compactStreamView) evalCrossFDPredicateOnChunk(
 			mapData := st.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
 			excData := st.data[vccCrossFDHdrBytes+mapLen:]
 			stride := 2 + mapWidth
-
-			// Map bMatch -> aMatch over refDictCount entries.
-			clear(sc.vccDictMatch[:])
-			if mapWidth == 1 {
-				for a := range refDictCount {
-					bID := int(mapData[a])
-					if bID < st.dictCount && sc.dictMatch[bID>>6]&(uint64(1)<<uint(bID&63)) != 0 {
-						sc.vccDictMatch[a>>6] |= uint64(1) << uint(a&63)
-					}
-				}
-			} else {
-				for a := range refDictCount {
-					bID := int(binary.LittleEndian.Uint16(mapData[a*2:]))
-					if bID < st.dictCount && sc.dictMatch[bID>>6]&(uint64(1)<<uint(bID&63)) != 0 {
-						sc.vccDictMatch[a>>6] |= uint64(1) << uint(a&63)
-					}
-				}
-			}
+			vcc1MapDictMatch(&sc.vccDictMatch, &sc.dictMatch, mapData, refDictCount, st.dictCount, mapWidth)
 
 			excIdx := 0
 			directRef := ref.kind == compactStreamDictionary
@@ -643,18 +649,8 @@ func (st *compactStreamView) aggCrossDeltaGroupOnChunk(
 	}
 	wBits := int(bw)
 	excIdx := 0
-	// Advance excIdx to first exception >= base once per chunk.
 	if excCount != 0 {
-		lo, hi := 0, excCount
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if int(binary.LittleEndian.Uint16(excData[mid*vccCrossDeltaExcBytes:])) < base {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		excIdx = lo
+		excIdx = vcc1ExcLowerBound(excData, excCount, vccCrossDeltaExcBytes, base)
 	}
 	var sumVal int64
 	var minVal, maxVal int64
@@ -782,38 +778,14 @@ func (st *compactStreamView) aggCrossFDGroupOnChunk(
 	mapData := st.data[vccCrossFDHdrBytes : vccCrossFDHdrBytes+mapLen]
 	excData := st.data[vccCrossFDHdrBytes+mapLen:]
 	stride := 2 + mapWidth
-	clear(sc.vccDictMatch[:])
-	if mapWidth == 1 {
-		for a := range refDictCount {
-			bID := int(mapData[a])
-			if bID < st.dictCount && sc.dictMatch[bID>>6]&(uint64(1)<<uint(bID&63)) != 0 {
-				sc.vccDictMatch[a>>6] |= uint64(1) << uint(a&63)
-			}
-		}
-	} else {
-		for a := range refDictCount {
-			bID := int(binary.LittleEndian.Uint16(mapData[a*2:]))
-			if bID < st.dictCount && sc.dictMatch[bID>>6]&(uint64(1)<<uint(bID&63)) != 0 {
-				sc.vccDictMatch[a>>6] |= uint64(1) << uint(a&63)
-			}
-		}
-	}
+	vcc1MapDictMatch(&sc.vccDictMatch, &sc.dictMatch, mapData, refDictCount, st.dictCount, mapWidth)
 	ref := &sc.vccRefs[refHole]
 	directRef := ref.kind == compactStreamDictionary
 	rw := int(ref.width)
 	rData := ref.data
 	excIdx := 0
 	if excCount != 0 {
-		lo, hi := 0, excCount
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			if int(binary.LittleEndian.Uint16(excData[mid*stride:])) < base {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		excIdx = lo
+		excIdx = vcc1ExcLowerBound(excData, excCount, stride, base)
 	}
 	var nn int64
 	aw := mask.activeWords()

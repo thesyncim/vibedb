@@ -181,6 +181,58 @@ func (s *compactStreamSequentialState) appendFrontKey(
 	return dst, true
 }
 
+func (s *compactStreamSequentialState) readReservoir(data []byte, width int) (uint64, bool) {
+	reservoir := uint64(s.value)
+	available, cursor := s.bit, s.cursor
+	for available < width {
+		if cursor >= len(data) {
+			return 0, false
+		}
+		reservoir |= uint64(data[cursor]) << uint(available)
+		cursor++
+		available += 8
+	}
+	offset := reservoir & (uint64(1)<<uint(width) - 1)
+	s.value = int64(reservoir >> uint(width))
+	s.bit = available - width
+	s.cursor = cursor
+	s.next++
+	return offset, true
+}
+
+func appendCompactPaddedUint(dst []byte, value int64, width int, prefix, suffix []byte) ([]byte, bool) {
+	if value < 0 {
+		return dst, false
+	}
+	start := len(dst)
+	dst = append(dst, prefix...)
+	digits := len(dst)
+	if width == 8 && value < 100_000_000 {
+		dst = appendFixedUint8(dst, uint32(value))
+	} else if value < 1_000_000 {
+		dst = appendCanonicalUint6(dst, uint64(value))
+	} else {
+		dst = strconv.AppendUint(dst, uint64(value), 10)
+	}
+	if width != 0 && width != 8 {
+		n := len(dst) - digits
+		if n > width {
+			return dst[:start], false
+		}
+		if n < width {
+			gap := width - n
+			for range gap {
+				dst = append(dst, 0)
+			}
+			copy(dst[digits+gap:], dst[digits:digits+n])
+			for at := digits; at < digits+gap; at++ {
+				dst[at] = '0'
+			}
+		}
+	}
+	return append(dst, suffix...), true
+}
+
 func (s *compactStreamSequentialState) appendValue(
 	dst []byte,
 	v *compactStreamView,
@@ -194,70 +246,25 @@ func (s *compactStreamSequentialState) appendValue(
 	}
 	prefix := 0
 	switch v.kind {
-	case compactStreamFOR:
-		if row < 0 || row >= v.count || row != s.next {
+	case compactStreamFOR, compactStreamDate:
+		hdrLen := 8
+		if v.kind == compactStreamDate {
+			hdrLen = 4
+		}
+		if row < 0 || row >= v.count || row != s.next || v.width > 56 {
 			return v.appendValue(dst, row)
 		}
-		if len(v.data) < 8 {
+		if len(v.data) < hdrLen {
 			return dst, false
 		}
-		if v.width > 56 {
-			return v.appendValue(dst, row)
-		}
-		width := int(v.width)
-		data := v.data[8:]
-		reservoir := uint64(s.value)
-		available := s.bit
-		cursor := s.cursor
-		for available < width {
-			if cursor >= len(data) {
-				return dst, false
-			}
-			reservoir |= uint64(data[cursor]) << uint(available)
-			cursor++
-			available += 8
-		}
-		offset := reservoir & (uint64(1)<<uint(width) - 1)
-		reservoir >>= uint(width)
-		available -= width
-		s.value = int64(reservoir)
-		s.bit = available
-		s.cursor = cursor
-		s.next++
-		base := int64(binary.LittleEndian.Uint64(v.data))
-		return AppendCanonicalInt(dst, base+int64(offset)), true
-	case compactStreamDate:
-		if row < 0 || row >= v.count || row != s.next {
-			return v.appendValue(dst, row)
-		}
-		if len(v.data) < 4 {
+		offset, ok := s.readReservoir(v.data[hdrLen:], int(v.width))
+		if !ok {
 			return dst, false
 		}
-		if v.width > 56 {
-			return v.appendValue(dst, row)
+		if v.kind == compactStreamFOR {
+			return AppendCanonicalInt(dst, int64(binary.LittleEndian.Uint64(v.data))+int64(offset)), true
 		}
-		width := int(v.width)
-		data := v.data[4:]
-		reservoir := uint64(s.value)
-		available := s.bit
-		cursor := s.cursor
-		for available < width {
-			if cursor >= len(data) {
-				return dst, false
-			}
-			reservoir |= uint64(data[cursor]) << uint(available)
-			cursor++
-			available += 8
-		}
-		offset := reservoir & (uint64(1)<<uint(width) - 1)
-		reservoir >>= uint(width)
-		available -= width
-		s.value = int64(reservoir)
-		s.bit = available
-		s.cursor = cursor
-		s.next++
-		base := int32(binary.LittleEndian.Uint32(v.data))
-		return appendCompactDate(dst, base+int32(offset)), true
+		return appendCompactDate(dst, int32(binary.LittleEndian.Uint32(v.data))+int32(offset)), true
 	case compactStreamDelta:
 	case compactStreamDeltaPack:
 	case compactStreamPrefixInt:
@@ -268,46 +275,19 @@ func (s *compactStreamSequentialState) appendValue(
 			if row < 0 || row >= v.count || len(v.data) != 18 {
 				return v.appendValue(dst, row)
 			}
-			first := int64(binary.LittleEndian.Uint64(v.data[2:]))
-			delta := int64(binary.LittleEndian.Uint64(v.data[10:]))
-			value := first + int64(row)*delta
-			if value < 0 {
-				return dst, false
-			}
+			value := int64(binary.LittleEndian.Uint64(v.data[2:])) + int64(row)*int64(binary.LittleEndian.Uint64(v.data[10:]))
 			prefixValue, ok1 := v.dictionaryEntry(0)
 			suffixValue, ok2 := v.dictionaryEntry(1)
 			if !ok1 || !ok2 {
 				return dst, false
 			}
+			width := 0
+			if v.data[0]&1 != 0 {
+				width = int(v.data[1])
+			}
 			s.value = value
 			s.next = row + 1
-			dst = append(dst, prefixValue...)
-			digits := len(dst)
-			if v.data[0]&1 != 0 && v.data[1] == 8 && value < 100_000_000 {
-				dst = appendFixedUint8(dst, uint32(value))
-			} else if value < 1_000_000 {
-				dst = appendCanonicalUint6(dst, uint64(value))
-			} else {
-				dst = strconv.AppendUint(dst, uint64(value), 10)
-			}
-			if v.data[0]&1 != 0 && v.data[1] != 8 {
-				width := int(v.data[1])
-				n := len(dst) - digits
-				if n > width {
-					return dst, false
-				}
-				if n < width {
-					gap := width - n
-					for range gap {
-						dst = append(dst, 0)
-					}
-					copy(dst[digits+gap:], dst[digits:digits+n])
-					for at := digits; at < digits+gap; at++ {
-						dst[at] = '0'
-					}
-				}
-			}
-			return append(dst, suffixValue...), true
+			return appendCompactPaddedUint(dst, value, width, prefixValue, suffixValue)
 		}
 		prefix = 2
 	default:
@@ -370,26 +350,31 @@ func (s *compactStreamSequentialState) appendValue(
 	if v.kind == compactStreamDelta || v.kind == compactStreamDeltaPack {
 		return AppendCanonicalInt(dst, s.value), true
 	}
-	if s.value < 0 {
-		return dst, false
-	}
 	prefixValue, _ := v.dictionaryEntry(0)
 	suffixValue, _ := v.dictionaryEntry(1)
-	dst = append(dst, prefixValue...)
-	digits := len(dst)
-	if s.value < 1_000_000 {
-		dst = appendCanonicalUint6(dst, uint64(s.value))
-	} else {
-		dst = strconv.AppendUint(dst, uint64(s.value), 10)
-	}
+	width := 0
 	if v.data[0]&1 != 0 {
-		width := int(v.data[1])
-		n := len(dst) - digits
-		if n > width {
+		width = int(v.data[1])
+	}
+	if width == 8 && s.value < 100_000_000 {
+		// Preserve historical exact formatting when width==8 on non-linear prefixInt.
+		width = -8
+	}
+	if width == -8 {
+		if s.value < 0 {
 			return dst, false
 		}
-		if n < width {
-			gap := width - n
+		dst = append(dst, prefixValue...)
+		digits := len(dst)
+		if s.value < 1_000_000 {
+			dst = appendCanonicalUint6(dst, uint64(s.value))
+		} else {
+			dst = strconv.AppendUint(dst, uint64(s.value), 10)
+		}
+		if n := len(dst) - digits; n > 8 {
+			return dst, false
+		} else if n < 8 {
+			gap := 8 - n
 			for range gap {
 				dst = append(dst, 0)
 			}
@@ -398,15 +383,11 @@ func (s *compactStreamSequentialState) appendValue(
 				dst[at] = '0'
 			}
 		}
+		return append(dst, suffixValue...), true
 	}
-	return append(dst, suffixValue...), true
+	return appendCompactPaddedUint(dst, s.value, width, prefixValue, suffixValue)
 }
 
-// appendRankAffine evaluates the admitted physical-rank arithmetic directly.
-// Rank-affine streams are complete leaf domains, so the row is already the
-// physical rank. Keeping this path pointer-based avoids copying the 104-byte
-// stream view and renders the shared prefix/suffix without the generic
-// random-rank decoder.
 func (s *compactStreamSequentialState) appendRankAffine(
 	dst []byte,
 	v *compactStreamView,
@@ -416,53 +397,23 @@ func (s *compactStreamSequentialState) appendRankAffine(
 		len(v.data) != 18 {
 		return v.appendValue(dst, row)
 	}
-	base := int64(binary.LittleEndian.Uint64(v.data[2:]))
-	step := int64(binary.LittleEndian.Uint64(v.data[10:]))
-	value := base + step*int64(row)
-	if value < 0 {
-		return dst, false
-	}
-	// Physical ranks contain shape gaps, so this stream cannot use the
-	// ordinal-style next-row synchronization. Retain the last rank only for
-	// diagnostics; every admitted rank is independently arithmetic.
+	value := int64(binary.LittleEndian.Uint64(v.data[2:])) + int64(binary.LittleEndian.Uint64(v.data[10:]))*int64(row)
 	prefixValue, prefixOK := v.dictionaryEntry(0)
 	suffixValue, suffixOK := v.dictionaryEntry(1)
 	if !prefixOK || !suffixOK {
 		return dst, false
 	}
-	start := len(dst)
-	dst = append(dst, prefixValue...)
-	digits := len(dst)
 	width := 0
 	if v.data[0]&1 != 0 {
 		width = int(v.data[1])
 	}
-	if width == 8 && value < 100_000_000 {
-		dst = appendFixedUint8(dst, uint32(value))
-	} else if value < 1_000_000 {
-		dst = appendCanonicalUint6(dst, uint64(value))
-	} else {
-		dst = strconv.AppendUint(dst, uint64(value), 10)
-	}
-	if width != 0 {
-		n := len(dst) - digits
-		if n > width {
-			return dst[:start], false
-		}
-		if n < width {
-			gap := width - n
-			for range gap {
-				dst = append(dst, 0)
-			}
-			copy(dst[digits+gap:], dst[digits:digits+n])
-			for at := digits; at < digits+gap; at++ {
-				dst[at] = '0'
-			}
-		}
+	out, ok := appendCompactPaddedUint(dst, value, width, prefixValue, suffixValue)
+	if !ok {
+		return out, false
 	}
 	s.value = value
 	s.next = row + 1
-	return append(dst, suffixValue...), true
+	return out, true
 }
 
 // compactSpreadAlphabet5 expands eight packed five-bit codes into byte lanes.

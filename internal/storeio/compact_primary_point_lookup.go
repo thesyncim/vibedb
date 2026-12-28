@@ -410,6 +410,52 @@ headMatchedDone:
 // findAlphabetKeyFast compares compactStreamAlphabet keys directly against a
 // pre-encoded stack array (or single uint64 word) of target symbol codes when
 // the alphabet is strictly ascending and 1 <= symWidth <= 8.
+func decodeAlphabetBlockHeader(data []byte, block, rows int) (base uint64, lengthWidth, headerEnd, dataBit int, ok bool) {
+	cursor := int(binary.LittleEndian.Uint32(data[block*4:]))
+	if cursor < 0 || cursor >= len(data) {
+		return 0, 0, 0, 0, false
+	}
+	var n int
+	if b := data[cursor]; b < 0x80 {
+		base, n = uint64(b), 1
+	} else {
+		base, n, ok = readCompactUvarint(data[cursor:])
+		if !ok {
+			return 0, 0, 0, 0, false
+		}
+	}
+	if cursor+n >= len(data) {
+		return 0, 0, 0, 0, false
+	}
+	lengthWidth = int(data[cursor+n])
+	rowsInBlock := min(compactStreamRestart, rows-block*compactStreamRestart)
+	lengthBytes := (rowsInBlock*lengthWidth + 7) / 8
+	headerEnd = cursor + n + 1
+	if lengthBytes > len(data)-headerEnd {
+		return 0, 0, 0, 0, false
+	}
+	return base, lengthWidth, headerEnd, (headerEnd + lengthBytes) * 8, true
+}
+
+func cmpAlphabetWord(data []byte, dataBits, bitPos, targetLen, symWidth int, uSymWidth uint, symMask, alphaLen, wordMask, targetWord uint64, codes []byte) (cmp int, valid bool) {
+	if (bitPos>>3)+8 <= len(data) && bitPos+targetLen*symWidth <= dataBits {
+		word := (binary.LittleEndian.Uint64(data[bitPos>>3:]) >> uint(bitPos&7)) & wordMask
+		if word == targetWord {
+			return 0, true
+		}
+		shift := uint(bits.TrailingZeros64(word^targetWord)) / uSymWidth * uSymWidth
+		candCode := (word >> shift) & symMask
+		if candCode >= alphaLen {
+			return 0, false
+		}
+		if candCode < (targetWord>>shift)&symMask {
+			return -1, true
+		}
+		return 1, true
+	}
+	return cmpAlphabetCodes(data, dataBits, bitPos, targetLen, symWidth, symMask, alphaLen, codes)
+}
+
 func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPointScratch) (rank int, found bool, handled bool) {
 	kv := &v.key
 	symWidth := int(kv.width)
@@ -556,30 +602,8 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 	}
 	for loBlock < hiBlock {
 		midBlock := int(uint(loBlock+hiBlock) >> 1)
-		cursor := int(binary.LittleEndian.Uint32(data[midBlock*4:]))
-		if cursor < 0 || cursor >= len(data) {
-			return 0, false, false
-		}
-		var base uint64
-		var n int
-		if b := data[cursor]; b < 0x80 {
-			base = uint64(b)
-			n = 1
-		} else {
-			var ok bool
-			base, n, ok = readCompactUvarint(data[cursor:])
-			if !ok {
-				return 0, false, false
-			}
-		}
-		if cursor+n >= len(data) {
-			return 0, false, false
-		}
-		lengthWidth := int(data[cursor+n])
-		rowsInBlock := min(compactStreamRestart, v.rows-midBlock*compactStreamRestart)
-		lengthBytes := (rowsInBlock*lengthWidth + 7) / 8
-		headerEnd := cursor + n + 1
-		if lengthBytes > len(data)-headerEnd {
+		base, lengthWidth, headerEnd, bitPos, ok := decodeAlphabetBlockHeader(data, midBlock, v.rows)
+		if !ok {
 			return 0, false, false
 		}
 		length := base
@@ -589,28 +613,13 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 		if length > CommonPrimaryLeafMaxExtentBytes {
 			return 0, false, false
 		}
-		bitPos := (headerEnd + lengthBytes) * 8
 		var cmp int
 		var valid bool
-		if useWord && int(length) == targetLen && (bitPos>>3)+8 <= len(data) && bitPos+targetLen*symWidth <= dataBits {
-			word := (binary.LittleEndian.Uint64(data[bitPos>>3:]) >> uint(bitPos&7)) & wordMask
-			if word == targetWord {
-				return midBlock * compactStreamRestart, true, true
-			}
-			diff := word ^ targetWord
-			shift := uint(bits.TrailingZeros64(diff)) / uSymWidth * uSymWidth
-			candCode := (word >> shift) & symMask
-			if candCode >= alphaLen {
-				return 0, false, false
-			}
-			if candCode < (targetWord>>shift)&symMask {
-				loBlock = midBlock + 1
-			} else {
-				hiBlock = midBlock
-			}
-			continue
+		if useWord && int(length) == targetLen {
+			cmp, valid = cmpAlphabetWord(data, dataBits, bitPos, targetLen, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
+		} else {
+			cmp, valid = cmpAlphabetCodes(data, dataBits, bitPos, int(length), symWidth, symMask, alphaLen, codes)
 		}
-		cmp, valid = cmpAlphabetCodes(data, dataBits, bitPos, int(length), symWidth, symMask, alphaLen, codes)
 		if !valid {
 			return 0, false, false
 		}
@@ -632,36 +641,13 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 	if rowStart+1 >= rowEnd {
 		return 0, false, true
 	}
-	cursor := int(binary.LittleEndian.Uint32(data[block*4:]))
-	if cursor < 0 || cursor >= len(data) {
+	base, lengthWidth, headerEnd, dataBit, ok := decodeAlphabetBlockHeader(data, block, v.rows)
+	if !ok {
 		return 0, false, false
 	}
-	var base uint64
-	var n int
-	if b := data[cursor]; b < 0x80 {
-		base = uint64(b)
-		n = 1
-	} else {
-		var ok bool
-		base, n, ok = readCompactUvarint(data[cursor:])
-		if !ok {
-			return 0, false, false
-		}
-	}
-	if cursor+n >= len(data) {
-		return 0, false, false
-	}
-	lengthWidth := int(data[cursor+n])
 	rowsInBlock := rowEnd - rowStart
-	lengthBytes := (rowsInBlock*lengthWidth + 7) / 8
-	headerEnd := cursor + n + 1
-	if lengthBytes > len(data)-headerEnd {
-		return 0, false, false
-	}
-	dataBit := (headerEnd + lengthBytes) * 8
 
-	// Constant middle length: binary search directly in <= 4 probes with a
-	// single uint64 XOR + TrailingZeros64 per probe when targetLen*symWidth <= 64.
+	// Constant middle length: binary search directly in <= 4 probes.
 	if lengthWidth == 0 {
 		if base > CommonPrimaryLeafMaxExtentBytes {
 			return 0, false, false
@@ -671,48 +657,16 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 			return 0, false, true
 		}
 		strideBits := middleLen * symWidth
-		lo, hi := 1, rowsInBlock
-		if useWord && dataBit+(rowsInBlock*strideBits) <= dataBits {
-			for lo < hi {
-				mid := int(uint(lo+hi) >> 1)
-				bitPos := dataBit + mid*strideBits
-				byteOff := bitPos >> 3
-				if byteOff+8 <= len(data) {
-					word := (binary.LittleEndian.Uint64(data[byteOff:]) >> uint(bitPos&7)) & wordMask
-					if word == targetWord {
-						return rowStart + mid, true, true
-					}
-					diff := word ^ targetWord
-					shift := uint(bits.TrailingZeros64(diff)) / uSymWidth * uSymWidth
-					candCode := (word >> shift) & symMask
-					if candCode >= alphaLen {
-						return 0, false, false
-					}
-					if candCode < (targetWord>>shift)&symMask {
-						lo = mid + 1
-					} else {
-						hi = mid
-					}
-					continue
-				}
-				cmp, valid := cmpAlphabetCodes(data, dataBits, bitPos, middleLen, symWidth, symMask, alphaLen, codes)
-				if !valid {
-					return 0, false, false
-				}
-				if cmp == 0 {
-					return rowStart + mid, true, true
-				}
-				if cmp < 0 {
-					lo = mid + 1
-				} else {
-					hi = mid
-				}
-			}
-			return 0, false, true
-		}
-		for lo < hi {
+		for lo, hi := 1, rowsInBlock; lo < hi; {
 			mid := int(uint(lo+hi) >> 1)
-			cmp, valid := cmpAlphabetCodes(data, dataBits, dataBit+mid*strideBits, middleLen, symWidth, symMask, alphaLen, codes)
+			bitPos := dataBit + mid*strideBits
+			var cmp int
+			var valid bool
+			if useWord {
+				cmp, valid = cmpAlphabetWord(data, dataBits, bitPos, middleLen, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
+			} else {
+				cmp, valid = cmpAlphabetCodes(data, dataBits, bitPos, middleLen, symWidth, symMask, alphaLen, codes)
+			}
 			if !valid {
 				return 0, false, false
 			}
@@ -761,24 +715,13 @@ func (v *CompactPrimaryStripeView) findAlphabetKeyFast(key []byte, sc *CompactPo
 		}
 	gotLen:
 		if r > 0 && l == targetLen {
-			if useWord && (bitPos>>3)+8 <= len(data) && bitPos+targetLen*symWidth <= dataBits {
-				word := (binary.LittleEndian.Uint64(data[bitPos>>3:]) >> uint(bitPos&7)) & wordMask
-				if word == targetWord {
-					return rowStart + r, true, true
-				}
-				diff := word ^ targetWord
-				shift := uint(bits.TrailingZeros64(diff)) / uSymWidth * uSymWidth
-				candCode := (word >> shift) & symMask
-				if candCode >= alphaLen {
-					return 0, false, false
-				}
-				if candCode > (targetWord>>shift)&symMask {
-					return 0, false, true
-				}
-				bitPos += l * symWidth
-				continue
+			var cmp int
+			var valid bool
+			if useWord {
+				cmp, valid = cmpAlphabetWord(data, dataBits, bitPos, l, symWidth, uSymWidth, symMask, alphaLen, wordMask, targetWord, codes)
+			} else {
+				cmp, valid = cmpAlphabetCodes(data, dataBits, bitPos, l, symWidth, symMask, alphaLen, codes)
 			}
-			cmp, valid := cmpAlphabetCodes(data, dataBits, bitPos, l, symWidth, symMask, alphaLen, codes)
 			if !valid {
 				return 0, false, false
 			}

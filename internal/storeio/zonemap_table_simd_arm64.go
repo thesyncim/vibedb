@@ -20,25 +20,52 @@ var (
 
 func bitsTrailingZeros64(x uint64) int { return bits.TrailingZeros64(x) }
 
+func vzmEmit4x2(out []uint32, i int, m0, m1, m2, m3 archsimd.Int64x2, emit func(int)) []uint32 {
+	any := m0.Or(m1).Or(m2.Or(m3))
+	if any.GetElem(0)|any.GetElem(1) == 0 {
+		return out
+	}
+	for k, m := range [4]archsimd.Int64x2{m0, m1, m2, m3} {
+		idx := i + k*2
+		if m.GetElem(0) != 0 {
+			if emit != nil {
+				emit(idx)
+			} else {
+				out = append(out, uint32(idx))
+			}
+		}
+		if m.GetElem(1) != 0 {
+			if emit != nil {
+				emit(idx + 1)
+			} else {
+				out = append(out, uint32(idx+1))
+			}
+		}
+	}
+	return out
+}
+
 func vzmFilterIntRangeNEON(mins, maxs []int64, lo, hi int64, out []uint32) []uint32 {
-	n := len(mins)
-	if n < 2 || len(maxs) < n {
+	if len(mins) < 2 || len(maxs) < len(mins) {
 		return vzmFilterIntRangeScalar(mins, maxs, lo, hi, out)
 	}
-	mins = mins[:n]
-	maxs = maxs[:n]
-	return filterLeafZonesIntRangeNEON(mins, maxs, lo, hi, out)
+	return filterLeafZonesIntRangeNEON(mins, maxs[:len(mins)], lo, hi, out)
 }
 
 func vzmFilterIntEqNEON(mins, maxs []int64, blooms []uint64, target int64, mask uint64, out []uint32) []uint32 {
-	n := len(mins)
-	if n < 2 || len(maxs) < n || len(blooms) < n {
+	if len(mins) < 2 || len(maxs) < len(mins) || len(blooms) < len(mins) {
 		return vzmFilterIntEqScalar(mins, maxs, blooms, target, mask, out)
 	}
-	mins = mins[:n]
-	maxs = maxs[:n]
-	blooms = blooms[:n]
-	return filterLeafZonesIntEqNEON(mins, maxs, blooms, target, mask, out)
+	n := len(mins)
+	return filterLeafZonesIntEqNEON(mins, maxs[:n], blooms[:n], target, mask, out)
+}
+
+func vzmOrMasks(masks []uint64) uint64 {
+	var u uint64
+	for _, m := range masks {
+		u |= m
+	}
+	return u
 }
 
 func vzmFilterIntInNEON(mins, maxs []int64, blooms []uint64, envMin, envMax int64, vals []int64, masks []uint64, out []uint32) []uint32 {
@@ -46,17 +73,10 @@ func vzmFilterIntInNEON(mins, maxs []int64, blooms []uint64, envMin, envMax int6
 	if n < 2 || len(maxs) < n || len(blooms) < n {
 		return vzmFilterIntInScalar(mins, maxs, blooms, envMin, envMax, vals, masks, out)
 	}
-	mins = mins[:n]
-	maxs = maxs[:n]
-	blooms = blooms[:n]
-	var unionMask uint64
-	for _, m := range masks {
-		unionMask |= m
-	}
-	vEnvMin := archsimd.BroadcastInt64x2(envMin)
-	vEnvMax := archsimd.BroadcastInt64x2(envMax)
-	vUnion := archsimd.BroadcastUint64x2(unionMask)
-	vZero := archsimd.BroadcastUint64x2(0)
+	mins, maxs, blooms = mins[:n], maxs[:n], blooms[:n]
+	unionMask := vzmOrMasks(masks)
+	vEnvMin, vEnvMax := archsimd.BroadcastInt64x2(envMin), archsimd.BroadcastInt64x2(envMax)
+	vUnion, vZero := archsimd.BroadcastUint64x2(unionMask), archsimd.BroadcastUint64x2(0)
 	check := func(idx int) {
 		mn, mx, bl := mins[idx], maxs[idx], blooms[idx]
 		for j, v := range vals {
@@ -66,59 +86,28 @@ func vzmFilterIntInNEON(mins, maxs []int64, blooms []uint64, envMin, envMax int6
 			}
 		}
 	}
-	i := 0
-	for n-i >= 8 {
-		c0 := archsimd.LoadInt64x2Array((*[2]int64)(maxs[i:])).GreaterEqual(vEnvMin).And(archsimd.LoadInt64x2Array((*[2]int64)(mins[i:])).LessEqual(vEnvMax)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
-		c1 := archsimd.LoadInt64x2Array((*[2]int64)(maxs[i+2:])).GreaterEqual(vEnvMin).And(archsimd.LoadInt64x2Array((*[2]int64)(mins[i+2:])).LessEqual(vEnvMax)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+2:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
-		c2 := archsimd.LoadInt64x2Array((*[2]int64)(maxs[i+4:])).GreaterEqual(vEnvMin).And(archsimd.LoadInt64x2Array((*[2]int64)(mins[i+4:])).LessEqual(vEnvMax)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+4:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
-		c3 := archsimd.LoadInt64x2Array((*[2]int64)(maxs[i+6:])).GreaterEqual(vEnvMin).And(archsimd.LoadInt64x2Array((*[2]int64)(mins[i+6:])).LessEqual(vEnvMax)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+6:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
-		any := c0.Or(c1).Or(c2.Or(c3))
-		if any.GetElem(0)|any.GetElem(1) != 0 {
-			if c0.GetElem(0) != 0 {
-				check(i)
-			}
-			if c0.GetElem(1) != 0 {
-				check(i + 1)
-			}
-			if c1.GetElem(0) != 0 {
-				check(i + 2)
-			}
-			if c1.GetElem(1) != 0 {
-				check(i + 3)
-			}
-			if c2.GetElem(0) != 0 {
-				check(i + 4)
-			}
-			if c2.GetElem(1) != 0 {
-				check(i + 5)
-			}
-			if c3.GetElem(0) != 0 {
-				check(i + 6)
-			}
-			if c3.GetElem(1) != 0 {
-				check(i + 7)
-			}
-		}
-		i += 8
+	cand2 := func(j int) archsimd.Int64x2 {
+		return archsimd.LoadInt64x2Array((*[2]int64)(maxs[j:])).GreaterEqual(vEnvMin).
+			And(archsimd.LoadInt64x2Array((*[2]int64)(mins[j:])).LessEqual(vEnvMax)).
+			And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[j:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
 	}
-	for n-i >= 2 {
-		vmin := archsimd.LoadInt64x2Array((*[2]int64)(mins[i:]))
-		vmax := archsimd.LoadInt64x2Array((*[2]int64)(maxs[i:]))
-		vbl := archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i:]))
-		cand := vmax.GreaterEqual(vEnvMin).And(vmin.LessEqual(vEnvMax)).And(vbl.And(vUnion).NotEqual(vZero)).ToInt64x2()
-		if cand.GetElem(0) != 0 {
+	i := 0
+	for ; n-i >= 8; i += 8 {
+		vzmEmit4x2(nil, i, cand2(i), cand2(i+2), cand2(i+4), cand2(i+6), check)
+	}
+	for ; n-i >= 2; i += 2 {
+		c := cand2(i)
+		if c.GetElem(0) != 0 {
 			check(i)
 		}
-		if cand.GetElem(1) != 0 {
+		if c.GetElem(1) != 0 {
 			check(i + 1)
 		}
-		i += 2
 	}
 	for ; i < n; i++ {
-		if maxs[i] < envMin || mins[i] > envMax || blooms[i]&unionMask == 0 {
-			continue
+		if maxs[i] >= envMin && mins[i] <= envMax && blooms[i]&unionMask != 0 {
+			check(i)
 		}
-		check(i)
 	}
 	return out
 }
@@ -128,60 +117,25 @@ func vzmFilterBytesEqNEON(min8s, max8s, blooms []uint64, target, mask uint64, ou
 	if n < 2 || len(max8s) < n || len(blooms) < n {
 		return vzmFilterBytesEqScalar(min8s, max8s, blooms, target, mask, out)
 	}
-	min8s = min8s[:n]
-	max8s = max8s[:n]
-	blooms = blooms[:n]
-	vTarget := archsimd.BroadcastUint64x2(target)
-	vMask := archsimd.BroadcastUint64x2(mask)
-	i := 0
-	for n-i >= 8 {
-		m0 := archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i:])).LessEqual(vTarget).And(archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i:])).GreaterEqual(vTarget)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i:])).And(vMask).Equal(vMask)).ToInt64x2()
-		m1 := archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+2:])).LessEqual(vTarget).And(archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+2:])).GreaterEqual(vTarget)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+2:])).And(vMask).Equal(vMask)).ToInt64x2()
-		m2 := archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+4:])).LessEqual(vTarget).And(archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+4:])).GreaterEqual(vTarget)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+4:])).And(vMask).Equal(vMask)).ToInt64x2()
-		m3 := archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+6:])).LessEqual(vTarget).And(archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+6:])).GreaterEqual(vTarget)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+6:])).And(vMask).Equal(vMask)).ToInt64x2()
-		any := m0.Or(m1).Or(m2.Or(m3))
-		if any.GetElem(0)|any.GetElem(1) != 0 {
-			if m0.GetElem(0) != 0 {
-				out = append(out, uint32(i))
-			}
-			if m0.GetElem(1) != 0 {
-				out = append(out, uint32(i+1))
-			}
-			if m1.GetElem(0) != 0 {
-				out = append(out, uint32(i+2))
-			}
-			if m1.GetElem(1) != 0 {
-				out = append(out, uint32(i+3))
-			}
-			if m2.GetElem(0) != 0 {
-				out = append(out, uint32(i+4))
-			}
-			if m2.GetElem(1) != 0 {
-				out = append(out, uint32(i+5))
-			}
-			if m3.GetElem(0) != 0 {
-				out = append(out, uint32(i+6))
-			}
-			if m3.GetElem(1) != 0 {
-				out = append(out, uint32(i+7))
-			}
-		}
-		i += 8
+	min8s, max8s, blooms = min8s[:n], max8s[:n], blooms[:n]
+	vTarget, vMask := archsimd.BroadcastUint64x2(target), archsimd.BroadcastUint64x2(mask)
+	cand2 := func(j int) archsimd.Int64x2 {
+		return archsimd.LoadUint64x2Array((*[2]uint64)(min8s[j:])).LessEqual(vTarget).
+			And(archsimd.LoadUint64x2Array((*[2]uint64)(max8s[j:])).GreaterEqual(vTarget)).
+			And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[j:])).And(vMask).Equal(vMask)).ToInt64x2()
 	}
-	for n-i >= 2 {
-		vmin := archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i:]))
-		vmax := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i:]))
-		vbl := archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i:]))
-		inRange := vmin.LessEqual(vTarget).And(vmax.GreaterEqual(vTarget))
-		blHit := vbl.And(vMask).Equal(vMask)
-		m := inRange.And(blHit).ToInt64x2()
+	i := 0
+	for ; n-i >= 8; i += 8 {
+		out = vzmEmit4x2(out, i, cand2(i), cand2(i+2), cand2(i+4), cand2(i+6), nil)
+	}
+	for ; n-i >= 2; i += 2 {
+		m := cand2(i)
 		if m.GetElem(0) != 0 {
 			out = append(out, uint32(i))
 		}
 		if m.GetElem(1) != 0 {
 			out = append(out, uint32(i+1))
 		}
-		i += 2
 	}
 	for ; i < n; i++ {
 		if min8s[i] <= target && max8s[i] >= target && blooms[i]&mask == mask {
@@ -196,56 +150,24 @@ func vzmFilterBytesRangeNEON(min8s, max8s []uint64, lo8, hi8 uint64, out []uint3
 	if n < 2 || len(max8s) < n {
 		return vzmFilterBytesRangeScalar(min8s, max8s, lo8, hi8, out)
 	}
-	min8s = min8s[:n]
-	max8s = max8s[:n]
-	vLo := archsimd.BroadcastUint64x2(lo8)
-	vHi := archsimd.BroadcastUint64x2(hi8)
-	i := 0
-	for n-i >= 8 {
-		m0 := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i:])).GreaterEqual(vLo).And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i:])).LessEqual(vHi)).ToInt64x2()
-		m1 := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+2:])).GreaterEqual(vLo).And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+2:])).LessEqual(vHi)).ToInt64x2()
-		m2 := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+4:])).GreaterEqual(vLo).And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+4:])).LessEqual(vHi)).ToInt64x2()
-		m3 := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+6:])).GreaterEqual(vLo).And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+6:])).LessEqual(vHi)).ToInt64x2()
-		any := m0.Or(m1).Or(m2.Or(m3))
-		if any.GetElem(0)|any.GetElem(1) != 0 {
-			if m0.GetElem(0) != 0 {
-				out = append(out, uint32(i))
-			}
-			if m0.GetElem(1) != 0 {
-				out = append(out, uint32(i+1))
-			}
-			if m1.GetElem(0) != 0 {
-				out = append(out, uint32(i+2))
-			}
-			if m1.GetElem(1) != 0 {
-				out = append(out, uint32(i+3))
-			}
-			if m2.GetElem(0) != 0 {
-				out = append(out, uint32(i+4))
-			}
-			if m2.GetElem(1) != 0 {
-				out = append(out, uint32(i+5))
-			}
-			if m3.GetElem(0) != 0 {
-				out = append(out, uint32(i+6))
-			}
-			if m3.GetElem(1) != 0 {
-				out = append(out, uint32(i+7))
-			}
-		}
-		i += 8
+	min8s, max8s = min8s[:n], max8s[:n]
+	vLo, vHi := archsimd.BroadcastUint64x2(lo8), archsimd.BroadcastUint64x2(hi8)
+	cand2 := func(j int) archsimd.Int64x2 {
+		return archsimd.LoadUint64x2Array((*[2]uint64)(max8s[j:])).GreaterEqual(vLo).
+			And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[j:])).LessEqual(vHi)).ToInt64x2()
 	}
-	for n-i >= 2 {
-		vmin := archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i:]))
-		vmax := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i:]))
-		m := vmax.GreaterEqual(vLo).And(vmin.LessEqual(vHi)).ToInt64x2()
+	i := 0
+	for ; n-i >= 8; i += 8 {
+		out = vzmEmit4x2(out, i, cand2(i), cand2(i+2), cand2(i+4), cand2(i+6), nil)
+	}
+	for ; n-i >= 2; i += 2 {
+		m := cand2(i)
 		if m.GetElem(0) != 0 {
 			out = append(out, uint32(i))
 		}
 		if m.GetElem(1) != 0 {
 			out = append(out, uint32(i+1))
 		}
-		i += 2
 	}
 	for ; i < n; i++ {
 		if max8s[i] >= lo8 && min8s[i] <= hi8 {
@@ -260,17 +182,10 @@ func vzmFilterBytesInNEON(min8s, max8s, blooms []uint64, envMin, envMax uint64, 
 	if n < 2 || len(max8s) < n || len(blooms) < n {
 		return vzmFilterBytesInScalar(min8s, max8s, blooms, envMin, envMax, pfxs, masks, out)
 	}
-	min8s = min8s[:n]
-	max8s = max8s[:n]
-	blooms = blooms[:n]
-	var unionMask uint64
-	for _, m := range masks {
-		unionMask |= m
-	}
-	vEnvMin := archsimd.BroadcastUint64x2(envMin)
-	vEnvMax := archsimd.BroadcastUint64x2(envMax)
-	vUnion := archsimd.BroadcastUint64x2(unionMask)
-	vZero := archsimd.BroadcastUint64x2(0)
+	min8s, max8s, blooms = min8s[:n], max8s[:n], blooms[:n]
+	unionMask := vzmOrMasks(masks)
+	vEnvMin, vEnvMax := archsimd.BroadcastUint64x2(envMin), archsimd.BroadcastUint64x2(envMax)
+	vUnion, vZero := archsimd.BroadcastUint64x2(unionMask), archsimd.BroadcastUint64x2(0)
 	check := func(idx int) {
 		mn, mx, bl := min8s[idx], max8s[idx], blooms[idx]
 		for j, pfx := range pfxs {
@@ -280,59 +195,28 @@ func vzmFilterBytesInNEON(min8s, max8s, blooms []uint64, envMin, envMax uint64, 
 			}
 		}
 	}
-	i := 0
-	for n-i >= 8 {
-		c0 := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i:])).GreaterEqual(vEnvMin).And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i:])).LessEqual(vEnvMax)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
-		c1 := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+2:])).GreaterEqual(vEnvMin).And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+2:])).LessEqual(vEnvMax)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+2:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
-		c2 := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+4:])).GreaterEqual(vEnvMin).And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+4:])).LessEqual(vEnvMax)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+4:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
-		c3 := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i+6:])).GreaterEqual(vEnvMin).And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i+6:])).LessEqual(vEnvMax)).And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i+6:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
-		any := c0.Or(c1).Or(c2.Or(c3))
-		if any.GetElem(0)|any.GetElem(1) != 0 {
-			if c0.GetElem(0) != 0 {
-				check(i)
-			}
-			if c0.GetElem(1) != 0 {
-				check(i + 1)
-			}
-			if c1.GetElem(0) != 0 {
-				check(i + 2)
-			}
-			if c1.GetElem(1) != 0 {
-				check(i + 3)
-			}
-			if c2.GetElem(0) != 0 {
-				check(i + 4)
-			}
-			if c2.GetElem(1) != 0 {
-				check(i + 5)
-			}
-			if c3.GetElem(0) != 0 {
-				check(i + 6)
-			}
-			if c3.GetElem(1) != 0 {
-				check(i + 7)
-			}
-		}
-		i += 8
+	cand2 := func(j int) archsimd.Int64x2 {
+		return archsimd.LoadUint64x2Array((*[2]uint64)(max8s[j:])).GreaterEqual(vEnvMin).
+			And(archsimd.LoadUint64x2Array((*[2]uint64)(min8s[j:])).LessEqual(vEnvMax)).
+			And(archsimd.LoadUint64x2Array((*[2]uint64)(blooms[j:])).And(vUnion).NotEqual(vZero)).ToInt64x2()
 	}
-	for n-i >= 2 {
-		vmin := archsimd.LoadUint64x2Array((*[2]uint64)(min8s[i:]))
-		vmax := archsimd.LoadUint64x2Array((*[2]uint64)(max8s[i:]))
-		vbl := archsimd.LoadUint64x2Array((*[2]uint64)(blooms[i:]))
-		cand := vmax.GreaterEqual(vEnvMin).And(vmin.LessEqual(vEnvMax)).And(vbl.And(vUnion).NotEqual(vZero)).ToInt64x2()
-		if cand.GetElem(0) != 0 {
+	i := 0
+	for ; n-i >= 8; i += 8 {
+		vzmEmit4x2(nil, i, cand2(i), cand2(i+2), cand2(i+4), cand2(i+6), check)
+	}
+	for ; n-i >= 2; i += 2 {
+		c := cand2(i)
+		if c.GetElem(0) != 0 {
 			check(i)
 		}
-		if cand.GetElem(1) != 0 {
+		if c.GetElem(1) != 0 {
 			check(i + 1)
 		}
-		i += 2
 	}
 	for ; i < n; i++ {
-		if max8s[i] < envMin || min8s[i] > envMax || blooms[i]&unionMask == 0 {
-			continue
+		if max8s[i] >= envMin && min8s[i] <= envMax && blooms[i]&unionMask != 0 {
+			check(i)
 		}
-		check(i)
 	}
 	return out
 }

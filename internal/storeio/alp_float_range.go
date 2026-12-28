@@ -25,6 +25,46 @@ func alpInFloatRange(x, lo, hi float64, loIncl, hiIncl bool) bool {
 	return alpSatisfiesLo(x, lo, loIncl) && alpSatisfiesHi(x, hi, hiIncl)
 }
 
+func alpBinarySearchMin(l, r int64, pred func(int64) bool) (int64, bool) {
+	best, found := int64(0), false
+	for l <= r {
+		mid := l + (r-l)/2
+		if pred(mid) {
+			best, found = mid, true
+			if mid == math.MinInt64 {
+				break
+			}
+			r = mid - 1
+		} else {
+			if mid == math.MaxInt64 {
+				break
+			}
+			l = mid + 1
+		}
+	}
+	return best, found
+}
+
+func alpBinarySearchMax(l, r int64, pred func(int64) bool) (int64, bool) {
+	best, found := int64(0), false
+	for l <= r {
+		mid := l + (r-l)/2
+		if pred(mid) {
+			best, found = mid, true
+			if mid == math.MaxInt64 {
+				break
+			}
+			l = mid + 1
+		} else {
+			if mid == math.MinInt64 {
+				break
+			}
+			r = mid - 1
+		}
+	}
+	return best, found
+}
+
 func (v *ALPView) floatRangeIntBounds(lo, hi float64, loIncl, hiIncl bool) (qLo, qHi int64, all, none bool) {
 	if math.IsNaN(lo) || math.IsNaN(hi) || lo > hi || (lo == hi && (!loIncl || !hiIncl)) {
 		return 0, 0, false, true
@@ -37,7 +77,6 @@ func (v *ALPView) floatRangeIntBounds(lo, hi float64, loIncl, hiIncl bool) (qLo,
 	if alpSatisfiesLo(minRec, lo, loIncl) && alpSatisfiesHi(maxRec, hi, hiIncl) {
 		return v.minVal, v.maxVal, true, false
 	}
-	// Estimate qLo / qHi using scaled float bounds, then tighten strictly with alpReconstruct.
 	est := func(x float64) float64 {
 		if v.exp > 0 {
 			x *= alpPow10[v.exp]
@@ -47,6 +86,8 @@ func (v *ALPView) floatRangeIntBounds(lo, hi float64, loIncl, hiIncl bool) (qLo,
 		}
 		return x
 	}
+	satLo := func(q int64) bool { return alpSatisfiesLo(alpReconstruct(q, v.exp, v.fac), lo, loIncl) }
+	satHi := func(q int64) bool { return alpSatisfiesHi(alpReconstruct(q, v.exp, v.fac), hi, hiIncl) }
 	if alpSatisfiesLo(minRec, lo, loIncl) {
 		qLo = v.minVal
 	} else {
@@ -57,60 +98,24 @@ func (v *ALPView) floatRangeIntBounds(lo, hi float64, loIncl, hiIncl bool) (qLo,
 		case math.IsInf(f, 1) || f >= float64(v.maxVal):
 			qLo = v.maxVal
 		default:
-			qLo = int64(math.Floor(f))
+			qLo = max(int64(math.Floor(f)), v.minVal)
 		}
-		if qLo < v.minVal {
-			qLo = v.minVal
-		}
-		for steps := 0; qLo <= v.maxVal && !alpSatisfiesLo(alpReconstruct(qLo, v.exp, v.fac), lo, loIncl); steps++ {
+		for steps := 0; qLo <= v.maxVal && !satLo(qLo); steps++ {
 			if qLo == math.MaxInt64 {
 				return 0, 0, false, true
 			}
 			if steps >= 64 {
-				// Binary search over [qLo, v.maxVal] to avoid spinning on large float64 ULPs.
-				l, r := qLo, v.maxVal
-				found := false
-				for l <= r {
-					mid := l + (r-l)/2
-					if alpSatisfiesLo(alpReconstruct(mid, v.exp, v.fac), lo, loIncl) {
-						found = true
-						qLo = mid
-						if mid == math.MinInt64 {
-							break
-						}
-						r = mid - 1
-					} else {
-						if mid == math.MaxInt64 {
-							break
-						}
-						l = mid + 1
-					}
-				}
-				if !found {
+				var ok bool
+				if qLo, ok = alpBinarySearchMin(qLo, v.maxVal, satLo); !ok {
 					return 0, 0, false, true
 				}
 				break
 			}
 			qLo++
 		}
-		for steps := 0; qLo > v.minVal && alpSatisfiesLo(alpReconstruct(qLo-1, v.exp, v.fac), lo, loIncl); steps++ {
+		for steps := 0; qLo > v.minVal && satLo(qLo-1); steps++ {
 			if steps >= 64 {
-				l, r := v.minVal, qLo-1
-				for l <= r {
-					mid := l + (r-l)/2
-					if alpSatisfiesLo(alpReconstruct(mid, v.exp, v.fac), lo, loIncl) {
-						qLo = mid
-						if mid == math.MinInt64 {
-							break
-						}
-						r = mid - 1
-					} else {
-						if mid == math.MaxInt64 {
-							break
-						}
-						l = mid + 1
-					}
-				}
+				qLo, _ = alpBinarySearchMin(v.minVal, qLo-1, satLo)
 				break
 			}
 			qLo--
@@ -126,59 +131,24 @@ func (v *ALPView) floatRangeIntBounds(lo, hi float64, loIncl, hiIncl bool) (qLo,
 		case math.IsInf(f, -1) || f <= float64(v.minVal):
 			qHi = v.minVal
 		default:
-			qHi = int64(math.Ceil(f))
+			qHi = min(int64(math.Ceil(f)), v.maxVal)
 		}
-		if qHi > v.maxVal {
-			qHi = v.maxVal
-		}
-		for steps := 0; qHi >= v.minVal && !alpSatisfiesHi(alpReconstruct(qHi, v.exp, v.fac), hi, hiIncl); steps++ {
+		for steps := 0; qHi >= v.minVal && !satHi(qHi); steps++ {
 			if qHi == math.MinInt64 {
 				return 0, 0, false, true
 			}
 			if steps >= 64 {
-				l, r := v.minVal, qHi
-				found := false
-				for l <= r {
-					mid := l + (r-l)/2
-					if alpSatisfiesHi(alpReconstruct(mid, v.exp, v.fac), hi, hiIncl) {
-						found = true
-						qHi = mid
-						if mid == math.MaxInt64 {
-							break
-						}
-						l = mid + 1
-					} else {
-						if mid == math.MinInt64 {
-							break
-						}
-						r = mid - 1
-					}
-				}
-				if !found {
+				var ok bool
+				if qHi, ok = alpBinarySearchMax(v.minVal, qHi, satHi); !ok {
 					return 0, 0, false, true
 				}
 				break
 			}
 			qHi--
 		}
-		for steps := 0; qHi < v.maxVal && alpSatisfiesHi(alpReconstruct(qHi+1, v.exp, v.fac), hi, hiIncl); steps++ {
+		for steps := 0; qHi < v.maxVal && satHi(qHi+1); steps++ {
 			if steps >= 64 {
-				l, r := qHi+1, v.maxVal
-				for l <= r {
-					mid := l + (r-l)/2
-					if alpSatisfiesHi(alpReconstruct(mid, v.exp, v.fac), hi, hiIncl) {
-						qHi = mid
-						if mid == math.MaxInt64 {
-							break
-						}
-						l = mid + 1
-					} else {
-						if mid == math.MinInt64 {
-							break
-						}
-						r = mid - 1
-					}
-				}
+				qHi, _ = alpBinarySearchMax(qHi+1, v.maxVal, satHi)
 				break
 			}
 			qHi++

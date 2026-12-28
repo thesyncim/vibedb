@@ -4,91 +4,50 @@ package storeio
 
 import "simd/archsimd"
 
-// The amd64 archsimd API exposes lane-wise Min/Max but not a horizontal
-// reduction. These reductions run once after the vector scan, outside the
-// packed load/min/max loop.
-func reduceUint8x16MinAVX2(x archsimd.Uint8x16) uint8 {
-	minimum := x.GetElem(0)
+func reduceUint8x16MinMaxAVX2(mnV, mxV archsimd.Uint8x16) (uint8, uint8) {
+	mn, mx := mnV.GetElem(0), mxV.GetElem(0)
 	for i := uint8(1); i < 16; i++ {
-		value := x.GetElem(i)
-		if value < minimum {
-			minimum = value
+		if v := mnV.GetElem(i); v < mn {
+			mn = v
+		}
+		if v := mxV.GetElem(i); v > mx {
+			mx = v
 		}
 	}
-	return minimum
+	return mn, mx
 }
 
-func reduceUint8x16MaxAVX2(x archsimd.Uint8x16) uint8 {
-	maximum := x.GetElem(0)
-	for i := uint8(1); i < 16; i++ {
-		value := x.GetElem(i)
-		if value > maximum {
-			maximum = value
-		}
-	}
-	return maximum
-}
-
-func reduceUint16x8MinAVX2(x archsimd.Uint16x8) uint16 {
-	minimum := x.GetElem(0)
+func reduceUint16x8MinMaxAVX2(mnV, mxV archsimd.Uint16x8) (uint16, uint16) {
+	mn, mx := mnV.GetElem(0), mxV.GetElem(0)
 	for i := uint8(1); i < 8; i++ {
-		value := x.GetElem(i)
-		if value < minimum {
-			minimum = value
+		if v := mnV.GetElem(i); v < mn {
+			mn = v
+		}
+		if v := mxV.GetElem(i); v > mx {
+			mx = v
 		}
 	}
-	return minimum
-}
-
-func reduceUint16x8MaxAVX2(x archsimd.Uint16x8) uint16 {
-	maximum := x.GetElem(0)
-	for i := uint8(1); i < 8; i++ {
-		value := x.GetElem(i)
-		if value > maximum {
-			maximum = value
-		}
-	}
-	return maximum
-}
-
-func reduceUint8x32MinAVX2(x archsimd.Uint8x32) uint8 {
-	minimum := reduceUint8x16MinAVX2(x.GetLo())
-	if value := reduceUint8x16MinAVX2(x.GetHi()); value < minimum {
-		minimum = value
-	}
-	return minimum
+	return mn, mx
 }
 
 func reduceUint8x32MaxAVX2(x archsimd.Uint8x32) uint8 {
-	maximum := reduceUint8x16MaxAVX2(x.GetLo())
-	if value := reduceUint8x16MaxAVX2(x.GetHi()); value > maximum {
-		maximum = value
-	}
-	return maximum
+	_, mx := reduceUint8x32MinMaxAVX2(x, x)
+	return mx
 }
 
-func reduceUint16x16MinAVX2(x archsimd.Uint16x16) uint16 {
-	minimum := reduceUint16x8MinAVX2(x.GetLo())
-	if value := reduceUint16x8MinAVX2(x.GetHi()); value < minimum {
-		minimum = value
-	}
-	return minimum
+func reduceUint8x32MinMaxAVX2(mnV, mxV archsimd.Uint8x32) (uint8, uint8) {
+	mn, mx := reduceUint8x16MinMaxAVX2(mnV.GetLo(), mxV.GetLo())
+	mn2, mx2 := reduceUint8x16MinMaxAVX2(mnV.GetHi(), mxV.GetHi())
+	return min(mn, mn2), max(mx, mx2)
 }
 
-func reduceUint16x16MaxAVX2(x archsimd.Uint16x16) uint16 {
-	maximum := reduceUint16x8MaxAVX2(x.GetLo())
-	if value := reduceUint16x8MaxAVX2(x.GetHi()); value > maximum {
-		maximum = value
-	}
-	return maximum
+func reduceUint16x16MinMaxAVX2(mnV, mxV archsimd.Uint16x16) (uint16, uint16) {
+	mn, mx := reduceUint16x8MinMaxAVX2(mnV.GetLo(), mxV.GetLo())
+	mn2, mx2 := reduceUint16x8MinMaxAVX2(mnV.GetHi(), mxV.GetHi())
+	return min(mn, mn2), max(mx, mx2)
 }
 
-// countCompactPacked7ExtremaAVX2 extracts two eight-lane groups from each
-// admitted 16-byte load and reduces unsigned word minima/maxima. The load
-// consumes 14 logical bytes; scalar rows finish the exact packed tail.
-func countCompactPacked7ExtremaAVX2(
-	data []byte, count int,
-) (minimum, maximum uint64, found, supported bool) {
+func countCompactPacked7ExtremaAVX2(data []byte, count int) (uint64, uint64, bool, bool) {
 	if count <= 0 {
 		return 0, 0, false, true
 	}
@@ -98,90 +57,41 @@ func countCompactPacked7ExtremaAVX2(
 	indices0 := archsimd.LoadInt8x16Array(&compactPacked7AVX2Indices0)
 	indices1 := archsimd.LoadInt8x16Array(&compactPacked7AVX2Indices1)
 	factors := archsimd.LoadUint16x8Array(&compactPacked7AVX2Factors)
-	minimumVector := archsimd.BroadcastUint16x8(127)
-	maximumVector := archsimd.Uint16x8{}
-	row := 0
-	remaining := data
-	for ; row+16 <= count && len(remaining) >= 16; row += 16 {
-		loaded := archsimd.LoadUint8x16Array((*[16]uint8)(remaining))
-		lanes0 := loaded.PermuteOrZero(indices0).ReshapeToUint16s().Mul(factors).ShiftAllRight(9)
-		lanes1 := loaded.PermuteOrZero(indices1).ReshapeToUint16s().Mul(factors).ShiftAllRight(9)
-		minimumVector = minimumVector.Min(lanes0).Min(lanes1)
-		maximumVector = maximumVector.Max(lanes0).Max(lanes1)
-		remaining = remaining[14:]
+	minV, maxV := archsimd.BroadcastUint16x8(127), archsimd.Uint16x8{}
+	row, rem := 0, data
+	for ; row+16 <= count && len(rem) >= 16; row += 16 {
+		loaded := archsimd.LoadUint8x16Array((*[16]uint8)(rem))
+		l0 := loaded.PermuteOrZero(indices0).ReshapeToUint16s().Mul(factors).ShiftAllRight(9)
+		l1 := loaded.PermuteOrZero(indices1).ReshapeToUint16s().Mul(factors).ShiftAllRight(9)
+		minV = minV.Min(l0).Min(l1)
+		maxV = maxV.Max(l0).Max(l1)
+		rem = rem[14:]
 	}
-	minimum = uint64(reduceUint16x8MinAVX2(minimumVector))
-	maximum = uint64(reduceUint16x8MaxAVX2(maximumVector))
-	found, supported = true, true
-	if row < count {
-		tailMinimum, tailMaximum, tailFound, tailSupported :=
-			countCompactPacked7ExtremaScalar(remaining, count-row)
-		if !tailSupported {
-			return 0, 0, false, false
-		}
-		if tailFound {
-			if tailMinimum < minimum {
-				minimum = tailMinimum
-			}
-			if tailMaximum > maximum {
-				maximum = tailMaximum
-			}
-		}
-	}
-	return minimum, maximum, found, supported
+	mn, mx := reduceUint16x8MinMaxAVX2(minV, maxV)
+	return mergeCompactPackedExtremaTail(uint64(mn), uint64(mx), countCompactPacked7ExtremaScalar, rem, count-row)
 }
 
-// countCompactPacked8ExtremaAVX2 scans byte-aligned values in 256-bit
-// vectors. Min/Max are unsigned byte operations, and the scalar tail keeps
-// every load within the exact logical input.
-func countCompactPacked8ExtremaAVX2(
-	data []byte, count int,
-) (minimum, maximum uint64, found, supported bool) {
+func countCompactPacked8ExtremaAVX2(data []byte, count int) (uint64, uint64, bool, bool) {
 	if count <= 0 {
 		return 0, 0, false, true
 	}
 	if count < 32 {
 		return countCompactPacked8ExtremaScalar(data, count)
 	}
-	minimumVector := archsimd.BroadcastUint8x32(255)
-	maximumVector := archsimd.Uint8x32{}
-	row := 0
-	remaining := data
-	for ; row+32 <= count && len(remaining) >= 32; row += 32 {
-		loaded := archsimd.LoadUint8x32Array((*[32]uint8)(remaining))
-		minimumVector = minimumVector.Min(loaded)
-		maximumVector = maximumVector.Max(loaded)
-		remaining = remaining[32:]
+	minV, maxV := archsimd.BroadcastUint8x32(255), archsimd.Uint8x32{}
+	row, rem := 0, data
+	for ; row+32 <= count && len(rem) >= 32; row += 32 {
+		loaded := archsimd.LoadUint8x32Array((*[32]uint8)(rem))
+		minV = minV.Min(loaded)
+		maxV = maxV.Max(loaded)
+		rem = rem[32:]
 	}
-	minimum = uint64(reduceUint8x32MinAVX2(minimumVector))
-	maximum = uint64(reduceUint8x32MaxAVX2(maximumVector))
-	found, supported = true, true
-	if row < count {
-		tailMinimum, tailMaximum, tailFound, tailSupported :=
-			countCompactPacked8ExtremaScalar(remaining, count-row)
-		if !tailSupported {
-			archsimd.ClearAVXUpperBits()
-			return 0, 0, false, false
-		}
-		if tailFound {
-			if tailMinimum < minimum {
-				minimum = tailMinimum
-			}
-			if tailMaximum > maximum {
-				maximum = tailMaximum
-			}
-		}
-	}
+	mn, mx := reduceUint8x32MinMaxAVX2(minV, maxV)
 	archsimd.ClearAVXUpperBits()
-	return minimum, maximum, found, supported
+	return mergeCompactPackedExtremaTail(uint64(mn), uint64(mx), countCompactPacked8ExtremaScalar, rem, count-row)
 }
 
-// countCompactPacked10ExtremaAVX2 extracts four eight-lane groups from the
-// same bounded four-load schedule as equality, reducing unsigned words after
-// each packed block. Exactly 40 bytes are consumed per 32 logical rows.
-func countCompactPacked10ExtremaAVX2(
-	data []byte, count int,
-) (minimum, maximum uint64, found, supported bool) {
+func countCompactPacked10ExtremaAVX2(data []byte, count int) (uint64, uint64, bool, bool) {
 	if count <= 0 {
 		return 0, 0, false, true
 	}
@@ -191,85 +101,37 @@ func countCompactPacked10ExtremaAVX2(
 	indices := archsimd.LoadInt8x16Array(&compactPacked10AVX2Indices)
 	indicesOffset6 := archsimd.LoadInt8x16Array(&compactPacked10AVX2IndicesOffset6)
 	factors := archsimd.LoadUint16x8Array(&compactPacked10AVX2Factors)
-	minimumVector := archsimd.BroadcastUint16x8(1023)
-	maximumVector := archsimd.Uint16x8{}
-	row := 0
-	remaining := data
-	for ; row+32 <= count && len(remaining) >= 40; row += 32 {
-		loaded0 := archsimd.LoadUint8x16Array((*[16]uint8)(remaining))
-		loaded1 := archsimd.LoadUint8x16Array((*[16]uint8)(remaining[10:]))
-		loaded2 := archsimd.LoadUint8x16Array((*[16]uint8)(remaining[20:]))
-		loaded3 := archsimd.LoadUint8x16Array((*[16]uint8)(remaining[24:]))
-		lanes0 := loaded0.PermuteOrZero(indices).ReshapeToUint16s().Mul(factors).ShiftAllRight(6)
-		lanes1 := loaded1.PermuteOrZero(indices).ReshapeToUint16s().Mul(factors).ShiftAllRight(6)
-		lanes2 := loaded2.PermuteOrZero(indices).ReshapeToUint16s().Mul(factors).ShiftAllRight(6)
-		lanes3 := loaded3.PermuteOrZero(indicesOffset6).ReshapeToUint16s().Mul(factors).ShiftAllRight(6)
-		minimumVector = minimumVector.Min(lanes0).Min(lanes1).Min(lanes2).Min(lanes3)
-		maximumVector = maximumVector.Max(lanes0).Max(lanes1).Max(lanes2).Max(lanes3)
-		remaining = remaining[40:]
+	minV, maxV := archsimd.BroadcastUint16x8(1023), archsimd.Uint16x8{}
+	row, rem := 0, data
+	for ; row+32 <= count && len(rem) >= 40; row += 32 {
+		l0 := archsimd.LoadUint8x16Array((*[16]uint8)(rem)).PermuteOrZero(indices).ReshapeToUint16s().Mul(factors).ShiftAllRight(6)
+		l1 := archsimd.LoadUint8x16Array((*[16]uint8)(rem[10:])).PermuteOrZero(indices).ReshapeToUint16s().Mul(factors).ShiftAllRight(6)
+		l2 := archsimd.LoadUint8x16Array((*[16]uint8)(rem[20:])).PermuteOrZero(indices).ReshapeToUint16s().Mul(factors).ShiftAllRight(6)
+		l3 := archsimd.LoadUint8x16Array((*[16]uint8)(rem[24:])).PermuteOrZero(indicesOffset6).ReshapeToUint16s().Mul(factors).ShiftAllRight(6)
+		minV = minV.Min(l0).Min(l1).Min(l2).Min(l3)
+		maxV = maxV.Max(l0).Max(l1).Max(l2).Max(l3)
+		rem = rem[40:]
 	}
-	minimum = uint64(reduceUint16x8MinAVX2(minimumVector))
-	maximum = uint64(reduceUint16x8MaxAVX2(maximumVector))
-	found, supported = true, true
-	if row < count {
-		tailMinimum, tailMaximum, tailFound, tailSupported :=
-			countCompactPacked10ExtremaScalar(remaining, count-row)
-		if !tailSupported {
-			return 0, 0, false, false
-		}
-		if tailFound {
-			if tailMinimum < minimum {
-				minimum = tailMinimum
-			}
-			if tailMaximum > maximum {
-				maximum = tailMaximum
-			}
-		}
-	}
-	return minimum, maximum, found, supported
+	mn, mx := reduceUint16x8MinMaxAVX2(minV, maxV)
+	return mergeCompactPackedExtremaTail(uint64(mn), uint64(mx), countCompactPacked10ExtremaScalar, rem, count-row)
 }
 
-// countCompactPacked16ExtremaAVX2 scans little-endian uint16 values with
-// unsigned word min/max operations. A 32-byte load covers 16 rows and tails
-// are decoded scalar without reading padding.
-func countCompactPacked16ExtremaAVX2(
-	data []byte, count int,
-) (minimum, maximum uint64, found, supported bool) {
+func countCompactPacked16ExtremaAVX2(data []byte, count int) (uint64, uint64, bool, bool) {
 	if count <= 0 {
 		return 0, 0, false, true
 	}
 	if count < 32 {
 		return countCompactPacked16ExtremaScalar(data, count)
 	}
-	minimumVector := archsimd.BroadcastUint16x16(65535)
-	maximumVector := archsimd.Uint16x16{}
-	row := 0
-	remaining := data
-	for ; row+16 <= count && len(remaining) >= 32; row += 16 {
-		loaded := archsimd.LoadUint8x32Array((*[32]uint8)(remaining)).ReshapeToUint16s()
-		minimumVector = minimumVector.Min(loaded)
-		maximumVector = maximumVector.Max(loaded)
-		remaining = remaining[32:]
+	minV, maxV := archsimd.BroadcastUint16x16(65535), archsimd.Uint16x16{}
+	row, rem := 0, data
+	for ; row+16 <= count && len(rem) >= 32; row += 16 {
+		loaded := archsimd.LoadUint8x32Array((*[32]uint8)(rem)).ReshapeToUint16s()
+		minV = minV.Min(loaded)
+		maxV = maxV.Max(loaded)
+		rem = rem[32:]
 	}
-	minimum = uint64(reduceUint16x16MinAVX2(minimumVector))
-	maximum = uint64(reduceUint16x16MaxAVX2(maximumVector))
-	found, supported = true, true
-	if row < count {
-		tailMinimum, tailMaximum, tailFound, tailSupported :=
-			countCompactPacked16ExtremaScalar(remaining, count-row)
-		if !tailSupported {
-			archsimd.ClearAVXUpperBits()
-			return 0, 0, false, false
-		}
-		if tailFound {
-			if tailMinimum < minimum {
-				minimum = tailMinimum
-			}
-			if tailMaximum > maximum {
-				maximum = tailMaximum
-			}
-		}
-	}
+	mn, mx := reduceUint16x16MinMaxAVX2(minV, maxV)
 	archsimd.ClearAVXUpperBits()
-	return minimum, maximum, found, supported
+	return mergeCompactPackedExtremaTail(uint64(mn), uint64(mx), countCompactPacked16ExtremaScalar, rem, count-row)
 }

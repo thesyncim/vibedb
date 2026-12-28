@@ -806,20 +806,8 @@ func encodeCompactDelta(values []int64) compactStreamEncoding {
 }
 
 func encodeCompactDate(values []int32) compactStreamEncoding {
-	lo, hi := values[0], values[0]
-	for _, value := range values[1:] {
-		lo = min(lo, value)
-		hi = max(hi, value)
-	}
-	width := bits.Len32(uint32(hi - lo))
-	data := make([]byte, 4+(len(values)*width+7)/8)
-	binary.LittleEndian.PutUint32(data, uint32(lo))
-	for row, value := range values {
-		compactPutBits(data[4:], row*width, width, uint64(value-lo))
-	}
-	return compactStreamEncoding{
-		kind: compactStreamDate, width: uint8(width), count: len(values), data: data,
-	}
+	var scratch compactStreamScratch
+	return scratch.encodeDate(0, values)
 }
 
 type compactPrefixIntValue struct {
@@ -846,27 +834,13 @@ func parseCompactPrefixInt(src []byte) (compactPrefixIntValue, bool) {
 			return compactPrefixIntValue{}, false
 		}
 	}
-	width := end - start
-	var value uint64
-	if width <= 18 {
-		for _, digit := range src[start:end] {
-			value = value*10 + uint64(digit-'0')
-		}
-	} else {
-		const maxInt64Prefix = uint64(1<<63-1) / 10
-		const maxInt64Remainder = uint64(1<<63-1) % 10
-		for _, digit := range src[start:end] {
-			n := uint64(digit - '0')
-			if value >= maxInt64Prefix &&
-				(value != maxInt64Prefix || n > maxInt64Remainder) {
-				return compactPrefixIntValue{}, false
-			}
-			value = value*10 + n
-		}
+	value, canonical, ok := parseCompactPrefixIntDigits(src[start:end])
+	if !ok {
+		return compactPrefixIntValue{}, false
 	}
 	return compactPrefixIntValue{
-		prefix: src[:start], suffix: src[end:], value: value, width: width,
-		canonical: width == 1 || src[start] != '0',
+		prefix: src[:start], suffix: src[end:], value: value, width: end - start,
+		canonical: canonical,
 	}, true
 }
 

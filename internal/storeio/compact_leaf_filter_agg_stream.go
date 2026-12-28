@@ -189,64 +189,30 @@ func (st *compactStreamView) aggGroupOnChunk(
 			var checkedSum int64
 			hasVal := false
 			aw := mask.activeWords()
-			switch width {
-			case 8:
+			if width == 8 || width == 16 || width == 32 {
 				for wi := range aw {
 					w := mask.words[wi]
 					off := base + wi*64
 					for w != 0 {
 						bit := bits.TrailingZeros64(w)
 						w &= w - 1
-						d := uint64(packed[off+bit])
+						idx := off + bit
+						var d uint64
+						switch width {
+						case 8:
+							d = uint64(packed[idx])
+						case 16:
+							d = uint64(binary.LittleEndian.Uint16(packed[idx*2:]))
+						default:
+							d = uint64(binary.LittleEndian.Uint32(packed[idx*4:]))
+						}
 						sumD += d
-						if d < minD {
-							minD = d
-						}
-						if d > maxD {
-							maxD = d
-						}
+						minD = min(minD, d)
+						maxD = max(maxD, d)
 					}
 				}
 				hasVal = surv > 0
-			case 16:
-				for wi := range aw {
-					w := mask.words[wi]
-					off := base + wi*64
-					for w != 0 {
-						bit := bits.TrailingZeros64(w)
-						w &= w - 1
-						p := (off + bit) * 2
-						d := uint64(binary.LittleEndian.Uint16(packed[p : p+2]))
-						sumD += d
-						if d < minD {
-							minD = d
-						}
-						if d > maxD {
-							maxD = d
-						}
-					}
-				}
-				hasVal = surv > 0
-			case 32:
-				for wi := range aw {
-					w := mask.words[wi]
-					off := base + wi*64
-					for w != 0 {
-						bit := bits.TrailingZeros64(w)
-						w &= w - 1
-						p := (off + bit) * 4
-						d := uint64(binary.LittleEndian.Uint32(packed[p : p+4]))
-						sumD += d
-						if d < minD {
-							minD = d
-						}
-						if d > maxD {
-							maxD = d
-						}
-					}
-				}
-				hasVal = surv > 0
-			default:
+			} else {
 				for wi := range aw {
 					w := mask.words[wi]
 					off := base + wi*64
@@ -270,12 +236,8 @@ func (st *compactStreamView) aggGroupOnChunk(
 								}
 							}
 						}
-						if d < minD {
-							minD = d
-						}
-						if d > maxD {
-							maxD = d
-						}
+						minD = min(minD, d)
+						maxD = max(maxD, d)
 						hasVal = true
 					}
 				}
@@ -427,33 +389,39 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 		}
 	}
 
-	var rawSum int64
-	var rawMin, rawMax int64
-	rawHas := false
-	var excSum int64
-	var excMin, excMax int64
-	excHas := false
-
-	processRowVal := func(m int64) bool {
+	var rawSum, rawMin, rawMax, excSum, excMin, excMax int64
+	rawHas, excHas := false, false
+	accum := func(sum, mn, mx *int64, has *bool, m int64) bool {
 		if needSum {
-			if !rawHas {
-				rawSum = m
+			if !*has {
+				*sum = m
 			} else {
-				s, good := checkedAddInt64(rawSum, m)
+				s, good := checkedAddInt64(*sum, m)
 				if !good {
 					return false
 				}
-				rawSum = s
+				*sum = s
 			}
 		}
-		if needMin && (!rawHas || m < rawMin) {
-			rawMin = m
+		if needMin && (!*has || m < *mn) {
+			*mn = m
 		}
-		if needMax && (!rawHas || m > rawMax) {
-			rawMax = m
+		if needMax && (!*has || m > *mx) {
+			*mx = m
 		}
-		rawHas = true
+		*has = true
 		return true
+	}
+	advanceExc := func() {
+		excAt++
+		if excAt < alp.excCount {
+			nextExc = alp.excPosAt(excAt)
+		} else {
+			nextExc = math.MaxUint32
+		}
+	}
+	processRowVal := func(m int64) bool {
+		return accum(&rawSum, &rawMin, &rawMax, &rawHas, m)
 	}
 	processExcRow := func(row int) bool {
 		raw, err := alp.DecodeALPDecimalStringInto(sc.rawBuf[:0], row)
@@ -465,25 +433,20 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 		if !good {
 			return false
 		}
-		if needSum {
-			if !excHas {
-				excSum = m
-			} else {
-				s, g := checkedAddInt64(excSum, m)
-				if !g {
-					return false
-				}
-				excSum = s
+		return accum(&excSum, &excMin, &excMax, &excHas, m)
+	}
+	processRowMaybeExc := func(row uint32, val int64) bool {
+		for nextExc < row {
+			advanceExc()
+		}
+		if row == nextExc {
+			if !processExcRow(int(row)) {
+				return false
 			}
+			advanceExc()
+			return true
 		}
-		if needMin && (!excHas || m < excMin) {
-			excMin = m
-		}
-		if needMax && (!excHas || m > excMax) {
-			excMax = m
-		}
-		excHas = true
-		return true
+		return processRowVal(val)
 	}
 
 	var buf [264]int64
@@ -530,28 +493,7 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 						bit := bits.TrailingZeros64(mw)
 						mw &= mw - 1
 						local := off + bit
-						row := uint32(base + local)
-						for nextExc < row {
-							excAt++
-							if excAt < alp.excCount {
-								nextExc = alp.excPosAt(excAt)
-							} else {
-								nextExc = math.MaxUint32
-							}
-						}
-						if row == nextExc {
-							if !processExcRow(int(row)) {
-								return false
-							}
-							excAt++
-							if excAt < alp.excCount {
-								nextExc = alp.excPosAt(excAt)
-							} else {
-								nextExc = math.MaxUint32
-							}
-							continue
-						}
-						if !processRowVal(vals[local]) {
+						if !processRowMaybeExc(uint32(base+local), vals[local]) {
 							return false
 						}
 					}
@@ -564,24 +506,12 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 		// ALPModeDecimalDelta: single forward pass over [0..base+chunkRows) in 256-row blocks.
 		endRow := base + chunkRows
 		running := alp.base
-		if base == 0 {
-			if nextExc == 0 {
-				if mask.hasBit(0) {
-					if !processExcRow(0) {
-						return false
-					}
-				}
-				excAt++
-				if excAt < alp.excCount {
-					nextExc = alp.excPosAt(excAt)
-				} else {
-					nextExc = math.MaxUint32
-				}
-			} else if mask.hasBit(0) {
-				if !processRowVal(running) {
-					return false
-				}
+		if base == 0 && mask.hasBit(0) {
+			if !processRowMaybeExc(0, running) {
+				return false
 			}
+		} else if base == 0 && nextExc == 0 {
+			advanceExc()
 		}
 		// Advance running state up to base-1 if base > 0 (using block unpack, zero per-row calls).
 		for dStart := 0; dStart < base-1; dStart += len(buf) {
@@ -637,31 +567,10 @@ func (alp *ALPView) aggDecimalGroupOnChunk(
 					for i := range deltaCount {
 						running += deltas[i]
 						row := uint32(startDelta + i + 1)
-						local := int(row) - base
-						if !mask.hasBit(local) {
+						if !mask.hasBit(int(row) - base) {
 							continue
 						}
-						for nextExc < row {
-							excAt++
-							if excAt < alp.excCount {
-								nextExc = alp.excPosAt(excAt)
-							} else {
-								nextExc = math.MaxUint32
-							}
-						}
-						if row == nextExc {
-							if !processExcRow(int(row)) {
-								return false
-							}
-							excAt++
-							if excAt < alp.excCount {
-								nextExc = alp.excPosAt(excAt)
-							} else {
-								nextExc = math.MaxUint32
-							}
-							continue
-						}
-						if !processRowVal(running) {
+						if !processRowMaybeExc(row, running) {
 							return false
 						}
 					}

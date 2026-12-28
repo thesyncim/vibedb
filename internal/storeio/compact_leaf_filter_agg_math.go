@@ -235,60 +235,28 @@ func (st *compactStreamView) fusedFORPredAgg(
 	var checkedSum int64
 	hasVal := false
 
-	switch width {
-	case 0:
-		matched = n
-		sumD = 0
-		minD = 0
-		maxHit = 0
-		hasVal = n > 0
-	case 8:
-		src := packed[:n]
+	if width == 0 {
+		matched, sumD, minD, maxHit, hasVal = n, 0, 0, 0, n > 0
+	} else if width == 8 || width == 16 || width == 32 {
 		for i := range n {
-			d := uint64(src[i])
+			var d uint64
+			switch width {
+			case 8:
+				d = uint64(packed[i])
+			case 16:
+				d = uint64(binary.LittleEndian.Uint16(packed[i*2:]))
+			default:
+				d = uint64(binary.LittleEndian.Uint32(packed[i*4:]))
+			}
 			if d-loD <= span {
 				matched++
 				sumD += d
-				if d < minD {
-					minD = d
-				}
-				if d > maxHit {
-					maxHit = d
-				}
+				minD = min(minD, d)
+				maxHit = max(maxHit, d)
 			}
 		}
 		hasVal = matched > 0
-	case 16:
-		for i := range n {
-			d := uint64(binary.LittleEndian.Uint16(packed[i*2 : i*2+2]))
-			if d-loD <= span {
-				matched++
-				sumD += d
-				if d < minD {
-					minD = d
-				}
-				if d > maxHit {
-					maxHit = d
-				}
-			}
-		}
-		hasVal = matched > 0
-	case 32:
-		for i := range n {
-			d := uint64(binary.LittleEndian.Uint32(packed[i*4 : i*4+4]))
-			if d-loD <= span {
-				matched++
-				sumD += d
-				if d < minD {
-					minD = d
-				}
-				if d > maxHit {
-					maxHit = d
-				}
-			}
-		}
-		hasVal = matched > 0
-	default:
+	} else {
 		for i := range n {
 			d := compactReadBits(packed, i*width, width)
 			if d-loD <= span {
@@ -309,11 +277,11 @@ func (st *compactStreamView) fusedFORPredAgg(
 						}
 					}
 				}
-				if needMin && d < minD {
-					minD = d
+				if needMin {
+					minD = min(minD, d)
 				}
-				if needMax && d > maxHit {
-					maxHit = d
+				if needMax {
+					maxHit = max(maxHit, d)
 				}
 				hasVal = true
 			}
@@ -342,36 +310,8 @@ func (st *compactStreamView) fusedFORPredAgg(
 			finalSum = checkedSum
 		}
 	}
-	minVal := int64(uint64(fBase) + minD)
-	maxVal := int64(uint64(fBase) + maxHit)
-	for gm := groupMask; gm != 0; {
-		idx := bits.TrailingZeros32(gm)
-		gm &= gm - 1
-		switch specs[idx].Op {
-		case LeafAggCount:
-			acc[idx].Count += int64(matched)
-		case LeafAggSumInt:
-			if !acc[idx].HasValue {
-				acc[idx].HasValue = true
-				acc[idx].IntVal = finalSum
-			} else {
-				s, good := checkedAddInt64(acc[idx].IntVal, finalSum)
-				if !good {
-					return 0, true, false
-				}
-				acc[idx].IntVal = s
-			}
-		case LeafAggMinInt:
-			if !acc[idx].HasValue || minVal < acc[idx].IntVal {
-				acc[idx].HasValue = true
-				acc[idx].IntVal = minVal
-			}
-		case LeafAggMaxInt:
-			if !acc[idx].HasValue || maxVal > acc[idx].IntVal {
-				acc[idx].HasValue = true
-				acc[idx].IntVal = maxVal
-			}
-		}
+	if !commitFORGroupAggs(specs, acc, groupMask, matched, int64(uint64(fBase)+minD), int64(uint64(fBase)+maxHit), finalSum, needSum) {
+		return 0, true, false
 	}
 	return matched, true, true
 }

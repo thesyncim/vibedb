@@ -7,13 +7,21 @@ import "simd/archsimd"
 // Direct AVX2 kernels over fixed 8,192-byte bitmap containers (256 × 32 B vectors),
 // guarded by archsimd.X86.AVX2() with exact scalar fallback.
 
+type rpBinOp uint8
+
+const (
+	rpBinAnd rpBinOp = iota
+	rpBinOr
+	rpBinAndNot
+	rpBinPopCount
+	rpBinAndCount
+)
+
 var (
 	rpHasOnesCount = archsimd.X86.AVX512BITALG()
 	rpNibbleCounts = [32]uint8{0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4}
 )
 
-// rpOnesCount counts the set bits of each byte. Uint8x32.OnesCount is an
-// AVX-512 instruction, so processors without it look up both nibbles.
 func rpOnesCount(v archsimd.Uint8x32) archsimd.Uint8x32 {
 	if rpHasOnesCount {
 		return v.OnesCount()
@@ -23,18 +31,40 @@ func rpOnesCount(v archsimd.Uint8x32) archsimd.Uint8x32 {
 	return counts.PermuteOrZeroGrouped(v.And(nibble).AsInt8x32()).Add(counts.PermuteOrZeroGrouped(high.AsInt8x32()))
 }
 
-func rpBitmapPopCount(b []byte) int {
-	if !archsimd.X86.AVX2() {
-		return rpBitmapPopCountScalar(b)
+func rpBitmapOpAVX2(dst, a, b []byte, op rpBinOp) int {
+	writeDst := dst != nil
+	if writeDst {
+		_ = dst[vrpBmpBytes-1]
 	}
-	_ = b[vrpBmpBytes-1]
+	_ = a[vrpBmpBytes-1]
+	if op != rpBinPopCount {
+		_ = b[vrpBmpBytes-1]
+	}
 	var acc0, acc1 archsimd.Uint8x32
 	total := 0
 	for i := 0; i < vrpBmpBytes; i += 64 {
-		v0 := rpOnesCount(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])))
-		v1 := rpOnesCount(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
-		acc0 = acc0.Add(v0)
-		acc1 = acc1.Add(v1)
+		a0 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i:]))
+		a1 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:]))
+		var r0, r1 archsimd.Uint8x32
+		switch op {
+		case rpBinPopCount:
+			r0, r1 = a0, a1
+		case rpBinAnd, rpBinAndCount:
+			r0 = a0.And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])))
+			r1 = a1.And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
+		case rpBinOr:
+			r0 = a0.Or(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])))
+			r1 = a1.Or(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
+		default:
+			r0 = a0.AndNot(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])))
+			r1 = a1.AndNot(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
+		}
+		if writeDst {
+			r0.StoreArray((*[32]uint8)(dst[i:]))
+			r1.StoreArray((*[32]uint8)(dst[i+32:]))
+		}
+		acc0 = acc0.Add(rpOnesCount(r0))
+		acc1 = acc1.Add(rpOnesCount(r1))
 		if (i+64)&1023 == 0 {
 			var out [32]uint8
 			acc0.StoreArray(&out)
@@ -51,139 +81,41 @@ func rpBitmapPopCount(b []byte) int {
 	}
 	archsimd.ClearAVXUpperBits()
 	return total
+}
+
+func rpBitmapPopCount(b []byte) int {
+	if !archsimd.X86.AVX2() {
+		return rpBitmapPopCountScalar(b)
+	}
+	return rpBitmapOpAVX2(nil, b, nil, rpBinPopCount)
 }
 
 func rpBitmapAndCount(a, b []byte) int {
 	if !archsimd.X86.AVX2() {
 		return rpBitmapAndCountScalar(a, b)
 	}
-	_ = a[vrpBmpBytes-1]
-	_ = b[vrpBmpBytes-1]
-	var acc0, acc1 archsimd.Uint8x32
-	total := 0
-	for i := 0; i < vrpBmpBytes; i += 64 {
-		v0 := rpOnesCount(archsimd.LoadUint8x32Array((*[32]uint8)(a[i:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:]))))
-		v1 := rpOnesCount(archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:]))))
-		acc0 = acc0.Add(v0)
-		acc1 = acc1.Add(v1)
-		if (i+64)&1023 == 0 {
-			var out [32]uint8
-			acc0.StoreArray(&out)
-			for _, x := range out {
-				total += int(x)
-			}
-			acc1.StoreArray(&out)
-			for _, x := range out {
-				total += int(x)
-			}
-			acc0 = archsimd.Uint8x32{}
-			acc1 = archsimd.Uint8x32{}
-		}
-	}
-	archsimd.ClearAVXUpperBits()
-	return total
+	return rpBitmapOpAVX2(nil, a, b, rpBinAndCount)
 }
 
 func rpBitmapAndInto(dst, a, b []byte) int {
 	if !archsimd.X86.AVX2() {
 		return rpBitmapAndIntoScalar(dst, a, b)
 	}
-	_ = dst[vrpBmpBytes-1]
-	_ = a[vrpBmpBytes-1]
-	_ = b[vrpBmpBytes-1]
-	var acc0, acc1 archsimd.Uint8x32
-	total := 0
-	for i := 0; i < vrpBmpBytes; i += 64 {
-		r0 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])))
-		r1 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).And(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
-		r0.StoreArray((*[32]uint8)(dst[i:]))
-		r1.StoreArray((*[32]uint8)(dst[i+32:]))
-		acc0 = acc0.Add(rpOnesCount(r0))
-		acc1 = acc1.Add(rpOnesCount(r1))
-		if (i+64)&1023 == 0 {
-			var out [32]uint8
-			acc0.StoreArray(&out)
-			for _, x := range out {
-				total += int(x)
-			}
-			acc1.StoreArray(&out)
-			for _, x := range out {
-				total += int(x)
-			}
-			acc0 = archsimd.Uint8x32{}
-			acc1 = archsimd.Uint8x32{}
-		}
-	}
-	archsimd.ClearAVXUpperBits()
-	return total
+	return rpBitmapOpAVX2(dst, a, b, rpBinAnd)
 }
 
 func rpBitmapOrInto(dst, a, b []byte) int {
 	if !archsimd.X86.AVX2() {
 		return rpBitmapOrIntoScalar(dst, a, b)
 	}
-	_ = dst[vrpBmpBytes-1]
-	_ = a[vrpBmpBytes-1]
-	_ = b[vrpBmpBytes-1]
-	var acc0, acc1 archsimd.Uint8x32
-	total := 0
-	for i := 0; i < vrpBmpBytes; i += 64 {
-		r0 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i:])).Or(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])))
-		r1 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).Or(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
-		r0.StoreArray((*[32]uint8)(dst[i:]))
-		r1.StoreArray((*[32]uint8)(dst[i+32:]))
-		acc0 = acc0.Add(rpOnesCount(r0))
-		acc1 = acc1.Add(rpOnesCount(r1))
-		if (i+64)&1023 == 0 {
-			var out [32]uint8
-			acc0.StoreArray(&out)
-			for _, x := range out {
-				total += int(x)
-			}
-			acc1.StoreArray(&out)
-			for _, x := range out {
-				total += int(x)
-			}
-			acc0 = archsimd.Uint8x32{}
-			acc1 = archsimd.Uint8x32{}
-		}
-	}
-	archsimd.ClearAVXUpperBits()
-	return total
+	return rpBitmapOpAVX2(dst, a, b, rpBinOr)
 }
 
 func rpBitmapAndNotInto(dst, a, b []byte) int {
 	if !archsimd.X86.AVX2() {
 		return rpBitmapAndNotIntoScalar(dst, a, b)
 	}
-	_ = dst[vrpBmpBytes-1]
-	_ = a[vrpBmpBytes-1]
-	_ = b[vrpBmpBytes-1]
-	var acc0, acc1 archsimd.Uint8x32
-	total := 0
-	for i := 0; i < vrpBmpBytes; i += 64 {
-		r0 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i:])).AndNot(archsimd.LoadUint8x32Array((*[32]uint8)(b[i:])))
-		r1 := archsimd.LoadUint8x32Array((*[32]uint8)(a[i+32:])).AndNot(archsimd.LoadUint8x32Array((*[32]uint8)(b[i+32:])))
-		r0.StoreArray((*[32]uint8)(dst[i:]))
-		r1.StoreArray((*[32]uint8)(dst[i+32:]))
-		acc0 = acc0.Add(rpOnesCount(r0))
-		acc1 = acc1.Add(rpOnesCount(r1))
-		if (i+64)&1023 == 0 {
-			var out [32]uint8
-			acc0.StoreArray(&out)
-			for _, x := range out {
-				total += int(x)
-			}
-			acc1.StoreArray(&out)
-			for _, x := range out {
-				total += int(x)
-			}
-			acc0 = archsimd.Uint8x32{}
-			acc1 = archsimd.Uint8x32{}
-		}
-	}
-	archsimd.ClearAVXUpperBits()
-	return total
+	return rpBitmapOpAVX2(dst, a, b, rpBinAndNot)
 }
 
 func rpArrayContainsU16(data []byte, n int, x uint16) bool {

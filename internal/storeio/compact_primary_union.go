@@ -439,74 +439,13 @@ func (v *CompactPrimaryStripeView) appendValueUnion(dst []byte, shape, ordinal i
 	if !ok || ordinal < 0 || ordinal >= u.rows {
 		return dst, false
 	}
-	if u.hasKV {
-		return v.appendValueUnionKV(dst, &u, ordinal)
-	}
-	start := len(dst)
-	dst = append(dst, '{')
-	mask := u.rowMask(ordinal)
-	keyCursor := 0
-	streamRaw := u.streamRaw
-	varIdx := 0
-	wrote := 0
-	for col := range u.cols {
-		quoted, nextKey, valid := u.nextKey(keyCursor)
-		if !valid {
-			return dst[:start], false
-		}
-		keyCursor = nextKey
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-		if !admitted {
-			return dst[:start], false
-		}
-		streamRaw = streamRaw[stream.encoded:]
-		always := u.colAlways(col)
-		present := always
-		if !always {
-			present = u.bitAt(mask, varIdx)
-		}
-		if present {
-			denseOrd := ordinal
-			if !always {
-				denseOrd = u.denseOrdinal(ordinal, varIdx)
-			}
-			if wrote > 0 {
-				dst = append(dst, ',')
-			}
-			dst = append(dst, quoted...)
-			dst = append(dst, ':')
-			dst, ok = stream.appendValue(dst, denseOrd)
-			if !ok {
-				return dst[:start], false
-			}
-			wrote++
-		}
-		if !always {
-			varIdx++
-		}
-	}
-	return append(dst, '}'), true
+	return v.appendValueUnionKV(dst, &u, ordinal)
 }
 
 func (v *CompactPrimaryStripeView) appendValueUnionKV(dst []byte, u *compactPrimaryUnionView, ordinal int) ([]byte, bool) {
 	start := len(dst)
-	// Skip dense streams to reach the KV bag trailer.
-	kvRaw := u.streamRaw
-	for range u.cols {
-		stream, admitted := admittedCompactStreamWithDict(kvRaw, v.dict)
-		if !admitted {
-			return dst[:start], false
-		}
-		kvRaw = kvRaw[stream.encoded:]
-	}
-	kv, ok := openUnionKVWithDict(kvRaw, u.rows, v.dict)
-	if !ok {
-		return dst[:start], false
-	}
-	kvStart, kvCount, ok := kv.rowRange(ordinal)
-	if !ok {
-		return dst[:start], false
-	}
+	var kv unionKVView
+	var kvStart, kvCount int
 	var kvKeyBuf, kvUnqBuf, colUnqBuf [256]byte
 	kvAt := 0
 	var kvQuoted, kvUnq []byte
@@ -523,15 +462,42 @@ func (v *CompactPrimaryStripeView) appendValueUnionKV(dst []byte, u *compactPrim
 		kvUnq, valid = unquoteUnionKey(kvQuoted, kvUnqBuf[:0])
 		return valid
 	}
-	if !loadKV() {
-		return dst[:start], false
+	emitKV := func() bool {
+		if wrote := len(dst) > start+1; wrote {
+			dst = append(dst, ',')
+		}
+		dst = append(dst, kvQuoted...)
+		dst = append(dst, ':')
+		var valid bool
+		dst, valid = kv.vals.appendValue(dst, kvStart+kvAt)
+		if !valid {
+			return false
+		}
+		kvAt++
+		return loadKV()
+	}
+	if u.hasKV {
+		kvRaw := u.streamRaw
+		for range u.cols {
+			stream, admitted := admittedCompactStreamWithDict(kvRaw, v.dict)
+			if !admitted {
+				return dst[:start], false
+			}
+			kvRaw = kvRaw[stream.encoded:]
+		}
+		var ok bool
+		if kv, ok = openUnionKVWithDict(kvRaw, u.rows, v.dict); !ok {
+			return dst[:start], false
+		}
+		if kvStart, kvCount, ok = kv.rowRange(ordinal); !ok || !loadKV() {
+			return dst[:start], false
+		}
 	}
 	dst = append(dst, '{')
 	mask := u.rowMask(ordinal)
 	keyCursor := 0
 	streamRaw := u.streamRaw
 	varIdx := 0
-	wrote := 0
 	for col := range u.cols {
 		quoted, nextKey, valid := u.nextKey(keyCursor)
 		if !valid {
@@ -544,36 +510,23 @@ func (v *CompactPrimaryStripeView) appendValueUnionKV(dst []byte, u *compactPrim
 		}
 		streamRaw = streamRaw[stream.encoded:]
 		always := u.colAlways(col)
-		present := always
-		if !always {
-			present = u.bitAt(mask, varIdx)
-		}
-		if present {
-			colUnq, valid := unquoteUnionKey(quoted, colUnqBuf[:0])
-			if !valid {
-				return dst[:start], false
-			}
-			for kvAt < kvCount && bytes.Compare(kvUnq, colUnq) < 0 {
-				if wrote > 0 {
-					dst = append(dst, ',')
-				}
-				dst = append(dst, kvQuoted...)
-				dst = append(dst, ':')
-				dst, valid = kv.vals.appendValue(dst, kvStart+kvAt)
+		if always || u.bitAt(mask, varIdx) {
+			if kvAt < kvCount {
+				colUnq, valid := unquoteUnionKey(quoted, colUnqBuf[:0])
 				if !valid {
 					return dst[:start], false
 				}
-				wrote++
-				kvAt++
-				if !loadKV() {
-					return dst[:start], false
+				for kvAt < kvCount && bytes.Compare(kvUnq, colUnq) < 0 {
+					if !emitKV() {
+						return dst[:start], false
+					}
 				}
 			}
 			denseOrd := ordinal
 			if !always {
 				denseOrd = u.denseOrdinal(ordinal, varIdx)
 			}
-			if wrote > 0 {
+			if len(dst) > start+1 {
 				dst = append(dst, ',')
 			}
 			dst = append(dst, quoted...)
@@ -582,26 +535,13 @@ func (v *CompactPrimaryStripeView) appendValueUnionKV(dst []byte, u *compactPrim
 			if !valid {
 				return dst[:start], false
 			}
-			wrote++
 		}
 		if !always {
 			varIdx++
 		}
 	}
 	for kvAt < kvCount {
-		var valid bool
-		if wrote > 0 {
-			dst = append(dst, ',')
-		}
-		dst = append(dst, kvQuoted...)
-		dst = append(dst, ':')
-		dst, valid = kv.vals.appendValue(dst, kvStart+kvAt)
-		if !valid {
-			return dst[:start], false
-		}
-		wrote++
-		kvAt++
-		if !loadKV() {
+		if !emitKV() {
 			return dst[:start], false
 		}
 	}

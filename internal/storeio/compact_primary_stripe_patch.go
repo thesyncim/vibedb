@@ -39,6 +39,109 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatch(
 	return v.PatchStableCanonicalReplacementScalarPatchAtRank(rank, slot, canonical, out)
 }
 
+type compactSingleHoleStatus uint8
+
+const (
+	singleHoleDeclined compactSingleHoleStatus = iota
+	singleHoleUnchanged
+	singleHoleChanged
+)
+
+func (v *CompactPrimaryStripeView) matchCompactSingleHole(
+	rank, shape, ordinal int,
+	entry compactPrimaryShapeView,
+	canonical CanonicalSpanIndex,
+	scratch []byte,
+	scalarOnly bool,
+) (
+	status compactSingleHoleStatus,
+	changedHole int,
+	changedValue []byte,
+	oldLen int,
+	spanStart uint32,
+	out []byte,
+	err error,
+) {
+	out = scratch[:0]
+	spans := canonical.spans
+	if len(spans) != entry.template.holes {
+		return singleHoleDeclined, -1, nil, 0, 0, out, nil
+	}
+	previousCanonical, previousStatic := uint32(0), uint32(0)
+	streamRaw := entry.streamRaw
+	changedHole = -1
+	hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
+	var refInt [vccMaxRefHoles]int64
+	var refDict [vccMaxRefHoles]uint32
+	var refIntMask, refDictMask uint16
+	for hole := 0; hole < entry.template.holes; hole++ {
+		staticEnd := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
+		span := spans[hole]
+		if staticEnd < previousStatic || span.Start < previousCanonical ||
+			span.End < span.Start || int(staticEnd) > len(entry.template.static) ||
+			int(span.End) > len(canonical.canonical) ||
+			!bytes.Equal(
+				entry.template.static[previousStatic:staticEnd],
+				canonical.canonical[previousCanonical:span.Start],
+			) {
+			return singleHoleDeclined, -1, nil, 0, 0, out, nil
+		}
+		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
+		if !admitted {
+			return singleHoleDeclined, -1, nil, 0, 0, out, fmt.Errorf("%w: compact patch source stream", ErrCommonPrimaryLeafCorrupt)
+		}
+		coord := ordinal
+		if v.shapeCount != 1 || len(v.overflow) != 0 {
+			coord = stream.shapeCoordinate(rank, ordinal)
+		}
+		if hasVCC1Flag {
+			out, admitted = appendStreamHoleVCC1(
+				out[:0], stream, hole, coord, true, &refInt, &refDict, &refIntMask, &refDictMask,
+			)
+		} else if stream.kind == compactStreamDictionary && stream.dictCount == 1 && stream.width == 0 {
+			out = append(out[:0], stream.dictData...)
+		} else {
+			out, admitted = stream.appendValue(out[:0], coord)
+		}
+		if !admitted {
+			return singleHoleDeclined, -1, nil, 0, 0, out, fmt.Errorf("%w: compact patch source value", ErrCommonPrimaryLeafCorrupt)
+		}
+		newValue := canonical.canonical[span.Start:span.End]
+		if !bytes.Equal(out, newValue) {
+			if changedHole >= 0 {
+				return singleHoleDeclined, -1, nil, 0, 0, out, nil
+			}
+			if scalarOnly {
+				_, oldScalar := unifiedScalarPatchValueClass(out)
+				_, newScalar := unifiedScalarPatchValueClass(newValue)
+				if !oldScalar || !newScalar || hole > int(^uint16(0)) ||
+					int(span.Start) > int(^uint16(0)) || len(out) == 0 ||
+					len(out) >= int(commonPrimaryUnifiedScalarPatchValid) ||
+					len(newValue) == 0 || len(newValue) > int(^uint8(0)) {
+					return singleHoleDeclined, -1, nil, 0, 0, out, nil
+				}
+			}
+			changedHole = hole
+			changedValue = newValue
+			oldLen = len(out)
+			spanStart = span.Start
+		}
+		streamRaw = streamRaw[stream.encoded:]
+		previousCanonical = span.End
+		previousStatic = staticEnd
+	}
+	lastStatic := binary.LittleEndian.Uint32(entry.template.ends[entry.template.holes*4:])
+	if lastStatic < previousStatic || int(lastStatic) != len(entry.template.static) ||
+		int(previousCanonical) > len(canonical.canonical) ||
+		!bytes.Equal(entry.template.static[previousStatic:lastStatic], canonical.canonical[previousCanonical:]) {
+		return singleHoleDeclined, -1, nil, 0, 0, out, nil
+	}
+	if changedHole < 0 {
+		return singleHoleUnchanged, -1, nil, 0, 0, out, nil
+	}
+	return singleHoleChanged, changedHole, changedValue, oldLen, spanStart, out, nil
+}
+
 // PatchStableCanonicalReplacementScalarPatchAtRank is the pre-routed sibling of
 // PatchStableCanonicalReplacementScalarPatch for callers that already resolved
 // rank with FindKey on this exact immutable stripe view.
@@ -68,11 +171,8 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 			return CommonPrimaryUnifiedScalarPatch{}, out, false, nil
 		}
 	}
-	var shape, ordinal int
-	if v.shapeCount == 1 && len(v.overflow) == 0 {
-		shape = 0
-		ordinal = rank
-	} else {
+	shape, ordinal := 0, rank
+	if v.shapeCount != 1 || len(v.overflow) != 0 {
 		shape = v.rowShape(rank)
 		ordinal = v.shapeOrdinal(rank, shape)
 	}
@@ -81,97 +181,28 @@ func (v *CompactPrimaryStripeView) PatchStableCanonicalReplacementScalarPatchAtR
 		return CommonPrimaryUnifiedScalarPatch{}, out, false,
 			fmt.Errorf("%w: compact patch shape entry", ErrCommonPrimaryLeafCorrupt)
 	}
-	spans := canonical.spans
-	if len(spans) != entry.template.holes {
-		return CommonPrimaryUnifiedScalarPatch{}, out, true, nil
-	}
 	if ordinal < 0 || ordinal >= entry.rows {
 		return CommonPrimaryUnifiedScalarPatch{}, out, false,
 			fmt.Errorf("%w: compact patch shape ordinal", ErrCommonPrimaryLeafCorrupt)
 	}
-
-	previousCanonical, previousStatic := uint32(0), uint32(0)
-	streamRaw := entry.streamRaw
-	changedHole := -1
-	hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
-	var refInt [vccMaxRefHoles]int64
-	var refDict [vccMaxRefHoles]uint32
-	var refIntMask, refDictMask uint16
-	for hole := 0; hole < entry.template.holes; hole++ {
-		staticEnd := binary.LittleEndian.Uint32(entry.template.ends[hole*4:])
-		span := spans[hole]
-		if staticEnd < previousStatic || span.Start < previousCanonical ||
-			span.End < span.Start || int(staticEnd) > len(entry.template.static) ||
-			int(span.End) > len(canonical.canonical) ||
-			!bytes.Equal(
-				entry.template.static[previousStatic:staticEnd],
-				canonical.canonical[previousCanonical:span.Start],
-			) {
-			return CommonPrimaryUnifiedScalarPatch{}, out, true, nil
-		}
-		stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-		if !admitted {
-			return CommonPrimaryUnifiedScalarPatch{}, out, false,
-				fmt.Errorf("%w: compact patch source stream", ErrCommonPrimaryLeafCorrupt)
-		}
-		coord := ordinal
-		if v.shapeCount != 1 || len(v.overflow) != 0 {
-			coord = stream.shapeCoordinate(rank, ordinal)
-		}
-		if hasVCC1Flag {
-			out, admitted = appendStreamHoleVCC1(
-				out[:0], stream, hole, coord, true, &refInt, &refDict, &refIntMask, &refDictMask,
-			)
-		} else if stream.kind == compactStreamDictionary && stream.dictCount == 1 && stream.width == 0 {
-			out = append(out[:0], stream.dictData...)
-		} else {
-			out, admitted = stream.appendValue(out[:0], coord)
-		}
-		if !admitted {
-			return CommonPrimaryUnifiedScalarPatch{}, out, false,
-				fmt.Errorf("%w: compact patch source value", ErrCommonPrimaryLeafCorrupt)
-		}
-		newValue := canonical.canonical[span.Start:span.End]
-		if !bytes.Equal(out, newValue) {
-			if changedHole >= 0 {
-				return CommonPrimaryUnifiedScalarPatch{}, out, true, nil
-			}
-			_, oldScalar := unifiedScalarPatchValueClass(out)
-			_, newScalar := unifiedScalarPatchValueClass(newValue)
-			if !oldScalar || !newScalar || hole > int(^uint16(0)) ||
-				int(span.Start) > int(^uint16(0)) || len(out) == 0 ||
-				len(out) >= int(commonPrimaryUnifiedScalarPatchValid) ||
-				len(newValue) == 0 || len(newValue) > int(^uint8(0)) {
-				return CommonPrimaryUnifiedScalarPatch{}, out, true, nil
-			}
-			patch = CommonPrimaryUnifiedScalarPatch{
-				bodyOffset:      uint16(hole),
-				canonicalOffset: uint16(span.Start),
-				bodyLength: commonPrimaryUnifiedScalarPatchValid |
-					uint8(len(out)),
-				canonicalLength: uint8(len(newValue)),
-			}
-			changedHole = hole
-		}
-		streamRaw = streamRaw[stream.encoded:]
-		previousCanonical = span.End
-		previousStatic = staticEnd
-	}
-	lastStatic := binary.LittleEndian.Uint32(
-		entry.template.ends[entry.template.holes*4:],
+	status, changedHole, changedValue, oldLen, spanStart, out, matchErr := v.matchCompactSingleHole(
+		rank, shape, ordinal, entry, canonical, out, true,
 	)
-	if lastStatic < previousStatic || int(lastStatic) != len(entry.template.static) ||
-		int(previousCanonical) > len(canonical.canonical) ||
-		!bytes.Equal(
-			entry.template.static[previousStatic:lastStatic],
-			canonical.canonical[previousCanonical:],
-		) {
+	if matchErr != nil {
+		return CommonPrimaryUnifiedScalarPatch{}, out, false, matchErr
+	}
+	if status == singleHoleDeclined {
 		return CommonPrimaryUnifiedScalarPatch{}, out, true, nil
 	}
-	if changedHole < 0 {
-		patch.bodyLength = commonPrimaryUnifiedScalarPatchValid
+	if status == singleHoleUnchanged {
+		return CommonPrimaryUnifiedScalarPatch{bodyLength: commonPrimaryUnifiedScalarPatchValid}, out, true, nil
 	}
-	return patch, out, true, nil
+	return CommonPrimaryUnifiedScalarPatch{
+		bodyOffset:      uint16(changedHole),
+		canonicalOffset: uint16(spanStart),
+		bodyLength:      commonPrimaryUnifiedScalarPatchValid | uint8(oldLen),
+		canonicalLength: uint8(len(changedValue)),
+	}, out, true, nil
 }
 
 // PatchCompactPrimaryStripeReplacements is the exact existing-row COW fast
@@ -335,73 +366,21 @@ func (v *CompactPrimaryStripeView) PatchCompactPrimaryStripeReplacements(
 		if !entryOK {
 			return nil, false, corrupt("shape entry")
 		}
-		spans := canonical.spans
-		if len(spans) != candidate.template.holes {
-			return nil, false, nil
-		}
 		ordinal := v.shapeOrdinal(rank, shape)
-		previousCanonical, previousStatic := uint32(0), uint32(0)
-		streamRaw := candidate.streamRaw
-		changedHole := -1
-		var changedValue []byte
-		hasVCC1Flag := v.payload[11]&compactPrimaryHasVCC1 != 0
-		var refInt [vccMaxRefHoles]int64
-		var refDict [vccMaxRefHoles]uint32
-		var refIntMask, refDictMask uint16
-		for hole := 0; hole < candidate.template.holes; hole++ {
-			staticEnd := binary.LittleEndian.Uint32(candidate.template.ends[hole*4:])
-			span := spans[hole]
-			if staticEnd < previousStatic || span.Start < previousCanonical ||
-				int(staticEnd) > len(candidate.template.static) ||
-				int(span.End) > len(canonical.canonical) ||
-				!bytes.Equal(
-					candidate.template.static[previousStatic:staticEnd],
-					canonical.canonical[previousCanonical:span.Start],
-				) {
-				return nil, false, nil
-			}
-			stream, admitted := admittedCompactStreamWithDict(streamRaw, v.dict)
-			if !admitted {
-				return nil, false, corrupt("source stream")
-			}
-			start := len(patch.patchHeap)
-			if hasVCC1Flag {
-				patch.patchHeap, admitted = appendStreamHoleVCC1(
-					patch.patchHeap, stream, hole, stream.shapeCoordinate(rank, ordinal),
-					true, &refInt, &refDict, &refIntMask, &refDictMask,
-				)
-			} else {
-				patch.patchHeap, admitted = stream.appendValue(patch.patchHeap, stream.shapeCoordinate(rank, ordinal))
-			}
-			if !admitted {
-				return nil, false, corrupt("source value")
-			}
-			newValue := canonical.canonical[span.Start:span.End]
-			if !bytes.Equal(patch.patchHeap[start:], newValue) {
-				if changedHole >= 0 {
-					return nil, false, nil
-				}
-				changedHole = hole
-				changedValue = newValue
-			}
-			patch.patchHeap = patch.patchHeap[:start]
-			streamRaw = streamRaw[stream.encoded:]
-			previousCanonical = span.End
-			previousStatic = staticEnd
+		if ordinal < 0 || ordinal >= candidate.rows {
+			return nil, false, corrupt("shape ordinal")
 		}
-		lastStatic := binary.LittleEndian.Uint32(
-			candidate.template.ends[candidate.template.holes*4:],
+		status, changedHole, changedValue, _, _, out, matchErr := v.matchCompactSingleHole(
+			rank, shape, ordinal, candidate, canonical, patch.patchHeap, false,
 		)
-		if lastStatic < previousStatic ||
-			int(lastStatic) != len(candidate.template.static) ||
-			int(previousCanonical) > len(canonical.canonical) ||
-			!bytes.Equal(
-				candidate.template.static[previousStatic:lastStatic],
-				canonical.canonical[previousCanonical:],
-			) {
+		patch.patchHeap = out
+		if matchErr != nil {
+			return nil, false, matchErr
+		}
+		if status == singleHoleDeclined {
 			return nil, false, nil
 		}
-		if changedHole < 0 {
+		if status == singleHoleUnchanged {
 			continue
 		}
 		if shape < 0 || shape > int(^uint16(0)) ||

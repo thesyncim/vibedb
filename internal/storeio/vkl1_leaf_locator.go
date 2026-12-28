@@ -302,29 +302,20 @@ func compareFrontRestartKey(data []byte, block int, key []byte) (int, bool) {
 	return bytes.Compare(head, key), true
 }
 
-// vkl1LocateFrontBlock locates the lower-bound restart block using m when
-// active, verifying directly against the live leaf and galloping on any miss.
-// Returns (exactRow, true, true) on an exact restart-key match, (loBlock, false, true)
-// with the exact insertion block index in [0, numBlocks], or (0, false, false)
-// on malformed data.
-func vkl1LocateFrontBlock(data []byte, numBlocks int, key []byte, m *vkl1LeafModel) (int, bool, bool) {
-	val, ok := m.mapFrontKey(key)
-	if !ok {
-		return -1, false, false
-	}
-	pred := m.predict(val, numBlocks)
-	cmp, valid := compareFrontRestartKey(data, pred, key)
+func vkl1GallopLowerBound(numBlocks, pred int, cmpFn func(block int) (int, bool)) (int, bool, bool) {
+	cmp, valid := cmpFn(pred)
 	if !valid {
 		return 0, false, false
 	}
 	if cmp == 0 {
 		return pred * compactStreamRestart, true, true
 	}
+	var lo, hi int
 	if cmp < 0 {
 		if pred == numBlocks-1 {
 			return numBlocks, false, true
 		}
-		nextCmp, valid := compareFrontRestartKey(data, pred+1, key)
+		nextCmp, valid := cmpFn(pred + 1)
 		if !valid {
 			return 0, false, false
 		}
@@ -334,12 +325,11 @@ func vkl1LocateFrontBlock(data []byte, numBlocks int, key []byte, m *vkl1LeafMod
 		if nextCmp > 0 {
 			return pred + 1, false, true
 		}
-		// Exponential gallop forward from pred+2.
-		lo := pred + 2
+		lo = pred + 2
 		step := 2
-		hi := lo + step
+		hi = lo + step
 		for hi < numBlocks {
-			hc, valid := compareFrontRestartKey(data, hi, key)
+			hc, valid := cmpFn(hi)
 			if !valid {
 				return 0, false, false
 			}
@@ -353,66 +343,45 @@ func vkl1LocateFrontBlock(data []byte, numBlocks int, key []byte, m *vkl1LeafMod
 			step <<= 1
 			hi = lo + step
 		}
-		if hi > numBlocks {
-			hi = numBlocks
+		hi = min(hi, numBlocks)
+	} else {
+		if pred == 0 {
+			return 0, false, true
 		}
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			mc, valid := compareFrontRestartKey(data, mid, key)
-			if !valid {
-				return 0, false, false
-			}
-			if mc == 0 {
-				return mid * compactStreamRestart, true, true
-			}
-			if mc < 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		return lo, false, true
-	}
-	// cmp > 0: target lies strictly before pred.
-	if pred == 0 {
-		return 0, false, true
-	}
-	prevCmp, valid := compareFrontRestartKey(data, pred-1, key)
-	if !valid {
-		return 0, false, false
-	}
-	if prevCmp == 0 {
-		return (pred - 1) * compactStreamRestart, true, true
-	}
-	if prevCmp < 0 {
-		return pred, false, true
-	}
-	// Exponential gallop backward from pred-2.
-	hi := pred - 1
-	step := 2
-	lo := hi - step
-	for lo >= 0 {
-		lc, valid := compareFrontRestartKey(data, lo, key)
+		prevCmp, valid := cmpFn(pred - 1)
 		if !valid {
 			return 0, false, false
 		}
-		if lc == 0 {
-			return lo * compactStreamRestart, true, true
+		if prevCmp == 0 {
+			return (pred - 1) * compactStreamRestart, true, true
 		}
-		if lc < 0 {
-			lo++
-			break
+		if prevCmp < 0 {
+			return pred, false, true
 		}
-		hi = lo
-		step <<= 1
+		hi = pred - 1
+		step := 2
 		lo = hi - step
-	}
-	if lo < 0 {
-		lo = 0
+		for lo >= 0 {
+			lc, valid := cmpFn(lo)
+			if !valid {
+				return 0, false, false
+			}
+			if lc == 0 {
+				return lo * compactStreamRestart, true, true
+			}
+			if lc < 0 {
+				lo++
+				break
+			}
+			hi = lo
+			step <<= 1
+			lo = hi - step
+		}
+		lo = max(lo, 0)
 	}
 	for lo < hi {
 		mid := int(uint(lo+hi) >> 1)
-		mc, valid := compareFrontRestartKey(data, mid, key)
+		mc, valid := cmpFn(mid)
 		if !valid {
 			return 0, false, false
 		}
@@ -426,6 +395,18 @@ func vkl1LocateFrontBlock(data []byte, numBlocks int, key []byte, m *vkl1LeafMod
 		}
 	}
 	return lo, false, true
+}
+
+// vkl1LocateFrontBlock locates the lower-bound restart block using m when
+// active, verifying directly against the live leaf and galloping on any miss.
+func vkl1LocateFrontBlock(data []byte, numBlocks int, key []byte, m *vkl1LeafModel) (int, bool, bool) {
+	val, ok := m.mapFrontKey(key)
+	if !ok {
+		return -1, false, false
+	}
+	return vkl1GallopLowerBound(numBlocks, m.predict(val, numBlocks), func(block int) (int, bool) {
+		return compareFrontRestartKey(data, block, key)
+	})
 }
 
 // vkl1EncodeAlphabetKey maps a fixed-width symbol sequence into a strictly
@@ -559,115 +540,7 @@ func vkl1LocateAlphaBlock(
 	symMask, alphaLen uint64, useWord bool, targetWord, wordMask uint64, codes []byte,
 	targetVal uint64, m *vkl1LeafModel,
 ) (int, bool, bool) {
-	pred := m.predict(targetVal, numBlocks)
-	cmp, valid := vkl1CompareAlphaRestart(data, dataBits, rows, pred, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
-	if !valid {
-		return 0, false, false
-	}
-	if cmp == 0 {
-		return pred * compactStreamRestart, true, true
-	}
-	if cmp < 0 {
-		if pred == numBlocks-1 {
-			return numBlocks, false, true
-		}
-		nextCmp, valid := vkl1CompareAlphaRestart(data, dataBits, rows, pred+1, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
-		if !valid {
-			return 0, false, false
-		}
-		if nextCmp == 0 {
-			return (pred + 1) * compactStreamRestart, true, true
-		}
-		if nextCmp > 0 {
-			return pred + 1, false, true
-		}
-		lo := pred + 2
-		step := 2
-		hi := lo + step
-		for hi < numBlocks {
-			hc, valid := vkl1CompareAlphaRestart(data, dataBits, rows, hi, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
-			if !valid {
-				return 0, false, false
-			}
-			if hc == 0 {
-				return hi * compactStreamRestart, true, true
-			}
-			if hc > 0 {
-				break
-			}
-			lo = hi + 1
-			step <<= 1
-			hi = lo + step
-		}
-		if hi > numBlocks {
-			hi = numBlocks
-		}
-		for lo < hi {
-			mid := int(uint(lo+hi) >> 1)
-			mc, valid := vkl1CompareAlphaRestart(data, dataBits, rows, mid, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
-			if !valid {
-				return 0, false, false
-			}
-			if mc == 0 {
-				return mid * compactStreamRestart, true, true
-			}
-			if mc < 0 {
-				lo = mid + 1
-			} else {
-				hi = mid
-			}
-		}
-		return lo, false, true
-	}
-	if pred == 0 {
-		return 0, false, true
-	}
-	prevCmp, valid := vkl1CompareAlphaRestart(data, dataBits, rows, pred-1, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
-	if !valid {
-		return 0, false, false
-	}
-	if prevCmp == 0 {
-		return (pred - 1) * compactStreamRestart, true, true
-	}
-	if prevCmp < 0 {
-		return pred, false, true
-	}
-	hi := pred - 1
-	step := 2
-	lo := hi - step
-	for lo >= 0 {
-		lc, valid := vkl1CompareAlphaRestart(data, dataBits, rows, lo, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
-		if !valid {
-			return 0, false, false
-		}
-		if lc == 0 {
-			return lo * compactStreamRestart, true, true
-		}
-		if lc < 0 {
-			lo++
-			break
-		}
-		hi = lo
-		step <<= 1
-		lo = hi - step
-	}
-	if lo < 0 {
-		lo = 0
-	}
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		mc, valid := vkl1CompareAlphaRestart(data, dataBits, rows, mid, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
-		if !valid {
-			return 0, false, false
-		}
-		if mc == 0 {
-			return mid * compactStreamRestart, true, true
-		}
-		if mc < 0 {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	return lo, false, true
+	return vkl1GallopLowerBound(numBlocks, m.predict(targetVal, numBlocks), func(block int) (int, bool) {
+		return vkl1CompareAlphaRestart(data, dataBits, rows, block, targetLen, symWidth, symMask, alphaLen, useWord, targetWord, wordMask, codes)
+	})
 }

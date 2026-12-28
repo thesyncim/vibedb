@@ -6,15 +6,28 @@ import "simd/archsimd"
 
 // Direct NEON kernels over fixed 8,192-byte bitmap containers (512 × 16 B vectors,
 // zero bounds checks inside loops, zero stack spills, branchless inner loops).
-//
-// Overflow analysis:
-//   - Each byte's OnesCount() is in [0, 8].
-//   - Accumulating 16 vectors into a Uint8x16 lane yields at most 16*8 = 128 <= 255.
-//   - Widening into Uint16x8 and flushing at 4,096 B (max 32,768 bits <= 65,535)
-//     and 8,192 B guarantees zero overflow even on an all-ones 65,536-bit bitmap.
+
+type rpBinOp uint8
+
+const (
+	rpBinAnd rpBinOp = iota
+	rpBinOr
+	rpBinAndNot
+)
 
 func widenSumU8x16(acc archsimd.Uint16x8, x archsimd.Uint8x16) archsimd.Uint16x8 {
 	return acc.Add(x.ExtendLo8ToUint16()).Add(x.HiToLo().ExtendLo8ToUint16())
+}
+
+func rpApplyU8x16(a, b archsimd.Uint8x16, op rpBinOp) archsimd.Uint8x16 {
+	switch op {
+	case rpBinAnd:
+		return a.And(b)
+	case rpBinOr:
+		return a.Or(b)
+	default:
+		return a.AndNot(b)
+	}
 }
 
 func rpBitmapPopCount(b []byte) int {
@@ -70,7 +83,7 @@ func rpBitmapAndCount(a, b []byte) int {
 	return total
 }
 
-func rpBitmapAndInto(dst, a, b []byte) int {
+func rpBitmapBinOpInto(dst, a, b []byte, op rpBinOp) int {
 	dst = dst[:vrpBmpBytes]
 	a = a[:vrpBmpBytes]
 	b = b[:vrpBmpBytes]
@@ -86,10 +99,10 @@ func rpBitmapAndInto(dst, a, b []byte) int {
 			cb := (*[1024]byte)(hb[c*1024 : c*1024+1024])
 			var acc0, acc1, acc2, acc3 archsimd.Uint8x16
 			for i := 0; i < 1024; i += 64 {
-				r0 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i:])).And(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i:])))
-				r1 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+16:])).And(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+16:])))
-				r2 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+32:])).And(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+32:])))
-				r3 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+48:])).And(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+48:])))
+				r0 := rpApplyU8x16(archsimd.LoadUint8x16Array((*[16]uint8)(ca[i:])), archsimd.LoadUint8x16Array((*[16]uint8)(cb[i:])), op)
+				r1 := rpApplyU8x16(archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+16:])), archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+16:])), op)
+				r2 := rpApplyU8x16(archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+32:])), archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+32:])), op)
+				r3 := rpApplyU8x16(archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+48:])), archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+48:])), op)
 				r0.StoreArray((*[16]uint8)(cd[i:]))
 				r1.StoreArray((*[16]uint8)(cd[i+16:]))
 				r2.StoreArray((*[16]uint8)(cd[i+32:]))
@@ -109,83 +122,9 @@ func rpBitmapAndInto(dst, a, b []byte) int {
 	return total
 }
 
-func rpBitmapOrInto(dst, a, b []byte) int {
-	dst = dst[:vrpBmpBytes]
-	a = a[:vrpBmpBytes]
-	b = b[:vrpBmpBytes]
-	total := 0
-	for half := range 2 {
-		hd := (*[4096]byte)(dst[half*4096 : half*4096+4096])
-		ha := (*[4096]byte)(a[half*4096 : half*4096+4096])
-		hb := (*[4096]byte)(b[half*4096 : half*4096+4096])
-		var wsum archsimd.Uint16x8
-		for c := range 4 {
-			cd := (*[1024]byte)(hd[c*1024 : c*1024+1024])
-			ca := (*[1024]byte)(ha[c*1024 : c*1024+1024])
-			cb := (*[1024]byte)(hb[c*1024 : c*1024+1024])
-			var acc0, acc1, acc2, acc3 archsimd.Uint8x16
-			for i := 0; i < 1024; i += 64 {
-				r0 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i:])).Or(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i:])))
-				r1 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+16:])).Or(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+16:])))
-				r2 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+32:])).Or(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+32:])))
-				r3 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+48:])).Or(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+48:])))
-				r0.StoreArray((*[16]uint8)(cd[i:]))
-				r1.StoreArray((*[16]uint8)(cd[i+16:]))
-				r2.StoreArray((*[16]uint8)(cd[i+32:]))
-				r3.StoreArray((*[16]uint8)(cd[i+48:]))
-				acc0 = acc0.Add(r0.OnesCount())
-				acc1 = acc1.Add(r1.OnesCount())
-				acc2 = acc2.Add(r2.OnesCount())
-				acc3 = acc3.Add(r3.OnesCount())
-			}
-			wsum = widenSumU8x16(wsum, acc0)
-			wsum = widenSumU8x16(wsum, acc1)
-			wsum = widenSumU8x16(wsum, acc2)
-			wsum = widenSumU8x16(wsum, acc3)
-		}
-		total += int(wsum.ReduceSum())
-	}
-	return total
-}
-
-func rpBitmapAndNotInto(dst, a, b []byte) int {
-	dst = dst[:vrpBmpBytes]
-	a = a[:vrpBmpBytes]
-	b = b[:vrpBmpBytes]
-	total := 0
-	for half := range 2 {
-		hd := (*[4096]byte)(dst[half*4096 : half*4096+4096])
-		ha := (*[4096]byte)(a[half*4096 : half*4096+4096])
-		hb := (*[4096]byte)(b[half*4096 : half*4096+4096])
-		var wsum archsimd.Uint16x8
-		for c := range 4 {
-			cd := (*[1024]byte)(hd[c*1024 : c*1024+1024])
-			ca := (*[1024]byte)(ha[c*1024 : c*1024+1024])
-			cb := (*[1024]byte)(hb[c*1024 : c*1024+1024])
-			var acc0, acc1, acc2, acc3 archsimd.Uint8x16
-			for i := 0; i < 1024; i += 64 {
-				r0 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i:])).AndNot(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i:])))
-				r1 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+16:])).AndNot(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+16:])))
-				r2 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+32:])).AndNot(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+32:])))
-				r3 := archsimd.LoadUint8x16Array((*[16]uint8)(ca[i+48:])).AndNot(archsimd.LoadUint8x16Array((*[16]uint8)(cb[i+48:])))
-				r0.StoreArray((*[16]uint8)(cd[i:]))
-				r1.StoreArray((*[16]uint8)(cd[i+16:]))
-				r2.StoreArray((*[16]uint8)(cd[i+32:]))
-				r3.StoreArray((*[16]uint8)(cd[i+48:]))
-				acc0 = acc0.Add(r0.OnesCount())
-				acc1 = acc1.Add(r1.OnesCount())
-				acc2 = acc2.Add(r2.OnesCount())
-				acc3 = acc3.Add(r3.OnesCount())
-			}
-			wsum = widenSumU8x16(wsum, acc0)
-			wsum = widenSumU8x16(wsum, acc1)
-			wsum = widenSumU8x16(wsum, acc2)
-			wsum = widenSumU8x16(wsum, acc3)
-		}
-		total += int(wsum.ReduceSum())
-	}
-	return total
-}
+func rpBitmapAndInto(dst, a, b []byte) int    { return rpBitmapBinOpInto(dst, a, b, rpBinAnd) }
+func rpBitmapOrInto(dst, a, b []byte) int     { return rpBitmapBinOpInto(dst, a, b, rpBinOr) }
+func rpBitmapAndNotInto(dst, a, b []byte) int { return rpBitmapBinOpInto(dst, a, b, rpBinAndNot) }
 
 // rpBitmapAndAndNotInto computes dstAnd = a & b and dstAndNot = a &^ b along
 // with both exact popcounts in a single pass over a and b.
