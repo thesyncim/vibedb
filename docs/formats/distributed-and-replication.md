@@ -5,7 +5,7 @@
 This chapter specifies the live binary encodings that carry columnar batches,
 replicated state-machine commands, distributed transaction control records,
 row-lock RPCs, Raft consensus messages, and snapshot/split artifact streams
-between VibeDB nodes at revision `8536349d4`.
+between VibeDB nodes at revision `fbc9715d1`.
 
 **All formats are unstable development formats.** Decoders fail closed on wrong
 magic bytes, unsupported version bytes, nonzero reserved fields, truncated
@@ -36,7 +36,7 @@ Storage Leaf (VCS1 / VCSB)
    +--> XCB2 (shuffle mailbox block) ---------> exchange.Mailbox --> reducer
    |        (wraps CSB2 + side bitmaps + optional LZ4)
    |
-   +--> VZT1 (pushdown tunnel: SelMask/DBL1/BWV1) --> gateway agg / exchange
+   +--> VZT1 (pushdown tunnel: SelMask/DBLM1/BWV1) --> gateway agg / exchange
    |
    +--> UCT1 (MDL-racing CTR1 / XCR1 / Raw) --> colwire adapter / snapshot chunk
    |
@@ -276,9 +276,9 @@ Implemented in
 
 Pushdown sub-sections inside `metaLen` (ordered by flag bit):
 1. `VZT1FlagHasSelMask`: `ceil(rowCount/8)` LSB-first bytes (high bits `0`).
-2. `VZT1FlagHasBloom`: 12-byte sub-header with 4-byte magic `"DBL1"`
-   (`0x44 0x42 0x4c 0x31`), `kHashes(u8)`, `reserved(u8=0)`, `blockCount(u16)`,
-   `bloomLen(u32)` followed by `bloomLen` bytes.
+2. `VZT1FlagHasBloom`: one complete `DBLM1` frame (24-byte header, Castagnoli
+   CRC32C, and optional 32-byte blocks), validated in place via
+   `distBloomFrame`. The legacy 4-byte `DBL1` sub-header is retired.
 3. `VZT1FlagHasBWV1`: `bwv1Len(u32)` followed by `bwv1Len` bytes validated via
    `storeio.OpenBWV1View`.
 
@@ -290,10 +290,10 @@ Column flags: `0x01` `VZT1ColFlagHasNullMask`, `0x02` `VZT1ColFlagEmpty`,
 `0x04` `VZT1ColFlagAllNull`. A 4-byte trailing `frameCRC` covers
 `[0, 32 + metaLen + payloadLen)`.
 
-**`DBLM1` standalone predicate-transfer Bloom filter (24-byte header, max `1 MiB` payload):**
+**`DBLM1` unified predicate-transfer Bloom filter (24-byte header, max `1 MiB` payload):**
 
-Distinct from the 4-byte embedded `"DBL1"` sub-header inside `VZT1`, standalone
-semi-join predicate transfers use the 5-byte magic `"DBLM1"`
+Both standalone semi-join predicate transfers and `VZT1FlagHasBloom` pushdown
+headers inside `VZT1` share the single 5-byte magic `"DBLM1"`
 (`0x44 0x42 0x4c 0x4d 0x31`):
 
 | Offset | Bytes | Type | Field / constraint |
@@ -445,19 +445,26 @@ same tag: bits `63..56` = `0x56` (`'V'`), bit `48` = prefix+numeric suffix key
 mode (`padWidth` in bits `7..0`), bit `40` = transposed flat JSON value mode
 (`<= 64` fields), and reserved mask `0x00fe_feff_ffff_ff00` must be `0`.
 
-### `JID1`, `JID2`, and `JCP1`: apply-time JSON patch descriptors
+### `JID1` and `JCP1`: apply-time JSON patch descriptors
 
 Implemented in
-[`internal/replication/json_delta.go`](../../internal/replication/json_delta.go).
-All three evaluate at Raft apply time against the live row so retries and
-failover replay the logical operation rather than a gateway preimage:
+[`internal/replication/json_delta.go`](../../internal/replication/json_delta.go)
+and materialized at apply time in
+[`internal/replicatedstate/json_delta.go`](../../internal/replicatedstate/json_delta.go)
+(bounded `memlife.BytePool` scratch `jsonDeltaRowsPool`). Both evaluate at
+Raft apply time against the live row so retries and failover replay the
+logical operation rather than a gateway preimage:
 
-- **`JID1` (`0x4a 0x49 0x44 0x31`):** 16-byte header
-  (`magic(4) | colLen(u16) | reserved(u16=0) | delta(i64)`) + UTF-8 column name.
-- **`JID2` (`0x4a 0x49 0x44 0x32`):** 8-byte header
-  (`magic(4) | count(u16, 2..1024) | reserved(u16=0)`) + `count` records of
-  `(colLen u16, delta i64, UTF-8 colName)`. Duplicate columns are rejected.
-- **`JCP1` (`0x4a 0x43 0x50 0x31`):** 8-byte header
+- **`JID1` (`0x4a 0x49 0x44 0x31`, LE u32 `0x3144494a`):** unified
+  `1..1024`-field integer-delta descriptor (`JID2` is retired). 6-byte header
+  (`magic(4) | fieldCount(u16, 1..1024)`) + `fieldCount` records of
+  `(colLen u16, delta i64, UTF-8 colName)`. One increment costs `16 + len(col)`
+  bytes; a two-field descriptor with two 5-byte column names (such as `count`
+  and `total`) is `36` bytes (`6 + 15 + 15`). `OpenJSONInt64Delta` requires
+  `fieldCount == 1`, while `OpenJSONInt64Deltas` iterates `1..1024` fields.
+  Duplicate columns, invalid UTF-8, empty/oversized names, and trailing bytes
+  are rejected.
+- **`JCP1` (`0x4a 0x43 0x50 0x31`, LE u32 `0x3150434a`):** 8-byte header
   (`magic(4) | count(u16, 1..1024) | reserved(u16=0)`) + `count` records of
   `(colLen u16, valLen u32, UTF-8 colName, rawJSON)`. Duplicate columns are
   rejected.
@@ -529,7 +536,7 @@ RPC framing).
 | --- | --- | ---: | --- |
 | `VTC1` | `0x31435456` | `48 B` (+ `76 B`/target) | Inline coordinator record (`<= 64` targets, `<= 32 KiB`); [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go) |
 | `VTP1` | `0x31505456` | `120 B` | Target staging record (`<= 256` intent scopes, `<= 16 MiB` mutation); [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go) |
-| `VTD1` | `0x31445456` | `32 B` | Interactive MVCC decision record (`ver=1` or `2`; **collides with `storeio` `VTD1` `TableDict`**); [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go) |
+| `VTX1` | `0x31585456` | `32 B` | Interactive MVCC decision record (`ver=1` or `2`; distinct from `storeio` `VTD1` `TableDict`); [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go) |
 | `VTI1` | `0x31495456` | `44 B` | Interactive MVCC write-intent record; [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go) |
 | `VTCI` | `0x49435456` | `44 B` (+ `8 B`/participant) | Interactive transaction coordinator lease record; [`internal/distributedtxn/interactive_record.go`](../../internal/distributedtxn/interactive_record.go) |
 | `VTJ1` | `0x314a5456` | `40 B` | Local transaction journal entry; [`internal/distributedtxn/journal.go`](../../internal/distributedtxn/journal.go) |
@@ -779,15 +786,15 @@ validated against `replicatedFrameByteBudget` before allocation;
 | `CSBA` adaptive sparse-filter envelope | [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go) (`tryAppendCSBA`), [`shardservice/result_rows.go`](../../shardservice/result_rows.go) (`parseCSBAFrame`), [`pgwire/csba.go`](../../pgwire/csba.go) |
 | `XCB2` exchange block & mailbox | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go), [`internal/exchange/block.go`](../../internal/exchange/block.go), [`internal/exchange/mailbox.go`](../../internal/exchange/mailbox.go) |
 | `VZT1` zero-transcode tunnel | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go), [`gateway/exchange_grouped.go`](../../gateway/exchange_grouped.go), [`gateway/distributed_agg_vzt1.go`](../../gateway/distributed_agg_vzt1.go) |
-| `DBLM1` predicate-transfer Bloom filter | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) (`DistBloomFilter`, `DecodeDistBloomInto`) |
+| `DBLM1` predicate-transfer Bloom filter | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) (`DistBloomFilter`, `DecodeDistBloomInto`, `distBloomFrame`) |
 | `EJI1` IR & `PJA1` partial agg pushdown | [`internal/exprjit/ir_wire.go`](../../internal/exprjit/ir_wire.go) (`IRWireMagic`), [`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go) (`ShardExprJITExecutor`) |
 | `VDBCMD` & `VDBCMP` envelopes | [`internal/replication/command.go`](../../internal/replication/command.go), [`command_encode.go`](../../internal/replication/command_encode.go), [`completion.go`](../../internal/replication/completion.go), [`types.go`](../../internal/replication/types.go) |
 | `RMB1` & `VCR1` mutation batch codecs | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go), [`vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
-| `JID1` / `JID2` / `JCP1` JSON patch descriptors | [`internal/replication/json_delta.go`](../../internal/replication/json_delta.go) |
+| `JID1` / `JCP1` JSON patch descriptors | [`internal/replication/json_delta.go`](../../internal/replication/json_delta.go), [`internal/replicatedstate/json_delta.go`](../../internal/replicatedstate/json_delta.go) |
 | `VRL1` delta log codec | [`internal/replicatedstate/delta_log_codec.go`](../../internal/replicatedstate/delta_log_codec.go) (`VRL1Encoder`) |
 | `VDBRSM` & transaction state codecs | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go), [`transaction_codec.go`](../../internal/replicatedstate/transaction_codec.go) |
 | `VDBSNAP` artifacts & `UCT1` chunks | [`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) |
-| `VTC1`, `VTP1`, `VTD1`, `VTI1`, `VTCI`, `VTJ1`, `VTM1`, `VTCM`, `VTRC` | [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go), [`interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go), [`interactive_record.go`](../../internal/distributedtxn/interactive_record.go), [`journal.go`](../../internal/distributedtxn/journal.go), [`manifest.go`](../../internal/distributedtxn/manifest.go), [`replicated_codec.go`](../../internal/distributedtxn/replicated_codec.go) |
+| `VTC1`, `VTP1`, `VTX1`, `VTI1`, `VTCI`, `VTJ1`, `VTM1`, `VTCM`, `VTRC` | [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go), [`interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go), [`interactive_record.go`](../../internal/distributedtxn/interactive_record.go), [`journal.go`](../../internal/distributedtxn/journal.go), [`manifest.go`](../../internal/distributedtxn/manifest.go), [`replicated_codec.go`](../../internal/distributedtxn/replicated_codec.go) |
 | Row-lock wire (`Op-18` / `Kind-19`) | [`shardservice/row_lock_wire.go`](../../shardservice/row_lock_wire.go) (`AppendReplicatedRowLockRequest`, `OpenReplicatedRowLockResultValue`) |
 | `VDRF` Raft transport, TLS & enrollment | [`internal/rafttransport/frame.go`](../../internal/rafttransport/frame.go), [`stream.go`](../../internal/rafttransport/stream.go), [`identity.go`](../../internal/rafttransport/identity.go), [`enrollment_control.go`](../../internal/rafttransport/enrollment_control.go) |
 | `VDBGATE` internal build preface | [`internal/buildgate/preface.go`](../../internal/buildgate/preface.go) (`AppendPreface`, `OpenPreface`) |

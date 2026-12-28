@@ -53,7 +53,7 @@ standalone packages.
 +-------------------------------+  +------------------------------------------+
 | SJPAGE00 Envelope (64B + 8B)  |  | Optional VSB1 v2 Snapshot Sidecar Bundle |
 | PageCache (off-heap / S3-FIFO)|  | VZM1 | TBI1/BSI1 | TDI1/VBD1 | TVC1/VCD1 |
-| Direct I/O on Linux (O_DIRECT)|  |      |           |           | VCS1 stats|
+| Direct I/O on Linux (O_DIRECT)|  |      |           |           | VST1 stats|
 +-------------------------------+  +------------------------------------------+
 ```
 
@@ -82,8 +82,8 @@ standalone packages.
 | `VZM1` | `0x314d5a56` | Extent zonemaps | **Live** — `VSB1` section 0 |
 | `TBI1` / `BSI1` | `0x31494254` / `0x31495342` | Table numeric bit-sliced index | **Live** — `VSB1` section 1 |
 | `TDI1` / `VBD1` | `0x31494454` / `0x31444256` | Table string dictionary BSI | **Live** — `VSB1` section 2 |
-| `TVC1` / `VCD1` / `VFD1` | `0x31435654` / `0x31444356` / `0x31444656` | Cross-column delta / FD fold | **Live** — `VSB1` section 3 |
-| `VCS1` (stats) | `0x31534356` | Table/column stats block | **Live** — `VSB1` section 4 |
+| `TVC1` / `VCD1` / `VDF1` | `0x31435654` / `0x31444356` / `0x31464456` | Cross-column delta / FD fold | **Live** — `VSB1` section 3 |
+| `VST1` (stats) | `0x31545356` | Table/column stats block | **Live** — `VSB1` section 4 |
 | `VRP1` / `VBM1` | `0x31505256` / `0x314d4256` | Hybrid postings / canonical 64K bitmap | **Live** — `BSI1`, bitmap codecs |
 | `VSK1` | `0x314b5356` | Smart skip index (Fuse/Token/Trigram) | **Live** — `internal/storeio` |
 
@@ -95,15 +95,14 @@ standalone packages.
 > separate 24-byte-header BitWeaving/V vertical layout that previously shared
 > the `BWV1` tag. Only the 32-byte-header `BWV1` ByteSlice layout remains.
 
-Three ASCII tags are intentionally reused across distinct container contexts;
-readers always dispatch from the enclosing file, page kind, or decoder API
-rather than probing magic bytes:
+All historical 4-byte ASCII magic collisions in this layer have been resolved:
 
-| Tag | Context A | Context B |
+| Former tag | Retained format | Renamed format (hex) |
 | --- | --- | --- |
-| `VCS1` | Compact primary document leaf inside `PagePrimaryLeaf` (`compact_primary_stripe.go`) | Column statistics block inside `VSB1` section 4 (`vcs1_stats.go`) |
-| `VFD1` | Shared-`TableDict` FSST string column inside a `VCS1` leaf (`table_dict.go`) | Functional-dependency dictionary fold inside `TVC1` (`vcc1_correlation.go`) |
-| `VSP1` | Split image archive (`image_archive.go`) | Out-of-core query spill block (`query/out_of_core_exec.go`) |
+| `VCS1` | Compact primary document leaf inside `PagePrimaryLeaf` (`compact_primary_stripe.go`) | **`VST1`** (`0x31545356`) — column statistics block inside `VSB1` section 4 (`vcs1_stats.go`, `vcs1_stats_builder.go`; Go symbols retain `VCS1*`) |
+| `VFD1` | Shared-`TableDict` FSST string column inside a `VCS1` leaf (`table_dict.go`) | **`VDF1`** (`0x31464456`) — FD dictionary fold inside `TVC1` (`vcc1_correlation.go`, `vcc1_funcdep.go`; Go symbols retain `VFD1*`) |
+| `VTD1` | Shared immutable `TableDict` (`table_dict.go`) | **`VTX1`** (`0x31585456`) — interactive MVCC decision record (`internal/distributedtxn/interactive_mvcc.go`) |
+| `VSP1` | Format 0 split image archive (`image_archive.go`) | **`VQS1`** (`0x31535156`) — out-of-core query spill block (`query/out_of_core_exec.go`) |
 
 ---
 
@@ -618,7 +617,7 @@ atomic, mmap-loadable file bounded by `vsbMaxFileBytes = (1<<31) - 1`.
 | 64 | 8 | `u64` | `FileEnd` |
 | 72 | 8 | `u64` | `RowCount` |
 | 80 | 8 | `u64` | Reserved (must be `0`) |
-| 88 | 40 | `5 * {u32, u32}` | Section table: `[0] VZM1`, `[1] TBI1`, `[2] TDI1`, `[3] TVC1`, `[4] VCS1` |
+| 88 | 40 | `5 * {u32, u32}` | Section table: `[0] VZM1`, `[1] TBI1`, `[2] TDI1`, `[3] TVC1`, `[4] VST1` |
 
 Sections must be strictly contiguous starting at byte `128` with zero gaps and
 zero trailing bytes before the 4-byte LE Castagnoli CRC32C over `[0, len-4)`.
@@ -626,7 +625,7 @@ zero trailing bytes before the 4-byte LE Castagnoli CRC32C over `[0, len-4)`.
 Durable section wrappers in `store/durable/`:
 - `TBI1` (`80` B header + CRC32C, `store_file_bsi.go`): wraps `BSI1` columns.
 - `TDI1` (`80` B header + CRC32C, `store_file_bsi_dict.go`): wraps `VBD1` columns.
-- `TVC1` (`84` B header + CRC32C, `store_file_vcc1.go`): wraps `VCD1`/`VFD1` entries.
+- `TVC1` (`84` B header + CRC32C, `store_file_vcc1.go`): wraps `VCD1`/`VDF1` entries.
 
 ### Embedded sidecar payloads
 
@@ -637,10 +636,12 @@ Durable section wrappers in `store/durable/`:
   `bitWidth`, `flags` bit0=`HasNullB`, `0`, `rows`, `minDelta: i64`,
   `excCount`, `nullVRPLen`, `packedLen`) + packed deltas + exceptions + optional
   `VRP1` + `4` B CRC32C.
-- **`VFD1` (correlation)** (`vcc1_correlation.go`): `28` B header (`"VFD1"`,
-  `ver=1`, `0[3]`, `rows`, `cardA`, `cardB`, `excCount`, `dataBLen`) +
-  `fdMap[cardA]` (`VFDNullCode = 0xFFFFFFFF`) + `offsetsB[cardB+1]` + `dataB` +
-  exceptions + `4` B CRC32C. Default exception cap: `DefaultVFDMaxExcPct = 5`.
+- **`VDF1` (correlation)** (`vcc1_correlation.go`, `vcc1_funcdep.go`): `28` B
+  header (`"VDF1"`, `0x31464456` LE, `ver=1`, `0[3]`, `rows`, `cardA`, `cardB`,
+  `excCount`, `dataBLen`) + `fdMap[cardA]` (`VFDNullCode = 0xFFFFFFFF`) +
+  `offsetsB[cardB+1]` + `dataB` + exceptions + `4` B CRC32C. Default exception
+  cap: `DefaultVFDMaxExcPct = 5`. Go symbol names retain `VFD1*` identifiers
+  (`OpenVFD1Into`, `VFDNullCode`, `DefaultVFDMaxExcPct`, `VCS1CorrFlagVFD1`).
 - **`VRP1`** (`roaring_postings.go`): `20` B header (`"VRP1"`, `ver=1`,
   `flags=0`, `rsv=0`, `chunkCount`, `totalCard: u64`) + `12` B directory entries
   (`0=Array`, `1=Bitmap`, `2=Run`, `3=EliasFano`) + payloads + `4` B CRC32C.
@@ -650,11 +651,14 @@ Durable section wrappers in `store/durable/`:
 - **`VBD1`** (`vrp1_bsi_dict.go`): `24` B header (`"VBD1"`, `ver=1`, `0`, `0`,
   `rows`, `card`, `dataLen`, `bsiLen`) + `offsets` + ascending strings + `BSI1`
   + `4` B CRC32C.
-- **`VCS1` (stats)** (`vcs1_stats.go`): `32` B header (`"VCS1"`, `ver=1`,
-  `flags=0`, `colCount <= 1024`, `rowCount: u64`, `corrCount <= 4096`, `rsv=0`,
-  `payloadLen`, `generation: u64`) + `16` B col directory + `48` B col headers
-  (optional 1024 B HLL `p=10`, `<= 64` histogram buckets, `<= 8` MCVs) + `24` B
-  correlation table + `4` B CRC32C.
+- **`VST1` (stats)** (`vcs1_stats.go`, `vcs1_stats_builder.go`): `32` B header
+  (`"VST1"`, `0x31545356` LE, `ver=1`, `flags=0`, `colCount <= 1024`,
+  `rowCount: u64`, `corrCount <= 4096`, `rsv=0`, `payloadLen`,
+  `generation: u64`) + `16` B col directory + `48` B col headers (optional
+  1024 B HLL `p=10`, `<= 64` histogram buckets, `<= 8` MCVs) + `24` B
+  correlation table + `4` B CRC32C. Go exported symbols retain `VCS1*` names
+  (`VCS1StatsView`, `VCS1Builder`, `OpenVCS1Into`, `OpenVCS1Stats`,
+  `VSB1.VCS1`).
 - **`VBM1`** (`internal/bitmap/codec.go`): `28` B header (`"VBM1"`, `ver=1`,
   `0[3]`, `card`, `chunkCount`, `arrLen`, `bmpLen`, `runLen`) + `16` B chunk
   entries (`0=Array`, `1=Bitmap`, `2=Run`) + slabs + `4` B CRC32C.
@@ -746,7 +750,7 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 | `MaxWideStripeRows` | `65536` | `internal/columnbatch` |
 | `MaxBatchCols` | `4096` | `internal/columnbatch` |
 | `MaxVRT1StripeColumns` / `MaxTypedTupleColumns` | `1024` | `internal/storeio`, `store/durable` |
-| `MaxVRT1StripeRows` / `vpk1MaxRows` / `vpc2MaxRows` | `1 << 20` | `internal/storeio` |
+| `MaxVRT1StripeRows` | `1 << 20` | `internal/storeio` |
 | `alpMaxRows` / `structuralMaxRows` | `1 << 24` | `internal/storeio` |
 | `vpc2MaxFrameLen` / `vpc2MaxRawBody` / `stripeMaxArenaSize` | `64 MiB` | `internal/storeio`, `internal/columnbatch` |
 | `vsbMaxFileBytes` | `(1 << 31) - 1` | `internal/storeio` |
@@ -814,10 +818,12 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
   [`vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) (`VSB1View`),
   [`zonemap_table.go`](../../internal/storeio/zonemap_table.go),
   [`vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go),
+  [`vcc1_funcdep.go`](../../internal/storeio/vcc1_funcdep.go),
   [`roaring_postings.go`](../../internal/storeio/roaring_postings.go),
   [`vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go),
   [`vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go),
   [`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go),
+  [`vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go),
   [`vsk1_smart_skip_index.go`](../../internal/storeio/vsk1_smart_skip_index.go),
   [`store_file_bsi.go`](../../store/durable/store_file_bsi.go),
   [`store_file_bsi_dict.go`](../../store/durable/store_file_bsi_dict.go),

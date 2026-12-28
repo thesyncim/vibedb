@@ -5,7 +5,7 @@
 This manual specifies the byte-level layouts of VibeDB's live storage leaves,
 columnar codecs, sidecar bundles, WAL framing, secondary indexes, wire
 protocols, distributed exchange tunnels, replicated state records, and Raft
-transport frames at repository revision `8536349d4`. Format 0 page envelopes,
+transport frames at repository revision `fbc9715d1`. Format 0 page envelopes,
 root slots, redo journals, transaction markers, and catalog roots remain in
 [Format 0 on disk](../format.md).
 
@@ -19,12 +19,12 @@ checksums.
 
 | Chapter | Specification | Scope |
 | --- | --- | --- |
-| Overview | [Format and protocol architecture](ARCHITECTURE.md) | Live layering at `8536349d4`, real magic overlaps/collisions, invariants, and realistic consolidation plan |
-| Chapter 1 | [Storage leaves and sidecar bundle](storage-leaves.md) | `ALP1`, `BWV1`, `VS`, `VTD1`/`VFC1`, `VCD1`/`VFD1`, `VRS1`/`VRT1`/`TVR1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VCS1`), `VSK1`/`VTT1`/`WSK1`, `VRA1`, `PAX1`, and `internal/codec` |
-| Chapter 2 | [WAL and durability](wal-and-durability.md) | `VJOURNAL`, `VRED`, `VJW1` front-coded LZ4 journal batches, `MVB1`, and crash/torn-tail recovery framing |
+| Overview | [Format and protocol architecture](ARCHITECTURE.md) | Live layering at `fbc9715d1`, resolved magic collisions, invariants, and consolidation plan |
+| Chapter 1 | [Storage leaves and sidecar bundle](storage-leaves.md) | `ALP1`, `BWV1`, `VS`, `VTD1`/`VFD1`/`VFC1`, `VCD1`/`VDF1`, `VRS1`/`VRT1`/`TVR1`, `VSB1` (`VZM1`, `TBI1`/`BSI1`, `TDI1`/`VBD1`, `TVC1`, `VST1`), `VSK1`/`VTT1`/`WSK1`, `VRA1`, `PAX1`, and `internal/codec` |
+| Chapter 2 | [WAL and durability](wal-and-durability.md) | `VJOURNAL`, `VRED`, `VJW1` front-coded LZ4 journal batches, and crash/torn-tail recovery framing |
 | Chapter 3 | [Indexes](indexes.md) | `VLI2`, `LCI1`, `EF01`, `BFF1`, `TRG1`, `VVR1`, `IVR1`/`IRX1`/`RBTQ`/`RBQX`, `PGB1`/`BP1S`, `HLL1`/`DDS1`, `VGRAPH01`, `BFS1`, `VRNG0001`, `VTRGM001`, `VSPV0001`/`VSPV002`, `VCOLB001`/`VCOLB002`, `VHNSW001`/`VHNSW002`, and in-memory `VART` |
 | Chapter 4 | [Wire protocols](wire-protocols.md) | PostgreSQL v3 framing, `VDB1` binary wire, `CWPT`, `CSBA`, `CSB2`, and `CSW1` |
-| Chapter 5 | [Distributed exchange, replicated state, and Raft transport](distributed-and-replication.md) | `CSB2`/`CSD1`/`CSW1`/`CWPT`/`CSBA`/`UCT1`/`XCB2`/`VZT1`/`DBLM1`/`EJI1`/`PJA1`, `VDBCMD`/`VDBCMP`/`RMB1`/`VCR1`/`JID1`/`JID2`/`JCP1`/`VRL1`/`VDBRSM`/`VDBSNAP`, `VTC1`..`VTRC`, row-lock wire, `VDRF`, peer TLS, `VDBGATE`, `VBENROL`, `VBSNAP`/`BKI1`, `VBSPREQ` |
+| Chapter 5 | [Distributed exchange, replicated state, and Raft transport](distributed-and-replication.md) | `CSB2`/`CSD1`/`CSW1`/`CWPT`/`CSBA`/`UCT1`/`XCB2`/`VZT1`/`DBLM1`/`EJI1`/`PJA1`, `VDBCMD`/`VDBCMP`/`RMB1`/`VCR1`/`JID1`/`JCP1`/`VRL1`/`VDBRSM`/`VDBSNAP`, `VTC1`..`VTRC`, row-lock wire, `VDRF`, peer TLS, `VDBGATE`, `VBENROL`, `VBSNAP`/`BKI1`, `VBSPREQ` |
 
 ## Conventions
 
@@ -50,7 +50,7 @@ checksums.
 ## Master magic registry
 
 Every tag below is verified directly against live non-test `.go` source files
-at revision `8536349d4`. Wiring status reflects actual cross-file references:
+at revision `fbc9715d1`. Wiring status reflects actual cross-file references:
 
 - **Live (multi-file)**: referenced across multiple non-test `.go` files on a
   serving, storage, or replication path.
@@ -65,14 +65,16 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `ALP1` | `0x31504c41` | Adaptive lossless float64 / decimal block | LE; optional trailing 4 B CRC32C | Live | [`internal/storeio/alp_codec.go`](../../internal/storeio/alp_codec.go) |
 | `BWV1` | `0x31565742` | MSB-first ByteSlice bank column (32 B hdr) | LE; trailing 4 B CRC32C | Live | [`internal/storeio/bwv1_byteslice.go`](../../internal/storeio/bwv1_byteslice.go) |
 | `VS` | `0x5356` (2 B) | Structural string / FSST / timestamp / ALP column header | LE; enclosing container | Live | [`internal/storeio/structural_column.go`](../../internal/storeio/structural_column.go) |
-| `VTD1` | `0x31445456` | Shared immutable `TableDict` template + FSST dict (see [disambiguation](#context-disambiguation)) | LE; trailing 4 B CRC32C | Live | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) |
-| `VFC1` | `0x31434656` | Canonical shared-`TableDict` FSST column | LE; enclosing leaf | Live | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) |
+| `VTD1` | `0x31445456` | Shared immutable `TableDict` template + FSST dict | LE; trailing 4 B CRC32C | Live | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go) |
+| `VFC1` | `0x31434656` | Canonical shared-`TableDict` FSST column | LE; enclosing leaf | Live | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go), [`table_dict_filter.go`](../../internal/storeio/table_dict_filter.go) |
 | `VCD1` | `0x31444356` | Cross-column integer/timestamp delta block | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go) |
-| `VFD1` | `0x31444656` | FD dictionary fold or shared-`TableDict` FSST col (see [disambiguation](#context-disambiguation)) | LE; correlation has trailing 4 B CRC32C | Live | [`internal/storeio/vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go), [`table_dict.go`](../../internal/storeio/table_dict.go) |
+| `VFD1` | `0x31444656` | Shared-`TableDict` FSST string column inside compact leaf | LE; enclosing leaf | Live | [`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go), [`table_dict_filter.go`](../../internal/storeio/table_dict_filter.go) |
+| `VDF1` | `0x31464456` | FD dictionary fold inside `TVC1` (Go symbols retain `VFD1*` names) | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go), [`vcc1_funcdep.go`](../../internal/storeio/vcc1_funcdep.go) |
 | `VRS1` | `0x31535256` | Fixed-schema compact typed columnar stripe | LE; trailing 4 B CRC32C | Live | [`internal/storeio/compact_primary_vrt1.go`](../../internal/storeio/compact_primary_vrt1.go) |
 | `VRT1` | `0x31545256` | Fixed-schema single-row typed tuple | LE; enclosing page | Live | [`store/durable/store_file_typed_tuple.go`](../../store/durable/store_file_typed_tuple.go) |
 | `TVR1` | `0x31525654` | Snapshot-pinned durable `VRS1` table envelope | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_vrs1_table.go`](../../store/durable/store_file_vrs1_table.go) |
-| `VCS1` | `0x31534356` | Compact primary leaf stripe OR optimizer stats block (see [disambiguation](#context-disambiguation)) | LE; stats has trailing 4 B CRC32C | Live | [`internal/storeio/compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go), [`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go) |
+| `VCS1` | `0x31534356` | Compact primary leaf stripe | LE; enclosing page | Live | [`internal/storeio/compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go) |
+| `VST1` | `0x31545356` | Table/column optimizer stats block inside `VSB1` (Go symbols retain `VCS1*` names) | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go), [`vcs1_stats_builder.go`](../../internal/storeio/vcs1_stats_builder.go) |
 | `VCSB` | `0x42534356` | Columnar primary leaf / stripe codec | LE; enclosing page / stripe | Live | [`internal/storeio/columnar_primary_leaf.go`](../../internal/storeio/columnar_primary_leaf.go), [`internal/columnbatch/stripe_codec.go`](../../internal/columnbatch/stripe_codec.go) |
 | `VXP1` | `0x31505856` | Primary exact leaf pack | LE; CRC32C validated | Live | [`internal/storeio/primary_exact_pack.go`](../../internal/storeio/primary_exact_pack.go) |
 | `VJTL` | `0x4c544a56` | Exact-term index leaf | LE; enclosing `SJPAGE00` | Live | [`internal/storeio/index_term_leaf.go`](../../internal/storeio/index_term_leaf.go) |
@@ -80,14 +82,14 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `VSB1` | `0x31425356` | Snapshot-pinned sidecar bundle | LE; trailing 4 B CRC32C | Live | [`internal/storeio/vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) |
 | `TBI1` | `0x31494254` | Snapshot-pinned table `BSI1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_bsi.go`](../../store/durable/store_file_bsi.go) |
 | `TDI1` | `0x31494454` | Snapshot-pinned table `VBD1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_bsi_dict.go`](../../store/durable/store_file_bsi_dict.go) |
-| `TVC1` | `0x31435654` | Snapshot-pinned table `VCD1`/`VFD1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_vcc1.go`](../../store/durable/store_file_vcc1.go) |
+| `TVC1` | `0x31435654` | Snapshot-pinned table `VCD1`/`VDF1` section | LE; trailing 4 B CRC32C | Live | [`store/durable/store_file_vcc1.go`](../../store/durable/store_file_vcc1.go) |
 | `VSK1` | `0x314b5356` | Smart skip index with Binary-Fuse/XOR filters | LE; header + payload CRC32C | Live | [`internal/storeio/vsk1_smart_skip_index.go`](../../internal/storeio/vsk1_smart_skip_index.go) |
 | `VTT1` | `0x31545456` | Standalone token + trigram skip-filter trailer | LE; header CRC32C | Live | [`internal/storeio/vsk1_token_skip.go`](../../internal/storeio/vsk1_token_skip.go) |
-| `WSK1` | `0x314b5357` | Wide columnar block skip trailer | LE; header CRC32C | Live | [`internal/storeio/columnar_wide_block.go`](../../internal/storeio/columnar_wide_block.go) |
+| `WSK1` | `0x314b5357` | Wide columnar block skip trailer | LE; header CRC32C | Live | [`internal/storeio/columnar_wide_block.go`](../../internal/storeio/columnar_wide_block.go), [`columnar_wide_skip_encode.go`](../../internal/storeio/columnar_wide_skip_encode.go), [`columnar_wide_skip_view.go`](../../internal/storeio/columnar_wide_skip_view.go) |
 | `VRA1` | `0x31415256` | 8-way interleaved rANS column codec | LE; trailing 4 B CRC32C | Live | [`internal/storeio/rans_column_codec.go`](../../internal/storeio/rans_column_codec.go) |
 | `PAX1` | `0x31584150` | Sealed PAX columnar block with zonemaps/filters | LE; trailing 4 B CRC32C | Live | [`internal/paxblock/seal.go`](../../internal/paxblock/seal.go) |
-| `CMDL` | `0x4c444d43` | MDL Bayes-net conditional code model | LE; trailing 4 B CRC32C | Standalone | [`internal/codec/cond_mdl.go`](../../internal/codec/cond_mdl.go) |
-| `CNCD` | `0x44434e43` | Parent-conditioned dictionary-code column | LE; trailing 4 B CRC32C | Standalone | [`internal/codec/cond.go`](../../internal/codec/cond.go) |
+| `CMDL` | `0x4c444d43` | MDL Bayes-net conditional code model (used by `CTR1`) | LE; trailing 4 B CRC32C | Live | [`internal/codec/cond_mdl.go`](../../internal/codec/cond_mdl.go), [`tree.go`](../../internal/codec/tree.go), [`tree_encode.go`](../../internal/codec/tree_encode.go) |
+| `CNCD` | `0x44434e43` | Parent-conditioned dictionary-code column (used by `CTR1`) | LE; trailing 4 B CRC32C | Live | [`internal/codec/cond.go`](../../internal/codec/cond.go), [`tree.go`](../../internal/codec/tree.go), [`tree_encode.go`](../../internal/codec/tree_encode.go) |
 | `GSH1` | `0x31485347` | Grammar-shredded string column frame | LE; header/body CRC32C | Live | [`internal/codec/shred.go`](../../internal/codec/shred.go) |
 | `CTR1` | `0x31525443` | Unified MDL columnar tree codec frame | LE; header + trailer CRC32C | Live | [`internal/codec/tree.go`](../../internal/codec/tree.go) |
 | `HXP1` | `0x31505848` | 4-bit hex/UUID nibble-packed column frame | LE; header/body CRC32C | Live | [`internal/codec/hex_pack.go`](../../internal/codec/hex_pack.go) |
@@ -112,11 +114,12 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `VJOURNAL` | `56 4a 4f 55 52 4e 41 4c` | Format 0 redo journal header | LE; checksummed | Live | [`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go) |
 | `VRED` | `0x44455256` | Format 0 redo record frame | LE; sector-padded CRC32C pair | Live | [`internal/storeio/recovery_journal_framing.go`](../../internal/storeio/recovery_journal_framing.go) |
 | `VJW1` | `0x31574a56` | Front-coded LZ4 batch body inside `VRED` | LE; enclosing `VRED` CRC32C pair | Live | [`internal/storeio/vjw_common.go`](../../internal/storeio/vjw_common.go), [`vjw1_journal_codec.go`](../../internal/storeio/vjw1_journal_codec.go) |
-| `MVB1` | `0x3142564d` | Sparse visibility-delta MVCC bitset frame | LE; header + trailing CRC32C | Standalone | [`internal/delta/mvcc_bitset.go`](../../internal/delta/mvcc_bitset.go) |
+| `MVB1` | `0x3142564d` | Sparse visibility-delta MVCC bitset frame | LE; header + trailing CRC32C | Live (single-consumer) | [`internal/delta/mvcc_bitset.go`](../../internal/delta/mvcc_bitset.go), [`sql/driver/memory_fast_index.go`](../../sql/driver/memory_fast_index.go) |
 | `VTXNMRK\x00` | `56 54 58 4e 4d 52 4b 00` | Cross-table transaction marker | LE; checksummed | Live | [`internal/storeio/txn_marker.go`](../../internal/storeio/txn_marker.go) |
-| `VSP1` | `0x31505356` | Format 0 split image archive OR query spill block (see [disambiguation](#context-disambiguation)) | LE; SHA-256 (archive) / CRC32C (spill) | Live | [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go), [`query/out_of_core_exec.go`](../../query/out_of_core_exec.go) |
+| `VSP1` | `0x31505356` | Format 0 split image archive | LE; SHA-256 | Live | [`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go) |
+| `VQS1` | `0x31535156` | Out-of-core query spill block | LE; header CRC32C + trailing full-block CRC32C | Live | [`query/out_of_core_exec.go`](../../query/out_of_core_exec.go) |
 | `STRROOT0` | `53 54 52 52 4f 4f 54 30` | Segmented tablet router root | LE; checksummed | Live | [`internal/storeio/segmented_tablet_router.go`](../../internal/storeio/segmented_tablet_router.go) |
-| `AMLAB000` / `AHLAB000` | ASCII 8 B | Tablet anchor map and handle | LE; checksummed | Live | [`internal/storeio/tablet_anchor_map.go`](../../internal/storeio/tablet_anchor_map.go) |
+| `AMLAB000` / `AHLAB000` | ASCII 8 B | Tablet anchor map and handle | LE; checksummed | Live | [`internal/storeio/tablet_anchor_map.go`](../../internal/storeio/tablet_anchor_map.go), [`tablet_anchor_handle.go`](../../internal/storeio/tablet_anchor_handle.go) |
 | `VIBERVC\x00` | `56 49 42 45 52 56 43 00` | Durable root vector record | LE; checksummed | Live | [`internal/storeio/root_vector.go`](../../internal/storeio/root_vector.go) |
 | `VIBECPG\x00` / `VIBECPM\x00` / `VIBECMI\x00` | ASCII 8 B | Checkpoint group, membership, and resize intent | LE; checksummed | Live | [`store/durable/checkpoint_group.go`](../../store/durable/checkpoint_group.go) |
 | `VDBCAT\x00\x02` | `56 44 42 43 41 54 00 02` | Durable catalog commit envelope | LE; checksummed | Live | [`sql/driver/catalog_envelope.go`](../../sql/driver/catalog_envelope.go) |
@@ -163,8 +166,7 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `CSBA` | `0x41425343` | Adaptive sparse-filter envelope over `CSB2` | LE; body CRC32C + inner `CSB2` CRC32C | Live | [`shardservice/replicated_query_encode.go`](../../shardservice/replicated_query_encode.go), [`pgwire/csba.go`](../../pgwire/csba.go) |
 | `XCB2` | `0x32424358` | Distributed shuffle exchange block | LE; header CRC32C + conditional body CRC32C | Live | [`internal/exchange/block_csb2.go`](../../internal/exchange/block_csb2.go) |
 | `VZT1` | `0x31545a56` | Zero-transcode shard streaming tunnel | LE; dual CRC32C (header + frame) | Live | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |
-| `DBL1` | `0x314c4244` | Embedded Bloom sub-header inside `VZT1` | LE; enclosing `VZT1` CRC32C | Live | [`gateway/zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |
-| `DBLM1` | `44 42 4c 4d 31` | Standalone predicate-transfer Bloom filter | LE; header CRC32C over hdr+payload | Live | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go) |
+| `DBLM1` | `44 42 4c 4d 31` | Unified predicate-transfer Bloom filter (standalone and inside `VZT1`) | LE; header CRC32C over hdr+payload | Live | [`gateway/distributed_predicate_transfer.go`](../../gateway/distributed_predicate_transfer.go), [`zero_transcode_stream.go`](../../gateway/zero_transcode_stream.go) |
 | `EJI1` | `0x31494a45` | Portable verified `exprjit` IR wire frame | LE; trailing 4 B CRC32C | Live | [`internal/exprjit/ir_wire.go`](../../internal/exprjit/ir_wire.go) |
 | `PJA1` | `0x31414a50` | Shard `exprjit` partial aggregate frame | LE; trailing 4 B CRC32C | Live | [`shardservice/exprjit_pushdown.go`](../../shardservice/exprjit_pushdown.go) |
 | `VDB1\x00\x01\x00\x00` | `56 44 42 31 00 01 00 00` | Native binary client wire protocol | Protocol-specific | Live | [`pgwire/binary_wire.go`](../../pgwire/binary_wire.go) |
@@ -172,13 +174,13 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `VDBCMP\x00\x00` | `56 44 42 43 4d 50 00 00` | Retained command completion envelope | LE; 8 B `CRC32C \|\| ^CRC32C` | Live | [`internal/replication/completion.go`](../../internal/replication/completion.go) |
 | `RMB1` | `0x31424d52` | Template-compressed mutation batch | LE; trailing 4 B CRC32C | Live | [`internal/replication/compact_batch_codec.go`](../../internal/replication/compact_batch_codec.go) |
 | `VCR1` | `0x31524356` | Vectorized columnar Raft batch | LE; trailing 4 B CRC32C | Live | [`internal/replication/vcr1_columnar_batch_log.go`](../../internal/replication/vcr1_columnar_batch_log.go) |
-| `JID1` / `JID2` / `JCP1` | `0x3144494a` / `0x3244494a` / `0x3150434a` | Apply-time JSON integer-delta and column-patch descriptors | LE; enclosing `VDBCMD` | Live | [`internal/replication/json_delta.go`](../../internal/replication/json_delta.go) |
+| `JID1` / `JCP1` | `0x3144494a` / `0x3150434a` | Apply-time JSON integer-delta (`1..1024` fields) and column-patch descriptors | LE; enclosing `VDBCMD` | Live | [`internal/replication/json_delta.go`](../../internal/replication/json_delta.go), [`internal/replicatedstate/json_delta.go`](../../internal/replicatedstate/json_delta.go) |
 | `VRL1` | `0x314c5256` | Replicated mutation delta log frame | LE; trailing 4 B CRC32C | Live | [`internal/replicatedstate/delta_log_codec.go`](../../internal/replicatedstate/delta_log_codec.go) |
 | `VDBRSM\x00\x00` | `56 44 42 52 53 4d 00 00` | Replicated state header | LE; trailing 32 B domain SHA-256 | Live | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go) |
 | `VDBTCTL\x00` .. `VDBTREL\x00` | ASCII 8 B | Hidden transaction state records | LE; trailing 32 B domain SHA-256 | Live | [`internal/replicatedstate/transaction_codec.go`](../../internal/replicatedstate/transaction_codec.go) |
 | `VDBSNAP\x00` / `VDBSCHK\x00` / `VDBSREL\x00` / `VDBSEND\x00` | ASCII 8 B | Snapshot artifact stream (`UCT1`/LZ4 chunks) | LE; domain SHA-256 | Live | [`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) |
 | `VTC1` / `VTP1` | `0x31435456` / `0x31505456` | Inline txn coordinator and target records | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go) |
-| `VTD1` | `0x31445456` | Interactive MVCC decision record (see [disambiguation](#context-disambiguation)) | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go) |
+| `VTX1` | `0x31585456` | Interactive MVCC decision record | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go) |
 | `VTI1` / `VTCI` | `0x31495456` / `0x49435456` | Interactive MVCC intent and coordinator lease | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go), [`interactive_record.go`](../../internal/distributedtxn/interactive_record.go) |
 | `VTJ1` / `VTCT` / `VTTT` | `0x314a5456` / `0x54435456` / `0x54545456` | Local txn journal and compacted tombstones | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/journal.go`](../../internal/distributedtxn/journal.go) |
 | `VTM1` / `VTCM` | `0x314d5456` / `0x4d435456` | Segmented txn manifest page & coordinator | LE; trailing 4 B CRC32C | Live | [`internal/distributedtxn/manifest.go`](../../internal/distributedtxn/manifest.go) |
@@ -191,7 +193,7 @@ at revision `8536349d4`. Wiring status reflects actual cross-file references:
 | `BKI1` | `0x31494b42` | LZ4+CRC32C backup/snapshot chunk stream | LE; per-chunk + EOF CRC32C | Live | [`internal/backupimage/stream.go`](../../internal/backupimage/stream.go), [`internal/snapshottransfer/bki1_wire.go`](../../internal/snapshottransfer/bki1_wire.go) |
 | `VBSPREQ\x00` / `VBSPRES\x00` | ASCII 8 B | Range-split artifact stream RPC | BE; `TrafficSnapshot` | Live | [`internal/splitartifact/protocol.go`](../../internal/splitartifact/protocol.go) |
 
-Subsystem-local control and persistence families are also live at `8536349d4`:
+Subsystem-local control and persistence families are also live at `fbc9715d1`:
 `VRL*` (`internal/requestledger`), `VRG*` (`internal/routegate`), `VEL*`
 (`internal/executionpin`), `VMB1` (`shardservice/mutation_batch.go`), `VSC1`
 (`shardcontrol/journal.go`), `VPIT` (`internal/pitr`), `VNS1`/`VIS1`/`VRPL`
@@ -202,16 +204,15 @@ Subsystem-local control and persistence families are also live at `8536349d4`:
 
 ## Context disambiguation
 
-Four 4-byte ASCII tags collide across unrelated live binary contexts. Always
-dispatch by the enclosing file, page kind, or decoder API before matching
-magic bytes.
+All four historical 4-byte ASCII magic collisions have been eliminated at
+`fbc9715d1` (**zero live 4-byte magic collisions remain**):
 
-| Tag | Context A | Context B |
-| --- | --- | --- |
-| `VCS1` | Compact primary leaf stripe ([`internal/storeio/compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go)) | Table/column optimizer statistics block inside `VSB1` ([`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go)) |
-| `VTD1` | Shared immutable `TableDict` template + FSST dictionary ([`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go)) | Interactive MVCC transaction decision record ([`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go)) |
-| `VFD1` | Functional-dependency dictionary fold inside `TVC1` ([`internal/storeio/vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go)) | Shared-`TableDict` FSST string column inside a compact leaf ([`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go)) |
-| `VSP1` | Format 0 split image archive ([`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go)) | Out-of-core query spill block ([`query/out_of_core_exec.go`](../../query/out_of_core_exec.go)) |
+| Former tag | Retained format | Renamed format (hex) | Notes |
+| --- | --- | --- | --- |
+| `VCS1` | Compact primary leaf stripe ([`internal/storeio/compact_primary_stripe.go`](../../internal/storeio/compact_primary_stripe.go)) | **`VST1`** (`0x31545356`) — optimizer stats block inside `VSB1` ([`internal/storeio/vcs1_stats.go`](../../internal/storeio/vcs1_stats.go)) | Go exported symbols retain `VCS1*` names (`VCS1StatsView`, `VCS1Builder`, `OpenVCS1Into`, `OpenVCS1Stats`, `VSB1.VCS1`) |
+| `VTD1` | Shared immutable `TableDict` template + FSST dictionary ([`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go)) | **`VTX1`** (`0x31585456`) — interactive MVCC decision record ([`internal/distributedtxn/interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go)) | `decisionMagic` encodes `VTX1` for both format versions `1` and `2` |
+| `VFD1` | Shared-`TableDict` FSST string column inside a compact leaf ([`internal/storeio/table_dict.go`](../../internal/storeio/table_dict.go)) | **`VDF1`** (`0x31464456`) — FD dictionary fold inside `TVC1` ([`internal/storeio/vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go), [`vcc1_funcdep.go`](../../internal/storeio/vcc1_funcdep.go)) | Go symbols retain `VFD1*` names (`OpenVFD1Into`, `VFDNullCode`, `DefaultVFDMaxExcPct`, `VCS1CorrFlagVFD1`) |
+| `VSP1` | Format 0 split image archive ([`internal/storeio/image_archive.go`](../../internal/storeio/image_archive.go)) | **`VQS1`** (`0x31535156`) — out-of-core query spill block ([`query/out_of_core_exec.go`](../../query/out_of_core_exec.go)) | Separate header CRC32C and full-block trailing CRC32C |
 
 `VPC2` now identifies only the local publisher checkpoint file `.publisher-v1`
 ([`snapshot/publisher_resume.go`](../../snapshot/publisher_resume.go)) after
@@ -223,10 +224,10 @@ collisions: `VCSB` (`storeio` + `columnbatch`), `CSW1` (`colwire` + `pgwire`),
 (`rangesplit`), `VRPL` (`requestledger` + `gateway`), and `VBSREQ\x00\x00`/
 `VBSRES\x00\x00` (`snapshottransfer`).
 
-## Removed formats (verified absent at `8536349d4`)
+## Removed formats (verified absent at `fbc9715d1`)
 
 The following legacy or prototype tags referenced by older documentation no
-longer exist anywhere in non-test Go code on `origin/main` (`8536349d4`):
+longer exist anywhere in non-test Go code on `origin/main` (`fbc9715d1`):
 
 `CSC1`, `VJW2`, `VGCB`, `SMF1`, `VCDU`, `TTD1`, `VPR1`, `VJS1`, `VER1`,
 `VBF1`, `VDW1`, `VDP1`, `ISDM`, `RS01`, `VRB1`, `SRF1`, `DRF1`, `HLC1`,
@@ -235,4 +236,5 @@ longer exist anywhere in non-test Go code on `origin/main` (`8536349d4`):
 `CWL1`, `WEL1`, `MBS1`, `IPM1`, `VDR1` (and `replication/delta_catchup.go`),
 plus retired `VPK1`, `VPTD`, `VPT2`, `VPC2` cascade framing, `PAR1` Parquet
 interchange, `VBPW`, `VZW1`, `latemat_direct`, `uct1_frame`, `VWF1`, `VDS1`,
-and `VDSQ`.
+`VDSQ`, `VCSW`, `VZM2`, `DBL1` (unified onto `DBLM1`), and `JID2` (unified
+onto `JID1`).
