@@ -165,7 +165,7 @@ func parsePartitionOptions(opts []sqlast.TableOption) (retentionNS, intervalNS i
 func isTemporalPartitionType(keyType string) bool {
 	var fold foldBuffer
 	switch fold.upper(keyType) {
-	case "TIMESTAMP", "TIMESTAMPTZ", "DATE":
+	case "TIMESTAMP", "TIMESTAMPTZ", "DATE", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP WITH TIME ZONE":
 		return true
 	default:
 		return false
@@ -412,16 +412,34 @@ func parsePartitionCutoff(op *sqlast.Operand, p *tablePartitionMeta) (cutoffNum 
 		if p.RetentionNS <= 0 {
 			return 0, "", false, errors.New("vibedb: EXPIRE PARTITIONS requires BEFORE <expr> or WITH (retention = ...)")
 		}
+		if !isTemporalPartitionType(p.KeyType) {
+			return 0, "", false, fmt.Errorf(
+				"vibedb: EXPIRE PARTITIONS without BEFORE requires a temporal partition key (TIMESTAMP, TIMESTAMPTZ, or DATE), got %q; specify an explicit BEFORE <expr> cutoff",
+				p.KeyType,
+			)
+		}
 		cutoff := time.Now().UTC().UnixNano() - p.RetentionNS
 		return cutoff, time.Unix(0, cutoff).UTC().Format(time.RFC3339Nano), true, nil
 	}
 	if op.Kind == sqlast.OperandString {
 		value := strings.TrimSpace(op.Text)
 		if eqFoldASCII(value, "NOW()") {
+			if !isTemporalPartitionType(p.KeyType) {
+				return 0, "", false, fmt.Errorf(
+					"vibedb: EXPIRE PARTITIONS BEFORE NOW() requires a temporal partition key (TIMESTAMP, TIMESTAMPTZ, or DATE), got %q",
+					p.KeyType,
+				)
+			}
 			now := time.Now().UTC().UnixNano()
 			return now, time.Unix(0, now).UTC().Format(time.RFC3339Nano), true, nil
 		}
 		if hasPrefixFoldASCII(value, "NOW()-") {
+			if !isTemporalPartitionType(p.KeyType) {
+				return 0, "", false, fmt.Errorf(
+					"vibedb: EXPIRE PARTITIONS BEFORE NOW()-... requires a temporal partition key (TIMESTAMP, TIMESTAMPTZ, or DATE), got %q",
+					p.KeyType,
+				)
+			}
 			dur, derr := parsePartitionDuration(op.Text[len("NOW()-"):])
 			if derr != nil {
 				return 0, "", false, derr
@@ -430,6 +448,12 @@ func parsePartitionCutoff(op *sqlast.Operand, p *tablePartitionMeta) (cutoffNum 
 			return cutoff, time.Unix(0, cutoff).UTC().Format(time.RFC3339Nano), true, nil
 		}
 		if hasPrefixFoldASCII(value, "NOW()+") {
+			if !isTemporalPartitionType(p.KeyType) {
+				return 0, "", false, fmt.Errorf(
+					"vibedb: EXPIRE PARTITIONS BEFORE NOW()+... requires a temporal partition key (TIMESTAMP, TIMESTAMPTZ, or DATE), got %q",
+					p.KeyType,
+				)
+			}
 			dur, derr := parsePartitionDuration(op.Text[len("NOW()+"):])
 			if derr != nil {
 				return 0, "", false, derr

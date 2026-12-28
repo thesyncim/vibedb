@@ -664,6 +664,9 @@ func (s *stmt) exec(ctx context.Context, args []any) (res sqldriver.Result, resu
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, err
 		}
+		if handled, res, pErr := s.conn.tryExecPartitionedInTx(ctx, s.mutation, args, s, nil, nil); handled {
+			return res, pErr
+		}
 		if handled, res, txErr := s.conn.tx.tryExecExtendedMutationNoReturningContext(ctx, s, args); handled {
 			return res, txErr
 		}

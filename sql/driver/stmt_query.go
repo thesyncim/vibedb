@@ -254,7 +254,9 @@ func (s *stmt) queryReturningRows(ctx context.Context, args []any) (*rows, error
 	var err error
 	var cursor query.Cursor
 	if s.conn.tx != nil {
-		if handled, cur, txErr := s.conn.tx.tryExecExtendedMutationReturningContext(ctx, s, args); handled {
+		if handled, _, pErr := s.conn.tryExecPartitionedInTx(ctx, s.mutation, args, s, s.query, &cursor); handled {
+			err = pErr
+		} else if handled, cur, txErr := s.conn.tx.tryExecExtendedMutationReturningContext(ctx, s, args); handled {
 			cursor, err = cur, txErr
 		} else {
 			cursor, err = s.conn.tx.execPreparedMutationReturningContext(

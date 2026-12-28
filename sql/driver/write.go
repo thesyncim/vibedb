@@ -151,6 +151,9 @@ func (c *conn) execMutationCoreContext(
 		c.turn.set(c, ctx, statement, args, prepared)
 		res, trigger, err := d.runTurn(&c.turn)
 		if trigger {
+			if handled, pres, perr := c.execPartitionedAutocommit(ctx, statement, args, prepared, nil, nil); handled {
+				return pres, perr
+			}
 			return c.triggerAutocommit(ctx, statement, args, prepared, nil, nil)
 		}
 		return res, err
@@ -303,6 +306,9 @@ func (c *conn) mutationReturningCoreContext(
 	c.turn.returning, c.turn.cursor = returning, &cursor
 	_, trigger, err := c.db.runTurn(&c.turn)
 	if trigger {
+		if handled, _, perr := c.execPartitionedAutocommit(ctx, statement, args, prepared, returning, &cursor); handled {
+			return cursor, perr
+		}
 		_, err = c.triggerAutocommit(ctx, statement, args, prepared, returning, &cursor)
 		return cursor, err
 	}

@@ -13,6 +13,7 @@ import (
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 // --- Query Pruning & Multi-Partition Execution ------------------------------
@@ -157,6 +158,233 @@ func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []a
 	}
 	s.conn.open = true
 	return s.conn.resetRows(s, cursor, nil), nil
+}
+
+// tryQueryPartitionedInTx routes a single-table SELECT on a partitioned parent
+// inside an explicit transaction to the pruned child partitions' transaction
+// views (committed snapshot + uncommitted overlay), never the empty parent.
+func (s *stmt) tryQueryPartitionedInTx(ctx context.Context, args []any) (bool, *rows, error) {
+	if s.conn.tx == nil || s.conn.db == nil || s.query == nil {
+		return false, nil, nil
+	}
+	tableName := s.query.Table()
+	if tableName == "" {
+		return false, nil, nil
+	}
+	var views []viewDependency
+	if s.views != nil {
+		views = s.views.dependencies
+	}
+	var where *sqlast.Expr
+	if s.tree != nil && s.tree.Select != nil {
+		where = s.tree.Select.Where
+	}
+	handled, source, err := s.conn.buildPartitionedTxSource(ctx, tableName, where, args, views)
+	if !handled {
+		return false, nil, nil
+	}
+	if err != nil {
+		return true, nil, err
+	}
+	if err := s.validateTransactionViewDependencies(); err != nil {
+		return true, nil, err
+	}
+	r, err := s.runQuerySource(ctx, args, source)
+	return true, r, err
+}
+
+func (c *conn) buildPartitionedTxSource(
+	ctx context.Context,
+	tableName string,
+	where *sqlast.Expr,
+	args []any,
+	views []viewDependency,
+) (bool, query.Source, error) {
+	t := c.tx
+	if t == nil || c.db == nil || tableName == "" {
+		return false, query.Source{}, nil
+	}
+	// Fast path: non-partitioned table already loaded in this transaction.
+	if st := t.tables.get(tableName); st != nil && st.incarnation != nil && st.incarnation.meta != nil && st.incarnation.meta.Partitioning == nil {
+		return false, query.Source{}, nil
+	}
+	if err := rlockContext(ctx, &c.db.mu); err != nil {
+		return true, query.Source{}, err
+	}
+	parent := c.db.tables.get(tableName)
+	if parent == nil || parent.meta == nil || !parent.meta.Partitioning.isParent() {
+		c.db.mu.RUnlock()
+		return false, query.Source{}, nil
+	}
+	pm := parent.meta.Partitioning.clone()
+	c.db.mu.RUnlock()
+
+	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
+	matched, _, _ := pm.prune(rng)
+	if len(matched) == 0 {
+		return true, query.FromSnapshot(store.Snapshot{}), nil
+	}
+
+	deps := make([]physicalDependency, len(matched))
+	for i, chName := range matched {
+		deps[i] = physicalDependency{name: chName}
+	}
+	if err := t.refreshStatementCutMode(ctx, matched[0], deps, views, false, false); err != nil {
+		return true, query.Source{}, err
+	}
+	if t.isolation == IsolationSerializable {
+		for _, chName := range matched {
+			t.markSerializableRead(chName)
+		}
+	}
+	if len(matched) == 1 {
+		src, err := t.querySource(matched[0])
+		return true, src, err
+	}
+
+	states := make([]*txTable, 0, len(matched))
+	hasWrites := false
+	hasColumnar := false
+	for _, chName := range matched {
+		st, ok := t.tables.find(chName)
+		if !ok {
+			continue
+		}
+		if err := st.ensureMaterializedSnapshot(); err != nil {
+			return true, query.Source{}, err
+		}
+		if st.copySlab != nil {
+			if err := st.materializeCopyBulkSlab(); err != nil {
+				return true, query.Source{}, err
+			}
+		}
+		if st.writes.count() > 0 || st.truncated || st.pointBacked {
+			hasWrites = true
+		}
+		if st.incarnation != nil && st.incarnation.isColumnar() {
+			hasColumnar = true
+		}
+		states = append(states, st)
+	}
+	if len(states) == 0 {
+		return true, query.FromSnapshot(store.Snapshot{}), nil
+	}
+	if len(states) == 1 {
+		src, err := t.querySource(states[0].name)
+		return true, src, err
+	}
+	if !hasWrites {
+		pinned := make([]partitionOverlayPart, 0, len(states))
+		for _, st := range states {
+			if st.snapshot == nil {
+				continue
+			}
+			pinned = append(pinned, partitionOverlayPart{tbl: st.incarnation, snap: st.snapshot})
+		}
+		if len(pinned) == 0 {
+			return true, query.FromSnapshot(store.Snapshot{}), nil
+		}
+		if len(pinned) == 1 {
+			if pinned[0].tbl.isColumnar() {
+				return true, query.FromFileColumnar(pinned[0].snap, pinned[0].tbl.columnarSchema), nil
+			}
+			return true, query.FromFile(pinned[0].snap), nil
+		}
+		if hasColumnar {
+			baseIdx := -1
+			for i := range pinned {
+				if !pinned[i].tbl.isColumnar() {
+					baseIdx = i
+					break
+				}
+			}
+			if baseIdx < 0 {
+				snaps := make([]*durable.Snapshot, len(pinned))
+				for i := range pinned {
+					snaps[i] = pinned[i].snap
+				}
+				return true, query.FromMultiFileColumnar(snaps, pinned[0].tbl.columnarSchema), nil
+			}
+			return true, buildPartitionOverlaySource(pinned, baseIdx), nil
+		}
+		return true, buildPartitionOverlaySource(pinned, 0), nil
+	}
+
+	// Merge live rows (snapshot minus shadowed/deleted keys plus uncommitted writes)
+	// across all matched child partitions into the first child's reusable Segment,
+	// which remains valid for the lifetime of the open cursor.
+	seg := &states[0].emptyDocs
+	seg.Reset()
+	for _, st := range states {
+		if st.pointBacked {
+			if st.pointFound {
+				if _, err := seg.Append(st.pointDocument); err != nil {
+					return true, query.Source{}, err
+				}
+			}
+			continue
+		}
+		if st.snapshot != nil && !st.truncated && st.snapshot.Len() > 0 {
+			if st.incarnation.isColumnar() {
+				err := scanColumnarSnapshotDocs(st.snapshot, func(doc []byte) error {
+					key, keyErr := st.incarnation.documentKey(doc, st.limits.MaxKeyBytes)
+					if keyErr != nil {
+						return keyErr
+					}
+					val, present, shadowed := st.Lookup(byteview.Bytes(key))
+					if shadowed {
+						if !present {
+							return nil
+						}
+						_, err := seg.Append(val)
+						return err
+					}
+					_, err := seg.Append(doc)
+					return err
+				})
+				if err != nil {
+					return true, query.Source{}, err
+				}
+			} else {
+				maxKey := st.limits.MaxKeyBytes
+				if maxKey <= 0 {
+					maxKey = 4096
+				}
+				err := st.incarnation.rangeSnapshotRaw(st.snapshot, maxKey, func(key, doc []byte) error {
+					val, present, shadowed := st.Lookup(key)
+					if shadowed {
+						if !present {
+							return nil
+						}
+						_, err := seg.Append(val)
+						return err
+					}
+					_, err := seg.Append(doc)
+					return err
+				})
+				if err != nil {
+					return true, query.Source{}, err
+				}
+			}
+			if err := st.RangeInserts(func(doc []byte) error {
+				_, err := seg.Append(doc)
+				return err
+			}); err != nil {
+				return true, query.Source{}, err
+			}
+		} else {
+			for wi := range st.writes.count() {
+				_, mutation := st.writes.at(wi)
+				if mutation.remove {
+					continue
+				}
+				if _, err := seg.Append(mutation.document()); err != nil {
+					return true, query.Source{}, err
+				}
+			}
+		}
+	}
+	return true, query.FromSegment(seg), nil
 }
 
 func (s *stmt) explainPartitionPruning(ctx context.Context, args []any) (string, error) {
