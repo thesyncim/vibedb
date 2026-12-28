@@ -8,8 +8,7 @@ every supported wire mode: the PostgreSQL v3 frontend/backend protocol
 pipelining, cancellation, and error/notice fields), `PGCOPY` binary and text/CSV
 `COPY` framing, the compact `VDB1` binary wire protocol, direct
 columnar-to-`DataRow` writers (`CWPT`, `CSBA`, `CSB2`, `VRS1`), the optional
-`_vibedb_wire` negotiated extension (`pgv3` pipeline) and standalone `VWF1`
-frame, and a concise summary of the native
+`_vibedb_wire` negotiated extension (`pgv3` pipeline), and a concise summary of the native
 `VD` SQL TCP wire protocol (version 1). For protocol selection guidance, see
 [Choose a protocol](../reference/protocols.md). For the full native `VD`
 specification, see [Native SQL wire format](../reference/native-wire.md). For
@@ -33,7 +32,6 @@ frame's endianness.
 | `VRS1` direct PGv3 writer | In-memory `VRS1` stripe -> PGv3 `'D'` | Big-endian output | **Live-wired** via `BackendDirectPGv3Writer` (`*postgresStatement` in `gateway/pgwire_direct.go`) |
 | `ColwireDataRowWriter` | Internal `colwire.Decoder` -> PGv3 `'D'` | Big-endian output | **Live-wired** in `pgwire/row_encoder.go` and `pgwire/backend.go` |
 | `BlitBinaryDataRowsInto` | Columnar stripes -> PGv3 `'D'` | Big-endian output | Helper in `pgwire/binary_blit.go`; called by `pgwire/pipeline_batch.go` and `pgwire/row_encoder.go` |
-| `VWF1` unified wire frame | `"VWF1"` (`0x56 0x57 0x46 0x31`) | Little-endian | **Library/test only** — zero non-test callers import `internal/wire` |
 | Native SQL TCP wire v1 (`VD`) | `"VD\x01"` (`0x56 0x44 0x01`) | Little-endian (`CancelJob` u64 BE) | **Live-wired** via `ServeRemote` in `remote_wire.go` (see [native-wire.md](../reference/native-wire.md)) |
 
 ---
@@ -46,7 +44,7 @@ frame's endianness.
 - [4.4 `PGCOPY`: Binary and Text/CSV `COPY` Framing](#44-pgcopy-binary-and-textcsv-copy-framing)
 - [4.5 `VDB1`: Compact Native Binary Wire Protocol](#45-vdb1-compact-native-binary-wire-protocol)
 - [4.6 Direct Columnar-to-`DataRow` Wire Writers](#46-direct-columnar-to-datarow-wire-writers)
-- [4.7 Optional Wire Extensions (`_vibedb_wire` Pipeline and `VWF1`)](#47-optional-wire-extensions-_vibedb_wire-pipeline-and-vwf1)
+- [4.7 Optional Wire Extension (`_vibedb_wire` Pipeline)](#47-optional-wire-extension-_vibedb_wire-pipeline)
 - [4.8 Native SQL TCP Wire v1 (`VD`)](#48-native-sql-tcp-wire-v1-vd)
 - [4.9 Hard Limits, Memory Budgets, and Failure Modes](#49-hard-limits-memory-budgets-and-failure-modes)
 - [4.10 Source Map](#410-source-map)
@@ -740,13 +738,12 @@ stripe layout itself, see [Storage leaves](storage-leaves.md).
 
 ---
 
-## 4.7 Optional Wire Extensions (`_vibedb_wire` Pipeline and `VWF1`)
+## 4.7 Optional Wire Extension (`_vibedb_wire` Pipeline)
 
 > [!NOTE]
 > **Production registration status:** `ServeSOTAWireConn` has no callers
-> outside `pgwire/` tests, and **zero non-test Go files** import
-> `internal/wire` (`VWF1`). These formats are documented from live library
-> source and unit tests.
+> outside `pgwire/` tests. This loop is documented from library source and
+> unit tests.
 
 ### Stream loop framing (`pgwire/session_wire.go`)
 
@@ -756,31 +753,6 @@ After startup confirms `_vibedb_wire` is empty or `"pgv3"`:
   `maxFrame` (default `16 MiB`), waits for `Sync` (`'S'`), `Flush` (`'H'`), or
   `Terminate` (`'X'`, len 4), executes via `ExecutePipelinedBatchInto`, and
   writes the batch reply in one syscall.
-
-### `VWF1`: Unified columnar wire frame (`internal/wire/frame.go`)
-
-All integers are **little-endian**. `frameHeaderLen = 32`, `frameDirLen = 16`,
-`frameMaxCols = 256`, `frameMaxRows = 1<<24`.
-
-| Offset | Bytes | Type | Meaning |
-| ---: | ---: | --- | --- |
-| 0 | 4 | ASCII | Magic `"VWF1"` (`0x56 0x57 0x46 0x31`) |
-| 4 | 1 | `uint8` | Version, must equal `1` |
-| 5 | 1 | `uint8` | Reserved, must equal `0` |
-| 6 | 2 | `uint16` | `colCount` (`1..256`) |
-| 8 | 4 | `uint32` | `rows` (`0..1<<24`) |
-| 12 | 4 | `uint32` | `bodyLen` |
-| 16 | 8 | `uint64` | `estDecoded` (checked against `memLimitBytes` **before** decoding) |
-| 24 | 4 | `uint32` | Reserved, must equal `0` |
-| 28 | 4 | `uint32` | Header CRC32C over `[0, 28)` |
-| 32 | `bodyLen` | bytes | `colCount × 16 B` directory (`kind u8`, `enc u8`, `reserved u16=0`, `nullLen u32`, `dataOff u32`, `dataLen u32`) + payloads |
-| `32+bodyLen` | 4 | `uint32` | Body CRC32C over `[32, 32+bodyLen)` |
-
-`ColKind`: `1` `Int64`, `2` `Float64`, `3` `Bool`, `4` `Bytes`.
-`ColEncoding`: `0` `Raw`, `1` `Const`, `2` `RLE`, `3` `FOR`, `4` `Dict`,
-`5` `RANS` (`VRA1`), `6` `Shred` (`GSH1`). `TranscodeToPGv3DataRowsInto`
-(`internal/wire/pgv3_transcode.go`) converts decoded `VWF1` frames to PGv3
-`DataRow` messages. Currently **library/test only**.
 
 ---
 
@@ -855,5 +827,4 @@ error status codes (`1..26`, `255`), see
 | `VRS1` direct PGv3 writer | [`pgwire/vrs1_direct.go`](../../pgwire/vrs1_direct.go) (`tryExecuteDirectPGv3`), [`gateway/pgwire_direct.go`](../../gateway/pgwire_direct.go) (`*postgresStatement`) |
 | Binary stripe blit & `ColwireDataRowWriter` | [`pgwire/binary_blit.go`](../../pgwire/binary_blit.go) (`BlitBinaryDataRowsInto`), [`pgwire/colwire_direct.go`](../../pgwire/colwire_direct.go) (`ColwireDataRowWriter`) |
 | Standalone `_vibedb_wire` pipeline loop | [`pgwire/session_wire.go`](../../pgwire/session_wire.go) (`ServeSOTAWireConn`, `servePGv3PipelineLoop`) |
-| `VWF1` unified wire frame (library/test only) | [`internal/wire/frame.go`](../../internal/wire/frame.go) (`EncodeFrameInto`, `DecodeFrameInto`), [`internal/wire/pgv3_transcode.go`](../../internal/wire/pgv3_transcode.go) (`TranscodeToPGv3DataRowsInto`) |
 | Native SQL TCP wire v1 (`VD`) | [`remote_wire.go`](../../remote_wire.go) (`packet`, `remoteErrors`), [`remote.go`](../../remote.go), [`docs/reference/native-wire.md`](../reference/native-wire.md) |
