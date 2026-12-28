@@ -1,7 +1,6 @@
 package query
 
 import (
-	"bytes"
 	"math"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
@@ -30,6 +29,7 @@ type columnarGroupTable struct {
 	buckets []int32 // 1-based index into entries, 0 = empty
 	entries []columnarGroupEntry
 	keys    []columnarGroupKeyVal
+	keyStrs []germanString // parallel to keys; inline <=12B strings never touch arena
 	aggs    []columnarAggState
 	arena   []byte
 }
@@ -38,6 +38,7 @@ func (g *columnarGroupTable) reset() {
 	clear(g.buckets)
 	g.entries = g.entries[:0]
 	g.keys = g.keys[:0]
+	g.keyStrs = g.keyStrs[:0]
 	g.aggs = g.aggs[:0]
 	g.arena = g.arena[:0]
 }
@@ -46,6 +47,7 @@ func (g *columnarGroupTable) release() {
 	g.buckets = nil
 	g.entries = nil
 	g.keys = nil
+	g.keyStrs = nil
 	g.aggs = nil
 	g.arena = nil
 }
@@ -107,7 +109,7 @@ func (g *columnarGroupTable) matchRow(entry *columnarGroupEntry, b *columnbatch.
 				return false
 			}
 		case columnbatch.TypeBytes:
-			if !bytes.Equal(g.arena[kv.strOff:kv.strOff+kv.strLen], col.Bytes(row)) {
+			if !g.keyStrs[entry.keyStart+k].EqualBytes(col.Bytes(row), g.arena) {
 				return false
 			}
 		default:
@@ -124,7 +126,7 @@ func (g *columnarGroupTable) findOrInsert(
 	valToBatch []int,
 	planCols []planColumn,
 	row int,
-) int {
+) (int, bool) {
 	if len(g.buckets) == 0 {
 		g.ensureCapacity(64)
 	} else if (len(g.entries)+1)*2 > len(g.buckets) {
@@ -139,25 +141,29 @@ func (g *columnarGroupTable) findOrInsert(
 		}
 		e := &g.entries[idx-1]
 		if e.hash == hash && g.matchRow(e, b, groupCols, valToBatch, row) {
-			return int(idx - 1)
+			return int(idx - 1), true
 		}
 		slot = (slot + 1) & mask
 	}
 
 	entryIdx := len(g.entries)
 	keyStart := len(g.keys)
+	arenaStart := len(g.arena)
 	for _, vc := range groupCols {
 		colSlot := valToBatch[vc]
 		if colSlot < 0 {
 			g.keys = append(g.keys, columnarGroupKeyVal{isNull: true})
+			g.keyStrs = append(g.keyStrs, germanString{})
 			continue
 		}
 		col := &b.Cols[colSlot]
 		if col.IsNull(row) {
 			g.keys = append(g.keys, columnarGroupKeyVal{isNull: true, typ: col.Type})
+			g.keyStrs = append(g.keyStrs, germanString{})
 			continue
 		}
 		kv := columnarGroupKeyVal{typ: col.Type, scale: col.Scale}
+		var gs germanString
 		switch col.Type {
 		case columnbatch.TypeInt64, columnbatch.TypeDecimal:
 			kv.i64 = col.I64[row]
@@ -167,11 +173,21 @@ func (g *columnarGroupTable) findOrInsert(
 			kv.bval = col.Bool(row)
 		case columnbatch.TypeBytes:
 			raw := col.Bytes(row)
-			kv.strOff = len(g.arena)
+			var ok bool
+			gs, ok = makeGermanString(raw, &g.arena, 0)
+			if !ok {
+				g.keys = g.keys[:keyStart]
+				g.keyStrs = g.keyStrs[:keyStart]
+				g.arena = g.arena[:arenaStart]
+				return -1, false
+			}
 			kv.strLen = len(raw)
-			g.arena = append(g.arena, raw...)
+			if !gs.IsInline() {
+				kv.strOff = int(gs.Offset())
+			}
 		}
 		g.keys = append(g.keys, kv)
+		g.keyStrs = append(g.keyStrs, gs)
 	}
 
 	aggStart := len(g.aggs)
@@ -184,7 +200,7 @@ func (g *columnarGroupTable) findOrInsert(
 		aggStart: aggStart,
 	})
 	g.buckets[slot] = int32(entryIdx + 1)
-	return entryIdx
+	return entryIdx, true
 }
 
 type columnarAggOpCode uint8
@@ -278,6 +294,7 @@ func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColT
 	entryIdx := len(g.entries)
 	keyStart := len(g.keys)
 	g.keys = append(g.keys, columnarGroupKeyVal{typ: colType, scale: scale, i64: v})
+	g.keyStrs = append(g.keyStrs, germanString{})
 	aggStart := len(g.aggs)
 	for _, pc := range planCols {
 		g.aggs = append(g.aggs, columnarAggState{kind: pc.agg})
@@ -291,7 +308,7 @@ func (g *columnarGroupTable) findOrInsertInt64(v int64, colType columnbatch.ColT
 	return entryIdx
 }
 
-func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []columnarGroupKeyVal, srcArena []byte) bool {
+func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []columnarGroupKeyVal, srcKeyStrs []germanString, srcArena []byte) bool {
 	for k := range srcKeys {
 		a := &g.keys[entry.keyStart+k]
 		b := &srcKeys[k]
@@ -321,7 +338,7 @@ func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []c
 				return false
 			}
 		case columnbatch.TypeBytes:
-			if !bytes.Equal(g.arena[a.strOff:a.strOff+a.strLen], srcArena[b.strOff:b.strOff+b.strLen]) {
+			if !g.keyStrs[entry.keyStart+k].Equal(srcKeyStrs[k], g.arena, srcArena) {
 				return false
 			}
 		default:
@@ -334,6 +351,7 @@ func (g *columnarGroupTable) matchKeyVals(entry *columnarGroupEntry, srcKeys []c
 func (g *columnarGroupTable) mergeEntry(src *columnarGroupTable, se *columnarGroupEntry, numGroupCols int, planCols []planColumn) bool {
 	numAggs := len(planCols)
 	srcKeys := src.keys[se.keyStart : se.keyStart+numGroupCols]
+	srcKeyStrs := src.keyStrs[se.keyStart : se.keyStart+numGroupCols]
 	if len(g.buckets) == 0 {
 		g.ensureCapacity(64)
 	} else if (len(g.entries)+1)*2 > len(g.buckets) {
@@ -348,7 +366,7 @@ func (g *columnarGroupTable) mergeEntry(src *columnarGroupTable, se *columnarGro
 			break
 		}
 		de := &g.entries[idx-1]
-		if de.hash == se.hash && g.matchKeyVals(de, srcKeys, src.arena) {
+		if de.hash == se.hash && g.matchKeyVals(de, srcKeys, srcKeyStrs, src.arena) {
 			foundIdx = int(idx - 1)
 			break
 		}
@@ -369,14 +387,23 @@ func (g *columnarGroupTable) mergeEntry(src *columnarGroupTable, se *columnarGro
 	}
 	entryIdx := len(g.entries)
 	keyStart := len(g.keys)
+	arenaStart := len(g.arena)
 	for k := range srcKeys {
 		kv := srcKeys[k]
-		if !kv.isNull && kv.typ == columnbatch.TypeBytes {
-			raw := src.arena[kv.strOff : kv.strOff+kv.strLen]
-			kv.strOff = len(g.arena)
-			g.arena = append(g.arena, raw...)
+		gs := srcKeyStrs[k]
+		if !kv.isNull && kv.typ == columnbatch.TypeBytes && !gs.IsInline() {
+			var ok bool
+			gs, ok = makeGermanString(gs.ArenaBytes(src.arena), &g.arena, 0)
+			if !ok {
+				g.keys = g.keys[:keyStart]
+				g.keyStrs = g.keyStrs[:keyStart]
+				g.arena = g.arena[:arenaStart]
+				return false
+			}
+			kv.strOff = int(gs.Offset())
 		}
 		g.keys = append(g.keys, kv)
+		g.keyStrs = append(g.keyStrs, gs)
 	}
 	aggStart := len(g.aggs)
 	g.aggs = append(g.aggs, src.aggs[se.aggStart:se.aggStart+numAggs]...)

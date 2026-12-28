@@ -33,6 +33,9 @@ type colSort struct {
 	low    []uint8 // low[k] is the number of bits below key k-1; low[0] is unused
 	ranks  []int64
 	codes  []int64
+	gs     []germanString   // germanString headers for dict ranking
+	rowGS  [][]germanString // per-key germanString headers for unpacked text tie-breaks
+	rowOK  []bool           // whether rowGS[k] holds valid headers for the active range
 }
 
 const (
@@ -44,6 +47,8 @@ const (
 // begin starts a sort with n keys, which the caller then fills in.
 func (s *colSort) begin(n int) []colSortKey {
 	s.keys = colGrow(s.keys, n)
+	s.rowOK = colGrow(s.rowOK, n)
+	clear(s.rowOK)
 	return s.keys
 }
 
@@ -100,12 +105,18 @@ func (s *colSort) first(n, keep int) {
 			hi++
 		}
 		if hi-lo > 1 {
+			if hi-lo >= 16 {
+				s.prepareTextHeaders(s.items[lo:hi], s.packed, len(s.keys))
+			}
 			slices.SortFunc(s.items[lo:hi], func(a, b colKeyed) int {
 				if c := s.compare(a.row, b.row, s.packed, len(s.keys)); c != 0 {
 					return c
 				}
 				return cmp.Compare(a.row, b.row)
 			})
+			if hi-lo >= 16 {
+				clear(s.rowOK[s.packed:len(s.keys)])
+			}
 		}
 		lo = hi
 	}
@@ -248,26 +259,68 @@ func (s *colSort) pack(k, n, room int) (width int, ok bool) {
 	return width, true
 }
 
+func (s *colSort) prepareTextHeaders(items []colKeyed, from, to int) {
+	if cap(s.rowGS) < to {
+		grown := make([][]germanString, to)
+		copy(grown, s.rowGS)
+		s.rowGS = grown
+	} else {
+		s.rowGS = s.rowGS[:to]
+	}
+	for k := from; k < to; k++ {
+		key := &s.keys[k]
+		if key.typ.kind != colText || key.vec.constant {
+			continue
+		}
+		v := &key.vec
+		total := len(v.ints)
+		buf := colGrow(s.rowGS[k], total)
+		s.rowGS[k] = buf
+		okAll := true
+		for _, item := range items {
+			r := item.row
+			if v.nulls != nil && v.nulls[r] {
+				continue
+			}
+			var ok bool
+			if buf[r], ok = newGermanStringHeader(v.dict[v.ints[r]].text); !ok {
+				okAll = false
+				break
+			}
+		}
+		s.rowOK[k] = okAll
+	}
+}
+
 // rank puts the rank of each row's string among the strings of v into s.codes.
 // It declines when most rows have a string of their own, which are better
 // compared as they are.
 func (s *colSort) rank(v *colVec, n int) bool {
 	s.ranks = colGrow(s.ranks, len(v.dict))
+	s.gs = colGrow(s.gs, len(v.dict))
 	clear(s.ranks)
 	used := s.codes[:0]
 	for r, code := range v.ints[:n] {
 		if s.ranks[code] == 0 && !(v.nulls != nil && v.nulls[r]) {
 			s.ranks[code] = 1
+			var ok bool
+			if s.gs[code], ok = newGermanStringHeader(v.dict[code].text); !ok {
+				s.codes = used
+				return false
+			}
 			if used = append(used, code); len(used) > 64 && len(used) > n/2 {
 				s.codes = used
 				return false
 			}
 		}
 	}
-	slices.SortFunc(used, func(a, b int64) int { return bytes.Compare(v.dict[a].text, v.dict[b].text) })
+	gs := s.gs
+	slices.SortFunc(used, func(a, b int64) int {
+		return compareGermanHeader(gs[a], gs[b], v.dict[a].text, v.dict[b].text)
+	})
 	rank := int64(0)
 	for i, code := range used {
-		if i > 0 && !bytes.Equal(v.dict[code].text, v.dict[used[i-1]].text) {
+		if i > 0 && !equalGermanHeader(gs[code], gs[used[i-1]], v.dict[code].text, v.dict[used[i-1]].text) {
 			rank++
 		}
 		s.ranks[code] = rank
@@ -304,7 +357,24 @@ func (s *colSort) compare(a, b int32, from, to int) int {
 		c := 0
 		switch key.typ.kind {
 		case colText:
-			c = bytes.Compare(v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
+			if k < len(s.rowOK) && s.rowOK[k] {
+				rgs := s.rowGS[k]
+				ga, gb := rgs[a], rgs[b]
+				if ga.length <= germanInlineLimit && gb.length <= germanInlineLimit {
+					c = compareGermanHeader(ga, gb, nil, nil)
+				} else {
+					pa, pb := ga.PrefixUint32BE(), gb.PrefixUint32BE()
+					if pa < pb {
+						c = -1
+					} else if pa > pb {
+						c = 1
+					} else {
+						c = compareGermanHeader(ga, gb, v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
+					}
+				}
+			} else {
+				c = bytes.Compare(v.dict[v.ints[a]].text, v.dict[v.ints[b]].text)
+			}
 		case colAvg:
 			c = colCompareAvg(v.ints[a], v.aux[a], v.ints[b], v.aux[b])
 		default:
@@ -330,5 +400,9 @@ func (s *colSort) same(i, j, n int) bool {
 }
 
 func (s *colSort) bytes() int64 {
-	return int64(16*(cap(s.items)+cap(s.spare)) + 8*(cap(s.ranks)+cap(s.codes)))
+	total := int64(16*(cap(s.items)+cap(s.spare)+cap(s.gs)) + 8*(cap(s.ranks)+cap(s.codes)))
+	for i := range s.rowGS {
+		total += int64(16 * cap(s.rowGS[i]))
+	}
+	return total
 }

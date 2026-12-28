@@ -132,7 +132,7 @@ func (dst *CDEDictColumn) Encode(rows [][]byte, nulls []uint8) error {
 			code := sl - 1
 			lo := dst.DictOffsets[code]
 			hi := dst.DictOffsets[code+1]
-			if bytes.Equal(dst.DictData[lo:hi], row) {
+			if bytesEqual4(dst.DictData[lo:hi], row) {
 				dst.Codes[i] = code
 				found = true
 				break
@@ -203,13 +203,21 @@ func (d *CDEDictColumn) PrepareEq(needle []byte, scratch *CDEDictFilterScratch) 
 	}
 	dl := d.DictLen()
 	scratch.ensure(dl)
+	needleGS, needleOK := newGermanStringAt(needle, 0, 0)
 	for code := range dl {
 		lo := d.DictOffsets[code]
 		hi := d.DictOffsets[code+1]
 		if hi < lo || int(hi) > len(d.DictData) {
 			return ErrCDEInvalidInput
 		}
-		if bytes.Equal(d.DictData[lo:hi], needle) {
+		entry := d.DictData[lo:hi]
+		var eq bool
+		if needleOK {
+			eq = needleGS.EqualBytes(entry, needle)
+		} else {
+			eq = bytes.Equal(entry, needle)
+		}
+		if eq {
 			scratch.Allow[code] = 1
 			scratch.Mask[code>>6] |= uint64(1) << (uint(code) & 63)
 			scratch.MatchCount++
@@ -223,13 +231,15 @@ func (d *CDEDictColumn) PrepareEq(needle []byte, scratch *CDEDictFilterScratch) 
 // PrepareEqFirstMatch finds the single dictionary code matching needle in O(|dict|).
 func (d *CDEDictColumn) FindEqCode(needle []byte) (uint32, bool, error) {
 	dl := d.DictLen()
+	needleGS, needleOK := newGermanStringAt(needle, 0, 0)
 	for code := range dl {
 		lo := d.DictOffsets[code]
 		hi := d.DictOffsets[code+1]
 		if hi < lo || int(hi) > len(d.DictData) {
 			return 0, false, ErrCDEInvalidInput
 		}
-		if bytes.Equal(d.DictData[lo:hi], needle) {
+		entry := d.DictData[lo:hi]
+		if (needleOK && needleGS.EqualBytes(entry, needle)) || (!needleOK && bytes.Equal(entry, needle)) {
 			return uint32(code), true, nil
 		}
 	}
@@ -247,6 +257,7 @@ func (d *CDEDictColumn) PrepareLike(pattern []byte, scratch *CDEDictFilterScratc
 	scratch.ensure(dl)
 	// Specialize the three hottest ClickBench LIKE shapes: %sub%, pre%, %suf.
 	mode, lit := cdeClassifyLike(pattern)
+	litGS, litOK := newGermanStringAt(lit, 0, 0)
 	for code := range dl {
 		lo := d.DictOffsets[code]
 		hi := d.DictOffsets[code+1]
@@ -259,13 +270,17 @@ func (d *CDEDictColumn) PrepareLike(pattern []byte, scratch *CDEDictFilterScratc
 		case cdeLikeAll:
 			ok = true
 		case cdeLikeExact:
-			ok = bytes.Equal(entry, lit)
+			if litOK {
+				ok = litGS.EqualBytes(entry, lit)
+			} else {
+				ok = bytes.Equal(entry, lit)
+			}
 		case cdeLikePrefix:
-			ok = bytes.HasPrefix(entry, lit)
+			ok = bytesHasPrefix4(entry, lit)
 		case cdeLikeSuffix:
-			ok = bytes.HasSuffix(entry, lit)
+			ok = bytesHasSuffix4(entry, lit)
 		case cdeLikeContains:
-			ok = bytes.Contains(entry, lit)
+			ok = textIndex(entry, lit) >= 0
 		default:
 			ok = cdeMatchLikeGeneric(entry, pattern)
 		}
@@ -868,7 +883,7 @@ func (s *CDEDictJoinScratch) prepare(left, right *CDEDictColumn) error {
 			lc := sl - 1
 			llo := left.DictOffsets[lc]
 			lhi := left.DictOffsets[lc+1]
-			if bytes.Equal(left.DictData[llo:lhi], key) {
+			if bytesEqual4(left.DictData[llo:lhi], key) {
 				mapped = lc
 				break
 			}

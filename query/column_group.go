@@ -1,8 +1,6 @@
 package query
 
 import (
-	"bytes"
-
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -111,12 +109,13 @@ type colAgg struct {
 	typ      colType
 	kept     *colCollect // of an aggregate that keeps its inputs
 
-	acc   []int64
-	count []int64 // non-NULL inputs
-	nulls []bool
-	best  []colString
-	seen  colIDs
-	ids   [2][]int64
+	acc    []int64
+	count  []int64 // non-NULL inputs
+	nulls  []bool
+	best   []colString
+	bestGS []germanString
+	seen   colIDs
+	ids    [2][]int64
 }
 
 // colGrouping folds batches into groups. Its result has a column per key,
@@ -151,7 +150,7 @@ func (g *colGrouping) reset(run *colRun) {
 	for i := range g.aggs {
 		a := &g.aggs[i]
 		clear(a.best)
-		a.acc, a.count, a.best = a.acc[:0], a.count[:0], a.best[:0]
+		a.acc, a.count, a.best, a.bestGS = a.acc[:0], a.count[:0], a.best[:0], a.bestGS[:0]
 		a.seen.reset()
 		if a.kept != nil {
 			a.kept.reset(run)
@@ -170,6 +169,7 @@ func (g *colGrouping) grow(n int) {
 			a.acc, a.count = append(a.acc, 0), append(a.count, 0)
 			if a.typ.dictionary() {
 				a.best = append(a.best, colString{})
+				a.bestGS = append(a.bestGS, germanString{})
 			}
 		}
 	}
@@ -190,7 +190,7 @@ func (g *colGrouping) add(run *colRun, b *colBatch) error {
 	}
 	for i := range g.aggs {
 		a := &g.aggs[i]
-		size += a.seen.bytes() + int64(8*(cap(a.acc)+cap(a.count))+48*cap(a.best))
+		size += a.seen.bytes() + int64(8*(cap(a.acc)+cap(a.count))+48*cap(a.best)+16*cap(a.bestGS))
 		if a.kept != nil {
 			size += a.kept.bytes()
 		}
@@ -339,9 +339,25 @@ func (a *colAgg) fold(g *colGrouping, gid int32, x, count int64, text colString)
 		a.acc[gid] = sum
 	case sqlast.AggMin, sqlast.AggMax:
 		if a.typ.kind == colText {
-			c := bytes.Compare(text.text, a.best[gid].text)
-			if first || c != 0 && c < 0 == (a.kind == sqlast.AggMin) {
+			if first {
 				a.best[gid] = g.arena.copyColString(text)
+				var ok bool
+				if a.bestGS[gid], ok = newGermanStringHeader(text.text); !ok {
+					return errColumnPlan
+				}
+			} else {
+				// curGS stores offset=0 for >12B strings, so passing a.best[gid].text
+				// as arena only reads bytes [4:] on length/prefix tie.
+				curGS := a.bestGS[gid]
+				c := curGS.CompareBytes(text.text, a.best[gid].text)
+				// c compares best vs text; replace when text beats best.
+				if c != 0 && (c > 0) == (a.kind == sqlast.AggMin) {
+					a.best[gid] = g.arena.copyColString(text)
+					var ok bool
+					if a.bestGS[gid], ok = newGermanStringHeader(text.text); !ok {
+						return errColumnPlan
+					}
+				}
 			}
 		} else if first || x < a.acc[gid] == (a.kind == sqlast.AggMin) {
 			a.acc[gid] = x

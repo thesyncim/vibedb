@@ -169,7 +169,13 @@ func (pa *columnarGroupTable) comparePostOrder(ea *columnarGroupEntry,
 			if !ka.isNull && !kb.isNull && (ka.typ != kb.typ || ka.scale != kb.scale) {
 				return 0, false
 			}
-			if c := ka.compare(kb, pa.arena, pb.arena, ord.dir); c != 0 {
+			var c int
+			if !ka.isNull && !kb.isNull && ka.typ == columnbatch.TypeBytes {
+				c = applyOrderDir(pa.keyStrs[ea.keyStart+pc.slot].Compare(pb.keyStrs[eb.keyStart+pc.slot], pa.arena, pb.arena), ord.dir)
+			} else {
+				c = ka.compare(kb, pa.arena, pb.arena, ord.dir)
+			}
+			if c != 0 {
 				return c, true
 			}
 		} else {
@@ -324,8 +330,8 @@ func (p *plan) materializeGroupPartsPostOrder(
 		entry := &pt.entries[int(uint32(ref))]
 		for ci, pc := range p.columns {
 			if pc.agg == aggNone && pc.slot >= 0 {
-				kv := &pt.keys[entry.keyStart+pc.slot]
-				r.Columns[ci].Cells[rowOut] = kv.cell(pt.arena, r)
+				idx := entry.keyStart + pc.slot
+				r.Columns[ci].Cells[rowOut] = pt.keyCell(idx, r)
 			} else {
 				cell, err := pt.aggs[entry.aggStart+ci].finalizeCell(&e.Workspace, r)
 				if err != nil {
