@@ -86,7 +86,8 @@ func VerifyAMD64Code(code []byte) error {
 	prevLoopInc4 := -1
 	prevLoopCopy := -1
 	prevLoopAdd3 := -1
-	validLoopCmps := make(map[int]bool, 4)
+	var loopCmpsInline [4]int
+	validLoopCmps := loopCmpsInline[:0]
 
 	pos := 0
 	for pos < len(code)-1 {
@@ -401,10 +402,10 @@ func VerifyAMD64Code(code []byte) error {
 				inst.clobMask = 1 << rm
 			}
 			if op == 0x39 && rm == x64RSI && reg == x64R8 && prevLoopInc1 == start-4 {
-				validLoopCmps[start] = true
+				validLoopCmps = append(validLoopCmps, start)
 			}
 			if op == 0x39 && rm == x64R9 && reg == x64R8 && prevLoopAdd3 == start-4 && prevLoopCopy == start-7 && prevLoopInc4 == start-11 {
-				validLoopCmps[start] = true
+				validLoopCmps = append(validLoopCmps, start)
 			}
 		case 0x83: // ADD rm, imm8 (1x or 4x loop step, or +3 bound check)
 			if mod != 3 || ((m>>3)&7) != 0 || !x64AllowedReg(rm) || rm == x64RDI || pos >= len(code)-1 {
@@ -550,7 +551,14 @@ func VerifyAMD64Code(code []byte) error {
 		}
 		if ins.isBack {
 			backCount++
-			if backCount > 2 || !ins.isJL || !validLoopCmps[ins.pc-3] {
+			isValidCmp := false
+			for _, pc := range validLoopCmps {
+				if pc == ins.pc-3 {
+					isValidCmp = true
+					break
+				}
+			}
+			if backCount > 2 || !ins.isJL || !isValidCmp {
 				return fmt.Errorf("%w: pc=%d unguarded or excessive backward branch", ErrVerifyRejected, ins.pc)
 			}
 		}

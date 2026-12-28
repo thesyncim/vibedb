@@ -59,7 +59,7 @@ type DeltaOverlay struct {
 
 	// Overlay node additions and metadata amendments.
 	addedNodes   []NodeMeta
-	amendedNodes map[uint32]NodeMeta
+	amendedNodes u32NodeMetaMap
 
 	// Precomputed base-tree and overlay-parent attachments for overlay-added nodes.
 	// addedNodeBaseAnc[id-baseNodeCount] stores the effective base ancestor in
@@ -74,32 +74,39 @@ type DeltaOverlay struct {
 	addedNodeBaseAnc     []uint32
 	addedNodeParent      []uint32
 	addedByBaseAnc       []addedAncestorEntry
-	addedBaseAncExplicit map[uint32]uint32
+	addedBaseAncExplicit u32U32Map
 
-	// Added adjacency lists keyed by dense NodeID.
-	addedOut map[uint32][]CSREdge
-	addedIn  map[uint32][]CSREdge
+	// Added adjacency lists flattened into contiguous pointer-free CSR slabs.
+	addedOutIdx  u32RangeMap
+	addedOutData []CSREdge
+	addedInIdx   u32RangeMap
+	addedInData  []CSREdge
 
 	// Per-EdgeType fixed-width payload schema (inherited from base plus any
 	// overlay-configured widths) and canonical shared 3-index payload slices
 	// parallel to addedOut / addedIn (allocated only for nodes with payloads).
-	payloadWidths    [256]uint8
-	addedOutPayloads map[uint32][][]byte
-	addedInPayloads  map[uint32][][]byte
+	payloadWidths        [256]uint8
+	addedOutPayloadsIdx  u32RangeMap
+	addedOutPayloadsData [][]byte
+	addedInPayloadsIdx   u32RangeMap
+	addedInPayloadsData  [][]byte
 
 	// Added provenance spans (SpanID = base.SpanCount() + index).
 	addedSpans []ProvenanceSpan
 
-	// Added contextual 3-ary hyperedges keyed by Context NodeID.
-	addedHypers map[uint32][]HyperTuple
+	// Added contextual 3-ary hyperedges flattened by Context NodeID.
+	addedHypersIdx  u32RangeMap
+	addedHypersData []HyperTuple
 
 	// Explicitly tagged non-contiguous multi-span DocSpans attached to amended
 	// or added nodes, plus optional overlay dense doc-ordinal table.
-	extraDocSpans  map[uint32][]DocSpanRange
-	overlayDocOrds []uint32
+	extraDocSpansIdx  u32RangeMap
+	extraDocSpansData []DocSpanRange
+	overlayDocOrds    []uint32
 
-	// Optional cold payload overrides keyed by NodeID.
-	coldOverrides map[uint32][]byte
+	// Optional cold payload overrides flattened by NodeID.
+	coldOverridesIdx  u32RangeMap
+	coldOverridesData []byte
 }
 
 // Pin acquires a lock-free pin on d preventing Close from releasing d's pin on
@@ -267,8 +274,7 @@ func (d *DeltaOverlay) AddedHypers(contextID uint32) []HyperTuple {
 	if d == nil {
 		return nil
 	}
-	s := d.addedHypers[contextID]
-	return s[:len(s):len(s)]
+	return d.addedHyperSlice(contextID)
 }
 
 // ExtraDocSpans returns the read-only slice of additional non-contiguous doc spans for id.
@@ -276,8 +282,61 @@ func (d *DeltaOverlay) ExtraDocSpans(id uint32) []DocSpanRange {
 	if d == nil {
 		return nil
 	}
-	s := d.extraDocSpans[id]
-	return s[:len(s):len(s)]
+	return d.extraDocSpanSlice(id)
+}
+
+func (d *DeltaOverlay) addedOutSlice(id uint32) []CSREdge {
+	off, ln, ok := d.addedOutIdx.get(id)
+	if !ok || ln == 0 {
+		return nil
+	}
+	end := off + uint64(ln)
+	return d.addedOutData[off:end:end]
+}
+
+func (d *DeltaOverlay) addedInSlice(id uint32) []CSREdge {
+	off, ln, ok := d.addedInIdx.get(id)
+	if !ok || ln == 0 {
+		return nil
+	}
+	end := off + uint64(ln)
+	return d.addedInData[off:end:end]
+}
+
+func (d *DeltaOverlay) addedOutPayloadSlice(id uint32) [][]byte {
+	off, ln, ok := d.addedOutPayloadsIdx.get(id)
+	if !ok || ln == 0 {
+		return nil
+	}
+	end := off + uint64(ln)
+	return d.addedOutPayloadsData[off:end:end]
+}
+
+func (d *DeltaOverlay) addedInPayloadSlice(id uint32) [][]byte {
+	off, ln, ok := d.addedInPayloadsIdx.get(id)
+	if !ok || ln == 0 {
+		return nil
+	}
+	end := off + uint64(ln)
+	return d.addedInPayloadsData[off:end:end]
+}
+
+func (d *DeltaOverlay) addedHyperSlice(id uint32) []HyperTuple {
+	off, ln, ok := d.addedHypersIdx.get(id)
+	if !ok || ln == 0 {
+		return nil
+	}
+	end := off + uint64(ln)
+	return d.addedHypersData[off:end:end]
+}
+
+func (d *DeltaOverlay) extraDocSpanSlice(id uint32) []DocSpanRange {
+	off, ln, ok := d.extraDocSpansIdx.get(id)
+	if !ok || ln == 0 {
+		return nil
+	}
+	end := off + uint64(ln)
+	return d.extraDocSpansData[off:end:end]
 }
 
 func (d *DeltaOverlay) nodeHasDelta(id uint32) bool {
@@ -325,8 +384,8 @@ func (d *DeltaOverlay) outDegreeEstimate(id uint32) uint64 {
 	if id < d.baseNodeCount && len(d.base.outOffsets) > 0 {
 		deg += d.base.outOffsets[id+1] - d.base.outOffsets[id]
 	}
-	if added := d.addedOut[id]; len(added) > 0 {
-		deg += uint64(len(added))
+	if _, ln, ok := d.addedOutIdx.get(id); ok {
+		deg += uint64(ln)
 	}
 	return deg
 }
@@ -336,8 +395,8 @@ func (d *DeltaOverlay) inDegreeEstimate(id uint32) uint64 {
 	if id < d.baseNodeCount && len(d.base.inOffsets) > 0 {
 		deg += d.base.inOffsets[id+1] - d.base.inOffsets[id]
 	}
-	if added := d.addedIn[id]; len(added) > 0 {
-		deg += uint64(len(added))
+	if _, ln, ok := d.addedInIdx.get(id); ok {
+		deg += uint64(ln)
 	}
 	return deg
 }
@@ -352,7 +411,7 @@ func (d *DeltaOverlay) nodeTreeLinkUnpinned(id uint32) (TreeLink, bool) {
 	if id >= d.baseNodeCount {
 		return d.addedNodes[id-d.baseNodeCount].Tree, true
 	}
-	if m, ok := d.amendedNodes[id]; ok {
+	if m, ok := d.amendedNodes.get(id); ok {
 		return m.Tree, true
 	}
 	return d.base.treeLinks[id], true

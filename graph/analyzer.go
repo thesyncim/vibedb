@@ -349,7 +349,7 @@ func (r *MemoryReader) sealImage() (*VGraphReader, error) {
 		}
 	}
 	for ctx := range NodeID(len(r.nodes)) {
-		for _, h := range r.hypers[ctx] {
+		for _, h := range r.hypers.get(ctx) {
 			if err := b.AddHyper(h); err != nil {
 				return nil, err
 			}

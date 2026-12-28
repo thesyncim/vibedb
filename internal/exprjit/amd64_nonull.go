@@ -290,7 +290,21 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 			loadNode(x64RAX, int(n.A))
 			loadNode(x64RCX, int(n.B))
 			a.cmpRR(x64RAX, x64RCX)
-			cond := map[Op]uint8{OpEq: x64CondE, OpNe: x64CondNE, OpLt: x64CondL, OpLe: x64CondLE, OpGt: x64CondG, OpGe: x64CondGE}[n.Op]
+			var cond uint8
+			switch n.Op {
+			case OpEq:
+				cond = x64CondE
+			case OpNe:
+				cond = x64CondNE
+			case OpLt:
+				cond = x64CondL
+			case OpLe:
+				cond = x64CondLE
+			case OpGt:
+				cond = x64CondG
+			case OpGe:
+				cond = x64CondGE
+			}
 			a.setCC(cond, x64RAX)
 			storeNode(i, x64RAX)
 		case OpBetween:

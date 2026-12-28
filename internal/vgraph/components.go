@@ -174,7 +174,7 @@ func (base *Reader) outCursor(delta *DeltaOverlay, u uint32) outCursor {
 			c.baseStart = bs
 			c.tomb = delta.outTombstones
 		}
-		c.added = delta.addedOut[u]
+		c.added = delta.addedOutSlice(u)
 		return c
 	}
 	if base == nil || u >= base.header.NodeCount || len(base.outOffsets) == 0 {

@@ -57,7 +57,7 @@ type MemoryBuilder struct {
 	inPayloads       [][][]byte
 	payloadEdgeCount uint64
 	spans            []Span
-	hypers           map[NodeID][]HyperTuple
+	hypers           u32HyperMap
 	hyperCount       uint64
 	cold             [][]byte
 	docSpans         []uint32
@@ -72,7 +72,6 @@ func NewMemoryBuilder(generation uint64) *MemoryBuilder {
 	return &MemoryBuilder{
 		generation: generation,
 		hashSeed:   vgraph.DefaultHashSeed,
-		hypers:     make(map[NodeID][]HyperTuple),
 	}
 }
 
@@ -302,7 +301,7 @@ func (b *MemoryBuilder) AddHyper(h HyperTuple) error {
 	if b.hyperCount >= math.MaxUint32 {
 		return fmt.Errorf("%w: hyper tuple capacity exhausted", ErrInvalidNodeID)
 	}
-	b.hypers[h.Context] = append(b.hypers[h.Context], h)
+	b.hypers.appendTuple(h)
 	b.hyperCount++
 	return nil
 }
@@ -345,7 +344,7 @@ func (b *MemoryBuilder) Build() (*MemoryReader, error) {
 		outPayloads:   b.outPayloads,
 		inPayloads:    b.inPayloads,
 		spans:         b.spans,
-		hypers:        b.hypers,
+		hypers:        b.hypers.freeze(b.hyperCount),
 		edgeCount:     b.edgeCount,
 		hashSeed:      b.hashSeed,
 		cold:          b.cold,
@@ -359,7 +358,7 @@ func (b *MemoryBuilder) Build() (*MemoryReader, error) {
 	b.outPayloads = nil
 	b.inPayloads = nil
 	b.spans = nil
-	b.hypers = nil
+	b.hypers = u32HyperMap{}
 	b.cold = nil
 	b.docSpans = nil
 	b.onClose = nil
@@ -389,13 +388,21 @@ func (b *MemoryBuilder) validate() error {
 			}
 		}
 	}
-	for ctx, tuples := range b.hypers {
+	var spanErr error
+	b.hypers.forEach(func(ctx NodeID, tuples []HyperTuple) {
+		if spanErr != nil {
+			return
+		}
 		for _, h := range tuples {
 			if h.Span != InvalidSpanID && uint32(h.Span) >= nSpans {
-				return fmt.Errorf("%w: hyper tuple context %d references span %d (spans=%d)",
+				spanErr = fmt.Errorf("%w: hyper tuple context %d references span %d (spans=%d)",
 					ErrInvalidSpanID, ctx, h.Span, nSpans)
+				return
 			}
 		}
+	})
+	if spanErr != nil {
+		return spanErr
 	}
 	return nil
 }
@@ -425,7 +432,7 @@ type MemoryReader struct {
 	outPayloads   [][][]byte
 	inPayloads    [][][]byte
 	spans         []Span
-	hypers        map[NodeID][]HyperTuple
+	hypers        hyperCSR
 	cold          [][]byte
 	docSpans      []uint32
 	edgeCount     uint64
@@ -522,7 +529,7 @@ func (r *MemoryReader) HyperByContextInto(contextID NodeID, filter HyperFilter, 
 	if r == nil {
 		return dst
 	}
-	for _, h := range r.hypers[contextID] {
+	for _, h := range r.hypers.get(contextID) {
 		if filter.Matches(h) {
 			dst = append(dst, h)
 		}

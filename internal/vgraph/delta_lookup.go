@@ -45,7 +45,7 @@ func (d *DeltaOverlay) NodeMeta(id uint32) (NodeMeta, bool) {
 			d.Unpin()
 			return m, true
 		}
-		if m, ok := d.amendedNodes[id]; ok {
+		if m, ok := d.amendedNodes.get(id); ok {
 			d.Unpin()
 			return m, true
 		}
@@ -191,11 +191,12 @@ func (d *DeltaOverlay) RawColdRecord(id uint32) ([]byte, bool) {
 		return nil, false
 	}
 	if d.nodeHasDelta(id) {
-		if blob, ok := d.coldOverrides[id]; ok {
-			if len(blob) == 0 {
+		if off, ln, ok := d.coldOverridesIdx.get(id); ok {
+			if ln == 0 {
 				return nil, false
 			}
-			return blob[:len(blob):len(blob)], true
+			end := off + uint64(ln)
+			return d.coldOverridesData[off:end:end], true
 		}
 		if id >= d.baseNodeCount {
 			return nil, false
@@ -256,7 +257,7 @@ func (d *DeltaOverlay) DocSpansInto(id uint32, dst []DocSpanRange) []DocSpanRang
 		})
 	}
 	if d.nodeHasDelta(id) {
-		if extra := d.extraDocSpans[id]; len(extra) > 0 {
+		if extra := d.extraDocSpanSlice(id); len(extra) > 0 {
 			dst = append(dst, extra...)
 		}
 	}
@@ -282,7 +283,7 @@ func (d *DeltaOverlay) DocOrdsInto(id uint32, dst []uint32) []uint32 {
 		}, dst)
 	}
 	if d.nodeHasDelta(id) {
-		for _, sp := range d.extraDocSpans[id] {
+		for _, sp := range d.extraDocSpanSlice(id) {
 			dst = d.appendDocRangeOrds(sp, dst)
 		}
 	}
@@ -389,7 +390,7 @@ func (d *DeltaOverlay) HyperByContextInto(contextID uint32, filter HyperFilter, 
 	if !d.nodeHasDelta(contextID) {
 		return dst
 	}
-	if added := d.addedHypers[contextID]; len(added) > 0 {
+	if added := d.addedHyperSlice(contextID); len(added) > 0 {
 		if filterZero {
 			dst = append(dst, added...)
 		} else {
