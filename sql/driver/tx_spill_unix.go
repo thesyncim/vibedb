@@ -22,9 +22,25 @@ const txSpillSupported = true
 // transaction reads zeros instead of faulting, and the range is reused by the
 // next mapping of the same length. Retained address space is therefore the
 // process's peak concurrent spill mapping, not its lifetime total.
+type spillAddrBucket struct {
+	length int
+	addrs  []unsafe.Pointer
+}
+
 var spillAddressPool struct {
 	sync.Mutex
-	free map[int][]unsafe.Pointer
+	free []spillAddrBucket
+}
+
+func appendSpillAddr(buckets *[]spillAddrBucket, length int, addr unsafe.Pointer) {
+	s := *buckets
+	for i := range s {
+		if s[i].length == length {
+			s[i].addrs = append(s[i].addrs, addr)
+			return
+		}
+	}
+	*buckets = append(s, spillAddrBucket{length: length, addrs: []unsafe.Pointer{addr}})
 }
 
 // mapSpillRegion maps length bytes of file at offset shared, read-only unless
@@ -39,10 +55,14 @@ func mapSpillRegion(file *os.File, offset uint64, length int, writable bool) ([]
 		prot |= unix.PROT_WRITE
 	}
 	spillAddressPool.Lock()
-	if list := spillAddressPool.free[length]; len(list) > 0 {
-		addr = list[len(list)-1]
-		spillAddressPool.free[length] = list[:len(list)-1]
-		flags |= unix.MAP_FIXED
+	for i := range spillAddressPool.free {
+		if spillAddressPool.free[i].length == length && len(spillAddressPool.free[i].addrs) > 0 {
+			last := len(spillAddressPool.free[i].addrs) - 1
+			addr = spillAddressPool.free[i].addrs[last]
+			spillAddressPool.free[i].addrs = spillAddressPool.free[i].addrs[:last]
+			flags |= unix.MAP_FIXED
+			break
+		}
 	}
 	spillAddressPool.Unlock()
 	ptr, err := unix.MmapPtr(int(file.Fd()), int64(offset), addr, uintptr(length), prot, flags)
@@ -85,10 +105,7 @@ var txSpillPoisonRetired bool
 
 func releaseSpillAddress(addr unsafe.Pointer, length int) {
 	spillAddressPool.Lock()
-	if spillAddressPool.free == nil {
-		spillAddressPool.free = make(map[int][]unsafe.Pointer)
-	}
-	spillAddressPool.free[length] = append(spillAddressPool.free[length], addr)
+	appendSpillAddr(&spillAddressPool.free, length, addr)
 	spillAddressPool.Unlock()
 }
 
@@ -105,29 +122,28 @@ func DrainSpillAddressPool() error {
 		return nil
 	}
 	var result error
-	var failed map[int][]unsafe.Pointer
-	for length, list := range pending {
-		for _, addr := range list {
-			if err := unix.MunmapPtr(addr, uintptr(length)); err != nil {
+	var failed []spillAddrBucket
+	for _, b := range pending {
+		for _, addr := range b.addrs {
+			if err := unix.MunmapPtr(addr, uintptr(b.length)); err != nil {
 				result = errors.Join(result, err)
-				if failed == nil {
-					failed = make(map[int][]unsafe.Pointer)
-				}
-				failed[length] = append(failed[length], addr)
+				appendSpillAddr(&failed, b.length, addr)
 				continue
 			}
-			if length > 0 {
-				memlife.SubLive(memlife.TagSpill, uint64(length))
+			if b.length > 0 {
+				memlife.SubLive(memlife.TagSpill, uint64(b.length))
 			}
 		}
 	}
 	if len(failed) > 0 {
 		spillAddressPool.Lock()
-		if spillAddressPool.free == nil {
+		if len(spillAddressPool.free) == 0 {
 			spillAddressPool.free = failed
 		} else {
-			for length, list := range failed {
-				spillAddressPool.free[length] = append(spillAddressPool.free[length], list...)
+			for _, b := range failed {
+				for _, addr := range b.addrs {
+					appendSpillAddr(&spillAddressPool.free, b.length, addr)
+				}
 			}
 		}
 		spillAddressPool.Unlock()

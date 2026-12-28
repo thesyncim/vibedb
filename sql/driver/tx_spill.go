@@ -90,18 +90,23 @@ var txSpillPageBytes = uint64(os.Getpagesize())
 // txSpillWriteHook, when set by a test, replaces every spill pwrite.
 var txSpillWriteHook func(file *os.File, b []byte, off int64) (int, error)
 
+type txSpillFreeBucket struct {
+	size uint64
+	offs []uint64
+}
+
 // txSpill is one transaction's scratch file. Its tables' spilled write sets
 // allocate regions from it.
 type txSpill struct {
 	path    string
 	file    *os.File
 	end     uint64
-	free    map[uint64][]uint64
+	free    []txSpillFreeBucket
 	regions []txSpillMapping
 	touched uint64
 	// dirty holds freed ranges that could not be punched: they hold stale
 	// bytes and are cleared before reuse as a hash table.
-	dirty map[uint64]bool
+	dirty uint64Set
 	err   error
 	// keep is set once the file is a committed stage: closing it then
 	// leaves the file for apply or recovery to remove.
@@ -112,7 +117,7 @@ type txSpill struct {
 }
 
 func txSpillPath(catalog string) string {
-	return fmt.Sprintf("%s%s%d-%d", catalog, txSpillSuffix, os.Getpid(), txSpillSequence.Add(1))
+	return catalog + txSpillSuffix + strconv.Itoa(os.Getpid()) + "-" + strconv.FormatUint(txSpillSequence.Add(1), 10)
 }
 
 func openTxSpill(catalog string) (*txSpill, error) {
@@ -227,12 +232,19 @@ func (s *txSpill) mapRange(size uint64, writable bool) (uint64, []byte, error) {
 		return 0, nil, s.fail(fmt.Errorf("region of %d bytes", size))
 	}
 	var off uint64
-	if list := s.free[size]; len(list) > 0 {
-		// A freed range was punched when it was released (releaseTable),
-		// so it reads as zeros unless the file system cannot punch.
-		off = list[len(list)-1]
-		s.free[size] = list[:len(list)-1]
-	} else {
+	reused := false
+	for i := range s.free {
+		if s.free[i].size == size && len(s.free[i].offs) > 0 {
+			// A freed range was punched when it was released (releaseTable),
+			// so it reads as zeros unless the file system cannot punch.
+			last := len(s.free[i].offs) - 1
+			off = s.free[i].offs[last]
+			s.free[i].offs = s.free[i].offs[:last]
+			reused = true
+			break
+		}
+	}
+	if !reused {
 		off = s.end
 		end, carry := bits.Add64(off, size, 0)
 		if carry != 0 || end > uint64(maxInt64) {
@@ -254,10 +266,10 @@ func (s *txSpill) mapRange(size uint64, writable bool) (uint64, []byte, error) {
 		s.release(off, size)
 		return 0, nil, s.fail(err)
 	}
-	if writable && s.dirty[off] {
+	if writable && s.dirty.has(off) {
 		clear(mem)
 	}
-	delete(s.dirty, off)
+	s.dirty.delete(off)
 	s.regions = append(s.regions, txSpillMapping{off: off, mem: mem, writable: writable})
 	return off, mem, nil
 }
@@ -320,17 +332,17 @@ func (s *txSpill) releaseTable(off uint64, mem []byte) bool {
 
 func (s *txSpill) unmapDirty(off uint64, mem []byte) {
 	s.unmap(off, mem)
-	if s.dirty == nil {
-		s.dirty = make(map[uint64]bool)
-	}
-	s.dirty[off] = true
+	s.dirty.add(off)
 }
 
 func (s *txSpill) release(off, size uint64) {
-	if s.free == nil {
-		s.free = make(map[uint64][]uint64)
+	for i := range s.free {
+		if s.free[i].size == size {
+			s.free[i].offs = append(s.free[i].offs, off)
+			return
+		}
 	}
-	s.free[size] = append(s.free[size], off)
+	s.free = append(s.free, txSpillFreeBucket{size: size, offs: []uint64{off}})
 }
 
 // touch accounts mapped bytes read and trims the resident set once enough

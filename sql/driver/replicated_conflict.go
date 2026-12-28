@@ -126,7 +126,7 @@ func EncodeReplicatedConflictProgram(action *sqlast.InsertConflictUpdate, args [
 		bindings = make([][]byte, len(ordinals))
 	}
 	var arena []byte
-	for ordinal, dense := range ordinals {
+	for dense, ordinal := range ordinals {
 		value, err := encodeAssignmentScalar(sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: ordinal}, args)
 		if err != nil {
 			return nil, err

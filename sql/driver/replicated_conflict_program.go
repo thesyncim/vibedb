@@ -30,7 +30,7 @@ type conflictProgramCodec struct {
 	nodes      int
 	params     int
 	usedParams int
-	ordinals   map[int]int
+	ordinals   []int
 }
 
 func (c *conflictProgramCodec) fail() { c.err = errReplicatedConflictProgram }
@@ -137,13 +137,16 @@ func (c *conflictProgramCodec) operand(value sqlast.Operand, excluded bool) sqla
 				c.fail()
 				return sqlast.Operand{}
 			}
-			if c.ordinals == nil {
-				c.ordinals = make(map[int]int)
+			dense := -1
+			for i, o := range c.ordinals {
+				if o == ordinal {
+					dense = i
+					break
+				}
 			}
-			dense, ok := c.ordinals[ordinal]
-			if !ok {
+			if dense < 0 {
 				dense = len(c.ordinals)
-				c.ordinals[ordinal] = dense
+				c.ordinals = append(c.ordinals, ordinal)
 			}
 			ordinal = dense
 		}
@@ -458,7 +461,7 @@ func (c *conflictProgramCodec) predicate(input *sqlast.Expr, depth int) *sqlast.
 	return out
 }
 
-func encodeConflictTemplate(action *sqlast.InsertConflictUpdate, parameterTypes []query.ParameterType) ([]byte, map[int]int, error) {
+func encodeConflictTemplate(action *sqlast.InsertConflictUpdate, parameterTypes []query.ParameterType) ([]byte, []int, error) {
 	if !ReplicatedConflictProgram(action) {
 		return nil, nil, errReplicatedConflictProgram
 	}
@@ -504,7 +507,7 @@ func encodeConflictTemplate(action *sqlast.InsertConflictUpdate, parameterTypes 
 	}
 	binary.LittleEndian.PutUint16(c.data[2:4], uint16(len(c.ordinals)))
 	types := make([]byte, len(c.ordinals))
-	for ordinal, dense := range c.ordinals {
+	for dense, ordinal := range c.ordinals {
 		if ordinal < len(parameterTypes) {
 			if parameterTypes[ordinal] >= query.ParameterTypeInvalid {
 				return nil, nil, errReplicatedConflictProgram

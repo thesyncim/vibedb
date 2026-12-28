@@ -248,10 +248,37 @@ func errorTreeAcyclic(root error) bool {
 	// two states distinguishes a real cycle from a shared errors.Join subtree.
 	var inlineState [inlineCap]stateEntry
 	inlineN := 0
-	var state map[errorHeader]uint8
+	var state []stateEntry
+	stateUsed := 0
+	hashErrID := func(id errorHeader) uint64 {
+		return pgMix64(uint64(id.typ) ^ pgMix64(uint64(id.data)))
+	}
+	insertSlot := func(table []stateEntry, id errorHeader, st uint8) bool {
+		mask := len(table) - 1
+		idx := int(hashErrID(id)) & mask
+		for {
+			if table[idx].st == 0 {
+				table[idx] = stateEntry{id: id, st: st}
+				return true
+			}
+			if table[idx].id == id {
+				table[idx].st = st
+				return false
+			}
+			idx = (idx + 1) & mask
+		}
+	}
 	getState := func(id errorHeader) uint8 {
 		if state != nil {
-			return state[id]
+			mask := len(state) - 1
+			idx := int(hashErrID(id)) & mask
+			for state[idx].st != 0 {
+				if state[idx].id == id {
+					return state[idx].st
+				}
+				idx = (idx + 1) & mask
+			}
+			return 0
 		}
 		for i := 0; i < inlineN; i++ {
 			if inlineState[i].id == id {
@@ -262,7 +289,18 @@ func errorTreeAcyclic(root error) bool {
 	}
 	setState := func(id errorHeader, st uint8) {
 		if state != nil {
-			state[id] = st
+			if (stateUsed+1)*4 >= len(state)*3 {
+				grown := make([]stateEntry, len(state)*2)
+				for i := range state {
+					if state[i].st != 0 {
+						insertSlot(grown, state[i].id, state[i].st)
+					}
+				}
+				state = grown
+			}
+			if insertSlot(state, id, st) {
+				stateUsed++
+			}
 			return
 		}
 		for i := 0; i < inlineN; i++ {
@@ -276,11 +314,15 @@ func errorTreeAcyclic(root error) bool {
 			inlineN++
 			return
 		}
-		state = make(map[errorHeader]uint8, inlineCap*2)
+		state = make([]stateEntry, inlineCap*4)
 		for i := 0; i < inlineN; i++ {
-			state[inlineState[i].id] = inlineState[i].st
+			if insertSlot(state, inlineState[i].id, inlineState[i].st) {
+				stateUsed++
+			}
 		}
-		state[id] = st
+		if insertSlot(state, id, st) {
+			stateUsed++
+		}
 	}
 	visited := 0
 	for len(stack) != 0 {

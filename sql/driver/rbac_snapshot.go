@@ -231,12 +231,8 @@ func (s RBACCatalogSnapshot) Validate() error {
 			return fmt.Errorf("%w: role %q is in a membership cycle", ErrRoleCycle, name)
 		}
 	}
-	type grantKey struct {
-		grantee string
-		kind    RBACObjectKind
-		obj     string
-	}
-	seenGrants := make(map[grantKey]struct{}, len(s.Grants))
+	seenGrants := bytemap.NewSet(len(s.Grants))
+	var grantBuf []byte
 	for _, g := range s.Grants {
 		if g.Grantee != sqlast.PublicRole {
 			if !roleMap.Has(byteview.Bytes(g.Grantee)) {
@@ -252,11 +248,14 @@ func (s RBACCatalogSnapshot) Validate() error {
 		if g.Privileges == 0 || g.Privileges&^uint8(sqlast.PrivAllAny) != 0 {
 			return fmt.Errorf("vibedb: invalid SQL RBAC privilege bitmask %d", g.Privileges)
 		}
-		k := grantKey{grantee: g.Grantee, kind: g.ObjectKind, obj: g.ObjectName}
-		if _, dup := seenGrants[k]; dup {
+		grantBuf = append(grantBuf[:0], g.Grantee...)
+		grantBuf = append(grantBuf, 0)
+		grantBuf = append(grantBuf, g.ObjectKind...)
+		grantBuf = append(grantBuf, 0)
+		grantBuf = append(grantBuf, g.ObjectName...)
+		if !seenGrants.Add(grantBuf) {
 			return fmt.Errorf("vibedb: duplicate SQL RBAC grant for (%q, %s, %q)", g.Grantee, g.ObjectKind, g.ObjectName)
 		}
-		seenGrants[k] = struct{}{}
 	}
 	for _, dp := range s.DefaultPrivileges {
 		if dp.OwnerRole != "" {

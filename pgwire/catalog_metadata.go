@@ -1,10 +1,10 @@
 package pgwire
 
 import (
-	"fmt"
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -462,7 +462,7 @@ func allocateCatalogName(base, sep string, exists func(string) bool) string {
 		return base
 	}
 	for suffix := 1; ; suffix++ {
-		cand := fmt.Sprintf("%s%s%d", base, sep, suffix)
+		cand := base + sep + strconv.Itoa(suffix)
 		if !exists(cand) {
 			return cand
 		}
@@ -477,7 +477,7 @@ func (r *catalogMetadataRegistry) allocateOwnedSequenceNameLocked(tableName, col
 }
 
 func (r *catalogMetadataRegistry) allocateUniqueNameLocked(tm *catalogTableMeta, tableName string, cols []string) string {
-	base := fmt.Sprintf("%s_%s_key", tableName, strings.Join(cols, "_"))
+	base := tableName + "_" + strings.Join(cols, "_") + "_key"
 	return allocateCatalogName(base, "", func(cand string) bool {
 		return slices.ContainsFunc(tm.Uniques, func(u catalogUniqueMeta) bool { return u.Name == cand })
 	})
@@ -494,7 +494,7 @@ func (r *catalogMetadataRegistry) allocateCheckNameLocked(tm *catalogTableMeta, 
 }
 
 func (r *catalogMetadataRegistry) allocateForeignKeyNameLocked(tm *catalogTableMeta, tableName string, cols []string) string {
-	base := fmt.Sprintf("%s_%s_fkey", tableName, strings.Join(cols, "_"))
+	base := tableName + "_" + strings.Join(cols, "_") + "_fkey"
 	return allocateCatalogName(base, "_", func(cand string) bool {
 		return slices.ContainsFunc(tm.ForeignKeys, func(fk catalogForeignKeyMeta) bool { return fk.Name == cand })
 	})
@@ -552,7 +552,7 @@ func (r *catalogMetadataRegistry) addColumnToTableLocked(tableName string, tm *c
 			dt = "BIGINT"
 		}
 		r.putSequenceLocked(buildCatalogSequenceMeta(seqName, sqlast.SequenceOptions{}, dt, tableName, colName))
-		cm.DefaultSQL = fmt.Sprintf("nextval('%s'::regclass)", seqName)
+		cm.DefaultSQL = "nextval('" + seqName + "'::regclass)"
 	}
 	if col.Identity != sqlast.IdentityNone {
 		seqName := r.allocateOwnedSequenceNameLocked(tableName, colName)
@@ -726,7 +726,7 @@ func (r *catalogMetadataRegistry) applyAlterTableLocked(at *sqlast.AlterTableStm
 			cols := pathsToColumnNames(at.UniqueColumns)
 			name := at.NewName
 			if name == "" {
-				name = fmt.Sprintf("%s_%s_key", at.Table, strings.Join(cols, "_"))
+				name = at.Table + "_" + strings.Join(cols, "_") + "_key"
 			}
 			tm.Uniques = append(tm.Uniques, catalogUniqueMeta{Name: name, Columns: cols})
 		} else if at.ForeignKey != nil {

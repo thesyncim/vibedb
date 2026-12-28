@@ -67,7 +67,7 @@ type seenSelects struct {
 	first  *SelectStmt
 	inline [8]*SelectStmt
 	n      uint8
-	m      map[*SelectStmt]bool
+	extra  []*SelectStmt
 }
 
 func (v *seenSelects) mark(s *SelectStmt) bool {
@@ -76,13 +76,6 @@ func (v *seenSelects) mark(s *SelectStmt) bool {
 	}
 	if v.first == nil {
 		v.first = s
-		return true
-	}
-	if v.m != nil {
-		if v.m[s] {
-			return false
-		}
-		v.m[s] = true
 		return true
 	}
 	for i := uint8(0); i < v.n; i++ {
@@ -95,31 +88,35 @@ func (v *seenSelects) mark(s *SelectStmt) bool {
 		v.n++
 		return true
 	}
-	v.m = make(map[*SelectStmt]bool, len(v.inline)*2)
-	for i := uint8(0); i < v.n; i++ {
-		v.m[v.inline[i]] = true
+	for _, existing := range v.extra {
+		if existing == s {
+			return false
+		}
 	}
-	v.m[s] = true
+	v.extra = append(v.extra, s)
 	return true
 }
 
+type inlineMapEntry[K comparable, V any] struct {
+	key K
+	val V
+}
+
 type inlineMap[K comparable, V any] struct {
-	inline [8]struct {
-		key K
-		val V
-	}
-	n uint8
-	m map[K]V
+	inline [8]inlineMapEntry[K, V]
+	n      uint8
+	extra  []inlineMapEntry[K, V]
 }
 
 func (im *inlineMap[K, V]) get(key K) (V, bool) {
-	if im.m != nil {
-		v, ok := im.m[key]
-		return v, ok
-	}
 	for i := uint8(0); i < im.n; i++ {
 		if im.inline[i].key == key {
 			return im.inline[i].val, true
+		}
+	}
+	for i := range im.extra {
+		if im.extra[i].key == key {
+			return im.extra[i].val, true
 		}
 	}
 	var zero V
@@ -127,10 +124,6 @@ func (im *inlineMap[K, V]) get(key K) (V, bool) {
 }
 
 func (im *inlineMap[K, V]) set(key K, val V) {
-	if im.m != nil {
-		im.m[key] = val
-		return
-	}
 	for i := uint8(0); i < im.n; i++ {
 		if im.inline[i].key == key {
 			im.inline[i].val = val
@@ -138,16 +131,17 @@ func (im *inlineMap[K, V]) set(key K, val V) {
 		}
 	}
 	if int(im.n) < len(im.inline) {
-		im.inline[im.n].key = key
-		im.inline[im.n].val = val
+		im.inline[im.n] = inlineMapEntry[K, V]{key: key, val: val}
 		im.n++
 		return
 	}
-	im.m = make(map[K]V, len(im.inline)*2)
-	for i := uint8(0); i < im.n; i++ {
-		im.m[im.inline[i].key] = im.inline[i].val
+	for i := range im.extra {
+		if im.extra[i].key == key {
+			im.extra[i].val = val
+			return
+		}
 	}
-	im.m[key] = val
+	im.extra = append(im.extra, inlineMapEntry[K, V]{key: key, val: val})
 }
 
 type selectWalk struct {

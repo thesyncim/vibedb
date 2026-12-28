@@ -724,7 +724,7 @@ func (c *conn) keepTable(spare *txTable) {
 type closedSnapSet struct {
 	inline   [8]*durable.Snapshot
 	n        int
-	overflow map[*durable.Snapshot]struct{}
+	overflow []*durable.Snapshot
 }
 
 func (s *closedSnapSet) add(snap *durable.Snapshot) bool {
@@ -738,13 +738,12 @@ func (s *closedSnapSet) add(snap *durable.Snapshot) bool {
 		s.n++
 		return true
 	}
-	if s.overflow == nil {
-		s.overflow = make(map[*durable.Snapshot]struct{}, 8)
+	for _, existing := range s.overflow {
+		if existing == snap {
+			return false
+		}
 	}
-	if _, done := s.overflow[snap]; done {
-		return false
-	}
-	s.overflow[snap] = struct{}{}
+	s.overflow = append(s.overflow, snap)
 	return true
 }
 

@@ -79,6 +79,11 @@ func wakeCommitterRingByTID(targetRingFD int) error {
 	return storeio.ErrUnavailable
 }
 
+type ioUringExtraPoll struct {
+	id  uint64
+	arm reactorArmState
+}
+
 type ioUringPoller struct {
 	ring              uringRing
 	wakeFD            int
@@ -87,8 +92,7 @@ type ioUringPoller struct {
 	nextGen           uint64
 	activePoll        []uint64
 	activeArm         []reactorArmState
-	extraPoll         map[int]uint64
-	extraArm          map[int]reactorArmState
+	extra             pgIntMap[ioUringExtraPoll]
 	pendingCancels    []uint64
 	pendingArms       []uringPendingArm
 	events            [uringPollEventBatchSize]uringEvent
@@ -264,8 +268,8 @@ func (u *ioUringPoller) getActive(fd int) (uint64, reactorArmState) {
 	if uint(fd) < uint(len(u.activePoll)) {
 		return u.activePoll[fd], u.activeArm[fd]
 	}
-	if u.extraPoll != nil {
-		return u.extraPoll[fd], u.extraArm[fd]
+	if e, ok := u.extra.get(fd); ok {
+		return e.id, e.arm
 	}
 	return 0, reactorArmNone
 }
@@ -278,16 +282,10 @@ func (u *ioUringPoller) setActive(fd int, id uint64, arm reactorArmState) {
 		return
 	}
 	if id == 0 {
-		delete(u.extraPoll, fd)
-		delete(u.extraArm, fd)
+		u.extra.delete(fd)
 		return
 	}
-	if u.extraPoll == nil {
-		u.extraPoll = make(map[int]uint64, 8)
-		u.extraArm = make(map[int]reactorArmState, 8)
-	}
-	u.extraPoll[fd] = id
-	u.extraArm[fd] = arm
+	u.extra.set(fd, ioUringExtraPoll{id: id, arm: arm})
 }
 
 func (u *ioUringPoller) flushSQ() error {
@@ -637,8 +635,8 @@ func (u *ioUringPoller) close() error {
 	u.unregisterThreadLocal()
 	clear(u.activePoll)
 	clear(u.activeArm)
-	clear(u.extraPoll)
-	clear(u.extraArm)
+	clear(u.extra.slots)
+	u.extra.count = 0
 	u.pendingCancels = nil
 	u.pendingArms = nil
 	u.wakeArmed = false

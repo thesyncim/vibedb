@@ -3,6 +3,7 @@ package driver
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 
@@ -96,8 +97,8 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 		maxF64    float64
 		minB      []byte
 		maxB      []byte
-		i64Set    map[int64]struct{}
-		f64Set    map[float64]struct{}
+		i64Set    uint64Set
+		f64Set    uint64Set
 		strSet    *bytemap.Set
 		wantFalse bool
 		wantTrue  bool
@@ -109,7 +110,7 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 
 	switch w.pkType {
 	case columnbatch.TypeInt64:
-		i64Set = make(map[int64]struct{}, pb.wb.Rows)
+		i64Set = newUint64Set(pb.wb.Rows)
 		for r := 0; r < pb.wb.Rows; r++ {
 			if pkCol.IsNull(r) {
 				continue
@@ -125,10 +126,10 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 					maxI64 = v
 				}
 			}
-			i64Set[v] = struct{}{}
+			i64Set.add(uint64(v))
 		}
 	case columnbatch.TypeFloat64:
-		f64Set = make(map[float64]struct{}, pb.wb.Rows)
+		f64Set = newUint64Set(pb.wb.Rows)
 		for r := 0; r < pb.wb.Rows; r++ {
 			if pkCol.IsNull(r) {
 				continue
@@ -147,7 +148,7 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 					maxF64 = v
 				}
 			}
-			f64Set[v] = struct{}{}
+			f64Set.add(math.Float64bits(v))
 		}
 	case columnbatch.TypeBool:
 		for r := 0; r < pb.wb.Rows; r++ {
@@ -235,7 +236,7 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 				switch w.pkType {
 				case columnbatch.TypeInt64:
 					val := col.I64[r]
-					if _, dup := i64Set[val]; dup {
+					if i64Set.has(uint64(val)) {
 						dupFound = true
 						dupDesc = strconv.FormatInt(val, 10)
 						return ErrDuplicatePrimaryKey
@@ -245,7 +246,7 @@ func (w *wideColumnarCopyWriter) checkExistingPKDup(tbl *table, pb *widePartitio
 					if val == 0 {
 						val = 0
 					}
-					if _, dup := f64Set[val]; dup {
+					if f64Set.has(math.Float64bits(val)) {
 						dupFound = true
 						dupDesc = strconv.FormatFloat(val, 'g', -1, 64)
 						return ErrDuplicatePrimaryKey
@@ -283,8 +284,8 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 	}
 	pkCol := &pb.wb.Cols[w.pkPhysIdx]
 	var (
-		i64Set    map[int64]struct{}
-		f64Set    map[float64]struct{}
+		i64Set    uint64Set
+		f64Set    uint64Set
 		strSet    *bytemap.Set
 		wantFalse bool
 		wantTrue  bool
@@ -295,21 +296,21 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 
 	switch w.pkType {
 	case columnbatch.TypeInt64:
-		i64Set = make(map[int64]struct{}, pb.wb.Rows)
+		i64Set = newUint64Set(pb.wb.Rows)
 		for r := 0; r < pb.wb.Rows; r++ {
 			if !pkCol.IsNull(r) {
-				i64Set[pkCol.I64[r]] = struct{}{}
+				i64Set.add(uint64(pkCol.I64[r]))
 			}
 		}
 	case columnbatch.TypeFloat64:
-		f64Set = make(map[float64]struct{}, pb.wb.Rows)
+		f64Set = newUint64Set(pb.wb.Rows)
 		for r := 0; r < pb.wb.Rows; r++ {
 			if !pkCol.IsNull(r) {
 				v := pkCol.F64[r]
 				if v == 0 {
 					v = 0
 				}
-				f64Set[v] = struct{}{}
+				f64Set.add(math.Float64bits(v))
 			}
 		}
 	case columnbatch.TypeBool:
@@ -352,7 +353,7 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 				switch w.pkType {
 				case columnbatch.TypeInt64:
 					val := col.I64[r]
-					if _, dup := i64Set[val]; dup {
+					if i64Set.has(uint64(val)) {
 						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatInt(val, 10))
 					}
 				case columnbatch.TypeFloat64:
@@ -360,7 +361,7 @@ func (w *wideColumnarCopyWriter) checkPendingBlocksPKDup(pb *widePartitionBuf) e
 					if val == 0 {
 						val = 0
 					}
-					if _, dup := f64Set[val]; dup {
+					if f64Set.has(math.Float64bits(val)) {
 						return fmt.Errorf("%w: %q", ErrDuplicatePrimaryKey, strconv.FormatFloat(val, 'g', -1, 64))
 					}
 				case columnbatch.TypeBool:

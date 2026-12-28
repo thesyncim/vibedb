@@ -194,7 +194,7 @@ func (c *conn) populateMutationCTEPreparedSchema(ctx context.Context, s *stmt) e
 			name = col.Scalar.Path.Segments[len(col.Scalar.Path.Segments)-1].Key
 		}
 		if name == "" {
-			name = fmt.Sprintf("col_%d", i+1)
+			name = "col_" + strconv.Itoa(i+1)
 		}
 		cols[i] = name
 		schema[i] = query.OutputColumn{Header: name, Ordinal: uint32(i), Type: query.TypeAny}

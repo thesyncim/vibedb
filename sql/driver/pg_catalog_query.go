@@ -401,7 +401,7 @@ func (p *pgCatalogFuncProvider) IndexDef(indexOID int64, columnNo int) (string, 
 			for k, ptr := range pkPtrs {
 				cols[k] = columnNameFromPointer(ptr)
 			}
-			return fmt.Sprintf("CREATE UNIQUE INDEX %s_pkey ON public.%s USING btree (%s)", t.name, t.name, strings.Join(cols, ", ")), true
+			return "CREATE UNIQUE INDEX " + t.name + "_pkey ON public." + t.name + " USING btree (" + strings.Join(cols, ", ") + ")", true
 		}
 		for j, oid := range t.idxOIDs {
 			if oid != indexOID {
@@ -426,7 +426,7 @@ func (p *pgCatalogFuncProvider) IndexDef(indexOID int64, columnNo int) (string, 
 			if idx.Method != "" {
 				method = idx.Method
 			}
-			return fmt.Sprintf("%s %s ON public.%s USING %s (%s)", prefix, idx.Name, t.name, method, strings.Join(cols, ", ")), true
+			return prefix + " " + idx.Name + " ON public." + t.name + " USING " + method + " (" + strings.Join(cols, ", ") + ")", true
 		}
 	}
 	return "", false
@@ -445,7 +445,7 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 				for k, ptr := range pkPtrs {
 					cols[k] = columnNameFromPointer(ptr)
 				}
-				return fmt.Sprintf("PRIMARY KEY (%s)", strings.Join(cols, ", ")), true
+				return "PRIMARY KEY (" + strings.Join(cols, ", ") + ")", true
 			}
 		}
 		for _, idx := range t.meta.Indexes {
@@ -457,7 +457,7 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 				for k, ptr := range idx.Paths {
 					cols[k] = columnNameFromPointer(ptr)
 				}
-				return fmt.Sprintf("UNIQUE (%s)", strings.Join(cols, ", ")), true
+				return "UNIQUE (" + strings.Join(cols, ", ") + ")", true
 			}
 		}
 		for _, fk := range t.meta.ForeignKeys {
@@ -492,7 +492,7 @@ func (p *pgCatalogFuncProvider) ConstraintDef(conOID int64) (string, bool) {
 		for j, expr := range t.meta.Checks {
 			conName := t.checkConstraintNameAt(j)
 			if p.snap.oids.oidFor("con:"+t.name+":c:"+conName) == conOID {
-				return fmt.Sprintf("CHECK (%s)", expr), true
+				return "CHECK (" + expr + ")", true
 			}
 		}
 	}

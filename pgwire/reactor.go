@@ -274,7 +274,7 @@ func (p *reactorPool) handOffToShard(sess *session, origConn net.Conn, shardIdx 
 		_ = unix.Close(dupFD)
 		return false
 	}
-	if !sess.server.transferConnToReactor(sess, origConn, rc) {
+	if !sess.server.transferConnToReactor(sess, rc) {
 		p.mu.RUnlock()
 		_ = unix.Close(dupFD)
 		return false
@@ -317,7 +317,7 @@ type reactorShard struct {
 	rxSlab        []byte
 	txSlab        []byte
 	connsByFD     []*reactorConn
-	extra         map[int]*reactorConn
+	extra         pgIntMap[*reactorConn]
 	fastConns     [reactorSoloMaxConns]*reactorConn
 	connCount     int
 	maxFD         int
@@ -380,11 +380,14 @@ func (sh *reactorShard) syncFastConns() {
 			idx++
 		}
 	}
-	for _, rc := range sh.extra {
+	for i := range sh.extra.slots {
+		if !sh.extra.slots[i].used {
+			continue
+		}
 		if idx >= reactorSoloMaxConns {
 			break
 		}
-		sh.fastConns[idx] = rc
+		sh.fastConns[idx] = sh.extra.slots[i].val
 		idx++
 	}
 }
@@ -393,10 +396,8 @@ func (sh *reactorShard) lookupConn(fd int) *reactorConn {
 	if uint(fd) < uint(len(sh.connsByFD)) {
 		return sh.connsByFD[fd]
 	}
-	if sh.extra != nil {
-		return sh.extra[fd]
-	}
-	return nil
+	rc, _ := sh.extra.get(fd)
+	return rc
 }
 
 func (sh *reactorShard) attachConn(rc *reactorConn) {
@@ -430,16 +431,12 @@ func (sh *reactorShard) attachConn(rc *reactorConn) {
 		sh.syncFastConns()
 		return
 	}
-	if sh.extra == nil {
-		sh.extra = make(map[int]*reactorConn, 8)
-	}
-	if _, exists := sh.extra[fd]; !exists {
+	if sh.extra.set(fd, rc) {
 		sh.connCount++
 		if rc.idleDeadlineNS != 0 {
 			sh.timedConns++
 		}
 	}
-	sh.extra[fd] = rc
 	sh.syncFastConns()
 }
 
@@ -458,13 +455,10 @@ func (sh *reactorShard) detachConn(rc *reactorConn) {
 				}
 			}
 		}
-	} else if sh.extra != nil {
-		if _, exists := sh.extra[fd]; exists {
-			delete(sh.extra, fd)
-			sh.connCount--
-			if rc.idleDeadlineNS != 0 {
-				sh.timedConns--
-			}
+	} else if sh.extra.delete(fd) {
+		sh.connCount--
+		if rc.idleDeadlineNS != 0 {
+			sh.timedConns--
 		}
 	}
 	sh.syncFastConns()
@@ -482,7 +476,11 @@ func (sh *reactorShard) closeAllConns() {
 		rc.Shutdown()
 		go rc.finalize()
 	}
-	for _, rc := range sh.extra {
+	for i := range sh.extra.slots {
+		if !sh.extra.slots[i].used {
+			continue
+		}
+		rc := sh.extra.slots[i].val
 		sh.detachConn(rc)
 		rc.Shutdown()
 		go rc.finalize()

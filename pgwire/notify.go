@@ -140,7 +140,20 @@ func (s *notifySnapshot) lookup(channel string) []*session {
 }
 
 type notifyChanSubs struct {
-	subs map[*session]struct{}
+	subs pgUint64Map[*session]
+}
+
+var nextNotifySessionID atomic.Uint64
+
+func sessionNotifyID(s *session) uint64 {
+	if id := s.notifyID.Load(); id != 0 {
+		return id
+	}
+	id := nextNotifySessionID.Add(1)
+	if s.notifyID.CompareAndSwap(0, id) {
+		return id
+	}
+	return s.notifyID.Load()
 }
 
 // notifyHub routes notifications between sessions on one Server.
@@ -152,7 +165,7 @@ type notifyHub struct {
 	chanSlab []notifyChanSubs
 	chanFree []uint32
 
-	bySess   map[*session]uint32
+	bySess   pgUint64Map[uint32]
 	sessSlab []bytemap.Set
 	sessFree []uint32
 }
@@ -172,7 +185,7 @@ func (h *notifyHub) rebuildSnapshotLocked() {
 	totalSubs := 0
 	totalNameBytes := 0
 	h.channels.Iterate(func(ch []byte, idx uint32) bool {
-		totalSubs += len(h.chanSlab[idx].subs)
+		totalSubs += h.chanSlab[idx].subs.len()
 		totalNameBytes += len(ch)
 		return true
 	})
@@ -189,8 +202,10 @@ func (h *notifyHub) rebuildSnapshotLocked() {
 		nameOff := uint32(len(snap.nameArena))
 		snap.nameArena = append(snap.nameArena, ch...)
 		subOff := uint32(len(snap.allSubs))
-		for sub := range h.chanSlab[idx].subs {
-			snap.allSubs = append(snap.allSubs, sub)
+		for _, slot := range h.chanSlab[idx].subs.slots {
+			if slot.key != 0 {
+				snap.allSubs = append(snap.allSubs, slot.val)
+			}
 		}
 		entryIdx := uint32(len(snap.entries))
 		snap.entries = append(snap.entries, notifyChannelEntry{
@@ -216,22 +231,17 @@ func (h *notifyHub) subscribe(s *session, channel string) int {
 		if n := len(h.chanFree); n > 0 {
 			chanIdx = h.chanFree[n-1]
 			h.chanFree = h.chanFree[:n-1]
-			h.chanSlab[chanIdx].subs = make(map[*session]struct{}, 1)
+			h.chanSlab[chanIdx].subs = pgUint64Map[*session]{}
 		} else {
 			chanIdx = uint32(len(h.chanSlab))
-			h.chanSlab = append(h.chanSlab, notifyChanSubs{
-				subs: make(map[*session]struct{}, 1),
-			})
+			h.chanSlab = append(h.chanSlab, notifyChanSubs{})
 		}
 		h.channels.PutString(channel, chanIdx)
 	}
+	sid := sessionNotifyID(s)
 	cs := &h.chanSlab[chanIdx]
-	_, existed := cs.subs[s]
-	cs.subs[s] = struct{}{}
-	if h.bySess == nil {
-		h.bySess = make(map[*session]uint32)
-	}
-	sessIdx, hasSess := h.bySess[s]
+	added := cs.subs.set(sid, s)
+	sessIdx, hasSess := h.bySess.get(sid)
 	if !hasSess {
 		if n := len(h.sessFree); n > 0 {
 			sessIdx = h.sessFree[n-1]
@@ -240,11 +250,11 @@ func (h *notifyHub) subscribe(s *session, channel string) int {
 			sessIdx = uint32(len(h.sessSlab))
 			h.sessSlab = append(h.sessSlab, bytemap.Set{})
 		}
-		h.bySess[s] = sessIdx
+		h.bySess.set(sid, sessIdx)
 	}
 	chans := &h.sessSlab[sessIdx]
 	chans.AddString(channel)
-	if !existed {
+	if added {
 		h.rebuildSnapshotLocked()
 	}
 	return chans.Len()
@@ -254,15 +264,18 @@ func (h *notifyHub) subscribe(s *session, channel string) int {
 func (h *notifyHub) unsubscribe(s *session, channel string) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	sid := s.notifyID.Load()
+	if sid == 0 {
+		return 0
+	}
 	changed := false
 	if chanIdx, ok := h.channels.GetString(channel); ok {
 		cs := &h.chanSlab[chanIdx]
-		if _, exists := cs.subs[s]; exists {
-			delete(cs.subs, s)
+		if cs.subs.delete(sid) {
 			changed = true
-			if len(cs.subs) == 0 {
+			if cs.subs.len() == 0 {
 				h.channels.DeleteString(channel)
-				cs.subs = nil
+				cs.subs = pgUint64Map[*session]{}
 				h.chanFree = append(h.chanFree, chanIdx)
 			}
 		}
@@ -270,7 +283,7 @@ func (h *notifyHub) unsubscribe(s *session, channel string) int {
 	if changed {
 		h.rebuildSnapshotLocked()
 	}
-	sessIdx, hasSess := h.bySess[s]
+	sessIdx, hasSess := h.bySess.get(sid)
 	if !hasSess {
 		return 0
 	}
@@ -279,7 +292,7 @@ func (h *notifyHub) unsubscribe(s *session, channel string) int {
 	if chans.Len() == 0 {
 		_ = chans.Close()
 		h.sessFree = append(h.sessFree, sessIdx)
-		delete(h.bySess, s)
+		h.bySess.delete(sid)
 		return 0
 	}
 	return chans.Len()
@@ -289,7 +302,11 @@ func (h *notifyHub) unsubscribe(s *session, channel string) int {
 func (h *notifyHub) unsubscribeAll(s *session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	sessIdx, hasSess := h.bySess[s]
+	sid := s.notifyID.Load()
+	if sid == 0 {
+		return
+	}
+	sessIdx, hasSess := h.bySess.get(sid)
 	if !hasSess {
 		return
 	}
@@ -297,16 +314,16 @@ func (h *notifyHub) unsubscribeAll(s *session) {
 	if chans.Len() == 0 {
 		_ = chans.Close()
 		h.sessFree = append(h.sessFree, sessIdx)
-		delete(h.bySess, s)
+		h.bySess.delete(sid)
 		return
 	}
 	chans.Iterate(func(ch []byte) bool {
 		if chanIdx, ok := h.channels.Get(ch); ok {
 			cs := &h.chanSlab[chanIdx]
-			delete(cs.subs, s)
-			if len(cs.subs) == 0 {
+			cs.subs.delete(sid)
+			if cs.subs.len() == 0 {
 				h.channels.Delete(ch)
-				cs.subs = nil
+				cs.subs = pgUint64Map[*session]{}
 				h.chanFree = append(h.chanFree, chanIdx)
 			}
 		}
@@ -314,7 +331,7 @@ func (h *notifyHub) unsubscribeAll(s *session) {
 	})
 	_ = chans.Close()
 	h.sessFree = append(h.sessFree, sessIdx)
-	delete(h.bySess, s)
+	h.bySess.delete(sid)
 	h.rebuildSnapshotLocked()
 }
 

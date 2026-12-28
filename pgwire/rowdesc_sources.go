@@ -118,6 +118,57 @@ func hasPhysicalSource(sel *sqlast.SelectStmt, dmlTable string, depth int) bool 
 	return hasEnrichableSource(sel, dmlTable, false, depth)
 }
 
+type selectMemoEntry[V any] struct {
+	key *sqlast.SelectStmt
+	val V
+}
+
+type selectMemo[V any] struct {
+	inline [8]selectMemoEntry[V]
+	n      int
+	extra  []selectMemoEntry[V]
+}
+
+func (m *selectMemo[V]) get(key *sqlast.SelectStmt) (V, bool) {
+	if m == nil {
+		var zero V
+		return zero, false
+	}
+	for i := 0; i < m.n; i++ {
+		if m.inline[i].key == key {
+			return m.inline[i].val, true
+		}
+	}
+	for i := range m.extra {
+		if m.extra[i].key == key {
+			return m.extra[i].val, true
+		}
+	}
+	var zero V
+	return zero, false
+}
+
+func (m *selectMemo[V]) set(key *sqlast.SelectStmt, val V) {
+	for i := 0; i < m.n; i++ {
+		if m.inline[i].key == key {
+			m.inline[i].val = val
+			return
+		}
+	}
+	if m.n < len(m.inline) {
+		m.inline[m.n] = selectMemoEntry[V]{key: key, val: val}
+		m.n++
+		return
+	}
+	for i := range m.extra {
+		if m.extra[i].key == key {
+			m.extra[i].val = val
+			return
+		}
+	}
+	m.extra = append(m.extra, selectMemoEntry[V]{key: key, val: val})
+}
+
 func hasEnrichableSource(sel *sqlast.SelectStmt, dmlTable string, includeVirtual bool, depth int) bool {
 	return hasEnrichableSourceMemo(sel, dmlTable, includeVirtual, depth, nil)
 }
@@ -139,7 +190,7 @@ func hasEnrichableSourceMemo(
 	dmlTable string,
 	includeVirtual bool,
 	depth int,
-	memo map[*sqlast.SelectStmt]bool,
+	memo *selectMemo[bool],
 ) bool {
 	if dmlTable != "" {
 		return !hasVirtualCatalogPrefix(dmlTable)
@@ -148,14 +199,14 @@ func hasEnrichableSourceMemo(
 		return false
 	}
 	if memo != nil {
-		if cached, ok := memo[sel]; ok {
+		if cached, ok := memo.get(sel); ok {
 			return cached
 		}
-		memo[sel] = false
+		memo.set(sel, false)
 	}
 	if hasMutationCTE(sel) {
 		if memo != nil {
-			memo[sel] = true
+			memo.set(sel, true)
 		}
 		return true
 	}
@@ -166,14 +217,14 @@ func hasEnrichableSourceMemo(
 			if ref.Name != "" {
 				if !hasVirtualCatalogPrefix(ref.Name) {
 					if memo != nil {
-						memo[sel] = true
+						memo.set(sel, true)
 					}
 					return true
 				}
 				if includeVirtual {
 					if _, ok := canonicalVirtualCatalogName(ref.Name); ok {
 						if memo != nil {
-							memo[sel] = true
+							memo.set(sel, true)
 						}
 						return true
 					}
@@ -184,11 +235,12 @@ func hasEnrichableSourceMemo(
 				sub := unwrapSingleSelect(ref.Query)
 				if sub != nil {
 					if memo == nil {
-						memo = make(map[*sqlast.SelectStmt]bool)
-						memo[sel] = false
+						var local selectMemo[bool]
+						memo = &local
+						memo.set(sel, false)
 					}
 					if hasEnrichableSourceMemo(sub, "", includeVirtual, depth+1, memo) {
-						memo[sel] = true
+						memo.set(sel, true)
 						return true
 					}
 				}
@@ -218,17 +270,17 @@ func unwrapSingleSelect(sel *sqlast.SelectStmt) *sqlast.SelectStmt {
 	return nil
 }
 
-func collectCTEDefs(cteDefs map[*sqlast.SelectStmt]*sqlast.CommonTableExpr, sel *sqlast.SelectStmt) map[*sqlast.SelectStmt]*sqlast.CommonTableExpr {
+func collectCTEDefs(cteDefs *selectMemo[*sqlast.CommonTableExpr], sel *sqlast.SelectStmt) *selectMemo[*sqlast.CommonTableExpr] {
 	if sel == nil || sel.With == nil || len(sel.With.CTEs) == 0 {
 		return cteDefs
 	}
 	if cteDefs == nil {
-		cteDefs = make(map[*sqlast.SelectStmt]*sqlast.CommonTableExpr, len(sel.With.CTEs))
+		cteDefs = new(selectMemo[*sqlast.CommonTableExpr])
 	}
 	for i := range sel.With.CTEs {
 		cte := &sel.With.CTEs[i]
 		if cte.Query != nil {
-			cteDefs[cte.Query] = cte
+			cteDefs.set(cte.Query, cte)
 		}
 	}
 	return cteDefs
@@ -247,8 +299,8 @@ func (c *rowDescCatalog) buildSourcesWithCTEs(
 	dst []sourceRelation,
 	sel *sqlast.SelectStmt,
 	dmlTable string,
-	cteDefs map[*sqlast.SelectStmt]*sqlast.CommonTableExpr,
-	cteMemo map[*sqlast.SelectStmt]cteOutputMemoEntry,
+	cteDefs *selectMemo[*sqlast.CommonTableExpr],
+	cteMemo *selectMemo[cteOutputMemoEntry],
 	depth int,
 ) ([]sourceRelation, bool) {
 	if dmlTable != "" {
@@ -313,7 +365,8 @@ func (c *rowDescCatalog) buildSourcesWithCTEs(
 		case sqlast.RelationCTE:
 			if ref.Query != nil && depth < maxRowDescSubqueryDepth {
 				if cteMemo == nil {
-					cteMemo = make(map[*sqlast.SelectStmt]cteOutputMemoEntry)
+					var localMemo selectMemo[cteOutputMemoEntry]
+					cteMemo = &localMemo
 				}
 				if derived, ok := c.resolveCTEOutputs(ref.Query, cteDefs, cteMemo, depth+1); ok {
 					sources[i] = sourceRelation{
@@ -330,21 +383,21 @@ func (c *rowDescCatalog) buildSourcesWithCTEs(
 
 func (c *rowDescCatalog) resolveCTEOutputs(
 	q *sqlast.SelectStmt,
-	cteDefs map[*sqlast.SelectStmt]*sqlast.CommonTableExpr,
-	cteMemo map[*sqlast.SelectStmt]cteOutputMemoEntry,
+	cteDefs *selectMemo[*sqlast.CommonTableExpr],
+	cteMemo *selectMemo[cteOutputMemoEntry],
 	depth int,
 ) ([]colOrigin, bool) {
 	if q == nil || depth > maxRowDescSubqueryDepth {
 		return nil, false
 	}
 	if cteMemo != nil {
-		if cached, ok := cteMemo[q]; ok {
+		if cached, ok := cteMemo.get(q); ok {
 			return cached.cols, cached.ok
 		}
 		// Mark in-progress to guard against recursive CTE cycles.
-		cteMemo[q] = cteOutputMemoEntry{}
+		cteMemo.set(q, cteOutputMemoEntry{})
 	}
-	def := cteDefs[q]
+	def, _ := cteDefs.get(q)
 	var out []colOrigin
 	var ok bool
 	if def != nil && def.MutationSQL != "" {
@@ -389,7 +442,7 @@ func (c *rowDescCatalog) resolveCTEOutputs(
 		}
 	}
 	if cteMemo != nil {
-		cteMemo[q] = cteOutputMemoEntry{cols: out, ok: true}
+		cteMemo.set(q, cteOutputMemoEntry{cols: out, ok: true})
 	}
 	return out, true
 }
@@ -401,8 +454,8 @@ func (c *rowDescCatalog) resolveDerivedOutputs(q *sqlast.SelectStmt, depth int) 
 func (c *rowDescCatalog) resolveDerivedOutputsWithCTEs(
 	q *sqlast.SelectStmt,
 	dmlTable string,
-	cteDefs map[*sqlast.SelectStmt]*sqlast.CommonTableExpr,
-	cteMemo map[*sqlast.SelectStmt]cteOutputMemoEntry,
+	cteDefs *selectMemo[*sqlast.CommonTableExpr],
+	cteMemo *selectMemo[cteOutputMemoEntry],
 	depth int,
 ) ([]colOrigin, bool) {
 	if q == nil || depth > maxRowDescSubqueryDepth {

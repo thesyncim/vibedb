@@ -88,13 +88,13 @@ func activateReplicatedSchemaNamespace(
 	if err != nil || len(marker.sourceStorages) == 0 || !slices.Equal(targets, marker.storages) {
 		return errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}
-	seen := make(map[[32]byte]struct{}, len(targets)+len(marker.sourceStorages))
+	seen := make([][32]byte, 0, len(targets)+len(marker.sourceStorages))
 	for _, list := range [][][32]byte{targets, marker.sourceStorages} {
 		for _, id := range list {
-			if _, duplicate := seen[id]; duplicate || id == ([32]byte{}) {
+			if id == ([32]byte{}) || slices.Contains(seen, id) {
 				return ErrReplicatedSchemaCatalogImage
 			}
-			seen[id] = struct{}{}
+			seen = append(seen, id)
 		}
 	}
 	root, err := os.OpenRoot(dataDir)

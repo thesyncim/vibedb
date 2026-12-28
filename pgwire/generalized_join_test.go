@@ -247,7 +247,7 @@ func TestGeneralizedJoinCancellationPublishesNoRowsAndRecovers(t *testing.T) {
 		}
 	}
 	server.mu.Lock()
-	sess := server.sessions[c.pid]
+	sess := server.sessions.get(c.pid)
 	server.mu.Unlock()
 	if sess == nil {
 		t.Fatal("generalized join session is not registered")

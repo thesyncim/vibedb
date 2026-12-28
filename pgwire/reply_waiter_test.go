@@ -22,7 +22,7 @@ func (r *blockedReply) AwaitReply() {
 func TestCancelDuringDelayedReplyKeepsTheOutcome(t *testing.T) {
 	c, server := connectSQLCatalogWithServer(t)
 	server.mu.Lock()
-	session := server.sessions[c.pid]
+	session := server.sessions.get(c.pid)
 	server.mu.Unlock()
 	reply := &blockedReply{waiting: make(chan struct{}), release: make(chan struct{})}
 	session.replyWaiter = reply

@@ -195,8 +195,54 @@ func (e *stmtStatsEntry) totals() (calls, totalNanos, minNanos, maxNanos uint64,
 	return calls, totalNanos, minNanos, maxNanos, rows
 }
 
+type stmtStatsSlot struct {
+	hash  uint64
+	entry *stmtStatsEntry
+}
+
 type stmtStatsTable struct {
-	entries map[stmtStatsKey]*stmtStatsEntry
+	slots []stmtStatsSlot
+	count int
+}
+
+func hashStmtStatsKey(k stmtStatsKey) uint64 {
+	h := pgMix64(uint64(k.queryID))
+	if k.database != "" {
+		h = pgMixString(h, k.database)
+	}
+	h ^= 0xff
+	if k.user != "" {
+		h = pgMixString(h, k.user)
+	}
+	return pgMix64(h)
+}
+
+func (t *stmtStatsTable) lookup(key stmtStatsKey, h uint64) *stmtStatsEntry {
+	if t == nil || len(t.slots) == 0 {
+		return nil
+	}
+	mask := len(t.slots) - 1
+	idx := int(h) & mask
+	for {
+		s := t.slots[idx]
+		if s.entry == nil {
+			return nil
+		}
+		if s.hash == h && s.entry.key == key {
+			return s.entry
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (t *stmtStatsTable) insert(h uint64, entry *stmtStatsEntry) {
+	mask := len(t.slots) - 1
+	idx := int(h) & mask
+	for t.slots[idx].entry != nil {
+		idx = (idx + 1) & mask
+	}
+	t.slots[idx] = stmtStatsSlot{hash: h, entry: entry}
+	t.count++
 }
 
 // stmtStatsRegistry maintains bounded, per-fingerprint SQL execution
@@ -304,17 +350,18 @@ func (r *stmtStatsRegistry) recordAndGetShard(database, user, rawSQL string, sha
 }
 
 func (r *stmtStatsRegistry) recordQuery(key stmtStatsKey, rawSQL string, shardIdx uint64, dur time.Duration, rows int64) (*stmtStatsTable, *stmtStatsEntry) {
+	h := hashStmtStatsKey(key)
 	// Lock-free, zero-allocation fast path for known statement fingerprints
 	// regardless of SQL length.
 	if tbl := r.table.Load(); tbl != nil {
-		if entry, exists := tbl.entries[key]; exists {
+		if entry := tbl.lookup(key, h); entry != nil {
 			entry.recordShard(shardIdx, dur, rows)
 			return tbl, entry
 		}
 	}
 
 	// Cold path: materialize normalized SQL text (capped) and insert new
-	// fingerprint via copy-on-write map publication.
+	// fingerprint via copy-on-write flat table publication.
 	var stack [256]byte
 	_, norm := normalizeSQLForStatsCapped(stack[:0], rawSQL, maxStatementStatQueryBytes+utf8.UTFMax)
 
@@ -322,42 +369,53 @@ func (r *stmtStatsRegistry) recordQuery(key stmtStatsKey, rawSQL string, shardId
 	defer r.mu.Unlock()
 
 	cur := r.table.Load()
-	var curEntries map[stmtStatsKey]*stmtStatsEntry
 	if cur != nil {
-		curEntries = cur.entries
-		if entry, ok := curEntries[key]; ok {
+		if entry := cur.lookup(key, h); entry != nil {
 			entry.recordShard(shardIdx, dur, rows)
 			return cur, entry
 		}
 	}
 
-	var victimKey stmtStatsKey
-	evict := len(curEntries) >= r.maxEntries
-	if evict {
+	curCount := 0
+	if cur != nil {
+		curCount = cur.count
+	}
+	var victim *stmtStatsEntry
+	evict := curCount >= r.maxEntries
+	if evict && cur != nil {
 		var victimCalls uint64 = math.MaxUint64
 		var victimTotal uint64 = math.MaxUint64
 		first := true
-		for k, e := range curEntries {
+		for i := range cur.slots {
+			e := cur.slots[i].entry
+			if e == nil {
+				continue
+			}
 			c, tot, _, _, _ := e.totals()
-			if first || c < victimCalls || (c == victimCalls && (tot < victimTotal || (tot == victimTotal && k.queryID < victimKey.queryID))) {
+			if first || c < victimCalls || (c == victimCalls && (tot < victimTotal || (tot == victimTotal && e.key.queryID < victim.key.queryID))) {
 				first = false
-				victimKey = k
+				victim = e
 				victimCalls = c
 				victimTotal = tot
 			}
 		}
 	}
 
-	nextCap := len(curEntries) + 1
+	nextCount := curCount + 1
 	if evict {
-		nextCap = len(curEntries)
+		nextCount = curCount
 	}
-	nextEntries := make(map[stmtStatsKey]*stmtStatsEntry, nextCap)
-	for k, e := range curEntries {
-		if evict && k == victimKey {
-			continue
+	nextTable := &stmtStatsTable{
+		slots: make([]stmtStatsSlot, pgNextPow2(nextCount*2)),
+	}
+	if cur != nil {
+		for i := range cur.slots {
+			s := cur.slots[i]
+			if s.entry == nil || (evict && s.entry == victim) {
+				continue
+			}
+			nextTable.insert(s.hash, s.entry)
 		}
-		nextEntries[k] = e
 	}
 
 	entry := &stmtStatsEntry{
@@ -366,8 +424,7 @@ func (r *stmtStatsRegistry) recordQuery(key stmtStatsKey, rawSQL string, shardId
 	}
 	entry.minNanos.Store(math.MaxUint64)
 	entry.recordShard(shardIdx, dur, rows)
-	nextEntries[key] = entry
-	nextTable := &stmtStatsTable{entries: nextEntries}
+	nextTable.insert(h, entry)
 	r.table.Store(nextTable)
 	return nextTable, entry
 }
@@ -389,11 +446,15 @@ func (r *stmtStatsRegistry) snapshot() []stmtStatsSnapshot {
 		return nil
 	}
 	tbl := r.table.Load()
-	if tbl == nil || len(tbl.entries) == 0 {
+	if tbl == nil || tbl.count == 0 {
 		return nil
 	}
-	out := make([]stmtStatsSnapshot, 0, len(tbl.entries))
-	for _, e := range tbl.entries {
+	out := make([]stmtStatsSnapshot, 0, tbl.count)
+	for i := range tbl.slots {
+		e := tbl.slots[i].entry
+		if e == nil {
+			continue
+		}
 		calls, totalNanos, minNanos, maxNanos, rows := e.totals()
 		if calls == 0 {
 			continue

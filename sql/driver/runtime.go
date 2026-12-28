@@ -148,7 +148,7 @@ type Session struct {
 	beginCtx     cooperativeContext
 	conn         *conn
 	state        SessionState
-	prepared     map[*Prepared]struct{}
+	prepared     []*Prepared
 	current      *Cursor
 	lastRead     *Prepared
 	lastSQL      []byte
@@ -336,10 +336,7 @@ func (s *Session) prepare(
 	}
 	prepared := &Prepared{session: s, statement: statement}
 	prepared.pinLayout(layoutBefore)
-	if s.prepared == nil {
-		s.prepared = make(map[*Prepared]struct{})
-	}
-	s.prepared[prepared] = struct{}{}
+	s.addPrepared(prepared)
 	return prepared, nil
 }
 
@@ -623,9 +620,12 @@ func (s *Session) Close() error {
 		}
 	}
 	s.writeScratch = nil
-	for prepared := range s.prepared {
+	for len(s.prepared) > 0 {
+		prepared := s.prepared[len(s.prepared)-1]
 		if err := prepared.Close(); err != nil {
 			errs = append(errs, err)
+			// Defensive guard in case Close fails to detach.
+			s.removePrepared(prepared)
 		}
 	}
 	if s.conn != nil {

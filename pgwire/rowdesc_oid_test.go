@@ -532,8 +532,8 @@ func TestPGCatalogOIDFormulaParityAndCollisionSpill(t *testing.T) {
 			t.Fatalf("re-allocating %q returned %d, want %d", name, again, oid)
 		}
 	}
-	if alloc.used == nil {
-		t.Fatal("expected >64 allocations to spill to map")
+	if alloc.slots == nil {
+		t.Fatal("expected >64 allocations to spill to hash slots")
 	}
 }
 

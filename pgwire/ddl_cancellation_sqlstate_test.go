@@ -339,7 +339,7 @@ func TestDDLCancelRequestStopsPrePublicationCatalogWork(t *testing.T) {
 			const portalName = "cancel-ddl-portal"
 			ddlPreparePortal(t, c, statementName, portalName, test.statement)
 			server.mu.Lock()
-			wireSession := server.sessions[c.pid]
+			wireSession := server.sessions.get(c.pid)
 			server.mu.Unlock()
 			if wireSession == nil {
 				t.Fatal("pgwire DDL session disappeared before execution")

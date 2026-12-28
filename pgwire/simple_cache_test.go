@@ -22,26 +22,30 @@ func TestSimpleCacheReusesRuntime(t *testing.T) {
 		t.Helper()
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		if len(srv.sessions) != 1 {
-			t.Fatalf("sessions = %d, want 1", len(srv.sessions))
+		if srv.sessions.len() != 1 {
+			t.Fatalf("sessions = %d, want 1", srv.sessions.len())
 		}
-		for _, sess := range srv.sessions {
-			entry, ok := sess.simpleCache.Get([]byte(q))
-			if !ok {
-				t.Fatalf("no simple-cache entry for %q", q)
-			}
-			return entry.runtime
+		var entry *prepared
+		var ok bool
+		srv.sessions.forEach(func(sess *session) bool {
+			entry, ok = sess.simpleCache.Get([]byte(q))
+			return false
+		})
+		if !ok {
+			t.Fatalf("no simple-cache entry for %q", q)
 		}
-		return nil
+		return entry.runtime
 	}
 	cachedSize := func() int {
 		t.Helper()
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		for _, sess := range srv.sessions {
-			return sess.simpleCacheLen()
-		}
-		return -1
+		n := -1
+		srv.sessions.forEach(func(sess *session) bool {
+			n = sess.simpleCacheLen()
+			return false
+		})
+		return n
 	}
 
 	if got := rowsOf(t, c.query(q)); len(got) != 1 {
@@ -98,10 +102,12 @@ func TestTypedResultsToggleNoStatementBytesOrShareConnectionsLeak(t *testing.T) 
 		t.Helper()
 		srv.mu.Lock()
 		defer srv.mu.Unlock()
-		if len(srv.sessions) != 1 {
-			t.Fatalf("sessions = %d, want 1", len(srv.sessions))
+		if srv.sessions.len() != 1 {
+			t.Fatalf("sessions = %d, want 1", srv.sessions.len())
 		}
-		for _, sess := range srv.sessions {
+		var a, b, c int
+		var d int64
+		srv.sessions.forEach(func(sess *session) bool {
 			sum := 0
 			for _, st := range sess.statements.eachNamed {
 				sum += st.retainedBytes
@@ -115,10 +121,11 @@ func TestTypedResultsToggleNoStatementBytesOrShareConnectionsLeak(t *testing.T) 
 			if sess.statementBytes != sum {
 				t.Fatalf("statementBytes drift: s.statementBytes=%d != live sum=%d", sess.statementBytes, sum)
 			}
-			return sess.statementBytes, sess.portalBytes, sess.simpleCacheLen(),
-				int64(SessionBaseBytes) + int64(sess.statementBytes) + int64(sess.portalBytes)
-		}
-		return 0, 0, 0, 0
+			a, b, c, d = sess.statementBytes, sess.portalBytes, sess.simpleCacheLen(),
+				int64(SessionBaseBytes)+int64(sess.statementBytes)+int64(sess.portalBytes)
+			return false
+		})
+		return a, b, c, d
 	}
 
 	const probeQuery = `SELECT id FROM users WHERE id = 1`
@@ -239,7 +246,7 @@ func TestSimpleCacheSkipsOversizedSQL(t *testing.T) {
 	srv.mu.Lock()
 	var gotCache, gotBytes int
 	var gotKeys []string
-	for _, sess := range srv.sessions {
+	srv.sessions.forEach(func(sess *session) bool {
 		gotCache += sess.simpleCacheLen()
 		gotBytes += sess.statementBytes
 		if sess.simpleCache != nil {
@@ -248,7 +255,8 @@ func TestSimpleCacheSkipsOversizedSQL(t *testing.T) {
 				return true
 			})
 		}
-	}
+		return true
+	})
 	srv.mu.Unlock()
 	c.terminate()
 	srv.Close()

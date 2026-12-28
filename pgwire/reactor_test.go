@@ -649,9 +649,10 @@ func TestReactorReadAfterWriteReturnsInline(t *testing.T) {
 	// Capture reactorConn after the session has transferred to the reactor.
 	var rc *reactorConn
 	srv.mu.Lock()
-	for _, sess := range srv.sessions {
+	srv.sessions.forEach(func(sess *session) bool {
 		rc = sess.reactor.Load()
-	}
+		return true
+	})
 	srv.mu.Unlock()
 	if rc == nil {
 		t.Fatal("expected session to be attached to reactor")

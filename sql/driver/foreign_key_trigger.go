@@ -90,8 +90,12 @@ func (p *fkMutationPlan) queueCascade(m *tableMeta, event ast.TriggerEvent, old,
 func (a *cascadeActions) fire(ctx context.Context, s *stmt, after bool) error {
 	// The plan is shared with the initiating statement. Borrow a separate
 	// frame for each table/event that needs aggregation. Ordinary cascades
-	// allocate no group map and do not materialize a trigger plan here.
-	var grouped map[cascadeEvent]*TransitionAggregates
+	// allocate no group slice and do not materialize a trigger plan here.
+	type cascadeGroup struct {
+		event cascadeEvent
+		agg   *TransitionAggregates
+	}
+	var grouped []cascadeGroup
 	var plan *localTriggerPlan
 	if len(a.statements) != 0 {
 		plan = s.localTriggers()
@@ -102,15 +106,28 @@ func (a *cascadeActions) fire(ctx context.Context, s *stmt, after bool) error {
 	if after {
 		for _, e := range a.statements {
 			if e.meta.hasTransitionAggregates(e.event) {
-				if grouped == nil {
-					grouped = make(map[cascadeEvent]*TransitionAggregates)
+				found := false
+				for i := range grouped {
+					if grouped[i].event == e {
+						found = true
+						break
+					}
 				}
-				grouped[e] = new(TransitionAggregates)
+				if !found {
+					grouped = append(grouped, cascadeGroup{event: e, agg: new(TransitionAggregates)})
+				}
 			}
 		}
 		for _, r := range a.rows {
-			if grouped != nil {
-				plan.aggregates = grouped[r.cascadeEvent]
+			if len(grouped) > 0 {
+				var agg *TransitionAggregates
+				for i := range grouped {
+					if grouped[i].event == r.cascadeEvent {
+						agg = grouped[i].agg
+						break
+					}
+				}
+				plan.aggregates = agg
 			}
 			if err := s.fireLocalTrigger(ctx, r.meta, r.doc, r.old, r.event); err != nil {
 				return err
@@ -118,8 +135,15 @@ func (a *cascadeActions) fire(ctx context.Context, s *stmt, after bool) error {
 		}
 	}
 	for _, e := range a.statements {
-		if grouped != nil {
-			plan.aggregates = grouped[e]
+		if len(grouped) > 0 {
+			var agg *TransitionAggregates
+			for i := range grouped {
+				if grouped[i].event == e {
+					agg = grouped[i].agg
+					break
+				}
+			}
+			plan.aggregates = agg
 		}
 		if err := s.fireLocalStatementTrigger(ctx, e.meta, e.event, after); err != nil {
 			return err

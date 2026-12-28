@@ -536,10 +536,7 @@ func (slot *replicatedReadReuseSlot) retainedBytes() (int64, bool) {
 	if !ok {
 		return 0, false
 	}
-	if len(slot.reader.session.prepared) != 1 {
-		return 0, false
-	}
-	if _, exists := slot.reader.session.prepared[slot.prepared]; !exists {
+	if len(slot.reader.session.prepared) != 1 || !slot.reader.session.hasPrepared(slot.prepared) {
 		return 0, false
 	}
 	// The private map is created once with exactly one Prepared and never

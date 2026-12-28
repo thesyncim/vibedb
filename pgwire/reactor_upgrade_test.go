@@ -359,11 +359,12 @@ func TestReactorCooperativeOLAPYield(t *testing.T) {
 
 	var sh *reactorShard
 	srv.mu.Lock()
-	for _, sess := range srv.sessions {
+	srv.sessions.forEach(func(sess *session) bool {
 		if rc := sess.reactor.Load(); rc != nil {
 			sh = rc.shard
 		}
-	}
+		return true
+	})
 	srv.mu.Unlock()
 	if sh == nil {
 		t.Fatal("expected session to be attached to a reactor shard")

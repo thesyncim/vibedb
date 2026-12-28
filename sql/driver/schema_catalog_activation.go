@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -483,17 +484,13 @@ func drainPublishedReplicatedSchemaSource(
 	); err != nil {
 		return false, fmt.Errorf("validate selected drain checkpoint: %w", err)
 	}
-	targets := make(map[[32]byte]struct{}, len(marker.storages))
-	for _, storage := range marker.storages {
-		targets[storage] = struct{}{}
-	}
 	root, err := os.OpenRoot(filepath.Join(absolute+".tables", replicatedSchemaSourcesDirectory))
 	if err != nil {
 		return false, fmt.Errorf("open drain source directory: %w", err)
 	}
 	defer root.Close()
 	for _, storage := range marker.sourceStorages {
-		if _, target := targets[storage]; target {
+		if slices.Contains(marker.storages, storage) {
 			return false, fmt.Errorf("%w: drain source aliases target", ErrReplicatedSchemaCatalogImage)
 		}
 		base := hex.EncodeToString(storage[:]) + ".vjc"

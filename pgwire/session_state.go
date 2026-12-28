@@ -72,6 +72,7 @@ type sessionTransport struct {
 	writeDeadlineArmed bool
 	// A failed read leaves nobody to receive an error response.
 	readFailed bool
+	connSlot   uint32
 	// terminated marks a clean client Terminate, which is not an error.
 	terminated bool
 	// binaryMode marks a VDB1 native binary wire session.
@@ -287,6 +288,7 @@ type sessionNotifications struct {
 	txPendingListens   []txListenOp
 	txNotifySavepoints []txNotifySavepoint
 	notifyPending      atomic.Bool
+	notifyID           atomic.Uint64
 	notifyWaiting      bool
 	notifyWoken        bool
 	notifyClosed       bool

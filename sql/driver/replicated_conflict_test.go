@@ -424,7 +424,7 @@ func TestReplicatedConflictTemplateGolden(t *testing.T) {
 		t.Fatal(err)
 	}
 	const want = "01000100050073636f72650104000000050073636f726501040000ff00"
-	if hex.EncodeToString(template) != want || len(ordinals) != 1 || ordinals[1] != 0 {
+	if hex.EncodeToString(template) != want || len(ordinals) != 1 || ordinals[0] != 1 {
 		t.Fatalf("template=%x ordinals=%v", template, ordinals)
 	}
 }

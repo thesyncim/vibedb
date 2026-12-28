@@ -222,7 +222,7 @@ func TestSQLSetCancellationNoPartialRowsAndRecovery(t *testing.T) {
 		statement.WriteString("SELECT id FROM set_a")
 	}
 	server.mu.Lock()
-	session := server.sessions[c.pid]
+	session := server.sessions.get(c.pid)
 	server.mu.Unlock()
 	if session == nil {
 		t.Fatal("set cancellation session is not registered")

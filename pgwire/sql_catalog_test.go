@@ -747,7 +747,7 @@ func TestSQLCatalogCancellationRollsBackAndDoesNotPoisonNextStatement(t *testing
 	c.drainWrites()
 
 	server.mu.Lock()
-	sess := server.sessions[c.pid]
+	sess := server.sessions.get(c.pid)
 	server.mu.Unlock()
 	if sess == nil {
 		t.Fatal("authenticated session is absent from the cancellation registry")

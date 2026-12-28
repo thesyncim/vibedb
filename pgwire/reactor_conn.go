@@ -496,7 +496,7 @@ func (rc *reactorConn) finalize() {
 			rc.sess.release()
 			if srv := rc.sess.server; srv != nil {
 				srv.unregister(rc.sess)
-				srv.releaseConnection(rc)
+				srv.releaseConnection(rc.sess.connSlot)
 				srv.wg.Done()
 				if err := rc.sess.endErr; err != nil && srv.opts.OnError != nil {
 					srv.opts.OnError(err)

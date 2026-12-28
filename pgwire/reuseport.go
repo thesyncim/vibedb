@@ -108,11 +108,12 @@ func (s *Server) ServeListeners(lns []net.Listener) error {
 					}
 					return
 				}
-				if !s.admitConnection(conn) {
+				slot, ok := s.admitConnection(conn)
+				if !ok {
 					_ = conn.Close()
 					continue
 				}
-				go s.serveAdmittedConnectionShard(conn, shard)
+				go s.serveAdmittedConnectionShard(conn, slot, shard)
 			}
 		}(shardIdx, ln)
 	}

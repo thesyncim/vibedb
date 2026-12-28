@@ -111,7 +111,7 @@ func TestSessionBeforeWriteSkippedWhenInactive(t *testing.T) {
 	c1 := dial(t, srvNoTimeout)
 	c1.startup(map[string]string{"user": "tester"})
 	srvNoTimeout.mu.Lock()
-	s1 := srvNoTimeout.sessions[c1.pid]
+	s1 := srvNoTimeout.sessions.get(c1.pid)
 	srvNoTimeout.mu.Unlock()
 	if s1 == nil {
 		t.Fatal("missing session s1")
@@ -130,7 +130,7 @@ func TestSessionBeforeWriteSkippedWhenInactive(t *testing.T) {
 	c2 := dial(t, srvTimeout)
 	c2.startup(map[string]string{"user": "tester"})
 	srvTimeout.mu.Lock()
-	s2 := srvTimeout.sessions[c2.pid]
+	s2 := srvTimeout.sessions.get(c2.pid)
 	srvTimeout.mu.Unlock()
 	if s2 == nil {
 		t.Fatal("missing session s2")

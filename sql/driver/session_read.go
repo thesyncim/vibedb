@@ -98,10 +98,7 @@ func (s *Session) readForCall(ctx context.Context, text string) (*Prepared, erro
 		!st.explain && !st.virtualCatalog && st.views == nil && !st.query.RequiresCatalog() &&
 		(serializableDirectRelationSelect(st.tree.Select, st.query.Table()) || st.reusableScalarRead()) {
 		if n, ok := reuse.parser.SessionReadRetainedBytes(); ok && n <= 64<<10 {
-			if s.prepared == nil {
-				s.prepared = make(map[*Prepared]struct{})
-			}
-			s.prepared[p] = struct{}{}
+			s.addPrepared(p)
 			s.lastRead, s.lastSQL = p, owned
 		}
 	}
