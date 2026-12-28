@@ -68,11 +68,11 @@ func TestAccumulatePageRankSealedMatchesDeltaAndZeroAlloc(t *testing.T) {
 	for _, tc := range filters {
 		clear(nextSealed)
 		clear(nextDelta)
-		ds, err := AccumulatePageRank(ctx, r, nil, tc.f, rank, nextSealed)
+		ds, err := r.AccumulatePageRank(ctx, nil, tc.f, rank, nextSealed)
 		if err != nil {
 			t.Fatalf("%s sealed: %v", tc.name, err)
 		}
-		dd, err := AccumulatePageRank(ctx, r, overlay, tc.f, rank, nextDelta)
+		dd, err := r.AccumulatePageRank(ctx, overlay, tc.f, rank, nextDelta)
 		if err != nil {
 			t.Fatalf("%s delta: %v", tc.name, err)
 		}
@@ -88,7 +88,7 @@ func TestAccumulatePageRankSealedMatchesDeltaAndZeroAlloc(t *testing.T) {
 
 	allocs := testing.AllocsPerRun(50, func() {
 		clear(nextSealed)
-		if _, err := AccumulatePageRank(ctx, r, nil, EdgeFilter{}, rank, nextSealed); err != nil {
+		if _, err := r.AccumulatePageRank(ctx, nil, EdgeFilter{}, rank, nextSealed); err != nil {
 			t.Fatalf("AccumulatePageRank: %v", err)
 		}
 	})
@@ -97,7 +97,7 @@ func TestAccumulatePageRankSealedMatchesDeltaAndZeroAlloc(t *testing.T) {
 	}
 	allocs = testing.AllocsPerRun(50, func() {
 		clear(nextSealed)
-		if _, err := AccumulatePageRank(ctx, r, nil, EdgeFilter{HasType: true, Type: 1}, rank, nextSealed); err != nil {
+		if _, err := r.AccumulatePageRank(ctx, nil, EdgeFilter{HasType: true, Type: 1}, rank, nextSealed); err != nil {
 			t.Fatalf("AccumulatePageRank filtered: %v", err)
 		}
 	})

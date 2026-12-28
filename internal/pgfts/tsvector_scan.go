@@ -20,30 +20,38 @@ func ToTSVectorBytesInto(dst *TSVector, cfg Config, text []byte) *TSVector {
 	if dst == nil {
 		dst = &TSVector{}
 	}
-	dst.Reset()
-	dst.rawToks = dst.rawToks[:0]
-	dst.rawArena = dst.rawArena[:0]
+	dst.build(cfg, text)
+	return dst
+}
+
+func (v *TSVector) resetInput() {
+	v.Reset()
+	v.rawToks = v.rawToks[:0]
+	v.rawArena = v.rawArena[:0]
+}
+
+func (v *TSVector) build(cfg Config, text []byte) {
+	v.resetInput()
 
 	if len(text) == 0 {
-		return dst
+		return
 	}
 
 	switch cfg {
 	case ConfigPortuguese:
-		dst.portToks, dst.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeBytesCachedInto(text, dst.portToks, dst.rawArena, &dst.portWords)
-		for _, pt := range dst.portToks {
-			dst.rawToks = append(dst.rawToks, rawLexPos{
+		v.portToks, v.rawArena = (tin.PortugueseAnalyzer{RemoveStopwords: true}).TokenizeBytesCachedInto(text, v.portToks, v.rawArena, &v.portWords)
+		for _, pt := range v.portToks {
+			v.rawToks = append(v.rawToks, rawLexPos{
 				off:    pt.ArenaOff,
 				length: pt.ArenaLen,
 				pos:    vectorPosition(pt.Pos + 1),
 			})
 		}
 	default:
-		dst.scanBytes(cfg, text)
+		v.scanBytes(cfg, text)
 	}
 
-	dst.finalize()
-	return dst
+	v.finalize()
 }
 
 // Clamp before narrowing long document positions to the packed width.

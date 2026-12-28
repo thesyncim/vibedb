@@ -95,8 +95,7 @@ func (s *PushPPRScratch) clearTouched() {
 // callHubLookupSafe invokes user-supplied HubLookup while ensuring that any
 // panic immediately clears all touched slots in scratch so subsequent calls
 // never observe dirty hash table entries.
-func callHubLookupSafe(
-	sc *PushPPRScratch,
+func (sc *PushPPRScratch) callHubLookupSafe(
 	slots []pushPPRSlot,
 	touched []uint32,
 	fn HubLookupFunc,

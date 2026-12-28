@@ -57,7 +57,7 @@ func BenchmarkPushPPR_2M_5M(b *testing.B) {
 		if st := sc.LastStats(); st.MassP+st.MassR+st.Lost != PPRScale {
 			b.Fatalf("2M/5M mass conservation failed: %+v", st)
 		}
-		want, _ := powerIterPPR(r, accuracySeed, 0.20, nil, 60, 20)
+		want, _ := r.powerIterPPR(accuracySeed, 0.20, nil, 60, 20)
 		benchPushPPROverlap = topKOverlap(got, want, 20)
 		if benchPushPPROverlap < 0.95 {
 			b.Fatalf("2M/5M top-20 overlap = %.3f < 0.95 (got=%+v want=%v)", benchPushPPROverlap, got, want)
@@ -139,7 +139,7 @@ func BenchmarkPushPPR_TypeWeights_2M_5M(b *testing.B) {
 		if st := sc.LastStats(); st.MassP+st.MassR+st.Lost != PPRScale {
 			b.Fatalf("2M/5M weighted mass conservation failed: %+v", st)
 		}
-		want, _ := powerIterPPR(r, accuracySeed, 0.20, &weights, 60, 20)
+		want, _ := r.powerIterPPR(accuracySeed, 0.20, &weights, 60, 20)
 		benchPushPPRWOverlap = topKOverlap(got, want, 20)
 		if benchPushPPRWOverlap < 0.95 {
 			b.Fatalf("2M/5M weighted top-20 overlap = %.3f < 0.95", benchPushPPRWOverlap)

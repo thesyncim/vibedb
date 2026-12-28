@@ -52,7 +52,7 @@ func (s *ReadScratch) read(ctx context.Context, d *DistributedTraversal, op Read
 	return s.p.IDs, nil
 }
 
-func readScratch(s *ReadScratch) *ReadScratch {
+func (s *ReadScratch) orNew() *ReadScratch {
 	if s == nil {
 		return &ReadScratch{}
 	}
@@ -61,7 +61,7 @@ func readScratch(s *ReadScratch) *ReadScratch {
 
 // EdgeCount reads the generation-wide count from its first complete view.
 func (d *DistributedTraversal) EdgeCount(ctx context.Context, s *ReadScratch) (uint64, error) {
-	words, err := readScratch(s).read(ctx, d, readCount, 0, 0, 0, nil)
+	words, err := s.orNew().read(ctx, d, readCount, 0, 0, 0, nil)
 	if err != nil || d.count == 0 {
 		return 0, err
 	}
@@ -72,7 +72,7 @@ func (d *DistributedTraversal) EdgeCount(ctx context.Context, s *ReadScratch) (u
 }
 
 func (d *DistributedTraversal) LookupByHash(ctx context.Context, key uint64, s *ReadScratch) (NodeID, bool, error) {
-	words, err := readScratch(s).read(ctx, d, readHash, 0, key, 0, nil)
+	words, err := s.orNew().read(ctx, d, readHash, 0, key, 0, nil)
 	if err != nil || len(words) == 0 {
 		return InvalidNodeID, false, err
 	}
@@ -83,7 +83,7 @@ func (d *DistributedTraversal) LookupByHash(ctx context.Context, key uint64, s *
 }
 
 func (d *DistributedTraversal) NodeMeta(ctx context.Context, id NodeID, s *ReadScratch) (NodeMeta, bool, error) {
-	w, err := readScratch(s).read(ctx, d, readMeta, id, 0, 0, nil)
+	w, err := s.orNew().read(ctx, d, readMeta, id, 0, 0, nil)
 	if err != nil || len(w) == 0 {
 		return NodeMeta{}, false, err
 	}
@@ -94,7 +94,7 @@ func (d *DistributedTraversal) NodeMeta(ctx context.Context, id NodeID, s *ReadS
 }
 
 func (d *DistributedTraversal) Span(ctx context.Context, id SpanID, s *ReadScratch) (Span, bool, error) {
-	w, err := readScratch(s).read(ctx, d, readSpan, NodeID(id), 0, 0, nil)
+	w, err := s.orNew().read(ctx, d, readSpan, NodeID(id), 0, 0, nil)
 	if err != nil || len(w) == 0 {
 		return Span{}, false, err
 	}
@@ -105,7 +105,7 @@ func (d *DistributedTraversal) Span(ctx context.Context, id SpanID, s *ReadScrat
 }
 
 func (d *DistributedTraversal) PayloadWidth(ctx context.Context, kind EdgeType, s *ReadScratch) (uint8, error) {
-	w, err := readScratch(s).read(ctx, d, readWidth, NodeID(kind), 0, 0, nil)
+	w, err := s.orNew().read(ctx, d, readWidth, NodeID(kind), 0, 0, nil)
 	if err != nil || d.count == 0 {
 		return 0, err
 	}
@@ -123,7 +123,7 @@ func unpackBytes(dst []byte, w []NodeID, n int) []byte {
 }
 
 func (d *DistributedTraversal) ColdRecordInto(ctx context.Context, id NodeID, s *ReadScratch, dst []byte) ([]byte, bool, error) {
-	s = readScratch(s)
+	s = s.orNew()
 	prefix := dst
 	var skip uint64
 	for {
@@ -149,7 +149,7 @@ func (d *DistributedTraversal) ColdRecordInto(ctx context.Context, id NodeID, s 
 }
 
 func (d *DistributedTraversal) HyperByContextInto(ctx context.Context, id NodeID, f HyperFilter, s *ReadScratch, dst []HyperTuple) ([]HyperTuple, error) {
-	s = readScratch(s)
+	s = s.orNew()
 	prefix := dst
 	var skip uint64
 	for {
@@ -186,11 +186,11 @@ func decodeEdge(w []NodeID) Edge {
 // ForEachOutWithPayload calls fn in row order. The payload is borrowed
 // until fn returns. A transport failure may follow earlier callbacks.
 func (d *DistributedTraversal) ForEachOutWithPayload(ctx context.Context, id NodeID, mask EdgeTypeMask, asOf Day, s *ReadScratch, fn func(Edge, []byte) bool) error {
-	return d.visitPayload(ctx, id, DirOut, mask, asOf, readScratch(s), fn)
+	return d.visitPayload(ctx, id, DirOut, mask, asOf, s.orNew(), fn)
 }
 
 func (d *DistributedTraversal) ForEachInWithPayload(ctx context.Context, id NodeID, mask EdgeTypeMask, asOf Day, s *ReadScratch, fn func(Edge, []byte) bool) error {
-	return d.visitPayload(ctx, id, DirIn, mask, asOf, readScratch(s), fn)
+	return d.visitPayload(ctx, id, DirIn, mask, asOf, s.orNew(), fn)
 }
 
 func (d *DistributedTraversal) visitPayload(ctx context.Context, id NodeID, dir Direction, mask EdgeTypeMask, day Day, s *ReadScratch, fn func(Edge, []byte) bool) error {
@@ -235,11 +235,11 @@ func (d *DistributedTraversal) visitPayload(ctx context.Context, id NodeID, dir 
 }
 
 func (d *DistributedTraversal) OutEdgesInto(ctx context.Context, id NodeID, f EdgeFilter, s *ReadScratch, dst []Edge) ([]Edge, error) {
-	return d.edges(ctx, id, DirOut, f, readScratch(s), dst)
+	return d.edges(ctx, id, DirOut, f, s.orNew(), dst)
 }
 
 func (d *DistributedTraversal) InEdgesInto(ctx context.Context, id NodeID, f EdgeFilter, s *ReadScratch, dst []Edge) ([]Edge, error) {
-	return d.edges(ctx, id, DirIn, f, readScratch(s), dst)
+	return d.edges(ctx, id, DirIn, f, s.orNew(), dst)
 }
 
 func (d *DistributedTraversal) edges(ctx context.Context, id NodeID, dir Direction, f EdgeFilter, s *ReadScratch, dst []Edge) ([]Edge, error) {

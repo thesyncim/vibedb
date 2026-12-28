@@ -39,7 +39,7 @@ func DeriveDeltaBuilder(parent *DeltaOverlay, generation uint64) (*DeltaBuilder,
 	if parent == nil || parent.inner == nil {
 		return nil, vgraph.ErrClosed
 	}
-	b, err := vgraph.DeriveDeltaBuilder(parent.inner, generation)
+	b, err := parent.inner.DeriveBuilder(generation)
 	if err != nil {
 		return nil, err
 	}
@@ -673,7 +673,7 @@ func (d *DeltaOverlay) PushPPRInto(
 		defer scratch.clearHubLookup()
 	}
 	scratch.resBuf = d.inner.PushPPRInto(
-		scratch.seedBuf, toVGraphPushPPRConfig(cfg, scratch), &scratch.inner, scratch.resBuf[:0],
+		scratch.seedBuf, scratch.config(cfg), &scratch.inner, scratch.resBuf[:0],
 	)
 	return appendVGraphPPRScores(dst, scratch.resBuf)
 }
@@ -693,7 +693,7 @@ func (d *DeltaOverlay) TypedWalkInto(
 	if scratch == nil {
 		scratch = &WalkScratch{}
 	}
-	populateVGraphWalkDFA(dfa, scratch)
+	scratch.populateDFA(dfa)
 	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	var trunc uint32
 	var err error
@@ -730,7 +730,7 @@ func (d *DeltaOverlay) SignedComponentsInto(
 	if err != nil {
 		return SignedResult{}, err
 	}
-	return copySignedResultIntoScratch(raw, scratch)
+	return scratch.copyResult(raw)
 }
 
 // TraverseTypedInto performs bounded-hop deterministic BFS over base + overlay.

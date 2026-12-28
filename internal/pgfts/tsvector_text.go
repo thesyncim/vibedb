@@ -14,10 +14,15 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 	if dst == nil {
 		return fmt.Errorf("pgfts: nil destination TSVector")
 	}
-	dst.Reset()
-	dst.rawToks = dst.rawToks[:0]
-	dst.rawArena = dst.rawArena[:0]
+	dst.resetInput()
+	if err := dst.parseLiteral(pgText); err != nil {
+		return err
+	}
+	dst.finalize()
+	return nil
+}
 
+func (v *TSVector) parseLiteral(pgText string) error {
 	i, n := 0, len(pgText)
 	for i < n {
 		for i < n && isASCIIWS(pgText[i]) {
@@ -27,7 +32,7 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 			break
 		}
 
-		lexOff := uint32(len(dst.rawArena))
+		lexOff := uint32(len(v.rawArena))
 		if pgText[i] == '\'' {
 			i++ // opening quote
 			closed := false
@@ -35,7 +40,7 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 				c := pgText[i]
 				if c == '\'' {
 					if i+1 < n && pgText[i+1] == '\'' {
-						dst.rawArena = append(dst.rawArena, '\'')
+						v.rawArena = append(v.rawArena, '\'')
 						i += 2
 						continue
 					}
@@ -47,17 +52,17 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 					if i+1 >= n {
 						return fmt.Errorf("pgfts: trailing backslash in tsvector at byte %d", i)
 					}
-					dst.rawArena = append(dst.rawArena, pgText[i+1])
+					v.rawArena = append(v.rawArena, pgText[i+1])
 					i += 2
 					continue
 				}
-				dst.rawArena = append(dst.rawArena, c)
+				v.rawArena = append(v.rawArena, c)
 				i++
 			}
 			if !closed {
 				return fmt.Errorf("pgfts: unclosed quote in tsvector")
 			}
-			if uint32(len(dst.rawArena)) == lexOff {
+			if uint32(len(v.rawArena)) == lexOff {
 				return fmt.Errorf("pgfts: empty lexeme in tsvector")
 			}
 		} else {
@@ -70,18 +75,18 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 					if i+1 >= n {
 						return fmt.Errorf("pgfts: trailing backslash in tsvector at byte %d", i)
 					}
-					dst.rawArena = append(dst.rawArena, pgText[i+1])
+					v.rawArena = append(v.rawArena, pgText[i+1])
 					i += 2
 					continue
 				}
-				dst.rawArena = append(dst.rawArena, c)
+				v.rawArena = append(v.rawArena, c)
 				i++
 			}
-			if uint32(len(dst.rawArena)) == lexOff {
+			if uint32(len(v.rawArena)) == lexOff {
 				return fmt.Errorf("pgfts: syntax error in tsvector at byte %d", i)
 			}
 		}
-		lexLen := uint32(len(dst.rawArena)) - lexOff
+		lexLen := uint32(len(v.rawArena)) - lexOff
 
 		if i < n && pgText[i] == ':' {
 			i++ // ':'
@@ -112,7 +117,7 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 					}
 					i++
 				}
-				dst.rawToks = append(dst.rawToks, rawLexPos{
+				v.rawToks = append(v.rawToks, rawLexPos{
 					off:    lexOff,
 					length: lexLen,
 					pos:    MakePosEntry(uint16(val), w),
@@ -131,7 +136,7 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 				return fmt.Errorf("pgfts: empty position list in tsvector")
 			}
 		} else {
-			dst.rawToks = append(dst.rawToks, rawLexPos{
+			v.rawToks = append(v.rawToks, rawLexPos{
 				off:    lexOff,
 				length: lexLen,
 				pos:    0,
@@ -139,7 +144,6 @@ func ParseTSVectorInto(dst *TSVector, pgText string) error {
 		}
 	}
 
-	dst.finalize()
 	return nil
 }
 

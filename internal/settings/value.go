@@ -28,7 +28,7 @@ func (e *Error) Error() string { return e.Message }
 // SQLState returns the PostgreSQL error code.
 func (e *Error) SQLState() string { return e.Code }
 
-func invalidValue(s *Setting, raw, hint string) *Error {
+func (s *Setting) invalidValue(raw, hint string) *Error {
 	return &Error{
 		Code:    SQLStateInvalidParameterValue,
 		Message: fmt.Sprintf("invalid value for parameter %q: %q", s.Name, raw),
@@ -77,10 +77,10 @@ func (s *Setting) Parse(raw string) (Value, error) {
 	case KindReal:
 		f, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
 		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-			return Value{}, invalidValue(s, raw, "")
+			return Value{}, s.invalidValue(raw, "")
 		}
 		if f < s.Min || f > s.Max {
-			return Value{}, outOfRange(s, strconv.FormatFloat(f, 'g', -1, 64),
+			return Value{}, s.outOfRange(strconv.FormatFloat(f, 'g', -1, 64),
 				strconv.FormatFloat(s.Min, 'g', -1, 64), strconv.FormatFloat(s.Max, 'g', -1, 64))
 		}
 		v.Real, v.Text = f, strconv.FormatFloat(f, 'g', -1, 64)
@@ -94,7 +94,7 @@ func (s *Setting) Parse(raw string) (Value, error) {
 			}
 		}
 		if idx < 0 {
-			return Value{}, invalidValue(s, raw, "Available values: "+strings.Join(s.Enum, ", ")+".")
+			return Value{}, s.invalidValue(raw, "Available values: "+strings.Join(s.Enum, ", ")+".")
 		}
 		v.Int, v.Text = int64(idx), s.Enum[idx]
 	default:
@@ -140,7 +140,7 @@ func ParseBool(text string) (bool, bool) {
 	return false, false
 }
 
-func outOfRange(s *Setting, got, lo, hi string) *Error {
+func (s *Setting) outOfRange(got, lo, hi string) *Error {
 	return &Error{
 		Code: SQLStateInvalidParameterValue,
 		Message: fmt.Sprintf("%s%s is outside the valid range for parameter %q (%s .. %s)",
@@ -203,7 +203,7 @@ func (s *Setting) parseInt(raw, text string) (int64, error) {
 	num, unit := text[:split], strings.TrimSpace(text[split:])
 	f, err := strconv.ParseFloat(num, 64)
 	if num == "" || err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, invalidValue(s, raw, unitHint(s.Unit))
+		return 0, s.invalidValue(raw, unitHint(s.Unit))
 	}
 	if unit != "" {
 		specs, fold := s.Unit.specs()
@@ -215,14 +215,14 @@ func (s *Setting) parseInt(raw, text string) (int64, error) {
 			}
 		}
 		if !ok {
-			return 0, invalidValue(s, raw, unitHint(s.Unit))
+			return 0, s.invalidValue(raw, unitHint(s.Unit))
 		}
 		f *= scale
 	}
 	// PostgreSQL rounds a fractional value to the nearest base unit.
 	f = math.Round(f)
 	if f < s.Min || f > s.Max {
-		return 0, outOfRange(s, strconv.FormatFloat(f, 'f', -1, 64),
+		return 0, s.outOfRange(strconv.FormatFloat(f, 'f', -1, 64),
 			strconv.FormatFloat(s.Min, 'f', -1, 64), strconv.FormatFloat(s.Max, 'f', -1, 64))
 	}
 	return int64(f), nil

@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestPublicGraphPR5Primitives(t *testing.T) {
+func TestDeltaOverlayWalkPageRankAndSignedComponents(t *testing.T) {
 	// Build sealed base graph:
 	//   Root 0 covering [0, 5] (nodes 0..5)
 	//   Anchor 6

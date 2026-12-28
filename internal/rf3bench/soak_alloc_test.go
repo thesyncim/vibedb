@@ -37,18 +37,18 @@ func TestSoakHarnessHotPathBoundedAllocs(t *testing.T) {
 	aborted := []string{"tx-w00-000000002"}
 	scratch := newInvariantCheckScratch(len(snap.Accounts))
 	// Warm map capacity once; subsequent periodic invariant checks reuse map buckets.
-	res, _ := evaluateConsistencySnapshotWithScratch("warm", 1, snap, 2, 10_000, committed, aborted, &scratch)
+	res, _ := scratch.evaluateSnapshot("warm", 1, snap, 2, 10_000, committed, aborted)
 	if !res.Passed {
 		t.Fatalf("warmup invariant check failed: %+v", res)
 	}
 	// Only the summary string formatting allocates; zero map/slice re-allocations.
 	allocs := testing.AllocsPerRun(100, func() {
-		r, logical := evaluateConsistencySnapshotWithScratch("periodic", 10, snap, 2, 10_000, committed, aborted, &scratch)
+		r, logical := scratch.evaluateSnapshot("periodic", 10, snap, 2, 10_000, committed, aborted)
 		if !r.Passed || logical == 0 {
 			t.Fatalf("invariant check failed: %+v logical=%d", r, logical)
 		}
 	})
 	if allocs > 8 {
-		t.Fatalf("evaluateConsistencySnapshotWithScratch allocs = %.1f, want <= 8 (scratch map reuse broken)", allocs)
+		t.Fatalf("evaluateSnapshot allocs = %.1f, want <= 8 (scratch map reuse broken)", allocs)
 	}
 }

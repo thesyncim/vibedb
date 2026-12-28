@@ -827,7 +827,7 @@ func BenchmarkShortestPath_100k_500k(b *testing.B) {
 			var gc, wc uint64
 			var gok, wok bool
 			path, gc, gok = r.ShortestPathInto(p[0], p[1], DirOut, EdgeFilter{}, mode.weight, &sp, path[:0])
-			want, wc, wok = oracleShortestPath(r, nil, p[0], p[1], DirOut, EdgeFilter{}, mode.weight, &os, want[:0])
+			want, wc, wok = os.shortestPath(r, nil, p[0], p[1], DirOut, EdgeFilter{}, mode.weight, want[:0])
 			if gok != wok || gc != wc || !slices.Equal(path, want) {
 				b.Fatalf("%s %d->%d: bidirectional (%v, %d, %v) != oracle (%v, %d, %v)", mode.name, p[0], p[1], path, gc, gok, want, wc, wok)
 			}
@@ -851,7 +851,7 @@ func BenchmarkShortestPath_100k_500k(b *testing.B) {
 			b.ResetTimer()
 			for i := range b.N {
 				p := pairs[i%len(pairs)]
-				want, _, _ = oracleShortestPath(r, nil, p[0], p[1], DirOut, EdgeFilter{}, mode.weight, &os, want[:0])
+				want, _, _ = os.shortestPath(r, nil, p[0], p[1], DirOut, EdgeFilter{}, mode.weight, want[:0])
 				scanned += os.scanned
 			}
 			b.ReportMetric(float64(scanned)/float64(b.N), "edges/op")

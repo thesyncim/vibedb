@@ -86,7 +86,7 @@ func TestBP128PackUnpackAndRoundTrip(t *testing.T) {
 		if !slices.Equal(gotHits, decHits) {
 			t.Fatalf("query %q roundtrip mismatch: %v vs %v", qText, gotHits, decHits)
 		}
-		wantHits := naiveBM25TopK(vecs, &q, 10)
+		wantHits := q.naiveBM25TopK(vecs, 10)
 		if len(gotHits) != len(wantHits) {
 			t.Fatalf("query %q len mismatch: got %d want %d", qText, len(gotHits), len(wantHits))
 		}
@@ -98,7 +98,7 @@ func TestBP128PackUnpackAndRoundTrip(t *testing.T) {
 	}
 }
 
-func naiveBM25TopK(vecs []TSVector, q *TSQuery, k int) []BM25Hit {
+func (q *TSQuery) naiveBM25TopK(vecs []TSVector, k int) []BM25Hit {
 	numDocs := len(vecs)
 	docLens := make([]uint32, numDocs)
 	var total uint64
@@ -270,7 +270,7 @@ func BenchmarkBP128BM25Corpus2000(b *testing.B) {
 	benchIntSink = len(hits)
 }
 
-func naiveBM25ExactTopK(vecs []TSVector, q *TSQuery, k int) []BM25Hit {
+func (q *TSQuery) naiveBM25ExactTopK(vecs []TSVector, k int) []BM25Hit {
 	numDocs := len(vecs)
 	if numDocs == 0 || k <= 0 {
 		return nil
@@ -394,7 +394,7 @@ func TestBP128ExactBooleanAndGlobalBM25ParityAndZeroAllocs(t *testing.T) {
 		if err != nil || !handled {
 			t.Fatalf("query %q: handled=%v err=%v", expr, handled, err)
 		}
-		want := naiveBM25ExactTopK(vecs, &q, 10)
+		want := q.naiveBM25ExactTopK(vecs, 10)
 		if len(got) != len(want) {
 			t.Fatalf("query %q len=%d want=%d", expr, len(got), len(want))
 		}

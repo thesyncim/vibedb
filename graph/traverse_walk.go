@@ -154,7 +154,7 @@ func (r *VGraphReader) TypedWalkInto(
 	if scratch == nil {
 		scratch = &WalkScratch{}
 	}
-	populateVGraphWalkDFA(dfa, scratch)
+	scratch.populateDFA(dfa)
 	scratch.seedBuf = copyNodeIDsToUint32(scratch.seedBuf, seeds)
 	var trunc uint32
 	var err error
@@ -174,7 +174,7 @@ func appendVGraphWalkHits(dst []WalkHit, src []vgraph.WalkHit) []WalkHit {
 	return dst
 }
 
-func populateVGraphWalkDFA(dfa *WalkDFA, scratch *WalkScratch) {
+func (scratch *WalkScratch) populateDFA(dfa *WalkDFA) {
 	tb := scratch.transBuf[:0]
 	for i := range dfa.Transitions {
 		tr := dfa.Transitions[i]

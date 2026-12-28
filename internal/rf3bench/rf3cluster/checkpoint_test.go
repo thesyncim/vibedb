@@ -10,7 +10,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/rf3bench"
 )
 
-func maxGroupCheckpointIndex(c *Cluster, nodeIdx int) uint64 {
+func (c *Cluster) maxGroupCheckpointIndex(nodeIdx int) uint64 {
 	node := c.nodes[nodeIdx]
 	node.mu.Lock()
 	store := node.store
@@ -32,21 +32,21 @@ func maxGroupCheckpointIndex(c *Cluster, nodeIdx int) uint64 {
 	return maxIdx
 }
 
-func waitCheckpointAdvances(t *testing.T, c *Cluster, nodeIdx int, after uint64, timeout time.Duration) uint64 {
+func (c *Cluster) waitCheckpointAdvances(t *testing.T, nodeIdx int, after uint64, timeout time.Duration) uint64 {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		if got := maxGroupCheckpointIndex(c, nodeIdx); got > after {
+		if got := c.maxGroupCheckpointIndex(nodeIdx); got > after {
 			return got
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	t.Fatalf("node-%d checkpoint index did not advance past %d within %s (got %d)",
-		nodeIdx+1, after, timeout, maxGroupCheckpointIndex(c, nodeIdx))
+		nodeIdx+1, after, timeout, c.maxGroupCheckpointIndex(nodeIdx))
 	return 0
 }
 
-func driveTransfers(ctx context.Context, c *Cluster, rng *rand.Rand, seqStart int64, count int) int {
+func (c *Cluster) driveTransfers(ctx context.Context, rng *rand.Rand, seqStart int64, count int) int {
 	committed := 0
 	for i := 0; i < count && ctx.Err() == nil; i++ {
 		from := rng.IntN(12)
@@ -127,15 +127,15 @@ func TestClusterCheckpointsAndHoldsDuringOutage(t *testing.T) {
 	rng := rand.New(rand.NewPCG(0x3903, 0xcafe))
 	baselineCP := make([]uint64, rf3Voters)
 	for i := 0; i < rf3Voters; i++ {
-		baselineCP[i] = maxGroupCheckpointIndex(cluster, i)
+		baselineCP[i] = cluster.maxGroupCheckpointIndex(i)
 	}
-	if n := driveTransfers(ctx, cluster, rng, 1, 20); n == 0 {
+	if n := cluster.driveTransfers(ctx, rng, 1, 20); n == 0 {
 		t.Fatal("expected initial transfers to commit")
 	}
 
 	beforeOutage := make([]uint64, rf3Voters)
 	for i := 0; i < rf3Voters; i++ {
-		beforeOutage[i] = waitCheckpointAdvances(t, cluster, i, baselineCP[i], 10*time.Second)
+		beforeOutage[i] = cluster.waitCheckpointAdvances(t, i, baselineCP[i], 10*time.Second)
 	}
 
 	// Verify holdCheckpoint stays active while a node is down longer than
@@ -183,7 +183,7 @@ func TestClusterCheckpointsAndHoldsDuringOutage(t *testing.T) {
 	// Checkpoints must resume advancing on all 3 nodes after recovery.
 	afterOutage := make([]uint64, rf3Voters)
 	for i := 0; i < rf3Voters; i++ {
-		afterOutage[i] = waitCheckpointAdvances(t, cluster, i, beforeOutage[i], 10*time.Second)
+		afterOutage[i] = cluster.waitCheckpointAdvances(t, i, beforeOutage[i], 10*time.Second)
 	}
 	close(stopWrites)
 	<-writesDone

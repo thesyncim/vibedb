@@ -513,7 +513,7 @@ func TestCorruptImagesRejected(t *testing.T) {
 				s := &hdr.Sections[secIdx]
 				s.CRC32C, s.XXH64 = sectionChecksums(cp[s.Offset : s.Offset+s.Length])
 			}
-			encodeHeader(cp[:HeaderSize], &hdr)
+			hdr.encode(cp[:HeaderSize])
 			hdr.HeaderCRC32C = crc32.Checksum(cp[:headerCRC32COff], crc32cTable)
 			binary.LittleEndian.PutUint32(cp[headerCRC32COff:HeaderSize], hdr.HeaderCRC32C)
 		}

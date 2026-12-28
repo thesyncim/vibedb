@@ -46,28 +46,32 @@ type Node struct {
 
 // Lookup resolves the exact key selected by hash.
 func Lookup(root *Node, hash uint64, key string) (Location, bool) {
-	remaining := hash
-	for root != nil {
-		slot := &root.slots[remaining&31]
-		for leaf := slot.leaf; leaf != nil; leaf = leaf.next {
-			if leaf.hash == hash && leaf.key == key {
-				return leaf.loc, true
-			}
+	for bits := hash; root != nil; bits >>= trieBits {
+		slot := &root.slots[bits&(keyBranchFactor-1)]
+		if slot.leaf != nil {
+			return slot.leaf.lookup(hash, key)
 		}
 		root = slot.child
-		remaining >>= trieBits
 	}
-	var zero Location
-	return zero, false
+	return Location{}, false
+}
+
+func (leaf *keyLeaf) lookup(hash uint64, key string) (Location, bool) {
+	for ; leaf != nil; leaf = leaf.next {
+		if leaf.hash == hash && leaf.key == key {
+			return leaf.loc, true
+		}
+	}
+	return Location{}, false
 }
 
 // Insert returns a new root containing key. The caller has already established
 // whether this is an insert or a location replacement.
 func Insert(root *Node, hash uint64, key string, loc Location) *Node {
-	return insertAt(root, 0, &keyLeaf{hash: hash, key: key, loc: loc})
+	return root.insertAt(0, &keyLeaf{hash: hash, key: key, loc: loc})
 }
 
-func insertAt(root *Node, shift uint, add *keyLeaf) *Node {
+func (root *Node) insertAt(shift uint, add *keyLeaf) *Node {
 	var out Node
 	if root != nil {
 		out = *root
@@ -75,7 +79,7 @@ func insertAt(root *Node, shift uint, add *keyLeaf) *Node {
 	i := (add.hash >> shift) & 31
 	slot := out.slots[i]
 	if slot.child != nil {
-		slot.child = insertAt(slot.child, shift+trieBits, add)
+		slot.child = slot.child.insertAt(shift+trieBits, add)
 		out.slots[i] = slot
 		return &out
 	}
@@ -87,8 +91,8 @@ func insertAt(root *Node, shift uint, add *keyLeaf) *Node {
 
 	// Complete-hash collisions stay in one leaf chain. Copying the chain also
 	// permits an existing key's location to change without mutating a snapshot.
-	if leafHasHash(slot.leaf, add.hash) {
-		slot.leaf = leafInsert(slot.leaf, add)
+	if slot.leaf.hasHash(add.hash) {
+		slot.leaf = slot.leaf.insert(add)
 		out.slots[i] = slot
 		return &out
 	}
@@ -97,24 +101,24 @@ func insertAt(root *Node, shift uint, add *keyLeaf) *Node {
 	// bytes and dependent loads than another 512-byte node. Promote only the
 	// third distinct hash. The same policy in rare deeper nodes bounds skewed
 	// tries without adding a branch to lookup.
-	if shift >= keyBucketShift && leafCount(slot.leaf) < keyLeafBucket {
-		slot.leaf = leafInsert(slot.leaf, add)
+	if shift >= keyBucketShift && slot.leaf.count() < keyLeafBucket {
+		slot.leaf = slot.leaf.insert(add)
 		out.slots[i] = slot
 		return &out
 	}
 
 	var child *Node
 	for leaf := slot.leaf; leaf != nil; leaf = leaf.next {
-		child = insertAt(child, shift+trieBits, &keyLeaf{
+		child = child.insertAt(shift+trieBits, &keyLeaf{
 			hash: leaf.hash, key: leaf.key, loc: leaf.loc,
 		})
 	}
-	child = insertAt(child, shift+trieBits, add)
+	child = child.insertAt(shift+trieBits, add)
 	out.slots[i] = keySlot{child: child}
 	return &out
 }
 
-func leafInsert(head, add *keyLeaf) *keyLeaf {
+func (head *keyLeaf) insert(add *keyLeaf) *keyLeaf {
 	if head == nil {
 		return add
 	}
@@ -123,11 +127,11 @@ func leafInsert(head, add *keyLeaf) *keyLeaf {
 	}
 	return &keyLeaf{
 		hash: head.hash, key: head.key, loc: head.loc,
-		next: leafInsert(head.next, add),
+		next: head.next.insert(add),
 	}
 }
 
-func leafHasHash(leaf *keyLeaf, hash uint64) bool {
+func (leaf *keyLeaf) hasHash(hash uint64) bool {
 	for ; leaf != nil; leaf = leaf.next {
 		if leaf.hash == hash {
 			return true
@@ -136,7 +140,7 @@ func leafHasHash(leaf *keyLeaf, hash uint64) bool {
 	return false
 }
 
-func leafCount(leaf *keyLeaf) int {
+func (leaf *keyLeaf) count() int {
 	n := 0
 	for ; leaf != nil && n < keyLeafBucket; leaf = leaf.next {
 		n++
@@ -146,11 +150,11 @@ func leafCount(leaf *keyLeaf) int {
 
 // Delete returns a root without key. Missing keys preserve the original root.
 func Delete(root *Node, hash uint64, key string) *Node {
-	out, _ := deleteAt(root, 0, hash, key)
+	out, _ := root.deleteAt(0, hash, key)
 	return out
 }
 
-func deleteAt(root *Node, shift uint, hash uint64, key string) (*Node, bool) {
+func (root *Node) deleteAt(shift uint, hash uint64, key string) (*Node, bool) {
 	if root == nil {
 		return nil, false
 	}
@@ -158,46 +162,46 @@ func deleteAt(root *Node, shift uint, hash uint64, key string) (*Node, bool) {
 	slot := root.slots[i]
 	var changed bool
 	if slot.child != nil {
-		slot.child, changed = deleteAt(slot.child, shift+trieBits, hash, key)
+		slot.child, changed = slot.child.deleteAt(shift+trieBits, hash, key)
 		if !changed {
 			return root, false
 		}
 		if shift >= keyBucketShift {
-			if leaf, ok := nodeLeafBucket(slot.child); ok {
+			if leaf, ok := slot.child.leafBucket(); ok {
 				slot = keySlot{leaf: leaf}
 			}
-		} else if leaf, ok := singleton(slot.child); ok {
+		} else if leaf, ok := slot.child.singleton(); ok {
 			slot = keySlot{leaf: leaf}
 		}
 	} else {
-		slot.leaf, changed = leafDelete(slot.leaf, hash, key)
+		slot.leaf, changed = slot.leaf.delete(hash, key)
 		if !changed {
 			return root, false
 		}
 	}
 	out := *root
 	out.slots[i] = slot
-	if nodeEmpty(&out) {
+	if out.empty() {
 		return nil, true
 	}
 	return &out, true
 }
 
-func leafDelete(head *keyLeaf, hash uint64, key string) (*keyLeaf, bool) {
+func (head *keyLeaf) delete(hash uint64, key string) (*keyLeaf, bool) {
 	if head == nil {
 		return nil, false
 	}
 	if head.hash == hash && head.key == key {
 		return head.next, true
 	}
-	next, changed := leafDelete(head.next, hash, key)
+	next, changed := head.next.delete(hash, key)
 	if !changed {
 		return head, false
 	}
 	return &keyLeaf{hash: head.hash, key: head.key, loc: head.loc, next: next}, true
 }
 
-func nodeEmpty(node *Node) bool {
+func (node *Node) empty() bool {
 	for i := range node.slots {
 		if node.slots[i].child != nil || node.slots[i].leaf != nil {
 			return false
@@ -209,7 +213,7 @@ func nodeEmpty(node *Node) bool {
 // singleton permits deletion to collapse a child with one occupied leaf slot
 // back into its parent. A full-hash collision chain is one leaf slot and can be
 // shared there unchanged.
-func singleton(node *Node) (*keyLeaf, bool) {
+func (node *Node) singleton() (*keyLeaf, bool) {
 	if node == nil {
 		return nil, false
 	}
@@ -229,16 +233,16 @@ func singleton(node *Node) (*keyLeaf, bool) {
 	return one, one != nil
 }
 
-// nodeLeafBucket flattens a promoted subtree as soon as deletion brings it
+// leafBucket flattens a promoted subtree as soon as deletion brings it
 // back within the leaf-bucket bound. Counting uses a fixed stack buffer, so
 // failed collapse checks do not allocate during churn.
-func nodeLeafBucket(node *Node) (*keyLeaf, bool) {
+func (node *Node) leafBucket() (*keyLeaf, bool) {
 	if node == nil {
 		return nil, false
 	}
 	var leaves [keyLeafBucket]*keyLeaf
 	n := 0
-	if !collectLeaves(node, &leaves, &n) || n == 0 {
+	if !node.collectLeaves(&leaves, &n) || n == 0 {
 		return nil, false
 	}
 	var head *keyLeaf
@@ -249,13 +253,13 @@ func nodeLeafBucket(node *Node) (*keyLeaf, bool) {
 	return head, true
 }
 
-func collectLeaves(node *Node, leaves *[keyLeafBucket]*keyLeaf, n *int) bool {
+func (node *Node) collectLeaves(leaves *[keyLeafBucket]*keyLeaf, n *int) bool {
 	if node == nil {
 		return true
 	}
 	for i := range node.slots {
 		slot := node.slots[i]
-		if slot.child != nil && !collectLeaves(slot.child, leaves, n) {
+		if slot.child != nil && !slot.child.collectLeaves(leaves, n) {
 			return false
 		}
 		for leaf := slot.leaf; leaf != nil; leaf = leaf.next {

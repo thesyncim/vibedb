@@ -116,7 +116,7 @@ func (f *BinaryFuse8) BuildInto(keys []uint64, sc *BinaryFuseScratch) error {
 		var tmp BinaryFuseScratch
 		sc = &tmp
 	}
-	p, err := buildBinaryFuseSkeleton(keys, sc)
+	p, err := sc.buildSkeleton(keys)
 	if err != nil {
 		return err
 	}
@@ -233,7 +233,7 @@ func (f *BinaryFuse16) BuildInto(keys []uint64, sc *BinaryFuseScratch) error {
 		var tmp BinaryFuseScratch
 		sc = &tmp
 	}
-	p, err := buildBinaryFuseSkeleton(keys, sc)
+	p, err := sc.buildSkeleton(keys)
 	if err != nil {
 		return err
 	}
@@ -337,7 +337,7 @@ func (f *BinaryFuse16) UnmarshalInto(src []byte) error {
 	return nil
 }
 
-func buildBinaryFuseSkeleton(keys []uint64, sc *BinaryFuseScratch) (bffParams, error) {
+func (sc *BinaryFuseScratch) buildSkeleton(keys []uint64) (bffParams, error) {
 	workKeys := keys
 	deduped := false
 	for {

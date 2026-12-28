@@ -90,20 +90,19 @@ func (r *Reader) PushPPRInto(
 		return dst
 	}
 	defer r.Unpin()
-	return pushPPRInto(r, nil, seeds, cfg, scratch, dst, nil, nil)
+	return scratch.pushInto(r, nil, seeds, cfg, dst, nil, nil)
 }
 
-func pushPPRInto(
+func (scratch *PushPPRScratch) pushInto(
 	base *Reader,
 	delta *DeltaOverlay,
 	seeds []uint32,
 	cfg PushPPRConfig,
-	scratch *PushPPRScratch,
 	dst []PPRScore,
 	src PageSource,
 	pageErr *error,
 ) []PPRScore {
-	n := graphNodeCount(base, delta)
+	n := base.nodeCount(delta)
 	if src != nil {
 		n = src.NodeCount()
 	}
@@ -242,7 +241,7 @@ func pushPPRInto(
 				hubVec, isHub = hubTable.Lookup(u)
 			}
 			if !isHub && hubLookup != nil {
-				hubVec, isHub = callHubLookupSafe(scratch, slots, touched, hubLookup, u)
+				hubVec, isHub = scratch.callHubLookupSafe(slots, touched, hubLookup, u)
 			}
 			if isHub {
 				sl.r = 0

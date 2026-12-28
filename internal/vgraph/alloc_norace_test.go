@@ -425,7 +425,7 @@ func TestPR5PrimitivesZeroAlloc(t *testing.T) {
 	})
 
 	// P0-1 zero-alloc verification: overlay-added ancestor subtree query (nodeX -> nodeY)
-	dbNested, err := DeriveDeltaBuilder(delta, 10)
+	dbNested, err := delta.DeriveBuilder(10)
 	if err != nil {
 		t.Fatal(err)
 	}

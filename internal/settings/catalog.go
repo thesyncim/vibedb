@@ -76,20 +76,6 @@ func (t Target) Statement() string {
 	return "ALTER ROLE"
 }
 
-func (t Target) source() Source {
-	switch {
-	case t.Kind == TargetSystem:
-		return SourceSystem
-	case t.Database != "" && t.Role != "":
-		return SourceDatabaseUser
-	case t.Role != "":
-		return SourceUser
-	case t.Database != "":
-		return SourceDatabase
-	}
-	return SourceGlobal
-}
-
 func compareEntry(a, b Entry) int { return strings.Compare(a.Name, b.Name) }
 
 func setEntry(list []Entry, name, value string) ([]Entry, bool) {
@@ -348,9 +334,9 @@ func CheckAlter(t Target, name, raw string, reset, superuser bool) (string, stri
 	}
 	switch {
 	case s.Context == ContextInternal || s.Context == ContextPostmaster && t.Kind != TargetSystem:
-		return "", "", cantChangeError(s.Name, "cannot be changed", "")
+		return "", "", s.cantChange("cannot be changed", "")
 	case s.Context == ContextSighup && t.Kind != TargetSystem:
-		return "", "", cantChangeError(s.Name, "cannot be changed now", "Set it cluster-wide with ALTER SYSTEM.")
+		return "", "", s.cantChange("cannot be changed now", "Set it cluster-wide with ALTER SYSTEM.")
 	}
 	if !superuser && (t.Kind == TargetSystem || s.Context == ContextSuperuser || s.Context == ContextSuperuserBackend) {
 		return "", "", privilegeError(s.Name, t)
@@ -370,13 +356,13 @@ func CheckAlter(t Target, name, raw string, reset, superuser bool) (string, stri
 func CheckSet(s *Setting, superuser bool) error {
 	switch s.Context {
 	case ContextInternal:
-		return cantChangeError(s.Name, "cannot be changed", "")
+		return s.cantChange("cannot be changed", "")
 	case ContextPostmaster:
-		return cantChangeError(s.Name, "cannot be changed without restarting the server", "")
+		return s.cantChange("cannot be changed without restarting the server", "")
 	case ContextSighup:
-		return cantChangeError(s.Name, "cannot be changed now", "Set it cluster-wide with ALTER SYSTEM.")
+		return s.cantChange("cannot be changed now", "Set it cluster-wide with ALTER SYSTEM.")
 	case ContextSuperuserBackend, ContextBackend:
-		return cantChangeError(s.Name, "cannot be set after connection start",
+		return s.cantChange("cannot be set after connection start",
 			"Set it with ALTER ROLE or ALTER DATABASE; it applies to new connections.")
 	case ContextSuperuser:
 		if !superuser {
@@ -387,10 +373,10 @@ func CheckSet(s *Setting, superuser bool) error {
 	return nil
 }
 
-func cantChangeError(name, reason, hint string) *Error {
+func (s *Setting) cantChange(reason, hint string) *Error {
 	return &Error{
 		Code:    SQLStateCantChangeRuntimeParam,
-		Message: fmt.Sprintf("parameter %q %s", name, reason),
+		Message: fmt.Sprintf("parameter %q %s", s.Name, reason),
 		Hint:    hint,
 	}
 }

@@ -332,7 +332,7 @@ func (c *VibeDBCluster) Validate() error {
 		}
 	}
 	if c.Spec.Restore != nil {
-		if err := validateRestoreSpec(c.Spec.Restore); err != nil {
+		if err := c.Spec.Restore.validate(); err != nil {
 			return err
 		}
 	}
@@ -350,7 +350,7 @@ func validateURI(raw string) error {
 	return nil
 }
 
-func validateRestoreSpec(r *RestoreSpec) error {
+func (r *RestoreSpec) validate() error {
 	hasLocal := r.RootDir != "" || r.TemplatePath != "" || r.OperationPath != "" || r.ArtifactPath != ""
 	if r.BackupURI == "" && !hasLocal {
 		return fmt.Errorf("%w: spec.restore requires backupURI or local restore paths", ErrInvalidClusterSpec)
