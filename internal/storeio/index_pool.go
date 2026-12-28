@@ -15,6 +15,7 @@ import (
 type indexPool struct {
 	mu      sync.Mutex
 	indexes []uint32
+	inline  [16]uint32
 	notify  chan struct{}
 	waiters uint32
 	closed  bool
@@ -25,9 +26,16 @@ type indexPool struct {
 }
 
 func newIndexPool(count int) *indexPool {
-	p := &indexPool{
-		indexes: make([]uint32, count),
-		notify:  make(chan struct{}, 1),
+	p := &indexPool{}
+	initIndexPool(p, count)
+	return p
+}
+
+func initIndexPool(p *indexPool, count int) {
+	if count <= len(p.inline) {
+		p.indexes = p.inline[:count]
+	} else {
+		p.indexes = make([]uint32, count)
 	}
 	// The end of indexes is the stack top. Reversing initialization preserves
 	// the established first-pop order 0, 1, ... without paying for it later.
@@ -35,7 +43,6 @@ func newIndexPool(count int) *indexPool {
 		p.indexes[index] = uint32(count - index - 1)
 	}
 	p.available.Store(int64(count))
-	return p
 }
 
 func (p *indexPool) pop() (uint32, bool) {
@@ -104,6 +111,9 @@ func (p *indexPool) pushN(indexes []uint32) {
 }
 
 func (p *indexPool) wakeLocked() {
+	if p.notify == nil {
+		return
+	}
 	switch p.waiters {
 	case 0:
 		return
@@ -127,6 +137,9 @@ func (p *indexPool) wakeLocked() {
 // Callers retry their pop after registering, closing the race with pushN.
 func (p *indexPool) prepareWait() <-chan struct{} {
 	p.mu.Lock()
+	if p.notify == nil {
+		p.notify = make(chan struct{}, 1)
+	}
 	p.waiters++
 	notify := p.notify
 	p.mu.Unlock()
@@ -168,7 +181,9 @@ func (p *indexPool) close() {
 	p.closed = true
 	p.indexes = nil
 	p.available.Store(0)
-	close(p.notify)
+	if p.notify != nil {
+		close(p.notify)
+	}
 	p.mu.Unlock()
 }
 

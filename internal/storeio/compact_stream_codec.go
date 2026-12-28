@@ -436,7 +436,9 @@ func (s *compactStreamScratch) tryEncodeStructuralOrDictFSST(values [][]byte, li
 	}
 	enc, ok := tryEncodeFSSTBounded(s.structuralBuf[:0], rows, maxPayload, &s.structural.fsst)
 	s.structural.fsst.hintBody = nil
-	s.structuralBuf = enc
+	if enc != nil {
+		s.structuralBuf = enc
+	}
 	if ok && len(enc) < maxPayload && len(enc) <= int(^uint16(0)) {
 		return compactStreamEncoding{
 			kind:  compactStreamStructural,
@@ -501,7 +503,9 @@ func (s *compactStreamScratch) tryEncodeStructural(values [][]byte, limit int) (
 		// directly into structuralBuf without a second buffer or copy.
 		enc, ok := tryEncodeFSSTBounded(dst[:0], rows, bestLen, &s.structural.fsst)
 		s.structural.fsst.hintBody = nil
-		dst = enc
+		if enc != nil {
+			dst = enc
+		}
 		if ok && len(enc) < bestLen {
 			bestKind = StructuralFSST
 		}

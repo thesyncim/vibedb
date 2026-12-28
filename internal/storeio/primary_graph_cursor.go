@@ -509,7 +509,7 @@ func (c *PrimaryGraphCursor) VisitInlineFast(
 	if c == nil || c.done || fn == nil {
 		return nil, PageRef{}, nil
 	}
-	if len(c.upper) != 0 || len(c.prefix) != 0 || fast == nil {
+	if len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 || fast == nil {
 		return c.VisitInlineDecoded(decoder, fn)
 	}
 	for {

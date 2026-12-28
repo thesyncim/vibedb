@@ -79,11 +79,12 @@ func TestCommitterBufferInitFailureClosesDeviceAndNotifiesDrained(t *testing.T) 
 		failureNotified: make(chan struct{}),
 	}
 	c.wait = sync.NewCond(&c.waitMu)
-	initCh := make(chan committerInit, 1)
-	c.run(file, initCh, func(*os.File, DeviceOptions) (Device, error) {
+	c.initDone.Add(1)
+	c.run(file, func(*os.File, DeviceOptions) (Device, error) {
 		return dev, nil
 	})
-	res := <-initCh
+	c.initDone.Wait()
+	res := c.initResult
 	if !errors.Is(res.err, want) {
 		t.Fatalf("init err = %v, want %v", res.err, want)
 	}

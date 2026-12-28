@@ -309,6 +309,7 @@ func createFromPrimaryGraphRecords(
 	if err != nil {
 		return 0, err
 	}
+	defer primaryPlan.Release()
 	primaryPageCount := primaryPlan.PageCount()
 	pageCount := primaryPageCount
 	if placed {

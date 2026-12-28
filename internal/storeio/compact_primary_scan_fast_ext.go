@@ -243,7 +243,17 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 				st.lengthBit = st.cursor * 8
 				st.bit = (st.cursor + lengthBytes) * 8
 			}
-			length := int(uint64(st.value) + compactReadBits(op.data, st.lengthBit, st.width))
+			var deltaLen uint64
+			if w := st.width; w != 0 {
+				byteAt := st.lengthBit >> 3
+				shift := st.lengthBit & 7
+				if byteAt+8 <= len(op.data) && shift+w <= 64 {
+					deltaLen = (binary.LittleEndian.Uint64(op.data[byteAt:]) >> uint(shift)) & ((uint64(1) << uint(w)) - 1)
+				} else {
+					deltaLen = compactReadBits(op.data, st.lengthBit, w)
+				}
+			}
+			length := int(uint64(st.value) + deltaLen)
 			st.lengthBit += st.width
 			if length < 0 || length > CommonPrimaryLeafMaxExtentBytes {
 				return out, pos, false
@@ -314,6 +324,17 @@ func (f *CompactPrimaryScanFast) appendExtRow(
 						dst8[4], dst8[5], dst8[6], dst8[7] = base+byte(e), base+byte(g), base+byte(h), base+byte(j)
 						char += 8
 						bit += 8 * width
+					}
+					if rem := length - char; rem > 0 && width == 5 && bit>>3+8 <= dataLen {
+						packed := binary.LittleEndian.Uint64(data[bit>>3:]) >> uint(bit&7)
+						codes := compactSpreadAlphabet5(packed)
+						shift := uint((8 - rem) * 8)
+						check := (codes << shift) >> shift
+						if (check+uint64(128-alphaLen)*0x0101010101010101)&0x8080808080808080 != 0 {
+							return out, pos, false
+						}
+						binary.LittleEndian.PutUint64(out[pos+char:], codes+uint64(base)*0x0101010101010101)
+						char = length
 					}
 					for ; char < length; char++ {
 						byteAt := bit >> 3
