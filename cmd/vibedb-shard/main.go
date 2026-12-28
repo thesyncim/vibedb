@@ -52,6 +52,7 @@ import (
 	"github.com/thesyncim/vibedb/internal/pageio"
 	"github.com/thesyncim/vibedb/internal/processprofile"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
+	"github.com/thesyncim/vibedb/internal/runtimeopt"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/internal/servicetls"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -59,6 +60,7 @@ import (
 )
 
 func main() {
+	_ = runtimeopt.Tune(runtimeopt.Config{})
 	os.Exit(runProfiled(os.Args))
 }
 

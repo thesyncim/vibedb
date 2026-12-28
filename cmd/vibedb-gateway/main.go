@@ -8,9 +8,11 @@ import (
 
 	"github.com/thesyncim/vibedb/internal/gatewayruntime"
 	"github.com/thesyncim/vibedb/internal/processprofile"
+	"github.com/thesyncim/vibedb/internal/runtimeopt"
 )
 
 func main() {
+	_ = runtimeopt.Tune(runtimeopt.Config{})
 	os.Exit(runProfiled(os.Args))
 }
 

@@ -278,6 +278,7 @@ type heapArena struct {
 	tag     Tag
 	buf     []byte
 	trackID uint64
+	release func([]byte) error
 	used    int
 	active  int
 	closed  bool
@@ -350,12 +351,20 @@ func (a *heapArena) Close() error {
 		a.mu.Unlock()
 		return ErrPinned
 	}
-	a.closed = true
 	buf := a.buf
 	id := a.trackID
+	fn := a.release
+	if fn != nil && cap(buf) > 0 {
+		if err := fn(buf[:cap(buf)]); err != nil {
+			a.mu.Unlock()
+			return err
+		}
+	}
+	a.closed = true
 	a.buf = nil
 	a.used = 0
 	a.trackID = 0
+	a.release = nil
 	a.mu.Unlock()
 
 	if cap(buf) > 0 {
