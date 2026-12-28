@@ -2,49 +2,54 @@
 
 [Documentation](../README.md) / [Developer guide](README.md)
 
-Use Go 1.27 or later. Run these commands from the repository root.
-For a first check, choose a package and force a fresh execution.
+All commands on this page assume Go 1.27 or later and are run from the
+repository root. When iterating on a specific package, pass `-count=1 -v`
+so cached results do not hide failures and skipped tests remain visible:
 
 ```sh
 make test PACKAGES=./distribution TEST_FLAGS='-count=1 -v'
 ```
 
-Look for the expected test names and a final `ok`. If you see
-`[no tests to run]`, check your filter, build tags and platform.
+Verify that the output lists the expected test names followed by `ok`. If Go
+reports `[no tests to run]`, check your `-run` filter, build tags, and target
+platform.
 
 ## Make targets
 
-The [Makefile](../../Makefile) passes `TEST_FLAGS` to Go and defaults to
-`GOEXPERIMENT=simd`. Use the same package list with `nosimd` to check the
-portable implementation.
+Targets in the [Makefile](../../Makefile) forward `TEST_FLAGS` to `go test`
+and default to `GOEXPERIMENT=simd`. Override `GOEXPERIMENT` with `nosimd` on
+the same package list to exercise the portable fallback implementation.
 
 | Goal | Command |
 | --- | --- |
 | Build the root module | `make build` |
-| Check for common Go mistakes | `make vet` |
-| Exercise portable code | `make test GOEXPERIMENT=nosimd PACKAGES=./distribution TEST_FLAGS='-short -count=1'` |
+| Run static checks | `make vet` |
+| Exercise portable fallbacks | `make test GOEXPERIMENT=nosimd PACKAGES=./distribution TEST_FLAGS='-short -count=1'` |
 | Run all root packages serially | `make test TEST_FLAGS='-p=1 -timeout=25m -count=1'` |
-| Measure selected operations on one CPU | `make bench` |
-| Check documentation | Install the [docs dependencies](../STYLE.md#verify-changes), then run `make docs-check`. |
+| Run selected single-CPU benchmarks | `make bench` |
+| Validate documentation | Install the [docs dependencies](../STYLE.md#verify-changes), then run `make docs-check`. |
 
-Root commands skip [nested modules](../../CONTRIBUTING.md#nested-modules).
+Root `make` targets do not traverse
+[nested modules](../../CONTRIBUTING.md#nested-modules).
 
 ## CI shards and race lanes
 
-List the packages first when reproducing a CI failure. The `sql` shard
-includes `query`, `store`, `pgwire` and subpackages of `sql`. The top-level
-`sql` package is in `core`, which also runs vet. The `process` shard owns
-gateway runtime tests and the shard and gateway commands.
+When reproducing a CI failure, start by printing the exact package list for
+the failing shard. The `sql` shard covers `query`, `store`, `pgwire`, and
+subpackages of `sql`, while the top-level `sql` package belongs to `core`
+(which also runs `go vet`). The `process` shard owns the gateway runtime tests
+along with the shard and gateway commands.
 
 ```sh
 scripts/ci/test-shard.sh sql --list
 scripts/ci/test-shard.sh sql
 ```
 
-For `store/durable`, choose `durable`, `durable-compact`, `durable-churn`
-or `durable-large-cache`. These jobs run different tests in the same
-package. For a race, platform or CI script failure, run the matching check.
-The Windows command compiles tests without executing them.
+Tests in `store/durable` are partitioned across four shards—`durable`,
+`durable-compact`, `durable-churn`, and `durable-large-cache`—each running a
+distinct subset of the same package. Use the commands below to reproduce
+race detector runs, 32-bit cross-compilation checks (which compile tests
+without executing them), or CI script self-tests:
 
 ```sh
 scripts/ci/storage-race.sh all                                   # storage race lanes: storeio, durable-heavy, durable-rest
@@ -60,12 +65,14 @@ python3 -m unittest discover -s scripts/ci -p '*_test.py'        # CI script sel
 
 ## Linux-only and process qualification gates
 
-Use Linux for tests that depend on `fallocate`, `/proc` or a Linux build
-tag. Without its variable a gated test skips, and the package still
-reports `ok`. Enable only the tests you need. Each row names the package
-whose process tests the variables gate. A few are also read elsewhere:
-`VIBEDB_RF3_QUORUM_QUALIFICATION` gates tests in `gateway` and
-`shardservice` too. Use a memory-limited container for the node memory test.
+Tests that rely on `fallocate`, `/proc`, or Linux-specific build tags must
+run on Linux. If a gate variable is unset, the test skips and its package
+still reports `ok`, so enable only the variables required for the scenario
+under investigation. Each row below lists the primary package for those
+variables, though a few are shared across packages—for example,
+`VIBEDB_RF3_QUORUM_QUALIFICATION` also gates tests in `gateway` and
+`shardservice`. Run the node memory qualification test inside a
+memory-limited container.
 
 | Package | Set the relevant variable to `1` |
 | --- | --- |
@@ -79,13 +86,15 @@ whose process tests the variables gate. A few are also read elsewhere:
 | `internal/replicatedstate` | `VIBEDB_APPLY_10M` |
 | `integration/pgclient` | `VIBEDB_TEST_PSQL` |
 
-Use `-count=1 -v` and confirm each required test passed without skipping.
+Always include `-count=1 -v` and confirm that every required test printed
+`PASS` rather than `SKIP`.
 
 ## Reproduce Linux CI from macOS
 
-This example runs a hot-shard mutation against real processes. The
-source mount is read-only. Named volumes keep temporary files and caches
-on the Linux filesystem so the test can request strict allocation.
+The command below runs the hot-shard mutation test against real processes in
+a Linux container. It mounts the repository read-only and stores temporary
+files and Go caches in named Docker volumes so the test runs on a native
+Linux filesystem capable of strict allocation:
 
 ```sh
 docker run --rm \
@@ -99,13 +108,15 @@ docker run --rm \
   go test -count=1 -timeout=6m -run '^TestGatewayHotShardMutationProcesses$' -v ./internal/gatewayruntime
 ```
 
-Expect `PASS` for `TestGatewayHotShardMutationProcesses`. Docker removes
-the container on exit. Named volumes persist for future runs.
+Verify that `TestGatewayHotShardMutationProcesses` reports `PASS`. Docker
+removes the container on exit while retaining the named volumes for reuse in
+subsequent runs.
 
 ## Pre-push checklist
 
-After committing your intended changes, verify that regeneration leaves
-the working tree clean.
+After committing your changes, run the checks below to confirm formatting,
+static analysis, allocation budgets, generated files, and documentation all
+pass cleanly:
 
 ```sh
 export GOEXPERIMENT=simd
@@ -116,7 +127,8 @@ go generate ./internal/featurestate && git diff --exit-code
 make docs-check
 ```
 
-See [qualification workflows](../qualification/README.md) and
+For full CI job definitions and documentation verification steps, see
+[qualification workflows](../qualification/README.md) and
 [STYLE.md](../STYLE.md#verify-changes).
 
 ## Source map

@@ -2,7 +2,8 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Stability](../status.md)
 
-Build the tools from one revision, then ask any command for its flags.
+Build all CLI binaries from the same repository revision, then pass `-h` to
+any subcommand to inspect its exact flag list:
 
 ```sh
 mkdir -p bin
@@ -19,39 +20,41 @@ Usage of cluster backup create:
   ...
 ```
 
-Running `vibedb`, `vibedb-shard` or `vibedb-gateway` with no arguments
-lists the subcommands. Flags accept one or two leading dashes. Most
-commands return `2` for bad arguments, including `-h`, and `1` for a
-runtime failure. A `vibedb` usage error prints what is wrong, then the
-command's usage, on stderr. The Kubernetes operator returns `2` on any error.
-`vibedb-verify verify`, `salvage` and `repack` take no flags and treat
-`-h` as a filename.
+Invoking `vibedb`, `vibedb-shard`, or `vibedb-gateway` with no arguments
+lists available subcommands. Flags accept either one or two leading dashes.
+Most commands exit with status `2` on invalid arguments (including `-h`) and
+status `1` on runtime errors; `vibedb` prints the specific error followed by
+command usage to stderr. The Kubernetes operator exits with status `2` on any
+error, and `vibedb-verify verify`, `salvage`, and `repack` accept no flags,
+treating `-h` as a literal filename.
 
 | Task | Binary |
 | --- | --- |
-| Start a local cluster, import data or manage a deployment | [vibedb](#vibedb) |
+| Start a local cluster, import data, or manage a deployment | [vibedb](#vibedb) |
 | Prepare and serve storage nodes | [vibedb-shard](#vibedb-shard) |
-| Serve a separate gateway, roll out a schema or activate a restore | [vibedb-gateway](#vibedb-gateway) |
+| Serve a separate gateway, roll out a schema, or activate a restore | [vibedb-gateway](#vibedb-gateway) |
 | Check a file offline or recover readable rows | [vibedb-verify](#vibedb-verify-and-kubernetes-helpers) |
 | Manage Kubernetes or test a Kind deployment | [vibedb-operator and vibedb-kube-qualify](#vibedb-verify-and-kubernetes-helpers) |
 
-Command summaries show syntax. Replace each `<placeholder>` with your own
-value. Square brackets mark optional arguments. A vertical bar separates
-alternatives. Omit these symbols when running the command.
+In command synopses below, replace each `<placeholder>` with an actual
+value. Square brackets denote optional arguments and vertical bars separate
+alternatives; omit those metacharacters when invoking the command.
 
 ## `vibedb`
 
 ### `cluster dev`
 
-Start a [local cluster](../operations/local-cluster.md) with three
-replicas. Use `--replicas 1` only for development without failover.
-PostgreSQL and per-node metrics listeners require three replicas.
+Starts a [local cluster](../operations/local-cluster.md) with three replicas
+by default. Use `--replicas 1` only for development without failover, since
+both the PostgreSQL endpoint and per-node metrics listeners require three
+replicas.
 
 ```sh
 vibedb cluster dev --root "$PWD/dev-cluster" --pg-listen 127.0.0.1:7432
 ```
 
-For custom placement and startup schema, use these options.
+For custom placement, resource thresholds, or a startup schema, pass the
+options below:
 
 ```text
 vibedb cluster dev --root <abs-path> [--replicas 1|3] [--node-log] [--physical-nodes 3|6] \
@@ -65,95 +68,97 @@ vibedb cluster dev --root <abs-path> [--replicas 1|3] [--node-log] [--physical-n
   [--shard-binary path] [--diagnostics-on-exit]
 ```
 
-The supervisor waits 30 seconds for readiness. If a node stops, it shuts
-down the other children with a 10-second grace period. Use
-`--diagnostics-on-exit` to see the last 64 KiB of each child log.
-`--node-log` selects shared node logs for a fresh RF3 cluster.
+The supervisor waits up to 30 seconds for readiness; if any node exits, it
+terminates the remaining child processes with a 10-second grace period. Pass
+`--diagnostics-on-exit` to dump the trailing 64 KiB of each child log on
+exit, and `--node-log` to enable shared node logs when initializing a fresh
+RF3 cluster.
 
-Set `--node-max-memory-bytes` on each launch. Here zero or omission lets
-each node derive its bound from the cgroup. Passing zero directly to
-`serve-node -max-memory-bytes` disables the watermark.
+Specify `--node-max-memory-bytes` on every launch because it is not
+persisted. Under `cluster dev`, omitting it or passing `0` lets each node
+derive its bound from the cgroup limit, whereas passing `0` directly to
+`serve-node -max-memory-bytes` disables the watermark entirely.
 
-`--node-disk-soft-pressure-pct`, `--node-disk-hard-reserve-pct` and
-`--node-disk-min-free-bytes` pass the [disk guard](limits.md) thresholds
-to every node. Omit one to keep the node default. The supervisor checks
-`CREATE TABLE` against the same thresholds. Set them on each launch;
-they are not retained.
+Similarly, `--node-disk-soft-pressure-pct`, `--node-disk-hard-reserve-pct`,
+and `--node-disk-min-free-bytes` forward the [disk guard](limits.md)
+thresholds to every node (and to the supervisor's `CREATE TABLE` check) for
+that launch only; omit any flag to retain the node default.
 
-`--metrics-http-listens` gives each physical node, in order, its loopback
-`/healthz`, `/readyz`, and Prometheus `/metrics` endpoint (`serve-node
--metrics-http-listen`). It needs exactly one distinct literal loopback address
-per physical node and is not retained across restarts.
+`--metrics-http-listens` assigns each physical node, in order, its loopback
+`/healthz`, `/readyz`, and Prometheus `/metrics` listener (`serve-node
+-metrics-http-listen`). It requires exactly one distinct literal loopback
+address per physical node and is not retained across restarts.
 
-`--table-schema` reads a startup file with one `CREATE TABLE` and optional
-named indexes. Declare unique indexes to make them global. Use
-`--global-index` to select a named non-unique index for global placement.
-The supervisor retains the declaration in `tables.vibejson`.
-
-The startup loader and [online DDL](../api/pgwire.md) use different
-validation paths. Test an online index build on a populated table through
-SQL. See the [gateway tests](../../gateway/cluster_multicolumn_unique_and_fk_test.go)
-for composite keys, duplicate rejection and rollback.
+`--table-schema` reads a startup file containing a single `CREATE TABLE`
+statement and optional named indexes. Unique indexes declared there become
+global automatically, while `--global-index` promotes a named non-unique
+index to global placement; the supervisor persists these declarations in
+`tables.vibejson`. Because the startup loader and
+[online DDL](../api/pgwire.md) follow different validation paths, verify
+online index builds on populated tables over SQL (see the
+[gateway tests](../../gateway/cluster_multicolumn_unique_and_fk_test.go) for
+composite keys, duplicate rejection, and rollback).
 
 ### `import` (`pg_dump` streaming loader)
 
-Use a PostgreSQL 16 plain SQL dump with either `COPY ... FROM stdin` or
-`--inserts`. Start with a fresh destination. The importer reads standard
-input if you omit the filename.
+Imports a PostgreSQL 16 plain SQL dump using either `COPY ... FROM stdin` or
+`--inserts` into a fresh destination, reading from stdin when no filename is
+supplied:
 
 ```sh
 vibedb import --db new.vdb --progress --json dump.sql
 ```
 
-To target a running PostgreSQL endpoint, replace `--db new.vdb` with
-`--dsn "$DESTINATION_URL"`. The server controls durability. Only a
-local catalog accepts `--bulk` and `--continue-on-error`.
+Replace `--db new.vdb` with `--dsn "$DESTINATION_URL"` to load into a running
+PostgreSQL endpoint, in which case the server governs durability. The
+`--bulk` and `--continue-on-error` flags apply only to local embedded
+catalogs.
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--db` | none | Path of an embedded catalog. Give this or `--dsn`. |
+| `--db` | none | Path of an embedded catalog. Provide either `--db` or `--dsn`. |
 | `--dsn` | none | PostgreSQL connection URI of a running endpoint |
-| `--file` or positional filename | stdin | Use a file or `-` for stdin |
+| `--file` or positional filename | stdin | Input file path, or `-` for stdin |
 | `--batch-size` | 2,000 | Maximum rows per COPY transaction |
 | `--batch-bytes` | 4,194,304 | Maximum COPY payload bytes per transaction |
 | `--insert-batch` | 64 | Rows per INSERT generated from COPY |
 | `--bulk` | off | Embedded only. [Defer syncs](#choose-a-durability-boundary) until the end of the load. |
 | `--skip-unsupported` | off | Skip unsupported statements instead of failing |
-| `--continue-on-error` | off | Embedded only. Pass over a failing statement or COPY block and [report it](#read-the-report-before-switching-over). |
+| `--continue-on-error` | off | Embedded only. Skip a failing statement or COPY block and [report it](#read-the-report-before-switching-over). |
 | `--progress` | off | Log progress to stderr |
-| `--progress-interval` | 5s | Frequency of stderr updates with `--progress` |
+| `--progress-interval` | 5s | Interval between stderr updates when `--progress` is enabled |
 | `--json` | off | Write final statistics as JSON |
 
 #### Choose a durability boundary
 
-Ordinary import syncs the journal at each COPY commit (at most 64 rows
-in the embedded store). On macOS this uses `F_FULLFSYNC`. Completed
-batches can survive an interrupted load.
+In ordinary mode, the importer syncs the recovery journal after each COPY
+commit (at most 64 rows in the embedded store), using `F_FULLFSYNC` on macOS,
+so completed batches can survive an interrupted load.
 
 **Use `--bulk` only for a new catalog you can recreate.** It requires an
-empty database. An interrupted bulk import leaves a marker that blocks
-future opens. If you see `database was left by an interrupted bulk load`,
-restart from the original dump at a fresh path. To reclaim the failed
-load, first confirm the destination, then remove its catalog, its
-`<db>.tables` directory and its `<db>.bulkload` marker together. Never
-remove the marker alone.
+empty database, and an interrupted bulk load leaves a marker that blocks
+subsequent opens. If opening fails with
+`database was left by an interrupted bulk load`, re-import from the original
+dump into a fresh path. To delete a failed load, confirm the destination path
+first and remove the catalog file, its `<db>.tables` directory, and its
+`<db>.bulkload` marker together—never remove the marker alone.
 
-1. Before deferring syncs, the importer writes and syncs `<db>.bulkload`.
-2. Table writes, primary-key rebuilds and index splits can skip syncs.
-   Tables reuse freed storage, skip hole punching and omit crash-recovery
-   journal records. Dirty pages trigger a checkpoint at one quarter of
-   the table page-cache budget (default cache size 64 MiB).
-3. At completion the importer checkpoints and syncs each table, syncs
-   the catalog and table directories, then removes the marker. Successful
-   loads have the same durability as ordinary imports. Subsequent writes
-   use the journal again.
+1. Before deferring syncs, the importer creates and syncs `<db>.bulkload`.
+2. Table writes, primary-key rebuilds, and index splits may skip syncs;
+   tables reuse freed storage, skip hole punching, and omit crash-recovery
+   journal records. Dirty pages trigger a checkpoint at one quarter of the
+   table page-cache budget (default cache size 64 MiB).
+3. On completion, the importer checkpoints and syncs every table, syncs the
+   catalog and table directories, and removes `<db>.bulkload`. Once finished,
+   the catalog carries the same durability guarantees as an ordinary import
+   and subsequent writes resume journaling.
 
 #### Schema first, then data (`--bulk`)
 
-A normal dump adds primary keys after loading rows. That can rewrite
-each populated table. To load directly under the final key, take schema
-and data dumps from the same unchanging source. Check both exports
-succeeded before starting the import.
+A standard `pg_dump` file adds primary keys after loading table data, which
+can force a rewrite of every populated table. To load rows directly under
+their final primary keys, export schema and data from the same unchanging
+source and confirm both dumps succeeded before importing:
 
 ```sh
 pg_dump --schema-only --no-owner --no-privileges "$SOURCE_URL" > schema.sql &&
@@ -161,59 +166,63 @@ pg_dump --data-only --no-owner --no-privileges "$SOURCE_URL" > rows.sql &&
 cat schema.sql rows.sql | vibedb import --bulk --db fresh.vdb --progress -
 ```
 
-Only bulk mode defers statements. Within an explicit transaction the
-importer executes statements in order. Outside a transaction these
-rules apply.
+Statement deferral applies only in `--bulk` mode. Inside an explicit
+transaction, statements execute strictly in order; outside one, the importer
+applies the following rules:
 
 | Statement | When it runs |
 | --- | --- |
-| `ADD PRIMARY KEY` with or without a constraint name | Immediately. An empty table needs only a catalog change. A populated table needs a rewrite. |
-| COPY, literal INSERT VALUES, SET, RESET, dump calls to `pg_catalog.setval` and `set_config`, grants, revokes and default privileges | Immediately |
-| Secondary indexes and other post-data definitions | In arrival order after the last statement, before the final sync |
-| Anything else, including UPDATE, DELETE, INSERT SELECT, ON CONFLICT, SELECT, CALL, DO and other DDL | Replay pending definitions first. Later definitions can queue again. |
+| `ADD PRIMARY KEY` with or without a constraint name | Immediately. An empty table requires only a catalog update, whereas a populated table requires a rewrite. |
+| COPY, literal INSERT VALUES, SET, RESET, dump calls to `pg_catalog.setval` and `set_config`, grants, revokes, and default privileges | Immediately |
+| Secondary indexes and other post-data definitions | Replayed in arrival order after the final statement, before the final sync |
+| Anything else, including UPDATE, DELETE, INSERT SELECT, ON CONFLICT, SELECT, CALL, DO, and other DDL | Flushes pending definitions first; subsequent definitions may queue again. |
 
-Post-data includes unique, foreign-key, exclusion and check constraints,
-clustering, replica identity, indexes, triggers, rules, row security,
-policies, statistics, event triggers, publications, subscriptions,
-materialized view refreshes and associated comments and security labels.
-Queueing a definition does not imply the destination supports it. Install
-foreign keys before triggers on the same table to avoid `2BP01`.
+Post-data definitions encompass unique, foreign-key, exclusion, and check
+constraints, clustering, replica identity, indexes, triggers, rules, row
+security, policies, statistics, event triggers, publications, subscriptions,
+materialized view refreshes, and associated comments and security labels.
+Queueing a definition does not imply that the destination supports it. On
+tables with both foreign keys and triggers, install foreign keys before
+triggers to avoid `2BP01`.
 
-The queue holds up to 64 MiB of SQL text. If it overflows, retry in
-standard dump order. Progress shows `phase=post-data stmt=i/n` during
-replay, including long index builds. The report flags early replay and
-counts primary-key rewrites. A private replacement table syncs once
-before publication in both modes. Its row count reveals duplicate keys
-without keeping every key in memory.
+The deferral queue holds up to 64 MiB of SQL text; if it overflows, retry in
+standard dump order. With `--progress`, replay logs
+`phase=post-data stmt=i/n` (including long index builds), and the final
+report flags early replays and counts primary-key rewrites. In both modes, a
+private replacement table syncs once before publication, and its row count
+detects duplicate keys without holding every key in memory.
 
 #### Read the report before switching over
 
-By default, the first failure stops the import. Duplicate primary keys
-can fail COPY in schema-first order. Deferred unique or foreign-key
-violations appear as `deferred post-data statement i of n` after COPY.
+By default, the first error aborts the import. Duplicate primary keys can
+fail during `COPY` in schema-first order, while deferred unique or
+foreign-key violations surface after `COPY` as
+`deferred post-data statement i of n`.
 
-- `--skip-unsupported` counts skipped directives, including during replay.
-  Check every skip. A missing [trigger](triggers.md#row-validation-triggers)
-  leaves its rule unenforced. Unsupported trigger definitions and
-  `ALTER TABLE ... ENABLE/DISABLE TRIGGER` normally stop the load.
-- `--continue-on-error` logs failures to stderr, returns status `1`
-  for a partial load and lists the first 256 failures in JSON under
-  `failure_list`. COPY retains earlier committed batches, reports the
-  count and drops the rest of that block. Individual INSERT statements
-  commit separately. Even with failed post-data statements, a completed
-  bulk load in this mode can leave an openable, incomplete database.
-- Cancellation, broken input such as a missing COPY terminator and a
-  failed explicit transaction still stop the load.
+- `--skip-unsupported` counts skipped directives, including those skipped
+  during replay. Inspect every skip before switching traffic, since a
+  missing [trigger](triggers.md#row-validation-triggers) leaves its rule
+  unenforced; unsupported trigger definitions and
+  `ALTER TABLE ... ENABLE/DISABLE TRIGGER` normally abort the load.
+- `--continue-on-error` logs failures to stderr, exits with status `1` on a
+  partial load, and records the first 256 errors in JSON under
+  `failure_list`. For `COPY`, previously committed batches remain in place,
+  their count is reported, and the remainder of that block is dropped, while
+  individual `INSERT` statements commit separately. Even when post-data
+  statements fail, a completed bulk load under this flag can leave an
+  openable but incomplete database.
+- Cancellation, malformed input (such as a missing `COPY` terminator), and a
+  failed explicit transaction still terminate the load.
 
-See [import measurements](import-measurements.md) for examples where
-bulk mode helped and where it cost more.
+See [import measurements](import-measurements.md) for cases where bulk mode
+reduced total time and cases where it added overhead.
 
 ### `cluster doctor`
 
-Check `/healthz`, `/readyz`, `/metrics` and TLS certificates on gateways
-and shards. Start with quorum, leader balance and version skew. Then
-look for certificate expiry, query failures, low disk space, memory or
-page-cache pressure, and lag in the WAL, archive or backups.
+Inspects `/healthz`, `/readyz`, `/metrics`, and TLS certificates across
+gateways and shards, checking quorum, leader balance, and version skew
+before evaluating certificate expiry, query error rates, disk headroom,
+memory or page-cache pressure, and WAL, archive, or backup lag.
 
 ```text
 vibedb cluster doctor [--gateways <url,...>] [--shards <url,...>] \
@@ -222,13 +231,14 @@ vibedb cluster doctor [--gateways <url,...>] [--shards <url,...>] \
   [--insecure-skip-verify] [--timeout 5s] [--json]
 ```
 
-`--cluster-root` loads TLS defaults from `cluster.vibejson` and endpoints
-from `doctor-endpoints.json` in that directory. `vibedb cluster dev`
-writes that file while it serves `--metrics-http-listens`, so
-`vibedb cluster doctor --cluster-root <root>` alone checks a local cluster. `--roots` is an alias for `--ca-cert`.
-`--insecure-skip-verify` skips chain verification and still reports
-certificate expiry. Each finding is a warning or critical according to
-these thresholds.
+Passing `--cluster-root` loads TLS defaults from `cluster.vibejson` and
+endpoints from `doctor-endpoints.json` in that directory. Because
+`vibedb cluster dev` writes `doctor-endpoints.json` whenever
+`--metrics-http-listens` is configured,
+`vibedb cluster doctor --cluster-root <root>` alone suffices to check a local
+cluster. `--roots` is an alias for `--ca-cert`, and `--insecure-skip-verify`
+skips chain validation while still reporting certificate expiry. Findings are
+classified as warning or critical against these thresholds:
 
 | Check | Warning | Critical |
 | --- | --- | --- |
@@ -240,9 +250,10 @@ these thresholds.
 | Leader count over the cluster average | `--leader-skew-warn 1.5` | none |
 | Age of the last successful backup | `--backup-max-age 24h` | none |
 
-When the certificate's start is known, the expiry thresholds shrink to
-the last third (warning) and the last tenth (critical) of its lifetime,
-so a newly issued 30-day certificate is healthy.
+When a certificate's `NotBefore` start time is known, expiry thresholds
+narrow to the final third (warning) and final tenth (critical) of its
+lifetime so that a newly issued 30-day certificate does not trigger an
+immediate alert.
 
 ### PKI, policy, and version
 
@@ -287,41 +298,43 @@ vibedb cluster version [--check-peers 1.0..1.1,1.0..1.1] [--active 1.0] [--json]
   [--endpoints <url,...> [--ca-cert <pem>] [--client-cert <pem> --client-key <pem>] [--timeout 10s]]
 ```
 
-`init-operator` and `init-node` accept `--cluster-id <32-hex>` with
-`--cluster-incarnation <32-hex>` in place of `--trust-domain-from`.
-`--update-policy` adds the new principal to `--policy`: `membership` and
-`topology` for an operator, `data_read` and `data_write` for a storage
-node. All three certificate commands accept `--identity-oid`, which
-defaults to `1.3.6.1.4.1.32473.1.1`.
+Both `init-operator` and `init-node` accept `--cluster-id <32-hex>` paired
+with `--cluster-incarnation <32-hex>` in place of `--trust-domain-from`.
+With `--update-policy`, the new principal is added to `--policy` with
+`membership` and `topology` for an operator, or `data_read` and `data_write`
+for a storage node. All three certificate commands accept `--identity-oid`
+(default `1.3.6.1.4.1.32473.1.1`).
 
-`policy grant` and `policy revoke --capabilities` write capability names
-in the order the [policy format](../design/security.md#read-a-policy)
-requires, and refuse an unknown name without changing the file.
+`policy grant` and `policy revoke --capabilities` serialize capability names
+in the canonical order required by the
+[policy format](../design/security.md#read-a-policy) and reject unknown
+names without modifying the file.
 
 ### Rolling upgrades
 
-Use `cluster version` to check version strings offline. To inspect the
-running cluster, pass its admin endpoints with the coordinator first.
-Review the [upgrade procedure](../operations/upgrades.md) before changing
-state.
+`cluster version` validates version strings offline, while
+`cluster upgrade` inspects and advances a running cluster (pass its admin
+endpoints with the coordinator listed first). Review the
+[upgrade procedure](../operations/upgrades.md) before mutating cluster
+state:
 
 ```sh
 vibedb cluster upgrade status --endpoints "$ENDPOINTS" --json
 vibedb cluster upgrade plan --endpoints "$ENDPOINTS" --target "$VERSION"
 ```
 
-Supply a `major.minor` target. Use `prepare --target` to record the
-plan, optionally with `--started-by`. Use `advance` with optional
-`--phase rolling` or `--phase verifying`, then `finalize`. Use `abort`
-with `--reason` to record an aborted upgrade. Each command accepts
-`--endpoints`, `--json`, `--timeout` (15s), `--ca-cert`, `--client-cert`
-and `--client-key`.
+Pass a `major.minor` target to `plan` and `prepare --target` (optionally
+with `--started-by` to record the plan). Progress with `advance` (optionally
+`--phase rolling` or `--phase verifying`), complete with `finalize`, or stop
+with `abort --reason`. Every subcommand accepts `--endpoints`, `--json`,
+`--timeout` (`15s`), `--ca-cert`, `--client-cert`, and `--client-key`.
 
 ### Session snapshots and promotion
 
-Choose one snapshot action per invocation. Restore to a new directory.
-Promotion transfers write ownership. Read the [cutover guide](../design/local-promotion.md)
-before starting a live transfer.
+Each invocation performs one snapshot action; always restore into a new
+directory. Because promotion permanently transfers write ownership, review
+the [cutover guide](../design/local-promotion.md) before initiating a live
+transfer:
 
 ```text
 vibedb snapshot --root <repo> --db <offline-catalog> [--every <duration>]
@@ -333,36 +346,36 @@ vibedb cluster promote --root <dir> --from <https-url> --handoff <name> --ledger
 vibedb cluster promote --root <dir> [--status | --cancel | --standby]
 ```
 
-`cluster promote` also takes `--shard-binary <path>` to choose the
-`vibedb-shard` executable it supervises. With `--serve`, set
+Use `--shard-binary <path>` with `cluster promote` to select the supervised
+`vibedb-shard` executable. With `--serve`, configure
 `VIBEDB_PROMOTION_VOTERS` and `VIBEDB_PROMOTION_LAUNCHER` for
-[three-host placement](../design/promotion-voters.md). The launcher
-uses `cluster promote --receive-voter <2|3> --root <dir> --shard-binary <path> [--serve]`
-on the designated host over a private authenticated stream. Receiver
-`--serve` keeps an activated voter running after the stream closes.
-Use SIGTERM on that host to stop it. With receiver `--serve`, add both
-`--ledger <tls-address>` and `--handoff <name>` to
-[recover a missing activation decision](../design/promotion-voters.md#recover-a-missing-activation-decision).
-Add receiver `--standby` to allow a conditional claim after source release.
-This requires ledger UPDATE access as well as SELECT.
-To restart a stopped standby from its original disk without a launcher,
-replace `--receive-voter` with `--resume-voter` and keep `--serve --standby`,
-the root, binary, ledger and handoff flags. See
+[three-host placement](../design/promotion-voters.md); the launcher runs
+`cluster promote --receive-voter <2|3> --root <dir> --shard-binary <path> [--serve]`
+on each target host over a private authenticated stream. On the receiver,
+`--serve` keeps an activated voter running after the stream closes until
+stopped with `SIGTERM`. Adding both `--ledger <tls-address>` and
+`--handoff <name>` lets the receiver
+[recover a missing activation decision](../design/promotion-voters.md#recover-a-missing-activation-decision),
+and adding `--standby` enables conditional claim after source release
+(requiring ledger `UPDATE` as well as `SELECT` privileges). To restart a
+stopped standby from its original disk without a launcher, replace
+`--receive-voter` with `--resume-voter` while retaining `--serve --standby`,
+the root, binary, ledger, and handoff flags; see
 [standby restart](../design/promotion-voters.md#restart-both-standbys-without-the-supervisor).
 
-Set `VIBEDB_SNAPSHOT_TOKEN` on both HTTPS endpoints. See
-[live snapshots and promotion](../design/local-promotion.md) to capture
-an open session, provision standbys or plan a permanent ownership transfer.
+Set `VIBEDB_SNAPSHOT_TOKEN` on both HTTPS endpoints. Refer to
+[live snapshots and promotion](../design/local-promotion.md) for capturing
+an open session, provisioning standbys, and planning ownership transfers.
 
 ### Backup and archive replay
 
-Use [backup and restore](../operations/backup-restore.md) to choose between
-a cluster backup and a single group replay. `create` takes one consistent
-cluster timestamp by default. To select the timestamp, pass
-`--snapshot-timestamp` in Unix nanoseconds and optionally
-`--snapshot-logical` for its logical tick. `--allow-partial-transactions`
-exports each group independently instead, and a transaction across groups
-can then be restored in only some of them. Keep the backup ID.
+See [backup and restore](../operations/backup-restore.md) to decide between a
+cluster backup and single-group archive replay. By default, `create` captures
+one consistent cluster timestamp; pass `--snapshot-timestamp` (Unix
+nanoseconds) and optionally `--snapshot-logical` (logical tick) to select a
+specific cut. Passing `--allow-partial-transactions` exports each group
+independently instead, meaning a transaction spanning groups may appear in
+only a subset of them. Record the returned 64-lowercase-hex-digit backup ID.
 
 ```text
 vibedb cluster backup create --profile <file> [--backup-id <hex>] [--snapshot-timestamp <ns> [--snapshot-logical <n>] | --allow-partial-transactions] [--json] [--timeout 1m]
@@ -370,15 +383,16 @@ vibedb cluster backup status --profile <file> --backup-id <hex> [--json] [--time
 vibedb cluster backup list --profile <file> [--json] [--timeout 1m]
 ```
 
-`vibedb cluster backup --profile <file>` with no action runs `create`.
-A backup ID is 64 lowercase hex digits.
+Running `vibedb cluster backup --profile <file>` with no subcommand invokes
+`create`.
 
-Check the archive chain, per-group index ranges and gaps with `status`.
-Use `export` to copy entries, or `restore` to replay a group. `restore`
-needs `--group-id` when the archive holds more than one group. Every
-`pitr` action accepts `--json` and, for S3 storage, `--s3-endpoint`,
-`--s3-region` and `--s3-path-style`. In `restore`, `--archive` and
-`--target-dir` are aliases for `--archive-dir` and `--output-dir`.
+For WAL archives, `pitr status` verifies the archive chain, per-group index
+ranges, and gaps; `pitr export` copies entries to a directory; and
+`pitr restore` replays a group (requiring `--group-id` when the archive
+contains more than one group). All `pitr` subcommands accept `--json` and,
+for S3-backed archives, `--s3-endpoint`, `--s3-region`, and
+`--s3-path-style`. In `restore`, `--archive` and `--target-dir` are aliases
+for `--archive-dir` and `--output-dir`.
 
 ```text
 vibedb cluster pitr status --archive <path|s3://...> [--json]
@@ -386,9 +400,9 @@ vibedb cluster pitr export --archive <path|s3://...> (--to-timestamp <RFC3339> |
 vibedb cluster pitr restore --archive-dir <path|s3://...> --output-dir <dir> [--group-id <group>] [--until-index <n>] [--until-time <RFC3339>] [--json]
 ```
 
-**Before deleting history**, check retention requirements and verify
-the backups you intend to keep. Release a specific backup by ID or
-prune archived entries before a timestamp or log position.
+**Before deleting history**, confirm your retention requirements and verify
+the backups you plan to keep. You can release a single backup by ID or prune
+archived entries prior to a timestamp or log position:
 
 ```text
 vibedb cluster backup release --profile <file> --backup-id <hex> [--json]
@@ -397,11 +411,12 @@ vibedb cluster pitr prune --archive <path|s3://...> --before <RFC3339|LSN>
 
 ### Online cluster scaling
 
-The operator profile needs `topology` to read state. A change also needs
-`membership`. Save the 64-hex-digit request ID and reuse it for retries
-of that change. Pass `--wait` for up to 24 hours or poll `status` with
-the operation ID. Use `--json` for the full response. When you omit
-`--request-id`, the command generates one.
+Reading cluster state requires the `topology` capability in the operator
+profile, while mutating topology also requires `membership`. Save the
+64-hex-digit request ID and reuse it whenever retrying a mutation. Pass
+`--wait` to wait up to 24 hours, or poll `status` with the returned operation
+ID; add `--json` for the complete response. If `--request-id` is omitted,
+the command generates one automatically.
 
 ```text
 vibedb cluster nodes        --profile <f> [--json] [--wait d]
@@ -420,17 +435,17 @@ vibedb cluster status       --profile <f> --operation <64-hex> [--json] [--wait 
 | `prepare-rf3` / `serve-rf3` / `bootstrap-rf3` / `adopt-restored-rf3` | Prepare, serve, cold-bootstrap, or adopt standalone RF3 member(s) |
 | `init` / `serve` | Static development shard (non-RF3) |
 
-Every subcommand except `init` and `serve` takes `-manifest <path>`.
-`init` takes `-store`, `-distribution`, `-shard` and
+Every subcommand except `init` and `serve` requires `-manifest <path>`.
+`init` takes `-store`, `-distribution`, `-shard`, and
 `-allocation-generation`. `serve` adds `-listen`, `-epoch`,
-`-routing-version`, the TLS flags (`-tls-certificate`, `-tls-key`,
-`-tls-roots`, `-tls-identity-oid`, `-tls-handshake-timeout`),
-`-authorization-policy`, `-max-connections`, `-max-handshakes`, the
-`-pitr-*` flags below and `-dev-plaintext-loopback`.
+`-routing-version`, TLS flags (`-tls-certificate`, `-tls-key`, `-tls-roots`,
+`-tls-identity-oid`, `-tls-handshake-timeout`), `-authorization-policy`,
+`-max-connections`, `-max-handshakes`, the `-pitr-*` flags below, and
+`-dev-plaintext-loopback`.
 
 ### `serve-node` flags
 
-Runtime options stay in effect when `SIGHUP` reloads the manifest.
+Runtime flags remain in effect across `SIGHUP` manifest reloads.
 
 | Flag | Default | Meaning |
 | --- | ---: | --- |
@@ -456,35 +471,37 @@ Runtime options stay in effect when `SIGHUP` reloads the manifest.
 | `-pitr-retention-ceiling-bytes` | `1073741824` | Above this many retained node-log bytes, checkpoints proceed despite archive failure and record a gap. |
 | `-otel-endpoint` / `-otel-service-name` / `-otel-sample-ratio` | `""` / service default / `1.0` | Configure OTLP/HTTP tracing via flags or `OTEL_EXPORTER_OTLP_*` and `OTEL_SERVICE_NAME`. With no endpoint the tracer allocates nothing. |
 
-`serve-rf3` accepts the manifest, lane, memory, disk, metrics, archive
-and tracing flags from this table. The controller lease, transaction
-timeout, PostgreSQL, drain, slow-query, statement-statistics and
-promotion flags belong to `serve-node` only.
+`serve-rf3` accepts the manifest, lane, memory, disk, metrics, archive, and
+tracing flags above. The controller lease, transaction timeout, PostgreSQL,
+drain, slow-query, statement-statistics, and promotion flags apply only to
+`serve-node`.
 
 #### Signals and credential rotation
 
-Use `SIGUSR1` to write `rf3-diagnostics.json` and `SIGINT` or `SIGTERM`
-for a clean stop. With `-reload-prepared-groups`, `SIGHUP` can add
-prepared groups. Check the outcome separately from TLS reload.
+Send `SIGUSR1` to write `rf3-diagnostics.json`, and `SIGINT` or `SIGTERM`
+for a graceful shutdown. When `-reload-prepared-groups` is enabled, `SIGHUP`
+can append prepared groups; verify its outcome separately from TLS reload.
 
-On `SIGHUP`, both shard modes reread the certificate, key and roots
-from their manifest. The standalone gateway uses `--tls-certificate`,
-`--tls-key` and `--tls-roots`. A missing or corrupt file, untrusted
-chain or changed key leaves the old credentials active. Check stderr
-for a refusal. A successful reload affects new handshakes only.
+On `SIGHUP`, both shard modes reload the certificate, key, and roots bundle
+from their manifest, while the standalone gateway reloads
+`--tls-certificate`, `--tls-key`, and `--tls-roots`. A missing or corrupt
+file, untrusted chain, or changed key leaves the active credentials in place
+and logs a refusal to stderr; a successful reload applies only to subsequent
+handshakes.
 
-Rotate a CA in three stages. Send `SIGHUP` after each stage and verify
-new connections before proceeding.
+Rotate a CA in three stages, sending `SIGHUP` and verifying new connections
+after each step:
 
-1. Add the new CA to every roots bundle alongside the old one.
-2. Reissue leaf certificates with the new CA and `--reuse-key`.
-3. Remove the old CA from the bundles.
+1. Add the new CA certificate to every roots bundle alongside the old one.
+2. Reissue leaf certificates under the new CA with `--reuse-key`.
+3. Remove the old CA certificate from the bundles.
 
 ## `vibedb-gateway`
 
-Start by checking the catalog. In replicated mode, keep the initial
-catalog immutable. Give each gateway a separate private route seed
-and supply the deployment’s TLS and policy settings. See the [distributed setup guide](../operations/distributed.md).
+Begin by inspecting and validating the catalog file. In replicated mode, keep
+the initial catalog immutable, assign each gateway its own private route
+seed, and configure the deployment's TLS and authorization policy settings
+(see the [distributed setup guide](../operations/distributed.md)).
 
 | Subcommand | Purpose |
 | --- | --- |
@@ -494,8 +511,8 @@ and supply the deployment’s TLS and policy settings. See the [distributed setu
 | `restore-activate` | Activate restored RF3 groups (`-manifest`) |
 | `backup-repository list\|release` | List or release published backups in a stopped gateway's repository (`-repository`, `-backup-id`, `-max-*` limits); see [backup and restore](../operations/backup-restore.md#list-and-release-backups) |
 
-`schema-rollout` accepts every `serve` flag. `serve` flags fall into
-these groups. Run `vibedb-gateway serve -h` for each description.
+`schema-rollout` accepts all `serve` flags. Flags for `serve` are organized
+into the groups below; run `vibedb-gateway serve -h` for full descriptions.
 
 | Group | Flags and defaults |
 | --- | --- |
@@ -512,10 +529,11 @@ these groups. Run `vibedb-gateway serve -h` for each description.
 
 ## `vibedb-verify` and Kubernetes helpers
 
-Stop writers and preserve the original files first. Verification and
-salvage read the source. **Repack opens its source for writing. Run it
-only on a copy.** See the [verification guide](../operations/verification.md)
-for how to interpret the result.
+Stop all writers and preserve the original files before running offline
+tools. Both `verify` and `salvage` open their inputs read-only, whereas
+**`repack` opens its source for writing and should only be run on a copy.**
+See the [verification guide](../operations/verification.md) for output
+interpretation.
 
 ```text
 vibedb-verify verify  <store-file|database-dir|sql-catalog>   # read-only structural, row-count, exact-index and journal-pairing check; for a dir or SQL catalog (or its .tables dir), per table
@@ -525,8 +543,8 @@ vibedb-verify backup  [--json] [--strict-single-keyspace] [--allow-foreign-build
 vibedb-verify pitr    [--json] [--max-hlc-gap <duration>] [--monotonic-timestamps] [--fail-on-orphans] [--rate-limit-bytes <n>] [--s3-endpoint <url>] [--s3-region <region>] [--s3-path-style] <pitr-archive-dir|uri>
 ```
 
-`backup` and `pitr` scrub a backup repository or a log archive offline.
-See [backup and restore](../operations/backup-restore.md).
+The `backup` and `pitr` subcommands scrub a backup repository or log archive
+offline; see [backup and restore](../operations/backup-restore.md).
 
 - `vibedb-operator`: `reconcile`, `bootstrap`, `render`, `validate`, `prepare`,
   `prepare-gateway`, `restore-group`, `adopt-restore` ([Kubernetes](../operations/kubernetes.md),

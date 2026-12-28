@@ -2,22 +2,25 @@
 
 [Documentation](../README.md) / [Reference](README.md) · [Choose a protocol](protocols.md) · [Go client](../api/native-tcp.md)
 
-Use this page to decode a capture or implement a client for
-[`ServeRemote`](../../remote_server.go). Pin both ends to the same VibeDB
-revision. The version byte identifies the framing. It does not negotiate
-the SQL dialect, metadata enums or storage format.
+This specification documents the framing and message layout implemented by
+[`ServeRemote`](../../remote_server.go) for decoding packet captures or
+implementing clients. Both endpoints must run the same VibeDB revision: the
+protocol version byte identifies the framing only and does not negotiate the
+SQL dialect, metadata enums, or storage format.
 
-**Authenticate the stream before the first frame.** The application supplies
-a connected stream and a dedicated, authorized database session per client.
-On an untrusted network use TLS with peer verification. There is no login,
-encryption, role selection or TLS upgrade in the native handshake.
+**Authenticate the stream before the first frame.** The host application is
+responsible for passing a connected stream and a dedicated, authorized
+database session per client, using mutually verified TLS over untrusted
+networks. The native handshake provides no login, encryption, role selection,
+or TLS upgrade.
 
 ## A complete exchange
 
-The client sends one request and waits for one reply. There are no request
-IDs. The following trace opens a session, starts a read-only transaction at
-Read Committed and rolls it back. Each line is a complete frame in hex.
-The vertical bar separates the header from the body.
+The protocol is strictly request-response with no request IDs: the client
+sends one frame and waits for one reply. The hex trace below opens a
+session, starts a read-only Read Committed transaction, and rolls it back.
+Each line is a complete frame, with `|` separating the 8-byte header from
+the body:
 
 ```text
 client  56 44 01 01  00 00 00 00 |
@@ -28,15 +31,16 @@ client  56 44 01 08  00 00 00 00 |
 server  56 44 01 00  01 00 00 00 | 00
 ```
 
-The first reply says the session is idle and supports cursor previews.
-The next two replies show the session entering and leaving a transaction.
-Close the stream to end the session. The server closes its database
-session, releases prepared statements and rolls back any open transaction.
+The first reply reports that the session is idle (`00`) and advertises
+cursor preview support (`01`); the next two replies show the session
+entering (`01`) and leaving (`00`) a transaction. Closing the stream ends the
+session, releases its prepared statements, and rolls back any open
+transaction.
 
 ## Frame layout
 
 All integer fields are little-endian except the job ID in `CancelJob`.
-Offsets start at zero. There is no padding, checksum or message terminator.
+Offsets are zero-based, with no padding, checksum, or message terminator.
 
 | Offset | Bytes | Meaning |
 | ---: | ---: | --- |
@@ -46,13 +50,14 @@ Offsets start at zero. There is no padding, checksum or message terminator.
 | 4 | 4 | Unsigned body size in bytes, excluding this eight-byte header |
 | 8 | size | Body, at most 16 MiB in either direction |
 
-Read exactly eight header bytes, validate the size before allocating,
-then read the entire body. A stream read can contain part of a frame or
-several frames. Keep any following bytes for the next frame. The Go
-client allows only one outstanding request and rejects extra reply bytes.
+Readers should consume exactly eight header bytes, validate the body length
+before allocating, and then read the full body. Because a stream read may
+return a partial frame or span multiple frames, retain any leftover bytes
+for the next frame. The Go client allows at most one request in flight and
+rejects unexpected trailing bytes in a reply.
 
-Every response body starts with a one-byte session state, including
-errors. Save that byte before interpreting the rest of the response.
+Every response body—including errors—begins with a one-byte session state
+that callers should record before interpreting the remainder of the payload:
 
 | State | Client action |
 | ---: | --- |
@@ -61,20 +66,21 @@ errors. Save that byte before interpreting the rest of the response.
 | 2 | Failed transaction. Roll back to a valid savepoint or roll back the transaction. |
 | 3 | Closed. Discard the connection and every statement ID. |
 
-Status zero means success. For any other status the remaining bytes are
-the error message, truncated to 65,536 bytes, with no length prefix.
-See [error handling](#error-handling) before retrying a write.
+A status byte of `0` indicates success. For any nonzero status, the
+remaining bytes carry an unprefixed error message truncated to 65,536 bytes.
+Review [error handling](#error-handling) before retrying any write.
 
 ## Operations
 
-The table uses **decimal** opcodes. Send Hello exactly once as the first
-frame. Start with the high four bits clear. Only clients using
-[previews](#optional-cursor-previews) need to change them.
+Opcodes in the table below are **decimal**. Send `Hello` exactly once as
+the opening frame, leaving the high four bits of the opcode byte clear
+unless using [cursor previews](#optional-cursor-previews).
 
-`raw` consumes the rest of the body. `bytes` means a u32 byte count followed
-by that many bytes. `text` uses the same layout for a string. A flag is one
-byte, zero or one. Empty means zero bytes after the mandatory response
-state, or zero body bytes for a request.
+In the column descriptions, `raw` consumes the remainder of the body,
+`bytes` denotes a `u32` byte count followed by that many bytes, and `text`
+uses the same length-prefixed layout for UTF-8 strings. A flag is a single
+byte (`0` or `1`), and "Empty" means zero body bytes in a request or zero
+bytes after the mandatory session-state byte in a response.
 
 | Code | Operation | Request body | Success after state |
 | ---: | --- | --- | --- |
@@ -93,38 +99,42 @@ state, or zero body bytes for a request.
 | 13 | Jobs | Empty | Raw JSON array of [Info](../../internal/dbjob/jobs.go) |
 | 14 | CancelJob | **Big-endian** u64 job ID | Flag indicating acceptance |
 
-Isolation codes are 0 for default, 1 for Read Committed, 2 for Repeatable
-Read and 3 for Serializable. Check the backend's supported modes.
-A successful cancellation request can precede completion. Poll Jobs for
-the terminal state. Preserve unsigned 64-bit job IDs when parsing JSON.
-A nil Go slice encodes as JSON `null`.
+Isolation codes are `0` (default), `1` (Read Committed), `2` (Repeatable
+Read), and `3` (Serializable); verify which modes the target backend
+supports. Because a `CancelJob` reply may confirm acceptance before the job
+actually stops, poll `Jobs` until the terminal state appears. Preserve full
+unsigned 64-bit precision when parsing job IDs, and note that a nil Go
+slice encodes as JSON `null`.
 
 ## Prepare and execute
 
-Prepare sends the SQL itself, with no inner length. The descriptor uses
-Go's JSON field names. Keep at least `ID`, `Rows` and `Names` until release.
+`Prepare` sends raw SQL text with no inner length prefix and returns a JSON
+descriptor using Go's exported field names. Clients must retain at least
+`ID`, `Rows`, and `Names` until the statement is released.
 
 | Field | Use |
 | --- | --- |
 | `ID` | Nonzero u32 scoped to this connection |
 | `Statement`, `Rows` | [Statement kind](../../sql/dml.go) and whether the statement returns rows |
-| `Params` | Ordered objects with `Kind`, `Type`, `Position`, `TypePosition` and `TargetDefault` from the [driver](../../sql/driver/runtime.go) |
+| `Params` | Ordered objects with `Kind`, `Type`, `Position`, `TypePosition`, and `TargetDefault` from the [driver](../../sql/driver/runtime.go) |
 | `Names`, `Schema` | Result column names and [OutputColumn](../../query/plan.go) objects |
 
-The server admits 1,024 live statements per connection. It assigns IDs
-in increasing order and refuses new plans if the counter is exhausted.
-Release an ID after closing its cursor. Never reuse an ID on a new stream.
+Each connection permits up to 1,024 live prepared statements. The server
+assigns IDs monotonically and refuses further plans once the counter is
+exhausted; release each ID after closing its cursor and never reuse an ID
+across streams.
 
-Query and Exec share an execution body. Use Query for statements with
-results, including writes with `RETURNING`.
+`Query` and `Exec` share the execution body layout below. Use `Query` for
+any statement that produces rows, including writes with a `RETURNING`
+clause.
 
 ```text
 direct    u32(0)   text(SQL)   u32(argument_count)   argument ...
 prepared  u32(ID)              u32(argument_count)   argument ...
 ```
 
-Send at most 65,535 arguments. Each begins with a tag byte. SQL NULL,
-an empty string and a raw JSON null have different encodings.
+Each request accepts at most 65,535 arguments, each prefixed with a tag
+byte so that SQL `NULL`, empty strings, and raw JSON `null` remain distinct:
 
 | Tag | Value | Following bytes |
 | ---: | --- | --- |
@@ -139,36 +149,36 @@ an empty string and a raw JSON null have different encodings.
 | 9 | Unsigned integer | u64 |
 | 10 | Timestamp | text in RFC3339Nano format, sent in UTC by the Go client |
 
-For example, suppose statement 7 looks up a score by integer ID and
-returns one column. Query it with 42. The reply contains the number 99.
+The trace below executes prepared statement `7` with a single integer
+argument `42` and receives a single numeric result cell `99`:
 
 ```text
 client  56 44 01 04  11 00 00 00 | 07 00 00 00  01 00 00 00  03 2a 00 00 00 00 00 00 00
 server  56 44 01 00  0b 00 00 00 | 00  01 00 00 00  02 00 00 00  39 39
 ```
 
-The request has 17 body bytes. The reply has 11, including the state.
-The last two bytes are ASCII digits because result cells use JSON.
-
-A capture of the [Go client](../../remote.go) on a server that advertises
-previews shows the same reply and the same request body. Its opcode byte
-is `14`, because that client sets the [preview](#optional-cursor-previews)
-nibble on every Query.
+The request body is 17 bytes long, and the 11-byte reply body begins with
+the session state (`00`), row count (`1`), and cell length (`2`), followed
+by ASCII `99` because result cells are JSON-encoded. When capturing the
+[Go client](../../remote.go) against a server that advertises previews, the
+request body and reply match, except the request opcode byte is `14` because
+the Go client sets the [preview](#optional-cursor-previews) nibble on every
+`Query`.
 
 ## Decode a query reply
 
-1. Read the session state and check the status.
-2. For a direct query, read the description below. For a prepared query,
-   use the saved descriptor. A prepared reply starts immediately with
-   the row count after the state.
-3. Read the u32 row count. The column count is the number of names.
-   Reject a row count above `1,048,576 / max(1, column_count)` before
-   multiplying counts or reserving space.
-4. Read one nonempty `bytes` value per cell in row order. Each is a
-   [JSON value](../../query/result.go). Decode numbers without losing
-   precision. JSON `null` occupies four payload bytes.
-5. If bytes remain on an initial query, decode the portal list below.
-   Reject trailing data elsewhere.
+1. Read the session state byte and verify the response status.
+2. For a direct query, parse the description block below; for a prepared
+   query, reuse the cached descriptor, since a prepared reply starts directly
+   with the row count after the state byte.
+3. Read the `u32` row count, using the length of `Names` as the column
+   count. Reject any row count exceeding `1,048,576 / max(1, column_count)`
+   before multiplying counts or allocating buffers.
+4. Read one nonempty `bytes` value per cell in row-major order, each holding
+   a [JSON value](../../query/result.go). Decode numbers without losing
+   precision, noting that JSON `null` occupies four payload bytes.
+5. On an initial query, if bytes remain after the cells, decode the portal
+   list described below; reject trailing bytes in all other replies.
 
 ```text
 description  u32(name_count)   text(name) ...
@@ -177,45 +187,46 @@ column       text(header) u32(ordinal) u16(type) u8(reduction)
              u8(representation) u8(timestamp_kind) flag(is_timestamp)
 ```
 
-Both description counts are bounded by 65,535. Interpret the metadata
-using the pinned [query package](../../query/plan.go). A single result must
-fit in one reply. To page through a large cursor use bounded SQL
-`FETCH FORWARD` requests within the transaction.
+Both description counts are capped at 65,535. Interpret column metadata
+against the pinned [query package](../../query/plan.go). Because a single
+result must fit inside one reply frame, page through large cursors with
+bounded SQL `FETCH FORWARD` requests within the transaction.
 
 ## Optional cursor previews
 
-A procedure can return one row in an active transaction and export
-between one and eight named cursors. In that case the server appends a
-u32 count followed by that many unique, nonempty `text` names. No list
-means no count field. A basic client can leave the opcode unchanged and
-issue a direct `FETCH ALL FROM "name"` for each cursor in order. Double
-embedded double quotes in the identifier. Keep the transaction open.
+A procedure executing inside an active transaction can return one row and
+export between one and eight named cursors. In that case, the server appends
+a `u32` count followed by that many unique, nonempty `text` cursor names
+(omitting the count entirely when there are no exported cursors). A basic
+client can leave the opcode unchanged and fetch each cursor in order using
+`FETCH ALL FROM "name"`, doubling any embedded double quotes while keeping
+the transaction open.
 
-Bit zero in the Hello feature byte advertises previews. An absent byte
-means no previews. To use them, set the Query opcode's high nibble to 1
-(`0x14` for Query). After the name list, read length-prefixed `bytes`
-records until the end of the frame. Each record contains a description,
-row count and cells, without another header, state or portal list.
-These records cover a consecutive prefix of the names and use at most
-8 KiB total, including lengths. Stop at the first missing preview and
-fetch the remaining results normally.
+Bit `0` of the `Hello` feature byte advertises preview support; an absent
+byte indicates no preview support. To opt in, set the high nibble of the
+`Query` opcode to `1` (`0x14`). Following the cursor name list, the server
+appends length-prefixed `bytes` records through the end of the frame, each
+containing a description, row count, and cells without an extra header,
+state byte, or portal list. Those records cover a consecutive prefix of the
+exported names and are capped at 8 KiB total (including length prefixes);
+stop at the first unpreviewed cursor and fetch the rest normally.
 
-Reading a preview locally must advance the matching server cursor.
-On the next request, set the high nibble to one plus the number of
-consecutive previews consumed. For example, after consuming two previews,
-send `0x34` for the next Query or `0x37` for Commit. Acknowledge only
-consumed sets. The server applies the acknowledgement before the new
-operation. A tag of 1 is valid only on Query or Release. A plain Release
-while previews are pending preserves the offer. An exact direct fetch
-with zero arguments lets the server advance the current result without
-recompiling SQL. See the [preview tests](../../remote_preview_test.go).
+Consuming a preview locally must advance the matching server cursor. On the
+next request, set the high nibble to one plus the number of consecutive
+previews consumed (for example, `0x34` for a `Query` or `0x37` for a
+`Commit` after consuming two previews). Acknowledge only consumed sets; the
+server applies the acknowledgement before executing the new operation. A
+nibble value of `1` is valid only on `Query` or `Release`, and a plain
+`Release` issued while previews are pending preserves the offer. An exact
+direct fetch with zero arguments lets the server advance the current result
+without recompiling SQL. See the [preview tests](../../remote_preview_test.go).
 
 ## Error handling
 
-An invalid frame header, excessive frame size or missing or repeated
-Hello can close the stream without a reply. A well-framed request can
-return a nonzero status and a valid state. Use the status for decisions.
-The text is diagnostic and may change.
+A malformed frame header, oversized body, or missing or repeated `Hello` can
+close the stream without sending a reply. Well-framed failures return a
+nonzero status byte paired with a valid session state; branch on the numeric
+status code rather than the diagnostic message text, which may change.
 
 | Status | Meaning, in code order |
 | --- | --- |
@@ -232,13 +243,15 @@ The text is diagnostic and may change.
 | 25, 26 | Graph limit, invalid graph vertex |
 | 255 | Unclassified server error |
 
-**A lost reply can hide a committed write.** The [Go client](../../remote.go)
-closes the stream on cancellation during a request. It reports an unknown
-outcome on a transport failure during Query, Exec or Commit. Even a Query
-limit error can follow a published `RETURNING` mutation. Reconcile against
-application state before resubmitting. The protocol provides no automatic
-reconnect or deduplication token.
+**A lost reply can hide a committed write.** On cancellation during a
+request, the [Go client](../../remote.go) closes the stream, and on a
+transport failure during `Query`, `Exec`, or `Commit` it reports an unknown
+outcome. Even a `Query` limit error can occur after a `RETURNING` mutation
+has already been published. Because the protocol defines no automatic
+reconnect or deduplication token, reconcile against application state before
+resubmitting.
 
 Use the [codec](../../remote_wire.go), [server](../../remote_server.go),
-[preview encoder](../../remote_preview.go) and
-[malformed-frame tests](../../remote_protocol_test.go) to check a decoder.
+[preview encoder](../../remote_preview.go), and
+[malformed-frame tests](../../remote_protocol_test.go) to validate custom
+decoders.

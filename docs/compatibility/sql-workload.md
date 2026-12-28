@@ -2,17 +2,19 @@
 
 [Documentation](../README.md) / [SQL reference](../reference/sql.md)
 
-Start with one migration, one write and one read from your application.
-Use a disposable catalog and the same driver, role and deployment mode
-you plan to ship. Compare the returned rows, types and errors with what
-your application expects. Then repeat with a failed write and check
-which rows survived.
+When evaluating a PostgreSQL application against VibeDB, start with a single
+migration, write, and read against a disposable catalog using the exact
+driver, role, and deployment mode you intend to run in production. Compare
+the returned rows, column types, and error codes against your application's
+expectations, then repeat with a failing write to confirm which rows survive
+rollback.
 
 ## Check conflict targets
 
-Use a memory or file session for this example. Here, a second signup uses the same email with a different
-ID. The unique constraint lets VibeDB find the first contact by email
-and change only the name.
+Run the following example in a memory or file-backed session. The second
+`INSERT` supplies a different `id` with the same `email`, so the unique
+constraint resolves the conflict to the existing row and updates only its
+`name`:
 
 ```sql
 CREATE TABLE contacts (
@@ -34,44 +36,46 @@ RETURNING id, name;
 1 | "Ada Lovelace"
 ```
 
-The upsert returns the first contact with its new name. Check the stored
-state with `SELECT id, name FROM contacts ORDER BY id`. It returns the
-same single row. Name the columns explicitly to keep the insert
-portable. A lone placeholder without a column list can mean a
+Running `SELECT id, name FROM contacts ORDER BY id` afterward returns that
+same single row with the updated name. Always list column names explicitly so
+inserts remain portable across modes, because a single placeholder without a
+column list can be interpreted as a
 [whole document](../reference/sql.md#insert-and-upsert).
 
-For a negative test, try `ON CONFLICT (name)`. No key makes `name`
-unique, and the statement is rejected before it runs.
-
-Both modes should accept `ON CONFLICT (email)` and reject
-`ON CONFLICT (name)`. In memory, each insert statement reads the
+To verify negative handling, run an insert with `ON CONFLICT (name)`: since
+no unique constraint covers `name`, the statement is rejected before
+execution. Both memory and file-backed sessions accept `ON CONFLICT (email)`
+and reject `ON CONFLICT (name)`, though in memory each insert reads the
 table's rows once to index a secondary unique key.
 
-`ON CONFLICT (id)` works in both. The [tracked case](../../internal/conformance/sql_workload.go)
-called `non_primary_key_conflict_target` checks this situation with an
-ordinary integer column. The [positive tests](../../sql/driver/lexsimplex_sql_gaps_test.go)
-cover unique keys on one or several columns.
+`ON CONFLICT (id)` works in both modes. The tracked case
+`non_primary_key_conflict_target` in
+[`internal/conformance/sql_workload.go`](../../internal/conformance/sql_workload.go)
+checks this behavior with a non-primary-key integer column, while the
+[positive tests](../../sql/driver/lexsimplex_sql_gaps_test.go) cover single-
+and multi-column unique keys.
 
 ## Check the connection
 
-| If your application uses… | Verify this on the intended connection |
+| Application feature | What to verify on the target connection |
 | --- | --- |
-| Bulk loading | Run [COPY FROM STDIN or TO STDOUT](../api/pgwire.md) through PostgreSQL wire. The Go driver has no COPY stream. |
-| PostgreSQL dumps | Run the [import command](../reference/cli.md) on a fresh catalog. Compare row counts and test the constraints. |
-| Cluster migrations | Apply DDL on a [local cluster](../operations/local-cluster.md). The startup schema loader has separate rules. |
-| ORM discovery | Capture the catalog queries, parameter types and returned metadata with your driver. Check the first query the ORM generates from that metadata. |
+| Bulk loading | Test [COPY FROM STDIN or TO STDOUT](../api/pgwire.md) over the PostgreSQL wire protocol; the Go driver does not provide a COPY stream. |
+| PostgreSQL dumps | Run the [import command](../reference/cli.md) into a fresh catalog, then compare row counts and verify constraints. |
+| Cluster migrations | Execute DDL against a [local cluster](../operations/local-cluster.md), because the startup schema loader enforces separate validation rules. |
+| ORM discovery | Capture the catalog queries, parameter types, and returned metadata with your driver, and verify the first query the ORM emits from that metadata. |
 
 ## Validation
 
-From the VibeDB checkout, inventory SQL patterns in a local codebase.
+From the repository root, you can inventory SQL patterns in any local
+application codebase:
 
 ```sh
 go run ./cmd/vibedb-sql-audit -repo /path/to/repo -roots .
 ```
 
-The [audit command](../../cmd/vibedb-sql-audit/main.go) reads source files
-and prints a JSON report. It never connects to a database. Use the
-reported locations to select queries for execution tests.
+The [audit command](../../cmd/vibedb-sql-audit/main.go) inspects source files
+statically and emits a JSON report without connecting to a database. Use the
+reported file locations to pick representative queries for execution tests:
 
 ```sh
 go test ./sql/driver -run TestSQLWorkloadCompatibilityTrackedGapsRemainExplicit
@@ -79,6 +83,8 @@ go test ./sql ./query ./sql/driver ./pgwire ./gateway ./shardservice ./cmd/vibed
 ```
 
 The [first test](../../sql/driver/sql_workload_compatibility_test.go)
-expects known gaps to fail. If a case starts succeeding, add assertions
-for its results and rollback behavior before removing the gap. For the
-upstream SQL test selection, see [PostgreSQL comparison tests](../../integration/pgcompat/README.md).
+verifies that known compatibility gaps still fail explicitly. If a gap
+starts passing, add assertions covering its returned values and rollback
+behavior before removing it from the tracked list. For upstream PostgreSQL
+suite selection, see
+[PostgreSQL comparison tests](../../integration/pgcompat/README.md).
