@@ -2,16 +2,17 @@
 
 [VibeDB](../../README.md) / [Documentation](../README.md) / Reference
 
-SQL support, wire formats and limits depend on the interface and build
-revision. Check [compatibility](../status.md) before changing builds.
+SQL support, wire formats, and resource limits vary by interface and build
+revision. Review [compatibility status](../status.md) before upgrading or
+changing builds.
 
 | Interface | Specifications |
 | --- | --- |
-| SQL statements, parameters and types | [SQL dialect](sql.md) · [Procedures](procedures.md) · [Triggers](triggers.md) |
+| SQL statements, parameters, and types | [SQL dialect](sql.md) · [Procedures](procedures.md) · [Triggers](triggers.md) |
 | Client connections | [Protocol map](protocols.md#protocol-map) · [Native SQL frames](native-wire.md) |
 | Request limits and disk spill | [Defaults and limits](limits.md) · [Operator settings](limits.md#limits-you-can-set) |
-| Commands, flags and exit status | [Command-line reference](cli.md) · [Import measurements](import-measurements.md) |
-| Files, pages and network messages | [Format 0 on disk](../format.md) · [Internals Manual](../formats/README.md) |
+| Commands, flags, and exit status | [Command-line reference](cli.md) · [Import measurements](import-measurements.md) |
+| Files, pages, and network messages | [Format 0 on disk](../format.md) · [Internals Manual](../formats/README.md) |
 
 ## Applications
 
@@ -25,8 +26,9 @@ revision. Check [compatibility](../status.md) before changing builds.
 
 ## Operations
 
-**Keep the original dump.** Bulk import requires a fresh local catalog.
-An interrupted `--bulk` load [blocks future opens](cli.md#choose-a-durability-boundary).
+**Keep the original dump.** Bulk import requires a fresh local catalog, and
+an interrupted `--bulk` load
+[blocks future opens](cli.md#choose-a-durability-boundary).
 
 | Task | Reference | Procedure |
 | --- | --- | --- |
@@ -38,15 +40,16 @@ An interrupted `--bulk` load [blocks future opens](cli.md#choose-a-durability-bo
 
 ## Binary formats
 
-Match the decoder to the writer's revision. The [Internals Manual](../formats/README.md)
-specifies the on-disk layouts for [storage leaves](../formats/storage-leaves.md),
-[WAL](../formats/wal-and-durability.md) and [indexes](../formats/indexes.md).
+Decoders must match the writer's revision. The
+[Internals Manual](../formats/README.md) documents the on-disk layouts for
+[storage leaves](../formats/storage-leaves.md),
+[WAL](../formats/wal-and-durability.md), and [indexes](../formats/indexes.md).
 For interprocess messages, see [wire protocols](../formats/wire-protocols.md)
 and [replication](../formats/distributed-and-replication.md).
 
 ## Test coverage
 
-The [embedded write matrix](../capabilities.md) lists local commit guarantees.
-The [distributed feature ledger](../distributed-feature-state.md) tracks
-cluster support. The [qualification guide](../qualification/README.md)
-identifies the corresponding process and fault tests.
+The [embedded write matrix](../capabilities.md) summarizes local commit
+guarantees, while the [distributed feature ledger](../distributed-feature-state.md)
+tracks cluster support. For the corresponding process and fault tests, see
+the [qualification guide](../qualification/README.md).
