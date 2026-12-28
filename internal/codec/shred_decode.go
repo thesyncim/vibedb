@@ -17,6 +17,13 @@ func OpenShredFrame(data []byte) (*ShredFrame, error) {
 	return f, nil
 }
 
+func fitInline[T any](inline, cur []T, n int) []T {
+	if n <= len(inline) {
+		return inline[:n]
+	}
+	return resizeScratch(cur, n)
+}
+
 // Open strictly validates a GSH1 frame and populates f in place,
 // reusing f's inline or previously grown slice backing arrays for 0 B/op,
 // 0 allocs/op warm decode.
@@ -92,14 +99,7 @@ func (f *ShredFrame) Open(data []byte) error {
 	if uint64(p)+uint64(segTotal)*12 > uint64(len(body)) {
 		return ErrShredCorrupt
 	}
-	nSeg := int(segTotal)
-	if nSeg <= len(f.inlineSegs) {
-		f.segs = f.inlineSegs[:nSeg]
-	} else if cap(f.segs) >= nSeg {
-		f.segs = f.segs[:nSeg]
-	} else {
-		f.segs = make([]shredSegDesc, nSeg)
-	}
+	f.segs = fitInline(f.inlineSegs[:], f.segs, int(segTotal))
 	for i := range segTotal {
 		k := body[p]
 		vi := binary.LittleEndian.Uint16(body[p+2:])
@@ -114,14 +114,7 @@ func (f *ShredFrame) Open(data []byte) error {
 	if uint64(p)+uint64(tplCount)*16 > uint64(len(body)) {
 		return ErrShredCorrupt
 	}
-	nTpl := int(tplCount)
-	if nTpl <= len(f.inlineTpls) {
-		f.templates = f.inlineTpls[:nTpl]
-	} else if cap(f.templates) >= nTpl {
-		f.templates = f.templates[:nTpl]
-	} else {
-		f.templates = make([]shredTemplateMeta, nTpl)
-	}
+	f.templates = fitInline(f.inlineTpls[:], f.templates, int(tplCount))
 	var varTotal uint32
 	for i := range tplCount {
 		tm := shredTemplateMeta{
@@ -144,14 +137,7 @@ func (f *ShredFrame) Open(data []byte) error {
 	if uint64(p)+uint64(varTotal)*28 > uint64(len(body)) {
 		return ErrShredCorrupt
 	}
-	nVar := int(varTotal)
-	if nVar <= len(f.inlineVars) {
-		f.vars = f.inlineVars[:nVar]
-	} else if cap(f.vars) >= nVar {
-		f.vars = f.vars[:nVar]
-	} else {
-		f.vars = make([]shredVarMeta, nVar)
-	}
+	f.vars = fitInline(f.inlineVars[:], f.vars, int(varTotal))
 	for i := range varTotal {
 		vm := shredVarMeta{
 			kind:     body[p],
@@ -253,11 +239,11 @@ func (f *ShredFrame) DecodeAtInto(dst []byte, row int) ([]byte, error) {
 				cl := int(vm.fixedLen)
 				bl := (cl + 1) / 2
 				bOff := int(vm.dataOff) + int(local)*bl
-				out = appendDecodedHex(out, f.body[bOff:bOff+bl], 0, cl)
+				out = appendDecodedHex(out, f.body[bOff:bOff+bl], 0, cl, hexDigitsLower)
 			} else {
 				cLo := binary.LittleEndian.Uint32(f.body[int(vm.auxOff)+int(local)*4:])
 				cHi := binary.LittleEndian.Uint32(f.body[int(vm.auxOff)+int(local+1)*4:])
-				out = appendDecodedHex(out, f.body[int(vm.dataOff):int(vm.dataOff)+int(vm.dataLen)], int(cLo), int(cHi-cLo))
+				out = appendDecodedHex(out, f.body[int(vm.dataOff):int(vm.dataOff)+int(vm.dataLen)], int(cLo), int(cHi-cLo), hexDigitsLower)
 			}
 		case segVarRaw:
 			vm := &vars[sd.varIdx]
@@ -281,67 +267,6 @@ func writeShredHeaderAndCRCs(out []byte, mode, tidBits uint8, rows, tpls, fbs, b
 	putFrameCRCs(out, shredHdrLen)
 }
 
-func packedByteLen(n uint64, width uint8) uint64 {
-	if width == 0 || n == 0 {
-		return 0
-	}
-	return (n*uint64(width) + 7) / 8
-}
-
-func appendPackedU64(dst []byte, vals []uint64, width uint8) []byte {
-	nb := int(packedByteLen(uint64(len(vals)), width))
-	if nb == 0 {
-		return dst
-	}
-	start := len(dst)
-	dst = growBytes(dst, start+nb)
-	clear(dst[start : start+nb])
-	for i, v := range vals {
-		bitPos := uint64(i) * uint64(width)
-		rem := uint(width)
-		for rem > 0 {
-			byteIdx := int(bitPos >> 3)
-			bitOff := uint(bitPos & 7)
-			take := min(rem, 8-bitOff)
-			dst[start+byteIdx] |= byte((v & ((1 << take) - 1)) << bitOff)
-			v >>= take
-			bitPos += uint64(take)
-			rem -= take
-		}
-	}
-	return dst
-}
-
-func readPackedU64(src []byte, idx uint64, width uint8) uint64 {
-	if width == 0 {
-		return 0
-	}
-	bitPos := idx * uint64(width)
-	rem := uint(width)
-	var out uint64
-	var shift uint
-	for rem > 0 {
-		byteIdx := int(bitPos >> 3)
-		bitOff := uint(bitPos & 7)
-		take := min(rem, 8-bitOff)
-		mask := uint8((1 << take) - 1)
-		out |= uint64((src[byteIdx]>>bitOff)&mask) << shift
-		bitPos += uint64(take)
-		shift += take
-		rem -= take
-	}
-	return out
-}
-
-const hexDigits = "0123456789abcdef"
-
-func hexNibble(b byte) byte {
-	if b >= '0' && b <= '9' {
-		return b - '0'
-	}
-	return b - 'a' + 10
-}
-
 func appendPackedHex(dst, s []byte) []byte {
 	for i := 0; i < len(s); i += 2 {
 		hi := hexNibble(s[i]) << 4
@@ -351,28 +276,4 @@ func appendPackedHex(dst, s []byte) []byte {
 		dst = append(dst, hi)
 	}
 	return dst
-}
-
-func appendDecodedHex(dst, src []byte, startNibble, charLen int) []byte {
-	for i := range charLen {
-		pos := startNibble + i
-		b := src[pos>>1]
-		if pos&1 == 0 {
-			dst = append(dst, hexDigits[b>>4])
-		} else {
-			dst = append(dst, hexDigits[b&0x0f])
-		}
-	}
-	return dst
-}
-
-func appendU16LE(dst []byte, v uint16) []byte { return binary.LittleEndian.AppendUint16(dst, v) }
-func appendU32LE(dst []byte, v uint32) []byte { return binary.LittleEndian.AppendUint32(dst, v) }
-func growBytes(dst []byte, n int) []byte {
-	if cap(dst) < n {
-		out := make([]byte, n)
-		copy(out, dst)
-		return out
-	}
-	return dst[:n]
 }

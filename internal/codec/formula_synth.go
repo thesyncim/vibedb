@@ -64,38 +64,19 @@ const (
 	OpStrDict     FormulaOp = 14 // Dictionary + bitpacked codes
 )
 
+var formulaOpNames = [...]string{
+	OpIntRaw: "int_raw", OpIntRANS: "int_rans", OpIntAdd: "A+B", OpIntSub: "A-B",
+	OpIntMul: "A*B", OpIntRational: "(A*num+bias)/den", OpIntOLS: "OLS(A)", OpIntFOR: "int_for",
+	OpStrRaw: "str_raw", OpStrRANS: "str_rans", OpStrConcat: "str_concat",
+	OpStrFixedRaw: "str_fixed", OpStrDict: "str_dict",
+}
+
 // String returns a human-readable operator name.
 func (op FormulaOp) String() string {
-	switch op {
-	case OpIntRaw:
-		return "int_raw"
-	case OpIntRANS:
-		return "int_rans"
-	case OpIntAdd:
-		return "A+B"
-	case OpIntSub:
-		return "A-B"
-	case OpIntMul:
-		return "A*B"
-	case OpIntRational:
-		return "(A*num+bias)/den"
-	case OpIntOLS:
-		return "OLS(A)"
-	case OpIntFOR:
-		return "int_for"
-	case OpStrRaw:
-		return "str_raw"
-	case OpStrRANS:
-		return "str_rans"
-	case OpStrConcat:
-		return "str_concat"
-	case OpStrFixedRaw:
-		return "str_fixed"
-	case OpStrDict:
-		return "str_dict"
-	default:
-		return "unknown"
+	if int(op) < len(formulaOpNames) && formulaOpNames[op] != "" {
+		return formulaOpNames[op]
 	}
+	return "unknown"
 }
 
 // FormulaColumn supplies one dense column to EncodeFormulaInto.
@@ -186,73 +167,22 @@ func (f *FormulaFrame) ColumnMeta(col int) (FormulaColMeta, bool) {
 		return FormulaColMeta{}, false
 	}
 	d := &f.cols[col]
-	a, b := -1, -1
-	if d.colA != frlNoCol {
-		a = int(d.colA)
+	parent := func(p uint8) int {
+		if p == frlNoCol {
+			return -1
+		}
+		return int(p)
 	}
-	if d.colB != frlNoCol {
-		b = int(d.colB)
-	}
-	return FormulaColMeta{
-		Kind:   d.kind,
-		Op:     d.op,
-		ColA:   a,
-		ColB:   b,
-		Bytes:  int(d.dataLen),
-		ParamA: d.paramA,
-		ParamB: d.paramB,
-	}, true
+	return FormulaColMeta{Kind: d.kind, Op: d.op, ColA: parent(d.colA), ColB: parent(d.colB), Bytes: int(d.dataLen), ParamA: d.paramA, ParamB: d.paramB}, true
 }
 
 // frlPackBits writes unsigned deltas from base. Dictionary codes use base zero.
 func frlPackBits[T int64 | uint32](dst []byte, vals []T, base uint64, bw int) []byte {
-	nBytes := (len(vals)*bw + 7) >> 3
-	dst = slices.Grow(dst[:0], nBytes)[:nBytes]
-	clear(dst)
-	if bw == 0 || len(vals) == 0 {
-		return dst
-	}
-	var acc uint64
-	var accBits uint
-	pos := 0
-	mask := (uint64(1) << uint(bw)) - 1
-	for _, v := range vals {
-		acc |= ((uint64(v) - base) & mask) << accBits
-		accBits += uint(bw)
-		for accBits >= 8 {
-			dst[pos] = byte(acc)
-			pos++
-			acc >>= 8
-			accBits -= 8
-		}
-	}
-	if accBits > 0 {
-		dst[pos] = byte(acc)
-	}
-	return dst
+	return packBitsInto(dst, vals, base, uint8(bw))
 }
 
 func frlReadPacked(buf []byte, row, bw int) uint64 {
-	if bw == 0 {
-		return 0
-	}
-	bitPos := row * bw
-	bytePos := bitPos >> 3
-	shift := uint(bitPos & 7)
-	var w uint64
-	avail := len(buf) - bytePos
-	if avail >= 8 {
-		w = binary.LittleEndian.Uint64(buf[bytePos:])
-	} else {
-		for i := range avail {
-			w |= uint64(buf[bytePos+i]) << uint(i*8)
-		}
-	}
-	v := w >> shift
-	if int(shift)+bw > 64 && bytePos+8 < len(buf) {
-		v |= uint64(buf[bytePos+8]) << uint(64-shift)
-	}
-	return v & ((uint64(1) << uint(bw)) - 1)
+	return readPackedU64(buf, uint64(row), uint8(bw))
 }
 
 func frlRationalPred(a, num, den, bias int64) int64 {
@@ -269,22 +199,7 @@ func validateRawStrLayout(p []byte, rows int) bool {
 		return len(p) == 0
 	}
 	offBase := (rows + 1) * 4
-	if len(p) < offBase {
-		return false
-	}
-	dataLen := uint32(len(p) - offBase)
-	prev := binary.LittleEndian.Uint32(p[0:4])
-	if prev != 0 {
-		return false
-	}
-	for i := 1; i <= rows; i++ {
-		cur := binary.LittleEndian.Uint32(p[i*4:])
-		if cur < prev || cur > dataLen {
-			return false
-		}
-		prev = cur
-	}
-	return prev == dataLen
+	return len(p) >= offBase && validateOffsetTable(p[:offBase], rows, uint32(len(p)-offBase))
 }
 
 // OpenFormulaFrame strictly validates an FRL1 frame (magic, version, dual
@@ -335,41 +250,33 @@ func OpenFormulaFrame(data []byte) (*FormulaFrame, error) {
 		cursor += dLen
 		p := body[off : off+dLen]
 
+		noParents := colA == frlNoCol && colB == frlNoCol
 		switch kind {
 		case FormulaInt64:
+			parentOK := colA != frlNoCol && int(colA) < c && f.cols[colA].kind == FormulaInt64
 			switch op {
 			case OpIntRaw:
-				if colA != frlNoCol || colB != frlNoCol || dLen != uint64(rowsU)*8 {
+				if !noParents || dLen != uint64(rowsU)*8 {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpIntRANS:
-				if colA != frlNoCol || colB != frlNoCol || (rowsU > 0 && dLen == 0) {
+				if !noParents || (rowsU > 0 && dLen == 0) {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpIntFOR:
-				if colA != frlNoCol || colB != frlNoCol || paramB < 0 || paramB > 56 {
-					return nil, ErrFormulaCorrupt
-				}
-				want := (uint64(rowsU)*uint64(paramB) + 7) >> 3
-				if dLen != want {
+				if !noParents || paramB < 0 || paramB > 56 || dLen != (uint64(rowsU)*uint64(paramB)+7)>>3 {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpIntAdd, OpIntSub, OpIntMul:
-				if colA == frlNoCol || colB == frlNoCol || int(colA) >= c || int(colB) >= c {
-					return nil, ErrFormulaCorrupt
-				}
-				if f.cols[colA].kind != FormulaInt64 || f.cols[colB].kind != FormulaInt64 {
+				if !parentOK || colB == frlNoCol || int(colB) >= c || f.cols[colB].kind != FormulaInt64 {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpIntRational:
-				if colA == frlNoCol || colB != frlNoCol || int(colA) >= c || f.cols[colA].kind != FormulaInt64 {
-					return nil, ErrFormulaCorrupt
-				}
-				if (paramB >> 16) <= 0 {
+				if !parentOK || colB != frlNoCol || (paramB>>16) <= 0 {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpIntOLS:
-				if colA == frlNoCol || colB != frlNoCol || int(colA) >= c || f.cols[colA].kind != FormulaInt64 {
+				if !parentOK || colB != frlNoCol {
 					return nil, ErrFormulaCorrupt
 				}
 			default:
@@ -378,29 +285,24 @@ func OpenFormulaFrame(data []byte) (*FormulaFrame, error) {
 		case FormulaBytes:
 			switch op {
 			case OpStrRaw:
-				if colA != frlNoCol || colB != frlNoCol || !validateRawStrLayout(p, int(rowsU)) {
+				if !noParents || !validateRawStrLayout(p, int(rowsU)) {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpStrRANS:
-				if colA != frlNoCol || colB != frlNoCol || (rowsU > 0 && dLen == 0) {
+				if !noParents || (rowsU > 0 && dLen == 0) {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpStrFixedRaw:
-				if colA != frlNoCol || colB != frlNoCol || paramA < 0 {
-					return nil, ErrFormulaCorrupt
-				}
-				if uint64(rowsU)*uint64(paramA) != dLen {
+				if !noParents || paramA < 0 || uint64(rowsU)*uint64(paramA) != dLen {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpStrDict:
-				if colA != frlNoCol || colB != frlNoCol || (rowsU > 0 && len(p) < 12) {
+				if !noParents || (rowsU > 0 && len(p) < 12) {
 					return nil, ErrFormulaCorrupt
 				}
 			case OpStrConcat:
-				if colA == frlNoCol || int(colA) >= c || f.cols[colA].kind != FormulaBytes {
-					return nil, ErrFormulaCorrupt
-				}
-				if colB != frlNoCol && (int(colB) >= c || f.cols[colB].kind != FormulaBytes) {
+				if colA == frlNoCol || int(colA) >= c || f.cols[colA].kind != FormulaBytes ||
+					(colB != frlNoCol && (int(colB) >= c || f.cols[colB].kind != FormulaBytes)) {
 					return nil, ErrFormulaCorrupt
 				}
 			default:
@@ -441,18 +343,7 @@ func OpenFormulaFrame(data []byte) (*FormulaFrame, error) {
 			dataEnd := len(p) - packedLen
 			d.dictData = p[8+offsBytes : dataEnd]
 			d.dictCodes = p[dataEnd:]
-			prev := binary.LittleEndian.Uint32(d.dictOffsRaw[0:4])
-			if prev != 0 {
-				return nil, ErrFormulaCorrupt
-			}
-			for di := 1; di <= int(dictCount); di++ {
-				cur := binary.LittleEndian.Uint32(d.dictOffsRaw[di*4:])
-				if cur < prev || int(cur) > len(d.dictData) {
-					return nil, ErrFormulaCorrupt
-				}
-				prev = cur
-			}
-			if int(prev) != len(d.dictData) {
+			if !validateOffsetTable(d.dictOffsRaw, int(dictCount), uint32(len(d.dictData))) {
 				return nil, ErrFormulaCorrupt
 			}
 		}
@@ -489,18 +380,7 @@ func OpenFormulaFrame(data []byte) (*FormulaFrame, error) {
 				d.excOffsRaw = p[pos : pos+offsBytes]
 				pos += offsBytes
 				d.excData = p[pos:]
-				prev := binary.LittleEndian.Uint32(d.excOffsRaw[0:4])
-				if prev != 0 {
-					return nil, ErrFormulaCorrupt
-				}
-				for ei := 1; ei <= int(d.excCount); ei++ {
-					cur := binary.LittleEndian.Uint32(d.excOffsRaw[ei*4:])
-					if cur < prev || int(cur) > len(d.excData) {
-						return nil, ErrFormulaCorrupt
-					}
-					prev = cur
-				}
-				if int(prev) != len(d.excData) {
+				if !validateOffsetTable(d.excOffsRaw, int(d.excCount), uint32(len(d.excData))) {
 					return nil, ErrFormulaCorrupt
 				}
 			} else if pos != len(p) {
@@ -592,9 +472,7 @@ func (f *FormulaFrame) decodeIntColCached(dst []int64, col int, sc *FormulaScrat
 		if len(payload) != n*8 {
 			return dst[:0], ErrFormulaCorrupt
 		}
-		for i := range n {
-			dst[i] = int64(binary.LittleEndian.Uint64(payload[i*8:]))
-		}
+		readInt64sLE(dst, payload)
 		return dst, nil
 	case OpIntFOR:
 		bw := int(d.paramB)
@@ -609,9 +487,7 @@ func (f *FormulaFrame) decodeIntColCached(dst []int64, col int, sc *FormulaScrat
 		if err != nil || len(sc.rawBuf) != n*8 {
 			return dst[:0], ErrFormulaCorrupt
 		}
-		for i := range n {
-			dst[i] = int64(binary.LittleEndian.Uint64(sc.rawBuf[i*8:]))
-		}
+		readInt64sLE(dst, sc.rawBuf)
 		return dst, nil
 	case OpIntAdd, OpIntSub, OpIntMul, OpIntRational, OpIntOLS:
 		var err error
@@ -685,49 +561,41 @@ func (f *FormulaFrame) ensureStrScratch(sc *FormulaScratch) {
 	if cap(sc.strCacheValid) < f.colCount {
 		sc.strCacheValid = make([]bool, f.colCount)
 	}
-	if sc.strCacheHdrCRC != f.hdrCRC ||
-		sc.strCacheBodyCRC != f.bodyCRC ||
-		sc.strCacheLen != len(f.raw) ||
-		sc.strCacheCols != f.colCount {
+	if sc.strCacheHdrCRC != f.hdrCRC || sc.strCacheBodyCRC != f.bodyCRC ||
+		sc.strCacheLen != len(f.raw) || sc.strCacheCols != f.colCount {
 		clear(sc.strCacheValid[:f.colCount])
-		sc.strCacheHdrCRC = f.hdrCRC
-		sc.strCacheBodyCRC = f.bodyCRC
-		sc.strCacheLen = len(f.raw)
-		sc.strCacheCols = f.colCount
+		sc.strCacheHdrCRC, sc.strCacheBodyCRC, sc.strCacheLen, sc.strCacheCols = f.hdrCRC, f.bodyCRC, len(f.raw), f.colCount
 	}
+}
+
+func (f *FormulaFrame) decodeRawStrAt(dst, p []byte, row int) []byte {
+	s, e := binary.LittleEndian.Uint32(p[row*4:]), binary.LittleEndian.Uint32(p[(row+1)*4:])
+	offBase := (f.rows + 1) * 4
+	return append(dst[:0], p[offBase+int(s):offBase+int(e)]...)
 }
 
 // DecodeBytesAtInto reconstructs string cell (col, row) straight into dst[:0]
 // with 0 B/op, 0 allocs/op warm (including OpStrRANS parents cached in sc).
 func (f *FormulaFrame) DecodeBytesAtInto(dst []byte, col, row int, sc *FormulaScratch) ([]byte, error) {
-	if f == nil || col < 0 || col >= f.colCount || row < 0 || row >= f.rows {
+	if f == nil || col < 0 || col >= f.colCount || row < 0 || row >= f.rows || f.cols[col].kind != FormulaBytes {
 		return dst[:0], ErrFormulaRange
 	}
 	d := &f.cols[col]
-	if d.kind != FormulaBytes {
-		return dst[:0], ErrFormulaRange
-	}
 	switch d.op {
 	case OpStrRaw:
-		p := f.body[d.dataOff : d.dataOff+d.dataLen]
-		s := binary.LittleEndian.Uint32(p[row*4:])
-		e := binary.LittleEndian.Uint32(p[(row+1)*4:])
-		offBase := (f.rows + 1) * 4
-		return append(dst[:0], p[offBase+int(s):offBase+int(e)]...), nil
+		return f.decodeRawStrAt(dst, f.body[d.dataOff:d.dataOff+d.dataLen], row), nil
 	case OpStrFixedRaw:
-		p := f.body[d.dataOff : d.dataOff+d.dataLen]
-		L := int(d.paramA)
+		p, L := f.body[d.dataOff:d.dataOff+d.dataLen], int(d.paramA)
 		return append(dst[:0], p[row*L:(row+1)*L]...), nil
 	case OpStrDict:
-		idx := uint32(0)
+		var idx uint32
 		if d.dictBW > 0 {
 			idx = uint32(frlReadPacked(d.dictCodes, row, int(d.dictBW)))
 		}
 		if idx >= d.dictCount {
 			return dst[:0], ErrFormulaCorrupt
 		}
-		s := binary.LittleEndian.Uint32(d.dictOffsRaw[idx*4:])
-		e := binary.LittleEndian.Uint32(d.dictOffsRaw[(idx+1)*4:])
+		s, e := binary.LittleEndian.Uint32(d.dictOffsRaw[idx*4:]), binary.LittleEndian.Uint32(d.dictOffsRaw[(idx+1)*4:])
 		return append(dst[:0], d.dictData[s:e]...), nil
 	case OpStrRANS:
 		if sc == nil {
@@ -735,31 +603,22 @@ func (f *FormulaFrame) DecodeBytesAtInto(dst []byte, col, row int, sc *FormulaSc
 		}
 		f.ensureStrScratch(sc)
 		if !sc.strCacheValid[col] {
-			payload := f.body[d.dataOff : d.dataOff+d.dataLen]
 			var err error
-			sc.strCache[col], _, err = storeio.DecodeRANSInto(sc.strCache[col][:0], payload, frlMaxStrBytes, &sc.rans)
+			sc.strCache[col], _, err = storeio.DecodeRANSInto(sc.strCache[col][:0], f.body[d.dataOff:d.dataOff+d.dataLen], frlMaxStrBytes, &sc.rans)
 			if err != nil || !validateRawStrLayout(sc.strCache[col], f.rows) {
 				return dst[:0], ErrFormulaCorrupt
 			}
 			sc.strCacheValid[col] = true
 		}
-		p := sc.strCache[col]
-		s := binary.LittleEndian.Uint32(p[row*4:])
-		e := binary.LittleEndian.Uint32(p[(row+1)*4:])
-		offBase := (f.rows + 1) * 4
-		return append(dst[:0], p[offBase+int(s):offBase+int(e)]...), nil
+		return f.decodeRawStrAt(dst, sc.strCache[col], row), nil
 	case OpStrConcat:
 		if d.excCount > 0 && (d.excBM[row>>3]>>uint(row&7))&1 != 0 {
-			// Count set bits before row to locate exception slot in O(row/8).
-			rank := 0
-			full := row >> 3
+			rank, full := 0, row>>3
 			for i := range full {
 				rank += bits.OnesCount8(d.excBM[i])
 			}
-			mask := byte((1 << uint(row&7)) - 1)
-			rank += bits.OnesCount8(d.excBM[full] & mask)
-			s := binary.LittleEndian.Uint32(d.excOffsRaw[rank*4:])
-			e := binary.LittleEndian.Uint32(d.excOffsRaw[(rank+1)*4:])
+			rank += bits.OnesCount8(d.excBM[full] & byte((1<<uint(row&7))-1))
+			s, e := binary.LittleEndian.Uint32(d.excOffsRaw[rank*4:]), binary.LittleEndian.Uint32(d.excOffsRaw[(rank+1)*4:])
 			return append(dst[:0], d.excData[s:e]...), nil
 		}
 		if sc == nil {
@@ -767,24 +626,19 @@ func (f *FormulaFrame) DecodeBytesAtInto(dst []byte, col, row int, sc *FormulaSc
 		}
 		f.ensureStrScratch(sc)
 		var err error
-		sc.strColBuf[d.colA], err = f.DecodeBytesAtInto(sc.strColBuf[d.colA][:0], int(d.colA), row, sc)
-		if err != nil {
+		if sc.strColBuf[d.colA], err = f.DecodeBytesAtInto(sc.strColBuf[d.colA][:0], int(d.colA), row, sc); err != nil {
 			return dst[:0], err
 		}
 		if d.colB != frlNoCol {
-			sc.strColBuf[d.colB], err = f.DecodeBytesAtInto(sc.strColBuf[d.colB][:0], int(d.colB), row, sc)
-			if err != nil {
+			if sc.strColBuf[d.colB], err = f.DecodeBytesAtInto(sc.strColBuf[d.colB][:0], int(d.colB), row, sc); err != nil {
 				return dst[:0], err
 			}
 		}
-		out := append(dst[:0], d.prefix...)
-		out = append(out, sc.strColBuf[d.colA]...)
+		out := append(append(dst[:0], d.prefix...), sc.strColBuf[d.colA]...)
 		if d.colB != frlNoCol {
-			out = append(out, d.sep...)
-			out = append(out, sc.strColBuf[d.colB]...)
+			out = append(append(out, d.sep...), sc.strColBuf[d.colB]...)
 		}
-		out = append(out, d.suffix...)
-		return out, nil
+		return append(out, d.suffix...), nil
 	default:
 		return dst[:0], ErrFormulaCorrupt
 	}

@@ -96,34 +96,21 @@ func SelectOptimalBitWidth(rankHist []uint32, n int, cardY uint32) (bestB uint8,
 	}
 	maxB := uint8(bits.Len32(cardY - 1))
 	patchCost := float64(maxB) + float64(bits.Len32(uint32(max(n-1, 1))))
-	bestB = maxB
-	bestCost = float64(maxB)
-	eps = 0
-
-	// Prefix sum of rows with rank < 2^b.
-	prefix := uint64(0)
-	limit := uint32(1)
+	bestB, bestCost, eps = maxB, float64(maxB), 0
+	var prefix uint64
 	for b := uint8(0); b <= maxB; b++ {
 		if b == 0 {
 			if len(rankHist) > 0 {
 				prefix = uint64(rankHist[0])
 			}
 		} else {
-			prev := uint32(1) << (b - 1)
-			limit = uint32(1) << b
-			if limit > cardY {
-				limit = cardY
-			}
+			prev, limit := uint32(1)<<(b-1), min(uint32(1)<<b, cardY)
 			for r := prev; r < limit && int(r) < len(rankHist); r++ {
 				prefix += uint64(rankHist[r])
 			}
 		}
-		overflow := float64(uint64(n)-prefix) / float64(n)
-		cost := float64(b) + overflow*patchCost
-		if cost < bestCost {
-			bestCost = cost
-			bestB = b
-			eps = overflow
+		if overflow := float64(uint64(n)-prefix) / float64(n); float64(b)+overflow*patchCost < bestCost {
+			bestB, bestCost, eps = b, float64(b)+overflow*patchCost, overflow
 		}
 	}
 	return bestB, bestCost, eps
@@ -151,43 +138,16 @@ const condPoolMaxCodes = 1 << 20
 var condLearnPool = memlife.NewPool(nil, (*condLearnScratch).resetForPool)
 
 func (sc *condLearnScratch) resetForPool() bool {
-	sc.margEnt = memlife.ReuseCap(sc.margEnt, cmdlMaxCols)
-	sc.used = memlife.ReuseCap(sc.used, cmdlMaxCols)
-	sc.margOrder = memlife.ReuseCap(sc.margOrder, condPoolMaxCodes)
-	sc.counts = memlife.ReuseCap(sc.counts, condPoolMaxCodes)
-	sc.ctxCounts = memlife.ReuseCap(sc.ctxCounts, condPoolMaxCodes)
-	sc.tbl = memlife.ReuseCap(sc.tbl, condPoolMaxCodes)
-	sc.arena = memlife.ReuseCap(sc.arena, condPoolMaxCodes)
-	sc.rankOff = memlife.ReuseCap(sc.rankOff, condPoolMaxCodes)
-	sc.bestArena = memlife.ReuseCap(sc.bestArena, condPoolMaxCodes)
-	sc.bestRankOff = memlife.ReuseCap(sc.bestRankOff, condPoolMaxCodes)
-	sc.inv = memlife.ReuseCap(sc.inv, condPoolMaxCodes)
-	sc.rankHist = memlife.ReuseCap(sc.rankHist, condPoolMaxCodes)
-	sc.sortTmp = memlife.ReuseCap(sc.sortTmp, condPoolMaxCodes)
+	sc.margEnt, sc.used = memlife.ReuseCap(sc.margEnt, cmdlMaxCols), memlife.ReuseCap(sc.used, cmdlMaxCols)
+	sc.margOrder, sc.counts = memlife.ReuseCap(sc.margOrder, condPoolMaxCodes), memlife.ReuseCap(sc.counts, condPoolMaxCodes)
+	sc.ctxCounts, sc.tbl = memlife.ReuseCap(sc.ctxCounts, condPoolMaxCodes), memlife.ReuseCap(sc.tbl, condPoolMaxCodes)
+	sc.arena, sc.rankOff = memlife.ReuseCap(sc.arena, condPoolMaxCodes), memlife.ReuseCap(sc.rankOff, condPoolMaxCodes)
+	sc.bestArena, sc.bestRankOff = memlife.ReuseCap(sc.bestArena, condPoolMaxCodes), memlife.ReuseCap(sc.bestRankOff, condPoolMaxCodes)
+	sc.inv, sc.rankHist, sc.sortTmp = memlife.ReuseCap(sc.inv, condPoolMaxCodes), memlife.ReuseCap(sc.rankHist, condPoolMaxCodes), memlife.ReuseCap(sc.sortTmp, condPoolMaxCodes)
 	return true
 }
 
-func growU32Zero(s []uint32, n int) []uint32 {
-	if cap(s) < n {
-		return make([]uint32, n)
-	}
-	out := s[:n]
-	clear(out)
-	return out
-}
-
-func copyU32Into(dst, src []uint32) []uint32 {
-	if len(src) == 0 {
-		return dst[:0]
-	}
-	if cap(dst) < len(src) {
-		dst = make([]uint32, len(src))
-	} else {
-		dst = dst[:len(src)]
-	}
-	copy(dst, src)
-	return dst
-}
+func copyU32Into(dst, src []uint32) []uint32 { return copySliceInto(dst, src) }
 
 // LearnCondModel learns a table-level MDL Bayes-net DAG over dictionary-coded
 // columns. All columns must have identical row length n.
@@ -228,17 +188,9 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 		}
 	}
 	opts = opts.normalized()
-	if cap(dst.Edges) < mCols {
-		dst.Edges = make([]CondEdge, mCols)
-	} else {
-		dst.Edges = dst.Edges[:mCols]
-	}
-	if cap(dst.Depth) < mCols {
-		dst.Depth = make([]uint8, mCols)
-	} else {
-		dst.Depth = dst.Depth[:mCols]
-		clear(dst.Depth)
-	}
+	// Initialize every column as marginal while retaining nested slice capacity.
+	dst.Edges = resizeScratch(dst.Edges, mCols)
+	dst.Depth = resizeZero(dst.Depth, mCols)
 	dst.Epoch = opts.Epoch
 	dst.Cols = uint32(mCols)
 	model := dst
@@ -271,11 +223,7 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 	defer condLearnPool.Put(sc)
 
 	// Precompute marginal entropy & ordering per column using pooled scratch.
-	if cap(sc.margEnt) < mCols {
-		sc.margEnt = make([]float64, mCols)
-	} else {
-		sc.margEnt = sc.margEnt[:mCols]
-	}
+	sc.margEnt = resizeScratch(sc.margEnt, mCols)
 	// Keep the column views on the stack. The pool owns only flat codes.
 	var total uint64
 	for _, card := range cards {
@@ -284,22 +232,15 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 	if total > math.MaxInt/4 {
 		return ErrCondInvalid
 	}
-	if cap(sc.margOrder) < int(total) {
-		sc.margOrder = make([]uint32, int(total))
-	}
-	remaining := sc.margOrder[:int(total)]
+	sc.margOrder = resizeScratch(sc.margOrder, int(total))
+	remaining := sc.margOrder
 	var margOrder [cmdlMaxCols][]uint32
 
-	if cap(sc.used) < mCols {
-		sc.used = make([]bool, mCols)
-	} else {
-		sc.used = sc.used[:mCols]
-		clear(sc.used)
-	}
+	sc.used = resizeZero(sc.used, mCols)
 	margEnt := sc.margEnt
 	used := sc.used
 	for c := range mCols {
-		sc.counts = growU32Zero(sc.counts, int(cards[c]))
+		sc.counts = resizeZero(sc.counts, int(cards[c]))
 		for _, v := range cols[c] {
 			if v < cards[c] {
 				sc.counts[v]++
@@ -327,54 +268,43 @@ func (dst *CondModel) Learn(cols [][]uint32, cards []uint32, opts CondLearnOptio
 			}
 			baseBits := float64(n) * float64(bits.Len32(cards[child]-1))
 
-			// Try 1-parent candidates.
-			for p0 := range mCols {
-				if p0 == child || cards[p0] <= 1 {
-					continue
+			accept := func(cand CondEdge, gain float64, preferZeroBW bool) {
+				if gain <= 0 {
+					return
 				}
-				if cards[p0] > 4096 || model.wouldCreateCycleOrExceedDepth(child, p0, -1, opts.MaxDepth) {
-					continue
+				better := gain > bestGain
+				if preferZeroBW && bestChild >= 0 {
+					better = (cand.BitWidth == 0 && bestEdge.BitWidth > 0 && gain >= bestGain*0.98) ||
+						(!(bestEdge.BitWidth == 0 && cand.BitWidth > 0 && bestGain >= gain*0.98) && gain > bestGain)
 				}
-				cand, gain := sc.evalCandidateEdge(cols, cards, child, p0, -1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits)
-				if gain > 0 && (bestChild < 0 ||
-					(cand.BitWidth == 0 && bestEdge.BitWidth > 0 && gain >= bestGain*0.98) ||
-					(!(bestEdge.BitWidth == 0 && cand.BitWidth > 0 && bestGain >= gain*0.98) && gain > bestGain)) {
-					bestGain = gain
-					bestChild = child
+				if better || (preferZeroBW && bestChild < 0) {
+					bestGain, bestChild = gain, child
 					sc.bestRankOff = copyU32Into(sc.bestRankOff, cand.RankOff)
 					sc.bestArena = copyU32Into(sc.bestArena, cand.Arena)
-					cand.RankOff = nil
-					cand.Arena = nil
+					cand.RankOff, cand.Arena = nil, nil
 					bestEdge = cand
 				}
 			}
-
-			// Try 2-parent candidates when allowed.
+			for p0 := range mCols {
+				if p0 == child || cards[p0] <= 1 || cards[p0] > 4096 || model.wouldCreateCycleOrExceedDepth(child, p0, -1, opts.MaxDepth) {
+					continue
+				}
+				cand, gain := sc.evalCandidateEdge(cols, cards, child, p0, -1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits)
+				accept(cand, gain, true)
+			}
 			if opts.MaxInDegree >= 2 {
 				for p0 := range mCols {
 					if p0 == child || cards[p0] <= 1 || cards[p0] > 256 {
 						continue
 					}
 					for p1 := p0 + 1; p1 < mCols; p1++ {
-						if p1 == child || cards[p1] <= 1 || cards[p1] > 256 {
-							continue
-						}
-						if uint64(cards[p0])*uint64(cards[p1]) > 4096 {
-							continue
-						}
-						if model.wouldCreateCycleOrExceedDepth(child, p0, p1, opts.MaxDepth) {
+						if p1 == child || cards[p1] <= 1 || cards[p1] > 256 ||
+							uint64(cards[p0])*uint64(cards[p1]) > 4096 ||
+							model.wouldCreateCycleOrExceedDepth(child, p0, p1, opts.MaxDepth) {
 							continue
 						}
 						cand, gain := sc.evalCandidateEdge(cols, cards, child, p0, p1, margEnt[child], margOrder[child], opts.MinSupport, heat, baseBits)
-						if gain > bestGain {
-							bestGain = gain
-							bestChild = child
-							sc.bestRankOff = copyU32Into(sc.bestRankOff, cand.RankOff)
-							sc.bestArena = copyU32Into(sc.bestArena, cand.Arena)
-							cand.RankOff = nil
-							cand.Arena = nil
-							bestEdge = cand
-						}
+						accept(cand, gain, false)
 					}
 				}
 			}
@@ -415,8 +345,8 @@ func (sc *condLearnScratch) evalCandidateEdge(
 	if uint64(nCtx)*uint64(cardY) > 1<<20 {
 		return CondEdge{}, -1
 	}
-	ctxCounts := growU32Zero(sc.ctxCounts, nCtx)
-	tbl := growU32Zero(sc.tbl, nCtx*int(cardY))
+	ctxCounts := resizeZero(sc.ctxCounts, nCtx)
+	tbl := resizeZero(sc.tbl, nCtx*int(cardY))
 	sc.ctxCounts = ctxCounts
 	sc.tbl = tbl
 	for r := range n {
@@ -424,17 +354,13 @@ func (sc *condLearnScratch) evalCandidateEdge(
 		if p1 >= 0 {
 			ctx = ctx*int(p1Card) + int(cols[p1][r])
 		}
-		y := cols[child][r]
 		ctxCounts[ctx]++
-		tbl[ctx*int(cardY)+int(y)]++
+		tbl[ctx*int(cardY)+int(cols[child][r])]++
 	}
-
-	// Build arena with marginal backoff at offset 0 for low-support contexts.
 	arena := append(sc.arena[:0], margOrder...)
-	rankOff := growU32Zero(sc.rankOff, nCtx)
+	rankOff := resizeZero(sc.rankOff, nCtx)
 	sc.rankOff = rankOff
-	supported := 0
-	condH := 0.0
+	supported, condH := 0, 0.0
 	for ctx := range nCtx {
 		cnt := ctxCounts[ctx]
 		if int(cnt) < minSupport {
@@ -445,8 +371,7 @@ func (sc *condLearnScratch) evalCandidateEdge(
 		supported++
 		rowCounts := tbl[ctx*int(cardY) : (ctx+1)*int(cardY)]
 		condH += (float64(cnt) / float64(n)) * shannonEntropy(rowCounts, int(cnt))
-		off := uint32(len(arena))
-		rankOff[ctx] = off
+		rankOff[ctx] = uint32(len(arena))
 		sc.sortTmp = sortedCodesByCountInto(sc.sortTmp, rowCounts)
 		arena = append(arena, sc.sortTmp...)
 	}
@@ -456,7 +381,7 @@ func (sc *condLearnScratch) evalCandidateEdge(
 	}
 
 	// Build inverse rank map for computing rank histogram across all rows.
-	inv := growU32Zero(sc.inv, nCtx*int(cardY))
+	inv := resizeZero(sc.inv, nCtx*int(cardY))
 	sc.inv = inv
 	for ctx := range nCtx {
 		off := rankOff[ctx]
@@ -466,7 +391,7 @@ func (sc *condLearnScratch) evalCandidateEdge(
 			inv[base+int(code)] = uint32(rk)
 		}
 	}
-	rankHist := growU32Zero(sc.rankHist, int(cardY))
+	rankHist := resizeZero(sc.rankHist, int(cardY))
 	sc.rankHist = rankHist
 	for r := range n {
 		ctx := int(cols[p0][r])
@@ -492,23 +417,13 @@ func (sc *condLearnScratch) evalCandidateEdge(
 	}
 
 	edge := CondEdge{
-		Child:       uint32(child),
-		ParentCount: pCount,
-		Parent0:     uint32(p0),
-		Parent1:     cmdlNoParent,
-		Parent0Card: p0Card,
-		Parent1Card: 0,
-		ChildCard:   cardY,
-		BitWidth:    bestB,
-		MinSupport:  uint32(minSupport),
-		NumContexts: uint32(nCtx),
-		RankOff:     rankOff,
-		Arena:       arena,
-		MDLGainBits: entropyGain,
+		Child: uint32(child), ParentCount: pCount, Parent0: uint32(p0), Parent1: cmdlNoParent,
+		Parent0Card: p0Card, ChildCard: cardY, BitWidth: bestB,
+		MinSupport: uint32(minSupport), NumContexts: uint32(nCtx),
+		RankOff: rankOff, Arena: arena, MDLGainBits: entropyGain,
 	}
 	if p1 >= 0 {
-		edge.Parent1 = uint32(p1)
-		edge.Parent1Card = p1Card
+		edge.Parent1, edge.Parent1Card = uint32(p1), p1Card
 	}
 	return edge, entropyGain
 }
@@ -579,14 +494,9 @@ func validateDAG(edges []CondEdge, maxDepth int) error {
 	n := len(edges)
 	var stateBuf [64]uint8
 	var depthBuf [64]int
-	var state []uint8
-	var depth []int
-	if n <= len(stateBuf) {
-		state = stateBuf[:n]
-		depth = depthBuf[:n]
-	} else {
-		state = make([]uint8, n)
-		depth = make([]int, n)
+	state, depth := stateBuf[:min(n, 64)], depthBuf[:min(n, 64)]
+	if n > 64 {
+		state, depth = make([]uint8, n), make([]int, n)
 	}
 	for i := range n {
 		if _, err := condValidateDFS(i, edges, state, depth, maxDepth); err != nil {
@@ -597,7 +507,6 @@ func validateDAG(edges []CondEdge, maxDepth int) error {
 }
 
 func condValidateDFS(u int, edges []CondEdge, state []uint8, depth []int, maxDepth int) (int, error) {
-	n := len(edges)
 	if state[u] == 1 {
 		return 0, ErrCondCycle
 	}
@@ -610,46 +519,30 @@ func condValidateDFS(u int, edges []CondEdge, state []uint8, depth []int, maxDep
 		return 0, ErrCondCorrupt
 	}
 	d := 0
-	if e.ParentCount >= 1 {
-		if int(e.Parent0) >= n || int(e.Parent0) == u {
+	for k := range int(e.ParentCount) {
+		p := int(e.Parent0)
+		if k == 1 {
+			p = int(e.Parent1)
+		}
+		if p >= len(edges) || p == u {
 			return 0, ErrCondCycle
 		}
-		pd, err := condValidateDFS(int(e.Parent0), edges, state, depth, maxDepth)
+		pd, err := condValidateDFS(p, edges, state, depth, maxDepth)
 		if err != nil {
 			return 0, err
 		}
-		if pd+1 > d {
-			d = pd + 1
-		}
-	}
-	if e.ParentCount == 2 {
-		if int(e.Parent1) >= n || int(e.Parent1) == u {
-			return 0, ErrCondCycle
-		}
-		pd, err := condValidateDFS(int(e.Parent1), edges, state, depth, maxDepth)
-		if err != nil {
-			return 0, err
-		}
-		if pd+1 > d {
-			d = pd + 1
-		}
+		d = max(d, pd+1)
 	}
 	if d > maxDepth {
 		return 0, ErrCondDepth
 	}
-	state[u] = 2
-	depth[u] = d
+	state[u], depth[u] = 2, d
 	return d, nil
 }
 
 func (m *CondModel) recomputeDepths() {
-	n := len(m.Edges)
-	if cap(m.Depth) < n {
-		m.Depth = make([]uint8, n)
-	} else {
-		m.Depth = m.Depth[:n]
-	}
-	for i := range n {
+	m.Depth = resizeScratch(m.Depth, len(m.Edges))
+	for i := range m.Edges {
 		m.Depth[i] = condCalcDepth(i, m.Edges)
 	}
 }
@@ -657,15 +550,12 @@ func (m *CondModel) recomputeDepths() {
 func condCalcDepth(u int, edges []CondEdge) uint8 {
 	e := &edges[u]
 	var d uint8
-	if e.ParentCount >= 1 {
-		if pd := condCalcDepth(int(e.Parent0), edges) + 1; pd > d {
-			d = pd
+	for k := range int(e.ParentCount) {
+		p := int(e.Parent0)
+		if k == 1 {
+			p = int(e.Parent1)
 		}
-	}
-	if e.ParentCount == 2 {
-		if pd := condCalcDepth(int(e.Parent1), edges) + 1; pd > d {
-			d = pd
-		}
+		d = max(d, condCalcDepth(p, edges)+1)
 	}
 	return d
 }
@@ -680,26 +570,18 @@ func (m *CondModel) MarshalModelInto(dst []byte) ([]byte, error) {
 	}
 	start := len(dst)
 	dst = append(dst, cmdlMagic[0], cmdlMagic[1], cmdlMagic[2], cmdlMagic[3], cmdlVersion, 0, cmdlMaxInDegree, cmdlMaxDepth)
-	dst = binary.LittleEndian.AppendUint64(dst, m.Epoch)
-	dst = binary.LittleEndian.AppendUint32(dst, m.Cols)
-	dst = binary.LittleEndian.AppendUint32(dst, 0)
+	dst = appendU32LE(binary.LittleEndian.AppendUint64(dst, m.Epoch), m.Cols)
+	dst = appendU32LE(dst, 0)
 	for i := range m.Edges {
 		e := &m.Edges[i]
-		dst = binary.LittleEndian.AppendUint32(dst, e.Child)
-		dst = append(dst, e.ParentCount, e.BitWidth, 0, 0)
-		dst = binary.LittleEndian.AppendUint32(dst, e.Parent0)
-		dst = binary.LittleEndian.AppendUint32(dst, e.Parent1)
-		dst = binary.LittleEndian.AppendUint32(dst, e.Parent0Card)
-		dst = binary.LittleEndian.AppendUint32(dst, e.Parent1Card)
-		dst = binary.LittleEndian.AppendUint32(dst, e.ChildCard)
-		dst = binary.LittleEndian.AppendUint32(dst, e.MinSupport)
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(e.RankOff)))
-		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(e.Arena)))
+		dst = append(appendU32LE(dst, e.Child), e.ParentCount, e.BitWidth, 0, 0)
+		dst = appendU32LE(appendU32LE(appendU32LE(appendU32LE(dst, e.Parent0), e.Parent1), e.Parent0Card), e.Parent1Card)
+		dst = appendU32LE(appendU32LE(appendU32LE(appendU32LE(dst, e.ChildCard), e.MinSupport), uint32(len(e.RankOff))), uint32(len(e.Arena)))
 		for _, off := range e.RankOff {
-			dst = binary.LittleEndian.AppendUint32(dst, off)
+			dst = appendU32LE(dst, off)
 		}
 		for _, code := range e.Arena {
-			dst = binary.LittleEndian.AppendUint32(dst, code)
+			dst = appendU32LE(dst, code)
 		}
 	}
 	return appendFrameCRC(dst, start), nil
@@ -735,40 +617,24 @@ func (dst *CondModel) Open(src []byte) error {
 	}
 	body := src[cmdlHeaderLen : len(src)-frameCRCLen]
 	pos := 0
-	edges := dst.Edges
-	if cap(edges) < int(nCols) {
-		edges = make([]CondEdge, nCols)
-	} else {
-		edges = edges[:nCols]
-	}
+	edges := resizeScratch(dst.Edges, int(nCols))
 	for i := range int(nCols) {
 		if pos+40 > len(body) {
 			return ErrCondCorrupt
 		}
-		child := binary.LittleEndian.Uint32(body[pos:])
-		pCount := body[pos+4]
-		bw := body[pos+5]
+		child, pCount, bw := binary.LittleEndian.Uint32(body[pos:]), body[pos+4], body[pos+5]
 		if body[pos+6] != 0 || body[pos+7] != 0 || child != uint32(i) || pCount > cmdlMaxInDegree || bw > 32 {
 			return ErrCondCorrupt
 		}
-		p0 := binary.LittleEndian.Uint32(body[pos+8:])
-		p1 := binary.LittleEndian.Uint32(body[pos+12:])
-		p0Card := binary.LittleEndian.Uint32(body[pos+16:])
-		p1Card := binary.LittleEndian.Uint32(body[pos+20:])
-		childCard := binary.LittleEndian.Uint32(body[pos+24:])
-		minSup := binary.LittleEndian.Uint32(body[pos+28:])
-		nOff := binary.LittleEndian.Uint32(body[pos+32:])
-		nArena := binary.LittleEndian.Uint32(body[pos+36:])
+		p0, p1 := binary.LittleEndian.Uint32(body[pos+8:]), binary.LittleEndian.Uint32(body[pos+12:])
+		p0Card, p1Card := binary.LittleEndian.Uint32(body[pos+16:]), binary.LittleEndian.Uint32(body[pos+20:])
+		childCard, minSup := binary.LittleEndian.Uint32(body[pos+24:]), binary.LittleEndian.Uint32(body[pos+28:])
+		nOff, nArena := binary.LittleEndian.Uint32(body[pos+32:]), binary.LittleEndian.Uint32(body[pos+36:])
 		pos += 40
 		if nArena > cmdlMaxArena || uint64(pos)+(uint64(nOff)+uint64(nArena))*4 > uint64(len(body)) {
 			return ErrCondCorrupt
 		}
-		rankOff := edges[i].RankOff
-		if cap(rankOff) < int(nOff) {
-			rankOff = make([]uint32, nOff)
-		} else {
-			rankOff = rankOff[:nOff]
-		}
+		rankOff := resizeScratch(edges[i].RankOff, int(nOff))
 		for j := range int(nOff) {
 			off := binary.LittleEndian.Uint32(body[pos:])
 			pos += 4
@@ -777,12 +643,7 @@ func (dst *CondModel) Open(src []byte) error {
 			}
 			rankOff[j] = off
 		}
-		arena := edges[i].Arena
-		if cap(arena) < int(nArena) {
-			arena = make([]uint32, nArena)
-		} else {
-			arena = arena[:nArena]
-		}
+		arena := resizeScratch(edges[i].Arena, int(nArena))
 		for j := range int(nArena) {
 			code := binary.LittleEndian.Uint32(body[pos:])
 			pos += 4
@@ -795,18 +656,10 @@ func (dst *CondModel) Open(src []byte) error {
 			return ErrCondCorrupt
 		}
 		edges[i] = CondEdge{
-			Child:       child,
-			ParentCount: pCount,
-			Parent0:     p0,
-			Parent1:     p1,
-			Parent0Card: p0Card,
-			Parent1Card: p1Card,
-			ChildCard:   childCard,
-			BitWidth:    bw,
-			MinSupport:  minSup,
-			NumContexts: nOff,
-			RankOff:     rankOff,
-			Arena:       arena,
+			Child: child, ParentCount: pCount, Parent0: p0, Parent1: p1,
+			Parent0Card: p0Card, Parent1Card: p1Card, ChildCard: childCard,
+			BitWidth: bw, MinSupport: minSup, NumContexts: nOff,
+			RankOff: rankOff, Arena: arena,
 		}
 	}
 	if pos != len(body) {

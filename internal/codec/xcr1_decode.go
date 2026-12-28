@@ -157,21 +157,16 @@ func (sc *XCR1Scratch) decodeDictionary(ci, rows int, m XCR1ColumnMeta, pay []by
 		return nil, ErrXCR1Corrupt
 	}
 	raw, rest := pay[9:9+int(size)], pay[9+int(size):]
-	var err error
-	switch pay[4] {
-	case 0:
-	case xcrStreamRANS:
-		limit := 1 << 28
-		if m.Kind == XCR1Int64 {
-			limit = int(card) * 8
-		}
-		raw, _, err = storeio.DecodeRANSInto(sc.decTmp[:0], raw, limit, &sc.rans)
+	limit := 1 << 28
+	if m.Kind == XCR1Int64 {
+		limit = int(card) * 8
+	}
+	raw, err := sc.decodeOptRANS(sc.decTmp, raw, pay[4] == xcrStreamRANS, pay[4] == 0 || pay[4] == xcrStreamRANS, limit)
+	if pay[4] == xcrStreamRANS {
 		sc.decTmp = raw
-		if err != nil {
-			return nil, ErrXCR1Corrupt
-		}
-	default:
-		return nil, ErrXCR1Corrupt
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	if m.Kind == XCR1Int64 {
@@ -179,9 +174,7 @@ func (sc *XCR1Scratch) decodeDictionary(ci, rows int, m XCR1ColumnMeta, pay []by
 			return nil, ErrXCR1Corrupt
 		}
 		sc.intVals = resizeScratch(sc.intVals, int(card))
-		for i := range sc.intVals {
-			sc.intVals[i] = int64(binary.LittleEndian.Uint64(raw[i*8:]))
-		}
+		readInt64sLE(sc.intVals, raw)
 	} else {
 		sc.dictSlab.Reset()
 		for range card {
@@ -227,16 +220,14 @@ func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parent
 	if uint64(modalLen) > uint64(len(rest)-pos) {
 		return dst, ErrXCR1Corrupt
 	}
-	mRaw := rest[pos : pos+int(modalLen)]
-	pos += int(modalLen)
+	mRaw, err := sc.decodeOptRANS(sc.decTmp2, rest[pos:pos+int(modalLen)], (fdFlags&xcrFDModalRANS) != 0, true, xcrMaxDictCard*4)
 	if (fdFlags & xcrFDModalRANS) != 0 {
-		var err error
-		mRaw, _, err = storeio.DecodeRANSInto(sc.decTmp2[:0], mRaw, xcrMaxDictCard*4, &sc.rans)
 		sc.decTmp2 = mRaw
-		if err != nil {
-			return dst, ErrXCR1Corrupt
-		}
 	}
+	if err != nil {
+		return dst, err
+	}
+	pos += int(modalLen)
 	if wb != 1 && wb != 2 && wb != 4 || len(mRaw)%wb != 0 {
 		return dst, ErrXCR1Corrupt
 	}
@@ -265,25 +256,20 @@ func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parent
 	if pos+8 > len(rest) {
 		return out, ErrXCR1Corrupt
 	}
-	excCount := int(binary.LittleEndian.Uint32(rest[pos : pos+4]))
-	bmLen := binary.LittleEndian.Uint32(rest[pos+4 : pos+8])
+	excCount, bmLen := int(binary.LittleEndian.Uint32(rest[pos:pos+4])), binary.LittleEndian.Uint32(rest[pos+4:pos+8])
 	pos += 8
 	if uint64(bmLen) > uint64(len(rest)-pos) {
 		return out, ErrXCR1Corrupt
 	}
-	bm := rest[pos : pos+int(bmLen)]
-	pos += int(bmLen)
 	wantBM := (rows + 7) >> 3
+	bm, err := sc.decodeOptRANS(sc.decTmp3, rest[pos:pos+int(bmLen)], (fdFlags&xcrFDExcBMRANS) != 0, true, wantBM)
 	if (fdFlags & xcrFDExcBMRANS) != 0 {
-		bm, _, err = storeio.DecodeRANSInto(sc.decTmp3[:0], bm, wantBM, &sc.rans)
 		sc.decTmp3 = bm
-		if err != nil {
-			return out, ErrXCR1Corrupt
-		}
 	}
-	if len(bm) != wantBM {
+	if err != nil || len(bm) != wantBM {
 		return out, ErrXCR1Corrupt
 	}
+	pos += int(bmLen)
 
 	if pos+4 > len(rest) {
 		return out, ErrXCR1Corrupt
@@ -293,13 +279,12 @@ func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parent
 	if uint64(excLen) > uint64(len(rest)-pos) || pos+int(excLen) != len(rest) {
 		return out, ErrXCR1Corrupt
 	}
-	excRaw := rest[pos:]
+	excRaw, err := sc.decodeOptRANS(sc.excRawBuf, rest[pos:], (fdFlags&xcrFDExcVRA1) != 0, true, excCount*wb)
 	if (fdFlags & xcrFDExcVRA1) != 0 {
-		excRaw, _, err = storeio.DecodeRANSInto(sc.excRawBuf[:0], excRaw, excCount*wb, &sc.rans)
 		sc.excRawBuf = excRaw
-		if err != nil {
-			return out, ErrXCR1Corrupt
-		}
+	}
+	if err != nil {
+		return out, err
 	}
 	excCodes, err := unpackU32Width(sc.ptModal, excRaw, excCount, wb, card)
 	sc.ptModal = excCodes
@@ -309,51 +294,36 @@ func (sc *XCR1Scratch) decodeFDCodes(dst []uint32, rows int, card uint32, parent
 
 	// Fast unrolled bitmap scan: zero-bytes emit 8 modal lookups without branching.
 	ei := 0
-	nFull := rows &^ 7
-	for i := 0; i < nFull; i += 8 {
-		b := bm[i>>3]
-		if b == 0 {
-			for k := range 8 {
-				px := int(parentCodes[i+k])
-				if px >= cardX {
-					return out, ErrXCR1Corrupt
-				}
-				out[i+k] = modal[px]
-			}
-			continue
-		}
-		for k := range 8 {
-			if (b & (1 << uint(k))) != 0 {
-				if ei >= excCount {
-					return out, ErrXCR1Corrupt
-				}
-				out[i+k] = excCodes[ei]
-				ei++
-			} else {
-				px := int(parentCodes[i+k])
-				if px >= cardX {
-					return out, ErrXCR1Corrupt
-				}
-				out[i+k] = modal[px]
-			}
-		}
-	}
-	for i := nFull; i < rows; i++ {
+	for i := 0; i < rows; i++ {
 		if (bm[i>>3] & (1 << uint(i&7))) != 0 {
 			if ei >= excCount {
 				return out, ErrXCR1Corrupt
 			}
 			out[i] = excCodes[ei]
 			ei++
-		} else {
-			px := int(parentCodes[i])
-			if px >= cardX {
-				return out, ErrXCR1Corrupt
-			}
-			out[i] = modal[px]
+			continue
 		}
+		px := int(parentCodes[i])
+		if px >= cardX {
+			return out, ErrXCR1Corrupt
+		}
+		out[i] = modal[px]
 	}
 	if ei != excCount {
+		return out, ErrXCR1Corrupt
+	}
+	return out, nil
+}
+
+func (sc *XCR1Scratch) decodeOptRANS(dst, src []byte, compressed, validFlag bool, limit int) ([]byte, error) {
+	if !validFlag {
+		return dst, ErrXCR1Corrupt
+	}
+	if !compressed {
+		return src, nil
+	}
+	out, _, err := storeio.DecodeRANSInto(dst[:0], src, limit, &sc.rans)
+	if err != nil {
 		return out, ErrXCR1Corrupt
 	}
 	return out, nil
@@ -363,22 +333,16 @@ func (sc *XCR1Scratch) decodeDictCodesStream(dst []uint32, rows int, card uint32
 	if len(rest) < 6 {
 		return dst, ErrXCR1Corrupt
 	}
-	cFlag := rest[0]
-	wb := int(rest[1])
-	cLen := binary.LittleEndian.Uint32(rest[2:6])
+	wb, cLen := int(rest[1]), binary.LittleEndian.Uint32(rest[2:6])
 	if uint64(cLen) != uint64(len(rest)-6) {
 		return dst, ErrXCR1Corrupt
 	}
-	cRaw := rest[6:]
-	if cFlag == xcrStreamRANS {
-		var err error
-		cRaw, _, err = storeio.DecodeRANSInto(sc.decTmp2[:0], cRaw, rows*wb, &sc.rans)
+	cRaw, err := sc.decodeOptRANS(sc.decTmp2, rest[6:], rest[0] == xcrStreamRANS, rest[0] == 0 || rest[0] == xcrStreamRANS, rows*wb)
+	if rest[0] == xcrStreamRANS {
 		sc.decTmp2 = cRaw
-		if err != nil {
-			return dst, ErrXCR1Corrupt
-		}
-	} else if cFlag != 0 {
-		return dst, ErrXCR1Corrupt
+	}
+	if err != nil {
+		return dst, err
 	}
 	return unpackU32Width(dst, cRaw, rows, wb, card)
 }
@@ -434,9 +398,7 @@ func (dst *XCR1Decoded) decodeInt64Col(ci, rows int, m XCR1ColumnMeta, pay []byt
 		if len(pay) != rows*8 {
 			return ErrXCR1Corrupt
 		}
-		for i := range rows {
-			out[i] = int64(binary.LittleEndian.Uint64(pay[i*8:]))
-		}
+		readInt64sLE(out, pay)
 		return nil
 	case XCR1ModeRANS:
 		raw, _, err := storeio.DecodeRANSInto(sc.decTmp[:0], pay, rows*8, &sc.rans)
@@ -444,9 +406,7 @@ func (dst *XCR1Decoded) decodeInt64Col(ci, rows int, m XCR1ColumnMeta, pay []byt
 		if err != nil || len(raw) != rows*8 {
 			return ErrXCR1Corrupt
 		}
-		for i := range rows {
-			out[i] = int64(binary.LittleEndian.Uint64(raw[i*8:]))
-		}
+		readInt64sLE(out, raw)
 		return nil
 	case XCR1ModeFOR:
 		if len(pay) < 9 {
@@ -466,26 +426,18 @@ func (dst *XCR1Decoded) decodeInt64Col(ci, rows int, m XCR1ColumnMeta, pay []byt
 		if len(pay) < 14 {
 			return ErrXCR1Corrupt
 		}
-		cFlag := pay[9]
-		cLen := binary.LittleEndian.Uint32(pay[10:14])
+		cFlag, cLen := pay[9], binary.LittleEndian.Uint32(pay[10:14])
 		if uint64(cLen) != uint64(len(pay)-14) {
 			return ErrXCR1Corrupt
 		}
-		raw := pay[14:]
+		cRaw, err := sc.decodeOptRANS(sc.decTmp, pay[14:], cFlag == xcrStreamRANS, cFlag == 0 || cFlag == xcrStreamRANS, rows*wb)
 		if cFlag == xcrStreamRANS {
-			var err error
-			raw, _, err = storeio.DecodeRANSInto(sc.decTmp[:0], raw, rows*wb, &sc.rans)
-			sc.decTmp = raw
-			if err != nil {
-				return ErrXCR1Corrupt
-			}
-		} else if cFlag != 0 {
+			sc.decTmp = cRaw
+		}
+		if err != nil || len(cRaw) != rows*wb {
 			return ErrXCR1Corrupt
 		}
-		if len(raw) != rows*wb {
-			return ErrXCR1Corrupt
-		}
-		unpackIntDeltas(out, raw, minV, wb)
+		unpackIntDeltas(out, cRaw, minV, wb)
 		if rows > 0 {
 			maxD := uint64(0)
 			for i := range rows {
@@ -519,26 +471,17 @@ func (dst *XCR1Decoded) decodeInt64Col(ci, rows int, m XCR1ColumnMeta, pay []byt
 		if uint64(mLen) > uint64(len(pay)-pos) {
 			return ErrXCR1Corrupt
 		}
-		mRaw := pay[pos : pos+int(mLen)]
-		pos += int(mLen)
+		mRaw, err := sc.decodeOptRANS(sc.decTmp, pay[pos:pos+int(mLen)], mFlag == xcrStreamRANS, mFlag == 0 || mFlag == xcrStreamRANS, xcrMaxDictCard*8)
 		if mFlag == xcrStreamRANS {
-			var err error
-			mRaw, _, err = storeio.DecodeRANSInto(sc.decTmp[:0], mRaw, xcrMaxDictCard*8, &sc.rans)
 			sc.decTmp = mRaw
-			if err != nil {
-				return ErrXCR1Corrupt
-			}
-		} else if mFlag != 0 {
+		}
+		if err != nil || len(mRaw)%8 != 0 {
 			return ErrXCR1Corrupt
 		}
-		if len(mRaw)%8 != 0 {
-			return ErrXCR1Corrupt
-		}
+		pos += int(mLen)
 		cardX := len(mRaw) / 8
 		sc.modalInts = resizeScratch(sc.modalInts, cardX)
-		for x := range cardX {
-			sc.modalInts[x] = int64(binary.LittleEndian.Uint64(mRaw[x*8:]))
-		}
+		readInt64sLE(sc.modalInts, mRaw)
 		if pos+4 > len(pay) {
 			return ErrXCR1Corrupt
 		}
@@ -576,23 +519,8 @@ func (dst *XCR1Decoded) decodeInt64Col(ci, rows int, m XCR1ColumnMeta, pay []byt
 }
 
 func unpackIntDeltas(dst []int64, raw []byte, minV int64, wb int) {
-	switch wb {
-	case 1:
-		for i := range dst {
-			dst[i] = int64(uint64(minV) + uint64(raw[i]))
-		}
-	case 2:
-		for i := range dst {
-			dst[i] = int64(uint64(minV) + uint64(binary.LittleEndian.Uint16(raw[i*2:])))
-		}
-	case 4:
-		for i := range dst {
-			dst[i] = int64(uint64(minV) + uint64(binary.LittleEndian.Uint32(raw[i*4:])))
-		}
-	default:
-		for i := range dst {
-			dst[i] = int64(uint64(minV) + binary.LittleEndian.Uint64(raw[i*8:]))
-		}
+	for i := range dst {
+		dst[i] = int64(uint64(minV) + readUintLEAt(raw, i, wb))
 	}
 }
 

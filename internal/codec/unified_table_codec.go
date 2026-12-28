@@ -170,13 +170,8 @@ func EncodeUnifiedTableInto(dst []byte, cols []UnifiedColumn, sc *UnifiedTableSc
 		RawBytes: len(rawBody),
 	}
 
-	// Candidate 1: CTR1 (eligible when no column has nulls).
 	if !hasNulls {
-		if cap(sc.treeCols) < nCols {
-			sc.treeCols = make([]TreeColumn, nCols)
-		} else {
-			sc.treeCols = sc.treeCols[:nCols]
-		}
+		sc.treeCols = resizeScratch(sc.treeCols, nCols)
 		for i := range nCols {
 			switch cols[i].Kind {
 			case UnifiedInt64:
@@ -187,24 +182,17 @@ func EncodeUnifiedTableInto(dst []byte, cols []UnifiedColumn, sc *UnifiedTableSc
 				sc.treeCols[i] = TreeColumn{Kind: TreeBytes, Bytes: cols[i].Bytes}
 			}
 		}
-		ctrFrame, _, cErr := EncodeTreeWithScratchInto(sc.ctrBuf[:0], sc.treeCols, &sc.treeEncode)
-		if cErr == nil {
+		if ctrFrame, _, cErr := EncodeTreeWithScratchInto(sc.ctrBuf[:0], sc.treeCols, &sc.treeEncode); cErr == nil {
 			sc.ctrBuf = ctrFrame
 			st.CTR1Bytes = len(ctrFrame)
 			if len(ctrFrame) < len(bestBody) {
-				bestBackend = UnifiedBackendCTR1
-				bestBody = ctrFrame
+				bestBackend, bestBody = UnifiedBackendCTR1, ctrFrame
 			}
 		}
 	}
 
-	// Candidate 2: XCR1 (eligible when no column is Float64).
 	if !hasFloats {
-		if cap(sc.xcrCols) < nCols {
-			sc.xcrCols = make([]XCR1Column, nCols)
-		} else {
-			sc.xcrCols = sc.xcrCols[:nCols]
-		}
+		sc.xcrCols = resizeScratch(sc.xcrCols, nCols)
 		for i := range nCols {
 			switch cols[i].Kind {
 			case UnifiedInt64:
@@ -213,13 +201,11 @@ func EncodeUnifiedTableInto(dst []byte, cols []UnifiedColumn, sc *UnifiedTableSc
 				sc.xcrCols[i] = XCR1Column{Kind: XCR1Bytes, Bytes: cols[i].Bytes, Nulls: cols[i].Nulls}
 			}
 		}
-		xcrFrame, xErr := EncodeXCR1Into(sc.xcrBuf[:0], sc.xcrCols, &sc.xcrScratch)
-		if xErr == nil {
+		if xcrFrame, xErr := EncodeXCR1Into(sc.xcrBuf[:0], sc.xcrCols, &sc.xcrScratch); xErr == nil {
 			sc.xcrBuf = xcrFrame
 			st.XCR1Bytes = len(xcrFrame)
 			if len(xcrFrame) < len(bestBody) {
-				bestBackend = UnifiedBackendXCR1
-				bestBody = xcrFrame
+				bestBackend, bestBody = UnifiedBackendXCR1, xcrFrame
 			}
 		}
 	}
@@ -257,9 +243,9 @@ func encodeUnifiedRawBody(dst []byte, cols []UnifiedColumn, rows, nullBytes int)
 		}
 		switch c.Kind {
 		case UnifiedInt64:
-			for _, v := range c.Ints {
-				dst = binary.LittleEndian.AppendUint64(dst, uint64(v))
-			}
+			start := len(dst)
+			dst = growBytesLen(dst, len(c.Ints)*8)
+			putInt64sLE(dst[start:], c.Ints)
 		case UnifiedFloat64:
 			for _, v := range c.Floats {
 				dst = binary.LittleEndian.AppendUint64(dst, math.Float64bits(v))
@@ -284,16 +270,6 @@ func encodeUnifiedRawBody(dst []byte, cols []UnifiedColumn, rows, nullBytes int)
 		}
 	}
 	return dst, nil
-}
-
-func growBytesLen(dst []byte, add int) []byte {
-	need := len(dst) + add
-	if cap(dst) < need {
-		nd := make([]byte, need, max(cap(dst)*2, need))
-		copy(nd, dst)
-		return nd
-	}
-	return dst[:need]
 }
 
 // DecodeUnifiedTableInto validates a UCT1 frame (magic, version, flags, bounds,
@@ -434,9 +410,7 @@ func (dst *UnifiedDecoded) decodeRawBody(body []byte, rows int) error {
 				return ErrUnifiedTableCorrupt
 			}
 			out := resizeScratch(dst.IntsData[ci], rows)
-			for r := range rows {
-				out[r] = int64(binary.LittleEndian.Uint64(body[pos+r*8:]))
-			}
+			readInt64sLE(out, body[pos:])
 			dst.IntsData[ci] = out
 			pos += int(need)
 		case UnifiedFloat64:
@@ -445,9 +419,7 @@ func (dst *UnifiedDecoded) decodeRawBody(body []byte, rows int) error {
 				return ErrUnifiedTableCorrupt
 			}
 			out := resizeScratch(dst.FltData[ci], rows)
-			for r := range rows {
-				out[r] = math.Float64frombits(binary.LittleEndian.Uint64(body[pos+r*8:]))
-			}
+			readFloat64sLE(out, body[pos:])
 			dst.FltData[ci] = out
 			pos += int(need)
 		case UnifiedBytes:
@@ -457,25 +429,14 @@ func (dst *UnifiedDecoded) decodeRawBody(body []byte, rows int) error {
 			}
 			offs := body[pos : pos+int(offBytes)]
 			pos += int(offBytes)
-			prev := uint32(0)
-			for r := range rows + 1 {
-				v := binary.LittleEndian.Uint32(offs[r*4:])
-				if (r == 0 && v != 0) || v < prev {
-					return ErrUnifiedTableCorrupt
-				}
-				prev = v
-			}
-			if uint64(pos)+uint64(prev) > uint64(len(body)) {
+			dataLen := uint32(len(body) - pos)
+			last := binary.LittleEndian.Uint32(offs[rows*4:])
+			if last > dataLen || !validateOffsetTable(offs, rows, last) {
 				return ErrUnifiedTableCorrupt
 			}
-			data := body[pos : pos+int(prev)]
-			pos += int(prev)
-			out := dst.BytesData[ci]
-			if cap(out) < rows {
-				out = make([][]byte, rows)
-			} else {
-				out = out[:rows]
-			}
+			data := body[pos : pos+int(last)]
+			pos += int(last)
+			out := resizeScratch(dst.BytesData[ci], rows)
 			for r := range rows {
 				s := binary.LittleEndian.Uint32(offs[r*4:])
 				e := binary.LittleEndian.Uint32(offs[(r+1)*4:])
@@ -496,21 +457,11 @@ func (dst *UnifiedDecoded) prepare(backend UnifiedBackend, rows, nCols int) {
 	dst.Backend = backend
 	dst.Rows = rows
 	dst.Cols = nCols
-	if cap(dst.Kinds) < nCols {
-		dst.Kinds = make([]UnifiedColKind, nCols)
-		dst.IntsData = make([][]int64, nCols)
-		dst.FltData = make([][]float64, nCols)
-		dst.BytesData = make([][][]byte, nCols)
-		dst.Arenas = make([][]byte, nCols)
-		dst.NullsData = make([][]byte, nCols)
-		dst.HasNulls = make([]bool, nCols)
-		return
-	}
-	dst.Kinds = dst.Kinds[:nCols]
-	dst.IntsData = dst.IntsData[:nCols]
-	dst.FltData = dst.FltData[:nCols]
-	dst.BytesData = dst.BytesData[:nCols]
-	dst.Arenas = dst.Arenas[:nCols]
-	dst.NullsData = dst.NullsData[:nCols]
-	dst.HasNulls = dst.HasNulls[:nCols]
+	dst.Kinds = resizeScratch(dst.Kinds, nCols)
+	dst.IntsData = resizeScratch(dst.IntsData, nCols)
+	dst.FltData = resizeScratch(dst.FltData, nCols)
+	dst.BytesData = resizeScratch(dst.BytesData, nCols)
+	dst.Arenas = resizeScratch(dst.Arenas, nCols)
+	dst.NullsData = resizeScratch(dst.NullsData, nCols)
+	dst.HasNulls = resizeScratch(dst.HasNulls, nCols)
 }

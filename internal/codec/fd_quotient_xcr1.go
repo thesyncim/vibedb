@@ -219,38 +219,16 @@ func packU32Width(dst []byte, vals []uint32, wb int) []byte {
 }
 
 func unpackU32Width(dst []uint32, src []byte, n, wb int, maxVal uint32) ([]uint32, error) {
-	if wb != 1 && wb != 2 && wb != 4 {
-		return dst, ErrXCR1Corrupt
-	}
-	if uint64(n)*uint64(wb) != uint64(len(src)) {
+	if (wb != 1 && wb != 2 && wb != 4) || uint64(n)*uint64(wb) != uint64(len(src)) {
 		return dst, ErrXCR1Corrupt
 	}
 	out := resizeScratch(dst, n)
-	switch wb {
-	case 1:
-		for i := range n {
-			v := uint32(src[i])
-			if v >= maxVal {
-				return out, ErrXCR1Corrupt
-			}
-			out[i] = v
+	for i := range n {
+		v := uint32(readUintLEAt(src, i, wb))
+		if v >= maxVal {
+			return out, ErrXCR1Corrupt
 		}
-	case 2:
-		for i := range n {
-			v := uint32(binary.LittleEndian.Uint16(src[i*2:]))
-			if v >= maxVal {
-				return out, ErrXCR1Corrupt
-			}
-			out[i] = v
-		}
-	default:
-		for i := range n {
-			v := binary.LittleEndian.Uint32(src[i*4:])
-			if v >= maxVal {
-				return out, ErrXCR1Corrupt
-			}
-			out[i] = v
-		}
+		out[i] = v
 	}
 	return out, nil
 }
