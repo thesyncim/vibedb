@@ -97,9 +97,9 @@ func (e *MemoryFastExecutor) Close() error {
 	return e.jit.Close()
 }
 
-// ColumnIndex resolves a column name to its slot in tbl's columnar layout.
+// columnIndex resolves a column name to its slot in tbl's columnar layout.
 // Returns -1 when tbl is not columnar or the column does not exist.
-func ColumnIndex(tbl *tempTable, name string) int {
+func (tbl *tempTable) columnIndex(name string) int {
 	if tbl == nil || tbl.rows.columns == nil {
 		return -1
 	}
@@ -124,13 +124,13 @@ func isRowNull(nulls []uint64, row int) bool {
 	return colview.IsNullBit(nulls, row)
 }
 
-// decodeMemoryColumnInt64Into extracts column col from *memoryColumns into dst
+// decodeInt64Into extracts column col from *memoryColumns into dst
 // using width-specialized per-page loops (zero per-row switch overhead).
 // Non-primary integers are zigzag-decoded; primary integers emit exact row IDs
 // (including sparse gap offsets); dictionary columns emit their uint8 codes as
 // int64. Returns ok=false for non-columnar tables, invalid column indices, or
 // text primary-key columns.
-func decodeMemoryColumnInt64Into(d *memoryColumns, col int, first int64, count int, dst []int64) ([]int64, bool) {
+func (d *memoryColumns) decodeInt64Into(col int, first int64, count int, dst []int64) ([]int64, bool) {
 	if d == nil || col < 0 || col >= len(d.fields) || count < 0 {
 		return dst, false
 	}
@@ -162,7 +162,7 @@ func decodeMemoryColumnInt64Into(d *memoryColumns, col int, first int64, count i
 				break
 			}
 			take := min(int(p.rows), rem)
-			decodePageRawInto(p, take, dst[row:row+take])
+			p.decodeRawInto(take, dst[row:row+take])
 			for j := range take {
 				dst[row+j] += first + int64(row+j)
 			}
@@ -182,16 +182,16 @@ func decodeMemoryColumnInt64Into(d *memoryColumns, col int, first int64, count i
 		}
 		take := min(int(p.rows), rem)
 		if isDict {
-			decodePageRawInto(p, take, dst[row:row+take])
+			p.decodeRawInto(take, dst[row:row+take])
 		} else {
-			decodePageZigzagInto(p, take, dst[row:row+take])
+			p.decodeZigzagInto(take, dst[row:row+take])
 		}
 		row += take
 	}
 	return dst, true
 }
 
-func decodePageRawInto(p *integerPage, take int, out []int64) {
+func (p *integerPage) decodeRawInto(take int, out []int64) {
 	data := p.data
 	switch p.width {
 	case 2:
@@ -221,7 +221,7 @@ func decodePageRawInto(p *integerPage, take int, out []int64) {
 	}
 }
 
-func decodePageZigzagInto(p *integerPage, take int, out []int64) {
+func (p *integerPage) decodeZigzagInto(take int, out []int64) {
 	data := p.data
 	switch p.width {
 	case 2:
@@ -701,9 +701,9 @@ func (e *MemoryFastExecutor) SlidingMinMaxViewInto(view colview.TableView, valCo
 	return e.minOut, e.maxOut, nil
 }
 
-// decodeMemoryDictInto extracts raw dictionary byte slices (zero string() casts)
+// decodeDictInto extracts raw dictionary byte slices (zero string() casts)
 // and uint32 row codes from a dictionary-encoded text column.
-func decodeMemoryDictInto(d *memoryColumns, col, count int, dictDst [][]byte, codeDst []uint32) ([][]byte, []uint32, bool) {
+func (d *memoryColumns) decodeDictInto(col, count int, dictDst [][]byte, codeDst []uint32) ([][]byte, []uint32, bool) {
 	if d == nil || col < 0 || col >= len(d.fields) || count < 0 {
 		return dictDst, codeDst, false
 	}

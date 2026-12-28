@@ -1,14 +1,11 @@
 package driver
 
 import (
-	"bytes"
 	"context"
 	sqldriver "database/sql/driver"
 	"fmt"
-	"math"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +16,6 @@ import (
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store/durable"
-	"github.com/thesyncim/vibejson"
 )
 
 const (
@@ -51,7 +47,7 @@ var (
 	vcs1Registry   = make(map[weak.Pointer[database]]*vcs1StatsTableMap)
 )
 
-func getVCS1TableMap(db *database, create bool) *vcs1StatsTableMap {
+func (db *database) vcs1TableMap(create bool) *vcs1StatsTableMap {
 	if db == nil {
 		return nil
 	}
@@ -77,15 +73,15 @@ func getVCS1TableMap(db *database, create bool) *vcs1StatsTableMap {
 	return m
 }
 
-func storeVCS1Stats(db *database, table string, st *TableStats, raw []byte, _ []string) {
+func (db *database) storeVCS1Stats(table string, st *TableStats, raw []byte) {
 	if db == nil || st == nil {
 		return
 	}
 	if len(raw) == 0 {
-		deleteVCS1Stats(db, table)
+		db.deleteVCS1Stats(table)
 		return
 	}
-	m := getVCS1TableMap(db, true)
+	m := db.vcs1TableMap(true)
 	rawCopy := make([]byte, len(raw))
 	copy(rawCopy, raw)
 	entry := vcs1StatsEntry{
@@ -111,8 +107,8 @@ func storeVCS1Stats(db *database, table string, st *TableStats, raw []byte, _ []
 	m.mu.Unlock()
 }
 
-func deleteVCS1Stats(db *database, table string) {
-	m := getVCS1TableMap(db, false)
+func (db *database) deleteVCS1Stats(table string) {
+	m := db.vcs1TableMap(false)
 	if m == nil {
 		return
 	}
@@ -124,11 +120,11 @@ func deleteVCS1Stats(db *database, table string) {
 	m.mu.Unlock()
 }
 
-func loadVCS1Stats(db *database, table string, st *TableStats) (vcs1StatsEntry, bool) {
+func (db *database) loadVCS1Stats(table string, st *TableStats) (vcs1StatsEntry, bool) {
 	if db == nil || st == nil {
 		return vcs1StatsEntry{}, false
 	}
-	m := getVCS1TableMap(db, false)
+	m := db.vcs1TableMap(false)
 	if m == nil {
 		return vcs1StatsEntry{}, false
 	}
@@ -160,11 +156,11 @@ func (s *Session) TableVCS1Stats(ctx context.Context, name string) (storeio.VCS1
 	if d.closed {
 		return storeio.VCS1StatsView{}, false, ErrDatabaseClosed
 	}
-	meta, ok := d.catalog.Tables[name]
+	meta, ok := d.catalog.Tables.find(name)
 	if !ok || meta == nil {
 		return storeio.VCS1StatsView{}, false, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
-	entry, ok := loadVCS1Stats(d, name, meta.Stats)
+	entry, ok := d.loadVCS1Stats(name, meta.Stats)
 	if !ok {
 		return storeio.VCS1StatsView{}, false, nil
 	}
@@ -185,328 +181,6 @@ func (s *Session) TableVCS1StatsBytes(ctx context.Context, name string) ([]byte,
 	out := make([]byte, len(view.Raw))
 	copy(out, view.Raw)
 	return out, true, nil
-}
-
-type scalarKind uint8
-
-const (
-	scalarNone scalarKind = iota
-	scalarBool
-	scalarNumber
-	scalarString
-)
-
-type scalarBound struct {
-	kind   scalarKind
-	boolV  bool
-	intV   int64
-	isInt  bool
-	floatV float64
-	raw    []byte
-}
-
-func parseScalarBound(raw []byte, jsonKind byte) (scalarBound, bool) {
-	if len(raw) == 0 || len(raw) > maxStatScalarBytes {
-		return scalarBound{}, false
-	}
-	switch jsonKind {
-	case 't':
-		return scalarBound{kind: scalarBool, boolV: true, raw: raw}, true
-	case 'f':
-		return scalarBound{kind: scalarBool, boolV: false, raw: raw}, true
-	case 'n':
-		if iv, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
-			return scalarBound{kind: scalarNumber, intV: iv, isInt: true, floatV: float64(iv), raw: raw}, true
-		}
-		if fv, err := strconv.ParseFloat(string(raw), 64); err == nil && !math.IsNaN(fv) {
-			return scalarBound{kind: scalarNumber, floatV: fv, raw: raw}, true
-		}
-		return scalarBound{}, false
-	case '"':
-		return scalarBound{kind: scalarString, raw: raw}, true
-	default:
-		return scalarBound{}, false
-	}
-}
-
-func compareScalarBound(a, b scalarBound) int {
-	if a.kind != b.kind {
-		if a.kind < b.kind {
-			return -1
-		}
-		return 1
-	}
-	switch a.kind {
-	case scalarBool:
-		if a.boolV == b.boolV {
-			return 0
-		}
-		if !a.boolV && b.boolV {
-			return -1
-		}
-		return 1
-	case scalarNumber:
-		if a.isInt && b.isInt {
-			if a.intV < b.intV {
-				return -1
-			}
-			if a.intV > b.intV {
-				return 1
-			}
-			return 0
-		}
-		if a.floatV < b.floatV {
-			return -1
-		}
-		if a.floatV > b.floatV {
-			return 1
-		}
-		return 0
-	case scalarString:
-		return compareJSONStrings(a.raw, b.raw)
-	default:
-		return 0
-	}
-}
-
-func compareJSONStrings(a, b []byte) int {
-	// Fast path: neither JSON string contains an escape sequence.
-	if len(a) >= 2 && len(b) >= 2 && bytes.IndexByte(a, '\\') < 0 && bytes.IndexByte(b, '\\') < 0 {
-		return bytes.Compare(a[1:len(a)-1], b[1:len(b)-1])
-	}
-	var ua, ub string
-	if errA := vibejson.Unmarshal(a, &ua); errA == nil {
-		if errB := vibejson.Unmarshal(b, &ub); errB == nil {
-			return strings.Compare(ua, ub)
-		}
-	}
-	return bytes.Compare(a, b)
-}
-
-func unquoteJSONString(raw []byte) (string, bool) {
-	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
-		return "", false
-	}
-	inner := raw[1 : len(raw)-1]
-	if bytes.IndexByte(inner, '\\') < 0 {
-		return string(inner), true
-	}
-	var s string
-	if err := vibejson.Unmarshal(raw, &s); err != nil {
-		return "", false
-	}
-	return s, true
-}
-
-func formatJSONString(s string) string {
-	clean := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c < 0x20 || c == '"' || c == '\\' || c >= 0x7f {
-			clean = false
-			break
-		}
-	}
-	if clean {
-		buf := make([]byte, len(s)+2)
-		buf[0] = '"'
-		copy(buf[1:], s)
-		buf[len(s)+1] = '"'
-		return string(buf)
-	}
-	b, err := vibejson.Marshal(&s)
-	if err != nil {
-		return strconv.Quote(s)
-	}
-	return string(b)
-}
-
-func clampHLL(est, nonNull uint64) uint64 {
-	if nonNull == 0 {
-		return 0
-	}
-	if est < 1 {
-		return 1
-	}
-	if est > nonNull {
-		return nonNull
-	}
-	return est
-}
-
-// colStatsAccumulator tracks both legacy ColumnStats fields and full VCS1
-// column inputs (VCS1HLL with 1,024 registers, exact NDV <= 64, equi-depth
-// histograms, MCVs, and avgWidth).
-type colStatsAccumulator struct {
-	name         string
-	nullCount    uint64
-	nonNullCount uint64
-	hll          storeio.VCS1HLL
-	hasMinMax    bool
-	minVal       scalarBound
-	maxVal       scalarBound
-
-	// VCS1 typed observation state. Disabled when a column mixes incompatible
-	// JSON types or contains objects/arrays.
-	vcs1Kind    storeio.VCS1Kind
-	vcs1Invalid bool
-	vcs1Spec    storeio.VCS1ColSpec
-	// Numeric tracking for Pearson correlation (bounded to vcs1CorrSampleCap).
-	sampleFull bool
-}
-
-func (c *colStatsAccumulator) observeValue(raw []byte, kind byte, rowIdx uint64) {
-	if kind == '0' { // JSON null
-		c.nullCount++
-		if !c.vcs1Invalid {
-			c.vcs1Spec.AddNull()
-		}
-		return
-	}
-	c.nonNullCount++
-	bound, ok := parseScalarBound(raw, kind)
-	if ok {
-		if !c.hasMinMax {
-			minCopy := bound
-			minCopy.raw = append(c.minVal.raw[:0], bound.raw...)
-			maxCopy := bound
-			maxCopy.raw = append(c.maxVal.raw[:0], bound.raw...)
-			c.minVal = minCopy
-			c.maxVal = maxCopy
-			c.hasMinMax = true
-		} else {
-			if compareScalarBound(bound, c.minVal) < 0 {
-				rawBuf := append(c.minVal.raw[:0], bound.raw...)
-				c.minVal = bound
-				c.minVal.raw = rawBuf
-			}
-			if compareScalarBound(bound, c.maxVal) > 0 {
-				rawBuf := append(c.maxVal.raw[:0], bound.raw...)
-				c.maxVal = bound
-				c.maxVal.raw = rawBuf
-			}
-		}
-	}
-
-	// Track VCS1 typed stats and VCS1HLL.
-	hllRecorded := false
-	if !c.vcs1Invalid {
-		if rowIdx >= vcs1FullSampleCap {
-			c.sampleFull = true
-		}
-		switch kind {
-		case 't', 'f':
-			b := kind == 't'
-			if c.vcs1Kind == 0 {
-				c.vcs1Kind = storeio.VCS1KindBool
-				c.vcs1Spec.Kind = storeio.VCS1KindBool
-			} else if c.vcs1Kind != storeio.VCS1KindBool {
-				c.vcs1Invalid = true
-			}
-			if !c.vcs1Invalid {
-				if !c.sampleFull {
-					c.vcs1Spec.AddBool(b)
-				} else {
-					c.vcs1Spec.HLL.AddUint64(storeio.VCS1OrderKeyBool(b))
-				}
-				hllRecorded = true
-			}
-		case 'n':
-			if !ok {
-				c.vcs1Invalid = true
-			} else if bound.isInt {
-				if c.vcs1Kind == 0 {
-					c.vcs1Kind = storeio.VCS1KindInt64
-					c.vcs1Spec.Kind = storeio.VCS1KindInt64
-				} else if c.vcs1Kind == storeio.VCS1KindFloat64 {
-					bound.isInt = false
-					bound.floatV = float64(bound.intV)
-				} else if c.vcs1Kind != storeio.VCS1KindInt64 {
-					c.vcs1Invalid = true
-				}
-				if !c.vcs1Invalid {
-					if c.vcs1Kind == storeio.VCS1KindInt64 {
-						if !c.sampleFull {
-							c.vcs1Spec.AddInt64(bound.intV)
-						} else {
-							c.vcs1Spec.HLL.AddUint64(storeio.VCS1OrderKeyInt64(bound.intV))
-						}
-					} else {
-						if !c.sampleFull {
-							c.vcs1Spec.AddFloat64(bound.floatV)
-						} else {
-							c.vcs1Spec.HLL.AddUint64(storeio.VCS1OrderKeyFloat64(bound.floatV))
-						}
-					}
-					hllRecorded = true
-				}
-			} else {
-				if c.vcs1Kind == 0 {
-					c.vcs1Kind = storeio.VCS1KindFloat64
-					c.vcs1Spec.Kind = storeio.VCS1KindFloat64
-				} else if c.vcs1Kind == storeio.VCS1KindInt64 {
-					c.promoteIntToFloat()
-				} else if c.vcs1Kind != storeio.VCS1KindFloat64 {
-					c.vcs1Invalid = true
-				}
-				if !c.vcs1Invalid {
-					if !c.sampleFull {
-						c.vcs1Spec.AddFloat64(bound.floatV)
-					} else {
-						c.vcs1Spec.HLL.AddUint64(storeio.VCS1OrderKeyFloat64(bound.floatV))
-					}
-					hllRecorded = true
-				}
-			}
-		case '"':
-			if c.vcs1Kind == 0 {
-				c.vcs1Kind = storeio.VCS1KindString
-				c.vcs1Spec.Kind = storeio.VCS1KindString
-			} else if c.vcs1Kind != storeio.VCS1KindString {
-				c.vcs1Invalid = true
-			}
-			if !c.vcs1Invalid {
-				s, sOK := unquoteJSONString(raw)
-				if !sOK {
-					c.vcs1Invalid = true
-				} else {
-					if !c.sampleFull {
-						c.vcs1Spec.AddString(s)
-					} else {
-						hk := storeio.VCS1HashString(s)
-						c.vcs1Spec.HLL.AddHash(vcs1Mix64(hk))
-					}
-					hllRecorded = true
-				}
-			}
-		default:
-			c.vcs1Invalid = true
-		}
-	}
-	if !hllRecorded {
-		c.hll.AddHash(vcs1Mix64(storeio.VCS1HashString(string(raw))))
-	}
-}
-
-func (c *colStatsAccumulator) promoteIntToFloat() {
-	c.vcs1Kind = storeio.VCS1KindFloat64
-	c.vcs1Spec.Kind = storeio.VCS1KindFloat64
-	c.vcs1Spec.HLL.Reset()
-	for i, k := range c.vcs1Spec.Values {
-		iv := int64(k ^ (1 << 63))
-		fk := storeio.VCS1OrderKeyFloat64(float64(iv))
-		c.vcs1Spec.Values[i] = fk
-		c.vcs1Spec.HLL.AddUint64(fk)
-	}
-}
-
-func vcs1Mix64(x uint64) uint64 {
-	x ^= x >> 30
-	x *= 0xbf58476d1ce4e5b9
-	x ^= x >> 27
-	x *= 0x94d049bb133111eb
-	x ^= x >> 31
-	return x
 }
 
 func validateAnalyzeColumns(table string, meta *tableMeta, cols []string) error {
@@ -597,23 +271,13 @@ func computeTableStatsWithVRS1(
 	snapshot *durable.Snapshot,
 	vrs1Idx *durable.TableVRS1Index,
 	selectedColumns ...string,
-) (*TableStats, []byte, []string, error) {
-	return computeTableStatsFull(ctx, meta, snapshot, vrs1Idx, selectedColumns...)
-}
-
-func computeTableStatsFull(
-	ctx context.Context,
-	meta *tableMeta,
-	snapshot *durable.Snapshot,
-	vrs1Idx *durable.TableVRS1Index,
-	selectedColumns ...string,
-) (*TableStats, []byte, []string, error) {
+) (*TableStats, []byte, error) {
 	// Zero-JSON fast path when a snapshot-matching TableVRS1Index is attached.
 	if vrs1Idx != nil && meta != nil {
-		if stats, raw, colNames, ok, err := computeTableStatsFromVRS1(ctx, meta, vrs1Idx, selectedColumns...); err != nil {
-			return nil, nil, nil, err
+		if stats, raw, ok, err := computeTableStatsFromVRS1(ctx, meta, vrs1Idx, selectedColumns...); err != nil {
+			return nil, nil, err
 		} else if ok {
-			return stats, raw, colNames, nil
+			return stats, raw, nil
 		}
 	}
 
@@ -720,7 +384,7 @@ func computeTableStatsFull(
 			})
 		}
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -730,7 +394,7 @@ func computeTableStatsFull(
 	})
 
 	var vcs1Raw []byte
-	var vcs1Names []string
+	var vcs1Count int
 	var vcs1View storeio.VCS1StatsView
 	hasVCS1 := false
 
@@ -744,7 +408,6 @@ func computeTableStatsFull(
 	if len(cols) > 0 && rowCount <= vcs1FullSampleCap {
 		var b storeio.VCS1Builder
 		b.Reset(0, rowCount)
-		vcs1Names = make([]string, 0, len(cols))
 		for i := range cols {
 			acc := &cols[i]
 			if acc.vcs1Invalid || acc.sampleFull {
@@ -754,7 +417,7 @@ func computeTableStatsFull(
 				if rowCount != 0 {
 					continue
 				}
-				kind := schemaFieldVCS1Kind(meta, acc.name)
+				kind := meta.schemaFieldVCS1Kind(acc.name)
 				acc.vcs1Kind = kind
 				acc.vcs1Spec.Kind = kind
 			}
@@ -765,9 +428,9 @@ func computeTableStatsFull(
 			acc.vcs1Spec.ColID = colID
 			vcs1ColIDs[i] = int32(colID)
 			b.Cols = append(b.Cols, acc.vcs1Spec)
-			vcs1Names = append(vcs1Names, acc.name)
 		}
-		if len(b.Cols) > 0 {
+		vcs1Count = len(b.Cols)
+		if vcs1Count > 0 {
 			if rowCount > 1 && len(b.Cols) <= vcs1CorrMaxCols {
 				b.Corrs = computeVCS1Correlations(b.Cols, rowCount)
 			}
@@ -787,7 +450,7 @@ func computeTableStatsFull(
 	if len(cols) > 0 {
 		stats.Columns = make([]ColumnStats, len(cols))
 		var vcs1ViewIdxBuf [maxAnalyzedColumns]int32
-		vcs1ViewIdx := vcs1ViewIdxBuf[:len(vcs1Names)]
+		vcs1ViewIdx := vcs1ViewIdxBuf[:vcs1Count]
 		for i := range vcs1ViewIdx {
 			vcs1ViewIdx[i] = -1
 		}
@@ -822,713 +485,7 @@ func computeTableStatsFull(
 			stats.Columns[i] = cs
 		}
 	}
-	return stats, vcs1Raw, vcs1Names, nil
-}
-
-// computeTableStatsFromVRS1 computes full TableStats and a CRC32C-verified VCS1
-// binary blob directly from a snapshot-matching TableVRS1Index with zero JSON
-// parsing or document scanning.
-func computeTableStatsFromVRS1(
-	ctx context.Context,
-	meta *tableMeta,
-	idx *durable.TableVRS1Index,
-	selectedColumns ...string,
-) (*TableStats, []byte, []string, bool, error) {
-	schema, _, colNames, ok := compileTableVRS1Schema(meta)
-	if !ok || idx.Schema() == nil || len(colNames) != idx.Schema().ColumnCount() {
-		return nil, nil, nil, false, nil
-	}
-	rowCount := uint64(idx.RowCount)
-	nRows := idx.RowCount
-
-	// Determine target columns in sorted order (matching TableStats.Columns).
-	type targetCol struct {
-		name string
-		ord  int
-		kind durable.TypedColumnKind
-	}
-	var targets []targetCol
-	if len(selectedColumns) > 0 {
-		var byName bytemap.Table[uint32]
-		if len(colNames) > 16 {
-			byName.Reserve(len(colNames))
-			for i, nm := range colNames {
-				byName.PutString(nm, uint32(i))
-			}
-		}
-		var seenInline [2]uint64
-		var seenWide []bool
-		if len(colNames) > 128 {
-			seenWide = make([]bool, len(colNames))
-		}
-		targets = make([]targetCol, 0, len(selectedColumns))
-		for _, sel := range selectedColumns {
-			ord := -1
-			if len(colNames) <= 16 {
-				for i, nm := range colNames {
-					if nm == sel {
-						ord = i
-						break
-					}
-				}
-			} else if idx, ok := byName.GetString(sel); ok {
-				ord = int(idx)
-			}
-			if ord < 0 {
-				return nil, nil, nil, false, nil
-			}
-			if seenWide != nil {
-				if seenWide[ord] {
-					continue
-				}
-				seenWide[ord] = true
-			} else {
-				bit := uint64(1) << (uint(ord) & 63)
-				if seenInline[ord>>6]&bit != 0 {
-					continue
-				}
-				seenInline[ord>>6] |= bit
-			}
-			k, err := schema.ColumnKind(ord)
-			if err != nil {
-				return nil, nil, nil, false, nil
-			}
-			targets = append(targets, targetCol{name: sel, ord: ord, kind: k})
-		}
-	} else {
-		targets = make([]targetCol, 0, len(colNames))
-		for i, nm := range colNames {
-			k, err := schema.ColumnKind(i)
-			if err != nil {
-				return nil, nil, nil, false, nil
-			}
-			targets = append(targets, targetCol{name: nm, ord: i, kind: k})
-		}
-	}
-	sort.Slice(targets, func(i, j int) bool {
-		return targets[i].name < targets[j].name
-	})
-
-	if err := contextCheckpoint(ctx); err != nil {
-		return nil, nil, nil, false, err
-	}
-
-	fullSample := rowCount <= vcs1FullSampleCap
-	var scratch storeio.VRT1StripeScratch
-	var intBuf []int64
-	var floatBuf []float64
-	var boolBuf []bool
-	var textBytes []byte
-	var textSpans [][]byte
-	var uuidBuf [][16]byte
-	var nullBuf []byte
-	if nRows > 0 {
-		nullBuf = make([]byte, (nRows+7)/8)
-	}
-
-	colStats := make([]ColumnStats, len(targets))
-	vcs1Names := make([]string, 0, len(targets))
-	var builder storeio.VCS1Builder
-	builder.Reset(idx.Identity.Generation, rowCount)
-
-	for ti, tc := range targets {
-		if err := contextCheckpoint(ctx); err != nil {
-			return nil, nil, nil, false, err
-		}
-		var spec storeio.VCS1ColSpec
-		var nullCount, nonNullCount uint64
-		var hasMinMax bool
-		var minJSON, maxJSON string
-		var colKind storeio.VCS1Kind
-
-		switch tc.kind {
-		case durable.TypedColInt64, durable.TypedColTimestamp:
-			colKind = storeio.VCS1KindInt64
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				intBuf, nullBuf, err = idx.ProjectInt64ColumnInto(intBuf[:0], nullBuf[:0], tc.ord)
-				if err != nil {
-					return nil, nil, nil, false, err
-				}
-				var minV, maxV int64
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					v := intBuf[r]
-					nonNullCount++
-					if fullSample {
-						spec.AddInt64(v)
-					} else {
-						spec.HLL.AddUint64(storeio.VCS1OrderKeyInt64(v))
-					}
-					if !hasMinMax {
-						minV, maxV, hasMinMax = v, v, true
-					} else {
-						if v < minV {
-							minV = v
-						}
-						if v > maxV {
-							maxV = v
-						}
-					}
-				}
-				if hasMinMax {
-					minJSON = strconv.FormatInt(minV, 10)
-					maxJSON = strconv.FormatInt(maxV, 10)
-				}
-			}
-		case durable.TypedColFloat64:
-			colKind = storeio.VCS1KindFloat64
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				floatBuf, nullBuf, err = idx.ProjectFloat64ColumnInto(floatBuf[:0], nullBuf[:0], tc.ord, &scratch)
-				if err != nil {
-					return nil, nil, nil, false, err
-				}
-				var minV, maxV float64
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					v := floatBuf[r]
-					if math.IsNaN(v) {
-						nonNullCount++
-						spec.AddFloat64(0)
-						continue
-					}
-					nonNullCount++
-					if fullSample {
-						spec.AddFloat64(v)
-					} else {
-						spec.HLL.AddUint64(storeio.VCS1OrderKeyFloat64(v))
-					}
-					if !hasMinMax {
-						minV, maxV, hasMinMax = v, v, true
-					} else {
-						if v < minV {
-							minV = v
-						}
-						if v > maxV {
-							maxV = v
-						}
-					}
-				}
-				if hasMinMax {
-					minJSON = strconv.FormatFloat(minV, 'g', -1, 64)
-					maxJSON = strconv.FormatFloat(maxV, 'g', -1, 64)
-				}
-			}
-		case durable.TypedColBool:
-			colKind = storeio.VCS1KindBool
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				boolBuf, nullBuf, err = idx.ProjectBoolColumnInto(boolBuf[:0], nullBuf[:0], tc.ord)
-				if err != nil {
-					return nil, nil, nil, false, err
-				}
-				var minV, maxV bool
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					v := boolBuf[r]
-					nonNullCount++
-					if fullSample {
-						spec.AddBool(v)
-					} else {
-						spec.HLL.AddUint64(storeio.VCS1OrderKeyBool(v))
-					}
-					if !hasMinMax {
-						minV, maxV, hasMinMax = v, v, true
-					} else {
-						if !v {
-							minV = false
-						}
-						if v {
-							maxV = true
-						}
-					}
-				}
-				if hasMinMax {
-					if minV {
-						minJSON = "true"
-					} else {
-						minJSON = "false"
-					}
-					if maxV {
-						maxJSON = "true"
-					} else {
-						maxJSON = "false"
-					}
-				}
-			}
-		case durable.TypedColText:
-			colKind = storeio.VCS1KindString
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				textBytes, textSpans, nullBuf, err = idx.ProjectTextColumnInto(textBytes[:0], textSpans[:0], nullBuf[:0], tc.ord, &scratch)
-				if err != nil {
-					return nil, nil, nil, false, err
-				}
-				var minB, maxB []byte
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					v := textSpans[r]
-					nonNullCount++
-					if fullSample {
-						spec.AddString(string(v))
-					} else {
-						hk := storeio.VCS1HashString(string(v))
-						spec.HLL.AddHash(vcs1Mix64(hk))
-					}
-					if !hasMinMax {
-						minB = append(minB[:0], v...)
-						maxB = append(maxB[:0], v...)
-						hasMinMax = true
-					} else {
-						if bytes.Compare(v, minB) < 0 {
-							minB = append(minB[:0], v...)
-						}
-						if bytes.Compare(v, maxB) > 0 {
-							maxB = append(maxB[:0], v...)
-						}
-					}
-				}
-				if hasMinMax {
-					minJSON = formatJSONString(string(minB))
-					maxJSON = formatJSONString(string(maxB))
-				}
-			}
-		case durable.TypedColUUID:
-			colKind = storeio.VCS1KindString
-			spec.Reset(uint32(ti), colKind)
-			if nRows > 0 {
-				var err error
-				uuidBuf, nullBuf, err = idx.ProjectUUIDColumnInto(uuidBuf[:0], nullBuf[:0], tc.ord)
-				if err != nil {
-					return nil, nil, nil, false, err
-				}
-				var minU, maxU [16]byte
-				for r := 0; r < nRows; r++ {
-					if len(nullBuf) > 0 && (nullBuf[r>>3]&(1<<(uint(r)&7))) != 0 {
-						nullCount++
-						spec.AddNull()
-						continue
-					}
-					u := uuidBuf[r]
-					s := formatUUIDBytes(u)
-					nonNullCount++
-					if fullSample {
-						spec.AddString(s)
-					} else {
-						hk := storeio.VCS1HashString(s)
-						spec.HLL.AddHash(vcs1Mix64(hk))
-					}
-					if !hasMinMax {
-						minU, maxU, hasMinMax = u, u, true
-					} else {
-						if bytes.Compare(u[:], minU[:]) < 0 {
-							minU = u
-						}
-						if bytes.Compare(u[:], maxU[:]) > 0 {
-							maxU = u
-						}
-					}
-				}
-				if hasMinMax {
-					minJSON = formatJSONString(formatUUIDBytes(minU))
-					maxJSON = formatJSONString(formatUUIDBytes(maxU))
-				}
-			}
-		default:
-			return nil, nil, nil, false, nil
-		}
-
-		cs := ColumnStats{
-			Name:             tc.name,
-			NullCount:        nullCount,
-			NonNullCount:     nonNullCount,
-			DistinctEstimate: clampHLL(spec.HLL.Estimate(), nonNullCount),
-			MinJSON:          minJSON,
-			MaxJSON:          maxJSON,
-		}
-		colStats[ti] = cs
-		if fullSample {
-			builder.Cols = append(builder.Cols, spec)
-			vcs1Names = append(vcs1Names, tc.name)
-		}
-	}
-
-	var vcs1Raw []byte
-	if fullSample && len(builder.Cols) > 0 {
-		if rowCount > 1 && len(builder.Cols) <= vcs1CorrMaxCols {
-			builder.Corrs = computeVCS1Correlations(builder.Cols, rowCount)
-		}
-		encoded, err := builder.AppendInto(nil)
-		if err != nil {
-			return nil, nil, nil, false, err
-		}
-		var view storeio.VCS1StatsView
-		if err := storeio.OpenVCS1Into(encoded, &view); err != nil {
-			return nil, nil, nil, false, err
-		}
-		vcs1Raw = encoded
-		for i := 0; i < view.ColCount; i++ {
-			cv := view.ColumnAt(i)
-			if int(cv.ColID) < len(colStats) {
-				colStats[cv.ColID].DistinctEstimate = cv.NDV
-			}
-		}
-	}
-
-	stats := &TableStats{
-		RowCount:        rowCount,
-		UpdatedUnixNano: time.Now().UnixNano(),
-		Columns:         colStats,
-	}
-	return stats, vcs1Raw, vcs1Names, true, nil
-}
-
-func formatUUIDBytes(u [16]byte) string {
-	const hex = "0123456789abcdef"
-	var buf [36]byte
-	buf[8], buf[13], buf[18], buf[23] = '-', '-', '-', '-'
-	dst := 0
-	for i, b := range u {
-		if dst == 8 || dst == 13 || dst == 18 || dst == 23 {
-			dst++
-		}
-		buf[dst] = hex[b>>4]
-		buf[dst+1] = hex[b&0x0f]
-		dst += 2
-		_ = i
-	}
-	return string(buf[:])
-}
-
-func schemaFieldVCS1Kind(meta *tableMeta, name string) storeio.VCS1Kind {
-	if meta == nil || meta.Schema == nil {
-		return storeio.VCS1KindString
-	}
-	target := "/" + name
-	for i := range meta.Schema.Fields {
-		f := &meta.Schema.Fields[i]
-		if f.Path != target {
-			continue
-		}
-		sqlType := strings.ToUpper(strings.TrimSpace(f.SQLType))
-		switch {
-		case strings.HasPrefix(sqlType, "INT"), sqlType == "BIGINT", sqlType == "SMALLINT", sqlType == "SERIAL", sqlType == "BIGSERIAL":
-			return storeio.VCS1KindInt64
-		case strings.HasPrefix(sqlType, "DOUBLE"), sqlType == "REAL", strings.HasPrefix(sqlType, "FLOAT"):
-			return storeio.VCS1KindFloat64
-		case sqlType == "BOOLEAN", sqlType == "BOOL":
-			return storeio.VCS1KindBool
-		default:
-			return storeio.VCS1KindString
-		}
-	}
-	return storeio.VCS1KindString
-}
-
-// computeVCS1Correlations computes pairwise Pearson correlation (for numeric/bool
-// columns) and functional dependency strength over a bounded sample of columns
-// that have zero NULLs (so Values[r] aligns row-for-row without extra bitmaps).
-func computeVCS1Correlations(cols []storeio.VCS1ColSpec, rowCount uint64) []storeio.VCS1CorrEntry {
-	if rowCount < 2 || len(cols) < 2 {
-		return nil
-	}
-	stride := uint64(1)
-	if rowCount > vcs1CorrSampleCap {
-		stride = rowCount / vcs1CorrSampleCap
-		if stride < 1 {
-			stride = 1
-		}
-	}
-	var out []storeio.VCS1CorrEntry
-	seenA := make(map[uint64]struct{}, 256)
-	seenB := make(map[uint64]struct{}, 256)
-	seenPair := make(map[[2]uint64]struct{}, 512)
-
-	for i := 0; i < len(cols); i++ {
-		ca := &cols[i]
-		if ca.NullCount != 0 || uint64(len(ca.Values)) != rowCount {
-			continue
-		}
-		for j := i + 1; j < len(cols); j++ {
-			cb := &cols[j]
-			if cb.NullCount != 0 || uint64(len(cb.Values)) != rowCount {
-				continue
-			}
-			clear(seenA)
-			clear(seenB)
-			clear(seenPair)
-			keysA := ca.Values
-			if len(ca.MCVKeys) == len(ca.Values) {
-				keysA = ca.MCVKeys
-			}
-			keysB := cb.Values
-			if len(cb.MCVKeys) == len(cb.Values) {
-				keysB = cb.MCVKeys
-			}
-			numA := ca.Kind != storeio.VCS1KindString
-			numB := cb.Kind != storeio.VCS1KindString
-			var sumX, sumY, sumXX, sumYY, sumXY float64
-			var x0, y0 float64
-			var n float64
-			pairCapped := false
-			for r := uint64(0); r < rowCount; r += stride {
-				ka, kb := keysA[r], keysB[r]
-				seenA[ka] = struct{}{}
-				seenB[kb] = struct{}{}
-				if !pairCapped {
-					if len(seenPair) >= vcs1CorrPairHashCap {
-						pairCapped = true
-					} else {
-						seenPair[[2]uint64{ka, kb}] = struct{}{}
-					}
-				}
-				if numA && numB {
-					if n == 0 {
-						x0 = vcs1NumericValue(ca.Kind, ca.Values[r])
-						y0 = vcs1NumericValue(cb.Kind, cb.Values[r])
-					}
-					x := vcs1NumericValue(ca.Kind, ca.Values[r]) - x0
-					y := vcs1NumericValue(cb.Kind, cb.Values[r]) - y0
-					sumX += x
-					sumY += y
-					sumXX += x * x
-					sumYY += y * y
-					sumXY += x * y
-				}
-				n++
-			}
-			if n < 2 {
-				continue
-			}
-			var corrMilli int16
-			if numA && numB {
-				dx := n*sumXX - sumX*sumX
-				dy := n*sumYY - sumY*sumY
-				if dx > 0 && dy > 0 {
-					r := (n*sumXY - sumX*sumY) / math.Sqrt(dx*dy)
-					if r > 1 {
-						r = 1
-					} else if r < -1 {
-						r = -1
-					}
-					corrMilli = int16(math.Round(r * 1000))
-				}
-			}
-			ndvA := uint64(len(seenA))
-			ndvB := uint64(len(seenB))
-			jointNDV := uint64(len(seenPair))
-			if pairCapped {
-				jointNDV = max(jointNDV, max(ndvA, ndvB))
-			}
-			var fdAB, fdBA uint16
-			if jointNDV > 0 {
-				fdAB = uint16(min(1000, uint64(math.Round(1000*float64(ndvA)/float64(jointNDV)))))
-				fdBA = uint16(min(1000, uint64(math.Round(1000*float64(ndvB)/float64(jointNDV)))))
-			}
-			var flags uint16
-			if corrMilli >= 300 || corrMilli <= -300 {
-				flags |= storeio.VCS1CorrFlagVCD1
-			}
-			if fdAB >= 800 || fdBA >= 800 {
-				flags |= storeio.VCS1CorrFlagVFD1
-			}
-			out = append(out, storeio.VCS1CorrEntry{
-				ColA:      ca.ColID,
-				ColB:      cb.ColID,
-				CorrMilli: corrMilli,
-				FDABMilli: fdAB,
-				FDBAMilli: fdBA,
-				Flags:     flags,
-				JointNDV:  jointNDV,
-			})
-		}
-	}
-	return out
-}
-
-func vcs1NumericValue(kind storeio.VCS1Kind, orderKey uint64) float64 {
-	switch kind {
-	case storeio.VCS1KindInt64:
-		return float64(int64(orderKey ^ (1 << 63)))
-	case storeio.VCS1KindFloat64:
-		var bits uint64
-		if orderKey&(1<<63) != 0 {
-			bits = orderKey ^ (1 << 63)
-		} else {
-			bits = ^orderKey
-		}
-		return math.Float64frombits(bits)
-	case storeio.VCS1KindBool:
-		return float64(orderKey)
-	default:
-		return 0
-	}
-}
-
-// scanTopLevelJSONObject walks a validated JSON object's top-level key/value
-// pairs in a single linear pass with zero heap allocations.
-// kind is: '0' (null), 't' (true), 'f' (false), 'n' (number), '"' (string),
-// '{' (object), '[' (array).
-func scanTopLevelJSONObject(doc []byte, visit func(key, rawVal []byte, kind byte)) {
-	n := len(doc)
-	i := skipJSONSpace(doc, 0)
-	if i >= n || doc[i] != '{' {
-		return
-	}
-	i = skipJSONSpace(doc, i+1)
-	if i >= n || doc[i] == '}' {
-		return
-	}
-	for i < n {
-		if doc[i] != '"' {
-			return
-		}
-		keyStart := i + 1
-		keyEnd := skipJSONString(doc, i)
-		if keyEnd <= keyStart || keyEnd > n {
-			return
-		}
-		keyBytes := doc[keyStart : keyEnd-1]
-		if bytes.IndexByte(keyBytes, '\\') >= 0 {
-			var unescaped string
-			if err := vibejson.Unmarshal(doc[i:keyEnd], &unescaped); err == nil {
-				keyBytes = []byte(unescaped)
-			}
-		}
-		i = skipJSONSpace(doc, keyEnd)
-		if i >= n || doc[i] != ':' {
-			return
-		}
-		i = skipJSONSpace(doc, i+1)
-		if i >= n {
-			return
-		}
-		valStart := i
-		valEnd, kind := skipJSONValue(doc, i)
-		if valEnd <= valStart || valEnd > n {
-			return
-		}
-		visit(keyBytes, doc[valStart:valEnd], kind)
-		i = skipJSONSpace(doc, valEnd)
-		if i >= n {
-			return
-		}
-		if doc[i] == ',' {
-			i = skipJSONSpace(doc, i+1)
-			continue
-		}
-		if doc[i] == '}' {
-			return
-		}
-		return
-	}
-}
-
-func skipJSONSpace(b []byte, i int) int {
-	for i < len(b) {
-		switch b[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
-			return i
-		}
-	}
-	return i
-}
-
-// skipJSONString starts at the opening '"' and returns the index just past the
-// closing '"'.
-func skipJSONString(b []byte, i int) int {
-	i++ // skip opening '"'
-	for i < len(b) {
-		c := b[i]
-		if c == '"' {
-			return i + 1
-		}
-		if c == '\\' {
-			i += 2
-			continue
-		}
-		i++
-	}
-	return len(b)
-}
-
-func skipJSONValue(b []byte, i int) (int, byte) {
-	if i >= len(b) {
-		return i, 0
-	}
-	switch b[i] {
-	case '"':
-		return skipJSONString(b, i), '"'
-	case '{', '[':
-		kind := b[i]
-		depth := 1
-		i++
-		for i < len(b) && depth > 0 {
-			switch b[i] {
-			case '"':
-				i = skipJSONString(b, i)
-				continue
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			}
-			i++
-		}
-		return i, kind
-	case 't':
-		if i+4 <= len(b) {
-			return i + 4, 't'
-		}
-		return len(b), 't'
-	case 'f':
-		if i+5 <= len(b) {
-			return i + 5, 'f'
-		}
-		return len(b), 'f'
-	case 'n':
-		if i+4 <= len(b) {
-			return i + 4, '0'
-		}
-		return len(b), '0'
-	default:
-		// Number
-		start := i
-		for i < len(b) {
-			switch b[i] {
-			case ',', '}', ']', ' ', '\t', '\n', '\r':
-				return i, 'n'
-			}
-			i++
-		}
-		if i > start {
-			return i, 'n'
-		}
-		return i, 0
-	}
+	return stats, vcs1Raw, nil
 }
 
 func (c *conn) execAnalyze(
@@ -1544,7 +501,7 @@ func (c *conn) execAnalyze(
 		return nil, sqldriver.ErrBadConn
 	}
 	if analyze.Table != "" {
-		if _, isView := c.db.catalog.Views[analyze.Table]; isView {
+		if _, isView := c.db.catalog.Views.find(analyze.Table); isView {
 			c.db.mu.RUnlock()
 			return nil, &wrongObjectTypeError{
 				operation: "ANALYZE",
@@ -1555,7 +512,7 @@ func (c *conn) execAnalyze(
 				pos:       analyze.Pos,
 			}
 		}
-		t, ok := c.db.tables[analyze.Table]
+		t, ok := c.db.tables.find(analyze.Table)
 		if !ok {
 			c.db.mu.RUnlock()
 			return nil, fmt.Errorf("%w: %q", ErrTableNotFound, analyze.Table)
@@ -1573,8 +530,8 @@ func (c *conn) execAnalyze(
 		}
 		targetNames = []string{analyze.Table}
 	} else {
-		targetNames = make([]string, 0, len(c.db.tables))
-		for name, t := range c.db.tables {
+		targetNames = make([]string, 0, c.db.tables.len())
+		for name, t := range c.db.tables.all {
 			if t == nil || t.meta.isUnpopulatedMatView() {
 				continue
 			}
@@ -1585,10 +542,10 @@ func (c *conn) execAnalyze(
 	c.db.mu.RUnlock()
 
 	type computedStats struct {
-		name     string
-		stats    *TableStats
-		vcs1Raw  []byte
-		vcs1Cols []string
+		name    string
+		stats   *TableStats
+		vcs1Raw []byte
+
 		oldStats *TableStats
 		applied  bool
 	}
@@ -1600,12 +557,12 @@ func (c *conn) execAnalyze(
 		if err := rlockContext(ctx, &c.db.mu); err != nil {
 			return nil, err
 		}
-		t, ok := c.db.tables[name]
+		t, ok := c.db.tables.find(name)
 		if !ok || t == nil || t.meta.isUnpopulatedMatView() {
 			c.db.mu.RUnlock()
 			continue
 		}
-		metaCopy := cloneTableMeta(t.meta)
+		metaCopy := t.meta.clone()
 		var snapshot *durable.Snapshot
 		var vrs1Idx *durable.TableVRS1Index
 		var snapErr error
@@ -1619,7 +576,7 @@ func (c *conn) execAnalyze(
 		if snapErr != nil {
 			return nil, snapErr
 		}
-		stats, vcs1Raw, vcs1Cols, statsErr := computeTableStatsWithVRS1(ctx, metaCopy, snapshot, vrs1Idx, analyze.Columns...)
+		stats, vcs1Raw, statsErr := computeTableStatsWithVRS1(ctx, metaCopy, snapshot, vrs1Idx, analyze.Columns...)
 		if snapshot != nil {
 			if closeErr := snapshot.Close(); closeErr != nil && statsErr == nil {
 				statsErr = closeErr
@@ -1629,16 +586,15 @@ func (c *conn) execAnalyze(
 			return nil, statsErr
 		}
 		if len(analyze.Columns) > 0 && metaCopy != nil && metaCopy.Stats != nil {
-			stats = mergePartialEmbeddedTableStats(metaCopy.Stats, stats)
+			stats = metaCopy.Stats.mergePartial(stats)
 			// Drop stale full-table VCS1 blob on partial column ANALYZE.
 			vcs1Raw = nil
-			vcs1Cols = nil
+
 		}
 		computed = append(computed, computedStats{
-			name:     name,
-			stats:    stats,
-			vcs1Raw:  vcs1Raw,
-			vcs1Cols: vcs1Cols,
+			name:    name,
+			stats:   stats,
+			vcs1Raw: vcs1Raw,
 		})
 	}
 
@@ -1661,7 +617,7 @@ func (c *conn) execAnalyze(
 	previousPending := c.db.catalogWritePending
 	for i := range computed {
 		entry := &computed[i]
-		meta := c.db.catalog.Tables[entry.name]
+		meta := c.db.catalog.Tables.get(entry.name)
 		if meta == nil {
 			continue
 		}
@@ -1676,7 +632,7 @@ func (c *conn) execAnalyze(
 			if !entry.applied {
 				continue
 			}
-			if meta := c.db.catalog.Tables[entry.name]; meta != nil {
+			if meta := c.db.catalog.Tables.get(entry.name); meta != nil {
 				meta.Stats = entry.oldStats
 			}
 		}
@@ -1691,33 +647,27 @@ func (c *conn) execAnalyze(
 		if !entry.applied {
 			continue
 		}
-		storeVCS1Stats(c.db, entry.name, entry.stats, entry.vcs1Raw, entry.vcs1Cols)
+		c.db.storeVCS1Stats(entry.name, entry.stats, entry.vcs1Raw)
 	}
 	return result{}, nil
 }
 
-func mergePartialEmbeddedTableStats(existing, updated *TableStats) *TableStats {
+func (existing *TableStats) mergePartial(updated *TableStats) *TableStats {
 	if existing == nil || len(existing.Columns) == 0 {
 		return updated
 	}
 	var index bytemap.Table[uint32]
 	index.Reserve(len(existing.Columns) + len(updated.Columns))
 	mergedCols := make([]ColumnStats, 0, len(existing.Columns)+len(updated.Columns))
-	for _, c := range existing.Columns {
-		if idx, ok := index.GetString(c.Name); ok {
-			mergedCols[idx] = c
-			continue
+	for _, cols := range [...][]ColumnStats{existing.Columns, updated.Columns} {
+		for _, c := range cols {
+			if idx, ok := index.GetString(c.Name); ok {
+				mergedCols[idx] = c
+				continue
+			}
+			index.PutString(c.Name, uint32(len(mergedCols)))
+			mergedCols = append(mergedCols, c)
 		}
-		index.PutString(c.Name, uint32(len(mergedCols)))
-		mergedCols = append(mergedCols, c)
-	}
-	for _, c := range updated.Columns {
-		if idx, ok := index.GetString(c.Name); ok {
-			mergedCols[idx] = c
-			continue
-		}
-		index.PutString(c.Name, uint32(len(mergedCols)))
-		mergedCols = append(mergedCols, c)
 	}
 	sort.Slice(mergedCols, func(i, j int) bool {
 		return mergedCols[i].Name < mergedCols[j].Name
@@ -1744,9 +694,9 @@ func (s *Session) TableStats(ctx context.Context, name string) (*TableStats, err
 	if d.closed {
 		return nil, ErrDatabaseClosed
 	}
-	meta, ok := d.catalog.Tables[name]
+	meta, ok := d.catalog.Tables.find(name)
 	if !ok || meta == nil {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
-	return cloneTableStats(meta.Stats), nil
+	return meta.Stats.clone(), nil
 }

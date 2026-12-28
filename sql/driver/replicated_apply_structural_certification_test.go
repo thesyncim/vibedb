@@ -29,7 +29,7 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	core.mu.RLock()
 	system := core.replicatedApplyTable
 	capture := core.replicatedCaptureTable
-	userTable := core.tables[identity.UserTable]
+	userTable := core.tables.get(identity.UserTable)
 	if userTable == nil {
 		core.mu.RUnlock()
 		t.Fatal("replicated user table is unavailable")
@@ -68,7 +68,7 @@ func TestReplicatedApplyBatch64StructuralCertification(t *testing.T) {
 	const maxBatches = storeio.CompactPrimaryStripeMaxRows/batch64Rows + 1
 	keys := make([][]byte, batch64Rows*maxBatches)
 	values := make([][]byte, batch64Rows*maxBatches)
-	userOptions, err := durable.NormalizeOptions(durableOptions(userTable))
+	userOptions, err := durable.NormalizeOptions(userTable.durableOptions())
 	if err != nil {
 		t.Fatalf("normalize fixture user options: %v", err)
 	}

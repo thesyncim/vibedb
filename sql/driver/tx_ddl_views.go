@@ -73,12 +73,12 @@ func (t *tx) stageCreateView(
 	}
 	effTables := t.effectiveTablesLocked()
 	if definition.OrReplace {
-		if tbl, exists := effTables[name]; exists {
+		if tbl, exists := effTables.find(name); exists {
 			return nil, wrongCreateOrReplaceViewObjectType(name, definition.Pos, tbl)
 		}
-		oldMeta, replacing := t.views[name]
+		oldMeta, replacing := t.views.find(name)
 		if !replacing {
-			if err := checkCatalogViewCount(len(t.views) + 1); err != nil {
+			if err := checkCatalogViewCount(t.views.len() + 1); err != nil {
 				return nil, fmt.Errorf("vibedb: CREATE OR REPLACE VIEW %q: %w", name, err)
 			}
 		}
@@ -86,7 +86,7 @@ func (t *tx) stageCreateView(
 		if err != nil {
 			return nil, err
 		}
-		var updatedDependents []namedViewMeta
+		var updatedDependents []namedMetaEntry[*viewMeta]
 		if replacing {
 			updatedDependents, err = revalidateShadowDependentViews(ctx, t.conn.exec.Options.Cancel, name, meta, t.views, effTables)
 			if err = validateReplaceViewColumns(name, oldMeta.Outputs, meta.Outputs, err); err != nil {
@@ -99,29 +99,29 @@ func (t *tx) stageCreateView(
 		ddl := t.ensureDDLState()
 		t.ensureViewsClonedLocked()
 		t.recordBaseViewLocked(name)
-		t.views[name] = meta
+		t.views.set(name, meta)
 		ddl.markViewCreated(name)
 		for _, dep := range updatedDependents {
 			t.recordBaseViewLocked(dep.name)
-			t.views[dep.name] = dep.meta
+			t.views.set(dep.name, dep.val)
 			ddl.markViewCreated(dep.name)
 		}
 		ddl.opCount++
 		return result{}, nil
 	}
-	if _, exists := effTables[name]; exists {
+	if _, exists := effTables.find(name); exists {
 		return nil, fmt.Errorf("%w: relation %q is a table", ErrViewExists, name)
 	}
-	if _, exists := t.views[name]; exists {
+	if _, exists := t.views.find(name); exists {
 		if definition.IfNotExists {
 			return result{}, nil
 		}
 		return nil, fmt.Errorf("%w: %q", ErrViewExists, name)
 	}
-	if _, exists := t.effectivePropertyGraphsLocked()[name]; exists {
+	if _, exists := t.effectivePropertyGraphsLocked().find(name); exists {
 		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrViewExists, name)
 	}
-	if err := checkCatalogViewCount(len(t.views) + 1); err != nil {
+	if err := checkCatalogViewCount(t.views.len() + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE VIEW %q: %w", name, err)
 	}
 	meta, err := buildViewMeta(ctx, t.conn.exec.Options.Cancel, name, definition.QuerySQL, definition.Columns, t.views, effTables, definition.QueryPos)
@@ -134,7 +134,7 @@ func (t *tx) stageCreateView(
 	ddl := t.ensureDDLState()
 	t.ensureViewsClonedLocked()
 	t.recordBaseViewLocked(name)
-	t.views[name] = meta
+	t.views.set(name, meta)
 	ddl.markViewCreated(name)
 	ddl.opCount++
 	return result{}, nil
@@ -145,9 +145,9 @@ func revalidateShadowDependentViews[T *table | *tempTable](
 	cancel *query.CancelFlag,
 	replacedName string,
 	candidateMeta *viewMeta,
-	views map[string]*viewMeta,
-	tables map[string]T,
-) ([]namedViewMeta, error) {
+	views *nameTable[*viewMeta],
+	tables *nameTable[T],
+) ([]namedMetaEntry[*viewMeta], error) {
 	var names [8]string
 	order := appendDependentViews(names[:0], views, replacedName, true)
 	return rebuildDependentViews(ctx, cancel, replacedName, candidateMeta, views, tables, order)
@@ -168,7 +168,7 @@ func (t *tx) stageDropView(
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	if _, exists := t.views[drop.Name]; !exists {
+	if _, exists := t.views.find(drop.Name); !exists {
 		if tbl, tableExists := t.effectiveTableLocked(drop.Name); tableExists {
 			return nil, wrongDropViewObjectType(drop.Name, drop.Pos, tbl)
 		}
@@ -186,7 +186,7 @@ func (t *tx) stageDropView(
 	ddl := t.ensureDDLState()
 	t.ensureViewsClonedLocked()
 	t.recordBaseViewLocked(drop.Name)
-	delete(t.views, drop.Name)
+	t.views.remove(drop.Name)
 	ddl.markViewDropped(drop.Name)
 	ddl.opCount++
 	return result{}, nil
@@ -209,7 +209,7 @@ func (t *tx) stageCreateMaterializedView(
 		return nil, sqldriver.ErrBadConn
 	}
 	effTables := t.effectiveTablesLocked()
-	if tbl, exists := effTables[name]; exists {
+	if tbl, exists := effTables.find(name); exists {
 		d.mu.RUnlock()
 		if tbl.meta.isMaterializedView() && definition.IfNotExists {
 			return result{}, nil
@@ -219,15 +219,15 @@ func (t *tx) stageCreateMaterializedView(
 		}
 		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
 	}
-	if _, exists := t.views[name]; exists {
+	if _, exists := t.views.find(name); exists {
 		d.mu.RUnlock()
 		return nil, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
 	}
-	if _, exists := t.effectivePropertyGraphsLocked()[name]; exists {
+	if _, exists := t.effectivePropertyGraphsLocked().find(name); exists {
 		d.mu.RUnlock()
 		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
 	}
-	if len(effTables)+1 > maxCatalogTables {
+	if effTables.len()+1 > maxCatalogTables {
 		d.mu.RUnlock()
 		return nil, fmt.Errorf("%w: maximum is %d", ErrTooManyTables, maxCatalogTables)
 	}
@@ -256,16 +256,16 @@ func (t *tx) stageCreateMaterializedView(
 		PrimaryKey: matViewPrimaryKey,
 		MaterializedView: &materializedViewMeta{
 			Query:     strings.Clone(definition.QuerySQL),
-			Columns:   cloneStrings(definition.Columns),
-			Outputs:   cloneStrings(validated.Outputs),
+			Columns:   cloneStringSlice(definition.Columns),
+			Outputs:   cloneStringSlice(validated.Outputs),
 			Populated: !definition.WithNoData,
 		},
 	}
 	candidate := &table{meta: meta, primary: primary}
-	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
+	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE MATERIALIZED VIEW %q: %w", name, err)
 	}
-	limits, err := tableMutationLimits(candidate)
+	limits, err := candidate.mutationLimits()
 	if err != nil {
 		return nil, err
 	}
@@ -295,7 +295,7 @@ func (t *tx) stageCreateMaterializedView(
 			return nil, err
 		}
 	}
-	t.tables[name] = state
+	t.tables.set(name, state)
 	t.attachTableToSavepoints(state)
 	ddl.unmarkTableDropped(name)
 	ddl.setTableInfo(name, txShadowTableMeta{originName: ""})
@@ -321,7 +321,7 @@ func (t *tx) stageDropMaterializedView(
 	}
 	tbl, exists := t.effectiveTableLocked(name)
 	if !exists {
-		if _, viewExists := t.views[name]; viewExists {
+		if _, viewExists := t.views.find(name); viewExists {
 			return nil, wrongDropMaterializedViewObjectType(name, drop.Pos, "view")
 		}
 		if drop.IfExists {
@@ -348,11 +348,11 @@ func (t *tx) stageDropMaterializedView(
 	if origName != "" {
 		ddl.tables.getOrAdd(origName).flags |= ddlTableDroppedOrig
 	}
-	if st := t.tables[name]; st != nil {
+	if st := t.tables.get(name); st != nil {
 		if st.snapshot != nil {
 			ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, st.snapshot)
 		}
-		delete(t.tables, name)
+		t.tables.remove(name)
 	}
 	ddl.markTableDropped(name)
 	ddl.opCount++
@@ -372,7 +372,7 @@ func (t *tx) stageRefreshMaterializedView(
 		d.mu.RUnlock()
 		return nil, sqldriver.ErrBadConn
 	}
-	if _, viewExists := t.views[name]; viewExists {
+	if _, viewExists := t.views.find(name); viewExists {
 		d.mu.RUnlock()
 		return nil, wrongRefreshMaterializedViewObjectType(name, refresh.Pos, "view")
 	}
@@ -386,7 +386,7 @@ func (t *tx) stageRefreshMaterializedView(
 		return nil, wrongRefreshMaterializedViewObjectType(name, refresh.Pos, "table")
 	}
 	mvQuery := tbl.meta.MaterializedView.Query
-	mvOutputs := cloneStrings(tbl.meta.MaterializedView.Outputs)
+	mvOutputs := cloneStringSlice(tbl.meta.MaterializedView.Outputs)
 	d.mu.RUnlock()
 
 	var docs []seedDocument
@@ -419,7 +419,7 @@ func (t *tx) stageRefreshMaterializedView(
 	if state.snapshot != nil {
 		ddl.retainedSnapshots = appendUniqueSnapshot(ddl.retainedSnapshots, state.snapshot)
 	}
-	nextTable := cloneShadowTable(state.incarnation)
+	nextTable := state.incarnation.cloneShadow()
 	nextTable.meta.MaterializedView.Populated = !refresh.WithNoData
 	state.incarnation = nextTable
 	state.truncated = true
@@ -472,7 +472,7 @@ func (t *tx) execSequenceDDL(
 		sequence: t.effectiveSequenceExistsLocked,
 		relation: func(name string) string {
 			_, hasTable := t.effectiveTableLocked(name)
-			return relationKind(hasTable, t.views[name] != nil, graphs[name] != nil)
+			return relationKind(hasTable, t.views.get(name) != nil, graphs.get(name) != nil)
 		},
 		table: func(name string) (*tableMeta, bool) {
 			if tbl, ok := t.effectiveTableLocked(name); ok {
@@ -481,7 +481,7 @@ func (t *tx) execSequenceDDL(
 			return nil, false
 		},
 	}
-	names.count = len(d.catalog.Sequences)
+	names.count = d.catalog.Sequences.len()
 	if t.ddl != nil {
 		t.ddl.seqs.each(func(_ []byte, rec *ddlSeqRecord) bool {
 			if rec.shadow != nil {
@@ -555,7 +555,7 @@ func (t *tx) sequenceLocked(name string) *localSequence {
 			}
 		}
 	}
-	meta, live := d.catalog.Sequences[name], d.sequence(name)
+	meta, live := d.catalog.Sequences.get(name), d.sequence(name)
 	if meta == nil || live == nil {
 		return nil
 	}
@@ -578,7 +578,7 @@ func (t *tx) ownedSequencesLocked(table, column string) []string {
 		}
 		return true
 	})
-	for name, meta := range t.conn.db.catalog.Sequences {
+	for name, meta := range t.conn.db.catalog.Sequences.all {
 		rec, ok := ddl.seqs.get(name)
 		if !ok || (rec.shadow == nil && rec.flags&ddlSeqDropped == 0) {
 			add(name, meta.OwnerTable, meta.OwnerColumn)

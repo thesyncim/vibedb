@@ -612,7 +612,7 @@ func TestRuntimeQueryIntoVRS1AndBP128Parity(t *testing.T) {
 
 	// Verify AutoSidecar single non-PK equality COUNT(*) parity and deferral helper.
 	db.connector.db.mu.RLock()
-	tbl := db.connector.db.tables["items"]
+	tbl := db.connector.db.tables.get("items")
 	col := tbl.collection
 	meta := tbl.meta
 	db.connector.db.mu.RUnlock()

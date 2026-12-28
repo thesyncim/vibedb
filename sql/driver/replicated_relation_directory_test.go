@@ -21,9 +21,9 @@ import (
 // the way a schema target derives a global-index relation's limits.
 func testAddedIndexRelation(t *testing.T, name string) replicatedstate.ManifestRelation {
 	t.Helper()
-	normalized, err := durable.NormalizeOptions(durableOptions(&table{meta: &tableMeta{
+	normalized, err := durable.NormalizeOptions((&table{meta: &tableMeta{
 		PrimaryKey: "/key", Materialized: true, SealedRecoveryJournalBytes: ReplicatedUserRecoveryJournalBytes,
-	}}))
+	}}).durableOptions())
 	if err != nil {
 		t.Fatal(err)
 	}

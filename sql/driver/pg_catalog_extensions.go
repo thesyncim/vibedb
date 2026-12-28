@@ -157,7 +157,7 @@ func BuildVirtualPGCatalogWithExtensionsAndGraphs(
 	snap.extensions = ext.PGExtensionRows(extMgr)
 	snap.availableExtensions = ext.PGAvailableExtensionRows(extMgr)
 
-	db, err := populateVirtualCatalogDB(snap, depNames)
+	db, err := snap.populateVirtualCatalogDB(depNames)
 	if err != nil {
 		return nil, nil, err
 	}

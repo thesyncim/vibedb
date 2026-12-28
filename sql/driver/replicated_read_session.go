@@ -111,9 +111,9 @@ func (a *ReplicatedApply) NewAsOfReadSession(
 		}); err != nil {
 			return nil, err
 		}
-		transaction.tables[name] = state
+		transaction.tables.set(name, state)
 	}
-	return finishReplicatedReadSession(a.database, reader, transaction, options, nil), nil
+	return a.database.finishReplicatedReadSession(reader, transaction, options, nil), nil
 }
 
 // newDataReadSessionInto is the constructor used by both the public cold path
@@ -127,12 +127,11 @@ func newReplicatedReadTx(db *database, reader *ReplicatedReadSession, relationCo
 	return &tx{
 		conn: &reader.conn, readOnly: true, isolation: IsolationRepeatableRead,
 		borrowedSnapshots: true, layoutEpoch: epoch, views: epoch.views,
-		tables: make(map[string]*txTable, int(relationCount)),
+		tables: newNameTable[*txTable](int(relationCount)),
 	}
 }
 
-func finishReplicatedReadSession(
-	db *database,
+func (db *database) finishReplicatedReadSession(
 	reader *ReplicatedReadSession,
 	transaction *tx,
 	options query.ExecOptions,
@@ -206,11 +205,11 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 		}
 		state.snapshot, state.readCut, state.readRelation = snapshot, cut, id
 		state.filterSource = query.NewFileFilterSource(state)
-		transaction.tables[name] = state
+		transaction.tables.set(name, state)
 	}
 	// Only the reuse lane supplies a reader, after scrubbing and charging its
 	// bounded result/scalar arrays. Preserve those across the fresh cut bind.
-	return finishReplicatedReadSession(a.database, reader, transaction, options, prepared), nil
+	return a.database.finishReplicatedReadSession(reader, transaction, options, prepared), nil
 }
 
 func (reader *ReplicatedReadSession) Prepare(ctx context.Context, text string) (*Prepared, error) {

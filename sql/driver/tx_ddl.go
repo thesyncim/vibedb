@@ -3,7 +3,6 @@ package driver
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -250,7 +249,7 @@ func newTxDDLState() *txDDLState {
 	return txDDLStatePool.Get().(*txDDLState)
 }
 
-func releaseTxDDLState(ddl *txDDLState) {
+func (ddl *txDDLState) release() {
 	if ddl == nil {
 		return
 	}
@@ -390,7 +389,7 @@ func (t *tx) shadowTableLocked(name string) (*table, bool) {
 		if t.ddl.isTableDropped(name) {
 			return nil, false
 		}
-		if st := t.tables[name]; st != nil && st.incarnation != nil {
+		if st := t.tables.get(name); st != nil && st.incarnation != nil {
 			return st.incarnation, true
 		}
 	}
@@ -398,7 +397,7 @@ func (t *tx) shadowTableLocked(name string) (*table, bool) {
 		return layout.incarnation, true
 	}
 	if t.conn != nil && t.conn.db != nil {
-		tbl, ok := t.conn.db.tables[name]
+		tbl, ok := t.conn.db.tables.find(name)
 		return tbl, ok
 	}
 	return nil, false
@@ -412,7 +411,7 @@ func (t *tx) shadowTableExists(name string) bool {
 		if t.ddl.isTableDropped(name) {
 			return false
 		}
-		if st := t.tables[name]; st != nil && st.incarnation != nil {
+		if st := t.tables.get(name); st != nil && st.incarnation != nil {
 			return true
 		}
 	}
@@ -421,7 +420,7 @@ func (t *tx) shadowTableExists(name string) bool {
 	}
 	if t.conn != nil && t.conn.db != nil {
 		t.conn.db.mu.RLock()
-		_, ok := t.conn.db.tables[name]
+		_, ok := t.conn.db.tables.find(name)
 		t.conn.db.mu.RUnlock()
 		return ok
 	}
@@ -433,9 +432,9 @@ func (t *tx) ensureViewsClonedLocked() {
 	if ddl.viewsCloned {
 		return
 	}
-	t.views = maps.Clone(t.views)
+	t.views = t.views.clone()
 	if t.views == nil {
-		t.views = make(map[string]*viewMeta)
+		t.views = newNameTable[*viewMeta](0)
 	}
 	ddl.viewsCloned = true
 }
@@ -446,7 +445,7 @@ func (t *tx) effectiveTableLocked(name string) (*table, bool) {
 	if t == nil {
 		return nil, false
 	}
-	if st := t.tables[name]; st != nil && st.incarnation != nil {
+	if st := t.tables.get(name); st != nil && st.incarnation != nil {
 		return st.incarnation, true
 	}
 	if t.ddl != nil && t.ddl.isTableDropped(name) {
@@ -459,7 +458,7 @@ func (t *tx) effectiveTableLocked(name string) (*table, bool) {
 		return nil, false
 	}
 	if t.conn != nil && t.conn.db != nil {
-		tbl := t.conn.db.tables[name]
+		tbl := t.conn.db.tables.get(name)
 		return tbl, tbl != nil
 	}
 	return nil, false
@@ -482,7 +481,7 @@ func (t *tx) forEachEffectiveTableLocked(fn func(name string, tbl *table) bool) 
 			if t.ddl != nil && t.ddl.isTableDropped(layout.name) {
 				continue
 			}
-			if st := t.tables[layout.name]; st != nil && st.incarnation != nil {
+			if st := t.tables.get(layout.name); st != nil && st.incarnation != nil {
 				continue
 			}
 			if !fn(layout.name, layout.incarnation) {
@@ -490,14 +489,14 @@ func (t *tx) forEachEffectiveTableLocked(fn func(name string, tbl *table) bool) 
 			}
 		}
 	} else if t.conn != nil && t.conn.db != nil {
-		for name, tbl := range t.conn.db.tables {
+		for name, tbl := range t.conn.db.tables.all {
 			if tbl == nil {
 				continue
 			}
 			if t.ddl != nil && t.ddl.isTableDropped(name) {
 				continue
 			}
-			if st := t.tables[name]; st != nil && st.incarnation != nil {
+			if st := t.tables.get(name); st != nil && st.incarnation != nil {
 				continue
 			}
 			if !fn(name, tbl) {
@@ -505,7 +504,7 @@ func (t *tx) forEachEffectiveTableLocked(fn func(name string, tbl *table) bool) 
 			}
 		}
 	}
-	for name, st := range t.tables {
+	for name, st := range t.tables.all {
 		if st == nil || st.incarnation == nil {
 			continue
 		}
@@ -526,11 +525,11 @@ func (t *tx) effectiveTableCountLocked() int {
 
 // effectiveTablesLocked builds a map of all tables currently visible inside t.
 // Caller must hold t.conn.db.mu.RLock() (or Lock).
-func (t *tx) effectiveTablesLocked() map[string]*table {
+func (t *tx) effectiveTablesLocked() *nameTable[*table] {
 	db := t.conn.db
-	out := make(map[string]*table, len(db.tables)+len(t.tables))
+	out := newNameTable[*table](db.tables.len() + t.tables.len())
 	t.forEachEffectiveTableLocked(func(name string, tbl *table) bool {
-		out[name] = tbl
+		out.set(name, tbl)
 		return true
 	})
 	return out
@@ -547,7 +546,7 @@ func (t *tx) effectiveSequenceExistsLocked(name string) bool {
 			}
 		}
 	}
-	_, ok := t.conn.db.catalog.Sequences[name]
+	_, ok := t.conn.db.catalog.Sequences.find(name)
 	return ok
 }
 
@@ -568,7 +567,7 @@ func (t *tx) recordBaseTableLocked(name string) {
 			return
 		}
 	}
-	if tbl, ok := t.conn.db.tables[name]; ok && tbl != nil {
+	if tbl, ok := t.conn.db.tables.find(name); ok && tbl != nil {
 		rec.base = txDDLBaseTable{
 			existed:     true,
 			incarnation: tbl,
@@ -587,10 +586,10 @@ func (t *tx) recordBaseViewLocked(name string) {
 	}
 	rec.flags |= ddlViewHasBase
 	if t.layoutEpoch != nil {
-		rec.base = t.layoutEpoch.views[name]
+		rec.base = t.layoutEpoch.views.get(name)
 		return
 	}
-	rec.base = t.conn.db.catalog.Views[name]
+	rec.base = t.conn.db.catalog.Views.get(name)
 }
 
 func (t *tx) recordBaseSequenceLocked(name string) {
@@ -600,7 +599,7 @@ func (t *tx) recordBaseSequenceLocked(name string) {
 		return
 	}
 	rec.flags |= ddlSeqHasBase
-	if sm, ok := t.conn.db.catalog.Sequences[name]; ok && sm != nil {
+	if sm, ok := t.conn.db.catalog.Sequences.find(name); ok && sm != nil {
 		rec.base = txDDLBaseSeq{existed: true, version: sm.Version}
 		return
 	}
@@ -614,7 +613,7 @@ func (t *tx) ensureShadowTableMaterializedLocked(ctx context.Context, name strin
 	if t.isDroppedTable(name) {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
-	if state := t.tables[name]; state != nil {
+	if state := t.tables.get(name); state != nil {
 		return state, nil
 	}
 	layout, exists := t.tableLayoutAtBegin(name)
@@ -622,7 +621,7 @@ func (t *tx) ensureShadowTableMaterializedLocked(ctx context.Context, name strin
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, name)
 	}
 	// Verify the live table matches our begin incarnation before snapshotting.
-	live := t.conn.db.tables[name]
+	live := t.conn.db.tables.get(name)
 	if live == nil || live != layout.incarnation {
 		return nil, fmt.Errorf("%w: table %q was modified concurrently", ErrTransactionConflict, name)
 	}
@@ -643,7 +642,7 @@ func (t *tx) ensureShadowTableMaterializedLocked(ctx context.Context, name strin
 		state.conflictRevision = state.conflicts.begin()
 		state.statementRevision = state.conflictRevision
 	}
-	t.tables[name] = state
+	t.tables.set(name, state)
 	t.attachTableToSavepoints(state)
 	return state, nil
 }
@@ -671,7 +670,7 @@ func (t *tx) prepareSavepointsForDDL() error {
 // write set has spilled to disk: the backup is a deep heap copy of every
 // write set and would undo the spill.
 func (t *tx) ddlSavepointBackupAllowed() error {
-	for _, state := range t.tables {
+	for _, state := range t.tables.all {
 		if state != nil && state.writes.spill != nil {
 			return errSpilledWriteSetClone
 		}
@@ -682,15 +681,15 @@ func (t *tx) ddlSavepointBackupAllowed() error {
 func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointDDLBackup {
 	backup := &txSavepointDDLBackup{
 		opCount:        0,
-		views:          snapshotNamedMeta(t.views),
-		propertyGraphs: snapshotNamedMeta(t.propertyGraphs),
-		tables:         make([]txTableDDLSnapshotEntry, 0, len(t.tables)),
+		views:          t.views.snapshot(),
+		propertyGraphs: t.propertyGraphs.snapshot(),
+		tables:         make([]txTableDDLSnapshotEntry, 0, t.tables.len()),
 	}
-	for name, state := range t.tables {
+	for name, state := range t.tables.all {
 		if state == nil {
 			continue
 		}
-		snap := cloneTxTableForDDLSavepoint(state, t.isShadowManagedTable(name))
+		snap := state.cloneForDDLSavepoint(t.isShadowManagedTable(name))
 		if mark := frame.tableMark(name); mark != nil {
 			// Rewind cloned pending/order back to the exact state at frame.
 			snap.writes.truncate(mark.orderLen)
@@ -719,9 +718,9 @@ func (t *tx) capturePreDDLSavepointFromMark(frame *savepointFrame) *txSavepointD
 func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 	ddl := t.ddl
 	backup := &txSavepointDDLBackup{
-		views:          snapshotNamedMeta(t.views),
-		propertyGraphs: snapshotNamedMeta(t.propertyGraphs),
-		tables:         make([]txTableDDLSnapshotEntry, 0, len(t.tables)),
+		views:          t.views.snapshot(),
+		propertyGraphs: t.propertyGraphs.snapshot(),
+		tables:         make([]txTableDDLSnapshotEntry, 0, t.tables.len()),
 	}
 	if ddl != nil {
 		backup.opCount = ddl.opCount
@@ -732,11 +731,11 @@ func (t *tx) captureDDLSavepoint() *txSavepointDDLBackup {
 		backup.viewsCloned = ddl.viewsCloned
 		backup.propertyGraphsCloned = ddl.propertyGraphsCloned
 	}
-	for name, state := range t.tables {
+	for name, state := range t.tables.all {
 		if state == nil {
 			continue
 		}
-		backup.tables = append(backup.tables, txTableDDLSnapshotEntry{name: name, snap: cloneTxTableForDDLSavepoint(state, t.isShadowManagedTable(name))})
+		backup.tables = append(backup.tables, txTableDDLSnapshotEntry{name: name, snap: state.cloneForDDLSavepoint(t.isShadowManagedTable(name))})
 	}
 	return backup
 }
@@ -751,9 +750,9 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	if oldDDL := t.ddl; oldDDL != nil {
 		retained = oldDDL.retainedSnapshots
 		oldDDL.retainedSnapshots = nil
-		releaseTxDDLState(oldDDL)
+		oldDDL.release()
 	}
-	for _, st := range t.tables {
+	for _, st := range t.tables.all {
 		if st != nil && st.snapshot != nil {
 			retained = appendUniqueSnapshot(retained, st.snapshot)
 		}
@@ -772,11 +771,11 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 	t.views = restoreNamedMeta(nil, backup.views, false)
 	t.propertyGraphs = restoreNamedMeta(nil, backup.propertyGraphs, false)
 
-	restoredTables := make(map[string]*txTable, len(backup.tables))
+	restoredTables := newNameTable[*txTable](len(backup.tables))
 	for i := range backup.tables {
 		name := backup.tables[i].name
 		snap := &backup.tables[i].snap
-		inc := cloneShadowTable(snap.incarnation)
+		inc := snap.incarnation.cloneShadow()
 		if snap.origIncarnation != nil {
 			if _, managed := ddl.tableInfo(name); !managed {
 				inc = snap.origIncarnation
@@ -808,7 +807,7 @@ func (t *tx) restoreDDLSavepoint(backup *txSavepointDDLBackup) {
 			truncated:         snap.truncated,
 		}
 		st.overlaySource = query.NewFileOverlaySource(st)
-		restoredTables[name] = st
+		restoredTables.set(name, st)
 	}
 	t.tables = restoredTables
 }
@@ -825,13 +824,13 @@ func cloneBytemapSet(src *bytemap.Set) *bytemap.Set {
 	return dst
 }
 
-func cloneTxTableForDDLSavepoint(state *txTable, managed bool) txTableDDLSnapshot {
+func (state *txTable) cloneForDDLSavepoint(managed bool) txTableDDLSnapshot {
 	var orig *table
 	if !managed {
 		orig = state.incarnation
 	}
 	return txTableDDLSnapshot{
-		incarnation:       cloneShadowTable(state.incarnation),
+		incarnation:       state.incarnation.cloneShadow(),
 		origIncarnation:   orig,
 		snapshot:          state.snapshot,
 		writes:            state.writes.cloneHeap(),
@@ -857,12 +856,12 @@ func cloneTxTableForDDLSavepoint(state *txTable, managed bool) txTableDDLSnapsho
 	}
 }
 
-func cloneShadowTable(src *table) *table {
+func (src *table) cloneShadow() *table {
 	if src == nil {
 		return nil
 	}
 	dst := &table{
-		meta:           cloneTableMeta(src.meta),
+		meta:           src.meta.clone(),
 		schema:         src.schema,
 		primary:        src.primary,
 		primaries:      slices.Clone(src.primaries),
@@ -902,8 +901,8 @@ func (t *tx) shadowTablesInfoLocked() []TableInfo {
 }
 
 func (t *tx) shadowViewsInfoLocked() []ViewInfo {
-	out := make([]ViewInfo, 0, len(t.views))
-	for name, meta := range t.views {
+	out := make([]ViewInfo, 0, t.views.len())
+	for name, meta := range t.views.all {
 		if meta == nil {
 			continue
 		}

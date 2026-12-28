@@ -101,7 +101,7 @@ func TestPGFTSBMWParityAndNoTINRevival(t *testing.T) {
 		t.Fatal("missing pgfts entry")
 	}
 	sess.conn.db.mu.RLock()
-	tbl := sess.conn.db.tables["docs"]
+	tbl := sess.conn.db.tables.get("docs")
 	sess.conn.db.mu.RUnlock()
 	entry.ensureBP128(tbl)
 	entry.mu.Lock()
@@ -267,7 +267,7 @@ func TestPGFTSBMWZeroAllocsWarm(t *testing.T) {
 	}
 	entry := sess.conn.db.pgftsIdx.lookup("docs", "/tsv")
 	sess.conn.db.mu.RLock()
-	tbl := sess.conn.db.tables["docs"]
+	tbl := sess.conn.db.tables.get("docs")
 	sess.conn.db.mu.RUnlock()
 	entry.ensureBP128(tbl)
 	entry.mu.Lock()

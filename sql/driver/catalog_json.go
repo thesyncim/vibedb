@@ -3,7 +3,6 @@ package driver
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 
@@ -304,23 +303,23 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 	catalog := catalogFile(*c)
 	w = w.RawUnchecked(`{"version":`).Int(int64(catalog.Version)).RawUnchecked(`,"tables":`)
 	w = appendCatalogMap(w, catalog.Tables, appendTableMeta)
-	if len(catalog.Views) != 0 {
+	if catalog.Views.len() != 0 {
 		w = w.RawUnchecked(`,"views":`)
 		w = appendCatalogMap(w, catalog.Views, appendViewMeta)
 	}
-	if len(catalog.PropertyGraphs) != 0 {
+	if catalog.PropertyGraphs.len() != 0 {
 		w = w.RawUnchecked(`,"property_graphs":`)
 		w = appendCatalogMap(w, catalog.PropertyGraphs, appendPropertyGraphMeta)
 	}
-	if len(catalog.Sequences) != 0 {
+	if catalog.Sequences.len() != 0 {
 		w = w.RawUnchecked(`,"sequences":`)
 		w = appendCatalogMap(w, catalog.Sequences, appendSequenceMeta)
 	}
-	if len(catalog.Roles) != 0 {
+	if catalog.Roles.len() != 0 {
 		w = w.RawUnchecked(`,"roles":`)
 		w = appendCatalogMap(w, catalog.Roles, appendRoleMeta)
 	}
-	if len(catalog.Grants) != 0 {
+	if catalog.Grants.len() != 0 {
 		w = w.RawUnchecked(`,"grants":`)
 		w = appendCatalogGrants(w, catalog.Grants)
 	}
@@ -357,25 +356,18 @@ func (c *catalogFileVibe) MarshalVibeJSON(w vibejson.TrustedAppender) vibejson.T
 }
 
 func appendCatalogMap[T any](
-	w vibejson.TrustedAppender, values map[string]*T,
+	w vibejson.TrustedAppender, values *nameTable[*T],
 	appendValue func(vibejson.TrustedAppender, *T) vibejson.TrustedAppender,
 ) vibejson.TrustedAppender {
 	w = w.RawByteUnchecked('{')
-	var stackNames [8]string
-	names := stackNames[:0]
-	if len(values) > len(stackNames) {
-		names = make([]string, 0, len(values))
-	}
-	for name := range values {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	var stackNames [linearNameLimit]string
+	names := values.sortedNames(stackNames[:0])
 	for ordinal, name := range names {
 		if ordinal != 0 {
 			w = w.RawByteUnchecked(',')
 		}
 		w = w.String(name).RawByteUnchecked(':')
-		if value := values[name]; value == nil {
+		if value := values.get(name); value == nil {
 			w = w.RawUnchecked("null")
 		} else {
 			w = appendValue(w, value)
@@ -503,12 +495,12 @@ type catalogMapValue interface {
 }
 
 func decodeCatalogMap[T catalogMapValue](
-	c *vibejson.DecodeCursor, dst *map[string]*T, section, entry string, checkCount func(int) error,
+	c *vibejson.DecodeCursor, dst **nameTable[*T], section, entry string, checkCount func(int) error,
 ) error {
 	if err := c.BeginObject(section); err != nil {
 		return fmt.Errorf("vibedb: SQL catalog %ss must be a JSON object", entry)
 	}
-	decoded := make(map[string]*T)
+	decoded := newNameTable[*T](0)
 	for first := true; ; first = false {
 		name, ok, err := c.NextField(first)
 		if err != nil {
@@ -517,7 +509,7 @@ func decodeCatalogMap[T catalogMapValue](
 		if !ok {
 			break
 		}
-		if _, duplicate := decoded[name]; duplicate {
+		if _, duplicate := decoded.find(name); duplicate {
 			return duplicateCatalogMember(section, name)
 		}
 		var meta *T
@@ -534,7 +526,7 @@ func decodeCatalogMap[T catalogMapValue](
 		if err != nil {
 			return err
 		}
-		if err := checkCount(len(decoded) + 1); err != nil {
+		if err := checkCount(decoded.len() + 1); err != nil {
 			return err
 		}
 		null, err := c.Null()
@@ -545,7 +537,7 @@ func decodeCatalogMap[T catalogMapValue](
 			if _, graph := any(meta).(*propertyGraphMeta); graph {
 				return fmt.Errorf("vibedb: SQL catalog %s %q must not be null", entry, name)
 			}
-			decoded[strings.Clone(name)] = nil
+			decoded.set(strings.Clone(name), nil)
 			continue
 		}
 		// Direct calls keep the cursor on the stack throughout the grammar.
@@ -565,7 +557,7 @@ func decodeCatalogMap[T catalogMapValue](
 		if err != nil {
 			return fmt.Errorf("%s %q: %w", entry, name, err)
 		}
-		decoded[strings.Clone(name)] = meta
+		decoded.set(strings.Clone(name), meta)
 	}
 	*dst = decoded
 	return nil

@@ -18,7 +18,7 @@ func BenchmarkSota5ApplyColumnAssignments2(b *testing.B) {
 	var scratch columnUpdateScratch
 	b.ReportAllocs()
 	for b.Loop() {
-		out, err := applyColumnAssignmentsInto(&scratch, doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
+		out, err := scratch.applyAssignments(doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
 		if err != nil || len(out) == 0 {
 			b.Fatal(len(out), err)
 		}
@@ -37,7 +37,7 @@ func BenchmarkSota5ApplyColumnAssignments4(b *testing.B) {
 	var scratch columnUpdateScratch
 	b.ReportAllocs()
 	for b.Loop() {
-		out, err := applyColumnAssignmentsInto(&scratch, doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
+		out, err := scratch.applyAssignments(doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
 		if err != nil || len(out) == 0 {
 			b.Fatal(len(out), err)
 		}

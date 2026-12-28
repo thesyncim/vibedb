@@ -58,7 +58,7 @@ func TestTransactionInsertSelectCancelFlagIsAtomicAndRecovers(t *testing.T) {
 	if _, err := insert.Exec(ctx, nil); !errors.Is(err, query.ErrCanceled) {
 		t.Fatalf("transaction INSERT SELECT cancellation = %T %v, want ErrCanceled", err, err)
 	}
-	state := session.conn.tx.tables["cancel_target"]
+	state := session.conn.tx.tables.get("cancel_target")
 	if state != nil && (state.writes.count() != 0 ||
 		state.stagedBytes != 0) {
 		t.Fatalf(
@@ -355,7 +355,7 @@ func targetPublication(
 ) (materialized bool, generation uint64) {
 	database := session.conn.db
 	database.mu.RLock()
-	table := database.tables[tableName]
+	table := database.tables.get(tableName)
 	if table != nil && table.collection != nil {
 		materialized = true
 		generation = table.collection.Generation()
@@ -402,7 +402,7 @@ func discoverInsertSelectMemoryBoundary(
 				t.Fatalf("exact-bound probe affected %d rows, want 3", result.RowsAffected)
 			}
 			if transaction {
-				state := session.conn.tx.tables[target]
+				state := session.conn.tx.tables.get(target)
 				if state == nil || state.writes.count() != 3 ||
 					state.stagedBytes == 0 {
 					t.Fatalf("successful transaction staging = %+v", state)
@@ -428,7 +428,7 @@ func discoverInsertSelectMemoryBoundary(
 			sawQuery = true
 		}
 		if transaction {
-			state := session.conn.tx.tables[target]
+			state := session.conn.tx.tables.get(target)
 			if state == nil || state.writes.count() != 0 ||
 				state.stagedBytes != 0 {
 				t.Fatalf("rejected transaction changed overlay: %+v", state)
@@ -474,7 +474,7 @@ func assertInsertSelectExactMemoryBoundary(
 				budget, limit+1, limit)
 		}
 		if transaction {
-			state := session.conn.tx.tables[target]
+			state := session.conn.tx.tables.get(target)
 			if state == nil || state.writes.count() != 0 ||
 				state.stagedBytes != 0 {
 				t.Fatalf("below-bound transaction changed overlay: %+v", state)
@@ -490,7 +490,7 @@ func assertInsertSelectExactMemoryBoundary(
 		t.Fatalf("at-bound execution = %+v, %v; want 3 rows", result, err)
 	}
 	if transaction {
-		state := session.conn.tx.tables[target]
+		state := session.conn.tx.tables.get(target)
 		if state == nil || state.writes.count() != 3 ||
 			state.stagedBytes == 0 {
 			t.Fatalf("at-bound transaction staging = %+v", state)
@@ -606,12 +606,12 @@ func TestInsertSelectAdmissionPrecedesScratchGrowthAndPublication(t *testing.T) 
 		t.Fatalf("validation refusal = %+v / %v", budget, err)
 	}
 	if cap(session.conn.insertTape) != 0 || len(session.conn.insertKeyRaw) != 0 ||
-		len(session.conn.insertSeen) != 0 || session.conn.pointDocs.Len() != 0 ||
+		session.conn.insertSeenLen() != 0 || session.conn.pointDocs.Len() != 0 ||
 		len(session.conn.insertSeeds) != 0 {
 		t.Fatalf(
 			"rejected growth tape/key/map/segment/seeds = %d/%d/%d/%d/%d",
 			cap(session.conn.insertTape), len(session.conn.insertKeyRaw),
-			len(session.conn.insertSeen), session.conn.pointDocs.Len(),
+			session.conn.insertSeenLen(), session.conn.pointDocs.Len(),
 			len(session.conn.insertSeeds),
 		)
 	}
@@ -621,12 +621,12 @@ func TestInsertSelectAdmissionPrecedesScratchGrowthAndPublication(t *testing.T) 
 	// the retained map entry, and the stage charge includes the owned document,
 	// validation tape, publication record, and Segment handle.
 	session.conn.db.mu.RLock()
-	target := session.conn.db.tables["memory_admission_target"]
+	target := session.conn.db.tables.get("memory_admission_target")
 	session.conn.db.mu.RUnlock()
 	if target == nil {
 		t.Fatal("missing admission target")
 	}
-	limits, err := tableMutationLimits(target)
+	limits, err := target.mutationLimits()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -797,7 +797,7 @@ func TestInsertSelectLargeConflictDoesNotCopyPayloadAndWarmPathsAllocateZero(t *
 				t.Fatalf("warm no-op retained %d payload bytes", cap(session.conn.pointRaw))
 			}
 			if transaction {
-				state := session.conn.tx.tables["memory_conflict_target"]
+				state := session.conn.tx.tables.get("memory_conflict_target")
 				if state == nil || state.writes.count() != 0 ||
 					state.stagedBytes != 0 {
 					t.Fatalf("no-op changed transaction overlay: %+v", state)
@@ -808,9 +808,9 @@ func TestInsertSelectLargeConflictDoesNotCopyPayloadAndWarmPathsAllocateZero(t *
 			}
 
 			session.conn.db.mu.RLock()
-			target := session.conn.db.tables["memory_conflict_target"]
+			target := session.conn.db.tables.get("memory_conflict_target")
 			session.conn.db.mu.RUnlock()
-			limits, err := tableMutationLimits(target)
+			limits, err := target.mutationLimits()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -940,5 +940,32 @@ func BenchmarkInsertSelectMemoryAbsentBranchWarm(b *testing.B) {
 		if err := cursor.Close(); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func (c *conn) insertSeenLen() int {
+	if c.insertSeen == nil {
+		return 0
+	}
+	return c.insertSeen.Len()
+}
+
+func TestInsertSeenZeroAllocReuseAndRetention(t *testing.T) {
+	var c conn
+	c.resetInsertSeen()
+	if allocs := testing.AllocsPerRun(100, func() {
+		if !c.rememberInsertKey("one") || !c.rememberInsertKey("two") || c.rememberInsertKey("one") {
+			t.Fatal("duplicate key check failed")
+		}
+		c.resetInsertSeen()
+	}); allocs != 0 {
+		t.Fatalf("warm duplicate check allocated %.2f times", allocs)
+	}
+	if !c.rememberInsertKey(strings.Repeat("x", maxRetainedFlatInsertBuf+1)) {
+		t.Fatal("unexpected duplicate after reset")
+	}
+	c.resetInsertSeen()
+	if c.insertSeen != nil {
+		t.Fatal("retained oversized key arena")
 	}
 }

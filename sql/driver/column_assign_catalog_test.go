@@ -18,7 +18,7 @@ func TestSota5ApplyColumnAssignmentsParityAndZeroAllocs(t *testing.T) {
 	}
 	args := []any{int64(222), int64(333)}
 	var scratch columnUpdateScratch
-	got, err := applyColumnAssignmentsInto(&scratch, doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
+	got, err := scratch.applyAssignments(doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,7 +27,7 @@ func TestSota5ApplyColumnAssignmentsParityAndZeroAllocs(t *testing.T) {
 		t.Fatalf("got %s, want %s", got, want)
 	}
 	allocs := testing.AllocsPerRun(100, func() {
-		out, err := applyColumnAssignmentsInto(&scratch, doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
+		out, err := scratch.applyAssignments(doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
 		if err != nil || string(out) != want {
 			t.Fatalf("out=%s err=%v", out, err)
 		}
@@ -45,7 +45,7 @@ func TestSota5ApplyColumnAssignmentsParityAndZeroAllocs(t *testing.T) {
 		{Column: "b", Value: sqlast.Operand{Kind: sqlast.OperandParam, Ordinal: 2}},
 	}
 	dupArgs := []any{int64(111), int64(222), int64(333)}
-	dupGot, err := applyColumnAssignmentsInto(&scratch, doc, nil, dupAssignments, dupArgs, nil, 64<<10, nil, ExprEnv{})
+	dupGot, err := scratch.applyAssignments(doc, nil, dupAssignments, dupArgs, nil, 64<<10, nil, ExprEnv{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestSota5ApplyColumnAssignmentsWideFallback(t *testing.T) {
 		args[i] = int64(100 + i)
 	}
 	var scratch columnUpdateScratch
-	got, err := applyColumnAssignmentsInto(&scratch, doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
+	got, err := scratch.applyAssignments(doc, nil, assignments, args, nil, 64<<10, nil, ExprEnv{})
 	if err != nil {
 		t.Fatal(err)
 	}

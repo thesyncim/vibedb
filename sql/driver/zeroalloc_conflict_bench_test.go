@@ -42,12 +42,12 @@ func TestPendingConflictZeroAlloc(t *testing.T) {
 
 	// Warm up backing buffers so steady-state enqueue + drain does zero allocations.
 	for _, k := range keys {
-		enqueuePendingConflict(d, tbl, k, nil, 0)
+		d.enqueuePendingConflict(tbl, k, nil, 0)
 	}
 	d.drainPendingConflictsLocked()
 
 	single := testing.AllocsPerRun(200, func() {
-		enqueuePendingConflict(d, tbl, keys[0], nil, 0)
+		d.enqueuePendingConflict(tbl, keys[0], nil, 0)
 		d.drainPendingConflictsLocked()
 	})
 	if single != 0 {
@@ -56,7 +56,7 @@ func TestPendingConflictZeroAlloc(t *testing.T) {
 
 	batch := testing.AllocsPerRun(100, func() {
 		for _, k := range keys {
-			enqueuePendingConflict(d, tbl, k, nil, 0)
+			d.enqueuePendingConflict(tbl, k, nil, 0)
 		}
 		d.drainPendingConflictsLocked()
 	})
@@ -76,24 +76,24 @@ func TestPendingConflictArenaCompactionAndMultiDB(t *testing.T) {
 	kB := []byte("beta-key-0002-longer")
 	kC := []byte("gamma-key-0003")
 	kD := []byte("delta-key-0004-extra-bytes")
-	enqueuePendingConflict(d1, t1, kA, nil, 0)
-	enqueuePendingConflict(d2, t2, kB, nil, 0)
-	enqueuePendingConflict(d1, t1, kC, nil, 0)
-	enqueuePendingConflict(d2, t2, kD, nil, 0)
+	d1.enqueuePendingConflict(t1, kA, nil, 0)
+	d2.enqueuePendingConflict(t2, kB, nil, 0)
+	d1.enqueuePendingConflict(t1, kC, nil, 0)
+	d2.enqueuePendingConflict(t2, kD, nil, 0)
 
 	// Mutating caller slice must not affect queued arena bytes.
 	kCopy := append([]byte(nil), kB...)
 	kB[0] = 'X'
-	if !hasPendingConflictKey(d2, t2, string(kCopy)) {
+	if !d2.hasPendingConflictKey(t2, string(kCopy)) {
 		t.Fatal("queued key aliased caller buffer")
 	}
 
 	// Draining d1 must compact d2's keys cleanly in-place.
 	d1.drainPendingConflictsLocked()
-	if hasPendingConflictKey(d1, t1, string(kA)) || hasPendingConflictKey(d1, t1, string(kC)) {
+	if d1.hasPendingConflictKey(t1, string(kA)) || d1.hasPendingConflictKey(t1, string(kC)) {
 		t.Fatal("d1 keys remained after drain")
 	}
-	if !hasPendingConflictKey(d2, t2, string(kCopy)) || !hasPendingConflictKey(d2, t2, string(kD)) {
+	if !d2.hasPendingConflictKey(t2, string(kCopy)) || !d2.hasPendingConflictKey(t2, string(kD)) {
 		t.Fatal("d2 keys corrupted after d1 drain compaction")
 	}
 	pendingConflictsMu.Lock()
@@ -122,7 +122,7 @@ func TestPendingConflictDrainOverflowsLocalChunks(t *testing.T) {
 	const n = 200
 	keys := makeBenchKeys(n)
 	for _, k := range keys {
-		enqueuePendingConflict(d, tbl, k, nil, 0)
+		d.enqueuePendingConflict(tbl, k, nil, 0)
 	}
 	d.drainPendingConflictsLocked()
 
@@ -133,8 +133,8 @@ func TestPendingConflictDrainOverflowsLocalChunks(t *testing.T) {
 	}
 	// Also test single key larger than stack localArena (4096 bytes).
 	big := bytes.Repeat([]byte("z"), 5000)
-	enqueuePendingConflict(d, tbl, big, nil, 0)
-	enqueuePendingConflict(d, tbl, keys[0], nil, 0)
+	d.enqueuePendingConflict(tbl, big, nil, 0)
+	d.enqueuePendingConflict(tbl, keys[0], nil, 0)
 	d.drainPendingConflictsLocked()
 	if _, _, conflict := tbl.conflicts.conflict(rev, []string{string(big)}); !conflict {
 		t.Fatal("missing conflict record for oversized key")
@@ -203,7 +203,7 @@ func BenchmarkPendingConflictEnqueueDrain1(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		enqueuePendingConflict(d, tbl, key, nil, 0)
+		d.enqueuePendingConflict(tbl, key, nil, 0)
 		d.drainPendingConflictsLocked()
 	}
 }
@@ -215,7 +215,7 @@ func BenchmarkPendingConflictEnqueueDrain64(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		for _, k := range keys {
-			enqueuePendingConflict(d, tbl, k, nil, 0)
+			d.enqueuePendingConflict(tbl, k, nil, 0)
 		}
 		d.drainPendingConflictsLocked()
 	}
@@ -225,14 +225,14 @@ func BenchmarkPendingConflictHasKey(b *testing.B) {
 	d, tbl := makeBenchDBAndTable()
 	keys := makeBenchKeys(32)
 	for _, k := range keys {
-		enqueuePendingConflict(d, tbl, k, nil, 0)
+		d.enqueuePendingConflict(tbl, k, nil, 0)
 	}
 	defer d.drainPendingConflictsLocked()
 	target := string(keys[len(keys)-1])
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		if !hasPendingConflictKey(d, tbl, target) {
+		if !d.hasPendingConflictKey(tbl, target) {
 			b.Fatal("expected hit")
 		}
 	}

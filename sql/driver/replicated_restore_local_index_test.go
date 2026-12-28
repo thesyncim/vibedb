@@ -81,7 +81,7 @@ func TestReplicatedRestoreRebuildsLocalExactIndexes(t *testing.T) {
 	}
 	core := target.connector.db
 	core.mu.RLock()
-	collection := core.tables["docs"].collection
+	collection := core.tables.get("docs").collection
 	core.mu.RUnlock()
 	// Row scan: the restored primary image is exactly the source documents.
 	scanned := 0

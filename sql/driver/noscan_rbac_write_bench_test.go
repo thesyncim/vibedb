@@ -11,19 +11,19 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func makeBenchRBACCatalog() (map[string]*roleMeta, map[string]map[string]uint8) {
+func makeBenchRBACCatalog() (*nameTable[*roleMeta], *nameTable[*nameTable[uint8]]) {
 	const (
 		numRoles  = 16
 		numTables = 24
 	)
-	roles := make(map[string]*roleMeta, numRoles)
-	grants := make(map[string]map[string]uint8, numRoles+1)
+	roles := newNameTable[*roleMeta](numRoles)
+	grants := newNameTable[*nameTable[uint8]](numRoles + 1)
 
-	pub := make(map[string]uint8, 4)
+	pub := newNameTable[uint8](4)
 	for t := range 4 {
-		pub[fmt.Sprintf("tbl_%02d", t)] = uint8(sqlast.PrivSelect)
+		pub.set(fmt.Sprintf("tbl_%02d", t), uint8(sqlast.PrivSelect))
 	}
-	grants[sqlast.PublicRole] = pub
+	grants.set(sqlast.PublicRole, pub)
 
 	for r := range numRoles {
 		name := fmt.Sprintf("role_%02d", r)
@@ -36,13 +36,13 @@ func makeBenchRBACCatalog() (map[string]*roleMeta, map[string]map[string]uint8) 
 				meta.InRoles = append(meta.InRoles, fmt.Sprintf("role_%02d", r/4))
 			}
 		}
-		roles[name] = meta
-		tp := make(map[string]uint8, 6)
+		roles.set(name, meta)
+		tp := newNameTable[uint8](6)
 		for k := range 6 {
 			tbl := fmt.Sprintf("tbl_%02d", (r*3+k)%numTables)
-			tp[tbl] = uint8(sqlast.PrivSelect | sqlast.PrivInsert | sqlast.PrivUpdate)
+			tp.set(tbl, uint8(sqlast.PrivSelect|sqlast.PrivInsert|sqlast.PrivUpdate))
 		}
-		grants[name] = tp
+		grants.set(name, tp)
 	}
 	return roles, grants
 }
@@ -225,7 +225,7 @@ func BenchmarkDDLCreateDropTable(b *testing.B) {
 func BenchmarkCatalogDecodeJSON(b *testing.B) {
 	cat := catalogFile{
 		Version: catalogVersion,
-		Tables: map[string]*tableMeta{
+		Tables: testNameTable(map[string]*tableMeta{
 			"users": {
 				PrimaryKey: "/id",
 				Schema: &schemaMeta{
@@ -237,19 +237,19 @@ func BenchmarkCatalogDecodeJSON(b *testing.B) {
 				},
 				Indexes: []indexMeta{{Name: "users_name_idx", Paths: []string{"/name"}}},
 			},
-		},
-		Views: map[string]*viewMeta{
+		}),
+		Views: testNameTable(map[string]*viewMeta{
 			"v_users": {Query: "SELECT id, name FROM users", Outputs: []string{"id", "name"}},
-		},
-		Sequences: map[string]*sequenceMeta{
+		}),
+		Sequences: testNameTable(map[string]*sequenceMeta{
 			"users_id_seq": {DataType: "BIGINT", Increment: 1, MinValue: 1, MaxValue: 1 << 62, Start: 1, Cache: 1},
-		},
-		Roles: map[string]*roleMeta{
+		}),
+		Roles: testNameTable(map[string]*roleMeta{
 			"app": {Login: true, ConnLimit: -1, HasConnLimit: true},
-		},
-		Grants: map[string]map[string]uint8{
+		}),
+		Grants: testGrants(map[string]map[string]uint8{
 			"app": {"users": uint8(sqlast.PrivSelect | sqlast.PrivInsert)},
-		},
+		}),
 	}
 	encoded, err := appendCatalogJSON(nil, cat)
 	if err != nil {
@@ -266,14 +266,14 @@ func BenchmarkCatalogDecodeJSON(b *testing.B) {
 }
 
 func TestRBACRoleHasAncestorOverflow(t *testing.T) {
-	roles := make(map[string]*roleMeta, 14)
+	roles := newNameTable[*roleMeta](14)
 	for i := range 14 {
 		name := fmt.Sprintf("r%02d", i)
 		meta := &roleMeta{}
 		if i > 0 {
 			meta.InRoles = []string{fmt.Sprintf("r%02d", i-1)}
 		}
-		roles[name] = meta
+		roles.set(name, meta)
 	}
 	if !roleHasAncestor(roles, "r13", "r00") {
 		t.Fatal("expected r13 to inherit from r00 across overflow boundary")
@@ -282,7 +282,7 @@ func TestRBACRoleHasAncestorOverflow(t *testing.T) {
 		t.Fatal("unexpected ancestor match")
 	}
 	// Introduce a cycle across the overflow boundary.
-	roles["r00"].InRoles = []string{"r13"}
+	roles.get("r00").InRoles = []string{"r13"}
 	if !roleHasAncestor(roles, "r13", "r13") {
 		t.Fatal("expected cycle detection across overflow boundary")
 	}

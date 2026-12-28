@@ -87,10 +87,10 @@ func (d *database) beginBulkLoadLocked() error {
 	if err := d.settleCatalogLocked(); err != nil {
 		return err
 	}
-	if len(d.catalog.Tables) != 0 {
+	if d.catalog.Tables.len() != 0 {
 		return fmt.Errorf(
 			"%w: bulk load requires a database with no tables (found %d)",
-			ErrBulkLoadState, len(d.catalog.Tables),
+			ErrBulkLoadState, d.catalog.Tables.len(),
 		)
 	}
 	marker := bulkLoadMarkerPath(d.path)
@@ -115,7 +115,7 @@ func (d *database) beginBulkLoadLocked() error {
 	}
 	d.bulkLoad = true
 	d.bulkDeferred = d.bulkDeferred[:0]
-	for _, t := range d.tables {
+	for _, t := range d.tables.all {
 		if t != nil && t.collection != nil {
 			d.deferPublishedSyncsLocked(t.collection)
 		}
@@ -147,15 +147,15 @@ func (d *database) endBulkLoadLocked() error {
 	// since BeginBulkLoad (hidden storage, or a table incarnation that DDL has
 	// since replaced). A table whose Close has completed was discarded or
 	// superseded and is no longer part of the database.
-	names := make([]string, 0, len(d.tables))
-	for name, t := range d.tables {
+	names := make([]string, 0, d.tables.len())
+	for name, t := range d.tables.all {
 		if t != nil && t.collection != nil {
 			names = append(names, name)
 		}
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		if err := d.tables[name].collection.ResumeSyncs(); err != nil {
+		if err := d.tables.get(name).collection.ResumeSyncs(); err != nil {
 			return fmt.Errorf("vibedb: bulk load: make table %q durable: %w", name, err)
 		}
 	}

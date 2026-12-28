@@ -237,7 +237,7 @@ func TestConcurrentGroupCommitMixedAndDupPK(t *testing.T) {
 			// Confirm unindexed inserts actually stayed alive and durable.
 			if !indexed {
 				connector.db.mu.RLock()
-				stats := connector.db.tables["items"].collection.Stats()
+				stats := connector.db.tables.get("items").collection.Stats()
 				connector.db.mu.RUnlock()
 				if journalSyncs(stats) == 0 {
 					t.Errorf("expected journal strict syncs > 0, got 0")
@@ -405,7 +405,7 @@ func BenchmarkConcurrentSQLGroupCommit(b *testing.B) {
 				}
 				var idSeq atomic.Int64
 				connector.db.mu.RLock()
-				before := connector.db.tables["items"].collection.Stats()
+				before := connector.db.tables.get("items").collection.Stats()
 				connector.db.mu.RUnlock()
 
 				totalOps := max(b.N, c*8)
@@ -436,7 +436,7 @@ func BenchmarkConcurrentSQLGroupCommit(b *testing.B) {
 				b.StopTimer()
 
 				connector.db.mu.RLock()
-				after := connector.db.tables["items"].collection.Stats()
+				after := connector.db.tables.get("items").collection.Stats()
 				connector.db.mu.RUnlock()
 				syncs := journalSyncs(after) - journalSyncs(before)
 				opsPerSync := float64(totalOps)
@@ -480,7 +480,7 @@ func BenchmarkConcurrentSQLGroupCommit(b *testing.B) {
 				}
 
 				connector.db.mu.RLock()
-				before := connector.db.tables["items"].collection.Stats()
+				before := connector.db.tables.get("items").collection.Stats()
 				connector.db.mu.RUnlock()
 
 				totalOps := max(b.N, c*8)
@@ -521,7 +521,7 @@ func BenchmarkConcurrentSQLGroupCommit(b *testing.B) {
 				b.StopTimer()
 
 				connector.db.mu.RLock()
-				after := connector.db.tables["items"].collection.Stats()
+				after := connector.db.tables.get("items").collection.Stats()
 				connector.db.mu.RUnlock()
 				syncs := journalSyncs(after) - journalSyncs(before)
 				opsPerSync := float64(totalOps)
@@ -597,7 +597,7 @@ func TestConcurrentFastInsertAndDirectUpdateGroupCommit(t *testing.T) {
 
 			var before uint64
 			sess[0].conn.db.mu.RLock()
-			before = journalSyncs(sess[0].conn.db.tables["items"].collection.Stats())
+			before = journalSyncs(sess[0].conn.db.tables.get("items").collection.Stats())
 			sess[0].conn.db.mu.RUnlock()
 
 			var wg sync.WaitGroup
@@ -652,7 +652,7 @@ func TestConcurrentFastInsertAndDirectUpdateGroupCommit(t *testing.T) {
 
 			var after uint64
 			sess[0].conn.db.mu.RLock()
-			after = journalSyncs(sess[0].conn.db.tables["items"].collection.Stats())
+			after = journalSyncs(sess[0].conn.db.tables.get("items").collection.Stats())
 			sess[0].conn.db.mu.RUnlock()
 			totalUpdates := uint64(sessions * (disjointIters + hotIters))
 			syncs := after - before

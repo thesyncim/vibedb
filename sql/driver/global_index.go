@@ -79,7 +79,7 @@ func (s *Session) ApplyGlobalIndexMutation(
 		return false, s.fail(ErrGlobalIndexRelation)
 	}
 	tx := s.conn.tx
-	state := tx.tables[relation]
+	state := tx.tables.get(relation)
 	if state == nil {
 		return false, s.fail(fmt.Errorf("%w: %q", ErrTableNotFound, relation))
 	}
@@ -171,7 +171,7 @@ func (s *Session) ApplyGlobalIndexMutation(
 	if len(staged) == 0 {
 		return false, nil
 	}
-	if err := admitGlobalIndexStaged(state, relation, staged); err != nil {
+	if err := state.admitGlobalIndexStaged(relation, staged); err != nil {
 		return false, s.fail(err)
 	}
 	if err := contextCheckpoint(ctx); err != nil {
@@ -250,7 +250,7 @@ func (s *Session) LookupGlobalIndexKeys(
 	if err := rlockContext(ctx, &core.mu); err != nil {
 		return err
 	}
-	table := core.tables[relation]
+	table := core.tables.get(relation)
 	if core.closed {
 		core.mu.RUnlock()
 		return sqldriver.ErrBadConn
@@ -266,9 +266,7 @@ func (s *Session) LookupGlobalIndexKeys(
 			ErrGlobalIndexRelation, relation,
 		)
 	}
-	replicatedRelation, replicated := replicatedGlobalIndexRelation(
-		core.catalog.ReplicatedShardStore, relation,
-	)
+	replicatedRelation, replicated := core.catalog.ReplicatedShardStore.globalIndexRelation(relation)
 	if replicated && replicatedRelation.Kind != ReplicatedShardRelationGlobalIndex {
 		core.mu.RUnlock()
 		return fmt.Errorf("%w: relation %q", ErrGlobalIndexRelation, relation)
@@ -289,7 +287,7 @@ func (s *Session) LookupGlobalIndexKeys(
 		core.mu.RUnlock()
 		return nil
 	}
-	limits, limitsErr := tableMutationLimits(table)
+	limits, limitsErr := table.mutationLimits()
 	if limitsErr != nil {
 		core.mu.RUnlock()
 		return limitsErr
@@ -374,7 +372,7 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 		core.mu.RUnlock()
 		return sqldriver.ErrBadConn
 	}
-	table := core.tables[relation]
+	table := core.tables.get(relation)
 	if table == nil {
 		core.mu.RUnlock()
 		return fmt.Errorf("%w: %q", ErrTableNotFound, relation)
@@ -386,9 +384,7 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 			ErrGlobalIndexRelation, relation,
 		)
 	}
-	replicatedRelation, replicated := replicatedGlobalIndexRelation(
-		core.catalog.ReplicatedShardStore, relation,
-	)
+	replicatedRelation, replicated := core.catalog.ReplicatedShardStore.globalIndexRelation(relation)
 	if !replicated || replicatedRelation.Kind != ReplicatedShardRelationGlobalIndex {
 		core.mu.RUnlock()
 		return fmt.Errorf("%w: relation %q", ErrGlobalIndexRelation, relation)
@@ -400,7 +396,7 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 		core.mu.RUnlock()
 		return fmt.Errorf("%w: relation %q", ErrGlobalIndexFence, relation)
 	}
-	limits, limitsErr := tableMutationLimits(table)
+	limits, limitsErr := table.mutationLimits()
 	core.mu.RUnlock()
 	if limitsErr != nil {
 		return limitsErr
@@ -410,7 +406,7 @@ func (reader *ReplicatedReadSession) LookupGlobalIndexKeys(
 			return durable.ErrKeyTooLarge
 		}
 	}
-	state := reader.conn.tx.tables[relation]
+	state := reader.conn.tx.tables.get(relation)
 	if state == nil || state.snapshot == nil {
 		return nil
 	}
@@ -483,15 +479,12 @@ func lookupGlobalIndexSnapshotKeys(
 	return nil
 }
 
-// replicatedGlobalIndexRelation resolves only cold, authenticated catalog
+// globalIndexRelation resolves only cold, authenticated catalog
 // identity. Replicated command/apply paths never call this helper: they resolve
 // dense relation IDs directly to pre-opened handles. A catalog-bound global
 // relation carries its incarnation fence once in the manifest, so reads avoid
 // the standalone marker point probe and its per-relation storage tax.
-func replicatedGlobalIndexRelation(
-	identity *ReplicatedShardStoreIdentity,
-	table string,
-) (ReplicatedShardRelationIdentity, bool) {
+func (identity *ReplicatedShardStoreIdentity) globalIndexRelation(table string) (ReplicatedShardRelationIdentity, bool) {
 	if identity == nil || identity.RelationCount < 2 || table == "" {
 		return ReplicatedShardRelationIdentity{}, false
 	}
@@ -504,8 +497,7 @@ func replicatedGlobalIndexRelation(
 	return ReplicatedShardRelationIdentity{}, false
 }
 
-func admitGlobalIndexStaged(
-	state *txTable,
+func (state *txTable) admitGlobalIndexStaged(
 	relation string,
 	staged []stagedTxMutation,
 ) error {

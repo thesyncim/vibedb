@@ -31,8 +31,8 @@ type ImageTable struct {
 // Matches rejects any change in the physical interpretation of existing pages.
 func (t ImageTable) Matches(id ReplicatedShardStoreIdentity) bool {
 	m := t.meta
-	return m != nil && len(id.Relations) == 1 && slices.Equal(tableMetaPrimaryKeys(m), id.UserPrimaryKeys) &&
-		replicatedTableDigest(m) == id.Relations[0].SchemaDigest &&
+	return m != nil && len(id.Relations) == 1 && slices.Equal(m.primaryKeyPaths(), id.UserPrimaryKeys) &&
+		m.replicatedDigest() == id.Relations[0].SchemaDigest &&
 		replicatedLocalIndexDigest(m.Indexes) == id.Relations[0].LocalIndexDigest &&
 		m.Columnar == id.Relations[0].Columnar
 }
@@ -95,16 +95,16 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 	// individual declarations and routines, which would silently omit the
 	// graph definitions. Reject both offline and private online seeds
 	// before staging can publish readiness or retire the source.
-	if job != "" && len(d.catalog.PropertyGraphs) != 0 {
+	if job != "" && d.catalog.PropertyGraphs.len() != 0 {
 		return errors.Join(errors.New("promotion cannot migrate persistent property graphs: save the CREATE PROPERTY GRAPH statements and remove the bindings before promotion"), d.closeTerminal())
 	}
 	tables, err := d.imageTables(op)
 	var triggers map[string]string
 	if err == nil {
-		var functions *map[string]string
+		var functions *nameTable[string]
 		functions, _, err = (&conn{db: d}).triggerFunctionCatalog()
-		if err == nil && functions != nil {
-			triggers = *functions
+		if err == nil {
+			triggers = newTriggerFunctionFile(functions).Functions
 			for _, t := range tables {
 				for _, tr := range t.meta.Triggers {
 					if triggers[tr.Function] == "" {
@@ -172,7 +172,7 @@ func WithLocalImage(path, job string, stage func(map[string]ImageTable, ImagePro
 // operation (promotion or snapshot) in refusals.
 func (d *database) imageTables(op string) (map[string]ImageTable, error) {
 	c := &d.catalog
-	if len(c.Tables) == 0 || len(c.Views)+len(c.Sequences)+len(c.Roles)+len(c.Grants) != 0 || c.ShardStore != nil || c.ShardStoreFence != nil || c.ReplicatedShardStore != nil {
+	if c.Tables.len() == 0 || c.Views.len()+c.Sequences.len()+c.Roles.len()+c.Grants.len() != 0 || c.ShardStore != nil || c.ShardStoreFence != nil || c.ReplicatedShardStore != nil {
 		return nil, fmt.Errorf("%s requires a standalone tables-only catalog", op)
 	}
 	jobs, ok := d.jobs.Store.(*dbjob.FileStore)
@@ -182,8 +182,8 @@ func (d *database) imageTables(op string) (map[string]ImageTable, error) {
 	if err := jobs.CheckImageIdle(context.Background()); err != nil {
 		return nil, err
 	}
-	out := make(map[string]ImageTable, len(c.Tables))
-	for name, t := range d.tables {
+	out := make(map[string]ImageTable, c.Tables.len())
+	for name, t := range d.tables.all {
 		if t == nil || t.meta == nil {
 			return nil, fmt.Errorf("missing %s metadata for %q", op, name)
 		}

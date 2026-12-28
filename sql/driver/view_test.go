@@ -175,7 +175,7 @@ func TestPreparedViewDependencyRetainsImmutableGeneration(t *testing.T) {
 	}
 
 	connection.db.mu.Lock()
-	delete(connection.db.catalog.Views, "selected")
+	connection.db.catalog.Views.remove("selected")
 	connection.db.mu.Unlock()
 	if generation.Query != `SELECT id, n FROM docs` {
 		statement.Close()
@@ -484,7 +484,7 @@ func TestPreparedViewAndTransactionReleaseCatalogGenerations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if transaction.views["stable"] == nil {
+	if transaction.views.get("stable") == nil {
 		t.Fatal("transaction did not snapshot the view generation")
 	}
 	if err := transaction.Rollback(); err != nil {
@@ -574,7 +574,7 @@ func TestCatalogViewMetadataStrictDecodeAndSemanticReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	database.catalog.Views["stable"] = meta
+	database.catalog.Views.set("stable", meta)
 	if _, err := database.persistCatalogLocked(); err != nil {
 		t.Fatal(err)
 	}
@@ -586,7 +586,7 @@ func TestCatalogViewMetadataStrictDecodeAndSemanticReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reopened.catalog.Views["stable"] == nil {
+	if reopened.catalog.Views.get("stable") == nil {
 		reopened.closeTerminal()
 		t.Fatal("reopen lost durable view")
 	}
@@ -602,7 +602,7 @@ func TestCatalogViewMetadataStrictDecodeAndSemanticReopen(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	decoded.Views["stable"].Outputs[0] = "wrong"
+	decoded.Views.get("stable").Outputs[0] = "wrong"
 	semanticCorruption, err := json.MarshalIndent(decoded, "", "  ")
 	if err != nil {
 		t.Fatal(err)
@@ -653,7 +653,7 @@ func TestCatalogEscapeHeavyMaximumQueryPersistsAndReopens(t *testing.T) {
 	}
 	meta.Query = base + "/*" +
 		strings.Repeat("<", maxCatalogViewQueryBytes-len(base)-4) + "*/"
-	database.catalog.Views["escaped"] = meta
+	database.catalog.Views.set("escaped", meta)
 	if _, err := database.persistCatalogLocked(); err != nil {
 		t.Fatal(err)
 	}
@@ -664,7 +664,7 @@ func TestCatalogEscapeHeavyMaximumQueryPersistsAndReopens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(reopened.catalog.Views["escaped"].Query); got != maxCatalogViewQueryBytes {
+	if got := len(reopened.catalog.Views.get("escaped").Query); got != maxCatalogViewQueryBytes {
 		_ = reopened.closeTerminal()
 		t.Fatalf("query bytes = %d", got)
 	}

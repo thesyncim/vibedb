@@ -151,7 +151,7 @@ func (s *Session) ResolveColumnType(table string, segments []sqlast.Segment) sql
 // HasAnyTempTables reports whether this session currently holds at least one
 // live temporary table.
 func (s *Session) HasAnyTempTables() bool {
-	return s != nil && s.conn != nil && s.conn.temps != nil && len(s.conn.temps.tables) > 0
+	return s != nil && s.conn != nil && s.conn.temps != nil && s.conn.temps.tables.len() > 0
 }
 
 // TempEpoch returns the session's monotonic temporary-table catalog epoch.

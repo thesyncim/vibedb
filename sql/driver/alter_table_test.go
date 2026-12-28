@@ -135,7 +135,7 @@ func TestAlterTableAddColumnDuplicateAndIfNotExists(t *testing.T) {
 
 	core := database.connector.db
 	core.mu.RLock()
-	before := core.tables["docs"]
+	before := core.tables.get("docs")
 	storage := before.meta.Storage
 	core.mu.RUnlock()
 	if err := testRuntimeExec(
@@ -149,7 +149,7 @@ func TestAlterTableAddColumnDuplicateAndIfNotExists(t *testing.T) {
 		t.Fatalf("ALTER IF NOT EXISTS = %v", err)
 	}
 	core.mu.RLock()
-	after := core.tables["docs"]
+	after := core.tables.get("docs")
 	core.mu.RUnlock()
 	if after != before || after.meta.Storage != storage {
 		t.Fatal("duplicate/no-op ALTER replaced the table storage incarnation")
@@ -232,7 +232,7 @@ func TestAlterTableAddColumnRejectsInvalidExistingRowsAtomically(t *testing.T) {
 
 			core := database.connector.db
 			core.mu.RLock()
-			before := core.tables["docs"]
+			before := core.tables.get("docs")
 			storage := before.meta.Storage
 			collection := before.collection
 			core.mu.RUnlock()
@@ -240,7 +240,7 @@ func TestAlterTableAddColumnRejectsInvalidExistingRowsAtomically(t *testing.T) {
 				t.Fatalf("%s succeeded with incompatible existing rows", test.alter)
 			}
 			core.mu.RLock()
-			after := core.tables["docs"]
+			after := core.tables.get("docs")
 			core.mu.RUnlock()
 			if after != before || after.collection != collection ||
 				after.meta.Storage != storage || after.meta.Schema != nil {
@@ -337,7 +337,7 @@ func TestAlterTableAddColumnOnUnmaterializedTable(t *testing.T) {
 	}
 	core := database.connector.db
 	core.mu.RLock()
-	before := core.tables["docs"]
+	before := core.tables.get("docs")
 	core.mu.RUnlock()
 	if before.collection != nil || before.meta.Materialized {
 		t.Fatal("empty CREATE TABLE unexpectedly materialized storage")
@@ -348,7 +348,7 @@ func TestAlterTableAddColumnOnUnmaterializedTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	core.mu.RLock()
-	after := core.tables["docs"]
+	after := core.tables.get("docs")
 	core.mu.RUnlock()
 	if after.collection != nil || after.meta.Materialized || after.meta.Schema == nil {
 		t.Fatal("ALTER on empty table did not remain an unmaterialized schema change")
@@ -458,7 +458,7 @@ func TestAlterTableAddColumnPreservesOldSnapshotAndConflictsWriter(t *testing.T)
 
 	core := database.connector.db
 	core.mu.RLock()
-	oldTable := core.tables["docs"]
+	oldTable := core.tables.get("docs")
 	oldSnapshot, err := oldTable.collection.Snapshot()
 	core.mu.RUnlock()
 	if err != nil {
@@ -471,7 +471,7 @@ func TestAlterTableAddColumnPreservesOldSnapshotAndConflictsWriter(t *testing.T)
 		t.Fatal(err)
 	}
 	core.mu.RLock()
-	current := core.tables["docs"]
+	current := core.tables.get("docs")
 	core.mu.RUnlock()
 	if current == oldTable || current.meta.Storage == oldTable.meta.Storage {
 		t.Fatal("ALTER did not publish a new storage incarnation")

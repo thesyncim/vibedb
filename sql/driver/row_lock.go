@@ -377,7 +377,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 			var snapRev uint64
 			if s.conn.tx.isolation == IsolationReadCommitted {
 				s.conn.db.mu.RLock()
-				if t := s.conn.db.tables[tableName]; t != nil {
+				if t := s.conn.db.tables.get(tableName); t != nil {
 					snapRev = t.conflicts.observe()
 				}
 				s.conn.db.mu.RUnlock()
@@ -390,7 +390,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				s.conn.db.rowLocks.releaseFrom(owner, lockMark)
 				return nil, err
 			}
-			state, ok := s.conn.tx.tables[tableName]
+			state, ok := s.conn.tx.tables.find(tableName)
 			if !ok {
 				s.conn.db.rowLocks.releaseFrom(owner, lockMark)
 				return nil, s.missingDependency(tableName, true)
@@ -403,7 +403,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				)
 			}
 
-			pkPaths := tablePrimaryKeyPointers(state.incarnation.meta)
+			pkPaths := state.incarnation.meta.primaryKeyPointers()
 			var (
 				scanSource    query.Source
 				keyScanSource query.Source
@@ -485,7 +485,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 							s.conn.db.rowLocks.releaseFrom(owner, lockMark)
 							return nil, err
 						}
-						state = s.conn.tx.tables[tableName]
+						state = s.conn.tx.tables.get(tableName)
 						refreshed = true
 					}
 				} else if state.conflicts != nil && len(lockedPKs) > 0 {
@@ -660,7 +660,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 			s.conn.db.mu.RUnlock()
 			return nil, err
 		}
-		t, ok := s.conn.db.tables[tableName]
+		t, ok := s.conn.db.tables.find(tableName)
 		if !ok {
 			s.conn.db.mu.RUnlock()
 			return nil, s.missingDependency(tableName, false)
@@ -672,7 +672,7 @@ func (s *stmt) queryLockedRows(ctx context.Context, args []any) (*rows, error) {
 				ErrMaterializedViewNotPopulated, tableName,
 			)
 		}
-		pkPaths := tablePrimaryKeyPointers(t.meta)
+		pkPaths := t.meta.primaryKeyPointers()
 		maxKeyBytes := t.collection.MaxKeyBytes()
 		snap, snapErr := t.collection.Snapshot()
 		s.conn.db.mu.RUnlock()
@@ -839,13 +839,13 @@ func (c *conn) materializeTransactionLockedJoinSource(
 			return fmt.Errorf("vibedb: transaction is finished")
 		}
 		for _, dependency := range dependencies {
-			state, ok := transaction.tables[dependency.name]
+			state, ok := transaction.tables.find(dependency.name)
 			if !ok {
 				return missingTableDependency(dependency.name, dependency.pos, true)
 			}
 			restrict := dependency.name == lockTable
 			if state.snapshot != nil {
-				if err := rangeTableSnapshotRaw(state.incarnation, state.snapshot, state.limits.MaxKeyBytes, func(key, document []byte) error {
+				if err := state.incarnation.rangeSnapshotRaw(state.snapshot, state.limits.MaxKeyBytes, func(key, document []byte) error {
 					if err := ctx.Err(); err != nil {
 						return err
 					}
@@ -907,7 +907,7 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 		maxKeys := make([]int, 0, len(dependencies))
 		names := make([]string, 0, len(dependencies))
 		for _, dep := range dependencies {
-			t, ok := c.db.tables[dep.name]
+			t, ok := c.db.tables.find(dep.name)
 			if !ok {
 				for _, s := range snaps {
 					_ = s.Close()
@@ -939,7 +939,7 @@ func (c *conn) materializeAutocommitLockedJoinSource(
 		for i, snap := range snaps {
 			name := names[i]
 			restrict := allowed != nil && name == lockTable
-			if err := rangeTableSnapshotRaw(tables[i], snap, maxKeys[i], func(key, document []byte) error {
+			if err := tables[i].rangeSnapshotRaw(snap, maxKeys[i], func(key, document []byte) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -985,7 +985,7 @@ func (c *conn) pointSnapshotSource(
 		}
 		var found bool
 		var err error
-		document, found, err = snapshotAppendRawForTable(t, snap, document[:0], []byte(key))
+		document, found, err = t.snapshotAppendRaw(snap, document[:0], []byte(key))
 		if err != nil {
 			c.pointRaw = document
 			c.pointDocs.Reset()

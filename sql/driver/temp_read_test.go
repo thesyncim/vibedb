@@ -56,7 +56,7 @@ func tempReadRows(t testing.TB, s *Session, sql string) string {
 // checkHeapCopies fails when a table's kept copy differs from its rows.
 func checkHeapCopies(t *testing.T, s *Session, after string) (kept int) {
 	t.Helper()
-	for name, table := range s.conn.temps.tables {
+	for name, table := range s.conn.temps.tables.all {
 		if table.rows.heap == nil {
 			continue
 		}
@@ -244,7 +244,7 @@ func TestTempReadKeepsUnchangedTables(t *testing.T) {
 				}
 			}
 			tempReadRows(t, s, "SELECT * FROM big")
-			first := s.conn.temps.tables["big"].rows.heap
+			first := s.conn.temps.tables.get("big").rows.heap
 			if first == nil {
 				t.Fatal("the read left no copy")
 			}
@@ -255,7 +255,7 @@ func TestTempReadKeepsUnchangedTables(t *testing.T) {
 				tempReadRows(t, s, "SELECT * FROM log")
 				tempReadRows(t, s, "SELECT * FROM big")
 			}
-			if s.conn.temps.tables["big"].rows.heap != first {
+			if s.conn.temps.tables.get("big").rows.heap != first {
 				t.Fatal("an unchanged table was copied again")
 			}
 		})
@@ -284,7 +284,7 @@ func TestTempReadCopyFollowsColumnWrites(t *testing.T) {
 		"INSERT INTO c (id, n, note) VALUES (1, 1, 'z')",
 	} {
 		tempReadRows(t, s, "SELECT * FROM c")
-		if s.conn.temps.tables["c"].rows.columns != nil {
+		if s.conn.temps.tables.get("c").rows.columns != nil {
 			columnar++
 		}
 		_ = tempReadExec(s, sql)

@@ -219,7 +219,7 @@ func newRangeIndexEntry(dataDir string, meta rangeIndexMeta, table *tableMeta) (
 	var wherePool *compiledStmtPool
 	if strings.TrimSpace(meta.WhereSQL) != "" {
 		wherePool = &compiledStmtPool{}
-		initCompiledStmtPool(wherePool, "SELECT ("+meta.WhereSQL+") FROM _exclude_where", table)
+		wherePool.init("SELECT ("+meta.WhereSQL+") FROM _exclude_where", table)
 	}
 	e := &rangeIndexEntry{
 		meta:        meta,
@@ -284,7 +284,7 @@ func (d *database) rangeRegistryLocked() (*rangeRegistry, error) {
 	}
 	pruned := false
 	for _, meta := range cat.Indexes {
-		t, exists := d.tables[meta.Table]
+		t, exists := d.tables.find(meta.Table)
 		if !exists {
 			pruned = true
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vrng"))
@@ -347,7 +347,7 @@ func (d *database) rangeRegistryLocked() (*rangeRegistry, error) {
 	return reg, nil
 }
 
-func evalRangeWhere(pool *compiledStmtPool, doc []byte) (bool, error) {
+func (pool *compiledStmtPool) evalRangeWhere(doc []byte) (bool, error) {
 	if pool == nil {
 		return true, nil
 	}
@@ -368,11 +368,11 @@ func evalRangeWhere(pool *compiledStmtPool, doc []byte) (bool, error) {
 	return ok && b, nil
 }
 
-// extractRangeTuple extracts (partKey, dateRange, include) for an exclude or
+// extractTuple extracts (partKey, dateRange, include) for an exclude or
 // gist range entry. include==false means the row is NULL/empty/filtered-out.
-func extractRangeTuple(e *rangeIndexEntry, doc []byte) (partKey []byte, dr rangeidx.DateRange, include bool, err error) {
+func (e *rangeIndexEntry) extractTuple(doc []byte) (partKey []byte, dr rangeidx.DateRange, include bool, err error) {
 	if e.wherePool != nil {
-		ok, wErr := evalRangeWhere(e.wherePool, doc)
+		ok, wErr := e.wherePool.evalRangeWhere(doc)
 		if wErr != nil || !ok {
 			return nil, rangeidx.EmptyRange, false, wErr
 		}
@@ -419,7 +419,7 @@ func (d *database) rebuildRangeEntryLocked(e *rangeIndexEntry, t *table) error {
 	if t == nil || t.collection == nil {
 		return nil
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return err
 	}
@@ -428,8 +428,8 @@ func (d *database) rebuildRangeEntryLocked(e *rangeIndexEntry, t *table) error {
 		return err
 	}
 	defer snap.Close()
-	return rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
-		partKey, dr, include, err := extractRangeTuple(e, doc)
+	return t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+		partKey, dr, include, err := e.extractTuple(doc)
 		if err != nil {
 			if e.meta.Kind == "gist" {
 				return nil // ignore malformed rows in non-constraint GiST index
@@ -463,7 +463,7 @@ func (c *conn) execRangeGiSTIndexDDL(ctx context.Context, ddl *preparedSidecarIn
 	}
 	defer c.db.mu.Unlock()
 
-	t, ok := c.db.tables[ddl.tableName]
+	t, ok := c.db.tables.find(ddl.tableName)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
 	}
@@ -478,7 +478,7 @@ func (c *conn) execRangeGiSTIndexDDL(ctx context.Context, ddl *preparedSidecarIn
 		}
 		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
 	}
-	if tableMetaHasIndexName(t.meta, ddl.indexName) {
+	if t.meta.hasIndexName(ddl.indexName) {
 		if ddl.ifNotExists {
 			return result{}, nil
 		}
@@ -537,7 +537,7 @@ func (d *database) tryDropRangeIndexLocked(drop *sqlast.DropIndexStmt) (bool, er
 // --- Live Mutation Maintenance -----------------------------------------------
 
 func (e *rangeIndexEntry) upsertDocLocked(key string, doc []byte) {
-	partKey, dr, include, err := extractRangeTuple(e, doc)
+	partKey, dr, include, err := e.extractTuple(doc)
 	if err != nil || !include {
 		e.deleteKeyLocked(key)
 		return
@@ -751,7 +751,7 @@ func (d *database) flushRangeIndexesLocked() error {
 	entries := d.rangeIdx.snapshotEntries()
 	var firstErr error
 	for _, e := range entries {
-		t := d.tables[e.meta.Table]
+		t := d.tables.get(e.meta.Table)
 		var tableGen uint64
 		if t != nil && t.collection != nil {
 			tableGen = t.collection.Generation()

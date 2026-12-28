@@ -183,7 +183,7 @@ func (c *conn) materializeDocIDsToSegment(
 		}
 		var found bool
 		var err error
-		document, found, err = snapshotAppendRawForTable(t, snap, document[:0], byteview.Bytes(key))
+		document, found, err = t.snapshotAppendRaw(snap, document[:0], byteview.Bytes(key))
 		if err != nil {
 			c.pointRaw = document
 			c.pointDocs.Reset()
@@ -229,7 +229,7 @@ func (c *conn) materializeDocIDSlabToSegment(
 		}
 		var found bool
 		var err error
-		document, found, err = snapshotAppendRawForTable(t, snap, document[:0], key)
+		document, found, err = t.snapshotAppendRaw(snap, document[:0], key)
 		if err != nil {
 			c.pointRaw = document
 			c.pointDocs.Reset()
@@ -299,7 +299,7 @@ func (d *database) sidecarIndexNameExistsLocked(name string) bool {
 	return false
 }
 
-func tableMetaHasIndexName(meta *tableMeta, name string) bool {
+func (meta *tableMeta) hasIndexName(name string) bool {
 	if meta == nil {
 		return false
 	}
@@ -658,8 +658,8 @@ func (c *conn) classifySidecarCreateIndex(ctx context.Context, ci *sqlast.Create
 	if method == "gin" && opClass == "" && c.db != nil {
 		colPath := string(ci.Paths[0].AppendPointer(nil))
 		if err := rlockContext(ctx, &c.db.mu); err == nil {
-			t := c.db.tables[ci.Table]
-			isTSV := t != nil && isTableColumnTSVector(t.meta, colPath)
+			t := c.db.tables.get(ci.Table)
+			isTSV := t != nil && t.meta.isColumnTSVector(colPath)
 			c.db.mu.RUnlock()
 			if isTSV {
 				return sidecarKindPGFTSGIN, true
@@ -669,7 +669,7 @@ func (c *conn) classifySidecarCreateIndex(ctx context.Context, ci *sqlast.Create
 	return sidecarKindNone, false
 }
 
-func isTableColumnTSVector(meta *tableMeta, colPath string) bool {
+func (meta *tableMeta) isColumnTSVector(colPath string) bool {
 	if meta == nil || meta.Schema == nil {
 		return false
 	}

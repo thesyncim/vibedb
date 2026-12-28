@@ -623,7 +623,7 @@ func TestTxDDLStageCreateMaterializedViewSpillNoDeadlock(t *testing.T) {
 	}
 	// Mark src's write set as spilled so prepareSavepointsForDDL returns errSpilledWriteSetClone.
 	txPtr := s.conn.tx
-	st := txPtr.tables["src"]
+	st := txPtr.tables.get("src")
 	if st == nil {
 		t.Fatal("missing txTable for src")
 	}
@@ -691,12 +691,12 @@ func TestTxDDLCommitDrainsPendingConflicts(t *testing.T) {
 	// Simulate an undrained point-commit conflict key queued on docs using the
 	// exact encoded key tracked in docs' serializable read set.
 	d := database.connector.db
-	tbl := d.tables["docs"]
-	readState := s.conn.tx.tables["docs"]
+	tbl := d.tables.get("docs")
+	readState := s.conn.tx.tables.get("docs")
 	if readState == nil || len(readState.serialReadOrder) == 0 {
 		t.Fatalf("expected docs serializable read key, got state=%v", readState)
 	}
-	enqueuePendingConflict(d, tbl, []byte(readState.serialReadOrder[0]), nil, 0)
+	d.enqueuePendingConflict(tbl, []byte(readState.serialReadOrder[0]), nil, 0)
 
 	if err := s.Commit(ctx); !errors.Is(err, ErrTransactionConflict) {
 		t.Fatalf("commitWithDDL with undrained pending conflict = %v, want ErrTransactionConflict", err)
@@ -727,7 +727,7 @@ func TestTxTryCommitSinglePointRLockPendingAtomicFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	txPtr := s.conn.tx
-	st := txPtr.tables["kv"]
+	st := txPtr.tables.get("kv")
 	if st == nil || st.conflicts == nil {
 		t.Fatal("expected kv txTable with conflict clock")
 	}

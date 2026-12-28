@@ -239,7 +239,7 @@ func (mc *memoryBulkCol) cutText(cb *CopyColumnBatch, row int) ([]byte, error) {
 	if int64(len(raw)) <= mc.hi {
 		return raw, nil
 	}
-	return cutText(&typedColumn{key: mc.name, kind: typedVarchar, dim: int(mc.hi)}, raw)
+	return (&typedColumn{key: mc.name, kind: typedVarchar, dim: int(mc.hi)}).cutText(raw)
 }
 
 // WriteBatch appends one column-major batch into the owning tempTable.

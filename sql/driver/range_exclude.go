@@ -411,15 +411,14 @@ func (d *database) validateExcludeConstraintsLocked(
 	}
 	entries := d.rangeIdx.tableExcludes(tableName)
 	for _, e := range entries {
-		if err := validateExcludeEntryBatch(e, seeds, replacedKeys, allowSelfKey); err != nil {
+		if err := e.validateExcludeBatch(seeds, replacedKeys, allowSelfKey); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateExcludeEntryBatch(
-	e *rangeIndexEntry,
+func (e *rangeIndexEntry) validateExcludeBatch(
 	seeds []seedDocument,
 	replacedKeys []string,
 	allowSelfKey bool,
@@ -455,7 +454,7 @@ func validateExcludeEntryBatch(
 	}
 
 	for i := range seeds {
-		partKey, dr, include, err := extractRangeTuple(e, seeds[i].document)
+		partKey, dr, include, err := e.extractTuple(seeds[i].document)
 		if err != nil {
 			return err
 		}
@@ -543,7 +542,7 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 				if mut.remove || len(mut.document()) == 0 {
 					continue
 				}
-				pk, dr, inc, err := extractRangeTuple(e, mut.document())
+				pk, dr, inc, err := e.extractTuple(mut.document())
 				if err != nil {
 					e.mu.Unlock()
 					return err
@@ -558,7 +557,7 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 
 		// Validate each staged (or commit-time) postimage.
 		checkDoc := func(doc []byte) error {
-			pk, dr, inc, err := extractRangeTuple(e, doc)
+			pk, dr, inc, err := e.extractTuple(doc)
 			if err != nil || !inc {
 				return err
 			}

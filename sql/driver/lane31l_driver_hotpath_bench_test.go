@@ -106,7 +106,7 @@ func BenchmarkLane31LStmtInsertVRT1Encode(b *testing.B) {
 			},
 		},
 	}
-	plan, ok := compileSimpleInsertDirectPlan(&spec, meta, nil)
+	plan, ok := spec.compileDirectPlan(meta, nil)
 	if !ok {
 		b.Fatal("compileSimpleInsertDirectPlan failed")
 	}

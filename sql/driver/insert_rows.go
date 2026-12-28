@@ -185,7 +185,7 @@ func (r *InsertRows) check(doc []byte) error {
 }
 
 func (r *InsertRows) checkConstraints(doc []byte) error {
-	err := validateRowChecks(r.meta, doc, !r.triggers, r.env)
+	err := r.meta.validateRowChecks(doc, !r.triggers, r.env)
 	r.refused = err != nil
 	return err
 }

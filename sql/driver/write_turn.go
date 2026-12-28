@@ -356,7 +356,7 @@ func (t *writeTurn) briefLocked() bool {
 	if tree.Kind == sqlast.KindInsert {
 		return len(tree.Insert.Rows) <= writeTurnRows
 	}
-	table := t.conn.db.tables[t.statement.Table()]
+	table := t.conn.db.tables.get(t.statement.Table())
 	if table == nil || table.meta.Partitioning != nil {
 		return false
 	}
@@ -402,7 +402,7 @@ func (c *conn) changeTableLocked(t *writeTurn, held **table) (sqldriver.Result, 
 	if err := d.validateViewTableTargetLocked(statement.Tree()); err != nil {
 		return nil, err
 	}
-	target, ok := d.tables[statement.Table()]
+	target, ok := d.tables.find(statement.Table())
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, statement.Table())
 	}

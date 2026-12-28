@@ -182,7 +182,7 @@ func (d *database) stageHasDerivedIndexesLocked(name string) bool {
 
 // sealHeapWriteSet copies a heap write set into a new spilled set of sp, so a
 // stage holds every table of a transaction in one file.
-func sealHeapWriteSet(sp *txSpill, writes *txWriteSet) (*txSpillSet, error) {
+func (sp *txSpill) sealHeapWriteSet(writes *txWriteSet) (*txSpillSet, error) {
 	set, err := newTxSpillSet(sp)
 	if err != nil {
 		return nil, err
@@ -208,7 +208,7 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 		set := state.writes.spill
 		if set == nil {
 			var err error
-			if set, err = sealHeapWriteSet(sp, &state.writes); err != nil {
+			if set, err = sp.sealHeapWriteSet(&state.writes); err != nil {
 				return err
 			}
 		}
@@ -239,7 +239,7 @@ func (t *tx) commitSpillStage(dirty []commitDirtyTable) error {
 		ingest := txStageSortedIngest &&
 			set.count > txStageSortedIngestMinRows &&
 			dirty[i].table.collection.CanIngestSorted()
-		unique := !ingest && metaHasUniqueIndex(meta)
+		unique := !ingest && meta.hasUniqueIndex()
 		if ingest && !set.ascending {
 			// The external sort's runs and the order region. Sorted rows
 			// come from every data region until the last fence, so none of
@@ -617,7 +617,7 @@ func (d *database) openTxStage(path string) (stage *txStage, committed bool, err
 	}
 	stage = &txStage{sp: sp, punch: true}
 	for _, ft := range decoded {
-		table := d.tables[ft.name]
+		table := d.tables.get(ft.name)
 		if table == nil || table.collection == nil || table.meta == nil ||
 			table.meta.Storage != ft.storage {
 			stage = nil

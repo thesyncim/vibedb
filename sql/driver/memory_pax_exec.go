@@ -68,7 +68,7 @@ func (c *paxExecCache) reset() {
 	c.codeBuf = nil
 }
 
-func isMemoryPAXEligible(tbl *tempTable) (*memoryColumns, bool) {
+func (tbl *tempTable) paxEligible() (*memoryColumns, bool) {
 	if tbl == nil || tbl.rows.columns == nil {
 		return nil, false
 	}
@@ -136,14 +136,14 @@ func (c *paxExecCache) buildFromMemoryColumns(tbl *tempTable, d *memoryColumns) 
 		f := &d.fields[i]
 		if f.text != nil {
 			var ok bool
-			c.dictBuf[i], c.codeBuf[i], ok = decodeMemoryDictInto(d, i, count, c.dictBuf[i], c.codeBuf[i])
+			c.dictBuf[i], c.codeBuf[i], ok = d.decodeDictInto(i, count, c.dictBuf[i], c.codeBuf[i])
 			if !ok {
 				return nil, nil, ErrMemoryFastUnsupported
 			}
 			continue
 		}
 		var ok bool
-		c.colBufs[i], ok = decodeMemoryColumnInt64Into(d, i, first, count, c.colBufs[i])
+		c.colBufs[i], ok = d.decodeInt64Into(i, first, count, c.colBufs[i])
 		if !ok {
 			return nil, nil, ErrMemoryFastUnsupported
 		}
@@ -178,7 +178,7 @@ func (e *MemoryFastExecutor) EnsurePAXSnapshot(tbl *tempTable, gen uint64) (*sto
 	if e == nil {
 		return nil, ErrMemoryFastUnsupported
 	}
-	d, ok := isMemoryPAXEligible(tbl)
+	d, ok := tbl.paxEligible()
 	if !ok {
 		if e.pax.tbl == tbl {
 			e.pax.invalidate()
@@ -322,7 +322,7 @@ func (e *MemoryFastExecutor) PAXReadInt64(tbl *tempTable, gen uint64, col int, r
 }
 
 // PAXReadBytesInto appends one byte/text cell at rowID into dst[:0].
-// For *tempTable dictionary columns, bytes match decodeMemoryDictInto verbatim
+// For *tempTable dictionary columns, bytes match decodeDictInto verbatim
 // (raw JSON-encoded payload bytes).
 func (e *MemoryFastExecutor) PAXReadBytesInto(tbl *tempTable, gen uint64, col int, rowID uint32, dst []byte) ([]byte, bool, error) {
 	snap, err := e.EnsurePAXSnapshot(tbl, gen)

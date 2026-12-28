@@ -53,7 +53,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		if err := contextCheckpoint(ctx); err != nil {
 			return nil, nil, err
 		}
-		keyBuf, key, err := joinedTargetKeyInto(t, &cursor, statement.JoinKey(), limits.MaxKeyBytes, keyBuf[:0], &keyScratch)
+		keyBuf, key, err := t.joinedTargetKeyInto(&cursor, statement.JoinKey(), limits.MaxKeyBytes, keyBuf[:0], &keyScratch)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -132,7 +132,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		if err := validateDocument(t.schema, patched, limits.MaxDocumentBytes, &c.insertTape); err != nil {
 			return nil, nil, err
 		}
-		if err := validateCheckConstraints(t.meta, patched, c.sqlClock()); err != nil {
+		if err := t.meta.validateCheckConstraints(patched, c.sqlClock()); err != nil {
 			return nil, nil, err
 		}
 		routeScratch, err = c.routeUpdateInto(statement, args, patched, routeScratch[:0])
@@ -140,7 +140,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 			return nil, nil, err
 		}
 		if !isSyntheticRowID(t.meta.PrimaryKey) {
-			newKey, err := tableDocumentKey(t, patched, limits.MaxKeyBytes)
+			newKey, err := t.documentKey(patched, limits.MaxKeyBytes)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -163,7 +163,7 @@ func (c *conn) materializeUpdateFromJoinLocked(
 		keys = append(keys, key)
 		seeds = append(seeds, seedDocument{key: key, document: patched})
 	}
-	if tableHasUniqueIndexes(t) && len(seeds) > 0 {
+	if t.hasUniqueIndexes() && len(seeds) > 0 {
 		if err := checkTableUnique(ctx, t, seeds); err != nil {
 			return nil, nil, err
 		}
@@ -180,14 +180,14 @@ func (c *conn) materializeUpdateFromJoinLocked(
 // can outlive the join cursor. Validate the binary row ID before staging.
 // joinedTargetKey is the key of the row a mutation's join matched. width is
 // the statement's JoinKey.
-func joinedTargetKey(t *table, cursor *query.Cursor, width, maxKeyBytes int) (string, error) {
+func (t *table) joinedTargetKey(cursor *query.Cursor, width, maxKeyBytes int) (string, error) {
 	if width != 0 {
 		var scratch []byte
 		key, err := appendJoinedKey(nil, &scratch, t, cursor, width, maxKeyBytes)
 		return byteview.String(key), err
 	}
 	if !isSyntheticRowID(t.meta.PrimaryKey) {
-		return tableDocumentKey(t, cursor.Cell(0).Payload(), maxKeyBytes)
+		return t.documentKey(cursor.Cell(0).Payload(), maxKeyBytes)
 	}
 	key := cursor.TargetKey()
 	if len(key) != syntheticRowIDKeyBytes || key[0] != 1 {
@@ -198,8 +198,7 @@ func joinedTargetKey(t *table, cursor *query.Cursor, width, maxKeyBytes int) (st
 
 // joinedTargetKeyInto extracts the key into keyBuf when width != 0 (returning
 // ownedKey == ""), or returns an owned key string otherwise.
-func joinedTargetKeyInto(
-	t *table,
+func (t *table) joinedTargetKeyInto(
 	cursor *query.Cursor,
 	width, maxKeyBytes int,
 	keyBuf []byte,
@@ -209,7 +208,7 @@ func joinedTargetKeyInto(
 		outBuf, err = appendJoinedKey(keyBuf, scratch, t, cursor, width, maxKeyBytes)
 		return outBuf, "", err
 	}
-	ownedKey, err = joinedTargetKey(t, cursor, 0, maxKeyBytes)
+	ownedKey, err = t.joinedTargetKey(cursor, 0, maxKeyBytes)
 	return keyBuf, ownedKey, err
 }
 
@@ -253,7 +252,7 @@ func (c *conn) joinKeyColumns(tree *sqlast.Statement, name string) []sqlast.Path
 	if c.db == nil {
 		return nil
 	}
-	if c.temps != nil && len(c.temps.tables) != 0 {
+	if c.temps != nil && c.temps.tables.len() != 0 {
 		// Writes that read temporary tables build new rows from the join's.
 		if c.lookupTempTable(name) != nil {
 			return nil
@@ -264,11 +263,11 @@ func (c *conn) joinKeyColumns(tree *sqlast.Statement, name string) []sqlast.Path
 			}
 		}
 	}
-	t := c.db.tables[name]
+	t := c.db.tables.get(name)
 	if t == nil || t.meta == nil || t.isColumnar() || isSyntheticRowID(t.meta.PrimaryKey) {
 		return nil
 	}
-	pointers := tableMetaPrimaryKeys(t.meta)
+	pointers := t.meta.primaryKeyPaths()
 	key := make([]sqlast.PathExpr, 0, len(pointers))
 	for _, pointer := range pointers {
 		if len(pointer) < 2 || pointer[0] != '/' || strings.ContainsAny(pointer[1:], "/~") {

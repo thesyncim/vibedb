@@ -78,7 +78,7 @@ func (p *Prepared) OpenPages(ctx context.Context, values []any, dst *ReplicatedP
 	if s.tree == nil || s.tree.Kind != ast.KindSelect || s.query == nil {
 		return ErrPagesUnsupported
 	}
-	state, ok := p.session.conn.tx.tables[s.query.Table()]
+	state, ok := p.session.conn.tx.tables.find(s.query.Table())
 	if !ok {
 		return ErrPagesUnsupported
 	}

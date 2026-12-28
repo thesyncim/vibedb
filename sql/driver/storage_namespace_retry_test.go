@@ -26,7 +26,7 @@ func TestDiscardTableStorageRetainsNamespaceAfterRemoveFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	collection, err := durable.Create(file, durableOptions(candidate))
+	collection, err := durable.Create(file, candidate.durableOptions())
 	if err != nil {
 		_ = file.Close()
 		t.Fatal(err)

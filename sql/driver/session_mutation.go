@@ -75,7 +75,7 @@ func (s *Session) execMutation(ctx context.Context, text string, args []any) (Re
 		m.tree = sqlast.Statement{}
 	}
 	reuse := readScratch{parser: &m.parser, tree: &m.tree, stmt: &m.statement, hook: s.parserHook(ctx), kinds: m.kinds, types: m.types, checks: m.checks, dml: &m.compiler}
-	before := pinnedLayoutToken(s.conn)
+	before := s.conn.pinnedLayoutToken()
 	epoch := s.conn.tempEpoch()
 	// Only immutable source text is shared across calls. Bound the
 	// retained strings to two short inputs, even for substring arguments.
@@ -145,5 +145,5 @@ func (s *Session) reusePointMutation(st *stmt, epoch uint64) bool {
 		return false
 	}
 	tbl := s.conn.lookupTempTable(name)
-	return tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == st.pointPath && !hasTriggerActions(tbl.meta)
+	return tbl != nil && !tbl.syntheticPK && len(tbl.primaries) <= 1 && tbl.meta.PrimaryKey == st.pointPath && !tbl.meta.hasTriggerActions()
 }

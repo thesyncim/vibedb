@@ -17,8 +17,7 @@ const primaryKeySchemaTypes = store.SchemaBool | store.SchemaNumber | store.Sche
 // compileAddedColumnSchema builds the complete immutable target schema for one
 // additive ALTER. A schemaless SQL table still has a driver-enforced scalar
 // primary key, so its first declared column also makes that invariant explicit.
-func compileAddedColumnSchema(
-	meta *tableMeta,
+func (meta *tableMeta) compileAddedColumnSchema(
 	field store.SchemaField,
 	ifNotExists bool,
 ) (*store.Schema, bool, error) {
@@ -27,7 +26,7 @@ func compileAddedColumnSchema(
 	}
 	definition := store.SchemaDefinition{Root: store.SchemaObject}
 	if meta.Schema == nil {
-		for _, pkPtr := range tableMetaPrimaryKeys(meta) {
+		for _, pkPtr := range meta.primaryKeyPaths() {
 			definition.Fields = append(definition.Fields, store.SchemaField{
 				Path: pkPtr, Types: primaryKeySchemaTypes, Required: true,
 			})
@@ -57,7 +56,7 @@ func compileAddedColumnSchema(
 	if err != nil {
 		return nil, false, fmt.Errorf("vibedb: ALTER TABLE ADD COLUMN: %w", err)
 	}
-	for _, pkPtr := range tableMetaPrimaryKeys(meta) {
+	for _, pkPtr := range meta.primaryKeyPaths() {
 		if err := validatePrimarySchema(pkPtr, schema); err != nil {
 			return nil, false, fmt.Errorf("vibedb: ALTER TABLE primary key: %w", err)
 		}
@@ -74,7 +73,7 @@ func (d *database) alterTableLockedContext(
 	if err != nil {
 		return err
 	}
-	t, ok := d.tables[definition.Table]
+	t, ok := d.tables.find(definition.Table)
 	if !ok {
 		if definition.IfExists {
 			return nil
@@ -86,15 +85,13 @@ func (d *database) alterTableLockedContext(
 	}
 	switch definition.Action {
 	case sqlast.AlterAddColumn:
-		schema, noOp, err := compileAddedColumnSchema(
-			t.meta, definition.Field, definition.IfNotExists,
-		)
+		schema, noOp, err := t.meta.compileAddedColumnSchema(definition.Field, definition.IfNotExists)
 		if err != nil || noOp {
 			return err
 		}
 		alt := statement.Tree().AlterTable
 		if alt.Column.HasGenerated {
-			if err := validateAddedGeneratedColumn(t.meta.Schema, alt.Column); err != nil {
+			if err := t.meta.Schema.validateAddedGeneratedColumn(alt.Column); err != nil {
 				return err
 			}
 		}
@@ -104,7 +101,7 @@ func (d *database) alterTableLockedContext(
 		}
 		return d.addColumnLocked(ctx, definition.Table, t, schema, added)
 	case sqlast.AlterDropColumn:
-		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
+		if slices.Contains(t.meta.primaryKeyPaths(), definition.Field.Path) {
 			return fmt.Errorf("%w: ALTER TABLE cannot drop primary key column %q", ErrDependentObjects, definition.Field.Path)
 		}
 		if refTable, fkName := d.columnReferencedByForeignKeyLocked(definition.Table, definition.Field.Path); fkName != "" {
@@ -113,13 +110,13 @@ func (d *database) alterTableLockedContext(
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, fkName, refTable,
 			)
 		}
-		if genCol := columnReferencedByGenerated(t.meta, definition.Field.Path); genCol != "" {
+		if genCol := t.meta.columnReferencedByGenerated(definition.Field.Path); genCol != "" {
 			return fmt.Errorf(
 				"%w: cannot drop column %q of table %q because generated column %q depends on it",
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
 			)
 		}
-		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := t.meta.compileMutatedColumnSchema(definition.Field.Path, definition.IfExists, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			return append(fields[:idx], fields[idx+1:]...), nil
 		})
 		if err != nil || noOp {
@@ -129,10 +126,10 @@ func (d *database) alterTableLockedContext(
 		if !ok {
 			return fmt.Errorf("vibedb: DROP COLUMN requires a top-level field")
 		}
-		prospective := cloneTableMeta(t.meta)
+		prospective := t.meta.clone()
 		prospective.Schema = schemaMetaFrom(schema)
 		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterDropColumn, definition.Field.Path, prospective, func(other string) *tableMeta {
-			if ot := d.tables[other]; ot != nil {
+			if ot := d.tables.get(other); ot != nil {
 				return ot.meta
 			}
 			return nil
@@ -145,7 +142,7 @@ func (d *database) alterTableLockedContext(
 		}
 		return d.dropOwnedColumnSequencesLocked(definition.Table, key)
 	case sqlast.AlterSetNotNull:
-		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := t.meta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = true
 			fields[idx].Types &^= store.SchemaNull
 			return fields, nil
@@ -155,10 +152,10 @@ func (d *database) alterTableLockedContext(
 		}
 		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
 	case sqlast.AlterDropNotNull:
-		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
+		if slices.Contains(t.meta.primaryKeyPaths(), definition.Field.Path) {
 			return fmt.Errorf("%w: ALTER TABLE cannot drop NOT NULL on primary key column %q", ErrInvalidTableDefinition, definition.Field.Path)
 		}
-		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := t.meta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			fields[idx].Required = false
 			fields[idx].Types |= store.SchemaNull
 			return fields, nil
@@ -166,10 +163,10 @@ func (d *database) alterTableLockedContext(
 		if err != nil || noOp {
 			return err
 		}
-		prospective := cloneTableMeta(t.meta)
+		prospective := t.meta.clone()
 		prospective.Schema = schemaMetaFrom(schema)
 		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterDropNotNull, definition.Field.Path, prospective, func(other string) *tableMeta {
-			if ot := d.tables[other]; ot != nil {
+			if ot := d.tables.get(other); ot != nil {
 				return ot.meta
 			}
 			return nil
@@ -178,7 +175,7 @@ func (d *database) alterTableLockedContext(
 		}
 		return d.replaceTableStorageLockedContext(ctx, definition.Table, t.meta.Indexes, schema, true)
 	case sqlast.AlterSetType:
-		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := t.meta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			newTypes := definition.Field.Types
 			if !fields[idx].Required {
 				newTypes |= store.SchemaNull
@@ -189,10 +186,10 @@ func (d *database) alterTableLockedContext(
 		if err != nil || noOp {
 			return err
 		}
-		prospective := cloneTableMeta(t.meta)
+		prospective := t.meta.clone()
 		prospective.Schema = schemaMetaFrom(schema)
 		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterSetType, definition.Field.Path, prospective, func(other string) *tableMeta {
-			if ot := d.tables[other]; ot != nil {
+			if ot := d.tables.get(other); ot != nil {
 				return ot.meta
 			}
 			return nil
@@ -220,10 +217,10 @@ func (d *database) alterTableLockedContext(
 			}, nil, nil,
 		)
 	case sqlast.AlterRenameColumn:
-		if slices.Contains(tableMetaPrimaryKeys(t.meta), definition.Field.Path) {
+		if slices.Contains(t.meta.primaryKeyPaths(), definition.Field.Path) {
 			return fmt.Errorf("vibedb: ALTER TABLE cannot rename primary key column %q", definition.Field.Path)
 		}
-		if genCol := columnReferencedByGenerated(t.meta, definition.Field.Path); genCol != "" {
+		if genCol := t.meta.columnReferencedByGenerated(definition.Field.Path); genCol != "" {
 			return fmt.Errorf(
 				"%w: cannot rename column %q of table %q because generated column %q depends on it",
 				ErrDependentObjects, strings.TrimPrefix(definition.Field.Path, "/"), definition.Table, genCol,
@@ -233,7 +230,7 @@ func (d *database) alterTableLockedContext(
 		if !ok {
 			return fmt.Errorf("vibedb: RENAME COLUMN requires a top-level field")
 		}
-		prospective := cloneTableMeta(t.meta)
+		prospective := t.meta.clone()
 		if prospective.Schema != nil {
 			prospective.Schema = &schemaMeta{Root: prospective.Schema.Root, Fields: slices.Clone(prospective.Schema.Fields)}
 			newPtrCheck := string(appendUpdateColumnPointer(nil, definition.NewName))
@@ -244,7 +241,7 @@ func (d *database) alterTableLockedContext(
 			}
 		}
 		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterRenameColumn, definition.Field.Path, prospective, func(other string) *tableMeta {
-			if ot := d.tables[other]; ot != nil {
+			if ot := d.tables.get(other); ot != nil {
 				return ot.meta
 			}
 			return nil
@@ -261,7 +258,7 @@ func (d *database) alterTableLockedContext(
 				}
 			}
 		}
-		schema, noOp, err := compileMutatedColumnSchema(t.meta, definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
+		schema, noOp, err := t.meta.compileMutatedColumnSchema(definition.Field.Path, false, func(fields []store.SchemaField, idx int) ([]store.SchemaField, error) {
 			for i := range fields {
 				if fields[i].Path == newPtr {
 					return nil, fmt.Errorf("%w: %q", ErrColumnExists, newPtr)
@@ -394,7 +391,7 @@ func (d *database) alterTableLockedContext(
 			return nil
 		}
 		if alt.Column.CheckSQL != "" {
-			next := cloneTableMeta(t.meta)
+			next := t.meta.clone()
 			next.addCheckConstraint(alt.NewName, alt.Column.CheckSQL)
 			if err := next.validateRules(); err != nil {
 				return err
@@ -435,10 +432,10 @@ func (d *database) alterTableLockedContext(
 			next := make([]foreignKeyMeta, 0, len(prev)-1)
 			next = append(next, prev[:idx]...)
 			next = append(next, prev[idx+1:]...)
-			prospective := cloneTableMeta(t.meta)
+			prospective := t.meta.clone()
 			prospective.ForeignKeys = next
 			if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterDropConstraint, "", prospective, func(other string) *tableMeta {
-				if ot := d.tables[other]; ot != nil {
+				if ot := d.tables.get(other); ot != nil {
 					return ot.meta
 				}
 				return nil
@@ -532,27 +529,27 @@ func (d *database) alterTableLockedContext(
 		}
 		return fmt.Errorf("%w: constraint %q of relation %q does not exist", ErrConstraintNotFound, oldName, definition.Table)
 	case sqlast.AlterRenameTable:
-		if _, exists := d.tables[definition.NewName]; exists {
+		if _, exists := d.tables.find(definition.NewName); exists {
 			return fmt.Errorf("%w: %q", ErrTableExists, definition.NewName)
 		}
-		if _, exists := d.catalog.PropertyGraphs[definition.NewName]; exists {
+		if _, exists := d.catalog.PropertyGraphs.find(definition.NewName); exists {
 			return fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.NewName)
 		}
 		if err := checkPropertyGraphsForTableAlter(d.catalog.PropertyGraphs, definition.Table, sqlast.AlterRenameTable, "", t.meta, func(other string) *tableMeta {
-			if ot := d.tables[other]; ot != nil {
+			if ot := d.tables.get(other); ot != nil {
 				return ot.meta
 			}
 			return nil
 		}, true); err != nil {
 			return err
 		}
-		d.tables[definition.NewName] = t
-		delete(d.tables, definition.Table)
+		d.tables.set(definition.NewName, t)
+		d.tables.remove(definition.Table)
 		if d.catalog.Tables != nil {
-			d.catalog.Tables[definition.NewName] = d.catalog.Tables[definition.Table]
-			delete(d.catalog.Tables, definition.Table)
+			d.catalog.Tables.set(definition.NewName, d.catalog.Tables.get(definition.Table))
+			d.catalog.Tables.remove(definition.Table)
 		}
-		for _, otherTable := range d.tables {
+		for _, otherTable := range d.tables.all {
 			if otherTable == nil || otherTable.meta == nil {
 				continue
 			}
@@ -592,8 +589,7 @@ func (d *database) alterTableLockedContext(
 	}
 }
 
-func compileMutatedColumnSchema(
-	meta *tableMeta,
+func (meta *tableMeta) compileMutatedColumnSchema(
 	path string,
 	ifExists bool,
 	mutate func(fields []store.SchemaField, idx int) ([]store.SchemaField, error),
@@ -633,7 +629,7 @@ func compileMutatedColumnSchema(
 	if err != nil {
 		return nil, false, fmt.Errorf("vibedb: ALTER TABLE: %w", err)
 	}
-	for _, pkPtr := range tableMetaPrimaryKeys(meta) {
+	for _, pkPtr := range meta.primaryKeyPaths() {
 		if err := validatePrimarySchema(pkPtr, schema); err != nil {
 			return nil, false, fmt.Errorf("vibedb: ALTER TABLE primary key: %w", err)
 		}
@@ -682,7 +678,7 @@ func schemaMetaForCreate(schema *store.Schema, ct *sqlast.CreateTableStmt) *sche
 
 // Keep surviving fields in their SQL order. A newly added field follows
 // them. The compiled schema supplies the new type mask and nullability.
-func preserveSchemaFieldMetadata(dst, src *schemaMeta) {
+func (dst *schemaMeta) preserveFieldMetadata(src *schemaMeta) {
 	if dst == nil || src == nil || len(dst.Fields) == 0 || len(src.Fields) == 0 {
 		return
 	}
@@ -715,7 +711,7 @@ func (d *database) dropOwnedColumnSequencesLocked(tableName, colName string) err
 	}
 	var dropped []string
 	var saved []savedSequence
-	for name, meta := range d.catalog.Sequences {
+	for name, meta := range d.catalog.Sequences.all {
 		if meta != nil && meta.OwnerTable == tableName && meta.OwnerColumn == colName {
 			saved = append(saved, savedSequence{name: name, meta: meta})
 			dropped = append(dropped, name)
@@ -725,12 +721,12 @@ func (d *database) dropOwnedColumnSequencesLocked(tableName, colName string) err
 		return nil
 	}
 	for _, name := range dropped {
-		delete(d.catalog.Sequences, name)
+		d.catalog.Sequences.remove(name)
 	}
 	if published, err := d.persistCatalogLocked(); err != nil {
 		if !published {
 			for _, sv := range saved {
-				d.catalog.Sequences[sv.name] = sv.meta
+				d.catalog.Sequences.set(sv.name, sv.meta)
 			}
 		} else {
 			_ = d.retireSequences(dropped)
@@ -745,7 +741,7 @@ func (d *database) updateRenamedColumnMetadataLocked(
 	tableName, oldColName, newColName, newPtr string,
 	oldField schemaFieldMeta,
 ) error {
-	t := d.tables[tableName]
+	t := d.tables.get(tableName)
 	if t == nil || t.meta == nil || t.meta.Schema == nil {
 		return nil
 	}
@@ -764,7 +760,7 @@ func (d *database) updateRenamedColumnMetadataLocked(
 			}
 		}
 	}
-	for _, meta := range d.catalog.Sequences {
+	for _, meta := range d.catalog.Sequences.all {
 		if meta != nil && meta.OwnerTable == tableName && meta.OwnerColumn == oldColName {
 			meta.OwnerColumn = newColName
 			changed = true
@@ -779,7 +775,7 @@ func (d *database) updateRenamedColumnMetadataLocked(
 			}
 		}
 	}
-	for _, otherTable := range d.tables {
+	for _, otherTable := range d.tables.all {
 		if otherTable == nil || otherTable.meta == nil {
 			continue
 		}
@@ -815,10 +811,10 @@ func validateStoredRowChecks(ctx context.Context, t *table, meta *tableMeta, clo
 		return err
 	}
 	defer snapshot.Close()
-	return rangeTableSnapshotRaw(t, snapshot, t.collection.MaxKeyBytes(), func(_, document []byte) error {
+	return t.rangeSnapshotRaw(snapshot, t.collection.MaxKeyBytes(), func(_, document []byte) error {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}
-		return validateCheckConstraints(meta, document, clock)
+		return meta.validateCheckConstraints(document, clock)
 	})
 }

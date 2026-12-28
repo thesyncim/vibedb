@@ -163,7 +163,7 @@ func validateTriggerFields(tr TriggerInfo) ([]string, error) {
 	return cols, nil
 }
 
-func validateReplicatedTriggers(m *tableMeta) error {
+func (m *tableMeta) validateReplicatedTriggers() error {
 	if len(m.Triggers) == 0 {
 		return nil
 	}
@@ -194,7 +194,7 @@ func validateReplicatedTriggers(m *tableMeta) error {
 	return nil
 }
 
-func addReplicatedTrigger(m *tableMeta, tr TriggerInfo) error {
+func (m *tableMeta) addReplicatedTrigger(tr TriggerInfo) error {
 	i, exists := slices.BinarySearchFunc(m.Triggers, tr.Name, func(a TriggerInfo, b string) int { return strings.Compare(a.Name, b) })
 	if exists || len(m.Triggers) >= maxTableTriggers {
 		return ErrReplicatedShardStoreProfile
@@ -205,7 +205,7 @@ func addReplicatedTrigger(m *tableMeta, tr TriggerInfo) error {
 
 // The CREATE TABLE path initially builds ordinary constraints. Promote
 // reserved checks only on private shard candidates, never on a live table.
-func bindReplicatedTriggers(m *tableMeta) error {
+func (m *tableMeta) bindReplicatedTriggers() error {
 	for i := len(m.CheckNames) - 1; i >= 0; i-- {
 		name := m.CheckNames[i]
 		if !strings.HasPrefix(name, ReplicatedTriggerPrefix) {
@@ -218,13 +218,13 @@ func bindReplicatedTriggers(m *tableMeta) error {
 		if err != nil {
 			return err
 		}
-		if err = addReplicatedTrigger(m, tr); err != nil {
+		if err = m.addReplicatedTrigger(tr); err != nil {
 			return err
 		}
 		m.Checks = slices.Delete(m.Checks, i, i+1)
 		m.CheckNames = slices.Delete(m.CheckNames, i, i+1)
 	}
-	return validateReplicatedTriggers(m)
+	return m.validateReplicatedTriggers()
 }
 
 // ReplicatedDeclaredTriggers extracts the ordered immutable validator bindings
@@ -245,7 +245,7 @@ func ReplicatedDeclaredTriggers(ct *ast.CreateTableStmt) ([]TriggerInfo, error) 
 		if err != nil {
 			return nil, err
 		}
-		if err = addReplicatedTrigger(&m, tr); err != nil {
+		if err = m.addReplicatedTrigger(tr); err != nil {
 			return nil, err
 		}
 	}
@@ -254,8 +254,8 @@ func ReplicatedDeclaredTriggers(ct *ast.CreateTableStmt) ([]TriggerInfo, error) 
 
 // Preserve the exact v1 digest for declarations without triggers. A validator
 // change must alter the replicated identity even if column layout is identical.
-func replicatedTableDigest(m *tableMeta) [sha256.Size]byte {
-	base := replicatedSchemaDigest(m.Schema)
+func (m *tableMeta) replicatedDigest() [sha256.Size]byte {
+	base := m.Schema.replicatedDigest()
 	if len(m.Triggers) == 0 {
 		return base
 	}

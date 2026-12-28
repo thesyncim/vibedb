@@ -143,7 +143,7 @@ func TestPGFTSSQLAndGINIndexEndToEnd(t *testing.T) {
 			t.Fatalf("expected pgftsPlan to compile for @@ query")
 		}
 		c.db.mu.RLock()
-		tbl := c.db.tables["articles"]
+		tbl := c.db.tables.get("articles")
 		_, used, qErr := c.pgftsQuerySource(context.Background(), st.sidecar.pgftsPlan, tbl, nil, []any{"hipoteca"})
 		c.db.mu.RUnlock()
 		if qErr != nil || !used {

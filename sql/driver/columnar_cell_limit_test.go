@@ -110,7 +110,7 @@ func TestColumnarDirectInsertRejectsOversizedCellWithoutPanic(t *testing.T) {
 	}
 	_ = stmt.Close()
 
-	tbl, ok := sess.conn.db.tables["big_col"]
+	tbl, ok := sess.conn.db.tables.find("big_col")
 	if !ok {
 		t.Fatal("table big_col not found")
 	}

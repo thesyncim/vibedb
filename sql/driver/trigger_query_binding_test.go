@@ -55,14 +55,14 @@ func TestTransitionQueryDigest(t *testing.T) {
 	m := &tableMeta{Triggers: []TriggerInfo{tr}}
 	h := relationDigestPool.Get().(*relationDigestScratch)
 	h.writeName("vibedb/sql/trigger-schema/v1")
-	base := replicatedSchemaDigest(m.Schema)
+	base := m.Schema.replicatedDigest()
 	_, _ = h.Write(base[:])
 	for _, v := range []string{tr.Name, tr.Function, tr.Predicate, tr.Message, tr.options()} {
 		h.writeName(v)
 	}
 	want := h.finish()
 	assertZeroAllocs(t, "trigger schema digest", 500, func() {
-		if replicatedTableDigest(m) != want {
+		if m.replicatedDigest() != want {
 			t.Fatal("changed digest")
 		}
 	})

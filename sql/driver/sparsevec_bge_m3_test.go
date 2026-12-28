@@ -144,7 +144,7 @@ func TestSparseVecAndBGEM3HybridSQL(t *testing.T) {
 		}
 		c.db.mu.RLock()
 		defer c.db.mu.RUnlock()
-		tbl := c.db.tables["bge_docs"]
+		tbl := c.db.tables.get("bge_docs")
 		args := []any{"{10:2.0,20:1.5}/250002"}
 		snap, sErr := tbl.collection.Snapshot()
 		if sErr != nil {

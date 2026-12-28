@@ -230,7 +230,7 @@ func (d *database) sparseRegistryLocked() (*sparseRegistry, error) {
 	}
 	pruned := false
 	for _, meta := range cat.Indexes {
-		t, exists := d.tables[meta.Table]
+		t, exists := d.tables.find(meta.Table)
 		if !exists {
 			pruned = true
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vspv"))
@@ -291,7 +291,7 @@ func (d *database) rebuildSparseEntryLocked(e *sparseIndexEntry, t *table) error
 	if t == nil || t.collection == nil {
 		return nil
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return err
 	}
@@ -301,7 +301,7 @@ func (d *database) rebuildSparseEntryLocked(e *sparseIndexEntry, t *table) error
 	}
 	defer snap.Close()
 	detectedDim := e.meta.Dim
-	if err := rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	if err := t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		var hasStr bool
 		var exErr error
 		e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
@@ -341,7 +341,7 @@ func (c *conn) execSparseIndexDDL(ctx context.Context, ddl *preparedSidecarIndex
 	}
 	defer c.db.mu.Unlock()
 
-	t, ok := c.db.tables[ddl.tableName]
+	t, ok := c.db.tables.find(ddl.tableName)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
 	}
@@ -356,7 +356,7 @@ func (c *conn) execSparseIndexDDL(ctx context.Context, ddl *preparedSidecarIndex
 		}
 		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
 	}
-	if tableMetaHasIndexName(t.meta, ddl.indexName) {
+	if t.meta.hasIndexName(ddl.indexName) {
 		if ddl.ifNotExists {
 			return result{}, nil
 		}
@@ -644,7 +644,7 @@ func (d *database) flushSparseIndexesLocked() error {
 	entries := d.sparseIdx.snapshotEntries()
 	var firstErr error
 	for _, e := range entries {
-		t := d.tables[e.meta.Table]
+		t := d.tables.get(e.meta.Table)
 		var tableGen uint64
 		if t != nil && t.collection != nil {
 			tableGen = t.collection.Generation()
@@ -805,7 +805,7 @@ func (f *sparseFilterEval) match(docID uint64) bool {
 	if key == "" {
 		return false
 	}
-	raw, found, err := snapshotAppendRawForTable(f.table, f.snap, f.rawBuf[:0], byteview.Bytes(key))
+	raw, found, err := f.table.snapshotAppendRaw(f.snap, f.rawBuf[:0], byteview.Bytes(key))
 	f.rawBuf = raw
 	if err != nil {
 		f.err = err

@@ -56,9 +56,9 @@ func TestMemoryPAXExecSQLParityAndInvalidation(t *testing.T) {
 	rng := rand.New(rand.NewPCG(77, 99))
 	const rows = 2500 // 2 sealed blocks (2048) + 452 hot rows
 	tbl := populateMemoryBenchTable(t, s, "orders", rows, rng)
-	idCol := ColumnIndex(tbl, "id")
-	valCol := ColumnIndex(tbl, "val")
-	tagCol := ColumnIndex(tbl, "tag")
+	idCol := tbl.columnIndex("id")
+	valCol := tbl.columnIndex("val")
+	tagCol := tbl.columnIndex("tag")
 
 	exec := NewMemoryFastExecutor(exprjit.DefaultCodeCacheBytes)
 	t.Cleanup(func() { _ = exec.Close() })
@@ -248,9 +248,9 @@ func TestMemoryPAXExecWarmZeroAllocs(t *testing.T) {
 	rng := rand.New(rand.NewPCG(11, 22))
 	const rows = 10*1024 + 256
 	tbl := populateMemoryBenchTable(t, s, "pax_warm", rows, rng)
-	idCol := ColumnIndex(tbl, "id")
-	valCol := ColumnIndex(tbl, "val")
-	tagCol := ColumnIndex(tbl, "tag")
+	idCol := tbl.columnIndex("id")
+	valCol := tbl.columnIndex("val")
+	tagCol := tbl.columnIndex("tag")
 
 	exec := NewMemoryFastExecutor(0)
 	t.Cleanup(func() { _ = exec.Close() })
@@ -331,8 +331,8 @@ func BenchmarkMemoryPAXExec(b *testing.B) {
 	rng := rand.New(rand.NewPCG(2026, 15))
 	const rows = 50_000
 	tbl := populateMemoryBenchTable(b, s, "pax_bench", rows, rng)
-	idCol := ColumnIndex(tbl, "id")
-	valCol := ColumnIndex(tbl, "val")
+	idCol := tbl.columnIndex("id")
+	valCol := tbl.columnIndex("val")
 
 	exec := NewMemoryFastExecutor(0)
 	b.Cleanup(func() { _ = exec.Close() })

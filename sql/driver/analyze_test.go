@@ -385,8 +385,8 @@ func BenchmarkAnalyzeVRS1VsJSON(b *testing.B) {
 	})
 
 	// Measure pure stats computation (excluding catalog fsync).
-	metaCopy := cloneTableMeta(dbHandle.connector.db.tables["metrics"].meta)
-	tbl := dbHandle.connector.db.tables["metrics"].collection
+	metaCopy := dbHandle.connector.db.tables.get("metrics").meta.clone()
+	tbl := dbHandle.connector.db.tables.get("metrics").collection
 	snap, err := tbl.Snapshot()
 	if err != nil {
 		b.Fatal(err)
@@ -399,7 +399,7 @@ func BenchmarkAnalyzeVRS1VsJSON(b *testing.B) {
 	b.Run("compute_only_json_10k", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, _, _, err := computeTableStatsWithVRS1(ctx, metaCopy, snap, nil); err != nil {
+			if _, _, err := computeTableStatsWithVRS1(ctx, metaCopy, snap, nil); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -407,7 +407,7 @@ func BenchmarkAnalyzeVRS1VsJSON(b *testing.B) {
 	b.Run("compute_only_vrs1_10k", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, _, _, err := computeTableStatsWithVRS1(ctx, metaCopy, snap, vrs1Idx); err != nil {
+			if _, _, err := computeTableStatsWithVRS1(ctx, metaCopy, snap, vrs1Idx); err != nil {
 				b.Fatal(err)
 			}
 		}

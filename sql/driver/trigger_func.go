@@ -3,7 +3,6 @@ package driver
 import (
 	"encoding/json"
 	"errors"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,21 +15,30 @@ type triggerFunctionFile struct {
 	Functions map[string]string
 }
 
+// Materialize the JSON object only for persistence or export.
+func newTriggerFunctionFile(src *nameTable[string]) triggerFunctionFile {
+	doc := triggerFunctionFile{Version: 1, Functions: make(map[string]string, src.len())}
+	for name, body := range src.all {
+		doc.Functions[name] = body
+	}
+	return doc
+}
+
 // The caller holds the database catalog lock or owns the memory connection.
-func (c *conn) triggerFunctionCatalog() (*map[string]string, string, error) {
+func (c *conn) triggerFunctionCatalog() (*nameTable[string], string, error) {
 	if c.memory != nil {
-		return &c.memory.triggerFunctions, "", nil
+		return c.memory.triggerFunctions, "", nil
 	}
 	d := c.db
 	if d.dataDir == "" {
-		return &d.triggerFunctions, "", nil
+		return d.triggerFunctions, "", nil
 	}
 	path := filepath.Join(d.dataDir, "trigger_functions.json")
 	if d.triggerFunctions == nil {
 		raw, err := os.ReadFile(path)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			d.triggerFunctions = make(map[string]string)
+			d.triggerFunctions = newNameTable[string](0)
 		case err != nil:
 			return nil, "", err
 		default:
@@ -41,10 +49,14 @@ func (c *conn) triggerFunctionCatalog() (*map[string]string, string, error) {
 			if doc.Version != 1 || doc.Functions == nil {
 				return nil, "", errors.New("invalid trigger function catalog")
 			}
-			d.triggerFunctions = doc.Functions
+			functions := newNameTable[string](len(doc.Functions))
+			for name, body := range doc.Functions {
+				functions.set(name, body)
+			}
+			d.triggerFunctions = functions
 		}
 	}
-	return &d.triggerFunctions, path, nil
+	return d.triggerFunctions, path, nil
 }
 
 // Resolve at CREATE TRIGGER time only. Row validation uses the immutable
@@ -54,7 +66,7 @@ func (c *conn) lookupTriggerFunction(name string) (*sqlfunc.Trigger, error) {
 	if err != nil {
 		return nil, err
 	}
-	body, ok := (*catalog)[name]
+	body, ok := catalog.find(name)
 	if !ok {
 		return nil, missingTriggerFunction(name)
 	}
@@ -82,8 +94,7 @@ func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, err
 	if err != nil {
 		return true, err
 	}
-	current := *catalog
-	old := current[name]
+	old := catalog.get(name)
 	if f := stmt.create; f != nil {
 		if f.ReturnType != "TRIGGER" {
 			if old != "" {
@@ -103,20 +114,14 @@ func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, err
 	if err != nil || !changed {
 		return true, err
 	}
-	next := current
 	if path != "" {
-		next = maps.Clone(current)
-	}
-	if body != "" {
-		if next == nil {
-			next = make(map[string]string)
+		doc := newTriggerFunctionFile(catalog)
+		if body == "" {
+			delete(doc.Functions, name)
+		} else {
+			doc.Functions[name] = body
 		}
-		next[strings.Clone(name)] = body
-	} else {
-		delete(next, name)
-	}
-	if path != "" {
-		data, err := json.Marshal(triggerFunctionFile{Version: 1, Functions: next})
+		data, err := json.Marshal(doc)
 		if err != nil {
 			return true, err
 		}
@@ -124,10 +129,22 @@ func (c *conn) changeTriggerFunctionLocked(stmt *preparedWASMFuncDDL) (bool, err
 		c.db.advanceLayoutEpochLocked()
 		if err := atomicWriteFile(path, data, c.db.directorySync); err != nil {
 			// A directory sync may fail after rename. Reload before the next DDL.
-			*catalog = nil
+			c.db.triggerFunctions = nil
 			return true, err
 		}
 	}
-	*catalog = next
+	if body == "" {
+		catalog.remove(name)
+	} else {
+		if catalog == nil {
+			catalog = newNameTable[string](1)
+			if c.memory != nil {
+				c.memory.triggerFunctions = catalog
+			} else {
+				c.db.triggerFunctions = catalog
+			}
+		}
+		catalog.set(strings.Clone(name), body)
+	}
 	return true, nil
 }

@@ -103,7 +103,7 @@ func TestSeedBatchOverlayMultiBatchAndPureVRT1(t *testing.T) {
 	smallTotal := smallBatches * smallBatch
 	rawDB := db.connector.db
 	rawDB.mu.RLock()
-	vrtCol := rawDB.tables["vrt_items"].collection
+	vrtCol := rawDB.tables.get("vrt_items").collection
 	rawDB.mu.RUnlock()
 	if vrtCol.TypedTupleSchema() == nil {
 		_ = sess.Close()
@@ -412,7 +412,7 @@ func TestSeedZeroSpill256BatchAndDocArena(t *testing.T) {
 
 	rawDB := db.connector.db
 	rawDB.mu.RLock()
-	col := rawDB.tables["members"].collection
+	col := rawDB.tables.get("members").collection
 	rawDB.mu.RUnlock()
 	if got := col.MaxBatchDocuments(); got != 256 {
 		t.Fatalf("default MaxBatchDocuments = %d, want 256", got)
@@ -443,7 +443,7 @@ func TestSeedZeroSpill256BatchAndDocArena(t *testing.T) {
 	layout := transactionTableLayout{limits: durable.Options{MaxBatchBytes: 1 << 20}}
 	// Warm once to grow docChunk and the write-set value slab.
 	runOnce := func() {
-		resetTableState(&state, "members", layout, true)
+		state.reset("members", layout, true)
 		for i := range keys {
 			idx := state.writes.insertValue(keys[i], txMutation{})
 			state.setMutationDocument(&state.writes.entries[idx], doc, false)

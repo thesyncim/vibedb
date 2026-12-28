@@ -80,7 +80,7 @@ func DescribeReplicatedSchemaCatalogImage(raw []byte) (ReplicatedSchemaCatalogDe
 		return ReplicatedSchemaCatalogDescription{}, err
 	}
 	return ReplicatedSchemaCatalogDescription{Store: identity, Placement: catalog.ReplicatedApply.Placement,
-		LogicalSchemaDigest: logical, Table: tableInfoFromMeta(identity.UserTable, catalog.Tables[identity.UserTable])}, nil
+		LogicalSchemaDigest: logical, Table: tableInfoFromMeta(identity.UserTable, catalog.Tables.get(identity.UserTable))}, nil
 }
 
 // DescribeReplicatedSchemaCatalog reads one retained, bounded canonical catalog
@@ -138,7 +138,7 @@ func openReplicatedSchemaCatalogImage(
 	}
 	identity := *catalog.ReplicatedShardStore
 	manifest, err := ReplicatedSchemaManifest(identity, catalog.ReplicatedApply.Placement,
-		replicatedApplyLocalIndexes(&table{meta: catalog.Tables[identity.UserTable]}))
+		(&table{meta: catalog.Tables.get(identity.UserTable)}).replicatedApplyLocalIndexes())
 	if err != nil {
 		return catalogFile{}, ReplicatedSchemaCatalogImage{}, errors.Join(ErrReplicatedSchemaCatalogImage, err)
 	}

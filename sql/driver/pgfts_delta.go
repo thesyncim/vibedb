@@ -354,7 +354,7 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 		e.bp128DirtyOps = 0
 		return nil
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return err
 	}
@@ -367,7 +367,7 @@ func (e *pgftsIndexEntry) rebuildBP128Locked(t *table) error {
 	builder := pgfts.NewBP128Builder(pgfts.ConfigSimple)
 	docIDs := make([]uint32, 0, e.keyToDocID.Len())
 	dense := true
-	err = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	err = t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		docID, ok := e.keyToDocID.Get(key)
 		if !ok || docID == 0 || docID > uint64(^uint32(0)) {
 			return nil

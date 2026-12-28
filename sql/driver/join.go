@@ -404,15 +404,15 @@ func (s *stmt) extractJoinPrimaryPointKeys(
 	return out
 }
 
-// borrowTransactionSnapshots reads the transaction's own snapshots in place. It
+// borrowSnapshots reads the transaction's own snapshots in place. It
 // reports false when the transaction wrote to one of the tables, or sees it
 // through more than a snapshot.
-func borrowTransactionSnapshots(t *tx, driving string, dependencies []physicalDependency) (query.Source, bool) {
+func (t *tx) borrowSnapshots(driving string, dependencies []physicalDependency) (query.Source, bool) {
 	if t.done || driving == "" {
 		return query.Source{}, false
 	}
 	for _, dependency := range dependencies {
-		state := t.tables[dependency.name]
+		state := t.tables.get(dependency.name)
 		if state == nil || state.ensureMaterializedSnapshot() != nil || state.snapshot == nil || state.truncated ||
 			state.writes.count() != 0 || state.copySlab != nil || state.incarnation.isColumnar() ||
 			state.readCut != nil && !state.readCut.FullOwnership() {
@@ -421,7 +421,7 @@ func borrowTransactionSnapshots(t *tx, driving string, dependencies []physicalDe
 	}
 	var borrowed durable.DatabaseSnapshot
 	for _, dependency := range dependencies {
-		borrowed.Borrow(dependency.name, t.tables[dependency.name].snapshot)
+		borrowed.Borrow(dependency.name, t.tables.get(dependency.name).snapshot)
 	}
 	return query.FromFileDatabase(borrowed, driving), true
 }
@@ -436,7 +436,7 @@ func (c *conn) materializeTransactionJoinSource(
 	driving string,
 	dependencies []physicalDependency,
 ) (query.Source, error) {
-	if source, ok := borrowTransactionSnapshots(transaction, driving, dependencies); ok {
+	if source, ok := transaction.borrowSnapshots(driving, dependencies); ok {
 		return source, nil
 	}
 	rows := func(visit joinRowVisitor) error {
@@ -444,7 +444,7 @@ func (c *conn) materializeTransactionJoinSource(
 			return fmt.Errorf("vibedb: transaction is finished")
 		}
 		for _, dependency := range dependencies {
-			state, ok := transaction.tables[dependency.name]
+			state, ok := transaction.tables.find(dependency.name)
 			if !ok {
 				return missingTableDependency(
 					dependency.name, dependency.pos, true,
@@ -471,7 +471,7 @@ func (transaction *tx) rangeVisible(ctx context.Context, state *txTable, visit f
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				key, keyErr := tableDocumentKey(state.incarnation, document, state.limits.MaxKeyBytes)
+				key, keyErr := state.incarnation.documentKey(document, state.limits.MaxKeyBytes)
 				if keyErr != nil {
 					return keyErr
 				}
@@ -653,7 +653,7 @@ func (s *stmt) txCleanDurableCatalogEligible() bool {
 		return false
 	}
 	for _, dep := range s.dependencies {
-		st, ok := s.conn.tx.tables[dep.name]
+		st, ok := s.conn.tx.tables.find(dep.name)
 		if !ok || st == nil || st.incarnation == nil || st.incarnation.isColumnar() {
 			return false
 		}
@@ -678,11 +678,11 @@ func (s *stmt) txIncarnationsMatchLocked() bool {
 		return false
 	}
 	for _, dep := range s.dependencies {
-		st, ok := s.conn.tx.tables[dep.name]
+		st, ok := s.conn.tx.tables.find(dep.name)
 		if !ok || st == nil || st.incarnation == nil || st.incarnation.collection == nil {
 			return false
 		}
-		dt, ok := s.conn.db.tables[dep.name]
+		dt, ok := s.conn.db.tables.find(dep.name)
 		if !ok || dt != st.incarnation || dt.collection == nil || dt.isColumnar() || dt.meta.isUnpopulatedMatView() {
 			return false
 		}
@@ -698,7 +698,7 @@ func (s *stmt) txSnapshotMatchesCatalog(catalog *durable.DatabaseSnapshot) bool 
 		return false
 	}
 	for _, dep := range s.dependencies {
-		st, ok := s.conn.tx.tables[dep.name]
+		st, ok := s.conn.tx.tables.find(dep.name)
 		if !ok || st == nil || st.snapshot == nil {
 			return false
 		}
@@ -807,7 +807,7 @@ func (s *stmt) txDirectJoinEligible() bool {
 		return false
 	}
 	for _, dep := range s.dependencies {
-		st, ok := s.conn.tx.tables[dep.name]
+		st, ok := s.conn.tx.tables.find(dep.name)
 		if !ok || st == nil || st.incarnation == nil || st.incarnation.isColumnar() {
 			return false
 		}
@@ -848,16 +848,13 @@ func maxCatalogDependencyRows(
 	return maxRows
 }
 
-func maxTransactionDependencyRows(
-	transaction *tx,
-	dependencies []physicalDependency,
-) uint64 {
+func (transaction *tx) maxDependencyRows(dependencies []physicalDependency) uint64 {
 	if transaction == nil {
 		return 0
 	}
 	var maxRows uint64
 	for i := range dependencies {
-		if state, ok := transaction.tables[dependencies[i].name]; ok && state != nil && state.snapshot != nil {
+		if state, ok := transaction.tables.find(dependencies[i].name); ok && state != nil && state.snapshot != nil {
 			if n := state.snapshot.Len(); n > maxRows {
 				maxRows = n
 			}

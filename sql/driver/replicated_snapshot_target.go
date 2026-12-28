@@ -49,7 +49,7 @@ func OpenReplicatedSnapshotTarget(
 	if core.catalog.ReplicatedChildApply != nil {
 		valid = core.checkpointGroup == nil && core.catalog.ReplicatedApply == nil
 		for ordinal := 0; valid && ordinal < int(expected.RelationCount); ordinal++ {
-			table := core.tables[expected.Relations[ordinal].Table]
+			table := core.tables.get(expected.Relations[ordinal].Table)
 			valid = table != nil && table.collection != nil && table.collection.Len() == 0
 		}
 	} else if core.checkpointGroup != nil {

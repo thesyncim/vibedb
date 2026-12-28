@@ -331,7 +331,7 @@ func TestWideColumnarPartitionedEndToEndParity(t *testing.T) {
 
 	// Verify auto-created partitions exist.
 	sess.conn.db.mu.RLock()
-	partCount := len(sess.conn.db.tables["logs"].meta.Partitioning.Children)
+	partCount := len(sess.conn.db.tables.get("logs").meta.Partitioning.Children)
 	sess.conn.db.mu.RUnlock()
 	if partCount != numParts {
 		t.Fatalf("auto-created partitions = %d, want %d", partCount, numParts)
@@ -1212,8 +1212,8 @@ func TestPartitionSealInheritsParentMetadata(t *testing.T) {
 
 	// Sanity-check that cluster_by/skip_columns live on parent, not children.
 	sess.conn.db.mu.RLock()
-	p0Meta := sess.conn.db.tables["logs_p0"].meta.Partitioning
-	p1Meta := sess.conn.db.tables["logs_p1"].meta.Partitioning
+	p0Meta := sess.conn.db.tables.get("logs_p0").meta.Partitioning
+	p1Meta := sess.conn.db.tables.get("logs_p1").meta.Partitioning
 	if len(p0Meta.ClusterBy) != 0 || len(p0Meta.SkipColumns) != 0 || len(p1Meta.ClusterBy) != 0 || len(p1Meta.SkipColumns) != 0 {
 		sess.conn.db.mu.RUnlock()
 		t.Fatalf("expected empty child meta, got p0=%+v p1=%+v", p0Meta, p1Meta)
@@ -1257,7 +1257,7 @@ func TestPartitionSealInheritsParentMetadata(t *testing.T) {
 	}, needle string) {
 		t.Helper()
 		sess.conn.db.mu.RLock()
-		tbl := sess.conn.db.tables[childName]
+		tbl := sess.conn.db.tables.get(childName)
 		svcCol := findColumnarColIndex(tbl.columnarCols, "service")
 		tsCol := findColumnarColIndex(tbl.columnarCols, "ts")
 		bodyCol := findColumnarColIndex(tbl.columnarCols, "body")

@@ -569,3 +569,22 @@ func TestWideColumnarCopySealThenInsertAndReopen(t *testing.T) {
 		t.Fatalf("needle COUNT(*) after SEAL+INSERT = %d, want 1", got)
 	}
 }
+
+func TestCopyInputColumnPositions(t *testing.T) {
+	cols := []string{"q", "p", "o", "n", "m", "l", "k", "j", "i", "h", "g", "f", "e", "d", "c", "b", "a"}
+	for _, n := range []int{1, 16, 17} {
+		var input copyInputColumns
+		if !input.init(cols[:n]) || input.position("missing") != -1 {
+			t.Fatalf("invalid projection of %d columns", n)
+		}
+		for i, k := range cols[:n] {
+			if got := input.position(k); got != i {
+				t.Fatalf("position of %q = %d, want %d", k, got, i)
+			}
+		}
+		var duplicate copyInputColumns
+		if duplicate.init(append(cols[:n:n], cols[0])) {
+			t.Fatalf("accepted duplicate in %d columns", n+1)
+		}
+	}
+}

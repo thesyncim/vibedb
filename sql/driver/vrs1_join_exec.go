@@ -99,7 +99,7 @@ func (g *vrs1JoinGroupTable) grow(keyKind durable.TypedColumnKind) {
 }
 
 func (g *vrs1JoinGroupTable) ensureFromCol(cb *vrs1ColBuf, row int, keyKind durable.TypedColumnKind) int {
-	if isColNull(cb, row) {
+	if cb.isNull(row) {
 		if g.hasNullGroup {
 			return g.nullGroupIdx
 		}
@@ -317,12 +317,12 @@ func (r *vrs1JoinRows) ensureAggSlot(gi int) {
 
 func (r *vrs1JoinRows) updateAgg(acc *vrs1AggAcc, ao vrs1JoinAggOutput, cb *vrs1ColBuf, row int) bool {
 	if ao.agg == sqlast.AggCount {
-		if ao.col < 0 || !isColNull(cb, row) {
+		if ao.col < 0 || !cb.isNull(row) {
 			acc.count++
 		}
 		return true
 	}
-	if isColNull(cb, row) {
+	if cb.isNull(row) {
 		return true
 	}
 	acc.count++
@@ -591,7 +591,7 @@ func (r *vrs1JoinRows) execCollapsed(factIdx *durable.TableVRS1Index, plan *vrs1
 		if len(factPreds) != 0 {
 			matched := true
 			for pi := range factPreds {
-				if !evalColPred(&factPreds[pi], &r.factCols[factPredSlots[pi]], row) {
+				if !factPreds[pi].evalColPred(&r.factCols[factPredSlots[pi]], row) {
 					matched = false
 					break
 				}
@@ -870,7 +870,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 						buf = dimFKCols[t]
 					}
 					pr := rows[src]
-					if isColNull(buf, pr) {
+					if buf.isNull(pr) {
 						rowOK = false
 						break
 					}
@@ -902,7 +902,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 			if len(predsByTbl[0]) != 0 {
 				matched := true
 				for pi := range predsByTbl[0] {
-					if !evalColPred(&predsByTbl[0][pi], &r.factCols[factPredSlots[0][pi]], frow) {
+					if !predsByTbl[0][pi].evalColPred(&r.factCols[factPredSlots[0][pi]], frow) {
 						matched = false
 						break
 					}
@@ -921,7 +921,7 @@ func (r *vrs1JoinRows) execGeneralWithMode(
 					fkBuf = dimFKCols[t]
 				}
 				pr := rows[src]
-				if isColNull(fkBuf, pr) {
+				if fkBuf.isNull(pr) {
 					rowOK = false
 					break
 				}

@@ -797,7 +797,7 @@ func (f *hnswFilterEval) match(docID uint64) bool {
 	if key == "" {
 		return false
 	}
-	raw, found, err := snapshotAppendRawForTable(f.table, f.snap, f.rawBuf[:0], byteview.Bytes(key))
+	raw, found, err := f.table.snapshotAppendRaw(f.snap, f.rawBuf[:0], byteview.Bytes(key))
 	f.rawBuf = raw
 	if err != nil {
 		f.err = err
@@ -987,7 +987,7 @@ func (c *conn) hnswQuerySource(
 		}
 		var found bool
 		var err error
-		document, found, err = snapshotAppendRawForTable(t, snap, document[:0], byteview.Bytes(key))
+		document, found, err = t.snapshotAppendRaw(snap, document[:0], byteview.Bytes(key))
 		if err != nil {
 			c.pointRaw = document
 			c.pointDocs.Reset()

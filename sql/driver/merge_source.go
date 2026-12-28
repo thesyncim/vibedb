@@ -72,7 +72,7 @@ func (s *MergeSource) Into(c *ClusterTableConstraints, env ExprEnv, maxDocumentB
 
 func (s *MergeSource) into(meta *tableMeta, schema *store.Schema, env ExprEnv, maxDocumentBytes int) {
 	s.meta, s.schema, s.env, s.maxBytes = meta, schema, env, maxDocumentBytes
-	s.triggers = hasTriggerActions(meta)
+	s.triggers = meta.hasTriggerActions()
 }
 
 // Each implements stmt.Source.
@@ -247,7 +247,7 @@ func (s *MergeSource) updated(cp *mergeClausePlan, doc, old []byte) ([]byte, err
 	if err := validateDocument(s.schema, doc, s.maxBytes, &s.tape); err != nil {
 		return nil, err
 	}
-	return doc, validateRowChecks(s.meta, doc, !s.triggers, s.env)
+	return doc, s.meta.validateRowChecks(doc, !s.triggers, s.env)
 }
 
 // assign evaluates an UPDATE clause's SET list.

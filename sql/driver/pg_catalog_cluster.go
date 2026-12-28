@@ -131,7 +131,7 @@ func snapshotPGCatalogFromInfoWithSequences(tables []TableInfo, views []ViewInfo
 
 		var pkPtrs []string
 		if !meta.isMaterializedView() {
-			pkPtrs = tablePrimaryKeyPointers(meta)
+			pkPtrs = meta.primaryKeyPointers()
 		}
 		pkSet.Reset()
 		pkSet.Reserve(len(pkPtrs))

@@ -93,7 +93,7 @@ func (plan *insertSelectPlan) pageStmt(c *conn) *stmt {
 // insertSelectStreamSourceShape reports whether the source can be paged
 // without consulting transaction state: one table or a supported join of
 // tables, none of them the target.
-func insertSelectStreamSourceShape(c *conn, target string, plan *insertSelectPlan) bool {
+func (c *conn) insertSelectStreamSourceShape(target string, plan *insertSelectPlan) bool {
 	if plan == nil || plan.snapshot != nil || plan.tree == nil {
 		return false
 	}
@@ -132,7 +132,7 @@ func (t *tx) insertSelectStreamable(
 		returning != nil && t.conn.triggerDepth > 0 ||
 		!txSpillSupported || t.ddl != nil || len(t.savepoints) >= maxSavepointFrames ||
 		state == nil || state.incarnation == nil || state.readCut != nil || state.pointBacked ||
-		!stagedCommitEligible(state.incarnation) {
+		!state.incarnation.stagedCommitEligible() {
 		return false
 	}
 	insert := statement.Tree().Insert
@@ -208,11 +208,11 @@ func assignsAny(action *sqlast.InsertConflictUpdate, meta *tableMeta, pointers [
 // VALUES, a source that reads the target or a temporary table) is evaluated
 // whole first and its cursor feeds the same sink.
 func (t *tx) insertSelectPaged(target string, plan *insertSelectPlan) bool {
-	if !insertSelectStreamSourceShape(t.conn, target, plan) {
+	if !t.conn.insertSelectStreamSourceShape(target, plan) {
 		return false
 	}
 	for i := range plan.tree.From {
-		source := t.tables[plan.tree.From[i].Name]
+		source := t.tables.get(plan.tree.From[i].Name)
 		if source == nil || source.snapshot == nil ||
 			source.incarnation != nil && source.incarnation.meta.isUnpopulatedMatView() {
 			return false
@@ -241,7 +241,7 @@ func (t *tx) streamInsertSelect(
 		return 0, err
 	}
 	insertSelectStreamed.Add(1)
-	defer func() { err = finishStatementMark(t, insertStreamMark, err) }()
+	defer func() { err = t.finishStatementMark(insertStreamMark, err) }()
 	frame := &t.savepoints[len(t.savepoints)-1]
 	c := t.conn
 	fullArgs := args
@@ -273,7 +273,7 @@ func (t *tx) streamInsertSelect(
 		s.exec = &query.Exec{Options: c.exec.Options}
 		if !isSyntheticRowID(state.primaryKey) {
 			s.extractKey = func(doc []byte) (string, error) {
-				return tableDocumentKey(state.incarnation, doc, state.limits.MaxKeyBytes)
+				return state.incarnation.documentKey(doc, state.limits.MaxKeyBytes)
 			}
 		}
 	}
@@ -318,7 +318,7 @@ func (t *tx) streamInsertSelect(
 		q := c.insertPages
 		q.ctx, q.step, q.args = ctx, plan.pageStmt(c), args
 		if len(plan.tree.From) == 1 {
-			q.disk = t.tables[plan.tree.From[0].Name]
+			q.disk = t.tables.get(plan.tree.From[0].Name)
 		}
 		err = q.drainInto(s)
 		if closeErr := q.Close(); err == nil {
@@ -502,7 +502,7 @@ func (t *tx) checkParents(ctx context.Context, state *txTable, mark *savepointTa
 	return validateForeignKeyRun(ctx, plan, state.name, meta, &state.writes, mark, &c.ingestSort, c.exec.Options.SpillBytes)
 }
 
-func finishStatementMark(t *tx, name string, err error) error {
+func (t *tx) finishStatementMark(name string, err error) error {
 	if err != nil {
 		if undo := t.rollbackToSavepoint(name); undo != nil {
 			err = errors.Join(err, undo)
@@ -539,12 +539,12 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 		return err
 	}
 	if s.actionMeta != nil {
-		document, err = rewriteTriggerRow(s.actionMeta, document, false, limits.MaxDocumentBytes)
+		document, err = s.actionMeta.rewriteTriggerRow(document, false, limits.MaxDocumentBytes)
 		if err != nil {
 			return err
 		}
 	}
-	if err := validateAfterBeforeRow(s.meta, document, c.sqlClock()); err != nil {
+	if err := s.meta.validateAfterBeforeRow(document, c.sqlClock()); err != nil {
 		return err
 	}
 	if s.placement != nil {
@@ -634,7 +634,7 @@ func (s *insertSelectStream) consume(cursor *query.Cursor) error {
 		if state.snapshot != nil && !state.truncated {
 			if s.upsert {
 				var found bool
-				s.raw, found, err = snapshotAppendRawForTable(state.incarnation, state.snapshot, s.raw[:0], byteview.Bytes(key))
+				s.raw, found, err = state.incarnation.snapshotAppendRaw(state.snapshot, s.raw[:0], byteview.Bytes(key))
 				if err != nil {
 					return err
 				}
@@ -758,8 +758,8 @@ func (c *conn) streamInsertTargetLocked(m *query.DMLStatement, prepared *stmt) b
 		return false
 	}
 	insert := m.Tree().Insert
-	t := d.tables[m.Table()]
-	if insert == nil || t == nil || t.meta == nil || !stagedCommitEligible(t) {
+	t := d.tables.get(m.Table())
+	if insert == nil || t == nil || t.meta == nil || !t.stagedCommitEligible() {
 		return false
 	}
 	return prepared.insertSource.statement != nil

@@ -209,7 +209,7 @@ func (c *conn) execMutationCoreContext(
 				}
 				return result{affected: dropped}, nil
 			case sqlast.AlterSeal:
-				t, ok := d.tables[alt.Table]
+				t, ok := d.tables.find(alt.Table)
 				if !ok {
 					if alt.TableIfExists {
 						return result{}, nil
@@ -290,13 +290,13 @@ func (d *database) createTableLockedContextJob(
 	if err := validateCatalogTableName(definition.Name); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE: %w", err)
 	}
-	if _, exists := d.tables[definition.Name]; exists {
+	if _, exists := d.tables.find(definition.Name); exists {
 		if definition.IfNotExists {
 			return result{}, nil
 		}
 		return nil, fmt.Errorf("%w: %q", ErrTableExists, definition.Name)
 	}
-	if _, exists := d.catalog.Views[definition.Name]; exists {
+	if _, exists := d.catalog.Views.find(definition.Name); exists {
 		if definition.IfNotExists {
 			return result{}, nil
 		}
@@ -304,10 +304,10 @@ func (d *database) createTableLockedContextJob(
 			"%w: relation %q is an ordinary view", ErrTableExists, definition.Name,
 		)
 	}
-	if _, exists := d.catalog.PropertyGraphs[definition.Name]; exists {
+	if _, exists := d.catalog.PropertyGraphs.find(definition.Name); exists {
 		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrTableExists, definition.Name)
 	}
-	if err := checkCatalogTableCount(len(d.tables) + 1); err != nil {
+	if err := checkCatalogTableCount(d.tables.len() + 1); err != nil {
 		return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w",
 			definition.Name, err)
 	}
@@ -418,7 +418,7 @@ func (d *database) createTableLockedContextJob(
 		checkSQLs = append(checkSQLs, sqlText)
 		checkNames = append(checkNames, name)
 	}
-	var createdSequences map[string]*sequenceMeta
+	var createdSequences *nameTable[*sequenceMeta]
 	if ct := statement.Tree().CreateTable; ct != nil {
 		var funcResolver func(string) bool
 		if d.wasmFuncs != nil && d.wasmFuncs.Count() > 0 {
@@ -509,14 +509,14 @@ func (d *database) createTableLockedContextJob(
 						if hasSeq {
 							colName := strings.TrimPrefix(string(ptrBuf), "/")
 							if createdSequences == nil {
-								createdSequences = make(map[string]*sequenceMeta)
+								createdSequences = newNameTable[*sequenceMeta](0)
 							}
 							seqName := d.allocateOwnedSequenceNameLocked(definition.Name, colName, createdSequences)
 							state, seqErr := columnSequence(col.Serial, col.IdentityOptions, definition.Name, colName)
 							if seqErr != nil {
 								return nil, seqErr
 							}
-							createdSequences[seqName] = &state
+							createdSequences.set(seqName, &state)
 							cm.identitySeq = seqName
 							if col.Serial != sqlast.SerialNone {
 								cm.defaultSQL = "nextval('" + escapeSQLSingleQuote(seqName) + "')"
@@ -600,8 +600,8 @@ func (d *database) createTableLockedContextJob(
 	if !hasNonEmptyString(checkNames) {
 		checkNames = nil
 	}
-	if len(createdSequences) > 0 {
-		if err := checkCatalogSequenceCount(len(d.catalog.Sequences) + len(createdSequences)); err != nil {
+	if createdSequences.len() > 0 {
+		if err := checkCatalogSequenceCount(d.catalog.Sequences.len() + createdSequences.len()); err != nil {
 			return nil, fmt.Errorf("vibedb: CREATE TABLE %q: %w", definition.Name, err)
 		}
 	}
@@ -718,7 +718,7 @@ func (d *database) createTableLockedContextJob(
 	if err := candidate.initColumnarLayout(); err != nil {
 		return nil, err
 	}
-	if err := durable.ValidateOptions(durableOptions(candidate)); err != nil {
+	if err := durable.ValidateOptions(candidate.durableOptions()); err != nil {
 		return nil, fmt.Errorf(
 			"vibedb: CREATE TABLE %q cannot be represented durably: %w",
 			definition.Name, err)
@@ -726,31 +726,31 @@ func (d *database) createTableLockedContextJob(
 	if err := contextCheckpoint(ctx); err != nil {
 		return nil, err
 	}
-	for seqName, seqMeta := range createdSequences {
-		d.catalog.Sequences[seqName] = seqMeta
+	for seqName, seqMeta := range createdSequences.all {
+		d.catalog.Sequences.set(seqName, seqMeta)
 	}
-	d.catalog.Tables[definition.Name] = meta
-	d.tables[definition.Name] = candidate
+	d.catalog.Tables.set(definition.Name, meta)
+	d.tables.set(definition.Name, candidate)
 	if published, err := d.persistCatalogJobLocked(jobID); err != nil {
 		if !published {
-			for seqName := range createdSequences {
-				delete(d.catalog.Sequences, seqName)
+			for seqName := range createdSequences.all {
+				d.catalog.Sequences.remove(seqName)
 			}
-			delete(d.catalog.Tables, definition.Name)
-			delete(d.tables, definition.Name)
+			d.catalog.Tables.remove(definition.Name)
+			d.tables.remove(definition.Name)
 		} else {
-			for seqName, seqMeta := range createdSequences {
+			for seqName, seqMeta := range createdSequences.all {
 				d.installSequence(seqName, *seqMeta)
 			}
 			d.advanceLayoutEpochLocked()
 		}
 		return nil, err
 	}
-	for seqName, seqMeta := range createdSequences {
+	for seqName, seqMeta := range createdSequences.all {
 		d.installSequence(seqName, *seqMeta)
 	}
 	if ct := statement.Tree().CreateTable; ct != nil && len(ct.Excludes) > 0 {
-		if err := d.registerTableExcludeConstraintsLocked(definition.Name, d.tables[definition.Name], ct.Excludes); err != nil {
+		if err := d.registerTableExcludeConstraintsLocked(definition.Name, d.tables.get(definition.Name), ct.Excludes); err != nil {
 			return nil, err
 		}
 	}
@@ -824,7 +824,7 @@ func (c *conn) resetColScratch() {
 	}
 }
 
-func tableMutationLimits(t *table) (durable.Options, error) {
+func (t *table) mutationLimits() (durable.Options, error) {
 	if t.collection != nil {
 		return durable.Options{
 			MaxKeyBytes:       t.collection.MaxKeyBytes(),
@@ -833,7 +833,7 @@ func tableMutationLimits(t *table) (durable.Options, error) {
 			MaxBatchBytes:     t.collection.MaxBatchBytes(),
 		}, nil
 	}
-	return durable.NormalizeOptions(durableOptions(t))
+	return durable.NormalizeOptions(t.durableOptions())
 }
 
 func operandDocument(statement *query.DMLStatement, operand sqlast.Operand, args []any) ([]byte, error) {
@@ -956,7 +956,7 @@ func operandValueWithValidation(
 		// JSON clients send the literal 'null' for nil maps and slices.
 		// Resolve it before encoding the row. At document level it would
 		// be indistinguishable from an existing JSON string containing null.
-		if operand.Text == "null" && isJSONColumn(meta, column) {
+		if operand.Text == "null" && meta.isJSONColumn(column) {
 			return nil, nil
 		}
 		if validateUTF8 && !utf8.ValidString(operand.Text) {
@@ -974,7 +974,7 @@ func operandValueWithValidation(
 	return nil, errors.New("vibedb: flat INSERT values must be JSON scalars or placeholders")
 }
 
-func tableDocumentKey(t *table, document []byte, maxKeyBytes int) (string, error) {
+func (t *table) documentKey(document []byte, maxKeyBytes int) (string, error) {
 	if len(t.primaries) <= 1 {
 		return documentKey(document, t.meta.PrimaryKey, t.primary, maxKeyBytes)
 	}

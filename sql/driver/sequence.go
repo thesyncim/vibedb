@@ -22,7 +22,7 @@ type connSequences struct{ *conn }
 func (c connSequences) Sequence(name string, write bool) (*sequence.Sequence, error) {
 	name = normalizeSequenceName(name)
 	if c.temps != nil {
-		if seq := c.temps.sequences[name]; seq != nil {
+		if seq := c.temps.sequences.get(name); seq != nil {
 			if write && c.memory != nil && c.isReadOnlyTx() {
 				return nil, ErrReadOnlyTransaction
 			}
@@ -160,17 +160,17 @@ func (c *conn) execSequenceDDL(ctx context.Context, ddl *preparedSequenceDDL) (s
 		return nil, err
 	}
 	names := sequenceNamespace{
-		sequence: func(name string) bool { return d.catalog.Sequences[name] != nil },
+		sequence: func(name string) bool { return d.catalog.Sequences.get(name) != nil },
 		relation: func(name string) string {
-			return relationKind(d.tables[name] != nil, d.catalog.Views[name] != nil, d.catalog.PropertyGraphs[name] != nil)
+			return relationKind(d.tables.get(name) != nil, d.catalog.Views.get(name) != nil, d.catalog.PropertyGraphs.get(name) != nil)
 		},
 		table: func(name string) (*tableMeta, bool) {
-			if t := d.tables[name]; t != nil {
+			if t := d.tables.get(name); t != nil {
 				return t.meta, true
 			}
 			return nil, false
 		},
-		count: len(d.catalog.Sequences),
+		count: d.catalog.Sequences.len(),
 	}
 	name, found, err := names.resolve(ddl)
 	if err != nil {
@@ -198,14 +198,14 @@ func (c *conn) execSequenceDDL(ctx context.Context, ddl *preparedSequenceDDL) (s
 			return result{}, nil
 		}
 		opts := ddl.alter.Options
-		if err := names.checkOwnerChange(name, d.catalog.Sequences[name].OwnerTable, opts); err != nil {
+		if err := names.checkOwnerChange(name, d.catalog.Sequences.get(name).OwnerTable, opts); err != nil {
 			return nil, err
 		}
 		if err := d.changeSequenceLocked(name, func(s sequence.State) (sequence.State, error) { return s.Alter(opts) }); err != nil {
 			return nil, err
 		}
 	default:
-		for table, t := range d.tables {
+		for table, t := range d.tables.all {
 			if err := checkSequenceUnused(name, table, t.meta); err != nil {
 				return nil, err
 			}
@@ -220,19 +220,19 @@ func (c *conn) execSequenceDDL(ctx context.Context, ddl *preparedSequenceDDL) (s
 // putSequenceMetaLocked writes a catalog in which name has definition meta,
 // or none if meta is nil, and creates or drops the live sequence with it.
 func (d *database) putSequenceMetaLocked(name string, meta *sequenceMeta) error {
-	prior := d.catalog.Sequences[name]
+	prior := d.catalog.Sequences.get(name)
 	pending := d.catalogWritePending
 	if meta != nil {
-		d.catalog.Sequences[name] = meta
+		d.catalog.Sequences.set(name, meta)
 	} else {
-		delete(d.catalog.Sequences, name)
+		d.catalog.Sequences.remove(name)
 	}
 	published, err := d.persistCatalogLocked()
 	if err != nil && !published {
 		if prior != nil {
-			d.catalog.Sequences[name] = prior
+			d.catalog.Sequences.set(name, prior)
 		} else {
-			delete(d.catalog.Sequences, name)
+			d.catalog.Sequences.remove(name)
 		}
 		d.catalogWritePending = pending
 		return err
@@ -250,7 +250,7 @@ func (d *database) putSequenceMetaLocked(name string, meta *sequenceMeta) error 
 // changeSequenceLocked replaces a sequence's definition and position. No
 // value is drawn meanwhile.
 func (d *database) changeSequenceLocked(name string, change func(sequence.State) (sequence.State, error)) error {
-	seq, meta := d.sequence(name), d.catalog.Sequences[name]
+	seq, meta := d.sequence(name), d.catalog.Sequences.get(name)
 	if seq == nil || meta == nil {
 		return fmt.Errorf("%w: %q", ErrSequenceNotFound, name)
 	}
@@ -264,7 +264,7 @@ func (d *database) changeSequenceLocked(name string, change func(sequence.State)
 	}
 	state.Version = sequence.NewID()
 	err = d.putSequenceMetaLocked(name, &state)
-	if d.catalog.Sequences[name] == &state {
+	if d.catalog.Sequences.get(name) == &state {
 		seq.Reset(state)
 	}
 	return err
@@ -274,7 +274,7 @@ func (d *database) changeSequenceLocked(name string, change func(sequence.State)
 // sequences the tables in targetSet own.
 func (d *database) restartOwnedSequencesLockedContext(ctx context.Context, targetSet *bytemap.Set) error {
 	var names []string
-	for name, meta := range d.catalog.Sequences {
+	for name, meta := range d.catalog.Sequences.all {
 		if meta.OwnerTable != "" && targetSet.HasString(meta.OwnerTable) {
 			names = append(names, name)
 		}
@@ -436,9 +436,9 @@ func columnSequenceName(table, column string, taken func(string) bool) string {
 	return name
 }
 
-func (d *database) allocateOwnedSequenceNameLocked(table, column string, pending map[string]*sequenceMeta) string {
+func (d *database) allocateOwnedSequenceNameLocked(table, column string, pending *nameTable[*sequenceMeta]) string {
 	return columnSequenceName(table, column, func(name string) bool {
-		return pending[name] != nil || d.catalog.Sequences[name] != nil || d.tables[name] != nil || d.catalog.Views[name] != nil
+		return pending.get(name) != nil || d.catalog.Sequences.get(name) != nil || d.tables.get(name) != nil || d.catalog.Views.get(name) != nil
 	})
 }
 

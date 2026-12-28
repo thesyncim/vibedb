@@ -30,7 +30,7 @@ func (c *conn) execCreateTableAsSelect(
 		if c.tx != nil && c.tx.ddl != nil {
 			_, exists = c.tx.shadowTableLocked(ct.Table)
 		} else {
-			_, exists = c.db.tables[ct.Table]
+			_, exists = c.db.tables.find(ct.Table)
 		}
 		c.db.mu.RUnlock()
 		if exists {

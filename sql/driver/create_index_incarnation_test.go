@@ -65,7 +65,7 @@ func TestCreateIndexRejectsReplacedStorageIncarnation(t *testing.T) {
 	prepareIncarnationTable(t, database)
 
 	database.mu.RLock()
-	oldTable := database.tables["docs"]
+	oldTable := database.tables.get("docs")
 	oldSnapshot, err := oldTable.collection.Snapshot()
 	database.mu.RUnlock()
 	if err != nil {
@@ -99,7 +99,7 @@ func TestCreateIndexRejectsReplacedStorageIncarnation(t *testing.T) {
 
 	database.mu.Lock()
 	err = database.truncateTableStorageLockedContext(context.Background(), "docs")
-	currentTable := database.tables["docs"]
+	currentTable := database.tables.get("docs")
 	database.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)

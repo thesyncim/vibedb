@@ -18,7 +18,7 @@ func TestReplicatedReadReuseLayoutTokensOutliveEpochs(t *testing.T) {
 	seen := make(map[*catalogLayoutIdentity]bool)
 	for i := 0; i < 4096; i++ {
 		epoch := newCatalogLayoutEpoch(nil, nil)
-		token := layoutIdentityToken(epoch)
+		token := epoch.identityToken()
 		if token == nil || seen[token] {
 			t.Fatal("a live cache identity was reused for a different epoch")
 		}
@@ -72,7 +72,7 @@ func TestReplicatedReadReusePreparationOwnsSourceAndAccountsObjects(t *testing.T
 		t.Fatal(err)
 	}
 	slot := &replicatedReadReuseSlot{reader: reader, prepared: prepared}
-	got, ok := retainedReplicatedReadSlotBytes(slot)
+	got, ok := slot.retainedBytes()
 	if !ok {
 		t.Fatal("restricted preparation was not accountable")
 	}
@@ -96,7 +96,7 @@ func TestReplicatedReadReusePreparationOwnsSourceAndAccountsObjects(t *testing.T
 	}
 	before := got
 	statement.paramPositions = make([]int, 0, 1024)
-	got, ok = retainedReplicatedReadSlotBytes(slot)
+	got, ok = slot.retainedBytes()
 	if !ok || got-before != int64(1024*unsafe.Sizeof(int(0))) {
 		t.Fatalf("capacity accounting delta=%d, accepted=%v", got-before, ok)
 	}

@@ -497,7 +497,7 @@ func matchSemiJoinFTSTopKPlan(sel *sqlast.SelectStmt) (complexRouterPlan, bool) 
 	if !matchSemiJoinFTSExists(existsExpr.Subquery, sj) {
 		return p, false
 	}
-	if !compileSemiJoinPointers(sj) {
+	if !sj.compilePointers() {
 		return p, false
 	}
 	sj.queryKey = buildSemiJoinQueryKey(sj)
@@ -575,7 +575,7 @@ func matchSemiJoinFTSExists(sub *sqlast.SelectStmt, sj *semiJoinFTSPlan) bool {
 	return hasScope && hasJoin && hasKey
 }
 
-func compileSemiJoinPointers(sj *semiJoinFTSPlan) bool {
+func (sj *semiJoinFTSPlan) compilePointers() bool {
 	var err error
 	if sj.pScopePtr, err = vibejson.CompilePointer("/" + sj.scopeCol); err != nil {
 		return false

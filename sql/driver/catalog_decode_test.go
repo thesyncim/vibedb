@@ -108,9 +108,9 @@ func TestCatalogDecoderRejectsUnknownAndDuplicateMembers(t *testing.T) {
 func TestCatalogDecoderAcceptsCanonicalEncoding(t *testing.T) {
 	input := catalogFile{
 		Version: catalogVersion,
-		Tables: map[string]*tableMeta{
+		Tables: testNameTable(map[string]*tableMeta{
 			"docs": boundedCatalogTableMeta(false),
-		},
+		}),
 	}
 	raw, err := json.Marshal(input)
 	if err != nil {
@@ -121,9 +121,9 @@ func TestCatalogDecoderAcceptsCanonicalEncoding(t *testing.T) {
 		t.Fatalf("decode canonical catalog: %v", err)
 	}
 	if decoded.Version != input.Version ||
-		len(decoded.Tables) != 1 ||
-		decoded.Tables["docs"] == nil ||
-		decoded.Tables["docs"].PrimaryKey != "/id" {
+		decoded.Tables.len() != 1 ||
+		decoded.Tables.get("docs") == nil ||
+		decoded.Tables.get("docs").PrimaryKey != "/id" {
 		t.Fatalf("decoded canonical catalog = %#v", decoded)
 	}
 }

@@ -97,7 +97,7 @@ func TestReplicatedSchemaDDLTargetBuildsIndexedAndTruncatedImages(t *testing.T) 
 				t.Fatal("DDL changed durable request or logical shard identity")
 			}
 			if test.name == "alter-add-column" {
-				columns := tableInfoFromMeta("docs", catalog.Tables["docs"]).Columns
+				columns := tableInfoFromMeta("docs", catalog.Tables.get("docs")).Columns
 				if len(columns) != 2 || columns[0].Path != "/department" || columns[0].Required ||
 					columns[1].Path != "/id" || !columns[1].Required {
 					t.Fatalf("ALTER target columns = %+v", columns)
@@ -125,7 +125,7 @@ func TestReplicatedSchemaDDLTargetBuildsIndexedAndTruncatedImages(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			collection, err := durable.Open(file, durableOptions(&table{meta: catalog.Tables["docs"]}))
+			collection, err := durable.Open(file, (&table{meta: catalog.Tables.get("docs")}).durableOptions())
 			if err != nil {
 				file.Close()
 				t.Fatal(err)
@@ -457,7 +457,7 @@ func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
 			t.Fatal(err)
 		}
 		var gotDefault string
-		for _, f := range cat.Tables["docs"].Schema.Fields {
+		for _, f := range cat.Tables.get("docs").Schema.Fields {
 			if f.Path == "/note" {
 				gotDefault = f.DefaultSQL
 			}
@@ -473,7 +473,7 @@ func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, f := range cat2.Tables["docs"].Schema.Fields {
+		for _, f := range cat2.Tables.get("docs").Schema.Fields {
 			if f.Path == "/score" && f.Required {
 				t.Fatalf("DROP NOT NULL left score Required=true")
 			}
@@ -518,11 +518,11 @@ func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(cat.Tables["docs"].Checks) != 1 || cat.Tables["docs"].Checks[0] != "score > 0" {
-			t.Fatalf("Checks = %q, want [score > 0]", cat.Tables["docs"].Checks)
+		if len(cat.Tables.get("docs").Checks) != 1 || cat.Tables.get("docs").Checks[0] != "score > 0" {
+			t.Fatalf("Checks = %q, want [score > 0]", cat.Tables.get("docs").Checks)
 		}
-		if len(cat.Tables["docs"].CheckNames) != 1 || cat.Tables["docs"].CheckNames[0] != "pos" {
-			t.Fatalf("CheckNames = %q, want [pos]", cat.Tables["docs"].CheckNames)
+		if len(cat.Tables.get("docs").CheckNames) != 1 || cat.Tables.get("docs").CheckNames[0] != "pos" {
+			t.Fatalf("CheckNames = %q, want [pos]", cat.Tables.get("docs").CheckNames)
 		}
 	})
 
@@ -540,8 +540,8 @@ func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(cat.Tables["docs"].Checks) != 1 || cat.Tables["docs"].Checks[0] != "score >= 0" {
-			t.Fatalf("Checks after DROP chk_max = %q, want [score >= 0]", cat.Tables["docs"].Checks)
+		if len(cat.Tables.get("docs").Checks) != 1 || cat.Tables.get("docs").Checks[0] != "score >= 0" {
+			t.Fatalf("Checks after DROP chk_max = %q, want [score >= 0]", cat.Tables.get("docs").Checks)
 		}
 		// Drop inline column CHECK by name.
 		target2, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs DROP CONSTRAINT chk_inline`)
@@ -552,8 +552,8 @@ func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(cat2.Tables["docs"].Checks) != 1 || cat2.Tables["docs"].Checks[0] != "score <= 100" {
-			t.Fatalf("Checks after DROP chk_inline = %q, want [score <= 100]", cat2.Tables["docs"].Checks)
+		if len(cat2.Tables.get("docs").Checks) != 1 || cat2.Tables.get("docs").Checks[0] != "score <= 100" {
+			t.Fatalf("Checks after DROP chk_inline = %q, want [score <= 100]", cat2.Tables.get("docs").Checks)
 		}
 		// Drop inline REFERENCES FK by unified name <table>_<col>_fkey.
 		target3, err := claim.BuildReplicatedSchemaDDLTarget(t.Context(), claim.Applied(), `ALTER TABLE docs DROP CONSTRAINT docs_parent_id_fkey`)
@@ -564,8 +564,8 @@ func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(cat3.Tables["docs"].ForeignKeys) != 0 {
-			t.Fatalf("ForeignKeys after DROP docs_parent_id_fkey = %+v, want empty", cat3.Tables["docs"].ForeignKeys)
+		if len(cat3.Tables.get("docs").ForeignKeys) != 0 {
+			t.Fatalf("ForeignKeys after DROP docs_parent_id_fkey = %+v, want empty", cat3.Tables.get("docs").ForeignKeys)
 		}
 	})
 
@@ -585,7 +585,7 @@ func TestReplicatedSchemaDDLTargetExpandedAlterTable(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, f := range cat.Tables["docs"].Schema.Fields {
+		for _, f := range cat.Tables.get("docs").Schema.Fields {
 			if f.Path == "/extra" {
 				t.Fatal("DROP COLUMN left /extra in schema")
 			}

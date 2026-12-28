@@ -197,7 +197,7 @@ func TestVRS1LiveSQLParityAndInvalidation(t *testing.T) {
 			}
 			// Live VRS1 stays active via delta overlay (vcs1) or auto-rebuilt base (columnar).
 			db.connector.db.mu.RLock()
-			col := db.connector.db.tables["events"].collection
+			col := db.connector.db.tables.get("events").collection
 			db.connector.db.mu.RUnlock()
 			liveIdx, liveDelta, liveOK := col.AttachedVRS1LiveWithDelta()
 			liveRows := 0

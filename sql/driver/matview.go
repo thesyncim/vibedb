@@ -167,7 +167,7 @@ func (c *conn) buildMaterializedView(ctx context.Context, candidate *table) (*ma
 	err := sqldriver.ErrBadConn
 	if !d.closed {
 		if meta.Storage, err = d.newStorageIdentityLocked(); err == nil {
-			if err = durable.ValidateOptions(durableOptions(candidate)); err == nil {
+			if err = durable.ValidateOptions(candidate.durableOptions()); err == nil {
 				err = d.ensureDataDir()
 			}
 		}
@@ -182,7 +182,7 @@ func (c *conn) buildMaterializedView(ctx context.Context, candidate *table) (*ma
 		return nil, err
 	}
 	b := &matViewStore{table: candidate, file: file, path: file.Name()}
-	b.collection, err = durable.Create(file, durableOptions(candidate))
+	b.collection, err = durable.Create(file, candidate.durableOptions())
 	if err == nil && meta.MaterializedView.Populated {
 		err = c.fillMaterializedView(ctx, b)
 	}
@@ -234,7 +234,7 @@ func (b *matViewStore) publishLocked(d *database) error {
 		return errors.Join(err, b.discardLocked(d))
 	}
 	file, collection, err := d.publishTableStorageLocked(
-		b.path, path, b.file, b.collection, durableOptions(b.table),
+		b.path, path, b.file, b.collection, b.table.durableOptions(),
 	)
 	if err != nil {
 		return fmt.Errorf("vibedb: publish materialized view SQL storage: %w", err)
@@ -283,7 +283,7 @@ func (c *conn) execCreateMaterializedView(
 		c.db.mu.RUnlock()
 		return nil, sqldriver.ErrBadConn
 	}
-	if t, exists := c.db.tables[name]; exists {
+	if t, exists := c.db.tables.find(name); exists {
 		c.db.mu.RUnlock()
 		if t.meta.isMaterializedView() && definition.IfNotExists {
 			return result{}, nil
@@ -293,11 +293,11 @@ func (c *conn) execCreateMaterializedView(
 		}
 		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
 	}
-	if _, exists := c.db.catalog.Views[name]; exists {
+	if _, exists := c.db.catalog.Views.find(name); exists {
 		c.db.mu.RUnlock()
 		return nil, fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
 	}
-	if _, exists := c.db.catalog.PropertyGraphs[name]; exists {
+	if _, exists := c.db.catalog.PropertyGraphs.find(name); exists {
 		c.db.mu.RUnlock()
 		return nil, fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
 	}
@@ -318,8 +318,8 @@ func (c *conn) execCreateMaterializedView(
 		PrimaryKey: matViewPrimaryKey,
 		MaterializedView: &materializedViewMeta{
 			Query:     strings.Clone(definition.QuerySQL),
-			Columns:   cloneStrings(definition.Columns),
-			Outputs:   cloneStrings(validated.Outputs),
+			Columns:   cloneStringSlice(definition.Columns),
+			Outputs:   cloneStringSlice(validated.Outputs),
 			Populated: !definition.WithNoData,
 		},
 	}
@@ -333,7 +333,7 @@ func (c *conn) execCreateMaterializedView(
 	defer c.db.mu.Unlock()
 	if err := c.db.checkNewMaterializedViewLocked(ctx, name); err != nil {
 		err = errors.Join(err, built.discardLocked(c.db))
-		if t := c.db.tables[name]; t != nil && t.meta.isMaterializedView() && definition.IfNotExists && errors.Is(err, ErrMaterializedViewExists) {
+		if t := c.db.tables.get(name); t != nil && t.meta.isMaterializedView() && definition.IfNotExists && errors.Is(err, ErrMaterializedViewExists) {
 			return result{}, nil
 		}
 		return nil, err
@@ -357,12 +357,12 @@ func (c *conn) execCreateMaterializedView(
 	}
 
 	previousPending := c.db.catalogWritePending
-	c.db.catalog.Tables[name] = meta
-	c.db.tables[name] = candidate
+	c.db.catalog.Tables.set(name, meta)
+	c.db.tables.set(name, candidate)
 	published, persistErr := c.db.persistCatalogLocked()
 	if persistErr != nil && !published {
-		delete(c.db.catalog.Tables, name)
-		delete(c.db.tables, name)
+		c.db.catalog.Tables.remove(name)
+		c.db.tables.remove(name)
 		c.db.catalogWritePending = previousPending
 		var detachErr error
 		if adopted {
@@ -400,16 +400,16 @@ func (d *database) checkNewMaterializedViewLocked(ctx context.Context, name stri
 	if err := contextCheckpoint(ctx); err != nil {
 		return err
 	}
-	if _, exists := d.tables[name]; exists {
+	if _, exists := d.tables.find(name); exists {
 		return fmt.Errorf("%w: %q", ErrMaterializedViewExists, name)
 	}
-	if _, exists := d.catalog.Views[name]; exists {
+	if _, exists := d.catalog.Views.find(name); exists {
 		return fmt.Errorf("%w: relation %q is a view", ErrMaterializedViewExists, name)
 	}
-	if _, exists := d.catalog.PropertyGraphs[name]; exists {
+	if _, exists := d.catalog.PropertyGraphs.find(name); exists {
 		return fmt.Errorf("%w: relation %q is a property graph", ErrMaterializedViewExists, name)
 	}
-	if len(d.tables)+1 > maxCatalogTables {
+	if d.tables.len()+1 > maxCatalogTables {
 		return fmt.Errorf("%w: maximum is %d", ErrTooManyTables, maxCatalogTables)
 	}
 	return nil
@@ -443,7 +443,7 @@ func (c *conn) refreshMaterializedView(ctx context.Context, refresh *sqlast.Refr
 		d.mu.RUnlock()
 		return false, err
 	}
-	meta := cloneTableMeta(old.meta)
+	meta := old.meta.clone()
 	d.mu.RUnlock()
 	meta.Materialized = false
 	meta.MaterializedView.Populated = !refresh.WithNoData
@@ -483,10 +483,10 @@ func (d *database) refreshTargetLocked(refresh *sqlast.RefreshMaterializedViewSt
 	if d.closed {
 		return nil, sqldriver.ErrBadConn
 	}
-	if _, viewExists := d.catalog.Views[refresh.Name]; viewExists {
+	if _, viewExists := d.catalog.Views.find(refresh.Name); viewExists {
 		return nil, wrongRefreshMaterializedViewObjectType(refresh.Name, refresh.Pos, "view")
 	}
-	t := d.tables[refresh.Name]
+	t := d.tables.get(refresh.Name)
 	if t == nil {
 		return nil, fmt.Errorf("%w: %q", ErrMaterializedViewNotFound, refresh.Name)
 	}
@@ -552,12 +552,12 @@ func (d *database) replaceMaterializedViewLocked(ctx context.Context, name strin
 		adoptedCandidate = true
 	}
 
-	oldMeta := d.catalog.Tables[name]
+	oldMeta := d.catalog.Tables.get(name)
 	oldPath := d.tablePathForMeta(oldMeta)
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
-	d.catalog.Tables[name] = meta
-	d.tables[name] = candidate
+	d.catalog.Tables.set(name, meta)
+	d.tables.set(name, candidate)
 	if retire {
 		d.retired = append(d.retired, retiredTable{
 			name: name, path: oldPath,
@@ -567,8 +567,8 @@ func (d *database) replaceMaterializedViewLocked(ctx context.Context, name strin
 	}
 	published, persistErr := d.persistCatalogLocked()
 	if persistErr != nil && !published {
-		d.catalog.Tables[name] = oldMeta
-		d.tables[name] = old
+		d.catalog.Tables.set(name, oldMeta)
+		d.tables.set(name, old)
 		d.retired = d.retired[:retiredBefore]
 		d.catalogWritePending = previousPending
 		var candidateDetachErr error
@@ -610,9 +610,9 @@ func (d *database) dropMaterializedViewLocked(
 		return nil, fmt.Errorf("vibedb: missing DROP MATERIALIZED VIEW descriptor")
 	}
 	name := drop.Name
-	t, exists := d.tables[name]
+	t, exists := d.tables.find(name)
 	if !exists {
-		if _, viewExists := d.catalog.Views[name]; viewExists {
+		if _, viewExists := d.catalog.Views.find(name); viewExists {
 			return nil, wrongDropMaterializedViewObjectType(name, drop.Pos, "view")
 		}
 		if drop.IfExists {
@@ -653,12 +653,12 @@ func (d *database) dropMaterializedViewLocked(
 	}
 	previousPending := d.catalogWritePending
 	retiredBefore := len(d.retired)
-	meta := d.catalog.Tables[name]
+	meta := d.catalog.Tables.get(name)
 	storagePath := d.tablePathForMeta(meta)
 	savedGrants := cloneCatalogGrants(d.catalog.Grants)
 	grantsChanged := d.removeObjectGrantsLocked(name)
-	delete(d.catalog.Tables, name)
-	delete(d.tables, name)
+	d.catalog.Tables.remove(name)
+	d.tables.remove(name)
 	if retire {
 		d.retired = append(d.retired, retiredTable{
 			name: name, path: storagePath,
@@ -671,8 +671,8 @@ func (d *database) dropMaterializedViewLocked(
 		if grantsChanged {
 			d.catalog.Grants = savedGrants
 		}
-		d.catalog.Tables[name] = meta
-		d.tables[name] = t
+		d.catalog.Tables.set(name, meta)
+		d.tables.set(name, t)
 		d.retired = d.retired[:retiredBefore]
 		d.catalogWritePending = previousPending
 		var adoptErr error

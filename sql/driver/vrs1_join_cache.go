@@ -114,7 +114,7 @@ func (fc *vrs1FactColCache) liveCol(delta *durable.VRS1DeltaOverlay, col int, ki
 			break
 		}
 		// This reader holds an overlay from before a renumbering.
-		return extendVRS1Col(base, delta, fc.owner.RowCount, 0, col), nil
+		return base.extend(delta, fc.owner.RowCount, 0, col), nil
 	}
 	if idx < 0 {
 		idx = len(fc.live)
@@ -122,14 +122,14 @@ func (fc *vrs1FactColCache) liveCol(delta *durable.VRS1DeltaOverlay, col int, ki
 	}
 	lc := &fc.live[idx]
 	if delta.RowCount > lc.rows {
-		lc.view = extendVRS1Col(lc.view, delta, fc.owner.RowCount, lc.rows, col)
+		lc.view = lc.view.extend(delta, fc.owner.RowCount, lc.rows, col)
 		lc.rows = delta.RowCount
 	}
 	return lc.view, nil
 }
 
-// extendVRS1Col appends overlay rows from onward to a view that ends there.
-func extendVRS1Col(view *vrs1ColBuf, delta *durable.VRS1DeltaOverlay, baseRows, from, col int) *vrs1ColBuf {
+// extend appends overlay rows from onward to a view that ends there.
+func (view *vrs1ColBuf) extend(delta *durable.VRS1DeltaOverlay, baseRows, from, col int) *vrs1ColBuf {
 	next := *view
 	switch view.kind {
 	case durable.TypedColInt64, durable.TypedColTimestamp:
@@ -312,7 +312,7 @@ func (dt *vrs1DimTable) withDelta(delta *durable.VRS1DeltaOverlay) (*vrs1DimTabl
 	}
 	for r := range delta.RowCount {
 		row := dt.rowCount + r
-		if delta.RowDead(r) || isColNull(keys, row) {
+		if delta.RowDead(r) || keys.isNull(row) {
 			continue
 		}
 		key := keys.ints[row]
@@ -626,7 +626,7 @@ func buildVRS1CollapsedDims(plan *vrs1JoinPlan, dimTables [vrs1JoinMaxTables]*vr
 		for t := 2; t < plan.numTables; t++ {
 			fkBuf := fkCols[t]
 			pr := rows[plan.tables[t].joinLeft]
-			if isColNull(fkBuf, pr) {
+			if fkBuf.isNull(pr) {
 				ok = false
 				break
 			}

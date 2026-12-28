@@ -670,14 +670,14 @@ func BenchmarkRBACCheckParallel(b *testing.B) {
 	defer d.closeTerminal()
 
 	d.mu.Lock()
-	d.catalog.Roles = map[string]*roleMeta{
+	d.catalog.Roles = testNameTable(map[string]*roleMeta{
 		"base":   {Login: false},
 		"reader": {Login: true, InRoles: []string{"base"}},
 		"admin":  {Superuser: true, Login: true},
-	}
-	d.catalog.Grants = map[string]map[string]uint8{
+	})
+	d.catalog.Grants = testGrants(map[string]map[string]uint8{
 		"base": {"docs": uint8(sqlast.PrivSelect | sqlast.PrivInsert)},
-	}
+	})
 	d.publishRBACSnapshotLocked()
 	d.mu.Unlock()
 

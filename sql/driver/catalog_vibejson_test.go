@@ -13,12 +13,12 @@ import (
 
 func testCanonicalCatalogImage(t testing.TB) []byte {
 	t.Helper()
-	catalog := catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{
+	catalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{
 		"zeta":  {PrimaryKey: "/id", Storage: "zeta-0000000000000001"},
 		"alpha": {PrimaryKey: "/key", Indexes: []indexMeta{{Name: "by_kind", Paths: []string{"/kind"}}}},
-	}, Views: map[string]*viewMeta{
+	}), Views: testNameTable(map[string]*viewMeta{
 		"active": {Query: "SELECT id FROM zeta", Outputs: []string{"id"}, TableDependencies: []string{"zeta"}},
-	}, ShardStore: &ShardStoreIdentity{
+	}), ShardStore: &ShardStoreIdentity{
 		Distribution: "catalog-distribution", Shard: "catalog-shard",
 		AllocationGeneration: 1, LogID: [16]byte{1},
 	}}
@@ -40,7 +40,7 @@ func TestCatalogVibeJSONCanonicalOwnershipAndTrailingRejection(t *testing.T) {
 	for i := range raw {
 		raw[i] = ' '
 	}
-	if got := catalogFile(decoded).Tables["alpha"].PrimaryKey; got != "/key" {
+	if got := catalogFile(decoded).Tables.get("alpha").PrimaryKey; got != "/key" {
 		t.Fatalf("decoded catalog aliases caller bytes: %q", got)
 	}
 	if got := catalogFile(decoded).ShardStore.Distribution; got != "catalog-distribution" {
@@ -119,10 +119,10 @@ func TestCatalogVibeJSONRejectsNullVersionDirectly(t *testing.T) {
 }
 
 func representativeLargeCatalog() catalogFile {
-	catalog := catalogFile{Version: catalogVersion, Tables: make(map[string]*tableMeta, 128)}
+	catalog := catalogFile{Version: catalogVersion, Tables: newNameTable[*tableMeta](128)}
 	for i := 0; i < 128; i++ {
 		name := fmt.Sprintf("table_%03d", i)
-		catalog.Tables[name] = &tableMeta{PrimaryKey: "/id", Indexes: []indexMeta{{Name: "by_payload", Paths: []string{"/payload", "/kind"}}}, Storage: name + "-0000000000000001", Materialized: true}
+		catalog.Tables.set(name, &tableMeta{PrimaryKey: "/id", Indexes: []indexMeta{{Name: "by_payload", Paths: []string{"/payload", "/kind"}}}, Storage: name + "-0000000000000001", Materialized: true})
 	}
 	return catalog
 }
@@ -137,7 +137,7 @@ func TestCatalogVibeEncoderUsesCallerCapacityAndRejectsMalformedNestedMetadata(t
 	if encodeErr != nil || len(raw) == 0 || cap(raw) != bound {
 		t.Fatalf("catalog encoder did not retain caller capacity: bytes=%d cap=%d bound=%d err=%v", len(raw), cap(raw), bound, encodeErr)
 	}
-	malformed := catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{}, ReplicatedShardStore: &ReplicatedShardStoreIdentity{Format: ReplicatedShardStoreFormat, RelationCount: 2}}
+	malformed := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{}), ReplicatedShardStore: &ReplicatedShardStoreIdentity{Format: ReplicatedShardStoreFormat, RelationCount: 2}}
 	deferred := func() (raw []byte, err error, recovered any) {
 		defer func() { recovered = recover() }()
 		raw, err = malformed.MarshalJSON()
@@ -218,12 +218,12 @@ func BenchmarkCatalogVibeJSON(b *testing.B) {
 // as an exact one and changed the replicated base relation's index digest,
 // so an online tin index build failed its own catalog image validation.
 func TestCatalogVibeJSONKeepsIndexMethod(t *testing.T) {
-	catalog := catalogFile{Version: catalogVersion, Tables: map[string]*tableMeta{
+	catalog := catalogFile{Version: catalogVersion, Tables: testNameTable(map[string]*tableMeta{
 		"stations": {PrimaryKey: "/id", Indexes: []indexMeta{
 			{Name: "by_code", Paths: []string{"/code"}, Unique: true},
 			{Name: "by_guide", Paths: []string{"/guide"}, Method: indexMethodTin},
 		}},
-	}}
+	})}
 	encoded := catalogFileVibe(catalog)
 	raw, err := vibejson.Marshal(&encoded)
 	if err != nil {
@@ -233,7 +233,7 @@ func TestCatalogVibeJSONKeepsIndexMethod(t *testing.T) {
 	if err := decodeCatalogJSON(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	indexes := catalogFile(decoded).Tables["stations"].Indexes
+	indexes := catalogFile(decoded).Tables.get("stations").Indexes
 	if len(indexes) != 2 || indexes[0].Method != "" || indexes[1].Method != indexMethodTin {
 		t.Fatalf("decoded indexes = %+v", indexes)
 	}

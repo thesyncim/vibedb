@@ -38,7 +38,7 @@ func (o *partitionOverlay) Lookup(_ []byte) ([]byte, bool, bool) {
 
 func (o *partitionOverlay) RangePresent(visit func(key, value []byte) error) error {
 	for i := range o.parts {
-		if err := rangeTableSnapshotRaw(o.parts[i].tbl, o.parts[i].snap, o.maxKey, visit); err != nil {
+		if err := o.parts[i].tbl.rangeSnapshotRaw(o.parts[i].snap, o.maxKey, visit); err != nil {
 			return err
 		}
 	}
@@ -60,7 +60,7 @@ func buildPartitionOverlaySource(pinned []partitionOverlayPart, baseIdx int) que
 		delta += int64(pinned[i].snap.Len())
 	}
 	maxKey := 4096
-	if limits, lerr := tableMutationLimits(pinned[baseIdx].tbl); lerr == nil && limits.MaxKeyBytes > 0 {
+	if limits, lerr := pinned[baseIdx].tbl.mutationLimits(); lerr == nil && limits.MaxKeyBytes > 0 {
 		maxKey = limits.MaxKeyBytes
 	}
 	holder := query.NewFileOverlaySource(&partitionOverlay{
@@ -78,7 +78,7 @@ func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []a
 		where = s.tree.Select.Where
 	}
 	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
-	matched, _, _ := prunePartitions(pm, rng)
+	matched, _, _ := pm.prune(rng)
 
 	pinned := make([]partitionOverlayPart, 0, len(matched))
 	releaseAll := func() {
@@ -88,7 +88,7 @@ func (s *stmt) queryPartitionedRows(ctx context.Context, parent *table, args []a
 	}
 	hasColumnar := false
 	for _, childName := range matched {
-		ch := s.conn.db.tables[childName]
+		ch := s.conn.db.tables.get(childName)
 		if ch == nil || ch.collection == nil {
 			continue
 		}
@@ -171,7 +171,7 @@ func (s *stmt) explainPartitionPruning(ctx context.Context, args []any) (string,
 	if err := rlockContext(ctx, &s.conn.db.mu); err != nil {
 		return "", err
 	}
-	t := s.conn.db.tables[collection]
+	t := s.conn.db.tables.get(collection)
 	if t == nil || t.meta == nil || !t.meta.Partitioning.isParent() {
 		s.conn.db.mu.RUnlock()
 		return "", nil
@@ -182,14 +182,14 @@ func (s *stmt) explainPartitionPruning(ctx context.Context, args []any) (string,
 		where = s.tree.Select.Where
 	}
 	rng := extractPartitionRange(where, pm.KeyColumn, pm.KeyType, args)
-	matched, pruned, total := prunePartitions(pm, rng)
+	matched, pruned, total := pm.prune(rng)
 	s.conn.db.mu.RUnlock()
 	return fmt.Sprintf("\n  Partitions Pruned: %d/%d (scanned: %d)", pruned, total, len(matched)), nil
 }
 
 // --- Zero-Decompression Columnar Equi-JOIN Pushdown & Partitioned JOIN Fallback ---
 
-func resolveTopLevelColumnIndex(t *table, p *sqlast.PathExpr) (int, bool) {
+func (t *table) resolveTopLevelColumnIndex(p *sqlast.PathExpr) (int, bool) {
 	if t == nil || p == nil || len(p.Segments) != 1 || p.Segments[0].IsIndex {
 		return -1, false
 	}
@@ -377,7 +377,7 @@ func extractJoinCompressedPreds(
 			return false
 		}
 		t := tbls[src]
-		ci, cok := resolveTopLevelColumnIndex(t, e.Path)
+		ci, cok := t.resolveTopLevelColumnIndex(e.Path)
 		if !cok {
 			return false
 		}
@@ -524,10 +524,10 @@ func (s *stmt) snapshotTableOrPartitionsLocked(t *table, where *sqlast.Expr, src
 	}
 	pm := t.meta.Partitioning
 	rng := extractPartitionRangeForSource(where, srcIdx, pm.KeyColumn, pm.KeyType, args)
-	matched, _, _ := prunePartitions(pm, rng)
+	matched, _, _ := pm.prune(rng)
 	snaps := make([]*durable.Snapshot, 0, len(matched))
 	for _, chName := range matched {
-		ch := s.conn.db.tables[chName]
+		ch := s.conn.db.tables.get(chName)
 		if ch == nil || ch.collection == nil {
 			continue
 		}
@@ -582,8 +582,8 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 		return nil, false, nil
 	}
 
-	t0 := s.conn.db.tables[f0.Name]
-	t1 := s.conn.db.tables[f1.Name]
+	t0 := s.conn.db.tables.get(f0.Name)
+	t1 := s.conn.db.tables.get(f1.Name)
 	if t0 == nil || t1 == nil || !t0.isColumnar() || !t1.isColumnar() {
 		return nil, false, nil
 	}
@@ -598,11 +598,11 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 	var factJoinCol, dimJoinCol int
 	var okL, okR bool
 	if key.Left.Source == 0 && key.Right.Source == 1 {
-		factJoinCol, okL = resolveTopLevelColumnIndex(t0, key.Left)
-		dimJoinCol, okR = resolveTopLevelColumnIndex(t1, key.Right)
+		factJoinCol, okL = t0.resolveTopLevelColumnIndex(key.Left)
+		dimJoinCol, okR = t1.resolveTopLevelColumnIndex(key.Right)
 	} else if key.Left.Source == 1 && key.Right.Source == 0 {
-		dimJoinCol, okL = resolveTopLevelColumnIndex(t1, key.Left)
-		factJoinCol, okR = resolveTopLevelColumnIndex(t0, key.Right)
+		dimJoinCol, okL = t1.resolveTopLevelColumnIndex(key.Left)
+		factJoinCol, okR = t0.resolveTopLevelColumnIndex(key.Right)
 	} else {
 		return nil, false, nil
 	}
@@ -628,7 +628,7 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 			return nil, false, nil
 		}
 		var gok bool
-		groupCol, gok = resolveTopLevelColumnIndex(tbls[gp.Source], gp)
+		groupCol, gok = tbls[gp.Source].resolveTopLevelColumnIndex(gp)
 		if !gok {
 			return nil, false, nil
 		}
@@ -651,7 +651,7 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 			if rc.Path == nil || (rc.Path.Source != 0 && rc.Path.Source != 1) {
 				return nil, false, nil
 			}
-			ci, cok := resolveTopLevelColumnIndex(tbls[rc.Path.Source], rc.Path)
+			ci, cok := tbls[rc.Path.Source].resolveTopLevelColumnIndex(rc.Path)
 			if !cok {
 				return nil, false, nil
 			}
@@ -668,7 +668,7 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 				if rc.Path.Source != 0 && rc.Path.Source != 1 {
 					return nil, false, nil
 				}
-				ci, cok := resolveTopLevelColumnIndex(tbls[rc.Path.Source], rc.Path)
+				ci, cok := tbls[rc.Path.Source].resolveTopLevelColumnIndex(rc.Path)
 				if !cok {
 					return nil, false, nil
 				}
@@ -680,7 +680,7 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 			if rc.Path == nil || (rc.Path.Source != 0 && rc.Path.Source != 1) {
 				return nil, false, nil
 			}
-			ci, cok := resolveTopLevelColumnIndex(tbls[rc.Path.Source], rc.Path)
+			ci, cok := tbls[rc.Path.Source].resolveTopLevelColumnIndex(rc.Path)
 			if !cok {
 				return nil, false, nil
 			}
@@ -719,7 +719,7 @@ func (s *stmt) tryExecColumnarEquiJoinLocked(ctx context.Context, args []any) (*
 			}
 		} else if ot.Path != nil && len(ot.Path.Segments) == 1 && !ot.Path.Segments[0].IsIndex {
 			if ot.Path.Source == 0 || ot.Path.Source == 1 {
-				ci, cok := resolveTopLevelColumnIndex(tbls[ot.Path.Source], ot.Path)
+				ci, cok := tbls[ot.Path.Source].resolveTopLevelColumnIndex(ot.Path)
 				if cok {
 					for oi := range outputs {
 						if outputs[oi].Kind == query.JoinOutputGroupKey && outputs[oi].Side == uint8(ot.Path.Source) && outputs[oi].Col == ci {
@@ -872,7 +872,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 	}
 
 	for _, dep := range s.dependencies {
-		t, ok := s.conn.db.tables[dep.name]
+		t, ok := s.conn.db.tables.find(dep.name)
 		if !ok {
 			s.conn.db.mu.RUnlock()
 			releaseAll()
@@ -894,7 +894,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 				return nil, err
 			}
 			maxKey := 4096
-			if limits, lerr := tableMutationLimits(t); lerr == nil && limits.MaxKeyBytes > 0 {
+			if limits, lerr := t.mutationLimits(); lerr == nil && limits.MaxKeyBytes > 0 {
 				maxKey = limits.MaxKeyBytes
 			}
 			pinned = append(pinned, pinnedDep{logicalName: dep.name, tbl: t, snap: snap, maxKey: maxKey})
@@ -904,7 +904,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 		var matched []string
 		if srcIdx := findFromIdx(dep.name); srcIdx >= 0 && where != nil {
 			rng := extractPartitionRangeForSource(where, srcIdx, pm.KeyColumn, pm.KeyType, args)
-			matched, _, _ = prunePartitions(pm, rng)
+			matched, _, _ = pm.prune(rng)
 		} else {
 			for i := range pm.Children {
 				matched = append(matched, pm.Children[i].Name)
@@ -914,7 +914,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 			}
 		}
 		for _, chName := range matched {
-			ch := s.conn.db.tables[chName]
+			ch := s.conn.db.tables.get(chName)
 			if ch == nil || ch.collection == nil {
 				continue
 			}
@@ -925,7 +925,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 				return nil, err
 			}
 			maxKey := 4096
-			if limits, lerr := tableMutationLimits(ch); lerr == nil && limits.MaxKeyBytes > 0 {
+			if limits, lerr := ch.mutationLimits(); lerr == nil && limits.MaxKeyBytes > 0 {
 				maxKey = limits.MaxKeyBytes
 			}
 			pinned = append(pinned, pinnedDep{logicalName: dep.name, tbl: ch, snap: snap, maxKey: maxKey})
@@ -960,7 +960,7 @@ func (s *stmt) queryPartitionedJoinRowsLocked(ctx context.Context, args []any) (
 			continue
 		}
 		d := &deps[slot]
-		err := rangeTableSnapshotRaw(p.tbl, p.snap, p.maxKey, func(_, doc []byte) error {
+		err := p.tbl.rangeSnapshotRaw(p.snap, p.maxKey, func(_, doc []byte) error {
 			d.seq++
 			key := strconv.AppendUint(keyBuf[:0], d.seq, 10)
 			return d.builder.Append(byteview.String(key), doc)

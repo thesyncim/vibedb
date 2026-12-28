@@ -79,9 +79,9 @@ func (t *tx) Commit() (err error) {
 		committed = err == nil
 	}()
 	if single := len(dirtyNames) == 1 && t.distributedTarget == nil; !single ||
-		t.conn.db.tables[dirtyNames[0]] == nil {
+		t.conn.db.tables.get(dirtyNames[0]) == nil {
 		t.conn.db.mu.settle(nil)
-	} else if table := t.conn.db.tables[dirtyNames[0]]; t.conn.db.holdWritesLocked(dirtyNames[0], table) {
+	} else if table := t.conn.db.tables.get(dirtyNames[0]); t.conn.db.holdWritesLocked(dirtyNames[0], table) {
 		held = table
 	}
 	t.conn.db.drainPendingConflictsLocked()
@@ -94,20 +94,20 @@ func (t *tx) Commit() (err error) {
 	if t.isolation == IsolationSerializable {
 		var readNamesBuf [8]string
 		var readNames []string
-		if len(t.tables) <= len(readNamesBuf) {
+		if t.tables.len() <= len(readNamesBuf) {
 			readNames = readNamesBuf[:0]
 		} else {
-			readNames = make([]string, 0, len(t.tables))
+			readNames = make([]string, 0, t.tables.len())
 		}
-		for name, state := range t.tables {
+		for name, state := range t.tables.all {
 			if state.serialReadCoarse || len(state.serialReadOrder) != 0 {
 				readNames = append(readNames, name)
 			}
 		}
 		slices.Sort(readNames)
 		for _, name := range readNames {
-			state := t.tables[name]
-			table := t.conn.db.tables[name]
+			state := t.tables.get(name)
+			table := t.conn.db.tables.get(name)
 			if table == nil || table != state.incarnation {
 				return fmt.Errorf(
 					"%w: serializable read table %q was dropped or replaced after BEGIN",
@@ -145,8 +145,8 @@ func (t *tx) Commit() (err error) {
 	var small [8]commitDirtyTable
 	dirty := small[:0]
 	for _, name := range dirtyNames {
-		state := t.tables[name]
-		table := t.conn.db.tables[name]
+		state := t.tables.get(name)
+		table := t.conn.db.tables.get(name)
 		if table == nil || table != state.incarnation {
 			return fmt.Errorf(
 				"%w: table %q was dropped or replaced after BEGIN",
@@ -203,7 +203,7 @@ func (t *tx) Commit() (err error) {
 		if _, err := t.conn.db.materializeLocked(dirty[i].name, nil); err != nil {
 			return transactionBatchError(err)
 		}
-		dirty[i].table = t.conn.db.tables[dirty[i].name]
+		dirty[i].table = t.conn.db.tables.get(dirty[i].name)
 		if dirty[i].table == nil || dirty[i].table.collection == nil {
 			return fmt.Errorf(
 				"vibedb: materialize table %q left no durable table",
@@ -242,9 +242,7 @@ func (t *tx) Commit() (err error) {
 	// Recheck every final overlay against the current durable cut while db.mu
 	// fences the subsequent single- or multi-table publication.
 	for i := range dirty {
-		if err := validateTransactionUniqueCommit(
-			dirty[i].table, dirty[i].state,
-		); err != nil {
+		if err := dirty[i].table.validateTransactionUniqueCommit(dirty[i].state); err != nil {
 			return err
 		}
 		if err := t.conn.db.validateTxExcludeLocked(dirty[i].name, dirty[i].state, nil); err != nil {
@@ -310,8 +308,8 @@ func (t *tx) writeConflict(
 }
 
 func (t *tx) dirtyTableNames(names []string) []string {
-	for name, state := range t.tables {
-		if stateHasDirtyOverlay(state) {
+	for name, state := range t.tables.all {
+		if state.hasDirtyOverlay() {
 			names = append(names, name)
 		}
 	}
@@ -319,7 +317,7 @@ func (t *tx) dirtyTableNames(names []string) []string {
 	return names
 }
 
-func stateHasDirtyOverlay(state *txTable) bool {
+func (state *txTable) hasDirtyOverlay() bool {
 	if state == nil {
 		return false
 	}
@@ -350,7 +348,7 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 	beforeGeneration := collection.LatestGeneration()
 	var err error
 	if table.isColumnar() {
-		err = commitColumnarTxTable(table, state)
+		err = table.commitColumnarTx(state)
 	} else {
 		err = state.applyWrites(collection)
 	}
@@ -364,7 +362,7 @@ func (t *tx) commitOneTable(name string, table *table, state *txTable) error {
 			if !cc.recordWriteIfNoActive() {
 				cc.recordBinary(&copySlabBinaryKeys{slab: state.copySlab})
 			}
-			releaseCopySlab(state.copySlab)
+			state.copySlab.release()
 			if state.copyWide != nil {
 				state.copyWide.discard()
 				state.copyWide = nil
@@ -607,7 +605,7 @@ const (
 	maxRetainedPendingConflictByte = 64 << 10
 )
 
-func enqueuePendingConflict(d *database, tbl *table, key []byte, finishClk *txConflictClock, finishRev uint64) bool {
+func (d *database) enqueuePendingConflict(tbl *table, key []byte, finishClk *txConflictClock, finishRev uint64) bool {
 	pendingConflictsMu.Lock()
 	start := uint32(len(pendingConflictsArena))
 	pendingConflictsArena = append(pendingConflictsArena, key...)
@@ -626,7 +624,7 @@ func enqueuePendingConflict(d *database, tbl *table, key []byte, finishClk *txCo
 	return overflow
 }
 
-func hasPendingConflictKey(d *database, tbl *table, key string) bool {
+func (d *database) hasPendingConflictKey(tbl *table, key string) bool {
 	if !pendingConflictsNonEmpty.Load() {
 		return false
 	}
@@ -802,7 +800,7 @@ func (d *database) hasNonPGFTSDerivedIndexesLocked(name string) bool {
 // READ COMMITTED write under db.mu.RLock, so that it excludes only the other
 // writers of its table, and shares its sync with them.
 func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
-	state := t.tables[name]
+	state := t.tables.get(name)
 	if state == nil || state.copySlab != nil || state.copyBulk ||
 		state.writes.spill != nil || state.writes.count() != 1 || state.truncated {
 		return false, nil
@@ -822,7 +820,7 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 		if d.closed || d.catalogNeedsSettleLocked() {
 			return ack, false, nil
 		}
-		tbl := d.tables[name]
+		tbl := d.tables.get(name)
 		if tbl == nil || tbl != state.incarnation {
 			return ack, true, fmt.Errorf(
 				"%w: table %q was dropped or replaced after BEGIN",
@@ -831,7 +829,7 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 		}
 		if tbl.collection == nil ||
 			tbl.isColumnar() ||
-			tableHasUniqueIndexes(tbl) ||
+			tbl.hasUniqueIndexes() ||
 			(tbl.meta != nil && len(tbl.meta.ForeignKeys) > 0) ||
 			d.hasReferencingForeignKeysLocked(name) ||
 			d.hasNonPGFTSDerivedIndexesLocked(name) {
@@ -842,7 +840,7 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 		if state.conflicts != nil && state.conflicts.pendingAtomic.Load() != 0 {
 			return ack, false, nil // the exclusive path flushes pending atomics safely
 		}
-		if state.conflicts != nil && hasPendingConflictKey(d, tbl, key) {
+		if state.conflicts != nil && d.hasPendingConflictKey(tbl, key) {
 			return ack, false, nil // the exclusive path settles the queue
 		}
 		unchanged := state.conflicts != nil && !state.conflicts.changedSince(state.conflictRevision)
@@ -874,7 +872,7 @@ func (t *tx) tryCommitSinglePointRLock(name string) (handled bool, err error) {
 		if collectionMutationPublished(col, before, err) {
 			d.pgftsOnTxTableCommitLocked(name, tbl, state)
 			if state.conflicts != nil || tbl.conflicts.hasActive.Load() || tbl.conflicts.driverArmed {
-				drainNow = enqueuePendingConflict(d, tbl, byteview.Bytes(key), state.conflicts, state.conflictRevision)
+				drainNow = d.enqueuePendingConflict(tbl, byteview.Bytes(key), state.conflicts, state.conflictRevision)
 				state.conflicts = nil
 			}
 		}

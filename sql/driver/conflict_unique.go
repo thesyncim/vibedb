@@ -62,7 +62,7 @@ func targetsName(targets []*sqlast.PathExpr, columns []string) bool {
 	return len(columns) != 0
 }
 
-func compileSingleUniqueIndex(meta *indexMeta) (compiledUniqueIndex, error) {
+func (meta *indexMeta) compileSingleUniqueIndex() (compiledUniqueIndex, error) {
 	compiled, err := compileUniqueIndexes([]indexMeta{*meta})
 	if err != nil {
 		return compiledUniqueIndex{}, err
@@ -137,7 +137,7 @@ func findUniqueConflictRowLocked(
 	}
 
 	var rowTupleBuf [128]byte
-	scanErr := rangeTableSnapshotRaw(t, snapshot, maxKeyBytes, func(key, raw []byte) error {
+	scanErr := t.rangeSnapshotRaw(snapshot, maxKeyBytes, func(key, raw []byte) error {
 		if err := contextCheckpoint(ctx); err != nil {
 			return err
 		}

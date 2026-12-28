@@ -5,7 +5,7 @@ import "github.com/thesyncim/vibedb/store/durable"
 // TableCaps is an immutable bitmask summarizing static schema, constraint,
 // index, and storage-layout eligibility for a table-layout epoch.
 //
-// Bits are computed once from tableMeta via computeTableCaps whenever
+// Bits are computed once from tableMeta via computeCaps whenever
 // advanceLayoutEpochLocked publishes a new catalog epoch (and lazily cached on
 // first read for standalone test fixtures), turning repeated multi-field
 // fast-path eligibility checks into a single bitmask test.
@@ -47,7 +47,7 @@ const (
 	// checks still apply).
 	TableCapCopyBulkEligible
 	// TableCapVRS1Eligible is set when a table satisfies the static metadata
-	// requirements for compileTableVRS1Schema.
+	// requirements for compileVRS1Schema.
 	TableCapVRS1Eligible
 	// TableCapWideColumnarCopyEligible is set when a USING columnar table
 	// (non-partitioned or partitioned parent) satisfies the static metadata
@@ -99,8 +99,8 @@ func (c TableCaps) Has(want TableCaps) bool {
 	return (c & want) == want
 }
 
-// computeTableCaps derives the immutable TableCaps bitmask for meta.
-func computeTableCaps(meta *tableMeta) TableCaps {
+// computeCaps derives the immutable TableCaps bitmask for meta.
+func (meta *tableMeta) computeCaps() TableCaps {
 	if meta == nil {
 		return tableCapInitialized
 	}

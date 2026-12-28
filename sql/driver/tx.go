@@ -234,9 +234,9 @@ type tx struct {
 	// would be kept twice, and the next multi-table transaction would
 	// borrow the same shell for two tables, aliasing their leases.
 	shellsKept     bool
-	tables         map[string]*txTable
-	views          map[string]*viewMeta
-	propertyGraphs map[string]*propertyGraphMeta
+	tables         *nameTable[*txTable]
+	views          *nameTable[*viewMeta]
+	propertyGraphs *nameTable[*propertyGraphMeta]
 	layoutEpoch    *catalogLayoutEpoch
 	refreshStates  []*txTable
 	refreshStaged  txRefreshStaged
@@ -329,7 +329,7 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 		// available instead of allocating. The closure scratch is consumed
 		// synchronously below and dead before the next begin.
 		c.pinnedNames = names[:0]
-		transaction.tables = make(map[string]*txTable, len(names))
+		transaction.tables = newNameTable[*txTable](len(names))
 		for _, name := range names {
 			layout, _ := transaction.layoutEpoch.tableLayout(name)
 			if err := transaction.materializeTable(
@@ -340,7 +340,7 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 			}
 		}
 	} else {
-		transaction.tables = make(map[string]*txTable, len(transaction.layoutEpoch.tables))
+		transaction.tables = newNameTable[*txTable](len(transaction.layoutEpoch.tables))
 		for i := range transaction.layoutEpoch.tables {
 			layout := transaction.layoutEpoch.tables[i]
 			if err := transaction.materializeTable(ctx, layout.name, layout, true); err != nil {
@@ -357,7 +357,7 @@ func (c *conn) beginTxInto(ctx context.Context, options sqldriver.TxOptions, sco
 		return nil, err
 	}
 	if !options.ReadOnly {
-		for _, state := range transaction.tables {
+		for _, state := range transaction.tables.all {
 			state.conflictRevision = state.conflicts.begin()
 			state.statementRevision = state.conflictRevision
 		}
@@ -389,7 +389,7 @@ func (transaction *tx) materializeTable(
 	if state == nil {
 		state = &txTable{}
 	}
-	resetTableState(state, name, layout, allocatePending)
+	state.reset(name, layout, allocatePending)
 	if layout.incarnation.collection != nil {
 		var err error
 		if state.snapshot != nil {
@@ -406,12 +406,10 @@ func (transaction *tx) materializeTable(
 		// masquerades as a live durable snapshot.
 		state.snapshot = nil
 	}
-	if transaction.readOnly {
-		transaction.tables[name] = state
-		return nil
+	if !transaction.readOnly {
+		state.conflicts = &layout.incarnation.conflicts
 	}
-	state.conflicts = &layout.incarnation.conflicts
-	transaction.tables[name] = state
+	transaction.tables.set(name, state)
 	return nil
 }
 
@@ -469,11 +467,11 @@ func newTransactionTableState(
 		return nil, layout.limitsErr
 	}
 	state := &txTable{}
-	resetTableState(state, name, layout, allocatePending)
+	state.reset(name, layout, allocatePending)
 	return state, nil
 }
 
-// resetTableState prepares a table shell for one transaction: a fresh shell
+// reset prepares a table shell for one transaction: a fresh shell
 // from newTransactionTableState or a retained shell from the connection's
 // spare list. Reset is total — every field a fresh shell would zero is
 // zeroed here, so a reused shell is indistinguishable from a new one —
@@ -481,8 +479,7 @@ func newTransactionTableState(
 // objects, which the caller rebinds with SnapshotInto. The overlay source
 // captures the shell pointer itself, so rebinding it to the same shell is
 // free and always current.
-func resetTableState(
-	state *txTable,
+func (state *txTable) reset(
 	name string,
 	layout transactionTableLayout,
 	allocatePending bool,
@@ -511,7 +508,7 @@ func resetTableState(
 	clear(state.docChunks)
 	docChunks := state.docChunks[:0]
 	validationTape := state.validationTape[:0]
-	releaseCopySlab(state.copySlab)
+	state.copySlab.release()
 	if state.copyWide != nil {
 		state.copyWide.discard()
 		state.copyWide = nil
@@ -550,7 +547,7 @@ func resetTableState(
 
 func (t *tx) ensureTables() {
 	if t.tables == nil {
-		t.tables = make(map[string]*txTable)
+		t.tables = newNameTable[*txTable](0)
 	}
 }
 
@@ -563,7 +560,7 @@ func (t *tx) tableLayoutAtBegin(
 	if t.isDroppedTable(name) {
 		return transactionTableLayout{}, false
 	}
-	if state := t.tables[name]; state != nil {
+	if state := t.tables.get(name); state != nil {
 		return transactionTableLayout{
 			name:          state.name,
 			incarnation:   state.incarnation,
@@ -665,7 +662,7 @@ func (t *tx) refreshStatementCutMode(
 		for i := range viewDependencies {
 			dependency := &viewDependencies[i]
 			if t.ddl != nil && t.ddl.viewChanged(dependency.name) {
-				if t.views[dependency.name] != dependency.meta {
+				if t.views.get(dependency.name) != dependency.meta {
 					return fail(&viewDependencyError{
 						name: dependency.name, pos: dependency.pos,
 						transaction: true,
@@ -673,8 +670,8 @@ func (t *tx) refreshStatementCutMode(
 				}
 				continue
 			}
-			if t.views[dependency.name] != dependency.meta ||
-				db.catalog.Views[dependency.name] != dependency.meta {
+			if t.views.get(dependency.name) != dependency.meta ||
+				db.catalog.Views.get(dependency.name) != dependency.meta {
 				return fail(&viewDependencyError{
 					name: dependency.name, pos: dependency.pos,
 					transaction: true,
@@ -699,7 +696,7 @@ func (t *tx) refreshStatementCutMode(
 			return missingTableDependency(name, pos, true)
 		}
 		if t.isShadowManagedTable(name) {
-			state := t.tables[name]
+			state := t.tables.get(name)
 			if state == nil {
 				return missingTableDependency(name, pos, true)
 			}
@@ -709,7 +706,7 @@ func (t *tx) refreshStatementCutMode(
 				if rec, ok := t.ddl.tables.get(info.originName); ok {
 					base = rec.base
 				}
-				current := db.tables[info.originName]
+				current := db.tables.get(info.originName)
 				if current == nil || current != base.incarnation || current.schemaRev != base.schemaRev {
 					return fmt.Errorf(
 						"%w: table %q was dropped or replaced during a READ COMMITTED transaction",
@@ -719,7 +716,7 @@ func (t *tx) refreshStatementCutMode(
 			}
 			return nil
 		}
-		state := t.tables[name]
+		state := t.tables.get(name)
 		if state == nil {
 			state = t.refreshStaged.get(name)
 		}
@@ -738,7 +735,7 @@ func (t *tx) refreshStatementCutMode(
 			if state == nil {
 				state = new(txTable)
 			}
-			resetTableState(state, name, layout, !t.readOnly)
+			state.reset(name, layout, !t.readOnly)
 			// Closed snapshot shells carry no logical read cut. Install only
 			// the lease obtained for this statement.
 			if state.refreshSnapshot == nil {
@@ -757,7 +754,7 @@ func (t *tx) refreshStatementCutMode(
 		if state.refreshCaptured {
 			return nil
 		}
-		current := db.tables[name]
+		current := db.tables.get(name)
 		if current == nil || current != state.incarnation {
 			return fmt.Errorf(
 				"%w: table %q was dropped or replaced during a READ COMMITTED transaction",
@@ -776,7 +773,7 @@ func (t *tx) refreshStatementCutMode(
 				)
 			}
 		} else if pointOnly &&
-			(t.tables[name] == nil || state.snapshot == nil) &&
+			(t.tables.get(name) == nil || state.snapshot == nil) &&
 			!state.truncated &&
 			state.writes.count() == 0 &&
 			state.copySlab == nil &&
@@ -785,7 +782,7 @@ func (t *tx) refreshStatementCutMode(
 			!state.incarnation.isColumnar() &&
 			len(state.uniqueIndexes) == 0 &&
 			len(state.incarnation.meta.ForeignKeys) == 0 &&
-			!hasTriggerActions(state.incarnation.meta) &&
+			!state.incarnation.meta.hasTriggerActions() &&
 			!db.hasReferencingForeignKeysLocked(name) &&
 			(db.rangeIdx == nil || !db.rangeIdx.hasExcludes(name)) &&
 			!collection.SnapshotLagExceeded() {
@@ -840,13 +837,13 @@ func (t *tx) refreshStatementCutMode(
 	// excludes publications. New pending keys inherit this exact statement
 	// observation; existing pending keys retain their earlier revision.
 	for _, state := range t.refreshStates {
-		if t.tables[state.name] == nil {
+		if t.tables.get(state.name) == nil {
 			t.ensureTables()
 			if state.conflicts != nil {
 				state.conflictRevision = state.conflicts.begin()
 				state.statementRevision = state.conflictRevision
 			}
-			t.tables[state.name] = state
+			t.tables.set(state.name, state)
 			t.attachTableToSavepoints(state)
 		} else if state.conflicts != nil {
 			state.statementRevision = state.conflicts.observe()
@@ -935,7 +932,7 @@ func (t *tx) finish() {
 	t.done = true
 	t.stagingErr = nil
 	t.releaseSnapshots()
-	for _, state := range t.tables {
+	for _, state := range t.tables.all {
 		if state != nil && state.copyWide != nil {
 			state.copyWide.discard()
 			state.copyWide = nil
@@ -946,7 +943,7 @@ func (t *tx) finish() {
 		// slice into a retired mapping reads zeros rather than faulting.
 		_ = t.spill.close()
 		t.spill = nil
-		for _, state := range t.tables {
+		for _, state := range t.tables.all {
 			if state != nil {
 				state.writes.spill = nil
 			}
@@ -958,9 +955,9 @@ func (t *tx) finish() {
 		if len(t.rowLocks) > 0 && connection.db != nil {
 			connection.db.rowLocks.releaseOwner(t)
 		}
-		if !t.readOnly && len(t.tables) > 0 {
+		if !t.readOnly && t.tables.len() > 0 {
 			needsFinish := false
-			for _, state := range t.tables {
+			for _, state := range t.tables.all {
 				if state.conflicts != nil {
 					needsFinish = true
 					break
@@ -969,7 +966,7 @@ func (t *tx) finish() {
 			if needsFinish {
 				connection.db.mu.Lock()
 				connection.db.drainPendingConflictsLocked()
-				for _, state := range t.tables {
+				for _, state := range t.tables.all {
 					if state.conflicts != nil {
 						state.conflicts.finish(state.conflictRevision)
 					}
@@ -984,7 +981,7 @@ func (t *tx) finish() {
 	// A completed transaction is never executable again. Drop the connection
 	// and table graph so retaining the driver.Tx value cannot pin the database,
 	// staged documents, validation tapes, or overlay high-water storage.
-	if t.native && t.isolation == IsolationReadCommitted && t.ddl == nil && len(t.tables) <= maxConnTableSpare && cap(t.refreshStates) <= 16 && cap(t.savepoints) <= 8 {
+	if t.native && t.isolation == IsolationReadCommitted && t.ddl == nil && t.tables.len() <= maxConnTableSpare && cap(t.refreshStates) <= 16 && cap(t.savepoints) <= 8 {
 		for _, spare := range t.markSpare {
 			if spare != nil {
 				for i := range spare.entries {
@@ -993,7 +990,7 @@ func (t *tx) finish() {
 				}
 			}
 		}
-		clear(t.tables)
+		t.tables.reset()
 		clear(t.savepoints)
 		*t = tx{
 			done:          true,
@@ -1005,7 +1002,7 @@ func (t *tx) finish() {
 		}
 	} else {
 		if t.ddl != nil {
-			releaseTxDDLState(t.ddl)
+			t.ddl.release()
 		}
 		*t = tx{done: true}
 	}
@@ -1090,7 +1087,7 @@ func (t *tx) releaseSnapshots() {
 	}
 	t.shellsKept = true
 	var closedSnaps closedSnapSet
-	for _, table := range t.tables {
+	for _, table := range t.tables.all {
 		// Leases are closed but their objects stay attached to the shell:
 		// the next transaction rebinds them with SnapshotInto. Shells from
 		// borrowed-snapshot or DDL transactions are dropped instead.

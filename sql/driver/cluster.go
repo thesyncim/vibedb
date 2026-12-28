@@ -72,12 +72,12 @@ func (cr *clusterRouting) validateOpenedSchema(d *database) error {
 		if binding == nil {
 			continue
 		}
-		meta, ok := d.catalog.Tables[table]
+		meta, ok := d.catalog.Tables.find(table)
 		if !ok {
 			continue
 		}
 		if err := validateShardKeyLocality(
-			table, binding.placement.Columns, tableMetaPrimaryKeys(meta),
+			table, binding.placement.Columns, meta.primaryKeyPaths(),
 		); err != nil {
 			return err
 		}
@@ -247,13 +247,11 @@ func (c *conn) checkUpsertShardKeyImmutable(
 		return nil
 	}
 	documents := [1][]byte{current}
-	route, err := insertPreflight(binding, documents[:])
+	route, err := binding.insertPreflight(documents[:])
 	if err != nil {
 		return err
 	}
-	return checkShardKeyImmutable(
-		binding, c.clusterRouter(), route, replacement,
-	)
+	return binding.checkShardKeyImmutable(c.clusterRouter(), route, replacement)
 }
 
 // routeUpdate enforces the current write rules for a placed whole-document
@@ -282,14 +280,12 @@ func (c *conn) routeUpdateInto(
 		return text, nil
 	}
 	router := c.clusterRouter()
-	program := compileConstraintProgram(binding, mutationWhere(statement))
-	route, err := singleShardRoute(program, router, args)
+	program := binding.compileConstraintProgram(mutationWhere(statement))
+	route, err := program.singleShardRoute(router, args)
 	if err != nil {
 		return text, err
 	}
-	return checkShardKeyImmutableInto(
-		binding, router, route, document, text[:0],
-	)
+	return binding.checkShardKeyImmutableInto(router, route, document, text[:0])
 }
 
 // routeDelete enforces the current single-shard-only rule for a placed DELETE:
@@ -300,8 +296,8 @@ func (c *conn) routeDelete(statement *query.DMLStatement, args []any) error {
 	if binding == nil {
 		return nil
 	}
-	program := compileConstraintProgram(binding, mutationWhere(statement))
-	_, err := singleShardRoute(program, c.clusterRouter(), args)
+	program := binding.compileConstraintProgram(mutationWhere(statement))
+	_, err := program.singleShardRoute(c.clusterRouter(), args)
 	return err
 }
 

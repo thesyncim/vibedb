@@ -51,7 +51,7 @@ func checkQuery(predicate string) string {
 	return "SELECT * FROM _check WHERE NOT (" + predicate + ")"
 }
 
-func initCompiledStmtPool(p *compiledStmtPool, sql string, columns sqlast.ColumnTypeResolver) {
+func (p *compiledStmtPool) init(sql string, columns sqlast.ColumnTypeResolver) {
 	p.sql, p.columns = sql, columns
 	stmt, err := prepareRule(sql, columns)
 	if err != nil {
@@ -139,15 +139,15 @@ func (m *tableMeta) compiledConstraintsFor() *compiledTableConstraints {
 	if cc := m.compiledConstraints.Load(); cc != nil {
 		return cc
 	}
-	cc := compileTableConstraints(m)
+	cc := m.compileConstraints()
 	if m.compiledConstraints.CompareAndSwap(nil, cc) {
 		return cc
 	}
 	return m.compiledConstraints.Load()
 }
 
-func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
-	cc := &compiledTableConstraints{typed: compileTypedColumns(meta)}
+func (meta *tableMeta) compileConstraints() *compiledTableConstraints {
+	cc := &compiledTableConstraints{typed: meta.compileTypedColumns()}
 	if len(meta.ForeignKeys) != 0 {
 		cc.fkPaths = make([][]vibejson.CompiledPointer, len(meta.ForeignKeys))
 		for i := range meta.ForeignKeys {
@@ -203,7 +203,7 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 				df.staticJSON = staticVal
 				continue
 			}
-			initCompiledStmtPool(&df.runner, "SELECT "+df.defaultSQL, nil)
+			df.runner.init("SELECT "+df.defaultSQL, nil)
 		}
 	}
 	if count := len(meta.Checks) + len(meta.Triggers); count > 0 {
@@ -211,7 +211,7 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 		// PostgreSQL fires BEFORE triggers in name order before CHECK.
 		// Preserve NULL semantics: only a true IF condition raises.
 		for i, tr := range meta.Triggers {
-			compileRowTrigger(&cc.checks[i], tr, meta)
+			cc.checks[i].compileRowTrigger(tr, meta)
 		}
 		for _, checkSQL := range meta.Checks {
 			if strings.TrimSpace(checkSQL) == "" {
@@ -220,7 +220,7 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 			cc.checks = append(cc.checks, compiledCheckConstraint{sql: checkSQL})
 		}
 		for i := len(meta.Triggers); i < len(cc.checks); i++ {
-			initCompiledStmtPool(&cc.checks[i].runner, checkQuery(cc.checks[i].sql), meta)
+			cc.checks[i].runner.init(checkQuery(cc.checks[i].sql), meta)
 		}
 		for i := range cc.checks {
 			if cc.checks[i].action == nil {
@@ -231,10 +231,10 @@ func compileTableConstraints(meta *tableMeta) *compiledTableConstraints {
 		}
 	}
 	cc.completes = len(cc.defaults) != 0 || len(cc.typed) != 0 ||
-		hasGeneratedColumns(meta) || hasJSONColumns(meta) || hasArrayColumns(meta)
+		meta.hasGeneratedColumns() || meta.hasJSONColumns() || meta.hasArrayColumns()
 	cc.perRow = meta.Schema != nil &&
 		slices.ContainsFunc(meta.Schema.Fields, func(f schemaFieldMeta) bool { return f.defaultPerRow() })
-	cc.triggers = hasTriggerActions(meta)
+	cc.triggers = meta.hasTriggerActions()
 	return cc
 }
 
@@ -728,7 +728,7 @@ func evalDefaultExpressionJSON(defaultSQL string, maxDocumentBytes int, env Expr
 	return cp, nil
 }
 
-func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, maxDocumentBytes int, env ExprEnv) ([]byte, error) {
+func (meta *tableMeta) evalDefaultExpressionJSON(key, defaultSQL string, maxDocumentBytes int, env ExprEnv) ([]byte, error) {
 	if meta != nil {
 		if cc := meta.compiledConstraintsFor(); cc != nil {
 			for i := range cc.defaults {
@@ -747,19 +747,19 @@ func evalDefaultExpressionJSONForMeta(meta *tableMeta, key, defaultSQL string, m
 // validateCheckConstraints evaluates every declared CHECK constraint against
 // document using the native compiled predicate engine. Per SQL 3-valued logic,
 // TRUE and NULL pass; only FALSE violates the CHECK constraint.
-func validateCheckConstraints(meta *tableMeta, document []byte, clock query.Clock) error {
+func (meta *tableMeta) validateCheckConstraints(document []byte, clock query.Clock) error {
 	// Generic mutation paths have no transaction context for row programs.
 	// Never silently skip a rewrite or an audit write.
-	if hasTriggerActions(meta) {
+	if meta.hasTriggerActions() {
 		return errTriggerShape
 	}
-	return validateRowChecks(meta, document, true, ExprEnv{Clock: clock})
+	return meta.validateRowChecks(document, true, ExprEnv{Clock: clock})
 }
 
 // A statement with row actions has already run every BEFORE trigger in name
 // order. Rechecking an earlier predicate against a later rewrite is incorrect.
-func validateAfterBeforeRow(meta *tableMeta, document []byte, clock query.Clock) error {
-	return validateRowChecks(meta, document, !hasTriggerActions(meta), ExprEnv{Clock: clock})
+func (meta *tableMeta) validateAfterBeforeRow(document []byte, clock query.Clock) error {
+	return meta.validateRowChecks(document, !meta.hasTriggerActions(), ExprEnv{Clock: clock})
 }
 
 // checkCompileError explains why rule i of the table refuses every write.
@@ -781,7 +781,7 @@ func (m *tableMeta) checkCompileError(i int, check *compiledCheckConstraint) err
 // BEFORE triggers apply only to mutations under the published schema.
 // clock is the statement's SQL clock, so now() in a CHECK reads the
 // transaction start like every other expression of the statement.
-func validateRowChecks(meta *tableMeta, document []byte, fireTriggers bool, env ExprEnv) error {
+func (meta *tableMeta) validateRowChecks(document []byte, fireTriggers bool, env ExprEnv) error {
 	if meta == nil || len(meta.Checks)+len(meta.Triggers) == 0 {
 		return nil
 	}

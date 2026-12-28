@@ -46,7 +46,7 @@ func (t ImageTable) VerifyDeclaration(createTable string, tables map[string]Imag
 	if !sameTrimmedMultiset(m.Checks, declared.Checks) {
 		return fmt.Errorf("declared CHECK constraints differ from the source: have %q, source %q", declared.Checks, m.Checks)
 	}
-	if err = compareDeclaredColumns(m.Schema, declared.Schema); err != nil {
+	if err = m.Schema.checkDeclaredColumns(declared.Schema); err != nil {
 		return err
 	}
 	local := make([]string, 0, len(m.ForeignKeys))
@@ -64,7 +64,7 @@ func (t ImageTable) VerifyDeclaration(createTable string, tables map[string]Imag
 			if !ok || parent.meta == nil {
 				return fmt.Errorf("foreign key %q references %q outside the promoted tables", fk.Name, fk.RefTable)
 			}
-			refs = tablePrimaryKeyPointers(parent.meta)
+			refs = parent.meta.primaryKeyPointers()
 		}
 		remote = append(remote, foreignKeySignature(fk.Pointers, fk.RefTable, refs,
 			referentialActionToMeta(fk.OnDelete), referentialActionToMeta(fk.OnUpdate)))
@@ -80,7 +80,7 @@ func (t ImageTable) VerifyDeclaration(createTable string, tables map[string]Imag
 		if !ok || parent.meta == nil {
 			return fmt.Errorf("foreign key %q references %q outside the promoted tables", fk.Name, fk.RefTable)
 		}
-		if !slices.Equal(fk.RefColumns, tablePrimaryKeyPointers(parent.meta)) {
+		if !slices.Equal(fk.RefColumns, parent.meta.primaryKeyPointers()) {
 			return fmt.Errorf("foreign key %q must reference the primary key of %q", fk.Name, fk.RefTable)
 		}
 	}
@@ -123,7 +123,7 @@ type columnRuleTable struct {
 	rules []declaredColumnRule
 }
 
-func columnRules(s *schemaMeta) columnRuleTable {
+func (s *schemaMeta) columnRules() columnRuleTable {
 	var out columnRuleTable
 	if s == nil {
 		return out
@@ -158,8 +158,8 @@ func columnRules(s *schemaMeta) columnRuleTable {
 	return out
 }
 
-func compareDeclaredColumns(source, declared *schemaMeta) error {
-	want, have := columnRules(source), columnRules(declared)
+func (source *schemaMeta) checkDeclaredColumns(declared *schemaMeta) error {
+	want, have := source.columnRules(), declared.columnRules()
 	for i, path := range want.paths {
 		pos, ok := have.idx.GetString(path)
 		if !ok || have.rules[pos] != want.rules[i] {

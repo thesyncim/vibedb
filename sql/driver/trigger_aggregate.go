@@ -54,21 +54,21 @@ func (a *TransitionAggregates) values(start, n int) []transitionValue {
 
 // HasTransitionAggregates allows gateways to skip allocating state for ordinary writes.
 func (c *ClusterTableConstraints) HasTransitionAggregates(event ast.TriggerEvent) bool {
-	return c != nil && hasTransitionAggregates(c.meta, event)
+	return c != nil && c.meta.hasTransitionAggregates(event)
 }
-func hasTransitionAggregates(m *tableMeta, event ast.TriggerEvent) bool {
+func (m *tableMeta) hasTransitionAggregates(event ast.TriggerEvent) bool {
 	if m == nil {
 		return false
 	}
 	for i := range m.Triggers {
-		if m.Triggers[i].matchesEvent(event) && (aggregateProgram(m, i) != nil || bufferedJoin(m, i) || queryTransition(m, i)) {
+		if m.Triggers[i].matchesEvent(event) && (m.aggregateProgram(i) != nil || m.bufferedJoin(i) || m.queryTransition(i)) {
 			return true
 		}
 	}
 	return false
 }
 
-func queryTransition(m *tableMeta, i int) bool {
+func (m *tableMeta) queryTransition(i int) bool {
 	if !m.Triggers[i].Transition {
 		return false
 	}
@@ -76,7 +76,7 @@ func queryTransition(m *tableMeta, i int) bool {
 	return a != nil && a.transition != nil
 }
 
-func aggregateProgram(m *tableMeta, i int) *triggerProgram {
+func (m *tableMeta) aggregateProgram(i int) *triggerProgram {
 	if !m.Triggers[i].Transition {
 		return nil
 	}
@@ -104,7 +104,7 @@ func (a *TransitionAggregates) observe(m *tableMeta, event ast.TriggerEvent, doc
 		if !m.Triggers[i].matchesEvent(event) {
 			continue
 		}
-		if queryTransition(m, i) {
+		if m.queryTransition(i) {
 			if !captured {
 				if err := a.queries.observe(doc, old); err != nil {
 					return err
@@ -113,13 +113,13 @@ func (a *TransitionAggregates) observe(m *tableMeta, event ast.TriggerEvent, doc
 			}
 			continue
 		}
-		if bufferedJoin(m, i) {
+		if m.bufferedJoin(i) {
 			if err := a.joins.observe(m, i, doc, old); err != nil {
 				return err
 			}
 			continue
 		}
-		prog := aggregateProgram(m, i)
+		prog := m.aggregateProgram(i)
 		if prog == nil {
 			continue
 		}
@@ -268,7 +268,7 @@ func (a *TransitionAggregates) emitAggregate(p *triggerProgram, start int, emit 
 	args := a.args[:n]
 	defer clear(args)
 	if len(p.fn.GroupBy) == 0 {
-		return emitAggregateRow(p, emit, args, a.values(start, n))
+		return p.emitAggregateRow(emit, args, a.values(start, n))
 	}
 	if start >= len(a.groups) || a.groups[start] == nil {
 		return nil
@@ -282,14 +282,14 @@ func (a *TransitionAggregates) emitAggregate(p *triggerProgram, start int, emit 
 				keys = keys[1:]
 			}
 		}
-		if err := emitAggregateRow(p, emit, args, g.values[off:off+g.width]); err != nil {
+		if err := p.emitAggregateRow(emit, args, g.values[off:off+g.width]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func emitAggregateRow(p *triggerProgram, emit triggerEmitter, args []any, values []transitionValue) error {
+func (p *triggerProgram) emitAggregateRow(emit triggerEmitter, args []any, values []transitionValue) error {
 	for i, spec := range p.fn.Aggregates {
 		if spec.Name == "" {
 			continue
@@ -316,7 +316,7 @@ func emitAggregateRow(p *triggerProgram, emit triggerEmitter, args []any, values
 	return emit(p.insert, p.fn.InsertSQL, args)
 }
 
-func compileAggregate(check *compiledCheckConstraint, a *triggerProgram) {
+func (check *compiledCheckConstraint) compileAggregate(a *triggerProgram) {
 	fn := a.fn
 	if len(fn.Aggregates) == 0 {
 		check.runner.compileErr = errTriggerShape
@@ -325,6 +325,6 @@ func compileAggregate(check *compiledCheckConstraint, a *triggerProgram) {
 	fn.InsertSQL += " VALUES (?" + strings.Repeat(",?", len(fn.Aggregates)-1) + ")"
 	a.insert, check.runner.compileErr = ast.ParseStatement(fn.InsertSQL)
 	if check.runner.compileErr == nil && len(fn.Columns) > 0 {
-		initImageProjection(check, fn)
+		check.initImageProjection(fn)
 	}
 }

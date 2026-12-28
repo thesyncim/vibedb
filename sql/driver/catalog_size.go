@@ -15,7 +15,7 @@ import (
 // commit directly without spilling to .txspill.
 const defaultSQLMaxBatchDocuments = 256
 
-func durableOptions(t *table) durable.Options {
+func (t *table) durableOptions() durable.Options {
 	options := durable.Options{
 		Table: store.Options{Schema: t.schema},
 		// SQL acknowledges a mutation only after its recovery record or root is
@@ -61,7 +61,7 @@ func defaultDriverTxnLimits() durable.TxnLimits {
 	}
 }
 
-func syncTableIndexMeta(t *table) (bool, error) {
+func (t *table) syncIndexMeta() (bool, error) {
 	if t == nil || t.collection == nil {
 		return false, nil
 	}
@@ -103,7 +103,7 @@ func syncTableIndexMeta(t *table) (bool, error) {
 	return true, nil
 }
 
-func compileSchemaMeta(meta *schemaMeta) (*store.Schema, error) {
+func (meta *schemaMeta) compile() (*store.Schema, error) {
 	if meta == nil {
 		return nil, nil
 	}
@@ -175,7 +175,7 @@ func validatePrimarySchema(primaryKey string, schema *store.Schema) error {
 // current storage path; current catalogs never derive storage identity from a
 // SQL name.
 func (d *database) tablePath(name string) string {
-	if meta := d.catalog.Tables[name]; meta != nil {
+	if meta := d.catalog.Tables.get(name); meta != nil {
 		return d.tablePathForMeta(meta)
 	}
 	return ""
@@ -317,19 +317,19 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			"vibedb: invalid replicated shard store identity: %w", err,
 		)
 	}
-	if err := checkCatalogTableCount(len(catalog.Tables)); err != nil {
+	if err := checkCatalogTableCount(catalog.Tables.len()); err != nil {
 		return maxCatalogBytes + 1, err
 	}
-	if err := checkCatalogViewCount(len(catalog.Views)); err != nil {
+	if err := checkCatalogViewCount(catalog.Views.len()); err != nil {
 		return maxCatalogBytes + 1, err
 	}
-	if err := checkCatalogPropertyGraphCount(len(catalog.PropertyGraphs)); err != nil {
+	if err := checkCatalogPropertyGraphCount(catalog.PropertyGraphs.len()); err != nil {
 		return maxCatalogBytes + 1, err
 	}
-	if err := checkCatalogSequenceCount(len(catalog.Sequences)); err != nil {
+	if err := checkCatalogSequenceCount(catalog.Sequences.len()); err != nil {
 		return maxCatalogBytes + 1, err
 	}
-	if err := checkCatalogRoleCount(len(catalog.Roles)); err != nil {
+	if err := checkCatalogRoleCount(catalog.Roles.len()); err != nil {
 		return maxCatalogBytes + 1, err
 	}
 	size := 256 + integrityEnvelopeHeaderBytes
@@ -378,16 +378,16 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 		}
 	}
 	if catalog.ReplicatedApply != nil {
-		if !add(replicatedApplyMetaSizeBound(catalog.ReplicatedApply)) {
+		if !add(catalog.ReplicatedApply.sizeBound()) {
 			return size, catalogSizeError(size)
 		}
 	}
 	if catalog.ReplicatedChildApply != nil {
-		if !add(replicatedApplyMetaSizeBound(catalog.ReplicatedChildApply)) {
+		if !add(catalog.ReplicatedChildApply.sizeBound()) {
 			return size, catalogSizeError(size)
 		}
 	}
-	for name, meta := range catalog.Tables {
+	for name, meta := range catalog.Tables.all {
 		if !add(encodedJSONStringBytes(name) + catalogTableOverhead) {
 			return size, catalogSizeError(size)
 		}
@@ -518,7 +518,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			}
 		}
 	}
-	for name, meta := range catalog.Views {
+	for name, meta := range catalog.Views.all {
 		if !add(encodedJSONStringBytes(name) + 512) {
 			return size, catalogSizeError(size)
 		}
@@ -539,7 +539,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			}
 		}
 	}
-	for name, meta := range catalog.PropertyGraphs {
+	for name, meta := range catalog.PropertyGraphs.all {
 		if !add(encodedJSONStringBytes(name) + 256) {
 			return size, catalogSizeError(size)
 		}
@@ -557,7 +557,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 	if !add(settingsCatalogSizeBound(catalog.Settings)) {
 		return size, catalogSizeError(size)
 	}
-	for name, meta := range catalog.Sequences {
+	for name, meta := range catalog.Sequences.all {
 		if !add(encodedJSONStringBytes(name) + 512) {
 			return size, catalogSizeError(size)
 		}
@@ -568,7 +568,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			return size, catalogSizeError(size)
 		}
 	}
-	for name, meta := range catalog.Roles {
+	for name, meta := range catalog.Roles.all {
 		if !add(encodedJSONStringBytes(name) + 512) {
 			return size, catalogSizeError(size)
 		}
@@ -584,11 +584,11 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 			}
 		}
 	}
-	for role, tableGrants := range catalog.Grants {
+	for role, tableGrants := range catalog.Grants.all {
 		if !add(encodedJSONStringBytes(role) + 64) {
 			return size, catalogSizeError(size)
 		}
-		for tbl := range tableGrants {
+		for tbl := range tableGrants.all {
 			if !add(encodedJSONStringBytes(tbl) + 32) {
 				return size, catalogSizeError(size)
 			}
@@ -597,7 +597,7 @@ func catalogSizeUpperBound(catalog catalogFile) (int, error) {
 	return size, nil
 }
 
-func replicatedApplyMetaSizeBound(apply *replicatedApplyMeta) int {
+func (apply *replicatedApplyMeta) sizeBound() int {
 	placementBytes := 16
 	for _, sk := range apply.Placement.ShardKeys {
 		placementBytes += encodedJSONStringBytes(sk) + 4

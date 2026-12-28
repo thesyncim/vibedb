@@ -13,45 +13,26 @@ import (
 )
 
 type viewCatalogResolver struct {
-	views map[string]*viewMeta
+	views *nameTable[*viewMeta]
 }
 
 func (r viewCatalogResolver) ResolveSQLView(
 	name string,
 ) (query.SQLViewDefinition, bool, error) {
-	meta, ok := r.views[name]
-	return resolveViewDef(meta, ok, name)
+	meta, ok := r.views.find(name)
+	return meta.resolve(ok, name)
 }
 
 type viewOverlayResolver struct {
-	base    map[string]*viewMeta
-	idx     bytemap.Table[uint32]
-	overlay []namedViewMeta
-}
-
-const viewOverlayIndexThreshold = 8
-
-func (r *viewOverlayResolver) reset() {
-	r.idx.Reset()
-	r.overlay = r.overlay[:0]
+	nameTable[*viewMeta]
+	base *nameTable[*viewMeta]
 }
 
 func (r *viewOverlayResolver) find(name string) (*viewMeta, bool) {
-	if len(r.overlay) > 0 {
-		if r.idx.Len() != 0 {
-			if slot, ok := r.idx.GetString(name); ok {
-				return r.overlay[slot].meta, true
-			}
-		} else {
-			for i := range r.overlay {
-				if r.overlay[i].name == name {
-					return r.overlay[i].meta, true
-				}
-			}
-		}
+	if meta, ok := r.nameTable.find(name); ok {
+		return meta, true
 	}
-	meta, ok := r.base[name]
-	return meta, ok
+	return r.base.find(name)
 }
 
 func (r *viewOverlayResolver) lookup(name string) *viewMeta {
@@ -59,39 +40,14 @@ func (r *viewOverlayResolver) lookup(name string) *viewMeta {
 	return meta
 }
 
-func (r *viewOverlayResolver) set(name string, meta *viewMeta) {
-	if r.idx.Len() != 0 {
-		if slot, ok := r.idx.GetString(name); ok {
-			r.overlay[slot].meta = meta
-			return
-		}
-		r.idx.PutString(name, uint32(len(r.overlay)))
-		r.overlay = append(r.overlay, namedViewMeta{name: name, meta: meta})
-		return
-	}
-	for i := range r.overlay {
-		if r.overlay[i].name == name {
-			r.overlay[i].meta = meta
-			return
-		}
-	}
-	r.overlay = append(r.overlay, namedViewMeta{name: name, meta: meta})
-	if len(r.overlay) > viewOverlayIndexThreshold {
-		r.idx.Reserve(len(r.overlay))
-		for i := range r.overlay {
-			r.idx.PutString(r.overlay[i].name, uint32(i))
-		}
-	}
-}
-
 func (r *viewOverlayResolver) ResolveSQLView(
 	name string,
 ) (query.SQLViewDefinition, bool, error) {
 	meta, ok := r.find(name)
-	return resolveViewDef(meta, ok, name)
+	return meta.resolve(ok, name)
 }
 
-func resolveViewDef(meta *viewMeta, ok bool, name string) (query.SQLViewDefinition, bool, error) {
+func (meta *viewMeta) resolve(ok bool, name string) (query.SQLViewDefinition, bool, error) {
 	if !ok {
 		return query.SQLViewDefinition{}, false, nil
 	}
@@ -120,20 +76,13 @@ type preparedViewState struct {
 }
 
 func (d *database) validateViewCatalog() error {
-	if len(d.catalog.Views) == 0 {
+	if d.catalog.Views.len() == 0 {
 		return nil
 	}
-	var stackNames [8]string
-	names := stackNames[:0]
-	if len(d.catalog.Views) > len(stackNames) {
-		names = make([]string, 0, len(d.catalog.Views))
-	}
-	for name := range d.catalog.Views {
-		names = append(names, name)
-	}
-	slices.Sort(names)
+	var stackNames [linearNameLimit]string
+	names := d.catalog.Views.sortedNames(stackNames[:0])
 	for _, name := range names {
-		meta := d.catalog.Views[name]
+		meta := d.catalog.Views.get(name)
 		rebuilt, err := buildViewMeta(
 			context.Background(), nil,
 			name, meta.Query, meta.Columns,
@@ -161,14 +110,14 @@ func buildViewMeta[T *table | *tempTable](
 	name string,
 	querySQL string,
 	columns []string,
-	views map[string]*viewMeta,
-	tables map[string]T,
+	views *nameTable[*viewMeta],
+	tables *nameTable[T],
 	positionBase int,
 ) (*viewMeta, error) {
 	return buildViewMetaWithResolver(
 		ctx, cancel, name, querySQL, columns,
 		viewCatalogResolver{views: views},
-		func(dep string) *viewMeta { return views[dep] },
+		func(dep string) *viewMeta { return views.get(dep) },
 		tables,
 		positionBase,
 	)
@@ -182,7 +131,7 @@ func buildViewMetaWithResolver[T *table | *tempTable](
 	columns []string,
 	resolver query.SQLViewResolver,
 	lookupView func(string) *viewMeta,
-	tables map[string]T,
+	tables *nameTable[T],
 	positionBase int,
 ) (*viewMeta, error) {
 	if err := contextCheckpoint(ctx); err != nil {
@@ -252,7 +201,7 @@ func buildViewMetaWithResolver[T *table | *tempTable](
 			}
 		}
 	}
-	ownedOutputs := cloneStrings(outputs)
+	ownedOutputs := cloneStringSlice(outputs)
 	prepared.Release()
 
 	physical := selectPhysicalDependencies(tree)
@@ -267,7 +216,7 @@ func buildViewMetaWithResolver[T *table | *tempTable](
 		if err := check(); err != nil {
 			return nil, err
 		}
-		if _, ok := tables[physical[i].name]; !ok {
+		if _, ok := tables.find(physical[i].name); !ok {
 			return nil, rebaseViewDefinitionError(missingTableDependency(
 				physical[i].name, physical[i].pos, false,
 			), positionBase)
@@ -292,7 +241,7 @@ func buildViewMetaWithResolver[T *table | *tempTable](
 	}
 	meta := &viewMeta{
 		Query:             strings.Clone(querySQL),
-		Columns:           cloneStrings(columns),
+		Columns:           cloneStringSlice(columns),
 		Outputs:           ownedOutputs,
 		ViewDependencies:  viewDependencies,
 		TableDependencies: tableDependencies,
@@ -346,17 +295,6 @@ func equalViewMeta(left, right *viewMeta) bool {
 		slices.Equal(left.TableDependencies, right.TableDependencies)
 }
 
-func cloneStrings(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	cloned := make([]string, len(values))
-	for i := range values {
-		cloned[i] = strings.Clone(values[i])
-	}
-	return cloned
-}
-
 func (c *conn) expandPreparedViews(
 	ctx context.Context,
 	source string,
@@ -387,9 +325,9 @@ func (c *conn) expandPreparedViewsFromCatalog(
 	ctx context.Context,
 	source string,
 	tree *sqlast.SelectStmt,
-	views map[string]*viewMeta,
+	views *nameTable[*viewMeta],
 ) ([]viewDependency, error) {
-	if len(views) == 0 || !selectReferencesCatalogView(tree, views) {
+	if views.len() == 0 || !selectReferencesCatalogView(tree, views) {
 		return nil, nil
 	}
 	check := func() error {
@@ -411,7 +349,7 @@ func (c *conn) expandPreparedViewsFromCatalog(
 	dependencies := make([]viewDependency, len(expansion.Dependencies))
 	for i := range expansion.Dependencies {
 		dependency := expansion.Dependencies[i]
-		meta := views[dependency.Name]
+		meta := views.get(dependency.Name)
 		if meta == nil {
 			return nil, &viewDependencyError{name: dependency.Name, pos: dependency.Pos}
 		}
@@ -429,15 +367,15 @@ func (c *conn) expandPreparedViewsFromCatalog(
 // copying nor expander-side allocations to ordinary SELECT preparation.
 func selectReferencesCatalogView(
 	tree *sqlast.SelectStmt,
-	views map[string]*viewMeta,
+	views *nameTable[*viewMeta],
 ) bool {
 	_, _, exists := firstCatalogViewReference(tree, views)
 	return exists
 }
 
-func firstCatalogViewReference(tree *sqlast.SelectStmt, views map[string]*viewMeta) (name string, pos int, exists bool) {
+func firstCatalogViewReference(tree *sqlast.SelectStmt, views *nameTable[*viewMeta]) (name string, pos int, exists bool) {
 	exists = sqlast.AnyTable(tree, func(ref *sqlast.TableRef) bool {
-		if _, exists := views[ref.Name]; !exists {
+		if _, exists := views.find(ref.Name); !exists {
 			return false
 		}
 		name, pos = ref.Name, ref.Pos
@@ -449,7 +387,7 @@ func firstCatalogViewReference(tree *sqlast.SelectStmt, views map[string]*viewMe
 func rejectUnexpandedDMLViewReferences(
 	source string,
 	statement *sqlast.Statement,
-	views map[string]*viewMeta,
+	views *nameTable[*viewMeta],
 ) error {
 	if statement == nil {
 		return nil
@@ -463,7 +401,7 @@ func rejectUnexpandedDMLViewReferences(
 	default:
 		return nil
 	}
-	if len(views) == 0 {
+	if views.len() == 0 {
 		return nil
 	}
 	for _, tree := range trees {
@@ -489,9 +427,9 @@ func rejectUnexpandedDMLViewReferences(
 // The all-nil/no-view and ordinary no-subquery paths allocate nothing.
 func rejectReboundPreparedDMLViewReferences(
 	statement *sqlast.Statement,
-	views map[string]*viewMeta,
+	views *nameTable[*viewMeta],
 ) error {
-	if statement == nil || len(views) == 0 {
+	if statement == nil || views.len() == 0 {
 		return nil
 	}
 	var (
@@ -531,7 +469,7 @@ func (s *stmt) validateTransactionViewDependencies() error {
 	}
 	for i := range s.views.dependencies {
 		dependency := &s.views.dependencies[i]
-		if s.conn.tx.views[dependency.name] != dependency.meta {
+		if s.conn.tx.views.get(dependency.name) != dependency.meta {
 			return &viewDependencyError{
 				name: dependency.name, pos: dependency.pos, transaction: true,
 			}
@@ -546,7 +484,7 @@ func (s *stmt) validateViewDependenciesLocked() error {
 	}
 	for i := range s.views.dependencies {
 		dependency := &s.views.dependencies[i]
-		if s.conn.db.catalog.Views[dependency.name] != dependency.meta {
+		if s.conn.db.catalog.Views.get(dependency.name) != dependency.meta {
 			return &viewDependencyError{name: dependency.name, pos: dependency.pos}
 		}
 	}
@@ -559,7 +497,7 @@ func (s *stmt) validatePreparedViewDependencies(ctx context.Context) error {
 	}
 	if s.conn.memory != nil {
 		for _, dependency := range s.views.dependencies {
-			if s.conn.temps.views[dependency.name] != dependency.meta {
+			if s.conn.temps.views.get(dependency.name) != dependency.meta {
 				return &viewDependencyError{name: dependency.name, pos: dependency.pos}
 			}
 		}

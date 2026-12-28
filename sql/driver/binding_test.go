@@ -287,7 +287,7 @@ func TestOversizedPointKeyDoesNotGrowConnectionArena(t *testing.T) {
 	if err := rows.Close(); err != nil {
 		t.Fatal(err)
 	}
-	maxKeyBytes := connection.db.tables["docs"].collection.MaxKeyBytes()
+	maxKeyBytes := connection.db.tables.get("docs").collection.MaxKeyBytes()
 	if cap(connection.pointKeyRaw) > maxKeyBytes {
 		t.Fatalf(
 			"oversized probe retained %d key bytes, table maximum is %d",

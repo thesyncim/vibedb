@@ -38,7 +38,7 @@ const uniqueIndexCacheSlots = 128
 
 var uniqueIndexCache [uniqueIndexCacheSlots]atomic.Pointer[cachedUniqueIndex]
 
-func uniqueIndexCacheHash(meta *indexMeta) uint64 {
+func (meta *indexMeta) uniqueCacheHash() uint64 {
 	var h uint64 = 14695981039346656037
 	for i := range len(meta.Name) {
 		h ^= uint64(meta.Name[i])
@@ -57,7 +57,7 @@ func uniqueIndexCacheHash(meta *indexMeta) uint64 {
 	return h
 }
 
-func cachedUniqueIndexMatches(c *cachedUniqueIndex, meta *indexMeta) bool {
+func (c *cachedUniqueIndex) matches(meta *indexMeta) bool {
 	if c == nil || c.name != meta.Name || len(c.paths) != len(meta.Paths) {
 		return false
 	}
@@ -69,7 +69,7 @@ func cachedUniqueIndexMatches(c *cachedUniqueIndex, meta *indexMeta) bool {
 	return true
 }
 
-func compileOneUniqueIndex(meta *indexMeta) (compiledUniqueIndex, error) {
+func (meta *indexMeta) compileUniqueIndex() (compiledUniqueIndex, error) {
 	cacheable := len(meta.Name) <= 128 && len(meta.Paths) <= store.MaxIndexColumns
 	if cacheable {
 		for _, p := range meta.Paths {
@@ -80,8 +80,8 @@ func compileOneUniqueIndex(meta *indexMeta) (compiledUniqueIndex, error) {
 		}
 	}
 	if cacheable {
-		slot := &uniqueIndexCache[uniqueIndexCacheHash(meta)&(uniqueIndexCacheSlots-1)]
-		if cached := slot.Load(); cachedUniqueIndexMatches(cached, meta) {
+		slot := &uniqueIndexCache[meta.uniqueCacheHash()&(uniqueIndexCacheSlots-1)]
+		if cached := slot.Load(); cached.matches(meta) {
 			return cached.compiled, nil
 		}
 		pathsCopy := make([]string, len(meta.Paths))
@@ -136,7 +136,7 @@ func compileUniqueIndexes(indexes []indexMeta) ([]compiledUniqueIndex, error) {
 		if !meta.Unique {
 			continue
 		}
-		c, err := compileOneUniqueIndex(meta)
+		c, err := meta.compileUniqueIndex()
 		if err != nil {
 			return nil, err
 		}
@@ -328,7 +328,7 @@ func validateUniquePostimages(
 		if !indexes[i].Unique {
 			continue
 		}
-		c, err := compileOneUniqueIndex(&indexes[i])
+		c, err := indexes[i].compileUniqueIndex()
 		if err != nil {
 			return err
 		}
@@ -773,7 +773,7 @@ func probeUniquePostimageReps(
 // checkTableUnique checks an autocommit statement's rows, in the order it
 // writes them, against the table's unique indexes.
 func checkTableUnique(ctx context.Context, table *table, rows []seedDocument) error {
-	if len(rows) == 0 || !tableHasUniqueIndexes(table) {
+	if len(rows) == 0 || !table.hasUniqueIndexes() {
 		return nil
 	}
 	u := uniqueClaimsPool.Get().(*uniqueClaims)
@@ -786,7 +786,7 @@ func checkTableUnique(ctx context.Context, table *table, rows []seedDocument) er
 
 // checkTableChanges is checkTableUnique for the first n changes of c.
 func checkTableChanges(ctx context.Context, table *table, c *tableaccess.Changes, n int) error {
-	if n == 0 || c.Kind(0) == tableaccess.Delete || !tableHasUniqueIndexes(table) {
+	if n == 0 || c.Kind(0) == tableaccess.Delete || !table.hasUniqueIndexes() {
 		return nil
 	}
 	u := uniqueClaimsPool.Get().(*uniqueClaims)
@@ -841,7 +841,7 @@ func checkTransactionUnique(ctx context.Context, state *txTable, changes []stage
 	return err
 }
 
-func tableHasUniqueIndexes(table *table) bool {
+func (table *table) hasUniqueIndexes() bool {
 	return table != nil && table.meta != nil && hasUniqueIndex(table.meta.Indexes)
 }
 
@@ -977,7 +977,7 @@ func validateTransactionUniqueStatement(
 	if state == nil || len(state.uniqueIndexes) == 0 {
 		return nil
 	}
-	if uniqueRunPreferred(&state.writes) {
+	if state.writes.uniqueRunPreferred() {
 		// Earlier statements proved their rows; only staged rows are
 		// candidates.
 		snap := state.snapshot
@@ -1112,7 +1112,7 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 		if snap == nil || seen.Len() == 0 {
 			continue
 		}
-		if err := rangeTableSnapshotRaw(state.incarnation, snap, state.limits.MaxKeyBytes, func(key, doc []byte) error {
+		if err := state.incarnation.rangeSnapshotRaw(snap, state.limits.MaxKeyBytes, func(key, doc []byte) error {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err
 			}
@@ -1140,21 +1140,18 @@ func validateStagedUniqueIndexesAgainstSnapshot(
 // uniqueRunPreferred reports whether a write set is large enough that its
 // unique checks should sort externally instead of building maps of the
 // final image.
-func uniqueRunPreferred(w *txWriteSet) bool {
+func (w *txWriteSet) uniqueRunPreferred() bool {
 	return w.spill != nil || w.count() > uniqueRunMinRows
 }
 
 // uniqueRunMinRows is the write-set size past which unique checks sort.
 const uniqueRunMinRows = 4096
 
-func validateTransactionUniqueCommit(
-	table *table,
-	state *txTable,
-) error {
-	if state == nil || !tableHasUniqueIndexes(table) {
+func (table *table) validateTransactionUniqueCommit(state *txTable) error {
+	if state == nil || !table.hasUniqueIndexes() {
 		return nil
 	}
-	if uniqueRunPreferred(&state.writes) {
+	if state.writes.uniqueRunPreferred() {
 		snapshot, err := table.collection.Snapshot()
 		if err != nil {
 			return err

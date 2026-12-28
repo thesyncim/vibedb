@@ -89,7 +89,7 @@ func (a *ReplicatedApply) BuildReplicatedSchemaDDLShadow(ctx context.Context, op
 		return ReplicatedSchemaDDLShadow{}, err
 	}
 	target := catalogFile(decoded)
-	truncate, noOp, err := lowerReplicatedSchemaDDL(&target, statement)
+	truncate, noOp, err := target.lowerReplicatedSchemaDDL(statement)
 	if err != nil || noOp {
 		return ReplicatedSchemaDDLShadow{Operation: operation, NoOp: noOp}, err
 	}

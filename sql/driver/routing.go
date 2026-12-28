@@ -161,7 +161,7 @@ type shardConstraint struct {
 // against binding's shard-key columns and recording the equality and membership
 // predicates per ordinal. It is the plan-time half of route-after-bind; Bind is
 // the per-execution half.
-func compileConstraintProgram(binding *placementBinding, where *sqlast.Expr) *constraintProgram {
+func (binding *placementBinding) compileConstraintProgram(where *sqlast.Expr) *constraintProgram {
 	return &constraintProgram{
 		binding: binding,
 		shared:  CompileConstraintProgram(binding.placement.Columns, where),
@@ -780,10 +780,7 @@ func documentShardKey(
 // routeShardKey routes one full shard key (one scalar per placement column) to
 // its fenced leader target. A full native key resolves to one keyspace point,
 // so this path bypasses relation-style destination slices entirely.
-func routeShardKey(
-	binding *placementBinding,
-	key []distribution.Scalar,
-) (distribution.Target, error) {
+func (binding *placementBinding) routeShardKey(key []distribution.Scalar) (distribution.Target, error) {
 	if binding == nil || binding.native == nil || binding.manifest == nil {
 		return distribution.Target{}, errors.New(
 			"vibedb: incomplete placed-table routing binding",
@@ -822,7 +819,7 @@ func (s *insertPreflightState) add(
 	if err != nil {
 		return err
 	}
-	target, err := routeShardKey(binding, key)
+	target, err := binding.routeShardKey(key)
 	if err != nil {
 		return err
 	}
@@ -848,7 +845,7 @@ func (s *insertPreflightState) add(
 // all rows before any dispatch, and returns the single target route. Rows that
 // do not all resolve to the same one shard return ErrCrossShardWrite; no row is
 // dispatched, matching the current single-target-shard rule.
-func insertPreflight(binding *placementBinding, documents [][]byte) (distribution.Route, error) {
+func (binding *placementBinding) insertPreflight(documents [][]byte) (distribution.Route, error) {
 	var state insertPreflightState
 	for idx, document := range documents {
 		if err := state.add(binding, document, idx); err != nil {
@@ -870,7 +867,7 @@ func insertPreflight(binding *placementBinding, documents [][]byte) (distributio
 // resolve to exactly one physical shard. A RouteEmpty (no
 // matching rows) is accepted as a no-op. An unknown, targeted multi-shard, or
 // scatter route returns ErrScatterWrite before any dispatch.
-func singleShardRoute(prog *constraintProgram, router *distribution.Router, args []any) (distribution.Route, error) {
+func (prog *constraintProgram) singleShardRoute(router *distribution.Router, args []any) (distribution.Route, error) {
 	route, err := prog.Route(router, args)
 	if err != nil {
 		if errors.Is(err, distribution.ErrScatterRejected) {
@@ -892,15 +889,12 @@ func singleShardRoute(prog *constraintProgram, router *distribution.Router, args
 // the same shard the update targets, so the replacement cannot move a row across
 // shards. It is a no-op when the update matched no rows. A replacement whose
 // shard-key columns route elsewhere returns ErrShardKeyImmutable.
-func checkShardKeyImmutable(binding *placementBinding, router *distribution.Router, target distribution.Route, replacement []byte) error {
-	_, err := checkShardKeyImmutableInto(
-		binding, router, target, replacement, nil,
-	)
+func (binding *placementBinding) checkShardKeyImmutable(router *distribution.Router, target distribution.Route, replacement []byte) error {
+	_, err := binding.checkShardKeyImmutableInto(router, target, replacement, nil)
 	return err
 }
 
-func checkShardKeyImmutableInto(
-	binding *placementBinding,
+func (binding *placementBinding) checkShardKeyImmutableInto(
 	router *distribution.Router,
 	target distribution.Route,
 	replacement []byte,
@@ -916,7 +910,7 @@ func checkShardKeyImmutableInto(
 	if err != nil {
 		return textScratch, err
 	}
-	routed, err := routeShardKey(binding, key)
+	routed, err := binding.routeShardKey(key)
 	if err != nil {
 		return textScratch, err
 	}

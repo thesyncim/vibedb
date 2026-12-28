@@ -635,7 +635,7 @@ func (a *ReplicatedApply) ResourceStats() (ReplicatedApplyResourceStats, error) 
 	}
 	for ordinal := uint16(0); ordinal < identity.RelationCount; ordinal++ {
 		relation := identity.Relations[ordinal]
-		table := a.database.tables[relation.Table]
+		table := a.database.tables.get(relation.Table)
 		if table == nil || table.collection == nil {
 			return ReplicatedApplyResourceStats{}, ErrReplicatedApplyMismatch
 		}

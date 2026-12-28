@@ -33,12 +33,12 @@ func TestSota4ClosedSnapSet(t *testing.T) {
 func TestSota4ReleaseSnapshotsZeroAllocs(t *testing.T) {
 	for _, n := range []int{1, 4, 8} {
 		snaps := make([]*durable.Snapshot, n)
-		tables := make(map[string]*txTable, n)
+		tables := newNameTable[*txTable](n)
 		entries := make([]*txTable, n)
 		for i := range n {
 			snaps[i] = new(durable.Snapshot)
 			tbl := &txTable{name: fmt.Sprintf("t%d", i), refreshSnapshot: snaps[i]}
-			tables[tbl.name] = tbl
+			tables.set(tbl.name, tbl)
 			entries[i] = tbl
 		}
 		tr := &tx{

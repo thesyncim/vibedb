@@ -29,7 +29,7 @@ func replicatedPointRawKey(t *testing.T, fixture replicatedPointSessionFixture, 
 	t.Helper()
 	core := fixture.claim.database
 	core.mu.RLock()
-	table := core.tables[fixture.base.UserTable]
+	table := core.tables.get(fixture.base.UserTable)
 	key, err := documentKey(document, table.meta.PrimaryKey, table.primary, table.collection.MaxKeyBytes())
 	core.mu.RUnlock()
 	if err != nil {
@@ -89,7 +89,7 @@ func runReplicatedPointRawCase(
 			ctx, args, primaryPath, [][]byte{candidateKey}, &cursor,
 		)
 	} else {
-		state := session.conn.tx.tables[prepared.statement.query.Table()]
+		state := session.conn.tx.tables.get(prepared.statement.query.Table())
 		if state == nil {
 			return nil, 0, errors.New("point test: missing transaction table state")
 		}
@@ -129,7 +129,7 @@ func runReplicatedPointRawCase(
 	if mutateInput {
 		// Result cells must also outlive the synchronous raw source itself.
 		// The session owns this copy, independently of the caller buffer above.
-		state := session.conn.tx.tables[prepared.statement.query.Table()]
+		state := session.conn.tx.tables.get(prepared.statement.query.Table())
 		clear(state.pointDocument)
 	}
 	pointDocs := session.conn.pointDocs.Len()
@@ -377,7 +377,7 @@ func TestReplicatedPointRawWrapperClearsAcrossHitMissAndError(t *testing.T) {
 	}
 	assertReplicatedPointRawWrapperEmpty(t, prepared, &session.conn)
 
-	state := session.conn.tx.tables[prepared.statement.query.Table()]
+	state := session.conn.tx.tables.get(prepared.statement.query.Table())
 	state.pointDocument = []byte("{")
 	cursor = Cursor{}
 	if err := prepared.QueryCandidateKeysInto(

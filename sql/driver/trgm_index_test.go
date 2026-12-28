@@ -107,7 +107,7 @@ func TestTrgmSQLAndGINIndexEndToEnd(t *testing.T) {
 		}
 		c.db.mu.RLock()
 		defer c.db.mu.RUnlock()
-		tbl := c.db.tables["legal_vocab"]
+		tbl := c.db.tables.get("legal_vocab")
 		args := []any{"%procur%"}
 		_, used, qErr := c.trgmQuerySource(context.Background(), st.sidecar.trgmPlan, tbl, nil, args)
 		if qErr != nil || !used {

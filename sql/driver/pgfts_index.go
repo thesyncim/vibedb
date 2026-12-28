@@ -323,9 +323,9 @@ func (e *pgftsIndexEntry) ensureTINLoadedLocked(t *table) {
 	}
 	idx := tin.NewIndexWithAnalyzer(tin.AnalyzerDefault)
 	if t != nil && t.collection != nil && e.keyToDocID.Len() > 0 {
-		if limits, err := tableMutationLimits(t); err == nil {
+		if limits, err := t.mutationLimits(); err == nil {
 			if snap, sErr := t.collection.Snapshot(); sErr == nil {
-				_ = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+				_ = t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 					docID, ok := e.keyToDocID.Get(key)
 					if !ok || docID == 0 {
 						return nil
@@ -411,7 +411,7 @@ func (d *database) pgftsRegistryLocked() (*pgftsRegistry, error) {
 	}
 	pruned := false
 	for _, meta := range cat.Indexes {
-		t, exists := d.tables[meta.Table]
+		t, exists := d.tables.find(meta.Table)
 		if !exists {
 			pruned = true
 			_ = os.Remove(filepath.Join(d.dataDir, meta.FileBase+".vfts"))
@@ -523,7 +523,7 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 		e.releaseRedundantTINLocked()
 		return nil
 	}
-	limits, err := tableMutationLimits(t)
+	limits, err := t.mutationLimits()
 	if err != nil {
 		return err
 	}
@@ -533,7 +533,7 @@ func (d *database) rebuildPGFTSEntryHoldLock(e *pgftsIndexEntry, t *table) error
 	}
 	defer snap.Close()
 	sorted := true
-	err = rangeTableSnapshotRaw(t, snap, limits.MaxKeyBytes, func(key, doc []byte) error {
+	err = t.rangeSnapshotRaw(snap, limits.MaxKeyBytes, func(key, doc []byte) error {
 		var hasStr bool
 		var exErr error
 		e.strBuf, hasStr, exErr = extractJSONStringBytes(e.colPtr, doc, e.strBuf)
@@ -571,7 +571,7 @@ func (c *conn) execPGFTSIndexDDL(ctx context.Context, ddl *preparedSidecarIndexD
 	}
 	defer c.db.mu.Unlock()
 
-	t, ok := c.db.tables[ddl.tableName]
+	t, ok := c.db.tables.find(ddl.tableName)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, ddl.tableName)
 	}
@@ -586,7 +586,7 @@ func (c *conn) execPGFTSIndexDDL(ctx context.Context, ddl *preparedSidecarIndexD
 		}
 		return nil, fmt.Errorf("%w: %q", ErrIndexExists, ddl.indexName)
 	}
-	if tableMetaHasIndexName(t.meta, ddl.indexName) {
+	if t.meta.hasIndexName(ddl.indexName) {
 		if ddl.ifNotExists {
 			return result{}, nil
 		}
@@ -903,7 +903,7 @@ func (d *database) flushPGFTSIndexesLocked() error {
 	entries := d.pgftsIdx.snapshotEntries()
 	var firstErr error
 	for _, e := range entries {
-		t := d.tables[e.meta.Table]
+		t := d.tables.get(e.meta.Table)
 		var tableGen uint64
 		if t != nil && t.collection != nil {
 			tableGen = t.collection.Generation()

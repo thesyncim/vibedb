@@ -15,25 +15,25 @@ func BenchmarkSota4ReleaseSnapshots1Table(b *testing.B) {
 	snaps := []*durable.Snapshot{new(durable.Snapshot)}
 	t := &tx{
 		borrowedSnapshots: true,
-		tables: map[string]*txTable{
+		tables: testNameTable(map[string]*txTable{
 			"t1": {name: "t1", refreshSnapshot: snaps[0]},
-		},
+		}),
 	}
 	b.ReportAllocs()
 	for b.Loop() {
 		t.shellsKept = false
-		t.tables["t1"].refreshSnapshot = snaps[0]
+		t.tables.get("t1").refreshSnapshot = snaps[0]
 		t.releaseSnapshots()
 	}
 }
 
 func BenchmarkSota4ReleaseSnapshots4Tables(b *testing.B) {
 	var snaps [4]*durable.Snapshot
-	tables := make(map[string]*txTable, 4)
+	tables := newNameTable[*txTable](4)
 	for i := range snaps {
 		snaps[i] = new(durable.Snapshot)
 		name := fmt.Sprintf("t%d", i)
-		tables[name] = &txTable{name: name, refreshSnapshot: snaps[i]}
+		tables.set(name, &txTable{name: name, refreshSnapshot: snaps[i]})
 	}
 	t := &tx{
 		borrowedSnapshots: true,
@@ -43,7 +43,7 @@ func BenchmarkSota4ReleaseSnapshots4Tables(b *testing.B) {
 	for b.Loop() {
 		t.shellsKept = false
 		for i := range snaps {
-			tables[fmt.Sprintf("t%d", i)].refreshSnapshot = snaps[i]
+			tables.get(fmt.Sprintf("t%d", i)).refreshSnapshot = snaps[i]
 		}
 		t.releaseSnapshots()
 	}

@@ -31,7 +31,7 @@ func (d *Database) reserveReplicatedChildApply(
 		return err
 	}
 	meta := replicatedApplyMetaFromIdentity(reserved)
-	if err := validateReplicatedApplyMeta(&meta, &expected); err != nil {
+	if err := meta.validate(&expected); err != nil {
 		return err
 	}
 	expected = ownedReplicatedShardStoreIdentity(expected)
@@ -57,7 +57,7 @@ func (d *Database) reserveReplicatedChildApply(
 			return ErrReplicatedSnapshotStageProof
 		}
 		for ordinal := 0; ordinal < int(expected.RelationCount); ordinal++ {
-			table := core.tables[expected.Relations[ordinal].Table]
+			table := core.tables.get(expected.Relations[ordinal].Table)
 			if table == nil || table.collection == nil || table.collection.Len() != 0 {
 				return ErrReplicatedSnapshotStageProof
 			}

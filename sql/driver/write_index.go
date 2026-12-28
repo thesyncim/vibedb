@@ -112,7 +112,7 @@ func (d *database) createIndexContextJob(
 		d.mu.Unlock()
 		return nil, err
 	}
-	t, exists := d.tables[definition.Table]
+	t, exists := d.tables.find(definition.Table)
 	if !exists {
 		d.mu.Unlock()
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
@@ -184,7 +184,7 @@ func (d *database) createIndexContextJob(
 	// still required under the publication lock below because replacement can
 	// race this observation.
 	d.mu.RLock()
-	current, exists := d.tables[definition.Table]
+	current, exists := d.tables.find(definition.Table)
 	d.mu.RUnlock()
 	if !exists || current != t {
 		return nil, fmt.Errorf(
@@ -198,14 +198,14 @@ func (d *database) createIndexContextJob(
 		// table cannot be snapshotted, and fence the retained/unknown layout
 		// before returning the durability error.
 		d.mu.Lock()
-		if current, exists := d.tables[definition.Table]; !exists || current != t {
+		if current, exists := d.tables.find(definition.Table); !exists || current != t {
 			d.mu.Unlock()
 			return nil, fmt.Errorf(
 				"%w: table %q storage changed during CREATE INDEX",
 				ErrTransactionConflict, definition.Table,
 			)
 		}
-		_, _ = syncTableIndexMeta(t)
+		_, _ = t.syncIndexMeta()
 		d.catalogWritePending = true
 		d.advanceLayoutEpochLocked()
 		d.mu.Unlock()
@@ -235,14 +235,14 @@ func (d *database) createIndexContextJob(
 		// while the online build ran, the committed index belongs only to retired
 		// storage and must never be acknowledged as part of the current table.
 		d.mu.Lock()
-		if current, exists := d.tables[definition.Table]; !exists || current != t {
+		if current, exists := d.tables.find(definition.Table); !exists || current != t {
 			d.mu.Unlock()
 			return nil, fmt.Errorf(
 				"%w: table %q storage changed during CREATE INDEX",
 				ErrTransactionConflict, definition.Table,
 			)
 		}
-		_, _ = syncTableIndexMeta(t)
+		_, _ = t.syncIndexMeta()
 		d.catalogWritePending = true
 		d.advanceLayoutEpochLocked()
 		d.mu.Unlock()
@@ -252,7 +252,7 @@ func (d *database) createIndexContextJob(
 		)
 	}
 	defer d.mu.Unlock()
-	if current, exists := d.tables[definition.Table]; !exists || current != t {
+	if current, exists := d.tables.find(definition.Table); !exists || current != t {
 		return nil, fmt.Errorf(
 			"%w: table %q storage changed during CREATE INDEX",
 			ErrTransactionConflict, definition.Table,
@@ -263,7 +263,7 @@ func (d *database) createIndexContextJob(
 	// fails below.
 	t.schemaRev = d.nextTableSchemaRevLocked()
 	d.advanceLayoutEpochLocked()
-	if _, syncErr := syncTableIndexMeta(t); syncErr != nil {
+	if _, syncErr := t.syncIndexMeta(); syncErr != nil {
 		d.catalogWritePending = true
 		return nil, fmt.Errorf(
 			"%w: durable index committed before SQL catalog refresh: %v",
@@ -323,7 +323,7 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 		if errors.Is(err, durable.ErrCommitOutcomeUnknown) {
 			// The durable page catalog is authoritative for the Unique bit. Mirror
 			// whatever is observable and retain a pending SQL-catalog repair.
-			_, _ = syncTableIndexMeta(t)
+			_, _ = t.syncIndexMeta()
 			d.catalogWritePending = true
 			d.advanceLayoutEpochLocked()
 			return nil, err
@@ -339,7 +339,7 @@ func (d *database) createUniqueIndexMaterializedLockedContext(
 		Paths:  append([]string(nil), definition.Definition.Paths...),
 		Unique: true,
 	})
-	if _, syncErr := syncTableIndexMeta(t); syncErr != nil {
+	if _, syncErr := t.syncIndexMeta(); syncErr != nil {
 		d.catalogWritePending = true
 		d.advanceLayoutEpochLocked()
 		return nil, fmt.Errorf(
@@ -381,7 +381,7 @@ func (d *database) createIndexLockedContext(
 	if err := validateIndexDefinition(definition); err != nil {
 		return nil, err
 	}
-	t, exists := d.tables[definition.Table]
+	t, exists := d.tables.find(definition.Table)
 	if !exists {
 		return nil, fmt.Errorf("%w: %q", ErrTableNotFound, definition.Table)
 	}
@@ -413,11 +413,11 @@ func (d *database) createIndexLockedContext(
 		Unique: definition.Unique,
 		Method: indexDefinitionMethod(definition),
 	})
-	candidateMeta := cloneTableMeta(t.meta)
+	candidateMeta := t.meta.clone()
 	candidateMeta.Indexes = proposed
-	if err := durable.ValidateOptions(durableOptions(&table{
+	if err := durable.ValidateOptions((&table{
 		meta: candidateMeta, schema: t.schema,
-	})); err != nil {
+	}).durableOptions()); err != nil {
 		return nil, fmt.Errorf(
 			"vibedb: CREATE INDEX %q cannot be represented durably: %w",
 			definition.Definition.Name, err)

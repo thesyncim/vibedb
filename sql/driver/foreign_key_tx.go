@@ -144,7 +144,7 @@ func (t *tx) walkFKClosureLocked(ctx context.Context, rootTable string, material
 			continue
 		}
 		var tbl *table
-		if st := t.tables[name]; st != nil {
+		if st := t.tables.get(name); st != nil {
 			tbl = st.incarnation
 		} else {
 			layout, ok := t.tableLayoutAtBegin(name)
@@ -157,7 +157,7 @@ func (t *tx) walkFKClosureLocked(ctx context.Context, rootTable string, material
 			if err := t.materializeTable(ctx, name, layout, true); err != nil {
 				return false, err
 			}
-			if st := t.tables[name]; st != nil {
+			if st := t.tables.get(name); st != nil {
 				if st.conflicts != nil {
 					st.conflictRevision = st.conflicts.begin()
 					st.statementRevision = st.conflictRevision
@@ -245,7 +245,7 @@ func (t *tx) validateForeignKeysAtCommitLocked(dirty []commitDirtyTable) error {
 		st := dirty[i].state
 		for wi := range st.writes.count() {
 			key, m := st.writes.at(wi)
-			oldDoc, found, err := snapshotAppendRawForTable(dirty[i].table, snap, nil, []byte(key))
+			oldDoc, found, err := dirty[i].table.snapshotAppendRaw(snap, nil, []byte(key))
 			if err != nil {
 				return err
 			}
@@ -354,13 +354,13 @@ func (t *tx) buildShadowForeignKeyMetaLocked(
 			refCols[i] = string(p.AppendPointer(nil))
 		}
 	} else {
-		pkPtrs := tablePrimaryKeyPointers(parentMeta)
+		pkPtrs := parentMeta.primaryKeyPointers()
 		if len(pkPtrs) != len(cols) {
 			return foreignKeyMeta{}, fmt.Errorf("%w: foreign key column count (%d) does not match primary key of %q (%d)", ErrInvalidForeignKey, len(cols), fkDef.RefTable, len(pkPtrs))
 		}
 		refCols = pkPtrs
 	}
-	if _, _, _, ok := matchUniqueBacking(parentMeta, refCols); !ok {
+	if _, _, _, ok := parentMeta.matchUniqueBacking(refCols); !ok {
 		return foreignKeyMeta{}, fmt.Errorf("%w: there is no unique constraint matching given keys for referenced table %q", ErrInvalidForeignKey, fkDef.RefTable)
 	}
 	name := fkDef.Name
@@ -388,7 +388,7 @@ func (t *tx) validateVisibleRowsForForeignKeyLocked(ctx context.Context, childNa
 	}
 	defer done()
 	rows := 0
-	return visitVisibleTxRows(state, func(_ string, doc []byte) error {
+	return state.visitVisibleRows(func(_ string, doc []byte) error {
 		if rows&1023 == 0 {
 			if err := contextCheckpoint(ctx); err != nil {
 				return err

@@ -200,12 +200,12 @@ func TestLowerReplicatedSchemaDDLMultiColumnUniqueIndexKeyArity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target := &catalogFile{
-				Tables: map[string]*tableMeta{
+				Tables: testNameTable(map[string]*tableMeta{
 					"items": {
 						PrimaryKey:   "/id",
 						Materialized: true,
 					},
-				},
+				}),
 				ReplicatedShardStore: &ReplicatedShardStoreIdentity{
 					UserTable:       "items",
 					UserPrimaryKeys: []string{"/id"},
@@ -228,7 +228,7 @@ func TestLowerReplicatedSchemaDDLMultiColumnUniqueIndexKeyArity(t *testing.T) {
 				t.Fatalf("PrepareDML: %v", err)
 			}
 			defer stmt.Release()
-			_, noOp, err := lowerReplicatedSchemaDDL(target, stmt)
+			_, noOp, err := target.lowerReplicatedSchemaDDL(stmt)
 			if err != nil || noOp {
 				t.Fatalf("lowerReplicatedSchemaDDL: noOp=%t err=%v", noOp, err)
 			}
