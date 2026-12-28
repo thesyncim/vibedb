@@ -516,21 +516,6 @@ relation descriptor), `VDBSCHK\x00` (96-byte chunk header; chunk flag `0x01`
 `XCR1`, and `Raw`), and `VDBSEND\x00` (240-byte final certificate footer).
 `DefaultSnapshotArtifactChunkBytes = 4 MiB`; `MinSnapshotArtifactChunkBytes = 4 KiB`.
 
-### `VDS1` and `VDSQ`: standalone replication stream & sequencer codecs
-
-Live in the top-level `replication/` package:
-
-- **`VDS1`** ([`replication/delta_snapshot_stream.go`](../../replication/delta_snapshot_stream.go)):
-  48-byte LE header (`"VDS1"`, `ver=1`, `kind`: `1` Replace / `2` Delete /
-  `3` Commit, `reserved(u16=0)`, `SnapshotID(u64)`, `SeqNo(u64)`,
-  `LeafIndex(u32)`, `payloadLen(u32 <= 16 MiB)`, 128-bit `VDSFingerprint`),
-  payload, and 4-byte Castagnoli CRC32C trailer.
-- **`VDSQ`** ([`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go)):
-  24-byte LE header (`"VDSQ"`, `Epoch(u64)`, `txCount(u32 <= 1<<16)`,
-  `opCount(u32 <= 1<<20)`, `flags(u32=0)`), interleaved 20-byte tx headers
-  (strictly ascending `Seq`) and 24-byte op records, and 4-byte Castagnoli
-  CRC32C trailer.
-
 ## 5.3 Distributed Transactions and Row-Lock Wire
 
 All records in `internal/distributedtxn` are **little-endian** with a trailing
@@ -802,7 +787,6 @@ validated against `replicatedFrameByteBudget` before allocation;
 | `VRL1` delta log codec | [`internal/replicatedstate/delta_log_codec.go`](../../internal/replicatedstate/delta_log_codec.go) (`VRL1Encoder`) |
 | `VDBRSM` & transaction state codecs | [`internal/replicatedstate/state_codec.go`](../../internal/replicatedstate/state_codec.go), [`transaction_codec.go`](../../internal/replicatedstate/transaction_codec.go) |
 | `VDBSNAP` artifacts & `UCT1` chunks | [`internal/replicatedstate/snapshot_artifact.go`](../../internal/replicatedstate/snapshot_artifact.go), [`snapshot_uct1.go`](../../internal/replicatedstate/snapshot_uct1.go) |
-| `VDS1` & `VDSQ` standalone replication codecs | [`replication/delta_snapshot_stream.go`](../../replication/delta_snapshot_stream.go), [`replication/deterministic_sequencer.go`](../../replication/deterministic_sequencer.go) |
 | `VTC1`, `VTP1`, `VTD1`, `VTI1`, `VTCI`, `VTJ1`, `VTM1`, `VTCM`, `VTRC` | [`internal/distributedtxn/codec.go`](../../internal/distributedtxn/codec.go), [`interactive_mvcc.go`](../../internal/distributedtxn/interactive_mvcc.go), [`interactive_record.go`](../../internal/distributedtxn/interactive_record.go), [`journal.go`](../../internal/distributedtxn/journal.go), [`manifest.go`](../../internal/distributedtxn/manifest.go), [`replicated_codec.go`](../../internal/distributedtxn/replicated_codec.go) |
 | Row-lock wire (`Op-18` / `Kind-19`) | [`shardservice/row_lock_wire.go`](../../shardservice/row_lock_wire.go) (`AppendReplicatedRowLockRequest`, `OpenReplicatedRowLockResultValue`) |
 | `VDRF` Raft transport, TLS & enrollment | [`internal/rafttransport/frame.go`](../../internal/rafttransport/frame.go), [`stream.go`](../../internal/rafttransport/stream.go), [`identity.go`](../../internal/rafttransport/identity.go), [`enrollment_control.go`](../../internal/rafttransport/enrollment_control.go) |
