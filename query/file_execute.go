@@ -317,12 +317,10 @@ type fileWorkspace struct {
 	columnar *fileColumnarScratch
 
 	// Reusable SOTA vectorized execution state (VecVM, AdaptiveInt64GroupBy, VecTopK).
-	vecTopKState  fileVecTopKState
-	vecVMSumState fileVecVMSumState
-	adaptiveState fileAdaptiveGroupState
-	vecTopKSc     vecTopKScratch
-	vecTopKI64    []int64
-	vecTopKIdx    []uint32
+	vecTopKState fileVecTopKState
+	vecTopKSc    vecTopKScratch
+	vecTopKI64   []int64
+	vecTopKIdx   []uint32
 }
 
 // release drops storage retained by durable index planning and batch scanning.
@@ -371,8 +369,6 @@ func (w *fileWorkspace) release() {
 	w.fastGroups.release()
 	w.fastFilter.release()
 	w.vecTopKState = fileVecTopKState{}
-	w.vecVMSumState = fileVecVMSumState{}
-	w.adaptiveState = fileAdaptiveGroupState{}
 	w.vecTopKSc = vecTopKScratch{}
 	w.vecTopKI64 = nil
 	w.vecTopKIdx = nil

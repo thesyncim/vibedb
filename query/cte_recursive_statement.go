@@ -6,9 +6,6 @@ import (
 	"math"
 	"strings"
 	"sync/atomic"
-
-	"github.com/thesyncim/vibedb/internal/pginput"
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 var ErrRecursiveCTEStatement = errors.New(
@@ -357,57 +354,12 @@ func (t *RecursiveCTEStatementTerm) coerceCell(
 	cell Cell,
 	coercion setStatementColumnCoercion,
 ) (Cell, error) {
-	if cell.kind == TypeNull {
-		return cell, nil
+	rightKind := TypeString
+	if coercion.target == OutputSQLBool {
+		rightKind = TypeBool
 	}
-	switch coercion.target {
-	case OutputSQLBool:
-		if cell.kind == TypeBool {
-			return cell, nil
-		}
-		if cell.kind != TypeString {
-			return Cell{}, &ScalarTypeError{
-				Pos: coercion.pos, Operation: "recursive UNION boolean coercion",
-				Left: cell.kind, Right: TypeBool,
-			}
-		}
-		value, ok := pginput.Boolean(cell.text)
-		if !ok {
-			return Cell{}, &ScalarInvalidTextError{
-				Pos: coercion.pos, Target: "BOOLEAN",
-			}
-		}
-		return cellFromScalar(scalar{kind: kindBool, bval: value}), nil
-	case OutputSQLText, OutputSQLVarchar, OutputSQLName, OutputSQLBPChar:
-		switch cell.kind {
-		case TypeString:
-			return cell, nil
-		case TypeBool:
-			text := "false"
-			if cell.flag&cellTrue != 0 {
-				text = "true"
-			}
-			return Cell{kind: TypeString, text: text}, nil
-		case TypeNumber:
-			raw := cell.raw
-			if len(raw) == 0 {
-				start := len(t.coerceArena)
-				t.coerceArena = cell.AppendJSON(t.coerceArena)
-				raw = t.coerceArena[start:len(t.coerceArena):len(t.coerceArena)]
-			}
-			return Cell{kind: TypeString, text: byteview.String(raw)}, nil
-		default:
-			return Cell{}, &ScalarTypeError{
-				Pos: coercion.pos, Operation: "recursive UNION text coercion",
-				Left: cell.kind, Right: TypeString,
-			}
-		}
-	default:
-		return Cell{}, fmt.Errorf(
-			"query: recursive UNION has invalid coercion target %d: %w",
-			coercion.target, ErrRecursiveCTEStatement,
-		)
-	}
+	return coerceUnionCell(cell, coercion, &t.coerceArena,
+		"recursive UNION boolean coercion", "recursive UNION text coercion", rightKind, ErrRecursiveCTEStatement)
 }
 
 func (t *RecursiveCTEStatementTerm) ownResult(

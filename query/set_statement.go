@@ -567,9 +567,13 @@ func (r *setStatementRuntime) coerceSetStatementLeafResult(
 	return nil
 }
 
-func (r *setStatementRuntime) coerceSetStatementCell(
+func coerceUnionCell(
 	cell Cell,
 	coercion setStatementColumnCoercion,
+	arena *[]byte,
+	boolOp, textOp string,
+	rightKind ValueType,
+	invalidErr error,
 ) (Cell, error) {
 	if cell.kind == TypeNull {
 		return cell, nil
@@ -581,8 +585,8 @@ func (r *setStatementRuntime) coerceSetStatementCell(
 		}
 		if cell.kind != TypeString {
 			return Cell{}, &ScalarTypeError{
-				Pos: coercion.pos, Operation: "set common type boolean",
-				Left: cell.kind, Right: TypeAny,
+				Pos: coercion.pos, Operation: boolOp,
+				Left: cell.kind, Right: rightKind,
 			}
 		}
 		value, ok := pginput.Boolean(cell.text)
@@ -605,23 +609,28 @@ func (r *setStatementRuntime) coerceSetStatementCell(
 		case TypeNumber:
 			raw := cell.raw
 			if len(raw) == 0 {
-				start := len(r.coerceArena)
-				r.coerceArena = cell.AppendJSON(r.coerceArena)
-				raw = r.coerceArena[start:len(r.coerceArena):len(r.coerceArena)]
+				start := len(*arena)
+				*arena = cell.AppendJSON(*arena)
+				raw = (*arena)[start:len(*arena):len(*arena)]
 			}
 			return Cell{kind: TypeString, text: byteview.String(raw)}, nil
 		default:
 			return Cell{}, &ScalarTypeError{
-				Pos: coercion.pos, Operation: "set common type text",
-				Left: cell.kind, Right: TypeAny,
+				Pos: coercion.pos, Operation: textOp,
+				Left: cell.kind, Right: rightKind,
 			}
 		}
 	default:
-		return Cell{}, fmt.Errorf(
-			"query: invalid prepared set coercion target %d: %w",
-			coercion.target, errSetStatementConfig,
-		)
+		return Cell{}, fmt.Errorf("query: invalid coercion target %d: %w", coercion.target, invalidErr)
 	}
+}
+
+func (r *setStatementRuntime) coerceSetStatementCell(
+	cell Cell,
+	coercion setStatementColumnCoercion,
+) (Cell, error) {
+	return coerceUnionCell(cell, coercion, &r.coerceArena,
+		"set common type boolean", "set common type text", TypeAny, errSetStatementConfig)
 }
 
 func validateSetStatementLeafResult(

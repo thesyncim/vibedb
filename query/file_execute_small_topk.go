@@ -36,71 +36,9 @@ type topKPredNode struct {
 	flatStr  bool // true when flatVal is an unescaped string body (without quotes)
 }
 
-func isTopKJSONWS(b byte) bool {
-	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
-}
+func skipTopKJSONWS(raw []byte, i int) int { return rawSkipSpace(raw, i) }
 
-func skipTopKJSONWS(raw []byte, i int) int {
-	for i < len(raw) && isTopKJSONWS(raw[i]) {
-		i++
-	}
-	return i
-}
-
-func skipTopKJSONValue(raw []byte, i int) (int, bool) {
-	n := len(raw)
-	switch raw[i] {
-	case '"':
-		i++
-		for i < n && raw[i] != '"' {
-			if raw[i] == '\\' {
-				if i+1 >= n {
-					return 0, false
-				}
-				i += 2
-				continue
-			}
-			i++
-		}
-		if i >= n {
-			return 0, false
-		}
-		return i + 1, true
-	case '{', '[':
-		depth := 1
-		i++
-		for i < n && depth > 0 {
-			switch raw[i] {
-			case '"':
-				i++
-				for i < n && raw[i] != '"' {
-					if raw[i] == '\\' {
-						if i+1 >= n {
-							return 0, false
-						}
-						i += 2
-						continue
-					}
-					i++
-				}
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			}
-			i++
-		}
-		if depth != 0 {
-			return 0, false
-		}
-		return i, true
-	default:
-		for i < n && raw[i] != ',' && raw[i] != '}' && raw[i] > ' ' {
-			i++
-		}
-		return i, true
-	}
-}
+func skipTopKJSONValue(raw []byte, i int) (int, bool) { return rawSkipValue(raw, i) }
 
 // extractTopKFlatSinglePair detects a flat JSON object needle with exactly one
 // member whose key is an unescaped string and whose value is either an

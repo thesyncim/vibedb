@@ -344,35 +344,7 @@ func (r *statementScalar) evalCasePredicate(
 			}
 		}
 	case sqlast.ExprArrayQuant:
-		rhsNode := &r.nodes[node.right]
-		if rhsNode.arrayParam {
-			value = evalArrayQuantScalars(left.value, rhsNode.boundArray, rhsNode.boundArrayHasNull, rhsNode.boundArrayIsNull, Op(node.op), node.insensitive)
-		} else {
-			rightVal := r.values[node.right]
-			if rightVal.value.kind == kindNull {
-				value = triUnknown
-			} else {
-				raw := rightVal.value.raw
-				if rightVal.value.kind == kindString {
-					raw = byteview.Bytes(rightVal.value.sval)
-				}
-				if len(raw) == 0 && rightVal.direct {
-					raw = rightVal.cell.raw
-				}
-				if len(raw) == 0 {
-					value = triFalse
-				} else {
-					tapes := scalarJSONTapePool.Get()
-					idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
-					if err != nil {
-						value = triFalse
-					} else {
-						value = evalArrayQuantTri(idx.Root(), left.value, Op(node.op), node.insensitive)
-					}
-					scalarJSONTapePool.Put(tapes)
-				}
-			}
-		}
+		value = r.evalArrayQuantNode(node, left.value)
 	case sqlast.ExprJSONExists:
 		if left.value.kind == kindNull {
 			value = triUnknown
@@ -488,14 +460,13 @@ func scalarCaseEqual(
 	return compareScalar(left.value, right.value) == 0, nil
 }
 
-func validateScalarCaseComparisonValue(
+func checkScalarCaseDomain(
 	value statementScalarValue,
-	actual scalarCaseDomain,
-	expected scalarCaseDomain,
+	actual, expected scalarCaseDomain,
+	op string,
 	pos int,
 ) error {
-	if value.value.kind == kindNull || expected == caseDomainDynamic ||
-		expected == caseDomainNull {
+	if value.value.kind == kindNull || expected == caseDomainDynamic || expected == caseDomainNull {
 		return nil
 	}
 	if actual == caseDomainDynamic {
@@ -505,9 +476,17 @@ func validateScalarCaseComparisonValue(
 		return nil
 	}
 	return &ScalarTypeError{
-		Pos: pos, Operation: "CASE comparison",
+		Pos: pos, Operation: op,
 		Left: actual.valueType(), Right: expected.valueType(),
 	}
+}
+
+func validateScalarCaseComparisonValue(
+	value statementScalarValue,
+	actual, expected scalarCaseDomain,
+	pos int,
+) error {
+	return checkScalarCaseDomain(value, actual, expected, "CASE comparison", pos)
 }
 
 func scalarCaseComparable(
@@ -535,23 +514,13 @@ func scalarCaseComparable(
 
 func validateScalarCaseResult(
 	value statementScalarValue,
-	actual scalarCaseDomain,
-	expected scalarCaseDomain,
+	actual, expected scalarCaseDomain,
 	pos int,
 ) (statementScalarValue, error) {
-	if value.value.kind == kindNull || expected == caseDomainDynamic || expected == caseDomainNull {
-		return value, nil
+	if err := checkScalarCaseDomain(value, actual, expected, "CASE result", pos); err != nil {
+		return statementScalarValue{}, err
 	}
-	if actual == caseDomainDynamic {
-		actual = scalarValueDomain(value.value)
-	}
-	if actual == expected {
-		return value, nil
-	}
-	return statementScalarValue{}, &ScalarTypeError{
-		Pos: pos, Operation: "CASE result",
-		Left: actual.valueType(), Right: expected.valueType(),
-	}
+	return value, nil
 }
 
 type scalarJSONTapes struct {

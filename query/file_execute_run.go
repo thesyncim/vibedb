@@ -469,16 +469,8 @@ func (p *plan) runFileSnapshotBatched(
 		if res, fastStats, handled, fastErr := p.tryRunFastIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
 			return res, fastStats, fastErr
 		}
-		if res, fastStats, handled, fastErr := p.tryRunFileAdaptiveIntGroups(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
-			return res, fastStats, fastErr
-		}
 	}
 	if overlay == nil && columns != nil && p.singleRow && rangeSource == nil && n.workers == 1 {
-		if skipFilter == nil {
-			if res, fastStats, handled, fastErr := p.tryRunFileVecVMSum(e, snapshot, columns, &e.file.columns, n, stats); handled {
-				return res, fastStats, fastErr
-			}
-		}
 		if res, fastStats, handled, fastErr := p.tryRunFastColumnFilter(e, snapshot, columns, &e.file.columns, skipFilter, n, stats); handled {
 			return res, fastStats, fastErr
 		}

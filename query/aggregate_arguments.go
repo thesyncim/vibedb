@@ -275,28 +275,28 @@ func firstAggregateArgumentPos(tree *sqlast.SelectStmt) (int, bool) {
 	return pos, found
 }
 
-func scalarAggregateArgumentPos(expr *sqlast.ScalarExpr) (int, bool) {
-	if expr == nil {
+func findScalarExprPos(expr *sqlast.ScalarExpr, match func(*sqlast.ScalarExpr) (int, bool, bool), skipSubquery, skipPredSubquery bool) (int, bool) {
+	if expr == nil || (skipSubquery && expr.Kind == sqlast.ScalarSubquery) {
 		return 0, false
 	}
-	if expr.Kind == sqlast.ScalarAggregate && expr.Left != nil {
-		return expr.Pos, true
+	if pos, ok, stop := match(expr); stop {
+		return pos, ok
 	}
 	for _, kid := range [...]*sqlast.ScalarExpr{expr.Left, expr.Right, expr.Else} {
-		if pos, ok := scalarAggregateArgumentPos(kid); ok {
+		if pos, ok := findScalarExprPos(kid, match, skipSubquery, skipPredSubquery); ok {
 			return pos, true
 		}
 	}
 	for i := range expr.Whens {
 		arm := &expr.Whens[i]
-		if pos, ok := scalarAggregateArgumentPos(arm.Match); ok {
+		if pos, ok := findScalarExprPos(arm.Match, match, skipSubquery, skipPredSubquery); ok {
 			return pos, true
 		}
-		if pos, ok := scalarAggregateArgumentPos(arm.Result); ok {
+		if pos, ok := findScalarExprPos(arm.Result, match, skipSubquery, skipPredSubquery); ok {
 			return pos, true
 		}
-		if arm.Predicate != nil && arm.Predicate.Subquery == nil {
-			if pos, ok := predicateAggregateArgumentPos(arm.Predicate); ok {
+		if arm.Predicate != nil && (!skipPredSubquery || arm.Predicate.Subquery == nil) {
+			if pos, ok := findPredicateExprPos(arm.Predicate, match, skipSubquery, skipPredSubquery); ok {
 				return pos, true
 			}
 		}
@@ -304,22 +304,37 @@ func scalarAggregateArgumentPos(expr *sqlast.ScalarExpr) (int, bool) {
 	return 0, false
 }
 
-func predicateAggregateArgumentPos(expr *sqlast.Expr) (int, bool) {
+func findPredicateExprPos(expr *sqlast.Expr, match func(*sqlast.ScalarExpr) (int, bool, bool), skipSubquery, skipPredSubquery bool) (int, bool) {
 	if expr == nil {
 		return 0, false
 	}
-	if pos, ok := scalarAggregateArgumentPos(expr.ScalarLeft); ok {
+	if pos, ok := findScalarExprPos(expr.ScalarLeft, match, skipSubquery, skipPredSubquery); ok {
 		return pos, true
 	}
-	if pos, ok := scalarAggregateArgumentPos(expr.ScalarRight); ok {
+	if pos, ok := findScalarExprPos(expr.ScalarRight, match, skipSubquery, skipPredSubquery); ok {
 		return pos, true
 	}
 	for _, kid := range expr.Kids {
-		if pos, ok := predicateAggregateArgumentPos(kid); ok {
+		if pos, ok := findPredicateExprPos(kid, match, skipSubquery, skipPredSubquery); ok {
 			return pos, true
 		}
 	}
 	return 0, false
+}
+
+func matchAggWithArg(expr *sqlast.ScalarExpr) (int, bool, bool) {
+	if expr.Kind == sqlast.ScalarAggregate && expr.Left != nil {
+		return expr.Pos, true, true
+	}
+	return 0, false, false
+}
+
+func scalarAggregateArgumentPos(expr *sqlast.ScalarExpr) (int, bool) {
+	return findScalarExprPos(expr, matchAggWithArg, false, true)
+}
+
+func predicateAggregateArgumentPos(expr *sqlast.Expr) (int, bool) {
+	return findPredicateExprPos(expr, matchAggWithArg, false, true)
 }
 
 func selectTreeCorrelated(root *sqlast.SelectStmt) bool {

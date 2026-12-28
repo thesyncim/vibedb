@@ -249,6 +249,57 @@ func (pred *maskAggPred) eval(cv storeio.CompactPointValue) (match bool, ok bool
 	}
 }
 
+func (s *fileSmallScan) evalMaskAggRow(readCol func(col int) (storeio.CompactPointValue, bool)) error {
+	agg := &s.maskAgg
+	for pi := range agg.predCount {
+		cv, ok := readCol(agg.preds[pi].col)
+		if !ok {
+			s.maskFellBack = true
+			return errFileSmallDeclined
+		}
+		m, mok := agg.preds[pi].eval(cv)
+		if !mok {
+			s.maskFellBack = true
+			return errFileSmallDeclined
+		}
+		if !m {
+			return nil
+		}
+	}
+	for c := range agg.colCount {
+		if agg.aggKind[c] == aggCount {
+			colIdx := agg.aggCol[c]
+			if colIdx < 0 {
+				s.maskTotals.counts[c]++
+				continue
+			}
+			cv, ok := readCol(colIdx)
+			if !ok {
+				s.maskFellBack = true
+				return errFileSmallDeclined
+			}
+			if cv.Kind != storeio.CompactPointNull && cv.Kind != storeio.CompactPointMissing {
+				s.maskTotals.counts[c]++
+			}
+			continue
+		}
+		cv, ok := readCol(agg.aggCol[c])
+		if !ok {
+			s.maskFellBack = true
+			return errFileSmallDeclined
+		}
+		if cv.Kind == storeio.CompactPointNull || cv.Kind == storeio.CompactPointMissing ||
+			cv.Kind == storeio.CompactPointString || cv.Kind == storeio.CompactPointBool {
+			continue
+		}
+		if cv.Kind != storeio.CompactPointInt64 || !s.maskTotals.addInt(c, cv.IntVal) {
+			s.maskFellBack = true
+			return errFileSmallDeclined
+		}
+	}
+	return nil
+}
+
 func (s *fileSmallScan) onMaskProjectedAggBatch(sc *storeio.MaskProjectScratch) error {
 	if err := s.work.cancel.err(); err != nil {
 		return err
@@ -258,49 +309,15 @@ func (s *fileSmallScan) onMaskProjectedAggBatch(sc *storeio.MaskProjectScratch) 
 		return nil
 	}
 	s.maskRows += nRows
-	agg := &s.maskAgg
 	filterKeys := s.span != nil && s.span.keep.filter != nil
 	for ri := range nRows {
 		if filterKeys && !s.span.kept(sc.Key(ri)) {
 			continue
 		}
-		matched := true
-		for pi := range agg.predCount {
-			m, ok := agg.preds[pi].eval(sc.Col(agg.preds[pi].col, ri))
-			if !ok {
-				s.maskFellBack = true
-				return errFileSmallDeclined
-			}
-			if !m {
-				matched = false
-				break
-			}
-		}
-		if !matched {
-			continue
-		}
-		for c := range agg.colCount {
-			if agg.aggKind[c] == aggCount {
-				colIdx := agg.aggCol[c]
-				if colIdx < 0 {
-					s.maskTotals.counts[c]++
-				} else {
-					k := sc.Col(colIdx, ri).Kind
-					if k != storeio.CompactPointNull && k != storeio.CompactPointMissing {
-						s.maskTotals.counts[c]++
-					}
-				}
-				continue
-			}
-			cv := sc.Col(agg.aggCol[c], ri)
-			if cv.Kind == storeio.CompactPointNull || cv.Kind == storeio.CompactPointMissing ||
-				cv.Kind == storeio.CompactPointString || cv.Kind == storeio.CompactPointBool {
-				continue
-			}
-			if cv.Kind != storeio.CompactPointInt64 || !s.maskTotals.addInt(c, cv.IntVal) {
-				s.maskFellBack = true
-				return errFileSmallDeclined
-			}
+		if err := s.evalMaskAggRow(func(col int) (storeio.CompactPointValue, bool) {
+			return sc.Col(col, ri), true
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -542,7 +559,6 @@ func (p *plan) tryRunFileMasksProjected(
 			for i, name := range s.maskProjKeys {
 				vrtCols[i] = vrtSchema.ColumnIndex(name)
 			}
-			agg := &s.maskAgg
 			filterKeys := s.span != nil && s.span.keep.filter != nil
 			e.file.overflow, err = snapshot.RangeMasksBoundsRawBuffer(
 				masks, lower, upper, e.file.overflow[:0], lowerExclusive,
@@ -558,53 +574,9 @@ func (p *plan) tryRunFileMasksProjected(
 						return errFileSmallDeclined
 					}
 					s.maskRows++
-					for pi := range agg.predCount {
-						cv, ok := readVRT1CompactPointValue(vrtSchema, value, vrtCols[agg.preds[pi].col])
-						if !ok {
-							s.maskFellBack = true
-							return errFileSmallDeclined
-						}
-						m, mok := agg.preds[pi].eval(cv)
-						if !mok {
-							s.maskFellBack = true
-							return errFileSmallDeclined
-						}
-						if !m {
-							return nil
-						}
-					}
-					for c := range agg.colCount {
-						if agg.aggKind[c] == aggCount {
-							colIdx := agg.aggCol[c]
-							if colIdx < 0 {
-								s.maskTotals.counts[c]++
-							} else {
-								cv, ok := readVRT1CompactPointValue(vrtSchema, value, vrtCols[colIdx])
-								if !ok {
-									s.maskFellBack = true
-									return errFileSmallDeclined
-								}
-								if cv.Kind != storeio.CompactPointNull && cv.Kind != storeio.CompactPointMissing {
-									s.maskTotals.counts[c]++
-								}
-							}
-							continue
-						}
-						cv, ok := readVRT1CompactPointValue(vrtSchema, value, vrtCols[agg.aggCol[c]])
-						if !ok {
-							s.maskFellBack = true
-							return errFileSmallDeclined
-						}
-						if cv.Kind == storeio.CompactPointNull || cv.Kind == storeio.CompactPointMissing ||
-							cv.Kind == storeio.CompactPointString || cv.Kind == storeio.CompactPointBool {
-							continue
-						}
-						if cv.Kind != storeio.CompactPointInt64 || !s.maskTotals.addInt(c, cv.IntVal) {
-							s.maskFellBack = true
-							return errFileSmallDeclined
-						}
-					}
-					return nil
+					return s.evalMaskAggRow(func(col int) (storeio.CompactPointValue, bool) {
+						return readVRT1CompactPointValue(vrtSchema, value, vrtCols[col])
+					})
 				},
 			)
 		} else {
@@ -793,44 +765,13 @@ func (s *fileSmallScan) onMaskProjectedBatch(sc *storeio.MaskProjectScratch) err
 			colIdx := s.maskValColMap[ci]
 			needRaw := s.maskValNeedsRaw[ci]
 			for ri := range nRows {
-				cv := sc.Col(colIdx, ri)
-				switch cv.Kind {
-				case storeio.CompactPointInt64:
-					if !needRaw {
-						dst[base+ri] = scalar{kind: kindNumber, isInt: true, ival: cv.IntVal}
-					} else {
-						start := len(s.maskText)
-						s.maskText = strconv.AppendInt(s.maskText, cv.IntVal, 10)
-						s.maskSpans = append(s.maskSpans, maskProjectedSpan{
-							col: ci, row: base + ri, start: start, end: len(s.maskText),
-						})
-						dst[base+ri] = scalar{}
-					}
-				case storeio.CompactPointString:
-					start := len(s.maskText)
-					s.maskText = append(s.maskText, cv.Raw...)
+				scVal, needSpan, isStr, spanRaw := convertMaskPointValue(sc.Col(colIdx, ri), needRaw, &s.maskText)
+				if needSpan {
 					s.maskSpans = append(s.maskSpans, maskProjectedSpan{
-						col: ci, row: base + ri, start: start, end: len(s.maskText), isStr: true,
+						col: ci, row: base + ri, start: spanRaw.start, end: spanRaw.end, isStr: isStr,
 					})
-					dst[base+ri] = scalar{}
-				case storeio.CompactPointRaw:
-					start := len(s.maskText)
-					s.maskText = append(s.maskText, cv.Raw...)
-					s.maskSpans = append(s.maskSpans, maskProjectedSpan{
-						col: ci, row: base + ri, start: start, end: len(s.maskText),
-					})
-					dst[base+ri] = scalar{}
-				case storeio.CompactPointNull:
-					dst[base+ri] = scalar{kind: kindNull, raw: nullBytes}
-				case storeio.CompactPointBool:
-					if cv.BoolVal {
-						dst[base+ri] = scalar{kind: kindBool, bval: true, raw: trueBytes}
-					} else {
-						dst[base+ri] = scalar{kind: kindBool, bval: false, raw: falseBytes}
-					}
-				default:
-					dst[base+ri] = scalar{}
 				}
+				dst[base+ri] = scVal
 			}
 		}
 		for ni := range p.numPaths {
@@ -838,35 +779,13 @@ func (s *fileSmallScan) onMaskProjectedBatch(sc *storeio.MaskProjectScratch) err
 			ctx.nums[ni].vals = dst
 			colIdx := s.maskNumColMap[ni]
 			for ri := range nRows {
-				cv := sc.Col(colIdx, ri)
-				switch cv.Kind {
-				case storeio.CompactPointInt64:
-					dst[base+ri] = scalar{kind: kindNumber, isInt: true, ival: cv.IntVal}
-				case storeio.CompactPointString:
-					start := len(s.maskText)
-					s.maskText = append(s.maskText, cv.Raw...)
+				scVal, needSpan, isStr, spanRaw := convertMaskPointValue(sc.Col(colIdx, ri), false, &s.maskText)
+				if needSpan {
 					s.maskNumSpans = append(s.maskNumSpans, maskProjectedSpan{
-						col: ni, row: base + ri, start: start, end: len(s.maskText), isStr: true,
+						col: ni, row: base + ri, start: spanRaw.start, end: spanRaw.end, isStr: isStr,
 					})
-					dst[base+ri] = scalar{}
-				case storeio.CompactPointRaw:
-					start := len(s.maskText)
-					s.maskText = append(s.maskText, cv.Raw...)
-					s.maskNumSpans = append(s.maskNumSpans, maskProjectedSpan{
-						col: ni, row: base + ri, start: start, end: len(s.maskText),
-					})
-					dst[base+ri] = scalar{}
-				case storeio.CompactPointNull:
-					dst[base+ri] = scalar{kind: kindNull, raw: nullBytes}
-				case storeio.CompactPointBool:
-					if cv.BoolVal {
-						dst[base+ri] = scalar{kind: kindBool, bval: true, raw: trueBytes}
-					} else {
-						dst[base+ri] = scalar{kind: kindBool, bval: false, raw: falseBytes}
-					}
-				default:
-					dst[base+ri] = scalar{}
 				}
+				dst[base+ri] = scVal
 			}
 		}
 		s.maskRows = end

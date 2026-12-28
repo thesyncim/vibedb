@@ -224,42 +224,12 @@ func (o joinProbeOptions) normalize(n int) (workers, morselSize int) {
 // appendMatchesHash appends all matching build rows for cell using a
 // precomputed canonical hash h, preserving ascending store.Location order.
 func (b *joinBuild) appendMatchesPairHash(dst []joinProbePair, probeIdx uint32, cell scalar, h uint64) ([]joinProbePair, int) {
-	found := 0
 	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
-		want := cell.ival
-		entries := b.int64Entries
-		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; {
-			ent := entries[i]
-			if ent.key == want {
-				dst = append(dst, makeJoinProbePair(probeIdx, b.rows[i]))
-				found++
-			}
-			i = ent.next
-		}
-		return dst, found
+		return b.appendMatchesInt64PairHash(dst, probeIdx, cell.ival, h)
 	}
+	found := 0
 	for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-		v := &b.values[i]
-		matched := false
-		if v.kind == cell.kind {
-			switch v.kind {
-			case kindNumber:
-				if v.isInt && cell.isInt {
-					matched = v.ival == cell.ival
-				} else {
-					matched = compareScalar(*v, cell) == 0
-				}
-			case kindString:
-				matched = v.sval == cell.sval
-			case kindBool:
-				matched = v.bval == cell.bval
-			default:
-				matched = compareScalar(*v, cell) == 0
-			}
-		} else {
-			matched = compareScalar(*v, cell) == 0
-		}
-		if matched {
+		if matchJoinScalar(&b.values[i], cell) {
 			dst = append(dst, makeJoinProbePair(probeIdx, b.rows[i]))
 			found++
 		}
@@ -271,41 +241,10 @@ func (b *joinBuild) appendMatchesPairHash(dst []joinProbePair, probeIdx uint32, 
 // canonical hash h.
 func (b *joinBuild) hasHash(cell scalar, h uint64) bool {
 	if b.allInt64 && cell.kind == kindNumber && cell.isInt {
-		want := cell.ival
-		entries := b.int64Entries
-		for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; {
-			ent := entries[i]
-			if ent.key == want {
-				return true
-			}
-			i = ent.next
-		}
-		return false
+		return b.hasInt64Hash(cell.ival, h)
 	}
 	for i := b.buckets[uint32(h)&b.mask]; i != joinBuildEmpty; i = b.next[i] {
-		v := &b.values[i]
-		if v.kind == cell.kind {
-			switch v.kind {
-			case kindNumber:
-				if v.isInt && cell.isInt {
-					if v.ival == cell.ival {
-						return true
-					}
-					continue
-				}
-			case kindString:
-				if v.sval == cell.sval {
-					return true
-				}
-				continue
-			case kindBool:
-				if v.bval == cell.bval {
-					return true
-				}
-				continue
-			}
-		}
-		if compareScalar(*v, cell) == 0 {
+		if matchJoinScalar(&b.values[i], cell) {
 			return true
 		}
 	}

@@ -187,18 +187,15 @@ func (t *extKeyTable) reserveInsertBytes(
 	return budget.reserveExt(charged, resource, need)
 }
 
-func (t *extKeyTable) findOrInsert(
-	key []byte,
+func (t *extKeyTable) probeOrInsert(
+	h uint64,
+	keyBytes int,
+	eq func(idx int32) bool,
+	appendKey func(dst []byte) []byte,
 	budget *intermediateBudget,
 	charged *int64,
 	resource string,
 ) (int32, bool, error) {
-	if !t.tableCharged {
-		if err := t.ensureTableReady(budget, charged, resource); err != nil {
-			return 0, false, err
-		}
-	}
-	h := maphash.Bytes(t.seed, key)
 	slots := t.slots
 	gen := t.gen
 	mask := uint64(len(slots) - 1)
@@ -208,15 +205,8 @@ func (t *extKeyTable) findOrInsert(
 		if s.gen != gen {
 			break
 		}
-		idx := s.gid
-		if t.hashes[idx] == h {
-			ln := int(t.keyLen[idx])
-			if ln == len(key) {
-				off := int(t.keyOff[idx])
-				if bytes.Equal(t.keyArena[off:off+ln], key) {
-					return idx, false, nil
-				}
-			}
+		if t.hashes[s.gid] == h && eq(s.gid) {
+			return s.gid, false, nil
 		}
 		slot = (slot + 1) & mask
 	}
@@ -232,17 +222,44 @@ func (t *extKeyTable) findOrInsert(
 			slot = (slot + 1) & mask
 		}
 	}
-	if err := t.reserveInsertBytes(len(key), budget, charged, resource); err != nil {
+	if err := t.reserveInsertBytes(keyBytes, budget, charged, resource); err != nil {
 		return 0, false, err
 	}
 	idx := int32(len(t.hashes))
 	off := uint32(len(t.keyArena))
-	t.keyArena = append(t.keyArena, key...)
+	t.keyArena = appendKey(t.keyArena)
 	t.hashes = append(t.hashes, h)
 	t.keyOff = append(t.keyOff, off)
-	t.keyLen = append(t.keyLen, uint32(len(key)))
+	t.keyLen = append(t.keyLen, uint32(keyBytes))
 	t.slots[slot] = extKeySlot{gid: idx, gen: gen}
 	return idx, true, nil
+}
+
+func (t *extKeyTable) findOrInsert(
+	key []byte,
+	budget *intermediateBudget,
+	charged *int64,
+	resource string,
+) (int32, bool, error) {
+	if !t.tableCharged {
+		if err := t.ensureTableReady(budget, charged, resource); err != nil {
+			return 0, false, err
+		}
+	}
+	h := maphash.Bytes(t.seed, key)
+	return t.probeOrInsert(
+		h, len(key),
+		func(idx int32) bool {
+			ln := int(t.keyLen[idx])
+			if ln != len(key) {
+				return false
+			}
+			off := int(t.keyOff[idx])
+			return bytes.Equal(t.keyArena[off:off+ln], key)
+		},
+		func(dst []byte) []byte { return append(dst, key...) },
+		budget, charged, resource,
+	)
 }
 
 func cellExactInt64(c Cell) (int64, bool) {
@@ -288,96 +305,35 @@ func (t *extKeyTable) findOrInsertSingleCell(
 	case TypeString:
 		s := c.text
 		h := maphash.String(t.seed, s) ^ 0x3c6ef372fe94f82b
-		slots := t.slots
-		gen := t.gen
-		mask := uint64(len(slots) - 1)
-		slot := h & mask
 		wantLen := uint32(1 + len(s))
-		for {
-			st := slots[slot]
-			if st.gen != gen {
-				break
-			}
-			idx := st.gid
-			if t.hashes[idx] == h && t.keyLen[idx] == wantLen {
+		return t.probeOrInsert(
+			h, int(wantLen),
+			func(idx int32) bool {
 				off := t.keyOff[idx]
-				if t.keyArena[off] == extKeyTagString && byteview.String(t.keyArena[off+1:off+wantLen]) == s {
-					return idx, false, nil
-				}
-			}
-			slot = (slot + 1) & mask
-		}
-		if (len(t.hashes)+1)*2 > len(t.slots) {
-			if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
-				return 0, false, err
-			}
-			slots = t.slots
-			gen = t.gen
-			mask = uint64(len(slots) - 1)
-			slot = h & mask
-			for slots[slot].gen == gen {
-				slot = (slot + 1) & mask
-			}
-		}
-		if err := t.reserveInsertBytes(1+len(s), budget, charged, resource); err != nil {
-			return 0, false, err
-		}
-		idx := int32(len(t.hashes))
-		off := uint32(len(t.keyArena))
-		t.keyArena = append(t.keyArena, extKeyTagString)
-		t.keyArena = append(t.keyArena, s...)
-		t.hashes = append(t.hashes, h)
-		t.keyOff = append(t.keyOff, off)
-		t.keyLen = append(t.keyLen, wantLen)
-		t.slots[slot] = extKeySlot{gid: idx, gen: gen}
-		return idx, true, nil
+				return t.keyLen[idx] == wantLen &&
+					t.keyArena[off] == extKeyTagString &&
+					byteview.String(t.keyArena[off+1:off+wantLen]) == s
+			},
+			func(dst []byte) []byte { return append(append(dst, extKeyTagString), s...) },
+			budget, charged, resource,
+		)
 
 	case TypeNumber:
 		if iv, ok := cellExactInt64(c); ok {
 			h := mixGroupInt64(t.intSeed, iv)
-			slots := t.slots
-			gen := t.gen
-			mask := uint64(len(slots) - 1)
-			slot := h & mask
-			for {
-				st := slots[slot]
-				if st.gen != gen {
-					break
-				}
-				idx := st.gid
-				if t.hashes[idx] == h && t.keyLen[idx] == 9 {
+			return t.probeOrInsert(
+				h, 9,
+				func(idx int32) bool {
 					off := t.keyOff[idx]
-					if t.keyArena[off] == extKeyTagInt64 &&
-						binary.LittleEndian.Uint64(t.keyArena[off+1:off+9]) == uint64(iv) {
-						return idx, false, nil
-					}
-				}
-				slot = (slot + 1) & mask
-			}
-			if (len(t.hashes)+1)*2 > len(t.slots) {
-				if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
-					return 0, false, err
-				}
-				slots = t.slots
-				gen = t.gen
-				mask = uint64(len(slots) - 1)
-				slot = h & mask
-				for slots[slot].gen == gen {
-					slot = (slot + 1) & mask
-				}
-			}
-			if err := t.reserveInsertBytes(9, budget, charged, resource); err != nil {
-				return 0, false, err
-			}
-			idx := int32(len(t.hashes))
-			off := uint32(len(t.keyArena))
-			t.keyArena = append(t.keyArena, extKeyTagInt64)
-			t.keyArena = binary.LittleEndian.AppendUint64(t.keyArena, uint64(iv))
-			t.hashes = append(t.hashes, h)
-			t.keyOff = append(t.keyOff, off)
-			t.keyLen = append(t.keyLen, 9)
-			t.slots[slot] = extKeySlot{gid: idx, gen: gen}
-			return idx, true, nil
+					return t.keyLen[idx] == 9 &&
+						t.keyArena[off] == extKeyTagInt64 &&
+						binary.LittleEndian.Uint64(t.keyArena[off+1:off+9]) == uint64(iv)
+				},
+				func(dst []byte) []byte {
+					return binary.LittleEndian.AppendUint64(append(dst, extKeyTagInt64), uint64(iv))
+				},
+				budget, charged, resource,
+			)
 		}
 		kb := (*scratch)[:0]
 		kb = append(kb, extKeyTagNumber)
@@ -429,107 +385,51 @@ func (t *extKeyTable) findOrInsertDistinctCell(
 	case TypeString:
 		s := c.text
 		h := prefixMix ^ maphash.String(t.seed, s)
-		slots := t.slots
-		gen := t.gen
-		mask := uint64(len(slots) - 1)
-		slot := h & mask
 		wantLen := uint32(7 + len(s))
-		for {
-			st := slots[slot]
-			if st.gen != gen {
-				break
-			}
-			idx := st.gid
-			if t.hashes[idx] == h && t.keyLen[idx] == wantLen {
+		return t.probeOrInsert(
+			h, int(wantLen),
+			func(idx int32) bool {
+				if t.keyLen[idx] != wantLen {
+					return false
+				}
 				off := t.keyOff[idx]
 				b := t.keyArena[off : off+wantLen]
-				if b[6] == extKeyTagString &&
+				return b[6] == extKeyTagString &&
 					binary.LittleEndian.Uint32(b[0:4]) == gIdx &&
 					binary.LittleEndian.Uint16(b[4:6]) == specIdx &&
-					byteview.String(b[7:]) == s {
-					return idx, false, nil
-				}
-			}
-			slot = (slot + 1) & mask
-		}
-		if (len(t.hashes)+1)*2 > len(t.slots) {
-			if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
-				return 0, false, err
-			}
-			slots = t.slots
-			gen = t.gen
-			mask = uint64(len(slots) - 1)
-			slot = h & mask
-			for slots[slot].gen == gen {
-				slot = (slot + 1) & mask
-			}
-		}
-		if err := t.reserveInsertBytes(7+len(s), budget, charged, resource); err != nil {
-			return 0, false, err
-		}
-		idx := int32(len(t.hashes))
-		off := uint32(len(t.keyArena))
-		t.keyArena = binary.LittleEndian.AppendUint32(t.keyArena, gIdx)
-		t.keyArena = binary.LittleEndian.AppendUint16(t.keyArena, specIdx)
-		t.keyArena = append(t.keyArena, extKeyTagString)
-		t.keyArena = append(t.keyArena, s...)
-		t.hashes = append(t.hashes, h)
-		t.keyOff = append(t.keyOff, off)
-		t.keyLen = append(t.keyLen, wantLen)
-		t.slots[slot] = extKeySlot{gid: idx, gen: gen}
-		return idx, true, nil
+					byteview.String(b[7:]) == s
+			},
+			func(dst []byte) []byte {
+				dst = binary.LittleEndian.AppendUint32(dst, gIdx)
+				dst = binary.LittleEndian.AppendUint16(dst, specIdx)
+				return append(append(dst, extKeyTagString), s...)
+			},
+			budget, charged, resource,
+		)
 
 	case TypeNumber:
 		if iv, ok := cellExactInt64(c); ok {
 			h := mixGroupInt64(prefixMix^bits.RotateLeft64(uint64(specIdx), 17), iv)
-			slots := t.slots
-			gen := t.gen
-			mask := uint64(len(slots) - 1)
-			slot := h & mask
-			for {
-				st := slots[slot]
-				if st.gen != gen {
-					break
-				}
-				idx := st.gid
-				if t.hashes[idx] == h && t.keyLen[idx] == 15 {
+			return t.probeOrInsert(
+				h, 15,
+				func(idx int32) bool {
+					if t.keyLen[idx] != 15 {
+						return false
+					}
 					off := t.keyOff[idx]
 					b := t.keyArena[off : off+15]
-					if b[6] == extKeyTagInt64 &&
+					return b[6] == extKeyTagInt64 &&
 						binary.LittleEndian.Uint32(b[0:4]) == gIdx &&
 						binary.LittleEndian.Uint16(b[4:6]) == specIdx &&
-						binary.LittleEndian.Uint64(b[7:15]) == uint64(iv) {
-						return idx, false, nil
-					}
-				}
-				slot = (slot + 1) & mask
-			}
-			if (len(t.hashes)+1)*2 > len(t.slots) {
-				if err := t.grow(len(t.slots)*2, budget, charged, resource); err != nil {
-					return 0, false, err
-				}
-				slots = t.slots
-				gen = t.gen
-				mask = uint64(len(slots) - 1)
-				slot = h & mask
-				for slots[slot].gen == gen {
-					slot = (slot + 1) & mask
-				}
-			}
-			if err := t.reserveInsertBytes(15, budget, charged, resource); err != nil {
-				return 0, false, err
-			}
-			idx := int32(len(t.hashes))
-			off := uint32(len(t.keyArena))
-			t.keyArena = binary.LittleEndian.AppendUint32(t.keyArena, gIdx)
-			t.keyArena = binary.LittleEndian.AppendUint16(t.keyArena, specIdx)
-			t.keyArena = append(t.keyArena, extKeyTagInt64)
-			t.keyArena = binary.LittleEndian.AppendUint64(t.keyArena, uint64(iv))
-			t.hashes = append(t.hashes, h)
-			t.keyOff = append(t.keyOff, off)
-			t.keyLen = append(t.keyLen, 15)
-			t.slots[slot] = extKeySlot{gid: idx, gen: gen}
-			return idx, true, nil
+						binary.LittleEndian.Uint64(b[7:15]) == uint64(iv)
+				},
+				func(dst []byte) []byte {
+					dst = binary.LittleEndian.AppendUint32(dst, gIdx)
+					dst = binary.LittleEndian.AppendUint16(dst, specIdx)
+					return binary.LittleEndian.AppendUint64(append(dst, extKeyTagInt64), uint64(iv))
+				},
+				budget, charged, resource,
+			)
 		}
 		dk := (*scratch)[:0]
 		dk = binary.LittleEndian.AppendUint32(dk, gIdx)

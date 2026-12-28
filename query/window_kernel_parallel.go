@@ -1,12 +1,8 @@
 package query
 
 import (
-	"fmt"
-	"math"
 	"sync"
 	"sync/atomic"
-
-	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const (
@@ -76,211 +72,6 @@ func (b *windowLocalBuf) ensureCap(estPatches, estPayload int) {
 	if cap(b.payload) < estPayload {
 		b.payload = make([]byte, 0, estPayload)
 	}
-}
-
-func (b *windowLocalBuf) put(s *relationSpool, column, row int, cell Cell, cancel *CancelFlag) error {
-	if column > math.MaxUint16 || uint64(row) > math.MaxUint32 {
-		return errWindowSize
-	}
-	col := s.columns[column].cells
-	if cell.kind == TypeNull && cell.flag&cellMissing != 0 {
-		col[row] = spoolMissingCell()
-		return nil
-	}
-	if len(cell.raw) == 0 {
-		switch cell.kind {
-		case TypeNull:
-			col[row] = spoolMissingCell()
-			return nil
-		case TypeBool:
-			sc := spoolCell{flags: uint8(kindBool), slabID: spoolSlabNone, ival: -1}
-			if value, _ := cell.Bool(); value {
-				sc.flags |= spoolFlagBoolTrue
-			}
-			col[row] = sc
-			return nil
-		case TypeNumber:
-			need := encodedCellJSONBytes(cell)
-			if uint64(len(b.payload))+uint64(need) > math.MaxUint32 {
-				return errWindowSize
-			}
-			off := uint32(len(b.payload))
-			b.payload = growByteSlice(b.payload, need)
-			dst := b.payload[off : off+uint32(need)]
-			written := cell.AppendJSON(dst[:0])
-			if len(written) != need {
-				return s.sizingError(0)
-			}
-			var flags uint8
-			var ival int64
-			if integer, ok := cell.Int64(); ok {
-				flags |= spoolFlagIsInt
-				ival = integer
-			} else if packed, ok := packCompactDecimal(written); ok {
-				flags |= spoolFlagCompactDec
-				ival = packed
-			}
-			b.patches = append(b.patches, windowLocalPatch{
-				row:    uint32(row),
-				off:    off,
-				length: uint32(need),
-				ival:   ival,
-				column: uint16(column),
-				kind:   kindNumber,
-				flags:  flags,
-			})
-			return nil
-		case TypeString:
-			text, _ := cell.Text()
-			encoded, escaped, err := relationEncodedStringBytesCancelable(text, cancel)
-			if err != nil {
-				return err
-			}
-			if encoded == math.MaxInt {
-				return errWindowSize
-			}
-			totalNeed := encoded
-			if escaped {
-				if len(text) > math.MaxInt-encoded {
-					return errWindowSize
-				}
-				totalNeed = encoded + len(text)
-			}
-			if uint64(len(b.payload))+uint64(totalNeed) > math.MaxUint32 {
-				return errWindowSize
-			}
-			off := uint32(len(b.payload))
-			b.payload = growByteSlice(b.payload, encoded)
-			raw := b.payload[off : off+uint32(encoded)]
-			if err := encodeJSONStringInto(raw, text, escaped, cancel); err != nil {
-				return err
-			}
-			patch := windowLocalPatch{
-				row:    uint32(row),
-				off:    off,
-				length: uint32(len(raw)),
-				column: uint16(column),
-				kind:   kindString,
-			}
-			if !escaped && len(raw) >= 2 {
-				patch.flags |= spoolFlagSameSval
-				b.patches = append(b.patches, patch)
-				return nil
-			}
-			if len(text) != 0 {
-				dOff := uint32(len(b.payload))
-				b.payload = growByteSlice(b.payload, len(text))
-				decoded := b.payload[dOff : dOff+uint32(len(text))]
-				if err := copyBytesCancelable(decoded, byteview.Bytes(text), cancel); err != nil {
-					return err
-				}
-				patch.flags |= windowLocalPatchHasExt
-				b.ext = append(b.ext, windowLocalExtPatch{
-					patchIdx: uint32(len(b.patches)),
-					dOff:     dOff,
-					dLen:     uint32(len(decoded)),
-				})
-			}
-			b.patches = append(b.patches, patch)
-			return nil
-		default:
-			col[row] = spoolCell{flags: uint8(kindContainer), slabID: spoolSlabNone, ival: -1}
-			return nil
-		}
-	}
-
-	if cell.kind == TypeString {
-		escaped, err := relationJSONStringEscapedCancelable(cell.raw, cancel)
-		if err != nil {
-			return err
-		}
-		needsDecoded := escaped || len(cell.raw) < 2
-		totalNeed := len(cell.raw)
-		var text string
-		if needsDecoded {
-			text, _ = cell.Text()
-			if len(text) > math.MaxInt-totalNeed {
-				return errWindowSize
-			}
-			totalNeed += len(text)
-		}
-		if uint64(len(b.payload))+uint64(totalNeed) > math.MaxUint32 {
-			return errWindowSize
-		}
-		off := uint32(len(b.payload))
-		b.payload = growByteSlice(b.payload, len(cell.raw))
-		raw := b.payload[off : off+uint32(len(cell.raw))]
-		if err := copyBytesCancelable(raw, cell.raw, cancel); err != nil {
-			return err
-		}
-		patch := windowLocalPatch{
-			row:    uint32(row),
-			off:    off,
-			length: uint32(len(raw)),
-			column: uint16(column),
-			kind:   kindString,
-		}
-		if !needsDecoded {
-			patch.flags |= spoolFlagSameSval
-			b.patches = append(b.patches, patch)
-			return nil
-		}
-		if len(text) != 0 {
-			dOff := uint32(len(b.payload))
-			b.payload = growByteSlice(b.payload, len(text))
-			decoded := b.payload[dOff : dOff+uint32(len(text))]
-			if err := copyBytesCancelable(decoded, byteview.Bytes(text), cancel); err != nil {
-				return err
-			}
-			patch.flags |= windowLocalPatchHasExt
-			b.ext = append(b.ext, windowLocalExtPatch{
-				patchIdx: uint32(len(b.patches)),
-				dOff:     dOff,
-				dLen:     uint32(len(decoded)),
-			})
-		}
-		b.patches = append(b.patches, patch)
-		return nil
-	}
-
-	need := len(cell.raw)
-	if uint64(len(b.payload))+uint64(need) > math.MaxUint32 {
-		return errWindowSize
-	}
-	off := uint32(len(b.payload))
-	b.payload = growByteSlice(b.payload, need)
-	raw := b.payload[off : off+uint32(need)]
-	if err := copyBytesCancelable(raw, cell.raw, cancel); err != nil {
-		return err
-	}
-	patch := windowLocalPatch{
-		row:    uint32(row),
-		off:    off,
-		length: uint32(need),
-		column: uint16(column),
-	}
-	switch cell.kind {
-	case TypeNull:
-		patch.kind = kindNull
-	case TypeBool:
-		patch.kind = kindBool
-		if value, _ := cell.Bool(); value {
-			patch.flags |= spoolFlagBoolTrue
-		}
-	case TypeNumber:
-		patch.kind = kindNumber
-		if integer, ok := cell.Int64(); ok {
-			patch.flags |= spoolFlagIsInt
-			patch.ival = integer
-		} else if packed, ok := packCompactDecimal(raw); ok {
-			patch.flags |= spoolFlagCompactDec
-			patch.ival = packed
-		}
-	default:
-		patch.kind = kindContainer
-	}
-	b.patches = append(b.patches, patch)
-	return nil
 }
 
 func growByteSlice(b []byte, need int) []byte {
@@ -359,94 +150,29 @@ func (e *windowExecutor) executeParallel(
 	if workers <= 1 || input == nil || input.rows < windowParallelDefaultMinRows {
 		return e.execute(input, plan, frame, cancel)
 	}
-	if e == nil || frame == nil {
-		return 0, fmt.Errorf("%w: nil executor or statement frame", errWindowInput)
-	}
-	if input == &e.result {
-		return 0, errWindowAlias
-	}
-	resultWasEmpty := cap(e.result.columns) == 0 && e.result.dataCapacity() == 0
-	e.result.reset()
-	e.resetTransient()
-	if err := cancel.err(); err != nil {
-		return 0, err
-	}
-	shape, err := input.measureWindowExecution(plan, cancel)
+	shape, baseCharge, resultWasEmpty, workReserved, baseReserved, err := e.beginExecute(input, plan, frame, cancel)
 	if err != nil {
 		return 0, err
 	}
-	if err := frame.intermediate.reserve("window workspace", shape.workCharge); err != nil {
-		return 0, err
-	}
-	workReserved := true
-	baseReserved := int64(0)
 	var writer windowOutputWriter
 	defer func() {
-		if err != nil {
-			if resultWasEmpty {
-				e.result.release()
-			} else {
-				e.result.reset()
-			}
-			e.resetTransient()
-			if held := baseReserved + writer.reservedPayload; held > 0 {
-				frame.intermediate.release(held)
-			}
-		}
-		if workReserved {
-			frame.intermediate.release(shape.workCharge)
-		}
+		e.finishExecuteDeferred(err, resultWasEmpty, frame, shape.workCharge, workReserved, baseReserved, writer.reservedPayload)
 	}()
-
-	if err = e.prepare(shape, cancel); err != nil {
-		return 0, err
-	}
 	if err = e.sortRowsParallel(input, plan, cancel, workers); err != nil {
 		return 0, err
 	}
-	baseCharge := relationSpoolRetainedBytes(shape.rows, shape.functions, 0)
-	if baseCharge == math.MaxInt64 {
-		return 0, errWindowSize
-	}
-	if err = frame.intermediate.reserve("window result", baseCharge); err != nil {
+	writer, baseReserved, err = e.beginResultWriter(shape, baseCharge, frame, cancel)
+	if err != nil {
 		return 0, err
-	}
-	baseReserved = baseCharge
-	if err = e.result.beginGrow(shape.rows, shape.functions); err != nil {
-		return 0, err
-	}
-	writer = windowOutputWriter{
-		dst:        &e.result,
-		frame:      frame,
-		cancel:     cancel,
-		baseCharge: baseCharge,
-		initialCap: windowInitialDataHint(shape.rows, shape.functions),
 	}
 	if err = e.walkParallel(input, plan, shape, &writer, cancel, workers, arena); err != nil {
 		return 0, err
 	}
-	if slack := writer.reservedPayload - writer.payload; slack > 0 {
-		frame.intermediate.release(slack)
-		writer.reservedPayload -= slack
-	}
-	if int64(e.result.dataBytes()) != writer.payload {
-		return 0, fmt.Errorf(
-			"%w: published payload %d, data %d",
-			errWindowSize, writer.payload, e.result.dataBytes(),
-		)
-	}
-	charge = relationSpoolRetainedBytes(shape.rows, shape.functions, writer.payload)
-	if charge == math.MaxInt64 || charge != baseReserved+writer.reservedPayload {
-		return 0, errWindowSize
-	}
-	if err = cancel.err(); err != nil {
+	charge, err = e.completeExecute(shape, frame, &writer, baseReserved, cancel)
+	if err != nil {
 		return 0, err
 	}
-	e.result.rows = shape.rows
-	e.result.plannedData = e.result.dataBytes()
-	frame.intermediate.release(shape.workCharge)
 	workReserved = false
-	e.resetTransient()
 	return charge, nil
 }
 
@@ -855,93 +581,8 @@ func (e *windowExecutor) walkParallel(
 // worker executor without touching e.order (which aliases the parent's sorted
 // permutation read-only).
 func (e *windowExecutor) preparePartitionScratch(shape windowExecutionShape, cancel *CancelFlag) error {
-	if cap(e.sortScratch) < shape.rows {
-		e.sortScratch = make([]int, shape.rows)
-	} else {
-		e.sortScratch = e.sortScratch[:shape.rows]
-	}
-	if shape.needsDeque {
-		if cap(e.deque) < shape.rows {
-			e.deque = make([]int, 0, shape.rows)
-		} else {
-			e.deque = e.deque[:0]
-		}
-	} else {
-		e.deque = e.deque[:0]
-	}
-	if shape.extremaEntries != 0 {
-		if cap(e.extrema) < shape.extremaEntries {
-			e.extrema = make([]int, shape.extremaEntries)
-		} else {
-			e.extrema = e.extrema[:shape.extremaEntries]
-		}
-	} else {
-		e.extrema = e.extrema[:0]
-	}
-	if shape.needsGroups {
-		need := shape.rows + 1
-		if cap(e.groups) < need {
-			e.groups = make([]int, 0, need)
-		} else {
-			e.groups = e.groups[:0]
-		}
-	} else {
-		e.groups = e.groups[:0]
-	}
-	if shape.needsNonNull {
-		if cap(e.nonNull) < shape.rows {
-			e.nonNull = make([]int, 0, shape.rows)
-		} else {
-			e.nonNull = e.nonNull[:0]
-		}
-	} else {
-		e.nonNull = e.nonNull[:0]
-	}
 	if shape.distinctEntries != 0 && !e.distinctReady {
 		return errWindowSize
 	}
-	if shape.distinctSlots == 0 {
-		e.distinctCtrl = e.distinctCtrl[:0]
-		e.distinctSlots = e.distinctSlots[:0]
-		e.distinctGroupMask = 0
-	} else {
-		ctrlLen := shape.distinctSlots + swissGroupWidth
-		if cap(e.distinctCtrl) < ctrlLen {
-			e.distinctCtrl = make([]byte, ctrlLen)
-		} else {
-			e.distinctCtrl = e.distinctCtrl[:ctrlLen]
-		}
-		if cancel == nil {
-			fillSwissCtrlEmpty(e.distinctCtrl)
-		} else {
-			for i := 0; i < ctrlLen; i += 4096 {
-				if err := cancel.checkpoint(i); err != nil {
-					return err
-				}
-				fillSwissCtrlEmpty(e.distinctCtrl[i:min(i+4096, ctrlLen)])
-			}
-		}
-		if cap(e.distinctSlots) < shape.distinctSlots {
-			e.distinctSlots = make([]uint32, shape.distinctSlots)
-		} else {
-			e.distinctSlots = e.distinctSlots[:shape.distinctSlots]
-		}
-		e.distinctGroupMask = uint64(shape.distinctSlots/swissGroupWidth - 1)
-	}
-	if cap(e.distinctEntries) < shape.distinctEntries {
-		e.distinctEntries = make([]windowDistinctEntry, 0, shape.distinctEntries)
-	} else {
-		e.distinctEntries = e.distinctEntries[:0]
-	}
-	if cap(e.numberOut) < shape.numberOutputBytes {
-		e.numberOut = make([]byte, 0, shape.numberOutputBytes)
-	} else {
-		e.numberOut = e.numberOut[:0]
-	}
-	if cap(e.negative) < shape.negativeBytes {
-		e.negative = make([]byte, 0, shape.negativeBytes)
-	} else {
-		e.negative = e.negative[:0]
-	}
-	return nil
+	return e.prepareSharedScratch(shape, cancel)
 }

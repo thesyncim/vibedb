@@ -11,47 +11,21 @@ import (
 
 const relationJoinEmpty = int32(-1)
 
-var relationJoinEmpty16 = [16]int32{
-	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
-	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
-	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
-	relationJoinEmpty, relationJoinEmpty, relationJoinEmpty, relationJoinEmpty,
-}
-
-var relationJoinSwissEmpty16 = [16]byte{
-	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
-	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
-	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
-	swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty, swissCtrlEmpty,
-}
-
-func fillRelationJoinSwissEmpty(ctrl []byte) {
-	i := 0
-	for ; i+16 <= len(ctrl); i += 16 {
-		copy(ctrl[i:i+16], relationJoinSwissEmpty16[:])
+func fillSlice[T any](dst []T, val T) {
+	if len(dst) == 0 {
+		return
 	}
-	for ; i < len(ctrl); i++ {
-		ctrl[i] = swissCtrlEmpty
+	dst[0] = val
+	for n := 1; n < len(dst); n <<= 1 {
+		copy(dst[n:], dst[:n])
 	}
 }
+
+func fillRelationJoinSwissEmpty(ctrl []byte) { fillSlice(ctrl, swissCtrlEmpty) }
 
 func (j *statementRelationJoin) ensureBuckets(bucketCount int) {
-	if cap(j.buckets) < bucketCount {
-		j.buckets = make([]int32, bucketCount)
-	} else {
-		j.buckets = j.buckets[:bucketCount]
-	}
-	fillRelationJoinBucketsEmpty(j.buckets)
-}
-
-func fillRelationJoinBucketsEmpty(buckets []int32) {
-	i := 0
-	for ; i+16 <= len(buckets); i += 16 {
-		copy(buckets[i:i+16], relationJoinEmpty16[:])
-	}
-	for ; i < len(buckets); i++ {
-		buckets[i] = relationJoinEmpty
-	}
+	j.buckets = resize(j.buckets, bucketCount)
+	fillSlice(j.buckets, relationJoinEmpty)
 }
 
 func (j *statementRelationJoin) runStage(
@@ -244,18 +218,7 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 							if cached.Len() > 0 {
 								j.keyKinds[0] |= uint8(1) << kindNumber
 							}
-							if stage.ref.Join == sqlast.JoinFull {
-								if cap(j.matched) < right.rows {
-									j.matched = make([]uint32, right.rows)
-								} else {
-									j.matched = j.matched[:right.rows]
-								}
-								j.epoch++
-								if j.epoch == 0 {
-									clear(j.matched)
-									j.epoch = 1
-								}
-							}
+							j.resetFullJoinMatched(stage.ref.Join, right.rows)
 							return base, cancel.err()
 						}
 					}
@@ -408,75 +371,16 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 				builtFastInt = true
 			} else {
 				// Backfill hashes for [0, bailAt) and continue general build from bailAt.
-				j.ensureBuckets(bucketCount)
-				j.hashes = resize(j.hashes, buildRows)
-				for prev := 0; prev < bailAt; prev++ {
-					if j.next[prev] == relationJoinEmpty {
-						j.hashes[prev] = 0
-						continue
-					}
-					part := hashExactJoinInt64(j.seed, j.buildI64[prev])
-					h := uint64(0x9e3779b97f4a7c15) ^ bits.RotateLeft64(part, 11)
-					j.hashes[prev] = h * 0x9ddfea08eb382d69
-				}
-				for row := bailAt; row < buildRows; row++ {
-					if err := cancel.checkpoint(row); err != nil {
-						return 0, err
-					}
-					hash, known, err := j.hashStageRow(
-						stage, left, right, row, buildRight, true,
-					)
-					if err != nil {
-						return 0, err
-					}
-					if !known {
-						j.next[row] = relationJoinEmpty
-						j.hashes[row] = 0
-						continue
-					}
-					j.hashes[row] = hash
-					j.next[row] = 0
-				}
-				for row := buildRows - 1; row >= 0; row-- {
-					if j.next[row] == relationJoinEmpty {
-						continue
-					}
-					slot := j.hashes[row] & mask
-					j.next[row] = j.buckets[slot]
-					j.buckets[slot] = int32(row)
+				if err := j.buildGeneralHashes(stage, left, right, buildRight, bucketCount, buildRows, bailAt, mask, cancel); err != nil {
+					return 0, err
 				}
 				builtFastInt = true
 			}
 		}
 
 		if !builtFastInt {
-			j.ensureBuckets(bucketCount)
-			j.hashes = resize(j.hashes, buildRows)
-			for row := 0; row < buildRows; row++ {
-				if err := cancel.checkpoint(row); err != nil {
-					return 0, err
-				}
-				hash, known, err := j.hashStageRow(
-					stage, left, right, row, buildRight, true,
-				)
-				if err != nil {
-					return 0, err
-				}
-				if !known {
-					j.next[row] = relationJoinEmpty
-					j.hashes[row] = 0
-					continue
-				}
-				j.hashes[row] = hash
-				j.next[row] = 0
-			}
-			for row := buildRows - 1; row >= 0; row-- {
-				if j.next[row] == relationJoinEmpty {
-					continue
-				}
-				slot := j.hashes[row] & mask
-				j.next[row] = j.buckets[slot]
-				j.buckets[slot] = int32(row)
+			if err := j.buildGeneralHashes(stage, left, right, buildRight, bucketCount, buildRows, 0, mask, cancel); err != nil {
+				return 0, err
 			}
 		}
 	} else {
@@ -489,19 +393,66 @@ func (j *statementRelationJoin) prepareStageWorkspace(
 			}
 		}
 	}
-	if stage.ref.Join == sqlast.JoinFull {
-		if cap(j.matched) < right.rows {
-			j.matched = make([]uint32, right.rows)
-		} else {
-			j.matched = j.matched[:right.rows]
-		}
-		j.epoch++
-		if j.epoch == 0 {
-			clear(j.matched)
-			j.epoch = 1
-		}
-	}
+	j.resetFullJoinMatched(stage.ref.Join, right.rows)
 	return base, cancel.err()
+}
+
+func (j *statementRelationJoin) resetFullJoinMatched(kind sqlast.JoinKind, rightRows int) {
+	if kind != sqlast.JoinFull {
+		return
+	}
+	j.matched = resize(j.matched, rightRows)
+	j.epoch++
+	if j.epoch == 0 {
+		clear(j.matched)
+		j.epoch = 1
+	}
+}
+
+func (j *statementRelationJoin) buildGeneralHashes(
+	stage *relationJoinStage,
+	left, right *relationSpool,
+	buildRight bool,
+	bucketCount, buildRows, startRow int,
+	mask uint64,
+	cancel *CancelFlag,
+) error {
+	j.ensureBuckets(bucketCount)
+	j.hashes = resize(j.hashes, buildRows)
+	for prev := 0; prev < startRow; prev++ {
+		if j.next[prev] == relationJoinEmpty {
+			j.hashes[prev] = 0
+			continue
+		}
+		part := hashExactJoinInt64(j.seed, j.buildI64[prev])
+		h := uint64(0x9e3779b97f4a7c15) ^ bits.RotateLeft64(part, 11)
+		j.hashes[prev] = h * 0x9ddfea08eb382d69
+	}
+	for row := startRow; row < buildRows; row++ {
+		if err := cancel.checkpoint(row); err != nil {
+			return err
+		}
+		hash, known, err := j.hashStageRow(stage, left, right, row, buildRight, true)
+		if err != nil {
+			return err
+		}
+		if !known {
+			j.next[row] = relationJoinEmpty
+			j.hashes[row] = 0
+			continue
+		}
+		j.hashes[row] = hash
+		j.next[row] = 0
+	}
+	for row := buildRows - 1; row >= 0; row-- {
+		if j.next[row] == relationJoinEmpty {
+			continue
+		}
+		slot := j.hashes[row] & mask
+		j.next[row] = j.buckets[slot]
+		j.buckets[slot] = int32(row)
+	}
+	return nil
 }
 
 // validateStageComparisonDomains resolves every authored path-to-path ON

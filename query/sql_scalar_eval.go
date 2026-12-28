@@ -520,6 +520,34 @@ func scalarValueTypeName(value ValueType) string {
 	}
 }
 
+func (r *statementScalar) evalArrayQuantNode(node *statementScalarPredicate, left scalar) tri {
+	rhsNode := &r.nodes[node.right]
+	if rhsNode.arrayParam {
+		return evalArrayQuantScalars(left, rhsNode.boundArray, rhsNode.boundArrayHasNull, rhsNode.boundArrayIsNull, Op(node.op), node.insensitive)
+	}
+	rightVal := r.values[node.right]
+	if rightVal.value.kind == kindNull {
+		return triUnknown
+	}
+	raw := rightVal.value.raw
+	if rightVal.value.kind == kindString {
+		raw = byteview.Bytes(rightVal.value.sval)
+	}
+	if len(raw) == 0 && rightVal.direct {
+		raw = rightVal.cell.raw
+	}
+	if len(raw) == 0 {
+		return triFalse
+	}
+	tapes := scalarJSONTapePool.Get()
+	defer scalarJSONTapePool.Put(tapes)
+	idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
+	if err != nil {
+		return triFalse
+	}
+	return evalArrayQuantTri(idx.Root(), left, Op(node.op), node.insensitive)
+}
+
 func (r *statementScalar) evalPredicate(index int32) tri {
 	node := &r.predicates[index]
 	var out tri
@@ -556,36 +584,7 @@ func (r *statementScalar) evalPredicate(index int32) tri {
 			out = boolTri(value.kind == kindBool && value.bval)
 		}
 	case sqlast.ExprArrayQuant:
-		left := r.values[node.left].value
-		rhsNode := &r.nodes[node.right]
-		if rhsNode.arrayParam {
-			out = evalArrayQuantScalars(left, rhsNode.boundArray, rhsNode.boundArrayHasNull, rhsNode.boundArrayIsNull, Op(node.op), node.insensitive)
-		} else {
-			rightVal := r.values[node.right]
-			if rightVal.value.kind == kindNull {
-				out = triUnknown
-			} else {
-				raw := rightVal.value.raw
-				if rightVal.value.kind == kindString {
-					raw = byteview.Bytes(rightVal.value.sval)
-				}
-				if len(raw) == 0 && rightVal.direct {
-					raw = rightVal.cell.raw
-				}
-				if len(raw) == 0 {
-					out = triFalse
-				} else {
-					tapes := scalarJSONTapePool.Get()
-					idx, err := buildPooledJSONIndex(&tapes.haystack, raw)
-					if err != nil {
-						out = triFalse
-					} else {
-						out = evalArrayQuantTri(idx.Root(), left, Op(node.op), node.insensitive)
-					}
-					scalarJSONTapePool.Put(tapes)
-				}
-			}
-		}
+		out = r.evalArrayQuantNode(node, r.values[node.left].value)
 	case sqlast.ExprLike:
 		left := r.values[node.left].value
 		right := r.values[node.right].value

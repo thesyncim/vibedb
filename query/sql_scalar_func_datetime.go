@@ -121,9 +121,9 @@ func (r *statementScalar) evalDateTimeFunc(
 		start := len(*arena)
 		*arena = appendCanonicalTimestampUTC(*arena, tm)
 		return arenaStringValue(arena, start), nil
-	case "date_trunc":
+	case "date_trunc", "extract":
 		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: date_trunc requires 2 arguments", ErrScalarType)
+			return statementScalarValue{}, fmt.Errorf("%w: %s requires 2 arguments", ErrScalarType, name)
 		}
 		field, err := requireStringArg(name, r.values[argIdx[0]])
 		if err != nil {
@@ -136,97 +136,64 @@ func (r *statementScalar) evalDateTimeFunc(
 		tm, err := parseFlexibleTimestamp(tsStr)
 		infinite, isInfinite := "", false
 		if err != nil {
-			if infinite, isInfinite = sqlast.InfiniteTimestamp(tsStr); !isInfinite {
+			if name == "date_trunc" {
+				infinite, isInfinite = sqlast.InfiniteTimestamp(tsStr)
+			}
+			if !isInfinite {
 				return statementScalarValue{}, fmt.Errorf("%w: %v", ErrScalarInvalidText, err)
 			}
 		}
 		tm = tm.UTC()
-		var trunc time.Time
-		switch len(field) {
-		case 3:
-			if equalFoldASCII(field, "day") {
-				trunc = time.Date(tm.Year(), tm.Month(), tm.Day(), 0, 0, 0, 0, time.UTC)
-			} else {
-				return statementScalarValue{}, fmt.Errorf("%w: unsupported date_trunc field %q", ErrScalarInvalidText, field)
-			}
-		case 4:
-			if equalFoldASCII(field, "year") {
+		if name == "date_trunc" {
+			var trunc time.Time
+			switch {
+			case equalFoldASCII(field, "year"):
 				trunc = time.Date(tm.Year(), 1, 1, 0, 0, 0, 0, time.UTC)
-			} else if equalFoldASCII(field, "hour") {
-				trunc = time.Date(tm.Year(), tm.Month(), tm.Day(), tm.Hour(), 0, 0, 0, time.UTC)
-			} else {
-				return statementScalarValue{}, fmt.Errorf("%w: unsupported date_trunc field %q", ErrScalarInvalidText, field)
-			}
-		case 5:
-			if equalFoldASCII(field, "month") {
+			case equalFoldASCII(field, "month"):
 				trunc = time.Date(tm.Year(), tm.Month(), 1, 0, 0, 0, 0, time.UTC)
-			} else {
-				return statementScalarValue{}, fmt.Errorf("%w: unsupported date_trunc field %q", ErrScalarInvalidText, field)
-			}
-		case 6:
-			if equalFoldASCII(field, "minute") {
+			case equalFoldASCII(field, "day"):
+				trunc = time.Date(tm.Year(), tm.Month(), tm.Day(), 0, 0, 0, 0, time.UTC)
+			case equalFoldASCII(field, "hour"):
+				trunc = time.Date(tm.Year(), tm.Month(), tm.Day(), tm.Hour(), 0, 0, 0, time.UTC)
+			case equalFoldASCII(field, "minute"):
 				trunc = time.Date(tm.Year(), tm.Month(), tm.Day(), tm.Hour(), tm.Minute(), 0, 0, time.UTC)
-			} else if equalFoldASCII(field, "second") {
+			case equalFoldASCII(field, "second"):
 				trunc = time.Date(tm.Year(), tm.Month(), tm.Day(), tm.Hour(), tm.Minute(), tm.Second(), 0, time.UTC)
-			} else {
+			default:
 				return statementScalarValue{}, fmt.Errorf("%w: unsupported date_trunc field %q", ErrScalarInvalidText, field)
 			}
+			if isInfinite {
+				return statementScalarValue{value: scalar{kind: kindString, sval: infinite}}, nil
+			}
+			start := len(*arena)
+			*arena = appendCanonicalTimestampUTC(*arena, trunc)
+			return arenaStringValue(arena, start), nil
+		}
+		var val int64
+		switch {
+		case equalFoldASCII(field, "year"):
+			val = int64(tm.Year())
+		case equalFoldASCII(field, "month"):
+			val = int64(tm.Month())
+		case equalFoldASCII(field, "day"):
+			val = int64(tm.Day())
+		case equalFoldASCII(field, "hour"):
+			val = int64(tm.Hour())
+		case equalFoldASCII(field, "minute"):
+			val = int64(tm.Minute())
+		case equalFoldASCII(field, "second"):
+			val = int64(tm.Second())
+		case equalFoldASCII(field, "dow"):
+			val = int64(tm.Weekday())
+		case equalFoldASCII(field, "doy"):
+			val = int64(tm.YearDay())
+		case equalFoldASCII(field, "epoch"):
+			out := float64(tm.Unix()) + float64(tm.Nanosecond())/1e9
+			return statementScalarValue{value: arenaFloatScalar(arena, out)}, nil
 		default:
-			return statementScalarValue{}, fmt.Errorf("%w: unsupported date_trunc field %q", ErrScalarInvalidText, field)
+			return statementScalarValue{}, fmt.Errorf("%w: unsupported extract field %q", ErrScalarInvalidText, field)
 		}
-		if isInfinite {
-			return statementScalarValue{value: scalar{kind: kindString, sval: infinite}}, nil
-		}
-		start := len(*arena)
-		*arena = appendCanonicalTimestampUTC(*arena, trunc)
-		return arenaStringValue(arena, start), nil
-	case "extract":
-		if argc != 2 {
-			return statementScalarValue{}, fmt.Errorf("%w: extract requires 2 arguments", ErrScalarType)
-		}
-		field, err := requireStringArg(name, r.values[argIdx[0]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		tsStr, err := requireStringArg(name, r.values[argIdx[1]])
-		if err != nil {
-			return statementScalarValue{}, err
-		}
-		tm, err := parseFlexibleTimestamp(tsStr)
-		if err != nil {
-			return statementScalarValue{}, fmt.Errorf("%w: %v", ErrScalarInvalidText, err)
-		}
-		tm = tm.UTC()
-		switch len(field) {
-		case 3:
-			if equalFoldASCII(field, "day") {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Day())}}, nil
-			} else if equalFoldASCII(field, "dow") {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Weekday())}}, nil
-			} else if equalFoldASCII(field, "doy") {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.YearDay())}}, nil
-			}
-		case 4:
-			if equalFoldASCII(field, "year") {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Year())}}, nil
-			} else if equalFoldASCII(field, "hour") {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Hour())}}, nil
-			}
-		case 5:
-			if equalFoldASCII(field, "month") {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Month())}}, nil
-			} else if equalFoldASCII(field, "epoch") {
-				out := float64(tm.Unix()) + float64(tm.Nanosecond())/1e9
-				return statementScalarValue{value: arenaFloatScalar(arena, out)}, nil
-			}
-		case 6:
-			if equalFoldASCII(field, "minute") {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Minute())}}, nil
-			} else if equalFoldASCII(field, "second") {
-				return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: int64(tm.Second())}}, nil
-			}
-		}
-		return statementScalarValue{}, fmt.Errorf("%w: unsupported extract field %q", ErrScalarInvalidText, field)
+		return statementScalarValue{value: scalar{kind: kindNumber, isInt: true, ival: val}}, nil
 	default:
 		return r.evalExtOrCustomFunc(name, argIdx, arena)
 	}

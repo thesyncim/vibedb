@@ -149,36 +149,38 @@ func appendRegexpReplace(
 	const resource = "scalar regexp_replace workspace"
 	re := cr.re
 	hasExpand := strings.IndexByte(repl, '$') >= 0
-	if !global || cr.beginTextOnly {
-		if !hasExpand {
-			loc := re.FindStringIndex(src)
-			if loc == nil {
-				return src, nil
-			}
-			need := saturatedBytes(saturatedBytes(int64(loc[0]), int64(len(repl))), int64(len(src)-loc[1]))
-			if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
-				return "", err
-			}
-			growScalarArena(arena, int(need))
-			start := len(*arena)
-			*arena = append(*arena, src[:loc[0]]...)
-			*arena = append(*arena, repl...)
-			*arena = append(*arena, src[loc[1]:]...)
-			return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
+	findOne := func(s string) []int {
+		if hasExpand {
+			return re.FindStringSubmatchIndex(s)
 		}
-		loc := re.FindStringSubmatchIndex(src)
+		return re.FindStringIndex(s)
+	}
+	replLen := func(loc []int) int64 {
+		if hasExpand {
+			return regexpExpandLen(re, repl, loc)
+		}
+		return int64(len(repl))
+	}
+	appendRepl := func(loc []int) {
+		if hasExpand {
+			*arena = re.ExpandString(*arena, repl, src, loc)
+		} else {
+			*arena = append(*arena, repl...)
+		}
+	}
+	if !global || cr.beginTextOnly {
+		loc := findOne(src)
 		if loc == nil {
 			return src, nil
 		}
-		expanded := regexpExpandLen(re, repl, loc)
-		need := saturatedBytes(saturatedBytes(int64(loc[0]), expanded), int64(len(src)-loc[1]))
+		need := saturatedBytes(saturatedBytes(int64(loc[0]), replLen(loc)), int64(len(src)-loc[1]))
 		if err := intermediate.reserveScalarArena(charge, arena, need, resource); err != nil {
 			return "", err
 		}
 		growScalarArena(arena, int(need))
 		start := len(*arena)
 		*arena = append(*arena, src[:loc[0]]...)
-		*arena = re.ExpandString(*arena, repl, src, loc)
+		appendRepl(loc)
 		*arena = append(*arena, src[loc[1]:]...)
 		return byteview.String((*arena)[start:len(*arena):len(*arena)]), nil
 	}
@@ -189,19 +191,12 @@ func appendRegexpReplace(
 				return appendReplaceAll(arena, src, prefix, repl, intermediate, charge, cancel)
 			}
 		}
-		var loc []int
-		if !hasExpand {
-			loc = re.FindStringIndex(src)
-		} else {
-			loc = re.FindStringSubmatchIndex(src)
-		}
+		loc := findOne(src)
 		if loc == nil {
 			return src, nil
 		}
 		start := len(*arena)
-		lastMatchEnd := 0
-		searchPos := 0
-		iter := 0
+		lastMatchEnd, searchPos, iter := 0, 0, 0
 		for {
 			if iter > 0 {
 				if err := cancel.checkpoint(iter); err != nil {
@@ -210,12 +205,7 @@ func appendRegexpReplace(
 				if searchPos > len(src) {
 					break
 				}
-				if !hasExpand {
-					loc = re.FindStringIndex(src[searchPos:])
-				} else {
-					loc = re.FindStringSubmatchIndex(src[searchPos:])
-				}
-				if loc == nil {
+				if loc = findOne(src[searchPos:]); loc == nil {
 					break
 				}
 				for j := range loc {
@@ -226,26 +216,17 @@ func appendRegexpReplace(
 			}
 			iter++
 			a0, a1 := loc[0], loc[1]
-			unmatched := int64(a0 - lastMatchEnd)
-			var replLen int64
 			doReplace := a1 > lastMatchEnd || a0 == 0
+			var rl int64
 			if doReplace {
-				if !hasExpand {
-					replLen = int64(len(repl))
-				} else {
-					replLen = regexpExpandLen(re, repl, loc)
-				}
+				rl = replLen(loc)
 			}
-			if err := intermediate.reserveScalarArena(charge, arena, saturatedBytes(unmatched, replLen), resource); err != nil {
+			if err := intermediate.reserveScalarArena(charge, arena, saturatedBytes(int64(a0-lastMatchEnd), rl), resource); err != nil {
 				return "", err
 			}
 			*arena = append(*arena, src[lastMatchEnd:a0]...)
 			if doReplace {
-				if !hasExpand {
-					*arena = append(*arena, repl...)
-				} else {
-					*arena = re.ExpandString(*arena, repl, src, loc)
-				}
+				appendRepl(loc)
 			}
 			lastMatchEnd = a1
 			_, width := utf8.DecodeRuneInString(src[searchPos:])
@@ -270,19 +251,15 @@ func appendRegexpReplace(
 	}
 	maxMatches := -1
 	if !hasExpand && len(repl) > 0 {
-		rem := intermediate.remaining()
-		if rem >= 0 {
-			limitMatches := rem/int64(len(repl)) + 2
-			if limitMatches < int64(math.MaxInt) {
-				maxMatches = int(limitMatches)
-			}
+		if rem := intermediate.remaining(); rem >= 0 && rem/int64(len(repl))+2 < int64(math.MaxInt) {
+			maxMatches = int(rem/int64(len(repl)) + 2)
 		}
 	}
 	var locs [][]int
-	if !hasExpand {
-		locs = re.FindAllStringIndex(src, maxMatches)
-	} else {
+	if hasExpand {
 		locs = re.FindAllStringSubmatchIndex(src, maxMatches)
+	} else {
+		locs = re.FindAllStringIndex(src, maxMatches)
 	}
 	if len(locs) == 0 {
 		return src, nil
@@ -293,12 +270,7 @@ func appendRegexpReplace(
 		if err := cancel.checkpoint(i); err != nil {
 			return "", err
 		}
-		total = saturatedBytes(total, int64(loc[0]-lastEnd))
-		if !hasExpand {
-			total = saturatedBytes(total, int64(len(repl)))
-		} else {
-			total = saturatedBytes(total, regexpExpandLen(re, repl, loc))
-		}
+		total = saturatedBytes(saturatedBytes(total, int64(loc[0]-lastEnd)), replLen(loc))
 		lastEnd = loc[1]
 	}
 	total = saturatedBytes(total, int64(len(src)-lastEnd))
@@ -310,11 +282,7 @@ func appendRegexpReplace(
 	lastEnd = 0
 	for _, loc := range locs {
 		*arena = append(*arena, src[lastEnd:loc[0]]...)
-		if !hasExpand {
-			*arena = append(*arena, repl...)
-		} else {
-			*arena = re.ExpandString(*arena, repl, src, loc)
-		}
+		appendRepl(loc)
 		lastEnd = loc[1]
 	}
 	*arena = append(*arena, src[lastEnd:]...)

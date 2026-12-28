@@ -3,7 +3,6 @@ package query
 import (
 	"fmt"
 	"math"
-	"math/bits"
 	"reflect"
 	"sync"
 
@@ -348,20 +347,8 @@ func packFlagsAndOverflow(flags uint8, overflowIdx uint32) uint32 {
 	return (uint32(flags) << noscanFlagsShift) | (overflowIdx & noscanOverflowMask)
 }
 
-type noscanGroupSlot struct {
-	hash    uint32
-	groupID uint32
-}
-
-// noscanGroupIndex is a 100% pointer-free 16-way SIMD H2 SwissTable indexing
-// encoded keys directly inside noscanGroupSlab.keyData.
-type noscanGroupIndex struct {
-	ctrl      []byte
-	slots     []noscanGroupSlot
-	groupMask uint
-	count     int
-	limit     int
-}
+type noscanGroupSlot = fileGroupIndexSlot
+type noscanGroupIndex = fileGroupIndex
 
 var (
 	noscanGroupSlotBytes = uint64(reflect.TypeFor[noscanGroupSlot]().Size())
@@ -369,152 +356,6 @@ var (
 	noscanAggSlotBytes   = uint64(reflect.TypeFor[noscanAggSlot]().Size())
 	fileGroupStructBytes = uint64(reflect.TypeFor[fileGroup]().Size())
 )
-
-func (t *noscanGroupIndex) retainedBytes() uint64 {
-	return uint64(cap(t.ctrl)) +
-		uint64(cap(t.slots))*noscanGroupSlotBytes
-}
-
-func (t *noscanGroupIndex) reset() {
-	if t.count == 0 {
-		return
-	}
-	t.count = 0
-	fillFileGroupIndexCtrlEmpty(t.ctrl)
-}
-
-func (t *noscanGroupIndex) lookupBytesSlot(
-	key []byte, hash uint32, descs []noscanGroupDesc, keyData []byte,
-) (id int, pos uint, ok bool) {
-	slots := t.slots
-	if len(slots) == 0 {
-		return 0, 0, false
-	}
-	mask := t.groupMask
-	g := uint(hash>>7) & mask
-	if t.count == 0 {
-		return 0, g * swissGroupWidth, false
-	}
-	h2 := byte(hash & 0x7f)
-	ctrl := t.ctrl
-	step := uint(1)
-	for {
-		base := g * swissGroupWidth
-		grp := (*[16]byte)(ctrl[base:])
-		for matches := swissMatchH2(grp, h2); matches != 0; matches &= matches - 1 {
-			cand := base + uint(bits.TrailingZeros16(matches))
-			s := slots[cand]
-			if s.hash == hash {
-				d := descs[s.groupID]
-				if string(key) == string(keyData[d.keyOff:d.keyOff+d.keyLen]) {
-					return int(s.groupID), cand, true
-				}
-			}
-		}
-		if empty := swissMatchEmpty(grp); empty != 0 {
-			return 0, base + uint(bits.TrailingZeros16(empty)), false
-		}
-		g = (g + step) & mask
-		step++
-	}
-}
-
-func (t *noscanGroupIndex) insertAt(pos uint, hash uint32, groupID int) {
-	if uint64(groupID) > math.MaxUint32 {
-		panic("query: group slab ID overflow")
-	}
-	if t.count >= t.limit {
-		t.insertHash(hash, groupID)
-		return
-	}
-	h2 := byte(hash & 0x7f)
-	t.ctrl[pos] = h2
-	if pos < swissGroupWidth {
-		t.ctrl[uint(len(t.slots))+pos] = h2
-	}
-	t.slots[pos] = noscanGroupSlot{hash: hash, groupID: uint32(groupID)}
-	t.count++
-}
-
-func (t *noscanGroupIndex) insertHash(hash uint32, groupID int) {
-	if uint64(groupID) > math.MaxUint32 {
-		panic("query: group slab ID overflow")
-	}
-	if t.count >= t.limit {
-		t.grow()
-	}
-	ctrl := t.ctrl
-	slots := t.slots
-	mask := t.groupMask
-	h2 := byte(hash & 0x7f)
-	g := uint(hash>>7) & mask
-	step := uint(1)
-	for {
-		base := g * swissGroupWidth
-		grp := (*[16]byte)(ctrl[base:])
-		if empty := swissMatchEmpty(grp); empty != 0 {
-			idx := base + uint(bits.TrailingZeros16(empty))
-			ctrl[idx] = h2
-			if idx < swissGroupWidth {
-				ctrl[uint(len(slots))+idx] = h2
-			}
-			slots[idx] = noscanGroupSlot{hash: hash, groupID: uint32(groupID)}
-			t.count++
-			return
-		}
-		g = (g + step) & mask
-		step++
-	}
-}
-
-func (t *noscanGroupIndex) grow() {
-	const maxInt = int(^uint(0) >> 1)
-	var newCap int
-	if len(t.slots) == 0 {
-		newCap = fileGroupIndexInitCap
-	} else {
-		if len(t.slots) > (maxInt-swissGroupWidth)/2 {
-			panic("query: group slab index capacity overflow")
-		}
-		newCap = len(t.slots) * 2
-	}
-	newCtrl := make([]byte, newCap+swissGroupWidth)
-	fillFileGroupIndexCtrlEmpty(newCtrl)
-	newSlots := make([]noscanGroupSlot, newCap)
-	newMask := uint(newCap/swissGroupWidth - 1)
-	if t.count > 0 {
-		oldCtrl := t.ctrl
-		oldSlots := t.slots
-		for i := range oldSlots {
-			h2 := oldCtrl[i]
-			if h2 == swissCtrlEmpty {
-				continue
-			}
-			s := oldSlots[i]
-			g := uint(s.hash>>7) & newMask
-			step := uint(1)
-			for {
-				base := g * swissGroupWidth
-				grp := (*[16]byte)(newCtrl[base:])
-				if empty := swissMatchEmpty(grp); empty != 0 {
-					idx := base + uint(bits.TrailingZeros16(empty))
-					newCtrl[idx] = h2
-					if idx < swissGroupWidth {
-						newCtrl[uint(newCap)+idx] = h2
-					}
-					newSlots[idx] = s
-					break
-				}
-				g = (g + step) & newMask
-				step++
-			}
-		}
-	}
-	t.ctrl = newCtrl
-	t.slots = newSlots
-	t.groupMask = newMask
-	t.limit = (newCap * int(swissMaxLoadNum)) / int(swissMaxLoadDen)
-}
 
 const noscanSlabMmapMinBytes = 256 << 10
 
@@ -886,7 +727,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 		}
 		w.groupKey = p.groupKey(w.groupKey[:0], ctx, row)
 		h := keyhash.Bytes(w.groupKey)
-		id, pos, ok := g.slab.index.lookupBytesSlot(w.groupKey, h, g.slab.descs, g.slab.keyData)
+		id, pos, ok := g.slab.index.lookupSlabBytesSlot(w.groupKey, h, g.slab.descs, g.slab.keyData)
 		if !ok {
 			id = len(g.slab.descs)
 			size := int64(len(w.groupKey))
@@ -901,7 +742,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 				g.slab.offHeap = true
 				g.slab.configure(len(p.groupCols), accStride)
 				id = 0
-				_, pos, _ = g.slab.index.lookupBytesSlot(w.groupKey, h, g.slab.descs, g.slab.keyData)
+				_, pos, _ = g.slab.index.lookupSlabBytesSlot(w.groupKey, h, g.slab.descs, g.slab.keyData)
 			}
 			if err := budget.admit("paged groups", charge); err != nil {
 				return err

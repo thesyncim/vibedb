@@ -278,28 +278,35 @@ func checkedScalarScale(a, b int64) (int64, error) {
 	return value, nil
 }
 
-func (d *sqlScalarDecimal) addSub(
-	subtract bool,
-	pos int,
-	budget *aggregateBudget,
-) (int64, error) {
+func (d *sqlScalarDecimal) alignOperands(pos int, op string, budget *aggregateBudget) (int64, error) {
 	scale := min(d.leftScale, d.rightScale)
-	leftShift := d.leftScale - scale
-	rightShift := d.rightScale - scale
+	leftShift, rightShift := d.leftScale-scale, d.rightScale-scale
 	need, ok := scalarAlignedNeed(&d.a, &d.b, leftShift, rightShift)
 	if !ok {
-		return 0, d.rangeError(pos, "addition", math.MaxInt64, budget)
+		return 0, d.rangeError(pos, op, math.MaxInt64, budget)
 	}
-	if err := d.reserve(need, pos, "addition", budget); err != nil {
+	if err := d.reserve(need, pos, op, budget); err != nil {
 		return 0, err
 	}
 	d.left.Set(&d.a)
 	d.right.Set(&d.b)
 	if err := d.mulPow10(&d.left, leftShift); err != nil {
-		return 0, d.rangeError(pos, "addition", need, budget)
+		return 0, d.rangeError(pos, op, need, budget)
 	}
 	if err := d.mulPow10(&d.right, rightShift); err != nil {
-		return 0, d.rangeError(pos, "addition", need, budget)
+		return 0, d.rangeError(pos, op, need, budget)
+	}
+	return scale, nil
+}
+
+func (d *sqlScalarDecimal) addSub(
+	subtract bool,
+	pos int,
+	budget *aggregateBudget,
+) (int64, error) {
+	scale, err := d.alignOperands(pos, "addition", budget)
+	if err != nil {
+		return 0, err
 	}
 	if subtract {
 		d.result.Sub(&d.left, &d.right)
@@ -345,22 +352,9 @@ func (d *sqlScalarDecimal) multiply(pos int, budget *aggregateBudget) (int64, er
 }
 
 func (d *sqlScalarDecimal) modulo(pos int, budget *aggregateBudget) (int64, error) {
-	scale := min(d.leftScale, d.rightScale)
-	leftShift, rightShift := d.leftScale-scale, d.rightScale-scale
-	need, ok := scalarAlignedNeed(&d.a, &d.b, leftShift, rightShift)
-	if !ok {
-		return 0, d.rangeError(pos, "modulo", math.MaxInt64, budget)
-	}
-	if err := d.reserve(need, pos, "modulo", budget); err != nil {
+	scale, err := d.alignOperands(pos, "modulo", budget)
+	if err != nil {
 		return 0, err
-	}
-	d.left.Set(&d.a)
-	d.right.Set(&d.b)
-	if err := d.mulPow10(&d.left, leftShift); err != nil {
-		return 0, d.rangeError(pos, "modulo", need, budget)
-	}
-	if err := d.mulPow10(&d.right, rightShift); err != nil {
-		return 0, d.rangeError(pos, "modulo", need, budget)
 	}
 	d.result.Rem(&d.left, &d.right)
 	return scale, nil
@@ -370,22 +364,8 @@ func (d *sqlScalarDecimal) modulo(pos int, budget *aggregateBudget) (int64, erro
 // truncated toward zero, as every PostgreSQL integer division operator does.
 // Both operands are aligned to a common exponent, which cancels.
 func (d *sqlScalarDecimal) integerDivide(pos int, budget *aggregateBudget) (int64, error) {
-	scale := min(d.leftScale, d.rightScale)
-	leftShift, rightShift := d.leftScale-scale, d.rightScale-scale
-	need, ok := scalarAlignedNeed(&d.a, &d.b, leftShift, rightShift)
-	if !ok {
-		return 0, d.rangeError(pos, "division", math.MaxInt64, budget)
-	}
-	if err := d.reserve(need, pos, "division", budget); err != nil {
+	if _, err := d.alignOperands(pos, "division", budget); err != nil {
 		return 0, err
-	}
-	d.left.Set(&d.a)
-	d.right.Set(&d.b)
-	if err := d.mulPow10(&d.left, leftShift); err != nil {
-		return 0, d.rangeError(pos, "division", need, budget)
-	}
-	if err := d.mulPow10(&d.right, rightShift); err != nil {
-		return 0, d.rangeError(pos, "division", need, budget)
 	}
 	d.result.QuoRem(&d.left, &d.right, &d.rem)
 	return 0, nil

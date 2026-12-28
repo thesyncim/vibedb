@@ -379,6 +379,35 @@ func (in *fileTinJoinInner) drainInnerBatch() error {
 	return nil
 }
 
+func (sw *Workspace) classifyRawBatch(numCols, rows int) (*execCtx, error) {
+	ctx := &sw.ctx
+	ctx.values = resize(ctx.values, numCols)
+	need := 0
+	for col := range numCols {
+		esc, err := escapedTextBytesCancelable(sw.raws[col], sw.cancel)
+		if err != nil {
+			return nil, err
+		}
+		need += esc
+	}
+	if err := sw.admitDecodedText(need); err != nil {
+		return nil, err
+	}
+	sw.text = sw.text[:0]
+	if cap(sw.text) < need {
+		sw.text = make([]byte, 0, growCap(cap(sw.text), need))
+	}
+	for col := range numCols {
+		vals := resize(ctx.values[col], rows)
+		raws := sw.raws[col]
+		for row := 0; row < rows; row++ {
+			vals[row] = classifyRawInto(raws[row], &sw.text)
+		}
+		ctx.values[col] = vals
+	}
+	return ctx, nil
+}
+
 func (in *fileTinJoinInner) extractInnerBatch(
 	j *planJoin,
 	baseInnerCols int,
@@ -411,31 +440,7 @@ func (in *fileTinJoinInner) extractInnerBatch(
 		}
 		if rawOK {
 			ctx.s, ctx.rows = nil, rows
-			ctx.values = resize(ctx.values, len(in.paths))
-			need := 0
-			for col := range in.paths {
-				esc, err := escapedTextBytesCancelable(sw.raws[col], sw.cancel)
-				if err != nil {
-					return nil, err
-				}
-				need += esc
-			}
-			if err := sw.admitDecodedText(need); err != nil {
-				return nil, err
-			}
-			sw.text = sw.text[:0]
-			if cap(sw.text) < need {
-				sw.text = make([]byte, 0, growCap(cap(sw.text), need))
-			}
-			for col := range in.paths {
-				vals := resize(ctx.values[col], rows)
-				raws := sw.raws[col]
-				for row := 0; row < rows; row++ {
-					vals[row] = classifyRawInto(raws[row], &sw.text)
-				}
-				ctx.values[col] = vals
-			}
-			return ctx, nil
+			return sw.classifyRawBatch(len(in.paths), rows)
 		}
 	}
 
@@ -449,7 +454,6 @@ func (in *fileTinJoinInner) extractInnerBatch(
 		start = end
 	}
 	ctx.s, ctx.rows = &in.docs, in.docs.Len()
-	ctx.values = resize(ctx.values, len(in.paths))
 	sw.raws = resize(sw.raws, len(in.paths))
 	for col := range in.paths {
 		raws := resize(sw.raws[col], rows)
@@ -467,31 +471,8 @@ func (in *fileTinJoinInner) extractInnerBatch(
 			}
 		}
 	}
-	need := 0
-	for col := range in.paths {
-		esc, err := escapedTextBytesCancelable(sw.raws[col], sw.cancel)
-		if err != nil {
-			return nil, err
-		}
-		need += esc
-	}
-	if err := sw.admitDecodedText(need); err != nil {
-		return nil, err
-	}
-	sw.text = sw.text[:0]
-	if cap(sw.text) < need {
-		sw.text = make([]byte, 0, growCap(cap(sw.text), need))
-	}
-	for col := range in.paths {
-		vals := resize(ctx.values[col], rows)
-		raws := sw.raws[col]
-		for row := 0; row < rows; row++ {
-			vals[row] = classifyRawInto(raws[row], &sw.text)
-		}
-		ctx.values[col] = vals
-	}
 	_ = baseInnerCols
-	return ctx, nil
+	return sw.classifyRawBatch(len(in.paths), rows)
 }
 
 func (in *fileTinJoinInner) checkSQLOuterDomain(

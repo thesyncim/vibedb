@@ -499,17 +499,155 @@ func (r *statementScalar) compileScalarPredicate(s *Statement, expr *sqlast.Scal
 	return root, nil
 }
 
+func (r *statementScalar) compilePredicateShared(
+	s *Statement,
+	expr *sqlast.Expr,
+	node *statementScalarPredicate,
+	inCase bool,
+) (bool, error) {
+	switch expr.Kind {
+	case sqlast.ExprLike:
+		var left int32
+		var err error
+		if expr.ScalarLeft != nil {
+			left, err = r.compileExpr(s, expr.ScalarLeft)
+		} else {
+			left, err = r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+		}
+		if err != nil {
+			return true, err
+		}
+		var right int32
+		if expr.ScalarRight != nil {
+			right, err = r.compileExpr(s, expr.ScalarRight)
+			if err != nil {
+				return true, err
+			}
+		} else {
+			right = r.compileCaseOperand(expr.Value)
+		}
+		node.left, node.right = left, right
+		node.insensitive, node.pos = expr.Insensitive, expr.Pos
+		if inCase {
+			node.end = int32(len(r.nodes))
+			node.leftDom, node.rightDom = r.nodeDomain(left), r.nodeDomain(right)
+			if caseDomainsConflict(node.leftDom, caseDomainText) || caseDomainsConflict(node.rightDom, caseDomainText) {
+				return true, sqlast.NewFeatureNotSupportedError(s.text, expr.Pos, "LIKE predicate requires string operands")
+			}
+		}
+		if expr.ScalarRight == nil && expr.Value.Kind == sqlast.OperandString {
+			if err := validateLikePattern(expr.Value.Text); err != nil {
+				return true, fmt.Errorf("query: invalid LIKE pattern: %w", err)
+			}
+		}
+		return true, nil
+	case sqlast.ExprArrayQuant:
+		node.insensitive = expr.Insensitive
+		if expr.ScalarLeft != nil {
+			left, err := r.compileExpr(s, expr.ScalarLeft)
+			if err != nil {
+				return true, err
+			}
+			node.left = left
+		} else if inCase && expr.ScalarRight != nil {
+			left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
+			if err != nil {
+				return true, err
+			}
+			node.left = left
+		} else if inCase {
+			node.left = r.compileCaseOperand(expr.Value)
+		}
+		if expr.ScalarRight != nil {
+			rhsIdx, err := r.compileExpr(s, expr.ScalarRight)
+			if err != nil {
+				return true, err
+			}
+			r.nodes[rhsIdx].arrayParam = r.nodes[rhsIdx].kind == statementScalarLiteral
+			node.right = rhsIdx
+		} else if expr.Path != nil {
+			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
+			if err != nil {
+				return true, err
+			}
+			node.right = rhsIdx
+		} else {
+			return true, fmt.Errorf("query: malformed scalar ANY/ALL predicate")
+		}
+		if inCase {
+			node.end = int32(len(r.nodes))
+		}
+		return true, nil
+	case sqlast.ExprScalarCompare:
+		left, err := r.compileExpr(s, expr.ScalarLeft)
+		if err != nil {
+			return true, err
+		}
+		right, err := r.compileExpr(s, expr.ScalarRight)
+		if err != nil {
+			return true, err
+		}
+		node.left, node.right = left, right
+		if inCase {
+			node.end = int32(len(r.nodes))
+			node.leftDom, node.rightDom = r.nodeDomain(left), r.nodeDomain(right)
+			if caseDomainsConflict(node.leftDom, node.rightDom) {
+				return true, sqlast.NewFeatureNotSupportedError(s.text, expr.Pos, "searched CASE comparison has irreconcilable static SQL types")
+			}
+		}
+		return true, nil
+	case sqlast.ExprScalarIsNull:
+		left, err := r.compileExpr(s, expr.ScalarLeft)
+		if err != nil {
+			return true, err
+		}
+		node.left = left
+		if inCase {
+			node.end = int32(len(r.nodes))
+			node.leftDom = r.nodeDomain(left)
+		}
+		return true, nil
+	case sqlast.ExprScalarTruth:
+		left, err := r.compileExpr(s, expr.ScalarLeft)
+		if err != nil {
+			return true, err
+		}
+		domain := r.nodeDomain(left)
+		if domain != caseDomainDynamic && domain != caseDomainNull && domain != caseDomainBoolean {
+			if inCase {
+				return true, sqlast.NewFeatureNotSupportedError(s.text, expr.Pos, "searched CASE WHEN requires a boolean condition")
+			}
+			return true, &ScalarTypeError{Pos: expr.Pos, Operation: "Boolean predicate", Left: r.nodeType(left), Right: TypeBool}
+		}
+		if inCase {
+			node.left, node.end, node.leftDom = left, int32(len(r.nodes)), domain
+		} else {
+			r.nodes = append(r.nodes, statementScalarNode{kind: statementScalarBooleanNode, left: left, pos: expr.Pos})
+			node.left = int32(len(r.nodes) - 1)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) (int32, error) {
 	if expr == nil {
 		return 0, fmt.Errorf("query: nil searched CASE predicate")
 	}
 	node := statementScalarPredicate{
 		kind: expr.Kind, op: expr.Op, left: -1, right: -1,
-		negated: expr.Negated, pos: expr.Pos,
+		negated: expr.Negated, pos: expr.Pos, start: int32(len(r.nodes)),
 	}
 	if expr.Kind == sqlast.ExprExists {
 		// EXISTS (subquery) is a boolean scalar evaluated per row.
 		return r.compileCasePredicate(s, existsTruth(expr))
+	}
+	if handled, err := r.compilePredicateShared(s, expr, &node, true); handled {
+		if err != nil {
+			return 0, err
+		}
+		r.predicates = append(r.predicates, node)
+		return int32(len(r.predicates) - 1), nil
 	}
 	switch expr.Kind {
 	case sqlast.ExprAnd, sqlast.ExprOr, sqlast.ExprNot:
@@ -533,7 +671,6 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			node.left = 0
 		}
 	case sqlast.ExprCompare:
-		node.start = int32(len(r.nodes))
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
@@ -561,7 +698,6 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			)
 		}
 	case sqlast.ExprIsNull, sqlast.ExprIsMissing:
-		node.start = int32(len(r.nodes))
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
@@ -573,7 +709,6 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 				s.text, expr.Pos, "subqueries in scalar IN predicates require a correlated scalar-subquery stage",
 			)
 		}
-		node.start = int32(len(r.nodes))
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
@@ -594,7 +729,6 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		if len(expr.List) != 2 {
 			return 0, fmt.Errorf("query: malformed BETWEEN predicate with %d bounds", len(expr.List))
 		}
-		node.start = int32(len(r.nodes))
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
@@ -611,43 +745,7 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 		}
 		node.kids = append(node.kids, low, high)
 		node.end = int32(len(r.nodes))
-	case sqlast.ExprLike:
-		node.start = int32(len(r.nodes))
-		var left int32
-		var err error
-		if expr.ScalarLeft != nil {
-			left, err = r.compileExpr(s, expr.ScalarLeft)
-		} else {
-			left, err = r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
-		}
-		if err != nil {
-			return 0, err
-		}
-		node.left = left
-		if expr.ScalarRight != nil {
-			node.right, err = r.compileExpr(s, expr.ScalarRight)
-			if err != nil {
-				return 0, err
-			}
-		} else {
-			node.right = r.compileCaseOperand(expr.Value)
-		}
-		node.insensitive = expr.Insensitive
-		node.end = int32(len(r.nodes))
-		node.leftDom, node.rightDom = r.nodeDomain(node.left), r.nodeDomain(node.right)
-		if caseDomainsConflict(node.leftDom, caseDomainText) ||
-			caseDomainsConflict(node.rightDom, caseDomainText) {
-			return 0, sqlast.NewFeatureNotSupportedError(
-				s.text, expr.Pos, "LIKE predicate requires string operands",
-			)
-		}
-		if expr.ScalarRight == nil && expr.Value.Kind == sqlast.OperandString {
-			if err := validateLikePattern(expr.Value.Text); err != nil {
-				return 0, fmt.Errorf("query: invalid LIKE pattern: %w", err)
-			}
-		}
 	case sqlast.ExprRegex:
-		node.start = int32(len(r.nodes))
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
@@ -669,7 +767,6 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			}
 		}
 	case sqlast.ExprContains:
-		node.start = int32(len(r.nodes))
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
@@ -690,43 +787,7 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			node.right = r.compileCaseOperand(rhs)
 		}
 		node.end = int32(len(r.nodes))
-	case sqlast.ExprArrayQuant:
-		node.start = int32(len(r.nodes))
-		node.insensitive = expr.Insensitive
-		if expr.ScalarLeft != nil {
-			left, err := r.compileExpr(s, expr.ScalarLeft)
-			if err != nil {
-				return 0, err
-			}
-			node.left = left
-		} else if expr.ScalarRight != nil {
-			left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
-			if err != nil {
-				return 0, err
-			}
-			node.left = left
-		} else {
-			node.left = r.compileCaseOperand(expr.Value)
-		}
-		if expr.ScalarRight != nil {
-			rhsIdx, err := r.compileExpr(s, expr.ScalarRight)
-			if err != nil {
-				return 0, err
-			}
-			// A literal or placeholder is bound once as an element list; a
-			// computed array (a function result) is read per row as JSON.
-			r.nodes[rhsIdx].arrayParam = r.nodes[rhsIdx].kind == statementScalarLiteral
-			node.right = rhsIdx
-		} else {
-			rhsIdx, err := r.compileDependency(s, expr.Path, sqlast.AggNone, expr.Pos)
-			if err != nil {
-				return 0, err
-			}
-			node.right = rhsIdx
-		}
-		node.end = int32(len(r.nodes))
 	case sqlast.ExprJSONExists:
-		node.start = int32(len(r.nodes))
 		left, err := r.compileDependency(s, expr.Path, expr.Agg, expr.Pos)
 		if err != nil {
 			return 0, err
@@ -741,38 +802,6 @@ func (r *statementScalar) compileCasePredicate(s *Statement, expr *sqlast.Expr) 
 			node.right = r.compileCaseOperand(expr.Value)
 		}
 		node.end = int32(len(r.nodes))
-	case sqlast.ExprScalarCompare:
-		node.start = int32(len(r.nodes))
-		left, err := r.compileExpr(s, expr.ScalarLeft)
-		if err != nil {
-			return 0, err
-		}
-		right, err := r.compileExpr(s, expr.ScalarRight)
-		if err != nil {
-			return 0, err
-		}
-		node.left, node.right, node.end = left, right, int32(len(r.nodes))
-		node.leftDom, node.rightDom = r.nodeDomain(left), r.nodeDomain(right)
-		if caseDomainsConflict(node.leftDom, node.rightDom) {
-			return 0, sqlast.NewFeatureNotSupportedError(
-				s.text, expr.Pos, "searched CASE comparison has irreconcilable static SQL types",
-			)
-		}
-	case sqlast.ExprScalarIsNull, sqlast.ExprScalarTruth:
-		node.start = int32(len(r.nodes))
-		left, err := r.compileExpr(s, expr.ScalarLeft)
-		if err != nil {
-			return 0, err
-		}
-		node.left, node.end = left, int32(len(r.nodes))
-		node.leftDom = r.nodeDomain(left)
-		if expr.Kind == sqlast.ExprScalarTruth &&
-			node.leftDom != caseDomainDynamic && node.leftDom != caseDomainNull &&
-			node.leftDom != caseDomainBoolean {
-			return 0, sqlast.NewFeatureNotSupportedError(
-				s.text, expr.Pos, "searched CASE WHEN requires a boolean condition",
-			)
-		}
 	default:
 		return 0, sqlast.NewFeatureNotSupportedError(
 			s.text, expr.Pos,

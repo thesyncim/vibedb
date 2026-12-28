@@ -412,33 +412,6 @@ func scalarDisplayLen(v statementScalarValue) int64 {
 	}
 }
 
-func scalarDisplayJSONStringLen(v statementScalarValue) int64 {
-	switch v.value.kind {
-	case kindString:
-		return jsonStringEncodedLen(v.value.sval)
-	case kindBool:
-		if v.value.bval {
-			return 6 // "true"
-		}
-		return 7 // "false"
-	case kindNumber:
-		if len(v.value.num) == 0 && v.value.isInt {
-			return intDisplayLen(v.value.ival) + 2
-		}
-		return saturatedBytes(int64(len(v.value.num)), 2)
-	default:
-		if v.direct || v.exact {
-			if len(v.cell.raw) != 0 {
-				return jsonStringEncodedLen(byteview.String(v.cell.raw))
-			}
-			var buf [64]byte
-			b := v.cell.AppendJSON(buf[:0])
-			return jsonStringEncodedLen(byteview.String(b))
-		}
-		return 2
-	}
-}
-
 func scalarJSONEncodedLen(v statementScalarValue) int64 {
 	if v.isNull() {
 		return 4

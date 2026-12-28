@@ -267,16 +267,7 @@ prefixLoop:
 	}
 
 	// Collect all authored equijoin keys inside [0..prefixLen-1] in local column coordinates.
-	type keyInfo struct {
-		leftSrc  int
-		rightSrc int
-		left     relationJoinPath
-		right    relationJoinPath
-		leftAST  *sqlast.PathExpr
-		rightAST *sqlast.PathExpr
-		pos      int
-		reversed bool
-	}
+	type keyInfo = prefixJoinKeyInfo
 	var allKeys []keyInfo
 	for sIdx := 0; sIdx < prefixLen-1; sIdx++ {
 		origStage := &j.stages[sIdx]
@@ -449,96 +440,7 @@ prefixLoop:
 		return
 	}
 
-	// Build reordered execution plan for [0..prefixLen-1], scattering columns
-	// back to authored j.sources[src].offset on step prefixLen-2.
-	execPlan := &relationJoinExecPlan{
-		prefixLen:    prefixLen,
-		firstOperand: bestOrder[0],
-		stages:       make([]relationJoinStage, prefixLen-1),
-		rightOperand: make([]int, prefixLen-1),
-		buildRight:   make([]bool, prefixLen-1),
-	}
-	inJoined := make([]bool, prefixLen)
-	curOffset := make([]int, prefixLen)
-	inJoined[bestOrder[0]] = true
-	curOffset[bestOrder[0]] = 0
-	leftCols := j.operands[bestOrder[0]].columns
-
-	totalOutCols := j.stages[prefixLen-2].outputColumns
-	leftOwnerSrc := make([]int, 0, totalOutCols)
-	leftOwnerLocal := make([]int, 0, totalOutCols)
-	for c := 0; c < j.operands[bestOrder[0]].columns; c++ {
-		leftOwnerSrc = append(leftOwnerSrc, bestOrder[0])
-		leftOwnerLocal = append(leftOwnerLocal, c)
-	}
-	for step := 0; step < prefixLen-1; step++ {
-		rightSrc := bestOrder[step+1]
-		rightCols := j.operands[rightSrc].columns
-		execPlan.rightOperand[step] = rightSrc
-
-		refCopy := *j.operands[rightSrc].ref
-		refCopy.Join = sqlast.JoinInner
-		refCopy.On = &sqlast.JoinCond{}
-
-		var stageKeys []relationJoinKey
-		var stagePositions []int
-		var stageReversed []bool
-		for _, ki := range allKeys {
-			if inJoined[ki.leftSrc] && ki.rightSrc == rightSrc {
-				lp := ki.left
-				lp.column += curOffset[ki.leftSrc]
-				stageKeys = append(stageKeys, relationJoinKey{left: lp, right: ki.right})
-				stagePositions = append(stagePositions, ki.pos)
-				stageReversed = append(stageReversed, ki.reversed)
-				refCopy.On.Keys = append(refCopy.On.Keys, sqlast.JoinKeyCond{
-					Left:  ki.leftAST,
-					Right: ki.rightAST,
-				})
-			} else if inJoined[ki.rightSrc] && ki.leftSrc == rightSrc {
-				lp := ki.right
-				lp.column += curOffset[ki.rightSrc]
-				stageKeys = append(stageKeys, relationJoinKey{left: lp, right: ki.left})
-				stagePositions = append(stagePositions, ki.pos)
-				stageReversed = append(stageReversed, !ki.reversed)
-				refCopy.On.Keys = append(refCopy.On.Keys, sqlast.JoinKeyCond{
-					Left:  ki.rightAST,
-					Right: ki.leftAST,
-				})
-			}
-		}
-		outCols := leftCols + rightCols
-		stage := relationJoinStage{
-			ref:           &refCopy,
-			index:         rightSrc,
-			leftColumns:   leftCols,
-			rightOffset:   leftCols,
-			outputColumns: outCols,
-			keys:          stageKeys,
-			keyPositions:  stagePositions,
-			keyReversed:   stageReversed,
-			algorithm:     joinAlgoIndexNestedLoop,
-		}
-		if step == prefixLen-2 {
-			stage.leftOutOffsets = make([]int, leftCols)
-			for c := 0; c < leftCols; c++ {
-				src := leftOwnerSrc[c]
-				stage.leftOutOffsets[c] = j.sources[src].offset + leftOwnerLocal[c]
-			}
-			stage.rightOutOffsets = make([]int, rightCols)
-			for c := 0; c < rightCols; c++ {
-				stage.rightOutOffsets[c] = j.sources[rightSrc].offset + c
-			}
-		}
-		execPlan.stages[step] = stage
-		inJoined[rightSrc] = true
-		curOffset[rightSrc] = leftCols
-		for c := 0; c < rightCols; c++ {
-			leftOwnerSrc = append(leftOwnerSrc, rightSrc)
-			leftOwnerLocal = append(leftOwnerLocal, c)
-		}
-		leftCols = outCols
-	}
-	j.execPlan = execPlan
+	j.execPlan = j.buildPrefixExecPlan(prefixLen, bestOrder, nil, allKeys, true, true)
 }
 
 // attachStageExtraWhere prepares safe top-level WHERE conjuncts so streaming

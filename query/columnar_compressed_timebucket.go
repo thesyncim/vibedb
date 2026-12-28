@@ -2,7 +2,6 @@ package query
 
 import (
 	"bytes"
-	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -812,129 +811,10 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 		ext.surviving = append(ext.surviving, int32(g))
 	}
 
-	off := 0
-	var err error
-	if ext.offset != nil {
-		off, err = rowCount(ext.offset, args, "OFFSET")
-		if err != nil {
-			return Cursor{}, true, 0, err
-		}
-	}
-	hasLim := ext.limit != nil
-	lim := -1
-	if hasLim {
-		lim, err = rowCount(ext.limit, args, "LIMIT")
-		if err != nil {
-			return Cursor{}, true, 0, err
-		}
-	}
-	cancel := e.Options.Cancel
-	surviving := ext.surviving
-	if len(ext.orderBy) > 0 && len(surviving) > 1 {
-		topK := -1
-		if hasLim && lim >= 0 {
-			offClamped := max(off, 0)
-			if lim == 0 {
-				topK = 0
-			} else if offClamped <= math.MaxInt-lim {
-				topK = offClamped + lim
-			}
-		}
-		cmpGroup := func(a, b int32) int {
-			rowA := ext.finalCells[int(a)*numSpecs:]
-			rowB := ext.finalCells[int(b)*numSpecs:]
-			for _, ord := range ext.orderBy {
-				ca, cb := rowA[ord.colIdx], rowB[ord.colIdx]
-				aNull, bNull := ca.IsNull(), cb.IsNull()
-				if aNull && bNull {
-					continue
-				}
-				if aNull {
-					if ord.nullsFirst {
-						return -1
-					}
-					return 1
-				}
-				if bNull {
-					if ord.nullsFirst {
-						return 1
-					}
-					return -1
-				}
-				c := compareExtAggCells(ca, cb)
-				if c != 0 {
-					if ord.desc {
-						return -c
-					}
-					return c
-				}
-			}
-			return cmp.Compare(a, b)
-		}
-		if topK == 0 {
-			surviving = surviving[:0]
-		} else if topK > 0 && topK < len(surviving) {
-			surviving, err = topNFuncCancelable(surviving, topK, cancel, cmpGroup)
-			if err != nil {
-				return Cursor{}, true, 0, err
-			}
-		} else {
-			slices.SortStableFunc(surviving, cmpGroup)
-		}
-	}
-	if off > 0 {
-		if off >= len(surviving) {
-			surviving = nil
-		} else {
-			surviving = surviving[off:]
-		}
-	}
-	if hasLim && lim >= 0 && lim < len(surviving) {
-		surviving = surviving[:lim]
-	}
-
-	vis := ext.visibleCount
-	if vis == 0 {
-		vis = numSpecs
-	}
-	out := &ext.result
-	out.node.bind(e.Options.Memory)
-	out.beginResultBudget(resRows, resBytes)
-	budget := &frame.intermediate
-	if rootIntermediate {
-		out.beginRootIntermediate(budget, 0)
-		defer out.endRootIntermediate()
-	}
-	var resultPayload int64
-	for _, g := range surviving {
-		base := int(g) * numSpecs
-		for i := range vis {
-			resultPayload = saturatedBytes(resultPayload, resultCellPayloadBytes(ext.finalCells[base+i]))
-		}
-	}
-	required, err := out.checkResultBudget(vis, len(surviving), resultPayload)
+	out, retained, err := ext.finalizeSurvivingGroups(e, &frame.intermediate, args, e.Options.Cancel, rootIntermediate, resRows, resBytes, numSpecs)
 	if err != nil {
 		return Cursor{}, true, 0, err
 	}
-	out.resultBytesUsed = required
-	out.RowCount = len(surviving)
-	if len(out.Columns) != vis {
-		out.Columns = make([]ResultColumn, vis)
-	}
-	for i := range vis {
-		out.Columns[i].Header = ext.specs[i].header
-		cells := out.Columns[i].Cells
-		if cap(cells) < len(surviving) {
-			cells = make([]Cell, len(surviving))
-		} else {
-			cells = cells[:len(surviving)]
-		}
-		for r, g := range surviving {
-			cells[r] = ext.finalCells[int(g)*numSpecs+i]
-		}
-		out.Columns[i].Cells = cells
-	}
-
 	projCount := 1
 	if groupCol >= 0 {
 		projCount++
@@ -946,9 +826,5 @@ func (s *Statement) tryRunMultiColumnarTimeBucketInto(
 	}
 	e.finishMultiColumnarStats(sc, ExecStats{Workers: usedWorkers, RowsTotal: totalRows}, cs, usedWorkers, projCount, 0, 0)
 	cur, err := NewResultCursor(out)
-	retained := int64(0)
-	if rootIntermediate {
-		retained = saturatedBytes(budget.used, out.resultBytesUsed)
-	}
 	return cur, true, retained, err
 }

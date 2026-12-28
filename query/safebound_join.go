@@ -331,6 +331,39 @@ func (q *SafeBoundQuery) EstimateMultiWayJoinBound() uint64 {
 		}
 	}
 
+	greedySpanningBound := func(visited uint8, cur uint64, steps int) uint64 {
+		for range steps {
+			bestStep := ^uint64(0)
+			bestRel := -1
+			for ei := range eCnt {
+				e := q.Edges[ei]
+				lIn := visited&(uint8(1)<<e.LeftRel) != 0
+				rIn := visited&(uint8(1)<<e.RightRel) != 0
+				if lIn == rIn {
+					continue
+				}
+				deg, nextRel := q.Rels[e.LeftRel].Cols[e.LeftCol].MaxDeg, int(e.LeftRel)
+				if lIn {
+					deg, nextRel = q.Rels[e.RightRel].Cols[e.RightCol].MaxDeg, int(e.RightRel)
+				}
+				if deg < bestStep {
+					bestStep, bestRel = deg, nextRel
+				}
+			}
+			if bestRel < 0 {
+				break
+			}
+			cur = safeBoundMulUint64Sat(cur, bestStep)
+			visited |= uint8(1) << uint(bestRel)
+		}
+		for r := range n {
+			if visited&(uint8(1)<<uint(r)) == 0 {
+				cur = safeBoundMulUint64Sat(cur, q.Rels[r].Rows)
+			}
+		}
+		return cur
+	}
+
 	// 3. Spanning-tree / chain bounds rooted at every edge (bag-sound for ALL
 	//    topologies including cyclic joins with arbitrary duplicates!).
 	for startEdge := range eCnt {
@@ -343,45 +376,7 @@ func (q *SafeBoundQuery) EstimateMultiWayJoinBound() uint64 {
 			q.Rels[e0.RightRel].Cols[e0.RightCol],
 		)
 		visited := (uint8(1) << e0.LeftRel) | (uint8(1) << e0.RightRel)
-		cur := seed
-		// Greedily absorb connected relations using their smallest MaxDeg.
-		for range n - 2 {
-			bestStep := ^uint64(0)
-			bestRel := -1
-			for ei := range eCnt {
-				e := q.Edges[ei]
-				lIn := visited&(uint8(1)<<e.LeftRel) != 0
-				rIn := visited&(uint8(1)<<e.RightRel) != 0
-				if lIn == rIn {
-					continue
-				}
-				var deg uint64
-				var nextRel int
-				if lIn {
-					nextRel = int(e.RightRel)
-					deg = q.Rels[e.RightRel].Cols[e.RightCol].MaxDeg
-				} else {
-					nextRel = int(e.LeftRel)
-					deg = q.Rels[e.LeftRel].Cols[e.LeftCol].MaxDeg
-				}
-				if deg < bestStep {
-					bestStep = deg
-					bestRel = nextRel
-				}
-			}
-			if bestRel < 0 {
-				break
-			}
-			cur = safeBoundMulUint64Sat(cur, bestStep)
-			visited |= uint8(1) << uint(bestRel)
-		}
-		// Multiply any remaining disconnected components by their row counts.
-		for r := range n {
-			if visited&(uint8(1)<<uint(r)) == 0 {
-				cur = safeBoundMulUint64Sat(cur, q.Rels[r].Rows)
-			}
-		}
-		if cur < best {
+		if cur := greedySpanningBound(visited, seed, n-2); cur < best {
 			best = cur
 		}
 	}
@@ -389,44 +384,7 @@ func (q *SafeBoundQuery) EstimateMultiWayJoinBound() uint64 {
 	// 4. Single-relation root L1 * prod(MaxDeg) spanning bounds (catches chains
 	//    where starting at a middle hub gives a tighter L1 * Max_L * Max_R bound).
 	for root := range n {
-		visited := uint8(1) << uint(root)
-		cur := q.Rels[root].Rows
-		for range n - 1 {
-			bestStep := ^uint64(0)
-			bestRel := -1
-			for ei := range eCnt {
-				e := q.Edges[ei]
-				lIn := visited&(uint8(1)<<e.LeftRel) != 0
-				rIn := visited&(uint8(1)<<e.RightRel) != 0
-				if lIn == rIn {
-					continue
-				}
-				var deg uint64
-				var nextRel int
-				if lIn {
-					nextRel = int(e.RightRel)
-					deg = q.Rels[e.RightRel].Cols[e.RightCol].MaxDeg
-				} else {
-					nextRel = int(e.LeftRel)
-					deg = q.Rels[e.LeftRel].Cols[e.LeftCol].MaxDeg
-				}
-				if deg < bestStep {
-					bestStep = deg
-					bestRel = nextRel
-				}
-			}
-			if bestRel < 0 {
-				break
-			}
-			cur = safeBoundMulUint64Sat(cur, bestStep)
-			visited |= uint8(1) << uint(bestRel)
-		}
-		for r := range n {
-			if visited&(uint8(1)<<uint(r)) == 0 {
-				cur = safeBoundMulUint64Sat(cur, q.Rels[r].Rows)
-			}
-		}
-		if cur < best {
+		if cur := greedySpanningBound(uint8(1)<<uint(root), q.Rels[root].Rows, n-1); cur < best {
 			best = cur
 		}
 	}
@@ -454,53 +412,14 @@ func (q *SafeBoundQuery) EstimateMultiWayJoinBound() uint64 {
 					if !ok12 {
 						continue
 					}
-					_, ok20 := findEdgeAttrExcluding2(q.Edges[:eCnt], r2, r0, a01, a12)
-					if !ok20 {
+					if _, ok20 := findEdgeAttrExcluding2(q.Edges[:eCnt], r2, r0, a01, a12); !ok20 {
 						continue
 					}
-					// Valid triangle on distinct attributes (a01, a12, a20) with set semantics.
 					agm := safeBoundCeilFloat(math.Sqrt(
 						float64(q.Rels[r0].Rows) * float64(q.Rels[r1].Rows) * float64(q.Rels[r2].Rows),
 					))
-					triBound := safeBoundToUint64Ceil(agm)
 					visited := (uint8(1) << uint(r0)) | (uint8(1) << uint(r1)) | (uint8(1) << uint(r2))
-					cur := triBound
-					for range n - 3 {
-						bestStep := ^uint64(0)
-						bestRel := -1
-						for ei := range eCnt {
-							e := q.Edges[ei]
-							lIn := visited&(uint8(1)<<e.LeftRel) != 0
-							rIn := visited&(uint8(1)<<e.RightRel) != 0
-							if lIn == rIn {
-								continue
-							}
-							var deg uint64
-							var nextRel int
-							if lIn {
-								nextRel = int(e.RightRel)
-								deg = q.Rels[e.RightRel].Cols[e.RightCol].MaxDeg
-							} else {
-								nextRel = int(e.LeftRel)
-								deg = q.Rels[e.LeftRel].Cols[e.LeftCol].MaxDeg
-							}
-							if deg < bestStep {
-								bestStep = deg
-								bestRel = nextRel
-							}
-						}
-						if bestRel < 0 {
-							break
-						}
-						cur = safeBoundMulUint64Sat(cur, bestStep)
-						visited |= uint8(1) << uint(bestRel)
-					}
-					for r := range n {
-						if visited&(uint8(1)<<uint(r)) == 0 {
-							cur = safeBoundMulUint64Sat(cur, q.Rels[r].Rows)
-						}
-					}
-					if cur < best {
+					if cur := greedySpanningBound(visited, safeBoundToUint64Ceil(agm), n-3); cur < best {
 						best = cur
 					}
 				}

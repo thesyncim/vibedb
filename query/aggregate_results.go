@@ -387,96 +387,36 @@ func nestedOrderScalar(expr *sqlast.ScalarExpr) *sqlast.ScalarExpr {
 	return expr
 }
 
+func matchAnyAgg(expr *sqlast.ScalarExpr) (int, bool, bool) {
+	if expr.Kind == sqlast.ScalarAggregate {
+		return expr.Pos, true, true
+	}
+	return 0, false, false
+}
+
+func matchExtAgg(expr *sqlast.ScalarExpr) (int, bool, bool) {
+	if expr.Kind == sqlast.ScalarAggregate {
+		return expr.Pos, scalarAggregateExtended(expr), true
+	}
+	return 0, false, false
+}
+
 // predicateNestedAggregatePos reports the position of the first aggregate a
 // predicate reads inside a computed value rather than as a HAVING leaf.
 func predicateNestedAggregatePos(expr *sqlast.Expr) (int, bool) {
-	if expr == nil {
-		return 0, false
-	}
-	if pos, ok := scalarAggregatePos(expr.ScalarLeft); ok {
-		return pos, true
-	}
-	if pos, ok := scalarAggregatePos(expr.ScalarRight); ok {
-		return pos, true
-	}
-	for _, kid := range expr.Kids {
-		if pos, ok := predicateNestedAggregatePos(kid); ok {
-			return pos, true
-		}
-	}
-	return 0, false
+	return findPredicateExprPos(expr, matchAnyAgg, true, false)
 }
 
 func scalarAggregatePos(expr *sqlast.ScalarExpr) (int, bool) {
-	if expr == nil || expr.Kind == sqlast.ScalarSubquery {
-		return 0, false
-	}
-	if expr.Kind == sqlast.ScalarAggregate {
-		return expr.Pos, true
-	}
-	for _, kid := range [...]*sqlast.ScalarExpr{expr.Left, expr.Right, expr.Else} {
-		if pos, ok := scalarAggregatePos(kid); ok {
-			return pos, true
-		}
-	}
-	for i := range expr.Whens {
-		arm := &expr.Whens[i]
-		if pos, ok := scalarAggregatePos(arm.Match); ok {
-			return pos, true
-		}
-		if pos, ok := scalarAggregatePos(arm.Result); ok {
-			return pos, true
-		}
-		if pos, ok := predicateNestedAggregatePos(arm.Predicate); ok {
-			return pos, true
-		}
-	}
-	return 0, false
+	return findScalarExprPos(expr, matchAnyAgg, true, false)
 }
 
 func scalarExtendedAggregatePos(expr *sqlast.ScalarExpr) (int, bool) {
-	if expr == nil || expr.Kind == sqlast.ScalarSubquery {
-		return 0, false
-	}
-	if expr.Kind == sqlast.ScalarAggregate {
-		return expr.Pos, scalarAggregateExtended(expr)
-	}
-	for _, kid := range [...]*sqlast.ScalarExpr{expr.Left, expr.Right, expr.Else} {
-		if pos, ok := scalarExtendedAggregatePos(kid); ok {
-			return pos, true
-		}
-	}
-	for i := range expr.Whens {
-		arm := &expr.Whens[i]
-		if pos, ok := scalarExtendedAggregatePos(arm.Match); ok {
-			return pos, true
-		}
-		if pos, ok := scalarExtendedAggregatePos(arm.Result); ok {
-			return pos, true
-		}
-		if pos, ok := predicateExtendedAggregatePos(arm.Predicate); ok {
-			return pos, true
-		}
-	}
-	return 0, false
+	return findScalarExprPos(expr, matchExtAgg, true, false)
 }
 
 func predicateExtendedAggregatePos(expr *sqlast.Expr) (int, bool) {
-	if expr == nil {
-		return 0, false
-	}
-	if pos, ok := scalarExtendedAggregatePos(expr.ScalarLeft); ok {
-		return pos, true
-	}
-	if pos, ok := scalarExtendedAggregatePos(expr.ScalarRight); ok {
-		return pos, true
-	}
-	for _, kid := range expr.Kids {
-		if pos, ok := predicateExtendedAggregatePos(kid); ok {
-			return pos, true
-		}
-	}
-	return 0, false
+	return findPredicateExprPos(expr, matchExtAgg, true, false)
 }
 
 // retargetCorrelatedScalarSubquery returns a correlated scalar or EXISTS
