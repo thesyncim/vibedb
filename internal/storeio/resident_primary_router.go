@@ -683,7 +683,7 @@ func (r *ResidentPrimaryRouter) SplitLeafPartitionAllocationUpperBound(
 		branches = (branches + residentRouteFanout - 1) / residentRouteFanout
 		if !mulAdd(branches,
 			unsafe.Sizeof(residentRouteNode{})+
-				uintptr(residentRouteFanout)*unsafe.Sizeof((*residentRouteNode)(nil))+
+				uintptr(residentRouteFanout)*unsafe.Sizeof(residentRouteNode{})+
 				uintptr(residentRouteFanout)*unsafe.Sizeof(int(0))+
 				uintptr(residentRouteFanout)*unsafe.Sizeof(uint64(0))) {
 			return 0, false
@@ -696,16 +696,16 @@ func (r *ResidentPrimaryRouter) SplitLeafPartitionAllocationUpperBound(
 	// Rebalancing at the previous image's fanout boundary can add a fresh parent
 	// even when the small replacement itself needs one leaf block.
 	branchSize := unsafe.Sizeof(residentRouteNode{}) +
-		uintptr(residentRouteFanout)*unsafe.Sizeof((*residentRouteNode)(nil)) +
+		uintptr(residentRouteFanout)*unsafe.Sizeof(residentRouteNode{}) +
 		uintptr(residentRouteFanout)*unsafe.Sizeof(int(0)) +
 		uintptr(residentRouteFanout)*unsafe.Sizeof(uint64(0))
 	if !mulAdd(10, branchSize) {
 		return 0, false
 	}
 	// replaceRange also holds one routed-entry scratch slice and a
-	// bounded path of child pointers while it packs the changed tree image.
+	// bounded path of child nodes while it packs the changed tree image.
 	if !mulAdd(uint64(replacementCount)+residentRouteBlockSize, unsafe.Sizeof(residentRouteEntry{})) ||
-		!mulAdd(uint64(8*residentRouteFanout), unsafe.Sizeof((*residentRouteNode)(nil))) {
+		!mulAdd(uint64(8*residentRouteFanout), unsafe.Sizeof(residentRouteNode{})) {
 		return 0, false
 	}
 	return bound, true

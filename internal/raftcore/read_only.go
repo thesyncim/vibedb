@@ -33,7 +33,7 @@ type readOnly struct {
 	option ReadOnlyOption
 	acks   map[uint64]uint64
 
-	unconfirmedReads []*readIndexRequest
+	unconfirmedReads []readIndexRequest
 	// Number of readIndexRequests that were confirmed in the past by this
 	// readOnly, which were removed from the beginning of `unconfirmedReads`.
 	confirmedReads uint64
@@ -58,12 +58,11 @@ func (ro *readOnly) reset() {
 func (ro *readOnly) addRequest(commitIndex uint64, req *pb.Message) {
 	if ro.local != nil && req == &ro.local.msg && len(ro.unconfirmedReads) == 0 {
 		l := ro.local
-		l.request = readIndexRequest{req: req, index: commitIndex}
-		l.queue[0] = &l.request
+		l.queue[0] = readIndexRequest{req: req, index: commitIndex}
 		ro.unconfirmedReads = l.queue[:]
 		return
 	}
-	ro.unconfirmedReads = append(ro.unconfirmedReads, &readIndexRequest{req: req, index: commitIndex})
+	ro.unconfirmedReads = append(ro.unconfirmedReads, readIndexRequest{req: req, index: commitIndex})
 }
 
 // recvAck notifies the `readOnly` of an acknowledgment of a heartbeat response.
@@ -84,7 +83,7 @@ func (ro *readOnly) AckedIndex(voterID uint64) (quorum.Index, bool) {
 
 // maybeAdvance uses the existing acknowledgements and current raft
 // configuration to confirm and return as many unconfirmed reads as possible.
-func (ro *readOnly) maybeAdvance(c quorum.JointConfig) []*readIndexRequest {
+func (ro *readOnly) maybeAdvance(c quorum.JointConfig) []readIndexRequest {
 	// Use `CommittedIndex` to figure out how many reads are now confirmed.
 	newConfirmedReads := uint64(c.CommittedIndex(ro))
 	if newConfirmedReads <= ro.confirmedReads {

@@ -24,23 +24,24 @@ type residentRouteEntry struct {
 }
 type residentRouteNode struct {
 	leaves       []residentRouteEntry
-	children     []*residentRouteNode
+	children     []residentRouteNode
 	counts       []int
 	first        []byte
 	total        int
 	bytes        int
 	searchKeys   []uint64
 	searchPrefix []byte
-	searchSkip   int
 	vli1         vli1Model
 }
 
-func newResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
+func newResidentRouteLeaf(entries []residentRouteEntry) residentRouteNode {
 	return ownedResidentRouteLeaf(append([]residentRouteEntry(nil), entries...))
 }
 
-func ownedResidentRouteLeaf(entries []residentRouteEntry) *residentRouteNode {
-	return new(residentRouteNode).initOwnedLeaf(entries)
+func ownedResidentRouteLeaf(entries []residentRouteEntry) residentRouteNode {
+	var n residentRouteNode
+	n.initOwnedLeaf(entries)
+	return n
 }
 
 func (n *residentRouteNode) initOwnedLeaf(owned []residentRouteEntry) *residentRouteNode {
@@ -59,14 +60,14 @@ func (n *residentRouteNode) initOwnedLeaf(owned []residentRouteEntry) *residentR
 	return n
 }
 
-func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
+func newResidentRouteBranch(children []residentRouteNode) *residentRouteNode {
 	var n *residentRouteNode
 	switch len(children) {
 	case 2:
 		// The first branch after a split owns all three arrays for its lifetime.
 		image := new(struct {
 			node   residentRouteNode
-			kids   [2]*residentRouteNode
+			kids   [2]residentRouteNode
 			counts [2]int
 			keys   [2]uint64
 		})
@@ -76,7 +77,7 @@ func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
 	case 3:
 		image := new(struct {
 			node   residentRouteNode
-			kids   [3]*residentRouteNode
+			kids   [3]residentRouteNode
 			counts [3]int
 			keys   [3]uint64
 		})
@@ -86,7 +87,7 @@ func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
 	case 4:
 		image := new(struct {
 			node   residentRouteNode
-			kids   [4]*residentRouteNode
+			kids   [4]residentRouteNode
 			counts [4]int
 			keys   [4]uint64
 		})
@@ -95,22 +96,79 @@ func newResidentRouteBranch(children []*residentRouteNode) *residentRouteNode {
 		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
 	default:
 		n = &residentRouteNode{
-			children:   append([]*residentRouteNode(nil), children...),
+			children:   append([]residentRouteNode(nil), children...),
 			counts:     make([]int, len(children)),
 			searchKeys: make([]uint64, len(children)),
 		}
 	}
+	n.finalizeBranch(children)
+	return n
+}
+
+func (n *residentRouteNode) initOwnedBranch(owned []residentRouteNode) {
+	n.children = owned
+	if len(owned) <= 4 {
+		image := new(struct {
+			counts [4]int
+			keys   [4]uint64
+		})
+		n.counts = image.counts[:len(owned)]
+		n.searchKeys = image.keys[:len(owned)]
+	} else {
+		n.counts = make([]int, len(owned))
+		n.searchKeys = make([]uint64, len(owned))
+	}
+	n.finalizeBranch(owned)
+}
+
+func (n *residentRouteNode) initBranch(children []residentRouteNode) {
+	switch len(children) {
+	case 2:
+		image := new(struct {
+			kids   [2]residentRouteNode
+			counts [2]int
+			keys   [2]uint64
+		})
+		copy(image.kids[:], children)
+		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
+	case 3:
+		image := new(struct {
+			kids   [3]residentRouteNode
+			counts [3]int
+			keys   [3]uint64
+		})
+		copy(image.kids[:], children)
+		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
+	case 4:
+		image := new(struct {
+			kids   [4]residentRouteNode
+			counts [4]int
+			keys   [4]uint64
+		})
+		copy(image.kids[:], children)
+		n.children, n.counts, n.searchKeys = image.kids[:], image.counts[:], image.keys[:]
+	default:
+		n.children = append([]residentRouteNode(nil), children...)
+		n.counts = make([]int, len(children))
+		n.searchKeys = make([]uint64, len(children))
+	}
+	n.finalizeBranch(children)
+}
+
+func (n *residentRouteNode) finalizeBranch(children []residentRouteNode) {
 	if len(children) > 0 {
 		n.first = children[0].first
 	}
 	n.initSearchBranches(children)
-	for i, c := range children {
+	nodeSize := int(unsafe.Sizeof(*n))
+	for i := range children {
+		c := &children[i]
 		n.total += c.total
 		n.counts[i] = n.total
-		n.bytes += c.bytes
+		// Child headers live inline in n.children, accounted for below.
+		n.bytes += c.bytes - nodeSize
 	}
-	n.bytes += int(unsafe.Sizeof(*n)) + cap(n.children)*int(unsafe.Sizeof((*residentRouteNode)(nil))) + cap(n.counts)*int(unsafe.Sizeof(int(0))) + cap(n.searchKeys)*8
-	return n
+	n.bytes += nodeSize + cap(n.children)*nodeSize + cap(n.counts)*int(unsafe.Sizeof(int(0))) + cap(n.searchKeys)*8
 }
 
 func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
@@ -130,7 +188,6 @@ func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
 	for skip < len(a) && skip < len(b) && a[skip] == b[skip] {
 		skip++
 	}
-	n.searchSkip = skip
 	n.searchPrefix = a[:skip]
 	if n.vli1.buildASCIIDecimal(n.searchKeys, count, first, skip, n.searchPrefix, func(i int) []byte { return owned[i].fence }) {
 		return
@@ -144,7 +201,7 @@ func (n *residentRouteNode) initSearchLeaves(owned []residentRouteEntry) {
 	n.vli1.build(n.searchKeys, first)
 }
 
-func (n *residentRouteNode) initSearchBranches(children []*residentRouteNode) {
+func (n *residentRouteNode) initSearchBranches(children []residentRouteNode) {
 	count := len(children)
 	if n.searchKeys == nil {
 		n.searchKeys = make([]uint64, count)
@@ -161,7 +218,6 @@ func (n *residentRouteNode) initSearchBranches(children []*residentRouteNode) {
 	for skip < len(a) && skip < len(b) && a[skip] == b[skip] {
 		skip++
 	}
-	n.searchSkip = skip
 	n.searchPrefix = a[:skip]
 	if n.vli1.buildASCIIDecimal(n.searchKeys, count, first, skip, n.searchPrefix, func(i int) []byte { return children[i].first }) {
 		return
@@ -208,7 +264,7 @@ func matchSearchPrefix(key, prefix []byte, count int) (int, bool) {
 
 func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
 	count := len(n.children)
-	skip := n.searchSkip
+	skip := len(n.searchPrefix)
 	if skip != 0 {
 		if idx, ok := matchSearchPrefix(key, n.searchPrefix, count); !ok {
 			return idx
@@ -257,7 +313,7 @@ func (n *residentRouteNode) searchFloorBranches(key []byte, packed uint64) int {
 	return max(0, lo-1)
 }
 
-func binarySearchBranchBytes(children []*residentRouteNode, key []byte) int {
+func binarySearchBranchBytes(children []residentRouteNode, key []byte) int {
 	lo, hi := 0, len(children)
 	for lo < hi {
 		m := int(uint(lo+hi) >> 1)
@@ -285,7 +341,7 @@ func binarySearchLeafBytes(leaves []residentRouteEntry, key []byte) int {
 
 func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 	count := len(n.leaves)
-	skip := n.searchSkip
+	skip := len(n.searchPrefix)
 	if skip != 0 {
 		if idx, ok := matchSearchPrefix(key, n.searchPrefix, count); !ok {
 			return idx
@@ -349,23 +405,25 @@ func (n *residentRouteNode) searchFloorLeaves(key []byte, packed uint64) int {
 }
 
 func buildResidentRouteTree(entries []residentRouteEntry) *residentRouteNode {
-	level := make([]*residentRouteNode, 0, (len(entries)+residentRouteBlockSize-1)/residentRouteBlockSize)
+	level := make([]residentRouteNode, 0, (len(entries)+residentRouteBlockSize-1)/residentRouteBlockSize)
 	for i := 0; i < len(entries); i += residentRouteBlockSize {
 		j := min(i+residentRouteBlockSize, len(entries))
 		level = append(level, newResidentRouteLeaf(entries[i:j]))
 	}
 	for len(level) > 1 {
-		next := make([]*residentRouteNode, 0, (len(level)+residentRouteFanout-1)/residentRouteFanout)
+		next := make([]residentRouteNode, 0, (len(level)+residentRouteFanout-1)/residentRouteFanout)
 		for i := 0; i < len(level); i += residentRouteFanout {
 			j := min(i+residentRouteFanout, len(level))
-			next = append(next, newResidentRouteBranch(level[i:j]))
+			next = append(next, residentRouteNode{})
+			next[len(next)-1].initBranch(level[i:j])
 		}
 		level = next
 	}
 	if len(level) == 0 {
 		return nil
 	}
-	return level[0]
+	root := level[0]
+	return &root
 }
 
 func (n *residentRouteNode) at(rank int) (residentRouteEntry, bool) {
@@ -386,7 +444,7 @@ func (n *residentRouteNode) at(rank int) (residentRouteEntry, bool) {
 		if i > 0 {
 			rank -= n.counts[i-1]
 		}
-		n = n.children[i]
+		n = &n.children[i]
 	}
 	return n.leaves[rank], true
 }
@@ -408,7 +466,7 @@ func (n *residentRouteNode) floorWithWindow(key []byte, packed uint64) (resident
 		if i > 0 {
 			base += n.counts[i-1]
 		}
-		n = n.children[i]
+		n = &n.children[i]
 	}
 	i := n.searchFloorLeaves(key, packed)
 	return n.leaves[i], base + i, true
@@ -491,15 +549,15 @@ func (node *residentRouteNode) fillRankView(cells []*residentRouteCell, pos int)
 		}
 		return pos
 	}
-	for _, child := range node.children {
-		pos = child.fillRankView(cells, pos)
+	for i := range node.children {
+		pos = node.children[i].fillRankView(cells, pos)
 	}
 	return pos
 }
 
 func (r *ResidentPrimaryRouter) buildPersistentTree() {
 	count := len(r.rows) / residentPrimaryRouterWords
-	leaves := make([]*residentRouteNode, 0, (count+residentRouteBlockSize-1)/residentRouteBlockSize)
+	leaves := make([]residentRouteNode, 0, (count+residentRouteBlockSize-1)/residentRouteBlockSize)
 	for base := 0; base < count; base += residentRouteBlockSize {
 		end := min(base+residentRouteBlockSize, count)
 		// The entries retain their cells and fence bytes directly. Keep
@@ -564,35 +622,34 @@ func appendResidentTreeEntries(dst []residentRouteEntry, node *residentRouteNode
 	if len(node.children) == 0 {
 		return append(dst, node.leaves...)
 	}
-	for _, child := range node.children {
-		dst = appendResidentTreeEntries(dst, child)
+	for i := range node.children {
+		dst = appendResidentTreeEntries(dst, &node.children[i])
 	}
 	return dst
 }
 
 func (root *residentRouteNode) replaceRange(rank, remove int, repl []residentRouteEntry) *residentRouteNode {
-	var top [2]*residentRouteNode
+	var top [2]residentRouteNode
 	return residentTreeRoot(appendResidentTreeRange(top[:0], root, rank, remove, repl))
 }
 
 // Keep each new block independent. A later path copy can replace one
 // sibling while a snapshot still references the other.
-func newResidentSplitBlock(n int) *residentRouteNode {
+func initResidentSplitBlock(block *residentRouteNode, n int) {
 	const half = residentRouteBlockSize / 2
 	if n == half || n == half+1 {
 		image := new(struct {
-			node    residentRouteNode
 			entries [half + 1]residentRouteEntry
 			keys    [half + 1]uint64
 		})
-		image.node.leaves = image.entries[:n]
-		image.node.searchKeys = image.keys[:n]
-		return &image.node
+		block.leaves = image.entries[:n]
+		block.searchKeys = image.keys[:n]
+		return
 	}
-	return &residentRouteNode{leaves: make([]residentRouteEntry, n)}
+	block.leaves = make([]residentRouteEntry, n)
 }
 
-func appendResidentTreeRange(nodes []*residentRouteNode, root *residentRouteNode, rank, remove int, repl []residentRouteEntry) []*residentRouteNode {
+func appendResidentTreeRange(nodes []residentRouteNode, root *residentRouteNode, rank, remove int, repl []residentRouteEntry) []residentRouteNode {
 	if len(root.children) == 0 {
 		// Stream the unchanged prefix, replacements and suffix into their
 		// final blocks. No concatenated image survives or needs copying.
@@ -602,25 +659,28 @@ func appendResidentTreeRange(nodes []*residentRouteNode, root *residentRouteNode
 		for i := range parts {
 			left := parts - i
 			n := (total + left - 1) / left
-			block := newResidentSplitBlock(n)
+			nodes = append(nodes, residentRouteNode{})
+			block := &nodes[len(nodes)-1]
+			initResidentSplitBlock(block, n)
 			k := copy(block.leaves, before)
 			before = before[k:]
 			m := copy(block.leaves[k:], repl)
 			repl = repl[m:]
 			used := copy(block.leaves[k+m:], after)
 			after = after[used:]
-			nodes = append(nodes, block.initOwnedLeaf(block.leaves))
+			block.initOwnedLeaf(block.leaves)
 			total -= n
 		}
 		return nodes
 	}
 	// Reserve the current fanout plus one split. Wider edits grow on demand.
-	kids := make([]*residentRouteNode, 0, len(root.children)+1)
+	kids := make([]residentRouteNode, 0, len(root.children)+1)
 	remaining, cursor, inserted := remove, 0, false
-	for _, child := range root.children {
+	for i := range root.children {
+		child := &root.children[i]
 		childEnd := cursor + child.total
 		if remaining == 0 || childEnd <= rank {
-			kids = append(kids, child)
+			kids = append(kids, *child)
 			cursor = childEnd
 			continue
 		}
@@ -635,12 +695,29 @@ func appendResidentTreeRange(nodes []*residentRouteNode, root *residentRouteNode
 		cursor = childEnd
 	}
 	kids = coalesceResidentNodes(kids)
+	reused := false
+	var clearTail []residentRouteNode
 	for len(kids) > 0 {
 		parts := (len(kids) + residentRouteFanout - 1) / residentRouteFanout
 		n := (len(kids) + parts - 1) / parts
-		nodes = append(nodes, newResidentRouteBranch(kids[:n]))
+		nodes = append(nodes, residentRouteNode{})
+		if parts == 1 && !reused {
+			nodes[len(nodes)-1].initOwnedBranch(kids)
+			break
+		}
+		if !reused {
+			// Give the first split branch ownership of the disjoint prefix
+			// slice in place so only trailing branch(es) copy.
+			clearTail = kids[n:]
+			nodes[len(nodes)-1].initOwnedBranch(kids[:n:n])
+			kids = kids[n:]
+			reused = true
+			continue
+		}
+		nodes[len(nodes)-1].initBranch(kids[:n])
 		kids = kids[n:]
 	}
+	clear(clearTail)
 	return nodes
 }
 
@@ -687,39 +764,43 @@ func (r *ResidentPrimaryRouter) replacePersistentRange(rank, remove int, repl []
 	return next
 }
 
-func coalesceResidentNodes(nodes []*residentRouteNode) []*residentRouteNode {
+func coalesceResidentNodes(nodes []residentRouteNode) []residentRouteNode {
 	for i := 0; i+1 < len(nodes); {
-		a, b := nodes[i], nodes[i+1]
-		var merged *residentRouteNode
+		a, b := &nodes[i], &nodes[i+1]
+		var merged residentRouteNode
+		hasMerged := false
 		if len(a.children) == 0 && len(b.children) == 0 && len(a.leaves)+len(b.leaves) <= residentRouteBlockSize {
 			x := append(append(make([]residentRouteEntry, 0, len(a.leaves)+len(b.leaves)), a.leaves...), b.leaves...)
 			merged = ownedResidentRouteLeaf(x)
+			hasMerged = true
 		}
 		if len(a.children) != 0 && len(b.children) != 0 && len(a.children)+len(b.children) <= residentRouteFanout {
-			x := append(append(make([]*residentRouteNode, 0, len(a.children)+len(b.children)), a.children...), b.children...)
-			merged = newResidentRouteBranch(x)
+			x := append(append(make([]residentRouteNode, 0, len(a.children)+len(b.children)), a.children...), b.children...)
+			merged.initOwnedBranch(x)
+			hasMerged = true
 		}
-		if merged == nil {
+		if !hasMerged {
 			i++
 			continue
 		}
 		nodes[i] = merged
 		copy(nodes[i+1:], nodes[i+2:])
-		nodes[len(nodes)-1] = nil
+		nodes[len(nodes)-1] = residentRouteNode{}
 		nodes = nodes[:len(nodes)-1]
 	}
 	return nodes
 }
 
-func residentTreeRoot(nodes []*residentRouteNode) *residentRouteNode {
+func residentTreeRoot(nodes []residentRouteNode) *residentRouteNode {
 	for len(nodes) > 1 {
 		if len(nodes) <= residentRouteFanout {
 			return newResidentRouteBranch(nodes)
 		}
-		next := make([]*residentRouteNode, 0, (len(nodes)+residentRouteFanout-1)/residentRouteFanout)
+		next := make([]residentRouteNode, 0, (len(nodes)+residentRouteFanout-1)/residentRouteFanout)
 		for len(nodes) > 0 {
 			n := min(len(nodes), residentRouteFanout)
-			next = append(next, newResidentRouteBranch(nodes[:n]))
+			next = append(next, residentRouteNode{})
+			next[len(next)-1].initBranch(nodes[:n])
 			nodes = nodes[n:]
 		}
 		nodes = next
@@ -727,11 +808,12 @@ func residentTreeRoot(nodes []*residentRouteNode) *residentRouteNode {
 	if len(nodes) == 0 {
 		return nil
 	}
-	root := nodes[0]
-	for root != nil && len(root.children) == 1 {
-		root = root.children[0]
+	root := &nodes[0]
+	for len(root.children) == 1 {
+		root = &root.children[0]
 	}
-	return root
+	out := *root
+	return &out
 }
 
 func newResidentRouteEntry(fence []byte, ref PageRef, bucket BucketID) residentRouteEntry {
