@@ -34,6 +34,14 @@ const (
 // DefaultRRFK is the standard Reciprocal Rank Fusion damping constant (Cormack et al.).
 const DefaultRRFK float32 = 60.0
 
+var defaultRRFRecip [256]float32
+
+func init() {
+	for r := range defaultRRFRecip {
+		defaultRRFRecip[r] = 1.0 / (DefaultRRFK + float32(r+1))
+	}
+}
+
 type fuseSlot struct {
 	docID uint64
 	score float32
@@ -53,20 +61,21 @@ type FuseScratch struct {
 }
 
 // NewFuseScratch allocates a reusable FuseScratch sized for typical candidate
-// pools (up to ~1024 unique candidates without resizing).
+// pools (growing automatically on demand for larger batches).
 func NewFuseScratch() *FuseScratch {
-	const initCap = 2048
+	const initCap = 256
 	return &FuseScratch{
 		table: make([]fuseSlot, initCap),
 		mask:  initCap - 1,
-		seen:  make([]uint32, 0, 512),
-		heap:  make([]Hit, 0, 128),
-		out:   make([]Hit, 0, 128),
+		seen:  make([]uint32, 0, 128),
+		heap:  make([]Hit, 0, 64),
+		out:   make([]Hit, 0, 64),
 	}
 }
 
 func (s *FuseScratch) prepare(maxItems int) {
-	// Keep load factor <= 0.5 for fast O(1) linear probing.
+	// Keep load factor <= 0.5 for fast O(1) linear probing while confining
+	// small queries to the smallest power-of-two L1-resident prefix.
 	need := 64
 	for need < maxItems*2 {
 		need <<= 1
@@ -76,6 +85,7 @@ func (s *FuseScratch) prepare(maxItems int) {
 		s.mask = uint64(need - 1)
 		s.gen = 1
 	} else {
+		s.mask = uint64(need - 1)
 		s.gen++
 		if s.gen == 0 {
 			// Rare uint32 wraparound: clear table once every 4B calls.
@@ -86,28 +96,6 @@ func (s *FuseScratch) prepare(maxItems int) {
 	s.seen = s.seen[:0]
 	s.heap = s.heap[:0]
 	s.out = s.out[:0]
-}
-
-func (s *FuseScratch) addScore(docID uint64, delta float32) {
-	gen := s.gen
-	mask := s.mask
-	table := s.table
-	idx := idxutil.Mix64(docID) & mask
-	for {
-		slot := &table[idx]
-		if slot.gen != gen {
-			slot.docID = docID
-			slot.score = delta
-			slot.gen = gen
-			s.seen = append(s.seen, uint32(idx))
-			return
-		}
-		if slot.docID == docID {
-			slot.score += delta
-			return
-		}
-		idx = (idx + 1) & mask
-	}
 }
 
 func (s *FuseScratch) finalizeTopK(topK int) []Hit {
@@ -162,11 +150,38 @@ func FuseRRFInto(lists [][]Hit, kRRF float32, topK int, scratch *FuseScratch) []
 	}
 
 	scratch.prepare(total)
+	gen := scratch.gen
+	mask := scratch.mask
+	table := scratch.table[:mask+1]
+	seen := scratch.seen
+	useDefault := kRRF == DefaultRRFK
 	for _, list := range lists {
 		for rank, h := range list {
-			scratch.addScore(h.DocID, 1.0/(kRRF+float32(rank+1)))
+			var delta float32
+			if useDefault && rank < len(defaultRRFRecip) {
+				delta = defaultRRFRecip[rank]
+			} else {
+				delta = 1.0 / (kRRF + float32(rank+1))
+			}
+			idx := idxutil.Mix64(h.DocID) & mask
+			for {
+				slot := &table[idx]
+				if slot.gen != gen {
+					slot.docID = h.DocID
+					slot.score = delta
+					slot.gen = gen
+					seen = append(seen, uint32(idx))
+					break
+				}
+				if slot.docID == h.DocID {
+					slot.score += delta
+					break
+				}
+				idx = (idx + 1) & mask
+			}
 		}
 	}
+	scratch.seen = seen
 	return scratch.finalizeTopK(topK)
 }
 
@@ -207,6 +222,11 @@ func FuseWeightedRRFInto(lists [][]Hit, weights []float32, kRRF float32, topK in
 	}
 
 	scratch.prepare(total)
+	gen := scratch.gen
+	mask := scratch.mask
+	table := scratch.table[:mask+1]
+	seen := scratch.seen
+	useDefault := kRRF == DefaultRRFK
 	for i, list := range lists {
 		w := float32(1.0)
 		if i < len(weights) {
@@ -216,9 +236,31 @@ func FuseWeightedRRFInto(lists [][]Hit, weights []float32, kRRF float32, topK in
 			continue
 		}
 		for rank, h := range list {
-			scratch.addScore(h.DocID, w/(kRRF+float32(rank+1)))
+			var delta float32
+			if useDefault && rank < len(defaultRRFRecip) {
+				delta = w * defaultRRFRecip[rank]
+			} else {
+				delta = w / (kRRF + float32(rank+1))
+			}
+			idx := idxutil.Mix64(h.DocID) & mask
+			for {
+				slot := &table[idx]
+				if slot.gen != gen {
+					slot.docID = h.DocID
+					slot.score = delta
+					slot.gen = gen
+					seen = append(seen, uint32(idx))
+					break
+				}
+				if slot.docID == h.DocID {
+					slot.score += delta
+					break
+				}
+				idx = (idx + 1) & mask
+			}
 		}
 	}
+	scratch.seen = seen
 	return scratch.finalizeTopK(topK)
 }
 
@@ -243,6 +285,28 @@ func FuseWeightedInto(lists [][]Hit, weights []float32, norm ScoreNorm, topK int
 	}
 
 	scratch.prepare(total)
+	gen := scratch.gen
+	mask := scratch.mask
+	table := scratch.table[:mask+1]
+	seen := scratch.seen
+	add := func(docID uint64, delta float32) {
+		idx := idxutil.Mix64(docID) & mask
+		for {
+			slot := &table[idx]
+			if slot.gen != gen {
+				slot.docID = docID
+				slot.score = delta
+				slot.gen = gen
+				seen = append(seen, uint32(idx))
+				return
+			}
+			if slot.docID == docID {
+				slot.score += delta
+				return
+			}
+			idx = (idx + 1) & mask
+		}
+	}
 	for i, list := range lists {
 		w := float32(1.0)
 		if i < len(weights) {
@@ -265,13 +329,13 @@ func FuseWeightedInto(lists [][]Hit, weights []float32, norm ScoreNorm, topK int
 			span := float64(maxV) - float64(minV)
 			if span <= 0 {
 				for _, h := range list {
-					scratch.addScore(h.DocID, w)
+					add(h.DocID, w)
 				}
 			} else {
 				invSpan := float64(w) / span
 				minF64 := float64(minV)
 				for _, h := range list {
-					scratch.addScore(h.DocID, float32((float64(h.Score)-minF64)*invSpan))
+					add(h.DocID, float32((float64(h.Score)-minF64)*invSpan))
 				}
 			}
 		case NormZScore:
@@ -286,19 +350,20 @@ func FuseWeightedInto(lists [][]Hit, weights []float32, norm ScoreNorm, topK int
 			variance := sumSq*invN - mean*mean
 			if variance <= 1e-24 {
 				for _, h := range list {
-					scratch.addScore(h.DocID, 0)
+					add(h.DocID, 0)
 				}
 			} else {
 				invStd := float64(w) / math.Sqrt(variance)
 				for _, h := range list {
-					scratch.addScore(h.DocID, float32((float64(h.Score)-mean)*invStd))
+					add(h.DocID, float32((float64(h.Score)-mean)*invStd))
 				}
 			}
 		default:
 			for _, h := range list {
-				scratch.addScore(h.DocID, w*h.Score)
+				add(h.DocID, w*h.Score)
 			}
 		}
 	}
+	scratch.seen = seen
 	return scratch.finalizeTopK(topK)
 }

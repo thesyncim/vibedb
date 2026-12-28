@@ -255,30 +255,40 @@ func (c *listCursor) scatterWindowFiltered(wStart, wEnd uint32, scores []float32
 				ws := w8[c.pos:c.blkEnd]
 				n := len(ids)
 				if n > 0 {
-					_ = ws[n-1]
+					ws = ws[:n]
 					if wEnd-wStart == searchWinSize && len(scores) >= int(searchWinSize) {
 						sc := scores[:searchWinSize]
 						const mask = searchWinSize - 1
-						i := 0
-						for ; i+4 <= n; i += 4 {
-							sc[(ids[i]-wStart)&mask] += float32(ws[i]) * qScale
-							sc[(ids[i+1]-wStart)&mask] += float32(ws[i+1]) * qScale
-							sc[(ids[i+2]-wStart)&mask] += float32(ws[i+2]) * qScale
-							sc[(ids[i+3]-wStart)&mask] += float32(ws[i+3]) * qScale
+						for len(ids) >= 4 && len(ws) >= 4 {
+							sc[(ids[0]-wStart)&mask] += float32(ws[0]) * qScale
+							sc[(ids[1]-wStart)&mask] += float32(ws[1]) * qScale
+							sc[(ids[2]-wStart)&mask] += float32(ws[2]) * qScale
+							sc[(ids[3]-wStart)&mask] += float32(ws[3]) * qScale
+							if len(ids) <= 4 || len(ws) <= 4 {
+								ids, ws = nil, nil
+								break
+							}
+							ids = ids[4:]
+							ws = ws[4:]
 						}
-						for ; i < n; i++ {
-							sc[(ids[i]-wStart)&mask] += float32(ws[i]) * qScale
+						for i, d := range ids {
+							sc[(d-wStart)&mask] += float32(ws[i]) * qScale
 						}
 					} else {
-						i := 0
-						for ; i+4 <= n; i += 4 {
-							scores[ids[i]-wStart] += float32(ws[i]) * qScale
-							scores[ids[i+1]-wStart] += float32(ws[i+1]) * qScale
-							scores[ids[i+2]-wStart] += float32(ws[i+2]) * qScale
-							scores[ids[i+3]-wStart] += float32(ws[i+3]) * qScale
+						for len(ids) >= 4 && len(ws) >= 4 {
+							scores[ids[0]-wStart] += float32(ws[0]) * qScale
+							scores[ids[1]-wStart] += float32(ws[1]) * qScale
+							scores[ids[2]-wStart] += float32(ws[2]) * qScale
+							scores[ids[3]-wStart] += float32(ws[3]) * qScale
+							if len(ids) <= 4 || len(ws) <= 4 {
+								ids, ws = nil, nil
+								break
+							}
+							ids = ids[4:]
+							ws = ws[4:]
 						}
-						for ; i < n; i++ {
-							scores[ids[i]-wStart] += float32(ws[i]) * qScale
+						for i, d := range ids {
+							scores[d-wStart] += float32(ws[i]) * qScale
 						}
 					}
 				}
@@ -287,13 +297,22 @@ func (c *listCursor) scatterWindowFiltered(wStart, wEnd uint32, scores []float32
 			}
 			p := c.pos
 			end := c.blkEnd
-			for p < end {
-				d := docIDs[p]
-				if d >= wEnd {
-					break
+			winLen := uint32(len(scores))
+			if span := wEnd - wStart; span < winLen {
+				winLen = span
+			}
+			ids := docIDs[p:end]
+			ws := w8[p:end]
+			if len(ws) >= len(ids) {
+				ws = ws[:len(ids)]
+				for i, d := range ids {
+					off := d - wStart
+					if off >= winLen {
+						break
+					}
+					scores[off] += float32(ws[i]) * qScale
+					p++
 				}
-				scores[d-wStart] += float32(w8[p]) * qScale
-				p++
 			}
 			c.pos = p
 			if p < end {
@@ -323,30 +342,40 @@ func (c *listCursor) scatterWindowFiltered(wStart, wEnd uint32, scores []float32
 			ws := w16[c.pos:c.blkEnd]
 			n := len(ids)
 			if n > 0 {
-				_ = ws[n-1]
+				ws = ws[:n]
 				if wEnd-wStart == searchWinSize && len(scores) >= int(searchWinSize) {
 					sc := scores[:searchWinSize]
 					const mask = searchWinSize - 1
-					i := 0
-					for ; i+4 <= n; i += 4 {
-						sc[(ids[i]-wStart)&mask] += float32(ws[i]) * qScale
-						sc[(ids[i+1]-wStart)&mask] += float32(ws[i+1]) * qScale
-						sc[(ids[i+2]-wStart)&mask] += float32(ws[i+2]) * qScale
-						sc[(ids[i+3]-wStart)&mask] += float32(ws[i+3]) * qScale
+					for len(ids) >= 4 && len(ws) >= 4 {
+						sc[(ids[0]-wStart)&mask] += float32(ws[0]) * qScale
+						sc[(ids[1]-wStart)&mask] += float32(ws[1]) * qScale
+						sc[(ids[2]-wStart)&mask] += float32(ws[2]) * qScale
+						sc[(ids[3]-wStart)&mask] += float32(ws[3]) * qScale
+						if len(ids) <= 4 || len(ws) <= 4 {
+							ids, ws = nil, nil
+							break
+						}
+						ids = ids[4:]
+						ws = ws[4:]
 					}
-					for ; i < n; i++ {
-						sc[(ids[i]-wStart)&mask] += float32(ws[i]) * qScale
+					for i, d := range ids {
+						sc[(d-wStart)&mask] += float32(ws[i]) * qScale
 					}
 				} else {
-					i := 0
-					for ; i+4 <= n; i += 4 {
-						scores[ids[i]-wStart] += float32(ws[i]) * qScale
-						scores[ids[i+1]-wStart] += float32(ws[i+1]) * qScale
-						scores[ids[i+2]-wStart] += float32(ws[i+2]) * qScale
-						scores[ids[i+3]-wStart] += float32(ws[i+3]) * qScale
+					for len(ids) >= 4 && len(ws) >= 4 {
+						scores[ids[0]-wStart] += float32(ws[0]) * qScale
+						scores[ids[1]-wStart] += float32(ws[1]) * qScale
+						scores[ids[2]-wStart] += float32(ws[2]) * qScale
+						scores[ids[3]-wStart] += float32(ws[3]) * qScale
+						if len(ids) <= 4 || len(ws) <= 4 {
+							ids, ws = nil, nil
+							break
+						}
+						ids = ids[4:]
+						ws = ws[4:]
 					}
-					for ; i < n; i++ {
-						scores[ids[i]-wStart] += float32(ws[i]) * qScale
+					for i, d := range ids {
+						scores[d-wStart] += float32(ws[i]) * qScale
 					}
 				}
 			}
@@ -355,13 +384,22 @@ func (c *listCursor) scatterWindowFiltered(wStart, wEnd uint32, scores []float32
 		}
 		p := c.pos
 		end := c.blkEnd
-		for p < end {
-			d := docIDs[p]
-			if d >= wEnd {
-				break
+		winLen := uint32(len(scores))
+		if span := wEnd - wStart; span < winLen {
+			winLen = span
+		}
+		ids := docIDs[p:end]
+		ws := w16[p:end]
+		if len(ws) >= len(ids) {
+			ws = ws[:len(ids)]
+			for i, d := range ids {
+				off := d - wStart
+				if off >= winLen {
+					break
+				}
+				scores[off] += float32(ws[i]) * qScale
+				p++
 			}
-			scores[d-wStart] += float32(w16[p]) * qScale
-			p++
 		}
 		c.pos = p
 		if p < end {

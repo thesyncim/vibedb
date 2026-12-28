@@ -48,15 +48,15 @@ func (s *SearchScratch) clearSealedRefs() {
 }
 
 // NewSearchScratch allocates a reusable SearchScratch sized for typical queries.
+// sealedLists and cands are allocated lazily only when sealed queries or the
+// deferred non-essential candidate path run.
 func NewSearchScratch() *SearchScratch {
 	return &SearchScratch{
 		cursors:      make([]listCursor, 0, 128),
-		sealedLists:  make([]postingList, 0, 128),
 		prefixMax:    make([]float32, 0, 128),
 		winPrefixMax: make([]float32, 0, 128),
 		actIdx:       make([]uint32, 0, 128),
 		actMax:       make([]float32, 0, 128),
-		cands:        make([]windowCand, 0, searchWinSize),
 		heap:         make([]Hit, 0, 64),
 		hits:         make([]Hit, 0, 64),
 	}
@@ -531,6 +531,9 @@ func searchCursorsInto(
 			essCutoff := pruneThresh - winNonEssMax
 			if essCutoff != essCutoff {
 				essCutoff = 0
+			}
+			if cap(scratch.cands) < winLen {
+				scratch.cands = make([]windowCand, 0, searchWinSize)
 			}
 			cands := collectCandsImpl(scores, essCutoff, scratch.cands[:0])
 			scratch.cands = cands
