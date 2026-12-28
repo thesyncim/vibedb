@@ -24,13 +24,18 @@ const (
 	ioUringOffCQRing = 0x08000000
 	ioUringOffSQEs   = 0x10000000
 
+	ioUringSetupSQPoll        = 1 << 1
+	ioUringSetupSQAff         = 1 << 2
 	ioUringSetupCQSize        = 1 << 3
 	ioUringSetupSubmitAll     = 1 << 7
 	ioUringSetupCoopTaskRun   = 1 << 8
 	ioUringSetupSingleIssuer  = 1 << 12
+	ioUringSetupDeferTaskRun  = 1 << 13
 	ioUringFeatSingleMmap     = 1 << 0
 	ioUringFeatNoDrop         = 1 << 1
+	ioUringSQNeedWakeup       = 1 << 0
 	ioUringEnterGetEvents     = 1 << 0
+	ioUringEnterSQWakeup      = 1 << 1
 	ioUringRegisterBuffers    = 0
 	ioUringUnregisterBuffers  = 1
 	ioUringRegisterFiles      = 2
@@ -40,8 +45,14 @@ const (
 	ioUringOpWriteV           = 2
 	ioUringOpFsync            = 3
 	ioUringOpWriteFixed       = 5
+	ioUringOpPollAdd          = 6
+	ioUringOpPollRemove       = 7
+	ioUringOpTimeout          = 11
 	ioUringOpRead             = 22
 	ioUringOpWrite            = 23
+	ioUringOpMsgRing          = 40
+	ioUringPollAddMulti       = 1 << 0
+	ioCQEFlagMore             = 1 << 1
 	ioUringFsyncDataSync      = 1 << 0
 	rwfDataSync               = 1 << 1
 	rwfSync                   = 1 << 2
@@ -137,6 +148,7 @@ const (
 	ioUringSQEFileOffset      = int(unsafe.Offsetof(ioUringSQE{}.FileIndex))
 	ioUringSQEAddress3Offset  = int(unsafe.Offsetof(ioUringSQE{}.Address3))
 	ioUringCQEResultOffset    = int(unsafe.Offsetof(ioUringCQE{}.Result))
+	ioUringTimespecSize       = int(unsafe.Sizeof(syscall.Timespec{}))
 )
 
 var (
@@ -172,6 +184,8 @@ var (
 	_ [ioUringSQEAddress3Offset - 48]byte
 	_ [8 - ioUringCQEResultOffset]byte
 	_ [ioUringCQEResultOffset - 8]byte
+	_ [16 - ioUringTimespecSize]byte
+	_ [ioUringTimespecSize - 16]byte
 )
 
 type requestSlot struct {
@@ -180,6 +194,8 @@ type requestSlot struct {
 	buffer      int32
 	vectorCount uint32
 	outstanding bool
+	isPoll      bool
+	multishot   bool
 }
 
 // Ring is a bounded single-owner submission/completion ring. It contains no
@@ -188,6 +204,8 @@ type requestSlot struct {
 type Ring struct {
 	fd       int
 	features Features
+	probed   bool
+	reactor  bool
 	closed   bool
 
 	sqRing  []byte
@@ -201,6 +219,7 @@ type Ring struct {
 	sqTail       *uint32
 	sqMask       *uint32
 	sqEntries    *uint32
+	sqFlags      *uint32
 	sqDropped    *uint32
 	cqHead       *uint32
 	cqTail       *uint32
@@ -210,18 +229,21 @@ type Ring struct {
 	droppedBase  uint32
 	overflowBase uint32
 
-	requests     []requestSlot
-	freeRequests []uint32
-	freeCount    uint32
-	nextToken    uint64
-	requestCount uint64
-	requestMask  uint64
-	requestPow2  bool
-	maxToken     uint64
-	pending      uint32
-	outstanding  uint32
-	sqTailValue  uint32
-	popScratch   []Completion
+	requests        []requestSlot
+	freeRequests    []uint32
+	freeCount       uint32
+	nextToken       uint64
+	requestCount    uint64
+	requestMask     uint64
+	requestPow2     bool
+	maxToken        uint64
+	pending         uint32
+	outstanding     uint32
+	activeMultishot uint32
+	sqTailValue     uint32
+	popScratch      []Completion
+	timeoutMap      []byte
+	timeouts        []syscall.Timespec
 
 	files                int
 	bufferMap            []byte
@@ -240,11 +262,41 @@ type Ring struct {
 // the Store page engine. ErrUnavailable and ErrUnsupported are signals to use
 // portable positional I/O, not fatal process errors.
 func Open(config Config) (*Ring, error) {
+	r, err := openRing(config)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.requireOperations(); err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+// OpenReactorRing constructs a ring for poll, timeout, and cross-ring msg_ring
+// multiplexing without requiring fixed-buffer file write operations. Opcode
+// probing is non-fatal so kernels or seccomp profiles that block probing while
+// permitting poll/msg_ring remain usable. Unsolicited CQEs (such as incoming
+// IORING_OP_MSG_RING messages) are surfaced directly by Pop and PopBatch.
+func OpenReactorRing(cfg Config) (*Ring, error) {
+	r, err := openRing(cfg)
+	if err != nil {
+		return nil, err
+	}
+	r.reactor = true
+	if _, err := r.probeOperations(); errors.Is(err, ErrOverflow) {
+		_ = r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+func openRing(config Config) (*Ring, error) {
 	entries, err := normalizeEntries(config.Entries)
 	if err != nil {
 		return nil, err
 	}
-	params, fd, single, err := setupRing(entries, config.SingleIssuer)
+	params, fd, features, err := setupRing(entries, config)
 	if err != nil {
 		// Kernel ring allocation can fail under locked-memory or host resource
 		// limits before any I/O is submitted. Treat it as unavailable so callers
@@ -255,11 +307,7 @@ func Open(config Config) (*Ring, error) {
 		}
 		return nil, err
 	}
-	r := &Ring{fd: fd, features: Features{
-		SingleIssuer: single,
-		SingleMmap:   params.Features&ioUringFeatSingleMmap != 0,
-		NoDrop:       params.Features&ioUringFeatNoDrop != 0,
-	}}
+	r := &Ring{fd: fd, features: features}
 	if err := r.mapQueues(&params); err != nil {
 		_ = syscall.Close(fd)
 		return nil, err
@@ -278,10 +326,6 @@ func Open(config Config) (*Ring, error) {
 		r.freeRequests[i] = uint32(len(r.freeRequests) - 1 - i)
 	}
 	r.freeCount = params.SQEntries
-	if err := r.requireOperations(); err != nil {
-		_ = r.Close()
-		return nil, err
-	}
 	return r, nil
 }
 
@@ -301,36 +345,125 @@ func normalizeEntries(entries uint32) (uint32, error) {
 	return entries + 1, nil
 }
 
-func setupRing(entries uint32, singleIssuer bool) (ioUringParams, int, bool, error) {
-	base := uint32(ioUringSetupCQSize | ioUringSetupSubmitAll | ioUringSetupCoopTaskRun)
-	flags := []uint32{base}
-	if singleIssuer {
-		// Keep cooperative task execution, but do not defer it. This owner waits
-		// synchronously for each durability chain; DEFER_TASKRUN adds a second
-		// enter/wakeup handoff to the critical path instead of creating useful
-		// overlap. SINGLE_ISSUER retains the same-thread ring optimization.
-		flags = []uint32{
-			base | ioUringSetupSingleIssuer,
-			base,
+type setupAttempt struct {
+	flags uint32
+	cpu   uint32
+	idle  uint32
+}
+
+func setupAttempts(cfg Config) []setupAttempt {
+	var attempts []setupAttempt
+	if cfg.SQPoll {
+		// Linux rejects SQPOLL combined with COOP_TASKRUN or DEFER_TASKRUN.
+		sqBase := uint32(ioUringSetupCQSize | ioUringSetupSubmitAll | ioUringSetupSQPoll)
+		hasCPU := cfg.SQThreadCPU >= 0 && uint64(cfg.SQThreadCPU) <= math.MaxUint32
+		cpu := uint32(0)
+		if hasCPU {
+			cpu = uint32(cfg.SQThreadCPU)
 		}
+		if cfg.SingleIssuer {
+			if hasCPU {
+				attempts = append(attempts, setupAttempt{
+					flags: sqBase | ioUringSetupSingleIssuer | ioUringSetupSQAff,
+					cpu:   cpu,
+					idle:  cfg.SQThreadIdleMS,
+				})
+			}
+			attempts = append(attempts, setupAttempt{
+				flags: sqBase | ioUringSetupSingleIssuer,
+				idle:  cfg.SQThreadIdleMS,
+			})
+		}
+		if hasCPU {
+			attempts = append(attempts, setupAttempt{
+				flags: sqBase | ioUringSetupSQAff,
+				cpu:   cpu,
+				idle:  cfg.SQThreadIdleMS,
+			})
+		}
+		attempts = append(attempts, setupAttempt{
+			flags: sqBase,
+			idle:  cfg.SQThreadIdleMS,
+		})
+		if hasCPU {
+			attempts = append(attempts, setupAttempt{
+				flags: ioUringSetupCQSize | ioUringSetupSQPoll | ioUringSetupSQAff,
+				cpu:   cpu,
+				idle:  cfg.SQThreadIdleMS,
+			})
+		}
+		attempts = append(attempts, setupAttempt{
+			flags: ioUringSetupCQSize | ioUringSetupSQPoll,
+			idle:  cfg.SQThreadIdleMS,
+		})
 	}
-	flags = append(flags, ioUringSetupCQSize, 0)
+	base := uint32(ioUringSetupCQSize | ioUringSetupSubmitAll | ioUringSetupCoopTaskRun)
+	if cfg.SingleIssuer {
+		if cfg.DeferTaskRun {
+			attempts = append(attempts, setupAttempt{
+				flags: ioUringSetupCQSize | ioUringSetupSubmitAll | ioUringSetupSingleIssuer | ioUringSetupDeferTaskRun,
+			})
+		}
+		// Keep cooperative task execution, but do not defer it unless requested.
+		// Synchronous durability owners wait for each chain; DEFER_TASKRUN adds a
+		// second enter/wakeup handoff when there is no overlap to exploit.
+		attempts = append(attempts,
+			setupAttempt{flags: base | ioUringSetupSingleIssuer},
+			setupAttempt{flags: base},
+		)
+	} else {
+		attempts = append(attempts, setupAttempt{flags: base})
+	}
+	attempts = append(attempts,
+		setupAttempt{flags: ioUringSetupCQSize},
+		setupAttempt{flags: 0},
+	)
+	return attempts
+}
+
+func setupRing(entries uint32, cfg Config) (ioUringParams, int, Features, error) {
 	var last error
-	for _, setupFlags := range flags {
-		params := ioUringParams{Flags: setupFlags}
-		if setupFlags&ioUringSetupCQSize != 0 {
+	skipSQPoll := false
+	for _, attempt := range setupAttempts(cfg) {
+		if skipSQPoll && attempt.flags&ioUringSetupSQPoll != 0 {
+			continue
+		}
+		params := ioUringParams{Flags: attempt.flags}
+		if attempt.flags&ioUringSetupCQSize != 0 {
 			params.CQEntries = entries * 2
+		}
+		if attempt.flags&ioUringSetupSQPoll != 0 {
+			params.SQThreadIdle = attempt.idle
+			if attempt.flags&ioUringSetupSQAff != 0 {
+				params.SQThreadCPU = attempt.cpu
+			}
 		}
 		fd, err := ioUringSetup(entries, &params)
 		if err == nil {
-			return params, fd, setupFlags&ioUringSetupSingleIssuer != 0, nil
+			return params, fd, Features{
+				SingleIssuer: attempt.flags&ioUringSetupSingleIssuer != 0,
+				SingleMmap:   params.Features&ioUringFeatSingleMmap != 0,
+				NoDrop:       params.Features&ioUringFeatNoDrop != 0,
+				SQPoll:       attempt.flags&ioUringSetupSQPoll != 0,
+				DeferTaskRun: attempt.flags&ioUringSetupDeferTaskRun != 0,
+			}, nil
 		}
 		last = err
+		if attempt.flags&ioUringSetupSQPoll != 0 {
+			if errors.Is(err, syscall.EPERM) {
+				skipSQPoll = true
+				continue
+			}
+			if errors.Is(err, syscall.EINVAL) {
+				continue
+			}
+			break
+		}
 		if !errors.Is(err, syscall.EINVAL) {
 			break
 		}
 	}
-	return ioUringParams{}, -1, false, fmt.Errorf("io_uring_setup: %w", last)
+	return ioUringParams{}, -1, Features{}, fmt.Errorf("io_uring_setup: %w", last)
 }
 
 func (r *Ring) mapQueues(params *ioUringParams) error {
@@ -376,6 +509,7 @@ func (r *Ring) mapQueues(params *ioUringParams) error {
 		!validU32Offset(r.sqRing, params.SQOffsets.Tail) ||
 		!validU32Offset(r.sqRing, params.SQOffsets.RingMask) ||
 		!validU32Offset(r.sqRing, params.SQOffsets.RingEntries) ||
+		!validU32Offset(r.sqRing, params.SQOffsets.Flags) ||
 		!validU32Offset(r.sqRing, params.SQOffsets.Dropped) ||
 		!validSlice(r.sqRing, params.SQOffsets.Array, params.SQEntries, 4) ||
 		!validU32Offset(r.cqRing, params.CQOffsets.Head) ||
@@ -393,6 +527,7 @@ func (r *Ring) mapQueues(params *ioUringParams) error {
 	r.sqTail = u32At(r.sqRing, params.SQOffsets.Tail)
 	r.sqMask = u32At(r.sqRing, params.SQOffsets.RingMask)
 	r.sqEntries = u32At(r.sqRing, params.SQOffsets.RingEntries)
+	r.sqFlags = u32At(r.sqRing, params.SQOffsets.Flags)
 	r.sqDropped = u32At(r.sqRing, params.SQOffsets.Dropped)
 	r.cqHead = u32At(r.cqRing, params.CQOffsets.Head)
 	r.cqTail = u32At(r.cqRing, params.CQOffsets.Tail)
@@ -437,16 +572,16 @@ func u32At(mapping []byte, offset uint32) *uint32 {
 	return (*uint32)(unsafe.Pointer(&mapping[offset]))
 }
 
-func (r *Ring) requireOperations() error {
+func (r *Ring) probeOperations() ([ioUringProbeOperations]bool, error) {
+	var supported [ioUringProbeOperations]bool
 	probe := make([]byte, ioUringProbeHeaderSize+ioUringProbeOperations*ioUringProbeOperationSize)
 	if err := ioUringRegister(r.fd, ioUringRegisterProbe, unsafe.Pointer(&probe[0]), ioUringProbeOperations); err != nil {
-		return fmt.Errorf("%w: opcode probe: %v", ErrUnsupported, err)
+		return supported, err
 	}
 	operations := int(probe[1])
 	if operations > ioUringProbeOperations {
-		return fmt.Errorf("%w: invalid opcode probe", ErrOverflow)
+		return supported, fmt.Errorf("%w: invalid opcode probe", ErrOverflow)
 	}
-	var supported [ioUringProbeOperations]bool
 	for i := 0; i < operations; i++ {
 		off := ioUringProbeHeaderSize + i*ioUringProbeOperationSize
 		op := probe[off]
@@ -456,18 +591,51 @@ func (r *Ring) requireOperations() error {
 		}
 	}
 	runtime.KeepAlive(probe)
+	r.probed = true
+	r.features.AsyncRead = supported[ioUringOpRead]
+	r.features.MsgRing = supported[ioUringOpMsgRing]
+	r.features.PollAdd = supported[ioUringOpPollAdd]
+	r.features.Timeout = supported[ioUringOpTimeout]
+	r.writeVectorSupported = supported[ioUringOpWriteV]
+	return supported, nil
+}
+
+func (r *Ring) requireOperations() error {
+	supported, err := r.probeOperations()
+	if err != nil {
+		if errors.Is(err, ErrOverflow) {
+			return err
+		}
+		return fmt.Errorf("%w: opcode probe: %v", ErrUnsupported, err)
+	}
 	if !supported[ioUringOpWriteFixed] ||
 		!supported[ioUringOpWrite] ||
 		!supported[ioUringOpFsync] {
 		return ErrUnsupported
 	}
-	r.features.AsyncRead = supported[ioUringOpRead]
-	r.writeVectorSupported = supported[ioUringOpWriteV]
 	return nil
 }
 
 // Features returns the setup features accepted by the running kernel.
 func (r *Ring) Features() Features { return r.features }
+
+// FD returns the underlying io_uring file descriptor, or -1 if r is nil or
+// closed. Callers pass it as targetRingFD to PrepareMsgRing from another ring.
+func (r *Ring) FD() int {
+	if r == nil || r.closed || r.fd < 0 {
+		return -1
+	}
+	return r.fd
+}
+
+// PendingCompletions returns the number of completion entries currently
+// visible in userspace without issuing a syscall, or 0 if r is nil or closed.
+func (r *Ring) PendingCompletions() uint32 {
+	if r == nil || r.closed || r.cqTail == nil || r.cqHead == nil {
+		return 0
+	}
+	return r.available()
+}
 
 func (r *Ring) submissionCapacity() int {
 	if r == nil || r.closed || r.sqEntries == nil {
@@ -840,16 +1008,167 @@ func (r *Ring) prepareFsync(file int, userData uint64, linked bool, opFlags uint
 	}, userData, -1, 0)
 }
 
+func (r *Ring) ensureTimeouts() error {
+	if len(r.timeouts) != 0 {
+		return nil
+	}
+	count := len(r.requests)
+	if count == 0 {
+		return ErrClosed
+	}
+	timeoutBytes := count * int(unsafe.Sizeof(syscall.Timespec{}))
+	mapping, err := allocateArena(timeoutBytes)
+	if err != nil {
+		return fmt.Errorf("io_uring allocate timeouts: %w", err)
+	}
+	r.timeoutMap = mapping
+	r.timeouts = unsafe.Slice((*syscall.Timespec)(unsafe.Pointer(&mapping[0])), count)
+	return nil
+}
+
+// PreparePollAdd appends an IORING_OP_POLL_ADD request for a raw file
+// descriptor. When multishot is true, IORING_POLL_ADD_MULTI is set and the
+// request slot stays allocated across completions carrying CQEFlagMore until a
+// final completion arrives without CQEFlagMore. Callers must cancel active
+// multishot polls with PreparePollRemove and drain completions before Close.
+func (r *Ring) PreparePollAdd(fd int, pollMask uint32, multishot bool, userData uint64) error {
+	if r.closed {
+		return ErrClosed
+	}
+	if r.probed && !r.features.PollAdd {
+		return ErrUnsupported
+	}
+	if fd < 0 || uint64(fd) > math.MaxInt32 {
+		return syscall.EBADF
+	}
+	lenField := uint32(0)
+	if multishot {
+		lenField = ioUringPollAddMulti
+	}
+	requestIndex, err := r.prepareSlot(ioUringSQE{
+		Opcode:    ioUringOpPollAdd,
+		FD:        int32(fd),
+		Length:    lenField,
+		Operation: pollMask,
+	}, userData, -1, 0)
+	if err != nil {
+		return err
+	}
+	r.requests[requestIndex].isPoll = true
+	if multishot {
+		r.requests[requestIndex].multishot = true
+		r.activeMultishot++
+	}
+	return nil
+}
+
+// PreparePollRemove appends an IORING_OP_POLL_REMOVE cancelling the active
+// poll request originally submitted with targetUserData. It resolves
+// targetUserData to the ring's internal request token by scanning active poll
+// slots, returning syscall.ENOENT when no matching outstanding poll exists.
+func (r *Ring) PreparePollRemove(targetUserData uint64, userData uint64) error {
+	if r.closed {
+		return ErrClosed
+	}
+	if r.probed && !r.features.PollAdd {
+		return ErrUnsupported
+	}
+	var targetToken uint64
+	found := false
+	for i := range r.requests {
+		req := &r.requests[i]
+		if req.outstanding && req.isPoll && req.userData == targetUserData {
+			targetToken = req.token
+			found = true
+			break
+		}
+	}
+	if !found {
+		return syscall.ENOENT
+	}
+	return r.prepare(ioUringSQE{
+		Opcode:  ioUringOpPollRemove,
+		Address: targetToken,
+	}, userData, -1, 0)
+}
+
+// PrepareMsgRing appends an IORING_OP_MSG_RING data-mode request targeting
+// targetRingFD. On delivery, the target ring receives a CQE with UserData set
+// to msg and Result set to int32(lenField). Target rings that also submit
+// local requests should be opened via OpenReactorRing and use msg values that
+// do not collide with ring-assigned request tokens.
+func (r *Ring) PrepareMsgRing(targetRingFD int, msg uint64, lenField uint32, userData uint64) error {
+	if r.closed {
+		return ErrClosed
+	}
+	if r.probed && !r.features.MsgRing {
+		return ErrUnsupported
+	}
+	if targetRingFD < 0 || uint64(targetRingFD) > math.MaxInt32 {
+		return syscall.EBADF
+	}
+	return r.prepare(ioUringSQE{
+		Opcode:    ioUringOpMsgRing,
+		FD:        int32(targetRingFD),
+		Offset:    msg,
+		Length:    lenField,
+		Operation: 0,
+	}, userData, -1, 0)
+}
+
+// PrepareTimeout appends a relative IORING_OP_TIMEOUT request expiring after
+// timeoutNS nanoseconds. The timespec lives in an off-heap ring-owned slot
+// indexed by the request slot so its address remains valid and pointer-free
+// until Pop consumes the completion.
+func (r *Ring) PrepareTimeout(timeoutNS int64, userData uint64) error {
+	if r.closed {
+		return ErrClosed
+	}
+	if r.probed && !r.features.Timeout {
+		return ErrUnsupported
+	}
+	if timeoutNS < 0 {
+		return syscall.EINVAL
+	}
+	head := atomic.LoadUint32(r.sqHead)
+	if r.sqTailValue-head >= *r.sqEntries || r.freeCount == 0 {
+		return ErrQueueFull
+	}
+	if err := r.ensureTimeouts(); err != nil {
+		return err
+	}
+	requestIndex := r.freeRequests[r.freeCount-1]
+	r.timeouts[requestIndex] = syscall.NsecToTimespec(timeoutNS)
+	err := r.prepare(ioUringSQE{
+		Opcode:    ioUringOpTimeout,
+		Address:   uint64(uintptr(unsafe.Pointer(&r.timeouts[requestIndex]))),
+		Length:    1,
+		Operation: 0,
+	}, userData, -1, 0)
+	runtime.KeepAlive(r.timeoutMap)
+	return err
+}
+
 func (r *Ring) prepare(
 	sqe ioUringSQE,
 	userData uint64,
 	buffer int32,
 	vectorCount uint32,
 ) error {
+	_, err := r.prepareSlot(sqe, userData, buffer, vectorCount)
+	return err
+}
+
+func (r *Ring) prepareSlot(
+	sqe ioUringSQE,
+	userData uint64,
+	buffer int32,
+	vectorCount uint32,
+) (uint32, error) {
 	head := atomic.LoadUint32(r.sqHead)
 	tail := r.sqTailValue
 	if tail-head >= *r.sqEntries || r.freeCount == 0 {
-		return ErrQueueFull
+		return 0, ErrQueueFull
 	}
 	r.freeCount--
 	requestIndex := r.freeRequests[r.freeCount]
@@ -868,20 +1187,22 @@ func (r *Ring) prepare(
 	if request.outstanding {
 		r.freeRequests[r.freeCount] = requestIndex
 		r.freeCount++
-		return fmt.Errorf("%w: request-token collision", ErrOverflow)
+		return 0, fmt.Errorf("%w: request-token collision", ErrOverflow)
 	}
 	request.token = token
 	request.userData = userData
 	request.buffer = buffer
 	request.vectorCount = vectorCount
 	request.outstanding = true
+	request.isPoll = false
+	request.multishot = false
 	sqe.UserData = token
 	index := tail & *r.sqMask
 	r.sqes[index] = sqe
 	r.sqTailValue = tail + 1
 	r.pending++
 	r.outstanding++
-	return nil
+	return requestIndex, nil
 }
 
 // SubmitAndWait submits every prepared request and waits until at least min
@@ -893,6 +1214,40 @@ func (r *Ring) SubmitAndWait(min uint32) error {
 	}
 	if min > r.outstanding {
 		return syscall.EINVAL
+	}
+	if r.features.SQPoll {
+		hadPending := r.pending != 0
+		if hadPending {
+			atomic.StoreUint32(r.sqTail, r.sqTailValue)
+			r.pending = 0
+		}
+		if (hadPending || r.available() < min) && atomic.LoadUint32(r.sqFlags)&ioUringSQNeedWakeup != 0 {
+			for {
+				_, err := ioUringEnterRaw(r.fd, 0, 0, ioUringEnterSQWakeup)
+				if errors.Is(err, syscall.EINTR) {
+					continue
+				}
+				if err != nil {
+					return fmt.Errorf("io_uring sqpoll wakeup: %w", err)
+				}
+				break
+			}
+		}
+		for r.available() < min {
+			need := min - r.available()
+			flags := uint32(ioUringEnterGetEvents)
+			if atomic.LoadUint32(r.sqFlags)&ioUringSQNeedWakeup != 0 {
+				flags |= ioUringEnterSQWakeup
+			}
+			_, err := ioUringEnter(r.fd, 0, need, flags)
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("io_uring wait: %w", err)
+			}
+		}
+		return r.checkAccounting()
 	}
 	if r.pending != 0 {
 		// The ring is not SQPOLL-enabled: the kernel cannot consume these SQEs
@@ -908,7 +1263,15 @@ func (r *Ring) SubmitAndWait(min uint32) error {
 			wait = min - available
 			flags = ioUringEnterGetEvents
 		}
-		submitted, err := ioUringEnter(r.fd, r.pending, wait, flags)
+		var (
+			submitted uint32
+			err       error
+		)
+		if wait == 0 && flags == 0 {
+			submitted, err = ioUringEnterRaw(r.fd, r.pending, 0, 0)
+		} else {
+			submitted, err = ioUringEnter(r.fd, r.pending, wait, flags)
+		}
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
@@ -985,9 +1348,14 @@ func (r *Ring) PopBatch(max uint32) ([]Completion, error) {
 	if available > max {
 		available = max
 	}
-	if r.freeCount > uint32(len(r.freeRequests)) || available > r.outstanding ||
-		available > uint32(len(r.freeRequests))-r.freeCount {
-		return nil, fmt.Errorf("%w: completion count exceeds request accounting", ErrOverflow)
+	if r.freeCount > uint32(len(r.freeRequests)) {
+		return nil, fmt.Errorf("%w: free request count corrupted", ErrOverflow)
+	}
+	if !r.reactor && r.activeMultishot == 0 {
+		if available > r.outstanding ||
+			available > uint32(len(r.freeRequests))-r.freeCount {
+			return nil, fmt.Errorf("%w: completion count exceeds request accounting", ErrOverflow)
+		}
 	}
 
 	for index := uint32(0); index < available; index++ {
@@ -995,10 +1363,24 @@ func (r *Ring) PopBatch(max uint32) ([]Completion, error) {
 		requestIndex := r.requestIndex(cqe.UserData)
 		request := &r.requests[requestIndex]
 		if !request.outstanding || request.token != cqe.UserData {
-			return nil, fmt.Errorf("%w: unknown completion token", ErrOverflow)
+			if !r.reactor {
+				return nil, fmt.Errorf("%w: unknown completion token", ErrOverflow)
+			}
+			// Reactor rings accept unsolicited CQEs (for example, incoming
+			// IORING_OP_MSG_RING messages) whose user_data does not name a
+			// locally allocated request token.
+			r.popScratch[index] = Completion{
+				UserData: cqe.UserData, Result: cqe.Result, Flags: cqe.Flags,
+			}
+			continue
 		}
 		r.popScratch[index] = Completion{
 			UserData: request.userData, Result: cqe.Result, Flags: cqe.Flags,
+		}
+		if cqe.Flags&ioCQEFlagMore != 0 {
+			// Multishot request stays active until a final CQE arrives without
+			// CQEFlagMore; keep its slot and outstanding count intact.
+			continue
 		}
 		if request.buffer >= 0 {
 			r.bufferBusy[request.buffer] = false
@@ -1013,6 +1395,12 @@ func (r *Ring) PopBatch(max uint32) ([]Completion, error) {
 				}
 			}
 			r.writeVectorBusy = false
+		}
+		if r.outstanding == 0 || r.freeCount >= uint32(len(r.freeRequests)) {
+			return nil, fmt.Errorf("%w: completion count exceeds request accounting", ErrOverflow)
+		}
+		if request.multishot && r.activeMultishot > 0 {
+			r.activeMultishot--
 		}
 		*request = requestSlot{}
 		r.freeRequests[r.freeCount] = requestIndex
@@ -1111,11 +1499,19 @@ func (r *Ring) Close() error {
 			r.writeVectorBuffers = nil
 		}
 	}
+	if len(r.timeoutMap) != 0 {
+		if err := releaseArena(r.timeoutMap); err != nil {
+			result = errors.Join(result, err)
+		} else {
+			r.timeoutMap = nil
+			r.timeouts = nil
+		}
+	}
 	if err := r.unmapQueues(); err != nil {
 		result = errors.Join(result, err)
 	}
 	if r.fd >= 0 || len(r.bufferMap) != 0 || len(r.writeVectorMap) != 0 ||
-		len(r.sqesMap) != 0 || len(r.sqRing) != 0 || len(r.cqRing) != 0 {
+		len(r.timeoutMap) != 0 || len(r.sqesMap) != 0 || len(r.sqRing) != 0 || len(r.cqRing) != 0 {
 		return result
 	}
 	r.closed = true
@@ -1171,6 +1567,15 @@ func ioUringSetup(entries uint32, params *ioUringParams) (int, error) {
 
 func ioUringEnter(fd int, submit, complete, flags uint32) (uint32, error) {
 	n, _, errno := syscall.Syscall6(sysIOUringEnter, uintptr(fd), uintptr(submit),
+		uintptr(complete), uintptr(flags), 0, 0)
+	if errno != 0 {
+		return 0, errno
+	}
+	return uint32(n), nil
+}
+
+func ioUringEnterRaw(fd int, submit, complete, flags uint32) (uint32, error) {
+	n, _, errno := syscall.RawSyscall6(sysIOUringEnter, uintptr(fd), uintptr(submit),
 		uintptr(complete), uintptr(flags), 0, 0)
 	if errno != 0 {
 		return 0, errno

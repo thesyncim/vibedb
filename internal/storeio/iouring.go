@@ -29,6 +29,20 @@ var (
 	ErrClosed = errors.New("vibedb: io_uring ring closed")
 )
 
+const (
+	// CQEFlagMore matches Linux IORING_CQE_F_MORE. When set on a completion,
+	// the owning request remains active and will emit at least one more CQE
+	// (for example, multishot poll operations).
+	CQEFlagMore = uint32(1 << 1)
+
+	// Linux poll(2) event bits accepted by PreparePollAdd and reported in poll
+	// completion results.
+	PollIn  = uint32(0x0001)
+	PollOut = uint32(0x0004)
+	PollErr = uint32(0x0008)
+	PollHup = uint32(0x0010)
+)
+
 // Config fixes the bounded memory owned by a Ring.
 type Config struct {
 	// Entries is the maximum number of outstanding requests. Zero selects 256.
@@ -39,6 +53,20 @@ type Config struct {
 	// thread before Open and keep it locked until Close. Task execution remains
 	// prompt because this synchronous owner cannot overlap deferred completions.
 	SingleIssuer bool
+	// SQPoll requests kernel submission-queue polling (IORING_SETUP_SQPOLL).
+	// It defaults to false so synchronous durability rings remain unchanged.
+	// Setup falls back cleanly to a non-SQPOLL ring on EPERM or EINVAL.
+	SQPoll bool
+	// SQThreadIdleMS configures sq_thread_idle (milliseconds) when SQPoll is
+	// enabled.
+	SQThreadIdleMS uint32
+	// SQThreadCPU pins the SQPOLL kernel thread (IORING_SETUP_SQ_AFF) when
+	// SQPoll is enabled and SQThreadCPU >= 0. Pass a negative value to leave
+	// affinity unset, as Go's zero value 0 targets CPU 0.
+	SQThreadCPU int
+	// DeferTaskRun requests IORING_SETUP_DEFER_TASKRUN when SingleIssuer is
+	// also true. It defaults to false and falls back cleanly on EINVAL.
+	DeferTaskRun bool
 }
 
 // Features records the setup features actually accepted by the kernel.
@@ -49,7 +77,12 @@ type Features struct {
 	// AsyncRead reports support for IORING_OP_READ into caller-owned stable
 	// memory. PageCache uses it to read directly into its mmap arena without
 	// registered-buffer pinning or a staging copy.
-	AsyncRead bool
+	AsyncRead    bool
+	SQPoll       bool
+	DeferTaskRun bool
+	MsgRing      bool
+	PollAdd      bool
+	Timeout      bool
 }
 
 // Completion is one consumed completion queue entry. UserData is the opaque

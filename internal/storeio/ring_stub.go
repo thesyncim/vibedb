@@ -8,7 +8,13 @@ type Ring struct{}
 
 func Open(Config) (*Ring, error) { return nil, ErrUnavailable }
 
+func OpenReactorRing(Config) (*Ring, error) { return nil, ErrUnavailable }
+
 func (*Ring) Features() Features { return Features{} }
+
+func (*Ring) FD() int { return -1 }
+
+func (*Ring) PendingCompletions() uint32 { return 0 }
 
 func (*Ring) submissionCapacity() int { return 0 }
 
@@ -44,6 +50,13 @@ func (*Ring) prepareReadArena(int, int, int, int64, uint64) error { return ErrUn
 
 func (*Ring) PrepareSync(int, uint64, bool) error     { return ErrUnavailable }
 func (*Ring) PrepareDataSync(int, uint64, bool) error { return ErrUnavailable }
+
+func (*Ring) PreparePollAdd(int, uint32, bool, uint64) error { return ErrUnavailable }
+func (*Ring) PreparePollRemove(uint64, uint64) error         { return ErrUnavailable }
+func (*Ring) PrepareMsgRing(int, uint64, uint32, uint64) error {
+	return ErrUnavailable
+}
+func (*Ring) PrepareTimeout(int64, uint64) error { return ErrUnavailable }
 
 func (*Ring) SubmitAndWait(uint32) error { return ErrUnavailable }
 
