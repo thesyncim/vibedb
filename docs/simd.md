@@ -2,17 +2,15 @@
 
 [Documentation](README.md) · [Design](design/README.md) · [Stability](status.md)
 
-Is the vector code actually running, and does it return the same answer
-as the scalar code? The Makefile enables `GOEXPERIMENT=simd` by default.
-A plain `go build` or `go run` leaves it off and uses the portable code,
-which returns the same results. On Go 1.27 a supported CPU can use NEON
-on arm64 or AVX2 on amd64. The query plan and data layout decide which
-instructions run.
+The `Makefile` enables `GOEXPERIMENT=simd` by default, whereas plain
+`go build` and `go run` leave it disabled and fall back to portable
+scalar code that produces identical results. Under Go 1.27, a
+supported CPU executes NEON kernels on arm64 or AVX2 kernels on amd64
+whenever the query plan and data layout qualify.
 
-Start with a graph expansion. This loop runs the same tests and
-benchmarks in both builds, so you can compare results for the same
-input, including the final partial vector, and then compare timings on
-your CPU. Run it from the repository root.
+To compare scalar and vectorized builds on the same input (including
+final partial vectors) and measure timings on your CPU, run the graph
+expansion tests and benchmarks in both modes from the repository root:
 
 ```sh
 for mode in nosimd simd; do
@@ -24,9 +22,9 @@ done
 
 ## Vectorized paths
 
-Packed integers store differences from a per-block base, called a
-frame of reference (FOR). Dictionary pages store codes instead. Both
-the representation and the bit width matter when choosing a kernel.
+Packed integers store deltas from a per-block frame-of-reference (FOR)
+base, while dictionary pages store integer codes; kernel selection
+depends on both the encoding and its bit width.
 
 | Path | Eligible queries / ops | Widths / lanes | Fallback |
 | --- | --- | --- | --- |
@@ -38,42 +36,45 @@ the representation and the bit width matter when choosing a kernel.
 | Graph adjacency | Unfiltered shard target extraction for rows of at least 32 edges | NEON, four targets at a time on Go 1.27 arm64 | Scalar extraction |
 | Packed graph membership | Distance and unit-cost routes with at least 64 bytes of validated target IDs | 16 IDs per iteration, AVX2 or NEON | Scalar search |
 
-Packed values at any other bit width use scalar loops. Exact decimal
-`SUM` and `AVG` are never vectorized. Every packed vector loop loads only
-complete in-bounds vectors and handles tails in scalar code, so padding
-bits never affect counts.
+Any other bit width falls back to scalar loops, and exact decimal
+`SUM` and `AVG` are never vectorized. Every packed vector loop loads
+only full in-bounds vectors and handles trailing elements in scalar
+code so padding bits never affect counts.
 
 ## Full-text fold and BM25 kernels
 
-Changing batch size must leave both the folded text and the BM25
-score bit-for-bit identical. Each lane multiplies and adds separately
-to match scalar rounding. `TestBM25WideMatchesScalar` and
-`TestBM25BatchingIndependent` check that contract. A single document
-uses scalar `ScoreSingle`, including SQL `SCORE()`.
+Batch size does not change output bits: both folded text and BM25
+scores remain bit-for-bit identical across batch sizes because each
+lane multiplies and adds separately to match scalar rounding
+(`TestBM25WideMatchesScalar` and `TestBM25BatchingIndependent` enforce
+this contract). Single-document scoring, including SQL `SCORE()`, uses
+scalar `ScoreSingle`.
 
 ## Graph adjacency
 
-Two kernels answer different questions. [Membership](../internal/graphwalk/packed.go)
-checks whether a packed batch already contains the goal before adding
-that layer to the traversal queue. [AVX2](../internal/graphwalk/packed_amd64.go)
-compares two vectors of eight IDs. [NEON](../internal/graphwalk/packed_arm64.go)
-compares four vectors of four IDs. Both finish short tails one ID at a time.
+Two distinct kernels operate during traversal.
+[Membership](../internal/graphwalk/packed.go) tests whether a packed
+batch already contains the target vertex before enqueuing that layer:
+[AVX2](../internal/graphwalk/packed_amd64.go) compares two vectors of
+eight IDs, while [NEON](../internal/graphwalk/packed_arm64.go) compares
+four vectors of four IDs, and both process trailing IDs sequentially.
 
-For live weighted SQL routes, replicated owners group eight weights
-together. Once the gateway has a route to the destination, NEON or AVX2
-can reject a whole group whose cheapest leg exceeds the remaining budget.
-Equal costs still need tie breaking. Invalid signed weights, partial groups
-and candidate edges go through scalar checks. Compare
-`BenchmarkWeightPruning` against its scalar baseline in `./internal/graphwalk`.
+For live weighted SQL routes, replicated owners group eight edge
+weights together so NEON or AVX2 can prune an entire group whose
+cheapest leg exceeds the remaining budget once the gateway holds a
+candidate path. Equal-cost ties, invalid signed weights, partial
+groups, and candidate edges still go through scalar checks; use
+`BenchmarkWeightPruning` in `./internal/graphwalk` to compare against
+the scalar baseline.
 
-Sealed graph extraction reads directed edges of four 32-bit words each. The ARM64 kernel uses NEON
-`UZP1` to collect the target from each of four records while preserving
-order. It handles the last one to three edges individually. Short rows,
-filtered rows, weighted edges and other architectures use scalar code.
-Use `TestExpansionTails` and `BenchmarkShardExpand` in
-[the graph package](../graph/targets_test.go) to compare builds.
-The [analysis benchmarks](../graph/analysis_bench_test.go) include loopback
-TCP and file-backed scratch.
+Sealed graph extraction reads directed edges stored as four 32-bit
+words each. On arm64, NEON `UZP1` gathers the target word from four
+records in order and handles the final one to three edges in scalar
+code, while short rows, filtered rows, weighted edges, and other
+architectures stay scalar. Compare builds with `TestExpansionTails` and
+`BenchmarkShardExpand` in [the graph package](../graph/targets_test.go);
+the [analysis benchmarks](../graph/analysis_bench_test.go) also cover
+loopback TCP and file-backed scratch.
 
 ## Testing and verification
 
@@ -84,13 +85,14 @@ GOEXPERIMENT=nosimd go test ./query -run '^TestFilePacked.*$'
 GODEBUG=cpu.avx2=off GOEXPERIMENT=simd go test ./internal/storeio ./internal/tin
 ```
 
-The first command proves the vector code compiles. The next two run the
-scalar build. The last keeps the vector build but tells the Go runtime
-the CPU has no AVX2, which exercises the runtime fallback on amd64.
+The first command verifies that the vectorized code compiles, the next
+two exercise the scalar build, and the last keeps the vectorized build
+while forcing the Go runtime to behave as though AVX2 is unavailable,
+testing the amd64 runtime fallback.
 
-CI checks SIMD and scalar parity on AMD64 and ARM64 in `ci.yml`. The
+`ci.yml` verifies SIMD and scalar parity on amd64 and arm64, and the
 [packed-simd workflow](../.github/workflows/packed-simd.yml) runs native
-checks on an AMD64 runner, where it requires AVX2, and on an ARM64 runner.
+checks on an amd64 runner (requiring AVX2) and on an arm64 runner.
 
 ## Source map
 

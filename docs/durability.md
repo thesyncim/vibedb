@@ -2,13 +2,14 @@
 
 [VibeDB](../README.md) / [Documentation](README.md) / Durability
 
-A successful file-backed SQL commit survives process failure. Power-loss
-protection requires the device, controller and hypervisor to honor the
-requested sync barriers. A lost reply leaves the commit outcome uncertain.
+A successful file-backed SQL commit survives process failure, while
+protection against power loss requires the storage device, controller,
+and hypervisor to honor the requested sync barriers. A lost reply
+always leaves the commit outcome uncertain.
 
 | Deployment | Acknowledgement boundary | Restart behavior |
 | --- | --- | --- |
-| `vibedb.OpenMemory()` | Publication in RAM | Data is volatile. [Save a snapshot](operations/embedded-backup.md) to retain a copy. |
+| `vibedb.OpenMemory()` | Publication in RAM | Data is volatile; [save a snapshot](operations/embedded-backup.md) to retain a copy. |
 | `vibedb.Open("app.vdb")` | Synchronous redo or checkpoint, with a durable decision for coordinated writes | `Open` resolves pending decisions and replays committed changes. |
 | RF3 cluster | A majority of each participating Raft group persists its commands. | Each node restores certified checkpoints and replays later committed entries from the write-ahead log (WAL). |
 
@@ -16,23 +17,26 @@ requested sync barriers. A lost reply leaves the commit outcome uncertain.
 
 ## Operator rules
 
-1. **Stop writes** on a journal append error, sync failure or
-   `ErrCommitOutcomeUnknown`. The operation may already be durable.
-2. Close readers and the database. Preserve the [complete recovery unit](format.md#recovery-unit).
-   Never edit or copy individual live files behind the writer lock.
-3. Reopen the complete database. [Reconcile by application ID](transactions.md#commit-and-retry)
-   before retrying. If open fails, preserve the originals and run
-   [offline verification](operations/verification.md) on a quiescent copy
-   before considering salvage.
-4. For a replicated node, follow [node recovery](operations/node-failure.md).
-   Recovery requires the Raft log and node state. A local table file
-   alone is insufficient.
+1. **Stop writes** immediately on a journal append error, sync
+   failure, or `ErrCommitOutcomeUnknown`, since the operation may
+   already be durable.
+2. Close all readers and the database, preserving the
+   [complete recovery unit](format.md#recovery-unit); never edit or
+   copy individual live files behind the writer lock.
+3. Reopen the complete database and
+   [reconcile by application ID](transactions.md#commit-and-retry)
+   before retrying. If open fails, keep the originals intact and run
+   [offline verification](operations/verification.md) on a quiescent
+   copy before considering salvage.
+4. For a replicated node, follow [node recovery](operations/node-failure.md),
+   which requires the Raft log and node state rather than a local
+   table file alone.
 
 ## Journal and checkpoint recovery
 
 A file catalog maps each table to a primary file of checksummed pages
-and a separate redo journal. The synchronous journal path makes the
-change durable before publishing it to readers.
+paired with a separate redo journal. On the synchronous journal path,
+redo makes each change durable before it becomes visible to readers.
 
 ```mermaid
 sequenceDiagram
@@ -49,21 +53,24 @@ sequenceDiagram
     Writer->>Journal: Recycle covered records
 ```
 
-1. **Commit.** The writer appends and syncs redo before reporting success.
-   A direct checkpoint persists new pages and publishes an alternate root.
-2. **Read.** Readers access the visible table generation. A journal sync
-   can complete independently of pending checkpoint I/O.
+1. **Commit.** The writer appends and syncs redo before reporting
+   success; alternatively, a direct checkpoint writes new pages and
+   publishes the alternate root.
+2. **Read.** Readers access the currently visible table generation,
+   allowing a journal sync to complete independently of pending
+   checkpoint I/O.
 3. **Checkpoint.** The writer incorporates pending changes into the
-   primary file. It publishes the new root before recycling covered
+   primary file and publishes the new root before recycling covered
    journal space.
-4. **Recover.** `Open` validates the journal against the selected table
-   root. It replays the contiguous valid prefix after the checkpoint.
-   The decision log resolves conditional records. Recovery checkpoints
-   the result before recycling the journal.
+4. **Recover.** `Open` validates each journal against the selected
+   table root, replays the contiguous valid prefix after the
+   checkpoint, resolves conditional records through the decision log,
+   and checkpoints the result before recycling the journal.
 
-The [recovery journal](format.md#recovery-journal) has two alternating
-headers. A torn header during recycling leaves the previous copy
-available. Adaptive journals grow as records consume space.
+The [recovery journal](format.md#recovery-journal) alternates between
+two header slots so a torn header during recycling leaves the prior
+copy intact, and adaptive journals grow automatically as records
+consume space.
 
 | Condition | Recovery action |
 | --- | --- |
@@ -71,16 +78,17 @@ available. Adaptive journals grow as records consume space.
 | Checksum-valid record with an unknown kind or invalid structure | Fail recovery. |
 | Missing required journal or mismatched table identity | Refuse to open the table. **Never create an empty replacement.** |
 
-Keep the catalog, table directory, [job journal](format.md#sql-catalog-and-job-journal),
-writer lock file, required redo journals, `txn.vtm` and any `.txstage`
-file together. Use the [embedded backup procedure](operations/embedded-backup.md)
-for a complete copy.
+Keep the catalog, table directory,
+[job journal](format.md#sql-catalog-and-job-journal), writer lock
+file, required redo journals, `txn.vtm`, and any `.txstage` file
+together; use the [embedded backup procedure](operations/embedded-backup.md)
+to capture a complete copy.
 
 ## Recovery after an unclean shutdown
 
-Use a fresh [Go module with VibeDB installed](getting-started.md#1-create-a-go-module).
-Save this program as `main.go`. It counts existing rows and commits one
-insert. The explicit `os.Exit(1)` skips `Close`.
+In a fresh [Go module with VibeDB installed](getting-started.md#1-create-a-go-module),
+save this program as `main.go`. On each run it counts existing rows,
+commits one insert, and calls `os.Exit(1)` to skip `Close`:
 
 ```go
 package main
@@ -120,9 +128,8 @@ func main() {
 }
 ```
 
-Run `go run .` three times from the same directory. Exit status 1 is
-intentional. The program writes these lines to standard output across
-the three runs.
+Run `go run .` three times from the same directory (exit status 1 is
+intentional):
 
 ```text
 committed sale 1 and crashing without Close
@@ -130,40 +137,41 @@ committed sale 2 and crashing without Close
 committed sale 3 and crashing without Close
 ```
 
-Each subsequent open recovers the previous insert. In the recorded run,
-only the redo journal changed during the second and third inserts.
-The example exercises process failure. Power-loss testing also requires
-verification of storage barriers.
+Each subsequent open recovers the previous insert; in the recorded
+run, only the redo journal changed during the second and third
+inserts. Note that this example exercises process failure only—power-loss
+durability also requires verifying storage barriers.
 
 ## Cross-table commit
 
-Each participating table first syncs a conditional prepare record in
-its own journal. After all prepares are durable, the database records
-one [decision in `txn.vtm`](format.md#resolve-a-cross-table-decision).
-That durable decision commits the transaction. Publication follows the
-decision.
+Each participating table first syncs a conditional prepare record into
+its own journal. Once every prepare is durable, the database records a
+single [decision in `txn.vtm`](format.md#resolve-a-cross-table-decision)
+that commits the transaction, and publication follows that decision.
 
 | Crash point for two tables | Result on reopen |
 | --- | --- |
-| After the first prepare | No decision exists. Neither change takes effect. |
-| After both prepares, before the decision | Both prepares remain conditional. Neither change takes effect. |
-| After the durable decision, before the reply | Recovery commits both changes. The client may have received an error. |
+| After the first prepare | No decision exists; neither change takes effect. |
+| After both prepares, before the decision | Both prepares remain conditional; neither change takes effect. |
+| After the durable decision, before the reply | Recovery commits both changes, even though the client may have received an error. |
 
 A standalone transaction log can use compact publication for eligible
-participants. Checkpoint groups retain a separate recovery boundary.
-[Large transactions](transactions.md#large-transactions) can use
-`app.vdb.txstage` as redo. Reopen completes a committed stage before
-serving requests.
+participants, whereas checkpoint groups keep a separate recovery
+boundary. [Large transactions](transactions.md#large-transactions) can
+use `app.vdb.txstage` as redo, and reopen finishes applying any
+committed stage before serving requests.
 
 RF3 configurations with fixed-capacity journals and decision logs use
-portable allocation on macOS and Linux. Reopen validates the reservation
-without rewriting it. Linux also supports [strict private allocation](../internal/storeio/strict_allocation_linux.go).
-A WAL-backed group can use the replicated log for recovery.
+portable allocation on macOS and Linux, validating the reservation on
+reopen without rewriting it; Linux also supports
+[strict private allocation](../internal/storeio/strict_allocation_linux.go).
+A WAL-backed group can recover directly from the replicated log.
 
 ## Low-level `store/durable` modes
 
-The storage API separates reader visibility from durable acknowledgement.
-These options apply to [`store/durable`](../store/durable/store_file_options.go).
+The storage API separates reader visibility from durable
+acknowledgement using the options in
+[`store/durable`](../store/durable/store_file_options.go):
 
 | `Durability` | Successful mutation return | Durable acknowledgement |
 | --- | --- | --- |
@@ -172,15 +180,15 @@ These options apply to [`store/durable`](../store/durable/store_file_options.go)
 | `DurabilityBufferedVisible` with `RecoveryJournal` | After synchronous redo protects the write | On success |
 | `DurabilityAsyncVisible` | After bounded queue admission and publication | After a successful `Flush` covering the generation |
 
-Buffered writes can perform I/O to initialize files or metadata.
-Asynchronous writes use a background committer. A full queue or a page
-cache waiting for persistence can stall the producer.
+Buffered writes may still perform I/O to initialize files or metadata.
+Asynchronous writes rely on a background committer, so a full queue or
+a page cache waiting on persistence can stall the producer.
 
-Group commit can persist several generations with one barrier. The table
-queues pending roots in publication order. It retains the newest root
-covered by the barrier and drops queue references to earlier roots.
-Existing snapshots retain their own references. A later barrier cannot
-move a journal-backed reader back to an older checkpoint.
+Group commit can persist multiple generations under one barrier by
+queuing pending roots in publication order, retaining the newest root
+covered by the barrier, and dropping queue references to earlier roots
+(existing snapshots keep their own references). A later barrier never
+moves a journal-backed reader back to an older checkpoint.
 
 ### I/O and barrier options
 
@@ -194,60 +202,65 @@ move a journal-backed reader back to an older checkpoint.
 ### Flush and close
 
 - `Table.Flush` waits for the generation visible when it samples the
-  table. A concurrent writer can publish a later generation before the
+  table; a concurrent writer may publish a newer generation before the
   call returns.
-- `Database.Flush` visits tables in turn. Use a transaction or snapshot
-  for a consistent view across tables.
-- `Close` stops admission, persists outstanding work as required and
-  releases locks. A reader, cache or unlock error can interrupt cleanup.
-  If `CloseCompleted()` is false, release outstanding readers, resolve
-  the cause and retry. After completion, repeated calls return the same
-  terminal result. See [file ownership](../store/durable/OWNERSHIP.md).
+- `Database.Flush` visits tables sequentially, so use a transaction or
+  snapshot when a consistent view across tables is required.
+- `Close` stops admission, persists outstanding work as needed, and
+  releases locks. If a reader, cache, or unlock error interrupts
+  cleanup and `CloseCompleted()` returns false, release outstanding
+  readers, resolve the cause, and retry; once complete, repeated calls
+  return the same terminal result. See
+  [file ownership](../store/durable/OWNERSHIP.md).
 
 ## Replicated checkpoints
 
-RF3 persists commands by [Raft consensus](design/replication.md).
-Replicas apply committed changes in memory. A group certificate
-(`checkpoint.vgc`) or exact-root vector (`checkpoint.roots`) selects
-the durable starting point. Recovery replays later committed entries.
+RF3 persists commands via [Raft consensus](design/replication.md) and
+applies committed changes in memory. A group certificate
+(`checkpoint.vgc`) or exact-root vector (`checkpoint.roots`) defines
+the durable starting point from which recovery replays later committed
+entries.
 
 ### Root selection and retention
 
 The [exact-root reader](../store/durable/checkpoint_group_root_vector.go)
-validates two banks independently.
+validates two banks independently:
 
-- A torn bank leaves the surviving bank authoritative for page retention.
-- With two valid banks, the reader checks membership and consecutive
-  publication numbers before choosing the newer checkpoint.
-- Retention covers the oldest generation and largest file extent needed
-  by either selectable bank. Convergence requires both banks to agree
-  on the logical checkpoint and every member root.
+- A torn bank leaves the surviving bank authoritative for page
+  retention.
+- When both banks are valid, the reader verifies membership and
+  consecutive publication numbers before choosing the newer
+  checkpoint.
+- Retention covers the oldest generation and largest file extent
+  referenced by either selectable bank, and convergence requires both
+  banks to agree on the logical checkpoint and every member root.
 
 After a WAL-backed checkpoint or tail reclamation, the group reads the
-selected checkpoint back. It compares the result with the published
-roots before releasing old pages. If only an older checkpoint is valid,
-the group stops.
+selected checkpoint back and compares it against the published roots
+before releasing old pages; if only an older checkpoint is valid, the
+group halts.
 
-`ExactRootVectorCheckpoint.Read` returns an independent copy. `ReadInto`
-reuses an `ExactRootVectorScratch`. Its member and floor slices remain
-valid until the next use of that scratch. Give each concurrent reader a
-separate scratch object.
+`ExactRootVectorCheckpoint.Read` returns an independent copy, whereas
+`ReadInto` reuses an `ExactRootVectorScratch` whose member and floor
+slices remain valid only until that scratch is next used. Give each
+concurrent reader its own scratch object.
 
 ### Replicated reads
 
 An ordinary read can observe an applied change without forcing a sync.
-A scan or snapshot can materialize deferred changes into pages. Those
-pages can reach the file before a durable root references them.
-Recovery from the certified checkpoint can reuse that space.
+A scan or snapshot can materialize deferred changes into pages that
+reach the file before a durable root references them, and recovery
+from the certified checkpoint can reuse that space.
 
-A read that materializes pages can consume a committer slot.
-Exhausted slots, dirty pages or retired extents can cause
-`ErrCheckpointGroupPressure`. A group-aware reader checkpoints the group
-once and retries. A snapshot takes every member's writer lock and can
-wait for a checkpoint. Point reads avoid that group-wide lock.
+Because a read that materializes pages can consume a committer slot,
+exhausted slots, dirty pages, or retired extents can trigger
+`ErrCheckpointGroupPressure`; a group-aware reader checkpoints the
+group once and retries. Snapshots acquire every member's writer lock
+and can wait for a checkpoint, whereas point reads avoid that
+group-wide lock.
 
-The state machine certifies the visible state at group open and first
-publication. Matching versions allow it to skip a redundant certificate.
+The state machine certifies visible state at group open and first
+publication, skipping redundant certificates when versions match.
 Artifact exports and bundle snapshot bases checkpoint the group before
 reading the files.
 
@@ -255,61 +268,64 @@ reading the files.
 
 ### Snapshot leases
 
-Each durable table supports 1,024 concurrent snapshot leases by default
-across all generations. The [lease table](../internal/storeio/generation_leases.go)
-allocates one 4 KiB block of 32 slots initially. It allocates additional
-blocks on demand. A new snapshot fails when all slots are in use.
-Close snapshots promptly to release slots and permit page reclamation.
+Each durable table permits 1,024 concurrent snapshot leases across all
+generations by default. The
+[lease table](../internal/storeio/generation_leases.go) starts with
+one 4 KiB block of 32 slots and allocates additional blocks on demand;
+new snapshots fail once all slots are occupied, so close snapshots
+promptly to free slots and allow page reclamation.
 
-A snapshot can retain an earlier physical root after publication of a
-later generation. Each [publication record](../store/durable/store_file_durability.go)
-contains the root, file bounds and free-log head. The writer allocates
-these pointer-free records in groups of 58. Published records are
-immutable.
+After a later generation is published, a snapshot can keep an earlier
+physical root alive through its
+[publication record](../store/durable/store_file_durability.go), which
+stores the root, file bounds, and free-log head. These pointer-free
+records are immutable once published and allocated in groups of 58.
 
 ### Logical publication
 
-Eligible synchronous row writes can share one physical root while the
-in-memory overlay holds pending changes. After journal sync, the writer
-publishes the generation and row-count delta in
-[one atomic word](../store/durable/store_file_logical_cut.go). The delta
-is relative to the physical root. Replacing a newly inserted row
-preserves the original increment.
+Eligible synchronous row writes can share a single physical root while
+pending changes reside in an in-memory overlay. After syncing the
+journal, the writer publishes both the generation and the row-count
+delta (relative to that physical root) in
+[one atomic word](../store/durable/store_file_logical_cut.go), so
+replacing a newly inserted row preserves the original increment.
 
-This path supports point writes and single-table batches on eligible
-row tables with or without a schema. A snapshot can fold pending changes
-into a new physical root. Existing readers retain their original view.
-An indexed batch that fits a single leaf split can publish the pending
-rows and new layout together without an intermediate root sync.
+This path covers point writes and single-table batches on eligible row
+tables with or without a schema. A snapshot can fold pending changes
+into a new physical root while existing readers keep their original
+view, and an indexed batch that fits within a single leaf split can
+publish the pending rows and updated layout together without an
+intermediate root sync.
 
-Sealed journals, opaque values and columnar tables use physical
-publication. A full overlay or an unrepresentable generation or delta
-also requires physical publication. Changes spanning several leaves
-can require a checkpoint.
+Sealed journals, opaque values, and columnar tables require physical
+publication, as do a full overlay or an unrepresentable generation or
+delta. Changes spanning multiple leaves may also require a checkpoint.
 
 ### Exact-index updates
 
-The [exact-index overlay](../store/durable/store_file_primary_exact_epoch.go)
+The
+[exact-index overlay](../store/durable/store_file_primary_exact_epoch.go)
 stores generation-stamped postings and row-slot liveness records over
-the checkpointed index. A reader selects the newest record visible to
-its snapshot. A rewrite that reassigns row slots invalidates older
-postings for those slots. Checkpoint construction includes records
-about to be published.
+the checkpointed index. Readers pick the newest record visible to
+their snapshot, and a rewrite that reassigns row slots invalidates
+older postings for those slots; checkpoint construction includes
+records about to be published.
 
-The [write window](../store/durable/store_file_primary_exact_window.go)
-uses pointer-free chunks and 32-bit handles. The first chunks hold 512
-entries each. Further allocations leave published records in place.
-A lookup compares the index ID and term bytes to resolve hash collisions.
-The table's `ResidentBytes` setting bounds window growth. Recycled
-windows retain a bounded set of buffers.
+The
+[write window](../store/durable/store_file_primary_exact_window.go)
+uses pointer-free chunks with 32-bit handles: initial chunks hold 512
+entries each, and subsequent allocations leave published records in
+place. Lookups compare the index ID and term bytes to resolve hash
+collisions. The table's `ResidentBytes` setting bounds window growth,
+and recycled windows keep a bounded pool of buffers.
 
 ### Writer buffers
 
-Each durable table reserves space for extent tracking, free-space
-metadata and temporary writer buffers. Linux and macOS back the pages
-as the writer touches them. A free-space fold stages one rebuilt page
-at a time. Closing the table releases the block after readers and I/O
-drain.
+Each durable table reserves memory for extent tracking, free-space
+metadata, and temporary writer buffers, which Linux and macOS back
+with physical pages on first touch. A free-space fold stages one
+rebuilt page at a time, and closing the table releases the block after
+readers and I/O drain.
 
 | `Table.Stats()` field | Capacity measured |
 | --- | --- |
@@ -317,68 +333,69 @@ drain.
 | `WriterScratchExternalBytes` | Portion outside the Go heap |
 | `FreeScratchCapacityBytes` | Separate, dynamically allocated free-space fold workspace |
 
-Use process RSS to measure resident memory. Capacity counters include
-reserved space that may have no resident pages.
+Use process RSS to measure resident memory, since capacity counters
+include reserved regions that may not yet be backed by physical pages.
 
 ### Write batches
 
 A [write batch](../store/durable/store_file_batch.go) copies keys and
-values into its own storage. It checks up to eight keys by direct
-comparison. Larger batches index copied bytes by entry number. A hash
-match still requires full key comparison.
-
-The last mutation of a key wins within a batch. Journal replay rejects
-duplicate keys in a persisted batch. `BatchDocumentsHint` controls the
-initial reservation only.
+values into its own storage, comparing up to eight keys directly and
+indexing larger batches by entry number (hash matches still perform a
+full key comparison). Within a batch, the last mutation for a given key
+wins; journal replay rejects duplicate keys in persisted batches.
+`BatchDocumentsHint` sets only the initial reservation.
 
 A transaction log can retain a small workspace across garbage
-collections. It detaches table references before reuse. Larger batches
-and concurrent callers can borrow reclaimable storage.
+collections after detaching table references, while larger batches and
+concurrent callers borrow reclaimable storage.
 
 ### Page-cache pressure
 
-The resident budget covers page data. Frame records, dirty tracking,
-lookups and the [free-space directory](../internal/storeio/page_cache_blocks.go)
-use additional memory. The directory uses one run-length byte and two
-links per slot. This costs 5 bytes per slot through 65,535 slots and
-9 bytes per slot for larger caches.
+The resident budget covers page data; frame records, dirty tracking,
+lookups, and the
+[free-space directory](../internal/storeio/page_cache_blocks.go)
+require additional memory (one run-length byte and two links per slot,
+costing 5 bytes per slot through 65,535 slots and 9 bytes per slot for
+larger caches).
 
-A page stays pinned until its generation is durable. A writer that
-cannot place a page first waits for generations already submitted to
-the committer and retries once. Buffered and journal-backed paths
+A page stays pinned until its generation is durable. When a writer
+cannot place a page, it waits for generations already submitted to the
+committer and retries once; buffered and journal-backed paths also
 checkpoint pending changes.
 
-A 64 KiB extent requires one contiguous run inside a `MaxPageSize`
-zone. Two zones with 32 KiB free each cannot hold that extent.
-The allocator places single-unit dirty pages in already dirty zones
-first.
+Because a 64 KiB extent requires one contiguous run inside a
+`MaxPageSize` zone, two zones with 32 KiB free each cannot satisfy it.
+The allocator places single-unit dirty pages inside already dirty
+zones first.
 
-Before extending a buffered window, the engine reserves space for the
-write and its checkpoint copy. The original pages remain dirty through
-publication. The estimate uses one clean zone per extent. Single-unit
-value and free-log pages can share zones.
+Before extending a buffered window, the engine reserves space for both
+the write and its checkpoint copy, since original pages remain dirty
+through publication. The estimate assumes one clean zone per extent,
+while single-unit value and free-log pages can share zones.
 
-- A shortage of clean zones triggers a checkpoint. A member awaiting
-  certification reports pressure to the group.
-- Pending row changes use the same check. A fold can flush previous
-  versions and retry once. Columnar import halves a chunk that cannot fit.
-- For `no clean unpinned Store page-cache extent is available`, compare
-  clean zones with the transaction's page requirements. Inspect active
-  leases and pages awaiting checkpoint. Release old snapshots before
-  increasing `ResidentBytes`. Long-lived readers can also exhaust the
-  separate retirement limit of 65,536 extents by default.
+- A shortage of clean zones triggers a checkpoint; a member awaiting
+  certification reports pressure back to the group.
+- Pending row changes use the same check (a fold can flush prior
+  versions and retry once), and columnar import halves any chunk that
+  cannot fit.
+- On `no clean unpinned Store page-cache extent is available`, compare
+  available clean zones with the transaction's page requirements,
+  inspect active leases and pages awaiting checkpoint, and release old
+  snapshots before raising `ResidentBytes`. Long-lived readers can
+  also exhaust the separate retirement limit (65,536 extents by
+  default).
 
 ## Storage benchmarks
 
-Measure physical publication from the repository root with Go 1.27.
+Measure physical publication from the repository root with Go 1.27:
 
 ```sh
 go test ./store/durable -run '^$' -bench '^BenchmarkFilePublication$' -benchmem
 ```
 
-Read bytes and allocations together. Per-operation rounding can hide
-occasional allocations. Use `bytes/batch` and `allocs/batch` where
-available.
+Inspect bytes and allocations together, because per-operation rounding
+can hide occasional allocations; prefer `bytes/batch` and
+`allocs/batch` where available.
 
 | Benchmark in `store/durable` | Measurement |
 | --- | --- |
@@ -387,7 +404,7 @@ available.
 | [`BenchmarkIndexedSyncCutInsert`](../store/durable/store_file_indexed_cut_test.go) | Same input with a non-unique index on `tag`. Compare `-benchtime=128x` and `-benchtime=512x` to include leaf splits in the longer run. |
 | [`BenchmarkSyncCutTxn`](../store/durable/store_database_sync_cut_test.go) | Two table replacements per transaction |
 | [`BenchmarkFileStorePutDurabilitySync`](../store/durable/store_file_write_bench_test.go) | Synchronous write latency including worker startup and buffer growth |
-| [`BenchmarkIdleColumnarTables`](../store/durable/store_file_columnar_batch_test.go) | Live heap, RSS growth and writer reservation per table across 32 open tables. Run in a fresh Linux process with `-benchtime=1x`. |
+| [`BenchmarkIdleColumnarTables`](../store/durable/store_file_columnar_batch_test.go) | Live heap, RSS growth, and writer reservation per table across 32 open tables. Run in a fresh Linux process with `-benchtime=1x`. |
 | [`BenchmarkWriteBatchKeys`](../store/durable/store_file_batch_index_test.go) | Key staging cost isolated from journal sync |
 
 ## Source map
