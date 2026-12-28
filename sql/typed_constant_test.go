@@ -180,9 +180,9 @@ func TestPostgreSQLTypedBooleanInputErrorsArePrepareTime22P02Class(t *testing.T)
 			!errors.As(err, &positioned) || positioned.Pos != wantPos {
 			t.Fatalf("BOOL %q error = %T %v, want typed 22P02 class at %d", text, err, err, wantPos)
 		}
-		if text != "" && (strings.Contains(err.Error(), `"`+text+`"`) ||
-			strings.Contains(err.Error(), `'`+text+`'`)) {
-			t.Fatalf("BOOL %q leaked input in error %q", text, err)
+		wantMsg := `invalid input syntax for type boolean: "` + text + `"`
+		if !strings.Contains(err.Error(), wantMsg) {
+			t.Fatalf("BOOL %q error = %q, want %q", text, err, wantMsg)
 		}
 	}
 }

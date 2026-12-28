@@ -3,6 +3,7 @@ package pgwire
 import (
 	"math"
 	"slices"
+	"unicode/utf8"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/pgv3enc"
@@ -20,6 +21,7 @@ type wireOp uint8
 const (
 	opUnknown wireOp = iota
 	opString         // a string cell's text, the same bytes in both formats
+	opBPChar         // blank-padded CHAR(n) text format
 	opJSON
 	opJSONBBinary
 	opInt2
@@ -126,9 +128,10 @@ type rowEncoder struct {
 }
 
 type encodedColumn struct {
-	op    wireOp
-	cells []query.Cell
-	array *arrayEncoder // for opArray
+	op          wireOp
+	bpcharWidth int32
+	cells       []query.Cell
+	array       *arrayEncoder // for opArray
 }
 
 // wireOps holds wireOpFor's answers for the types with an oid below its size,
@@ -157,8 +160,11 @@ func (e *rowEncoder) reset(cols []column, formats []int16) {
 			if array := newArrayEncoder(oid, format); array != nil {
 				op, e.cols[i].array = opArray, array
 			}
+		} else if op == opString && oid == oidBPChar && format == formatText && cols[i].bpcharWidth > 0 {
+			op = opBPChar
 		}
 		e.cols[i].op = op
+		e.cols[i].bpcharWidth = cols[i].bpcharWidth
 	}
 	e.largest, e.last = 0, false
 }
@@ -330,6 +336,16 @@ func (e *rowEncoder) appendRow(dst []byte, row int) ([]byte, error) {
 				return dst, rowTooLarge()
 			}
 			dst = appendField(dst, text)
+
+		case opBPChar:
+			text, ok := query.CellText(cell)
+			if !ok {
+				return dst, cellTypeMismatch()
+			}
+			var err error
+			if dst, err = appendBPCharField(dst, text, col.bpcharWidth, end); err != nil {
+				return dst, err
+			}
 
 		case opInt8:
 			v, ok := query.CellInt64(cell)
@@ -574,6 +590,25 @@ func (e *rowEncoder) admits(from, to int) bool {
 
 func appendField(dst, value []byte) []byte {
 	return pgv3enc.AppendBytes(dst, value)
+}
+
+func appendBPCharField(dst, text []byte, width int32, end int) ([]byte, error) {
+	pad := int(width) - utf8.RuneCount(text)
+	if pad <= 0 {
+		if len(dst)+4+len(text) > end {
+			return dst, rowTooLarge()
+		}
+		return appendField(dst, text), nil
+	}
+	if len(dst)+4+len(text)+pad > end {
+		return dst, rowTooLarge()
+	}
+	dst = appendUint32(dst, uint32(len(text)+pad))
+	dst = append(dst, text...)
+	for range pad {
+		dst = append(dst, ' ')
+	}
+	return dst, nil
 }
 
 func appendFixed8(dst []byte, v uint64) []byte {

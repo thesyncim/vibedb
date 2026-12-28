@@ -266,7 +266,7 @@ func (p *Parser) typedStringOperand(
 	if !ok {
 		return Operand{}, newInvalidTextRepresentationError(
 			p.lx.src, literalPos, "boolean",
-			"invalid input syntax for type boolean",
+			"invalid input syntax for type boolean: \""+text+"\"",
 		)
 	}
 	return Operand{Kind: OperandBool, Bool: value, Pos: literalPos}, nil

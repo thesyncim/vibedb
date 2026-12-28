@@ -63,6 +63,16 @@ func (c *conn) execCreateTableAsSelect(
 		_ = qStmt.Close()
 		return nil, fmt.Errorf("vibedb: CREATE TABLE AS SELECT produced no columns")
 	}
+	if qStmt.tree != nil && qStmt.tree.Select != nil && qStmt.tree.Select.Set == nil &&
+		len(qStmt.tree.Select.Columns) == len(cols) {
+		cols = append([]string(nil), cols...)
+		for i := range qStmt.tree.Select.Columns {
+			sc := &qStmt.tree.Select.Columns[i]
+			if sc.Alias == "" && sc.Agg != sqlast.AggNone {
+				cols[i] = sc.Agg.OutputName()
+			}
+		}
+	}
 	var collected [][]sqldriver.Value
 	for {
 		vals := make([]sqldriver.Value, len(cols))
@@ -80,8 +90,10 @@ func (c *conn) execCreateTableAsSelect(
 	_ = rows.Close()
 	_ = qStmt.Close()
 
-	// Pick PRIMARY KEY column: prefer "id" if present, otherwise first column.
-	pkIdx := 0
+	// Pick PRIMARY KEY column only when an explicit "id" column exists;
+	// otherwise create a keyless table so duplicate values and source ORDER BY
+	// order are preserved, matching PostgreSQL CREATE TABLE AS SELECT.
+	pkIdx := -1
 	for i, col := range cols {
 		if eqFoldASCII(col, "id") {
 			pkIdx = i
@@ -89,21 +101,48 @@ func (c *conn) execCreateTableAsSelect(
 		}
 	}
 
-	// Infer scalar type for the primary key column from collected rows (default TEXT).
-	pkType := "TEXT"
-	for _, r := range collected {
-		if pkIdx < len(r) && r[pkIdx] != nil {
-			switch r[pkIdx].(type) {
-			case int64:
-				pkType = "INTEGER"
-			case float64:
-				pkType = "DOUBLE PRECISION"
-			case bool:
-				pkType = "BOOLEAN"
-			default:
-				pkType = "TEXT"
+	// Infer scalar SQL types for each column from collected rows so CTAS
+	// preserves native PostgreSQL types (e.g. BIGINT for count(*)) instead of
+	// falling back to untyped ANY.
+	colTypes := make([]string, len(cols))
+	for i := range cols {
+		inferred := ""
+		mixed := false
+		for _, r := range collected {
+			if i >= len(r) || r[i] == nil {
+				continue
 			}
-			break
+			var t string
+			switch r[i].(type) {
+			case int64:
+				t = "BIGINT"
+			case float64:
+				t = "DOUBLE PRECISION"
+			case bool:
+				t = "BOOLEAN"
+			case string:
+				t = "TEXT"
+			default:
+				mixed = true
+			}
+			if mixed {
+				break
+			}
+			if inferred == "" {
+				inferred = t
+			} else if inferred != t {
+				mixed = true
+				break
+			}
+		}
+		if mixed || inferred == "" {
+			if i == pkIdx {
+				colTypes[i] = "TEXT"
+			} else {
+				colTypes[i] = "ANY"
+			}
+		} else {
+			colTypes[i] = inferred
 		}
 	}
 
@@ -120,12 +159,10 @@ func (c *conn) execCreateTableAsSelect(
 			createSQL.WriteString(", ")
 		}
 		createSQL.WriteString(quoteSQLIdent(col))
+		createSQL.WriteString(" ")
+		createSQL.WriteString(colTypes[i])
 		if i == pkIdx {
-			createSQL.WriteString(" ")
-			createSQL.WriteString(pkType)
 			createSQL.WriteString(" PRIMARY KEY")
-		} else {
-			createSQL.WriteString(" ANY")
 		}
 	}
 	createSQL.WriteByte(')')

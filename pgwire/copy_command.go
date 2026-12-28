@@ -34,6 +34,7 @@ type copyCommand struct {
 	header       bool
 	forceNull    []string // column names, or ["*"] for FORCE_NULL *
 	forceNotNull []string // column names, or ["*"] for FORCE_NOT_NULL *
+	forceQuote   []string // column names, or ["*"] for FORCE_QUOTE *
 }
 
 // parseCopyCommand parses PostgreSQL COPY statements:
@@ -151,11 +152,23 @@ func parseCopyCommand(src string) (*copyCommand, error) {
 	}
 
 afterTarget:
+	s.skip()
+	if cmd.query != "" && s.pos < len(s.src) && s.src[s.pos] == '(' {
+		e := newError(sqlstateSyntaxError, `syntax error at or near "("`)
+		e.position = charPosition(s.src, s.pos)
+		return nil, e
+	}
+	if cmd.query != "" && copyQueryHasSelectInto(cmd.query) {
+		return nil, newError(sqlstateFeatureNotSupported, "COPY (SELECT INTO) is not supported")
+	}
+	dirPos := s.pos
 	dirWord := s.word()
 	switch {
 	case strings.EqualFold(dirWord, "FROM"):
 		if cmd.query != "" {
-			return nil, newError(sqlstateSyntaxError, "COPY (query) only supports TO STDOUT")
+			e := newError(sqlstateSyntaxError, fmt.Sprintf("syntax error at or near %q", asciiLowerIfUpper(dirWord)))
+			e.position = charPosition(s.src, dirPos)
+			return nil, e
 		}
 		cmd.dir = copyFromStdin
 		s.skip()
@@ -287,7 +300,76 @@ afterTarget:
 				"COPY FORCE_NULL/FORCE_NOT_NULL is only supported in COPY FROM")
 		}
 	}
+	if len(cmd.forceQuote) > 0 {
+		if cmd.format != copyFormatCSV {
+			return nil, newError(sqlstateFeatureNotSupported,
+				"COPY FORCE_QUOTE is only supported in CSV mode")
+		}
+		if cmd.dir != copyToStdout {
+			return nil, newError(sqlstateFeatureNotSupported,
+				"COPY FORCE_QUOTE is only supported in COPY TO")
+		}
+	}
 	return cmd, nil
+}
+
+// copyQueryHasSelectInto reports whether a COPY (SELECT ...) query contains a
+// top-level SELECT ... INTO clause (unsupported in PostgreSQL COPY queries).
+func copyQueryHasSelectInto(q string) bool {
+	s := newScanner(q, nil)
+	if !strings.EqualFold(s.word(), "SELECT") {
+		return false
+	}
+	depth := 0
+	for {
+		s.skip()
+		if s.pos >= len(s.src) {
+			return false
+		}
+		c := s.src[s.pos]
+		switch c {
+		case '\'':
+			_, _ = s.quoted()
+			continue
+		case '"':
+			s.pos++
+			for s.pos < len(s.src) {
+				if s.src[s.pos] == '"' {
+					if s.pos+1 < len(s.src) && s.src[s.pos+1] == '"' {
+						s.pos += 2
+						continue
+					}
+					s.pos++
+					break
+				}
+				s.pos++
+			}
+			continue
+		case '(':
+			depth++
+			s.pos++
+			continue
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+			s.pos++
+			continue
+		}
+		if depth == 0 {
+			if w := s.word(); w != "" {
+				if strings.EqualFold(w, "INTO") {
+					return true
+				}
+				if strings.EqualFold(w, "FROM") || strings.EqualFold(w, "UNION") ||
+					strings.EqualFold(w, "INTERSECT") || strings.EqualFold(w, "EXCEPT") {
+					return false
+				}
+				continue
+			}
+		}
+		s.pos++
+	}
 }
 
 func (s *scanner) parseCopyIdent() (string, error) {
@@ -453,6 +535,12 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 			return err
 		}
 		cmd.forceNotNull = append(cmd.forceNotNull, cols...)
+	case "FORCE_QUOTE":
+		cols, err := s.parseCopyColumnList()
+		if err != nil {
+			return err
+		}
+		cmd.forceQuote = append(cmd.forceQuote, cols...)
 	case "FORCE":
 		if strings.EqualFold(s.peekWord(), "NOT") {
 			_ = s.word()
@@ -472,8 +560,29 @@ func (s *scanner) parseCopyOption(cmd *copyCommand, delimiterSet, nullSet, escap
 				}
 				break
 			}
+		} else if strings.EqualFold(s.peekWord(), "QUOTE") {
+			_ = s.word()
+			s.skip()
+			if s.pos < len(s.src) && s.src[s.pos] == '*' {
+				s.pos++
+				cmd.forceQuote = append(cmd.forceQuote, "*")
+			} else {
+				for {
+					col, err := s.parseCopyIdent()
+					if err != nil {
+						return err
+					}
+					cmd.forceQuote = append(cmd.forceQuote, col)
+					s.skip()
+					if s.pos < len(s.src) && s.src[s.pos] == ',' {
+						s.pos++
+						continue
+					}
+					break
+				}
+			}
 		} else {
-			return newError(sqlstateSyntaxError, "expected NOT NULL after FORCE in COPY")
+			return newError(sqlstateSyntaxError, "expected NOT NULL or QUOTE after FORCE in COPY")
 		}
 	case "HEADER":
 		switch matchLower(s.peekWord(), "true", "on", "1", "false", "off", "0") {

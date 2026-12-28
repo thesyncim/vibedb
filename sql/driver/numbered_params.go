@@ -65,9 +65,20 @@ func rewriteNumberedSlots(src string, dense bool) (string, []int, int, error) {
 			i++
 		case '/':
 			if i+1 < len(src) && src[i+1] == '*' {
-				if closeOff := strings.Index(src[i+2:], "*/"); closeOff >= 0 {
-					i = i + 2 + closeOff + 2
-				} else {
+				depth := 1
+				i += 2
+				for i+1 < len(src) && depth > 0 {
+					if src[i] == '/' && src[i+1] == '*' {
+						depth++
+						i += 2
+					} else if src[i] == '*' && src[i+1] == '/' {
+						depth--
+						i += 2
+					} else {
+						i++
+					}
+				}
+				if depth > 0 {
 					i = len(src)
 				}
 				continue

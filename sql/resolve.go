@@ -108,25 +108,163 @@ func (p *Parser) declaredPath(name string, pos int) *PathExpr {
 	return path
 }
 
-// Both * and alias.* expand on one declared table. The explicit "$doc"
-// path carries its own alias, so it remains one complete document.
-func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
-	if len(sel.Columns) != 1 || len(sel.From) != 1 || sel.From[0].Kind != RelationTable || sel.Set != nil {
-		return nil
+// Both * and alias.* expand on one declared table. A multi-table SELECT *
+// also expands when every FROM item is a declared table, coalescing JOIN ...
+// USING columns once ahead of the remaining columns in PostgreSQL order.
+// The explicit "$doc" path carries its own alias, so it remains one complete
+// document.
+func (p *Parser) canExpandDeclaredMultiStar(sel *SelectStmt) (bool, error) {
+	if p.binding.catalog == nil || sel == nil || len(sel.Columns) != 1 || len(sel.From) <= 1 || sel.Set != nil {
+		return false, nil
 	}
 	col := sel.Columns[0]
 	if !col.isStar() || col.Alias != "" {
+		return false, nil
+	}
+	for i := range sel.From {
+		ref := &sel.From[i]
+		if ref.Kind != RelationTable {
+			return false, nil
+		}
+		names, err := p.declaredColumns(ref.Name, col.Pos)
+		if err != nil {
+			return false, err
+		}
+		if len(names) == 0 {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (p *Parser) expandDeclaredStar(sel *SelectStmt) error {
+	if len(sel.Columns) == 0 || len(sel.From) == 0 || sel.Set != nil {
 		return nil
 	}
-	names, err := p.declaredColumns(sel.From[0].Name, col.Pos)
-	if err != nil || len(names) == 0 {
-		return err
+	if len(sel.Columns) == 1 && sel.Columns[0].isStar() && sel.Columns[0].Alias == "" {
+		col := sel.Columns[0]
+		if len(sel.From) == 1 {
+			if sel.From[0].Kind != RelationTable {
+				return nil
+			}
+			names, err := p.declaredColumns(sel.From[0].Name, col.Pos)
+			if err != nil || len(names) == 0 {
+				return err
+			}
+			columns := p.columns[:0]
+			for _, name := range names {
+				columns = append(columns, ResultColumn{Path: p.declaredPath(name, col.Pos), Alias: name, Pos: col.Pos})
+			}
+			p.columns, sel.Columns = columns, columns
+			return nil
+		}
+		type expandedCol struct {
+			name   string
+			source int
+			merged int32
+		}
+		var out []expandedCol
+		for i := range sel.From {
+			ref := &sel.From[i]
+			if ref.Kind != RelationTable {
+				return nil
+			}
+			rawNames, err := p.declaredColumns(ref.Name, col.Pos)
+			if err != nil || len(rawNames) == 0 {
+				return err
+			}
+			if i == 0 {
+				out = make([]expandedCol, 0, len(rawNames))
+				for _, name := range rawNames {
+					out = append(out, expandedCol{name: name, source: 0})
+				}
+				continue
+			}
+			if ref.On != nil && ref.On.Using && len(ref.On.UsingColumns) > 0 {
+				usingCols := ref.On.UsingColumns
+				inUsing := func(name string) bool {
+					for _, u := range usingCols {
+						if u == name {
+							return true
+						}
+					}
+					return false
+				}
+				next := make([]expandedCol, 0, len(out)+len(rawNames))
+				for _, u := range usingCols {
+					next = append(next, expandedCol{name: u, source: ref.On.Left.Source, merged: int32(i)})
+				}
+				for _, prev := range out {
+					if !inUsing(prev.name) {
+						next = append(next, prev)
+					}
+				}
+				for _, name := range rawNames {
+					if !inUsing(name) {
+						next = append(next, expandedCol{name: name, source: i})
+					}
+				}
+				out = next
+			} else {
+				for _, name := range rawNames {
+					out = append(out, expandedCol{name: name, source: i})
+				}
+			}
+			if len(out) > maxClauseItems {
+				return p.errfAt(col.Pos, "too many columns in SELECT * expansion (maximum %d)", maxClauseItems)
+			}
+		}
+		columns := p.columns[:0]
+		for _, item := range out {
+			path := p.declaredPath(item.name, col.Pos)
+			path.Source = item.source
+			path.MergedUsing = item.merged
+			columns = append(columns, ResultColumn{Path: path, Alias: item.name, Pos: col.Pos})
+		}
+		p.columns, sel.Columns = columns, columns
+		return nil
 	}
-	columns := p.columns[:0]
-	for _, name := range names {
-		columns = append(columns, ResultColumn{Path: p.declaredPath(name, col.Pos), Alias: name, Pos: col.Pos})
+	// Expand qualified alias.* projections (e.g. SELECT a.*, b.* FROM a, b)
+	// when the referenced FROM item is a declared table.
+	hasExpandable := false
+	for i := range sel.Columns {
+		col := sel.Columns[i]
+		if col.isStar() && col.Alias == "" && col.Path != nil &&
+			col.Path.Source >= 0 && col.Path.Source < len(sel.From) &&
+			sel.From[col.Path.Source].Kind == RelationTable {
+			hasExpandable = true
+			break
+		}
 	}
-	p.columns, sel.Columns = columns, columns
+	if !hasExpandable {
+		return nil
+	}
+	expanded := make([]ResultColumn, 0, len(sel.Columns)+4)
+	for i := range sel.Columns {
+		col := sel.Columns[i]
+		if col.isStar() && col.Alias == "" && col.Path != nil &&
+			col.Path.Source >= 0 && col.Path.Source < len(sel.From) &&
+			sel.From[col.Path.Source].Kind == RelationTable {
+			names, err := p.declaredColumns(sel.From[col.Path.Source].Name, col.Pos)
+			if err != nil {
+				return err
+			}
+			if len(names) > 0 {
+				for _, name := range names {
+					path := p.declaredPath(name, col.Pos)
+					path.Source = col.Path.Source
+					expanded = append(expanded, ResultColumn{Path: path, Alias: name, Pos: col.Pos})
+				}
+				if len(expanded) > maxClauseItems {
+					return p.errfAt(col.Pos, "too many columns in SELECT * expansion (maximum %d)", maxClauseItems)
+				}
+				continue
+			}
+		}
+		expanded = append(expanded, col)
+	}
+	p.columns = append(p.columns[:0], expanded...)
+	sel.Columns = p.columns
 	return nil
 }
 
@@ -230,6 +368,11 @@ func (p *Parser) resolvePaths() error {
 		}
 		if len(p.out.From) != 1 {
 			if entry.star {
+				if ok, err := p.canExpandDeclaredMultiStar(p.out); err != nil {
+					return err
+				} else if ok {
+					continue
+				}
 				return p.errAt(path.Pos,
 					"'*' is ambiguous when the statement joins more than one table; write alias.* to name one")
 			}

@@ -145,16 +145,18 @@ func TestPostgreSQLTypedStringConstantsWireMetadataValuesAndErrors(t *testing.T)
 		`VALUES (BOOL 't'), ($1)`, [][]byte{[]byte("o")},
 	), sqlstateInvalidTextRepresentation)
 
-	for _, source := range []string{
-		`SELECT BOOL 'o' FROM users WHERE 1 = 0`,
-		`SELECT BOOLEAN 'not-bool' FROM users OFFSET 999`,
+	for _, tc := range []struct {
+		source, wantMsg string
+	}{
+		{`SELECT BOOL 'o' FROM users WHERE 1 = 0`, `invalid input syntax for type boolean: "o"`},
+		{`SELECT BOOLEAN 'not-bool' FROM users OFFSET 999`, `invalid input syntax for type boolean: "not-bool"`},
 	} {
-		fields := expectError(t, c.query(source), sqlstateInvalidTextRepresentation)
+		fields := expectError(t, c.query(tc.source), sqlstateInvalidTextRepresentation)
 		if fields['P'] == "" {
-			t.Fatalf("%q omitted typed-input position", source)
+			t.Fatalf("%q omitted typed-input position", tc.source)
 		}
-		if strings.Contains(fields['M'], "not-bool") || strings.Contains(fields['M'], "'o'") {
-			t.Fatalf("%q leaked typed input in %q", source, fields['M'])
+		if fields['M'] != tc.wantMsg {
+			t.Fatalf("%q message = %q, want %q", tc.source, fields['M'], tc.wantMsg)
 		}
 	}
 

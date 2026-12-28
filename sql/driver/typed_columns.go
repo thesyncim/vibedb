@@ -49,6 +49,9 @@ const (
 	typedInt2
 	typedInt4
 	typedInt8
+	// OID: unsigned 32-bit identifier; accepts [-2147483648, 4294967295] with
+	// negative int32 wrapping modulo 2^32 per PostgreSQL oidin.
+	typedOID
 	// DOUBLE PRECISION, REAL and FLOAT: stored as float8out spells the value.
 	typedFloat8
 )
@@ -71,6 +74,7 @@ var typedColumnLabels = [...]string{
 	typedInt2:        "smallint",
 	typedInt4:        "integer",
 	typedInt8:        "bigint",
+	typedOID:         "oid",
 	typedFloat8:      "double precision",
 }
 
@@ -91,6 +95,10 @@ func classifyTypedSQLType(sqlType string) (typedColumnKind, int) {
 		return typedTimestampTZ, 0
 	}
 	switch len(sqlType) {
+	case 3:
+		if eqFoldASCII(sqlType, "OID") {
+			return typedOID, 0
+		}
 	case 4:
 		switch {
 		case eqFoldASCII(sqlType, "DATE"):
@@ -576,6 +584,8 @@ func coerceTypedColumnsAtInto(dst, document []byte, meta *tableMeta, maxDocument
 				out, changed, err = col.assignFloat(val.Src, &val, textScratch[:0], outScratch[:0])
 			case typedInt2, typedInt4, typedInt8:
 				out, changed, err = col.assignInteger(val.Src, &val, textScratch[:0], outScratch[:0])
+			case typedOID:
+				out, changed, err = col.assignOID(val.Src, &val, textScratch[:0], outScratch[:0])
 			case typedVarchar, typedBPChar, typedText:
 				out, changed, err = col.assignText(&val, textScratch[:0])
 				quote = true

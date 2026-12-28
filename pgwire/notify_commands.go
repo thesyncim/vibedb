@@ -292,9 +292,14 @@ func resolvePGNotifyArg(arg pgNotifyArg, wireArgs []any) (string, bool, error) {
 	}
 }
 
+const maxNotifyChannelBytes = 63
+
 func validateNotifyChannel(channel string) error {
 	if channel == "" {
 		return newError(sqlstateInvalidParameterValue, "channel name cannot be empty")
+	}
+	if len(channel) > maxNotifyChannelBytes {
+		return newError(sqlstateInvalidParameterValue, "channel name too long")
 	}
 	if !utf8.ValidString(channel) {
 		return newError(sqlstateCharacterNotInRepertoire, "channel name is not valid UTF-8")

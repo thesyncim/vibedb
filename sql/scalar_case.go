@@ -318,7 +318,7 @@ func (p *Parser) coerceCaseUnknownBoolean(expr *ScalarExpr) error {
 	if !ok {
 		return newInvalidTextRepresentationError(
 			p.lx.src, expr.Value.Pos, "boolean",
-			"invalid input syntax for type boolean",
+			"invalid input syntax for type boolean: \""+expr.Value.Text+"\"",
 		)
 	}
 	expr.Value.Kind = OperandBool

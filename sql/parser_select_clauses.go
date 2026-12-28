@@ -130,6 +130,16 @@ func (p *Parser) parseGroupBy() error {
 		// Plain element parsed before noticing a later GROUPING SETS / ROLLUP / CUBE / ().
 		if len(firstSets) == 1 && len(firstSets[0].keys) == 1 {
 			k := firstSets[0].keys[0]
+			if k.scalar != nil && scalarContinues(p.tok) {
+				expr, err := p.continueScalarExpression(k.scalar, scalarSelect)
+				if err != nil {
+					return err
+				}
+				if _, hasAgg := expr.dependencyKinds(); hasAgg {
+					return p.errAt(expr.Pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+				}
+				k.scalar = expr
+			}
 			if k.path != nil {
 				p.groupBy = append(p.groupBy, k.path)
 			} else if k.scalar != nil {
@@ -166,6 +176,16 @@ func (p *Parser) parseGroupBy() error {
 			}
 			if len(nextSets) == 1 && len(nextSets[0].keys) == 1 {
 				k := nextSets[0].keys[0]
+				if k.scalar != nil && scalarContinues(p.tok) {
+					expr, err := p.continueScalarExpression(k.scalar, scalarSelect)
+					if err != nil {
+						return err
+					}
+					if _, hasAgg := expr.dependencyKinds(); hasAgg {
+						return p.errAt(expr.Pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
+					}
+					k.scalar = expr
+				}
 				if k.path != nil {
 					p.groupBy = append(p.groupBy, k.path)
 				} else if k.scalar != nil {

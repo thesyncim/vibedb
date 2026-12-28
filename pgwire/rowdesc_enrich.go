@@ -1,6 +1,7 @@
 package pgwire
 
 import (
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
@@ -99,8 +100,19 @@ func (s *session) enrichResultColumns(cols []column, sqlText string, applyTyped 
 	// clause. A UNION may widen the output beyond the first branch's type.
 	if applyTyped && allowOID && len(cols) == len(sel.Columns) {
 		for i := range sel.Columns {
+			if sel.Columns[i].Agg == sqlast.AggCount {
+				cols[i].typ = typeInt8
+				continue
+			}
 			expr := sel.Columns[i].Scalar
-			if expr == nil || expr.Kind != sqlast.ScalarFunc || len(expr.Whens) != 1 {
+			if expr == nil {
+				continue
+			}
+			if expr.Kind == sqlast.ScalarAggregate && expr.Agg == sqlast.AggCount {
+				cols[i].typ = typeInt8
+				continue
+			}
+			if expr.Kind != sqlast.ScalarFunc || len(expr.Whens) != 1 {
 				continue
 			}
 			switch expr.Value.Text {
@@ -151,6 +163,22 @@ func (col *column) applyOrigin(origin colOrigin, allowOID, applyTyped bool) {
 			col.typ = origin.virtualType
 		}
 	}
+	if applyTyped && col.typ.oid == oidBPChar && col.bpcharWidth == 0 && origin.hasColInfo {
+		if w := parseBPCharWidth(origin.colInfo.SQLType); w > 0 {
+			col.bpcharWidth = w
+		}
+	}
+}
+
+func parseBPCharWidth(sqlType string) int32 {
+	if len(sqlType) < 9 || !eqFoldASCIIUpper(sqlType[:7], "BPCHAR(") || sqlType[len(sqlType)-1] != ')' {
+		return 0
+	}
+	n, err := strconv.Atoi(sqlType[7 : len(sqlType)-1])
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return int32(n)
 }
 
 func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dmlTable string, allowOID, applyTyped bool) {
@@ -251,6 +279,22 @@ func (c *rowDescCatalog) enrichSelect(cols []column, sel *sqlast.SelectStmt, dml
 						continue
 					}
 					ptr := appendColumnPointer(ptrBuf[:0], cols[k].name)
+					if entry, ok := c.lookupTableColumnBytes(src.tableIdx, ptr); ok {
+						expanded = append(expanded, colOrigin{
+							tableOID:   src.oid,
+							attrNum:    entry.attrNum,
+							colInfo:    entry.colInfo,
+							hasColInfo: entry.hasColInfo,
+						})
+					} else {
+						expanded = append(expanded, colOrigin{})
+					}
+				}
+			} else if src.tableIdx >= 0 && src.tableIdx < len(c.tables) && len(c.tables[src.tableIdx].Columns) > 0 {
+				var ptrBuf [128]byte
+				for _, tcol := range c.tables[src.tableIdx].Columns {
+					name := strings.TrimPrefix(tcol.Path, "/")
+					ptr := appendColumnPointer(ptrBuf[:0], name)
 					if entry, ok := c.lookupTableColumnBytes(src.tableIdx, ptr); ok {
 						expanded = append(expanded, colOrigin{
 							tableOID:   src.oid,

@@ -170,6 +170,32 @@ type notifyHub struct {
 	sessFree []uint32
 }
 
+func (h *notifyHub) queueUsage() float64 {
+	if h == nil {
+		return 0
+	}
+	snap := h.snap.Load()
+	if snap == nil {
+		return 0
+	}
+	maxQueued := 0
+	for _, sub := range snap.allSubs {
+		if !sub.notifyPending.Load() {
+			continue
+		}
+		sub.notifyMu.Lock()
+		n := len(sub.notifyQueue)
+		sub.notifyMu.Unlock()
+		if n > maxQueued {
+			maxQueued = n
+		}
+	}
+	if maxQueued == 0 {
+		return 0
+	}
+	return float64(maxQueued) / float64(maxSessionNotifyQueue)
+}
+
 func newNotifyHub() *notifyHub {
 	return &notifyHub{}
 }

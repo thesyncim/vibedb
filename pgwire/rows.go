@@ -141,10 +141,11 @@ var (
 
 // A column is one entry in a RowDescription.
 type column struct {
-	name     string
-	tableOID uint32
-	attrNum  int16
-	typ      columnType
+	name        string
+	tableOID    uint32
+	attrNum     int16
+	typ         columnType
+	bpcharWidth int32 // declared CHAR(n) width for text-format blank padding; 0 if unpadded
 }
 
 // columnsFor maps a statement's output schema onto wire columns.
