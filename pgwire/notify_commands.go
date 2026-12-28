@@ -65,12 +65,24 @@ func (s *session) commitTxNotifications() {
 				}
 			}
 		} else {
-			seen := make(map[queuedNotify]struct{}, len(pending))
-			for _, n := range pending {
-				if _, exists := seen[n]; exists {
+			slots := make([]uint32, pgNextPow2(len(pending)*2))
+			mask := len(slots) - 1
+			for i, n := range pending {
+				h := pgMixString(fnvOffset64, n.channel)
+				h = pgMixString(h^0xff, n.payload)
+				idx := int(pgMix64(h)) & mask
+				dup := false
+				for slots[idx] != 0 {
+					if pending[slots[idx]-1] == n {
+						dup = true
+						break
+					}
+					idx = (idx + 1) & mask
+				}
+				if dup {
 					continue
 				}
-				seen[n] = struct{}{}
+				slots[idx] = uint32(i + 1)
 				s.server.publishNotification(ctx, s.pid, n.channel, n.payload)
 			}
 		}

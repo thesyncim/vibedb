@@ -205,7 +205,11 @@ func (sh *reactorShard) nextTimeoutMS() int {
 			}
 		}
 	}
-	for _, rc := range sh.extra {
+	for i := range sh.extra.slots {
+		if !sh.extra.slots[i].used {
+			continue
+		}
+		rc := sh.extra.slots[i].val
 		if dl := rc.idleDeadlineNS; dl != 0 {
 			if dl <= nowNS {
 				return 0
@@ -243,7 +247,11 @@ func (sh *reactorShard) expireIdle() {
 			go sh.runWorker(rc, nil, true)
 		}
 	}
-	for _, rc := range sh.extra {
+	for i := range sh.extra.slots {
+		if !sh.extra.slots[i].used {
+			continue
+		}
+		rc := sh.extra.slots[i].val
 		if dl := rc.idleDeadlineNS; dl != 0 && nowNS >= dl {
 			sh.detachConn(rc)
 			go sh.runWorker(rc, nil, true)

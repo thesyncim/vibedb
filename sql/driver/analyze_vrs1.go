@@ -451,9 +451,9 @@ func computeVCS1Correlations(cols []storeio.VCS1ColSpec, rowCount uint64) []stor
 		}
 	}
 	var out []storeio.VCS1CorrEntry
-	seenA := make(map[uint64]struct{}, 256)
-	seenB := make(map[uint64]struct{}, 256)
-	seenPair := make(map[[2]uint64]struct{}, 512)
+	seenA := newUint64Set(256)
+	seenB := newUint64Set(256)
+	seenPair := newPairUint64Set(512)
 
 	for i := 0; i < len(cols); i++ {
 		ca := &cols[i]
@@ -465,9 +465,9 @@ func computeVCS1Correlations(cols []storeio.VCS1ColSpec, rowCount uint64) []stor
 			if cb.NullCount != 0 || uint64(len(cb.Values)) != rowCount {
 				continue
 			}
-			clear(seenA)
-			clear(seenB)
-			clear(seenPair)
+			seenA.reset()
+			seenB.reset()
+			seenPair.reset()
 			keysA := ca.Values
 			if len(ca.MCVKeys) == len(ca.Values) {
 				keysA = ca.MCVKeys
@@ -484,13 +484,13 @@ func computeVCS1Correlations(cols []storeio.VCS1ColSpec, rowCount uint64) []stor
 			pairCapped := false
 			for r := uint64(0); r < rowCount; r += stride {
 				ka, kb := keysA[r], keysB[r]
-				seenA[ka] = struct{}{}
-				seenB[kb] = struct{}{}
+				seenA.add(ka)
+				seenB.add(kb)
 				if !pairCapped {
-					if len(seenPair) >= vcs1CorrPairHashCap {
+					if seenPair.len() >= vcs1CorrPairHashCap {
 						pairCapped = true
 					} else {
-						seenPair[[2]uint64{ka, kb}] = struct{}{}
+						seenPair.add(ka, kb)
 					}
 				}
 				if numA && numB {
@@ -525,9 +525,9 @@ func computeVCS1Correlations(cols []storeio.VCS1ColSpec, rowCount uint64) []stor
 					corrMilli = int16(math.Round(r * 1000))
 				}
 			}
-			ndvA := uint64(len(seenA))
-			ndvB := uint64(len(seenB))
-			jointNDV := uint64(len(seenPair))
+			ndvA := uint64(seenA.len())
+			ndvB := uint64(seenB.len())
+			jointNDV := uint64(seenPair.len())
 			if pairCapped {
 				jointNDV = max(jointNDV, max(ndvA, ndvB))
 			}

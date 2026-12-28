@@ -1,7 +1,6 @@
 package driver
 
 import (
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -410,7 +409,7 @@ func populatePGConstraint(col *store.Table, snap *pgCatalogSnapshot) error {
 				conName = t.meta.CheckNames[j]
 			}
 			if conName == "" {
-				conName = fmt.Sprintf("%s_check_%d", t.name, j+1)
+				conName = t.name + "_check_" + strconv.Itoa(j+1)
 			}
 			conOID := snap.oids.oidFor("con:" + t.name + ":c:" + conName)
 			if err := emit(conOID, conName, "c", t.oid, 0, 0, " ", " ", " ", nil, nil); err != nil {
@@ -435,7 +434,7 @@ func populatePGAttrdef(col *store.Table, snap *pgCatalogSnapshot) error {
 				continue
 			}
 			seq++
-			oid := snap.oids.oidFor(fmt.Sprintf("attrdef:%s:%d", t.name, c.attnum))
+			oid := snap.oids.oidFor("attrdef:" + t.name + ":" + strconv.Itoa(int(c.attnum)))
 			w := newPGJSONBuilder(buf[:0])
 			w = w.RawUnchecked(`{"oid":`).Int(oid).
 				RawUnchecked(`,"adrelid":`).Int(t.oid).
@@ -554,7 +553,7 @@ func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 			for k, ptr := range pkPtrs {
 				cols[k] = columnNameFromPointer(ptr)
 			}
-			indexDef := fmt.Sprintf("CREATE UNIQUE INDEX %s_pkey ON public.%s (%s)", t.name, t.name, strings.Join(cols, ", "))
+			indexDef := "CREATE UNIQUE INDEX " + t.name + "_pkey ON public." + t.name + " (" + strings.Join(cols, ", ") + ")"
 			seq++
 			w := newPGJSONBuilder(buf[:0])
 			w = w.RawUnchecked(`{"schemaname":"public","tablename":`).String(t.name).
@@ -579,7 +578,7 @@ func populatePGIndexes(col *store.Table, snap *pgCatalogSnapshot) error {
 			if idx.Method != "" {
 				method = " USING " + idx.Method
 			}
-			indexDef := fmt.Sprintf("%s %s ON public.%s%s (%s)", prefix, idx.Name, t.name, method, strings.Join(cols, ", "))
+			indexDef := prefix + " " + idx.Name + " ON public." + t.name + method + " (" + strings.Join(cols, ", ") + ")"
 			seq++
 			w := newPGJSONBuilder(buf[:0])
 			w = w.RawUnchecked(`{"schemaname":"public","tablename":`).String(t.name).

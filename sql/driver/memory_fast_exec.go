@@ -31,43 +31,48 @@ var (
 // All scratch buffers are reusable so warm calls allocate 0 B/op, 0 allocs/op.
 // Zero unsafe and zero background goroutines are used. Not safe for concurrent
 // use on the same instance; give each connection or worker its own executor.
+type packedCacheEntry struct {
+	q  exprjit.PackedQuery
+	cp *exprjit.CompiledPacked
+}
+
 type MemoryFastExecutor struct {
-	jit        *query.TieredExprExecutor
-	cols       [exprjit.MaxCols][]int64
-	keysBuf    []int64
-	valsBuf    []int64
-	u64Buf     []uint64
-	partBuf    []uint64
-	rPartBuf   []uint64
-	rTSBuf     []int64
-	lDictBuf   [][]byte
-	rDictBuf   [][]byte
-	lCodeBuf   []uint32
-	rCodeBuf   []uint32
-	idxOut     []uint32
-	gSums      []int64
-	gCnts      []uint64
-	asofOut    []int32
-	minOut     []int64
-	maxOut     []int64
-	optNodes   []exprjit.Node
-	packedMap  map[exprjit.PackedQuery]*exprjit.CompiledPacked
-	wireProg   exprjit.Program
-	wireCols   [exprjit.MaxCols]int
-	radix      pipe.FastRadixScratch
-	rleSc      pipe.RLEGroupScratch
-	dictJoinSc pipe.DictJoinScratch
-	dphypSc    *query.HyperDPhypScratch
-	art        *index.ART
-	bff8       index.BinaryFuse8
-	bffSc      index.BinaryFuseScratch
-	dictMap    bytemap.Table[uint32]
-	xcrSc      codec.XCR1Scratch
-	frlSc      codec.FormulaScratch
-	hll        query.HLL16K
-	dd         query.DDSketch
-	winScratch query.ASOFWindowScratch
-	pax        paxExecCache
+	jit         *query.TieredExprExecutor
+	cols        [exprjit.MaxCols][]int64
+	keysBuf     []int64
+	valsBuf     []int64
+	u64Buf      []uint64
+	partBuf     []uint64
+	rPartBuf    []uint64
+	rTSBuf      []int64
+	lDictBuf    [][]byte
+	rDictBuf    [][]byte
+	lCodeBuf    []uint32
+	rCodeBuf    []uint32
+	idxOut      []uint32
+	gSums       []int64
+	gCnts       []uint64
+	asofOut     []int32
+	minOut      []int64
+	maxOut      []int64
+	optNodes    []exprjit.Node
+	packedCache []packedCacheEntry
+	wireProg    exprjit.Program
+	wireCols    [exprjit.MaxCols]int
+	radix       pipe.FastRadixScratch
+	rleSc       pipe.RLEGroupScratch
+	dictJoinSc  pipe.DictJoinScratch
+	dphypSc     *query.HyperDPhypScratch
+	art         *index.ART
+	bff8        index.BinaryFuse8
+	bffSc       index.BinaryFuseScratch
+	dictMap     bytemap.Table[uint32]
+	xcrSc       codec.XCR1Scratch
+	frlSc       codec.FormulaScratch
+	hll         query.HLL16K
+	dd          query.DDSketch
+	winScratch  query.ASOFWindowScratch
+	pax         paxExecCache
 }
 
 // NewMemoryFastExecutor constructs a reusable executor backed by a bounded
@@ -83,12 +88,13 @@ func (e *MemoryFastExecutor) Close() error {
 	if e == nil {
 		return nil
 	}
-	for k, cp := range e.packedMap {
-		if cp != nil {
-			cp.Release()
+	for i := range e.packedCache {
+		if e.packedCache[i].cp != nil {
+			e.packedCache[i].cp.Release()
 		}
-		delete(e.packedMap, k)
 	}
+	clear(e.packedCache)
+	e.packedCache = e.packedCache[:0]
 	e.pax.reset()
 	if e.jit == nil {
 		return nil
@@ -602,17 +608,20 @@ func (e *MemoryFastExecutor) EvalPackedColumnInto(
 		}
 		row += int(p.rows)
 	}
-	if e.packedMap == nil {
-		e.packedMap = make(map[exprjit.PackedQuery]*exprjit.CompiledPacked, 8)
+	var cp *exprjit.CompiledPacked
+	for i := range e.packedCache {
+		if e.packedCache[i].q == q {
+			cp = e.packedCache[i].cp
+			break
+		}
 	}
-	cp, ok := e.packedMap[q]
-	if !ok {
+	if cp == nil {
 		var err error
 		cp, err = exprjit.CompilePacked(q)
 		if err != nil {
 			return nil, false, err
 		}
-		e.packedMap[q] = cp
+		e.packedCache = append(e.packedCache, packedCacheEntry{q: q, cp: cp})
 	}
 	if q.Sink == exprjit.SinkFilterIndices {
 		if cap(e.idxOut) < m.count {

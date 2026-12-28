@@ -66,18 +66,20 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 		return result, err
 	}
 	defer targetRoot.Close()
-	collections := make(map[replication.RelationID]*durable.Table)
+	collections := newUint64Map[*durable.Table](len(catalog.ReplicatedShardStore.Relations))
 	var files []*os.File
 	defer func() {
-		for _, c := range collections {
-			resultErr = errors.Join(resultErr, c.Close())
+		for i := range collections.slots {
+			if collections.slots[i].used {
+				resultErr = errors.Join(resultErr, collections.slots[i].val.Close())
+			}
 		}
 		for _, f := range files {
 			resultErr = errors.Join(resultErr, f.Close())
 		}
 	}()
 	open := func(id replication.RelationID) (*durable.Table, error) {
-		if c := collections[id]; c != nil {
+		if c, ok := collections.get(uint64(id)); ok && c != nil {
 			return c, nil
 		}
 		if id == 0 || int(id) > len(catalog.ReplicatedShardStore.Relations) {
@@ -102,7 +104,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 		if err != nil {
 			return nil, err
 		}
-		collections[id] = c
+		collections.set(uint64(id), c)
 		return c, nil
 	}
 	var sourceDecoded catalogFileVibe
@@ -110,7 +112,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 		return result, errors.Join(err, ErrReplicatedSchemaDDLConflict)
 	}
 	sourceCatalog := catalogFile(sourceDecoded)
-	sourceToTarget := make(map[replication.RelationID]replication.RelationID, len(sourceCatalog.ReplicatedShardStore.Relations))
+	sourceToTarget := newUint64Map[replication.RelationID](len(sourceCatalog.ReplicatedShardStore.Relations))
 	var targetByTable bytemap.Table[replication.RelationID]
 	targetByTable.Reserve(len(catalog.ReplicatedShardStore.Relations))
 	for _, rel := range catalog.ReplicatedShardStore.Relations {
@@ -119,11 +121,11 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 	for ordinal, rel := range sourceCatalog.ReplicatedShardStore.Relations {
 		if ordinal == 0 && len(catalog.ReplicatedShardStore.Relations) > 0 {
 			// Ordinal 0 is always the base user table, even across ALTER TABLE RENAME TO.
-			sourceToTarget[replication.RelationID(rel.Relation)] = replication.RelationID(catalog.ReplicatedShardStore.Relations[0].Relation)
+			sourceToTarget.set(uint64(rel.Relation), replication.RelationID(catalog.ReplicatedShardStore.Relations[0].Relation))
 			continue
 		}
 		if targetID, ok := targetByTable.GetString(rel.Table); ok {
-			sourceToTarget[replication.RelationID(rel.Relation)] = targetID
+			sourceToTarget.set(uint64(rel.Relation), targetID)
 		}
 	}
 	var rowTransform schemaDDLTransform
@@ -205,7 +207,7 @@ func (a *ReplicatedApply) replaySchemaDDLShadowThrough(ctx context.Context, oper
 				for end < len(entry.Mutations) && entry.Mutations[end].Relation == entry.Mutations[first].Relation {
 					end++
 				}
-				targetRelID, surviving := sourceToTarget[entry.Mutations[first].Relation]
+				targetRelID, surviving := sourceToTarget.get(uint64(entry.Mutations[first].Relation))
 				if !surviving {
 					first = end
 					continue

@@ -77,13 +77,63 @@ func pgCatalogBaseOID(parts ...string) uint32 {
 	return pgCatalogMinOID + h%pgCatalogSpan
 }
 
+type pgCatalogOIDSlot struct {
+	oid uint32
+	key pgCatalogOIDKey
+}
+
 // pgCatalogOIDAlloc mirrors sql/driver's pgCatalogOIDAllocator without heap
 // allocations for catalogs up to 64 objects.
 type pgCatalogOIDAlloc struct {
 	inlineOIDs [64]uint32
 	inlineKeys [64]pgCatalogOIDKey
 	inlineLen  int
-	used       map[uint32]pgCatalogOIDKey
+	slots      []pgCatalogOIDSlot
+	usedCount  int
+}
+
+func (a *pgCatalogOIDAlloc) putSlot(oid uint32, key pgCatalogOIDKey) {
+	if len(a.slots) == 0 || (a.usedCount+1)*4 >= len(a.slots)*3 {
+		newCap := 256
+		if len(a.slots) > 0 {
+			newCap = len(a.slots) * 2
+		}
+		old := a.slots
+		a.slots = make([]pgCatalogOIDSlot, newCap)
+		a.usedCount = 0
+		for i := range old {
+			if old[i].oid != 0 {
+				a.putSlotNoGrow(old[i].oid, old[i].key)
+			}
+		}
+	}
+	a.putSlotNoGrow(oid, key)
+}
+
+func (a *pgCatalogOIDAlloc) putSlotNoGrow(oid uint32, key pgCatalogOIDKey) {
+	mask := len(a.slots) - 1
+	idx := int(pgMix64(uint64(oid))) & mask
+	for a.slots[idx].oid != 0 {
+		if a.slots[idx].oid == oid {
+			a.slots[idx].key = key
+			return
+		}
+		idx = (idx + 1) & mask
+	}
+	a.slots[idx] = pgCatalogOIDSlot{oid: oid, key: key}
+	a.usedCount++
+}
+
+func (a *pgCatalogOIDAlloc) lookupSlot(oid uint32) (pgCatalogOIDKey, bool) {
+	mask := len(a.slots) - 1
+	idx := int(pgMix64(uint64(oid))) & mask
+	for a.slots[idx].oid != 0 {
+		if a.slots[idx].oid == oid {
+			return a.slots[idx].key, true
+		}
+		idx = (idx + 1) & mask
+	}
+	return pgCatalogOIDKey{}, false
 }
 
 func (a *pgCatalogOIDAlloc) alloc(key pgCatalogOIDKey) uint32 {
@@ -101,7 +151,7 @@ func (a *pgCatalogOIDAlloc) alloc(key pgCatalogOIDKey) uint32 {
 		return 0
 	}
 	for {
-		if a.used == nil {
+		if a.slots == nil {
 			taken := false
 			for i := 0; i < a.inlineLen; i++ {
 				if a.inlineOIDs[i] == oid {
@@ -119,17 +169,20 @@ func (a *pgCatalogOIDAlloc) alloc(key pgCatalogOIDKey) uint32 {
 					a.inlineLen++
 					return oid
 				}
-				a.used = make(map[uint32]pgCatalogOIDKey, len(a.inlineOIDs)*2)
+				a.slots = make([]pgCatalogOIDSlot, 256)
+				a.usedCount = 0
 				for i := 0; i < a.inlineLen; i++ {
-					a.used[a.inlineOIDs[i]] = a.inlineKeys[i]
+					a.putSlotNoGrow(a.inlineOIDs[i], a.inlineKeys[i])
 				}
-				a.used[oid] = key
+				a.putSlotNoGrow(oid, key)
 				return oid
 			}
 		} else {
-			existing, taken := a.used[oid]
+			existing, taken := a.lookupSlot(oid)
 			if !taken || existing == key {
-				a.used[oid] = key
+				if !taken {
+					a.putSlot(oid, key)
+				}
 				return oid
 			}
 		}
@@ -151,6 +204,11 @@ type rowDescTableColIndex struct {
 	byPath  *bytemap.Table[uint32]
 }
 
+type viewOriginEntry struct {
+	cols []colOrigin
+	ok   bool
+}
+
 type rowDescCatalog struct {
 	session            *session
 	epoch              uint64
@@ -169,7 +227,7 @@ type rowDescCatalog struct {
 	viewsLoaded        bool
 	viewOIDs           []uint32
 	viewOIDDone        int
-	viewOrigins        map[int][]colOrigin
+	viewOrigins        []viewOriginEntry
 	alloc              pgCatalogOIDAlloc
 }
 
@@ -370,8 +428,8 @@ func (c *rowDescCatalog) viewOID(idx int) uint32 {
 // viewColumns answers the columns of a view: numbered in the view and typed by
 // the definition, as PostgreSQL records them when it creates the view.
 func (c *rowDescCatalog) viewColumns(idx, depth int) []colOrigin {
-	if out, ok := c.viewOrigins[idx]; ok {
-		return out
+	if idx < len(c.viewOrigins) && c.viewOrigins[idx].ok {
+		return c.viewOrigins[idx].cols
 	}
 	view := &c.views[idx]
 	var out []colOrigin
@@ -395,10 +453,10 @@ func (c *rowDescCatalog) viewColumns(idx, depth int) []colOrigin {
 			out[i].tableOID, out[i].attrNum = c.viewOID(idx), int16(i+1)
 		}
 	}
-	if c.viewOrigins == nil {
-		c.viewOrigins = make(map[int][]colOrigin)
+	if len(c.viewOrigins) <= idx {
+		c.viewOrigins = make([]viewOriginEntry, len(c.views))
 	}
-	c.viewOrigins[idx] = out
+	c.viewOrigins[idx] = viewOriginEntry{cols: out, ok: true}
 	return out
 }
 

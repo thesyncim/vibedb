@@ -245,7 +245,7 @@ func TestPGWireCorrelatedValueCancellationPublishesNoProtocolResultAndRecovers(t
 	c, server := connectSQLCatalogWithServer(t)
 	seedCorrelatedValueWire(t, c)
 	server.mu.Lock()
-	session := server.sessions[c.pid]
+	session := server.sessions.get(c.pid)
 	server.mu.Unlock()
 	if session == nil {
 		t.Fatal("correlated-value wire session is not registered")

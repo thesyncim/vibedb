@@ -526,7 +526,7 @@ func (s *stmt) collectCandidateRowLockPKs(
 				Source:   0,
 				Segments: segs,
 			},
-			Alias: fmt.Sprintf("__vibedb_lock_pk_%d", i),
+			Alias: "__vibedb_lock_pk_" + strconv.Itoa(i),
 		}
 	}
 	keySel.Columns = cols

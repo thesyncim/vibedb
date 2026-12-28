@@ -110,7 +110,7 @@ func (a *ReplicatedApply) newPointReadSessionInto(
 	}
 	state.filterSource = query.NewFileFilterSource(state)
 
-	var prepared map[*Prepared]struct{}
+	var prepared []*Prepared
 	if reuse != nil {
 		if reader.session.current != nil || reader.conn.open {
 			return nil, ErrCursorOpen

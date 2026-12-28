@@ -426,22 +426,22 @@ func (e *rangeIndexEntry) validateExcludeBatch(
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	var replacedDocIDs map[uint64]struct{}
+	var replacedDocIDs uint64Set
 	if len(replacedKeys) > 0 {
-		replacedDocIDs = make(map[uint64]struct{}, len(replacedKeys))
+		replacedDocIDs = newUint64Set(len(replacedKeys))
 		for _, k := range replacedKeys {
 			if id, ok := e.keyMap.Get(byteview.Bytes(k)); ok {
-				replacedDocIDs[id] = struct{}{}
+				replacedDocIDs.add(id)
 			}
 		}
 	}
 	if allowSelfKey {
 		for i := range seeds {
 			if id, ok := e.keyMap.Get(byteview.Bytes(seeds[i].key)); ok {
-				if replacedDocIDs == nil {
-					replacedDocIDs = make(map[uint64]struct{}, len(seeds))
+				if replacedDocIDs.len() == 0 {
+					replacedDocIDs.reserve(len(seeds))
 				}
-				replacedDocIDs[id] = struct{}{}
+				replacedDocIDs.add(id)
 			}
 		}
 	}
@@ -462,15 +462,12 @@ func (e *rangeIndexEntry) validateExcludeBatch(
 			continue
 		}
 		// 1. Check against committed PartitionedRangeIndex (sub-30ns SIMD!).
-		if len(replacedDocIDs) == 0 {
+		if replacedDocIDs.len() == 0 {
 			if _, conflict := e.partIdx.CheckExclude(partKey, dr, 0); conflict {
 				return fmt.Errorf("%w: conflicting key value violates exclusion constraint %q", ErrExclusionViolation, e.meta.Name)
 			}
-		} else if len(replacedDocIDs) == 1 {
-			var skipID uint64
-			for id := range replacedDocIDs {
-				skipID = id
-			}
+		} else if replacedDocIDs.len() == 1 {
+			skipID := replacedDocIDs.single()
 			if _, conflict := e.partIdx.CheckExclude(partKey, dr, skipID); conflict {
 				return fmt.Errorf("%w: conflicting key value violates exclusion constraint %q", ErrExclusionViolation, e.meta.Name)
 			}
@@ -478,7 +475,7 @@ func (e *rangeIndexEntry) validateExcludeBatch(
 			hits := e.partIdx.LookupOverlapInto(partKey, dr, e.overlapBuf[:0])
 			e.overlapBuf = hits
 			for _, cid := range hits {
-				if _, ignored := replacedDocIDs[cid]; !ignored {
+				if !replacedDocIDs.has(cid) {
 					return fmt.Errorf("%w: conflicting key value violates exclusion constraint %q", ErrExclusionViolation, e.meta.Name)
 				}
 			}
@@ -508,19 +505,19 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 	for _, e := range entries {
 		e.mu.Lock()
 		// Build set of docIDs masked by tx pending/deleted/truncated state.
-		var maskedDocIDs map[uint64]struct{}
+		var maskedDocIDs uint64Set
 		if state != nil && !state.truncated {
 			if state.writes.count() > 0 || len(staged) > 0 {
-				maskedDocIDs = make(map[uint64]struct{}, state.writes.count()+len(staged))
+				maskedDocIDs = newUint64Set(state.writes.count() + len(staged))
 				for wi := range state.writes.count() {
 					k, _ := state.writes.at(wi)
 					if id, ok := e.keyMap.Get(byteview.Bytes(k)); ok {
-						maskedDocIDs[id] = struct{}{}
+						maskedDocIDs.add(id)
 					}
 				}
 				for i := range staged {
 					if id, ok := e.keyMap.Get(byteview.Bytes(staged[i].key)); ok {
-						maskedDocIDs[id] = struct{}{}
+						maskedDocIDs.add(id)
 					}
 				}
 			}
@@ -566,7 +563,7 @@ func (d *database) validateTxExcludeLocked(tableName string, state *txTable, sta
 				hits := e.partIdx.LookupOverlapInto(pk, dr, e.overlapBuf[:0])
 				e.overlapBuf = hits
 				for _, cid := range hits {
-					if _, masked := maskedDocIDs[cid]; !masked {
+					if !maskedDocIDs.has(cid) {
 						return fmt.Errorf("%w: conflicting key value violates exclusion constraint %q", ErrExclusionViolation, e.meta.Name)
 					}
 				}

@@ -243,9 +243,11 @@ type Server struct {
 	catalogMeta       *catalogMetadataRegistry
 
 	mu            sync.Mutex
-	sessions      map[int32]*session
-	conns         map[net.Conn]struct{}
-	listeners     map[net.Listener]struct{}
+	sessions      pidSessionTable
+	connSlots     []net.Conn
+	connFree      []uint32
+	connCount     int
+	listeners     []net.Listener
 	state         serverLifecycleState
 	drainRevision uint64
 	nextPID       int32
@@ -376,9 +378,6 @@ func NewServerWithBackend(backend Backend, opts Options) (*Server, error) {
 		notifyBroker: broker,
 		notifyOrigin: origin,
 		catalogMeta:  newCatalogMetadataRegistry(),
-		sessions:     map[int32]*session{},
-		conns:        map[net.Conn]struct{}{},
-		listeners:    map[net.Listener]struct{}{},
 		reactors:     newReactorPool(defaultReactorShards(), opts.PinReactorCores, opts.UseIOUringReactor),
 	}
 	if broker != nil {
@@ -430,11 +429,12 @@ func (s *Server) Serve(l net.Listener) error {
 				return err
 			}
 		}
-		if !s.admitConnection(conn) {
+		slot, ok := s.admitConnection(conn)
+		if !ok {
 			_ = conn.Close()
 			continue
 		}
-		go s.serveAdmittedConnection(conn)
+		go s.serveAdmittedConnection(conn, slot)
 	}
 }
 
@@ -488,10 +488,8 @@ func (s *Server) BeginDrain() AdmissionDrainState {
 		s.state = serverDraining
 		s.drainRevision++
 	}
-	listeners := make([]net.Listener, 0, len(s.listeners))
-	for listener := range s.listeners {
-		listeners = append(listeners, listener)
-	}
+	listeners := make([]net.Listener, len(s.listeners))
+	copy(listeners, s.listeners)
 	s.mu.Unlock()
 	for _, listener := range listeners {
 		_ = listener.Close()
@@ -512,8 +510,8 @@ func (s *Server) admissionStateLocked() AdmissionDrainState {
 	return AdmissionDrainState{
 		Draining:          s.state >= serverDraining,
 		AdmissionDrained:  s.state >= serverAdmissionDrained,
-		ActiveConnections: uint32(len(s.conns)),
-		ActiveSessions:    uint32(len(s.sessions)),
+		ActiveConnections: uint32(s.connCount),
+		ActiveSessions:    uint32(s.sessions.len()),
 		Revision:          s.drainRevision,
 	}
 }
@@ -532,11 +530,12 @@ func (s *Server) ServeConn(conn net.Conn) {
 		}
 		return
 	}
-	if !s.admitConnection(conn) {
+	slot, ok := s.admitConnection(conn)
+	if !ok {
 		_ = conn.Close()
 		return
 	}
-	s.serveAdmittedConnection(conn)
+	s.serveAdmittedConnection(conn, slot)
 }
 
 // serveAdmittedConnection runs an admitted connection and reports its terminal
@@ -544,29 +543,29 @@ func (s *Server) ServeConn(conn net.Conn) {
 // released. The ordering is what makes OnError reentrant with Close: reporting
 // while this connection still contributed to wg would make Close wait for the
 // callback that was itself calling Close.
-func (s *Server) serveAdmittedConnection(conn net.Conn) {
-	s.serveAdmittedConnectionShard(conn, -1)
+func (s *Server) serveAdmittedConnection(conn net.Conn, slot uint32) {
+	s.serveAdmittedConnectionShard(conn, slot, -1)
 }
 
-func (s *Server) serveAdmittedConnectionShard(conn net.Conn, shardIdx int) {
-	err := s.serveConnShard(conn, shardIdx)
+func (s *Server) serveAdmittedConnectionShard(conn net.Conn, slot uint32, shardIdx int) {
+	err := s.serveConnShard(conn, slot, shardIdx)
 	if err != nil && s.opts.OnError != nil {
 		s.opts.OnError(err)
 	}
 }
 
 func (s *Server) serveConn(conn net.Conn) (err error) {
-	return s.serveConnShard(conn, -1)
+	return s.serveConnShard(conn, 0, -1)
 }
 
-func (s *Server) serveConnShard(conn net.Conn, shardIdx int) (err error) {
+func (s *Server) serveConnShard(conn net.Conn, connSlot uint32, shardIdx int) (err error) {
 	// Done was added by admitConnection. Declare it before the resource
 	// defers so LIFO ordering removes and closes the connection first.
 	defer s.wg.Done()
 	var sess *session
 	defer func() {
 		if sess == nil || !sess.handedOff {
-			s.releaseConnection(conn)
+			s.releaseConnection(connSlot)
 			_ = conn.Close()
 		}
 	}()
@@ -597,6 +596,7 @@ func (s *Server) serveConnShard(conn net.Conn, shardIdx int) (err error) {
 	}()
 	enableKeepAlive(conn)
 	sess = s.newSession(conn)
+	sess.connSlot = connSlot
 	if shardIdx >= 0 {
 		sess.preferredShardPlusOne = shardIdx + 1
 	}
@@ -642,18 +642,19 @@ func (s *Server) Close() error {
 	}
 	s.state = serverClosed
 	s.notifyClosed.Store(true)
-	listeners := make([]net.Listener, 0, len(s.listeners))
-	for l := range s.listeners {
-		listeners = append(listeners, l)
+	listeners := make([]net.Listener, len(s.listeners))
+	copy(listeners, s.listeners)
+	conns := make([]net.Conn, 0, s.connCount)
+	for _, conn := range s.connSlots {
+		if conn != nil {
+			conns = append(conns, conn)
+		}
 	}
-	conns := make([]net.Conn, 0, len(s.conns))
-	for conn := range s.conns {
-		conns = append(conns, conn)
-	}
-	sessions := make([]*session, 0, len(s.sessions))
-	for _, sess := range s.sessions {
+	sessions := make([]*session, 0, s.sessions.len())
+	s.sessions.forEach(func(sess *session) bool {
 		sessions = append(sessions, sess)
-	}
+		return true
+	})
 	s.mu.Unlock()
 
 	var err error
@@ -681,42 +682,72 @@ func (s *Server) Close() error {
 // connection by protocol design, a chance to reach a fully occupied server. It
 // cannot be a dedicated reserve because the packet type is unknown until after
 // admission and a startup read.
-func (s *Server) admitConnection(conn net.Conn) bool {
+func (s *Server) admitConnection(conn net.Conn) (uint32, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state != serverRunning {
-		return false
+		return 0, false
 	}
 	if s.opts.MaxConnections != UnlimitedConnections &&
-		len(s.conns) >= s.opts.MaxConnections+cancelRequestSlots {
-		return false
+		s.connCount >= s.opts.MaxConnections+cancelRequestSlots {
+		return 0, false
 	}
 	// Add while holding the same lock Close uses to cross into Wait. This
 	// prevents a ServeConn admitted concurrently with shutdown from calling
 	// WaitGroup.Add after Close has already begun waiting at a zero count.
 	s.wg.Add(1)
-	s.conns[conn] = struct{}{}
-	return true
+	var idx uint32
+	if n := len(s.connFree); n > 0 {
+		idx = s.connFree[n-1]
+		s.connFree = s.connFree[:n-1]
+		s.connSlots[idx] = conn
+	} else {
+		idx = uint32(len(s.connSlots))
+		s.connSlots = append(s.connSlots, conn)
+	}
+	s.connCount++
+	return idx + 1, true
 }
 
-func (s *Server) releaseConnection(conn net.Conn) {
+func (s *Server) releaseConnection(slot uint32) {
+	if slot == 0 {
+		return
+	}
 	s.mu.Lock()
-	delete(s.conns, conn)
+	idx := slot - 1
+	if int(idx) < len(s.connSlots) && s.connSlots[idx] != nil {
+		s.connSlots[idx] = nil
+		s.connFree = append(s.connFree, idx)
+		s.connCount--
+	}
 	s.mu.Unlock()
 }
 
-// transferConnToReactor atomically replaces orig with rc in s.conns, records
+// transferConnToReactor atomically replaces sess's slot with rc, records
 // sess.reactor, and takes a Server.wg reference so Server.Close() and
 // pg_terminate_backend always see rc without racing sess.conn.
-func (s *Server) transferConnToReactor(sess *session, orig, rc net.Conn) bool {
+func (s *Server) transferConnToReactor(sess *session, rc net.Conn) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.state != serverRunning {
 		return false
 	}
 	sess.reactor.Store(rc.(*reactorConn))
-	delete(s.conns, orig)
-	s.conns[rc] = struct{}{}
+	if sess.connSlot > 0 && int(sess.connSlot-1) < len(s.connSlots) {
+		s.connSlots[sess.connSlot-1] = rc
+	} else {
+		var idx uint32
+		if n := len(s.connFree); n > 0 {
+			idx = s.connFree[n-1]
+			s.connFree = s.connFree[:n-1]
+			s.connSlots[idx] = rc
+		} else {
+			idx = uint32(len(s.connSlots))
+			s.connSlots = append(s.connSlots, rc)
+		}
+		sess.connSlot = idx + 1
+		s.connCount++
+	}
 	s.wg.Add(1)
 	return true
 }
@@ -733,13 +764,26 @@ func (s *Server) addListener(l net.Listener) bool {
 	if s.state != serverRunning {
 		return false
 	}
-	s.listeners[l] = struct{}{}
+	for _, existing := range s.listeners {
+		if existing == l {
+			return true
+		}
+	}
+	s.listeners = append(s.listeners, l)
 	return true
 }
 
 func (s *Server) removeListener(l net.Listener) {
 	s.mu.Lock()
-	delete(s.listeners, l)
+	for i, existing := range s.listeners {
+		if existing == l {
+			last := len(s.listeners) - 1
+			s.listeners[i] = s.listeners[last]
+			s.listeners[last] = nil
+			s.listeners = s.listeners[:last]
+			break
+		}
+	}
 	s.mu.Unlock()
 	_ = l.Close()
 }
@@ -765,12 +809,12 @@ func (s *Server) register(sess *session) bool {
 		if s.nextPID <= 0 {
 			s.nextPID = 1
 		}
-		if _, taken := s.sessions[s.nextPID]; !taken {
+		if s.sessions.get(s.nextPID) == nil {
 			break
 		}
 	}
 	sess.pid = s.nextPID
-	s.sessions[sess.pid] = sess
+	s.sessions.set(sess.pid, sess)
 	s.live++
 	return true
 }
@@ -785,11 +829,12 @@ func (s *Server) admitRole(sess *session, limit int) bool {
 	defer s.mu.Unlock()
 	if limit >= 0 {
 		n := 0
-		for _, other := range s.sessions {
+		s.sessions.forEach(func(other *session) bool {
 			if other != sess && other.roleAdmitted && other.user == sess.user {
 				n++
 			}
-		}
+			return true
+		})
 		if n >= limit {
 			return false
 		}
@@ -804,8 +849,8 @@ func (s *Server) admitRole(sess *session, limit int) bool {
 func (s *Server) unregister(sess *session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.sessions[sess.pid] == sess {
-		delete(s.sessions, sess.pid)
+	if s.sessions.get(sess.pid) == sess {
+		s.sessions.delete(sess.pid)
 		s.live--
 	}
 }
@@ -816,7 +861,7 @@ func (s *Server) unregister(sess *session) {
 // backend keys.
 func (s *Server) cancelRequest(pid, secret int32) {
 	s.mu.Lock()
-	sess := s.sessions[pid]
+	sess := s.sessions.get(pid)
 	s.mu.Unlock()
 	if sess != nil && sess.secret == secret {
 		sess.cancel()
@@ -843,7 +888,7 @@ func (s *Server) cancelBackendByPID(callerUser string, pid int32) bool {
 		return false
 	}
 	s.mu.Lock()
-	target := s.sessions[pid]
+	target := s.sessions.get(pid)
 	s.mu.Unlock()
 	if !s.canSignalSession(callerUser, target) {
 		return false
@@ -860,7 +905,7 @@ func (s *Server) terminateBackendByPID(callerUser string, pid int32) bool {
 		return false
 	}
 	s.mu.Lock()
-	target := s.sessions[pid]
+	target := s.sessions.get(pid)
 	s.mu.Unlock()
 	if !s.canSignalSession(callerUser, target) {
 		return false
@@ -887,10 +932,11 @@ type sessionActivity struct {
 
 func (s *Server) activitySnapshot() []sessionActivity {
 	s.mu.Lock()
-	list := make([]*session, 0, len(s.sessions))
-	for _, sess := range s.sessions {
+	list := make([]*session, 0, s.sessions.len())
+	s.sessions.forEach(func(sess *session) bool {
 		list = append(list, sess)
-	}
+		return true
+	})
 	s.mu.Unlock()
 
 	out := make([]sessionActivity, 0, len(list))
@@ -950,8 +996,12 @@ func (s *Server) MetricsSnapshot() MetricsSnapshot {
 	}
 	if s.stmtStats != nil {
 		if tbl := s.stmtStats.table.Load(); tbl != nil {
-			out.StatementsTracked = uint64(len(tbl.entries))
-			for _, e := range tbl.entries {
+			out.StatementsTracked = uint64(tbl.count)
+			for i := range tbl.slots {
+				e := tbl.slots[i].entry
+				if e == nil {
+					continue
+				}
 				calls, totalNanos, _, _, rows := e.totals()
 				out.StatementCallsTotal += calls
 				if rows > 0 {

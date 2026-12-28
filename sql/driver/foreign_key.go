@@ -207,13 +207,13 @@ func collectCreateTableForeignKeys(ct *sqlast.CreateTableStmt) []sqlast.ForeignK
 			onUpdate: fk.OnUpdate,
 		}
 	}
-	seen := make(map[fkSignature]struct{}, len(ct.ForeignKeys))
+	seen := make([]fkSignature, 0, len(ct.ForeignKeys))
 	add := func(fk sqlast.ForeignKeyDef) {
 		sig := sigOf(fk)
-		if _, dup := seen[sig]; dup {
+		if slices.Contains(seen, sig) {
 			return
 		}
-		seen[sig] = struct{}{}
+		seen = append(seen, sig)
 		out = append(out, fk)
 	}
 	for _, fk := range ct.ForeignKeys {

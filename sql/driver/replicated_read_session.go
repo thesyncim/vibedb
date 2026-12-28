@@ -135,7 +135,7 @@ func (db *database) finishReplicatedReadSession(
 	reader *ReplicatedReadSession,
 	transaction *tx,
 	options query.ExecOptions,
-	prepared map[*Prepared]struct{},
+	prepared []*Prepared,
 ) *ReplicatedReadSession {
 	reader.conn.db = db
 	reader.conn.directWritesFenced = true
@@ -175,7 +175,7 @@ func (a *ReplicatedApply) newDataReadSessionInto(
 		options.Workers = driverQueryWorkers
 	}
 	reader := reuse
-	var prepared map[*Prepared]struct{}
+	var prepared []*Prepared
 	if reader == nil {
 		reader = &ReplicatedReadSession{}
 	} else {

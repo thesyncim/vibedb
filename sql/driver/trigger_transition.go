@@ -66,15 +66,14 @@ func (p *localTriggerPlan) prepareTransitions(ctx context.Context, m *tableMeta,
 		if err != nil {
 			return err
 		}
-		child := p.children[a.insert]
+		child := p.findChild(a.insert)
 		// A memory UPDATE may replace the rows and rebuild compiled checks.
 		// Reuse the child by immutable binding, and retire the stale AST key.
 		if child == nil {
-			for id, prior := range p.children {
-				if prior.binding == binding {
-					delete(p.children, id)
-					p.children[a.insert] = prior
-					child = prior
+			for i := range p.children {
+				if p.children[i].child.binding == binding {
+					p.children[i].insert = a.insert
+					child = p.children[i].child
 					break
 				}
 			}
@@ -82,7 +81,15 @@ func (p *localTriggerPlan) prepareTransitions(ctx context.Context, m *tableMeta,
 		if !target.hasStatementTriggers(ast.TriggerInsert) {
 			if child != nil {
 				child.step.Close()
-				delete(p.children, a.insert)
+				for i := range p.children {
+					if p.children[i].insert == a.insert {
+						last := len(p.children) - 1
+						p.children[i] = p.children[last]
+						p.children[last] = transitionChildEntry{}
+						p.children = p.children[:last]
+						break
+					}
+				}
 			}
 			return nil
 		}
@@ -95,12 +102,8 @@ func (p *localTriggerPlan) prepareTransitions(ctx context.Context, m *tableMeta,
 				step.Close()
 				return errTriggerShape
 			}
-			if p.children == nil {
-				p.children = make(map[*ast.Statement]*transitionChild)
-			}
-
 			child = &transitionChild{step: step, binding: binding}
-			p.children[a.insert] = child
+			p.children = append(p.children, transitionChildEntry{insert: a.insert, child: child})
 		}
 		child.step.transitionChild = target
 		child.stream = sqlstmt.RowStream[tableMeta]{}
@@ -114,7 +117,7 @@ func (p *localTriggerPlan) EndTransitionInsert(insert *ast.Statement) error {
 	if len(p.children) == 0 {
 		return nil
 	}
-	child := p.children[insert]
+	child := p.findChild(insert)
 	if child == nil {
 		return nil
 	}

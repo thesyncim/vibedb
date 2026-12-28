@@ -2207,7 +2207,7 @@ func TestNilServeInputsNeverEnterListenerOrConnectionAccounting(t *testing.T) {
 	}
 
 	srv.mu.Lock()
-	listeners, conns := len(srv.listeners), len(srv.conns)
+	listeners, conns := len(srv.listeners), srv.connCount
 	srv.mu.Unlock()
 	if listeners != 0 || conns != 0 {
 		t.Fatalf("nil endpoints entered accounting: %d listeners, %d connections",
@@ -2468,7 +2468,7 @@ func TestSlowPartialStartupSocketsHaveAHardAggregateBound(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		srv.mu.Lock()
-		n := len(srv.conns)
+		n := srv.connCount
 		srv.mu.Unlock()
 		if n == admitted {
 			break

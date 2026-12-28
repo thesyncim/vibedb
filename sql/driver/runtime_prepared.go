@@ -18,9 +18,44 @@ type Prepared struct {
 	// layout is the catalog/layout generation the statement was lowered
 	// against, or nil when the preparation is not provably reusable (made
 	// after its transaction changed the schema, or straddling a DDL publish).
-	layout    *catalogLayoutIdentity
-	tempEpoch uint64
-	closed    bool
+	layout      *catalogLayoutIdentity
+	tempEpoch   uint64
+	sessionSlot uint32
+	closed      bool
+}
+
+func (s *Session) addPrepared(p *Prepared) {
+	if s == nil || p == nil || s.hasPrepared(p) {
+		return
+	}
+	s.prepared = append(s.prepared, p)
+	p.sessionSlot = uint32(len(s.prepared))
+}
+
+func (s *Session) removePrepared(p *Prepared) {
+	if s == nil || p == nil || p.sessionSlot == 0 {
+		return
+	}
+	idx := int(p.sessionSlot - 1)
+	if idx < len(s.prepared) && s.prepared[idx] == p {
+		last := len(s.prepared) - 1
+		moved := s.prepared[last]
+		s.prepared[idx] = moved
+		s.prepared[last] = nil
+		s.prepared = s.prepared[:last]
+		if idx < len(s.prepared) {
+			moved.sessionSlot = uint32(idx + 1)
+		}
+	}
+	p.sessionSlot = 0
+}
+
+func (s *Session) hasPrepared(p *Prepared) bool {
+	if s == nil || p == nil || p.sessionSlot == 0 {
+		return false
+	}
+	idx := int(p.sessionSlot - 1)
+	return idx < len(s.prepared) && s.prepared[idx] == p
 }
 
 // pinLayout stamps the preparation reusable only when the published layout
@@ -549,8 +584,8 @@ func (p *Prepared) Close() error {
 			err = closeErr
 		}
 	}
-	if p.session != nil && p.session.prepared != nil {
-		delete(p.session.prepared, p)
+	if p.session != nil {
+		p.session.removePrepared(p)
 	}
 	p.closed = true
 	p.statement = nil

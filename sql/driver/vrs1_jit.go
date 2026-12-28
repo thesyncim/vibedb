@@ -33,7 +33,11 @@ var (
 	vrs1JITCache     *exprjit.CodeCache
 
 	vrs1PipelineMu    sync.RWMutex
-	vrs1PipelineCache = make(map[uint64]*exprjit.CompiledPipeline, 32)
+	vrs1PipelineCache [512]struct {
+		fp uint64
+		cp *exprjit.CompiledPipeline
+	}
+	vrs1PipelineCount int
 
 	vrs1PipelineScratchPool = memlife.NewPool[exprjit.PipelineScratch](func() *exprjit.PipelineScratch {
 		return exprjit.NewPipelineScratch(vrs1JITHashMinCap, 0)
@@ -76,25 +80,34 @@ func vrs1PipelineFingerprint(prog *exprjit.Program, sink exprjit.PipelineSinkKin
 // lookupOrCompileVRS1Pipeline returns a cached immutable CompiledPipeline for
 // spec/fp. When cached==false the caller must call cp.Release() after use.
 func lookupOrCompileVRS1Pipeline(spec exprjit.PipelineSpec, fp uint64) (cp *exprjit.CompiledPipeline, cached bool, err error) {
-	vrs1PipelineMu.RLock()
-	cp = vrs1PipelineCache[fp]
-	vrs1PipelineMu.RUnlock()
-	if cp != nil {
-		return cp, true, nil
+	if existing := lookupVRS1PipelineFast(fp); existing != nil {
+		return existing, true, nil
 	}
 	cp, err = exprjit.CompilePipeline(getVRS1JITCache(), spec)
 	if err != nil {
 		return nil, false, err
 	}
+	const mask = len(vrs1PipelineCache) - 1
+	idx := int(driverMix64(fp)) & mask
 	vrs1PipelineMu.Lock()
-	if existing := vrs1PipelineCache[fp]; existing != nil {
-		vrs1PipelineMu.Unlock()
-		cp.Release()
-		return existing, true, nil
-	}
-	if len(vrs1PipelineCache) < vrs1PipelineCacheMax {
-		vrs1PipelineCache[fp] = cp
-		cached = true
+	for {
+		slot := &vrs1PipelineCache[idx]
+		if slot.cp == nil {
+			if vrs1PipelineCount < vrs1PipelineCacheMax {
+				slot.fp = fp
+				slot.cp = cp
+				vrs1PipelineCount++
+				cached = true
+			}
+			break
+		}
+		if slot.fp == fp {
+			existing := slot.cp
+			vrs1PipelineMu.Unlock()
+			cp.Release()
+			return existing, true, nil
+		}
+		idx = (idx + 1) & mask
 	}
 	vrs1PipelineMu.Unlock()
 	return cp, cached, nil
@@ -102,8 +115,21 @@ func lookupOrCompileVRS1Pipeline(spec exprjit.PipelineSpec, fp uint64) (cp *expr
 
 // lookupVRS1PipelineFast checks the immutable cache with zero spec slice allocs.
 func lookupVRS1PipelineFast(fp uint64) *exprjit.CompiledPipeline {
+	const mask = len(vrs1PipelineCache) - 1
+	idx := int(driverMix64(fp)) & mask
 	vrs1PipelineMu.RLock()
-	cp := vrs1PipelineCache[fp]
+	var cp *exprjit.CompiledPipeline
+	for {
+		slot := vrs1PipelineCache[idx]
+		if slot.cp == nil {
+			break
+		}
+		if slot.fp == fp {
+			cp = slot.cp
+			break
+		}
+		idx = (idx + 1) & mask
+	}
 	vrs1PipelineMu.RUnlock()
 	return cp
 }

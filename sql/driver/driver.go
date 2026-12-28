@@ -156,7 +156,7 @@ const (
 // retains no goroutine or timer.
 var terminalRetirements struct {
 	sync.Mutex
-	pending map[*database]struct{}
+	pending []*database
 	running bool
 }
 
@@ -165,10 +165,16 @@ func (d *database) retainTerminal() {
 		return
 	}
 	terminalRetirements.Lock()
-	if terminalRetirements.pending == nil {
-		terminalRetirements.pending = make(map[*database]struct{})
+	found := false
+	for _, existing := range terminalRetirements.pending {
+		if existing == d {
+			found = true
+			break
+		}
 	}
-	terminalRetirements.pending[d] = struct{}{}
+	if !found {
+		terminalRetirements.pending = append(terminalRetirements.pending, d)
+	}
 	if !terminalRetirements.running {
 		terminalRetirements.running = true
 		go drainTerminalDatabases()
@@ -187,10 +193,7 @@ func drainTerminalDatabases() {
 			return
 		}
 		clear(databases)
-		databases = databases[:0]
-		for d := range terminalRetirements.pending {
-			databases = append(databases, d)
-		}
+		databases = append(databases[:0], terminalRetirements.pending...)
 		terminalRetirements.Unlock()
 
 		completedAny := false
@@ -200,7 +203,15 @@ func drainTerminalDatabases() {
 				continue
 			}
 			terminalRetirements.Lock()
-			delete(terminalRetirements.pending, d)
+			for i, existing := range terminalRetirements.pending {
+				if existing == d {
+					last := len(terminalRetirements.pending) - 1
+					terminalRetirements.pending[i] = terminalRetirements.pending[last]
+					terminalRetirements.pending[last] = nil
+					terminalRetirements.pending = terminalRetirements.pending[:last]
+					break
+				}
+			}
 			terminalRetirements.Unlock()
 			completedAny = true
 		}

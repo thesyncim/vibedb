@@ -85,8 +85,13 @@ func (c *conn) triggerTargetLocked(m *query.DMLStatement) bool {
 
 // Cache the compiled insert on the owning prepared statement. Do not retain
 // row values or cancellation contexts between calls.
+type transitionChildEntry struct {
+	insert *ast.Statement
+	child  *transitionChild
+}
+
 type localTriggerPlan struct {
-	children map[*ast.Statement]*transitionChild
+	children []transitionChildEntry
 	// aggregates is the frame in use. eventFrames keep the transition rows of
 	// each of the statement's events apart, and warm across executions.
 	aggregates  *TransitionAggregates
@@ -100,8 +105,17 @@ type localTriggerPlan struct {
 	exception   *triggerExceptionMarks
 }
 
+func (p *localTriggerPlan) findChild(insert *ast.Statement) *transitionChild {
+	for i := range p.children {
+		if p.children[i].insert == insert {
+			return p.children[i].child
+		}
+	}
+	return nil
+}
+
 func (p *localTriggerPlan) emit(insert *ast.Statement, text string, args []any) error {
-	if scoped := p.children[insert]; scoped != nil {
+	if scoped := p.findChild(insert); scoped != nil {
 		if err := scoped.stream.Start(p.ctx); err != nil {
 			return err
 		}

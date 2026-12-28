@@ -400,11 +400,11 @@ func alignedBucket(keyNum, interval int64) (start, end int64, ok bool) {
 func autoChildTableName(parent string, bucketStart int64) string {
 	if bucketStart < 0 {
 		if bucketStart == math.MinInt64 {
-			return fmt.Sprintf("%s_p_min", parent)
+			return parent + "_p_min"
 		}
-		return fmt.Sprintf("%s_p_m%d", parent, -bucketStart)
+		return parent + "_p_m" + strconv.FormatInt(-bucketStart, 10)
 	}
-	return fmt.Sprintf("%s_p_%d", parent, bucketStart)
+	return parent + "_p_" + strconv.FormatInt(bucketStart, 10)
 }
 
 func parsePartitionCutoff(op *sqlast.Operand, p *tablePartitionMeta) (cutoffNum int64, cutoffStr string, isNum bool, err error) {

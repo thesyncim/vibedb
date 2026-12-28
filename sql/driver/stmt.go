@@ -253,8 +253,8 @@ func (s *stmt) Close() error {
 	}
 	s.closed = true
 	if s.triggerPlan != nil {
-		for _, child := range s.triggerPlan.children {
-			child.step.Close()
+		for _, entry := range s.triggerPlan.children {
+			entry.child.step.Close()
 		}
 		for _, step := range s.triggerPlan.steps {
 			step.Close()

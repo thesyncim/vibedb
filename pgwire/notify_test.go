@@ -473,7 +473,7 @@ func TestNotifySlowAndDisconnectedListener(t *testing.T) {
 
 	srv.notifyHub.mu.RLock()
 	chCount := srv.notifyHub.channels.Len()
-	sessCount := len(srv.notifyHub.bySess)
+	sessCount := srv.notifyHub.bySess.len()
 	srv.notifyHub.mu.RUnlock()
 	if chCount != 0 || sessCount != 0 {
 		t.Fatalf("notifyHub leaked entries after disconnect: channels=%d sessions=%d", chCount, sessCount)

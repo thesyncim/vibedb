@@ -1,8 +1,8 @@
 package driver
 
 import (
-	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/store"
@@ -117,7 +117,7 @@ func (t *pgCatalogTableSnap) checkConstraintNameAt(j int) string {
 	if j < len(t.meta.CheckNames) && t.meta.CheckNames[j] != "" {
 		return t.meta.CheckNames[j]
 	}
-	return fmt.Sprintf("%s_check_%d", t.name, j+1)
+	return t.name + "_check_" + strconv.Itoa(j+1)
 }
 
 func populateInfoSchemaTables(col *store.Table, snap *pgCatalogSnapshot) error {
