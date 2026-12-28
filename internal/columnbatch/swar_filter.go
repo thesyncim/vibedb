@@ -104,8 +104,19 @@ func prepareU32Dst(dst []uint32, extra int) ([]uint32, int) {
 // Uses branchless L1-resident LUT compaction whenever 8 slots are available.
 func emitMask8U32(out []uint32, pos int, base uint32, mask uint8) int {
 	if pos+8 <= len(out) {
-		off := &compressOffsets8[mask]
 		d := out[pos : pos+8 : pos+8]
+		if mask == 0xff {
+			d[0] = base
+			d[1] = base + 1
+			d[2] = base + 2
+			d[3] = base + 3
+			d[4] = base + 4
+			d[5] = base + 5
+			d[6] = base + 6
+			d[7] = base + 7
+			return pos + 8
+		}
+		off := &compressOffsets8[mask]
 		d[0] = base + uint32(off[0])
 		d[1] = base + uint32(off[1])
 		d[2] = base + uint32(off[2])
@@ -221,6 +232,24 @@ func (ci *stripeColInfo) swarFilterPacked(
 				mask &^= binary.LittleEndian.Uint64(ci.nullData[w*8 : w*8+8])
 			}
 			if mask == 0 {
+				continue
+			}
+			if mask == ^uint64(0) && pos+64 <= len(out) {
+				base := uint32(w << 6)
+				d := out[pos : pos+64 : pos+64]
+				for k := 0; k < 64; k += 8 {
+					b := base + uint32(k)
+					w8 := d[k : k+8 : k+8]
+					w8[0] = b
+					w8[1] = b + 1
+					w8[2] = b + 2
+					w8[3] = b + 3
+					w8[4] = b + 4
+					w8[5] = b + 5
+					w8[6] = b + 6
+					w8[7] = b + 7
+				}
+				pos += 64
 				continue
 			}
 			pos = emitMask64U32(out, pos, uint32(w<<6), mask)

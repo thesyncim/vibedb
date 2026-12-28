@@ -93,9 +93,11 @@ func (e *StreamDictEncoder) Reset(maxEntries int) {
 	}
 	e.maxEntries = maxEntries
 	e.generation = 0
+	if len(e.ends) > 0 {
+		clear(e.slots)
+	}
 	e.data = e.data[:0]
 	e.ends = e.ends[:0]
-	clear(e.slots)
 }
 
 // Generation returns the number of frames successfully emitted so far.
@@ -229,7 +231,7 @@ func (e *StreamDictEncoder) intern(raw []byte) (uint32, bool) {
 			if id > 0 {
 				s = e.ends[id-1]
 			}
-			if bytes.Equal(e.data[s:e.ends[id]], raw) {
+			if equalBytesFast(e.data[s:e.ends[id]], raw) {
 				return id, true
 			}
 			slot = (slot + 1) & mask
@@ -791,6 +793,32 @@ func unpackBitPackedU32(dst []uint32, src []byte, width uint8, maxExclusive uint
 		}
 	}
 	return nil
+}
+
+func equalBytesFast(a, b []byte) bool {
+	n := len(b)
+	if len(a) != n {
+		return false
+	}
+	switch {
+	case n >= 8 && n <= 16:
+		return binary.LittleEndian.Uint64(a) == binary.LittleEndian.Uint64(b) &&
+			binary.LittleEndian.Uint64(a[n-8:]) == binary.LittleEndian.Uint64(b[n-8:])
+	case n > 16 && n <= 32:
+		return binary.LittleEndian.Uint64(a) == binary.LittleEndian.Uint64(b) &&
+			binary.LittleEndian.Uint64(a[8:]) == binary.LittleEndian.Uint64(b[8:]) &&
+			binary.LittleEndian.Uint64(a[n-16:]) == binary.LittleEndian.Uint64(b[n-16:]) &&
+			binary.LittleEndian.Uint64(a[n-8:]) == binary.LittleEndian.Uint64(b[n-8:])
+	case n >= 4 && n < 8:
+		return binary.LittleEndian.Uint32(a) == binary.LittleEndian.Uint32(b) &&
+			binary.LittleEndian.Uint32(a[n-4:]) == binary.LittleEndian.Uint32(b[n-4:])
+	case n == 0:
+		return true
+	case n < 4:
+		return a[0] == b[0] && a[n/2] == b[n/2] && a[n-1] == b[n-1]
+	default:
+		return bytes.Equal(a, b)
+	}
 }
 
 func streamDictHash64(data []byte) uint64 {

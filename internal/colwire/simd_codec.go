@@ -287,34 +287,100 @@ func forDeltaDecodeInto[T ~int64 | ~uint64](dst []T, src []byte, count int, scra
 	cur := base
 	switch bw {
 	case 8:
-		for i, b := range packed[:deltas] {
-			z := uint64(b)
+		p := packed[:deltas]
+		d := dst[1 : 1+deltas]
+		i := 0
+		for ; i+4 <= deltas; i += 4 {
+			w := binary.LittleEndian.Uint32(p[i : i+4])
+			z0 := uint64(w & 0xff)
+			z1 := uint64((w >> 8) & 0xff)
+			z2 := uint64((w >> 16) & 0xff)
+			z3 := uint64(w >> 24)
+			d0 := uint64(int64(z0>>1) ^ -int64(z0&1))
+			d1 := uint64(int64(z1>>1) ^ -int64(z1&1))
+			d2 := uint64(int64(z2>>1) ^ -int64(z2&1))
+			d3 := uint64(int64(z3>>1) ^ -int64(z3&1))
+			p01 := d0 + d1
+			p23 := d2 + d3
+			dw := d[i : i+4 : i+4]
+			dw[0] = T(cur + d0)
+			dw[1] = T(cur + p01)
+			dw[2] = T(cur + p01 + d2)
+			cur += p01 + p23
+			dw[3] = T(cur)
+		}
+		for ; i < deltas; i++ {
+			z := uint64(p[i])
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = T(cur)
+			d[i] = T(cur)
 		}
 		return dst, scratch, true
 	case 16:
 		_ = packed[deltas*2-1]
-		for i := range deltas {
+		d := dst[1 : 1+deltas]
+		i := 0
+		for ; i+4 <= deltas; i += 4 {
+			w := binary.LittleEndian.Uint64(packed[i*2 : i*2+8])
+			z0 := w & 0xffff
+			z1 := (w >> 16) & 0xffff
+			z2 := (w >> 32) & 0xffff
+			z3 := w >> 48
+			d0 := uint64(int64(z0>>1) ^ -int64(z0&1))
+			d1 := uint64(int64(z1>>1) ^ -int64(z1&1))
+			d2 := uint64(int64(z2>>1) ^ -int64(z2&1))
+			d3 := uint64(int64(z3>>1) ^ -int64(z3&1))
+			p01 := d0 + d1
+			p23 := d2 + d3
+			dw := d[i : i+4 : i+4]
+			dw[0] = T(cur + d0)
+			dw[1] = T(cur + p01)
+			dw[2] = T(cur + p01 + d2)
+			cur += p01 + p23
+			dw[3] = T(cur)
+		}
+		for ; i < deltas; i++ {
 			z := uint64(binary.LittleEndian.Uint16(packed[i*2:]))
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = T(cur)
+			d[i] = T(cur)
 		}
 		return dst, scratch, true
 	case 32:
 		_ = packed[deltas*4-1]
-		for i := range deltas {
+		d := dst[1 : 1+deltas]
+		i := 0
+		for ; i+4 <= deltas; i += 4 {
+			w0 := binary.LittleEndian.Uint64(packed[i*4 : i*4+8])
+			w1 := binary.LittleEndian.Uint64(packed[i*4+8 : i*4+16])
+			z0 := w0 & 0xffffffff
+			z1 := w0 >> 32
+			z2 := w1 & 0xffffffff
+			z3 := w1 >> 32
+			d0 := uint64(int64(z0>>1) ^ -int64(z0&1))
+			d1 := uint64(int64(z1>>1) ^ -int64(z1&1))
+			d2 := uint64(int64(z2>>1) ^ -int64(z2&1))
+			d3 := uint64(int64(z3>>1) ^ -int64(z3&1))
+			p01 := d0 + d1
+			p23 := d2 + d3
+			dw := d[i : i+4 : i+4]
+			dw[0] = T(cur + d0)
+			dw[1] = T(cur + p01)
+			dw[2] = T(cur + p01 + d2)
+			cur += p01 + p23
+			dw[3] = T(cur)
+		}
+		for ; i < deltas; i++ {
 			z := uint64(binary.LittleEndian.Uint32(packed[i*4:]))
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = T(cur)
+			d[i] = T(cur)
 		}
 		return dst, scratch, true
 	case 64:
 		_ = packed[deltas*8-1]
+		d := dst[1 : 1+deltas]
 		for i := range deltas {
 			z := binary.LittleEndian.Uint64(packed[i*8:])
 			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = T(cur)
+			d[i] = T(cur)
 		}
 		return dst, scratch, true
 	}
@@ -322,17 +388,43 @@ func forDeltaDecodeInto[T ~int64 | ~uint64](dst []T, src []byte, count int, scra
 		mask := (uint64(1) << bw) - 1
 		var bitPos uint64
 		srcLen := len(packed)
+		d := dst[1 : 1+deltas]
 		i := 0
-		for i < deltas {
-			bytePos := int(bitPos >> 3)
-			if bytePos+8 > srcLen {
-				break
+		if srcLen >= 8 {
+			bitLimit := uint64(srcLen-7) << 3
+			bwU := uint64(bw)
+			bw2 := bwU * 2
+			bw3 := bwU * 3
+			bw4 := bwU * 4
+			for ; i+4 <= deltas && bitPos+bw3 < bitLimit; i += 4 {
+				bp0 := bitPos
+				bp1 := bitPos + bwU
+				bp2 := bitPos + bw2
+				bp3 := bitPos + bw3
+				bitPos += bw4
+				z0 := (binary.LittleEndian.Uint64(packed[bp0>>3:]) >> uint(bp0&7)) & mask
+				z1 := (binary.LittleEndian.Uint64(packed[bp1>>3:]) >> uint(bp1&7)) & mask
+				z2 := (binary.LittleEndian.Uint64(packed[bp2>>3:]) >> uint(bp2&7)) & mask
+				z3 := (binary.LittleEndian.Uint64(packed[bp3>>3:]) >> uint(bp3&7)) & mask
+				d0 := uint64(int64(z0>>1) ^ -int64(z0&1))
+				d1 := uint64(int64(z1>>1) ^ -int64(z1&1))
+				d2 := uint64(int64(z2>>1) ^ -int64(z2&1))
+				d3 := uint64(int64(z3>>1) ^ -int64(z3&1))
+				p01 := d0 + d1
+				p23 := d2 + d3
+				dw := d[i : i+4 : i+4]
+				dw[0] = T(cur + d0)
+				dw[1] = T(cur + p01)
+				dw[2] = T(cur + p01 + d2)
+				cur += p01 + p23
+				dw[3] = T(cur)
 			}
-			z := (binary.LittleEndian.Uint64(packed[bytePos:]) >> uint(bitPos&7)) & mask
-			cur += uint64(int64(z>>1) ^ -int64(z&1))
-			dst[i+1] = T(cur)
-			bitPos += uint64(bw)
-			i++
+			for ; i < deltas && bitPos < bitLimit; i++ {
+				z := (binary.LittleEndian.Uint64(packed[bitPos>>3:]) >> uint(bitPos&7)) & mask
+				cur += uint64(int64(z>>1) ^ -int64(z&1))
+				d[i] = T(cur)
+				bitPos += bwU
+			}
 		}
 		for ; i < deltas; i++ {
 			bytePos := int(bitPos >> 3)
@@ -548,7 +640,28 @@ func bitpackEncodeU64Unchecked(out []byte, vals []uint64, bw uint8) {
 	var accBits uint8
 	pos := 0
 	outLen := len(out)
-	for _, v := range vals {
+	fastLimit := outLen - 8
+	i := 0
+	for ; i < len(vals) && pos <= fastLimit; i++ {
+		v := vals[i]
+		acc |= v << accBits
+		total := accBits + bw
+		if total >= 64 {
+			binary.LittleEndian.PutUint64(out[pos:], acc)
+			pos += 8
+			rem := total - 64
+			if rem > 0 {
+				acc = v >> (bw - rem)
+			} else {
+				acc = 0
+			}
+			accBits = rem
+			continue
+		}
+		accBits = total
+	}
+	for ; i < len(vals); i++ {
+		v := vals[i]
 		acc |= v << accBits
 		total := accBits + bw
 		if total >= 64 {
@@ -573,7 +686,6 @@ func bitpackEncodeU64Unchecked(out []byte, vals []uint64, bw uint8) {
 		}
 		accBits = total
 		if accBits >= 8 && pos+8 <= outLen {
-			// Accumulate until >=64 bits when 8 bytes remain for one LE word store.
 			continue
 		}
 		for accBits >= 8 {

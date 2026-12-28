@@ -160,8 +160,29 @@ func (pci *stripeColInfo) emitSemiAntiPairsRange(start, end int, dst []JoinPair)
 		return dst
 	}
 	if !pci.hasNulls {
-		for pr := start; pr < end; pr++ {
-			dst = append(dst, JoinPair{ProbeRow: uint32(pr)})
+		n := end - start
+		pos := len(dst)
+		need := pos + n
+		if cap(dst) < need {
+			grown := make([]JoinPair, need)
+			copy(grown, dst)
+			dst = grown
+		} else {
+			dst = dst[:need]
+		}
+		d := dst[pos:need]
+		base := uint32(start)
+		i := 0
+		for ; i+4 <= n; i += 4 {
+			w := d[i : i+4 : i+4]
+			b := base + uint32(i)
+			w[0] = JoinPair{ProbeRow: b}
+			w[1] = JoinPair{ProbeRow: b + 1}
+			w[2] = JoinPair{ProbeRow: b + 2}
+			w[3] = JoinPair{ProbeRow: b + 3}
+		}
+		for ; i < n; i++ {
+			d[i] = JoinPair{ProbeRow: base + uint32(i)}
 		}
 		return dst
 	}

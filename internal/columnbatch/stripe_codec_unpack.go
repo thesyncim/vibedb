@@ -4,6 +4,31 @@ import (
 	"encoding/binary"
 )
 
+var (
+	// deltaBW1Prefix holds cumulative popcounts for each byte of 1-bit deltas (2 KiB, L1-resident).
+	deltaBW1Prefix = func() (t [256][8]uint8) {
+		for b := range 256 {
+			var acc uint8
+			for k := range 8 {
+				acc += uint8((b >> uint(k)) & 1)
+				t[b][k] = acc
+			}
+		}
+		return t
+	}()
+	// deltaBW2Prefix holds cumulative sums for each byte of 2-bit deltas (1 KiB, L1-resident).
+	deltaBW2Prefix = func() (t [256][4]uint8) {
+		for b := range 256 {
+			var acc uint8
+			for k := range 4 {
+				acc += uint8((b >> uint(k*2)) & 3)
+				t[b][k] = acc
+			}
+		}
+		return t
+	}()
+)
+
 func unpackFORInt64(dst []int64, packed []byte, base int64, bw int) {
 	n := len(dst)
 	if n == 0 {
@@ -25,14 +50,38 @@ func unpackFORInt64(dst []int64, packed []byte, base int64, bw int) {
 			for g := 0; g < groups; g++ {
 				w := uint64(binary.LittleEndian.Uint32(packed[g*4 : g*4+4]))
 				d := dst[g*32 : g*32+32 : g*32+32]
-				for k := range 8 {
-					s := k * 4
-					b := w >> uint(s)
-					d[s] = int64(baseU + (b & 1))
-					d[s+1] = int64(baseU + ((b >> 1) & 1))
-					d[s+2] = int64(baseU + ((b >> 2) & 1))
-					d[s+3] = int64(baseU + ((b >> 3) & 1))
-				}
+				d[0] = int64(baseU + (w & 1))
+				d[1] = int64(baseU + ((w >> 1) & 1))
+				d[2] = int64(baseU + ((w >> 2) & 1))
+				d[3] = int64(baseU + ((w >> 3) & 1))
+				d[4] = int64(baseU + ((w >> 4) & 1))
+				d[5] = int64(baseU + ((w >> 5) & 1))
+				d[6] = int64(baseU + ((w >> 6) & 1))
+				d[7] = int64(baseU + ((w >> 7) & 1))
+				d[8] = int64(baseU + ((w >> 8) & 1))
+				d[9] = int64(baseU + ((w >> 9) & 1))
+				d[10] = int64(baseU + ((w >> 10) & 1))
+				d[11] = int64(baseU + ((w >> 11) & 1))
+				d[12] = int64(baseU + ((w >> 12) & 1))
+				d[13] = int64(baseU + ((w >> 13) & 1))
+				d[14] = int64(baseU + ((w >> 14) & 1))
+				d[15] = int64(baseU + ((w >> 15) & 1))
+				d[16] = int64(baseU + ((w >> 16) & 1))
+				d[17] = int64(baseU + ((w >> 17) & 1))
+				d[18] = int64(baseU + ((w >> 18) & 1))
+				d[19] = int64(baseU + ((w >> 19) & 1))
+				d[20] = int64(baseU + ((w >> 20) & 1))
+				d[21] = int64(baseU + ((w >> 21) & 1))
+				d[22] = int64(baseU + ((w >> 22) & 1))
+				d[23] = int64(baseU + ((w >> 23) & 1))
+				d[24] = int64(baseU + ((w >> 24) & 1))
+				d[25] = int64(baseU + ((w >> 25) & 1))
+				d[26] = int64(baseU + ((w >> 26) & 1))
+				d[27] = int64(baseU + ((w >> 27) & 1))
+				d[28] = int64(baseU + ((w >> 28) & 1))
+				d[29] = int64(baseU + ((w >> 29) & 1))
+				d[30] = int64(baseU + ((w >> 30) & 1))
+				d[31] = int64(baseU + (w >> 31))
 			}
 			i = groups << 5
 		}
@@ -255,33 +304,19 @@ func unpackDeltaInt64(dst []int64, packed []byte, first, minDelta int64, bw int)
 			step6 := step4 + step2
 			step7 := step4 + step3
 			step8 := step4 + step4
+			lut := &deltaBW1Prefix
 			for bi := 0; bi < fullBytes; bi++ {
-				b := uint64(packed[bi])
+				ps := &lut[packed[bi]]
 				j := bi << 3
-				b0 := b & 1
-				b1 := (b >> 1) & 1
-				b2 := (b >> 2) & 1
-				b3 := (b >> 3) & 1
-				b4 := (b >> 4) & 1
-				b5 := (b >> 5) & 1
-				b6 := (b >> 6) & 1
-				b7 := b >> 7
-				p01 := b0 + b1
-				p23 := b2 + b3
-				p45 := b4 + b5
-				p67 := b6 + b7
-				p03 := p01 + p23
-				p05 := p03 + p45
-				p07 := p05 + p67
 				d := out[j : j+8 : j+8]
-				d[0] = int64(prev + step + b0)
-				d[1] = int64(prev + step2 + p01)
-				d[2] = int64(prev + step3 + p01 + b2)
-				d[3] = int64(prev + step4 + p03)
-				d[4] = int64(prev + step5 + p03 + b4)
-				d[5] = int64(prev + step6 + p05)
-				d[6] = int64(prev + step7 + p05 + b6)
-				prev += step8 + p07
+				d[0] = int64(prev + step + uint64(ps[0]))
+				d[1] = int64(prev + step2 + uint64(ps[1]))
+				d[2] = int64(prev + step3 + uint64(ps[2]))
+				d[3] = int64(prev + step4 + uint64(ps[3]))
+				d[4] = int64(prev + step5 + uint64(ps[4]))
+				d[5] = int64(prev + step6 + uint64(ps[5]))
+				d[6] = int64(prev + step7 + uint64(ps[6]))
+				prev += step8 + uint64(ps[7])
 				d[7] = int64(prev)
 			}
 		}
@@ -302,20 +337,15 @@ func unpackDeltaInt64(dst []int64, packed []byte, first, minDelta int64, bw int)
 			step2 := step + step
 			step3 := step2 + step
 			step4 := step2 + step2
+			lut := &deltaBW2Prefix
 			for bi := 0; bi < fullBytes; bi++ {
-				b := uint64(packed[bi])
+				ps := &lut[packed[bi]]
 				j := bi << 2
-				s0 := b & 3
-				s1 := (b >> 2) & 3
-				s2 := (b >> 4) & 3
-				s3 := b >> 6
-				p01 := s0 + s1
-				p23 := s2 + s3
 				d := out[j : j+4 : j+4]
-				d[0] = int64(prev + step + s0)
-				d[1] = int64(prev + step2 + p01)
-				d[2] = int64(prev + step3 + p01 + s2)
-				prev += step4 + p01 + p23
+				d[0] = int64(prev + step + uint64(ps[0]))
+				d[1] = int64(prev + step2 + uint64(ps[1]))
+				d[2] = int64(prev + step3 + uint64(ps[2]))
+				prev += step4 + uint64(ps[3])
 				d[3] = int64(prev)
 			}
 		}
@@ -578,14 +608,38 @@ func unpackUint32(dst []uint32, packed []byte, bw int) {
 			for g := 0; g < groups; g++ {
 				w := binary.LittleEndian.Uint32(packed[g*4 : g*4+4])
 				d := dst[g*32 : g*32+32 : g*32+32]
-				for k := range 8 {
-					s := k * 4
-					b := w >> uint(s)
-					d[s] = b & 1
-					d[s+1] = (b >> 1) & 1
-					d[s+2] = (b >> 2) & 1
-					d[s+3] = (b >> 3) & 1
-				}
+				d[0] = w & 1
+				d[1] = (w >> 1) & 1
+				d[2] = (w >> 2) & 1
+				d[3] = (w >> 3) & 1
+				d[4] = (w >> 4) & 1
+				d[5] = (w >> 5) & 1
+				d[6] = (w >> 6) & 1
+				d[7] = (w >> 7) & 1
+				d[8] = (w >> 8) & 1
+				d[9] = (w >> 9) & 1
+				d[10] = (w >> 10) & 1
+				d[11] = (w >> 11) & 1
+				d[12] = (w >> 12) & 1
+				d[13] = (w >> 13) & 1
+				d[14] = (w >> 14) & 1
+				d[15] = (w >> 15) & 1
+				d[16] = (w >> 16) & 1
+				d[17] = (w >> 17) & 1
+				d[18] = (w >> 18) & 1
+				d[19] = (w >> 19) & 1
+				d[20] = (w >> 20) & 1
+				d[21] = (w >> 21) & 1
+				d[22] = (w >> 22) & 1
+				d[23] = (w >> 23) & 1
+				d[24] = (w >> 24) & 1
+				d[25] = (w >> 25) & 1
+				d[26] = (w >> 26) & 1
+				d[27] = (w >> 27) & 1
+				d[28] = (w >> 28) & 1
+				d[29] = (w >> 29) & 1
+				d[30] = (w >> 30) & 1
+				d[31] = w >> 31
 			}
 			i = groups << 5
 		}

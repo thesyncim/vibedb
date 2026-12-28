@@ -261,7 +261,7 @@ func bitmapSet(b []byte, i int) {
 func growZeroBitmap(b []byte, n int) []byte {
 	need := bitmapBytes(n)
 	if cap(b) < need {
-		grown := make([]byte, need)
+		grown := make([]byte, need, max(cap(b)*2, need))
 		copy(grown, b)
 		return grown
 	}
