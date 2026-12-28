@@ -30,13 +30,56 @@ type clonedEntrySlab struct {
 }
 
 // CloneMessage returns a deep, detached copy of src without protobuf reflection.
-// Scalar pointer fields are co-located in a single slab allocation, and all
-// entry payloads are packed into one contiguous byte slice.
+// Scalar pointer fields are co-located in a single slab allocation, and entry
+// headers/slices are co-located for common batch sizes.
 func CloneMessage(src *pb.Message) *pb.Message {
 	if src == nil {
 		return nil
 	}
-	return cloneInto(new(clonedMessageSlab), src)
+	n := len(src.Entries)
+	if n == 0 {
+		return cloneInto(new(clonedMessageSlab), src, nil, nil, nil)
+	}
+	totalData := 0
+	for _, e := range src.Entries {
+		if e != nil {
+			totalData += len(e.Data)
+		}
+	}
+	switch {
+	case n == 1:
+		if totalData > 0 && totalData <= 64 {
+			var slab struct {
+				msg     clonedMessageSlab
+				entries [1]*pb.Entry
+				slabs   [1]clonedEntrySlab
+				data    [64]byte
+			}
+			return cloneInto(&slab.msg, src, slab.entries[:], slab.slabs[:], slab.data[:totalData])
+		}
+		var slab struct {
+			msg     clonedMessageSlab
+			entries [1]*pb.Entry
+			slabs   [1]clonedEntrySlab
+		}
+		return cloneInto(&slab.msg, src, slab.entries[:], slab.slabs[:], nil)
+	case n <= 4:
+		var slab struct {
+			msg     clonedMessageSlab
+			entries [4]*pb.Entry
+			slabs   [4]clonedEntrySlab
+		}
+		return cloneInto(&slab.msg, src, slab.entries[:n], slab.slabs[:n], nil)
+	case n <= 8:
+		var slab struct {
+			msg     clonedMessageSlab
+			entries [8]*pb.Entry
+			slabs   [8]clonedEntrySlab
+		}
+		return cloneInto(&slab.msg, src, slab.entries[:n], slab.slabs[:n], nil)
+	default:
+		return cloneInto(new(clonedMessageSlab), src, nil, nil, nil)
+	}
 }
 
 // HeartbeatSlot holds one detached message between the host and the
@@ -50,14 +93,14 @@ func (s *HeartbeatSlot) TryClone(src *pb.Message) *pb.Message {
 	if !s.busy.CompareAndSwap(false, true) {
 		return nil
 	}
-	return cloneInto(&s.slab, src)
+	return cloneInto(&s.slab, src, nil, nil, nil)
 }
 func (s *HeartbeatSlot) Release() {
 	s.slab.msg = pb.Message{}
 	s.busy.Store(false)
 }
 
-func cloneInto(slab *clonedMessageSlab, src *pb.Message) *pb.Message {
+func cloneInto(slab *clonedMessageSlab, src *pb.Message, entries []*pb.Entry, entrySlabs []clonedEntrySlab, dataArena []byte) *pb.Message {
 	dst := &slab.msg
 	if src.Type != nil {
 		slab.msgType = *src.Type
@@ -107,18 +150,23 @@ func cloneInto(slab *clonedMessageSlab, src *pb.Message) *pb.Message {
 		dst.Context = slices.Clone(src.Context)
 	}
 	if len(src.Entries) > 0 {
-		totalData := 0
-		for _, e := range src.Entries {
-			if e != nil {
-				totalData += len(e.Data)
+		if dataArena == nil {
+			totalData := 0
+			for _, e := range src.Entries {
+				if e != nil {
+					totalData += len(e.Data)
+				}
+			}
+			if totalData > 0 {
+				dataArena = make([]byte, totalData)
 			}
 		}
-		var dataArena []byte
-		if totalData > 0 {
-			dataArena = make([]byte, totalData)
+		if entrySlabs == nil {
+			entrySlabs = make([]clonedEntrySlab, len(src.Entries))
 		}
-		entrySlabs := make([]clonedEntrySlab, len(src.Entries))
-		entries := make([]*pb.Entry, len(src.Entries))
+		if entries == nil {
+			entries = make([]*pb.Entry, len(src.Entries))
+		}
 		off := 0
 		for i, e := range src.Entries {
 			if e == nil {

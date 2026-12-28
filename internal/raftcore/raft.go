@@ -204,7 +204,8 @@ type raft struct {
 	//
 	// Messages in this list have the type MsgAppResp, MsgVoteResp, or
 	// MsgPreVoteResp. See the comment in raft.send for details.
-	msgsAfterAppend []*pb.Message
+	msgsAfterAppend         []*pb.Message
+	msgsAfterAppendDetached bool
 
 	// the leader id
 	lead uint64

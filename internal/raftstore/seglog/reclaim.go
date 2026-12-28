@@ -909,7 +909,7 @@ func (e *Engine) OldestSealedStragglers(maxSegments int) ([]StragglerPin, int) {
 	if firstPinned < 0 {
 		return nil, 0
 	}
-	targetSegs := make(map[uint64]struct{}, maxSegments)
+	targetSegs := make([]uint64, 0, maxSegments)
 	blockedDead := 0
 	for i := firstPinned; i < len(e.log.state.Segments); i++ {
 		seg := e.log.state.Segments[i]
@@ -920,20 +920,21 @@ func (e *Engine) OldestSealedStragglers(maxSegments int) ([]StragglerPin, int) {
 			blockedDead++
 			continue
 		}
-		if len(targetSegs) < maxSegments {
-			targetSegs[seg.ID] = struct{}{}
+		if len(targetSegs) < maxSegments && !slices.Contains(targetSegs, seg.ID) {
+			targetSegs = append(targetSegs, seg.ID)
 		}
 	}
 	if len(targetSegs) == 0 {
 		return nil, blockedDead
 	}
+	slices.Sort(targetSegs)
 	var pins []StragglerPin
 	for groupID, g := range e.groups {
 		if g == nil || len(g.sealed) == 0 {
 			continue
 		}
 		for _, run := range g.sealed {
-			if _, wanted := targetSegs[run.SegmentID]; !wanted {
+			if _, wanted := slices.BinarySearch(targetSegs, run.SegmentID); !wanted {
 				continue
 			}
 			var count uint64

@@ -235,7 +235,33 @@ func (r *raft) needStorageAppendRespMsg(rd Ready) bool {
 // that should be delivered after the rest of the message is processed. Used
 // with AsyncStorageWrites.
 func (r *raft) newStorageAppendMsg(rd Ready) *pb.Message {
-	s := new(msgSlab)
+	needResp := r.needStorageAppendRespMsg(rd)
+	afterLen := len(r.msgsAfterAppend)
+	r.msgsAfterAppendDetached = false
+	if !needResp && afterLen == 0 {
+		s := new(msgSlab)
+		s.from = r.id
+		s.msg = pb.Message{
+			Type:    &ptrMsgStorageAppend,
+			To:      &ptrLocalAppend,
+			From:    &s.from,
+			Entries: rd.Entries,
+		}
+		if !IsEmptyHardState(rd.HardState) {
+			s.term = rd.GetTerm()
+			s.vote = rd.GetVote()
+			s.commit = rd.GetCommit()
+			s.msg.Term = &s.term
+			s.msg.Vote = &s.vote
+			s.msg.Commit = &s.commit
+		}
+		if !IsEmptySnap(rd.Snapshot) {
+			s.msg.Snapshot = rd.Snapshot
+		}
+		return &s.msg
+	}
+	slab := new(storageAppendSlab)
+	s := &slab.append
 	s.from = r.id
 	s.msg = pb.Message{
 		Type:    &ptrMsgStorageAppend,
@@ -254,10 +280,27 @@ func (r *raft) newStorageAppendMsg(rd Ready) *pb.Message {
 	if !IsEmptySnap(rd.Snapshot) {
 		s.msg.Snapshot = rd.Snapshot
 	}
-	s.msg.Responses = r.msgsAfterAppend
-	if r.needStorageAppendRespMsg(rd) {
-		resp := new(msgSlab).storageAppendResponse(r, rd)
-		s.msg.Responses = append(s.msg.GetResponses(), resp)
+	totalResps := afterLen
+	if needResp {
+		totalResps++
+	}
+	if totalResps <= len(slab.resps) {
+		copy(slab.resps[:afterLen], r.msgsAfterAppend)
+		if needResp {
+			slab.resps[afterLen] = slab.resp.storageAppendResponse(r, rd)
+		}
+		s.msg.Responses = slab.resps[:totalResps:totalResps]
+		if afterLen > 0 {
+			r.msgsAfterAppendDetached = true
+		}
+	} else if needResp {
+		resps := make([]*pb.Message, totalResps)
+		copy(resps[:afterLen], r.msgsAfterAppend)
+		resps[afterLen] = slab.resp.storageAppendResponse(r, rd)
+		s.msg.Responses = resps
+		r.msgsAfterAppendDetached = true
+	} else {
+		s.msg.Responses = r.msgsAfterAppend
 	}
 	return &s.msg
 }
@@ -289,15 +332,17 @@ func needStorageApplyRespMsg(rd Ready) bool { return needStorageApplyMsg(rd) }
 
 func (r *raft) newStorageApplyMsg(rd Ready) *pb.Message {
 	ents := rd.CommittedEntries
-	s := new(msgSlab)
+	slab := new(storageApplySlab)
+	s := &slab.apply
 	s.from = r.id
+	slab.resps[0] = slab.resp.storageApplyResponse(r, ents)
 	s.msg = pb.Message{
 		Type:      &ptrMsgStorageApply,
 		To:        &ptrLocalApply,
 		From:      &s.from,
 		Term:      &ptrZeroU64,
 		Entries:   ents,
-		Responses: []*pb.Message{new(msgSlab).storageApplyResponse(r, ents)},
+		Responses: slab.resps[:1:1],
 	}
 	return &s.msg
 }
@@ -353,8 +398,13 @@ func (rn *RawNode) acceptReady(rd Ready) {
 		rn.lastReadyMsgs = rd.Messages
 		clear(rn.raft.msgsAfterAppend)
 		rn.raft.msgsAfterAppend = rn.raft.msgsAfterAppend[:0]
+	} else if (rn.raft.msgsAfterAppendDetached || len(rn.raft.msgsAfterAppend) == 0) && cap(rn.raft.msgsAfterAppend) <= 8 {
+		clear(rn.raft.msgsAfterAppend)
+		rn.raft.msgsAfterAppend = rn.raft.msgsAfterAppend[:0]
+		rn.raft.msgsAfterAppendDetached = false
 	} else {
 		rn.raft.msgsAfterAppend = nil
+		rn.raft.msgsAfterAppendDetached = false
 	}
 	rn.raft.raftLog.acceptUnstable()
 	if len(rd.CommittedEntries) > 0 {

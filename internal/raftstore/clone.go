@@ -92,12 +92,52 @@ func cloneEntries(entries []*pb.Entry) []*pb.Entry {
 			totalData += len(entry.GetData())
 		}
 	}
-	var dataArena []byte
-	if totalData > 0 {
+	var (
+		dataArena []byte
+		slabs     []entrySlab
+		result    []*pb.Entry
+	)
+	n := len(entries)
+	switch {
+	case n == 1:
+		if totalData > 0 && totalData <= 64 {
+			var batch struct {
+				ptrs  [1]*pb.Entry
+				slabs [1]entrySlab
+				data  [64]byte
+			}
+			result = batch.ptrs[:1:1]
+			slabs = batch.slabs[:1]
+			dataArena = batch.data[:totalData]
+		} else {
+			var batch struct {
+				ptrs  [1]*pb.Entry
+				slabs [1]entrySlab
+			}
+			result = batch.ptrs[:1:1]
+			slabs = batch.slabs[:1]
+		}
+	case n <= 4:
+		var batch struct {
+			ptrs  [4]*pb.Entry
+			slabs [4]entrySlab
+		}
+		result = batch.ptrs[:n:n]
+		slabs = batch.slabs[:n]
+	case n <= 8:
+		var batch struct {
+			ptrs  [8]*pb.Entry
+			slabs [8]entrySlab
+		}
+		result = batch.ptrs[:n:n]
+		slabs = batch.slabs[:n]
+	default:
+		slabs = make([]entrySlab, n)
+		result = make([]*pb.Entry, n)
+	}
+	if dataArena == nil && totalData > 0 {
 		dataArena = make([]byte, totalData)
 	}
-	slabs := make([]entrySlab, len(entries))
-	result := make([]*pb.Entry, len(entries))
 	off := 0
 	for index, entry := range entries {
 		if entry == nil {

@@ -333,15 +333,18 @@ func (r *raft) appendEntry(es ...*pb.Entry) (accepted bool) {
 		// Drop the proposal.
 		return false
 	}
-	cloned := make([]*pb.Entry, len(es))
-	for i := range es {
-		if c := cloneEntryDirect(es[i], r.Term, li+1+uint64(i)); c != nil {
-			cloned[i] = c
-			continue
+	cloned, ok := cloneEntriesDirect(es, r.Term, li+1)
+	if !ok {
+		cloned = make([]*pb.Entry, len(es))
+		for i := range es {
+			if c := cloneEntryDirect(es[i], r.Term, li+1+uint64(i)); c != nil {
+				cloned[i] = c
+				continue
+			}
+			cloned[i] = proto.Clone(es[i]).(*pb.Entry)
+			cloned[i].Term = new(r.Term)
+			cloned[i].Index = new(li + 1 + uint64(i))
 		}
-		cloned[i] = proto.Clone(es[i]).(*pb.Entry)
-		cloned[i].Term = new(r.Term)
-		cloned[i].Index = new(li + 1 + uint64(i))
 	}
 
 	r.traceReplicate(cloned...)

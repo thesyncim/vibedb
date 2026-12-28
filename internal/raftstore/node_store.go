@@ -159,7 +159,7 @@ type NodeStore struct {
 	identity                             NodeIdentity
 	descriptors                          []GroupDescriptor
 	descriptorOrder                      []uint32
-	retiredLogKeys                       map[uint64]struct{}
+	retiredLogKeys                       []uint64
 	nextLogKey                           uint64
 	key                                  Key
 	bounds                               nodeStoreBounds
@@ -218,14 +218,6 @@ type nodeStateSnapshot struct {
 }
 
 func (s *NodeStore) publishStateSnapshotLocked() {
-	var retired []uint64
-	if len(s.retiredLogKeys) != 0 {
-		retired = make([]uint64, 0, len(s.retiredLogKeys))
-		for k := range s.retiredLogKeys {
-			retired = append(retired, k)
-		}
-		slices.Sort(retired)
-	}
 	descs := slices.Clone(s.descriptors)
 	var views []GroupView
 	if len(descs) != 0 {
@@ -240,7 +232,7 @@ func (s *NodeStore) publishStateSnapshotLocked() {
 		descriptorOrder: slices.Clone(s.descriptorOrder),
 		views:           views,
 		nextLogKey:      s.nextLogKey,
-		retiredLogKeys:  retired,
+		retiredLogKeys:  s.retiredLogKeys,
 	})
 }
 
@@ -663,8 +655,10 @@ func (s *NodeStore) descriptorForLogKey(group uint64) (GroupDescriptor, bool) {
 	if group == 0 || group >= s.nextLogKey || group > uint64(len(s.descriptors)) {
 		return GroupDescriptor{}, false
 	}
-	if _, retired := s.retiredLogKeys[group]; retired {
-		return GroupDescriptor{}, false
+	if len(s.retiredLogKeys) != 0 {
+		if _, retired := slices.BinarySearch(s.retiredLogKeys, group); retired {
+			return GroupDescriptor{}, false
+		}
 	}
 	d := s.descriptors[group-1]
 	if isRetiredGroupDescriptor(d) {
@@ -689,8 +683,10 @@ func (s *NodeStore) activeGroupLocked(op string, group uint64, superseded error)
 		}
 		return GroupDescriptor{}, groupRefusal(op, group, superseded, "log key was replaced")
 	}
-	if _, retired := s.retiredLogKeys[group]; retired {
-		return GroupDescriptor{}, groupRefusal(op, group, superseded, "log key was retired")
+	if len(s.retiredLogKeys) != 0 {
+		if _, retired := slices.BinarySearch(s.retiredLogKeys, group); retired {
+			return GroupDescriptor{}, groupRefusal(op, group, superseded, "log key was retired")
+		}
 	}
 	return GroupDescriptor{}, groupRefusal(op, group, ErrInvalid, "log key is not registered (next %d)", s.nextLogKey)
 }
