@@ -459,7 +459,7 @@ func TestOrdinaryQueriesAreUnaffectedAroundShimAnswers(t *testing.T) {
 	assertReadyStatus(t, after, statusIdle)
 
 	// The extended protocol is likewise untouched after a shim answer.
-	extended := extendedSQL(c, `SELECT name FROM users WHERE id = $1`,
+	extended := c.extendedSQL(`SELECT name FROM users WHERE id = $1`,
 		[][]byte{[]byte("u1")})
 	if rows := rowsOf(t, extended); len(rows) != 1 || string(rows[0][0]) != `"Ada"` {
 		t.Fatalf("extended SELECT after the shim answered %q", rows)

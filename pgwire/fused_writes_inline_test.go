@@ -196,7 +196,7 @@ func TestSimpleMultiInsertAndShapedInsertInlineEndToEnd(t *testing.T) {
 		if !ok {
 			t.Fatalf("expected inline multi-insert (%s) to be handled", tc.wantTag)
 		}
-		if !bytes.Contains(out, []byte(tc.wantTag)) || !bytes.HasSuffix(out, fusedReadyIdle[:]) {
+		if !bytes.Contains(out, []byte(tc.wantTag)) || !bytes.HasSuffix(out, frameReadyIdle[:]) {
 			t.Fatalf("inline multi-insert reply = %q, want tag %q + ReadyForQuery(I)", out, tc.wantTag)
 		}
 	}

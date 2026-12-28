@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -190,16 +191,5 @@ func appendPointerToken(dst []byte, key string) []byte {
 // it needs no buffer, which matters because the GROUP BY, ORDER BY, and HAVING
 // checks call it once per pair.
 func sameSpec(a, b *PathExpr) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if a.Source != b.Source || len(a.Segments) != len(b.Segments) {
-		return false
-	}
-	for i := range a.Segments {
-		if a.Segments[i] != b.Segments[i] {
-			return false
-		}
-	}
-	return true
+	return a == b || a != nil && b != nil && a.Source == b.Source && slices.Equal(a.Segments, b.Segments)
 }

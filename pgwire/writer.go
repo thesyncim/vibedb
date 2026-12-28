@@ -287,8 +287,6 @@ func (w *writer) backendKeyData(pid, key int32) {
 
 var (
 	frameParseComplete   = [...]byte{msgParseComplete, 0, 0, 0, 4}
-	frameBindComplete    = [...]byte{msgBindComplete, 0, 0, 0, 4}
-	frameCloseComplete   = [...]byte{msgCloseComplete, 0, 0, 0, 4}
 	framePortalSuspended = [...]byte{msgPortalSuspended, 0, 0, 0, 4}
 	frameNoData          = [...]byte{msgNoData, 0, 0, 0, 4}
 	frameEmptyQuery      = [...]byte{msgEmptyQuery, 0, 0, 0, 4}
@@ -382,18 +380,8 @@ func (w *writer) notificationResponse(pid int32, channel, payload string) {
 	w.end()
 }
 
-func (w *writer) copyInResponse(overallFormat byte, colCount int) {
-	w.begin(msgCopyInResponse)
-	w.byte(overallFormat)
-	w.int16(colCount)
-	for range colCount {
-		w.int16(int(overallFormat))
-	}
-	w.end()
-}
-
-func (w *writer) copyOutResponse(overallFormat byte, colCount int) {
-	w.begin(msgCopyOutResponse)
+func (w *writer) copyResponse(tag, overallFormat byte, colCount int) {
+	w.begin(tag)
 	w.byte(overallFormat)
 	w.int16(colCount)
 	for range colCount {
@@ -406,8 +394,8 @@ func (w *writer) copyDone()           { w.write(frameCopyDone[:]) }
 func (w *writer) emptyQueryResponse() { w.write(frameEmptyQuery[:]) }
 func (w *writer) noData()             { w.write(frameNoData[:]) }
 func (w *writer) parseComplete()      { w.write(frameParseComplete[:]) }
-func (w *writer) bindComplete()       { w.write(frameBindComplete[:]) }
-func (w *writer) closeComplete()      { w.write(frameCloseComplete[:]) }
+func (w *writer) bindComplete()       { w.write(pipelineBindComplete[:]) }
+func (w *writer) closeComplete()      { w.write(pipelineCloseComplete[:]) }
 func (w *writer) portalSuspended()    { w.write(framePortalSuspended[:]) }
 func (w *writer) parameterDesc(stmt *prepared) {
 	if stmt.paramDescFrame == nil {

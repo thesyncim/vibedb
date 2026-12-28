@@ -27,7 +27,7 @@ func TestJSONAccessSimpleAndPreparedWire(t *testing.T) {
 	}
 	q := `SELECT d."$doc"->>'city', d."$doc"->>'score', d."$doc"->>'missing' FROM public.documents d WHERE d."$doc"->>'city' = $1`
 	for _, city := range []string{"Lisbon", "Porto"} {
-		msgs := extendedSQL(c, q, [][]byte{[]byte(city)})
+		msgs := c.extendedSQL(q, [][]byte{[]byte(city)})
 		if has(msgs, msgErrorResponse) {
 			t.Fatal(formatError(find(t, msgs, msgErrorResponse).body))
 		}

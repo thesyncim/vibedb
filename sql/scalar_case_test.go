@@ -34,7 +34,7 @@ func TestScalarCaseASTParametersCanonicalDumpAndReuse(t *testing.T) {
 		"(scalarcmp >= (+ path(0:score) ?0) n10)) then cast(text path(0:score)) " +
 		"when (isnull 0:active) then s\"unknown\" else s\"inactive\" end as state " +
 		"case path(0:kind) when s\"a\" then n1 when ?1 then n2 end as rank from docs params=2"
-	if got := dumpStmt(&statement); got != want {
+	if got := statement.dump(); got != want {
 		t.Fatalf("CASE dump = %q\nwant      = %q", got, want)
 	}
 

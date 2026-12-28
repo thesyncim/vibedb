@@ -76,7 +76,7 @@ func TestPSQLUniqueSecondaryIndexMetadata(t *testing.T) {
 		tables: []sqldriver.TableInfo{uniqueIndexMetadataTable()},
 		oids:   []catalogOIDEntry{{oid: firstCatalogTableOID, name: "docs"}},
 	}
-	result := respondTableIndexes(&answer, fmt.Sprint(firstCatalogTableOID))
+	result := answer.tableIndexes(fmt.Sprint(firstCatalogTableOID))
 
 	unique := fixedRowByValue(t, result, "relname", "docs_email_key")
 	requireFixedValue(t, result, unique, "indisprimary", "f")

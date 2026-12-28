@@ -1049,7 +1049,7 @@ func (p *Parser) validateSourceIndependentColumns() error {
 				"an aggregate requires a FROM relation",
 			)
 		case column.Scalar != nil:
-			hasPath, hasAggregate := scalarDependencyKinds(column.Scalar)
+			hasPath, hasAggregate := column.Scalar.dependencyKinds()
 			if hasPath {
 				return newFeatureNotSupportedError(
 					p.lx.src, column.Pos,

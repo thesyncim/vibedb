@@ -23,8 +23,8 @@ func lookupTableStatCol(ts TableStatistic, name string) (ColumnStatistic, bool) 
 	return ColumnStatistic{}, false
 }
 
-func resolveRelColStat(node *RelNode, col ColumnID) (ColumnStatistic, bool) {
-	for cur := node; cur != nil; {
+func (n *RelNode) columnStat(col ColumnID) (ColumnStatistic, bool) {
+	for cur := n; cur != nil; {
 		if cur.HasTableStats {
 			if name, ok := cur.ColNames[col]; ok {
 				if cs, exists := lookupTableStatCol(cur.TableStats, name); exists {
@@ -59,22 +59,22 @@ func resolveRelColStat(node *RelNode, col ColumnID) (ColumnStatistic, bool) {
 	return ColumnStatistic{}, false
 }
 
-func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivClasses, notNull *ColSet) float64 {
+func (n *RelNode) estimateConjunctSelectivity(conjuncts []*Pred, eq *EquivClasses, notNull *ColSet) float64 {
 	if len(conjuncts) == 0 {
 		return 1.0
 	}
 	priorNotNull := *notNull
-	if child != nil {
-		priorNotNull = priorNotNull.Union(child.Props.NotNullCols)
+	if n != nil {
+		priorNotNull = priorNotNull.Union(n.Props.NotNullCols)
 	}
 
 	// Fold in positive filter context to catch contradictions (e.g. x > 10 AND x < 5,
 	// x = 5 AND x != 5, x IS NULL AND x = 5) and normalize NOT/IN/OR.
 	var folded *Pred
 	if len(conjuncts) == 1 {
-		folded = FoldPredicateForFilter(conjuncts[0])
+		folded = conjuncts[0].FoldForFilter()
 	} else {
-		folded = FoldPredicateForFilter(CombineConjuncts(conjuncts))
+		folded = CombineConjuncts(conjuncts).FoldForFilter()
 	}
 	if folded == nil || folded.Kind == PredTrue {
 		return 1.0
@@ -85,7 +85,7 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 	var flatBuf [16]*Pred
 	flat := AppendConjuncts(flatBuf[:0], folded)
 	for _, c := range flat {
-		extractEquivalencesFromPred(c, eq, notNull)
+		c.extractEquivalences(eq, notNull)
 	}
 	if eq.Contradictory() {
 		return 0
@@ -94,13 +94,8 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 	// Merge paired same-column range bounds (e.g. x >= lo AND x <= hi) into one
 	// range selectivity factor rather than treating bounds independently.
 	type predRange struct {
-		col   ColumnID
-		hasLo bool
-		loVal string
-		loInc bool
-		hasHi bool
-		hiVal string
-		hiInc bool
+		scalarRange
+		col ColumnID
 	}
 	var rangesBuf [8]predRange
 	ranges := rangesBuf[:0]
@@ -122,42 +117,17 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 			continue
 		case PredFalse:
 			return 0
-		case PredLt, PredLte:
+		case PredLt, PredLte, PredGt, PredGte:
 			if isNullScalarJSON(c.ValueJSON) {
 				return 0
 			}
-			if c.ValueJSON != "" {
-				r := findRange(c.Col)
-				inc := c.Kind == PredLte
-				if !r.hasHi {
-					r.hasHi, r.hiVal, r.hiInc = true, c.ValueJSON, inc
-				} else if cmp, err := compareScalarJSON(c.ValueJSON, r.hiVal); err == nil {
-					if cmp < 0 || (cmp == 0 && !inc) {
-						r.hiVal, r.hiInc = c.ValueJSON, inc
-					}
-				}
-				continue
+			if c.ValueJSON == "" {
+				sels = append(sels, 0.33)
+			} else {
+				findRange(c.Col).addComparison(c)
 			}
-			sels = append(sels, 0.33)
-		case PredGt, PredGte:
-			if isNullScalarJSON(c.ValueJSON) {
-				return 0
-			}
-			if c.ValueJSON != "" {
-				r := findRange(c.Col)
-				inc := c.Kind == PredGte
-				if !r.hasLo {
-					r.hasLo, r.loVal, r.loInc = true, c.ValueJSON, inc
-				} else if cmp, err := compareScalarJSON(c.ValueJSON, r.loVal); err == nil {
-					if cmp > 0 || (cmp == 0 && !inc) {
-						r.loVal, r.loInc = c.ValueJSON, inc
-					}
-				}
-				continue
-			}
-			sels = append(sels, 0.33)
 		default:
-			s := estimateSinglePredSelectivity(child, c, priorNotNull)
+			s := n.estimatePredicateSelectivity(c, priorNotNull)
 			if s <= 0 {
 				return 0
 			}
@@ -167,15 +137,11 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 
 	for i := range ranges {
 		r := &ranges[i]
-		if r.hasLo && r.hasHi {
-			if cmp, err := compareScalarJSON(r.loVal, r.hiVal); err == nil {
-				if cmp > 0 || (cmp == 0 && (!r.loInc || !r.hiInc)) {
-					return 0
-				}
-			}
+		if r.empty() {
+			return 0
 		}
-		cs, hasCol := resolveRelColStat(child, r.col)
-		est := estimateHistogramRange(cs, hasCol, r.hasLo, r.loVal, r.loInc, r.hasHi, r.hiVal, r.hiInc)
+		cs, hasCol := n.columnStat(r.col)
+		est := r.estimate(cs, hasCol)
 		if est.Value <= 0 {
 			return 0
 		}
@@ -185,7 +151,7 @@ func estimatePredListSelectivity(child *RelNode, conjuncts []*Pred, eq *EquivCla
 	return CombineSelectivitiesBackoff(sels)
 }
 
-func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet) float64 {
+func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) float64 {
 	if c == nil || c.Kind == PredTrue {
 		return 1.0
 	}
@@ -195,16 +161,16 @@ func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet)
 	case PredAnd:
 		eq := NewEquivClasses()
 		nn := priorNotNull.Clone()
-		return estimatePredListSelectivity(child, c.Kids, eq, &nn)
+		return n.estimateConjunctSelectivity(c.Kids, eq, &nn)
 	case PredOr:
 		if len(c.Kids) == 0 {
 			return 0
 		}
 		// Inclusion-exclusion under independence: 1 - Π(1 - s_i).
-		// (Same-column equalities were already merged into PredIn by FoldPredicate.)
+		// (Same-column equalities were already merged into PredIn by Fold.)
 		missProb := 1.0
 		for _, k := range c.Kids {
-			sk := estimateSinglePredSelectivity(child, k, priorNotNull)
+			sk := n.estimatePredicateSelectivity(k, priorNotNull)
 			if sk >= 1.0 {
 				return 1.0
 			}
@@ -219,19 +185,19 @@ func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet)
 		}
 		inner := c.Kids[0]
 		if inner.Kind == PredIsNull {
-			return estimateSinglePredSelectivity(child, ColIsNotNull(inner.Col), priorNotNull)
+			return n.estimatePredicateSelectivity(ColIsNotNull(inner.Col), priorNotNull)
 		}
 		if inner.Kind == PredIsNotNull {
-			return estimateSinglePredSelectivity(child, ColIsNull(inner.Col), priorNotNull)
+			return n.estimatePredicateSelectivity(ColIsNull(inner.Col), priorNotNull)
 		}
-		innerSel := estimateSinglePredSelectivity(child, inner, priorNotNull)
+		innerSel := n.estimatePredicateSelectivity(inner, priorNotNull)
 		// For strict single-column predicates, NULL rows remain UNKNOWN under NOT.
 		used := inner.UsedCols()
 		if used.Len() == 1 {
 			if col, ok := used.First(); ok && inner.RejectsNulls(NewColSet(col)) {
 				nonNull := 1.0
 				if !priorNotNull.Contains(col) {
-					if cs, hasCol := resolveRelColStat(child, col); hasCol {
+					if cs, hasCol := n.columnStat(col); hasCol {
 						nonNull = max(0, 1.0-cs.NullFraction())
 					}
 				}
@@ -244,7 +210,7 @@ func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet)
 			return 0
 		}
 		s := 0.1
-		if cs, exists := resolveRelColStat(child, c.Col); exists {
+		if cs, exists := n.columnStat(c.Col); exists {
 			if c.ValueJSON == "" {
 				s = max(0, 1-cs.NullFraction()) / max(1, cs.Distinct().Value)
 			} else {
@@ -258,7 +224,7 @@ func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet)
 			return 0
 		}
 		s := min(0.9, 0.1*float64(len(nonNull)))
-		if cs, exists := resolveRelColStat(child, c.Col); exists {
+		if cs, exists := n.columnStat(c.Col); exists {
 			sum := 0.0
 			for _, v := range nonNull {
 				sum += cs.EqualitySelectivity(v)
@@ -270,7 +236,7 @@ func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet)
 		if isNullScalarJSON(c.ValueJSON) {
 			return 0
 		}
-		if cs, exists := resolveRelColStat(child, c.Col); exists {
+		if cs, exists := n.columnStat(c.Col); exists {
 			nonNull := max(0, 1-cs.NullFraction())
 			eqSel := nonNull / max(1, cs.Distinct().Value)
 			if c.ValueJSON != "" {
@@ -283,7 +249,7 @@ func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet)
 		if isNullScalarJSON(c.ValueJSON) {
 			return 0
 		}
-		if cs, exists := resolveRelColStat(child, c.Col); exists {
+		if cs, exists := n.columnStat(c.Col); exists {
 			if c.ValueJSON == "" {
 				nonNull := max(0, 1-cs.NullFraction())
 				return clampSelectivity(0.15*nonNull, 1e-6, nonNull)
@@ -293,31 +259,24 @@ func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet)
 		if c.ValueJSON == "" {
 			return 0.15
 		}
-		rawPat := c.ValueJSON
-		if decoded, ok := decodeCanonicalJSONString(c.ValueJSON); ok {
-			rawPat = decoded
-		}
-		kind, _, litRunes := classifyLikePattern(rawPat)
+		kind, _, litRunes := classifyLikePattern(rawLikePattern(c.ValueJSON))
 		return clampSelectivity(unknownLikeSelectivity(kind, litRunes).Value, 1e-6, 1.0)
-	case PredLt, PredLte:
+	case PredLt, PredLte, PredGt, PredGte:
 		if isNullScalarJSON(c.ValueJSON) {
 			return 0
 		}
-		cs, hasCol := resolveRelColStat(child, c.Col)
-		est := estimateHistogramRange(cs, hasCol, false, "", false, c.ValueJSON != "", c.ValueJSON, c.Kind == PredLte)
-		return clampSelectivity(est.Value, 1e-6, 1.0)
-	case PredGt, PredGte:
-		if isNullScalarJSON(c.ValueJSON) {
-			return 0
+		var bounds scalarRange
+		if c.ValueJSON != "" {
+			bounds.addComparison(c)
 		}
-		cs, hasCol := resolveRelColStat(child, c.Col)
-		est := estimateHistogramRange(cs, hasCol, c.ValueJSON != "", c.ValueJSON, c.Kind == PredGte, false, "", false)
+		cs, hasCol := n.columnStat(c.Col)
+		est := bounds.estimate(cs, hasCol)
 		return clampSelectivity(est.Value, 1e-6, 1.0)
 	case PredIsNull:
 		if priorNotNull.Contains(c.Col) {
 			return 0
 		}
-		if cs, exists := resolveRelColStat(child, c.Col); exists {
+		if cs, exists := n.columnStat(c.Col); exists {
 			nf := cs.NullFraction()
 			if nf <= 0 {
 				return 1e-6
@@ -329,7 +288,7 @@ func estimateSinglePredSelectivity(child *RelNode, c *Pred, priorNotNull ColSet)
 		if priorNotNull.Contains(c.Col) {
 			return 1.0
 		}
-		if cs, exists := resolveRelColStat(child, c.Col); exists {
+		if cs, exists := n.columnStat(c.Col); exists {
 			nonNull := max(0, 1-cs.NullFraction())
 			if nonNull <= 0 {
 				return 0

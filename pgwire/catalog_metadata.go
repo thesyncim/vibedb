@@ -101,14 +101,12 @@ func deleteIndexedAt[T any](items []T, idx *bytemap.Table[uint32], i int, name f
 	return items[:last]
 }
 
-func colMetaName(c *catalogColumnMeta) string  { return c.Name }
-func tableMetaName(t *catalogTableMeta) string { return t.Name }
-func seqMetaName(s *catalogSequenceMeta) string {
-	return s.Name
-}
+func (c *catalogColumnMeta) name() string   { return c.Name }
+func (t *catalogTableMeta) name() string    { return t.Name }
+func (s *catalogSequenceMeta) name() string { return s.Name }
 
 func (tm *catalogTableMeta) findColumn(name string) (int, bool) {
-	return findIndexed(tm.Columns, tm.colIdx, name, colMetaName)
+	return findIndexed(tm.Columns, tm.colIdx, name, (*catalogColumnMeta).name)
 }
 
 func (tm *catalogTableMeta) columnByName(name string) (catalogColumnMeta, bool) {
@@ -129,13 +127,13 @@ func (tm *catalogTableMeta) setColumn(cm catalogColumnMeta) {
 	if tm.colIdx != nil {
 		tm.colIdx.PutString(cm.Name, i)
 	} else {
-		ensureSliceIdx(tm.Columns, &tm.colIdx, colMetaName)
+		ensureSliceIdx(tm.Columns, &tm.colIdx, (*catalogColumnMeta).name)
 	}
 }
 
 func (tm *catalogTableMeta) deleteColumn(name string) {
 	if i, ok := tm.findColumn(name); ok {
-		tm.Columns = deleteIndexedAt(tm.Columns, tm.colIdx, i, colMetaName)
+		tm.Columns = deleteIndexedAt(tm.Columns, tm.colIdx, i, (*catalogColumnMeta).name)
 	}
 }
 
@@ -217,7 +215,7 @@ func newCatalogMetadataRegistry() *catalogMetadataRegistry {
 }
 
 func (r *catalogMetadataRegistry) findTableLocked(name string) (int, bool) {
-	return findIndexed(r.tables, r.tableIdx, name, tableMetaName)
+	return findIndexed(r.tables, r.tableIdx, name, (*catalogTableMeta).name)
 }
 
 func (r *catalogMetadataRegistry) putTableLocked(tm catalogTableMeta) int {
@@ -230,17 +228,17 @@ func (r *catalogMetadataRegistry) putTableLocked(tm catalogTableMeta) int {
 	if r.tableIdx != nil {
 		r.tableIdx.PutString(tm.Name, uint32(i))
 	} else {
-		ensureSliceIdx(r.tables, &r.tableIdx, tableMetaName)
+		ensureSliceIdx(r.tables, &r.tableIdx, (*catalogTableMeta).name)
 	}
 	return i
 }
 
 func (r *catalogMetadataRegistry) deleteTableAtLocked(i int) {
-	r.tables = deleteIndexedAt(r.tables, r.tableIdx, i, tableMetaName)
+	r.tables = deleteIndexedAt(r.tables, r.tableIdx, i, (*catalogTableMeta).name)
 }
 
 func (r *catalogMetadataRegistry) findSequenceLocked(name string) (int, bool) {
-	return findIndexed(r.seqs, r.seqIdx, name, seqMetaName)
+	return findIndexed(r.seqs, r.seqIdx, name, (*catalogSequenceMeta).name)
 }
 
 func (r *catalogMetadataRegistry) putSequenceLocked(seq catalogSequenceMeta) {
@@ -253,12 +251,12 @@ func (r *catalogMetadataRegistry) putSequenceLocked(seq catalogSequenceMeta) {
 	if r.seqIdx != nil {
 		r.seqIdx.PutString(seq.Name, uint32(i))
 	} else {
-		ensureSliceIdx(r.seqs, &r.seqIdx, seqMetaName)
+		ensureSliceIdx(r.seqs, &r.seqIdx, (*catalogSequenceMeta).name)
 	}
 }
 
 func (r *catalogMetadataRegistry) deleteSequenceAtLocked(i int) {
-	r.seqs = deleteIndexedAt(r.seqs, r.seqIdx, i, seqMetaName)
+	r.seqs = deleteIndexedAt(r.seqs, r.seqIdx, i, (*catalogSequenceMeta).name)
 }
 
 func (srv *Server) recordCatalogDDLWithProbe(src string, probeCurrval func(string) (int64, bool)) {

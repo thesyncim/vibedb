@@ -297,7 +297,7 @@ func TestProtocolPipelineZeroAllocs(t *testing.T) {
 				if err != nil {
 					panic(err)
 				}
-				if err := decodeFrontend(&msg, tag, body); err != nil {
+				if err := msg.decode(tag, body); err != nil {
 					panic(err)
 				}
 				msg.releaseBodyViews()
@@ -370,14 +370,14 @@ func TestProtocolPipelineZeroAllocs(t *testing.T) {
 		bindBody := buildBindBody("", "s1", nil, [][]byte{[]byte("42")}, []int16{formatBinary})
 		closeBody := buildDescribeBody(targetPortal, "")
 		run := func() {
-			if err := decodeFrontend(&s.msg, msgBind, bindBody); err != nil {
+			if err := s.msg.decode(msgBind, bindBody); err != nil {
 				panic(err)
 			}
 			if err := s.handleBind(); err != nil {
 				panic(err)
 			}
 			s.msg.releaseBodyViews()
-			if err := decodeFrontend(&s.msg, msgClose, closeBody); err != nil {
+			if err := s.msg.decode(msgClose, closeBody); err != nil {
 				panic(err)
 			}
 			if err := s.handleClose(); err != nil {
@@ -417,7 +417,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 				if _, err := io.ReadFull(r, body); err != nil {
 					b.Fatal(err)
 				}
-				if err := decodeFrontend(&msg, hdr[0], body); err != nil {
+				if err := msg.decode(hdr[0], body); err != nil {
 					b.Fatal(err)
 				}
 				msg.releaseBodyViews()
@@ -443,7 +443,7 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if err := decodeFrontend(&msg, tag, body); err != nil {
+				if err := msg.decode(tag, body); err != nil {
 					b.Fatal(err)
 				}
 				msg.releaseBodyViews()
@@ -532,14 +532,14 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 		for range b.N {
 			// Simulate pre-PR drop without sparePortal recycling.
 			s.sparePortal = nil
-			if err := decodeFrontend(&s.msg, msgBind, bindBody); err != nil {
+			if err := s.msg.decode(msgBind, bindBody); err != nil {
 				b.Fatal(err)
 			}
 			if err := s.handleBind(); err != nil {
 				b.Fatal(err)
 			}
 			s.msg.releaseBodyViews()
-			if err := decodeFrontend(&s.msg, msgClose, closeBody); err != nil {
+			if err := s.msg.decode(msgClose, closeBody); err != nil {
 				b.Fatal(err)
 			}
 			if err := s.handleClose(); err != nil {
@@ -560,14 +560,14 @@ func BenchmarkProtocolPipeline(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for range b.N {
-			if err := decodeFrontend(&s.msg, msgBind, bindBody); err != nil {
+			if err := s.msg.decode(msgBind, bindBody); err != nil {
 				b.Fatal(err)
 			}
 			if err := s.handleBind(); err != nil {
 				b.Fatal(err)
 			}
 			s.msg.releaseBodyViews()
-			if err := decodeFrontend(&s.msg, msgClose, closeBody); err != nil {
+			if err := s.msg.decode(msgClose, closeBody); err != nil {
 				b.Fatal(err)
 			}
 			if err := s.handleClose(); err != nil {

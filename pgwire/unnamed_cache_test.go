@@ -72,24 +72,24 @@ func TestUnnamedStatementsAgain(t *testing.T) {
 	}
 	want := make([][]byte, len(requests))
 	for i, request := range requests {
-		if _, used := drainInlineFrames(s, request, nil); used != 0 && i != 3 {
+		if _, used := s.drainInlineFrames(request, nil); used != 0 && i != 3 {
 			t.Fatalf("request %d was answered before it was prepared", i)
 		}
 		want[i] = bytes.Clone(runSessionBytes(t, s, conn, request))
 	}
 	checkStatementBytes(t, s)
 	for i, request := range requests {
-		if got, used := drainInlineFrames(s, request, nil); used != len(request) || !bytes.Equal(got, want[i]) {
+		if got, used := s.drainInlineFrames(request, nil); used != len(request) || !bytes.Equal(got, want[i]) {
 			t.Fatalf("request %d, %d of %d bytes used\n got %q\nwant %q", i, used, len(request), got, want[i])
 		}
 	}
 	all := bytes.Join(requests, nil)
 	out := make([]byte, 0, 8192)
-	if got, used := drainInlineFrames(s, all, out); used != len(all) || !bytes.Equal(got, bytes.Join(want, nil)) {
+	if got, used := s.drainInlineFrames(all, out); used != len(all) || !bytes.Equal(got, bytes.Join(want, nil)) {
 		t.Fatalf("pipelined: %d of %d bytes used\n got %q", used, len(all), got)
 	}
 	if allocs := testing.AllocsPerRun(200, func() {
-		if _, used := drainInlineFrames(s, all, out); used != len(all) {
+		if _, used := s.drainInlineFrames(all, out); used != len(all) {
 			t.Fatal("took the executor")
 		}
 	}); allocs != 0 {
@@ -99,12 +99,12 @@ func TestUnnamedStatementsAgain(t *testing.T) {
 
 	// A message that has not all come stays where it is.
 	for n := range len(requests[0]) {
-		if got, used := drainInlineFrames(s, requests[0][:n], nil); used != 0 || len(got) != 0 {
+		if got, used := s.drainInlineFrames(requests[0][:n], nil); used != 0 || len(got) != 0 {
 			t.Fatalf("%d of %d bytes: used %d, answered %q", n, len(requests[0]), used, got)
 		}
 	}
 	runSessionBytes(t, s, conn, appendPGMsg(nil, msgQuery, []byte("ALTER TABLE items ADD COLUMN more BIGINT\x00")))
-	if got, used := drainInlineFrames(s, requests[0], nil); used != 0 || len(got) != 0 {
+	if got, used := s.drainInlineFrames(requests[0], nil); used != 0 || len(got) != 0 {
 		t.Fatalf("a statement from before ALTER TABLE answered %q", got)
 	}
 	runSessionBytes(t, s, conn, requests[1])
@@ -135,7 +135,7 @@ func TestUnnamedWritesAgain(t *testing.T) {
 	if used, ok, _ := s.tryFusedWritesInline(mixed); !ok || used != len(write) || !bytes.Equal(sink.Bytes(), want) {
 		t.Fatalf("handled %v, %d bytes, %q", ok, used, sink.Bytes())
 	}
-	if got, _ := drainInlineFrames(s, mixed[len(write):], nil); !bytes.Contains(got, []byte("75")) {
+	if got, _ := s.drainInlineFrames(mixed[len(write):], nil); !bytes.Contains(got, []byte("75")) {
 		t.Fatalf("after 5 updates of 70: %q", got)
 	}
 	checkStatementBytes(t, s)

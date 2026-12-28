@@ -53,7 +53,7 @@ func TestDerivedTableAliasFormsProduceExplicitRelationAST(t *testing.T) {
 				t.Fatalf("outer projection did not resolve against derived alias: %+v", stmt.Columns[0].Path)
 			}
 			want := "select path(0:id) from derived(select path(0:id) from docs)/" + tc.alias
-			if got := dumpStmt(stmt); got != want {
+			if got := stmt.dump(); got != want {
 				t.Fatalf("AST dump:\n got %s\nwant %s", got, want)
 			}
 		})

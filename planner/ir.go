@@ -306,24 +306,24 @@ func (c *RelMemoCatalog) Get(id PrivateID) (*RelNode, bool) {
 }
 
 // LowerToMemo converts a RelNode tree into hash-consed equivalence groups in memo.
-func LowerToMemo(root *RelNode, memo *Memo, catalog *RelMemoCatalog) (GroupID, error) {
-	if root == nil || memo == nil {
+func (n *RelNode) LowerToMemo(memo *Memo, catalog *RelMemoCatalog) (GroupID, error) {
+	if n == nil || memo == nil {
 		return NoGroup, ErrInvalidMemo
 	}
-	root.DeriveProperties()
-	return lowerNodeToMemo(root, memo, catalog)
+	n.DeriveProperties()
+	return n.lowerToMemo(memo, catalog)
 }
 
-func lowerNodeToMemo(node *RelNode, memo *Memo, catalog *RelMemoCatalog) (GroupID, error) {
+func (n *RelNode) lowerToMemo(memo *Memo, catalog *RelMemoCatalog) (GroupID, error) {
 	var groupBuf [4]GroupID
 	var childGroups []GroupID
-	if len(node.Children) <= len(groupBuf) {
-		childGroups = groupBuf[:len(node.Children)]
+	if len(n.Children) <= len(groupBuf) {
+		childGroups = groupBuf[:len(n.Children)]
 	} else {
-		childGroups = make([]GroupID, len(node.Children))
+		childGroups = make([]GroupID, len(n.Children))
 	}
-	for i, c := range node.Children {
-		gid, err := lowerNodeToMemo(c, memo, catalog)
+	for i, c := range n.Children {
+		gid, err := c.lowerToMemo(memo, catalog)
 		if err != nil {
 			return NoGroup, err
 		}
@@ -331,13 +331,13 @@ func lowerNodeToMemo(node *RelNode, memo *Memo, catalog *RelMemoCatalog) (GroupI
 	}
 	var priv PrivateID
 	if catalog != nil {
-		priv = catalog.Register(node)
+		priv = catalog.Register(n)
 	}
 	expr := Expression{
-		Op:       node.Op,
+		Op:       n.Op,
 		Children: childGroups,
 		Private:  priv,
 	}
-	gid, _, err := memo.Intern(expr, node.Props)
+	gid, _, err := memo.Intern(expr, n.Props)
 	return gid, err
 }

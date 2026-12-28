@@ -52,8 +52,7 @@ func TestPGWireOrdinaryViewsSimpleExtendedAndTypedBoundaries(t *testing.T) {
 		t.Fatalf("simple view tag = %q", got)
 	}
 
-	messages = extendedSQL(
-		c,
+	messages = c.extendedSQL(
 		`SELECT id FROM view_open WHERE n >= $1 ORDER BY id`,
 		[][]byte{[]byte("2")},
 	)
@@ -65,8 +64,7 @@ func TestPGWireOrdinaryViewsSimpleExtendedAndTypedBoundaries(t *testing.T) {
 		t.Fatalf("extended view tag = %q", got)
 	}
 
-	messages = extendedSQL(
-		c,
+	messages = c.extendedSQL(
 		`CREATE VIEW view_high (doc_id, score) AS `+
 			`SELECT id, n FROM view_open WHERE n >= 2`,
 		nil,
@@ -120,7 +118,7 @@ func TestPGWireMaterializedViewRefusalsHaveUTF8PositionsAndRecover(t *testing.T)
 		want := strconv.Itoa(utf8.RuneCountInString(test.statement[:position]) + 1)
 		for name, messages := range map[string][]backendMessage{
 			"simple":   c.query(test.statement),
-			"extended": extendedSQL(c, test.statement, nil),
+			"extended": c.extendedSQL(test.statement, nil),
 		} {
 			fields := expectError(t, messages, sqlstateFeatureNotSupported)
 			if fields['P'] != want {
@@ -178,7 +176,7 @@ func TestPGWireViewDefinitionErrorsRebaseIntoCreateStatement(t *testing.T) {
 		)
 		for name, messages := range map[string][]backendMessage{
 			"simple":   c.query(test.statement),
-			"extended": extendedSQL(c, test.statement, nil),
+			"extended": c.extendedSQL(test.statement, nil),
 		} {
 			fields := expectError(t, messages, test.code)
 			if fields['P'] != want {

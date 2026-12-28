@@ -60,7 +60,7 @@ func TestMergeWireSimpleAndExtended(t *testing.T) {
 	}
 
 	// Extended protocol parameterized MERGE without RETURNING.
-	extMsgs := extendedSQL(c, `
+	extMsgs := c.extendedSQL(`
 		MERGE INTO merge_target AS t
 		USING (SELECT $1::INTEGER AS id, $2::INTEGER AS val, $3::TEXT AS tag) AS s
 		ON t.id = s.id
@@ -72,7 +72,7 @@ func TestMergeWireSimpleAndExtended(t *testing.T) {
 	}
 
 	// Extended protocol parameterized MERGE updating existing row.
-	extUpdMsgs := extendedSQL(c, `
+	extUpdMsgs := c.extendedSQL(`
 		MERGE INTO merge_target AS t
 		USING (SELECT $1::INTEGER AS id, $2::INTEGER AS val, $3::TEXT AS tag) AS s
 		ON t.id = s.id
@@ -134,13 +134,13 @@ func TestGeneratedColumnWireAndSQLSTATE(t *testing.T) {
 
 	// Explicit INSERT into generated column -> SQLSTATE 428C9 (simple & extended).
 	expectError(t, c.query(`INSERT INTO gen_items (id, price, qty, total) VALUES (3, 5, 2, 10)`), sqlstateGeneratedAlways)
-	expectError(t, extendedSQL(c, `INSERT INTO gen_items (id, price, qty, total) VALUES ($1, $2, $3, $4)`, [][]byte{
+	expectError(t, c.extendedSQL(`INSERT INTO gen_items (id, price, qty, total) VALUES ($1, $2, $3, $4)`, [][]byte{
 		[]byte("3"), []byte("5"), []byte("2"), []byte("10"),
 	}), sqlstateGeneratedAlways)
 
 	// Explicit UPDATE of generated column -> SQLSTATE 428C9 (simple & extended).
 	expectError(t, c.query(`UPDATE gen_items SET total = 999 WHERE id = 1`), sqlstateGeneratedAlways)
-	expectError(t, extendedSQL(c, `UPDATE gen_items SET total = $1 WHERE id = $2`, [][]byte{
+	expectError(t, c.extendedSQL(`UPDATE gen_items SET total = $1 WHERE id = $2`, [][]byte{
 		[]byte("999"), []byte("1"),
 	}), sqlstateGeneratedAlways)
 
@@ -225,7 +225,7 @@ func TestMergeReturningWireStreaming(t *testing.T) {
 	}
 
 	// Extended protocol MERGE ... RETURNING streams RowDescription + 2 DataRows + CommandComplete("MERGE 2").
-	extMsgs := extendedSQL(c, `MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET tag = s.tag RETURNING t.id, t.tag`, nil)
+	extMsgs := c.extendedSQL(`MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET tag = s.tag RETURNING t.id, t.tag`, nil)
 	if got := commandTagOf(t, extMsgs); got != "MERGE 2" {
 		t.Fatalf("extended MERGE RETURNING tag = %q, want %q", got, "MERGE 2")
 	}

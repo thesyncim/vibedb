@@ -35,7 +35,7 @@ func TestScalarCastASTTargetsNestingAndPrecedence(t *testing.T) {
 	}
 	wantDump := "select (* cast(numeric (+ path(0:a) n1)) n2) as n " +
 		"cast(json cast(text path(0:flag))) as j cast(boolean path(0:name)) as b from docs"
-	if got := dumpStmt(statement); got != wantDump {
+	if got := statement.dump(); got != wantDump {
 		t.Fatalf("CAST dump = %q, want %q", got, wantDump)
 	}
 }
@@ -53,7 +53,7 @@ func TestPostgreSQLScalarCastShorthandPrecedenceChainingAndPositions(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := dumpStmt(shortStatement), dumpStmt(explicitStatement); got != want {
+	if got, want := shortStatement.dump(), explicitStatement.dump(); got != want {
 		t.Fatalf("shorthand tree = %q, explicit tree = %q", got, want)
 	}
 	if len(shortStatement.Columns) != 4 {
@@ -143,18 +143,13 @@ func TestScalarCastUnsupportedTargetsAndFormsArePositioned0A000(t *testing.T) {
 		_, err := Parse(test.source)
 		var unsupported *FeatureNotSupportedError
 		want := strings.Index(test.source, test.at)
-		if !errors.As(err, &unsupported) || unsupported.Pos != want {
-			t.Fatalf("%q error = %T %v at %d, want 0A000-class at %d",
-				test.source, err, err, unsupportedPosition(unsupported), want)
+		if !errors.As(err, &unsupported) {
+			t.Fatalf("%q error = %T %v, want 0A000", test.source, err, err)
+		}
+		if unsupported.Pos != want {
+			t.Fatalf("%q error at %d, want %d", test.source, unsupported.Pos, want)
 		}
 	}
-}
-
-func unsupportedPosition(err *FeatureNotSupportedError) int {
-	if err == nil {
-		return -1
-	}
-	return err.Pos
 }
 
 func TestScalarCastNestingBoundAndParserReuse(t *testing.T) {

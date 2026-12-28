@@ -50,7 +50,7 @@ func (p *Parser) parseUpdateRowSelect(start int) error {
 		}
 		// Each output has its own branch. Only duplicate a predicate
 		// made of ordinary comparisons, paths, parameters and constants.
-		if !repeatableRowPredicate(predicate) {
+		if !predicate.repeatableRowPredicate() {
 			return newFeatureNotSupportedError(p.lx.src, pos, "UPDATE row SELECT requires a simple WHERE predicate")
 		}
 	}
@@ -72,17 +72,17 @@ func (p *Parser) parseUpdateRowSelect(start int) error {
 			branch.Whens[0] = ScalarWhen{Predicate: predicate, Result: expr, Pos: pos}
 			expr = branch
 		}
-		setUpdateValue(assignment, expr)
+		assignment.setValue(expr)
 	}
 	return nil
 }
 
-func repeatableRowPredicate(e *Expr) bool {
+func (e *Expr) repeatableRowPredicate() bool {
 	if e == nil || e.Subquery != nil || e.ScalarLeft != nil || e.ScalarRight != nil {
 		return false
 	}
 	for _, k := range e.Kids {
-		if !repeatableRowPredicate(k) {
+		if !k.repeatableRowPredicate() {
 			return false
 		}
 	}

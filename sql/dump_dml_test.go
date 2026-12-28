@@ -12,18 +12,18 @@ import (
 // and so the fuzz target's reparse comparison actually compares the whole tree
 // rather than the part somebody remembered to render.
 
-func dumpAny(s *Statement) string {
+func (s *Statement) dump() string {
 	switch s.Kind {
 	case KindInsert:
-		return dumpInsert(s.Insert)
+		return s.Insert.dump()
 	case KindUpdate:
-		return dumpUpdate(s.Update)
+		return s.Update.dump()
 	case KindDelete:
-		return dumpDelete(s.Delete)
+		return s.Delete.dump()
 	case KindCreateTable:
-		return dumpCreateTable(s.CreateTable)
+		return s.CreateTable.dump()
 	case KindCreateIndex:
-		return dumpCreateIndex(s.CreateIndex)
+		return s.CreateIndex.dump()
 	case KindAlterTable:
 		var b strings.Builder
 		b.WriteString("alter table ")
@@ -61,14 +61,14 @@ func dumpAny(s *Statement) string {
 		}
 		return b.String()
 	case KindCreatePropertyGraph:
-		return dumpCreatePropertyGraph(s.CreatePropertyGraph, true)
+		return s.CreatePropertyGraph.dump(true)
 	case KindDropPropertyGraph:
-		return dumpDropPropertyGraph(s.DropPropertyGraph, true)
+		return s.DropPropertyGraph.dump(true)
 	}
-	return dumpStmt(s.Select)
+	return s.Select.dump()
 }
 
-func dumpInsert(s *InsertStmt) string {
+func (s *InsertStmt) dump() string {
 	var b strings.Builder
 	b.WriteString("insert into ")
 	b.WriteString(s.Table)
@@ -85,7 +85,7 @@ func dumpInsert(s *InsertStmt) string {
 	}
 	if s.Source != nil {
 		b.WriteString(" source ")
-		b.WriteString(dumpStmt(s.Source))
+		b.WriteString(s.Source.dump())
 	}
 	for i := range s.Rows {
 		b.WriteString(" (")
@@ -138,7 +138,7 @@ func dumpInsert(s *InsertStmt) string {
 	return b.String()
 }
 
-func dumpUpdate(s *UpdateStmt) string {
+func (s *UpdateStmt) dump() string {
 	var b strings.Builder
 	b.WriteString("update ")
 	b.WriteString(s.Table)
@@ -181,7 +181,7 @@ func dumpAssignments(b *strings.Builder, assignments []UpdateAssignment) {
 	}
 }
 
-func dumpDelete(s *DeleteStmt) string {
+func (s *DeleteStmt) dump() string {
 	var b strings.Builder
 	b.WriteString("delete from ")
 	b.WriteString(s.Table)
@@ -232,7 +232,7 @@ func dumpMutationWindow(b *strings.Builder, order []OrderTerm, limit *Operand) {
 	}
 }
 
-func dumpCreateTable(s *CreateTableStmt) string {
+func (s *CreateTableStmt) dump() string {
 	var b strings.Builder
 	b.WriteString("create table ")
 	b.WriteString(s.Table)
@@ -262,7 +262,7 @@ func dumpCreateTable(s *CreateTableStmt) string {
 	return b.String()
 }
 
-func dumpCreateIndex(s *CreateIndexStmt) string {
+func (s *CreateIndexStmt) dump() string {
 	var b strings.Builder
 	b.WriteString("create ")
 	if s.Unique {

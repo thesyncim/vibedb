@@ -638,7 +638,7 @@ func BenchmarkPipelineBatchExecute(b *testing.B) {
 		})
 	}
 
-	// Per-query legacy decodeFrontend + writer framing baseline (1 Sync per query).
+	// Per-query legacy decode + writer framing baseline (1 Sync per query).
 	var single []byte
 	single = encodeTestBind(single, "", "s1", []int16{formatText}, [][]byte{[]byte("12345")}, []int16{formatText})
 	single = encodeTestExecute(single, "", 0)
@@ -659,7 +659,7 @@ func BenchmarkPipelineBatchExecute(b *testing.B) {
 				mlen := int(binary.BigEndian.Uint32(single[pos+1 : pos+5]))
 				body := single[pos+5 : pos+1+mlen]
 				pos += 1 + mlen
-				if err := decodeFrontend(&fm, tag, body); err != nil {
+				if err := fm.decode(tag, body); err != nil {
 					b.Fatal(err)
 				}
 				switch tag {

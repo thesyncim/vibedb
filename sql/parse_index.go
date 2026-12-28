@@ -292,7 +292,7 @@ func (p *Parser) parseIndexPath() (*PathExpr, string, error) {
 		if expr.Kind != ScalarPath {
 			p.indexExpr(pos)
 		}
-		path = firstScalarPath(expr)
+		path = expr.firstPath()
 		if path == nil {
 			return nil, "", p.errAt(expr.Pos, "expression index must reference at least one document path")
 		}
@@ -356,26 +356,26 @@ func (p *Parser) indexExpr(pos int) {
 	}
 }
 
-func firstScalarPath(expr *ScalarExpr) *PathExpr {
-	if expr == nil {
+func (e *ScalarExpr) firstPath() *PathExpr {
+	if e == nil {
 		return nil
 	}
-	if expr.Kind == ScalarPath && expr.Path != nil {
-		return expr.Path
+	if e.Kind == ScalarPath && e.Path != nil {
+		return e.Path
 	}
-	if p := firstScalarPath(expr.Left); p != nil {
+	if p := e.Left.firstPath(); p != nil {
 		return p
 	}
-	if p := firstScalarPath(expr.Right); p != nil {
+	if p := e.Right.firstPath(); p != nil {
 		return p
 	}
-	for i := range expr.Whens {
-		if p := firstScalarPath(expr.Whens[i].Match); p != nil {
+	for i := range e.Whens {
+		if p := e.Whens[i].Match.firstPath(); p != nil {
 			return p
 		}
-		if p := firstScalarPath(expr.Whens[i].Result); p != nil {
+		if p := e.Whens[i].Result.firstPath(); p != nil {
 			return p
 		}
 	}
-	return firstScalarPath(expr.Else)
+	return e.Else.firstPath()
 }

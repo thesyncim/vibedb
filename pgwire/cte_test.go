@@ -130,7 +130,7 @@ func TestCTESimpleExtendedAndDuplicateRowDescription(t *testing.T) {
 		t.Fatalf("simple CTE rows = %q, want [[b]]", rows)
 	}
 
-	msgs = extendedSQL(c, `
+	msgs = c.extendedSQL(`
 		WITH active(identifier, score) AS MATERIALIZED (
 			SELECT id, n FROM docs WHERE kind = $1
 		)
@@ -165,7 +165,7 @@ func TestCTEIntermediateBudgetNoPartialRowsAndRecovery(t *testing.T) {
 
 	for _, msgs := range [][]backendMessage{
 		c.query(statement),
-		extendedSQL(c, statement, nil),
+		c.extendedSQL(statement, nil),
 	} {
 		expectError(t, msgs, sqlstateProgramLimitExceeded)
 		if has(msgs, msgDataRow) {

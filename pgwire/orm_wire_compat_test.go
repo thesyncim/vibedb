@@ -46,7 +46,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 		)`))
 
 	// 2. $1-parameterized query against information_schema.columns with typed_results = on.
-	infoMsgs := extendedSQL(c, `
+	infoMsgs := c.extendedSQL(`
 		SELECT table_name, column_name, ordinal_position, is_nullable, data_type
 		FROM information_schema.columns
 		WHERE table_schema = 'public' AND table_name = $1
@@ -150,7 +150,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 		string(retRows[0][6]) != `\xdeadbeef` {
 		t.Fatalf("RETURNING rows = %q", retRows)
 	}
-	readBack := extendedSQL(c, `SELECT meta FROM orm_accounts WHERE id = $1`, [][]byte{[]byte("1")})
+	readBack := c.extendedSQL(`SELECT meta FROM orm_accounts WHERE id = $1`, [][]byte{[]byte("1")})
 	requireWireOK(t, readBack)
 	if rows := rowsOf(t, readBack); len(rows) != 1 || !bytes.Equal(rows[0][0], retRows[0][3]) {
 		t.Fatalf("SELECT reads meta %q, RETURNING gave %q", rows, retRows[0][3])
@@ -189,7 +189,7 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 
 	// 6. Single-quoted JSON string literal into JSONB column.
 	requireWireOK(t, c.query(`INSERT INTO orm_accounts (id, email, meta, created_at) VALUES (2, 'bob@example.com', '{"tier":"starter"}', '2026-06-15T14:30:00.123456Z')`))
-	selMsgs := extendedSQL(c, `SELECT meta ->> 'tier', created_at FROM orm_accounts WHERE id = $1`, [][]byte{[]byte("2")})
+	selMsgs := c.extendedSQL(`SELECT meta ->> 'tier', created_at FROM orm_accounts WHERE id = $1`, [][]byte{[]byte("2")})
 	requireWireOK(t, selMsgs)
 	selRows := rowsOf(t, selMsgs)
 	if len(selRows) != 1 || string(selRows[0][0]) != "starter" || string(selRows[0][1]) != "2026-06-15 14:30:00.123456+00" {
@@ -198,13 +198,13 @@ func TestTypedResultsVirtualCatalogsAndParameterizedReturning(t *testing.T) {
 
 	// 7. Unnamed Parse reuse must NOT serve stale RowDescription after toggling vibedb.typed_results.
 	qToggle := `SELECT id, email FROM orm_accounts WHERE id = $1`
-	msgsOn := extendedSQL(c, qToggle, [][]byte{[]byte("1")})
+	msgsOn := c.extendedSQL(qToggle, [][]byte{[]byte("1")})
 	requireWireOK(t, msgsOn)
 	if d := decodeRowDescription(t, find(t, msgsOn, msgRowDescription).body); d[0].oid != oidInt4 || d[1].oid != oidText {
 		t.Fatalf("typed_results=on OIDs = %+v", d)
 	}
 	requireWireOK(t, c.query(`SET vibedb.typed_results = off`))
-	msgsOff := extendedSQL(c, qToggle, [][]byte{[]byte("1")})
+	msgsOff := c.extendedSQL(qToggle, [][]byte{[]byte("1")})
 	requireWireOK(t, msgsOff)
 	if d := decodeRowDescription(t, find(t, msgsOff, msgRowDescription).body); d[0].oid != oidJSON || d[1].oid != oidJSON {
 		t.Fatalf("typed_results=off OIDs = %+v, want json/json", d)

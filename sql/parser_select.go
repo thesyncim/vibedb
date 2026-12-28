@@ -398,7 +398,7 @@ func (p *Parser) parseResultColumn() (ResultColumn, error) {
 	if col.Alias == "" {
 		// SCORE() names its output after the function; every other
 		// scalar column reaching this branch has no Scalar to name.
-		col.Alias = typedConstantOutputName(col.Scalar)
+		col.Alias = col.Scalar.typedConstantOutputName()
 	}
 	return col, nil
 }
@@ -496,7 +496,7 @@ func (p *Parser) finishScalarResultColumn(col ResultColumn, expr *ScalarExpr, re
 	}
 	col.Alias = alias
 	if col.Alias == "" {
-		col.Alias = typedConstantOutputName(expr)
+		col.Alias = expr.typedConstantOutputName()
 	}
 	if restorePath && expr.Kind == ScalarPath {
 		// A BOOL/TEXT type head without a following string is an ordinary
@@ -511,17 +511,17 @@ func (p *Parser) finishScalarResultColumn(col ResultColumn, expr *ScalarExpr, re
 // typed-string slice. Parentheses disappear from the AST and an outer cast
 // replaces the weaker inner type name; any arithmetic or concatenation root
 // deliberately falls back to ?column?.
-func typedConstantOutputName(expr *ScalarExpr) string {
+func (e *ScalarExpr) typedConstantOutputName() string {
 	// SCORE() names its output like PostgreSQL names a function call: the
 	// function name, so SELECT SCORE() needs no alias to be addressable.
-	if expr != nil && expr.Kind == ScalarScore {
+	if e != nil && e.Kind == ScalarScore {
 		return "score"
 	}
-	if expr != nil && expr.Kind == ScalarFunc && expr.Value.Text != "" {
-		return expr.Value.Text
+	if e != nil && e.Kind == ScalarFunc && e.Value.Text != "" {
+		return e.Value.Text
 	}
-	if expr != nil && expr.Kind == ScalarBinary && expr.Op.Conditional() {
-		switch expr.Op {
+	if e != nil && e.Kind == ScalarBinary && e.Op.Conditional() {
+		switch e.Op {
 		case ScalarCoalesce:
 			return "coalesce"
 		case ScalarGreatest:
@@ -532,17 +532,17 @@ func typedConstantOutputName(expr *ScalarExpr) string {
 			return "nullif"
 		}
 	}
-	if expr == nil || expr.Kind != ScalarCast {
+	if e == nil || e.Kind != ScalarCast {
 		return ""
 	}
 	found := false
-	for node := expr; node != nil && node.Kind == ScalarCast; node = node.Left {
+	for node := e; node != nil && node.Kind == ScalarCast; node = node.Left {
 		found = found || node.TypedConstant
 	}
 	if !found {
 		return ""
 	}
-	return expr.CastTypeName()
+	return e.CastTypeName()
 }
 
 // CastTypeName is the PostgreSQL name of a cast's target type, which names a
@@ -814,7 +814,7 @@ func (p *Parser) validateSelectSRF() error {
 				break
 			}
 			if column.Scalar != nil {
-				if _, hasAggregate := scalarDependencyKinds(column.Scalar); hasAggregate {
+				if _, hasAggregate := column.Scalar.dependencyKinds(); hasAggregate {
 					aggregated = true
 					break
 				}
@@ -825,7 +825,7 @@ func (p *Parser) validateSelectSRF() error {
 		return nil
 	}
 	for _, key := range p.out.GroupBy {
-		if key == srf.path || (key.Source == srf.path.Source && sameSegments(key.Segments, srf.path.Segments)) {
+		if sameSpec(key, srf.path) {
 			return nil
 		}
 	}
@@ -907,7 +907,7 @@ func (p *Parser) parseGroupBy() error {
 			}
 			p.advance()
 			if col.Scalar != nil {
-				if _, hasAgg := scalarDependencyKinds(col.Scalar); hasAgg {
+				if _, hasAgg := col.Scalar.dependencyKinds(); hasAgg {
 					return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
 				}
 				ext := p.extensions()
@@ -921,7 +921,7 @@ func (p *Parser) parseGroupBy() error {
 			if err != nil {
 				return err
 			}
-			if _, hasAgg := scalarDependencyKinds(expr); hasAgg {
+			if _, hasAgg := expr.dependencyKinds(); hasAgg {
 				return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
 			}
 			if expr.Kind == ScalarPath && expr.Path != nil {
@@ -943,7 +943,7 @@ func (p *Parser) parseGroupBy() error {
 				if err != nil {
 					return err
 				}
-				if _, hasAgg := scalarDependencyKinds(expr); hasAgg {
+				if _, hasAgg := expr.dependencyKinds(); hasAgg {
 					return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
 				}
 				ext := p.extensions()
@@ -957,7 +957,7 @@ func (p *Parser) parseGroupBy() error {
 					col := &p.columns[i]
 					if col.Alias != "" && col.Alias == name && col.Agg == AggNone && col.Window == nil {
 						if col.Scalar != nil {
-							if _, hasAgg := scalarDependencyKinds(col.Scalar); hasAgg {
+							if _, hasAgg := col.Scalar.dependencyKinds(); hasAgg {
 								return p.errAt(pos, "GROUP BY cannot group by an aggregate: an aggregate is computed per group, not per row")
 							}
 							ext := p.extensions()
@@ -1138,7 +1138,7 @@ func (p *Parser) parseOrderTerm(
 		}
 	}
 	if expression != nil {
-		if text, constant := orderConstant(expression); constant && allowOutputPosition {
+		if text, constant := expression.orderConstant(); constant && allowOutputPosition {
 			// Parentheses and a sign don't make a number an expression.
 			var err error
 			term.Output, err = orderPosition(p.lx.src, term.Pos, text, len(p.columns), deferredOutputArity)

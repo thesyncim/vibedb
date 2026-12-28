@@ -70,16 +70,16 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 			}
 		}
 	}
-	s.w.copyOutResponse(cmd.wireFormat(), len(colNames))
+	s.w.copyResponse(msgCopyOutResponse, cmd.wireFormat(), len(colNames))
 
 	exp := acquireCopyExportBuffer()
 	buf := beginCopyDataFrame(exp.frame)
 	cellScratch := exp.cell
 	defer func() {
 		exp.frame, exp.cell = buf, cellScratch
-		releaseCopyExportBuffer(exp)
+		exp.release()
 	}()
-	safe := computeCopyExportSafeOptions(cmd)
+	safe := cmd.exportSafeOptions()
 
 	if cmd.format == copyFormatBinary {
 		buf = appendCopyBinaryHeader(buf)
@@ -87,7 +87,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 		buf = appendCopyHeaderRow(buf, colNames, cmd)
 		if len(buf) >= copyExportFrameBytes+5 {
 			var fErr error
-			buf, fErr = flushCopyDataFrame(s.w, buf)
+			buf, fErr = s.w.flushCopyDataFrame(buf)
 			if fErr != nil {
 				return fErr
 			}
@@ -119,7 +119,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 			count++
 			if len(buf) >= copyExportFrameBytes+5 {
 				var fErr error
-				buf, fErr = flushCopyDataFrame(s.w, buf)
+				buf, fErr = s.w.flushCopyDataFrame(buf)
 				if fErr != nil {
 					return fErr
 				}
@@ -148,7 +148,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 			count++
 			if len(buf) >= copyExportFrameBytes+5 {
 				var fErr error
-				buf, fErr = flushCopyDataFrame(s.w, buf)
+				buf, fErr = s.w.flushCopyDataFrame(buf)
 				if fErr != nil {
 					return fErr
 				}
@@ -164,7 +164,7 @@ func (s *session) executeCopyToStdout(cmd *copyCommand) error {
 		return s.queryCanceledError()
 	}
 	var fErr error
-	buf, fErr = flushCopyDataFrame(s.w, buf)
+	buf, fErr = s.w.flushCopyDataFrame(buf)
 	if fErr != nil {
 		return fErr
 	}

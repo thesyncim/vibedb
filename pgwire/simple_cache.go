@@ -127,7 +127,7 @@ func (s *session) storeSimple(text string, stmt *prepared) bool {
 			}
 		}
 	}
-	charge := preparedInputCharge("", text, 0) + preparedDerivedCharge(stmt)
+	charge := preparedInputCharge("", text, 0) + stmt.derivedCharge()
 	if charge > maxPreparedInputBytes {
 		if evicted {
 			_ = s.syncConnMem()

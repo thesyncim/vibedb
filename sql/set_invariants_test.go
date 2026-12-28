@@ -120,7 +120,7 @@ func checkSetExprInvariants(
 				expr.ParamBase, expr.ParamBase+expr.Params,
 				expr.Select.ParamBase, expr.Select.ParamBase+expr.Select.Params)
 		}
-		columns, deferred := setSelectArity(expr.Select)
+		columns, deferred := expr.Select.setArity()
 		if expr.Columns != columns || expr.ArityDeferred != deferred {
 			t.Fatalf("leaf arity = (%d,%v), want (%d,%v)",
 				expr.Columns, expr.ArityDeferred, columns, deferred)

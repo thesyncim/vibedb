@@ -706,7 +706,7 @@ func (s *setExpressionParser) parseTableLeaf(scope *cteScope) (*SetExpr, error) 
 		)
 	}
 	ref := TableRef{Name: name, Alias: name, Pos: namePos}
-	if definition := lookupSetCTE(scope, name); definition != nil {
+	if definition := scope.lookup(name); definition != nil {
 		ref.Kind = RelationCTE
 		ref.Query = definition.Query
 	}
@@ -729,17 +729,6 @@ func (s *setExpressionParser) parseTableLeaf(scope *cteScope) (*SetExpr, error) 
 		Columns: 1, ArityDeferred: true, ParamBase: base, Pos: start, End: -1,
 	}
 	return node, nil
-}
-
-func lookupSetCTE(scope *cteScope, name string) *CommonTableExpr {
-	for ; scope != nil; scope = scope.outer {
-		for i := len(scope.defs) - 1; i >= 0; i-- {
-			if scope.defs[i].Name == name {
-				return &scope.defs[i]
-			}
-		}
-	}
-	return nil
 }
 
 func (s *setExpressionParser) parseLeaf(scope *cteScope) (*SetExpr, error) {
@@ -819,8 +808,8 @@ scanned:
 	base := s.params
 	query.ParamBase = base
 	s.params += query.Params
-	shiftSelectPositions(query, start)
-	columns, deferred := setSelectArity(query)
+	query.shiftPositions(start)
+	columns, deferred := query.setArity()
 	node, err := s.node(start)
 	if err != nil {
 		return nil, err
@@ -1215,7 +1204,7 @@ func (s *setExpressionParser) outputName(
 	if column.Window != nil {
 		return "", true
 	}
-	if column.Path != nil && len(column.Path.Segments) == 0 && column.Agg == AggNone {
+	if column.isStar() {
 		return "*", true
 	}
 	buffer := s.owner.tmp[:0]
@@ -1256,81 +1245,71 @@ func setAggregateName(kind AggKind) string {
 	}
 }
 
-func setSelectArity(statement *SelectStmt) (int, bool) {
-	for column := range statement.Columns {
-		item := &statement.Columns[column]
-		if item.Agg == AggNone && item.Path != nil && len(item.Path.Segments) == 0 {
-			return len(statement.Columns), true
-		}
-	}
-	return len(statement.Columns), false
+func (s *SelectStmt) setArity() (columns int, deferred bool) {
+	return len(s.Columns), s.hasStar()
 }
 
-// shiftSetExpressionPositions rebases every retained source offset while
+// shiftPositions rebases every retained source offset while
 // avoiding the one shallow-mirrored first SelectStmt. The outward SelectStmt
 // has already shifted the slices it shares with that leaf.
-func shiftSetExpressionPositions(
-	expression *SetExpression,
-	delta int,
-	mirroredFirst *SelectStmt,
-) {
-	if expression == nil {
+func (e *SetExpression) shiftPositions(delta int) {
+	if e == nil {
 		return
 	}
-	expression.Pos += delta
-	for i := range expression.Outputs {
-		expression.Outputs[i].Pos += delta
+	e.Pos += delta
+	for i := range e.Outputs {
+		e.Outputs[i].Pos += delta
 	}
-	shiftSetTailPositions(expression.Tail, delta)
-	shiftSetExprPositions(expression.Root, delta, mirroredFirst)
+	e.Tail.shiftPositions(delta)
+	e.Root.shiftPositions(delta, e.First)
 }
 
-func shiftSetExprPositions(expr *SetExpr, delta int, mirroredFirst *SelectStmt) {
-	if expr == nil {
+func (e *SetExpr) shiftPositions(delta int, mirroredFirst *SelectStmt) {
+	if e == nil {
 		return
 	}
-	expr.Pos += delta
-	if expr.End >= 0 {
-		expr.End += delta
+	e.Pos += delta
+	if e.End >= 0 {
+		e.End += delta
 	}
-	switch expr.Kind {
+	switch e.Kind {
 	case SetSelectExpr:
-		if expr.Select != mirroredFirst {
-			shiftSelectPositions(expr.Select, delta)
+		if e.Select != mirroredFirst {
+			e.Select.shiftPositions(delta)
 		}
 	case SetValuesExpr:
-		if expr.Values != nil {
-			expr.Values.Pos += delta
-			for row := range expr.Values.Rows {
-				expr.Values.Rows[row].Pos += delta
-				for value := range expr.Values.Rows[row].Values {
-					item := &expr.Values.Rows[row].Values[value]
+		if e.Values != nil {
+			e.Values.Pos += delta
+			for row := range e.Values.Rows {
+				e.Values.Rows[row].Pos += delta
+				for value := range e.Values.Rows[row].Values {
+					item := &e.Values.Rows[row].Values[value]
 					item.Pos += delta
 					item.Operand.Pos += delta
 				}
 			}
 		}
-		if expr.First != mirroredFirst {
-			shiftSelectPositions(expr.First, delta)
+		if e.First != mirroredFirst {
+			e.First.shiftPositions(delta)
 		}
 	case SetTableExpr:
-		if expr.Table != nil {
-			expr.Table.Pos += delta
-			expr.Table.Ref.Pos += delta
+		if e.Table != nil {
+			e.Table.Pos += delta
+			e.Table.Ref.Pos += delta
 		}
-		if expr.Select != mirroredFirst {
-			shiftSelectPositions(expr.Select, delta)
+		if e.Select != mirroredFirst {
+			e.Select.shiftPositions(delta)
 		}
 	case SetBinaryExpr:
-		shiftSetExprPositions(expr.Left, delta, mirroredFirst)
-		shiftSetExprPositions(expr.Right, delta, mirroredFirst)
+		e.Left.shiftPositions(delta, mirroredFirst)
+		e.Right.shiftPositions(delta, mirroredFirst)
 	case SetGroupExpr:
-		shiftSetTailPositions(expr.Tail, delta)
-		shiftSetExprPositions(expr.Child, delta, mirroredFirst)
+		e.Tail.shiftPositions(delta)
+		e.Child.shiftPositions(delta, mirroredFirst)
 	}
 }
 
-func shiftSetTailPositions(tail *SetTail, delta int) {
+func (tail *SetTail) shiftPositions(delta int) {
 	if tail == nil {
 		return
 	}

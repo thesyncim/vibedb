@@ -46,7 +46,7 @@ func BenchmarkDataRowEncodingDirect(b *testing.B) {
 			for c := range cols {
 				cells[c] = cursor.Cell(c)
 			}
-			if err := writeDataRow(w, cells, cols, nil); err != nil {
+			if err := w.writeDataRow(cells, cols, nil); err != nil {
 				b.Fatal(err)
 			}
 		}

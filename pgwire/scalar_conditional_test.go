@@ -16,7 +16,7 @@ func TestScalarConditionalWireRowsAndRecovery(t *testing.T) {
 	if description[0].oid != oidText {
 		t.Fatalf("conditional metadata = %+v", description)
 	}
-	messages = extendedSQL(c, `SELECT COALESCE(NULLIF($1::TEXT, ''), 'fallback'), GREATEST($2::NUMERIC, 0)`, [][]byte{[]byte(""), []byte("-1")})
+	messages = c.extendedSQL(`SELECT COALESCE(NULLIF($1::TEXT, ''), 'fallback'), GREATEST($2::NUMERIC, 0)`, [][]byte{[]byte(""), []byte("-1")})
 	if has(messages, msgErrorResponse) {
 		t.Fatalf("conditional extended query: %q", messages)
 	}

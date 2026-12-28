@@ -194,7 +194,7 @@ func (s *session) executeCopyFromStdin(cmd *copyCommand) (resultErr error) {
 		}
 	}
 
-	s.w.copyInResponse(cmd.wireFormat(), numCols)
+	s.w.copyResponse(msgCopyInResponse, cmd.wireFormat(), numCols)
 	if err := s.w.flush(); err != nil {
 		tx.rollback(ctx)
 		return err

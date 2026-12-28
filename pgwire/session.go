@@ -1111,7 +1111,7 @@ func (s *session) dispatch(tag byte, body []byte) error {
 			return ferr
 		}
 	}
-	if err := decodeFrontend(&s.msg, tag, body); err != nil {
+	if err := s.msg.decode(tag, body); err != nil {
 		code := sqlstateProtocolViolation
 		if errors.Is(err, errUnimplementedSubprotocol) {
 			code = sqlstateFeatureNotSupported
@@ -1164,7 +1164,7 @@ func (s *session) dispatch(tag byte, body []byte) error {
 		return s.extended(tag)
 	default:
 		// A 'p' after authentication is the only tag that reaches here:
-		// decodeFrontend accepts it, and there is no exchange left for it to
+		// decode accepts it, and there is no exchange left for it to
 		// belong to.
 		return s.die(fatal(sqlstateProtocolViolation,
 			"an authentication response arrived after authentication had completed"))

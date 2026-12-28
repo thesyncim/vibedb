@@ -135,7 +135,7 @@ func (p *Parser) parseSimilarToPattern(ctx scalarExprContext) (regex *ScalarExpr
 			return nil, false, err
 		}
 	}
-	if isStringConstant(pattern) && (escape == nil || isStringConstant(escape)) {
+	if pattern.isStringConstant() && (escape == nil || escape.isStringConstant()) {
 		escText := ""
 		if escape != nil {
 			escText = escape.Value.Text
@@ -163,6 +163,6 @@ func (p *Parser) parseSimilarToPattern(ctx scalarExprContext) (regex *ScalarExpr
 	return fn, false, nil
 }
 
-func isStringConstant(e *ScalarExpr) bool {
+func (e *ScalarExpr) isStringConstant() bool {
 	return e != nil && e.Kind == ScalarLiteral && e.Value.Kind == OperandString
 }

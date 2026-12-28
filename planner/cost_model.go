@@ -360,7 +360,7 @@ func (m *DistributedPlanModel) Provided(
 			if meta.Distribution.Kind != DistributionAny {
 				dist = meta.Distribution
 			}
-			if idx, ok := selectBestScanIndex(meta); ok {
+			if idx, ok := meta.selectBestScanIndex(); ok {
 				ord = idx.Ordering
 			} else if len(meta.Indexes) > 0 {
 				ord = meta.Indexes[0].Ordering
@@ -529,7 +529,7 @@ func (m *DistributedPlanModel) LocalCost(
 			baseRows = meta.EstRows
 		}
 		pages := math.Ceil((baseRows * outWidth) / cfg.PageBytes)
-		shards := max(1, float64(max(1, metaShards(meta))))
+		shards := max(1, float64(max(1, meta.shards())))
 		return Cost{
 			Startup: shards * cfg.NetworkRPCRoundTrip * 0.1,
 			CPU:     baseRows * cfg.SeqScanRowCPU,
@@ -546,7 +546,7 @@ func (m *DistributedPlanModel) LocalCost(
 			if meta.EstRows > baseRows {
 				baseRows = meta.EstRows
 			}
-			if !scanFiltersMatchAnyIndex(meta) {
+			if !meta.scanFiltersMatchAnyIndex() {
 				scanRows = baseRows
 			}
 		}
@@ -559,18 +559,18 @@ func (m *DistributedPlanModel) LocalCost(
 		}, nil
 
 	case OpFilter:
-		inRows := childRows(memo, children, 0, outRows)
+		inRows := memo.childRows(children, 0, outRows)
 		return Cost{CPU: inRows * cfg.FilterEvalCPU}, nil
 
 	case OpProject:
-		inRows := childRows(memo, children, 0, outRows)
+		inRows := memo.childRows(children, 0, outRows)
 		return Cost{CPU: inRows * cfg.ProjectRowCPU}, nil
 
 	case OpLimit:
 		return Cost{CPU: outRows * 0.05}, nil
 
 	case OpSort:
-		inRows := childRows(memo, children, 0, outRows)
+		inRows := memo.childRows(children, 0, outRows)
 		mem := inRows * outWidth
 		spillIO, spillCPU := cfg.spillPenalty(mem)
 		return Cost{
@@ -581,7 +581,7 @@ func (m *DistributedPlanModel) LocalCost(
 		}, nil
 
 	case OpTopK:
-		inRows := childRows(memo, children, 0, outRows)
+		inRows := memo.childRows(children, 0, outRows)
 		k := max(1, outRows)
 		if meta != nil && meta.Limit+meta.Offset > 0 {
 			k = min(inRows, float64(meta.Limit+meta.Offset))
@@ -594,7 +594,7 @@ func (m *DistributedPlanModel) LocalCost(
 		}, nil
 
 	case OpSinglePhaseAggregate, OpPartialAggregate, OpFinalAggregate:
-		inRows := childRows(memo, children, 0, outRows)
+		inRows := memo.childRows(children, 0, outRows)
 		mem := outRows * (outWidth + 64)
 		spillIO, spillCPU := cfg.spillPenalty(mem)
 		return Cost{
@@ -604,10 +604,10 @@ func (m *DistributedPlanModel) LocalCost(
 		}, nil
 
 	case OpHashJoin, OpColocatedJoin, OpBroadcastJoin, OpShuffleJoin, OpSemiHashJoin, OpAntiHashJoin:
-		lRows := childRows(memo, children, 0, 1000)
-		rRows := childRows(memo, children, 1, 1000)
-		lWidth := childWidth(memo, children, 0, 64)
-		rWidth := childWidth(memo, children, 1, 64)
+		lRows := memo.childRows(children, 0, 1000)
+		rRows := memo.childRows(children, 1, 1000)
+		lWidth := memo.childWidth(children, 0, 64)
+		rWidth := memo.childWidth(children, 1, 64)
 		shards := uint32(1)
 		if (expr.Op == OpColocatedJoin || expr.Op == OpShuffleJoin) && len(children) == 2 {
 			shards = max(uint32(1), max(children[0].Provided.Distribution.Partitions, children[1].Provided.Distribution.Partitions))
@@ -644,24 +644,24 @@ func (m *DistributedPlanModel) LocalCost(
 		}, nil
 
 	case OpMergeJoin:
-		lRows := childRows(memo, children, 0, 1000)
-		rRows := childRows(memo, children, 1, 1000)
+		lRows := memo.childRows(children, 0, 1000)
+		rRows := memo.childRows(children, 1, 1000)
 		return Cost{
 			CPU:    (lRows + rRows + outRows) * cfg.MergeJoinRowCPU,
 			Memory: outWidth * 64,
 		}, nil
 
 	case OpNestedLoopJoin:
-		lRows := childRows(memo, children, 0, 1000)
-		rRows := childRows(memo, children, 1, 1000)
+		lRows := memo.childRows(children, 0, 1000)
+		rRows := memo.childRows(children, 1, 1000)
 		return Cost{
 			CPU:    lRows * rRows * cfg.FilterEvalCPU,
 			Memory: outWidth * 16,
 		}, nil
 
 	case OpIndexNestedLoopJoin:
-		lRows := childRows(memo, children, 0, 100)
-		rWidth := childWidth(memo, children, 1, 64)
+		lRows := memo.childRows(children, 0, 100)
+		rWidth := memo.childWidth(children, 1, 64)
 		return Cost{
 			CPU:     lRows * cfg.IndexProbeCPU * 2.0,
 			IO:      lRows * cfg.RandomPageIO * 0.25,
@@ -902,17 +902,17 @@ func (m *DistributedPlanModel) joinKeyColumnsInto(memo *Memo, leftGroup, rightGr
 	}
 	lCols := lLog.EffectiveOutputCols()
 	rCols := rLog.EffectiveOutputCols()
-	return collectJoinKeyColumns(pred, lCols, rCols, lKeys, rKeys)
+	return pred.collectJoinKeyColumns(lCols, rCols, lKeys, rKeys)
 }
 
-func collectJoinKeyColumns(p *Pred, lCols, rCols ColSet, lKeys, rKeys []ColumnID) ([]ColumnID, []ColumnID) {
+func (p *Pred) collectJoinKeyColumns(lCols, rCols ColSet, lKeys, rKeys []ColumnID) ([]ColumnID, []ColumnID) {
 	if p == nil {
 		return lKeys, rKeys
 	}
 	switch p.Kind {
 	case PredAnd:
 		for _, k := range p.Kids {
-			lKeys, rKeys = collectJoinKeyColumns(k, lCols, rCols, lKeys, rKeys)
+			lKeys, rKeys = k.collectJoinKeyColumns(lCols, rCols, lKeys, rKeys)
 		}
 	case PredColEq:
 		if lCols.Contains(p.Col) && rCols.Contains(p.RightCol) {
@@ -952,48 +952,44 @@ func (m *DistributedPlanModel) groupHasIndexForKeys(memo *Memo, group GroupID, k
 	return false
 }
 
-func selectBestScanIndex(meta *RelNode) (RelIndex, bool) {
-	if meta == nil || len(meta.Indexes) == 0 {
+func (n *RelNode) selectBestScanIndex() (RelIndex, bool) {
+	if n == nil || len(n.Indexes) == 0 {
 		return RelIndex{}, false
 	}
-	if len(meta.PushedFilters) > 0 {
+	if len(n.PushedFilters) > 0 {
 		var filterCols ColSet
-		for _, f := range meta.PushedFilters {
+		for _, f := range n.PushedFilters {
 			switch f.Kind {
 			case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte, PredLike:
 				filterCols.Add(f.Col)
 			}
 		}
-		for _, idx := range meta.Indexes {
+		for _, idx := range n.Indexes {
 			if len(idx.Columns) > 0 && filterCols.Contains(idx.Columns[0]) {
 				return idx, true
 			}
 		}
 	}
-	for _, idx := range meta.Indexes {
+	for _, idx := range n.Indexes {
 		if len(idx.Ordering) > 0 {
 			return idx, true
 		}
 	}
-	return meta.Indexes[0], true
+	return n.Indexes[0], true
 }
 
-func scanFiltersMatchAnyIndex(meta *RelNode) bool {
-	if meta == nil || len(meta.Indexes) == 0 || len(meta.PushedFilters) == 0 {
+func (n *RelNode) scanFiltersMatchAnyIndex() bool {
+	if n == nil || len(n.Indexes) == 0 || len(n.PushedFilters) == 0 {
 		return false
 	}
 	var filterCols ColSet
-	for _, f := range meta.PushedFilters {
+	for _, f := range n.PushedFilters {
 		switch f.Kind {
 		case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte:
 			filterCols.Add(f.Col)
 		case PredLike:
 			if f.ValueJSON != "" {
-				rawPat := f.ValueJSON
-				if decoded, ok := decodeCanonicalJSONString(f.ValueJSON); ok {
-					rawPat = decoded
-				}
-				kind, _, _ := classifyLikePattern(rawPat)
+				kind, _, _ := classifyLikePattern(rawLikePattern(f.ValueJSON))
 				if kind == likePatternExact || kind == likePatternPrefix {
 					filterCols.Add(f.Col)
 				}
@@ -1003,7 +999,7 @@ func scanFiltersMatchAnyIndex(meta *RelNode) bool {
 	if filterCols.Empty() {
 		return false
 	}
-	for _, idx := range meta.Indexes {
+	for _, idx := range n.Indexes {
 		if len(idx.Columns) > 0 && filterCols.Contains(idx.Columns[0]) {
 			return true
 		}
@@ -1020,32 +1016,32 @@ func mapPassThroughCol(projs []ProjectItem, inputCol ColumnID) (ColumnID, bool) 
 	return 0, false
 }
 
-func childRows(memo *Memo, children []*Plan, idx int, fallback float64) float64 {
+func (m *Memo) childRows(children []*Plan, idx int, fallback float64) float64 {
 	if idx >= len(children) || children[idx] == nil {
 		return fallback
 	}
-	if l, ok := memo.logicalOK(children[idx].Group); ok {
+	if l, ok := m.logicalOK(children[idx].Group); ok {
 		return l.Rows.Normalize(fallback).Value
 	}
 	return fallback
 }
 
-func childWidth(memo *Memo, children []*Plan, idx int, fallback float64) float64 {
+func (m *Memo) childWidth(children []*Plan, idx int, fallback float64) float64 {
 	if idx >= len(children) || children[idx] == nil {
 		return fallback
 	}
-	if l, ok := memo.logicalOK(children[idx].Group); ok {
+	if l, ok := m.logicalOK(children[idx].Group); ok {
 		return max(8, l.RowBytes.Normalize(fallback).Value)
 	}
 	return fallback
 }
 
-func metaShards(meta *RelNode) uint32 {
-	if meta == nil {
+func (n *RelNode) shards() uint32 {
+	if n == nil {
 		return 1
 	}
-	if meta.Distribution.Partitions > 0 {
-		return meta.Distribution.Partitions
+	if n.Distribution.Partitions > 0 {
+		return n.Distribution.Partitions
 	}
 	return 1
 }

@@ -75,7 +75,7 @@ func bindArgs(
 	// Reserve one contiguous destination before taking any string or Number
 	// views into decodeStore, so a later append cannot move the backing array
 	// out from under an earlier argument.
-	decoded := paramDecodeReserve(m, stmt)
+	decoded := m.paramDecodeReserve(stmt)
 	if cap(decodeStore) < decoded {
 		decodeStore = make([]byte, 0, decoded)
 	}
@@ -234,7 +234,7 @@ func inferredParameterOID(paramType sqldriver.ParamType) int32 {
 	}
 }
 
-func validateDeclaredParamOIDs(p *prepared) error {
+func (p *prepared) validateDeclaredParamOIDs() error {
 	if p == nil || len(p.paramOIDs) == 0 || len(p.paramTypes) == 0 {
 		return nil
 	}

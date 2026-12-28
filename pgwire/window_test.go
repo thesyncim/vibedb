@@ -57,7 +57,7 @@ func TestWindowSimpleExtendedPeerDefaultsExactDecimalsAndRowDescription(t *testi
 		t.Fatalf("simple window tag = %q, want SELECT 4", got)
 	}
 
-	messages = extendedSQL(c, `
+	messages = c.extendedSQL(`
 		SELECT id,
 			LAG(value, $1, NULL) OVER (PARTITION BY team ORDER BY score) AS previous,
 			NTILE($2) OVER (PARTITION BY team ORDER BY score) AS tile,
@@ -96,7 +96,7 @@ func TestWindowProtocolNamedRangeExclusionSQLStateAndPosition(t *testing.T) {
 		WINDOW partitioned AS (PARTITION BY team),
 		       ordered AS (partitioned ORDER BY score)
 		ORDER BY id`
-	messages := extendedSQL(c, statement, [][]byte{[]byte("5e-1"), []byte("0.5000")})
+	messages := c.extendedSQL(statement, [][]byte{[]byte("5e-1"), []byte("0.5000")})
 	description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 	if len(description) != 2 || description[0].name != "id" ||
 		description[1].name != "ranged" || description[0].oid != oidJSON ||
@@ -130,7 +130,7 @@ func TestWindowProtocolNamedRangeExclusionSQLStateAndPosition(t *testing.T) {
 		{`"m"`, `2`, `300`}, {`"n"`, `2`, `300`},
 	})
 
-	messages = extendedSQL(c, statement, [][]byte{[]byte("-0.01"), []byte("0.5")})
+	messages = c.extendedSQL(statement, [][]byte{[]byte("-0.01"), []byte("0.5")})
 	expectError(t, messages, sqlstateInvalidParameterValue)
 	if has(messages, msgDataRow) || has(messages, msgCommandComplete) {
 		t.Fatalf("invalid RANGE bind emitted rows/completion: %s", tags(messages))
@@ -205,7 +205,7 @@ func TestWindowPreparedTransactionReuseAndRuntimeSQLStateRecovery(t *testing.T) 
 		t.Fatalf("WindowArgumentError SQLSTATE = %s, want %s",
 			got, sqlstateInvalidParameterValue)
 	}
-	messages := extendedSQL(c,
+	messages := c.extendedSQL(
 		`SELECT NTILE($1) OVER (ORDER BY score) AS tile FROM events`,
 		[][]byte{[]byte("0")},
 	)
@@ -226,7 +226,7 @@ func TestWindowProtocolBudgetAndCancellationPublishNoRowsAndRecover(t *testing.T
 		`WINDOW ranged AS (ORDER BY id RANGE CURRENT ROW EXCLUDE TIES)`
 	for _, messages := range [][]backendMessage{
 		budgetClient.query(statement),
-		extendedSQL(budgetClient, statement, nil),
+		budgetClient.extendedSQL(statement, nil),
 	} {
 		expectError(t, messages, sqlstateProgramLimitExceeded)
 		if has(messages, msgDataRow) {

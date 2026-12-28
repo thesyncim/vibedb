@@ -91,7 +91,7 @@ func TestReadByKeyMatchesExecutor(t *testing.T) {
 					want := runSessionBytes(t, s, conn, bindFrames("p", formats, params...))
 					delete(s.portals, "p")
 					frames := bindFrames("", formats, params...)
-					got, used := drainInlineFrames(s, frames, nil)
+					got, used := s.drainInlineFrames(frames, nil)
 					if used == 0 {
 						continue
 					}
@@ -172,7 +172,7 @@ func TestReadKeyRangeMatchesExecutor(t *testing.T) {
 				want := runSessionBytes(t, s, conn, bindFrames("p", formats, params...))
 				delete(s.portals, "p")
 				frames := bindFrames("", formats, params...)
-				got, used := drainInlineFrames(s, frames, nil)
+				got, used := s.drainInlineFrames(frames, nil)
 				if used == 0 {
 					if test.direct && b == bounds[0] {
 						t.Errorf("%s of %v took the executor", test.query, b)
@@ -204,7 +204,7 @@ func TestReadKeyRangeDoesNotAllocate(t *testing.T) {
 	out := make([]byte, 0, 8192)
 	for name, frames := range map[string][]byte{"prepared": bindFrames("", nil, "20", "83"), "text": text} {
 		if allocs := testing.AllocsPerRun(200, func() {
-			if got, used := drainInlineFrames(s, frames, out); used != len(frames) || bytes.Count(got, []byte("SELECT 64")) != 1 {
+			if got, used := s.drainInlineFrames(frames, out); used != len(frames) || bytes.Count(got, []byte("SELECT 64")) != 1 {
 				t.Fatalf("%s: took the executor", name)
 			}
 		}); allocs != 0 {
@@ -221,7 +221,7 @@ func TestReadByKeyDoesNotAllocate(t *testing.T) {
 	frames := bindFrames("", nil, "42")
 	out := make([]byte, 0, 1024)
 	if allocs := testing.AllocsPerRun(200, func() {
-		if _, used := drainInlineFrames(s, frames, out); used != len(frames) {
+		if _, used := s.drainInlineFrames(frames, out); used != len(frames) {
 			t.Fatal("took the executor")
 		}
 	}); allocs != 0 {

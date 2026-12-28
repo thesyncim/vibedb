@@ -257,7 +257,7 @@ func TestSimpleReadByKeyDoesNotAllocate(t *testing.T) {
 	runSessionBytes(t, s, conn, query(2))
 	message, out := query(42), make([]byte, 0, 1024)
 	if allocs := testing.AllocsPerRun(200, func() {
-		if _, used := drainInlineFrames(s, message, out); used != len(message) {
+		if _, used := s.drainInlineFrames(message, out); used != len(message) {
 			t.Fatal("took the executor")
 		}
 	}); allocs != 0 {

@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-func dumpSetStmt(statement *SelectStmt) string {
+func (statement *SelectStmt) dumpSet() string {
 	var b strings.Builder
 	if statement.Correlation != nil {
 		dumpCorrelation(&b, statement.Correlation)
@@ -43,7 +43,7 @@ func dumpSetExpr(b *strings.Builder, expression *SetExpr) {
 	switch expression.Kind {
 	case SetSelectExpr:
 		b.WriteString("leaf[")
-		b.WriteString(dumpStmt(expression.Select))
+		b.WriteString(expression.Select.dump())
 		b.WriteByte(']')
 	case SetValuesExpr:
 		b.WriteString("values[")

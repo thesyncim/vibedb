@@ -21,7 +21,7 @@ func TestScalarCaseRowsDescriptionsErrorsAndRecovery(t *testing.T) {
 		t.Fatalf("CASE rows = %q", rows)
 	}
 
-	messages = extendedSQL(c,
+	messages = c.extendedSQL(
 		`SELECT CASE id WHEN $1 THEN 'hit' ELSE 'miss' END FROM users WHERE id = 1`,
 		[][]byte{[]byte("1")})
 	description = decodeRowDescription(t, find(t, messages, msgRowDescription).body)

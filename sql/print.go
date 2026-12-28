@@ -534,14 +534,10 @@ func (p *printer) groupBy(s *SelectStmt, scalars []*ScalarExpr) {
 
 func (p *printer) orderBy(s *SelectStmt, distinctOn []*ScalarExpr) {
 	terms := s.OrderBy
-	wildcard := false
-	for i := range s.Columns {
-		column := &s.Columns[i]
-		wildcard = wildcard || column.Agg == AggNone && column.Path != nil && len(column.Path.Segments) == 0
-	}
 	if len(terms) == 0 {
 		return
 	}
+	wildcard := s.hasStar()
 	// DISTINCT ON appended the keys that ORDER BY left out, and the parser will
 	// append them again.
 	for n := 1; n < len(terms); n++ {
@@ -710,7 +706,7 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 		p.ctes = p.ctes[:ctes]
 		p.raw(")")
 	case SetBinaryExpr:
-		if setPrecedence(e.Left) < setPrecedence(e) || setPrecedence(e.Right) <= setPrecedence(e) {
+		if e.Left.precedence() < e.precedence() || e.Right.precedence() <= e.precedence() {
 			p.fail("a set operation without its parentheses")
 		}
 		p.setExpr(e.Left, nil)
@@ -753,7 +749,7 @@ func (p *printer) setExpr(e *SetExpr, tail *SetTail) {
 	p.rowCounts(tail.Limit, tail.Offset)
 }
 
-func setPrecedence(e *SetExpr) int {
+func (e *SetExpr) precedence() int {
 	if e.Kind != SetBinaryExpr {
 		return 3
 	}
@@ -860,7 +856,7 @@ func (p *printer) printPath(path *PathExpr, asText bool) {
 	for i := range segments {
 		segment := &segments[i]
 		switch {
-		case i == len(segments)-1 && asText && textStep(path):
+		case i == len(segments)-1 && asText && path.textStep():
 			p.word("->>")
 			if segment.IsIndex {
 				p.wordInt(int64(segment.Index))
@@ -877,7 +873,7 @@ func (p *printer) printPath(path *PathExpr, asText bool) {
 			p.rawIdent(segment.Key)
 		case i == len(segments)-1 && i > 0 && !path.JSONStep && !segment.IsIndex && segment.Key == "":
 			p.raw(`.""`)
-		case i == len(segments)-1 && textStep(path):
+		case i == len(segments)-1 && path.textStep():
 			p.fail("a path whose last step requires ->>")
 		default:
 			p.raw("[")
@@ -889,9 +885,9 @@ func (p *printer) printPath(path *PathExpr, asText bool) {
 
 // textStep reports a path whose last step only ->> can spell: no name does,
 // and [ ] would read a JSON value.
-func textStep(path *PathExpr) bool {
-	last := len(path.Segments) - 1
-	return last > 0 && !path.JSONStep && !path.Segments[last].namedAt(last)
+func (p *PathExpr) textStep() bool {
+	last := len(p.Segments) - 1
+	return last > 0 && !p.JSONStep && !p.Segments[last].namedAt(last)
 }
 
 // named reports whether an identifier can spell the segment.

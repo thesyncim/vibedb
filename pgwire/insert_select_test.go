@@ -40,8 +40,7 @@ func TestPGWireInsertSelectSimpleExtendedReturningAndRecovery(t *testing.T) {
 		t.Fatalf("simple RETURNING rows = %q", rows)
 	}
 
-	messages = extendedSQL(
-		c,
+	messages = c.extendedSQL(
 		`INSERT INTO wire_insert_target `+
 			`SELECT * FROM wire_insert_source WHERE id >= $1 ORDER BY id `+
 			`ON CONFLICT DO NOTHING RETURNING id`,
@@ -111,7 +110,7 @@ func TestPGWireInsertSelectValuesDocumentParameterTyping(t *testing.T) {
 	}
 
 	statement := `INSERT INTO wire_values_target (VALUES ($1)) RETURNING id`
-	messages := extendedSQL(c, statement, [][]byte{[]byte(`{"id":"wire"}`)})
+	messages := c.extendedSQL(statement, [][]byte{[]byte(`{"id":"wire"}`)})
 	if got := commandTagOf(t, messages); got != "INSERT 0 1" {
 		t.Fatalf("VALUES source tag = %q", got)
 	}
@@ -127,7 +126,7 @@ func TestPGWireInsertSelectValuesDocumentParameterTyping(t *testing.T) {
 
 	compound := `INSERT INTO wire_values_target ` +
 		`((VALUES ($1)) UNION ALL (VALUES ($2))) RETURNING id`
-	messages = extendedSQL(c, compound, [][]byte{
+	messages = c.extendedSQL(compound, [][]byte{
 		[]byte(`{"id":"left"}`), []byte(`{"id":"right"}`),
 	})
 	if got := decodeParameterDescription(
@@ -142,7 +141,7 @@ func TestPGWireInsertSelectValuesDocumentParameterTyping(t *testing.T) {
 
 	// The same wire spelling resolves to PostgreSQL text for standalone VALUES;
 	// only an INSERT source's document output owns JSON typing.
-	messages = extendedSQL(c, `VALUES ($1)`, [][]byte{[]byte(`{"id":"scalar"}`)})
+	messages = c.extendedSQL(`VALUES ($1)`, [][]byte{[]byte(`{"id":"scalar"}`)})
 	if got := decodeParameterDescription(
 		t, find(t, messages, msgParameterDesc).body,
 	); !slices.Equal(got, []int32{oidText}) {
@@ -153,9 +152,7 @@ func TestPGWireInsertSelectValuesDocumentParameterTyping(t *testing.T) {
 		t.Fatalf("standalone VALUES scalar row = %q", got)
 	}
 
-	failure := extendedSQL(
-		c, statement, [][]byte{[]byte(`{"id":"broken"`)},
-	)
+	failure := c.extendedSQL(statement, [][]byte{[]byte(`{"id":"broken"`)})
 	fields := expectError(t, failure, sqlstateInvalidParameterValue)
 	assertReadyStatus(t, failure, statusIdle)
 	if fields['C'] != sqlstateInvalidParameterValue {
@@ -190,7 +187,7 @@ func TestPGWireInsertSelectNestedValuesLineageReuseAndConflict(t *testing.T) {
 		`SELECT * FROM wire_lineage_seed WHERE id = 'missing' ` +
 		`UNION ALL VALUES ($1)) AS v ` +
 		`UNION ALL VALUES ($1) ON CONFLICT DO NOTHING RETURNING id`
-	messages := extendedSQL(c, reused, [][]byte{[]byte(`{"id":"shared"}`)})
+	messages := c.extendedSQL(reused, [][]byte{[]byte(`{"id":"shared"}`)})
 	if has(messages, msgErrorResponse) {
 		t.Fatal(formatError(find(t, messages, msgErrorResponse).body))
 	}
@@ -210,9 +207,7 @@ func TestPGWireInsertSelectNestedValuesLineageReuseAndConflict(t *testing.T) {
 		`SELECT v.* FROM (` +
 		`SELECT * FROM wire_lineage_seed WHERE id = $1 ` +
 		`UNION ALL VALUES ($1)) AS v`
-	failure := extendedSQL(
-		c, conflict, [][]byte{[]byte(`{"id":"conflict"}`)},
-	)
+	failure := c.extendedSQL(conflict, [][]byte{[]byte(`{"id":"conflict"}`)})
 	fields := expectError(t, failure, sqlstateDatatypeMismatch)
 	assertReadyStatus(t, failure, statusIdle)
 	if !strings.Contains(fields['M'], "both a JSON document and a scalar") {
@@ -231,7 +226,7 @@ func TestPGWireInsertSelectNestedInvalidDocumentIdentityPositionRecovery(t *test
 	statement := `INSERT INTO wire_position_target ` +
 		`WITH "café"(doc) AS ((VALUES ($2))) SELECT doc FROM "café"`
 	secret := `{"secret":"DO-NOT-ECHO"`
-	failure := extendedSQL(c, statement, [][]byte{
+	failure := c.extendedSQL(statement, [][]byte{
 		[]byte("unused"), []byte(secret),
 	})
 	fields := expectError(t, failure, sqlstateInvalidParameterValue)

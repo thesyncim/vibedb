@@ -67,17 +67,6 @@ func requireLateralCorrelationSlotRows(
 	assertReadyStatus(t, messages, statusIdle)
 }
 
-func executeNamedLateralCorrelationSlots(
-	c *testClient,
-	statement, portal, active string,
-) []backendMessage {
-	c.t.Helper()
-	c.send(msgBind, bindMsg(portal, statement, nil, [][]byte{[]byte(active)}, nil))
-	c.send(msgExecute, executeMsg(portal, 0))
-	c.send(msgSync, nil)
-	return c.until(msgReadyForQuery)
-}
-
 func TestPGWireLateralCorrelationSlotsSimpleExtendedNamedReuseAndRecovery(t *testing.T) {
 	c := connectSQLCatalog(t)
 	seedLateralCorrelationSlotsProtocol(t, c)
@@ -85,7 +74,7 @@ func TestPGWireLateralCorrelationSlotsSimpleExtendedNamedReuseAndRecovery(t *tes
 	requireLateralCorrelationSlotRows(t, c.query(lateralCorrelationSlotsWireSQL("TRUE")),
 		[][]string{{`"a1"`, `"i1"`}})
 	requireLateralCorrelationSlotRows(t,
-		extendedSQL(c, lateralCorrelationSlotsWireSQL("$1"), [][]byte{[]byte("false")}),
+		c.extendedSQL(lateralCorrelationSlotsWireSQL("$1"), [][]byte{[]byte("false")}),
 		[][]string{{`"a1"`, `"i2"`}, {`"a2"`, `"i3"`}})
 
 	const preparedName = "lateral-correlation-slots"
@@ -105,8 +94,8 @@ func TestPGWireLateralCorrelationSlotsSimpleExtendedNamedReuseAndRecovery(t *tes
 		{"true", [][]string{{`"a1"`, `"i1"`}}},
 	} {
 		requireLateralCorrelationSlotRows(t,
-			executeNamedLateralCorrelationSlots(c, preparedName,
-				"lateral-correlation-slots-"+strconv.Itoa(i), run.active),
+			c.executePrepared(preparedName,
+				"lateral-correlation-slots-"+strconv.Itoa(i), [][]byte{[]byte(run.active)}),
 			run.want)
 	}
 
@@ -138,7 +127,7 @@ func TestPGWireLateralCorrelationSlotsSimpleExtendedNamedReuseAndRecovery(t *tes
 	}
 	assertReadyStatus(t, rollback, statusIdle)
 	requireLateralCorrelationSlotRows(t,
-		executeNamedLateralCorrelationSlots(c, preparedName,
-			"lateral-correlation-slots-recovered", "true"),
+		c.executePrepared(preparedName,
+			"lateral-correlation-slots-recovered", [][]byte{[]byte("true")}),
 		[][]string{{`"a1"`, `"i1"`}})
 }

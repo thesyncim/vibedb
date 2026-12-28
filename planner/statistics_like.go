@@ -6,6 +6,13 @@ import (
 	"unicode/utf8"
 )
 
+func rawLikePattern(pattern string) string {
+	if decoded, ok := decodeCanonicalJSONString(pattern); ok {
+		return decoded
+	}
+	return pattern
+}
+
 // LikeSelectivityEstimate estimates the selectivity of `col LIKE pattern` using
 // MCV matching, equi-depth histogram prefix-range bounds (`'prefix%'`), and
 // null-fraction awareness. pattern may be either a canonical JSON string scalar
@@ -14,13 +21,7 @@ func (s ColumnStatistic) LikeSelectivityEstimate(pattern string) Estimate {
 	if pattern == "null" {
 		return ExactEstimate(0)
 	}
-	rawPattern := pattern
-	if len(pattern) >= 2 && pattern[0] == '"' && pattern[len(pattern)-1] == '"' {
-		if decoded, ok := decodeCanonicalJSONString(pattern); ok {
-			rawPattern = decoded
-		}
-	}
-
+	rawPattern := rawLikePattern(pattern)
 	kind, literal, litRunes := classifyLikePattern(rawPattern)
 	if s.catalog == nil || int(s.index) >= len(s.catalog.columns) {
 		return unknownLikeSelectivity(kind, litRunes)
@@ -64,7 +65,8 @@ func (s ColumnStatistic) LikeSelectivityEstimate(pattern string) Estimate {
 					hasHi = false
 				}
 			}
-			histEst := estimateHistogramRange(s, true, true, canonLo, true, hasHi, canonHi, false)
+			bounds := scalarRange{hasLo: true, loVal: canonLo, loInc: true, hasHi: hasHi, hiVal: canonHi}
+			histEst := bounds.estimate(s, true)
 			// Never underestimate below exact matching MCV mass.
 			val := min(nonNull, max(histEst.Value, mcvSum))
 			lo := min(val, max(histEst.Lower, mcvSum))

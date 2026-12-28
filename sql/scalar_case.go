@@ -89,8 +89,8 @@ func (p *Parser) coerceTypedSimpleCaseUnknownMatches(
 	selector *ScalarExpr,
 	arms []ScalarWhen,
 ) error {
-	selectorTarget, known := scalarCaseConcreteTarget(selector)
-	if !known && scalarCaseUnknownSelectorFinalizesText(selector) {
+	selectorTarget, known := selector.caseConcreteTarget()
+	if !known && selector.unknownSelectorFinalizesText() {
 		// transformCaseExpr coerces an unknown CaseTestExpr to TEXT before
 		// transforming any WHEN equality. A later typed boolean therefore
 		// cannot infer the selector backward to boolean.
@@ -101,23 +101,23 @@ func (p *Parser) coerceTypedSimpleCaseUnknownMatches(
 	}
 	haveTyped := false
 	selectorTyped := false
-	if typed, ok := typedConstantCastType(selector); ok && typed == selectorTarget {
+	if typed, ok := selector.typedConstantCastType(); ok && typed == selectorTarget {
 		haveTyped = true
 		selectorTyped = true
 	}
 	for i := range arms {
 		match := arms[i].Match
 		matchTyped := false
-		if typed, ok := typedConstantCastType(match); ok {
+		if typed, ok := match.typedConstantCastType(); ok {
 			matchTyped = true
 			if typed == selectorTarget {
 				haveTyped = true
 			}
 		}
-		if target, concrete := scalarCaseConcreteTarget(match); concrete && target != selectorTarget {
+		if target, concrete := match.caseConcreteTarget(); concrete && target != selectorTarget {
 			if selectorTyped || matchTyped {
 				return newUndefinedOperatorError(
-					p.lx.src, scalarCaseExpressionPosition(match),
+					p.lx.src, match.casePosition(),
 					scalarCastTypeName(selectorTarget), scalarCastTypeName(target),
 				)
 			}
@@ -137,22 +137,22 @@ func (p *Parser) coerceTypedSimpleCaseUnknownMatches(
 	return nil
 }
 
-func scalarCaseExpressionPosition(expr *ScalarExpr) int {
-	if expr != nil && expr.Kind == ScalarCast && expr.TypedConstant {
-		return expr.TargetPos
+func (e *ScalarExpr) casePosition() int {
+	if e != nil && e.Kind == ScalarCast && e.TypedConstant {
+		return e.TargetPos
 	}
-	if expr == nil {
+	if e == nil {
 		return 0
 	}
-	return expr.Pos
+	return e.Pos
 }
 
-func scalarCaseUnknownSelectorFinalizesText(expr *ScalarExpr) bool {
-	if expr == nil || expr.Kind == ScalarNull {
-		return expr != nil
+func (e *ScalarExpr) unknownSelectorFinalizesText() bool {
+	if e == nil || e.Kind == ScalarNull {
+		return e != nil
 	}
-	return expr.Kind == ScalarLiteral &&
-		(expr.Value.Kind == OperandString || expr.Value.Kind == OperandParam)
+	return e.Kind == ScalarLiteral &&
+		(e.Value.Kind == OperandString || e.Value.Kind == OperandParam)
 }
 
 // coerceTypedCaseUnknownResults performs the bounded part of PostgreSQL's
@@ -195,7 +195,7 @@ func typedCaseCommonTarget(
 	var candidate ScalarCastTarget
 	haveCandidate, haveTyped := false, false
 	visit := func(expr *ScalarExpr) bool {
-		domain, known, typed := scalarCaseExpressionResolution(expr)
+		domain, known, typed := expr.caseResolution()
 		haveTyped = haveTyped || typed
 		if !known {
 			return true
@@ -223,9 +223,9 @@ func typedCaseCommonTarget(
 	return candidate, true
 }
 
-func scalarCaseConcreteTarget(expr *ScalarExpr) (ScalarCastTarget, bool) {
-	target, known, typed := scalarCaseExpressionResolution(expr)
-	if expr != nil && expr.Kind == ScalarCase && !typed {
+func (e *ScalarExpr) caseConcreteTarget() (ScalarCastTarget, bool) {
+	target, known, typed := e.caseResolution()
+	if e != nil && e.Kind == ScalarCase && !typed {
 		// Keep ordinary nested CASE behavior on the runtime descriptor path.
 		// Only the typed-string seam needs its resolved domain at parse time.
 		return 0, false
@@ -233,19 +233,17 @@ func scalarCaseConcreteTarget(expr *ScalarExpr) (ScalarCastTarget, bool) {
 	return target, known
 }
 
-// scalarCaseExpressionResolution returns the concrete output domain and
+// caseResolution returns the concrete output domain and
 // whether it descends from PostgreSQL's type 'string' production. It performs
 // one depth-first walk, so a maximally nested CASE remains linear rather than
 // recursively asking separate domain and provenance questions at each level.
-func scalarCaseExpressionResolution(
-	expr *ScalarExpr,
-) (target ScalarCastTarget, known, typed bool) {
-	if expr == nil {
+func (e *ScalarExpr) caseResolution() (target ScalarCastTarget, known, typed bool) {
+	if e == nil {
 		return 0, false, false
 	}
-	switch expr.Kind {
+	switch e.Kind {
 	case ScalarLiteral:
-		switch expr.Value.Kind {
+		switch e.Value.Kind {
 		case OperandBool:
 			return ScalarCastBoolean, true, false
 		case OperandNumber:
@@ -262,12 +260,12 @@ func scalarCaseExpressionResolution(
 	case ScalarUnary, ScalarAggregate:
 		return ScalarCastNumeric, true, false
 	case ScalarBinary:
-		if expr.Op.NullSafeComparison() || expr.Op.RangePredicate() {
+		if e.Op.NullSafeComparison() || e.Op.RangePredicate() {
 			return ScalarCastBoolean, true, false
 		}
-		if expr.Op.Conditional() {
-			left, lk, lt := scalarCaseExpressionResolution(expr.Left)
-			right, rk, rt := scalarCaseExpressionResolution(expr.Right)
+		if e.Op.Conditional() {
+			left, lk, lt := e.Left.caseResolution()
+			right, rk, rt := e.Right.caseResolution()
 			if lk && rk && left != right {
 				return 0, false, lt || rt
 			}
@@ -276,18 +274,18 @@ func scalarCaseExpressionResolution(
 			}
 			return right, rk, lt || rt
 		}
-		if expr.Op == ScalarConcat {
+		if e.Op == ScalarConcat {
 			return ScalarCastText, true, false
 		}
 		return ScalarCastNumeric, true, false
 	case ScalarCast:
-		_, _, childTyped := scalarCaseExpressionResolution(expr.Left)
-		return expr.Cast, true, expr.TypedConstant || childTyped
+		_, _, childTyped := e.Left.caseResolution()
+		return e.Cast, true, e.TypedConstant || childTyped
 	case ScalarCase:
 		var candidate ScalarCastTarget
 		haveCandidate, haveTyped := false, false
 		visit := func(result *ScalarExpr) bool {
-			domain, concrete, resultTyped := scalarCaseExpressionResolution(result)
+			domain, concrete, resultTyped := result.caseResolution()
 			haveTyped = haveTyped || resultTyped
 			if !concrete {
 				return true
@@ -298,11 +296,11 @@ func scalarCaseExpressionResolution(
 			}
 			return candidate == domain
 		}
-		if expr.Else != nil && !visit(expr.Else) {
+		if e.Else != nil && !visit(e.Else) {
 			return 0, false, haveTyped
 		}
-		for i := range expr.Whens {
-			if !visit(expr.Whens[i].Result) {
+		for i := range e.Whens {
+			if !visit(e.Whens[i].Result) {
 				return 0, false, haveTyped
 			}
 		}

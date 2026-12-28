@@ -202,8 +202,7 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 					}
 				}
 				pairs++
-				if evalDistributedJoinStepWithSets(
-					&bestEval,
+				if bestEval.evaluateWithSets(
 					trees[tL], trees[tR],
 					treeSets[tL], treeSets[tR],
 					ge.edge.JoinType, preds, hg.Relations, hg.Config, hg.Objective, nil,
@@ -227,7 +226,7 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 				}
 				if n <= 64 {
 					unionMask := trees[tL].RelMask.Union(trees[tR].RelMask)
-					if !edgeConflictSatisfied(ge.edge, unionMask) {
+					if !ge.edge.conflictSatisfied(unionMask) {
 						continue
 					}
 				}
@@ -249,8 +248,7 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 				if hasBest {
 					inc = &bestEval
 				}
-				if evalDistributedJoinStepWithIncumbent(
-					&candEval,
+				if candEval.evaluateWithIncumbent(
 					trees[lIdx], trees[rIdx],
 					treeSets[lIdx], treeSets[rIdx],
 					acc.joinType, acc.preds, hg.Relations, hg.Config, hg.Objective, inc,
@@ -281,8 +279,7 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 				bestI, bestJ = bestJ, bestI
 			}
 			pairs++
-			evalDistributedJoinStepWithSets(
-				&bestEval,
+			bestEval.evaluateWithSets(
 				trees[bestI], trees[bestJ],
 				treeSets[bestI], treeSets[bestJ],
 				JoinCross, nil, hg.Relations, hg.Config, hg.Objective, nil,
@@ -322,6 +319,6 @@ func planJoinTreeGOO(hg JoinHypergraph) JoinTreePlan {
 		Algorithm:   "goo",
 		CsgCmpPairs: pairs,
 		Subplans:    2*n - 1,
-		Reordered:   isReorderedTree(root),
+		Reordered:   root.isReordered(),
 	}
 }

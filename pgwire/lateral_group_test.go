@@ -34,7 +34,7 @@ func TestPGWireLateralGroupedAggregateSimpleExtendedSchemaAndRecovery(t *testing
 		`) d ON TRUE ORDER BY a.id`
 	extended := strings.Replace(plain, "0.2", "$1", 1)
 	for _, messages := range [][]backendMessage{
-		c.query(plain), extendedSQL(c, extended, [][]byte{[]byte("0.2")}),
+		c.query(plain), c.extendedSQL(extended, [][]byte{[]byte("0.2")}),
 	} {
 		description := decodeRowDescription(t, find(t, messages, msgRowDescription).body)
 		if len(description) != 2 || description[0].name != "id" ||

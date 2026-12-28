@@ -66,7 +66,7 @@ func TestCorrelatedPredicateSubqueryCapturesExactOccurrences(t *testing.T) {
 	for _, local := range []*PathExpr{
 		where.Kids[0].Path, where.Kids[1].Path, where.Kids[2].RightPath,
 	} {
-		if _, ok := correlationReferenceBinding(spec, local); ok {
+		if _, ok := spec.referenceBinding(local); ok {
 			t.Fatalf("local path %+v was marked correlated", local)
 		}
 	}
@@ -277,7 +277,7 @@ func TestCorrelatedPredicateSubqueryShadowingAndCTEPropagation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", src, err)
 		}
-		sub := predicateSubquery(stmt.Where)
+		sub := stmt.Where.firstSubquery()
 		if sub == nil || sub.Correlation != nil {
 			t.Fatalf("shadowed/uncorrelated subquery metadata = %+v", sub)
 		}
@@ -345,7 +345,7 @@ func TestCorrelatedPredicateSubqueryUnsupportedShapesRemainAnnotated(t *testing.
 			if err != nil {
 				t.Fatal(err)
 			}
-			sub := predicateSubquery(stmt.Where)
+			sub := stmt.Where.firstSubquery()
 			if sub == nil || sub.Correlation == nil ||
 				len(sub.Correlation.Bindings) == 0 || sub.Correlation.Decorrelated {
 				t.Fatalf("correlation metadata = %+v", sub)
@@ -601,16 +601,13 @@ func assertCorrelationReference(
 	want int,
 ) {
 	t.Helper()
-	got, ok := correlationReferenceBinding(spec, path)
+	got, ok := spec.referenceBinding(path)
 	if !ok || got != want {
 		t.Fatalf("path %+v reference = %d/%t, want %d/true", path, got, ok, want)
 	}
 }
 
-func correlationReferenceBinding(
-	spec *CorrelationSpec,
-	path *PathExpr,
-) (int, bool) {
+func (spec *CorrelationSpec) referenceBinding(path *PathExpr) (int, bool) {
 	if spec == nil || path == nil {
 		return 0, false
 	}
@@ -622,7 +619,7 @@ func correlationReferenceBinding(
 	return 0, false
 }
 
-func predicateSubquery(expr *Expr) *SelectStmt {
+func (expr *Expr) firstSubquery() *SelectStmt {
 	if expr == nil {
 		return nil
 	}
@@ -630,7 +627,7 @@ func predicateSubquery(expr *Expr) *SelectStmt {
 		return expr.Subquery
 	}
 	for _, child := range expr.Kids {
-		if sub := predicateSubquery(child); sub != nil {
+		if sub := child.firstSubquery(); sub != nil {
 			return sub
 		}
 	}

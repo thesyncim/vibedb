@@ -235,7 +235,7 @@ func TestSimpleMultiInsertFastExecutorWiring(t *testing.T) {
 	want := []byte{msgCommandComplete, 0, 0, 0, byte(5 + len(wantTag))}
 	want = append(want, wantTag...)
 	want = append(want, 0)
-	want = append(want, fusedReadyIdle[:]...)
+	want = append(want, frameReadyIdle[:]...)
 	if !bytes.Equal(sink.Bytes(), want) {
 		t.Fatalf("inline multi-insert reply mismatch:\n got=%q\nwant=%q", sink.Bytes(), want)
 	}
@@ -322,7 +322,7 @@ func TestShapedWriteStringAndCompositePKInline(t *testing.T) {
 	if !ok || !alive || used != len(updMsg) {
 		t.Fatalf("inline composite UPDATE = (used=%d, ok=%v, alive=%v), want (%d, true, true)", used, ok, alive, len(updMsg))
 	}
-	wantUpd := append(append([]byte{}, fusedUpdate1Bytes[:]...), fusedReadyIdle[:]...)
+	wantUpd := append(append([]byte{}, fusedUpdate1Bytes[:]...), frameReadyIdle[:]...)
 	if !bytes.Equal(sink.Bytes(), wantUpd) {
 		t.Fatalf("inline composite UPDATE reply = %q, want %q", sink.Bytes(), wantUpd)
 	}
@@ -334,7 +334,7 @@ func TestShapedWriteStringAndCompositePKInline(t *testing.T) {
 	if !ok || !alive || used != len(delMsg) {
 		t.Fatalf("inline composite DELETE = (used=%d, ok=%v, alive=%v), want (%d, true, true)", used, ok, alive, len(delMsg))
 	}
-	wantDel := append(append([]byte{}, fusedDelete1Bytes[:]...), fusedReadyIdle[:]...)
+	wantDel := append(append([]byte{}, fusedDelete1Bytes[:]...), frameReadyIdle[:]...)
 	if !bytes.Equal(sink.Bytes(), wantDel) {
 		t.Fatalf("inline composite DELETE reply = %q, want %q", sink.Bytes(), wantDel)
 	}

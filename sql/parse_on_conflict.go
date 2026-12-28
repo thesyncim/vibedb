@@ -163,7 +163,7 @@ func (p *Parser) parseConflictAssignment() (
 		}
 		return Operand{}, false, assignment, nil
 	}
-	setUpdateValue(&assignment, expr)
+	assignment.setValue(expr)
 	return Operand{}, false, assignment, nil
 }
 
