@@ -11,7 +11,6 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
-	"reflect"
 	"strconv"
 	"strings"
 
@@ -174,7 +173,7 @@ func generate(t target) []byte {
 			if err != nil {
 				panic(err)
 			}
-			key, option, _ := strings.Cut(reflect.StructTag(tag).Get("json"), ",")
+			key, option, _ := strings.Cut(jsonTagValue(tag), ",")
 			if key == "" || key == "-" || option != "" && option != "omitempty" {
 				panic("unsupported tag: " + tag)
 			}
@@ -188,6 +187,48 @@ func generate(t target) []byte {
 	}
 	return raw
 }
+func jsonTagValue(tag string) string {
+	for tag != "" {
+		i := 0
+		for i < len(tag) && tag[i] == ' ' {
+			i++
+		}
+		tag = tag[i:]
+		if tag == "" {
+			break
+		}
+		i = 0
+		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
+			i++
+		}
+		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
+			break
+		}
+		name := tag[:i]
+		tag = tag[i+1:]
+		i = 1
+		for i < len(tag) && tag[i] != '"' {
+			if tag[i] == '\\' {
+				i++
+			}
+			i++
+		}
+		if i >= len(tag) {
+			break
+		}
+		qvalue := tag[:i+1]
+		tag = tag[i+1:]
+		if name == "json" {
+			value, err := strconv.Unquote(qvalue)
+			if err != nil {
+				break
+			}
+			return value
+		}
+	}
+	return ""
+}
+
 func main() {
 	t, ok := lookupTarget(os.Args[1])
 	if !ok {

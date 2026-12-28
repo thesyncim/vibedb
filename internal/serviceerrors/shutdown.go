@@ -3,7 +3,7 @@ package serviceerrors
 
 import (
 	"errors"
-	"reflect"
+	"runtime"
 )
 
 // Without removes only the supplied expected causes from an error tree. In
@@ -16,7 +16,7 @@ func Without(err error, expected ...error) error {
 		return nil
 	}
 	for _, cause := range expected {
-		if cause != nil && reflect.TypeOf(cause).Comparable() && err == cause {
+		if cause != nil && sameErrorIdentity(err, cause) {
 			return nil
 		}
 	}
@@ -35,4 +35,17 @@ func Without(err error, expected ...error) error {
 		}
 	}
 	return err
+}
+
+func sameErrorIdentity(err, cause error) (same bool) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if _, ok := rec.(runtime.Error); ok {
+				same = false
+				return
+			}
+			panic(rec)
+		}
+	}()
+	return err == cause
 }

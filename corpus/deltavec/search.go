@@ -3,25 +3,54 @@ package deltavec
 import (
 	"fmt"
 	"math"
-	"reflect"
+	"runtime"
+	"strings"
 
+	"github.com/thesyncim/vibedb/corpus"
 	"github.com/thesyncim/vibedb/corpus/delta"
+	"github.com/thesyncim/vibedb/internal/filterset"
 )
 
-// isNilOrdinalFilter reports whether f is either a nil interface or wraps a
-// typed-nil pointer/slice/map/func/chan/interface so callers passing a typed
-// nil (such as (*corpus.FilterSet)(nil)) never panic or silently match 0 docs.
-func isNilOrdinalFilter(f OrdinalFilter) bool {
+// resolveOrdinalFilter normalizes nil and typed-nil OrdinalFilter values
+// (including (*corpus.FilterSet)(nil), (*filterset.FilterSet)(nil), and custom
+// pointer receivers whose Popcount dereferences a nil receiver) to (nil, -1)
+// so callers never panic or silently match 0 docs.
+func resolveOrdinalFilter(f OrdinalFilter) (OrdinalFilter, int) {
 	if f == nil {
-		return true
+		return nil, -1
 	}
-	v := reflect.ValueOf(f)
-	switch v.Kind() {
-	case reflect.Pointer, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan, reflect.Interface:
-		return v.IsNil()
+	switch v := f.(type) {
+	case *filterset.FilterSet:
+		if v == nil {
+			return nil, -1
+		}
+		return v, v.Popcount()
+	case *corpus.FilterSet:
+		if v == nil {
+			return nil, -1
+		}
+		return v, v.Popcount()
 	default:
-		return false
+		pop, isNil := safeFilterPopcount(f)
+		if isNil {
+			return nil, -1
+		}
+		return f, pop
 	}
+}
+
+func safeFilterPopcount(f OrdinalFilter) (pop int, isNil bool) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			if re, ok := rec.(runtime.Error); ok && strings.Contains(re.Error(), "nil pointer dereference") {
+				pop = 0
+				isNil = true
+				return
+			}
+			panic(rec)
+		}
+	}()
+	return f.Popcount(), false
 }
 
 // Search executes an exact flat vector scan over all live (non-shadowed,
@@ -162,16 +191,9 @@ func SearchInto(stack *delta.DeltaStack, q *Query, scratch *SearchScratch) ([]De
 	}
 
 	// Normalize typed-nil OrdinalFilter to nil once outside the scan loop.
-	var filterSet OrdinalFilter
-	if !isNilOrdinalFilter(q.FilterSet) {
-		filterSet = q.FilterSet
-	}
+	filterSet, filterPop := resolveOrdinalFilter(q.FilterSet)
 
 	// Fast empty FilterSet short-circuit while preserving live-vector cap enforcement.
-	filterPop := -1
-	if filterSet != nil {
-		filterPop = filterSet.Popcount()
-	}
 	if filterPop == 0 {
 		if totalRawVectors > maxLive {
 			if err := checkLiveVectorCapGuarded(stack, maxLive, scratch); err != nil {

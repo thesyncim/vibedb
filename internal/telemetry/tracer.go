@@ -4,10 +4,14 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
-	"reflect"
+	"net"
+	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -405,10 +409,7 @@ func (s Span) RecordError(err error, attrs ...Attribute) {
 	if s.rec == nil || err == nil {
 		return
 	}
-	errType := "error"
-	if rt := reflect.TypeOf(err); rt != nil {
-		errType = rt.String()
-	}
+	errType := errorTypeName(err)
 	evAttrs := make([]Attribute, 0, 2+len(attrs))
 	evAttrs = append(evAttrs,
 		AttrString("exception.type", errType),
@@ -555,5 +556,46 @@ func attributeFromAny(k string, v any) Attribute {
 		return AttrString(k, val.Error())
 	default:
 		return AttrString(k, fmt.Sprint(v))
+	}
+}
+
+func errorTypeName(err error) string {
+	var typed interface{ ErrorType() string }
+	if errors.As(err, &typed) {
+		if name := typed.ErrorType(); name != "" {
+			return name
+		}
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "context.Canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "context.DeadlineExceeded"
+	case errors.Is(err, io.EOF):
+		return "io.EOF"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "io.ErrUnexpectedEOF"
+	case errors.Is(err, os.ErrNotExist):
+		return "os.ErrNotExist"
+	case errors.Is(err, os.ErrPermission):
+		return "os.ErrPermission"
+	case errors.Is(err, os.ErrClosed):
+		return "os.ErrClosed"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return "net.Error"
+	}
+	var syscErr syscall.Errno
+	if errors.As(err, &syscErr) {
+		return "syscall.Errno"
+	}
+	switch err.(type) {
+	case interface{ Unwrap() []error }:
+		return "joined_error"
+	case interface{ Unwrap() error }:
+		return "wrapped_error"
+	default:
+		return "error"
 	}
 }
