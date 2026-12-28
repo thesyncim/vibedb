@@ -185,42 +185,30 @@ func (c *statementCTE) markInsertDocumentOutput(
 type reachableCTESet struct {
 	inline [16]*sqlast.SelectStmt
 	n      int
-	extra  map[*sqlast.SelectStmt]struct{}
+	extra  []*sqlast.SelectStmt
 }
 
 func (r *reachableCTESet) add(q *sqlast.SelectStmt) bool {
-	if r.extra != nil {
-		if _, ok := r.extra[q]; ok {
-			return false
-		}
-		r.extra[q] = struct{}{}
-		return true
-	}
-	for i := 0; i < r.n; i++ {
-		if r.inline[i] == q {
-			return false
-		}
+	if r.has(q) {
+		return false
 	}
 	if r.n < len(r.inline) {
 		r.inline[r.n] = q
 		r.n++
 		return true
 	}
-	r.extra = make(map[*sqlast.SelectStmt]struct{}, len(r.inline)*2)
-	for i := 0; i < r.n; i++ {
-		r.extra[r.inline[i]] = struct{}{}
-	}
-	r.extra[q] = struct{}{}
+	r.extra = append(r.extra, q)
 	return true
 }
 
 func (r *reachableCTESet) has(q *sqlast.SelectStmt) bool {
-	if r.extra != nil {
-		_, ok := r.extra[q]
-		return ok
-	}
 	for i := 0; i < r.n; i++ {
 		if r.inline[i] == q {
+			return true
+		}
+	}
+	for _, p := range r.extra {
+		if p == q {
 			return true
 		}
 	}

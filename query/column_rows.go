@@ -262,7 +262,7 @@ func (f *colFetch) takeRow(raw []byte) error {
 func (c *colCompiler) stored(column *sqlast.ResultColumn) bool {
 	p := column.Path
 	return c.outermost && p != nil && !c.post && column.Scalar == nil && column.Window == nil && column.Agg == sqlast.AggNone &&
-		!p.JSONStep && c.outer[p] == nil && p.Source >= 0 && p.Source < len(c.block.sources) &&
+		!p.JSONStep && c.outerBinding(p) == nil && p.Source >= 0 && p.Source < len(c.block.sources) &&
 		c.block.sources[p.Source].query == nil
 }
 

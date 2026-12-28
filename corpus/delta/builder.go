@@ -172,12 +172,12 @@ type Builder struct {
 	deltaSeq uint64
 	cfg      BuilderConfig
 
-	shadowBaseSet   map[uint32]struct{}
-	tombstoneExtSet map[uint64]struct{}
+	shadowBaseSet   corpusio.U32Set
+	tombstoneExtSet corpusio.U64Set
 	shadowedTermDF  bytemap.Table[uint32]
 
-	seenExtIDs   map[uint64]struct{}
-	seenOrdinals map[uint32]struct{}
+	seenExtIDs   corpusio.U64Set
+	seenOrdinals corpusio.U32Set
 	ordinalMode  uint8
 	docs         []builderDoc
 	payloadBlob  []byte
@@ -216,19 +216,16 @@ func (b *Builder) ShadowBaseOrdinal(ord uint32) error {
 	if b == nil {
 		return fmt.Errorf("%w: nil builder", ErrInvalidConfig)
 	}
-	if _, collides := b.seenOrdinals[ord]; collides {
+	if b.seenOrdinals.Has(ord) {
 		return fmt.Errorf("%w: shadowed base ordinal %d collides with delta document global ordinal", ErrInvalidInput, ord)
 	}
-	if _, exists := b.shadowBaseSet[ord]; exists {
+	if b.shadowBaseSet.Has(ord) {
 		return nil
 	}
-	if uint64(len(b.shadowBaseSet))+uint64(len(b.tombstoneExtSet)) >= math.MaxUint32 {
+	if uint64(b.shadowBaseSet.Len())+uint64(b.tombstoneExtSet.Len()) >= math.MaxUint32 {
 		return fmt.Errorf("%w: tombstone count exceeds uint32", ErrTooLarge)
 	}
-	if b.shadowBaseSet == nil {
-		b.shadowBaseSet = make(map[uint32]struct{})
-	}
-	b.shadowBaseSet[ord] = struct{}{}
+	b.shadowBaseSet.Add(ord)
 	return nil
 }
 
@@ -242,19 +239,16 @@ func (b *Builder) TombstoneExternalID(extHash uint64) error {
 	if b == nil {
 		return fmt.Errorf("%w: nil builder", ErrInvalidConfig)
 	}
-	if _, dupDoc := b.seenExtIDs[extHash]; dupDoc {
+	if b.seenExtIDs.Has(extHash) {
 		return fmt.Errorf("%w: cannot tombstone external ID 0x%016x already added in this delta", ErrInvalidInput, extHash)
 	}
-	if _, exists := b.tombstoneExtSet[extHash]; exists {
+	if b.tombstoneExtSet.Has(extHash) {
 		return nil
 	}
-	if uint64(len(b.shadowBaseSet))+uint64(len(b.tombstoneExtSet)) >= math.MaxUint32 {
+	if uint64(b.shadowBaseSet.Len())+uint64(b.tombstoneExtSet.Len()) >= math.MaxUint32 {
 		return fmt.Errorf("%w: tombstone count exceeds uint32", ErrTooLarge)
 	}
-	if b.tombstoneExtSet == nil {
-		b.tombstoneExtSet = make(map[uint64]struct{})
-	}
-	b.tombstoneExtSet[extHash] = struct{}{}
+	b.tombstoneExtSet.Add(extHash)
 	return nil
 }
 
@@ -303,10 +297,10 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	if uint64(len(b.docs)) >= math.MaxUint32 || len(b.docs) == math.MaxInt {
 		return fmt.Errorf("%w: document count exceeds limit", ErrTooLarge)
 	}
-	if _, dup := b.seenExtIDs[doc.ExternalID]; dup {
+	if b.seenExtIDs.Has(doc.ExternalID) {
 		return fmt.Errorf("%w: 0x%016x", ErrDuplicateExternalID, doc.ExternalID)
 	}
-	if _, tomb := b.tombstoneExtSet[doc.ExternalID]; tomb {
+	if b.tombstoneExtSet.Has(doc.ExternalID) {
 		return fmt.Errorf("%w: cannot add external ID 0x%016x already tombstoned in this delta", ErrInvalidInput, doc.ExternalID)
 	}
 
@@ -339,10 +333,10 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 		globalOrd = doc.GlobalOrdinal
 		nextMode = ordinalModeExplicit
 	}
-	if _, dupOrd := b.seenOrdinals[globalOrd]; dupOrd {
+	if b.seenOrdinals.Has(globalOrd) {
 		return fmt.Errorf("%w: duplicate global ordinal %d within delta", ErrInvalidInput, globalOrd)
 	}
-	if _, collidesBase := b.shadowBaseSet[globalOrd]; collidesBase {
+	if b.shadowBaseSet.Has(globalOrd) {
 		return fmt.Errorf("%w: global ordinal %d collides with shadowed base ordinal", ErrInvalidInput, globalOrd)
 	}
 
@@ -525,14 +519,8 @@ func (b *Builder) AddDoc(doc DeltaDocInput) error {
 	}
 
 	b.ordinalMode = nextMode
-	if b.seenExtIDs == nil {
-		b.seenExtIDs = make(map[uint64]struct{})
-	}
-	if b.seenOrdinals == nil {
-		b.seenOrdinals = make(map[uint32]struct{})
-	}
-	b.seenExtIDs[doc.ExternalID] = struct{}{}
-	b.seenOrdinals[globalOrd] = struct{}{}
+	b.seenExtIDs.Add(doc.ExternalID)
+	b.seenOrdinals.Add(globalOrd)
 	b.docs = append(b.docs, builderDoc{
 		externalID:    doc.ExternalID,
 		globalOrdinal: globalOrd,

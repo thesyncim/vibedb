@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -117,7 +118,7 @@ type Manager struct {
 	mu             sync.RWMutex
 	ioMu           sync.RWMutex
 	currentGen     uint64
-	gens           map[uint64]*genSlot
+	gens           corpusio.U64Table[*genSlot]
 	pendingGCPaths bytemap.Set
 
 	hooks *testHooks
@@ -217,7 +218,6 @@ func Open(dir string, opts ...OpenOption) (*Manager, error) {
 		clock:              cfg.clock,
 		maxManifestBytes:   cfg.maxManifestBytes,
 		stagingGracePeriod: cfg.stagingGracePeriod,
-		gens:               make(map[uint64]*genSlot),
 	}
 	if err := m.recover(); err != nil {
 		_ = m.Close()
@@ -348,7 +348,7 @@ func (m *Manager) recover() error {
 				liveKeys = append(liveKeys, k)
 			}
 		}
-		m.gens[gen] = newGenSlot(parsed, pathInfos)
+		m.gens.Put(gen, newGenSlot(parsed, pathInfos))
 	}
 
 	// CURRENT is advanced before GEN_HWM, so a crash between the two leaves the
@@ -529,7 +529,7 @@ func (m *Manager) Latest() (*GenerationManifest, error) {
 	if m.currentGen == 0 {
 		return nil, ErrNoGeneration
 	}
-	slot := m.gens[m.currentGen]
+	slot, _ := m.gens.Get(m.currentGen)
 	if slot == nil {
 		return nil, ErrNoGeneration
 	}
@@ -547,7 +547,7 @@ func (m *Manager) Manifest(gen uint64) (*GenerationManifest, error) {
 	if m.closed.Load() {
 		return nil, ErrClosed
 	}
-	slot := m.gens[gen]
+	slot, _ := m.gens.Get(gen)
 	if slot == nil {
 		return nil, fmt.Errorf("%w: generation %d", ErrGenerationNotFound, gen)
 	}
@@ -565,10 +565,11 @@ func (m *Manager) ListGenerations() ([]uint64, error) {
 	if m.closed.Load() {
 		return nil, ErrClosed
 	}
-	out := make([]uint64, 0, len(m.gens))
-	for gen := range m.gens {
+	out := make([]uint64, 0, m.gens.Len())
+	m.gens.Range(func(gen uint64, _ *genSlot) bool {
 		out = append(out, gen)
-	}
+		return true
+	})
 	slices.Sort(out)
 	return out, nil
 }
@@ -579,7 +580,7 @@ func (m *Manager) ActivePins(gen uint64) int64 {
 		return 0
 	}
 	m.mu.RLock()
-	slot := m.gens[gen]
+	slot, _ := m.gens.Get(gen)
 	m.mu.RUnlock()
 	if slot == nil {
 		return 0
@@ -596,7 +597,7 @@ func (m *Manager) Stats() Stats {
 	st := Stats{
 		CurrentGen:                    m.currentGen,
 		GenHWM:                        m.genHWM.Load(),
-		LiveGenerations:               len(m.gens),
+		LiveGenerations:               m.gens.Len(),
 		TotalActivePins:               m.totalPins.Load(),
 		RecoveredTempFiles:            m.recoveredTemps,
 		RecoveredUncommittedManifests: m.recoveredUncommitted,

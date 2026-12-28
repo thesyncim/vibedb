@@ -482,14 +482,20 @@ func (output *OutputColumn) applyDirectRelationSchema(
 // aligned with Columns() / AppendSchema() distinguishing TIMESTAMP WITHOUT
 // TIME ZONE from TIMESTAMPTZ across expressions, base tables, derived tables,
 // and CTEs. Returns nil when no output column is a timestamp.
+type tsMemoEntry struct {
+	stmt *Statement
+	cols []sqlast.TimestampTypeKind
+}
+
 func (s *Statement) ResolveTimestampKinds(
 	tableTimestampKind func(tableName, jsonPtr string) sqlast.TimestampTypeKind,
 ) []sqlast.TimestampTypeKind {
 	if s == nil {
 		return nil
 	}
-	memo := make(map[*Statement][]sqlast.TimestampTypeKind)
-	return s.resolveTimestampKindsMemo(tableTimestampKind, memo)
+	var memoBuf [8]tsMemoEntry
+	memo := memoBuf[:0]
+	return s.resolveTimestampKindsMemo(tableTimestampKind, &memo)
 }
 
 func mergeTimestampTypeKind(a, b sqlast.TimestampTypeKind) sqlast.TimestampTypeKind {
@@ -504,16 +510,19 @@ func mergeTimestampTypeKind(a, b sqlast.TimestampTypeKind) sqlast.TimestampTypeK
 
 func (s *Statement) resolveTimestampKindsMemo(
 	tableTimestampKind func(tableName, jsonPtr string) sqlast.TimestampTypeKind,
-	memo map[*Statement][]sqlast.TimestampTypeKind,
+	memo *[]tsMemoEntry,
 ) []sqlast.TimestampTypeKind {
 	if s == nil {
 		return nil
 	}
-	if cached, ok := memo[s]; ok {
-		return cached
+	for i := range *memo {
+		if (*memo)[i].stmt == s {
+			return (*memo)[i].cols
+		}
 	}
 	// Mark in-progress to guard against accidental cycles.
-	memo[s] = nil
+	memoIdx := len(*memo)
+	*memo = append(*memo, tsMemoEntry{stmt: s})
 	if s.distinctOn != nil {
 		inner := s.distinctOn.input.resolveTimestampKindsMemo(tableTimestampKind, memo)
 		if inner == nil {
@@ -522,7 +531,7 @@ func (s *Statement) resolveTimestampKindsMemo(
 		if len(inner) > s.distinctOn.visibleCount {
 			inner = inner[:s.distinctOn.visibleCount]
 		}
-		memo[s] = inner
+		(*memo)[memoIdx].cols = inner
 		return inner
 	}
 	schema := s.AppendSchema(nil)
@@ -556,7 +565,7 @@ func (s *Statement) resolveTimestampKindsMemo(
 		}
 	}
 	if s.tree == nil || s.setSQL() != nil || s.extAgg != nil {
-		memo[s] = cols
+		(*memo)[memoIdx].cols = cols
 		return cols
 	}
 
@@ -584,7 +593,12 @@ func (s *Statement) resolveTimestampKindsMemo(
 
 	// Resolve bound CTE / derived-table sources without falling through to any
 	// shadowed catalog table of the same name.
-	var bindingTS map[int][]sqlast.TimestampTypeKind
+	type bindingTSEntry struct {
+		source int
+		cols   []sqlast.TimestampTypeKind
+	}
+	var bindingTSBuf [4]bindingTSEntry
+	bindingTS := bindingTSBuf[:0]
 	bindingCols := func(source int) (relationBinding, []sqlast.TimestampTypeKind, bool) {
 		if !s.hasRelationBinding() {
 			return relationBinding{}, nil, false
@@ -593,11 +607,10 @@ func (s *Statement) resolveTimestampKindsMemo(
 		if len(binding.names) == 0 {
 			return relationBinding{}, nil, false
 		}
-		if bindingTS == nil {
-			bindingTS = make(map[int][]sqlast.TimestampTypeKind)
-		}
-		if cached, ok := bindingTS[source]; ok {
-			return binding, cached, true
+		for i := range bindingTS {
+			if bindingTS[i].source == source {
+				return binding, bindingTS[i].cols, true
+			}
 		}
 		var resolved []sqlast.TimestampTypeKind
 		if child := childStmtForSource(s, source); child != nil {
@@ -626,7 +639,7 @@ func (s *Statement) resolveTimestampKindsMemo(
 				}
 			}
 		}
-		bindingTS[source] = resolved
+		bindingTS = append(bindingTS, bindingTSEntry{source: source, cols: resolved})
 		return binding, resolved, true
 	}
 
@@ -783,6 +796,6 @@ func (s *Statement) resolveTimestampKindsMemo(
 		}
 		output++
 	}
-	memo[s] = cols
+	(*memo)[memoIdx].cols = cols
 	return cols
 }

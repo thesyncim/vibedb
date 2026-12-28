@@ -106,20 +106,34 @@ type colBlock struct {
 	keep   func(*colBatch) error
 }
 
+type outerBindingEntry struct {
+	path    *sqlast.PathExpr
+	binding *sqlast.CorrelationBinding
+}
+
 // colCompiler compiles one SELECT and the queries inside it.
 type colCompiler struct {
 	block *colBlock
 	tree  *sqlast.SelectStmt
 	depth int
-	base  int                                             // the number of the first placeholder of tree
-	outer map[*sqlast.PathExpr]*sqlast.CorrelationBinding // paths of the enclosing query
-	keys  []*colExpr                                      // the grouping keys, once compiled
-	post  bool                                            // over groups rather than rows
+	base  int                 // the number of the first placeholder of tree
+	outer []outerBindingEntry // paths of the enclosing query
+	keys  []*colExpr          // the grouping keys, once compiled
+	post  bool                // over groups rather than rows
 
 	windows *colWindows // once a window function is met
 	starred bool        // the select list has a star, so its positions differ
 
 	outermost bool // its rows are the statement's result
+}
+
+func (c *colCompiler) outerBinding(p *sqlast.PathExpr) *sqlast.CorrelationBinding {
+	for i := range c.outer {
+		if c.outer[i].path == p {
+			return c.outer[i].binding
+		}
+	}
+	return nil
 }
 
 // compileColumnPlan returns a plan for tree, or nil when tree needs something
@@ -299,7 +313,7 @@ func colTypeOf(t sqlast.SQLType) colType {
 
 // path compiles a column reference, and returns nil for any other path.
 func (c *colCompiler) path(p *sqlast.PathExpr) *colExpr {
-	if p == nil || c.post || c.outer[p] != nil || p.JSONStep || len(p.Segments) != 1 || p.Segments[0].IsIndex ||
+	if p == nil || c.post || c.outerBinding(p) != nil || p.JSONStep || len(p.Segments) != 1 || p.Segments[0].IsIndex ||
 		p.Source < 0 || p.Source >= len(c.block.sources) {
 		return nil
 	}

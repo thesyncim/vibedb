@@ -8,6 +8,7 @@ import (
 	"math/bits"
 	"slices"
 
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 )
 
@@ -219,8 +220,8 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 		globalOrdinal uint32
 		tokenCount    uint32
 	}
-	liveMap := make(map[uint64]liveRef)
-	tombstonedSet := make(map[uint64]struct{})
+	var liveMap corpusio.U64Table[liveRef]
+	var tombstonedSet corpusio.U64Set
 	var shadowedEarlierCount uint64
 
 	markDeltaShadowed := func(deltaIdx, localOrd uint32) {
@@ -244,17 +245,17 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 			for i := uint32(0); i < seg.extTombstoneCount; i++ {
 				off := int(i) * 8
 				extID := binary.LittleEndian.Uint64(seg.extTombBytes[off : off+8])
-				if _, alreadyTomb := tombstonedSet[extID]; alreadyTomb {
+				if tombstonedSet.Has(extID) {
 					return fmt.Errorf("%w: segment[%d] redundantly tombstones already-tombstoned external ID 0x%016x without intervening resurrection",
 						ErrInvalidStack, deltaIdx, extID)
 				}
-				if prev, exists := liveMap[extID]; exists {
+				if prev, exists := liveMap.Get(extID); exists {
 					markDeltaShadowed(prev.deltaIdx, prev.localOrd)
 					st.liveDocCount--
 					st.liveTokens -= uint64(prev.tokenCount)
-					delete(liveMap, extID)
+					liveMap.Delete(extID)
 				}
-				tombstonedSet[extID] = struct{}{}
+				tombstonedSet.Add(extID)
 			}
 
 			// Step B: Apply this delta's documents (shadowing earlier deltas, and
@@ -262,18 +263,18 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 			docCount := seg.header.DocCount
 			for localOrd := uint32(0); localOrd < docCount; localOrd++ {
 				d := seg.docPinned(localOrd)
-				if prev, exists := liveMap[d.ExternalID]; exists {
+				if prev, exists := liveMap.Get(d.ExternalID); exists {
 					markDeltaShadowed(prev.deltaIdx, prev.localOrd)
 					st.liveDocCount--
 					st.liveTokens -= uint64(prev.tokenCount)
 				}
-				delete(tombstonedSet, d.ExternalID)
-				liveMap[d.ExternalID] = liveRef{
+				tombstonedSet.Delete(d.ExternalID)
+				liveMap.Put(d.ExternalID, liveRef{
 					deltaIdx:      uint32(deltaIdx),
 					localOrd:      localOrd,
 					globalOrdinal: d.GlobalOrdinal,
 					tokenCount:    d.TokenCount,
-				}
+				})
 				st.liveDocCount++
 				newTokens, carry := bits.Add64(st.liveTokens, uint64(d.TokenCount), 0)
 				if carry != 0 {
@@ -289,13 +290,19 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 
 	// Verify GlobalOrdinal uniqueness across all live delta documents and
 	// disjointness against the merged base shadow mask using a pointer-free slice.
-	if len(liveMap) > 0 {
-		liveGlobalOrds := make([]uint32, 0, len(liveMap))
-		for _, ref := range liveMap {
+	if liveMap.Len() > 0 {
+		liveGlobalOrds := make([]uint32, 0, liveMap.Len())
+		var colErr error
+		liveMap.Range(func(_ uint64, ref liveRef) bool {
 			if st.isBaseShadowedUnpinned(ref.globalOrdinal) {
-				return nil, fmt.Errorf("%w: live delta global ordinal %d collides with shadowed base ordinal", ErrInvalidStack, ref.globalOrdinal)
+				colErr = fmt.Errorf("%w: live delta global ordinal %d collides with shadowed base ordinal", ErrInvalidStack, ref.globalOrdinal)
+				return false
 			}
 			liveGlobalOrds = append(liveGlobalOrds, ref.globalOrdinal)
+			return true
+		})
+		if colErr != nil {
+			return nil, colErr
 		}
 		slices.Sort(liveGlobalOrds)
 		for i := 1; i < len(liveGlobalOrds); i++ {
@@ -307,8 +314,8 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 
 	// 3. Freeze flat zero-pointer open-addressed hash table for live ExternalIDs
 	// seeded with a per-process cryptographic random seed.
-	if len(liveMap) > 0 {
-		capSlots := nextPowerOfTwo64(uint64(len(liveMap)) * 2)
+	if liveMap.Len() > 0 {
+		capSlots := nextPowerOfTwo64(uint64(liveMap.Len()) * 2)
 		if capSlots < 8 {
 			capSlots = 8
 		}
@@ -318,7 +325,7 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 		tbl := make([]liveExtSlot, int(capSlots))
 		mask := capSlots - 1
 		seed := processHashSeed ^ fmix64(baseGen) ^ fmix64(prevSeq^0x9e3779b97f4a7c15)
-		for extID, ref := range liveMap {
+		liveMap.Range(func(extID uint64, ref liveRef) bool {
 			slot := fmix64(extID^seed) & mask
 			for tbl[slot].deltaIdxPlus1 != 0 {
 				slot = (slot + 1) & mask
@@ -328,18 +335,16 @@ func buildStack(segs []*Segment, cfg openConfig) (*DeltaStack, error) {
 				deltaIdxPlus1: ref.deltaIdx + 1,
 				localOrd:      ref.localOrd,
 			}
-		}
+			return true
+		})
 		st.liveExtTable = tbl
 		st.liveExtMask = mask
 		st.liveExtSeed = seed
 	}
 
 	// 4. Freeze sorted tombstoned ExternalIDs slice.
-	if len(tombstonedSet) > 0 {
-		tomb := make([]uint64, 0, len(tombstonedSet))
-		for id := range tombstonedSet {
-			tomb = append(tomb, id)
-		}
+	if tombstonedSet.Len() > 0 {
+		tomb := tombstonedSet.AppendTo(make([]uint64, 0, tombstonedSet.Len()))
 		slices.Sort(tomb)
 		st.tombstonedExtIDs = tomb
 	}

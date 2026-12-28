@@ -138,6 +138,7 @@ type Memo struct {
 	limits       Limits
 	groups       []memoGroup
 	expressions  []memoExpression
+	childArena   []GroupID
 	indexSalt    uint64
 	index        []memoIndexSlot
 	indexCount   int
@@ -266,6 +267,17 @@ func (m *Memo) Intern(expr Expression, logical LogicalProperties) (GroupID, Expr
 	return group, id, nil
 }
 
+func (m *Memo) cloneExprIntoMemo(e Expression) Expression {
+	if len(e.Children) == 0 {
+		e.Children = nil
+		return e
+	}
+	base := len(m.childArena)
+	m.childArena = append(m.childArena, e.Children...)
+	e.Children = m.childArena[base : base+len(e.Children) : base+len(e.Children)]
+	return e
+}
+
 // addNewGroupExpr inserts expr into a freshly created empty group, reusing the
 // caller's already-computed intern hash and skipping the guaranteed-miss
 // group-expression table probe.
@@ -279,7 +291,7 @@ func (m *Memo) addNewGroupExpr(group GroupID, expr Expression, internHash uint32
 		return NoExpr, fmt.Errorf("%w: memo payload exceeds %d bytes", ErrSearchBudget, m.limits.MaxMemoPayloadBytes)
 	}
 	id := ExprID(len(m.expressions))
-	m.expressions = append(m.expressions, memoExpression{group: group, expr: cloneExpression(expr), next: NoExpr})
+	m.expressions = append(m.expressions, memoExpression{group: group, expr: m.cloneExprIntoMemo(expr), next: NoExpr})
 	owner := &m.groups[group]
 	owner.firstExpression = id
 	owner.lastExpression = id
@@ -331,7 +343,7 @@ func (m *Memo) Add(group GroupID, expr Expression) (id ExprID, added bool, err e
 		return NoExpr, false, fmt.Errorf("%w: memo payload exceeds %d bytes", ErrSearchBudget, m.limits.MaxMemoPayloadBytes)
 	}
 	id = ExprID(len(m.expressions))
-	m.expressions = append(m.expressions, memoExpression{group: group, expr: cloneExpression(expr), next: NoExpr})
+	m.expressions = append(m.expressions, memoExpression{group: group, expr: m.cloneExprIntoMemo(expr), next: NoExpr})
 	owner := &m.groups[group]
 	if owner.firstExpression == NoExpr {
 		owner.firstExpression = id

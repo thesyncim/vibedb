@@ -142,6 +142,27 @@ func (p *plan) bindMatches(w *Workspace, snapshot store.Snapshot, catalog heapCa
 		w.eval.bindMatches(nil)
 		return nil
 	}
+	if p.matchCount == 1 &&
+		cap(w.matchQueries) == 0 &&
+		cap(w.matchIndexes) == 0 &&
+		cap(w.matchShards) == 0 &&
+		cap(w.matchPatterns) == 0 &&
+		cap(w.eval.matchScratch) == 0 {
+		var slots struct {
+			q   [1]tin.Query
+			ix  [1]*tin.Index
+			sh  [1][]tin.Shard
+			pat [1][]byte
+			buf [64]byte
+			sc  [1]tin.TextScratch
+		}
+		slots.pat[0] = slots.buf[:0]
+		w.matchQueries = slots.q[:1]
+		w.matchIndexes = slots.ix[:1]
+		w.matchShards = slots.sh[:1]
+		w.matchPatterns = slots.pat[:1]
+		w.eval.matchScratch = slots.sc[:1]
+	}
 	for len(w.matchQueries) < p.matchCount {
 		w.matchQueries = append(w.matchQueries, tin.Query{})
 	}

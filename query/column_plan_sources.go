@@ -103,13 +103,13 @@ func (c *colCompiler) semi(tree *sqlast.SelectStmt, in *sqlast.PathExpr, anti bo
 			}
 		}
 		nested := colCompiler{tree: tree, depth: c.depth + 1, base: c.base + tree.ParamBase, block: &colBlock{}}
-		nested.outer = make(map[*sqlast.PathExpr]*sqlast.CorrelationBinding)
+		nested.outer = make([]outerBindingEntry, 0, len(tree.Correlation.References))
 		for _, ref := range tree.Correlation.References {
 			binding := &tree.Correlation.Bindings[ref.Binding]
 			if binding.Depth != 1 || len(binding.Segments) != 1 || binding.Segments[0].IsIndex {
 				return false
 			}
-			nested.outer[ref.Path] = binding
+			nested.outer = append(nested.outer, outerBindingEntry{path: ref.Path, binding: binding})
 		}
 		if tree.LockMode != 0 || len(tree.From) == 0 || !nested.from() {
 			return false
@@ -126,10 +126,10 @@ func (c *colCompiler) semi(tree *sqlast.SelectStmt, in *sqlast.PathExpr, anti bo
 			}
 			if e.Kind == sqlast.ExprCompare && e.Path != nil && e.RightPath != nil && e.Agg == sqlast.AggNone {
 				inner, outer := e.Path, e.RightPath
-				if nested.outer[inner] != nil {
+				if nested.outerBinding(inner) != nil {
 					inner, outer = outer, inner
 				}
-				if binding := nested.outer[outer]; binding != nil {
+				if binding := nested.outerBinding(outer); binding != nil {
 					x := c.column(binding.Source, binding.Segments[0].Key, outer.Type)
 					y := nested.path(inner)
 					if e.Op != sqlast.OpEq || x == nil || y == nil || !colKeyable(x.typ) || !x.unify(y) {
@@ -295,7 +295,7 @@ func (c *colCompiler) selectList() bool {
 func (c *colCompiler) star(column *sqlast.ResultColumn) *colBlock {
 	p := column.Path
 	if p == nil || c.post || column.Scalar != nil || column.Window != nil || column.Agg != sqlast.AggNone || column.Alias != "" ||
-		len(p.Segments) != 0 || p.JSONStep || c.outer[p] != nil || p.Source < 0 || p.Source >= len(c.block.sources) {
+		len(p.Segments) != 0 || p.JSONStep || c.outerBinding(p) != nil || p.Source < 0 || p.Source >= len(c.block.sources) {
 		return nil
 	}
 	c.starred = true

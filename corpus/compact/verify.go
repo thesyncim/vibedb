@@ -8,6 +8,7 @@ import (
 
 	"github.com/thesyncim/vibedb/corpus/delta"
 	"github.com/thesyncim/vibedb/corpus/deltavec"
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 	"github.com/thesyncim/vibedb/corpus/lexstats"
 	"github.com/thesyncim/vibedb/internal/bytemap"
 )
@@ -357,11 +358,11 @@ func verifyOrdinals(rep *EquivalenceReport, before, after View, beforeLive, afte
 			}
 		}
 	}
-	var afterOrd map[uint64]uint32
+	var afterOrd corpusio.U64Table[uint32]
 	if !sortedBoth {
-		afterOrd = make(map[uint64]uint32, len(afterLive.docs))
+		afterOrd.Reserve(len(afterLive.docs))
 		for i := range afterLive.docs {
-			afterOrd[afterLive.docs[i].ExternalID] = afterLive.docs[i].Ordinal
+			afterOrd.Put(afterLive.docs[i].ExternalID, afterLive.docs[i].Ordinal)
 		}
 	}
 	j := 0
@@ -378,7 +379,7 @@ func verifyOrdinals(rep *EquivalenceReport, before, after View, beforeLive, afte
 				ok = true
 			}
 		} else {
-			got, ok = afterOrd[doc.ExternalID]
+			got, ok = afterOrd.Get(doc.ExternalID)
 		}
 		if !ok {
 			fail("external ID 0x%016x is missing from the candidate", doc.ExternalID)

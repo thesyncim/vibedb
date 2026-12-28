@@ -98,7 +98,7 @@ type Builder struct {
 	mode           uint8
 	entries        []builderEntry
 	seenTerms      bytemap.Set
-	seenIDs        map[uint32]struct{}
+	seenIDs        corpusio.U32Set
 	totalTermBytes uint64
 	maxDF          uint64
 }
@@ -171,17 +171,14 @@ func (b *Builder) AddTermID(termID uint32, df uint64) error {
 	if err := b.validateDF(df, ""); err != nil {
 		return err
 	}
-	if _, dup := b.seenIDs[termID]; dup {
+	if b.seenIDs.Has(termID) {
 		return fmt.Errorf("%w: duplicate term_id %d", ErrInvalidStats, termID)
 	}
 	if err := b.checkAddCapacity(0); err != nil {
 		return err
 	}
-	if b.seenIDs == nil {
-		b.seenIDs = make(map[uint32]struct{})
-	}
 	b.mode = termModeNumericOnly
-	b.seenIDs[termID] = struct{}{}
+	b.seenIDs.Add(termID)
 	b.entries = append(b.entries, builderEntry{termID: termID, df: df})
 	if df > b.maxDF {
 		b.maxDF = df
@@ -204,7 +201,7 @@ func (b *Builder) AddTermWithID(termID uint32, term string, df uint64) error {
 	if err := b.validateDF(df, term); err != nil {
 		return err
 	}
-	if _, dup := b.seenIDs[termID]; dup {
+	if b.seenIDs.Has(termID) {
 		return fmt.Errorf("%w: duplicate term_id %d", ErrInvalidStats, termID)
 	}
 	if b.seenTerms.HasString(term) {
@@ -214,10 +211,7 @@ func (b *Builder) AddTermWithID(termID uint32, term string, df uint64) error {
 		return err
 	}
 	b.mode = termModeExplicitIDAndString
-	if b.seenIDs == nil {
-		b.seenIDs = make(map[uint32]struct{})
-	}
-	b.seenIDs[termID] = struct{}{}
+	b.seenIDs.Add(termID)
 	b.seenTerms.AddString(term)
 	b.entries = append(b.entries, builderEntry{termID: termID, term: term, df: df})
 	b.totalTermBytes += uint64(len(term))

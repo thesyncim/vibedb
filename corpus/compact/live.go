@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/corpus/delta"
+	"github.com/thesyncim/vibedb/corpus/internal/corpusio"
 )
 
 // View is one generation's content: a base and the ordered delta stack applied
@@ -92,23 +93,20 @@ func (v View) vectorConfig() (uint16, delta.QuantKind, error) {
 // identityChecker enforces that documents sharing an ExternalID share an identity.
 type identityChecker struct {
 	fn   IdentityFunc
-	seen map[uint64][]byte
+	seen corpusio.U64Table[[]byte]
 }
 
 func (c *identityChecker) check(doc *Doc, where string) error {
 	if c.fn == nil {
 		return nil
 	}
-	if c.seen == nil {
-		c.seen = make(map[uint64][]byte)
-	}
 	id, err := c.fn(doc.Payload)
 	if err != nil {
 		return fmt.Errorf("compact: identity of external ID 0x%016x (%s): %w", doc.ExternalID, where, err)
 	}
-	prev, ok := c.seen[doc.ExternalID]
+	prev, ok := c.seen.Get(doc.ExternalID)
 	if !ok {
-		c.seen[doc.ExternalID] = slices.Clone(id)
+		c.seen.Put(doc.ExternalID, slices.Clone(id))
 		return nil
 	}
 	if !bytes.Equal(prev, id) {
@@ -135,7 +133,8 @@ func collectLive(v View, identity IdentityFunc) (*liveSet, error) {
 	ids := identityChecker{fn: identity}
 
 	baseCount := v.Base.DocCount()
-	baseExt := make(map[uint64]uint32, baseCount)
+	var baseExt corpusio.U64Table[uint32]
+	baseExt.Reserve(int(baseCount))
 	var removedByOrdinal []uint64
 	for ord := range baseCount {
 		doc, err := v.Base.Doc(ord)
@@ -145,11 +144,10 @@ func collectLive(v View, identity IdentityFunc) (*liveSet, error) {
 		if doc.Ordinal != ord {
 			return nil, fmt.Errorf("%w: base document %d reports ordinal %d", ErrInvalidBase, ord, doc.Ordinal)
 		}
-		if prev, dup := baseExt[doc.ExternalID]; dup {
+		if prev, dup := baseExt.Put(doc.ExternalID, ord); dup {
 			return nil, fmt.Errorf("%w: base documents %d and %d share external ID 0x%016x",
 				ErrExternalIDCollision, prev, ord, doc.ExternalID)
 		}
-		baseExt[doc.ExternalID] = ord
 		if err := ids.check(&doc, "base"); err != nil {
 			return nil, err
 		}
@@ -229,17 +227,17 @@ func collectLive(v View, identity IdentityFunc) (*liveSet, error) {
 	})
 	docs := make([]Doc, len(order))
 	fromBase := make([]bool, len(order))
-	ordinals := make(map[uint32]uint64, len(order))
+	var ordinals corpusio.U32Table[uint64]
+	ordinals.Reserve(len(order))
 	for i, src := range order {
 		docs[i], fromBase[i] = ls.docs[src], ls.fromBase[src]
 		if i > 0 && docs[i-1].ExternalID == docs[i].ExternalID {
 			return nil, fmt.Errorf("%w: external ID 0x%016x is live twice", ErrExternalIDCollision, docs[i].ExternalID)
 		}
-		if other, dup := ordinals[docs[i].Ordinal]; dup {
+		if other, dup := ordinals.Put(docs[i].Ordinal, docs[i].ExternalID); dup {
 			return nil, fmt.Errorf("%w: ordinal %d is claimed by external IDs 0x%016x and 0x%016x",
 				ErrOrdinalConflict, docs[i].Ordinal, other, docs[i].ExternalID)
 		}
-		ordinals[docs[i].Ordinal] = docs[i].ExternalID
 	}
 	ls.docs, ls.fromBase = docs, fromBase
 
