@@ -43,7 +43,7 @@ func WriteSnapshotArtifact(
 		}
 		payload = payload[:0]
 	}
-	hashScratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	hashScratch := snapshotSHA256Pool.Get()
 	defer snapshotSHA256Pool.Put(hashScratch)
 	stateEnvelope, err := AppendState(hashScratch.stateBuf[:0], snapshot.state)
 	if err != nil {
@@ -80,21 +80,16 @@ func WriteSnapshotArtifact(
 	}
 	var lz4Scratch *snapshotLZ4Scratch
 	if options.CompressLZ4 {
-		lz4Scratch = snapshotLZ4Pool.Get().(*snapshotLZ4Scratch)
+		lz4Scratch = snapshotLZ4Pool.Get()
 		defer snapshotLZ4Pool.Put(lz4Scratch)
 	}
 	var uct1Scratch *SnapshotUCT1Scratch
 	if options.CompressUCT1 {
-		uct1Scratch = snapshotUCT1Pool.Get().(*SnapshotUCT1Scratch)
-		defer func() {
-			if cap(uct1Scratch.encoded) <= snapshotMaxPooledDecompressBytes {
-				snapshotUCT1Pool.Put(uct1Scratch)
-			}
-		}()
+		uct1Scratch = snapshotUCT1Pool.Get()
+		defer snapshotUCT1Pool.Put(uct1Scratch)
 	}
 	writer := snapshotArtifactWriter{
 		w: w, target: target, payload: payload,
-		compressLZ4: options.CompressLZ4, compressUCT1: options.CompressUCT1,
 		lz4Scratch: lz4Scratch, uct1Scratch: uct1Scratch, hashScratch: hashScratch,
 		encodedBytes:   uint64(len(header)),
 		previousDigest: headerDigest, bundle: bundle,
@@ -162,7 +157,7 @@ func WriteSnapshotArtifact(
 		HeaderDigest: headerDigest, LastChunkDigest: writer.previousDigest,
 		ImageDigest: imageDigest, CaptureImageDigest: writer.captureImage,
 	}
-	footer, digest := makeSnapshotArtifactFooter(&manifest, hashScratch)
+	footer, digest := manifest.makeFooter(hashScratch)
 	if err := writeSnapshotArtifactBytes(w, footer); err != nil {
 		return SnapshotArtifactManifest{}, err
 	}
@@ -253,12 +248,7 @@ func (w *snapshotArtifactWriter) flush() error {
 	wirePayload := w.payload
 	flags := uint8(0)
 	uncompressedLen := uint32(0)
-	if w.compressLZ4 && rawLen > 64 {
-		ls := w.lz4Scratch
-		if ls == nil {
-			ls = snapshotLZ4Pool.Get().(*snapshotLZ4Scratch)
-			w.lz4Scratch = ls
-		}
+	if ls := w.lz4Scratch; ls != nil && rawLen > 64 {
 		bound := lz4.CompressBlockBound(rawLen)
 		if cap(ls.compressed) < bound {
 			ls.compressed = make([]byte, bound)
@@ -272,12 +262,7 @@ func (w *snapshotArtifactWriter) flush() error {
 			uncompressedLen = uint32(rawLen)
 		}
 	}
-	if w.compressUCT1 && rawLen > 64 {
-		us := w.uct1Scratch
-		if us == nil {
-			us = snapshotUCT1Pool.Get().(*SnapshotUCT1Scratch)
-			w.uct1Scratch = us
-		}
+	if us := w.uct1Scratch; us != nil && rawLen > 64 {
 		enc, uErr := EncodeSnapshotChunkUCT1(us.encoded[:0], w.payload, w.chunkRows, us)
 		if uErr == nil {
 			us.encoded = enc
@@ -338,7 +323,7 @@ func (w *snapshotArtifactWriter) writeExceptionalRow(
 	binary.LittleEndian.PutUint32(w.rowHeader[4:8], uint32(len(value)))
 	hs := w.hashScratch
 	if hs == nil {
-		hs = snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+		hs = snapshotSHA256Pool.Get()
 		defer snapshotSHA256Pool.Put(hs)
 	}
 	hs.h.Reset()
@@ -482,8 +467,8 @@ func (w *snapshotArtifactWriter) commitChunk(
 }
 
 // The footer borrows the header workspace until its next use.
-func makeSnapshotArtifactFooter(
-	m *SnapshotArtifactManifest, hashScratch *snapshotSHA256Scratch,
+func (m *SnapshotArtifactManifest) makeFooter(
+	hashScratch *snapshotSHA256Scratch,
 ) ([]byte, [sha256.Size]byte) {
 	footer := hashScratch.headerBuf[:snapshotArtifactFooterBytes]
 	copy(footer[0:8], snapshotArtifactFooterMagic[:])

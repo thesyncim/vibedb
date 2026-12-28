@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"math"
-	"sync"
 	"sync/atomic"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/query"
@@ -54,26 +54,18 @@ type replicatedSQLLease struct {
 	dataCut    raftservice.LinearizableDataReadCut
 }
 
-var replicatedSQLRequestPool = sync.Pool{
-	New: func() any {
-		return &ShardRequest{}
-	},
-}
-
-func acquirePooledShardRequest() *ShardRequest {
-	return replicatedSQLRequestPool.Get().(*ShardRequest)
-}
+var replicatedSQLRequestPool memlife.Pool[ShardRequest]
 
 func (req *ShardRequest) releaseToPool() {
 	if req == nil {
 		return
 	}
-	params := pooledRequestSlice(req.Params, maxPooledSQLRequestSliceCap)
-	types := pooledRequestSlice(req.ParamTypes, maxPooledSQLRequestSliceCap)
-	paths := pooledRequestSlice(req.PrimaryKeyRead.PrimaryPaths, MaxPrimaryKeyPaths)
-	keys := pooledRequestSlice(req.PrimaryKeyRead.Keys, maxPooledSQLRequestSliceCap)
-	scopes := pooledRequestSlice(req.AccessScopes, maxPooledSQLRequestSliceCap)
-	tuples := pooledRequestSlice(req.GlobalIndexLookup.KeyTuples, maxPooledSQLRequestSliceCap)
+	params := memlife.ResetSlice(req.Params[:cap(req.Params)], maxPooledSQLRequestSliceCap)
+	types := memlife.ResetSlice(req.ParamTypes[:cap(req.ParamTypes)], maxPooledSQLRequestSliceCap)
+	paths := memlife.ResetSlice(req.PrimaryKeyRead.PrimaryPaths[:cap(req.PrimaryKeyRead.PrimaryPaths)], MaxPrimaryKeyPaths)
+	keys := memlife.ResetSlice(req.PrimaryKeyRead.Keys[:cap(req.PrimaryKeyRead.Keys)], maxPooledSQLRequestSliceCap)
+	scopes := memlife.ResetSlice(req.AccessScopes[:cap(req.AccessScopes)], maxPooledSQLRequestSliceCap)
+	tuples := memlife.ResetSlice(req.GlobalIndexLookup.KeyTuples[:cap(req.GlobalIndexLookup.KeyTuples)], maxPooledSQLRequestSliceCap)
 
 	*req = ShardRequest{}
 	req.Params = params
@@ -85,23 +77,10 @@ func (req *ShardRequest) releaseToPool() {
 	replicatedSQLRequestPool.Put(req)
 }
 
-// Drop oversized buffers and clear every borrowed reference before reuse.
-func pooledRequestSlice[T any](buf []T, limit int) []T {
-	if cap(buf) == 0 || cap(buf) > limit {
-		return nil
-	}
-	clear(buf[:cap(buf)])
-	return buf[:0]
-}
-
-var replicatedSQLLeasePool = sync.Pool{
-	New: func() any {
-		return &replicatedSQLLease{}
-	},
-}
+var replicatedSQLLeasePool memlife.Pool[replicatedSQLLease]
 
 func (budget *replicatedFrameByteBudget) acquireSQLLease(bytes int64) *replicatedSQLLease {
-	lease := replicatedSQLLeasePool.Get().(*replicatedSQLLease)
+	lease := replicatedSQLLeasePool.Get()
 	lease.budget = budget
 	lease.bytes = bytes
 	return lease
@@ -141,19 +120,13 @@ func (l *replicatedSQLLease) Release() {
 		l.directSQL = nil
 		l.pointCut = raftservice.LinearizablePointReadCut{}
 		_ = l.dataCut.Close()
-		if cap(l.pointBuf) > maxPooledPointReadScratchBytes {
-			l.pointBuf = nil
-		} else {
-			l.pointBuf = l.pointBuf[:0]
-		}
-		if len(l.encodedBuf) != 0 {
-			clear(l.encodedBuf)
-		}
-		if cap(l.encodedBuf) > maxPooledPointReadScratchBytes {
-			l.encodedBuf = nil
-		} else {
-			l.encodedBuf = l.encodedBuf[:0]
-		}
+		l.cancel.BindDone(nil)
+		l.cancel.BindShed(nil)
+		l.point = sqldriver.ReplicatedReadLease{}
+		l.cursor = sqldriver.Cursor{}
+		l.pointBuf = memlife.ReuseBytes(l.pointBuf, maxPooledPointReadScratchBytes)
+		clear(l.encodedBuf)
+		l.encodedBuf = memlife.ReuseBytes(l.encodedBuf, maxPooledPointReadScratchBytes)
 		replicatedSQLLeasePool.Put(l)
 	}
 }

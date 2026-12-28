@@ -3,9 +3,9 @@ package replicatedstate
 import (
 	"crypto/sha256"
 	"encoding/binary"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -15,9 +15,12 @@ type logicalCommandCompactScratch struct {
 	times hlc.StatementTimes
 }
 
-var logicalCommandCompactScratchPool = sync.Pool{
-	New: func() any { return &logicalCommandCompactScratch{val: make([]byte, 0, 1024)} },
-}
+var logicalCommandCompactScratchPool = memlife.NewPool(func() *logicalCommandCompactScratch {
+	return &logicalCommandCompactScratch{val: make([]byte, 0, 1024)}
+}, func(s *logicalCommandCompactScratch) bool {
+	s.val = memlife.ReuseBytes(s.val, maxNormalBatchRetainedBufferBytes)
+	return true
+})
 
 var logicalCommandDigestDomain = []byte(
 	"vibedb/replicated-state/logical-command\x00",
@@ -147,7 +150,7 @@ func LogicalCommandDigest(command replication.CommandView) [32]byte {
 		}
 		if relation.IsCompact() {
 			cur := replication.AcquireCompactBatchCursor()
-			sc := logicalCommandCompactScratchPool.Get().(*logicalCommandCompactScratch)
+			sc := logicalCommandCompactScratchPool.Get()
 			tail, err := cur.Open(relation.MutationBytes())
 			if err == nil && len(tail) == 0 {
 				for {
@@ -160,7 +163,7 @@ func LogicalCommandDigest(command replication.CommandView) [32]byte {
 				}
 			}
 			logicalCommandCompactScratchPool.Put(sc)
-			replication.ReleaseCompactBatchCursor(cur)
+			cur.Release()
 			continue
 		}
 		mutations := relation.Mutations()

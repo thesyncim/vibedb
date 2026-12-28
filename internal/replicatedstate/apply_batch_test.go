@@ -271,7 +271,7 @@ func openDistinctBatchSessions(
 	return commands
 }
 
-func normalBatchRetainedCapacityBytes(m *Machine) uint64 {
+func (m *Machine) normalBatchRetainedCapacityBytes() uint64 {
 	if m == nil {
 		return 0
 	}
@@ -369,7 +369,7 @@ func TestApplyNormalBatchOnePhysicalUpdateZeroSyncAndBoundedWarmScratch(t *testi
 			afterLookup.PhysicalCheckpoints != after.PhysicalCheckpoints {
 			t.Fatalf("completion lookup checkpointed the batch: before=%+v after=%+v", after, afterLookup)
 		}
-		return normalBatchRetainedCapacityBytes(fixture.machine)
+		return fixture.machine.normalBatchRetainedCapacityBytes()
 	}
 
 	// Populate the fixed keys and warm every overlay lane before comparing
@@ -562,7 +562,7 @@ func TestApplyNormalBatchFull128CommandSemantics(t *testing.T) {
 			t.Fatalf("128 command run %d was not one physical update: %+v -> %+v",
 				sequence, before, after)
 		}
-		return normalBatchRetainedCapacityBytes(fixture.machine), commands
+		return fixture.machine.normalBatchRetainedCapacityBytes(), commands
 	}
 	warm, _ := applyCommands(1, 2+count)
 	stable, commands := applyCommands(2, 2+2*count)
@@ -577,6 +577,9 @@ func TestApplyNormalBatchFull128CommandSemantics(t *testing.T) {
 
 func TestNormalBatchWorkspaceExplicitDensityAndWarmAllocations(t *testing.T) {
 	machineBytes := unsafe.Sizeof(Machine{})
+	if unsafe.Sizeof(uintptr(0)) == 8 && machineBytes > 39912 {
+		t.Fatalf("Machine = %d bytes, want <= 39912 on 64-bit platforms", machineBytes)
+	}
 	telemetryBytes := unsafe.Sizeof(normalBatchTelemetry{})
 	workspaceBytes := unsafe.Sizeof(normalBatchWorkspace{})
 	batchFieldBytes := unsafe.Offsetof(Machine{}.txnLog) -
@@ -839,7 +842,7 @@ func TestApplyNormalBatchLargeDeletesBoundPeakAndDropColdBuffers(t *testing.T) {
 	if got := fixture.machine.batchTelemetry.logicalAfterValueHashes; got != 0 {
 		t.Fatalf("large delete after-value hashes = %d, want 0", got)
 	}
-	if retained := normalBatchRetainedCapacityBytes(fixture.machine); retained > 8*maxNormalBatchRetainedBufferBytes {
+	if retained := fixture.machine.normalBatchRetainedCapacityBytes(); retained > 8*maxNormalBatchRetainedBufferBytes {
 		t.Fatalf("large delete retained %d workspace bytes", retained)
 	}
 }
@@ -1059,7 +1062,7 @@ func TestApplyNormalBatchDescriptorsRestoreLargeBaseWithoutReread(t *testing.T) 
 		t.Fatalf("large restore work = %d logical, %d physical, %d/%d hashes",
 			logical, physical, beforeHashes, afterHashes)
 	}
-	if retained := normalBatchRetainedCapacityBytes(fixture.machine); retained > 8*maxNormalBatchRetainedBufferBytes {
+	if retained := fixture.machine.normalBatchRetainedCapacityBytes(); retained > 8*maxNormalBatchRetainedBufferBytes {
 		t.Fatalf("large restore retained %d workspace bytes", retained)
 	}
 	stored, found, readErr := fixture.user.Table.AppendRaw(nil, key)
@@ -1770,7 +1773,7 @@ func benchmarkApplyNormalBatchCommittedRun(b *testing.B, entriesPerBatch int, ar
 	b.SetBytes(encodedBytes)
 	b.ReportMetric(float64(entriesPerBatch), "logical-entries/op")
 	b.ReportMetric(1, "durable-updates/op")
-	b.ReportMetric(float64(normalBatchRetainedCapacityBytes(fixture.machine)), "retained-bytes")
+	b.ReportMetric(float64(fixture.machine.normalBatchRetainedCapacityBytes()), "retained-bytes")
 }
 
 func BenchmarkApplyNormalBatchLargeDeletePlanning(b *testing.B) {

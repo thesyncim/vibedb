@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -190,7 +190,7 @@ func (f *FrameEncoder) EncodeReplicatedRequestBorrowed(w io.Writer, request *Rep
 	var scratch *replicatedBorrowedScratch
 	var e encbuf
 	if len(payload) != 0 {
-		scratch = replicatedBorrowedScratchPool.Get().(*replicatedBorrowedScratch)
+		scratch = replicatedBorrowedScratchPool.Get()
 		e = encbuf{b: scratch.bytes[:5]}
 	} else {
 		payloadHint := 0
@@ -264,12 +264,7 @@ const (
 	replicatedReadScratchMaxPoolCap = maxFrameArenaBytes
 )
 
-var replicatedReadScratchPool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, replicatedReadScratchInitialCap)
-		return &buf
-	},
-}
+var replicatedReadScratchPool = memlife.NewBytePool(replicatedReadScratchInitialCap, replicatedReadScratchMaxPoolCap)
 
 func allocReplicatedReadBody(scratch []byte, size int, grow bool) ([]byte, bool) {
 	if cap(scratch) >= size {
@@ -328,7 +323,7 @@ func returnReplicatedReadScratch(bufPtr *[]byte, body []byte, fromScratch bool) 
 
 // DecodeReplicatedRequest decodes and validates one bounded native request.
 func DecodeReplicatedRequest(r io.Reader) (*ReplicatedRequest, error) {
-	bufPtr := replicatedReadScratchPool.Get().(*[]byte)
+	bufPtr := replicatedReadScratchPool.Get(0)
 	scratch := *bufPtr
 	request, body, fromScratch, _, err := decodeReplicatedRequestInto(r, nil, scratch, false)
 	if err != nil {

@@ -454,7 +454,7 @@ func (m *Machine) planTargetTransition(
 	plan.delta.active = -1
 	plan.delta.payloadRows = -relationRows
 	plan.delta.residentByte = -int64(removed)
-	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
+	existing.stampWitness(control, commandDigest, applied, ResultApplied)
 	encoded, err := AppendTransactionControl(nil, existing)
 	if err != nil {
 		return transactionCommandPlan{}, err
@@ -578,8 +578,8 @@ func (m *Machine) planStoredTransactionMutations(
 		if scratch != nil {
 			descriptors = scratch.descriptors
 		}
-		dataChain, err = dataChainTransitionDigest(
-			m.dataChainHash, dataChain, m.relations[ordinal].contract,
+		dataChain, err = m.dataChainHash.transitionDigest(
+			dataChain, m.relations[ordinal].contract,
 			m.bundlePlan[start:], descriptors,
 		)
 		if err != nil {
@@ -659,7 +659,7 @@ func transactionBatchBlockedCompact(
 	batch replication.RelationBatchView,
 ) (bool, error) {
 	cur := replication.AcquireCompactBatchCursor()
-	defer replication.ReleaseCompactBatchCursor(cur)
+	defer cur.Release()
 	return transactionBatchBlockedWithCursor(snapshot, batch, cur)
 }
 

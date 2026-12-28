@@ -732,7 +732,7 @@ func TestRelationBundleBatchPublishesOnePhysicalUpdateAndUsesLogicalIndexOverlay
 	); len(keys) != 1 || !bytes.Equal(keys[0], []byte("doc-1")) {
 		t.Fatalf("local exact index keys = %q", keys)
 	}
-	workspace := normalBatchWorkspacePool.Get().(*normalBatchWorkspace)
+	workspace := normalBatchWorkspacePool.Get()
 	assertNormalBatchWorkspaceReleased(t, workspace)
 	normalBatchWorkspacePool.Put(workspace)
 }

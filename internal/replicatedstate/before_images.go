@@ -510,7 +510,7 @@ type beforeImageWindow struct {
 	staging   beforeImageStaging
 }
 
-func newBeforeImageWindow(pool *beforeImagePool, floor hlc.Timestamp) *beforeImageWindow {
+func (pool *beforeImagePool) newWindow(floor hlc.Timestamp) *beforeImageWindow {
 	segments := &beforeImageSegments{
 		pool: pool, list: make([]*beforeImageSegment, 0, pool.maxSegments), floor: floor,
 	}

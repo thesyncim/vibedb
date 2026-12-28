@@ -6,10 +6,10 @@ import (
 	"errors"
 	"io"
 	"net"
-	"sync"
 	"testing"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 )
@@ -224,8 +224,8 @@ func TestReleaseReplicatedBorrowedScratchScrubsBytes(t *testing.T) {
 	const used = 512
 	// Keep the deliberately poisoned unused region out of the global pool.
 	// This private pool has no borrowers, so inspecting scratch is safe even
-	// when sync.Pool drops the entry instead of retaining it.
-	var pool sync.Pool
+	// when the pool drops the entry instead of retaining it.
+	var pool memlife.Pool[replicatedBorrowedScratch]
 	scratch.releaseTo(used, &pool)
 	for index, value := range scratch.bytes[:used] {
 		if value != 0 {

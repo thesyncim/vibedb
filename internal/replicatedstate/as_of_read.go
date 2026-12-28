@@ -42,7 +42,7 @@ func (m *Machine) ArmAsOf() (hlc.Timestamp, error) {
 		if pool == nil {
 			pool = processBeforeImagePool
 		}
-		m.beforeImages = newBeforeImageWindow(pool, m.publication.CommitClock)
+		m.beforeImages = pool.newWindow(m.publication.CommitClock)
 	}
 	return m.beforeImages.floor(), nil
 }

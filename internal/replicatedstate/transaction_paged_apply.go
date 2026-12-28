@@ -437,7 +437,7 @@ func (m *Machine) planTargetReleasePage(
 	// Leaving the staged state drops the page chain; the digest slot then
 	// holds the prepare command digest, which is zero for an unvoted target.
 	existing.PageChain = distributedtxn.Digest{}
-	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
+	existing.stampWitness(control, commandDigest, applied, ResultApplied)
 	encoded, err := AppendTransactionControl(nil, existing)
 	if err != nil {
 		return transactionCommandPlan{}, err

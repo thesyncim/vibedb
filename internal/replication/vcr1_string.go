@@ -56,7 +56,7 @@ func encodeStringStream(dst []byte, cv *VCRColumnView, n int, scratch *VCRScratc
 			}
 		}
 		if dictOK {
-			code, ok := dictLookupInsert(scratch, cv, r, s)
+			code, ok := scratch.dictLookupInsert(cv, r, s)
 			if !ok {
 				dictOK = false
 			} else {
@@ -176,7 +176,7 @@ func encodeStringStream(dst []byte, cv *VCRColumnView, n int, scratch *VCRScratc
 	}
 }
 
-func dictLookupInsert(scratch *VCRScratch, cv *VCRColumnView, row int, s []byte) (uint32, bool) {
+func (scratch *VCRScratch) dictLookupInsert(cv *VCRColumnView, row int, s []byte) (uint32, bool) {
 	h := vcrFNV1a(s)
 	mask := uint64(vcrDictHashSize - 1)
 	pos := h & mask
@@ -208,7 +208,7 @@ func dictLookupInsert(scratch *VCRScratch, cv *VCRColumnView, row int, s []byte)
 	}
 }
 
-func decodeStringStream(cv *VCRColumnView, src []byte, encMode uint8, n int, scratch *VCRScratch) error {
+func (cv *VCRColumnView) decodeStringStream(src []byte, encMode uint8, n int, scratch *VCRScratch) error {
 	switch encMode {
 	case vcrStrEncConst:
 		if len(src) < 4 {

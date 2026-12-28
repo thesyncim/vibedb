@@ -43,7 +43,7 @@ func ContinueSnapshotArtifact(
 		return SnapshotArtifactManifest{}, cursor,
 			fmt.Errorf("%w: row callbacks are mutually exclusive", ErrSnapshotArtifact)
 	}
-	hashScratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	hashScratch := snapshotSHA256Pool.Get()
 	defer snapshotSHA256Pool.Put(hashScratch)
 	var current SnapshotArtifactCursor
 	var chunkLimit uint32
@@ -64,7 +64,7 @@ func ContinueSnapshotArtifact(
 		chunkLimit = limit
 	} else {
 		var err error
-		chunkLimit, err = validateSnapshotArtifactCursor(cursor, hashScratch)
+		chunkLimit, err = cursor.validate(hashScratch)
 		if err != nil {
 			return SnapshotArtifactManifest{}, cursor, err
 		}
@@ -308,40 +308,37 @@ func (current *SnapshotArtifactCursor) acceptChunk(
 }
 
 type snapshotChunkDecoder struct {
-	output *snapshotBufScratch
+	output *[]byte
 	uct1   *SnapshotUCT1Scratch
 }
 
 func (d *snapshotChunkDecoder) release() {
-	if d.uct1 != nil && cap(d.uct1.encoded) <= snapshotMaxPooledDecompressBytes {
-		snapshotUCT1Pool.Put(d.uct1)
-	}
-	if d.output != nil && cap(d.output.buf) <= snapshotMaxPooledDecompressBytes {
-		snapshotDecompressPool.Put(d.output)
-	}
+	snapshotUCT1Pool.Put(d.uct1)
+	snapshotDecompressPool.Put(d.output)
+	*d = snapshotChunkDecoder{}
 }
 
 func (d *snapshotChunkDecoder) decode(chunk snapshotArtifactChunk, payload []byte) ([]byte, error) {
-	if d.output == nil {
-		d.output = snapshotDecompressPool.Get().(*snapshotBufScratch)
-	}
 	size := int(chunk.UncompressedBytes)
+	if d.output == nil {
+		d.output = snapshotDecompressPool.Get(size)
+	}
 	if chunk.UCT1 {
 		if d.uct1 == nil {
-			d.uct1 = snapshotUCT1Pool.Get().(*SnapshotUCT1Scratch)
+			d.uct1 = snapshotUCT1Pool.Get()
 		}
-		decoded, err := DecodeSnapshotChunkUCT1Into(d.output.buf[:0], payload, chunk.Rows, size, d.uct1)
+		decoded, err := DecodeSnapshotChunkUCT1Into((*d.output)[:0], payload, chunk.Rows, size, d.uct1)
 		if err != nil {
 			return nil, err
 		}
-		d.output.buf = decoded
+		*d.output = decoded
 	} else {
-		d.output.buf = resizeSnapshotBuffer(d.output.buf, size)
-		if n, err := lz4.UncompressBlock(payload, d.output.buf); err != nil || n != size {
+		*d.output = resizeSnapshotBuffer(*d.output, size)
+		if n, err := lz4.UncompressBlock(payload, *d.output); err != nil || n != size {
 			return nil, fmt.Errorf("%w: chunk lz4 payload", ErrSnapshotArtifact)
 		}
 	}
-	return d.output.buf, nil
+	return (*d.output)[:size:size], nil
 }
 
 func resizeSnapshotBuffer(buf []byte, n int) []byte {

@@ -110,8 +110,8 @@ func certifyRelationImages(binding Binding, specs []RelationTable, audit *Schema
 			return RelationImageCertificate{}, snapshotErr
 		}
 		indexErr := validateRelationIndexCatalog(snapshot, relations[ordinal].localIndexes)
-		image, placement, imageErr := openedRelationImageDigest(
-			&relations[ordinal], snapshot, binding.OwnedRange,
+		image, placement, imageErr := relations[ordinal].imageDigest(
+			snapshot, binding.OwnedRange,
 		)
 		rows := snapshot.Len()
 		closeErr := snapshot.Close()

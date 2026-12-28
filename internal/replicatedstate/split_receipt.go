@@ -5,9 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/store/durable"
 )
@@ -117,7 +117,7 @@ type receiptScratch struct {
 	record [splitReceiptBytes]byte
 }
 
-var receiptScratchPool = sync.Pool{New: func() any { return new(receiptScratch) }}
+var receiptScratchPool memlife.Pool[receiptScratch]
 
 // SplitReceiptChallenge binds one issuer lane to one exact logical operation.
 // It contains no SQL text, keys, values or credentials.
@@ -131,7 +131,7 @@ func NewSplitReceiptChallenge(cmd replication.CommandView, manifest [32]byte) (S
 	if cmd.Kind() != replication.CommandTransaction || manifest == ([32]byte{}) {
 		return SplitReceiptChallenge{}, false
 	}
-	ws := receiptScratchPool.Get().(*receiptScratch)
+	ws := receiptScratchPool.Get()
 	defer receiptScratchPool.Put(ws)
 	nested, err := cmd.OpenTransactionInto(ws.scopes[:])
 	if err != nil {
@@ -204,7 +204,7 @@ func SplitCommitReceipt(r io.ReaderAt, size int64, cmd replication.CommandView, 
 	if !ok {
 		return 0, false
 	}
-	ws := receiptScratchPool.Get().(*receiptScratch)
+	ws := receiptScratchPool.Get()
 	defer receiptScratchPool.Put(ws)
 	return q.Lookup(r, size, &ws.record)
 }

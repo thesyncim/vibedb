@@ -111,7 +111,7 @@ func (server *ReplicatedServer) executeReplicatedAuthenticatedCallDirectInto(
 	var pooledQuery *ShardRequest
 	if request.Operation == ReplicatedQueryLeader {
 		if query == nil {
-			pooled := acquirePooledShardRequest()
+			pooled := replicatedSQLRequestPool.Get()
 			if decodeErr := decodeReplicatedSQLRequestInto(request.Query, pooled); decodeErr == nil {
 				pooledQuery = pooled
 				defer pooledQuery.releaseToPool()

@@ -302,11 +302,11 @@ func assertSessionAuthorityConflictKey(t testing.TB, err error, want [sha256.Siz
 	t.Helper()
 	var conflict *RequestConflictError
 	if !errors.As(err, &conflict) || conflict.Key != want {
-		t.Fatalf("authority mismatch error=%v key=%x, want %x", err, conflictKey(conflict), want)
+		t.Fatalf("authority mismatch error=%v key=%x, want %x", err, conflict.conflictKey(), want)
 	}
 }
 
-func conflictKey(conflict *RequestConflictError) [sha256.Size]byte {
+func (conflict *RequestConflictError) conflictKey() [sha256.Size]byte {
 	if conflict == nil {
 		return [sha256.Size]byte{}
 	}

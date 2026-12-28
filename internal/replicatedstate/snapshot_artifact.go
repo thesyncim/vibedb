@@ -6,12 +6,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"github.com/pierrec/lz4/v4"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 	"github.com/thesyncim/vibedb/store/durable"
 	"hash"
 	"io"
-	"sync"
 )
 
 const (
@@ -373,9 +373,9 @@ type snapshotSHA256Scratch struct {
 	headerBuf [1024]byte
 }
 
-var snapshotSHA256Pool = sync.Pool{
-	New: func() any { return &snapshotSHA256Scratch{h: sha256.New()} },
-}
+var snapshotSHA256Pool = memlife.NewPool(func() *snapshotSHA256Scratch {
+	return &snapshotSHA256Scratch{h: sha256.New()}
+}, nil)
 
 func (s *snapshotSHA256Scratch) digest(domain, body []byte) [sha256.Size]byte {
 	s.h.Reset()
@@ -414,26 +414,19 @@ type snapshotLZ4Scratch struct {
 	compressed []byte
 }
 
-var snapshotLZ4Pool = sync.Pool{
-	New: func() any { return new(snapshotLZ4Scratch) },
-}
+const snapshotMaxPooledBytes = 1 << 20
 
-type snapshotBufScratch struct {
-	buf []byte
-}
+var snapshotLZ4Pool = memlife.NewPool(nil, func(s *snapshotLZ4Scratch) bool {
+	s.compressed = memlife.ReuseBytes(s.compressed, snapshotMaxPooledBytes)
+	return true
+})
 
-const snapshotMaxPooledDecompressBytes = 1 << 20
-
-var snapshotDecompressPool = sync.Pool{
-	New: func() any { return new(snapshotBufScratch) },
-}
+var snapshotDecompressPool = memlife.NewBytePool(0, snapshotMaxPooledBytes)
 
 type snapshotArtifactWriter struct {
 	w              io.Writer
 	target         int
 	payload        []byte
-	compressLZ4    bool
-	compressUCT1   bool
 	lz4Scratch     *snapshotLZ4Scratch
 	uct1Scratch    *SnapshotUCT1Scratch
 	hashScratch    *snapshotSHA256Scratch
@@ -481,14 +474,14 @@ func snapshotArtifactMaxValueBytes(collection SnapshotArtifactTable) uint64 {
 }
 
 func snapshotArtifactDigest(domain, body []byte) [sha256.Size]byte {
-	s := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	s := snapshotSHA256Pool.Get()
 	digest := s.digest(domain, body)
 	snapshotSHA256Pool.Put(s)
 	return digest
 }
 
 func snapshotArtifactDigestParts(domain, first, second []byte) [sha256.Size]byte {
-	s := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	s := snapshotSHA256Pool.Get()
 	digest := s.digestParts(domain, first, second)
 	snapshotSHA256Pool.Put(s)
 	return digest
@@ -498,7 +491,7 @@ func snapshotArtifactOpaqueImageDigest(snapshot *durable.Snapshot) ([sha256.Size
 	if snapshot == nil {
 		return [sha256.Size]byte{}, ErrInconsistentSnapshot
 	}
-	s := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	s := snapshotSHA256Pool.Get()
 	defer snapshotSHA256Pool.Put(s)
 	digest := snapshotArtifactEmptyCaptureImageDigest()
 	err := snapshot.RangeRaw(func(key, value []byte) error {
@@ -525,7 +518,7 @@ func snapshotArtifactEmptyCaptureImageDigest() [sha256.Size]byte {
 func snapshotArtifactCaptureImageNext(
 	previous [sha256.Size]byte, key, value []byte,
 ) [sha256.Size]byte {
-	s := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	s := snapshotSHA256Pool.Get()
 	digest := s.captureNext(previous, key, value)
 	snapshotSHA256Pool.Put(s)
 	return digest

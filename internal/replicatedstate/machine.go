@@ -5,6 +5,9 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
+
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
@@ -12,8 +15,6 @@ import (
 	"github.com/thesyncim/vibedb/internal/routegate"
 	"github.com/thesyncim/vibedb/store/durable"
 	pb "go.etcd.io/raft/v3/raftpb"
-	"sync"
-	"sync/atomic"
 )
 
 const SystemTableName = "__vibedb_replicated_state"
@@ -29,112 +30,44 @@ var (
 // Every supplied table must be exclusively mutated through this Machine
 // while it is open.
 type Machine struct {
-	// rangeChecks is the reusable scratch of apply-time range checks.
-	rangeChecks rangeCheckScratch
-	mu          sync.RWMutex
+	mu     sync.RWMutex
+	poison atomic.Pointer[machinePoison]
+	machineEpochs
+	machineCatalog
+	options         Options
+	batchTelemetry  normalBatchTelemetry
+	txnLog          *durable.TxnLog
+	checkpointGroup *durable.CheckpointGroup
+	state           State
+	publication     raftmodel.Publication
+	machineTransactions
+	machineCapture
+	machineApplyScratch
+	returnedRowObserver ReturnedRowObserver
+	lastLedgerWrite     uint64 // process-local pre-stage invalidation, never a durable fence
+	requestLedgerSteps  [requestledger.MaxPendingWaveSteps]requestledger.StepRef
 
-	binding         Binding
-	bootstrap       []byte
-	bootstrapDigest [32]byte
-	system          TableTarget
-	userName        string
-	user            TableTarget
-	relations       []relationTable
-	manifestDigest  [sha256.Size]byte
-	// manifestFloor is the lowest command schema generation still admissible
-	// while manifestFloorSet: the generation a run of metadata-only manifest
-	// steps started from. See schemaGenerationAdmissible.
-	manifestFloor    uint64
+	lastRefusal MutationRefusal
+	// Keep the narrow flags together to avoid padding between aligned fields.
+	ledgerImporting  atomic.Bool
 	manifestFloorSet bool
-	// manifestBase is the schema generation the run of metadata-only steps
-	// started from (the last full schema image), while manifestFloorSet. A
-	// caller's catalog of any generation of the run may reopen it.
-	manifestBase       uint64
-	members            []durable.NamedTable
-	distribution       []byte
-	shard              []byte
-	applyContract      [32]byte
-	dataChainHash      *dataChainHasher
-	entryHasher        normalEntryHasher
-	mutationPlan       []finalMutation
-	mutationTimes      []*hlc.StatementTimes // planMutations scratch; empty between batches
-	rmbCursor          *replication.CompactBatchCursor
-	rmbKeyArena        []byte
-	rmbValArena        []byte
-	rmbTimesArena      []hlc.StatementTimes
-	rmbRowKey          [replication.MaxMutationKeyBytes]byte
-	rmbRowVal          []byte
-	rmbRowTimes        hlc.StatementTimes
-	canonicalMutations canonicalMutationScratch
-	commandPlanScratch commandPlanScratch
-	intentScratch      intentWorkspace
 	// admitting is set, under mu, while AdmitCommandAt plans a command, with
 	// admissionClock the proposing leader's commit-clock estimate (zero when
 	// it gave none). Only admitOpenAtCapacity reads them; apply never does.
-	admitting             bool
-	admissionClock        hlc.Timestamp
-	mutationInline        [8]finalMutation
-	bundlePlan            []finalMutation
-	bundleRelations       []plannedRelationChanges
-	transitionMembers     []durable.NamedTable
-	batchTelemetry        normalBatchTelemetry
-	txnLog                *durable.TxnLog
-	checkpointGroup       *durable.CheckpointGroup
-	options               Options
-	transactionIntents    map[transactionIntentIdentity]reopenedTransactionIntentOwner
-	transactionIntentKeys []byte
-	// preparedHolds holds the prepare timestamps that keep the closed
-	// timestamp below them; see closed_timestamp.go.
-	preparedHolds preparedHolds
-	// retiredTransactions tracks terminal/retired TransactionControl records in
-	// deterministic (LastAppliedIndex, StorageKey) order for bounded reclamation.
-	retiredTransactions retiredTransactionControls
-	// beforeImages is the as-of window, nil while disarmed; see
-	// before_images.go.
-	beforeImages           *beforeImageWindow
-	routeGate              *routegate.Machine
-	routeGateMaxRecords    uint64
-	applyCut               durable.DatabaseSnapshot
-	capture                TransitionCapture
-	splitCaptureActivation *SplitCaptureActivation
-	// splitCapture is the capture the activation row attached (through
-	// TransitionCaptureFactory or by adopting an identical local capture).
-	// It names the attached capture only while it equals capture.
-	splitCapture TransitionCapture
+	admitting          bool
+	initialized        bool
+	schemaTransitioned bool
 	// retiredCaptureBacklog records that the reserved capture table holds
 	// records of a retired split capture that nothing references. Apply drains
 	// one bounded batch per entry; begin paths drain it to completion.
 	retiredCaptureBacklog bool
 	// captureDeferred marks a proof-only machine that opened over an
 	// activation row without attaching its capture.
-	captureDeferred       bool
-	captureTarget         TransitionCaptureTarget
-	reservedCaptureTarget TransitionCaptureTarget
-	captureBuffer         []byte
-	stateEncodeBuf        []byte
-	cachedConfState       *pb.ConfState
-	cachedConfBytes       []byte
-	captureChanges        []capturedMutation
-	captureKey            [8]byte
-	requestLedgerSteps    [requestledger.MaxPendingWaveSteps]requestledger.StepRef
-	lastLedgerWrite       uint64 // process-local pre-stage invalidation, never a durable fence
+	captureDeferred bool
+	hasLastRefusal  bool
+}
 
-	state                 State
-	publication           raftmodel.Publication
-	bootstrapSum          [32]byte
-	openedImageDigest     [32]byte
-	openedImageApplied    uint64
-	openedImageGeneration uint64
-	initialized           bool
-	schemaTransitioned    bool
-	// legacySchemaSourceCommand authenticates the exact replica-local command
-	// persisted by the pre-coordination schema protocol. It is populated only
-	// after every transition authority and the local membership witness have
-	// been validated during source recovery.
-	legacySchemaSourceCommand [sha256.Size]byte
-	poison                    atomic.Pointer[machinePoison]
-	ledgerImporting           atomic.Bool
-
+type machineEpochs struct {
 	// logicalEpochSeq is a seqlock for the applied command epochs. It lets the
 	// serving owner reject a data proposal whose catalog fence is behind the
 	// applied binding without copying a state snapshot on the write path.
@@ -145,10 +78,96 @@ type Machine struct {
 	logicalSchema          atomic.Uint64
 	logicalRouting         atomic.Uint64
 	logicalRouteGeneration atomic.Uint64
+}
 
-	lastRefusal         MutationRefusal
-	hasLastRefusal      bool
-	returnedRowObserver ReturnedRowObserver
+type machineCatalog struct {
+	binding        Binding
+	bootstrap      []byte
+	system         TableTarget
+	userName       string
+	user           TableTarget
+	relations      []relationTable
+	members        []durable.NamedTable
+	distribution   []byte
+	shard          []byte
+	applyContract  [32]byte
+	manifestDigest [sha256.Size]byte
+	// manifestFloor is the lowest command schema generation still admissible
+	// while manifestFloorSet: the generation a run of metadata-only manifest
+	// steps started from. See schemaGenerationAdmissible.
+	manifestFloor uint64
+	// manifestBase is the schema generation the run of metadata-only steps
+	// started from (the last full schema image), while manifestFloorSet. A
+	// caller's catalog of any generation of the run may reopen it.
+	manifestBase          uint64
+	bootstrapDigest       [32]byte
+	bootstrapSum          [32]byte
+	openedImageDigest     [32]byte
+	openedImageApplied    uint64
+	openedImageGeneration uint64
+	// legacySchemaSourceCommand authenticates the exact replica-local command
+	// persisted by the pre-coordination schema protocol. It is populated only
+	// after every transition authority and the local membership witness have
+	// been validated during source recovery.
+	legacySchemaSourceCommand [sha256.Size]byte
+}
+
+type machineTransactions struct {
+	transactionIntents    map[transactionIntentIdentity]reopenedTransactionIntentOwner
+	transactionIntentKeys []byte
+	// preparedHolds holds the prepare timestamps that keep the closed
+	// timestamp below them; see closed_timestamp.go.
+	preparedHolds preparedHolds
+	// retiredTransactions tracks terminal/retired TransactionControl records in
+	// deterministic (LastAppliedIndex, StorageKey) order for bounded reclamation.
+	retiredTransactions retiredTransactionControls
+	// beforeImages is the as-of window, nil while disarmed; see
+	// before_images.go.
+	beforeImages        *beforeImageWindow
+	routeGate           *routegate.Machine
+	routeGateMaxRecords uint64
+}
+
+type machineCapture struct {
+	capture                TransitionCapture
+	splitCaptureActivation *SplitCaptureActivation
+	// splitCapture is the capture the activation row attached (through
+	// TransitionCaptureFactory or by adopting an identical local capture).
+	// It names the attached capture only while it equals capture.
+	splitCapture          TransitionCapture
+	captureTarget         TransitionCaptureTarget
+	reservedCaptureTarget TransitionCaptureTarget
+	captureBuffer         []byte
+	captureChanges        []capturedMutation
+	captureKey            [8]byte
+}
+
+type machineApplyScratch struct {
+	applyCut           durable.DatabaseSnapshot
+	dataChainHash      *dataChainHasher
+	entryHasher        normalEntryHasher
+	mutationPlan       []finalMutation
+	mutationTimes      []*hlc.StatementTimes // planMutations scratch; empty between batches
+	rmbCursor          *replication.CompactBatchCursor
+	rmbKeyArena        []byte
+	rmbValArena        []byte
+	rmbTimesArena      []hlc.StatementTimes
+	rmbRowVal          []byte
+	canonicalMutations canonicalMutationScratch
+	commandPlanScratch commandPlanScratch
+	intentScratch      intentWorkspace
+	admissionClock     hlc.Timestamp
+	mutationInline     [8]finalMutation
+	bundlePlan         []finalMutation
+	bundleRelations    []plannedRelationChanges
+	transitionMembers  []durable.NamedTable
+	stateEncodeBuf     []byte
+	cachedConfState    *pb.ConfState
+	cachedConfBytes    []byte
+	// rangeChecks is the reusable scratch of apply-time range checks.
+	rangeChecks rangeCheckScratch
+	rmbRowTimes hlc.StatementTimes
+	rmbRowKey   [replication.MaxMutationKeyBytes]byte
 }
 
 // SetReturnedRowObserver installs an optional synchronous callback invoked for

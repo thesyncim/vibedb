@@ -60,7 +60,7 @@ func (c *shardConn) executeRepartition(req *ShardRequest) *ShardResponse {
 		}
 	}
 
-	sink, err := newRepartitionPeerSink(c.server, req.Repartition)
+	sink, err := c.server.newRepartitionPeerSink(req.Repartition)
 	if err != nil {
 		return repartitionError(err)
 	}

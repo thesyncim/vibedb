@@ -1009,7 +1009,7 @@ func (d *machineModelDriver) pinSession() (*machineModelSession, bool) {
 	return d.openSession(prototype, d.pinClient), true
 }
 
-func machineModelSessionDigest(session *machineModelSession) [sha256.Size]byte {
+func (session *machineModelSession) digest() [sha256.Size]byte {
 	prototype := session.prototype
 	return SessionKey(prototype.AuthorityClass, prototype.Tenant, prototype.ClientID)
 }
@@ -1017,7 +1017,7 @@ func machineModelSessionDigest(session *machineModelSession) [sha256.Size]byte {
 // holds records that a lease session installed names it holder: it no
 // longer lapses.
 func (d *machineModelDriver) holds(session *machineModelSession) {
-	digest := machineModelSessionDigest(session)
+	digest := session.digest()
 	d.model.orphans = slices.DeleteFunc(d.model.orphans, func(orphan machineModelOrphan) bool {
 		return orphan.digest == digest
 	})

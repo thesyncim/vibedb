@@ -41,7 +41,7 @@ func TestBootstrapIncrementalDigest(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		_, want, _, e := openedRelationImageDigests(&f.machine.relations[0], snap, f.binding.OwnedRange)
+		_, want, _, e := f.machine.relations[0].imageDigests(snap, f.binding.OwnedRange)
 		snap.Close()
 		if e != nil || next != want || n != table.Len() {
 			t.Fatalf("%v: %x / %x, count=%d: %v", op, next, want, n, e)
@@ -73,7 +73,7 @@ func BenchmarkBootstrapDigest(b *testing.B) {
 			}
 			defer snap.Close()
 			relation := &f.machine.relations[0]
-			_, sum, _, e := openedRelationImageDigests(relation, snap, f.binding.OwnedRange)
+			_, sum, _, e := relation.imageDigests(snap, f.binding.OwnedRange)
 			if e != nil {
 				b.Fatal(e)
 			}

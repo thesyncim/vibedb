@@ -634,7 +634,7 @@ func validateExpectedSnapshotArtifact(expected SnapshotArtifactManifest) error {
 		var rows uint64
 		for index := range expected.Relations {
 			relation := &expected.Relations[index]
-			if !validSnapshotRelation(relation, index) ||
+			if !relation.validAt(index) ||
 				relation.ImageDigest == ([32]byte{}) || rows > ^uint64(0)-relation.Rows {
 				return fmt.Errorf("%w: expected relation %d", ErrSnapshotStage, index+1)
 			}

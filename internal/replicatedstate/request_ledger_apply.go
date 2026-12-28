@@ -33,11 +33,11 @@ type requestLedgerCommandPlan struct {
 
 // applyRequestLedgerSessionReclaim applies a ledger entry's session reclaim to
 // next.
-func applyRequestLedgerSessionReclaim(next *State, plan requestLedgerCommandPlan) error {
-	if err := applySessionReclaimCounts(next, plan.sessions); err != nil {
+func (next *State) applyRequestLedgerSessionReclaim(plan requestLedgerCommandPlan) error {
+	if err := next.applySessionReclaimCounts(plan.sessions); err != nil {
 		return err
 	}
-	return applySessionFenceDelta(next, plan.sessionFence)
+	return next.applySessionFenceDelta(plan.sessionFence)
 }
 
 type requestLedgerRows struct {
@@ -533,7 +533,7 @@ func requestLedgerPriorBytes(snapshot pointSnapshot, rows requestLedgerRows) (ui
 	return total, nil
 }
 
-func applyRequestLedgerStateDelta(state *State, delta requestLedgerStateDelta) error {
+func (state *State) applyRequestLedgerDelta(delta requestLedgerStateDelta) error {
 	if state == nil || !applySignedUint64(&state.RequestLedgerRows, delta.rows) ||
 		!applySignedUint64(&state.RequestLedgerResidentBytes, delta.residentBytes) ||
 		!applySignedUint64(&state.RequestLedgerReservedBytes, delta.reservedBytes) ||

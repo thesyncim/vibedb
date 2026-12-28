@@ -4,6 +4,8 @@ import (
 	"math"
 	"math/big"
 	"testing"
+
+	"github.com/thesyncim/vibedb/internal/replication"
 )
 
 func legacyAppendBigJSONIntegerDelta(dst, current []byte, delta int64) ([]byte, bool) {
@@ -99,4 +101,36 @@ func BenchmarkAppendJSONIntegerDelta(b *testing.B) {
 			}
 		}
 	})
+}
+
+func BenchmarkMaterializeJSONInt64Delta(b *testing.B) {
+	document := []byte(`{"score":41,"total":10}`)
+	single, err := replication.AppendJSONInt64Delta(nil, "score", 1)
+	if err != nil {
+		b.Fatal(err)
+	}
+	multiple, err := replication.AppendJSONInt64Deltas(nil, []replication.JSONInt64DeltaField{
+		{Column: "score", Delta: 1}, {Column: "total", Delta: -2},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		descriptor []byte
+	}{{"single", single}, {"multiple", multiple}} {
+		b.Run(tc.name, func(b *testing.B) {
+			var scratch canonicalMutationScratch
+			defer scratch.release()
+			scratch.materializeJSONInt64Delta(document, tc.descriptor, 1024)
+			b.ReportAllocs()
+			for b.Loop() {
+				scratch.begin(replication.CommandView{}, nil)
+				out, code := scratch.materializeJSONInt64Delta(document, tc.descriptor, 1024)
+				if code != ResultApplied || len(out) == 0 {
+					b.Fatal("apply failed")
+				}
+			}
+		})
+	}
 }

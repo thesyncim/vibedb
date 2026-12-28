@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmodel"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/routegate"
@@ -180,13 +181,6 @@ type commandPlanScratch struct {
 	returnDocBuf      []byte
 }
 
-func resetRetainedBytes(buf []byte, maxRetained int) []byte {
-	if cap(buf) > maxRetained {
-		return nil
-	}
-	return buf[:0]
-}
-
 func (s *commandPlanScratch) begin() {
 	if s != nil {
 		s.currentValue = s.currentValue[:0]
@@ -222,59 +216,41 @@ func (s *commandPlanScratch) release() {
 	// to nil if oversized) without zeroing backing arrays. Pointer-bearing
 	// slices/arrays (transactionPayloads, transactionRows, beforeImages) are
 	// explicitly cleared for GC safety.
-	s.sessionRead = resetRetainedBytes(s.sessionRead, maxNormalBatchRetainedBufferBytes)
-	s.authorityRead = resetRetainedBytes(s.authorityRead, maxNormalBatchRetainedBufferBytes)
-	s.authorityRecord = resetRetainedBytes(s.authorityRecord, maxNormalBatchRetainedBufferBytes)
-	s.slotRead = resetRetainedBytes(s.slotRead, maxNormalBatchRetainedBufferBytes)
-	s.decodeRead = resetRetainedBytes(s.decodeRead, maxNormalBatchRetainedBufferBytes)
+	s.sessionRead = memlife.ReuseBytes(s.sessionRead, maxNormalBatchRetainedBufferBytes)
+	s.authorityRead = memlife.ReuseBytes(s.authorityRead, maxNormalBatchRetainedBufferBytes)
+	s.authorityRecord = memlife.ReuseBytes(s.authorityRecord, maxNormalBatchRetainedBufferBytes)
+	s.slotRead = memlife.ReuseBytes(s.slotRead, maxNormalBatchRetainedBufferBytes)
+	s.decodeRead = memlife.ReuseBytes(s.decodeRead, maxNormalBatchRetainedBufferBytes)
 	s.fixedDecode = false
-	s.sessionRecord = resetRetainedBytes(s.sessionRecord, maxNormalBatchRetainedBufferBytes)
-	s.slotRecord = resetRetainedBytes(s.slotRecord, maxNormalBatchRetainedBufferBytes)
-	s.currentValue = resetRetainedBytes(s.currentValue, maxNormalBatchRetainedBufferBytes)
-	s.returnDocBuf = resetRetainedBytes(s.returnDocBuf, raftmodel.MaxNormalApplyReturnDocsBytes)
+	s.sessionRecord = memlife.ReuseBytes(s.sessionRecord, maxNormalBatchRetainedBufferBytes)
+	s.slotRecord = memlife.ReuseBytes(s.slotRecord, maxNormalBatchRetainedBufferBytes)
+	s.currentValue = memlife.ReuseBytes(s.currentValue, maxNormalBatchRetainedBufferBytes)
+	s.returnDocBuf = memlife.ReuseBytes(s.returnDocBuf, raftmodel.MaxNormalApplyReturnDocsBytes)
 	s.returnDocCount = 0
 	s.returnDocOverflow = false
 	s.captureReturnDocs = false
-	if cap(s.descriptors) > maxNormalBatchRetainedOverlayEntries {
-		s.descriptors = nil
-	} else {
-		s.descriptors = s.descriptors[:0]
-	}
+	s.descriptors = memlife.ReuseCap(s.descriptors, maxNormalBatchRetainedOverlayEntries)
 	if s.transactionPayloadsUsed > 0 {
 		clear(s.transactionPayloads[:s.transactionPayloadsUsed])
 		s.transactionPayloadsUsed = 0
 	}
 	if s.transactionRelationUsed > 0 {
 		for index := 0; index < s.transactionRelationUsed; index++ {
-			s.transactionRelationRecord[index] = resetRetainedBytes(
+			s.transactionRelationRecord[index] = memlife.ReuseBytes(
 				s.transactionRelationRecord[index], maxNormalBatchRetainedBufferBytes,
 			)
 		}
 		s.transactionRelationUsed = 0
 	}
-	s.transactionControlRead = resetRetainedBytes(
+	s.transactionControlRead = memlife.ReuseBytes(
 		s.transactionControlRead, maxNormalBatchRetainedBufferBytes,
 	)
-	s.transactionControlRecord = resetRetainedBytes(
+	s.transactionControlRecord = memlife.ReuseBytes(
 		s.transactionControlRecord, maxNormalBatchRetainedBufferBytes,
 	)
-	if len(s.transactionRows) != 0 {
-		clear(s.transactionRows)
-		s.transactionRows = s.transactionRows[:0]
-	}
-	if cap(s.transactionRows) > maxNormalBatchRetainedOverlayEntries {
-		s.transactionRows = nil
-	}
-	if cap(s.transactionCommandScopes) > distributedtxn.MaxIntentScopes {
-		s.transactionCommandScopes = nil
-	} else {
-		s.transactionCommandScopes = s.transactionCommandScopes[:0]
-	}
-	if cap(s.transactionControlScopes) > distributedtxn.MaxIntentScopes {
-		s.transactionControlScopes = nil
-	} else {
-		s.transactionControlScopes = s.transactionControlScopes[:0]
-	}
+	s.transactionRows = memlife.ResetSlice(s.transactionRows[:cap(s.transactionRows)], maxNormalBatchRetainedOverlayEntries)
+	s.transactionCommandScopes = memlife.ReuseCap(s.transactionCommandScopes, distributedtxn.MaxIntentScopes)
+	s.transactionControlScopes = memlife.ReuseCap(s.transactionControlScopes, distributedtxn.MaxIntentScopes)
 	s.beforeImages = nil
 	s.refusal.Reset()
 	s.hasRefusal = false
