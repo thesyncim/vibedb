@@ -492,9 +492,10 @@ func TestCompactPrimaryScanSkeletonPrefixIntPaths(t *testing.T) {
 
 func TestCompactPrimaryScanFastInvalidatesCursorShapeBlock(t *testing.T) {
 	// Multi-shape leaf reproducing the sequence where row 0 seeds cursor.shapeBlock = 0
-	// via the fallback path, rows 1..6 advance via fast.drainLeaf, and row 7 returns
-	// to the cursor's sequentialShapeOrdinal. Without invalidating c.shapeBlock,
-	// row 7 would reuse a stale shapeSeen count from row 0 and emit row 2's ordinal.
+	// via the fallback path, rows 1..6 advance via fast.drainLeafWithBlock, and row 7
+	// returns to the cursor's sequentialShapeOrdinal. Keeping c.shapeBlock and
+	// c.shapeSeen synchronized across drainLeafWithBlock ensures row 7 emits row 7's
+	// exact ordinal instead of a stale shapeSeen count from row 0.
 	const count = 128
 	records := make([]CommonPrimaryLeafRecord, count)
 	for i := range count {
@@ -547,8 +548,8 @@ func TestCompactPrimaryScanFastInvalidatesCursorShapeBlock(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("step 2 err = %v", err)
 	}
-	if cursor.shapeBlock != -1 || cursor.row != 7 {
-		t.Fatalf("step 2 state: shapeBlock=%d row=%d (supported=%v keyArith=%v maxRow=%d extMask=%#x fixedMask=%#x keyNext=%d lastRow=%d shapeCount=%d shapeMax=%v), want -1, 7",
+	if cursor.shapeBlock != 0 || cursor.row != 7 {
+		t.Fatalf("step 2 state: shapeBlock=%d row=%d (supported=%v keyArith=%v maxRow=%d extMask=%#x fixedMask=%#x keyNext=%d lastRow=%d shapeCount=%d shapeMax=%v), want 0, 7",
 			cursor.shapeBlock, cursor.row, dec.supported, fast.keyArith, fast.maxRowBytes, fast.extMask, fast.fixedMask, dec.keyState.next, dec.lastRow, view.shapeCount, dec.shapeMaxRow[:view.shapeCount])
 	}
 	// Step 3: read row 7 (4-tag shape) via fallback; must emit row 7, NOT row 2.

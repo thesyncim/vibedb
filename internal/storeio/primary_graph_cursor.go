@@ -478,20 +478,17 @@ func (c *PrimaryGraphCursor) VisitCurrentLeafInlineUntilFast(
 			"%w: bounded current-leaf drain", ErrInvalidWrite,
 		)
 	}
+	if c.row >= limit && limit <= c.leaf.Len() {
+		return nil, PageRef{}, nil
+	}
 	if fast != nil && !c.keysOnly && c.accumulate == nil && decoder != nil &&
 		len(c.leaf.overflow) == 0 && limit >= c.row && limit <= c.leaf.Len() {
-		prevRow := c.row
-		buf, nextRow, handled, err := fast.drainLeaf(
-			decoder, c.spliceScratch, &c.leaf, c.leafBucket, c.row, limit, fn,
+		buf, nextRow, handled, err := fast.drainLeafWithBlock(
+			decoder, c.spliceScratch, &c.leaf, c.leafBucket, c.row, limit,
+			&c.shapeBlock, &c.shapeSeen, fn,
 		)
 		c.spliceScratch = buf
 		c.row = nextRow
-		if nextRow != prevRow {
-			// fast.drainLeaf maintains its own shapeSeen state; invalidate the
-			// cursor's cached block so any later fallback or overlay consume
-			// recomputes an exact ordinal instead of reusing a stale count.
-			c.shapeBlock = -1
-		}
 		if err != nil {
 			return nil, PageRef{}, err
 		}
@@ -574,6 +571,38 @@ func (c *PrimaryGraphCursor) ConsumeCurrentLeafBaseDecoded(
 ) error {
 	if decoder == nil {
 		return ErrInvalidWrite
+	}
+	return c.consumeCurrentLeafBase(decoder, expectedKey)
+}
+
+// ConsumeCurrentLeafBaseFast advances past one overwritten or deleted base row
+// using fast's cached arithmetic key check and shape ordinals without
+// reconstructing or discarding its value, falling back to
+// consumeCurrentLeafBase on unsupported shapes or non-arithmetic keys.
+func (c *PrimaryGraphCursor) ConsumeCurrentLeafBaseFast(
+	decoder *CompactPrimaryScanDecoder,
+	fast *CompactPrimaryScanFast,
+	expectedKey []byte,
+) error {
+	if decoder == nil {
+		return ErrInvalidWrite
+	}
+	if c == nil || c.done || len(expectedKey) == 0 ||
+		len(c.lower) != 0 || len(c.upper) != 0 || len(c.prefix) != 0 {
+		return ErrInvalidWrite
+	}
+	if fast != nil && !c.keysOnly && c.accumulate == nil {
+		handled, err := fast.skipBaseRow(
+			decoder, &c.leaf, c.leafBucket, c.row, expectedKey,
+			&c.shapeBlock, &c.shapeSeen,
+		)
+		if err != nil {
+			return err
+		}
+		if handled {
+			c.row++
+			return nil
+		}
 	}
 	return c.consumeCurrentLeafBase(decoder, expectedKey)
 }

@@ -549,7 +549,14 @@ func (c *Table) shrinkRecoveryJournalIfGrownLocked() error {
 	if header.SealedCapacity || header.RecycleCount == ^uint64(0) || (header.AdaptiveCapacity && header.ImageProof != [32]byte{}) {
 		return nil
 	}
-	nominal := c.nominalRecoveryJournalCapacityLocked()
+	nominalMax := c.nominalRecoveryJournalCapacityLocked()
+	if header.AdaptiveCapacity && header.Capacity <= nominalMax {
+		// Within its nominal adaptive ceiling, Recycle already applies
+		// hysteresis halving; avoid a redundant second header write, sync,
+		// truncate, and dataSync that would immediately thrash back to 64 KiB.
+		return nil
+	}
+	nominal := nominalMax
 	if header.AdaptiveCapacity && header.InitialCapacity != 0 {
 		nominal = header.InitialCapacity
 	}

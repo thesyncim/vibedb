@@ -536,6 +536,7 @@ func (c *Table) rangeRawCurrentAt(
 			}
 		}
 		leafVisible := int64(leaf.Len())
+		allowSlotFast := leaf.Len() <= storeio.CommonPrimaryLeafWideSlots && !overlay.bucketMultiSlot(bucket)
 		var previousKey []byte
 		for at, index := range indexes {
 			if int(index) >= len(overlay.records) {
@@ -568,20 +569,32 @@ func (c *Table) rangeRawCurrentAt(
 				continue
 			}
 
-			rank, matchesBase := leaf.FindKey(key)
-			// The rows of a run may share slots.
-			if matchesBase && leaf.Len() <= storeio.CommonPrimaryLeafWideSlots && !overlay.bucketMultiSlot(bucket) {
-				slotRank, slotOK := leaf.RankAtSlot(record.slot)
-				if !slotOK || slotRank != rank {
-					return scratch, fmt.Errorf(
-						"%w: current overlay slot key bucket=%d slot=%d rank=%d slot_rank=%d",
-						storeio.ErrCommonPrimaryLeafCorrupt, bucket, record.slot, rank,
-						slotRank,
-					)
+			var rank int
+			var matchesBase bool
+			var slotRank int
+			var slotOK bool
+			if allowSlotFast {
+				slotRank, slotOK = leaf.RankAtSlot(record.slot)
+				if slotOK {
+					baseKey, rowOK := leaf.AppendKey(baseKeyScratch[:0], slotRank)
+					if rowOK && bytes.Equal(baseKey, key) {
+						rank = slotRank
+						matchesBase = true
+					}
 				}
-			} else if !matchesBase {
-				rank = leaf.FirstRankFrom(key)
-				if rank < leaf.Len() {
+			}
+			if !matchesBase {
+				rank, matchesBase = leaf.SeekKey(key)
+				// The rows of a run may share slots.
+				if matchesBase && allowSlotFast {
+					if !slotOK || slotRank != rank {
+						return scratch, fmt.Errorf(
+							"%w: current overlay slot key bucket=%d slot=%d rank=%d slot_rank=%d",
+							storeio.ErrCommonPrimaryLeafCorrupt, bucket, record.slot, rank,
+							slotRank,
+						)
+					}
+				} else if !matchesBase && rank < leaf.Len() {
 					baseKey, rowOK := leaf.AppendKey(baseKeyScratch[:0], rank)
 					if !rowOK || bytes.Equal(baseKey, key) {
 						return scratch, fmt.Errorf(
@@ -633,8 +646,8 @@ func (c *Table) rangeRawCurrentAt(
 			}
 			if matchesBase {
 				cursor.AdoptSpliceScratch(scratch)
-				consumeErr := cursor.ConsumeCurrentLeafBaseDecoded(
-					decoder, key,
+				consumeErr := cursor.ConsumeCurrentLeafBaseFast(
+					decoder, fast, key,
 				)
 				scratch = cursor.ReleaseSpliceScratch()
 				if consumeErr != nil {
