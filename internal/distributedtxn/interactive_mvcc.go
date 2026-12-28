@@ -16,7 +16,7 @@ const (
 	decisionSharedClockVersion = 2
 	intentFormatVersion        = 1
 
-	// decisionHeaderBytes = magic(4) + version(1) + status(1) + reserved(2) +
+	// decisionHeaderBytes = VTX1(4) + version(1) + status(1) + reserved(2) +
 	// txnID(8) + commitTS(12) + participantCount(4) = 32 bytes.
 	decisionHeaderBytes = 32
 	decisionTrailerSize = 4 // CRC32C
@@ -37,7 +37,7 @@ const (
 )
 
 var (
-	decisionMagic = [4]byte{'V', 'T', 'D', '1'}
+	decisionMagic = [4]byte{'V', 'T', 'X', '1'}
 	intentMagic   = [4]byte{'V', 'T', 'I', '1'}
 
 	// ErrDecisionConflict is returned when a DecisionStore rejects a conflicting

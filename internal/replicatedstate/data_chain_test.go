@@ -207,7 +207,7 @@ func TestReplicatedDigestGoldenVectors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transition, err := dataChainTransitionDigest(nil, seed, contract, []finalMutation{
+	transition, err := (*dataChainHasher)(nil).transitionDigest(seed, contract, []finalMutation{
 		{key: []byte("a"), value: []byte(`{"n":1}`)},
 		{
 			key: []byte("b"), before: []byte(`{"n":1}`), value: []byte(`{"n":2}`),
@@ -351,8 +351,8 @@ func TestDataChainTransitionDigestRejectsNonCanonicalTransitions(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := dataChainTransitionDigest(
-				newDataChainHasher(), test.previous, test.contract, test.changes,
+			_, err := newDataChainHasher().transitionDigest(
+				test.previous, test.contract, test.changes,
 				test.descriptors,
 			)
 			if !errors.Is(err, ErrInvalidTable) {
@@ -371,11 +371,11 @@ func TestDataChainTransitionDigestReusableWorkspaceAllocations(t *testing.T) {
 	}}
 	workspace := newDataChainHasher()
 	if allocations := testing.AllocsPerRun(1000, func() {
-		dataChainDigestTestSink, dataChainDigestTestErr = dataChainTransitionDigest(
-			workspace, previous, contract, changes, nil,
+		dataChainDigestTestSink, dataChainDigestTestErr = workspace.transitionDigest(
+			previous, contract, changes, nil,
 		)
 	}); allocations != 0 {
-		t.Fatalf("dataChainTransitionDigest allocations = %v, want 0", allocations)
+		t.Fatalf("transitionDigest allocations = %v, want 0", allocations)
 	}
 	if dataChainDigestTestErr != nil {
 		t.Fatal(dataChainDigestTestErr)
@@ -394,8 +394,8 @@ func BenchmarkDataChainTransitionDigestOneMutation(b *testing.B) {
 	b.SetBytes(int64(len(changes[0].key) + len(changes[0].before) + len(changes[0].value)))
 	b.ResetTimer()
 	for b.Loop() {
-		dataChainDigestTestSink, dataChainDigestTestErr = dataChainTransitionDigest(
-			workspace, previous, contract, changes, nil,
+		dataChainDigestTestSink, dataChainDigestTestErr = workspace.transitionDigest(
+			previous, contract, changes, nil,
 		)
 	}
 	if dataChainDigestTestErr != nil {
@@ -590,7 +590,7 @@ func mustDataChainTransitionDigest(
 	changes []finalMutation,
 ) [32]byte {
 	t.Helper()
-	digest, err := dataChainTransitionDigest(workspace, previous, contract, changes, nil)
+	digest, err := workspace.transitionDigest(previous, contract, changes, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -605,8 +605,8 @@ func mustDataChainTransitionDigestWithDescriptors(
 	descriptors []mutationValueDescriptor,
 ) [32]byte {
 	t.Helper()
-	digest, err := dataChainTransitionDigest(
-		workspace, previous, contract, changes, descriptors,
+	digest, err := workspace.transitionDigest(
+		previous, contract, changes, descriptors,
 	)
 	if err != nil {
 		t.Fatal(err)

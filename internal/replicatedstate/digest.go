@@ -233,7 +233,7 @@ func (h *canonicalImageHasher) sum() [32]byte {
 
 // canonicalImageDigest performs the intentionally cold, complete logical
 // image audit used at reopen, snapshot certification, and explicit audit
-// boundaries. Normal command planning must use dataChainTransitionDigest.
+// boundaries. Normal command planning must use transitionDigest.
 func canonicalImageDigest(
 	name string,
 	validation ValidationProfile,
@@ -305,13 +305,12 @@ func dataChainSeedDigest(
 	return sha256.Sum256(frame[:n]), nil
 }
 
-// dataChainTransitionDigest advances the replicated logical identity from only
+// transitionDigest advances the replicated logical identity from only
 // the exact changed rows. changes must be unique and key ordered. The chain is
 // deterministic and independent of shard cardinality. Unlike the certified
 // image digest it intentionally commits to transition history as well as the
 // resulting values.
-func dataChainTransitionDigest(
-	workspace *dataChainHasher,
+func (workspace *dataChainHasher) transitionDigest(
 	previous [32]byte,
 	applyContractDigest [32]byte,
 	changes []finalMutation,

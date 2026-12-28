@@ -12,7 +12,7 @@ func TestStripeEncodeBatchPooledZeroAlloc(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncodeBatch warm-up: %v", err)
 	}
-	// Run once more so sync.Pool holds a warm StripeEncoder on this P.
+	// Run once more so the pool holds a warm StripeEncoder on this P.
 	buf, err = EncodeBatch(buf[:0], lowCard)
 	if err != nil {
 		t.Fatalf("EncodeBatch warm-up 2: %v", err)

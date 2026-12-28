@@ -1209,7 +1209,7 @@ func (s *setExpressionParser) outputName(
 	}
 	buffer := s.owner.tmp[:0]
 	if column.Agg != AggNone {
-		buffer = append(buffer, setAggregateName(column.Agg)...)
+		buffer = append(buffer, column.Agg.OutputName()...)
 		buffer = append(buffer, '(')
 	}
 	if column.Path == nil {
@@ -1228,21 +1228,6 @@ func (s *setExpressionParser) outputName(
 	name := s.owner.intern(buffer)
 	s.owner.tmp = buffer[:0]
 	return name, false
-}
-
-func setAggregateName(kind AggKind) string {
-	switch kind {
-	case AggCount:
-		return "count"
-	case AggSum:
-		return "sum"
-	case AggAvg:
-		return "avg"
-	case AggMin:
-		return "min"
-	default:
-		return "max"
-	}
 }
 
 func (s *SelectStmt) setArity() (columns int, deferred bool) {

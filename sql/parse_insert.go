@@ -385,7 +385,7 @@ func (p *Parser) parseInsertColumns() error {
 			return p.errAt(path.Pos, "an INSERT column list builds a flat JSON object, so each column must be one top-level field")
 		}
 		for _, prior := range paths {
-			if sameSpec(prior, path) {
+			if prior.sameSpec(path) {
 				return p.errfAt(path.Pos, "INSERT column %q is named twice", path.Spec())
 			}
 		}

@@ -65,7 +65,7 @@ func TestColumnBatchZeroAllocs(t *testing.T) {
 		}
 		var tmp Column
 		tmp.Init(ColSpec{Name: "x", Type: TypeInt64})
-		packedBuf = packFORInt64(packedBuf[:0], &tmp, vals, vals[0], 1000, bw)
+		packedBuf = tmp.packFORInt64(packedBuf[:0], vals, vals[0], 1000, bw)
 		fn := func() { unpackFORInt64(dst, packedBuf, 1000, bw) }
 		for range 4 {
 			fn()
@@ -77,7 +77,7 @@ func TestColumnBatchZeroAllocs(t *testing.T) {
 		for _, tail := range []int{0, 1, 3, 7, 8, 9, 15, 31, 32, 33, 63, 64, 65, MaxBatchRows} {
 			got := make([]int64, tail)
 			want := make([]int64, tail)
-			p := packFORInt64(nil, &tmp, vals[:tail], 1000, 1000, bw)
+			p := tmp.packFORInt64(nil, vals[:tail], 1000, 1000, bw)
 			unpackFORInt64(got, p, 1000, bw)
 			unpackFORInt64General(want, p, 1000, bw)
 			if !slices.Equal(got, want) {

@@ -1779,3 +1779,18 @@ func TestDecodeResponseRowBatchWorkspaceColumnReuse(t *testing.T) {
 		t.Fatal("expected RowBatch Sequence==0 decode to reuse workspace Columns backing array")
 	}
 }
+
+func TestCWPTScratchResetDropsBorrowedState(t *testing.T) {
+	frame := []byte("frame")
+	spelled := [][]byte{frame, frame}
+	texts := [][]byte{frame, frame}
+	s := cwptToColwireScratch{spelled: spelled[:1], buf: make([]byte, 0, maxPooledResultBytes+1)}
+	s.csbOut.Cols = []colwire.StreamColData{{Strings: texts[:1]}}
+	if !s.reset() || s.buf != nil || spelled[0] != nil || spelled[1] != nil || texts[0] != nil || texts[1] != nil {
+		t.Fatal("scratch retained borrowed cells or oversized output")
+	}
+	s.csbOut.Cols[0].Ints = make([]int64, maxPooledResultCells)
+	if s.reset() {
+		t.Fatal("scratch retained too many cells")
+	}
+}

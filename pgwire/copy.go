@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/textscan"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
 
@@ -39,11 +40,14 @@ type copyColIndex struct {
 
 func appendASCIILower(dst []byte, s string) []byte {
 	for i := range len(s) {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		dst = append(dst, c)
+		dst = append(dst, textscan.Lower(s[i]))
+	}
+	return dst
+}
+
+func appendASCIIUpper(dst []byte, s string) []byte {
+	for i := range len(s) {
+		dst = append(dst, textscan.Upper(s[i]))
 	}
 	return dst
 }

@@ -21,21 +21,30 @@ type canonicalMutationScratch struct {
 	command replication.CommandView
 	rows    []TransactionRelationPayloadView
 	budget  int
-	ready   bool
+	// deltaRows holds postimages until the plan is staged. They must not
+	// alias the reusable snapshot read buffer or the canonical renderer.
+	deltaRows *[]byte
 }
 
 const maxCanonicalMutationBytes = 2 * replication.MaxCommandBytes
 
 func (s *canonicalMutationScratch) begin(command replication.CommandView, rows []TransactionRelationPayloadView) {
 	s.command, s.rows = command, rows
+	if s.deltaRows != nil {
+		*s.deltaRows = (*s.deltaRows)[:0]
+	}
 	s.arena = s.arena[:0]
-	s.budget, s.ready = 0, false
+	s.budget = 0
 }
 
 func (s *canonicalMutationScratch) release() {
 	s.command = replication.CommandView{}
 	s.rows = nil
-	s.budget, s.ready = 0, false
+	if s.deltaRows != nil {
+		jsonDeltaRowsPool.Put(s.deltaRows)
+		s.deltaRows = nil
+	}
+	s.budget = 0
 	s.arena = s.arena[:0]
 	if uint64(cap(s.arena)+cap(s.entries)*int(unsafe.Sizeof(vibejson.IndexEntry{})))+s.work.CapacityBytes() > maxNormalBatchRetainedBufferBytes {
 		s.arena, s.entries = nil, nil
@@ -56,7 +65,7 @@ func canonicalMutationUpperBytes(value []byte) int {
 // No published slice can be invalidated by a later arena growth.
 func (m *Machine) reserveCanonicalMutations() bool {
 	s := &m.canonicalMutations
-	if s.ready {
+	if s.budget > 0 {
 		return true
 	}
 	budget := 0
@@ -147,14 +156,13 @@ func (m *Machine) reserveCanonicalMutations() bool {
 	if cap(s.arena) < budget {
 		s.arena = make([]byte, 0, budget)
 	}
-	s.budget, s.ready = budget, true
+	s.budget = budget
 	return true
 }
 
-func (m *Machine) canonicalMutationValue(value []byte) ([]byte, uint32) {
-	s := &m.canonicalMutations
+func (s *canonicalMutationScratch) indexJSON(value []byte) (vibejson.Index, uint32) {
 	if len(value) > replication.MaxCommandBytes {
-		return nil, ResultTargetBound
+		return vibejson.Index{}, ResultTargetBound
 	}
 	if cap(s.entries) == 0 {
 		s.entries = make([]vibejson.IndexEntry, 0, 64)
@@ -165,18 +173,27 @@ func (m *Machine) canonicalMutationValue(value []byte) ([]byte, uint32) {
 		index, err = vibejson.BuildIndex(value, s.entries[:cap(s.entries)])
 		if !errors.Is(err, document.ErrIndexFull) {
 			if err != nil {
-				return nil, ResultInvalidDocument
+				return vibejson.Index{}, ResultInvalidDocument
 			}
 			break
 		}
 		// Each tape entry consumes at least one input byte. Bound growth even
 		// for malformed, extremely tape-dense input.
 		if cap(s.entries) >= len(value)+1 {
-			return nil, ResultInvalidDocument
+			return vibejson.Index{}, ResultInvalidDocument
 		}
 		s.entries = make([]vibejson.IndexEntry, 0, min(2*cap(s.entries), len(value)+1))
 	}
 	s.entries = index.Entries
+	return index, ResultApplied
+}
+
+func (m *Machine) canonicalMutationValue(value []byte) ([]byte, uint32) {
+	s := &m.canonicalMutations
+	index, code := s.indexJSON(value)
+	if code != ResultApplied {
+		return nil, code
+	}
 	if storeio.IndexIsCanonical(index, &s.work) {
 		return value, ResultApplied
 	}

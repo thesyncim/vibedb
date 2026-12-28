@@ -641,8 +641,7 @@ func (m *Machine) planCoordinatorBeginPrepare(
 	return coordinatorPlan, nil
 }
 
-func stampTransactionWitness(
-	control *TransactionControl,
+func (control *TransactionControl) stampWitness(
 	command distributedtxn.ReplicatedCommand,
 	digest replication.Digest,
 	applied uint64,
@@ -701,7 +700,7 @@ func newTransactionDelete(key []byte) transactionRowMutation {
 	return transactionRowMutation{key: bytes.Clone(key), delete: true}
 }
 
-func applyTransactionStateDelta(next *State, delta transactionStateDelta) error {
+func (next *State) applyTransactionDelta(delta transactionStateDelta) error {
 	if next == nil {
 		return ErrStateCorrupt
 	}

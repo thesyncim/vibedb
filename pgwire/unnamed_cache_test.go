@@ -39,8 +39,8 @@ const (
 func checkStatementBytes(t *testing.T, s *session) {
 	t.Helper()
 	held := 0
-	if s.unnamedStmt != nil {
-		held += s.unnamedStmt.retainedBytes
+	if s.statements.unnamed != nil {
+		held += s.statements.unnamed.retainedBytes
 	}
 	for _, stmt := range s.parked {
 		held += stmt.retainedBytes
@@ -51,7 +51,7 @@ func checkStatementBytes(t *testing.T, s *session) {
 			return true
 		})
 	}
-	for _, stmt := range s.statements {
+	for _, stmt := range s.statements.eachNamed {
 		held += stmt.retainedBytes
 	}
 	if held != s.statementBytes {
@@ -153,7 +153,7 @@ func TestParkedStatements(t *testing.T) {
 		checkStatementBytes(t, s)
 	}
 	runSessionBytes(t, s, conn, appendPGMsg(nil, msgQuery, []byte("SELECT 1\x00")))
-	if s.unnamedStmt != nil {
+	if s.statements.unnamed != nil {
 		t.Fatal("a simple query left the unnamed statement")
 	}
 	checkStatementBytes(t, s)

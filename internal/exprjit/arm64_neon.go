@@ -902,7 +902,7 @@ func (a *a64Asm) emitNEONScalarTail(p *Program, pl *neonPlan, regCnt, regSum, re
 			a.eor(rd, uint32(8+pl.loc[n.A]), a64TmpA)
 		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 			a.cmp(loadOp(n.A, a64TmpA), loadOp(n.B, a64TmpB))
-			a.cset(rd, a.a64CondForCmp(n.Op))
+			a.cset(rd, a.condForCmp(n.Op))
 			a.sub(rd, a64XZR, rd) // match -1/0 mask convention
 		case OpBetween:
 			switch pl.betweenMode[i] {

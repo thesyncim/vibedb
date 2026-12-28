@@ -33,7 +33,11 @@ type exceptionRegion struct {
 }
 
 func conditionState(name string) string {
-	switch name {
+	var buf [32]byte
+	if len(name) > len(buf) {
+		return ""
+	}
+	switch string(appendLowerUTF8(buf[:0], []byte(name))) {
 	case "assert_failure":
 		return "P0004"
 	case "case_not_found":
@@ -97,7 +101,7 @@ func (p *parser) parseExceptionClauses() ([]exceptionClause, error) {
 			if e != nil {
 				return nil, e
 			}
-			state := conditionState(strings.ToLower(t.lit))
+			state := conditionState(t.lit)
 			if t.isKeyword("SQLSTATE") {
 				v, e := p.l.next()
 				if e != nil || v.kind != tokString || len(v.lit) != 5 || strings.Trim(v.lit, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "" {

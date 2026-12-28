@@ -121,7 +121,7 @@ type sessionReclaimCounts struct {
 	sessions, slots, bindings, lapses uint64
 }
 
-func applySessionReclaimCounts(next *State, counts sessionReclaimCounts) error {
+func (next *State) applySessionReclaimCounts(counts sessionReclaimCounts) error {
 	if next == nil || next.SessionCount < counts.sessions || next.SessionSlotCount < counts.slots ||
 		next.AuthorityBindingCount < counts.bindings || next.ExecutionSessionLapseCount < counts.lapses {
 		return ErrSessionCorrupt

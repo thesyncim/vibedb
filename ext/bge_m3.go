@@ -107,7 +107,7 @@ func evalColBERTMaxSim(dst []byte, args []Arg) ([]byte, Kind, bool, error) {
 		return dst, KindNull, false, errInvalidArg("colbert_maxsim expects JSON/text token matrix arguments")
 	}
 
-	sc := vectorScratchPool.Get().(*vectorScratch)
+	sc := vectorScratchPool.Get()
 	var qa, db []float32
 	var dim int
 	var err error

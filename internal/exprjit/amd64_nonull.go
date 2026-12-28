@@ -195,7 +195,7 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 		a.storeDisp32(x64R9, src, uint32(idx*8))
 	}
 
-	cp := buildConjunctPlan(p)
+	cp := p.buildConjunctPlan()
 	emitNode := func(i int) {
 		n := nodes[i]
 		if isConst[i] {

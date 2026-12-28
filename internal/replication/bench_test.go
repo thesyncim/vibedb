@@ -11,26 +11,18 @@ func makeJSONDeltaBenchPayload(tb testing.TB, count int, dupLast bool) []byte {
 	for i := range fields {
 		fields[i] = JSONInt64DeltaField{Column: fmt.Sprintf("col_%04d", i), Delta: int64(i + 1)}
 	}
-	if dupLast && count >= 2 {
-		fields[count-1].Column = fields[0].Column
-		raw := make([]byte, 0, 8+count*18)
-		raw = append(raw, JSONInt64DeltasMagic...)
-		raw = append(raw, byte(count), byte(count>>8), 0, 0)
-		for _, f := range fields {
-			raw = append(raw, byte(len(f.Column)), byte(len(f.Column)>>8), 1, 0, 0, 0, 0, 0, 0, 0)
-			raw = append(raw, f.Column...)
-		}
-		return raw
-	}
 	raw, err := AppendJSONInt64Deltas(nil, fields)
 	if err != nil {
 		tb.Fatal(err)
+	}
+	if dupLast && count >= 2 {
+		copy(raw[len(raw)-len(fields[0].Column):], fields[0].Column)
 	}
 	return raw
 }
 
 func TestValidJSONInt64DeltaUniqueAndZeroAllocs(t *testing.T) {
-	for _, n := range []int{2, 4, 16, 17, 64, 256} {
+	for _, n := range []int{2, 4, 16, 17, 64, 256, MaxJSONInt64DeltaFields} {
 		valid := makeJSONDeltaBenchPayload(t, n, false)
 		if !ValidJSONInt64Delta(valid) {
 			t.Fatalf("ValidJSONInt64Delta(n=%d) = false, want true", n)
@@ -39,14 +31,12 @@ func TestValidJSONInt64DeltaUniqueAndZeroAllocs(t *testing.T) {
 		if ValidJSONInt64Delta(dup) {
 			t.Fatalf("ValidJSONInt64Delta(dup n=%d) = true, want false", n)
 		}
-		if n <= 16 {
-			if allocs := testing.AllocsPerRun(500, func() {
-				if !ValidJSONInt64Delta(valid) {
-					panic("unexpected invalid")
-				}
-			}); allocs != 0 {
-				t.Fatalf("ValidJSONInt64Delta(n=%d) allocs = %g, want 0", n, allocs)
+		if allocs := testing.AllocsPerRun(500, func() {
+			if !ValidJSONInt64Delta(valid) {
+				panic("unexpected invalid")
 			}
+		}); allocs != 0 {
+			t.Fatalf("ValidJSONInt64Delta(n=%d) allocs = %g, want 0", n, allocs)
 		}
 	}
 	cand := []byte(`{"id":1}`)
@@ -77,5 +67,20 @@ func BenchmarkValidJSONInt64Delta(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkJSONInt64DeltaSingle(b *testing.B) {
+	var buf [64]byte
+	b.ReportAllocs()
+	for b.Loop() {
+		raw, err := AppendJSONInt64Delta(buf[:0], "score", -42)
+		if err != nil || len(raw) != 21 || !ValidJSONInt64Delta(raw) {
+			b.Fatal("invalid single-field descriptor")
+		}
+		column, delta, ok := OpenJSONInt64Delta(raw)
+		if !ok || string(column) != "score" || delta != -42 {
+			b.Fatal("single-field round trip failed")
+		}
 	}
 }

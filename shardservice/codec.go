@@ -218,7 +218,7 @@ func EncodeRequestBytes(req *ShardRequest) ([]byte, error) {
 // capacity is smaller than RequestFrameBytes(req). Callers that reuse dst
 // across sequential requests avoid per-request slice allocation.
 func AppendRequestBytes(dst []byte, req *ShardRequest) ([]byte, error) {
-	size, err := RequestFrameBytes(req)
+	size, err := req.frameBytes()
 	if err != nil {
 		return nil, err
 	}

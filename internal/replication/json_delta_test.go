@@ -16,10 +16,10 @@ func TestJSONInt64DeltaDescriptorRoundTripAndOwnership(t *testing.T) {
 		t.Fatalf("append changed prefix: %q", descriptor)
 	}
 	column, delta, ok := OpenJSONInt64Delta(descriptor[len(prefix):])
-	if !ok || string(column) != "score" || delta != -42 {
+	if !ok || string(column) != "score" || cap(column) != len(column) || delta != -42 {
 		t.Fatalf("opened descriptor column=%q delta=%d ok=%v", column, delta, ok)
 	}
-	descriptor[len(prefix)+jsonInt64DeltaHeaderBytes] = 'X'
+	descriptor[len(prefix)+jsonInt64DeltaHeaderBytes+jsonInt64DeltaFieldBytes] = 'X'
 	if string(column) != "Xcore" {
 		t.Fatalf("opened column does not borrow descriptor: %q", column)
 	}
@@ -46,12 +46,12 @@ func TestJSONInt64DeltaDescriptorRejectsMalformedMetadata(t *testing.T) {
 		mutate func([]byte) []byte
 	}{
 		{"short", func(value []byte) []byte { return value[:len(value)-1] }},
-		{"reserved", func(value []byte) []byte {
-			binary.LittleEndian.PutUint16(value[6:8], 1)
+		{"bad count", func(value []byte) []byte {
+			binary.LittleEndian.PutUint16(value[4:6], 2)
 			return value
 		}},
 		{"length", func(value []byte) []byte {
-			binary.LittleEndian.PutUint16(value[4:6], 1)
+			binary.LittleEndian.PutUint16(value[6:8], 1)
 			return value
 		}},
 		{"magic", func(value []byte) []byte { value[0] = 'X'; return value }},
@@ -77,8 +77,11 @@ func TestJSONInt64DeltasDescriptorRoundTripAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(descriptor[:4], []byte(JSONInt64DeltasMagic)) || !ValidJSONInt64Delta(descriptor) {
-		t.Fatalf("JID2 descriptor rejected: %x", descriptor)
+	if !bytes.Equal(descriptor[:4], []byte(JSONInt64DeltaMagic)) || !ValidJSONInt64Delta(descriptor) {
+		t.Fatalf("JID1 descriptor rejected: %x", descriptor)
+	}
+	if _, _, ok := OpenJSONInt64Delta(descriptor); ok || len(descriptor) != 36 {
+		t.Fatalf("unexpected two-field descriptor size=%d single=%v", len(descriptor), ok)
 	}
 	iterator, ok := OpenJSONInt64Deltas(descriptor)
 	if !ok || iterator.Remaining() != len(fields) {
@@ -98,16 +101,16 @@ func TestJSONInt64DeltasDescriptorRoundTripAndValidation(t *testing.T) {
 	}
 
 	for name, mutate := range map[string]func([]byte){
-		"reserved header": func(value []byte) { binary.LittleEndian.PutUint16(value[6:8], 1) },
-		"short field":     func(value []byte) { binary.LittleEndian.PutUint16(value[8:10], 255) },
+		"no fields":   func(value []byte) { binary.LittleEndian.PutUint16(value[4:6], 0) },
+		"short field": func(value []byte) { binary.LittleEndian.PutUint16(value[6:8], 255) },
 		"duplicate": func(value []byte) {
 			// count and layout are stable for this two-field descriptor: copy
 			// the first column bytes over the second without changing framing.
-			firstLen := int(binary.LittleEndian.Uint16(value[8:10]))
-			second := jsonInt64DeltasHeaderBytes + jsonInt64DeltaFieldBytes + firstLen
+			firstLen := int(binary.LittleEndian.Uint16(value[6:8]))
+			second := jsonInt64DeltaHeaderBytes + jsonInt64DeltaFieldBytes + firstLen
 			secondLen := int(binary.LittleEndian.Uint16(value[second : second+2]))
 			if firstLen == secondLen {
-				copy(value[second+jsonInt64DeltaFieldBytes:], value[jsonInt64DeltasHeaderBytes+jsonInt64DeltaFieldBytes:][:firstLen])
+				copy(value[second+jsonInt64DeltaFieldBytes:], value[jsonInt64DeltaHeaderBytes+jsonInt64DeltaFieldBytes:][:firstLen])
 			}
 		},
 	} {
@@ -115,7 +118,7 @@ func TestJSONInt64DeltasDescriptorRoundTripAndValidation(t *testing.T) {
 			value := bytes.Clone(descriptor)
 			mutate(value)
 			if ValidJSONInt64Delta(value) {
-				t.Fatal("malformed JID2 descriptor accepted")
+				t.Fatal("malformed JID1 descriptor accepted")
 			}
 		})
 	}
@@ -204,6 +207,49 @@ func TestJSONInt64DeltasUsesCanonicalCommandFraming(t *testing.T) {
 	mutations := relations.Batch().Mutations()
 	if !mutations.Next() || mutations.Mutation().Kind != MutationJSONInt64Delta ||
 		!bytes.Equal(mutations.Mutation().Value, descriptor) || mutations.Next() {
-		t.Fatalf("opened JID2 mutation invalid")
+		t.Fatalf("opened JID1 mutation invalid")
+	}
+}
+
+func TestJSONInt64DeltaSingleZeroAlloc(t *testing.T) {
+	const want = "JID1\x01\x00\x05\x00\x01\x00\x00\x00\x00\x00\x00\x00score"
+	var buf [len(want)]byte
+	if n := testing.AllocsPerRun(100, func() {
+		value, err := AppendJSONInt64Delta(buf[:0], "score", 1)
+		if err != nil || string(value) != want || !ValidJSONInt64Delta(value) {
+			t.Fatalf("invalid single increment %x: %v", value, err)
+		}
+		name, delta, ok := OpenJSONInt64Delta(value)
+		if !ok || string(name) != "score" || delta != 1 {
+			t.Fatal("single increment did not round-trip")
+		}
+	}); n != 0 {
+		t.Fatalf("single increment allocated %g times", n)
+	}
+}
+
+func TestJSONColumnPatchRejectsDuplicateAndInvalidLength(t *testing.T) {
+	fields := []JSONColumnPatchField{{Column: "a", RawJSON: []byte("1")}, {Column: "b", RawJSON: []byte("2")}}
+	value, err := AppendJSONColumnPatch(nil, fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it, ok := OpenJSONColumnPatch(value)
+	name, raw, next := it.Next()
+	if !ok || !next || cap(name) != len(name) || cap(raw) != len(raw) {
+		t.Fatal("invalid patch view")
+	}
+	value[len(value)-2] = 'a'
+	if _, ok := OpenJSONColumnPatch(value); ok || ValidJSONInt64Delta(value) {
+		t.Fatal("accepted duplicate patch column")
+	}
+	value[len(value)-2] = 'b'
+	binary.LittleEndian.PutUint32(value[jsonColumnPatchHeaderBytes+2:], ^uint32(0))
+	if _, ok := OpenJSONColumnPatch(value); ok {
+		t.Fatal("accepted overflowing patch value length")
+	}
+	fields[1].Column = "a"
+	if got, err := AppendJSONColumnPatch([]byte("prefix"), fields); err == nil || string(got) != "prefix" {
+		t.Fatal("duplicate patch columns did not roll back append")
 	}
 }

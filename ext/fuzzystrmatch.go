@@ -162,7 +162,7 @@ func evalBatchSoundex(rows int, inputs []BatchColumn, out *BatchOutput) error {
 }
 
 func registerFuzzystrmatch() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "fuzzystrmatch",
 		Version:     "1.2",
 		Comment:     "determine similarities and distance between strings",

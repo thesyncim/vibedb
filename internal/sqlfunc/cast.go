@@ -23,29 +23,9 @@ const (
 )
 
 func parseCastTarget(typeName string) (castTarget, error) {
-	// Zero-alloc fast path for common scalar types (case-insensitive ASCII).
-	trimmed := strings.TrimSpace(typeName)
-	switch {
-	case strings.EqualFold(trimmed, "text"), strings.EqualFold(trimmed, "varchar"), strings.EqualFold(trimmed, "char"),
-		strings.EqualFold(trimmed, "character"), strings.EqualFold(trimmed, "bpchar"), strings.EqualFold(trimmed, "name"),
-		strings.EqualFold(trimmed, "citext"), strings.EqualFold(trimmed, "regdictionary"),
-		strings.EqualFold(trimmed, "json"), strings.EqualFold(trimmed, "jsonb"):
-		return castText, nil
-	case strings.EqualFold(trimmed, "int"), strings.EqualFold(trimmed, "int4"), strings.EqualFold(trimmed, "integer"),
-		strings.EqualFold(trimmed, "int2"), strings.EqualFold(trimmed, "smallint"):
-		return castInt, nil
-	case strings.EqualFold(trimmed, "bigint"), strings.EqualFold(trimmed, "int8"):
-		return castBigInt, nil
-	case strings.EqualFold(trimmed, "float8"), strings.EqualFold(trimmed, "float"), strings.EqualFold(trimmed, "float4"),
-		strings.EqualFold(trimmed, "real"), strings.EqualFold(trimmed, "numeric"), strings.EqualFold(trimmed, "decimal"):
-		return castFloat8, nil
-	case strings.EqualFold(trimmed, "boolean"), strings.EqualFold(trimmed, "bool"):
-		return castBool, nil
-	case strings.EqualFold(trimmed, "bytea"):
-		return castBytes, nil
-	}
-	t := strings.ToLower(trimmed)
-	// Strip length/precision modifier e.g. varchar(255), numeric(10,2).
+	// Strip modifiers before matching so VARCHAR(255) and NUMERIC(10,2)
+	// share the simple-type path. Preserve a following array suffix.
+	t := strings.TrimSpace(typeName)
 	if idx := strings.IndexByte(t, '('); idx >= 0 {
 		suffix := ""
 		if end := strings.LastIndexByte(t, ')'); end > idx {
@@ -56,9 +36,20 @@ func parseCastTarget(typeName string) (castTarget, error) {
 	if strings.HasSuffix(t, "[]") {
 		return castArray, nil
 	}
-	// Collapse internal whitespace (e.g., "double   precision").
-	t = strings.Join(strings.Fields(t), " ")
-	switch t {
+	// "character varying" is the longest supported spelling. Collapse spaces
+	// and fold directly into the switch buffer.
+	var buf [32]byte
+	key := buf[:0]
+	for word := range strings.FieldsSeq(t) {
+		if len(key) > 0 {
+			key = append(key, ' ')
+		}
+		if len(word) > len(buf)-len(key) {
+			return castText, fmt.Errorf("%w: unsupported cast target type %q", ErrCompile, typeName)
+		}
+		key = appendLowerUTF8(key, []byte(word))
+	}
+	switch string(key) {
 	case "text", "varchar", "character varying", "char", "character", "bpchar", "name", "citext", "regdictionary", "json", "jsonb":
 		return castText, nil
 	case "int", "int4", "integer", "int2", "smallint":

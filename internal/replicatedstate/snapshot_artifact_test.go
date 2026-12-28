@@ -32,7 +32,7 @@ func makeSnapshotArtifactHeaderForRelations(
 	relations []SnapshotArtifactRelation,
 	bundle bool,
 ) ([]byte, [sha256.Size]byte, error) {
-	hashScratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+	hashScratch := snapshotSHA256Pool.Get()
 	defer snapshotSHA256Pool.Put(hashScratch)
 	return appendSnapshotArtifactHeaderWithLimit(
 		nil, stateEnvelope, userName, target, manifestDigest, relations, bundle, legacySnapshotArtifactChunkBytes, hashScratch,

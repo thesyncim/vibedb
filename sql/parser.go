@@ -1,10 +1,6 @@
 package sql
 
-import (
-	"unicode/utf8"
-
-	"github.com/thesyncim/vibejson/x/byteview"
-)
+import "unicode/utf8"
 
 // maxExprDepth bounds predicate nesting.
 //
@@ -87,202 +83,14 @@ type Parser struct {
 	// allocation profile unchanged; a non-nil hook is observed at bounded byte
 	// and token intervals while attacker-sized input is scanned.
 	cancel func() error
-
-	// Arenas whose storage a parsed statement retains.
-	text  chunkArena[byte]     // interned identifiers, keys, and literals
-	exprs chunkArena[Expr]     // predicate nodes
-	kids  chunkArena[*Expr]    // predicate child lists
-	ops   chunkArena[Operand]  // IN alternatives and BETWEEN bounds
-	paths chunkArena[PathExpr] // path nodes
-	segs  chunkArena[Segment]  // path segment runs
-	conds chunkArena[JoinCond] // join conditions
-	keys  chunkArena[JoinKeyCond]
-	ctes  chunkArena[CommonTableExpr]
-	names chunkArena[string] // CTE output-name runs
-	ints  chunkArena[int]    // CTE output-name position runs
-
-	// Reused whole-clause slices. Unlike the arenas these hold no interior
-	// pointers into themselves, so a plain reslice-to-zero is enough.
-	columns             []ResultColumn
-	from                []TableRef
-	groupBy             []*PathExpr
-	orderBy             []OrderTerm
-	rows                []InsertRow
-	updateAssignments   []UpdateAssignment
-	conflictAssignments []UpdateAssignment
-	cols                []ColumnDef
-	keyPaths            []*PathExpr
-	idxPaths            []*PathExpr
-	cteScratch          []CommonTableExpr
-	cteNameScratch      []string
-	cteAliasPosScratch  []int
-	joinKeyScratch      []JoinKeyCond
-	joinNameScratch     []string
-
-	// The statement bodies [Parser.ParseStatement] hands back by pointer. They
-	// are fields rather than arena allocations because there is exactly one of
-	// each per parse, so an arena would buy nothing and would make the lifetime
-	// rule harder to state than "valid until the next parse" — which is the
-	// rule every other thing a Parser returns already carries. sel doubles as
-	// the synthetic SELECT an UPDATE or a DELETE selects its rows with; see
-	// parse_dml.go.
-	sel       SelectStmt
-	selectExt SelectExtensions
-	with      WithClause
-	returning SelectStmt
-	ins       InsertStmt
-	conflict  InsertConflictUpdate
-	upd       UpdateStmt
-	del       DeleteStmt
-	merge     MergeStmt
-	*commandParserState
-	funcResolver          func(name string) bool
-	binding               columnBinding
-	allowTrailingWithData bool
-	trailingWithDataPos   int
-	lockPos               int
-
-	// DML filters and RETURNING projections reuse the clause buffers below.
-	// These retained copies keep a filter's slice headers valid while a
-	// mutation's RETURNING projection is parsed.
-	filterColumns   []ResultColumn
-	filterFrom      []TableRef
-	filterGroupBy   []*PathExpr
-	filterOrderBy   []OrderTerm
-	mutationOrderBy []OrderTerm
-	mutationLimit   *Operand
-
-	// Parse-time scratch that no parsed statement retains.
-	//
-	// parseOr and parseAnd recurse through each other,
-	// so an inner conjunction would overwrite the outer disjunction's operands
-	// if they shared one flat buffer. Operands are pushed above a base marker
-	// and cut back to it once the node is built.
-	kidStack  []*Expr
-	opScratch []Operand
-	pending   []pendingPath
-	tmp       []byte
-	// funcArgScopes marks the pending paths read inside a FROM table
-	// function's arguments; they may see only the FROM items before it.
-	funcArgScopes []funcArgScope
-	// inSelectList is set while the SELECT list is parsed, before FROM is
-	// known: a subquery there must defer its path resolution.
-	inSelectList bool
-	// distinctOnAt caches the resume cursor for DISTINCT ON keys so warm parses
-	// allocate nothing; zeroed and deactivated after each parse so no source
-	// string is pinned.
-	distinctOnAt     *distinctOnResume
-	distinctOnActive bool
-	// selectSRF is the set-returning unnest(...) SELECT item awaiting its
-	// FROM item, or nil. It is cold: only such a statement allocates it.
-	selectSRF *selectSRF
-	// nested is allocated only when the statement contains a subquery, keeping
-	// ordinary Parser values at one pointer of added state rather than a slice.
-	nested *nestedParsers
-	// window is allocated only after OVER is encountered. Keeping every window
-	// arena and scratch slice behind one pointer preserves the ordinary parser's
-	// state size and allocation profile.
-	window *windowParserState
-	// correlation is allocated only after an accepted LATERAL token or while a
-	// predicate subquery is being parsed. It owns both cold arenas and the
-	// transient lexical links installed on a child parser. An ordinary query and
-	// an uncorrelated predicate AST retain no metadata from this state.
-	correlation *correlationParserState
-	// set is allocated only after a top-level set operator or parenthesized
-	// query expression is encountered. Ordinary SELECT parsing therefore keeps
-	// no set-node arenas or scratch slices alive.
-	set *setParserState
-	// scalar is allocated only when arithmetic, concatenation, CASE, or CAST is
-	// encountered. Ordinary path-only statements retain their existing parser
-	// arena footprint and allocation profile.
-	scalar *scalarParserState
-	// existsProjection allows SELECT 1 (and equivalent literals) only while
-	// parsing an EXISTS body. EXISTS never observes its output value, so
-	// lowering the literal to a whole-document projection avoids inventing a
-	// constant-expression executor for a value that is discarded.
-	existsProjection bool
-	deferResolve     bool
-	nesting          int
-	outerCTEs        *cteScope
-	activeCTEs       cteScope
-	// hiddenMutationTable and hiddenMutationAlias are lexical name-resolution
-	// context inherited only by predicate subqueries of an aliased mutation.
-	// They keep the physical target name hidden even when a child has zero or
-	// several local sources; a real child relation of that name still shadows
-	// the hidden outer name through ordinary local range resolution.
-	hiddenMutationTable string
-	hiddenMutationAlias string
-
 	params int
-	start  *parseStorage
-}
 
-// parseStorage packs the first runs of the common AST and its scratch into
-// one typed allocation. Arena heads never move. Whole-clause slices can
-// grow independently without moving any pointers into these runs.
-type parseStorage struct {
-	paths    [8]PathExpr
-	segs     [16]Segment
-	columns  [2]ResultColumn
-	from     [1]TableRef
-	pending  [6]pendingPath
-	kidStack [4]*Expr
-	text     [96]byte
-}
-
-// commandParserState holds bodies used only by schema, session and
-// administrative commands. A SELECT, DML or nested query never needs this
-// space. Dispatch allocates it once and Release drops it with the arenas.
-type commandParserState struct {
-	tbl               CreateTableStmt
-	idx               CreateIndexStmt
-	alter             AlterTableStmt
-	drop              DropTableStmt
-	truncate          TruncateStmt
-	truncateTables    []string
-	truncatePositions []int
-	dropIndex         DropIndexStmt
-	view              CreateViewStmt
-	dropView          DropViewStmt
-	refreshMatView    RefreshMaterializedViewStmt
-	analyze           AnalyzeStmt
-	savepoint         SavepointStmt
-	releaseSavepoint  SavepointStmt
-	rollbackTo        SavepointStmt
-	createSeq         CreateSequenceStmt
-	alterSeq          AlterSequenceStmt
-	dropSeq           DropSequenceStmt
-	createRole        CreateRoleStmt
-	alterRole         AlterRoleStmt
-	dropRole          DropRoleStmt
-	grant             GrantStmt
-	revoke            RevokeStmt
-	setRole           SetRoleStmt
-	resetRole         ResetRoleStmt
-	createExt         CreateExtensionStmt
-	dropExt           DropExtensionStmt
-	createFunc        CreateFunctionStmt
-	dropFunc          DropFunctionStmt
-	doStmt            DoStmt
-	createTrigger     CreateTriggerStmt
-	dropTrigger       DropTriggerStmt
-	setConfig         SetConfigStmt
-	alterSetting      AlterSettingStmt
-	comment           CommentStmt
-	alterOwner        AlterOwnerStmt
-	createGraph       CreatePropertyGraphStmt
-	dropGraph         DropPropertyGraphStmt
-	ddlPaths          chunkArena[*PathExpr]
-	ddlFKPtrs         chunkArena[ForeignKeyDef]
-	ddlOptions        []TableOption
-	ddlParams         []IndexStorageParam
-	ddlAlterOps       []AlterTableOp
-	ddlUnique         [][]*PathExpr
-	ddlChecks         []*Expr
-	ddlCheckSQL       []string
-	ddlCheckNames     []string
-	ddlFKs            []ForeignKeyDef
-	ddlExcludes       []ExcludeConstraintDef
+	parserContext
+	parserScratch
+	parserArenas
+	parserClauses
+	parserBodies
+	parserOptional
 }
 
 func (p *Parser) initCommand() {
@@ -661,8 +469,6 @@ func (p *Parser) reset(src string) {
 	p.rows = p.rows[:0]
 	p.updateAssignments = p.updateAssignments[:0]
 	p.conflictAssignments = p.conflictAssignments[:0]
-	p.cols = p.cols[:0]
-	p.keyPaths = p.keyPaths[:0]
 	p.idxPaths = p.idxPaths[:0]
 	p.cteScratch = p.cteScratch[:0]
 	p.cteNameScratch = p.cteNameScratch[:0]
@@ -788,88 +594,6 @@ func (p *Parser) expect(kind tokenKind, what string) error {
 	}
 	p.advance()
 	return nil
-}
-
-// --- interning -------------------------------------------------------------
-
-// intern copies b into the text arena and returns it as a string. The copy is
-// what lets a statement retain a name read out of the caller's source text or
-// out of the shared decoding scratch: both may be gone or overwritten by the
-// time the statement is lowered.
-func (p *Parser) intern(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	dst := p.text.allocDirty(len(b))
-	if p.cancel == nil {
-		copy(dst, b)
-		return byteview.String(dst)
-	}
-	return p.internBytesCancel(dst, b)
-}
-
-func (p *Parser) internBytesCancel(dst, b []byte) string {
-	all := dst
-	for len(b) > 0 {
-		if p.checkCancellation() != nil {
-			break
-		}
-		chunk := min(len(b), parserCancelByteInterval)
-		copy(dst, b[:chunk])
-		dst, b = dst[chunk:], b[chunk:]
-	}
-	return byteview.String(all)
-}
-
-func (p *Parser) internString(s string) string {
-	if len(s) == 0 {
-		return ""
-	}
-	dst := p.text.allocDirty(len(s))
-	if p.cancel == nil {
-		copy(dst, s)
-		return byteview.String(dst)
-	}
-	return p.internStringCancel(dst, s)
-}
-
-func (p *Parser) internStringCancel(dst []byte, s string) string {
-	all := dst
-	for len(s) > 0 {
-		if p.checkCancellation() != nil {
-			break
-		}
-		chunk := min(len(s), parserCancelByteInterval)
-		copy(dst, s[:chunk])
-		dst, s = dst[chunk:], s[chunk:]
-	}
-	return byteview.String(all)
-}
-
-// internToken interns a token's text, collapsing the doubled quotes of a
-// quoted token on the way. Only a token the lexer flagged is decoded, so the
-// overwhelmingly common literal without an embedded quote is a straight copy.
-func (p *Parser) internToken(t token) string {
-	if !t.esc {
-		return p.internString(t.text)
-	}
-	quote := byte('\'')
-	if t.kind == tokQuotedIdent {
-		quote = '"'
-	}
-	buf := p.tmp[:0]
-	for i := 0; i < len(t.text); i++ {
-		if p.cancel != nil && i%parserCancelByteInterval == 0 &&
-			p.checkCancellation() != nil {
-			break
-		}
-		buf = append(buf, t.text[i])
-		if t.text[i] == quote {
-			i++ // skip the second half of the doubled quote
-		}
-	}
-	p.tmp = buf
-	return p.intern(buf)
 }
 
 // --- statement -------------------------------------------------------------

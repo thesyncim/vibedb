@@ -44,7 +44,7 @@ func (cp *CompiledProgram) Release() {
 	}
 }
 
-func newCompiledHandle(e *execEntry) *CompiledProgram {
+func (e *execEntry) newHandle() *CompiledProgram {
 	e.refs.Add(1)
 	cp := &CompiledProgram{entry: e, vp: e.vp}
 	runtime.SetFinalizer(cp, (*CompiledProgram).Release)
@@ -129,7 +129,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	if e, ok := c.entries[vp.FP]; ok {
 		c.clock++
 		e.lastUse.Store(c.clock)
-		cp := newCompiledHandle(e)
+		cp := e.newHandle()
 		c.mu.Unlock()
 		return cp, nil
 	}
@@ -142,7 +142,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	// The input is already verified. Verify the optimized copy independently
 	// before emitting code, retaining the original for the oracle and cache key.
 	var nodes [MaxOps]Node
-	optP, _ := vp.Program.optimizeCore(nil, false, nodes[:0])
+	optP, _ := vp.Program.optimizeCore(nil, nodes[:0])
 	optVP, err := VerifyIR(&optP)
 	if err != nil {
 		optVP = vp
@@ -178,7 +178,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		probeEntry.dropRef()
 		c.clock++
 		existing.lastUse.Store(c.clock)
-		return newCompiledHandle(existing), nil
+		return existing.newHandle(), nil
 	}
 	// Evict least-recently-used entries if exceeding maxBytes.
 	for c.used+probeEntry.size() > c.maxBytes && len(c.entries) > 0 {
@@ -199,7 +199,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	probeEntry.lastUse.Store(c.clock)
 	c.entries[vp.FP] = probeEntry
 	c.used += probeEntry.size()
-	return newCompiledHandle(probeEntry), nil
+	return probeEntry.newHandle(), nil
 }
 
 // Each emitter checks eligibility and verifies its own instruction stream.

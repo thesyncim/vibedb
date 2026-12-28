@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
 type registrySnap struct {
@@ -16,7 +17,7 @@ type registrySnap struct {
 }
 
 // Registry holds compile-time registered Extension descriptors.
-// Most callers use the package-level Register and DefaultRegistry, following
+// Most callers use [Registry.MustRegister] on [DefaultRegistry], following
 // Go's database/sql and Caddy module registration model.
 // Reads are wait-free via an immutable RCU snapshot published on Register.
 type Registry struct {
@@ -36,8 +37,9 @@ var (
 	builtinsOnce    sync.Once
 )
 
-func mustRegisterBuiltin(ext *Extension) {
-	if err := defaultRegistry.Register(ext); err != nil {
+// MustRegister adds ext to r and panics on invalid or duplicate registrations.
+func (r *Registry) MustRegister(ext *Extension) {
+	if err := r.Register(ext); err != nil {
 		panic("ext.Register: " + err.Error())
 	}
 }
@@ -63,13 +65,6 @@ func ensureBuiltinsRegistered() {
 func DefaultRegistry() *Registry {
 	ensureBuiltinsRegistered()
 	return defaultRegistry
-}
-
-// Register adds ext to the global compile-time registry.
-// It panics on invalid or duplicate registrations, matching database/sql.Register.
-func Register(ext *Extension) {
-	ensureBuiltinsRegistered()
-	mustRegisterBuiltin(ext)
 }
 
 // Register adds ext to r. Extension names, required names, and function names
@@ -178,27 +173,7 @@ func (r *Registry) Get(name string) (*Extension, bool) {
 	if snap == nil || len(snap.exts) == 0 {
 		return nil, false
 	}
-	if isLowerASCII(name) {
-		if idx, ok := snap.index.GetString(name); ok {
-			return snap.exts[idx], true
-		}
-		return nil, false
-	}
-	if len(name) <= 64 {
-		var buf [64]byte
-		for i := 0; i < len(name); i++ {
-			c := name[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[i] = c
-		}
-		if idx, ok := snap.index.Get(buf[:len(name)]); ok {
-			return snap.exts[idx], true
-		}
-		return nil, false
-	}
-	if idx, ok := snap.index.GetString(strings.ToLower(name)); ok {
+	if idx, ok := lookupName(&snap.index, name); ok {
 		return snap.exts[idx], true
 	}
 	return nil, false
@@ -251,14 +226,22 @@ func normalizeName(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// isLowerASCII reports whether s is non-empty and contains no uppercase ASCII
-// bytes. Used on zero-alloc hot lookups to avoid copying into a fold buffer.
-func isLowerASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c >= 'A' && c <= 'Z' {
-			return false
+// lookupName folds only when necessary. The local buffer covers normal SQL
+// identifiers, and the index never retains the lookup bytes.
+func lookupName[V any](idx *bytemap.Table[V], name string) (V, bool) {
+	if idx.Len() == 0 || name == "" {
+		var zero V
+		return zero, false
+	}
+	for i := range len(name) {
+		if name[i] >= 'A' && name[i] <= 'Z' {
+			var buf [128]byte
+			key := append(buf[:0], name[:i]...)
+			for ; i < len(name); i++ {
+				key = append(key, textscan.Lower(name[i]))
+			}
+			return idx.Get(key)
 		}
 	}
-	return true
+	return idx.GetString(name)
 }

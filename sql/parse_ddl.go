@@ -156,16 +156,6 @@ func (p *Parser) parseCreateTemporary(dst *Statement) error {
 	return p.errHere("expected TABLE after TEMPORARY")
 }
 
-func qualifySchemaTable(schema, table string) string {
-	if equalFoldASCII(schema, "pg_catalog") {
-		return "pg_catalog." + strings.ToLower(table)
-	}
-	if equalFoldASCII(schema, "information_schema") {
-		return "information_schema." + strings.ToLower(table)
-	}
-	return "pg_temp." + table
-}
-
 func asciiUpper(s string) string {
 	hasLower := false
 	for i := 0; i < len(s); i++ {
@@ -316,16 +306,8 @@ func (p *Parser) parseIfNotExists() (bool, error) {
 	return true, nil
 }
 
-// foldASCII upper-cases an ASCII identifier into buf for type-name matching,
-// and answers the folded bytes.
-//
-// It is deliberately not strings.ToUpper, and the result is deliberately []byte
-// rather than string: both of those allocate one string per token, and every
-// caller here feeds the result straight into a switch, where `switch
-// string(b)` is recognized by the compiler and copies nothing. A spelling
-// longer than any type name is returned unfolded, because no fold could make it
-// match one, and a fold that overran the buffer would be a bug rather than a
-// slow path.
+// foldASCII writes a type name for an immediate switch on string(buf).
+// Names too long for any supported type cannot match.
 func foldASCII(buf *[maxTypeNameLen]byte, s string) []byte {
 	if len(s) > len(buf) {
 		return nil
@@ -340,6 +322,5 @@ func foldASCII(buf *[maxTypeNameLen]byte, s string) []byte {
 	return buf[:len(s)]
 }
 
-// maxTypeNameLen bounds foldASCII's stack buffer. It is the longest spelling
-// jsonTypeOf, refusedTypeReason, or rejectTableConstraint can match.
-const maxTypeNameLen = 12 // TIMESTAMPTZ, VARBINARY, CHARACTER, REFERENCES
+// maxTypeNameLen covers both column and function parameter types.
+const maxTypeNameLen = len("CHARACTER VARYING")

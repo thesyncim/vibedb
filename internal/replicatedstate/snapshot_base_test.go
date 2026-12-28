@@ -89,7 +89,7 @@ func TestSnapshotBaseInstallBindsExactOpenedImage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			forged := cloneSnapshotArtifactManifest(manifest)
 			mutate(&forged)
-			forged.Digest = testSnapshotFooterDigest(&forged)
+			forged.Digest = forged.testFooterDigest()
 			base, err := BuildSnapshotBase(forged, source.bootstrap)
 			if err != nil {
 				t.Fatalf("self-consistent forged base build: %v", err)
@@ -127,7 +127,7 @@ func TestSnapshotBaseInstallAuditsImageAfterLiveApply(t *testing.T) {
 		_, manifest := writeSnapshotArtifactFixture(t, snapshot)
 		forged := cloneSnapshotArtifactManifest(manifest)
 		forged.ImageDigest[0] ^= 1
-		forged.Digest = testSnapshotFooterDigest(&forged)
+		forged.Digest = forged.testFooterDigest()
 		base, err := BuildSnapshotBase(forged, machine.bootstrap)
 		if err != nil {
 			t.Fatalf("self-consistent forged base build: %v", err)
@@ -359,9 +359,9 @@ func testStampedEntryData(command []byte) []byte {
 	return raftmodel.AppendEntryData(nil, raftmodel.EntryStamp{Form: raftmodel.EntryStampDelta, Logical: 1}, command)
 }
 
-func testSnapshotFooterDigest(m *SnapshotArtifactManifest) [sha256.Size]byte {
-	scratch := snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+func (m *SnapshotArtifactManifest) testFooterDigest() [sha256.Size]byte {
+	scratch := snapshotSHA256Pool.Get()
 	defer snapshotSHA256Pool.Put(scratch)
-	_, digest := makeSnapshotArtifactFooter(m, scratch)
+	_, digest := m.makeFooter(scratch)
 	return digest
 }

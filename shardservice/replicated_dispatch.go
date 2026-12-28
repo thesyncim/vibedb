@@ -5,12 +5,11 @@ import (
 	"context"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/distribution"
-
 	"github.com/thesyncim/vibedb/internal/colwire"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/rafttransport"
 	"github.com/thesyncim/vibedb/internal/serviceauthz"
 	"github.com/thesyncim/vibedb/query"
@@ -90,18 +89,11 @@ type replicatedReplyLease struct {
 	pooled      bool
 }
 
-var replicatedReplyLeasePool = sync.Pool{
-	New: func() any {
-		return &replicatedReplyLease{pooled: true}
-	},
-}
+var replicatedReplyLeasePool memlife.Pool[replicatedReplyLease]
 
 func acquireReplicatedReplyLease() *replicatedReplyLease {
-	lease := replicatedReplyLeasePool.Get().(*replicatedReplyLease)
-	lease.released = false
-	lease.detached = false
-	lease.sqlOwned = false
-	lease.pooled = true
+	lease := replicatedReplyLeasePool.Get()
+	lease.pooled, lease.released = true, false
 	return lease
 }
 
@@ -344,23 +336,28 @@ func (dst *ReplicatedReply) fillFromResponse(response *ReplicatedResponse) error
 // ValidateReplicatedReply validates the common semantic result grammar used by
 // local consumers and by the remote adapter after decoding its SQL frame.
 func ValidateReplicatedReply(reply *ReplicatedReply) error {
+	_, err := reply.validatedResponse()
+	return err
+}
+
+func (reply *ReplicatedReply) validatedResponse() (ReplicatedResponse, error) {
 	if reply == nil {
-		return ErrReplicatedWire
+		return ReplicatedResponse{}, ErrReplicatedWire
 	}
 	response := reply.Response
 	if response.Kind == ReplicatedQueryResult {
 		if reply.SQL == nil || len(response.Value) != 0 ||
 			(response.sqlResult != nil && response.sqlResult != reply.SQL) {
-			return ErrReplicatedWire
+			return ReplicatedResponse{}, ErrReplicatedWire
 		}
 		response.sqlResult = reply.SQL
 	} else if reply.SQL != nil || response.sqlResult != nil {
-		return ErrReplicatedWire
+		return ReplicatedResponse{}, ErrReplicatedWire
 	}
 	if !response.valid() {
-		return ErrReplicatedWire
+		return ReplicatedResponse{}, ErrReplicatedWire
 	}
-	return nil
+	return response, nil
 }
 
 func validReplicatedPeerIdentity(identity rafttransport.PeerIdentity) bool {
@@ -396,7 +393,7 @@ func (call *ReplicatedCall) FrameBytes() (int, error) {
 	inner := call.SQLFrameBytes
 	if inner <= 0 {
 		var err error
-		inner, err = RequestFrameBytes(call.SQL)
+		inner, err = call.SQL.frameBytes()
 		if err != nil {
 			return 0, err
 		}
@@ -424,10 +421,10 @@ func (call *ReplicatedCall) FrameBytes() (int, error) {
 // transport compatibility boundary. The reply must remain leased or detached
 // throughout this call.
 func WireReplicatedReply(reply *ReplicatedReply) (*ReplicatedResponse, error) {
-	if err := ValidateReplicatedReply(reply); err != nil {
+	response, err := reply.validatedResponse()
+	if err != nil {
 		return nil, err
 	}
-	response := reply.Response
 	response.sqlResult = nil
 	if reply.SQL != nil {
 		var body bytes.Buffer

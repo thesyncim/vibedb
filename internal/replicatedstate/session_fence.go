@@ -133,7 +133,7 @@ type sessionFenceDelta struct {
 	unfencedAdded, unfencedRemoved                uint64
 }
 
-func applySessionFenceDelta(state *State, d sessionFenceDelta) error {
+func (state *State) applySessionFenceDelta(d sessionFenceDelta) error {
 	if state.HistoricalFenceSlots < d.historicalSlotsRemoved || state.HistoricalFenceCount < d.historicalRowsRemoved ||
 		state.UnfencedSessionSlots < d.unfencedRemoved || state.UnfencedSessionSlots-d.unfencedRemoved > math.MaxUint64-d.unfencedAdded {
 		return ErrSessionCorrupt

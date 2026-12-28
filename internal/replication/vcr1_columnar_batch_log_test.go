@@ -113,16 +113,16 @@ func TestVCR1RoundTripEdgeCases(t *testing.T) {
 	var frameBuf []byte
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := VCRRowsToBatch(&inBatch, schema, tc.rows); err != nil {
-				t.Fatalf("VCRRowsToBatch: %v", err)
+			if err := inBatch.FromRows(schema, tc.rows); err != nil {
+				t.Fatalf("FromRows: %v", err)
 			}
 			var err error
 			frameBuf, err = EncodeVCR1Into(frameBuf, &inBatch, &encSc)
 			if err != nil {
 				t.Fatalf("EncodeVCR1Into: %v", err)
 			}
-			if err := DecodeVCR1ViewInto(&outBatch, frameBuf, &decSc); err != nil {
-				t.Fatalf("DecodeVCR1ViewInto: %v", err)
+			if err := outBatch.DecodeVCR1(frameBuf, &decSc); err != nil {
+				t.Fatalf("DecodeVCR1: %v", err)
 			}
 			assertVCRBatchEqual(t, &outBatch, &inBatch)
 		})
@@ -225,8 +225,8 @@ func TestVCR1Property100kRows(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter=%d n=%d EncodeVCR1Into: %v", iter, n, err)
 		}
-		if err := DecodeVCR1ViewInto(&outBatch, frameBuf, &decSc); err != nil {
-			t.Fatalf("iter=%d n=%d mode=%d DecodeVCR1ViewInto: %v", iter, n, mode, err)
+		if err := outBatch.DecodeVCR1(frameBuf, &decSc); err != nil {
+			t.Fatalf("iter=%d n=%d mode=%d DecodeVCR1: %v", iter, n, mode, err)
 		}
 		assertVCRBatchEqual(t, &outBatch, &inBatch)
 		totalRows += n
@@ -272,7 +272,7 @@ func TestVCR1FailClosedCorruptionAndOverflow(t *testing.T) {
 	}
 	var in, out VCRBatchView
 	var sc VCRScratch
-	if err := VCRRowsToBatch(&in, schema, rows); err != nil {
+	if err := in.FromRows(schema, rows); err != nil {
 		t.Fatal(err)
 	}
 	valid, err := EncodeVCR1Into(nil, &in, &sc)
@@ -282,7 +282,7 @@ func TestVCR1FailClosedCorruptionAndOverflow(t *testing.T) {
 
 	// 1. Every truncation must fail closed.
 	for cut := range len(valid) {
-		if err := DecodeVCR1ViewInto(&out, valid[:cut], &sc); err == nil || out.Rows != 0 {
+		if err := out.DecodeVCR1(valid[:cut], &sc); err == nil || out.Rows != 0 {
 			t.Fatalf("truncation cut=%d/%d accepted (rows=%d err=%v)", cut, len(valid), out.Rows, err)
 		}
 	}
@@ -292,7 +292,7 @@ func TestVCR1FailClosedCorruptionAndOverflow(t *testing.T) {
 	for i := range valid {
 		copy(corrupt, valid)
 		corrupt[i] ^= 0x01
-		if err := DecodeVCR1ViewInto(&out, corrupt, &sc); err == nil || out.Rows != 0 {
+		if err := out.DecodeVCR1(corrupt, &sc); err == nil || out.Rows != 0 {
 			t.Fatalf("bit flip at byte %d accepted", i)
 		}
 	}
@@ -308,52 +308,52 @@ func TestVCR1FailClosedCorruptionAndOverflow(t *testing.T) {
 	// 3. Oversized row/col counts with valid CRC.
 	badRows := append([]byte(nil), valid...)
 	binary.LittleEndian.PutUint32(badRows[8:12], vcrMaxRows+1)
-	if err := DecodeVCR1ViewInto(&out, resign(badRows), &sc); !errors.Is(err, ErrVCR1Limit) {
+	if err := out.DecodeVCR1(resign(badRows), &sc); !errors.Is(err, ErrVCR1Limit) {
 		t.Fatalf("oversized rows err=%v want ErrVCR1Limit", err)
 	}
 	badCols := append([]byte(nil), valid...)
 	binary.LittleEndian.PutUint16(badCols[6:8], vcrMaxCols+1)
-	if err := DecodeVCR1ViewInto(&out, resign(badCols), &sc); !errors.Is(err, ErrVCR1Limit) {
+	if err := out.DecodeVCR1(resign(badCols), &sc); !errors.Is(err, ErrVCR1Limit) {
 		t.Fatalf("oversized cols err=%v want ErrVCR1Limit", err)
 	}
 
 	// 4. Overlapping / inverted section offsets with valid CRC.
 	badOff := append([]byte(nil), valid...)
 	binary.LittleEndian.PutUint32(badOff[16:20], vcrHeaderLen) // pkOff == opOff (too small for op section)
-	if err := DecodeVCR1ViewInto(&out, resign(badOff), &sc); !errors.Is(err, ErrVCR1Corrupt) {
+	if err := out.DecodeVCR1(resign(badOff), &sc); !errors.Is(err, ErrVCR1Corrupt) {
 		t.Fatalf("overlapping op/pk err=%v want ErrVCR1Corrupt", err)
 	}
 
 	// 5. Invalid op code 3 with valid CRC.
 	badOp := append([]byte(nil), valid...)
 	badOp[vcrHeaderLen] |= 0x03 // row 0 op = 3 (invalid)
-	if err := DecodeVCR1ViewInto(&out, resign(badOp), &sc); !errors.Is(err, ErrVCR1Corrupt) {
+	if err := out.DecodeVCR1(resign(badOp), &sc); !errors.Is(err, ErrVCR1Corrupt) {
 		t.Fatalf("invalid op=3 err=%v want ErrVCR1Corrupt", err)
 	}
 
 	// 6. Non-zero unused tail bit in op section with valid CRC.
 	badOpPad := append([]byte(nil), valid...)
 	badOpPad[vcrHeaderLen] |= 0x80 // bit 7 unused for 3 rows (6 bits used)
-	if err := DecodeVCR1ViewInto(&out, resign(badOpPad), &sc); !errors.Is(err, ErrVCR1Corrupt) {
+	if err := out.DecodeVCR1(resign(badOpPad), &sc); !errors.Is(err, ErrVCR1Corrupt) {
 		t.Fatalf("dirty op pad bit err=%v want ErrVCR1Corrupt", err)
 	}
 
 	// 7. Reserved header byte non-zero with valid CRC.
 	badRes := append([]byte(nil), valid...)
 	badRes[40] = 1
-	if err := DecodeVCR1ViewInto(&out, resign(badRes), &sc); !errors.Is(err, ErrVCR1Corrupt) {
+	if err := out.DecodeVCR1(resign(badRes), &sc); !errors.Is(err, ErrVCR1Corrupt) {
 		t.Fatalf("non-zero reserved err=%v want ErrVCR1Corrupt", err)
 	}
 
 	// 8. Wrong magic / version.
 	badMagic := append([]byte(nil), valid...)
 	badMagic[0] = 'X'
-	if err := DecodeVCR1ViewInto(&out, resign(badMagic), &sc); !errors.Is(err, ErrVCR1Corrupt) {
+	if err := out.DecodeVCR1(resign(badMagic), &sc); !errors.Is(err, ErrVCR1Corrupt) {
 		t.Fatalf("bad magic err=%v want ErrVCR1Corrupt", err)
 	}
 	badVer := append([]byte(nil), valid...)
 	badVer[4] = 99
-	if err := DecodeVCR1ViewInto(&out, resign(badVer), &sc); !errors.Is(err, ErrVCR1Corrupt) {
+	if err := out.DecodeVCR1(resign(badVer), &sc); !errors.Is(err, ErrVCR1Corrupt) {
 		t.Fatalf("bad version err=%v want ErrVCR1Corrupt", err)
 	}
 }
@@ -420,7 +420,7 @@ func TestVCR1WarmZeroAllocs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := DecodeVCR1ViewInto(&out, frame, &decSc); err != nil {
+	if err := out.DecodeVCR1(frame, &decSc); err != nil {
 		t.Fatal(err)
 	}
 	assertVCRBatchEqual(t, &out, batch)
@@ -439,12 +439,12 @@ func TestVCR1WarmZeroAllocs(t *testing.T) {
 		t.Fatalf("EncodeVCR1Into warm allocs=%v, want 0", encAllocs)
 	}
 	decAllocs := testing.AllocsPerRun(100, func() {
-		if err := DecodeVCR1ViewInto(&out, frame, &decSc); err != nil {
+		if err := out.DecodeVCR1(frame, &decSc); err != nil {
 			t.Fatal(err)
 		}
 	})
 	if decAllocs != 0 {
-		t.Fatalf("DecodeVCR1ViewInto warm allocs=%v, want 0", decAllocs)
+		t.Fatalf("DecodeVCR1 warm allocs=%v, want 0", decAllocs)
 	}
 }
 
@@ -534,7 +534,7 @@ func BenchmarkVCR1VsJSON(b *testing.B) {
 		b.SetBytes(flatBytes)
 		b.ReportAllocs()
 		for b.Loop() {
-			if err := DecodeVCR1ViewInto(&out, frame, &decSc); err != nil {
+			if err := out.DecodeVCR1(frame, &decSc); err != nil {
 				b.Fatal(err)
 			}
 		}

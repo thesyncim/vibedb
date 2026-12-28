@@ -632,7 +632,7 @@ func (f *FrameEncoder) EncodeReplicatedMuxRequest(
 	var scratch *replicatedBorrowedScratch
 	var e encbuf
 	if len(payload) != 0 {
-		scratch = replicatedBorrowedScratchPool.Get().(*replicatedBorrowedScratch)
+		scratch = replicatedBorrowedScratchPool.Get()
 		e = encbuf{b: scratch.bytes[:5]}
 	} else {
 		payloadHint := 16

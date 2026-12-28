@@ -7,30 +7,28 @@ import (
 	"math/bits"
 	"strconv"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-// materializeJSONInt64Delta evaluates a JID1 operation against the row read
-// from the apply snapshot. It returns a normal JSON document for the existing
-// schema, index, ownership, and data-chain validation pipeline. A malformed
-// descriptor, non-integer current value, or non-object row is a deterministic
-// invalid-document result; exponent-free integers are evaluated exactly even
-// when they exceed int64. Transaction apply converts that caller-data result
-// into its normal abort vote while still advancing the Raft log.
-func materializeJSONInt64Delta(
+var jsonDeltaRowsPool = memlife.NewBytePool(1024, maxNormalBatchRetainedBufferBytes)
+
+// materializeJSONInt64Delta evaluates all assignments against the same
+// immutable row at the apply index. Only a complete postimage enters the
+// normal schema, index, ownership and data-chain validation pipeline.
+func (s *canonicalMutationScratch) materializeJSONInt64Delta(
 	document, descriptor []byte, maxBytes int,
 ) ([]byte, uint32) {
-	column, delta, ok := replication.OpenJSONInt64Delta(descriptor)
-	if ok {
-		return materializeJSONInt64DeltaSingle(document, column, delta, maxBytes)
+	if maxBytes <= 0 {
+		return nil, ResultInvalidDocument
 	}
-	if _, plural := replication.OpenJSONInt64Deltas(descriptor); plural {
-		return materializeJSONInt64Deltas(document, descriptor, maxBytes)
+	if increments, ok := replication.OpenJSONInt64Deltas(descriptor); ok {
+		return s.applyJSONIncrements(document, increments, maxBytes)
 	}
-	if _, patch := replication.OpenJSONColumnPatch(descriptor); patch {
-		return materializeJSONColumnPatch(document, descriptor, maxBytes)
+	if patch, ok := replication.OpenJSONColumnPatch(descriptor); ok {
+		return s.applyJSONColumnPatch(document, patch, maxBytes)
 	}
 	return nil, ResultInvalidDocument
 }
@@ -42,27 +40,11 @@ type jsonColumnPatchField struct {
 	addedKey []byte
 }
 
-// materializeJSONColumnPatch applies all JCP1 direct column assignments
+// applyJSONColumnPatch applies all JCP1 direct column assignments
 // simultaneously against the live row at the Raft apply index.
-func materializeJSONColumnPatch(
-	document, descriptor []byte, maxBytes int,
+func (s *canonicalMutationScratch) applyJSONColumnPatch(
+	document []byte, iterator replication.JSONColumnPatchIterator, maxBytes int,
 ) ([]byte, uint32) {
-	if maxBytes <= 0 {
-		return nil, ResultInvalidDocument
-	}
-	iterator, ok := replication.OpenJSONColumnPatch(descriptor)
-	if !ok {
-		return nil, ResultInvalidDocument
-	}
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
-	if err != nil {
-		return nil, ResultInvalidDocument
-	}
-	root := parsed.Node()
-	iter, ok := root.ObjectIter()
-	if !ok {
-		return nil, ResultInvalidDocument
-	}
 	var inlineFields [8]jsonColumnPatchField
 	var fields []jsonColumnPatchField
 	if iterator.Remaining() <= len(inlineFields) {
@@ -70,35 +52,35 @@ func materializeJSONColumnPatch(
 	} else {
 		fields = make([]jsonColumnPatchField, 0, iterator.Remaining())
 	}
-	for {
-		column, rawJSON, next := iterator.Next()
-		if !next {
-			break
+	for iterator.Remaining() != 0 {
+		column, rawJSON, _ := iterator.Next()
+		if _, code := s.indexJSON(rawJSON); code != ResultApplied {
+			return nil, code
 		}
-		if _, parseErr := vibejson.ParseOptions(rawJSON, vibejson.Options{ZeroCopy: true}); parseErr != nil {
-			return nil, ResultInvalidDocument
-		}
-		fields = append(fields, jsonColumnPatchField{
-			column:  column,
-			rawJSON: rawJSON,
-			member:  -1,
-		})
+		fields = append(fields, jsonColumnPatchField{column: column, rawJSON: rawJSON, member: -1})
 	}
-	if len(fields) == 0 {
+	// Index the row last so the iterator owns the tape until rendering ends.
+	index, code := s.indexJSON(document)
+	if code != ResultApplied {
+		return nil, code
+	}
+	root := index.Root()
+	iter, ok := root.ObjectIter()
+	if !ok {
 		return nil, ResultInvalidDocument
 	}
 	memberCount, _ := root.ObjectLen()
-	var keyScratch [64]byte
+	var keyScratch [replication.MaxIdentityBytes]byte
 	scratch := keyScratch[:0]
 	for member := 0; ; member++ {
 		key, _, hasNext := iter.NextRaw()
 		if !hasNext {
 			break
 		}
+		var name []byte
+		name, scratch = jsonDeltaKeyBytes(key, scratch)
 		for i := range fields {
-			var matched bool
-			scratch, matched = jsonDeltaKeyBytes(key, fields[i].column, scratch)
-			if matched {
+			if bytes.Equal(name, fields[i].column) {
 				fields[i].member = member
 			}
 		}
@@ -110,7 +92,7 @@ func materializeJSONColumnPatch(
 	}
 	for i := range fields {
 		if fields[i].member < 0 {
-			fields[i].addedKey = strconv.AppendQuote(nil, string(fields[i].column))
+			fields[i].addedKey = vibejson.AppendStringHTML(nil, byteview.String(fields[i].column))
 			addedOrder = append(addedOrder, i)
 		}
 	}
@@ -157,7 +139,7 @@ func materializeJSONColumnPatch(
 	if updatedBytes > maxBytes {
 		return nil, ResultTargetBound
 	}
-	updated := make([]byte, 0, updatedBytes)
+	updated := s.reserveDeltaRow(updatedBytes)
 	updated = append(updated, '{')
 	wrote := 0
 	addedPos := 0
@@ -168,14 +150,8 @@ func materializeJSONColumnPatch(
 			break
 		}
 		if addedPos < len(addedOrder) {
-			rawKey, clean := key.StringBytes()
-			if !clean {
-				var err error
-				scratch, _, err = key.AppendText(scratch[:0])
-				if err == nil {
-					rawKey = scratch
-				}
-			}
+			var rawKey []byte
+			rawKey, scratch = jsonDeltaKeyBytes(key, scratch)
 			for addedPos < len(addedOrder) && bytes.Compare(fields[addedOrder[addedPos]].column, rawKey) < 0 {
 				idx := addedOrder[addedPos]
 				if wrote != 0 {
@@ -220,324 +196,150 @@ func materializeJSONColumnPatch(
 	return updated, ResultApplied
 }
 
-func materializeJSONInt64DeltaSingle(
-	document, column []byte, delta int64, maxBytes int,
+type jsonInt64DeltaField struct {
+	column, current []byte
+	delta           int64
+	member          int
+	start, end      int
+}
+
+// applyJSONIncrements records the last occurrence of each column, computes
+// every replacement, then writes the row once. A missing column is SQL NULL.
+func (s *canonicalMutationScratch) applyJSONIncrements(
+	document []byte, it replication.JSONInt64DeltaIterator, maxBytes int,
 ) ([]byte, uint32) {
-	if len(column) == 0 || maxBytes <= 0 {
-		return nil, ResultInvalidDocument
+	index, code := s.indexJSON(document)
+	if code != ResultApplied {
+		return nil, code
 	}
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
-	if err != nil {
-		return nil, ResultInvalidDocument
-	}
-	root := parsed.Node()
+	root := index.Root()
 	iter, ok := root.ObjectIter()
 	if !ok {
 		return nil, ResultInvalidDocument
 	}
-	memberCount, _ := root.ObjectLen()
-	targetMember := -1
-	var currentValue []byte
-	var keyBuf [64]byte
-	keyScratch := keyBuf[:0]
-	if len(column)+8 > len(keyBuf) {
-		keyScratch = make([]byte, 0, len(column)+8)
+	var inline [8]jsonInt64DeltaField
+	fields := inline[:]
+	if n := it.Remaining(); n <= len(fields) {
+		fields = fields[:n]
+	} else {
+		fields = make([]jsonInt64DeltaField, n)
 	}
-	for member := 0; ; member++ {
-		key, value, ok := iter.NextRaw()
-		if !ok {
+	for i := range fields {
+		column, delta, _ := it.Next()
+		fields[i] = jsonInt64DeltaField{column: column, delta: delta, member: -1}
+	}
+	var keyBuf [replication.MaxIdentityBytes]byte
+	scratch := keyBuf[:0]
+	members, size := 0, 2 // braces
+	for {
+		key, value, next := iter.NextRaw()
+		if !next {
 			break
 		}
-		keyScratch, ok = jsonDeltaKeyBytes(key, column, keyScratch)
-		if !ok {
-			continue
+		var name []byte
+		name, scratch = jsonDeltaKeyBytes(key, scratch)
+		for i := range fields {
+			if bytes.Equal(name, fields[i].column) {
+				fields[i].member = members
+				fields[i].current = value.Bytes()
+				break
+			}
 		}
-		targetMember = member
-		currentValue = value.Bytes()
+		// Keys and values are disjoint spans of the bounded input.
+		size += len(key.Bytes()) + 1 + len(value.Bytes())
+		members++
 	}
 
-	newValue := []byte("null")
-	if currentValue != nil {
-		raw := vibejson.RawValue{Src: currentValue}
-		if raw.IsNull() {
-			// SQL NULL arithmetic remains NULL. The regular final schema
-			// validator decides whether this column permits NULL.
+	// Store offsets so an arbitrary-precision result can grow the buffer
+	// without invalidating earlier fields. A new member includes its key.
+	var numbers [len(inline) * 42]byte
+	values := numbers[:0]
+	for i := range fields {
+		f := &fields[i]
+		f.start = len(values)
+		if f.member < 0 {
+			values = vibejson.AppendStringHTML(values, byteview.String(f.column))
+			values = append(values, ':')
+			members++
+		}
+		if f.current == nil || (vibejson.RawValue{Src: f.current}).IsNull() {
+			values = append(values, "null"...)
 		} else {
-			var number [42]byte
-			newValue, ok = appendJSONIntegerDelta(number[:0], currentValue, delta)
+			values, ok = appendJSONIntegerDelta(values, f.current, f.delta)
 			if !ok {
 				return nil, ResultInvalidDocument
 			}
 		}
+		size -= len(f.current)
+		f.end = len(values)
 	}
-
-	var addedKey []byte
-	if targetMember < 0 {
-		columnText := string(column)
-		addedKey, err = vibejson.Marshal(&columnText)
-		if err != nil {
-			return nil, ResultInvalidDocument
-		}
-	}
-	updatedBytes := 2 // braces
-	if memberCount > 1 {
-		updatedBytes += memberCount - 1
-	}
-	iter, _ = root.ObjectIter()
-	for member := 0; ; member++ {
-		key, value, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		valueBytes := value.Bytes()
-		if member == targetMember {
-			valueBytes = newValue
-		}
-		if !jsonDeltaAddSize(&updatedBytes, len(key.Bytes())+1+len(valueBytes), maxBytes) {
-			return nil, ResultTargetBound
-		}
-	}
-	if targetMember < 0 {
-		if memberCount != 0 && !jsonDeltaAddSize(&updatedBytes, 1, maxBytes) {
-			return nil, ResultTargetBound
-		}
-		if !jsonDeltaAddSize(&updatedBytes, len(addedKey)+1+len(newValue), maxBytes) {
-			return nil, ResultTargetBound
-		}
-	}
-	if updatedBytes > maxBytes {
+	if !jsonDeltaAddSize(&size, members-1, maxBytes) || !jsonDeltaAddSize(&size, len(values), maxBytes) {
 		return nil, ResultTargetBound
 	}
-
-	updated := make([]byte, 0, updatedBytes)
-	updated = append(updated, '{')
-	wrote := 0
+	out := s.reserveDeltaRow(size)
+	out = append(out, '{')
+	written := 0
 	iter, _ = root.ObjectIter()
-	for member := 0; ; member++ {
-		key, value, ok := iter.NextRaw()
-		if !ok {
-			break
-		}
-		if wrote != 0 {
-			updated = append(updated, ',')
-		}
-		updated = key.AppendJSON(updated)
-		updated = append(updated, ':')
-		if member == targetMember {
-			updated = append(updated, newValue...)
-		} else {
-			updated = value.AppendJSON(updated)
-		}
-		wrote++
-	}
-	if targetMember < 0 {
-		if wrote != 0 {
-			updated = append(updated, ',')
-		}
-		updated = append(updated, addedKey...)
-		updated = append(updated, ':')
-		updated = append(updated, newValue...)
-	}
-	updated = append(updated, '}')
-	return updated, ResultApplied
-}
-
-type jsonInt64DeltaField struct {
-	column                     []byte
-	delta                      int64
-	member                     int
-	current                    []byte
-	newValueStart, newValueLen int
-	addedKey                   []byte
-}
-
-// materializeJSONInt64Deltas applies all JID2 fields against one immutable
-// source row before constructing the postimage. No field can observe an
-// earlier assignment, matching SQL's simultaneous SET semantics. The JID1
-// wrapper above keeps the measured single-field path allocation profile.
-func materializeJSONInt64Deltas(
-	document, descriptor []byte, maxBytes int,
-) ([]byte, uint32) {
-	if maxBytes <= 0 {
-		return nil, ResultInvalidDocument
-	}
-	iterator, ok := replication.OpenJSONInt64Deltas(descriptor)
-	if !ok {
-		return nil, ResultInvalidDocument
-	}
-	var inlineFields [8]jsonInt64DeltaField
-	var fields []jsonInt64DeltaField
-	if iterator.Remaining() <= len(inlineFields) {
-		fields = inlineFields[:0]
-	} else {
-		fields = make([]jsonInt64DeltaField, 0, iterator.Remaining())
-	}
 	for {
-		column, delta, next := iterator.Next()
-		if !next {
-			break
-		}
-		for _, prior := range fields {
-			if bytes.Equal(prior.column, column) {
-				return nil, ResultInvalidDocument
-			}
-		}
-		fields = append(fields, jsonInt64DeltaField{column: column, delta: delta, member: -1})
-	}
-	if len(fields) < 2 || iterator.Remaining() != 0 {
-		return nil, ResultInvalidDocument
-	}
-	parsed, err := vibejson.ParseOptions(document, vibejson.Options{ZeroCopy: true})
-	if err != nil {
-		return nil, ResultInvalidDocument
-	}
-	root := parsed.Node()
-	iter, ok := root.ObjectIter()
-	if !ok {
-		return nil, ResultInvalidDocument
-	}
-	memberCount, _ := root.ObjectLen()
-	var keyBuf [64]byte
-	keyScratch := keyBuf[:0]
-	for member := 0; ; member++ {
 		key, value, next := iter.NextRaw()
 		if !next {
 			break
 		}
-		for index := range fields {
-			keyScratch, ok = jsonDeltaKeyBytes(key, fields[index].column, keyScratch)
-			if ok {
-				// Keep the same last-occurrence behavior as the JID1 path for a
-				// non-canonical object containing duplicate JSON keys.
-				fields[index].member = member
-				fields[index].current = value.Bytes()
-			}
+		if written != 0 {
+			out = append(out, ',')
 		}
-	}
-	valueArena := make([]byte, 0, len(fields)*20)
-	for index := range fields {
-		field := &fields[index]
-		if field.current == nil || (vibejson.RawValue{Src: field.current}).IsNull() {
-			field.newValueStart = len(valueArena)
-			valueArena = append(valueArena, "null"...)
-			field.newValueLen = len(valueArena) - field.newValueStart
-			continue
-		}
-		field.newValueStart = len(valueArena)
-		var appended bool
-		valueArena, appended = appendJSONIntegerDelta(valueArena, field.current, field.delta)
-		if !appended {
-			return nil, ResultInvalidDocument
-		}
-		field.newValueLen = len(valueArena) - field.newValueStart
-	}
-	for index := range fields {
-		field := &fields[index]
-		if field.member >= 0 {
-			continue
-		}
-		columnText := string(field.column)
-		field.addedKey, err = vibejson.Marshal(&columnText)
-		if err != nil {
-			return nil, ResultInvalidDocument
-		}
-	}
-	updatedBytes := 2
-	if memberCount > 1 {
-		updatedBytes += memberCount - 1
-	}
-	// The size and emit passes use independent iterators. This keeps all raw
-	// values borrowed from the parsed document and avoids retaining iterator
-	// state across the two passes.
-	iter, _ = root.ObjectIter()
-	for member := 0; ; member++ {
-		key, value, next := iter.NextRaw()
-		if !next {
-			break
-		}
-		valueBytes := value.Bytes()
-		for index := range fields {
-			if fields[index].member == member {
-				valueBytes = valueArena[fields[index].newValueStart : fields[index].newValueStart+fields[index].newValueLen]
+		out = key.AppendJSON(out)
+		out = append(out, ':')
+		raw := value.Bytes()
+		for i := range fields {
+			if f := &fields[i]; f.member == written {
+				raw = values[f.start:f.end]
 				break
 			}
 		}
-		if !jsonDeltaAddSize(&updatedBytes, len(key.Bytes())+1+len(valueBytes), maxBytes) {
-			return nil, ResultTargetBound
-		}
+		out = append(out, raw...)
+		written++
 	}
-	for _, field := range fields {
-		if field.member >= 0 {
-			continue
-		}
-		if memberCount != 0 && !jsonDeltaAddSize(&updatedBytes, 1, maxBytes) {
-			return nil, ResultTargetBound
-		}
-		if !jsonDeltaAddSize(&updatedBytes, len(field.addedKey)+1+field.newValueLen, maxBytes) {
-			return nil, ResultTargetBound
-		}
-	}
-	if updatedBytes > maxBytes {
-		return nil, ResultTargetBound
-	}
-	updated := make([]byte, 0, updatedBytes)
-	updated = append(updated, '{')
-	wrote := 0
-	iter, _ = root.ObjectIter()
-	for member := 0; ; member++ {
-		key, value, next := iter.NextRaw()
-		if !next {
-			break
-		}
-		if wrote != 0 {
-			updated = append(updated, ',')
-		}
-		updated = key.AppendJSON(updated)
-		updated = append(updated, ':')
-		valueBytes := value.Bytes()
-		replaced := false
-		for index := range fields {
-			if fields[index].member == member {
-				valueBytes = valueArena[fields[index].newValueStart : fields[index].newValueStart+fields[index].newValueLen]
-				replaced = true
-				break
+	for i := range fields {
+		if f := &fields[i]; f.member < 0 {
+			if written != 0 {
+				out = append(out, ',')
 			}
+			out = append(out, values[f.start:f.end]...)
+			written++
 		}
-		if replaced {
-			updated = append(updated, valueBytes...)
-		} else {
-			updated = value.AppendJSON(updated)
-		}
-		wrote++
 	}
-	for _, field := range fields {
-		if field.member >= 0 {
-			continue
-		}
-		if wrote != 0 {
-			updated = append(updated, ',')
-		}
-		updated = append(updated, field.addedKey...)
-		updated = append(updated, ':')
-		updated = append(updated, valueArena[field.newValueStart:field.newValueStart+field.newValueLen]...)
-		wrote++
-	}
-	updated = append(updated, '}')
-	return updated, ResultApplied
+	out = append(out, '}')
+	return out, ResultApplied
 }
 
-func jsonDeltaKeyBytes(key vibejson.RawValue, want, scratch []byte) ([]byte, bool) {
+// reserveDeltaRow carves out exactly one postimage. When the block fills,
+// earlier rows keep their backing array through staging, so growing the
+// workspace never needs to copy them.
+func (s *canonicalMutationScratch) reserveDeltaRow(size int) []byte {
+	if s.deltaRows == nil {
+		s.deltaRows = jsonDeltaRowsPool.Get(size)
+	}
+	rows := *s.deltaRows
+	if cap(rows)-len(rows) < size {
+		rows = make([]byte, 0, max(size, min(2*cap(rows), maxNormalBatchRetainedBufferBytes)))
+	}
+	start, end := len(rows), len(rows)+size
+	*s.deltaRows = rows[:end]
+	return rows[start:start:end]
+}
+
+// Only the second result can be reused as writable scratch. An unescaped
+// name aliases the immutable source document.
+func jsonDeltaKeyBytes(key vibejson.RawValue, scratch []byte) (name, reuse []byte) {
 	if raw, clean := key.StringBytes(); clean {
-		if bytes.Equal(raw, want) {
-			return raw, true
-		}
-		return nil, false
+		return raw, scratch
 	}
-	decoded, clean, err := key.AppendText(scratch[:0])
-	if err != nil || !clean || !bytes.Equal(decoded, want) {
-		return decoded, false
+	decoded, ok, err := key.AppendText(scratch[:0])
+	if err != nil || !ok {
+		return nil, scratch
 	}
-	return decoded, true
+	return decoded, decoded[:0]
 }
 
 func addInt64Delta(current, delta int64) (int64, bool) {
@@ -657,26 +459,6 @@ func appendSigned128(dst []byte, neg bool, hi, lo uint64) []byte {
 func appendBigJSONIntegerDelta(dst, current []byte, delta int64) ([]byte, bool) {
 	if !jsonIntegerSpelling(current) {
 		return nil, false
-	}
-	if neg, hi, lo, ok := parseSigned128(current); ok {
-		dNeg := delta < 0
-		dLo := uint64(delta)
-		if dNeg {
-			dLo = -dLo
-		}
-		if neg == dNeg {
-			nLo, c1 := bits.Add64(lo, dLo, 0)
-			nHi, c2 := bits.Add64(hi, 0, c1)
-			if c2 == 0 {
-				return appendSigned128(dst, neg, nHi, nLo), true
-			}
-		} else if hi > 0 || lo >= dLo {
-			nLo, borrow := bits.Sub64(lo, dLo, 0)
-			nHi, _ := bits.Sub64(hi, 0, borrow)
-			return appendSigned128(dst, neg, nHi, nLo), true
-		} else {
-			return appendSigned128(dst, dNeg, 0, dLo-lo), true
-		}
 	}
 	var value, term big.Int
 	if _, ok := value.SetString(byteview.String(current), 10); !ok {

@@ -6,181 +6,103 @@ import (
 	"unicode/utf8"
 )
 
-// JSONInt64Delta is the native relation mutation used by the prepared direct
-// SQL lane for an atomic update of one top-level JSON integer field. The
-// payload is an operation descriptor, never a stored document. The state
-// machine evaluates it against the row that is current at its Raft index.
-// Keeping the operation in the command is what makes retries and failover
-// replay the same logical increment instead of replaying a gateway preimage.
+// JSONInt64DeltaMagic identifies simultaneous top-level integer increments.
+// The operation runs against the live row at its Raft index on every replica.
+// JID1 has a six-byte header followed by (length, delta, column) records,
+// so one increment costs exactly 16 bytes plus the UTF-8 column name.
 const JSONInt64DeltaMagic = "JID1"
 
-// JSONInt64DeltasMagic is the plural form of the same apply-time operation.
-// It carries two or more independent top-level field deltas for one row. The
-// separate descriptor version keeps JID1 byte compatibility for existing
-// single-field recipes while allowing the apply contract to reject malformed
-// plural payloads before they reach the state machine.
-const JSONInt64DeltasMagic = "JID2"
-
-const jsonInt64DeltaHeaderBytes = 16 // magic, column length, reserved, delta
-
 const (
-	jsonInt64DeltasHeaderBytes = 8  // magic, field count, reserved
-	jsonInt64DeltaFieldBytes   = 10 // column length, signed delta
-	// MaxJSONInt64DeltaFields matches the SQL UPDATE assignment bound. Keeping
-	// the wire bound here prevents an otherwise valid mutation value from
-	// causing an unbounded descriptor walk at apply time.
+	jsonInt64DeltaHeaderBytes = 6  // magic, field count
+	jsonInt64DeltaFieldBytes  = 10 // column length, signed delta
+	// MaxJSONInt64DeltaFields matches the SQL UPDATE assignment bound.
 	MaxJSONInt64DeltaFields = 1024
 )
 
-// JSONInt64DeltaField is one descriptor item passed to the plural encoder.
-// Column is a decoded SQL identifier and is copied into the command value.
+// JSONInt64DeltaField describes one independent SET assignment.
 type JSONInt64DeltaField struct {
 	Column string
 	Delta  int64
 }
 
-// AppendJSONInt64Delta appends one bounded, versioned integer-delta descriptor.
-// The column is a decoded top-level SQL identifier. Its UTF-8 bytes are kept
-// verbatim so the descriptor remains deterministic across replicas.
+// AppendJSONInt64Delta appends one top-level integer increment.
 func AppendJSONInt64Delta(dst []byte, column string, delta int64) ([]byte, error) {
-	if len(column) == 0 || len(column) > MaxIdentityBytes ||
-		!utf8.ValidString(column) || len(column) > int(^uint16(0)) ||
-		jsonInt64DeltaHeaderBytes+len(column) > MaxMutationValueBytes {
-		return dst, semantic("JSON integer delta column length")
-	}
-	start := len(dst)
-	dst = append(dst, JSONInt64DeltaMagic...)
-	dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-	binary.LittleEndian.PutUint16(dst[start+4:start+6], uint16(len(column)))
-	binary.LittleEndian.PutUint64(dst[start+8:start+16], uint64(delta))
-	return append(dst, column...), nil
+	return AppendJSONInt64Deltas(dst, []JSONInt64DeltaField{{Column: column, Delta: delta}})
 }
 
-// OpenJSONInt64Delta validates and opens one borrowed operation descriptor.
-// The returned column aliases value and remains valid only while value is
-// immutable and live. No allocation occurs on either success or failure.
-func OpenJSONInt64Delta(value []byte) (column []byte, delta int64, ok bool) {
-	if len(value) < jsonInt64DeltaHeaderBytes || len(value) > MaxMutationValueBytes ||
-		string(value[:4]) != JSONInt64DeltaMagic ||
-		binary.LittleEndian.Uint16(value[6:8]) != 0 {
-		return nil, 0, false
-	}
-	columnBytes := int(binary.LittleEndian.Uint16(value[4:6]))
-	if columnBytes == 0 || columnBytes > MaxIdentityBytes ||
-		jsonInt64DeltaHeaderBytes+columnBytes != len(value) ||
-		!utf8.Valid(value[jsonInt64DeltaHeaderBytes:]) {
-		return nil, 0, false
-	}
-	return value[jsonInt64DeltaHeaderBytes:], int64(binary.LittleEndian.Uint64(value[8:16])), true
-}
-
-// AppendJSONInt64Deltas appends a bounded JID2 descriptor. The caller must
-// provide at least two distinct fields; SQL lowering performs the same check
-// before publication, while this encoder also protects non-SQL callers.
+// AppendJSONInt64Deltas appends one or more distinct increments in SQL order.
 func AppendJSONInt64Deltas(dst []byte, fields []JSONInt64DeltaField) ([]byte, error) {
-	if len(fields) < 2 || len(fields) > MaxJSONInt64DeltaFields {
+	if len(fields) == 0 || len(fields) > MaxJSONInt64DeltaFields {
 		return dst, semantic("JSON integer delta field count")
 	}
 	start := len(dst)
-	dst = append(dst, JSONInt64DeltasMagic...)
-	dst = append(dst, 0, 0, 0, 0)
-	if len(fields) > int(^uint16(0)) {
-		return dst[:start], semantic("JSON integer delta field count")
-	}
-	binary.LittleEndian.PutUint16(dst[start+4:start+6], uint16(len(fields)))
-	for index, field := range fields {
-		if len(field.Column) == 0 || len(field.Column) > MaxIdentityBytes ||
-			!utf8.ValidString(field.Column) || len(field.Column) > int(^uint16(0)) {
+	dst = append(dst, JSONInt64DeltaMagic...)
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(fields)))
+	for _, field := range fields {
+		if !validJSONColumn(field.Column) {
 			return dst[:start], semantic("JSON integer delta column length")
-		}
-		for prior := 0; prior < index; prior++ {
-			if fields[prior].Column == field.Column {
-				return dst[:start], semantic("JSON integer delta duplicate column")
-			}
 		}
 		if len(dst)-start > MaxMutationValueBytes-jsonInt64DeltaFieldBytes-len(field.Column) {
 			return dst[:start], semantic("JSON integer delta descriptor size")
 		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-		binary.LittleEndian.PutUint16(dst[at:at+2], uint16(len(field.Column)))
-		binary.LittleEndian.PutUint64(dst[at+2:at+10], uint64(field.Delta))
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(field.Column)))
+		dst = binary.LittleEndian.AppendUint64(dst, uint64(field.Delta))
 		dst = append(dst, field.Column...)
+	}
+	if len(fields) > 1 && !uniqueJSONColumns(dst[start:], jsonInt64DeltaHeaderBytes, jsonInt64DeltaFieldBytes, len(fields)) {
+		return dst[:start], semantic("JSON integer delta duplicate column")
 	}
 	return dst, nil
 }
 
-// JSONInt64DeltaIterator opens a borrowed JID2 descriptor without allocating.
-// The iterator validates the complete fixed framing and each UTF-8 column at
-// open time; Next only returns slices into the immutable command bytes.
-type JSONInt64DeltaIterator struct {
-	value     []byte
-	offset    int
-	remaining int
-	valid     bool
+func validJSONColumn(column string) bool {
+	return len(column) > 0 && len(column) <= MaxIdentityBytes && utf8.ValidString(column)
 }
 
-// OpenJSONInt64Deltas validates and opens one borrowed JID2 descriptor.
-func OpenJSONInt64Deltas(value []byte) (JSONInt64DeltaIterator, bool) {
-	if len(value) < jsonInt64DeltasHeaderBytes || len(value) > MaxMutationValueBytes ||
-		string(value[:4]) != JSONInt64DeltasMagic ||
-		binary.LittleEndian.Uint16(value[6:8]) != 0 {
-		return JSONInt64DeltaIterator{}, false
-	}
-	count := int(binary.LittleEndian.Uint16(value[4:6]))
-	if count < 2 || count > MaxJSONInt64DeltaFields {
-		return JSONInt64DeltaIterator{}, false
-	}
-	offset := jsonInt64DeltasHeaderBytes
-	for index := 0; index < count; index++ {
-		if len(value)-offset < jsonInt64DeltaFieldBytes {
-			return JSONInt64DeltaIterator{}, false
-		}
-		columnBytes := int(binary.LittleEndian.Uint16(value[offset : offset+2]))
-		if columnBytes == 0 || columnBytes > MaxIdentityBytes {
-			return JSONInt64DeltaIterator{}, false
-		}
-		end := offset + jsonInt64DeltaFieldBytes + columnBytes
-		if end < offset || end > len(value) || !utf8.Valid(value[offset+jsonInt64DeltaFieldBytes:end]) {
-			return JSONInt64DeltaIterator{}, false
-		}
-		offset = end
-	}
-	if offset != len(value) {
-		return JSONInt64DeltaIterator{}, false
-	}
-	return JSONInt64DeltaIterator{value: value, offset: jsonInt64DeltasHeaderBytes, remaining: count, valid: true}, true
-}
-
-// Next returns the next borrowed column and signed delta. It returns ok=false
-// after the descriptor is exhausted or if the iterator was zero-valued.
-func (iterator *JSONInt64DeltaIterator) Next() (column []byte, delta int64, ok bool) {
-	if iterator == nil || !iterator.valid || iterator.remaining == 0 {
+// OpenJSONInt64Delta requires exactly one field. The column borrows value.
+func OpenJSONInt64Delta(value []byte) (column []byte, delta int64, ok bool) {
+	it, ok := OpenJSONInt64Deltas(value)
+	if !ok || it.Remaining() != 1 {
 		return nil, 0, false
 	}
-	offset := iterator.offset
-	columnBytes := int(binary.LittleEndian.Uint16(iterator.value[offset : offset+2]))
-	end := offset + jsonInt64DeltaFieldBytes + columnBytes
-	column = iterator.value[offset+jsonInt64DeltaFieldBytes : end]
-	delta = int64(binary.LittleEndian.Uint64(iterator.value[offset+2 : offset+10]))
-	iterator.offset = end
-	iterator.remaining--
+	return it.Next()
+}
+
+// JSONInt64DeltaIterator borrows an immutable, fully validated JID1 payload.
+type JSONInt64DeltaIterator struct {
+	value     []byte
+	remaining int
+}
+
+// OpenJSONInt64Deltas checks framing, UTF-8 and uniqueness before exposing
+// any assignment, including for direct users outside command validation.
+func OpenJSONInt64Deltas(value []byte) (JSONInt64DeltaIterator, bool) {
+	count := jsonFieldCount(value, JSONInt64DeltaMagic, jsonInt64DeltaHeaderBytes, jsonInt64DeltaFieldBytes)
+	if count == 0 {
+		return JSONInt64DeltaIterator{}, false
+	}
+	return JSONInt64DeltaIterator{value: value[jsonInt64DeltaHeaderBytes:], remaining: count}, true
+}
+
+// Next returns the next borrowed column and signed delta.
+func (it *JSONInt64DeltaIterator) Next() (column []byte, delta int64, ok bool) {
+	if it == nil || it.remaining == 0 {
+		return nil, 0, false
+	}
+	end := jsonInt64DeltaFieldBytes + int(binary.LittleEndian.Uint16(it.value))
+	column = it.value[jsonInt64DeltaFieldBytes:end:end]
+	delta = int64(binary.LittleEndian.Uint64(it.value[2:]))
+	it.value = it.value[end:]
+	it.remaining--
 	return column, delta, true
 }
 
-// Remaining reports the number of fields not yet returned by Next. It is a
-// detached parser detail used to size apply scratch; zero-value iterators have
-// no remaining fields.
-func (iterator JSONInt64DeltaIterator) Remaining() int {
-	if !iterator.valid {
-		return 0
-	}
-	return iterator.remaining
-}
+// Remaining reports the number of fields not yet returned by Next.
+func (it JSONInt64DeltaIterator) Remaining() int { return it.remaining }
 
 // JSONColumnPatchMagic carries one or more direct top-level JSON column
 // value replacements evaluated at the Raft apply index against the live row.
-// Like JID1/JID2, keeping the patch in the command makes retries and failover
+// Like JID1, keeping the patch in the command makes retries and failover
 // deterministic without a gateway preimage read or optimistic digest guard.
 const JSONColumnPatchMagic = "JCP1"
 
@@ -199,36 +121,31 @@ type JSONColumnPatchField struct {
 // AppendJSONColumnPatch appends a bounded JCP1 descriptor with 1..MaxJSONInt64DeltaFields
 // distinct top-level column replacements.
 func AppendJSONColumnPatch(dst []byte, fields []JSONColumnPatchField) ([]byte, error) {
-	if len(fields) == 0 || len(fields) > MaxJSONInt64DeltaFields || len(fields) > int(^uint16(0)) {
+	if len(fields) == 0 || len(fields) > MaxJSONInt64DeltaFields {
 		return dst, semantic("JSON column patch field count")
 	}
 	start := len(dst)
 	dst = append(dst, JSONColumnPatchMagic...)
-	dst = append(dst, 0, 0, 0, 0)
-	binary.LittleEndian.PutUint16(dst[start+4:start+6], uint16(len(fields)))
-	for index, field := range fields {
-		if len(field.Column) == 0 || len(field.Column) > MaxIdentityBytes ||
-			!utf8.ValidString(field.Column) || len(field.Column) > int(^uint16(0)) {
+	dst = binary.LittleEndian.AppendUint16(dst, uint16(len(fields)))
+	dst = append(dst, 0, 0)
+	for _, field := range fields {
+		if !validJSONColumn(field.Column) {
 			return dst[:start], semantic("JSON column patch column length")
 		}
 		if len(field.RawJSON) == 0 || len(field.RawJSON) > MaxMutationValueBytes {
 			return dst[:start], semantic("JSON column patch value length")
 		}
-		for prior := 0; prior < index; prior++ {
-			if fields[prior].Column == field.Column {
-				return dst[:start], semantic("JSON column patch duplicate column")
-			}
-		}
 		need := jsonColumnPatchFieldBytes + len(field.Column) + len(field.RawJSON)
 		if need > MaxMutationValueBytes || len(dst)-start > MaxMutationValueBytes-need {
 			return dst[:start], semantic("JSON column patch descriptor size")
 		}
-		at := len(dst)
-		dst = append(dst, 0, 0, 0, 0, 0, 0)
-		binary.LittleEndian.PutUint16(dst[at:at+2], uint16(len(field.Column)))
-		binary.LittleEndian.PutUint32(dst[at+2:at+6], uint32(len(field.RawJSON)))
+		dst = binary.LittleEndian.AppendUint16(dst, uint16(len(field.Column)))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(len(field.RawJSON)))
 		dst = append(dst, field.Column...)
 		dst = append(dst, field.RawJSON...)
+	}
+	if len(fields) > 1 && !uniqueJSONColumns(dst[start:], jsonColumnPatchHeaderBytes, jsonColumnPatchFieldBytes, len(fields)) {
+		return dst[:start], semantic("JSON column patch duplicate column")
 	}
 	return dst, nil
 }
@@ -236,71 +153,71 @@ func AppendJSONColumnPatch(dst []byte, fields []JSONColumnPatchField) ([]byte, e
 // JSONColumnPatchIterator opens a borrowed JCP1 descriptor without allocating.
 type JSONColumnPatchIterator struct {
 	value     []byte
-	offset    int
 	remaining int
-	valid     bool
 }
 
-// OpenJSONColumnPatch validates and opens one borrowed JCP1 descriptor.
+// OpenJSONColumnPatch validates a complete JCP1 descriptor.
 func OpenJSONColumnPatch(value []byte) (JSONColumnPatchIterator, bool) {
-	if len(value) < jsonColumnPatchHeaderBytes || len(value) > MaxMutationValueBytes ||
-		string(value[:4]) != JSONColumnPatchMagic ||
-		binary.LittleEndian.Uint16(value[6:8]) != 0 {
+	count := jsonFieldCount(value, JSONColumnPatchMagic, jsonColumnPatchHeaderBytes, jsonColumnPatchFieldBytes)
+	if count == 0 {
 		return JSONColumnPatchIterator{}, false
 	}
-	count := int(binary.LittleEndian.Uint16(value[4:6]))
-	if count == 0 || count > MaxJSONInt64DeltaFields {
-		return JSONColumnPatchIterator{}, false
-	}
-	offset := jsonColumnPatchHeaderBytes
-	for index := 0; index < count; index++ {
-		if len(value)-offset < jsonColumnPatchFieldBytes {
-			return JSONColumnPatchIterator{}, false
-		}
-		colLen := int(binary.LittleEndian.Uint16(value[offset : offset+2]))
-		valLen := int(binary.LittleEndian.Uint32(value[offset+2 : offset+6]))
-		if colLen == 0 || colLen > MaxIdentityBytes || valLen == 0 || valLen > MaxMutationValueBytes {
-			return JSONColumnPatchIterator{}, false
-		}
-		colStart := offset + jsonColumnPatchFieldBytes
-		valStart := colStart + colLen
-		end := valStart + valLen
-		if valStart < colStart || end < valStart || end > len(value) ||
-			!utf8.Valid(value[colStart:valStart]) {
-			return JSONColumnPatchIterator{}, false
-		}
-		offset = end
-	}
-	if offset != len(value) {
-		return JSONColumnPatchIterator{}, false
-	}
-	return JSONColumnPatchIterator{value: value, offset: jsonColumnPatchHeaderBytes, remaining: count, valid: true}, true
+	return JSONColumnPatchIterator{value: value[jsonColumnPatchHeaderBytes:], remaining: count}, true
 }
 
 // Next returns the next borrowed column name and raw JSON value bytes.
-func (iterator *JSONColumnPatchIterator) Next() (column, rawJSON []byte, ok bool) {
-	if iterator == nil || !iterator.valid || iterator.remaining == 0 {
+func (it *JSONColumnPatchIterator) Next() (column, rawJSON []byte, ok bool) {
+	if it == nil || it.remaining == 0 {
 		return nil, nil, false
 	}
-	offset := iterator.offset
-	colLen := int(binary.LittleEndian.Uint16(iterator.value[offset : offset+2]))
-	valLen := int(binary.LittleEndian.Uint32(iterator.value[offset+2 : offset+6]))
-	colStart := offset + jsonColumnPatchFieldBytes
-	valStart := colStart + colLen
-	end := valStart + valLen
-	column = iterator.value[colStart:valStart]
-	rawJSON = iterator.value[valStart:end]
-	iterator.offset = end
-	iterator.remaining--
+	start := jsonColumnPatchFieldBytes + int(binary.LittleEndian.Uint16(it.value))
+	end := start + int(binary.LittleEndian.Uint32(it.value[2:]))
+	column = it.value[jsonColumnPatchFieldBytes:start:start]
+	rawJSON = it.value[start:end:end]
+	it.value = it.value[end:]
+	it.remaining--
 	return column, rawJSON, true
 }
 
 // Remaining reports the number of fields not yet returned by Next.
-func (iterator JSONColumnPatchIterator) Remaining() int {
-	if !iterator.valid {
+func (it JSONColumnPatchIterator) Remaining() int { return it.remaining }
+
+// jsonFieldCount returns zero for any malformed descriptor. The two
+// operations share the count and column grammar. Only patches have reserved
+// header bytes and a variable-length value following each column.
+func jsonFieldCount(value []byte, magic string, header, field int) int {
+	if len(value) < header || len(value) > MaxMutationValueBytes || string(value[:4]) != magic ||
+		(header == jsonColumnPatchHeaderBytes && binary.LittleEndian.Uint16(value[6:]) != 0) {
 		return 0
 	}
-	return iterator.remaining
+	count := int(binary.LittleEndian.Uint16(value[4:]))
+	if count == 0 || count > MaxJSONInt64DeltaFields {
+		return 0
+	}
+	off := header
+	for range count {
+		if len(value)-off < field {
+			return 0
+		}
+		n := int(binary.LittleEndian.Uint16(value[off:]))
+		start := off + field
+		if n == 0 || n > MaxIdentityBytes || n > len(value)-start || !utf8.Valid(value[start:start+n]) {
+			return 0
+		}
+		end := start + n
+		if field == jsonColumnPatchFieldBytes {
+			size := binary.LittleEndian.Uint32(value[off+2:])
+			if size == 0 || uint64(size) > uint64(len(value)-end) {
+				return 0
+			}
+			end += int(size)
+		}
+		off = end
+	}
+	if off != len(value) || count > 1 && !uniqueJSONColumns(value, header, field, count) {
+		return 0
+	}
+	return count
 }
 
 func hashColumnBytes(b []byte) uint64 {
@@ -316,91 +233,50 @@ func hashColumnBytes(b []byte) uint64 {
 	return h
 }
 
-type seenColumnSlot struct {
-	off  uint32
-	len  uint32
-	hash uint64
+// Offsets are nonzero and bounded by MaxMutationValueBytes. The table
+// stays at most half full and hash collisions always compare exact bytes.
+func uniqueJSONColumns(value []byte, off, field, count int) bool {
+	if count <= 16 {
+		var slots [32]uint32
+		return checkJSONColumns(value, off, field, count, slots[:])
+	}
+	return uniqueLargeJSONColumns(value, off, field, count)
 }
 
-func checkUniqueColumns(count int, value []byte, next func() (colStart, colLen int, ok bool)) bool {
-	if count <= 16 {
-		var seen [16]struct{ start, len int }
-		for i := range count {
-			start, length, ok := next()
-			if !ok {
-				return false
-			}
-			col := value[start : start+length]
-			for j := range i {
-				if seen[j].len == length && bytes.Equal(value[seen[j].start:seen[j].start+seen[j].len], col) {
-					return false
-				}
-			}
-			seen[i] = struct{ start, len int }{start, length}
-		}
-		return true
-	}
-	size := 64
-	for size < count*2 {
-		size <<= 1
-	}
-	slots := make([]seenColumnSlot, size)
-	mask := uint64(size - 1)
+func uniqueLargeJSONColumns(value []byte, off, field, count int) bool {
+	var slots [2 * MaxJSONInt64DeltaFields]uint32
+	return checkJSONColumns(value, off, field, count, slots[:])
+}
+
+func checkJSONColumns(value []byte, off, field, count int, slots []uint32) bool {
+	mask := uint64(len(slots) - 1)
 	for range count {
-		start, length, ok := next()
-		if !ok {
-			return false
-		}
-		col := value[start : start+length]
-		h := hashColumnBytes(col)
-		for pos := h & mask; ; pos = (pos + 1) & mask {
-			s := slots[pos]
-			if s.len == 0 {
-				slots[pos] = seenColumnSlot{off: uint32(start), len: uint32(length), hash: h}
+		n := int(binary.LittleEndian.Uint16(value[off:]))
+		start := off + field
+		column := value[start : start+n]
+		for pos := hashColumnBytes(column) & mask; ; pos = (pos + 1) & mask {
+			prior := int(slots[pos])
+			if prior == 0 {
+				slots[pos] = uint32(off)
 				break
 			}
-			if s.hash == h && int(s.len) == length && bytes.Equal(value[s.off:s.off+s.len], col) {
+			if int(binary.LittleEndian.Uint16(value[prior:])) == n && bytes.Equal(value[prior+field:prior+field+n], column) {
 				return false
 			}
 		}
+		if field == jsonColumnPatchFieldBytes {
+			n += int(binary.LittleEndian.Uint32(value[off+2:]))
+		}
+		off = start + n
 	}
 	return true
 }
 
-// ValidJSONInt64Delta accepts JID1, JID2, or JCP1 apply-time JSON patch
-// descriptors. It rejects duplicate column names so command evaluation never
-// depends on descriptor order.
+// ValidJSONInt64Delta accepts JID1 increments and JCP1 replacements.
 func ValidJSONInt64Delta(value []byte) bool {
-	if _, _, ok := OpenJSONInt64Delta(value); ok {
+	if _, ok := OpenJSONInt64Deltas(value); ok {
 		return true
 	}
-	if patchIter, ok := OpenJSONColumnPatch(value); ok {
-		return checkUniqueColumns(patchIter.Remaining(), value, func() (int, int, bool) {
-			if !patchIter.valid || patchIter.remaining == 0 {
-				return 0, 0, false
-			}
-			off := patchIter.offset
-			colLen := int(binary.LittleEndian.Uint16(value[off : off+2]))
-			valLen := int(binary.LittleEndian.Uint32(value[off+2 : off+6]))
-			colStart := off + jsonColumnPatchFieldBytes
-			patchIter.offset = colStart + colLen + valLen
-			patchIter.remaining--
-			return colStart, colLen, true
-		})
-	}
-	iterator, ok := OpenJSONInt64Deltas(value)
-	if !ok {
-		return false
-	}
-	return checkUniqueColumns(iterator.Remaining(), value, func() (int, int, bool) {
-		if !iterator.valid || iterator.remaining == 0 {
-			return 0, 0, false
-		}
-		off := iterator.offset
-		colLen := int(binary.LittleEndian.Uint16(value[off : off+2]))
-		colStart := off + jsonInt64DeltaFieldBytes
-		iterator.offset = colStart + colLen
-		iterator.remaining--
-		return colStart, colLen, true
-	})
+	_, ok := OpenJSONColumnPatch(value)
+	return ok
 }

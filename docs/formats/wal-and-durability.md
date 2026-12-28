@@ -12,7 +12,7 @@ checksum-authenticated record violates framing or semantic invariants.
 
 This chapter specifies the on-disk layouts, integrity rules, durability
 barriers, recovery state machines, and hard limits verified at repository
-revision `8536349d4`. For base Format 0 data pages and root slots, see
+revision `fbc9715d1`. For base Format 0 data pages and root slots, see
 [Format 0 on disk](../format.md). For sibling subsystems, see
 [Storage leaves](storage-leaves.md), [Indexes](indexes.md),
 [Distributed and replication](distributed-and-replication.md), and

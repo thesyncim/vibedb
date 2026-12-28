@@ -53,7 +53,7 @@ func (p *parser) parseExecuteCommand(cursor bool) (stmtNode, error) {
 				if name.kind != tokIdent {
 					return nil, fmt.Errorf("%w: expected EXECUTE INTO target", ErrCompile)
 				}
-				targets = append(targets, strings.ToLower(name.lit))
+				targets = append(targets, p.names.lower(name.lit))
 				sep, err := p.l.peek()
 				if err != nil {
 					return nil, err

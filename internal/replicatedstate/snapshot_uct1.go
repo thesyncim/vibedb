@@ -3,9 +3,9 @@ package replicatedstate
 import (
 	"encoding/binary"
 	"fmt"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/codec"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -24,8 +24,19 @@ type SnapshotUCT1Scratch struct {
 	encoded []byte
 }
 
-var snapshotUCT1Pool = sync.Pool{
-	New: func() any { return new(SnapshotUCT1Scratch) },
+const snapshotMaxPooledRows = 16 << 10
+
+var snapshotUCT1Pool = memlife.NewPool(nil, (*SnapshotUCT1Scratch).reset)
+
+func (sc *SnapshotUCT1Scratch) reset() bool {
+	// Codec internals can borrow a frame even on error. Keep them within
+	// one artifact, reusing their workspace across all of its chunks.
+	*sc = SnapshotUCT1Scratch{
+		keys:    memlife.ResetSlice(sc.keys[:cap(sc.keys)], snapshotMaxPooledRows),
+		vals:    memlife.ResetSlice(sc.vals[:cap(sc.vals)], snapshotMaxPooledRows),
+		encoded: memlife.ReuseBytes(sc.encoded, snapshotMaxPooledBytes),
+	}
+	return true
 }
 
 func isSnapshotUCT1Frame(frame []byte) bool {
@@ -41,8 +52,8 @@ func isSnapshotUCT1Frame(frame []byte) bool {
 // to dst[:0]. Keys and values are encoded as a 2-column UnifiedBytes table so
 // UCT1 races CTR1, XCR1, and Raw automatically with dual Castagnoli CRC32C.
 func EncodeSnapshotChunkUCT1(dst, rawChunkPayload []byte, rows uint32, sc *SnapshotUCT1Scratch) ([]byte, error) {
-	if rows == 0 {
-		return dst[:0], fmt.Errorf("%w: uct1 empty chunk", ErrSnapshotArtifact)
+	if rows == 0 || uint64(rows) > uint64(len(rawChunkPayload)/(snapshotArtifactRowHeaderBytes+2)) {
+		return dst[:0], fmt.Errorf("%w: uct1 row count", ErrSnapshotArtifact)
 	}
 	if sc == nil {
 		sc = new(SnapshotUCT1Scratch)

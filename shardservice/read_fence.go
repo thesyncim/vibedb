@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sys/cpu"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -61,7 +62,7 @@ type readFenceSet struct {
 	// Per-stripe active fast-path writer counts, padded to avoid false sharing.
 	stripes    [readFenceStripes]readFenceStripe
 	stripeNext atomic.Uint64
-	stripePool sync.Pool
+	stripePool memlife.Pool[readFenceStripe]
 
 	mu        sync.Mutex
 	active    map[distributedtxn.ID]readFence
@@ -77,17 +78,13 @@ func newReadFenceSet(limit int) *readFenceSet {
 	f := &readFenceSet{
 		active: make(map[distributedtxn.ID]readFence), changed: make(chan struct{}), limit: limit,
 	}
+	f.stripePool = memlife.NewPool(func() *readFenceStripe {
+		return &f.stripes[f.stripeNext.Add(1)&readFenceStripeMask]
+	}, nil)
 	for i := range f.stripes {
 		f.stripes[i].idx = uint64(i)
 	}
 	return f
-}
-
-func (f *readFenceSet) getStripe() *readFenceStripe {
-	if s, ok := f.stripePool.Get().(*readFenceStripe); ok && s != nil {
-		return s
-	}
-	return &f.stripes[f.stripeNext.Add(1)&readFenceStripeMask]
 }
 
 func (f *readFenceSet) fastWriterCount() int64 {
@@ -231,7 +228,7 @@ func (f *readFenceSet) enterWrite(
 		return 0, distributedtxn.ErrJournalClosed
 	}
 	if mode == 0 {
-		stripe := f.getStripe()
+		stripe := f.stripePool.Get()
 		stripe.count.Add(1)
 		if f.mode.Load() == 0 {
 			idx := stripe.idx

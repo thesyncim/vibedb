@@ -80,26 +80,24 @@ func newFusedTestSession(t *testing.T, srv *Server, typed bool) (*session, *x5Co
 	t.Cleanup(func() { _ = sqlSess.Close() })
 	conn := &x5CountingConn{}
 	s := &session{
-		server:       srv,
-		sql:          sqlSess,
-		user:         "alice",
-		database:     "appdb",
-		typedResults: typed,
-		statements:   make(map[string]*prepared),
-		portals:      make(map[string]*portal),
+		server:          srv,
+		sql:             sqlSess,
+		user:            "alice",
+		database:        "appdb",
+		sessionSettings: sessionSettings{typedResults: typed},
 	}
 	s.setTransport(conn)
 	t.Cleanup(func() {
-		if p := s.unnamedPortal; p != nil {
+		if p := s.portals.unnamed; p != nil {
 			p.release()
 		}
-		for _, p := range s.portals {
+		for _, p := range s.portals.eachNamed {
 			p.release()
 		}
-		if st := s.unnamedStmt; st != nil {
+		if st := s.statements.unnamed; st != nil {
 			st.release()
 		}
-		for _, st := range s.statements {
+		for _, st := range s.statements.eachNamed {
 			st.release()
 		}
 	})
@@ -500,13 +498,11 @@ func BenchmarkFusedBESvsUnfused(b *testing.B) {
 	defer sqlSess.Close()
 	conn := &x5CountingConn{}
 	s := &session{
-		server:       srv,
-		sql:          sqlSess,
-		user:         "alice",
-		database:     "appdb",
-		typedResults: true,
-		statements:   make(map[string]*prepared),
-		portals:      make(map[string]*portal),
+		server:          srv,
+		sql:             sqlSess,
+		user:            "alice",
+		database:        "appdb",
+		sessionSettings: sessionSettings{typedResults: true},
 	}
 	s.setTransport(conn)
 
@@ -640,13 +636,11 @@ func TestFusedBindExecuteSyncDirectDML(t *testing.T) {
 	defer sqlSess.Close()
 	conn := &x5CountingConn{}
 	s := &session{
-		server:       srv,
-		sql:          sqlSess,
-		user:         "alice",
-		database:     "test",
-		typedResults: true,
-		statements:   make(map[string]*prepared),
-		portals:      make(map[string]*portal),
+		server:          srv,
+		sql:             sqlSess,
+		user:            "alice",
+		database:        "test",
+		sessionSettings: sessionSettings{typedResults: true},
 	}
 	s.setTransport(conn)
 

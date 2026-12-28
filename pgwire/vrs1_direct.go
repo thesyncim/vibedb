@@ -1,9 +1,9 @@
 package pgwire
 
 import (
-	"sync"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
 )
@@ -15,12 +15,15 @@ type directPGv3Flusher struct {
 	fn   func([]byte) error
 }
 
-var directPGv3FlusherPool = sync.Pool{
-	New: func() any {
-		f := new(directPGv3Flusher)
-		f.fn = f.flush
-		return f
-	},
+var directPGv3FlusherPool = memlife.NewPool(func() *directPGv3Flusher {
+	f := new(directPGv3Flusher)
+	f.fn = f.flush
+	return f
+}, (*directPGv3Flusher).resetForPool)
+
+func (f *directPGv3Flusher) resetForPool() bool {
+	*f = directPGv3Flusher{fn: f.fn}
+	return true
 }
 
 func (f *directPGv3Flusher) flush(buf []byte) error {
@@ -53,10 +56,9 @@ func (s *session) tryExecuteDirectPGv3(p *portal, kind sqlast.Kind, limit int32)
 	}
 	s.invalidateRuntimePortals(p)
 
-	f := directPGv3FlusherPool.Get().(*directPGv3Flusher)
+	f := directPGv3FlusherPool.Get()
 	f.s = s
 	f.p = p
-	f.sent = false
 
 	w := s.w
 	base := len(w.out)
@@ -69,9 +71,6 @@ func (s *session) tryExecuteDirectPGv3(p *portal, kind sqlast.Kind, limit int32)
 		f.fn,
 	)
 	sentAny := f.sent
-	f.s = nil
-	f.p = nil
-	f.sent = false
 	directPGv3FlusherPool.Put(f)
 
 	w.out = written

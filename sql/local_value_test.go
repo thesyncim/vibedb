@@ -28,3 +28,16 @@ func TestCallsFunction(t *testing.T) {
 		}
 	}
 }
+
+func TestMixedCaseFunctionNamesZeroAlloc(t *testing.T) {
+	if n := testing.AllocsPerRun(100, func() {
+		if CallsFunction("LoWeR('text')") != "lower" || LocalValue("ClOcK_TiMeStAmP()") != "clock_timestamp" {
+			t.Fatal("mixed-case function recognition failed")
+		}
+	}); n != 0 {
+		t.Fatalf("function recognition allocated %v times", n)
+	}
+	if got := CallsFunction(`"ÄÖİ"(1)`); got != "äöi" {
+		t.Fatalf("Unicode function spelling = %q", got)
+	}
+}

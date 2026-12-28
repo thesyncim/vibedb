@@ -41,7 +41,7 @@ func TestSnapshotArtifactCaptureBoundProfilesPreserveResumeAndBase(t *testing.T)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got, err := validateSnapshotArtifactCursor(cursor, nil); err != nil || got != limit {
+				if got, err := cursor.validate(nil); err != nil || got != limit {
 					t.Fatalf("persisted cursor changed ceiling: %d %v", got, err)
 				}
 				resumed, _, err := ContinueSnapshotArtifact(bytes.NewReader(artifact[cursor.Offset():]), cursor, SnapshotArtifactCallbacks{})

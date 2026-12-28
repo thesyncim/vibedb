@@ -55,7 +55,7 @@ func (f *FrameEncoder) EncodeReplicatedResponse(w io.Writer, response *Replicate
 		} else {
 			payload = response.Completion
 		}
-		scratch := replicatedBorrowedScratchPool.Get().(*replicatedBorrowedScratch)
+		scratch := replicatedBorrowedScratchPool.Get()
 		e := encbuf{b: scratch.bytes[:5]}
 		e.u8(replicatedWireVersion)
 		e.replicatedResponsePrefix(response)

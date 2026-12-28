@@ -35,7 +35,6 @@ var (
 
 type fusedBESFlusher struct {
 	s           *session
-	sent        bool
 	fn          func([]byte) error
 	resultFmts  [pgMaxBindParamSpans]int16
 	dmlParams   [pipeDMLMaxBatch][2]int64
@@ -43,6 +42,7 @@ type fusedBESFlusher struct {
 	dmlErrs     [pipeDMLMaxBatch]error
 	insRows     [pipeDMLMaxBatch]sqldriver.DirectInsertRow
 	binHdr      [23]byte
+	sent        bool
 }
 
 func (f *fusedBESFlusher) reset() {
@@ -97,8 +97,8 @@ func appendFusedCommandCompleteCount(dst []byte, prefix string, count int64) []b
 }
 
 func (s *session) replaceUnnamedPortal() {
-	if old := s.unnamedPortal; old != nil {
-		s.deletePortal("")
+	if old := s.portals.unnamed; old != nil {
+		s.portals.delete("")
 		s.portalBytes -= old.retainedBytes
 		s.recyclePortal(old)
 	}
@@ -134,11 +134,7 @@ func (s *session) resolveFusedSelectStmt(
 		stmt, dw = cachedStmt, cachedDW
 	} else {
 		var found bool
-		if view.stmtLen == 0 {
-			stmt, found = s.unnamedStmt, s.unnamedStmt != nil
-		} else {
-			stmt, found = s.statements[string(name)]
-		}
+		stmt, found = s.statements.getBytes(name)
 		if !found || stmt == nil || stmt.runtime == nil ||
 			len(stmt.directColOIDs) == 0 || !stmt.runtime.ReturnsRows() ||
 			stmt.runtime.Kind() != sqlast.KindSelect {

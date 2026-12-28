@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"io"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/distributedagg"
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
-var exchangeDecoders = sync.Pool{New: func() any { return new(colwire.Decoder) }}
+var exchangeDecoders = memlife.NewPool(nil, func(d *colwire.Decoder) bool {
+	keep := poolResultShape(d.Rows(), d.Columns())
+	d.Release()
+	return keep
+})
 
 // executeExchangeReduce drains one hash partition, combines equal grouped
 // partials locally, and transfers the final rows into a second local mailbox.
@@ -49,11 +53,8 @@ func (c *shardConn) executeExchangeReduce(
 	if err != nil {
 		return reducerError(err)
 	}
-	decoder := exchangeDecoders.Get().(*colwire.Decoder)
-	defer func() {
-		decoder.Release()
-		exchangeDecoders.Put(decoder)
-	}()
+	decoder := exchangeDecoders.Get()
+	defer exchangeDecoders.Put(decoder)
 	var rows colwire.Rows
 	for {
 		batch, pullErr := input.Pull(ctx)

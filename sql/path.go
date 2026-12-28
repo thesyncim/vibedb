@@ -190,6 +190,6 @@ func appendPointerToken(dst []byte, key string) []byte {
 // variable. It compares the parsed segments rather than the rendered specs so
 // it needs no buffer, which matters because the GROUP BY, ORDER BY, and HAVING
 // checks call it once per pair.
-func sameSpec(a, b *PathExpr) bool {
+func (a *PathExpr) sameSpec(b *PathExpr) bool {
 	return a == b || a != nil && b != nil && a.Source == b.Source && slices.Equal(a.Segments, b.Segments)
 }

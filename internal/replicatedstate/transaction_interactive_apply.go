@@ -72,7 +72,7 @@ func (m *Machine) planInteractiveCoordinatorBegin(
 		PrepareResultCode:    ResultApplied,
 		ResidentControlBytes: controlBytes, ResidentPayloadBytes: payloadBytes,
 	}
-	stampTransactionWitness(&durableControl, control, commandDigest, applied, ResultApplied)
+	durableControl.stampWitness(control, commandDigest, applied, ResultApplied)
 	encodedControl, err := AppendTransactionControl(nil, durableControl)
 	if err != nil {
 		return transactionCommandPlan{}, err
@@ -129,7 +129,7 @@ func (m *Machine) planInteractiveCoordinatorLease(
 		existing.State = uint8(distributedtxn.CoordinatorAborted)
 		existing.CoordinatorDecision = distributedtxn.CoordinatorAborted
 		existing.Revision++
-		stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
+		existing.stampWitness(control, commandDigest, applied, ResultApplied)
 		encoded, err := AppendTransactionControl(nil, existing)
 		if err != nil {
 			return transactionCommandPlan{}, err
@@ -159,7 +159,7 @@ func (m *Machine) planInteractiveCoordinatorLease(
 	// the record was staging.
 	existing.BeginWall = max(existing.BeginWall, control.BeginWall)
 	existing.Revision++
-	stampTransactionWitness(&existing, control, commandDigest, applied, ResultApplied)
+	existing.stampWitness(control, commandDigest, applied, ResultApplied)
 	encoded, err := AppendTransactionControl(nil, existing)
 	if err != nil {
 		return transactionCommandPlan{}, err

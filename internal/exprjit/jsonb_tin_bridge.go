@@ -31,26 +31,26 @@ const (
 
 // JSONBPredicate describes one predicate fused into a verified exprjit Program.
 type JSONBPredicate struct {
-	Kind      JSONBPredicateKind
 	Slots     []uint8 // posting bitset slots (0..MaxBitsets-1) for Bitset* kinds
-	Col       uint8   // column index (0..MaxCols-1) for shredded/extracted predicates
+	PrefixVal string
 	IntVal    int64
 	IntLo     int64
 	IntHi     int64
 	F64Lo     float64
 	F64Hi     float64
-	PrefixVal string
-	Negate    bool // wrap predicate result in SQL 3VL NOT
+	Kind      JSONBPredicateKind
+	Col       uint8 // column index (0..MaxCols-1) for shredded/extracted predicates
+	Negate    bool  // wrap predicate result in SQL 3VL NOT
 }
 
 // IndexedJSONBSpec describes a fused multi-bitset JSONB query and its sink.
 type IndexedJSONBSpec struct {
-	NumCols    int
-	DocIDCol   uint8 // int64 doc/row ID column probed against EvalInput.Bitsets
 	Predicates []JSONBPredicate
-	Sink       SinkKind // SinkCount, SinkFilterIndices, SinkFilterBitmask, SinkSumI64, SinkHashGroupSum
+	NumCols    int
 	ValueCol   int      // int64 value column for SinkSumI64 / SinkHashGroupSum (-1 if unused)
 	GroupCol   int      // int64 group column for SinkHashGroupSum (-1 if unused)
+	DocIDCol   uint8    // int64 doc/row ID column probed against EvalInput.Bitsets
+	Sink       SinkKind // SinkCount, SinkFilterIndices, SinkFilterBitmask, SinkSumI64, SinkHashGroupSum
 }
 
 // BM25TermSpec describes one inverted-index term fused into a BM25 Top-K program.

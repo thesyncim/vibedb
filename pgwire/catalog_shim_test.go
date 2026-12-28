@@ -549,11 +549,9 @@ func TestCatalogShimPresenceDoesNotChangeSuccessfulQueryAllocations(t *testing.T
 		t.Fatalf("NewSession: %v", err)
 	}
 	s := &session{
-		database:   "app",
-		user:       "tester",
-		statements: map[string]*prepared{},
-		portals:    map[string]*portal{},
-		sql:        &embeddedSession{runtime},
+		database: "app",
+		user:     "tester",
+		sql:      &embeddedSession{runtime},
 	}
 	s.w = newWriter(io.Discard, 16<<10)
 	t.Cleanup(s.release)

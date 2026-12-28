@@ -417,8 +417,8 @@ func (m *Machine) planBundleCommandUnaccounted(
 			if scratch != nil {
 				descriptors = scratch.descriptors
 			}
-			plan.dataChainDigest, planErr = dataChainTransitionDigest(
-				m.dataChainHash, plan.dataChainDigest, relation.contract,
+			plan.dataChainDigest, planErr = m.dataChainHash.transitionDigest(
+				plan.dataChainDigest, relation.contract,
 				m.bundlePlan[start:], descriptors,
 			)
 			if planErr != nil {

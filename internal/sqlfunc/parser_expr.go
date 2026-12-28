@@ -174,7 +174,10 @@ func (p *parser) parseComparison() (exprNode, error) {
 		}
 
 		if pk.isKeyword("LIKE") || pk.isKeyword("ILIKE") {
-			kw := strings.ToUpper(pk.lit)
+			kw := "LIKE"
+			if pk.isKeyword("ILIKE") {
+				kw = "ILIKE"
+			}
 			_, _ = p.l.next()
 			right, err := p.parseConcat()
 			if err != nil {
@@ -483,21 +486,20 @@ func (p *parser) parsePrimary() (exprNode, error) {
 
 	case tokIdent:
 		if !tok.quoted {
-			upper := strings.ToUpper(tok.lit)
-			switch upper {
-			case "NULL":
+			switch {
+			case tok.isKeyword("NULL"):
 				return &litExpr{kind: KindNull}, nil
-			case "TRUE":
+			case tok.isKeyword("TRUE"):
 				return &litExpr{kind: KindBool, b: true}, nil
-			case "FALSE":
+			case tok.isKeyword("FALSE"):
 				return &litExpr{kind: KindBool, b: false}, nil
-			case "CASE":
+			case tok.isKeyword("CASE"):
 				return p.parseCaseExpr()
-			case "CAST":
+			case tok.isKeyword("CAST"):
 				return p.parseCastFuncExpr()
-			case "COALESCE":
+			case tok.isKeyword("COALESCE"):
 				return p.parseCoalesceExpr()
-			case "TRIM":
+			case tok.isKeyword("TRIM"):
 				pk, err := p.l.peek()
 				if err != nil {
 					return nil, err
@@ -505,7 +507,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 				if pk.kind == tokLParen {
 					return p.parseTrimExpr()
 				}
-			case "SUBSTRING":
+			case tok.isKeyword("SUBSTRING"):
 				pk, err := p.l.peek()
 				if err != nil {
 					return nil, err
@@ -513,7 +515,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 				if pk.kind == tokLParen {
 					return p.parseSubstringExpr()
 				}
-			case "POSITION":
+			case tok.isKeyword("POSITION"):
 				pk, err := p.l.peek()
 				if err != nil {
 					return nil, err
@@ -540,7 +542,7 @@ func (p *parser) parsePrimary() (exprNode, error) {
 				return nil, err
 			}
 			if lp.kind != tokLParen {
-				return &identExpr{name: strings.ToLower(tok.lit + "." + fnTok.lit)}, nil
+				return &identExpr{name: p.names.qualified(tok.lit, fnTok.lit)}, nil
 			}
 			_, _ = p.l.next()
 			args, err := p.parseCallArgs()
@@ -548,8 +550,8 @@ func (p *parser) parsePrimary() (exprNode, error) {
 				return nil, err
 			}
 			return &callExpr{
-				schema: strings.ToLower(tok.lit),
-				name:   strings.ToLower(fnTok.lit),
+				schema: p.names.lower(tok.lit),
+				name:   p.names.lower(fnTok.lit),
 				args:   args,
 			}, nil
 		}
@@ -560,11 +562,11 @@ func (p *parser) parsePrimary() (exprNode, error) {
 				return nil, err
 			}
 			return &callExpr{
-				name: strings.ToLower(tok.lit),
+				name: p.names.lower(tok.lit),
 				args: args,
 			}, nil
 		}
-		return &identExpr{name: strings.ToLower(tok.lit)}, nil
+		return &identExpr{name: p.names.lower(tok.lit)}, nil
 
 	default:
 		return nil, fmt.Errorf("%w: unexpected token %q in expression", ErrCompile, tok.raw)

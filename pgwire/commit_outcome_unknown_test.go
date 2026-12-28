@@ -137,7 +137,7 @@ func TestCommitOutcomeUnknownExtendedRecoveryWaitsForSyncAndReusesSession(t *tes
 	if err := s.extended(msgParse); err != nil {
 		t.Fatalf("discard Parse before Sync: %v", err)
 	}
-	if _, exists := s.statements["must_be_discarded"]; exists {
+	if _, exists := s.statements.get("must_be_discarded"); exists {
 		t.Fatal("extended error state executed a Parse before Sync")
 	}
 	if err := s.finishExtendedBatch(); err != nil {

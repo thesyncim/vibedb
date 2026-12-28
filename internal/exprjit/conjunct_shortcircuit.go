@@ -26,7 +26,7 @@ type conjunctPlan struct {
 // FilterNode is an OpAnd chain of at least 2 predicates and the sink supports
 // skipping false rows cleanly. Returns nil when the program should stay on the
 // existing branchless emitter.
-func buildConjunctPlan(p *Program) *conjunctPlan {
+func (p *Program) buildConjunctPlan() *conjunctPlan {
 	if p == nil || p.FilterNode < 0 || p.FilterNode >= len(p.Nodes) {
 		return nil
 	}

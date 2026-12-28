@@ -262,8 +262,8 @@ func (m *Machine) BuildBundleSnapshotBase() (
 		if !exists || snapshot == nil || snapshot.Generation() == 0 {
 			return nil, SnapshotArtifactManifest{}, m.fail(ErrInconsistentSnapshot)
 		}
-		digest, _, digestErr := openedRelationImageDigest(
-			relation, snapshot, state.Binding.OwnedRange,
+		digest, _, digestErr := relation.imageDigest(
+			snapshot, state.Binding.OwnedRange,
 		)
 		if digestErr != nil {
 			return nil, SnapshotArtifactManifest{}, m.fail(digestErr)
@@ -551,7 +551,7 @@ func validateBundleSnapshotManifest(manifest SnapshotArtifactManifest) error {
 	var rows uint64
 	for i := range manifest.Relations {
 		relation := &manifest.Relations[i]
-		if !validSnapshotRelation(relation, i) ||
+		if !relation.validAt(i) ||
 			bytes.Equal(relation.Table, []byte(systemTableName)) ||
 			relation.ImageDigest == ([sha256.Size]byte{}) || rows > math.MaxUint64-relation.Rows {
 			return fmt.Errorf("%w: bundle relation %d", ErrSnapshotBase, i+1)

@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/thesyncim/vibedb/internal/exchange"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/netpoll"
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -23,7 +23,7 @@ type repartitionPeerSink struct {
 	encs []FrameEncoder
 }
 
-func newRepartitionPeerSink(server *Server, request RepartitionRequest) (*repartitionPeerSink, error) {
+func (server *Server) newRepartitionPeerSink(request RepartitionRequest) (*repartitionPeerSink, error) {
 	if server == nil || !request.canonical() {
 		return nil, errBadRepartition
 	}
@@ -103,9 +103,10 @@ func (s *repartitionPeerSink) Push(ctx context.Context, partition uint32, batch 
 	return nil
 }
 
-var exchangeCancelDonePool = sync.Pool{
-	New: func() any { return make(chan struct{}, 1) },
-}
+var exchangeCancelDonePool = memlife.NewPool(func() *chan struct{} {
+	done := make(chan struct{}, 1)
+	return &done
+}, nil)
 
 func roundTripExchangePeer(ctx context.Context, conn net.Conn, enc *FrameEncoder, req *ShardRequest) error {
 	if ctx == nil {
@@ -119,14 +120,14 @@ func roundTripExchangePeer(ctx context.Context, conn net.Conn, enc *FrameEncoder
 	// A context that can never be done (notably the Background default
 	// above) needs no trip arm at all.
 	if ctx.Done() != nil {
-		done := exchangeCancelDonePool.Get().(chan struct{})
+		done := exchangeCancelDonePool.Get()
 		stop := context.AfterFunc(ctx, func() {
 			_ = conn.SetDeadline(time.Now())
-			done <- struct{}{}
+			*done <- struct{}{}
 		})
 		defer func() {
 			if !stop() {
-				<-done
+				<-*done
 			}
 			exchangeCancelDonePool.Put(done)
 		}()

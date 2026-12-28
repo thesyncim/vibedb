@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibejson/x/byteview"
 )
 
 const snapshotFormatVersion = 1
@@ -153,7 +154,7 @@ func (r *Registry) Register(spec FuncSpec) (*CompiledFunc, error) {
 	if err != nil {
 		return nil, err
 	}
-	attachRegistry(fn, r)
+	fn.attachRegistry(r)
 
 	var keyBuf [128]byte
 	key := encodeFuncKey(keyBuf[:], fn.spec.Schema, fn.spec.Name)
@@ -227,12 +228,11 @@ func (r *Registry) Drop(name string, arity int) error {
 // DropIfExists removes a registered function overload (or all overloads when
 // arity < 0) and reports whether any function was removed.
 func (r *Registry) DropIfExists(name string, arity int) bool {
-	schema, fnName := splitNormalizeName(name)
-	if fnName == "" {
+	var buf [128]byte
+	key := lookupFuncKey(buf[:], name)
+	if key == nil {
 		return false
 	}
-	var keyBuf [128]byte
-	key := encodeFuncKey(keyBuf[:], schema, fnName)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -270,23 +270,28 @@ func (r *Registry) DropIfExists(name string, arity int) bool {
 // argument arity. Exact arity matches take precedence; if none exists, the
 // overload with default parameters covering arity (smallest maxArgs) is returned.
 func (r *Registry) Lookup(name string, arity int) (*CompiledFunc, bool) {
-	schema, fnName := splitNormalizeName(name)
-	if fnName == "" {
+	var buf [128]byte
+	key := lookupFuncKey(buf[:], name)
+	if key == nil {
 		return nil, false
 	}
-	return r.lookupNormalized(schema, fnName, arity)
+	return r.lookupKey(key, arity)
 }
 
 func (r *Registry) lookupNormalized(schema, name string, arity int) (*CompiledFunc, bool) {
 	if schema == "" {
 		schema = "public"
 	}
+	var buf [128]byte
+	return r.lookupKey(encodeFuncKey(buf[:], schema, name), arity)
+}
+
+func (r *Registry) lookupKey(key []byte, arity int) (*CompiledFunc, bool) {
 	snap := r.snap.Load()
 	if snap == nil {
 		return nil, false
 	}
-	var keyBuf [128]byte
-	rng, ok := snap.byName.Get(encodeFuncKey(keyBuf[:], schema, name))
+	rng, ok := snap.byName.Get(key)
 	if !ok {
 		return nil, false
 	}
@@ -314,7 +319,7 @@ func (r *Registry) lookupNormalized(schema, name string, arity int) (*CompiledFu
 }
 
 // EvalInto looks up (name, len(args)) and executes it using scratch at
-// 0 B/op, 0 allocs/op on warm calls when name is already lowercase.
+// 0 B/op, 0 allocs/op on warm calls for ordinary ASCII identifiers.
 func (r *Registry) EvalInto(name string, args []Value, scratch *EvalScratch) (Value, error) {
 	fn, ok := r.Lookup(name, len(args))
 	if !ok {
@@ -436,7 +441,7 @@ func (r *Registry) Load(path string) error {
 		if err != nil {
 			return fmt.Errorf("sqlfunc: compile snapshot entry %d (%s): %w", i, spec.Name, err)
 		}
-		attachRegistry(fn, r)
+		fn.attachRegistry(r)
 		key := encodeFuncKey(keyBuf[:], fn.spec.Schema, fn.spec.Name)
 		if gIdx, ok := newIndex.Get(key); ok {
 			g := &newGroups[gIdx]
@@ -477,7 +482,7 @@ func sortFuncsByArity(fns []*CompiledFunc) {
 	})
 }
 
-func attachRegistry(fn *CompiledFunc, r *Registry) {
+func (fn *CompiledFunc) attachRegistry(r *Registry) {
 	fn.reg = r
 	for _, def := range fn.defaults {
 		if def != nil {
@@ -486,43 +491,29 @@ func attachRegistry(fn *CompiledFunc, r *Registry) {
 	}
 }
 
-// splitNormalizeName splits "foo" or "public.foo" into lowercase (schema, name).
-// Fast path executes with 0 allocations when raw is already lowercase and
-// contains no quotes or surrounding whitespace.
-func splitNormalizeName(raw string) (schema, name string) {
-	needsNorm := false
-	dot := -1
+// lookupFuncKey borrows the folded text only until encodeFuncKey copies
+// the two unquoted components to dst.
+func lookupFuncKey(dst []byte, raw string) []byte {
+	raw = strings.TrimSpace(raw)
+	var folded [128]byte
 	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		if c == '.' && dot < 0 {
-			dot = i
-			continue
-		}
-		if (c >= 'A' && c <= 'Z') || c == '"' || c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-			needsNorm = true
+		if c := raw[i]; c >= 'A' && c <= 'Z' || c >= 0x80 {
+			raw = byteview.String(appendLowerUTF8(folded[:0], byteview.Bytes(raw)))
 			break
 		}
 	}
-	if !needsNorm {
-		if dot < 0 {
-			return "public", raw
-		}
-		s := raw[:dot]
-		n := raw[dot+1:]
-		if s == "" {
-			s = "public"
-		}
-		return s, n
+	schema, name, qualified := strings.Cut(raw, ".")
+	if qualified {
+		schema = unquoteIdent(strings.TrimSpace(schema))
+		name = strings.TrimSpace(name)
+	} else {
+		schema, name = "", raw
 	}
-
-	s := strings.TrimSpace(raw)
-	if d := strings.IndexByte(s, '.'); d >= 0 {
-		schema = strings.ToLower(unquoteIdent(strings.TrimSpace(s[:d])))
-		name = strings.ToLower(unquoteIdent(strings.TrimSpace(s[d+1:])))
-		if schema == "" {
-			schema = "public"
-		}
-		return schema, name
+	if schema == "" {
+		schema = "public"
 	}
-	return "public", strings.ToLower(unquoteIdent(s))
+	if name = unquoteIdent(name); name == "" {
+		return nil
+	}
+	return encodeFuncKey(dst, schema, name)
 }

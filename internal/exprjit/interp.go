@@ -16,6 +16,10 @@ func EvalInterpreted(p *Program, in *EvalInput, res *EvalResult) error {
 	if in.RowCount == 0 {
 		return nil
 	}
+	return p.evalRows(in, res)
+}
+
+func (p *Program) evalRows(in *EvalInput, res *EvalResult) error {
 	var vals [MaxOps]int64
 	var nulls [MaxOps]bool
 	nodes := p.Nodes

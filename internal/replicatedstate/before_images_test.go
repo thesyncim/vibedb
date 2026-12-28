@@ -47,8 +47,8 @@ func (w *beforeImageWindow) segmentCount() int {
 func TestBeforeImagePoolReclaimsTheOldestSegmentAnywhere(t *testing.T) {
 	// A 42-byte record: three fill a 128-byte segment; the pool has four.
 	pool := newBeforeImagePool(4*(128+4*beforeImageIndexCapacity(128)), 128)
-	hot := newBeforeImageWindow(pool, beforeImageTS(1))
-	other := newBeforeImageWindow(pool, beforeImageTS(1))
+	hot := pool.newWindow(beforeImageTS(1))
+	other := pool.newWindow(beforeImageTS(1))
 	wall := int64(10)
 	appendTo := func(window *beforeImageWindow, key byte) {
 		t.Helper()
@@ -118,7 +118,7 @@ func windowLookup(t *testing.T, window *beforeImageWindow, relation replication.
 // later record carries a lower timestamp, and per relation.
 func TestBeforeImageWindowUndoesInApplyOrderAcrossSegments(t *testing.T) {
 	pool := newBeforeImagePool(8*(256+4*beforeImageIndexCapacity(256)), 256)
-	window := newBeforeImageWindow(pool, beforeImageTS(1))
+	window := pool.newWindow(beforeImageTS(1))
 	appendOK := func(ts int64, relation replication.RelationID, key, before string, found bool) {
 		t.Helper()
 		if !window.appendForTest(beforeImageTS(ts), uint64(ts), relation, []byte(key), []byte(before), found) {
@@ -170,7 +170,7 @@ func TestBeforeImageWindowUndoesInApplyOrderAcrossSegments(t *testing.T) {
 func TestBeforeImageWindowFloorIsTheLargestEvictedTimestamp(t *testing.T) {
 	// A 42-byte record: three fill a 128-byte segment.
 	pool := newBeforeImagePool(2*(128+4*beforeImageIndexCapacity(128)), 128)
-	window := newBeforeImageWindow(pool, beforeImageTS(1))
+	window := pool.newWindow(beforeImageTS(1))
 	for i, ts := range []int64{90, 40, 50, 100, 101, 102} {
 		if !window.appendForTest(beforeImageTS(ts), uint64(i+1), 1, []byte{'a' + byte(i)}, []byte("0123456789"), true) {
 			t.Fatal("append refused")
@@ -195,7 +195,7 @@ func TestBeforeImageWindowFloorIsTheLargestEvictedTimestamp(t *testing.T) {
 // once and reaches the pool only when its last reader unpins it.
 func TestBeforeImageWindowPinnedSegmentReturnsOnUnpin(t *testing.T) {
 	pool := newBeforeImagePool(1*(128+4*beforeImageIndexCapacity(128)), 128)
-	window := newBeforeImageWindow(pool, beforeImageTS(1))
+	window := pool.newWindow(beforeImageTS(1))
 	if !window.appendForTest(beforeImageTS(10), 1, 1, []byte("a"), []byte("0123456789"), true) {
 		t.Fatal("append refused")
 	}
@@ -232,7 +232,7 @@ func TestBeforeImageWindowPinnedSegmentReturnsOnUnpin(t *testing.T) {
 
 func TestBeforeImageWindowOversizedRecordResetsTheFloor(t *testing.T) {
 	pool := newBeforeImagePool(2*(128+4*beforeImageIndexCapacity(128)), 128)
-	window := newBeforeImageWindow(pool, beforeImageTS(1))
+	window := pool.newWindow(beforeImageTS(1))
 	changes := []finalMutation{
 		{key: []byte("small"), before: []byte("x"), flags: finalMutationBeforeFound},
 		{key: []byte("large"), before: bytes.Repeat([]byte("y"), 200), flags: finalMutationBeforeFound},
@@ -252,7 +252,7 @@ func TestBeforeImageWindowWarmAppendDoesNotAllocate(t *testing.T) {
 		t.Skip("the race detector instruments allocations")
 	}
 	pool := newBeforeImagePool(4*(4096+4*beforeImageIndexCapacity(4096)), 4096)
-	window := newBeforeImageWindow(pool, beforeImageTS(1))
+	window := pool.newWindow(beforeImageTS(1))
 	before := bytes.Repeat([]byte("v"), 256)
 	key := []byte("warm-key")
 	wall := int64(10)
@@ -587,9 +587,9 @@ func TestAsOfArmedApplyAddsNoAllocation(t *testing.T) {
 	}
 }
 
-// warmBeforeImagePool creates every segment of pool up front, so a
+// warm creates every segment of pool up front, so a
 // benchmark's allocations are those of its steady state.
-func warmBeforeImagePool(pool *beforeImagePool) *beforeImagePool {
+func (pool *beforeImagePool) warm() *beforeImagePool {
 	segments := make([]*beforeImageSegment, 0, pool.maxSegments)
 	for segment := pool.get(); segment != nil; segment = pool.get() {
 		segments = append(segments, segment)
@@ -603,10 +603,10 @@ func warmBeforeImagePool(pool *beforeImagePool) *beforeImagePool {
 // armBenchmarkWindow arms machine on a warm pool of four 256 KiB segments.
 func armBenchmarkWindow(b *testing.B, machine *Machine) {
 	b.Helper()
-	machine.options.beforeImagePool = warmBeforeImagePool(newBeforeImagePool(
+	machine.options.beforeImagePool = newBeforeImagePool(
 		4*(beforeImageSegmentBytes+4*beforeImageIndexCapacity(beforeImageSegmentBytes)),
 		beforeImageSegmentBytes,
-	))
+	).warm()
 	if _, err := machine.ArmAsOf(); err != nil {
 		b.Fatal(err)
 	}
@@ -618,11 +618,11 @@ func armBenchmarkWindow(b *testing.B, machine *Machine) {
 func BenchmarkBeforeImageWindowAppend(b *testing.B) {
 	for _, size := range []int{256, 4096} {
 		b.Run(fmt.Sprintf("%dB", size), func(b *testing.B) {
-			pool := warmBeforeImagePool(newBeforeImagePool(
+			pool := newBeforeImagePool(
 				4*(beforeImageSegmentBytes+4*beforeImageIndexCapacity(beforeImageSegmentBytes)),
 				beforeImageSegmentBytes,
-			))
-			window := newBeforeImageWindow(pool, beforeImageTS(1))
+			).warm()
+			window := pool.newWindow(beforeImageTS(1))
 			before := bytes.Repeat([]byte("v"), size)
 			key := []byte("benchmark-key-0001")
 			b.SetBytes(int64(size))

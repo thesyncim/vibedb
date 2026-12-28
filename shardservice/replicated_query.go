@@ -35,7 +35,7 @@ func (server *ReplicatedServer) executeReplicatedQueryCallDirectInto(
 	inner := semantic
 	var err error
 	if inner == nil {
-		pooled := acquirePooledShardRequest()
+		pooled := replicatedSQLRequestPool.Get()
 		defer pooled.releaseToPool()
 		err = decodeReplicatedSQLRequestInto(request.Query, pooled)
 		if err != nil {
@@ -354,7 +354,12 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(
 	var opening *sqlCursor
 	cutKept := false
 	if inner.Cursor.Op == SQLCursorOpen {
-		opening = sqlCursorPool.Get().(*sqlCursor)
+		opening = sqlCursorPool.Get()
+		defer func() {
+			if !cutKept {
+				sqlCursorPool.Put(opening)
+			}
+		}()
 		cut = &opening.cut
 	}
 	quorum := trace.StartRegion(ctx, "sql.read.quorum")
@@ -492,11 +497,6 @@ func (server *ReplicatedServer) executeReplicatedQueryTierCallInto(
 		defer func() {
 			if !cutKept {
 				_ = cut.Close()
-				if opening != nil {
-					// Most opens fit one reply: the cursor shell is reused.
-					*opening = sqlCursor{}
-					sqlCursorPool.Put(opening)
-				}
 			}
 		}()
 		if fusedPoint {

@@ -16,6 +16,7 @@ import (
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/nodemem"
 	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
@@ -542,7 +543,7 @@ func (r *sqlCursorRegistry) refusedStep(request *ReplicatedRequest, inner *Shard
 		if len(request.Query) == 0 {
 			return
 		}
-		inner = acquirePooledShardRequest()
+		inner = replicatedSQLRequestPool.Get()
 		defer inner.releaseToPool()
 		if decodeReplicatedSQLRequestInto(request.Query, inner) != nil {
 			return
@@ -947,7 +948,10 @@ func (server *ReplicatedServer) SQLCursorPages() uint64 { return server.cursors.
 
 // sqlCursorPool recycles the shells of cursors whose statement fit one
 // reply, which is most opens.
-var sqlCursorPool = sync.Pool{New: func() any { return new(sqlCursor) }}
+var sqlCursorPool = memlife.NewPool(nil, func(c *sqlCursor) bool {
+	*c = sqlCursor{}
+	return true
+})
 
 // sqlCursorContinues reports a first-page failure that paging removes: the
 // result outgrew one page, or a sort, group or join outgrew the working

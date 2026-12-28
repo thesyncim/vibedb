@@ -585,9 +585,8 @@ func TestTypedBinaryParametersPreventMemoryAmplification(t *testing.T) {
 		}
 		stmt := &prepared{wireParams: n, paramOIDs: oids}
 		s := &session{
-			w:           newWriter(io.Discard, 1<<20),
-			unnamedStmt: stmt,
-			portals:     map[string]*portal{},
+			w:              newWriter(io.Discard, 1<<20),
+			sessionObjects: sessionObjects{statements: protocolObjects[prepared]{unnamed: stmt}},
 			msg: frontendMessage{
 				params:       params,
 				paramFormats: []int16{formatBinary},
@@ -604,9 +603,8 @@ func TestTypedBinaryParametersPreventMemoryAmplification(t *testing.T) {
 		raw := make([]byte, 6<<20) // 6 MiB raw + 12 MiB hex > 16 MiB maxPortalBytes
 		stmt := &prepared{wireParams: 1, paramOIDs: []int32{oidBytea}}
 		s := &session{
-			w:           newWriter(io.Discard, 1<<20),
-			unnamedStmt: stmt,
-			portals:     map[string]*portal{},
+			w:              newWriter(io.Discard, 1<<20),
+			sessionObjects: sessionObjects{statements: protocolObjects[prepared]{unnamed: stmt}},
 			msg: frontendMessage{
 				params:       [][]byte{raw},
 				paramFormats: []int16{formatBinary},
@@ -655,9 +653,8 @@ func TestWarmUnnamedBindTypedParamsAllocationFree(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stmt := &prepared{wireParams: 1, paramOIDs: []int32{tc.oid}}
 			s := &session{
-				w:           newWriter(io.Discard, 1<<20),
-				unnamedStmt: stmt,
-				portals:     map[string]*portal{},
+				w:              newWriter(io.Discard, 1<<20),
+				sessionObjects: sessionObjects{statements: protocolObjects[prepared]{unnamed: stmt}},
 				msg: frontendMessage{
 					params:       [][]byte{tc.raw},
 					paramFormats: []int16{tc.format},

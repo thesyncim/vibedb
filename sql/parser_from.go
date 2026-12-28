@@ -353,7 +353,7 @@ func (p *Parser) parseTableRef(join JoinKind) (TableRef, error) {
 		if isPublic {
 			ref.Name = tableName
 		} else {
-			ref.Name = qualifySchemaTable(schemaPrefix, tableName)
+			ref.Name = p.qualifiedName(schemaPrefix, tableName, schemaPrefix != "pg_temp")
 		}
 		defaultAlias = tableName
 	}

@@ -14,7 +14,7 @@ func PackFORInt64(dst []byte, vals []int64, base int64, bw int) []byte {
 	if len(vals) == 0 {
 		return dst
 	}
-	return packFORInt64(dst, &none, vals, vals[0], base, bw)
+	return none.packFORInt64(dst, vals, vals[0], base, bw)
 }
 
 // UnpackFORInt64 fills dst from PackedByteLen(len(dst), bw) bytes of packed.
@@ -29,7 +29,7 @@ func PackDeltaInt64(dst []byte, vals []int64, minDelta int64, bw int) []byte {
 	if len(vals) == 0 {
 		return dst
 	}
-	return packDeltaInt64(dst, &none, vals, vals[0], minDelta, bw)
+	return none.packDeltaInt64(dst, vals, vals[0], minDelta, bw)
 }
 
 // UnpackDeltaInt64 fills dst starting from first, reading

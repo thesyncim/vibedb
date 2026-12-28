@@ -22,7 +22,7 @@ func canonicalPlanFixture(t testing.TB, batches ...replication.RelationMutationB
 	if err != nil {
 		t.Fatal(err)
 	}
-	m := &Machine{relations: make([]relationTable, len(batches))}
+	m := &Machine{machineCatalog: machineCatalog{relations: make([]relationTable, len(batches))}}
 	for i := range m.relations {
 		m.relations[i].kind = RelationJSON
 	}
@@ -47,7 +47,7 @@ func TestCanonicalMutationRepresentationAndBorrowing(t *testing.T) {
 			if code != ResultApplied || string(got) != test.want {
 				t.Fatalf("got=%q code=%d want=%q", got, code, test.want)
 			}
-			if test.raw == test.want && (&got[0] != &raw[0] || m.canonicalMutations.ready || cap(m.canonicalMutations.arena) != 0) {
+			if test.raw == test.want && (&got[0] != &raw[0] || m.canonicalMutations.budget != 0 || cap(m.canonicalMutations.arena) != 0) {
 				t.Fatal("canonical input lost borrowed/no-arena fast path")
 			}
 			if len(got) > canonicalMutationUpperBytes(raw) || string(raw) != test.raw {

@@ -49,29 +49,6 @@ func applyJSONDelta(
 	return completion, rows
 }
 
-func applyJSONDeltas(
-	t testing.TB,
-	fixture relationBundleFixture,
-	sequence, index uint64,
-	admit bool,
-	mutation replication.Mutation,
-) (replication.CompletionView, int64) {
-	t.Helper()
-	command := fixture.command(t, sequence, replication.RelationMutationBatch{
-		Relation: 1, Mutations: []replication.Mutation{mutation},
-	})
-	if admit {
-		if err := fixture.machine.AdmitCommand(command); err != nil {
-			t.Fatalf("admit deltas %d: %v", sequence, err)
-		}
-	}
-	if _, err := fixture.machine.ApplyNormal(normalMeta(index), command); err != nil {
-		t.Fatalf("apply deltas %d: %v", sequence, err)
-	}
-	completion, rows, _ := openMutationCompletion(t, fixture.machine, command)
-	return completion, rows
-}
-
 func TestJSONInt64DeltaPreservesDocumentAndExactReplayAfterReopen(t *testing.T) {
 	fixture := newRelationBundleFixture(t, true)
 	key := []byte("counter")
@@ -210,11 +187,13 @@ func TestJSONInt64DeltaNullMissingAndWideIntegersAreDeterministic(t *testing.T) 
 }
 
 func TestMaterializeJSONInt64DeltaMatchesCanonicalPointUpdate(t *testing.T) {
+	var scratch canonicalMutationScratch
+	defer scratch.release()
 	descriptor, err := replication.AppendJSONInt64Delta(nil, "score", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dynamic, code := materializeJSONInt64Delta(
+	dynamic, code := scratch.materializeJSONInt64Delta(
 		[]byte(`{"keep":"x","score":41,"id":"counter"}`), descriptor, 1024,
 	)
 	if code != ResultApplied || string(dynamic) != `{"keep":"x","score":42,"id":"counter"}` {
@@ -228,17 +207,19 @@ func TestMaterializeJSONInt64DeltaMatchesCanonicalPointUpdate(t *testing.T) {
 }
 
 func TestMaterializeJSONInt64DeltaMatchesNullableMissingAndIntegerSpellingRules(t *testing.T) {
+	var scratch canonicalMutationScratch
+	defer scratch.release()
 	descriptor, err := replication.AppendJSONInt64Delta(nil, "score", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, code := materializeJSONInt64Delta([]byte(`{"keep":"x"}`), descriptor, 1024)
+	updated, code := scratch.materializeJSONInt64Delta([]byte(`{"keep":"x"}`), descriptor, 1024)
 	if code != ResultApplied || string(updated) != `{"keep":"x","score":null}` {
 		t.Fatalf("missing nullable field update=%s code=%d", updated, code)
 	}
 	for _, spelling := range []string{"1.0", "1e0"} {
 		t.Run(spelling, func(t *testing.T) {
-			updated, code := materializeJSONInt64Delta(
+			updated, code := scratch.materializeJSONInt64Delta(
 				[]byte(`{"keep":"x","score":`+spelling+`}`), descriptor, 1024,
 			)
 			if code != ResultInvalidDocument || updated != nil {
@@ -251,20 +232,22 @@ func TestMaterializeJSONInt64DeltaMatchesNullableMissingAndIntegerSpellingRules(
 	// input grows by one byte on increment, so a bound equal to the old row
 	// must reject the candidate before publication.
 	wide := []byte(`{"keep":"x","score":99999999999999999999}`)
-	updated, code = materializeJSONInt64Delta(wide, descriptor, len(wide))
+	updated, code = scratch.materializeJSONInt64Delta(wide, descriptor, len(wide))
 	if code != ResultTargetBound || updated != nil {
 		t.Fatalf("wide target bound update=%s code=%d", updated, code)
 	}
 }
 
 func TestMaterializeJSONInt64DeltasAppliesSimultaneouslyAndPreservesFields(t *testing.T) {
+	var scratch canonicalMutationScratch
+	defer scratch.release()
 	descriptor, err := replication.AppendJSONInt64Deltas(nil, []replication.JSONInt64DeltaField{
 		{Column: "count", Delta: 1}, {Column: "total", Delta: -2},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, code := materializeJSONInt64Delta(
+	updated, code := scratch.materializeJSONInt64Delta(
 		[]byte(`{"id":"counter","count":41,"total":100,"keep":{"x":true}}`), descriptor, 1024,
 	)
 	if code != ResultApplied || string(updated) != `{"id":"counter","count":42,"total":98,"keep":{"x":true}}` {
@@ -280,7 +263,7 @@ func TestMaterializeJSONInt64DeltasAppliesSimultaneouslyAndPreservesFields(t *te
 	if _, err := fixture.machine.ApplyNormal(normalMeta(3), seed); err != nil {
 		t.Fatal(err)
 	}
-	completion, rows := applyJSONDeltas(t, fixture, 2, 4, true, jsonDeltasMutation(t, key, []replication.JSONInt64DeltaField{
+	completion, rows := applyJSONDelta(t, fixture, 2, 4, true, jsonDeltasMutation(t, key, []replication.JSONInt64DeltaField{
 		{Column: "count", Delta: 1}, {Column: "total", Delta: -1},
 	}))
 	if completion.ResultCode != ResultApplied || rows != 1 {
@@ -314,18 +297,20 @@ func TestMaterializeJSONInt64DeltasAppliesSimultaneouslyAndPreservesFields(t *te
 }
 
 func TestJSONInt64DeltasNullMissingAndInvalidDescriptorAreDeterministic(t *testing.T) {
+	var scratch canonicalMutationScratch
+	defer scratch.release()
 	descriptor, err := replication.AppendJSONInt64Deltas(nil, []replication.JSONInt64DeltaField{
 		{Column: "count", Delta: 1}, {Column: "total", Delta: 2},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	updated, code := materializeJSONInt64Delta([]byte(`{"count":null,"keep":"x"}`), descriptor, 1024)
+	updated, code := scratch.materializeJSONInt64Delta([]byte(`{"count":null,"keep":"x"}`), descriptor, 1024)
 	if code != ResultApplied || string(updated) != `{"count":null,"keep":"x","total":null}` {
 		t.Fatalf("null/missing updated=%s code=%d", updated, code)
 	}
 	for _, raw := range []string{`{"count":1.0,"total":2}`, `{"count":1e0,"total":2}`} {
-		updated, code = materializeJSONInt64Delta([]byte(raw), descriptor, 1024)
+		updated, code = scratch.materializeJSONInt64Delta([]byte(raw), descriptor, 1024)
 		if code != ResultInvalidDocument || updated != nil {
 			t.Fatalf("raw=%s updated=%s code=%d", raw, updated, code)
 		}
@@ -333,10 +318,10 @@ func TestJSONInt64DeltasNullMissingAndInvalidDescriptorAreDeterministic(t *testi
 	bad := append([]byte(nil), descriptor...)
 	// Both columns have five bytes. Make the second field a duplicate without
 	// changing its framing; the apply helper must fail closed.
-	firstLen := int(binary.LittleEndian.Uint16(bad[8:10]))
-	second := 8 + 10 + firstLen
-	copy(bad[second+10:second+10+firstLen], bad[18:18+firstLen])
-	updated, code = materializeJSONInt64Delta([]byte(`{"count":1,"total":2}`), bad, 1024)
+	firstLen := int(binary.LittleEndian.Uint16(bad[6:8]))
+	second := 6 + 10 + firstLen
+	copy(bad[second+10:second+10+firstLen], bad[16:16+firstLen])
+	updated, code = scratch.materializeJSONInt64Delta([]byte(`{"count":1,"total":2}`), bad, 1024)
 	if code != ResultInvalidDocument || updated != nil {
 		t.Fatalf("duplicate descriptor updated=%s code=%d", updated, code)
 	}
@@ -356,7 +341,7 @@ func TestJSONInt64DeltasNullMissingAndInvalidDescriptorAreDeterministic(t *testi
 	if err != nil || !found {
 		t.Fatalf("invalid multi seed found=%v err=%v", found, err)
 	}
-	completion, rows := applyJSONDeltas(t, fixture, 2, 4, false, jsonDeltasMutation(t, key, []replication.JSONInt64DeltaField{
+	completion, rows := applyJSONDelta(t, fixture, 2, 4, false, jsonDeltasMutation(t, key, []replication.JSONInt64DeltaField{
 		{Column: "count", Delta: 1}, {Column: "total", Delta: 1},
 	}))
 	if completion.ResultCode != ResultInvalidDocument || rows != 0 {
@@ -403,5 +388,57 @@ func TestJSONColumnPatchAddsNewColumnInCanonicalOrder(t *testing.T) {
 	want := `{"id":"online-1","marker":"after-alter","value":7}`
 	if string(got) != want {
 		t.Fatalf("patched row=%s want=%s", got, want)
+	}
+}
+
+func TestMaterializeJSONInt64DeltaZeroAlloc(t *testing.T) {
+	doc := []byte(`{"score":41,"total":10}`)
+	fields := []replication.JSONInt64DeltaField{{Column: "score", Delta: 1}, {Column: "total", Delta: -2}}
+	var scratch canonicalMutationScratch
+	defer scratch.release()
+	for i, want := range []string{`{"score":42,"total":10}`, `{"score":42,"total":8}`} {
+		desc, err := replication.AppendJSONInt64Deltas(nil, fields[:i+1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := testing.AllocsPerRun(100, func() {
+			scratch.begin(replication.CommandView{}, nil)
+			out, code := scratch.materializeJSONInt64Delta(doc, desc, 1024)
+			if code != ResultApplied || string(out) != want || len(out) != cap(out) {
+				t.Fatalf("postimage=%s capacity=%d code=%d", out, cap(out), code)
+			}
+		}); n != 0 {
+			t.Fatalf("%d fields allocated %g times", i+1, n)
+		}
+	}
+}
+
+func TestJSONInt64DeltaPostimageOwnershipAndBounds(t *testing.T) {
+	const input = `{"score":1,"sc\u006fre":2,"k\u0065y":4}`
+	const want = `{"score":1,"sc\u006fre":3,"k\u0065y":4}`
+	doc := []byte(input)
+	desc := jsonDeltaMutation(t, "row", "score", 1).Value
+	var scratch canonicalMutationScratch
+	defer scratch.release()
+	first, code := scratch.materializeJSONInt64Delta(doc, desc, len(want))
+	if code != ResultApplied || string(first) != want || string(doc) != input {
+		t.Fatalf("escaped member input=%s postimage=%s code=%d", doc, first, code)
+	}
+
+	multiple := jsonDeltasMutation(t, "row", []replication.JSONInt64DeltaField{
+		{Column: "a", Delta: 1}, {Column: "<b>", Delta: 2},
+	}).Value
+	const missing = `{"a":null,"\u003cb\u003e":null}`
+	if out, code := scratch.materializeJSONInt64Delta([]byte("{}"), multiple, len(missing)-1); code != ResultTargetBound || out != nil {
+		t.Fatalf("undersized output=%s code=%d", out, code)
+	}
+	for range 64 {
+		out, code := scratch.materializeJSONInt64Delta([]byte("{}"), multiple, len(missing))
+		if code != ResultApplied || string(out) != missing {
+			t.Fatalf("missing members output=%s code=%d", out, code)
+		}
+	}
+	if string(first) != want {
+		t.Fatalf("later increments changed a staged postimage: %s", first)
 	}
 }

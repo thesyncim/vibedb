@@ -37,7 +37,7 @@ func AppendSnapshotArtifactCursor(
 	dst []byte,
 	cursor *SnapshotArtifactCursor,
 ) ([]byte, error) {
-	if _, err := validateSnapshotArtifactCursor(cursor, nil); err != nil {
+	if _, err := cursor.validate(nil); err != nil {
 		return dst, err
 	}
 	// Validation has already compared this owned envelope byte for byte
@@ -237,13 +237,13 @@ func OpenSnapshotArtifactCursor(src []byte) (*SnapshotArtifactCursor, error) {
 			return nil, fmt.Errorf("%w: cursor trailing relation", ErrSnapshotArtifact)
 		}
 	}
-	if _, err := validateSnapshotArtifactCursor(cursor, nil); err != nil {
+	if _, err := cursor.validate(nil); err != nil {
 		return nil, err
 	}
 	return cursor, nil
 }
 
-func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor, hashScratch *snapshotSHA256Scratch) (uint32, error) {
+func (cursor *SnapshotArtifactCursor) validate(hashScratch *snapshotSHA256Scratch) (uint32, error) {
 	if cursor == nil || cursor.encodedBytes == 0 ||
 		cursor.nextSequence != cursor.manifest.Chunks ||
 		cursor.previousDigest != cursor.manifest.LastChunkDigest ||
@@ -271,7 +271,7 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor, hashScratch 
 		var relationRows uint64
 		for i := range cursor.manifest.Relations {
 			relation := &cursor.manifest.Relations[i]
-			if !validSnapshotRelation(relation, i) ||
+			if !relation.validAt(i) ||
 				relationRows > math.MaxUint64-relation.Rows {
 				return 0, fmt.Errorf("%w: resume relation identity", ErrSnapshotArtifact)
 			}
@@ -298,7 +298,7 @@ func validateSnapshotArtifactCursor(cursor *SnapshotArtifactCursor, hashScratch 
 		return 0, fmt.Errorf("%w: resume singleton relation", ErrSnapshotArtifact)
 	}
 	if hashScratch == nil {
-		hashScratch = snapshotSHA256Pool.Get().(*snapshotSHA256Scratch)
+		hashScratch = snapshotSHA256Pool.Get()
 		defer snapshotSHA256Pool.Put(hashScratch)
 	}
 	stateEnvelope, err := AppendState(hashScratch.stateBuf[:0], cursor.manifest.State)

@@ -266,8 +266,8 @@ func (m *Machine) planMutations(
 		}
 		mutation.setBeforeFound(found)
 		if mutation.condition.check() {
-			code, checkErr := planMutationCheck(
-				relation, mutation, compare, current, found, m.state.Binding.OwnedRange,
+			code, checkErr := relation.planMutationCheck(
+				mutation, compare, current, found, m.state.Binding.OwnedRange,
 			)
 			if checkErr != nil || code != ResultApplied {
 				if checkErr == nil {
@@ -312,7 +312,7 @@ func (m *Machine) planMutations(
 			if !found {
 				continue
 			}
-			value, code := materializeJSONInt64Delta(
+			value, code := m.canonicalMutations.materializeJSONInt64Delta(
 				current, mutation.value, target.Limits.MaxDocumentBytes,
 			)
 			if code != ResultApplied {
@@ -487,7 +487,7 @@ func (m *Machine) planMutations(
 			mutation.before = bytes.Clone(current)
 		}
 		if !rawUpperExceeds {
-			if err := describeFinalMutation(&mutation, current, scratch); err != nil {
+			if err := mutation.describe(current, scratch); err != nil {
 				return nil, 0, 0, err
 			}
 		}
@@ -506,7 +506,7 @@ func (m *Machine) planMutations(
 			if scratch != nil {
 				scratch.hybridDescriptorRereads++
 			}
-			if err := describeFinalMutation(mutation, current, scratch); err != nil {
+			if err := mutation.describe(current, scratch); err != nil {
 				return nil, 0, 0, err
 			}
 		}
@@ -579,8 +579,7 @@ func (condition mutationCondition) check() bool {
 // snapshot. The current ownership fence runs first, from the key alone when
 // the row is absent, so an absence check never passes on a shard that no
 // longer owns the key. A failed assertion is the deterministic conflict.
-func planMutationCheck(
-	relation *relationTable,
+func (relation *relationTable) planMutationCheck(
 	mutation finalMutation,
 	compare, current []byte,
 	found bool,
@@ -715,8 +714,7 @@ func globalIndexLocatorsEqual(left, right []byte, count uint8) bool {
 	return true
 }
 
-func describeFinalMutation(
-	mutation *finalMutation,
+func (mutation *finalMutation) describe(
 	current []byte,
 	scratch *commandPlanScratch,
 ) error {

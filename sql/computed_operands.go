@@ -87,7 +87,7 @@ func (e *Expr) mergeEqualities() {
 	for _, kid := range e.Kids {
 		if kid.Kind != ExprCompare || kid.Op != OpEq || kid.Negated || kid.Agg != AggNone || kid.Path == nil ||
 			kid.RightPath != nil || kid.Subquery != nil || kid.Value.Kind > OperandParam || kid.Value.Kind == OperandJSON ||
-			first.Path.MergedUsing != kid.Path.MergedUsing || !sameSpec(first.Path, kid.Path) {
+			first.Path.MergedUsing != kid.Path.MergedUsing || !first.Path.sameSpec(kid.Path) {
 			return
 		}
 	}

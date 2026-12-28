@@ -48,34 +48,13 @@ func withSlotField(s managerSlot, shift uint, idx1 int) managerSlot {
 type managerSnapshot struct {
 	index       bytemap.Table[managerSlot]
 	installed   []InstalledExtension // sorted ascending by Name
-	scalarFuncs []ScalarFuncDef
-	batchFuncs  []BatchFuncDef
-	tableFuncs  []TableFuncDef
+	scalarFuncs functionSlots[ScalarFuncDef]
+	batchFuncs  functionSlots[BatchFuncDef]
+	tableFuncs  functionSlots[TableFuncDef]
 	generation  uint64
 }
 
 var emptyManagerSnapshot = &managerSnapshot{}
-
-func lookupManagerSlot(idx *bytemap.Table[managerSlot], name string) (managerSlot, bool) {
-	if idx.Len() == 0 || len(name) == 0 {
-		return 0, false
-	}
-	if isLowerASCII(name) {
-		return idx.GetString(name)
-	}
-	if len(name) <= 64 {
-		var buf [64]byte
-		for i := 0; i < len(name); i++ {
-			c := name[i]
-			if c >= 'A' && c <= 'Z' {
-				c += 'a' - 'A'
-			}
-			buf[i] = c
-		}
-		return idx.Get(buf[:len(name)])
-	}
-	return idx.GetString(strings.ToLower(name))
-}
 
 func canonicalExtensionName(name string) (string, error) {
 	canon := normalizeName(name)
@@ -89,7 +68,7 @@ func canonicalExtensionName(name string) (string, error) {
 	return canon, nil
 }
 
-func rollbackEnabled(m *Manager, exts []*Extension) {
+func (m *Manager) rollbackEnabled(exts []*Extension) {
 	for i := len(exts) - 1; i >= 0; i-- {
 		if exts[i].OnDisable != nil {
 			_ = exts[i].OnDisable(m)
@@ -184,7 +163,7 @@ func (m *Manager) IsEnabled(name string) bool {
 		return false
 	}
 	snap := m.snap.Load()
-	slot, ok := lookupManagerSlot(&snap.index, name)
+	slot, ok := lookupName(&snap.index, name)
 	return ok && slot.installedIdx() != 0
 }
 
@@ -195,7 +174,7 @@ func (m *Manager) LookupScalar(name string) (*ScalarFuncDef, bool) {
 		return nil, false
 	}
 	snap := m.snap.Load()
-	slot, ok := lookupManagerSlot(&snap.index, name)
+	slot, ok := lookupName(&snap.index, name)
 	if !ok {
 		return nil, false
 	}
@@ -213,7 +192,7 @@ func (m *Manager) LookupBatch(name string) (*BatchFuncDef, bool) {
 		return nil, false
 	}
 	snap := m.snap.Load()
-	slot, ok := lookupManagerSlot(&snap.index, name)
+	slot, ok := lookupName(&snap.index, name)
 	if !ok {
 		return nil, false
 	}
@@ -231,7 +210,7 @@ func (m *Manager) LookupTable(name string) (*TableFuncDef, bool) {
 		return nil, false
 	}
 	snap := m.snap.Load()
-	slot, ok := lookupManagerSlot(&snap.index, name)
+	slot, ok := lookupName(&snap.index, name)
 	if !ok {
 		return nil, false
 	}
@@ -381,7 +360,7 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 		installedSchemas[i] = schema
 		if ext.OnEnable != nil {
 			if err := ext.OnEnable(m, schema); err != nil {
-				rollbackEnabled(m, toInstall[:enabledCount])
+				m.rollbackEnabled(toInstall[:enabledCount])
 				return err
 			}
 		}
@@ -685,7 +664,7 @@ func (m *Manager) Restore(data []byte) error {
 		}
 		if ext.OnEnable != nil {
 			if err := ext.OnEnable(m, orderedSchema[i]); err != nil {
-				rollbackEnabled(m, newlyEnabled)
+				m.rollbackEnabled(newlyEnabled)
 				return err
 			}
 		}
@@ -774,25 +753,27 @@ func (m *Manager) publishSnapshotLocked(installed []InstalledExtension, generati
 			if ext.BindScalar != nil {
 				def = ext.BindScalar(m, def)
 			}
-			registerSlot(snap, &snap.scalarFuncs, def.Name, slotShiftScalar, def)
+			snap.scalarFuncs.register(snap, def.Name, slotShiftScalar, def)
 		}
 		for i := range ext.BatchFuncs {
 			def := ext.BatchFuncs[i]
-			registerSlot(snap, &snap.batchFuncs, def.Name, slotShiftBatch, def)
+			snap.batchFuncs.register(snap, def.Name, slotShiftBatch, def)
 		}
 		for i := range ext.TableFuncs {
 			def := ext.TableFuncs[i]
 			if ext.BindTable != nil {
 				def = ext.BindTable(m, def)
 			}
-			registerSlot(snap, &snap.tableFuncs, def.Name, slotShiftTable, def)
+			snap.tableFuncs.register(snap, def.Name, slotShiftTable, def)
 		}
 	}
 
 	m.snap.Store(snap)
 }
 
-func registerSlot[T any](snap *managerSnapshot, dst *[]T, name string, shift uint, def T) {
+type functionSlots[T any] []T
+
+func (dst *functionSlots[T]) register(snap *managerSnapshot, name string, shift uint, def T) {
 	if sp, ok := snap.index.GetPtrString(name); ok {
 		if idx := int((*sp >> shift) & slotMask16); idx != 0 {
 			(*dst)[idx-1] = def

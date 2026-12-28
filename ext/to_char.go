@@ -491,7 +491,7 @@ func evalBatchToChar(rows int, inputs []BatchColumn, out *BatchOutput) error {
 }
 
 func registerToChar() {
-	mustRegisterBuiltin(&Extension{
+	defaultRegistry.MustRegister(&Extension{
 		Name:        "pg_compat_format",
 		Version:     "1.0",
 		Comment:     "PostgreSQL compatible date/timestamp formatting (to_char)",

@@ -596,6 +596,9 @@ func TestBuiltinsAndOperators(t *testing.T) {
 	if got := evalSQL(`upper('áéíóú çãõ abc')`, nil); got.Text() != "ÁÉÍÓÚ ÇÃÕ ABC" {
 		t.Fatalf("upper = %q", got.Text())
 	}
+	if got := evalSQL(`LoWeR('İΣK') || UpPeR('ıςſ')`, nil); got.Text() != "iσkIΣS" {
+		t.Fatalf("Unicode case conversion = %q", got.Text())
+	}
 	if got := evalSQL(`btrim('xxhelloxx', 'x')`, nil); got.Text() != "hello" {
 		t.Fatalf("btrim = %q", got.Text())
 	}

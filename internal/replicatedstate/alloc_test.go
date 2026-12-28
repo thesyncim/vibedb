@@ -86,9 +86,9 @@ func TestSessionCodecAllocationBounds(t *testing.T) {
 	}
 	command := openCodecLogicalCommand(t, codecLogicalCommand())
 	binding := testBinding()
-	machine := &Machine{
+	machine := &Machine{machineCatalog: machineCatalog{
 		binding: binding, distribution: []byte(binding.Distribution), shard: []byte(binding.Shard),
-	}
+	}}
 	sessionView, err := OpenSessionRecord(encodedRecord)
 	if err != nil {
 		t.Fatal(err)
@@ -209,9 +209,9 @@ func BenchmarkReconstructSessionCompletion(b *testing.B) {
 		b.Fatal(err)
 	}
 	binding := testBinding()
-	machine := &Machine{
+	machine := &Machine{machineCatalog: machineCatalog{
 		binding: binding, distribution: []byte(binding.Distribution), shard: []byte(binding.Shard),
-	}
+	}}
 	completion, err := machine.appendSessionCompletion(nil, session, slot)
 	if err != nil {
 		b.Fatal(err)

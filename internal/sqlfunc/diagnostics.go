@@ -37,7 +37,7 @@ func (p *parser) parseDiagnostics() (stmtNode, error) {
 		if err != nil || !item.isKeyword("RETURNED_SQLSTATE") && !item.isKeyword("MESSAGE_TEXT") {
 			return nil, fmt.Errorf("%w: diagnostics item %q", ErrUnsupportedBlock, item.raw)
 		}
-		targets = append(targets, diagnosticTarget{strings.ToLower(name.lit), item.isKeyword("MESSAGE_TEXT")})
+		targets = append(targets, diagnosticTarget{p.names.lower(name.lit), item.isKeyword("MESSAGE_TEXT")})
 		sep, err := p.l.next()
 		if err != nil {
 			return nil, err

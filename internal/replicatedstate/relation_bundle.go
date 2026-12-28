@@ -401,8 +401,7 @@ func validateRelationIndexCatalog(
 	return nil
 }
 
-func openedRelationImageDigest(
-	relation *relationTable,
+func (relation *relationTable) imageDigest(
 	snapshot *durable.Snapshot,
 	owned distribution.KeyRange,
 ) ([sha256.Size]byte, relationPlacementAccumulator, error) {
@@ -448,11 +447,10 @@ func openedRelationImageDigest(
 var certifiedIncrementalRowDomain = []byte("vibedb/range-split/child-stage-row\x00")
 var certifiedIncrementalEmptyDomain = []byte("vibedb/range-split/child-stage-empty\x00")
 
-// openedRelationImageDigests validates each row once while deriving both the
+// imageDigests validates each row once while deriving both the
 // ordinary ordered digest and the constant-space split-import root. The latter
 // authenticates imported split children and private promotion checkpoints.
-func openedRelationImageDigests(
-	relation *relationTable,
+func (relation *relationTable) imageDigests(
 	snapshot *durable.Snapshot,
 	owned distribution.KeyRange,
 ) (

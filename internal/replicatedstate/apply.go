@@ -204,7 +204,7 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 			return raftmodel.Publication{}, m.fail(err)
 		}
 		next := m.nextState(meta, RecordNormal, digest)
-		if err := errors.Join(applyRequestLedgerStateDelta(&next, ledgerPlan.delta), applyExecutionPinStateDelta(&next, ledgerPlan.pinDelta), applyRequestLedgerSessionReclaim(&next, ledgerPlan)); err != nil {
+		if err := errors.Join(next.applyRequestLedgerDelta(ledgerPlan.delta), next.applyExecutionPinDelta(ledgerPlan.pinDelta), next.applyRequestLedgerSessionReclaim(ledgerPlan)); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
 		if err := m.persistTransitionRows(
@@ -243,11 +243,11 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 			return raftmodel.Publication{}, m.fail(err)
 		}
 		next := m.nextState(meta, RecordNormal, digest)
-		raiseCommitClock(&next, transactionPlan.commitTimestamp)
-		if err := applyCommandPlanToState(&next, transactionPlan.command); err != nil {
+		next.raiseCommitClock(transactionPlan.commitTimestamp)
+		if err := next.applyCommandPlan(transactionPlan.command); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
-		if err := applyTransactionStateDelta(&next, transactionPlan.delta); err != nil {
+		if err := next.applyTransactionDelta(transactionPlan.delta); err != nil {
 			return raftmodel.Publication{}, m.fail(err)
 		}
 		// The holds change before the publication below reads them. A failed
@@ -277,8 +277,8 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 	}
 	// Reuse the machine-owned scratch arena on the common singleton apply path
 	// when transition capture does not need raw change.before bytes retained
-	// past planning. An armed as-of window stages before-images during
-	// describeFinalMutation instead of pinning change.before slices.
+	// past planning. With an armed as-of window, finalMutation.describe
+	// stages each before-image as it reads the row.
 	var scratch *commandPlanScratch
 	window := m.beforeImages
 	if m.capture == nil {
@@ -300,10 +300,10 @@ func (m *Machine) applyNormalLocked(meta raftmodel.ApplyMeta, data []byte, compl
 		return raftmodel.Publication{}, m.fail(err)
 	}
 	next := m.nextState(meta, RecordNormal, digest)
-	if err := applyCommandPlanToState(&next, plan); err != nil {
+	if err := next.applyCommandPlan(plan); err != nil {
 		return raftmodel.Publication{}, m.fail(err)
 	}
-	if err := applyExecutionPinStateDelta(&next, plan.executionPinDelta); err != nil {
+	if err := next.applyExecutionPinDelta(plan.executionPinDelta); err != nil {
 		return raftmodel.Publication{}, m.fail(err)
 	}
 	activate := command.Kind() == replication.CommandSplitCaptureActivate && plan.splitCaptureActivated &&
@@ -459,7 +459,7 @@ func (m *Machine) AdmitCommandAt(data []byte, leaderClock hlc.Timestamp) error {
 				command.Bytes(),
 			),
 		)
-		if stateErr := errors.Join(applyRequestLedgerStateDelta(&next, ledgerPlan.delta), applyExecutionPinStateDelta(&next, ledgerPlan.pinDelta), applyRequestLedgerSessionReclaim(&next, ledgerPlan)); stateErr != nil {
+		if stateErr := errors.Join(next.applyRequestLedgerDelta(ledgerPlan.delta), next.applyExecutionPinDelta(ledgerPlan.pinDelta), next.applyRequestLedgerSessionReclaim(ledgerPlan)); stateErr != nil {
 			return m.fail(stateErr)
 		}
 		return m.checkTransitionCapacityWithCaptureRows(
@@ -603,10 +603,10 @@ func (m *Machine) hypotheticalTransactionState(
 ) (State, error) {
 	meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
 	next := m.nextState(meta, RecordNormal, m.entryHasher.sum(meta, command.Bytes()))
-	if err := applyCommandPlanToState(&next, plan.command); err != nil {
+	if err := next.applyCommandPlan(plan.command); err != nil {
 		return State{}, err
 	}
-	if err := applyTransactionStateDelta(&next, plan.delta); err != nil {
+	if err := next.applyTransactionDelta(plan.delta); err != nil {
 		return State{}, err
 	}
 	return next, nil
@@ -615,16 +615,16 @@ func (m *Machine) hypotheticalTransactionState(
 func (m *Machine) hypotheticalState(command replication.CommandView, plan commandPlan) State {
 	meta := raftmodel.ApplyMeta{Index: m.state.Applied + 1, Term: 1, Type: pb.EntryNormal}
 	next := m.nextState(meta, RecordNormal, m.entryHasher.sum(meta, command.Bytes()))
-	if err := applyCommandPlanToState(&next, plan); err != nil {
+	if err := next.applyCommandPlan(plan); err != nil {
 		return State{}
 	}
-	if err := applyExecutionPinStateDelta(&next, plan.executionPinDelta); err != nil {
+	if err := next.applyExecutionPinDelta(plan.executionPinDelta); err != nil {
 		return State{}
 	}
 	return next
 }
 
-func applyCommandPlanToState(next *State, plan commandPlan) error {
+func (next *State) applyCommandPlan(plan commandPlan) error {
 	if next == nil {
 		return ErrStateCorrupt
 	}
@@ -669,10 +669,10 @@ func applyCommandPlanToState(next *State, plan commandPlan) error {
 	default:
 		return ErrSessionCorrupt
 	}
-	if err := applySessionReclaimCounts(next, plan.reclaimCounts); err != nil {
+	if err := next.applySessionReclaimCounts(plan.reclaimCounts); err != nil {
 		return err
 	}
-	return applySessionFenceDelta(next, plan.fenceDelta)
+	return next.applySessionFenceDelta(plan.fenceDelta)
 }
 
 func (m *Machine) checkTransition(meta raftmodel.ApplyMeta, kind RecordKind, digest [32]byte) (bool, error) {
@@ -755,7 +755,7 @@ func entryCommitClock(prev hlc.Timestamp, meta raftmodel.ApplyMeta) hlc.Timestam
 // raiseCommitClock lifts next's commit clock to a transaction commit
 // timestamp the entry publishes at. The timestamp comes from the command
 // bytes, so every replica computes the same clock.
-func raiseCommitClock(next *State, commitTimestamp hlc.Timestamp) {
+func (next *State) raiseCommitClock(commitTimestamp hlc.Timestamp) {
 	if next.CommitClock.Less(commitTimestamp) {
 		next.CommitClock = commitTimestamp
 	}

@@ -108,7 +108,7 @@ func (server *ReplicatedServer) serveReplicatedConn(
 	// connection's read buffer (detaching ownership-transferred proposal
 	// commands) and every response reuses one arena.
 	var enc FrameEncoder
-	readBufPtr := replicatedReadScratchPool.Get().(*[]byte)
+	readBufPtr := replicatedReadScratchPool.Get(0)
 	readBuf := (*readBufPtr)[:0]
 	defer func() {
 		if cap(readBuf) > 0 && cap(readBuf) <= replicatedReadScratchMaxPoolCap {
@@ -288,7 +288,7 @@ func (server *ReplicatedServer) authorizeReplicatedPeerWithDirectory(
 	if directory == nil {
 		return server.authorizeReplicated(peer.Identity.Node, request)
 	}
-	scope, scoped := FrontendContinuationScopeForReplicatedRequest(request)
+	scope, scoped := request.FrontendContinuationScope(serviceauthz.FrontendScopeNative)
 	if scoped && request.Continuation != nil {
 		var scopeOK bool
 		scope, scopeOK = request.FrontendContinuationScope(request.Continuation.Scope.Protocol)

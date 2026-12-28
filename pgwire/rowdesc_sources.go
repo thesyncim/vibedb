@@ -58,9 +58,9 @@ func outputName(field *sqlast.ResultColumn) string {
 	case field.Alias != "":
 		return field.Alias
 	case field.Window != nil:
-		return strings.ToLower(field.Window.Kind.String())
+		return field.Window.Kind.OutputName()
 	case field.Agg != sqlast.AggNone:
-		return strings.ToLower(field.Agg.String())
+		return field.Agg.OutputName()
 	case field.Scalar != nil:
 		if name := scalarOutputName(field.Scalar); name != "" {
 			return name
@@ -87,7 +87,7 @@ func scalarOutputName(expr *sqlast.ScalarExpr) string {
 	case sqlast.ScalarPath:
 		return pathOutputName(expr.Path)
 	case sqlast.ScalarAggregate:
-		return strings.ToLower(expr.Agg.String())
+		return expr.Agg.OutputName()
 	case sqlast.ScalarFunc:
 		return expr.Value.Text
 	case sqlast.ScalarCase:

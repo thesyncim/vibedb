@@ -71,6 +71,13 @@ func (t token) isKeyword(upper string) bool {
 	return t.kind == tokIdent && !t.quoted && strings.EqualFold(t.lit, upper)
 }
 
+func (t token) keyword(words ...string) string {
+	if t.kind != tokIdent || t.quoted {
+		return ""
+	}
+	return matchWord(t.lit, words...)
+}
+
 type lexer struct {
 	src  string
 	pos  int

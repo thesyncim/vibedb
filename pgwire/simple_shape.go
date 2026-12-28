@@ -371,8 +371,8 @@ func sameColumn(a, b column) bool { return a == b }
 // with a plan that cannot be cached as this shape.
 func (s *session) prepareShape(strings int32) (*prepared, bool) {
 	p := &s.shape
-	parser := acquireRowDescParser()
-	defer releaseRowDescParser(parser, len(p.text))
+	parser := rowDescParserPool.Get()
+	defer rowDescParserPool.Put(parser)
 	var tree sqlast.Statement
 	// Preparing changes the tree, so the check has its own. A row that names no
 	// columns parses only beside its table: there the prepared tree serves.

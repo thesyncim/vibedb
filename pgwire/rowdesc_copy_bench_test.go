@@ -91,21 +91,14 @@ func BenchmarkParse50Tables(b *testing.B) {
 			defer sqlSess.Close()
 
 			s := &session{
-				server:       srv,
-				sql:          sqlSess,
-				w:            newWriter(io.Discard, 64<<10),
-				statements:   make(map[string]*prepared),
-				portals:      make(map[string]*portal),
-				user:         "tester",
-				database:     "bench",
-				typedResults: typed,
+				server:          srv,
+				sql:             sqlSess,
+				w:               newWriter(io.Discard, 64<<10),
+				user:            "tester",
+				database:        "bench",
+				sessionSettings: sessionSettings{typedResults: typed},
 			}
-			defer func() {
-				s.clearSimpleCache()
-				if s.rowDescParser != nil {
-					s.rowDescParser.Release()
-				}
-			}()
+			defer s.clearSimpleCache()
 
 			const q = `SELECT id, name, email, dept, score, qty, active, note FROM tbl_25 WHERE id = $1`
 			// Warm one prepare so catalog cache (when present) is primed.
@@ -170,16 +163,14 @@ func BenchmarkCopyFromStdin500Rows(b *testing.B) {
 
 	conn := &benchMemConn{}
 	s := &session{
-		server:        srv,
-		sql:           sqlSess,
-		conn:          conn,
-		r:             newReader(conn, 64<<10),
-		w:             newWriter(io.Discard, 64<<10),
-		statements:    make(map[string]*prepared),
-		portals:       make(map[string]*portal),
-		user:          "postgres",
-		database:      "test",
-		copyChunkRows: 64,
+		server:          srv,
+		sql:             sqlSess,
+		conn:            conn,
+		r:               newReader(conn, 64<<10),
+		w:               newWriter(io.Discard, 64<<10),
+		user:            "postgres",
+		database:        "test",
+		sessionSettings: sessionSettings{copyChunkRows: 64},
 	}
 
 	b.ReportAllocs()
@@ -275,13 +266,11 @@ func BenchmarkCopyToStdout5000Rows(b *testing.B) {
 	defer sqlSess.Close()
 
 	s := &session{
-		server:     srv,
-		sql:        sqlSess,
-		w:          newWriter(io.Discard, 64<<10),
-		statements: make(map[string]*prepared),
-		portals:    make(map[string]*portal),
-		user:       "postgres",
-		database:   "test",
+		server:   srv,
+		sql:      sqlSess,
+		w:        newWriter(io.Discard, 64<<10),
+		user:     "postgres",
+		database: "test",
 	}
 	cmd, err := parseCopyCommand(`COPY (SELECT id, name, qty, active FROM copy_out_bench) TO STDOUT`)
 	if err != nil {

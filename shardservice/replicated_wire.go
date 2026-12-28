@@ -4,10 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/executionpin"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/raftserve"
 	"github.com/thesyncim/vibedb/internal/raftservice"
@@ -78,15 +78,13 @@ type replicatedBorrowedScratch struct {
 	bytes [replicatedBorrowedCoalesceBytes]byte
 }
 
-var replicatedBorrowedScratchPool = sync.Pool{
-	New: func() any { return new(replicatedBorrowedScratch) },
-}
+var replicatedBorrowedScratchPool memlife.Pool[replicatedBorrowedScratch]
 
 func (scratch *replicatedBorrowedScratch) release(used int) {
 	scratch.releaseTo(used, &replicatedBorrowedScratchPool)
 }
 
-func (scratch *replicatedBorrowedScratch) releaseTo(used int, pool *sync.Pool) {
+func (scratch *replicatedBorrowedScratch) releaseTo(used int, pool *memlife.Pool[replicatedBorrowedScratch]) {
 	if scratch == nil {
 		return
 	}

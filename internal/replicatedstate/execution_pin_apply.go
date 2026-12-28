@@ -253,7 +253,7 @@ func executionPinAuthorityDigest(command replication.CommandView) executionpin.D
 	return executionpin.Digest(digest)
 }
 
-func applyExecutionPinStateDelta(state *State, delta executionPinStateDelta) error {
+func (state *State) applyExecutionPinDelta(delta executionPinStateDelta) error {
 	if state == nil {
 		return ErrExecutionPinStateCorrupt
 	}

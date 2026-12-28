@@ -17,7 +17,7 @@ const (
 	stripeMaxArenaSize      = 64 << 20 // 64 MiB fail-closed cap per column
 	maxDictEntries          = 2048
 	maxScalarDictEntries    = 256
-	stripeEncoderPoolMaxCap = 1 << 20 // 1 MiB scratch cap retained in sync.Pool
+	stripeEncoderPoolMaxCap = 1 << 20 // 1 MiB per reusable encoder buffer
 
 	colFlagAllValid uint8 = 1 << 0
 	colFlagAllNull  uint8 = 1 << 1

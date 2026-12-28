@@ -8,10 +8,10 @@ import (
 	"runtime/trace"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/hlc"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/query"
 	sqldriver "github.com/thesyncim/vibedb/sql/driver"
@@ -23,28 +23,17 @@ const (
 	sqlReadEncodeMaxPoolCap = maxFrameArenaBytes
 )
 
-var sqlReadEncodePool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, sqlReadEncodeInitialCap)
-		return &buf
-	},
-}
+var sqlReadEncodePool = memlife.NewBytePool(sqlReadEncodeInitialCap, sqlReadEncodeMaxPoolCap)
 
 func releaseSQLReadEncodeBuf(bufPtr *[]byte, b []byte) {
+	// Retain the original buffer if encoding failed or outgrew the cap.
 	clear(b)
-	if cap(b) <= sqlReadEncodeMaxPoolCap {
-		*bufPtr = b[:0]
-		sqlReadEncodePool.Put(bufPtr)
-		return
+	if b != nil && cap(b) <= sqlReadEncodeMaxPoolCap {
+		*bufPtr = b
+	} else {
+		clear((*bufPtr)[:cap(*bufPtr)])
 	}
-	// b grew onto an oversized backing array (> sqlReadEncodeMaxPoolCap).
-	// Scrub and return the original small pooled buffer so the pool stays warm
-	// without retaining the oversized allocation.
-	if orig := *bufPtr; cap(orig) > 0 && cap(orig) <= sqlReadEncodeMaxPoolCap {
-		clear(orig[:cap(orig)])
-		*bufPtr = orig[:0]
-		sqlReadEncodePool.Put(bufPtr)
-	}
+	sqlReadEncodePool.Put(bufPtr)
 }
 
 var errSQLReadFrameBound = errors.New("shardservice: encoded SQL result exceeds its frame budget")
@@ -138,7 +127,19 @@ type sqlReadSink struct {
 	csba     csbaEncodeScratch
 }
 
-var sqlReadSinkPool = sync.Pool{New: func() any { return new(sqlReadSink) }}
+var sqlReadSinkPool = memlife.NewPool(nil, (*sqlReadSink).reset)
+
+func (s *sqlReadSink) reset() bool {
+	// VisitRawColumnStreamsFiltered closes its cursor. Its private filter
+	// and leaf views are valid only for the lifetime of the read cut.
+	s.raw = durable.RawStreamScratch{}
+	s.w = resultWriter{}
+	s.dst, s.names, s.cwptOut = nil, nil, nil
+	s.limit, s.cwptRows = 0, 0
+	s.started, s.cwptUsed = false, false
+	s.trimMask = memlife.ReuseBytes(s.trimMask, maxFrameArenaBytes)
+	return s.csba.resetForPool()
+}
 
 func (s *sqlReadSink) start() error {
 	if s.started {
@@ -352,19 +353,9 @@ func (s *sqlReadSink) TryStreamRawFiltered(
 // which the caller closes.
 func encodeSQLReadInto(ctx context.Context, dst []byte, read sqlColumnReader, args []any, cursor *sqldriver.Cursor, limit int, cancel *query.CancelFlag) ([]byte, error) {
 	limit = min(limit, maxFrameBody+5)
-	sink := sqlReadSinkPool.Get().(*sqlReadSink)
+	sink := sqlReadSinkPool.Get()
 	sink.dst, sink.names, sink.limit = dst, read.Columns(), limit
-	defer func() {
-		sink.w = resultWriter{}
-		sink.dst = nil
-		sink.names = nil
-		sink.limit = 0
-		sink.started = false
-		sink.cwptOut = nil
-		sink.cwptRows = 0
-		sink.cwptUsed = false
-		sqlReadSinkPool.Put(sink)
-	}()
+	defer sqlReadSinkPool.Put(sink)
 	streamed, err := read.QueryColumnsInto(ctx, args, sink, cursor)
 	if !streamed && err == nil {
 		defer trace.StartRegion(ctx, "sql.read.encode").End()
@@ -445,7 +436,7 @@ func finishSQLRead(b []byte, rows int, err error, names []string, limit int) ([]
 // frame outlives the cursor without a detached row/cell matrix or a second
 // cursor scan.
 func encodeSQLReadCursor(cursor query.Cursor, names []string, limit int, cancel *query.CancelFlag) ([]byte, error) {
-	bufPtr := sqlReadEncodePool.Get().(*[]byte)
+	bufPtr := sqlReadEncodePool.Get(0)
 	b, err := encodeSQLReadCursorInto(*bufPtr, cursor, names, limit, cancel)
 	if err != nil {
 		releaseSQLReadEncodeBuf(bufPtr, nil)
@@ -462,7 +453,7 @@ func (response *ShardResponse) encodeSQLReadError(limit int) ([]byte, error) {
 	if !response.fitsSQLBudget(limit) {
 		return nil, errSQLReadFrameBound
 	}
-	bufPtr := sqlReadEncodePool.Get().(*[]byte)
+	bufPtr := sqlReadEncodePool.Get(0)
 	base := (*bufPtr)[:0]
 	e := encbuf{b: append(base, tagResponse, 0, 0, 0, 0)}
 	if err := e.shardResponse(response); err != nil {
@@ -720,6 +711,24 @@ type csbaEncodeScratch struct {
 	nullRows    []byte
 	nullColOff  []int
 	anyNull     bool
+}
+
+func (c *csbaEncodeScratch) resetForPool() bool {
+	// Column arrays grow together. Dropping the whole set preserves that
+	// invariant and bounds the encoder's per-column dictionary workspace.
+	if cap(c.colTypes) > maxPooledResultColumns || cap(c.spec) > maxPooledResultColumns ||
+		cap(c.selInts) > maxPooledResultCells || cap(c.intsTmp) > maxPooledResultCells ||
+		cap(c.dictCodes) > maxPooledResultCells || cap(c.dictEntries) > maxPooledResultCells ||
+		cap(c.dictOff) > maxPooledResultCells || cap(c.keepLeafRow) > maxPooledResultCells ||
+		cap(c.slab.data) > maxPooledResultBytes || cap(c.slab.off) > maxPooledResultCells ||
+		cap(c.nullRows) > maxPooledResultBytes || cap(c.strRows) > maxPooledResultCells {
+		return false
+	}
+	c.views = memlife.ResetSlice(c.views[:cap(c.views)], maxPooledResultColumns)
+	c.cols = memlife.ResetSlice(c.cols[:cap(c.cols)], maxPooledResultColumns)
+	c.dictEntries = memlife.ResetSlice(c.dictEntries[:cap(c.dictEntries)], maxPooledResultCells)
+	c.strRows = memlife.ResetSlice(c.strRows[:cap(c.strRows)], maxPooledResultCells)
+	return true
 }
 
 func (c *csbaEncodeScratch) ensureEncoder(ncols int, colTypes []byte) *colwire.StreamBatchEncoder {

@@ -6,8 +6,8 @@ import (
 	"math"
 	"math/bits"
 	"slices"
-	"sync"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
 
@@ -50,22 +50,21 @@ type ALPMode uint8
 // ALPFrame is an immutable, validated read view over an AFM1 frame.
 // Safe for concurrent reads across goroutines.
 type ALPFrame struct {
-	body       []byte
-	mode       uint8
-	exp        uint8
-	fac        uint8
-	count      uint32
-	patchCount uint32
-	// Precomputed ALP body offsets.
-	subMode      uint8
+	body         []byte
 	forBase      uint64
-	forWidth     uint8 // bit width if bitPacked else byte width
-	bitPacked    bool
-	ransEncoded  bool
+	count        uint32
+	patchCount   uint32
 	dataOff      uint32
 	dataLen      uint32
 	patchIdxOff  uint32
 	patchBitsOff uint32
+	mode         uint8
+	exp          uint8
+	fac          uint8
+	subMode      uint8
+	forWidth     uint8 // bit width if bitPacked else byte width
+	bitPacked    bool
+	ransEncoded  bool
 }
 
 // Count returns the number of float64 values in the frame.
@@ -129,8 +128,33 @@ type alpEncodeScratch struct {
 	streamOut  []byte
 }
 
-var alpEncodePool = sync.Pool{
-	New: func() any { return &alpEncodeScratch{} },
+const alpPoolMaxBytes = 1 << 20
+
+var alpEncodePool = memlife.NewPool(nil, (*alpEncodeScratch).resetForPool)
+
+func (sc *alpEncodeScratch) resetForPool() bool {
+	// Every rANS input is bounded by the raw byte count. Drop the entire
+	// encoder, including the private rANS workspace, after larger frames.
+	if cap(sc.raw) > alpPoolMaxBytes {
+		*sc = alpEncodeScratch{}
+		return false
+	}
+	sc.raw = memlife.ReuseBytes(sc.raw, alpPoolMaxBytes)
+	sc.tx = memlife.ReuseBytes(sc.tx, alpPoolMaxBytes)
+	sc.bestBody = memlife.ReuseBytes(sc.bestBody, alpPoolMaxBytes)
+	sc.ransBuf = memlife.ReuseBytes(sc.ransBuf, alpPoolMaxBytes)
+	sc.alpBest = memlife.ReuseBytes(sc.alpBest, alpPoolMaxBytes)
+	sc.alpTrial = memlife.ReuseBytes(sc.alpTrial, alpPoolMaxBytes)
+	sc.packedData = memlife.ReuseBytes(sc.packedData, alpPoolMaxBytes)
+	sc.byteRaw = memlife.ReuseBytes(sc.byteRaw, alpPoolMaxBytes)
+	sc.comp = memlife.ReuseBytes(sc.comp, alpPoolMaxBytes)
+	sc.streamOut = memlife.ReuseBytes(sc.streamOut, alpPoolMaxBytes)
+	sc.encs = memlife.ReuseCap(sc.encs, alpPoolMaxBytes/8)
+	sc.deltas = memlife.ReuseCap(sc.deltas, alpPoolMaxBytes/8)
+	sc.deltasU = memlife.ReuseCap(sc.deltasU, alpPoolMaxBytes/8)
+	sc.patchIdx = memlife.ReuseCap(sc.patchIdx, alpPoolMaxBytes/4)
+	sc.patchBits = memlife.ReuseCap(sc.patchBits, alpPoolMaxBytes/8)
+	return true
 }
 
 // MarshalALPInto encodes vals into a bit-exact, Castagnoli CRC32C-protected
@@ -160,12 +184,12 @@ func MarshalALPInto(dst []byte, vals []float64) []byte {
 		return out
 	}
 
-	sc := alpEncodePool.Get().(*alpEncodeScratch)
+	sc := alpEncodePool.Get()
 	defer alpEncodePool.Put(sc)
-	return marshalALPWithScratchInto(dst, vals, sc)
+	return sc.marshalInto(dst, vals)
 }
 
-func marshalALPWithScratchInto(dst []byte, vals []float64, sc *alpEncodeScratch) []byte {
+func (sc *alpEncodeScratch) marshalInto(dst []byte, vals []float64) []byte {
 	n := len(vals)
 	raw := growBytes(sc.raw, n*8)
 	for i, v := range vals {
@@ -208,7 +232,7 @@ func marshalALPWithScratchInto(dst []byte, vals []float64, sc *alpEncodeScratch)
 	}
 
 	// Candidate 3: Lossless ALP decimal scaling + FOR/Delta-FOR + VRA1 + exact bit patches.
-	if body, exp, fac, pCnt, ok := tryEncodeALP(vals, sc); ok {
+	if body, exp, fac, pCnt, ok := sc.tryEncode(vals); ok {
 		consider(afmModeALP, exp, fac, pCnt, body)
 	}
 	sc.bestBody = bestBody
@@ -242,7 +266,7 @@ type alpCand struct {
 	hits int
 }
 
-func tryEncodeALP(vals []float64, sc *alpEncodeScratch) ([]byte, uint8, uint8, uint32, bool) {
+func (sc *alpEncodeScratch) tryEncode(vals []float64) ([]byte, uint8, uint8, uint32, bool) {
 	n := len(vals)
 	sampleLen := min(n, 64)
 	step := max(1, n/sampleLen)
@@ -326,7 +350,7 @@ func tryEncodeALP(vals []float64, sc *alpEncodeScratch) ([]byte, uint8, uint8, u
 				}
 				src = deltas
 			}
-			pay := encodeALPIntStream(src, sub, sc)
+			pay := sc.encodeIntStream(src, sub)
 			// Append exact patch table: [patchIdx u32...][patchBits u64...].
 			total := len(pay) + len(patchIdx)*12
 			if haveBest && total >= len(best) {
@@ -357,9 +381,9 @@ func tryEncodeALP(vals []float64, sc *alpEncodeScratch) ([]byte, uint8, uint8, u
 	return best, bestExp, bestFac, bestPatches, true
 }
 
-// encodeALPIntStream encodes src as [subMode:1][flags:1][base:8][width:1][dataLen:4][data].
+// encodeIntStream encodes src as [subMode:1][flags:1][base:8][width:1][dataLen:4][data].
 // flags bit0 = bit-packed, bit1 = VRA1-compressed byte-aligned deltas.
-func encodeALPIntStream(src []int64, subMode uint8, sc *alpEncodeScratch) []byte {
+func (sc *alpEncodeScratch) encodeIntStream(src []int64, subMode uint8) []byte {
 	n := len(src)
 	mn, mx := src[0], src[0]
 	for _, v := range src[1:] {

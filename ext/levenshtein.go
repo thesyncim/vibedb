@@ -2,8 +2,9 @@ package ext
 
 import (
 	"bytes"
-	"sync"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -18,14 +19,19 @@ type levScratch struct {
 	rb []rune
 }
 
-var levScratchPool = sync.Pool{
-	New: func() any {
-		return &levScratch{
-			dp: make([]int, 0, 512),
-			ra: make([]rune, 0, 512),
-			rb: make([]rune, 0, 512),
-		}
-	},
+var levScratchPool = memlife.NewPool(func() *levScratch {
+	return &levScratch{
+		dp: make([]int, 0, 512),
+		ra: make([]rune, 0, 512),
+		rb: make([]rune, 0, 512),
+	}
+}, (*levScratch).resetForPool)
+
+func (sc *levScratch) resetForPool() bool {
+	sc.dp = memlife.ReuseCap(sc.dp, levMaxPooledCap)
+	sc.ra = memlife.ReuseCap(sc.ra, levMaxPooledCap)
+	sc.rb = memlife.ReuseCap(sc.rb, levMaxPooledCap)
+	return true
 }
 
 func (sc *levScratch) row(n int) []int {
@@ -35,12 +41,6 @@ func (sc *levScratch) row(n int) []int {
 		sc.dp = sc.dp[:n]
 	}
 	return sc.dp
-}
-
-func putLevScratch(sc *levScratch) {
-	if cap(sc.dp) <= levMaxPooledCap && cap(sc.ra) <= levMaxPooledCap && cap(sc.rb) <= levMaxPooledCap {
-		levScratchPool.Put(sc)
-	}
 }
 
 // Levenshtein computes the exact rune-level Levenshtein edit distance between
@@ -121,7 +121,7 @@ func levenshteinASCII(a, b []byte, insCost, delCost, subCost int) int {
 	var dp []int
 	var sc *levScratch
 	if m > levStackLimit {
-		sc = levScratchPool.Get().(*levScratch)
+		sc = levScratchPool.Get()
 		dp = sc.row(m + 1)
 	} else {
 		var stack [levStackLimit + 1]int
@@ -154,7 +154,7 @@ func levenshteinASCII(a, b []byte, insCost, delCost, subCost int) int {
 	}
 	res := dp[m]
 	if sc != nil {
-		putLevScratch(sc)
+		levScratchPool.Put(sc)
 	}
 	return res
 }
@@ -183,7 +183,7 @@ func levenshteinUTF8(a, b []byte, insCost, delCost, subCost int) int {
 		rb := decodeRunesInto(bufB[:0], b)
 		return levenshteinRunes(ra, rb, insCost, delCost, subCost, nil)
 	}
-	sc := levScratchPool.Get().(*levScratch)
+	sc := levScratchPool.Get()
 	if cap(sc.ra) < na {
 		sc.ra = make([]rune, 0, na)
 	}
@@ -195,7 +195,7 @@ func levenshteinUTF8(a, b []byte, insCost, delCost, subCost int) int {
 	sc.ra = ra
 	sc.rb = rb
 	res := levenshteinRunes(ra, rb, insCost, delCost, subCost, sc)
-	putLevScratch(sc)
+	levScratchPool.Put(sc)
 	return res
 }
 
@@ -399,7 +399,7 @@ func levenshteinLessEqualASCII(a, b []byte, maxD int) int {
 		return int(dp[m])
 	}
 	// Longer inputs fall back to banded pooled DP.
-	sc := levScratchPool.Get().(*levScratch)
+	sc := levScratchPool.Get()
 	dp := sc.row(m + 1)
 	inf := maxD + 1
 	for j := 0; j <= m; j++ {
@@ -457,12 +457,12 @@ func levenshteinLessEqualASCII(a, b []byte, maxD int) int {
 			}
 		}
 		if rowMin > maxD {
-			putLevScratch(sc)
+			levScratchPool.Put(sc)
 			return maxD + 1
 		}
 	}
 	res := dp[m]
-	putLevScratch(sc)
+	levScratchPool.Put(sc)
 	if res > maxD {
 		return maxD + 1
 	}

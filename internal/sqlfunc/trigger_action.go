@@ -18,7 +18,7 @@ func (p *triggerParser) identifier() string {
 	}
 	name := p.tok.lit
 	if !p.tok.quoted {
-		name = strings.ToLower(name)
+		name = p.names.lower(name)
 	}
 	p.advance()
 	return name
@@ -61,15 +61,15 @@ func (p *triggerParser) expression(depth int) {
 		return
 	}
 	for p.err == nil {
+		fn := p.tok.keyword("LOWER", "UPPER", "TRIM", "ABS", "COALESCE")
 		switch {
 		case p.tok.kind == tokLParen:
 			p.punct(tokLParen, "(")
 			p.expression(depth + 1)
 			p.punct(tokRParen, ")")
-		case p.tok.isKeyword("LOWER"), p.tok.isKeyword("UPPER"), p.tok.isKeyword("TRIM"),
-			p.tok.isKeyword("ABS"), p.tok.isKeyword("COALESCE"):
-			variadic := p.tok.isKeyword("COALESCE")
-			p.sql.WriteString(strings.ToUpper(p.tok.lit))
+		case fn != "":
+			variadic := fn == "COALESCE"
+			p.sql.WriteString(fn)
 			p.advance()
 			p.punct(tokLParen, "(")
 			p.expression(depth + 1)
