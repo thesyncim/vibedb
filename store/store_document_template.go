@@ -6,6 +6,7 @@ import (
 	"math"
 	"unsafe"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/document"
 	"github.com/thesyncim/vibejson/x/keyhash"
@@ -118,7 +119,7 @@ func storeDocumentTemplateEqual(a, b vibejson.Index) bool {
 // regions and released deterministically via release.
 type storeRowLayoutBuf struct {
 	heap []storeOwnedRowLayout
-	slab storeSlabLease
+	slab memlife.SlabLease
 	n    int
 }
 
@@ -127,7 +128,9 @@ func newStoreRowLayoutBuf(count int) storeRowLayoutBuf {
 		return storeRowLayoutBuf{}
 	}
 	if count <= math.MaxInt/4 && count*4 >= storeSlabMinBytes {
-		return storeRowLayoutBuf{slab: acquireStoreSlab(count * 4), n: count}
+		if slab := acquireStoreSlab(count * 4); slab.Bytes() != nil {
+			return storeRowLayoutBuf{slab: slab, n: count}
+		}
 	}
 	return storeRowLayoutBuf{heap: make([]storeOwnedRowLayout, count), n: count}
 }
@@ -135,22 +138,22 @@ func newStoreRowLayoutBuf(count int) storeRowLayoutBuf {
 func (b storeRowLayoutBuf) len() int { return b.n }
 
 func (b storeRowLayoutBuf) get(i int) storeOwnedRowLayout {
-	if b.slab.buf != nil {
-		return storeOwnedRowLayout(binary.LittleEndian.Uint32(b.slab.buf[i*4 : i*4+4]))
+	if buf := b.slab.Bytes(); buf != nil {
+		return storeOwnedRowLayout(binary.LittleEndian.Uint32(buf[i*4 : i*4+4]))
 	}
 	return b.heap[i]
 }
 
 func (b storeRowLayoutBuf) set(i int, v storeOwnedRowLayout) {
-	if b.slab.buf != nil {
-		binary.LittleEndian.PutUint32(b.slab.buf[i*4:i*4+4], uint32(v))
+	if buf := b.slab.Bytes(); buf != nil {
+		binary.LittleEndian.PutUint32(buf[i*4:i*4+4], uint32(v))
 		return
 	}
 	b.heap[i] = v
 }
 
 func (b *storeRowLayoutBuf) release() {
-	b.slab.release()
+	b.slab.Release()
 	b.heap = nil
 	b.n = 0
 }

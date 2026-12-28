@@ -42,6 +42,17 @@ func (l SlabLease) Bytes() []byte {
 	return l.buf
 }
 
+// IsOffHeap reports whether this lease is backed by an OffHeapSlab slot or an
+// MmapBackend spill region rather than a Go-heap fallback or empty lease.
+func (l SlabLease) IsOffHeap() bool {
+	return l.kind == leaseKindSlab || l.kind == leaseKindSpill
+}
+
+// IsSpill reports whether this lease is backed by an MmapBackend spill region.
+func (l SlabLease) IsSpill() bool {
+	return l.kind == leaseKindSpill
+}
+
 // Release returns the underlying buffer to its owning tier, unmaps an
 // oversized spill region, or uncharges a Go-heap fallback. Calling Release
 // more than once on the same SlabLease is a safe no-op.
@@ -196,6 +207,32 @@ func (s *TieredSlab) Acquire(size int) SlabLease {
 		trackID: trackID,
 		kind:    leaseKindHeap,
 	}
+}
+
+// AcquireTier attempts to reserve a slot strictly from tier index tier without
+// overflowing to larger tiers, spilling to mmap, or allocating on the Go heap.
+// Returns a zero SlabLease and false if the slab is closed, tier is out of
+// range, size <= 0 or exceeds the tier's slot size, or the tier is exhausted.
+// Warm calls perform zero heap allocations.
+func (s *TieredSlab) AcquireTier(tier, size int) (SlabLease, bool) {
+	if s == nil || size <= 0 || tier < 0 || tier >= len(s.tiers) || s.closed.Load() {
+		return SlabLease{}, false
+	}
+	entry := s.tiers[tier]
+	if size > entry.slotSize {
+		return SlabLease{}, false
+	}
+	h, slot, ok := entry.slab.Alloc()
+	if !ok {
+		return SlabLease{}, false
+	}
+	return SlabLease{
+		parent: s,
+		buf:    slot[:size:size],
+		handle: h,
+		tier:   tier,
+		kind:   leaseKindSlab,
+	}, true
 }
 
 // Close closes the spill backend and all underlying OffHeapSlab tiers.

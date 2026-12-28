@@ -68,6 +68,9 @@ func TestTieredSlabTiersSpillFallbackAndLeakCheck(t *testing.T) {
 	// Hit tier 0 twice (exact fit and smaller).
 	l0 := ts.Acquire(32)
 	l1 := ts.Acquire(64)
+	if !l0.IsOffHeap() || l0.IsSpill() {
+		t.Fatalf("l0 flags IsOffHeap=%v IsSpill=%v, want true/false", l0.IsOffHeap(), l0.IsSpill())
+	}
 	if len(l0.Bytes()) != 32 || cap(l0.Bytes()) != 32 {
 		t.Fatalf("l0 shape len=%d cap=%d, want 32/32", len(l0.Bytes()), cap(l0.Bytes()))
 	}
@@ -77,6 +80,17 @@ func TestTieredSlabTiersSpillFallbackAndLeakCheck(t *testing.T) {
 	_, _, live0, _ := ts.TierStats(0)
 	if live0 != 2 {
 		t.Fatalf("tier 0 live = %d, want 2", live0)
+	}
+
+	// Tier 0 is full; AcquireTier(0, ...) refuses to overflow into tier 1 or heap.
+	if miss, ok := ts.AcquireTier(0, 32); ok || miss.Bytes() != nil {
+		t.Fatalf("AcquireTier(0) succeeded when full: ok=%v", ok)
+	}
+	if miss, ok := ts.AcquireTier(0, 128); ok || miss.Bytes() != nil {
+		t.Fatalf("AcquireTier(0, 128) succeeded past slot size: ok=%v", ok)
+	}
+	if miss, ok := ts.AcquireTier(9, 32); ok || miss.Bytes() != nil {
+		t.Fatalf("AcquireTier(9) succeeded out of range: ok=%v", ok)
 	}
 
 	// Tier 0 is full; next small request overflows into tier 1.
@@ -96,7 +110,7 @@ func TestTieredSlabTiersSpillFallbackAndLeakCheck(t *testing.T) {
 	// Both tiers are now full; next fitting request falls back to tracked Go heap.
 	beforeHeap := LiveBytes(TagQueryScratch)
 	lHeap := ts.Acquire(64)
-	if lHeap.kind != leaseKindHeap || len(lHeap.Bytes()) != 64 {
+	if lHeap.kind != leaseKindHeap || lHeap.IsOffHeap() || lHeap.IsSpill() || len(lHeap.Bytes()) != 64 {
 		t.Fatalf("expected heap fallback, got kind=%d len=%d", lHeap.kind, len(lHeap.Bytes()))
 	}
 	if LiveBytes(TagQueryScratch) <= beforeHeap {
@@ -106,7 +120,7 @@ func TestTieredSlabTiersSpillFallbackAndLeakCheck(t *testing.T) {
 	// Oversized request spills to MmapBackend.
 	beforeSpill := LiveBytes(TagQueryScratch)
 	lSpill := ts.Acquire(8192)
-	if lSpill.kind != leaseKindSpill || len(lSpill.Bytes()) != 8192 || cap(lSpill.Bytes()) != 8192 {
+	if lSpill.kind != leaseKindSpill || !lSpill.IsOffHeap() || !lSpill.IsSpill() || len(lSpill.Bytes()) != 8192 || cap(lSpill.Bytes()) != 8192 {
 		t.Fatalf("expected spill lease of 8192, got kind=%d len=%d cap=%d", lSpill.kind, len(lSpill.Bytes()), cap(lSpill.Bytes()))
 	}
 	if LiveBytes(TagQueryScratch) < beforeSpill+8192 {
@@ -212,5 +226,16 @@ func TestTieredSlabSteadyStateZeroAllocs(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("TieredSlab steady-state Acquire/Release allocs = %v, want 0", allocs)
+	}
+	tierAllocs := testing.AllocsPerRun(1000, func() {
+		l, ok := ts.AcquireTier(0, 192)
+		if !ok {
+			t.Fatal("AcquireTier(0) failed")
+		}
+		l.Bytes()[0] = 7
+		l.Release()
+	})
+	if tierAllocs != 0 {
+		t.Fatalf("TieredSlab steady-state AcquireTier/Release allocs = %v, want 0", tierAllocs)
 	}
 }

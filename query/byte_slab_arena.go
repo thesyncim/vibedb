@@ -21,12 +21,16 @@ const (
 
 var (
 	queryByteSlabOnce sync.Once
-	queryByteSlabPool *memlife.OffHeapSlab
+	queryByteSlabPool *memlife.TieredSlab
 )
 
-func sharedQueryByteSlabPool() *memlife.OffHeapSlab {
+func sharedQueryByteSlabPool() *memlife.TieredSlab {
 	queryByteSlabOnce.Do(func() {
-		s, err := memlife.NewOffHeapSlab(memlife.TagQueryScratch, byteSlabMaxBytes, queryByteSlabPoolSlots, true)
+		s, err := memlife.NewTieredSlab(
+			memlife.TagQueryScratch,
+			[]memlife.SlabTier{{Size: byteSlabMaxBytes, Capacity: queryByteSlabPoolSlots}},
+			true,
+		)
 		if err == nil {
 			queryByteSlabPool = s
 		}
@@ -35,11 +39,11 @@ func sharedQueryByteSlabPool() *memlife.OffHeapSlab {
 }
 
 // byteSlabExtra holds cold oversized-slab state and optional off-heap slab
-// handles (1:1 with byteSlabArena.slabs; 0 marks a heap-backed slab) so small
-// arenas avoid pointer and handle overhead.
+// leases (1:1 with byteSlabArena.slabs; zero marks a heap-backed slab) so small
+// arenas avoid pointer and lease overhead.
 type byteSlabExtra struct {
 	largeSlabs [][]byte
-	handles    []memlife.SlabHandle
+	leases     []memlife.SlabLease
 	largeUsed  int
 }
 
@@ -50,9 +54,9 @@ type byteSlabExtra struct {
 //
 // The zero value is ready to use. When enableOffHeap is set by a strictly
 // scoped owner that calls release, standard byteSlabMaxBytes slabs are leased
-// from the shared memlife.OffHeapSlab (with clean heap fallback when full).
+// from the shared memlife.TieredSlab (with clean heap fallback when full).
 // reset retains warmed slabs for zero-alloc reuse; release returns every
-// leased handle and drops all backing storage.
+// leased slot and drops all backing storage.
 type byteSlabArena struct {
 	slabs      [][]byte       // standard bump-allocated arena slabs (4 KiB -> 256 KiB cap, or single exact slab via resetExact)
 	extra      *byteSlabExtra // lazy oversized slabs + off-heap handles
@@ -98,18 +102,13 @@ func (a *byteSlabArena) ensureExtra() *byteSlabExtra {
 }
 
 func (a *byteSlabArena) releaseHandles() {
-	if a == nil || a.extra == nil || len(a.extra.handles) == 0 {
+	if a == nil || a.extra == nil || len(a.extra.leases) == 0 {
 		return
 	}
-	if pool := queryByteSlabPool; pool != nil {
-		for i, h := range a.extra.handles {
-			if h != 0 {
-				_ = pool.Free(h)
-				a.extra.handles[i] = 0
-			}
-		}
+	for i := range a.extra.leases {
+		a.extra.leases[i].Release()
 	}
-	a.extra.handles = nil
+	a.extra.leases = nil
 }
 
 func (a *byteSlabArena) reset() {
@@ -168,16 +167,11 @@ func (a *byteSlabArena) resetExact(need int) {
 		return
 	}
 	if len(a.slabs) > 0 && cap(a.slabs[0]) >= need {
-		if a.extra != nil && len(a.extra.handles) > 1 {
-			if pool := queryByteSlabPool; pool != nil {
-				for i := 1; i < len(a.extra.handles); i++ {
-					if h := a.extra.handles[i]; h != 0 {
-						_ = pool.Free(h)
-						a.extra.handles[i] = 0
-					}
-				}
+		if a.extra != nil && len(a.extra.leases) > 1 {
+			for i := 1; i < len(a.extra.leases); i++ {
+				a.extra.leases[i].Release()
 			}
-			a.extra.handles = a.extra.handles[:1]
+			a.extra.leases = a.extra.leases[:1]
 		}
 		if len(a.slabs) > 1 {
 			a.slabs = a.slabs[:1]
@@ -270,8 +264,8 @@ func (a *byteSlabArena) allocSlow(need int) []byte {
 				target = a.activeSlab + 1
 				a.slabs[target], a.slabs[next] = a.slabs[next], a.slabs[target]
 			}
-			if target != next && a.extra != nil && len(a.extra.handles) > 0 {
-				a.extra.handles[target], a.extra.handles[next] = a.extra.handles[next], a.extra.handles[target]
+			if target != next && a.extra != nil && len(a.extra.leases) > 0 {
+				a.extra.leases[target], a.extra.leases[next] = a.extra.leases[next], a.extra.leases[target]
 			}
 			a.activeSlab = target
 			slab = a.slabs[target]
@@ -302,14 +296,15 @@ func (a *byteSlabArena) allocSlow(need int) []byte {
 		slabSize = need
 	}
 	var (
-		slab   []byte
-		handle memlife.SlabHandle
+		slab  []byte
+		lease memlife.SlabLease
 	)
 	if a.offHeap && slabSize == byteSlabMaxBytes && slabSize >= need {
 		if pool := sharedQueryByteSlabPool(); pool != nil {
-			if h, buf, ok := pool.Alloc(); ok {
+			if l, ok := pool.AcquireTier(0, byteSlabMaxBytes); ok {
+				buf := l.Bytes()
 				slab = buf[:need:byteSlabMaxBytes]
-				handle = h
+				lease = l
 			}
 		}
 	}
@@ -318,14 +313,14 @@ func (a *byteSlabArena) allocSlow(need int) []byte {
 	}
 	a.activeSlab = len(a.slabs)
 	a.slabs = append(a.slabs, slab)
-	if handle != 0 {
+	if lease.IsOffHeap() {
 		ex := a.ensureExtra()
-		for len(ex.handles) < a.activeSlab {
-			ex.handles = append(ex.handles, 0)
+		for len(ex.leases) < a.activeSlab {
+			ex.leases = append(ex.leases, memlife.SlabLease{})
 		}
-		ex.handles = append(ex.handles, handle)
-	} else if a.extra != nil && len(a.extra.handles) > 0 {
-		a.extra.handles = append(a.extra.handles, 0)
+		ex.leases = append(ex.leases, lease)
+	} else if a.extra != nil && len(a.extra.leases) > 0 {
+		a.extra.leases = append(a.extra.leases, memlife.SlabLease{})
 	}
 	a.dataCap += slabSize
 	a.dataLen += need
