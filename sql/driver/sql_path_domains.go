@@ -318,6 +318,8 @@ func columnSQLType(sqlType string, exactNumeric bool, types sqlast.JSONType) sql
 		return sqlast.SQLTypeBool
 	case sqlast.TypeString:
 		return sqlast.SQLTypeText
+	case sqlast.TypeArray:
+		return sqlast.SQLTypeArray
 	default:
 		return sqlast.SQLTypeUnknown
 	}
@@ -369,6 +371,8 @@ func declaredSpecialSQLType(sqlType string) sqlast.SQLType {
 		return sqlast.SQLTypeJSONB
 	case strings.EqualFold(sqlType, "JSON"):
 		return sqlast.SQLTypeJSON
+	case strings.HasSuffix(sqlType, "[]"):
+		return sqlast.SQLTypeArray
 	}
 	return sqlast.SQLTypeUnknown
 }

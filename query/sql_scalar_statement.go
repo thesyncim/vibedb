@@ -115,7 +115,8 @@ type statementScalarNode struct {
 	// PostgreSQL's operator result rules. Arithmetic semantics follow it,
 	// never the runtime value: an integer-typed / truncates and an
 	// integer-typed result is range checked against its width.
-	sqlType sqlast.SQLType
+	sqlType  sqlast.SQLType
+	jsonStep bool
 }
 
 type statementScalarDependencySpec struct {

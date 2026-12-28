@@ -96,6 +96,9 @@ func (c *colCompiler) predicate(e *sqlast.Expr) *colExpr {
 		}
 	case sqlast.ExprScalarTruth:
 		if x := c.scalar(e.ScalarLeft, boolean); x != nil && x.typ.kind == colBool {
+			if e.Negated {
+				return &colExpr{op: colOpNot, typ: boolean, kids: []*colExpr{x}}
+			}
 			return x
 		}
 	case sqlast.ExprBetween:

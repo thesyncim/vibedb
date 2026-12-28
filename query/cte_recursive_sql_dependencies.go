@@ -457,12 +457,6 @@ func (owner *Statement) installFullFrameRecursiveSQLDefinition(
 	if baseTable == "" {
 		baseTable = anchorStmt.Table()
 	}
-	if baseTable == "" {
-		return fmt.Errorf(
-			"query: recursive SQL definition %q has no coherent base table: %w",
-			descriptor.name, errStatementRecursiveDefinition,
-		)
-	}
 	prepared := &statementRecursiveDefinition{
 		definition: definition, descriptor: descriptor,
 		anchor: anchor, recursive: recursive,
@@ -861,22 +855,30 @@ func (plan *recursiveSQLDefinitionPlan) fullFrameTermTree(
 	if !ok {
 		driving, ok = recursiveSQLPhysicalSource(plan.anchor, plan.anchor, 0)
 	}
-	if !ok {
-		return nil, "", fmt.Errorf(
-			"recursive definition %q has no physical source",
-			plan.definition.Name,
-		)
-	}
-	driving.Join = sqlast.JoinNone
-	driving.On = nil
-	driving.Lateral = nil
-	path := &sqlast.PathExpr{Source: 0, Pos: driving.Pos}
-	columns := make([]sqlast.ResultColumn, len(names))
-	for i := range columns {
-		columns[i] = sqlast.ResultColumn{Path: path, Alias: names[i], Pos: driving.Pos}
-	}
-	placeholder := &sqlast.SelectStmt{
-		Columns: columns, From: []sqlast.TableRef{driving},
+	var placeholder *sqlast.SelectStmt
+	if ok {
+		driving.Join = sqlast.JoinNone
+		driving.On = nil
+		driving.Lateral = nil
+		path := &sqlast.PathExpr{Source: 0, Pos: driving.Pos}
+		columns := make([]sqlast.ResultColumn, len(names))
+		for i := range columns {
+			columns[i] = sqlast.ResultColumn{Path: path, Alias: names[i], Pos: driving.Pos}
+		}
+		placeholder = &sqlast.SelectStmt{
+			Columns: columns, From: []sqlast.TableRef{driving},
+		}
+	} else {
+		pos := recursiveSQLSelectPos(plan.anchor)
+		columns := make([]sqlast.ResultColumn, len(names))
+		for i := range columns {
+			columns[i] = sqlast.ResultColumn{
+				Scalar: &sqlast.ScalarExpr{Kind: sqlast.ScalarNull, Pos: pos},
+				Alias:  names[i],
+				Pos:    pos,
+			}
+		}
+		placeholder = &sqlast.SelectStmt{Columns: columns}
 	}
 	name := "\x00recursive-delta:" + strconv.Itoa(plan.index)
 	definition := []sqlast.CommonTableExpr{{

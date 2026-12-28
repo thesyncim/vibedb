@@ -610,6 +610,8 @@ func prepareTreeInCorrelationContext(
 			s.Release()
 			return nil, err
 		}
+	} else if ctes != nil {
+		s.ensureNested().ctes = ctes
 	}
 	if s.window() == nil && s.decorrelateScalarAggregateSubqueries() {
 		tree = s.tree
