@@ -132,7 +132,7 @@ func newBusyProposalOwner(t *testing.T, groups []raftmember.GroupKey, host owner
 	}
 
 	fences := make([]CommandFence, len(groups))
-	members := make(map[raftmember.GroupKey]ownerMember, len(groups))
+	members := newOwnerMemberTable(len(groups))
 	for index, group := range groups {
 		identity := raftmember.RuntimeIdentity{
 			Group: group, AllocationGeneration: 1, MemberID: 1,
@@ -145,16 +145,15 @@ func newBusyProposalOwner(t *testing.T, groups []raftmember.GroupKey, host owner
 			RelationManifestDigest: [32]byte{1}, RoutingVersion: 1, RouteGeneration: 1,
 		}
 		fences[index] = fence
-		members[group] = ownerMember{
+		members.put(group, ownerMember{
 			identity: identity, command: fence, generation: &ownerGeneration{},
-		}
+		})
 	}
 	owner := &Owner{
 		registry: registry, host: host, groups: append([]raftmember.GroupKey(nil), groups...),
 		members: members,
 		limits:  Limits{MaxIngressItems: 16, MaxIngressBytes: 64 << 20},
 		ingress: make(chan ownerRequest, 16), ready: make(chan struct{}), done: make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
 	}
 	return owner, fences, registry
 }

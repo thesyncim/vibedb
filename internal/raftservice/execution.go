@@ -215,9 +215,9 @@ func NewExecutionOwners(options ExecutionOptions) (*ExecutionOwners, error) {
 		}
 		result.ticks[lane] = make(chan struct{}, 1)
 		item := metadata[lane]
-		pointSlots := make(map[raftmember.GroupKey]*pointReadViewSlot, len(item.members))
-		for _, member := range item.members {
-			pointSlots[member.Group] = &pointReadViewSlot{}
+		pointSlots := make([]*pointReadViewSlot, len(item.members))
+		for i := range item.members {
+			pointSlots[i] = &pointReadViewSlot{}
 		}
 		owner, err := newOwner(Options{
 			Registry: options.Registry, Members: item.members, CommandFences: item.commands,
@@ -230,10 +230,10 @@ func NewExecutionOwners(options ExecutionOptions) (*ExecutionOwners, error) {
 			return nil, err
 		}
 		result.owners[lane] = owner
-		for _, member := range item.members {
+		for i, member := range item.members {
 			entries = append(entries, executionOwnerEntry{
 				group: member.Group,
-				route: executionOwnerRoute{owner: owner, point: pointSlots[member.Group]},
+				route: executionOwnerRoute{owner: owner, point: pointSlots[i]},
 			})
 		}
 	}

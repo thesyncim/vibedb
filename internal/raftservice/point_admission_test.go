@@ -88,9 +88,9 @@ func newPointAdmissionFixture(t testing.TB) pointAdmissionFixture {
 	host := &pointAdmissionTestHost{authorityTestHost: base.host}
 	base.owner.host = host
 	slot := &pointReadViewSlot{}
-	member := base.owner.members[base.group]
+	member, _ := base.owner.members.get(base.group)
 	member.pointReadSlot = slot
-	base.owner.members[base.group] = member
+	base.owner.members.put(base.group, member)
 	serving := ServingState{Identity: member.identity, Command: member.command, Status: base.host.status}
 	if permit := base.owner.ensureServingFencePermit(serving); permit == nil {
 		t.Fatal("point admission permit was not published")
@@ -162,7 +162,8 @@ func TestExecutionOwnersBusyPointAdmissionNormalizesConcurrentAuthorization(t *t
 	fixture.host.mu.Lock()
 	fixture.host.busy = true
 	fixture.host.mu.Unlock()
-	expectedIdentity := fixture.owner.members[fixture.group].identity
+	expectedMember, _ := fixture.owner.members.get(fixture.group)
+	expectedIdentity := expectedMember.identity
 	var calls atomic.Int32
 	var cut LinearizablePointReadCut
 	err := fixture.owners.ReadLinearizablePointInto(t.Context(), LinearizablePointReadRequest{
@@ -283,13 +284,13 @@ func TestExecutionOwnersForcedRetryReauthorizesConcurrentOnlyRequest(t *testing.
 func TestExecutionOwnersPointSlotSurvivesMemberReplacement(t *testing.T) {
 	fixture := newPointAdmissionFixture(t)
 	defer fixture.close()
-	member := fixture.owner.members[fixture.group]
+	member, _ := fixture.owner.members.get(fixture.group)
 	next := member
 	next.command.RouteGeneration++
 	next.generation = &ownerGeneration{}
 	next.pointReadSlot = &pointReadViewSlot{}
 	fixture.owner.storeOwnerMember(fixture.group, next)
-	if got := fixture.owner.members[fixture.group].pointReadSlot; got != fixture.slot {
+	if got := func() *pointReadViewSlot { m, _ := fixture.owner.members.get(fixture.group); return m.pointReadSlot }(); got != fixture.slot {
 		t.Fatalf("member replacement changed stable point slot: got=%p want=%p", got, fixture.slot)
 	}
 	if fixture.slot.value.Load() != nil {

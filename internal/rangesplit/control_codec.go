@@ -138,14 +138,14 @@ func OpenSourceCaptureDescriptor(raw []byte) (SourceCaptureDescriptor, error) {
 		return SourceCaptureDescriptor{}, ErrSplitControlRecord
 	}
 	d := SourceCaptureDescriptor{Table: string(raw[captureControlHeaderBytes : len(raw)-sha256.Size])}
-	digests := []*[sha256.Size]byte{
-		&d.PlanDigest, &d.PlacementDigest,
-		&d.Base.DataChainDigest, &d.Base.BaseDigest, &d.Base.EntryDigest,
-		&d.Head.DataChainDigest, &d.Head.BaseDigest, &d.Head.EntryDigest,
-	}
-	for i := range digests {
-		copy(digests[i][:], raw[24+i*32:56+i*32])
-	}
+	copy(d.PlanDigest[:], raw[24:56])
+	copy(d.PlacementDigest[:], raw[56:88])
+	copy(d.Base.DataChainDigest[:], raw[88:120])
+	copy(d.Base.BaseDigest[:], raw[120:152])
+	copy(d.Base.EntryDigest[:], raw[152:184])
+	copy(d.Head.DataChainDigest[:], raw[184:216])
+	copy(d.Head.BaseDigest[:], raw[216:248])
+	copy(d.Head.EntryDigest[:], raw[248:280])
 	values := [9]uint64{}
 	for i := range values {
 		values[i] = binary.LittleEndian.Uint64(raw[280+i*8 : 288+i*8])
@@ -308,11 +308,14 @@ func OpenTailCursor(raw []byte) (TailCursor, error) {
 		return TailCursor{}, ErrSplitControlRecord
 	}
 	var c TailCursor
-	digests := []*[sha256.Size]byte{&c.planDigest, &c.placementDigest, &c.dataChainDigest, &c.baseDigest, &c.entryDigest,
-		&c.childBaseDigests[0], &c.childBaseDigests[1], &c.childBaseDigests[2]}
-	for i := range digests {
-		copy(digests[i][:], raw[24+i*32:56+i*32])
-	}
+	copy(c.planDigest[:], raw[24:56])
+	copy(c.placementDigest[:], raw[56:88])
+	copy(c.dataChainDigest[:], raw[88:120])
+	copy(c.baseDigest[:], raw[120:152])
+	copy(c.entryDigest[:], raw[152:184])
+	copy(c.childBaseDigests[0][:], raw[184:216])
+	copy(c.childBaseDigests[1][:], raw[216:248])
+	copy(c.childBaseDigests[2][:], raw[248:280])
 	c.applied = binary.LittleEndian.Uint64(raw[280:288])
 	c.term = binary.LittleEndian.Uint64(raw[288:296])
 	c.ownershipEpoch = binary.LittleEndian.Uint64(raw[296:304])
@@ -415,11 +418,14 @@ func readArtifactManifestControl(f []byte) (ChildArtifactManifest, error) {
 		return ChildArtifactManifest{}, ErrSplitControlRecord
 	}
 	m := ChildArtifactManifest{Present: true, Child: f[1]}
-	digests := []*[sha256.Size]byte{&m.PlanDigest, &m.PlacementDigest, &m.Source.DataChainDigest, &m.Source.BaseDigest,
-		&m.Source.EntryDigest, &m.HeaderDigest, &m.LastChunkDigest, &m.Digest}
-	for i := range digests {
-		copy(digests[i][:], f[8+i*32:40+i*32])
-	}
+	copy(m.PlanDigest[:], f[8:40])
+	copy(m.PlacementDigest[:], f[40:72])
+	copy(m.Source.DataChainDigest[:], f[72:104])
+	copy(m.Source.BaseDigest[:], f[104:136])
+	copy(m.Source.EntryDigest[:], f[136:168])
+	copy(m.HeaderDigest[:], f[168:200])
+	copy(m.LastChunkDigest[:], f[200:232])
+	copy(m.Digest[:], f[232:264])
 	values := [11]uint64{}
 	for i := range values {
 		values[i] = binary.LittleEndian.Uint64(f[264+i*8 : 272+i*8])

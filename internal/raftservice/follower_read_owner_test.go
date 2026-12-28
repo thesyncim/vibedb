@@ -162,7 +162,7 @@ func TestAppliedFloorFollowerReadParksUntilFloorIsApplied(t *testing.T) {
 		t.Fatalf("settled reply=%+v ready=%t pins=%d", reply, ready, fixture.generation.pinCount())
 	}
 	reply.read.generation.release()
-	if owner.ParkedFollowerReads() != 0 || len(owner.parkedReadsFor(fixture.group)) != 0 {
+	if owner.ParkedFollowerReads() != 0 || owner.parkedReadCountFor(fixture.group) != 0 {
 		t.Fatalf("settled read stayed parked: %d", owner.ParkedFollowerReads())
 	}
 
@@ -231,14 +231,14 @@ func TestAppliedFloorFollowerReadFailsOnServingFenceEdges(t *testing.T) {
 			fixture.owner.settleParkedReads(fixture.group)
 		}},
 		{"command-change", func(_ *testing.T, fixture readAuthorityOwnerFixture) {
-			member := fixture.owner.members[fixture.group]
+			member, _ := fixture.owner.members.get(fixture.group)
 			member.command.RouteGeneration++
-			fixture.owner.members[fixture.group] = member
+			fixture.owner.members.put(fixture.group, member)
 			fixture.setApplied(40)
 			fixture.owner.settleParkedReads(fixture.group)
 		}},
 		{"removed", func(_ *testing.T, fixture readAuthorityOwnerFixture) {
-			delete(fixture.owner.members, fixture.group)
+			fixture.owner.members.delete(fixture.group)
 			fixture.owner.settleParkedReads(fixture.group)
 		}},
 	}

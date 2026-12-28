@@ -68,10 +68,11 @@ func canonicalExtensionName(name string) (string, error) {
 	return canon, nil
 }
 
-func (m *Manager) rollbackEnabled(exts []*Extension) {
+func (m *Manager) rollbackEnabled(regSnap *registrySnap, exts []uint32) {
 	for i := len(exts) - 1; i >= 0; i-- {
-		if exts[i].OnDisable != nil {
-			_ = exts[i].OnDisable(m)
+		ext := &regSnap.exts[exts[i]]
+		if ext.OnDisable != nil {
+			_ = ext.OnDisable(m)
 		}
 	}
 }
@@ -286,10 +287,11 @@ func (m *Manager) CreateExtension(name string, opts CreateOptions) error {
 }
 
 func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error {
-	target, ok := m.registry.Get(canon)
+	regSnap, targetIdx, ok := m.registry.lookupIndex(canon)
 	if !ok {
 		return errNotAvailable(canon)
 	}
+	target := &regSnap.exts[targetIdx]
 	if opts.Version != "" && opts.Version != target.Version {
 		return errInvalidVersion(canon, opts.Version, target.Version)
 	}
@@ -303,11 +305,12 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 	}
 
 	// Build topological install plan.
-	var toInstall []*Extension
+	var toInstall []uint32
 	var state bytemap.Table[uint8]
 
-	var resolve func(ext *Extension, isRoot bool) error
-	resolve = func(ext *Extension, isRoot bool) error {
+	var resolve func(idx uint32) error
+	resolve = func(idx uint32) error {
+		ext := &regSnap.exts[idx]
 		if cur.isInstalled(ext.Name) {
 			return nil
 		}
@@ -328,20 +331,20 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 			if !opts.Cascade {
 				return errMissingRequired(ext.Name, reqName)
 			}
-			reqExt, ok := m.registry.Get(reqName)
+			reqIdx, ok := lookupName(&regSnap.index, reqName)
 			if !ok {
 				return errNotAvailable(reqName)
 			}
-			if err := resolve(reqExt, false); err != nil {
+			if err := resolve(reqIdx); err != nil {
 				return err
 			}
 		}
 		state.PutString(ext.Name, depStatePlanned)
-		toInstall = append(toInstall, ext)
+		toInstall = append(toInstall, idx)
 		return nil
 	}
 
-	if err := resolve(target, true); err != nil {
+	if err := resolve(targetIdx); err != nil {
 		return err
 	}
 
@@ -349,7 +352,8 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 	targetSchema := normalizeName(opts.Schema)
 	installedSchemas := make([]string, len(toInstall))
 	enabledCount := 0
-	for i, ext := range toInstall {
+	for i, extIdx := range toInstall {
+		ext := &regSnap.exts[extIdx]
 		schema := ext.Schema
 		if i == len(toInstall)-1 && targetSchema != "" {
 			schema = targetSchema
@@ -360,7 +364,7 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 		installedSchemas[i] = schema
 		if ext.OnEnable != nil {
 			if err := ext.OnEnable(m, schema); err != nil {
-				m.rollbackEnabled(toInstall[:enabledCount])
+				m.rollbackEnabled(regSnap, toInstall[:enabledCount])
 				return err
 			}
 		}
@@ -369,7 +373,8 @@ func (m *Manager) createExtensionLocked(canon string, opts CreateOptions) error 
 
 	nextInstalled := make([]InstalledExtension, len(cur.installed), len(cur.installed)+len(toInstall))
 	copy(nextInstalled, cur.installed)
-	for i, ext := range toInstall {
+	for i, extIdx := range toInstall {
+		ext := &regSnap.exts[extIdx]
 		nextInstalled = append(nextInstalled, InstalledExtension{
 			OID:         extensionOID(ext.Name),
 			Name:        ext.Name,
@@ -608,7 +613,8 @@ func (m *Manager) Restore(data []byte) error {
 	}
 
 	// Validate dependency closure and compute topological order.
-	var ordered []*Extension
+	regSnap := m.registry.loadSnap()
+	var ordered []uint32
 	var orderedSchema []string
 	state := make([]uint8, len(desired))
 	var visit func(idx int) error
@@ -624,10 +630,14 @@ func (m *Manager) Restore(data []byte) error {
 				Err:     ErrDependencyCycle,
 			}
 		}
-		ext, ok := m.registry.Get(name)
+		if regSnap == nil {
+			return errNotAvailable(name)
+		}
+		extIdx, ok := lookupName(&regSnap.index, name)
 		if !ok {
 			return errNotAvailable(name)
 		}
+		ext := &regSnap.exts[extIdx]
 		state[idx] = depStateVisiting
 		for _, req := range ext.Requires {
 			reqIdx, present := desiredIdx.GetString(req)
@@ -639,7 +649,7 @@ func (m *Manager) Restore(data []byte) error {
 			}
 		}
 		state[idx] = depStatePlanned
-		ordered = append(ordered, ext)
+		ordered = append(ordered, extIdx)
 		schema := desired[idx].Schema
 		if schema == "" {
 			schema = ext.Schema
@@ -657,18 +667,19 @@ func (m *Manager) Restore(data []byte) error {
 	cur := m.snap.Load()
 
 	// Run OnEnable for newly enabled extensions (if any fails, roll back).
-	var newlyEnabled []*Extension
-	for i, ext := range ordered {
+	var newlyEnabled []uint32
+	for i, extIdx := range ordered {
+		ext := &regSnap.exts[extIdx]
 		if cur.isInstalled(ext.Name) {
 			continue
 		}
 		if ext.OnEnable != nil {
 			if err := ext.OnEnable(m, orderedSchema[i]); err != nil {
-				m.rollbackEnabled(newlyEnabled)
+				m.rollbackEnabled(regSnap, newlyEnabled)
 				return err
 			}
 		}
-		newlyEnabled = append(newlyEnabled, ext)
+		newlyEnabled = append(newlyEnabled, extIdx)
 	}
 
 	// Run OnDisable for extensions no longer present in the restored snapshot.
@@ -683,7 +694,8 @@ func (m *Manager) Restore(data []byte) error {
 	}
 
 	nextInstalled := make([]InstalledExtension, len(ordered))
-	for i, ext := range ordered {
+	for i, extIdx := range ordered {
+		ext := &regSnap.exts[extIdx]
 		nextInstalled[i] = InstalledExtension{
 			OID:         extensionOID(ext.Name),
 			Name:        ext.Name,
@@ -713,14 +725,21 @@ func (m *Manager) publishSnapshotLocked(installed []InstalledExtension, generati
 		})
 	}
 
+	regSnap := m.registry.loadSnap()
 	var nScalar, nBatch, nTable int
-	exts := make([]*Extension, len(installed))
+	exts := make([]uint32, len(installed))
+	present := make([]bool, len(installed))
 	for i := range installed {
-		ext, ok := m.registry.Get(installed[i].Name)
+		if regSnap == nil {
+			continue
+		}
+		extIdx, ok := lookupName(&regSnap.index, installed[i].Name)
 		if !ok {
 			continue
 		}
-		exts[i] = ext
+		ext := &regSnap.exts[extIdx]
+		exts[i] = extIdx
+		present[i] = true
 		nScalar += len(ext.ScalarFuncs)
 		nBatch += len(ext.BatchFuncs)
 		nTable += len(ext.TableFuncs)
@@ -744,10 +763,11 @@ func (m *Manager) publishSnapshotLocked(installed []InstalledExtension, generati
 		}
 	}
 
-	for _, ext := range exts {
-		if ext == nil {
+	for i, extIdx := range exts {
+		if !present[i] {
 			continue
 		}
+		ext := &regSnap.exts[extIdx]
 		for i := range ext.ScalarFuncs {
 			def := ext.ScalarFuncs[i]
 			if ext.BindScalar != nil {

@@ -298,15 +298,21 @@ type event struct {
 	fn  func()
 }
 
-type queue []*event
+type queue []event
 
 func (q queue) Len() int { return len(q) }
 func (q queue) Less(i, j int) bool {
 	return q[i].at < q[j].at || q[i].at == q[j].at && q[i].seq < q[j].seq
 }
 func (q queue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
-func (q *queue) Push(x any)   { *q = append(*q, x.(*event)) }
-func (q *queue) Pop() any     { old := *q; e := old[len(old)-1]; *q = old[:len(old)-1]; return e }
+func (q *queue) Push(x any)   { *q = append(*q, x.(event)) }
+func (q *queue) Pop() any {
+	old := *q
+	e := old[len(old)-1]
+	old[len(old)-1] = event{}
+	*q = old[:len(old)-1]
+	return e
+}
 
 // clockNode is anything with a skewed physical clock and an HLC: a data
 // node or a gateway.
@@ -324,15 +330,15 @@ type sim struct {
 	mut  Mutation
 	hist histcheck.History
 
-	nodes    []*node
-	groups   []*group
-	gateways []*gateway
-	sessions []*session
+	nodes    []node
+	groups   []group
+	gateways []gateway
+	sessions []session
 	nextID   uint64
 	nextTxn  uint64
 
 	stalls       []Stall
-	strict       []*strictNode
+	strict       []strictNode
 	cuts         []bool
 	confirmWaits []int64
 	latencies    []int64
@@ -344,7 +350,7 @@ func (s *sim) has(m Mutation) bool { return s.mut&m != 0 }
 
 func (s *sim) at(t int64, fn func()) {
 	s.seq++
-	heap.Push(&s.q, &event{at: t, seq: s.seq, fn: fn})
+	heap.Push(&s.q, event{at: t, seq: s.seq, fn: fn})
 }
 
 func (s *sim) after(d int64, fn func()) { s.at(s.now+d, fn) }
@@ -390,8 +396,9 @@ func (s *sim) record(op histcheck.Op) { s.hist.Ops = append(s.hist.Ops, op) }
 func Run(cfg Config) Result {
 	s := &sim{cfg: cfg, rng: rand.New(rand.NewSource(cfg.Seed)), mut: cfg.Mutations}
 	s.now = 1_000_000_000 // positive wall times even under negative skew
-	for range cfg.Nodes {
-		s.nodes = append(s.nodes, &node{clockNode: s.newClockNode(), up: true})
+	s.nodes = make([]node, cfg.Nodes)
+	for i := range cfg.Nodes {
+		s.nodes[i] = node{clockNode: s.newClockNode(), up: true}
 	}
 	for i, skew := range cfg.NodeSkews {
 		s.nodes[i].skew = skew
@@ -399,22 +406,25 @@ func Run(cfg Config) Result {
 	if cfg.BadClock != 0 {
 		s.nodes[0].skew = cfg.BadClock
 	}
+	s.groups = make([]group, cfg.Groups)
 	for g := range cfg.Groups {
-		s.groups = append(s.groups, s.newGroup(g))
+		s.groups[g] = s.newGroup(g)
 	}
+	s.gateways = make([]gateway, cfg.Gateways)
 	for i := range cfg.Gateways {
-		gw := &gateway{clockNode: s.newClockNode(), name: "gw" + strconv.Itoa(i)}
+		gw := gateway{clockNode: s.newClockNode(), name: "gw" + strconv.Itoa(i)}
 		if cfg.GatewaysExact {
 			gw.skew = 0
 		}
-		s.gateways = append(s.gateways, gw)
+		s.gateways[i] = gw
 	}
 	start := s.now
 	s.cfg.Workload += start
 	s.cfg.Drain += s.cfg.Workload
+	s.sessions = make([]session, cfg.Sessions)
 	for i := range cfg.Sessions {
-		sess := &session{name: "c" + strconv.Itoa(i)}
-		s.sessions = append(s.sessions, sess)
+		s.sessions[i] = session{name: "c" + strconv.Itoa(i)}
+		sess := &s.sessions[i]
 		s.after(s.rng.Int63n(5_000_000), func() { s.nextOp(sess) })
 	}
 	s.cuts = make([]bool, cfg.Nodes*cfg.Nodes)
@@ -428,7 +438,7 @@ func Run(cfg Config) Result {
 	}
 	s.scheduleFaults()
 	for s.q.Len() > 0 {
-		e := heap.Pop(&s.q).(*event)
+		e := heap.Pop(&s.q).(event)
 		s.now = e.at
 		e.fn()
 	}
@@ -443,7 +453,7 @@ func (s *sim) scheduleFaults() {
 	span := s.cfg.Workload - s.now
 	for range s.cfg.LeaderTransfers {
 		s.after(s.rng.Int63n(span), func() {
-			g := s.groups[s.rng.Intn(len(s.groups))]
+			g := &s.groups[s.rng.Intn(len(s.groups))]
 			s.changeLeader(g, s.rng.Intn(len(s.nodes)))
 		})
 	}
@@ -452,8 +462,8 @@ func (s *sim) scheduleFaults() {
 	}
 	for range 6 {
 		s.after(s.rng.Int63n(span), func() {
-			g := s.groups[s.rng.Intn(len(s.groups))]
-			r := g.replicas[s.rng.Intn(len(g.replicas))]
+			g := &s.groups[s.rng.Intn(len(s.groups))]
+			r := &g.replicas[s.rng.Intn(len(g.replicas))]
 			if r.cut || g.leader == r.node {
 				return
 			}
@@ -507,7 +517,7 @@ func (s *sim) scheduleFaults() {
 	}
 	for range s.cfg.Transitions {
 		s.after(s.rng.Int63n(span), func() {
-			g := s.groups[s.rng.Intn(len(s.groups))]
+			g := &s.groups[s.rng.Intn(len(s.groups))]
 			s.propose(g, entry{kind: entryTransition}, func(applyResult) { s.stats.Transitions++ })
 		})
 	}

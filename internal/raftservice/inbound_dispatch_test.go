@@ -1123,9 +1123,7 @@ func TestOwnerTryInboundBestEffortReservesSyncIngressHeadroom(t *testing.T) {
 		owner := newBestEffortTestOwner(host, group, Limits{
 			MaxIngressItems: 8, MaxIngressBytes: 64 << 10, MaxPendingOutboundBytes: 64 << 10,
 		})
-		owner.members = map[raftmember.GroupKey]ownerMember{
-			group: {identity: raftmember.RuntimeIdentity{Group: group, MemberID: 2}},
-		}
+		owner.members.put(group, ownerMember{identity: raftmember.RuntimeIdentity{Group: group, MemberID: 2}})
 		done := make(chan error, 1)
 		go func() { done <- owner.Run(ctx) }()
 		<-owner.Started()

@@ -656,12 +656,11 @@ func TestProposalWaveFlushDoesNotOverwriteControlBarrier(t *testing.T) {
 	}
 	group := raftmember.GroupKey{GroupID: [16]byte{1}}
 	owner := &Owner{
-		host:         host,
-		limits:       Limits{MaxIngressItems: 16, MaxIngressBytes: 1024},
-		ingress:      make(chan ownerRequest, 16),
-		ready:        make(chan struct{}),
-		done:         make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
+		host:    host,
+		limits:  Limits{MaxIngressItems: 16, MaxIngressBytes: 1024},
+		ingress: make(chan ownerRequest, 16),
+		ready:   make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
@@ -726,22 +725,19 @@ func TestProposalWaveMultiGroupIsolation(t *testing.T) {
 	}
 	const singletonTrials = 8
 	groupA := raftmember.GroupKey{GroupID: [16]byte{0x0A}}
-	members := map[raftmember.GroupKey]ownerMember{
-		groupA: {},
-	}
+	members := ownerMembersWith(groupA, ownerMember{})
 	groupBs := make([]raftmember.GroupKey, singletonTrials)
 	for i := range groupBs {
 		groupBs[i] = raftmember.GroupKey{GroupID: [16]byte{0x0B, byte(i + 1)}}
-		members[groupBs[i]] = ownerMember{}
+		members.put(groupBs[i], ownerMember{})
 	}
 	owner := &Owner{
-		host:         host,
-		members:      members,
-		limits:       Limits{MaxIngressItems: 32, MaxIngressBytes: 4096},
-		ingress:      make(chan ownerRequest, 32),
-		ready:        make(chan struct{}),
-		done:         make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
+		host:    host,
+		members: members,
+		limits:  Limits{MaxIngressItems: 32, MaxIngressBytes: 4096},
+		ingress: make(chan ownerRequest, 32),
+		ready:   make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)

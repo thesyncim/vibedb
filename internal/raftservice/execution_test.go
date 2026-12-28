@@ -335,9 +335,10 @@ func TestExecutionOwnersInstallAndRemoveDynamicGroupAtomically(t *testing.T) {
 			return install(func() {
 				route, _ := owners.byGroup.Load().lookup(dynamicIdentity.Group)
 				initialPointSlot = route.point
-				installedGeneration = owners.owners[lane].members[dynamicIdentity.Group].generation
+				installedMember, _ := owners.owners[lane].members.get(dynamicIdentity.Group)
+				installedGeneration = installedMember.generation
 				if initialPointSlot != nil {
-					member := owners.owners[lane].members[dynamicIdentity.Group]
+					member, _ := owners.owners[lane].members.get(dynamicIdentity.Group)
 					initialPointViewReady = owners.owners[lane].ensureServingFencePermit(ServingState{
 						Identity: member.identity, Command: member.command,
 						Status: raftmember.RuntimeStatus{Term: 1},

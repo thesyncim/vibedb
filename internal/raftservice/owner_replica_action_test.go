@@ -112,13 +112,13 @@ func newHealthProbeOwner() (*Owner, *healthProbeHost, raftmember.GroupKey) {
 		ActivePolicyGeneration: 5, ProtectionEpoch: 6, OwnershipEpoch: 8,
 		SchemaGeneration: 9, RoutingVersion: 10, RouteGeneration: 11,
 		RelationManifestDigest: digest}}
-	owner := &Owner{host: host, members: map[raftmember.GroupKey]ownerMember{group: member}}
+	owner := &Owner{host: host, members: ownerMembersWith(group, member)}
 	return owner, host, group
 }
 
 func TestReplicaHealthObservationUsesOnlyAuthorizationFence(t *testing.T) {
 	owner, host, group := newHealthProbeOwner()
-	member := owner.members[group]
+	member, _ := owner.members.get(group)
 	reply := newOwnerReplySlot()
 	request := ownerRequest{kind: requestReplicaHealthObservation, group: group,
 		targetMember: 2, reply: reply}
@@ -134,8 +134,8 @@ func TestReplicaHealthObservationUsesOnlyAuthorizationFence(t *testing.T) {
 	if host.authorizationCall != 1 || host.snapshotCalls != 0 {
 		t.Fatalf("authorization=%d snapshot=%d", host.authorizationCall, host.snapshotCalls)
 	}
-	if owner.members[group].command.ReplicaSetVersion != 7 {
-		t.Fatalf("command fence=%+v", owner.members[group].command)
+	if func() uint64 { m, _ := owner.members.get(group); return m.command.ReplicaSetVersion }() != 7 {
+		t.Fatalf("command fence=%+v", func() CommandFence { m, _ := owner.members.get(group); return m.command }())
 	}
 	if err := owner.handle(ownerRequest{kind: requestReplicaHealthObservation, group: group,
 		targetMember: 3, reply: reply}); !errors.Is(err, ErrServingFence) {
@@ -170,7 +170,7 @@ func TestReplicaHealthObservationPreservesRejectionFences(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			owner, host, group := newHealthProbeOwner()
-			before := owner.members[group].command
+			before := func() CommandFence { m, _ := owner.members.get(group); return m.command }()
 			replies := newOwnerReplySlot()
 			request := ownerRequest{kind: requestReplicaHealthObservation, group: group, targetMember: 2, reply: replies}
 			test.mutate(host, &request)
@@ -180,7 +180,7 @@ func TestReplicaHealthObservationPreservesRejectionFences(t *testing.T) {
 			if reply := replies.recv(); !errors.Is(reply.err, test.want) {
 				t.Fatalf("reply=%v want=%v", reply.err, test.want)
 			}
-			if host.snapshotCalls != 0 || owner.members[group].command != before {
+			if host.snapshotCalls != 0 || func() CommandFence { m, _ := owner.members.get(group); return m.command }() != before {
 				t.Fatalf("rejected health cut acquired a snapshot or changed the command fence: snapshots=%d", host.snapshotCalls)
 			}
 		})
@@ -233,7 +233,7 @@ func TestReplicaActionFencesOwnershipAndRetirementExactly(t *testing.T) {
 			Group: group, AllocationGeneration: fence.AllocationGeneration,
 			MemberID: fence.MemberID, StoreID: fence.StoreID, NodeIncarnation: fence.NodeIncarnation,
 		}, command: fence.Command}
-		owner := &Owner{host: host, members: map[raftmember.GroupKey]ownerMember{group: member}}
+		owner := &Owner{host: host, members: ownerMembersWith(group, member)}
 		for range 3 {
 			if err := owner.applyOwnershipTransition(fence, command, false); err != nil {
 				t.Fatal(err)
@@ -254,7 +254,7 @@ func TestReplicaActionFencesOwnershipAndRetirementExactly(t *testing.T) {
 			t.Fatalf("conflicting in-flight transition = %v, proposals=%d", err, host.proposals)
 		}
 		// A definite core refusal must not suppress a later successful retry.
-		owner.members[group] = member
+		owner.members.put(group, member)
 		host.admissionErr = raftmodel.ErrReadyPending
 		if err := owner.applyOwnershipTransition(fence, command, false); !errors.Is(err, host.admissionErr) {
 			t.Fatal(err)
@@ -300,13 +300,13 @@ func TestReplicaActionFencesOwnershipAndRetirementExactly(t *testing.T) {
 		t.Fatal("retiring member served")
 	}
 	member.state = memberServing
-	owner := &Owner{members: map[raftmember.GroupKey]ownerMember{group: member}}
+	owner := &Owner{members: ownerMembersWith(group, member)}
 	if err := owner.syncCommandFenceFromState(group, ReplicaObservation{
 		Publication: raftmodel.Publication{ReplicaSetVersion: 8}, State: state,
 	}); err != nil {
 		t.Fatal(err)
 	}
-	updated := owner.members[group].command
+	updated := func() CommandFence { m, _ := owner.members.get(group); return m.command }()
 	if updated.ReplicaSetVersion != 8 || updated.OwnershipEpoch != 9 ||
 		updated.RoutingVersion != 11 || updated.RouteGeneration != 12 {
 		t.Fatalf("updated command=%+v", updated)
@@ -318,7 +318,7 @@ func TestReplicaActionFencesOwnershipAndRetirementExactly(t *testing.T) {
 	state.ConfState.Voters = []uint64{2, 3, 4}
 	retireFence.MemberID = 1
 	probeHost := &retirementHost{state: state, manifestDigest: member.identity.RelationManifestDigest}
-	probeOwner := &Owner{host: probeHost, members: map[raftmember.GroupKey]ownerMember{group: member}}
+	probeOwner := &Owner{host: probeHost, members: ownerMembersWith(group, member)}
 	reply := newOwnerReplySlot()
 	if err := probeOwner.handle(ownerRequest{kind: requestStatus, group: group, reply: reply}); err != nil {
 		t.Fatal(err)
@@ -348,7 +348,7 @@ func TestReplicaActionFencesOwnershipAndRetirementExactly(t *testing.T) {
 		member.command = fence.Command
 		host := &retirementHost{state: state, status: raftmember.RuntimeStatus{MemberID: 1, LeaderID: 2, Term: retireFence.Term}}
 		owner := &Owner{host: host, groups: []raftmember.GroupKey{group},
-			members: map[raftmember.GroupKey]ownerMember{group: member}}
+			members: ownerMembersWith(group, member)}
 		requestFence := retireFence
 		if staleRequest {
 			requestFence.Command = fence.Command
@@ -359,7 +359,7 @@ func TestReplicaActionFencesOwnershipAndRetirementExactly(t *testing.T) {
 			if !errors.Is(err, ErrServingFence) || host.removed {
 				t.Fatalf("stale retirement: removed=%t err=%v", host.removed, err)
 			}
-		} else if err != nil || !host.removed || len(owner.members) != 0 {
+		} else if err != nil || !host.removed || owner.members.len != 0 {
 			t.Fatalf("current retirement without observation: removed=%t err=%v", host.removed, err)
 		}
 	}
@@ -381,7 +381,7 @@ func TestProbeBeforeReplicaSetPublicationPreservesBootstrapState(t *testing.T) {
 		MemberID: member.identity.MemberID, LeaderID: member.identity.MemberID,
 		Term: 12, Commit: 1, Applied: 1,
 	}}
-	owner := &Owner{host: host, members: map[raftmember.GroupKey]ownerMember{group: member}}
+	owner := &Owner{host: host, members: ownerMembersWith(group, member)}
 	reply := newOwnerReplySlot()
 	if err := owner.handle(ownerRequest{kind: requestStatus, group: group, reply: reply}); err != nil {
 		t.Fatal(err)

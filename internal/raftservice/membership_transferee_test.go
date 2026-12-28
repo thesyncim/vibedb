@@ -70,9 +70,9 @@ func TestMembershipLeaderTransferPrefersRoutableContinuingVoter(t *testing.T) {
 				ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3, 4}}}
 			host.status = raftmember.RuntimeStatus{MemberID: 1, LeaderID: 1, Term: 2, Commit: commit, Applied: commit}
 			owner := &Owner{host: host, authority: &membershipTestAuthority{grant: grant, found: true},
-				members: map[raftmember.GroupKey]ownerMember{group: {identity: raftmember.RuntimeIdentity{
+				members: ownerMembersWith(group, ownerMember{identity: raftmember.RuntimeIdentity{
 					Group: group, AllocationGeneration: 1, MemberID: 1, StoreID: fence.StoreID, NodeIncarnation: 1,
-				}, command: fence.Command}}}
+				}, command: fence.Command})}
 			request := MembershipRequest{Fence: fence, Kind: MembershipTransferLeader,
 				TransitionID: grant.TransitionID, MetadataEpoch: grant.MetadataEpoch,
 				CatalogGeneration: grant.CatalogGeneration, ExpectedReplicaSetVersion: 9,

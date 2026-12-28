@@ -166,7 +166,7 @@ func TestQueuedMembershipReadsLiveGrantAfterExactRevocation(t *testing.T) {
 	owner := &Owner{
 		state: ownerRunning, ingress: make(chan ownerRequest, 1),
 		limits: Limits{MaxIngressItems: 1, MaxIngressBytes: 1}, authority: authority,
-		members: map[raftmember.GroupKey]ownerMember{group: {}},
+		members: ownerMembersWith(group, ownerMember{}),
 	}
 	request := MembershipRequest{
 		Fence: ServingFence{Group: group}, Kind: MembershipAddLearner,

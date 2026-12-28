@@ -514,10 +514,10 @@ func (frontend *frontendAdmission) acceptedTokens() []serviceauthz.FrontendConnT
 		return nil
 	}
 	frontend.mu.Lock()
-	accepted := make([]serviceauthz.FrontendConnToken, 0, len(frontend.tokens))
-	for token, state := range frontend.tokens {
-		if state.eligible {
-			accepted = append(accepted, token)
+	accepted := make([]serviceauthz.FrontendConnToken, 0, frontend.tokens.len)
+	for i := range frontend.tokens.slots {
+		if frontend.tokens.slots[i].occupied && frontend.tokens.slots[i].state.eligible {
+			accepted = append(accepted, frontend.tokens.slots[i].token)
 		}
 	}
 	frontend.mu.Unlock()

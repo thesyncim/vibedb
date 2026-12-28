@@ -77,7 +77,8 @@ type ownerMember struct {
 	quiescedTerm uint64
 	// closedTick is the leader's clock tick in flight for a stale-read
 	// demand, cleared by resetClosedTimestamp.
-	closedTick closedTimestampTick
+	closedTick      closedTimestampTick
+	inflightBarrier sharedReadBarrier
 }
 
 // One accepted ownership proposal per command fence and leadership term is
@@ -161,7 +162,7 @@ func servingFenceMatchesIdentity(
 }
 
 func (owner *Owner) applyOwnershipTransition(fence ServingFence, command []byte, drainExpired bool) error {
-	member, found := owner.members[fence.Group]
+	member, found := owner.members.get(fence.Group)
 	if !found || !servingFenceMatchesIdentity(fence, member) {
 		return ErrServingFence
 	}
@@ -233,7 +234,7 @@ func (owner *Owner) ownershipProposalRefused(group raftmember.GroupKey, pending 
 // to drain. A latch backing an accepted proposal stays until that proposal
 // settles.
 func (owner *Owner) releaseOwnershipQuiesce(fence ServingFence) {
-	member, found := owner.members[fence.Group]
+	member, found := owner.members.get(fence.Group)
 	if !found || member.state != memberProposalQuiesced || !servingFenceMatchesIdentity(fence, member) {
 		return
 	}
@@ -315,7 +316,7 @@ type membershipAdmission struct {
 func (owner *Owner) validateMembershipAdmission(
 	request MembershipRequest,
 ) (membershipAdmission, error) {
-	member, found := owner.members[request.Fence.Group]
+	member, found := owner.members.get(request.Fence.Group)
 	if !found || owner.authority == nil {
 		return membershipAdmission{}, ErrMembershipUnauthorized
 	}

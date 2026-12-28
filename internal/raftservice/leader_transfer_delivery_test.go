@@ -337,17 +337,14 @@ func newOwnerTransferFixture(groupCount int, membership bool) *ownerTransferFixt
 	owner := &Owner{
 		host:    host,
 		groups:  fixture.groups,
-		members: make(map[raftmember.GroupKey]ownerMember, groupCount),
+		members: newOwnerMemberTable(groupCount),
 		limits: Limits{MaxIngressItems: groupCount + 8, MaxIngressBytes: 1024,
 			MaxPendingReadItems: 8, MaxPendingReadBytes: 8, MaxPendingOutboundBytes: 1024},
-		ingress:              make(chan ownerRequest, groupCount+8),
-		ready:                make(chan struct{}),
-		done:                 make(chan struct{}),
-		pulse:                pulse,
-		pendingReads:         make(map[[16]byte]*readDelivery),
-		sharedBarrierWaiters: make(map[[16]byte][]*readDelivery),
-		inflightBarrier:      make(map[raftmember.GroupKey]sharedReadBarrier),
-		transferNotify:       make(chan struct{}, 1),
+		ingress:        make(chan ownerRequest, groupCount+8),
+		ready:          make(chan struct{}),
+		done:           make(chan struct{}),
+		pulse:          pulse,
+		transferNotify: make(chan struct{}, 1),
 	}
 	if membership {
 		fixture.authority = &ownerTransferAuthority{}
@@ -366,8 +363,8 @@ func newOwnerTransferFixture(groupCount int, membership bool) *ownerTransferFixt
 		fence := ServingFence{Group: group, AllocationGeneration: 1, Command: command,
 			MemberID: 1, StoreID: identity.StoreID, NodeIncarnation: 1, Term: 2}
 		fixture.fences[index] = fence
-		owner.members[group] = ownerMember{identity: identity, command: command,
-			generation: &ownerGeneration{}, read: &ownerTestReadSource{}}
+		owner.members.put(group, ownerMember{identity: identity, command: command,
+			generation: &ownerGeneration{}, read: &ownerTestReadSource{}})
 		host.publications[group] = raftmodel.Publication{ReplicaSetVersion: 7,
 			Applied: 7, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}}
 		host.statuses[group] = raftmember.RuntimeStatus{MemberID: 1, LeaderID: 1,

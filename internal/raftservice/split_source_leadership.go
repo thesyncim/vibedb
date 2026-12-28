@@ -56,7 +56,7 @@ func (owners *ExecutionOwners) TransferSchemaLeadership(ctx context.Context, fen
 }
 
 func (owner *Owner) schemaLeadershipTarget(fence ServingFence) (uint64, error) {
-	member, found := owner.members[fence.Group]
+	member, found := owner.members.get(fence.Group)
 	if !found || !servingFenceMatchesIdentity(fence, member) {
 		return 0, ErrServingFence
 	}
@@ -77,7 +77,7 @@ func (owner *Owner) validateLeaderTransferAdmission(fence ServingFence, target u
 	if target == 0 || target == fence.MemberID {
 		return ErrServingFence
 	}
-	member, found := owner.members[fence.Group]
+	member, found := owner.members.get(fence.Group)
 	if !found || !servingFenceMatchesIdentity(fence, member) {
 		return ErrServingFence
 	}

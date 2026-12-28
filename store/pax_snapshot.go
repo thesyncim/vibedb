@@ -127,7 +127,7 @@ func (s *PAXSnapshot) resolve(row int) (*paxblock.Block, int, bool) {
 	}
 	// The first block end greater than row identifies its sealed block.
 	i, _ := slices.BinarySearch(s.sealedOffs[1:], row+1)
-	return s.sealed[i], row - s.sealedOffs[i], true
+	return &s.sealed[i], row - s.sealedOffs[i], true
 }
 
 func (s *PAXSnapshot) hasKind(col int, kind paxblock.ColKind) bool {

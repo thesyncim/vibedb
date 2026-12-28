@@ -33,9 +33,7 @@ func TestOwnerDropsTransferredPeerTrafficOnlyWhileSchemaGenerationQuiesces(t *te
 	group := peerServerTestGroup()
 	host := &schemaQuiesceInboundHost{}
 	generation := &ownerGeneration{}
-	owner := &Owner{host: host, members: map[raftmember.GroupKey]ownerMember{
-		group: {generation: generation},
-	}}
+	owner := &Owner{host: host, members: ownerMembersWith(group, ownerMember{generation: generation})}
 	deliver := func() error {
 		reply := newOwnerReplySlot()
 		err := owner.handle(ownerRequest{kind: requestInbound, group: group,
@@ -205,10 +203,8 @@ func TestCommittedSchemaFenceSettlesAlreadyActivatedTarget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner := &Owner{members: map[raftmember.GroupKey]ownerMember{
-		group: {identity: raftmember.RuntimeIdentity{Group: group, AllocationGeneration: 3},
-			command: command, generation: &ownerGeneration{}},
-	}}
+	owner := &Owner{members: ownerMembersWith(group, ownerMember{identity: raftmember.RuntimeIdentity{Group: group, AllocationGeneration: 3},
+		command: command, generation: &ownerGeneration{}})}
 	if err = owner.fenceCommittedSchemaGeneration(ownerRequest{group: group, data: encoded}); err != nil {
 		t.Fatalf("already activated target did not settle exact commit replay: %v", err)
 	}
@@ -271,14 +267,20 @@ func TestObserveSchemaTransitionDetachesBoundedCommand(t *testing.T) {
 	}
 }
 
+func ownerMembersWith(group raftmember.GroupKey, member ownerMember) ownerMemberTable {
+	var t ownerMemberTable
+	t.put(group, member)
+	return t
+}
+
 func TestOwnerReadOutcomeSettlesExactFixedContextAndCancellationCleansUp(t *testing.T) {
-	owner := &Owner{pendingReads: make(map[[16]byte]*readDelivery)}
+	owner := &Owner{}
 	var contextKey [16]byte
 	contextKey[0], contextKey[15] = 3, 9
 	source := &ownerTestReadSource{}
 	delivery := &readDelivery{reply: newOwnerReplySlot(), source: source,
 		minimumApplied: 23, generation: &ownerGeneration{}}
-	owner.pendingReads[contextKey] = delivery
+	owner.pendingReads.put(contextKey, delivery)
 	owner.finishReadOutcomes([]raftmodel.ReadOutcome{{Barrier: raftmodel.ReadBarrier{
 		Context: contextKey[:], Index: 17,
 	}}})
@@ -291,13 +293,13 @@ func TestOwnerReadOutcomeSettlesExactFixedContextAndCancellationCleansUp(t *test
 	default:
 		t.Fatal("read outcome was discarded")
 	}
-	if len(owner.pendingReads) != 0 {
+	if owner.pendingReads.len != 0 {
 		t.Fatal("settled read retained")
 	}
 
 	barrierDelivery := &readDelivery{reply: newOwnerReplySlot(), source: source,
 		minimumApplied: 11, generation: &ownerGeneration{}}
-	owner.pendingReads[contextKey] = barrierDelivery
+	owner.pendingReads.put(contextKey, barrierDelivery)
 	owner.finishReadOutcomes([]raftmodel.ReadOutcome{{Barrier: raftmodel.ReadBarrier{
 		Context: contextKey[:], Index: 19,
 	}}})
@@ -308,11 +310,11 @@ func TestOwnerReadOutcomeSettlesExactFixedContextAndCancellationCleansUp(t *test
 
 	abandoned := &readDelivery{reply: newOwnerReplySlot()}
 	abandoned.state.Store(readDeliveryAbandoned)
-	owner.pendingReads[contextKey] = abandoned
+	owner.pendingReads.put(contextKey, abandoned)
 	owner.finishReadOutcomes([]raftmodel.ReadOutcome{{Barrier: raftmodel.ReadBarrier{
 		Context: contextKey[:], Index: 18,
 	}}})
-	if len(owner.pendingReads) != 0 || len(abandoned.reply.done) != 0 {
+	if owner.pendingReads.len != 0 || len(abandoned.reply.done) != 0 {
 		t.Fatal("canceled read was retained or redelivered")
 	}
 }
@@ -956,13 +958,12 @@ func newDeferredReadOwnerFixture() (
 	source := &ownerTestReadSource{}
 	owner := &Owner{
 		host: host, groups: []raftmember.GroupKey{group},
-		members: map[raftmember.GroupKey]ownerMember{group: {
+		members: ownerMembersWith(group, ownerMember{
 			identity: identity, command: command, generation: &ownerGeneration{}, read: source,
-		}},
+		}),
 		limits: Limits{MaxIngressItems: 2, MaxIngressBytes: 64,
 			MaxPendingReadItems: 2, MaxPendingReadBytes: 2},
 		ingress: make(chan ownerRequest, 2), ready: make(chan struct{}), done: make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
 	}
 	return group, command, host, owner, source
 }
@@ -1067,10 +1068,10 @@ func TestOwnerStopSettlesDeferredReadAndReleasesCharges(t *testing.T) {
 	defer owner.mu.Unlock()
 	if owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 ||
 		owner.pendingReadItems.Load() != 0 || owner.pendingReadBytes.Load() != 0 ||
-		len(owner.pendingReads) != 0 {
+		owner.pendingReads.len != 0 {
 		t.Fatalf("retained accounting ingress=%d/%d reads=%d/%d barriers=%d",
 			owner.ingressItems.Load(), owner.ingressBytes.Load(), owner.pendingReadItems.Load(),
-			owner.pendingReadBytes.Load(), len(owner.pendingReads))
+			owner.pendingReadBytes.Load(), owner.pendingReads.len)
 	}
 }
 
@@ -1141,13 +1142,12 @@ func TestOwnerDeferredReadDrainsSynchronousHostWithoutAsyncNotifier(t *testing.T
 	source := &ownerTestReadSource{}
 	owner := &Owner{
 		host: host, groups: []raftmember.GroupKey{group},
-		members: map[raftmember.GroupKey]ownerMember{group: {
+		members: ownerMembersWith(group, ownerMember{
 			identity: identity, command: command, generation: &ownerGeneration{}, read: source,
-		}},
+		}),
 		limits: Limits{MaxIngressItems: 1, MaxIngressBytes: 1,
 			MaxPendingReadItems: 1, MaxPendingReadBytes: 1},
 		ingress: make(chan ownerRequest, 1), ready: make(chan struct{}), done: make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
 	}
 	runCtx, stop := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
@@ -1237,14 +1237,13 @@ func TestOwnerCollectorFlushFailureSettlesDetachedDeferredRead(t *testing.T) {
 	}
 	owner := &Owner{
 		registry: registry, host: host, groups: []raftmember.GroupKey{group},
-		members: map[raftmember.GroupKey]ownerMember{group: {
+		members: ownerMembersWith(group, ownerMember{
 			identity: identity, command: commandFence, generation: &ownerGeneration{},
 			read: &ownerTestReadSource{},
-		}},
+		}),
 		limits: Limits{MaxIngressItems: 2, MaxIngressBytes: 1 << 20,
 			MaxPendingReadItems: 1, MaxPendingReadBytes: 1},
 		ingress: make(chan ownerRequest, 2), ready: make(chan struct{}), done: make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
 	}
 	runDone := make(chan error, 1)
 	go func() { runDone <- owner.Run(context.Background()) }()
@@ -1292,10 +1291,10 @@ func TestOwnerCollectorFlushFailureSettlesDetachedDeferredRead(t *testing.T) {
 	defer owner.mu.Unlock()
 	if owner.ingressItems.Load() != 0 || owner.ingressBytes.Load() != 0 ||
 		owner.pendingReadItems.Load() != 0 || owner.pendingReadBytes.Load() != 0 ||
-		len(owner.pendingReads) != 0 {
+		owner.pendingReads.len != 0 {
 		t.Fatalf("retained accounting ingress=%d/%d reads=%d/%d barriers=%d",
 			owner.ingressItems.Load(), owner.ingressBytes.Load(), owner.pendingReadItems.Load(),
-			owner.pendingReadBytes.Load(), len(owner.pendingReads))
+			owner.pendingReadBytes.Load(), owner.pendingReads.len)
 	}
 }
 
@@ -1395,12 +1394,11 @@ func TestOwnerQueuesSameGroupPrefixBeforeNextHostRunOne(t *testing.T) {
 	}
 	owner := &Owner{
 		registry: registry, host: host, groups: []raftmember.GroupKey{group},
-		members: map[raftmember.GroupKey]ownerMember{group: {
+		members: ownerMembersWith(group, ownerMember{
 			identity: identity, command: command, generation: &ownerGeneration{},
-		}},
+		}),
 		limits:  Limits{MaxIngressItems: 4, MaxIngressBytes: 1 << 20},
 		ingress: make(chan ownerRequest, 4), ready: make(chan struct{}), done: make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
@@ -1466,12 +1464,11 @@ func TestOwnerAdmitsBoundedIngressBetweenSuccessfulHostTurns(t *testing.T) {
 	}
 	owner := &Owner{
 		registry: registry, host: host, groups: []raftmember.GroupKey{group},
-		members: map[raftmember.GroupKey]ownerMember{group: {
+		members: ownerMembersWith(group, ownerMember{
 			identity: identity, command: command, generation: &ownerGeneration{},
-		}},
+		}),
 		limits:  Limits{MaxIngressItems: 4, MaxIngressBytes: 1 << 20},
 		ingress: make(chan ownerRequest, 4), ready: make(chan struct{}), done: make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)
@@ -1523,7 +1520,6 @@ func TestOwnerRetainsControlBarrierUntilReadyIsDrained(t *testing.T) {
 		host:    host,
 		limits:  Limits{MaxIngressItems: 1, MaxIngressBytes: 1},
 		ingress: make(chan ownerRequest, 1), ready: make(chan struct{}), done: make(chan struct{}),
-		pendingReads: make(map[[16]byte]*readDelivery),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	runDone := make(chan error, 1)

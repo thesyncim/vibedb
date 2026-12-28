@@ -45,7 +45,7 @@ type op struct {
 
 func (s *sim) begin(sess *session, kind histcheck.Kind) *op {
 	s.nextID++
-	gw := s.gateways[s.rng.Intn(len(s.gateways))]
+	gw := &s.gateways[s.rng.Intn(len(s.gateways))]
 	o := &op{s: s, sess: sess, gw: gw,
 		rec: histcheck.Op{ID: s.nextID, Session: sess.name, Kind: kind, Invoke: s.now, Gateway: gw.name}}
 	if !s.has(MutNoGatewayPropagation) {
@@ -147,7 +147,7 @@ func (s *sim) toLeader(g *group, carried hlc.Timestamp, fn func(leads bool)) {
 
 func (s *sim) singleWrite(sess *session) {
 	o := s.begin(sess, histcheck.KindWrite)
-	g := s.groups[s.rng.Intn(len(s.groups))]
+	g := &s.groups[s.rng.Intn(len(s.groups))]
 	m := mutation{key: s.key(g.id, s.rng.Intn(s.cfg.Keys)), value: "v" + strconv.FormatUint(o.rec.ID, 10)}
 	if s.rng.Float64() < 0.1 {
 		m = mutation{key: m.key, delete: true}
@@ -320,7 +320,7 @@ func (s *sim) prepare(t *txn, g int, deadline int64) {
 		s.decide(t, false, hlc.Timestamp{})
 		return
 	}
-	grp := s.groups[g]
+	grp := &s.groups[g]
 	answered := false
 	slot := t.groupSlot(g)
 	s.toLeader(grp, t.o.carried, func(leads bool) {
@@ -402,7 +402,7 @@ func (s *sim) decide(t *txn, commit bool, ts hlc.Timestamp) {
 }
 
 func (s *sim) proposeDecision(t *txn, commit bool, ts hlc.Timestamp, done func(decision)) {
-	cg := s.groups[t.groups[0]]
+	cg := &s.groups[t.groups[0]]
 	answered := false
 	s.toLeader(cg, ts, func(leads bool) {
 		if !leads {
@@ -446,7 +446,7 @@ func (s *sim) resolveOne(t *txn, g int, d decision) {
 	if t.resolved[slot] {
 		return
 	}
-	grp := s.groups[g]
+	grp := &s.groups[g]
 	carried := hlc.Timestamp{}
 	if d.commit {
 		carried = d.s
@@ -503,7 +503,7 @@ func (s *sim) recover(t *txn) {
 		finished := false
 		for slot, g := range t.groups {
 			slot := slot
-			grp := s.groups[g]
+			grp := &s.groups[g]
 			s.toLeader(grp, hlc.Timestamp{}, func(leads bool) {
 				if !leads {
 					return
@@ -548,7 +548,7 @@ func (s *sim) recover(t *txn) {
 
 func (s *sim) leaderRead(sess *session) {
 	o := s.begin(sess, histcheck.KindLeaderRead)
-	g := s.groups[s.rng.Intn(len(s.groups))]
+	g := &s.groups[s.rng.Intn(len(s.groups))]
 	k := s.key(g.id, s.rng.Intn(s.cfg.Keys))
 	o.rec.Reads = []histcheck.Observation{{Key: k, Absent: true}}
 	s.stats.LeaderReads++
@@ -561,7 +561,7 @@ func (s *sim) leaderRead(sess *session) {
 		if target < 0 || !s.nodes[target].up {
 			return
 		}
-		r := g.replicas[target]
+		r := &g.replicas[target]
 		held := r.hasIntent(k)
 		refused := held || (g.leader != target && !s.has(MutLeaderReadFromFollower))
 		v, present := r.getValue(k)
@@ -614,7 +614,7 @@ func (s *sim) strongRead(sess *session, groups []int) {
 			o.finish(histcheck.Unknown)
 			return
 		}
-		grp := s.groups[g]
+		grp := &s.groups[g]
 		answered := false
 		s.toLeader(grp, o.carried, func(leads bool) {
 			if !leads {
@@ -669,8 +669,8 @@ func (s *sim) staleRead(sess *session, groups []int) {
 	o.rec.Staleness = s.cfg.StaleBound
 	T := hlc.Timestamp{WallTime: o.gw.phys(s) - s.cfg.StaleBound}
 	if s.has(MutStaleReadAtClosed) {
-		g := s.groups[groups[0]]
-		T = s.closed(g.replicas[s.rng.Intn(len(g.replicas))])
+		g := &s.groups[groups[0]]
+		T = s.closed(&g.replicas[s.rng.Intn(len(g.replicas))])
 	}
 	if !s.has(MutSessionFloorIgnored) && T.Less(sess.floor) {
 		T = sess.floor
@@ -718,8 +718,8 @@ func (s *sim) readAsOf(o *op, groups []int, T hlc.Timestamp) {
 			return
 		}
 		k := keys[slot]
-		grp := s.groups[g]
-		r := grp.replicas[s.rng.Intn(len(grp.replicas))]
+		grp := &s.groups[g]
+		r := &grp.replicas[s.rng.Intn(len(grp.replicas))]
 		attempt := new(bool)
 		s.send(func() {
 			if !s.nodes[r.node].up {

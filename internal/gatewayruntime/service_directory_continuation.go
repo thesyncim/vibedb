@@ -107,10 +107,10 @@ func (runtime *Runtime) buildFrontendContinuationGrant(
 		token serviceauthz.FrontendConnToken
 		scope serviceauthz.FrontendContinuationScope
 	}
-	accepted := make([]tokenScope, 0, len(runtime.frontend.tokens))
-	for token, state := range runtime.frontend.tokens {
-		if state.eligible {
-			accepted = append(accepted, tokenScope{token: token, scope: state.scope})
+	accepted := make([]tokenScope, 0, runtime.frontend.tokens.len)
+	for i := range runtime.frontend.tokens.slots {
+		if runtime.frontend.tokens.slots[i].occupied && runtime.frontend.tokens.slots[i].state.eligible {
+			accepted = append(accepted, tokenScope{token: runtime.frontend.tokens.slots[i].token, scope: runtime.frontend.tokens.slots[i].state.scope})
 		}
 	}
 	runtime.frontend.mu.Unlock()

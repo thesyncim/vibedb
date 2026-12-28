@@ -107,10 +107,10 @@ func (t *readWaveTracker) shouldFlush(owner *Owner, trailing ownerRequest, hasTr
 			t.lastSize = 0
 			return true
 		}
-		inFlight := len(owner.pendingReads) + owner.sharedReadWaiterCount
+		inFlight := owner.pendingReads.len + owner.sharedReadWaiterCount
 		available := pendingCount - inFlight
 		target := available
-		if len(owner.pendingReads) == 0 && t.lastSize > target {
+		if owner.pendingReads.len == 0 && t.lastSize > target {
 			target = t.lastSize
 		}
 		if target < 2 && pendingCount >= 2 {
@@ -140,7 +140,7 @@ func (t *readWaveTracker) flush(owner *Owner, deferredReads *deferredReadIngress
 	if len(t.pending) > t.lastSize {
 		t.lastSize = len(t.pending)
 	}
-	beforePending := len(owner.pendingReads)
+	beforePending := owner.pendingReads.len
 	var releasedItems int
 	var releasedBytes int64
 	for _, r := range t.pending {
@@ -157,7 +157,7 @@ func (t *readWaveTracker) flush(owner *Owner, deferredReads *deferredReadIngress
 			releasedBytes += r.bytes
 		}
 	}
-	t.lastUsedReadIndex = len(owner.pendingReads) > beforePending
+	t.lastUsedReadIndex = owner.pendingReads.len > beforePending
 	clear(t.pending)
 	t.pending = t.pending[:0]
 	if releasedItems > 0 {
@@ -166,7 +166,7 @@ func (t *readWaveTracker) flush(owner *Owner, deferredReads *deferredReadIngress
 }
 
 func (owner *Owner) handleReadAuthorityValidate(request ownerRequest, reply *ownerReply) {
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found || request.authorityGeneration == nil ||
 		member.generation != request.authorityGeneration ||
 		member.permit != request.authorityPermit ||
@@ -199,7 +199,7 @@ func (owner *Owner) handleReadAuthorityValidate(request ownerRequest, reply *own
 // when the delivery has been retained by a barrier or parked list and must not
 // be settled by the caller.
 func (owner *Owner) handleRead(request ownerRequest, reply *ownerReply) (handled bool, err error) {
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found || !servingFenceMatchesIdentity(request.read.fence, member) {
 		reply.err = ErrServingFence
 		return false, nil
@@ -319,7 +319,7 @@ func (owner *Owner) handleRead(request ownerRequest, reply *ownerReply) (handled
 		owner.noteStaleReadDemand(request.group, status)
 		// The demand path republished the member; continue from that cut
 		// so no later store here can revert its clock-tick state.
-		member = owner.members[request.group]
+		member, _ = owner.members.get(request.group)
 	}
 	authorityTried := false
 	if request.kind == requestReadLinear && request.read.authorityEligible &&
@@ -358,11 +358,7 @@ func (owner *Owner) handleRead(request ownerRequest, reply *ownerReply) (handled
 			if shared, ok := owner.sharedReadBarrierFor(request.group, delivery.generation, delivery.admission, status.Term); ok {
 				delivery.context = shared
 				delivery.contextSet = true
-				waiters := owner.sharedBarrierWaiters[shared]
-				if waiters == nil {
-					waiters = owner.acquireSharedBarrierSlice()
-				}
-				owner.sharedBarrierWaiters[shared] = append(waiters, delivery)
+				owner.pendingReads.addWaiter(shared, delivery)
 				owner.sharedReadWaiterCount++
 				owner.metrics.observeReadIndexShared(request.group)
 				return true, nil
@@ -394,7 +390,7 @@ func (owner *Owner) handleRead(request ownerRequest, reply *ownerReply) (handled
 	if authorityTried || request.read.authorityFallback {
 		owner.metrics.observeAuthorityReadIndexFallback(request.group)
 	}
-	owner.pendingReads[delivery.context] = delivery
+	owner.pendingReads.put(delivery.context, delivery)
 	// No later admitted read can use this proof when the primary is
 	// already the newest admission. Avoid map churn on serial reads.
 	if cutoff > delivery.admission {

@@ -58,15 +58,14 @@ func newSharedBarrierFixture(t testing.TB) *sharedBarrierFixture {
 	owner := &Owner{
 		host:  host,
 		state: ownerRunning, ingress: make(chan ownerRequest, 16), done: make(chan struct{}),
-		members: map[raftmember.GroupKey]ownerMember{group: {
+		members: ownerMembersWith(group, ownerMember{
 			identity:   raftmember.RuntimeIdentity{Group: group, AllocationGeneration: 1, MemberID: 1, StoreID: [16]byte{1}, NodeIncarnation: 1},
 			command:    command,
 			generation: generation,
 			read:       &ownerTestReadSource{},
-		}},
-		limits:       Limits{MaxIngressItems: 16, MaxIngressBytes: 1 << 20, MaxPendingReadItems: 16, MaxPendingReadBytes: 1 << 20},
-		pendingReads: make(map[[16]byte]*readDelivery),
-		metrics:      &ProgressMetrics{},
+		}),
+		limits:  Limits{MaxIngressItems: 16, MaxIngressBytes: 1 << 20, MaxPendingReadItems: 16, MaxPendingReadBytes: 1 << 20},
+		metrics: &ProgressMetrics{},
 	}
 	return &sharedBarrierFixture{group: group, fence: fence, host: host, owner: owner, generation: generation}
 }
@@ -144,15 +143,15 @@ func TestSharedReadBarrierCoalescesConcurrentReads(t *testing.T) {
 	if fixture.host.calls != 1 {
 		t.Fatalf("ReadIndex calls=%d want 1 shared round", fixture.host.calls)
 	}
-	if len(fixture.owner.pendingReads) != 1 || len(fixture.owner.sharedBarrierWaiters) != 1 {
+	if fixture.owner.pendingReads.len != 1 || fixture.owner.pendingReads.sharedKeyCount() != 1 {
 		t.Fatalf("pending=%d waiterGroups=%d want 1 barrier total",
-			len(fixture.owner.pendingReads), len(fixture.owner.sharedBarrierWaiters))
+			fixture.owner.pendingReads.len, fixture.owner.pendingReads.sharedKeyCount())
 	}
 	fixture.settleAll(t, nil)
 	settleDeliveryReply(t, primary, 9)
 	settleDeliveryReply(t, waiterOne, 9)
 	settleDeliveryReply(t, waiterTwo, 9)
-	if len(fixture.owner.pendingReads) != 0 || len(fixture.owner.sharedBarrierWaiters) != 0 {
+	if fixture.owner.pendingReads.len != 0 || fixture.owner.pendingReads.sharedKeyCount() != 0 {
 		t.Fatal("completed barrier retained state")
 	}
 	if got := fixture.owner.metrics.readIndexShared.Load(); got != 2 {
@@ -175,9 +174,9 @@ func TestSharedReadBarrierRejectsNewGeneration(t *testing.T) {
 	fixture := newSharedBarrierFixture(t)
 	a, b := fixture.queue(t, false), fixture.queue(t, false)
 	primary := fixture.admit(t, a)
-	member := fixture.owner.members[fixture.group]
+	member, _ := fixture.owner.members.get(fixture.group)
 	member.generation = &ownerGeneration{}
-	fixture.owner.members[fixture.group] = member
+	fixture.owner.members.put(fixture.group, member)
 	other := fixture.admit(t, b)
 	if fixture.host.calls != 2 {
 		t.Fatalf("ReadIndex calls=%d want separate round per generation", fixture.host.calls)
@@ -296,7 +295,7 @@ func TestSharedReadBarrierRetainsCanceledWaiterBudget(t *testing.T) {
 				t.Fatal("abandoned delivery was replied to")
 			default:
 			}
-			if len(f.owner.pendingReads) != 0 || len(f.owner.sharedBarrierWaiters) != 0 || len(f.owner.inflightBarrier) != 0 || f.owner.sharedReadWaiterCount != 0 || f.generation.pinCount() != 0 {
+			if f.owner.pendingReads.len != 0 || f.owner.pendingReads.sharedKeyCount() != 0 || f.owner.inflightBarrierCount() != 0 || f.owner.sharedReadWaiterCount != 0 || f.generation.pinCount() != 0 {
 				t.Fatal("barrier retained state after settlement")
 			}
 		})
@@ -319,7 +318,7 @@ func TestSharedReadBarrierSoloDoesNotAllocateSharingMaps(t *testing.T) {
 	f := newSharedBarrierFixture(t)
 	for range 3 {
 		d := f.read(t, false)
-		if f.owner.inflightBarrier != nil || f.owner.sharedBarrierWaiters != nil {
+		if f.owner.inflightBarrierCount() != 0 || f.owner.pendingReads.sharedKeyCount() != 0 {
 			t.Fatal("solo read created unused sharing state")
 		}
 		f.settleAll(t, nil)

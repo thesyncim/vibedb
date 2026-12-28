@@ -247,7 +247,7 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 				}
 				owner.finishReadOutcomes(progress.ReadOutcomes)
 				raftmodel.ReleaseReadOutcomes(progress.ReadOutcomes)
-				if len(loop.readWaves.pending) > 0 && len(owner.pendingReads) == 0 {
+				if len(loop.readWaves.pending) > 0 && owner.pendingReads.len == 0 {
 					loop.flushReadWave()
 				}
 				// Published apply and term changes are only observable after a
@@ -304,7 +304,7 @@ func (owner *Owner) Run(ctx context.Context) (runErr error) {
 			}
 		}
 
-		if loop.readWaves.readyToFlush(len(owner.pendingReads)) {
+		if loop.readWaves.readyToFlush(owner.pendingReads.len) {
 			loop.flushReadWave()
 			continue
 		}
@@ -496,22 +496,18 @@ func (owner *Owner) stop(cause error) error {
 	// enqueues to exit before draining owner.ingress.
 	owner.closePublishGate()
 	closedErr := ownerReply{err: errors.Join(ErrOwnerClosed, cause)}
-	for key, delivery := range owner.pendingReads {
-		delete(owner.pendingReads, key)
+	owner.pendingReads.drainAll(func(key [16]byte, delivery, waiters *readDelivery) {
 		group := delivery.serving.Identity.Group
 		owner.settleReadDelivery(delivery, closedErr)
-		if waiters := owner.sharedBarrierWaiters[key]; len(waiters) != 0 {
-			for _, waiter := range waiters {
-				owner.settleReadDelivery(waiter, closedErr)
-			}
-			owner.sharedReadWaiterCount -= len(waiters)
-			delete(owner.sharedBarrierWaiters, key)
-			owner.releaseSharedBarrierSlice(waiters)
+		for w := waiters; w != nil; {
+			next := w.nextShared
+			w.nextShared = nil
+			owner.settleReadDelivery(w, closedErr)
+			owner.sharedReadWaiterCount--
+			w = next
 		}
-		if shared, ok := owner.inflightBarrier[group]; ok && shared.context == key {
-			delete(owner.inflightBarrier, group)
-		}
-	}
+		owner.clearSharedReadBarrier(group, key)
+	})
 	for len(owner.parkedReads) > 0 {
 		owner.failParkedReads(owner.parkedReads[len(owner.parkedReads)-1].group, closedErr.err)
 	}

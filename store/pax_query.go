@@ -11,21 +11,21 @@ func (t *PAXTable) lookupPKLocked(pk int64, q *paxblock.QueryScratch) (uint32, b
 
 // Every scan shares the same block order. The hot block, if populated,
 // follows the sealed blocks at the final prefix sum in sealedOffs.
-func paxBlockCount(sealed []*paxblock.Block, hot *paxblock.Block) int {
+func paxBlockCount(sealed []paxblock.Block, hot *paxblock.Block) int {
 	if hot != nil && hot.RowCount() > 0 {
 		return len(sealed) + 1
 	}
 	return len(sealed)
 }
 
-func paxBlockAt(sealed []*paxblock.Block, hot *paxblock.Block, i int) *paxblock.Block {
+func paxBlockAt(sealed []paxblock.Block, hot *paxblock.Block, i int) *paxblock.Block {
 	if i == len(sealed) {
 		return hot
 	}
-	return sealed[i]
+	return &sealed[i]
 }
 
-func lookupPKMulti(sealed []*paxblock.Block, offs []int, hot *paxblock.Block, pk int64, q *paxblock.QueryScratch) (uint32, bool, error) {
+func lookupPKMulti(sealed []paxblock.Block, offs []int, hot *paxblock.Block, pk int64, q *paxblock.QueryScratch) (uint32, bool, error) {
 	for i := paxBlockCount(sealed, hot) - 1; i >= 0; i-- {
 		r, found, err := paxBlockAt(sealed, hot, i).LookupPK(pk, q)
 		if err != nil {
@@ -38,7 +38,7 @@ func lookupPKMulti(sealed []*paxblock.Block, offs []int, hot *paxblock.Block, pk
 	return 0, false, nil
 }
 
-func scanRangeMulti(sealed []*paxblock.Block, offs []int, hot *paxblock.Block, col int, lo, hi int64, dst []uint32, tmp []uint16, q *paxblock.QueryScratch) ([]uint32, []uint16, int, error) {
+func scanRangeMulti(sealed []paxblock.Block, offs []int, hot *paxblock.Block, col int, lo, hi int64, dst []uint32, tmp []uint16, q *paxblock.QueryScratch) ([]uint32, []uint16, int, error) {
 	dst = dst[:0]
 	if lo > hi {
 		return dst, tmp, paxBlockCount(sealed, hot), nil
@@ -64,7 +64,7 @@ func scanRangeMulti(sealed []*paxblock.Block, offs []int, hot *paxblock.Block, c
 	return dst, tmp, skipped, nil
 }
 
-func sumColI64Multi(sealed []*paxblock.Block, hot *paxblock.Block, col int, q *paxblock.QueryScratch) (int64, uint64, error) {
+func sumColI64Multi(sealed []paxblock.Block, hot *paxblock.Block, col int, q *paxblock.QueryScratch) (int64, uint64, error) {
 	var totalSum int64
 	var totalCnt uint64
 	for i := range paxBlockCount(sealed, hot) {
@@ -79,7 +79,7 @@ func sumColI64Multi(sealed []*paxblock.Block, hot *paxblock.Block, col int, q *p
 	return totalSum, totalCnt, nil
 }
 
-func countNonNullMulti(sealed []*paxblock.Block, hot *paxblock.Block, col int, q *paxblock.QueryScratch) (uint64, error) {
+func countNonNullMulti(sealed []paxblock.Block, hot *paxblock.Block, col int, q *paxblock.QueryScratch) (uint64, error) {
 	var total uint64
 	for i := range paxBlockCount(sealed, hot) {
 		blk := paxBlockAt(sealed, hot, i)

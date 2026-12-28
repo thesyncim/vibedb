@@ -52,10 +52,10 @@ func TestOwnerDeferredReadAllowsOtherGroupAndPeerProgress(t *testing.T) {
 	group, command, base, owner, source := newDeferredReadOwnerFixture()
 	healthy := group
 	healthy.GroupID[0]++
-	member := owner.members[group]
+	member, _ := owner.members.get(group)
 	member.identity.Group = healthy
 	member.generation = &ownerGeneration{}
-	owner.members[healthy] = member
+	owner.members.put(healthy, member)
 	owner.groups = append(owner.groups, healthy)
 	owner.limits.MaxIngressItems = 4
 	owner.limits.MaxPendingReadItems = 4

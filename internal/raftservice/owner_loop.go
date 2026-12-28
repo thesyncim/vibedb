@@ -340,7 +340,7 @@ func (loop *ownerLoop) handleInboundOrReadBurst(request ownerRequest) error {
 				continue
 			}
 			if next.kind == requestReadLinear && !next.read.forceReadIndex && next.read.delivery != nil {
-				if len(owner.pendingReads) > 0 || len(loop.readWaves.pending) > 0 {
+				if owner.pendingReads.len > 0 || len(loop.readWaves.pending) > 0 {
 					loop.readWaves.pending = append(loop.readWaves.pending, next)
 					loop.readWaves.armTimer(time.Now(), 35*time.Microsecond)
 					break

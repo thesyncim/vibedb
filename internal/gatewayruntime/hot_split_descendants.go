@@ -66,7 +66,7 @@ func (factory *gatewayHotSplitFactory) BindOperationJournal(reader gatewayHotSpl
 func (factory *gatewayHotSplitFactory) registeredSource(key gatewayHotSplitSourceKey) (gatewaySplitSource, bool) {
 	factory.mu.RLock()
 	defer factory.mu.RUnlock()
-	source, found := factory.sourceVersions[key]
+	source, found := factory.sourceVersions.get(key)
 	return source, found
 }
 
@@ -158,7 +158,12 @@ func (factory *gatewayHotSplitFactory) resolveSource(
 	// derived sources alike.
 	factory.mu.RLock()
 	defer factory.mu.RUnlock()
-	for key, registered := range factory.sourceVersions {
+	for i := range factory.sourceVersions.slots {
+		if !factory.sourceVersions.slots[i].occupied {
+			continue
+		}
+		key := factory.sourceVersions.slots[i].key
+		registered := factory.sourceVersions.slots[i].val
 		if key.Group == source.Group {
 			continue
 		}
