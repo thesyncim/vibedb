@@ -1,6 +1,9 @@
 package sql
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // scalarExprContext records where a computed value is authored. Aggregates
 // are legal in SELECT, HAVING, and ORDER BY after grouping, but not in WHERE,
@@ -265,9 +268,30 @@ func scalarStarts(tok token) bool {
 	}
 }
 
+func isJSONScalarExpr(e *ScalarExpr) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ScalarCast && e.Cast == ScalarCastJSON {
+		return true
+	}
+	if e.Kind == ScalarFunc {
+		switch e.Value.Text {
+		case "json_extract_path", "jsonb_extract_path",
+			"to_json", "to_jsonb",
+			"json_build_object", "jsonb_build_object",
+			"json_build_array", "jsonb_build_array",
+			"json_set", "jsonb_set",
+			"json_strip_nulls", "jsonb_strip_nulls":
+			return true
+		}
+	}
+	return false
+}
+
 func scalarContinues(tok token) bool {
 	switch tok.kind {
-	case tokPlus, tokMinus, tokStar, tokSlash, tokPercent, tokConcat, tokDoubleColon, tokJSONText,
+	case tokPlus, tokMinus, tokStar, tokSlash, tokPercent, tokConcat, tokDoubleColon, tokJSONArrow, tokJSONText,
 		tokVecCosineDist, tokVecL2Dist, tokVecInnerProduct, tokLBracket:
 		return true
 	case tokNumber:
@@ -406,10 +430,43 @@ func (p *Parser) parseScalarBinary(
 		return nil, err
 	}
 	for {
-		if p.tok.kind == tokJSONText {
-			if left.Kind != ScalarPath || left.Path == nil {
+		if p.tok.kind == tokJSONText || p.tok.kind == tokJSONArrow {
+			isText := p.tok.kind == tokJSONText
+			if isText && left.Kind == ScalarPath && left.Path != nil {
+				pos := p.tok.pos
+				p.advance()
+				seg, err := p.parseJSONAccessor()
+				if err != nil {
+					return nil, err
+				}
+				path := left.Path
+				if len(path.Segments) >= 2 {
+					for i := len(p.pending) - 1; i >= 0; i-- {
+						entry := &p.pending[i]
+						if entry.path == path {
+							if entry.nestedPos == 0 {
+								entry.nestedPos = pos + 1
+							}
+							break
+						}
+					}
+				}
+				segments := p.segs.allocDirty(len(path.Segments) + 1)
+				copy(segments, path.Segments)
+				segments[len(path.Segments)] = seg
+				path.Segments, path.JSONStep = segments, false
+				node := p.newScalar(ScalarCast, pos)
+				node.Cast, node.Left, node.TargetPos = ScalarCastText, left, pos
+				left = node
+				continue
+			}
+			if !isJSONScalarExpr(left) {
+				if isText {
+					return nil, newFeatureNotSupportedError(p.lx.src, p.tok.pos,
+						"JSON ->> requires a stored JSON path; text extraction must end the accessor chain")
+				}
 				return nil, newFeatureNotSupportedError(p.lx.src, p.tok.pos,
-					"JSON ->> requires a stored JSON path; text extraction must end the accessor chain")
+					"JSON -> requires a stored JSON path or json/jsonb expression")
 			}
 			pos := p.tok.pos
 			p.advance()
@@ -417,24 +474,22 @@ func (p *Parser) parseScalarBinary(
 			if err != nil {
 				return nil, err
 			}
-			path := left.Path
-			if len(path.Segments) >= 2 {
-				for i := len(p.pending) - 1; i >= 0; i-- {
-					entry := &p.pending[i]
-					if entry.path == path {
-						if entry.nestedPos == 0 {
-							entry.nestedPos = pos + 1
-						}
-						break
-					}
-				}
+			keyText := seg.Key
+			if seg.IsIndex {
+				keyText = strconv.Itoa(seg.Index)
 			}
-			segments := p.segs.allocDirty(len(path.Segments) + 1)
-			copy(segments, path.Segments)
-			segments[len(path.Segments)] = seg
-			path.Segments, path.JSONStep = segments, false
-			node := p.newScalar(ScalarCast, pos)
-			node.Cast, node.Left, node.TargetPos = ScalarCastText, left, pos
+			keyNode := p.newScalar(ScalarLiteral, pos)
+			keyNode.Value = Operand{Kind: OperandString, Text: keyText, Pos: pos}
+			fnName := "jsonb_extract_path"
+			if isText {
+				fnName = "jsonb_extract_path_text"
+			}
+			node := p.newScalar(ScalarFunc, pos)
+			node.Value = Operand{Kind: OperandString, Text: fnName, Pos: pos}
+			args := p.scalarState().whenRuns.allocDirty(2)
+			args[0] = ScalarWhen{Result: left, Pos: left.Pos}
+			args[1] = ScalarWhen{Result: keyNode, Pos: pos}
+			node.Whens = args
 			left = node
 			continue
 		}
@@ -520,6 +575,9 @@ func (p *Parser) parseScalarPrimary(ctx scalarExprContext) (*ScalarExpr, error) 
 	pos := p.tok.pos
 	if op, ok := conditionalScalarOp(p.tok); ok {
 		return p.parseConditionalScalar(op, ctx)
+	}
+	if p.atGroupingFunc() {
+		return p.parseGroupingFunc(ctx)
 	}
 	if fnName, ok := p.resolveScalarFuncName(p.tok); ok {
 		return p.parseBuiltinScalarFunc(fnName, ctx)

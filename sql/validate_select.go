@@ -119,6 +119,10 @@ func (e *ScalarExpr) dependencyKinds() (path, aggregate bool) {
 		// Aggregate arguments and ORDER BY keys inside Whens operate on
 		// pre-grouped input rows, not post-GROUP BY output columns.
 		return false, true
+	case ScalarFunc:
+		if e.Value.Text == groupingFuncSentinel {
+			return false, true
+		}
 	}
 	lp, la := e.Left.dependencyKinds()
 	rp, ra := e.Right.dependencyKinds()
@@ -170,7 +174,7 @@ func (p *Parser) firstUngroupedScalarPath(expr *ScalarExpr) *PathExpr {
 		}
 		return nil
 	}
-	if expr.Kind == ScalarAggregate {
+	if expr.Kind == ScalarAggregate || isGroupingFunc(expr) {
 		return nil
 	}
 	if expr.Kind == ScalarPath && !p.isGroupKey(expr.Path) {

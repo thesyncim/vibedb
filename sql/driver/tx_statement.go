@@ -269,6 +269,10 @@ type txStatement struct {
 	// stagedTxMutation small for tables without triggers.
 	prior  txTriggerImages
 	source insertSelectStageAccount
+	// snapRev is the table's conflict revision observed immediately before
+	// capturing a Read Committed statement snapshot, so concurrent commits
+	// between snapshot capture and row-lock acquisition are detected for EPQ.
+	snapRev uint64
 }
 
 func (t *tx) execMutationCore(
@@ -335,6 +339,11 @@ func (t *tx) execMutationOver(
 	if err := t.validateViewTableTarget(statement.Tree()); err != nil {
 		return nil, err
 	}
+	var snapRev uint64
+	if t.isolation == IsolationReadCommitted && t.distributedTarget == nil && t.conn.db != nil &&
+		(statement.Kind() == query.DMLUpdate || statement.Kind() == query.DMLDelete) {
+		snapRev = t.conn.db.observeTableConflict(statement.Table())
+	}
 	if err := t.beginMutationStatement(ctx, statement, prepared); err != nil {
 		return nil, err
 	}
@@ -393,6 +402,7 @@ func (t *tx) execMutationOver(
 	m := txStatement{
 		statement: statement, prepared: prepared, tableName: tableName, state: state, limits: limits,
 		event: event, actionMeta: actionMeta, triggers: triggers, work: work, staged: work.staged[:0],
+		snapRev: snapRev,
 	}
 	defer func() {
 		clear(m.staged)

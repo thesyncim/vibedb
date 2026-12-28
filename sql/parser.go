@@ -480,6 +480,7 @@ func (p *Parser) reset(src string) {
 	p.pending = p.pending[:0]
 	p.funcArgScopes = p.funcArgScopes[:0]
 	p.selectSRF = nil
+	p.groupingSets = nil
 	if p.distinctOnActive {
 		*p.distinctOnAt = distinctOnResume{}
 		p.distinctOnActive = false
@@ -750,7 +751,10 @@ func (p *Parser) parseStatement() error {
 	if err := p.validateSelectSRF(); err != nil {
 		return err
 	}
-	return p.validate()
+	if err := p.validate(); err != nil {
+		return err
+	}
+	return p.lowerGroupingSets()
 }
 
 // validateSourceIndependentColumns keeps a FROM-less SELECT deliberately

@@ -12,6 +12,8 @@ import (
 
 var errJSONStop = errors.New("json stop")
 
+var jsonNullLiteral = []byte("null")
+
 func (r *statementScalar) evalJSONNonStrictFunc(
 	name string,
 	argIdx []int32,
@@ -274,7 +276,14 @@ func (r *statementScalar) evalJSONFunc(
 			}
 		}
 		if cur.IsNull() {
-			return nullScalarValue(), nil
+			if strings.HasSuffix(name, "_text") {
+				return nullScalarValue(), nil
+			}
+			return statementScalarValue{
+				value: scalar{kind: kindNull, raw: jsonNullLiteral},
+				cell:  Cell{kind: TypeNull, raw: jsonNullLiteral},
+				exact: true,
+			}, nil
 		}
 		if strings.HasSuffix(name, "_text") {
 			if cur.Kind() == document.String {

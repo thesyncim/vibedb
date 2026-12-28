@@ -415,7 +415,7 @@ func (b *typeBinder) pathType(owner *SelectStmt, source int, segments []Segment,
 // nodes so evaluation uses 1-based indexing and returns NULL out of bounds.
 // Untyped JSON paths and json/jsonb columns stay untouched (0-based).
 func (b *typeBinder) arraySubscriptScalar(owner *SelectStmt, p *PathExpr) *ScalarExpr {
-	if p == nil || len(p.Segments) < 2 || p.Segments[0].IsIndex {
+	if p == nil || !p.JSONStep || len(p.Segments) < 2 || p.Segments[0].IsIndex {
 		return nil
 	}
 	firstIdx := -1

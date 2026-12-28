@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
+	"github.com/thesyncim/vibedb/internal/rowlock"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 	"github.com/thesyncim/vibedb/store"
@@ -22,13 +23,13 @@ type rowLockKey struct {
 // rowLockMode is a PostgreSQL row-level lock strength, ordered so that a
 // stronger mode conflicts with a superset of what a weaker one conflicts
 // with. A transaction that locks the same row twice holds the stronger mode.
-type rowLockMode uint8
+type rowLockMode = rowlock.Strength
 
 const (
-	rowLockKeyShare rowLockMode = iota + 1
-	rowLockShare
-	rowLockNoKeyUpdate
-	rowLockUpdate
+	rowLockKeyShare    = rowlock.KeyShare
+	rowLockShare       = rowlock.Share
+	rowLockNoKeyUpdate = rowlock.NoKeyUpdate
+	rowLockUpdate      = rowlock.Update
 )
 
 func rowLockModeOf(mode sqlast.RowLockMode) rowLockMode {
@@ -44,20 +45,9 @@ func rowLockModeOf(mode sqlast.RowLockMode) rowLockMode {
 	}
 }
 
-// rowLockConflicts is PostgreSQL's "Conflicting Row-Level Locks" table:
-// FOR KEY SHARE conflicts only with FOR UPDATE, FOR SHARE also with FOR NO
-// KEY UPDATE, FOR NO KEY UPDATE also with FOR SHARE and itself, and FOR
-// UPDATE with every mode.
+// rowLockConflicts delegates to the shared PostgreSQL row-level lock matrix.
 func rowLockConflicts(held, requested rowLockMode) bool {
-	return rowLockConflictTable[held]&(1<<requested) != 0
-}
-
-// rowLockConflictTable[held] has bit m set when held conflicts with mode m.
-var rowLockConflictTable = [...]uint8{
-	rowLockKeyShare:    1 << rowLockUpdate,
-	rowLockShare:       1<<rowLockNoKeyUpdate | 1<<rowLockUpdate,
-	rowLockNoKeyUpdate: 1<<rowLockShare | 1<<rowLockNoKeyUpdate | 1<<rowLockUpdate,
-	rowLockUpdate:      1<<rowLockKeyShare | 1<<rowLockShare | 1<<rowLockNoKeyUpdate | 1<<rowLockUpdate,
+	return held.ConflictsWith(requested)
 }
 
 type rowLockHolder struct {
@@ -97,10 +87,62 @@ func (e *rowLockEntry) removeHolder(owner *tx) bool {
 // never held while waiting on a conflicting lock, and every transaction
 // releases its held locks in tx.finish() (both COMMIT and ROLLBACK).
 type rowLockTable struct {
-	mu    sync.Mutex
-	index *bytemap.Table[uint32]
-	slots []rowLockEntry
-	free  []uint32
+	mu      sync.Mutex
+	index   *bytemap.Table[uint32]
+	slots   []rowLockEntry
+	free    []uint32
+	waiters map[*tx][]*tx // lazily allocated only when a transaction blocks
+}
+
+// hasWaitCycleLocked reports whether adding an edge from owner to each tx in
+// blockers creates a cycle in the wait-for graph. Caller holds rl.mu.
+func (rl *rowLockTable) hasWaitCycleLocked(owner *tx, blockers []*tx) bool {
+	if len(rl.waiters) == 0 {
+		return false
+	}
+	var stackBuf [8]*tx
+	stack := append(stackBuf[:0], blockers...)
+	var visitedBuf [8]*tx
+	visited := visitedBuf[:0]
+	var visitedMap map[*tx]struct{}
+
+	for len(stack) > 0 {
+		curr := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if curr == owner {
+			return true
+		}
+		if visitedMap != nil {
+			if _, seen := visitedMap[curr]; seen {
+				continue
+			}
+			visitedMap[curr] = struct{}{}
+		} else {
+			seen := false
+			for _, v := range visited {
+				if v == curr {
+					seen = true
+					break
+				}
+			}
+			if seen {
+				continue
+			}
+			if len(visited) < len(visitedBuf) {
+				visited = append(visited, curr)
+			} else {
+				visitedMap = make(map[*tx]struct{}, len(visited)+8)
+				for _, v := range visited {
+					visitedMap[v] = struct{}{}
+				}
+				visitedMap[curr] = struct{}{}
+			}
+		}
+		if nexts := rl.waiters[curr]; len(nexts) > 0 {
+			stack = append(stack, nexts...)
+		}
+	}
+	return false
 }
 
 func appendRowLockKey(dst []byte, table, pk string) []byte {
@@ -158,11 +200,17 @@ func (rl *rowLockTable) acquire(
 	key := rowLockKey{table: table, pk: pk}
 	var keyBuf [128]byte
 	keyBytes := appendRowLockKey(keyBuf[:0], table, pk)
+	waiting := false
 	for {
+		rl.mu.Lock()
+		if waiting {
+			delete(rl.waiters, owner)
+			waiting = false
+		}
 		if err := ctx.Err(); err != nil {
+			rl.mu.Unlock()
 			return false, waited, false, err
 		}
-		rl.mu.Lock()
 		slot, entry := rl.getOrCreateSlotLocked(keyBytes)
 		own := entry.holderIndex(owner)
 		if own >= 0 && entry.holders[own].mode >= mode {
@@ -199,6 +247,24 @@ func (rl *rowLockTable) acquire(
 			rl.mu.Unlock()
 			return false, waited, false, nil
 		}
+		// Collect conflicting holders and check wait-for graph for deadlocks.
+		var blockers []*tx
+		for i := range entry.holders {
+			if i != own && rowLockConflicts(entry.holders[i].mode, mode) {
+				blockers = append(blockers, entry.holders[i].owner)
+			}
+		}
+		if rl.hasWaitCycleLocked(owner, blockers) {
+			rl.mu.Unlock()
+			return false, waited, false, &DeadlockDetectedError{
+				Detail: fmt.Sprintf("table %q key %q", table, pk),
+			}
+		}
+		if rl.waiters == nil {
+			rl.waiters = make(map[*tx][]*tx)
+		}
+		rl.waiters[owner] = blockers
+		waiting = true
 		if entry.waitCh == nil {
 			entry.waitCh = make(chan struct{})
 		}
@@ -209,6 +275,9 @@ func (rl *rowLockTable) acquire(
 		case <-ch:
 			waited = true
 		case <-ctx.Done():
+			rl.mu.Lock()
+			delete(rl.waiters, owner)
+			rl.mu.Unlock()
 			return false, waited, false, ctx.Err()
 		}
 	}
