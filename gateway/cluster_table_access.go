@@ -160,11 +160,15 @@ func (t *clusterTable) release(maxBytes int) {
 		g.keys = memlife.ResetSlice(g.keys[:cap(g.keys)], maxBytes/24)
 		g.idx = memlife.ReuseCap(g.idx, maxBytes/8)
 		g.docs, g.found, g.err = nil, nil, nil
-		g.scratch.Clear()
-		g.scratch.Reset()
+		g.scratch.ResetBounded(maxBytes)
 	}
 	if cap(t.shardScans) > 256 {
 		t.shardScans = nil
+	}
+	for i := range t.shardScans {
+		sc := &t.shardScans[i]
+		sc.keys, sc.docs, sc.found, sc.err = nil, nil, nil, nil
+		sc.scratch.ResetBounded(maxBytes)
 	}
 	t.liveScans = memlife.ReuseCap(t.liveScans, 256)
 	if t.scan.batch.Cap() > maxBytes {
@@ -446,7 +450,6 @@ type clusterShardScan struct {
 func (sc *clusterShardScan) release() {
 	sc.keys, sc.docs, sc.found = nil, nil, nil
 	sc.scratch.Clear()
-	sc.scratch.Reset()
 	sc.err = nil
 }
 

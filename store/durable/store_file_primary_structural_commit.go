@@ -102,15 +102,15 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	if err != nil {
 		return err
 	}
-	r := structuralRouting{table: c, tx: tx, state: state, path: path, tabletID: tabletID,
-		generation: generation, leaves: finalLeaves, edits: edits}
+	r := structuralRouting{table: c, tx: tx, state: state, tabletID: tabletID,
+		generation: generation, leaves: finalLeaves}
 	if localized != nil {
 		r.macro = localized.macro
 		if r.macro == nil {
 			r.local = localized
 		}
 	}
-	if err := r.stage(routerScratch, retiredLeaves, part); err != nil {
+	if err := r.stage(path, edits, routerScratch, retiredLeaves, part); err != nil {
 		return err
 	}
 
@@ -170,7 +170,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	}
 	abort = false
 	c.installPrimaryExactResidentLocked(preparedExact)
-	nextState := r.install(value, part, partCut, kind, docCountDelta, retiring)
+	nextState := r.install(edits, value, part, partCut, kind, docCountDelta, retiring)
 	if retiring {
 		c.cache.MarkUnreachable(c.retireRefScratch)
 		c.extractNeverDurableRetirements(absorbedStart)
@@ -190,7 +190,7 @@ func (c *Table) commitPrimaryStructuralWithCountDelta(
 	c.finalizeReusable()
 	c.commitFreeLog(freeLog)
 	c.inlineFree = nextInline
-	r.account(kind)
+	r.account(path, kind)
 	c.recordStructuralLatency(kind, start)
 	if part != nil {
 		return nil // The caller flushes.
@@ -280,7 +280,7 @@ func (r *structuralRouting) recheck(retiring bool) error {
 	return nil
 }
 
-func (r *structuralRouting) install(value fileStoreState, part *structuralPart, partCut uint64, kind primaryStructuralKind, docCountDelta int64, retiring bool) *fileStoreState {
+func (r *structuralRouting) install(edits *columnarStage, value fileStoreState, part *structuralPart, partCut uint64, kind primaryStructuralKind, docCountDelta int64, retiring bool) *fileStoreState {
 	c, generation := r.table, r.generation
 	if c.absorbOverlayStructuralPendingParent {
 		c.primaryPendingParents = c.primaryPendingParents[:0]
@@ -304,7 +304,7 @@ func (r *structuralRouting) install(value fileStoreState, part *structuralPart, 
 		root := value.root
 		root.DocumentCount = part.visible.DocumentCount
 		nextState = c.nextFileState(root, value.fileEnd, value.freeHead)
-	} else if r.edits != nil && c.synchronous() && c.checkpointGroup.Load() == nil {
+	} else if edits != nil && c.synchronous() && c.checkpointGroup.Load() == nil {
 		c.visibilityMu.Lock()
 		nextState = c.columnarStateLocked(value, retiring)
 		c.visibilityMu.Unlock()
@@ -324,7 +324,7 @@ func (r *structuralRouting) install(value fileStoreState, part *structuralPart, 
 			}
 			c.primaryRouter.Store(r.nextRouter)
 		}
-		if kind != structuralIngest && r.edits == nil && docCountDelta == 0 {
+		if kind != structuralIngest && edits == nil && docCountDelta == 0 {
 			c.declareSameRows(generation)
 		}
 		c.publishFileState(nextState)
@@ -332,7 +332,7 @@ func (r *structuralRouting) install(value fileStoreState, part *structuralPart, 
 	return nextState
 }
 
-func (r *structuralRouting) account(kind primaryStructuralKind) {
+func (r *structuralRouting) account(path *filePrimaryMutationPath, kind primaryStructuralKind) {
 	c := r.table
 	c.primaryStructuralRoutingStaged.Add(r.staged)
 	c.primaryStructuralRoutingRetired.Add(r.retired)
@@ -348,7 +348,7 @@ func (r *structuralRouting) account(kind primaryStructuralKind) {
 		c.primaryNextCatalogBranchID += r.catalog.allocatedBranches
 		c.primaryCatalogBranchSplits.Add(uint64(r.catalog.allocatedBranches))
 	}
-	if kind == structuralSplit && r.local == nil && !r.path.directLeaf {
+	if kind == structuralSplit && r.local == nil && !path.directLeaf {
 		c.primaryTabletRoutingRebuilds.Add(1)
 	}
 }

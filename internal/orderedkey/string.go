@@ -21,34 +21,8 @@ func nonASCIIOrZero(w uint64) uint64 {
 // component; embedded zero is escaped as zero-0xff. This is prefix-free and
 // preserves byte order.
 func AppendString(dst, decoded []byte, direction Direction) ([]byte, bool) {
-	dst, rem, start, mask, ok := appendStringFast(dst, decoded, direction)
-	if !ok || len(rem) == 0 {
-		return dst, ok
-	}
-	return appendStringTailBytes(dst, start, rem, mask)
-}
-
-// AppendStringString encodes a string without copying it to a byte slice.
-func AppendStringString(dst []byte, decoded string, direction Direction) ([]byte, bool) {
-	dst, rem, start, mask, ok := appendStringFast(dst, decoded, direction)
-	if !ok || len(rem) == 0 {
-		return dst, ok
-	}
-	return appendStringTailString(dst, start, rem, mask)
-}
-
-// Constant offsets into a fixed-length window let the compiler load each
-// word without checking the capacity of four separate subslices.
-func stringWord[S ~[]byte | ~string](w S, off int) uint64 {
-	_ = w[off+7]
-	return uint64(w[off]) | uint64(w[off+1])<<8 | uint64(w[off+2])<<16 | uint64(w[off+3])<<24 |
-		uint64(w[off+4])<<32 | uint64(w[off+5])<<40 | uint64(w[off+6])<<48 | uint64(w[off+7])<<56
-}
-
-func appendStringFast[S []byte | string](dst []byte, decoded S, direction Direction) ([]byte, S, int, byte, bool) {
-	var zero S
 	if direction > Descending {
-		return dst, zero, 0, 0, false
+		return dst, false
 	}
 	n := len(decoded)
 	start := len(dst)
@@ -61,12 +35,66 @@ func appendStringFast[S []byte | string](dst []byte, decoded S, direction Direct
 	mask64 := -uint64(direction)
 	mask := byte(mask64)
 	out[0] = tagString ^ mask
-	payload := out[1:][:n:n]
+	payload := out[1 : 1+n]
 
 	// Single-pass 32-byte/8-byte SWAR fast path: fuses UTF-8 check, zero-byte
-	// check, copy, and descending complement.
+	// check, copy, and descending complement. Every byte in w is in [0x01, 0x7f]
+	// iff ((w | (w - 0x0101010101010101)) & 0x8080808080808080) == 0.
 	i := 0
-	for ; i <= n-32; i += 32 {
+	for ; i+32 <= n; i += 32 {
+		sw := decoded[i : i+32 : i+32]
+		ow := payload[i : i+32 : i+32]
+		w0 := binary.LittleEndian.Uint64(sw[0:8])
+		w1 := binary.LittleEndian.Uint64(sw[8:16])
+		w2 := binary.LittleEndian.Uint64(sw[16:24])
+		w3 := binary.LittleEndian.Uint64(sw[24:32])
+		if (nonASCIIOrZero(w0)|nonASCIIOrZero(w1)|nonASCIIOrZero(w2)|nonASCIIOrZero(w3))&0x8080808080808080 != 0 {
+			break
+		}
+		binary.LittleEndian.PutUint64(ow[0:8], w0^mask64)
+		binary.LittleEndian.PutUint64(ow[8:16], w1^mask64)
+		binary.LittleEndian.PutUint64(ow[16:24], w2^mask64)
+		binary.LittleEndian.PutUint64(ow[24:32], w3^mask64)
+	}
+	for ; i+8 <= n; i += 8 {
+		w := binary.LittleEndian.Uint64(decoded[i : i+8])
+		if nonASCIIOrZero(w)&0x8080808080808080 != 0 {
+			return appendStringTailBytes(dst[:start+1+i], start, decoded[i:], mask)
+		}
+		binary.LittleEndian.PutUint64(payload[i:i+8], w^mask64)
+	}
+	for ; i < n; i++ {
+		b := decoded[i]
+		if b == 0 || b >= 0x80 {
+			return appendStringTailBytes(dst[:start+1+i], start, decoded[i:], mask)
+		}
+		payload[i] = b ^ mask
+	}
+	out[1+n] = mask
+	out[2+n] = mask
+	return dst[:end], true
+}
+
+// AppendStringString encodes a string without copying it to a byte slice.
+func AppendStringString(dst []byte, decoded string, direction Direction) ([]byte, bool) {
+	if direction > Descending {
+		return dst, false
+	}
+	n := len(decoded)
+	start := len(dst)
+	if cap(dst)-start < n+3 {
+		dst = slices.Grow(dst, n+3)
+	}
+	end := start + n + 3
+	out := dst[start:end:end]
+
+	mask64 := -uint64(direction)
+	mask := byte(mask64)
+	out[0] = tagString ^ mask
+	payload := out[1 : 1+n]
+
+	i := 0
+	for ; i+32 <= n; i += 32 {
 		sw := decoded[i : i+32]
 		ow := payload[i : i+32 : i+32]
 		w0 := stringWord(sw, 0)
@@ -81,25 +109,31 @@ func appendStringFast[S []byte | string](dst []byte, decoded S, direction Direct
 		binary.LittleEndian.PutUint64(ow[16:24], w2^mask64)
 		binary.LittleEndian.PutUint64(ow[24:32], w3^mask64)
 	}
-	for ; i <= n-8; i += 8 {
+	for ; i+8 <= n; i += 8 {
 		w := stringWord(decoded, i)
 		if nonASCIIOrZero(w)&0x8080808080808080 != 0 {
-			goto slow
+			return appendStringTailString(dst[:start+1+i], start, decoded[i:], mask)
 		}
 		binary.LittleEndian.PutUint64(payload[i:i+8], w^mask64)
 	}
 	for ; i < n; i++ {
 		b := decoded[i]
 		if b == 0 || b >= 0x80 {
-			goto slow
+			return appendStringTailString(dst[:start+1+i], start, decoded[i:], mask)
 		}
 		payload[i] = b ^ mask
 	}
-	binary.LittleEndian.PutUint16(out[1+n:], uint16(mask64))
-	return dst[:end], zero, start, mask, true
+	out[1+n] = mask
+	out[2+n] = mask
+	return dst[:end], true
+}
 
-slow:
-	return dst[:start+1+i], decoded[i:], start, mask, true
+// Constant offsets into a fixed-length window let the compiler load each
+// word without checking the capacity of four separate subslices.
+func stringWord[S ~[]byte | ~string](w S, off int) uint64 {
+	_ = w[off+7]
+	return uint64(w[off]) | uint64(w[off+1])<<8 | uint64(w[off+2])<<16 | uint64(w[off+3])<<24 |
+		uint64(w[off+4])<<32 | uint64(w[off+5])<<40 | uint64(w[off+6])<<48 | uint64(w[off+7])<<56
 }
 
 func appendStringTailBytes(dst []byte, start int, rem []byte, mask byte) ([]byte, bool) {
