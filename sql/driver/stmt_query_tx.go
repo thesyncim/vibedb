@@ -11,6 +11,11 @@ import (
 
 func (s *stmt) queryTransactionRows(ctx context.Context, args []any, primaryPaths, candidateKeys [][]byte, open pagedReader) (*rows, error) {
 	candidateRead := candidateKeys != nil
+	if !candidateRead && !s.transactionRequiresCatalogSource() && s.query != nil && s.query.Table() != "" {
+		if handled, r, err := s.tryQueryPartitionedInTx(ctx, args); handled {
+			return r, err
+		}
+	}
 	if err := s.conn.tx.beginQueryStatement(ctx, s); err != nil {
 		return nil, err
 	}

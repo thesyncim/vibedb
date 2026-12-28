@@ -331,7 +331,7 @@ func (t *writeTurn) run() {
 		}
 	}()
 	c := t.conn
-	if !c.db.closed && (c.triggerTargetLocked(t.statement) || c.streamInsertTargetLocked(t.statement, t.prepared)) {
+	if !c.db.closed && (c.triggerTargetLocked(t.statement) || c.streamInsertTargetLocked(t.statement, t.prepared) || c.partitionedParentTargetLocked(t.statement)) {
 		t.trigger = true
 		return
 	}
