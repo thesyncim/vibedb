@@ -44,7 +44,6 @@ frame's endianness.
 - [4.4 `PGCOPY`: Binary and Text/CSV `COPY` Framing](#44-pgcopy-binary-and-textcsv-copy-framing)
 - [4.5 `VDB1`: Compact Native Binary Wire Protocol](#45-vdb1-compact-native-binary-wire-protocol)
 - [4.6 Direct Columnar-to-`DataRow` Wire Writers](#46-direct-columnar-to-datarow-wire-writers)
-- [4.7 Optional Wire Extension (`_vibedb_wire` Pipeline)](#47-optional-wire-extension-_vibedb_wire-pipeline)
 - [4.8 Native SQL TCP Wire v1 (`VD`)](#48-native-sql-tcp-wire-v1-vd)
 - [4.9 Hard Limits, Memory Budgets, and Failure Modes](#49-hard-limits-memory-budgets-and-failure-modes)
 - [4.10 Source Map](#410-source-map)
@@ -191,16 +190,6 @@ Client                                      Server (SCRAM-SHA-256)
 `server_version_num = "160000"`, `server_encoding = "UTF8"`,
 `integer_datetimes = "on"`, `is_superuser = "off"`, `session_authorization`,
 and every reportable parameter from `parameters`.
-
-### Standalone `_vibedb_wire` entry point (`ServeSOTAWireConn`)
-
-[`pgwire/session_wire.go`](../../pgwire/session_wire.go) provides an alternate
-listener entry point (`ServeSOTAWireConn`) that skips catalog session setup and
-`SCRAM`. It accepts `8 <= pktLen <= 65536` (`sotaWireMaxStartupBytes`), replies
-`'N'` to `SSLRequest`/`GSSENCRequest`, runs optional `cfg.StartupParams`,
-emits `AuthenticationOk` + `ParameterStatus("_vibedb_wire", ackVal)` +
-`ReadyForQuery('I')`, and enters `servePGv3PipelineLoop`. Note that
-`ServeSOTAWireConn` has **no callers outside `pgwire/` tests**.
 
 ---
 
@@ -360,8 +349,7 @@ Key protocol invariants:
   coalesce `N >= 2` consecutive writes before `Sync` into one durable commit.
   Partial trailing frames return `NeedMore = true` with exact `Consumed`.
   Default limits: `MaxMessageBytes = 16 MiB`, `MaxMessages = 4096`,
-  `MaxParams = 65535`, `MaxNameBytes = 256`. Used by `servePGv3PipelineLoop`
-  in `pgwire/session_wire.go`.
+  `MaxParams = 65535`, `MaxNameBytes = 256`.
 
 ### Type OIDs and `RowDescription` resolution
 
@@ -738,24 +726,6 @@ stripe layout itself, see [Storage leaves](storage-leaves.md).
 
 ---
 
-## 4.7 Optional Wire Extension (`_vibedb_wire` Pipeline)
-
-> [!NOTE]
-> **Production registration status:** `ServeSOTAWireConn` has no callers
-> outside `pgwire/` tests. This loop is documented from library source and
-> unit tests.
-
-### Stream loop framing (`pgwire/session_wire.go`)
-
-After startup confirms `_vibedb_wire` is empty or `"pgv3"`:
-
-- **`SOTAWireModePGv3` (`servePGv3PipelineLoop`):** Buffers PGv3 frames up to
-  `maxFrame` (default `16 MiB`), waits for `Sync` (`'S'`), `Flush` (`'H'`), or
-  `Terminate` (`'X'`, len 4), executes via `ExecutePipelinedBatchInto`, and
-  writes the batch reply in one syscall.
-
----
-
 ## 4.8 Native SQL TCP Wire v1 (`VD`)
 
 The native SQL TCP wire protocol is implemented in
@@ -787,8 +757,7 @@ error status codes (`1..26`, `255`), see
 | Limit / Constant | Value | Scope | Failure Mode |
 | --- | --- | --- | --- |
 | `maxStartupPacket` | `10,000` B | `pgwire.Server` startup | Connection closed / `08P01` |
-| `sotaWireMaxStartupBytes` | `65,536` B | `ServeSOTAWireConn` startup | `ErrSOTAWireFrameLimit` |
-| `maxMessageBody` | `16 MiB` | PGv3 and `VD` frames | `08P01` / `ErrSOTAWireFrameLimit` / `ErrRemoteLimit` |
+| `maxMessageBody` | `16 MiB` | PGv3 and `VD` frames | `08P01` / `ErrRemoteLimit` |
 | `retainedBuffer` | `64 KiB` | Per-session PGv3 read/write buffer cap | Oversized buffer released after message/flush |
 | `maxIdentifier` | `256` B | Statement/portal names (`VDB1` user/db too) | `08P01` / `ErrBinaryWireProtocol` |
 | `maxStatements` / `maxPortals` | `1,024` | Per-session PGv3 object tables | `54000` |
@@ -826,5 +795,4 @@ error status codes (`1..26`, `255`), see
 | `CSBA`, `CSB2`, `CSD1`, `CSW1` | [`pgwire/csba.go`](../../pgwire/csba.go) (`IsCSBA`, `ParseCSBAFrame`, `csbaStreamState`), [`pgwire/csb2_direct.go`](../../pgwire/csb2_direct.go) (`CSB2DataRowWriter`), [`internal/colwire/stream_frame_v2.go`](../../internal/colwire/stream_frame_v2.go) (`StreamBatchEncoder`, `StreamBatchDecoder`), [`internal/colwire/stream_dict.go`](../../internal/colwire/stream_dict.go) (`StreamDictEncoder`) |
 | `VRS1` direct PGv3 writer | [`pgwire/vrs1_direct.go`](../../pgwire/vrs1_direct.go) (`tryExecuteDirectPGv3`), [`gateway/pgwire_direct.go`](../../gateway/pgwire_direct.go) (`*postgresStatement`) |
 | Binary stripe blit & `ColwireDataRowWriter` | [`pgwire/binary_blit.go`](../../pgwire/binary_blit.go) (`BlitBinaryDataRowsInto`), [`pgwire/colwire_direct.go`](../../pgwire/colwire_direct.go) (`ColwireDataRowWriter`) |
-| Standalone `_vibedb_wire` pipeline loop | [`pgwire/session_wire.go`](../../pgwire/session_wire.go) (`ServeSOTAWireConn`, `servePGv3PipelineLoop`) |
 | Native SQL TCP wire v1 (`VD`) | [`remote_wire.go`](../../remote_wire.go) (`packet`, `remoteErrors`), [`remote.go`](../../remote.go), [`docs/reference/native-wire.md`](../reference/native-wire.md) |
