@@ -72,12 +72,11 @@ func (sr *SealedReader) ensurePosBlockLoaded(
 	}
 	nBytes := int(nBytesU64)
 	if nBytes > 0 {
-		sc.rawBytes = extendN(sc.rawBytes[:0], nBytes)
-		if err := readAtFull(sr.r, sc.rawBytes, int64(posOff)); err != nil {
+		raw := sc.ensureRawBytes(nBytes)
+		if err := readAtFull(sr.r, raw, int64(posOff)); err != nil {
 			return err
 		}
 		stats.BytesRead += int64(nBytes)
-		raw := sc.rawBytes[:nBytes]
 		nBases := int(bl.basesWords)
 		tc.bases = extendN(tc.bases[:0], nBases)
 		bases := tc.bases[:nBases]

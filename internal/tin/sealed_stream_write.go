@@ -96,7 +96,9 @@ func WriteSealedStream(ix *Index, w io.Writer) (int64, error) {
 		return 0, fmt.Errorf("tin stream: %d terms exceed the directory", len(termHashes))
 	}
 
-	sw := &streamWriter{w: w, buf: make([]byte, 0, streamWriteChunk)}
+	swBufLease, swBuf := acquireTinStreamBuf()
+	defer swBufLease.release()
+	sw := &streamWriter{w: w, buf: swBuf[:0]}
 	entries := make([]streamTermEntry, len(termHashes))
 	enc := &streamTermEncoder{}
 	var deltas [sealedBlockRows]uint32

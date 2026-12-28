@@ -409,7 +409,7 @@ func (l *Layered) countDead(entry streamTermEntry, rs *SealedReadScratch) (int, 
 		return l.countDeadIn(entry, rs.lay.ords, rs)
 	}
 	var err error
-	rs.hdrBytes, rs.blkHdrs, _, err = l.base.readBlockHeaders(entry, rs.hdrBytes, rs.blkHdrs)
+	rs.blkHdrs, _, err = l.base.readBlockHeadersScratch(entry, rs)
 	if err != nil {
 		return 0, err
 	}
@@ -442,7 +442,7 @@ func (l *Layered) countDeadIn(entry streamTermEntry, ords []DocID, rs *SealedRea
 		return 0, nil
 	}
 	var err error
-	rs.hdrBytes, rs.blkHdrs, _, err = l.base.readBlockHeaders(entry, rs.hdrBytes, rs.blkHdrs)
+	rs.blkHdrs, _, err = l.base.readBlockHeadersScratch(entry, rs)
 	if err != nil {
 		return 0, err
 	}

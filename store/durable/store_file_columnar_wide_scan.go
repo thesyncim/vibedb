@@ -316,20 +316,36 @@ func (c *Table) streamWideColumnarLeafChunks(
 
 	stripe := inlineStripeCopy
 	if hasStripeOv {
-		stripeBufPtr := columnarOverflowPool.Get(0)
-		defer columnarOverflowPool.Put(stripeBufPtr)
 		var err error
-		stripe, err = c.readColumnarOverflowChainInto((*stripeBufPtr)[:0], sHead, sTotal, state)
-		*stripeBufPtr = stripe
+		if int(sTotal) >= columnarSlabMinBytes {
+			stripeLease := acquireColumnarSlab(int(sTotal))
+			defer stripeLease.release()
+			stripe, err = c.readColumnarOverflowChainInto(stripeLease.buf[:0], sHead, sTotal, state)
+		} else {
+			stripeBufPtr := columnarOverflowPool.Get(0)
+			defer columnarOverflowPool.Put(stripeBufPtr)
+			stripe, err = c.readColumnarOverflowChainInto((*stripeBufPtr)[:0], sHead, sTotal, state)
+			*stripeBufPtr = stripe
+		}
 		if err != nil {
 			return err
 		}
 	}
 	if keys != nil && hasKeysOv {
-		keyBufPtr := columnarOverflowPool.Get(0)
-		defer columnarOverflowPool.Put(keyBufPtr)
-		keyBuf, err := c.readColumnarOverflowChainInto((*keyBufPtr)[:0], kHead, kTotal, state)
-		*keyBufPtr = keyBuf
+		var (
+			keyBuf []byte
+			err    error
+		)
+		if int(kTotal) >= columnarSlabMinBytes {
+			keyLease := acquireColumnarSlab(int(kTotal))
+			defer keyLease.release()
+			keyBuf, err = c.readColumnarOverflowChainInto(keyLease.buf[:0], kHead, kTotal, state)
+		} else {
+			keyBufPtr := columnarOverflowPool.Get(0)
+			defer columnarOverflowPool.Put(keyBufPtr)
+			keyBuf, err = c.readColumnarOverflowChainInto((*keyBufPtr)[:0], kHead, kTotal, state)
+			*keyBufPtr = keyBuf
+		}
 		if err != nil {
 			return err
 		}

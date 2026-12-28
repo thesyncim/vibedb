@@ -192,12 +192,17 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 		}
 		slices.Sort(deltaTerms)
 	}
-	rs := &SealedReadScratch{}
+	rs := getSealedReadScratch()
+	defer rs.release(true)
 	src := sealedSource{sr: base, rs: rs, dead: dead}
-	sw := &streamWriter{w: w, buf: make([]byte, 0, streamWriteChunk)}
+	swBufLease, swBuf := acquireTinStreamBuf()
+	defer swBufLease.release()
+	sw := &streamWriter{w: w, buf: swBuf[:0]}
 	enc := &streamTermEncoder{}
 	baseTermCount := len(base.termHashes)
 	entries := make([]streamTermEntry, 0, baseTermCount+len(deltaTerms))
+	var rawPayLease tinSlabLease
+	defer rawPayLease.release()
 	var rawPayBuf []byte
 	var bSpans, dSpans []spanHit
 	var ids []DocID
@@ -255,7 +260,7 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 			// Fast path 1 & 2: raw posting block passthrough for base-only terms
 			// with zero dead docs and constant ordinal shift across each block.
 			if entry, ok, err := base.tryRawCopyTerm(baseEntry, dead, remap, remapIsNil, breaks, maxBaseDoc,
-				rs, &rawPayBuf, sw,
+				rs, &rawPayBuf, &rawPayLease, sw,
 			); err != nil {
 				return sw.n, err
 			} else if ok {
@@ -407,13 +412,14 @@ func (base *SealedReader) tryRawCopyTerm(
 	maxBaseDoc DocID,
 	rs *SealedReadScratch,
 	rawPayBuf *[]byte,
+	rawPayLease *tinSlabLease,
 	sw *streamWriter,
 ) (streamTermEntry, bool, error) {
 	if baseEntry.nBlocks == 0 || len(base.lenVals) == 0 {
 		return streamTermEntry{}, false, nil
 	}
 	var err error
-	rs.hdrBytes, rs.blkHdrs, _, err = base.readBlockHeaders(baseEntry, rs.hdrBytes, rs.blkHdrs)
+	rs.blkHdrs, _, err = base.readBlockHeadersScratch(baseEntry, rs)
 	if err != nil {
 		return streamTermEntry{}, false, err
 	}
@@ -494,7 +500,13 @@ func (base *SealedReader) tryRawCopyTerm(
 		}
 	}
 	if allRangeClean {
-		pay := extendN((*rawPayBuf)[:0], int(totalPayBytes))
+		need := int(totalPayBytes)
+		var pay []byte
+		if need >= tinSlabMinBytes && cap(*rawPayBuf) < need {
+			pay = growTinSlab(rawPayLease, need)
+		} else {
+			pay = extendN((*rawPayBuf)[:0], need)
+		}
 		if totalPayBytes > 0 {
 			if err := readAtFull(base.r, pay, int64(payBase)); err != nil {
 				return streamTermEntry{}, false, err
@@ -570,7 +582,13 @@ func (base *SealedReader) tryRawCopyTerm(
 			}
 			idCntBytes := (uint64(bl.idsWords) + uint64(bl.cntsWords)) * 4
 			posBytes := totalPayBytes - idCntBytes
-			rawPos := extendN((*rawPayBuf)[:0], int(posBytes))
+			need := int(posBytes)
+			var rawPos []byte
+			if need >= tinSlabMinBytes && cap(*rawPayBuf) < need {
+				rawPos = growTinSlab(rawPayLease, need)
+			} else {
+				rawPos = extendN((*rawPayBuf)[:0], need)
+			}
 			if posBytes > 0 {
 				if err := readAtFull(base.r, rawPos, int64(payBase+uint64(bl.payloadRelOff)+idCntBytes)); err != nil {
 					return streamTermEntry{}, false, err

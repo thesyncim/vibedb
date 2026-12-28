@@ -30,6 +30,8 @@ const (
 	TagExprJIT
 	TagByteMap
 	TagQueryScratch
+	TagStorageSlab
+	TagTinScratch
 	NumTags
 )
 
@@ -42,6 +44,8 @@ var tagNames = [NumTags]string{
 	TagExprJIT:      "exprjit",
 	TagByteMap:      "bytemap",
 	TagQueryScratch: "query_scratch",
+	TagStorageSlab:  "storage_slab",
+	TagTinScratch:   "tin_scratch",
 }
 
 // String returns the canonical metric label for t.

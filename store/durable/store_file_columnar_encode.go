@@ -19,6 +19,7 @@ type columnarRewrite struct {
 	stagedLeaves, merged, encoded [8]columnarEncodedLeaf
 	builder                       storeio.ColumnarPrimaryLeafBuilder
 	staged                        []byte
+	stagedLease                   columnarSlabLease
 	fences                        []byte
 	ranges                        []columnarLeafRange
 	router                        primaryBatchSplitScratch
@@ -122,7 +123,8 @@ func (w *columnarRewrite) fence(prev, next []byte) ([]byte, error) {
 // stage more without invalidating the earlier images before commit.
 func (w *columnarRewrite) stage(page []byte) []byte {
 	if w.staged == nil {
-		w.staged = make([]byte, 0, storeio.CommonPrimaryLeafMaxExtentBytes)
+		w.stagedLease = acquireColumnarSlab(storeio.CommonPrimaryLeafMaxExtentBytes)
+		w.staged = w.stagedLease.buf[:0]
 	}
 	start := len(w.staged)
 	if len(page) > cap(w.staged)-start {
@@ -141,7 +143,8 @@ func (w *columnarRewrite) reset() {
 	clear(w.merged[:])
 	clear(w.encoded[:])
 	clear(w.router.leaves)
-	w.staged = w.staged[:0]
+	w.stagedLease.release()
+	w.staged = nil
 	if w.fences != nil {
 		w.fences = w.fences[:0]
 	}

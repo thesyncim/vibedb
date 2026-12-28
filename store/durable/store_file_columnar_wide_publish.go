@@ -227,7 +227,9 @@ func (c *Table) publishWideBlocksLocked(
 		return stats, err
 	}
 	var wideBuilder storeio.ColumnarWideLeafBuilder
-	leafBuf := make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
+	leafLease := acquireColumnarSlab(storeio.CommonPrimaryLeafMaxExtentBytes)
+	defer leafLease.release()
+	leafBuf := leafLease.buf[:storeio.CommonPrimaryLeafMaxExtentBytes]
 
 	var totalRows uint64
 	if appendExisting && state.root.PrimaryRoot != (storeio.PageRef{}) {
@@ -298,7 +300,9 @@ func (c *Table) stageColumnarOverflowChain(
 		totalBound += storeio.OverflowCompressBlockBound(n)
 		off += n
 	}
-	arena := make([]byte, totalBound)
+	arenaLease := acquireColumnarSlab(totalBound)
+	defer arenaLease.release()
+	arena := arenaLease.buf[:totalBound]
 	prepared := make([]storeio.OverflowPreparedPiece, 0, numPieces)
 	offsets := make([]int, 0, numPieces)
 	used := 0

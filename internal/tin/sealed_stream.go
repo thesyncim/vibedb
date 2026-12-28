@@ -89,6 +89,8 @@ const (
 
 var (
 	sealedReadScratchPool = memlife.NewPool(nil, func(sc *SealedReadScratch) bool {
+		sc.releaseLeases()
+		sc.pooled = false
 		return cap(sc.hdrBytes) <= maxPooledSealedReadBytes &&
 			cap(sc.rawBytes) <= maxPooledSealedReadBytes &&
 			cap(sc.words) <= maxPooledSealedReadWords
@@ -233,6 +235,11 @@ type SealedReadScratch struct {
 	// lay stages a layered query (layered_source.go): its source views and the
 	// delta layer's runs before they merge with the base layer's.
 	lay layeredScratch
+	// pooled marks a scratch borrowed from sealedReadScratchPool so large
+	// (>= 64 KiB) hdrBytes/rawBytes can use off-heap slabs released in release().
+	pooled   bool
+	hdrLease tinSlabLease
+	rawLease tinSlabLease
 }
 
 type streamWandCursor struct {
@@ -289,7 +296,49 @@ type SealedReader struct {
 }
 
 func getSealedReadScratch() *SealedReadScratch {
-	return sealedReadScratchPool.Get()
+	sc := sealedReadScratchPool.Get()
+	sc.pooled = true
+	return sc
+}
+
+func (sc *SealedReadScratch) ensureHdrBytes(n int) []byte {
+	if cap(sc.hdrBytes) >= n {
+		sc.hdrBytes = sc.hdrBytes[:n]
+		return sc.hdrBytes
+	}
+	if sc.pooled && n >= tinSlabMinBytes {
+		sc.hdrBytes = growTinSlab(&sc.hdrLease, n)
+		return sc.hdrBytes
+	}
+	sc.hdrBytes = extendN(sc.hdrBytes[:0], n)
+	return sc.hdrBytes
+}
+
+func (sc *SealedReadScratch) ensureRawBytes(n int) []byte {
+	if cap(sc.rawBytes) >= n {
+		sc.rawBytes = sc.rawBytes[:n]
+		return sc.rawBytes
+	}
+	if sc.pooled && n >= tinSlabMinBytes {
+		sc.rawBytes = growTinSlab(&sc.rawLease, n)
+		return sc.rawBytes
+	}
+	sc.rawBytes = extendN(sc.rawBytes[:0], n)
+	return sc.rawBytes
+}
+
+func (sc *SealedReadScratch) releaseLeases() {
+	if sc == nil {
+		return
+	}
+	if sc.hdrLease.buf != nil {
+		sc.hdrLease.release()
+		sc.hdrBytes = nil
+	}
+	if sc.rawLease.buf != nil {
+		sc.rawLease.release()
+		sc.rawBytes = nil
+	}
 }
 
 // borrow uses the caller's scratch when available. Only a nil receiver
@@ -303,6 +352,8 @@ func (scratch *SealedReadScratch) borrow() (*SealedReadScratch, bool) {
 
 func (scratch *SealedReadScratch) release(pooled bool) {
 	if pooled && scratch != nil {
+		scratch.releaseLeases()
+		scratch.pooled = false
 		sealedReadScratchPool.Put(scratch)
 	}
 }
