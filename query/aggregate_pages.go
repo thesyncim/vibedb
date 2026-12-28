@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"sync"
 	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
@@ -510,9 +511,22 @@ func (t *noscanGroupIndex) grow() {
 
 const noscanSlabMmapMinBytes = 256 << 10
 
-var noscanSlabMmap = memlife.NewMmapBackend()
+var (
+	noscanSlabOnce sync.Once
+	noscanSlabPool *memlife.TieredSlab
+)
 
-func growNoscanSlabBytes(dst []byte, reg **memlife.Region, add int) []byte {
+func sharedNoscanSlab() *memlife.TieredSlab {
+	noscanSlabOnce.Do(func() {
+		s, err := memlife.NewTieredSlab(memlife.TagQueryScratch, nil, true)
+		if err == nil {
+			noscanSlabPool = s
+		}
+	})
+	return noscanSlabPool
+}
+
+func growNoscanSlabBytes(dst []byte, lease *memlife.SlabLease, add int) []byte {
 	if add <= 0 || len(dst) > math.MaxInt-add {
 		return dst
 	}
@@ -525,24 +539,18 @@ func growNoscanSlabBytes(dst []byte, reg **memlife.Region, add int) []byte {
 		newCap = 64
 	}
 	if newCap >= noscanSlabMmapMinBytes {
-		if nextReg, err := noscanSlabMmap.Alloc(newCap, memlife.TagQueryScratch); err == nil {
-			if buf, err := nextReg.Bytes(); err == nil {
-				copy(buf, dst)
-				if *reg != nil {
-					_ = (*reg).Close()
-				}
-				*reg = nextReg
-				return buf[:len(dst)]
-			}
-			_ = nextReg.Close()
+		if pool := sharedNoscanSlab(); pool != nil {
+			nextLease := pool.Acquire(newCap)
+			buf := nextLease.Bytes()
+			copy(buf, dst)
+			lease.Release()
+			*lease = nextLease
+			return buf[:len(dst)]
 		}
 	}
 	next := make([]byte, len(dst), newCap)
 	copy(next, dst)
-	if *reg != nil {
-		_ = (*reg).Close()
-		*reg = nil
-	}
+	lease.Release()
 	return next
 }
 
@@ -550,14 +558,14 @@ func growNoscanSlabBytes(dst []byte, reg **memlife.Region, add int) []byte {
 // pointer-free slices. Only rare arbitrary-precision or non-inline extreme
 // accumulators allocate entries in overflow. When offHeap is enabled by a
 // strictly scoped owner, keyData and valData slabs >= 256 KiB are backed by
-// memlife.MmapBackend and released deterministically by release().
+// the spill-only memlife.TieredSlab and released deterministically by release().
 type noscanGroupSlab struct {
 	index        noscanGroupIndex
 	descs        []noscanGroupDesc
 	keyData      []byte
 	valData      []byte
-	keyRegion    *memlife.Region
-	valRegion    *memlife.Region
+	keyLease     memlife.SlabLease
+	valLease     memlife.SlabLease
 	accs         []noscanAggSlot
 	order        []uint32
 	overflow     []*numberAcc
@@ -569,14 +577,12 @@ type noscanGroupSlab struct {
 }
 
 func (s *noscanGroupSlab) release() {
-	if s.keyRegion != nil {
-		_ = s.keyRegion.Close()
-		s.keyRegion = nil
+	if s.keyLease.Bytes() != nil {
+		s.keyLease.Release()
 		s.keyData = nil
 	}
-	if s.valRegion != nil {
-		_ = s.valRegion.Close()
-		s.valRegion = nil
+	if s.valLease.Bytes() != nil {
+		s.valLease.Release()
 		s.valData = nil
 	}
 }
@@ -716,7 +722,7 @@ func (s *noscanGroupSlab) appendHeader(key []byte, first uint64, charge int64, v
 	}
 	id := len(s.descs)
 	if s.offHeap && len(s.keyData)+len(key) > cap(s.keyData) {
-		s.keyData = growNoscanSlabBytes(s.keyData, &s.keyRegion, len(key))
+		s.keyData = growNoscanSlabBytes(s.keyData, &s.keyLease, len(key))
 	}
 	s.keyData = append(s.keyData, key...)
 	s.descs = append(s.descs, noscanGroupDesc{
@@ -903,7 +909,7 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 				if g.slab.offHeap {
 					need := len(sc.raw) + len(sc.num) + len(sc.sval) + 32
 					if len(g.slab.valData)+need > cap(g.slab.valData) {
-						g.slab.valData = growNoscanSlabBytes(g.slab.valData, &g.slab.valRegion, need)
+						g.slab.valData = growNoscanSlabBytes(g.slab.valData, &g.slab.valLease, need)
 					}
 				}
 				g.slab.valData = appendSlabScalar(g.slab.valData, sc)

@@ -19,8 +19,10 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	for range 16 {
 		_ = small.alloc(256) // total 4 KiB
 	}
-	if pool := queryByteSlabPool; pool != nil && pool.LiveSlots() != 0 {
-		t.Fatalf("small arena touched off-heap slab pool: liveSlots=%d", pool.LiveSlots())
+	if pool := queryByteSlabPool; pool != nil {
+		if _, _, live, _ := pool.TierStats(0); live != 0 {
+			t.Fatalf("small arena touched off-heap slab pool: liveSlots=%d", live)
+		}
 	}
 	allocs := alloctest.PerRun(50, func() {
 		small.reset()
@@ -45,7 +47,7 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	if pool == nil {
 		t.Fatal("expected sharedQueryByteSlabPool to initialize")
 	}
-	liveAfterGrow := pool.LiveSlots()
+	_, _, liveAfterGrow, _ := pool.TierStats(0)
 	if liveAfterGrow == 0 {
 		t.Fatal("expected off-heap slab slots leased after 1 MiB growth")
 	}
@@ -57,8 +59,8 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 
 	// 3. reset() and scrubAndReset() preserve handles cleanly with 0 allocs warm.
 	arena.scrubAndReset()
-	if pool.LiveSlots() != liveAfterGrow {
-		t.Fatalf("scrubAndReset changed LiveSlots %d -> %d", liveAfterGrow, pool.LiveSlots())
+	if _, _, live, _ := pool.TierStats(0); live != liveAfterGrow {
+		t.Fatalf("scrubAndReset changed LiveSlots %d -> %d", liveAfterGrow, live)
 	}
 	warmAllocs := alloctest.PerRun(10, func() {
 		arena.reset()
@@ -75,8 +77,8 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	arena.release()
 	dup.release()
 	arena.release()
-	if pool.LiveSlots() != 0 {
-		t.Fatalf("LiveSlots after release = %d, want 0", pool.LiveSlots())
+	if _, _, live, _ := pool.TierStats(0); live != 0 {
+		t.Fatalf("LiveSlots after release = %d, want 0", live)
 	}
 	afterStats := memlife.TagSnapshot(memlife.TagQueryScratch)
 	if afterStats.DoubleFrees != beforeStats.DoubleFrees {
@@ -89,12 +91,12 @@ func TestByteSlabArenaOffHeapLifecycleAndZeroLeak(t *testing.T) {
 	for range 12 {
 		_ = exact.appendBytes(payload)
 	}
-	if pool.LiveSlots() == 0 {
+	if _, _, live, _ := pool.TierStats(0); live == 0 {
 		t.Fatal("expected leased slots before resetExact")
 	}
 	exact.resetExact(1024)
-	if pool.LiveSlots() != 0 {
-		t.Fatalf("resetExact leaked slab handles: liveSlots=%d", pool.LiveSlots())
+	if _, _, live, _ := pool.TierStats(0); live != 0 {
+		t.Fatalf("resetExact leaked slab handles: liveSlots=%d", live)
 	}
 	exact.release()
 }
@@ -104,24 +106,22 @@ func TestByteSlabArenaOffHeapOverflowFallback(t *testing.T) {
 	if pool == nil {
 		t.Fatal("expected sharedQueryByteSlabPool to initialize")
 	}
-	baseLive := pool.LiveSlots()
+	_, tierCap, baseLive, _ := pool.TierStats(0)
 
 	// Drain every remaining slot in the bounded pool.
-	holders := make([]memlife.SlabHandle, 0, pool.Capacity())
+	holders := make([]memlife.SlabLease, 0, tierCap)
 	for {
-		h, _, ok := pool.Alloc()
+		l, ok := pool.AcquireTier(0, byteSlabMaxBytes)
 		if !ok {
 			break
 		}
-		holders = append(holders, h)
+		holders = append(holders, l)
 	}
 	defer func() {
-		for _, h := range holders {
-			if err := pool.Free(h); err != nil {
-				t.Errorf("free drained slot: %v", err)
-			}
+		for i := range holders {
+			holders[i].Release()
 		}
-		if got := pool.LiveSlots(); got != baseLive {
+		if _, _, got, _ := pool.TierStats(0); got != baseLive {
 			t.Errorf("LiveSlots after cleanup = %d, want %d", got, baseLive)
 		}
 	}()
@@ -147,7 +147,7 @@ func TestStatementScalarOrderedArenaOffHeapZeroLeak(t *testing.T) {
 	if pool == nil {
 		t.Fatal("expected sharedQueryByteSlabPool to initialize")
 	}
-	baseLive := pool.LiveSlots()
+	_, _, baseLive, _ := pool.TierStats(0)
 
 	const rows = 350
 	docs := make([]string, rows)
@@ -167,12 +167,12 @@ func TestStatementScalarOrderedArenaOffHeapZeroLeak(t *testing.T) {
 		stmt.Release()
 		t.Fatal(err)
 	}
-	if pool.LiveSlots() <= baseLive {
-		t.Fatalf("expected ordered scalar arena to lease off-heap slots: base=%d live=%d", baseLive, pool.LiveSlots())
+	if _, _, live, _ := pool.TierStats(0); live <= baseLive {
+		t.Fatalf("expected ordered scalar arena to lease off-heap slots: base=%d live=%d", baseLive, live)
 	}
 	stmt.Release()
-	if pool.LiveSlots() != baseLive {
-		t.Fatalf("LiveSlots after Statement.Release = %d, want %d", pool.LiveSlots(), baseLive)
+	if _, _, live, _ := pool.TierStats(0); live != baseLive {
+		t.Fatalf("LiveSlots after Statement.Release = %d, want %d", live, baseLive)
 	}
 }
 
@@ -189,9 +189,9 @@ func TestNoscanGroupSlabMmapZeroLeak(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if slab.keyRegion == nil {
+	if !slab.keyLease.IsSpill() {
 		slab.release()
-		t.Fatal("expected keyRegion backed by memlife.MmapBackend")
+		t.Fatal("expected keyLease backed by memlife.MmapBackend spill")
 	}
 	if got := memlife.LiveBytes(memlife.TagQueryScratch); got <= before.Tags[memlife.TagQueryScratch].LiveBytes {
 		slab.release()

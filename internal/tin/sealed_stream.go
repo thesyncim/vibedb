@@ -238,8 +238,8 @@ type SealedReadScratch struct {
 	// pooled marks a scratch borrowed from sealedReadScratchPool so large
 	// (>= 64 KiB) hdrBytes/rawBytes can use off-heap slabs released in release().
 	pooled   bool
-	hdrLease tinSlabLease
-	rawLease tinSlabLease
+	hdrLease memlife.SlabLease
+	rawLease memlife.SlabLease
 }
 
 type streamWandCursor struct {
@@ -331,12 +331,12 @@ func (sc *SealedReadScratch) releaseLeases() {
 	if sc == nil {
 		return
 	}
-	if sc.hdrLease.buf != nil {
-		sc.hdrLease.release()
+	if sc.hdrLease.Bytes() != nil {
+		sc.hdrLease.Release()
 		sc.hdrBytes = nil
 	}
-	if sc.rawLease.buf != nil {
-		sc.rawLease.release()
+	if sc.rawLease.Bytes() != nil {
+		sc.rawLease.Release()
 		sc.rawBytes = nil
 	}
 }

@@ -163,57 +163,59 @@ func TestShapeIDIndexCollisions(t *testing.T) {
 }
 
 func TestStoreSlabLeaseAndPoolExhaustion(t *testing.T) {
-	// Warm the bounded shared slab pools before capturing the baseline snapshot
-	// because pool backing memory is intentionally retained for the process.
-	_ = sharedStoreSmallSlab()
-	_ = sharedStoreLargeSlab()
+	// Warm the bounded shared TieredSlab before capturing the baseline snapshot
+	// because tier backing memory is intentionally retained for the process.
+	_ = sharedStoreSlab()
 	before := memlife.Snapshot()
 
-	// Exercise small off-heap pool (64 KiB), exhaustion fallback, large pool (256 KiB),
-	// and mmap backend (> 256 KiB).
-	leases := make([]storeSlabLease, 0, storeSlabSmallSlots+4)
-	for range storeSlabSmallSlots + 2 {
+	// Exercise small off-heap tier (64 KiB), overflow into large tier (256 KiB),
+	// exhaustion fallback to tracked Go heap, and mmap spill (> 256 KiB).
+	totalSlots := storeSlabSmallSlots + storeSlabLargeSlots
+	leases := make([]memlife.SlabLease, 0, totalSlots+2)
+	for range totalSlots + 2 {
 		l := acquireStoreSlab(storeSlabMinBytes)
-		if len(l.buf) != storeSlabMinBytes {
-			t.Fatalf("small lease len = %d, want %d", len(l.buf), storeSlabMinBytes)
+		if len(l.Bytes()) != storeSlabMinBytes {
+			t.Fatalf("small lease len = %d, want %d", len(l.Bytes()), storeSlabMinBytes)
 		}
-		l.buf[0] = 0x5a
+		l.Bytes()[0] = 0x5a
 		leases = append(leases, l)
 	}
-	if !leases[0].offHeap() {
+	if !leases[0].IsOffHeap() {
 		t.Fatal("expected first 64 KiB lease to be off-heap")
 	}
-	if leases[len(leases)-1].offHeap() {
-		t.Fatal("expected lease past small pool capacity to fall back to Go heap")
+	if !leases[storeSlabSmallSlots].IsOffHeap() {
+		t.Fatal("expected overflow past 64 KiB tier to use 256 KiB off-heap tier")
+	}
+	if leases[len(leases)-1].IsOffHeap() {
+		t.Fatal("expected lease past both slab tiers to fall back to Go heap")
 	}
 	for i := range leases {
-		leases[i].release()
-		leases[i].release() // idempotent
+		leases[i].Release()
+		leases[i].Release() // idempotent
 	}
 
 	large := acquireStoreSlab(storeSlabLargeBytes)
-	if !large.offHeap() || len(large.buf) != storeSlabLargeBytes {
-		t.Fatalf("large lease offHeap=%v len=%d", large.offHeap(), len(large.buf))
+	if !large.IsOffHeap() || len(large.Bytes()) != storeSlabLargeBytes {
+		t.Fatalf("large lease offHeap=%v len=%d", large.IsOffHeap(), len(large.Bytes()))
 	}
-	large.release()
+	large.Release()
 
 	mmapLease := acquireStoreSlab(storeSlabLargeBytes + 4096)
-	if !mmapLease.offHeap() || len(mmapLease.buf) != storeSlabLargeBytes+4096 {
-		t.Fatalf("mmap lease offHeap=%v len=%d", mmapLease.offHeap(), len(mmapLease.buf))
+	if !mmapLease.IsSpill() || len(mmapLease.Bytes()) != storeSlabLargeBytes+4096 {
+		t.Fatalf("mmap lease isSpill=%v len=%d", mmapLease.IsSpill(), len(mmapLease.Bytes()))
 	}
-	mmapLease.release()
+	mmapLease.Release()
 
 	memlife.AssertDeltaZero(t, before, memlife.TagStorageSlab)
 }
 
 func TestStoreRowLayoutBufAndPackedIndexOffHeapZeroLeak(t *testing.T) {
-	_ = sharedStoreSmallSlab()
-	_ = sharedStoreLargeSlab()
+	_ = sharedStoreSlab()
 	before := memlife.Snapshot()
 
 	// >= 16384 uint32 rows -> >= 64 KiB off-heap slab.
 	layouts := newStoreRowLayoutBuf(16384)
-	if !layouts.slab.offHeap() {
+	if !layouts.slab.IsOffHeap() {
 		t.Fatal("expected 16384-row layout buffer to be off-heap")
 	}
 	for i := range layouts.len() {
@@ -259,8 +261,7 @@ func TestStoreBuilderLargeTemplateZeroSlabLeak(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	_ = sharedStoreSmallSlab()
-	_ = sharedStoreLargeSlab()
+	_ = sharedStoreSlab()
 	before := memlife.Snapshot()
 	tbl, err := b.Build()
 	if err != nil {

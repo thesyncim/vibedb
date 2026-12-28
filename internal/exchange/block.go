@@ -11,7 +11,7 @@ import (
 
 const (
 	// blockArenaSlabMinBytes is the threshold for backing legacy block staging
-	// arenas with the bounded memlife.OffHeapSlab pool.
+	// arenas with the bounded memlife.TieredSlab pool.
 	blockArenaSlabMinBytes  = 64 << 10
 	blockArenaSlabSlotBytes = 64 << 10
 	blockArenaSlabPoolSlots = 32
@@ -19,15 +19,14 @@ const (
 
 var (
 	blockArenaSlabOnce sync.Once
-	blockArenaSlabPool *memlife.OffHeapSlab
+	blockArenaSlabPool *memlife.TieredSlab
 )
 
-func sharedBlockArenaSlab() *memlife.OffHeapSlab {
+func sharedBlockArenaSlab() *memlife.TieredSlab {
 	blockArenaSlabOnce.Do(func() {
-		s, err := memlife.NewOffHeapSlab(
+		s, err := memlife.NewTieredSlab(
 			memlife.TagStorageSlab,
-			blockArenaSlabSlotBytes,
-			blockArenaSlabPoolSlots,
+			[]memlife.SlabTier{{Size: blockArenaSlabSlotBytes, Capacity: blockArenaSlabPoolSlots}},
 			true,
 		)
 		if err == nil {
@@ -37,33 +36,11 @@ func sharedBlockArenaSlab() *memlife.OffHeapSlab {
 	return blockArenaSlabPool
 }
 
-type blockArenaLease struct {
-	buf    []byte
-	pool   *memlife.OffHeapSlab
-	handle memlife.SlabHandle
-}
-
-func acquireBlockArenaSlot() blockArenaLease {
+func acquireBlockArenaSlot() (memlife.SlabLease, bool) {
 	if pool := sharedBlockArenaSlab(); pool != nil {
-		if h, buf, ok := pool.Alloc(); ok {
-			return blockArenaLease{buf: buf, pool: pool, handle: h}
-		}
+		return pool.AcquireTier(0, blockArenaSlabSlotBytes)
 	}
-	return blockArenaLease{}
-}
-
-func (l *blockArenaLease) isOffHeap() bool {
-	return l != nil && l.pool != nil && l.handle != 0
-}
-
-func (l *blockArenaLease) release() {
-	if l == nil {
-		return
-	}
-	if l.pool != nil && l.handle != 0 {
-		_ = l.pool.Free(l.handle)
-	}
-	*l = blockArenaLease{}
+	return memlife.SlabLease{}, false
 }
 
 const (
@@ -200,25 +177,25 @@ type block struct {
 	stageDead  bool           // true once a cell disqualified this block from CSB2
 	held       colwire.Rows
 	arena      []byte
-	arenaLease blockArenaLease
+	arenaLease memlife.SlabLease
 	writer     *colwire.StreamWriter // nil while every row is staged or held
 	rows       int
 	size       int // bounds the encoded rows
 }
 
 func (b *block) prepareArena() (prevOffHeap bool, prevLeaseCap int) {
-	if len(b.arena) == 0 && b.size >= blockArenaSlabMinBytes && !b.arenaLease.isOffHeap() {
-		if lease := acquireBlockArenaSlot(); lease.isOffHeap() {
+	if len(b.arena) == 0 && b.size >= blockArenaSlabMinBytes && !b.arenaLease.IsOffHeap() {
+		if lease, ok := acquireBlockArenaSlot(); ok {
 			b.arenaLease = lease
-			b.arena = lease.buf[:0]
+			b.arena = lease.Bytes()[:0]
 		}
 	}
-	return b.arenaLease.isOffHeap(), cap(b.arenaLease.buf)
+	return b.arenaLease.IsOffHeap(), cap(b.arenaLease.Bytes())
 }
 
 func (b *block) reconcileArena(prevOffHeap bool, prevLeaseCap int) {
 	if prevOffHeap && cap(b.arena) != prevLeaseCap {
-		b.arenaLease.release()
+		b.arenaLease.Release()
 	}
 }
 
@@ -301,8 +278,8 @@ func (b *block) open(dst []byte) {
 }
 
 func (b *block) releaseArena() {
-	if b.arenaLease.isOffHeap() {
-		b.arenaLease.release()
+	if b.arenaLease.IsOffHeap() {
+		b.arenaLease.Release()
 		b.arena = nil
 		return
 	}

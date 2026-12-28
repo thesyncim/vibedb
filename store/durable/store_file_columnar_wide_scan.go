@@ -319,8 +319,8 @@ func (c *Table) streamWideColumnarLeafChunks(
 		var err error
 		if int(sTotal) >= columnarSlabMinBytes {
 			stripeLease := acquireColumnarSlab(int(sTotal))
-			defer stripeLease.release()
-			stripe, err = c.readColumnarOverflowChainInto(stripeLease.buf[:0], sHead, sTotal, state)
+			defer stripeLease.Release()
+			stripe, err = c.readColumnarOverflowChainInto(stripeLease.Bytes()[:0], sHead, sTotal, state)
 		} else {
 			stripeBufPtr := columnarOverflowPool.Get(0)
 			defer columnarOverflowPool.Put(stripeBufPtr)
@@ -338,8 +338,8 @@ func (c *Table) streamWideColumnarLeafChunks(
 		)
 		if int(kTotal) >= columnarSlabMinBytes {
 			keyLease := acquireColumnarSlab(int(kTotal))
-			defer keyLease.release()
-			keyBuf, err = c.readColumnarOverflowChainInto(keyLease.buf[:0], kHead, kTotal, state)
+			defer keyLease.Release()
+			keyBuf, err = c.readColumnarOverflowChainInto(keyLease.Bytes()[:0], kHead, kTotal, state)
 		} else {
 			keyBufPtr := columnarOverflowPool.Get(0)
 			defer columnarOverflowPool.Put(keyBufPtr)

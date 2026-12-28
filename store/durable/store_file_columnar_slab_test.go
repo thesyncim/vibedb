@@ -16,115 +16,110 @@ func TestColumnarSlabOffHeapLifecycleAndFallback(t *testing.T) {
 	if got := memlife.TagStorageSlab.String(); got != "storage_slab" {
 		t.Fatalf("TagStorageSlab.String() = %q, want storage_slab", got)
 	}
-	leafPool := sharedColumnarLeafSlab()
-	ovPool := sharedColumnarOverflowSlab()
-	if leafPool == nil || ovPool == nil {
-		t.Fatal("expected columnar off-heap slab pools to initialize")
+	slabPool := sharedColumnarSlab()
+	if slabPool == nil {
+		t.Fatal("expected columnar off-heap TieredSlab to initialize")
 	}
 
 	disable := memlife.EnableDebugTracking()
 	defer disable()
 	before := memlife.Snapshot()
-	baseLeaf := leafPool.LiveSlots()
-	baseOv := ovPool.LiveSlots()
+	_, _, baseLeaf, _ := slabPool.TierStats(0)
+	_, _, baseOv, _ := slabPool.TierStats(1)
 
-	// 1. Sub-64 KiB stays on Go heap.
+	// 1. Sub-64 KiB stays off TieredSlab.
 	small := acquireColumnarSlab(16 << 10)
-	if small.isOffHeap() {
-		small.release()
+	if small.IsOffHeap() {
+		small.Release()
 		t.Fatal("sub-64 KiB buffer unexpectedly used off-heap slab")
 	}
-	if leafPool.LiveSlots() != baseLeaf || ovPool.LiveSlots() != baseOv {
-		small.release()
+	_, _, liveLeaf, _ := slabPool.TierStats(0)
+	_, _, liveOv, _ := slabPool.TierStats(1)
+	if liveLeaf != baseLeaf || liveOv != baseOv {
+		small.Release()
 		t.Fatal("sub-64 KiB allocation mutated off-heap slab live counts")
 	}
-	small.release()
+	small.Release()
 
-	// 2. 64 KiB leases from leaf slab.
+	// 2. 64 KiB leases from tier 0.
 	leaf := acquireColumnarSlab(storeio.CommonPrimaryLeafMaxExtentBytes)
-	if !leaf.isOffHeap() || leafPool.LiveSlots() != baseLeaf+1 {
-		leaf.release()
-		t.Fatalf("64 KiB lease offHeap=%v live=%d base=%d", leaf.isOffHeap(), leafPool.LiveSlots(), baseLeaf)
+	_, _, liveLeaf, _ = slabPool.TierStats(0)
+	if !leaf.IsOffHeap() || liveLeaf != baseLeaf+1 {
+		leaf.Release()
+		t.Fatalf("64 KiB lease offHeap=%v live=%d base=%d", leaf.IsOffHeap(), liveLeaf, baseLeaf)
 	}
-	leaf.buf[0] = 0x5A
-	leaf.release()
-	leaf.release() // idempotent
+	leaf.Bytes()[0] = 0x5A
+	leaf.Release()
+	leaf.Release() // idempotent
 
-	// 3. 128 KiB leases from overflow slab.
+	// 3. 128 KiB leases from tier 1.
 	ov := acquireColumnarSlab(128 << 10)
-	if !ov.isOffHeap() || ovPool.LiveSlots() != baseOv+1 {
-		ov.release()
-		t.Fatalf("128 KiB lease offHeap=%v live=%d base=%d", ov.isOffHeap(), ovPool.LiveSlots(), baseOv)
+	_, _, liveOv, _ = slabPool.TierStats(1)
+	if !ov.IsOffHeap() || liveOv != baseOv+1 {
+		ov.Release()
+		t.Fatalf("128 KiB lease offHeap=%v live=%d base=%d", ov.IsOffHeap(), liveOv, baseOv)
 	}
-	ov.buf[0] = 0xA5
-	ov.release()
-	ov.release() // idempotent
+	ov.Bytes()[0] = 0xA5
+	ov.Release()
+	ov.Release() // idempotent
 
-	// 4. > 256 KiB leases from MmapBackend.
+	// 4. > 256 KiB spills through MmapBackend.
 	big := acquireColumnarSlab(512 << 10)
-	if big.region == nil {
-		big.release()
-		t.Fatal("512 KiB lease did not use MmapBackend region")
+	if !big.IsSpill() {
+		big.Release()
+		t.Fatal("512 KiB lease did not use MmapBackend spill")
 	}
 	if got := memlife.LiveBytes(memlife.TagStorageSlab); got <= before.Tags[memlife.TagStorageSlab].LiveBytes {
-		big.release()
+		big.Release()
 		t.Fatalf("TagStorageSlab LiveBytes did not increase: before=%d after=%d",
 			before.Tags[memlife.TagStorageSlab].LiveBytes, got)
 	}
-	big.release()
-	big.release() // idempotent
+	big.Release()
+	big.Release() // idempotent
 
-	// 5. Pool exhaustion falls back cleanly to Go heap.
-	var leafHolders, ovHolders []memlife.SlabHandle
+	// 5. Exhausting both tiers falls back cleanly to tracked Go heap.
+	var holders []memlife.SlabLease
 	for {
-		h, _, ok := leafPool.Alloc()
+		l, ok := slabPool.AcquireTier(0, storeio.CommonPrimaryLeafMaxExtentBytes)
 		if !ok {
 			break
 		}
-		leafHolders = append(leafHolders, h)
+		holders = append(holders, l)
 	}
 	for {
-		h, _, ok := ovPool.Alloc()
+		l, ok := slabPool.AcquireTier(1, columnarOverflowSlabBytes)
 		if !ok {
 			break
 		}
-		ovHolders = append(ovHolders, h)
+		holders = append(holders, l)
 	}
 	defer func() {
-		for _, h := range leafHolders {
-			if err := leafPool.Free(h); err != nil {
-				t.Errorf("free leaf holder: %v", err)
-			}
-		}
-		for _, h := range ovHolders {
-			if err := ovPool.Free(h); err != nil {
-				t.Errorf("free overflow holder: %v", err)
-			}
+		for i := range holders {
+			holders[i].Release()
 		}
 		memlife.AssertDeltaZero(t, before, memlife.TagStorageSlab)
 	}()
 
 	fbLeaf := acquireColumnarSlab(storeio.CommonPrimaryLeafMaxExtentBytes)
 	fbOv := acquireColumnarSlab(128 << 10)
-	if fbLeaf.isOffHeap() || fbOv.isOffHeap() {
-		fbLeaf.release()
-		fbOv.release()
-		t.Fatal("expected Go heap fallback when slab pools are full")
+	if fbLeaf.IsOffHeap() || fbOv.IsOffHeap() {
+		fbLeaf.Release()
+		fbOv.Release()
+		t.Fatal("expected Go heap fallback when slab tiers are full")
 	}
-	fbLeaf.buf[0] = 1
-	fbOv.buf[0] = 2
-	fbLeaf.release()
-	fbOv.release()
+	fbLeaf.Bytes()[0] = 1
+	fbOv.Bytes()[0] = 2
+	fbLeaf.Release()
+	fbOv.Release()
 }
 
 func TestColumnarOffHeapFullLifecycleZeroLeak(t *testing.T) {
-	leafPool := sharedColumnarLeafSlab()
-	ovPool := sharedColumnarOverflowSlab()
-	if leafPool == nil || ovPool == nil {
-		t.Fatal("expected columnar off-heap slab pools to initialize")
+	slabPool := sharedColumnarSlab()
+	if slabPool == nil {
+		t.Fatal("expected columnar off-heap TieredSlab to initialize")
 	}
-	baseLeaf := leafPool.LiveSlots()
-	baseOv := ovPool.LiveSlots()
+	_, _, baseLeaf, _ := slabPool.TierStats(0)
+	_, _, baseOv, _ := slabPool.TierStats(1)
 
 	disable := memlife.EnableDebugTracking()
 	defer disable()
@@ -260,11 +255,13 @@ func TestColumnarOffHeapFullLifecycleZeroLeak(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if leafPool.LiveSlots() != baseLeaf {
-		t.Fatalf("columnar leaf slab leaked slots: base=%d live=%d", baseLeaf, leafPool.LiveSlots())
+	_, _, liveLeaf, _ := slabPool.TierStats(0)
+	_, _, liveOv, _ := slabPool.TierStats(1)
+	if liveLeaf != baseLeaf {
+		t.Fatalf("columnar leaf slab leaked slots: base=%d live=%d", baseLeaf, liveLeaf)
 	}
-	if ovPool.LiveSlots() != baseOv {
-		t.Fatalf("columnar overflow slab leaked slots: base=%d live=%d", baseOv, ovPool.LiveSlots())
+	if liveOv != baseOv {
+		t.Fatalf("columnar overflow slab leaked slots: base=%d live=%d", baseOv, liveOv)
 	}
 	memlife.AssertDeltaZero(t, before, memlife.TagStorageSlab)
 }

@@ -6,6 +6,7 @@ import (
 	"math/bits"
 
 	"github.com/thesyncim/vibedb/internal/columnbatch"
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/scratchlease"
 	"github.com/thesyncim/vibedb/internal/storeio"
 )
@@ -19,7 +20,7 @@ type columnarRewrite struct {
 	stagedLeaves, merged, encoded [8]columnarEncodedLeaf
 	builder                       storeio.ColumnarPrimaryLeafBuilder
 	staged                        []byte
-	stagedLease                   columnarSlabLease
+	stagedLease                   memlife.SlabLease
 	fences                        []byte
 	ranges                        []columnarLeafRange
 	router                        primaryBatchSplitScratch
@@ -124,7 +125,7 @@ func (w *columnarRewrite) fence(prev, next []byte) ([]byte, error) {
 func (w *columnarRewrite) stage(page []byte) []byte {
 	if w.staged == nil {
 		w.stagedLease = acquireColumnarSlab(storeio.CommonPrimaryLeafMaxExtentBytes)
-		w.staged = w.stagedLease.buf[:0]
+		w.staged = w.stagedLease.Bytes()[:0]
 	}
 	start := len(w.staged)
 	if len(page) > cap(w.staged)-start {
@@ -143,7 +144,7 @@ func (w *columnarRewrite) reset() {
 	clear(w.merged[:])
 	clear(w.encoded[:])
 	clear(w.router.leaves)
-	w.stagedLease.release()
+	w.stagedLease.Release()
 	w.staged = nil
 	if w.fences != nil {
 		w.fences = w.fences[:0]

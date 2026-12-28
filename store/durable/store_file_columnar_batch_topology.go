@@ -416,9 +416,9 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 			var stripe []byte
 			if hasStripeOv {
 				stripeLease := acquireColumnarSlab(int(view.StripeTotalBytes()))
-				defer stripeLease.release()
+				defer stripeLease.Release()
 				var sErr error
-				stripe, sErr = c.readColumnarOverflowChainInto(stripeLease.buf[:0], view.StripeOverflowHead(), view.StripeTotalBytes(), state)
+				stripe, sErr = c.readColumnarOverflowChainInto(stripeLease.Bytes()[:0], view.StripeOverflowHead(), view.StripeTotalBytes(), state)
 				if sErr != nil {
 					return sErr
 				}
@@ -427,8 +427,8 @@ func (c *Table) rangeColumnarPrimaryGraphBuffer(
 			}
 			if hasKeysOv {
 				keyLease := acquireColumnarSlab(int(view.KeyBlockTotalBytes()))
-				defer keyLease.release()
-				keyBuf, kErr := c.readColumnarOverflowChainInto(keyLease.buf[:0], view.KeyOverflowHead(), view.KeyBlockTotalBytes(), state)
+				defer keyLease.Release()
+				keyBuf, kErr := c.readColumnarOverflowChainInto(keyLease.Bytes()[:0], view.KeyOverflowHead(), view.KeyBlockTotalBytes(), state)
 				if kErr != nil {
 					return kErr
 				}

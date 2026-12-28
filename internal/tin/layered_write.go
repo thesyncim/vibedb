@@ -287,8 +287,8 @@ func WriteLayeredStream(l *Layered, remap func(DocID) DocID, w io.Writer) (int64
 	if cap(entries) < needEntries {
 		entries = make([]streamTermEntry, 0, needEntries)
 	}
-	var rawPayLease tinSlabLease
-	defer rawPayLease.release()
+	var rawPayLease memlife.SlabLease
+	defer rawPayLease.Release()
 	rawPayBuf := lws.rawPayBuf[:0]
 	bSpans := lws.bSpans[:0]
 	dSpans := lws.dSpans[:0]
@@ -515,7 +515,7 @@ func (base *SealedReader) tryRawCopyTerm(
 	maxBaseDoc DocID,
 	rs *SealedReadScratch,
 	rawPayBuf *[]byte,
-	rawPayLease *tinSlabLease,
+	rawPayLease *memlife.SlabLease,
 	sw *streamWriter,
 ) (streamTermEntry, bool, error) {
 	if baseEntry.nBlocks == 0 || len(base.lenVals) == 0 {

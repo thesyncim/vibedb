@@ -15,7 +15,7 @@ func TestBlockArenaOffHeapZeroLeakAndFallback(t *testing.T) {
 	if pool == nil {
 		t.Fatal("expected blockArenaSlabPool to initialize")
 	}
-	baseLive := pool.LiveSlots()
+	_, _, baseLive, _ := pool.TierStats(0)
 
 	disable := memlife.EnableDebugTracking()
 	defer disable()
@@ -35,13 +35,14 @@ func TestBlockArenaOffHeapZeroLeakAndFallback(t *testing.T) {
 	if err := b.addLegacy(nil, &rows); err != nil {
 		t.Fatal(err)
 	}
-	if !b.arenaLease.isOffHeap() {
+	if !b.arenaLease.IsOffHeap() {
 		b.reset(1)
 		t.Fatal("expected legacy block arena >= 64 KiB to lease from off-heap slab")
 	}
-	if pool.LiveSlots() != baseLive+1 {
+	_, _, live, _ := pool.TierStats(0)
+	if live != baseLive+1 {
 		b.reset(1)
-		t.Fatalf("LiveSlots=%d, want %d", pool.LiveSlots(), baseLive+1)
+		t.Fatalf("LiveSlots=%d, want %d", live, baseLive+1)
 	}
 
 	out, err := b.finish(nil, nil)
@@ -49,27 +50,26 @@ func TestBlockArenaOffHeapZeroLeakAndFallback(t *testing.T) {
 		b.reset(1)
 		t.Fatalf("finish: len=%d err=%v", len(out), err)
 	}
-	if b.arenaLease.isOffHeap() || pool.LiveSlots() != baseLive {
+	_, _, live, _ = pool.TierStats(0)
+	if b.arenaLease.IsOffHeap() || live != baseLive {
 		b.reset(1)
 		t.Fatalf("finish leaked arena slab: offHeap=%v live=%d base=%d",
-			b.arenaLease.isOffHeap(), pool.LiveSlots(), baseLive)
+			b.arenaLease.IsOffHeap(), live, baseLive)
 	}
 	b.reset(1)
 
 	// Drain pool to verify clean heap fallback when exhausted.
-	var holders []memlife.SlabHandle
+	var holders []memlife.SlabLease
 	for {
-		h, _, ok := pool.Alloc()
+		l, ok := pool.AcquireTier(0, blockArenaSlabSlotBytes)
 		if !ok {
 			break
 		}
-		holders = append(holders, h)
+		holders = append(holders, l)
 	}
 	defer func() {
-		for _, h := range holders {
-			if err := pool.Free(h); err != nil {
-				t.Errorf("free holder: %v", err)
-			}
+		for i := range holders {
+			holders[i].Release()
 		}
 		memlife.AssertDeltaZero(t, before, memlife.TagStorageSlab)
 	}()
@@ -78,7 +78,7 @@ func TestBlockArenaOffHeapZeroLeakAndFallback(t *testing.T) {
 	if err := b.addLegacy(nil, &rows); err != nil {
 		t.Fatal(err)
 	}
-	if b.arenaLease.isOffHeap() {
+	if b.arenaLease.IsOffHeap() {
 		b.reset(1)
 		t.Fatal("expected heap fallback when block arena slab pool is full")
 	}

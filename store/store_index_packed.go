@@ -13,6 +13,7 @@ import (
 
 	"github.com/thesyncim/vibejson"
 
+	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/storeio"
 	"github.com/thesyncim/vibedb/internal/storemem"
 )
@@ -175,7 +176,7 @@ func (node *storeIndexMaskBranch) appendMasks(level uint8, prefix uint32, dst *[
 // bounded memlife off-heap slabs or mmap regions and released deterministically.
 type storePackedSpanBuf struct {
 	heap []storePackedStreamSpan
-	slab storeSlabLease
+	slab memlife.SlabLease
 	n    int
 }
 
@@ -184,7 +185,9 @@ func newStorePackedSpanBuf(n int) storePackedSpanBuf {
 		return storePackedSpanBuf{}
 	}
 	if n <= math.MaxInt/16 && n*16 >= storeSlabMinBytes {
-		return storePackedSpanBuf{slab: acquireStoreSlab(n * 16), n: n}
+		if slab := acquireStoreSlab(n * 16); slab.Bytes() != nil {
+			return storePackedSpanBuf{slab: slab, n: n}
+		}
 	}
 	return storePackedSpanBuf{heap: make([]storePackedStreamSpan, n), n: n}
 }
@@ -192,9 +195,9 @@ func newStorePackedSpanBuf(n int) storePackedSpanBuf {
 func (b storePackedSpanBuf) len() int { return b.n }
 
 func (b storePackedSpanBuf) get(i int) storePackedStreamSpan {
-	if b.slab.buf != nil {
+	if buf := b.slab.Bytes(); buf != nil {
 		off := i * 16
-		raw := b.slab.buf[off : off+16]
+		raw := buf[off : off+16]
 		return storePackedStreamSpan{
 			hash:  binary.LittleEndian.Uint64(raw[0:8]),
 			start: binary.LittleEndian.Uint32(raw[8:12]),
@@ -205,9 +208,9 @@ func (b storePackedSpanBuf) get(i int) storePackedStreamSpan {
 }
 
 func (b storePackedSpanBuf) set(i int, s storePackedStreamSpan) {
-	if b.slab.buf != nil {
+	if buf := b.slab.Bytes(); buf != nil {
 		off := i * 16
-		raw := b.slab.buf[off : off+16]
+		raw := buf[off : off+16]
 		binary.LittleEndian.PutUint64(raw[0:8], s.hash)
 		binary.LittleEndian.PutUint32(raw[8:12], s.start)
 		binary.LittleEndian.PutUint32(raw[12:16], s.count)
@@ -217,14 +220,14 @@ func (b storePackedSpanBuf) set(i int, s storePackedStreamSpan) {
 }
 
 func (b *storePackedSpanBuf) release() {
-	b.slab.release()
+	b.slab.Release()
 	b.heap = nil
 	b.n = 0
 }
 
 type storePackedMaskBuf struct {
 	heap []storeIndexChunkMask
-	slab storeSlabLease
+	slab memlife.SlabLease
 	n    int
 }
 
@@ -233,7 +236,9 @@ func newStorePackedMaskBuf(capacity int) storePackedMaskBuf {
 		return storePackedMaskBuf{}
 	}
 	if capacity <= math.MaxInt/16 && capacity*16 >= storeSlabMinBytes {
-		return storePackedMaskBuf{slab: acquireStoreSlab(capacity * 16)}
+		if slab := acquireStoreSlab(capacity * 16); slab.Bytes() != nil {
+			return storePackedMaskBuf{slab: slab}
+		}
 	}
 	return storePackedMaskBuf{heap: make([]storeIndexChunkMask, 0, capacity)}
 }
@@ -241,9 +246,9 @@ func newStorePackedMaskBuf(capacity int) storePackedMaskBuf {
 func (b storePackedMaskBuf) len() int { return b.n }
 
 func (b *storePackedMaskBuf) append(v storeIndexChunkMask) {
-	if b.slab.buf != nil {
+	if buf := b.slab.Bytes(); buf != nil {
 		off := b.n * 16
-		raw := b.slab.buf[off : off+16]
+		raw := buf[off : off+16]
 		binary.LittleEndian.PutUint32(raw[0:4], v.chunk)
 		binary.LittleEndian.PutUint64(raw[8:16], v.mask)
 		b.n++
@@ -254,14 +259,14 @@ func (b *storePackedMaskBuf) append(v storeIndexChunkMask) {
 }
 
 func (b storePackedMaskBuf) loadRange(start, count uint32, scratch []storeIndexChunkMask) (out, nextScratch []storeIndexChunkMask) {
-	if b.slab.buf == nil {
+	buf := b.slab.Bytes()
+	if buf == nil {
 		return b.heap[start : start+count], scratch
 	}
 	s := scratch[:0]
 	if cap(s) < int(count) {
 		s = make([]storeIndexChunkMask, 0, int(count))
 	}
-	buf := b.slab.buf
 	for i := uint32(0); i < count; i++ {
 		off := int(start+i) * 16
 		raw := buf[off : off+16]
@@ -274,7 +279,7 @@ func (b storePackedMaskBuf) loadRange(start, count uint32, scratch []storeIndexC
 }
 
 func (b *storePackedMaskBuf) release() {
-	b.slab.release()
+	b.slab.Release()
 	b.heap = nil
 	b.n = 0
 }
