@@ -9,6 +9,32 @@ import (
 	"github.com/thesyncim/vibedb/internal/filterset"
 )
 
+func (sr *SealedReader) readBlockHeadersScratch(entry streamTermEntry, sc *SealedReadScratch) ([]streamBlockHeader, int64, error) {
+	var n int64
+	var err error
+	sc.blkHdrs, n, err = sr.readBlockHeadersScratchInto(entry, sc, sc.blkHdrs)
+	return sc.blkHdrs, n, err
+}
+
+func (sr *SealedReader) readBlockHeadersScratchInto(entry streamTermEntry, sc *SealedReadScratch, dst []streamBlockHeader) ([]streamBlockHeader, int64, error) {
+	if entry.isInlineHapax() || entry.nBlocks == 0 {
+		return dst[:0], 0, nil
+	}
+	nb := int(entry.nBlocks)
+	hdrBytesLenU64 := uint64(entry.nBlocks) * streamBlkHdrSize
+	if entry.termMetaOff > sr.postEnd || hdrBytesLenU64 > sr.postEnd-entry.termMetaOff || hdrBytesLenU64 > uint64(math.MaxInt) {
+		return dst, 0, fmt.Errorf("tin stream: block headers out of bounds")
+	}
+	hdrBytesLen := int(hdrBytesLenU64)
+	raw := sc.ensureHdrBytes(hdrBytesLen)
+	if err := readAtFull(sr.r, raw, int64(entry.termMetaOff)); err != nil {
+		return dst, 0, err
+	}
+	dst = extendN(dst[:0], nb)
+	decodeStreamBlockHeaders(raw[:hdrBytesLen], dst)
+	return dst, int64(hdrBytesLen), nil
+}
+
 func (sr *SealedReader) readBlockHeaders(entry streamTermEntry, rawBuf []byte, dst []streamBlockHeader) ([]byte, []streamBlockHeader, int64, error) {
 	if entry.isInlineHapax() || entry.nBlocks == 0 {
 		return rawBuf, dst[:0], 0, nil
@@ -24,8 +50,12 @@ func (sr *SealedReader) readBlockHeaders(entry streamTermEntry, rawBuf []byte, d
 		return rawBuf, dst, 0, err
 	}
 	dst = extendN(dst[:0], nb)
-	raw := rawBuf[:hdrBytesLen]
-	for i := 0; i < nb; i++ {
+	decodeStreamBlockHeaders(rawBuf[:hdrBytesLen], dst)
+	return rawBuf, dst, int64(hdrBytesLen), nil
+}
+
+func decodeStreamBlockHeaders(raw []byte, dst []streamBlockHeader) {
+	for i := range dst {
 		o := i * streamBlkHdrSize
 		b := raw[o : o+streamBlkHdrSize]
 		dst[i] = streamBlockHeader{
@@ -46,7 +76,6 @@ func (sr *SealedReader) readBlockHeaders(entry streamTermEntry, rawBuf []byte, d
 			payloadCRC:    binary.LittleEndian.Uint32(b[36:40]),
 		}
 	}
-	return rawBuf, dst, int64(hdrBytesLen), nil
 }
 
 func (sr *SealedReader) readAndUnpackBlock(
@@ -93,16 +122,15 @@ func (sr *SealedReader) readAndUnpackBlock(
 		return 0, fmt.Errorf("tin stream: block payload out of bounds")
 	}
 	if nBytes > 0 {
-		scratch.rawBytes = extendN(scratch.rawBytes[:0], nBytes)
+		raw := scratch.ensureRawBytes(nBytes)
 		off := int64(payBase) + int64(bl.payloadRelOff)
-		if err := readAtFull(sr.r, scratch.rawBytes, off); err != nil {
+		if err := readAtFull(sr.r, raw, off); err != nil {
 			return 0, err
 		}
-		if gotCRC := crc32c.Checksum(scratch.rawBytes); gotCRC != bl.payloadCRC {
+		if gotCRC := crc32c.Checksum(raw); gotCRC != bl.payloadCRC {
 			return 0, fmt.Errorf("tin stream: block payload crc mismatch (got %#08x, want %#08x)", gotCRC, bl.payloadCRC)
 		}
 		scratch.words = extendN(scratch.words[:0], nWords)
-		raw := scratch.rawBytes[:nBytes]
 		words := scratch.words[:nWords]
 		for i := 0; i < nWords; i++ {
 			o := i * 4
@@ -214,7 +242,7 @@ func (sr *SealedReader) topKTermStats(
 	}
 	var err error
 	var hdrRead int64
-	sc.hdrBytes, sc.blkHdrs, hdrRead, err = sr.readBlockHeaders(entry, sc.hdrBytes, sc.blkHdrs)
+	sc.blkHdrs, hdrRead, err = sr.readBlockHeadersScratch(entry, sc)
 	if err != nil {
 		return out, stats, err
 	}
@@ -407,7 +435,7 @@ func (sr *SealedReader) topKOrWAND(
 		}
 		var hdrRead int64
 		var err error
-		sc.hdrBytes, sc.blkHdrs, hdrRead, err = sr.readBlockHeaders(entry, sc.hdrBytes, sc.blkHdrs)
+		sc.blkHdrs, hdrRead, err = sr.readBlockHeadersScratch(entry, sc)
 		if err != nil {
 			return out, stats, err
 		}
@@ -707,7 +735,7 @@ func (sr *SealedReader) topKAnd(
 		}
 		var hdrRead int64
 		var err error
-		sc.hdrBytes, sc.blkHdrs, hdrRead, err = sr.readBlockHeaders(entry, sc.hdrBytes, sc.blkHdrs)
+		sc.blkHdrs, hdrRead, err = sr.readBlockHeadersScratch(entry, sc)
 		if err != nil {
 			return out, stats, err
 		}

@@ -491,9 +491,11 @@ func (c *Table) ExpireWideColumnarBefore(
 		return stats, err
 	}
 
+	leafLease := acquireColumnarSlab(storeio.CommonPrimaryLeafMaxExtentBytes)
+	defer leafLease.release()
 	var (
 		wideBuilder storeio.ColumnarWideLeafBuilder
-		leafBuf     = make([]byte, storeio.CommonPrimaryLeafMaxExtentBytes)
+		leafBuf     = leafLease.buf[:storeio.CommonPrimaryLeafMaxExtentBytes]
 		sealStats   WideSealStats
 		scanBatch   = columnbatch.GetBatch()
 		scanKeys    ColumnarKeys

@@ -94,7 +94,7 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 			continue
 		}
 		var err error
-		sc.hdrBytes, sc.blkHdrs, _, err = sr.readBlockHeaders(entry, sc.hdrBytes, sc.blkHdrs)
+		sc.blkHdrs, _, err = sr.readBlockHeadersScratch(entry, sc)
 		if err != nil {
 			return nil, err
 		}
@@ -133,15 +133,15 @@ func (sr *SealedReader) MaterializeIndex() (*Index, error) {
 				return nil, fmt.Errorf("tin stream: materialize block payload out of bounds")
 			}
 			nBytes := int(nBytesU64)
-			sc.rawBytes = extendN(sc.rawBytes[:0], nBytes)
+			rawPay := sc.ensureRawBytes(nBytes)
 			if nBytes > 0 {
-				if err := readAtFull(sr.r, sc.rawBytes, int64(payBase)+int64(bl.payloadRelOff)); err != nil {
+				if err := readAtFull(sr.r, rawPay, int64(payBase)+int64(bl.payloadRelOff)); err != nil {
 					return nil, err
 				}
 			}
 			idCntBytes := (int(bl.idsWords) + int(bl.cntsWords)) * 4
 			if idCntBytes > 0 {
-				if gotCRC := crc32c.Checksum(sc.rawBytes[:idCntBytes]); gotCRC != bl.payloadCRC {
+				if gotCRC := crc32c.Checksum(rawPay[:idCntBytes]); gotCRC != bl.payloadCRC {
 					return nil, fmt.Errorf("tin stream: materialize payload crc mismatch (got %#08x, want %#08x)", gotCRC, bl.payloadCRC)
 				}
 			}

@@ -2,11 +2,69 @@ package exchange
 
 import (
 	"errors"
+	"sync"
 
 	"github.com/thesyncim/vibedb/internal/colwire"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/query"
 )
+
+const (
+	// blockArenaSlabMinBytes is the threshold for backing legacy block staging
+	// arenas with the bounded memlife.OffHeapSlab pool.
+	blockArenaSlabMinBytes  = 64 << 10
+	blockArenaSlabSlotBytes = 64 << 10
+	blockArenaSlabPoolSlots = 32
+)
+
+var (
+	blockArenaSlabOnce sync.Once
+	blockArenaSlabPool *memlife.OffHeapSlab
+)
+
+func sharedBlockArenaSlab() *memlife.OffHeapSlab {
+	blockArenaSlabOnce.Do(func() {
+		s, err := memlife.NewOffHeapSlab(
+			memlife.TagStorageSlab,
+			blockArenaSlabSlotBytes,
+			blockArenaSlabPoolSlots,
+			true,
+		)
+		if err == nil {
+			blockArenaSlabPool = s
+		}
+	})
+	return blockArenaSlabPool
+}
+
+type blockArenaLease struct {
+	buf    []byte
+	pool   *memlife.OffHeapSlab
+	handle memlife.SlabHandle
+}
+
+func acquireBlockArenaSlot() blockArenaLease {
+	if pool := sharedBlockArenaSlab(); pool != nil {
+		if h, buf, ok := pool.Alloc(); ok {
+			return blockArenaLease{buf: buf, pool: pool, handle: h}
+		}
+	}
+	return blockArenaLease{}
+}
+
+func (l *blockArenaLease) isOffHeap() bool {
+	return l != nil && l.pool != nil && l.handle != 0
+}
+
+func (l *blockArenaLease) release() {
+	if l == nil {
+		return
+	}
+	if l.pool != nil && l.handle != 0 {
+		_ = l.pool.Free(l.handle)
+	}
+	*l = blockArenaLease{}
+}
 
 const (
 	minBlockBytes = 16
@@ -137,14 +195,31 @@ const heldRows = 256
 // encode directly via CSB2; incompatible blocks fall back seamlessly to
 // colwire v1 held cells and StreamWriter.
 type block struct {
-	stage     []csb2ColStage // pointer-free noscan column buffers
-	staging   bool           // true while all rows live in stage
-	stageDead bool           // true once a cell disqualified this block from CSB2
-	held      colwire.Rows
-	arena     []byte
-	writer    *colwire.StreamWriter // nil while every row is staged or held
-	rows      int
-	size      int // bounds the encoded rows
+	stage      []csb2ColStage // pointer-free noscan column buffers
+	staging    bool           // true while all rows live in stage
+	stageDead  bool           // true once a cell disqualified this block from CSB2
+	held       colwire.Rows
+	arena      []byte
+	arenaLease blockArenaLease
+	writer     *colwire.StreamWriter // nil while every row is staged or held
+	rows       int
+	size       int // bounds the encoded rows
+}
+
+func (b *block) prepareArena() (prevOffHeap bool, prevLeaseCap int) {
+	if len(b.arena) == 0 && b.size >= blockArenaSlabMinBytes && !b.arenaLease.isOffHeap() {
+		if lease := acquireBlockArenaSlot(); lease.isOffHeap() {
+			b.arenaLease = lease
+			b.arena = lease.buf[:0]
+		}
+	}
+	return b.arenaLease.isOffHeap(), cap(b.arenaLease.buf)
+}
+
+func (b *block) reconcileArena(prevOffHeap bool, prevLeaseCap int) {
+	if prevOffHeap && cap(b.arena) != prevLeaseCap {
+		b.arenaLease.release()
+	}
 }
 
 // addIndexed appends rows[positions] directly into pointer-free staging when
@@ -181,9 +256,12 @@ func (b *block) addIndexed(dst []byte, rows *colwire.Rows, positions []int32, pa
 			}
 			// Materialize previously staged rows into held and switch to legacy path.
 			if prevRows > 0 {
+				prevOffHeap, prevLeaseCap := b.prepareArena()
 				var err error
 				b.arena, err = materializeStageToHeld(b.stage, prevRows, &b.held, b.arena[:0])
+				b.reconcileArena(prevOffHeap, prevLeaseCap)
 				if err != nil {
+					b.releaseArena()
 					return err
 				}
 			}
@@ -202,14 +280,17 @@ func (b *block) addLegacy(dst []byte, rows *colwire.Rows) error {
 	b.rows += rows.Len()
 	if b.writer == nil {
 		if b.held.Len()+rows.Len() < heldRows {
+			prevOffHeap, prevLeaseCap := b.prepareArena()
 			b.arena = b.held.AppendOwnedInto(b.arena, rows)
+			b.reconcileArena(prevOffHeap, prevLeaseCap)
 			return nil
 		}
 		b.open(dst)
-		if err := b.writer.AppendRows(&b.held); err != nil {
+		err := b.writer.AppendRows(&b.held)
+		b.release()
+		if err != nil {
 			return err
 		}
-		b.release()
 	}
 	return b.writer.AppendRows(rows)
 }
@@ -219,9 +300,18 @@ func (b *block) open(dst []byte) {
 	b.writer.Reset(b.held.Columns(), dst)
 }
 
+func (b *block) releaseArena() {
+	if b.arenaLease.isOffHeap() {
+		b.arenaLease.release()
+		b.arena = nil
+		return
+	}
+	b.arena = b.arena[:0]
+}
+
 func (b *block) release() {
 	b.held.Reset(b.held.Columns())
-	b.arena = b.arena[:0]
+	b.releaseArena()
 }
 
 // finish returns the encoded block.
@@ -233,9 +323,12 @@ func (b *block) finish(dst []byte, csb2 *csb2EncState) ([]byte, error) {
 			}
 		}
 		// Small block (< xcb2MinRows) or CSB2 encode decline: materialize once to legacy.
+		prevOffHeap, prevLeaseCap := b.prepareArena()
 		var err error
 		b.arena, err = materializeStageToHeld(b.stage, b.rows, &b.held, b.arena[:0])
+		b.reconcileArena(prevOffHeap, prevLeaseCap)
 		if err != nil {
+			b.releaseArena()
 			return nil, err
 		}
 		for c := range b.stage {
@@ -245,10 +338,11 @@ func (b *block) finish(dst []byte, csb2 *csb2EncState) ([]byte, error) {
 	}
 	if b.writer == nil {
 		b.open(dst)
-		if err := b.writer.EncodeRows(&b.held); err != nil {
+		err := b.writer.EncodeRows(&b.held)
+		b.release()
+		if err != nil {
 			return nil, err
 		}
-		b.release()
 	}
 	return b.writer.Finish(), nil
 }
@@ -258,6 +352,8 @@ func (b *block) reset(columns int) {
 		putWriter(b.writer)
 		b.writer = nil
 	}
+	b.held.Reset(columns)
+	b.releaseArena()
 	for c := range b.stage {
 		b.stage[c].reset()
 	}

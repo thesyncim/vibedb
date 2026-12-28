@@ -81,7 +81,7 @@ func (s *sealedSource) termHeadersForEntry(entry streamTermEntry) (payBase uint6
 	rs := s.rs
 	var n int64
 	var err error
-	rs.hdrBytes, rs.blkHdrs, n, err = s.sr.readBlockHeaders(entry, rs.hdrBytes, rs.blkHdrs)
+	rs.blkHdrs, n, err = s.sr.readBlockHeadersScratch(entry, rs)
 	if err != nil {
 		s.fail(err)
 		return 0, false
@@ -395,7 +395,7 @@ func (sr *SealedReader) openPosCache(tc *streamPosTermCache, term uint64, rs *Se
 	}
 	var n int64
 	var err error
-	rs.hdrBytes, tc.hdrs, n, err = sr.readBlockHeaders(entry, rs.hdrBytes, tc.hdrs)
+	tc.hdrs, n, err = sr.readBlockHeadersScratchInto(entry, rs, tc.hdrs)
 	if err != nil {
 		return err
 	}

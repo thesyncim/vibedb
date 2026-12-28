@@ -17,9 +17,8 @@ func verifyStreamFileCRC(r io.ReaderAt, size int64) error {
 	}
 	wantCRC := binary.LittleEndian.Uint32(wantBuf[:])
 
-	bufPtr := streamCRCBufPool.Get(32 * 1024)
-	buf := (*bufPtr)[:32*1024]
-	defer streamCRCBufPool.Put(bufPtr)
+	bufLease, buf := acquireTinStreamBuf()
+	defer bufLease.release()
 
 	var gotCRC uint32
 	var off int64
@@ -244,13 +243,13 @@ func OpenSealedAtWithOptions(r io.ReaderAt, size int64, opts OpenSealedOptions) 
 		termMeta:     make([]streamTermMeta, nTerms),
 	}
 
-	bufPtr := streamCRCBufPool.Get(32 * 1024)
-	defer streamCRCBufPool.Put(bufPtr)
+	bufLease, secBuf := acquireTinStreamBuf()
+	defer bufLease.release()
 	sec := streamSectionReader{
 		r:   r,
 		off: int64(dirOff),
 		end: int64(footerOff),
-		buf: (*bufPtr)[:32*1024],
+		buf: secBuf,
 	}
 
 	// Read term directory in SoA layout; every out-of-line term's block headers
