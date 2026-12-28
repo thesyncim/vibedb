@@ -3,6 +3,7 @@ package gateway
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -509,16 +510,16 @@ func (snapshot *Snapshot) normalizeCatalogLineage() (uint64, []distribution.Shar
 		activeIndexHighWater = max(activeIndexHighWater, snapshot.plannerIndexes[i].indexID)
 	}
 
-	distributionOrdinals := make(map[distribution.DistributionName]int, len(snapshot.config.Distributions))
+	var distributionOrdinals bytemap.Table[int]
+	distributionOrdinals.Reserve(len(snapshot.config.Distributions))
 	for i := range snapshot.config.Distributions {
-		distributionOrdinals[snapshot.config.Distributions[i].Name] = i
+		distributionOrdinals.PutString(string(snapshot.config.Distributions[i].Name), i)
 	}
 	activeShardHighWaters := make([]distribution.ShardAllocationGeneration, len(snapshot.config.Distributions))
 	for _, manifest := range snapshot.config.Manifests {
-		ordinal, ok := distributionOrdinals[manifest.Distribution()]
+		ordinal, ok := distributionOrdinals.GetString(string(manifest.Distribution()))
 		if !ok {
-			return 0, nil, &CatalogError{Reason: fmt.Sprintf(
-				"manifest references unknown distribution %q", manifest.Distribution())}
+			return 0, nil, &CatalogError{Reason: "manifest references unknown distribution " + strconv.Quote(string(manifest.Distribution()))}
 		}
 		for i := 0; i < manifest.ShardCount(); i++ {
 			metadata, _ := manifest.ShardMetadataAt(i)
@@ -539,9 +540,7 @@ func (snapshot *Snapshot) normalizeCatalogLineage() (uint64, []distribution.Shar
 	}
 	for i := range activeShardHighWaters {
 		if snapshot.shardGenerationHighWaters[i] < activeShardHighWaters[i] {
-			return 0, nil, &CatalogError{Reason: fmt.Sprintf(
-				"distribution %q shard allocation high-water is below an active generation",
-				snapshot.config.Distributions[i].Name)}
+			return 0, nil, &CatalogError{Reason: "distribution " + strconv.Quote(string(snapshot.config.Distributions[i].Name)) + " shard allocation high-water is below an active generation"}
 		}
 	}
 	return snapshot.indexIDHighWater, slices.Clone(snapshot.shardGenerationHighWaters), nil
@@ -606,23 +605,24 @@ func (current *Snapshot) advanceShardGenerationHighWaters(
 		return nil, &CatalogError{Reason: "shard allocation high-water directory has the wrong length"}
 	}
 
-	currentDistributionOrdinals := make(map[distribution.DistributionName]int, len(current.config.Distributions))
+	var currentDistributionOrdinals bytemap.Table[int]
+	currentDistributionOrdinals.Reserve(len(current.config.Distributions))
 	for i := range current.config.Distributions {
-		currentDistributionOrdinals[current.config.Distributions[i].Name] = i
+		currentDistributionOrdinals.PutString(string(current.config.Distributions[i].Name), i)
 	}
-	nextDistributionOrdinals := make(map[distribution.DistributionName]int, len(next.config.Distributions))
+	var nextDistributionOrdinals bytemap.Table[int]
+	nextDistributionOrdinals.Reserve(len(next.config.Distributions))
 	for i := range next.config.Distributions {
-		nextDistributionOrdinals[next.config.Distributions[i].Name] = i
+		nextDistributionOrdinals.PutString(string(next.config.Distributions[i].Name), i)
 	}
 
 	highWaters := make([]distribution.ShardAllocationGeneration, len(next.config.Distributions))
 	for i := range next.config.Distributions {
 		name := next.config.Distributions[i].Name
-		if currentOrdinal, exists := currentDistributionOrdinals[name]; exists {
+		if currentOrdinal, exists := currentDistributionOrdinals.GetString(string(name)); exists {
 			highWaters[i] = current.shardGenerationHighWaters[currentOrdinal]
 			if next.catalogLineagePresent && next.shardGenerationHighWaters[i] < highWaters[i] {
-				return nil, &CatalogError{Reason: fmt.Sprintf(
-					"distribution %q shard allocation high-water regressed", name)}
+				return nil, &CatalogError{Reason: "distribution " + strconv.Quote(string(name)) + " shard allocation high-water regressed"}
 			}
 		}
 		if next.catalogLineagePresent {
@@ -634,12 +634,11 @@ func (current *Snapshot) advanceShardGenerationHighWaters(
 	for _, nextRef := range next.shardLineage {
 		manifest := next.config.Manifests[nextRef.manifest]
 		distributionName := manifest.Distribution()
-		nextDistributionOrdinal, ok := nextDistributionOrdinals[distributionName]
+		nextDistributionOrdinal, ok := nextDistributionOrdinals.GetString(string(distributionName))
 		if !ok {
-			return nil, &CatalogError{Reason: fmt.Sprintf(
-				"manifest references unknown distribution %q", distributionName)}
+			return nil, &CatalogError{Reason: "manifest references unknown distribution " + strconv.Quote(string(distributionName))}
 		}
-		currentDistributionOrdinal, distributionExisted := currentDistributionOrdinals[distributionName]
+		currentDistributionOrdinal, distributionExisted := currentDistributionOrdinals.GetString(string(distributionName))
 		var priorHighWater distribution.ShardAllocationGeneration
 		if distributionExisted {
 			priorHighWater = current.shardGenerationHighWaters[currentDistributionOrdinal]
@@ -699,22 +698,22 @@ func (current *Snapshot) advanceShardGenerationHighWaters(
 // Planner tables are already sorted by table, so surviving placements are
 // compared with a merge walk rather than repeated linear catalog lookups.
 func (current *Snapshot) validateRoutingTransition(next *Snapshot) error {
-	nextSpecs := make(map[distribution.DistributionName]distribution.DistributionSpec, len(next.config.Distributions))
+	var nextSpecs bytemap.Table[int]
+	nextSpecs.Reserve(len(next.config.Distributions))
 	for i := range next.config.Distributions {
-		nextSpecs[next.config.Distributions[i].Name] = next.config.Distributions[i]
+		nextSpecs.PutString(string(next.config.Distributions[i].Name), i)
 	}
 	for i := range current.config.Distributions {
 		old := current.config.Distributions[i]
-		candidate, exists := nextSpecs[old.Name]
+		specIdx, exists := nextSpecs.GetString(string(old.Name))
 		if !exists {
-			return &CatalogError{Reason: fmt.Sprintf(
-				"distribution %q was removed without an incarnation protocol", old.Name)}
+			return &CatalogError{Reason: "distribution " + strconv.Quote(string(old.Name)) + " was removed without an incarnation protocol"}
 		}
+		candidate := next.config.Distributions[specIdx]
 		if candidate.Name != old.Name || candidate.Arity != old.Arity ||
 			candidate.MapperVersion != old.MapperVersion ||
 			candidate.EffectiveBucketBits() != old.EffectiveBucketBits() {
-			return &CatalogError{Reason: fmt.Sprintf(
-				"distribution %q changed immutable mapper identity", old.Name)}
+			return &CatalogError{Reason: "distribution " + strconv.Quote(string(old.Name)) + " changed immutable mapper identity"}
 		}
 	}
 
@@ -756,23 +755,22 @@ func (current *Snapshot) validateRoutingTransition(next *Snapshot) error {
 		nextOrdinal++
 	}
 
-	nextManifests := make(map[distribution.DistributionName]*distribution.Manifest, len(next.config.Manifests))
-	for _, manifest := range next.config.Manifests {
-		nextManifests[manifest.Distribution()] = manifest
+	var nextManifests bytemap.Table[int]
+	nextManifests.Reserve(len(next.config.Manifests))
+	for i, manifest := range next.config.Manifests {
+		nextManifests.PutString(string(manifest.Distribution()), i)
 	}
 	for _, old := range current.config.Manifests {
-		candidate, exists := nextManifests[old.Distribution()]
+		mIdx, exists := nextManifests.GetString(string(old.Distribution()))
 		if !exists {
-			return &CatalogError{Reason: fmt.Sprintf(
-				"manifest for distribution %q was removed", old.Distribution())}
+			return &CatalogError{Reason: "manifest for distribution " + strconv.Quote(string(old.Distribution())) + " was removed"}
 		}
+		candidate := next.config.Manifests[mIdx]
 		if candidate.Version() < old.Version() {
-			return &CatalogError{Reason: fmt.Sprintf(
-				"manifest for distribution %q regressed routing version", old.Distribution())}
+			return &CatalogError{Reason: "manifest for distribution " + strconv.Quote(string(old.Distribution())) + " regressed routing version"}
 		}
 		if candidate.Version() == old.Version() && !old.Equal(candidate) {
-			return &CatalogError{Reason: fmt.Sprintf(
-				"manifest for distribution %q changed within one routing version", old.Distribution())}
+			return &CatalogError{Reason: "manifest for distribution " + strconv.Quote(string(old.Distribution())) + " changed within one routing version"}
 		}
 	}
 	return nil

@@ -30,7 +30,7 @@ type postgresWriteStatement struct {
 	insertOnConflictDoNothing bool
 	insertOneRow              bool
 	params                    int
-	documents                 map[int]int
+	documents                 writeDocParamSet
 	compiled                  *query.DMLStatement
 	returning                 *query.Statement
 	activeReturning           *returningWorkspace
@@ -53,7 +53,7 @@ type postgresWriteStatement struct {
 // type sidecar. Any future path that adds one of those fields must return
 // false, preserving pgwire's conservative prepared-shape charge.
 func (p *postgresWriteStatement) RetainedBytes() (bytes int, ok bool) {
-	if p == nil || p.closed || p.compiled != nil || p.returning != nil || p.documents != nil || p.paramTypes != nil || p.requireDistributedTx {
+	if p == nil || p.closed || p.compiled != nil || p.returning != nil || !p.documents.empty() || p.paramTypes != nil || p.requireDistributedTx {
 		return 0, false
 	}
 	if len(p.text) > int(^uint(0)>>1)-int(unsafe.Sizeof(*p)) {
@@ -69,12 +69,12 @@ func (p *postgresWriteStatement) ParamKind(i int) driver.ParamKind {
 	if i < 0 || i >= p.params {
 		return driver.ParamInvalid
 	}
-	if _, ok := p.documents[i]; ok {
+	if p.documents.has(i) {
 		return driver.ParamDocument
 	}
 	return driver.ParamScalar
 }
-func (p *postgresWriteStatement) ParamPosition(i int) int { return p.documents[i] }
+func (p *postgresWriteStatement) ParamPosition(i int) int { return p.documents.pos(i) }
 func (p *postgresWriteStatement) ParamType(i int) driver.ParamType {
 	if p == nil || i < 0 || i >= p.params {
 		return driver.ParamTypeInvalid
@@ -161,7 +161,7 @@ func (s *postgresSession) retainWrite(statement *postgresWriteStatement) {
 	if s == nil || s.txDDL != nil || s.state == driver.SessionClosed || statement == nil ||
 		statement.txDDLTarget ||
 		statement.text == "" || statement.compiled != nil || statement.returning != nil ||
-		statement.documents != nil || statement.paramTypes != nil ||
+		!statement.documents.empty() || statement.paramTypes != nil ||
 		statement.insertSelectSQL != "" || statement.insertColumns != nil ||
 		statement.insertOnConflictDoNothing || statement.requireDistributedTx ||
 		len(statement.text) > maxPostgresReadCacheSQLBytes ||
@@ -190,7 +190,7 @@ func (p *postgresWriteStatement) Close() error {
 	}
 	p.closed = true
 	p.text = ""
-	p.documents = nil
+	p.documents.clear()
 	p.paramTypes = nil
 	if p.compiled != nil {
 		p.compiled.Release()

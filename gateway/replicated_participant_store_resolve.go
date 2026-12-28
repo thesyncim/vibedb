@@ -34,7 +34,7 @@ func (s *ReplicatedShardParticipantStore) ResolveIntent(
 	g := s.getOrCreateGroup(groupID)
 
 	g.mu.RLock()
-	if prevCommit, resolved := g.resolvedTxns[txnID]; resolved && prevCommit == commit {
+	if prevCommit, resolved := g.resolvedTxns.get(txnID); resolved && prevCommit == commit {
 		g.mu.RUnlock()
 		return nil
 	}

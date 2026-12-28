@@ -117,11 +117,12 @@ func TestPostgreSQLWriteRetainedBytesOnlyClaimsOwnedOrdinaryShape(t *testing.T) 
 	if !ok || retained != want {
 		t.Fatalf("ordinary write retained bytes = (%d, %v), want (%d, true)", retained, ok, want)
 	}
-	prepared.documents = map[int]int{0: 1}
+	prepared.documents.clear()
+	prepared.documents.add(0, 1)
 	if _, ok := prepared.RetainedBytes(); ok {
 		t.Fatal("document sidecar was reported as exact ordinary storage")
 	}
-	prepared.documents = nil
+	prepared.documents.clear()
 	prepared.paramTypes = []driver.ParamType{driver.ParamTypeText}
 	if _, ok := prepared.RetainedBytes(); ok {
 		t.Fatal("parameter-type sidecar was reported as exact ordinary storage")

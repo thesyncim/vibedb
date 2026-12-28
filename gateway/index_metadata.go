@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 	"unsafe"
@@ -429,15 +431,18 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 	for i := range config.Placements {
 		placementOrdinals.PutString(config.Placements[i].Table, uint32(i))
 	}
-	specs := make(map[distribution.DistributionName]distribution.DistributionSpec, len(config.Distributions))
+	var specs bytemap.Table[int]
+	specs.Reserve(len(config.Distributions))
 	for i := range config.Distributions {
-		specs[config.Distributions[i].Name] = config.Distributions[i]
+		specs.PutString(string(config.Distributions[i].Name), i)
 	}
-	ids := make(map[uint64]uint32, len(descriptors))
+	var ids bytemap.Table[uint32]
+	ids.Reserve(len(descriptors))
 	var names bytemap.Set
 	names.Reserve(len(descriptors))
 	var globalRelations bytemap.Table[uint32]
 	var nameKeyBuf [128]byte
+	var idBuf [8]byte
 	pathCount := uint64(0)
 	for i := range descriptors {
 		d := &descriptors[i]
@@ -452,11 +457,12 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 		if d.IndexID == 0 {
 			return plannerIndexBuild{}, d.catalogError("index id is zero")
 		}
-		if prevIdx, duplicate := ids[d.IndexID]; duplicate {
+		binary.LittleEndian.PutUint64(idBuf[:], d.IndexID)
+		if prevIdx, duplicate := ids.Get(idBuf[:]); duplicate {
 			prev := &descriptors[prevIdx]
-			return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("index id %d is also used by %s.%s", d.IndexID, prev.Table, prev.Name))
+			return plannerIndexBuild{}, d.catalogError("index id " + strconv.FormatUint(d.IndexID, 10) + " is also used by " + prev.Table + "." + prev.Name)
 		}
-		ids[d.IndexID] = uint32(i)
+		ids.Put(idBuf[:], uint32(i))
 		if d.Incarnation == 0 {
 			return plannerIndexBuild{}, d.catalogError("incarnation is zero")
 		}
@@ -470,7 +476,7 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 			return plannerIndexBuild{}, d.catalogError("duplicate index name on table")
 		}
 		if d.Flags&^allIndexFlags != 0 {
-			return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("unknown flags %#x", d.Flags&^allIndexFlags))
+			return plannerIndexBuild{}, d.catalogError("unknown flags 0x" + strconv.FormatUint(uint64(d.Flags&^allIndexFlags), 16))
 		}
 		locality := d.Flags & (IndexLocal | IndexGlobal)
 		if locality != IndexLocal && locality != IndexGlobal {
@@ -481,7 +487,7 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 			return plannerIndexBuild{}, d.catalogError("tin requires a single local path")
 		}
 		if !d.Lifecycle.valid() {
-			return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("invalid lifecycle %d", d.Lifecycle))
+			return plannerIndexBuild{}, d.catalogError("invalid lifecycle " + strconv.FormatUint(uint64(d.Lifecycle), 10))
 		}
 		if len(d.Paths) < 1 || len(d.Paths) > 4 {
 			return plannerIndexBuild{}, d.catalogError("path count must be in [1,4]")
@@ -516,18 +522,19 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 			if ownerIdx, exists := globalRelations.GetString(d.Relation); exists {
 				owner := &descriptors[ownerIdx]
 				return plannerIndexBuild{}, d.catalogError(
-					fmt.Sprintf("global index relation is already owned by %s.%s", owner.Table, owner.Name))
+					"global index relation is already owned by " + owner.Table + "." + owner.Name)
 			}
 			globalRelations.PutString(d.Relation, uint32(i))
-			relationSpec := specs[relationPlacement.Distribution]
+			specIdx, _ := specs.GetString(string(relationPlacement.Distribution))
+			relationSpec := config.Distributions[specIdx]
 			// Colocated global index relations share the base table's arity-1
 			// distribution while routing their full 1..4-column canonical tuple
 			// by KeyArity. Only independently distributed global index relations
 			// must match their own distribution spec arity.
 			if relationPlacement.Distribution != placement.Distribution && relationSpec.Arity != len(d.Paths) {
-				return plannerIndexBuild{}, d.catalogError(fmt.Sprintf(
-					"global relation placement arity %d does not match index key arity %d",
-					relationSpec.Arity, len(d.Paths)))
+				return plannerIndexBuild{}, d.catalogError(
+					"global relation placement arity " + strconv.Itoa(relationSpec.Arity) +
+						" does not match index key arity " + strconv.Itoa(len(d.Paths)))
 			}
 			if len(d.LocatorPaths) < 1 || len(d.LocatorPaths) > distribution.KeyspaceWidth {
 				return plannerIndexBuild{}, d.catalogError(
@@ -536,7 +543,7 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 			for _, shardPath := range placement.Columns {
 				if !slices.Contains(d.LocatorPaths, shardPath) {
 					return plannerIndexBuild{}, d.catalogError(
-						fmt.Sprintf("global locator does not contain base shard-key path %q", shardPath))
+						"global locator does not contain base shard-key path " + strconv.Quote(shardPath))
 				}
 			}
 			if len(d.PrimaryPaths) < 1 || len(d.PrimaryPaths) > distribution.KeyspaceWidth {
@@ -562,27 +569,27 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 		}
 		for pathIndex, path := range d.Paths {
 			if !utf8.ValidString(path) {
-				return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("path %d is not valid UTF-8", pathIndex))
+				return plannerIndexBuild{}, d.catalogError("path " + strconv.Itoa(pathIndex) + " is not valid UTF-8")
 			}
 			if _, err := vibejson.CompilePointer(path); err != nil {
 				return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("path %d %q is invalid: %v", pathIndex, path, err))
 			}
 			for prior := range pathIndex {
 				if d.Paths[prior] == path {
-					return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("path %q is repeated", path))
+					return plannerIndexBuild{}, d.catalogError("path " + strconv.Quote(path) + " is repeated")
 				}
 			}
 		}
 		for pathIndex, path := range d.LocatorPaths {
 			if !utf8.ValidString(path) {
-				return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("locator path %d is not valid UTF-8", pathIndex))
+				return plannerIndexBuild{}, d.catalogError("locator path " + strconv.Itoa(pathIndex) + " is not valid UTF-8")
 			}
 			if _, err := vibejson.CompilePointer(path); err != nil {
 				return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("locator path %d %q is invalid: %v", pathIndex, path, err))
 			}
 			for prior := range pathIndex {
 				if d.LocatorPaths[prior] == path {
-					return plannerIndexBuild{}, d.catalogError(fmt.Sprintf("locator path %q is repeated", path))
+					return plannerIndexBuild{}, d.catalogError("locator path " + strconv.Quote(path) + " is repeated")
 				}
 			}
 		}
@@ -590,7 +597,7 @@ func buildPlannerIndexes(config distribution.ClusterConfig, planner []plannerTab
 			for _, shardPath := range placement.Columns {
 				if !slices.Contains(d.Paths, shardPath) {
 					return plannerIndexBuild{}, d.catalogError(
-						fmt.Sprintf("local unique index does not contain shard-key path %q", shardPath))
+						"local unique index does not contain shard-key path " + strconv.Quote(shardPath))
 				}
 			}
 		}

@@ -274,44 +274,155 @@ func (g *replicatedParticipantGroup) pruneChainLocked(ks *replicatedMVCCKeyState
 	}
 }
 
+type txnReadSlot struct {
+	txnID uint64
+	reads *txnReadLog
+}
+
+type txnReadTable struct {
+	slots []txnReadSlot
+	count int
+}
+
+func (t *txnReadTable) len() int { return t.count }
+
+func (t *txnReadTable) get(txnID uint64) (*txnReadLog, bool) {
+	if t.count == 0 || len(t.slots) == 0 {
+		return nil, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	for at := participantHashU64(txnID) & mask; ; at = (at + 1) & mask {
+		s := t.slots[at]
+		if s.reads == nil {
+			return nil, false
+		}
+		if s.txnID == txnID {
+			return s.reads, true
+		}
+	}
+}
+
+func (t *txnReadTable) rehash(size int) {
+	old := t.slots
+	if size == 0 {
+		t.slots = nil
+		t.count = 0
+		return
+	}
+	t.slots = make([]txnReadSlot, size)
+	mask := uint64(size - 1)
+	for _, s := range old {
+		if s.reads == nil {
+			continue
+		}
+		at := participantHashU64(s.txnID) & mask
+		for t.slots[at].reads != nil {
+			at = (at + 1) & mask
+		}
+		t.slots[at] = s
+	}
+}
+
+func (t *txnReadTable) set(txnID uint64, reads *txnReadLog) *txnReadLog {
+	if reads == nil {
+		prev, _ := t.delete(txnID)
+		return prev
+	}
+	if len(t.slots) == 0 {
+		t.rehash(16)
+	} else if (t.count+1)*4 > len(t.slots)*3 {
+		t.rehash(len(t.slots) * 2)
+	}
+	mask := uint64(len(t.slots) - 1)
+	for at := participantHashU64(txnID) & mask; ; at = (at + 1) & mask {
+		s := t.slots[at]
+		if s.reads == nil {
+			t.slots[at] = txnReadSlot{txnID: txnID, reads: reads}
+			t.count++
+			return nil
+		}
+		if s.txnID == txnID {
+			prev := s.reads
+			t.slots[at].reads = reads
+			return prev
+		}
+	}
+}
+
+func (t *txnReadTable) delete(txnID uint64) (*txnReadLog, bool) {
+	if t.count == 0 || len(t.slots) == 0 {
+		return nil, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	at := participantHashU64(txnID) & mask
+	for {
+		s := t.slots[at]
+		if s.reads == nil {
+			return nil, false
+		}
+		if s.txnID == txnID {
+			break
+		}
+		at = (at + 1) & mask
+	}
+	prev := t.slots[at].reads
+	t.count--
+	hole := at
+	for {
+		at = (at + 1) & mask
+		s := t.slots[at]
+		if s.reads == nil {
+			t.slots[hole] = txnReadSlot{}
+			return prev, true
+		}
+		ideal := participantHashU64(s.txnID) & mask
+		if (hole <= at && (ideal <= hole || ideal > at)) ||
+			(hole > at && (ideal <= hole && ideal > at)) {
+			t.slots[hole] = s
+			hole = at
+		}
+	}
+}
+
+func (g *replicatedParticipantGroup) ensureTxnReadsLocked(txnID uint64) *txnReadLog {
+	if reads, ok := g.txnReads.get(txnID); ok {
+		return reads
+	}
+	reads := txnReadLogPool.Get()
+	reads.scratchDir = g.scratchDir
+	g.txnReads.set(txnID, reads)
+	if g.txnReads.len() > g.txnReadsHighWater {
+		g.txnReadsHighWater = g.txnReads.len()
+	}
+	return reads
+}
+
 func (g *replicatedParticipantGroup) recordTxnReadLocked(txnID uint64, key []byte, found bool, val []byte, nowNano int64) {
 	if txnID == 0 {
 		return
 	}
-	if g.txnReads == nil {
-		g.txnReads = make(map[uint64]*txnReadLog)
-	}
-	reads := g.txnReads[txnID]
-	if reads == nil {
-		reads = txnReadLogPool.Get()
-		reads.scratchDir = g.scratchDir
-		g.txnReads[txnID] = reads
-		if len(g.txnReads) > g.txnReadsHighWater {
-			g.txnReadsHighWater = len(g.txnReads)
-		}
-	}
-	reads.record(key, found, val, nowNano)
+	g.ensureTxnReadsLocked(txnID).record(key, found, val, nowNano)
 }
 
 func (g *replicatedParticipantGroup) txnReadLocked(txnID uint64, key []byte) (observedKeySnapshot, bool) {
-	if txnID == 0 || g.txnReads == nil {
+	if txnID == 0 {
 		return observedKeySnapshot{}, false
 	}
-	return g.txnReads[txnID].lookup(key)
+	reads, _ := g.txnReads.get(txnID)
+	return reads.lookup(key)
 }
 
 // takeTxnReadsLocked detaches and hands off txnID's pooled read log directly
 // without cloning. Caller owns the returned *txnReadLog and must release it
 // via release.
 func (g *replicatedParticipantGroup) takeTxnReadsLocked(txnID uint64) *txnReadLog {
-	if txnID == 0 || g.txnReads == nil {
+	if txnID == 0 {
 		return nil
 	}
-	reads, ok := g.txnReads[txnID]
+	reads, ok := g.txnReads.delete(txnID)
 	if !ok {
 		return nil
 	}
-	delete(g.txnReads, txnID)
 	if reads.len() == 0 {
 		reads.release()
 		return nil
@@ -322,10 +433,11 @@ func (g *replicatedParticipantGroup) takeTxnReadsLocked(txnID uint64) *txnReadLo
 // cloneTxnReadsLocked copies txnID's read log into a pooled *txnReadLog while
 // keeping g.txnReads[txnID] intact (used by 2PC StageIntents before ValidateReads).
 func (g *replicatedParticipantGroup) cloneTxnReadsLocked(txnID uint64) *txnReadLog {
-	if txnID == 0 || g.txnReads == nil {
+	if txnID == 0 {
 		return nil
 	}
-	return g.txnReads[txnID].clonePooled()
+	reads, _ := g.txnReads.get(txnID)
+	return reads.clonePooled()
 }
 
 // restoreTxnReadsLocked puts back a read log taken by takeTxnReadsLocked.
@@ -333,51 +445,55 @@ func (g *replicatedParticipantGroup) restoreTxnReadsLocked(txnID uint64, reads *
 	if txnID == 0 || reads == nil {
 		return
 	}
-	if g.txnReads == nil {
-		g.txnReads = make(map[uint64]*txnReadLog)
-	}
-	if prior, ok := g.txnReads[txnID]; ok && prior != reads {
+	if prior := g.txnReads.set(txnID, reads); prior != nil && prior != reads {
 		prior.release()
 	}
-	g.txnReads[txnID] = reads
 }
 
 func (g *replicatedParticipantGroup) clearTxnReadsLocked(txnID uint64) {
-	if txnID == 0 || g.txnReads == nil {
+	if txnID == 0 {
 		return
 	}
-	if reads, ok := g.txnReads[txnID]; ok {
-		delete(g.txnReads, txnID)
+	if reads, ok := g.txnReads.delete(txnID); ok {
 		reads.release()
 	}
 }
 
 func (g *replicatedParticipantGroup) sweepStaleTxnReadsLocked(cutoffNano int64) int {
-	if len(g.txnReads) == 0 {
+	if g.txnReads.len() == 0 {
 		return 0
 	}
 	swept := 0
-	for txnID, reads := range g.txnReads {
-		if _, staged := g.stagedTxns[txnID]; staged {
+	for i := 0; i < len(g.txnReads.slots); {
+		s := g.txnReads.slots[i]
+		if s.reads == nil {
+			i++
 			continue
 		}
-		if reads == nil || reads.lastAccess <= cutoffNano {
-			delete(g.txnReads, txnID)
+		if _, staged := g.stagedTxns[s.txnID]; staged {
+			i++
+			continue
+		}
+		if s.reads.lastAccess <= cutoffNano {
+			reads, _ := g.txnReads.delete(s.txnID)
 			reads.release()
 			swept++
+			// Backward-shift may move an unvisited entry into slot i.
+			continue
 		}
+		i++
 	}
-	if g.txnReadsHighWater > participantTxnReadsCompactMinSize && len(g.txnReads)*4 < g.txnReadsHighWater {
-		if len(g.txnReads) == 0 {
-			g.txnReads = nil
+	if g.txnReadsHighWater > participantTxnReadsCompactMinSize && g.txnReads.len()*4 < g.txnReadsHighWater {
+		if g.txnReads.len() == 0 {
+			g.txnReads.rehash(0)
 			g.txnReadsHighWater = 0
 		} else {
-			next := make(map[uint64]*txnReadLog, max(len(g.txnReads)*2, 64))
-			for txnID, reads := range g.txnReads {
-				next[txnID] = reads
+			size := 64
+			for size < g.txnReads.len()*2 {
+				size <<= 1
 			}
-			g.txnReads = next
-			g.txnReadsHighWater = len(next)
+			g.txnReads.rehash(size)
+			g.txnReadsHighWater = g.txnReads.len()
 		}
 	}
 	return swept
@@ -417,7 +533,7 @@ func (g *replicatedParticipantGroup) lookupKey(key []byte) *replicatedMVCCKeySta
 func (g *replicatedParticipantGroup) readKeyStateLocked(key []byte, readTS hlc.Timestamp) *replicatedMVCCKeyState {
 	ks := g.lookupKey(key)
 	if ks == nil {
-		return &replicatedMVCCKeyState{}
+		return nil
 	}
 	if ks.lastReadTS.Less(readTS) {
 		ks.lastReadTS = readTS

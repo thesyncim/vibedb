@@ -324,10 +324,26 @@ func ExecuteReplicatedGlobalIndexBackfill(
 	if lane == (requestledger.IssuerLane{}) {
 		lane[0] = 1
 	}
-	seqByGroup := make(map[raftmember.GroupKey]uint64)
+	type groupSeq struct {
+		group raftmember.GroupKey
+		seq   uint64
+	}
+	var seqByGroup []groupSeq
 	nextKey := func(group raftmember.GroupKey, payloadDigest replication.Digest) requestledger.RequestKey {
-		seq := seqByGroup[group] + 1
-		seqByGroup[group] = seq
+		var seq uint64
+		found := false
+		for i := range seqByGroup {
+			if seqByGroup[i].group == group {
+				seqByGroup[i].seq++
+				seq = seqByGroup[i].seq
+				found = true
+				break
+			}
+		}
+		if !found {
+			seq = 1
+			seqByGroup = append(seqByGroup, groupSeq{group: group, seq: 1})
+		}
 		var reqID requestledger.RequestID
 		h := sha256.New()
 		_, _ = h.Write(principal[:])
@@ -573,7 +589,8 @@ func buildReplicatedBackfillGroups(
 	workspace *GlobalIndexWorkspace,
 ) ([]replicatedBackfillGroup, error) {
 	groups := make([]replicatedBackfillGroup, 0, min(rows.Len(), 4))
-	byTarget := make(map[distribution.ShardID]int, cap(groups))
+	var byTarget bytemap.Table[int]
+	byTarget.Reserve(cap(groups))
 	var seenUnique bytemap.Table[uint32]
 	var seenPKs [][]byte
 	if unique {
@@ -611,17 +628,22 @@ func buildReplicatedBackfillGroups(
 				continue
 			}
 		}
-		basePK := bytes.Clone(route.BasePrimaryKey)
-		entryKey := bytes.Clone(route.EntryKey)
-		locatorValue := bytes.Clone(route.LocatorValue)
+		buf := make([]byte, len(route.BasePrimaryKey)+len(route.EntryKey)+len(route.LocatorValue))
+		n := copy(buf, route.BasePrimaryKey)
+		basePK := buf[:n:n]
+		m := copy(buf[n:], route.EntryKey)
+		entryKey := buf[n : n+m : n+m]
+		n += m
+		l := copy(buf[n:], route.LocatorValue)
+		locatorValue := buf[n : n+l : n+l]
 		if unique {
 			seenUnique.Put(entryKey, uint32(len(seenPKs)))
 			seenPKs = append(seenPKs, basePK)
 		}
-		gIdx, ok := byTarget[route.IndexTarget.Shard]
+		gIdx, ok := byTarget.GetString(string(route.IndexTarget.Shard))
 		if !ok {
 			gIdx = len(groups)
-			byTarget[route.IndexTarget.Shard] = gIdx
+			byTarget.PutString(string(route.IndexTarget.Shard), gIdx)
 			groups = append(groups, replicatedBackfillGroup{
 				target:    route.IndexTarget,
 				baseBits:  route.BaseBucketBits,

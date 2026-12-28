@@ -531,13 +531,13 @@ func TestIntentBucketSetInlineAndSpill(t *testing.T) {
 			t.Fatalf("missing inline bucket %d", b)
 		}
 	}
-	if set.spill != nil || set.len() != 8 {
-		t.Fatalf("inline state spill=%v len=%d, want nil/8", set.spill != nil, set.len())
+	if set.overflow != nil || set.len() != 8 {
+		t.Fatalf("inline state overflow=%v len=%d, want nil/8", set.overflow != nil, set.len())
 	}
 	// Spill on 9th distinct bucket.
 	set.add(100)
-	if set.spill == nil || set.len() != 9 {
-		t.Fatalf("spilled state spill=%v len=%d, want non-nil/9", set.spill != nil, set.len())
+	if set.overflow == nil || set.len() != 9 {
+		t.Fatalf("spilled state overflow=%v len=%d, want non-nil/9", set.overflow != nil, set.len())
 	}
 	for b := uint32(0); b < 8; b++ {
 		if !set.has(b) {

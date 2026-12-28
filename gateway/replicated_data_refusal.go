@@ -2,7 +2,7 @@ package gateway
 
 import (
 	"errors"
-	"fmt"
+	"strconv"
 
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 )
@@ -27,22 +27,22 @@ type ReplicatedDataRefusalError struct {
 func (err *ReplicatedDataRefusalError) Error() string {
 	table := "the written table"
 	if err.Table != "" {
-		table = fmt.Sprintf("table %q", err.Table)
+		table = "table " + strconv.Quote(err.Table)
 	}
 	if err.HasDetail && err.Detail != "" {
 		switch err.SQLState() {
 		case "23502":
-			return fmt.Sprintf("null value in column %q of %s violates not-null constraint", err.Detail, table)
+			return "null value in column " + strconv.Quote(err.Detail) + " of " + table + " violates not-null constraint"
 		case "23514":
-			return fmt.Sprintf("new row for %s violates check constraint %q", table, err.Detail)
+			return "new row for " + table + " violates check constraint " + strconv.Quote(err.Detail)
 		case "22P02":
-			return fmt.Sprintf("invalid input syntax for column %q in %s", err.Detail, table)
+			return "invalid input syntax for column " + strconv.Quote(err.Detail) + " in " + table
 		case "23505":
-			return fmt.Sprintf("duplicate key value violates unique constraint %q of %s", err.Detail, table)
+			return "duplicate key value violates unique constraint " + strconv.Quote(err.Detail) + " of " + table
 		case "P0001":
 			return err.Detail
 		case "54000":
-			return fmt.Sprintf("key size limit exceeded for %s", table)
+			return "key size limit exceeded for " + table
 		}
 	}
 	switch err.Code {
@@ -50,7 +50,7 @@ func (err *ReplicatedDataRefusalError) Error() string {
 		return "duplicate key value violates the primary key of " + table
 	case replicatedstate.ResultUniqueIndexViolation:
 		if err.Index != "" {
-			return fmt.Sprintf("duplicate key value violates unique index %q of %s", err.Index, table)
+			return "duplicate key value violates unique index " + strconv.Quote(err.Index) + " of " + table
 		}
 		return "duplicate key value violates a unique index of " + table
 	case replicatedstate.ResultNotNullViolation:
@@ -58,7 +58,7 @@ func (err *ReplicatedDataRefusalError) Error() string {
 	case replicatedstate.ResultTypeViolation:
 		return "a value does not match its declared column type or CHECK constraint in " + table
 	}
-	return fmt.Sprintf("the shard refused the written data (result %d)", err.Code)
+	return "the shard refused the written data (result " + strconv.FormatUint(uint64(err.Code), 10) + ")"
 }
 
 // SQLState is the class the embedded server reports for the same violation.

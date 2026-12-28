@@ -112,7 +112,7 @@ func TestStageTransactionCoordinatorStreams4097Targets(t *testing.T) {
 
 func TestIndexedTransactionGroupingAdmits4097ExactTargets(t *testing.T) {
 	targets := make([]transactionTarget, 0, 4097)
-	byTarget := make(map[transactionTargetKey]int, 4097)
+	byTarget := newTransactionTargetIndex(4097)
 	for i := range 4097 {
 		request := &shardservice.ShardRequest{
 			Distribution: "data", Shard: distribution.ShardID(fmt.Sprintf("s%08d", i)),
@@ -127,8 +127,8 @@ func TestIndexedTransactionGroupingAdmits4097ExactTargets(t *testing.T) {
 			t.Fatalf("append target %d: %v", i, err)
 		}
 	}
-	if len(targets) != 4097 || len(byTarget) != 4097 {
-		t.Fatalf("participants=%d index=%d", len(targets), len(byTarget))
+	if len(targets) != 4097 || byTarget.len() != 4097 {
+		t.Fatalf("participants=%d index=%d", len(targets), byTarget.len())
 	}
 	targets, err := appendTransactionStatementIndexed(
 		targets, byTarget, targets[4096].call, shardservice.MutationStatement{SQL: "y"},

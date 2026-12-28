@@ -77,7 +77,8 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 	// participant work is needed to finish an idle sweep.
 	if len(page.Requests) == 0 {
 		recovery.mu.Lock()
-		state.looked, state.observed, state.page, state.cursor = false, nil, nil, page.Next
+		state.looked, state.page, state.cursor = false, nil, page.Next
+		state.observed.clear()
 		if page.Next == (requestledger.RequestKey{}) {
 			recovery.finishSweepLocked(state)
 		}
@@ -99,7 +100,7 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		prior, seen := state.observed[entry.Key]
+		prior, seen := state.observed.get(entry.Key)
 		observation := durableRequestRecoveryObservation{
 			revision: entry.Revision, ordinal: entry.NextStepOrdinal, phase: entry.Phase,
 		}
@@ -127,7 +128,7 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 			continue
 		}
 		slots[index].eligible = true
-		_, slots[index].waiting = state.waiting[entry.Key]
+		_, slots[index].waiting = state.waiting.get(entry.Key)
 		haveWork = true
 	}
 
@@ -151,9 +152,9 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 				entry := page.Requests[i]
 				class := recovery.attempt(budget, trigger, state, entry, candidate.observation, routing, page.Applied)
 				if class == DurableRequestRecoveryWaiting {
-					state.waiting[entry.Key] = state.sweeps
+					state.waiting.set(entry.Key, state.sweeps)
 				} else {
-					delete(state.waiting, entry.Key)
+					state.waiting.delete(entry.Key)
 				}
 			}
 		}
@@ -161,18 +162,15 @@ func (recovery *DurableRequestRecovery) passClaimedRange(
 
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
-	clear(state.observed)
+	state.observed.clear()
 	state.swept += uint64(resume)
 	state.looked = resume < len(slots)
 	if state.looked {
 		if resume > 0 {
 			state.cursor = page.Requests[resume-1].Key
 		}
-		if state.observed == nil {
-			state.observed = make(map[requestledger.RequestKey]durableRequestRecoveryObservation, len(slots)-resume)
-		}
 		for i := resume; i < len(slots); i++ {
-			state.observed[page.Requests[i].Key] = slots[i].observation
+			state.observed.set(page.Requests[i].Key, slots[i].observation)
 		}
 		return nil
 	}
@@ -192,7 +190,7 @@ func (recovery *DurableRequestRecovery) skipStuck(
 ) bool {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
-	stuck, ok := state.stuck[entry.Key]
+	stuck, ok := state.stuck.get(entry.Key)
 	if !ok {
 		return false
 	}
@@ -200,7 +198,7 @@ func (recovery *DurableRequestRecovery) skipStuck(
 		// Classified once; not retried until the head or the routing state
 		// it was judged against changes.
 		stuck.sweep = state.sweeps
-		state.stuck[entry.Key] = stuck
+		state.stuck.set(entry.Key, stuck)
 		return true
 	}
 	recovery.unstick(state, entry.Key, stuck)
@@ -298,7 +296,7 @@ func (recovery *DurableRequestRecovery) attempt(
 				switch {
 				case abortErr == nil && abortFound:
 					recovery.mu.Lock()
-					if prior, ok := state.stuck[entry.Key]; ok {
+					if prior, ok := state.stuck.get(entry.Key); ok {
 						recovery.unstick(state, entry.Key, prior)
 					}
 					recovery.mu.Unlock()
@@ -316,7 +314,7 @@ func (recovery *DurableRequestRecovery) attempt(
 					}
 				case errors.Is(abortErr, ErrDurableRequestExpired):
 					recovery.mu.Lock()
-					if prior, ok := state.stuck[entry.Key]; ok {
+					if prior, ok := state.stuck.get(entry.Key); ok {
 						recovery.unstick(state, entry.Key, prior)
 					}
 					recovery.mu.Unlock()
@@ -326,7 +324,7 @@ func (recovery *DurableRequestRecovery) attempt(
 					}
 				case errors.Is(abortErr, ErrDurableRequestAcknowledged):
 					recovery.mu.Lock()
-					if prior, ok := state.stuck[entry.Key]; ok {
+					if prior, ok := state.stuck.get(entry.Key); ok {
 						recovery.unstick(state, entry.Key, prior)
 					}
 					recovery.mu.Unlock()
@@ -370,12 +368,12 @@ func (recovery *DurableRequestRecovery) record(
 		recovery.waiting[class.Wait].Add(1)
 	case DurableRequestRecoveryStuck:
 		recovery.mu.Lock()
-		if prior, ok := state.stuck[entry.Key]; ok {
+		if prior, ok := state.stuck.get(entry.Key); ok {
 			recovery.unstick(state, entry.Key, prior)
 		}
-		state.stuck[entry.Key] = durableRequestRecoveryStuck{
+		state.stuck.set(entry.Key, durableRequestRecoveryStuck{
 			revision: entry.Revision, routing: routing, reason: class.Stall, sweep: state.sweeps,
-		}
+		})
 		recovery.stuckCount[class.Stall].Add(1)
 		recovery.mu.Unlock()
 		keyDigest, _ := requestledger.KeyDigest(entry.Key)
@@ -392,7 +390,7 @@ func (recovery *DurableRequestRecovery) unstick(
 	key requestledger.RequestKey,
 	stuck durableRequestRecoveryStuck,
 ) {
-	delete(state.stuck, key)
+	state.stuck.delete(key)
 	recovery.stuckCount[stuck.reason].Add(^uint64(0))
 }
 
@@ -401,15 +399,21 @@ func (recovery *DurableRequestRecovery) unstick(
 // the open requests that exist.
 func (recovery *DurableRequestRecovery) finishSweepLocked(state *durableRequestRecoveryRange) {
 	state.lastSwept, state.swept = state.swept, 0
-	for key, stuck := range state.stuck {
-		if stuck.sweep < state.sweeps {
-			recovery.unstick(state, key, stuck)
+	for i := 0; i < len(state.stuck.items); {
+		e := state.stuck.items[i]
+		if e.val.sweep < state.sweeps {
+			recovery.unstick(state, e.key, e.val)
+			continue
 		}
+		i++
 	}
-	for key, sweep := range state.waiting {
-		if sweep < state.sweeps {
-			delete(state.waiting, key)
+	for i := 0; i < len(state.waiting.items); {
+		e := state.waiting.items[i]
+		if e.val < state.sweeps {
+			state.waiting.delete(e.key)
+			continue
 		}
+		i++
 	}
 	state.sweeps++
 	recovery.publishOpenRequestsLocked()
@@ -418,9 +422,10 @@ func (recovery *DurableRequestRecovery) finishSweepLocked(state *durableRequestR
 // publishOpenRequestsLocked sums every range's last completed sweep.
 func (recovery *DurableRequestRecovery) publishOpenRequestsLocked() {
 	var open uint64
-	for _, state := range recovery.ranges {
+	recovery.ranges.Iterate(func(_ []byte, state *durableRequestRecoveryRange) bool {
 		open += state.lastSwept
-	}
+		return true
+	})
 	recovery.openRequests.Store(open)
 }
 
@@ -430,9 +435,10 @@ func (recovery *DurableRequestRecovery) observedEntries() int {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
 	largest := 0
-	for _, state := range recovery.ranges {
-		largest = max(largest, len(state.observed))
-	}
+	recovery.ranges.Iterate(func(_ []byte, state *durableRequestRecoveryRange) bool {
+		largest = max(largest, state.observed.len())
+		return true
+	})
 	return largest
 }
 

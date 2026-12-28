@@ -521,15 +521,25 @@ func (s *ReplicatedShardParticipantStore) missingParentKeys(ctx context.Context,
 // validates that read itself, again at commit. That check runs after every
 // write is prepared, so a transaction that removes a parent meanwhile sees the
 // child row.
+type requiredParentKeys struct {
+	group  uint64
+	keys   [][]byte
+	tuples [][]distribution.Scalar
+}
+
 type requiredParents struct {
 	session *DistributedTxSession
 	key     *stmt.ForeignKey
-	groups  map[uint64]*requiredParentKeys
+	groups  []requiredParentKeys
 }
 
-type requiredParentKeys struct {
-	keys   [][]byte
-	tuples [][]distribution.Scalar
+func (p *requiredParents) findGroup(group uint64) *requiredParentKeys {
+	for i := range p.groups {
+		if p.groups[i].group == group {
+			return &p.groups[i]
+		}
+	}
+	return nil
 }
 
 // require reports whether the parent stored under key exists, and holds one
@@ -558,7 +568,7 @@ func (p *requiredParents) require(ctx context.Context, group uint64, key []byte,
 	if err != nil || !found {
 		return false, wrapDistributedTxError(err)
 	}
-	keys := p.groups[group]
+	keys := p.findGroup(group)
 	if keys == nil {
 		if keys, err = p.holdUntilCommit(ctx, group); err != nil {
 			return false, err
@@ -713,7 +723,7 @@ func (p *requiredParents) requireBatch(ctx context.Context, s *requiredParentsSc
 		if !g.latest {
 			continue
 		}
-		held := p.groups[g.group]
+		held := p.findGroup(g.group)
 		if held == nil {
 			var err error
 			if held, err = p.holdUntilCommit(ctx, g.group); err != nil {
@@ -730,13 +740,14 @@ func (p *requiredParents) requireBatch(ctx context.Context, s *requiredParentsSc
 
 // holdUntilCommit registers one check for all parents of a group.
 func (p *requiredParents) holdUntilCommit(ctx context.Context, group uint64) (*requiredParentKeys, error) {
-	required := &requiredParentKeys{}
-	if p.groups == nil {
-		p.groups = make(map[uint64]*requiredParentKeys)
-	}
-	p.groups[group] = required
+	p.groups = append(p.groups, requiredParentKeys{group: group})
+	idx := len(p.groups) - 1
 	reader, fk := p.session.parentKeyReader(), p.key
-	return required, wrapDistributedTxError(p.session.txn.AddCommitCheck(ctx, func(ctx context.Context, _ uint64, staged func(uint64, []byte) bool) error {
+	return &p.groups[idx], wrapDistributedTxError(p.session.txn.AddCommitCheck(ctx, func(ctx context.Context, _ uint64, staged func(uint64, []byte) bool) error {
+		required := p.findGroup(group)
+		if required == nil {
+			return nil
+		}
 		// A parent this transaction writes itself is settled by its own
 		// checks: it would have refused to remove one with children.
 		keys, tuples := make([][]byte, 0, len(required.keys)), make([][]distribution.Scalar, 0, len(required.keys))

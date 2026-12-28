@@ -155,8 +155,8 @@ func (snapshot *Snapshot) attachReplicatedMetadata(
 		return nil
 	}
 	unresolved := make([]unresolvedReplicatedCatalogShard, len(descriptors))
-	groups := make(map[raftmember.GroupKey]struct{}, len(descriptors))
-	positions := make(map[replicatedCatalogPosition]struct{}, len(descriptors))
+	groups := make([]raftmember.GroupKey, 0, len(descriptors))
+	positions := make([]replicatedCatalogPosition, 0, len(descriptors))
 	for ordinal := range descriptors {
 		descriptor := descriptors[ordinal]
 		if !validReplicatedCatalogGroup(descriptor.Group) ||
@@ -190,14 +190,14 @@ func (snapshot *Snapshot) attachReplicatedMetadata(
 		position := replicatedCatalogPosition{
 			distribution: descriptor.Distribution, shard: descriptor.Shard,
 		}
-		if _, duplicate := positions[position]; duplicate {
+		if slices.Contains(positions, position) {
 			return &CatalogError{Reason: "duplicate replicated shard position"}
 		}
-		positions[position] = struct{}{}
-		if _, duplicate := groups[descriptor.Group]; duplicate {
+		positions = append(positions, position)
+		if slices.Contains(groups, descriptor.Group) {
 			return &CatalogError{Reason: "duplicate replicated Raft group identity"}
 		}
-		groups[descriptor.Group] = struct{}{}
+		groups = append(groups, descriptor.Group)
 		for replicaOrdinal, replica := range descriptor.Replicas {
 			manifestEndpoint, _ := manifest.ShardLeaderAt(shardOrdinal, replicaOrdinal)
 			address, endpointExists := snapshot.endpoints[replica.Endpoint]

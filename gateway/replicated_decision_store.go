@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 )
@@ -40,7 +41,7 @@ type ReplicatedDecisionStore struct {
 
 type replicatedDecisionShard struct {
 	mu      sync.Mutex
-	entries map[distributedtxn.ID]*replicatedDecisionEntry
+	entries bytemap.Table[*replicatedDecisionEntry]
 }
 
 // replicatedDecisionEntry is one transaction's record as this gateway last
@@ -87,9 +88,6 @@ func NewReplicatedDecisionStore(opts ReplicatedDecisionStoreOptions) (*Replicate
 		participants: opts.Participants,
 		lease:        cmpOrDuration(opts.Lease, DefaultInteractiveTxnLease),
 	}
-	for i := range store.shards {
-		store.shards[i].entries = make(map[distributedtxn.ID]*replicatedDecisionEntry)
-	}
 	opts.Participants.setTxnRecords(store)
 	return store, nil
 }
@@ -111,7 +109,7 @@ func (s *ReplicatedDecisionStore) shard(id distributedtxn.ID) *replicatedDecisio
 func (s *ReplicatedDecisionStore) entry(id distributedtxn.ID) *replicatedDecisionEntry {
 	shard := s.shard(id)
 	shard.mu.Lock()
-	entry := shard.entries[id]
+	entry, _ := shard.entries.Get(id[:])
 	shard.mu.Unlock()
 	return entry
 }
@@ -119,7 +117,7 @@ func (s *ReplicatedDecisionStore) entry(id distributedtxn.ID) *replicatedDecisio
 func (s *ReplicatedDecisionStore) forget(id distributedtxn.ID) {
 	shard := s.shard(id)
 	shard.mu.Lock()
-	delete(shard.entries, id)
+	shard.entries.Delete(id[:])
 	shard.mu.Unlock()
 }
 
@@ -190,7 +188,7 @@ func (s *ReplicatedDecisionStore) begin(ctx context.Context, id distributedtxn.I
 	}
 	shard := s.shard(id)
 	shard.mu.Lock()
-	if existing := shard.entries[id]; existing != nil {
+	if existing, _ := shard.entries.Get(id[:]); existing != nil {
 		shard.mu.Unlock()
 		if slices.Equal(existing.participants, rec.Participants) {
 			return nil
@@ -204,7 +202,7 @@ func (s *ReplicatedDecisionStore) begin(ctx context.Context, id distributedtxn.I
 	}
 	// Hold the entry while the record is begun so no command races it.
 	entry.mu.Lock()
-	shard.entries[id] = entry
+	shard.entries.Put(id[:], entry)
 	shard.mu.Unlock()
 	// The record's begin wall is the provisional commit timestamp: never
 	// below the transaction's read timestamp, which every participant

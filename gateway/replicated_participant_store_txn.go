@@ -168,6 +168,9 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 	pinDigest := s.deriveExecutionPinDigest(id)
 	s.RenewTxnRecordIfDue(ctx, id)
 
+	mutScratch := targetMutationScratchPool.Get()
+	defer targetMutationScratchPool.Put(mutScratch)
+
 	priorUnknown := false
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
@@ -175,7 +178,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			abortLocalStage()
 			return routeErr
 		}
-		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, intents, nil, txnReads, preImages)
+		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, intents, nil, txnReads, preImages, mutScratch)
 		if buildErr != nil {
 			abortLocalStage()
 			return buildErr
@@ -535,12 +538,15 @@ func (s *ReplicatedShardParticipantStore) ValidateReads(
 	// commands already applied, so a refresh retry resumes after them.
 	validated := 0
 
+	mutScratch := targetMutationScratchPool.Get()
+	defer targetMutationScratchPool.Put(mutScratch)
+
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
 			return routeErr
 		}
-		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, nil, remoteCheck, txnReads, nil)
+		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, nil, remoteCheck, txnReads, nil, mutScratch)
 		if buildErr != nil {
 			return buildErr
 		}

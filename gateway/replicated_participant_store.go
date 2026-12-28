@@ -155,12 +155,174 @@ func buildParticipantGroupTable(groups map[uint64]*replicatedParticipantGroup) *
 	return &participantGroupTable{slots: slots, all: all}
 }
 
+type participantRouteSlot struct {
+	id   uint64
+	slot uint32 // 1-based index into routes (0 = empty)
+}
+
+type participantRouteTable struct {
+	slots  []participantRouteSlot
+	routes []ReplicatedRoute
+}
+
+func (t *participantRouteTable) lookup(groupID uint64) (ReplicatedRoute, bool) {
+	if len(t.slots) == 0 {
+		return ReplicatedRoute{}, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	for at := participantHashU64(groupID) & mask; ; at = (at + 1) & mask {
+		s := t.slots[at]
+		if s.slot == 0 {
+			return ReplicatedRoute{}, false
+		}
+		if s.id == groupID {
+			return t.routes[s.slot-1], true
+		}
+	}
+}
+
+func (t *participantRouteTable) put(groupID uint64, route ReplicatedRoute) {
+	mask := uint64(len(t.slots) - 1)
+	for at := participantHashU64(groupID) & mask; ; at = (at + 1) & mask {
+		s := t.slots[at]
+		if s.slot == 0 {
+			idx := uint32(len(t.routes))
+			t.routes = append(t.routes, route)
+			t.slots[at] = participantRouteSlot{id: groupID, slot: idx + 1}
+			return
+		}
+		if s.id == groupID {
+			t.routes[s.slot-1] = route
+			return
+		}
+	}
+}
+
+func newParticipantRouteTable(hint int) participantRouteTable {
+	if hint <= 0 {
+		return participantRouteTable{}
+	}
+	size := 16
+	for size < hint*2 {
+		size <<= 1
+	}
+	return participantRouteTable{
+		slots:  make([]participantRouteSlot, size),
+		routes: make([]ReplicatedRoute, 0, hint),
+	}
+}
+
+type resolvedTxnSlot struct {
+	id    uint64
+	state uint8 // 0=empty, 1=aborted, 2=committed
+}
+
+type resolvedTxnTable struct {
+	slots []resolvedTxnSlot
+	count int
+}
+
+func (t *resolvedTxnTable) get(id uint64) (commit bool, ok bool) {
+	if len(t.slots) == 0 {
+		return false, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	for at := participantHashU64(id) & mask; ; at = (at + 1) & mask {
+		s := t.slots[at]
+		if s.state == 0 {
+			return false, false
+		}
+		if s.id == id {
+			return s.state == 2, true
+		}
+	}
+}
+
+func (t *resolvedTxnTable) grow() {
+	size := 16
+	if len(t.slots) > 0 {
+		size = len(t.slots) * 2
+	}
+	old := t.slots
+	t.slots = make([]resolvedTxnSlot, size)
+	mask := uint64(size - 1)
+	for _, s := range old {
+		if s.state == 0 {
+			continue
+		}
+		at := participantHashU64(s.id) & mask
+		for t.slots[at].state != 0 {
+			at = (at + 1) & mask
+		}
+		t.slots[at] = s
+	}
+}
+
+// set inserts or updates id, returning true if id was newly inserted.
+func (t *resolvedTxnTable) set(id uint64, commit bool) bool {
+	if len(t.slots) == 0 || (t.count+1)*4 > len(t.slots)*3 {
+		t.grow()
+	}
+	state := uint8(1)
+	if commit {
+		state = 2
+	}
+	mask := uint64(len(t.slots) - 1)
+	for at := participantHashU64(id) & mask; ; at = (at + 1) & mask {
+		s := t.slots[at]
+		if s.state == 0 {
+			t.slots[at] = resolvedTxnSlot{id: id, state: state}
+			t.count++
+			return true
+		}
+		if s.id == id {
+			t.slots[at].state = state
+			return false
+		}
+	}
+}
+
+// delete removes id using backward-shift deletion so no tombstones accumulate.
+func (t *resolvedTxnTable) delete(id uint64) {
+	if t.count == 0 || len(t.slots) == 0 {
+		return
+	}
+	mask := uint64(len(t.slots) - 1)
+	at := participantHashU64(id) & mask
+	for {
+		s := t.slots[at]
+		if s.state == 0 {
+			return
+		}
+		if s.id == id {
+			break
+		}
+		at = (at + 1) & mask
+	}
+	t.count--
+	hole := at
+	for {
+		at = (at + 1) & mask
+		s := t.slots[at]
+		if s.state == 0 {
+			t.slots[hole] = resolvedTxnSlot{}
+			return
+		}
+		ideal := participantHashU64(s.id) & mask
+		if (hole <= at && (ideal <= hole || ideal > at)) ||
+			(hole > at && (ideal <= hole && ideal > at)) {
+			t.slots[hole] = s
+			hole = at
+		}
+	}
+}
+
 type replicatedParticipantCatalogIndex struct {
 	generation uint64
-	routes     map[uint64]ReplicatedRoute
+	routes     participantRouteTable
 	// groups maps a route's replica group identity back to its group key,
 	// so a target's coordinator group names its anchor.
-	groups       map[[16]byte]uint64
+	groups       bytemap.Table[uint64]
 	profileIndex bytemap.Table[uint32]
 	profiles     []replicatedParticipantTableInfo
 }
@@ -305,9 +467,9 @@ type replicatedParticipantGroup struct {
 	freeKeySlots      []uint32
 	keyIdxHighWater   int
 	stagedTxns        map[uint64]*replicatedStagedTxn
-	txnReads          map[uint64]*txnReadLog
+	txnReads          txnReadTable
 	txnReadsHighWater int
-	resolvedTxns      map[uint64]bool
+	resolvedTxns      resolvedTxnTable
 	// commitFloor bounds what this gateway no longer tracks per key: a
 	// commit at or below it may have changed any key of the group. A
 	// streamed target's commit raises it; snapshots older than it restart
@@ -384,9 +546,8 @@ func (s *ReplicatedShardParticipantStore) getOrCreateGroup(groupID uint64) *repl
 		return g
 	}
 	g := &replicatedParticipantGroup{
-		scratchDir:   s.scratchDir,
-		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
-		resolvedTxns: make(map[uint64]bool),
+		scratchDir: s.scratchDir,
+		stagedTxns: make(map[uint64]*replicatedStagedTxn),
 	}
 	s.groups[groupID] = g
 	s.groupsSnap.Store(buildParticipantGroupTable(s.groups))
@@ -669,8 +830,9 @@ func (s *ReplicatedShardParticipantStore) catalogIndexFor(snap *Snapshot) *repli
 		return cur
 	}
 	count := snap.ReplicatedRouteCount()
-	routes := make(map[uint64]ReplicatedRoute, count)
-	groups := make(map[[16]byte]uint64, count)
+	routes := newParticipantRouteTable(count)
+	var groups bytemap.Table[uint64]
+	groups.Reserve(count)
 	var replicas [ServingReplicaCount]ReplicatedEndpoint
 	for i := 0; i < count; i++ {
 		route, ok := snap.ReplicatedRouteAt(i, replicas[:0])
@@ -679,8 +841,8 @@ func (s *ReplicatedShardParticipantStore) catalogIndexFor(snap *Snapshot) *repli
 		}
 		route.Replicas = slices.Clone(route.Replicas)
 		key := DistributedShardGroupID(route.Distribution, route.Shard)
-		routes[key] = route
-		groups[route.Group.GroupID] = key
+		routes.put(key, route)
+		groups.Put(route.Group.GroupID[:], key)
 	}
 	rawProfiles := snap.replicatedTableProfiles()
 	var profileIndex bytemap.Table[uint32]
@@ -712,7 +874,7 @@ func (s *ReplicatedShardParticipantStore) resolveRoute(snap *Snapshot, groupID u
 		return ReplicatedRoute{}, ErrNoCatalog
 	}
 	if idx := s.catalogIndexFor(snap); idx != nil {
-		if route, ok := idx.routes[groupID]; ok {
+		if route, ok := idx.routes.lookup(groupID); ok {
 			return route, nil
 		}
 	}
@@ -846,10 +1008,10 @@ func (s *ReplicatedShardParticipantStore) InvalidateTable(table string) {
 }
 
 func (s *ReplicatedShardParticipantStore) recordResolvedLocked(g *replicatedParticipantGroup, txnID uint64, commit bool) {
-	if _, exists := g.resolvedTxns[txnID]; !exists {
+	if _, exists := g.resolvedTxns.get(txnID); !exists {
 		if g.resolvedCount >= maxRetainedResolvedTxns {
 			evict := g.resolvedRing[g.resolvedHead]
-			delete(g.resolvedTxns, evict)
+			g.resolvedTxns.delete(evict)
 			g.resolvedRing[g.resolvedHead] = txnID
 			g.resolvedHead = (g.resolvedHead + 1) % maxRetainedResolvedTxns
 		} else {
@@ -858,7 +1020,7 @@ func (s *ReplicatedShardParticipantStore) recordResolvedLocked(g *replicatedPart
 			g.resolvedCount++
 		}
 	}
-	g.resolvedTxns[txnID] = commit
+	g.resolvedTxns.set(txnID, commit)
 	s.maybeAmortizedGCLocked(g)
 }
 
@@ -874,7 +1036,7 @@ func (s *ReplicatedShardParticipantStore) maybeAmortizedGCLocked(g *replicatedPa
 		g.gcCutoff = (*horizon)(0)
 	}
 	needKeyGC := g.keyIdx.Len() > participantKeyCompactMinSlots || cap(g.keyStates) > participantKeyCompactMinSlots
-	needTxnReadGC := len(g.txnReads) > 0
+	needTxnReadGC := g.txnReads.len() > 0
 	if !needKeyGC && !needTxnReadGC {
 		return
 	}

@@ -155,6 +155,16 @@ func (a *aggCellArena) own(c query.Cell) query.Cell {
 // All fast-path arrays (buckets, single-int64 keys, multi-key arena, int64/
 // float64/count/flags accumulators) contain zero Go pointers, so GC never scans
 // them. Warm calls reuse backing arrays with 0 B/op, 0 allocs/op.
+type aggBigEntry struct {
+	idx int
+	val *big.Int
+}
+
+type aggCellEntry struct {
+	idx int
+	val query.Cell
+}
+
 type PartialAggTable struct {
 	spec         PartialAggSpec
 	partialWidth int
@@ -184,8 +194,8 @@ type PartialAggTable struct {
 	aggFlags []uint8   // aggFlag* bitmask
 
 	// Rare overflow / non-numeric accumulator side storage (untouched on fast path).
-	bigVals  map[int]*big.Int
-	cellVals map[int]query.Cell
+	bigVals  []aggBigEntry
+	cellVals []aggCellEntry
 	hasBig   bool
 	hasCell  bool
 
@@ -225,12 +235,10 @@ func (t *PartialAggTable) Reset(spec PartialAggSpec, isPartial bool) error {
 	t.isPartial = isPartial
 	t.hasBig = false
 	t.hasCell = false
-	if t.bigVals != nil {
-		clear(t.bigVals)
-	}
-	if t.cellVals != nil {
-		clear(t.cellVals)
-	}
+	clear(t.bigVals)
+	t.bigVals = t.bigVals[:0]
+	clear(t.cellVals)
+	t.cellVals = t.cellVals[:0]
 	clear(t.buckets)
 	t.keyI64 = t.keyI64[:0]
 	t.keyNull = t.keyNull[:0]

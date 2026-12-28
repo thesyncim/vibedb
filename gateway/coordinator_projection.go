@@ -143,26 +143,23 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 		cols     []string
 		colSet   bytemap.Set
 	}
+	type corrBindingEntry struct {
+		path    *sqlast.PathExpr
+		binding sqlast.CorrelationBinding
+	}
 	var (
 		tableIdx       bytemap.Table[uint32]
 		entries        []liveTableEntry
 		visitedCTEFast [8]*sqlast.SelectStmt
 		visitedCTEN    int
-		visitedCTEMap  map[*sqlast.SelectStmt]bool
+		visitedCTEOver []*sqlast.SelectStmt
 		visitedFast    [8]*sqlast.SelectStmt
 		visitedN       int
-		visitedMap     map[*sqlast.SelectStmt]bool
+		visitedOver    []*sqlast.SelectStmt
 		failClosed     bool
 	)
 
-	markVisited := func(s *sqlast.SelectStmt, fast *[8]*sqlast.SelectStmt, n *int, overflow *map[*sqlast.SelectStmt]bool) bool {
-		if *overflow != nil {
-			if (*overflow)[s] {
-				return false
-			}
-			(*overflow)[s] = true
-			return true
-		}
+	markVisited := func(s *sqlast.SelectStmt, fast *[8]*sqlast.SelectStmt, n *int, overflow *[]*sqlast.SelectStmt) bool {
 		for i := range *n {
 			if fast[i] == s {
 				return false
@@ -173,12 +170,10 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 			*n++
 			return true
 		}
-		m := make(map[*sqlast.SelectStmt]bool, len(fast)+4)
-		for i := range len(fast) {
-			m[fast[i]] = true
+		if slices.Contains(*overflow, s) {
+			return false
 		}
-		m[s] = true
-		*overflow = m
+		*overflow = append(*overflow, s)
 		return true
 	}
 
@@ -255,7 +250,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 	var walkSet func(e *sqlast.SetExpr, ancestors []*sqlast.SelectStmt, extraCorr *sqlast.CorrelationSpec)
 
 	walkCTE = func(cteQuery *sqlast.SelectStmt) {
-		if cteQuery == nil || failClosed || !markVisited(cteQuery, &visitedCTEFast, &visitedCTEN, &visitedCTEMap) {
+		if cteQuery == nil || failClosed || !markVisited(cteQuery, &visitedCTEFast, &visitedCTEN, &visitedCTEOver) {
 			return
 		}
 		walkSelect(cteQuery, nil, nil, false)
@@ -300,7 +295,7 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 		if s == nil || failClosed {
 			return
 		}
-		if !markVisited(s, &visitedFast, &visitedN, &visitedMap) {
+		if !markVisited(s, &visitedFast, &visitedN, &visitedOver) {
 			return
 		}
 
@@ -315,7 +310,44 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 
 		// Record all correlated ancestor bindings and index correlated PathExpr
 		// pointers so local scope walking does not misinterpret outer Source indices.
-		var corrMap map[*sqlast.PathExpr]sqlast.CorrelationBinding
+		var (
+			corrInline [8]corrBindingEntry
+			corrN      int
+			corrOver   []corrBindingEntry
+		)
+		findCorr := func(p *sqlast.PathExpr) (sqlast.CorrelationBinding, bool) {
+			for i := range corrN {
+				if corrInline[i].path == p {
+					return corrInline[i].binding, true
+				}
+			}
+			for i := range corrOver {
+				if corrOver[i].path == p {
+					return corrOver[i].binding, true
+				}
+			}
+			return sqlast.CorrelationBinding{}, false
+		}
+		setCorr := func(p *sqlast.PathExpr, b sqlast.CorrelationBinding) {
+			for i := range corrN {
+				if corrInline[i].path == p {
+					corrInline[i].binding = b
+					return
+				}
+			}
+			for i := range corrOver {
+				if corrOver[i].path == p {
+					corrOver[i].binding = b
+					return
+				}
+			}
+			if corrN < len(corrInline) {
+				corrInline[corrN] = corrBindingEntry{path: p, binding: b}
+				corrN++
+				return
+			}
+			corrOver = append(corrOver, corrBindingEntry{path: p, binding: b})
+		}
 		registerCorr := func(spec *sqlast.CorrelationSpec) {
 			if spec == nil || failClosed {
 				return
@@ -328,15 +360,12 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 				anc := ancestors[len(ancestors)-b.Depth]
 				recordColumn(anc, b.Source, b.Segments)
 			}
-			if len(spec.References) > 0 && corrMap == nil {
-				corrMap = make(map[*sqlast.PathExpr]sqlast.CorrelationBinding, len(spec.References))
-			}
 			for _, r := range spec.References {
 				if r.Binding < 0 || r.Binding >= len(spec.Bindings) {
 					failClosed = true
 					return
 				}
-				corrMap[r.Path] = spec.Bindings[r.Binding]
+				setCorr(r.Path, spec.Bindings[r.Binding])
 			}
 		}
 		registerCorr(s.Correlation)
@@ -354,8 +383,8 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 			if p == nil || failClosed {
 				return
 			}
-			if corrMap != nil {
-				if _, ok := corrMap[p]; ok {
+			if corrN > 0 {
+				if _, ok := findCorr(p); ok {
 					// Already recorded against its ancestor scope via registerCorr.
 					return
 				}
@@ -381,8 +410,8 @@ func coordinatorLiveColumns(root *sqlast.SelectStmt) coordinatorLiveTables {
 				failClosed = true
 				return
 			}
-			if corrMap != nil {
-				if b, ok := corrMap[p]; ok {
+			if corrN > 0 {
+				if b, ok := findCorr(p); ok {
 					if b.Depth <= 0 || b.Depth > len(ancestors) {
 						failClosed = true
 						return

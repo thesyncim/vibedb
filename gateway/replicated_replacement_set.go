@@ -41,13 +41,13 @@ func BuildReplicaReplacementSetTransition(current *Snapshot, changes []ReplicaRe
 	}
 	config := cloneConfig(current.config)
 	descriptors := current.replicatedDescriptors()
-	groups := make(map[raftmember.GroupKey]bool, len(changes))
-	distributions := make(map[distribution.DistributionName]bool, len(changes))
+	groups := make([]raftmember.GroupKey, 0, len(changes))
+	distributions := make([]distribution.DistributionName, 0, len(changes))
 	for _, change := range changes {
-		if groups[change.Grant.Group] {
+		if slices.Contains(groups, change.Grant.Group) {
 			return nil, ErrReplicatedCatalogConflict
 		}
-		groups[change.Grant.Group] = true
+		groups = append(groups, change.Grant.Group)
 		var projected *Snapshot
 		var err error
 		if postRemove {
@@ -63,10 +63,10 @@ func BuildReplicaReplacementSetTransition(current *Snapshot, changes []ReplicaRe
 			if replacement.Group != change.Grant.Group {
 				continue
 			}
-			if distributions[replacement.Distribution] {
+			if slices.Contains(distributions, replacement.Distribution) {
 				return nil, ErrReplicatedCatalogConflict
 			}
-			distributions[replacement.Distribution] = true
+			distributions = append(distributions, replacement.Distribution)
 			for i := range descriptors {
 				if descriptors[i].Group == replacement.Group {
 					descriptors[i] = replacement
@@ -204,7 +204,7 @@ func (authority *ReplicatedCatalogAuthority) PublishReplicaReplacementSet(ctx co
 		return err
 	}
 	mutations := []NativeMutation{replacementSetCAS(replicatedCatalogHeadKey, cut.head, head), replacementSetCAS(replicatedCatalogHeadWitnessKey[:], cut.witness, witness)}
-	pages := make(map[byte]*replacementSetPage)
+	var pages [replicatedMembershipGrantPages]*replacementSetPage
 	for _, grant := range ordered {
 		grantKey, grantPageKey := replicatedMembershipGrantKeys(grant.Group)
 		stored, err := authority.readRaw(ctx, grantKey[:], maxReplicatedMembershipGrantBytes)

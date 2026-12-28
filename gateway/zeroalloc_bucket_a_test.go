@@ -65,8 +65,7 @@ func TestStatementContextReuseZeroAlloc(t *testing.T) {
 
 func TestReplicatedParticipantGroupSlabLookupZeroAlloc(t *testing.T) {
 	g := &replicatedParticipantGroup{
-		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
-		resolvedTxns: make(map[uint64]bool),
+		stagedTxns: make(map[uint64]*replicatedStagedTxn),
 	}
 	key := EncodeDistributedKey("users", "42")
 	ks := g.getOrCreateKey(key)

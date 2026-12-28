@@ -129,19 +129,7 @@ func (s *ReplicatedShardParticipantStore) RecordLockedPreimage(groupID uint64, t
 	g := s.getOrCreateGroup(groupID)
 	nowNano := s.nowNano()
 	g.mu.Lock()
-	if g.txnReads == nil {
-		g.txnReads = make(map[uint64]*txnReadLog)
-	}
-	reads := g.txnReads[txnID]
-	if reads == nil {
-		reads = txnReadLogPool.Get()
-		reads.scratchDir = g.scratchDir
-		g.txnReads[txnID] = reads
-		if len(g.txnReads) > g.txnReadsHighWater {
-			g.txnReadsHighWater = len(g.txnReads)
-		}
-	}
-	reads.recordLockedPreimage(key, found, val, nowNano)
+	g.ensureTxnReadsLocked(txnID).recordLockedPreimage(key, found, val, nowNano)
 	g.mu.Unlock()
 }
 
@@ -345,8 +333,8 @@ func (s *ReplicatedShardParticipantStore) ReleaseRowLocks(
 	g := s.getGroup(groupID)
 	if g != nil {
 		g.mu.Lock()
-		if g.txnReads != nil {
-			g.txnReads[txnID].clearLockedFlag(keys)
+		if reads, ok := g.txnReads.get(txnID); ok {
+			reads.clearLockedFlag(keys)
 		}
 		g.mu.Unlock()
 	}

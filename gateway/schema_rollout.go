@@ -214,31 +214,47 @@ func (base *Snapshot) schemaRolloutChanges(target *Snapshot) ([]schemaRolloutCha
 	if len(baseDescriptors) == 0 || len(baseDescriptors) != len(targetDescriptors) {
 		return nil, ErrSchemaRollout
 	}
-	targetByGroup := make(map[raftmember.GroupKey]ReplicatedShardDescriptor, len(targetDescriptors))
-	for index := range targetDescriptors {
-		targetByGroup[targetDescriptors[index].Group] = targetDescriptors[index]
+	targetSorted := slices.Clone(targetDescriptors)
+	slices.SortFunc(targetSorted, func(a, b ReplicatedShardDescriptor) int {
+		return compareMembershipGrantGroup(a.Group, b.Group)
+	})
+	type distCutEntry struct {
+		dist distribution.DistributionName
+		cut  schemaRolloutDistributionCut
 	}
-	distributionCuts := make(map[distribution.DistributionName]schemaRolloutDistributionCut)
+	var distributionCuts []distCutEntry
 	changes := make([]schemaRolloutChange, 0, len(baseDescriptors))
 	for index := range baseDescriptors {
 		before := baseDescriptors[index]
-		after, found := targetByGroup[before.Group]
-		if !found || !sameSchemaRolloutDescriptorIdentity(before, after) {
+		tPos, found := slices.BinarySearchFunc(targetSorted, before.Group, func(d ReplicatedShardDescriptor, g raftmember.GroupKey) int {
+			return compareMembershipGrantGroup(d.Group, g)
+		})
+		if !found || !sameSchemaRolloutDescriptorIdentity(before, targetSorted[tPos]) {
 			return nil, ErrSchemaRollout
 		}
+		after := targetSorted[tPos]
 		cut := schemaRolloutDistributionCut{
 			fromSchemaGeneration: before.Command.SchemaGeneration,
 			fromLogicalSchema:    before.LogicalSchemaDigest,
 			toSchemaGeneration:   after.Command.SchemaGeneration,
 			toLogicalSchema:      after.LogicalSchemaDigest,
 		}
-		if prior, exists := distributionCuts[before.Distribution]; exists && prior != cut {
-			// Logical schema is shared across a distribution. Machine manifests
-			// bind each shard's placement and may legitimately differ. Requiring
-			// those to match would reject every range-partitioned table rollout.
-			return nil, ErrSchemaRollout
+		cutFound := false
+		for i := range distributionCuts {
+			if distributionCuts[i].dist == before.Distribution {
+				if distributionCuts[i].cut != cut {
+					// Logical schema is shared across a distribution. Machine manifests
+					// bind each shard's placement and may legitimately differ. Requiring
+					// those to match would reject every range-partitioned table rollout.
+					return nil, ErrSchemaRollout
+				}
+				cutFound = true
+				break
+			}
 		}
-		distributionCuts[before.Distribution] = cut
+		if !cutFound {
+			distributionCuts = append(distributionCuts, distCutEntry{dist: before.Distribution, cut: cut})
+		}
 		if cut.fromSchemaGeneration == cut.toSchemaGeneration {
 			if before.Command.RelationManifestDigest != after.Command.RelationManifestDigest {
 				return nil, ErrSchemaRollout
@@ -281,10 +297,10 @@ func schemaRolloutPreparedRoot(
 	if len(changes) == 0 || len(receipts) != len(changes) {
 		return [32]byte{}, ErrSchemaRollout
 	}
-	byGroup := make(map[raftmember.GroupKey]SchemaRolloutPreparedGroup, len(receipts))
+	byGroup := slices.Clone(receipts)
 	contract := SchemaRolloutContractDigest()
-	for index := range receipts {
-		receipt := receipts[index]
+	for index := range byGroup {
+		receipt := byGroup[index]
 		if receipt.Group == (raftmember.GroupKey{}) ||
 			receipt.AllocationGeneration == 0 || receipt.FromSchemaGeneration == 0 ||
 			receipt.ToSchemaGeneration <= receipt.FromSchemaGeneration ||
@@ -294,10 +310,14 @@ func schemaRolloutPreparedRoot(
 			receipt.InstallationDigest == ([32]byte{}) || receipt.ContractDigest != contract {
 			return [32]byte{}, ErrSchemaRollout
 		}
-		if _, duplicate := byGroup[receipt.Group]; duplicate {
+	}
+	slices.SortFunc(byGroup, func(a, b SchemaRolloutPreparedGroup) int {
+		return compareMembershipGrantGroup(a.Group, b.Group)
+	})
+	for i := 1; i < len(byGroup); i++ {
+		if byGroup[i].Group == byGroup[i-1].Group {
 			return [32]byte{}, ErrSchemaRollout
 		}
-		byGroup[receipt.Group] = receipt
 	}
 	hasher := sha256.New()
 	_, _ = hasher.Write(schemaRolloutReceiptDomain[:])
@@ -307,7 +327,13 @@ func schemaRolloutPreparedRoot(
 	_, _ = hasher.Write(scratch[:])
 	for index := range changes {
 		change := changes[index]
-		receipt, found := byGroup[change.group]
+		pos, found := slices.BinarySearchFunc(byGroup, change.group, func(r SchemaRolloutPreparedGroup, g raftmember.GroupKey) int {
+			return compareMembershipGrantGroup(r.Group, g)
+		})
+		var receipt SchemaRolloutPreparedGroup
+		if found {
+			receipt = byGroup[pos]
+		}
 		if !found || receipt.AllocationGeneration != change.allocation ||
 			receipt.FromSchemaGeneration != change.fromSchemaGeneration ||
 			receipt.FromRelationManifestDigest != change.fromRelationManifestDigest ||

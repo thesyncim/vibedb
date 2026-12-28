@@ -426,8 +426,7 @@ func (c *benchParticipantMockClient) DoReplicated(
 func BenchmarkParticipantStore(b *testing.B) {
 	b.Run("TxnReadLogCycle_4Reads", func(b *testing.B) {
 		g := &replicatedParticipantGroup{
-			stagedTxns:   make(map[uint64]*replicatedStagedTxn),
-			resolvedTxns: make(map[uint64]bool),
+			stagedTxns: make(map[uint64]*replicatedStagedTxn),
 		}
 		keys := [][]byte{
 			EncodeDistributedKey("messages", "k1"),

@@ -108,7 +108,11 @@ func TestScanFenceCatalogPublicationDuringBarrier(t *testing.T) {
 	f := distributedtxn.ScanFence{Applied: 42, Authority: replicatedRouteID(route)}
 	verify := func(routes map[uint64]ReplicatedRoute, accept bool) {
 		t.Helper()
-		s.catalogIndex.Store(&replicatedParticipantCatalogIndex{generation: current.Generation(), routes: routes})
+		table := newParticipantRouteTable(len(routes))
+		for id, r := range routes {
+			table.put(id, r)
+		}
+		s.catalogIndex.Store(&replicatedParticipantCatalogIndex{generation: current.Generation(), routes: table})
 		got, err := s.finishScanFence(old, current, 1, f)
 		if accept {
 			if err != nil || got != f {

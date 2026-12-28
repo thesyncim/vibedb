@@ -168,7 +168,7 @@ type ClusterNotificationBus struct {
 	mu              sync.Mutex
 	closed          bool
 	nextSubID       uint64
-	subs            map[uint64]*busSubscriber
+	subs            []*busSubscriber
 	peerIdx         bytemap.Table[uint32]
 	peers           []*peerRelay
 	peerEpoch       uint32
@@ -222,7 +222,6 @@ func NewClusterNotificationBus(opts ClusterNotificationBusOptions) *ClusterNotif
 		onPeerError:     opts.OnPeerError,
 		ctx:             ctx,
 		cancel:          cancel,
-		subs:            make(map[uint64]*busSubscriber),
 		ring:            make([]ClusterNotificationRecord, maxRing),
 	}
 }
@@ -353,7 +352,7 @@ func (b *ClusterNotificationBus) Subscribe(handler func(pgwire.NotificationEvent
 		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
-	b.subs[sub.id] = sub
+	b.subs = append(b.subs, sub)
 	b.wg.Add(1)
 	go b.runSubscriber(sub)
 	b.mu.Unlock()
@@ -365,7 +364,15 @@ func (b *ClusterNotificationBus) Subscribe(handler func(pgwire.NotificationEvent
 
 func (b *ClusterNotificationBus) unsubscribe(sub *busSubscriber) {
 	b.mu.Lock()
-	delete(b.subs, sub.id)
+	for i, existing := range b.subs {
+		if existing == sub {
+			last := len(b.subs) - 1
+			b.subs[i] = b.subs[last]
+			b.subs[last] = nil
+			b.subs = b.subs[:last]
+			break
+		}
+	}
 	b.mu.Unlock()
 	sub.once.Do(func() { close(sub.stop) })
 	<-sub.done
@@ -583,11 +590,10 @@ func (b *ClusterNotificationBus) Close() error {
 	b.closeOnce.Do(func() {
 		b.mu.Lock()
 		b.closed = true
-		subs := make([]*busSubscriber, 0, len(b.subs))
-		for id, sub := range b.subs {
-			subs = append(subs, sub)
-			delete(b.subs, id)
-		}
+		subs := make([]*busSubscriber, len(b.subs))
+		copy(subs, b.subs)
+		clear(b.subs)
+		b.subs = b.subs[:0]
 		peers := make([]*peerRelay, len(b.peers))
 		copy(peers, b.peers)
 		clear(b.peers)

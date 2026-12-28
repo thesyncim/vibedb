@@ -235,7 +235,8 @@ func TestLiveRF3ScanAndReadsTrackNoKeyStates(t *testing.T) {
 	}
 	g := store.getGroup(group)
 	g.mu.RLock()
-	tracked, logged := g.keyIdx.Len(), g.txnReads[7].len()
+	reads, _ := g.txnReads.get(7)
+	tracked, logged := g.keyIdx.Len(), reads.len()
 	g.mu.RUnlock()
 	if tracked != 0 {
 		t.Fatalf("scan and reads left %d key states, want 0", tracked)

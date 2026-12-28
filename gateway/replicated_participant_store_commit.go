@@ -118,13 +118,16 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 	id := s.deriveTxnID(txnID)
 	pinDigest := s.deriveExecutionPinDigest(id)
 
+	mutScratch := targetMutationScratchPool.Get()
+	defer targetMutationScratchPool.Put(mutScratch)
+
 	priorUnknown := false
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, routeErr := s.resolveRoute(snap, groupID)
 		if routeErr != nil {
 			return routeErr
 		}
-		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, intents, readKeys, txnReads, preImages)
+		batches, scopes, bucketBits, meta, buildErr := s.buildTargetMutations(snap, intents, readKeys, txnReads, preImages, mutScratch)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -170,9 +173,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 			// A failed range check is a read conflict.
 			meta.hasReadChecks = true
 		}
-		if pages, splitErr := splitTargetPages(batches); splitErr != nil {
-			return splitErr
-		} else if len(pages) > 1 {
+		if !fitsSingleTargetPage(batches) {
 			// A one-round apply is one command; a larger write set goes
 			// through the paged two-phase path.
 			handOff = true

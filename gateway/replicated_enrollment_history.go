@@ -2,12 +2,14 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/raftmember"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -37,11 +39,49 @@ type enrollmentRecoveryOwner struct {
 	target       ReplicaIdentity
 }
 
-func (snapshot *Snapshot) enrollmentRecoveryInventory() (map[enrollmentRecoveryOwner]struct{}, error) {
+func compareReplicaIdentityFull(a, b ReplicaIdentity) int {
+	if a.Member != b.Member {
+		return cmp.Compare(a.Member, b.Member)
+	}
+	if c := bytes.Compare(a.Node[:], b.Node[:]); c != 0 {
+		return c
+	}
+	if a.NodeIncarnation != b.NodeIncarnation {
+		return cmp.Compare(a.NodeIncarnation, b.NodeIncarnation)
+	}
+	if c := bytes.Compare(a.StoreID[:], b.StoreID[:]); c != 0 {
+		return c
+	}
+	if a.Endpoint != b.Endpoint {
+		return cmp.Compare(a.Endpoint, b.Endpoint)
+	}
+	if a.NativeEndpoint != b.NativeEndpoint {
+		return cmp.Compare(a.NativeEndpoint, b.NativeEndpoint)
+	}
+	return cmp.Compare(a.ControlEndpoint, b.ControlEndpoint)
+}
+
+func compareEnrollmentRecoveryOwner(a, b enrollmentRecoveryOwner) int {
+	if c := compareMembershipGrantGroup(a.group, b.group); c != 0 {
+		return c
+	}
+	if a.distribution != b.distribution {
+		return cmp.Compare(a.distribution, b.distribution)
+	}
+	if a.shard != b.shard {
+		return cmp.Compare(a.shard, b.shard)
+	}
+	if a.allocation != b.allocation {
+		return cmp.Compare(a.allocation, b.allocation)
+	}
+	return compareReplicaIdentityFull(a.target, b.target)
+}
+
+func (snapshot *Snapshot) enrollmentRecoveryInventory() ([]enrollmentRecoveryOwner, error) {
 	if snapshot == nil || snapshot.Generation() == 0 {
 		return nil, ErrReplicatedCatalogConflict
 	}
-	owners := make(map[enrollmentRecoveryOwner]struct{})
+	var owners []enrollmentRecoveryOwner
 	var replicas [ServingReplicaCount]ReplicatedEndpoint
 	for index := 0; index < snapshot.ReplicatedRouteCount(); index++ {
 		route, ok := snapshot.ReplicatedRouteAt(index, replicas[:0])
@@ -61,12 +101,8 @@ func (snapshot *Snapshot) enrollmentRecoveryInventory() (map[enrollmentRecoveryO
 			if !identity.Valid() {
 				return ErrReplicatedCatalogConflict
 			}
-			owner := enrollmentRecoveryOwner{group: route.Group, distribution: route.Distribution,
-				shard: route.Shard, allocation: distribution.ShardAllocationGeneration(route.AllocationGeneration), target: identity}
-			if _, duplicate := owners[owner]; duplicate {
-				return ErrReplicatedCatalogConflict
-			}
-			owners[owner] = struct{}{}
+			owners = append(owners, enrollmentRecoveryOwner{group: route.Group, distribution: route.Distribution,
+				shard: route.Shard, allocation: distribution.ShardAllocationGeneration(route.AllocationGeneration), target: identity})
 			return nil
 		}
 		for _, replica := range membership.Serving.Replicas {
@@ -78,6 +114,12 @@ func (snapshot *Snapshot) enrollmentRecoveryInventory() (map[enrollmentRecoveryO
 			if err := add(membership.EnrolledTarget); err != nil {
 				return nil, err
 			}
+		}
+	}
+	slices.SortFunc(owners, compareEnrollmentRecoveryOwner)
+	for i := 1; i < len(owners); i++ {
+		if owners[i] == owners[i-1] {
+			return nil, ErrReplicatedCatalogConflict
 		}
 	}
 	return owners, nil
@@ -108,7 +150,7 @@ func (snapshot *Snapshot) planEnrollmentHistory(history []enrollmentHistoryRecor
 	}})
 	slices.SortFunc(records, func(left, right enrollmentHistoryRecord) int { return bytes.Compare(left.entry.ID, right.entry.ID) })
 	pinned := make([]bool, len(records))
-	claimed := make(map[enrollmentRecoveryOwner]struct{}, len(owners))
+	claimed := make([]bool, len(owners))
 	inactive := 0
 	for index, record := range records {
 		if index != 0 && bytes.Equal(records[index-1].entry.ID, record.entry.ID) {
@@ -117,15 +159,15 @@ func (snapshot *Snapshot) planEnrollmentHistory(history []enrollmentHistoryRecor
 		intent := record.intent
 		owner := enrollmentRecoveryOwner{group: intent.Group, distribution: intent.Distribution,
 			shard: intent.Shard, allocation: intent.AllocationGeneration, target: intent.Target}
-		_, resident := owners[owner]
+		ownerIdx, resident := slices.BinarySearchFunc(owners, owner, compareEnrollmentRecoveryOwner)
 		if intent.State == EnrollmentComplete && resident {
 			// One exact installed store has one original enrollment provenance.
 			// Reject conflicting claims instead of growing history independently
 			// of the finite serving and enrolled catalog inventory.
-			if _, duplicate := claimed[owner]; duplicate {
+			if claimed[ownerIdx] {
 				return enrollmentHistoryPlan{}, ErrScalingIdentity
 			}
-			claimed[owner] = struct{}{}
+			claimed[ownerIdx] = true
 			pinned[index] = true
 		} else {
 			inactive++
@@ -194,15 +236,14 @@ func (authority *ReplicatedCatalogAuthority) enrollmentHistoryMutations(ctx cont
 		if deleteCount <= 0 {
 			return nil, ErrNativeBundleBound
 		}
-		removed := make(map[[32]byte]struct{}, deleteCount)
+		var removed bytemap.Set
+		removed.Reserve(deleteCount)
 		for _, record := range plan.evicted[:deleteCount] {
-			removed[record.intent.IntentID] = struct{}{}
+			removed.Add(record.intent.IntentID[:])
 		}
 		retained := make([]scalingIDDirectoryEntry, 0, len(entries)-deleteCount)
 		for _, entry := range entries {
-			var id [32]byte
-			copy(id[:], entry.ID)
-			if _, evicted := removed[id]; !evicted {
+			if !removed.Has(entry.ID) {
 				retained = append(retained, entry)
 			}
 		}

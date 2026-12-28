@@ -306,12 +306,12 @@ func (p *postgresWriteStatement) execAutoCommitWrite(ctx context.Context, args [
 			clear(s.params[len(args):prevLen])
 		}
 		s.params = params
-		hasDocs := len(p.documents) != 0
+		hasDocs := !p.documents.empty()
 		for i, value := range args {
 			var perr error
 			isDoc := false
 			if hasDocs {
-				_, isDoc = p.documents[i]
+				isDoc = p.documents.has(i)
 			}
 			params[i], perr = postgresWriteParamInto(value, isDoc, &s.paramTextBuf)
 			if perr != nil {

@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/thesyncim/vibedb/distribution"
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/hlc"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -439,7 +440,8 @@ func (bound *boundGlobalIndexRead) planShardCalls(
 
 	groups := make([]globalIndexLookupGroup, 0,
 		min(keyCount, bound.program.indexManifest.ShardCount()))
-	positions := make(map[distribution.ShardID]int, cap(groups))
+	var positions bytemap.Table[int]
+	positions.Reserve(cap(groups))
 	var (
 		workspace GlobalIndexWorkspace
 		key       [4]distribution.Scalar
@@ -453,10 +455,10 @@ func (bound *boundGlobalIndexRead) planShardCalls(
 		if err != nil {
 			return nil, 0, err
 		}
-		position, found := positions[route.IndexTarget.Shard]
+		position, found := positions.GetString(string(route.IndexTarget.Shard))
 		if !found {
 			position = len(groups)
-			positions[route.IndexTarget.Shard] = position
+			positions.PutString(string(route.IndexTarget.Shard), position)
 			groups = append(groups, globalIndexLookupGroup{
 				target: route.IndexTarget, address: route.IndexAddress,
 				bits: route.IndexBucketBits,
@@ -586,7 +588,8 @@ func globalIndexBaseCalls(
 		ends  []int
 	}
 	groups := make([]baseGroup, 0, min(len(response.Records), program.baseManifest.ShardCount()))
-	positions := make(map[distribution.ShardID]int, cap(groups))
+	var positions bytemap.Table[int]
+	positions.Reserve(cap(groups))
 	var workspace GlobalIndexWorkspace
 	for rowOrdinal := range response.Records {
 		row := response.Records[rowOrdinal]
@@ -597,10 +600,10 @@ func globalIndexBaseCalls(
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: row %d: %v", ErrGlobalIndexResult, rowOrdinal, err)
 		}
-		position, found := positions[route.BaseTarget.Shard]
+		position, found := positions.GetString(string(route.BaseTarget.Shard))
 		if !found {
 			position = len(groups)
-			positions[route.BaseTarget.Shard] = position
+			positions.PutString(string(route.BaseTarget.Shard), position)
 			groups = append(groups, baseGroup{call: shardCall{
 				target: route.BaseTarget, address: route.BaseAddress,
 				req: &shardservice.ShardRequest{
