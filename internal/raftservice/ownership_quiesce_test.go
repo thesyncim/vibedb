@@ -39,7 +39,7 @@ func ownershipQuiesceFixture(t *testing.T) (*Owner, *ownershipRetryHost, Serving
 		Group: group, AllocationGeneration: fence.AllocationGeneration,
 		MemberID: fence.MemberID, StoreID: fence.StoreID, NodeIncarnation: fence.NodeIncarnation,
 	}, command: fence.Command}
-	return &Owner{host: host, members: map[raftmember.GroupKey]ownerMember{group: member}}, host, fence, command
+	return &Owner{host: host, members: ownerMembersWith(group, member)}, host, fence, command
 }
 
 func refuse(host *ownershipRetryHost, command []byte, applied uint64) {
@@ -67,11 +67,11 @@ func TestOwnershipRetryReproposesAfterDurableRefusal(t *testing.T) {
 	// The second copy was proposed above the refusal's index: the old
 	// refusal record cannot settle it.
 	host.state.Applied = 5
-	owner.members[fence.Group] = func() ownerMember {
-		member := owner.members[fence.Group]
+	owner.members.put(fence.Group, func() ownerMember {
+		member, _ := owner.members.get(fence.Group)
 		member.ownershipProposal.applied = 5
 		return member
-	}()
+	}())
 	if err := owner.applyOwnershipTransition(fence, command, true); err != nil || host.proposals != 2 {
 		t.Fatalf("retry of the new copy = %v, proposals=%d", err, host.proposals)
 	}
@@ -80,11 +80,11 @@ func TestOwnershipRetryReproposesAfterDurableRefusal(t *testing.T) {
 func TestOwnershipQuiesceLatchReleasedWhenNoProposalBacksIt(t *testing.T) {
 	t.Run("cancelled before admission", func(t *testing.T) {
 		owner, _, fence, _ := ownershipQuiesceFixture(t)
-		member := owner.members[fence.Group]
+		member, _ := owner.members.get(fence.Group)
 		member.state, member.quiescedTerm = memberProposalQuiesced, fence.Term
-		owner.members[fence.Group] = member
+		owner.members.put(fence.Group, member)
 		owner.releaseOwnershipQuiesce(fence)
-		if got := owner.members[fence.Group].state; got != memberServing {
+		if got := func() ownerMemberState { m, _ := owner.members.get(fence.Group); return m.state }(); got != memberServing {
 			t.Fatalf("latch after cancelled drain = %d, want serving", got)
 		}
 	})
@@ -94,7 +94,7 @@ func TestOwnershipQuiesceLatchReleasedWhenNoProposalBacksIt(t *testing.T) {
 			t.Fatal(err)
 		}
 		owner.releaseOwnershipQuiesce(fence)
-		if got := owner.members[fence.Group].state; got != memberProposalQuiesced {
+		if got := func() ownerMemberState { m, _ := owner.members.get(fence.Group); return m.state }(); got != memberProposalQuiesced {
 			t.Fatalf("latch with in-flight proposal = %d, want quiesced", got)
 		}
 	})
@@ -105,7 +105,7 @@ func TestOwnershipQuiesceLatchReleasedWhenNoProposalBacksIt(t *testing.T) {
 		}
 		refuse(host, command, 9)
 		owner.releaseOwnershipQuiesce(fence)
-		member := owner.members[fence.Group]
+		member, _ := owner.members.get(fence.Group)
 		if member.state != memberServing || member.ownershipProposal != nil {
 			t.Fatalf("latch after refusal = %d pending=%v", member.state, member.ownershipProposal)
 		}
@@ -115,7 +115,7 @@ func TestOwnershipQuiesceLatchReleasedWhenNoProposalBacksIt(t *testing.T) {
 		if err := owner.applyOwnershipTransition(fence, command, true); err != nil {
 			t.Fatal(err)
 		}
-		member := owner.members[fence.Group]
+		member, _ := owner.members.get(fence.Group)
 		if owner.ownershipQuiesceSuperseded(fence.Group, &member) {
 			t.Fatal("live latch reported superseded")
 		}
@@ -129,7 +129,7 @@ func TestOwnershipQuiesceLatchReleasedWhenNoProposalBacksIt(t *testing.T) {
 		if err := owner.applyOwnershipTransition(fence, command, true); err != nil {
 			t.Fatal(err)
 		}
-		member := owner.members[fence.Group]
+		member, _ := owner.members.get(fence.Group)
 		host.status.Applied = 2
 		before := host.snapshotCalls
 		for range 8 {

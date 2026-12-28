@@ -133,16 +133,17 @@ func TestControlRefreshGateCancellationNeverStrandsOwnership(t *testing.T) {
 
 	// Grant and cancellation racing: ownership must pass on, not leak.
 	holder, _, _ = gate.acquire(context.Background())
-	waiter := &controlRefreshWaiter{ready: make(chan struct{})}
 	gate.mu.Lock()
-	gate.waiters = append(gate.waiters, waiter)
+	gate.nextID++
+	waiterID := gate.nextID
+	gate.waiters = append(gate.waiters, controlRefreshWaiter{id: waiterID, ready: make(chan struct{})})
 	gate.handOffLocked() // simulate release granting the queued waiter
 	gate.mu.Unlock()
 	_ = holder
 	cancelled, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
 	gate.mu.Lock()
-	if !waiter.granted {
+	if gate.removeWaiterLocked(waiterID) {
 		t.Fatal("waiter was not granted")
 	}
 	gate.handOffLocked() // the cancel path of a granted waiter

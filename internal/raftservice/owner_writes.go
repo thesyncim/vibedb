@@ -175,7 +175,7 @@ func (t *proposalWaveTracker) evaluate(
 	// lane, isolate each group using its own queued + inFlight count so
 	// activity or stalls on Group A never delay Group B.
 	pending := queued + state.inFlight
-	if len(owner.members) <= 1 {
+	if owner.members.len <= 1 {
 		if ownerPending := int(owner.pendingProposalCount.Load()); ownerPending > pending {
 			pending = ownerPending
 		}
@@ -209,7 +209,7 @@ func (t *proposalWaveTracker) evaluate(
 		return true
 	}
 	inFlight := state.inFlight
-	if len(owner.members) <= 1 {
+	if owner.members.len <= 1 {
 		ownerInFlight := int(owner.pendingProposalCount.Load()) - queued
 		if ownerInFlight <= 0 {
 			state.inFlight = 0
@@ -247,7 +247,7 @@ func (t *proposalWaveTracker) recordFlush(owner *Owner, group raftmember.GroupKe
 			if state.consecutiveTimeouts >= 3 && n < state.maxConcurrent {
 				state.maxConcurrent = n
 				state.consecutiveTimeouts = 0
-				if n <= 1 && (len(owner.members) > 1 || owner.pendingProposalCount.Load() <= 1) {
+				if n <= 1 && (owner.members.len > 1 || owner.pendingProposalCount.Load() <= 1) {
 					state.concurrentUntil = time.Time{}
 					state.maxConcurrent = 0
 				}
@@ -259,7 +259,7 @@ func (t *proposalWaveTracker) recordFlush(owner *Owner, group raftmember.GroupKe
 }
 
 func (owner *Owner) handleProposal(request ownerRequest, reply *ownerReply) {
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found || !servingFenceMatchesIdentity(request.fence, member) {
 		reply.err = ErrServingFence
 		return

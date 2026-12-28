@@ -76,13 +76,13 @@ func TestQuiesceSchemaGenerationCancellationWaitsForClosedSource(t *testing.T) {
 				owner := newDeliveryTestOwner()
 				owner.host = host
 				owner.limits.MaxIngressBytes = int64(len(command))
-				owner.members = map[raftmember.GroupKey]ownerMember{fence.Group: {
+				owner.members.put(fence.Group, ownerMember{
 					identity: raftmember.RuntimeIdentity{Group: fence.Group,
 						AllocationGeneration: fence.AllocationGeneration, MemberID: fence.MemberID,
 						StoreID: fence.StoreID, NodeIncarnation: fence.NodeIncarnation,
 						RelationManifestDigest: fence.Command.RelationManifestDigest},
 					command: fence.Command, generation: &ownerGeneration{},
-				}}
+				})
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				done := make(chan error, 1)
@@ -108,7 +108,7 @@ func TestQuiesceSchemaGenerationCancellationWaitsForClosedSource(t *testing.T) {
 				if err := <-done; err != nil {
 					t.Fatalf("lost completed source quiesce: %v", err)
 				}
-				if !host.quiesced || !owner.members[fence.Group].generation.isQuiescing() {
+				if !host.quiesced || !func() bool { m, _ := owner.members.get(fence.Group); return m.generation.isQuiescing() }() {
 					t.Fatal("successful quiesce left the source active")
 				}
 			})

@@ -217,14 +217,16 @@ func OpenRetainedPruneCursor(raw []byte) (*RetainedPruneCursor, error) {
 		pendingApplied: values[11], remainingRows: values[12],
 		remainingBytes: values[13], snapshotGeneration: values[14],
 	}
-	digests := []*[sha256.Size]byte{
-		&cursor.plan, &cursor.operation, &cursor.placement, &cursor.cutover, &cursor.dataChain,
-		&cursor.base, &cursor.entry, &cursor.pending, &cursor.pendingEntry,
-		&cursor.retainedDigest,
-	}
-	for index := range digests {
-		copy(digests[index][:], raw[144+index*32:176+index*32])
-	}
+	copy(cursor.plan[:], raw[144:176])
+	copy(cursor.operation[:], raw[176:208])
+	copy(cursor.placement[:], raw[208:240])
+	copy(cursor.cutover[:], raw[240:272])
+	copy(cursor.dataChain[:], raw[272:304])
+	copy(cursor.base[:], raw[304:336])
+	copy(cursor.entry[:], raw[336:368])
+	copy(cursor.pending[:], raw[368:400])
+	copy(cursor.pendingEntry[:], raw[400:432])
+	copy(cursor.retainedDigest[:], raw[432:464])
 	at := retainedPruneCursorHeader
 	cursor.scanAfter = bytes.Clone(raw[at : at+scanBytes])
 	at += scanBytes

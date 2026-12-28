@@ -52,7 +52,7 @@ func (owner *Owner) handleRemoveExecutionGroup(
 }
 
 func (owner *Owner) quiesceSchemaGeneration(request ownerRequest) error {
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	committedAuthority := request.fence == (ServingFence{})
 	if !found || (!committedAuthority && !servingFenceMatchesIdentity(request.fence, member)) ||
 		member.generation == nil {
@@ -106,7 +106,7 @@ func (owner *Owner) quiesceSchemaGeneration(request ownerRequest) error {
 }
 
 func (owner *Owner) fenceCommittedSchemaGeneration(request ownerRequest) error {
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found || member.generation == nil {
 		return ErrServingFence
 	}
@@ -150,7 +150,7 @@ func (owner *Owner) fenceCommittedSchemaGeneration(request ownerRequest) error {
 }
 
 func (owner *Owner) installSchemaGeneration(request ownerRequest) error {
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found || request.database == nil || request.apply == nil ||
 		!member.generation.isQuiescing() || member.generation.pinCount() != 0 {
 		return ErrServingFence
@@ -228,7 +228,7 @@ func (owner *Owner) installExecutionGroupNow(group ExecutionGroup, pointReadSlot
 		return ErrInvalidOwner
 	}
 	key := group.Identity.Group
-	if _, exists := owner.members[key]; exists {
+	if owner.members.has(key) {
 		return multiraft.ErrGroupExists
 	}
 	if err := owner.host.Add(group.Runtime); err != nil {
@@ -268,7 +268,7 @@ func (owner *Owner) removeExecutionGroupNow(
 	if withdraw == nil {
 		return ErrInvalidOwner
 	}
-	member, exists := owner.members[group]
+	member, exists := owner.members.get(group)
 	if !exists {
 		return multiraft.ErrGroupNotFound
 	}
@@ -286,7 +286,7 @@ func (owner *Owner) removeExecutionGroupNow(
 	// Withdraw transport admission before deleting serving metadata.
 	withdraw()
 	owner.resetClosedTimestamp(group, &member)
-	delete(owner.members, group)
+	owner.members.delete(group)
 	for index, key := range owner.groups {
 		if key == group {
 			copy(owner.groups[index:], owner.groups[index+1:])
@@ -302,7 +302,7 @@ func (owner *Owner) syncCommandFenceFromState(
 	group raftmember.GroupKey,
 	observation ReplicaObservation,
 ) error {
-	member, found := owner.members[group]
+	member, found := owner.members.get(group)
 	if !found {
 		return multiraft.ErrGroupNotFound
 	}
@@ -345,7 +345,7 @@ func (owner *Owner) syncCommandFenceFromSnapshot(
 	publication raftmodel.Publication,
 	fence replicatedstate.SnapshotFence,
 ) error {
-	member, found := owner.members[group]
+	member, found := owner.members.get(group)
 	if !found {
 		return multiraft.ErrGroupNotFound
 	}
@@ -392,7 +392,7 @@ func (owner *Owner) syncCommandFenceFromSnapshot(
 // fresh round instead of joining a dead one.
 
 func (owner *Owner) applySchemaTransition(fence ServingFence, command []byte) error {
-	member, found := owner.members[fence.Group]
+	member, found := owner.members.get(fence.Group)
 	if !found || !servingFenceMatchesIdentity(fence, member) {
 		return ErrServingFence
 	}
@@ -437,7 +437,7 @@ func schemaTransitionMatchesFence(
 }
 
 func (owner *Owner) validateReplicaRetirement(request ownerRequest) error {
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found {
 		return multiraft.ErrGroupNotFound
 	}
@@ -461,7 +461,7 @@ func (owner *Owner) validateReplicaRetirement(request ownerRequest) error {
 	}); err != nil {
 		return err
 	}
-	member = owner.members[request.group]
+	member, _ = owner.members.get(request.group)
 	// A retry after ErrGroupBusy remains authorized by the exact latched member
 	// identity, while memberRetiring permanently fences data serving.
 	validFence := servingFenceMatchesMemberIdentity(request.fence, member)
@@ -487,7 +487,7 @@ func (owner *Owner) retireReplica(request ownerRequest) error {
 	if err := owner.validateReplicaRetirement(request); err != nil {
 		return err
 	}
-	member := owner.members[request.group]
+	member, _ := owner.members.get(request.group)
 	owner.revokeServingFencePermit(request.group)
 	member.state = memberRetiring
 	owner.storeOwnerMember(request.group, member)
@@ -495,7 +495,7 @@ func (owner *Owner) retireReplica(request ownerRequest) error {
 		return err
 	}
 	owner.resetClosedTimestamp(request.group, &member)
-	delete(owner.members, request.group)
+	owner.members.delete(request.group)
 	for index, group := range owner.groups {
 		if group != request.group {
 			continue

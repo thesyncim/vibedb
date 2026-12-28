@@ -328,13 +328,13 @@ func openTailStreamBinding(raw []byte) (TailStreamBinding, error) {
 		return TailStreamBinding{}, ErrTailStream
 	}
 	binding := TailStreamBinding{Child: raw[248]}
-	digests := []*[sha256.Size]byte{
-		&binding.Operation, &binding.PlanDigest, &binding.PlacementDigest, &binding.ArtifactDigest,
-		&binding.Source.DataChainDigest, &binding.Source.BaseDigest, &binding.Source.EntryDigest,
-	}
-	for index, digest := range digests {
-		copy(digest[:], raw[index*sha256.Size:(index+1)*sha256.Size])
-	}
+	copy(binding.Operation[:], raw[0:32])
+	copy(binding.PlanDigest[:], raw[32:64])
+	copy(binding.PlacementDigest[:], raw[64:96])
+	copy(binding.ArtifactDigest[:], raw[96:128])
+	copy(binding.Source.DataChainDigest[:], raw[128:160])
+	copy(binding.Source.BaseDigest[:], raw[160:192])
+	copy(binding.Source.EntryDigest[:], raw[192:224])
 	binding.Source.Applied = binary.LittleEndian.Uint64(raw[224:232])
 	binding.Source.Term = binary.LittleEndian.Uint64(raw[232:240])
 	binding.Source.RouteGeneration = binary.LittleEndian.Uint64(raw[240:248])

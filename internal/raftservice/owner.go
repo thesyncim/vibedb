@@ -116,10 +116,10 @@ type Options struct {
 	Pulse                      <-chan struct{}
 	Limits                     Limits
 	ProgressMetrics            *ProgressMetrics
-	// pointReadSlots is supplied only by ExecutionOwners. The map is detached
-	// during construction and thereafter each slot is stable, while its value
-	// is published by the serialized Owner.
-	pointReadSlots map[raftmember.GroupKey]*pointReadViewSlot
+	// pointReadSlots is supplied only by ExecutionOwners, aligned 1:1 with
+	// Members. The slice is detached during construction and thereafter each
+	// slot is stable, while its value is published by the serialized Owner.
+	pointReadSlots []*pointReadViewSlot
 }
 
 type requestKind uint8
@@ -296,11 +296,156 @@ type ReplicaHealthObservation struct {
 // Transport backpressure drops that ordinary Raft packet and lets Raft repair
 // the loss; accepted frames, durable Ready state, ingress, and results remain
 // owned by their existing queues.
+type ownerMemberSlot struct {
+	key      raftmember.GroupKey
+	val      ownerMember
+	occupied bool
+}
+
+// ownerMemberTable is a zero-unsafe open-addressed table keyed by
+// raftmember.GroupKey with tombstone-free backward-shift deletion.
+type ownerMemberTable struct {
+	slots []ownerMemberSlot
+	len   int
+}
+
+func newOwnerMemberTable(hint int) ownerMemberTable {
+	var t ownerMemberTable
+	if hint > 0 {
+		t.grow(hint * 2)
+	}
+	return t
+}
+
+func (t *ownerMemberTable) grow(newCap int) {
+	if newCap < 8 {
+		newCap = 8
+	}
+	if newCap&(newCap-1) != 0 {
+		n := 8
+		for n < newCap {
+			n <<= 1
+		}
+		newCap = n
+	}
+	old := t.slots
+	t.slots = make([]ownerMemberSlot, newCap)
+	mask := uint64(newCap - 1)
+	t.len = 0
+	for i := range old {
+		if !old[i].occupied {
+			continue
+		}
+		idx := hashGroupKey(old[i].key) & mask
+		for t.slots[idx].occupied {
+			idx = (idx + 1) & mask
+		}
+		t.slots[idx] = old[i]
+		t.len++
+	}
+}
+
+func (t *ownerMemberTable) get(key raftmember.GroupKey) (ownerMember, bool) {
+	n := len(t.slots)
+	if n == 0 {
+		return ownerMember{}, false
+	}
+	mask := uint64(n - 1)
+	idx := hashGroupKey(key) & mask
+	for {
+		s := &t.slots[idx]
+		if !s.occupied {
+			return ownerMember{}, false
+		}
+		if s.key == key {
+			return s.val, true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (t *ownerMemberTable) getPtr(key raftmember.GroupKey) (*ownerMember, bool) {
+	n := len(t.slots)
+	if n == 0 {
+		return nil, false
+	}
+	mask := uint64(n - 1)
+	idx := hashGroupKey(key) & mask
+	for {
+		s := &t.slots[idx]
+		if !s.occupied {
+			return nil, false
+		}
+		if s.key == key {
+			return &s.val, true
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (t *ownerMemberTable) has(key raftmember.GroupKey) bool {
+	_, ok := t.get(key)
+	return ok
+}
+
+func (t *ownerMemberTable) put(key raftmember.GroupKey, val ownerMember) {
+	if len(t.slots) == 0 {
+		t.grow(8)
+	} else if (t.len+1)*4 >= len(t.slots)*3 {
+		t.grow(len(t.slots) * 2)
+	}
+	mask := uint64(len(t.slots) - 1)
+	idx := hashGroupKey(key) & mask
+	for {
+		s := &t.slots[idx]
+		if !s.occupied {
+			t.slots[idx] = ownerMemberSlot{key: key, val: val, occupied: true}
+			t.len++
+			return
+		}
+		if s.key == key {
+			s.val = val
+			return
+		}
+		idx = (idx + 1) & mask
+	}
+}
+
+func (t *ownerMemberTable) delete(key raftmember.GroupKey) {
+	n := len(t.slots)
+	if n == 0 {
+		return
+	}
+	mask := uint64(n - 1)
+	hole := hashGroupKey(key) & mask
+	for {
+		s := &t.slots[hole]
+		if !s.occupied {
+			return
+		}
+		if s.key == key {
+			break
+		}
+		hole = (hole + 1) & mask
+	}
+	j := (hole + 1) & mask
+	for t.slots[j].occupied {
+		home := hashGroupKey(t.slots[j].key) & mask
+		if (j-home)&mask >= (j-hole)&mask {
+			t.slots[hole] = t.slots[j]
+			hole = j
+		}
+		j = (j + 1) & mask
+	}
+	t.slots[hole] = ownerMemberSlot{}
+	t.len--
+}
+
 type Owner struct {
 	registry  *raftserve.Registry
 	host      ownerHost
 	groups    []raftmember.GroupKey
-	members   map[raftmember.GroupKey]ownerMember
+	members   ownerMemberTable
 	outbound  OutboundSink
 	pulse     <-chan struct{}
 	limits    Limits
@@ -344,17 +489,11 @@ type Owner struct {
 	_                     [64]byte
 	readSequence          uint64
 	readAdmissionSequence atomic.Uint64
-	pendingReads          map[[16]byte]*readDelivery
-	// sharedBarrierWaiters attaches concurrent linearizable reads to one
-	// in-flight quorum barrier per group instead of issuing a ReadIndex
-	// round each. inflightBarrier maps a group to the barrier same-generation
-	// reads may join. Both maps are owned by the serialized owner lane:
-	// handle registers, finishReadOutcomes and drain settle and remove. A
-	// lone read never waits for company; sharing adds no batching timer.
-	sharedBarrierWaiters   map[[16]byte][]*readDelivery
-	sharedBarrierSlicePool [][]*readDelivery
-	sharedReadWaiterCount  int // includes abandoned deliveries until their barrier settles
-	inflightBarrier        map[raftmember.GroupKey]sharedReadBarrier
+	pendingReads          pendingReadTable
+	// sharedReadWaiterCount tracks concurrent linearizable reads attached to
+	// an in-flight quorum barrier via the intrusive readDelivery.nextShared
+	// list stored in pendingReads. Owned by the serialized owner lane.
+	sharedReadWaiterCount int // includes abandoned deliveries until their barrier settles
 	// parkedReads holds applied-floor follower reads whose floor the local
 	// replica has not applied yet. The lists are owned by the serialized owner
 	// lane and reuse their capacity, so settling allocates nothing in steady
@@ -499,8 +638,9 @@ func NewOwner(options Options) (*Owner, error) {
 }
 
 type parkedReadGroup struct {
-	group   raftmember.GroupKey
-	waiters []*readDelivery
+	group raftmember.GroupKey
+	head  *readDelivery
+	tail  *readDelivery
 }
 
 type pendingTransferEntry struct {
@@ -552,11 +692,16 @@ func (owner *Owner) findParkedReads(group raftmember.GroupKey) int {
 	return -1
 }
 
-func (owner *Owner) parkedReadsFor(group raftmember.GroupKey) []*readDelivery {
-	if idx := owner.findParkedReads(group); idx >= 0 {
-		return owner.parkedReads[idx].waiters
+func (owner *Owner) parkedReadCountFor(group raftmember.GroupKey) int {
+	idx := owner.findParkedReads(group)
+	if idx < 0 {
+		return 0
 	}
-	return nil
+	count := 0
+	for w := owner.parkedReads[idx].head; w != nil; w = w.nextShared {
+		count++
+	}
+	return count
 }
 
 func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) {
@@ -582,9 +727,11 @@ func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) 
 		len(options.TransactionRecoverySources) != len(options.Members) {
 		return nil, ErrInvalidOwner
 	}
-	seen := make(map[raftmember.GroupKey]struct{}, len(options.Members))
+	if len(options.pointReadSlots) != 0 && len(options.pointReadSlots) != len(options.Members) {
+		return nil, ErrInvalidOwner
+	}
 	groups := make([]raftmember.GroupKey, len(options.Members))
-	members := make(map[raftmember.GroupKey]ownerMember, len(options.Members))
+	members := newOwnerMemberTable(len(options.Members))
 	for index, identity := range options.Members {
 		group := identity.Group
 		if group == (raftmember.GroupKey{}) {
@@ -599,10 +746,9 @@ func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) 
 			options.CommandFences[index].RelationManifestDigest != identity.RelationManifestDigest {
 			return nil, ErrInvalidOwner
 		}
-		if _, duplicate := seen[group]; duplicate {
+		if members.has(group) {
 			return nil, ErrInvalidOwner
 		}
-		seen[group] = struct{}{}
 		groups[index] = group
 		var source ReadSource
 		if len(options.ReadSources) != 0 {
@@ -612,8 +758,12 @@ func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) 
 		if len(options.TransactionRecoverySources) != 0 {
 			recovery = options.TransactionRecoverySources[index]
 		}
-		members[group] = ownerMember{identity: identity, command: options.CommandFences[index],
-			read: source, recovery: recovery, generation: &ownerGeneration{}, pointReadSlot: options.pointReadSlots[group]}
+		var pointSlot *pointReadViewSlot
+		if len(options.pointReadSlots) != 0 {
+			pointSlot = options.pointReadSlots[index]
+		}
+		members.put(group, ownerMember{identity: identity, command: options.CommandFences[index],
+			read: source, recovery: recovery, generation: &ownerGeneration{}, pointReadSlot: pointSlot})
 	}
 	return &Owner{
 		registry: options.Registry, host: host, groups: groups, members: members,
@@ -625,7 +775,7 @@ func newOwner(options Options, host ownerHost, allowEmpty bool) (*Owner, error) 
 		done:           make(chan struct{}),
 		transferNotify: make(chan struct{}, 1),
 		wakeAllNotify:  make(chan struct{}, 1),
-		pendingReads:   make(map[[16]byte]*readDelivery, limits.MaxPendingReadItems),
+		pendingReads:   newPendingReadTable(limits.MaxPendingReadItems),
 	}, nil
 }
 

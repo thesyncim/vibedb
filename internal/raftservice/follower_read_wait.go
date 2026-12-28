@@ -40,7 +40,7 @@ func (owner *Owner) ParkedFollowerReads() int {
 // pendingReadOccupancy is every owner-retained read waiting for a quorum
 // barrier or for local apply.
 func (owner *Owner) pendingReadOccupancy() int {
-	return len(owner.pendingReads) + owner.sharedReadWaiterCount + int(owner.parkedReadItems.Load())
+	return owner.pendingReads.len + owner.sharedReadWaiterCount + int(owner.parkedReadItems.Load())
 }
 
 // pendingReadSlotsFull reports whether no further read may be retained.
@@ -73,10 +73,17 @@ func (owner *Owner) parkFollowerRead(
 	delivery.minimumApplied = minimumApplied
 	delivery.generation = member.generation
 	delivery.serving = serving
+	delivery.nextShared = nil
 	if idx := owner.findParkedReads(group); idx >= 0 {
-		owner.parkedReads[idx].waiters = append(owner.parkedReads[idx].waiters, delivery)
+		pg := &owner.parkedReads[idx]
+		if pg.tail != nil {
+			pg.tail.nextShared = delivery
+		} else {
+			pg.head = delivery
+		}
+		pg.tail = delivery
 	} else {
-		owner.parkedReads = append(owner.parkedReads, parkedReadGroup{group: group, waiters: []*readDelivery{delivery}})
+		owner.parkedReads = append(owner.parkedReads, parkedReadGroup{group: group, head: delivery, tail: delivery})
 	}
 	owner.parkedReadItems.Add(1)
 }
@@ -90,11 +97,11 @@ func (owner *Owner) settleParkedReads(group raftmember.GroupKey) {
 	if idx < 0 {
 		return
 	}
-	waiters := owner.parkedReads[idx].waiters
-	if len(waiters) == 0 {
+	pg := &owner.parkedReads[idx]
+	if pg.head == nil {
 		return
 	}
-	member, found := owner.members[group]
+	member, found := owner.members.get(group)
 	var (
 		status    raftmember.RuntimeStatus
 		statusErr error
@@ -102,17 +109,26 @@ func (owner *Owner) settleParkedReads(group raftmember.GroupKey) {
 	if found {
 		status, statusErr = owner.host.Status(group)
 	}
-	kept := waiters[:0]
-	for _, delivery := range waiters {
+	var keptHead, keptTail *readDelivery
+	for delivery := pg.head; delivery != nil; {
+		next := delivery.nextShared
+		delivery.nextShared = nil
 		// An abandoned delivery is never recycled into the pool, so its state
 		// remains readable; a settled one was already removed from this list.
 		if delivery.state.Load() != readDeliveryPending {
 			owner.parkedReadItems.Add(-1)
+			delivery = next
 			continue
 		}
 		reply, settle := owner.parkedReadOutcome(delivery, member, found, status, statusErr)
 		if !settle {
-			kept = append(kept, delivery)
+			if keptTail != nil {
+				keptTail.nextShared = delivery
+			} else {
+				keptHead = delivery
+			}
+			keptTail = delivery
+			delivery = next
 			continue
 		}
 		// Decrement before waking the caller so ParkedFollowerReads reflects
@@ -123,9 +139,10 @@ func (owner *Owner) settleParkedReads(group raftmember.GroupKey) {
 		if !owner.settleReadDelivery(delivery, reply) && reply.read.generation != nil {
 			reply.read.generation.release()
 		}
+		delivery = next
 	}
-	clear(waiters[len(kept):])
-	owner.parkedReads[idx].waiters = kept
+	pg.head = keptHead
+	pg.tail = keptTail
 }
 
 func (owner *Owner) parkedReadOutcome(
@@ -182,15 +199,19 @@ func (owner *Owner) failParkedReads(group raftmember.GroupKey, err error) {
 	if idx < 0 {
 		return
 	}
-	waiters := owner.parkedReads[idx].waiters
+	head := owner.parkedReads[idx].head
 	last := len(owner.parkedReads) - 1
 	owner.parkedReads[idx] = owner.parkedReads[last]
 	owner.parkedReads[last] = parkedReadGroup{}
 	owner.parkedReads = owner.parkedReads[:last]
-	owner.parkedReadItems.Add(-int64(len(waiters)))
+	count := int64(0)
 	reply := ownerReply{err: err}
-	for _, delivery := range waiters {
+	for delivery := head; delivery != nil; {
+		next := delivery.nextShared
+		delivery.nextShared = nil
+		count++
 		owner.settleReadDelivery(delivery, reply)
+		delivery = next
 	}
-	clear(waiters)
+	owner.parkedReadItems.Add(-count)
 }

@@ -80,7 +80,7 @@ func (owner *Owner) resetClosedTimestamp(_ raftmember.GroupKey, member *ownerMem
 // current term has not applied, no other is proposed. A refused proposal
 // leaves nothing in flight, so the next demand retries.
 func (owner *Owner) noteStaleReadDemand(group raftmember.GroupKey, status raftmember.RuntimeStatus) {
-	member, found := owner.members[group]
+	member, found := owner.members.get(group)
 	if !found || member.state != memberServing || member.generation == nil || !member.generation.active() ||
 		status.MemberID != member.identity.MemberID || status.LeaderID != member.identity.MemberID ||
 		status.RaftState != raft.StateLeader || status.LeadTransferee != 0 || status.Term == 0 {
@@ -126,7 +126,7 @@ func (owner *Owner) closedTimestampAheadOfWall(closed hlc.Timestamp) bool {
 // observeClosedTimestampTurn retires the group's tick once it applied or its
 // term ended. It runs only while some member has a tick in flight.
 func (owner *Owner) observeClosedTimestampTurn(group raftmember.GroupKey) {
-	member, found := owner.members[group]
+	member, found := owner.members.get(group)
 	if !found || !member.closedTimestampWork() {
 		return
 	}

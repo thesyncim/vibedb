@@ -42,7 +42,7 @@ func (owner *Owner) ensureServingFencePermit(
 		return nil
 	}
 	key := group.Identity.Group
-	member, found := owner.members[key]
+	member, found := owner.members.get(key)
 	if !found || member.generation == nil {
 		return nil
 	}
@@ -60,7 +60,7 @@ func (owner *Owner) ensureServingFencePermit(
 		member.permit.revoke()
 	}
 	member.permit = &servingFencePermit{fence: fence, generation: member.generation}
-	owner.members[key] = member
+	owner.members.put(key, member)
 	owner.publishPointReadView(key, member, member.permit)
 	return member.permit
 }
@@ -77,14 +77,14 @@ func (owner *Owner) revokeServingFencePermit(group raftmember.GroupKey) {
 	// fenced, so it fails now rather than waiting for apply that may never
 	// come on this member.
 	owner.failParkedReads(group, ErrServingFence)
-	member, found := owner.members[group]
+	member, found := owner.members.get(group)
 	if !found {
 		return
 	}
 	if member.permit != nil {
 		member.permit.revoke()
 		member.permit = nil
-		owner.members[group] = member
+		owner.members.put(group, member)
 	}
 	if member.pointReadSlot != nil {
 		member.pointReadSlot.value.Store(nil)
@@ -98,11 +98,14 @@ func (owner *Owner) revokeAllServingFencePermits() {
 	if owner == nil {
 		return
 	}
-	for group, member := range owner.members {
+	for i := range owner.members.slots {
+		if !owner.members.slots[i].occupied {
+			continue
+		}
+		member := &owner.members.slots[i].val
 		if member.permit != nil {
 			member.permit.revoke()
 			member.permit = nil
-			owner.members[group] = member
 		}
 		if member.pointReadSlot != nil {
 			member.pointReadSlot.value.Store(nil)
@@ -118,7 +121,7 @@ func (owner *Owner) storeOwnerMember(group raftmember.GroupKey, next ownerMember
 	if owner == nil {
 		return
 	}
-	if current, found := owner.members[group]; found {
+	if current, found := owner.members.get(group); found {
 		if current.pointReadSlot != nil {
 			// A live route owns exactly one slot. Even a stale assembled member
 			// carrying another pointer must not replace it while the group stays
@@ -132,6 +135,7 @@ func (owner *Owner) storeOwnerMember(group raftmember.GroupKey, next ownerMember
 			// A stale local ownerMember copy must not restore a capability
 			// which an earlier explicit revoke cleared from the map.
 			next.permit = current.permit
+			next.inflightBarrier = current.inflightBarrier
 		} else {
 			current.permit.revoke()
 			if current.pointReadSlot != nil {
@@ -143,7 +147,7 @@ func (owner *Owner) storeOwnerMember(group raftmember.GroupKey, next ownerMember
 			next.permit = nil
 		}
 	}
-	owner.members[group] = next
+	owner.members.put(group, next)
 }
 
 func (owner *Owner) publishPointReadView(

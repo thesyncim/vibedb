@@ -45,47 +45,53 @@ func TestReadLinearizablePointIntoZeroAlloc(t *testing.T) {
 	}
 }
 
-func TestSharedBarrierSlicePoolZeroAllocAndBoundedCap(t *testing.T) {
-	owner := &Owner{}
+func TestPendingReadTableSharedWaitersZeroAlloc(t *testing.T) {
+	var table pendingReadTable
+	table.grow(16)
+	var key [16]byte
+	key[8] = 1
+	primary := &readDelivery{}
+	waiterA := &readDelivery{}
+	waiterB := &readDelivery{}
 
-	// Warm one slice in pool and verify zero-alloc steady reuse.
-	s := owner.acquireSharedBarrierSlice()
-	owner.releaseSharedBarrierSlice(s)
 	if !raceEnabled {
 		allocs := testing.AllocsPerRun(1000, func() {
-			batch := owner.acquireSharedBarrierSlice()
-			owner.releaseSharedBarrierSlice(batch)
+			table.put(key, primary)
+			if !table.addWaiter(key, waiterA) || !table.addWaiter(key, waiterB) {
+				t.Fatal("addWaiter failed")
+			}
+			gotPrimary, waiters, ok := table.take(key)
+			if !ok || gotPrimary != primary {
+				t.Fatal("take returned wrong primary")
+			}
+			count := 0
+			for w := waiters; w != nil; {
+				next := w.nextShared
+				w.nextShared = nil
+				count++
+				w = next
+			}
+			if count != 2 {
+				t.Fatalf("waiter count = %d, want 2", count)
+			}
 		})
 		if allocs != 0 {
-			t.Fatalf("acquire/releaseSharedBarrierSlice allocs/op = %.1f, want 0", allocs)
+			t.Fatalf("pendingReadTable shared waiter allocs/op = %.1f, want 0", allocs)
 		}
-	}
-
-	// Oversized slice (> maxSharedBarrierSlicePoolCap) must not be pinned in pool.
-	oversized := make([]*readDelivery, 4, maxSharedBarrierSlicePoolCap*4)
-	dummy := &readDelivery{}
-	for i := range oversized {
-		oversized[i] = dummy
-	}
-	owner.sharedBarrierSlicePool = owner.sharedBarrierSlicePool[:0]
-	owner.releaseSharedBarrierSlice(oversized)
-	if len(owner.sharedBarrierSlicePool) != 0 {
-		t.Fatalf("pool retained oversized slice of cap %d", cap(owner.sharedBarrierSlicePool[0]))
-	}
-	// Released elements must be scrubbed to avoid pinning readDelivery pointers.
-	for i := range oversized {
-		if oversized[i] != nil {
-			t.Fatalf("oversized[%d] was not cleared on release", i)
+	} else {
+		table.put(key, primary)
+		if !table.addWaiter(key, waiterA) || !table.addWaiter(key, waiterB) {
+			t.Fatal("addWaiter failed")
 		}
-	}
-
-	// Releasing more slices than maxSharedBarrierSlicePoolSize must remain strictly capped.
-	for range maxSharedBarrierSlicePoolSize * 2 {
-		owner.releaseSharedBarrierSlice(make([]*readDelivery, 2, sharedBarrierSliceInitCap))
-	}
-	if len(owner.sharedBarrierSlicePool) != maxSharedBarrierSlicePoolSize {
-		t.Fatalf("pool len = %d, want capped at %d",
-			len(owner.sharedBarrierSlicePool), maxSharedBarrierSlicePoolSize)
+		gotPrimary, waiters, ok := table.take(key)
+		if !ok || gotPrimary != primary || table.len != 0 {
+			t.Fatalf("take mismatch ok=%t len=%d", ok, table.len)
+		}
+		for w := waiters; w != nil; {
+			next := w.nextShared
+			w.nextShared = nil
+			w = next
+		}
 	}
 }
 

@@ -202,16 +202,15 @@ func newReadAuthorityOwnerFixture(t testing.TB) readAuthorityOwnerFixture {
 	generation := &ownerGeneration{}
 	metrics := new(ProgressMetrics)
 	owner := &Owner{host: host, state: ownerRunning, ingress: make(chan ownerRequest, 4),
-		members: map[raftmember.GroupKey]ownerMember{group: {
+		members: ownerMembersWith(group, ownerMember{
 			identity: raftmember.RuntimeIdentity{Group: group, AllocationGeneration: 3,
 				MemberID: 2, StoreID: [16]byte{3}, NodeIncarnation: 4,
 				RelationManifestDigest: [32]byte{4}},
 			command: fence.Command, read: source, generation: generation,
-		}},
+		}),
 		limits: Limits{MaxIngressItems: 4, MaxIngressBytes: 1 << 20,
 			MaxPendingReadItems: 2, MaxPendingReadBytes: 1 << 30},
-		pendingReads: make(map[[16]byte]*readDelivery),
-		metrics:      metrics,
+		metrics: metrics,
 	}
 	done := make(chan struct{})
 	handled := make(chan struct{}, 32)
@@ -225,11 +224,11 @@ func newReadAuthorityOwnerFixture(t testing.TB) readAuthorityOwnerFixture {
 				// fixture only needs to keep servicing a possible bounded retry.
 			}
 			if request.kind == requestReadLinear && request.read.delivery != nil {
-				if len(owner.pendingReads) == 0 {
+				if owner.pendingReads.len == 0 {
 					handled <- struct{}{}
 					continue
 				}
-				if _, pending := owner.pendingReads[request.read.delivery.context]; !pending {
+				if pending := owner.pendingReads.has(request.read.delivery.context); !pending {
 					handled <- struct{}{}
 					continue
 				}
@@ -291,7 +290,7 @@ func readAuthorityTestToken(group raftmember.GroupKey) raftauthority.AuthorityTo
 func TestServingFencePermitCachesOneServingEpochAndRevokesOneWay(t *testing.T) {
 	fixture := newReadAuthorityOwnerFixture(t)
 	defer fixture.close()
-	member := fixture.owner.members[fixture.group]
+	member, _ := fixture.owner.members.get(fixture.group)
 	serving := ServingState{
 		Identity: member.identity, Command: member.command, Status: fixture.host.status,
 	}
@@ -302,7 +301,7 @@ func TestServingFencePermitCachesOneServingEpochAndRevokesOneWay(t *testing.T) {
 			first != nil && first.valid(fixture.fence, fixture.generation))
 	}
 	fixture.owner.revokeServingFencePermit(fixture.group)
-	if first.valid(fixture.fence, fixture.generation) || fixture.owner.members[fixture.group].permit != nil {
+	if first.valid(fixture.fence, fixture.generation) || func() *servingFencePermit { m, _ := fixture.owner.members.get(fixture.group); return m.permit }() != nil {
 		t.Fatal("revocation left the cached serving permit usable")
 	}
 	third := fixture.owner.ensureServingFencePermit(serving)
@@ -315,7 +314,7 @@ func TestServingFencePermitCachesOneServingEpochAndRevokesOneWay(t *testing.T) {
 func TestServingFencePermitPublicationAndQuiesceEdgesDoNotRevive(t *testing.T) {
 	fixture := newReadAuthorityOwnerFixture(t)
 	defer fixture.close()
-	member := fixture.owner.members[fixture.group]
+	member, _ := fixture.owner.members.get(fixture.group)
 	serving := ServingState{
 		Identity: member.identity, Command: member.command, Status: fixture.host.status,
 	}
@@ -327,12 +326,12 @@ func TestServingFencePermitPublicationAndQuiesceEdgesDoNotRevive(t *testing.T) {
 	// A metadata-only publication keeps the cached epoch capability. A changed
 	// command fence revokes it before the replacement is published.
 	fixture.owner.storeOwnerMember(fixture.group, member)
-	if fixture.owner.members[fixture.group].permit != old {
+	if func() *servingFencePermit { m, _ := fixture.owner.members.get(fixture.group); return m.permit }() != old {
 		t.Fatal("unchanged member publication replaced its permit")
 	}
 	member.command.RouteGeneration++
 	fixture.owner.storeOwnerMember(fixture.group, member)
-	if old.valid(fixture.fence, fixture.generation) || fixture.owner.members[fixture.group].permit != nil {
+	if old.valid(fixture.fence, fixture.generation) || func() *servingFencePermit { m, _ := fixture.owner.members.get(fixture.group); return m.permit }() != nil {
 		t.Fatal("command-fence publication revived the old permit")
 	}
 
@@ -362,7 +361,7 @@ func TestServingFencePermitPublicationAndQuiesceEdgesDoNotRevive(t *testing.T) {
 func TestOwnerQuiesceFailedPinsRevokesServingPermitBeforeTransition(t *testing.T) {
 	fixture := newReadAuthorityOwnerFixture(t)
 	defer fixture.close()
-	member := fixture.owner.members[fixture.group]
+	member, _ := fixture.owner.members.get(fixture.group)
 	serving := ServingState{
 		Identity: member.identity, Command: member.command, Status: fixture.host.status,
 	}
@@ -422,7 +421,7 @@ func TestOwnerQuiesceFailedPinsRevokesServingPermitBeforeTransition(t *testing.T
 			fixture.generation.pinCount(), fixture.generation.isQuiescing())
 	}
 	if old.valid(fixture.fence, fixture.generation) ||
-		fixture.owner.members[fixture.group].permit != nil {
+		func() *servingFencePermit { m, _ := fixture.owner.members.get(fixture.group); return m.permit }() != nil {
 		t.Fatal("failed quiesce revived or retained the old serving permit")
 	}
 	if host.quiesceCalls != 0 {
@@ -713,14 +712,14 @@ func TestOwnerLinearizablePointCutRejectsGenerationFenceChanges(t *testing.T) {
 			fixture.generation.fence()
 		}, wantErr: ErrServingFence, wantReadIndexes: 1, wantCalls: 1},
 		{name: "command fence changed", mutate: func(fixture readAuthorityOwnerFixture) {
-			member := fixture.owner.members[fixture.group]
+			member, _ := fixture.owner.members.get(fixture.group)
 			member.command.RouteGeneration++
-			fixture.owner.members[fixture.group] = member
+			fixture.owner.members.put(fixture.group, member)
 		}, wantErr: ErrServingFence, wantReadIndexes: 0, wantCalls: 1},
 		{name: "generation replaced", mutate: func(fixture readAuthorityOwnerFixture) {
-			member := fixture.owner.members[fixture.group]
+			member, _ := fixture.owner.members.get(fixture.group)
 			member.generation = &ownerGeneration{}
-			fixture.owner.members[fixture.group] = member
+			fixture.owner.members.put(fixture.group, member)
 		}, wantValue: "value", wantReadIndexes: 1, wantCalls: 2},
 	}
 	for _, test := range tests {
@@ -758,7 +757,7 @@ func TestOwnerLinearizablePointCutRejectsGenerationFenceChanges(t *testing.T) {
 			if readIndexes != test.wantReadIndexes || validations != 0 || calls != test.wantCalls {
 				t.Fatalf("readIndexes=%d validations=%d sourceCalls=%d", readIndexes, validations, calls)
 			}
-			currentGeneration := fixture.owner.members[fixture.group].generation
+			currentGeneration := func() *ownerGeneration { m, _ := fixture.owner.members.get(fixture.group); return m.generation }()
 			if fixture.owner.pendingReadItems.Load() != 0 || fixture.owner.pendingReadBytes.Load() != 0 ||
 				fixture.generation.pinCount() != 0 || currentGeneration == nil ||
 				currentGeneration.pinCount() != 0 {
@@ -870,9 +869,9 @@ func newConcurrentAuthorityFastCut(
 	// Keep that unbounded test history out of the measured read path.
 	src := &zeroAllocAuthorityPointSource{result: fixture.source.point}
 	src.result.Value = payload
-	member := fixture.owner.members[fixture.group]
+	member, _ := fixture.owner.members.get(fixture.group)
 	member.read = src
-	fixture.owner.members[fixture.group] = member
+	fixture.owner.members.put(fixture.group, member)
 	var cut LinearizablePointReadCut
 	if err := fixture.owner.ReadLinearizablePointInto(t.Context(), LinearizablePointReadRequest{
 		Fence: fixture.fence, Capability: serviceauthz.CapabilityDataRead,

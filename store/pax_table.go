@@ -83,9 +83,9 @@ type PAXTableStats struct {
 type PAXSnapshot struct {
 	schema     []PAXColSpec
 	pkCol      int
-	sealed     []*paxblock.Block // immutable compressed PAX1 blocks
-	sealedOffs []int             // prefix sums: len == len(sealed)+1
-	hot        *paxblock.Block   // cloned hot tail snapshot, or nil
+	sealed     []paxblock.Block // immutable compressed PAX1 blocks
+	sealedOffs []int            // prefix sums: len == len(sealed)+1
+	hot        *paxblock.Block  // cloned hot tail snapshot, or nil
 	sealedRows int
 	totalRows  int
 	stats      PAXTableStats
@@ -109,7 +109,7 @@ type PAXTable struct {
 	blockRows int
 
 	mu             sync.RWMutex
-	sealed         []*paxblock.Block
+	sealed         []paxblock.Block
 	sealedOffs     []int
 	hot            *paxblock.Block
 	sealScratch    paxblock.SealScratch
@@ -413,12 +413,12 @@ func (t *PAXTable) sealHotLocked() error {
 	}
 	// Load ONLY the compressed PAX1 frame into the immutable sealed block so
 	// uncompressed hot arrays are reclaimed immediately when t.hot.Reset runs.
-	sealedBlk := new(paxblock.Block)
-	if err := paxblock.LoadRawSealedBlock(raw, sealedBlk); err != nil {
+	var sealedBlk paxblock.Block
+	if err := paxblock.LoadRawSealedBlock(raw, &sealedBlk); err != nil {
 		return err
 	}
 
-	nextSealed := make([]*paxblock.Block, len(t.sealed)+1)
+	nextSealed := make([]paxblock.Block, len(t.sealed)+1)
 	copy(nextSealed, t.sealed)
 	nextSealed[len(t.sealed)] = sealedBlk
 

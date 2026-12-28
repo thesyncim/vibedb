@@ -171,7 +171,7 @@ func (owner *Owner) handleInbound(request ownerRequest, reply *ownerReply) {
 	release := request.inbound.ControlRelease()
 	if request.inbound.Group != request.group || inboundPayloadCount(request.inbound) != 1 {
 		reply.err = ErrInvalidOwner
-	} else if member, found := owner.members[request.group]; found &&
+	} else if member, found := owner.members.get(request.group); found &&
 		member.generation.isQuiescing() {
 		// The authenticated transport has already transferred ownership.
 		// Deliberately discard ordinary Raft traffic while the committed
@@ -218,7 +218,7 @@ func (owner *Owner) handleInbound(request ownerRequest, reply *ownerReply) {
 }
 
 func (owner *Owner) handleStatus(request ownerRequest, reply *ownerReply) {
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found {
 		reply.err = multiraft.ErrGroupNotFound
 		return
@@ -240,7 +240,9 @@ func (owner *Owner) handleStatus(request ownerRequest, reply *ownerReply) {
 		reply.err = fenceErr
 		if fenceErr == nil {
 			reply.err = owner.syncCommandFenceFromSnapshot(request.group, publication, fence)
-			reply.state.Command = owner.members[request.group].command
+			if m, ok := owner.members.get(request.group); ok {
+				reply.state.Command = m.command
+			}
 		}
 	}
 }
@@ -250,7 +252,7 @@ func (owner *Owner) handleReplicaObservation(request ownerRequest, reply *ownerR
 		reply.err = ErrInvalidOwner
 		return
 	}
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found {
 		reply.err = multiraft.ErrGroupNotFound
 		return
@@ -289,7 +291,7 @@ func (owner *Owner) handleReplicaHealthObservation(request ownerRequest, reply *
 		reply.err = ErrInvalidOwner
 		return
 	}
-	member, found := owner.members[request.group]
+	member, found := owner.members.get(request.group)
 	if !found {
 		reply.err = multiraft.ErrGroupNotFound
 		return

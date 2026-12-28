@@ -64,7 +64,7 @@ func TestSplitSourceLeadershipRequiresExactLeaderAndExistingVoter(t *testing.T) 
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			host := &splitLeadershipHost{publication: raftmodel.Publication{ReplicaSetVersion: 1, ConfState: &pb.ConfState{Voters: []uint64{1, 2, 3}}}, status: raftmember.RuntimeStatus{MemberID: 1, LeaderID: 1, Term: 2}}
-			owner := &Owner{host: host, members: map[raftmember.GroupKey]ownerMember{fence.Group: {identity: raftmember.RuntimeIdentity{Group: fence.Group, AllocationGeneration: 1, MemberID: 1, StoreID: fence.StoreID, NodeIncarnation: 1}, command: fence.Command}}}
+			owner := &Owner{host: host, members: ownerMembersWith(fence.Group, ownerMember{identity: raftmember.RuntimeIdentity{Group: fence.Group, AllocationGeneration: 1, MemberID: 1, StoreID: fence.StoreID, NodeIncarnation: 1}, command: fence.Command})}
 			attempt := fence
 			if test.mutate != nil {
 				test.mutate(host, &attempt)

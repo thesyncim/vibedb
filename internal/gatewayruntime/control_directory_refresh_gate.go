@@ -18,7 +18,8 @@ import (
 type controlRefreshGate struct {
 	mu      sync.Mutex
 	held    bool
-	waiters []*controlRefreshWaiter
+	nextID  uint64
+	waiters []controlRefreshWaiter
 	// started counts refresh rounds that obtained ownership; covered is the
 	// highest such round that completed successfully.
 	started uint64
@@ -26,8 +27,8 @@ type controlRefreshGate struct {
 }
 
 type controlRefreshWaiter struct {
-	ready   chan struct{}
-	granted bool
+	id    uint64
+	ready chan struct{}
 }
 
 // controlRefreshTicket is ownership of one refresh round. Release must be
@@ -55,16 +56,17 @@ func (gate *controlRefreshGate) acquire(ctx context.Context) (controlRefreshTick
 		gate.mu.Unlock()
 		return controlRefreshTicket{gate: gate, round: round}, true, nil
 	}
-	waiter := &controlRefreshWaiter{ready: make(chan struct{})}
-	gate.waiters = append(gate.waiters, waiter)
+	gate.nextID++
+	id := gate.nextID
+	ready := make(chan struct{})
+	gate.waiters = append(gate.waiters, controlRefreshWaiter{id: id, ready: ready})
 	gate.mu.Unlock()
 
 	select {
-	case <-waiter.ready:
+	case <-ready:
 	case <-ctx.Done():
 		gate.mu.Lock()
-		if !waiter.granted {
-			gate.removeWaiterLocked(waiter)
+		if gate.removeWaiterLocked(id) {
 			gate.mu.Unlock()
 			return controlRefreshTicket{}, false, context.Cause(ctx)
 		}
@@ -103,17 +105,23 @@ func (gate *controlRefreshGate) handOffLocked() {
 		return
 	}
 	next := gate.waiters[0]
-	gate.waiters[0] = nil
+	gate.waiters[0] = controlRefreshWaiter{}
 	gate.waiters = gate.waiters[1:]
-	next.granted = true
+	if len(gate.waiters) == 0 {
+		gate.waiters = nil
+	}
 	close(next.ready)
 }
 
-func (gate *controlRefreshGate) removeWaiterLocked(waiter *controlRefreshWaiter) {
-	for index, candidate := range gate.waiters {
-		if candidate == waiter {
-			gate.waiters = append(gate.waiters[:index], gate.waiters[index+1:]...)
-			return
+func (gate *controlRefreshGate) removeWaiterLocked(id uint64) bool {
+	for index := range gate.waiters {
+		if gate.waiters[index].id == id {
+			copy(gate.waiters[index:], gate.waiters[index+1:])
+			last := len(gate.waiters) - 1
+			gate.waiters[last] = controlRefreshWaiter{}
+			gate.waiters = gate.waiters[:last]
+			return true
 		}
 	}
+	return false
 }

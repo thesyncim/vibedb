@@ -148,14 +148,16 @@ func OpenTailBatchWithWorkspace(
 		wireOperations: raw[tailBatchWireHeaderBytes : len(raw)-sha256.Size : len(raw)-sha256.Size],
 		wireEncoded:    true, translated: true,
 	}
-	digests := []*[sha256.Size]byte{
-		&batch.PlanDigest, &batch.PlacementDigest, &batch.TranslationDigest, &batch.Digest,
-		&batch.PreviousEntryDigest, &batch.EntryDigest, &batch.BeforeDataChainDigest,
-		&batch.AfterDataChainDigest, &batch.SourceBaseDigest, &batch.ChildBaseDigest,
-	}
-	for index, digest := range digests {
-		copy(digest[:], raw[112+index*sha256.Size:112+(index+1)*sha256.Size])
-	}
+	copy(batch.PlanDigest[:], raw[112:144])
+	copy(batch.PlacementDigest[:], raw[144:176])
+	copy(batch.TranslationDigest[:], raw[176:208])
+	copy(batch.Digest[:], raw[208:240])
+	copy(batch.PreviousEntryDigest[:], raw[240:272])
+	copy(batch.EntryDigest[:], raw[272:304])
+	copy(batch.BeforeDataChainDigest[:], raw[304:336])
+	copy(batch.AfterDataChainDigest[:], raw[336:368])
+	copy(batch.SourceBaseDigest[:], raw[368:400])
+	copy(batch.ChildBaseDigest[:], raw[400:432])
 	if !validTailBatchWireIdentity(batch) {
 		return TailBatch{}, ErrTailBatchWire
 	}

@@ -67,10 +67,10 @@ func newClosedTSTestFixture(t testing.TB) *closedTSTestFixture {
 	}
 	owner := &Owner{
 		host: host, groups: []raftmember.GroupKey{group},
-		members: map[raftmember.GroupKey]ownerMember{group: {
+		members: ownerMembersWith(group, ownerMember{
 			identity: raftmember.RuntimeIdentity{Group: group, MemberID: 1},
 			state:    memberServing, generation: &ownerGeneration{},
-		}},
+		}),
 	}
 	return &closedTSTestFixture{owner: owner, host: host, group: group}
 }
@@ -80,7 +80,7 @@ func (fixture *closedTSTestFixture) demand() {
 }
 
 func (fixture *closedTSTestFixture) inFlight() bool {
-	return fixture.owner.members[fixture.group].closedTimestampWork()
+	return func() bool { m, _ := fixture.owner.members.get(fixture.group); return m.closedTimestampWork() }()
 }
 
 // TestStaleReadDemandProposesOneClockTickAtATime: a demand proposes a tick;
@@ -119,9 +119,9 @@ func TestStaleReadDemandProposesOneClockTickAtATime(t *testing.T) {
 	if fixture.host.ticks != 3 {
 		t.Fatalf("ticks=%d, want a new tick in the new term", fixture.host.ticks)
 	}
-	member := fixture.owner.members[fixture.group]
+	member, _ := fixture.owner.members.get(fixture.group)
 	fixture.owner.resetClosedTimestamp(fixture.group, &member)
-	fixture.owner.members[fixture.group] = member
+	fixture.owner.members.put(fixture.group, member)
 	if member.closedTimestampWork() || fixture.owner.closedTimestampWork != 0 {
 		t.Fatal("reset left a tick in flight")
 	}
@@ -191,11 +191,13 @@ func TestStaleReadDemandTicksOnlyOnAServingLeader(t *testing.T) {
 		},
 		"transfer": func(fixture *closedTSTestFixture) { fixture.host.status.LeadTransferee = 2 },
 		"retiring": func(fixture *closedTSTestFixture) {
-			member := fixture.owner.members[fixture.group]
+			member, _ := fixture.owner.members.get(fixture.group)
 			member.state = memberRetiring
-			fixture.owner.members[fixture.group] = member
+			fixture.owner.members.put(fixture.group, member)
 		},
-		"fenced": func(fixture *closedTSTestFixture) { fixture.owner.members[fixture.group].generation.fence() },
+		"fenced": func(fixture *closedTSTestFixture) {
+			func() { m, _ := fixture.owner.members.get(fixture.group); m.generation.fence() }()
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fixture := newClosedTSTestFixture(t)

@@ -13,7 +13,7 @@ import (
 
 type registrySnap struct {
 	index bytemap.Table[uint32]
-	exts  []*Extension
+	exts  []Extension
 }
 
 // Registry holds compile-time registered Extension descriptors.
@@ -145,16 +145,16 @@ func (r *Registry) Register(ext *Extension) error {
 		n = len(cur.exts)
 	}
 	next := &registrySnap{
-		exts: make([]*Extension, n+1),
+		exts: make([]Extension, n+1),
 	}
 	next.index.Reserve(n + 1)
 	if cur != nil {
 		copy(next.exts, cur.exts)
-		for i, e := range cur.exts {
-			next.index.PutString(e.Name, uint32(i))
+		for i := range cur.exts {
+			next.index.PutString(cur.exts[i].Name, uint32(i))
 		}
 	}
-	next.exts[n] = &cp
+	next.exts[n] = cp
 	next.index.PutString(name, uint32(n))
 	r.snap.Store(next)
 	return nil
@@ -164,17 +164,25 @@ func (r *Registry) loadSnap() *registrySnap {
 	return r.snap.Load()
 }
 
-// Get looks up a registered extension by name (case-insensitive) without locks.
-func (r *Registry) Get(name string) (*Extension, bool) {
+func (r *Registry) lookupIndex(name string) (*registrySnap, uint32, bool) {
 	if r == nil || len(name) == 0 {
-		return nil, false
+		return nil, 0, false
 	}
 	snap := r.loadSnap()
 	if snap == nil || len(snap.exts) == 0 {
-		return nil, false
+		return nil, 0, false
 	}
-	if idx, ok := lookupName(&snap.index, name); ok {
-		return snap.exts[idx], true
+	idx, ok := lookupName(&snap.index, name)
+	if !ok {
+		return nil, 0, false
+	}
+	return snap, idx, true
+}
+
+// Get looks up a registered extension by name (case-insensitive) without locks.
+func (r *Registry) Get(name string) (*Extension, bool) {
+	if snap, idx, ok := r.lookupIndex(name); ok {
+		return &snap.exts[idx], true
 	}
 	return nil, false
 }
@@ -189,7 +197,9 @@ func (r *Registry) List() []*Extension {
 		return nil
 	}
 	out := make([]*Extension, len(snap.exts))
-	copy(out, snap.exts)
+	for i := range snap.exts {
+		out[i] = &snap.exts[i]
+	}
 	slices.SortFunc(out, func(a, b *Extension) int {
 		return strings.Compare(a.Name, b.Name)
 	})
@@ -209,12 +219,12 @@ func (r *Registry) Clone() *Registry {
 		return clone
 	}
 	cp := &registrySnap{
-		exts: make([]*Extension, len(cur.exts)),
+		exts: make([]Extension, len(cur.exts)),
 	}
 	copy(cp.exts, cur.exts)
 	cp.index.Reserve(len(cur.exts))
-	for i, e := range cur.exts {
-		cp.index.PutString(e.Name, uint32(i))
+	for i := range cur.exts {
+		cp.index.PutString(cur.exts[i].Name, uint32(i))
 	}
 	clone.snap.Store(cp)
 	return clone

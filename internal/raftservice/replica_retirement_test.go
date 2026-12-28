@@ -147,7 +147,7 @@ func provenRetirementOwner(t *testing.T) (*Owner, *retirementHost, ownerRequest,
 	member.command.RouteGeneration--
 	authority := &membershipTestAuthority{grant: grant, found: true}
 	owner := &Owner{host: host, authority: authority, groups: []raftmember.GroupKey{fence.Group},
-		members: map[raftmember.GroupKey]ownerMember{fence.Group: member}}
+		members: ownerMembersWith(fence.Group, member)}
 	return owner, host, ownerRequest{kind: requestReplicaRetirement, group: fence.Group, fence: fence,
 		operation: request.Operation, step: request.Step, sourceMember: request.SourceMember, targetMember: request.TargetMember,
 		retirementProof: &proof}, authority
@@ -158,20 +158,20 @@ func TestOwnerProvenRetirementClosesSourceWithoutRemovalApply(t *testing.T) {
 		owner, host, request, _ := provenRetirementOwner(t)
 		if staleSchema {
 			host.state.Binding.SchemaGeneration--
-			member := owner.members[request.group]
+			member, _ := owner.members.get(request.group)
 			member.command.SchemaGeneration--
 			member.command.RelationManifestDigest = [32]byte{98}
 			member.identity.RelationManifestDigest = member.command.RelationManifestDigest
-			owner.members[request.group] = member
+			owner.members.put(request.group, member)
 		}
-		if err := owner.validateReplicaRetirement(request); err != nil || host.removed || owner.members[request.group].state == memberRetiring {
+		if err := owner.validateReplicaRetirement(request); err != nil || host.removed || func() ownerMemberState { m, _ := owner.members.get(request.group); return m.state }() == memberRetiring {
 			t.Fatalf("proof preflight staleSchema=%t removed=%t err=%v", staleSchema, host.removed, err)
 		}
 		// Service has now durably recorded RetirementAuthorized. Source Raft
 		// remains on its original voting configuration and isolated higher term.
 		request.retirementProof, request.retirementAuthorized = nil, true
-		if err := owner.retireReplica(request); err != nil || !host.removed || len(owner.members) != 0 || len(owner.groups) != 0 {
-			t.Fatalf("retirement staleSchema=%t removed=%t remaining=%d err=%v", staleSchema, host.removed, len(owner.members), err)
+		if err := owner.retireReplica(request); err != nil || !host.removed || owner.members.len != 0 || len(owner.groups) != 0 {
+			t.Fatalf("retirement staleSchema=%t removed=%t remaining=%d err=%v", staleSchema, host.removed, owner.members.len, err)
 		}
 	}
 }
@@ -207,9 +207,9 @@ func TestOwnerProvenRetirementRejectsForeignOrNewerLocalState(t *testing.T) {
 			r.fence.NodeIncarnation++
 		}},
 		{"different current manifest", func(o *Owner, _ *retirementHost, r *ownerRequest, _ *membershipTestAuthority) {
-			member := o.members[r.group]
+			member, _ := o.members.get(r.group)
 			member.command.RelationManifestDigest[0]++
-			o.members[r.group] = member
+			o.members.put(r.group, member)
 		}},
 		{"different current grant", func(_ *Owner, _ *retirementHost, _ *ownerRequest, a *membershipTestAuthority) {
 			a.grant.MetadataEpoch++
@@ -219,8 +219,8 @@ func TestOwnerProvenRetirementRejectsForeignOrNewerLocalState(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			owner, host, request, authority := provenRetirementOwner(t)
 			test.change(owner, host, &request, authority)
-			if err := owner.retireReplica(request); err == nil || host.removed || len(owner.members) != 1 || owner.members[request.group].state == memberRetiring {
-				t.Fatalf("unsafe retirement removed=%t remaining=%d err=%v", host.removed, len(owner.members), err)
+			if err := owner.retireReplica(request); err == nil || host.removed || owner.members.len != 1 || func() ownerMemberState { m, _ := owner.members.get(request.group); return m.state }() == memberRetiring {
+				t.Fatalf("unsafe retirement removed=%t remaining=%d err=%v", host.removed, owner.members.len, err)
 			}
 		})
 	}

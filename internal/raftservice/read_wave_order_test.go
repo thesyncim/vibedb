@@ -94,14 +94,13 @@ func TestOwnerReadWaveFlushKeepsIngressOrderBehindHeldRequest(t *testing.T) {
 		}
 		owner := &Owner{
 			registry: registry, host: host, groups: []raftmember.GroupKey{group},
-			members: map[raftmember.GroupKey]ownerMember{group: {
+			members: ownerMembersWith(group, ownerMember{
 				identity: identity, command: command, generation: &ownerGeneration{},
 				read: &ownerTestReadSource{},
-			}},
+			}),
 			limits: Limits{MaxIngressItems: 4, MaxIngressBytes: 1 << 20,
 				MaxPendingReadItems: 4, MaxPendingReadBytes: 1 << 20},
 			ingress: make(chan ownerRequest, 4), ready: make(chan struct{}), done: make(chan struct{}),
-			pendingReads: make(map[[16]byte]*readDelivery),
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()

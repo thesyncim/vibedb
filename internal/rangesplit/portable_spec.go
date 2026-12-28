@@ -76,21 +76,21 @@ func OpenPortablePartitioner(raw []byte) (*Partitioner, error) {
 		target.ShardCount() < len(s.Children) {
 		return nil, errors.Join(err, ErrPortablePartitioner)
 	}
-	childIDs := make(map[distribution.ShardID]struct{}, len(s.Children))
+	var childIDs [autosplit.MaxSplitChildren]distribution.ShardID
 	for i, c := range s.Children {
 		if c.Retained != (uint8(i) == s.Retained) || !c.Range.Valid() || c.Shard == "" || len(c.Leaders) == 0 {
 			return nil, ErrPortablePartitioner
 		}
-		if _, dup := childIDs[c.Shard]; dup {
+		if slices.Contains(childIDs[:i], c.Shard) {
 			return nil, ErrPortablePartitioner
 		}
-		childIDs[c.Shard] = struct{}{}
+		childIDs[i] = c.Shard
 	}
 	base := make([]distribution.Shard, 0, target.ShardCount()-len(s.Children)+1)
 	inserted := false
 	for i := 0; i < target.ShardCount(); i++ {
 		sh, _ := target.ShardInfo(i)
-		if _, child := childIDs[sh.ID]; child {
+		if slices.Contains(childIDs[:len(s.Children)], sh.ID) {
 			if !inserted {
 				ret := s.Children[s.Retained]
 				base = append(base, distribution.Shard{ID: s.Source.Shard, AllocationGeneration: s.Source.AllocationGeneration, Range: s.Source.Range, Leaders: slices.Clone(ret.Leaders), Epoch: s.Source.OwnershipEpoch})

@@ -58,7 +58,7 @@ func (owners *ExecutionOwners) ObserveRaftDiagnostics(
 }
 
 func (owner *Owner) observeRaftDiagnostics(group raftmember.GroupKey) (*RaftGroupDiagnostics, error) {
-	member, found := owner.members[group]
+	member, found := owner.members.get(group)
 	if !found {
 		return nil, multiraft.ErrGroupNotFound
 	}

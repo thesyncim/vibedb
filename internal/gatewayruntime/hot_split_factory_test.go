@@ -152,12 +152,12 @@ func TestGatewayHotSplitFactoryRegistersProvisionedSourceByVersion(t *testing.T)
 	}
 	conflict := gatewaySplitSourceFixture(t, descriptor, profile)
 	conflict.Template.MaxSessions++
-	beforeConflict := cloneGatewayHotSplitSourceVersions(factory.sourceVersions)
+	beforeConflict := cloneGatewayHotSplitSourceVersions(&factory.sourceVersions)
 	if err := factory.RegisterProvisionedSource(catalog, conflict); err == nil {
 		t.Fatal("conflicting same-version source registration was accepted")
 	}
-	if !reflect.DeepEqual(factory.sourceVersions, beforeConflict) {
-		t.Fatalf("conflicting registration changed the retained source: %d", len(factory.sourceVersions))
+	if !reflect.DeepEqual(cloneGatewayHotSplitSourceVersions(&factory.sourceVersions), beforeConflict) {
+		t.Fatalf("conflicting registration changed the retained source: %d", factory.sourceVersions.len)
 	}
 	invalid := manifest
 	invalid.Shards = append([]gateway.ReplicatedEndpoint(nil), manifest.Shards...)
@@ -259,8 +259,9 @@ func TestGatewayHotSplitFactoryRegistryBoundsAndPendingVersions(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstKey := gatewayHotSplitSourceVersionKey(first)
-	beforeFirst := cloneGatewayHotSplitSource(factory.sourceVersions[firstKey])
-	beforeCount := len(factory.sourceVersions)
+	firstStored, _ := factory.sourceVersions.get(firstKey)
+	beforeFirst := cloneGatewayHotSplitSource(firstStored)
+	beforeCount := factory.sourceVersions.len
 	secondBefore := cloneGatewayHotSplitSource(second)
 	planBefore, err := factory.BuildHotSplitPlan(t.Context(), catalog, [32]byte{0x91}, work)
 	if err != nil {
@@ -273,8 +274,8 @@ func TestGatewayHotSplitFactoryRegistryBoundsAndPendingVersions(t *testing.T) {
 	if err := factory.RegisterProvisionedSource(catalog, second); err != nil {
 		t.Fatalf("independent source registration: %v", err)
 	}
-	if len(factory.sourceVersions) != beforeCount+1 {
-		t.Fatalf("source count=%d want=%d", len(factory.sourceVersions), beforeCount+1)
+	if factory.sourceVersions.len != beforeCount+1 {
+		t.Fatalf("source count=%d want=%d", factory.sourceVersions.len, beforeCount+1)
 	}
 	selected, ok := factory.sourceForDescriptor(firstDescriptor)
 	if !ok || !reflect.DeepEqual(selected, beforeFirst) {
@@ -303,11 +304,11 @@ func TestGatewayHotSplitFactoryRegistryBoundsAndPendingVersions(t *testing.T) {
 	for index := range collision.Replicas {
 		collision.Replicas[index].Root = first.Replicas[index].Root
 	}
-	collisionBefore := cloneGatewayHotSplitSourceVersions(collisionFactory.sourceVersions)
+	collisionBefore := cloneGatewayHotSplitSourceVersions(&collisionFactory.sourceVersions)
 	if err := collisionFactory.RegisterProvisionedSource(catalog, collision); err == nil {
 		t.Fatal("independent source reused an enrolled node root")
 	}
-	if !reflect.DeepEqual(collisionFactory.sourceVersions, collisionBefore) {
+	if !reflect.DeepEqual(cloneGatewayHotSplitSourceVersions(&collisionFactory.sourceVersions), collisionBefore) {
 		t.Fatal("root-collision refusal mutated the registry")
 	}
 
@@ -317,11 +318,11 @@ func TestGatewayHotSplitFactoryRegistryBoundsAndPendingVersions(t *testing.T) {
 	}
 	missingProof := cloneGatewayHotSplitSource(first)
 	missingProof.SQL.Relations = nil
-	missingBefore := cloneGatewayHotSplitSourceVersions(missingProofFactory.sourceVersions)
+	missingBefore := cloneGatewayHotSplitSourceVersions(&missingProofFactory.sourceVersions)
 	if err := missingProofFactory.RegisterProvisionedSource(catalog, missingProof); err == nil {
 		t.Fatal("source with missing SQL proof was accepted")
 	}
-	if !reflect.DeepEqual(missingProofFactory.sourceVersions, missingBefore) {
+	if !reflect.DeepEqual(cloneGatewayHotSplitSourceVersions(&missingProofFactory.sourceVersions), missingBefore) {
 		t.Fatal("missing-proof refusal mutated the registry")
 	}
 
@@ -329,7 +330,7 @@ func TestGatewayHotSplitFactoryRegistryBoundsAndPendingVersions(t *testing.T) {
 	// actual valid key remains present, so an exact duplicate must stay
 	// idempotent even at capacity; a valid source whose key is absent must be
 	// refused without changing the map.
-	for index := 0; len(factory.sourceVersions) < maxGatewaySplitSources; index++ {
+	for index := 0; factory.sourceVersions.len < maxGatewaySplitSources; index++ {
 		key := firstKey
 		key.Group.GroupID[0] = byte(index)
 		key.Group.GroupID[1] = byte(index >> 8)
@@ -337,38 +338,41 @@ func TestGatewayHotSplitFactoryRegistryBoundsAndPendingVersions(t *testing.T) {
 		if key == firstKey {
 			continue
 		}
-		factory.sourceVersions[key] = beforeFirst
+		factory.sourceVersions.put(key, beforeFirst)
 	}
-	fullBefore := cloneGatewayHotSplitSourceVersions(factory.sourceVersions)
+	fullBefore := cloneGatewayHotSplitSourceVersions(&factory.sourceVersions)
 	if err := factory.RegisterProvisionedSource(catalog, first); err != nil {
 		t.Fatalf("exact duplicate at source capacity was not idempotent: %v", err)
 	}
-	if !reflect.DeepEqual(factory.sourceVersions, fullBefore) {
+	if !reflect.DeepEqual(cloneGatewayHotSplitSourceVersions(&factory.sourceVersions), fullBefore) {
 		t.Fatal("exact duplicate at capacity changed the registry")
 	}
-	delete(factory.sourceVersions, firstKey)
+	factory.sourceVersions.delete(firstKey)
 	// Keep the map full while removing only the valid key, so the next call is
 	// a genuinely new registration from the factory's point of view.
 	key := firstKey
 	key.Group.GroupID[0] = 0xff
 	key.Group.GroupID[1] = 0xff
 	key.AllocationGeneration = ^uint64(0)
-	factory.sourceVersions[key] = beforeFirst
-	fullWithoutFirst := cloneGatewayHotSplitSourceVersions(factory.sourceVersions)
+	factory.sourceVersions.put(key, beforeFirst)
+	fullWithoutFirst := cloneGatewayHotSplitSourceVersions(&factory.sourceVersions)
 	if err := factory.RegisterProvisionedSource(catalog, first); err == nil {
 		t.Fatal("new source registration exceeded aggregate source capacity")
 	}
-	if !reflect.DeepEqual(factory.sourceVersions, fullWithoutFirst) {
+	if !reflect.DeepEqual(cloneGatewayHotSplitSourceVersions(&factory.sourceVersions), fullWithoutFirst) {
 		t.Fatal("capacity refusal changed the registry")
 	}
 }
 
 func cloneGatewayHotSplitSourceVersions(
-	sources map[gatewayHotSplitSourceKey]gatewaySplitSource,
+	sources *hotSplitSourceTable,
 ) map[gatewayHotSplitSourceKey]gatewaySplitSource {
-	cloned := make(map[gatewayHotSplitSourceKey]gatewaySplitSource, len(sources))
-	for key, source := range sources {
-		cloned[key] = cloneGatewayHotSplitSource(source)
+	cloned := make(map[gatewayHotSplitSourceKey]gatewaySplitSource, sources.len)
+	for i := range sources.slots {
+		if !sources.slots[i].occupied {
+			continue
+		}
+		cloned[sources.slots[i].key] = cloneGatewayHotSplitSource(sources.slots[i].val)
 	}
 	return cloned
 }
@@ -446,13 +450,13 @@ func gatewayHotSplitFactoryRegistrationPairFixture(
 }
 
 func gatewayHotSplitFactoryForSources(sources groupKeyTable[gatewaySplitSource]) *gatewayHotSplitFactory {
-	versions := make(map[gatewayHotSplitSourceKey]gatewaySplitSource, sources.len)
+	versions := newHotSplitSourceTable(sources.len)
 	for i := range sources.slots {
 		if !sources.slots[i].occupied {
 			continue
 		}
 		source := sources.slots[i].val
-		versions[gatewayHotSplitSourceVersionKey(source)] = source
+		versions.put(gatewayHotSplitSourceVersionKey(source), source)
 	}
 	return &gatewayHotSplitFactory{sourceVersions: versions}
 }

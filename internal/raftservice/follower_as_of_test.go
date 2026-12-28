@@ -81,9 +81,9 @@ func TestFollowerReadAsOfFailsClosedWhenHistoryUnavailable(t *testing.T) {
 	fixture.host.status.CommitClock = closed.Next()
 	fixture.host.status.ClosedTimestamp = closed
 	fixture.host.mu.Unlock()
-	member := fixture.owner.members[fixture.group]
+	member, _ := fixture.owner.members.get(fixture.group)
 	member.read = src
-	fixture.owner.members[fixture.group] = member
+	fixture.owner.members.put(fixture.group, member)
 
 	var cut LinearizableDataReadCut
 	err := fixture.owner.ReadFollowerDataInto(t.Context(), FollowerDataReadRequest{

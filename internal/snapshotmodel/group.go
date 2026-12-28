@@ -308,7 +308,7 @@ type group struct {
 	term      int
 	log       []entry
 	commitAt  int64
-	replicas  []*replica
+	replicas  []replica
 	tickFloor hlc.Timestamp // highest T a pending tick was proposed for
 	tickTerm  int           // the term of that tick; a later term drops it
 }
@@ -320,17 +320,17 @@ type applyResult struct {
 	decision decision
 }
 
-func (s *sim) newGroup(id int) *group {
+func (s *sim) newGroup(id int) group {
 	// The last node leads nothing at first, so its HLC sees no group's
 	// stamps until a leader moves to it: the case the clock handoff covers.
-	g := &group{id: id, leader: id % max(1, len(s.nodes)-1)}
+	g := group{id: id, leader: id % max(1, len(s.nodes)-1), replicas: make([]replica, len(s.nodes))}
 	for n := range s.nodes {
-		g.replicas = append(g.replicas, &replica{group: id, node: n})
+		g.replicas[n] = replica{group: id, node: n}
 	}
 	return g
 }
 
-func (g *group) leaderReplica() *replica { return g.replicas[g.leader] }
+func (g *group) leaderReplica() *replica { return &g.replicas[g.leader] }
 
 func (s *sim) leaderUp(g *group) bool { return g.leader >= 0 && s.nodes[g.leader].up }
 
@@ -423,7 +423,8 @@ func (s *sim) proposeHeld(g *group, e entry, onStamp func(hlc.Timestamp), done f
 		}
 		g.log = append(g.log, e)
 		res := s.applyThrough(g, g.leaderReplica(), len(g.log))
-		for _, r := range g.replicas {
+		for i := range g.replicas {
+			r := &g.replicas[i]
 			if r != g.leaderReplica() {
 				s.scheduleApply(g, r)
 			}
@@ -705,10 +706,11 @@ func (s *sim) restartNode(n int) {
 
 // stopNode takes a node down; groups it leads elect another leader.
 func (s *sim) stopNode(n int) {
-	nd := s.nodes[n]
+	nd := &s.nodes[n]
 	nd.up = false
 	s.stats.Reopens++
-	for _, g := range s.groups {
+	for i := range s.groups {
+		g := &s.groups[i]
 		if g.leader == n {
 			g.term++
 			g.leader = -1
@@ -730,7 +732,7 @@ func (s *sim) stopNode(n int) {
 // reopens and catches up. In StrictOrder mode it must then reacquire its
 // stamping leases before it stamps.
 func (s *sim) startNode(n int) {
-	nd := s.nodes[n]
+	nd := &s.nodes[n]
 	if nd.dead {
 		return
 	}
@@ -740,8 +742,9 @@ func (s *sim) startNode(n int) {
 		// Before catch-up: only what the node's own durable logs held.
 		s.strictStart(n)
 	}
-	for _, g := range s.groups {
-		r := g.replicas[n]
+	for i := range s.groups {
+		g := &s.groups[i]
+		r := &g.replicas[n]
 		r.undo = nil
 		if !s.has(MutFloorNotResetOnReopen) {
 			r.floor = r.commitClock

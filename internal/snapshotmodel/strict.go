@@ -81,10 +81,9 @@ type strictNode struct {
 
 func (s *sim) strictInit() {
 	n := len(s.nodes)
-	s.strict = make([]*strictNode, n)
+	s.strict = make([]strictNode, n)
 	for i := range n {
-		st := &strictNode{rate: (s.rng.Float64()*2 - 1) * s.cfg.RateDrift, incarnation: 1}
-		s.strict[i] = st
+		s.strict[i] = strictNode{rate: (s.rng.Float64()*2 - 1) * s.cfg.RateDrift, incarnation: 1}
 		s.strictReset(i)
 	}
 	for i := range n {
@@ -95,7 +94,7 @@ func (s *sim) strictInit() {
 
 func (s *sim) strictReset(i int) {
 	n := len(s.nodes)
-	st := s.strict[i]
+	st := &s.strict[i]
 	st.leaseFrom = make([]int64, n)
 	st.leaseTrue = make([]int64, n)
 	st.lastHB = make([]int64, n)
@@ -111,11 +110,11 @@ func (s *sim) strictReset(i int) {
 // strictStart runs when a node comes up: fresh leases and must-ack state,
 // and an HLC raised to the largest stamp in its durable logs.
 func (s *sim) strictStart(i int) {
-	st := s.strict[i]
+	st := &s.strict[i]
 	st.incarnation++
 	s.strictReset(i)
-	for _, g := range s.groups {
-		s.update(s.nodes[i].clockNode, g.replicas[i].commitClock)
+	for gi := range s.groups {
+		s.update(s.nodes[i].clockNode, s.groups[gi].replicas[i].commitClock)
 	}
 	if !s.has(MutNoCeiling) {
 		s.update(s.nodes[i].clockNode, st.ceiling)
@@ -170,7 +169,7 @@ func (s *sim) heartbeat(i int) {
 	if !s.nodes[i].up {
 		return
 	}
-	st := s.strict[i]
+	st := &s.strict[i]
 	sent, inc := s.elapsed(i), st.incarnation
 	for p := range s.nodes {
 		if p == i {
@@ -179,7 +178,7 @@ func (s *sim) heartbeat(i int) {
 		p := p
 		s.stats.HeartbeatMessages += 2
 		s.sendPair(i, p, func() {
-			q := s.strict[p]
+			q := &s.strict[p]
 			if q.seenInc[i] != inc {
 				if q.seenInc[i] != 0 && s.has(MutJoinerNotAdded) {
 					q.notAdded[i] = true
@@ -212,7 +211,7 @@ func (s *sim) heartbeat(i int) {
 // stampsWithinRules reports whether node i holds a majority of leases by
 // the unmutated rules, and is not a restarted node that skipped them.
 func (s *sim) stampsWithinRules(i int) bool {
-	st := s.strict[i]
+	st := &s.strict[i]
 	count, now := 1, s.elapsed(i)
 	for p := range s.nodes {
 		if p != i && now < st.leaseTrue[p] {
@@ -226,7 +225,7 @@ func (s *sim) canStamp(i int) bool {
 	if !s.nodes[i].up {
 		return false
 	}
-	st := s.strict[i]
+	st := &s.strict[i]
 	if st.skipLeases {
 		return true
 	}
@@ -244,7 +243,7 @@ func (s *sim) canStamp(i int) bool {
 
 // members is M(q): peers it counts as possibly stamping on its lease.
 func (s *sim) members(q int) []int {
-	st := s.strict[q]
+	st := &s.strict[q]
 	now, wait := s.elapsed(q), s.observerWait()
 	var out []int
 	for x := range s.nodes {
@@ -267,7 +266,7 @@ func (s *sim) awaitForward(q int, c hlc.Timestamp, done func()) {
 		return
 	}
 	s.update(s.nodes[q].clockNode, c)
-	st := s.strict[q]
+	st := &s.strict[q]
 	// Before this node can confirm c, its persisted ceiling covers c, so a
 	// restart cannot bring its HLC back below a timestamp it confirmed. The
 	// ceiling moves in steps of CeilingStep to amortize the writes.
@@ -280,7 +279,7 @@ func (s *sim) awaitForward(q int, c hlc.Timestamp, done func()) {
 }
 
 func (s *sim) forwardRound(q int) {
-	st := s.strict[q]
+	st := &s.strict[q]
 	if !s.nodes[q].up {
 		st.waiters = nil
 		return
