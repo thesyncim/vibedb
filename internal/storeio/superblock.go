@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
 	"io"
 	"os"
 )
@@ -205,16 +206,10 @@ func validPhysicalPageSize(pageSize uint32) bool {
 		pageSize&(pageSize-1) == 0
 }
 
-func allZero(src []byte) bool {
-	i := 0
-	for ; i+8 <= len(src); i += 8 {
-		if binary.LittleEndian.Uint64(src[i:]) != 0 {
-			return false
-		}
+func allZero(b []byte) bool {
+	// Keep fixed-width reserved fields on the single-load path.
+	if len(b) == 8 {
+		return binary.LittleEndian.Uint64(b) == 0
 	}
-	var combined byte
-	for ; i < len(src); i++ {
-		combined |= src[i]
-	}
-	return combined == 0
+	return zerospan.All(b)
 }

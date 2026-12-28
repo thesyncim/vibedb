@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/thesyncim/vibedb/internal/crc32c"
+	"github.com/thesyncim/vibedb/internal/storeio/zerospan"
 	"hash/crc32"
 	"slices"
 	"strings"
@@ -524,27 +525,12 @@ func validSectorChecksum(data []byte) bool {
 	return complement == ^want && crc32.Checksum(data[:len(data)-sectorChecksumBytes], crcTable) == want
 }
 
-func allZero(data []byte) bool {
-	i := 0
-	for ; i+32 <= len(data); i += 32 {
-		if (binary.LittleEndian.Uint64(data[i:]) |
-			binary.LittleEndian.Uint64(data[i+8:]) |
-			binary.LittleEndian.Uint64(data[i+16:]) |
-			binary.LittleEndian.Uint64(data[i+24:])) != 0 {
-			return false
-		}
+func allZero(b []byte) bool {
+	// Keep fixed-width reserved fields on the single-load path.
+	if len(b) == 8 {
+		return binary.LittleEndian.Uint64(b) == 0
 	}
-	for ; i+8 <= len(data); i += 8 {
-		if binary.LittleEndian.Uint64(data[i:]) != 0 {
-			return false
-		}
-	}
-	for ; i < len(data); i++ {
-		if data[i] != 0 {
-			return false
-		}
-	}
-	return true
+	return zerospan.All(b)
 }
 
 func currentTagContext(slot int, fileID [16]byte) []byte {
