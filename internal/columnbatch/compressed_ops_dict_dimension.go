@@ -120,45 +120,45 @@ func (sc *CompressedOpScratch) joinSmallDimToEncodedFact(
 	dimCnt := sc.joinDimCnt
 	dimIdx := sc.joinDimIdx
 
+	emitRange := func(dst []JoinPair, code uint32, pr uint32) []JoinPair {
+		cnt := dimCnt[code]
+		if cnt == 0 {
+			return dst
+		}
+		start := dimOff[code]
+		for k := start; k < start+cnt; k++ {
+			dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: pr})
+		}
+		return dst
+	}
+
 	switch pci.enc {
 	case EncConst:
-		cnt := dimCnt[0]
-		if cnt == 0 {
+		if dimCnt[0] == 0 {
 			return dst, true, nil
 		}
-		start := dimOff[0]
-		end := start + cnt
 		if hasSel {
 			for _, prU32 := range sel {
 				pr := int(prU32)
 				if pr >= pci.rows {
 					return dst, false, ErrBoundsExceeded
 				}
-				if pci.isNull(pr) {
-					continue
-				}
-				for k := start; k < end; k++ {
-					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: prU32})
+				if !pci.isNull(pr) {
+					dst = emitRange(dst, 0, prU32)
 				}
 			}
 		} else {
-			for pr := 0; pr < pci.rows; pr++ {
-				if pci.isNull(pr) {
-					continue
-				}
-				for k := start; k < end; k++ {
-					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: uint32(pr)})
+			for pr := range pci.rows {
+				if !pci.isNull(pr) {
+					dst = emitRange(dst, 0, uint32(pr))
 				}
 			}
 		}
 		return dst, true, nil
 
 	case EncRLE:
-		row := 0
-		off := 0
-		si := 0
-		selLen := len(sel)
-		for r := 0; r < pv.rleRuns; r++ {
+		row, off, si, selLen := 0, 0, 0, len(sel)
+		for range pv.rleRuns {
 			runLen := int(binary.LittleEndian.Uint16(pv.rleData[off : off+2]))
 			code := uint32(binary.LittleEndian.Uint16(pv.rleData[off+2 : off+4]))
 			off += 4
@@ -166,38 +166,20 @@ func (sc *CompressedOpScratch) joinSmallDimToEncodedFact(
 				return dst, false, ErrCorruptStream
 			}
 			runEnd := row + runLen
-			cnt := dimCnt[code]
 			if hasSel {
 				if si >= selLen {
 					break
 				}
-				if cnt == 0 {
-					for si < selLen && int(sel[si]) < runEnd {
-						si++
-					}
-					row = runEnd
-					continue
-				}
-				start := dimOff[code]
-				end := start + cnt
 				for si < selLen && int(sel[si]) < runEnd {
-					prU32 := sel[si]
-					if !pci.isNull(int(prU32)) {
-						for k := start; k < end; k++ {
-							dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: prU32})
-						}
+					if !pci.isNull(int(sel[si])) {
+						dst = emitRange(dst, code, sel[si])
 					}
 					si++
 				}
-			} else if cnt > 0 {
-				start := dimOff[code]
-				end := start + cnt
+			} else if dimCnt[code] > 0 {
 				for pr := row; pr < runEnd; pr++ {
-					if pci.isNull(pr) {
-						continue
-					}
-					for k := start; k < end; k++ {
-						dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: uint32(pr)})
+					if !pci.isNull(pr) {
+						dst = emitRange(dst, code, uint32(pr))
 					}
 				}
 			}
@@ -207,33 +189,18 @@ func (sc *CompressedOpScratch) joinSmallDimToEncodedFact(
 
 	default: // EncDict
 		pBW, pPacked := pv.dictPacked()
-		if hasSel && len(sel)*4 <= pci.rows {
-			for _, prU32 := range sel {
-				pr := int(prU32)
-				if pr >= pci.rows {
-					return dst, false, ErrBoundsExceeded
-				}
-				if pci.isNull(pr) {
-					continue
-				}
-				pc := uint32(unpackBitWidthAt(pPacked, pr, pBW))
-				if pc >= uint32(dc) {
-					return dst, false, ErrCorruptStream
-				}
-				cnt := dimCnt[pc]
-				if cnt == 0 {
-					continue
-				}
-				start := dimOff[pc]
-				end := start + cnt
-				for k := start; k < end; k++ {
-					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: prU32})
-				}
-			}
-			return dst, true, nil
+		unpackDirect := hasSel && len(sel)*4 <= pci.rows
+		var pCodes []uint32
+		if !unpackDirect {
+			pCodes = sc.ensureU32(pci.rows)
+			unpackUint32(pCodes, pPacked, pBW)
 		}
-		pCodes := sc.ensureU32(pci.rows)
-		unpackUint32(pCodes, pPacked, pBW)
+		codeAt := func(pr int) uint32 {
+			if unpackDirect {
+				return uint32(unpackBitWidthAt(pPacked, pr, pBW))
+			}
+			return pCodes[pr]
+		}
 		if hasSel {
 			for _, prU32 := range sel {
 				pr := int(prU32)
@@ -243,39 +210,23 @@ func (sc *CompressedOpScratch) joinSmallDimToEncodedFact(
 				if pci.isNull(pr) {
 					continue
 				}
-				pc := pCodes[pr]
+				pc := codeAt(pr)
 				if pc >= uint32(dc) {
 					return dst, false, ErrCorruptStream
 				}
-				cnt := dimCnt[pc]
-				if cnt == 0 {
-					continue
-				}
-				start := dimOff[pc]
-				end := start + cnt
-				for k := start; k < end; k++ {
-					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: prU32})
-				}
+				dst = emitRange(dst, pc, prU32)
 			}
-		} else {
-			for pr := 0; pr < pci.rows; pr++ {
-				if pci.isNull(pr) {
-					continue
-				}
-				pc := pCodes[pr]
-				if pc >= uint32(dc) {
-					return dst, false, ErrCorruptStream
-				}
-				cnt := dimCnt[pc]
-				if cnt == 0 {
-					continue
-				}
-				start := dimOff[pc]
-				end := start + cnt
-				for k := start; k < end; k++ {
-					dst = append(dst, JoinPair{BuildRow: dimIdx[k], ProbeRow: uint32(pr)})
-				}
+			return dst, true, nil
+		}
+		for pr := range pci.rows {
+			if pci.isNull(pr) {
+				continue
 			}
+			pc := pCodes[pr]
+			if pc >= uint32(dc) {
+				return dst, false, ErrCorruptStream
+			}
+			dst = emitRange(dst, pc, uint32(pr))
 		}
 		return dst, true, nil
 	}

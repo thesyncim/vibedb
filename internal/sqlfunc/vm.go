@@ -94,21 +94,13 @@ func (fn *CompiledFunc) evalTop(args []Value, scratch *EvalScratch) (Value, erro
 	if argc < fn.minArgs || argc > fn.maxArgs {
 		return NullValue(), fn.arityErr(argc)
 	}
-	if fn.strict {
-		for i := 0; i < argc; i++ {
-			if args[i].Kind == KindNull {
-				return NullValue(), nil
-			}
-		}
+	if fn.strict && hasNullArg(args) {
+		return NullValue(), nil
 	}
 	if scratch == nil {
 		scratch = NewEvalScratch()
 	} else {
-		scratch.arena = scratch.arena[:0]
-		scratch.stack = scratch.stack[:0]
-		scratch.locals = scratch.locals[:0]
-		scratch.loopIters = 0
-		scratch.depth = 0
+		scratch.Reset()
 	}
 	return fn.evalFrame(args, scratch)
 }
@@ -118,15 +110,9 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 	if argc < fn.minArgs || argc > fn.maxArgs {
 		return NullValue(), fn.arityErr(argc)
 	}
-
-	if fn.strict {
-		for i := 0; i < argc; i++ {
-			if args[i].Kind == KindNull {
-				return NullValue(), nil
-			}
-		}
+	if fn.strict && hasNullArg(args) {
+		return NullValue(), nil
 	}
-
 	if s.depth >= MaxRecursionDepth {
 		return NullValue(), ErrMaxRecursionDepth
 	}
@@ -135,10 +121,7 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 	localBase := len(s.locals)
 	needed := localBase + fn.numLocals
 	if cap(s.locals) < needed {
-		newCap := needed * 2
-		if newCap < 16 {
-			newCap = 16
-		}
+		newCap := max(needed*2, 16)
 		grown := make([]Value, needed, newCap)
 		copy(grown, s.locals)
 		s.locals = grown
@@ -158,32 +141,85 @@ func (fn *CompiledFunc) evalFrame(args []Value, s *EvalScratch) (Value, error) {
 	}
 
 	// Evaluate default expressions for omitted trailing arguments.
-	if argc < fn.maxArgs {
-		for i := argc; i < fn.maxArgs; i++ {
-			defFn := &fn.defaults[i]
-			if defFn.spec.Name == "" {
-				continue
-			}
-			val, err := defFn.evalFrame(nil, s)
-			if err != nil {
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), err
-			}
-			locals = s.locals[localBase:needed]
-			if fn.spec.Strict && val.Kind == KindNull {
-				s.locals = s.locals[:localBase]
-				s.depth--
-				return NullValue(), nil
-			}
-			locals[i] = val
+	for i := argc; i < fn.maxArgs; i++ {
+		defFn := &fn.defaults[i]
+		if defFn.spec.Name == "" {
+			continue
 		}
+		val, err := defFn.evalFrame(nil, s)
+		if err != nil {
+			s.locals = s.locals[:localBase]
+			s.depth--
+			return NullValue(), err
+		}
+		locals = s.locals[localBase:needed]
+		if fn.spec.Strict && val.Kind == KindNull {
+			s.locals = s.locals[:localBase]
+			s.depth--
+			return NullValue(), nil
+		}
+		locals[i] = val
 	}
 
 	if len(fn.regions) > 0 {
 		return fn.runProtected(s, localBase)
 	}
 	return fn.runCode(s, localBase, 0, nil)
+}
+
+func (s *EvalScratch) pop2() (lhs, rhs Value, top int) {
+	top = len(s.stack) - 1
+	rhs = s.stack[top]
+	lhs = s.stack[top-1]
+	s.stack = s.stack[:top]
+	return lhs, rhs, top - 1
+}
+
+func (s *EvalScratch) runRegex(re *compiledRegex, srcVal Value, replVal *Value, replace bool) (Value, error) {
+	if srcVal.Kind == KindNull || (replVal != nil && replVal.Kind == KindNull) {
+		return NullValue(), nil
+	}
+	src, err := requireTextBytes(srcVal, s)
+	if err != nil {
+		return NullValue(), err
+	}
+	start := len(s.arena)
+	if replace {
+		repl, err := requireTextBytes(*replVal, s)
+		if err != nil {
+			return NullValue(), err
+		}
+		s.arena, err = re.appendReplacePG(s.arena, src, repl, &s.regex)
+		if err != nil {
+			return NullValue(), err
+		}
+		return TextValue(s.arena[start:]), nil
+	}
+	var matched bool
+	s.arena, matched, err = re.appendMatchJSON(s.arena, src, &s.regex)
+	if err != nil {
+		return NullValue(), err
+	}
+	if !matched {
+		return NullValue(), nil
+	}
+	return ArrayValue(s.arena[start:]), nil
+}
+
+func (s *EvalScratch) compileDynRegex(pat Value, flagsVal *Value, foldCase bool) (*compiledRegex, error) {
+	pb, err := requireTextBytes(pat, s)
+	if err != nil {
+		return nil, err
+	}
+	flags := ""
+	if flagsVal != nil {
+		fb, err := requireTextBytes(*flagsVal, s)
+		if err != nil {
+			return nil, err
+		}
+		flags = string(fb)
+	}
+	return compilePGRegex(string(pb), flags, foldCase)
 }
 
 func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionFrame) (Value, error) {
@@ -199,19 +235,14 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 
 		switch in.op {
 		case opNop:
-
 		case opPushNull:
 			s.stack = append(s.stack, NullValue())
-
 		case opPushBool:
 			s.stack = append(s.stack, BoolValue(in.arg != 0))
-
 		case opPushInt:
 			s.stack = append(s.stack, Int64Value(fn.constInts[in.arg]))
-
 		case opPushFloat:
 			s.stack = append(s.stack, Float64Value(fn.constFloats[in.arg]))
-
 		case opPushText:
 			s.stack = append(s.stack, TextValue(fn.constBytes[in.arg]))
 
@@ -233,7 +264,6 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			s.stack = append(s.stack, locals[in.arg])
 		case opLoadLocal:
 			s.stack = append(s.stack, locals[in.arg])
-
 		case opStoreLocal:
 			top := len(s.stack) - 1
 			val := s.stack[top]
@@ -243,7 +273,6 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 				goto fail
 			}
 			locals[in.arg] = val
-
 		case opPop:
 			s.stack = s.stack[:len(s.stack)-1]
 
@@ -264,22 +293,16 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 				retErr = fmt.Errorf("%w: cannot negate %s", ErrTypeMismatch, v.Kind)
 				goto fail
 			}
-
 		case opPos:
-			top := len(s.stack) - 1
-			v := s.stack[top]
+			v := s.stack[len(s.stack)-1]
 			if v.Kind != KindNull && v.Kind != KindInt64 && v.Kind != KindFloat64 {
 				retErr = fmt.Errorf("%w: unary + requires numeric operand, got %s", ErrTypeMismatch, v.Kind)
 				goto fail
 			}
-
 		case opNot:
 			top := len(s.stack) - 1
-			v := s.stack[top]
-			if v.Kind == KindNull {
-				// SQL 3VL: NOT NULL is NULL.
-			} else {
-				b, err := valueAsBool(v)
+			if s.stack[top].Kind != KindNull {
+				b, err := valueAsBool(s.stack[top])
 				if err != nil {
 					retErr = err
 					goto fail
@@ -288,47 +311,36 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 
 		case opAdd, opSub, opMul, opDiv, opMod:
-			top := len(s.stack) - 1
-			rhs := s.stack[top]
-			lhs := s.stack[top-1]
-			s.stack = s.stack[:top]
+			lhs, rhs, idx := s.pop2()
 			res, err := evalArith(in.op, lhs, rhs)
 			if err != nil {
 				retErr = err
 				goto fail
 			}
-			s.stack[top-1] = res
+			s.stack[idx] = res
 
 		case opConcat:
-			top := len(s.stack) - 1
-			rhs := s.stack[top]
-			lhs := s.stack[top-1]
-			s.stack = s.stack[:top]
+			lhs, rhs, idx := s.pop2()
 			if lhs.Kind == KindNull || rhs.Kind == KindNull {
-				s.stack[top-1] = NullValue()
+				s.stack[idx] = NullValue()
 				continue
 			}
 			start := len(s.arena)
 			var err error
-			s.arena, err = appendValueAsTextBounded(s.arena, lhs, start)
-			if err != nil {
+			if s.arena, err = appendValueAsTextBounded(s.arena, lhs, start); err != nil {
 				retErr = err
 				goto fail
 			}
-			s.arena, err = appendValueAsTextBounded(s.arena, rhs, start)
-			if err != nil {
+			if s.arena, err = appendValueAsTextBounded(s.arena, rhs, start); err != nil {
 				retErr = err
 				goto fail
 			}
-			s.stack[top-1] = TextValue(s.arena[start:])
+			s.stack[idx] = TextValue(s.arena[start:])
 
 		case opEq, opNeq, opLt, opLte, opGt, opGte:
-			top := len(s.stack) - 1
-			rhs := s.stack[top]
-			lhs := s.stack[top-1]
-			s.stack = s.stack[:top]
+			lhs, rhs, idx := s.pop2()
 			if lhs.Kind == KindNull || rhs.Kind == KindNull {
-				s.stack[top-1] = NullValue()
+				s.stack[idx] = NullValue()
 				continue
 			}
 			cmp, err := compareValues(lhs, rhs)
@@ -351,18 +363,13 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			case opGte:
 				ok = cmp >= 0
 			}
-			s.stack[top-1] = BoolValue(ok)
+			s.stack[idx] = BoolValue(ok)
 
 		case opIsDistinct, opIsNotDistinct:
-			top := len(s.stack) - 1
-			rhs := s.stack[top]
-			lhs := s.stack[top-1]
-			s.stack = s.stack[:top]
+			lhs, rhs, idx := s.pop2()
 			var distinct bool
-			if lhs.Kind == KindNull && rhs.Kind == KindNull {
-				distinct = false
-			} else if lhs.Kind == KindNull || rhs.Kind == KindNull {
-				distinct = true
+			if lhs.Kind == KindNull || rhs.Kind == KindNull {
+				distinct = lhs.Kind != rhs.Kind
 			} else {
 				cmp, err := compareValues(lhs, rhs)
 				if err != nil {
@@ -374,15 +381,15 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			if in.op == opIsNotDistinct {
 				distinct = !distinct
 			}
-			s.stack[top-1] = BoolValue(distinct)
+			s.stack[idx] = BoolValue(distinct)
 
-		case opIsNull:
+		case opIsNull, opIsNotNull:
 			top := len(s.stack) - 1
-			s.stack[top] = BoolValue(s.stack[top].Kind == KindNull)
-
-		case opIsNotNull:
-			top := len(s.stack) - 1
-			s.stack[top] = BoolValue(s.stack[top].Kind != KindNull)
+			isNull := s.stack[top].Kind == KindNull
+			if in.op == opIsNotNull {
+				isNull = !isNull
+			}
+			s.stack[top] = BoolValue(isNull)
 
 		case opIsTrue, opIsNotTrue, opIsFalse, opIsNotFalse:
 			top := len(s.stack) - 1
@@ -396,26 +403,14 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 					retErr = err
 					goto fail
 				}
-				switch in.op {
-				case opIsTrue:
-					res = b
-				case opIsNotTrue:
-					res = !b
-				case opIsFalse:
-					res = !b
-				case opIsNotFalse:
-					res = b
-				}
+				res = b == (in.op == opIsTrue || in.op == opIsNotFalse)
 			}
 			s.stack[top] = BoolValue(res)
 
 		case opLike, opILike:
-			top := len(s.stack) - 1
-			pat := s.stack[top]
-			txt := s.stack[top-1]
-			s.stack = s.stack[:top]
+			txt, pat, idx := s.pop2()
 			if txt.Kind == KindNull || pat.Kind == KindNull {
-				s.stack[top-1] = NullValue()
+				s.stack[idx] = NullValue()
 				continue
 			}
 			tb, err := requireTextBytes(txt, s)
@@ -428,31 +423,16 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 				retErr = err
 				goto fail
 			}
-			s.stack[top-1] = BoolValue(matchLike(tb, pb, byte(in.arg), in.op == opILike))
+			s.stack[idx] = BoolValue(matchLike(tb, pb, byte(in.arg), in.op == opILike))
 
-		case opAnd3VL:
-			top := len(s.stack) - 1
-			rhs := s.stack[top]
-			lhs := s.stack[top-1]
-			s.stack = s.stack[:top]
-			res, err := evalLogic3VL(lhs, rhs, false)
+		case opAnd3VL, opOr3VL:
+			lhs, rhs, idx := s.pop2()
+			res, err := evalLogic3VL(lhs, rhs, in.op == opOr3VL)
 			if err != nil {
 				retErr = err
 				goto fail
 			}
-			s.stack[top-1] = res
-
-		case opOr3VL:
-			top := len(s.stack) - 1
-			rhs := s.stack[top]
-			lhs := s.stack[top-1]
-			s.stack = s.stack[:top]
-			res, err := evalLogic3VL(lhs, rhs, true)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			s.stack[top-1] = res
+			s.stack[idx] = res
 
 		case opCast:
 			top := len(s.stack) - 1
@@ -483,8 +463,8 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 				pc = int(in.arg)
 			}
 
-		case opJumpIfFalse:
-			// Peek top for short-circuit AND: jump only if explicitly FALSE.
+		case opJumpIfFalse, opJumpIfTrue:
+			want := in.op == opJumpIfTrue
 			top := len(s.stack) - 1
 			v := s.stack[top]
 			if v.Kind != KindNull {
@@ -493,30 +473,13 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 					retErr = err
 					goto fail
 				}
-				if !b {
-					s.stack[top] = BoolValue(false)
-					pc = int(in.arg)
-				}
-			}
-
-		case opJumpIfTrue:
-			// Peek top for short-circuit OR: jump only if explicitly TRUE.
-			top := len(s.stack) - 1
-			v := s.stack[top]
-			if v.Kind != KindNull {
-				b, err := valueAsBool(v)
-				if err != nil {
-					retErr = err
-					goto fail
-				}
-				if b {
-					s.stack[top] = BoolValue(true)
+				if b == want {
+					s.stack[top] = BoolValue(want)
 					pc = int(in.arg)
 				}
 			}
 
 		case opJumpIfNotNull:
-			// Peek top for short-circuit COALESCE.
 			if s.stack[len(s.stack)-1].Kind != KindNull {
 				pc = int(in.arg)
 			}
@@ -587,8 +550,7 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			return ret, nil
 
 		case opCallBuiltin:
-			nArgs := int(in.aux)
-			argStart := len(s.stack) - nArgs
+			argStart := len(s.stack) - int(in.aux)
 			res, err := evalBuiltin(builtinID(in.arg), s.stack[argStart:], s)
 			if err != nil {
 				retErr = err
@@ -614,7 +576,6 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 					locals = s.locals[localBase:needed]
 				}
 			}
-
 			if !called {
 				extFn := s.extLookup
 				if extFn == nil && fn.reg != nil {
@@ -629,7 +590,6 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 					called = found
 				}
 			}
-
 			if !called {
 				retErr = fmt.Errorf("%w: %s(%d args)", ErrUnknownFunction, ref.qualified, nArgs)
 				goto fail
@@ -640,30 +600,32 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 			}
 			s.stack = append(s.stack[:argStart], res)
 
-		case opRegexpTestConst:
-			top := len(s.stack) - 1
-			v := s.stack[top]
-			if v.Kind == KindNull {
-				continue
+		case opRegexpTestConst, opRegexpTestDyn:
+			var re *compiledRegex
+			var txt Value
+			var idx int
+			var negate bool
+			if in.op == opRegexpTestConst {
+				idx = len(s.stack) - 1
+				txt = s.stack[idx]
+				re = &fn.regexes[in.arg]
+				negate = in.aux != 0
+			} else {
+				var pat Value
+				txt, pat, idx = s.pop2()
+				if txt.Kind == KindNull || pat.Kind == KindNull {
+					s.stack[idx] = NullValue()
+					continue
+				}
+				var err error
+				re, err = s.compileDynRegex(pat, nil, in.arg&1 != 0)
+				if err != nil {
+					retErr = err
+					goto fail
+				}
+				negate = in.arg&2 != 0
 			}
-			src, err := requireTextBytes(v, s)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			m := fn.regexes[in.arg].match(src, &s.regex)
-			if in.aux != 0 {
-				m = !m
-			}
-			s.stack[top] = BoolValue(m)
-
-		case opRegexpTestDyn:
-			top := len(s.stack) - 1
-			pat := s.stack[top]
-			txt := s.stack[top-1]
-			s.stack = s.stack[:top]
-			if txt.Kind == KindNull || pat.Kind == KindNull {
-				s.stack[top-1] = NullValue()
+			if txt.Kind == KindNull {
 				continue
 			}
 			src, err := requireTextBytes(txt, s)
@@ -671,162 +633,58 @@ func (fn *CompiledFunc) runCode(s *EvalScratch, localBase, pc int, x *exceptionF
 				retErr = err
 				goto fail
 			}
-			pb, err := requireTextBytes(pat, s)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			re, err := compilePGRegex(string(pb), "", in.arg&1 != 0)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
 			m := re.match(src, &s.regex)
-			if in.arg&2 != 0 {
+			if negate {
 				m = !m
 			}
-			s.stack[top-1] = BoolValue(m)
+			s.stack[idx] = BoolValue(m)
 
 		case opRegexpReplaceConst:
-			top := len(s.stack) - 1
-			replVal := s.stack[top]
-			srcVal := s.stack[top-1]
-			s.stack = s.stack[:top]
-			if srcVal.Kind == KindNull || replVal.Kind == KindNull {
-				s.stack[top-1] = NullValue()
-				continue
-			}
-			src, err := requireTextBytes(srcVal, s)
+			srcVal, replVal, idx := s.pop2()
+			res, err := s.runRegex(&fn.regexes[in.arg], srcVal, &replVal, true)
 			if err != nil {
 				retErr = err
 				goto fail
 			}
-			repl, err := requireTextBytes(replVal, s)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			start := len(s.arena)
-			s.arena, err = fn.regexes[in.arg].appendReplacePG(s.arena, src, repl, &s.regex)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			s.stack[top-1] = TextValue(s.arena[start:])
+			s.stack[idx] = res
 
-		case opRegexpReplaceDyn:
-			nArgs := int(in.arg)
-			argStart := len(s.stack) - nArgs
+		case opRegexpReplaceDyn, opRegexpMatchDyn:
+			replace := in.op == opRegexpReplaceDyn
+			argStart := len(s.stack) - int(in.arg)
 			rargs := s.stack[argStart:]
 			if hasNullArg(rargs) {
 				s.stack = append(s.stack[:argStart], NullValue())
 				continue
 			}
-			src, err := requireTextBytes(rargs[0], s)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			pat, err := requireTextBytes(rargs[1], s)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			repl, err := requireTextBytes(rargs[2], s)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			flags := ""
-			if nArgs == 4 {
-				fb, err := requireTextBytes(rargs[3], s)
-				if err != nil {
-					retErr = err
-					goto fail
+			var replVal, flagsVal *Value
+			if replace {
+				replVal = &rargs[2]
+				if len(rargs) > 3 {
+					flagsVal = &rargs[3]
 				}
-				flags = string(fb)
+			} else if len(rargs) > 2 {
+				flagsVal = &rargs[2]
 			}
-			re, err := compilePGRegex(string(pat), flags, false)
+			re, err := s.compileDynRegex(rargs[1], flagsVal, false)
 			if err != nil {
 				retErr = err
 				goto fail
 			}
-			start := len(s.arena)
-			s.arena, err = re.appendReplacePG(s.arena, src, repl, &s.regex)
+			res, err := s.runRegex(re, rargs[0], replVal, replace)
 			if err != nil {
 				retErr = err
 				goto fail
 			}
-			s.stack = append(s.stack[:argStart], TextValue(s.arena[start:]))
+			s.stack = append(s.stack[:argStart], res)
 
 		case opRegexpMatchConst:
 			top := len(s.stack) - 1
-			v := s.stack[top]
-			if v.Kind == KindNull {
-				continue
-			}
-			src, err := requireTextBytes(v, s)
+			res, err := s.runRegex(&fn.regexes[in.arg], s.stack[top], nil, false)
 			if err != nil {
 				retErr = err
 				goto fail
 			}
-			start := len(s.arena)
-			var matched bool
-			s.arena, matched, err = fn.regexes[in.arg].appendMatchJSON(s.arena, src, &s.regex)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			if !matched {
-				s.stack[top] = NullValue()
-			} else {
-				s.stack[top] = ArrayValue(s.arena[start:])
-			}
-
-		case opRegexpMatchDyn:
-			nArgs := int(in.arg)
-			argStart := len(s.stack) - nArgs
-			rargs := s.stack[argStart:]
-			if hasNullArg(rargs) {
-				s.stack = append(s.stack[:argStart], NullValue())
-				continue
-			}
-			src, err := requireTextBytes(rargs[0], s)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			pat, err := requireTextBytes(rargs[1], s)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			flags := ""
-			if nArgs == 3 {
-				fb, err := requireTextBytes(rargs[2], s)
-				if err != nil {
-					retErr = err
-					goto fail
-				}
-				flags = string(fb)
-			}
-			re, err := compilePGRegex(string(pat), flags, false)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			start := len(s.arena)
-			var matched bool
-			s.arena, matched, err = re.appendMatchJSON(s.arena, src, &s.regex)
-			if err != nil {
-				retErr = err
-				goto fail
-			}
-			if !matched {
-				s.stack = append(s.stack[:argStart], NullValue())
-			} else {
-				s.stack = append(s.stack[:argStart], ArrayValue(s.arena[start:]))
-			}
+			s.stack[top] = res
 		}
 	}
 

@@ -10,37 +10,35 @@ import (
 	"github.com/thesyncim/vibedb/internal/textscan"
 )
 
-// appendLowerUTF8 appends UTF-8 lowercase of src into dst at 0 allocs/op.
-func appendLowerUTF8(dst, src []byte) []byte {
+func appendFoldUTF8(dst, src []byte, upper bool) []byte {
 	for i := 0; i < len(src); {
 		b := src[i]
 		if b < utf8.RuneSelf {
-			dst = append(dst, textscan.Lower(b))
+			if upper {
+				dst = append(dst, textscan.Upper(b))
+			} else {
+				dst = append(dst, textscan.Lower(b))
+			}
 			i++
 			continue
 		}
 		r, w := utf8.DecodeRune(src[i:])
-		dst = utf8.AppendRune(dst, unicode.ToLower(r))
+		if upper {
+			r = unicode.ToUpper(r)
+		} else {
+			r = unicode.ToLower(r)
+		}
+		dst = utf8.AppendRune(dst, r)
 		i += w
 	}
 	return dst
 }
 
+// appendLowerUTF8 appends UTF-8 lowercase of src into dst at 0 allocs/op.
+func appendLowerUTF8(dst, src []byte) []byte { return appendFoldUTF8(dst, src, false) }
+
 // appendUpperUTF8 appends UTF-8 uppercase of src into dst at 0 allocs/op.
-func appendUpperUTF8(dst, src []byte) []byte {
-	for i := 0; i < len(src); {
-		b := src[i]
-		if b < utf8.RuneSelf {
-			dst = append(dst, textscan.Upper(b))
-			i++
-			continue
-		}
-		r, w := utf8.DecodeRune(src[i:])
-		dst = utf8.AppendRune(dst, unicode.ToUpper(r))
-		i += w
-	}
-	return dst
-}
+func appendUpperUTF8(dst, src []byte) []byte { return appendFoldUTF8(dst, src, true) }
 
 func trimSpaceBytes(src []byte, left, right bool) []byte {
 	start := 0
@@ -299,67 +297,39 @@ func evalSubstring(src []byte, start int64, hasLen bool, count int64) ([]byte, e
 	return src[byteStart:byteEnd], nil
 }
 
-func evalLeft(src []byte, n int64) []byte {
+func evalLeftRight(src []byte, n int64, fromRight bool) []byte {
 	if n == 0 || len(src) == 0 {
 		return nil
 	}
-	if isASCII(src) {
-		total := int64(len(src))
+	ascii := isASCII(src)
+	total := int64(len(src))
+	if !ascii {
+		total = int64(runeCountFast(src))
+	}
+	if !fromRight {
+		keep := n
 		if n < 0 {
-			keep := total + n
-			if keep <= 0 {
-				return nil
-			}
+			keep = total + n
+		}
+		if keep <= 0 {
+			return nil
+		}
+		if keep >= total {
+			return src
+		}
+		if ascii {
 			return src[:int(keep)]
 		}
-		if n >= total {
-			return src
+		end := 0
+		for c := int64(0); c < keep && end < len(src); c++ {
+			_, w := utf8.DecodeRune(src[end:])
+			end += w
 		}
-		return src[:int(n)]
+		return src[:end]
 	}
-	total := int64(runeCountFast(src))
-	keep := n
-	if n < 0 {
-		keep = total + n
-	}
-	if keep <= 0 {
-		return nil
-	}
-	if keep >= total {
-		return src
-	}
-	byteEnd := 0
-	for c := int64(0); c < keep && byteEnd < len(src); c++ {
-		_, w := utf8.DecodeRune(src[byteEnd:])
-		byteEnd += w
-	}
-	return src[:byteEnd]
-}
-
-func evalRight(src []byte, n int64) []byte {
-	if n == 0 || len(src) == 0 {
-		return nil
-	}
-	if isASCII(src) {
-		total := int64(len(src))
-		if n < 0 {
-			skip := -n
-			if skip >= total {
-				return nil
-			}
-			return src[int(skip):]
-		}
-		if n >= total {
-			return src
-		}
-		return src[int(total-n):]
-	}
-	total := int64(runeCountFast(src))
-	var skip int64
+	skip := total - n
 	if n < 0 {
 		skip = -n
-	} else {
-		skip = total - n
 	}
 	if skip <= 0 {
 		return src
@@ -367,13 +337,19 @@ func evalRight(src []byte, n int64) []byte {
 	if skip >= total {
 		return nil
 	}
-	byteStart := 0
-	for c := int64(0); c < skip && byteStart < len(src); c++ {
-		_, w := utf8.DecodeRune(src[byteStart:])
-		byteStart += w
+	if ascii {
+		return src[int(skip):]
 	}
-	return src[byteStart:]
+	start := 0
+	for c := int64(0); c < skip && start < len(src); c++ {
+		_, w := utf8.DecodeRune(src[start:])
+		start += w
+	}
+	return src[start:]
 }
+
+func evalLeft(src []byte, n int64) []byte  { return evalLeftRight(src, n, false) }
+func evalRight(src []byte, n int64) []byte { return evalLeftRight(src, n, true) }
 
 func evalStrpos(src, sub []byte) int64 {
 	if len(sub) == 0 {

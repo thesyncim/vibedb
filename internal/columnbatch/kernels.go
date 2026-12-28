@@ -202,103 +202,28 @@ func (col *Column) filterDictCodeSingleSelected(singleCode uint32, selIn, selOut
 }
 
 func (col *Column) filterDictBitset(matchBits *[32]uint64, selIn, selOut []uint16) []uint16 {
-	out := selOut[:0]
 	codes := col.DictCodes[:col.Rows]
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
-
-	// Fast path: <= 64 dictionary entries fit in a single uint64 register.
-	// Uses 8-wide unrolled branchless bitset-lookup + LUT compaction to avoid
-	// branch mispredictions at any selectivity.
-	if len(col.DictRefs) <= 64 {
-		m0 := matchBits[0]
-		if selIn == nil {
-			rows := len(codes)
-			var dst []uint16
-			if cap(selOut) >= rows {
-				dst = selOut[:rows]
-			} else {
-				dst = make([]uint16, rows)
-			}
-			n := 0
-			i := 0
-			for ; i+8 <= rows; i += 8 {
-				cs := codes[i : i+8 : i+8]
-				mask := uint8(
-					((m0 >> (cs[0] & 63)) & 1) |
-						(((m0 >> (cs[1] & 63)) & 1) << 1) |
-						(((m0 >> (cs[2] & 63)) & 1) << 2) |
-						(((m0 >> (cs[3] & 63)) & 1) << 3) |
-						(((m0 >> (cs[4] & 63)) & 1) << 4) |
-						(((m0 >> (cs[5] & 63)) & 1) << 5) |
-						(((m0 >> (cs[6] & 63)) & 1) << 6) |
-						(((m0 >> (cs[7] & 63)) & 1) << 7),
-				)
-				if hasNulls {
-					mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
-				}
-				if mask != 0 {
-					n = emitMask8U16(dst, n, uint16(i), mask)
-				}
-			}
-			for ; i < rows; i++ {
-				if (m0>>(codes[i]&63))&1 != 0 && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
-					dst[n] = uint16(i)
-					n++
-				}
-			}
-			return dst[:n]
+	small := len(col.DictRefs) <= 64
+	m0 := matchBits[0]
+	hit := func(c uint32) uint64 {
+		if small {
+			return (m0 >> (c & 63)) & 1
 		}
-
-		// Selection-vector branchless compaction (safe even when selOut aliases selIn
-		// because r is loaded before writing dst[n] with n <= index).
-		var dst []uint16
-		if cap(selOut) >= len(selIn) {
-			dst = selOut[:len(selIn)]
-		} else {
-			dst = make([]uint16, len(selIn))
-		}
-		n := 0
-		if !hasNulls {
-			for _, r := range selIn {
-				c := codes[r]
-				dst[n] = r
-				n += int((m0 >> (c & 63)) & 1)
-			}
-			return dst[:n]
-		}
-		for _, r := range selIn {
-			c := codes[r]
-			notNull := ((^nulls[r>>6]) >> (uint(r) & 63)) & 1
-			dst[n] = r
-			n += int(((m0 >> (c & 63)) & notNull) & 1)
-		}
-		return dst[:n]
+		return (matchBits[(c>>6)&31] >> (c & 63)) & 1
 	}
 
 	if selIn == nil {
 		rows := len(codes)
-		var dst []uint16
-		if cap(selOut) >= rows {
-			dst = selOut[:rows]
-		} else {
-			dst = make([]uint16, rows)
-		}
+		dst := growScratch(selOut, rows)
 		n := 0
 		i := 0
 		for ; i+8 <= rows; i += 8 {
 			cs := codes[i : i+8 : i+8]
-			c0, c1, c2, c3 := cs[0], cs[1], cs[2], cs[3]
-			c4, c5, c6, c7 := cs[4], cs[5], cs[6], cs[7]
 			mask := uint8(
-				((matchBits[(c0>>6)&31] >> (c0 & 63)) & 1) |
-					(((matchBits[(c1>>6)&31] >> (c1 & 63)) & 1) << 1) |
-					(((matchBits[(c2>>6)&31] >> (c2 & 63)) & 1) << 2) |
-					(((matchBits[(c3>>6)&31] >> (c3 & 63)) & 1) << 3) |
-					(((matchBits[(c4>>6)&31] >> (c4 & 63)) & 1) << 4) |
-					(((matchBits[(c5>>6)&31] >> (c5 & 63)) & 1) << 5) |
-					(((matchBits[(c6>>6)&31] >> (c6 & 63)) & 1) << 6) |
-					(((matchBits[(c7>>6)&31] >> (c7 & 63)) & 1) << 7),
+				hit(cs[0]) | (hit(cs[1]) << 1) | (hit(cs[2]) << 2) | (hit(cs[3]) << 3) |
+					(hit(cs[4]) << 4) | (hit(cs[5]) << 5) | (hit(cs[6]) << 6) | (hit(cs[7]) << 7),
 			)
 			if hasNulls {
 				mask &^= uint8(nulls[i>>6] >> (uint(i) & 63))
@@ -308,26 +233,76 @@ func (col *Column) filterDictBitset(matchBits *[32]uint64, selIn, selOut []uint1
 			}
 		}
 		for ; i < rows; i++ {
-			c := codes[i]
-			if (matchBits[(c>>6)&31]>>(c&63))&1 != 0 && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
+			if hit(codes[i]) != 0 && (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) {
 				dst[n] = uint16(i)
 				n++
 			}
 		}
 		return dst[:n]
 	}
-	if !hasNulls {
-		for _, r := range selIn {
-			c := codes[r]
-			if (matchBits[(c>>6)&31]>>(c&63))&1 != 0 {
-				out = append(out, r)
+
+	// Selection-vector branchless compaction (safe even when selOut aliases selIn
+	// because r is loaded before writing dst[n] with n <= index).
+	dst := growScratch(selOut, len(selIn))
+	n := 0
+	for _, r := range selIn {
+		ok := hit(codes[r])
+		if hasNulls {
+			ok &= (^nulls[r>>6]) >> (uint(r) & 63)
+		}
+		dst[n] = r
+		n += int(ok & 1)
+	}
+	return dst[:n]
+}
+
+// filterBytesMatch implements FilterBytesEQ (prefix=false) and FilterBytesPrefix (prefix=true).
+func filterBytesMatch(col *Column, target []byte, prefix bool, selIn, selOut []uint16) []uint16 {
+	if col == nil || col.Rows == 0 || (selIn != nil && len(selIn) == 0) {
+		return selOut[:0]
+	}
+	tLen := uint64(len(target))
+	arena := col.Arena
+	refMatch := func(ref uint64) bool {
+		l := ref & refLenMask
+		if prefix {
+			if l < tLen {
+				return false
+			}
+		} else if l != tLen {
+			return false
+		}
+		off := int(ref >> refOffBits)
+		return bytes.Equal(arena[off:off+int(tLen)], target)
+	}
+	if col.HasDict() && len(col.DictRefs) <= MaxDictFilterEntries &&
+		(len(col.DictRefs) == 1 || selIn == nil || len(col.DictRefs) <= len(selIn)) {
+		var matchBits [32]uint64
+		matchCount := 0
+		var singleCode uint32
+		for d, ref := range col.DictRefs {
+			if refMatch(ref) {
+				matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
+				matchCount++
+				singleCode = uint32(d)
+			}
+		}
+		return FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut)
+	}
+	out := selOut[:0]
+	refs := col.Refs[:col.Rows]
+	hasNulls := col.hasNulls
+	nulls := col.Nulls
+	if selIn == nil {
+		for i, ref := range refs {
+			if (!hasNulls || (nulls[i>>6]>>(uint(i)&63))&1 == 0) && refMatch(ref) {
+				out = append(out, uint16(i))
 			}
 		}
 		return out
 	}
 	for _, r := range selIn {
-		c := codes[r]
-		if (matchBits[(c>>6)&31]>>(c&63))&1 != 0 && (nulls[r>>6]>>(uint(r)&63))&1 == 0 {
+		if (!hasNulls || (nulls[r>>6]>>(uint(r)&63))&1 == 0) && refMatch(refs[r]) {
 			out = append(out, r)
 		}
 	}
@@ -338,201 +313,13 @@ func (col *Column) filterDictBitset(matchBits *[32]uint64, selIn, selOut []uint1
 // Uses dictionary-level predicate evaluation when col.HasDict(), and packed-ref
 // length rejection otherwise. NULL rows never match.
 func FilterBytesEQ(col *Column, target []byte, selIn, selOut []uint16) []uint16 {
-	out := selOut[:0]
-	if col == nil || col.Rows == 0 {
-		return out
-	}
-	if selIn != nil && len(selIn) == 0 {
-		return out
-	}
-	tLen := uint64(len(target))
-	arena := col.Arena
-
-	if col.HasDict() && len(col.DictRefs) <= MaxDictFilterEntries &&
-		(len(col.DictRefs) == 1 || selIn == nil || len(col.DictRefs) <= len(selIn)) {
-		var matchBits [32]uint64
-		matchCount := 0
-		var singleCode uint32
-		for d, ref := range col.DictRefs {
-			if ref&refLenMask != tLen {
-				continue
-			}
-			off := int(ref >> refOffBits)
-			if bytes.Equal(arena[off:off+int(tLen)], target) {
-				matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
-				matchCount++
-				singleCode = uint32(d)
-			}
-		}
-		return FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut)
-	}
-
-	return col.filterRefsEQ(target, selIn, selOut)
-}
-
-func (col *Column) filterRefsEQ(target []byte, selIn, selOut []uint16) []uint16 {
-	out := selOut[:0]
-	tLen := uint64(len(target))
-	arena := col.Arena
-	refs := col.Refs[:col.Rows]
-	hasNulls := col.hasNulls
-	nulls := col.Nulls
-
-	if selIn == nil {
-		if !hasNulls {
-			for i, ref := range refs {
-				if ref&refLenMask != tLen {
-					continue
-				}
-				off := int(ref >> refOffBits)
-				if bytes.Equal(arena[off:off+int(tLen)], target) {
-					out = append(out, uint16(i))
-				}
-			}
-			return out
-		}
-		for i, ref := range refs {
-			if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-				continue
-			}
-			if ref&refLenMask != tLen {
-				continue
-			}
-			off := int(ref >> refOffBits)
-			if bytes.Equal(arena[off:off+int(tLen)], target) {
-				out = append(out, uint16(i))
-			}
-		}
-		return out
-	}
-
-	if !hasNulls {
-		for _, r := range selIn {
-			ref := refs[r]
-			if ref&refLenMask != tLen {
-				continue
-			}
-			off := int(ref >> refOffBits)
-			if bytes.Equal(arena[off:off+int(tLen)], target) {
-				out = append(out, r)
-			}
-		}
-		return out
-	}
-	for _, r := range selIn {
-		if (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-			continue
-		}
-		ref := refs[r]
-		if ref&refLenMask != tLen {
-			continue
-		}
-		off := int(ref >> refOffBits)
-		if bytes.Equal(arena[off:off+int(tLen)], target) {
-			out = append(out, r)
-		}
-	}
-	return out
+	return filterBytesMatch(col, target, false, selIn, selOut)
 }
 
 // FilterBytesPrefix evaluates bytes.HasPrefix(col[row], prefix) for TypeBytes
 // columns. Uses dictionary-level evaluation when col.HasDict(). NULL rows never match.
 func FilterBytesPrefix(col *Column, prefix []byte, selIn, selOut []uint16) []uint16 {
-	out := selOut[:0]
-	if col == nil || col.Rows == 0 {
-		return out
-	}
-	if selIn != nil && len(selIn) == 0 {
-		return out
-	}
-	pLen := uint64(len(prefix))
-	arena := col.Arena
-
-	if col.HasDict() && len(col.DictRefs) <= MaxDictFilterEntries &&
-		(len(col.DictRefs) == 1 || selIn == nil || len(col.DictRefs) <= len(selIn)) {
-		var matchBits [32]uint64
-		matchCount := 0
-		var singleCode uint32
-		for d, ref := range col.DictRefs {
-			if ref&refLenMask < pLen {
-				continue
-			}
-			off := int(ref >> refOffBits)
-			if bytes.Equal(arena[off:off+int(pLen)], prefix) {
-				matchBits[d>>6] |= uint64(1) << (uint(d) & 63)
-				matchCount++
-				singleCode = uint32(d)
-			}
-		}
-		return FilterDictCodes(col, &matchBits, matchCount, singleCode, selIn, selOut)
-	}
-
-	return col.filterRefsPrefix(prefix, selIn, selOut)
-}
-
-func (col *Column) filterRefsPrefix(prefix []byte, selIn, selOut []uint16) []uint16 {
-	out := selOut[:0]
-	pLen := uint64(len(prefix))
-	arena := col.Arena
-	refs := col.Refs[:col.Rows]
-	hasNulls := col.hasNulls
-	nulls := col.Nulls
-
-	if selIn == nil {
-		if !hasNulls {
-			for i, ref := range refs {
-				if ref&refLenMask < pLen {
-					continue
-				}
-				off := int(ref >> refOffBits)
-				if bytes.Equal(arena[off:off+int(pLen)], prefix) {
-					out = append(out, uint16(i))
-				}
-			}
-			return out
-		}
-		for i, ref := range refs {
-			if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-				continue
-			}
-			if ref&refLenMask < pLen {
-				continue
-			}
-			off := int(ref >> refOffBits)
-			if bytes.Equal(arena[off:off+int(pLen)], prefix) {
-				out = append(out, uint16(i))
-			}
-		}
-		return out
-	}
-
-	if !hasNulls {
-		for _, r := range selIn {
-			ref := refs[r]
-			if ref&refLenMask < pLen {
-				continue
-			}
-			off := int(ref >> refOffBits)
-			if bytes.Equal(arena[off:off+int(pLen)], prefix) {
-				out = append(out, r)
-			}
-		}
-		return out
-	}
-	for _, r := range selIn {
-		if (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-			continue
-		}
-		ref := refs[r]
-		if ref&refLenMask < pLen {
-			continue
-		}
-		off := int(ref >> refOffBits)
-		if bytes.Equal(arena[off:off+int(pLen)], prefix) {
-			out = append(out, r)
-		}
-	}
-	return out
+	return filterBytesMatch(col, prefix, true, selIn, selOut)
 }
 
 // FilterIsNull selects all NULL rows using word-at-a-time SIMD/LUT bitset
@@ -678,11 +465,31 @@ func HashColumn64(col *Column, sel []uint16, hashesOut []uint64) []uint64 {
 	return col.mixHashes(sel, hashesOut)
 }
 
+func mixHashesRows(sel []uint16, hashesOut []uint64, hasNulls bool, nulls []uint64, hashRow func(row int) uint64) []uint64 {
+	if sel == nil {
+		for i := range hashesOut {
+			if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
+				hashesOut[i] = mixHash64(hashesOut[i], hashNull)
+			} else {
+				hashesOut[i] = mixHash64(hashesOut[i], hashRow(i))
+			}
+		}
+		return hashesOut
+	}
+	for i, r := range sel {
+		if hasNulls && (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
+			hashesOut[i] = mixHash64(hashesOut[i], hashNull)
+		} else {
+			hashesOut[i] = mixHash64(hashesOut[i], hashRow(int(r)))
+		}
+	}
+	return hashesOut
+}
+
 func (col *Column) mixHashes(sel []uint16, hashesOut []uint64) []uint64 {
 	n := len(hashesOut)
 	hasNulls := col.hasNulls
 	nulls := col.Nulls
-
 	switch col.Type {
 	case TypeInt64, TypeDecimal:
 		if sel == nil && !hasNulls {
@@ -690,81 +497,13 @@ func (col *Column) mixHashes(sel []uint16, hashesOut []uint64) []uint64 {
 			return hashesOut
 		}
 		vals := col.I64
-		if sel == nil {
-			for i := 0; i < n; i++ {
-				if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-					hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-				} else {
-					hashesOut[i] = mixHash64(hashesOut[i], uint64(vals[i]))
-				}
-			}
-			return hashesOut
-		}
-		if !hasNulls {
-			for i, r := range sel {
-				hashesOut[i] = mixHash64(hashesOut[i], uint64(vals[r]))
-			}
-			return hashesOut
-		}
-		for i, r := range sel {
-			if (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-				hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-			} else {
-				hashesOut[i] = mixHash64(hashesOut[i], uint64(vals[r]))
-			}
-		}
-		return hashesOut
-
+		return mixHashesRows(sel, hashesOut, hasNulls, nulls, func(r int) uint64 { return uint64(vals[r]) })
 	case TypeFloat64:
 		vals := col.F64
-		if sel == nil {
-			if !hasNulls {
-				for i := 0; i < n; i++ {
-					hashesOut[i] = mixHash64(hashesOut[i], canonicalFloat64Bits(vals[i]))
-				}
-				return hashesOut
-			}
-			for i := 0; i < n; i++ {
-				if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-					hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-				} else {
-					hashesOut[i] = mixHash64(hashesOut[i], canonicalFloat64Bits(vals[i]))
-				}
-			}
-			return hashesOut
-		}
-		for i, r := range sel {
-			if hasNulls && (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-				hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-			} else {
-				hashesOut[i] = mixHash64(hashesOut[i], canonicalFloat64Bits(vals[r]))
-			}
-		}
-		return hashesOut
-
+		return mixHashesRows(sel, hashesOut, hasNulls, nulls, func(r int) uint64 { return canonicalFloat64Bits(vals[r]) })
 	case TypeBool:
 		bwords := col.Bools
-		if sel == nil {
-			for i := 0; i < n; i++ {
-				if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-					hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-				} else {
-					v := (bwords[i>>6] >> (uint(i) & 63)) & 1
-					hashesOut[i] = mixHash64(hashesOut[i], v+1)
-				}
-			}
-			return hashesOut
-		}
-		for i, r := range sel {
-			if hasNulls && (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-				hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-			} else {
-				v := (bwords[r>>6] >> (uint(r) & 63)) & 1
-				hashesOut[i] = mixHash64(hashesOut[i], v+1)
-			}
-		}
-		return hashesOut
-
+		return mixHashesRows(sel, hashesOut, hasNulls, nulls, func(r int) uint64 { return ((bwords[r>>6] >> (uint(r) & 63)) & 1) + 1 })
 	case TypeBytes:
 		arena := col.Arena
 		if col.HasDict() && len(col.DictRefs) <= 512 {
@@ -774,65 +513,17 @@ func (col *Column) mixHashes(sel []uint16, hashesOut []uint64) []uint64 {
 				dictHashes[d] = xxhash.Sum64(arena[off : off+length])
 			}
 			codes := col.DictCodes
-			if sel == nil {
-				if !hasNulls {
-					for i := 0; i < n; i++ {
-						hashesOut[i] = mixHash64(hashesOut[i], dictHashes[codes[i]])
-					}
-					return hashesOut
-				}
-				for i := 0; i < n; i++ {
-					if (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-						hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-					} else {
-						hashesOut[i] = mixHash64(hashesOut[i], dictHashes[codes[i]])
-					}
-				}
-				return hashesOut
-			}
-			if !hasNulls {
-				for i, r := range sel {
-					hashesOut[i] = mixHash64(hashesOut[i], dictHashes[codes[r]])
-				}
-				return hashesOut
-			}
-			for i, r := range sel {
-				if (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-					hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-				} else {
-					hashesOut[i] = mixHash64(hashesOut[i], dictHashes[codes[r]])
-				}
-			}
-			return hashesOut
+			return mixHashesRows(sel, hashesOut, hasNulls, nulls, func(r int) uint64 { return dictHashes[codes[r]] })
 		}
 		refs := col.Refs
-		if sel == nil {
-			for i := 0; i < n; i++ {
-				if hasNulls && (nulls[i>>6]>>(uint(i)&63))&1 != 0 {
-					hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-				} else {
-					off, length := UnpackRef(refs[i])
-					hashesOut[i] = mixHash64(hashesOut[i], xxhash.Sum64(arena[off:off+length]))
-				}
-			}
-			return hashesOut
-		}
-		for i, r := range sel {
-			if hasNulls && (nulls[r>>6]>>(uint(r)&63))&1 != 0 {
-				hashesOut[i] = mixHash64(hashesOut[i], hashNull)
-			} else {
-				off, length := UnpackRef(refs[r])
-				hashesOut[i] = mixHash64(hashesOut[i], xxhash.Sum64(arena[off:off+length]))
-			}
-		}
-		return hashesOut
-
+		return mixHashesRows(sel, hashesOut, hasNulls, nulls, func(r int) uint64 {
+			off, length := UnpackRef(refs[r])
+			return xxhash.Sum64(arena[off : off+length])
+		})
 	case TypeDynamic:
-		kinds := col.Kinds
-		words := col.Words
-		arena := col.Arena
+		kinds, words, arena := col.Kinds, col.Words, col.Arena
 		if sel == nil {
-			for i := 0; i < n; i++ {
+			for i := range n {
 				hashesOut[i] = hashDynamicRow(hashesOut[i], i, hasNulls, nulls, kinds, words, arena)
 			}
 			return hashesOut
@@ -842,7 +533,6 @@ func (col *Column) mixHashes(sel []uint16, hashesOut []uint64) []uint64 {
 		}
 		return hashesOut
 	}
-
 	return hashesOut
 }
 

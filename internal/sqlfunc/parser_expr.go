@@ -14,8 +14,8 @@ func (p *parser) parseExpr() (exprNode, error) {
 	return p.parseOr()
 }
 
-func (p *parser) parseOr() (exprNode, error) {
-	left, err := p.parseAnd()
+func (p *parser) parseLeftAssoc(next func() (exprNode, error), match func(token) (tokKind, string, bool)) (exprNode, error) {
+	left, err := next()
 	if err != nil {
 		return nil, err
 	}
@@ -24,38 +24,29 @@ func (p *parser) parseOr() (exprNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !pk.isKeyword("OR") {
+		op, kw, ok := match(pk)
+		if !ok {
 			return left, nil
 		}
 		_, _ = p.l.next()
-		right, err := p.parseAnd()
+		right, err := next()
 		if err != nil {
 			return nil, err
 		}
-		left = &binaryExpr{kwOp: "OR", left: left, right: right}
+		left = &binaryExpr{op: op, kwOp: kw, left: left, right: right}
 	}
 }
 
+func (p *parser) parseOr() (exprNode, error) {
+	return p.parseLeftAssoc(p.parseAnd, func(pk token) (tokKind, string, bool) {
+		return 0, "OR", pk.isKeyword("OR")
+	})
+}
+
 func (p *parser) parseAnd() (exprNode, error) {
-	left, err := p.parseNot()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		pk, err := p.l.peek()
-		if err != nil {
-			return nil, err
-		}
-		if !pk.isKeyword("AND") {
-			return left, nil
-		}
-		_, _ = p.l.next()
-		right, err := p.parseNot()
-		if err != nil {
-			return nil, err
-		}
-		left = &binaryExpr{kwOp: "AND", left: left, right: right}
-	}
+	return p.parseLeftAssoc(p.parseNot, func(pk token) (tokKind, string, bool) {
+		return 0, "AND", pk.isKeyword("AND")
+	})
 }
 
 func (p *parser) parseNot() (exprNode, error) {
@@ -257,69 +248,21 @@ func (p *parser) parseComparison() (exprNode, error) {
 }
 
 func (p *parser) parseConcat() (exprNode, error) {
-	left, err := p.parseAdditive()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		pk, err := p.l.peek()
-		if err != nil {
-			return nil, err
-		}
-		if pk.kind != tokConcat {
-			return left, nil
-		}
-		_, _ = p.l.next()
-		right, err := p.parseAdditive()
-		if err != nil {
-			return nil, err
-		}
-		left = &binaryExpr{op: tokConcat, left: left, right: right}
-	}
+	return p.parseLeftAssoc(p.parseAdditive, func(pk token) (tokKind, string, bool) {
+		return tokConcat, "", pk.kind == tokConcat
+	})
 }
 
 func (p *parser) parseAdditive() (exprNode, error) {
-	left, err := p.parseMultiplicative()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		pk, err := p.l.peek()
-		if err != nil {
-			return nil, err
-		}
-		if pk.kind != tokPlus && pk.kind != tokMinus {
-			return left, nil
-		}
-		opTok, _ := p.l.next()
-		right, err := p.parseMultiplicative()
-		if err != nil {
-			return nil, err
-		}
-		left = &binaryExpr{op: opTok.kind, left: left, right: right}
-	}
+	return p.parseLeftAssoc(p.parseMultiplicative, func(pk token) (tokKind, string, bool) {
+		return pk.kind, "", pk.kind == tokPlus || pk.kind == tokMinus
+	})
 }
 
 func (p *parser) parseMultiplicative() (exprNode, error) {
-	left, err := p.parseUnary()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		pk, err := p.l.peek()
-		if err != nil {
-			return nil, err
-		}
-		if pk.kind != tokStar && pk.kind != tokSlash && pk.kind != tokPercent {
-			return left, nil
-		}
-		opTok, _ := p.l.next()
-		right, err := p.parseUnary()
-		if err != nil {
-			return nil, err
-		}
-		left = &binaryExpr{op: opTok.kind, left: left, right: right}
-	}
+	return p.parseLeftAssoc(p.parseUnary, func(pk token) (tokKind, string, bool) {
+		return pk.kind, "", pk.kind == tokStar || pk.kind == tokSlash || pk.kind == tokPercent
+	})
 }
 
 func (p *parser) parseUnary() (exprNode, error) {

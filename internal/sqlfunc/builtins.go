@@ -119,37 +119,109 @@ func lookupBuiltin(schema, name string) (builtinID, bool) {
 	}
 }
 
+func builtinArity(name string, got, lo, hi int) error {
+	if got >= lo && got <= hi {
+		return nil
+	}
+	if lo == hi {
+		return fmt.Errorf("%w: %s expects %d argument(s)", ErrArityMismatch, name, lo)
+	}
+	return fmt.Errorf("%w: %s expects %d..%d arguments", ErrArityMismatch, name, lo, hi)
+}
+
+func builtinName(id builtinID) string {
+	switch id {
+	case builtinLower:
+		return "lower"
+	case builtinUpper:
+		return "upper"
+	case builtinTrim, builtinLTrim, builtinRTrim:
+		return "trim"
+	case builtinLength:
+		return "length"
+	case builtinOctetLength:
+		return "octet_length"
+	case builtinReplace:
+		return "replace"
+	case builtinSplitPart:
+		return "split_part"
+	case builtinSubstring:
+		return "substring"
+	case builtinLeft:
+		return "left"
+	case builtinRight:
+		return "right"
+	case builtinStrpos:
+		return "strpos"
+	case builtinLPad, builtinRPad:
+		return "lpad/rpad"
+	case builtinConcatWS:
+		return "concat_ws"
+	case builtinUnaccent:
+		return "unaccent"
+	case builtinArrayToString:
+		return "array_to_string"
+	case builtinArrayLength:
+		return "array_length"
+	case builtinCardinality:
+		return "cardinality"
+	case builtinArraySubscript:
+		return "array subscript"
+	case builtinStringToArray:
+		return "string_to_array"
+	case builtinNullIf:
+		return "nullif"
+	case builtinAbs:
+		return "abs"
+	case builtinRound:
+		return "round"
+	case builtinFloor:
+		return "floor"
+	case builtinCeil:
+		return "ceil"
+	case builtinLeast, builtinGreatest:
+		return "least/greatest"
+	default:
+		return "builtin"
+	}
+}
+
+func requireTextAt(args []Value, i int, s *EvalScratch) ([]byte, error) {
+	return requireTextBytes(args[i], s)
+}
+
+func evalUnaryText(id builtinID, args []Value, s *EvalScratch, fn func([]byte, []byte) []byte) (Value, error) {
+	if err := builtinArity(builtinName(id), len(args), 1, 1); err != nil {
+		return NullValue(), err
+	}
+	if args[0].Kind == KindNull {
+		return NullValue(), nil
+	}
+	src, err := requireTextAt(args, 0, s)
+	if err != nil {
+		return NullValue(), err
+	}
+	start := len(s.arena)
+	s.arena = fn(s.arena, src)
+	return TextValue(s.arena[start:]), nil
+}
+
 // evalBuiltin executes a pre-resolved scalar builtin using args (a subslice of
 // scratch.stack) and appends any output bytes into scratch.arena at 0 allocs/op.
 func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 	switch id {
 	case builtinLower, builtinUpper:
-		if len(args) != 1 {
-			if id == builtinUpper {
-				return NullValue(), fmt.Errorf("%w: upper expects 1 argument", ErrArityMismatch)
-			}
-			return NullValue(), fmt.Errorf("%w: lower expects 1 argument", ErrArityMismatch)
+		fn := appendLowerUTF8
+		if id == builtinUpper {
+			fn = appendUpperUTF8
 		}
-		if args[0].Kind == KindNull {
-			return NullValue(), nil
-		}
-		src, err := requireTextBytes(args[0], s)
-		if err != nil {
-			return NullValue(), err
-		}
-		start := len(s.arena)
-		if id == builtinLower {
-			s.arena = appendLowerUTF8(s.arena, src)
-		} else {
-			s.arena = appendUpperUTF8(s.arena, src)
-		}
-		return TextValue(s.arena[start:]), nil
+		return evalUnaryText(id, args, s, fn)
 
 	case builtinTrim, builtinLTrim, builtinRTrim:
-		if len(args) < 1 || len(args) > 2 {
-			return NullValue(), fmt.Errorf("%w: trim expects 1 or 2 arguments", ErrArityMismatch)
+		if err := builtinArity(builtinName(id), len(args), 1, 2); err != nil {
+			return NullValue(), err
 		}
-		if args[0].Kind == KindNull {
+		if hasNullArg(args) {
 			return NullValue(), nil
 		}
 		src, err := requireTextBytes(args[0], s)
@@ -161,9 +233,6 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		if len(args) == 1 {
 			return TextValue(trimSpaceBytes(src, left, right)), nil
 		}
-		if args[1].Kind == KindNull {
-			return NullValue(), nil
-		}
 		cut, err := requireTextBytes(args[1], s)
 		if err != nil {
 			return NullValue(), err
@@ -171,11 +240,8 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return TextValue(trimCutsetBytes(src, cut, left, right)), nil
 
 	case builtinLength, builtinOctetLength:
-		if len(args) != 1 {
-			if id == builtinOctetLength {
-				return NullValue(), fmt.Errorf("%w: octet_length expects 1 argument", ErrArityMismatch)
-			}
-			return NullValue(), fmt.Errorf("%w: length expects 1 argument", ErrArityMismatch)
+		if err := builtinArity(builtinName(id), len(args), 1, 1); err != nil {
+			return NullValue(), err
 		}
 		if args[0].Kind == KindNull {
 			return NullValue(), nil
@@ -190,8 +256,8 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return Int64Value(int64(runeCountFast(src))), nil
 
 	case builtinReplace:
-		if len(args) != 3 {
-			return NullValue(), fmt.Errorf("%w: replace expects 3 arguments", ErrArityMismatch)
+		if err := builtinArity("replace", len(args), 3, 3); err != nil {
+			return NullValue(), err
 		}
 		if hasNullArg(args) {
 			return NullValue(), nil
@@ -223,8 +289,8 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return TextValue(s.arena[start:]), nil
 
 	case builtinSplitPart:
-		if len(args) != 3 {
-			return NullValue(), fmt.Errorf("%w: split_part expects 3 arguments", ErrArityMismatch)
+		if err := builtinArity("split_part", len(args), 3, 3); err != nil {
+			return NullValue(), err
 		}
 		if hasNullArg(args) {
 			return NullValue(), nil
@@ -248,8 +314,8 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return TextValue(part), nil
 
 	case builtinSubstring:
-		if len(args) < 2 || len(args) > 3 {
-			return NullValue(), fmt.Errorf("%w: substring expects 2 or 3 arguments", ErrArityMismatch)
+		if err := builtinArity("substring", len(args), 2, 3); err != nil {
+			return NullValue(), err
 		}
 		if hasNullArg(args) {
 			return NullValue(), nil
@@ -277,13 +343,10 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return TextValue(sub), nil
 
 	case builtinLeft, builtinRight:
-		if len(args) != 2 {
-			if id == builtinRight {
-				return NullValue(), fmt.Errorf("%w: right expects 2 arguments", ErrArityMismatch)
-			}
-			return NullValue(), fmt.Errorf("%w: left expects 2 arguments", ErrArityMismatch)
+		if err := builtinArity(builtinName(id), len(args), 2, 2); err != nil {
+			return NullValue(), err
 		}
-		if args[0].Kind == KindNull || args[1].Kind == KindNull {
+		if hasNullArg(args) {
 			return NullValue(), nil
 		}
 		src, err := requireTextBytes(args[0], s)
@@ -300,10 +363,10 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return TextValue(evalLeft(src, n)), nil
 
 	case builtinStrpos:
-		if len(args) != 2 {
-			return NullValue(), fmt.Errorf("%w: strpos expects 2 arguments", ErrArityMismatch)
+		if err := builtinArity("strpos", len(args), 2, 2); err != nil {
+			return NullValue(), err
 		}
-		if args[0].Kind == KindNull || args[1].Kind == KindNull {
+		if hasNullArg(args) {
 			return NullValue(), nil
 		}
 		src, err := requireTextBytes(args[0], s)
@@ -317,8 +380,8 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return Int64Value(evalStrpos(src, sub)), nil
 
 	case builtinLPad, builtinRPad:
-		if len(args) < 2 || len(args) > 3 {
-			return NullValue(), fmt.Errorf("%w: lpad/rpad expects 2 or 3 arguments", ErrArityMismatch)
+		if err := builtinArity("lpad/rpad", len(args), 2, 3); err != nil {
+			return NullValue(), err
 		}
 		if hasNullArg(args) {
 			return NullValue(), nil
@@ -352,8 +415,7 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 				continue
 			}
 			var err error
-			s.arena, err = appendValueAsTextBounded(s.arena, args[i], start)
-			if err != nil {
+			if s.arena, err = appendValueAsTextBounded(s.arena, args[i], start); err != nil {
 				return NullValue(), err
 			}
 		}
@@ -382,8 +444,7 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 				}
 				s.arena = append(s.arena, sep...)
 			}
-			s.arena, err = appendValueAsTextBounded(s.arena, args[i], start)
-			if err != nil {
+			if s.arena, err = appendValueAsTextBounded(s.arena, args[i], start); err != nil {
 				return NullValue(), err
 			}
 			wrote = true
@@ -391,23 +452,14 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return TextValue(s.arena[start:]), nil
 
 	case builtinUnaccent:
-		var textArg Value
-		switch len(args) {
-		case 1:
-			if args[0].Kind == KindNull {
-				return NullValue(), nil
-			}
-			textArg = args[0]
-		case 2:
-			// PostgreSQL 2-arg form: unaccent(regdictionary, text) e.g. public.unaccent('public.unaccent', input_text)
-			if args[0].Kind == KindNull || args[1].Kind == KindNull {
-				return NullValue(), nil
-			}
-			textArg = args[1]
-		default:
-			return NullValue(), fmt.Errorf("%w: unaccent expects 1 or 2 arguments", ErrArityMismatch)
+		if err := builtinArity("unaccent", len(args), 1, 2); err != nil {
+			return NullValue(), err
 		}
-		src, err := requireTextBytes(textArg, s)
+		if hasNullArg(args) {
+			return NullValue(), nil
+		}
+		// 2-arg PostgreSQL form: unaccent(regdictionary, text)
+		src, err := requireTextBytes(args[len(args)-1], s)
 		if err != nil {
 			return NullValue(), err
 		}
@@ -416,8 +468,8 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return TextValue(s.arena[start:]), nil
 
 	case builtinArrayToString:
-		if len(args) < 2 || len(args) > 3 {
-			return NullValue(), fmt.Errorf("%w: array_to_string expects 2 or 3 arguments", ErrArityMismatch)
+		if err := builtinArity("array_to_string", len(args), 2, 3); err != nil {
+			return NullValue(), err
 		}
 		if args[0].Kind == KindNull || args[1].Kind == KindNull {
 			return NullValue(), nil
@@ -430,12 +482,10 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		if err != nil {
 			return NullValue(), err
 		}
-		hasNullStr := false
+		hasNullStr := len(args) == 3 && args[2].Kind != KindNull
 		var nullStr []byte
-		if len(args) == 3 && args[2].Kind != KindNull {
-			hasNullStr = true
-			nullStr, err = requireTextBytes(args[2], s)
-			if err != nil {
+		if hasNullStr {
+			if nullStr, err = requireTextBytes(args[2], s); err != nil {
 				return NullValue(), err
 			}
 		}
@@ -446,69 +496,45 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		}
 		return TextValue(s.arena[start:]), nil
 
-	case builtinArrayLength:
-		if len(args) != 2 {
-			return NullValue(), fmt.Errorf("%w: array_length expects 2 arguments", ErrArityMismatch)
+	case builtinArrayLength, builtinCardinality, builtinArraySubscript:
+		lo, hi := 2, 2
+		if id == builtinCardinality {
+			lo, hi = 1, 1
 		}
-		if args[0].Kind == KindNull || args[1].Kind == KindNull {
+		if err := builtinArity(builtinName(id), len(args), lo, hi); err != nil {
+			return NullValue(), err
+		}
+		if hasNullArg(args) {
 			return NullValue(), nil
 		}
 		rawArr, err := requireTextOrArrayBytes(args[0])
 		if err != nil {
 			return NullValue(), err
 		}
-		dim, err := valueAsInt64(args[1])
+		if id == builtinCardinality {
+			n, err := countArrayElements(rawArr, false)
+			if err != nil {
+				return NullValue(), err
+			}
+			return Int64Value(n), nil
+		}
+		arg1, err := valueAsInt64(args[1])
 		if err != nil {
 			return NullValue(), err
 		}
-		if dim != 1 {
-			return NullValue(), nil
-		}
-		n, err := countArrayElements(rawArr, true)
-		if err != nil {
-			return NullValue(), err
-		}
-		if n == 0 {
-			// PostgreSQL: array_length('{}'::text[], 1) is NULL.
-			return NullValue(), nil
-		}
-		return Int64Value(n), nil
-
-	case builtinCardinality:
-		if len(args) != 1 {
-			return NullValue(), fmt.Errorf("%w: cardinality expects 1 argument", ErrArityMismatch)
-		}
-		if args[0].Kind == KindNull {
-			return NullValue(), nil
-		}
-		rawArr, err := requireTextOrArrayBytes(args[0])
-		if err != nil {
-			return NullValue(), err
-		}
-		n, err := countArrayElements(rawArr, false)
-		if err != nil {
-			return NullValue(), err
-		}
-		return Int64Value(n), nil
-
-	case builtinArraySubscript:
-		if len(args) != 2 {
-			return NullValue(), fmt.Errorf("%w: array subscript expects an array and one index", ErrArityMismatch)
-		}
-		if args[0].Kind == KindNull || args[1].Kind == KindNull {
-			return NullValue(), nil
-		}
-		rawArr, err := requireTextOrArrayBytes(args[0])
-		if err != nil {
-			return NullValue(), err
-		}
-		index, err := valueAsInt64(args[1])
-		if err != nil {
-			return NullValue(), err
+		if id == builtinArrayLength {
+			if arg1 != 1 {
+				return NullValue(), nil
+			}
+			n, err := countArrayElements(rawArr, true)
+			if err != nil || n == 0 {
+				return NullValue(), err
+			}
+			return Int64Value(n), nil
 		}
 		start := len(s.arena)
 		var found bool
-		s.arena, found, err = appendArrayElement(s.arena, rawArr, index)
+		s.arena, found, err = appendArrayElement(s.arena, rawArr, arg1)
 		if err != nil || !found {
 			s.arena = s.arena[:start]
 			return NullValue(), err
@@ -516,8 +542,8 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return TextValue(s.arena[start:]), nil
 
 	case builtinStringToArray:
-		if len(args) < 2 || len(args) > 3 {
-			return NullValue(), fmt.Errorf("%w: string_to_array expects 2 or 3 arguments", ErrArityMismatch)
+		if err := builtinArity("string_to_array", len(args), 2, 3); err != nil {
+			return NullValue(), err
 		}
 		if args[0].Kind == KindNull {
 			return NullValue(), nil
@@ -529,17 +555,14 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		delimNull := args[1].Kind == KindNull
 		var delim []byte
 		if !delimNull {
-			delim, err = requireTextBytes(args[1], s)
-			if err != nil {
+			if delim, err = requireTextBytes(args[1], s); err != nil {
 				return NullValue(), err
 			}
 		}
-		hasNullStr := false
+		hasNullStr := len(args) == 3 && args[2].Kind != KindNull
 		var nullStr []byte
-		if len(args) == 3 && args[2].Kind != KindNull {
-			hasNullStr = true
-			nullStr, err = requireTextBytes(args[2], s)
-			if err != nil {
+		if hasNullStr {
+			if nullStr, err = requireTextBytes(args[2], s); err != nil {
 				return NullValue(), err
 			}
 		}
@@ -551,33 +574,26 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 		return ArrayValue(s.arena[start:]), nil
 
 	case builtinNullIf:
-		if len(args) != 2 {
-			return NullValue(), fmt.Errorf("%w: nullif expects 2 arguments", ErrArityMismatch)
+		if err := builtinArity("nullif", len(args), 2, 2); err != nil {
+			return NullValue(), err
 		}
-		if args[0].Kind == KindNull {
-			return NullValue(), nil
-		}
-		if args[1].Kind == KindNull {
+		if args[0].Kind == KindNull || args[1].Kind == KindNull {
 			return args[0], nil
 		}
 		cmp, err := compareValues(args[0], args[1])
-		if err != nil {
+		if err != nil || cmp == 0 {
 			return NullValue(), err
-		}
-		if cmp == 0 {
-			return NullValue(), nil
 		}
 		return args[0], nil
 
 	case builtinAbs:
-		if len(args) != 1 {
-			return NullValue(), fmt.Errorf("%w: abs expects 1 argument", ErrArityMismatch)
+		if err := builtinArity("abs", len(args), 1, 1); err != nil {
+			return NullValue(), err
 		}
 		if args[0].Kind == KindNull {
 			return NullValue(), nil
 		}
-		switch args[0].Kind {
-		case KindInt64:
+		if args[0].Kind == KindInt64 {
 			v := args[0].Int64
 			if v == math.MinInt64 {
 				return NullValue(), fmt.Errorf("%w: int64 overflow in abs", ErrRuntime)
@@ -586,60 +602,46 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 				v = -v
 			}
 			return Int64Value(v), nil
-		case KindFloat64:
-			return Float64Value(math.Abs(args[0].Float)), nil
-		default:
-			f, err := valueAsFloat64(args[0])
-			if err != nil {
-				return NullValue(), err
-			}
-			return Float64Value(math.Abs(f)), nil
-		}
-
-	case builtinRound:
-		if len(args) < 1 || len(args) > 2 {
-			return NullValue(), fmt.Errorf("%w: round expects 1 or 2 arguments", ErrArityMismatch)
-		}
-		if args[0].Kind == KindNull {
-			return NullValue(), nil
-		}
-		if len(args) == 2 && args[1].Kind == KindNull {
-			return NullValue(), nil
-		}
-		if len(args) == 1 {
-			if args[0].Kind == KindInt64 {
-				return args[0], nil
-			}
-			f, err := valueAsFloat64(args[0])
-			if err != nil {
-				return NullValue(), err
-			}
-			return Float64Value(math.Round(f)), nil
 		}
 		f, err := valueAsFloat64(args[0])
 		if err != nil {
 			return NullValue(), err
 		}
+		return Float64Value(math.Abs(f)), nil
+
+	case builtinRound:
+		if err := builtinArity("round", len(args), 1, 2); err != nil {
+			return NullValue(), err
+		}
+		if hasNullArg(args) {
+			return NullValue(), nil
+		}
+		if len(args) == 1 && args[0].Kind == KindInt64 {
+			return args[0], nil
+		}
+		f, err := valueAsFloat64(args[0])
+		if err != nil {
+			return NullValue(), err
+		}
+		if len(args) == 1 {
+			return Float64Value(math.Round(f)), nil
+		}
 		digits, err := valueAsInt64(args[1])
 		if err != nil {
 			return NullValue(), err
 		}
+		scale := math.Pow(10, float64(digits))
 		if digits == 0 {
 			return Float64Value(math.Round(f)), nil
 		}
-		scale := math.Pow(10, float64(digits))
 		if math.IsInf(scale, 0) || scale == 0 {
 			return Float64Value(f), nil
 		}
 		return Float64Value(math.Round(f*scale) / scale), nil
 
 	case builtinFloor, builtinCeil:
-		if len(args) != 1 {
-			name := "floor"
-			if id == builtinCeil {
-				name = "ceil"
-			}
-			return NullValue(), fmt.Errorf("%w: %s expects 1 argument", ErrArityMismatch, name)
+		if err := builtinArity(builtinName(id), len(args), 1, 1); err != nil {
+			return NullValue(), err
 		}
 		if args[0].Kind == KindNull || args[0].Kind == KindInt64 {
 			return args[0], nil
@@ -665,8 +667,7 @@ func evalBuiltin(id builtinID, args []Value, s *EvalScratch) (Value, error) {
 				continue
 			}
 			if !have {
-				best = args[i]
-				have = true
+				best, have = args[i], true
 				continue
 			}
 			cmp, err := compareValues(args[i], best)

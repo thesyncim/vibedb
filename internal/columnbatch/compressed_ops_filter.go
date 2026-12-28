@@ -121,61 +121,11 @@ func (ci *stripeColInfo) filterInt64SliceRange(
 
 func filterInt64DenseBounded(vals []int64, start, end int, loU, span uint64, dst []uint32) []uint32 {
 	n := end - start
-	// Fast direct-write path when dst already has enough capacity (0 bounds checks on append).
-	if cap(dst)-len(dst) >= n {
-		out := len(dst)
-		buf := dst[:cap(dst)]
-		i := start
-		for ; i+8 <= end; i += 8 {
-			s := vals[i : i+8 : i+8]
-			var m uint64
-			if uint64(s[0])-loU <= span {
-				m |= 1
-			}
-			if uint64(s[1])-loU <= span {
-				m |= 2
-			}
-			if uint64(s[2])-loU <= span {
-				m |= 4
-			}
-			if uint64(s[3])-loU <= span {
-				m |= 8
-			}
-			if uint64(s[4])-loU <= span {
-				m |= 16
-			}
-			if uint64(s[5])-loU <= span {
-				m |= 32
-			}
-			if uint64(s[6])-loU <= span {
-				m |= 64
-			}
-			if uint64(s[7])-loU <= span {
-				m |= 128
-			}
-			if m != 0 {
-				base := uint32(i)
-				for m != 0 {
-					b := bits.TrailingZeros64(m)
-					buf[out] = base + uint32(b)
-					out++
-					m &= m - 1
-				}
-			}
-		}
-		for ; i < end; i++ {
-			if uint64(vals[i])-loU <= span {
-				buf[out] = uint32(i)
-				out++
-			}
-		}
-		return buf[:out]
-	}
-
+	out, pos := prepareU32Dst(dst, n)
 	i := start
 	for ; i+8 <= end; i += 8 {
 		s := vals[i : i+8 : i+8]
-		var m uint64
+		var m uint8
 		if uint64(s[0])-loU <= span {
 			m |= 1
 		}
@@ -201,15 +151,16 @@ func filterInt64DenseBounded(vals []int64, start, end int, loU, span uint64, dst
 			m |= 128
 		}
 		if m != 0 {
-			dst = emitValidMaskBits(m, uint32(i), dst)
+			pos = emitMask8U32(out, pos, uint32(i), m)
 		}
 	}
 	for ; i < end; i++ {
 		if uint64(vals[i])-loU <= span {
-			dst = append(dst, uint32(i))
+			out[pos] = uint32(i)
+			pos++
 		}
 	}
-	return dst
+	return out[:pos]
 }
 
 // filterCodesRangeU32 appends non-null row indices i in [0, rows) where loU <= codes[i] <= hiU,

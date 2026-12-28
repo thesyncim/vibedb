@@ -298,71 +298,42 @@ func (sc *CompressedOpScratch) buildFSSTSubstringDFA(v *fsstView, pat []byte, lp
 		}
 		patByteMask[pb>>6] |= uint64(1) << (uint(pb) & 63)
 	}
+	stepSym := func(sb []byte, startState int) (int, bool, bool) {
+		state := startState
+		hasPatByte := false
+		for _, by := range sb {
+			if caseInsensitive {
+				by = toLowerASCII(by)
+			}
+			if (patByteMask[by>>6]>>(uint(by)&63))&1 != 0 {
+				hasPatByte = true
+			}
+			for state > 0 && !byteEqFold(by, pat[state], caseInsensitive) {
+				state = lps[state-1]
+			}
+			if byteEqFold(by, pat[state], caseInsensitive) {
+				state++
+				if state == m {
+					return state, true, hasPatByte
+				}
+			}
+		}
+		return state, false, hasPatByte
+	}
+
 	var symHasPatByte [4]uint64
 	var symInstantMatch [4]uint64
 	row0 := dfa[:256]
-	if !caseInsensitive {
-		for c := 0; c < v.symCount; c++ {
-			sb := v.symBytes(uint8(c))
-			state := 0
-			matched := false
-			hasPatByte := false
-			for _, by := range sb {
-				if (patByteMask[by>>6]>>(uint(by)&63))&1 != 0 {
-					hasPatByte = true
-				}
-				for state > 0 && by != pat[state] {
-					state = lps[state-1]
-				}
-				if by == pat[state] {
-					state++
-					if state == m {
-						matched = true
-						break
-					}
-				}
-			}
-			if matched {
-				row0[c] = fsstDFAMatch
-				symInstantMatch[c>>6] |= uint64(1) << (uint(c) & 63)
-			} else {
-				row0[c] = uint8(state)
-			}
-			if hasPatByte {
-				symHasPatByte[c>>6] |= uint64(1) << (uint(c) & 63)
-			}
+	for c := 0; c < v.symCount; c++ {
+		state, matched, hasPatByte := stepSym(v.symBytes(uint8(c)), 0)
+		if matched {
+			row0[c] = fsstDFAMatch
+			symInstantMatch[c>>6] |= uint64(1) << (uint(c) & 63)
+		} else {
+			row0[c] = uint8(state)
 		}
-	} else {
-		for c := 0; c < v.symCount; c++ {
-			sb := v.symBytes(uint8(c))
-			state := 0
-			matched := false
-			hasPatByte := false
-			for _, by := range sb {
-				by = toLowerASCII(by)
-				if (patByteMask[by>>6]>>(uint(by)&63))&1 != 0 {
-					hasPatByte = true
-				}
-				for state > 0 && by != toLowerASCII(pat[state]) {
-					state = lps[state-1]
-				}
-				if by == toLowerASCII(pat[state]) {
-					state++
-					if state == m {
-						matched = true
-						break
-					}
-				}
-			}
-			if matched {
-				row0[c] = fsstDFAMatch
-				symInstantMatch[c>>6] |= uint64(1) << (uint(c) & 63)
-			} else {
-				row0[c] = uint8(state)
-			}
-			if hasPatByte {
-				symHasPatByte[c>>6] |= uint64(1) << (uint(c) & 63)
-			}
+		if hasPatByte {
+			symHasPatByte[c>>6] |= uint64(1) << (uint(c) & 63)
 		}
 	}
 	for c := v.symCount; c < int(fsstEscape); c++ {
@@ -373,62 +344,17 @@ func (sc *CompressedOpScratch) buildFSSTSubstringDFA(v *fsstView, pat []byte, lp
 	for q := 1; q < m; q++ {
 		row := dfa[q<<8 : (q+1)<<8]
 		copy(row, row0)
-		if !caseInsensitive {
-			for c := 0; c < v.symCount; c++ {
-				word := c >> 6
-				bit := uint64(1) << (uint(c) & 63)
-				if (symHasPatByte[word]&bit) == 0 || (symInstantMatch[word]&bit) != 0 {
-					continue
-				}
-				sb := v.symBytes(uint8(c))
-				state := q
-				matched := false
-				for _, by := range sb {
-					for state > 0 && by != pat[state] {
-						state = lps[state-1]
-					}
-					if by == pat[state] {
-						state++
-						if state == m {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
-					row[c] = fsstDFAMatch
-				} else {
-					row[c] = uint8(state)
-				}
+		for c := 0; c < v.symCount; c++ {
+			word := c >> 6
+			bit := uint64(1) << (uint(c) & 63)
+			if (symHasPatByte[word]&bit) == 0 || (symInstantMatch[word]&bit) != 0 {
+				continue
 			}
-		} else {
-			for c := 0; c < v.symCount; c++ {
-				word := c >> 6
-				bit := uint64(1) << (uint(c) & 63)
-				if (symHasPatByte[word]&bit) == 0 || (symInstantMatch[word]&bit) != 0 {
-					continue
-				}
-				sb := v.symBytes(uint8(c))
-				state := q
-				matched := false
-				for _, by := range sb {
-					by = toLowerASCII(by)
-					for state > 0 && by != toLowerASCII(pat[state]) {
-						state = lps[state-1]
-					}
-					if by == toLowerASCII(pat[state]) {
-						state++
-						if state == m {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
-					row[c] = fsstDFAMatch
-				} else {
-					row[c] = uint8(state)
-				}
+			state, matched, _ := stepSym(v.symBytes(uint8(c)), q)
+			if matched {
+				row[c] = fsstDFAMatch
+			} else {
+				row[c] = uint8(state)
 			}
 		}
 	}

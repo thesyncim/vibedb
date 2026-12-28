@@ -90,14 +90,10 @@ func (ci *stripeColInfo) matchBytesLikeRangeSimple(pattern string, caseInsensiti
 	data, rows := ci.data, ci.rows
 	switch ci.enc {
 	case EncConst:
-		if len(data) < 4 {
-			return dst, false, ErrCorruptStream
+		val, err := parseConstBytes(data, false)
+		if err != nil {
+			return dst, false, err
 		}
-		l := binary.LittleEndian.Uint32(data[0:4])
-		if uint64(l) != uint64(len(data)-4) {
-			return dst, false, ErrCorruptStream
-		}
-		val := data[4:]
 		if caseInsensitive && !isASCIIBytes(val) {
 			return dst, false, nil
 		}
