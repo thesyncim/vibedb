@@ -124,8 +124,8 @@ func (j *Journal) inFlightTargetConflictLocked(bucketBits uint8, access []Intent
 }
 
 func (j *Journal) inFlightChanLocked(id ID) chan struct{} {
-	if j.inFlightIDMap != nil {
-		return j.inFlightIDMap[id]
+	if j.inFlightIDMap.len() > 0 {
+		return j.inFlightIDMap.getOrZero(id)
 	}
 	for i := range j.inFlightIDs {
 		if j.inFlightIDs[i].id == id {
@@ -136,17 +136,15 @@ func (j *Journal) inFlightChanLocked(id ID) chan struct{} {
 }
 
 func (j *Journal) addInFlightIDLocked(id ID, done chan struct{}) {
-	if j.inFlightIDMap != nil {
-		j.inFlightIDMap[id] = done
+	if j.inFlightIDMap.len() > 0 {
+		j.inFlightIDMap.set(id, done)
 		return
 	}
 	j.inFlightIDs = append(j.inFlightIDs, inFlightIDEntry{id: id, done: done})
 	if len(j.inFlightIDs) > journalInFlightLinearCap {
-		m := make(map[ID]chan struct{}, len(j.inFlightIDs)*2)
 		for i := range j.inFlightIDs {
-			m[j.inFlightIDs[i].id] = j.inFlightIDs[i].done
+			j.inFlightIDMap.set(j.inFlightIDs[i].id, j.inFlightIDs[i].done)
 		}
-		j.inFlightIDMap = m
 		clear(j.inFlightIDs)
 		j.inFlightIDs = j.inFlightIDs[:0]
 	}
@@ -158,15 +156,14 @@ func (j *Journal) removeInFlightIDsLocked(ops []journalCommitOp) {
 			clear(j.inFlightIDs)
 			j.inFlightIDs = j.inFlightIDs[:0]
 		}
-		if j.inFlightIDMap != nil {
-			clear(j.inFlightIDMap)
-			j.inFlightIDMap = nil
+		if j.inFlightIDMap.len() > 0 {
+			j.inFlightIDMap.reset()
 		}
 		return
 	}
-	if j.inFlightIDMap != nil {
+	if j.inFlightIDMap.len() > 0 {
 		for i := range ops {
-			delete(j.inFlightIDMap, ops[i].id)
+			j.inFlightIDMap.delete(ops[i].id)
 		}
 		return
 	}
@@ -438,17 +435,18 @@ func (j *Journal) flushPendingAsLeaderLocked() error {
 func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 	switch op.kind {
 	case journalCoordinatorStage:
-		j.coordinators[op.id] = &journalRecord{
+		rec := &journalRecord{
 			status: op.status,
 			stage:  bytes.Clone(op.raw),
 		}
-		j.coordinators[op.id].renewRecoveryLocked(journalNow())
+		rec.renewRecoveryLocked(journalNow())
+		j.coordinators.set(op.id, rec)
 		j.controlReserve += op.reserve
 	case journalManifestSegment:
-		manifest := j.manifests[op.id]
+		manifest := j.manifests.getOrZero(op.id)
 		if manifest == nil {
 			manifest = &journalManifest{}
-			j.manifests[op.id] = manifest
+			j.manifests.set(op.id, manifest)
 		}
 		copy(manifest.lastDistribution[:], op.lastDist[:op.lastDistLen])
 		copy(manifest.lastShard[:], op.lastShard[:op.lastShardLen])
@@ -460,17 +458,18 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 		manifest.segments = append(manifest.segments, bytes.Clone(op.raw))
 		j.manifestBytes += op.manifest
 		// A segment is its owner's progress.
-		j.coordinators[op.id].renewRecoveryLocked(journalNow())
+		j.coordinators.getOrZero(op.id).renewRecoveryLocked(journalNow())
 	case journalManifestCoordinatorStage:
-		j.coordinators[op.id] = &journalRecord{
+		rec := &journalRecord{
 			status: op.status, stage: bytes.Clone(op.raw),
 			manifest: op.manifestDesc, hasManifest: true,
 		}
-		j.coordinators[op.id].renewRecoveryLocked(journalNow())
-		j.manifests[op.id] = &journalManifest{}
+		rec.renewRecoveryLocked(journalNow())
+		j.coordinators.set(op.id, rec)
+		j.manifests.set(op.id, &journalManifest{})
 		j.controlReserve += op.reserve
 	case journalManifestCoordinatorSeal:
-		record := j.coordinators[op.id]
+		record := j.coordinators.getOrZero(op.id)
 		j.replaceControlReserveLocked(
 			record.status.CoordinatorState.controlReserve(true),
 			op.coordNext.controlReserve(true),
@@ -479,14 +478,14 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 		record.status.CoordinatorState = op.coordNext
 		record.renewRecoveryLocked(journalNow())
 	case journalTargetStage:
-		j.targets[op.id] = &journalRecord{
+		j.targets.set(op.id, &journalRecord{
 			status: op.status, stage: bytes.Clone(op.raw),
 			bucketBits: op.bucketBits, scopes: op.scopes,
-		}
+		})
 		j.controlReserve += op.reserve
 		j.addBarrierLocked(op.id, op.bucketBits, op.scopes)
 	case journalCoordinatorTransition:
-		record := j.coordinators[op.id]
+		record := j.coordinators.getOrZero(op.id)
 		j.replaceControlReserveLocked(
 			record.status.CoordinatorState.controlReserve(record.hasManifest),
 			op.coordNext.controlReserve(record.hasManifest),
@@ -497,7 +496,7 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 			j.releaseManifestLocked(op.id)
 		}
 	case journalTargetTransition:
-		record := j.targets[op.id]
+		record := j.targets.getOrZero(op.id)
 		j.replaceControlReserveLocked(
 			record.status.TargetState.controlReserve(),
 			op.targetNext.controlReserve(),
@@ -508,7 +507,7 @@ func (j *Journal) applyCommittedOpLocked(op *journalCommitOp) {
 			j.removeBarrierLocked(op.id)
 		}
 	case journalTargetFence:
-		j.targets[op.id] = &journalRecord{status: op.status}
+		j.targets.set(op.id, &journalRecord{status: op.status})
 	case journalInteractiveDecision:
 		j.applyInteractiveDecisionLocked(op)
 	case journalInteractiveDecisionResolved:

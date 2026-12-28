@@ -69,7 +69,7 @@ func TestOrderedGrantSequenceCatchesUpDisconnectedSurvivor(t *testing.T) {
 		t.Fatalf("disconnected survivor cannot receive exact granted sequence: message=%+v err=%v", inbound.Message, err)
 	}
 	view, _ := follower.currentAuthority(group)
-	if view.version != 5 || view.roles[1] != MemberVoter || view.roles[3] != MemberEnrolled {
+	if view.version != 5 || view.roles.roleOf(1) != MemberVoter || view.roles.roleOf(3) != MemberEnrolled {
 		t.Fatalf("request-local sequence published uncommitted roles: %+v", view)
 	}
 	negative := []struct {
@@ -136,7 +136,7 @@ func TestOrderedGrantSequenceCatchesUpDisconnectedSurvivor(t *testing.T) {
 			t.Fatalf("compacted survivor did not receive an empty committed-prefix probe: %+v %v", inbound.Message, err)
 		}
 		current, _ := compacted.currentAuthority(group)
-		if current.version != 7 || current.roles[1] != MemberVoter {
+		if current.version != 7 || current.roles.roleOf(1) != MemberVoter {
 			t.Fatal("sanitized prospective probe published removal")
 		}
 		ack := &pb.Message{Type: pb.MsgAppResp.Enum(), From: proto.Uint64(4), To: proto.Uint64(2),

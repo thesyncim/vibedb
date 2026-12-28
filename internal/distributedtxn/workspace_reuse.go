@@ -71,7 +71,7 @@ func (ws *txnWorkspace) releaseWritePrefix() {
 // each. Keep a single reusable group directory, never one per session.
 type wideDirectory struct {
 	groups []txnGroupState
-	index  map[uint64]int
+	index  u64Table[int]
 }
 
 var idleDirectory atomic.Pointer[wideDirectory]
@@ -81,14 +81,15 @@ const smallDirectory = 256
 func (ws *txnWorkspace) growDirectory() {
 	d := idleDirectory.Swap(nil)
 	if d == nil {
-		d = &wideDirectory{groups: make([]txnGroupState, 0, 2*smallDirectory), index: make(map[uint64]int, 2*smallDirectory)}
+		d = &wideDirectory{groups: make([]txnGroupState, 0, 2*smallDirectory)}
+		d.index.initCap(2 * smallDirectory)
 	}
 	ws.wide = d
 	ws.groups, d.groups = append(d.groups[:0], ws.groups...), ws.groups
 	clear(d.groups)
 	ws.groupIndex, d.index = d.index, ws.groupIndex
 	for i := range ws.groups {
-		ws.groupIndex[ws.groups[i].groupID] = i
+		ws.groupIndex.set(ws.groups[i].groupID, i)
 	}
 }
 
@@ -111,6 +112,6 @@ func (ws *txnWorkspace) releaseDirectory() {
 			d.groups[i].writes.heap = writes
 		}
 	}
-	clear(d.index)
+	d.index.reset()
 	idleDirectory.CompareAndSwap(nil, d)
 }

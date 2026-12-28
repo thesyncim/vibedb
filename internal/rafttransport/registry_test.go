@@ -21,23 +21,23 @@ func TestDynamicEnrollmentClonePreservesPublishedTables(t *testing.T) {
 	slot := new(authoritySlot)
 	current := (*dynamicEnrollment)(nil).clone()
 	current.directoryRevision = 3
-	current.nodes[key] = memberRecord{node: node}
-	current.members[peer] = 1
-	current.authorities[group] = slot
-	current.retiredMembers[key] = struct{}{}
-	current.purgedPhysical[node] = struct{}{}
+	current.nodes.set(key, memberRecord{node: node}, memberKeyHash)
+	current.members.set(peer, 1, nodeKeyHash)
+	current.authorities.set(group, slot, groupKeyHash)
+	current.retiredMembers.set(key, struct{}{}, memberKeyHash)
+	current.purgedPhysical.set(node, struct{}{}, nodeIDKeyHash)
 
 	next := current.clone()
-	if next.authorities[group] != slot || next.directoryRevision != current.directoryRevision {
+	if next.authorities.getOrZero(group, groupKeyHash) != slot || next.directoryRevision != current.directoryRevision {
 		t.Fatal("clone lost the publication or its authority slot")
 	}
-	delete(next.authorities, group)
-	delete(next.nodes, key)
-	delete(next.members, peer)
-	delete(next.retiredMembers, key)
-	delete(next.purgedPhysical, node)
-	if current.authorities[group] != slot || current.nodes[key].node != node || current.members[peer] != 1 ||
-		len(current.retiredMembers) != 1 || len(current.purgedPhysical) != 1 {
+	next.authorities.delete(group, groupKeyHash)
+	next.nodes.delete(key, memberKeyHash)
+	next.members.delete(peer, nodeKeyHash)
+	next.retiredMembers.delete(key, memberKeyHash)
+	next.purgedPhysical.delete(node, nodeIDKeyHash)
+	if current.authorities.getOrZero(group, groupKeyHash) != slot || current.nodes.getOrZero(key, memberKeyHash).node != node || current.members.getOrZero(peer, nodeKeyHash) != 1 ||
+		current.retiredMembers.len() != 1 || current.purgedPhysical.len() != 1 {
 		t.Fatal("mutating an unpublished enrollment changed a published table")
 	}
 }

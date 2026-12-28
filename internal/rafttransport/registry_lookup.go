@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
-	"maps"
 	"slices"
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
@@ -17,10 +16,31 @@ type groupMemberNode struct {
 }
 
 type groupReadSnapshot struct {
-	members   []groupMemberNode
-	authority *authoritySlot
-	digest    [sha256.Size]byte
-	hasDigest bool
+	members        []groupMemberNode
+	authority      *authoritySlot
+	digest         [sha256.Size]byte
+	legacyDigest   [sha256.Size]byte
+	localMember    uint64
+	hasDigest      bool
+	hasLocalMember bool
+}
+
+func (g *groupReadSnapshot) lookupMember(memberID uint64) (NodeID, bool) {
+	for i := range g.members {
+		if g.members[i].memberID == memberID {
+			return g.members[i].node, true
+		}
+	}
+	return NodeID{}, false
+}
+
+func (g *groupReadSnapshot) lookupNode(node NodeID) (uint64, bool) {
+	for i := range g.members {
+		if g.members[i].node == node {
+			return g.members[i].memberID, true
+		}
+	}
+	return 0, false
 }
 
 func (g *groupReadSnapshot) lookupPair(from, to uint64) (fromNode, toNode NodeID, fromOK, toOK bool) {
@@ -48,7 +68,170 @@ const (
 	// Larger snapshots probe compact power-of-two open-addressed index tables (<=50% load).
 	flatGroupLinearCap = 4
 	flatPeerLinearCap  = 8
+	flatTableLinearCap = 8
 )
+
+type flatKV[K comparable, V any] struct {
+	key K
+	val V
+}
+
+type flatHashSlot struct {
+	hash uint64
+	idx  uint32
+}
+
+// flatTable is a compact open-addressed index over packed key/value slices.
+// Small tables (<= flatTableLinearCap) scan linearly with zero hash slots.
+// For pointer-free K and V, both backing slices reside on noscan spans.
+type flatTable[K comparable, V any] struct {
+	entries []flatKV[K, V]
+	slots   []flatHashSlot
+}
+
+func (t *flatTable[K, V]) len() int { return len(t.entries) }
+
+func (t *flatTable[K, V]) initCap(n int) {
+	if n <= 0 {
+		return
+	}
+	t.entries = make([]flatKV[K, V], 0, n)
+	if n > flatTableLinearCap {
+		t.slots = make([]flatHashSlot, nextPow2(n*2))
+	}
+}
+
+func (t *flatTable[K, V]) clone() flatTable[K, V] {
+	if len(t.entries) == 0 {
+		return flatTable[K, V]{}
+	}
+	return flatTable[K, V]{
+		entries: slices.Clone(t.entries),
+		slots:   slices.Clone(t.slots),
+	}
+}
+
+func (t *flatTable[K, V]) lookupIdx(key K, hashFn func(K) uint64) (int, bool) {
+	if len(t.slots) > 0 {
+		h := hashFn(key)
+		mask := uint64(len(t.slots) - 1)
+		pos := h & mask
+		for {
+			slot := t.slots[pos]
+			if slot.hash == 0 {
+				return -1, false
+			}
+			if slot.hash == h && t.entries[slot.idx].key == key {
+				return int(slot.idx), true
+			}
+			pos = (pos + 1) & mask
+		}
+	}
+	for i := range t.entries {
+		if t.entries[i].key == key {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func (t *flatTable[K, V]) get(key K, hashFn func(K) uint64) (V, bool) {
+	if idx, ok := t.lookupIdx(key, hashFn); ok {
+		return t.entries[idx].val, true
+	}
+	var zero V
+	return zero, false
+}
+
+func (t *flatTable[K, V]) getOrZero(key K, hashFn func(K) uint64) V {
+	v, _ := t.get(key, hashFn)
+	return v
+}
+
+func (t *flatTable[K, V]) has(key K, hashFn func(K) uint64) bool {
+	_, ok := t.lookupIdx(key, hashFn)
+	return ok
+}
+
+func (t *flatTable[K, V]) insertSlot(h uint64, idx uint32) {
+	mask := uint64(len(t.slots) - 1)
+	pos := h & mask
+	for t.slots[pos].hash != 0 {
+		pos = (pos + 1) & mask
+	}
+	t.slots[pos] = flatHashSlot{hash: h, idx: idx}
+}
+
+func (t *flatTable[K, V]) rebuildSlots(capSlots int, hashFn func(K) uint64) {
+	slots := make([]flatHashSlot, capSlots)
+	t.slots = slots
+	for i := range t.entries {
+		t.insertSlot(hashFn(t.entries[i].key), uint32(i))
+	}
+}
+
+func (t *flatTable[K, V]) set(key K, val V, hashFn func(K) uint64) {
+	if idx, ok := t.lookupIdx(key, hashFn); ok {
+		t.entries[idx].val = val
+		return
+	}
+	idx := len(t.entries)
+	t.entries = append(t.entries, flatKV[K, V]{key: key, val: val})
+	if len(t.slots) > 0 {
+		if len(t.entries)*2 > len(t.slots) {
+			t.rebuildSlots(len(t.slots)*2, hashFn)
+		} else {
+			t.insertSlot(hashFn(key), uint32(idx))
+		}
+	} else if len(t.entries) > flatTableLinearCap {
+		t.rebuildSlots(nextPow2(len(t.entries)*2), hashFn)
+	}
+}
+
+func (t *flatTable[K, V]) delete(key K, hashFn func(K) uint64) {
+	idx, ok := t.lookupIdx(key, hashFn)
+	if !ok {
+		return
+	}
+	last := len(t.entries) - 1
+	t.entries[idx] = t.entries[last]
+	var zero flatKV[K, V]
+	t.entries[last] = zero
+	t.entries = t.entries[:last]
+	if len(t.slots) > 0 {
+		if len(t.entries) <= flatTableLinearCap {
+			t.slots = nil
+		} else {
+			t.rebuildSlots(len(t.slots), hashFn)
+		}
+	}
+}
+
+func mixHashUint64(h, v uint64) uint64 {
+	h ^= v
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 30
+	return h
+}
+
+func nonzeroHash(h uint64) uint64 {
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
+func nodeIDKeyHash(node NodeID) uint64 {
+	return nonzeroHash(nodeIDHash(node))
+}
+
+func memberKeyHash(k memberKey) uint64 {
+	return nonzeroHash(mixHashUint64(groupKeyHash(k.group), k.memberID))
+}
+
+func nodeKeyHash(k nodeKey) uint64 {
+	return nonzeroHash(mixHashUint64(groupKeyHash(k.group), nodeIDHash(k.node)))
+}
 
 type groupHashSlot struct {
 	hash uint64
@@ -65,14 +248,6 @@ type peerHashSlot struct {
 // dynamicMu while hot-path readers perform a single atomic pointer load and
 // flat linear or open-addressed lookup with zero allocations and no mutex contention.
 type registryReadSnapshot struct {
-	nodes                map[memberKey]NodeID
-	members              map[nodeKey]uint64
-	localMembers         map[raftmember.GroupKey]uint64
-	physical             map[NodeID]PhysicalPeer
-	digests              map[raftmember.GroupKey][sha256.Size]byte
-	legacyDigests        map[raftmember.GroupKey][sha256.Size]byte
-	authorities          map[raftmember.GroupKey]*authoritySlot
-	groups               map[raftmember.GroupKey]groupReadSnapshot
 	groupKeys            []raftmember.GroupKey
 	groupVals            []groupReadSnapshot
 	groupSlots           []groupHashSlot
@@ -126,16 +301,16 @@ func nextPow2(n int) int {
 	return size
 }
 
-func (snap *registryReadSnapshot) buildGroupLookup() {
-	n := len(snap.groups)
+func (snap *registryReadSnapshot) buildGroupLookup(groups flatTable[raftmember.GroupKey, groupReadSnapshot]) {
+	n := groups.len()
 	if n == 0 {
 		return
 	}
-	keys := make([]raftmember.GroupKey, 0, n)
-	vals := make([]groupReadSnapshot, 0, n)
-	for g, entry := range snap.groups {
-		keys = append(keys, g)
-		vals = append(vals, entry)
+	keys := make([]raftmember.GroupKey, n)
+	vals := make([]groupReadSnapshot, n)
+	for i := range groups.entries {
+		keys[i] = groups.entries[i].key
+		vals[i] = groups.entries[i].val
 	}
 	snap.groupKeys = keys
 	snap.groupVals = vals
@@ -157,16 +332,16 @@ func (snap *registryReadSnapshot) buildGroupLookup() {
 	snap.groupMask = mask
 }
 
-func (snap *registryReadSnapshot) buildPeerLookup() {
-	n := len(snap.physical)
+func (snap *registryReadSnapshot) buildPeerLookup(physical flatTable[NodeID, PhysicalPeer]) {
+	n := physical.len()
 	if n == 0 {
 		return
 	}
-	ids := make([]NodeID, 0, n)
-	vals := make([]PhysicalPeer, 0, n)
-	for id, peer := range snap.physical {
-		ids = append(ids, id)
-		vals = append(vals, peer)
+	ids := make([]NodeID, n)
+	vals := make([]PhysicalPeer, n)
+	for i := range physical.entries {
+		ids[i] = physical.entries[i].key
+		vals[i] = physical.entries[i].val
 	}
 	snap.peerIDs = ids
 	snap.peerVals = vals
@@ -246,117 +421,121 @@ func (snap *registryReadSnapshot) lookupPeerHashed(node NodeID) (int, bool) {
 
 func (registry *StaticRegistry) buildReadSnapshot(current *dynamicEnrollment) *registryReadSnapshot {
 	snap := &registryReadSnapshot{
-		nodes:             make(map[memberKey]NodeID, len(registry.nodes)),
-		members:           registry.members,
-		localMembers:      registry.localMembers,
-		physical:          registry.physical,
-		digests:           registry.digests,
-		authorities:       registry.authorities,
 		directoryRevision: registry.currentDirectoryRevision(current),
 	}
-	for k, rec := range registry.nodes {
-		if !registry.memberIsRetired(current, k) {
-			snap.nodes[k] = rec.node
-		}
-	}
+	var groups flatTable[raftmember.GroupKey, groupReadSnapshot]
+	groupCap := max(registry.authorities.len(), registry.digests.len())
 	if current != nil {
-		for k, rec := range current.nodes {
-			if !registry.memberIsRetired(current, k) {
-				snap.nodes[k] = rec.node
-			}
-		}
-		if len(current.members) > 0 || len(current.retiredMembers) > 0 {
-			snap.members = make(map[nodeKey]uint64, len(registry.members)+len(current.members))
-			for k, memberID := range registry.members {
-				snap.members[k] = memberID
-			}
-			for k, memberID := range current.members {
-				snap.members[k] = memberID
-			}
-			if len(current.retiredMembers) > 0 {
-				for k, memberID := range snap.members {
-					if registry.memberIsRetired(current, memberKey{group: k.group, memberID: memberID}) {
-						delete(snap.members, k)
-					}
-				}
-			}
-		}
-		if len(current.localMembers) > 0 {
-			snap.localMembers = make(map[raftmember.GroupKey]uint64, len(registry.localMembers)+len(current.localMembers))
-			for k, memberID := range registry.localMembers {
-				snap.localMembers[k] = memberID
-			}
-			for k, memberID := range current.localMembers {
-				snap.localMembers[k] = memberID
-			}
-		}
-		if len(current.physical) > 0 || len(current.purgedPhysical) > 0 {
-			snap.physical = make(map[NodeID]PhysicalPeer, len(registry.physical)+len(current.physical))
-			for k, peer := range registry.physical {
-				snap.physical[k] = peer
-			}
-			for k, peer := range current.physical {
-				snap.physical[k] = peer
-			}
-			for k := range current.purgedPhysical {
-				delete(snap.physical, k)
-			}
-		}
-		if len(current.digests) > 0 {
-			snap.digests = make(map[raftmember.GroupKey][sha256.Size]byte, len(registry.digests)+len(current.digests))
-			for k, digest := range registry.digests {
-				snap.digests[k] = digest
-			}
-			for k, digest := range current.digests {
-				snap.digests[k] = digest
-			}
-		}
-		if len(current.legacyDigests) > 0 {
-			snap.legacyDigests = make(map[raftmember.GroupKey][sha256.Size]byte, len(current.legacyDigests))
-			for k, digest := range current.legacyDigests {
-				snap.legacyDigests[k] = digest
-			}
-		}
-		if len(current.authorities) > 0 {
-			snap.authorities = make(map[raftmember.GroupKey]*authoritySlot, len(registry.authorities)+len(current.authorities))
-			for k, slot := range current.authorities {
-				snap.authorities[k] = slot
-			}
-			// Static authority slots take precedence over dynamic overlay, matching authoritySlot.
-			for k, slot := range registry.authorities {
-				snap.authorities[k] = slot
-			}
-		}
+		groupCap += max(current.authorities.len(), current.digests.len())
 		if current.peerDigest != ([sha256.Size]byte{}) {
 			snap.peerDigest = current.peerDigest
 			snap.hasDynamicPeerDigest = true
 		}
 	}
-	// Pre-merge per-group routing + authority + digest into one compact lookup
-	// entry so EncodeOutbound and DecodeInbound resolve fromNode, toNode,
-	// authority, and roster digest in a single map lookup.
-	groupCount := max(len(snap.authorities), len(snap.digests))
-	if groupCount > 0 || len(snap.nodes) > 0 {
-		snap.groups = make(map[raftmember.GroupKey]groupReadSnapshot, groupCount)
-		for g, slot := range snap.authorities {
-			entry := snap.groups[g]
-			entry.authority = slot
-			snap.groups[g] = entry
+	groups.initCap(groupCap)
+
+	ensureGroup := func(g raftmember.GroupKey) int {
+		if idx, ok := groups.lookupIdx(g, groupKeyHash); ok {
+			return idx
 		}
-		for g, digest := range snap.digests {
-			entry := snap.groups[g]
-			entry.digest = digest
-			entry.hasDigest = true
-			snap.groups[g] = entry
-		}
-		for k, node := range snap.nodes {
-			entry := snap.groups[k.group]
-			entry.members = append(entry.members, groupMemberNode{memberID: k.memberID, node: node})
-			snap.groups[k.group] = entry
+		groups.set(g, groupReadSnapshot{}, groupKeyHash)
+		idx, _ := groups.lookupIdx(g, groupKeyHash)
+		return idx
+	}
+
+	// Dynamic authorities first, then static (static takes precedence, matching authoritySlot).
+	if current != nil {
+		for i := range current.authorities.entries {
+			e := current.authorities.entries[i]
+			idx := ensureGroup(e.key)
+			groups.entries[idx].val.authority = e.val
 		}
 	}
-	snap.buildGroupLookup()
-	snap.buildPeerLookup()
+	for i := range registry.authorities.entries {
+		e := registry.authorities.entries[i]
+		idx := ensureGroup(e.key)
+		groups.entries[idx].val.authority = e.val
+	}
+
+	// Static digests first, then dynamic overlay.
+	for i := range registry.digests.entries {
+		e := registry.digests.entries[i]
+		idx := ensureGroup(e.key)
+		groups.entries[idx].val.digest = e.val
+		groups.entries[idx].val.hasDigest = true
+	}
+	if current != nil {
+		for i := range current.digests.entries {
+			e := current.digests.entries[i]
+			idx := ensureGroup(e.key)
+			groups.entries[idx].val.digest = e.val
+			groups.entries[idx].val.hasDigest = true
+		}
+		for i := range current.legacyDigests.entries {
+			e := current.legacyDigests.entries[i]
+			idx := ensureGroup(e.key)
+			groups.entries[idx].val.legacyDigest = e.val
+		}
+	}
+
+	// Local members: static first, then dynamic overlay.
+	for i := range registry.localMembers.entries {
+		e := registry.localMembers.entries[i]
+		idx := ensureGroup(e.key)
+		groups.entries[idx].val.localMember = e.val
+		groups.entries[idx].val.hasLocalMember = true
+	}
+	if current != nil {
+		for i := range current.localMembers.entries {
+			e := current.localMembers.entries[i]
+			idx := ensureGroup(e.key)
+			groups.entries[idx].val.localMember = e.val
+			groups.entries[idx].val.hasLocalMember = true
+		}
+	}
+
+	// Nodes: static first, then dynamic overlay (excluding retired members).
+	setMember := func(k memberKey, node NodeID) {
+		idx := ensureGroup(k.group)
+		ms := groups.entries[idx].val.members
+		for j := range ms {
+			if ms[j].memberID == k.memberID {
+				ms[j].node = node
+				return
+			}
+		}
+		groups.entries[idx].val.members = append(ms, groupMemberNode{memberID: k.memberID, node: node})
+	}
+	for i := range registry.nodes.entries {
+		e := registry.nodes.entries[i]
+		if !registry.memberIsRetired(current, e.key) {
+			setMember(e.key, e.val.node)
+		}
+	}
+	if current != nil {
+		for i := range current.nodes.entries {
+			e := current.nodes.entries[i]
+			if !registry.memberIsRetired(current, e.key) {
+				setMember(e.key, e.val.node)
+			}
+		}
+	}
+
+	// Physical peers: static first, then dynamic overlay, minus purged.
+	physical := registry.physical
+	if current != nil && (current.physical.len() > 0 || current.purgedPhysical.len() > 0) {
+		physical = registry.physical.clone()
+		for i := range current.physical.entries {
+			e := current.physical.entries[i]
+			physical.set(e.key, e.val, nodeIDKeyHash)
+		}
+		for i := range current.purgedPhysical.entries {
+			physical.delete(current.purgedPhysical.entries[i].key, nodeIDKeyHash)
+		}
+	}
+
+	snap.buildGroupLookup(groups)
+	snap.buildPeerLookup(physical)
 	return snap
 }
 
@@ -392,7 +571,7 @@ func (registry *StaticRegistry) publishDynamic(next *dynamicEnrollment) {
 	registry.readSnap.Store(snap)
 }
 
-func (registry *StaticRegistry) staticMemberCount() int { return len(registry.nodes) }
+func (registry *StaticRegistry) staticMemberCount() int { return registry.nodes.len() }
 
 func (registry *StaticRegistry) effectiveMemberCount(current *dynamicEnrollment) int {
 	if registry == nil {
@@ -413,34 +592,33 @@ func (registry *StaticRegistry) membersForGroup(
 ) []Member {
 	version, _ := registry.ReplicaSetVersion(group)
 	members := make([]Member, 0)
-	seen := make(map[uint64]struct{})
-	for key, record := range registry.nodes {
-		if key.group != group {
-			continue
-		}
-		if registry.memberIsRetired(current, key) {
+	var seenBuf [16]uint64
+	seen := seenBuf[:0]
+	for i := range registry.nodes.entries {
+		key := registry.nodes.entries[i].key
+		record := registry.nodes.entries[i].val
+		if key.group != group || registry.memberIsRetired(current, key) {
 			continue
 		}
 		members = append(members, Member{Group: group, ReplicaSetVersion: version,
 			MemberID: key.memberID, Node: record.node, Role: MemberEnrolled})
-		seen[key.memberID] = struct{}{}
+		seen = append(seen, key.memberID)
 	}
 	if current != nil {
-		for key, record := range current.nodes {
-			if key.group != group {
+		for i := range current.nodes.entries {
+			key := current.nodes.entries[i].key
+			record := current.nodes.entries[i].val
+			if key.group != group || registry.memberIsRetired(current, key) {
 				continue
 			}
-			if registry.memberIsRetired(current, key) {
-				continue
-			}
-			if _, exists := seen[key.memberID]; exists {
+			if slices.Contains(seen, key.memberID) {
 				continue
 			}
 			members = append(members, Member{Group: group, ReplicaSetVersion: version,
 				MemberID: key.memberID, Node: record.node, Role: MemberEnrolled})
 		}
 	}
-	// The immutable and dynamic maps have deliberately different storage
+	// The immutable and dynamic tables have deliberately different storage
 	// paths, but their roster digest must be identical on every process. Keep
 	// the detached view in canonical member-ID order before any caller hashes
 	// it or publishes a handoff proof.
@@ -455,14 +633,13 @@ func (registry *StaticRegistry) memberIsRetired(
 	if current == nil {
 		return false
 	}
-	_, retired := current.retiredMembers[key]
-	return retired
+	return current.retiredMembers.has(key, memberKeyHash)
 }
 
-func physicalPeerDigest(peers map[NodeID]PhysicalPeer) [sha256.Size]byte {
-	ordered := make([]PhysicalPeer, 0, len(peers))
-	for _, peer := range peers {
-		ordered = append(ordered, peer)
+func physicalPeerDigest(peers flatTable[NodeID, PhysicalPeer]) [sha256.Size]byte {
+	ordered := make([]PhysicalPeer, 0, peers.len())
+	for i := range peers.entries {
+		ordered = append(ordered, peers.entries[i].val)
 	}
 	slices.SortFunc(ordered, func(left, right PhysicalPeer) int {
 		return slices.Compare(left.NodeID[:], right.NodeID[:])
@@ -493,30 +670,21 @@ func physicalPeerDigest(peers map[NodeID]PhysicalPeer) [sha256.Size]byte {
 	return digest
 }
 
-// A fresh enrollment may have no tables yet. Each clone must be writable
-// and independent of every immutable publication still held by readers.
-func cloneEnrollmentTable[K comparable, V any](table map[K]V) map[K]V {
-	if len(table) == 0 {
-		return make(map[K]V)
-	}
-	return maps.Clone(table)
-}
-
 func (current *dynamicEnrollment) clone() *dynamicEnrollment {
 	if current == nil {
 		current = &dynamicEnrollment{}
 	}
 	next := *current
-	next.nodes = cloneEnrollmentTable(current.nodes)
-	next.members = cloneEnrollmentTable(current.members)
-	next.retiredMembers = cloneEnrollmentTable(current.retiredMembers)
-	next.physical = cloneEnrollmentTable(current.physical)
-	next.purgedPhysical = cloneEnrollmentTable(current.purgedPhysical)
-	next.legacyDigests = cloneEnrollmentTable(current.legacyDigests)
-	next.localMembers = cloneEnrollmentTable(current.localMembers)
-	next.digests = cloneEnrollmentTable(current.digests)
+	next.nodes = current.nodes.clone()
+	next.members = current.members.clone()
+	next.retiredMembers = current.retiredMembers.clone()
+	next.physical = current.physical.clone()
+	next.purgedPhysical = current.purgedPhysical.clone()
+	next.legacyDigests = current.legacyDigests.clone()
+	next.localMembers = current.localMembers.clone()
+	next.digests = current.digests.clone()
 	// Preserve the shared atomic slots while detaching the membership table.
-	next.authorities = cloneEnrollmentTable(current.authorities)
+	next.authorities = current.authorities.clone()
 	return &next
 }
 
@@ -526,19 +694,19 @@ func (registry *StaticRegistry) LocalMember(group raftmember.GroupKey) (uint64, 
 		return 0, ErrGroupNotFound
 	}
 	if snap := registry.readSnap.Load(); snap != nil {
-		memberID, ok := snap.localMembers[group]
-		if !ok {
+		g, ok := snap.lookupGroup(group)
+		if !ok || !g.hasLocalMember {
 			return 0, ErrGroupNotFound
 		}
-		return memberID, nil
+		return g.localMember, nil
 	}
 	view := registry.dynamic.Load()
 	memberID, ok := uint64(0), false
 	if view != nil {
-		memberID, ok = view.localMembers[group]
+		memberID, ok = view.localMembers.get(group, groupKeyHash)
 	}
 	if !ok {
-		memberID, ok = registry.localMembers[group]
+		memberID, ok = registry.localMembers.get(group, groupKeyHash)
 	}
 	if !ok {
 		return 0, ErrGroupNotFound
@@ -551,24 +719,28 @@ func (registry *StaticRegistry) Node(group raftmember.GroupKey, memberID uint64)
 	if registry == nil {
 		return NodeID{}, ErrMemberNotFound
 	}
-	key := memberKey{group: group, memberID: memberID}
 	if snap := registry.readSnap.Load(); snap != nil {
-		node, ok := snap.nodes[key]
+		g, ok := snap.lookupGroup(group)
+		if !ok {
+			return NodeID{}, ErrMemberNotFound
+		}
+		node, ok := g.lookupMember(memberID)
 		if !ok {
 			return NodeID{}, ErrMemberNotFound
 		}
 		return node, nil
 	}
+	key := memberKey{group: group, memberID: memberID}
 	view := registry.dynamic.Load()
 	if registry.memberIsRetired(view, key) {
 		return NodeID{}, ErrMemberNotFound
 	}
 	record, ok := memberRecord{}, false
 	if view != nil {
-		record, ok = view.nodes[key]
+		record, ok = view.nodes.get(key, memberKeyHash)
 	}
 	if !ok {
-		record, ok = registry.nodes[key]
+		record, ok = registry.nodes.get(key, memberKeyHash)
 	}
 	if !ok {
 		return NodeID{}, ErrMemberNotFound
@@ -582,7 +754,7 @@ func (registry *StaticRegistry) Role(group raftmember.GroupKey, memberID uint64)
 	if !ok {
 		return 0, ErrMemberNotFound
 	}
-	role, ok := view.roles[memberID]
+	role, ok := view.roles.lookup(memberID)
 	if !ok {
 		return 0, ErrMemberNotFound
 	}
@@ -609,8 +781,8 @@ func (registry *StaticRegistry) ReplicaSetVoterCount(group raftmember.GroupKey) 
 	if !ok {
 		return 0, 0, false
 	}
-	for _, role := range view.roles {
-		if role == MemberVoter {
+	for i := range view.roles {
+		if view.roles[i].role == MemberVoter {
 			voters++
 		}
 	}
@@ -622,21 +794,25 @@ func (registry *StaticRegistry) Member(group raftmember.GroupKey, node NodeID) (
 	if registry == nil {
 		return 0, ErrNodeNotFound
 	}
-	key := nodeKey{group: group, node: node}
 	if snap := registry.readSnap.Load(); snap != nil {
-		memberID, ok := snap.members[key]
+		g, ok := snap.lookupGroup(group)
+		if !ok {
+			return 0, ErrNodeNotFound
+		}
+		memberID, ok := g.lookupNode(node)
 		if !ok {
 			return 0, ErrNodeNotFound
 		}
 		return memberID, nil
 	}
+	key := nodeKey{group: group, node: node}
 	view := registry.dynamic.Load()
 	memberID, ok := uint64(0), false
 	if view != nil {
-		memberID, ok = view.members[key]
+		memberID, ok = view.members.get(key, nodeKeyHash)
 	}
 	if !ok {
-		memberID, ok = registry.members[key]
+		memberID, ok = registry.members.get(key, nodeKeyHash)
 	}
 	if ok && registry.memberIsRetired(view, memberKey{group: group, memberID: memberID}) {
 		return 0, ErrNodeNotFound
@@ -660,10 +836,10 @@ func (registry *StaticRegistry) rosterDigest(group raftmember.GroupKey) ([sha256
 	view := registry.dynamic.Load()
 	digest, ok := [sha256.Size]byte{}, false
 	if view != nil {
-		digest, ok = view.digests[group]
+		digest, ok = view.digests.get(group, groupKeyHash)
 	}
 	if !ok {
-		digest, ok = registry.digests[group]
+		digest, ok = registry.digests.get(group, groupKeyHash)
 	}
 	return digest, ok
 }
@@ -687,16 +863,20 @@ func (registry *StaticRegistry) AcceptsRosterDigest(
 		return false
 	}
 	if snap := registry.readSnap.Load(); snap != nil {
-		if current, found := snap.digests[group]; found && current == digest {
+		g, ok := snap.lookupGroup(group)
+		if !ok {
+			return false
+		}
+		if g.hasDigest && g.digest == digest {
 			return true
 		}
-		return snap.legacyDigests[group] == digest
+		return g.legacyDigest == digest
 	}
 	if current, found := registry.rosterDigest(group); found && current == digest {
 		return true
 	}
 	view := registry.dynamic.Load()
-	return view != nil && view.legacyDigests[group] == digest
+	return view != nil && view.legacyDigests.getOrZero(group, groupKeyHash) == digest
 }
 
 // AcceptsEnrollmentRosterDigest accepts the normal current roster cut and the
@@ -720,16 +900,16 @@ func (registry *StaticRegistry) AcceptsEnrollmentRosterDigest(
 		return true
 	}
 	view, ok := registry.currentAuthority(group)
-	if ok && view != nil && len(view.roles) == 3 && view.roles[targetMember] == MemberEnrolled {
+	if ok && view != nil && len(view.roles) == 3 && view.roles.roleOf(targetMember) == MemberEnrolled {
 		for _, member := range registry.membersForGroup(group, registry.dynamic.Load()) {
-			if view.roles[member.MemberID] == MemberEnrolled && member.MemberID != targetMember &&
+			if view.roles.roleOf(member.MemberID) == MemberEnrolled && member.MemberID != targetMember &&
 				(view.grant == (membershipgrant.Grant{}) || !exactCompletedGrantCut(view.roles, view.grant) || member.MemberID != view.grant.SourceMember) {
 				return false
 			}
 		}
 		serving := make([]Member, 0, 3)
 		for _, id := range initialVoters {
-			if view.roles[id] != MemberVoter {
+			if view.roles.roleOf(id) != MemberVoter {
 				return false
 			}
 			node, err := registry.Node(group, id)
@@ -747,15 +927,15 @@ func (registry *StaticRegistry) AcceptsEnrollmentRosterDigest(
 	if len(members) != len(initialVoters)+1 {
 		return false
 	}
-	wantVoters := make(map[uint64]struct{}, len(initialVoters))
-	for _, memberID := range initialVoters {
+	for i, memberID := range initialVoters {
 		if memberID == 0 {
 			return false
 		}
-		if _, duplicate := wantVoters[memberID]; duplicate {
-			return false
+		for j := range i {
+			if initialVoters[j] == memberID {
+				return false
+			}
 		}
-		wantVoters[memberID] = struct{}{}
 	}
 	serving := make([]Member, 0, len(initialVoters))
 	seenTarget := false
@@ -767,7 +947,14 @@ func (registry *StaticRegistry) AcceptsEnrollmentRosterDigest(
 			seenTarget = true
 			continue
 		}
-		if _, expected := wantVoters[member.MemberID]; !expected {
+		expected := false
+		for _, id := range initialVoters {
+			if member.MemberID == id {
+				expected = true
+				break
+			}
+		}
+		if !expected {
 			return false
 		}
 		serving = append(serving, member)

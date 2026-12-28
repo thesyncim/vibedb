@@ -84,15 +84,44 @@ const transportLinearPeerCap = 16
 
 type peerDirectorySnap struct {
 	peers []*ordinaryPeer
-	byKey map[NodeID]*ordinaryPeer // nil when len(peers) <= transportLinearPeerCap
+	slots []peerHashSlot // nil when len(peers) <= transportLinearPeerCap
+	mask  uint64
+}
+
+func buildPeerHashSlots(peers []*ordinaryPeer) ([]peerHashSlot, uint64) {
+	capSlots := nextPow2(len(peers) * 2)
+	slots := make([]peerHashSlot, capSlots)
+	mask := uint64(capSlots - 1)
+	for i, p := range peers {
+		pos := nodeIDHash(p.node) & mask
+		for slots[pos].id != (NodeID{}) {
+			pos = (pos + 1) & mask
+		}
+		slots[pos] = peerHashSlot{id: p.node, idx: uint32(i)}
+	}
+	return slots, mask
+}
+
+func lookupPeerHashSlots(peers []*ordinaryPeer, slots []peerHashSlot, mask uint64, node NodeID) *ordinaryPeer {
+	pos := nodeIDHash(node) & mask
+	for {
+		slot := slots[pos]
+		if slot.id == (NodeID{}) {
+			return nil
+		}
+		if slot.id == node {
+			return peers[slot.idx]
+		}
+		pos = (pos + 1) & mask
+	}
 }
 
 func (s *peerDirectorySnap) lookup(node NodeID) *ordinaryPeer {
 	if s == nil {
 		return nil
 	}
-	if s.byKey != nil {
-		return s.byKey[node]
+	if len(s.slots) > 0 {
+		return lookupPeerHashSlots(s.peers, s.slots, s.mask, node)
 	}
 	for _, peer := range s.peers {
 		if peer.node == node {
@@ -111,8 +140,8 @@ func peerCacheShard(node NodeID) uint8 {
 }
 
 func (transport *OrdinaryTransport) peerByNodeLocked(node NodeID) *ordinaryPeer {
-	if transport.byNode != nil {
-		return transport.byNode[node]
+	if len(transport.byNode) > 0 {
+		return lookupPeerHashSlots(transport.peers, transport.byNode, transport.byMask, node)
 	}
 	for _, peer := range transport.peers {
 		if peer.node == node {
@@ -122,25 +151,23 @@ func (transport *OrdinaryTransport) peerByNodeLocked(node NodeID) *ordinaryPeer 
 	return nil
 }
 
+func (transport *OrdinaryTransport) rebuildByNodeLocked() {
+	if len(transport.peers) <= transportLinearPeerCap {
+		transport.byNode = nil
+		transport.byMask = 0
+		return
+	}
+	transport.byNode, transport.byMask = buildPeerHashSlots(transport.peers)
+}
+
 func (transport *OrdinaryTransport) addPeerLocked(peer *ordinaryPeer) {
 	transport.peers = append(transport.peers, peer)
-	if transport.byNode != nil {
-		transport.byNode[peer.node] = peer
-	} else if len(transport.peers) > transportLinearPeerCap {
-		byNode := make(map[NodeID]*ordinaryPeer, len(transport.peers)*2)
-		for _, p := range transport.peers {
-			byNode[p.node] = p
-		}
-		transport.byNode = byNode
-	}
+	transport.rebuildByNodeLocked()
 }
 
 func (transport *OrdinaryTransport) removePeerLocked(peer *ordinaryPeer) bool {
 	if transport.peerByNodeLocked(peer.node) != peer {
 		return false
-	}
-	if transport.byNode != nil {
-		delete(transport.byNode, peer.node)
 	}
 	for index, candidate := range transport.peers {
 		if candidate == peer {
@@ -150,9 +177,7 @@ func (transport *OrdinaryTransport) removePeerLocked(peer *ordinaryPeer) bool {
 			break
 		}
 	}
-	if len(transport.peers) <= transportLinearPeerCap {
-		transport.byNode = nil
-	}
+	transport.rebuildByNodeLocked()
 	return true
 }
 
@@ -161,11 +186,7 @@ func (transport *OrdinaryTransport) publishByNodeLocked() {
 	copy(peers, transport.peers)
 	snap := &peerDirectorySnap{peers: peers}
 	if len(peers) > transportLinearPeerCap {
-		byKey := make(map[NodeID]*ordinaryPeer, len(peers))
-		for _, p := range peers {
-			byKey[p.node] = p
-		}
-		snap.byKey = byKey
+		snap.slots, snap.mask = buildPeerHashSlots(peers)
 	}
 	transport.dirSnap.Store(snap)
 }

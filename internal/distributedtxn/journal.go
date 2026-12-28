@@ -202,6 +202,139 @@ type journalCommitOp struct {
 	lastShardLen   uint8
 }
 
+type idSlot[V any] struct {
+	key  ID
+	val  V
+	used bool
+}
+
+// idTable is a flat, open-addressed hash table keyed by 16-byte ID with Knuth
+// Algorithm R backward-shift deletion.
+type idTable[V any] struct {
+	slots []idSlot[V]
+	n     int
+}
+
+func idHash(id ID) uint64 {
+	lo := uint64(id[0]) | uint64(id[1])<<8 | uint64(id[2])<<16 | uint64(id[3])<<24 |
+		uint64(id[4])<<32 | uint64(id[5])<<40 | uint64(id[6])<<48 | uint64(id[7])<<56
+	hi := uint64(id[8]) | uint64(id[9])<<8 | uint64(id[10])<<16 | uint64(id[11])<<24 |
+		uint64(id[12])<<32 | uint64(id[13])<<40 | uint64(id[14])<<48 | uint64(id[15])<<56
+	return u64Hash(lo ^ u64Hash(hi*0x9e3779b97f4a7c15))
+}
+
+func (t *idTable[V]) len() int { return t.n }
+
+func (t *idTable[V]) reset() {
+	if len(t.slots) > 0 {
+		clear(t.slots)
+	}
+	t.n = 0
+}
+
+func (t *idTable[V]) grow(newCap int) {
+	old := t.slots
+	t.slots = make([]idSlot[V], newCap)
+	mask := uint64(newCap - 1)
+	for i := range old {
+		if !old[i].used {
+			continue
+		}
+		pos := idHash(old[i].key) & mask
+		for t.slots[pos].used {
+			pos = (pos + 1) & mask
+		}
+		t.slots[pos] = old[i]
+	}
+}
+
+func (t *idTable[V]) getOrZero(key ID) V {
+	if len(t.slots) == 0 {
+		var zero V
+		return zero
+	}
+	mask := uint64(len(t.slots) - 1)
+	pos := idHash(key) & mask
+	for {
+		s := &t.slots[pos]
+		if !s.used {
+			var zero V
+			return zero
+		}
+		if s.key == key {
+			return s.val
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *idTable[V]) set(key ID, val V) {
+	if len(t.slots) == 0 {
+		t.slots = make([]idSlot[V], 16)
+	} else if (t.n+1)*2 > len(t.slots) {
+		t.grow(len(t.slots) * 2)
+	}
+	mask := uint64(len(t.slots) - 1)
+	pos := idHash(key) & mask
+	for {
+		s := &t.slots[pos]
+		if !s.used {
+			s.key = key
+			s.val = val
+			s.used = true
+			t.n++
+			return
+		}
+		if s.key == key {
+			s.val = val
+			return
+		}
+		pos = (pos + 1) & mask
+	}
+}
+
+func (t *idTable[V]) delete(key ID) bool {
+	if t.n == 0 || len(t.slots) == 0 {
+		return false
+	}
+	mask := uint64(len(t.slots) - 1)
+	pos := idHash(key) & mask
+	for {
+		s := &t.slots[pos]
+		if !s.used {
+			return false
+		}
+		if s.key == key {
+			break
+		}
+		pos = (pos + 1) & mask
+	}
+	t.n--
+	i := pos
+	j := i
+	for {
+		j = (j + 1) & mask
+		if !t.slots[j].used {
+			break
+		}
+		k := idHash(t.slots[j].key) & mask
+		if i <= j {
+			if i < k && k <= j {
+				continue
+			}
+		} else {
+			if i < k || k <= j {
+				continue
+			}
+		}
+		t.slots[i] = t.slots[j]
+		i = j
+	}
+	var zero idSlot[V]
+	t.slots[i] = zero
+	return true
+}
+
 // Journal is one shard-local, append-only transaction journal. Stage payloads
 // are written once; state changes append fixed-size deltas. Concurrent appends
 // coalesce via flat-combining group commit into a single Write + fsync. The
@@ -210,11 +343,11 @@ type journalCommitOp struct {
 type Journal struct {
 	mu                  sync.RWMutex
 	file                *os.File
-	coordinators        map[ID]*journalRecord
-	targets             map[ID]*journalRecord
-	manifests           map[ID]*journalManifest
-	decisions           map[uint64]*journalDecisionRecord
-	unresolvedDecisions map[uint64]struct{}
+	coordinators        idTable[*journalRecord]
+	targets             idTable[*journalRecord]
+	manifests           idTable[*journalManifest]
+	decisions           u64Table[*journalDecisionRecord]
+	unresolvedDecisions u64Table[struct{}]
 	maxDecisionTxnID    uint64
 	retainedBytes       uint64
 	manifestBytes       uint64
@@ -237,7 +370,7 @@ type Journal struct {
 	pendingManifestBytes  uint64
 	pendingControlReserve uint64
 	inFlightIDs           []inFlightIDEntry
-	inFlightIDMap         map[ID]chan struct{}
+	inFlightIDMap         idTable[chan struct{}]
 	inFlightTargets       []inFlightTargetScope
 	pendingBatch          *journalCommitBatch
 	pendingBuf            []byte
@@ -387,17 +520,29 @@ func (j *Journal) rebuildControlReserveLocked() error {
 		reserve += bytes
 		return true
 	}
-	for _, record := range j.coordinators {
+	for i := range j.coordinators.slots {
+		if !j.coordinators.slots[i].used {
+			continue
+		}
+		record := j.coordinators.slots[i].val
 		if !add(record.status.CoordinatorState.controlReserve(record.hasManifest)) {
 			return ErrTooLarge
 		}
 	}
-	for _, record := range j.targets {
+	for i := range j.targets.slots {
+		if !j.targets.slots[i].used {
+			continue
+		}
+		record := j.targets.slots[i].val
 		if !add(record.status.TargetState.controlReserve()) {
 			return ErrTooLarge
 		}
 	}
-	for _, record := range j.decisions {
+	for i := range j.decisions.slots {
+		if !j.decisions.slots[i].used {
+			continue
+		}
+		record := j.decisions.slots[i].val
 		if !add(record.reserve) {
 			return ErrTooLarge
 		}
@@ -443,11 +588,8 @@ func OpenJournal(path string) (*Journal, error) {
 		initPrealloc = st.Size()
 	}
 	j := &Journal{
-		file: file, coordinators: make(map[ID]*journalRecord),
-		targets: make(map[ID]*journalRecord), manifests: make(map[ID]*journalManifest),
-		decisions:           make(map[uint64]*journalDecisionRecord),
-		unresolvedDecisions: make(map[uint64]struct{}),
-		barrierChanged:      make(chan struct{}), path: path,
+		file:           file,
+		barrierChanged: make(chan struct{}), path: path,
 		pendingBuf:   make([]byte, 0, 4096),
 		flushBuf:     make([]byte, 0, 4096),
 		preallocFile: file,

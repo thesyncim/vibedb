@@ -498,10 +498,10 @@ func TestTransactionCheckReplayIsDeterministicAcrossReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			rightMachine = reopenRelationBundleFixture(t, right.relationBundleFixture)
-			if uint64(len(rightMachine.transactionIntents)) != rightMachine.state.TransactionIntentRows ||
+			if uint64(rightMachine.transactionIntents.len()) != rightMachine.state.TransactionIntentRows ||
 				rightMachine.state.TransactionIntentRows != 3 {
 				t.Fatalf("reopen lost check intents: %d rows, state %+v",
-					len(rightMachine.transactionIntents), rightMachine.state)
+					rightMachine.transactionIntents.len(), rightMachine.state)
 			}
 		}
 		leftCode, leftResult, leftErr := applyTransactionCommandCode(t, leftMachine, uint64(4+index), leftSteps[index])

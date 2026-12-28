@@ -86,11 +86,11 @@ func TestOrdinaryReceiverServeTLSAuthenticatesBeforeDelivery(t *testing.T) {
 	serverTLS := newPeerTLSTestProfile(t, authority, serverIdentity)
 	// The legacy static test roster starts with logical principals only. Bind
 	// those records to the actual leaf keys before exercising TLS admission.
-	registry.physical[sender.LocalNode()] = PhysicalPeer{
+	registry.physical.set(sender.LocalNode(), PhysicalPeer{
 		NodeID: sender.LocalNode(), Node: sender.LocalNode(),
 		TrustDomain: registry.TrustDomain(), Incarnation: 1, Revision: 1,
 		ServiceKeyDigest: clientTLS.LocalPeerKeyDigest(), State: PeerEnrolled,
-	}
+	}, nodeIDKeyHash)
 	registry.peerDigest = physicalPeerDigest(registry.physical)
 	registry.publishDynamic(registry.dynamic.Load())
 	message := frameTestMessage(pb.MsgHeartbeat, from, to)
@@ -207,10 +207,10 @@ func TestOrdinaryReceiverRechecksPeerKeyOnEveryPooledFrame(t *testing.T) {
 	key := sha256.Sum256([]byte("stream-key-v1"))
 	rotated := sha256.Sum256([]byte("stream-key-v2"))
 	remote := sender.LocalNode()
-	registry.physical[remote] = PhysicalPeer{
+	registry.physical.set(remote, PhysicalPeer{
 		NodeID: remote, Node: remote, TrustDomain: registry.TrustDomain(),
 		Incarnation: 1, Revision: 1, ServiceKeyDigest: key, State: PeerEnrolled,
-	}
+	}, nodeIDKeyHash)
 	registry.peerDigest = physicalPeerDigest(registry.physical)
 	registry.publishDynamic(registry.dynamic.Load())
 	message := frameTestMessage(pb.MsgHeartbeat, from, to)
@@ -229,9 +229,9 @@ func TestOrdinaryReceiverRechecksPeerKeyOnEveryPooledFrame(t *testing.T) {
 			return nil
 		}
 		if delivered.Add(1) == 1 {
-			peer := registry.physical[remote]
+			peer := registry.physical.getOrZero(remote, nodeIDKeyHash)
 			peer.ServiceKeyDigest = rotated
-			registry.physical[remote] = peer
+			registry.physical.set(remote, peer, nodeIDKeyHash)
 			registry.peerDigest = physicalPeerDigest(registry.physical)
 			registry.publishDynamic(registry.dynamic.Load())
 		}

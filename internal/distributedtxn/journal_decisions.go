@@ -42,7 +42,7 @@ func (j *Journal) replayInteractiveDecision(id ID, revision uint64, status TxnDe
 	if rec.TxnID != revision || rec.Status != status {
 		return ErrCorrupt
 	}
-	existing := j.decisions[rec.TxnID]
+	existing := j.decisions.getOrZero(rec.TxnID)
 	if existing != nil {
 		if !existing.status.CanTransitionTo(rec.Status) || existing.status == rec.Status {
 			return ErrCorrupt
@@ -51,12 +51,12 @@ func (j *Journal) replayInteractiveDecision(id ID, revision uint64, status TxnDe
 			return ErrCorrupt
 		}
 	}
-	j.decisions[rec.TxnID] = &journalDecisionRecord{
+	j.decisions.set(rec.TxnID, &journalDecisionRecord{
 		raw:     bytes.Clone(payload),
 		status:  rec.Status,
 		reserve: decisionControlReserve(rec.Status, false, len(payload)),
-	}
-	j.unresolvedDecisions[rec.TxnID] = struct{}{}
+	})
+	j.unresolvedDecisions.set(rec.TxnID, struct{}{})
 	if rec.TxnID > j.maxDecisionTxnID {
 		j.maxDecisionTxnID = rec.TxnID
 	}
@@ -67,7 +67,7 @@ func (j *Journal) replayInteractiveDecisionResolved(id ID, revision uint64) erro
 	if revision == 0 || id != decisionEntryID(revision) {
 		return ErrCorrupt
 	}
-	existing := j.decisions[revision]
+	existing := j.decisions.getOrZero(revision)
 	if existing == nil || existing.resolved {
 		return ErrCorrupt
 	}
@@ -76,12 +76,12 @@ func (j *Journal) replayInteractiveDecisionResolved(id ID, revision uint64) erro
 	}
 	existing.resolved = true
 	existing.reserve = 0
-	delete(j.unresolvedDecisions, revision)
+	j.unresolvedDecisions.delete(revision)
 	return nil
 }
 
 func (j *Journal) applyInteractiveDecisionLocked(op *journalCommitOp) {
-	existing := j.decisions[op.decisionTxnID]
+	existing := j.decisions.getOrZero(op.decisionTxnID)
 	nextReserve := decisionControlReserve(op.decisionStatus, false, len(op.raw))
 	if existing != nil {
 		j.replaceControlReserveLocked(existing.reserve, nextReserve)
@@ -89,28 +89,28 @@ func (j *Journal) applyInteractiveDecisionLocked(op *journalCommitOp) {
 		existing.status = op.decisionStatus
 		existing.reserve = nextReserve
 	} else {
-		j.decisions[op.decisionTxnID] = &journalDecisionRecord{
+		j.decisions.set(op.decisionTxnID, &journalDecisionRecord{
 			raw:     op.raw,
 			status:  op.decisionStatus,
 			reserve: nextReserve,
-		}
+		})
 		j.controlReserve += op.reserve
 	}
-	j.unresolvedDecisions[op.decisionTxnID] = struct{}{}
+	j.unresolvedDecisions.set(op.decisionTxnID, struct{}{})
 	if op.decisionTxnID > j.maxDecisionTxnID {
 		j.maxDecisionTxnID = op.decisionTxnID
 	}
 }
 
 func (j *Journal) applyInteractiveDecisionResolvedLocked(op *journalCommitOp) {
-	existing := j.decisions[op.decisionTxnID]
+	existing := j.decisions.getOrZero(op.decisionTxnID)
 	if existing == nil {
 		return
 	}
 	j.replaceControlReserveLocked(existing.reserve, 0)
 	existing.resolved = true
 	existing.reserve = 0
-	delete(j.unresolvedDecisions, op.decisionTxnID)
+	j.unresolvedDecisions.delete(op.decisionTxnID)
 }
 
 // PutDecision durably persists or transitions an interactive distributed
@@ -139,7 +139,7 @@ func (j *Journal) PutDecision(ctx context.Context, rec DecisionRecord) error {
 		j.mu.Unlock()
 		return err
 	}
-	existing := j.decisions[rec.TxnID]
+	existing := j.decisions.getOrZero(rec.TxnID)
 	var reserve uint64
 	if existing != nil {
 		if !existing.status.CanTransitionTo(rec.Status) {
@@ -199,7 +199,7 @@ func (j *Journal) GetDecision(ctx context.Context, txnID uint64) (DecisionRecord
 		j.mu.RUnlock()
 		return DecisionRecord{}, false, err
 	}
-	existing := j.decisions[txnID]
+	existing := j.decisions.getOrZero(txnID)
 	var raw []byte
 	if existing != nil {
 		raw = existing.raw
@@ -233,7 +233,7 @@ func (j *Journal) MarkDecisionResolved(ctx context.Context, txnID uint64) error 
 		j.mu.Unlock()
 		return err
 	}
-	existing := j.decisions[txnID]
+	existing := j.decisions.getOrZero(txnID)
 	if existing == nil {
 		j.mu.Unlock()
 		return ErrJournalNotFound
@@ -284,21 +284,28 @@ func (j *Journal) listDecisionsFiltered(ctx context.Context, onlyUnresolved bool
 	}
 	var raws [][]byte
 	if onlyUnresolved {
-		if len(j.unresolvedDecisions) == 0 {
+		if j.unresolvedDecisions.len() == 0 {
 			j.mu.RUnlock()
 			return nil, nil
 		}
-		raws = make([][]byte, 0, len(j.unresolvedDecisions))
-		for txnID := range j.unresolvedDecisions {
-			rec := j.decisions[txnID]
+		raws = make([][]byte, 0, j.unresolvedDecisions.len())
+		for i := range j.unresolvedDecisions.slots {
+			if !j.unresolvedDecisions.slots[i].used {
+				continue
+			}
+			rec := j.decisions.getOrZero(j.unresolvedDecisions.slots[i].key)
 			if rec == nil || rec.resolved {
 				continue
 			}
 			raws = append(raws, rec.raw)
 		}
 	} else {
-		raws = make([][]byte, 0, len(j.decisions))
-		for _, rec := range j.decisions {
+		raws = make([][]byte, 0, j.decisions.len())
+		for i := range j.decisions.slots {
+			if !j.decisions.slots[i].used {
+				continue
+			}
+			rec := j.decisions.slots[i].val
 			if rec == nil {
 				continue
 			}

@@ -16,10 +16,10 @@ type activeTxnEntry struct {
 
 type activeTxnShard struct {
 	mu sync.Mutex
-	// Move to a map only when concurrent IDs share this shard.
+	// Overflow to a flat table only when concurrent IDs share this shard.
 	id    uint64
 	first activeTxnEntry
-	txns  map[uint64]activeTxnEntry
+	txns  u64Table[activeTxnEntry]
 	_     [coordCacheLinePad]byte
 }
 
@@ -29,8 +29,11 @@ func (s *activeTxnShard) entries(yield func(uint64, activeTxnEntry) bool) {
 		yield(s.id, s.first)
 		return
 	}
-	for id, e := range s.txns {
-		if !yield(id, e) {
+	for i := range s.txns.slots {
+		if !s.txns.slots[i].used {
+			continue
+		}
+		if !yield(s.txns.slots[i].key, s.txns.slots[i].val) {
 			return
 		}
 	}
@@ -44,7 +47,7 @@ type commitWaiterShard struct {
 	mu      sync.Mutex
 	id      uint64
 	first   inFlightCommitEntry
-	entries map[uint64]*inFlightCommitEntry
+	entries u64Table[*inFlightCommitEntry]
 	_       [coordCacheLinePad]byte
 }
 
@@ -144,7 +147,7 @@ func (c *InteractiveCoordinator) idleDeadlineOf(txnID uint64) time.Time {
 	shard.mu.Lock()
 	entry := shard.first
 	if shard.id != txnID {
-		entry = shard.txns[txnID]
+		entry = shard.txns.getOrZero(txnID)
 	}
 	shard.mu.Unlock()
 	tx := entry.txn
@@ -169,7 +172,7 @@ func (c *InteractiveCoordinator) settleIdleExpiredOwner(ctx context.Context, txn
 	shard.mu.Lock()
 	entry := shard.first
 	if shard.id != txnID {
-		entry = shard.txns[txnID]
+		entry = shard.txns.getOrZero(txnID)
 	}
 	if entry.txn == nil {
 		shard.mu.Unlock()
@@ -221,16 +224,16 @@ func (c *InteractiveCoordinator) releaseExpired(ctx context.Context, txnID uint6
 func (c *InteractiveCoordinator) registerActive(txnID uint64, tx *InteractiveTxn, readTS hlc.Timestamp) {
 	shard := &c.activeShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
-	if shard.txns == nil {
+	if shard.txns.len() == 0 {
 		if shard.first.txn == nil || shard.id == txnID {
 			shard.id, shard.first = txnID, activeTxnEntry{txn: tx, readTS: readTS}
 			shard.mu.Unlock()
 			return
 		}
-		shard.txns = map[uint64]activeTxnEntry{shard.id: shard.first}
+		shard.txns.set(shard.id, shard.first)
 		shard.id, shard.first = 0, activeTxnEntry{}
 	}
-	shard.txns[txnID] = activeTxnEntry{txn: tx, readTS: readTS}
+	shard.txns.set(txnID, activeTxnEntry{txn: tx, readTS: readTS})
 	shard.mu.Unlock()
 }
 
@@ -239,10 +242,10 @@ func (c *InteractiveCoordinator) updateActiveReadTS(txnID uint64, readTS hlc.Tim
 	shard.mu.Lock()
 	if shard.id == txnID {
 		shard.first.readTS = readTS
-	} else if shard.txns != nil {
-		if entry, ok := shard.txns[txnID]; ok {
+	} else if shard.txns.len() > 0 {
+		if entry, ok := shard.txns.get(txnID); ok {
 			entry.readTS = readTS
-			shard.txns[txnID] = entry
+			shard.txns.set(txnID, entry)
 		}
 	}
 	shard.mu.Unlock()
@@ -254,8 +257,8 @@ func (c *InteractiveCoordinator) unregisterActive(txnID uint64) {
 	if shard.id == txnID {
 		shard.first = activeTxnEntry{}
 		shard.id = 0
-	} else if shard.txns != nil {
-		delete(shard.txns, txnID)
+	} else if shard.txns.len() > 0 {
+		shard.txns.delete(txnID)
 	}
 	shard.mu.Unlock()
 }
@@ -269,10 +272,7 @@ func (c *InteractiveCoordinator) startInFlightCommit(txnID uint64) {
 		shard.mu.Unlock()
 		return
 	}
-	if shard.entries == nil {
-		shard.entries = make(map[uint64]*inFlightCommitEntry)
-	}
-	shard.entries[txnID] = &inFlightCommitEntry{}
+	shard.entries.set(txnID, &inFlightCommitEntry{})
 	shard.mu.Unlock()
 }
 
@@ -284,10 +284,10 @@ func (c *InteractiveCoordinator) finishInFlightCommit(txnID uint64) {
 		done = shard.first.done
 		shard.first = inFlightCommitEntry{}
 		shard.id = 0
-	} else if shard.entries != nil {
-		if entry := shard.entries[txnID]; entry != nil {
+	} else if shard.entries.len() > 0 {
+		if entry := shard.entries.getOrZero(txnID); entry != nil {
 			done = entry.done
-			delete(shard.entries, txnID)
+			shard.entries.delete(txnID)
 		}
 	}
 	shard.mu.Unlock()
@@ -299,7 +299,7 @@ func (c *InteractiveCoordinator) finishInFlightCommit(txnID uint64) {
 func (c *InteractiveCoordinator) isInFlightCommit(txnID uint64) bool {
 	shard := &c.commitShards[txnID&(activeTxnShards-1)]
 	shard.mu.Lock()
-	present := shard.id == txnID || (shard.entries != nil && shard.entries[txnID] != nil)
+	present := shard.id == txnID || shard.entries.getOrZero(txnID) != nil
 	shard.mu.Unlock()
 	return present
 }
@@ -316,8 +316,8 @@ func (c *InteractiveCoordinator) waitForInFlightCommit(ctx context.Context, conf
 			shard.first.done = make(chan struct{})
 		}
 		done = shard.first.done
-	} else if shard.entries != nil {
-		if entry := shard.entries[conflictTxnID]; entry != nil {
+	} else if shard.entries.len() > 0 {
+		if entry := shard.entries.getOrZero(conflictTxnID); entry != nil {
 			if entry.done == nil {
 				entry.done = make(chan struct{})
 			}
@@ -351,7 +351,7 @@ func (c *InteractiveCoordinator) ActiveTxnCount() int {
 		shard := &c.activeShards[i]
 		shard.mu.Lock()
 		if !expiry {
-			n += len(shard.txns)
+			n += shard.txns.len()
 			if shard.first.txn != nil {
 				n++
 			}

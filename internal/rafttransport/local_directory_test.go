@@ -90,7 +90,7 @@ func TestCertifiedLocalDirectoryBindingIsExactAndMonotone(t *testing.T) {
 	if registry.PeerDirectoryRevision() != revision+1 {
 		t.Fatal("new certified cut was not published")
 	}
-	if len(registry.physical) != 1 || registry.effectiveMemberCount(registry.dynamic.Load()) != 0 {
+	if registry.physical.len() != 1 || registry.effectiveMemberCount(registry.dynamic.Load()) != 0 {
 		t.Fatal("local binding added remote or group authority")
 	}
 	canceled, cancel := context.WithCancel(t.Context())

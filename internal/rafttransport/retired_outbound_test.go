@@ -184,14 +184,14 @@ func TestTransportDiscardsOnlyCommittedRemovedDestination(t *testing.T) {
 	// The source role gate remains fail-closed even with proof of destination removal.
 	view, _ := registry.currentAuthority(group)
 	copy := *view
-	copy.roles = map[uint64]MemberRole{2: MemberLearner, 3: MemberVoter, 4: MemberVoter}
+	copy.roles = memberRoleList{{memberID: 2, role: MemberLearner}, {memberID: 3, role: MemberVoter}, {memberID: 4, role: MemberVoter}}
 	if copy.retiredOutboundDestination(pending.Message) {
 		t.Fatal("learner originated leader traffic")
 	}
 	if copy.retiredOutboundDestination(outbound(pb.MsgAppResp, 2, 1).Message) {
 		t.Fatal("nonterminal roster was treated as a completed removal")
 	}
-	delete(copy.roles, 2)
+	copy.roles = memberRoleList{{memberID: 3, role: MemberVoter}, {memberID: 4, role: MemberVoter}}
 	if copy.retiredOutboundDestination(outbound(pb.MsgAppResp, 2, 1).Message) {
 		t.Fatal("removed source classified as stale destination")
 	}

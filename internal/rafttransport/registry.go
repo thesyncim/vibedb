@@ -270,6 +270,37 @@ type nodeKey struct {
 	node  NodeID
 }
 
+type memberRoleList []memberRoleEntry
+
+func (r memberRoleList) lookup(memberID uint64) (MemberRole, bool) {
+	for i := range r {
+		if r[i].memberID == memberID {
+			return r[i].role, true
+		}
+	}
+	return MemberEnrolled, false
+}
+
+func (r memberRoleList) roleOf(memberID uint64) MemberRole {
+	role, _ := r.lookup(memberID)
+	return role
+}
+
+func (r memberRoleList) has(memberID uint64) bool {
+	_, ok := r.lookup(memberID)
+	return ok
+}
+
+func (r memberRoleList) set(memberID uint64, role MemberRole) memberRoleList {
+	for i := range r {
+		if r[i].memberID == memberID {
+			r[i].role = role
+			return r
+		}
+	}
+	return append(r, memberRoleEntry{memberID: memberID, role: role})
+}
+
 // StaticRegistry keeps immutable member-to-node enrollment plus atomically
 // published bounded dynamic ConfState authority. Its methods are concurrent.
 //
@@ -279,14 +310,14 @@ type StaticRegistry struct {
 	local             NodeID
 	trustDomain       TrustDomain
 	limits            Limits
-	nodes             map[memberKey]memberRecord
-	members           map[nodeKey]uint64
-	physical          map[NodeID]PhysicalPeer
+	nodes             flatTable[memberKey, memberRecord]
+	members           flatTable[nodeKey, uint64]
+	physical          flatTable[NodeID, PhysicalPeer]
 	peerDigest        [sha256.Size]byte
 	directoryRevision uint64
-	localMembers      map[raftmember.GroupKey]uint64
-	digests           map[raftmember.GroupKey][sha256.Size]byte
-	authorities       map[raftmember.GroupKey]*authoritySlot
+	localMembers      flatTable[raftmember.GroupKey, uint64]
+	digests           flatTable[raftmember.GroupKey, [sha256.Size]byte]
+	authorities       flatTable[raftmember.GroupKey, *authoritySlot]
 	_                 [64]byte
 	readSnap          atomic.Pointer[registryReadSnapshot]
 	_                 [64]byte
@@ -312,28 +343,28 @@ func (registry *StaticRegistry) OnPeerRetired(hook func(NodeID)) {
 // process start. Ordinary frame admission remains lock-free: mutations are
 // cold control-plane operations and publish one immutable overlay pointer.
 type dynamicEnrollment struct {
-	nodes   map[memberKey]memberRecord
-	members map[nodeKey]uint64
+	nodes   flatTable[memberKey, memberRecord]
+	members flatTable[nodeKey, uint64]
 	// retiredMembers hides immutable bootstrap mappings only after an exact
 	// committed removal cut. Keeping tombstones bounded by MaxMembers avoids
 	// resurrecting a stale member during restart or a mixed directory update.
-	retiredMembers map[memberKey]struct{}
-	physical       map[NodeID]PhysicalPeer
+	retiredMembers flatTable[memberKey, struct{}]
+	physical       flatTable[NodeID, PhysicalPeer]
 	// purgedPhysical hides immutable bootstrap records only after the
 	// authority has durably tombstoned the node. Dynamic records can be
 	// removed outright; the separate set prevents a stale static principal
 	// from reappearing through the immutable base map.
-	purgedPhysical    map[NodeID]struct{}
+	purgedPhysical    flatTable[NodeID, struct{}]
 	peerDigest        [sha256.Size]byte
 	directoryRevision uint64
 	// legacyDigests forms one bounded enrollment handoff.  The current roster
 	// digest still names the complete member-to-node map, while the legacy cut
 	// lets already-authorized members finish in-flight traffic during
 	// staggered directory publication.
-	legacyDigests map[raftmember.GroupKey][sha256.Size]byte
-	localMembers  map[raftmember.GroupKey]uint64
-	digests       map[raftmember.GroupKey][sha256.Size]byte
-	authorities   map[raftmember.GroupKey]*authoritySlot
+	legacyDigests flatTable[raftmember.GroupKey, [sha256.Size]byte]
+	localMembers  flatTable[raftmember.GroupKey, uint64]
+	digests       flatTable[raftmember.GroupKey, [sha256.Size]byte]
+	authorities   flatTable[raftmember.GroupKey, *authoritySlot]
 	memberCount   int
 	retiredCount  int // retired tombstones that hide immutable mappings
 }
@@ -345,8 +376,7 @@ type memberRoleEntry struct {
 
 type authorityView struct {
 	version      uint64
-	roles        map[uint64]MemberRole
-	roleList     []memberRoleEntry
+	roles        memberRoleList
 	grant        membershipgrant.Grant
 	revokedGrant membershipgrant.Grant
 	promotion    *raftmember.DurablePromotionProof
@@ -355,27 +385,8 @@ type authorityView struct {
 	replay raftmember.CommittedConfigurationReplay
 }
 
-func buildRoleList(roles map[uint64]MemberRole) []memberRoleEntry {
-	if len(roles) == 0 {
-		return nil
-	}
-	list := make([]memberRoleEntry, 0, len(roles))
-	for id, role := range roles {
-		list = append(list, memberRoleEntry{memberID: id, role: role})
-	}
-	return list
-}
-
 func (v *authorityView) roleOf(memberID uint64) MemberRole {
-	if len(v.roleList) > 0 {
-		for i := range v.roleList {
-			if v.roleList[i].memberID == memberID {
-				return v.roleList[i].role
-			}
-		}
-		return MemberEnrolled
-	}
-	return v.roles[memberID]
+	return v.roles.roleOf(memberID)
 }
 
 type authoritySlot struct{ view atomic.Pointer[authorityView] }
@@ -399,21 +410,17 @@ func NewStaticRegistry(local NodeID, members []Member, limits Limits) (*StaticRe
 	}
 
 	registry := &StaticRegistry{
-		local:        local,
-		limits:       limits,
-		nodes:        make(map[memberKey]memberRecord, len(members)),
-		members:      make(map[nodeKey]uint64, len(members)),
-		physical:     make(map[NodeID]PhysicalPeer),
-		localMembers: make(map[raftmember.GroupKey]uint64),
-		digests:      make(map[raftmember.GroupKey][sha256.Size]byte),
-		authorities:  make(map[raftmember.GroupKey]*authoritySlot),
+		local:  local,
+		limits: limits,
 	}
+	registry.nodes.initCap(len(members))
+	registry.members.initCap(len(members))
 	registry.directoryRevision = 1
 	registry.dynamic.Store(&dynamicEnrollment{directoryRevision: registry.directoryRevision})
-	groups := make(map[raftmember.GroupKey]struct{})
-	groupMembers := make(map[raftmember.GroupKey]int)
-	groupVoters := make(map[raftmember.GroupKey]int)
-	groupVersions := make(map[raftmember.GroupKey]uint64)
+	var groups flatTable[raftmember.GroupKey, struct{}]
+	var groupMembers flatTable[raftmember.GroupKey, int]
+	var groupVoters flatTable[raftmember.GroupKey, int]
+	var groupVersions flatTable[raftmember.GroupKey, uint64]
 	detached := slices.Clone(members)
 	for i := range members {
 		member := members[i]
@@ -430,51 +437,52 @@ func NewStaticRegistry(local NodeID, members []Member, limits Limits) (*StaticRe
 			return nil, fmt.Errorf("member %d: %w: mixed trust domain", i, ErrInvalidGroup)
 		}
 
-		memberKey := memberKey{group: member.Group, memberID: member.MemberID}
-		if _, exists := registry.nodes[memberKey]; exists {
+		mKey := memberKey{group: member.Group, memberID: member.MemberID}
+		if registry.nodes.has(mKey, memberKeyHash) {
 			return nil, fmt.Errorf("member %d: %w", i, ErrDuplicateMember)
 		}
-		nodeKey := nodeKey{group: member.Group, node: member.Node}
-		if _, exists := registry.members[nodeKey]; exists {
+		nKey := nodeKey{group: member.Group, node: member.Node}
+		if registry.members.has(nKey, nodeKeyHash) {
 			return nil, fmt.Errorf("member %d: %w", i, ErrDuplicateNode)
 		}
-		if _, exists := groups[member.Group]; !exists {
-			if len(groups) == limits.MaxGroups {
+		if !groups.has(member.Group, groupKeyHash) {
+			if groups.len() == limits.MaxGroups {
 				return nil, fmt.Errorf("%w: groups exceed %d", ErrRegistryBound, limits.MaxGroups)
 			}
-			groups[member.Group] = struct{}{}
-			groupVersions[member.Group] = member.ReplicaSetVersion
-		} else if groupVersions[member.Group] != member.ReplicaSetVersion {
+			groups.set(member.Group, struct{}{}, groupKeyHash)
+			groupVersions.set(member.Group, member.ReplicaSetVersion, groupKeyHash)
+		} else if groupVersions.getOrZero(member.Group, groupKeyHash) != member.ReplicaSetVersion {
 			return nil, fmt.Errorf("member %d: %w", i, ErrReplicaSet)
 		}
-		if groupMembers[member.Group] == raftmodel.MaxConfStateMembers {
+		cnt := groupMembers.getOrZero(member.Group, groupKeyHash)
+		if cnt == raftmodel.MaxConfStateMembers {
 			return nil, fmt.Errorf("%w: group members exceed %d", ErrRegistryBound, raftmodel.MaxConfStateMembers)
 		}
-		groupMembers[member.Group]++
+		groupMembers.set(member.Group, cnt+1, groupKeyHash)
 		if member.Role == MemberVoter {
-			groupVoters[member.Group]++
+			groupVoters.set(member.Group, groupVoters.getOrZero(member.Group, groupKeyHash)+1, groupKeyHash)
 		}
 
-		registry.nodes[memberKey] = memberRecord{node: member.Node, revision: 1}
-		registry.members[nodeKey] = member.MemberID
-		if _, exists := registry.physical[member.Node]; !exists {
-			registry.physical[member.Node] = PhysicalPeer{
+		registry.nodes.set(mKey, memberRecord{node: member.Node, revision: 1}, memberKeyHash)
+		registry.members.set(nKey, member.MemberID, nodeKeyHash)
+		if !registry.physical.has(member.Node, nodeIDKeyHash) {
+			registry.physical.set(member.Node, PhysicalPeer{
 				NodeID: member.Node, Node: member.Node, TrustDomain: registry.trustDomain,
 				Incarnation: 1, Revision: 1, State: PeerEnrolled,
-			}
+			}, nodeIDKeyHash)
 		}
 		if member.Node == local {
-			registry.localMembers[member.Group] = member.MemberID
+			registry.localMembers.set(member.Group, member.MemberID, groupKeyHash)
 		}
 	}
-	if len(registry.localMembers) != len(groups) {
+	if registry.localMembers.len() != groups.len() {
 		return nil, ErrLocalMember
 	}
-	if len(registry.physical) > peerLimit(limits) {
+	if registry.physical.len() > peerLimit(limits) {
 		return nil, fmt.Errorf("%w: peers exceed %d", ErrRegistryBound, peerLimit(limits))
 	}
-	for group := range groups {
-		if groupVoters[group] == 0 {
+	for i := range groups.entries {
+		if groupVoters.getOrZero(groups.entries[i].key, groupKeyHash) == 0 {
 			return nil, fmt.Errorf("%w: group has no voter", ErrInvalidRole)
 		}
 	}
@@ -486,16 +494,16 @@ func NewStaticRegistry(local NodeID, members []Member, limits Limits) (*StaticRe
 			last++
 		}
 		group := detached[first].Group
-		registry.digests[group] = rosterDigest(detached[first:last])
-		roles := make(map[uint64]MemberRole, last-first)
+		registry.digests.set(group, rosterDigest(detached[first:last]), groupKeyHash)
+		roles := make(memberRoleList, 0, last-first)
 		for _, member := range detached[first:last] {
 			if member.Role != MemberEnrolled {
-				roles[member.MemberID] = member.Role
+				roles = roles.set(member.MemberID, member.Role)
 			}
 		}
 		slot := &authoritySlot{}
-		slot.view.Store(&authorityView{version: detached[first].ReplicaSetVersion, roles: roles, roleList: buildRoleList(roles)})
-		registry.authorities[group] = slot
+		slot.view.Store(&authorityView{version: detached[first].ReplicaSetVersion, roles: roles})
+		registry.authorities.set(group, slot, groupKeyHash)
 		first = last
 	}
 	registry.publishDynamic(registry.dynamic.Load())
@@ -539,11 +547,13 @@ func NewStaticRegistryWithDirectory(
 		len(peers) > AbsoluteMaxPeerDirectoryEntries {
 		return nil, fmt.Errorf("%w: physical directory has %d entries", ErrRegistryBound, len(peers))
 	}
-	memberNodes := make(map[NodeID]struct{}, len(members))
+	var memberNodes flatTable[NodeID, struct{}]
+	memberNodes.initCap(len(members))
 	for _, member := range members {
-		memberNodes[member.Node] = struct{}{}
+		memberNodes.set(member.Node, struct{}{}, nodeIDKeyHash)
 	}
-	physical := make(map[NodeID]PhysicalPeer, len(peers))
+	var physical flatTable[NodeID, PhysicalPeer]
+	physical.initCap(len(peers))
 	for index, supplied := range peers {
 		peer, normalizeErr := supplied.normalized(registry.trustDomain)
 		if normalizeErr != nil {
@@ -553,7 +563,7 @@ func NewStaticRegistryWithDirectory(
 			return nil, fmt.Errorf("physical peer %d: %w", index, ErrPeerConflict)
 		}
 		if peer.State == PeerRetired {
-			if _, member := memberNodes[peer.NodeID]; member {
+			if memberNodes.has(peer.NodeID, nodeIDKeyHash) {
 				return nil, fmt.Errorf("physical peer %d: %w", index, ErrPeerConflict)
 			}
 		}
@@ -563,25 +573,25 @@ func NewStaticRegistryWithDirectory(
 		if peer.ServiceKeyDigest == ([sha256.Size]byte{}) {
 			return nil, fmt.Errorf("physical peer %d: %w: missing service key digest", index, ErrPeerUnauthorized)
 		}
-		if _, duplicate := physical[peer.NodeID]; duplicate {
+		if physical.has(peer.NodeID, nodeIDKeyHash) {
 			return nil, ErrPeerConflict
 		}
-		physical[peer.NodeID] = peer
+		physical.set(peer.NodeID, peer, nodeIDKeyHash)
 	}
 	for _, member := range members {
-		peer, ok := physical[member.Node]
+		peer, ok := physical.get(member.Node, nodeIDKeyHash)
 		if !ok || peer.State != PeerEnrolled {
 			return nil, fmt.Errorf("member node %x: %w", member.Node, ErrNodeNotFound)
 		}
 	}
-	if localPeer, ok := physical[local]; !ok || localPeer.State != PeerEnrolled {
+	if localPeer, ok := physical.get(local, nodeIDKeyHash); !ok || localPeer.State != PeerEnrolled {
 		return nil, ErrInvalidNode
 	}
 	registry.physical = physical
 	registry.peerDigest = physicalPeerDigest(physical)
 	registry.directoryRevision = directoryRevision
 	registry.publishDynamic(&dynamicEnrollment{
-		physical:          cloneEnrollmentTable(physical),
+		physical:          physical.clone(),
 		peerDigest:        registry.peerDigest,
 		directoryRevision: directoryRevision,
 	})
@@ -603,9 +613,13 @@ func NewNodeRegistryWithDirectory(local NodeID, members []Member, peers []Physic
 	current := registry.dynamic.Load().clone()
 	current.nodes, current.members = registry.nodes, registry.members
 	current.localMembers, current.digests, current.authorities = registry.localMembers, registry.digests, registry.authorities
-	current.memberCount = len(registry.nodes)
-	registry.nodes, registry.members, registry.physical = nil, nil, nil
-	registry.localMembers, registry.digests, registry.authorities = nil, nil, nil
+	current.memberCount = registry.nodes.len()
+	registry.nodes = flatTable[memberKey, memberRecord]{}
+	registry.members = flatTable[nodeKey, uint64]{}
+	registry.physical = flatTable[NodeID, PhysicalPeer]{}
+	registry.localMembers = flatTable[raftmember.GroupKey, uint64]{}
+	registry.digests = flatTable[raftmember.GroupKey, [sha256.Size]byte]{}
+	registry.authorities = flatTable[raftmember.GroupKey, *authoritySlot]{}
 	registry.publishDynamic(current)
 	return registry, nil
 }
@@ -661,16 +675,9 @@ func newEmptyRegistry(
 	}
 	registry := &StaticRegistry{
 		local: local, trustDomain: domain, limits: limits,
-		nodes:   make(map[memberKey]memberRecord),
-		members: make(map[nodeKey]uint64),
-		physical: map[NodeID]PhysicalPeer{
-			local: normalizedLocal,
-		},
-		localMembers:      make(map[raftmember.GroupKey]uint64),
-		digests:           make(map[raftmember.GroupKey][sha256.Size]byte),
-		authorities:       make(map[raftmember.GroupKey]*authoritySlot),
 		directoryRevision: 1,
 	}
+	registry.physical.set(local, normalizedLocal, nodeIDKeyHash)
 	registry.peerDigest = physicalPeerDigest(registry.physical)
 	registry.publishDynamic(&dynamicEnrollment{directoryRevision: registry.directoryRevision})
 	return registry, nil

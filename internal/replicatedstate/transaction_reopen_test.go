@@ -112,7 +112,7 @@ func TestTransactionImageReopenAccountingIntentOwnershipAndTopologyFence(t *test
 		t.Fatal(err)
 	}
 	identity := transactionIntentIdentity{relation: 1, digest: sha256.Sum256(mutation.Key)}
-	owner, ok := reopened.transactionIntents[identity]
+	owner, ok := reopened.transactionIntents.get(identity, rsIntentIDHash)
 	start, end := int(owner.keyOffset), int(owner.keyOffset+owner.keyBytes)
 	if !ok || owner.id != id || end > len(reopened.transactionIntentKeys) ||
 		!bytes.Equal(reopened.transactionIntentKeys[start:end], mutation.Key) {

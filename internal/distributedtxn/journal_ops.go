@@ -18,7 +18,7 @@ func (j *Journal) StageCoordinator(raw []byte) (Status, error) {
 		j.mu.Unlock()
 		return Status{}, err
 	}
-	if prior := j.coordinators[record.ID]; prior != nil {
+	if prior := j.coordinators.getOrZero(record.ID); prior != nil {
 		status := prior.status
 		ok := !prior.hasManifest && prior.matchesStage(raw)
 		j.mu.Unlock()
@@ -67,16 +67,16 @@ func (j *Journal) StageManifestSegment(
 		j.mu.Unlock()
 		return ManifestSegment{}, err
 	}
-	coordinator := j.coordinators[id]
+	coordinator := j.coordinators.getOrZero(id)
 	if coordinator == nil || !coordinator.hasManifest ||
 		coordinator.status.CoordinatorState != CoordinatorStaging {
 		j.mu.Unlock()
 		return ManifestSegment{}, ErrJournalConflict
 	}
-	manifest := j.manifests[id]
+	manifest := j.manifests.getOrZero(id)
 	if manifest == nil {
 		manifest = &journalManifest{}
-		j.manifests[id] = manifest
+		j.manifests.set(id, manifest)
 	}
 	index := uint64(page.Segment.Index)
 	segmentCount := uint64(len(manifest.segments))
@@ -181,7 +181,7 @@ func (j *Journal) StageManifestCoordinator(raw []byte) (Status, error) {
 		j.mu.Unlock()
 		return Status{}, err
 	}
-	if prior := j.coordinators[record.ID]; prior != nil {
+	if prior := j.coordinators.getOrZero(record.ID); prior != nil {
 		status := prior.status
 		ok := prior.hasManifest && prior.matchesStage(raw)
 		j.mu.Unlock()
@@ -190,7 +190,7 @@ func (j *Journal) StageManifestCoordinator(raw []byte) (Status, error) {
 		}
 		return Status{}, ErrJournalConflict
 	}
-	if manifest := j.manifests[record.ID]; manifest != nil && len(manifest.segments) != 0 {
+	if manifest := j.manifests.getOrZero(record.ID); manifest != nil && len(manifest.segments) != 0 {
 		j.mu.Unlock()
 		return Status{}, ErrJournalConflict
 	}
@@ -227,7 +227,7 @@ func (j *Journal) SealManifestCoordinator(
 		j.mu.Unlock()
 		return Status{}, err
 	}
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil || !record.hasManifest {
 		j.mu.Unlock()
 		return Status{}, ErrJournalNotFound
@@ -277,7 +277,7 @@ func (j *Journal) StageTarget(raw []byte) (Status, error) {
 		j.mu.Unlock()
 		return Status{}, err
 	}
-	if prior := j.targets[record.ID]; prior != nil {
+	if prior := j.targets.getOrZero(record.ID); prior != nil {
 		status := prior.status
 		ok := prior.matchesStage(raw)
 		j.mu.Unlock()
@@ -317,9 +317,9 @@ func (j *Journal) StageTarget(raw []byte) (Status, error) {
 func (j *Journal) Status(id ID) (Status, bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.targets[id]
+	record := j.targets.getOrZero(id)
 	if record == nil {
-		record = j.coordinators[id]
+		record = j.coordinators.getOrZero(id)
 	}
 	if record == nil {
 		return Status{}, false
@@ -332,7 +332,7 @@ func (j *Journal) Status(id ID) (Status, bool) {
 func (j *Journal) CoordinatorStatus(id ID) (Status, bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil {
 		return Status{}, false
 	}
@@ -344,7 +344,7 @@ func (j *Journal) CoordinatorStatus(id ID) (Status, bool) {
 func (j *Journal) TargetStatus(id ID) (Status, bool) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.targets[id]
+	record := j.targets.getOrZero(id)
 	if record == nil {
 		return Status{}, false
 	}
@@ -357,7 +357,7 @@ func (j *Journal) TransitionCoordinator(id ID, expected uint64, next Coordinator
 		j.mu.Unlock()
 		return Status{}, err
 	}
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil {
 		j.mu.Unlock()
 		return Status{}, ErrJournalNotFound
@@ -400,7 +400,7 @@ func (j *Journal) RecoveryExpired(id ID, expected uint64) (Status, bool, error) 
 	if j.sticky != nil {
 		return Status{}, false, j.sticky
 	}
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil {
 		return Status{}, false, ErrJournalNotFound
 	}
@@ -417,7 +417,7 @@ func (j *Journal) TransitionTarget(id ID, expected uint64, next TargetState) (St
 		j.mu.Unlock()
 		return Status{}, err
 	}
-	record := j.targets[id]
+	record := j.targets.getOrZero(id)
 	if record == nil {
 		j.mu.Unlock()
 		return Status{}, ErrJournalNotFound
@@ -453,7 +453,7 @@ func (j *Journal) AbortTarget(id ID, expected uint64) (Status, error) {
 		j.mu.Unlock()
 		return Status{}, err
 	}
-	record := j.targets[id]
+	record := j.targets.getOrZero(id)
 	if record == nil {
 		if id.IsZero() || expected != 1 {
 			j.mu.Unlock()
@@ -568,7 +568,7 @@ func (j *Journal) scopeConflictLocked(bucketBits uint8, access []IntentScope) bo
 func (j *Journal) Target(id ID) (TargetRecord, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.targets[id]
+	record := j.targets.getOrZero(id)
 	if record == nil || len(record.stage) == 0 {
 		return TargetRecord{}, ErrJournalNotFound
 	}
@@ -579,7 +579,7 @@ func (j *Journal) Target(id ID) (TargetRecord, error) {
 func (j *Journal) TransactionTargetStage(id ID) ([]byte, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.targets[id]
+	record := j.targets.getOrZero(id)
 	if record == nil {
 		return nil, ErrJournalNotFound
 	}
@@ -595,7 +595,7 @@ func (j *Journal) TransactionTargetStage(id ID) ([]byte, error) {
 func (j *Journal) Coordinator(id ID) (CoordinatorRecord, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil || len(record.stage) == 0 {
 		return CoordinatorRecord{}, ErrJournalNotFound
 	}
@@ -606,7 +606,7 @@ func (j *Journal) Coordinator(id ID) (CoordinatorRecord, error) {
 func (j *Journal) ManifestCoordinator(id ID) (ManifestCoordinatorRecord, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil || !record.hasManifest || len(record.stage) == 0 {
 		return ManifestCoordinatorRecord{}, ErrJournalNotFound
 	}
@@ -622,8 +622,8 @@ func (j *Journal) ManifestPage(
 ) (ManifestPage, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.coordinators[id]
-	manifest := j.manifests[id]
+	record := j.coordinators.getOrZero(id)
+	manifest := j.manifests.getOrZero(id)
 	if record == nil || !record.hasManifest || manifest == nil ||
 		uint64(index) >= uint64(len(manifest.segments)) {
 		return ManifestPage{}, ErrJournalNotFound
@@ -636,7 +636,7 @@ func (j *Journal) ManifestPage(
 func (j *Journal) CoordinatorStage(id ID) ([]byte, error) {
 	j.mu.RLock()
 	defer j.mu.RUnlock()
-	record := j.coordinators[id]
+	record := j.coordinators.getOrZero(id)
 	if record == nil {
 		return nil, ErrJournalNotFound
 	}
@@ -654,7 +654,11 @@ func (j *Journal) NextCoordinator(after ID) (Status, []byte, bool) {
 		selected ID
 		found    bool
 	)
-	for id, record := range j.coordinators {
+	for i := range j.coordinators.slots {
+		if !j.coordinators.slots[i].used {
+			continue
+		}
+		id, record := j.coordinators.slots[i].key, j.coordinators.slots[i].val
 		if record.status.CoordinatorState == CoordinatorRetired ||
 			slices.Compare(id[:], after[:]) <= 0 {
 			continue
@@ -666,7 +670,7 @@ func (j *Journal) NextCoordinator(after ID) (Status, []byte, bool) {
 	if !found {
 		return Status{}, nil, false
 	}
-	record := j.coordinators[selected]
+	record := j.coordinators.getOrZero(selected)
 	return record.status, record.stage, true
 }
 
@@ -701,7 +705,7 @@ func (j *Journal) removeBarrierLocked(id ID) {
 	if j.barriers <= 0 {
 		return
 	}
-	record := j.targets[id]
+	record := j.targets.getOrZero(id)
 	if record != nil && len(record.scopes) == 0 {
 		if j.globalBarriers > 0 {
 			j.globalBarriers--

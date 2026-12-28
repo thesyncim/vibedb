@@ -67,21 +67,22 @@ func TestRegistryFlatAndHashedLookupParity(t *testing.T) {
 				t.Fatalf("peerSlots len = %d, wantHashed = %v", len(snap.peerSlots), tc.wantPHash)
 			}
 			for _, g := range groups {
-				wantEntry, ok := snap.groups[g]
-				if !ok {
-					t.Fatalf("missing group in map oracle")
+				wantDigest, wantOK := registry.digests.get(g, groupKeyHash)
+				wantAuth := registry.authorities.getOrZero(g, groupKeyHash)
+				if !wantOK {
+					t.Fatalf("missing group in registry oracle")
 				}
 				fromNode, toNode, fromOK, toOK, view, digest, hasDigest := registry.lookupGroupFrameContext(g, 1, 2)
-				if !fromOK || !toOK || view == nil || !hasDigest || digest != wantEntry.digest {
+				if !fromOK || !toOK || view == nil || !hasDigest || digest != wantDigest {
 					t.Fatalf("lookupGroupFrameContext mismatch: fromOK=%v toOK=%v hasDigest=%v", fromOK, toOK, hasDigest)
 				}
 				if fromNode != peers[0] || toNode == (NodeID{}) {
 					t.Fatalf("lookupGroupFrameContext nodes = %v -> %v", fromNode, toNode)
 				}
-				if got, ok := registry.RosterDigest(g); !ok || got != wantEntry.digest {
+				if got, ok := registry.RosterDigest(g); !ok || got != wantDigest {
 					t.Fatalf("RosterDigest mismatch: ok=%v", ok)
 				}
-				if slot := registry.authoritySlot(g); slot != wantEntry.authority {
+				if slot := registry.authoritySlot(g); slot != wantAuth {
 					t.Fatalf("authoritySlot mismatch")
 				}
 			}
@@ -90,7 +91,7 @@ func TestRegistryFlatAndHashedLookupParity(t *testing.T) {
 				t.Fatalf("missing group unexpectedly matched")
 			}
 			for _, node := range peers {
-				wantPeer, wantOK := snap.physical[node]
+				wantPeer, wantOK := registry.physical.get(node, nodeIDKeyHash)
 				gotPeer, err := registry.PhysicalPeer(node)
 				if wantOK {
 					if err != nil || gotPeer != wantPeer {

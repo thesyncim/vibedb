@@ -108,15 +108,14 @@ func (registry *StaticRegistry) physicalPeerFrom(
 	node NodeID,
 ) (PhysicalPeer, bool) {
 	if current != nil {
-		if _, purged := current.purgedPhysical[node]; purged {
+		if current.purgedPhysical.has(node, nodeIDKeyHash) {
 			return PhysicalPeer{}, false
 		}
-		if peer, ok := current.physical[node]; ok {
+		if peer, ok := current.physical.get(node, nodeIDKeyHash); ok {
 			return peer, true
 		}
 	}
-	peer, ok := registry.physical[node]
-	return peer, ok
+	return registry.physical.get(node, nodeIDKeyHash)
 }
 
 func samePhysicalIdentity(left, right PhysicalPeer) bool {
@@ -170,22 +169,23 @@ func physicalPeerConflictContext(
 
 func (registry *StaticRegistry) mergedPhysical(
 	current *dynamicEnrollment,
-) map[NodeID]PhysicalPeer {
-	merged := make(map[NodeID]PhysicalPeer, len(registry.physical))
-	for node, peer := range registry.physical {
-		if current != nil {
-			if _, purged := current.purgedPhysical[node]; purged {
-				continue
-			}
+) flatTable[NodeID, PhysicalPeer] {
+	var merged flatTable[NodeID, PhysicalPeer]
+	merged.initCap(registry.physical.len())
+	for i := range registry.physical.entries {
+		e := registry.physical.entries[i]
+		if current != nil && current.purgedPhysical.has(e.key, nodeIDKeyHash) {
+			continue
 		}
-		merged[node] = peer
+		merged.set(e.key, e.val, nodeIDKeyHash)
 	}
 	if current != nil {
-		for node, peer := range current.physical {
-			if _, purged := current.purgedPhysical[node]; purged {
+		for i := range current.physical.entries {
+			e := current.physical.entries[i]
+			if current.purgedPhysical.has(e.key, nodeIDKeyHash) {
 				continue
 			}
-			merged[node] = peer
+			merged.set(e.key, e.val, nodeIDKeyHash)
 		}
 	}
 	return merged
@@ -311,18 +311,15 @@ func (registry *StaticRegistry) enrollPeerWithCommitContext(
 		return ErrPeerConflict
 	}
 	merged := registry.mergedPhysical(current)
-	if _, exists := merged[intent.Peer.NodeID]; !exists &&
-		len(merged) >= peerLimit(registry.limits) {
+	if !merged.has(intent.Peer.NodeID, nodeIDKeyHash) &&
+		merged.len() >= peerLimit(registry.limits) {
 		return ErrRegistryBound
 	}
 	next := current.clone()
-	if next.physical == nil {
-		next.physical = make(map[NodeID]PhysicalPeer)
-	}
-	delete(next.purgedPhysical, intent.Peer.NodeID)
-	next.physical[intent.Peer.NodeID] = intent.Peer
+	next.purgedPhysical.delete(intent.Peer.NodeID, nodeIDKeyHash)
+	next.physical.set(intent.Peer.NodeID, intent.Peer, nodeIDKeyHash)
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
-	merged[intent.Peer.NodeID] = intent.Peer
+	merged.set(intent.Peer.NodeID, intent.Peer, nodeIDKeyHash)
 	next.peerDigest = physicalPeerDigest(merged)
 	if commit != nil {
 		if err := commit(); err != nil {
@@ -409,7 +406,7 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 	}
 	slot := registry.staticAuthority(intent.Group)
 	if slot == nil {
-		slot = current.authorities[intent.Group]
+		slot = current.authorities.getOrZero(intent.Group, groupKeyHash)
 	}
 	if slot == nil {
 		return ErrGroupNotFound
@@ -474,18 +471,15 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 			return ErrPeerConflict
 		}
 		next := current.clone()
-		if next.physical == nil {
-			next.physical = make(map[NodeID]PhysicalPeer)
-		}
 		certifiedPeer := intent.Peer
 		if samePhysicalIdentity(peer, intent.Peer) && peer.State == PeerEnrolled {
 			certifiedPeer = peer
 		}
-		next.physical[intent.Peer.NodeID] = certifiedPeer
-		next.nodes[enrollmentKey] = memberRecord{
+		next.physical.set(intent.Peer.NodeID, certifiedPeer, nodeIDKeyHash)
+		next.nodes.set(enrollmentKey, memberRecord{
 			node: intent.Peer.NodeID, enrollmentDigest: intent.Digest,
 			revision: intent.DirectoryRevision,
-		}
+		}, memberKeyHash)
 		next.directoryRevision = registry.currentDirectoryRevision(current) + 1
 		next.peerDigest = physicalPeerDigest(registry.mergedPhysical(next))
 		if commit != nil {
@@ -504,14 +498,14 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 		return ErrPeerConflict
 	}
 	if oldMember, err := registry.Member(intent.Group, intent.Peer.NodeID); err == nil {
-		if !successor || view.roles[oldMember] != MemberEnrolled {
+		if !successor || view.roles.roleOf(oldMember) != MemberEnrolled {
 			return ErrDuplicateNode
 		}
 	}
-	if _, ok := registry.localMembers[intent.Group]; ok && intent.Peer.NodeID == registry.local {
+	if registry.localMembers.has(intent.Group, groupKeyHash) && intent.Peer.NodeID == registry.local {
 		return ErrLocalMember
 	}
-	if _, ok := current.localMembers[intent.Group]; ok && intent.Peer.NodeID == registry.local {
+	if current.localMembers.has(intent.Group, groupKeyHash) && intent.Peer.NodeID == registry.local {
 		return ErrLocalMember
 	}
 	oldMembers := registry.membersForGroup(intent.Group, current)
@@ -537,8 +531,8 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 		}
 	}
 	merged := registry.mergedPhysical(current)
-	if _, exists := merged[intent.Peer.NodeID]; !exists &&
-		len(merged) >= peerLimit(registry.limits) {
+	if !merged.has(intent.Peer.NodeID, nodeIDKeyHash) &&
+		merged.len() >= peerLimit(registry.limits) {
 		return ErrRegistryBound
 	}
 	next := current.clone()
@@ -546,25 +540,22 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 		// The authenticated successor names the exact current RF3. Older
 		// mappings and their one previous handoff have no remaining role.
 		for _, member := range oldMembers {
-			if view.roles[member.MemberID] != MemberEnrolled {
+			if view.roles.roleOf(member.MemberID) != MemberEnrolled {
 				continue
 			}
 			key := memberKey{group: intent.Group, memberID: member.MemberID}
-			delete(next.nodes, key)
-			delete(next.members, nodeKey{group: intent.Group, node: member.Node})
-			if _, immutable := registry.nodes[key]; immutable {
-				next.retiredMembers[key] = struct{}{}
+			next.nodes.delete(key, memberKeyHash)
+			next.members.delete(nodeKey{group: intent.Group, node: member.Node}, nodeKeyHash)
+			if registry.nodes.has(key, memberKeyHash) {
+				next.retiredMembers.set(key, struct{}{}, memberKeyHash)
 				next.retiredCount++
 			} else {
 				next.memberCount--
 			}
 		}
-		delete(next.legacyDigests, intent.Group)
+		next.legacyDigests.delete(intent.Group, groupKeyHash)
 	}
-	if next.physical == nil {
-		next.physical = make(map[NodeID]PhysicalPeer)
-	}
-	delete(next.purgedPhysical, intent.Peer.NodeID)
+	next.purgedPhysical.delete(intent.Peer.NodeID, nodeIDKeyHash)
 	peer := intent.Peer
 	if existingPeer, ok := registry.physicalPeerFrom(current, intent.Peer.NodeID); ok &&
 		samePhysicalIdentity(existingPeer, intent.Peer) && existingPeer.State == PeerEnrolled {
@@ -573,12 +564,12 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 		// the group-specific digest lives in memberRecord below.
 		peer = existingPeer
 	}
-	next.physical[intent.Peer.NodeID] = peer
-	next.nodes[enrollmentKey] = memberRecord{
+	next.physical.set(intent.Peer.NodeID, peer, nodeIDKeyHash)
+	next.nodes.set(enrollmentKey, memberRecord{
 		node: intent.Peer.NodeID, enrollmentDigest: intent.Digest,
 		revision: intent.DirectoryRevision,
-	}
-	next.members[enrollmentNodeKey] = intent.Member.MemberID
+	}, memberKeyHash)
+	next.members.set(enrollmentNodeKey, intent.Member.MemberID, nodeKeyHash)
 	priorMembers := registry.membersForGroup(intent.Group, current)
 	if successor {
 		priorMembers = base
@@ -586,23 +577,20 @@ func (registry *StaticRegistry) enrollMemberWithCommitContext(
 	allMembers := slices.Clone(priorMembers)
 	allMembers = append(allMembers, intent.Member)
 	slices.SortFunc(allMembers, compareMembers)
-	next.digests[intent.Group] = rosterDigest(allMembers)
-	if next.legacyDigests == nil {
-		next.legacyDigests = make(map[raftmember.GroupKey][sha256.Size]byte)
-	}
+	next.digests.set(intent.Group, rosterDigest(allMembers), groupKeyHash)
 	if priorDigest, ok := registry.rosterDigest(intent.Group); ok {
 		// A second enrollment may start only after the control plane has
 		// certified that the prior adjacent cut drained. Retaining one legacy
 		// digest while allowing a new one would skip a mixed update and permit
 		// a queued frame from a non-adjacent roster to be accepted.
-		if _, exists := next.legacyDigests[intent.Group]; exists {
+		if next.legacyDigests.has(intent.Group, groupKeyHash) {
 			return ErrEnrollmentConflict
 		}
-		next.legacyDigests[intent.Group] = priorDigest
+		next.legacyDigests.set(intent.Group, priorDigest, groupKeyHash)
 	}
 	next.memberCount++
 	next.directoryRevision = registry.currentDirectoryRevision(current) + 1
-	merged[intent.Peer.NodeID] = peer
+	merged.set(intent.Peer.NodeID, peer, nodeIDKeyHash)
 	next.peerDigest = physicalPeerDigest(merged)
 	if commit != nil {
 		if err := commit(); err != nil {
@@ -622,7 +610,7 @@ func (registry *StaticRegistry) groupHasPendingEnrollment(
 		return false
 	}
 	for _, member := range registry.membersForGroup(group, current) {
-		if _, present := view.roles[member.MemberID]; !present {
+		if !view.roles.has(member.MemberID) {
 			// A completed replacement intentionally leaves the retired source
 			// mapping in the bounded history until the control plane proves it
 			// can be compacted. It is absent from the current roles, but that is
@@ -649,12 +637,11 @@ func (registry *StaticRegistry) memberRecord(
 		return memberRecord{}, false
 	}
 	if current != nil {
-		if record, ok := current.nodes[key]; ok {
+		if record, ok := current.nodes.get(key, memberKeyHash); ok {
 			return record, true
 		}
 	}
-	record, ok := registry.nodes[key]
-	return record, ok
+	return registry.nodes.get(key, memberKeyHash)
 }
 
 func validateLimits(limits Limits) (int, error) {
@@ -752,15 +739,15 @@ func (registry *StaticRegistry) installGroup(
 		return ErrDuplicateMember
 	}
 	current := registry.dynamic.Load()
-	if current == nil || len(registry.authorities)+len(current.authorities) >= registry.limits.MaxGroups ||
+	if current == nil || registry.authorities.len()+current.authorities.len() >= registry.limits.MaxGroups ||
 		registry.effectiveMemberCount(current)+len(members) > registry.limits.MaxMembers ||
 		len(members) > raftmodel.MaxConfStateMembers {
 		return ErrRegistryBound
 	}
 	detached := slices.Clone(members)
-	seenMembers := make(map[uint64]struct{}, len(detached))
-	seenNodes := make(map[NodeID]struct{}, len(detached))
-	roles := make(map[uint64]MemberRole, len(detached))
+	var seenMembers flatTable[uint64, struct{}]
+	var seenNodes flatTable[NodeID, struct{}]
+	roles := make(memberRoleList, 0, len(detached))
 	localMember := uint64(0)
 	voters := 0
 	for index := range detached {
@@ -777,14 +764,14 @@ func (registry *StaticRegistry) installGroup(
 			// introduce a node the shared transport cannot reach.
 			return ErrNodeNotFound
 		}
-		if _, duplicate := seenMembers[member.MemberID]; duplicate {
+		if seenMembers.has(member.MemberID, func(id uint64) uint64 { return nonzeroHash(mixHashUint64(0x9e3779b97f4a7c15, id)) }) {
 			return ErrDuplicateMember
 		}
-		if _, duplicate := seenNodes[member.Node]; duplicate {
+		if seenNodes.has(member.Node, nodeIDKeyHash) {
 			return ErrDuplicateNode
 		}
-		seenMembers[member.MemberID] = struct{}{}
-		seenNodes[member.Node] = struct{}{}
+		seenMembers.set(member.MemberID, struct{}{}, func(id uint64) uint64 { return nonzeroHash(mixHashUint64(0x9e3779b97f4a7c15, id)) })
+		seenNodes.set(member.Node, struct{}{}, nodeIDKeyHash)
 		if member.Node == registry.local {
 			if localMember != 0 {
 				return ErrLocalMember
@@ -795,7 +782,7 @@ func (registry *StaticRegistry) installGroup(
 			voters++
 		}
 		if member.Role != MemberEnrolled {
-			roles[member.MemberID] = member.Role
+			roles = roles.set(member.MemberID, member.Role)
 		}
 	}
 	if localMember == 0 {
@@ -804,7 +791,7 @@ func (registry *StaticRegistry) installGroup(
 	if voters == 0 {
 		return ErrInvalidRole
 	}
-	view := &authorityView{version: version, roles: roles, roleList: buildRoleList(roles)}
+	view := &authorityView{version: version, roles: roles}
 	if grant != (membershipgrant.Grant{}) {
 		if grant.Group != group || !view.grantFitsCommittedCut(grant) {
 			return ErrReplicaSet
@@ -831,14 +818,14 @@ func (registry *StaticRegistry) installGroup(
 	slices.SortFunc(detached, compareMembers)
 	next := current.clone()
 	for _, member := range detached {
-		next.nodes[memberKey{group: group, memberID: member.MemberID}] = memberRecord{node: member.Node, revision: 1}
-		next.members[nodeKey{group: group, node: member.Node}] = member.MemberID
+		next.nodes.set(memberKey{group: group, memberID: member.MemberID}, memberRecord{node: member.Node, revision: 1}, memberKeyHash)
+		next.members.set(nodeKey{group: group, node: member.Node}, member.MemberID, nodeKeyHash)
 	}
-	next.localMembers[group] = localMember
-	next.digests[group] = rosterDigest(detached)
+	next.localMembers.set(group, localMember, groupKeyHash)
+	next.digests.set(group, rosterDigest(detached), groupKeyHash)
 	slot := &authoritySlot{}
 	slot.view.Store(view)
-	next.authorities[group] = slot
+	next.authorities.set(group, slot, groupKeyHash)
 	next.memberCount += len(detached)
 	published := false
 	publish := func() {
@@ -877,34 +864,43 @@ func (registry *StaticRegistry) RemoveGroup(
 		return ErrInvalidGroup
 	}
 	current := registry.dynamic.Load()
-	if current == nil || current.authorities[group] == nil {
+	if current == nil || current.authorities.getOrZero(group, groupKeyHash) == nil {
 		return ErrGroupNotFound
 	}
 	next := current.clone()
 	removed := 0
-	for key := range next.nodes {
+	for i := 0; i < len(next.nodes.entries); {
+		key := next.nodes.entries[i].key
 		if key.group == group {
-			delete(next.nodes, key)
+			next.nodes.delete(key, memberKeyHash)
 			removed++
+			continue
 		}
+		i++
 	}
-	for key := range next.members {
+	for i := 0; i < len(next.members.entries); {
+		key := next.members.entries[i].key
 		if key.group == group {
-			delete(next.members, key)
+			next.members.delete(key, nodeKeyHash)
+			continue
 		}
+		i++
 	}
-	for key := range next.retiredMembers {
+	for i := 0; i < len(next.retiredMembers.entries); {
+		key := next.retiredMembers.entries[i].key
 		if key.group == group {
-			if _, static := registry.nodes[key]; static {
+			if registry.nodes.has(key, memberKeyHash) {
 				next.retiredCount--
 			}
-			delete(next.retiredMembers, key)
+			next.retiredMembers.delete(key, memberKeyHash)
+			continue
 		}
+		i++
 	}
-	delete(next.localMembers, group)
-	delete(next.digests, group)
-	delete(next.legacyDigests, group)
-	delete(next.authorities, group)
+	next.localMembers.delete(group, groupKeyHash)
+	next.digests.delete(group, groupKeyHash)
+	next.legacyDigests.delete(group, groupKeyHash)
+	next.authorities.delete(group, groupKeyHash)
 	next.memberCount -= removed
 	withdrawn := false
 	withdraw := func() {

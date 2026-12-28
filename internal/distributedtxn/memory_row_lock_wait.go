@@ -255,14 +255,14 @@ func (t *memRowLockTable) waitForRowLock(
 	slot.waiters = append(slot.waiters, wake)
 	if track {
 		t.waitMu.Lock()
-		edges := t.waitingOn[txnID]
+		edges := t.waitingOn.getOrZero(txnID)
 		for _, h := range slot.holders {
 			if conflict.blocks(h, txnID) && !slices.Contains(edges, h.txnID) {
 				edges = append(edges, h.txnID)
 			}
 		}
 		if len(edges) > 0 {
-			t.waitingOn[txnID] = edges
+			t.waitingOn.set(txnID, edges)
 		}
 		t.waitMu.Unlock()
 	}
@@ -281,7 +281,7 @@ func (t *memRowLockTable) waitForRowLock(
 	}
 	if track {
 		t.waitMu.Lock()
-		delete(t.waitingOn, txnID)
+		t.waitingOn.delete(txnID)
 		t.waitMu.Unlock()
 	}
 	sh.mu.Unlock()
