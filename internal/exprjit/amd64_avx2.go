@@ -126,7 +126,9 @@ func (vp *VerifiedProgram) EligibleForAMD64AVX2() bool {
 	}
 	for _, n := range p.Nodes {
 		switch n.Op {
-		case OpColRef, OpConstI64, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor, OpEq, OpGt, OpAnd, OpOr, OpSelect:
+		case OpColRef, OpConstI64, OpNeg, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
+			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect,
+			OpIsDistinctFrom, OpCoalesce:
 		default:
 			return false
 		}
@@ -191,6 +193,13 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 			a.vmovdquLoadSIB(yd, x64R9, x64RSI)
 		case OpConstI64:
 			// Already broadcast before loop entry.
+		case OpNeg:
+			a.vpxor(yScr, yScr, yScr)
+			a.vpsubq(yd, yScr, uint8(n.A))
+		case OpCoalesce:
+			if yd != uint8(n.A) {
+				a.vpor(yd, uint8(n.A), uint8(n.A))
+			}
 		case OpAdd:
 			a.vpaddq(yd, uint8(n.A), uint8(n.B))
 		case OpSub:
@@ -201,10 +210,27 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 			a.vpor(yd, uint8(n.A), uint8(n.B))
 		case OpBitXor:
 			a.vpxor(yd, uint8(n.A), uint8(n.B))
+		case OpNot:
+			a.vpcmpeqq(yScr, yScr, yScr)
+			a.vpxor(yd, uint8(n.A), yScr)
 		case OpEq:
 			a.vpcmpeqq(yd, uint8(n.A), uint8(n.B))
+		case OpNe, OpIsDistinctFrom:
+			a.vpcmpeqq(yd, uint8(n.A), uint8(n.B))
+			a.vpcmpeqq(yScr, yScr, yScr)
+			a.vpxor(yd, yd, yScr)
 		case OpGt:
 			a.vpcmpgtq(yd, uint8(n.A), uint8(n.B))
+		case OpLt:
+			a.vpcmpgtq(yd, uint8(n.B), uint8(n.A))
+		case OpLe:
+			a.vpcmpgtq(yd, uint8(n.A), uint8(n.B))
+			a.vpcmpeqq(yScr, yScr, yScr)
+			a.vpxor(yd, yd, yScr)
+		case OpGe:
+			a.vpcmpgtq(yd, uint8(n.B), uint8(n.A))
+			a.vpcmpeqq(yScr, yScr, yScr)
+			a.vpxor(yd, yd, yScr)
 		case OpSelect:
 			// VPBLENDVB yd, yn(C=false), ym(B=true), mask(A)
 			a.vpblendvb(yd, uint8(n.C), uint8(n.B), uint8(n.A))
@@ -269,6 +295,13 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 		case OpConstI64:
 			a.movImm64(x64RCX, n.Imm)
 			a.storeDisp32(x64R9, x64RCX, off)
+		case OpNeg:
+			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
+			a.negR(x64RCX)
+			a.storeDisp32(x64R9, x64RCX, off)
+		case OpCoalesce:
+			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
+			a.storeDisp32(x64R9, x64RCX, off)
 		case OpAdd:
 			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
 			a.loadDisp32(x64RDX, x64R9, uint32(n.B)*8)
@@ -294,19 +327,30 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 			a.loadDisp32(x64RDX, x64R9, uint32(n.B)*8)
 			a.xorRR(x64RCX, x64RDX)
 			a.storeDisp32(x64R9, x64RCX, off)
-		case OpEq:
+		case OpNot:
 			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
-			a.loadDisp32(x64RDX, x64R9, uint32(n.B)*8)
-			a.cmpRR(x64RCX, x64RDX)
-			a.setCC(x64CondE, x64RCX)
-			a.negR(x64RCX) // -1 / 0 mask convention
+			a.movImm64(x64RDX, -1)
+			a.xorRR(x64RCX, x64RDX)
 			a.storeDisp32(x64R9, x64RCX, off)
-		case OpGt:
+		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpIsDistinctFrom:
 			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
 			a.loadDisp32(x64RDX, x64R9, uint32(n.B)*8)
 			a.cmpRR(x64RCX, x64RDX)
-			a.setCC(x64CondG, x64RCX)
-			a.negR(x64RCX)
+			cond := x64CondE
+			switch n.Op {
+			case OpNe, OpIsDistinctFrom:
+				cond = x64CondNE
+			case OpLt:
+				cond = x64CondL
+			case OpLe:
+				cond = x64CondLE
+			case OpGt:
+				cond = x64CondG
+			case OpGe:
+				cond = x64CondGE
+			}
+			a.setCC(cond, x64RCX)
+			a.negR(x64RCX) // -1 / 0 mask convention
 			a.storeDisp32(x64R9, x64RCX, off)
 		case OpSelect:
 			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)

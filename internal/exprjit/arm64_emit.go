@@ -47,8 +47,13 @@ type a64Asm struct {
 	err   error
 }
 
-func (a *a64Asm) pos() int      { return len(a.words) }
-func (a *a64Asm) emit(w uint32) { a.words = append(a.words, w) }
+func (a *a64Asm) pos() int { return len(a.words) }
+func (a *a64Asm) emit(w uint32) {
+	if a.words == nil {
+		a.words = make([]uint32, 0, 256)
+	}
+	a.words = append(a.words, w)
+}
 
 func (a *a64Asm) setErr(err error) {
 	if a.err == nil {

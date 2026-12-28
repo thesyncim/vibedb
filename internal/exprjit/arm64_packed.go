@@ -83,6 +83,7 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 		rBase  uint32 = 10
 		rEnd   uint32 = 11
 		rStart uint32 = 12
+		rChunk uint32 = 13
 	)
 
 	a.ldrOff(a64Count, a64Args, offPRowCnt)
@@ -135,13 +136,22 @@ func EmitARM64Packed(pl packedPlan) ([]uint32, []byte, error) {
 		skipVec := a.pos()
 		a.bCond(a64CondLT, 0)
 
-		// Outer chunk loop: flushes V4+V3 every <= 240 vector steps (60 cache-line iters)
-		// so byte lanes never overflow 255!
+		if pl.width == 16 {
+			// uint16 lanes hold up to 65535; 65536 rows = 2048 steps = max 8192 per lane after ADD.8H.
+			a.movZ(rChunk, 1, 1)
+		}
+
+		// Outer chunk loop: flushes V4+V3 every <= 240 u8 vector steps (60 cache-line iters)
+		// so byte lanes never overflow 255, or every 65536 rows for uint16 lanes.
 		outerHead := a.pos()
 		if pl.kind == packedNe {
 			a.orr(rStart, a64XZR, a64Row)
 		}
-		a.addImm(rEnd, a64Row, 240*laneW)
+		if pl.width == 16 {
+			a.addLSL(rEnd, a64Row, rChunk, 0)
+		} else {
+			a.addImm(rEnd, a64Row, 240*laneW)
+		}
 		a.cmp(rEnd, a64Count)
 		a.csel(rEnd, rEnd, a64Count, a64CondLT)
 		a.neonEor16B(4, 4, 4)

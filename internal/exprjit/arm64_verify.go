@@ -36,7 +36,14 @@ func VerifyARM64Code(words []uint32) error {
 		isUncond  bool
 		isCond    bool
 	}
-	effects := make([]a64Effect, len(words)-1)
+	nEff := len(words) - 1
+	var effBuf [256]a64Effect
+	var effects []a64Effect
+	if nEff <= len(effBuf) {
+		effects = effBuf[:nEff]
+	} else {
+		effects = make([]a64Effect, nEff)
+	}
 
 	backBranches := 0
 	checkDst := func(pc int, rd uint32, allowXZRFlags bool) error {
@@ -458,8 +465,17 @@ func VerifyARM64Code(words []uint32) error {
 	// Sound forward abstract pointer-provenance fixpoint across all reachable paths.
 	if len(effects) > 0 {
 		retPC := len(words) - 1
-		inMask := make([]uint16, len(effects))
-		visited := make([]bool, len(effects))
+		var maskBuf [256]uint16
+		var visBuf [256]bool
+		var inMask []uint16
+		var visited []bool
+		if len(effects) <= len(maskBuf) {
+			inMask = maskBuf[:len(effects)]
+			visited = visBuf[:len(effects)]
+		} else {
+			inMask = make([]uint16, len(effects))
+			visited = make([]bool, len(effects))
+		}
 		visited[0] = true
 		changed := true
 		for iter := 0; changed && iter < 64; iter++ {

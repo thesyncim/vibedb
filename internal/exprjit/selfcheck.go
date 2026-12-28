@@ -141,9 +141,65 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		return false
 	}
 
-	runCase := func(name string, rowCount int, nulls [MaxCols][]uint64) error {
-		const selfHashCap = 128 // power of 2 covering 65 rows with collisions
-		makeInput := func() EvalInput {
+	type oracleScratch struct {
+		outIndices  []uint32
+		groupSums   []int64
+		groupCounts []uint64
+		groupMins   []int64
+		groupMaxs   []int64
+		hashKeys    []int64
+		hashSums    []int64
+		hashCounts  []uint64
+		outI64      []int64
+		outF64      []float64
+		outNulls    []uint64
+		outBitmask  []uint64
+		topKIdx     []int32
+		topKScore   []float64
+	}
+	const selfHashCap = 128 // power of 2 covering 65 rows with collisions
+	newScratch := func() oracleScratch {
+		var s oracleScratch
+		switch p.Sink {
+		case SinkFilterIndices:
+			s.outIndices = make([]uint32, maxLen)
+		case SinkGroupCodeSum, SinkGroupCodeSumF64:
+			s.groupSums = make([]int64, p.MaxGroups)
+			s.groupCounts = make([]uint64, p.MaxGroups)
+		case SinkGroupMinMaxSumCount:
+			s.groupSums = make([]int64, p.MaxGroups)
+			s.groupCounts = make([]uint64, p.MaxGroups)
+			s.groupMins = make([]int64, p.MaxGroups)
+			s.groupMaxs = make([]int64, p.MaxGroups)
+		case SinkHashGroupSum:
+			s.hashKeys = make([]int64, selfHashCap)
+			s.hashSums = make([]int64, selfHashCap)
+			s.hashCounts = make([]uint64, selfHashCap)
+		case SinkProjectI64:
+			s.outI64 = make([]int64, maxLen)
+			s.outNulls = make([]uint64, nullWords)
+		case SinkProjectF64:
+			s.outF64 = make([]float64, maxLen)
+			s.outNulls = make([]uint64, nullWords)
+		case SinkFilterBitmask:
+			s.outBitmask = make([]uint64, nullWords)
+		case SinkTopKF64:
+			s.topKIdx = make([]int32, 4)
+			s.topKScore = make([]float64, 4)
+		}
+		return s
+	}
+	gotBuf := newScratch()
+	wantBuf := newScratch()
+
+	runCase := func(mode, rowCount int, nulls [MaxCols][]uint64) error {
+		caseName := func() string {
+			if mode == 0 {
+				return fmt.Sprintf("nonull_n%d", rowCount)
+			}
+			return fmt.Sprintf("nullmode%d_n%d", mode, rowCount)
+		}
+		makeInput := func(s *oracleScratch) EvalInput {
 			in := EvalInput{
 				RowCount:        rowCount,
 				RowBase:         17,
@@ -164,61 +220,79 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				}
 			}
 			if p.Sink == SinkFilterIndices && rowCount > 0 {
-				in.OutIndices = make([]uint32, rowCount)
+				clear(s.outIndices[:rowCount])
+				in.OutIndices = s.outIndices[:rowCount]
 			}
 			if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64 {
-				in.GroupSums = make([]int64, p.MaxGroups)
-				in.GroupCounts = make([]uint64, p.MaxGroups)
+				clear(s.groupSums)
+				clear(s.groupCounts)
+				in.GroupSums = s.groupSums
+				in.GroupCounts = s.groupCounts
 			}
 			if p.Sink == SinkGroupMinMaxSumCount {
-				in.GroupMins = make([]int64, p.MaxGroups)
-				in.GroupMaxs = make([]int64, p.MaxGroups)
+				clear(s.groupMins)
+				clear(s.groupMaxs)
+				in.GroupMins = s.groupMins
+				in.GroupMaxs = s.groupMaxs
 			}
 			if p.Sink == SinkHashGroupSum {
-				in.HashKeys = make([]int64, selfHashCap)
-				in.HashSums = make([]int64, selfHashCap)
-				in.HashCounts = make([]uint64, selfHashCap)
+				clear(s.hashKeys)
+				clear(s.hashSums)
+				clear(s.hashCounts)
+				in.HashKeys = s.hashKeys
+				in.HashSums = s.hashSums
+				in.HashCounts = s.hashCounts
 			}
 			if p.Sink == SinkProjectI64 && rowCount > 0 {
-				in.OutI64 = make([]int64, rowCount)
-				in.OutNulls = make([]uint64, (rowCount+63)>>6)
+				nw := (rowCount + 63) >> 6
+				clear(s.outI64[:rowCount])
+				clear(s.outNulls[:nw])
+				in.OutI64 = s.outI64[:rowCount]
+				in.OutNulls = s.outNulls[:nw]
 			}
 			if p.Sink == SinkProjectF64 && rowCount > 0 {
-				in.OutF64 = make([]float64, rowCount)
-				in.OutNulls = make([]uint64, (rowCount+63)>>6)
+				nw := (rowCount + 63) >> 6
+				clear(s.outF64[:rowCount])
+				clear(s.outNulls[:nw])
+				in.OutF64 = s.outF64[:rowCount]
+				in.OutNulls = s.outNulls[:nw]
 			}
 			if p.Sink == SinkFilterBitmask && rowCount > 0 {
-				in.OutBitmask = make([]uint64, (rowCount+63)>>6)
+				nw := (rowCount + 63) >> 6
+				clear(s.outBitmask[:nw])
+				in.OutBitmask = s.outBitmask[:nw]
 			}
 			if p.Sink == SinkTopKF64 {
+				clear(s.topKIdx)
+				clear(s.topKScore)
 				in.TopK = 4
-				in.OutTopKIdx = make([]int32, 4)
-				in.OutTopKScore = make([]float64, 4)
+				in.OutTopKIdx = s.topKIdx
+				in.OutTopKScore = s.topKScore
 			}
 			return in
 		}
 
-		inGot := makeInput()
-		inWant := makeInput()
+		inGot := makeInput(&gotBuf)
+		inWant := makeInput(&wantBuf)
 		var got, want EvalResult
 		if err := cp.Eval(&inGot, &got); err != nil {
-			return fmt.Errorf("selfcheck %s: compiled eval failed: %w", name, err)
+			return fmt.Errorf("selfcheck %s: compiled eval failed: %w", caseName(), err)
 		}
 		if err := EvalInterpreted(p, &inWant, &want); err != nil {
-			return fmt.Errorf("selfcheck %s: oracle eval failed: %w", name, err)
+			return fmt.Errorf("selfcheck %s: oracle eval failed: %w", caseName(), err)
 		}
 		if got.Count != want.Count || got.Sum != want.Sum || got.Min != want.Min || got.Max != want.Max || got.HasMin != want.HasMin ||
 			got.HashOverflow != want.HashOverflow ||
 			!f64Match(got.SumF64, want.SumF64, vp.UsesF64) ||
 			!f64Match(got.MinF64, want.MinF64, false) ||
 			!f64Match(got.MaxF64, want.MaxF64, false) {
-			return fmt.Errorf("selfcheck %s: result mismatch got=%+v want=%+v", name, got, want)
+			return fmt.Errorf("selfcheck %s: result mismatch got=%+v want=%+v", caseName(), got, want)
 		}
 		if p.Sink == SinkHashGroupSum {
 			for s := range selfHashCap {
 				if inGot.HashCounts[s] != inWant.HashCounts[s] || inGot.HashKeys[s] != inWant.HashKeys[s] || inGot.HashSums[s] != inWant.HashSums[s] {
 					return fmt.Errorf("selfcheck %s: hash slot %d got=(k=%d c=%d s=%d) want=(k=%d c=%d s=%d)",
-						name, s, inGot.HashKeys[s], inGot.HashCounts[s], inGot.HashSums[s],
+						caseName(), s, inGot.HashKeys[s], inGot.HashCounts[s], inGot.HashSums[s],
 						inWant.HashKeys[s], inWant.HashCounts[s], inWant.HashSums[s])
 				}
 			}
@@ -228,10 +302,10 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
 				gotNull := (inGot.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
 				if gotNull != wantNull {
-					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", name, r, gotNull, wantNull)
+					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", caseName(), r, gotNull, wantNull)
 				}
 				if !wantNull && inGot.OutI64[r] != inWant.OutI64[r] {
-					return fmt.Errorf("selfcheck %s: OutI64[%d] got=%d want=%d", name, r, inGot.OutI64[r], inWant.OutI64[r])
+					return fmt.Errorf("selfcheck %s: OutI64[%d] got=%d want=%d", caseName(), r, inGot.OutI64[r], inWant.OutI64[r])
 				}
 			}
 		}
@@ -240,10 +314,10 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
 				gotNull := (inGot.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
 				if gotNull != wantNull {
-					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", name, r, gotNull, wantNull)
+					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", caseName(), r, gotNull, wantNull)
 				}
 				if !wantNull && !f64Match(inGot.OutF64[r], inWant.OutF64[r], false) {
-					return fmt.Errorf("selfcheck %s: OutF64[%d] got=%g want=%g", name, r, inGot.OutF64[r], inWant.OutF64[r])
+					return fmt.Errorf("selfcheck %s: OutF64[%d] got=%g want=%g", caseName(), r, inGot.OutF64[r], inWant.OutF64[r])
 				}
 			}
 		}
@@ -251,7 +325,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			nw := (rowCount + 63) >> 6
 			for w := range nw {
 				if inGot.OutBitmask[w] != inWant.OutBitmask[w] {
-					return fmt.Errorf("selfcheck %s: OutBitmask[%d] got=%#x want=%#x", name, w, inGot.OutBitmask[w], inWant.OutBitmask[w])
+					return fmt.Errorf("selfcheck %s: OutBitmask[%d] got=%#x want=%#x", caseName(), w, inGot.OutBitmask[w], inWant.OutBitmask[w])
 				}
 			}
 		}
@@ -259,74 +333,34 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			for k := range int(want.Count) {
 				if inGot.OutTopKIdx[k] != inWant.OutTopKIdx[k] || !f64Match(inGot.OutTopKScore[k], inWant.OutTopKScore[k], false) {
 					return fmt.Errorf("selfcheck %s: topK[%d] got=(%d,%g) want=(%d,%g)",
-						name, k, inGot.OutTopKIdx[k], inGot.OutTopKScore[k], inWant.OutTopKIdx[k], inWant.OutTopKScore[k])
-				}
-			}
-		}
-		if p.Sink == SinkProjectI64 && rowCount > 0 {
-			for r := range rowCount {
-				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
-				gotNull := (inGot.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
-				if gotNull != wantNull {
-					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", name, r, gotNull, wantNull)
-				}
-				if !wantNull && inGot.OutI64[r] != inWant.OutI64[r] {
-					return fmt.Errorf("selfcheck %s: OutI64[%d] got=%d want=%d", name, r, inGot.OutI64[r], inWant.OutI64[r])
-				}
-			}
-		}
-		if p.Sink == SinkProjectF64 && rowCount > 0 {
-			for r := range rowCount {
-				wantNull := (inWant.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
-				gotNull := (inGot.OutNulls[r>>6] & (uint64(1) << uint(r&63))) != 0
-				if gotNull != wantNull {
-					return fmt.Errorf("selfcheck %s: OutNulls[%d] got=%v want=%v", name, r, gotNull, wantNull)
-				}
-				if !wantNull && !f64Match(inGot.OutF64[r], inWant.OutF64[r], false) {
-					return fmt.Errorf("selfcheck %s: OutF64[%d] got=%g want=%g", name, r, inGot.OutF64[r], inWant.OutF64[r])
-				}
-			}
-		}
-		if p.Sink == SinkFilterBitmask && rowCount > 0 {
-			nw := (rowCount + 63) >> 6
-			for w := range nw {
-				if inGot.OutBitmask[w] != inWant.OutBitmask[w] {
-					return fmt.Errorf("selfcheck %s: OutBitmask[%d] got=%#x want=%#x", name, w, inGot.OutBitmask[w], inWant.OutBitmask[w])
-				}
-			}
-		}
-		if p.Sink == SinkTopKF64 {
-			for k := range int(want.Count) {
-				if inGot.OutTopKIdx[k] != inWant.OutTopKIdx[k] || !f64Match(inGot.OutTopKScore[k], inWant.OutTopKScore[k], false) {
-					return fmt.Errorf("selfcheck %s: topK[%d] got=(%d,%g) want=(%d,%g)",
-						name, k, inGot.OutTopKIdx[k], inGot.OutTopKScore[k], inWant.OutTopKIdx[k], inWant.OutTopKScore[k])
+						caseName(), k, inGot.OutTopKIdx[k], inGot.OutTopKScore[k], inWant.OutTopKIdx[k], inWant.OutTopKScore[k])
 				}
 			}
 		}
 		if p.Sink == SinkFilterIndices && rowCount > 0 {
 			for i := range int(want.Count) {
 				if inGot.OutIndices[i] != inWant.OutIndices[i] {
-					return fmt.Errorf("selfcheck %s: OutIndices[%d] got=%d want=%d", name, i, inGot.OutIndices[i], inWant.OutIndices[i])
+					return fmt.Errorf("selfcheck %s: OutIndices[%d] got=%d want=%d", caseName(), i, inGot.OutIndices[i], inWant.OutIndices[i])
 				}
 			}
 		}
 		if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64 {
 			for g := range p.MaxGroups {
 				if inGot.GroupCounts[g] != inWant.GroupCounts[g] {
-					return fmt.Errorf("selfcheck %s: group %d count got=%d want=%d", name, g, inGot.GroupCounts[g], inWant.GroupCounts[g])
+					return fmt.Errorf("selfcheck %s: group %d count got=%d want=%d", caseName(), g, inGot.GroupCounts[g], inWant.GroupCounts[g])
 				}
 				if p.Sink == SinkGroupCodeSumF64 {
 					if !f64Match(math.Float64frombits(uint64(inGot.GroupSums[g])), math.Float64frombits(uint64(inWant.GroupSums[g])), false) {
-						return fmt.Errorf("selfcheck %s: group %d f64 sum mismatch", name, g)
+						return fmt.Errorf("selfcheck %s: group %d f64 sum mismatch", caseName(), g)
 					}
 				} else if inGot.GroupSums[g] != inWant.GroupSums[g] {
 					return fmt.Errorf("selfcheck %s: group %d got=(c=%d s=%d) want=(c=%d s=%d)",
-						name, g, inGot.GroupCounts[g], inGot.GroupSums[g], inWant.GroupCounts[g], inWant.GroupSums[g])
+						caseName(), g, inGot.GroupCounts[g], inGot.GroupSums[g], inWant.GroupCounts[g], inWant.GroupSums[g])
 				}
 				if p.Sink == SinkGroupMinMaxSumCount && inWant.GroupCounts[g] > 0 {
 					if inGot.GroupMins[g] != inWant.GroupMins[g] || inGot.GroupMaxs[g] != inWant.GroupMaxs[g] {
 						return fmt.Errorf("selfcheck %s: group %d minmax got=(%d,%d) want=(%d,%d)",
-							name, g, inGot.GroupMins[g], inGot.GroupMaxs[g], inWant.GroupMins[g], inWant.GroupMaxs[g])
+							caseName(), g, inGot.GroupMins[g], inGot.GroupMaxs[g], inWant.GroupMins[g], inWant.GroupMaxs[g])
 					}
 				}
 			}
@@ -337,7 +371,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	// Test every tail length with no nulls (hits SIMD / unrolled fast paths).
 	noNulls := buildNulls(0)
 	for _, n := range tailLens {
-		if err := runCase(fmt.Sprintf("nonull_n%d", n), n, noNulls); err != nil {
+		if err := runCase(0, n, noNulls); err != nil {
 			return err
 		}
 	}
@@ -345,7 +379,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	for mode := 1; mode <= 3; mode++ {
 		ns := buildNulls(mode)
 		for _, n := range []int{17, 65} {
-			if err := runCase(fmt.Sprintf("nullmode%d_n%d", mode, n), n, ns); err != nil {
+			if err := runCase(mode, n, ns); err != nil {
 				return err
 			}
 		}
