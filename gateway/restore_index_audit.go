@@ -166,15 +166,36 @@ type restoreRelationSlot struct {
 	index int
 }
 
+type restoreRelationEntry struct {
+	relation replication.RelationID
+	slot     restoreRelationSlot
+}
+
 type restoreIndexAuditor struct {
 	indexes []*restoreIndexState
-	// groups[g] maps dense relation IDs of target group g to their slot.
-	groups []map[replication.RelationID]*restoreRelationSlot
+	// groups[g] holds dense relation IDs of target group g sorted by relation ID.
+	groups [][]restoreRelationEntry
 	pass   int
 }
 
+func lookupRestoreRelation(slots []restoreRelationEntry, rel replication.RelationID) *restoreRelationSlot {
+	pos, ok := slices.BinarySearchFunc(slots, rel, func(e restoreRelationEntry, r replication.RelationID) int {
+		if e.relation < r {
+			return -1
+		}
+		if e.relation > r {
+			return 1
+		}
+		return 0
+	})
+	if !ok {
+		return nil
+	}
+	return &slots[pos].slot
+}
+
 func (catalog *Snapshot) newRestoreIndexAuditor(groups []raftmember.GroupKey) (*restoreIndexAuditor, error) {
-	audit := &restoreIndexAuditor{groups: make([]map[replication.RelationID]*restoreRelationSlot, len(groups))}
+	audit := &restoreIndexAuditor{groups: make([][]restoreRelationEntry, len(groups))}
 	var indexByRelation bytemap.Table[uint32]
 	for _, placement := range catalog.config.Placements {
 		set := catalog.Indexes(placement.Table)
@@ -206,13 +227,13 @@ func (catalog *Snapshot) newRestoreIndexAuditor(groups []raftmember.GroupKey) (*
 			return nil, fmt.Errorf("%w: target group %d has no catalog shard", ErrRestoreGlobalIndex, ordinal)
 		}
 		name := catalog.config.Manifests[shard.manifest].Distribution()
-		slots := make(map[replication.RelationID]*restoreRelationSlot)
+		var slots []restoreRelationEntry
 		for _, table := range catalog.replicatedTables {
 			placement := catalog.config.Placements[catalog.planner[table.planner].placement]
 			if placement.Distribution != name {
 				continue
 			}
-			slot := &restoreRelationSlot{table: placement.Table, index: -1}
+			slot := restoreRelationSlot{table: placement.Table, index: -1}
 			if index, ok := indexByRelation.GetString(placement.Table); ok {
 				slot.index = int(index)
 			}
@@ -221,8 +242,17 @@ func (catalog *Snapshot) newRestoreIndexAuditor(groups []raftmember.GroupKey) (*
 					slot.bases = append(slot.bases, i)
 				}
 			}
-			slots[table.relation] = slot
+			slots = append(slots, restoreRelationEntry{relation: table.relation, slot: slot})
 		}
+		slices.SortFunc(slots, func(a, b restoreRelationEntry) int {
+			if a.relation < b.relation {
+				return -1
+			}
+			if a.relation > b.relation {
+				return 1
+			}
+			return 0
+		})
 		audit.groups[ordinal] = slots
 	}
 	return audit, nil
@@ -302,7 +332,7 @@ func (audit *restoreIndexAuditor) scan(ctx context.Context, source restoreIndexS
 			if relation == 0 {
 				relation = 1
 			}
-			slot := slots[relation]
+			slot := lookupRestoreRelation(slots, relation)
 			if slot == nil {
 				return
 			}
@@ -331,7 +361,7 @@ func (audit *restoreIndexAuditor) checkRelations(ordinal int, relations []replic
 	}
 	slots := audit.groups[ordinal]
 	for _, relation := range relations {
-		slot := slots[relation.Relation]
+		slot := lookupRestoreRelation(slots, relation.Relation)
 		if relation.Kind != replicatedstate.RelationGlobalIndex {
 			if slot != nil && slot.index >= 0 {
 				return fmt.Errorf("%w: group %d relation %d (%q) is not a global-index relation but the catalog declares index %q there",

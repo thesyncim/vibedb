@@ -41,11 +41,96 @@ func estimatedMutationWireBytes(mut replication.Mutation) int {
 	return n
 }
 
+type targetMutationRelSlot struct {
+	rel  replication.RelationID
+	muts []replication.Mutation
+}
+
+type targetMutationScratch struct {
+	relSlots     []targetMutationRelSlot
+	relMuts      [][]replication.Mutation
+	scopes       []distributedtxn.IntentScope
+	batches      []replication.RelationMutationBatch
+	checkKeys    [][]byte
+	keyArena     []byte
+	seenBuckets  intentBucketSet
+	seenRelKeys  bytemap.Set
+	seenReadKeys bytemap.Set
+	writeCounts  bytemap.Table[uint32]
+	candScopes   []distributedtxn.IntentScope
+}
+
+func (sc *targetMutationScratch) reset() {
+	for i := range sc.relSlots {
+		clear(sc.relMuts[i])
+		sc.relMuts[i] = sc.relMuts[i][:0]
+		sc.relSlots[i] = targetMutationRelSlot{}
+	}
+	sc.relSlots = sc.relSlots[:0]
+	sc.scopes = sc.scopes[:0]
+	clear(sc.batches)
+	sc.batches = sc.batches[:0]
+	clear(sc.checkKeys)
+	sc.checkKeys = sc.checkKeys[:0]
+	sc.keyArena = sc.keyArena[:0]
+	sc.seenBuckets.reset()
+	sc.seenRelKeys.Reset()
+	sc.seenReadKeys.Reset()
+	sc.writeCounts.Reset()
+	sc.candScopes = sc.candScopes[:0]
+}
+
+func (sc *targetMutationScratch) resetForPool() bool {
+	sc.reset()
+	sc.relSlots = memlife.ReuseCap(sc.relSlots, 32)
+	if len(sc.relMuts) > 32 {
+		sc.relMuts = nil
+	} else {
+		for i := range sc.relMuts {
+			sc.relMuts[i] = memlife.ResetSlice(sc.relMuts[i], 256)
+		}
+	}
+	sc.scopes = memlife.ReuseCap(sc.scopes, 256)
+	sc.batches = memlife.ResetSlice(sc.batches, 32)
+	sc.checkKeys = memlife.ResetSlice(sc.checkKeys, 256)
+	sc.keyArena = memlife.ReuseBytes(sc.keyArena, 64<<10)
+	sc.seenBuckets.trim()
+	sc.candScopes = memlife.ReuseCap(sc.candScopes, 256)
+	return true
+}
+
+func (sc *targetMutationScratch) addRelMutation(rel replication.RelationID, mut replication.Mutation) {
+	for i := range sc.relSlots {
+		if sc.relSlots[i].rel == rel {
+			sc.relMuts[i] = append(sc.relMuts[i], mut)
+			sc.relSlots[i].muts = sc.relMuts[i]
+			return
+		}
+	}
+	idx := len(sc.relSlots)
+	if idx >= len(sc.relMuts) {
+		sc.relMuts = append(sc.relMuts, make([]replication.Mutation, 0, 4))
+	}
+	sc.relMuts[idx] = append(sc.relMuts[idx][:0], mut)
+	sc.relSlots = append(sc.relSlots, targetMutationRelSlot{rel: rel, muts: sc.relMuts[idx]})
+}
+
+var targetMutationScratchPool = memlife.NewPool(func() *targetMutationScratch {
+	return &targetMutationScratch{
+		relSlots: make([]targetMutationRelSlot, 0, 2),
+		relMuts:  [][]replication.Mutation{make([]replication.Mutation, 0, 4)},
+		scopes:   make([]distributedtxn.IntentScope, 0, 8),
+		batches:  make([]replication.RelationMutationBatch, 0, 2),
+		keyArena: make([]byte, 0, 256),
+	}
+}, (*targetMutationScratch).resetForPool)
+
 func canAddIntentBuckets(
 	scopes []distributedtxn.IntentScope,
 	seenBuckets *intentBucketSet,
 	buckets []uint32,
-) bool {
+	candBuf []distributedtxn.IntentScope,
+) (bool, []distributedtxn.IntentScope) {
 	newCount := 0
 	for i, b := range buckets {
 		if seenBuckets.has(b) {
@@ -63,28 +148,70 @@ func canAddIntentBuckets(
 		}
 	}
 	if newCount == 0 || seenBuckets.len()+newCount <= distributedtxn.MaxIntentScopes {
-		return true
+		return true, candBuf
 	}
-	candidate := make([]distributedtxn.IntentScope, len(scopes), len(scopes)+newCount)
-	copy(candidate, scopes)
+	need := len(scopes) + newCount
+	if cap(candBuf) < need {
+		candBuf = make([]distributedtxn.IntentScope, len(scopes), need)
+	} else {
+		candBuf = candBuf[:len(scopes)]
+	}
+	copy(candBuf, scopes)
 	for _, b := range buckets {
 		if !seenBuckets.has(b) {
-			candidate = append(candidate, distributedtxn.IntentScope{Start: b, End: b + 1})
+			candBuf = append(candBuf, distributedtxn.IntentScope{Start: b, End: b + 1})
 		}
 	}
-	return len(coalesceIntentScopes(candidate)) <= distributedtxn.MaxIntentScopes
+	return len(coalesceIntentScopes(candBuf)) <= distributedtxn.MaxIntentScopes, candBuf
 }
 
 type intentBucketSet struct {
-	inline [8]uint32
-	n      int
-	spill  map[uint32]struct{}
+	inline   [8]uint32
+	n        int
+	overflow []uint32
+	table    []uint32 // open-addressed, stores overflow index + 1 (0 = empty)
+}
+
+func intentBucketHash(b uint32) uint32 {
+	x := b
+	x ^= x >> 16
+	x *= 0x7feb352d
+	x ^= x >> 15
+	x *= 0x846ca68b
+	x ^= x >> 16
+	return x
+}
+
+func (s *intentBucketSet) reset() {
+	s.n = 0
+	s.overflow = s.overflow[:0]
+	if len(s.table) > 0 {
+		clear(s.table)
+	}
+}
+
+func (s *intentBucketSet) trim() {
+	s.reset()
+	if cap(s.overflow) > 256 {
+		s.overflow = nil
+	}
+	if cap(s.table) > 512 {
+		s.table = nil
+	}
 }
 
 func (s *intentBucketSet) has(b uint32) bool {
-	if s.spill != nil {
-		_, ok := s.spill[b]
-		return ok
+	if len(s.overflow) > 0 {
+		mask := uint32(len(s.table) - 1)
+		for slot := intentBucketHash(b) & mask; ; slot = (slot + 1) & mask {
+			raw := s.table[slot]
+			if raw == 0 {
+				return false
+			}
+			if s.overflow[raw-1] == b {
+				return true
+			}
+		}
 	}
 	for i := 0; i < s.n; i++ {
 		if s.inline[i] == b {
@@ -94,10 +221,45 @@ func (s *intentBucketSet) has(b uint32) bool {
 	return false
 }
 
+func (s *intentBucketSet) growTable(minEntries int) {
+	size := 32
+	for size < minEntries*2 {
+		size <<= 1
+	}
+	if cap(s.table) >= size {
+		s.table = s.table[:size]
+		clear(s.table)
+	} else {
+		s.table = make([]uint32, size)
+	}
+	mask := uint32(size - 1)
+	for i, v := range s.overflow {
+		slot := intentBucketHash(v) & mask
+		for s.table[slot] != 0 {
+			slot = (slot + 1) & mask
+		}
+		s.table[slot] = uint32(i) + 1
+	}
+}
+
 func (s *intentBucketSet) add(b uint32) {
-	if s.spill != nil {
-		s.spill[b] = struct{}{}
-		return
+	if len(s.overflow) > 0 {
+		if len(s.overflow)*2 >= len(s.table) {
+			s.growTable(len(s.overflow) + 1)
+		}
+		mask := uint32(len(s.table) - 1)
+		for slot := intentBucketHash(b) & mask; ; slot = (slot + 1) & mask {
+			raw := s.table[slot]
+			if raw == 0 {
+				idx := len(s.overflow)
+				s.overflow = append(s.overflow, b)
+				s.table[slot] = uint32(idx) + 1
+				return
+			}
+			if s.overflow[raw-1] == b {
+				return
+			}
+		}
 	}
 	for i := 0; i < s.n; i++ {
 		if s.inline[i] == b {
@@ -109,16 +271,14 @@ func (s *intentBucketSet) add(b uint32) {
 		s.n++
 		return
 	}
-	s.spill = make(map[uint32]struct{}, len(s.inline)+8)
-	for i := 0; i < s.n; i++ {
-		s.spill[s.inline[i]] = struct{}{}
-	}
-	s.spill[b] = struct{}{}
+	s.overflow = append(s.overflow[:0], s.inline[:]...)
+	s.overflow = append(s.overflow, b)
+	s.growTable(len(s.overflow))
 }
 
 func (s *intentBucketSet) len() int {
-	if s.spill != nil {
-		return len(s.spill)
+	if len(s.overflow) > 0 {
+		return len(s.overflow)
 	}
 	return s.n
 }
@@ -142,72 +302,70 @@ func countWriteIntentKey(intents []distributedtxn.WriteIntent, key []byte) uint3
 	return n
 }
 
-// The returned mutations borrow immutable intent
-// bytes. Streamed callers serialize before chunk reuse. StageIntents
-// owns the entire batch through resolution.
+// The returned mutations borrow immutable intent bytes and scratch arenas
+// until scratch is reset or returned to its pool. Streamed callers serialize
+// before chunk reuse. StageIntents owns the entire batch through resolution.
 func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	snap *Snapshot,
 	intents []distributedtxn.WriteIntent,
 	readKeys [][]byte,
 	txnReads *txnReadLog,
 	preImages *replicatedPreImages,
+	sc *targetMutationScratch,
 ) ([]replication.RelationMutationBatch, []distributedtxn.IntentScope, uint8, targetMutationBuildMeta, error) {
 	if err := txnReads.err(); err != nil {
 		return nil, nil, 0, targetMutationBuildMeta{}, err
 	}
-	type relMutationSlot struct {
-		rel  replication.RelationID
-		muts []replication.Mutation
-	}
-	var byRelation []relMutationSlot
-	addRelMutation := func(rel replication.RelationID, mut replication.Mutation) {
-		for i := range byRelation {
-			if byRelation[i].rel == rel {
-				byRelation[i].muts = append(byRelation[i].muts, mut)
-				return
-			}
-		}
-		byRelation = append(byRelation, relMutationSlot{rel: rel, muts: []replication.Mutation{mut}})
+	if sc == nil {
+		sc = &targetMutationScratch{}
+	} else {
+		sc.reset()
 	}
 	hasRel := func(rel replication.RelationID) bool {
-		for i := range byRelation {
-			if byRelation[i].rel == rel {
+		for i := range sc.relSlots {
+			if sc.relSlots[i].rel == rel {
 				return true
 			}
 		}
 		return false
 	}
-	scopes := make([]distributedtxn.IntentScope, 0, len(intents)+len(readKeys))
-	var seenBuckets intentBucketSet
+	needScopes := len(intents) + len(readKeys)
+	if cap(sc.scopes) < needScopes {
+		sc.scopes = make([]distributedtxn.IntentScope, 0, needScopes)
+	}
+	scopes := sc.scopes[:0]
+	seenBuckets := &sc.seenBuckets
 	checkKeys := readKeys
 	if txnReads != nil && !txnReads.noLockedChecks {
 		txnReads.forEachLocked(func(key []byte) {
 			if len(checkKeys) == len(readKeys) {
-				checkKeys = make([][]byte, len(readKeys), len(readKeys)+4)
-				copy(checkKeys, readKeys)
+				sc.checkKeys = append(sc.checkKeys[:0], readKeys...)
+				checkKeys = sc.checkKeys
 			}
-			checkKeys = append(checkKeys, bytes.Clone(key))
+			start := len(sc.keyArena)
+			sc.keyArena = append(sc.keyArena, key...)
+			sc.checkKeys = append(sc.checkKeys, sc.keyArena[start:len(sc.keyArena):len(sc.keyArena)])
+			checkKeys = sc.checkKeys
 		})
 	}
 	// Only read assertions need relation deduplication. Deletes also
 	// need multiplicities before an observed miss can become a check.
-	var seenRelKeys bytemap.Set
 	var relKeyBuf [128]byte
 	const smallBatchLinearLimit = 8
 	trackRelKeys := len(checkKeys) != 0 && len(intents)+len(checkKeys) > smallBatchLinearLimit
 	if trackRelKeys {
-		seenRelKeys.Reserve(len(intents) + len(checkKeys))
+		sc.seenRelKeys.Reserve(len(intents) + len(checkKeys))
 	}
 	hasRelKey := func(rel replication.RelationID, key []byte) bool {
 		if trackRelKeys {
-			return seenRelKeys.Has(appendRelationBatchKey(relKeyBuf[:0], rel, key))
+			return sc.seenRelKeys.Has(appendRelationBatchKey(relKeyBuf[:0], rel, key))
 		}
-		for i := range byRelation {
-			if byRelation[i].rel != rel {
+		for i := range sc.relSlots {
+			if sc.relSlots[i].rel != rel {
 				continue
 			}
-			for j := range byRelation[i].muts {
-				if bytes.Equal(byRelation[i].muts[j].Key, key) {
+			for j := range sc.relSlots[i].muts {
+				if bytes.Equal(sc.relSlots[i].muts[j].Key, key) {
 					return true
 				}
 			}
@@ -215,18 +373,17 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		}
 		return false
 	}
-	var writeCounts bytemap.Table[uint32]
 	trackWriteCounts := false
 	if len(intents) > smallBatchLinearLimit {
 		for _, intent := range intents {
 			if len(checkKeys) != 0 || intent.Op == distributedtxn.WriteOpDelete {
 				trackWriteCounts = true
-				writeCounts.Reserve(len(intents))
+				sc.writeCounts.Reserve(len(intents))
 				for _, write := range intents {
-					if p, ok := writeCounts.GetPtr(write.Key); ok {
+					if p, ok := sc.writeCounts.GetPtr(write.Key); ok {
 						*p++
 					} else {
-						writeCounts.Put(write.Key, 1)
+						sc.writeCounts.Put(write.Key, 1)
 					}
 				}
 				break
@@ -256,9 +413,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			}
 			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
 			seenBuckets.add(b32)
-			addRelMutation(rel, mut)
+			sc.addRelMutation(rel, mut)
 			if trackRelKeys {
-				seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key))
+				sc.seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key))
 			}
 			totalMutations++
 			estimatedBytes += estimatedMutationWireBytes(mut)
@@ -287,14 +444,20 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 
 		var orderedKey []byte
 		if intent.Op == distributedtxn.WriteOpPut && len(intent.Value) > 0 {
-			docOrderedKey, _, pkErr := extractDistributedPrimaryKey(intent.Value, profile.PrimaryKeys)
+			start := len(sc.keyArena)
+			nextArena, pkErr := appendDistributedPrimaryKey(sc.keyArena, intent.Value, profile.PrimaryKeys)
 			if pkErr != nil {
 				return nil, nil, 0, targetMutationBuildMeta{}, pkErr
 			}
-			orderedKey = docOrderedKey
+			sc.keyArena = nextArena
+			if len(sc.keyArena) > start {
+				orderedKey = sc.keyArena[start:len(sc.keyArena):len(sc.keyArena)]
+			}
 		}
 		if len(orderedKey) == 0 {
-			orderedKey = bytes.Clone(raw)
+			start := len(sc.keyArena)
+			sc.keyArena = append(sc.keyArena, raw...)
+			orderedKey = sc.keyArena[start:len(sc.keyArena):len(sc.keyArena)]
 		}
 		point, ptErr := pointForOrderedCompositeKey(orderedKey, spec.Arity, bits)
 		if ptErr != nil {
@@ -356,7 +519,7 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 			} else if hasObs && !obs.found {
 				var wc uint32
 				if trackWriteCounts {
-					wc, _ = writeCounts.Get(intent.Key)
+					wc, _ = sc.writeCounts.Get(intent.Key)
 				} else {
 					wc = countWriteIntentKey(intents, intent.Key)
 				}
@@ -381,9 +544,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		default:
 			return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 		}
-		addRelMutation(profile.Relation, mut)
+		sc.addRelMutation(profile.Relation, mut)
 		if trackRelKeys {
-			seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], profile.Relation, orderedKey))
+			sc.seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], profile.Relation, orderedKey))
 		}
 		totalMutations++
 		estimatedBytes += estimatedMutationWireBytes(mut)
@@ -397,21 +560,20 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 	// mutation above and must never be paired with a separate check mutation on
 	// the same key.
 	if len(checkKeys) > 0 {
-		var seenReadKeys bytemap.Set
 		useSeenReadMap := len(checkKeys) > smallBatchLinearLimit
 		if useSeenReadMap {
-			seenReadKeys.Reserve(len(checkKeys))
+			sc.seenReadKeys.Reserve(len(checkKeys))
 		}
 		for i, rk := range checkKeys {
 			if trackWriteCounts {
-				if writeCounts.Has(rk) {
+				if sc.writeCounts.Has(rk) {
 					continue
 				}
 			} else if hasWriteIntentKey(intents, rk) {
 				continue
 			}
 			if useSeenReadMap {
-				if !seenReadKeys.Add(rk) {
+				if !sc.seenReadKeys.Add(rk) {
 					continue
 				}
 			} else {
@@ -444,8 +606,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				candBytes := estimatedMutationWireBytes(mut)
 				// No count or byte bound: a target larger than one command is
 				// staged as pages, so every check stays atomic.
-				if (!hasRel(rel) && len(byRelation) >= replication.MaxRelationsPerBundle) ||
-					!canAddIntentBuckets(scopes, &seenBuckets, []uint32{b32}) {
+				var canAdd bool
+				canAdd, sc.candScopes = canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}, sc.candScopes)
+				if (!hasRel(rel) && len(sc.relSlots) >= replication.MaxRelationsPerBundle) || !canAdd {
 					meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 					continue
 				}
@@ -453,9 +616,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 					bucketBits = bits
 					haveBits = true
 				}
-				addRelMutation(rel, mut)
+				sc.addRelMutation(rel, mut)
 				if trackRelKeys {
-					seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key))
+					sc.seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], rel, mut.Key))
 				}
 				scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
 				seenBuckets.add(b32)
@@ -498,12 +661,15 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				continue
 			}
 			b32 := uint32(bucket)
-			if (!hasRel(profile.Relation) && len(byRelation) >= replication.MaxRelationsPerBundle) ||
-				!canAddIntentBuckets(scopes, &seenBuckets, []uint32{b32}) {
+			var canAdd bool
+			canAdd, sc.candScopes = canAddIntentBuckets(scopes, seenBuckets, []uint32{b32}, sc.candScopes)
+			if (!hasRel(profile.Relation) && len(sc.relSlots) >= replication.MaxRelationsPerBundle) || !canAdd {
 				meta.fallbackReadKeys = append(meta.fallbackReadKeys, rk)
 				continue
 			}
-			mut := replication.Mutation{Kind: replication.MutationCheckAbsent, Key: bytes.Clone(raw)}
+			keyStart := len(sc.keyArena)
+			sc.keyArena = append(sc.keyArena, raw...)
+			mut := replication.Mutation{Kind: replication.MutationCheckAbsent, Key: sc.keyArena[keyStart:len(sc.keyArena):len(sc.keyArena)]}
 			if obs.found {
 				mut.Kind = replication.MutationCheckDigestEqual
 				mut.ExpectedValueLength = obs.length
@@ -513,9 +679,9 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 				bucketBits = bits
 				haveBits = true
 			}
-			addRelMutation(profile.Relation, mut)
+			sc.addRelMutation(profile.Relation, mut)
 			if trackRelKeys {
-				seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], profile.Relation, raw))
+				sc.seenRelKeys.Add(appendRelationBatchKey(relKeyBuf[:0], profile.Relation, raw))
 			}
 			scopes = append(scopes, distributedtxn.IntentScope{Start: b32, End: b32 + 1})
 			seenBuckets.add(b32)
@@ -525,31 +691,42 @@ func (s *ReplicatedShardParticipantStore) buildTargetMutations(
 		}
 	}
 
-	if len(byRelation) == 0 {
+	sc.scopes = scopes
+	if len(sc.relSlots) == 0 {
 		return nil, nil, 0, meta, nil
 	}
 
-	batches := make([]replication.RelationMutationBatch, len(byRelation))
-	for i := range byRelation {
-		muts := byRelation[i].muts
-		slices.SortFunc(muts, func(a, b replication.Mutation) int {
-			return bytes.Compare(a.Key, b.Key)
-		})
+	if cap(sc.batches) < len(sc.relSlots) {
+		sc.batches = make([]replication.RelationMutationBatch, len(sc.relSlots))
+	} else {
+		sc.batches = sc.batches[:len(sc.relSlots)]
+	}
+	batches := sc.batches
+	for i := range sc.relSlots {
+		muts := sc.relSlots[i].muts
+		if len(muts) > 1 {
+			slices.SortFunc(muts, func(a, b replication.Mutation) int {
+				return bytes.Compare(a.Key, b.Key)
+			})
+		}
 		batches[i] = replication.RelationMutationBatch{
-			Relation:  byRelation[i].rel,
+			Relation:  sc.relSlots[i].rel,
 			Mutations: muts,
 		}
 	}
-	slices.SortFunc(batches, func(a, b replication.RelationMutationBatch) int {
-		if a.Relation < b.Relation {
-			return -1
-		}
-		if a.Relation > b.Relation {
-			return 1
-		}
-		return 0
-	})
+	if len(batches) > 1 {
+		slices.SortFunc(batches, func(a, b replication.RelationMutationBatch) int {
+			if a.Relation < b.Relation {
+				return -1
+			}
+			if a.Relation > b.Relation {
+				return 1
+			}
+			return 0
+		})
+	}
 	scopes = coalesceIntentScopes(scopes)
+	sc.scopes = scopes
 	if !distributedtxn.ValidateIntentScopes(scopes, bucketBits) {
 		return nil, nil, 0, targetMutationBuildMeta{}, ErrReplicatedTransaction
 	}

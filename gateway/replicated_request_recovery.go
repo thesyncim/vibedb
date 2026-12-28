@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
 	"github.com/thesyncim/vibedb/internal/requestledger"
 )
@@ -314,6 +315,55 @@ type durableRequestRecoveryStuck struct {
 // skips it, since the running pass is already acting on it; a demanded pass
 // that finds it busy leaves one pending demand, which the owning pass runs as
 // soon as it releases the range.
+type recoveryKV[V any] struct {
+	key requestledger.RequestKey
+	val V
+}
+
+type recoveryKeyTable[V any] struct {
+	items []recoveryKV[V]
+}
+
+func (t *recoveryKeyTable[V]) len() int { return len(t.items) }
+
+func (t *recoveryKeyTable[V]) get(key requestledger.RequestKey) (V, bool) {
+	for i := range t.items {
+		if t.items[i].key == key {
+			return t.items[i].val, true
+		}
+	}
+	var zero V
+	return zero, false
+}
+
+func (t *recoveryKeyTable[V]) set(key requestledger.RequestKey, val V) {
+	for i := range t.items {
+		if t.items[i].key == key {
+			t.items[i].val = val
+			return
+		}
+	}
+	t.items = append(t.items, recoveryKV[V]{key: key, val: val})
+}
+
+func (t *recoveryKeyTable[V]) delete(key requestledger.RequestKey) {
+	for i := range t.items {
+		if t.items[i].key == key {
+			last := len(t.items) - 1
+			t.items[i] = t.items[last]
+			var zero recoveryKV[V]
+			t.items[last] = zero
+			t.items = t.items[:last]
+			return
+		}
+	}
+}
+
+func (t *recoveryKeyTable[V]) clear() {
+	clear(t.items)
+	t.items = t.items[:0]
+}
+
 type durableRequestRecoveryRange struct {
 	start, end requestledger.LedgerHome
 	busy       bool
@@ -322,19 +372,13 @@ type durableRequestRecoveryRange struct {
 	pendingDemand DurableRequestRecoveryTrigger
 	cursor        requestledger.RequestKey
 	looked        bool
-	observed      map[requestledger.RequestKey]durableRequestRecoveryObservation
+	observed      recoveryKeyTable[durableRequestRecoveryObservation]
 	page          []durableRequestRecoveryCandidate
-	// stuck holds this range's stuck requests; a completed sweep drops the
-	// ones it did not see, so it never outgrows the open requests.
-	stuck map[requestledger.RequestKey]durableRequestRecoveryStuck
-	// waiting holds requests whose last attempt stopped for a reason expected
-	// to clear (typically its deadline). They are attempted after every other
-	// candidate of a page, so they cannot spend a pass's budget ahead of
-	// requests not yet attempted. Stamped with the sweep that last saw them
-	// and pruned like stuck.
-	waiting          map[requestledger.RequestKey]uint64
-	sweeps           uint64
-	swept, lastSwept uint64
+	stuck         recoveryKeyTable[durableRequestRecoveryStuck]
+	waiting       recoveryKeyTable[uint64]
+	sweeps        uint64
+	swept         uint64
+	lastSwept     uint64
 }
 
 // DurableRequestRecovery is the background driver. Pass and Demand may run
@@ -348,7 +392,7 @@ type DurableRequestRecovery struct {
 	now func() int64
 
 	mu     sync.Mutex
-	ranges map[replication.Digest]*durableRequestRecoveryRange
+	ranges bytemap.Table[*durableRequestRecoveryRange]
 
 	passes, scanned, advanced, live, openRequests, skippedLocal atomic.Uint64
 	attempts                                                    [DurableRequestRecoveryTriggerCount]atomic.Uint64
@@ -385,7 +429,6 @@ func NewDurableRequestRecovery(options DurableRequestRecoveryOptions) (*DurableR
 	}
 	return &DurableRequestRecovery{
 		options: options, now: durableRequestPinWallNow,
-		ranges: make(map[replication.Digest]*durableRequestRecoveryRange),
 	}, nil
 }
 
@@ -449,11 +492,12 @@ func (recovery *DurableRequestRecovery) AbortStuckRequest(
 func (recovery *DurableRequestRecovery) clearStuckKey(key requestledger.RequestKey) {
 	recovery.mu.Lock()
 	defer recovery.mu.Unlock()
-	for _, state := range recovery.ranges {
-		if stuck, ok := state.stuck[key]; ok {
+	recovery.ranges.Iterate(func(_ []byte, state *durableRequestRecoveryRange) bool {
+		if stuck, ok := state.stuck.get(key); ok {
 			recovery.unstick(state, key, stuck)
 		}
-	}
+		return true
+	})
 }
 
 func (recovery *DurableRequestRecovery) run(
@@ -494,7 +538,9 @@ func (recovery *DurableRequestRecovery) forgetRemovedRanges(topology *DurableReq
 	if topology != recovery.options.Topology.current.Load() {
 		return
 	}
-	for identity, state := range recovery.ranges {
+	recovery.ranges.Iterate(func(key []byte, state *durableRequestRecoveryRange) bool {
+		var identity replication.Digest
+		copy(identity[:], key)
 		present := false
 		for index := range topology.Ranges {
 			if topology.Ranges[index].Identity == identity {
@@ -503,13 +549,15 @@ func (recovery *DurableRequestRecovery) forgetRemovedRanges(topology *DurableReq
 			}
 		}
 		if !present && !state.busy {
-			for key, stuck := range state.stuck {
-				recovery.unstick(state, key, stuck)
+			for len(state.stuck.items) > 0 {
+				e := state.stuck.items[0]
+				recovery.unstick(state, e.key, e.val)
 			}
-			delete(recovery.ranges, identity)
+			recovery.ranges.Delete(key)
 			recovery.publishOpenRequestsLocked()
 		}
-	}
+		return true
+	})
 }
 
 // claimRange marks the range busy, or reports false when another pass is on
@@ -525,19 +573,17 @@ func (recovery *DurableRequestRecovery) claimRange(
 		return nil, false
 	}
 	identity := ledgerRange.Identity
-	state := recovery.ranges[identity]
+	state, _ := recovery.ranges.Get(identity[:])
 	if state != nil && !state.busy && (state.start != ledgerRange.Start || state.end != ledgerRange.End) {
-		for key, stuck := range state.stuck {
-			recovery.unstick(state, key, stuck)
+		for len(state.stuck.items) > 0 {
+			e := state.stuck.items[0]
+			recovery.unstick(state, e.key, e.val)
 		}
 		state = nil
 	}
 	if state == nil {
-		state = &durableRequestRecoveryRange{start: ledgerRange.Start, end: ledgerRange.End,
-			stuck:   make(map[requestledger.RequestKey]durableRequestRecoveryStuck),
-			waiting: make(map[requestledger.RequestKey]uint64),
-		}
-		recovery.ranges[identity] = state
+		state = &durableRequestRecoveryRange{start: ledgerRange.Start, end: ledgerRange.End}
+		recovery.ranges.Put(identity[:], state)
 	}
 	if state.busy {
 		if trigger != DurableRequestRecoveryBackground {

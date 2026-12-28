@@ -229,16 +229,14 @@ func (authority *ReplicatedCatalogAuthority) ReserveFrontendDrainCapacity(ctx co
 	if err != nil {
 		return err
 	}
-	if _, candidateIsGateway := activeGatewayDrains[drainID]; candidateIsGateway {
+	if activeGatewayDrains != nil && activeGatewayDrains.Has(drainID[:]) {
 		for _, entry := range directory.Drains {
 			entryID, ok := frontendDrainEntryID(entry)
 			if !ok {
 				return ErrReplicatedCatalog
 			}
-			if entryID != drainID {
-				if _, active := activeGatewayDrains[entryID]; active {
-					return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
-				}
+			if entryID != drainID && activeGatewayDrains.Has(entryID[:]) {
+				return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
 			}
 		}
 		for _, reservation := range directory.Reservations {
@@ -247,10 +245,8 @@ func (authority *ReplicatedCatalogAuthority) ReserveFrontendDrainCapacity(ctx co
 			}
 			var reservationID [32]byte
 			copy(reservationID[:], reservation.DrainID)
-			if reservationID != drainID {
-				if _, active := activeGatewayDrains[reservationID]; active {
-					return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
-				}
+			if reservationID != drainID && activeGatewayDrains.Has(reservationID[:]) {
+				return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
 			}
 		}
 	}

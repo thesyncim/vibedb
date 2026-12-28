@@ -325,14 +325,76 @@ func statementReturningSelect(parsed *sqlast.Statement) *sqlast.SelectStmt {
 	return nil
 }
 
-func postgresWriteDocumentParameters(parsed *sqlast.Statement) map[int]int {
-	var documents map[int]int
+type writeDocParam struct {
+	ordinal int
+	pos     int
+}
+
+type writeDocParamSet struct {
+	inline   [4]writeDocParam
+	n        int
+	overflow []writeDocParam
+}
+
+func (s *writeDocParamSet) add(ordinal, pos int) {
+	for i := range s.n {
+		if s.inline[i].ordinal == ordinal {
+			s.inline[i].pos = pos
+			return
+		}
+	}
+	for i := range s.overflow {
+		if s.overflow[i].ordinal == ordinal {
+			s.overflow[i].pos = pos
+			return
+		}
+	}
+	entry := writeDocParam{ordinal: ordinal, pos: pos}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = entry
+		s.n++
+		return
+	}
+	s.overflow = append(s.overflow, entry)
+}
+
+func (s *writeDocParamSet) has(ordinal int) bool {
+	for i := range s.n {
+		if s.inline[i].ordinal == ordinal {
+			return true
+		}
+	}
+	for i := range s.overflow {
+		if s.overflow[i].ordinal == ordinal {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *writeDocParamSet) pos(ordinal int) int {
+	for i := range s.n {
+		if s.inline[i].ordinal == ordinal {
+			return s.inline[i].pos
+		}
+	}
+	for i := range s.overflow {
+		if s.overflow[i].ordinal == ordinal {
+			return s.overflow[i].pos
+		}
+	}
+	return 0
+}
+
+func (s *writeDocParamSet) empty() bool { return s.n == 0 }
+
+func (s *writeDocParamSet) clear() { *s = writeDocParamSet{} }
+
+func postgresWriteDocumentParameters(parsed *sqlast.Statement) writeDocParamSet {
+	var documents writeDocParamSet
 	mark := func(op sqlast.Operand) {
 		if op.Kind == sqlast.OperandParam {
-			if documents == nil {
-				documents = make(map[int]int)
-			}
-			documents[op.Ordinal] = op.Pos + 1
+			documents.add(op.Ordinal, op.Pos+1)
 		}
 	}
 	if parsed.Kind == sqlast.KindInsert && len(parsed.Insert.Columns) == 0 {
@@ -352,15 +414,15 @@ func postgresWriteDocumentParameters(parsed *sqlast.Statement) map[int]int {
 
 func postgresScalarDMLParameterTypes(
 	parameterTypes []query.ParameterType,
-	documents map[int]int,
+	documents writeDocParamSet,
 ) []query.ParameterType {
-	if len(parameterTypes) == 0 || len(documents) == 0 {
+	if len(parameterTypes) == 0 || documents.empty() {
 		return parameterTypes
 	}
 	filtered := append([]query.ParameterType(nil), parameterTypes...)
 	hasType := false
 	for index := range filtered {
-		if _, document := documents[index]; document {
+		if documents.has(index) {
 			filtered[index] = query.ParameterTypeUnspecified
 		}
 		hasType = hasType || filtered[index] != query.ParameterTypeUnspecified
@@ -496,14 +558,14 @@ func postgresScalarHasParameter(expr *sqlast.ScalarExpr) bool {
 
 func postgresDMLParameterTypes(
 	statement *query.DMLStatement,
-	documents map[int]int,
+	documents writeDocParamSet,
 ) []driver.ParamType {
 	if statement == nil {
 		return nil
 	}
 	var parameterTypes []driver.ParamType
 	for index := 0; index < statement.NumParams(); index++ {
-		if _, document := documents[index]; document {
+		if documents.has(index) {
 			continue
 		}
 		parameterType := postgresParameterType(statement.ParameterType(index))

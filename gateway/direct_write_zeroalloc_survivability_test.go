@@ -398,8 +398,7 @@ func TestPreparedDirectEligibleUsesPreparedPlanZeroAlloc(t *testing.T) {
 
 func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 	g := &replicatedParticipantGroup{
-		stagedTxns:   make(map[uint64]*replicatedStagedTxn),
-		resolvedTxns: make(map[uint64]bool),
+		stagedTxns: make(map[uint64]*replicatedStagedTxn),
 	}
 	keys := [][]byte{
 		EncodeDistributedKey("messages", "k1"),
@@ -435,7 +434,7 @@ func TestParticipantStoreTxnReadLogZeroAllocAndLargePromotion(t *testing.T) {
 		v := []byte(`{"n":` + strconv.Itoa(i) + `}`)
 		g.recordTxnReadLocked(99, k, true, v, now)
 	}
-	log99 := g.txnReads[99]
+	log99, _ := g.txnReads.get(99)
 	if log99 == nil || log99.index == nil || log99.len() != largeCount {
 		t.Fatalf("large txnReadLog did not promote index: len=%d index=%v", log99.len(), log99.index != nil)
 	}
@@ -616,9 +615,9 @@ func TestParticipantStoreAmortizedGCAndStaleTxnReadsSweep(t *testing.T) {
 	g.mu.RLock()
 	remainingKeys := g.keyIdx.Len()
 	remainingKeyCap := cap(g.keyStates)
-	remainingReads := len(g.txnReads)
-	_, hasStaged := g.txnReads[stagedTxnID]
-	_, hasFresh := g.txnReads[freshTxnID]
+	remainingReads := g.txnReads.len()
+	_, hasStaged := g.txnReads.get(stagedTxnID)
+	_, hasFresh := g.txnReads.get(freshTxnID)
 	g.mu.RUnlock()
 
 	if remainingKeys != 0 || remainingKeyCap != 0 {
@@ -711,7 +710,7 @@ func TestParticipantStoreAmortizedGCTriggersOn1PCCommitRace(t *testing.T) {
 	}
 
 	g.mu.RLock()
-	remainingOrphans := len(g.txnReads)
+	remainingOrphans := g.txnReads.len()
 	g.mu.RUnlock()
 	if remainingOrphans != 0 {
 		t.Fatalf("1PC CommitSingleGroup did not sweep orphaned txnReads: remaining=%d", remainingOrphans)

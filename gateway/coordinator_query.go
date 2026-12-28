@@ -42,7 +42,7 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 	tables := tablesBuf[:0]
 	var seenInline [8]*sqlast.SelectStmt
 	seenCount := 0
-	var seenMap map[*sqlast.SelectStmt]bool
+	var seenOver []*sqlast.SelectStmt
 	var selectNode func(*sqlast.SelectStmt)
 	var setNode func(*sqlast.SetExpr)
 	var predicate func(*sqlast.Expr)
@@ -53,13 +53,6 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 		}
 	}
 	markSeen := func(s *sqlast.SelectStmt) bool {
-		if seenMap != nil {
-			if seenMap[s] {
-				return false
-			}
-			seenMap[s] = true
-			return true
-		}
 		for i := range seenCount {
 			if seenInline[i] == s {
 				return false
@@ -70,11 +63,10 @@ func coordinatorPhysicalTables(root *sqlast.SelectStmt) []string {
 			seenCount++
 			return true
 		}
-		seenMap = make(map[*sqlast.SelectStmt]bool, seenCount+4)
-		for i := range seenCount {
-			seenMap[seenInline[i]] = true
+		if slices.Contains(seenOver, s) {
+			return false
 		}
-		seenMap[s] = true
+		seenOver = append(seenOver, s)
 		return true
 	}
 	scalar = func(e *sqlast.ScalarExpr) {

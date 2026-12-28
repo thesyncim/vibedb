@@ -56,14 +56,17 @@ func (s *ReplicatedShardParticipantStore) StageWriteSet(
 }
 
 func collectWriteSet(writes distributedtxn.WriteSet) ([]distributedtxn.WriteIntent, error) {
-	intents := make([]distributedtxn.WriteIntent, 0, writes.Len())
+	var chunk intentChunk
+	chunk.intents = make([]distributedtxn.WriteIntent, 0, writes.Len())
 	err := writes.Range(func(w distributedtxn.WriteIntent) error {
-		intents = append(intents, distributedtxn.WriteIntent{
-			Op: w.Op, Key: bytes.Clone(w.Key), Value: bytes.Clone(w.Value), Times: cloneStatementTimes(w.Times),
-		})
+		chunk.add(w)
 		return nil
 	})
-	return intents, err
+	if err != nil {
+		return nil, err
+	}
+	chunk.seal()
+	return chunk.intents, nil
 }
 
 // intentChunk is a reusable bounded batch of cloned writes.
@@ -428,7 +431,7 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 	)
 	// Locked keys are checked once, below, not with every chunk.
 	g.mu.Lock()
-	reads := g.txnReads[txnID]
+	reads, _ := g.txnReads.get(txnID)
 	if reads != nil {
 		reads.noLockedChecks = true
 	}
@@ -484,7 +487,9 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 			}
 		}
 		g.mu.RUnlock()
-		batches, scopes, bits, meta, err := s.buildTargetMutations(snap, intents, nil, reads, preImages)
+		mutScratch := targetMutationScratchPool.Get()
+		defer targetMutationScratchPool.Put(mutScratch)
+		batches, scopes, bits, meta, err := s.buildTargetMutations(snap, intents, nil, reads, preImages, mutScratch)
 		if err != nil {
 			return err
 		}
@@ -530,7 +535,9 @@ func (s *ReplicatedShardParticipantStore) stageStreamed(
 			if len(keys) == 0 {
 				return nil
 			}
-			batches, scopes, bits, meta, err := s.buildTargetMutations(snap, nil, keys, reads, nil)
+			mutScratch := targetMutationScratchPool.Get()
+			defer targetMutationScratchPool.Put(mutScratch)
+			batches, scopes, bits, meta, err := s.buildTargetMutations(snap, nil, keys, reads, nil, mutScratch)
 			if err != nil {
 				return err
 			}
@@ -788,7 +795,7 @@ func (s *ReplicatedShardParticipantStore) validateReadChunk(
 		}
 		remote = append(remote, key)
 	}
-	reads := g.txnReads[txnID]
+	reads, _ := g.txnReads.get(txnID)
 	if reads != nil {
 		reads.lastAccess = s.nowNano()
 	}
@@ -801,12 +808,14 @@ func (s *ReplicatedShardParticipantStore) validateReadChunk(
 		return 0, ErrNoCatalog
 	}
 	validated := 0
+	mutScratch := targetMutationScratchPool.Get()
+	defer targetMutationScratchPool.Put(mutScratch)
 	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
 		route, err := s.resolveRoute(snap, groupID)
 		if err != nil {
 			return validated, err
 		}
-		batches, scopes, bits, meta, err := s.buildTargetMutations(snap, nil, remote, reads, nil)
+		batches, scopes, bits, meta, err := s.buildTargetMutations(snap, nil, remote, reads, nil, mutScratch)
 		if err != nil {
 			return validated, err
 		}

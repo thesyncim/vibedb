@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/distributedtxn"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/shardservice"
@@ -66,8 +67,10 @@ func (s *ReplicatedShardParticipantStore) recoverInteractiveRecords(
 	}
 	index := s.catalogIndexFor(snap)
 	state.groups = state.groups[:0]
-	for group := range index.routes {
-		state.groups = append(state.groups, group)
+	for _, slot := range index.routes.slots {
+		if slot.slot != 0 {
+			state.groups = append(state.groups, slot.id)
+		}
 	}
 	slices.Sort(state.groups)
 	var joined error
@@ -285,7 +288,7 @@ func (s *ReplicatedShardParticipantStore) settleOwner(ctx context.Context, group
 		return ownerSettle{retryAt: now + int64(s.recoveryInterval)}
 	}
 	retry := now + int64(s.recoveryInterval)
-	anchor, ok := s.catalogIndexFor(snap).groups[target.CoordinatorGroup]
+	anchor, ok := s.catalogIndexFor(snap).groups.Get(target.CoordinatorGroup[:])
 	if !ok {
 		s.ownerBackoff.wait(owner, now, retry)
 		return ownerSettle{retryAt: retry}
@@ -353,7 +356,7 @@ func (s *ReplicatedShardParticipantStore) settleIntentConflict(ctx context.Conte
 // holds at most about twice the owners still being waited on.
 type intentOwnerBackoff struct {
 	mu      sync.Mutex
-	until   map[distributedtxn.ID]int64
+	until   bytemap.Table[int64]
 	pruneAt int
 }
 
@@ -365,7 +368,7 @@ type intentOwnerBackoff struct {
 func (b *intentOwnerBackoff) claim(owner distributedtxn.ID, now, hold int64) (bool, int64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if until, ok := b.until[owner]; ok && now < until {
+	if until, ok := b.until.Get(owner[:]); ok && now < until {
 		return false, until
 	}
 	b.storeLocked(owner, now, now+hold)
@@ -376,7 +379,7 @@ func (b *intentOwnerBackoff) claim(owner distributedtxn.ID, now, hold int64) (bo
 func (b *intentOwnerBackoff) release(owner distributedtxn.ID) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.until, owner)
+	b.until.Delete(owner[:])
 }
 
 // wait defers owner's next record read from now until until.
@@ -387,18 +390,21 @@ func (b *intentOwnerBackoff) wait(owner distributedtxn.ID, now, until int64) {
 }
 
 func (b *intentOwnerBackoff) storeLocked(owner distributedtxn.ID, now, until int64) {
-	if b.until == nil {
-		b.until = make(map[distributedtxn.ID]int64)
-	}
-	if len(b.until) >= b.pruneAt {
-		for id, at := range b.until {
-			if at <= now {
-				delete(b.until, id)
-			}
+	if b.until.Len() >= b.pruneAt {
+		var next bytemap.Table[int64]
+		if b.until.Len() > 0 {
+			next.Reserve(b.until.Len())
+			b.until.Iterate(func(k []byte, at int64) bool {
+				if at > now {
+					next.Put(k, at)
+				}
+				return true
+			})
 		}
-		b.pruneAt = max(2*len(b.until), 64)
+		b.until = next
+		b.pruneAt = max(2*b.until.Len(), 64)
 	}
-	b.until[owner] = until
+	b.until.Put(owner[:], until)
 }
 
 // anchorTouch is one anchor group's share of the settling that rides on
@@ -414,36 +420,73 @@ type anchorTouch struct {
 	state  interactiveRecovery
 }
 
+type anchorTouchSlot struct {
+	id    uint64
+	touch *anchorTouch
+}
+
+type anchorTouchTable struct {
+	slots []anchorTouchSlot
+}
+
+func (t *anchorTouchTable) lookup(anchor uint64) *anchorTouch {
+	if t == nil || len(t.slots) == 0 {
+		return nil
+	}
+	mask := uint64(len(t.slots) - 1)
+	for at := participantHashU64(anchor) & mask; ; at = (at + 1) & mask {
+		s := t.slots[at]
+		if s.touch == nil {
+			return nil
+		}
+		if s.id == anchor {
+			return s.touch
+		}
+	}
+}
+
+func buildAnchorTouchTable(entries []anchorTouchSlot) *anchorTouchTable {
+	size := 16
+	for size < len(entries)*2 {
+		size <<= 1
+	}
+	slots := make([]anchorTouchSlot, size)
+	mask := uint64(size - 1)
+	for _, e := range entries {
+		at := participantHashU64(e.id) & mask
+		for slots[at].touch != nil {
+			at = (at + 1) & mask
+		}
+		slots[at] = e
+	}
+	return &anchorTouchTable{slots: slots}
+}
+
 // anchorTouches holds the touch state of every anchor group this gateway
 // has retired a record on. Reads use an immutable RCU snapshot so steady-state
 // record traffic takes no lock.
 type anchorTouches struct {
-	snap   atomic.Pointer[map[uint64]*anchorTouch]
+	snap   atomic.Pointer[anchorTouchTable]
 	mu     sync.Mutex
-	groups map[uint64]*anchorTouch
+	groups []anchorTouchSlot
 }
 
 func (t *anchorTouches) group(anchor uint64) *anchorTouch {
 	if snap := t.snap.Load(); snap != nil {
-		if touch := (*snap)[anchor]; touch != nil {
+		if touch := snap.lookup(anchor); touch != nil {
 			return touch
 		}
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if touch := t.groups[anchor]; touch != nil {
-		return touch
-	}
-	if t.groups == nil {
-		t.groups = make(map[uint64]*anchorTouch)
+	for i := range t.groups {
+		if t.groups[i].id == anchor {
+			return t.groups[i].touch
+		}
 	}
 	touch := &anchorTouch{}
-	t.groups[anchor] = touch
-	clone := make(map[uint64]*anchorTouch, len(t.groups))
-	for k, v := range t.groups {
-		clone[k] = v
-	}
-	t.snap.Store(&clone)
+	t.groups = append(t.groups, anchorTouchSlot{id: anchor, touch: touch})
+	t.snap.Store(buildAnchorTouchTable(t.groups))
 	return touch
 }
 

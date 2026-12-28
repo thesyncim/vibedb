@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"maps"
 	"sync"
 	"sync/atomic"
 
@@ -381,11 +380,69 @@ type replicatedIssuerGrantCache struct {
 	active uint64
 }
 
+type replicatedIssuerGrantSlot struct {
+	key   replicatedIssuerGrantCacheKey
+	grant ReplicatedIssuerLaneGrant
+	used  bool
+}
+
+type replicatedIssuerGrantTable struct {
+	slots []replicatedIssuerGrantSlot
+}
+
+func hashReplicatedIssuerGrantKey(k replicatedIssuerGrantCacheKey) uint64 {
+	h := binary.LittleEndian.Uint64(k.GrantDigest[0:8])
+	h ^= binary.LittleEndian.Uint64(k.Installation[0:8]) * 0x9e3779b97f4a7c15
+	h ^= k.Epoch * 0xbf58476d1ce4e5b9
+	h ^= uint64(k.LaneOrdinal) * 0x94d049bb133111eb
+	h ^= h >> 30
+	h *= 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	return h
+}
+
+func (t *replicatedIssuerGrantTable) get(k replicatedIssuerGrantCacheKey) (ReplicatedIssuerLaneGrant, bool) {
+	if t == nil || len(t.slots) == 0 {
+		return ReplicatedIssuerLaneGrant{}, false
+	}
+	mask := uint64(len(t.slots) - 1)
+	for at := hashReplicatedIssuerGrantKey(k) & mask; ; at = (at + 1) & mask {
+		s := t.slots[at]
+		if !s.used {
+			return ReplicatedIssuerLaneGrant{}, false
+		}
+		if s.key == k {
+			return s.grant, true
+		}
+	}
+}
+
+func buildReplicatedIssuerGrantTable(entries []replicatedIssuerGrantSlot) *replicatedIssuerGrantTable {
+	if len(entries) == 0 {
+		return nil
+	}
+	size := 16
+	for size < len(entries)*2 {
+		size <<= 1
+	}
+	slots := make([]replicatedIssuerGrantSlot, size)
+	mask := uint64(size - 1)
+	for _, e := range entries {
+		at := hashReplicatedIssuerGrantKey(e.key) & mask
+		for slots[at].used {
+			at = (at + 1) & mask
+		}
+		slots[at] = e
+	}
+	return &replicatedIssuerGrantTable{slots: slots}
+}
+
 type replicatedIssuerGrantCacheShard struct {
-	snap     atomic.Pointer[map[replicatedIssuerGrantCacheKey]ReplicatedIssuerLaneGrant]
+	snap     atomic.Pointer[replicatedIssuerGrantTable]
 	mu       sync.Mutex
-	entries  map[replicatedIssuerGrantCacheKey]ReplicatedIssuerLaneGrant
-	order    []replicatedIssuerGrantCacheKey
+	entries  []replicatedIssuerGrantSlot
 	next     int
 	capacity int
 	_        [64]byte // prevent cross-shard false sharing under concurrent RF3 writes
@@ -404,8 +461,7 @@ func newReplicatedIssuerGrantCache(capacity int) *replicatedIssuerGrantCache {
 			shardCapacity++
 		}
 		shard := &cache.shards[index]
-		shard.entries = make(map[replicatedIssuerGrantCacheKey]ReplicatedIssuerLaneGrant, shardCapacity)
-		shard.order = make([]replicatedIssuerGrantCacheKey, 0, shardCapacity)
+		shard.entries = make([]replicatedIssuerGrantSlot, 0, shardCapacity)
 		shard.capacity = shardCapacity
 	}
 	return cache
@@ -422,44 +478,34 @@ func (cache *replicatedIssuerGrantCache) put(grant ReplicatedIssuerLaneGrant) {
 	}
 	key := replicatedIssuerCacheKey(grant)
 	shard := cache.shard(key.GrantDigest)
-	if snap := shard.snap.Load(); snap != nil {
-		if _, exists := (*snap)[key]; exists {
-			return
-		}
+	if _, exists := shard.snap.Load().get(key); exists {
+		return
 	}
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
-	if _, exists := shard.entries[key]; exists {
-		return
+	for i := range shard.entries {
+		if shard.entries[i].key == key {
+			return
+		}
 	}
-	if len(shard.order) < shard.capacity {
-		shard.order = append(shard.order, key)
+	slot := replicatedIssuerGrantSlot{key: key, grant: grant, used: true}
+	if len(shard.entries) < shard.capacity {
+		shard.entries = append(shard.entries, slot)
 	} else {
-		delete(shard.entries, shard.order[shard.next])
-		shard.order[shard.next] = key
+		shard.entries[shard.next] = slot
 		shard.next++
 		if shard.next == shard.capacity {
 			shard.next = 0
 		}
 	}
-	shard.entries[key] = grant
-	cloned := make(map[replicatedIssuerGrantCacheKey]ReplicatedIssuerLaneGrant, len(shard.entries))
-	maps.Copy(cloned, shard.entries)
-	shard.snap.Store(&cloned)
+	shard.snap.Store(buildReplicatedIssuerGrantTable(shard.entries))
 }
 
 func (cache *replicatedIssuerGrantCache) get(reference ReplicatedIssuerReference) (ReplicatedIssuerLaneGrant, bool) {
 	if cache == nil || !validReplicatedIssuerReference(reference) {
 		return ReplicatedIssuerLaneGrant{}, false
 	}
-	key := replicatedIssuerGrantCacheKey(reference)
-	shard := cache.shard(key.GrantDigest)
-	snap := shard.snap.Load()
-	if snap == nil {
-		return ReplicatedIssuerLaneGrant{}, false
-	}
-	grant, found := (*snap)[key]
-	return grant, found
+	return cache.shard(reference.GrantDigest).snap.Load().get(replicatedIssuerGrantCacheKey(reference))
 }
 
 func (cache *replicatedIssuerGrantCache) shard(

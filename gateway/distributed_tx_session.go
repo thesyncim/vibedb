@@ -602,6 +602,45 @@ func runPointRead(compiled *query.Statement, doc []byte, args []any, opts query.
 	return cur, e, distributedTxQueryStats{shardsFanned: 1, pointLookup: true}, nil
 }
 
+type uint64SmallSet struct {
+	inline   [8]uint64
+	n        int
+	overflow []uint64
+}
+
+func (s *uint64SmallSet) add(v uint64) bool {
+	if s.overflow != nil {
+		for _, x := range s.overflow {
+			if x == v {
+				return false
+			}
+		}
+		s.overflow = append(s.overflow, v)
+		return true
+	}
+	for i := 0; i < s.n; i++ {
+		if s.inline[i] == v {
+			return false
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = v
+		s.n++
+		return true
+	}
+	s.overflow = make([]uint64, len(s.inline)+1, len(s.inline)*2)
+	copy(s.overflow, s.inline[:])
+	s.overflow[len(s.inline)] = v
+	return true
+}
+
+func (s *uint64SmallSet) len() int {
+	if s.overflow != nil {
+		return len(s.overflow)
+	}
+	return s.n
+}
+
 func (s *DistributedTxSession) queryPreparedIntoExec(
 	ctx context.Context,
 	compiled *query.Statement,
@@ -627,35 +666,49 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 	}
 	var tablesBuf [4]string
 	tables := collectSelectPhysicalTablesInto(tree, tablesBuf[:0])
-	var db store.Database
-	primaryTable := ""
-	var singleGroup uint64
-	var touchedGroups map[uint64]struct{}
-	addGroup := func(gid uint64) {
-		if touchedGroups != nil {
-			touchedGroups[gid] = struct{}{}
-			return
-		}
-		if singleGroup == 0 || singleGroup == gid {
-			singleGroup = gid
-			return
-		}
-		touchedGroups = make(map[uint64]struct{}, 4)
-		touchedGroups[singleGroup] = struct{}{}
-		touchedGroups[gid] = struct{}{}
-	}
-	groupCount := func() int {
-		if touchedGroups != nil {
-			return len(touchedGroups)
-		}
-		if singleGroup != 0 {
-			return 1
-		}
-		return 0
-	}
+	var touchedGroups uint64SmallSet
 	// Ranking depends on the entire transaction-visible corpus, even
 	// when a residual predicate selects a single primary key.
 	fullText := tree != nil && selectUsesFullText(tree)
+	if fullText && len(tables) == 1 && tree.With == nil && tree.Set == nil &&
+		len(tree.From) == 1 && tree.From[0].Kind == sqlast.RelationTable {
+		table := tables[0]
+		shards, shardErr := snap.tableShardsInto(table, nil)
+		if shardErr != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
+		}
+		for _, sh := range shards {
+			touchedGroups.add(sh.groupID)
+		}
+		tbl, buildErr := s.loadSearchCorpusTable(ctx, table, shards, execOpts)
+		if buildErr != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, buildErr
+		}
+		indexes := snap.Indexes(table)
+		for k := 0; k < indexes.Len(); k++ {
+			idx, _ := indexes.At(k)
+			if !idx.Ready() || idx.Flags&IndexTin == 0 {
+				continue
+			}
+			if _, err := tbl.CreateIndex(store.IndexDefinition{Name: idx.Name, Paths: idx.Paths[:idx.PathCount], Kind: store.IndexTin}); err != nil {
+				return query.Cursor{}, nil, distributedTxQueryStats{}, err
+			}
+		}
+		tblSnap, snapErr := tbl.Snapshot()
+		if snapErr != nil {
+			return query.Cursor{}, nil, distributedTxQueryStats{}, snapErr
+		}
+		exec := &query.Exec{Options: execOpts}
+		cursor, err := compiled.RunInto(exec, query.FromSnapshot(tblSnap), args)
+		if err != nil {
+			exec.Release()
+			return query.Cursor{}, nil, distributedTxQueryStats{}, err
+		}
+		return cursor, exec, distributedTxQueryStats{shardsFanned: touchedGroups.len()}, nil
+	}
+
+	var db store.Database
+	primaryTable := ""
 	pointLookup := false
 	for i, table := range tables {
 		if i == 0 {
@@ -672,7 +725,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
-				addGroup(groupID)
+				touchedGroups.add(groupID)
 				pointLookup = true
 				var keyBuf [replication.MaxMutationKeyBytes + 128]byte
 				key, _, keyErr := appendTableDistributedKey(keyBuf[:0], table, orderedKey)
@@ -701,7 +754,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 				return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
 			}
 			for _, sh := range shards {
-				addGroup(sh.groupID)
+				touchedGroups.add(sh.groupID)
 			}
 			if fullText {
 				err = s.loadSearchCorpus(ctx, table, shards, col, execOpts)
@@ -748,7 +801,7 @@ func (s *DistributedTxSession) queryPreparedIntoExec(
 		return query.Cursor{}, nil, distributedTxQueryStats{}, err
 	}
 	return cursor, exec, distributedTxQueryStats{
-		shardsFanned: groupCount(),
+		shardsFanned: touchedGroups.len(),
 		pointLookup:  pointLookup,
 	}, nil
 }
@@ -858,8 +911,9 @@ func exprHasSubquery(expr *sqlast.Expr) bool {
 }
 
 type searchCorpusScanState struct {
-	scratch distributedtxn.ScanScratch
-	cursor  distributedtxn.ScanCursor
+	scratch   distributedtxn.ScanScratch
+	cursor    distributedtxn.ScanCursor
+	prefixBuf [128]byte
 }
 
 var searchCorpusScanPool = memlife.NewPool(nil, func(st *searchCorpusScanState) bool {
@@ -868,14 +922,65 @@ var searchCorpusScanPool = memlife.NewPool(nil, func(st *searchCorpusScanState) 
 	return true
 })
 
+// loadSearchCorpusTable builds a query-local table directly through
+// store.Builder so full-text queries skip per-row storekey tree mutations.
+func (s *DistributedTxSession) loadSearchCorpusTable(ctx context.Context, table string, shards []distributedShardTarget, opts query.ExecOptions) (*store.Table, error) {
+	scanState := searchCorpusScanPool.Get()
+	defer searchCorpusScanPool.Put(scanState)
+	prefix := AppendDistributedTablePrefix(scanState.prefixBuf[:0], table)
+	scratch := &scanState.scratch
+	cursor := &scanState.cursor
+	builder, err := store.NewBuilder(store.Options{})
+	if err != nil {
+		return nil, err
+	}
+	var charged, sourceBytes int64
+	for _, sh := range shards {
+		cursor.Reset()
+		for {
+			keys, done, err := s.txn.ScanPrefixPage(ctx, sh.groupID, prefix, cursor, store.MaxChunkDocuments, scratch)
+			if err != nil {
+				return nil, wrapDistributedTxError(err)
+			}
+			if len(keys) > 0 {
+				values, found, err := s.txn.ReadBatchInto(ctx, sh.groupID, keys, scratch)
+				if err != nil {
+					return nil, wrapDistributedTxError(err)
+				}
+				for i, key := range keys {
+					if found[i] {
+						sourceBytes += int64(len(key) + len(values[i]))
+					}
+				}
+				if err := opts.Memory.RaiseOwned(&charged, sourceBytes); err != nil {
+					return nil, err
+				}
+				for i, key := range keys {
+					if found[i] && len(key) > len(prefix) {
+						if err := builder.Append(key[len(prefix):], values[i]); err != nil {
+							return nil, err
+						}
+					}
+				}
+			}
+			if done {
+				break
+			}
+		}
+	}
+	if builder.Len() == 0 {
+		return store.New(store.Options{})
+	}
+	return builder.Build()
+}
+
 // loadSearchCorpus copies one MVCC page directly into the query-local table.
 // The scan buffers may be reused immediately after UpdateTables returns.
 // Avoid rebuilding a persistent tree and a chunk for every visible document.
 func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table string, shards []distributedShardTarget, col *store.Table, opts query.ExecOptions) error {
-	var prefixBuf [128]byte
-	prefix := AppendDistributedTablePrefix(prefixBuf[:0], table)
 	scanState := searchCorpusScanPool.Get()
 	defer searchCorpusScanPool.Put(scanState)
+	prefix := AppendDistributedTablePrefix(scanState.prefixBuf[:0], table)
 	scratch := &scanState.scratch
 	cursor := &scanState.cursor
 	var charged, sourceBytes int64

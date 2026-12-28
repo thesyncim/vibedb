@@ -31,19 +31,22 @@ const pagedTargetPageBytes = maxTargetBatchEstimatedBytes - replicatedstate.Page
 // per relation, so no key spans pages. The split is a pure function of the
 // batches, so a retry rebuilds identical pages. A target that fits one
 // command returns it unchanged as the only page.
-func splitTargetPages(batches []replication.RelationMutationBatch) ([][]replication.RelationMutationBatch, error) {
-	total, bytes := 0, 0
-	fits := true
+func fitsSingleTargetPage(batches []replication.RelationMutationBatch) bool {
+	total, nbytes := 0, 0
 	for i := range batches {
 		if len(batches[i].Mutations) > replicatedstate.MaxDistinctMutations {
-			fits = false
+			return false
 		}
 		for _, mutation := range batches[i].Mutations {
-			bytes += estimatedMutationWireBytes(mutation)
+			nbytes += estimatedMutationWireBytes(mutation)
 		}
 		total += len(batches[i].Mutations)
 	}
-	if fits && total <= replication.MaxMutations && bytes <= maxTargetBatchEstimatedBytes {
+	return total <= replication.MaxMutations && nbytes <= maxTargetBatchEstimatedBytes
+}
+
+func splitTargetPages(batches []replication.RelationMutationBatch) ([][]replication.RelationMutationBatch, error) {
+	if fitsSingleTargetPage(batches) {
 		return [][]replication.RelationMutationBatch{batches}, nil
 	}
 	var pages [][]replication.RelationMutationBatch

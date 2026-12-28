@@ -136,7 +136,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 	if restart, ok := g.floorRestartLocked(cut); ok {
 		return restart, nil
 	}
-	if ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID {
+	if ks != nil && ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID {
 		if cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
 			return distributedtxn.ParticipantReadResult{
 				IntentConflict: true,
@@ -145,7 +145,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCC(
 			}, nil
 		}
 	}
-	if !ks.latestCommitted.IsEmpty() {
+	if ks != nil && !ks.latestCommitted.IsEmpty() {
 		decision := cut.Classify(ks.latestCommitted)
 		if decision == hlc.ReadUncertainRestart {
 			return distributedtxn.ParticipantReadResult{
@@ -327,7 +327,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatchInto(
 			results[idx] = restart
 			continue
 		}
-		if ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID &&
+		if ks != nil && ks.activeIntentTxn != 0 && ks.activeIntentTxn != readerTxnID &&
 			cut.Classify(ks.activeIntentTS) != hlc.ReadInvisible {
 			results[idx] = distributedtxn.ParticipantReadResult{
 				IntentConflict: true,
@@ -336,7 +336,7 @@ func (s *ReplicatedShardParticipantStore) ReadMVCCBatchInto(
 			}
 			continue
 		}
-		if !ks.latestCommitted.IsEmpty() {
+		if ks != nil && !ks.latestCommitted.IsEmpty() {
 			decision := cut.Classify(ks.latestCommitted)
 			if decision == hlc.ReadUncertainRestart {
 				results[idx] = distributedtxn.ParticipantReadResult{

@@ -82,7 +82,7 @@ func TestCatalogRequestLedgerTopologyAcceptsCertifiedRangeSplitWhileGenericPubli
 	if err = recovery.Pass(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	prior := recovery.ranges[split.Ranges[0].Identity]
+	prior, _ := recovery.ranges.Get(split.Ranges[0].Identity[:])
 	old := holder.current.Load()
 	prior.cursor.IssuerSequence = 9
 	installCatalogRefreshTestSnapshot(t, catalog, certified)
@@ -98,7 +98,7 @@ func TestCatalogRequestLedgerTopologyAcceptsCertifiedRangeSplitWhileGenericPubli
 	if err := recovery.passRange(t.Context(), DurableRequestRecoveryBackground, old, &old.Ranges[0]); err != nil {
 		t.Fatal(err)
 	}
-	if got := recovery.ranges[split.Ranges[0].Identity]; got.end != middle {
+	if got, _ := recovery.ranges.Get(split.Ranges[0].Identity[:]); got.end != middle {
 		t.Fatal("old pass restored pre-split bounds")
 	}
 	left, leftGeneration, leftOK := holder.Lookup(requestledger.LedgerHome{0x20})

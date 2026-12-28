@@ -477,10 +477,10 @@ func boolCompare(a, b bool) int {
 // markTxnWritesLocked flags the keys a staged transaction writes in its
 // read log, so its read spans exempt them as the shard does.
 func (g *replicatedParticipantGroup) markTxnWritesLocked(txnID uint64, intents []distributedtxn.WriteIntent) {
-	if txnID == 0 || g.txnReads == nil {
+	if txnID == 0 {
 		return
 	}
-	reads := g.txnReads[txnID]
+	reads, _ := g.txnReads.get(txnID)
 	if reads == nil {
 		return
 	}

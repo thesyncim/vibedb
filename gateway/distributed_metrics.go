@@ -182,19 +182,25 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 		return ErrDistributedMetrics
 	}
 	unique := make([]ReplicatedEndpoint, 0, len(endpoints))
-	seen := make(map[distributedMetricsNodeIdentity]int, len(endpoints))
+	findUnique := func(identity distributedMetricsNodeIdentity) int {
+		for i := range unique {
+			if unique[i].Node == identity.node && unique[i].NodeIncarnation == identity.incarnation {
+				return i
+			}
+		}
+		return -1
+	}
 	for _, endpoint := range endpoints {
 		if endpoint.Node == (rafttransport.NodeID{}) || endpoint.NodeIncarnation == 0 || endpoint.ControlAddress == "" {
 			return ErrDistributedMetrics
 		}
 		identity := distributedMetricsNodeIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
-		if prior, found := seen[identity]; found {
+		if prior := findUnique(identity); prior >= 0 {
 			if unique[prior].ControlAddress != endpoint.ControlAddress {
 				return ErrDistributedMetrics
 			}
 			continue
 		}
-		seen[identity] = len(unique)
 		unique = append(unique, endpoint)
 	}
 	if len(unique) > AbsoluteMaxDistributedMetricSamples {
@@ -203,20 +209,32 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 	metrics.mu.Lock()
 	defer metrics.mu.Unlock()
 	missing := 0
-	indices := make(map[distributedMetricsNodeIdentity]int, len(unique))
+	type nodeSlotIndex struct {
+		identity distributedMetricsNodeIdentity
+		index    int
+	}
+	indices := make([]nodeSlotIndex, 0, len(unique))
+	findSlot := func(identity distributedMetricsNodeIdentity) int {
+		for i := range indices {
+			if indices[i].identity == identity {
+				return indices[i].index
+			}
+		}
+		return -1
+	}
 	for index := range metrics.slots {
 		slot := metrics.slots[index]
 		if !slot.nodeAggregate {
 			continue
 		}
 		identity := distributedMetricsNodeIdentity{node: slot.node, incarnation: slot.nodeIncarnation}
-		if _, found := indices[identity]; !found {
-			indices[identity] = index
+		if findSlot(identity) < 0 {
+			indices = append(indices, nodeSlotIndex{identity: identity, index: index})
 		}
 	}
 	for _, endpoint := range unique {
 		identity := distributedMetricsNodeIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
-		if index, found := indices[identity]; found {
+		if index := findSlot(identity); index >= 0 {
 			if address := metrics.slots[index].controlAddress; address != "" && address != endpoint.ControlAddress {
 				return ErrDistributedMetrics
 			}
@@ -230,14 +248,14 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 	}
 	for _, endpoint := range unique {
 		identity := distributedMetricsNodeIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
-		index, found := indices[identity]
-		if !found {
+		index := findSlot(identity)
+		if index < 0 {
 			index = len(metrics.slots)
 			metrics.slots = append(metrics.slots, &distributedMetricsSlot{
 				node: endpoint.Node, nodeIncarnation: endpoint.NodeIncarnation,
 				controlAddress: endpoint.ControlAddress, nodeAggregate: true,
 			})
-			indices[identity] = index
+			indices = append(indices, nodeSlotIndex{identity: identity, index: index})
 			continue
 		}
 		if metrics.slots[index].controlAddress == "" {
@@ -257,7 +275,7 @@ func (metrics *DistributedMetrics) UpdateNodeAggregates(endpoints []ReplicatedEn
 	}
 	for _, endpoint := range unique {
 		identity := distributedMetricsNodeIdentity{node: endpoint.Node, incarnation: endpoint.NodeIncarnation}
-		active = append(active, indices[identity])
+		active = append(active, findSlot(identity))
 	}
 	slotsSnap := make([]*distributedMetricsSlot, len(metrics.slots))
 	copy(slotsSnap, metrics.slots)

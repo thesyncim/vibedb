@@ -22,16 +22,37 @@ var errStopTableScan = errors.New("gateway: table scan stopped")
 
 // clone detaches a visited row from the page that holds it.
 func (r distributedCandidateRow) clone() distributedCandidateRow {
-	key := bytes.Clone(r.key)
-	var pk []byte
+	off := len(r.key) - len(r.pk)
+	pkInKey := len(r.pk) > 0 && off >= 0 && bytes.Equal(r.key[off:], r.pk)
+	extraPK := 0
+	if len(r.pk) > 0 && !pkInKey {
+		extraPK = len(r.pk)
+	}
+	total := len(r.key) + extraPK + len(r.doc)
+	if total == 0 {
+		r.key, r.pk, r.doc = nil, nil, nil
+		return r
+	}
+	buf := make([]byte, total)
+	n := copy(buf, r.key)
+	var key, pk, doc []byte
+	if len(r.key) > 0 {
+		key = buf[:n:n]
+	}
 	if len(r.pk) > 0 {
-		if off := len(key) - len(r.pk); off >= 0 && bytes.Equal(key[off:], r.pk) {
+		if pkInKey {
 			pk = key[off:]
 		} else {
-			pk = bytes.Clone(r.pk)
+			pn := copy(buf[n:], r.pk)
+			pk = buf[n : n+pn : n+pn]
+			n += pn
 		}
 	}
-	r.key, r.pk, r.doc = key, pk, bytes.Clone(r.doc)
+	if len(r.doc) > 0 {
+		dn := copy(buf[n:], r.doc)
+		doc = buf[n : n+dn : n+dn]
+	}
+	r.key, r.pk, r.doc = key, pk, doc
 	return r
 }
 

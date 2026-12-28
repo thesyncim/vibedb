@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -108,6 +110,20 @@ func NewSchemaRolloutController(options SchemaRolloutControllerOptions) (*Schema
 		client: options.Client, workers: options.MaxConcurrent}, nil
 }
 
+func compareReplicaIdentity(a, b struct {
+	group  raftmember.GroupKey
+	member uint64
+	node   rafttransport.NodeID
+}) int {
+	if c := compareMembershipGrantGroup(a.group, b.group); c != 0 {
+		return c
+	}
+	if a.member != b.member {
+		return cmp.Compare(a.member, b.member)
+	}
+	return bytes.Compare(a.node[:], b.node[:])
+}
+
 func validateSchemaRolloutReplicaPlans(
 	id [32]byte, target *Snapshot, changes []schemaRolloutChange,
 	plans []SchemaRolloutReplicaPlan,
@@ -115,32 +131,41 @@ func validateSchemaRolloutReplicaPlans(
 	if id == ([32]byte{}) || target == nil || len(plans) != len(changes)*ServingReplicaCount {
 		return ErrSchemaRollout
 	}
-	changesByGroup := make(map[raftmember.GroupKey]schemaRolloutChange, len(changes))
-	for _, change := range changes {
-		changesByGroup[change.group] = change
+	sortedChanges := slices.Clone(changes)
+	slices.SortFunc(sortedChanges, func(a, b schemaRolloutChange) int {
+		return compareMembershipGrantGroup(a.group, b.group)
+	})
+	findChange := func(g raftmember.GroupKey) (schemaRolloutChange, bool) {
+		i, ok := slices.BinarySearchFunc(sortedChanges, g, func(c schemaRolloutChange, target raftmember.GroupKey) int {
+			return compareMembershipGrantGroup(c.group, target)
+		})
+		if !ok {
+			return schemaRolloutChange{}, false
+		}
+		return sortedChanges[i], true
 	}
-	type replicaIdentity struct {
+	type replicaIdentity = struct {
 		group  raftmember.GroupKey
 		member uint64
 		node   rafttransport.NodeID
 	}
 	descriptors := target.replicatedDescriptors()
-	want := make(map[replicaIdentity]struct{}, len(plans))
+	want := make([]replicaIdentity, 0, len(plans))
 	for _, descriptor := range descriptors {
-		if _, changed := changesByGroup[descriptor.Group]; !changed {
+		if _, changed := findChange(descriptor.Group); !changed {
 			continue
 		}
 		for _, replica := range descriptor.Replicas {
-			want[replicaIdentity{group: descriptor.Group, member: replica.Member,
-				node: replica.Node}] = struct{}{}
+			want = append(want, replicaIdentity{group: descriptor.Group, member: replica.Member, node: replica.Node})
 		}
 	}
-	seen := make(map[replicaIdentity]struct{}, len(plans))
+	slices.SortFunc(want, compareReplicaIdentity)
+	seen := make([]replicaIdentity, 0, len(plans))
 	for _, plan := range plans {
 		request := plan.Request
-		change, found := changesByGroup[request.Group]
+		change, found := findChange(request.Group)
 		identity := replicaIdentity{group: request.Group, member: plan.Member, node: plan.Node}
-		_, targetReplica := want[identity]
+		_, targetReplica := slices.BinarySearchFunc(want, identity, compareReplicaIdentity)
 		if !found || !targetReplica ||
 			request.Operation != id || request.Group != change.group ||
 			request.AllocationGeneration != change.allocation ||
@@ -152,17 +177,21 @@ func validateSchemaRolloutReplicaPlans(
 			sha256.Sum256(plan.Bundle) != request.BundleDigest {
 			return ErrSchemaRollout
 		}
-		if _, duplicate := seen[identity]; duplicate {
+		pos, duplicate := slices.BinarySearchFunc(seen, identity, compareReplicaIdentity)
+		if duplicate {
 			return ErrSchemaRollout
 		}
-		seen[identity] = struct{}{}
+		seen = slices.Insert(seen, pos, identity)
 	}
 	return nil
 }
 
 func schemaRolloutChangesFromPlans(plans []SchemaRolloutReplicaPlan) ([]schemaRolloutChange, error) {
-	byGroup := make(map[raftmember.GroupKey]schemaRolloutChange)
-	counts := make(map[raftmember.GroupKey]int)
+	type groupCount struct {
+		change schemaRolloutChange
+		count  int
+	}
+	var entries []groupCount
 	for _, plan := range plans {
 		request := plan.Request
 		change := schemaRolloutChange{group: request.Group,
@@ -171,22 +200,25 @@ func schemaRolloutChangesFromPlans(plans []SchemaRolloutReplicaPlan) ([]schemaRo
 			fromRelationManifestDigest: request.FromRelationManifestDigest,
 			toSchemaGeneration:         request.ToSchemaGeneration,
 			toRelationManifestDigest:   request.ToRelationManifestDigest}
-		if prior, found := byGroup[request.Group]; found && prior != change {
+		pos, found := slices.BinarySearchFunc(entries, request.Group, func(e groupCount, g raftmember.GroupKey) int {
+			return compareMembershipGrantGroup(e.change.group, g)
+		})
+		if found {
+			if entries[pos].change != change {
+				return nil, ErrSchemaRollout
+			}
+			entries[pos].count++
+			continue
+		}
+		entries = slices.Insert(entries, pos, groupCount{change: change, count: 1})
+	}
+	result := make([]schemaRolloutChange, 0, len(entries))
+	for i := range entries {
+		if entries[i].count != ServingReplicaCount {
 			return nil, ErrSchemaRollout
 		}
-		byGroup[request.Group] = change
-		counts[request.Group]++
+		result = append(result, entries[i].change)
 	}
-	result := make([]schemaRolloutChange, 0, len(byGroup))
-	for group, change := range byGroup {
-		if counts[group] != ServingReplicaCount {
-			return nil, ErrSchemaRollout
-		}
-		result = append(result, change)
-	}
-	slices.SortFunc(result, func(left, right schemaRolloutChange) int {
-		return compareMembershipGrantGroup(left.group, right.group)
-	})
 	return result, nil
 }
 
@@ -476,20 +508,26 @@ func (controller *SchemaRolloutController) activateReplicaGroups(
 	ctx context.Context, plans []SchemaRolloutReplicaPlan,
 	authorization schemainstall.Authorization,
 ) error {
-	groupIndexes := make(map[raftmember.GroupKey]int, len(plans)/ServingReplicaCount)
-	groups := make([][]int, 0, len(plans)/ServingReplicaCount)
+	type groupBucket struct {
+		group   raftmember.GroupKey
+		indices []int
+	}
+	groups := make([]groupBucket, 0, len(plans)/ServingReplicaCount)
 	for index := range plans {
 		group := plans[index].Request.Group
-		groupIndex, found := groupIndexes[group]
+		pos, found := slices.BinarySearchFunc(groups, group, func(b groupBucket, target raftmember.GroupKey) int {
+			return compareMembershipGrantGroup(b.group, target)
+		})
 		if !found {
-			groupIndex = len(groups)
-			groupIndexes[group] = groupIndex
-			groups = append(groups, make([]int, 0, ServingReplicaCount))
+			groups = slices.Insert(groups, pos, groupBucket{
+				group:   group,
+				indices: make([]int, 0, ServingReplicaCount),
+			})
 		}
-		groups[groupIndex] = append(groups[groupIndex], index)
+		groups[pos].indices = append(groups[pos].indices, index)
 	}
 	return controller.parallel(ctx, len(groups), func(workerCtx context.Context, groupIndex int) error {
-		for _, index := range groups[groupIndex] {
+		for _, index := range groups[groupIndex].indices {
 			plan := plans[index]
 			phaseErr := retrySchemaReplicaOutcome(workerCtx, func() error {
 				_, retryErr := controller.client.Activate(workerCtx, plan.Node, plan.Request, authorization)

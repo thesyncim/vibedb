@@ -173,7 +173,7 @@ func (e *Executor) planTransaction(
 	// Preserve the allocation-minimal inline lane: at most 64 statements use
 	// the original tiny linear grouping. Potentially wide plans promote lazily
 	// only after they prove they contain enough distinct targets.
-	var targetIndex map[transactionTargetKey]int
+	var targetIndex *transactionTargetIndex
 	budget := transactionPlanBudget{profile: profile}
 	for i := range queries {
 		query := &queries[i]
@@ -226,9 +226,9 @@ func (e *Executor) planTransaction(
 		}
 		if targetIndex == nil && len(queries) > distributedtxn.MaxInlineTargets &&
 			len(targets) >= 16 {
-			targetIndex = make(map[transactionTargetKey]int, max(capacity, len(targets)))
+			targetIndex = newTransactionTargetIndex(max(capacity, len(targets)))
 			for target := range targets {
-				targetIndex[transactionKey(targets[target].call.req)] = target
+				targetIndex.set(transactionKey(targets[target].call.req), target)
 			}
 		}
 	}
@@ -376,7 +376,7 @@ func appendBoundWriteTargets(
 
 func appendBoundWriteTargetsIndexed(
 	targets []transactionTarget,
-	targetIndex map[transactionTargetKey]int,
+	targetIndex *transactionTargetIndex,
 	baseCall shardCall,
 	query *Query,
 	bound *BoundWritePlan,
@@ -389,7 +389,7 @@ func appendBoundWriteTargetsIndexed(
 
 func appendBoundWriteTargetsBudgeted(
 	targets []transactionTarget,
-	targetIndex map[transactionTargetKey]int,
+	targetIndex *transactionTargetIndex,
 	baseCall shardCall,
 	query *Query,
 	bound *BoundWritePlan,
@@ -493,9 +493,114 @@ func transactionKey(request *shardservice.ShardRequest) transactionTargetKey {
 	}
 }
 
+type transactionTargetSlot struct {
+	key  transactionTargetKey
+	idx  int
+	used bool
+}
+
+type transactionTargetIndex struct {
+	slots []transactionTargetSlot
+	count int
+}
+
+func newTransactionTargetIndex(hint int) *transactionTargetIndex {
+	size := 32
+	for size < hint*2 {
+		size <<= 1
+	}
+	return &transactionTargetIndex{slots: make([]transactionTargetSlot, size)}
+}
+
+func hashTransactionTargetKey(k transactionTargetKey) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := range len(k.distribution) {
+		h ^= uint64(k.distribution[i])
+		h *= prime64
+	}
+	h ^= 0xff
+	h *= prime64
+	for i := range len(k.shard) {
+		h ^= uint64(k.shard[i])
+		h *= prime64
+	}
+	h ^= uint64(k.routingVersion)
+	h *= prime64
+	h ^= uint64(k.allocationGeneration)
+	h *= prime64
+	h ^= uint64(k.ownershipEpoch)
+	h *= prime64
+	return h
+}
+
+func (idx *transactionTargetIndex) len() int {
+	if idx == nil {
+		return 0
+	}
+	return idx.count
+}
+
+func (idx *transactionTargetIndex) get(k transactionTargetKey) (int, bool) {
+	if idx == nil || len(idx.slots) == 0 {
+		return 0, false
+	}
+	mask := uint64(len(idx.slots) - 1)
+	for at := hashTransactionTargetKey(k) & mask; ; at = (at + 1) & mask {
+		s := idx.slots[at]
+		if !s.used {
+			return 0, false
+		}
+		if s.key == k {
+			return s.idx, true
+		}
+	}
+}
+
+func (idx *transactionTargetIndex) grow() {
+	size := 32
+	if len(idx.slots) > 0 {
+		size = len(idx.slots) * 2
+	}
+	old := idx.slots
+	idx.slots = make([]transactionTargetSlot, size)
+	mask := uint64(size - 1)
+	for _, s := range old {
+		if !s.used {
+			continue
+		}
+		at := hashTransactionTargetKey(s.key) & mask
+		for idx.slots[at].used {
+			at = (at + 1) & mask
+		}
+		idx.slots[at] = s
+	}
+}
+
+func (idx *transactionTargetIndex) set(k transactionTargetKey, v int) {
+	if len(idx.slots) == 0 || (idx.count+1)*4 > len(idx.slots)*3 {
+		idx.grow()
+	}
+	mask := uint64(len(idx.slots) - 1)
+	for at := hashTransactionTargetKey(k) & mask; ; at = (at + 1) & mask {
+		if !idx.slots[at].used {
+			idx.slots[at] = transactionTargetSlot{key: k, idx: v, used: true}
+			idx.count++
+			return
+		}
+		if idx.slots[at].key == k {
+			idx.slots[at].idx = v
+			return
+		}
+	}
+}
+
 func appendTransactionStatementIndexed(
 	targets []transactionTarget,
-	byTarget map[transactionTargetKey]int,
+	byTarget *transactionTargetIndex,
 	call shardCall,
 	statement shardservice.MutationStatement,
 ) ([]transactionTarget, error) {
@@ -504,7 +609,7 @@ func appendTransactionStatementIndexed(
 
 func appendTransactionStatementBudgeted(
 	targets []transactionTarget,
-	byTarget map[transactionTargetKey]int,
+	byTarget *transactionTargetIndex,
 	call shardCall,
 	statement shardservice.MutationStatement,
 	budget *transactionPlanBudget,
@@ -512,7 +617,7 @@ func appendTransactionStatementBudgeted(
 	targetIndex := -1
 	key := transactionKey(call.req)
 	if byTarget != nil {
-		if found, ok := byTarget[key]; ok {
+		if found, ok := byTarget.get(key); ok {
 			targetIndex = found
 		}
 	} else {
@@ -537,7 +642,7 @@ func appendTransactionStatementBudgeted(
 		})
 		targetIndex = len(targets) - 1
 		if byTarget != nil {
-			byTarget[key] = targetIndex
+			byTarget.set(key, targetIndex)
 		}
 	}
 	target := &targets[targetIndex]

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
 
@@ -225,8 +226,16 @@ func (authority *ReplicatedCatalogAuthority) PutScalingIntent(ctx context.Contex
 		if readErr != nil {
 			return readErr
 		}
-		for activeID := range activeGatewayDrains {
-			if activeID != intent.ID {
+		if activeGatewayDrains != nil && activeGatewayDrains.Len() > 0 {
+			var conflict bool
+			activeGatewayDrains.Iterate(func(key []byte) bool {
+				if len(key) != 32 || [32]byte(key) != intent.ID {
+					conflict = true
+					return false
+				}
+				return true
+			})
+			if conflict {
 				return errors.Join(ErrScalingState, ErrConcurrentFrontendDrain)
 			}
 		}
@@ -349,7 +358,7 @@ func (authority *ReplicatedCatalogAuthority) PutScalingIntent(ctx context.Contex
 // release an unfinished decommission intent.
 func (authority *ReplicatedCatalogAuthority) activeGatewayFrontendDrainIDs(
 	ctx context.Context,
-) (map[[32]byte]struct{}, error) {
+) (*bytemap.Set, error) {
 	if authority == nil || ctx == nil {
 		return nil, ErrInvalidScalingMetadata
 	}
@@ -366,12 +375,12 @@ func (authority *ReplicatedCatalogAuthority) activeGatewayFrontendDrainIDs(
 // precisely the intents it evaluated.
 func (authority *ReplicatedCatalogAuthority) activeGatewayFrontendDrainIDsAt(
 	ctx context.Context, directoryResult ReplicatedPointResult,
-) (map[[32]byte]struct{}, error) {
+) (*bytemap.Set, error) {
 	if authority == nil || ctx == nil {
 		return nil, ErrInvalidScalingMetadata
 	}
 	if !directoryResult.Found {
-		return map[[32]byte]struct{}{}, nil
+		return nil, nil
 	}
 	entries, err := openScalingIDDirectory(directoryResult.Value, scalingIntentDirectoryDocumentID[:], maxScalingIntentDirectoryBytes, MaxScalingIntents)
 	if err != nil {
@@ -392,8 +401,8 @@ func (authority *ReplicatedCatalogAuthority) activeGatewayFrontendDrainIDsAt(
 
 func (authority *ReplicatedCatalogAuthority) gatewayFrontendDrainIDs(
 	ctx context.Context, intents []ScalingIntent,
-) (map[[32]byte]struct{}, error) {
-	active := make(map[[32]byte]struct{})
+) (*bytemap.Set, error) {
+	var active bytemap.Set
 	for _, intent := range intents {
 		if intent.State >= ScalingComplete || intent.Request.Kind != ScalingDecommission ||
 			!intent.Request.Drain.Valid() {
@@ -418,9 +427,9 @@ func (authority *ReplicatedCatalogAuthority) gatewayFrontendDrainIDs(
 		if drainID == ([32]byte{}) {
 			return nil, ErrScalingIdentity
 		}
-		active[drainID] = struct{}{}
+		active.Add(drainID[:])
 	}
-	return active, nil
+	return &active, nil
 }
 
 func sameScalingIntentImmutable(left, right ScalingIntent) bool {

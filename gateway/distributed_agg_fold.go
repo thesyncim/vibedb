@@ -14,23 +14,55 @@ import (
 	"github.com/thesyncim/vibejson/x/byteview"
 )
 
-func (t *PartialAggTable) addBig(idx int, v *big.Int) {
-	if t.bigVals == nil {
-		t.bigVals = make(map[int]*big.Int)
+func (t *PartialAggTable) bigVal(idx int) (*big.Int, bool) {
+	for i := range t.bigVals {
+		if t.bigVals[i].idx == idx {
+			return t.bigVals[i].val, true
+		}
 	}
-	if cur, ok := t.bigVals[idx]; ok {
+	return nil, false
+}
+
+func (t *PartialAggTable) deleteBig(idx int) {
+	for i := range t.bigVals {
+		if t.bigVals[i].idx == idx {
+			last := len(t.bigVals) - 1
+			t.bigVals[i] = t.bigVals[last]
+			t.bigVals[last] = aggBigEntry{}
+			t.bigVals = t.bigVals[:last]
+			return
+		}
+	}
+}
+
+func (t *PartialAggTable) cellVal(idx int) query.Cell {
+	for i := range t.cellVals {
+		if t.cellVals[i].idx == idx {
+			return t.cellVals[i].val
+		}
+	}
+	return query.Cell{}
+}
+
+func (t *PartialAggTable) addBig(idx int, v *big.Int) {
+	if cur, ok := t.bigVal(idx); ok {
 		cur.Add(cur, v)
 	} else {
-		t.bigVals[idx] = new(big.Int).Set(v)
+		t.bigVals = append(t.bigVals, aggBigEntry{idx: idx, val: new(big.Int).Set(v)})
 	}
 	t.hasBig = true
 }
 
 func (t *PartialAggTable) setCell(idx int, c query.Cell) {
-	if t.cellVals == nil {
-		t.cellVals = make(map[int]query.Cell)
+	owned := t.ownArena.own(c)
+	for i := range t.cellVals {
+		if t.cellVals[i].idx == idx {
+			t.cellVals[i].val = owned
+			t.hasCell = true
+			return
+		}
 	}
-	t.cellVals[idx] = t.ownArena.own(c)
+	t.cellVals = append(t.cellVals, aggCellEntry{idx: idx, val: owned})
 	t.hasCell = true
 }
 
@@ -99,8 +131,9 @@ func (t *PartialAggTable) foldCellSum(idx int, c *query.Cell, isFloat8 bool) err
 	if f, ok := cellAsFloat64(c); ok {
 		if fl&aggFlagFloat == 0 {
 			if fl&aggFlagBig != 0 {
-				t.aggF64[idx], _ = new(big.Float).SetInt(t.bigVals[idx]).Float64()
-				delete(t.bigVals, idx)
+				bv, _ := t.bigVal(idx)
+				t.aggF64[idx], _ = new(big.Float).SetInt(bv).Float64()
+				t.deleteBig(idx)
 				fl &^= aggFlagBig
 			} else if fl&aggFlagHasValue != 0 {
 				t.aggF64[idx] = float64(t.aggInt[idx])
@@ -155,7 +188,7 @@ func (t *PartialAggTable) foldCellExtreme(idx int, c *query.Cell, isMax bool) {
 		return
 	}
 	if fl&aggFlagCell != 0 {
-		cur = t.cellVals[idx]
+		cur = t.cellVal(idx)
 	} else if fl&aggFlagFloat != 0 {
 		cur = query.FloatSpellingCell(t.aggF64[idx], nil)
 	} else {
@@ -525,7 +558,8 @@ func (t *PartialAggTable) finishInto(dst *colwire.Rows, emitPartial bool) error 
 				idx := g*nAgg + a
 				fl := t.aggFlags[idx]
 				if fl&aggFlagBig != 0 {
-					col[g] = t.spellBigInt(t.bigVals[idx])
+					bv, _ := t.bigVal(idx)
+					col[g] = t.spellBigInt(bv)
 				} else {
 					col[g] = query.Int64Cell(t.aggInt[idx])
 				}
@@ -541,7 +575,7 @@ func (t *PartialAggTable) finishInto(dst *colwire.Rows, emitPartial bool) error 
 				if fl&aggFlagHasValue == 0 {
 					col[g] = query.NullCell()
 				} else if fl&aggFlagCell != 0 {
-					col[g] = t.cellVals[idx]
+					col[g] = t.cellVal(idx)
 				} else if fl&aggFlagFloat != 0 {
 					col[g] = t.spellFloat64(t.aggF64[idx])
 				} else {
@@ -559,7 +593,8 @@ func (t *PartialAggTable) finishInto(dst *colwire.Rows, emitPartial bool) error 
 				fl := t.aggFlags[idx]
 				var avg float64
 				if fl&aggFlagBig != 0 {
-					numF, _ := new(big.Float).SetInt(t.bigVals[idx]).Float64()
+					bv, _ := t.bigVal(idx)
+					numF, _ := new(big.Float).SetInt(bv).Float64()
 					avg = numF / float64(cnt)
 				} else if fl&aggFlagFloat != 0 {
 					avg = t.aggF64[idx] / float64(cnt)
@@ -582,7 +617,8 @@ func (t *PartialAggTable) emitNumericCell(idx int) query.Cell {
 		return query.NullCell()
 	}
 	if fl&aggFlagBig != 0 {
-		return t.spellBigInt(t.bigVals[idx])
+		bv, _ := t.bigVal(idx)
+		return t.spellBigInt(bv)
 	}
 	if fl&aggFlagFloat != 0 {
 		return t.spellFloat64(t.aggF64[idx])

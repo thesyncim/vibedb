@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"slices"
 	"strconv"
 
 	"github.com/thesyncim/vibedb/distribution"
@@ -49,20 +50,54 @@ func (t *coordinatorConstraintTable) set(table string, c distribution.BoundConst
 // boundaries that would change which rows the inner statement selects.
 func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any) (coordinatorConstraintTable, error) {
 	var result coordinatorConstraintTable
-	bases := make(map[*sqlast.SelectStmt]int)
-	aliases := make(map[*sqlast.SelectStmt][]string)
+	type baseEntry struct {
+		stmt *sqlast.SelectStmt
+		base int
+	}
+	type aliasEntry struct {
+		stmt *sqlast.SelectStmt
+		cols []string
+	}
+	var bases []baseEntry
+	var aliases []aliasEntry
+	lookupBase := func(s *sqlast.SelectStmt) (int, bool) {
+		for i := range bases {
+			if bases[i].stmt == s {
+				return bases[i].base, true
+			}
+		}
+		return 0, false
+	}
+	lookupAlias := func(s *sqlast.SelectStmt) []string {
+		for i := range aliases {
+			if aliases[i].stmt == s {
+				return aliases[i].cols
+			}
+		}
+		return nil
+	}
 	var index func(*sqlast.SelectStmt, int)
 	index = func(s *sqlast.SelectStmt, base int) {
 		if s == nil {
 			return
 		}
-		if _, ok := bases[s]; ok {
+		if _, ok := lookupBase(s); ok {
 			return
 		}
-		bases[s] = base
+		bases = append(bases, baseEntry{stmt: s, base: base})
 		if s.With != nil {
 			for _, cte := range s.With.CTEs {
-				aliases[cte.Query] = cte.Columns
+				updated := false
+				for i := range aliases {
+					if aliases[i].stmt == cte.Query {
+						aliases[i].cols = cte.Columns
+						updated = true
+						break
+					}
+				}
+				if !updated {
+					aliases = append(aliases, aliasEntry{stmt: cte.Query, cols: cte.Columns})
+				}
 				index(cte.Query, base+cte.Query.ParamBase)
 			}
 		}
@@ -73,7 +108,7 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 		}
 	}
 	index(root, 0)
-	active := make(map[*sqlast.SelectStmt]bool)
+	var active []*sqlast.SelectStmt
 	var visit func(*sqlast.SelectStmt, []coordinatorPredicate) error
 	add := func(table string, predicates []coordinatorPredicate) error {
 		placement, _, _, ok := snap.plannerTableFor(table)
@@ -106,7 +141,7 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 		if s == nil {
 			return nil
 		}
-		if active[s] {
+		if slices.Contains(active, s) {
 			// Set leaves and recursive iterations can require different source sets.
 			// Keep their union complete until a leaf-specific lineage proof is present.
 			for _, table := range coordinatorPhysicalTables(s) {
@@ -117,15 +152,16 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 			return nil
 		}
 		if s.Set != nil {
-			active[s] = true
-			defer delete(active, s)
+			active = append(active, s)
+			defer func() { active = active[:len(active)-1] }()
 			var walk func(*sqlast.SetExpr) error
 			walk = func(e *sqlast.SetExpr) error {
 				if e == nil {
 					return nil
 				}
 				if e.Select != nil {
-					index(e.Select, bases[s]+e.Select.ParamBase)
+					sb, _ := lookupBase(s)
+					index(e.Select, sb+e.Select.ParamBase)
 					if err := visit(e.Select, nil); err != nil {
 						return err
 					}
@@ -139,10 +175,11 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 			}
 			return walk(s.Set.Root)
 		}
-		active[s] = true
-		defer delete(active, s)
+		active = append(active, s)
+		defer func() { active = active[:len(active)-1] }()
+		sb, _ := lookupBase(s)
 		predicates := append([]coordinatorPredicate(nil), inherited...)
-		predicates = append(predicates, coordinatorPredicate{s.Where, bases[s]})
+		predicates = append(predicates, coordinatorPredicate{s.Where, sb})
 		if s.Correlation != nil {
 			predicates = nil
 		} else if implied := coordinatorImpliedConstantPredicates(s, predicates, args); len(implied) > 0 {
@@ -172,9 +209,10 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 			}
 			var pushed []coordinatorPredicate
 			if coordinatorTransparentProjection(ref.Query) {
+				refAliases := lookupAlias(ref.Query)
 				for _, p := range mapped {
 					translated := coordinatorMapPredicate(p.expr, 0, func(path *sqlast.PathExpr) *sqlast.PathExpr {
-						return coordinatorProjectionPath(ref.Query, aliases[ref.Query], path)
+						return coordinatorProjectionPath(ref.Query, refAliases, path)
 					})
 					if translated != nil {
 						pushed = append(pushed, coordinatorPredicate{translated, 0})
@@ -189,7 +227,7 @@ func (snap *Snapshot) coordinatorConstraints(root *sqlast.SelectStmt, args []any
 		// read those of FROM whole. They retain their own WHERE predicates;
 		// outer correlations remain unbound.
 		return sqlast.EachSubquery(s, func(q *sqlast.SelectStmt) error {
-			index(q, bases[s]+q.ParamBase)
+			index(q, sb+q.ParamBase)
 			return visit(q, nil)
 		})
 	}

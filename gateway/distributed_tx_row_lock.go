@@ -71,6 +71,48 @@ func (ld *lockedTableDocs) put(pk []byte, doc []byte) {
 	ld.docs = append(ld.docs, doc)
 }
 
+type groupKeyBatch struct {
+	groupID uint64
+	keys    [][]byte
+}
+
+type groupKeyBatches struct {
+	items []groupKeyBatch
+}
+
+func (b *groupKeyBatches) index(groupID uint64) int {
+	for i := range b.items {
+		if b.items[i].groupID == groupID {
+			return i
+		}
+	}
+	return -1
+}
+
+func (b *groupKeyBatches) append(groupID uint64, key []byte) bool {
+	if idx := b.index(groupID); idx >= 0 {
+		b.items[idx].keys = append(b.items[idx].keys, key)
+		return false
+	}
+	b.items = append(b.items, groupKeyBatch{groupID: groupID, keys: [][]byte{key}})
+	return true
+}
+
+func (b *groupKeyBatches) appendAll(groupID uint64, keys [][]byte) {
+	if idx := b.index(groupID); idx >= 0 {
+		b.items[idx].keys = append(b.items[idx].keys, keys...)
+		return
+	}
+	b.items = append(b.items, groupKeyBatch{groupID: groupID, keys: append([][]byte(nil), keys...)})
+}
+
+func (b *groupKeyBatches) keys(groupID uint64) [][]byte {
+	if idx := b.index(groupID); idx >= 0 {
+		return b.items[idx].keys
+	}
+	return nil
+}
+
 // QueryPreparedLocked executes a prepared locking SELECT (... FOR UPDATE /
 // FOR NO KEY UPDATE / FOR SHARE / FOR KEY SHARE [OF tables] [NOWAIT | SKIP LOCKED])
 // inside the active interactive distributed transaction, always acquiring
@@ -333,7 +375,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	tables := collectSelectPhysicalTables(tree)
 	var initDB store.Database
 	primaryTable := ""
-	touchedGroups := make(map[uint64]struct{}, 4)
+	var touchedGroups uint64SmallSet
 	pointLookup := false
 	var tableIdx bytemap.Table[uint32]
 	if len(tables) > 0 {
@@ -362,7 +404,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				if routeErr != nil {
 					return query.Cursor{}, nil, distributedTxQueryStats{}, routeErr
 				}
-				touchedGroups[groupID] = struct{}{}
+				touchedGroups.add(groupID)
 				pointLookup = true
 				key, _, keyErr := encodeTableDistributedKey(table, orderedKey)
 				if keyErr != nil {
@@ -388,7 +430,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 			return query.Cursor{}, nil, distributedTxQueryStats{}, shardErr
 		}
 		for _, sh := range shards {
-			touchedGroups[sh.groupID] = struct{}{}
+			touchedGroups.add(sh.groupID)
 		}
 		scanErr := s.forEachTableRow(ctx, snap, table, func(r distributedCandidateRow) error {
 			r = r.clone()
@@ -517,10 +559,10 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	// Track final surviving locked rows per locked table.
 	finalLockedDocs := make([]lockedTableDocs, len(tables))
 	// Track all newly acquired keys across groups in this statement for clean rollback on error.
-	stmtAcquiredByGroup := make(map[uint64][][]byte)
+	var stmtAcquiredByGroup groupKeyBatches
 	rollbackStmtLocks := func() {
-		for gid, keys := range stmtAcquiredByGroup {
-			_ = s.txn.ReleaseRowLocksSince(context.WithoutCancel(ctx), lockCheckpoint, gid, keys)
+		for _, item := range stmtAcquiredByGroup.items {
+			_ = s.txn.ReleaseRowLocksSince(context.WithoutCancel(ctx), lockCheckpoint, item.groupID, item.keys)
 		}
 	}
 
@@ -613,16 +655,21 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					keys    [][]byte
 					seen    bytemap.Set
 				}
-				grpMap := make(map[uint64]*grpBatch)
+				var grpBatches []grpBatch
 				var groupIDs []uint64
+				findBatch := func(gid uint64) *grpBatch {
+					for i := range grpBatches {
+						if grpBatches[i].groupID == gid {
+							return &grpBatches[i]
+						}
+					}
+					grpBatches = append(grpBatches, grpBatch{groupID: gid})
+					groupIDs = append(groupIDs, gid)
+					return &grpBatches[len(grpBatches)-1]
+				}
 				for _, tuple := range chunk {
 					for _, ref := range tuple {
-						gb := grpMap[ref.groupID]
-						if gb == nil {
-							gb = &grpBatch{groupID: ref.groupID}
-							grpMap[ref.groupID] = gb
-							groupIDs = append(groupIDs, ref.groupID)
-						}
+						gb := findBatch(ref.groupID)
 						if gb.seen.Add(ref.key) {
 							gb.keys = append(gb.keys, ref.key)
 						}
@@ -632,7 +679,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 
 				var acquiredSet bytemap.Set
 				for _, gid := range groupIDs {
-					gb := grpMap[gid]
+					gb := findBatch(gid)
 					res, acqErr := s.txn.AcquireRowLocks(ctx, gid, gb.keys, strength, distributedtxn.RowLockWaitSkipLocked, 0)
 					if acqErr != nil {
 						rollbackStmtLocks()
@@ -641,19 +688,16 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					for idx, k := range gb.keys {
 						if res.Acquired(idx) {
 							acquiredSet.Add(k)
-							stmtAcquiredByGroup[gid] = append(stmtAcquiredByGroup[gid], k)
+							stmtAcquiredByGroup.append(gid, k)
 						}
 					}
 				}
 
 				// Walk chunk candidates in ORDER BY order; keep surviving acquired rows up to needRows,
 				// releasing any partially-acquired or surplus over-fetched locks!
-				var surplusByGroup map[uint64][][]byte
+				var surplusByGroup groupKeyBatches
 				addSurplus := func(gid uint64, k []byte) {
-					if surplusByGroup == nil {
-						surplusByGroup = make(map[uint64][][]byte)
-					}
-					surplusByGroup[gid] = append(surplusByGroup[gid], k)
+					surplusByGroup.append(gid, k)
 				}
 
 				for _, tuple := range chunk {
@@ -719,15 +763,15 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				}
 
 				// Release any surplus or predicate-rejected locks that aren't held by a surviving row.
-				for gid, keys := range surplusByGroup {
+				for _, item := range surplusByGroup.items {
 					var toRelease [][]byte
-					for _, k := range keys {
+					for _, k := range item.keys {
 						if !keptKeySet.Has(k) {
 							toRelease = append(toRelease, k)
 						}
 					}
 					if len(toRelease) > 0 {
-						_ = s.txn.ReleaseRowLocksSince(ctx, lockCheckpoint, gid, toRelease)
+						_ = s.txn.ReleaseRowLocksSince(ctx, lockCheckpoint, item.groupID, toRelease)
 					}
 				}
 			}
@@ -750,7 +794,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				candPos = batchEnd
 
 				// Group unique keys by shard groupID in canonical ascending order to avoid deadlocks.
-				grpKeysMap := make(map[uint64][][]byte)
+				var grpKeys groupKeyBatches
 				var seenKey bytemap.Set
 				var groupIDs []uint64
 				var batchRefs []lockedKeyRef
@@ -760,22 +804,21 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 							continue
 						}
 						batchRefs = append(batchRefs, ref)
-						if _, exists := grpKeysMap[ref.groupID]; !exists {
+						if grpKeys.append(ref.groupID, ref.key) {
 							groupIDs = append(groupIDs, ref.groupID)
 						}
-						grpKeysMap[ref.groupID] = append(grpKeysMap[ref.groupID], ref.key)
 					}
 				}
 				slices.Sort(groupIDs)
 
 				for _, gid := range groupIDs {
-					keys := grpKeysMap[gid]
+					keys := grpKeys.keys(gid)
 					slices.SortFunc(keys, bytes.Compare)
 					if _, acqErr := s.txn.AcquireRowLocks(ctx, gid, keys, strength, waitMode, s.lockTimeout); acqErr != nil {
 						rollbackStmtLocks()
 						return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(acqErr)
 					}
-					stmtAcquiredByGroup[gid] = append(stmtAcquiredByGroup[gid], keys...)
+					stmtAcquiredByGroup.appendAll(gid, keys)
 				}
 
 				freshDocs, freshFound, changed, maxTS, refErr := refreshLockedKeys(batchRefs)
@@ -793,7 +836,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 				}
 
 				var keptInRound bytemap.Set
-				var rejectedByGroup map[uint64][][]byte
+				var rejectedByGroup groupKeyBatches
 				for _, tuple := range batch {
 					if changed {
 						ok, reevalErr := reevalCandidate(tuple, freshDocs)
@@ -803,10 +846,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 						}
 						if !ok {
 							for _, ref := range tuple {
-								if rejectedByGroup == nil {
-									rejectedByGroup = make(map[uint64][][]byte)
-								}
-								rejectedByGroup[ref.groupID] = append(rejectedByGroup[ref.groupID], ref.key)
+								rejectedByGroup.append(ref.groupID, ref.key)
 							}
 							continue
 						}
@@ -822,15 +862,15 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 						s.recordLockedPreimage(ref.groupID, ref.key, found, doc)
 					}
 				}
-				for gid, keys := range rejectedByGroup {
+				for _, item := range rejectedByGroup.items {
 					var toRelease [][]byte
-					for _, k := range keys {
+					for _, k := range item.keys {
 						if !keptInRound.Has(k) {
 							toRelease = append(toRelease, k)
 						}
 					}
 					if len(toRelease) > 0 {
-						_ = s.txn.ReleaseRowLocksSince(ctx, lockCheckpoint, gid, toRelease)
+						_ = s.txn.ReleaseRowLocksSince(ctx, lockCheckpoint, item.groupID, toRelease)
 					}
 				}
 				if needRows <= 0 {
@@ -876,7 +916,7 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 		return query.Cursor{}, nil, distributedTxQueryStats{}, runErr
 	}
 	return cursor, exec, distributedTxQueryStats{
-		shardsFanned: len(touchedGroups),
+		shardsFanned: touchedGroups.len(),
 		pointLookup:  pointLookup,
 	}, nil
 }

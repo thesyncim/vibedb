@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"errors"
 	"math"
@@ -33,16 +35,48 @@ type schemaDDLReplicaKey struct {
 	member uint64
 }
 
-func buildSchemaDDLReplicaWant(descriptors []ReplicatedShardDescriptor, dist distribution.DistributionName) map[schemaDDLReplicaKey]int {
-	want := make(map[schemaDDLReplicaKey]int)
+type schemaDDLReplicaWantEntry struct {
+	key  schemaDDLReplicaKey
+	idx  int
+	seen bool
+}
+
+func compareSchemaDDLReplicaKey(a, b schemaDDLReplicaKey) int {
+	if c := compareMembershipGrantGroup(a.group, b.group); c != 0 {
+		return c
+	}
+	if c := bytes.Compare(a.node[:], b.node[:]); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.member, b.member)
+}
+
+func buildSchemaDDLReplicaWant(descriptors []ReplicatedShardDescriptor, dist distribution.DistributionName) []schemaDDLReplicaWantEntry {
+	var want []schemaDDLReplicaWantEntry
 	for i, d := range descriptors {
 		if d.Distribution == dist {
 			for _, replica := range d.Replicas {
-				want[schemaDDLReplicaKey{d.Group, replica.Node, replica.Member}] = i
+				want = append(want, schemaDDLReplicaWantEntry{
+					key: schemaDDLReplicaKey{d.Group, replica.Node, replica.Member},
+					idx: i,
+				})
 			}
 		}
 	}
+	slices.SortFunc(want, func(a, b schemaDDLReplicaWantEntry) int {
+		return compareSchemaDDLReplicaKey(a.key, b.key)
+	})
 	return want
+}
+
+func lookupSchemaDDLReplicaWant(want []schemaDDLReplicaWantEntry, key schemaDDLReplicaKey) (int, bool) {
+	pos, ok := slices.BinarySearchFunc(want, key, func(e schemaDDLReplicaWantEntry, k schemaDDLReplicaKey) int {
+		return compareSchemaDDLReplicaKey(e.key, k)
+	})
+	if !ok {
+		return -1, false
+	}
+	return pos, true
 }
 
 func findReplicatedTableProfile(profiles []ReplicatedTableProfile, table string) (ReplicatedTableProfile, bool) {
@@ -112,19 +146,23 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 			return nil, nil, ErrSchemaRollout
 		}
 	}
-	seen := make(map[schemaDDLReplicaKey]bool, len(builds))
-	groupCuts := make(map[raftmember.GroupKey]sqldriver.ReplicatedSchemaTargetProof)
+	type groupCutEntry struct {
+		group raftmember.GroupKey
+		proof sqldriver.ReplicatedSchemaTargetProof
+	}
+	var groupCuts []groupCutEntry
 	var logical replication.Digest
 	var finalRelations []sqldriver.ReplicatedShardRelationIdentity
 	sqlDigest := sha256.Sum256([]byte(sql))
 	for _, build := range builds {
 		r := build.Request
 		key := schemaDDLReplicaKey{r.Group, build.Node, build.Member}
-		i, found := want[key]
-		if !found || seen[key] {
+		pos, found := lookupSchemaDDLReplicaWant(want, key)
+		if !found || want[pos].seen {
 			return nil, nil, ErrSchemaRollout
 		}
-		seen[key] = true
+		want[pos].seen = true
+		i := want[pos].idx
 		before := sourceDescriptors[i]
 		if _, err := schemainstall.BuildRequestDigest(r); err != nil || r.Operation != operation || r.SQLBytes != uint64(len(sql)) || r.SQLDigest != sqlDigest ||
 			r.AllocationGeneration != before.AllocationGeneration || r.FromSchemaGeneration != before.Command.SchemaGeneration || r.FromRelationManifestDigest != replication.Digest(before.Command.RelationManifestDigest) ||
@@ -138,11 +176,18 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 			continue
 		}
 		proof := build.Target.Proof
-		if prior, exists := groupCuts[r.Group]; exists && (prior.SourceApplied != proof.SourceApplied || prior.ApplyContract != proof.ApplyContract ||
-			prior.Catalog.RelationManifestDigest != proof.Catalog.RelationManifestDigest || prior.Relations.TotalRows != proof.Relations.TotalRows) {
-			return nil, nil, ErrSchemaRollout
+		gcPos, exists := slices.BinarySearchFunc(groupCuts, r.Group, func(e groupCutEntry, g raftmember.GroupKey) int {
+			return compareMembershipGrantGroup(e.group, g)
+		})
+		if exists {
+			prior := groupCuts[gcPos].proof
+			if prior.SourceApplied != proof.SourceApplied || prior.ApplyContract != proof.ApplyContract ||
+				prior.Catalog.RelationManifestDigest != proof.Catalog.RelationManifestDigest || prior.Relations.TotalRows != proof.Relations.TotalRows {
+				return nil, nil, ErrSchemaRollout
+			}
+		} else {
+			groupCuts = slices.Insert(groupCuts, gcPos, groupCutEntry{group: r.Group, proof: proof})
 		}
-		groupCuts[r.Group] = proof
 		description, err := sqldriver.DescribeReplicatedSchemaCatalogImage(build.Target.Catalog)
 		if err != nil {
 			return nil, nil, err
@@ -188,7 +233,8 @@ func BuildReplicatedSchemaDDLPlan(current *Snapshot, operation [32]byte, table, 
 	for _, build := range builds {
 		// Derive against the specific group. A node/member pair can occur in
 		// several groups on one multigroup node and is not globally unique.
-		before := sourceDescriptors[want[schemaDDLReplicaKey{build.Request.Group, build.Node, build.Member}]]
+		pos, _ := lookupSchemaDDLReplicaWant(want, schemaDDLReplicaKey{build.Request.Group, build.Node, build.Member})
+		before := sourceDescriptors[want[pos].idx]
 		proof := build.Target.Proof
 		plans = append(plans, SchemaRolloutReplicaPlan{Node: build.Node, Member: build.Member, Bundle: slices.Clone(build.Target.Catalog),
 			Request: schemainstall.Request{Operation: operation, Group: before.Group, AllocationGeneration: before.AllocationGeneration,
@@ -250,11 +296,11 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	}
 	// A single ordinary source descriptor means this is not the repair cut.
 	for _, build := range builds {
-		i, ok := want[schemaDDLReplicaKey{build.Request.Group, build.Node, build.Member}]
+		pos, ok := lookupSchemaDDLReplicaWant(want, schemaDDLReplicaKey{build.Request.Group, build.Node, build.Member})
 		if !ok {
 			return nil, false, ErrSchemaRollout
 		}
-		if build.Request.FromSchemaGeneration == descriptors[i].Command.SchemaGeneration {
+		if build.Request.FromSchemaGeneration == descriptors[want[pos].idx].Command.SchemaGeneration {
 			return nil, false, nil
 		}
 	}
@@ -282,18 +328,18 @@ func ReconcileAppliedReplicatedSchemaDDLCatalog(current *Snapshot, operation [32
 	if !ok {
 		return nil, true, ErrSchemaRollout
 	}
-	seen := make(map[schemaDDLReplicaKey]bool, len(builds))
 	sqlDigest := sha256.Sum256([]byte(sql))
 	var logical replication.Digest
 	var finalRelations []sqldriver.ReplicatedShardRelationIdentity
 	for _, build := range builds {
 		r := build.Request
 		key := schemaDDLReplicaKey{r.Group, build.Node, build.Member}
-		i, ok := want[key]
-		if !ok || seen[key] {
+		pos, ok := lookupSchemaDDLReplicaWant(want, key)
+		if !ok || want[pos].seen {
 			return nil, true, ErrSchemaRollout
 		}
-		seen[key] = true
+		want[pos].seen = true
+		i := want[pos].idx
 		currentDescriptor := descriptors[i]
 		proof := build.Target.Proof
 		if _, err := schemainstall.BuildRequestDigest(r); err != nil || r.Operation != operation ||
