@@ -165,7 +165,7 @@ func WriteClusterCatalogDrainAck(writer io.Writer, ack ClusterCatalogDrainAck) e
 	if err != nil {
 		return err
 	}
-	return writeCatalogDrainFull(writer, raw)
+	return writeFull(writer, raw)
 }
 
 func ReadClusterCatalogDrainAck(reader io.Reader) (ClusterCatalogDrainAck, error) {
@@ -234,7 +234,7 @@ func clusterCatalogDrainCertificateProof(
 	return proof
 }
 
-func writeCatalogDrainFull(writer io.Writer, raw []byte) error {
+func writeFull(writer io.Writer, raw []byte) error {
 	for len(raw) != 0 {
 		written, err := writer.Write(raw)
 		if err != nil {
@@ -465,7 +465,7 @@ func (client *ClusterCatalogDrainClient) collectOne(
 	} else if err = connection.SetWriteDeadline(deadline); err != nil {
 		return rafttransport.PeerIdentity{}, ClusterCatalogDrainAck{}, err
 	}
-	if err = writeCatalogDrainFull(connection, encoded); err != nil {
+	if err = writeFull(connection, encoded); err != nil {
 		return rafttransport.PeerIdentity{}, ClusterCatalogDrainAck{}, err
 	}
 	if deadline := boundedCatalogDrainDeadline(ctx, client.readDeadline()); deadline.IsZero() {

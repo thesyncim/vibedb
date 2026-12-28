@@ -456,56 +456,10 @@ func (st *sessionDDLState) firstDependentShadowView(target string) (string, bool
 }
 
 func (st *sessionDDLState) dependentOrdinaryShadowViews(target string) ([]string, string) {
-	if len(st.viewEntries) == 0 {
-		return nil, ""
-	}
-	var out []string
-	var seen []bool
-	var matDep string
-	for i := range st.viewEntries {
+	return dependentOrdinaryViews(len(st.viewEntries), target, func(i int) (driver.ViewInfo, bool) {
 		e := &st.viewEntries[i]
-		if e.flags&ddlViewShadow == 0 || e.info.Name == target {
-			continue
-		}
-		read, err := sqlast.Parse(e.info.Query)
-		if err != nil || !slices.Contains(coordinatorPhysicalTables(read), target) {
-			continue
-		}
-		if e.info.Materialized {
-			if matDep == "" || e.info.Name < matDep {
-				matDep = e.info.Name
-			}
-			continue
-		}
-		if seen == nil {
-			seen = make([]bool, len(st.viewEntries))
-		}
-		seen[i] = true
-		out = append(out, e.info.Name)
-	}
-	for head := 0; head < len(out); head++ {
-		cur := out[head]
-		for i := range st.viewEntries {
-			e := &st.viewEntries[i]
-			if e.flags&ddlViewShadow == 0 || e.info.Name == target || seen[i] {
-				continue
-			}
-			read, err := sqlast.Parse(e.info.Query)
-			if err != nil || !slices.Contains(coordinatorPhysicalTables(read), cur) {
-				continue
-			}
-			if e.info.Materialized {
-				if matDep == "" || e.info.Name < matDep {
-					matDep = e.info.Name
-				}
-				continue
-			}
-			seen[i] = true
-			out = append(out, e.info.Name)
-		}
-	}
-	slices.Sort(out)
-	return out, matDep
+		return e.info, e.flags&ddlViewShadow != 0
+	})
 }
 
 func (st *sessionDDLState) clone() *sessionDDLState {

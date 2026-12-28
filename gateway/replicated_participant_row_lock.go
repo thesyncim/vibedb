@@ -236,58 +236,27 @@ func (s *ReplicatedShardParticipantStore) AcquireRowLocks(
 	var acquiredSoFar [][]byte
 
 	for start := 0; start < len(req.Keys); start += shardservice.MaxReplicatedRowLockKeys {
-		end := min(start+shardservice.MaxReplicatedRowLockKeys, len(req.Keys))
-		chunk := req.Keys[start:end]
-
-		var (
-			chunkRes shardservice.ReplicatedRowLockResultValue
-			chunkErr error
-		)
-		for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
-			route, routeErr := s.resolveRoute(snap, groupID)
-			if routeErr != nil {
-				chunkErr = routeErr
-				break
-			}
-			wireKeys, encErr := s.encodeRowLockKeys(snap, chunk)
-			if encErr != nil {
-				chunkErr = encErr
-				break
-			}
-			resVal, _, rpcErr := s.executor.RowLock(authCtx, route, capNeeded, shardservice.ReplicatedRowLockRequest{
-				Action:        shardservice.RowLockActionAcquire,
-				OwnerID:       ownerID,
-				OwnerTS:       wireOwnerTS,
-				OwnerTag:      txnID,
-				Strength:      wireStrength,
-				WaitMode:      wireWaitMode,
-				HasPriorLocks: req.HasPriorLocks || len(acquiredSoFar) > 0,
-				LeaseTTLMs:    wireLeaseMs,
-				WaitTimeoutMs: wireWaitMs,
-				Keys:          wireKeys,
-			})
-			if rpcErr != nil {
-				if next, ok := s.maybeRefresh(authCtx, snap, rpcErr); ok {
-					snap = next
-					continue
+		chunk := req.Keys[start:min(start+shardservice.MaxReplicatedRowLockKeys, len(req.Keys))]
+		chunkRes, rpcErr := s.doRowLockWithRetry(authCtx, snap, groupID, capNeeded, shardservice.ReplicatedRowLockRequest{
+			Action:        shardservice.RowLockActionAcquire,
+			OwnerID:       ownerID,
+			OwnerTS:       wireOwnerTS,
+			OwnerTag:      txnID,
+			Strength:      wireStrength,
+			WaitMode:      wireWaitMode,
+			HasPriorLocks: req.HasPriorLocks || len(acquiredSoFar) > 0,
+			LeaseTTLMs:    wireLeaseMs,
+			WaitTimeoutMs: wireWaitMs,
+		}, chunk)
+		if rpcErr != nil {
+			chunkErr := mapReplicatedRowLockError(rpcErr)
+			if holder, tag, ok := replicatedRowLockHolder(rpcErr); ok {
+				if tag != 0 && s.deriveTxnID(tag) == holder {
+					chunkErr = &distributedtxn.RowLockHolderError{Local: tag, Err: chunkErr}
+				} else {
+					chunkErr = &distributedtxn.RowLockHolderError{Remote: holder, Err: chunkErr}
 				}
-				chunkErr = mapReplicatedRowLockError(rpcErr)
-				if holder, tag, ok := replicatedRowLockHolder(rpcErr); ok {
-					if tag != 0 && s.deriveTxnID(tag) == holder {
-						// The holder's ID re-derives from its tag under this
-						// gateway's salt: it is a transaction of ours.
-						chunkErr = &distributedtxn.RowLockHolderError{Local: tag, Err: chunkErr}
-					} else {
-						chunkErr = &distributedtxn.RowLockHolderError{Remote: holder, Err: chunkErr}
-					}
-				}
-				break
 			}
-			chunkRes = resVal
-			chunkErr = nil
-			break
-		}
-		if chunkErr != nil {
 			if len(acquiredSoFar) > 0 {
 				_ = s.ReleaseRowLocks(context.WithoutCancel(ctx), groupID, txnID, acquiredSoFar)
 			}
@@ -313,6 +282,39 @@ func (s *ReplicatedShardParticipantStore) AcquireRowLocks(
 		AcquiredCount: totalAcquired,
 		AcquiredMask:  bitmap,
 	}, nil
+}
+
+func (s *ReplicatedShardParticipantStore) doRowLockWithRetry(
+	ctx context.Context,
+	snap *Snapshot,
+	groupID uint64,
+	cap serviceauthz.Capability,
+	req shardservice.ReplicatedRowLockRequest,
+	chunk [][]byte,
+) (shardservice.ReplicatedRowLockResultValue, error) {
+	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
+		route, routeErr := s.resolveRoute(snap, groupID)
+		if routeErr != nil {
+			return shardservice.ReplicatedRowLockResultValue{}, routeErr
+		}
+		if chunk != nil {
+			wireKeys, encErr := s.encodeRowLockKeys(snap, chunk)
+			if encErr != nil {
+				return shardservice.ReplicatedRowLockResultValue{}, encErr
+			}
+			req.Keys = wireKeys
+		}
+		resVal, _, rpcErr := s.executor.RowLock(ctx, route, cap, req)
+		if rpcErr == nil {
+			return resVal, nil
+		}
+		if next, ok := s.maybeRefresh(ctx, snap, rpcErr); ok {
+			snap = next
+			continue
+		}
+		return shardservice.ReplicatedRowLockResultValue{}, rpcErr
+	}
+	return shardservice.ReplicatedRowLockResultValue{}, ErrStaleGeneration
 }
 
 // ReleaseRowLocks implements distributedtxn.ParticipantRowLocker via native Op-18 RPCs.
@@ -349,38 +351,12 @@ func (s *ReplicatedShardParticipantStore) ReleaseRowLocks(
 	}
 
 	for start := 0; start < len(keys); start += shardservice.MaxReplicatedRowLockKeys {
-		end := min(start+shardservice.MaxReplicatedRowLockKeys, len(keys))
-		chunk := keys[start:end]
-		var chunkErr error
-		for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
-			route, routeErr := s.resolveRoute(snap, groupID)
-			if routeErr != nil {
-				chunkErr = routeErr
-				break
-			}
-			wireKeys, encErr := s.encodeRowLockKeys(snap, chunk)
-			if encErr != nil {
-				chunkErr = encErr
-				break
-			}
-			_, _, rpcErr := s.executor.RowLock(releaseCtx, route, serviceauthz.CapabilityDataWrite, shardservice.ReplicatedRowLockRequest{
-				Action:  shardservice.RowLockActionRelease,
-				OwnerID: ownerID,
-				Keys:    wireKeys,
-			})
-			if rpcErr == nil {
-				chunkErr = nil
-				break
-			}
-			if next, ok := s.maybeRefresh(releaseCtx, snap, rpcErr); ok {
-				snap = next
-				continue
-			}
-			chunkErr = rpcErr
-			break
-		}
-		if chunkErr != nil {
-			return chunkErr
+		chunk := keys[start:min(start+shardservice.MaxReplicatedRowLockKeys, len(keys))]
+		if _, err := s.doRowLockWithRetry(releaseCtx, snap, groupID, serviceauthz.CapabilityDataWrite, shardservice.ReplicatedRowLockRequest{
+			Action:  shardservice.RowLockActionRelease,
+			OwnerID: ownerID,
+		}, chunk); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -407,28 +383,12 @@ func (s *ReplicatedShardParticipantStore) RenewRowLocks(
 	if leaseTTL <= 0 {
 		leaseTTL = distributedtxn.DefaultRowLockLeaseTTL
 	}
-	ownerID := shardservice.RowLockOwnerID(s.deriveTxnID(txnID))
-	wireLeaseMs := durationToMillisUint32(leaseTTL)
-	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
-		route, routeErr := s.resolveRoute(snap, groupID)
-		if routeErr != nil {
-			return false, routeErr
-		}
-		resVal, _, rpcErr := s.executor.RowLock(authCtx, route, serviceauthz.CapabilityDataWrite, shardservice.ReplicatedRowLockRequest{
-			Action:     shardservice.RowLockActionRenew,
-			OwnerID:    ownerID,
-			LeaseTTLMs: wireLeaseMs,
-		})
-		if rpcErr == nil {
-			return resVal.OwnerActive, nil
-		}
-		if next, ok := s.maybeRefresh(authCtx, snap, rpcErr); ok {
-			snap = next
-			continue
-		}
-		return false, rpcErr
-	}
-	return false, ErrStaleGeneration
+	resVal, err := s.doRowLockWithRetry(authCtx, snap, groupID, serviceauthz.CapabilityDataWrite, shardservice.ReplicatedRowLockRequest{
+		Action:     shardservice.RowLockActionRenew,
+		OwnerID:    shardservice.RowLockOwnerID(s.deriveTxnID(txnID)),
+		LeaseTTLMs: durationToMillisUint32(leaseTTL),
+	}, nil)
+	return resVal.OwnerActive, err
 }
 
 // VerifyRowLocks implements distributedtxn.ParticipantRowLocker via native Op-18 RPCs.
@@ -450,71 +410,22 @@ func (s *ReplicatedShardParticipantStore) VerifyRowLocks(
 		return distributedtxn.RowLockResult{}, ErrNoCatalog
 	}
 	ownerID := shardservice.RowLockOwnerID(s.deriveTxnID(txnID))
+	req := shardservice.ReplicatedRowLockRequest{Action: shardservice.RowLockActionVerify, OwnerID: ownerID}
+	if len(keys) == 0 {
+		resVal, err := s.doRowLockWithRetry(authCtx, snap, groupID, serviceauthz.CapabilityDataRead, req, nil)
+		if err != nil {
+			return distributedtxn.RowLockResult{}, err
+		}
+		return distributedtxn.RowLockResult{OwnerActive: resVal.OwnerActive, Term: resVal.Term}, nil
+	}
+
 	bitmap := make([]byte, (len(keys)+7)/8)
 	totalVerified := 0
 	ownerActive := true
 	var lastTerm uint64
-
-	if len(keys) == 0 {
-		for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
-			route, routeErr := s.resolveRoute(snap, groupID)
-			if routeErr != nil {
-				return distributedtxn.RowLockResult{}, routeErr
-			}
-			resVal, _, rpcErr := s.executor.RowLock(authCtx, route, serviceauthz.CapabilityDataRead, shardservice.ReplicatedRowLockRequest{
-				Action:  shardservice.RowLockActionVerify,
-				OwnerID: ownerID,
-			})
-			if rpcErr == nil {
-				return distributedtxn.RowLockResult{
-					OwnerActive: resVal.OwnerActive,
-					Term:        resVal.Term,
-				}, nil
-			}
-			if next, ok := s.maybeRefresh(authCtx, snap, rpcErr); ok {
-				snap = next
-				continue
-			}
-			return distributedtxn.RowLockResult{}, rpcErr
-		}
-		return distributedtxn.RowLockResult{}, ErrStaleGeneration
-	}
-
 	for start := 0; start < len(keys); start += shardservice.MaxReplicatedRowLockKeys {
-		end := min(start+shardservice.MaxReplicatedRowLockKeys, len(keys))
-		chunk := keys[start:end]
-		var (
-			chunkRes shardservice.ReplicatedRowLockResultValue
-			chunkErr error
-		)
-		for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
-			route, routeErr := s.resolveRoute(snap, groupID)
-			if routeErr != nil {
-				chunkErr = routeErr
-				break
-			}
-			wireKeys, encErr := s.encodeRowLockKeys(snap, chunk)
-			if encErr != nil {
-				chunkErr = encErr
-				break
-			}
-			resVal, _, rpcErr := s.executor.RowLock(authCtx, route, serviceauthz.CapabilityDataRead, shardservice.ReplicatedRowLockRequest{
-				Action:  shardservice.RowLockActionVerify,
-				OwnerID: ownerID,
-				Keys:    wireKeys,
-			})
-			if rpcErr == nil {
-				chunkRes = resVal
-				chunkErr = nil
-				break
-			}
-			if next, ok := s.maybeRefresh(authCtx, snap, rpcErr); ok {
-				snap = next
-				continue
-			}
-			chunkErr = rpcErr
-			break
-		}
+		chunk := keys[start:min(start+shardservice.MaxReplicatedRowLockKeys, len(keys))]
+		chunkRes, chunkErr := s.doRowLockWithRetry(authCtx, snap, groupID, serviceauthz.CapabilityDataRead, req, chunk)
 		if chunkErr != nil {
 			return distributedtxn.RowLockResult{}, chunkErr
 		}
@@ -565,23 +476,9 @@ func (s *ReplicatedShardParticipantStore) releaseOwnerLocks(
 	groupID uint64,
 	ownerID shardservice.RowLockOwnerID,
 ) error {
-	for attempt := 0; attempt <= defaultMaxRetries; attempt++ {
-		route, routeErr := s.resolveRoute(snap, groupID)
-		if routeErr != nil {
-			return routeErr
-		}
-		_, _, rpcErr := s.executor.RowLock(releaseCtx, route, serviceauthz.CapabilityDataWrite, shardservice.ReplicatedRowLockRequest{
-			Action:  shardservice.RowLockActionRelease,
-			OwnerID: ownerID,
-		})
-		if rpcErr == nil {
-			return nil
-		}
-		if next, ok := s.maybeRefresh(releaseCtx, snap, rpcErr); ok {
-			snap = next
-			continue
-		}
-		return rpcErr
-	}
-	return ErrStaleGeneration
+	_, err := s.doRowLockWithRetry(releaseCtx, snap, groupID, serviceauthz.CapabilityDataWrite, shardservice.ReplicatedRowLockRequest{
+		Action:  shardservice.RowLockActionRelease,
+		OwnerID: ownerID,
+	}, nil)
+	return err
 }

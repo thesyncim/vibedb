@@ -43,17 +43,7 @@ func (s *DistributedTxSession) execDeleteRows(
 		// the last row: foreign key actions, AFTER ROW triggers, RETURNING.
 		keepDeleted = actions || len(snap.referencingForeignKeys(table)) != 0
 	)
-	remove := func(row distributedCandidateRow) error {
-		if actions {
-			if _, err := constraints.BeforeImages(nil, row.doc, sqlast.TriggerDelete, maxDocBytes); err != nil {
-				return err
-			}
-		}
-		if len(globalIndexes) > 0 {
-			if err := s.stageGlobalIndexDelete(ctx, table, globalIndexes, row.doc, &gidxWS); err != nil {
-				return err
-			}
-		}
+	deleteRow := func(row distributedCandidateRow) error {
 		if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
 			return wrapDistributedTxError(err)
 		}
@@ -68,6 +58,19 @@ func (s *DistributedTxSession) execDeleteRows(
 		}
 		affected++
 		return nil
+	}
+	remove := func(row distributedCandidateRow) error {
+		if actions {
+			if _, err := constraints.BeforeImages(nil, row.doc, sqlast.TriggerDelete, maxDocBytes); err != nil {
+				return err
+			}
+		}
+		if len(globalIndexes) > 0 {
+			if err := s.stageGlobalIndexDelete(ctx, table, globalIndexes, row.doc, &gidxWS); err != nil {
+				return err
+			}
+		}
+		return deleteRow(row)
 	}
 	deleteAll := func(matched []distributedCandidateRow, given bool) error {
 		if len(globalIndexes) == 0 || len(matched) <= 1 {
@@ -87,20 +90,9 @@ func (s *DistributedTxSession) execDeleteRows(
 			return err
 		}
 		for i := range matched {
-			row := matched[i]
-			if err := s.txn.Delete(ctx, row.groupID, row.key); err != nil {
-				return wrapDistributedTxError(err)
+			if err := deleteRow(matched[i]); err != nil {
+				return err
 			}
-			if keepDeleted || wantReturning {
-				doc := bytes.Clone(row.doc)
-				if keepDeleted {
-					deletedDocs = append(deletedDocs, doc)
-				}
-				if wantReturning {
-					returningDocs = append(returningDocs, doc)
-				}
-			}
-			affected++
 		}
 		return nil
 	}

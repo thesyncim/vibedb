@@ -151,7 +151,7 @@ func installGatewayIssuerStore(path string, raw []byte) error {
 	if err != nil {
 		return err
 	}
-	if err = writeGatewayIssuerFull(file, raw); err == nil {
+	if err = writeFull(file, raw); err == nil {
 		err = file.Sync()
 	}
 	err = errors.Join(err, file.Close())
@@ -352,18 +352,4 @@ func gatewayIssuerGrantAuthenticator(secret replication.Digest, grant GatewayIss
 	innerSum := sha256.Sum256(inner[:])
 	copy(outer[sha256.BlockSize:], innerSum[:])
 	return sha256.Sum256(outer[:])
-}
-
-func writeGatewayIssuerFull(writer io.Writer, raw []byte) error {
-	for len(raw) != 0 {
-		written, err := writer.Write(raw)
-		if err != nil {
-			return err
-		}
-		if written <= 0 || written > len(raw) {
-			return io.ErrShortWrite
-		}
-		raw = raw[written:]
-	}
-	return nil
 }

@@ -241,6 +241,13 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			}
 			g.mu.Unlock()
 		}
+		settleStage := func() {
+			if priorUnknown {
+				retainStaged()
+			} else {
+				abortLocalStage()
+			}
+		}
 		if len(pages) > 1 {
 			// The write set exceeds one command: stage it page by page. Every
 			// command binds the page chain's root, not one page's digest.
@@ -296,35 +303,11 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 					continue
 				}
 				if isReplicatedRowLockRefusal(propErr) {
-					if priorUnknown {
-						g.mu.Lock()
-						g.stagedTxns[txnID] = &replicatedStagedTxn{
-							txnID:     txnID,
-							commitTS:  commitTS,
-							stagedRPC: true,
-							intents:   intents,
-							preImages: preImages,
-						}
-						g.mu.Unlock()
-					} else {
-						abortLocalStage()
-					}
+					settleStage()
 					return mapReplicatedRowLockError(propErr)
 				}
 				if isReplicatedWriteConflictRefusal(propErr) {
-					if priorUnknown {
-						g.mu.Lock()
-						g.stagedTxns[txnID] = &replicatedStagedTxn{
-							txnID:     txnID,
-							commitTS:  commitTS,
-							stagedRPC: true,
-							intents:   intents,
-							preImages: preImages,
-						}
-						g.mu.Unlock()
-					} else {
-						abortLocalStage()
-					}
+					settleStage()
 					s.settleWriteIntentConflict(ctx, groupID, intents)
 					return &distributedtxn.WriteConflictError{
 						GroupID:    groupID,
@@ -335,29 +318,13 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 				// Ambiguous RPC failure (e.g., timeout or transport reset): the RF3
 				// shard may have durably staged the intent, so retain stagedRPC=true
 				// so ResolveIntent(abort) sends ReplicatedAbortReleaseTarget.
-				g.mu.Lock()
-				g.stagedTxns[txnID] = &replicatedStagedTxn{
-					txnID:     txnID,
-					commitTS:  commitTS,
-					stagedRPC: true,
-					intents:   intents,
-					preImages: preImages,
-				}
-				g.mu.Unlock()
+				retainStaged()
 				return propErr
 			}
 			var compErr error
 			code, vote, compErr = durableDistributedCompletion(cmd, control, proposal.Completion)
 			if compErr != nil {
-				g.mu.Lock()
-				g.stagedTxns[txnID] = &replicatedStagedTxn{
-					txnID:     txnID,
-					commitTS:  commitTS,
-					stagedRPC: true,
-					intents:   intents,
-					preImages: preImages,
-				}
-				g.mu.Unlock()
+				retainStaged()
 				return compErr
 			}
 		}
@@ -365,7 +332,6 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		case replicatedstate.ResultApplied:
 			// Record active intent in local MVCC tracker.
 			g.mu.Lock()
-
 			for _, intent := range intents {
 				ks := g.getOrCreateKey(intent.Key)
 				g.indexHistory(ks, true)
@@ -387,11 +353,7 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 		case replicatedstate.ResultIntentBusy,
 			replicatedstate.ResultIndexConflict,
 			replicatedstate.ResultTransactionConflict:
-			if priorUnknown {
-				retainStaged()
-			} else {
-				abortLocalStage()
-			}
+			settleStage()
 			if code != replicatedstate.ResultTransactionConflict {
 				// Busy, or a no vote that a foreign intent may have cast.
 				s.settleWriteIntentConflict(ctx, groupID, intents)
@@ -410,18 +372,10 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			if raiseErr == nil && raised {
 				continue
 			}
-			if priorUnknown {
-				retainStaged()
-			} else {
-				abortLocalStage()
-			}
+			settleStage()
 			return errors.Join(distributedtxn.ErrSerializationFailure, raiseErr)
 		case replicatedstate.ResultKeyExists:
-			if priorUnknown {
-				retainStaged()
-			} else {
-				abortLocalStage()
-			}
+			settleStage()
 			if meta.hasObservedAbsentPut {
 				return &distributedtxn.WriteConflictError{
 					GroupID:    groupID,
@@ -432,18 +386,10 @@ func (s *ReplicatedShardParticipantStore) StageIntents(
 			return replicatedParticipantDataRefusal(code)
 		case replicatedstate.ResultUniqueIndexViolation,
 			replicatedstate.ResultNotNullViolation, replicatedstate.ResultTypeViolation:
-			if priorUnknown {
-				retainStaged()
-			} else {
-				abortLocalStage()
-			}
+			settleStage()
 			return replicatedParticipantDataRefusalForIntents(code, snap, intents)
 		default:
-			if priorUnknown {
-				retainStaged()
-			} else {
-				abortLocalStage()
-			}
+			settleStage()
 			return fmt.Errorf("%w: unexpected stage result code %d", ErrReplicatedTransaction, code)
 		}
 	}

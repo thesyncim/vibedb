@@ -293,13 +293,16 @@ func (recovery *DurableRequestRecovery) attempt(
 				abortCtx, cancelAbort := context.WithTimeout(withDurableRequestRecoveryAttempt(ctx), recovery.options.AttemptTimeout)
 				abortOutcome, abortFound, abortErr := aborter.AbortStuckRequest(abortCtx, key, stallReason)
 				cancelAbort()
-				switch {
-				case abortErr == nil && abortFound:
+				clearStuck := func() {
 					recovery.mu.Lock()
 					if prior, ok := state.stuck.get(entry.Key); ok {
 						recovery.unstick(state, entry.Key, prior)
 					}
 					recovery.mu.Unlock()
+				}
+				switch {
+				case abortErr == nil && abortFound:
+					clearStuck()
 					if abortOutcome.Committed {
 						class = DurableRequestRecoveryAttempt{
 							Class:   DurableRequestRecoveryResolved,
@@ -313,21 +316,13 @@ func (recovery *DurableRequestRecovery) attempt(
 						}
 					}
 				case errors.Is(abortErr, ErrDurableRequestExpired):
-					recovery.mu.Lock()
-					if prior, ok := state.stuck.get(entry.Key); ok {
-						recovery.unstick(state, entry.Key, prior)
-					}
-					recovery.mu.Unlock()
+					clearStuck()
 					class = DurableRequestRecoveryAttempt{
 						Class:   DurableRequestRecoveryResolved,
 						Outcome: DurableRequestRecoveryExpired,
 					}
 				case errors.Is(abortErr, ErrDurableRequestAcknowledged):
-					recovery.mu.Lock()
-					if prior, ok := state.stuck.get(entry.Key); ok {
-						recovery.unstick(state, entry.Key, prior)
-					}
-					recovery.mu.Unlock()
+					clearStuck()
 					class = DurableRequestRecoveryAttempt{Class: DurableRequestRecoveryLive}
 				case abortErr == nil || errors.Is(abortErr, ErrDurableRequestUnavailable) ||
 					errors.Is(abortErr, ErrReplicatedLeader) || errors.Is(abortErr, ErrReplicatedRoute):

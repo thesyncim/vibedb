@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 
@@ -202,12 +201,9 @@ func ApplyExtensionDDL(ctx context.Context, authority *ReplicatedCatalogAuthorit
 	if authority == nil || ctx == nil || tree == nil || (tree.CreateExtension == nil) == (tree.DropExtension == nil) {
 		return fmt.Errorf("%w: invalid extension DDL", ErrReplicatedCatalog)
 	}
-	for {
-		current, err := authority.Read(ctx)
-		if err != nil {
-			return err
-		}
+	return publishCatalogCAS(ctx, authority, func(current *Snapshot) (*Snapshot, []NativeMutation, error) {
 		mgr := current.ExtensionManager().Clone()
+		var err error
 		if create := tree.CreateExtension; create != nil {
 			err = mgr.CreateExtension(create.Name, ext.CreateOptions{
 				IfNotExists: create.IfNotExists, Schema: create.Schema,
@@ -219,25 +215,15 @@ func ApplyExtensionDDL(ctx context.Context, authority *ReplicatedCatalogAuthorit
 			err = mgr.DropExtension(drop.Name, drop.Cascade)
 		}
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		set, err := catalogExtensionsFromManager(mgr)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if set.image == current.extensionImage() {
-			return nil // IF [NOT] EXISTS found nothing to change
+			return nil, nil, nil // IF [NOT] EXISTS found nothing to change
 		}
-		next := current.withCatalogExtensions(set, current.Generation()+1)
-		err = authority.Publish(ctx, current.Generation(), next)
-		if err == nil {
-			return nil
-		}
-		if !errors.Is(err, ErrCatalogGenerationMismatch) && !errors.Is(err, ErrReplicatedCatalogConflict) {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-	}
+		return current.withCatalogExtensions(set, current.Generation()+1), nil, nil
+	})
 }

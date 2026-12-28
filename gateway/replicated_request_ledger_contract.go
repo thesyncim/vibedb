@@ -171,43 +171,52 @@ func validDurableRequestLogicalProgram(program DurableRequestLogicalProgram) boo
 	return err == nil && validParticipantBound(activeBytes, contract) && activeChunks == contract.MaxActivePayloadChunks
 }
 
+func validDurableRequestContractBase(
+	identity ReplicatedTransactionIdentity,
+	contract DurableRequestExecutionContract,
+	keyDigest, requestDigest replication.Digest,
+	requestID replication.ID128,
+) bool {
+	return identity.ID != (distributedtxn.ID{}) &&
+		identity.ID == durableRequestTransactionID(keyDigest, requestDigest) &&
+		identity.RetryHome != (replication.RetryHome{}) &&
+		identity.RetryHome == durableRequestRetryHome(keyDigest, identity.ID) &&
+		identity.CatalogGeneration != 0 && identity.RecoveryLease > 0 &&
+		keyDigest != (replication.Digest{}) && requestID != (replication.ID128{}) &&
+		requestDigest != (replication.Digest{}) &&
+		contract.PinID == durableRequestPinID(keyDigest, requestDigest) && contract.PinEpoch != 0 &&
+		contract.PinDigest != (replication.Digest{}) &&
+		contract.RouteSchemaCertificateDigest != (replication.Digest{}) &&
+		contract.ApplyContractDigest != (replication.Digest{}) &&
+		contract.ResultGrammarDigest != (replication.Digest{}) &&
+		contract.RetirementWitnessDigest != (replication.Digest{}) &&
+		contract.InitialStateDigest != (replication.Digest{}) &&
+		contract.CommitTerminalStateDigest != (replication.Digest{}) &&
+		contract.AbortTerminalStateDigest != (replication.Digest{}) &&
+		contract.TerminalSummaryDigest != (replication.Digest{}) &&
+		contract.CommitTerminalStateDigest != contract.AbortTerminalStateDigest &&
+		contract.CommitTransitionTag != 0 && contract.AbortTransitionTag != 0 &&
+		contract.CommitTransitionTag != contract.AbortTransitionTag &&
+		contract.CommitFinalWaveCount != 0 && contract.AbortFinalWaveCount != 0 &&
+		contract.MaxPendingWaveBytes != 0 &&
+		contract.MaxPendingWaveBytes <= requestledger.MaxPendingWaveRecordBytes &&
+		contract.MaxContinuationBytes != 0 &&
+		contract.MaxContinuationBytes <= requestledger.MaxContinuationRecordBytes &&
+		contract.MaxTerminalBytes != 0 &&
+		contract.MaxTerminalBytes <= requestledger.MaxLifecyclePayloadBytes &&
+		(contract.MaxActivePayloadBytes == 0) == (contract.MaxActivePayloadChunks == 0) &&
+		contract.MaxActivePayloadBytes <= requestledger.MaxDynamicWavePayloadBytes &&
+		contract.MaxActivePayloadChunks <= requestledger.MaxDynamicWavePayloadChunks &&
+		contract.PlanBuildID == durableRequestPlanBuildID(keyDigest, requestDigest) &&
+		contract.PlanningLeaseSpan != 0 && contract.PlanningLeaseSpan <= requestledger.MaxPlanningLeaseSpan &&
+		contract.PlanningLeaseGeneration != 0
+}
+
 func durableRequestLogicalProgramBaseValid(program DurableRequestLogicalProgram) bool {
-	identity, contract := program.Identity, program.Contract
-	if identity.ID == (distributedtxn.ID{}) ||
-		identity.ID != durableRequestTransactionID(program.KeyDigest, program.RequestDigest) ||
-		identity.RetryHome == (replication.RetryHome{}) ||
-		identity.RetryHome != durableRequestRetryHome(program.KeyDigest, identity.ID) ||
-		identity.CatalogGeneration == 0 || identity.RecoveryLease <= 0 ||
+	if !validDurableRequestContractBase(program.Identity, program.Contract, program.KeyDigest, program.RequestDigest, program.RequestID) ||
 		len(program.Tenant) == 0 || len(program.Tenant) > replication.MaxIdentityBytes ||
-		program.KeyDigest == (replication.Digest{}) || program.RequestID == (replication.ID128{}) ||
-		program.RequestDigest == (replication.Digest{}) || len(program.Targets) == 0 ||
-		uint64(identity.CoordinatorOrdinal) >= uint64(len(program.Targets)) ||
-		contract.PinID != durableRequestPinID(program.KeyDigest, program.RequestDigest) || contract.PinEpoch == 0 ||
-		contract.PinDigest == (replication.Digest{}) ||
-		contract.RouteSchemaCertificateDigest == (replication.Digest{}) ||
-		contract.ApplyContractDigest == (replication.Digest{}) ||
-		contract.ResultGrammarDigest == (replication.Digest{}) ||
-		contract.RetirementWitnessDigest == (replication.Digest{}) ||
-		contract.InitialStateDigest == (replication.Digest{}) ||
-		contract.CommitTerminalStateDigest == (replication.Digest{}) ||
-		contract.AbortTerminalStateDigest == (replication.Digest{}) ||
-		contract.TerminalSummaryDigest == (replication.Digest{}) ||
-		contract.CommitTerminalStateDigest == contract.AbortTerminalStateDigest ||
-		contract.CommitTransitionTag == 0 || contract.AbortTransitionTag == 0 ||
-		contract.CommitTransitionTag == contract.AbortTransitionTag ||
-		contract.CommitFinalWaveCount == 0 || contract.AbortFinalWaveCount == 0 ||
-		contract.MaxPendingWaveBytes == 0 ||
-		contract.MaxPendingWaveBytes > requestledger.MaxPendingWaveRecordBytes ||
-		contract.MaxContinuationBytes == 0 ||
-		contract.MaxContinuationBytes > requestledger.MaxContinuationRecordBytes ||
-		contract.MaxTerminalBytes == 0 ||
-		contract.MaxTerminalBytes > requestledger.MaxLifecyclePayloadBytes ||
-		(contract.MaxActivePayloadBytes == 0) != (contract.MaxActivePayloadChunks == 0) ||
-		contract.MaxActivePayloadBytes > requestledger.MaxDynamicWavePayloadBytes ||
-		contract.MaxActivePayloadChunks > requestledger.MaxDynamicWavePayloadChunks ||
-		contract.PlanBuildID != durableRequestPlanBuildID(program.KeyDigest, program.RequestDigest) ||
-		contract.PlanningLeaseSpan == 0 || contract.PlanningLeaseSpan > requestledger.MaxPlanningLeaseSpan ||
-		contract.PlanningLeaseGeneration == 0 {
+		len(program.Targets) == 0 ||
+		uint64(program.Identity.CoordinatorOrdinal) >= uint64(len(program.Targets)) {
 		return false
 	}
 	for index := range program.Targets {

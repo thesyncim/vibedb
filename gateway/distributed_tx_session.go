@@ -884,62 +884,13 @@ var searchCorpusScanPool = memlife.NewPool(nil, func(st *searchCorpusScanState) 
 	return true
 })
 
-// loadSearchCorpusTable builds a query-local table directly through
-// store.Builder so full-text queries skip per-row storekey tree mutations.
-func (s *DistributedTxSession) loadSearchCorpusTable(ctx context.Context, table string, shards []distributedShardTarget, opts query.ExecOptions) (*store.Table, error) {
-	scanState := searchCorpusScanPool.Get()
-	defer searchCorpusScanPool.Put(scanState)
-	prefix := AppendDistributedTablePrefix(scanState.prefixBuf[:0], table)
-	scratch := &scanState.scratch
-	cursor := &scanState.cursor
-	builder, err := store.NewBuilder(store.Options{})
-	if err != nil {
-		return nil, err
-	}
-	var charged, sourceBytes int64
-	for _, sh := range shards {
-		cursor.Reset()
-		for {
-			keys, done, err := s.txn.ScanPrefixPage(ctx, sh.groupID, prefix, cursor, store.MaxChunkDocuments, scratch)
-			if err != nil {
-				return nil, wrapDistributedTxError(err)
-			}
-			if len(keys) > 0 {
-				values, found, err := s.txn.ReadBatchInto(ctx, sh.groupID, keys, scratch)
-				if err != nil {
-					return nil, wrapDistributedTxError(err)
-				}
-				for i, key := range keys {
-					if found[i] {
-						sourceBytes += int64(len(key) + len(values[i]))
-					}
-				}
-				if err := opts.Memory.RaiseOwned(&charged, sourceBytes); err != nil {
-					return nil, err
-				}
-				for i, key := range keys {
-					if found[i] && len(key) > len(prefix) {
-						if err := builder.Append(key[len(prefix):], values[i]); err != nil {
-							return nil, err
-						}
-					}
-				}
-			}
-			if done {
-				break
-			}
-		}
-	}
-	if builder.Len() == 0 {
-		return store.New(store.Options{})
-	}
-	return builder.Build()
-}
-
-// loadSearchCorpus copies one MVCC page directly into the query-local table.
-// The scan buffers may be reused immediately after UpdateTables returns.
-// Avoid rebuilding a persistent tree and a chunk for every visible document.
-func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table string, shards []distributedShardTarget, col *store.Table, opts query.ExecOptions) error {
+func (s *DistributedTxSession) scanSearchCorpusPages(
+	ctx context.Context,
+	table string,
+	shards []distributedShardTarget,
+	opts query.ExecOptions,
+	apply func(prefix []byte, keys [][]byte, values [][]byte, found []bool) error,
+) error {
 	scanState := searchCorpusScanPool.Get()
 	defer searchCorpusScanPool.Put(scanState)
 	prefix := AppendDistributedTablePrefix(scanState.prefixBuf[:0], table)
@@ -966,31 +917,7 @@ func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table strin
 				if err := opts.Memory.RaiseOwned(&charged, sourceBytes); err != nil {
 					return err
 				}
-				err = store.UpdateTables([]*store.Table{col}, func(batch *store.DatabaseBatch) error {
-					w, err := batch.Table(table)
-					if err != nil {
-						return err
-					}
-					for i, key := range keys {
-						if found[i] && len(key) > len(prefix) {
-							if err := w.Put(key[len(prefix):], values[i]); err != nil {
-								return err
-							}
-						}
-					}
-					return nil
-				})
-				// A page can exceed the batch byte budget. The rejected
-				// batch is atomic so none of its rows were published.
-				if errors.Is(err, store.ErrBatchTooLarge) {
-					for i, key := range keys {
-						if found[i] && len(key) > len(prefix) {
-							if _, err := col.Put(key[len(prefix):], values[i]); err != nil {
-								return err
-							}
-						}
-					}
-				} else if err != nil {
+				if err := apply(prefix, keys, values, found); err != nil {
 					return err
 				}
 			}
@@ -1000,4 +927,65 @@ func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table strin
 		}
 	}
 	return nil
+}
+
+// loadSearchCorpusTable builds a query-local table directly through
+// store.Builder so full-text queries skip per-row storekey tree mutations.
+func (s *DistributedTxSession) loadSearchCorpusTable(ctx context.Context, table string, shards []distributedShardTarget, opts query.ExecOptions) (*store.Table, error) {
+	builder, err := store.NewBuilder(store.Options{})
+	if err != nil {
+		return nil, err
+	}
+	err = s.scanSearchCorpusPages(ctx, table, shards, opts, func(prefix []byte, keys [][]byte, values [][]byte, found []bool) error {
+		for i, key := range keys {
+			if found[i] && len(key) > len(prefix) {
+				if err := builder.Append(key[len(prefix):], values[i]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if builder.Len() == 0 {
+		return store.New(store.Options{})
+	}
+	return builder.Build()
+}
+
+// loadSearchCorpus copies one MVCC page directly into the query-local table.
+// The scan buffers may be reused immediately after UpdateTables returns.
+// Avoid rebuilding a persistent tree and a chunk for every visible document.
+func (s *DistributedTxSession) loadSearchCorpus(ctx context.Context, table string, shards []distributedShardTarget, col *store.Table, opts query.ExecOptions) error {
+	return s.scanSearchCorpusPages(ctx, table, shards, opts, func(prefix []byte, keys [][]byte, values [][]byte, found []bool) error {
+		err := store.UpdateTables([]*store.Table{col}, func(batch *store.DatabaseBatch) error {
+			w, err := batch.Table(table)
+			if err != nil {
+				return err
+			}
+			for i, key := range keys {
+				if found[i] && len(key) > len(prefix) {
+					if err := w.Put(key[len(prefix):], values[i]); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		})
+		// A page can exceed the batch byte budget. The rejected
+		// batch is atomic so none of its rows were published.
+		if errors.Is(err, store.ErrBatchTooLarge) {
+			for i, key := range keys {
+				if found[i] && len(key) > len(prefix) {
+					if _, err := col.Put(key[len(prefix):], values[i]); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}
+		return err
+	})
 }

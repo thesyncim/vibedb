@@ -66,15 +66,10 @@ func (executor *ReplicatedExecutor) ReadRouteGate(
 			preferred = 0
 			continue
 		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedRouteGateReadResult{}, &ReplicatedRefusalError{Code: response.Refusal}
-		}
-		if !validReplicatedResponseState(response) || response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member ||
-			!replicatedObservedCommandMatches(route, response.State.Fence.Command) {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
+		if fatal, retryErr := executor.checkReplicatedResponseEnvelope(route, endpoint, state, response, false, false); fatal != nil {
+			return ReplicatedRouteGateReadResult{}, fatal
+		} else if retryErr != nil {
+			joined = errors.Join(joined, retryErr)
 			preferred = 0
 			continue
 		}

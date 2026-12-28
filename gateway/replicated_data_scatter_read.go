@@ -14,7 +14,6 @@ import (
 	"github.com/thesyncim/vibedb/distribution"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/raftmember"
-	"github.com/thesyncim/vibedb/internal/raftservice"
 	"github.com/thesyncim/vibedb/internal/replicatedstate"
 	"github.com/thesyncim/vibedb/internal/replication"
 )
@@ -102,36 +101,9 @@ func (reader *ReplicatedDataReader) ReadScatterBatch(
 	if err := reader.validateTableBatchRead(ctx, request); err != nil {
 		return ReplicatedTableScatterReadResult{}, err
 	}
-	result, generation, err := reader.readScatterBatchPinned(ctx, request)
-	if err == nil {
-		return result, nil
-	}
-	if errors.Is(err, errReplicatedTableCatalogMiss) {
-		if refreshErr := reader.refreshAfterFence(ctx, generation); refreshErr != nil {
-			return ReplicatedTableScatterReadResult{}, preserveCatalogMiss(err, refreshErr)
-		}
-		result, _, err = reader.readScatterBatchPinned(ctx, request)
-		return result, err
-	}
-	for provesCatalogBehind(err) {
-		// The replica applied a route this catalog does not publish yet; the
-		// read executed nowhere. Wait for the covering publication, re-resolve.
-		if _, waitErr := reader.awaitRouteConvergence(ctx, err); waitErr != nil {
-			return ReplicatedTableScatterReadResult{}, waitErr
-		}
-		result, generation, err = reader.readScatterBatchPinned(ctx, request)
-		if err == nil {
-			return result, nil
-		}
-	}
-	if !errors.Is(err, raftservice.ErrServingFence) {
-		return result, err
-	}
-	if refreshErr := reader.refreshAfterFence(ctx, generation); refreshErr != nil {
-		return ReplicatedTableScatterReadResult{}, errors.Join(err, refreshErr)
-	}
-	result, _, err = reader.readScatterBatchPinned(ctx, request)
-	return result, err
+	return readWithCatalogRetry(ctx, reader, errReplicatedTableCatalogMiss, func() (ReplicatedTableScatterReadResult, uint64, error) {
+		return reader.readScatterBatchPinned(ctx, request)
+	})
 }
 
 func (reader *ReplicatedDataReader) readScatterBatchPinned(

@@ -635,82 +635,93 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 	}
 
 	if len(candidates) > 0 && needRows != 0 {
-		switch waitMode {
-		case distributedtxn.RowLockWaitSkipLocked:
-			survivingCount := 0
+		recordKept := func(tuple []lockedKeyRef, freshDocs *bytemap.Table[[]byte], freshFound *bytemap.Table[bool], kept *bytemap.Set) {
+			for _, ref := range tuple {
+				kept.Add(ref.key)
+				doc, _ := freshDocs.Get(ref.key)
+				found, _ := freshFound.Get(ref.key)
+				if found && ref.tablePos >= 0 {
+					finalLockedDocs[ref.tablePos].put(ref.pk, doc)
+				}
+				s.recordLockedPreimage(ref.groupID, ref.key, found, doc)
+			}
+		}
+		releaseUnkept := func(rCtx context.Context, unkept *groupKeyBatches, kept *bytemap.Set) {
+			for _, item := range unkept.items {
+				var toRelease [][]byte
+				for _, k := range item.keys {
+					if !kept.Has(k) {
+						toRelease = append(toRelease, k)
+					}
+				}
+				if len(toRelease) > 0 {
+					_ = s.txn.ReleaseRowLocksSince(rCtx, lockCheckpoint, item.groupID, toRelease)
+				}
+			}
+		}
+		checkFresh := func(refs []lockedKeyRef) (*bytemap.Table[[]byte], *bytemap.Table[bool], bool, error) {
+			freshDocs, freshFound, changed, maxTS, refErr := refreshLockedKeys(refs)
+			if refErr != nil {
+				rollbackStmtLocks()
+				return nil, nil, false, refErr
+			}
+			if changed {
+				if s.isRepeatableOrSerializable() {
+					rollbackStmtLocks()
+					return nil, nil, false, fmt.Errorf("%w: could not serialize access due to concurrent update", driver.ErrTransactionConflict)
+				}
+				s.txn.AdvanceReadCut(maxTS)
+			}
+			return freshDocs, freshFound, changed, nil
+		}
+		groupCandidateKeys := func(batch [][]lockedKeyRef) (groupKeyBatches, []uint64, []lockedKeyRef) {
+			var grpKeys groupKeyBatches
+			var seen bytemap.Set
+			var groupIDs []uint64
+			var refs []lockedKeyRef
+			for _, tuple := range batch {
+				for _, ref := range tuple {
+					if !seen.Add(ref.key) {
+						continue
+					}
+					refs = append(refs, ref)
+					if grpKeys.append(ref.groupID, ref.key) {
+						groupIDs = append(groupIDs, ref.groupID)
+					}
+				}
+			}
+			slices.Sort(groupIDs)
+			return grpKeys, groupIDs, refs
+		}
+
+		survivingCount := 0
+		if waitMode == distributedtxn.RowLockWaitSkipLocked {
 			var keptKeySet bytemap.Set
 			chunkSize := len(candidates)
 			if needRows > 0 {
 				chunkSize = min(max(needRows*2, 16), 256)
 			}
-			for start := 0; start < len(candidates); start += chunkSize {
-				if needRows > 0 && survivingCount >= needRows {
-					break
-				}
-				end := min(start+chunkSize, len(candidates))
-				chunk := candidates[start:end]
-
-				// Group unique candidate keys in this chunk by shard groupID.
-				type grpBatch struct {
-					groupID uint64
-					keys    [][]byte
-					seen    bytemap.Set
-				}
-				var grpBatches []grpBatch
-				var groupIDs []uint64
-				findBatch := func(gid uint64) *grpBatch {
-					for i := range grpBatches {
-						if grpBatches[i].groupID == gid {
-							return &grpBatches[i]
-						}
-					}
-					grpBatches = append(grpBatches, grpBatch{groupID: gid})
-					groupIDs = append(groupIDs, gid)
-					return &grpBatches[len(grpBatches)-1]
-				}
-				for _, tuple := range chunk {
-					for _, ref := range tuple {
-						gb := findBatch(ref.groupID)
-						if gb.seen.Add(ref.key) {
-							gb.keys = append(gb.keys, ref.key)
-						}
-					}
-				}
-				slices.Sort(groupIDs)
-
+			for start := 0; start < len(candidates) && (needRows <= 0 || survivingCount < needRows); start += chunkSize {
+				chunk := candidates[start:min(start+chunkSize, len(candidates))]
+				grpKeys, groupIDs, _ := groupCandidateKeys(chunk)
 				var acquiredSet bytemap.Set
 				for _, gid := range groupIDs {
-					gb := findBatch(gid)
-					res, acqErr := s.txn.AcquireRowLocks(ctx, gid, gb.keys, strength, distributedtxn.RowLockWaitSkipLocked, 0)
+					keys := grpKeys.keys(gid)
+					res, acqErr := s.txn.AcquireRowLocks(ctx, gid, keys, strength, distributedtxn.RowLockWaitSkipLocked, 0)
 					if acqErr != nil {
 						rollbackStmtLocks()
 						return query.Cursor{}, nil, distributedTxQueryStats{}, wrapDistributedTxError(acqErr)
 					}
-					for idx, k := range gb.keys {
+					for idx, k := range keys {
 						if res.Acquired(idx) {
 							acquiredSet.Add(k)
 							stmtAcquiredByGroup.append(gid, k)
 						}
 					}
 				}
-
-				// Walk chunk candidates in ORDER BY order; keep surviving acquired rows up to needRows,
-				// releasing any partially-acquired or surplus over-fetched locks!
 				var surplusByGroup groupKeyBatches
-				addSurplus := func(gid uint64, k []byte) {
-					surplusByGroup.append(gid, k)
-				}
-
 				for _, tuple := range chunk {
-					if needRows > 0 && survivingCount >= needRows {
-						for _, ref := range tuple {
-							if acquiredSet.Has(ref.key) {
-								addSurplus(ref.groupID, ref.key)
-							}
-						}
-						continue
-					}
-					allAcquired := true
+					allAcquired := needRows <= 0 || survivingCount < needRows
 					for _, ref := range tuple {
 						if !acquiredSet.Has(ref.key) {
 							allAcquired = false
@@ -720,24 +731,16 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					if !allAcquired {
 						for _, ref := range tuple {
 							if acquiredSet.Has(ref.key) {
-								addSurplus(ref.groupID, ref.key)
+								surplusByGroup.append(ref.groupID, ref.key)
 							}
 						}
 						continue
 					}
-
-					freshDocs, freshFound, changed, maxTS, refErr := refreshLockedKeys(tuple)
-					if refErr != nil {
-						rollbackStmtLocks()
-						return query.Cursor{}, nil, distributedTxQueryStats{}, refErr
+					freshDocs, freshFound, changed, err := checkFresh(tuple)
+					if err != nil {
+						return query.Cursor{}, nil, distributedTxQueryStats{}, err
 					}
 					if changed {
-						if s.isRepeatableOrSerializable() {
-							rollbackStmtLocks()
-							return query.Cursor{}, nil, distributedTxQueryStats{},
-								fmt.Errorf("%w: could not serialize access due to concurrent update", driver.ErrTransactionConflict)
-						}
-						s.txn.AdvanceReadCut(maxTS)
 						ok, reevalErr := reevalCandidate(tuple, freshDocs)
 						if reevalErr != nil {
 							rollbackStmtLocks()
@@ -745,73 +748,25 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 						}
 						if !ok {
 							for _, ref := range tuple {
-								addSurplus(ref.groupID, ref.key)
+								surplusByGroup.append(ref.groupID, ref.key)
 							}
 							continue
 						}
 					}
-
 					survivingCount++
-					for _, ref := range tuple {
-						keptKeySet.Add(ref.key)
-						doc, _ := freshDocs.Get(ref.key)
-						found, _ := freshFound.Get(ref.key)
-						if found && ref.tablePos >= 0 {
-							finalLockedDocs[ref.tablePos].put(ref.pk, doc)
-						}
-						s.recordLockedPreimage(ref.groupID, ref.key, found, doc)
-					}
+					recordKept(tuple, freshDocs, freshFound, &keptKeySet)
 				}
-
-				// Release any surplus or predicate-rejected locks that aren't held by a surviving row.
-				for _, item := range surplusByGroup.items {
-					var toRelease [][]byte
-					for _, k := range item.keys {
-						if !keptKeySet.Has(k) {
-							toRelease = append(toRelease, k)
-						}
-					}
-					if len(toRelease) > 0 {
-						_ = s.txn.ReleaseRowLocksSince(ctx, lockCheckpoint, item.groupID, toRelease)
-					}
-				}
+				releaseUnkept(ctx, &surplusByGroup, &keptKeySet)
 			}
-
-		default: // RowLockWaitBlock or RowLockWaitNoWait
-			candPos := 0
-			survivingCount := 0
-			for round := 0; round < maxReadCommittedReevals && candPos < len(candidates); round++ {
-				if needRows > 0 && survivingCount >= needRows {
-					break
-				}
+		} else {
+			for candPos, round := 0, 0; round < maxReadCommittedReevals && candPos < len(candidates) && (needRows <= 0 || survivingCount < needRows); round++ {
 				batchEnd := len(candidates)
 				if needRows > 0 {
-					rem := needRows - survivingCount
-					if candPos+rem < batchEnd {
-						batchEnd = candPos + rem
-					}
+					batchEnd = min(candPos+needRows-survivingCount, batchEnd)
 				}
 				batch := candidates[candPos:batchEnd]
 				candPos = batchEnd
-
-				// Group unique keys by shard groupID in canonical ascending order to avoid deadlocks.
-				var grpKeys groupKeyBatches
-				var seenKey bytemap.Set
-				var groupIDs []uint64
-				var batchRefs []lockedKeyRef
-				for _, tuple := range batch {
-					for _, ref := range tuple {
-						if !seenKey.Add(ref.key) {
-							continue
-						}
-						batchRefs = append(batchRefs, ref)
-						if grpKeys.append(ref.groupID, ref.key) {
-							groupIDs = append(groupIDs, ref.groupID)
-						}
-					}
-				}
-				slices.Sort(groupIDs)
-
+				grpKeys, groupIDs, batchRefs := groupCandidateKeys(batch)
 				for _, gid := range groupIDs {
 					keys := grpKeys.keys(gid)
 					slices.SortFunc(keys, bytes.Compare)
@@ -821,21 +776,10 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 					}
 					stmtAcquiredByGroup.appendAll(gid, keys)
 				}
-
-				freshDocs, freshFound, changed, maxTS, refErr := refreshLockedKeys(batchRefs)
-				if refErr != nil {
-					rollbackStmtLocks()
-					return query.Cursor{}, nil, distributedTxQueryStats{}, refErr
+				freshDocs, freshFound, changed, err := checkFresh(batchRefs)
+				if err != nil {
+					return query.Cursor{}, nil, distributedTxQueryStats{}, err
 				}
-				if changed {
-					if s.isRepeatableOrSerializable() {
-						rollbackStmtLocks()
-						return query.Cursor{}, nil, distributedTxQueryStats{},
-							fmt.Errorf("%w: could not serialize access due to concurrent update", driver.ErrTransactionConflict)
-					}
-					s.txn.AdvanceReadCut(maxTS)
-				}
-
 				var keptInRound bytemap.Set
 				var rejectedByGroup groupKeyBatches
 				for _, tuple := range batch {
@@ -853,27 +797,9 @@ func (s *DistributedTxSession) queryPreparedLockedIntoExec(
 						}
 					}
 					survivingCount++
-					for _, ref := range tuple {
-						keptInRound.Add(ref.key)
-						doc, _ := freshDocs.Get(ref.key)
-						found, _ := freshFound.Get(ref.key)
-						if found && ref.tablePos >= 0 {
-							finalLockedDocs[ref.tablePos].put(ref.pk, doc)
-						}
-						s.recordLockedPreimage(ref.groupID, ref.key, found, doc)
-					}
+					recordKept(tuple, freshDocs, freshFound, &keptInRound)
 				}
-				for _, item := range rejectedByGroup.items {
-					var toRelease [][]byte
-					for _, k := range item.keys {
-						if !keptInRound.Has(k) {
-							toRelease = append(toRelease, k)
-						}
-					}
-					if len(toRelease) > 0 {
-						_ = s.txn.ReleaseRowLocksSince(ctx, lockCheckpoint, item.groupID, toRelease)
-					}
-				}
+				releaseUnkept(ctx, &rejectedByGroup, &keptInRound)
 				if needRows <= 0 {
 					break
 				}

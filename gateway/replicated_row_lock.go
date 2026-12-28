@@ -99,30 +99,13 @@ func (executor *ReplicatedExecutor) RowLock(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
-			preferred = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return shardservice.ReplicatedRowLockResultValue{}, shardservice.ReplicatedMemberState{},
-				&ReplicatedRefusalError{Code: response.Refusal}
-		}
-		if !validReplicatedResponseState(response) ||
-			response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-			continue
-		}
-		if !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			if validReplicatedReadRefusal(response, shardservice.ReplicatedRefusalStaleFence) {
-				return shardservice.ReplicatedRowLockResultValue{}, response.State, replicatedStaleFenceRefusal(route, response)
+		if fatal, retryErr := executor.checkReplicatedResponseEnvelope(route, endpoint, state, response, true, true); fatal != nil {
+			if response != nil && response.HasState {
+				return shardservice.ReplicatedRowLockResultValue{}, response.State, fatal
 			}
-			joined = errors.Join(joined, ErrReplicatedRoute)
+			return shardservice.ReplicatedRowLockResultValue{}, shardservice.ReplicatedMemberState{}, fatal
+		} else if retryErr != nil {
+			joined = errors.Join(joined, retryErr)
 			preferred = 0
 			continue
 		}

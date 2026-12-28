@@ -211,6 +211,16 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 		}
 		s.invokeBeforePropose(control.Operation, groupID, cmd)
 		proposal, propErr := s.executor.Propose(authCtx, route, cmd)
+		conflictErr := func() error {
+			if meta.hasReadChecks || (len(readKeys) > 0 && meta.hasObservedWriteChecks) {
+				return distributedtxn.ErrSerializationFailure
+			}
+			return &distributedtxn.WriteConflictError{
+				GroupID:    groupID,
+				Key:        bytes.Clone(intents[0].Key),
+				ConflictTS: commitTS,
+			}
+		}
 		if propErr != nil {
 			if errors.Is(propErr, raftservice.ErrOutcomeUnknown) {
 				priorUnknown = true
@@ -223,14 +233,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 				return mapReplicatedRowLockError(propErr)
 			}
 			if isReplicatedWriteConflictRefusal(propErr) {
-				if meta.hasReadChecks || (len(readKeys) > 0 && meta.hasObservedWriteChecks) {
-					return distributedtxn.ErrSerializationFailure
-				}
-				return &distributedtxn.WriteConflictError{
-					GroupID:    groupID,
-					Key:        bytes.Clone(intents[0].Key),
-					ConflictTS: commitTS,
-				}
+				return conflictErr()
 			}
 			if priorUnknown {
 				return errors.Join(distributedtxn.ErrCommitOutcomeUnknown, propErr)
@@ -287,14 +290,7 @@ func (s *ReplicatedShardParticipantStore) commitSingleGroup(
 		case replicatedstate.ResultIntentBusy,
 			replicatedstate.ResultIndexConflict,
 			replicatedstate.ResultTransactionConflict:
-			if meta.hasReadChecks || (len(readKeys) > 0 && meta.hasObservedWriteChecks) {
-				return distributedtxn.ErrSerializationFailure
-			}
-			return &distributedtxn.WriteConflictError{
-				GroupID:    groupID,
-				Key:        bytes.Clone(intents[0].Key),
-				ConflictTS: commitTS,
-			}
+			return conflictErr()
 		case replicatedstate.ResultKeyExists:
 			if meta.hasObservedAbsentPut {
 				if len(readKeys) > 0 {

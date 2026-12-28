@@ -320,27 +320,15 @@ func (authority *ReplicatedCatalogAuthority) putNodeWithExtra(ctx context.Contex
 		if emptyErr != nil {
 			return emptyErr
 		}
-		for _, fence := range []struct {
-			key      []byte
-			expected replication.Digest
-			empty    []byte
-			maximum  uint32
-		}{
+		fences, fenceErr := authority.verifyPresenceFences(ctx, []presenceFence{
 			{key: scalingIntentDirectoryKey, expected: retirement.ScalingDirectoryDigest, empty: emptyScaling, maximum: maxScalingIntentDirectoryBytes},
 			{key: enrollmentDirectoryKey, expected: retirement.EnrollmentDirectoryDigest, empty: emptyEnrollment, maximum: maxEnrollmentDirectoryBytes},
 			{key: replicatedOperationDirectoryKey[:], expected: retirement.OperationDirectoryDigest, empty: emptyOperations, maximum: maxReplicatedOperationDirectoryBytes},
-		} {
-			result, readErr := authority.readRaw(ctx, fence.key, fence.maximum)
-			if readErr != nil {
-				return readErr
-			}
-			if (result.Found && fence.expected == (replication.Digest{})) ||
-				(!result.Found && fence.expected != (replication.Digest{})) ||
-				(result.Found && scalingDigest(result.Value) != fence.expected) {
-				return ErrScalingRevision
-			}
-			mutations = append(mutations, scalingPresenceFenceMutation(result, fence.key, fence.empty))
+		}, false)
+		if fenceErr != nil {
+			return fenceErr
 		}
+		mutations = append(mutations, fences...)
 	}
 	if extra != nil {
 		extraMutations, appendErr := extra(ctx, priorRecord, record, directoryRevision, scalingDigest(directoryResult.Value))

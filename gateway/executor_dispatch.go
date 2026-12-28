@@ -290,6 +290,38 @@ type fanoutTotals struct {
 	observed    hlc.Timestamp
 }
 
+func runFanoutWorkers(opctx context.Context, n, maxConc int, include func(int) bool, work func(int)) {
+	workers := min(max(1, maxConc), n)
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for i := range jobs {
+				select {
+				case <-opctx.Done():
+					return
+				default:
+				}
+				work(i)
+			}
+		})
+	}
+	go func() {
+		defer close(jobs)
+		for i := range n {
+			if include != nil && !include(i) {
+				continue
+			}
+			select {
+			case jobs <- i:
+			case <-opctx.Done():
+				return
+			}
+		}
+	}()
+	wg.Wait()
+}
+
 // fanoutResponses returns the reply of every call, in call order.
 func (e *Executor) fanoutResponses(ctx context.Context, calls []shardCall, p Profile) ([]*shardservice.ShardResponse, fanoutTotals, error) {
 	opctx, cancel := tightenTimeoutSignal(ctx, p.GlobalDeadline)
@@ -322,7 +354,6 @@ func (e *Executor) fanoutResponses(ctx context.Context, calls []shardCall, p Pro
 					return
 				default:
 				}
-
 				sctx, sc := tightenTimeout(opctx, p.PerShardDeadline)
 				resp, err := e.doPaged(sctx, calls[i].address, calls[i].req)
 				sc()
@@ -431,45 +462,31 @@ func (e *Executor) fanoutGroupedBatches(
 		return firstErr
 	}
 
-	jobs := make(chan int)
-	workers := min(max(1, p.MaxConcurrency), len(pl.calls))
 	var wg sync.WaitGroup
-	for range workers {
-		wg.Go(func() {
-			for i := range jobs {
-				req := *pl.calls[i].req
-				req.RowBatch = distributedRowBatch(&req)
-				sctx, stop := tightenTimeout(opctx, p.PerShardDeadline)
-				err := e.client.DoBatches(
-					sctx, pl.calls[i].address, &req,
-					func(batch *shardservice.ShardResponse) error {
-						select {
-						case streams[i].batches <- batch:
-							return nil
-						case <-sctx.Done():
-							return sctx.Err()
-						}
-					},
-				)
-				stop()
-				if err != nil {
-					fail(err)
-				}
-				streams[i].done <- err
-				close(streams[i].batches)
+	wg.Go(func() {
+		runFanoutWorkers(opctx, len(pl.calls), p.MaxConcurrency, nil, func(i int) {
+			req := *pl.calls[i].req
+			req.RowBatch = distributedRowBatch(&req)
+			sctx, stop := tightenTimeout(opctx, p.PerShardDeadline)
+			err := e.client.DoBatches(
+				sctx, pl.calls[i].address, &req,
+				func(batch *shardservice.ShardResponse) error {
+					select {
+					case streams[i].batches <- batch:
+						return nil
+					case <-sctx.Done():
+						return sctx.Err()
+					}
+				},
+			)
+			stop()
+			if err != nil {
+				fail(err)
 			}
+			streams[i].done <- err
+			close(streams[i].batches)
 		})
-	}
-	go func() {
-		defer close(jobs)
-		for i := range pl.calls {
-			select {
-			case jobs <- i:
-			case <-opctx.Done():
-				return
-			}
-		}
-	}()
+	})
 
 	var (
 		columns       []shardservice.Column

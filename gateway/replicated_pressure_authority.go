@@ -6,8 +6,6 @@ import (
 	"crypto/sha256"
 	"errors"
 
-	"github.com/thesyncim/vibedb/internal/replicatedstate"
-	"github.com/thesyncim/vibedb/internal/replication"
 	vibejson "github.com/thesyncim/vibejson"
 )
 
@@ -126,64 +124,39 @@ func (authority *ReplicatedCatalogAuthority) PublishPressureRecord(
 		record.AuthorityRevision != expectedRevision+1 {
 		return ErrReplicatedCatalog
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	current, err := authority.readRaw(ctx, replicatedPressureKey, MaxReplicatedPressureRecordBytes)
-	if err != nil {
-		return err
-	}
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedPressureRecord(authority.scratch, record)
-	if err != nil {
-		return err
-	}
-	var result NativeResult
-	if !current.Found {
-		if expectedRevision != 0 {
-			return ErrReplicatedCatalogConflict
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		current, err := authority.readRaw(ctx, replicatedPressureKey, MaxReplicatedPressureRecordBytes)
+		if err != nil {
+			return err
 		}
-		result, err = authority.session.PutIfAbsentOrEqual(
-			ctx, replicatedPressureKey, authority.scratch,
-		)
-	} else {
-		prior, openErr := openReplicatedPressureRecord(current.Value)
-		if openErr != nil {
-			return openErr
+		authority.scratch = authority.scratch[:0]
+		authority.scratch, err = appendReplicatedPressureRecord(authority.scratch, record)
+		if err != nil {
+			return err
 		}
-		if prior.AuthorityRevision == record.AuthorityRevision {
-			if bytes.Equal(current.Value, authority.scratch) {
-				return nil
+		var result NativeResult
+		if !current.Found {
+			if expectedRevision != 0 {
+				return ErrReplicatedCatalogConflict
 			}
-			return ErrReplicatedCatalogConflict
+			result, err = authority.session.PutIfAbsentOrEqual(ctx, replicatedPressureKey, authority.scratch)
+		} else {
+			prior, openErr := openReplicatedPressureRecord(current.Value)
+			if openErr != nil {
+				return openErr
+			}
+			if prior.AuthorityRevision == record.AuthorityRevision {
+				if bytes.Equal(current.Value, authority.scratch) {
+					return nil
+				}
+				return ErrReplicatedCatalogConflict
+			}
+			if prior.AuthorityRevision != expectedRevision {
+				return ErrReplicatedCatalogConflict
+			}
+			result, err = authority.session.ComparePut(ctx, replicatedPressureKey,
+				authority.scratch, uint64(len(current.Value)), scalingDigest(current.Value))
 		}
-		if prior.AuthorityRevision != expectedRevision {
-			return ErrReplicatedCatalogConflict
-		}
-		digest := sha256.Sum256(current.Value)
-		result, err = authority.session.ComparePut(ctx, replicatedPressureKey,
-			authority.scratch, uint64(len(current.Value)), replication.Digest(digest))
-	}
-	if err != nil {
-		if authority.session.Status().Pending {
-			return errors.Join(ErrReplicatedCatalogPending, err)
-		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	return nil
+		return scalingMutationError(result, err, authority.session)
+	})
 }

@@ -933,38 +933,7 @@ func (service *DurableRequestService) driveOnce(
 	if head.Phase != requestledger.PhaseSealed {
 		return DurableRequestOutcome{}, ErrDurableRequestUnresolved
 	}
-	descriptor := DurableRequestPlanDescriptor{
-		TotalBytes: head.TotalPlanBytes, Root: replication.Digest(head.PlanRoot),
-	}
-	if len(head.InlinePlan) != 0 {
-		descriptor.Inline = head.InlinePlan
-	} else if head.PlanPageCount > math.MaxUint32 {
-		return DurableRequestOutcome{}, ErrDurableRequestBound
-	} else {
-		descriptor.PageCount = uint32(head.PlanPageCount)
-	}
-	source := durableRequestPlanPageSourceFunc(func(ordinal uint32) ([]byte, error) {
-		row, err := service.ledger.ReadRow(ctx, home, DurableRequestLifecycleRead{
-			Key: key.RequestKey, Kind: replicatedstate.RequestLedgerReadPlanPage,
-			Ordinal: uint64(ordinal), MinimumApplied: max(uint64(1), applied),
-		})
-		if err != nil || !row.Found || row.Kind != replicatedstate.RequestLedgerReadPlanPage {
-			return nil, errors.Join(err, ErrDurableRequestUnresolved)
-		}
-		return row.PlanPage.Data, nil
-	})
-	reader, err := openDurableRequestRecipeStream(key, descriptor, source)
-	if err != nil {
-		return DurableRequestOutcome{}, err
-	}
-	recipe := DurableRequestRecipe{
-		CatalogGeneration: reader.CatalogGeneration, Identity: reader.Identity,
-		Contract: reader.Contract, Tenant: bytes.Clone(reader.Tenant),
-		KeyDigest: reader.KeyDigest, RequestID: reader.RequestID,
-		RequestDigest: reader.RequestDigest, TargetCount: reader.TargetCount,
-		TargetStream: reader, ResumeRevision: head.Revision,
-	}
-	execution, err := NewDurableRequestTypedExecutionContext(home, key, recipe)
+	execution, err := service.openTerminalExecution(ctx, home, key, head, applied)
 	if err != nil {
 		return DurableRequestOutcome{}, err
 	}

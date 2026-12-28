@@ -322,26 +322,22 @@ func (client *AuthenticatedReplicatedClient) releaseHandshakeReservationLocked(
 	client.signalLocked()
 }
 
-func (client *AuthenticatedReplicatedClient) retireMuxConn(mc *pooledMuxReplicatedConn, poisoned bool) {
-	if mc == nil || !mc.dead.CompareAndSwap(false, true) {
-		return
-	}
-	ep := mc.pool
-	var becameEmpty bool
-	if ep != nil {
-		ep.mu.Lock()
-		for i, c := range ep.muxConns {
-			if c == mc {
-				last := len(ep.muxConns) - 1
-				ep.muxConns[i] = ep.muxConns[last]
-				ep.muxConns[last] = nil
-				ep.muxConns = ep.muxConns[:last]
-				break
-			}
+func removeMuxConnLocked(ep *replicatedEndpointPool, mc *pooledMuxReplicatedConn) bool {
+	for i, c := range ep.muxConns {
+		if c == mc {
+			last := len(ep.muxConns) - 1
+			ep.muxConns[i] = ep.muxConns[last]
+			ep.muxConns[last] = nil
+			ep.muxConns = ep.muxConns[:last]
+			break
 		}
-		ep.count--
-		becameEmpty = ep.count == 0 && !ep.removed
-		ep.mu.Unlock()
+	}
+	ep.count--
+	return ep.count == 0 && !ep.removed
+}
+
+func (client *AuthenticatedReplicatedClient) finishMuxConnRetire(ep *replicatedEndpointPool, mc *pooledMuxReplicatedConn, becameEmpty, poisoned bool) {
+	if ep != nil {
 		client.total.Add(-1)
 	}
 	if mc.mux != nil {
@@ -360,6 +356,20 @@ func (client *AuthenticatedReplicatedClient) retireMuxConn(mc *pooledMuxReplicat
 	}
 }
 
+func (client *AuthenticatedReplicatedClient) retireMuxConn(mc *pooledMuxReplicatedConn, poisoned bool) {
+	if mc == nil || !mc.dead.CompareAndSwap(false, true) {
+		return
+	}
+	ep := mc.pool
+	var becameEmpty bool
+	if ep != nil {
+		ep.mu.Lock()
+		becameEmpty = removeMuxConnLocked(ep, mc)
+		ep.mu.Unlock()
+	}
+	client.finishMuxConnRetire(ep, mc, becameEmpty, poisoned)
+}
+
 func (client *AuthenticatedReplicatedClient) trimIdleMuxConn(mc *pooledMuxReplicatedConn) bool {
 	ep := mc.pool
 	if ep == nil {
@@ -376,38 +386,13 @@ func (client *AuthenticatedReplicatedClient) trimIdleMuxConn(mc *pooledMuxReplic
 			idleCount++
 		}
 	}
-	if idleCount <= client.maxIdlePerEndpoint {
+	if idleCount <= client.maxIdlePerEndpoint || !mc.dead.CompareAndSwap(false, true) {
 		ep.mu.Unlock()
 		return false
 	}
-	if !mc.dead.CompareAndSwap(false, true) {
-		ep.mu.Unlock()
-		return false
-	}
-	for i, c := range ep.muxConns {
-		if c == mc {
-			last := len(ep.muxConns) - 1
-			ep.muxConns[i] = ep.muxConns[last]
-			ep.muxConns[last] = nil
-			ep.muxConns = ep.muxConns[:last]
-			break
-		}
-	}
-	ep.count--
-	becameEmpty := ep.count == 0 && !ep.removed
+	becameEmpty := removeMuxConnLocked(ep, mc)
 	ep.mu.Unlock()
-	client.total.Add(-1)
-	if mc.mux != nil {
-		_ = mc.mux.Close()
-	} else if mc.conn != nil {
-		_ = mc.conn.Close()
-	}
-	if becameEmpty {
-		client.maybePruneEmptyEndpoint(ep)
-	}
-	if client.waiters.Load() > 0 {
-		client.signalWaiters()
-	}
+	client.finishMuxConnRetire(ep, mc, becameEmpty, false)
 	return true
 }
 

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -376,19 +377,57 @@ func openEnrollmentIntentRecord(raw []byte, id [32]byte) (GroupEnrollmentIntent,
 func scalingDigest(raw []byte) replication.Digest { return replication.Digest(sha256.Sum256(raw)) }
 
 func scalingMutationError(result NativeResult, err error, session *NativeSession) error {
+	return scalingMutationErrorWith(result, err, session, ErrReplicatedCatalog)
+}
+
+func scalingMutationErrorWith(result NativeResult, err error, session *NativeSession, otherErr error) error {
 	if err != nil {
 		if session != nil && session.Status().Pending {
 			return errors.Join(ErrReplicatedCatalogPending, err)
 		}
 		return err
 	}
+	return catalogResultError(result, otherErr)
+}
+
+func catalogResultError(result NativeResult, otherErr error) error {
 	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
 		return ErrReplicatedCatalogConflict
 	}
 	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
+		return otherErr
 	}
 	return nil
+}
+
+func scalingDeleteMutation(current ReplicatedPointResult, key []byte) NativeMutation {
+	return NativeMutation{Kind: replication.MutationDeleteDigestEqual, Key: key,
+		ExpectedValueLength: uint64(len(current.Value)), ExpectedValueDigest: scalingDigest(current.Value)}
+}
+
+type presenceFence struct {
+	key      []byte
+	maximum  uint32
+	expected replication.Digest
+	empty    []byte
+}
+
+func (authority *ReplicatedCatalogAuthority) verifyPresenceFences(ctx context.Context, fences []presenceFence, requireEmpty bool) ([]NativeMutation, error) {
+	mutations := make([]NativeMutation, 0, len(fences))
+	for _, fence := range fences {
+		result, err := authority.readRaw(ctx, fence.key, fence.maximum)
+		if err != nil {
+			return nil, err
+		}
+		if (result.Found && fence.expected == (replication.Digest{})) ||
+			(!result.Found && fence.expected != (replication.Digest{})) ||
+			(result.Found && scalingDigest(result.Value) != fence.expected) ||
+			(requireEmpty && !result.Found && len(fence.empty) == 0) {
+			return nil, ErrScalingRevision
+		}
+		mutations = append(mutations, scalingPresenceFenceMutation(result, fence.key, fence.empty))
+	}
+	return mutations, nil
 }
 
 func scalingDirectoryMutation(current ReplicatedPointResult, key, value []byte) NativeMutation {

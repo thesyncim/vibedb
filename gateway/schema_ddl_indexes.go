@@ -93,7 +93,7 @@ func validateNewGlobalIndexRelation(
 	return rel, nil
 }
 
-func (state *Snapshot) applySchemaDDLGlobalIndexTopology(
+func (state *Snapshot) updateSchemaDDLGlobalIndexTopology(
 	placement distribution.TablePlacement,
 	sourceProfile ReplicatedTableProfile,
 	targetTable string,
@@ -101,6 +101,7 @@ func (state *Snapshot) applySchemaDDLGlobalIndexTopology(
 	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
 	logical replication.Digest,
 	profiles []ReplicatedTableProfile,
+	reconcile bool,
 ) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
 	config := cloneConfig(state.config)
 	oldDescriptors := state.indexDescriptors()
@@ -108,7 +109,6 @@ func (state *Snapshot) applySchemaDDLGlobalIndexTopology(
 		oldDescriptors, sourceProfile.Table, indexes, targetTable, finalRelations,
 	)
 	profiles = pruneDroppedGlobalIndexTopology(&config, profiles, oldGlobals, newGlobals)
-	// Rename base table placement when ALTER TABLE ... RENAME TO changes the table name.
 	if targetTable != sourceProfile.Table {
 		for i := range config.Placements {
 			if config.Placements[i].Table == sourceProfile.Table {
@@ -116,24 +116,32 @@ func (state *Snapshot) applySchemaDDLGlobalIndexTopology(
 			}
 		}
 	}
-	// Update all surviving profiles in this distribution.
-	for i := range profiles {
-		p, found := state.Placement(profiles[i].Table)
-		if !found {
-			return distribution.ClusterConfig{}, nil, ErrSchemaRollout
-		}
-		if p.Distribution == placement.Distribution {
-			if targetTable != sourceProfile.Table && profiles[i].Table == sourceProfile.Table {
-				profiles[i].Table = targetTable
+	if reconcile {
+		if targetTable != sourceProfile.Table {
+			for i := range profiles {
+				if profiles[i].Table == sourceProfile.Table {
+					profiles[i].Table = targetTable
+				}
 			}
-			profiles[i].SchemaGeneration++
-			profiles[i].LogicalSchemaDigest = logical
-			if relIdx, ok := relByTable.GetString(profiles[i].Table); ok {
-				profiles[i].Relation = replication.RelationID(finalRelations[relIdx].Relation)
+		}
+	} else {
+		for i := range profiles {
+			p, found := state.Placement(profiles[i].Table)
+			if !found {
+				return distribution.ClusterConfig{}, nil, ErrSchemaRollout
+			}
+			if p.Distribution == placement.Distribution {
+				if targetTable != sourceProfile.Table && profiles[i].Table == sourceProfile.Table {
+					profiles[i].Table = targetTable
+				}
+				profiles[i].SchemaGeneration++
+				profiles[i].LogicalSchemaDigest = logical
+				if relIdx, ok := relByTable.GetString(profiles[i].Table); ok {
+					profiles[i].Relation = replication.RelationID(finalRelations[relIdx].Relation)
+				}
 			}
 		}
 	}
-	// Add placement and profile for any newly introduced global index relation.
 	for i := range indexes {
 		idx := indexes[i]
 		if idx.Table != targetTable || idx.Flags&IndexGlobal == 0 || oldGlobals.HasString(idx.Relation) {
@@ -143,23 +151,46 @@ func (state *Snapshot) applySchemaDDLGlobalIndexTopology(
 		if err != nil {
 			return distribution.ClusterConfig{}, nil, err
 		}
-		config.Placements = append(config.Placements, distribution.TablePlacement{
-			Table:        idx.Relation,
-			Distribution: placement.Distribution,
-			Columns:      slices.Clone(idx.Paths),
-			Colocated:    true,
-		})
+		if _, placed := state.Placement(idx.Relation); !reconcile || !placed {
+			config.Placements = append(config.Placements, distribution.TablePlacement{
+				Table:        idx.Relation,
+				Distribution: placement.Distribution,
+				Columns:      slices.Clone(idx.Paths),
+				Colocated:    true,
+			})
+		}
+		if reconcile && slices.ContainsFunc(profiles, func(p ReplicatedTableProfile) bool { return p.Table == idx.Relation }) {
+			continue
+		}
+		gen := sourceProfile.SchemaGeneration
+		if !reconcile {
+			gen++
+		}
 		profiles = append(profiles, ReplicatedTableProfile{
 			Table:               idx.Relation,
 			Relation:            replication.RelationID(rel.Relation),
 			PrimaryKeys:         slices.Clone(idx.Paths),
-			SchemaGeneration:    sourceProfile.SchemaGeneration + 1,
+			SchemaGeneration:    gen,
 			LogicalSchemaDigest: logical,
 			MaxKeyBytes:         uint16(rel.Limits.MaxKeyBytes),
 			MaxDocumentBytes:    uint32(rel.Limits.MaxDocumentBytes),
 		})
 	}
 	return config, profiles, nil
+}
+
+func (state *Snapshot) applySchemaDDLGlobalIndexTopology(
+	placement distribution.TablePlacement,
+	sourceProfile ReplicatedTableProfile,
+	targetTable string,
+	indexes []IndexDescriptor,
+	finalRelations []sqldriver.ReplicatedShardRelationIdentity,
+	logical replication.Digest,
+	profiles []ReplicatedTableProfile,
+) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
+	return state.updateSchemaDDLGlobalIndexTopology(
+		placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles, false,
+	)
 }
 
 func (state *Snapshot) reconcileSchemaDDLGlobalIndexTopology(
@@ -171,61 +202,9 @@ func (state *Snapshot) reconcileSchemaDDLGlobalIndexTopology(
 	logical replication.Digest,
 	profiles []ReplicatedTableProfile,
 ) (distribution.ClusterConfig, []ReplicatedTableProfile, error) {
-	config := cloneConfig(state.config)
-	oldDescriptors := state.indexDescriptors()
-	oldGlobals, newGlobals, relByTable := indexSchemaDDLGlobalTopology(
-		oldDescriptors, sourceProfile.Table, indexes, targetTable, finalRelations,
+	return state.updateSchemaDDLGlobalIndexTopology(
+		placement, sourceProfile, targetTable, indexes, finalRelations, logical, profiles, true,
 	)
-	profiles = pruneDroppedGlobalIndexTopology(&config, profiles, oldGlobals, newGlobals)
-	if targetTable != sourceProfile.Table {
-		for i := range config.Placements {
-			if config.Placements[i].Table == sourceProfile.Table {
-				config.Placements[i].Table = targetTable
-			}
-		}
-		for i := range profiles {
-			if profiles[i].Table == sourceProfile.Table {
-				profiles[i].Table = targetTable
-			}
-		}
-	}
-	for i := range indexes {
-		idx := indexes[i]
-		if idx.Table != targetTable || idx.Flags&IndexGlobal == 0 || oldGlobals.HasString(idx.Relation) {
-			continue
-		}
-		rel, err := validateNewGlobalIndexRelation(idx, finalRelations, &relByTable)
-		if err != nil {
-			return distribution.ClusterConfig{}, nil, err
-		}
-		if _, placed := state.Placement(idx.Relation); !placed {
-			config.Placements = append(config.Placements, distribution.TablePlacement{
-				Table:        idx.Relation,
-				Distribution: placement.Distribution,
-				Columns:      slices.Clone(idx.Paths),
-				Colocated:    true,
-			})
-		}
-		hasProfile := false
-		for _, p := range profiles {
-			if p.Table == idx.Relation {
-				hasProfile = true
-				break
-			}
-		}
-		if !hasProfile {
-			profiles = append(profiles, ReplicatedTableProfile{
-				Table:               idx.Relation,
-				Relation:            replication.RelationID(rel.Relation),
-				PrimaryKeys:         slices.Clone(idx.Paths),
-				SchemaGeneration:    sourceProfile.SchemaGeneration,
-				LogicalSchemaDigest: logical,
-				MaxKeyBytes:         uint16(rel.Limits.MaxKeyBytes),
-				MaxDocumentBytes:    uint32(rel.Limits.MaxDocumentBytes),
-			})
-		}
-	}
-	return config, profiles, nil
 }
 
 func (current *Snapshot) schemaDDLPlanIndexes(table, sql string) ([]IndexDescriptor, bool, error) {

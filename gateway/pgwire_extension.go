@@ -197,88 +197,60 @@ func (b *PostgreSQLBackend) extensionManager() *clusterExtensionManager {
 	return b.extensions
 }
 
-func (m *clusterExtensionManager) createExtension(ctx context.Context, stmt *sqlast.CreateExtensionStmt) error {
-	if stmt == nil {
-		return fmt.Errorf("gateway: invalid CREATE EXTENSION descriptor")
-	}
+func (m *clusterExtensionManager) mutateExtensions(ctx context.Context, apply func(*ext.Manager) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
 	var before []byte
 	if m.store != nil {
 		var err error
-		before, err = m.mgr.Snapshot()
-		if err != nil {
+		if before, err = m.mgr.Snapshot(); err != nil {
 			return err
 		}
 	}
-
-	err := m.mgr.CreateExtension(stmt.Name, ext.CreateOptions{
-		IfNotExists: stmt.IfNotExists,
-		Schema:      stmt.Schema,
-		Version:     stmt.Version,
-		Cascade:     stmt.Cascade,
-	})
-	if err != nil {
+	if err := apply(m.mgr); err != nil {
 		return err
 	}
 	if m.store != nil {
-		after, snapErr := m.mgr.Snapshot()
-		if snapErr != nil {
+		after, err := m.mgr.Snapshot()
+		if err != nil {
 			_ = m.mgr.Restore(before)
-			return snapErr
+			return err
 		}
-		if saveErr := m.store.Save(ctx, after); saveErr != nil {
+		if err = m.store.Save(ctx, after); err != nil {
 			_ = m.mgr.Restore(before)
-			return saveErr
+			return err
 		}
 	}
 	return nil
+}
+
+func (m *clusterExtensionManager) createExtension(ctx context.Context, stmt *sqlast.CreateExtensionStmt) error {
+	if stmt == nil {
+		return fmt.Errorf("gateway: invalid CREATE EXTENSION descriptor")
+	}
+	return m.mutateExtensions(ctx, func(mgr *ext.Manager) error {
+		return mgr.CreateExtension(stmt.Name, ext.CreateOptions{
+			IfNotExists: stmt.IfNotExists,
+			Schema:      stmt.Schema,
+			Version:     stmt.Version,
+			Cascade:     stmt.Cascade,
+		})
+	})
 }
 
 func (m *clusterExtensionManager) dropExtension(ctx context.Context, stmt *sqlast.DropExtensionStmt) error {
 	if stmt == nil {
 		return fmt.Errorf("gateway: invalid DROP EXTENSION descriptor")
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	var before []byte
-	if m.store != nil {
-		var err error
-		before, err = m.mgr.Snapshot()
-		if err != nil {
-			return err
+	return m.mutateExtensions(ctx, func(mgr *ext.Manager) error {
+		if stmt.IfExists {
+			return mgr.DropExtensionIfExists(stmt.Name, stmt.Cascade)
 		}
-	}
-
-	var err error
-	if stmt.IfExists {
-		err = m.mgr.DropExtensionIfExists(stmt.Name, stmt.Cascade)
-	} else {
-		err = m.mgr.DropExtension(stmt.Name, stmt.Cascade)
-	}
-	if err != nil {
-		return err
-	}
-	if m.store != nil {
-		after, snapErr := m.mgr.Snapshot()
-		if snapErr != nil {
-			_ = m.mgr.Restore(before)
-			return snapErr
-		}
-		if saveErr := m.store.Save(ctx, after); saveErr != nil {
-			_ = m.mgr.Restore(before)
-			return saveErr
-		}
-	}
-	return nil
+		return mgr.DropExtension(stmt.Name, stmt.Cascade)
+	})
 }
 
 // queryExtensions is the extension Manager a session statement evaluates

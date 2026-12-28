@@ -233,43 +233,12 @@ var _ DurableRequestReplayableTargetStream = (*durableRequestRecipeStreamReader)
 
 func validDurableRequestStreamFixedContract(reader durableRequestRecipeStreamReader) bool {
 	identity, contract := reader.Identity, reader.Contract
-	if identity.ID == (distributedtxn.ID{}) ||
-		identity.ID != durableRequestTransactionID(reader.KeyDigest, reader.RequestDigest) ||
-		identity.RetryHome == (replication.RetryHome{}) ||
-		identity.RetryHome != durableRequestRetryHome(reader.KeyDigest, identity.ID) ||
-		identity.CatalogGeneration == 0 || identity.RecoveryLease <= 0 ||
-		reader.KeyDigest == (replication.Digest{}) || reader.RequestID == (replication.ID128{}) ||
-		reader.RequestDigest == (replication.Digest{}) ||
+	if !validDurableRequestContractBase(identity, contract, reader.KeyDigest, reader.RequestDigest, reader.RequestID) ||
 		contract.CatalogGeneration != identity.CatalogGeneration ||
 		contract.KeyDigest != reader.KeyDigest || contract.RequestDigest != reader.RequestDigest ||
 		contract.TargetCount != reader.TargetCount ||
 		contract.KernelSemanticsDigest != replication.Digest(requestledger.SemanticsDigest()) ||
-		contract.PinID != durableRequestPinID(reader.KeyDigest, reader.RequestDigest) ||
-		contract.PinEpoch == 0 ||
-		contract.PinDigest == (replication.Digest{}) ||
-		contract.RouteSchemaCertificateDigest == (replication.Digest{}) ||
-		contract.ApplyContractDigest == (replication.Digest{}) ||
-		contract.ResultGrammarDigest != durableRequestResultGrammarDigest() ||
-		contract.RetirementWitnessDigest == (replication.Digest{}) ||
-		contract.InitialStateDigest == (replication.Digest{}) ||
-		contract.CommitTerminalStateDigest == (replication.Digest{}) ||
-		contract.AbortTerminalStateDigest == (replication.Digest{}) ||
-		contract.TerminalSummaryDigest == (replication.Digest{}) ||
-		contract.CommitTerminalStateDigest == contract.AbortTerminalStateDigest ||
-		contract.CommitTransitionTag == 0 || contract.AbortTransitionTag == 0 ||
-		contract.CommitTransitionTag == contract.AbortTransitionTag ||
-		contract.CommitFinalWaveCount == 0 || contract.AbortFinalWaveCount == 0 ||
-		contract.MaxPendingWaveBytes == 0 ||
-		contract.MaxPendingWaveBytes > requestledger.MaxPendingWaveRecordBytes ||
-		contract.MaxContinuationBytes == 0 ||
-		contract.MaxContinuationBytes > requestledger.MaxContinuationRecordBytes ||
-		contract.MaxTerminalBytes == 0 || contract.MaxTerminalBytes > requestledger.MaxLifecyclePayloadBytes ||
-		(contract.MaxActivePayloadBytes == 0) != (contract.MaxActivePayloadChunks == 0) ||
-		contract.MaxActivePayloadBytes > requestledger.MaxDynamicWavePayloadBytes ||
-		contract.MaxActivePayloadChunks > requestledger.MaxDynamicWavePayloadChunks ||
-		contract.PlanBuildID != durableRequestPlanBuildID(reader.KeyDigest, reader.RequestDigest) ||
-		contract.PlanningLeaseSpan == 0 || contract.PlanningLeaseSpan > requestledger.MaxPlanningLeaseSpan ||
-		contract.PlanningLeaseGeneration == 0 {
+		contract.ResultGrammarDigest != durableRequestResultGrammarDigest() {
 		return false
 	}
 	program := DurableRequestLogicalProgram{

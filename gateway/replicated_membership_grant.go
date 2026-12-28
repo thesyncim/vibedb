@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/thesyncim/vibedb/internal/membershipgrant"
@@ -134,77 +135,57 @@ func (authority *ReplicatedCatalogAuthority) PublishMembershipGrant(ctx context.
 		!currentCatalog.replicatedCatalogCertifiesInitialGrant(grant) {
 		return ErrReplicatedCatalogConflict
 	}
-	ctx, err = authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	recordKey, pageKey := replicatedMembershipGrantKeys(grant.Group)
-	record, err := authority.readRaw(ctx, recordKey[:], maxReplicatedMembershipGrantBytes)
-	if err != nil {
-		return err
-	}
-	page, err := authority.readRaw(ctx, pageKey[:], maxReplicatedMembershipGrantPageBytes)
-	if err != nil {
-		return err
-	}
-	var groups []raftmember.GroupKey
-	if page.Found {
-		groups, err = openReplicatedMembershipGrantPage(pageKey.bucket(), page.Value)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		recordKey, pageKey := replicatedMembershipGrantKeys(grant.Group)
+		record, err := authority.readRaw(ctx, recordKey[:], maxReplicatedMembershipGrantBytes)
 		if err != nil {
 			return err
 		}
-	}
-	index, found := findReplicatedMembershipGrantGroup(groups, grant.Group)
-	if record.Found {
-		current, openErr := openReplicatedMembershipGrant(record.Value)
-		if openErr != nil || current.Group != grant.Group || !found {
-			return errors.Join(openErr, ErrReplicatedCatalogConflict)
+		page, err := authority.readRaw(ctx, pageKey[:], maxReplicatedMembershipGrantPageBytes)
+		if err != nil {
+			return err
 		}
-		if current == grant {
-			return nil
+		var groups []raftmember.GroupKey
+		if page.Found {
+			groups, err = openReplicatedMembershipGrantPage(pageKey.bucket(), page.Value)
+			if err != nil {
+				return err
+			}
 		}
-		return ErrReplicatedCatalogConflict
-	}
-	if found || len(groups) >= maxReplicatedMembershipGrantsPerPage {
-		return ErrReplicatedCatalogConflict
-	}
-	groups = append(groups, raftmember.GroupKey{})
-	copy(groups[index+1:], groups[index:])
-	groups[index] = grant.Group
-	recordBytes, err := appendReplicatedMembershipGrant(nil, grant)
-	if err != nil {
-		return err
-	}
-	authority.scratch = authority.scratch[:0]
-	authority.scratch, err = appendReplicatedMembershipGrantPage(authority.scratch, pageKey.bucket(), groups)
-	if err != nil {
-		return err
-	}
-	witness := cut.witness
-	witnessDigest := sha256.Sum256(witness)
-	mutations := []NativeMutation{{Kind: replication.MutationPutDigestEqual,
-		Key: replicatedCatalogHeadWitnessKey[:], Value: witness,
-		ExpectedValueLength: uint64(len(witness)), ExpectedValueDigest: replication.Digest(witnessDigest)},
-		{Kind: replication.MutationPutAbsentOrEqual, Key: recordKey[:], Value: recordBytes}}
-	if !page.Found {
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutAbsentOrEqual,
-			Key: pageKey[:], Value: authority.scratch})
-	} else {
-		digest := sha256.Sum256(page.Value)
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
-			Key: pageKey[:], Value: authority.scratch,
-			ExpectedValueLength: uint64(len(page.Value)), ExpectedValueDigest: replication.Digest(digest)})
-	}
-	native, err := authority.session.MutateBatch(ctx, mutations)
-	return authority.finishMembershipGrantMutation(native, err)
+		index, found := findReplicatedMembershipGrantGroup(groups, grant.Group)
+		if record.Found {
+			current, openErr := openReplicatedMembershipGrant(record.Value)
+			if openErr != nil || current.Group != grant.Group || !found {
+				return errors.Join(openErr, ErrReplicatedCatalogConflict)
+			}
+			if current == grant {
+				return nil
+			}
+			return ErrReplicatedCatalogConflict
+		}
+		if found || len(groups) >= maxReplicatedMembershipGrantsPerPage {
+			return ErrReplicatedCatalogConflict
+		}
+		groups = append(groups, raftmember.GroupKey{})
+		copy(groups[index+1:], groups[index:])
+		groups[index] = grant.Group
+		recordBytes, err := appendReplicatedMembershipGrant(nil, grant)
+		if err != nil {
+			return err
+		}
+		authority.scratch = authority.scratch[:0]
+		authority.scratch, err = appendReplicatedMembershipGrantPage(authority.scratch, pageKey.bucket(), groups)
+		if err != nil {
+			return err
+		}
+		mutations := []NativeMutation{
+			scalingPresenceFenceMutation(ReplicatedPointResult{Found: true, Value: cut.witness}, replicatedCatalogHeadWitnessKey[:], nil),
+			scalingRecordMutation(record, recordKey[:], recordBytes),
+			scalingDirectoryMutation(page, pageKey[:], authority.scratch),
+		}
+		native, err := authority.session.MutateBatch(ctx, mutations)
+		return scalingMutationError(native, err, authority.session)
+	})
 }
 
 func (snapshot *Snapshot) replicatedCatalogCertifiesInitialGrant(grant membershipgrant.Grant) bool {
@@ -886,26 +867,16 @@ func (authority *ReplicatedCatalogAuthority) FinalizeReplicaReplacement(
 		authority.session.bundle.maxMutations < 3 {
 		return ErrReplicatedCatalog
 	}
-	ctx, err := authority.authorizedContext(ctx)
-	if err != nil {
-		return err
-	}
-	authority.mu.Lock()
-	defer authority.mu.Unlock()
-	if err = authority.requireRouteSeedServingLocked(); err != nil {
-		return err
-	}
-	if authority.session.Status().Pending {
-		return ErrReplicatedCatalogPending
-	}
-	cut, err := authority.readCatalogCut(ctx)
-	if err != nil {
-		return err
-	}
-	if err = authority.validateReplicaGrantSettlement(ctx, expected, cut); err != nil {
-		return err
-	}
-	return authority.finalizeReplicaGrantAtCut(ctx, expected, cut)
+	return authority.withMutation(ctx, true, func(ctx context.Context) error {
+		cut, err := authority.readCatalogCut(ctx)
+		if err != nil {
+			return err
+		}
+		if err = authority.validateReplicaGrantSettlement(ctx, expected, cut); err != nil {
+			return err
+		}
+		return authority.finalizeReplicaGrantAtCut(ctx, expected, cut)
+	})
 }
 
 // validateReplicaGrantSettlement proves that a retained grant has completed
@@ -989,49 +960,20 @@ func (authority *ReplicatedCatalogAuthority) finalizeReplicaGrantAtCut(ctx conte
 	if !found {
 		return ErrReplicatedCatalogConflict
 	}
-	groups = append(groups[:position], groups[position+1:]...)
-	witnessDigest := sha256.Sum256(cut.witness)
-	recordDigest := sha256.Sum256(record.Value)
-	pageDigest := sha256.Sum256(page.Value)
+	groups = slices.Delete(groups, position, position+1)
 	mutations := []NativeMutation{
-		{Kind: replication.MutationPutDigestEqual,
-			Key: replicatedCatalogHeadWitnessKey, Value: cut.witness,
-			ExpectedValueLength: uint64(len(cut.witness)),
-			ExpectedValueDigest: replication.Digest(witnessDigest)},
-		{Kind: replication.MutationDeleteDigestEqual,
-			Key: recordKey[:], ExpectedValueLength: uint64(len(record.Value)),
-			ExpectedValueDigest: replication.Digest(recordDigest)},
+		scalingPresenceFenceMutation(ReplicatedPointResult{Found: true, Value: cut.witness}, replicatedCatalogHeadWitnessKey, nil),
+		scalingDeleteMutation(record, recordKey[:]),
 	}
 	if len(groups) == 0 {
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationDeleteDigestEqual,
-			Key: pageKey[:], ExpectedValueLength: uint64(len(page.Value)),
-			ExpectedValueDigest: replication.Digest(pageDigest)})
+		mutations = append(mutations, scalingDeleteMutation(page, pageKey[:]))
 	} else {
 		pageBytes, pageErr := appendReplicatedMembershipGrantPage(nil, pageKey.bucket(), groups)
 		if pageErr != nil {
 			return pageErr
 		}
-		mutations = append(mutations, NativeMutation{Kind: replication.MutationPutDigestEqual,
-			Key: pageKey[:], Value: pageBytes,
-			ExpectedValueLength: uint64(len(page.Value)),
-			ExpectedValueDigest: replication.Digest(pageDigest)})
+		mutations = append(mutations, scalingDirectoryMutation(page, pageKey[:], pageBytes))
 	}
 	native, err := authority.session.MutateBatch(ctx, mutations)
-	return authority.finishMembershipGrantMutation(native, err)
-}
-
-func (authority *ReplicatedCatalogAuthority) finishMembershipGrantMutation(result NativeResult, err error) error {
-	if err != nil {
-		if authority.session.Status().Pending {
-			return errors.Join(ErrReplicatedCatalogPending, err)
-		}
-		return err
-	}
-	if result.Completion.ResultCode == replicatedstate.ResultIndexConflict {
-		return ErrReplicatedCatalogConflict
-	}
-	if result.Completion.ResultCode != replicatedstate.ResultApplied {
-		return ErrReplicatedCatalog
-	}
-	return nil
+	return scalingMutationError(native, err, authority.session)
 }

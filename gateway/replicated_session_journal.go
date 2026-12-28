@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -252,7 +251,7 @@ func (journal *NativeSessionJournal) storeLocked(state durableNativeSessionState
 			return errors.Join(syncErr, file.Close())
 		}
 	}
-	if err = writeNativeSessionJournalFull(file, raw); err == nil {
+	if err = writeFull(file, raw); err == nil {
 		err = file.Sync()
 	}
 	err = errors.Join(err, file.Close())
@@ -391,20 +390,6 @@ func nativeSessionJournalDigest(record []byte) [32]byte {
 	var digest [32]byte
 	copy(digest[:], hash.Sum(nil))
 	return digest
-}
-
-func writeNativeSessionJournalFull(writer io.Writer, raw []byte) error {
-	for len(raw) != 0 {
-		written, err := writer.Write(raw)
-		if err != nil {
-			return err
-		}
-		if written <= 0 || written > len(raw) {
-			return io.ErrShortWrite
-		}
-		raw = raw[written:]
-	}
-	return nil
 }
 
 func equal4(raw []byte, value [4]byte) bool {

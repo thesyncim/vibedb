@@ -69,31 +69,10 @@ func (executor *ReplicatedExecutor) ReadTransactionRecovery(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, &ReplicatedRefusalError{Code: response.Refusal})
-			preferred = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedTransactionRecoveryResult{},
-				&ReplicatedRefusalError{Code: response.Refusal}
-		}
-		if !validReplicatedResponseState(response) ||
-			response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-			continue
-		}
-		if !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			if validReplicatedReadRefusal(response, shardservice.ReplicatedRefusalStaleFence) {
-				return ReplicatedTransactionRecoveryResult{},
-					&ReplicatedRefusalError{Code: response.Refusal}
-			}
-			joined = errors.Join(joined, ErrReplicatedRoute)
+		if fatal, retryErr := executor.checkReplicatedResponseEnvelope(route, endpoint, state, response, true, true); fatal != nil {
+			return ReplicatedTransactionRecoveryResult{}, fatal
+		} else if retryErr != nil {
+			joined = errors.Join(joined, retryErr)
 			preferred = 0
 			continue
 		}

@@ -211,6 +211,49 @@ func (authority *ReplicatedCatalogAuthority) requireRouteSeedServingLocked() err
 	return nil
 }
 
+func (authority *ReplicatedCatalogAuthority) withMutation(ctx context.Context, rejectPending bool, fn func(context.Context) error) error {
+	bound, err := authority.authorizedContext(ctx)
+	if err != nil {
+		return err
+	}
+	authority.mu.Lock()
+	defer authority.mu.Unlock()
+	if err = authority.requireRouteSeedServingLocked(); err != nil {
+		return err
+	}
+	if rejectPending && authority.session.Status().Pending {
+		return ErrReplicatedCatalogPending
+	}
+	return fn(bound)
+}
+
+func publishCatalogCAS(ctx context.Context, authority *ReplicatedCatalogAuthority, build func(*Snapshot) (*Snapshot, []NativeMutation, error)) error {
+	for {
+		current, err := authority.Read(ctx)
+		if err != nil {
+			return err
+		}
+		next, mutations, err := build(current)
+		if err != nil || next == nil {
+			return err
+		}
+		if len(mutations) > 0 {
+			err = authority.publishCatalogHeadWith(ctx, current.Generation(), next, nil, nil, mutations...)
+		} else {
+			err = authority.Publish(ctx, current.Generation(), next)
+		}
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, ErrCatalogGenerationMismatch) && !errors.Is(err, ErrReplicatedCatalogConflict) {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+}
+
 func (session *NativeSession) baseRelation() replication.RelationID {
 	if session == nil {
 		return 0

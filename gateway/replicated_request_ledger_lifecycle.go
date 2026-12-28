@@ -412,10 +412,7 @@ func (ledger *DurableRequestLedgerRF3) ReadRow(
 		observation.Retries = uint64(result.Retries)
 	}
 	if err != nil {
-		observation.Failed = true
-		if ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-		}
+		ledger.observeRequestLedgerRead(observation, true)
 		return DurableRequestLifecycleRow{}, err
 	}
 	row := DurableRequestLifecycleRow{
@@ -423,9 +420,7 @@ func (ledger *DurableRequestLedgerRF3) ReadRow(
 		Kind: result.AuthoritativeKind, Retries: result.Retries,
 	}
 	if !result.Found {
-		if ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-		}
+		ledger.observeRequestLedgerRead(observation, false)
 		return row, nil
 	}
 	// Read transfers its detached transport value. Keep the sole backing buffer:
@@ -434,15 +429,10 @@ func (ledger *DurableRequestLedgerRF3) ReadRow(
 	// every recovery read.
 	row.Raw = result.Value
 	if err := row.decode(read.PendingSteps); err != nil {
-		observation.Failed = true
-		if ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-		}
+		ledger.observeRequestLedgerRead(observation, true)
 		return DurableRequestLifecycleRow{}, errors.Join(err, ErrDurableRequestConflict)
 	}
-	if ledger.readCollector != nil {
-		ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-	}
+	ledger.observeRequestLedgerRead(observation, false)
 	return row, nil
 }
 
@@ -455,81 +445,38 @@ func (ledger *DurableRequestLedgerRF3) ReadWaveCut(
 	key requestledger.RequestKey,
 	pendingSteps []requestledger.StepRef,
 ) (durableRequestWaveReadCut, error) {
-	if ledger == nil || ledger.client == nil || ctx == nil || !key.Valid() ||
-		len(pendingSteps) < requestledger.MaxPendingWaveSteps {
-		if ledger != nil && ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(DurableRequestLedgerReadObservation{
-				Kind: replicatedstate.RequestLedgerReadWave, Failed: true,
-			})
-		}
+	if len(pendingSteps) < requestledger.MaxPendingWaveSteps {
+		ledger.observeRequestLedgerRead(DurableRequestLedgerReadObservation{
+			Kind: replicatedstate.RequestLedgerReadWave,
+		}, true)
 		return durableRequestWaveReadCut{}, ErrDurableRequest
 	}
-	derivedHome, err := requestledger.Home(key)
-	if err != nil || derivedHome != home.Point {
-		if ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(DurableRequestLedgerReadObservation{
-				Kind: replicatedstate.RequestLedgerReadWave, Failed: true,
-			})
-		}
-		return durableRequestWaveReadCut{}, errors.Join(err, ErrDurableRequestConflict)
-	}
-	result, err := ledger.client.Read(ctx, home, ReplicatedRequestLedgerRead{
-		Key: key, ExpectedRangeIdentity: requestledger.Digest(home.Identity),
-		Kind: replicatedstate.RequestLedgerReadWave, MinimumApplied: 1,
-		MaxBytes: uint32(replicatedstate.MaxRequestLedgerWaveReadBytes),
-	})
-	observation := DurableRequestLedgerReadObservation{
-		Kind:          replicatedstate.RequestLedgerReadWave,
-		ResponseBytes: uint64(len(result.Value)),
-	}
-	if result.Retries > 0 {
-		observation.Retries = uint64(result.Retries)
-	}
+	result, observation, err := ledger.readCut(ctx, home, key, replicatedstate.RequestLedgerReadWave,
+		replicatedstate.MaxRequestLedgerWaveReadBytes)
 	if err != nil {
-		observation.Failed = true
-		if ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-		}
+		ledger.observeRequestLedgerRead(observation, true)
 		return durableRequestWaveReadCut{}, err
-	}
-	if !result.Found || result.AuthoritativeKind != replicatedstate.RequestLedgerReadWave {
-		observation.Failed = true
-		if ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-		}
-		return durableRequestWaveReadCut{}, ErrDurableRequestConflict
 	}
 	value, err := replicatedstate.OpenRequestLedgerWaveReadValue(result.Value)
 	if err != nil {
-		observation.Failed = true
-		if ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-		}
+		ledger.observeRequestLedgerRead(observation, true)
 		return durableRequestWaveReadCut{}, errors.Join(err, ErrDurableRequestConflict)
 	}
 	head, err := requestledger.OpenHead(value.Head)
 	if err != nil || head.Key != key {
-		observation.Failed = true
-		if ledger.readCollector != nil {
-			ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-		}
+		ledger.observeRequestLedgerRead(observation, true)
 		return durableRequestWaveReadCut{}, errors.Join(err, ErrDurableRequestConflict)
 	}
 	cut := durableRequestWaveReadCut{Head: head, Applied: result.Applied}
 	if value.PendingFound {
 		view, openErr := requestledger.OpenPendingWaveInto(value.Pending, pendingSteps)
 		if openErr != nil {
-			observation.Failed = true
-			if ledger.readCollector != nil {
-				ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-			}
+			ledger.observeRequestLedgerRead(observation, true)
 			return durableRequestWaveReadCut{}, errors.Join(openErr, ErrDurableRequestConflict)
 		}
 		cut.Pending = view.Record()
 	}
-	if ledger.readCollector != nil {
-		ledger.readCollector.ObserveDurableRequestLedgerRead(observation)
-	}
+	ledger.observeRequestLedgerRead(observation, false)
 	return cut, nil
 }
 

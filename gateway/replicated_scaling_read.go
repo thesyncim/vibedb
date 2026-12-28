@@ -66,6 +66,57 @@ func reduceCurrentNodeDirectory(nodes []NodeRecord) ([]NodeRecord, error) {
 	return result, nil
 }
 
+func (authority *ReplicatedCatalogAuthority) readNodeDirectoryCut(ctx context.Context, requireFound bool) ([]NodeRecord, uint64, replication.Digest, bool, error) {
+	for attempt := 0; attempt < authority.executor.maxAttempts; attempt++ {
+		directoryResult, err := authority.readRaw(ctx, scalingNodeDirectoryKey, maxScalingNodeDirectoryBytes)
+		if err != nil {
+			return nil, 0, replication.Digest{}, false, err
+		}
+		if !directoryResult.Found {
+			if requireFound {
+				return nil, 0, replication.Digest{}, false, ErrScalingNodeMissing
+			}
+			return nil, 0, replication.Digest{}, false, nil
+		}
+		entries, err := openScalingNodeDirectory(directoryResult.Value)
+		if err != nil {
+			return nil, 0, replication.Digest{}, false, err
+		}
+		payload, err := openTypedControlPlaneDocument(directoryResult.Value, scalingNodeDirectoryDocumentID[:], maxScalingNodeDirectoryBytes)
+		if err != nil {
+			return nil, 0, replication.Digest{}, false, err
+		}
+		var directory scalingNodeDirectory
+		if err = vibejson.Unmarshal(payload, &directory); err != nil || directory.Revision == 0 {
+			return nil, 0, replication.Digest{}, false, errors.Join(err, ErrInvalidScalingMetadata)
+		}
+		nodes := make([]NodeRecord, len(entries))
+		for index, entry := range entries {
+			var node rafttransport.NodeID
+			copy(node[:], entry.NodeID)
+			result, readErr := authority.readRaw(ctx, scalingNodeKey(node, entry.Incarnation), maxScalingNodeRecordBytes)
+			if readErr != nil {
+				return nil, 0, replication.Digest{}, false, readErr
+			}
+			if !result.Found || scalingDigest(result.Value) != replication.Digest(entry.Digest) {
+				continue
+			}
+			nodes[index], err = openScalingNodeRecord(result.Value, node, entry.Incarnation)
+			if err != nil {
+				return nil, 0, replication.Digest{}, false, err
+			}
+		}
+		latest, err := authority.readRaw(ctx, scalingNodeDirectoryKey, maxScalingNodeDirectoryBytes)
+		if err != nil {
+			return nil, 0, replication.Digest{}, false, err
+		}
+		if latest.Found && bytes.Equal(latest.Value, directoryResult.Value) {
+			return nodes, directory.Revision, scalingDigest(directoryResult.Value), true, nil
+		}
+	}
+	return nil, 0, replication.Digest{}, false, ErrReplicatedCatalogConflict
+}
+
 // ReadNodeDirectory returns the complete node cut and the replicated
 // directory revision in the same linearizable read. The revision is global to
 // the cut; deriving it from per-node record revisions would reject a valid
@@ -76,62 +127,15 @@ func (authority *ReplicatedCatalogAuthority) ReadNodeDirectory(
 	if authority == nil || ctx == nil {
 		return nil, 0, ErrInvalidScalingMetadata
 	}
-	for attempt := 0; attempt < authority.executor.maxAttempts; attempt++ {
-		directoryResult, err := authority.readRaw(ctx, scalingNodeDirectoryKey, maxScalingNodeDirectoryBytes)
-		if err != nil {
-			return nil, 0, err
-		}
-		if !directoryResult.Found {
-			return nil, 0, nil
-		}
-		entries, err := openScalingNodeDirectory(directoryResult.Value)
-		if err != nil {
-			return nil, 0, err
-		}
-		payload, payloadErr := openTypedControlPlaneDocument(directoryResult.Value, scalingNodeDirectoryDocumentID[:], maxScalingNodeDirectoryBytes)
-		if payloadErr != nil {
-			return nil, 0, payloadErr
-		}
-		var directory scalingNodeDirectory
-		if payloadErr = vibejson.Unmarshal(payload, &directory); payloadErr != nil || directory.Revision == 0 {
-			return nil, 0, errors.Join(payloadErr, ErrInvalidScalingMetadata)
-		}
-		nodes := make([]NodeRecord, len(entries))
-		for index, entry := range entries {
-			var node rafttransport.NodeID
-			copy(node[:], entry.NodeID)
-			key := scalingNodeKey(node, entry.Incarnation)
-			result, readErr := authority.readRaw(ctx, key, maxScalingNodeRecordBytes)
-			if readErr != nil {
-				return nil, 0, readErr
-			}
-			if !result.Found {
-				// The directory child may have been replaced or removed by a
-				// concurrent authority after the cut was read. Restart the
-				// bounded cut assembly instead of returning a mixed-epoch error.
-				continue
-			}
-			if len(result.Value) == 0 || scalingDigest(result.Value) != replication.Digest(entry.Digest) {
-				continue
-			}
-			nodes[index], err = openScalingNodeRecord(result.Value, node, entry.Incarnation)
-			if err != nil {
-				return nil, 0, err
-			}
-		}
-		latest, err := authority.readRaw(ctx, scalingNodeDirectoryKey, maxScalingNodeDirectoryBytes)
-		if err != nil {
-			return nil, 0, err
-		}
-		if latest.Found && bytes.Equal(latest.Value, directoryResult.Value) {
-			current, reduceErr := reduceCurrentNodeDirectory(nodes)
-			if reduceErr != nil {
-				return nil, 0, reduceErr
-			}
-			return current, directory.Revision, nil
-		}
+	nodes, revision, _, found, err := authority.readNodeDirectoryCut(ctx, false)
+	if err != nil || !found {
+		return nil, 0, err
 	}
-	return nil, 0, ErrReplicatedCatalogConflict
+	current, err := reduceCurrentNodeDirectory(nodes)
+	if err != nil {
+		return nil, 0, err
+	}
+	return current, revision, nil
 }
 
 // ReadNodeDirectoryCut returns a complete, globally revisioned physical-node
@@ -141,63 +145,21 @@ func (authority *ReplicatedCatalogAuthority) ReadNodeDirectoryCut(ctx context.Co
 	if authority == nil || ctx == nil {
 		return NodeDirectoryCut{}, ErrInvalidScalingMetadata
 	}
-	for attempt := 0; attempt < authority.executor.maxAttempts; attempt++ {
-		directoryResult, err := authority.readRaw(ctx, scalingNodeDirectoryKey, maxScalingNodeDirectoryBytes)
-		if err != nil {
-			return NodeDirectoryCut{}, err
-		}
-		if !directoryResult.Found {
-			return NodeDirectoryCut{}, ErrScalingNodeMissing
-		}
-		entries, err := openScalingNodeDirectory(directoryResult.Value)
-		if err != nil {
-			return NodeDirectoryCut{}, err
-		}
-		payload, err := openTypedControlPlaneDocument(directoryResult.Value, scalingNodeDirectoryDocumentID[:], maxScalingNodeDirectoryBytes)
-		if err != nil {
-			return NodeDirectoryCut{}, err
-		}
-		var directory scalingNodeDirectory
-		if err = vibejson.Unmarshal(payload, &directory); err != nil || directory.Revision == 0 {
-			return NodeDirectoryCut{}, errors.Join(err, ErrInvalidScalingMetadata)
-		}
-		nodes := make([]NodeRecord, len(entries))
-		for index, entry := range entries {
-			var node rafttransport.NodeID
-			copy(node[:], entry.NodeID)
-			result, readErr := authority.readRaw(ctx, scalingNodeKey(node, entry.Incarnation), maxScalingNodeRecordBytes)
-			if readErr != nil {
-				return NodeDirectoryCut{}, readErr
-			}
-			if !result.Found || scalingDigest(result.Value) != replication.Digest(entry.Digest) {
-				// A child changed after the directory preimage was read. Retry
-				// the entire bounded cut, never assemble rows from mixed epochs.
-				continue
-			}
-			nodes[index], err = openScalingNodeRecord(result.Value, node, entry.Incarnation)
-			if err != nil {
-				return NodeDirectoryCut{}, err
-			}
-		}
-		latest, err := authority.readRaw(ctx, scalingNodeDirectoryKey, maxScalingNodeDirectoryBytes)
-		if err != nil {
-			return NodeDirectoryCut{}, err
-		}
-		if latest.Found && bytes.Equal(latest.Value, directoryResult.Value) {
-			var generation uint64
-			for _, node := range nodes {
-				if node.CatalogGeneration > generation {
-					generation = node.CatalogGeneration
-				}
-			}
-			cut := NodeDirectoryCut{Revision: directory.Revision, Digest: scalingDigest(directoryResult.Value), CatalogGeneration: generation, Nodes: nodes}
-			if !cut.Valid() {
-				return NodeDirectoryCut{}, ErrInvalidScalingMetadata
-			}
-			return cut, nil
+	nodes, revision, digest, _, err := authority.readNodeDirectoryCut(ctx, true)
+	if err != nil {
+		return NodeDirectoryCut{}, err
+	}
+	var generation uint64
+	for _, node := range nodes {
+		if node.CatalogGeneration > generation {
+			generation = node.CatalogGeneration
 		}
 	}
-	return NodeDirectoryCut{}, ErrReplicatedCatalogConflict
+	cut := NodeDirectoryCut{Revision: revision, Digest: digest, CatalogGeneration: generation, Nodes: nodes}
+	if !cut.Valid() {
+		return NodeDirectoryCut{}, ErrInvalidScalingMetadata
+	}
+	return cut, nil
 }
 
 func (authority *ReplicatedCatalogAuthority) ReadScalingIntent(ctx context.Context, id [32]byte) (ScalingIntent, error) {
@@ -247,44 +209,63 @@ func (authority *ReplicatedCatalogAuthority) readScalingIntentDirectoryEntry(ctx
 	return intent, nil
 }
 
-func (authority *ReplicatedCatalogAuthority) ListScalingIntents(ctx context.Context) ([]ScalingIntent, error) {
-	if authority == nil || ctx == nil {
-		return nil, ErrInvalidScalingMetadata
-	}
+func readConsistentScalingDirectory[T any](
+	ctx context.Context,
+	authority *ReplicatedCatalogAuthority,
+	key []byte,
+	docID []byte,
+	maxBytes uint32,
+	maxEntries int,
+	retryOnConflict bool,
+	load func(context.Context, [32]byte, scalingIDDirectoryEntry) (T, error),
+	keep func(T) bool,
+) ([]T, error) {
 retryCut:
 	for attempt := 0; attempt < authority.executor.maxAttempts; attempt++ {
-		directoryResult, err := authority.readRaw(ctx, scalingIntentDirectoryKey, maxScalingIntentDirectoryBytes)
+		directoryResult, err := authority.readRaw(ctx, key, maxBytes)
 		if err != nil {
 			return nil, err
 		}
 		if !directoryResult.Found {
 			return nil, nil
 		}
-		entries, err := openScalingIDDirectory(directoryResult.Value, scalingIntentDirectoryDocumentID[:], maxScalingIntentDirectoryBytes, MaxScalingIntents)
+		entries, err := openScalingIDDirectory(directoryResult.Value, docID, int(maxBytes), maxEntries)
 		if err != nil {
 			return nil, err
 		}
-		intents := make([]ScalingIntent, len(entries))
-		for index, entry := range entries {
+		items := make([]T, 0, len(entries))
+		for _, entry := range entries {
 			var id [32]byte
 			copy(id[:], entry.ID)
-			intents[index], err = authority.readScalingIntentDirectoryEntry(ctx, id, entry)
-			if err != nil {
-				if errors.Is(err, ErrReplicatedCatalogConflict) {
+			item, readErr := load(ctx, id, entry)
+			if readErr != nil {
+				if retryOnConflict && errors.Is(readErr, ErrReplicatedCatalogConflict) {
 					continue retryCut
 				}
-				return nil, err
+				return nil, readErr
+			}
+			if keep == nil || keep(item) {
+				items = append(items, item)
 			}
 		}
-		latest, err := authority.readRaw(ctx, scalingIntentDirectoryKey, maxScalingIntentDirectoryBytes)
+		latest, err := authority.readRaw(ctx, key, maxBytes)
 		if err != nil {
 			return nil, err
 		}
 		if latest.Found && bytes.Equal(latest.Value, directoryResult.Value) {
-			return intents, nil
+			return items, nil
 		}
 	}
 	return nil, ErrReplicatedCatalogConflict
+}
+
+func (authority *ReplicatedCatalogAuthority) ListScalingIntents(ctx context.Context) ([]ScalingIntent, error) {
+	if authority == nil || ctx == nil {
+		return nil, ErrInvalidScalingMetadata
+	}
+	return readConsistentScalingDirectory(ctx, authority, scalingIntentDirectoryKey,
+		scalingIntentDirectoryDocumentID[:], maxScalingIntentDirectoryBytes, MaxScalingIntents,
+		true, authority.readScalingIntentDirectoryEntry, nil)
 }
 
 // ListScalingTerminalIntents reads the bounded completion history. Completed
@@ -296,44 +277,9 @@ func (authority *ReplicatedCatalogAuthority) ListScalingTerminalIntents(ctx cont
 	if authority == nil || ctx == nil {
 		return nil, ErrInvalidScalingMetadata
 	}
-	for attempt := 0; attempt < authority.executor.maxAttempts; attempt++ {
-		directoryResult, err := authority.readRaw(ctx, scalingHistoryKey, maxScalingTerminalHistoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if !directoryResult.Found {
-			return nil, nil
-		}
-		entries, err := openScalingIDDirectory(directoryResult.Value, scalingHistoryDocumentID[:],
-			maxScalingTerminalHistoryBytes, maxScalingTerminalHistory)
-		if err != nil {
-			return nil, err
-		}
-		intents := make([]ScalingIntent, len(entries))
-		for index, entry := range entries {
-			var id [32]byte
-			copy(id[:], entry.ID)
-			intents[index], err = authority.readScalingIntentDirectoryEntry(ctx, id, entry)
-			if err != nil {
-				if errors.Is(err, ErrReplicatedCatalogConflict) {
-					intents = nil
-					break
-				}
-				return nil, err
-			}
-		}
-		if intents == nil {
-			continue
-		}
-		latest, err := authority.readRaw(ctx, scalingHistoryKey, maxScalingTerminalHistoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if latest.Found && bytes.Equal(latest.Value, directoryResult.Value) {
-			return intents, nil
-		}
-	}
-	return nil, ErrReplicatedCatalogConflict
+	return readConsistentScalingDirectory(ctx, authority, scalingHistoryKey,
+		scalingHistoryDocumentID[:], maxScalingTerminalHistoryBytes, maxScalingTerminalHistory,
+		true, authority.readScalingIntentDirectoryEntry, nil)
 }
 
 func (authority *ReplicatedCatalogAuthority) ReadEnrollmentIntent(ctx context.Context, id [32]byte) (GroupEnrollmentIntent, error) {
@@ -387,43 +333,11 @@ func (authority *ReplicatedCatalogAuthority) ListEnrollmentIntents(ctx context.C
 	if authority == nil || ctx == nil || invalidGroupKey(groupKey) {
 		return nil, ErrInvalidScalingMetadata
 	}
-retryCut:
-	for attempt := 0; attempt < authority.executor.maxAttempts; attempt++ {
-		directoryResult, err := authority.readRaw(ctx, enrollmentDirectoryKey, maxEnrollmentDirectoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if !directoryResult.Found {
-			return nil, nil
-		}
-		entries, err := openScalingIDDirectory(directoryResult.Value, enrollmentDirectoryDocumentID[:], maxEnrollmentDirectoryBytes, MaxEnrollmentIntents)
-		if err != nil {
-			return nil, err
-		}
-		intents := make([]GroupEnrollmentIntent, 0, len(entries))
-		for _, entry := range entries {
-			var id [32]byte
-			copy(id[:], entry.ID)
-			intent, readErr := authority.readEnrollmentDirectoryEntry(ctx, id, entry)
-			if readErr != nil {
-				if errors.Is(readErr, ErrReplicatedCatalogConflict) {
-					continue retryCut
-				}
-				return nil, readErr
-			}
-			if intent.Group == groupKey {
-				intents = append(intents, intent)
-			}
-		}
-		latest, err := authority.readRaw(ctx, enrollmentDirectoryKey, maxEnrollmentDirectoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if latest.Found && bytes.Equal(latest.Value, directoryResult.Value) {
-			return intents, nil
-		}
-	}
-	return nil, ErrReplicatedCatalogConflict
+	return readConsistentScalingDirectory(ctx, authority, enrollmentDirectoryKey,
+		enrollmentDirectoryDocumentID[:], maxEnrollmentDirectoryBytes, MaxEnrollmentIntents,
+		true, authority.readEnrollmentDirectoryEntry, func(intent GroupEnrollmentIntent) bool {
+			return intent.Group == groupKey
+		})
 }
 
 func (authority *ReplicatedCatalogAuthority) ScanNodeReferences(ctx context.Context, node rafttransport.NodeID, incarnation uint64) (NodeReferenceEvidence, error) {
@@ -655,36 +569,9 @@ func (authority *ReplicatedCatalogAuthority) scanNodeReferences(
 }
 
 func listAllEnrollmentIntents(ctx context.Context, authority *ReplicatedCatalogAuthority) ([]GroupEnrollmentIntent, error) {
-	for attempt := 0; attempt < authority.executor.maxAttempts; attempt++ {
-		directoryResult, err := authority.readRaw(ctx, enrollmentDirectoryKey, maxEnrollmentDirectoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if !directoryResult.Found {
-			return nil, nil
-		}
-		entries, err := openScalingIDDirectory(directoryResult.Value, enrollmentDirectoryDocumentID[:], maxEnrollmentDirectoryBytes, MaxEnrollmentIntents)
-		if err != nil {
-			return nil, err
-		}
-		intents := make([]GroupEnrollmentIntent, len(entries))
-		for index, entry := range entries {
-			var id [32]byte
-			copy(id[:], entry.ID)
-			intents[index], err = authority.readEnrollmentDirectoryEntry(ctx, id, entry)
-			if err != nil {
-				return nil, err
-			}
-		}
-		latest, err := authority.readRaw(ctx, enrollmentDirectoryKey, maxEnrollmentDirectoryBytes)
-		if err != nil {
-			return nil, err
-		}
-		if latest.Found && bytes.Equal(latest.Value, directoryResult.Value) {
-			return intents, nil
-		}
-	}
-	return nil, ErrReplicatedCatalogConflict
+	return readConsistentScalingDirectory(ctx, authority, enrollmentDirectoryKey,
+		enrollmentDirectoryDocumentID[:], maxEnrollmentDirectoryBytes, MaxEnrollmentIntents,
+		false, authority.readEnrollmentDirectoryEntry, nil)
 }
 
 func sameNodeReferenceEvidence(left, right NodeReferenceEvidence) bool {

@@ -183,39 +183,20 @@ func (s *viewSet) firstDependent(target string) (string, bool) {
 
 // dependentOrdinary returns all ordinary views that transitively depend on
 // target, plus the first dependent materialized view if any.
-func (s *viewSet) dependentOrdinary(target string) ([]string, string) {
-	if s == nil || len(s.entries) == 0 {
+func dependentOrdinaryViews(n int, target string, entryAt func(int) (info driver.ViewInfo, ok bool)) ([]string, string) {
+	if n == 0 {
 		return nil, ""
 	}
 	var out []string
 	var seen []bool
 	var matDep string
-	for i := range s.entries {
-		info := &s.entries[i]
-		if info.Name == target {
-			continue
-		}
-		read, err := sqlast.Parse(info.Query)
-		if err != nil || !slices.Contains(coordinatorPhysicalTables(read), target) {
-			continue
-		}
-		if info.Materialized {
-			if matDep == "" || info.Name < matDep {
-				matDep = info.Name
+	scan := func(cur string) {
+		for i := range n {
+			if seen != nil && seen[i] {
+				continue
 			}
-			continue
-		}
-		if seen == nil {
-			seen = make([]bool, len(s.entries))
-		}
-		seen[i] = true
-		out = append(out, info.Name)
-	}
-	for head := 0; head < len(out); head++ {
-		cur := out[head]
-		for i := range s.entries {
-			info := &s.entries[i]
-			if info.Name == target || seen[i] {
+			info, ok := entryAt(i)
+			if !ok || info.Name == target {
 				continue
 			}
 			read, err := sqlast.Parse(info.Query)
@@ -228,12 +209,28 @@ func (s *viewSet) dependentOrdinary(target string) ([]string, string) {
 				}
 				continue
 			}
+			if seen == nil {
+				seen = make([]bool, n)
+			}
 			seen[i] = true
 			out = append(out, info.Name)
 		}
 	}
+	scan(target)
+	for head := 0; head < len(out); head++ {
+		scan(out[head])
+	}
 	slices.Sort(out)
 	return out, matDep
+}
+
+func (s *viewSet) dependentOrdinary(target string) ([]string, string) {
+	if s == nil {
+		return nil, ""
+	}
+	return dependentOrdinaryViews(len(s.entries), target, func(i int) (driver.ViewInfo, bool) {
+		return s.entries[i], true
+	})
 }
 
 type distributedViewSnap struct {

@@ -480,6 +480,80 @@ func (result ReplicatedBatchPointResult) Cursor() ReplicatedBatchPointCursor {
 
 // ReadPointBatch routes one packed multi-relation request through one leader
 // ReadIndex. Retries preserve the exact packed bytes and positional ordering.
+// checkReplicatedResponseEnvelope validates the common pre-switch checks for
+// replicated leader/follower RPC replies. On return:
+//   - fatal != nil: caller returns fatal immediately.
+//   - retryErr != nil: caller joins retryErr, resets preferred to 0, and retries.
+//   - both nil: response has valid state matching route, allocation, member, and command.
+func (executor *ReplicatedExecutor) checkReplicatedResponseEnvelope(
+	route ReplicatedRoute,
+	endpoint ReplicatedEndpoint,
+	state shardservice.ReplicatedMemberState,
+	response *shardservice.ReplicatedResponse,
+	allowUnavailable bool,
+	staleWithState bool,
+) (fatal, retryErr error) {
+	if allowUnavailable && validReplicatedUnavailableWithoutState(response) {
+		return nil, replicatedResponseRefusal(response)
+	}
+	if validReplicatedTerminalWithoutState(response) {
+		return replicatedResponseRefusal(response), nil
+	}
+	if !validReplicatedResponseState(response) ||
+		response.State.Fence.Group != route.Group ||
+		response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
+		response.State.Fence.MemberID != endpoint.Member {
+		executor.leaderHints.invalidate(route, endpoint, state)
+		return nil, ErrReplicatedRoute
+	}
+	if !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
+		executor.leaderHints.invalidate(route, endpoint, state)
+		if staleWithState && validReplicatedReadRefusal(response, shardservice.ReplicatedRefusalStaleFence) {
+			return replicatedStaleFenceRefusal(route, response), nil
+		}
+		return nil, ErrReplicatedRoute
+	}
+	return nil, nil
+}
+
+func (executor *ReplicatedExecutor) handleReplicatedReadRetryRefusal(
+	ctx context.Context,
+	route ReplicatedRoute,
+	endpoint ReplicatedEndpoint,
+	state shardservice.ReplicatedMemberState,
+	response *shardservice.ReplicatedResponse,
+	attempt int,
+	preferLeaderOnStale bool,
+) (preferred uint64, overloaded bool, fatal, retryErr error) {
+	switch response.Refusal {
+	case shardservice.ReplicatedRefusalStaleFence:
+		executor.leaderHints.invalidate(route, endpoint, state)
+		preferred = endpoint.Member
+		if preferLeaderOnStale {
+			preferred = response.State.LeaderID
+		}
+		if attempt+1 < executor.maxAttempts {
+			if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
+				return 0, false, errors.Join(ErrReplicatedLeader, err), nil
+			}
+		}
+		return preferred, false, nil, replicatedResponseRefusal(response)
+	case shardservice.ReplicatedRefusalReadBehind,
+		shardservice.ReplicatedRefusalReadBufferBound,
+		shardservice.ReplicatedRefusalReadIntentActive:
+		return 0, false, replicatedResponseRefusal(response), nil
+	case shardservice.ReplicatedRefusalAdmissionBound:
+		if attempt+1 < executor.maxAttempts {
+			if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
+				return 0, true, err, nil
+			}
+		}
+		return endpoint.Member, true, nil, replicatedResponseRefusal(response)
+	default:
+		return 0, false, nil, replicatedResponseRefusal(response)
+	}
+}
+
 func (executor *ReplicatedExecutor) ReadPointBatch(
 	ctx context.Context,
 	route ReplicatedRoute,
@@ -532,29 +606,10 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			preferred = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedBatchPointResult{}, replicatedResponseRefusal(response)
-		}
-		if !validReplicatedResponseState(response) ||
-			response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-			continue
-		}
-		if !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			if validReplicatedReadRefusal(response, shardservice.ReplicatedRefusalStaleFence) {
-				return ReplicatedBatchPointResult{}, replicatedStaleFenceRefusal(route, response)
-			}
-			joined = errors.Join(joined, ErrReplicatedRoute)
+		if fatal, retryErr := executor.checkReplicatedResponseEnvelope(route, endpoint, state, response, true, true); fatal != nil {
+			return ReplicatedBatchPointResult{}, fatal
+		} else if retryErr != nil {
+			joined = errors.Join(joined, retryErr)
 			preferred = 0
 			continue
 		}
@@ -589,41 +644,15 @@ func (executor *ReplicatedExecutor) ReadPointBatch(
 				preferred = 0
 				continue
 			}
-			if response.Refusal == shardservice.ReplicatedRefusalStaleFence {
-				executor.leaderHints.invalidate(route, endpoint, state)
-				// A command-fence mismatch was handled above and is a
-				// definite catalog refusal. The same command fence identifies
-				// a member/term incarnation race between discovery and read
-				// admission, so refresh the handshake within the bounded
-				// attempt budget instead of forcing a catalog refresh.
-				joined = errors.Join(joined, replicatedResponseRefusal(response))
-				preferred = response.State.LeaderID
-				if attempt+1 < executor.maxAttempts {
-					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-						return ReplicatedBatchPointResult{}, errors.Join(ErrReplicatedLeader, err)
-					}
-				}
-				continue
+			var fatal, retryErr error
+			preferred, overloaded, fatal, retryErr = executor.handleReplicatedReadRetryRefusal(
+				ctx, route, endpoint, state, response, attempt, true,
+			)
+			joined = errors.Join(joined, retryErr)
+			if fatal != nil {
+				return ReplicatedBatchPointResult{}, fatal
 			}
-			if response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
-				response.Refusal == shardservice.ReplicatedRefusalReadBufferBound ||
-				response.Refusal == shardservice.ReplicatedRefusalReadIntentActive {
-				return ReplicatedBatchPointResult{}, replicatedResponseRefusal(response)
-			}
-			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
-				// A reachable leader with full read admission; see readPoint.
-				overloaded = true
-				joined = errors.Join(joined, replicatedResponseRefusal(response))
-				preferred = endpoint.Member
-				if attempt+1 < executor.maxAttempts {
-					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-						return ReplicatedBatchPointResult{}, errors.Join(joined, err)
-					}
-				}
-				continue
-			}
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			preferred = 0
+			continue
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
 			preferred = 0
@@ -738,31 +767,10 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 			preferred = 0
 			continue
 		}
-		if validReplicatedUnavailableWithoutState(response) {
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			preferred = 0
-			continue
-		}
-		if validReplicatedTerminalWithoutState(response) {
-			return ReplicatedPointResult{}, replicatedResponseRefusal(response)
-		}
-		if !validReplicatedResponseState(response) ||
-			response.State.Fence.Group != route.Group ||
-			response.State.Fence.AllocationGeneration != route.AllocationGeneration ||
-			response.State.Fence.MemberID != endpoint.Member {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			joined = errors.Join(joined, ErrReplicatedRoute)
-			preferred = 0
-			continue
-		}
-		if !replicatedObservedCommandMatches(route, response.State.Fence.Command) {
-			executor.leaderHints.invalidate(route, endpoint, state)
-			if validReplicatedReadRefusal(
-				response, shardservice.ReplicatedRefusalStaleFence,
-			) {
-				return ReplicatedPointResult{}, replicatedStaleFenceRefusal(route, response)
-			}
-			joined = errors.Join(joined, ErrReplicatedRoute)
+		if fatal, retryErr := executor.checkReplicatedResponseEnvelope(route, endpoint, state, response, true, true); fatal != nil {
+			return ReplicatedPointResult{}, fatal
+		} else if retryErr != nil {
+			joined = errors.Join(joined, retryErr)
 			preferred = 0
 			continue
 		}
@@ -799,47 +807,15 @@ func (executor *ReplicatedExecutor) readPointWithEndpointMode(
 				preferred = 0
 				continue
 			}
-			if response.Refusal == shardservice.ReplicatedRefusalStaleFence {
-				executor.leaderHints.invalidate(route, endpoint, state)
-				// A command-fence change was handled above and is a definite
-				// catalog refusal. With the same command fence this is only a
-				// member/term incarnation race between probe and read admission;
-				// refresh the handshake within the caller's bounded attempt budget.
-				joined = errors.Join(joined, replicatedResponseRefusal(response))
-				if read.Linearizable {
-					preferred = response.State.LeaderID
-				} else {
-					preferred = endpoint.Member
-				}
-				if attempt+1 < executor.maxAttempts {
-					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-						return ReplicatedPointResult{}, errors.Join(ErrReplicatedLeader, err)
-					}
-				}
-				continue
+			var fatal, retryErr error
+			preferred, overloaded, fatal, retryErr = executor.handleReplicatedReadRetryRefusal(
+				ctx, route, endpoint, state, response, attempt, read.Linearizable,
+			)
+			joined = errors.Join(joined, retryErr)
+			if fatal != nil {
+				return ReplicatedPointResult{}, fatal
 			}
-			if response.Refusal == shardservice.ReplicatedRefusalReadBehind ||
-				response.Refusal == shardservice.ReplicatedRefusalReadBufferBound ||
-				response.Refusal == shardservice.ReplicatedRefusalReadIntentActive {
-				return ReplicatedPointResult{}, replicatedResponseRefusal(response)
-			}
-			if response.Refusal == shardservice.ReplicatedRefusalAdmissionBound {
-				// The member answered with its current fence: it is reachable
-				// and its bounded read admission is full. Retry the same
-				// member after a bounded backoff instead of rediscovering a
-				// leader that was never lost.
-				overloaded = true
-				joined = errors.Join(joined, replicatedResponseRefusal(response))
-				preferred = endpoint.Member
-				if attempt+1 < executor.maxAttempts {
-					if err := waitReplicatedFailoverRetry(ctx, attempt); err != nil {
-						return ReplicatedPointResult{}, errors.Join(joined, err)
-					}
-				}
-				continue
-			}
-			joined = errors.Join(joined, replicatedResponseRefusal(response))
-			preferred = 0
+			continue
 		default:
 			joined = errors.Join(joined, ErrReplicatedRoute)
 			preferred = 0
