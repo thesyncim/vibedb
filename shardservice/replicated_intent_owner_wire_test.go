@@ -93,16 +93,17 @@ func TestReplicatedIntentRefusalCarriesMachineOwner(t *testing.T) {
 		CheckpointApplied: 7,
 	}
 	owner := distributedtxn.ID{9, 8, 7}
-	response := replicatedIntentRefusal(
+	var dst ReplicatedResponse
+	response := dst.intentRefusal(
 		errors.Join(errors.New("wrapped"), &replicatedstate.TransactionIntentActiveError{Owner: owner}), state)
 	if response.IntentOwner != owner || ValidateReplicatedResponse(response) != nil {
 		t.Fatalf("typed refusal=%+v", response)
 	}
-	if response := replicatedIntentRefusal(replicatedstate.ErrTransactionIntentActive, state); response.IntentOwner != ([16]byte{}) {
+	if response := dst.intentRefusal(replicatedstate.ErrTransactionIntentActive, state); response.IntentOwner != ([16]byte{}) {
 		t.Fatalf("ownerless refusal named %x", response.IntentOwner)
 	}
-	bound, err := maximumReplicatedResponseBody(&ReplicatedRequest{Operation: ReplicatedReadLeader,
-		Fence: fence, Relation: 1, MinimumApplied: 1, MaxValueBytes: 1, Key: []byte("k")})
+	bound, err := (&ReplicatedRequest{Operation: ReplicatedReadLeader,
+		Fence: fence, Relation: 1, MinimumApplied: 1, MaxValueBytes: 1, Key: []byte("k")}).maxResponseBody()
 	if err != nil || bound < replicatedIntentRefusalBodyBytes {
 		t.Fatalf("read bound=%d err=%v", bound, err)
 	}

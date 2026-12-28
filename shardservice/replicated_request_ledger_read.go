@@ -25,7 +25,7 @@ func AppendReplicatedRequestLedgerReadValue(
 	dst []byte,
 	value ReplicatedRequestLedgerReadValue,
 ) ([]byte, error) {
-	if !validReplicatedRequestLedgerReadValueParts(value) {
+	if !value.validParts() {
 		return dst, ErrReplicatedWire
 	}
 	dst = slices.Grow(dst, replicatedRequestLedgerReadValueHeaderBytes+len(value.Value))
@@ -55,7 +55,7 @@ func OpenReplicatedRequestLedgerReadValue(
 		Value: raw[replicatedRequestLedgerReadValueHeaderBytes:],
 	}
 	value.Value = value.Value[:len(value.Value):len(value.Value)]
-	if !validReplicatedRequestLedgerReadValueParts(value) {
+	if !value.validParts() {
 		return ReplicatedRequestLedgerReadValue{}, ErrReplicatedWire
 	}
 	return value, nil
@@ -66,7 +66,7 @@ func validReplicatedRequestLedgerReadValue(raw []byte) bool {
 	return err == nil
 }
 
-func validReplicatedRequestLedgerReadValueParts(value ReplicatedRequestLedgerReadValue) bool {
+func (value ReplicatedRequestLedgerReadValue) validParts() bool {
 	if !value.Found {
 		return value.AuthoritativeKind == 0 && len(value.Value) == 0
 	}

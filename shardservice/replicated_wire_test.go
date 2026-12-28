@@ -446,7 +446,7 @@ func TestReplicatedDeterministicRefusalRequiresAppliedWitness(t *testing.T) {
 			HasState: true, State: state, RequestDigest: [32]byte{1},
 			Outcome: raftserve.Outcome{Code: code, AppliedIndex: 8},
 		}
-		valid := validReplicatedResponse(response)
+		valid := response.valid()
 		want := code > raftserve.OutcomeCompletion && code < raftserve.OutcomeProposalRefused
 		if valid != want {
 			t.Fatalf("outcome %d valid=%t want=%t", code, valid, want)
@@ -463,18 +463,18 @@ func TestReplicatedDeterministicRefusalRequiresAppliedWitness(t *testing.T) {
 		{Code: raftserve.OutcomeSessionEpoch, AppliedIndex: 8, CompletionAppliedSequence: 1},
 		{Code: raftserve.OutcomeSessionEpoch, AppliedIndex: 8, CompletionBytes: 1},
 	}
-	if !validReplicatedResponse(valid) {
+	if !valid.valid() {
 		t.Fatal("valid applied refusal was rejected")
 	}
 	missingDigest := *valid
 	missingDigest.RequestDigest = [32]byte{}
-	if validReplicatedResponse(&missingDigest) {
+	if missingDigest.valid() {
 		t.Fatal("applied refusal without an exact request digest was accepted")
 	}
 	for _, outcome := range invalid {
 		candidate := *valid
 		candidate.Outcome = outcome
-		if validReplicatedResponse(&candidate) {
+		if candidate.valid() {
 			t.Fatalf("invalid applied witness accepted: %+v", outcome)
 		}
 	}
@@ -800,7 +800,7 @@ func TestReplicatedResponseRequestBoundRejectsOversizeHeaderBeforeAllocation(t *
 	request := &ReplicatedRequest{Operation: ReplicatedReadFollower,
 		Fence: testReplicatedFence(), Relation: 1, Key: []byte("k"),
 		MinimumApplied: 1, MaxValueBytes: 32}
-	maximum, err := maximumReplicatedResponseBody(request)
+	maximum, err := request.maxResponseBody()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -857,7 +857,7 @@ func TestReplicatedProposalResponseBoundCarriesTransactionCompletion(t *testing.
 		Operation: ReplicatedPropose, Fence: fence,
 		Command: testReplicatedCommand(t, fence),
 	}
-	maximum, err := maximumReplicatedResponseBody(request)
+	maximum, err := request.maxResponseBody()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -946,11 +946,11 @@ func TestReplicatedCompletionWireValidatesFixedResultGrammar(t *testing.T) {
 	}
 
 	valid := responseFor(testReplicatedCompletion(t, fence, 9))
-	if !validReplicatedResponse(valid) {
+	if !valid.valid() {
 		t.Fatal("canonical mutation result was rejected")
 	}
 	if allocations := alloctest.PerRun(1000, func() {
-		if !validReplicatedResponse(valid) {
+		if !valid.valid() {
 			panic("canonical mutation result rejected")
 		}
 	}); allocations != 0 {
@@ -973,7 +973,7 @@ func TestReplicatedCompletionWireValidatesFixedResultGrammar(t *testing.T) {
 		t, fence, 9, replicatedstate.ResultRouteGate,
 		replicatedstate.ResultFormatRouteGate, gateBytes,
 	))
-	if !validReplicatedResponse(validGate) {
+	if !validGate.valid() {
 		t.Fatal("canonical route-gate result was rejected")
 	}
 
@@ -1000,7 +1000,7 @@ func TestReplicatedCompletionWireValidatesFixedResultGrammar(t *testing.T) {
 	}
 	for index, completion := range invalid {
 		response := responseFor(completion)
-		if validReplicatedResponse(response) {
+		if response.valid() {
 			t.Fatalf("invalid result %d was accepted", index)
 		}
 		if err := EncodeReplicatedResponse(io.Discard, response); !errors.Is(err, ErrReplicatedWire) {
@@ -1042,7 +1042,7 @@ func BenchmarkDecodeReplicatedLargePointRead(b *testing.B) {
 	request := &ReplicatedRequest{Operation: ReplicatedReadFollower, Fence: fence,
 		Relation: 1, Key: []byte("k"), MinimumApplied: 1,
 		MaxValueBytes: replication.MaxMutationValueBytes}
-	maximum, err := maximumReplicatedResponseBody(request)
+	maximum, err := request.maxResponseBody()
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -1447,13 +1447,13 @@ func encodeUncheckedReplicatedResponse(t testing.TB, response *ReplicatedRespons
 	e.u8(uint8(response.Outcome.Code))
 	if response.HasState {
 		e.u8(1)
-		encodeReplicatedMemberState(&e, response.State)
+		e.memberState(response.State)
 	} else {
 		e.u8(0)
 	}
 	e.u64(response.Outcome.AppliedIndex)
 	e.u64(response.Outcome.CompletionAppliedSequence)
-	encodeReplicatedDigest(&e, response.RequestDigest)
+	e.fixed32(response.RequestDigest)
 	e.bytes(response.Completion)
 	var encoded bytes.Buffer
 	if e.err != nil {
@@ -1751,4 +1751,31 @@ func BenchmarkReadReplicatedRequestFrame(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestReplicatedReadBarrierRejectsInactiveFields(t *testing.T) {
+	base := ReplicatedRequest{
+		Operation: ReplicatedReadBarrier, Fence: testReplicatedFence(),
+		Authority:  serviceauthz.Authority{Node: rafttransport.NodeID{9}, Generation: 1},
+		Capability: serviceauthz.CapabilityDataRead,
+	}
+	if !base.valid() {
+		t.Fatal("canonical barrier rejected")
+	}
+	for _, req := range []ReplicatedRequest{
+		{Command: []byte{1}}, {Membership: ReplicatedMembershipRequest{SourceMember: 1}},
+		{Relation: 1}, {Key: []byte{1}}, {MinimumApplied: 1}, {MaxValueBytes: 1},
+		{Query: []byte{1}}, {BatchRead: []byte{1}}, {RowLock: []byte{1}},
+		{TransactionRead: ReplicatedTransactionReadRequest{MinimumApplied: 1}},
+		{RequestLedgerRead: ReplicatedRequestLedgerReadRequest{MinimumApplied: 1}},
+		{ExecutionPinRead: ReplicatedExecutionPinReadRequest{MinimumApplied: 1}},
+		{ExecutionPinScan: ReplicatedExecutionPinScanRequest{MinimumApplied: 1}},
+		{OpenRequestScan: ReplicatedOpenRequestScanRequest{MinimumApplied: 1}},
+	} {
+		req.Operation, req.Fence = base.Operation, base.Fence
+		req.Authority, req.Capability = base.Authority, base.Capability
+		if req.valid() {
+			t.Fatalf("barrier accepted inactive fields: %+v", req)
+		}
+	}
 }

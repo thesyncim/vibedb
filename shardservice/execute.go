@@ -47,7 +47,7 @@ type shardConn struct {
 	audit           serviceauthz.AuditSink
 }
 
-func terminalResponse(resp *ShardResponse) bool {
+func (resp *ShardResponse) terminal() bool {
 	return resp == nil || resp.Kind != ResponseRowBatch || resp.RowBatch.Final
 }
 
@@ -124,7 +124,7 @@ func (c *shardConn) authorize(request *ShardRequest) bool {
 		serviceauthz.CapabilityDelegate) != serviceauthz.DecisionAllow {
 		return false
 	}
-	capability, ok := sealedRequestCapability(request)
+	capability, ok := request.sealedCapability()
 	if !ok {
 		return false
 	}
@@ -132,10 +132,10 @@ func (c *shardConn) authorize(request *ShardRequest) bool {
 		generation, capability) == serviceauthz.DecisionAllow
 }
 
-// sealedRequestCapability derives authority exclusively from the decoded
+// sealedCapability derives authority exclusively from the decoded
 // operation union. ExecutionMode is an execution fence, never an authorization
 // assertion controlled by a trusted principal.
-func sealedRequestCapability(request *ShardRequest) (serviceauthz.Capability, bool) {
+func (request *ShardRequest) sealedCapability() (serviceauthz.Capability, bool) {
 	if request == nil {
 		return 0, false
 	}
@@ -213,7 +213,7 @@ func (c *shardConn) writeResponseFrame(resp *ShardResponse, batched bool) error 
 	if c == nil {
 		return errors.New("shardservice: nil response writer")
 	}
-	if terminalResponse(resp) {
+	if resp.terminal() {
 		c.releaseWriteAdmission()
 	}
 	setDeadline(c.nc.SetWriteDeadline, c.server.opts.WriteTimeout)
@@ -326,7 +326,7 @@ func (c *shardConn) handle(req *ShardRequest, write func(*ShardResponse) error) 
 		c.server.observeHotRequest(req, time.Since(started), payloadBytes)
 	}
 	observedWrite := func(resp *ShardResponse) error {
-		payloadBytes = saturatingPayloadAdd(payloadBytes, responsePayloadBytes(resp))
+		payloadBytes = saturatingPayloadAdd(payloadBytes, resp.payloadBytes())
 		// Publish telemetry before the terminal frame becomes visible to the
 		// caller. A controller can therefore rotate after observing completion
 		// without moving this request into the following evidence window.
@@ -508,7 +508,7 @@ func virtualBucketSpan(
 	return first.Start, distribution.KeyspaceEnd{Point: after.Start}, true
 }
 
-func responsePayloadBytes(resp *ShardResponse) uint64 {
+func (resp *ShardResponse) payloadBytes() uint64 {
 	if resp == nil {
 		return 0
 	}

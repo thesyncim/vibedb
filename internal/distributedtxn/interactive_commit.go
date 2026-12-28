@@ -138,7 +138,7 @@ func (t *InteractiveTxn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 
 			var spans ReadSpanSet
 			spanCommitter, _ := t.coord.cfg.Participants.(SingleGroupSpanCommitter)
-			if t.isolation == IsolationSerializable && groupSpanCount(ws, gid) > 0 {
+			if t.isolation == IsolationSerializable && ws.groupSpanCount(gid) > 0 {
 				spans = groupSpanSet{ws: ws, g: ws.group(gid)}
 			}
 
@@ -493,7 +493,7 @@ func (t *InteractiveTxn) executePhase1Locked(ctx context.Context, dirtyGroups []
 		)
 		if ctx.Done() == nil {
 			pooled := acquirePooledFanoutCtx(ctx)
-			defer releasePooledFanoutCtx(pooled)
+			defer pooled.release()
 			phaseCtx, cancel = pooled, pooled.cancel
 		} else {
 			phaseCtx, cancel = context.WithCancel(sharedFanoutContext{Context: ctx})
@@ -656,11 +656,11 @@ func acquirePooledFanoutCtx(parent context.Context) *pooledFanoutCtx {
 	return p
 }
 
-// releasePooledFanoutCtx recycles p when nobody asked for its Done channel.
+// release recycles p when nobody asked for its Done channel.
 // A context derived from p watches that channel in a goroutine of its own,
 // which may still read p after the fan-out has returned, so such a p is
 // cancelled and left to the garbage collector.
-func releasePooledFanoutCtx(p *pooledFanoutCtx) {
+func (p *pooledFanoutCtx) release() {
 	p.mu.Lock()
 	watched := p.done != nil
 	p.mu.Unlock()

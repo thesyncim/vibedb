@@ -127,7 +127,7 @@ type Options struct {
 	// tracker so ReadStale fails closed until a watermark is advanced.
 	ClosedTimestamps *hlc.ClosedTimestampTracker
 	// ClosedTimestampGroupID selects the tracker key for this shard. Zero
-	// defaults to ShardClosedTimestampGroupID(Ownership) so distinct shards
+	// defaults to Ownership.ClosedTimestampGroupID() so distinct shards
 	// sharing a tracker never collide on the same AllocationGeneration.
 	ClosedTimestampGroupID uint64
 
@@ -288,7 +288,7 @@ func NewServer(db *sqldriver.Database, cfg Ownership, opts Options) (*Server, er
 	}
 	closedGroupID := opts.ClosedTimestampGroupID
 	if closedGroupID == 0 {
-		closedGroupID = ShardClosedTimestampGroupID(cfg)
+		closedGroupID = cfg.ClosedTimestampGroupID()
 	}
 	baseCtx, cancel := context.WithCancel(context.Background())
 	server := &Server{

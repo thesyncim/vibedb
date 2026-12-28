@@ -82,11 +82,11 @@ var replicatedBorrowedScratchPool = sync.Pool{
 	New: func() any { return new(replicatedBorrowedScratch) },
 }
 
-func releaseReplicatedBorrowedScratch(scratch *replicatedBorrowedScratch, used int) {
-	releaseReplicatedBorrowedScratchTo(scratch, used, &replicatedBorrowedScratchPool)
+func (scratch *replicatedBorrowedScratch) release(used int) {
+	scratch.releaseTo(used, &replicatedBorrowedScratchPool)
 }
 
-func releaseReplicatedBorrowedScratchTo(scratch *replicatedBorrowedScratch, used int, pool *sync.Pool) {
+func (scratch *replicatedBorrowedScratch) releaseTo(used int, pool *sync.Pool) {
 	if scratch == nil {
 		return
 	}

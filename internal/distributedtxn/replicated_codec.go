@@ -312,7 +312,7 @@ func OpenReplicatedRetirementSummary(raw []byte) (ReplicatedRetirementSummary, e
 // Payload must not overlap the writable append region in dst's current backing
 // array; aliases are rejected before any destination byte is changed.
 func AppendReplicatedCommand(dst []byte, command ReplicatedCommand) ([]byte, error) {
-	total, err := ReplicatedCommandSize(command)
+	total, err := command.validatedSize()
 	if err != nil {
 		return dst, err
 	}
@@ -376,13 +376,10 @@ func AppendReplicatedCommand(dst []byte, command ReplicatedCommand) ([]byte, err
 // validation as AppendReplicatedCommand, allowing callers to reserve the
 // complete proposal budget before either control or outer-command encoding.
 func ReplicatedCommandSize(command ReplicatedCommand) (int, error) {
-	if err := validateReplicatedCommand(command); err != nil {
-		return 0, err
-	}
-	return replicatedCommandEncodedSize(command), nil
+	return command.validatedSize()
 }
 
-func replicatedCommandEncodedSize(command ReplicatedCommand) int {
+func (command *ReplicatedCommand) encodedSize() int {
 	if replicatedPageIndexPayload(command.Operation, command.Page) {
 		return ReplicatedCommandBytes(len(command.Target.IntentScopes), TargetPageIndexBytes)
 	}
@@ -585,7 +582,7 @@ func OpenReplicatedCommandInto(src []byte, scopes []IntentScope) (ReplicatedComm
 		view.Page.Index = binary.LittleEndian.Uint64(view.Payload)
 		view.Payload = view.Payload[:0:0]
 	}
-	if err := validateReplicatedCommand(view.ReplicatedCommand); err != nil {
+	if _, err := view.ReplicatedCommand.validatedSize(); err != nil {
 		if err == ErrTooLarge {
 			return ReplicatedCommandView{}, err
 		}

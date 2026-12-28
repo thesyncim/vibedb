@@ -240,7 +240,7 @@ const (
 )
 
 func AppendCoordinator(dst []byte, record CoordinatorRecord) ([]byte, error) {
-	if err := validateCoordinator(record); err != nil {
+	if err := record.validate(); err != nil {
 		return dst, err
 	}
 	total := coordinatorHeaderBytes + 4
@@ -386,7 +386,7 @@ type TargetRecord struct {
 const targetHeaderBytes = 120
 
 func AppendTarget(dst []byte, record TargetRecord) ([]byte, error) {
-	if err := validateTarget(record); err != nil {
+	if err := record.validate(); err != nil {
 		return dst, err
 	}
 	total := targetHeaderBytes + len(record.CoordinatorDistribution) +
@@ -511,7 +511,7 @@ func OpenTargetInto(src []byte, scopes []IntentScope) (TargetRecord, error) {
 	return record, nil
 }
 
-func validateCoordinator(record CoordinatorRecord) error {
+func (record *CoordinatorRecord) validate() error {
 	if record.ID.IsZero() || !record.State.valid() || record.Revision == 0 ||
 		record.CatalogGeneration == 0 || len(record.Targets) == 0 {
 		return ErrCorrupt
@@ -521,16 +521,12 @@ func validateCoordinator(record CoordinatorRecord) error {
 	}
 	for i := range record.Targets {
 		p := &record.Targets[i]
-		if len(p.Distribution) == 0 || len(p.Distribution) > MaxShardIdentityBytes ||
-			!utf8.Valid(p.Distribution) || len(p.Shard) == 0 ||
-			len(p.Shard) > MaxShardIdentityBytes || !utf8.Valid(p.Shard) || p.RoutingVersion == 0 || p.AllocationGeneration == 0 ||
-			p.OwnershipEpoch == 0 || !p.State.valid() || p.MutationDigest == (Digest{}) {
-			return ErrCorrupt
+		if err := p.validate(); err != nil {
+			return err
 		}
 		if i != 0 {
 			prior := &record.Targets[i-1]
-			order := compareBytes(prior.Distribution, p.Distribution)
-			if order > 0 || (order == 0 && compareBytes(prior.Shard, p.Shard) >= 0) {
+			if compareIdentityBytes(prior.Distribution, prior.Shard, p.Distribution, p.Shard) >= 0 {
 				return ErrCorrupt
 			}
 		}
@@ -538,7 +534,7 @@ func validateCoordinator(record CoordinatorRecord) error {
 	return nil
 }
 
-func validateTarget(record TargetRecord) error {
+func (record *TargetRecord) validate() error {
 	if record.ID.IsZero() || !record.State.valid() || record.Revision == 0 ||
 		record.RoutingVersion == 0 || record.AllocationGeneration == 0 ||
 		record.OwnershipEpoch == 0 || record.CoordinatorAllocation == 0 ||

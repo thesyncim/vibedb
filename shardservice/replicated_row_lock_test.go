@@ -70,7 +70,7 @@ func TestReplicatedWireRowLockRoundTrip(t *testing.T) {
 	buf.Reset()
 	var enc FrameEncoder
 	routes := newServerRouteTable(16)
-	if !canUseReplicatedRouteHandle(req) {
+	if !req.canUseRouteHandle() {
 		t.Fatal("expected ReplicatedRowLock to support mux route handles")
 	}
 	if err := enc.EncodeReplicatedMuxRequest(&buf, 7, 42, req); err != nil {
@@ -84,7 +84,7 @@ func TestReplicatedWireRowLockRoundTrip(t *testing.T) {
 		muxFull.request.Operation != ReplicatedRowLock || !bytes.Equal(muxFull.request.RowLock, req.RowLock) {
 		t.Fatalf("mux full decoded = %+v", muxFull)
 	}
-	if !routes.register(muxFull.registerHandle, routeKeyFromRequest(muxFull.request)) {
+	if !routes.register(muxFull.registerHandle, muxFull.request.routeKey()) {
 		t.Fatal("failed to register mux route handle")
 	}
 

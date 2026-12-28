@@ -400,7 +400,7 @@ func (j *Journal) replayCoordinatorStage(raw []byte, record CoordinatorRecord) e
 			CoordinatorState: record.State},
 		stage: bytes.Clone(raw),
 	}
-	renewRecoveryLocked(j.coordinators[record.ID], journalNow())
+	j.coordinators[record.ID].renewRecoveryLocked(journalNow())
 	return nil
 }
 
@@ -428,7 +428,7 @@ func (j *Journal) replayManifestSegment(id ID, raw []byte, page ManifestPage) er
 	}
 	if index != segmentCount ||
 		page.Segment.FirstTarget != manifest.targetCount ||
-		!manifestPageWithinDescriptor(manifest, page, len(raw), coordinator.manifest) {
+		!manifest.pageWithinDescriptor(page, len(raw), coordinator.manifest) {
 		return ErrCorrupt
 	}
 	if j.manifestBytes > MaxActiveManifestBytes ||
@@ -474,7 +474,7 @@ func (j *Journal) replayManifestCoordinatorStage(
 			CoordinatorState: record.State},
 		stage: bytes.Clone(raw), manifest: record.Manifest, hasManifest: true,
 	}
-	renewRecoveryLocked(j.coordinators[record.ID], journalNow())
+	j.coordinators[record.ID].renewRecoveryLocked(journalNow())
 	if j.manifests[record.ID] == nil {
 		j.manifests[record.ID] = &journalManifest{}
 	}

@@ -21,10 +21,10 @@ func interactiveTestBegin(t testing.TB, record InteractiveCoordinatorRecord) Rep
 	if err != nil {
 		t.Fatal(err)
 	}
-	return fencedReplicatedTestCommand(ReplicatedCommand{
+	return (ReplicatedCommand{
 		Role: ReplicatedRoleCoordinator, Operation: ReplicatedBeginInteractiveCoordinator,
 		ID: record.ID, PayloadKind: ReplicatedPayloadInteractiveCoordinator, Payload: payload,
-	})
+	}).withTestFence()
 }
 
 func resealInteractive(raw []byte) {
@@ -174,10 +174,10 @@ func TestInteractiveCoordinatorCommands(t *testing.T) {
 	for _, operation := range []ReplicatedOperation{
 		ReplicatedHeartbeatInteractiveCoordinator, ReplicatedPushAbortCoordinator,
 	} {
-		command := fencedReplicatedTestCommand(ReplicatedCommand{
+		command := (ReplicatedCommand{
 			Role: ReplicatedRoleCoordinator, Operation: operation, ID: record.ID,
 			ExpectedRevision: 3, PayloadKind: ReplicatedPayloadNone,
-		})
+		}).withTestFence()
 		encoded, err := AppendReplicatedCommand(nil, command)
 		if err != nil {
 			t.Fatalf("operation %d: %v", operation, err)

@@ -64,7 +64,7 @@ func acquirePooledShardRequest() *ShardRequest {
 	return replicatedSQLRequestPool.Get().(*ShardRequest)
 }
 
-func releasePooledShardRequest(req *ShardRequest) {
+func (req *ShardRequest) releaseToPool() {
 	if req == nil {
 		return
 	}
@@ -100,7 +100,7 @@ var replicatedSQLLeasePool = sync.Pool{
 	},
 }
 
-func acquireReplicatedSQLLease(budget *replicatedFrameByteBudget, bytes int64) *replicatedSQLLease {
+func (budget *replicatedFrameByteBudget) acquireSQLLease(bytes int64) *replicatedSQLLease {
 	lease := replicatedSQLLeasePool.Get().(*replicatedSQLLease)
 	lease.budget = budget
 	lease.bytes = bytes

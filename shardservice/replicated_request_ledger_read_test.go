@@ -83,7 +83,7 @@ func TestReplicatedTerminalCutFitsNativeFrameLimit(t *testing.T) {
 	}
 	request.RequestLedgerRead.Kind = replicatedstate.RequestLedgerReadTerminalCut
 	request.RequestLedgerRead.MaxBytes = uint32(replicatedstate.RequestLedgerReadMaxBytes(request.RequestLedgerRead.Kind))
-	maximum, err := maximumReplicatedResponseBody(request)
+	maximum, err := request.maxResponseBody()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestReplicatedServerServesRequestLedgerThroughDedicatedOwnerRead(t *testing
 	if response.Kind != ReplicatedRequestLedgerReadResult || response.ReadApplied != 12 ||
 		response.State.Fence != request.Fence || response.State.Applied != 12 ||
 		response.State.Commit != 12 || owner.probeCalls.Load() != 0 ||
-		!validReplicatedResponse(response) {
+		!response.valid() {
 		t.Fatalf("response = %+v", response)
 	}
 	opened, err := OpenReplicatedRequestLedgerReadValue(response.Value)

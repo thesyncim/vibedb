@@ -329,8 +329,8 @@ func validatePJAHeader(frame []byte) (flags uint8, sink exprjit.SinkKind, hasMin
 	return flags, sink, hasMin, rows, frame[pjaHeaderLen:crcOff], nil
 }
 
-// MergePartialAggInto folds a scalar PJA1 frame into dst with 0 B/op, 0 allocs/op warm.
-func MergePartialAggInto(dst *MergedScalarAgg, frame []byte) error {
+// MergePartial folds a scalar PJA1 frame into dst with 0 B/op, 0 allocs/op warm.
+func (dst *MergedScalarAgg) MergePartial(frame []byte) error {
 	if dst == nil {
 		return ErrPartialAggCorrupt
 	}
@@ -338,10 +338,10 @@ func MergePartialAggInto(dst *MergedScalarAgg, frame []byte) error {
 	if err != nil {
 		return err
 	}
-	return mergeScalarBody(dst, sink, flags, hasMin, body)
+	return dst.mergeScalarBody(sink, flags, hasMin, body)
 }
 
-func mergeScalarBody(dst *MergedScalarAgg, sink exprjit.SinkKind, flags uint8, hasMin bool, body []byte) error {
+func (dst *MergedScalarAgg) mergeScalarBody(sink exprjit.SinkKind, flags uint8, hasMin bool, body []byte) error {
 	if flags != 0 {
 		return ErrPartialAggCorrupt
 	}
@@ -416,7 +416,7 @@ func MergePartialAggs(frames [][]byte) (MergedPartialAgg, error) {
 		}
 		switch sink {
 		case exprjit.SinkCount, exprjit.SinkSumI64, exprjit.SinkMinMaxSumCount:
-			if err := mergeScalarBody(&scalar, sink, flags, hasMin, body); err != nil {
+			if err := scalar.mergeScalarBody(sink, flags, hasMin, body); err != nil {
 				return MergedPartialAgg{}, err
 			}
 			out.Count, out.SumI64, out.MinI64, out.MaxI64, out.HasMin = scalar.Count, scalar.SumI64, scalar.MinI64, scalar.MaxI64, scalar.HasMin

@@ -300,7 +300,7 @@ func journalEncodedEntryBytes(payloadBytes int) uint64 {
 	return uint64(journalEntryHeaderBytes) + uint64(payloadBytes) + 4
 }
 
-func coordinatorControlReserve(state CoordinatorState, manifest bool) uint64 {
+func (state CoordinatorState) controlReserve(manifest bool) uint64 {
 	const transition = uint64(journalEntryHeaderBytes + 4)
 	switch state {
 	case CoordinatorStaging:
@@ -313,10 +313,6 @@ func coordinatorControlReserve(state CoordinatorState, manifest bool) uint64 {
 	default:
 		return 0
 	}
-}
-
-func coordinatorStatusControlReserve(status Status, manifest bool) uint64 {
-	return coordinatorControlReserve(status.CoordinatorState, manifest)
 }
 
 // journalNow is the journal's lease clock, in Unix nanoseconds.
@@ -333,7 +329,7 @@ func coordinatorStageLease(stage []byte) int64 {
 
 // renewRecoveryLocked moves a staging coordinator's recovery expiry to now
 // plus its lease, never lowering it.
-func renewRecoveryLocked(record *journalRecord, now int64) {
+func (record *journalRecord) renewRecoveryLocked(now int64) {
 	if record == nil || record.status.CoordinatorState != CoordinatorStaging {
 		return
 	}
@@ -345,7 +341,7 @@ func renewRecoveryLocked(record *journalRecord, now int64) {
 	record.recoveryExpiry = max(record.recoveryExpiry, expiry)
 }
 
-func targetControlReserve(state TargetState) uint64 {
+func (state TargetState) controlReserve() uint64 {
 	const transition = uint64(journalEntryHeaderBytes + 4)
 	switch state {
 	case TargetStaged:
@@ -392,12 +388,12 @@ func (j *Journal) rebuildControlReserveLocked() error {
 		return true
 	}
 	for _, record := range j.coordinators {
-		if !add(coordinatorStatusControlReserve(record.status, record.hasManifest)) {
+		if !add(record.status.CoordinatorState.controlReserve(record.hasManifest)) {
 			return ErrTooLarge
 		}
 	}
 	for _, record := range j.targets {
-		if !add(targetControlReserve(record.status.TargetState)) {
+		if !add(record.status.TargetState.controlReserve()) {
 			return ErrTooLarge
 		}
 	}

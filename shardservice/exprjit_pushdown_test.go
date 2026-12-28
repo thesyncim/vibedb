@@ -185,7 +185,7 @@ func TestShardExprJITPushdownParityAndSecurity(t *testing.T) {
 		t.Fatal("mismatched PJA1 sinks merged")
 	}
 
-	// 4) Zero-alloc warm gate (ExecuteIRInto + MergePartialAggInto).
+	// 4) Zero-alloc warm gate (ExecuteIRInto + MergePartial).
 	outBuf := make([]byte, 0, 128)
 	outBuf, _, err = exec.ExecuteIRInto(outBuf[:0], scalarIR, &shards[0])
 	if err != nil {
@@ -203,7 +203,7 @@ func TestShardExprJITPushdownParityAndSecurity(t *testing.T) {
 	var msa MergedScalarAgg
 	if a := alloctest.PerRun(100, func() {
 		msa = MergedScalarAgg{}
-		if e := MergePartialAggInto(&msa, outBuf); e != nil {
+		if e := msa.MergePartial(outBuf); e != nil {
 			panic(e)
 		}
 	}); a != 0 {
@@ -272,7 +272,7 @@ func BenchmarkShardExprJITPushdown(b *testing.B) {
 			var m MergedScalarAgg
 			for s := range numShards {
 				dst, _, _ = exec.ExecuteIRInto(dst[:0], irFrame, &shards[s])
-				_ = MergePartialAggInto(&m, dst)
+				_ = m.MergePartial(dst)
 			}
 		}
 	})

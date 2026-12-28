@@ -25,7 +25,7 @@ func TestReplicatedSQLResultRows(t *testing.T) {
 		{maxRows + 1, maxRows},
 	} {
 		req := &ShardRequest{MaxRows: tc.asked}
-		if got := replicatedSQLResultRows(req); got != tc.want {
+		if got := req.sqlResultRows(); got != tc.want {
 			t.Errorf("MaxRows=%d: got %d, want %d", tc.asked, got, tc.want)
 		}
 	}
@@ -53,7 +53,7 @@ func TestReplicatedSQLOver100kRows(t *testing.T) {
 		// (NOT the former 100k row limit), so sqlCursorContinues triggers paging.
 		exec := query.Exec{
 			Options: query.ExecOptions{
-				ResultRows:  replicatedSQLResultRows(&ShardRequest{}),
+				ResultRows:  (&ShardRequest{}).sqlResultRows(),
 				ResultBytes: MaxReplicatedSQLResultBytes,
 			},
 		}
@@ -70,7 +70,7 @@ func TestReplicatedSQLOver100kRows(t *testing.T) {
 		// compressed columnar reply frame (< 4 MiB) and decode back intact.
 		exec = query.Exec{
 			Options: query.ExecOptions{
-				ResultRows:  replicatedSQLResultRows(&ShardRequest{}),
+				ResultRows:  (&ShardRequest{}).sqlResultRows(),
 				ResultBytes: 8 << 20,
 			},
 		}
