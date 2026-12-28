@@ -24,6 +24,16 @@ command.
   (`dst []byte`, `*Into`, `Cursor`, `Scratch`, arenas) so warm operations run
   at `0 B/op, 0 allocs/op`. Never return freshly allocated slices when a
   caller-supplied buffer can be reused.
+- **No unnecessary `memmove` / double copies:** Never `bytes.Clone` or
+  `append([]byte(nil), ...)` into a temporary buffer only for the caller to
+  copy the bytes again into an arena or scratch buffer. Thread caller-owned
+  scratch (`*Into`, `ScanScratch`, arenas) through the call chain so bytes are
+  copied at most once, or parsed in place from borrowed/slab buffers.
+- **Fix `string` APIs instead of converting callers:** If an internal, storage,
+  or table API accepts `string` while callers hold `[]byte`, change the API
+  to accept `[]byte` directly rather than adding `string(b)` conversions or
+  `byteview.String(b)` workarounds. Do not keep parallel `*String`/`*Bytes`
+  dual-API shims unless required by a stdlib interface.
 - **Low `string` and `map[string]` usage:** Avoid internal `string`,
   `[]string`, and `map[string]T` on hot and internal state paths. Prefer
   `[]byte`, `internal/bytemap`, open-addressed pointer-free tables, or compact
@@ -35,6 +45,12 @@ command.
   `TestSQLPathComparisonColdScalarLayoutGate` in
   [sql_path_comparison_test.go](query/sql_path_comparison_test.go), including
   embedded `tin.TextScratch`).
+- **Bounded reuse without wiping hot scratch:** Use `internal/memlife`
+  (`Pool[T]`, `BytePool`, `OffHeapSlab`) instead of raw `sync.Pool`. Separate
+  `Clear()` (drop borrowed references, keep warm capacity across calls) from
+  `ResetBounded(maxBytes)` (drop only individual oversized buffers on pool
+  return); never call an unconditional full-struct `Reset()` inside a hot
+  per-scan or per-page defer.
 - **Clear memory lifecycle and reuse:** Every buffer, arena, scratch struct,
   and borrowed view must have one clear owner, an explicit `Reset` / `Release`
   / `Close` boundary, and a bounded retention cap checked before growing:
@@ -44,8 +60,21 @@ command.
     a pool so pools never retain caller memory or leak.
   - Drop oversized scratch buffers past their retention cap instead of pinning
     peak memory in a pool.
-- Verify hot-path allocation and escape behavior with `testing.AllocsPerRun`,
-  `-gcflags=-m`, and `-run "ZeroAlloc|DoNotAllocate"`.
+- **Profile hot-path changes:** Verify warm allocation and escape behavior with
+  `-memprofilerate=1` / `pprof`, `testing.AllocsPerRun`, `-gcflags=-m`, and
+  `-run "ZeroAlloc|DoNotAllocate"` — not only `testing.AllocsPerRun`.
+
+## Scheduler-friendly concurrency and reactor discipline
+
+- **No `runtime.Gosched()` in spin/CAS loops:** `runtime.Gosched()` pushes the
+  goroutine onto the global run queue (`sched.lock` contention and cross-core
+  migration). Use `internal/cpuwait.Backoff` for bounded local-core
+  `PAUSE`/`YIELD` backoff before falling back to `runtime.Gosched()`.
+- **Lock-free core handoffs and cooperative yielding:** Prefer
+  `internal/coremesh` (`SPSC`/`MPSC`/`Mesh`) over `chan` on hot reactor and
+  worker boundaries, `internal/runtimeopt` for core pinning and GC tuning,
+  `internal/storeio` `io_uring` reactor ops on Linux, and
+  `query.CooperativeYield` / `ContinuationQueue` at morsel boundaries.
 
 ## Code structure and idiomatic Go
 
