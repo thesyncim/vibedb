@@ -79,14 +79,13 @@ standalone packages.
 | `FRL1` | `0x314c5246` | Cross-column formula synthesis frame | **Codec library** — `internal/codec/formula_synth.go` |
 | `PAX1` | `0x31584150` | Sealed hybrid in-memory block | **Live** — `store/pax_table.go`, `store/inmem_columnar.go`, `sql/driver/memory_pax_exec.go` |
 | `VSB1` | `0x31425356` | Snapshot-pinned sidecar bundle (v2) | **Live** — `store/durable` sidecar bundle |
-| `VZM1` / `VZM2` | `0x314d5a56` / `0x324d5a56` | Extent zonemaps / Morton-Hilbert pruner | **Live** — `VSB1` section 0 / clustering |
+| `VZM1` | `0x314d5a56` | Extent zonemaps | **Live** — `VSB1` section 0 |
 | `TBI1` / `BSI1` | `0x31494254` / `0x31495342` | Table numeric bit-sliced index | **Live** — `VSB1` section 1 |
 | `TDI1` / `VBD1` | `0x31494454` / `0x31444256` | Table string dictionary BSI | **Live** — `VSB1` section 2 |
 | `TVC1` / `VCD1` / `VFD1` | `0x31435654` / `0x31444356` / `0x31444656` | Cross-column delta / FD fold | **Live** — `VSB1` section 3 |
 | `VCS1` (stats) | `0x31534356` | Table/column stats block | **Live** — `VSB1` section 4 |
 | `VRP1` / `VBM1` | `0x31505256` / `0x314d4256` | Hybrid postings / canonical 64K bitmap | **Live** — `BSI1`, bitmap codecs |
 | `VSK1` | `0x314b5356` | Smart skip index (Fuse/Token/Trigram) | **Live** — `internal/storeio` |
-| `VCSW` | `0x57534356` | Copy-on-write column-swap chunk | **Codec library** — `internal/storeio/column_swap_update.go` |
 
 > [!NOTE]
 > The following legacy tags documented in earlier revisions no longer exist in
@@ -634,9 +633,6 @@ Durable section wrappers in `store/durable/`:
 - **`VZM1`** (`zonemap_table.go`): `16` B header (`"VZM1"`, `ver=1`, `0`,
   `cols: u16`, `leaves: u32`, `namesLen: u32`) + column-major kinds/names/bounds
   + `4` B CRC32C.
-- **`VZM2`** (`vzm2_zorder_cluster.go`): `24` B header (`"VZM2"`, `ver=1`,
-  `dims`/`curve`, 2D/3D Morton or Hilbert clustering; `VZM2Bits3D = 21`,
-  `VZM2MaxCoord3D = (1<<21)-1`).
 - **`VCD1`** (`vcc1_correlation.go`): `32` B header (`"VCD1"`, `ver=1`,
   `bitWidth`, `flags` bit0=`HasNullB`, `0`, `rows`, `minDelta: i64`,
   `excCount`, `nullVRPLen`, `packedLen`) + packed deltas + exceptions + optional
@@ -668,9 +664,6 @@ Durable section wrappers in `store/durable/`:
   `hdr[0:28] ∥ payload[32:]`). Per-`(leaf, col)` descriptor is `36` B. Filter
   kinds: `0=None`, `1=Single`, `2=Fuse8`, `3=Fuse16`, `4=TokenFuse8`,
   `5=TrigramFuse8`. Col flag bit `3` marks `VSK1ColHasFoldToASCII`.
-- **`VCSW`** (`column_swap_update.go`): `24` B header (`"VCSW"`, `ver=1`,
-  `kind` 1=`Int64`/2=`Float64`/3=`Bytes`, `0[2]`, `rows`, `version: u64`,
-  `payloadLen`) + payload + `4` B CRC32C.
 
 ---
 
@@ -820,14 +813,12 @@ From `store/durable/OWNERSHIP.md` and `internal/storeio/page_cache.go`:
 - **Sidecars, correlation, bitmaps, skip indexes:**
   [`vsb1_sidecar_bundle.go`](../../internal/storeio/vsb1_sidecar_bundle.go) (`VSB1View`),
   [`zonemap_table.go`](../../internal/storeio/zonemap_table.go),
-  [`vzm2_zorder_cluster.go`](../../internal/storeio/vzm2_zorder_cluster.go),
   [`vcc1_correlation.go`](../../internal/storeio/vcc1_correlation.go),
   [`roaring_postings.go`](../../internal/storeio/roaring_postings.go),
   [`vrp1_bsi.go`](../../internal/storeio/vrp1_bsi.go),
   [`vrp1_bsi_dict.go`](../../internal/storeio/vrp1_bsi_dict.go),
   [`vcs1_stats.go`](../../internal/storeio/vcs1_stats.go),
   [`vsk1_smart_skip_index.go`](../../internal/storeio/vsk1_smart_skip_index.go),
-  [`column_swap_update.go`](../../internal/storeio/column_swap_update.go),
   [`store_file_bsi.go`](../../store/durable/store_file_bsi.go),
   [`store_file_bsi_dict.go`](../../store/durable/store_file_bsi_dict.go),
   [`store_file_vcc1.go`](../../store/durable/store_file_vcc1.go),

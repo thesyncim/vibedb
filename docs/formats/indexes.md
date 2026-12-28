@@ -935,7 +935,7 @@ are **no longer present** in the source tree at revision `8536349d4`:
 | `VRB1` | `query/sota_ribbon_semijoin_filter.go` | Deleted (superseded by `BFF1`) |
 | `SRF1` | `internal/storeio/surf_filter.go` | Deleted |
 | `DRF1` | `internal/storeio/rosetta_filter.go` | Deleted |
-| `HLC1` | `internal/storeio/hilbert_cluster.go` | Deleted (`VZM2` / `VSK1` retain Hilbert 2D/3D encoding) |
+| `HLC1` | `internal/storeio/hilbert_cluster.go` | Deleted (`VSK1` retains Hilbert 2D/3D encoding in `vsk1_curves.go`) |
 | `HK1\x01` | `query/heavy_keeper.go` | Deleted |
 | `GCR1` | `internal/index/graph_csr.go` | Deleted (use `VGRAPH01`) |
 | `HVQ1` | `internal/hnsw/hybrid_cascade.go` | Deleted (use `VVR1` filtered search) |

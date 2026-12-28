@@ -51,7 +51,7 @@ distinct packages:
 | Codecs:    ALP1, BWV1, VS, VRA1, VTD1/VFC1/VCD1/VFD1,                |
 |            internal/codec (CTR1, XCR1, UCT1, FRL1, HXP1, AFM1, GSH1) |
 | Indexes:   VLI2, LCI1, EF01, BFF1, TRG1, VBM1/VRP1/BSI1/VBD1,        |
-|            VZM1/VZM2, VSK1/VTT1/WSK1, VVR1, PGB1/BP1S, VSB1/VCS1     |
+|            VZM1, VSK1/VTT1/WSK1, VVR1, PGB1/BP1S, VSB1/VCS1          |
 +----------------------------------------------------------------------+
 ```
 
@@ -63,7 +63,7 @@ not exist on `8536349d4`. Current live ownership is:
 
 | Package | Live contents at `8536349d4` |
 | --- | --- |
-| [`internal/storeio`](../../internal/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCSB`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFC1`, `VCD1`/`VFD1`, `VSB1`, `VCS1` stats, `VZM1`/`VZM2`, `VSK1`/`VTT1`/`WSK1`, `VLI2`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
+| [`internal/storeio`](../../internal/storeio) | Format 0 pages/journals (`SJPAGE00`, `VJOURNAL`, `VRED`, `VJW1`), primary leaves (`VCS1`, `VCSB`, `VRS1`, `VXP1`), `ALP1`, `BWV1`, `VS`, `VRA1`, `VTD1`/`VFC1`, `VCD1`/`VFD1`, `VSB1`, `VCS1` stats, `VZM1`, `VSK1`/`VTT1`/`WSK1`, `VLI2`, `VRP1`/`BSI1`/`VBD1`, `VSP1` archive |
 | [`internal/codec`](../../internal/codec) | `CTR1`, `XCR1`, `UCT1`, `FRL1`, `HXP1`, `AFM1`, `GSH1`, `CMDL`, `CNCD` |
 | [`internal/delta`](../../internal/delta) | `MVB1` (`mvcc_bitset.go`) |
 | [`internal/index`](../../internal/index) | `LCI1`, `EF01`, `BFF1`, `TRG1`, in-memory `VART` (`art_swar.go`) |
