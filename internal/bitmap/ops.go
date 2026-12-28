@@ -92,13 +92,7 @@ func (b *Bitmap) AndChunkInto(dst *[ChunkWords]uint64, cIdx int, hitBuf []uint16
 	switch ch.Kind {
 	case ChunkBitmap:
 		src := b.Bitmaps[ch.BmpOff : ch.BmpOff+ChunkWords]
-		var any uint64
-		for i := range ChunkWords {
-			w := dst[i] & src[i]
-			dst[i] = w
-			any |= w
-		}
-		return hitBuf, any != 0
+		return hitBuf, andAny(dst, (*[ChunkWords]uint64)(src))
 	case ChunkArray:
 		arr := b.Arrays[ch.ArrOff : ch.ArrOff+uint32(ch.ArrLen)]
 		hits := hitBuf[:0]
@@ -163,9 +157,7 @@ func (b *Bitmap) AndNotChunkInto(dst *[ChunkWords]uint64, cIdx int) {
 	switch ch.Kind {
 	case ChunkBitmap:
 		src := b.Bitmaps[ch.BmpOff : ch.BmpOff+ChunkWords]
-		for i := range ChunkWords {
-			dst[i] &^= src[i]
-		}
+		andNot(dst, (*[ChunkWords]uint64)(src))
 	case ChunkArray:
 		for _, lo := range b.Arrays[ch.ArrOff : ch.ArrOff+uint32(ch.ArrLen)] {
 			dst[lo>>6] &^= uint64(1) << uint(lo&63)
@@ -200,9 +192,7 @@ func (a *Arena) OrSpanBitmap(sp Span, dst []uint64) {
 			if copyLen > ChunkWords {
 				copyLen = ChunkWords
 			}
-			for w := range copyLen {
-				dst[wordBase+w] |= src[w]
-			}
+			orWords(dst[wordBase:wordBase+copyLen], src[:copyLen])
 		case ChunkRun:
 			sub := dst[wordBase:]
 			if len(sub) > ChunkWords {

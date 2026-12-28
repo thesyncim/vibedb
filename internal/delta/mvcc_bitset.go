@@ -414,22 +414,21 @@ func (m *MVCCBitset) ScanSum(readTS uint64, baseVals []uint64) (sum uint64, coun
 	}
 	for leaf := range m.numLeaves {
 		start := leaf << mvbLeafShift
+		if start >= n {
+			break
+		}
 		end := start + MVBLeafRows
 		if end > n {
 			end = n
 		}
 		if (m.allVisibleBits[leaf>>6]>>(leaf&63))&1 != 0 {
-			for i := start; i < end; i++ {
-				sum += baseVals[i]
-			}
+			sum += sumVisible(baseVals[start:end])
 			count += uint64(end - start)
 			continue
 		}
 		dl := &m.dirtyPool[m.leafSlot[leaf]]
 		if dl.maxCommitTS <= readTS && !dl.hasDeleted {
-			for i := start; i < end; i++ {
-				sum += baseVals[i]
-			}
+			sum += sumVisible(baseVals[start:end])
 			count += uint64(end - start)
 			continue
 		}
@@ -444,9 +443,7 @@ func (m *MVCCBitset) ScanSum(readTS uint64, baseVals []uint64) (sum uint64, coun
 			}
 			special := dl.dirtyBits[blk] | dl.deletedBits[blk]
 			if special == 0 {
-				for i := bStart; i < bEnd; i++ {
-					sum += baseVals[i]
-				}
+				sum += sumVisible(baseVals[bStart:bEnd])
 				count += uint64(bEnd - bStart)
 				continue
 			}
