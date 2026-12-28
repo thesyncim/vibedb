@@ -205,7 +205,7 @@ func (a *HyperAggArena) ensureWorkers(w int) {
 	}
 }
 
-func (a *HyperAggArena) runAggWorker(w, parts int, seed uint64) {
+func (a *HyperAggArena) runAggWorker(w, parts int, seed uint64, yield *CooperativeYield) {
 	wk := &a.workers[w]
 	estHint := 0
 	for {
@@ -217,6 +217,9 @@ func (a *HyperAggArena) runAggWorker(w, parts int, seed uint64) {
 		if lo == hi {
 			a.partSpans[p] = hyperAggSpan{}
 			continue
+		}
+		if yield != nil {
+			yield.Check()
 		}
 		wk.tbl.aggregate(a.radix.keys[lo:hi], a.radix.auxI64[lo:hi], seed, estHint)
 		if got := len(wk.tbl.groups); got > 0 {
@@ -232,13 +235,13 @@ func (a *HyperAggArena) runAggWorker(w, parts int, seed uint64) {
 	}
 }
 
-func (a *HyperAggArena) runAggParallel(parts, workers int, seed uint64) {
+func (a *HyperAggArena) runAggParallel(parts, workers int, seed uint64, yield *CooperativeYield) {
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := range workers {
 		go func(w int) {
 			defer wg.Done()
-			a.runAggWorker(w, parts, seed)
+			a.runAggWorker(w, parts, seed, yield)
 		}(w)
 	}
 	wg.Wait()
@@ -274,16 +277,19 @@ func HyperExecAgg(
 	if n <= threshold || radixBits == 0 {
 		arena.LastRadixBits = 0
 		arena.LastWorkers = 1
+		if cfg.Yield != nil {
+			cfg.Yield.Check()
+		}
 		arena.directTbl.aggregate(keys, vals, seed, 0)
 		arena.Groups = arena.directTbl.groups
 		return arena.Groups, nil
 	}
 
-	arena.runPartitioned(keys, vals, radixBits, workers, seed)
+	arena.runPartitioned(keys, vals, radixBits, workers, seed, cfg.Yield)
 	return arena.Groups, nil
 }
 
-func (arena *HyperAggArena) runPartitioned(keys, vals []int64, radixBits, workers int, seed uint64) {
+func (arena *HyperAggArena) runPartitioned(keys, vals []int64, radixBits, workers int, seed uint64, yield *CooperativeYield) {
 	// Cache-conscious radix-partitioned morsel-parallel path.
 	// Every occurrence of a key lands in the exact same partition p, so each
 	// worker produces FINAL exact groups with zero global merge hash table.
@@ -294,7 +300,10 @@ func (arena *HyperAggArena) runPartitioned(keys, vals []int64, radixBits, worker
 	arena.LastRadixBits = radixBits
 	arena.LastWorkers = workers
 
-	arena.radix.partitionAgg(keys, vals, radixBits, workers, seed)
+	arena.radix.partitionAgg(keys, vals, radixBits, workers, seed, yield)
+	if yield != nil {
+		yield.Check()
+	}
 	arena.ensureWorkers(workers)
 	for w := range workers {
 		arena.workers[w].groups = arena.workers[w].groups[:0]
@@ -302,9 +311,12 @@ func (arena *HyperAggArena) runPartitioned(keys, vals []int64, radixBits, worker
 
 	arena.nextPart.Store(0)
 	if workers == 1 {
-		arena.runAggWorker(0, parts, seed)
+		arena.runAggWorker(0, parts, seed, yield)
 	} else {
-		arena.runAggParallel(parts, workers, seed)
+		arena.runAggParallel(parts, workers, seed, yield)
+	}
+	if yield != nil {
+		yield.Check()
 	}
 
 	// Deterministic O(groups) concatenation in ascending partition order (zero rehash).

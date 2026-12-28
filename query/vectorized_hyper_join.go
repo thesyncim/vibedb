@@ -220,7 +220,7 @@ func (a *HyperJoinArena) ensureWorkers(w int) {
 	}
 }
 
-func (a *HyperJoinArena) runJoinWorker(w, parts int, seed uint64) {
+func (a *HyperJoinArena) runJoinWorker(w, parts int, seed uint64, yield *CooperativeYield) {
 	wk := &a.workers[w]
 	for {
 		p := int(a.nextPart.Add(1) - 1)
@@ -232,6 +232,9 @@ func (a *HyperJoinArena) runJoinWorker(w, parts int, seed uint64) {
 		if lLo == lHi || rLo == rHi {
 			a.partSpans[p] = hyperJoinSpan{}
 			continue
+		}
+		if yield != nil {
+			yield.Check()
 		}
 		wk.tbl.build(a.leftRadix.keys[lLo:lHi], a.leftRadix.auxU32[lLo:lHi], seed)
 		start := len(wk.leftOut)
@@ -250,13 +253,13 @@ func (a *HyperJoinArena) runJoinWorker(w, parts int, seed uint64) {
 	}
 }
 
-func (a *HyperJoinArena) runJoinParallel(parts, workers int, seed uint64) {
+func (a *HyperJoinArena) runJoinParallel(parts, workers int, seed uint64, yield *CooperativeYield) {
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := range workers {
 		go func(w int) {
 			defer wg.Done()
-			a.runJoinWorker(w, parts, seed)
+			a.runJoinWorker(w, parts, seed, yield)
 		}(w)
 	}
 	wg.Wait()
@@ -302,6 +305,9 @@ func HyperExecJoin(
 	if maxRows <= threshold || radixBits == 0 {
 		arena.LastRadixBits = 0
 		arena.LastWorkers = 1
+		if cfg.Yield != nil {
+			cfg.Yield.Check()
+		}
 		arena.directTbl.build(leftKeys, leftRowIDs, seed)
 		arena.LeftOut, arena.RightOut = arena.directTbl.probeBatch(
 			rightKeys, rightRowIDs, seed, arena.LeftOut, arena.RightOut,
@@ -309,14 +315,14 @@ func HyperExecJoin(
 		return HyperJoinResult{Left: arena.LeftOut, Right: arena.RightOut}, nil
 	}
 
-	arena.runPartitioned(leftKeys, leftRowIDs, rightKeys, rightRowIDs, radixBits, workers, seed)
+	arena.runPartitioned(leftKeys, leftRowIDs, rightKeys, rightRowIDs, radixBits, workers, seed, cfg.Yield)
 	return HyperJoinResult{Left: arena.LeftOut, Right: arena.RightOut}, nil
 }
 
 func (arena *HyperJoinArena) runPartitioned(
 	leftKeys []int64, leftRowIDs []uint32,
 	rightKeys []int64, rightRowIDs []uint32,
-	radixBits, workers int, seed uint64,
+	radixBits, workers int, seed uint64, yield *CooperativeYield,
 ) {
 	// Cache-conscious radix-partitioned morsel-parallel path.
 	parts := 1 << radixBits
@@ -326,8 +332,14 @@ func (arena *HyperJoinArena) runPartitioned(
 	arena.LastRadixBits = radixBits
 	arena.LastWorkers = workers
 
-	arena.leftRadix.partitionJoin(leftKeys, leftRowIDs, radixBits, workers, seed)
-	arena.rightRadix.partitionJoin(rightKeys, rightRowIDs, radixBits, workers, seed)
+	arena.leftRadix.partitionJoin(leftKeys, leftRowIDs, radixBits, workers, seed, yield)
+	if yield != nil {
+		yield.Check()
+	}
+	arena.rightRadix.partitionJoin(rightKeys, rightRowIDs, radixBits, workers, seed, yield)
+	if yield != nil {
+		yield.Check()
+	}
 
 	arena.ensureWorkers(workers)
 	for w := range workers {
@@ -337,9 +349,12 @@ func (arena *HyperJoinArena) runPartitioned(
 
 	arena.nextPart.Store(0)
 	if workers == 1 {
-		arena.runJoinWorker(0, parts, seed)
+		arena.runJoinWorker(0, parts, seed, yield)
 	} else {
-		arena.runJoinParallel(parts, workers, seed)
+		arena.runJoinParallel(parts, workers, seed, yield)
+	}
+	if yield != nil {
+		yield.Check()
 	}
 
 	// Deterministic O(total) merge in ascending partition order (0 allocs warm).

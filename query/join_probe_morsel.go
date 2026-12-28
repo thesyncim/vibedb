@@ -14,10 +14,27 @@ func (b *joinBuild) probePairsMorsel(
 	useBloom bool,
 	sc *joinProbeScratch,
 ) []joinProbePair {
+	return b.probePairsMorselYield(dst, keys, start, end, kind, useBloom, sc, nil)
+}
+
+// probePairsMorselYield is like probePairsMorsel and checks yield at each
+// joinProbeChunkSize boundary when yield is non-nil.
+func (b *joinBuild) probePairsMorselYield(
+	dst []joinProbePair,
+	keys []scalar,
+	start, end int,
+	kind joinProbeKind,
+	useBloom bool,
+	sc *joinProbeScratch,
+	yield *CooperativeYield,
+) []joinProbePair {
 	bloomOn := useBloom && b.bloom.active
 	bloomSkipLeft := 0
 	var pr joinProbe
 	for base := start; base < end; base += joinProbeChunkSize {
+		if yield != nil {
+			yield.Check()
+		}
 		hi := base + joinProbeChunkSize
 		if hi > end {
 			hi = end
@@ -99,10 +116,27 @@ func (b *joinBuild) probeRowsMorsel(
 	useBloom bool,
 	sc *joinProbeScratch,
 ) []uint32 {
+	return b.probeRowsMorselYield(dst, keys, start, end, kind, useBloom, sc, nil)
+}
+
+// probeRowsMorselYield is like probeRowsMorsel and checks yield at each
+// joinProbeChunkSize boundary when yield is non-nil.
+func (b *joinBuild) probeRowsMorselYield(
+	dst []uint32,
+	keys []scalar,
+	start, end int,
+	kind joinProbeKind,
+	useBloom bool,
+	sc *joinProbeScratch,
+	yield *CooperativeYield,
+) []uint32 {
 	bloomOn := useBloom && b.bloom.active
 	bloomSkipLeft := 0
 	var pr joinProbe
 	for base := start; base < end; base += joinProbeChunkSize {
+		if yield != nil {
+			yield.Check()
+		}
 		hi := base + joinProbeChunkSize
 		if hi > end {
 			hi = end

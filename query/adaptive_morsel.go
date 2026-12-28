@@ -108,6 +108,7 @@ type EddiesFilter struct {
 	subI64 [][]int64
 	subU32 [][]uint32
 	outBuf []uint16
+	yield  *CooperativeYield
 }
 
 // NewEddiesFilter constructs a morsel-time adaptive AND predicate filter.
@@ -157,6 +158,11 @@ func (ef *EddiesFilter) Reorders() uint64 { return ef.reorders }
 // Order returns a view of the current predicate evaluation order.
 func (ef *EddiesFilter) Order() []int { return ef.order }
 
+// SetYield installs an optional cooperative yield check evaluated once per
+// morsel in EvalMorsel and EvalAllMorsels. Passing nil disables yielding with
+// zero overhead.
+func (ef *EddiesFilter) SetYield(y *CooperativeYield) { ef.yield = y }
+
 // Snapshot copies current ordering and per-predicate statistics for inspection.
 func (ef *EddiesFilter) Snapshot() EddiesSnapshot {
 	n := len(ef.preds)
@@ -201,6 +207,9 @@ func (ef *EddiesFilter) EvalMorsel(batch *EddiesBatch, outSel []uint16) int {
 	n := batch.Rows
 	if n <= 0 {
 		return 0
+	}
+	if ef.yield != nil {
+		ef.yield.Check()
 	}
 	if n > len(ef.selA) {
 		n = len(ef.selA)
