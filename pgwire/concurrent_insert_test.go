@@ -194,7 +194,7 @@ func TestEndWithSendsOneFatal(t *testing.T) {
 // A worker that returns its connection after the pool closed must finalize it:
 // the shard that would have done so is gone.
 func TestReactorRequeueAfterCloseFinalizes(t *testing.T) {
-	pool := newReactorPool(1)
+	pool := newReactorPool(1, false, false)
 	if pool == nil {
 		t.Skip("no reactor on this system")
 	}

@@ -331,6 +331,16 @@ func (s *session) recordActivityQuery(sql string) {
 	s.cancelMu.Unlock()
 }
 
+func (s *session) tryReactorHandOff() bool {
+	if s.server == nil || s.server.reactors == nil {
+		return false
+	}
+	if s.preferredShardPlusOne > 0 {
+		return s.server.reactors.handOffToShard(s, s.conn, s.preferredShardPlusOne-1)
+	}
+	return s.server.reactors.handOff(s, s.conn)
+}
+
 // serve runs the whole session.
 func (s *session) serve() error {
 	defer func() {
@@ -355,7 +365,7 @@ func (s *session) serve() error {
 		if err := s.binaryStartup(); err != nil {
 			return err
 		}
-		if s.server != nil && s.server.reactors != nil && s.server.reactors.handOff(s, s.conn) {
+		if s.tryReactorHandOff() {
 			return nil
 		}
 		return s.binaryLoop()
@@ -367,7 +377,7 @@ func (s *session) serve() error {
 	if s.terminated {
 		return nil
 	}
-	if s.server != nil && s.server.reactors != nil && s.server.reactors.handOff(s, s.conn) {
+	if s.tryReactorHandOff() {
 		return nil
 	}
 	return s.loop()
