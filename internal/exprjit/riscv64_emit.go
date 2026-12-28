@@ -52,10 +52,20 @@ const (
 )
 
 type rvAsm struct {
-	w []uint32
+	w              []uint32
+	branchOverflow bool
 }
 
 func (a *rvAsm) emit(word uint32) { a.w = append(a.w, word) }
+
+func (a *rvAsm) patchBSafe(pos, target int) {
+	byteOff := int32((target - pos) * 4)
+	if byteOff < -4096 || byteOff > 4094 {
+		a.branchOverflow = true
+		return
+	}
+	a.patchB(pos, target)
+}
 
 func rvR(opcode, funct3, funct7, rd, rs1, rs2 uint32) uint32 {
 	return opcode | (rd << 7) | (funct3 << 12) | (rs1 << 15) | (rs2 << 20) | (funct7 << 25)
@@ -230,6 +240,444 @@ func (a *rvAsm) loadImm64(rd uint32, v int64) {
 	a.addi(rd, rd, int32(lo32&0x3FF))
 }
 
+func (a *rvAsm) getNull(dst uint32, nodeIdx int) {
+	if nodeIdx < 64 {
+		a.srli(dst, rvA3, uint32(nodeIdx))
+	} else {
+		a.srli(dst, rvA4, uint32(nodeIdx-64))
+	}
+	a.andi(dst, dst, 1)
+}
+
+func (a *rvAsm) setNullBit(nodeIdx int, src uint32) {
+	a.andi(rvT2, src, 1)
+	a.slli(rvT2, rvT2, uint32(nodeIdx&63))
+	if nodeIdx < 64 {
+		a.or(rvA3, rvA3, rvT2)
+	} else {
+		a.or(rvA4, rvA4, rvT2)
+	}
+}
+
+func (a *rvAsm) loadNode(dst uint32, idx int)  { a.ld(dst, rvA5, int32(idx*8)) }
+func (a *rvAsm) storeNode(idx int, src uint32) { a.sd(rvA5, src, int32(idx*8)) }
+
+func (a *rvAsm) emitColNull(nodeIdx int, c int32) {
+	a.ld(rvA6, rvA0, offColNulls+c*8)
+	skipN := a.beq(rvA6, rvZero)
+	a.srli(rvT0, rvA1, 6)
+	a.slli(rvT0, rvT0, 3)
+	a.add(rvA6, rvA6, rvT0)
+	a.ld(rvT0, rvA6, 0)
+	a.andi(rvT1, rvA1, 63)
+	a.srl(rvT0, rvT0, rvT1)
+	a.setNullBit(nodeIdx, rvT0)
+	a.patchBSafe(skipN, len(a.w))
+}
+
+func (a *rvAsm) emitSplitMix64(dst, src, tmpA, tmpB uint32) {
+	a.srli(tmpA, src, 30)
+	a.xor(dst, src, tmpA)
+	a.loadImm64(tmpB, splitMix64C1)
+	a.mul(dst, dst, tmpB)
+	a.srli(tmpA, dst, 27)
+	a.xor(dst, dst, tmpA)
+	a.loadImm64(tmpB, splitMix64C2)
+	a.mul(dst, dst, tmpB)
+	a.srli(tmpA, dst, 31)
+	a.xor(dst, dst, tmpA)
+}
+
+func (a *rvAsm) emitIntBinary(op Op, dst, ra, rb uint32) {
+	switch op {
+	case OpAdd:
+		a.add(dst, ra, rb)
+	case OpSub:
+		a.sub(dst, ra, rb)
+	case OpMul:
+		a.mul(dst, ra, rb)
+	case OpBitAnd, OpAnd:
+		a.and(dst, ra, rb)
+	case OpBitOr, OpOr:
+		a.or(dst, ra, rb)
+	case OpBitXor:
+		a.xor(dst, ra, rb)
+	case OpShl:
+		a.sll(dst, ra, rb)
+	case OpShr:
+		a.sra(dst, ra, rb)
+	}
+}
+
+func (a *rvAsm) emitIntCmp(op Op, dst, ra, rb uint32) {
+	switch op {
+	case OpEq, OpPrefixEq:
+		a.xor(dst, ra, rb)
+		a.sltiu(dst, dst, 1)
+	case OpNe:
+		a.xor(dst, ra, rb)
+		a.sltu(dst, rvZero, dst)
+	case OpLt:
+		a.slt(dst, ra, rb)
+	case OpPrefixLt:
+		a.sltu(dst, ra, rb)
+	case OpLe:
+		a.slt(dst, rb, ra)
+		a.xori(dst, dst, 1)
+	case OpGt:
+		a.slt(dst, rb, ra)
+	case OpGe:
+		a.slt(dst, ra, rb)
+		a.xori(dst, dst, 1)
+	}
+}
+
+func (a *rvAsm) emitMinMaxSelect(dst, cand, cur, tmpA, tmpB uint32, isMax bool) {
+	if isMax {
+		a.slt(tmpA, cur, cand)
+	} else {
+		a.slt(tmpA, cand, cur)
+	}
+	a.sub(tmpA, rvZero, tmpA)
+	a.xor(tmpB, cand, cur)
+	a.and(tmpB, tmpB, tmpA)
+	a.xor(dst, cur, tmpB)
+}
+
+func (a *rvAsm) emitBitsetProbe(n Node, checkSlot bool) error {
+	ptrOff, bitsOff := int32(offBitsetPtr), int32(offBitsetBits)
+	if n.Op == OpBitsetSlot {
+		slot := int(n.Imm)
+		if checkSlot && (slot < 0 || slot >= MaxBitsets) {
+			return ErrInvalidIR
+		}
+		slot &= MaxBitsets - 1
+		ptrOff = int32(offBitsetSlotsPtr + slot*8)
+		bitsOff = int32(offBitsetSlotsBits + slot*8)
+	}
+	a.loadNode(rvT0, int(n.A))
+	a.ld(rvT1, rvA0, bitsOff)
+	oob := a.bgeu(rvT0, rvT1)
+	a.srli(rvT1, rvT0, 6)
+	a.slli(rvT1, rvT1, 3)
+	a.ld(rvA6, rvA0, ptrOff)
+	a.add(rvA6, rvA6, rvT1)
+	a.ld(rvT1, rvA6, 0)
+	a.andi(rvT2, rvT0, 63)
+	a.srl(rvT0, rvT1, rvT2)
+	a.andi(rvT0, rvT0, 1)
+	doneP := a.beq(rvZero, rvZero)
+	a.patchBSafe(oob, len(a.w))
+	a.addi(rvT0, rvZero, 0)
+	a.patchBSafe(doneP, len(a.w))
+	return nil
+}
+
+// emitSpillIntNode emits any int64/3VL/bitset/hash SSA node reading/writing
+// args.Spill (A5) and null masks (A3/A4), using only {T0..T6, A6} as scratch.
+func (a *rvAsm) emitSpillIntNode(i int, n Node) (bool, error) {
+	switch n.Op {
+	case OpColRef:
+		c := int32(n.Col)
+		a.ld(rvA6, rvA0, offCols+c*8)
+		a.slli(rvT0, rvA1, 3)
+		a.add(rvA6, rvA6, rvT0)
+		a.ld(rvT0, rvA6, 0)
+		a.storeNode(i, rvT0)
+		a.emitColNull(i, c)
+	case OpConstI64:
+		a.loadImm64(rvT0, n.Imm)
+		a.storeNode(i, rvT0)
+	case OpNeg:
+		a.loadNode(rvT0, int(n.A))
+		a.sub(rvT0, rvZero, rvT0)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.setNullBit(i, rvT0)
+	case OpAbs:
+		a.loadNode(rvT0, int(n.A))
+		a.srai(rvT1, rvT0, 63)
+		a.xor(rvT0, rvT0, rvT1)
+		a.sub(rvT0, rvT0, rvT1)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.setNullBit(i, rvT0)
+	case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
+		a.loadNode(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.B))
+		a.emitIntBinary(n.Op, rvT0, rvT0, rvT1)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.getNull(rvT1, int(n.B))
+		a.or(rvT0, rvT0, rvT1)
+		a.setNullBit(i, rvT0)
+	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpPrefixEq, OpPrefixLt:
+		a.loadNode(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.B))
+		a.emitIntCmp(n.Op, rvT0, rvT0, rvT1)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.getNull(rvT1, int(n.B))
+		a.or(rvT0, rvT0, rvT1)
+		a.setNullBit(i, rvT0)
+	case OpBetween:
+		a.loadNode(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.B))
+		a.slt(rvT2, rvT0, rvT1)
+		a.xori(rvT2, rvT2, 1)
+		a.loadNode(rvT1, int(n.C))
+		a.slt(rvT3, rvT1, rvT0)
+		a.xori(rvT3, rvT3, 1)
+		a.and(rvT0, rvT2, rvT3)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.getNull(rvT1, int(n.B))
+		a.or(rvT0, rvT0, rvT1)
+		a.getNull(rvT1, int(n.C))
+		a.or(rvT0, rvT0, rvT1)
+		a.setNullBit(i, rvT0)
+	case OpNot:
+		a.loadNode(rvT0, int(n.A))
+		a.xori(rvT0, rvT0, 1)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.setNullBit(i, rvT0)
+	case OpAnd:
+		// Branchless SQL 3VL AND.
+		a.getNull(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.A))
+		a.xori(rvT3, rvT0, 1)
+		a.xori(rvT4, rvT1, 1)
+		a.and(rvT3, rvT3, rvT4)
+		a.getNull(rvT5, int(n.B))
+		a.loadNode(rvT6, int(n.B))
+		a.xori(rvT4, rvT5, 1)
+		a.xori(rvT2, rvT6, 1)
+		a.and(rvT4, rvT4, rvT2)
+		a.or(rvT3, rvT3, rvT4) // eitherFalse
+		a.and(rvT1, rvT1, rvT6)
+		a.xori(rvT4, rvT3, 1)
+		a.and(rvT1, rvT1, rvT4)
+		a.storeNode(i, rvT1)
+		a.or(rvT0, rvT0, rvT5)
+		a.and(rvT0, rvT0, rvT4)
+		a.setNullBit(i, rvT0)
+	case OpOr:
+		// Branchless SQL 3VL OR.
+		a.getNull(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.A))
+		a.xori(rvT3, rvT0, 1)
+		a.and(rvT3, rvT3, rvT1)
+		a.getNull(rvT5, int(n.B))
+		a.loadNode(rvT6, int(n.B))
+		a.xori(rvT4, rvT5, 1)
+		a.and(rvT4, rvT4, rvT6)
+		a.or(rvT3, rvT3, rvT4) // eitherTrue
+		a.storeNode(i, rvT3)
+		a.or(rvT0, rvT0, rvT5)
+		a.xori(rvT4, rvT3, 1)
+		a.and(rvT0, rvT0, rvT4)
+		a.setNullBit(i, rvT0)
+	case OpSelect:
+		a.getNull(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.A))
+		a.xori(rvT0, rvT0, 1)
+		a.and(rvT0, rvT0, rvT1)
+		a.sltu(rvT0, rvZero, rvT0)
+		a.sub(rvT3, rvZero, rvT0)
+		a.loadNode(rvT1, int(n.B))
+		a.loadNode(rvT2, int(n.C))
+		a.xor(rvT1, rvT1, rvT2)
+		a.and(rvT1, rvT1, rvT3)
+		a.xor(rvT1, rvT2, rvT1)
+		a.storeNode(i, rvT1)
+		a.getNull(rvT1, int(n.B))
+		a.getNull(rvT2, int(n.C))
+		a.xor(rvT1, rvT1, rvT2)
+		a.and(rvT1, rvT1, rvT0)
+		a.xor(rvT1, rvT2, rvT1)
+		a.setNullBit(i, rvT1)
+	case OpCoalesce:
+		a.getNull(rvT0, int(n.A))
+		a.xori(rvT0, rvT0, 1)
+		a.sub(rvT3, rvZero, rvT0)
+		a.loadNode(rvT1, int(n.A))
+		a.loadNode(rvT2, int(n.B))
+		a.xor(rvT1, rvT1, rvT2)
+		a.and(rvT1, rvT1, rvT3)
+		a.xor(rvT1, rvT2, rvT1)
+		a.storeNode(i, rvT1)
+		a.getNull(rvT2, int(n.B))
+		a.xori(rvT0, rvT0, 1)
+		a.and(rvT2, rvT2, rvT0)
+		a.setNullBit(i, rvT2)
+	case OpIsNull:
+		a.getNull(rvT0, int(n.A))
+		a.storeNode(i, rvT0)
+	case OpIsNotNull:
+		a.getNull(rvT0, int(n.A))
+		a.xori(rvT0, rvT0, 1)
+		a.storeNode(i, rvT0)
+	case OpMin2, OpMax2:
+		a.loadNode(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.B))
+		a.emitMinMaxSelect(rvT0, rvT0, rvT1, rvT2, rvT3, n.Op == OpMax2)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.getNull(rvT1, int(n.B))
+		a.or(rvT0, rvT0, rvT1)
+		a.setNullBit(i, rvT0)
+	case OpDivConst, OpModConst:
+		a.loadNode(rvT3, int(n.A))
+		a.emitMagicDivMod(rvT0, rvT3, n.Imm, n.Op == OpModConst)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.setNullBit(i, rvT0)
+	case OpInBitset64:
+		a.loadNode(rvT0, int(n.A))
+		a.loadImm64(rvT1, n.Imm)
+		a.sub(rvT0, rvT0, rvT1)
+		a.sltiu(rvT2, rvT0, 64)
+		a.loadImm64(rvT1, int64(n.Mask))
+		a.srl(rvT1, rvT1, rvT0)
+		a.andi(rvT1, rvT1, 1)
+		a.and(rvT0, rvT1, rvT2)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.setNullBit(i, rvT0)
+	case OpBitsetLookup, OpBitsetSlot:
+		if err := a.emitBitsetProbe(n, true); err != nil {
+			return false, err
+		}
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.setNullBit(i, rvT0)
+	case OpHashMix64:
+		a.loadNode(rvT0, int(n.A))
+		a.emitSplitMix64(rvT0, rvT0, rvT1, rvT2)
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.setNullBit(i, rvT0)
+	case OpNullIf:
+		a.getNull(rvT0, int(n.A))
+		a.getNull(rvT1, int(n.B))
+		a.or(rvT2, rvT0, rvT1)
+		eitherN := a.bne(rvT2, rvZero)
+		a.loadNode(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.B))
+		notEq := a.bne(rvT0, rvT1)
+		a.storeNode(i, rvZero)
+		a.addi(rvT0, rvZero, 1)
+		a.setNullBit(i, rvT0)
+		doneNI := a.beq(rvZero, rvZero)
+		a.patchBSafe(eitherN, len(a.w))
+		a.patchBSafe(notEq, len(a.w))
+		a.loadNode(rvT0, int(n.A))
+		a.storeNode(i, rvT0)
+		a.getNull(rvT0, int(n.A))
+		a.setNullBit(i, rvT0)
+		a.patchBSafe(doneNI, len(a.w))
+	case OpIsDistinctFrom:
+		a.getNull(rvT0, int(n.A))
+		a.getNull(rvT1, int(n.B))
+		diffN := a.bne(rvT0, rvT1)
+		bothN := a.bne(rvT0, rvZero)
+		a.loadNode(rvT0, int(n.A))
+		a.loadNode(rvT1, int(n.B))
+		a.xor(rvT0, rvT0, rvT1)
+		a.sltu(rvT0, rvZero, rvT0)
+		doneDF1 := a.beq(rvZero, rvZero)
+		a.patchBSafe(bothN, len(a.w))
+		a.addi(rvT0, rvZero, 0)
+		doneDF2 := a.beq(rvZero, rvZero)
+		a.patchBSafe(diffN, len(a.w))
+		a.addi(rvT0, rvZero, 1)
+		a.patchBSafe(doneDF1, len(a.w))
+		a.patchBSafe(doneDF2, len(a.w))
+		a.storeNode(i, rvT0)
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+func (a *rvAsm) emitGroupNullCheck(gc int32) int {
+	a.ld(rvA6, rvA0, offColNulls+gc)
+	noGN := a.beq(rvA6, rvZero)
+	a.srli(rvT0, rvA1, 6)
+	a.slli(rvT0, rvT0, 3)
+	a.add(rvA6, rvA6, rvT0)
+	a.ld(rvT0, rvA6, 0)
+	a.andi(rvT1, rvA1, 63)
+	a.srl(rvT0, rvT0, rvT1)
+	a.andi(rvT0, rvT0, 1)
+	skipGrpN := a.bne(rvT0, rvZero)
+	a.patchBSafe(noGN, len(a.w))
+	return skipGrpN
+}
+
+func (a *rvAsm) emitIncOutCount() {
+	a.ld(rvT0, rvA0, offOutCount)
+	a.addi(rvT0, rvT0, 1)
+	a.sd(rvA0, rvT0, offOutCount)
+}
+
+func (a *rvAsm) emitProjectionSink(p *Program) {
+	outOff := int32(offOutI64Ptr)
+	if p.Sink == SinkProjectF64 {
+		outOff = int32(offOutF64Ptr)
+	}
+	a.loadNode(rvT0, p.ValueNode)
+	a.ld(rvA6, rvA0, outOff)
+	a.slli(rvT1, rvA1, 3)
+	a.add(rvA6, rvA6, rvT1)
+	a.sd(rvA6, rvT0, 0)
+	a.getNull(rvT0, p.ValueNode)
+	isNull := a.bne(rvT0, rvZero)
+	a.emitIncOutCount()
+	doneProj := a.beq(rvZero, rvZero)
+	a.patchBSafe(isNull, len(a.w))
+	a.ld(rvA6, rvA0, offOutNullsPtr)
+	noNulls := a.beq(rvA6, rvZero)
+	a.srli(rvT0, rvA1, 6)
+	a.slli(rvT0, rvT0, 3)
+	a.add(rvA6, rvA6, rvT0)
+	a.ld(rvT1, rvA6, 0)
+	a.andi(rvT2, rvA1, 63)
+	a.addi(rvT3, rvZero, 1)
+	a.sll(rvT3, rvT3, rvT2)
+	a.or(rvT1, rvT1, rvT3)
+	a.sd(rvA6, rvT1, 0)
+	a.patchBSafe(noNulls, len(a.w))
+	a.patchBSafe(doneProj, len(a.w))
+}
+
+func (a *rvAsm) emitFilterIndicesSink() {
+	a.ld(rvT0, rvA0, offOutCount)
+	a.ld(rvT1, rvA0, offRowBase)
+	a.add(rvT1, rvT1, rvA1)
+	a.ld(rvA6, rvA0, offOutIndices)
+	a.slli(rvT2, rvT0, 2)
+	a.add(rvA6, rvA6, rvT2)
+	a.sw(rvA6, rvT1, 0)
+	a.addi(rvT0, rvT0, 1)
+	a.sd(rvA0, rvT0, offOutCount)
+}
+
+func (a *rvAsm) emitFilterBitmaskSink() {
+	a.ld(rvA6, rvA0, offOutBitmaskPtr)
+	a.srli(rvT0, rvA1, 6)
+	a.slli(rvT0, rvT0, 3)
+	a.add(rvA6, rvA6, rvT0)
+	a.ld(rvT1, rvA6, 0)
+	a.andi(rvT2, rvA1, 63)
+	a.addi(rvT3, rvZero, 1)
+	a.sll(rvT3, rvT3, rvT2)
+	a.or(rvT1, rvT1, rvT3)
+	a.sd(rvA6, rvT1, 0)
+	a.emitIncOutCount()
+}
+
 // EmitRISCV64 compiles a statically verified Program into verified RV64IM
 // machine code words (and their little-endian byte representation).
 func (vp *VerifiedProgram) EmitRISCV64() ([]uint32, []byte, error) {
@@ -237,430 +685,53 @@ func (vp *VerifiedProgram) EmitRISCV64() ([]uint32, []byte, error) {
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	nodes := p.Nodes
 	var a rvAsm
 
-	// Remove the redundant prefix inside loadImm64 by keeping it tiny here —
-	// wait: check rvAsm.loadImm64 above! It overwrote rd right after slli(rd, 32).
-	// That's harmless functionally, and we'll keep loadImm64 crisp in a helper call.
-
-	getNull := func(dst uint32, nodeIdx int) {
-		if nodeIdx < 64 {
-			a.srli(dst, rvA3, uint32(nodeIdx))
-		} else {
-			a.srli(dst, rvA4, uint32(nodeIdx-64))
-		}
-		a.andi(dst, dst, 1)
-	}
-	setNullBit := func(nodeIdx int, src uint32) {
-		a.andi(rvT2, src, 1)
-		a.slli(rvT2, rvT2, uint32(nodeIdx&63))
-		if nodeIdx < 64 {
-			a.or(rvA3, rvA3, rvT2)
-		} else {
-			a.or(rvA4, rvA4, rvT2)
-		}
-	}
-	loadNode := func(dst uint32, idx int) { a.ld(dst, rvA5, int32(idx*8)) }
-	storeNode := func(idx int, src uint32) { a.sd(rvA5, src, int32(idx*8)) }
-
-	// Prologue: load rowCount (A2), spillBase (A5); return early if rowCount == 0.
 	a.ld(rvA2, rvA0, offRowCount)
 	earlyRet := a.beq(rvA2, rvZero)
 	a.ld(rvA5, rvA0, offSpill)
-	a.addi(rvA1, rvZero, 0) // rowIdx = 0
+	a.addi(rvA1, rvZero, 0)
 
 	loopHead := len(a.w)
-	a.addi(rvA3, rvZero, 0) // nullMaskLo = 0
-	a.addi(rvA4, rvZero, 0) // nullMaskHi = 0
+	a.addi(rvA3, rvZero, 0)
+	a.addi(rvA4, rvZero, 0)
 
-	for i, n := range nodes {
-		switch n.Op {
-		case OpColRef:
-			c := int32(n.Col) * 8
-			a.ld(rvA6, rvA0, offCols+c)
-			a.slli(rvT0, rvA1, 3)
-			a.add(rvA6, rvA6, rvT0)
-			a.ld(rvT0, rvA6, 0)
-			storeNode(i, rvT0)
-			a.ld(rvA6, rvA0, offColNulls+c)
-			skipN := a.beq(rvA6, rvZero)
-			a.srli(rvT0, rvA1, 6)
-			a.slli(rvT0, rvT0, 3)
-			a.add(rvA6, rvA6, rvT0)
-			a.ld(rvT0, rvA6, 0)
-			a.andi(rvT1, rvA1, 63)
-			a.srl(rvT0, rvT0, rvT1)
-			setNullBit(i, rvT0)
-			a.patchB(skipN, len(a.w))
-		case OpConstI64:
-			a.loadImm64(rvT0, n.Imm)
-			storeNode(i, rvT0)
-		case OpNeg:
-			loadNode(rvT0, int(n.A))
-			a.sub(rvT0, rvZero, rvT0)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			setNullBit(i, rvT0)
-		case OpAbs:
-			loadNode(rvT0, int(n.A))
-			a.sub(rvT1, rvZero, rvT0)
-			// Branchless abs: if rvT0 < 0 pick rvT1.
-			a.slt(rvT2, rvT0, rvZero)
-			a.sub(rvT2, rvZero, rvT2) // mask: -1 if neg else 0
-			a.xor(rvT1, rvT1, rvT0)
-			a.and(rvT1, rvT1, rvT2)
-			a.xor(rvT0, rvT0, rvT1)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			setNullBit(i, rvT0)
-		case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			switch n.Op {
-			case OpAdd:
-				a.add(rvT0, rvT0, rvT1)
-			case OpSub:
-				a.sub(rvT0, rvT0, rvT1)
-			case OpMul:
-				a.mul(rvT0, rvT0, rvT1)
-			case OpBitAnd:
-				a.and(rvT0, rvT0, rvT1)
-			case OpBitOr:
-				a.or(rvT0, rvT0, rvT1)
-			case OpBitXor:
-				a.xor(rvT0, rvT0, rvT1)
-			case OpShl:
-				a.sll(rvT0, rvT0, rvT1)
-			case OpShr:
-				a.sra(rvT0, rvT0, rvT1)
-			}
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			getNull(rvT1, int(n.B))
-			a.or(rvT0, rvT0, rvT1)
-			setNullBit(i, rvT0)
-		case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			switch n.Op {
-			case OpEq:
-				a.xor(rvT0, rvT0, rvT1)
-				a.sltiu(rvT0, rvT0, 1)
-			case OpNe:
-				a.xor(rvT0, rvT0, rvT1)
-				a.sltu(rvT0, rvZero, rvT0)
-			case OpLt:
-				a.slt(rvT0, rvT0, rvT1)
-			case OpLe:
-				a.slt(rvT0, rvT1, rvT0)
-				a.xori(rvT0, rvT0, 1)
-			case OpGt:
-				a.slt(rvT0, rvT1, rvT0)
-			case OpGe:
-				a.slt(rvT0, rvT0, rvT1)
-				a.xori(rvT0, rvT0, 1)
-			}
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			getNull(rvT1, int(n.B))
-			a.or(rvT0, rvT0, rvT1)
-			setNullBit(i, rvT0)
-		case OpBetween:
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			a.slt(rvT2, rvT0, rvT1)
-			a.xori(rvT2, rvT2, 1) // a >= b
-			loadNode(rvT1, int(n.C))
-			a.slt(rvT0, rvT1, rvT0)
-			a.xori(rvT0, rvT0, 1) // a <= c
-			a.and(rvT0, rvT0, rvT2)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			getNull(rvT1, int(n.B))
-			a.or(rvT0, rvT0, rvT1)
-			getNull(rvT1, int(n.C))
-			a.or(rvT0, rvT0, rvT1)
-			setNullBit(i, rvT0)
-		case OpNot:
-			loadNode(rvT0, int(n.A))
-			a.xori(rvT0, rvT0, 1)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			setNullBit(i, rvT0)
-		case OpAnd:
-			// Exact SQL 3VL AND: FALSE if either operand is non-null FALSE;
-			// else NULL if either operand is NULL; else TRUE.
-			loadNode(rvT0, int(n.A))
-			getNull(rvT1, int(n.A))
-			a.or(rvT0, rvT0, rvT1) // 0 iff A is non-null FALSE
-			a.sltiu(rvT3, rvT0, 1) // T3 = 1 iff A is definite FALSE
-			loadNode(rvT0, int(n.B))
-			getNull(rvT1, int(n.B))
-			a.or(rvT0, rvT0, rvT1)
-			a.sltiu(rvT4, rvT0, 1) // T4 = 1 iff B is definite FALSE
-			a.or(rvT3, rvT3, rvT4) // T3 = 1 iff result is definite FALSE
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			a.and(rvT0, rvT0, rvT1)
-			getNull(rvT4, int(n.A))
-			getNull(rvT5, int(n.B))
-			a.or(rvT4, rvT4, rvT5) // anyNull
-			// If definite FALSE -> val=0, null=0. Else if anyNull -> val=0, null=1.
-			a.xori(rvT5, rvT3, 1) // !defFalse
-			a.and(rvT4, rvT4, rvT5)
-			a.and(rvT0, rvT0, rvT5)
-			a.xori(rvT6, rvT4, 1)
-			a.and(rvT0, rvT0, rvT6)
-			storeNode(i, rvT0)
-			setNullBit(i, rvT4)
-		case OpOr:
-			// Exact SQL 3VL OR: TRUE if either operand is non-null TRUE;
-			// else NULL if either operand is NULL; else FALSE.
-			loadNode(rvT0, int(n.A))
-			getNull(rvT1, int(n.A))
-			a.xori(rvT1, rvT1, 1)
-			a.and(rvT3, rvT0, rvT1) // T3 = 1 iff A is non-null TRUE
-			loadNode(rvT0, int(n.B))
-			getNull(rvT1, int(n.B))
-			a.xori(rvT1, rvT1, 1)
-			a.and(rvT4, rvT0, rvT1) // T4 = 1 iff B is non-null TRUE
-			a.or(rvT3, rvT3, rvT4)  // T3 = 1 iff definite TRUE
-			getNull(rvT4, int(n.A))
-			getNull(rvT5, int(n.B))
-			a.or(rvT4, rvT4, rvT5)
-			a.xori(rvT5, rvT3, 1)
-			a.and(rvT4, rvT4, rvT5) // null = anyNull & !defTrue
-			storeNode(i, rvT3)
-			setNullBit(i, rvT4)
-		case OpSelect:
-			// cond = (!nullA) & (valA != 0)
-			loadNode(rvT0, int(n.A))
-			getNull(rvT1, int(n.A))
-			a.xori(rvT1, rvT1, 1)
-			a.sltu(rvT0, rvZero, rvT0)
-			a.and(rvT3, rvT0, rvT1) // cond in {0, 1}
-			a.sub(rvT4, rvZero, rvT3)
-			loadNode(rvT0, int(n.B))
-			loadNode(rvT1, int(n.C))
-			a.xor(rvT0, rvT0, rvT1)
-			a.and(rvT0, rvT0, rvT4)
-			a.xor(rvT0, rvT0, rvT1)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.B))
-			getNull(rvT1, int(n.C))
-			a.xor(rvT0, rvT0, rvT1)
-			a.and(rvT0, rvT0, rvT3)
-			a.xor(rvT0, rvT0, rvT1)
-			setNullBit(i, rvT0)
-		case OpCoalesce:
-			getNull(rvT3, int(n.A)) // 1 -> pick B, 0 -> pick A
-			a.sub(rvT4, rvZero, rvT3)
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			a.xor(rvT1, rvT1, rvT0)
-			a.and(rvT1, rvT1, rvT4)
-			a.xor(rvT0, rvT0, rvT1)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			getNull(rvT1, int(n.B))
-			a.xor(rvT1, rvT1, rvT0)
-			a.and(rvT1, rvT1, rvT3)
-			a.xor(rvT0, rvT0, rvT1)
-			setNullBit(i, rvT0)
-		case OpIsNull:
-			getNull(rvT0, int(n.A))
-			storeNode(i, rvT0)
-		case OpIsNotNull:
-			getNull(rvT0, int(n.A))
-			a.xori(rvT0, rvT0, 1)
-			storeNode(i, rvT0)
-		case OpMin2, OpMax2:
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			if n.Op == OpMin2 {
-				a.slt(rvT2, rvT1, rvT0) // 1 if B < A
-			} else {
-				a.slt(rvT2, rvT0, rvT1) // 1 if A < B
-			}
-			a.sub(rvT2, rvZero, rvT2)
-			a.xor(rvT1, rvT1, rvT0)
-			a.and(rvT1, rvT1, rvT2)
-			a.xor(rvT0, rvT0, rvT1)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			getNull(rvT1, int(n.B))
-			a.or(rvT0, rvT0, rvT1)
-			setNullBit(i, rvT0)
-		case OpDivConst, OpModConst:
-			loadNode(rvT3, int(n.A))
-			a.emitMagicDivMod(rvT0, rvT3, n.Imm, n.Op == OpModConst)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			setNullBit(i, rvT0)
-		case OpInBitset64:
-			loadNode(rvT0, int(n.A))
-			a.loadImm64(rvT1, n.Imm)
-			a.sub(rvT0, rvT0, rvT1)
-			a.loadImm64(rvT1, int64(n.Mask))
-			a.srl(rvT1, rvT1, rvT0)
-			a.andi(rvT1, rvT1, 1)
-			a.sltiu(rvT0, rvT0, 64)
-			a.and(rvT0, rvT1, rvT0)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			setNullBit(i, rvT0)
-		case OpBitsetLookup, OpBitsetSlot:
-			ptrOff, bitsOff := int32(offBitsetPtr), int32(offBitsetBits)
-			if n.Op == OpBitsetSlot {
-				slot := int(n.Imm)
-				if slot < 0 || slot >= MaxBitsets {
-					return nil, nil, ErrInvalidIR
-				}
-				ptrOff = int32(offBitsetSlotsPtr + slot*8)
-				bitsOff = int32(offBitsetSlotsBits + slot*8)
-			}
-			loadNode(rvT0, int(n.A))
-			a.ld(rvT1, rvA0, bitsOff)
-			oob := a.bgeu(rvT0, rvT1)
-			a.srli(rvT1, rvT0, 6)
-			a.slli(rvT1, rvT1, 3)
-			a.ld(rvA6, rvA0, ptrOff)
-			a.add(rvA6, rvA6, rvT1)
-			a.ld(rvT1, rvA6, 0)
-			a.andi(rvT2, rvT0, 63)
-			a.srl(rvT0, rvT1, rvT2)
-			a.andi(rvT0, rvT0, 1)
-			doneP := a.beq(rvZero, rvZero)
-			a.patchB(oob, len(a.w))
-			a.addi(rvT0, rvZero, 0)
-			a.patchB(doneP, len(a.w))
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			setNullBit(i, rvT0)
-		case OpPrefixEq, OpPrefixLt:
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			if n.Op == OpPrefixEq {
-				a.xor(rvT0, rvT0, rvT1)
-				a.sltiu(rvT0, rvT0, 1)
-			} else {
-				a.sltu(rvT0, rvT0, rvT1)
-			}
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			getNull(rvT1, int(n.B))
-			a.or(rvT0, rvT0, rvT1)
-			setNullBit(i, rvT0)
-		case OpHashMix64:
-			loadNode(rvT0, int(n.A))
-			a.srli(rvT1, rvT0, 30)
-			a.xor(rvT0, rvT0, rvT1)
-			a.loadImm64(rvT1, -4658895280553007687) // 0xbf58476d1ce4e5b9
-			a.mul(rvT0, rvT0, rvT1)
-			a.srli(rvT1, rvT0, 27)
-			a.xor(rvT0, rvT0, rvT1)
-			a.loadImm64(rvT1, -7723592293110705685) // 0x94d049bb133111eb
-			a.mul(rvT0, rvT0, rvT1)
-			a.srli(rvT1, rvT0, 31)
-			a.xor(rvT0, rvT0, rvT1)
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			setNullBit(i, rvT0)
-		case OpNullIf:
-			getNull(rvT0, int(n.A))
-			getNull(rvT1, int(n.B))
-			a.or(rvT2, rvT0, rvT1)
-			eitherN := a.bne(rvT2, rvZero)
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			notEq := a.bne(rvT0, rvT1)
-			storeNode(i, rvZero)
-			a.addi(rvT0, rvZero, 1)
-			setNullBit(i, rvT0)
-			doneNI := a.beq(rvZero, rvZero)
-			a.patchB(eitherN, len(a.w))
-			a.patchB(notEq, len(a.w))
-			loadNode(rvT0, int(n.A))
-			storeNode(i, rvT0)
-			getNull(rvT0, int(n.A))
-			setNullBit(i, rvT0)
-			a.patchB(doneNI, len(a.w))
-		case OpIsDistinctFrom:
-			getNull(rvT0, int(n.A))
-			getNull(rvT1, int(n.B))
-			diffN := a.bne(rvT0, rvT1)
-			bothN := a.bne(rvT0, rvZero)
-			loadNode(rvT0, int(n.A))
-			loadNode(rvT1, int(n.B))
-			a.xor(rvT0, rvT0, rvT1)
-			a.sltu(rvT0, rvZero, rvT0)
-			doneDF1 := a.beq(rvZero, rvZero)
-			a.patchB(bothN, len(a.w))
-			a.addi(rvT0, rvZero, 0)
-			doneDF2 := a.beq(rvZero, rvZero)
-			a.patchB(diffN, len(a.w))
-			a.addi(rvT0, rvZero, 1)
-			a.patchB(doneDF1, len(a.w))
-			a.patchB(doneDF2, len(a.w))
-			storeNode(i, rvT0)
+	for i, n := range p.Nodes {
+		ok, err := a.emitSpillIntNode(i, n)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			return nil, nil, ErrUnsupported
 		}
 	}
 
 	skipA, skipB, skipVal, skipGrpN, skipGrpR := -1, -1, -1, -1, -1
 	if p.Sink == SinkProjectI64 {
-		loadNode(rvT0, p.ValueNode)
-		a.ld(rvA6, rvA0, offOutI64Ptr)
-		a.slli(rvT1, rvA1, 3)
-		a.add(rvA6, rvA6, rvT1)
-		a.sd(rvA6, rvT0, 0)
-		getNull(rvT0, p.ValueNode)
-		isNull := a.bne(rvT0, rvZero)
-		a.ld(rvT0, rvA0, offOutCount)
-		a.addi(rvT0, rvT0, 1)
-		a.sd(rvA0, rvT0, offOutCount)
-		doneProj := a.beq(rvZero, rvZero)
-		a.patchB(isNull, len(a.w))
-		a.ld(rvA6, rvA0, offOutNullsPtr)
-		noNulls := a.beq(rvA6, rvZero)
-		a.srli(rvT0, rvA1, 6)
-		a.slli(rvT0, rvT0, 3)
-		a.add(rvA6, rvA6, rvT0)
-		a.ld(rvT1, rvA6, 0)
-		a.andi(rvT2, rvA1, 63)
-		a.addi(rvT3, rvZero, 1)
-		a.sll(rvT3, rvT3, rvT2)
-		a.or(rvT1, rvT1, rvT3)
-		a.sd(rvA6, rvT1, 0)
-		a.patchB(noNulls, len(a.w))
-		a.patchB(doneProj, len(a.w))
+		a.emitProjectionSink(p)
 	} else {
 		if p.FilterNode >= 0 {
-			getNull(rvT0, p.FilterNode)
+			a.getNull(rvT0, p.FilterNode)
 			skipA = a.bne(rvT0, rvZero)
-			loadNode(rvT0, p.FilterNode)
+			a.loadNode(rvT0, p.FilterNode)
 			skipB = a.beq(rvT0, rvZero)
 		}
 
 		switch p.Sink {
 		case SinkCount:
-			a.ld(rvT0, rvA0, offOutCount)
-			a.addi(rvT0, rvT0, 1)
-			a.sd(rvA0, rvT0, offOutCount)
+			a.emitIncOutCount()
 		case SinkSumI64:
-			getNull(rvT0, p.ValueNode)
+			a.getNull(rvT0, p.ValueNode)
 			skipVal = a.bne(rvT0, rvZero)
-			loadNode(rvT0, p.ValueNode)
+			a.loadNode(rvT0, p.ValueNode)
 			a.ld(rvT1, rvA0, offOutSum)
 			a.add(rvT1, rvT1, rvT0)
 			a.sd(rvA0, rvT1, offOutSum)
-			a.ld(rvT0, rvA0, offOutCount)
-			a.addi(rvT0, rvT0, 1)
-			a.sd(rvA0, rvT0, offOutCount)
+			a.emitIncOutCount()
 		case SinkMinMaxSumCount:
-			getNull(rvT0, p.ValueNode)
+			a.getNull(rvT0, p.ValueNode)
 			skipVal = a.bne(rvT0, rvZero)
-			loadNode(rvT0, p.ValueNode)
+			a.loadNode(rvT0, p.ValueNode)
 			a.ld(rvT1, rvA0, offOutSum)
 			a.add(rvT1, rvT1, rvT0)
 			a.sd(rvA0, rvT1, offOutSum)
@@ -671,169 +742,88 @@ func (vp *VerifiedProgram) EmitRISCV64() ([]uint32, []byte, error) {
 			a.addi(rvT1, rvZero, 1)
 			a.sd(rvA0, rvT1, offHasMin)
 			doneMM := a.beq(rvZero, rvZero)
-			a.patchB(hasInit, len(a.w))
+			a.patchBSafe(hasInit, len(a.w))
 			a.ld(rvT1, rvA0, offOutMin)
-			a.slt(rvT2, rvT0, rvT1)
-			a.sub(rvT2, rvZero, rvT2)
-			a.xor(rvT3, rvT0, rvT1)
-			a.and(rvT3, rvT3, rvT2)
-			a.xor(rvT1, rvT1, rvT3)
+			a.emitMinMaxSelect(rvT1, rvT0, rvT1, rvT2, rvT3, false)
 			a.sd(rvA0, rvT1, offOutMin)
 			a.ld(rvT1, rvA0, offOutMax)
-			a.slt(rvT2, rvT1, rvT0)
-			a.sub(rvT2, rvZero, rvT2)
-			a.xor(rvT3, rvT0, rvT1)
-			a.and(rvT3, rvT3, rvT2)
-			a.xor(rvT1, rvT1, rvT3)
+			a.emitMinMaxSelect(rvT1, rvT0, rvT1, rvT2, rvT3, true)
 			a.sd(rvA0, rvT1, offOutMax)
-			a.patchB(doneMM, len(a.w))
-			a.ld(rvT0, rvA0, offOutCount)
-			a.addi(rvT0, rvT0, 1)
-			a.sd(rvA0, rvT0, offOutCount)
+			a.patchBSafe(doneMM, len(a.w))
+			a.emitIncOutCount()
 		case SinkFilterIndices:
-			a.ld(rvT0, rvA0, offOutCount)
-			a.ld(rvT1, rvA0, offRowBase)
-			a.add(rvT1, rvT1, rvA1)
-			a.ld(rvA6, rvA0, offOutIndices)
-			a.slli(rvT2, rvT0, 2)
-			a.add(rvA6, rvA6, rvT2)
-			a.sw(rvA6, rvT1, 0)
-			a.addi(rvT0, rvT0, 1)
-			a.sd(rvA0, rvT0, offOutCount)
+			a.emitFilterIndicesSink()
 		case SinkFilterBitmask:
-			a.ld(rvA6, rvA0, offOutBitmaskPtr)
-			a.srli(rvT0, rvA1, 6)
-			a.slli(rvT0, rvT0, 3)
-			a.add(rvA6, rvA6, rvT0)
-			a.ld(rvT1, rvA6, 0)
-			a.andi(rvT2, rvA1, 63)
-			a.addi(rvT3, rvZero, 1)
-			a.sll(rvT3, rvT3, rvT2)
-			a.or(rvT1, rvT1, rvT3)
-			a.sd(rvA6, rvT1, 0)
-			a.ld(rvT0, rvA0, offOutCount)
-			a.addi(rvT0, rvT0, 1)
-			a.sd(rvA0, rvT0, offOutCount)
-		case SinkGroupCodeSum:
-			getNull(rvT0, p.ValueNode)
+			a.emitFilterBitmaskSink()
+		case SinkGroupCodeSum, SinkGroupMinMaxSumCount:
+			a.getNull(rvT0, p.ValueNode)
 			skipVal = a.bne(rvT0, rvZero)
 			gc := int32(p.GroupCol) * 8
-			a.ld(rvA6, rvA0, offColNulls+gc)
-			noGN := a.beq(rvA6, rvZero)
-			a.srli(rvT0, rvA1, 6)
-			a.slli(rvT0, rvT0, 3)
-			a.add(rvA6, rvA6, rvT0)
-			a.ld(rvT0, rvA6, 0)
-			a.andi(rvT1, rvA1, 63)
-			a.srl(rvT0, rvT0, rvT1)
-			a.andi(rvT0, rvT0, 1)
-			skipGrpN = a.bne(rvT0, rvZero)
-			a.patchB(noGN, len(a.w))
+			skipGrpN = a.emitGroupNullCheck(gc)
 			a.ld(rvA6, rvA0, offCols+gc)
 			a.slli(rvT0, rvA1, 3)
 			a.add(rvA6, rvA6, rvT0)
-			a.ld(rvT1, rvA6, 0) // group key
+			a.ld(rvT1, rvA6, 0)
 			a.ld(rvT2, rvA0, offMaxGroups)
 			skipGrpR = a.bgeu(rvT1, rvT2)
-			loadNode(rvT0, p.ValueNode)
-			a.ld(rvA6, rvA0, offGroupSums)
+			a.loadNode(rvT0, p.ValueNode)
 			a.slli(rvT2, rvT1, 3)
-			a.add(rvA6, rvA6, rvT2)
-			a.ld(rvT3, rvA6, 0)
-			a.add(rvT3, rvT3, rvT0)
-			a.sd(rvA6, rvT3, 0)
-			a.ld(rvA6, rvA0, offGroupCounts)
-			a.add(rvA6, rvA6, rvT2)
-			a.ld(rvT3, rvA6, 0)
-			a.addi(rvT3, rvT3, 1)
-			a.sd(rvA6, rvT3, 0)
-			a.ld(rvT0, rvA0, offOutCount)
-			a.addi(rvT0, rvT0, 1)
-			a.sd(rvA0, rvT0, offOutCount)
-		case SinkGroupMinMaxSumCount:
-			getNull(rvT0, p.ValueNode)
-			skipVal = a.bne(rvT0, rvZero)
-			gc := int32(p.GroupCol) * 8
-			a.ld(rvA6, rvA0, offColNulls+gc)
-			noGN := a.beq(rvA6, rvZero)
-			a.srli(rvT0, rvA1, 6)
-			a.slli(rvT0, rvT0, 3)
-			a.add(rvA6, rvA6, rvT0)
-			a.ld(rvT0, rvA6, 0)
-			a.andi(rvT1, rvA1, 63)
-			a.srl(rvT0, rvT0, rvT1)
-			a.andi(rvT0, rvT0, 1)
-			skipGrpN = a.bne(rvT0, rvZero)
-			a.patchB(noGN, len(a.w))
-			a.ld(rvA6, rvA0, offCols+gc)
-			a.slli(rvT0, rvA1, 3)
-			a.add(rvA6, rvA6, rvT0)
-			a.ld(rvT1, rvA6, 0)
-			a.ld(rvT2, rvA0, offMaxGroups)
-			skipGrpR = a.bgeu(rvT1, rvT2)
-			loadNode(rvT0, p.ValueNode)
-			a.slli(rvT2, rvT1, 3) // byte offset = g * 8
 			a.ld(rvA6, rvA0, offGroupSums)
 			a.add(rvA6, rvA6, rvT2)
 			a.ld(rvT3, rvA6, 0)
 			a.add(rvT3, rvT3, rvT0)
 			a.sd(rvA6, rvT3, 0)
-			a.ld(rvA6, rvA0, offGroupCounts)
-			a.add(rvA6, rvA6, rvT2)
-			a.ld(rvT3, rvA6, 0)
-			hasGI := a.bne(rvT3, rvZero)
-			a.ld(rvA6, rvA0, offGroupMins)
-			a.add(rvA6, rvA6, rvT2)
-			a.sd(rvA6, rvT0, 0)
-			a.ld(rvA6, rvA0, offGroupMaxs)
-			a.add(rvA6, rvA6, rvT2)
-			a.sd(rvA6, rvT0, 0)
-			doneGM := a.beq(rvZero, rvZero)
-			a.patchB(hasGI, len(a.w))
-			a.ld(rvA6, rvA0, offGroupMins)
-			a.add(rvA6, rvA6, rvT2)
-			a.ld(rvT4, rvA6, 0)
-			a.slt(rvT5, rvT0, rvT4)
-			a.sub(rvT5, rvZero, rvT5)
-			a.xor(rvT6, rvT0, rvT4)
-			a.and(rvT6, rvT6, rvT5)
-			a.xor(rvT4, rvT4, rvT6)
-			a.sd(rvA6, rvT4, 0)
-			a.ld(rvA6, rvA0, offGroupMaxs)
-			a.add(rvA6, rvA6, rvT2)
-			a.ld(rvT4, rvA6, 0)
-			a.slt(rvT5, rvT4, rvT0)
-			a.sub(rvT5, rvZero, rvT5)
-			a.xor(rvT6, rvT0, rvT4)
-			a.and(rvT6, rvT6, rvT5)
-			a.xor(rvT4, rvT4, rvT6)
-			a.sd(rvA6, rvT4, 0)
-			a.patchB(doneGM, len(a.w))
+			if p.Sink == SinkGroupMinMaxSumCount {
+				a.ld(rvA6, rvA0, offGroupCounts)
+				a.add(rvA6, rvA6, rvT2)
+				a.ld(rvT3, rvA6, 0)
+				hasGI := a.bne(rvT3, rvZero)
+				a.ld(rvA6, rvA0, offGroupMins)
+				a.add(rvA6, rvA6, rvT2)
+				a.sd(rvA6, rvT0, 0)
+				a.ld(rvA6, rvA0, offGroupMaxs)
+				a.add(rvA6, rvA6, rvT2)
+				a.sd(rvA6, rvT0, 0)
+				doneGM := a.beq(rvZero, rvZero)
+				a.patchBSafe(hasGI, len(a.w))
+				a.ld(rvA6, rvA0, offGroupMins)
+				a.add(rvA6, rvA6, rvT2)
+				a.ld(rvT4, rvA6, 0)
+				a.emitMinMaxSelect(rvT4, rvT0, rvT4, rvT5, rvT6, false)
+				a.sd(rvA6, rvT4, 0)
+				a.ld(rvA6, rvA0, offGroupMaxs)
+				a.add(rvA6, rvA6, rvT2)
+				a.ld(rvT4, rvA6, 0)
+				a.emitMinMaxSelect(rvT4, rvT0, rvT4, rvT5, rvT6, true)
+				a.sd(rvA6, rvT4, 0)
+				a.patchBSafe(doneGM, len(a.w))
+			}
 			a.ld(rvA6, rvA0, offGroupCounts)
 			a.add(rvA6, rvA6, rvT2)
 			a.ld(rvT3, rvA6, 0)
 			a.addi(rvT3, rvT3, 1)
 			a.sd(rvA6, rvT3, 0)
-			a.ld(rvT0, rvA0, offOutCount)
-			a.addi(rvT0, rvT0, 1)
-			a.sd(rvA0, rvT0, offOutCount)
+			a.emitIncOutCount()
 		}
 	}
 
 	nextRow := len(a.w)
 	for _, j := range []int{skipA, skipB, skipVal, skipGrpN, skipGrpR} {
 		if j >= 0 {
-			a.patchB(j, nextRow)
+			a.patchBSafe(j, nextRow)
 		}
 	}
 
 	// Strict loop tail: ADDI A1, A1, 1; BLT A1, A2, loopHead.
 	a.addi(rvA1, rvA1, 1)
 	back := a.blt(rvA1, rvA2)
-	a.patchB(back, loopHead)
+	a.patchBSafe(back, loopHead)
 
-	a.patchB(earlyRet, len(a.w))
+	a.patchBSafe(earlyRet, len(a.w))
 	a.emit(rvRET)
 
+	if a.branchOverflow {
+		return nil, nil, ErrUnsupported
+	}
 	return finalizeWords(a.w, VerifyRISCV64Code, "rv64")
 }

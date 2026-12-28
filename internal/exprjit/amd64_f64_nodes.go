@@ -1,18 +1,17 @@
 package exprjit
 
 func (a *x64Asm) emitF64Node(i int, n Node) error {
+	if ok, err := a.emitIntScalarNode(i, n); err != nil {
+		return err
+	} else if ok {
+		return nil
+	}
 	switch n.Op {
-	case OpColRef, OpF64ColRef:
+	case OpF64ColRef:
 		a.emitColumn(i, n)
-	case OpConstI64, OpF64Const:
+	case OpF64Const:
 		a.movImm64(x64RAX, n.Imm)
 		a.storeNode(i, x64RAX)
-	case OpNeg:
-		a.emitNeg(i, n)
-	case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr:
-		a.emitIntBinary(i, n)
-	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
-		a.emitIntCompare(i, n)
 	case OpF64Neg:
 		a.loadNode(x64RAX, int(n.A))
 		a.movImm64(x64RCX, -1<<63)
@@ -33,39 +32,16 @@ func (a *x64Asm) emitF64Node(i int, n Node) error {
 		a.vcvtsi2sd(0, 0, x64RAX)
 		a.vmovqToGPR(x64RAX, 0)
 		a.storeUnary(i, n)
-	case OpNot:
-		a.loadNode(x64RAX, int(n.A))
-		a.movImm64(x64RCX, 1)
-		a.xorRR(x64RAX, x64RCX)
-		a.storeUnary(i, n)
-	case OpAnd:
-		a.emitF64And(i, n)
-	case OpOr:
-		a.emitF64Or(i, n)
-	case OpIsNull, OpF64IsNull:
+	case OpF64IsNull:
 		a.getNull(x64RAX, int(n.A))
 		a.storeNode(i, x64RAX)
-	case OpIsNotNull, OpF64IsNotNull:
+	case OpF64IsNotNull:
 		a.getNull(x64RAX, int(n.A))
 		a.movImm64(x64RCX, 1)
 		a.xorRR(x64RAX, x64RCX)
 		a.storeNode(i, x64RAX)
-	case OpInBitset64:
-		a.emitInBitset(i, n)
-	case OpBitsetLookup, OpBitsetSlot:
-		return a.emitLookup(i, n)
-	case OpPrefixEq, OpPrefixLt:
-		a.emitPrefix(i, n)
-	case OpSelect:
-		a.emitIntSelect(i, n)
-	case OpCoalesce, OpF64Coalesce:
+	case OpF64Coalesce:
 		a.emitCoalesce(i, n)
-	case OpNullIf:
-		a.emitNullIf(i, n)
-	case OpIsDistinctFrom:
-		a.emitDistinct(i, n)
-	case OpBetween:
-		a.emitBetween(i, n)
 	case OpF64Between:
 		a.emitF64Between(i, n)
 	case OpF64Min2, OpF64Max2:
@@ -77,7 +53,7 @@ func (a *x64Asm) emitF64Node(i int, n Node) error {
 		a.vmovqToGPR(x64RAX, 0)
 		a.storeUnary(i, n)
 	case OpF64Select:
-		a.emitF64Select(i, n)
+		a.emitSelect3VL(i, n)
 	case OpF64ToI64Trunc:
 		a.emitTrunc(i, n)
 	default:
@@ -117,141 +93,6 @@ func (a *x64Asm) emitF64Compare(i int, n Node) {
 	a.storeBinary(i, n)
 }
 
-func (a *x64Asm) emitF64And(i int, n Node) {
-	a.getNull(x64RCX, int(n.A))
-	a.loadNode(x64RAX, int(n.A))
-	a.orRR(x64RAX, x64RCX)
-	a.testRR(x64RAX, x64RAX)
-	aF := a.jccRel32(x64CondE)
-	a.getNull(x64RCX, int(n.B))
-	a.loadNode(x64RAX, int(n.B))
-	a.orRR(x64RAX, x64RCX)
-	a.testRR(x64RAX, x64RAX)
-	bF := a.jccRel32(x64CondE)
-	a.getNull(x64RAX, int(n.A))
-	a.getNull(x64RCX, int(n.B))
-	a.orRR(x64RAX, x64RCX)
-	a.setNullBit(i, x64RAX)
-	a.movImm64(x64RCX, 1)
-	a.xorRR(x64RAX, x64RCX)
-	a.storeNode(i, x64RAX)
-	doneAnd := a.jmpRel32()
-	a.patchRel32(aF, len(a.b))
-	a.patchRel32(bF, len(a.b))
-	a.xorRR(x64RAX, x64RAX)
-	a.storeNode(i, x64RAX)
-	a.patchRel32(doneAnd, len(a.b))
-}
-
-func (a *x64Asm) emitF64Or(i int, n Node) {
-	a.loadNode(x64RAX, int(n.A))
-	a.getNull(x64RCX, int(n.A))
-	a.testRR(x64RCX, x64RCX)
-	a.movImm64(x64RDX, 0)
-	a.cmovCC(x64CondNE, x64RAX, x64RDX)
-	a.testRR(x64RAX, x64RAX)
-	aT := a.jccRel32(x64CondNE)
-	a.loadNode(x64RAX, int(n.B))
-	a.getNull(x64RCX, int(n.B))
-	a.testRR(x64RCX, x64RCX)
-	a.movImm64(x64RDX, 0)
-	a.cmovCC(x64CondNE, x64RAX, x64RDX)
-	a.testRR(x64RAX, x64RAX)
-	bT := a.jccRel32(x64CondNE)
-	a.getNull(x64RAX, int(n.A))
-	a.getNull(x64RCX, int(n.B))
-	a.orRR(x64RAX, x64RCX)
-	a.setNullBit(i, x64RAX)
-	a.xorRR(x64RAX, x64RAX)
-	a.storeNode(i, x64RAX)
-	doneOr := a.jmpRel32()
-	a.patchRel32(aT, len(a.b))
-	a.patchRel32(bT, len(a.b))
-	a.movImm64(x64RAX, 1)
-	a.storeNode(i, x64RAX)
-	a.patchRel32(doneOr, len(a.b))
-}
-
-func (a *x64Asm) emitIntSelect(i int, n Node) {
-	a.loadNode(x64RAX, int(n.A))
-	a.getNull(x64RCX, int(n.A))
-	a.testRR(x64RCX, x64RCX)
-	a.movImm64(x64RDX, 0)
-	a.cmovCC(x64CondNE, x64RAX, x64RDX)
-	a.testRR(x64RAX, x64RAX)
-	pickC := a.jccRel32(x64CondE)
-	a.loadNode(x64RAX, int(n.B))
-	a.storeNode(i, x64RAX)
-	a.getNull(x64RAX, int(n.B))
-	a.setNullBit(i, x64RAX)
-	doneSel := a.jmpRel32()
-	a.patchRel32(pickC, len(a.b))
-	a.loadNode(x64RAX, int(n.C))
-	a.storeNode(i, x64RAX)
-	a.getNull(x64RAX, int(n.C))
-	a.setNullBit(i, x64RAX)
-	a.patchRel32(doneSel, len(a.b))
-}
-
-func (a *x64Asm) emitCoalesce(i int, n Node) {
-	a.getNull(x64RAX, int(n.A))
-	a.testRR(x64RAX, x64RAX)
-	pickB := a.jccRel32(x64CondNE)
-	a.loadNode(x64RAX, int(n.A))
-	a.storeNode(i, x64RAX)
-	doneCoal := a.jmpRel32()
-	a.patchRel32(pickB, len(a.b))
-	a.loadNode(x64RAX, int(n.B))
-	a.storeNode(i, x64RAX)
-	a.getNull(x64RAX, int(n.B))
-	a.setNullBit(i, x64RAX)
-	a.patchRel32(doneCoal, len(a.b))
-}
-
-func (a *x64Asm) emitNullIf(i int, n Node) {
-	a.getNull(x64RAX, int(n.A))
-	a.getNull(x64RCX, int(n.B))
-	a.orRR(x64RAX, x64RCX)
-	a.testRR(x64RAX, x64RAX)
-	eitherNull := a.jccRel32(x64CondNE)
-	a.loadNode(x64RAX, int(n.A))
-	a.loadNode(x64RCX, int(n.B))
-	a.cmpRR(x64RAX, x64RCX)
-	notEq := a.jccRel32(x64CondNE)
-	a.xorRR(x64RAX, x64RAX)
-	a.storeNode(i, x64RAX)
-	a.movImm64(x64RAX, 1)
-	a.setNullBit(i, x64RAX)
-	doneNI1 := a.jmpRel32()
-	a.patchRel32(eitherNull, len(a.b))
-	a.patchRel32(notEq, len(a.b))
-	a.loadNode(x64RAX, int(n.A))
-	a.storeUnary(i, n)
-	a.patchRel32(doneNI1, len(a.b))
-}
-
-func (a *x64Asm) emitDistinct(i int, n Node) {
-	a.getNull(x64RAX, int(n.A))
-	a.getNull(x64RCX, int(n.B))
-	a.cmpRR(x64RAX, x64RCX)
-	diffN := a.jccRel32(x64CondNE)
-	a.testRR(x64RAX, x64RAX)
-	bothN := a.jccRel32(x64CondNE)
-	a.loadNode(x64RAX, int(n.A))
-	a.loadNode(x64RCX, int(n.B))
-	a.cmpRR(x64RAX, x64RCX)
-	a.setCC(x64CondNE, x64RAX)
-	doneDF1 := a.jmpRel32()
-	a.patchRel32(bothN, len(a.b))
-	a.xorRR(x64RAX, x64RAX)
-	doneDF2 := a.jmpRel32()
-	a.patchRel32(diffN, len(a.b))
-	a.movImm64(x64RAX, 1)
-	a.patchRel32(doneDF1, len(a.b))
-	a.patchRel32(doneDF2, len(a.b))
-	a.storeNode(i, x64RAX)
-}
-
 func (a *x64Asm) emitF64Between(i int, n Node) {
 	a.loadNode(x64RAX, int(n.A))
 	a.loadNode(x64RCX, int(n.B))
@@ -289,27 +130,6 @@ func (a *x64Asm) emitF64MinMax(i int, n Node) {
 	a.testRR(x64RDX, x64RDX)
 	a.cmovCC(x64CondE, x64RAX, x64RCX)
 	a.storeBinary(i, n)
-}
-
-func (a *x64Asm) emitF64Select(i int, n Node) {
-	a.getNull(x64RAX, int(n.A))
-	a.testRR(x64RAX, x64RAX)
-	takeC1 := a.jccRel32(x64CondNE)
-	a.loadNode(x64RAX, int(n.A))
-	a.testRR(x64RAX, x64RAX)
-	takeC2 := a.jccRel32(x64CondE)
-	a.loadNode(x64RAX, int(n.B))
-	a.storeNode(i, x64RAX)
-	a.getNull(x64RAX, int(n.B))
-	a.setNullBit(i, x64RAX)
-	doneSel := a.jmpRel32()
-	a.patchRel32(takeC1, len(a.b))
-	a.patchRel32(takeC2, len(a.b))
-	a.loadNode(x64RAX, int(n.C))
-	a.storeNode(i, x64RAX)
-	a.getNull(x64RAX, int(n.C))
-	a.setNullBit(i, x64RAX)
-	a.patchRel32(doneSel, len(a.b))
 }
 
 func (a *x64Asm) emitTrunc(i int, n Node) {
