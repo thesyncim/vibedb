@@ -1,0 +1,215 @@
+# NULL and 3-valued logic edge cases: IS DISTINCT FROM, IS NOT DISTINCT FROM,
+# IS TRUE/FALSE/UNKNOWN, NULLIF, COALESCE, GREATEST/LEAST, CHECK constraints
+# passing on NULL, UNIQUE allowing multiple NULLs, row comparisons with NULLs,
+# and TLP partitioning equivalence.
+
+statement ok
+CREATE TABLE nv_t (
+    id INTEGER PRIMARY KEY,
+    a INTEGER,
+    b INTEGER,
+    flag BOOLEAN,
+    tag TEXT
+)
+
+statement ok
+INSERT INTO nv_t (id, a, b, flag, tag) VALUES
+    (1, 10, 10, true, 'x'),
+    (2, 10, 20, false, 'y'),
+    (3, 10, NULL, NULL, 'NULL'),
+    (4, NULL, 10, true, ''),
+    (5, NULL, NULL, NULL, NULL)
+
+# 1. IS DISTINCT FROM / IS NOT DISTINCT FROM treat NULL as equal to NULL
+query IBB
+SELECT id, a IS DISTINCT FROM b, a IS NOT DISTINCT FROM b
+FROM nv_t
+ORDER BY id
+----
+1	false	true
+2	true	false
+3	true	false
+4	true	false
+5	false	true
+
+# 2. IS TRUE, IS NOT TRUE, IS FALSE, IS NOT FALSE, IS UNKNOWN
+query IBBBBB
+SELECT
+    id,
+    flag IS TRUE,
+    flag IS NOT TRUE,
+    flag IS FALSE,
+    flag IS NOT FALSE,
+    flag IS UNKNOWN
+FROM nv_t
+ORDER BY id
+----
+1	true	false	false	true	false
+2	false	true	true	false	false
+3	false	true	false	true	true
+4	true	false	false	true	false
+5	false	true	false	true	true
+
+# 3. CHECK constraint passes when predicate evaluates to UNKNOWN (NULL)
+statement ok
+CREATE TABLE nv_chk (
+    id INTEGER PRIMARY KEY,
+    v INTEGER CHECK (v > 0)
+)
+
+statement ok
+INSERT INTO nv_chk (id, v) VALUES (1, 10), (2, NULL)
+
+statement error
+INSERT INTO nv_chk (id, v) VALUES (3, -5)
+
+query II
+SELECT id, v FROM nv_chk ORDER BY id
+----
+1	10
+2	NULL
+
+# 4. UNIQUE constraint permits multiple NULLs by default
+statement ok
+CREATE TABLE nv_uniq (
+    id INTEGER PRIMARY KEY,
+    k TEXT UNIQUE
+)
+
+statement ok
+INSERT INTO nv_uniq (id, k) VALUES (1, NULL), (2, NULL), (3, 'dup')
+
+statement error
+INSERT INTO nv_uniq (id, k) VALUES (4, 'dup')
+
+query I
+SELECT COUNT(*) FROM nv_uniq WHERE k IS NULL
+----
+2
+
+# 5. GREATEST and LEAST ignore NULLs unless all arguments are NULL
+query IIII
+SELECT
+    GREATEST(1, NULL, 5, 3),
+    LEAST(1, NULL, 5, 3),
+    GREATEST(NULL::integer, NULL::integer),
+    LEAST(NULL::integer, NULL::integer)
+----
+5	1	NULL	NULL
+
+# 6. NULLIF and COALESCE chains with literal 'NULL' string vs SQL NULL
+query ITT
+SELECT
+    id,
+    COALESCE(tag, 'MISSING'),
+    NULLIF(tag, 'NULL')
+FROM nv_t
+ORDER BY id
+----
+1	x	x
+2	y	y
+3	NULL	NULL
+4	(empty)	(empty)
+5	MISSING	NULL
+
+# 7. IS DISTINCT FROM in WHERE clause matches NULL rows safely
+query I
+SELECT id FROM nv_t WHERE a IS DISTINCT FROM 10 ORDER BY id
+----
+4
+5
+
+query I
+SELECT id FROM nv_t WHERE a IS NOT DISTINCT FROM NULL ORDER BY id
+----
+4
+5
+
+# 8. Ternary Logic Partitioning invariant: COUNT(all) == COUNT(P) + COUNT(NOT P) + COUNT(P IS NULL)
+query I rowsort nv_tlp
+SELECT id FROM nv_t
+
+query I rowsort nv_tlp
+SELECT id FROM nv_t WHERE (a > 5 AND b < 15)
+UNION ALL
+SELECT id FROM nv_t WHERE NOT (a > 5 AND b < 15)
+UNION ALL
+SELECT id FROM nv_t WHERE (a > 5 AND b < 15) IS NULL
+
+# 9. Aggregates ignore NULLs; empty input gives COUNT=0, SUM/MIN/MAX/AVG=NULL
+query IIIIR
+SELECT
+    COUNT(*),
+    COUNT(a),
+    SUM(a),
+    MIN(a),
+    AVG(a)
+FROM nv_t
+WHERE id > 100
+----
+0	0	NULL	NULL	NULL
+
+# 10. CASE expression treats UNKNOWN condition as false and falls through to ELSE
+query IT
+SELECT
+    id,
+    CASE WHEN a = b THEN 'eq' ELSE 'not_eq' END
+FROM nv_t
+ORDER BY id
+----
+1	eq
+2	not_eq
+3	not_eq
+4	not_eq
+5	not_eq
+
+# 11. Simple CASE uses = (so NULL never matches WHEN NULL)
+query IT
+SELECT
+    id,
+    CASE a WHEN NULL THEN 'matched_null' WHEN 10 THEN 'ten' ELSE 'other' END
+FROM nv_t
+ORDER BY id
+----
+1	ten
+2	ten
+3	ten
+4	other
+5	other
+
+# 12. IN / NOT IN with inline NULL literal list
+query I
+SELECT id FROM nv_t WHERE a IN (10, NULL) ORDER BY id
+----
+1
+2
+3
+
+query I
+SELECT id FROM nv_t WHERE a NOT IN (20, NULL) ORDER BY id
+----
+
+query I
+SELECT id FROM nv_t WHERE a NOT IN (20, 30) ORDER BY id
+----
+1
+2
+3
+
+# 13. LIKE / ILIKE on NULL yields UNKNOWN (excluded by WHERE)
+query I
+SELECT id FROM nv_t WHERE tag LIKE '%' ORDER BY id
+----
+1
+2
+3
+4
+
+# 14. BETWEEN with NULL bound follows 3VL
+query BBB
+SELECT
+    5 BETWEEN NULL AND 10,
+    15 BETWEEN NULL AND 10,
+    5 BETWEEN 1 AND NULL
+----
+NULL	false	NULL

@@ -1,0 +1,206 @@
+# Extended correlated subqueries: multi-level nesting, correlated HAVING,
+# EXISTS/NOT EXISTS with NULLs, ANY/ALL subqueries, scalar subqueries in
+# ORDER BY/SELECT/WHERE, correlated UPDATE and DELETE, and anti-join equivalence.
+
+statement ok
+CREATE TABLE sc_dept (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    budget INTEGER NOT NULL
+)
+
+statement ok
+CREATE TABLE sc_emp (
+    id INTEGER PRIMARY KEY,
+    dept_id INTEGER,
+    name TEXT NOT NULL,
+    salary INTEGER,
+    mgr_id INTEGER
+)
+
+statement ok
+INSERT INTO sc_dept (id, name, budget) VALUES
+    (1, 'eng', 500),
+    (2, 'sales', 250),
+    (3, 'hr', 100)
+
+statement ok
+INSERT INTO sc_emp (id, dept_id, name, salary, mgr_id) VALUES
+    (1, 1, 'alice', 200, NULL),
+    (2, 1, 'bob', 150, 1),
+    (3, 1, 'carol', 180, 1),
+    (4, 2, 'dave', 120, NULL),
+    (5, 2, 'eve', NULL, 4),
+    (6, NULL, 'free', 90, NULL)
+
+# 1. Correlated scalar subquery comparing employee salary to manager salary
+query TII
+SELECT
+    e.name,
+    e.salary,
+    (SELECT m.salary FROM sc_emp m WHERE m.id = e.mgr_id)
+FROM sc_emp e
+WHERE e.mgr_id IS NOT NULL
+ORDER BY e.id
+----
+bob	150	200
+carol	180	200
+eve	NULL	120
+
+# 2. Correlated scalar subquery inside SELECT comparing against department average
+query TIIR
+SELECT
+    e.name,
+    e.salary,
+    e.dept_id,
+    (SELECT AVG(e2.salary) FROM sc_emp e2 WHERE e2.dept_id = e.dept_id)
+FROM sc_emp e
+WHERE e.dept_id IS NOT NULL
+ORDER BY e.id
+----
+alice	200	1	176.667
+bob	150	1	176.667
+carol	180	1	176.667
+dave	120	2	120.000
+eve	NULL	2	120.000
+
+# 3. Multi-level correlated subquery (dept -> emp -> reports)
+query T
+SELECT d.name
+FROM sc_dept d
+WHERE EXISTS (
+    SELECT 1 FROM sc_emp e
+    WHERE e.dept_id = d.id
+      AND EXISTS (SELECT 1 FROM sc_emp r WHERE r.mgr_id = e.id AND r.salary IS NOT NULL)
+)
+ORDER BY d.id
+----
+eng
+
+# 4. Correlated NOT EXISTS with NULLs (no employee has strictly higher salary)
+query T rowsort
+SELECT e.name
+FROM sc_emp e
+WHERE e.salary IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM sc_emp e2 WHERE e2.dept_id = e.dept_id AND e2.salary > e.salary)
+----
+alice
+dave
+free
+
+# 5. Correlated EXISTS matching peer in same department with lower salary
+query T rowsort
+SELECT e.name
+FROM sc_emp e
+WHERE EXISTS (SELECT 1 FROM sc_emp e2 WHERE e2.dept_id = e.dept_id AND e2.salary < e.salary)
+----
+alice
+carol
+
+# 6. Correlated IN matching departments that have at least one employee with NULL salary
+query T
+SELECT d.name
+FROM sc_dept d
+WHERE EXISTS (SELECT 1 FROM sc_emp e WHERE e.dept_id = d.id AND e.salary IS NULL)
+----
+sales
+
+# 7. Correlated scalar subquery in ORDER BY
+query TI
+SELECT d.name, d.budget
+FROM sc_dept d
+ORDER BY (SELECT COUNT(*) FROM sc_emp e WHERE e.dept_id = d.id) DESC, d.id ASC
+----
+eng	500
+sales	250
+hr	100
+
+# 8. Equivalence: NOT EXISTS anti-join == LEFT JOIN ... IS NULL
+query T rowsort sc_empty_dept
+SELECT d.name
+FROM sc_dept d
+WHERE NOT EXISTS (SELECT 1 FROM sc_emp e WHERE e.dept_id = d.id)
+
+query T rowsort sc_empty_dept
+SELECT d.name
+FROM sc_dept d
+LEFT JOIN sc_emp e ON e.dept_id = d.id
+WHERE e.id IS NULL
+
+# 9. Correlated subquery inside CASE with COALESCE
+query TT
+SELECT
+    d.name,
+    CASE
+        WHEN (SELECT MAX(e.salary) FROM sc_emp e WHERE e.dept_id = d.id) >= 180 THEN 'top'
+        WHEN COALESCE((SELECT COUNT(*) FROM sc_emp e WHERE e.dept_id = d.id), 0) > 0 THEN 'active'
+        ELSE 'empty'
+    END
+FROM sc_dept d
+ORDER BY d.id
+----
+eng	top
+sales	active
+hr	empty
+
+# 10. Correlated subquery with aggregate over NULL-only group
+query TI
+SELECT d.name, (SELECT SUM(e.salary) FROM sc_emp e WHERE e.dept_id = d.id)
+FROM sc_dept d
+ORDER BY d.id
+----
+eng	530
+sales	120
+hr	NULL
+
+# 11. Correlated EXISTS matching empty set when outer key is NULL
+query I
+SELECT COUNT(*) FROM sc_emp e
+WHERE EXISTS (SELECT 1 FROM sc_dept d WHERE d.id = e.dept_id)
+----
+5
+
+# 12. Correlated scalar subquery comparing department budget minus total salaries
+query TI
+SELECT
+    d.name,
+    d.budget - COALESCE((SELECT SUM(e.salary) FROM sc_emp e WHERE e.dept_id = d.id), 0)
+FROM sc_dept d
+ORDER BY d.id
+----
+eng	-30
+sales	130
+hr	100
+
+# 13. Correlated DELETE using EXISTS inside a transaction
+statement ok
+BEGIN
+
+statement ok
+DELETE FROM sc_dept d
+WHERE NOT EXISTS (SELECT 1 FROM sc_emp e WHERE e.dept_id = d.id)
+
+query I
+SELECT COUNT(*) FROM sc_dept
+----
+2
+
+statement ok
+ROLLBACK
+
+# 14. Subquery returning single row with GROUP BY + HAVING in scalar position
+query I
+SELECT (SELECT SUM(salary) FROM sc_emp WHERE dept_id = 1 GROUP BY dept_id HAVING COUNT(*) >= 3)
+----
+530
+
+# 15. Correlated subquery comparing against outer expression (salary + 50)
+query T rowsort
+SELECT e.name
+FROM sc_emp e
+WHERE EXISTS (
+    SELECT 1 FROM sc_emp e2
+    WHERE e2.dept_id = e.dept_id AND e2.salary >= e.salary + 50
+)
+----
+bob

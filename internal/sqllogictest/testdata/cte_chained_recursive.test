@@ -1,0 +1,264 @@
+# Chained and recursive CTEs: multiple CTEs, column alias lists, table name
+# shadowing, WITH RECURSIVE UNION ALL / UNION, tree traversals, graph cycle
+# handling, MATERIALIZED / NOT MATERIALIZED, and CTEs combined with joins/aggregates.
+
+statement ok
+CREATE TABLE cte_nodes (
+    id INTEGER PRIMARY KEY,
+    parent_id INTEGER,
+    label TEXT NOT NULL,
+    weight INTEGER NOT NULL
+)
+
+statement ok
+INSERT INTO cte_nodes (id, parent_id, label, weight) VALUES
+    (1, NULL, 'root', 10),
+    (2, 1, 'a', 20),
+    (3, 1, 'b', 30),
+    (4, 2, 'a1', 5),
+    (5, 2, 'a2', 15),
+    (6, 3, 'b1', 25),
+    (7, 4, 'a1x', 2)
+
+statement ok
+CREATE TABLE cte_edges (
+    src INTEGER NOT NULL,
+    dst INTEGER NOT NULL
+)
+
+statement ok
+INSERT INTO cte_edges (src, dst) VALUES
+    (1, 2), (2, 3), (3, 1), (3, 4), (4, 5)
+
+# 1. Chained CTEs referencing prior CTEs
+query III
+WITH base AS (
+    SELECT id, weight FROM cte_nodes WHERE weight >= 10
+),
+doubled AS (
+    SELECT id, weight, weight * 2 AS w2 FROM base
+),
+ranked AS (
+    SELECT id, w2, ROW_NUMBER() OVER (ORDER BY w2 DESC, id ASC) AS rn FROM doubled
+)
+SELECT id, w2, rn FROM ranked WHERE rn <= 3 ORDER BY rn
+----
+3	60	1
+6	50	2
+2	40	3
+
+# 2. CTE with explicit column alias list
+query TI
+WITH renamed(node_name, node_weight) AS (
+    SELECT label, weight FROM cte_nodes WHERE parent_id = 1
+)
+SELECT node_name, node_weight FROM renamed ORDER BY node_name
+----
+a	20
+b	30
+
+# 3. CTE shadowing an existing base table name
+query I
+WITH cte_nodes AS (
+    SELECT 999 AS weight
+)
+SELECT weight FROM cte_nodes
+----
+999
+
+# 4. Base table remains untouched after shadowed CTE
+query I
+SELECT COUNT(*) FROM cte_nodes
+----
+7
+
+# 5. WITH RECURSIVE numeric sequence with running triangular sum
+query II
+WITH RECURSIVE seq(n, total) AS (
+    SELECT 1, 1
+    UNION ALL
+    SELECT n + 1, total + n + 1 FROM seq WHERE n < 6
+)
+SELECT n, total FROM seq ORDER BY n
+----
+1	1
+2	3
+3	6
+4	10
+5	15
+6	21
+
+# 6. WITH RECURSIVE tree traversal computing depth and cumulative weight
+query ITII
+WITH RECURSIVE tree(id, label, depth, cum_weight) AS (
+    SELECT id, label, 0, weight FROM cte_nodes WHERE parent_id IS NULL
+    UNION ALL
+    SELECT n.id, n.label, t.depth + 1, t.cum_weight + n.weight
+    FROM cte_nodes n
+    JOIN tree t ON n.parent_id = t.id
+)
+SELECT id, label, depth, cum_weight
+FROM tree
+ORDER BY depth, id
+----
+1	root	0	10
+2	a	1	30
+3	b	1	40
+4	a1	2	35
+5	a2	2	45
+6	b1	2	65
+7	a1x	3	37
+
+# 7. WITH RECURSIVE computing dotted path strings
+query IT
+WITH RECURSIVE paths(id, path) AS (
+    SELECT id, label FROM cte_nodes WHERE parent_id IS NULL
+    UNION ALL
+    SELECT n.id, p.path || '/' || n.label
+    FROM cte_nodes n
+    JOIN paths p ON n.parent_id = p.id
+)
+SELECT id, path FROM paths ORDER BY id
+----
+1	root
+2	root/a
+3	root/b
+4	root/a/a1
+5	root/a/a2
+6	root/b/b1
+7	root/a/a1/a1x
+
+# 8. WITH RECURSIVE with UNION (not UNION ALL) terminates on cyclic graph!
+query I
+WITH RECURSIVE reach(node) AS (
+    SELECT 1
+    UNION
+    SELECT e.dst FROM cte_edges e JOIN reach r ON e.src = r.node
+)
+SELECT node FROM reach ORDER BY node
+----
+1
+2
+3
+4
+5
+
+# 9. Recursive CTE feeding a downstream non-recursive CTE
+query II
+WITH RECURSIVE tree(id, depth) AS (
+    SELECT id, 0 FROM cte_nodes WHERE parent_id IS NULL
+    UNION ALL
+    SELECT n.id, t.depth + 1 FROM cte_nodes n JOIN tree t ON n.parent_id = t.id
+),
+by_depth AS (
+    SELECT depth, COUNT(*) AS cnt FROM tree GROUP BY depth
+)
+SELECT depth, cnt FROM by_depth ORDER BY depth
+----
+0	1
+1	2
+2	3
+3	1
+
+# 10. Non-recursive CTE referenced twice (self-join of CTE)
+query TT
+WITH lvl1 AS (
+    SELECT id, label FROM cte_nodes WHERE parent_id = 1
+)
+SELECT a.label, b.label
+FROM lvl1 a
+JOIN lvl1 b ON a.id < b.id
+ORDER BY a.id, b.id
+----
+a	b
+
+# 11. MATERIALIZED and NOT MATERIALIZED CTE hints
+query II
+WITH m AS MATERIALIZED (
+    SELECT id, weight FROM cte_nodes WHERE weight >= 20
+),
+nm AS NOT MATERIALIZED (
+    SELECT id, weight + 1 AS w1 FROM m
+)
+SELECT id, w1 FROM nm ORDER BY id
+----
+2	21
+3	31
+6	26
+
+# 12. CTE used in subquery inside WHERE clause
+query T rowsort
+SELECT label FROM cte_nodes
+WHERE weight > (
+    WITH avg_w AS (SELECT AVG(weight) AS a FROM cte_nodes)
+    SELECT a FROM avg_w
+)
+----
+a
+b
+b1
+
+# 13. Recursive CTE with UNION deduplicating diamond paths
+statement ok
+CREATE TABLE cte_diamond (src INTEGER NOT NULL, dst INTEGER NOT NULL)
+
+statement ok
+INSERT INTO cte_diamond (src, dst) VALUES (1, 2), (1, 3), (2, 4), (3, 4)
+
+query I
+WITH RECURSIVE r(n) AS (
+    SELECT 1
+    UNION
+    SELECT d.dst FROM cte_diamond d JOIN r ON d.src = r.n
+)
+SELECT n FROM r ORDER BY n
+----
+1
+2
+3
+4
+
+# 14. Recursive CTE with UNION ALL counts both diamond paths to node 4
+query II
+WITH RECURSIVE r(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT d.dst FROM cte_diamond d JOIN r ON d.src = r.n
+)
+SELECT n, COUNT(*) FROM r GROUP BY n ORDER BY n
+----
+1	1
+2	1
+3	1
+4	2
+
+# 15. Recursive CTE starting from empty base returns zero rows
+query I
+WITH RECURSIVE empty_r(n) AS (
+    SELECT id FROM cte_nodes WHERE id = 9999
+    UNION ALL
+    SELECT n + 1 FROM empty_r WHERE n < 5
+)
+SELECT n FROM empty_r
+----
+
+# 16. Chained CTE with aggregate joined back to original table
+query ITII
+WITH parent_sum AS (
+    SELECT parent_id, SUM(weight) AS child_w
+    FROM cte_nodes
+    WHERE parent_id IS NOT NULL
+    GROUP BY parent_id
+)
+SELECT n.id, n.label, n.weight, COALESCE(p.child_w, 0)
+FROM cte_nodes n
+LEFT JOIN parent_sum p ON n.id = p.parent_id
+ORDER BY n.id
+----
+1	root	10	50
+2	a	20	20
+3	b	30	25
+4	a1	5	2
+5	a2	15	0
+6	b1	25	0
+7	a1x	2	0

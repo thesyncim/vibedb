@@ -11,3 +11,4 @@ md5
 oid
 select_having
 select_implicit
+varchar

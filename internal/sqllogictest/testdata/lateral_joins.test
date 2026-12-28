@@ -1,0 +1,278 @@
+# LATERAL joins: CROSS JOIN LATERAL, LEFT JOIN LATERAL ... ON TRUE,
+# comma-LATERAL, top-N per group, chained LATERAL stages, aggregates inside
+# LATERAL, empty lateral results, and NULL handling.
+
+statement ok
+CREATE TABLE lat_dept (
+    id INTEGER PRIMARY KEY,
+    name TEXT
+)
+
+statement ok
+CREATE TABLE lat_emp (
+    id INTEGER PRIMARY KEY,
+    dept_id INTEGER,
+    name TEXT,
+    salary INTEGER
+)
+
+statement ok
+INSERT INTO lat_dept (id, name) VALUES
+    (1, 'eng'),
+    (2, 'sales'),
+    (3, 'empty')
+
+statement ok
+INSERT INTO lat_emp (id, dept_id, name, salary) VALUES
+    (10, 1, 'alice', 150),
+    (11, 1, 'bob', 120),
+    (12, 1, 'carol', 180),
+    (20, 2, 'dave', 100),
+    (21, 2, 'eve', 100),
+    (30, NULL, 'orphan', 90)
+
+# 1. CROSS JOIN LATERAL drops departments with no matching rows
+query TTI
+SELECT d.name, top.name, top.salary
+FROM lat_dept d
+CROSS JOIN LATERAL (
+    SELECT e.name, e.salary
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+    ORDER BY e.salary DESC, e.id ASC
+    LIMIT 2
+) AS top
+ORDER BY d.id, top.salary DESC, top.name
+----
+eng	carol	180
+eng	alice	150
+sales	dave	100
+sales	eve	100
+
+# 2. LEFT JOIN LATERAL preserves departments with zero matches as NULLs
+query TTI
+SELECT d.name, top.name, top.salary
+FROM lat_dept d
+LEFT JOIN LATERAL (
+    SELECT e.name, e.salary
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+    ORDER BY e.salary DESC, e.id ASC
+    LIMIT 2
+) AS top ON TRUE
+ORDER BY d.id, top.salary DESC NULLS LAST, top.name ASC NULLS LAST
+----
+eng	carol	180
+eng	alice	150
+sales	dave	100
+sales	eve	100
+empty	NULL	NULL
+
+# 3. Comma-syntax LATERAL behaves identically to CROSS JOIN LATERAL
+query TTI
+SELECT d.name, top.name, top.salary
+FROM lat_dept d,
+LATERAL (
+    SELECT e.name, e.salary
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+    ORDER BY e.salary DESC, e.id ASC
+    LIMIT 1
+) AS top
+ORDER BY d.id
+----
+eng	carol	180
+sales	dave	100
+
+# 4. Aggregate inside LEFT JOIN LATERAL always returns one row per outer row
+query TII
+SELECT d.name, stats.cnt, stats.max_sal
+FROM lat_dept d
+LEFT JOIN LATERAL (
+    SELECT COUNT(*) AS cnt, MAX(e.salary) AS max_sal
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+) AS stats ON TRUE
+ORDER BY d.id
+----
+eng	3	180
+sales	2	100
+empty	0	NULL
+
+# 5. Chained LATERAL where second stage references both outer table and first LATERAL
+query TIII
+SELECT d.name, s1.min_sal, s1.max_sal, s2.above_avg
+FROM lat_dept d
+LEFT JOIN LATERAL (
+    SELECT MIN(e.salary) AS min_sal, MAX(e.salary) AS max_sal, AVG(e.salary) AS avg_sal
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+) AS s1 ON TRUE
+LEFT JOIN LATERAL (
+    SELECT COUNT(*) AS above_avg
+    FROM lat_emp e2
+    WHERE e2.dept_id = d.id AND e2.salary > s1.avg_sal
+) AS s2 ON TRUE
+ORDER BY d.id
+----
+eng	120	180	1
+sales	100	100	0
+empty	NULL	NULL	0
+
+# 6. LATERAL referencing outer column inside table-backed subquery
+query ITII
+SELECT e.id, e.name, x.doubled, x.plus_ten
+FROM lat_emp e
+CROSS JOIN LATERAL (
+    SELECT e.salary * 2 AS doubled, e.salary + 10 AS plus_ten
+    FROM lat_dept d
+    WHERE d.id = e.dept_id
+) AS x
+WHERE e.dept_id = 1
+ORDER BY e.id
+----
+10	alice	300	160
+11	bob	240	130
+12	carol	360	190
+
+# 7. LEFT JOIN LATERAL with non-trivial ON predicate
+query TTI
+SELECT d.name, e2.name, e2.salary
+FROM lat_dept d
+LEFT JOIN LATERAL (
+    SELECT e.name, e.salary
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+    ORDER BY e.salary DESC, e.id ASC
+    LIMIT 1
+) AS e2 ON e2.salary >= 150
+ORDER BY d.id
+----
+eng	carol	180
+sales	NULL	NULL
+empty	NULL	NULL
+
+# 8. LATERAL with OFFSET skipping top row per department
+query TTI
+SELECT d.name, second_best.name, second_best.salary
+FROM lat_dept d
+LEFT JOIN LATERAL (
+    SELECT e.name, e.salary
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+    ORDER BY e.salary DESC, e.id ASC
+    LIMIT 1 OFFSET 1
+) AS second_best ON TRUE
+ORDER BY d.id
+----
+eng	alice	150
+sales	eve	100
+empty	NULL	NULL
+
+# 9. LATERAL combined with outer WHERE filter
+query TT
+SELECT d.name, top.name
+FROM lat_dept d
+CROSS JOIN LATERAL (
+    SELECT e.name, e.salary
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+    ORDER BY e.salary ASC, e.id ASC
+    LIMIT 1
+) AS top
+WHERE top.salary <= 110
+ORDER BY d.id
+----
+sales	dave
+
+# 10. LATERAL with empty VALUES / zero-row filter returns empty for CROSS JOIN
+query TT
+SELECT d.name, sub.name
+FROM lat_dept d
+CROSS JOIN LATERAL (
+    SELECT e.name FROM lat_emp e WHERE e.dept_id = d.id AND e.salary > 9999
+) AS sub
+ORDER BY d.id
+----
+
+# 11. LATERAL referencing two preceding tables
+query TTIT
+SELECT d.name, e.name, e.salary, peer.name
+FROM lat_dept d
+JOIN lat_emp e ON e.dept_id = d.id
+LEFT JOIN LATERAL (
+    SELECT e2.name
+    FROM lat_emp e2
+    WHERE e2.dept_id = d.id AND e2.salary > e.salary
+    ORDER BY e2.salary ASC, e2.id ASC
+    LIMIT 1
+) AS peer ON TRUE
+ORDER BY e.id
+----
+eng	alice	150	carol
+eng	bob	120	alice
+eng	carol	180	NULL
+sales	dave	100	NULL
+sales	eve	100	NULL
+
+# 12. LATERAL with DISTINCT inside lateral subquery
+query TI
+SELECT d.name, sub.sal
+FROM lat_dept d
+CROSS JOIN LATERAL (
+    SELECT DISTINCT e.salary AS sal
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+    ORDER BY e.salary ASC
+) AS sub
+ORDER BY d.id, sub.sal
+----
+eng	120
+eng	150
+eng	180
+sales	100
+
+# 13. LATERAL with GROUP BY and HAVING inside outer query
+query TI
+SELECT d.name, SUM(sub.salary)
+FROM lat_dept d
+LEFT JOIN LATERAL (
+    SELECT e.salary
+    FROM lat_emp e
+    WHERE e.dept_id = d.id
+    ORDER BY e.salary DESC, e.id ASC
+    LIMIT 2
+) AS sub ON TRUE
+GROUP BY d.id, d.name
+ORDER BY d.id
+----
+eng	330
+sales	200
+empty	NULL
+
+# 14. LATERAL over VALUES table with table-backed inner subquery
+query III
+SELECT v.a, v.b, l.cnt
+FROM (VALUES (1, 10), (2, 20), (3, 30)) AS v(a, b)
+CROSS JOIN LATERAL (SELECT COUNT(*) AS cnt FROM lat_emp e WHERE e.dept_id = v.a) AS l
+ORDER BY v.a
+----
+1	10	3
+2	20	2
+3	30	0
+
+# 15. LATERAL with unnest on table-stored array column
+statement ok
+CREATE TABLE lat_arr (id INTEGER PRIMARY KEY, arr INTEGER[])
+
+statement ok
+INSERT INTO lat_arr (id, arr) VALUES (1, ARRAY[10, 20]), (2, ARRAY[30])
+
+query II rowsort
+SELECT a.id, elem.val
+FROM lat_arr a
+CROSS JOIN LATERAL unnest(a.arr) AS elem(val)
+----
+1	10
+1	20
+2	30

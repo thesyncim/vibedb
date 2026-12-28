@@ -1,0 +1,220 @@
+# JSONB operations: literals, ->, ->>, ?, ?|, ?&, @>, jsonb_typeof,
+# jsonb_array_length, jsonb_build_object, jsonb_build_array, NULL vs JSON null,
+# GROUP BY / DISTINCT on extracted JSONB text.
+
+statement ok
+CREATE TABLE jb_docs (
+    id INTEGER PRIMARY KEY,
+    doc JSONB
+)
+
+statement ok
+INSERT INTO jb_docs (id, doc) VALUES
+    (1, '{"name":"alice","age":30,"tags":["go","sql"],"meta":{"active":true,"score":9.5}}'::jsonb),
+    (2, '{"name":"bob","age":null,"tags":["rust"],"meta":{"active":false}}'::jsonb),
+    (3, '{"name":"carol","tags":[],"extra":1}'::jsonb),
+    (4, '{}'::jsonb),
+    (5, NULL)
+
+statement ok
+CREATE TABLE jb_arrays (
+    id INTEGER PRIMARY KEY,
+    arr JSONB
+)
+
+statement ok
+INSERT INTO jb_arrays (id, arr) VALUES
+    (1, '[10,20,30]'::jsonb),
+    (2, '[]'::jsonb),
+    (3, '["x","y"]'::jsonb)
+
+# 1. Text extraction (->>) distinguishes JSON null from missing key and SQL NULL
+query ITTT
+SELECT
+    id,
+    doc->>'name',
+    doc->>'age',
+    jsonb_typeof(doc->'age')
+FROM jb_docs
+ORDER BY id
+----
+1	alice	30	number
+2	bob	NULL	null
+3	carol	NULL	NULL
+4	NULL	NULL	NULL
+5	NULL	NULL	NULL
+
+# 2. Nested field extraction with -> and ->>
+query ITT
+SELECT
+    id,
+    doc->'meta'->>'active',
+    doc->'tags'->>0
+FROM jb_docs
+ORDER BY id
+----
+1	true	go
+2	false	rust
+3	NULL	NULL
+4	NULL	NULL
+5	NULL	NULL
+
+# 3. Array indexing with -> and ->> (non-negative indices)
+query ITT
+SELECT id, arr->>0, arr->>2
+FROM jb_arrays
+ORDER BY id
+----
+1	10	30
+2	NULL	NULL
+3	x	NULL
+
+# 4. Key existence operators (?, ?|, ?&)
+query IBBB
+SELECT
+    id,
+    doc ? 'age',
+    doc ?| ARRAY['age', 'extra'],
+    doc ?& ARRAY['name', 'tags']
+FROM jb_docs
+ORDER BY id
+----
+1	true	true	true
+2	true	true	true
+3	false	true	true
+4	false	false	false
+5	NULL	NULL	NULL
+
+# 5. JSONB containment (@>) on stored documents
+query IBB
+SELECT
+    id,
+    doc @> '{"tags":["go"]}'::jsonb,
+    doc @> '{"name":"alice"}'::jsonb
+FROM jb_docs
+ORDER BY id
+----
+1	true	true
+2	false	false
+3	false	false
+4	false	false
+5	NULL	NULL
+
+# 6. jsonb_typeof across all JSON value kinds
+query TTTTTT
+SELECT
+    jsonb_typeof('{"a":1}'::jsonb),
+    jsonb_typeof('[1,2]'::jsonb),
+    jsonb_typeof('"hi"'::jsonb),
+    jsonb_typeof('42'::jsonb),
+    jsonb_typeof('true'::jsonb),
+    jsonb_typeof('null'::jsonb)
+----
+object	array	string	number	boolean	null
+
+# 7. jsonb_array_length on nested JSON arrays
+query II
+SELECT id, jsonb_array_length(doc->'tags')
+FROM jb_docs
+WHERE id IN (1, 2, 3)
+ORDER BY id
+----
+1	2
+2	1
+3	0
+
+# 8. jsonb_array_length on top-level arrays
+query II
+SELECT id, jsonb_array_length(arr)
+FROM jb_arrays
+ORDER BY id
+----
+1	3
+2	0
+3	2
+
+# 9. jsonb_build_object and jsonb_build_array type checks
+query TTT
+SELECT
+    jsonb_typeof(jsonb_build_object('k', 1, 'v', 'ok')),
+    jsonb_typeof(jsonb_build_array(10, 'x', true, NULL)),
+    jsonb_typeof(jsonb_build_array())
+----
+object	array	array
+
+# 10. jsonb_array_length on constructed array
+query I
+SELECT jsonb_array_length(jsonb_build_array(10, 'x', true, NULL))
+----
+4
+
+# 11. JSONB equality with identical canonical key order and inequality
+query BB
+SELECT
+    '{"a":1,"b":2}'::jsonb = '{"a":1,"b":2}'::jsonb,
+    '{"a":1}'::jsonb = '{"a":2}'::jsonb
+----
+true	false
+
+# 12. Key with JSON null satisfies ? operator on table column
+statement ok
+CREATE TABLE jb_nullkey (id INTEGER PRIMARY KEY, doc JSONB)
+
+statement ok
+INSERT INTO jb_nullkey (id, doc) VALUES (1, '{"x":null}'::jsonb), (2, '{}'::jsonb)
+
+query IBB
+SELECT id, doc ? 'x', (doc->'x') IS NULL
+FROM jb_nullkey
+ORDER BY id
+----
+1	true	false
+2	false	true
+
+# 13. DISTINCT and GROUP BY on extracted JSONB text
+query TI
+SELECT doc->>'name', COUNT(*)
+FROM jb_docs
+WHERE doc IS NOT NULL
+GROUP BY doc->>'name'
+ORDER BY doc->>'name' ASC NULLS LAST
+----
+alice	1
+bob	1
+carol	1
+NULL	1
+
+# 14. Filter using @> in WHERE clause
+query IT
+SELECT id, doc->>'name'
+FROM jb_docs
+WHERE doc @> '{"meta":{"active":true}}'::jsonb
+ORDER BY id
+----
+1	alice
+
+# 15. Filter using ? key existence in WHERE clause
+query IT
+SELECT id, doc->>'name'
+FROM jb_docs
+WHERE doc ? 'age'
+ORDER BY id
+----
+1	alice
+2	bob
+
+# 16. Filter using jsonb_typeof on nested field
+query IT
+SELECT id, doc->>'name'
+FROM jb_docs
+WHERE jsonb_typeof(doc->'age') = 'null'
+ORDER BY id
+----
+2	bob
+
+# 17. JSONB IS NULL / IS NOT NULL counts
+query II
+SELECT COUNT(*) FILTER (WHERE doc IS NULL), COUNT(*) FILTER (WHERE doc IS NOT NULL)
+FROM jb_docs
+----
+1	4

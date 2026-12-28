@@ -1,0 +1,274 @@
+# Extended window frames: ROWS, RANGE, GROUPS frames, numeric RANGE offsets,
+# EXCLUDE clauses, FILTER (WHERE ...) on window aggregates, PERCENT_RANK,
+# CUME_DIST, NTH_VALUE, NULL peers, and named WINDOW definitions.
+
+statement ok
+CREATE TABLE wfx_data (
+    id INTEGER PRIMARY KEY,
+    grp TEXT,
+    val INTEGER
+)
+
+statement ok
+INSERT INTO wfx_data (id, grp, val) VALUES
+    (1, 'A', 10),
+    (2, 'A', 10),
+    (3, 'A', 20),
+    (4, 'A', 30),
+    (5, 'A', 30),
+    (6, 'A', 50),
+    (7, 'B', 100),
+    (8, 'B', NULL),
+    (9, 'B', 200)
+
+# 1. GROUPS frame counting peer groups within 1 peer group before and after
+query IIII
+SELECT
+    id,
+    val,
+    SUM(val) OVER (ORDER BY val GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+    COUNT(*) OVER (ORDER BY val GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY id
+----
+1	10	40	3
+2	10	40	3
+3	20	100	5
+4	30	130	4
+5	30	130	4
+6	50	110	3
+
+# 2. Numeric RANGE frame with value offsets (10 PRECEDING .. 10 FOLLOWING)
+query IIII
+SELECT
+    id,
+    val,
+    SUM(val) OVER (ORDER BY val RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING),
+    COUNT(*) OVER (ORDER BY val RANGE BETWEEN 10 PRECEDING AND 10 FOLLOWING)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY id
+----
+1	10	40	3
+2	10	40	3
+3	20	100	5
+4	30	80	3
+5	30	80	3
+6	50	50	1
+
+# 3. EXCLUDE CURRENT ROW, EXCLUDE GROUP, EXCLUDE TIES, EXCLUDE NO OTHERS
+query IIIIII
+SELECT
+    id,
+    val,
+    SUM(val) OVER (ORDER BY val ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE NO OTHERS),
+    SUM(val) OVER (ORDER BY val ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW),
+    SUM(val) OVER (ORDER BY val RANGE BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE TIES),
+    SUM(val) OVER (ORDER BY val GROUPS BETWEEN 0 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY id
+----
+1	10	20	10	10	20
+2	10	40	30	10	20
+3	20	60	40	20	60
+4	30	80	50	30	50
+5	30	110	80	30	50
+6	50	80	30	50	NULL
+
+# 4. Sliding ROWS frame: 2 PRECEDING .. CURRENT ROW with running MIN/MAX
+query IIII
+SELECT
+    id,
+    val,
+    MIN(val) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
+    MAX(val) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY id
+----
+1	10	10	10
+2	10	10	10
+3	20	10	20
+4	30	10	30
+5	30	20	30
+6	50	30	50
+
+# 5. PERCENT_RANK and CUME_DIST with ties
+query IIRR
+SELECT
+    id,
+    val,
+    PERCENT_RANK() OVER (ORDER BY val),
+    CUME_DIST() OVER (ORDER BY val)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY id
+----
+1	10	0.000	0.333
+2	10	0.000	0.333
+3	20	0.400	0.500
+4	30	0.600	0.833
+5	30	0.600	0.833
+6	50	1.000	1.000
+
+# 6. NTH_VALUE within explicit full-partition frame
+query IIII
+SELECT
+    id,
+    val,
+    NTH_VALUE(val, 2) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING),
+    NTH_VALUE(val, 9) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY id
+----
+1	10	10	NULL
+2	10	10	NULL
+3	20	10	NULL
+4	30	10	NULL
+5	30	10	NULL
+6	50	10	NULL
+
+# 7. Named WINDOW clause shared by multiple window functions
+query IIII
+SELECT
+    id,
+    val,
+    SUM(val) OVER w,
+    COUNT(*) OVER w
+FROM wfx_data
+WHERE grp = 'A'
+WINDOW w AS (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+ORDER BY id
+----
+1	10	10	1
+2	10	20	2
+3	20	30	2
+4	30	50	2
+5	30	60	2
+6	50	80	2
+
+# 8. ROWS frame with offset entirely outside partition yields NULL/0
+query III
+SELECT
+    id,
+    SUM(val) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING),
+    COUNT(val) OVER (ORDER BY id ROWS BETWEEN 2 FOLLOWING AND 3 FOLLOWING)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY id
+----
+1	50	2
+2	60	2
+3	80	2
+4	50	1
+5	NULL	0
+6	NULL	0
+
+# 9. NULL values in ORDER BY with RANGE frame group together as peers
+query IIII
+SELECT
+    id,
+    val,
+    COUNT(*) OVER (ORDER BY val ASC NULLS LAST RANGE BETWEEN CURRENT ROW AND CURRENT ROW),
+    SUM(val) OVER (ORDER BY val ASC NULLS LAST RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM wfx_data
+WHERE grp = 'B'
+ORDER BY id
+----
+7	100	1	100
+8	NULL	1	300
+9	200	1	300
+
+# 10. Window functions with NULLs in aggregation column ignore NULLs
+query III
+SELECT
+    id,
+    COUNT(*) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+    COUNT(val) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM wfx_data
+WHERE grp = 'B'
+ORDER BY id
+----
+7	1	1
+8	2	1
+9	3	2
+
+# 11. Window aggregate over grouped CTE result
+query TII
+WITH g AS (
+    SELECT grp, SUM(val) AS s FROM wfx_data GROUP BY grp
+)
+SELECT grp, s, SUM(s) OVER (ORDER BY grp)
+FROM g
+ORDER BY grp
+----
+A	150	150
+B	300	450
+
+# 12. LAG and LEAD inside partitioned frame with NULL values
+query IIII
+SELECT
+    id,
+    val,
+    LAG(val, 1, -1) OVER (PARTITION BY grp ORDER BY id),
+    LEAD(val, 1, -1) OVER (PARTITION BY grp ORDER BY id)
+FROM wfx_data
+WHERE grp = 'B'
+ORDER BY id
+----
+7	100	-1	NULL
+8	NULL	100	200
+9	200	NULL	-1
+
+# 13. FIRST_VALUE / LAST_VALUE with default frame (RANGE UNBOUNDED PRECEDING TO CURRENT ROW)
+query IIII
+SELECT
+    id,
+    val,
+    FIRST_VALUE(val) OVER (ORDER BY val),
+    LAST_VALUE(val) OVER (ORDER BY val)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY id
+----
+1	10	10	10
+2	10	10	10
+3	20	10	20
+4	30	10	30
+5	30	10	30
+6	50	10	50
+
+# 14. GROUPS frame with 0 PRECEDING and 0 FOLLOWING equals RANGE peer group
+query II rowsort wfx_peers
+SELECT
+    id,
+    SUM(val) OVER (ORDER BY val GROUPS BETWEEN 0 PRECEDING AND 0 FOLLOWING)
+FROM wfx_data
+WHERE grp = 'A'
+
+query II rowsort wfx_peers
+SELECT
+    id,
+    SUM(val) OVER (ORDER BY val RANGE BETWEEN CURRENT ROW AND CURRENT ROW)
+FROM wfx_data
+WHERE grp = 'A'
+
+# 15. Descending RANGE frame with offset
+query III
+SELECT
+    id,
+    val,
+    SUM(val) OVER (ORDER BY val DESC RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+FROM wfx_data
+WHERE grp = 'A'
+ORDER BY val DESC, id ASC
+----
+6	50	50
+4	30	110
+5	30	110
+3	20	130
+1	10	150
+2	10	150

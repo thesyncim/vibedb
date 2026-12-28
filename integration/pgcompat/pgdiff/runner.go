@@ -365,8 +365,9 @@ func runSession(
 	if cfg.EnableTLP && cfg.Profile == ProfileExtended {
 		preds := GenerateTLPPredicates(plan.Seed, cfg.TLPPredicates)
 		pTable := plan.Prefix + "_p"
+		cTable := plan.Prefix + "_c"
 		tlpCols := "id, grp, val, amt, active, label"
-		tlpRes, err := RunTLP(ctx, vibeClient, "vibedb", plan.Seed, pTable, tlpCols, preds, cfg.QueryTimeout)
+		tlpRes, err := RunTLPExtended(ctx, vibeClient, "vibedb", plan.Seed, pTable, cTable, tlpCols, preds, false, cfg.QueryTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("tlp vibedb: %w", err)
 		}
@@ -378,9 +379,17 @@ func runSession(
 	}
 
 	if cfg.EnableDQP {
-		dqpQueries := plan.Queries
-		if len(dqpQueries) > 10 {
-			dqpQueries = dqpQueries[:10]
+		var dqpQueries []Statement
+		for _, q := range plan.Queries {
+			if q.Kind == StmtQuery {
+				dqpQueries = append(dqpQueries, q)
+				if len(dqpQueries) >= 20 {
+					break
+				}
+			}
+		}
+		if cfg.Profile == ProfileExtended {
+			dqpQueries = append(dqpQueries, GenerateDQPQueries(plan.Prefix)...)
 		}
 		dqpRes, err := RunDQP(ctx, pgClient, "postgres", dqpQueries, nil, cfg.QueryTimeout)
 		if err != nil {
