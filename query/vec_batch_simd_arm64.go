@@ -153,24 +153,44 @@ func vecDivFloat64NEON(dst, a, b []float64) {
 	}
 }
 
+type vecPackWeights struct{ a, b, c, d archsimd.Int64x2 }
+
+func newVecPackWeights() vecPackWeights {
+	return vecPackWeights{
+		archsimd.LoadInt64x2Array(&[2]int64{1, 2}),
+		archsimd.LoadInt64x2Array(&[2]int64{4, 8}),
+		archsimd.LoadInt64x2Array(&[2]int64{16, 32}),
+		archsimd.LoadInt64x2Array(&[2]int64{64, 128}),
+	}
+}
+
+// Each true lane is all ones. Keep even and odd row bits in separate
+// lanes while folding bytes from high to low, then merge once per word.
+func (w vecPackWeights) pack(a, b, c, d archsimd.Int64x2) archsimd.Int64x2 {
+	lo := a.And(w.a).Or(b.And(w.b))
+	hi := c.And(w.c).Or(d.And(w.d))
+	return lo.Or(hi)
+}
+
 func vecFilterInt64GTNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
 	n := len(vals)
 	tv := archsimd.BroadcastInt64x2(thresh)
+	weights := newVecPackWeights()
+	shift := archsimd.BroadcastInt64x2(8)
 	fullWords := n >> 6
 	for w := 0; w < fullWords; w++ {
 		base := w << 6
-		var m uint64
-		for k := 0; k < 64; k += 4 {
-			p := (*[4]int64)(vals[base+k : base+k+4])
+		chunk := (*[64]int64)(vals[base : base+64])
+		var packed archsimd.Int64x2
+		for k := 56; k >= 0; k -= 8 {
+			p := (*[8]int64)(chunk[k : k+8])
 			m0 := archsimd.LoadInt64x2Array((*[2]int64)(p[0:2])).Greater(tv).ToInt64x2()
 			m1 := archsimd.LoadInt64x2Array((*[2]int64)(p[2:4])).Greater(tv).ToInt64x2()
-			bits4 := (uint64(m0.GetElem(0)) & 1) |
-				(uint64(m0.GetElem(1)) & 2) |
-				(uint64(m1.GetElem(0)) & 4) |
-				(uint64(m1.GetElem(1)) & 8)
-			m |= bits4 << uint(k)
+			m2 := archsimd.LoadInt64x2Array((*[2]int64)(p[4:6])).Greater(tv).ToInt64x2()
+			m3 := archsimd.LoadInt64x2Array((*[2]int64)(p[6:8])).Greater(tv).ToInt64x2()
+			packed = packed.Shift(shift).Or(weights.pack(m0, m1, m2, m3))
 		}
-		mask[w] = m
+		mask[w] = uint64(packed.GetElem(0) | packed.GetElem(1))
 	}
 	for i := fullWords << 6; i < n; i++ {
 		if vals[i] > thresh {
@@ -182,21 +202,22 @@ func vecFilterInt64GTNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64
 func vecFilterInt64EQNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
 	n := len(vals)
 	tv := archsimd.BroadcastInt64x2(thresh)
+	weights := newVecPackWeights()
+	shift := archsimd.BroadcastInt64x2(8)
 	fullWords := n >> 6
 	for w := 0; w < fullWords; w++ {
 		base := w << 6
-		var m uint64
-		for k := 0; k < 64; k += 4 {
-			p := (*[4]int64)(vals[base+k : base+k+4])
+		chunk := (*[64]int64)(vals[base : base+64])
+		var packed archsimd.Int64x2
+		for k := 56; k >= 0; k -= 8 {
+			p := (*[8]int64)(chunk[k : k+8])
 			m0 := archsimd.LoadInt64x2Array((*[2]int64)(p[0:2])).Equal(tv).ToInt64x2()
 			m1 := archsimd.LoadInt64x2Array((*[2]int64)(p[2:4])).Equal(tv).ToInt64x2()
-			bits4 := (uint64(m0.GetElem(0)) & 1) |
-				(uint64(m0.GetElem(1)) & 2) |
-				(uint64(m1.GetElem(0)) & 4) |
-				(uint64(m1.GetElem(1)) & 8)
-			m |= bits4 << uint(k)
+			m2 := archsimd.LoadInt64x2Array((*[2]int64)(p[4:6])).Equal(tv).ToInt64x2()
+			m3 := archsimd.LoadInt64x2Array((*[2]int64)(p[6:8])).Equal(tv).ToInt64x2()
+			packed = packed.Shift(shift).Or(weights.pack(m0, m1, m2, m3))
 		}
-		mask[w] = m
+		mask[w] = uint64(packed.GetElem(0) | packed.GetElem(1))
 	}
 	for i := fullWords << 6; i < n; i++ {
 		if vals[i] == thresh {
@@ -208,21 +229,22 @@ func vecFilterInt64EQNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64
 func vecFilterInt64LTNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64) {
 	n := len(vals)
 	tv := archsimd.BroadcastInt64x2(thresh)
+	weights := newVecPackWeights()
+	shift := archsimd.BroadcastInt64x2(8)
 	fullWords := n >> 6
 	for w := 0; w < fullWords; w++ {
 		base := w << 6
-		var m uint64
-		for k := 0; k < 64; k += 4 {
-			p := (*[4]int64)(vals[base+k : base+k+4])
+		chunk := (*[64]int64)(vals[base : base+64])
+		var packed archsimd.Int64x2
+		for k := 56; k >= 0; k -= 8 {
+			p := (*[8]int64)(chunk[k : k+8])
 			m0 := archsimd.LoadInt64x2Array((*[2]int64)(p[0:2])).Less(tv).ToInt64x2()
 			m1 := archsimd.LoadInt64x2Array((*[2]int64)(p[2:4])).Less(tv).ToInt64x2()
-			bits4 := (uint64(m0.GetElem(0)) & 1) |
-				(uint64(m0.GetElem(1)) & 2) |
-				(uint64(m1.GetElem(0)) & 4) |
-				(uint64(m1.GetElem(1)) & 8)
-			m |= bits4 << uint(k)
+			m2 := archsimd.LoadInt64x2Array((*[2]int64)(p[4:6])).Less(tv).ToInt64x2()
+			m3 := archsimd.LoadInt64x2Array((*[2]int64)(p[6:8])).Less(tv).ToInt64x2()
+			packed = packed.Shift(shift).Or(weights.pack(m0, m1, m2, m3))
 		}
-		mask[w] = m
+		mask[w] = uint64(packed.GetElem(0) | packed.GetElem(1))
 	}
 	for i := fullWords << 6; i < n; i++ {
 		if vals[i] < thresh {
@@ -234,21 +256,22 @@ func vecFilterInt64LTNEON(vals []int64, thresh int64, mask *[VecMaskWords]uint64
 func vecFilterFloat64GTNEON(vals []float64, thresh float64, mask *[VecMaskWords]uint64) {
 	n := len(vals)
 	tv := archsimd.BroadcastFloat64x2(thresh)
+	weights := newVecPackWeights()
+	shift := archsimd.BroadcastInt64x2(8)
 	fullWords := n >> 6
 	for w := 0; w < fullWords; w++ {
 		base := w << 6
-		var m uint64
-		for k := 0; k < 64; k += 4 {
-			p := (*[4]float64)(vals[base+k : base+k+4])
+		chunk := (*[64]float64)(vals[base : base+64])
+		var packed archsimd.Int64x2
+		for k := 56; k >= 0; k -= 8 {
+			p := (*[8]float64)(chunk[k : k+8])
 			m0 := archsimd.LoadFloat64x2Array((*[2]float64)(p[0:2])).Greater(tv).ToInt64x2()
 			m1 := archsimd.LoadFloat64x2Array((*[2]float64)(p[2:4])).Greater(tv).ToInt64x2()
-			bits4 := (uint64(m0.GetElem(0)) & 1) |
-				(uint64(m0.GetElem(1)) & 2) |
-				(uint64(m1.GetElem(0)) & 4) |
-				(uint64(m1.GetElem(1)) & 8)
-			m |= bits4 << uint(k)
+			m2 := archsimd.LoadFloat64x2Array((*[2]float64)(p[4:6])).Greater(tv).ToInt64x2()
+			m3 := archsimd.LoadFloat64x2Array((*[2]float64)(p[6:8])).Greater(tv).ToInt64x2()
+			packed = packed.Shift(shift).Or(weights.pack(m0, m1, m2, m3))
 		}
-		mask[w] = m
+		mask[w] = uint64(packed.GetElem(0) | packed.GetElem(1))
 	}
 	for i := fullWords << 6; i < n; i++ {
 		if vals[i] > thresh {
