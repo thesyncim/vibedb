@@ -31,7 +31,7 @@ func (s *Segment) TemplateAt(i int) (*DocumentTemplate, bool) {
 		runtime.KeepAlive(m)
 		return nil, false
 	}
-	template := m.templates[meta]
+	template := &m.templates[meta]
 	runtime.KeepAlive(m)
 	return template, true
 }
@@ -51,7 +51,7 @@ func (s *Segment) templateAtSlow(m *storeMappedDocs, i int) (*DocumentTemplate, 
 		runtime.KeepAlive(m)
 		return nil, false
 	}
-	template := m.templates[shapeID]
+	template := &m.templates[shapeID]
 	runtime.KeepAlive(m)
 	return template, true
 }
@@ -232,14 +232,14 @@ func (s *Segment) synthStoreTemplate(i int, template *DocumentTemplate, dst []vi
 func (s *Segment) widenStoreTemplate(i int, template *DocumentTemplate) vibejson.Index {
 	s.widenMu.Lock()
 	defer s.widenMu.Unlock()
-	if entries, ok := s.widened[i]; ok {
+	if entries, ok := s.widened.get(i); ok {
 		return vibejson.Index{Src: s.DocAt(i).Src, Entries: entries}
 	}
 	entries := s.synthStoreTemplate(i, template, make([]vibejson.IndexEntry, 0, len(template.Index.Entries)))
 	if s.widened == nil {
-		s.widened = make(map[int][]vibejson.IndexEntry)
+		s.widened = &segmentWidenedCache{}
 	}
-	s.widened[i] = entries
+	s.widened.put(i, entries)
 	return vibejson.Index{Src: s.DocAt(i).Src, Entries: entries}
 }
 

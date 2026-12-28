@@ -148,7 +148,7 @@ type storeMappedDocs struct {
 	refStride   uintptr
 	block       *storemem.Block
 	sourceBlock *storemem.Block
-	templates   []*DocumentTemplate
+	templates   []DocumentTemplate
 	shapes      []*ShapeRecord
 }
 

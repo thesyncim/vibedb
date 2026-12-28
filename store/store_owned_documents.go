@@ -20,8 +20,8 @@ func (b *Builder) compactDocuments(state *State) error {
 	if b.count == 0 {
 		return nil
 	}
-	var templates []*DocumentTemplate
-	var rowLayouts []storeOwnedRowLayout
+	var templates []DocumentTemplate
+	var rowLayouts storeRowLayoutBuf
 	var dataBytes int
 	var err error
 	// Value-dictionary references are source offsets and compose with templates.
@@ -32,6 +32,7 @@ func (b *Builder) compactDocuments(state *State) error {
 	} else {
 		dataBytes, err = storeOwnedDocumentDataBytes(state.Chunks)
 	}
+	defer rowLayouts.release()
 	if err != nil {
 		return err
 	}
@@ -39,10 +40,6 @@ func (b *Builder) compactDocuments(state *State) error {
 	owned, err := newStoreOwnedDocuments(b.count, dataBytes, layout)
 	if err != nil {
 		return fmt.Errorf("vibedb: compact Builder documents: %w", err)
-	}
-	shapeIDs := make(map[*ShapeRecord]uint32, len(b.shapes))
-	for id, rec := range b.shapes {
-		shapeIDs[rec] = uint32(id)
 	}
 
 	data := owned.sourceBlock.Bytes()
@@ -56,8 +53,8 @@ func (b *Builder) compactDocuments(state *State) error {
 			ref := docs.ShapeTapeRefAt(i)
 			rowIndex := int(rowBase) + i
 			narrowKind, narrowWidth := uint8(0), uint64(0)
-			if len(rowLayouts) != 0 {
-				narrowKind = rowLayouts[rowIndex].kind()
+			if rowLayouts.len() != 0 {
+				narrowKind = rowLayouts.get(rowIndex).kind()
 				if ref.Narrow {
 					narrowWidth = storeOwnedNarrowStorageWidth(narrowKind)
 				}
@@ -66,19 +63,19 @@ func (b *Builder) compactDocuments(state *State) error {
 			}
 			rootStart, rootEnd := ref.Start, ref.End
 			templateID, templated := uint32(0), false
-			if len(rowLayouts) != 0 {
-				templateID, templated = rowLayouts[rowIndex].template()
+			if rowLayouts.len() != 0 {
+				templateID, templated = rowLayouts.get(rowIndex).template()
 			}
 			start := position
 			position += copy(data[position:], index.Src)
 			kind, count, shapeID := uint8(persistDocClassic), len(index.Entries), storeMappedNoShape
 			switch {
 			case templated:
-				kind = rowLayouts[rowIndex].kind()
+				kind = rowLayouts.get(rowIndex).kind()
 				shapeID = templateID
 				rootStart, rootEnd = index.Entries[0].Start, index.Entries[0].End
 				position = int(storeMappedTapeOffset(uint64(position), kind))
-				template := templates[templateID]
+				template := &templates[templateID]
 				width := int(storeOwnedTemplateSpanWidth(kind))
 				for ordinal := range index.Entries {
 					spanIndex := template.spanIndex[ordinal]
@@ -106,7 +103,7 @@ func (b *Builder) compactDocuments(state *State) error {
 				position += len(index.Entries) * int(unsafe.Sizeof(vibejson.IndexEntry{}))
 			case ref.Narrow:
 				kind, count = narrowKind, len(ref.Rec.Fields)
-				id, ok := shapeIDs[ref.Rec]
+				id, ok := b.shapeIdx.find(b.shapes, ref.Rec)
 				if !ok {
 					valid = false
 					return false
@@ -143,7 +140,7 @@ func (b *Builder) compactDocuments(state *State) error {
 				narrow += count
 			default:
 				kind = persistDocWide
-				id, ok := shapeIDs[ref.Rec]
+				id, ok := b.shapeIdx.find(b.shapes, ref.Rec)
 				if !ok {
 					valid = false
 					return false

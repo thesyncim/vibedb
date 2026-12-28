@@ -144,8 +144,19 @@ type tinStateCache struct {
 	entries []tinCacheEntry
 }
 
-func newTinStateCache() *tinStateCache {
-	return &tinStateCache{}
+type tinCacheState struct {
+	state *State
+	cache tinStateCache
+}
+
+type tinSegEntry struct {
+	key  tinSegKey
+	segs []*tin.Index
+}
+
+type tinSegCacheState struct {
+	state   *State
+	entries []tinSegEntry
 }
 
 func (sc *tinStateCache) get(name string) (tinCacheEntry, bool) {
@@ -168,6 +179,24 @@ func (sc *tinStateCache) put(name string, entry tinCacheEntry) {
 	sc.entries = append(sc.entries, entry)
 }
 
+func (c *Table) findTinCacheLocked(state *State) int {
+	for i := range c.tinCache {
+		if c.tinCache[i].state == state {
+			return i
+		}
+	}
+	return -1
+}
+
+func (c *Table) findTinSegCacheLocked(state *State) int {
+	for i := range c.tinSegCache {
+		if c.tinSegCache[i].state == state {
+			return i
+		}
+	}
+	return -1
+}
+
 // TinIndex returns the tin index built over snapshot s for the named index,
 // building it on first use (incrementally from the closest cached State's
 // chunk diff when available, or by scanning s's chunks). The returned index
@@ -187,8 +216,8 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 	if state == nil {
 		return nil, fmt.Errorf("%w: snapshot has no state", ErrIndexNotFound)
 	}
-	if entry, ok := c.tinCache[state]; ok {
-		if cached, ok := entry.get(name); ok && cached.path == tdef.path {
+	if i := c.findTinCacheLocked(state); i >= 0 {
+		if cached, ok := c.tinCache[i].cache.get(name); ok && cached.path == tdef.path {
 			return cached.index, nil
 		}
 	}
@@ -197,11 +226,12 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 		baseIx    *tin.Index
 		baseDist  uint64
 	)
-	for st, entry := range c.tinCache {
+	for i := range c.tinCache {
+		st := c.tinCache[i].state
 		if st == nil || st == state {
 			continue
 		}
-		cached, ok := entry.get(name)
+		cached, ok := c.tinCache[i].cache.get(name)
 		if !ok || cached.index == nil || cached.path != tdef.path {
 			continue
 		}
@@ -243,36 +273,38 @@ func (c *Table) tinIndexLocked(s Snapshot, name string) (*tin.Index, error) {
 
 // evictTinCacheLocked keeps retained tin builds bounded to maxTinCacheStates.
 // If keep is already cached, inserting another index for it does not increase
-// the map size and must not evict an unrelated cached state.
+// the cache size and must not evict an unrelated cached state.
 func (c *Table) evictTinCacheLocked(keep *State) {
 	if len(c.tinCache) < maxTinCacheStates {
 		return
 	}
-	if _, exists := c.tinCache[keep]; exists {
+	if c.findTinCacheLocked(keep) >= 0 {
 		return
 	}
-	for st := range c.tinCache {
-		if st != c.state.Load() {
-			delete(c.tinCache, st)
+	cur := c.state.Load()
+	for i := range c.tinCache {
+		if c.tinCache[i].state != cur {
+			last := len(c.tinCache) - 1
+			c.tinCache[i] = c.tinCache[last]
+			c.tinCache[last] = tinCacheState{}
+			c.tinCache = c.tinCache[:last]
 			break
 		}
 	}
 	if len(c.tinCache) >= maxTinCacheStates {
 		clear(c.tinCache)
+		c.tinCache = c.tinCache[:0]
 	}
 }
 
 func (c *Table) cacheTinIndexLocked(state *State, name, path string, ix *tin.Index) {
 	c.evictTinCacheLocked(state)
-	if c.tinCache == nil {
-		c.tinCache = make(map[*State]*tinStateCache)
+	i := c.findTinCacheLocked(state)
+	if i < 0 {
+		i = len(c.tinCache)
+		c.tinCache = append(c.tinCache, tinCacheState{state: state})
 	}
-	entry := c.tinCache[state]
-	if entry == nil {
-		entry = newTinStateCache()
-		c.tinCache[state] = entry
-	}
-	entry.put(name, tinCacheEntry{path: path, index: ix})
+	c.tinCache[i].cache.put(name, tinCacheEntry{path: path, index: ix})
 }
 
 // maxTinCacheStates bounds state-pinned tin builds retained by a table.
@@ -316,32 +348,42 @@ func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index,
 	if uint64(n) > uint64(state.ChunkCount) {
 		n = int(state.ChunkCount)
 	}
-	if byState, ok := c.tinSegCache[state]; ok {
-		if segs, ok := byState[tinSegKey{name, n}]; ok {
-			return segs, nil
-		}
-	}
-	ids := make([]uint32, 0, state.ChunkCount)
-	state.Chunks.Each(func(id uint32, _ *Chunk) bool {
-		ids = append(ids, id)
-		return true
-	})
-	if n > len(ids) {
-		n = len(ids)
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	segs := make([]*tin.Index, n)
-	if n == 1 {
-		ix := tin.NewIndex()
-		for _, id := range ids {
-			if err := addChunkToIndex(ix, id, state.Chunks.Get(id), tdef.pointer); err != nil {
-				return nil, err
+	key := tinSegKey{name, n}
+	if si := c.findTinSegCacheLocked(state); si >= 0 {
+		for _, entry := range c.tinSegCache[si].entries {
+			if entry.key == key {
+				return entry.segs, nil
 			}
 		}
-		segs[0] = ix
+	}
+	var segs []*tin.Index
+	if n == 1 {
+		ix := tin.NewIndex()
+		var buildErr error
+		state.Chunks.Each(func(id uint32, chunk *Chunk) bool {
+			if err := addChunkToIndex(ix, id, chunk, tdef.pointer); err != nil {
+				buildErr = err
+				return false
+			}
+			return true
+		})
+		if buildErr != nil {
+			return nil, buildErr
+		}
+		segs = []*tin.Index{ix}
 	} else {
+		ids := make([]uint32, 0, state.ChunkCount)
+		state.Chunks.Each(func(id uint32, _ *Chunk) bool {
+			ids = append(ids, id)
+			return true
+		})
+		if n > len(ids) {
+			n = len(ids)
+		}
+		if n == 0 {
+			return nil, nil
+		}
+		segs = make([]*tin.Index, n)
 		errs := make([]error, n)
 		var wg sync.WaitGroup
 		buildSeg := func(i int, chunkIDs []uint32) {
@@ -371,18 +413,13 @@ func (c *Table) tinSegmentsLocked(s Snapshot, name string, n int) ([]*tin.Index,
 			}
 		}
 	}
-	if c.tinSegCache == nil {
-		c.tinSegCache = make(map[*State]map[tinSegKey][]*tin.Index)
-	}
-	if _, exists := c.tinSegCache[state]; !exists {
+	si := c.findTinSegCacheLocked(state)
+	if si < 0 {
 		c.evictTinSegCacheLocked()
+		si = len(c.tinSegCache)
+		c.tinSegCache = append(c.tinSegCache, tinSegCacheState{state: state})
 	}
-	byState := c.tinSegCache[state]
-	if byState == nil {
-		byState = make(map[tinSegKey][]*tin.Index)
-		c.tinSegCache[state] = byState
-	}
-	byState[tinSegKey{name, n}] = segs
+	c.tinSegCache[si].entries = append(c.tinSegCache[si].entries, tinSegEntry{key: key, segs: segs})
 	return segs, nil
 }
 
@@ -393,14 +430,19 @@ func (c *Table) evictTinSegCacheLocked() {
 	if len(c.tinSegCache) < maxTinCacheStates {
 		return
 	}
-	for st := range c.tinSegCache {
-		if st != c.state.Load() {
-			delete(c.tinSegCache, st)
+	cur := c.state.Load()
+	for i := range c.tinSegCache {
+		if c.tinSegCache[i].state != cur {
+			last := len(c.tinSegCache) - 1
+			c.tinSegCache[i] = c.tinSegCache[last]
+			c.tinSegCache[last] = tinSegCacheState{}
+			c.tinSegCache = c.tinSegCache[:last]
 			break
 		}
 	}
 	if len(c.tinSegCache) >= maxTinCacheStates {
 		clear(c.tinSegCache)
+		c.tinSegCache = c.tinSegCache[:0]
 	}
 }
 

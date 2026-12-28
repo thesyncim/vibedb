@@ -801,11 +801,10 @@ func cloneStoreIDSet(s storeIDSet) storeIDSet {
 		return storeIDSet{}
 	}
 	out := storeIDSet{
-		ids: append([]uint32(nil), s.ids...),
-		pos: make(map[uint32]int, len(s.pos)),
+		ids: slices.Clone(s.ids),
 	}
-	for id, at := range s.pos {
-		out.pos[id] = at
+	if len(s.slots) != 0 {
+		out.slots = slices.Clone(s.slots)
 	}
 	return out
 }
