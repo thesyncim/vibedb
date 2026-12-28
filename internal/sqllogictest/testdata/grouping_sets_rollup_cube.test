@@ -1,0 +1,272 @@
+# GROUPING SETS, ROLLUP, CUBE, NULL group values vs super-aggregate NULLs,
+# HAVING, FILTER (WHERE ...), empty inputs, and CTE inputs.
+
+statement ok
+CREATE TABLE gs_sales (
+    id INTEGER PRIMARY KEY,
+    region TEXT,
+    dept TEXT,
+    channel TEXT,
+    amount INTEGER
+)
+
+statement ok
+INSERT INTO gs_sales (id, region, dept, channel, amount) VALUES
+    (1, 'east', 'books', 'web', 100),
+    (2, 'east', 'books', 'store', 50),
+    (3, 'east', 'music', 'web', 75),
+    (4, 'west', 'books', 'web', 200),
+    (5, 'west', 'music', 'store', 125),
+    (6, 'west', 'music', NULL, 25),
+    (7, NULL, 'books', 'web', 40)
+
+# 1. Basic GROUPING SETS with two single columns and grand total
+query TTI rowsort
+SELECT region, dept, SUM(amount)
+FROM gs_sales
+GROUP BY GROUPING SETS ((region), (dept), ())
+----
+NULL	NULL	40
+NULL	NULL	615
+NULL	books	390
+NULL	music	225
+east	NULL	225
+west	NULL	350
+
+# 2. ROLLUP(region, dept) including real NULL region and grand total
+query TTII rowsort
+SELECT region, dept, SUM(amount), COUNT(*)
+FROM gs_sales
+GROUP BY ROLLUP (region, dept)
+----
+NULL	NULL	40	1
+NULL	NULL	615	7
+NULL	books	40	1
+east	NULL	225	3
+east	books	150	2
+east	music	75	1
+west	NULL	350	3
+west	books	200	1
+west	music	150	2
+
+# 3. CUBE(region, dept) produces all 4 subsets of grouping dimensions
+query TTI rowsort
+SELECT region, dept, SUM(amount)
+FROM gs_sales
+GROUP BY CUBE (region, dept)
+----
+NULL	NULL	40
+NULL	NULL	615
+NULL	books	390
+NULL	books	40
+NULL	music	225
+east	NULL	225
+east	books	150
+east	music	75
+west	NULL	350
+west	books	200
+west	music	150
+
+# 4. Partial ROLLUP: fixed column plus rolled-up columns
+query TTTI rowsort
+SELECT region, dept, channel, SUM(amount)
+FROM gs_sales
+WHERE region IS NOT NULL
+GROUP BY region, ROLLUP (dept, channel)
+----
+east	NULL	NULL	225
+east	books	NULL	150
+east	books	store	50
+east	books	web	100
+east	music	NULL	75
+east	music	web	75
+west	NULL	NULL	350
+west	books	NULL	200
+west	books	web	200
+west	music	NULL	150
+west	music	NULL	25
+west	music	store	125
+
+# 5. HAVING filters across all grouping sets uniformly
+query TTI rowsort
+SELECT region, dept, SUM(amount)
+FROM gs_sales
+GROUP BY CUBE (region, dept)
+HAVING SUM(amount) >= 200
+----
+NULL	NULL	615
+NULL	books	390
+NULL	music	225
+east	NULL	225
+west	NULL	350
+west	books	200
+
+# 6. GROUPING SETS with COUNT(*) and SUM(amount) over subset WHERE filter
+query TTII rowsort
+SELECT
+    region,
+    dept,
+    SUM(amount),
+    COUNT(*)
+FROM gs_sales
+WHERE channel = 'web'
+GROUP BY GROUPING SETS ((region), (dept), ())
+----
+NULL	NULL	40	1
+NULL	NULL	415	4
+NULL	books	340	3
+NULL	music	75	1
+east	NULL	175	2
+west	NULL	200	1
+
+# 7. GROUPING SETS on empty filtered input still emits grand total row for ()
+query TII
+SELECT region, COUNT(*), SUM(amount)
+FROM gs_sales
+WHERE amount > 99999
+GROUP BY GROUPING SETS ((region), ())
+----
+NULL	0	NULL
+
+# 8. ROLLUP on empty filtered input emits grand total row
+query TTI
+SELECT region, dept, COUNT(*)
+FROM gs_sales
+WHERE id < 0
+GROUP BY ROLLUP (region, dept)
+----
+NULL	NULL	0
+
+# 9. Explicit duplicate () grouping sets emit duplicate grand total rows
+query TI rowsort
+SELECT region, COUNT(*)
+FROM gs_sales
+WHERE region = 'east'
+GROUP BY GROUPING SETS ((region), (), ())
+----
+NULL	3
+NULL	3
+east	3
+
+# 10. Single-column ROLLUP equals GROUPING SETS ((region), ())
+query TI rowsort gs_rollup1
+SELECT COALESCE(region, '<null>'), SUM(amount)
+FROM gs_sales
+GROUP BY ROLLUP (region)
+
+query TI rowsort gs_rollup1
+SELECT COALESCE(region, '<null>'), SUM(amount)
+FROM gs_sales
+GROUP BY GROUPING SETS ((region), ())
+
+# 11. CUBE(a, b) with all-NULL values still emits all 4 grouping set rows
+statement ok
+CREATE TABLE gs_nulls (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO gs_nulls (id, a, b, v) VALUES (1, NULL, NULL, 10), (2, NULL, NULL, 20)
+
+query III
+SELECT a, b, SUM(v)
+FROM gs_nulls
+GROUP BY CUBE (a, b)
+----
+NULL	NULL	30
+NULL	NULL	30
+NULL	NULL	30
+NULL	NULL	30
+
+# 12. GROUPING SETS with composite (region, channel) and single (channel)
+query TTII rowsort
+SELECT
+    region,
+    channel,
+    COUNT(*),
+    COALESCE(SUM(amount), 0)
+FROM gs_sales
+WHERE region IN ('east', 'west')
+GROUP BY GROUPING SETS ((region, channel), (channel))
+----
+NULL	NULL	1	25
+NULL	store	2	175
+NULL	web	3	375
+east	store	1	50
+east	web	2	175
+west	NULL	1	25
+west	store	1	125
+west	web	1	200
+
+# 13. GROUPING SETS with MIN/MAX/AVG aggregates
+query TIR rowsort
+SELECT region, MAX(amount), AVG(amount)
+FROM gs_sales
+WHERE region IS NOT NULL
+GROUP BY GROUPING SETS ((region), ())
+----
+NULL	200	95.833
+east	100	75.000
+west	200	116.667
+
+# 14. GROUPING SETS over CTE input
+query TI rowsort
+WITH filtered AS (
+    SELECT region, amount FROM gs_sales WHERE amount >= 50
+)
+SELECT region, SUM(amount)
+FROM filtered
+GROUP BY ROLLUP (region)
+----
+NULL	550
+east	225
+west	325
+
+# 15. ROLLUP over CTE with derived bucket column
+query TI rowsort
+WITH bucketed AS (
+    SELECT CASE WHEN amount >= 100 THEN 'high' ELSE 'low' END AS bucket, amount
+    FROM gs_sales
+)
+SELECT bucket, COUNT(*)
+FROM bucketed
+GROUP BY ROLLUP (bucket)
+----
+NULL	7
+high	3
+low	4
+
+# 16. CUBE(region, dept) equals explicit 4-way GROUPING SETS
+query TTI rowsort gs_cube_eq
+SELECT COALESCE(region, '-'), COALESCE(dept, '-'), SUM(amount)
+FROM gs_sales
+GROUP BY CUBE (region, dept)
+
+query TTI rowsort gs_cube_eq
+SELECT COALESCE(region, '-'), COALESCE(dept, '-'), SUM(amount)
+FROM gs_sales
+GROUP BY GROUPING SETS ((region, dept), (region), (dept), ())
+
+# 17. ROLLUP with HAVING COUNT(*) >= 2
+query TTI rowsort
+SELECT region, dept, COUNT(*)
+FROM gs_sales
+GROUP BY ROLLUP (region, dept)
+HAVING COUNT(*) >= 2
+----
+NULL	NULL	7
+east	NULL	3
+east	books	2
+west	NULL	3
+west	music	2
+
+# 18. Single-column CUBE equals ROLLUP on non-null rows
+query TI rowsort gs_scube
+SELECT region, SUM(amount)
+FROM gs_sales
+WHERE region IS NOT NULL
+GROUP BY CUBE (region)
+
+query TI rowsort gs_scube
+SELECT region, SUM(amount)
+FROM gs_sales
+WHERE region IS NOT NULL
+GROUP BY ROLLUP (region)

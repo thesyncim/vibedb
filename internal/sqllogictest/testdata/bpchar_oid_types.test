@@ -1,0 +1,163 @@
+# BPCHAR (CHAR(n)) and OID type semantics: trailing-space padding and
+# comparison equality, length(), casts to TEXT, GROUP BY/DISTINCT/ORDER BY,
+# OID casts/comparisons/aggregates/NULLs.
+
+statement ok
+CREATE TABLE bp_t (
+    id INTEGER PRIMARY KEY,
+    code CHAR(5),
+    label TEXT,
+    obj_id OID
+)
+
+statement ok
+INSERT INTO bp_t (id, code, label, obj_id) VALUES
+    (1, 'ab', 'ab', 100),
+    (2, 'ab   ', 'ab   ', 200),
+    (3, 'abc', 'abc', 100),
+    (4, '', '', NULL),
+    (5, NULL, NULL, 4294967295)
+
+# 1. Stored CHAR(5) values compare equal despite differing input trailing spaces
+query I
+SELECT COUNT(*) FROM bp_t WHERE code = 'ab'
+----
+2
+
+# 2. Stored CHAR(5) values compare unequal to different character content
+query I
+SELECT COUNT(*) FROM bp_t WHERE code = 'abc'
+----
+1
+
+# 3. length() ignores trailing spaces on BPCHAR
+query II
+SELECT id, length(code)
+FROM bp_t
+ORDER BY id
+----
+1	2
+2	2
+3	3
+4	0
+5	NULL
+
+# 4. GROUP BY on BPCHAR merges 'ab' and 'ab   ' into one group
+query TI
+SELECT code::text, COUNT(*)
+FROM bp_t
+GROUP BY code
+ORDER BY code ASC NULLS LAST
+----
+(empty)	1
+ab	2
+abc	1
+NULL	1
+
+# 5. DISTINCT on BPCHAR treats 'ab' and 'ab   ' as equal
+query I
+SELECT COUNT(*) FROM (SELECT DISTINCT code FROM bp_t) s
+----
+4
+
+# 6. BPCHAR ordering ignores trailing spaces
+query IT
+SELECT id, code::text
+FROM bp_t
+ORDER BY code ASC NULLS LAST, id ASC
+----
+4	(empty)
+1	ab
+2	ab
+3	abc
+5	NULL
+
+# 7. BPCHAR cast to TEXT strips trailing spaces in PostgreSQL
+query II
+SELECT id, length(code::text)
+FROM bp_t
+WHERE id <= 4
+ORDER BY id
+----
+1	2
+2	2
+3	3
+4	0
+
+# 8. TEXT preserves trailing spaces (unlike CHAR(5))
+query II
+SELECT id, length(label)
+FROM bp_t
+WHERE id <= 4
+ORDER BY id
+----
+1	2
+2	5
+3	3
+4	0
+
+# 9. OID stores full unsigned 32-bit range including 4294967295
+query II
+SELECT id, obj_id
+FROM bp_t
+ORDER BY id
+----
+1	100
+2	200
+3	100
+4	NULL
+5	4294967295
+
+# 10. OID ordering is unsigned (4294967295 > 200 > 100)
+query I
+SELECT obj_id FROM bp_t WHERE obj_id IS NOT NULL ORDER BY obj_id ASC
+----
+100
+100
+200
+4294967295
+
+# 11. OID MIN, MAX, COUNT, and COUNT(DISTINCT)
+query IIII
+SELECT COUNT(obj_id), COUNT(DISTINCT obj_id), MIN(obj_id), MAX(obj_id)
+FROM bp_t
+----
+4	3	100	4294967295
+
+# 12. OID equality, inequality, and IN list
+query I
+SELECT id FROM bp_t WHERE obj_id IN (100, 4294967295) ORDER BY id
+----
+1
+3
+5
+
+# 13. OID casts to bigint
+query II
+SELECT (4294967295::oid)::bigint, (12345::oid)::bigint
+----
+4294967295	12345
+
+# 14. BPCHAR inequality and IS DISTINCT FROM with NULL
+query IBB
+SELECT id, code <> 'ab', code IS DISTINCT FROM 'ab'
+FROM bp_t
+ORDER BY id
+----
+1	false	false
+2	false	false
+3	true	true
+4	true	true
+5	NULL	true
+
+# 15. TEXT equality preserves trailing spaces
+query B
+SELECT 'ab'::text = 'ab  '::text
+----
+false
+
+# 16. OID IS NULL / IS NOT NULL filtering
+query I
+SELECT id FROM bp_t WHERE obj_id IS NULL
+----
+4

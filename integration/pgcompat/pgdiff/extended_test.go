@@ -195,3 +195,60 @@ func TestTLPOnInProcessVibeDB(t *testing.T) {
 		}
 	}
 }
+
+func TestTLPExtendedAndDQPCoverage(t *testing.T) {
+	modes := pgdiff.AllTLPModes()
+	wantModes := []pgdiff.TLPMode{
+		pgdiff.TLPWhere,
+		pgdiff.TLPDistinct,
+		pgdiff.TLPAggregate,
+		pgdiff.TLPGroupingSets,
+		pgdiff.TLPLateral,
+		pgdiff.TLPCTE,
+		pgdiff.TLPWindow,
+		pgdiff.TLPJSONB,
+		pgdiff.TLPArray,
+	}
+	if !slices.Equal(modes, wantModes) {
+		t.Fatalf("AllTLPModes = %v, want %v", modes, wantModes)
+	}
+
+	preds := pgdiff.GenerateTLPPredicates(0x1234567890abcdef, 120)
+	joinedPreds := strings.Join(preds, "\n")
+	for _, tok := range []string{"payload->>'k'", "payload ?", "payload @>", "jsonb_typeof(", "ANY(tags)", "tags @>", "tags &&", "cardinality(tags)"} {
+		if !strings.Contains(joinedPreds, tok) {
+			t.Errorf("GenerateTLPPredicates missing token %q", tok)
+		}
+	}
+
+	for _, mode := range modes {
+		for _, useCase := range []bool{false, true} {
+			orig, part := pgdiff.BuildTLPQueries(mode, "p_tbl", "c_tbl", "id, grp, val, amt, active, label", "val > 0", useCase)
+			if orig == "" || part == "" {
+				t.Fatalf("BuildTLPQueries(%s, useCase=%v) returned empty SQL", mode, useCase)
+			}
+			if useCase && !strings.Contains(part, "CASE WHEN") {
+				t.Errorf("BuildTLPQueries(%s, useCase=true) missing CASE WHEN: %s", mode, part)
+			}
+			if !useCase && !strings.Contains(part, "IS NULL") {
+				t.Errorf("BuildTLPQueries(%s, useCase=false) missing IS NULL: %s", mode, part)
+			}
+		}
+	}
+
+	dqp := pgdiff.GenerateDQPQueries("pfx")
+	var dqpSQL strings.Builder
+	for _, st := range dqp {
+		if st.Kind != pgdiff.StmtQuery {
+			t.Errorf("GenerateDQPQueries returned non-query statement: %+v", st)
+		}
+		dqpSQL.WriteString(st.SQL)
+		dqpSQL.WriteByte('\n')
+	}
+	allDQP := dqpSQL.String()
+	for _, tok := range []string{"GROUPING SETS", "ROLLUP", "CUBE", "LEFT JOIN LATERAL", "WITH ", "WITH RECURSIVE", "ROWS BETWEEN", "RANGE BETWEEN", "GROUPS BETWEEN", "jsonb_typeof(", "array_length(", "cardinality("} {
+		if !strings.Contains(allDQP, tok) {
+			t.Errorf("GenerateDQPQueries missing required construct %q", tok)
+		}
+	}
+}

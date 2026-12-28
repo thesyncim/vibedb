@@ -1,0 +1,251 @@
+# DML RETURNING clauses: INSERT/UPDATE/DELETE RETURNING, expressions,
+# aliases, RETURNING *, zero-row RETURNING, ON CONFLICT ... RETURNING,
+# UPDATE ... FROM ... RETURNING, DELETE ... USING ... RETURNING,
+# and data-modifying CTEs with RETURNING.
+
+statement ok
+CREATE TABLE ret_items (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    qty INTEGER NOT NULL,
+    price INTEGER NOT NULL
+)
+
+# 1. Single-row INSERT ... RETURNING *
+query ITII
+INSERT INTO ret_items (id, name, qty, price)
+VALUES (1, 'pen', 10, 2)
+RETURNING *
+----
+1	pen	10	2
+
+# 2. Multi-row INSERT ... RETURNING with computed expressions and aliases
+query ITI rowsort
+INSERT INTO ret_items (id, name, qty, price)
+VALUES (2, 'book', 3, 15), (3, 'lamp', 1, 40), (4, 'mug', 5, 8)
+RETURNING id, UPPER(name) AS up_name, qty * price AS total
+----
+2	BOOK	45
+3	LAMP	40
+4	MUG	40
+
+# 3. INSERT ... ON CONFLICT DO NOTHING ... RETURNING omits skipped rows
+query IT
+INSERT INTO ret_items (id, name, qty, price)
+VALUES (2, 'dup_book', 99, 99), (5, 'tape', 4, 3)
+ON CONFLICT (id) DO NOTHING
+RETURNING id, name
+----
+5	tape
+
+# 4. INSERT ... ON CONFLICT DO UPDATE ... RETURNING returns updated values
+query ITII rowsort
+INSERT INTO ret_items (id, name, qty, price)
+VALUES (1, 'pen', 5, 2), (6, 'bag', 2, 25)
+ON CONFLICT (id) DO UPDATE SET qty = ret_items.qty + EXCLUDED.qty
+RETURNING id, name, qty, price
+----
+1	pen	15	2
+6	bag	2	25
+
+# 5. UPDATE ... RETURNING single row with computed expression
+query ITII
+UPDATE ret_items
+SET qty = qty + 2
+WHERE id = 2
+RETURNING id, name, qty, qty * price
+----
+2	book	5	75
+
+# 6. UPDATE ... RETURNING matching zero rows returns empty result set
+query II
+UPDATE ret_items
+SET price = 999
+WHERE id = 9999
+RETURNING id, price
+----
+
+# 7. Multi-row UPDATE ... RETURNING
+query ITI rowsort
+UPDATE ret_items
+SET price = price + 1
+WHERE qty >= 5
+RETURNING id, name, price
+----
+1	pen	3
+2	book	16
+4	mug	9
+
+# 8. UPDATE ... FROM ... RETURNING
+statement ok
+CREATE TABLE ret_adj (
+    item_id INTEGER PRIMARY KEY,
+    delta INTEGER NOT NULL
+)
+
+statement ok
+INSERT INTO ret_adj (item_id, delta) VALUES (3, 4), (6, 3)
+
+query ITI rowsort
+UPDATE ret_items i
+SET qty = i.qty + a.delta
+FROM ret_adj a
+WHERE i.id = a.item_id
+RETURNING i.id, i.name, i.qty
+----
+3	lamp	5
+6	bag	5
+
+# 9. DELETE ... RETURNING single row
+query IT
+DELETE FROM ret_items
+WHERE id = 5
+RETURNING id, name
+----
+5	tape
+
+# 10. DELETE ... RETURNING matching zero rows returns empty result set
+query I
+DELETE FROM ret_items
+WHERE id = 5
+RETURNING id
+----
+
+# 11. DELETE ... USING ... RETURNING
+statement ok
+CREATE TABLE ret_drop (item_id INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO ret_drop (item_id) VALUES (4), (6)
+
+query ITI rowsort
+DELETE FROM ret_items i
+USING ret_drop d
+WHERE i.id = d.item_id
+RETURNING i.id, i.name, i.qty
+----
+4	mug	5
+6	bag	5
+
+# 12. Data-modifying CTE: INSERT ... RETURNING feeding SELECT
+query ITI
+WITH inserted AS (
+    INSERT INTO ret_items (id, name, qty, price)
+    VALUES (7, 'clip', 20, 1), (8, 'pad', 6, 4)
+    RETURNING id, name, qty * price AS total
+)
+SELECT id, name, total FROM inserted ORDER BY id
+----
+7	clip	20
+8	pad	24
+
+# 13. Data-modifying CTE: UPDATE ... RETURNING aggregated
+query II
+WITH updated AS (
+    UPDATE ret_items
+    SET price = price + 2
+    WHERE id IN (7, 8)
+    RETURNING id, price
+)
+SELECT COUNT(*), SUM(price) FROM updated
+----
+2	9
+
+# 14. DELETE ... RETURNING followed by INSERT ... SELECT ... RETURNING
+statement ok
+CREATE TABLE ret_archive (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL
+)
+
+query IT rowsort
+DELETE FROM ret_items
+WHERE id IN (7, 8)
+RETURNING id, name
+----
+7	clip
+8	pad
+
+query IT rowsort
+INSERT INTO ret_archive (id, name) VALUES (7, 'clip'), (8, 'pad')
+RETURNING id, name
+----
+7	clip
+8	pad
+
+query IT rowsort
+SELECT id, name FROM ret_archive
+----
+7	clip
+8	pad
+
+# 15. Verify final table state after all RETURNING operations
+query ITII
+SELECT id, name, qty, price
+FROM ret_items
+ORDER BY id
+----
+1	pen	15	3
+2	book	5	16
+3	lamp	5	40
+
+# 16. RETURNING with literal constant, NULL, and CASE expression
+query ITT
+UPDATE ret_items
+SET qty = qty - 1
+WHERE id = 1
+RETURNING id, CASE WHEN qty > 10 THEN 'many' ELSE 'few' END, NULL
+----
+1	many	NULL
+
+# 17. INSERT ... SELECT ... RETURNING
+query ITI rowsort
+INSERT INTO ret_items (id, name, qty, price)
+SELECT id + 10, name || '_copy', 1, 5
+FROM ret_archive
+RETURNING id, name, qty
+----
+17	clip_copy	1
+18	pad_copy	1
+
+# 18. DELETE with LIMIT-free subquery predicate RETURNING ordered via CTE
+query IT
+WITH gone AS (
+    DELETE FROM ret_items
+    WHERE id >= 10
+    RETURNING id, name
+)
+SELECT id, name FROM gone ORDER BY id DESC
+----
+18	pad_copy
+17	clip_copy
+
+# 19. INSERT with DEFAULT column value returned by RETURNING
+statement ok
+CREATE TABLE ret_def (
+    id INTEGER PRIMARY KEY,
+    tag TEXT NOT NULL DEFAULT 'auto',
+    note TEXT
+)
+
+query ITT
+INSERT INTO ret_def (id) VALUES (1) RETURNING id, tag, note
+----
+1	auto	NULL
+
+# 20. RETURNING inside explicit transaction rolled back leaves table unchanged
+statement ok
+BEGIN
+
+query IT
+INSERT INTO ret_def (id, tag) VALUES (2, 'temp') RETURNING id, tag
+----
+2	temp
+
+statement ok
+ROLLBACK
+
+query I
+SELECT COUNT(*) FROM ret_def
+----
+1
