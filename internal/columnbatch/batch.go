@@ -13,7 +13,8 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"sync"
+
+	"github.com/thesyncim/vibedb/internal/memlife"
 )
 
 const (
@@ -118,10 +119,12 @@ func UnpackRef(ref uint64) (off, length int) {
 // Null bitset convention: bit (row & 63) of Nulls[row >> 6] is 1 when row is
 // NULL and 0 when row is valid (non-null).
 type Column struct {
-	Name  string
-	Type  ColType
-	Scale int8
-	Rows  int
+	Name     string
+	Type     ColType
+	Scale    int8
+	hasNulls bool // Maintained on write or recomputed by RefreshNullState.
+	borrowed bool // A view must detach its buffers before reuse.
+	Rows     int
 
 	// Nulls is a 64-row-per-word bitset (1 = NULL, 0 = valid).
 	// Length is always NullWords(Rows).
@@ -137,10 +140,6 @@ type Column struct {
 	DictCodes []uint32  // TypeBytes (EncDict/EncConst): per-row dictionary code in [0, len(DictRefs))
 	Kinds     []uint8   // TypeDynamic: DynamicKind per row
 	Words     []uint64  // TypeDynamic: inline value or packed Ref per row
-
-	// hasNulls is true if any bit in Nulls is set. Maintained on write and
-	// recomputable via RefreshNullState.
-	hasNulls bool
 }
 
 // HasDict reports whether c carries a valid per-batch byte dictionary aligned
@@ -163,8 +162,16 @@ func NullWords(n int) int {
 	return (n + 63) >> 6
 }
 
-// Reset clears the column's row count while retaining all backing slice
-// capacities for zero-allocation reuse.
+// detachView ends the borrow when a batch is reset, reconfigured or decoded
+// into. The next writer must never reuse the previous caller's buffers.
+func (c *Column) detachView() {
+	if c.borrowed {
+		*c = Column{Name: c.Name, Type: c.Type, Scale: c.Scale}
+	}
+}
+
+// Reset clears rows and retains backing capacities, including the storage of
+// an active view. Init or reset the owning batch to detach a view.
 func (c *Column) Reset() {
 	c.Rows = 0
 	c.hasNulls = false
@@ -183,6 +190,7 @@ func (c *Column) Reset() {
 // Init configures the column metadata and resets its row data while preserving
 // backing capacities.
 func (c *Column) Init(spec ColSpec) {
+	c.detachView()
 	c.Name = spec.Name
 	c.Type = spec.Type
 	c.Scale = spec.Scale
@@ -512,9 +520,10 @@ func (c *Column) ViewInt64(vals []int64, nulls []uint64, hasNulls bool) {
 	c.Type = TypeInt64
 	c.Scale = 0
 	c.Rows = len(vals)
-	c.I64 = vals
-	c.Nulls = nulls
+	c.I64 = vals[:len(vals):len(vals)]
+	c.Nulls = nulls[:len(nulls):len(nulls)]
 	c.hasNulls = hasNulls
+	c.borrowed = true
 }
 
 // ViewFloat64 configures c as a zero-copy TypeFloat64 view over vals and an
@@ -527,9 +536,10 @@ func (c *Column) ViewFloat64(vals []float64, nulls []uint64, hasNulls bool) {
 	c.Type = TypeFloat64
 	c.Scale = 0
 	c.Rows = len(vals)
-	c.F64 = vals
-	c.Nulls = nulls
+	c.F64 = vals[:len(vals):len(vals)]
+	c.Nulls = nulls[:len(nulls):len(nulls)]
 	c.hasNulls = hasNulls
+	c.borrowed = true
 }
 
 // resizeNulls resizes Nulls to NullWords(rows) without allocating if capacity suffices.
@@ -642,23 +652,24 @@ func (b *Batch) resizeDictIndices(rows int) []uint32 {
 	return b.dictIndices
 }
 
-// Full scans and point reads need no selection storage. SetSel borrows
-// the caller's vector, which must not escape to the next pool user.
-var batchPool = sync.Pool{New: func() any { return new(Batch) }}
+// Retain up to 64 columns and 4 MiB of owned payload across all columns
+// and decoder buffers. ResetWorkspace also handles hidden columns.
+const batchPoolMaxBytes = 4 << 20
+
+var batchPool = memlife.NewPool(nil, (*Batch).resetForPool)
+
+func (b *Batch) resetForPool() bool {
+	b.ResetWorkspace(batchPoolMaxBytes, false)
+	return true
+}
 
 // GetBatch acquires a reset Batch from the package pool.
 func GetBatch() *Batch {
-	b := batchPool.Get().(*Batch)
-	b.Reset()
-	return b
+	return batchPool.Get()
 }
 
-// PutBatch returns a Batch to the package pool after resetting its row state.
+// PutBatch releases the batch, including any selection and borrowed views.
 func PutBatch(b *Batch) {
-	if b == nil {
-		return
-	}
-	b.Reset()
 	batchPool.Put(b)
 }
 
@@ -668,6 +679,7 @@ func (b *Batch) Reset() {
 	b.Rows = 0
 	b.ClearSel()
 	for i := range b.Cols {
+		b.Cols[i].detachView()
 		b.Cols[i].Reset()
 	}
 }
@@ -732,7 +744,7 @@ func (b *Batch) ActiveSel() []uint16 {
 
 // SetSel borrows the active selection vector until the batch is reset or cleared.
 func (b *Batch) SetSel(sel []uint16) {
-	b.Sel = sel
+	b.Sel = sel[:len(sel):len(sel)]
 	b.HasSel = true
 }
 
@@ -765,383 +777,6 @@ func (b *Batch) ResetSchemaFrom(src *Batch) {
 	}
 	for i := range n {
 		sc := &src.Cols[i]
-		dc := &b.Cols[i]
-		dc.Name = sc.Name
-		dc.Type = sc.Type
-		dc.Scale = sc.Scale
-		dc.Reset()
+		b.Cols[i].Init(ColSpec{Name: sc.Name, Type: sc.Type, Scale: sc.Scale})
 	}
-}
-
-// AppendFrom appends row from src into c. c and src must share the same ColType.
-func (c *Column) AppendFrom(src *Column, row int) error {
-	if src == nil || row < 0 || row >= src.Rows || c.Type != src.Type {
-		return ErrInvalidColumn
-	}
-	if c.Rows >= MaxBatchRows {
-		return ErrBoundsExceeded
-	}
-	if src.IsNull(row) {
-		c.AppendNull()
-		return nil
-	}
-	switch c.Type {
-	case TypeInt64, TypeDecimal:
-		c.AppendInt64(src.I64[row])
-	case TypeFloat64:
-		c.AppendFloat64(src.F64[row])
-	case TypeBool:
-		c.AppendBool(src.Bool(row))
-	case TypeBytes:
-		c.AppendBytes(src.Bytes(row))
-	case TypeDynamic:
-		switch src.DynamicKindAt(row) {
-		case DynNull:
-			c.AppendNull()
-		case DynBool:
-			c.AppendDynamicBool(src.DynamicBool(row))
-		case DynInt64:
-			c.AppendDynamicInt64(src.DynamicInt64(row))
-		case DynFloat64:
-			c.AppendDynamicFloat64(src.DynamicFloat64(row))
-		case DynBytes:
-			c.AppendDynamicBytes(src.DynamicBytes(row))
-		case DynJSON:
-			c.AppendDynamicJSON(src.DynamicBytes(row))
-		default:
-			return ErrInvalidColumn
-		}
-	default:
-		return ErrInvalidColumn
-	}
-	return nil
-}
-
-// AppendRowFrom appends row from src into b. b must already be initialized with
-// the same column count and types as src. Validation is performed upfront so an
-// error never leaves b partially mutated.
-func (b *Batch) AppendRowFrom(src *Batch, row int) error {
-	return b.appendRowFrom(src, row, false)
-}
-
-// AppendRowForEncoding copies a typed row into encoder scratch. Equal byte
-// cells may share an arena range within the destination.
-func (b *Batch) AppendRowForEncoding(src *Batch, row int) error {
-	return b.appendRowFrom(src, row, true)
-}
-
-func (b *Batch) appendRowFrom(src *Batch, row int, encoding bool) error {
-	if b == nil || src == nil || row < 0 || row >= src.Rows || len(b.Cols) != len(src.Cols) {
-		return ErrInvalidBatch
-	}
-	if b.Rows >= MaxBatchRows {
-		return ErrBoundsExceeded
-	}
-	for i := range b.Cols {
-		if b.Cols[i].Type != src.Cols[i].Type || row >= src.Cols[i].Rows {
-			return ErrInvalidColumn
-		}
-		if b.Cols[i].Rows >= MaxBatchRows {
-			return ErrBoundsExceeded
-		}
-		if src.Cols[i].Type == TypeDynamic && !src.Cols[i].IsNull(row) {
-			if !src.Cols[i].DynamicKindAt(row).Valid() {
-				return ErrInvalidColumn
-			}
-		}
-	}
-	for i := range b.Cols {
-		if encoding && src.Cols[i].Type == TypeBytes && !src.Cols[i].IsNull(row) {
-			b.Cols[i].AppendBytesForEncoding(src.Cols[i].Bytes(row))
-			continue
-		}
-		if err := b.Cols[i].AppendFrom(&src.Cols[i], row); err != nil {
-			return err
-		}
-	}
-	b.Rows++
-	return nil
-}
-
-// ExtractRowInto resets dst to b's schema and copies a single row into dst.
-func (b *Batch) ExtractRowInto(dst *Batch, row int) error {
-	if b == nil || dst == nil || row < 0 || row >= b.Rows {
-		return ErrInvalidBatch
-	}
-	dst.ResetSchemaFrom(b)
-	return dst.AppendRowFrom(b, row)
-}
-
-// SliceRowsInto resets dst to b's schema and copies rows [start, end) into dst.
-func (b *Batch) SliceRowsInto(dst *Batch, start, end int) error {
-	if b == nil || dst == nil || b == dst || start < 0 || end < start || end > b.Rows {
-		return ErrInvalidBatch
-	}
-	n := end - start
-	if n > MaxBatchRows {
-		return ErrBoundsExceeded
-	}
-	dst.ResetSchemaFrom(b)
-	if n == 0 {
-		return nil
-	}
-	if n == 1 {
-		return dst.AppendRowFrom(b, start)
-	}
-	for i := range b.Cols {
-		if err := dst.Cols[i].copyRange(&b.Cols[i], start, end); err != nil {
-			dst.Reset()
-			return err
-		}
-	}
-	dst.Rows = n
-	return nil
-}
-
-// Fixed-width vectors can move as a contiguous range. Use AppendFrom for
-// nullable columns to canonicalize null payloads, and for variable-width
-// cells to relocate references into the destination's own arena.
-func (c *Column) copyRange(src *Column, start, end int) error {
-	if end > src.Rows {
-		return ErrInvalidColumn
-	}
-	if !src.HasNulls() {
-		switch src.Type {
-		case TypeInt64, TypeDecimal:
-			if len(src.I64) < end {
-				return ErrInvalidColumn
-			}
-			c.I64 = append(c.I64, src.I64[start:end]...)
-		case TypeFloat64:
-			if len(src.F64) < end {
-				return ErrInvalidColumn
-			}
-			c.F64 = append(c.F64, src.F64[start:end]...)
-		case TypeBool:
-			if len(src.Bools) < NullWords(end) {
-				return ErrInvalidColumn
-			}
-			c.Bools = appendBitRange(c.Bools, src.Bools, start, end)
-		default:
-			return c.copyCells(src, start, end)
-		}
-		c.Rows = end - start
-		c.Nulls = append(c.Nulls, make([]uint64, NullWords(c.Rows))...)
-		return nil
-	}
-	return c.copyCells(src, start, end)
-}
-
-func (c *Column) copyCells(src *Column, start, end int) error {
-	for r := start; r < end; r++ {
-		if err := c.AppendFrom(src, r); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// Rebase a physical boolean window to bit zero. Never copy padding bits
-// into the next row appended to a reused batch.
-func appendBitRange(dst, src []uint64, start, end int) []uint64 {
-	shift := uint(start) & 63
-	words := src[start>>6 : NullWords(end)]
-	n := end - start
-	if shift == 0 {
-		dst = append(dst, words...)
-	} else {
-		for i := 0; i < NullWords(n); i++ {
-			v := words[i] >> shift
-			if i+1 < len(words) {
-				v |= words[i+1] << (64 - shift)
-			}
-			dst = append(dst, v)
-		}
-	}
-	if tail := uint(n) & 63; tail != 0 {
-		dst[len(dst)-1] &= (uint64(1) << tail) - 1
-	}
-	return dst
-}
-
-// WideBatch holds up to MaxWideStripeRows rows across multiple Columns for
-// cold columnar extent encoding via EncodeWideStripe. Standard Batch remains
-// capped at MaxBatchRows (4096) for L1/L2 cache residency and uint16 selection vectors.
-type WideBatch struct {
-	Cols []Column
-	Rows int
-}
-
-// Reset clears row counts on all columns while retaining backing capacities.
-func (w *WideBatch) Reset() {
-	w.Rows = 0
-	for i := range w.Cols {
-		w.Cols[i].Reset()
-	}
-}
-
-// ResetSchema configures w to match specs while reusing column buffers.
-func (w *WideBatch) ResetSchema(specs ...ColSpec) {
-	w.Rows = 0
-	n := len(specs)
-	if cap(w.Cols) >= n {
-		w.Cols = w.Cols[:n]
-	} else {
-		old := w.Cols
-		w.Cols = make([]Column, n)
-		copy(w.Cols, old)
-	}
-	for i, spec := range specs {
-		w.Cols[i].Init(spec)
-	}
-}
-
-// ViewInt64Wide configures c as a zero-copy TypeInt64 view of up to MaxWideStripeRows.
-func (c *Column) ViewInt64Wide(vals []int64, nulls []uint64, hasNulls bool) {
-	if len(vals) > MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	c.Type = TypeInt64
-	c.Scale = 0
-	c.Rows = len(vals)
-	c.I64 = vals
-	c.Nulls = nulls
-	c.hasNulls = hasNulls
-}
-
-// ViewFloat64Wide configures c as a zero-copy TypeFloat64 view of up to MaxWideStripeRows.
-func (c *Column) ViewFloat64Wide(vals []float64, nulls []uint64, hasNulls bool) {
-	if len(vals) > MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	c.Type = TypeFloat64
-	c.Scale = 0
-	c.Rows = len(vals)
-	c.F64 = vals
-	c.Nulls = nulls
-	c.hasNulls = hasNulls
-}
-
-// ViewBoolWide configures c as a zero-copy TypeBool view of up to MaxWideStripeRows.
-func (c *Column) ViewBoolWide(bools []uint64, rows int, nulls []uint64, hasNulls bool) {
-	if rows < 0 || rows > MaxWideStripeRows || len(bools) < NullWords(rows) {
-		panic("columnbatch: wide stripe bool view invalid")
-	}
-	c.Type = TypeBool
-	c.Scale = 0
-	c.Rows = rows
-	c.Bools = bools
-	c.Nulls = nulls
-	c.hasNulls = hasNulls
-}
-
-// ViewBytesWide configures c as a zero-copy TypeBytes view of up to MaxWideStripeRows.
-func (c *Column) ViewBytesWide(refs []uint64, arena []byte, nulls []uint64, hasNulls bool) {
-	if len(refs) > MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	c.Type = TypeBytes
-	c.Scale = 0
-	c.Rows = len(refs)
-	c.Refs = refs
-	c.Arena = arena
-	c.Nulls = nulls
-	c.hasNulls = hasNulls
-}
-
-// AppendWideNull appends a NULL entry up to MaxWideStripeRows.
-func (c *Column) AppendWideNull() {
-	row := c.Rows
-	if row >= MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	c.growNullBit(row)
-	c.Nulls[row>>6] |= uint64(1) << (uint(row) & 63)
-	c.hasNulls = true
-	switch c.Type {
-	case TypeInt64, TypeDecimal:
-		c.I64 = append(c.I64, 0)
-	case TypeFloat64:
-		c.F64 = append(c.F64, 0)
-	case TypeBool:
-		c.growBoolBit(row)
-		c.Bools[row>>6] &^= uint64(1) << (uint(row) & 63)
-	case TypeBytes:
-		c.Refs = append(c.Refs, 0)
-	case TypeDynamic:
-		c.Kinds = append(c.Kinds, uint8(DynNull))
-		c.Words = append(c.Words, 0)
-	}
-	c.Rows++
-}
-
-// AppendWideInt64 appends a non-null int64 value up to MaxWideStripeRows.
-func (c *Column) AppendWideInt64(v int64) {
-	row := c.Rows
-	if row >= MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	c.growNullBit(row)
-	c.I64 = append(c.I64, v)
-	c.Rows++
-}
-
-// AppendWideFloat64 appends a non-null float64 value up to MaxWideStripeRows.
-func (c *Column) AppendWideFloat64(v float64) {
-	row := c.Rows
-	if row >= MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	c.growNullBit(row)
-	c.F64 = append(c.F64, v)
-	c.Rows++
-}
-
-// AppendWideBool appends a non-null bool value up to MaxWideStripeRows.
-func (c *Column) AppendWideBool(v bool) {
-	row := c.Rows
-	if row >= MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	c.growNullBit(row)
-	c.growBoolBit(row)
-	bit := uint64(1) << (uint(row) & 63)
-	if v {
-		c.Bools[row>>6] |= bit
-	} else {
-		c.Bools[row>>6] &^= bit
-	}
-	c.Rows++
-}
-
-// AppendWideBytes appends a non-null byte slice up to MaxWideStripeRows.
-func (c *Column) AppendWideBytes(v []byte) {
-	row := c.Rows
-	if row >= MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	if len(v) > MaxCellLen {
-		panic("columnbatch: cell exceeds MaxCellLen")
-	}
-	c.growNullBit(row)
-	off := len(c.Arena)
-	c.Arena = append(c.Arena, v...)
-	c.Refs = append(c.Refs, PackRef(off, len(v)))
-	c.Rows++
-}
-
-// AppendWideString appends a non-null string up to MaxWideStripeRows.
-func (c *Column) AppendWideString(s string) {
-	row := c.Rows
-	if row >= MaxWideStripeRows {
-		panic("columnbatch: wide stripe row limit exceeded")
-	}
-	if len(s) > MaxCellLen {
-		panic("columnbatch: cell exceeds MaxCellLen")
-	}
-	c.growNullBit(row)
-	off := len(c.Arena)
-	c.Arena = append(c.Arena, s...)
-	c.Refs = append(c.Refs, PackRef(off, len(s)))
-	c.Rows++
 }

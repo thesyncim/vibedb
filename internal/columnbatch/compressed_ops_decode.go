@@ -28,13 +28,8 @@ func DecodeSelectedRowsInto(
 	if err != nil {
 		return err
 	}
-	for i := range sel {
-		if sel[i] >= uint32(numRows) {
-			return ErrBoundsExceeded
-		}
-		if i > 0 && sel[i] < sel[i-1] {
-			return ErrBoundsExceeded
-		}
+	if err := validateSelection(sel, numRows); err != nil {
+		return err
 	}
 	outCols, err := projectionSize(projCols, numCols)
 	if err != nil {
@@ -46,8 +41,13 @@ func DecodeSelectedRowsInto(
 		return err
 	}
 
+	dst.prepareDecode(len(sel), outCols)
+	return dst.decodeSelection(src, spans, numRows, sel, projCols, sc)
+}
+
+func (dst *Batch) decodeSelection(src []byte, spans []stripeColSpan, numRows int, sel []uint32, projCols []int, sc *CompressedOpScratch) error {
 	nSel := len(sel)
-	dst.prepareDecode(nSel, outCols)
+	outCols := len(dst.Cols)
 	for i := range outCols {
 		idx := i
 		if projCols != nil {
@@ -725,4 +725,13 @@ func DecodeWideStripeChunkWithScratchInto(
 		return DecodeWideStripeChunkInto(dst, src, rowStart, rowCount, cols)
 	}
 	return dst.decodeWideChunk(src, rowStart, rowCount, cols, &sc.wideBatch, &sc.wideCol)
+}
+
+func validateSelection(sel []uint32, rows int) error {
+	for i, r := range sel {
+		if r >= uint32(rows) || i > 0 && r < sel[i-1] {
+			return ErrBoundsExceeded
+		}
+	}
+	return nil
 }

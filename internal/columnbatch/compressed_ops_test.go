@@ -1428,3 +1428,61 @@ func TestCompressedOpsNewFastPaths(t *testing.T) {
 		t.Fatalf("BW8 Dict SemiJoin warm allocs = %.2f, want 0", allocs)
 	}
 }
+
+func TestTimeBucketDoDNullBeforeALPException(t *testing.T) {
+	// The first DoD block visits row 15 (NULL timestamp) before row 10.
+	// Both floats are exceptions and belong to separate buckets.
+	var b Batch
+	b.ResetSchema(ColSpec{Type: TypeInt64}, ColSpec{Type: TypeFloat64})
+	const early, late = 9999.123456789123, -8888.123456789123
+	ts := int64(1_700_000_000)
+	for i := range MaxBatchRows {
+		if i%512 == 0 {
+			ts += 1_000_000
+		}
+		ts += 10 + int64(i%5)
+		if i == 15 {
+			b.Cols[0].AppendNull()
+		} else {
+			b.Cols[0].AppendInt64(ts)
+		}
+		v := float64(i%500) * 0.25
+		switch i {
+		case 10:
+			v = early
+		case 15:
+			v = late
+		}
+		b.Cols[1].AppendFloat64(v)
+	}
+	b.Rows = MaxBatchRows
+	stripe, err := EncodeBatch(nil, &b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var encs [2]Encoding
+	if err := StripeColEncodings(stripe, []int{0, 1}, encs[:]); err != nil || encs != [2]Encoding{EncDoD, EncALP} {
+		t.Fatalf("unexpected encodings %v, err %v", encs, err)
+	}
+	specs := []TimeBucketAggSpec{{Col: 1, Op: TimeBucketAggSum}}
+	var dst TimeBucketDictResult
+	var sc CompressedOpScratch
+	for _, sel := range [][]uint32{{10, 15}, {10}, {15}} {
+		ok, err := AggregateEncodedTimeBucketDict(stripe, 0, 60_000, true, -1, specs, sel, true, &dst, &sc)
+		if err != nil || !ok || len(dst.Keys) != len(sel) {
+			t.Fatalf("selection %v got %d groups, ok %v, err %v", sel, len(dst.Keys), ok, err)
+		}
+		for i, k := range dst.Keys {
+			want := early
+			if k.BucketNull {
+				want = late
+			}
+			if dst.Aggs[i].Count != 1 || dst.Aggs[i].SumF64 != want {
+				t.Fatalf("bucket %+v got %+v, want %v", k, dst.Aggs[i], want)
+			}
+		}
+		if dst.aggCols[0].data != nil || dst.aggALPMeta[0].excIdx != nil {
+			t.Fatal("result retained borrowed stripe data")
+		}
+	}
+}

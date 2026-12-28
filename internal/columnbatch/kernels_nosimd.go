@@ -2,24 +2,24 @@
 
 package columnbatch
 
-func filterInt64Dense(op CompareOp, col *Column, target int64, selOut []uint16) []uint16 {
-	return filterInt64DenseScalar(op, col, target, selOut)
+func (col *Column) filterInt64Dense(op CompareOp, target int64, selOut []uint16) []uint16 {
+	return col.filterInt64DenseScalar(op, target, selOut)
 }
 
-func filterFloat64Dense(op CompareOp, col *Column, target float64, selOut []uint16) []uint16 {
-	return filterFloat64DenseScalar(op, col, target, selOut)
+func (col *Column) filterFloat64Dense(op CompareOp, target float64, selOut []uint16) []uint16 {
+	return col.filterFloat64DenseScalar(op, target, selOut)
 }
 
-func sumInt64Dense(col *Column) (sum int64, count int64, overflow bool) {
-	return sumInt64DenseScalar(col)
+func (col *Column) sumInt64Dense() (sum int64, count int64, overflow bool) {
+	return col.sumInt64DenseScalar()
 }
 
-func minMaxInt64Dense(col *Column) (minVal, maxVal int64, count int64) {
-	return minMaxInt64DenseScalar(col)
+func (col *Column) minMaxInt64Dense() (minVal, maxVal int64, count int64) {
+	return col.minMaxInt64DenseScalar()
 }
 
-func sumFloat64Dense(col *Column) (sum float64, count int64) {
-	return sumFloat64DenseScalar(col)
+func (col *Column) sumFloat64Dense() (sum float64, count int64) {
+	return col.sumFloat64DenseScalar()
 }
 
 func hashInt64DenseSIMD(vals []int64, hashesOut []uint64) {
@@ -34,20 +34,20 @@ func filterBitsetDense(words []uint64, rows int, invertBits bool, selOut []uint1
 	return filterBitsetDenseScalar(words, rows, invertBits, selOut)
 }
 
-func filterDictCodeSingleDense(col *Column, code uint32, selOut []uint16) []uint16 {
-	return filterDictCodeSingleDenseScalar(col, code, selOut)
+func (col *Column) filterDictCodeSingleDense(code uint32, selOut []uint16) []uint16 {
+	return col.filterDictCodeSingleDenseScalar(code, selOut)
 }
 
-func filterDictCodeDualDense(col *Column, c0, c1 uint32, selOut []uint16) []uint16 {
-	return filterDictCodeDualDenseScalar(col, c0, c1, selOut)
+func (col *Column) filterDictCodeDualDense(c0, c1 uint32, selOut []uint16) []uint16 {
+	return col.filterDictCodeDualDenseScalar(c0, c1, selOut)
 }
 
-func filterDictCodeRangeDense(col *Column, lo, hi uint32, selOut []uint16) []uint16 {
-	return filterDictCodeRangeDenseScalar(col, lo, hi, selOut)
+func (col *Column) filterDictCodeRangeDense(lo, hi uint32, selOut []uint16) []uint16 {
+	return col.filterDictCodeRangeDenseScalar(lo, hi, selOut)
 }
 
-func filterDictCodeIn4Dense(col *Column, c0, c1, c2, c3 uint32, selOut []uint16) []uint16 {
-	return filterDictCodeIn4DenseScalar(col, c0, c1, c2, c3, selOut)
+func (col *Column) filterDictCodeIn4Dense(c0, c1, c2, c3 uint32, selOut []uint16) []uint16 {
+	return col.filterDictCodeIn4DenseScalar(c0, c1, c2, c3, selOut)
 }
 
 func sumInt64ByDictBitsetDense(codes []uint32, vals []int64, mask []uint64) (sum int64, count int64, overflow bool) {

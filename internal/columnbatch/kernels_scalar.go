@@ -14,7 +14,7 @@ func addInt64Checked(a, b int64) (int64, bool) {
 	return sum, false
 }
 
-func filterInt64DenseScalar(op CompareOp, col *Column, target int64, selOut []uint16) []uint16 {
+func (col *Column) filterInt64DenseScalar(op CompareOp, target int64, selOut []uint16) []uint16 {
 	vals := col.I64[:col.Rows]
 	n := len(vals)
 	if n == 0 {
@@ -270,7 +270,7 @@ func filterInt64DenseScalar(op CompareOp, col *Column, target int64, selOut []ui
 	return dst[:pos]
 }
 
-func filterInt64SelScalar(op CompareOp, col *Column, target int64, selIn, selOut []uint16) []uint16 {
+func (col *Column) filterInt64SelScalar(op CompareOp, target int64, selIn, selOut []uint16) []uint16 {
 	out := selOut[:0]
 	vals := col.I64
 	if !col.hasNulls {
@@ -357,7 +357,7 @@ func filterInt64SelScalar(op CompareOp, col *Column, target int64, selIn, selOut
 	return out
 }
 
-func filterFloat64DenseScalar(op CompareOp, col *Column, target float64, selOut []uint16) []uint16 {
+func (col *Column) filterFloat64DenseScalar(op CompareOp, target float64, selOut []uint16) []uint16 {
 	out := selOut[:0]
 	vals := col.F64[:col.Rows]
 	if !col.hasNulls {
@@ -444,7 +444,7 @@ func filterFloat64DenseScalar(op CompareOp, col *Column, target float64, selOut 
 	return out
 }
 
-func filterFloat64SelScalar(op CompareOp, col *Column, target float64, selIn, selOut []uint16) []uint16 {
+func (col *Column) filterFloat64SelScalar(op CompareOp, target float64, selIn, selOut []uint16) []uint16 {
 	out := selOut[:0]
 	vals := col.F64
 	if !col.hasNulls {
@@ -531,7 +531,7 @@ func filterFloat64SelScalar(op CompareOp, col *Column, target float64, selIn, se
 	return out
 }
 
-func sumInt64DenseScalar(col *Column) (sum int64, count int64, overflow bool) {
+func (col *Column) sumInt64DenseScalar() (sum int64, count int64, overflow bool) {
 	vals := col.I64[:col.Rows]
 	n := len(vals)
 	if !col.hasNulls {
@@ -587,7 +587,7 @@ func sumInt64DenseScalar(col *Column) (sum int64, count int64, overflow bool) {
 	return sum, count, false
 }
 
-func sumInt64SelScalar(col *Column, sel []uint16) (sum int64, count int64, overflow bool) {
+func (col *Column) sumInt64SelScalar(sel []uint16) (sum int64, count int64, overflow bool) {
 	vals := col.I64
 	if !col.hasNulls {
 		for _, r := range sel {
@@ -615,7 +615,7 @@ func sumInt64SelScalar(col *Column, sel []uint16) (sum int64, count int64, overf
 	return sum, count, false
 }
 
-func minMaxInt64DenseScalar(col *Column) (minVal, maxVal int64, count int64) {
+func (col *Column) minMaxInt64DenseScalar() (minVal, maxVal int64, count int64) {
 	vals := col.I64[:col.Rows]
 	if !col.hasNulls {
 		n := len(vals)
@@ -700,7 +700,7 @@ func minMaxInt64DenseScalar(col *Column) (minVal, maxVal int64, count int64) {
 	return minVal, maxVal, count
 }
 
-func minMaxInt64SelScalar(col *Column, sel []uint16) (minVal, maxVal int64, count int64) {
+func (col *Column) minMaxInt64SelScalar(sel []uint16) (minVal, maxVal int64, count int64) {
 	vals := col.I64
 	minVal = math.MaxInt64
 	maxVal = math.MinInt64
@@ -740,7 +740,7 @@ func minMaxInt64SelScalar(col *Column, sel []uint16) (minVal, maxVal int64, coun
 	return minVal, maxVal, count
 }
 
-func sumFloat64DenseScalar(col *Column) (sum float64, count int64) {
+func (col *Column) sumFloat64DenseScalar() (sum float64, count int64) {
 	vals := col.F64[:col.Rows]
 	if !col.hasNulls {
 		var s0, s1, s2, s3 float64
@@ -770,7 +770,7 @@ func sumFloat64DenseScalar(col *Column) (sum float64, count int64) {
 	return sum, count
 }
 
-func sumFloat64SelScalar(col *Column, sel []uint16) (sum float64, count int64) {
+func (col *Column) sumFloat64SelScalar(sel []uint16) (sum float64, count int64) {
 	vals := col.F64
 	if !col.hasNulls {
 		for _, r := range sel {

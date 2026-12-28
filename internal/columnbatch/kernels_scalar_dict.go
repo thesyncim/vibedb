@@ -1,6 +1,6 @@
 package columnbatch
 
-func filterDictCodeSingleDenseScalar(col *Column, code uint32, selOut []uint16) []uint16 {
+func (col *Column) filterDictCodeSingleDenseScalar(code uint32, selOut []uint16) []uint16 {
 	codes := col.DictCodes[:col.Rows]
 	n := len(codes)
 	if n == 0 {
@@ -59,7 +59,7 @@ func filterDictCodeSingleDenseScalar(col *Column, code uint32, selOut []uint16) 
 	return dst[:pos]
 }
 
-func filterDictCodeDualDenseScalar(col *Column, c0, c1 uint32, selOut []uint16) []uint16 {
+func (col *Column) filterDictCodeDualDenseScalar(c0, c1 uint32, selOut []uint16) []uint16 {
 	codes := col.DictCodes[:col.Rows]
 	n := len(codes)
 	if n == 0 {
@@ -119,7 +119,7 @@ func filterDictCodeDualDenseScalar(col *Column, c0, c1 uint32, selOut []uint16) 
 	return dst[:pos]
 }
 
-func filterDictCodeRangeDenseScalar(col *Column, lo, hi uint32, selOut []uint16) []uint16 {
+func (col *Column) filterDictCodeRangeDenseScalar(lo, hi uint32, selOut []uint16) []uint16 {
 	codes := col.DictCodes[:col.Rows]
 	n := len(codes)
 	if n == 0 {
@@ -179,7 +179,7 @@ func filterDictCodeRangeDenseScalar(col *Column, lo, hi uint32, selOut []uint16)
 	return dst[:pos]
 }
 
-func filterDictCodeIn4DenseScalar(col *Column, c0, c1, c2, c3 uint32, selOut []uint16) []uint16 {
+func (col *Column) filterDictCodeIn4DenseScalar(c0, c1, c2, c3 uint32, selOut []uint16) []uint16 {
 	codes := col.DictCodes[:col.Rows]
 	n := len(codes)
 	if n == 0 {

@@ -478,11 +478,11 @@ func TestFormulaDictionaryZeroAllocAndWireOrder(t *testing.T) {
 		'a', 'b', 'c', 0x64, 0x08,
 	}
 	var sc FormulaScratch
-	if tryEncodeStrDict(vals, len(vals), len(want), &sc) {
+	if sc.tryEncodeStrDict(vals, len(vals), len(want)) {
 		t.Fatal("dictionary must be strictly smaller than the current best")
 	}
 	if allocs := testing.AllocsPerRun(100, func() {
-		if !tryEncodeStrDict(vals, len(vals), len(want)+1, &sc) || !bytes.Equal(sc.trialBuf, want) {
+		if !sc.tryEncodeStrDict(vals, len(vals), len(want)+1) || !bytes.Equal(sc.trialBuf, want) {
 			t.Fatalf("got %x, want %x", sc.trialBuf, want)
 		}
 	}); allocs != 0 {
@@ -494,14 +494,14 @@ func TestFormulaDictionaryZeroAllocAndWireOrder(t *testing.T) {
 	for i := range full {
 		full[i] = binary.LittleEndian.AppendUint32(nil, uint32(i))
 	}
-	if tryEncodeStrDict(full, len(full), 1<<20, &sc) {
+	if sc.tryEncodeStrDict(full, len(full), 1<<20) {
 		t.Fatal("accepted oversized dictionary")
 	}
 	full[frlMaxDictStr] = full[0]
-	if !tryEncodeStrDict(full, len(full), 1<<20, &sc) {
+	if !sc.tryEncodeStrDict(full, len(full), 1<<20) {
 		t.Fatal("rejected duplicate at dictionary limit")
 	}
-	if !tryEncodeStrDict(vals, len(vals), len(want)+1, &sc) || !bytes.Equal(sc.trialBuf, want) {
+	if !sc.tryEncodeStrDict(vals, len(vals), len(want)+1) || !bytes.Equal(sc.trialBuf, want) {
 		t.Fatal("dictionary retained entries across scratch reuse")
 	}
 }

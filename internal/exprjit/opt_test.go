@@ -684,3 +684,49 @@ func BenchmarkInBitset64VsOrChain(b *testing.B) {
 		}
 	})
 }
+
+func TestPartialEvalModuloRange(t *testing.T) {
+	// Reducing x % 8 to x & 7 must keep the original mask as the upper bound.
+	mod := Unary(OpModConst, 0)
+	mod.Imm = 8
+	p := Program{
+		NumCols: 1, FilterNode: 3, ValueNode: -1, GroupCol: -1, Sink: SinkCount,
+		Nodes: []Node{ColRef(0), mod, ConstI64(3), Binary(OpEq, 1, 2)},
+	}
+	vp, err := VerifyIR(&p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		max  int64
+		want BlockStatus
+	}{{2, BlockSkip}, {15, BlockPartial}} {
+		_, status := vp.PartialEval([]ColRange{{Min: 0, Max: tc.max}})
+		if status != tc.want {
+			t.Fatalf("x %% 8 = 3 for x in [0,%d]: got %v, want %v", tc.max, status, tc.want)
+		}
+	}
+}
+
+func TestPartialEvalMaxOpsFallback(t *testing.T) {
+	// Lowering the modulo would need one extra constant in an already full DAG.
+	var nodes, dst [MaxOps]Node
+	nodes[0] = ColRef(0)
+	nodes[1] = Unary(OpModConst, 0)
+	nodes[1].Imm = 8
+	for i := 2; i < len(nodes); i++ {
+		nodes[i] = Binary(OpAdd, int32(i-1), 0)
+	}
+	p := Program{
+		Nodes: nodes[:], NumCols: 1, Sink: SinkSumI64,
+		FilterNode: -1, GroupCol: -1, ValueNode: MaxOps - 1,
+	}
+	vp, err := VerifyIR(&p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, status := PartialEvalInto(vp, []ColRange{{Min: 0, Max: 15}}, dst[:0])
+	if status != BlockPartial || got.ValueNode != p.ValueNode || !slices.Equal(got.Nodes, p.Nodes) || &got.Nodes[0] != &dst[0] {
+		t.Fatal("expected the original program in caller storage when expansion exceeds MaxOps")
+	}
+}

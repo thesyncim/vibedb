@@ -244,6 +244,7 @@ func TestAggregateEncodedTimeBucketDictRejectsInvalidSel(t *testing.T) {
 		sel  []uint32
 	}{
 		{"oob", []uint32{0, 8}},
+		{"overflows-int32", []uint32{^uint32(0)}},
 		{"unsorted", []uint32{3, 1}},
 	} {
 		if _, err := AggregateEncodedTimeBucketDict(stripe, 0, 100, false, 1, specs, tc.sel, true, &res, &sc); !errors.Is(err, ErrBoundsExceeded) {

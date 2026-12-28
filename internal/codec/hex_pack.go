@@ -25,15 +25,15 @@ var ErrHexPackCorrupt = errors.New("codec: corrupt HXP1 hex-pack frame")
 // Safe for concurrent read-only use.
 type HexPackFrame struct {
 	body        []byte
-	flags       uint8
-	rowCount    uint32
-	fixedLen    uint16 // full decoded byte length when fixed-length
-	hexLen      uint16 // hex nibble count per row when fixed-length
+	digitsTable string
 	dashMask    uint64 // bit i == 1 means decoded position i is '-'
+	rowCount    uint32
 	offsOff     uint32
 	dataOff     uint32
 	dataLen     uint32
-	digitsTable string
+	fixedLen    uint16 // full decoded byte length when fixed-length
+	hexLen      uint16 // hex nibble count per row when fixed-length
+	flags       uint8
 }
 
 // RowCount returns the number of encoded rows.

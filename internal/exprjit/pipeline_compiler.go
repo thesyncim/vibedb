@@ -149,12 +149,12 @@ type PipelineResult struct {
 // when cache is nil or native execution is unavailable). Safe for concurrent
 // ExecInto calls using separate PipelineScratch instances per goroutine.
 type CompiledPipeline struct {
-	sink     PipelineSinkKind
 	vp       *VerifiedProgram
 	compiled *CompiledProgram // nil when compiled with cache == nil (portable fallback)
+	wireCols []PipelineWireCol
 	topK     int
 	minGroup int
-	wireCols []PipelineWireCol
+	sink     PipelineSinkKind
 	hasWire  bool
 }
 
@@ -219,26 +219,28 @@ func CompilePipeline(cache *CodeCache, spec PipelineSpec) (*CompiledPipeline, er
 		Sink:       irSink,
 	}
 
+	return cache.compilePipeline(&prog, &spec, wireCols)
+}
+
+// A nil cache selects the interpreter.
+func (cache *CodeCache) compilePipeline(prog *Program, spec *PipelineSpec, wireCols []PipelineWireCol) (*CompiledPipeline, error) {
 	var (
 		vp       *VerifiedProgram
 		compiled *CompiledProgram
 		err      error
 	)
 	if cache != nil {
-		compiled, err = cache.Compile(&prog)
+		compiled, err = cache.Compile(prog)
 		if err != nil {
 			return nil, err
 		}
-		vp, err = VerifyIR(&prog)
-		if err != nil {
+	}
+	vp, err = VerifyIR(prog)
+	if err != nil {
+		if compiled != nil {
 			compiled.Release()
-			return nil, err
 		}
-	} else {
-		vp, err = VerifyIR(&prog)
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 
 	return &CompiledPipeline{
@@ -389,7 +391,7 @@ func (cp *CompiledPipeline) execWireInto(scratch *PipelineScratch, cols *Pipelin
 	if rowCount == 0 {
 		return res, nil
 	}
-	if err := validatePipelineWireCols(cp.wireCols, cols); err != nil {
+	if err := cols.validateWireCols(cp.wireCols); err != nil {
 		return res, err
 	}
 	if len(scratch.Indices) == 0 {
@@ -469,9 +471,9 @@ func (cp *CompiledPipeline) execWireInto(scratch *PipelineScratch, cols *Pipelin
 
 		matched := scratch.Indices[:evRes.Count]
 		if hasAnyWireNull {
-			out = appendPipelineWireRowsNulls(out, cp.wireCols, cols, matched)
+			out = cols.appendWireRowsNulls(out, cp.wireCols, matched)
 		} else {
-			out = appendPipelineWireRowsNoNull(out, cp.wireCols, cols, matched)
+			out = cols.appendWireRowsNoNull(out, cp.wireCols, matched)
 		}
 		totalRows += evRes.Count
 	}

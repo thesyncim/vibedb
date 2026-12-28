@@ -709,7 +709,7 @@ func appendTemplateBytes(dst, b []byte) ([]byte, error) {
 	return append(dst, b...), nil
 }
 
-func appendTemplateValue(dst []byte, col *Column, row int) ([]byte, error) {
+func (col *Column) appendTemplateValue(dst []byte, row int) ([]byte, error) {
 	if col.Type == TypeInt64 {
 		var buf [24]byte
 		return appendTemplateBytes(dst, strconv.AppendInt(buf[:0], col.I64[row], 10))
@@ -774,7 +774,7 @@ func (batch *Batch) decodeTemplateColumn(col *Column, rows int, data []byte) err
 				if err != nil {
 					return err
 				}
-				arena, err = appendTemplateValue(arena, &tplCols[id][s], idx)
+				arena, err = tplCols[id][s].appendTemplateValue(arena, idx)
 				if err != nil {
 					return err
 				}
@@ -835,7 +835,7 @@ func (v *tplView) appendRow(dst []byte, id, subIdx int, batch *Batch, col *Colum
 		if err := batch.decodeColumnRow(col, slot.enc, colFlagAllValid, td.rows, subIdx, slot.data); err != nil {
 			return dst, err
 		}
-		dst, err = appendTemplateValue(dst, col, 0)
+		dst, err = col.appendTemplateValue(dst, 0)
 		if err != nil {
 			return dst, err
 		}

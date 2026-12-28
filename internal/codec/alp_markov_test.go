@@ -210,9 +210,9 @@ func TestALPZeroAllocsWarm(t *testing.T) {
 		t.Fatal(err)
 	}
 	var encSc alpEncodeScratch
-	framed = marshalALPWithScratchInto(framed[:0], ds["financial_prices"], &encSc)
+	framed = encSc.marshalInto(framed[:0], ds["financial_prices"])
 	if allocs := testing.AllocsPerRun(50, func() {
-		framed = marshalALPWithScratchInto(framed[:0], ds["financial_prices"], &encSc)
+		framed = encSc.marshalInto(framed[:0], ds["financial_prices"])
 	}); allocs != 0 {
 		t.Fatalf("MarshalALPInto warm allocs=%.2f, want 0.00", allocs)
 	}
@@ -304,5 +304,17 @@ func BenchmarkAFM1VsLZ4AndGzip64K(b *testing.B) {
 				alpBenchSink = buf[0]
 			}
 		})
+	}
+}
+
+func TestALPEncoderPoolBounds(t *testing.T) {
+	sc := alpEncodeScratch{raw: make([]byte, 8, 64), tx: make([]byte, alpPoolMaxBytes+1)}
+	if !sc.resetForPool() || len(sc.raw) != 0 || cap(sc.raw) != 64 || sc.tx != nil {
+		t.Fatal("unexpected ALP scratch retention")
+	}
+	sc.raw = make([]byte, alpPoolMaxBytes+1)
+	sc.tx = make([]byte, 64)
+	if sc.resetForPool() || sc.raw != nil || sc.tx != nil {
+		t.Fatal("pool retained an oversized ALP workspace")
 	}
 }

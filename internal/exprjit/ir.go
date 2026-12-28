@@ -279,11 +279,11 @@ func LookupSinkMeta(s SinkKind) (SinkMeta, bool) {
 type Node struct {
 	Op   Op
 	Col  uint8  // OpColRef column index (0..MaxCols-1)
-	Imm  int64  // OpConstI64 immediate value, or OpInBitset64 base
-	Mask uint64 // OpInBitset64 64-bit membership mask (bit k = base + k)
 	A    int32  // first operand node index (-1 if unused)
 	B    int32  // second operand node index (-1 if unused)
 	C    int32  // third operand node index (-1 if unused)
+	Imm  int64  // OpConstI64 immediate value, or OpInBitset64 base
+	Mask uint64 // OpInBitset64 64-bit membership mask (bit k = base + k)
 }
 
 // Program describes a pure leaf expression DAG and its aggregation/filter sink.

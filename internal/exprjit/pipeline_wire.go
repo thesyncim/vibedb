@@ -2,10 +2,10 @@ package exprjit
 
 import "github.com/thesyncim/vibedb/internal/pgv3enc"
 
-// validatePipelineWireCols checks upfront that every projected wire column and
+// validateWireCols checks upfront that every projected wire column and
 // optional NULL bitmap covers cols.RowCount, so inner emission loops skip
 // per-row bounds errors.
-func validatePipelineWireCols(wireCols []PipelineWireCol, cols *PipelineCols) error {
+func (cols *PipelineCols) validateWireCols(wireCols []PipelineWireCol) error {
 	rowCount := cols.RowCount
 	if rowCount == 0 {
 		return nil
@@ -39,10 +39,10 @@ func validatePipelineWireCols(wireCols []PipelineWireCol, cols *PipelineCols) er
 	return nil
 }
 
-// appendPipelineWireRowsNoNull emits PGv3 DataRow ('D') frames directly into
+// appendWireRowsNoNull emits PGv3 DataRow ('D') frames directly into
 // dst for dense NOT-NULL projected columns with zero heap allocations when dst
 // has spare capacity.
-func appendPipelineWireRowsNoNull(dst []byte, wireCols []PipelineWireCol, cols *PipelineCols, indices []uint32) []byte {
+func (cols *PipelineCols) appendWireRowsNoNull(dst []byte, wireCols []PipelineWireCol, indices []uint32) []byte {
 	numCols := uint16(len(wireCols))
 	for _, rawIdx := range indices {
 		r := int(rawIdx)
@@ -81,9 +81,9 @@ func appendPipelineWireRowsNoNull(dst []byte, wireCols []PipelineWireCol, cols *
 	return dst
 }
 
-// appendPipelineWireRowsNulls emits PGv3 DataRow ('D') frames directly into dst
+// appendWireRowsNulls emits PGv3 DataRow ('D') frames directly into dst
 // honoring per-column LSB-first 64-bit NULL bitmaps (1 = SQL NULL).
-func appendPipelineWireRowsNulls(dst []byte, wireCols []PipelineWireCol, cols *PipelineCols, indices []uint32) []byte {
+func (cols *PipelineCols) appendWireRowsNulls(dst []byte, wireCols []PipelineWireCol, indices []uint32) []byte {
 	numCols := uint16(len(wireCols))
 	for _, rawIdx := range indices {
 		r := int(rawIdx)

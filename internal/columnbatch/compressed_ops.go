@@ -16,7 +16,6 @@ type CompressedOpScratch struct {
 	dictOffs  []uint32
 	dictOffsB []uint32
 	hashTab   []uint64
-	matchBits [MaxDictEntries / 64]uint64
 	// Time bucket aggregation state.
 	bucketKeys []int64
 	bucketCnts []uint64
@@ -44,6 +43,7 @@ type CompressedOpScratch struct {
 	// Reusable wide-stripe chunk decode scratch.
 	wideBatch Batch
 	wideCol   Column
+	matchBits [MaxDictEntries / 64]uint64
 }
 
 func growScratch[T any](buf []T, n int) []T {

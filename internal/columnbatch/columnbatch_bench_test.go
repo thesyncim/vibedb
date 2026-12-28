@@ -277,7 +277,7 @@ func BenchmarkUnpackFORInt64_4096(b *testing.B) {
 			for i := 0; i < MaxBatchRows; i++ {
 				col.AppendInt64(1000 + (int64(i*37) & mask))
 			}
-			packed := packFORInt64(nil, &col, col.I64, col.I64[0], 1000, bw)
+			packed := col.packFORInt64(nil, col.I64, col.I64[0], 1000, bw)
 			dst := make([]int64, MaxBatchRows)
 			b.SetBytes(MaxBatchRows * 8)
 			b.ReportAllocs()
@@ -301,7 +301,7 @@ func BenchmarkUnpackDeltaInt64_4096(b *testing.B) {
 				col.AppendInt64(cur)
 				cur += 5 + (int64(i*13) & mask)
 			}
-			packed := packDeltaInt64(nil, &col, col.I64, col.I64[0], 5, bw)
+			packed := col.packDeltaInt64(nil, col.I64, col.I64[0], 5, bw)
 			dst := make([]int64, MaxBatchRows)
 			b.SetBytes(MaxBatchRows * 8)
 			b.ReportAllocs()
