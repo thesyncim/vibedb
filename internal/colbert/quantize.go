@@ -11,31 +11,18 @@ func QuantizeTokenSQ8(src []float32, dst []byte) SQ8Meta {
 		clear(dst)
 		return SQ8Meta{}
 	}
-	minV := float64(src[0])
-	maxV := minV
-	if math.IsNaN(minV) || math.IsInf(minV, 0) {
+	lo, hi, ok := tokenRange(src)
+	if !ok {
 		clear(dst)
 		return SQ8Meta{}
 	}
-	for i := 1; i < n; i++ {
-		v := float64(src[i])
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			clear(dst)
-			return SQ8Meta{}
-		}
-		if v < minV {
-			minV = v
-		}
-		if v > maxV {
-			maxV = v
-		}
+	if lo == hi {
+		clear(dst)
+		return SQ8Meta{Offset: src[0]}
 	}
+	minV, maxV := float64(lo), float64(hi)
 	mid := 0.5 * (minV + maxV)
 	span := maxV - minV
-	if span <= 0 || math.IsNaN(span) || math.IsInf(span, 0) {
-		clear(dst)
-		return SQ8Meta{Offset: float32(mid)}
-	}
 	scale64 := span / 254.0
 	invScale := 254.0 / span
 
@@ -146,19 +133,43 @@ func QuantizeTokenBinary(src []float32, dst []byte) float32 {
 	if n == 0 {
 		return 0
 	}
+	// Keep the scale reduction in input order. Any nonfinite input
+	// propagates through the nonnegative sum.
 	var absSum float64
-	for i := 0; i < n; i++ {
-		v := src[i]
-		if !isFiniteF32(v) {
-			clear(dst)
-			return 0
-		}
+	for _, v := range src {
+		absSum += math.Abs(float64(v))
+	}
+	if math.IsNaN(absSum) || math.IsInf(absSum, 0) {
+		return 0
+	}
+	full := n &^ 7
+	packSigns(src[:full], dst)
+	packSignsScalar(src[full:], dst[full/8:])
+	return float32(absSum / float64(n))
+}
+
+func packSignsScalar(src []float32, dst []byte) {
+	for i, v := range src {
 		if v >= 0 {
-			dst[i>>3] |= byte(1 << (uint(i) & 7))
-			absSum += float64(v)
-		} else {
-			absSum -= float64(v)
+			dst[i>>3] |= 1 << uint(i&7)
 		}
 	}
-	return float32(absSum / float64(n))
+}
+
+func extendRange(src []float32, lo, hi float32) (float32, float32, bool) {
+	if !isFiniteF32(lo) || !isFiniteF32(hi) {
+		return 0, 0, false
+	}
+	for _, v := range src {
+		if !isFiniteF32(v) {
+			return 0, 0, false
+		}
+		if v < lo {
+			lo = v
+		}
+		if v > hi {
+			hi = v
+		}
+	}
+	return lo, hi, true
 }
