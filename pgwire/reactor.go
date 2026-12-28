@@ -1011,21 +1011,47 @@ func (sh *reactorShard) handleRead(rc *reactorConn) bool {
 	rxBuf := sh.ensureRxBuf()
 	var data []byte
 	if rc.rxRing != nil && !rc.rxRing.IsEmpty() {
-		rn, rerr := unix.Read(rc.fd, rxBuf)
-		if rn > 0 {
-			rc.rxRing.Write(rxBuf[:rn])
-			sh.growRxBufIfFull(rn)
-		} else if rn == 0 || (rerr != nil && rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
-			sh.detachConn(rc)
-			go rc.finalize()
-			return false
-		}
+		oldLen := rc.rxRing.Len()
+		scratch := rxBuf
 		if sh.rxSlab != nil {
-			data = rc.rxRing.DrainInto(sh.rxSlab[:0])
+			scratch = sh.rxSlab
+		}
+		if oldLen < len(scratch) {
+			rc.rxRing.copyTo(scratch[:oldLen])
+			rn, rerr := unix.Read(rc.fd, scratch[oldLen:])
+			if rn > 0 {
+				rc.rxRing.resetEmpty()
+				total := oldLen + rn
+				data = scratch[:total]
+				if sh.rxSlab != nil && total > len(sh.rxBuf) {
+					next := min(max(len(sh.rxBuf)*2, total), len(sh.rxSlab))
+					sh.rxBuf = sh.rxSlab[:next]
+				}
+			} else if rn == 0 || (rerr != nil && rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
+				sh.detachConn(rc)
+				go rc.finalize()
+				return false
+			} else {
+				rc.rxRing.resetEmpty()
+				data = scratch[:oldLen]
+			}
 		} else {
-			data = rc.rxRing.DrainInto(sh.rxBuf[:0])
-			if cap(data) <= reactorScratchSize {
-				sh.rxBuf = data[:cap(data)]
+			rn, rerr := unix.Read(rc.fd, rxBuf)
+			if rn > 0 {
+				rc.rxRing.Write(rxBuf[:rn])
+				sh.growRxBufIfFull(rn)
+			} else if rn == 0 || (rerr != nil && rerr != unix.EAGAIN && rerr != unix.EWOULDBLOCK && rerr != unix.EINTR) {
+				sh.detachConn(rc)
+				go rc.finalize()
+				return false
+			}
+			if sh.rxSlab != nil {
+				data = rc.rxRing.DrainInto(sh.rxSlab[:0])
+			} else {
+				data = rc.rxRing.DrainInto(sh.rxBuf[:0])
+				if cap(data) <= reactorScratchSize {
+					sh.rxBuf = data[:cap(data)]
+				}
 			}
 		}
 	} else {
@@ -1147,9 +1173,12 @@ const (
 	reactorStickySlack = 15 * time.Millisecond
 )
 
+var reactorStickyBufPool = memlife.NewPool[[reactorStickyProbeCap]byte](nil, nil)
+
 func (rc *reactorConn) tryStickyReadInline(sess *session, data []byte) (toReactor, alive, hit bool) {
-	var txBuf [reactorStickyProbeCap]byte
-	out, pos := sess.drainInlineFrames(data, txBuf[:0])
+	txPtr := reactorStickyBufPool.Get()
+	defer reactorStickyBufPool.Put(txPtr)
+	out, pos := sess.drainInlineFrames(data, txPtr[:0])
 	if len(out) == 0 {
 		return false, true, false
 	}
@@ -1249,7 +1278,9 @@ func (sh *reactorShard) trySimpleQueryDirect(rc *reactorConn, sess *session, dat
 //   - (true, true):   return rc to the reactor shard and exit the worker.
 //   - (false, true):  next request is ready on rc; continue on this worker.
 func (sh *reactorShard) stickyWaitOrInline(rc *reactorConn, sess *session, probeInline bool) (toReactor, alive, keepProbe bool) {
-	var rxBuf [reactorStickyProbeCap]byte
+	rxPtr := reactorStickyBufPool.Get()
+	defer reactorStickyBufPool.Put(rxPtr)
+	rxBuf := rxPtr[:]
 	didDML := false
 	for {
 		if rc.closed.Load() || sh.pool.closed.Load() || sess.notifyPending.Load() {
