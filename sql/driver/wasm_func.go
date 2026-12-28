@@ -11,12 +11,105 @@ import (
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	"github.com/thesyncim/vibedb/internal/memlife"
 	"github.com/thesyncim/vibedb/internal/sqlfunc"
-	"github.com/thesyncim/vibedb/internal/wasmext"
 	"github.com/thesyncim/vibedb/query"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
-const wasmFunctionsSidecarFilename = "wasm_functions.json"
+const (
+	wasmFunctionsSidecarFilename = "wasm_functions.json"
+
+	// DefaultWASMMaxMemoryPages caps linear memory per WebAssembly instance (4 MiB).
+	DefaultWASMMaxMemoryPages uint32 = 64
+	// DefaultWASMMaxInstances caps pooled instances per compiled WebAssembly UDF.
+	DefaultWASMMaxInstances int = 16
+
+	wasmExportEvalI64Batch       = "vibedb_eval_i64_batch"
+	wasmExportEvalF64Batch       = "vibedb_eval_f64_batch"
+	wasmExportEvalF32Batch       = "vibedb_eval_f32_batch"
+	wasmExportEvalI64BinaryBatch = "vibedb_eval_i64_binary_batch"
+	wasmExportEvalBytesBatch     = "vibedb_eval_bytes_batch"
+	wasmExportEvalF32Dot         = "vibedb_eval_f32_dot"
+	wasmExportEvalF32Cosine      = "vibedb_eval_f32_cosine"
+	wasmExportEvalF32L2          = "vibedb_eval_f32_l2"
+)
+
+// ErrWASMRuntimeUnavailable is returned when CREATE FUNCTION ... LANGUAGE wasm
+// is executed (or persisted WASM UDFs are restored) without a registered runtime.
+var ErrWASMRuntimeUnavailable = &wasmFuncError{
+	code: "0A000",
+	msg:  "vibedb: WebAssembly runtime not registered; import github.com/thesyncim/vibedb-wasm or call driver.RegisterWASMRuntime",
+}
+
+// WASMRuntimeConfig configures WebAssembly module compilation and instance pooling.
+type WASMRuntimeConfig struct {
+	MaxMemoryPages uint32
+	MaxInstances   int
+	Prewarm        int
+}
+
+// WASMRuntime compiles WebAssembly UDF modules for CREATE FUNCTION ... LANGUAGE wasm.
+// Register an implementation (such as an adapter over github.com/thesyncim/vibedb-wasm)
+// via RegisterWASMRuntime.
+type WASMRuntime interface {
+	Compile(ctx context.Context, wasmBytes []byte, cfg WASMRuntimeConfig) (WASMModule, error)
+}
+
+// WASMModule is a compiled WebAssembly module returned by a WASMRuntime.
+type WASMModule interface {
+	ResolveFunc(name string) (numParams int, numResults int, ok bool)
+	HasBatchExport(symbol string) bool
+	NewBatchRunner(ctx context.Context, cfg WASMRuntimeConfig) (WASMBatchRunner, error)
+	NewScalarRunner(ctx context.Context, symbol string, cfg WASMRuntimeConfig) (WASMScalarRunner, error)
+	Close(ctx context.Context) error
+}
+
+// WASMBatchRunner executes VibeDB columnar batch ABI kernels.
+type WASMBatchRunner interface {
+	HasExport(symbol string) bool
+	EvalI64Batch(ctx context.Context, in []int64, dst []int64) error
+	EvalF64Batch(ctx context.Context, in []float64, dst []float64) error
+	EvalF32Batch(ctx context.Context, in []float32, dst []float32) error
+	EvalI64BinaryBatch(ctx context.Context, a, b, dst []int64) error
+	EvalBytesBatch(ctx context.Context, inData []byte, inOffsets []uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error)
+	EvalF32Dot(ctx context.Context, a, b []float32) (float32, error)
+	EvalF32Cosine(ctx context.Context, a, b []float32) (float32, error)
+	EvalF32L2(ctx context.Context, a, b []float32) (float32, error)
+	Close()
+}
+
+// WASMScalarRunner executes a resolved scalar WebAssembly export.
+type WASMScalarRunner interface {
+	CallI64(ctx context.Context, a0 int64) (int64, error)
+	CallF64(ctx context.Context, a0 float64) (float64, error)
+	CallI32(ctx context.Context, a0 int32) (int32, error)
+	CallWithStack(ctx context.Context, stack []uint64) error
+	Close()
+}
+
+type wasmRuntimeHolder struct {
+	rt WASMRuntime
+}
+
+var registeredWASMRuntime atomic.Pointer[wasmRuntimeHolder]
+
+// RegisterWASMRuntime installs the process-wide WebAssembly runtime used for
+// CREATE FUNCTION ... LANGUAGE wasm. Passing nil unregisters any runtime.
+func RegisterWASMRuntime(rt WASMRuntime) {
+	if rt == nil {
+		registeredWASMRuntime.Store(nil)
+		return
+	}
+	registeredWASMRuntime.Store(&wasmRuntimeHolder{rt: rt})
+}
+
+// RegisteredWASMRuntime returns the currently registered WebAssembly runtime, or nil.
+func RegisteredWASMRuntime() WASMRuntime {
+	h := registeredWASMRuntime.Load()
+	if h == nil {
+		return nil
+	}
+	return h.rt
+}
 
 // wasmFuncError is a SQLSTATE-annotated error for CREATE/DROP FUNCTION DDL.
 type wasmFuncError struct {
@@ -207,11 +300,10 @@ var wasmScalarScratchPool = memlife.NewPool[wasmScalarScratch](func() *wasmScala
 
 type compiledWASMFunc struct {
 	meta       persistedWASMFunc
-	mod        *wasmext.Module
-	pool       *wasmext.InstancePool
-	runner     *wasmext.BatchRunner
+	mod        WASMModule
+	scalar     WASMScalarRunner
+	runner     WASMBatchRunner
 	batchKind  string // "i64", "f64", "f32", "i64_binary", "bytes", "f32_dot", "f32_cosine", "f32_l2", or ""
-	fnHandle   wasmext.FuncHandle
 	paramKinds []wasmScalarKind
 	retScalar  wasmScalarKind
 	retExtKind ext.Kind
@@ -241,8 +333,8 @@ func (f *compiledWASMFunc) Close() {
 	}
 	if f.runner != nil {
 		f.runner.Close()
-	} else if f.pool != nil {
-		f.pool.Close()
+	} else if f.scalar != nil {
+		f.scalar.Close()
 	}
 	if f.mod != nil {
 		_ = f.mod.Close(context.Background())
@@ -378,12 +470,10 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 		}
 	}
 
-	// Direct scalar WASM export execution via CallI64 / CallF64 / CallI32 / CallWithStack (0 allocs/op!).
-	inst, err := f.pool.Acquire(backgroundContext)
-	if err != nil {
-		return dst, ext.KindNull, false, err
+	// Direct scalar WASM export execution via CallI64 / CallF64 / CallI32 / CallWithStack (0 allocs/op).
+	if f.scalar == nil {
+		return dst, ext.KindNull, false, ErrWASMRuntimeUnavailable
 	}
-	defer f.pool.Release(inst)
 
 	if len(f.paramKinds) == 1 {
 		switch {
@@ -392,7 +482,7 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
-			res, err := inst.CallI64(backgroundContext, f.fnHandle, a0)
+			res, err := f.scalar.CallI64(backgroundContext, a0)
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
@@ -402,7 +492,7 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
-			res, err := inst.CallF64(backgroundContext, f.fnHandle, a0)
+			res, err := f.scalar.CallF64(backgroundContext, a0)
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
@@ -412,7 +502,7 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
-			res, err := inst.CallI32(backgroundContext, f.fnHandle, int32(a0))
+			res, err := f.scalar.CallI32(backgroundContext, int32(a0))
 			if err != nil {
 				return dst, ext.KindNull, false, err
 			}
@@ -460,7 +550,7 @@ func (f *compiledWASMFunc) EvalScalarInto(dst []byte, args []ext.Arg) ([]byte, e
 			}
 		}
 	}
-	if err := inst.CallWithStack(backgroundContext, f.fnHandle, sc.stack[:stackLen]); err != nil {
+	if err := f.scalar.CallWithStack(backgroundContext, sc.stack[:stackLen]); err != nil {
 		return dst, ext.KindNull, false, err
 	}
 	switch f.retScalar {

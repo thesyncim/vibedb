@@ -14,7 +14,6 @@ import (
 
 	"github.com/thesyncim/vibedb/ext"
 	"github.com/thesyncim/vibedb/internal/bytemap"
-	"github.com/thesyncim/vibedb/internal/wasmext"
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
 
@@ -90,66 +89,69 @@ func decodeWASMFunctionSource(src string) ([]byte, error) {
 
 func classifyBatchSymbol(symbol string) string {
 	switch symbol {
-	case wasmext.ExportEvalI64Batch:
+	case wasmExportEvalI64Batch:
 		return "i64"
-	case wasmext.ExportEvalF64Batch:
+	case wasmExportEvalF64Batch:
 		return "f64"
-	case wasmext.ExportEvalF32Batch:
+	case wasmExportEvalF32Batch:
 		return "f32"
-	case wasmext.ExportEvalI64BinaryBatch:
+	case wasmExportEvalI64BinaryBatch:
 		return "i64_binary"
-	case wasmext.ExportEvalBytesBatch:
+	case wasmExportEvalBytesBatch:
 		return "bytes"
-	case wasmext.ExportEvalF32Dot:
+	case wasmExportEvalF32Dot:
 		return "f32_dot"
-	case wasmext.ExportEvalF32Cosine:
+	case wasmExportEvalF32Cosine:
 		return "f32_cosine"
-	case wasmext.ExportEvalF32L2:
+	case wasmExportEvalF32L2:
 		return "f32_l2"
 	default:
 		return ""
 	}
 }
 
-func inferBatchSymbol(params []sqlast.FunctionParam, retType string, h wasmext.BatchHandles) string {
+func inferBatchSymbol(params []sqlast.FunctionParam, retType string, hasExport func(string) bool) string {
+	if hasExport == nil {
+		return ""
+	}
 	switch len(params) {
 	case 1:
 		switch params[0].Type {
 		case "BIGINT", "INTEGER":
-			if h.EvalI64.Valid() {
-				return wasmext.ExportEvalI64Batch
+			if hasExport(wasmExportEvalI64Batch) {
+				return wasmExportEvalI64Batch
 			}
 		case "DOUBLE":
-			if h.EvalF64.Valid() {
-				return wasmext.ExportEvalF64Batch
+			if hasExport(wasmExportEvalF64Batch) {
+				return wasmExportEvalF64Batch
 			}
 		case "REAL":
-			if h.EvalF32.Valid() {
-				return wasmext.ExportEvalF32Batch
+			if hasExport(wasmExportEvalF32Batch) {
+				return wasmExportEvalF32Batch
 			}
-			if h.EvalF64.Valid() {
-				return wasmext.ExportEvalF64Batch
+			if hasExport(wasmExportEvalF64Batch) {
+				return wasmExportEvalF64Batch
 			}
 		case "TEXT", "BYTEA":
-			if h.EvalBytes.Valid() {
-				return wasmext.ExportEvalBytesBatch
+			if hasExport(wasmExportEvalBytesBatch) {
+				return wasmExportEvalBytesBatch
 			}
 		}
 	case 2:
 		if (params[0].Type == "BIGINT" || params[0].Type == "INTEGER") &&
 			(params[1].Type == "BIGINT" || params[1].Type == "INTEGER") &&
-			h.EvalI64Binary.Valid() {
-			return wasmext.ExportEvalI64BinaryBatch
+			hasExport(wasmExportEvalI64BinaryBatch) {
+			return wasmExportEvalI64BinaryBatch
 		}
 		if params[0].Type == "VECTOR" && params[1].Type == "VECTOR" {
-			if h.EvalF32Cosine.Valid() {
-				return wasmext.ExportEvalF32Cosine
+			if hasExport(wasmExportEvalF32Cosine) {
+				return wasmExportEvalF32Cosine
 			}
-			if h.EvalF32Dot.Valid() {
-				return wasmext.ExportEvalF32Dot
+			if hasExport(wasmExportEvalF32Dot) {
+				return wasmExportEvalF32Dot
 			}
-			if h.EvalF32L2.Valid() {
-				return wasmext.ExportEvalF32L2
+			if hasExport(wasmExportEvalF32L2) {
+				return wasmExportEvalF32L2
 			}
 		}
 	}
@@ -158,8 +160,12 @@ func inferBatchSymbol(params []sqlast.FunctionParam, retType string, h wasmext.B
 }
 
 func compileWASMFunc(ctx context.Context, meta persistedWASMFunc, wasmBytes []byte) (*compiledWASMFunc, error) {
-	mod, err := wasmext.Compile(ctx, wasmBytes, wasmext.Config{
-		MaxMemoryPages: wasmext.DefaultMaxMemoryPages,
+	rt := RegisteredWASMRuntime()
+	if rt == nil {
+		return nil, ErrWASMRuntimeUnavailable
+	}
+	mod, err := rt.Compile(ctx, wasmBytes, WASMRuntimeConfig{
+		MaxMemoryPages: DefaultWASMMaxMemoryPages,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("vibedb: compile WASM function %q: %w", meta.Name, err)
@@ -176,13 +182,11 @@ func compileWASMFunc(ctx context.Context, meta persistedWASMFunc, wasmBytes []by
 
 	// Auto-detect export when SYMBOL was omitted.
 	if symbol == "" {
-		if _, err := mod.ResolveFunc(meta.Name); err == nil {
+		if _, _, found := mod.ResolveFunc(meta.Name); found {
 			symbol = meta.Name
-		} else if bh, bErr := mod.ResolveBatchHandles(); bErr == nil {
-			if inferred := inferBatchSymbol(meta.Params, meta.ReturnType, bh); inferred != "" {
-				symbol = inferred
-				batchKind = classifyBatchSymbol(symbol)
-			}
+		} else if inferred := inferBatchSymbol(meta.Params, meta.ReturnType, mod.HasBatchExport); inferred != "" {
+			symbol = inferred
+			batchKind = classifyBatchSymbol(symbol)
 		}
 		if symbol == "" {
 			symbol = meta.Name
@@ -200,51 +204,38 @@ func compileWASMFunc(ctx context.Context, meta persistedWASMFunc, wasmBytes []by
 	fn.meta.Symbol = symbol
 
 	if batchKind != "" {
-		runner, err := wasmext.NewBatchRunner(ctx, mod, wasmext.PoolConfig{
-			MaxInstances: wasmext.DefaultMaxInstances,
-			Prewarm:      2,
+		runner, err := mod.NewBatchRunner(ctx, WASMRuntimeConfig{
+			MaxMemoryPages: DefaultWASMMaxMemoryPages,
+			MaxInstances:   DefaultWASMMaxInstances,
+			Prewarm:        2,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("vibedb: initialize WASM batch runner for %q (%s): %w", meta.Name, symbol, err)
 		}
-		h := runner.Handles()
 		valid := false
 		switch batchKind {
-		case "i64":
-			valid = h.EvalI64.Valid() && len(meta.Params) == 1
-		case "f64":
-			valid = h.EvalF64.Valid() && len(meta.Params) == 1
-		case "f32":
-			valid = h.EvalF32.Valid() && len(meta.Params) == 1
-		case "i64_binary":
-			valid = h.EvalI64Binary.Valid() && len(meta.Params) == 2
-		case "bytes":
-			valid = h.EvalBytes.Valid() && len(meta.Params) == 1
-		case "f32_dot":
-			valid = h.EvalF32Dot.Valid() && len(meta.Params) == 2
-		case "f32_cosine":
-			valid = h.EvalF32Cosine.Valid() && len(meta.Params) == 2
-		case "f32_l2":
-			valid = h.EvalF32L2.Valid() && len(meta.Params) == 2
+		case "i64", "f64", "f32", "bytes":
+			valid = runner.HasExport(symbol) && len(meta.Params) == 1
+		case "i64_binary", "f32_dot", "f32_cosine", "f32_l2":
+			valid = runner.HasExport(symbol) && len(meta.Params) == 2
 		}
 		if !valid {
 			runner.Close()
 			return nil, fmt.Errorf("vibedb: WASM batch export %q not found or arity mismatch for %q", symbol, meta.Name)
 		}
 		fn.runner = runner
-		fn.pool = runner.Pool()
 		ok = true
 		return fn, nil
 	}
 
 	// Direct scalar WASM function export.
-	handle, err := mod.ResolveFunc(symbol)
-	if err != nil {
-		return nil, fmt.Errorf("vibedb: WASM export %q not found for function %q: %w", symbol, meta.Name, err)
+	numParams, numResults, found := mod.ResolveFunc(symbol)
+	if !found {
+		return nil, fmt.Errorf("vibedb: WASM export %q not found for function %q", symbol, meta.Name)
 	}
-	if handle.NumParams() != len(meta.Params) || handle.NumResults() != 1 {
+	if numParams != len(meta.Params) || numResults != 1 {
 		return nil, fmt.Errorf("vibedb: WASM export %q signature (%d)->(%d) does not match SQL declaration (%d)->(1)",
-			symbol, handle.NumParams(), handle.NumResults(), len(meta.Params))
+			symbol, numParams, numResults, len(meta.Params))
 	}
 	paramKinds := make([]wasmScalarKind, len(meta.Params))
 	for i, p := range meta.Params {
@@ -258,15 +249,15 @@ func compileWASMFunc(ctx context.Context, meta persistedWASMFunc, wasmBytes []by
 	if !validRet {
 		return nil, fmt.Errorf("vibedb: direct scalar WASM export %q does not support %s return type (use vibedb_eval_bytes_batch for TEXT/BYTEA)", symbol, meta.ReturnType)
 	}
-	pool, err := wasmext.NewInstancePool(ctx, mod, wasmext.PoolConfig{
-		MaxInstances: wasmext.DefaultMaxInstances,
-		Prewarm:      2,
+	scalar, err := mod.NewScalarRunner(ctx, symbol, WASMRuntimeConfig{
+		MaxMemoryPages: DefaultWASMMaxMemoryPages,
+		MaxInstances:   DefaultWASMMaxInstances,
+		Prewarm:        2,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("vibedb: initialize WASM instance pool for %q: %w", meta.Name, err)
+		return nil, fmt.Errorf("vibedb: initialize WASM scalar runner for %q: %w", meta.Name, err)
 	}
-	fn.pool = pool
-	fn.fnHandle = handle
+	fn.scalar = scalar
 	fn.paramKinds = paramKinds
 	fn.retScalar = retScalar
 	ok = true

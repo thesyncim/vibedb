@@ -1,16 +1,17 @@
 package driver
 
 import (
+	"bytes"
 	"context"
 	stdsql "database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/thesyncim/vibedb/query"
@@ -18,67 +19,174 @@ import (
 	"github.com/thesyncim/vibedb/store"
 )
 
-func loadTinyGoWASMFixture(t testing.TB) ([]byte, string) {
-	t.Helper()
-	path := filepath.Join("..", "..", "internal", "wasmext", "testdata", "tinygo_math_batch.wasm")
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read TinyGo WASM fixture %s: %v", path, err)
-	}
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		t.Fatalf("abs path: %v", err)
-	}
-	return raw, absPath
+func buildMinimalScalarWASM() []byte {
+	return []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}
 }
 
-// buildMinimalScalarWASM builds a valid 49-byte WebAssembly binary exporting:
-//   - double_i64(x i64) -> i64  (x * 2 + 1)
-//   - half_f64(x f64) -> f64    (x * 0.5)
-func buildMinimalScalarWASM() []byte {
-	var out []byte
-	out = append(out, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00) // magic + v1
+type mockWASMRuntime struct {
+	compiles atomic.Int64
+	closes   atomic.Int64
+	exports  map[string]mockWASMSig
+}
 
-	// Type section (id=1): 2 function types: (i64)->(i64) and (f64)->(f64)
-	typeSec := []byte{
-		0x02,
-		0x60, 0x01, 0x7e, 0x01, 0x7e, // type 0: (i64)->(i64)
-		0x60, 0x01, 0x7c, 0x01, 0x7c, // type 1: (f64)->(f64)
+type mockWASMSig struct {
+	params  int
+	results int
+}
+
+func (r *mockWASMRuntime) Compile(_ context.Context, wasmBytes []byte, _ WASMRuntimeConfig) (WASMModule, error) {
+	if len(wasmBytes) < 8 || string(wasmBytes[:4]) != "\x00asm" {
+		return nil, errors.New("invalid wasm header")
 	}
-	out = append(out, 0x01, byte(len(typeSec)))
-	out = append(out, typeSec...)
+	r.compiles.Add(1)
+	return &mockWASMModule{rt: r}, nil
+}
 
-	// Function section (id=3): func 0 -> type 0, func 1 -> type 1
-	funcSec := []byte{0x02, 0x00, 0x01}
-	out = append(out, 0x03, byte(len(funcSec)))
-	out = append(out, funcSec...)
+type mockWASMModule struct {
+	rt     *mockWASMRuntime
+	closed atomic.Bool
+}
 
-	// Export section (id=7): export "double_i64" -> func 0, "half_f64" -> func 1
-	var expSec []byte
-	expSec = append(expSec, 0x02)
-	expSec = append(expSec, byte(len("double_i64")))
-	expSec = append(expSec, "double_i64"...)
-	expSec = append(expSec, 0x00, 0x00)
-	expSec = append(expSec, byte(len("half_f64")))
-	expSec = append(expSec, "half_f64"...)
-	expSec = append(expSec, 0x00, 0x01)
-	out = append(out, 0x07, byte(len(expSec)))
-	out = append(out, expSec...)
+func (m *mockWASMModule) ResolveFunc(name string) (int, int, bool) {
+	sig, ok := m.rt.exports[name]
+	if !ok {
+		return 0, 0, false
+	}
+	return sig.params, sig.results, true
+}
 
-	// Code section (id=10):
-	// func 0: local.get 0; i64.const 2; i64.mul; i64.const 1; i64.add; end
-	body0 := []byte{0x00, 0x20, 0x00, 0x42, 0x02, 0x7e, 0x42, 0x01, 0x7c, 0x0b}
-	// func 1: local.get 0; f64.const 0.5; f64.mul; end
-	body1 := []byte{0x00, 0x20, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x3f, 0xa2, 0x0b}
-	var codeSec []byte
-	codeSec = append(codeSec, 0x02)
-	codeSec = append(codeSec, byte(len(body0)))
-	codeSec = append(codeSec, body0...)
-	codeSec = append(codeSec, byte(len(body1)))
-	codeSec = append(codeSec, body1...)
-	out = append(out, 0x0a, byte(len(codeSec)))
-	out = append(out, codeSec...)
-	return out
+func (m *mockWASMModule) HasBatchExport(symbol string) bool {
+	_, ok := m.rt.exports[symbol]
+	return ok
+}
+
+func (m *mockWASMModule) NewBatchRunner(_ context.Context, _ WASMRuntimeConfig) (WASMBatchRunner, error) {
+	return &mockWASMBatchRunner{mod: m}, nil
+}
+
+func (m *mockWASMModule) NewScalarRunner(_ context.Context, symbol string, _ WASMRuntimeConfig) (WASMScalarRunner, error) {
+	return &mockWASMScalarRunner{mod: m, symbol: symbol}, nil
+}
+
+func (m *mockWASMModule) Close(_ context.Context) error {
+	if m.closed.CompareAndSwap(false, true) {
+		m.rt.closes.Add(1)
+	}
+	return nil
+}
+
+type mockWASMBatchRunner struct {
+	mod    *mockWASMModule
+	closed atomic.Bool
+}
+
+func (b *mockWASMBatchRunner) HasExport(symbol string) bool {
+	return b.mod.HasBatchExport(symbol)
+}
+
+func (b *mockWASMBatchRunner) EvalI64Batch(_ context.Context, in, dst []int64) error {
+	for i, v := range in {
+		dst[i] = v*3 + 7
+	}
+	return nil
+}
+
+func (b *mockWASMBatchRunner) EvalF64Batch(_ context.Context, in, dst []float64) error {
+	for i, v := range in {
+		dst[i] = v*1.5 + 2.25
+	}
+	return nil
+}
+
+func (b *mockWASMBatchRunner) EvalF32Batch(_ context.Context, in, dst []float32) error {
+	for i, v := range in {
+		dst[i] = v*1.5 + 2.25
+	}
+	return nil
+}
+
+func (b *mockWASMBatchRunner) EvalI64BinaryBatch(_ context.Context, a, bb, dst []int64) error {
+	for i := range a {
+		dst[i] = a[i]*bb[i] - 19
+	}
+	return nil
+}
+
+func (b *mockWASMBatchRunner) EvalBytesBatch(_ context.Context, inData []byte, inOffsets []uint32, dstData []byte, dstOffsets []uint32) ([]byte, []uint32, error) {
+	count := len(inOffsets) - 1
+	out := dstData[:0]
+	dstOffsets[0] = 0
+	for i := range count {
+		s := inData[inOffsets[i]:inOffsets[i+1]]
+		out = append(out, bytes.ToUpper(s)...)
+		dstOffsets[i+1] = uint32(len(out))
+	}
+	return out, dstOffsets[:count+1], nil
+}
+
+func (b *mockWASMBatchRunner) EvalF32Dot(_ context.Context, a, bb []float32) (float32, error) {
+	var sum float32
+	for i := range a {
+		sum += a[i] * bb[i]
+	}
+	return sum, nil
+}
+
+func (b *mockWASMBatchRunner) EvalF32Cosine(_ context.Context, a, bb []float32) (float32, error) {
+	return 1, nil
+}
+
+func (b *mockWASMBatchRunner) EvalF32L2(_ context.Context, a, bb []float32) (float32, error) {
+	return 0, nil
+}
+
+func (b *mockWASMBatchRunner) Close() { b.closed.Store(true) }
+
+type mockWASMScalarRunner struct {
+	mod    *mockWASMModule
+	symbol string
+	closed atomic.Bool
+}
+
+func (s *mockWASMScalarRunner) CallI64(_ context.Context, a0 int64) (int64, error) {
+	return a0*2 + 1, nil
+}
+
+func (s *mockWASMScalarRunner) CallF64(_ context.Context, a0 float64) (float64, error) {
+	return a0 * 0.5, nil
+}
+
+func (s *mockWASMScalarRunner) CallI32(_ context.Context, a0 int32) (int32, error) {
+	return a0*2 + 1, nil
+}
+
+func (s *mockWASMScalarRunner) CallWithStack(_ context.Context, stack []uint64) error {
+	stack[0] = stack[0]*2 + 1
+	return nil
+}
+
+func (s *mockWASMScalarRunner) Close() { s.closed.Store(true) }
+
+func newTestMockWASMRuntime() *mockWASMRuntime {
+	return &mockWASMRuntime{
+		exports: map[string]mockWASMSig{
+			wasmExportEvalI64Batch:       {params: 3, results: 1},
+			wasmExportEvalF64Batch:       {params: 3, results: 1},
+			wasmExportEvalF32Batch:       {params: 3, results: 1},
+			wasmExportEvalI64BinaryBatch: {params: 4, results: 1},
+			wasmExportEvalBytesBatch:     {params: 6, results: 1},
+			wasmExportEvalF32Dot:         {params: 3, results: 1},
+			"double_i64":                 {params: 1, results: 1},
+			"half_f64":                   {params: 1, results: 1},
+		},
+	}
+}
+
+func installTestWASMRuntime(t *testing.T, rt WASMRuntime) {
+	t.Helper()
+	prev := RegisteredWASMRuntime()
+	RegisterWASMRuntime(rt)
+	t.Cleanup(func() { RegisterWASMRuntime(prev) })
 }
 
 func isDriverRaceDetector() bool {
@@ -92,28 +200,67 @@ func isDriverRaceDetector() bool {
 	return false
 }
 
-func TestWASMFuncTinyGoEndToEndAndPersistence(t *testing.T) {
+func TestWASMRuntimeUnregisteredReturnsActionableError(t *testing.T) {
+	installTestWASMRuntime(t, nil)
+
+	dir := t.TempDir()
+	db, err := stdsql.Open("vibedb", filepath.Join(dir, "nowasm.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	wasmB64 := base64.StdEncoding.EncodeToString(buildMinimalScalarWASM())
+	_, err = db.Exec(fmt.Sprintf(`CREATE FUNCTION my_scale(x BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s'`, wasmB64))
+	if err == nil {
+		t.Fatal("expected error when no WASM runtime is registered")
+	}
+	if !errors.Is(err, ErrWASMRuntimeUnavailable) {
+		t.Fatalf("err = %v, want ErrWASMRuntimeUnavailable", err)
+	}
+	var diag interface{ SQLState() string }
+	if !errors.As(err, &diag) || diag.SQLState() != "0A000" {
+		t.Fatalf("err = %v, want SQLSTATE 0A000", err)
+	}
+	if !strings.Contains(err.Error(), "github.com/thesyncim/vibedb-wasm") {
+		t.Fatalf("error %q should mention github.com/thesyncim/vibedb-wasm", err.Error())
+	}
+
+	// LANGUAGE sql must still work without a registered WASM runtime.
+	if _, err := db.Exec(`CREATE FUNCTION sql_add(a BIGINT, b BIGINT) RETURNS BIGINT LANGUAGE sql AS 'SELECT a + b'`); err != nil {
+		t.Fatalf("CREATE FUNCTION LANGUAGE sql failed without WASM runtime: %v", err)
+	}
+	var got int64
+	if err := db.QueryRow(`SELECT sql_add(19, 23)`).Scan(&got); err != nil {
+		t.Fatalf("SELECT sql_add: %v", err)
+	}
+	if got != 42 {
+		t.Fatalf("sql_add(19, 23) = %d, want 42", got)
+	}
+}
+
+func TestWASMFuncHookEndToEndAndPersistence(t *testing.T) {
+	mock := newTestMockWASMRuntime()
+	installTestWASMRuntime(t, mock)
+
 	dir := t.TempDir()
 	dsn := filepath.Join(dir, "wasm.db")
-	wasmBytes, absPath := loadTinyGoWASMFixture(t)
-	wasmB64 := base64.StdEncoding.EncodeToString(wasmBytes)
-	scalarB64 := base64.StdEncoding.EncodeToString(buildMinimalScalarWASM())
+	wasmB64 := base64.StdEncoding.EncodeToString(buildMinimalScalarWASM())
 
 	db, err := stdsql.Open("vibedb", dsn)
 	if err != nil {
 		t.Fatalf("open: %v", err)
 	}
 
-	// 1. Register TinyGo batch functions (both base64 and file:// URI!) plus scalar WASM functions.
 	ddls := []string{
 		fmt.Sprintf(`CREATE FUNCTION my_scale(x BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s' SYMBOL 'vibedb_eval_i64_batch'`, wasmB64),
-		fmt.Sprintf(`CREATE FUNCTION my_scale_f64(x DOUBLE) RETURNS DOUBLE LANGUAGE wasm AS 'file://%s' SYMBOL 'vibedb_eval_f64_batch'`, absPath),
+		fmt.Sprintf(`CREATE FUNCTION my_scale_f64(x DOUBLE) RETURNS DOUBLE LANGUAGE wasm AS '%s' SYMBOL 'vibedb_eval_f64_batch'`, wasmB64),
 		fmt.Sprintf(`CREATE FUNCTION my_scale_f32(x REAL) RETURNS DOUBLE LANGUAGE wasm AS '%s' SYMBOL 'vibedb_eval_f32_batch'`, wasmB64),
 		fmt.Sprintf(`CREATE FUNCTION my_quad(a BIGINT, b BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s' SYMBOL 'vibedb_eval_i64_binary_batch'`, wasmB64),
 		fmt.Sprintf(`CREATE FUNCTION my_upper(s TEXT) RETURNS TEXT LANGUAGE wasm AS '%s' SYMBOL 'vibedb_eval_bytes_batch'`, wasmB64),
 		fmt.Sprintf(`CREATE FUNCTION my_dot(a VECTOR, b VECTOR) RETURNS DOUBLE LANGUAGE wasm AS '%s' SYMBOL 'vibedb_eval_f32_dot'`, wasmB64),
-		fmt.Sprintf(`CREATE FUNCTION double_i64(x BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s'`, scalarB64),
-		fmt.Sprintf(`CREATE FUNCTION half_f64(x DOUBLE) RETURNS DOUBLE LANGUAGE wasm AS '%s'`, scalarB64),
+		fmt.Sprintf(`CREATE FUNCTION double_i64(x BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s'`, wasmB64),
+		fmt.Sprintf(`CREATE FUNCTION half_f64(x DOUBLE) RETURNS DOUBLE LANGUAGE wasm AS '%s'`, wasmB64),
 	}
 	for _, ddl := range ddls {
 		if _, err := db.Exec(ddl); err != nil {
@@ -131,7 +278,6 @@ func TestWASMFuncTinyGoEndToEndAndPersistence(t *testing.T) {
 		}
 	}
 
-	// Create real table and insert rows (including a NULL row to verify strict NULL propagation).
 	if _, err := db.Exec(`CREATE TABLE items (id INTEGER PRIMARY KEY, val BIGINT, weight DOUBLE, label TEXT)`); err != nil {
 		t.Fatalf("CREATE TABLE: %v", err)
 	}
@@ -145,7 +291,6 @@ func TestWASMFuncTinyGoEndToEndAndPersistence(t *testing.T) {
 		t.Fatalf("INSERT null row: %v", err)
 	}
 
-	// 2. Vectorized batch query: SELECT id, my_scale(val), my_scale_f64(weight), my_upper(label) FROM items
 	rows, err := db.Query(`SELECT id, my_scale(val), my_scale_f64(weight), my_upper(label) FROM items`)
 	if err != nil {
 		t.Fatalf("batch SELECT: %v", err)
@@ -189,7 +334,6 @@ func TestWASMFuncTinyGoEndToEndAndPersistence(t *testing.T) {
 		t.Fatalf("gotCount = %d, want 21", gotCount)
 	}
 
-	// 3. Binary batch kernel + f32 batch kernel + scalar WASM functions + WHERE filter + expressions!
 	var q1, q2 int64
 	var f32Res, halfRes, dotRes float64
 	if err := db.QueryRow(`SELECT my_quad(5, 11), double_i64(21), my_scale_f32(4.0), half_f64(9.0), my_dot('[1,2,3]', '[4,5,6]')`).
@@ -200,17 +344,14 @@ func TestWASMFuncTinyGoEndToEndAndPersistence(t *testing.T) {
 		t.Fatalf("scalar WASM results mismatch: quad=%d double=%d f32=%v half=%v dot=%v", q1, q2, f32Res, halfRes, dotRes)
 	}
 
-	// Filter with WASM function in WHERE and expression in SELECT.
 	var filteredCount int64
 	if err := db.QueryRow(`SELECT COUNT(*) FROM items WHERE my_scale(val) > 300`).Scan(&filteredCount); err != nil {
 		t.Fatalf("WHERE WASM SELECT: %v", err)
 	}
-	// val = id*10; my_scale(val) = id*30 + 7 > 300 => id >= 10 (ids 10..20 = 11 rows)
 	if filteredCount != 11 {
 		t.Fatalf("WHERE my_scale(val) > 300 count = %d, want 11", filteredCount)
 	}
 
-	// 4. Close and reopen database: persisted WASM functions must reload cleanly!
 	if err := db.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -228,8 +369,7 @@ func TestWASMFuncTinyGoEndToEndAndPersistence(t *testing.T) {
 		t.Fatalf("post-reopen my_scale(100) = %d, want 307", afterReopen)
 	}
 
-	// 5. CREATE OR REPLACE FUNCTION updates behavior cleanly.
-	if _, err := db2.Exec(fmt.Sprintf(`CREATE OR REPLACE FUNCTION my_scale(x BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s' SYMBOL 'double_i64'`, scalarB64)); err != nil {
+	if _, err := db2.Exec(fmt.Sprintf(`CREATE OR REPLACE FUNCTION my_scale(x BIGINT) RETURNS BIGINT LANGUAGE wasm AS '%s' SYMBOL 'double_i64'`, wasmB64)); err != nil {
 		t.Fatalf("CREATE OR REPLACE FUNCTION: %v", err)
 	}
 	var replaced int64
@@ -240,7 +380,6 @@ func TestWASMFuncTinyGoEndToEndAndPersistence(t *testing.T) {
 		t.Fatalf("post-replace my_scale(100) = %d, want 201", replaced)
 	}
 
-	// 6. DROP FUNCTION unloads cleanly; subsequent calls fail; IF EXISTS is idempotent.
 	if _, err := db2.Exec(`DROP FUNCTION my_scale`); err != nil {
 		t.Fatalf("DROP FUNCTION: %v", err)
 	}
@@ -258,14 +397,21 @@ func TestWASMFuncTinyGoEndToEndAndPersistence(t *testing.T) {
 	if err := db2.QueryRow(`SELECT my_scale(100)`).Scan(&replaced); err == nil {
 		t.Fatal("SELECT my_scale after DROP FUNCTION unexpectedly succeeded")
 	}
+	if err := db2.Close(); err != nil {
+		t.Fatalf("Close db2: %v", err)
+	}
+	if got, want := mock.closes.Load(), mock.compiles.Load(); got != want {
+		t.Fatalf("mock closes = %d, compiles = %d (want equal)", got, want)
+	}
 }
 
 func TestWASMFuncZeroAlloc(t *testing.T) {
 	if isDriverRaceDetector() {
 		t.Skip("zero-alloc assertion skipped under -race")
 	}
+	installTestWASMRuntime(t, newTestMockWASMRuntime())
+
 	ctx := context.Background()
-	wasmBytes, _ := loadTinyGoWASMFixture(t)
 	reg := newWASMFuncRegistry()
 	defer reg.CloseAll()
 
@@ -275,7 +421,7 @@ func TestWASMFuncZeroAlloc(t *testing.T) {
 		ReturnType: "BIGINT",
 		Symbol:     "vibedb_eval_i64_batch",
 		Strict:     true,
-	}, wasmBytes)
+	}, buildMinimalScalarWASM())
 	if err != nil {
 		t.Fatalf("compile batch WASM: %v", err)
 	}
@@ -303,8 +449,8 @@ func TestWASMFuncZeroAlloc(t *testing.T) {
 		name string
 		sql  string
 	}{
-		{"tinygo_batch_i64", `SELECT id, my_scale(val) FROM items`},
-		{"scalar_wasm_i64", `SELECT id, double_i64(val) FROM items`},
+		{"batch_i64", `SELECT id, my_scale(val) FROM items`},
+		{"scalar_i64", `SELECT id, double_i64(val) FROM items`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var p sqlast.Parser
@@ -323,7 +469,6 @@ func TestWASMFuncZeroAlloc(t *testing.T) {
 			exec.Options.Workers = 1
 			exec.Options.CustomFuncs = reg
 
-			// Warm up arenas, WASM pool, and result cells.
 			for i := 0; i < 5; i++ {
 				if _, err := stmt.RunInto(&exec, src, nil); err != nil {
 					t.Fatalf("warmup: %v", err)
@@ -461,117 +606,4 @@ func TestPGExtensionCatalogAndLiveExtSQL(t *testing.T) {
 	if installedCount != 4 {
 		t.Fatalf("pg_extension count after drop = %d, want 4", installedCount)
 	}
-}
-
-func BenchmarkSQLWASMTinyGoBatchI64(b *testing.B) {
-	ctx := context.Background()
-	wasmBytes, _ := loadTinyGoWASMFixture(b)
-	reg := newWASMFuncRegistry()
-	defer reg.CloseAll()
-
-	fn, err := compileWASMFunc(ctx, persistedWASMFunc{
-		Name:       "my_scale",
-		Params:     []sqlast.FunctionParam{{Name: "x", Type: "BIGINT"}},
-		ReturnType: "BIGINT",
-		Symbol:     "vibedb_eval_i64_batch",
-		Strict:     true,
-	}, wasmBytes)
-	if err != nil {
-		b.Fatal(err)
-	}
-	reg.snap.Store(buildWASMFuncSnapshot([]compiledWASMFunc{*fn}, nil))
-
-	const nRows = 1024
-	var seg store.Segment
-	for i := 0; i < nRows; i++ {
-		if _, err := seg.Append([]byte(fmt.Sprintf(`{"id":%d,"val":%d}`, i+1, i))); err != nil {
-			b.Fatal(err)
-		}
-	}
-	src := query.FromSegment(&seg)
-
-	const sqlText = `SELECT my_scale(val) FROM items`
-	var p sqlast.Parser
-	p.SetFuncResolver(reg.HasFunc)
-	var tree sqlast.Statement
-	if err := p.ParseStatement(&tree, sqlText); err != nil {
-		b.Fatal(err)
-	}
-	stmt, err := query.PrepareParsedStatement(sqlText, tree.Select)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer stmt.Release()
-
-	var exec query.Exec
-	exec.Options.Workers = 1
-	exec.Options.CustomFuncs = reg
-	if _, err := stmt.RunInto(&exec, src, nil); err != nil {
-		b.Fatal(err)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := stmt.RunInto(&exec, src, nil); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*nRows), "ns/row")
-}
-
-func BenchmarkSQLWASMScalarI64(b *testing.B) {
-	ctx := context.Background()
-	reg := newWASMFuncRegistry()
-	defer reg.CloseAll()
-
-	fn, err := compileWASMFunc(ctx, persistedWASMFunc{
-		Name:       "double_i64",
-		Params:     []sqlast.FunctionParam{{Name: "x", Type: "BIGINT"}},
-		ReturnType: "BIGINT",
-		Symbol:     "double_i64",
-		Strict:     true,
-	}, buildMinimalScalarWASM())
-	if err != nil {
-		b.Fatal(err)
-	}
-	reg.snap.Store(buildWASMFuncSnapshot([]compiledWASMFunc{*fn}, nil))
-
-	const nRows = 1024
-	var seg store.Segment
-	for i := 0; i < nRows; i++ {
-		if _, err := seg.Append([]byte(fmt.Sprintf(`{"id":%d,"val":%d}`, i+1, i))); err != nil {
-			b.Fatal(err)
-		}
-	}
-	src := query.FromSegment(&seg)
-
-	const sqlText = `SELECT double_i64(val) FROM items`
-	var p sqlast.Parser
-	p.SetFuncResolver(reg.HasFunc)
-	var tree sqlast.Statement
-	if err := p.ParseStatement(&tree, sqlText); err != nil {
-		b.Fatal(err)
-	}
-	stmt, err := query.PrepareParsedStatement(sqlText, tree.Select)
-	if err != nil {
-		b.Fatal(err)
-	}
-	defer stmt.Release()
-
-	var exec query.Exec
-	exec.Options.Workers = 1
-	exec.Options.CustomFuncs = reg
-	if _, err := stmt.RunInto(&exec, src, nil); err != nil {
-		b.Fatal(err)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if _, err := stmt.RunInto(&exec, src, nil); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*nRows), "ns/row")
 }

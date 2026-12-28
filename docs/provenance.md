@@ -49,7 +49,6 @@ The [root manifest](../go.mod) pins the following direct dependencies:
 
 - `github.com/cespare/xxhash/v2` — placement hashing and planner statistics.
 - `github.com/pierrec/lz4/v4` — exact primary pack compression (BSD; no root `LICENSE-LZ4` yet).
-- `github.com/tetratelabs/wazero` — WebAssembly runtime for [guest functions](../sdk/wasmext/README.md).
 - `github.com/thesyncim/vibejson` — JSON parsing, canonical cells, `x/jsoncmp`, and `x/keyhash` (ships its own `LICENSE-GO` / `LICENSE-SIMDJSON`).
 - `go.etcd.io/raft/v3` — Raft types, storage interfaces, quorum, membership, and progress tracking.
 - `golang.org/x/sys` — OS syscalls.
@@ -61,6 +60,7 @@ Optional tools keep their dependencies in separate nested manifests:
 - `integration/pgclient` (`pgx/v5`, `lib/pq`, `uptrace/bun`)
 - `integration/pgcompat` (fetches pinned PostgreSQL 18.6 corpus)
 - `x/vitessroute` (`vitess.io/vitess` v0.24.2, imported **only in tests** as a differential oracle).
+- External optional runtime: `github.com/thesyncim/vibedb-wasm` (`wazero`-backed WebAssembly UDF runtime for [guest functions](../sdk/wasmext/README.md), registered via `sql/driver.RegisterWASMRuntime`).
 
 ## Derived algorithms
 
