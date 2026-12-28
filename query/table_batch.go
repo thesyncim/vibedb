@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"slices"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/bytemap"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -560,7 +559,7 @@ func (s *Statement) ReadsTableBatches() bool {
 // batches, and one without a batch is empty. Execution borrows the cells: they
 // must stay unchanged while the result is in use.
 func FromTableBatches(batches []TableBatch) Source {
-	return Source{kind: sourceTableBatches, payload: unsafe.Pointer(&batches)}
+	return newPayloadSource(sourceTableBatches, &batches)
 }
 
 // loadBatches fills the operand's relation with its table's rows. Only a value

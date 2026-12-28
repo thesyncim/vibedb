@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"unsafe"
+	"reflect"
 )
 
 const (
@@ -315,8 +315,8 @@ func setTreeControlRetainedBytes(nodes, slots int) int64 {
 	if nodes < 0 || slots < 0 {
 		return math.MaxInt64
 	}
-	perNode := int64(3*unsafe.Sizeof(int(0)) + unsafe.Sizeof(uint8(0)))
-	perSlot := int64(unsafe.Sizeof(setTreeSlot{}) + unsafe.Sizeof(int(0)))
+	perNode := int64(3*wordBytes + 1)
+	perSlot := int64(reflect.TypeFor[setTreeSlot]().Size()) + int64(wordBytes)
 	return saturatedBytes(
 		saturatedProduct(int64(nodes), perNode),
 		saturatedProduct(int64(slots), perSlot),

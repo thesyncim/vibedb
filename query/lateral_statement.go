@@ -3,8 +3,8 @@ package query
 import (
 	"fmt"
 	"math"
+	"reflect"
 	"regexp"
-	"unsafe"
 
 	sqlast "github.com/thesyncim/vibedb/sql"
 )
@@ -330,7 +330,7 @@ func (l *statementLateral) materializeRights(
 	}
 	defer clear(l.args)
 	workspace := saturatedProduct(
-		int64(left.rows), int64(unsafe.Sizeof(relationSpool{})+unsafe.Sizeof(int64(0))),
+		int64(left.rows), int64(reflect.TypeFor[relationSpool]().Size())+8,
 	)
 	if workspace == math.MaxInt64 {
 		return &IntermediateBudgetError{

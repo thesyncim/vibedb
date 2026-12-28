@@ -56,12 +56,22 @@ type Source struct {
 	// before overlay support; adding an interface field here made every
 	// ordinary database/sql query retain 16 extra bytes even though it never
 	// used an overlay.
-	payload unsafe.Pointer
+	payload sourcePayload
 	heap    store.Snapshot
 	file    *durable.Snapshot
 	catalog heapCatalog
 	files   durable.DatabaseSnapshot
 	name    string
+}
+
+type sourcePayload = unsafe.Pointer
+
+func newPayloadSource[T any](kind sourceKind, p *T) Source {
+	return Source{kind: kind, payload: unsafe.Pointer(p)}
+}
+
+func newFilePayloadSource[T any](kind sourceKind, file *durable.Snapshot, p *T) Source {
+	return Source{kind: kind, file: file, payload: unsafe.Pointer(p)}
 }
 
 // NamedSnapshot pairs a table name with its immutable heap snapshot for

@@ -425,6 +425,10 @@ func appendArena(arena, src []byte) ([]byte, []byte) {
 // alignment add; wordIs64 is 1 on a 64-bit target and 0 otherwise.
 const (
 	wordIs64           = bits.UintSize / 64
+	wordBytes          = bits.UintSize / 8
+	sliceBytes         = 3 * wordBytes
+	stringBytes        = 2 * wordBytes
+	interfaceBytes     = 2 * wordBytes
 	scalarStructBytes  = 48 + 40*wordIs64
 	fileRowStructBytes = 32 + 24*wordIs64
 	aggAccStructBytes  = 52 + (64-52)*wordIs64

@@ -3,7 +3,6 @@ package graph
 import (
 	"context"
 	"sync"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/vgraph"
 )
@@ -93,8 +92,8 @@ func (r *DistanceReader) initWorkspace(dir string, mapped bool) error {
 			return err
 		}
 		r.release = release
-		r.seen = unsafe.Slice((*uint64)(unsafe.Pointer(&data[0])), int(words))
-		r.queue = unsafe.Slice((*NodeID)(unsafe.Pointer(&data[8*words])), int(capacity))[:0]
+		r.seen = mappedSlice[uint64](data, int(words))
+		r.queue = mappedSlice[NodeID](data[8*words:], int(capacity))[:0]
 		r.started = true
 		return nil
 	}

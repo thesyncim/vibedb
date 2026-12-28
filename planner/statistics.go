@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"unicode/utf8"
-	"unsafe"
 )
 
 var ErrInvalidStatistics = errors.New("planner: invalid statistics")
@@ -564,17 +564,25 @@ func (c *StatisticsCatalog) Descriptors() []TableStatistics {
 	return out
 }
 
+var (
+	compactTableStatisticBytes     = uint64(reflect.TypeFor[compactTableStatistic]().Size())
+	compactColumnStatisticBytes    = uint64(reflect.TypeFor[compactColumnStatistic]().Size())
+	compactValueFrequencyBytes     = uint64(reflect.TypeFor[compactValueFrequency]().Size())
+	compactHistogramBucketBytes    = uint64(reflect.TypeFor[compactHistogramBucket]().Size())
+	compactPartitionStatisticBytes = uint64(reflect.TypeFor[compactPartitionStatistic]().Size())
+)
+
 // RetainedBytes reports the exact owned flat-directory capacities plus the
 // interned string arena. It excludes one StatisticsCatalog header.
 func (c *StatisticsCatalog) RetainedBytes() uint64 {
 	if c == nil {
 		return 0
 	}
-	return uint64(cap(c.tables))*uint64(unsafe.Sizeof(compactTableStatistic{})) +
-		uint64(cap(c.columns))*uint64(unsafe.Sizeof(compactColumnStatistic{})) +
-		uint64(cap(c.common))*uint64(unsafe.Sizeof(compactValueFrequency{})) +
-		uint64(cap(c.histogram))*uint64(unsafe.Sizeof(compactHistogramBucket{})) +
-		uint64(cap(c.partitions))*uint64(unsafe.Sizeof(compactPartitionStatistic{})) +
+	return uint64(cap(c.tables))*compactTableStatisticBytes +
+		uint64(cap(c.columns))*compactColumnStatisticBytes +
+		uint64(cap(c.common))*compactValueFrequencyBytes +
+		uint64(cap(c.histogram))*compactHistogramBucketBytes +
+		uint64(cap(c.partitions))*compactPartitionStatisticBytes +
 		uint64(len(c.arena)) + c.groupRetainedBytes()
 }
 

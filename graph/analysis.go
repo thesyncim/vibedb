@@ -3,7 +3,6 @@ package graph
 import (
 	"context"
 	"errors"
-	"unsafe"
 )
 
 // AnalysisScratch belongs to one worker. The zero value grows on demand.
@@ -150,10 +149,8 @@ func takeArray[T ~uint32 | ~uint64 | ~float64](r *analysisRun) []T {
 	if n == 0 {
 		return nil
 	}
-	var v T
-	size := n * int(unsafe.Sizeof(v))
-	a := unsafe.Slice((*T)(unsafe.Pointer(&r.data[0])), n)
-	r.data = r.data[size:]
+	var a []T
+	a, r.data = mappedSliceTake[T](r.data, n)
 	return a
 }
 

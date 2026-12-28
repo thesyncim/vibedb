@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -188,12 +188,12 @@ func (b *fileJoinBatchBudget) admitRow(
 	entryRequired := saturatedProduct(
 		saturatedProduct(
 			entryUnits,
-			int64(unsafe.Sizeof(vibejson.IndexEntry{})),
+			vibejsonIndexEntryBytes,
 		),
 		4,
 	)
 	// store.Segment begins with 512 entries.
-	minimumEntries := int64(512) * int64(unsafe.Sizeof(vibejson.IndexEntry{}))
+	minimumEntries := int64(512) * vibejsonIndexEntryBytes
 	if entryRequired < minimumEntries {
 		entryRequired = minimumEntries
 	}
@@ -205,10 +205,10 @@ func (b *fileJoinBatchBudget) admitRow(
 		return err
 	}
 
-	perRow := int64(unsafe.Sizeof(int(0))) +
-		int64(unsafe.Sizeof(vibejson.Index{}))
+	perRow := int64(wordBytes) +
+		vibejsonIndexBytes
 	if needKeys {
-		perRow += int64(unsafe.Sizeof(string("")))
+		perRow += int64(stringBytes)
 	}
 	rowRequired := saturatedProduct(
 		saturatedProduct(rows, perRow),
@@ -261,10 +261,9 @@ func (p *plan) durableBatchRowFixedBytes(rows int) int64 {
 		return math.MaxInt64
 	}
 	const capacityFactor = int64(2)
-	rawBytes := int64(unsafe.Sizeof(vibejson.RawValue{}))
-	scalarBytes := int64(unsafe.Sizeof(scalar{}))
-	intBytes := int64(unsafe.Sizeof(int(0)))
-	sliceBytes := int64(unsafe.Sizeof([]byte{}))
+	rawBytes := vibejsonRawValueBytes
+	scalarBytes := int64(scalarStructBytes)
+	intBytes := int64(wordBytes)
 
 	perRow := saturatedProduct(
 		int64(len(p.valuePaths)),
@@ -301,7 +300,7 @@ func (p *plan) durableBatchRowFixedBytes(rows int) int64 {
 			outer,
 			saturatedProduct(
 				int64(max(8, len(p.numPaths))),
-				int64(unsafe.Sizeof(numColumn{})),
+				int64(reflect.TypeFor[numColumn]().Size()),
 			),
 		)
 	}

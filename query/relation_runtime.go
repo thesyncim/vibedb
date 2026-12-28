@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"unsafe"
+	"reflect"
 )
 
 // The defaults of limits that a statement has only on request. Arithmetic on
@@ -26,15 +26,19 @@ const DefaultIntermediateBytes = NoByteLimit
 // while steady-state workloads stay 0 allocs/op.
 const maxRetainedOperatorSlabBytes int64 = 256 << 10
 
+var (
+	extKeySlotBytes     = int64(reflect.TypeFor[extKeySlot]().Size())
+	extAggStateBytes    = int64(reflect.TypeFor[extAggState]().Size())
+	extAggStrNodeBytes  = int64(reflect.TypeFor[extAggStrNode]().Size())
+	extAggElemNodeBytes = int64(reflect.TypeFor[extAggElemNode]().Size())
+	subqueryScalarBytes = int64(reflect.TypeFor[subqueryScalar]().Size())
+)
+
 const (
-	extKeySlotBytes     = int64(unsafe.Sizeof(extKeySlot{}))
-	extAggStateBytes    = int64(unsafe.Sizeof(extAggState{}))
-	extAggStrNodeBytes  = int64(unsafe.Sizeof(extAggStrNode{}))
-	extAggElemNodeBytes = int64(unsafe.Sizeof(extAggElemNode{}))
-	int32Bytes          = int64(unsafe.Sizeof(int32(0)))
-	uint32Bytes         = int64(unsafe.Sizeof(uint32(0)))
-	uint64Bytes         = int64(unsafe.Sizeof(uint64(0)))
-	int64Bytes          = int64(unsafe.Sizeof(int64(0)))
+	int32Bytes  int64 = 4
+	uint32Bytes int64 = 4
+	uint64Bytes int64 = 8
+	int64Bytes  int64 = 8
 )
 
 func resetOrDropSlice[T any](s []T, elemBytes int64) []T {
@@ -180,8 +184,8 @@ func predicateValuesRetainedBytes(known int, payload int64) int64 {
 	if known < 0 || payload < 0 {
 		return math.MaxInt64
 	}
-	perValue := int64(unsafe.Sizeof(subqueryScalar{})) +
-		int64(unsafe.Sizeof(any(nil)))
+	perValue := subqueryScalarBytes +
+		int64(interfaceBytes)
 	return saturatedBytes(
 		saturatedProduct(int64(known), perValue), payload,
 	)

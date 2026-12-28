@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
 )
@@ -148,7 +148,7 @@ func (b *groupBatch) release(phase int) error {
 		}
 	}
 	b.file = portalFile{}
-	b.idleBytes = int64(unsafe.Sizeof(*b))
+	b.idleBytes = int64(reflect.TypeFor[groupBatch]().Size())
 	for _, s := range b.sections {
 		if s == nil {
 			break
@@ -157,7 +157,7 @@ func (b *groupBatch) release(phase int) error {
 		g, buf := clearDecoded(c.group, c.fr.buf)
 		rd := c.fr.r
 		rd.Reset(nil)
-		b.idleBytes += decodedBytes(g, buf) + int64(rd.Size()) + int64(unsafe.Sizeof(*s)+unsafe.Sizeof(*rd))
+		b.idleBytes += decodedBytes(g, buf) + int64(rd.Size()) + int64(reflect.TypeFor[groupSection]().Size()+reflect.TypeFor[bufio.Reader]().Size())
 		*c = groupCursor{group: g, fr: spillFrameReader{r: rd, buf: buf}}
 	}
 	b.spare, b.carry = clearDecoded(b.spare, b.carry)

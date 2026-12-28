@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 	"weak"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
@@ -735,7 +734,6 @@ type dimSpecStamp struct {
 }
 
 type dimTableIDEntry struct {
-	ptr     uintptr
 	weakPtr weak.Pointer[store.Chunk]
 	tableID uint64
 }
@@ -754,12 +752,11 @@ func (r *dimTableIDRegistry) lookup(chunk *store.Chunk) uint64 {
 	if chunk == nil {
 		return 0
 	}
-	ptr := uintptr(unsafe.Pointer(chunk))
 	d := r.dir.Load()
 	if d != nil {
 		for i := range d.entries {
 			e := &d.entries[i]
-			if e.ptr == ptr && e.weakPtr.Value() == chunk {
+			if e.weakPtr.Value() == chunk {
 				return e.tableID
 			}
 		}
@@ -785,7 +782,6 @@ func (r *dimTableIDRegistry) lookup(chunk *store.Chunk) uint64 {
 	r.nextID++
 	id := r.nextID
 	kept = append(kept, dimTableIDEntry{
-		ptr:     ptr,
 		weakPtr: weak.Make(chunk),
 		tableID: id,
 	})

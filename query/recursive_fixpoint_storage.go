@@ -5,7 +5,7 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibejson/x/byteview"
 )
@@ -64,10 +64,10 @@ func (s *recursiveSpool) retainedBytes() int64 {
 		return 0
 	}
 	return saturatedBytes(
-		saturatedProduct(int64(len(s.cells)), int64(unsafe.Sizeof(recursiveCell{}))),
+		saturatedProduct(int64(len(s.cells)), int64(reflect.TypeFor[recursiveCell]().Size())),
 		saturatedBytes(
 			int64(len(s.data)),
-			saturatedProduct(int64(len(s.ends)), int64(unsafe.Sizeof(int(0)))),
+			saturatedProduct(int64(len(s.ends)), int64(wordBytes)),
 		),
 	)
 }
@@ -77,8 +77,8 @@ func recursiveRowRetainedBytes(columns int, payload int64) int64 {
 		return math.MaxInt64
 	}
 	return saturatedBytes(
-		saturatedProduct(int64(columns), int64(unsafe.Sizeof(recursiveCell{}))),
-		saturatedBytes(payload, int64(unsafe.Sizeof(int(0)))),
+		saturatedProduct(int64(columns), int64(reflect.TypeFor[recursiveCell]().Size())),
+		saturatedBytes(payload, int64(wordBytes)),
 	)
 }
 
@@ -530,8 +530,8 @@ func recursiveIdentityRetainedBytes(slots, entries int) int64 {
 		return math.MaxInt64
 	}
 	return saturatedBytes(
-		saturatedProduct(int64(slots), int64(unsafe.Sizeof(uint32(0)))),
-		saturatedProduct(int64(entries), int64(unsafe.Sizeof(recursiveIdentityEntry{}))),
+		saturatedProduct(int64(slots), 4),
+		saturatedProduct(int64(entries), int64(reflect.TypeFor[recursiveIdentityEntry]().Size())),
 	)
 }
 

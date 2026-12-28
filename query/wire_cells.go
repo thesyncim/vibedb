@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"math"
 	"strings"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/filterterm"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -62,7 +61,11 @@ func (c Cell) CleanSpelling() ([]byte, bool) {
 // It may also return nil for an empty string.
 func CleanStringSpelling(c *Cell) []byte {
 	if c.kind != TypeString || len(c.raw) < 2 || len(c.text) != len(c.raw)-2 ||
-		unsafe.StringData(c.text) != &c.raw[1] || c.raw[0] != '"' {
+		c.raw[0] != '"' {
+		return nil
+	}
+	view := byteview.Bytes(c.text)
+	if len(view) == 0 || &view[0] != &c.raw[1] {
 		return nil
 	}
 	return c.raw

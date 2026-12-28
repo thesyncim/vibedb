@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
 )
@@ -250,7 +250,7 @@ func (s *relationSpool) materialize(
 	var charge int64
 
 	columnHeaders := saturatedProduct(
-		int64(columns), int64(unsafe.Sizeof(spoolColumn{})),
+		int64(columns), int64(reflect.TypeFor[spoolColumn]().Size()),
 	)
 	if err := frame.reserveSpoolBytes(resource, &charge, columnHeaders); err != nil {
 		return s.abortMaterialize(wasEmpty, frame, charge, err)
@@ -264,7 +264,7 @@ func (s *relationSpool) materialize(
 	s.acquirePooled()
 
 	rowCellBytes := saturatedProduct(
-		int64(columns), int64(unsafe.Sizeof(spoolCell{})),
+		int64(columns), joinSpoolCellBytes,
 	)
 	if cap(s.columns) < columns {
 		s.columns = make([]spoolColumn, columns)
@@ -530,10 +530,10 @@ func relationSpoolRetainedBytes(rows, columns int, payload int64) int64 {
 		return math.MaxInt64
 	}
 	columnHeaders := saturatedProduct(
-		int64(columns), int64(unsafe.Sizeof(spoolColumn{})),
+		int64(columns), int64(reflect.TypeFor[spoolColumn]().Size()),
 	)
 	cells := saturatedProduct(int64(rows), int64(columns))
-	cellBytes := saturatedProduct(cells, int64(unsafe.Sizeof(spoolCell{})))
+	cellBytes := saturatedProduct(cells, joinSpoolCellBytes)
 	return saturatedBytes(saturatedBytes(columnHeaders, cellBytes), payload)
 }
 

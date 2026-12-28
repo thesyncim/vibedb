@@ -5,7 +5,7 @@ import (
 	"hash/maphash"
 	"math"
 	"math/bits"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibedb/store"
 	"github.com/thesyncim/vibedb/store/durable"
@@ -203,7 +203,7 @@ func (b *markBinding) growGroups(entries int, work *heapWorkBudget) error {
 		return err
 	}
 	if work != nil {
-		required := saturatedProduct(int64(want), int64(unsafe.Sizeof(int32(0)))*2)
+		required := saturatedProduct(int64(want), 4*2)
 		if err := work.admitHighWater("correlated mark group directory", required, &b.groupReserved); err != nil {
 			return err
 		}
@@ -227,7 +227,7 @@ func (b *markBinding) growValues(entries int, work *heapWorkBudget) error {
 		return err
 	}
 	if work != nil {
-		required := saturatedProduct(int64(want), int64(unsafe.Sizeof(int32(0)))*2)
+		required := saturatedProduct(int64(want), 4*2)
 		if err := work.admitHighWater("correlated mark value directory", required, &b.valueReserved); err != nil {
 			return err
 		}
@@ -256,7 +256,7 @@ func buildMarkIndex(
 		return vibejson.Index{}, err
 	}
 	if work != nil {
-		required := saturatedProduct(int64(need), int64(unsafe.Sizeof(vibejson.IndexEntry{}))*2)
+		required := saturatedProduct(int64(need), int64(reflect.TypeFor[vibejson.IndexEntry]().Size())*2)
 		if err := work.admitHighWater("correlated mark structural JSON tape", required, reserved); err != nil {
 			return vibejson.Index{}, err
 		}
@@ -352,8 +352,8 @@ func (b *markBinding) addGroup(hash uint64, cols [][]scalar, row int, work *heap
 		return markEmpty, err
 	}
 	if work != nil {
-		fixed := int64(unsafe.Sizeof(markGroup{})) +
-			int64(len(b.plan.innerKeys))*int64(unsafe.Sizeof(markCell{}))
+		fixed := int64(reflect.TypeFor[markGroup]().Size()) +
+			int64(len(b.plan.innerKeys))*int64(reflect.TypeFor[markCell]().Size())
 		if err := work.admit("correlated mark grouped state", saturatedProduct(fixed, 2)); err != nil {
 			return markEmpty, err
 		}
@@ -440,7 +440,7 @@ func (b *markBinding) addValue(group int32, value scalar, work *heapWorkBudget) 
 	if work != nil {
 		if err := work.admit(
 			"correlated mark membership state",
-			saturatedProduct(int64(unsafe.Sizeof(markValue{})), 2),
+			saturatedProduct(int64(reflect.TypeFor[markValue]().Size()), 2),
 		); err != nil {
 			return err
 		}
@@ -575,7 +575,7 @@ func (b *markBinding) collectHeap(inner store.Snapshot, work *heapWorkBudget) er
 		if err := work.admit(
 			"correlated mark live-mask workspace",
 			saturatedProduct(
-				saturatedProduct(int64(inner.Chunks()), int64(unsafe.Sizeof(store.Mask{}))),
+				saturatedProduct(int64(inner.Chunks()), int64(reflect.TypeFor[store.Mask]().Size())),
 				2,
 			),
 		); err != nil {

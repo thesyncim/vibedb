@@ -18,6 +18,23 @@ type FileWorkspace struct {
 	release      func() error
 }
 
+// mappedSlice aliases n elements of T at the start of an aligned mmap- or
+// heap-backed byte slice. Callers guarantee b is non-empty, suitably aligned,
+// and at least n*sizeof(T) bytes long.
+func mappedSlice[T any](b []byte, n int) []T {
+	return unsafe.Slice((*T)(unsafe.Pointer(&b[0])), n)
+}
+
+// mappedSliceTake returns a typed slice view of n pointer-free elements from
+// the front of b together with the remaining tail bytes.
+func mappedSliceTake[T ~uint32 | ~uint64 | ~float64](b []byte, n int) ([]T, []byte) {
+	var v T
+	size := n * int(unsafe.Sizeof(v))
+	return mappedSlice[T](b, n), b[size:]
+}
+
+const csrEdgeBytes = uint64(unsafe.Sizeof(vgraph.CSREdge{}))
+
 // NewFileWorkspace provisions scratch for nodeCount nodes. Pass Nodes[:0]
 // and Offsets[:0] to path, traversal and component calls to keep their outputs
 // off the Go heap. For PPR use a positive TopK to bound caller-owned scores.
@@ -35,7 +52,7 @@ func NewFileWorkspace(dir string, nodeCount uint32) (*FileWorkspace, error) {
 	}
 	w := &FileWorkspace{release: release}
 	if words != 0 {
-		w.Traversal.visited = unsafe.Slice((*uint64)(unsafe.Pointer(&b[0])), int(words))
+		w.Traversal.visited = mappedSlice[uint64](b, int(words))
 	}
 	w.Traversal.fixed = true
 	w.Traversal.limit, w.Analysis.limit = NodeID(nodeCount), NodeID(nodeCount)
@@ -47,12 +64,12 @@ func NewFileWorkspace(dir string, nodeCount uint32) (*FileWorkspace, error) {
 	g := &graphPages{seen: w.Traversal.visited}
 	g.cache.fixed, g.cache.limit = true, NodeID(nodeCount)
 	if n != 0 {
-		g.candidates = unsafe.Slice((*NodeID)(unsafe.Pointer(&b[0])), int(n))[:0]
+		g.candidates = mappedSlice[NodeID](b, int(n))[:0]
 	}
 	w.Intersection.remote = g
 	b = b[24*n:]
-	w.Nodes = unsafe.Slice((*NodeID)(unsafe.Pointer(&b[0])), int(n))[:0]
-	w.Offsets = unsafe.Slice((*uint32)(unsafe.Pointer(&b[4*n])), int(n)+1)[:0]
+	w.Nodes = mappedSlice[NodeID](b, int(n))[:0]
+	w.Offsets = mappedSlice[uint32](b[4*n:], int(n)+1)[:0]
 	return w, nil
 }
 

@@ -2,7 +2,6 @@ package query
 
 import (
 	"fmt"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/store/durable"
 	"github.com/thesyncim/vibejson"
@@ -75,7 +74,7 @@ func (op *relationJoinOperand) materializeMutationTarget(src Source, cancel *Can
 		if err := cancel.checkpoint(spool.rows); err != nil {
 			return err
 		}
-		if err := frame.reserveSpoolBytes(resource, &op.active, int64(unsafe.Sizeof(spoolCell{}))); err != nil {
+		if err := frame.reserveSpoolBytes(resource, &op.active, joinSpoolCellBytes); err != nil {
 			return err
 		}
 		rawSlab, rawOff, raw, err := spool.appendOwnedBytesGrowSpan(doc, cancel, frame, resource, &op.active)

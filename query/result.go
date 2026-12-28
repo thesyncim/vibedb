@@ -3,7 +3,6 @@ package query
 import (
 	"math"
 	"strconv"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/pginput"
 	"github.com/thesyncim/vibedb/store"
@@ -80,7 +79,7 @@ type Result struct {
 // Durable sources copy every cell into Result-owned storage and are never
 // held, so a warm Exec keeps no durable table graph alive.
 type resultBorrow struct {
-	payload unsafe.Pointer
+	payload sourcePayload
 	heap    store.Snapshot
 	catalog heapCatalog
 }

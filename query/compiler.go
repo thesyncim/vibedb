@@ -1,8 +1,8 @@
 package query
 
 import (
+	"reflect"
 	"slices"
-	"unsafe"
 
 	"github.com/thesyncim/vibejson"
 	"github.com/thesyncim/vibejson/x/byteview"
@@ -520,7 +520,7 @@ const arenaMinElements = 4
 // element type, never fewer than arenaMinElements. A zero-sized element type
 // would divide by zero rather than answer a size, so it takes the floor too.
 func (a *chunkArena[T]) firstChunk() int {
-	size := int(unsafe.Sizeof(*new(T)))
+	size := int(reflect.TypeFor[T]().Size())
 	if size > 0 {
 		if n := arenaChunkBytes / size; n > arenaMinElements {
 			return n

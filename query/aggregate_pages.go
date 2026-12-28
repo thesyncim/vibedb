@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"reflect"
 	"sync"
-	"unsafe"
 
 	"github.com/thesyncim/vibedb/internal/memlife"
 	sqlast "github.com/thesyncim/vibedb/sql"
@@ -363,9 +363,16 @@ type noscanGroupIndex struct {
 	limit     int
 }
 
+var (
+	noscanGroupSlotBytes = uint64(reflect.TypeFor[noscanGroupSlot]().Size())
+	noscanGroupDescBytes = uint64(reflect.TypeFor[noscanGroupDesc]().Size())
+	noscanAggSlotBytes   = uint64(reflect.TypeFor[noscanAggSlot]().Size())
+	fileGroupStructBytes = uint64(reflect.TypeFor[fileGroup]().Size())
+)
+
 func (t *noscanGroupIndex) retainedBytes() uint64 {
 	return uint64(cap(t.ctrl)) +
-		uint64(cap(t.slots))*uint64(unsafe.Sizeof(noscanGroupSlot{}))
+		uint64(cap(t.slots))*noscanGroupSlotBytes
 }
 
 func (t *noscanGroupIndex) reset() {
@@ -608,12 +615,12 @@ func (s *noscanGroupSlab) isLarge() bool {
 
 func (s *noscanGroupSlab) retainedBytes() uint64 {
 	return s.index.retainedBytes() +
-		uint64(cap(s.descs))*uint64(unsafe.Sizeof(noscanGroupDesc{})) +
+		uint64(cap(s.descs))*noscanGroupDescBytes +
 		uint64(cap(s.keyData)) +
 		uint64(cap(s.valData)) +
-		uint64(cap(s.accs))*uint64(unsafe.Sizeof(noscanAggSlot{})) +
+		uint64(cap(s.accs))*noscanAggSlotBytes +
 		uint64(cap(s.order))*4 +
-		uint64(cap(s.overflow)+cap(s.overflowFree))*uint64(unsafe.Sizeof((*numberAcc)(nil)))
+		uint64(cap(s.overflow)+cap(s.overflowFree))*uint64(wordBytes)
 }
 
 func (s *noscanGroupSlab) reset() {
@@ -760,14 +767,14 @@ func (s *noscanGroupSlab) decodeScalarsInto(id int, dst []scalar) {
 }
 
 func (g *pageGroups) retainedBytes() uint64 {
-	return uint64(cap(g.groups))*uint64(unsafe.Sizeof(fileGroup{})) +
+	return uint64(cap(g.groups))*fileGroupStructBytes +
 		g.index.retainedBytes() +
 		g.slab.retainedBytes() +
 		uint64(cap(g.arena.bytes)) +
-		uint64(cap(g.arena.heads))*uint64(unsafe.Sizeof(scalar{})) +
-		uint64(cap(g.arena.accs))*uint64(unsafe.Sizeof(aggAcc{})) +
-		uint64(cap(g.scratchScalars))*uint64(unsafe.Sizeof(scalar{})) +
-		uint64(cap(g.scratchAccs))*uint64(unsafe.Sizeof(aggAcc{}))
+		uint64(cap(g.arena.heads))*uint64(scalarStructBytes) +
+		uint64(cap(g.arena.accs))*uint64(aggAccStructBytes) +
+		uint64(cap(g.scratchScalars))*uint64(scalarStructBytes) +
+		uint64(cap(g.scratchAccs))*uint64(aggAccStructBytes)
 }
 
 func (g *pageGroups) materializeAll() {
@@ -958,6 +965,6 @@ func (g *pageGroups) fold(p *plan, w *Workspace, rows []int, r *groupPageStream)
 }
 
 func keyGroupFixedBytes(n int) int64 {
-	return int64(3*unsafe.Sizeof(noscanGroupDesc{})+6*(unsafe.Sizeof(noscanGroupSlot{})+1)) +
+	return int64(3*noscanGroupDescBytes+6*(noscanGroupSlotBytes+1)) +
 		saturatedProduct(int64(n), 16)
 }

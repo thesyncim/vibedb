@@ -1,6 +1,6 @@
 package query
 
-import "unsafe"
+import "reflect"
 
 // ResetReadForReuse releases execution state while retaining bounded, scrubbed
 // result arrays, scalar scan buffers and column blocks. It is only valid after the cursor has
@@ -67,7 +67,7 @@ func (s *fileSmallScan) readReuseBytes() int64 {
 		return 0
 	}
 	// Include the method-value closure in addition to the scan object.
-	total := int64(unsafe.Sizeof(*s)) + 32
+	total := int64(reflect.TypeFor[fileSmallScan]().Size()) + 32
 	for _, size := range []int64{
 		readReuseColumnBytes(s.work.raws), readReuseColumnBytes(s.work.ctx.values),
 		readReuseStatementSliceBytes(s.work.selected),

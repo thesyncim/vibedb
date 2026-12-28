@@ -3,7 +3,7 @@ package query
 import (
 	"math"
 	"math/bits"
-	"unsafe"
+	"reflect"
 
 	"github.com/thesyncim/vibejson/x/keyhash"
 )
@@ -40,7 +40,7 @@ func (t *fileGroupIndex) len() int {
 
 func (t *fileGroupIndex) retainedBytes() uint64 {
 	return uint64(cap(t.ctrl)) +
-		uint64(cap(t.slots))*uint64(unsafe.Sizeof(fileGroupIndexSlot{}))
+		uint64(cap(t.slots))*uint64(reflect.TypeFor[fileGroupIndexSlot]().Size())
 }
 
 // reset clears all occupied entries while retaining the backing slabs.
