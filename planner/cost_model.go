@@ -964,7 +964,8 @@ func (n *RelNode) selectBestScanIndex() (RelIndex, bool) {
 	}
 	if len(n.PushedFilters) > 0 {
 		var filterCols ColSet
-		for _, f := range n.PushedFilters {
+		for i := range n.PushedFilters {
+			f := &n.PushedFilters[i]
 			switch f.Kind {
 			case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte, PredLike:
 				filterCols.Add(f.Col)
@@ -989,7 +990,8 @@ func (n *RelNode) scanFiltersMatchAnyIndex() bool {
 		return false
 	}
 	var filterCols ColSet
-	for _, f := range n.PushedFilters {
+	for i := range n.PushedFilters {
+		f := &n.PushedFilters[i]
 		switch f.Kind {
 		case PredEq, PredIn, PredLt, PredLte, PredGt, PredGte:
 			filterCols.Add(f.Col)

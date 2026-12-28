@@ -12,7 +12,7 @@ const (
 	dphypFlatMaxRelations    = 12
 	defaultMaxCsgCmpPairs    = 100_000
 	maxPooledDPhypSlots      = 4096
-	maxPooledDPhypLeaves     = 64
+	maxPooledDPhypNodes      = 4096
 )
 
 func newDPhypSolver() *dphypSolver {
@@ -28,7 +28,7 @@ func (s *dphypSolver) resetForPool() bool {
 	return cap(s.dpTable) <= maxPooledDPhypSlots &&
 		cap(s.dpFlat) <= maxPooledDPhypSlots &&
 		cap(s.dpDirty) <= maxPooledDPhypSlots &&
-		cap(s.leafSlab) <= maxPooledDPhypLeaves
+		cap(s.arena.nodes) <= maxPooledDPhypNodes
 }
 
 var dphypPool = memlife.NewPool(newDPhypSolver, (*dphypSolver).resetForPool)
@@ -76,7 +76,7 @@ func PlanJoinTree(hg JoinHypergraph) JoinTreePlan {
 
 type dphypDPSlot struct {
 	mask RelMask
-	node *JoinTreeNode
+	node joinNodeRef
 }
 
 // A solver owns all scratch storage for one search. The flat and sparse
@@ -84,23 +84,21 @@ type dphypDPSlot struct {
 type dphypSolver struct {
 	hg          JoinHypergraph
 	n           int
-	dpFlat      []*JoinTreeNode
+	dpFlat      []joinNodeRef
 	dpTable     []dphypDPSlot
 	dpDirty     []uint32
 	dpCount     int
 	hyperEdges  []int
 	subplans    int
-	leaves      []*JoinTreeNode
 	arena       joinNodeArena
 	pairs       int
 	probes      int
 	maxProbes   int
 	predsBuf    []JoinEdgeInput
-	leafSlab    []JoinTreeNode
 	binaryAdj   []RelMask
 	adjInline   [16]RelMask
 	predsInline [8]JoinEdgeInput
-	dpInline    [64]*JoinTreeNode
+	dpInline    [64]joinNodeRef
 	dpDirtyAll  bool
 	exceeded    bool
 }
@@ -110,13 +108,19 @@ func (s *dphypSolver) plan(hg *JoinHypergraph) (JoinTreePlan, bool) {
 	edges := normalizeHyperedgesInto(s.hg.Edges, hg.Edges, s.n)
 	s.hg = *hg
 	s.hg.Edges = edges
-	s.leafSlab, s.leaves = buildJoinLeaves(hg, s.leafSlab, s.leaves)
+	buildJoinLeaves(hg, &s.arena)
+	if cap(s.arena.links) < s.n {
+		s.arena.links = make([]joinNodeLink, s.n)
+	} else {
+		s.arena.links = s.arena.links[:s.n]
+		clear(s.arena.links)
+	}
 	s.initDP()
 	s.initAdjacency()
 
-	plan, ok := s.solve(s.binaryAdj)
+	plan, rootRef, ok := s.solve(s.binaryAdj)
 	if ok {
-		plan.Root = plan.Root.cloneOwned()
+		plan.Root = s.arena.materializeTree(rootRef)
 	}
 	s.reset()
 	return plan, ok
@@ -147,8 +151,6 @@ func (s *dphypSolver) initAdjacency() {
 
 // Clear borrowed data and search counters on both success and budget exhaustion.
 func (s *dphypSolver) reset() {
-	clear(s.leafSlab)
-	clear(s.leaves)
 	clear(s.dpFlat)
 	s.dpFlat = s.dpFlat[:0]
 	if s.dpDirtyAll || len(s.dpDirty)*4 >= len(s.dpTable) {
@@ -177,18 +179,18 @@ func joinKeyHash(key uint64) uint64 {
 	return x ^ (x >> 32)
 }
 
-func (s *dphypSolver) getDP(mask RelMask) *JoinTreeNode {
+func (s *dphypSolver) getDP(mask RelMask) joinNodeRef {
 	if len(s.dpFlat) != 0 {
 		return s.dpFlat[mask]
 	}
 	if len(s.dpTable) == 0 {
-		return nil
+		return 0
 	}
 	m := uint64(len(s.dpTable) - 1)
 	for pos := joinKeyHash(uint64(mask)) & m; ; pos = (pos + 1) & m {
 		slot := s.dpTable[pos]
 		if slot.mask == 0 {
-			return nil
+			return 0
 		}
 		if slot.mask == mask {
 			return slot.node
@@ -216,9 +218,9 @@ func (s *dphypSolver) growDPTable() {
 	s.dpDirtyAll = true
 }
 
-func (s *dphypSolver) setDP(mask RelMask, node *JoinTreeNode) {
+func (s *dphypSolver) setDP(mask RelMask, node joinNodeRef) {
 	if len(s.dpFlat) != 0 {
-		if s.dpFlat[mask] == nil && node != nil {
+		if s.dpFlat[mask] == 0 && node != 0 {
 			s.subplans++
 		}
 		s.dpFlat[mask] = node
@@ -237,7 +239,7 @@ func (s *dphypSolver) setDP(mask RelMask, node *JoinTreeNode) {
 			if !s.dpDirtyAll {
 				s.dpDirty = append(s.dpDirty, uint32(pos))
 			}
-			if node != nil {
+			if node != 0 {
 				s.subplans++
 			}
 			return
@@ -249,38 +251,37 @@ func (s *dphypSolver) setDP(mask RelMask, node *JoinTreeNode) {
 	}
 }
 
-func (s *dphypSolver) solve(binaryAdj []RelMask) (JoinTreePlan, bool) {
+func (s *dphypSolver) solve(binaryAdj []RelMask) (JoinTreePlan, joinNodeRef, bool) {
 	s.maxProbes = max(s.hg.MaxCsgCmpPairs*64, 1<<20)
 	for i := 0; i < s.n; i++ {
-		s.setDP(SingletonRel(i), s.leaves[i])
+		s.setDP(SingletonRel(i), joinNodeRef(i+1))
 	}
 
 	// Main DPhyp loop: iterate i from N-1 down to 0.
 	for i := s.n - 1; i >= 0; i-- {
 		if s.exceeded {
-			return JoinTreePlan{}, false
+			return JoinTreePlan{}, 0, false
 		}
 		si := SingletonRel(i)
 		s.emitCsg(si, binaryAdj)
 		s.enumerateCsgRec(si, PrefixMask(i), binaryAdj)
 	}
 	if s.exceeded {
-		return JoinTreePlan{}, false
+		return JoinTreePlan{}, 0, false
 	}
 
 	full := (RelMask(1) << uint(s.n)) - 1
 	root := s.getDP(full)
-	if root == nil {
+	if root == 0 {
 		// Disconnected graph: combine maximal connected components via cross-product.
 		root = s.combineDisconnectedComponents(full)
 	}
 	return JoinTreePlan{
-		Root:        root,
 		Algorithm:   "dphyp",
 		CsgCmpPairs: s.pairs,
 		Subplans:    s.subplans,
-		Reordered:   root.isReordered(),
-	}, true
+		Reordered:   s.arena.isReordered(root),
+	}, root, true
 }
 
 // neighborhood computes N(sub, forbidden) over hyperedges: for each hyperedge
@@ -328,7 +329,7 @@ func (s *dphypSolver) enumerateCsgRec(s1, x RelMask, binaryAdj []RelMask) {
 			return
 		}
 		next := s1.Union(sub)
-		if s.getDP(next) != nil {
+		if s.getDP(next) != 0 {
 			s.emitCsg(next, binaryAdj)
 			if s.exceeded {
 				return
@@ -360,7 +361,7 @@ func (s *dphypSolver) emitCsg(s1 RelMask, binaryAdj []RelMask) {
 		vj := 63 - bits.LeadingZeros64(rem)
 		rem &^= uint64(1) << uint(vj)
 		s2 := SingletonRel(vj)
-		if s.getDP(s2) != nil {
+		if s.getDP(s2) != 0 {
 			s.tryEmitCsgCmp(s1, s2)
 			if s.exceeded {
 				return
@@ -388,7 +389,7 @@ func (s *dphypSolver) enumerateCmpRec(s1, s2, x RelMask, binaryAdj []RelMask) {
 			return
 		}
 		nextS2 := s2.Union(sub)
-		if s.getDP(nextS2) != nil {
+		if s.getDP(nextS2) != 0 {
 			s.tryEmitCsgCmp(s1, nextS2)
 			if s.exceeded {
 				return
@@ -407,7 +408,7 @@ func (s *dphypSolver) enumerateCmpRec(s1, s2, x RelMask, binaryAdj []RelMask) {
 func (s *dphypSolver) tryEmitCsgCmp(s1, s2 RelMask) {
 	leftPlan := s.getDP(s1)
 	rightPlan := s.getDP(s2)
-	if leftPlan == nil || rightPlan == nil {
+	if leftPlan == 0 || rightPlan == 0 {
 		return
 	}
 	union := s1.Union(s2)
@@ -454,17 +455,19 @@ func (s *dphypSolver) tryEmitCsgCmp(s1, s2 RelMask) {
 
 	// Ensure asymmetric joins (Left, Right, Semi, Anti) receive their preserved
 	// and nullable/probe sides in canonical orientation.
-	lNode, rNode := leftPlan, rightPlan
+	lRef, rRef := leftPlan, rightPlan
 	if swapped {
-		lNode, rNode = rightPlan, leftPlan
+		lRef, rRef = rightPlan, leftPlan
 	}
 
 	prev := s.getDP(union)
 	var eval joinStepEval
+	lMask := s.arena.node(lRef).RelMask
+	rMask := s.arena.node(rRef).RelMask
 	if eval.evaluateWithSets(
-		lNode, rNode,
-		ColSet{low: uint64(lNode.RelMask)},
-		ColSet{low: uint64(rNode.RelMask)},
+		&s.arena, lRef, rRef,
+		ColSet{low: uint64(lMask)},
+		ColSet{low: uint64(rMask)},
 		joinType, preds, s.hg.Relations, s.hg.Config, s.hg.Objective, prev,
 	) {
 		s.setDP(union, eval.materialize(&s.arena, preds))
@@ -483,16 +486,17 @@ func (e *JoinHyperedge) conflictSatisfied(union RelMask) bool {
 	return true
 }
 
-func (s *dphypSolver) combineDisconnectedComponents(full RelMask) *JoinTreeNode {
+func (s *dphypSolver) combineDisconnectedComponents(full RelMask) joinNodeRef {
 	// Find maximal connected subsets present in DP table that partition full.
-	var components []*JoinTreeNode
+	var compBuf [16]joinNodeRef
+	components := compBuf[:0]
 	remaining := full
 	for !remaining.Empty() {
 		var bestMask RelMask
 		bestSize := 0
 		if len(s.dpFlat) != 0 {
 			for m := RelMask(1); int(m) < len(s.dpFlat); m++ {
-				if s.dpFlat[m] != nil && m.SubsetOf(remaining) {
+				if s.dpFlat[m] != 0 && m.SubsetOf(remaining) {
 					if cnt := m.Count(); cnt > bestSize {
 						bestSize = cnt
 						bestMask = m
@@ -515,7 +519,8 @@ func (s *dphypSolver) combineDisconnectedComponents(full RelMask) *JoinTreeNode 
 		remaining = remaining.Diff(bestMask)
 	}
 	// Combine smallest components first (minimizing cross-product intermediate size).
-	slices.SortFunc(components, func(a, b *JoinTreeNode) int {
+	slices.SortFunc(components, func(aRef, bRef joinNodeRef) int {
+		a, b := s.arena.node(aRef), s.arena.node(bRef)
 		if a.EstimatedRows < b.EstimatedRows {
 			return -1
 		}
@@ -527,11 +532,13 @@ func (s *dphypSolver) combineDisconnectedComponents(full RelMask) *JoinTreeNode 
 	cur := components[0]
 	for i := 1; i < len(components); i++ {
 		var eval joinStepEval
+		curMask := s.arena.node(cur).RelMask
+		compMask := s.arena.node(components[i]).RelMask
 		if eval.evaluateWithSets(
-			cur, components[i],
-			ColSet{low: uint64(cur.RelMask)},
-			ColSet{low: uint64(components[i].RelMask)},
-			JoinCross, nil, s.hg.Relations, s.hg.Config, s.hg.Objective, nil,
+			&s.arena, cur, components[i],
+			ColSet{low: uint64(curMask)},
+			ColSet{low: uint64(compMask)},
+			JoinCross, nil, s.hg.Relations, s.hg.Config, s.hg.Objective, 0,
 		) {
 			cur = eval.materialize(&s.arena, nil)
 		}

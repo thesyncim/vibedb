@@ -38,8 +38,8 @@ func (p *Pred) eval3Val(row evalRow) triVal {
 		}
 	case PredAnd:
 		res := triTrue
-		for _, k := range p.Kids {
-			v := k.eval3Val(row)
+		for i := range p.Kids {
+			v := p.Kids[i].eval3Val(row)
 			if v == triFalse {
 				return triFalse
 			}
@@ -50,8 +50,8 @@ func (p *Pred) eval3Val(row evalRow) triVal {
 		return res
 	case PredOr:
 		res := triFalse
-		for _, k := range p.Kids {
-			v := k.eval3Val(row)
+		for i := range p.Kids {
+			v := p.Kids[i].eval3Val(row)
 			if v == triTrue {
 				return triTrue
 			}
@@ -734,7 +734,7 @@ func TestJoinOrderingAndPhysicalCostingPlanQuality(t *testing.T) {
 		scanUnindexed := &RelNode{
 			Op: OpLogicalScan, Table: "orders", Columns: []ColumnID{1, 2},
 			Indexes:       []RelIndex{{Name: "idx_c1", Columns: []ColumnID{1}, Unique: true, Ordering: []OrderingColumn{{Column: 1, Direction: Ascending, NullsFirst: true}}}},
-			PushedFilters: []*Pred{ColEqConst(2, "99")},
+			PushedFilters: []Pred{*ColEqConst(2, "99")},
 			EstRows:       100_000, RowBytes: 64,
 		}
 		memo1 := NewMemo(Limits{})
@@ -754,7 +754,7 @@ func TestJoinOrderingAndPhysicalCostingPlanQuality(t *testing.T) {
 
 		// 2. Selective filter on indexed leading column (c1) MUST prefer OpIndexScan!
 		scanIndexed := scanUnindexed.Clone()
-		scanIndexed.PushedFilters = []*Pred{ColEqConst(1, "42")}
+		scanIndexed.PushedFilters = []Pred{*ColEqConst(1, "42")}
 		memo2 := NewMemo(Limits{})
 		cat2 := NewRelMemoCatalog()
 		root2, err := scanIndexed.LowerToMemo(memo2, cat2)

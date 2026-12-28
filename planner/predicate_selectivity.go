@@ -59,7 +59,7 @@ func (n *RelNode) columnStat(col ColumnID) (ColumnStatistic, bool) {
 	return ColumnStatistic{}, false
 }
 
-func (n *RelNode) estimateConjunctSelectivity(conjuncts []*Pred, eq *EquivClasses, notNull *ColSet) float64 {
+func (n *RelNode) estimateConjunctSelectivity(conjuncts []Pred, eq *EquivClasses, notNull *ColSet) float64 {
 	if len(conjuncts) == 0 {
 		return 1.0
 	}
@@ -82,10 +82,10 @@ func (n *RelNode) estimateConjunctSelectivity(conjuncts []*Pred, eq *EquivClasse
 	if folded.Kind == PredFalse {
 		return 0
 	}
-	var flatBuf [16]*Pred
+	var flatBuf [16]Pred
 	flat := AppendConjuncts(flatBuf[:0], folded)
-	for _, c := range flat {
-		c.extractEquivalences(eq, notNull)
+	for i := range flat {
+		flat[i].extractEquivalences(eq, notNull)
 	}
 	if eq.Contradictory() {
 		return 0
@@ -111,7 +111,8 @@ func (n *RelNode) estimateConjunctSelectivity(conjuncts []*Pred, eq *EquivClasse
 
 	var selsBuf [8]float64
 	sels := selsBuf[:0]
-	for _, c := range flat {
+	for i := range flat {
+		c := &flat[i]
 		switch c.Kind {
 		case PredTrue:
 			continue
@@ -169,8 +170,8 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 		// Inclusion-exclusion under independence: 1 - Π(1 - s_i).
 		// (Same-column equalities were already merged into PredIn by Fold.)
 		missProb := 1.0
-		for _, k := range c.Kids {
-			sk := n.estimatePredicateSelectivity(k, priorNotNull)
+		for i := range c.Kids {
+			sk := n.estimatePredicateSelectivity(&c.Kids[i], priorNotNull)
 			if sk >= 1.0 {
 				return 1.0
 			}
@@ -183,7 +184,7 @@ func (n *RelNode) estimatePredicateSelectivity(c *Pred, priorNotNull ColSet) flo
 		if len(c.Kids) != 1 {
 			return 0.5
 		}
-		inner := c.Kids[0]
+		inner := &c.Kids[0]
 		if inner.Kind == PredIsNull {
 			return n.estimatePredicateSelectivity(ColIsNotNull(inner.Col), priorNotNull)
 		}

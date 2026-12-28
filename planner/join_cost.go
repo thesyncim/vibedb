@@ -6,8 +6,8 @@ import (
 )
 
 type joinStepEval struct {
-	left        *JoinTreeNode
-	right       *JoinTreeNode
+	left        joinNodeRef
+	right       joinNodeRef
 	joinType    JoinType
 	strategy    JoinStrategy
 	buildRight  bool
@@ -45,41 +45,76 @@ func (c *joinColumns) values() []string {
 	return c.inline[:c.n]
 }
 
-func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) *JoinTreeNode {
-	node := arena.allocNode()
+func (e *joinStepEval) materialize(arena *joinNodeArena, preds []JoinEdgeInput) joinNodeRef {
+	edges := arena.copyEdges(preds)
+	outDistCols := arena.copyStrings(e.outDistCols.values())
+	outOrdering := arena.copyStrings(e.outOrdering.values())
+	leftMask := arena.node(e.left).RelMask
+	rightMask := arena.node(e.right).RelMask
+	ref, node := arena.allocNode()
 	*node = JoinTreeNode{
 		IsLeaf:         false,
-		RelMask:        e.left.RelMask.Union(e.right.RelMask),
-		Left:           e.left,
-		Right:          e.right,
+		RelMask:        leftMask.Union(rightMask),
 		JoinType:       e.joinType,
 		Strategy:       e.strategy,
 		BuildRight:     e.buildRight,
-		Edges:          arena.copyEdges(preds),
+		Edges:          edges,
 		OutputDist:     e.outDist,
-		OutputDistCols: arena.copyStrings(e.outDistCols.values()),
-		OutputOrdering: arena.copyStrings(e.outOrdering.values()),
+		OutputDistCols: outDistCols,
+		OutputOrdering: outOrdering,
 		EstimatedRows:  e.outRows,
 		RowBytes:       e.outWidth,
 		Cost:           e.cost,
 		TotalScore:     e.score,
 	}
-	return node
+	arena.links[ref-1] = joinNodeLink{left: e.left, right: e.right}
+	return ref
+}
+
+// materializeDirect writes directly into a pre-sized non-pooled arena (GOO),
+// avoiding both the links slice and the extra tree copy at the end of search.
+func (e *joinStepEval) materializeDirect(arena *joinNodeArena, preds []JoinEdgeInput) joinNodeRef {
+	edges := arena.copyEdges(preds)
+	outDistCols := arena.copyStrings(e.outDistCols.values())
+	outOrdering := arena.copyStrings(e.outOrdering.values())
+	left := arena.node(e.left)
+	right := arena.node(e.right)
+	ref, node := arena.allocNodeDirect()
+	*node = JoinTreeNode{
+		IsLeaf:         false,
+		RelMask:        left.RelMask.Union(right.RelMask),
+		Left:           left,
+		Right:          right,
+		JoinType:       e.joinType,
+		Strategy:       e.strategy,
+		BuildRight:     e.buildRight,
+		Edges:          edges,
+		OutputDist:     e.outDist,
+		OutputDistCols: outDistCols,
+		OutputOrdering: outOrdering,
+		EstimatedRows:  e.outRows,
+		RowBytes:       e.outWidth,
+		Cost:           e.cost,
+		TotalScore:     e.score,
+	}
+	return ref
 }
 
 func (out *joinStepEval) evaluateWithSets(
-	left, right *JoinTreeNode,
+	arena *joinNodeArena,
+	leftRef, rightRef joinNodeRef,
 	leftSet, rightSet ColSet,
 	joinType JoinType,
 	preds []JoinEdgeInput,
 	relations []JoinRelationSpec,
 	cfg CostConfig,
 	obj Objective,
-	incumbent *JoinTreeNode,
+	incumbentRef joinNodeRef,
 ) bool {
 	var incEval *joinStepEval
 	var incVal joinStepEval
-	if incumbent != nil {
+	if incumbentRef != 0 {
+		incumbent := arena.node(incumbentRef)
 		incVal = joinStepEval{
 			score:    incumbent.TotalScore,
 			cost:     incumbent.Cost,
@@ -87,11 +122,12 @@ func (out *joinStepEval) evaluateWithSets(
 		}
 		incEval = &incVal
 	}
-	return out.evaluateWithIncumbent(left, right, leftSet, rightSet, joinType, preds, relations, cfg, obj, incEval)
+	return out.evaluateWithIncumbent(arena, leftRef, rightRef, leftSet, rightSet, joinType, preds, relations, cfg, obj, incEval)
 }
 
 func (out *joinStepEval) evaluateWithIncumbent(
-	left, right *JoinTreeNode,
+	arena *joinNodeArena,
+	leftRef, rightRef joinNodeRef,
 	leftSet, rightSet ColSet,
 	joinType JoinType,
 	preds []JoinEdgeInput,
@@ -100,6 +136,8 @@ func (out *joinStepEval) evaluateWithIncumbent(
 	obj Objective,
 	incumbent *joinStepEval,
 ) bool {
+	left := arena.node(leftRef)
+	right := arena.node(rightRef)
 	outRows := estimateJoinCardinalityAdvancedSets(
 		left.EstimatedRows, right.EstimatedRows,
 		relations, preds, joinType, leftSet, rightSet,
@@ -142,7 +180,7 @@ func (out *joinStepEval) evaluateWithIncumbent(
 	best.outWidth = outWidth
 
 	considerCost := func(
-		lChild, rChild *JoinTreeNode,
+		lChild, rChild joinNodeRef,
 		strategy JoinStrategy,
 		totalCost Cost,
 		outDist Distribution,
@@ -176,7 +214,7 @@ func (out *joinStepEval) evaluateWithIncumbent(
 		outOrdering []string,
 		br bool,
 	) {
-		considerCost(left, right, strategy, left.Cost.Plus(right.Cost).Plus(stepCost), outDist, outDistCols, outOrdering, br)
+		considerCost(leftRef, rightRef, strategy, left.Cost.Plus(right.Cost).Plus(stepCost), outDist, outDistCols, outOrdering, br)
 	}
 
 	colocated := isDistributed && len(leftKeys) > 0 &&
@@ -394,9 +432,9 @@ func (out *joinStepEval) evaluateWithIncumbent(
 			Network: lookupNet,
 			Memory:  inner.RowBytes * 64,
 		})
-		lChild, rChild := left, right
+		lChild, rChild := leftRef, rightRef
 		if swapForCanonical {
-			lChild, rChild = right, left
+			lChild, rChild = rightRef, leftRef
 		}
 		considerCost(
 			lChild, rChild,

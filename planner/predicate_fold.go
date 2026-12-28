@@ -10,168 +10,186 @@ func (p *Pred) Fold() *Pred {
 	if p == nil {
 		return nil
 	}
+	f, changed := p.foldChanged()
+	if !changed {
+		return p
+	}
+	return &f
+}
+
+func (p *Pred) foldChanged() (Pred, bool) {
 	switch p.Kind {
 	case PredNot:
 		if len(p.Kids) != 1 {
-			return p
+			return *p, false
 		}
-		inner := p.Kids[0].Fold()
-		if inner == nil {
-			return p
-		}
+		inner, _ := p.Kids[0].foldChanged()
 		switch inner.Kind {
 		case PredTrue:
-			return FalsePred()
+			return Pred{Kind: PredFalse}, true
 		case PredFalse:
-			return TruePred()
+			return Pred{Kind: PredTrue}, true
 		case PredNot:
 			if len(inner.Kids) == 1 {
-				return inner.Kids[0]
+				return inner.Kids[0], true
 			}
 		case PredIsNull:
-			return ColIsNotNull(inner.Col)
+			return Pred{Kind: PredIsNotNull, Col: inner.Col}, true
 		case PredIsNotNull:
-			return ColIsNull(inner.Col)
+			return Pred{Kind: PredIsNull, Col: inner.Col}, true
 		case PredEq:
-			return &Pred{Kind: PredNeq, Col: inner.Col, ValueJSON: inner.ValueJSON}
+			return Pred{Kind: PredNeq, Col: inner.Col, ValueJSON: inner.ValueJSON}, true
 		case PredNeq:
-			return &Pred{Kind: PredEq, Col: inner.Col, ValueJSON: inner.ValueJSON}
+			return Pred{Kind: PredEq, Col: inner.Col, ValueJSON: inner.ValueJSON}, true
 		case PredLt:
-			return &Pred{Kind: PredGte, Col: inner.Col, ValueJSON: inner.ValueJSON}
+			return Pred{Kind: PredGte, Col: inner.Col, ValueJSON: inner.ValueJSON}, true
 		case PredLte:
-			return &Pred{Kind: PredGt, Col: inner.Col, ValueJSON: inner.ValueJSON}
+			return Pred{Kind: PredGt, Col: inner.Col, ValueJSON: inner.ValueJSON}, true
 		case PredGt:
-			return &Pred{Kind: PredLte, Col: inner.Col, ValueJSON: inner.ValueJSON}
+			return Pred{Kind: PredLte, Col: inner.Col, ValueJSON: inner.ValueJSON}, true
 		case PredGte:
-			return &Pred{Kind: PredLt, Col: inner.Col, ValueJSON: inner.ValueJSON}
+			return Pred{Kind: PredLt, Col: inner.Col, ValueJSON: inner.ValueJSON}, true
 		case PredColEq:
-			return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredNeq}
+			return Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredNeq}, true
 		case PredColCmp:
 			switch inner.RightOp {
 			case PredNeq:
-				return ColEqCol(inner.Col, inner.RightCol)
+				return Pred{Kind: PredColEq, Col: inner.Col, RightCol: inner.RightCol}, true
 			case PredLt:
-				return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredGte}
+				return Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredGte}, true
 			case PredLte:
-				return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredGt}
+				return Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredGt}, true
 			case PredGt:
-				return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredLte}
+				return Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredLte}, true
 			case PredGte:
-				return &Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredLt}
+				return Pred{Kind: PredColCmp, Col: inner.Col, RightCol: inner.RightCol, RightOp: PredLt}, true
 			}
 		case PredAnd:
 			// De Morgan: NOT (a AND b) == (NOT a) OR (NOT b) (exact in 3-valued Kleene logic).
-			kids := make([]*Pred, len(inner.Kids))
-			for i, k := range inner.Kids {
-				kids[i] = NotPred(k)
+			var kidsBuf [16]Pred
+			var kids []Pred
+			if len(inner.Kids) <= len(kidsBuf) {
+				kids = kidsBuf[:len(inner.Kids)]
+			} else {
+				kids = make([]Pred, len(inner.Kids))
 			}
-			return (&Pred{Kind: PredOr, Kids: kids}).Fold()
+			for i := range inner.Kids {
+				kids[i] = Pred{Kind: PredNot, Kids: inner.Kids[i : i+1]}
+			}
+			tmp := Pred{Kind: PredOr, Kids: kids}
+			res, _ := tmp.foldChanged()
+			return res, true
 		case PredOr:
 			// De Morgan: NOT (a OR b) == (NOT a) AND (NOT b) (exact in 3-valued Kleene logic).
-			kids := make([]*Pred, len(inner.Kids))
-			for i, k := range inner.Kids {
-				kids[i] = NotPred(k)
+			var kidsBuf [16]Pred
+			var kids []Pred
+			if len(inner.Kids) <= len(kidsBuf) {
+				kids = kidsBuf[:len(inner.Kids)]
+			} else {
+				kids = make([]Pred, len(inner.Kids))
 			}
-			return (&Pred{Kind: PredAnd, Kids: kids}).Fold()
+			for i := range inner.Kids {
+				kids[i] = Pred{Kind: PredNot, Kids: inner.Kids[i : i+1]}
+			}
+			tmp := Pred{Kind: PredAnd, Kids: kids}
+			res, _ := tmp.foldChanged()
+			return res, true
 		}
-		return NotPred(inner)
+		return Pred{Kind: PredNot, Kids: []Pred{inner}}, true
 
 	case PredAnd:
-		var keptBuf [16]*Pred
+		var keptBuf [16]Pred
 		kept := keptBuf[:0]
 		changed := false
-		for _, kid := range p.Kids {
-			f := kid.Fold()
-			if f != kid {
+		for i := range p.Kids {
+			f, kChanged := p.Kids[i].foldChanged()
+			if kChanged {
 				changed = true
 			}
-			if f == nil || f.Kind == PredTrue {
+			if f.Kind == PredTrue {
 				changed = true
 				continue
 			}
 			if f.Kind == PredFalse {
-				return FalsePred()
+				return Pred{Kind: PredFalse}, true
 			}
 			if f.Kind == PredAnd {
 				changed = true
-				for _, sub := range f.Kids {
+				for j := range f.Kids {
+					sub := &f.Kids[j]
 					if !predSliceContains(kept, sub) {
-						kept = append(kept, sub)
+						kept = append(kept, *sub)
 					}
 				}
-			} else if !predSliceContains(kept, f) {
+			} else if !predSliceContains(kept, &f) {
 				kept = append(kept, f)
 			} else {
 				changed = true
 			}
 		}
-		kept = simplifyAndThreeValued(kept)
+		var simplified bool
+		kept, simplified = simplifyAndThreeValued(kept)
+		if simplified {
+			changed = true
+		}
 		if len(kept) == 0 {
-			return TruePred()
+			return Pred{Kind: PredTrue}, true
 		}
 		if len(kept) == 1 {
-			return kept[0]
+			return kept[0], true
 		}
 		if !changed && len(kept) == len(p.Kids) {
-			same := true
-			for i := range kept {
-				if kept[i] != p.Kids[i] {
-					same = false
-					break
-				}
-			}
-			if same {
-				return p
-			}
+			return *p, false
 		}
-		out := make([]*Pred, len(kept))
+		out := make([]Pred, len(kept))
 		copy(out, kept)
-		return &Pred{Kind: PredAnd, Kids: out}
+		return Pred{Kind: PredAnd, Kids: out}, true
 
 	case PredOr:
-		var keptBuf [16]*Pred
+		var keptBuf [16]Pred
 		kept := keptBuf[:0]
-		for _, kid := range p.Kids {
-			f := kid.Fold()
-			if f == nil || f.Kind == PredFalse {
+		for i := range p.Kids {
+			f, _ := p.Kids[i].foldChanged()
+			if f.Kind == PredFalse {
 				continue
 			}
 			if f.Kind == PredTrue {
-				return TruePred()
+				return Pred{Kind: PredTrue}, true
 			}
 			if f.Kind == PredOr {
-				for _, sub := range f.Kids {
+				for j := range f.Kids {
+					sub := &f.Kids[j]
 					if !predSliceContains(kept, sub) {
-						kept = append(kept, sub)
+						kept = append(kept, *sub)
 					}
 				}
-			} else if !predSliceContains(kept, f) {
+			} else if !predSliceContains(kept, &f) {
 				kept = append(kept, f)
 			}
 		}
 		if len(kept) == 0 {
-			return FalsePred()
+			return Pred{Kind: PredFalse}, true
 		}
 		if len(kept) == 1 {
-			return kept[0]
+			return kept[0], true
 		}
-		return simplifyOrThreeValued(kept)
+		return simplifyOrThreeValued(kept), true
 
 	case PredIn:
 		if len(p.ValuesJSON) == 0 {
-			return FalsePred()
+			return Pred{Kind: PredFalse}, true
 		}
 		dedup := deduplicateCanonicalValues(p.ValuesJSON)
 		if len(dedup) == 1 {
-			return ColEqConst(p.Col, dedup[0])
+			return Pred{Kind: PredEq, Col: p.Col, ValueJSON: canonicalScalarOrRaw(dedup[0])}, true
 		}
 		if len(dedup) != len(p.ValuesJSON) {
-			return &Pred{Kind: PredIn, Col: p.Col, ValuesJSON: dedup}
+			return Pred{Kind: PredIn, Col: p.Col, ValuesJSON: dedup}, true
 		}
-		return p
+		return *p, false
 
 	default:
-		return p
+		return *p, false
 	}
 }
 
@@ -209,10 +227,10 @@ func (p *Pred) foldPositiveFilter() *Pred {
 		}
 		return p
 	case PredOr:
-		var kidsBuf [16]*Pred
+		var kidsBuf [16]Pred
 		kids := kidsBuf[:0]
-		for _, k := range p.Kids {
-			fk := k.foldPositiveFilter()
+		for i := range p.Kids {
+			fk := p.Kids[i].foldPositiveFilter()
 			if fk == nil || fk.Kind == PredFalse {
 				continue
 			}
@@ -220,23 +238,24 @@ func (p *Pred) foldPositiveFilter() *Pred {
 				return TruePred()
 			}
 			if !predSliceContains(kids, fk) {
-				kids = append(kids, fk)
+				kids = append(kids, *fk)
 			}
 		}
 		if len(kids) == 0 {
 			return FalsePred()
 		}
 		if len(kids) == 1 {
-			return kids[0]
+			cp := kids[0]
+			return &cp
 		}
-		out := make([]*Pred, len(kids))
-		copy(out, kids)
-		return (&Pred{Kind: PredOr, Kids: out}).Fold()
+		tmp := Pred{Kind: PredOr, Kids: kids}
+		res, _ := tmp.foldChanged()
+		return &res
 	case PredAnd:
-		var kidsBuf [16]*Pred
+		var kidsBuf [16]Pred
 		kids := kidsBuf[:0]
-		for _, k := range p.Kids {
-			fk := k.foldPositiveFilter()
+		for i := range p.Kids {
+			fk := p.Kids[i].foldPositiveFilter()
 			if fk == nil || fk.Kind == PredTrue {
 				continue
 			}
@@ -244,13 +263,14 @@ func (p *Pred) foldPositiveFilter() *Pred {
 				return FalsePred()
 			}
 			if fk.Kind == PredAnd {
-				for _, sub := range fk.Kids {
+				for j := range fk.Kids {
+					sub := &fk.Kids[j]
 					if !predSliceContains(kids, sub) {
-						kids = append(kids, sub)
+						kids = append(kids, *sub)
 					}
 				}
 			} else if !predSliceContains(kids, fk) {
-				kids = append(kids, fk)
+				kids = append(kids, *fk)
 			}
 		}
 		return simplifyAndPositiveFilter(kids)
@@ -260,9 +280,9 @@ func (p *Pred) foldPositiveFilter() *Pred {
 	}
 }
 
-func predSliceContains(preds []*Pred, target *Pred) bool {
-	for _, p := range preds {
-		if p.Equal(target) {
+func predSliceContains(preds []Pred, target *Pred) bool {
+	for i := range preds {
+		if preds[i].Equal(target) {
 			return true
 		}
 	}
@@ -303,12 +323,13 @@ func deduplicateCanonicalValues(vals []string) []string {
 //   - x IS NULL AND x IS NOT NULL => FALSE (both 2-valued)
 //   - tighten redundant lower/upper bounds on the same column (x > 5 AND x > 10 => x > 10)
 //   - collapse x >= v AND x <= v => x = v
-func simplifyAndThreeValued(kids []*Pred) []*Pred {
+func simplifyAndThreeValued(kids []Pred) ([]Pred, bool) {
 	if len(kids) < 2 {
-		return kids
+		return kids, false
 	}
 	var isNullCols, isNotNullCols ColSet
-	for _, k := range kids {
+	for i := range kids {
+		k := &kids[i]
 		if k.Kind == PredIsNull {
 			isNullCols.Add(k.Col)
 		} else if k.Kind == PredIsNotNull {
@@ -316,7 +337,8 @@ func simplifyAndThreeValued(kids []*Pred) []*Pred {
 		}
 	}
 	if isNullCols.Overlaps(isNotNullCols) {
-		return []*Pred{FalsePred()}
+		kids[0] = Pred{Kind: PredFalse}
+		return kids[:1], true
 	}
 
 	// Tighten multiple lower bounds or multiple upper bounds on the same column.
@@ -351,7 +373,8 @@ func simplifyAndThreeValued(kids []*Pred) []*Pred {
 		drop = make([]bool, len(kids))
 	}
 	anyDrop := false
-	for i, k := range kids {
+	for i := range kids {
+		k := &kids[i]
 		switch k.Kind {
 		case PredGt, PredGte:
 			if k.ValueJSON == "" || isNullScalarJSON(k.ValueJSON) {
@@ -393,7 +416,8 @@ func simplifyAndThreeValued(kids []*Pred) []*Pred {
 	}
 
 	// Collapse x >= v AND x <= v into x = v (3-valued exact: both UNKNOWN when x is NULL).
-	var extra []*Pred
+	var extraBuf [4]Pred
+	extra := extraBuf[:0]
 	for i := range bounds {
 		b := &bounds[i]
 		if b.hasLo && b.hasHi && b.loInc && b.hiInc {
@@ -401,34 +425,30 @@ func simplifyAndThreeValued(kids []*Pred) []*Pred {
 				drop[b.loIdx] = true
 				drop[b.hiIdx] = true
 				anyDrop = true
-				eq := ColEqConst(b.col, b.loVal)
-				if !predSliceContains(kids, eq) {
+				eq := Pred{Kind: PredEq, Col: b.col, ValueJSON: canonicalScalarOrRaw(b.loVal)}
+				if !predSliceContains(kids, &eq) {
 					extra = append(extra, eq)
 				}
 			}
 		}
 	}
 	if !anyDrop && len(extra) == 0 {
-		return kids
+		return kids, false
 	}
-	var outBuf [16]*Pred
-	var out []*Pred
-	if len(kids)+len(extra) <= len(outBuf) {
-		out = outBuf[:0]
-	} else {
-		out = make([]*Pred, 0, len(kids)+len(extra))
-	}
-	for i, k := range kids {
+	dst := 0
+	for i := range kids {
 		if !drop[i] {
-			out = append(out, k)
+			kids[dst] = kids[i]
+			dst++
 		}
 	}
-	for _, e := range extra {
-		if !predSliceContains(out, e) {
-			out = append(out, e)
+	kids = kids[:dst]
+	for i := range extra {
+		if !predSliceContains(kids, &extra[i]) {
+			kids = append(kids, extra[i])
 		}
 	}
-	return out
+	return kids, true
 }
 
 // simplifyOrThreeValued applies strictly 3-valued-exact disjunction rules:
@@ -436,9 +456,10 @@ func simplifyAndThreeValued(kids []*Pred) []*Pred {
 //   - merge same-column equalities/INs: x = 1 OR x = 2 => x IN (1, 2)
 //   - common-factor extraction: (A AND B) OR (A AND C) => A AND (B OR C)
 //     (and absorption: A OR (A AND B) => A)
-func simplifyOrThreeValued(kids []*Pred) *Pred {
+func simplifyOrThreeValued(kids []Pred) Pred {
 	var isNullCols, isNotNullCols ColSet
-	for _, k := range kids {
+	for i := range kids {
+		k := &kids[i]
 		if k.Kind == PredIsNull {
 			isNullCols.Add(k.Col)
 		} else if k.Kind == PredIsNotNull {
@@ -446,7 +467,7 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 		}
 	}
 	if isNullCols.Overlaps(isNotNullCols) {
-		return TruePred()
+		return Pred{Kind: PredTrue}
 	}
 
 	// Merge same-column Eq/In disjuncts into a single PredIn.
@@ -467,7 +488,8 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 		return &eqGroups[len(eqGroups)-1]
 	}
 	mergedEq := false
-	for i, k := range kids {
+	for i := range kids {
+		k := &kids[i]
 		switch k.Kind {
 		case PredEq:
 			if k.ValueJSON != "" {
@@ -496,8 +518,9 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 		}
 	}
 	if mergedEq {
-		out := make([]*Pred, 0, len(kids))
-		for i, k := range kids {
+		out := make([]Pred, 0, len(kids))
+		for i := range kids {
+			k := &kids[i]
 			if (k.Kind == PredEq && k.ValueJSON != "") || (k.Kind == PredIn && len(k.ValuesJSON) > 0) {
 				var g *colEqGroup
 				for gi := range eqGroups {
@@ -509,15 +532,15 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 				if g != nil && g.count >= 2 {
 					if g.first == i {
 						if len(g.values) == 1 {
-							out = append(out, ColEqConst(g.col, g.values[0]))
+							out = append(out, Pred{Kind: PredEq, Col: g.col, ValueJSON: canonicalScalarOrRaw(g.values[0])})
 						} else {
-							out = append(out, &Pred{Kind: PredIn, Col: g.col, ValuesJSON: g.values})
+							out = append(out, Pred{Kind: PredIn, Col: g.col, ValuesJSON: g.values})
 						}
 					}
 					continue
 				}
 			}
-			out = append(out, k)
+			out = append(out, *k)
 		}
 		if len(out) == 1 {
 			return out[0]
@@ -528,8 +551,8 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 	// Common-factor extraction across all disjuncts:
 	// (A AND B) OR (A AND C) => A AND (B OR C); A OR (A AND B) => A.
 	hasAnd := false
-	for _, k := range kids {
-		if k.Kind == PredAnd {
+	for i := range kids {
+		if kids[i].Kind == PredAnd {
 			hasAnd = true
 			break
 		}
@@ -541,17 +564,18 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 		if len(kids) > len(spanBuf) {
 			spans = make([]branchSpan, 0, len(kids))
 		}
-		var flatBuf [32]*Pred
+		var flatBuf [32]Pred
 		flat := flatBuf[:0]
-		for _, k := range kids {
+		for i := range kids {
 			off := len(flat)
-			flat = AppendConjuncts(flat, k)
+			flat = AppendConjuncts(flat, &kids[i])
 			spans = append(spans, branchSpan{off: off, ln: len(flat) - off})
 		}
-		var commonBuf [8]*Pred
+		var commonBuf [8]Pred
 		common := commonBuf[:0]
 		first := flat[spans[0].off : spans[0].off+spans[0].ln]
-		for _, cand := range first {
+		for i := range first {
+			cand := &first[i]
 			inAll := true
 			for bi := 1; bi < len(spans); bi++ {
 				sp := spans[bi]
@@ -561,18 +585,18 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 				}
 			}
 			if inAll && !predSliceContains(common, cand) {
-				common = append(common, cand)
+				common = append(common, *cand)
 			}
 		}
 		if len(common) > 0 {
-			var remBranches []*Pred
+			remBranches := make([]Pred, 0, len(spans))
 			absorbed := false
 			for _, sp := range spans {
 				conj := flat[sp.off : sp.off+sp.ln]
-				var rem []*Pred
-				for _, c := range conj {
-					if !predSliceContains(common, c) {
-						rem = append(rem, c)
+				var rem []Pred
+				for j := range conj {
+					if !predSliceContains(common, &conj[j]) {
+						rem = append(rem, conj[j])
 					}
 				}
 				if len(rem) == 0 {
@@ -583,28 +607,33 @@ func simplifyOrThreeValued(kids []*Pred) *Pred {
 				if len(rem) == 1 {
 					remBranches = append(remBranches, rem[0])
 				} else {
-					remBranches = append(remBranches, &Pred{Kind: PredAnd, Kids: rem})
+					remBranches = append(remBranches, Pred{Kind: PredAnd, Kids: rem})
 				}
 			}
 			if absorbed {
-				commonCopy := make([]*Pred, len(common))
+				commonCopy := make([]Pred, len(common))
 				copy(commonCopy, common)
-				return (&Pred{Kind: PredAnd, Kids: commonCopy}).Fold()
+				tmp := Pred{Kind: PredAnd, Kids: commonCopy}
+				res, _ := tmp.foldChanged()
+				return res
 			}
-			orPart := (&Pred{Kind: PredOr, Kids: remBranches}).Fold()
-			all := make([]*Pred, len(common)+1)
+			orTmp := Pred{Kind: PredOr, Kids: remBranches}
+			orPart, _ := orTmp.foldChanged()
+			all := make([]Pred, len(common)+1)
 			copy(all, common)
 			all[len(common)] = orPart
-			return (&Pred{Kind: PredAnd, Kids: all}).Fold()
+			andTmp := Pred{Kind: PredAnd, Kids: all}
+			res, _ := andTmp.foldChanged()
+			return res
 		}
 	}
 
 	if len(kids) == 1 {
 		return kids[0]
 	}
-	outKids := make([]*Pred, len(kids))
+	outKids := make([]Pred, len(kids))
 	copy(outKids, kids)
-	return &Pred{Kind: PredOr, Kids: outKids}
+	return Pred{Kind: PredOr, Kids: outKids}
 }
 
 // filterDomain tracks the values a single column can still take in an AND.
@@ -646,17 +675,19 @@ func (d *filterDomain) allows(v string) bool {
 // simplifyAndPositiveFilter detects same-column contradictions (returning
 // PredFalse) and drops subsumed redundant predicates in a positive filter
 // context (where SQL UNKNOWN rejects rows identically to FALSE).
-func simplifyAndPositiveFilter(kids []*Pred) *Pred {
+func simplifyAndPositiveFilter(kids []Pred) *Pred {
 	if len(kids) == 0 {
 		return TruePred()
 	}
 	if len(kids) == 1 {
-		return kids[0]
+		cp := kids[0]
+		return &cp
 	}
 
 	var statesBuf [8]filterDomain
 	states := statesBuf[:0]
-	for _, k := range kids {
+	for i := range kids {
+		k := &kids[i]
 		var st *filterDomain
 		switch k.Kind {
 		case PredIsNull, PredEq, PredIn, PredNeq, PredLt, PredLte, PredGt, PredGte, PredLike:
@@ -809,9 +840,10 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 	}
 
 	// Build final deduplicated, subsumption-pruned conjunct list.
-	var outBuf [16]*Pred
+	var outBuf [16]Pred
 	out := outBuf[:0]
-	for _, k := range kids {
+	for i := range kids {
+		k := &kids[i]
 		var st *filterDomain
 		if k.Kind == PredEq || k.Kind == PredIn || k.Kind == PredLt || k.Kind == PredLte ||
 			k.Kind == PredGt || k.Kind == PredGte || k.Kind == PredNeq || k.Kind == PredLike ||
@@ -835,15 +867,15 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 				case PredEq, PredIn:
 					if !st.emitted {
 						st.emitted = true
-						var p *Pred
+						var p Pred
 						if st.hasSingle {
-							p = ColEqConst(st.col, st.singleVal)
+							p = Pred{Kind: PredEq, Col: st.col, ValueJSON: canonicalScalarOrRaw(st.singleVal)}
 						} else if len(st.vals) == 1 {
-							p = ColEqConst(st.col, st.vals[0])
+							p = Pred{Kind: PredEq, Col: st.col, ValueJSON: canonicalScalarOrRaw(st.vals[0])}
 						} else {
-							p = &Pred{Kind: PredIn, Col: st.col, ValuesJSON: slices.Clone(st.vals)}
+							p = Pred{Kind: PredIn, Col: st.col, ValuesJSON: slices.Clone(st.vals)}
 						}
-						if !predSliceContains(out, p) {
+						if !predSliceContains(out, &p) {
 							out = append(out, p)
 						}
 					}
@@ -856,16 +888,17 @@ func simplifyAndPositiveFilter(kids []*Pred) *Pred {
 			}
 		}
 		if !predSliceContains(out, k) {
-			out = append(out, k)
+			out = append(out, *k)
 		}
 	}
 	if len(out) == 0 {
 		return TruePred()
 	}
 	if len(out) == 1 {
-		return out[0]
+		cp := out[0]
+		return &cp
 	}
-	res := make([]*Pred, len(out))
+	res := make([]Pred, len(out))
 	copy(res, out)
 	return &Pred{Kind: PredAnd, Kids: res}
 }
