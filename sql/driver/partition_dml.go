@@ -454,67 +454,6 @@ func (c *conn) ensureInsertAutoPartitions(
 	return c.db.ensureAutoPartitionChildrenLocked(ctx, targetName, liveParent, missingBuckets)
 }
 
-func (c *conn) commitMultiColumnarPartitionTx(t *tx, dirtyNames []string) error {
-	t.releaseSnapshots()
-	d := c.db
-	(*writerLock)(&d.mu).Lock()
-	defer d.mu.Unlock()
-	d.drainPendingConflictsLocked()
-	if err := d.settleCatalogLocked(); err != nil {
-		return err
-	}
-	type entry struct {
-		name  string
-		table *table
-		state *txTable
-	}
-	entries := make([]entry, 0, len(dirtyNames))
-	for _, name := range dirtyNames {
-		state := t.tables.get(name)
-		tbl := d.tables.get(name)
-		if tbl == nil || tbl != state.incarnation {
-			return fmt.Errorf("%w: partition %q was dropped or replaced during commit", ErrTransactionConflict, name)
-		}
-		if tbl.collection == nil {
-			if _, err := d.materializeLocked(name, nil); err != nil {
-				return err
-			}
-			tbl = d.tables.get(name)
-		}
-		if state.conflicts != nil && state.conflicts.changedSince(state.conflictRevision) {
-			if key, overflow, conflict := t.writeConflict(state); conflict {
-				if overflow {
-					return fmt.Errorf("%w: partition %q exceeded conflict history", ErrTransactionConflict, name)
-				}
-				return fmt.Errorf("%w: partition %q key %q changed during commit", ErrTransactionConflict, name, key)
-			}
-		}
-		if err := t.validateWriteSet(tbl.collection, name, state); err != nil {
-			return err
-		}
-		entries = append(entries, entry{name: name, table: tbl, state: state})
-	}
-	for i := range entries {
-		e := &entries[i]
-		before := e.table.collection.LatestGeneration()
-		var err error
-		if e.table.isColumnar() {
-			err = e.table.commitColumnarTx(e.state)
-		} else {
-			err = e.state.applyWrites(e.table.collection)
-		}
-		if collectionMutationPublished(e.table.collection, before, err) {
-			e.table.conflicts.recordTransaction(e.state)
-			d.hnswOnTxTableCommitLocked(e.name, e.table, e.state)
-			d.sidecarsOnTxTableCommitLocked(e.name, e.table, e.state)
-		}
-		if err != nil {
-			return transactionBatchError(err)
-		}
-	}
-	return nil
-}
-
 func (c *conn) execPartitionedAutocommit(
 	ctx context.Context,
 	statement *query.DMLStatement,
@@ -548,28 +487,9 @@ func (c *conn) execPartitionedAutocommit(
 		_ = txn.Rollback()
 		return true, nil, err
 	}
-	// When >1 columnar child partition is dirty, commit each through
-	// commitColumnarTx so native VCSB columnar layout is preserved (instead of
-	// tx_commit.go's generic multi-table ApplyTableWrites JSON path).
-	var namesBuf [8]string
-	dirtyNames := c.tx.dirtyTableNames(namesBuf[:0])
-	if len(dirtyNames) > 1 {
-		hasColumnar := false
-		for _, dn := range dirtyNames {
-			if st := c.tx.tables.get(dn); st != nil && st.incarnation != nil && st.incarnation.isColumnar() {
-				hasColumnar = true
-				break
-			}
-		}
-		if hasColumnar {
-			err := c.commitMultiColumnarPartitionTx(c.tx, dirtyNames)
-			_ = txn.Rollback()
-			if err != nil {
-				return true, nil, err
-			}
-			return true, res, nil
-		}
-	}
+	// txn.Commit routes multi-table commits (including >1 columnar partition)
+	// atomically through tx_commit.go's ApplyTableWrites protocol, which
+	// preserves native VCSB leaves via buildColumnarPrimaryBatchLeaf.
 	if err := txn.Commit(); err != nil {
 		return true, nil, err
 	}
